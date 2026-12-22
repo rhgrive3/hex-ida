@@ -105,6 +105,9 @@ const BUILTIN_PRIMITIVES = new Map([
   ['float', { tilId: TIL_PRIM.F32, size: 4, align: 4, signed: true }],
   ['double', { tilId: TIL_PRIM.F64, size: 8, align: 8, signed: true }],
   ['long double', { tilId: TIL_PRIM.F64, size: 8, align: 8, signed: true }],
+  ['float _Complex', { tilId: TIL_PRIM.F64, size: 8, align: 4, signed: true }],
+  ['double _Complex', { tilId: TIL_PRIM.F64, size: 16, align: 8, signed: true }],
+  ['long double _Complex', { tilId: TIL_PRIM.F64, size: 32, align: 16, signed: true }],
   ['id', { tilId: TIL_PRIM.OBJC_ID, size: 8, align: 8, signed: false }],
   ['SEL', { tilId: TIL_PRIM.OBJC_SEL, size: 8, align: 8, signed: false }],
   ['Class', { tilId: TIL_PRIM.OBJC_ID, size: 8, align: 8, signed: false }],
@@ -1328,7 +1331,11 @@ function tokenizeC11(code) {
     }
 
     const two = code.slice(i, i + 2);
-    if (two === '<<' || two === '>>' || two === '::' || two === '->') {
+    if (
+      two === '<<' || two === '>>' || two === '::' || two === '->'
+      || two === '==' || two === '!=' || two === '<=' || two === '>='
+      || two === '&&' || two === '||'
+    ) {
       tokens.push({ type: 'punct', value: two, line });
       i += 2;
       continue;
@@ -1344,6 +1351,7 @@ const SKIP_QUALIFIERS = new Set([
   'volatile', 'restrict', '__restrict', '__restrict__',
   'inline', '__inline', '__inline__', '__forceinline',
   'static', 'extern', 'register', 'auto', '_Atomic',
+  '_Thread_local', '__thread', '_Noreturn',
   '__extension__', '__cdecl', '__stdcall', '__fastcall',
   '_Nullable', '_Nonnull', '_Null_unspecified', '__nullable', '__nonnull',
   '__kindof', 'API_AVAILABLE', 'NS_ASSUME_NONNULL_BEGIN', 'NS_ASSUME_NONNULL_END',
@@ -1352,7 +1360,7 @@ const SKIP_QUALIFIERS = new Set([
 const TYPE_SPEC_KEYWORDS = new Set([
   'void', 'bool', '_Bool', 'char', 'short', 'int', 'long',
   'signed', 'unsigned', 'float', 'double', '__int8', '__int16',
-  '__int32', '__int64', '__int128', '_Float16',
+  '__int32', '__int64', '__int128', '_Float16', '_Complex', '__complex__',
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1608,11 +1616,257 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (nonSubsetEntries.some((a) => a.val !== candidateVal)) return null;
     return contextCoversAllWorlds(nonSubsetEntries.map((a) => a.defMap), useMap) ? candidateVal : null;
   };
+  const stripConstExprQuals = (tokList) => tokList.filter(
+    (tok) => tok.value !== 'const' && tok.value !== '__const'
+      && tok.value !== 'volatile' && tok.value !== 'restrict'
+      && tok.value !== '__restrict' && tok.value !== '__restrict__'
+      && tok.value !== '_Atomic',
+  );
+
+  const canonicalizeTypeNameForMatch = (rawToks) => {
+    let toks = stripConstExprQuals(rawToks);
+    if (toks.length >= 2 && toks[0].value === '_Atomic' && toks[1].value === '(') {
+      // Unwrap _Atomic(T) for alignment / matching
+      let d = 0;
+      let end = -1;
+      for (let k = 1; k < toks.length; k++) {
+        if (toks[k].value === '(') d++;
+        else if (toks[k].value === ')') { d--; if (d === 0) { end = k; break; } }
+      }
+      if (end > 1) {
+        toks = [...toks.slice(2, end), ...toks.slice(end + 1)];
+      }
+    }
+    if (toks.length === 0) return null;
+    if (toks[toks.length - 1].value === '*') {
+      let ptrCount = 0;
+      let baseEnd = toks.length;
+      while (baseEnd > 0 && toks[baseEnd - 1].value === '*') { ptrCount++; baseEnd--; }
+      const base = baseEnd > 0 ? canonicalizeTypeNameForMatch(toks.slice(0, baseEnd)) : 'void';
+      return `${base || 'void'} ${'*'.repeat(ptrCount)}`;
+    }
+    if (toks.length === 1 && typedefs.has(toks[0].value)) {
+      const td = typedefs.get(toks[0].value);
+      if (td.ptrDepth > 0) return `${td.name} ${'*'.repeat(td.ptrDepth)}`;
+      if (td.kind === 'primitive') return primitiveSynonyms.get(td.name) ?? td.name;
+      return `${td.kind} ${td.name}`.trim();
+    }
+    const raw = toks.map((t) => t.value).join(' ').trim();
+    if (toks.every((t) => TYPE_SPEC_KEYWORDS.has(t.value))) {
+      const words = toks.map((t) => t.value);
+      const canon = canonicalizePrimitiveSpec(words, toks[0]?.line || 0);
+      if (canon) return primitiveSynonyms.get(canon) ?? canon;
+    }
+    return primitiveSynonyms.get(raw) ?? raw;
+  };
+
+  const inferControllingExprType = (exprToks) => {
+    let toks = exprToks.slice();
+    while (toks.length >= 2 && toks[0].value === '(' && toks[toks.length - 1].value === ')') {
+      let d = 0;
+      let wraps = true;
+      for (let k = 0; k < toks.length - 1; k++) {
+        if (toks[k].value === '(') d++;
+        else if (toks[k].value === ')') d--;
+        if (d === 0) { wraps = false; break; }
+      }
+      if (!wraps) break;
+      toks = toks.slice(1, -1);
+    }
+    if (toks.length === 0) return null;
+    // Cast: (type-name) expr
+    if (toks[0].value === '(') {
+      let d = 0;
+      let closeIdx = -1;
+      for (let k = 0; k < toks.length; k++) {
+        if (toks[k].value === '(') d++;
+        else if (toks[k].value === ')') { d--; if (d === 0) { closeIdx = k; break; } }
+      }
+      if (closeIdx > 1 && closeIdx < toks.length - 1) {
+        const castToks = toks.slice(1, closeIdx);
+        const maybeType = canonicalizeTypeNameForMatch(castToks);
+        if (maybeType) return maybeType;
+      }
+    }
+    if (toks.length === 1) {
+      const tok = toks[0];
+      if (tok.type === 'str') return 'char *';
+      if (tok.type === 'num') {
+        const v = String(tok.value);
+        if (/^[+-]?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?[fF]$/.test(v) || /^[+-]?[0-9]+[eE][+-]?[0-9]+[fF]$/.test(v)) return 'float';
+        if (/^[+-]?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?[lL]$/.test(v) || /^[+-]?[0-9]+[eE][+-]?[0-9]+[lL]$/.test(v)) return 'long double';
+        if (/[.eEpP]/.test(v) && !/^0[xX][0-9a-fA-F]+[uUlL]*$/.test(v)) return 'double';
+        if (/(ull|ULL|llu|LLU)$/.test(v)) return 'unsigned long long';
+        if (/(ll|LL)$/.test(v)) return 'signed long long';
+        if (/(ul|UL|lu|LU)$/.test(v)) return 'unsigned long';
+        if (/[lL]$/.test(v)) return 'signed long';
+        if (/[uU]$/.test(v)) return 'unsigned int';
+        return 'int';
+      }
+    }
+    if (toks[0].value === '_Alignof' || toks[0].value === 'alignof' || toks[0].value === '__alignof__' || toks[0].value === 'sizeof') {
+      return 'unsigned long';
+    }
+    return null;
+  };
+
+  const splitTopLevelCommas = (tokList) => {
+    const parts = [];
+    let cur = [];
+    let dParen = 0;
+    let dBrack = 0;
+    let dBrace = 0;
+    for (const tok of tokList) {
+      if (tok.value === '(') dParen++;
+      else if (tok.value === ')') dParen = Math.max(0, dParen - 1);
+      else if (tok.value === '[') dBrack++;
+      else if (tok.value === ']') dBrack = Math.max(0, dBrack - 1);
+      else if (tok.value === '{') dBrace++;
+      else if (tok.value === '}') dBrace = Math.max(0, dBrace - 1);
+      if (tok.value === ',' && dParen === 0 && dBrack === 0 && dBrace === 0) {
+        parts.push(cur);
+        cur = [];
+      } else {
+        cur.push(tok);
+      }
+    }
+    if (cur.length > 0 || parts.length > 0) parts.push(cur);
+    return parts;
+  };
+
+  const evalAlignofTokens = (argToks) => {
+    let toks = argToks.slice();
+    if (toks.length >= 2 && toks[0].value === '_Atomic' && toks[1].value === '(' && toks[toks.length - 1].value === ')') {
+      toks = toks.slice(2, -1);
+    }
+    const stripped = stripConstExprQuals(toks);
+    if (stripped.length === 0) return null;
+    if (stripped[stripped.length - 1].value === '*') {
+      return abi.ptrAlign ?? abi.ptrSize ?? 8;
+    }
+    const joined = stripped.map((tok) => tok.value).join(' ').trim();
+    const prim = resolvePrimitiveForAbi(joined);
+    if (prim) return prim.align;
+    if (stripped.every((t) => TYPE_SPEC_KEYWORDS.has(t.value))) {
+      const canon = canonicalizePrimitiveSpec(stripped.map((t) => t.value), stripped[0]?.line || 0);
+      if (canon) {
+        const cprim = resolvePrimitiveForAbi(canon);
+        if (cprim) return cprim.align;
+      }
+    }
+    if (stripped.length === 1 && typedefs.has(stripped[0].value)) {
+      const td = typedefs.get(stripped[0].value);
+      if (td.ptrDepth > 0) return abi.ptrAlign ?? abi.ptrSize ?? 8;
+      if (td.kind === 'primitive') {
+        const p = resolvePrimitiveForAbi(td.name);
+        if (p) return p.align;
+      } else if (td.kind === 'struct' && structs.has(td.name) && !structs.get(td.name).layoutUnknown) {
+        return structs.get(td.name).align || null;
+      } else if (td.kind === 'union' && unions.has(td.name) && !unions.get(td.name).layoutUnknown) {
+        return unions.get(td.name).align || null;
+      }
+    }
+    if (stripped.length === 2 && stripped[0].value === 'struct' && structs.has(stripped[1].value)) {
+      const sd = structs.get(stripped[1].value);
+      if (!sd.layoutUnknown && sd.layoutState === 'defined') return sd.align || null;
+    }
+    if (stripped.length === 2 && stripped[0].value === 'union' && unions.has(stripped[1].value)) {
+      const ud = unions.get(stripped[1].value);
+      if (!ud.layoutUnknown && ud.layoutState === 'defined') return ud.align || null;
+    }
+    return null;
+  };
+
+  const evalGenericTokens = (argToks) => {
+    const parts = splitTopLevelCommas(argToks);
+    if (parts.length < 2) return null;
+    const ctrlType = inferControllingExprType(parts[0]);
+    if (!ctrlType) return null;
+    let defaultExprToks = null;
+    for (let k = 1; k < parts.length; k++) {
+      const assoc = parts[k];
+      let dParen = 0;
+      let colonIdx = -1;
+      for (let j = 0; j < assoc.length; j++) {
+        if (assoc[j].value === '(') dParen++;
+        else if (assoc[j].value === ')') dParen = Math.max(0, dParen - 1);
+        else if (assoc[j].value === ':' && dParen === 0) { colonIdx = j; break; }
+      }
+      if (colonIdx <= 0) return null;
+      const lhsToks = assoc.slice(0, colonIdx);
+      const rhsToks = assoc.slice(colonIdx + 1);
+      if (lhsToks.length === 1 && lhsToks[0].value === 'default') {
+        defaultExprToks = rhsToks;
+        continue;
+      }
+      const assocType = canonicalizeTypeNameForMatch(lhsToks);
+      if (assocType === ctrlType) return rhsToks;
+    }
+    return defaultExprToks;
+  };
+
+  const expandC11ConstExprTokens = (exprTokens, depth = 0) => {
+    if (depth > maxDepth) return null;
+    const out = [];
+    for (let i = 0; i < exprTokens.length; i++) {
+      const tok = exprTokens[i];
+      if ((tok.value === '_Alignof' || tok.value === 'alignof' || tok.value === '__alignof__' || tok.value === '__alignof') && exprTokens[i + 1]?.value === '(') {
+        let j = i + 2;
+        let d = 1;
+        while (j < exprTokens.length && d > 0) {
+          if (exprTokens[j].value === '(') d++;
+          else if (exprTokens[j].value === ')') d--;
+          j++;
+        }
+        if (d !== 0) return null;
+        const inner = exprTokens.slice(i + 2, j - 1);
+        const alignVal = evalAlignofTokens(inner);
+        if (alignVal === null) return null;
+        out.push({ type: 'num', value: String(alignVal), line: tok.line });
+        i = j - 1;
+        continue;
+      }
+      if (tok.value === '_Generic' && exprTokens[i + 1]?.value === '(') {
+        let j = i + 2;
+        let d = 1;
+        while (j < exprTokens.length && d > 0) {
+          if (exprTokens[j].value === '(') d++;
+          else if (exprTokens[j].value === ')') d--;
+          j++;
+        }
+        if (d !== 0) return null;
+        const inner = exprTokens.slice(i + 2, j - 1);
+        const selected = evalGenericTokens(inner);
+        if (!selected) return null;
+        const expanded = expandC11ConstExprTokens(selected, depth + 1);
+        if (!expanded) return null;
+        out.push({ type: 'punct', value: '(', line: tok.line });
+        out.push(...expanded);
+        out.push({ type: 'punct', value: ')', line: tok.line });
+        i = j - 1;
+        continue;
+      }
+      out.push(tok);
+    }
+    return out;
+  };
+
   let lastExprTokens = [];
   const evaluateAt = (expr, exprTokens = lastExprTokens) => {
+    const hasC11Expr = exprTokens.some((t) =>
+      t.value === '_Alignof' || t.value === 'alignof' || t.value === '__alignof__'
+      || t.value === '__alignof' || t.value === '_Generic');
+    let activeTokens = exprTokens;
+    let activeExpr = expr;
+    if (hasC11Expr) {
+      const expanded = expandC11ConstExprTokens(exprTokens, 0);
+      if (!expanded) return { value: null, unknownMacro: true };
+      activeTokens = expanded;
+      activeExpr = expanded.map((t) => t.value).join(' ');
+    }
     const seen = new Map();
-    for (let i = 0; i < exprTokens.length; i++) {
-      const token = exprTokens[i];
+    for (let i = 0; i < activeTokens.length; i++) {
+      const token = activeTokens[i];
       if (token.type !== 'ident') continue;
       const facts = macroByLine.get(token.line);
       const useCtx = uncertainConditionByLine.get(token.line) ?? '';
@@ -1621,13 +1875,13 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (value === NO_BARE_MACRO_EXPANSION) {
         // A function-like invocation is not modeled; only the bare identifier
         // can refer to an enum, and only if that enum is known here.
-        value = exprTokens[i + 1]?.value === '(' ? null : (getEnumValueAt(token.value, useCtx, useUnit) ?? null);
+        value = activeTokens[i + 1]?.value === '(' ? null : (getEnumValueAt(token.value, useCtx, useUnit) ?? null);
       }
       if (value === null || (seen.has(token.value) && seen.get(token.value) !== value)) return {value:null, unknownMacro:true};
       seen.set(token.value, value);
     }
     const env = {has: name => seen.get(name) !== undefined, get: name => seen.get(name)};
-    return {value:evalIntExpr(expr, env, maxDepth), unknownMacro:false};
+    return {value:evalIntExpr(activeExpr, env, maxDepth), unknownMacro:false};
   };
   const packStack = [{ pack: 0, label: null }];
   let anonCounter = 0;
@@ -1655,11 +1909,62 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
   }
 
+  function parseStaticAssert() {
+    const startTok = consume(); // _Static_assert / static_assert
+    if (!match('(')) {
+      panicRecover();
+      return;
+    }
+    const exprStart = pos;
+    let dParen = 0;
+    let dBrack = 0;
+    let dBrace = 0;
+    while (pos < tokens.length) {
+      const v = peek()?.value;
+      if (dParen === 0 && dBrack === 0 && dBrace === 0 && (v === ',' || v === ')')) break;
+      consume();
+      if (v === '(') dParen++;
+      else if (v === ')') dParen = Math.max(0, dParen - 1);
+      else if (v === '[') dBrack++;
+      else if (v === ']') dBrack = Math.max(0, dBrack - 1);
+      else if (v === '{') dBrace++;
+      else if (v === '}') dBrace = Math.max(0, dBrace - 1);
+    }
+    const exprToks = tokens.slice(exprStart, pos);
+    let msg = '';
+    if (match(',')) {
+      while (pos < tokens.length && peek()?.value !== ')') {
+        const mt = consume();
+        if (mt.type === 'str') {
+          const s = String(mt.value);
+          msg += s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"' ? s.slice(1, -1) : s;
+        }
+      }
+    }
+    match(')');
+    match(';');
+    if (exprToks.length > 0) {
+      const exprStr = exprToks.map((t) => t.value).join(' ');
+      const { value: val, unknownMacro } = evaluateAt(exprStr, exprToks);
+      if (!unknownMacro && val !== null && BigInt(val) === 0n) {
+        diagnostics.push({
+          line: startTok.line || 0,
+          message: msg ? `static assertion failed: ${msg}` : 'static assertion failed',
+        });
+      }
+    }
+  }
+
   const resolvePrimitiveForAbi = (primName) => {
     const ptrSize = abi.ptrSize ?? 8;
     const ptrAlign = abi.ptrAlign ?? ptrSize;
     const longSize = abi.longSize ?? ptrSize;
     const longAlign = abi.longAlign ?? longSize;
+    if (primName === 'long double _Complex') {
+      const ldSize = abi.longDoubleSize ?? 16;
+      const ldAlign = abi.longDoubleAlign ?? ldSize;
+      return { size: ldSize * 2, align: ldAlign };
+    }
     if (primName === 'long double') {
       const ldSize = abi.longDoubleSize ?? 16;
       const ldAlign = abi.longDoubleAlign ?? ldSize;
@@ -1808,6 +2113,9 @@ export function parseLocalTypesHeader(source, options = {}) {
         continue;
       }
       if (t.value === 'extern' && peek(1)?.type === 'str') {
+        break;
+      }
+      if (t.value === '_Atomic' && peek(1)?.value === '(') {
         break;
       }
       if (SKIP_QUALIFIERS.has(t.value)) {
@@ -2150,6 +2458,10 @@ export function parseLocalTypesHeader(source, options = {}) {
         const fieldAttr = skipAttributes();
         if (peek()?.value === '}') break;
         if (peek()?.value === ';') { consume(); continue; }
+        if (peek()?.value === '_Static_assert' || peek()?.value === 'static_assert') {
+          parseStaticAssert();
+          continue;
+        }
         if (peek()?.value === '__hex_pragma_pack__' || peek()?.value === '__hex_pragma_pack_push__' || peek()?.value === '__hex_pragma_pack_pop__') {
           handlePragmaPackToken();
           continue;
@@ -2320,6 +2632,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     let hasVoid = false;
     let hasBool = false;
     let hasInt128 = false;
+    let hasComplex = false;
     let other = null;
     for (const w of words) {
       if (w === 'long') longCount++;
@@ -2332,11 +2645,21 @@ export function parseLocalTypesHeader(source, options = {}) {
       else if (w === 'void') hasVoid = true;
       else if (w === 'bool' || w === '_Bool') hasBool = true;
       else if (w === '__int128') hasInt128 = true;
+      else if (w === '_Complex' || w === '__complex__') hasComplex = true;
       else if (w !== 'int') other = w;
     }
     if ((longCount > 0 && shortCount > 0) || (hasSigned && hasUnsigned)) {
       diagnostics.push({ line, message: `Invalid type specifier combination '${words.join(' ')}'` });
       return null;
+    }
+    if (hasComplex) {
+      if (hasVoid || hasBool || hasChar || shortCount > 0 || hasSigned || hasUnsigned || hasInt128 || other) {
+        diagnostics.push({ line, message: `Invalid _Complex type specifier combination '${words.join(' ')}'` });
+        return null;
+      }
+      if (hasFloat) return 'float _Complex';
+      if (hasDouble) return longCount > 0 ? 'long double _Complex' : 'double _Complex';
+      return 'double _Complex';
     }
     if (other) return other;
     if (hasVoid) return 'void';
@@ -2375,6 +2698,37 @@ export function parseLocalTypesHeader(source, options = {}) {
         isConst = true;
         consume();
         continue;
+      }
+      if (t.value === '_Atomic' && peek(1)?.value === '(') {
+        consume(); // '_Atomic'
+        consume(); // '('
+        const inner = parseTypeSpecifier(depth + 1, fileScope);
+        let ptrDepth = inner?.ptrDepth || 0;
+        let innerConst = Boolean(inner?.isConst);
+        while (pos < tokens.length && peek()?.value !== ')') {
+          if (peek()?.value === '*') {
+            ptrDepth++;
+            consume();
+          } else if (peek()?.value === 'const' || peek()?.value === '__const') {
+            innerConst = true;
+            consume();
+          } else if (SKIP_QUALIFIERS.has(peek()?.value)) {
+            consume();
+          } else {
+            consume();
+          }
+        }
+        match(')');
+        if (!inner) return null;
+        const res = {
+          ...inner,
+          ptrDepth,
+          isConst: isConst || innerConst,
+          isAtomic: true,
+        };
+        if (explicitAlign) res.explicitAlign = explicitAlign;
+        if (alignUnknown) res.alignUnknown = true;
+        return copyRefUnit(res, inner);
       }
       if (t.value === 'struct' || t.value === 'union') {
         const res = parseStructOrUnionSpecifier(t.value, depth, fileScope);
@@ -2710,6 +3064,11 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (!t) break;
 
     if (t.value === ';') { consume(); continue; }
+
+    if (t.value === '_Static_assert' || t.value === 'static_assert') {
+      parseStaticAssert();
+      continue;
+    }
 
     if (t.value === '__hex_pragma_pack__' || t.value === '__hex_pragma_pack_push__' || t.value === '__hex_pragma_pack_pop__') {
       handlePragmaPackToken();
