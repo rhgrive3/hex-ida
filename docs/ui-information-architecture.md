@@ -94,6 +94,10 @@ The global field accepts intent without requiring command syntax
 
 - `0x100458C00` → exact address navigation;
 - `sub_100458C00` → open that function;
+- a whole preset label such as `HP` offers the investigation first and
+  an identically named function second. A symbol prefix or a longer identifier
+  such as `getHP` keeps the exact jump. Kana variants are compared only for
+  complete labels, outside quoted searches.
 - exact symbol name (with or without leading `_`, including user renames) →
   **Omnibox exact jump** resolves unique symbol matches directly (preferring
   function starts via `isFunctionStart`, which supports both arrays and typed

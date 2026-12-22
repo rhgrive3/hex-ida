@@ -1,4 +1,4 @@
-import { groupReportRows, reportSections } from '../auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -477,6 +477,70 @@ function candidateGroup(candidate) {
     ? 'names' : 'main';
 }
 
+// REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
+// A sheet with only weak matches used to show no functions. Preview one per
+// kind without giving it a rank or changing the underlying evidence.
+function appendCandidateList(host, app, candidates, open) {
+  const groups = { main:[], names:[], structure:[] };
+  const entries = candidates.map(candidate => {
+    const group = candidateGroup(candidate);
+    const rank = groups.main.length + 1;
+    const tag = candidate.structuralOnly ? pick('構造候補', 'Structural lead')
+      : group === 'names' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
+    const name = functionLabel(app, candidate.addr);
+    const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
+    const sub = [safeAddrHex(candidate.addr), reasons].filter(Boolean).join(' · ');
+    const entry = {
+      text: [name, sub].join(' ').normalize('NFC').toLowerCase(),
+      row: () => tapRow(tag ? `${tag} ${name}` : name, {
+        sub, right:'›', onTap:() => open(candidate.addr, candidate, 'pseudocode'),
+      }),
+    };
+    groups[group].push(entry);
+    return entry;
+  });
+  const rows = items => {
+    const result = list();
+    result.append(...items.map(item => item.row()));
+    return result;
+  };
+  const original = el('div');
+  const visible = groups.main.length ? groups.main
+    : [...groups.names.splice(0, 1), ...groups.structure.splice(0, 1)];
+  if (visible.length) original.append(rows(visible));
+  for (const [items, label] of [
+    [groups.names, pick('名前の一致', 'Name matches')],
+    [groups.structure, pick('構造からの候補', 'Structural leads')],
+  ]) {
+    if (!items.length) continue;
+    const more = el('details', 'auto-secondary');
+    more.append(el('summary', null, `${label} (${items.length})`), rows(items));
+    original.append(more);
+  }
+  if (entries.length <= 8) {
+    host.append(original);
+    return;
+  }
+  const field = el('div', 'field');
+  const input = el('input');
+  input.type = 'search';
+  input.placeholder = pick('候補を絞り込む', 'Filter candidates');
+  input.setAttribute('aria-label', input.placeholder);
+  input.autocapitalize = 'off';
+  input.spellcheck = false;
+  const results = el('div');
+  results.append(original);
+  input.addEventListener('input', () => {
+    const query = input.value.trim().normalize('NFC').toLowerCase();
+    if (!query) { results.replaceChildren(original); return; }
+    const hits = entries.filter(entry => entry.text.includes(query));
+    results.replaceChildren(hits.length ? rows(hits)
+      : para(pick('一致する候補はありません', 'No matching candidates')));
+  });
+  field.append(input);
+  host.append(field, results);
+}
+
 export function showCandidates(app, goal) {
   if (!goal) return null;
   app.lastGoal = goal;
@@ -613,35 +677,7 @@ export function showCandidates(app, goal) {
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
-    const groups = { main:[], names:[], structure:[] };
-    functionCandidates.forEach((candidate) => {
-      const group = candidateGroup(candidate);
-      const reasons = formatCandidateReasons(candidate?.reasons, 2).join(' · ');
-      const rank = groups.main.length + 1;
-      const rankTag = candidate.structuralOnly
-        ? pick('構造候補', 'Structural lead') : group === 'main' && rank <= 3 ? `#${rank}` : '';
-      groups[group].push(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate.addr)}`, {
-        sub:[safeAddrHex(candidate.addr), reasons].filter(Boolean).join(' · '),
-        right:'›',
-        onTap:() => openCandidateFunction(candidate.addr, candidate, 'pseudocode'),
-      }));
-    });
-    if (groups.main.length) {
-      const rows = list();
-      rows.append(...groups.main);
-      host.append(rows);
-    }
-    for (const [items, label] of [
-      [groups.names, pick('名前の一致', 'Name matches')],
-      [groups.structure, pick('構造からの候補', 'Structural leads')],
-    ]) {
-      if (!items.length) continue;
-      const more = el('details', 'auto-secondary');
-      const rows = list();
-      rows.append(...items);
-      more.append(el('summary', null, `${label} (${items.length})`), rows);
-      host.append(more);
-    }
+    appendCandidateList(host, app, functionCandidates, openCandidateFunction);
   }).catch((error) => {
     progress.done();
     if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
@@ -734,6 +770,16 @@ export function showOverview(app) {
             sub:`${fieldLabel(target)} · ${verdictLabel(verdict)}`,
             right:'›',
             onTap:() => showField(app, target.className, target.field),
+          }));
+          continue;
+        }
+        const preset = address == null ? reportPreset(item) : null;
+        if (preset) {
+          rows.append(tapRow(label, {
+            sub:verdictLabel(verdict), right:pick('個別に調べる', 'Investigate goal'),
+            onTap:() => {
+              if (!controller.signal.aborted && isCurrentBinary()) showCandidates(app, preset);
+            },
           }));
           continue;
         }

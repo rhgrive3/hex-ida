@@ -914,6 +914,27 @@ function quotedGoal(raw) {
     free:true, isPreset:false, strong, weak:[], extraTerms:[], expects:{} };
 }
 
+// REG-GOAL-LABEL (tests/ux-review-55-search-relevance.test.mjs):
+// Mixed kana such as ろぐイン should select the displayed preset. Compare
+// whole labels only, never change a quoted string or part of an identifier.
+function labelKey(text) {
+  return text.normalize('NFKC').toLowerCase().replace(/[ぁ-ゖ]/g,
+    c => String.fromCharCode(c.charCodeAt(0) + 0x60));
+}
+
+const presetLabels = new Map();
+for (const goal of GOALS) {
+  for (const label of [goal.ja, goal.en, ...goal.ja.split('・')]) {
+    const key = labelKey(label);
+    if (presetLabels.has(key) && presetLabels.get(key) !== goal.id) presetLabels.set(key, null);
+    else presetLabels.set(key, goal.id);
+  }
+}
+
+export function presetLabelId(text) {
+  return presetLabels.get(labelKey(text)) ?? null;
+}
+
 export function parseGoal(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
@@ -932,6 +953,10 @@ export function parseGoal(text) {
     for (const re of g.strong) if (unblocked(re)) hit += 2;
     for (const re of g.weak) if (unblocked(re)) hit += 1;
     if (hit > 0 && (!best || hit > best.hit)) best = { goal: g, hit };
+  }
+  if (!best || best.hit < 2) {
+    const labelId = presetLabelId(raw);
+    if (labelId) return { ...goalFromPreset(labelId), text:raw };
   }
   const terms = expandTerms(raw);
   if (best && best.hit >= 2) {

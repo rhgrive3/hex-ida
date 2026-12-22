@@ -49,7 +49,15 @@ assert.match(surface, /await assertCurrentSnapshot\(app, snapshot, options\)/);
 
 // REG-AUTO-OUTCOME: identical display titles can refer to different targets.
 // Compare evidence and goal identity and leave all raw pages addressable.
-const { groupReportRows } = await import('../js/ui/auto-report-view.js');
+const { groupReportRows, reportPreset } = await import('../js/ui/auto-report-view.js');
+// REG-RESULT-INVESTIGATION: never replay stored matchers or free text.
+const stored = { id:'login', isPreset:true, text:'Unrelated', strong:[/unrelated/] };
+assert.equal(reportPreset({ goal:stored }).id, 'login');
+assert.notEqual(reportPreset({ goal:stored }).strong, stored.strong);
+assert.equal(reportPreset({ goal:{ ...stored, free:true } }), null);
+assert.equal(reportPreset({ goal:{ ...stored, isPreset:false } }), null);
+assert.equal(reportPreset({ goal:{ ...stored, id:'missing' } }), null);
+assert.equal(reportPreset({}), null);
 const { loadCanonicalClaims } = await import('../js/ui/product-hardened.js');
 app.autoReport = null;
 assert.equal((await loadCanonicalClaims(queries, snapshot)).hasReport, false);
