@@ -3,6 +3,7 @@ import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/p
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
+import { readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
@@ -29,10 +30,75 @@ const C_TOKEN = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'
 const C_TOKEN_CLASS = ['tok-cmt', 'tok-str', 'tok-pp', 'tok-num', 'tok-kw', 'tok-type', 'tok-internal', 'tok-fn', 'tok-id'];
 const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$/;
 
+// The legend stays outside <pre> so Copy and line navigation still use C.
+export function createReadingControls(text, code, redraw) {
+  const hint = h('div', 'ui-hint ui-reading-hint');
+  for (const [word, label] of [
+    ['let', text('変数を用意', 'declare a variable')],
+    ['Pointer', text('メモリの場所', 'address')],
+    ['read', text('読む', 'load')],
+    ['write', text('書く', 'store')],
+  ]) {
+    const entry = h('span');
+    entry.append(h('code', null, word), ' ', label);
+    hint.append(entry);
+  }
+  hint.append(h('div', null, text(
+    'JS風の疑似コードです。uint32 は符号なし32ビット整数です。計算規則とコピー内容は元の疑似Cのままです。',
+    'JS-style pseudocode. uint32 means an unsigned 32-bit integer. C arithmetic still applies. Copy gives the original pseudo-C.',
+  )));
+  hint.hidden = true;
+  // Keep independent wrap choices for C and the longer annotated spelling.
+  const wraps = { c: false, reading: true };
+  const updateWrap = () => {
+    const enabled = hint.hidden ? wraps.c : wraps.reading;
+    code.classList.toggle('wrap', enabled);
+    wrap.setAttribute('aria-pressed', String(enabled));
+  };
+  const wrap = uiButton(text('折り返し', 'Wrap'), {
+    cls: 'ui-secondary-action', pressed: false,
+    onClick: () => {
+      const mode = hint.hidden ? 'c' : 'reading';
+      wraps[mode] = !wraps[mode];
+      updateWrap();
+    },
+  });
+  const button = uiButton(text('JS風に読む', 'JS-style view'), {
+    cls: 'ui-secondary-action', pressed: false,
+    onClick: () => {
+      hint.hidden = !hint.hidden;
+      button.setAttribute('aria-pressed', String(!hint.hidden));
+      updateWrap();
+      redraw();
+    },
+  });
+  return { hint, button, wrap, get enabled() { return !hint.hidden; } };
+}
+
 /** @param {any} row @param {any} content @param {any} [opts] */
 export function appendHighlighted(row, content, opts = {}) {
   const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, resolveString = null, onOpenString = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
+  const original = content;
+  let memoryAt = -1;
+  let keywordAt = -1;
+  let typeEnd = -1;
+  if (opts?.reading && !commentState?.inBlockComment) {
+    content = readingLine(original, isSig);
+    if (content !== original) {
+      row.title = original.trim();
+      row.dataset.originalC = original;
+      // REG-READER-LINK: retain actual memory.read(p) and Pointer<4
+      // inside initializers. The address grammar never consumes a member
+      // access, so only a newly introduced memory. denotes a helper.
+      if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
+      if (isSig || /^\s*let \w+: /.test(content)) {
+        keywordAt = content.search(/\S/);
+        typeEnd = content.indexOf('=');
+        if (typeEnd < 0) typeEnd = content.length;
+      }
+    }
+  }
   let last = 0;
   if (commentState?.inBlockComment) {
     const closeIdx = content.indexOf('*/');
@@ -50,8 +116,11 @@ export function appendHighlighted(row, content, opts = {}) {
     if (!match[0]) { C_TOKEN.lastIndex++; continue; }
     if (match.index > last) row.append(h('span', null, content.slice(last, match.index)));
     const group = match.slice(1).findIndex(value => value !== undefined);
-    const cls = C_TOKEN_CLASS[group] || null;
+    let cls = C_TOKEN_CLASS[group] || null;
     const tokenText = match[0];
+    if (match.index === keywordAt) cls = 'tok-kw';
+    if ((memoryAt >= 0 && (match.index === memoryAt || match.index === memoryAt + 'memory.'.length)) ||
+        (match.index < typeEnd && tokenText === 'Pointer' && content[match.index + 7] === '<')) cls = 'tok-type';
     if (cls === 'tok-cmt' && typeof onOpenAddress === 'function') {
       const addrMatch = CMT_ADDR_RE.exec(tokenText);
       if (addrMatch) {
@@ -1319,6 +1388,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
         return typeof c === 'string' ? c : decompiledText(c);
       })()), userVarNames);
 
+  const reading = createReadingControls(text, code, () => renderReading?.());
+  let renderReading = null;
+  addViewToggle(reading.wrap);
   if (normalizedRawLines) {
     const indexedRaw = normalizedRawLines;
     const cleanedResult = formatCleanViewLines(indexedRaw, {
@@ -1443,6 +1515,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
       },
     });
     addViewToggle(cleanToggle);
+    addViewToggle(reading.button);
+    renderReading = () => {
+      // REG-READER-SLOTS: even a hidden legend displaced the code and
+      // history slots in the default view (navigation.test.mjs, view-sync).
+      if (reading.enabled) root.insertBefore(reading.hint, code);
+      else reading.hint.remove();
+      renderActiveLines();
+    };
     const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
       cls: 'ui-secondary-action',
       pressed: notesOn,
@@ -1510,6 +1590,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
+      const signature = reading.enabled ? findSignatureLineIndex(activeLines) : -1;
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
       const origIndicesOf = (lineObj) => {
@@ -1648,7 +1729,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (plain) row.append(plain);
           plainPrelude.push({ row, content, startsInComment, hasTail });
         } else {
-          highlightOpts.isSig = isSig;
+          highlightOpts.isSig = isSig || index === signature;
+          highlightOpts.reading = reading.enabled && index >= activePrelude;
           appendHighlighted(row, content, highlightOpts);
           if (notesOn && index >= activePrelude) {
             const lineNote = noteFor(line);
@@ -1753,7 +1835,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (upgrading || renderEpoch !== renderSeq || !plainPrelude.length) return;
         upgrading = true;
         const state = { inBlockComment: false };
-        const opts = { ...highlightOpts, isSig: false, commentState: state };
+        const opts = { ...highlightOpts, isSig: false, reading: false, commentState: state };
         const step = () => {
           if (renderEpoch !== renderSeq || options.signal?.aborted) { upgrading = false; return; }
           for (const { row, content, startsInComment, hasTail } of plainPrelude.splice(0, PRELUDE_UPGRADE_LINES)) {
@@ -1800,6 +1882,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           }
           if (preludeNext < activePrelude) renderPreludeThrough(preludeNext + PRELUDE_PLAIN_CHUNK);
           if (nextIdx < activeLines.length || preludeNext < activePrelude) setTimeout(pump, 0);
+          else options.onRowsRendered?.();
         };
         setTimeout(pump, 0);
       }
@@ -1807,6 +1890,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
         code.prepend(makeCommentRow());
         commentInserted = true;
       }
+      // Rebind Find after the synchronous slice and once after the last
+      // asynchronous slice. Scanning the entire view on every chunk is quadratic.
+      options.onRowsRendered?.();
       tokenHighlight = options.signal?.aborted ? null : attachTokenHighlight(code, {
         onHighlightChange: ({ token, count, index }) => {
           if (!token || !count) {

@@ -92,6 +92,18 @@ try {
 
     const target = await page.evaluate((a) => '0x' + (BigInt(a) + 4n).toString(16), fn);
     await page.getByRole('button', { name: /^(検索|Find)$/ }).click();
+    // REG-READER-FIND: redraw replaces every row. A cached match on the
+    // previous DOM cannot highlight or navigate the corresponding new row.
+    const input = page.locator('.ui-pseudocode-find-input');
+    await input.fill(';');
+    await fnMenu.click();
+    await menuItem(/JS風に読む|JS-style view/).click();
+    check(`${name}: reading mode is explained`, await page.locator('.ui-reading-hint').isVisible());
+    check(`${name}: open find follows the new rows`, await page.locator('.ui-pseudocode-line.ui-find-active').count() === 1);
+    await input.fill('memory.read');
+    await fnMenu.click();
+    await menuItem(/JS風に読む|JS-style view/).click();
+    check(`${name}: C view drops JS-only matches`, await page.locator('.ui-pseudocode-find-count').textContent() === '0/0');
     await page.locator('.ui-pseudocode-find-input').fill(target);
     await page.locator('.ui-pseudocode-find-input').press('Enter');
     await page.waitForTimeout(200);
