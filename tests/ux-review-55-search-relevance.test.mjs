@@ -574,3 +574,36 @@ test('top Omnibox dropdown prepends goal bridge row at top and ranks matched fun
   assert.equal(triggeredGoals.length, 1);
   assert.equal(triggeredGoals[0].id, 'hp');
 });
+
+test('REG-GOAL-LABEL: whole labels tolerate mixed kana but keep literal searches and explicit identifiers intact', async () => {
+  const { parseGoal, GOALS } = await import('../js/goals.js');
+  const { compileGoal } = await import('../js/goalc.js');
+  const { buildOmniboxCandidates } = await import('../js/ui/omnibox-dispatch.js');
+  const app = { store:{ get: key => key === 'fileInfo' ? {} : null } };
+  const deps = { resolveUniqueExactSymbol: () => ({ addr:42n }) };
+  for (const preset of GOALS) {
+    for (const label of [preset.ja, preset.en, ...preset.ja.split('・')]) {
+      assert.equal(parseGoal(label)?.id, preset.id, label);
+    }
+  }
+  for (const [query, id] of [
+    ['Ads','ads'], ['Ｂａｔｔｌｅ　ｆｕｎｄｓ','battle-money'], ['Money / coins','money'],
+    ['Items / inventory','item'], ['Network / API','network'], ['通信・API','network'],
+    ['Movement speed','speed'], ['In-app purchases','purchase'], ['アプリ内購入','purchase'],
+    ['ＨＰ','hp'], ['セーフ\u3099', 'save'], ['ろぐイン', 'login'], ['ｽﾀみﾅ', 'stamina'], ['せーふ\u3099', 'save'], ['HP','hp']]) {
+    assert.equal(parseGoal(query).id, id, query);
+    assert.equal(compileGoal(query).goal.id, id, query);
+    const { items } = await buildOmniboxCandidates(app, query, deps);
+    assert.equal(items[0].goal?.id, id, query);
+    assert.equal(items[0].query, query);
+    assert.equal(items[1].addr, 42n);
+  }
+  for (const query of ['_HP', 'getHP', 'calc_damage', 'sub_1000', 'LoginHandler', 'imp_login', 'Myろぐイン']) {
+    const { items } = await buildOmniboxCandidates(app, query, deps);
+    assert.equal(items[0].kind, 'function', query);
+    assert.equal(items[0].addr, 42n);
+  }
+  assert.equal(parseGoal('「ろぐイン」').literalLabel, 'ろぐイン');
+  assert.equal(parseGoal('Myろぐイン').free, true);
+  assert.equal(matchGoalForQuery('ろぐイン画面'), null);
+});

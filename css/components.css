@@ -285,7 +285,20 @@
   -webkit-overflow-scrolling: touch;
   counter-reset: hex-line;
 }
+.product-ui-ready .ui-reading-hint:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  line-height: 1.55;
+}
+.product-ui-ready .ui-reading-hint > span { white-space: nowrap; }
+.product-ui-ready .ui-reading-hint > div { flex-basis: 100%; }
+.product-ui-ready .ui-reading-hint code { color: var(--ui-text); font-weight: 600; }
 .product-ui-ready .ui-pseudocode.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .product-ui-ready .ui-reading-hint:not([hidden]) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .product-ui-ready .ui-reading-hint > div { grid-column: 1 / -1; }
+}
 .product-ui-ready .ui-pseudocode-line {
   display: block;
   position: relative;

@@ -18910,12 +18910,7 @@
     {
       "path": "tests/ux-review-55-search-relevance.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 7 - top Omnibox dropdown prepends goal bridge row at top and ranks matched functions by 5.5 relevance scorer",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ux-search-xref-explorer-reliability.test.mjs",

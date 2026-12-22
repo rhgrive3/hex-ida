@@ -2679,7 +2679,15 @@ class CPrinter {
         return;
       }
     }
-    const CType src = printed_type(rhs);
+    CType src = printed_type(rhs);
+    // REG-NOT-ADDRESS (test_complement_address, corpus v1 #4606): uses of
+    // v562 as a pointer do not change the type of ~(uint64_t)v553. Recover
+    // the integer type before applying the existing LP64 assignment rule.
+    if (rhs && rhs->kind == CEXPR_UNARY && rhs->op == CUN_BIT_NOT &&
+        is_data_ptr(dst) && is_data_ptr(src)) {
+      const CType actual = exact_emitted_c_type(rhs, depth);
+      if (is_gp_int(actual) && actual.width_bits == 64u) src = actual;
+    }
     if (assignment_needs_x0_cast_with_src(dst, src, rhs)) {
       // Avoid redundant double casts such as `(uint64_t)((uint32_t*)sub_A())`,
       // but never drop narrowing or bool-normalizing site casts (e.g.

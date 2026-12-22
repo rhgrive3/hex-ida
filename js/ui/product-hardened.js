@@ -1,4 +1,4 @@
-import { groupReportRows, reportSections } from './auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
@@ -6,7 +6,7 @@ import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOf
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
-import { menu } from '../ui.js';
+import { menu, toast } from '../ui.js';
 
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
@@ -600,6 +600,28 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           actions.append(inCodeRegion(app, target)
             ? uiButton(text('該当関数を開く', 'Open function'), { cls:'ui-primary-action', onClick:() => router.navigate(`/function/${target.toString()}/overview`) })
             : uiButton(text('この場所を開く', 'Open this location'), { cls:'ui-primary-action', onClick:() => router.navigate(`/code/${target.toString()}`) }));
+        }
+        const preset = reportPreset(claim.source);
+        if (preset) {
+          const file = app.store.get('fileInfo');
+          const gen = app.backend?.gen;
+          const current = () => !disposed && !signal?.aborted && gen === app.backend?.gen
+            && file && file === app.store.get('fileInfo');
+          const investigate = uiButton(text('個別に調べる', 'Investigate goal'), {
+            cls:'ui-secondary-action',
+            onClick:async () => {
+              investigate.disabled = true;
+              try {
+                const panels = await import('../panels.js');
+                if (current()) panels.showCandidates(app, preset);
+              } catch {
+                if (current()) toast(text('候補を表示できませんでした。', 'Could not show candidates.'));
+              } finally {
+                investigate.disabled = false;
+              }
+            },
+          });
+          actions.append(investigate);
         }
         actions.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
         c.body.append(actions);

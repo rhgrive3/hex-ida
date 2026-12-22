@@ -50,3 +50,28 @@ test('withLineNotes fills only missing notes', () => {
   assert.equal(out[1].note, 'kept');
   assert.equal(out[2].note, undefined);
 });
+
+test('reading notes follow the actual control flow and selected return value', () => {
+  assert.match(ja('for (;;) {'), /終了条件がない/);
+  assert.match(ja('for (i = init("x;"); ; ++i) {'), /終了条件がない/);
+  assert.match(ja('for (i = 0; ; ++i) {'), /終了条件がない/);
+  assert.match(ja('while (1) {'), /終了条件がない/);
+  assert.doesNotMatch(ja('for (p = head; p; p = p->next) {'), /決まった回数/);
+  assert.equal(ja('default:'), 'どの case にも当たらないとき');
+  assert.match(ja('if (p != 0 && n > 0) {'), /p が 0 でない.*かつ.*n が 0 より大きい/);
+  assert.match(ja('if (a == 0 || b == 0) {'), /a が 0.*または.*b が 0/);
+  assert.doesNotMatch(ja('if (a || b && c) {'), /または|かつ/);
+  assert.match(ja('return a > b ? a : b;'), /a が b より大きいときは a.*それ以外は b/);
+  assert.match(explainDecompiledLine('return ok ? left : right;').en, /return left.*otherwise right/);
+  assert.match(ja('return (uint32_t)x;'), /uint32_t/);
+});
+
+test('reading notes distinguish a loaded value from its address and from later arithmetic', () => {
+  assert.match(ja('v1 = *p;'), /p が指す場所から.*v1/);
+  assert.match(ja('uint32_t v1 = *p;'), /p が指す場所から.*v1/);
+  assert.match(ja('*p = 0;'), /p が指す場所に 0 を書き込む/);
+  assert.match(ja('return *p;'), /p が指す場所から.*返す/);
+  assert.match(ja('return *(uint32_t*)p;'), /4 バイト.*返す/);
+  assert.doesNotMatch(ja('v1 = *(uint32_t*)p + 4;'), /p \+ 4 の場所/);
+  assert.doesNotMatch(ja('return *p + 1;'), /p が指す場所から値を読んで返す/);
+});

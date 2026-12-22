@@ -445,6 +445,15 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     await detail.locator('.ui-lead').first().waitFor();
     check(label + ': goal detail includes field and reasons',
       (await detail.innerText()).includes('BattleManager') && await detail.locator('.ui-lead').count() >= 3);
+    // REG-RESULT-INVESTIGATION: compare a goal's candidates without
+    // having to retype a translated title or leave the selected finding.
+    const compare = detail.getByRole('button', { name:ja ? '個別に調べる' : 'Investigate goal', exact:true });
+    await compare.tap({ timeout:3000 });
+    await guide.getByText(ja ? '関数候補一覧' : 'Ranked function candidates', { exact:true }).waitFor();
+    check(label + ': the detail opens the original preset',
+      await page.evaluate(() => window.__app.lastGoal?.id === 'hp' && window.__app.lastGoal?.isPreset === true));
+    await guide.locator('.sheet-done').tap();
+    check(label + ': closing the candidates keeps the current finding', await detail.isVisible());
     // Same name and bytes, opened as a regular file: no practice-only UI.
     await page.evaluate(async () => {
       const { makeSampleFile } = await import('/js/sample.js');
