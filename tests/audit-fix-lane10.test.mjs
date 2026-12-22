@@ -151,10 +151,12 @@ test('A10-11: build-glibc-arm64-struct classifies LDR (literal) as 9 (LDR), not 
   assert.equal(classifyArm64Insn(0xf9000000), 8); // STR x0, [x0]
 });
 
-test('A10-12: .circleci/config.yml removes || echo false-PASS in phase7/phase8 ownership jobs', () => {
-  const cfg = fs.readFileSync(path.join(ROOT, '.circleci/config.yml'), 'utf8');
-  assert.doesNotMatch(cfg, /phase7-ownership\.mjs[^\n]*\|\|\s*echo/);
-  assert.doesNotMatch(cfg, /phase8-ownership\.mjs[^\n]*\|\|\s*echo/);
+test('A10-12: no ownership lane entry point has a || echo false-PASS', () => {
+  for (const file of ['.circleci/config.yml', 'scripts/ci/lanes/phase-ownership.sh', '.github/workflows/phase7-ownership.yml', '.github/workflows/phase8-ownership.yml']) {
+    const cfg = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    assert.doesNotMatch(cfg, /ownership\.(?:mjs|sh)[^\n]*\|\|\s*(?:echo|true)/);
+    assert.doesNotMatch(cfg, /"\$validator"[^\n]*\|\|/);
+  }
 });
 
 test('A10-13: architecture-neutrality detects register/flag leaks in hyphenated subtraction expressions', () => {

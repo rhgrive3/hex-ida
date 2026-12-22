@@ -163,9 +163,11 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   const circle = read('.circleci/config.yml');
   assert.match(circle, /universal-platform-verify:[\s\S]*?circleci-impact\.sh pr-only/);
   const universal = read('.github/workflows/universal-platform.yml');
-  for (const path of ['package-lock.json', '.circleci/config.yml', 'scripts/ci/circleci-impact.sh', 'package.json', 'js/binary/**']) {
+  for (const path of ['package-lock.json', '.circleci/config.yml', 'scripts/ci/circleci-impact.sh', 'scripts/ci/lanes/universal-platform-verify.sh', 'package.json', 'js/binary/**']) {
     assert.ok(universal.includes(`      - '${path}'`), `main handoff must cover ${path}`);
   }
+  for (const provider of [circle, universal]) assert.match(provider, /bash scripts\/ci\/lanes\/universal-platform-verify\.sh/);
+  assert.ok(circle.includes('scripts/ci/lanes/universal-platform-verify\\.sh$|'), 'lane edits must run the CircleCI PR suite');
   assert.ok(!universal.includes("      - 'docs/**'"));
   assert.match(quality, /Restore & warm quality ccache \(main\)\n\s+if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
 });

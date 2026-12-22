@@ -16,8 +16,8 @@ export const REQUIRED_STATUS_CONTEXTS = Object.freeze([
   'ci/circleci: agent-loop-resilience',
   'ci/circleci: issue-2528-canonical-claims',
   'ci/circleci: ai-eval-contract',
-  // 'ci/circleci: phase7-ownership' is no longer required: the CircleCI job is
-  // manual only and does not run automatically on each push.
+  // 'ci/circleci: phase7-ownership' is not required: that CircleCI job is retired.
+  // Manual runs use .github/workflows/phase7-ownership.yml.
 ]);
 
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);

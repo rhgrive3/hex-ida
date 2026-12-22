@@ -17,18 +17,34 @@ All jobs run under the `ci` workflow and configure HTTPS checkout via
 | `agent-loop-resilience` | `cimg/node:22.23` | `main-and-branch` | `tests/dev-agent/agent-loop-trigger-coverage.mjs`, `tests/dev-agent/agent-loop-resilience.mjs` | `.github/workflows/agent-loop-resilience.yml` (`workflow_dispatch` fallback) |
 | `issue-2528-canonical-claims` | `cimg/node:22.23` | `pr-only` | `tests/issue-2528-canonical-claims.mjs` | `.github/workflows/issue-2528-canonical-claims.yml` (`workflow_dispatch` fallback) |
 | `ai-eval-contract` | `cimg/node:22.23` | `main-and-branch` | `tests/ai-eval/workflow-trigger.mjs`, `tests/ai-eval/selftest.mjs`, `tests/ai-eval/grade.mjs` (example trace + `--require-all` rejection) | `.github/workflows/ai-eval-contract.yml` (`workflow_dispatch` fallback) |
-| `phase7-ownership` | `cimg/node:22.23` | `pr-only` | `tools/validation/phase7-ownership.mjs --check-manifest`, exact ownership inventory validation, forbidden-path negative check | `.github/workflows/phase7-ownership.yml` (`workflow_dispatch` fallback) |
-| `phase8-ownership` | `cimg/node:22.23` | `pr-only` | `tools/validation/phase8-ownership.mjs --check-manifest`, exact ownership inventory validation, forbidden/out-of-lane negative checks | `.github/workflows/phase8-ownership.yml` (`workflow_dispatch` fallback) |
 | `universal-platform-verify` | `cimg/node:22.23` | `main-and-branch` | `tests/capability-maturity.mjs`, `tests/issue-495-elf-relocation-budget.mjs`, `tests/issue-513-elf-symbol-budget.mjs`, `npm run binary:test`, `npm run binary:gate` | `.github/workflows/universal-platform.yml` (runs on `push` / `workflow_dispatch`) |
 | `universal-platform-benchmark` | `cimg/node:22.23` | `pr-only` (requires `universal-platform-verify`) | `npm run fixtures:fetch`, `npm run fixtures:check`, `npm run binary:benchmark`, `tools/benchmark/compare.mjs`, stores `universal-platform-benchmark.json` | `.github/workflows/universal-platform.yml` (workflow triggers on `push` to `main` / `workflow_dispatch`; `benchmark` job runs on `workflow_dispatch`) |
 
 For the offloaded lanes (`migration-guardrails`, `agent-loop-resilience`,
-`issue-2528-canonical-claims`, `ai-eval-contract`, `phase7-ownership`,
-`phase8-ownership`), the GitHub Actions workflows retain their automatic event
+`issue-2528-canonical-claims`, `ai-eval-contract`), the GitHub Actions workflows retain their automatic event
 triggers with a job-level `if: ${{ github.event_name == 'workflow_dispatch' }}`
 guard. Automatic GitHub events therefore resolve as `skipped` without
 allocating a GitHub-hosted runner, while manual `workflow_dispatch` executes
 the full fallback job.
+
+The Phase 7/8 ownership jobs are retired from CircleCI; no workflow scheduled
+them. `.github/workflows/phase7-ownership.yml` and `phase8-ownership.yml` stay as
+manual exact-SHA runs.
+
+### One command sequence per lane (`scripts/ci/lanes/`)
+
+A multi-command lane that both providers run lives in one script, so the copies
+cannot drift. Provider files keep only triggers, setup and impact routing.
+
+| Script | Callers |
+| --- | --- |
+| `phase-ownership.sh 7\|8` | GitHub manual ownership workflows |
+| `ai-eval-contract.sh` | CircleCI `ai-eval-contract`, GitHub `ai-eval-contract.yml` |
+| `universal-platform-verify.sh` | CircleCI `universal-platform-verify`, GitHub `universal-platform.yml` |
+
+To admit an exact cross-lane branch, add it to `CROSS_LANE_ROUTES` in
+`tools/validation/phase7/cross-lane-inventory.mjs` or the Phase 8 equivalent; the
+lane script reads that table. Every ownership violation fails the lane.
 
 ## Impact routing (`scripts/ci/circleci-impact.sh`)
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { BASE, HEAD, LANE, githubWorkflow, ownershipLaneTrace, runOwnershipLane } from '../../ci/support/ownership-lane.mjs';
 
 import {
   CROSS_LANE_ROUTES,
@@ -8,7 +8,6 @@ import {
 } from '../../../tools/validation/phase8/cross-lane-inventory.mjs';
 
 const BRANCH = 'fix/main-gate-recovery-20260913';
-const CONFIG = readFileSync('.circleci/config.yml', 'utf8');
 const PHASE8_FILES = [
   '.github/workflows/phase8-ownership.yml',
   'tests/phase8/abi/hex-c3-02-boundaries.test.mjs',
@@ -44,22 +43,20 @@ test('the gate-repair route rejects an unregistered or extra foreign path', () =
   );
 });
 
-test('CircleCI derives the Phase 8 subset through the exact route helper', () => {
-  const routeIndex = CONFIG.indexOf(
-    `            elif [ "\${CIRCLE_BRANCH:-}" = 'fix/main-gate-recovery-20260913' ]; then`,
-  );
-  assert.notEqual(routeIndex, -1);
-  const helperIndex = CONFIG.indexOf('node tools/validation/phase8/cross-lane-inventory.mjs', routeIndex);
-  const validatorIndex = CONFIG.indexOf('node tools/validation/phase8-ownership.mjs --files-json "$FILES_JSON"', routeIndex);
-  assert.ok(helperIndex > routeIndex);
-  assert.ok(validatorIndex > helperIndex);
-  const fallback = readFileSync('.github/workflows/phase8-ownership.yml', 'utf8');
-  const fallbackRouteIndex = fallback.indexOf('fix/main-gate-recovery-20260913');
-  const fallbackHelperIndex = fallback.indexOf('node tools/validation/phase8/cross-lane-inventory.mjs', fallbackRouteIndex);
-  const fallbackValidatorIndex = fallback.indexOf('node tools/validation/phase8-ownership.mjs --files-json "$FILES_JSON"', fallbackRouteIndex);
-  assert.ok(fallbackRouteIndex >= 0);
-  assert.ok(fallbackHelperIndex > fallbackRouteIndex);
-  assert.ok(fallbackValidatorIndex > fallbackHelperIndex);
+test('the Phase 8 subset is derived through the exact route helper', () => {
+  for (const via of [LANE, githubWorkflow(8)]) {
+    const trace = ownershipLaneTrace(8, BRANCH, via);
+    const helper = trace.indexOf(`node tools/validation/phase8/cross-lane-inventory.mjs --branch "${BRANCH}" --base-sha "${BASE}" --head-sha "${HEAD}"`);
+    const validator = trace.indexOf('node tools/validation/phase8-ownership.mjs --files-json "PROJECTED"');
+    assert.notEqual(helper, -1);
+    assert.ok(helper >= 0);
+    assert.ok(validator > helper, 'the complete inventory is validated before its projection');
+    assert.equal(runOwnershipLane(8, BRANCH, { via, fail: 'cross-lane-inventory.mjs' }).status, 1);
+    assert.equal(runOwnershipLane(8, 'feature/ordinary', { via, fail: '--base-sha' }).status, 1, 'an ownership violation must fail the lane');
+  }
+  for (const route of Object.keys(CROSS_LANE_ROUTES)) {
+    assert.ok(ownershipLaneTrace(8, route).includes(`cross-lane-inventory.mjs --branch "${route}"`), `${route} must be wired`);
+  }
 });
 
 console.log('phase8 cross-lane ownership routing: PASS');
@@ -87,18 +84,16 @@ test('Jev real-game integration projects its native repair and rejects foreign d
   assert.throws(() => validateCrossLaneInventory(branch, foreign), /no Phase 8-owned paths/);
 });
 
-test('Jev real-game ownership uses the same projection in CircleCI and GitHub fallback', () => {
+test('Jev real-game ownership uses the same projection in the lane and GitHub fallback', () => {
   const branch = 'integration/jev-realgame-final';
-  const route = CONFIG.indexOf(`            elif [ "\${CIRCLE_BRANCH:-}" = '${branch}' ]; then`);
-  assert.ok(route >= 0);
-  const helper = CONFIG.indexOf('node tools/validation/phase8/cross-lane-inventory.mjs', route);
-  const validator = CONFIG.indexOf('node tools/validation/phase8-ownership.mjs --files-json "$FILES_JSON"', route);
-  assert.ok(helper > route && validator > helper);
-  const fallback = readFileSync('.github/workflows/phase8-ownership.yml', 'utf8');
-  const fallbackRoute = fallback.indexOf(`elif [[ "$HEAD_REF" == "${branch}" ]]`);
-  const fallbackHelper = fallback.indexOf('node tools/validation/phase8/cross-lane-inventory.mjs', fallbackRoute);
-  const fallbackValidator = fallback.indexOf('node tools/validation/phase8-ownership.mjs --files-json "$FILES_JSON"', fallbackRoute);
-  assert.ok(fallbackRoute >= 0 && fallbackHelper > fallbackRoute && fallbackValidator > fallbackHelper);
+  for (const via of [LANE, githubWorkflow(8)]) {
+    const trace = ownershipLaneTrace(8, branch, via);
+    const helper = trace.indexOf(`node tools/validation/phase8/cross-lane-inventory.mjs --branch "${branch}" --base-sha "${BASE}" --head-sha "${HEAD}"`);
+    const validator = trace.indexOf('node tools/validation/phase8-ownership.mjs --files-json "PROJECTED"');
+    assert.notEqual(helper, -1);
+    assert.ok(helper >= 0);
+    assert.ok(validator > helper, 'the complete inventory is validated before its projection');
+  }
 });
 
 
@@ -133,9 +128,9 @@ test('#8936 issue batch uses an exact Phase 8 cross-lane route', () => {
     /no Phase 8-owned paths/,
     'the #8936 route must fail closed without Phase 8 evidence',
   );
-  assert.ok(CONFIG.includes(branch), 'CircleCI must route the #8936 subset');
-  const fallback = readFileSync('.github/workflows/phase8-ownership.yml', 'utf8');
-  assert.ok(fallback.includes(branch), 'the GitHub fallback must route the #8936 subset');
+  assert.ok(ownershipLaneTrace(8, branch).includes(`cross-lane-inventory.mjs --branch "${branch}"`), 'the lane must route the #8936 subset');
+  const fallback = ownershipLaneTrace(8, branch, githubWorkflow(8));
+  assert.ok(fallback.includes(`cross-lane-inventory.mjs --branch "${branch}"`), 'the GitHub fallback must route the #8936 subset');
 });
 
 test('#8702 root regression runner uses an exact Phase 8 cross-lane route', () => {
@@ -168,9 +163,9 @@ test('#8702 root regression runner uses an exact Phase 8 cross-lane route', () =
     /no Phase 8-owned paths/,
     'the #8702 route must fail closed without Phase 8 evidence',
   );
-  assert.ok(CONFIG.includes(branch), 'CircleCI must route the #8702 subset');
-  const fallback = readFileSync('.github/workflows/phase8-ownership.yml', 'utf8');
-  assert.ok(fallback.includes(branch), 'the GitHub fallback must route the #8702 subset');
+  assert.ok(ownershipLaneTrace(8, branch).includes(`cross-lane-inventory.mjs --branch "${branch}"`), 'the lane must route the #8702 subset');
+  const fallback = ownershipLaneTrace(8, branch, githubWorkflow(8));
+  assert.ok(fallback.includes(`cross-lane-inventory.mjs --branch "${branch}"`), 'the GitHub fallback must route the #8702 subset');
 });
 
 test('agy issue follow-up uses an exact Phase 8 cross-lane route', () => {
@@ -205,9 +200,9 @@ test('agy issue follow-up uses an exact Phase 8 cross-lane route', () => {
     /no Phase 8-owned paths/,
     'the agy route must fail closed without Phase 8 evidence',
   );
-  assert.ok(CONFIG.includes(branch), 'CircleCI must route the agy subset');
-  const fallback = readFileSync('.github/workflows/phase8-ownership.yml', 'utf8');
-  assert.ok(fallback.includes(branch), 'the GitHub fallback must route the agy subset');
+  assert.ok(ownershipLaneTrace(8, branch).includes(`cross-lane-inventory.mjs --branch "${branch}"`), 'the lane must route the agy subset');
+  const fallback = ownershipLaneTrace(8, branch, githubWorkflow(8));
+  assert.ok(fallback.includes(`cross-lane-inventory.mjs --branch "${branch}"`), 'the GitHub fallback must route the agy subset');
 });
 
 test('Dependabot workflow group uses an exact Phase 8 cross-lane route', () => {
@@ -227,9 +222,9 @@ test('Dependabot workflow group uses an exact Phase 8 cross-lane route', () => {
     () => validateCrossLaneInventory(branch, [...inventory, 'js/ui/unrelated.js']),
     /unexpected foreign paths|outside-lane|forbidden/,
   );
-  assert.ok(CONFIG.includes(branch));
-  const fallback = readFileSync('.github/workflows/phase8-ownership.yml', 'utf8');
-  assert.ok(fallback.includes(branch));
+  assert.ok(ownershipLaneTrace(8, branch).includes(`cross-lane-inventory.mjs --branch "${branch}"`));
+  const fallback = ownershipLaneTrace(8, branch, githubWorkflow(8));
+  assert.ok(fallback.includes(`cross-lane-inventory.mjs --branch "${branch}"`));
 });
 
 
@@ -251,9 +246,9 @@ test('#9229 G emitter repair uses an exact Phase 8 cross-lane route', () => {
     () => validateCrossLaneInventory(branch, [...owned, ...foreign, 'js/ui/__undeclared_9229.js']),
     /unexpected foreign paths/,
   );
-  assert.ok(CONFIG.includes(branch));
-  const fallback = readFileSync('.github/workflows/phase8-ownership.yml', 'utf8');
-  assert.ok(fallback.includes(branch));
+  assert.ok(ownershipLaneTrace(8, branch).includes(`cross-lane-inventory.mjs --branch "${branch}"`));
+  const fallback = ownershipLaneTrace(8, branch, githubWorkflow(8));
+  assert.ok(fallback.includes(`cross-lane-inventory.mjs --branch "${branch}"`));
 });
 
 
@@ -324,5 +319,5 @@ test('#9263 performance indexing branch uses an exact Phase 8 cross-lane route',
     () => validateCrossLaneInventory(branch, [...owned, ...foreign, 'js/ui/__undeclared_9263.js']),
     /unexpected foreign paths/,
   );
-  assert.ok(CONFIG.includes(`            elif [ "\${CIRCLE_BRANCH:-}" = '${branch}' ]; then`), 'CircleCI must route the #9263 Phase 8 subset');
+  assert.ok(ownershipLaneTrace(8, branch).includes(`cross-lane-inventory.mjs --branch "${branch}"`), 'the lane must route the #9263 Phase 8 subset');
 });
