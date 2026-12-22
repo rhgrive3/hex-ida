@@ -10,6 +10,7 @@
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
 import { recordFallback } from './core/wasm-telemetry.js';
+import { lruGet, lruSet } from './cache/lru.js';
 import { attachTouchLongPress } from './ui/primitives.js';
 import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
@@ -2050,26 +2051,6 @@ function makeAccessScanner(app, region, signal = null) {
  */
 const PINNED_CACHE_MAX_ENTRIES = 128;
 const ROLE_CACHE_MAX_ENTRIES = 4096;
-
-function lruGet(map, key) {
-  if (!map || !map.has(key)) return undefined;
-  const val = map.get(key);
-  map.delete(key);
-  map.set(key, val);
-  return val;
-}
-
-function lruSet(map, key, value, maxEntries, canEvict = null) {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  if (map.size <= maxEntries) return;
-  for (const [k, v] of map) {
-    if (map.size <= maxEntries) break;
-    if (k === key) continue;
-    if (canEvict && !canEvict(v)) continue;
-    map.delete(k);
-  }
-}
 
 async function pinnedFor(app, goal, ctx) {
   if (!goal) return null;

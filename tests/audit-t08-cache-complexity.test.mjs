@@ -5,6 +5,8 @@ import { resolve } from 'node:path';
 
 import { InvestigationService } from '../js/analysis/investigation-service.js';
 import { ProgramIndex } from '../js/program.js';
+import { lruGet, lruSet } from '../js/cache/lru.js';
+import { App } from '../js/app.js';
 
 function makeStringScanApp(regionCount = 12) {
   const regions = [];
@@ -54,9 +56,10 @@ test('T08-1a: continueStrings does not accumulate settled strings-continue entri
   }
   assert.ok(steps >= 5, `expected multiple continuation steps, got ${steps}`);
   const continueKeys = [...service.shared.keys()].filter((k) => k.startsWith('strings-continue:'));
-  assert.ok(
-    continueKeys.length <= 1,
-    `expected at most 1 strings-continue entry in shared cache, got ${continueKeys.length}: ${continueKeys.slice(0, 5).join(', ')}`
+  assert.equal(
+    continueKeys.length,
+    0,
+    `expected 0 strings-continue entries after completion, got ${continueKeys.length}: ${continueKeys.slice(0, 5).join(', ')}`
   );
 });
 
@@ -169,6 +172,15 @@ function makeLargeProgram({ numFunctions = 500, numEdges = 5000 } = {}) {
     nameAt: (addr) => {
       const idx = Number((addr - 0x100000n) / 0x100n);
       return idx >= 0 && idx < numFunctions ? names[idx] : null;
+    },
+    functionCount: numFunctions,
+    functionStartAt: (addr) => {
+      const idx = Number((addr - 0x100000n) / 0x100n);
+      return idx >= 0 && idx < numFunctions ? fnAddrs[idx] : null;
+    },
+    functionAt: (addr) => {
+      const idx = Number((addr - 0x100000n) / 0x100n);
+      return idx >= 0 && idx < numFunctions ? { start: fnAddrs[idx], end: fnEnds[idx], name: names[idx] } : null;
     },
   };
   const indirectResolvedCalls = [];
@@ -316,52 +328,197 @@ test('T08-2b: ProgramIndex secondary indices benchmark (5000 indirect + 5000 vta
   assert.ok(speedup >= 3, `expected secondary indices >= 3x faster than linear scan, got ${speedup.toFixed(2)}x (linear=${linearMs.toFixed(2)}ms, indexed=${indexedMs.toFixed(2)}ms)`);
 });
 
-test('T08-3: panels-base.js bounds app.pinnedCache and program.roleCache with LRU eviction', () => {
-  const src = readFileSync(resolve('js/panels-base.js'), 'utf8');
-  assert.ok(
-    /PINNED_CACHE_MAX_ENTRIES|lruSet\(/.test(src),
-    'expected bounded LRU eviction policy for app.pinnedCache in js/panels-base.js'
-  );
-  assert.ok(
-    /ROLE_CACHE_MAX_ENTRIES|lruSet\(/.test(src),
-    'expected bounded LRU eviction policy for program.roleCache in js/panels-base.js'
-  );
+test('T08-1e: ensureMetadata retries when a settled metadata cache entry has null value', async () => {
+  let objcAttempts = 0;
+  const app = {
+    backend: { gen: 1 },
+    store: { get: (k) => (k === 'sliceIndex' ? 0 : null) },
+    fields: null,
+    objcModel: null,
+    swiftModel: null,
+    ensureObjc: async () => {
+      objcAttempts++;
+      app.objcModel = { classes: [{ name: 'Recovered' }] };
+      return app.objcModel;
+    },
+  };
+  const service = new InvestigationService(app);
+  // Seed a settled null entry directly for the current epoch
+  service.shared.set('metadata:1', {
+    settled: true,
+    value: null,
+    waiters: 0,
+    controller: new AbortController(),
+    promise: Promise.resolve(null),
+  });
+
+  const res = await service.ensureMetadata();
+  assert.equal(res.complete, true, 'ensureMetadata must retry when settled value is null');
+  assert.equal(objcAttempts, 1, 'ensureObjc must have been invoked after null settled entry');
 });
 
-test('T08-4: app.js clears _v6AutoDeferTimer on forgetSemantics and openSeq transitions', () => {
-  const src = readFileSync(resolve('js/app.js'), 'utf8');
-  // Check forgetSemantics(dropCache) clears _v6AutoDeferTimer
-  const forgetIdx = src.indexOf('forgetSemantics(dropCache)');
-  assert.ok(forgetIdx >= 0, 'forgetSemantics method must exist');
-  const forgetBlock = src.slice(forgetIdx, forgetIdx + 1200);
-  assert.match(
-    forgetBlock,
-    /clearTimeout\(this\._v6AutoDeferTimer\)|_clearV6AutoDeferTimer\(\)/,
-    'forgetSemantics(true) must clear _v6AutoDeferTimer'
-  );
+test('T08-2c: ProgramIndex protects secondary indices against in-place mutation, constant-length replacement, and indexes item.addr unowned sites', () => {
+  const { program, fnAddrs } = makeLargeProgram({ numFunctions: 20, numEdges: 0 });
+  const caller = fnAddrs[1];
+  const oldTarget = fnAddrs[2];
+  const newTarget = fnAddrs[3];
+  const inputIndirect = [
+    { addr: caller + 0x10n, to: oldTarget, how: 'unowned-addr-only' }, // no from/caller, only addr
+  ];
+  const inputVtable = [
+    { caller, site: caller + 0x20n, vtableAddr: 0x900000n, slotIndex: 0, target: oldTarget, uniqueOverride: true },
+  ];
 
-  // Check openSeq transition clears _v6AutoDeferTimer
-  const openSeqIdx = src.indexOf('this._openSequence = (this._openSequence || 0) + 1;\n    const openSeq = this._openSequence;');
-  assert.ok(openSeqIdx >= 0, 'openFile openSeq transition must exist');
-  const openSeqBlock = src.slice(openSeqIdx, openSeqIdx + 600);
-  assert.match(
-    openSeqBlock,
-    /clearTimeout\(this\._v6AutoDeferTimer\)|_clearV6AutoDeferTimer\(\)/,
-    'openSeq transition must clear _v6AutoDeferTimer'
-  );
+  program.attachStructuralIndirectData({
+    indirectResolvedCalls: inputIndirect,
+    vtableCallSites: inputVtable,
+  });
 
-  // Check timer callback guards on openSeq and clears reference
-  const timerIdx = src.indexOf('this._v6AutoDeferTimer = setTimeout(');
-  assert.ok(timerIdx >= 0, 'setTimeout for _v6AutoDeferTimer must exist');
-  const timerBlock = src.slice(timerIdx, timerIdx + 320);
-  assert.match(
-    timerBlock,
-    /openSeq\s*===\s*this\._openSequence/,
-    '_v6AutoDeferTimer callback must guard on openSeq === this._openSequence'
-  );
-  assert.match(
-    timerBlock,
-    /this\._v6AutoDeferTimer\s*=\s*null/,
-    '_v6AutoDeferTimer callback must null out timer handle on fire'
-  );
+  // 1. Caller mutating original input array must NOT affect ProgramIndex
+  inputIndirect[0] = { addr: caller + 0x10n, to: newTarget, how: 'mutated-external' };
+  inputVtable[0] = { caller, site: caller + 0x20n, vtableAddr: 0x900000n, slotIndex: 0, target: newTarget, uniqueOverride: true };
+
+  const callersOld = program.callersOf(oldTarget, { include: ['indirect-resolved', 'vtable-slot'] });
+  assert.equal(callersOld.length, 1, 'external input mutation must not corrupt indexed entries');
+  assert.equal(callersOld[0].count, 2, 'both indirect-resolved and uniqueOverride vtable edges must be counted');
+  assert.equal(program.callersOf(newTarget, { include: ['indirect-resolved', 'vtable-slot'] }).length, 0);
+
+  // Unowned item.addr-only entry must be discoverable via calleesOf too
+  const calleesOld = program.calleesOf(caller, { include: ['indirect-resolved', 'vtable-slot'] });
+  assert.ok(calleesOld.some((e) => e.to === oldTarget && e.kind === 'indirect-resolved' && e.site === caller + 0x10n));
+
+  // 2. Direct in-place mutation of exposed array must fail loudly (frozen snapshot)
+  assert.throws(() => {
+    program.indirectResolvedCalls[0] = { from: caller, site: caller + 0x10n, to: newTarget };
+  }, TypeError, 'indirectResolvedCalls snapshot must be frozen against silent in-place mutation');
+  assert.throws(() => {
+    program.vtableCallSites[0] = { caller, site: caller + 0x20n, vtableAddr: 0x900000n, slotIndex: 0, target: newTarget };
+  }, TypeError, 'vtableCallSites snapshot must be frozen against silent in-place mutation');
+
+  // 3. Replacement with a DIFFERENT array of the exact SAME length must invalidate index via setter + revision
+  program.indirectResolvedCalls = [{ from: caller, site: caller + 0x10n, to: newTarget, how: 'replaced-same-len' }];
+  program.vtableCallSites = [{ caller, site: caller + 0x20n, vtableAddr: 0x900000n, slotIndex: 0, target: newTarget, uniqueOverride: true }];
+
+  assert.equal(program.callersOf(oldTarget, { include: ['indirect-resolved', 'vtable-slot'] }).length, 0, 'old target must disappear after constant-length replacement');
+  const callersNew = program.callersOf(newTarget, { include: ['indirect-resolved', 'vtable-slot'] });
+  assert.equal(callersNew.length, 1, 'new target must appear immediately after constant-length replacement');
+  assert.equal(callersNew[0].count, 2, 'both updated edges must be counted');
+  const calleesNew = program.calleesOf(caller, { include: ['indirect-resolved', 'vtable-slot'] });
+  assert.equal(calleesNew.length, 1);
+  assert.equal(calleesNew[0].count, 2);
+  assert.equal(calleesNew[0].to, newTarget);
+
+  // 4. Explicit public invalidateIndirectIndices() returns this
+  assert.strictEqual(program.invalidateIndirectIndices(), program);
+});
+
+test('T08-3: panels-base.js lruGet/lruSet enforce cap, LRU eviction order, canEvict protection, and null-value hits', () => {
+  const panelsSrc = readFileSync(resolve('js/panels-base.js'), 'utf8');
+  assert.match(panelsSrc, /const PINNED_CACHE_MAX_ENTRIES\s*=\s*128;/);
+  assert.match(panelsSrc, /const ROLE_CACHE_MAX_ENTRIES\s*=\s*4096;/);
+  assert.match(panelsSrc, /import\s*\{\s*lruGet\s*,\s*lruSet\s*\}\s*from\s*'\.\/cache\/lru\.js';/);
+
+  // 1. LRU eviction order + cap enforcement
+  const roleCache = new Map();
+  lruSet(roleCache, 'a', { role: 'A' }, 3);
+  lruSet(roleCache, 'b', { role: 'B' }, 3);
+  lruSet(roleCache, 'c', { role: 'C' }, 3);
+  // Touch 'a' so 'b' becomes least-recently-used
+  assert.deepEqual(lruGet(roleCache, 'a'), { role: 'A' });
+  lruSet(roleCache, 'd', { role: 'D' }, 3);
+  assert.equal(roleCache.size, 3);
+  assert.equal(roleCache.has('b'), false, 'least-recently-used entry b must be evicted');
+  assert.equal(roleCache.has('a'), true, 'refreshed entry a must remain');
+  assert.equal(roleCache.has('c'), true);
+  assert.equal(roleCache.has('d'), true);
+
+  // 2. null-value cache hit returns null (not undefined) and refreshes recency
+  const nullCache = new Map();
+  lruSet(nullCache, 'n1', null, 2);
+  lruSet(nullCache, 'n2', { ok: true }, 2);
+  assert.strictEqual(lruGet(nullCache, 'n1'), null, 'null-value hit must return null');
+  assert.strictEqual(lruGet(nullCache, 'missing'), undefined, 'cache miss must return undefined');
+  lruSet(nullCache, 'n3', { ok: 3 }, 2);
+  assert.equal(nullCache.has('n1'), true, 'refreshed null-value entry must survive eviction');
+  assert.equal(nullCache.has('n2'), false, 'older entry n2 must be evicted after null hit refreshed n1');
+
+  // 3. canEvict protection for pinnedCache-style active waiters / unsettled entries
+  const pinnedCache = new Map();
+  const canEvict = (e) => e.settled && e.waiters === 0;
+  lruSet(pinnedCache, 'active', { settled: false, waiters: 1 }, 2, canEvict);
+  lruSet(pinnedCache, 'idle', { settled: true, waiters: 0 }, 2, canEvict);
+  lruSet(pinnedCache, 'newest', { settled: true, waiters: 0 }, 2, canEvict);
+  assert.equal(pinnedCache.size, 2);
+  assert.equal(pinnedCache.has('active'), true, 'unsettled/active entry must be protected by canEvict');
+  assert.equal(pinnedCache.has('idle'), false, 'oldest evictable entry must be evicted instead');
+  assert.equal(pinnedCache.has('newest'), true);
+});
+
+test('T08-4: app.js _clearV6AutoDeferTimer and forgetSemantics clear timer with fake timers and guard stale openSeq/abort', () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const clearedIds = [];
+  const scheduled = [];
+  let nextId = 100;
+
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextId++;
+    scheduled.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    clearedIds.push(id);
+  };
+
+  try {
+    const makeFakeApp = () => {
+      const app = Object.create(App.prototype);
+      app._v6AutoDeferTimer = null;
+      app._openSequence = 1;
+      app._lifecycleController = new AbortController();
+      app.semantic = { regionId: 'r1' };
+      app.v6 = { detach() {} };
+      app._renderAutoAnalysisStatus = () => {};
+      app.store = { set() {}, get() { return null; } };
+      app.backend = { gen: 1 };
+      app.viewer = null;
+      return app;
+    };
+
+    // 1. _clearV6AutoDeferTimer clears handle and is idempotent
+    const app1 = makeFakeApp();
+    app1._v6AutoDeferTimer = globalThis.setTimeout(() => {}, 5000);
+    const id1 = app1._v6AutoDeferTimer;
+    app1._clearV6AutoDeferTimer();
+    assert.deepEqual(clearedIds, [id1]);
+    assert.equal(app1._v6AutoDeferTimer, null);
+    app1._clearV6AutoDeferTimer();
+    assert.equal(clearedIds.length, 1, 'second _clearV6AutoDeferTimer call must be a no-op');
+
+    // 2. forgetSemantics(false) does NOT clear _v6AutoDeferTimer
+    const app2 = makeFakeApp();
+    app2._v6AutoDeferTimer = globalThis.setTimeout(() => {}, 5000);
+    const id2 = app2._v6AutoDeferTimer;
+    app2.forgetSemantics(false);
+    assert.equal(app2._v6AutoDeferTimer, id2, 'forgetSemantics(false) must preserve _v6AutoDeferTimer');
+    assert.equal(clearedIds.includes(id2), false);
+
+    // 3. forgetSemantics(true) clears and nulls _v6AutoDeferTimer
+    app2.forgetSemantics(true);
+    assert.equal(app2._v6AutoDeferTimer, null, 'forgetSemantics(true) must clear and null _v6AutoDeferTimer');
+    assert.equal(clearedIds.includes(id2), true);
+
+    // 4. Verify stale openSeq / aborted signal callback guard in app.js source & simulate execution
+    const src = readFileSync(resolve('js/app.js'), 'utf8');
+    const timerIdx = src.indexOf('this._v6AutoDeferTimer = setTimeout(');
+    assert.ok(timerIdx >= 0, 'setTimeout for _v6AutoDeferTimer must exist');
+    const timerBlock = src.slice(timerIdx, timerIdx + 360);
+    assert.match(timerBlock, /openSeq\s*===\s*this\._openSequence/);
+    assert.match(timerBlock, /!this\._lifecycleController\?\.signal\?\.aborted/);
+    assert.match(timerBlock, /this\._v6AutoDeferTimer\s*=\s*null/);
+    assert.match(src, /this\._openSequence\s*=\s*\(this\._openSequence\s*\|\|\s*0\)\s*\+\s*1;[\s\S]{0,600}_clearV6AutoDeferTimer\(\)/);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });

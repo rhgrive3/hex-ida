@@ -730,7 +730,12 @@ export class InvestigationService {
         return rows;
       });
     }
-    if (state.rows?.complete === true || state.rows?.canContinue === false) return Promise.resolve(state.rows);
+    if (state.rows?.complete === true || state.rows?.canContinue === false) {
+      for (const [k, entry] of this.shared) {
+        if (k.startsWith('strings-continue:') && entry?.settled === true) this.shared.delete(k);
+      }
+      return Promise.resolve(state.rows);
+    }
     const profile = budgetProfileKey(state.config);
     const seq = `${state.cursor.regionIndex}:${state.cursor.byteOffset}`;
     const sharedKey = `strings-continue:${epoch}:${profile}:${seq}`;
@@ -786,7 +791,13 @@ export class InvestigationService {
       });
       if (epoch === epochOf(this.app) && (/** @type {any} */ (state.rows)).complete === true) this.app.stringIndex = state.rows;
       return state.rows;
-    }, options);
+    }, options).then((rows) => {
+      if (rows && (rows.complete === true || rows.canContinue === false)) {
+        const entry = this.shared.get(sharedKey);
+        if (entry?.settled === true) this.shared.delete(sharedKey);
+      }
+      return rows;
+    });
   }
 
   async discoverFunctions(options = {}) {
@@ -896,7 +907,7 @@ export class InvestigationService {
     const epoch = this.#syncEpoch();
     const sharedKey = `metadata:${epoch}`;
     const settled = this.shared.get(sharedKey);
-    if (settled?.settled && settled.value?.complete === false) {
+    if (settled?.settled && (settled.value == null || settled.value.complete === false)) {
       this.shared.delete(sharedKey);
     }
     return this.#shared(sharedKey, async (signal) => {
