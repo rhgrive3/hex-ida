@@ -1,5 +1,15 @@
 // @ts-check
+import { goalFromPreset } from '../goals.js';
 import { canonicalClaimVerdict } from '../analysis/query/product-surface.js';
+
+// REG-RESULT-INVESTIGATION (tests/ui/browser.mjs and
+// tests/ui/investigation-candidate-presentation.test.mjs): a location
+// without an address still has a goal. Resolve its ID from the live
+// registry; never run a restored object's matchers or infer a jump.
+export function reportPreset(item) {
+  const goal = item?.goal;
+  return goal?.isPreset === true && !goal.free ? goalFromPreset(goal.id) : null;
+}
 
 // REG-AUTO-OUTCOME (tests/issue-2528-canonical-claims.mjs): the automatic
 // report lists the same pin in confirmed, pinned and a goal's .pinned.

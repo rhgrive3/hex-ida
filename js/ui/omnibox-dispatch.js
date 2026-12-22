@@ -8,6 +8,7 @@ import {
   rankSearchResults,
   scoreSearchMatch,
 } from '../ai/interaction/omnibox.js';
+import { presetLabelId } from '../goals.js';
 import { compileGoal } from '../goalc.js';
 import { addrHex } from '../format.js';
 import { asmQueryShape, looksLikeHexBytes } from './query-shape.js';
@@ -274,7 +275,7 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
  *
  * Priority order:
  *   1. Address
- *   2. Unique defined (internal) function symbol (or explicit symbol prefix)
+ *   2. Unique internal symbol unless the input is a whole preset label
  *   3. Preset goal (matchGoalForQuery)
  *   4. Compiled free-text goal (compileGoal when useful)
  *   5. Global search (functions, strings, external symbols, bookmarks)
@@ -389,7 +390,11 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   if (hasFile && parsed == null) {
     goalMatch = matchGoalForQuery(raw);
     if (goalMatch) {
-      out.push({
+      // REG-GOAL-LABEL (tests/ux-review-55-search-relevance.test.mjs):
+      // A bare label such as HP names both actions. Keep the exact function
+      // second, but never displace an explicit symbol, code search or address.
+      const labelFirst = out[0]?.exactInternal && !explicitPrefix && presetLabelId(raw) === goalMatch.id;
+      out.splice(labelFirst ? 0 : out.length, 0, {
         kind: 'investigate',
         badge: '◎',
         title: goalMatch.actionLabel,

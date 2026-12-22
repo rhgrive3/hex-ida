@@ -118,7 +118,6 @@
 | `tests/ui/decompiler-provenance-initial-jump.test.mjs` | WO-1 | 2026-12-31 | `Timeout (>15s)` |
 | `tests/userscript-version.mjs` | WO-2 | 2026-12-31 | `AssertionError [ERR_ASSERTION]: userscript must contain a numeric 1.0.<source epoch> version` |
 | `tests/ux-review-54-candidate-summary.test.mjs` | COMMON | 2026-12-31 | `Timeout (>15s)` |
-| `tests/ux-review-55-search-relevance.test.mjs` | COMMON | 2026-12-31 | `not ok 7 - top Omnibox dropdown prepends goal bridge row at top and ranks matched functions by 5.5 relevance scorer` |
 | `tests/v6-auto-beginner-e2e.test.mjs` | COMMON | 2026-12-31 | `not ok 2 - onBinaryReady has +0 ms synchronous overhead and enforces 4-case matrix, binaryKey & lazy hexdb` |
 | `tests/v6-auto-hexsig-scanner.test.mjs` | COMMON | 2026-12-31 | `not ok 5 - selects real x64 packs from dist/hexsig-hub/manifest.json when binaryMeta.arch === "amd64"` |
 | `tests/v6-auto-til-loader.test.mjs` | COMMON | 2026-12-31 | `# Error: ENOENT: no such file or directory, open '/working_dir/c_1be31357d37b7edd/repo/dist/til-hub/manifest.json'` |

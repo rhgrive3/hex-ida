@@ -191,6 +191,62 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
   assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext.pinpoint), null);
 
+  // REG-LEAD-PREVIEW: when all rows are secondary, expose one per group.
+  // Filtering also searches folded rows and restores the user's open groups.
+  sheet = await show(null, [
+    ...Array.from({ length:10 }, (_, i) => ({ addr:BigInt(16 * (i + 1)), reasons:[owner] })),
+    { addr:0x100n, structuralOnly:true },
+  ]);
+  await sheet.getByText('Ranked function candidates', { exact:true }).waitFor();
+  const visibleRows = sheet.locator('li.tappable').filter({ hasText:'0x000' }).visible();
+  assert.equal(await visibleRows.count(), 2);
+  assert.match(await visibleRows.first().innerText(), /Unverified/);
+  assert.match(await visibleRows.last().innerText(), /Structural lead/);
+  assert.doesNotMatch(await sheet.innerText(), /#1|Strongest answer/);
+  const moreNames = sheet.getByText('Name matches (9)', { exact:true });
+  await moreNames.click();
+  assert.equal(await visibleRows.count(), 11);
+  const search = sheet.getByRole('searchbox', { name:'Filter candidates' });
+  await search.fill('RENDER');
+  assert.equal(await visibleRows.count(), 1);
+  await search.fill('missing');
+  assert.equal(await visibleRows.count(), 0);
+  assert.match(await sheet.innerText(), /No matching candidates/);
+  await search.fill('');
+  assert.equal(await visibleRows.count(), 11);
+  await moreNames.click();
+  await search.fill('0x00000020');
+  await sheet.getByRole('button', { name:/Display::render/ }).click();
+  assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
+  assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext.pinpoint), null);
+
+  // REG-RESULT-INVESTIGATION: no address for an ambiguous location.
+  // It must be possible to investigate the goal without inventing a jump.
+  await page.evaluate(async () => {
+    const { closeAllSheets } = await import('/js/ui.js');
+    const { showOverview } = await import('/js/ui/panels/investigation.js');
+    const { investigationServiceFor } = await import('/js/analysis/investigation-service.js');
+    const { goalFromPreset } = await import('/js/goals.js');
+    closeAllSheets();
+    const file = {};
+    const app = { store:{ get:k => k === 'fileInfo' ? file : null } };
+    const service = investigationServiceFor(app);
+    const row = { goal:goalFromPreset('login'), top:{ kind:'location' }, verdict:'ambiguous' };
+    service.overview = async () => ({ context:{}, report:{ pinned:[row] } });
+    service.investigate = async goal => {
+      window.__investigatedId = goal.id;
+      return { ranked:{ candidates:[] } };
+    };
+    showOverview(app);
+  });
+  const overview = page.locator('#overlays .sheet:not(.parked)');
+  await overview.locator('summary').filter({ hasText:'Unverified candidates' }).click();
+  const retryGoal = overview.getByRole('button', { name:/Login.*Investigate goal/ });
+  assert.equal(await retryGoal.count(), 1);
+  await retryGoal.click();
+  await overview.getByText(/No navigable function candidates/).waitFor();
+  assert.equal(await page.evaluate(() => window.__investigatedId), 'login');
+
   const historyFixedOps = await page.evaluate(async () => {
     const { closeAllSheets } = await import('/js/ui.js');
     const { setLang } = await import('/js/i18n.js');
