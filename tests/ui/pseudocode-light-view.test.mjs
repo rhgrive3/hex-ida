@@ -377,11 +377,13 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
     });
     const mode = () => view.viewMenuItems().find(item => item.label === 'JS風に読む');
     assert.equal(mode().checked, false);
+    assert.equal(view.root.querySelector('.ui-reading-hint'), null);
     assert.equal(view.code.textContent, raw);
     mode().action();
     assert.equal(mode().checked, true);
     assert.equal(view.code.classList.contains('wrap'), true);
-    assert.equal(view.root.querySelector('.ui-reading-hint').hidden, false);
+    const legend = view.root.querySelector('.ui-reading-hint');
+    assert.equal(legend.hidden, false);
     const rows = view.code.querySelectorAll('.ui-pseudocode-line');
     assert.equal(rows.length, lines.length);
     assert.equal(rows[0].textContent, PRELUDE[0].text + '\n');
@@ -396,7 +398,8 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
     assert.match(view.code.textContent, /memory\.readUint32/);
     mode().action();
     assert.equal(view.code.textContent, raw);
-    assert.equal(view.root.querySelector('.ui-reading-hint').hidden, true);
+    assert.equal(legend.hidden, true);
+    assert.equal(view.root.querySelector('.ui-reading-hint'), null);
     assert.equal(view.code.classList.contains('wrap'), false);
     view.destroy();
   } finally { restore(); }

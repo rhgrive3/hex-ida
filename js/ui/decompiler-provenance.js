@@ -1516,7 +1516,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
     });
     addViewToggle(cleanToggle);
     addViewToggle(reading.button);
-    renderReading = () => renderActiveLines();
+    renderReading = () => {
+      // REG-READER-SLOTS: even a hidden legend displaced the code and
+      // history slots in the default view (navigation.test.mjs, view-sync).
+      if (reading.enabled) root.insertBefore(reading.hint, code);
+      else reading.hint.remove();
+      renderActiveLines();
+    };
     const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
       cls: 'ui-secondary-action',
       pressed: notesOn,
@@ -1934,9 +1940,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   if (options.hostViewMenu) {
     if (typeof toolbarAddr.before === 'function') toolbarAddr.before(foldBar);
     else controls.append(foldBar);
-    root.append(controls, reading.hint, code, status, details, history);
+    root.append(controls, code, status, details, history);
   } else {
-    root.append(controls, reading.hint, foldBar, code, status, details, history);
+    root.append(controls, foldBar, code, status, details, history);
   }
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     const initAddr = safeBigInt(options.initialAddr);
