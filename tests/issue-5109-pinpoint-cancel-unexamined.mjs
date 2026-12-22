@@ -31,4 +31,37 @@ assert.deepEqual(report.unexamined.map((g) => g.id).sort(), GOALS.map((g) => g.i
 assert.equal(report.stats.goalsExamined, 0,
   'goalsExamined must count only goals actually pinpointed, not cancelled-away ones');
 
-console.log('issue #5109 pinpoint cancel coverage: PASS');
+// REG-AUTO-GOAL-COVERAGE: with 12 candidates per preset, the old shared
+// limit stopped the default run before the final preset reached verification.
+const funcs = Array.from({ length: 12 }, (_, i) => 0x1000n + BigInt(i * 16));
+const inputs = {
+  strings: GOALS.map(({ ja, en }, i) => ({ addr: 0x8000n + BigInt(i * 256), text: ja + ' ' + en })),
+  program: {
+    ...fakeProgram,
+    functionsReferencing: () => Object.assign(funcs.map(addr => ({ addr, site: addr })), { complete: true }),
+    callersOf: () => [], calleesOf: () => [], refsFrom: () => [],
+  },
+  symbols: { ...fakeSymbols, funcs, functionCount: funcs.length },
+  region: { vmAddr: 0x1000n, size: 0x2000n },
+  analyze: async () => null,
+  deepLimit: 0,
+};
+const dense = await autoAnalyze(inputs);
+assert.equal(dense.goals.length, GOALS.length);
+assert.deepEqual(dense.unexamined.map(g => g.id), []);
+assert.equal(dense.stats.goalsExamined, GOALS.length);
+assert.equal(dense.stats.pinpointModes.location, GOALS.length);
+assert.equal(dense.stats.pinpointModes.function, GOALS.length);
+assert.ok(dense.stats.pinpointUsed > 360, 'exercise work beyond the former shared limit');
+assert.equal(dense.stats.pinpointBudget, GOALS.length * 24);
+assert.ok(dense.stats.pinpointUsed <= dense.stats.pinpointBudget);
+
+const override = await autoAnalyze({ ...inputs, pinpointPerGoal: 1000 });
+assert.equal(override.stats.pinpointBudget, dense.stats.pinpointBudget);
+
+const limited = await autoAnalyze({ ...inputs, pinpointBudget: 1 });
+assert.equal(limited.stats.pinpointUsed, 1);
+assert.equal(limited.stats.goalsExamined, 1);
+assert.equal(limited.unexamined.length, GOALS.length - 1);
+
+console.log('issue #5109 and default pinpoint coverage: PASS');
