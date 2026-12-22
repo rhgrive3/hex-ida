@@ -56,7 +56,7 @@ export async function readLimitedText(request, limit = MAX_REQUEST_BYTES, { sign
       }
       if (done) break;
       size += value.byteLength;
-      if (size > limit) { await reader.cancel(); throw new HttpError(413, 'request_too_large', 'The analysis request is too large.'); }
+      if (size > limit) { await reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on limit', cancelErr?.message || cancelErr)); throw new HttpError(413, 'request_too_large', 'The analysis request is too large.'); }
       chunks.push(value);
     }
   } finally {

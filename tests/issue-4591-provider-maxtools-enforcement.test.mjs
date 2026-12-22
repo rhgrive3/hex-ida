@@ -9,7 +9,7 @@ const CLIENT_TOOL = (n) => ({ name: n, description: `tool ${n}`, inputSchema: { 
 
 function turnRequest(tools, mode = 'chat') {
   return new Request('https://example.test/api/ai/turn', {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+    method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
     body: JSON.stringify({ mode, style: 'analyst', scope: 'auto', context: { request: { goal: 'Explain ASLR' } }, messages: [], tools }),
   });
 }
@@ -28,7 +28,7 @@ try {
   // req1: maxTools=2 + 2 client tools must NOT forward 3 tools (final tool included) upstream.
   {
     const seen = captureUpstream();
-    const response = await worker.fetch(turnRequest([CLIENT_TOOL('tool_a'), CLIENT_TOOL('tool_b')]), {
+    const response = await worker.fetch(turnRequest([CLIENT_TOOL('search_functions'), CLIENT_TOOL('get_xrefs')]), {
       GEMINI_API_KEY: 'server-only', GEMINI_TOOL_LIMIT: '2', AI_QUOTA: ALLOW_QUOTA, ASSETS: { fetch: () => new Response('asset') },
     });
     assert.equal(seen.length, 0, 'a request that would exceed the provider budget must not reach upstream');
@@ -39,7 +39,7 @@ try {
   // req2: maxTools=2 + 1 client tool succeeds with exactly 2 tools (client + final).
   {
     const seen = captureUpstream();
-    const response = await worker.fetch(turnRequest([CLIENT_TOOL('tool_a')]), {
+    const response = await worker.fetch(turnRequest([CLIENT_TOOL('search_functions')]), {
       GEMINI_API_KEY: 'server-only', GEMINI_TOOL_LIMIT: '2', AI_QUOTA: ALLOW_QUOTA, ASSETS: { fetch: () => new Response('asset') },
     });
     assert.equal(response.status, 200);
@@ -56,7 +56,7 @@ try {
     });
     assert.equal(empty.status, 200);
     assert.equal(seen.at(-1).tools.length, 1);
-    const rejected = await worker.fetch(turnRequest([CLIENT_TOOL('tool_a')]), {
+    const rejected = await worker.fetch(turnRequest([CLIENT_TOOL('search_functions')]), {
       GEMINI_API_KEY: 'server-only', GEMINI_TOOL_LIMIT: '1', AI_QUOTA: ALLOW_QUOTA, ASSETS: { fetch: () => new Response('asset') },
     });
     assert.equal(rejected.status, 422);
@@ -66,12 +66,12 @@ try {
   // req4: Groq adapter enforces the same total-count constraint.
   {
     const seen = captureUpstream();
-    const rejected = await worker.fetch(turnRequest([CLIENT_TOOL('tool_a'), CLIENT_TOOL('tool_b')]), {
+    const rejected = await worker.fetch(turnRequest([CLIENT_TOOL('search_functions'), CLIENT_TOOL('get_xrefs')]), {
       AI_PROVIDER: 'groq', GROQ_API_KEY: 'server-only', GROQ_TOOL_LIMIT: '2', AI_QUOTA: ALLOW_QUOTA, ASSETS: { fetch: () => new Response('asset') },
     });
     assert.equal(rejected.status, 422);
     assert.equal(seen.length, 0);
-    const ok = await worker.fetch(turnRequest([CLIENT_TOOL('tool_a')]), {
+    const ok = await worker.fetch(turnRequest([CLIENT_TOOL('search_functions')]), {
       AI_PROVIDER: 'groq', GROQ_API_KEY: 'server-only', GROQ_TOOL_LIMIT: '2', AI_QUOTA: ALLOW_QUOTA, ASSETS: { fetch: () => new Response('asset') },
     });
     assert.equal(ok.status, 200);
@@ -83,7 +83,7 @@ try {
     const advertised = clientSafeCapabilities({ provider: 'gemini', maxTools: 2, maxRequestBytes: 160000 }).maxTools;
     assert.equal(advertised, 1, 'advertised maxTools must be the client-supplied tool budget');
     const seen = captureUpstream();
-    const fit = await worker.fetch(turnRequest([CLIENT_TOOL('tool_a')]), {
+    const fit = await worker.fetch(turnRequest([CLIENT_TOOL('search_functions')]), {
       GEMINI_API_KEY: 'server-only', GEMINI_TOOL_LIMIT: '2', AI_QUOTA: ALLOW_QUOTA, ASSETS: { fetch: () => new Response('asset') },
     });
     assert.equal(fit.status, 200);

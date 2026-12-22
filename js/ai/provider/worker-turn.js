@@ -98,6 +98,10 @@ export async function handleAITurn(request, env, auth = null) {
     if (error?.name === 'AbortError' || request.signal?.aborted) return jsonError(499, 'client_cancelled', 'The client disconnected while reading the request.');
     return error instanceof HttpError ? jsonError(error.status, error.code, error.message) : jsonError(400, 'invalid_json', 'The request body must contain valid JSON.');
   }
+  const clientToolLimit = clientToolBudget(adapter.capabilities.maxTools);
+  if (Array.isArray(incoming?.tools) && incoming.tools.length > clientToolLimit) {
+    return jsonError(422, 'tool_budget_exceeded', `This provider accepts at most ${clientToolLimit} client tool(s) alongside the required final-result tool.`);
+  }
   // T03-4c: enforce canonical server-side tool allowlist and schema validation
   // on raw client input before normalization silently strips or coerces fields.
   const toolValidationError = validateServerTools(incoming?.tools);
@@ -108,7 +112,6 @@ export async function handleAITurn(request, env, auth = null) {
   try { payload = normalizeAITurnRequest(incoming); }
   catch (error) { return error instanceof HttpError ? jsonError(error.status, error.code, error.message) : jsonError(400, 'invalid_request', 'The AI turn request is invalid.'); }
 
-  const clientToolLimit = clientToolBudget(adapter.capabilities.maxTools);
   if (payload.tools.length > clientToolLimit) {
     return jsonError(422, 'tool_budget_exceeded', `This provider accepts at most ${clientToolLimit} client tool(s) alongside the required final-result tool.`);
   }
