@@ -293,3 +293,56 @@ test('rank.js: safeBigInt guards invalid addresses, fallback key deduplicates mi
   });
   assert.ok((symRes?.candidates || []).length >= 1);
 });
+
+test('REG-REF-SITES: one string address has multiple observations but one vote', () => {
+  const owner = 0x100n, label = 0x1000n;
+  const run = n => {
+    const refs = Array.from({length:n}, (_,i)=>({from:owner + BigInt(4*i),to:label}));
+    const {program,symbols} = makeRealProgram(refs,[owner]);
+    const users = program.functionsReferencing(label);
+    assert.equal(users.length,1);
+    assert.equal(users[0].count,n);
+    assert.equal(users[0].sites,undefined,'ordinary function queries remain compact');
+    return rankCandidates({goal:goalById('item'),program,symbols,strings:[{addr:label,text:'inventory'}]}).candidates[0];
+  };
+  const single = run(1), pair = run(2);
+  assert.equal(pair.score,single.score);
+  assert.equal(pair.strings.length,1);
+  assert.equal(pair.strings[0].users,1);
+  assert.deepEqual(pair.strings[0].sites,[owner,owner+4n]);
+  assert.equal(pair.strings[0].sitesComplete,true);
+  const many = run(20).strings[0];
+  assert.equal(many.sites.length,16);
+  assert.equal(many.siteCount,20);
+  assert.equal(many.sitesComplete,false);
+});
+
+test('REG-OWNER-TIE: display hints cannot displace a deep analysis target', async () => {
+  const {registerHooks} = await import('node:module');
+  const {SymbolIndex} = await import('../js/symbols.js');
+  const {KIND} = await import('../js/program.js');
+  const region = {id:'code',exec:true,vmAddr:0x100n,size:0x100n};
+  const symbols = new SymbolIndex({regions:[region],funcs:BigUint64Array.of(256n,288n,320n,352n)});
+  const kinds = new Uint8Array(64);
+  kinds.set([KIND.LOAD,KIND.STORE,KIND.RET]);
+  kinds.set([KIND.LOAD,KIND.STORE,KIND.RET],8);
+  kinds.set([KIND.LOAD,KIND.MUL,KIND.STORE,KIND.RET],16);
+  const program = new ProgramIndex({regions:[region],vmAddr:256n,kinds,words:64,kindsCovered:64},symbols,region);
+  // Supply only the recovered class ownership. Ranking, goal iteration
+  // and the two-entry analysis budget all run through production code.
+  const loader = registerHooks({resolve(specifier,context,next) {
+    if (specifier === './analysis/wasm-suite.js' && context.parentURL?.endsWith('/auto.js?owner-tie')) {
+      const source = "export function runWasmStructuralAnalysis(){return {cxxRtti:{byFunction:new Map([256n,288n,320n].map(a=>[a,'InventoryLedger']))}}}";
+      return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(source)};
+    }
+    return next(specifier,context);
+  }});
+  try {
+    const {autoAnalyze:run} = await import('../js/auto.js?owner-tie');
+    const targets = [];
+    const report = await run({program,symbols,region,strings:[],pinpointBudget:0,deepLimit:2,
+      analyze:async addr=>{targets.push(addr);return null;}});
+    assert.equal(report.goals.find(g=>g.goal.id==='item').best.addr,320n);
+    assert.deepEqual(targets,[256n,288n]);
+  } finally { loader.deregister(); }
+});

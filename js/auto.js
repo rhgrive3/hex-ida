@@ -881,8 +881,11 @@ export async function autoAnalyze(opts) {
       seen.add(key); targets.push({ addr, why, goal: goal || null });
     };
     for (const g of report.goals) {
-      push(g.best.addr, 'goal', g.goal);
-      if (g.candidates[1]) push(g.candidates[1].addr, 'goal', g.goal);
+      // REG-OWNER-TIE (tests/wave2-auto-goals-rank.test.mjs): a weak
+      // preview of C must not evict B from the deep-analysis budget for A,B.
+      const ranked = rankedByGoal.get(g.goal.id)?.ranked;
+      const inputs = ranked?.semanticCandidates ?? g.candidates;
+      for (const candidate of inputs.slice(0, 2)) push(candidate.addr, 'goal', g.goal);
     }
     for (const n of report.notable) push(n.addr, 'notable', null);
     for (let i = 0; i < targets.length; i++) {

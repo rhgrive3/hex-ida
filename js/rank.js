@@ -893,11 +893,11 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const refKey = `${ms.addr}:${span}`;
       users = strRefsCache.get(refKey);
       if (users === undefined) {
-        users = program.functionsReferencing(ms.addr, span, 60);
+        users = program.functionsReferencing(ms.addr, span, 60, true);
         strRefsCache.set(refKey, users);
       }
     } else {
-      users = program.functionsReferencing(ms.addr, span, 60);
+      users = program.functionsReferencing(ms.addr, span, 60, true);
     }
     if (users.length) referenced++;
     for (const u of users) {
@@ -911,7 +911,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const factor = labels.size >= 3 || labels.has(ms.text) ? 0
         : labels.size === 0 ? 1 : labels.size === 1 ? 0.6 : 0.35;
       if (factor > 0) labels.add(ms.text);
-      c.strings.push({ addr: ms.addr, text: ms.text, site: u.site, kind: u.kind, users: users.length, score: ms.score, complete: users.complete !== false });
+      const sites = Array.isArray(u.sites) ? u.sites.slice() : null;
+      c.strings.push({
+        addr: ms.addr, text: ms.text, site: u.site, kind: u.kind, users: users.length,
+        score: ms.score, complete: users.complete !== false,
+        ...(sites ? { sites, siteCount:u.count, sitesComplete:users.complete === true && sites.length === u.count } : {}),
+      });
       if (factor > 0) addReason(c, REASON.STRING_REF, POINTS[REASON.STRING_REF] * ms.effectiveScore * factor, {
         text: ms.text, addr: ms.addr, site: u.site, term: ms.term, refKind: u.kind,
         users: users.length, complete: users.complete !== false,

@@ -1399,7 +1399,7 @@ export class ProgramIndex {
     }
     return completeness(out, this.refsCapped, 'refs', queryLimited, this.queryIncompleteReason);
   }
-  functionsReferencing(addr, span = 1n, limit = 200) {
+  functionsReferencing(addr, span = 1n, limit = 200, includeSites = false) {
     limit = queryLimit(limit, 200);
     const targetAddr = toBigIntAddr(addr);
     if (targetAddr == null) {
@@ -1422,7 +1422,14 @@ export class ProgramIndex {
         }
         seen.set(key, { addr: fn, site, kind: this.refKind[k], count: 0 });
       }
-      seen.get(key).count++;
+      const row = seen.get(key);
+      // REG-REF-SITES (tests/wave2-auto-goals-rank.test.mjs): one label
+      // can be used at many sites within a function. Keep the exact count
+      // and a bounded sample on request without expanding the function list.
+      if (includeSites === true && row.count > 0 && row.count < 16) {
+        (row.sites ??= [row.site]).push(site);
+      }
+      row.count++;
     }
     return completeness(Array.from(seen.values()), this.refsCapped, 'refs', queryLimited, this.queryIncompleteReason);
   }
