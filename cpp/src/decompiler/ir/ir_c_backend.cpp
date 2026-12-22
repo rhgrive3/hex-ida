@@ -217,6 +217,68 @@ static DisplayCcmpCset match_display_ccmp_cset(const IrInst* insts, uint32_t cou
   return p;
 }
 
+// REG-IR-LIBC-PROTOTYPES (test_known_c_library_declarations): malloc's
+// X0 can be used as either a pointer or an integer. The C declaration is
+// void *malloc(size_t) in both cases. A symbol spelling alone, a user
+// prototype or caller-inferred arity cannot establish this contract.
+static const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
+                                        uint32_t argc, const CType& result) {
+  using Class = hex::abi::AbiClass;
+  using Return = hex::decomp::ir::CallReturnKind;
+  if (!site.library_proto || !site.has_arg_proto() || !site.ret_declared ||
+      site.proto_inferred || site.callee_inferred || site.abi.uses_x8_sret) return nullptr;
+
+  static constexpr auto ptr = CType::ptr_to(CType::void_t());
+  static constexpr auto cptr = [] { auto t = ptr; t.is_const = 1u; return t; }();
+  static constexpr auto str = CType::custom("char", 8u, 1u);
+  static constexpr auto cstr = [] { auto t = str; t.is_const = 1u; return t; }();
+  static constexpr auto i32 = CType::i(32u);
+  // Keep the LP64 width for the IR, and the compiler's actual size_t
+  // spelling for hosted C (uint64_t need not be the same typedef).
+  static constexpr auto size = [] { auto t = CType::u(64u); t.custom_name = "__SIZE_TYPE__"; return t; }();
+  static constexpr CType sizes[] = {size, size};
+  static constexpr CType resize[] = {ptr, size};
+  static constexpr CType text[] = {cstr, cstr, size};
+  static constexpr CType compare[] = {cptr, cptr, size};
+  static constexpr CType copy[] = {ptr, cptr, size};
+  static constexpr CType fill[] = {ptr, i32, size};
+  static constexpr CType string_copy[] = {str, cstr, size};
+  static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
+      {"malloc", {ptr, sizes, 1}}, {"calloc", {ptr, sizes, 2}},
+      {"aligned_alloc", {ptr, sizes, 2}}, {"realloc", {ptr, resize, 2}},
+      {"free", {CType::void_t(), resize, 1}},
+      {"strlen", {size, text, 1}}, {"puts", {i32, text, 1}},
+      {"printf", {i32, text, 1, true}},
+      {"strcmp", {i32, text, 2}}, {"strncmp", {i32, text, 3}},
+      {"memcmp", {i32, compare, 3}}, {"memcpy", {ptr, copy, 3}},
+      {"memmove", {ptr, copy, 3}}, {"memset", {ptr, fill, 3}},
+      {"strcpy", {str, string_copy, 2}}, {"strncpy", {str, string_copy, 3}},
+  };
+  for (const auto& entry : signatures) {
+    if (entry.name != name) continue;
+    const auto& sig = entry.sig;
+    if (sig.is_variadic != site.is_variadic ||
+        (sig.is_variadic ? site.fixed_param_count != sig.param_count || argc < sig.param_count
+                         : argc != sig.param_count) ||
+        site.arg_count < sig.param_count) return nullptr;
+    for (uint32_t i = 0; i < sig.param_count; ++i) {
+      const auto& arg = site.abi.args[i];
+      const auto& type = sig.param_types[i];
+      if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate || arg.is_variadic_anonymous ||
+          arg.abi_class != (type.ptr_depth ? Class::POINTER : Class::INTEGER) ||
+          arg.bits != (type.ptr_depth ? 64u : type.width_bits)) return nullptr;
+    }
+    if (sig.ret_type.equals(CType::void_t()))
+      return site.abi.ret.kind == Return::VOID && result.equals(CType::void_t()) ? &sig : nullptr;
+    if (site.abi.ret.kind != Return::GPR1 || site.abi.ret.is_aggregate ||
+        site.abi.ret.bits != (sig.ret_type.ptr_depth ? 64u : sig.ret_type.width_bits) ||
+        (!result.ptr_depth && result.kind != CTYPE_PTR && result.kind != CTYPE_UINT &&
+         result.kind != CTYPE_INT)) return nullptr;
+    return &sig;
+  }
+  return nullptr;
+}
+
 static inline CType ctype_from_ir_inst(const IrInst& ins) {
   const bool is_q128 = (ins.width == 128u || ins.vec_subview == VEC_SUB_Q || ins.mem_bytes == 16u);
   const uint8_t bits = is_q128
@@ -3571,6 +3633,11 @@ struct LoweringCtx {
     CExpr* call_e = builder->make_call(direct_callee, arg_buf, argc, direct_ret, ins.pc, ins.block);
     if (call_e) {
       call_e->call_sig = direct_call_sig;
+      if (site && !fail_closed_unproto_decl) {
+        if (const auto* sig = library_signature(*site, direct_callee, argc, direct_ret)) {
+          call_e->call_sig = sig;
+        }
+      }
       if (fail_closed_unproto_decl) {
         call_e->flags |= kCExprFlagNoUnprotoDecl;
       }

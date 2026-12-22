@@ -116,6 +116,23 @@ function makeFullPassingMetrics(overrides = {}) {
 
 /* ── 1. ida-differential.py ──────────────────────────────────────────────── */
 
+test('REG-IDA-GNU11: both differential drivers use the product dialect and reject incompatible declarations', () => {
+  const result = spawnSync('python3', ['-I', '-B', '-c', `
+import runpy, tempfile
+from pathlib import Path
+compile_c = runpy.run_path(${JSON.stringify(IDA_DIFF_PY)})['compile_c']
+with tempfile.TemporaryDirectory() as d:
+    for tag in ('ida', 'hex'):
+        code = '#if __STDC_VERSION__ != 201112L || defined(__STRICT_ANSI__)\\n#error expected GNU11\\n#endif\\nint main(void){return 0;}'
+        _, status, err = compile_c(code, Path(d), tag)
+        assert status == 'ok', err
+        bad = '#include <stdlib.h>\\nextern unsigned long malloc();\\nint main(void){return 0;}'
+        _, status, err = compile_c(bad, Path(d), tag)
+        assert status == 'compile_error', (status, err)
+`], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('ida-differential.py penalizes missing_in_hex in denominator and fails --gate', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-diff-missing-'));
   try {

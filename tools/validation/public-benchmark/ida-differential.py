@@ -359,14 +359,20 @@ def build_driver_source(code: str, sig: dict, vectors: list, is_ida: bool) -> st
     return "".join(parts)
 
 
+# REG-IDA-GNU11 (tests/audit-swarm-eval-harness.test.mjs): GNU23 makes
+# extern f() a zero-argument declaration. Match WO1 §5.1 and the native
+# quality meter (tools/decompiler/quality/measure.mjs) on both sides.
+C_DIALECT = "gnu11"
+
+
 def compile_c(src: str, workdir: Path, tag: str):
-    """Compile C source with gcc -O0 -w -x c (5s timeout). Return (bin_path, status, stderr)."""
+    """Compile C source with gcc -std=gnu11 -O0 -w -x c (5s timeout). Return (bin_path, status, stderr)."""
     src_path = workdir / f"{tag}.c"
     bin_path = workdir / f"{tag}.bin"
     src_path.write_text(src, encoding="utf-8")
     try:
         proc = subprocess.run(
-            ["gcc", "-O0", "-w", "-x", "c", str(src_path), "-o", str(bin_path), "-lm"],
+            ["gcc", f"-std={C_DIALECT}", "-O0", "-w", "-x", "c", str(src_path), "-o", str(bin_path), "-lm"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -737,6 +743,7 @@ def main(argv=None) -> int:
 
     report = {
         "schema": "hex-ida-differential/v1",
+        "cDialect": C_DIALECT,
         "pbOutputDir": str(pb_dir),
         "caseFilter": args.case_filter,
         "casesProcessed": len(case_reports),

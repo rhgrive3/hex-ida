@@ -3496,6 +3496,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
 
     s.has_proto = true;
+    s.library_proto = proto.library_proto;
     s.proto_inferred = proto.caller_inferred;
     s.callee_inferred = proto.callee_inferred;
     s.ret_declared = proto.has_return;
