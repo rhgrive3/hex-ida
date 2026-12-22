@@ -23,7 +23,10 @@ concurrency:
   # Metadata events (label/body edits) get their own group so they never
   # cancel an in-flight code run (whose registry shards they do not repeat).
   group: pr-fast-gate-${{ github.event.pull_request.number || github.ref }}-${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'metadata' || 'code' }}
-  cancel-in-progress: true
+  # Never cancel metadata-lane runs: GitHub cancels downstream jobs before evaluating
+  # job-level `if: always()`, recording `cancelled` on cross-binary-dispatch and
+  # poisoning hex/final-head-admission.
+  cancel-in-progress: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
 
 jobs:
   fast:
