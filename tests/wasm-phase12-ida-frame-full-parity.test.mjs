@@ -397,3 +397,21 @@ test('Phase 12 parity Round 2 regressions: Patterns B/D/E, return __stack_chk_fa
     ]);
   }
 });
+
+test('REG-FRAME-VALUE-OFFSET: a constant after a load acts on the value, never on the frame address', () => {
+  const slot = '*(uint32_t *)(uintptr_t)(sp - 52)';
+  for (const delta of ['+ 1', '- 4']) {
+    const { rWasm, calls } = assertPromoteParity([
+      'uint8_t __hex_stack_frame[65536] = {0};',
+      'uint64 sp = (uintptr_t)(__hex_stack_frame + 4096);',
+      slot + ' = 0;',
+      slot + ' = ' + slot + ' ' + delta + ';',
+      'return *(uint32_t *)(uintptr_t)((sp - 64) + 12);',
+    ]);
+    assert.ok(rWasm);
+    const code = rWasm.filter(r => !r.removed).map(r => r.code).join('\n');
+    assert.match(code, /^(\w+(?:\[0\])?) = \1 [+-] [14];$/m, code);
+    assert.ok(code.includes(' ' + delta + ';'), code);
+    assert.ok(calls.ida_frame_promote_full);
+  }
+});
