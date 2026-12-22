@@ -26,6 +26,14 @@ using namespace hex::decompiler::ir;
 static_assert(kByteAddress == 0 && kUxtwIndex == 1 && kSxtwIndex == 2 && kPreviousSlot == 3);
 
 int main() {
+  for (unsigned n = 0; n < 64u; ++n) {
+    const uint64_t stride = 1ull << n;
+    for (uint64_t s = stride - 1u; ; ++s) {
+      const auto r = reversible_til_stride(s);
+      if (r) printf("stride %u %llu %u\n", n, (unsigned long long)s, r);
+      if (s == stride + 1u) break;
+    }
+  }
   for (unsigned bytes = 0; bytes <= UINT8_MAX; ++bytes)
   for (unsigned width = 0; width <= UINT16_MAX; ++width) {
     const unsigned bits = signed_load_cast_bits(bytes, width);
@@ -75,7 +83,22 @@ def bv(n):
 
 mismatches = []
 loads = {(size, size * 8, size * 8) for size in (1, 2, 4)}
+strides = {(power, 1 << power) for power in range(32)}
 for line in output.splitlines():
+    if line.startswith("stride "):
+        power, size, divisor = map(int, line.split()[1:])
+        if size != divisor or not 1 <= size <= 2**31 or size & (size - 1):
+            raise RuntimeError(f"invalid struct scale: {line}")
+        if size != 1 << power:
+            continue  # duplicate from adjacent boundary probes
+        strides.remove((power, size))
+        # PR #10139. Prove the exact signed byte displacement in 128 bits,
+        # including discarded high X bits and INT64_MIN, for every TIL stride.
+        offset = f"(bvshl x {bv(power)})"
+        element = f"(bvsdiv (bvmul x {bv(size)}) {bv(divisor)})"
+        wide = f"(bvmul ((_ sign_extend 64) {element}) (_ bv{size} 128))"
+        mismatches.append(f"(distinct ((_ sign_extend 64) {offset}) {wide})")
+        continue
     if line.startswith("load "):
         size, storage, bits = map(int, line.split()[1:])
         loads.remove((size, storage, bits))  # rejects any extra accepted pair
@@ -111,6 +134,8 @@ for line in output.splitlines():
     wide = f"(bvmul ((_ sign_extend 64) {element}) (_ bv{size} 128))"
     mismatches.append(f"(or (distinct (bvadd base {offset}) (bvadd base {scaled})) "
                       f"(distinct ((_ sign_extend 64) {offset}) {wide}))")
+if strides:
+    raise RuntimeError(f"missing strides: {strides}")
 if loads:
     raise RuntimeError(f"missing signed load widths: {loads}")
 if expected:
@@ -128,5 +153,6 @@ proof = subprocess.run(["z3", "-in"], input=smt, text=True, capture_output=True,
                        timeout=30, check=True)
 if proof.stdout.strip() != "unsat":
     raise RuntimeError(f"subscript counterexample or incomplete proof: {proof.stdout} {proof.stderr}")
-print(f"REG-IR-WINDEX: {len(mismatches) - 3} native plans, address mismatch UNSAT")
+print(f"REG-IR-WINDEX: {len(mismatches) - 35} native plans, address mismatch UNSAT")
+print("PR #10139: 32 TIL strides, wrapped byte displacement mismatch UNSAT")
 print("REG-SSA-MIXED-SIGN: 3 native widths, address and extension mismatch UNSAT")

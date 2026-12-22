@@ -306,7 +306,12 @@ void test_til_struct_layout() {
   check(load, 2u, "a1->count", true);
   check(store, 2u, "a1->count =", true);
   check(wide, 2u, "->count", false);
+  env.reset();
+  env.attach_active_til();
+  assert(env.add_constraint("a1", ptr, TypeSource::TIL));
   check(array, 3u, "].count", true);
+  // PR #10139: x1=0x1000000000000001 scales to 16 bytes, not a huge C index.
+  check(array, 3u, "a1[(int64_t)(a2 * 16) / 16].count", true);
   check(wrong_stride, 3u, "].count", false);
   assert(env.resolve_struct_field("a1", 2u, 8, &src).equals(IrType::uint_n(32u)));
   assert(src == TypeSource::TIL);

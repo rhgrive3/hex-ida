@@ -1652,13 +1652,15 @@ struct LoweringCtx {
         const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
         const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
         CExpr* base = nullptr;
+        uint32_t til_stride = 0u;
         if (!fname && types && !til_view.is_empty() && pa.scale > 0u) {
           const IrType bt = types->type_of(pa.base_val);
           if (bt.til_tid >= TIL_CORE_MIN) {
             base = build_val_expr(pa.base_val, depth + 1u);
             if (base && is_struct_ptr_type(base->type))
               fname = resolve_ir_til_field_name(til_view, bt, base->type, off32, elem_ty, pa.scale);
-            if (!fname) return original_byte_lvalue();
+            til_stride = reversible_til_stride(pa.scale);
+            if (!fname || !til_stride) return original_byte_lvalue();
           }
         }
         if (fname && fname[0] != '\0') {
@@ -1667,7 +1669,20 @@ struct LoweringCtx {
           if (pointer_index(idx)) return original_byte_lvalue();
           // Review 4906177388: `base[idx].field` indexes with the same
           // register as the array form and needs the same normalization.
-          idx = signed_subscript(normalize_address_index(idx, pa.index_val, pc, blk), pc, blk);
+          idx = normalize_address_index(idx, pa.index_val, pc, blk);
+          // PR #10139: X1=0x1000000000000001, LSL #4 selects element 1.
+          // Scale in unsigned 64 bits *before* interpreting the displacement
+          // as signed. The checked stride divides it exactly, including for
+          // negative offsets (test_ir_type_env_native, ir-subscript-proof.py).
+          if (til_stride > 1u) {
+            const CType u64 = CType::u(64u), i64 = CType::i(64u);
+            CExpr* bytes = builder->make_binary(CBIN_MUL, required_cast(u64, idx, pc, blk),
+                builder->make_const_int(til_stride, u64, false, false, pc, blk), u64, pc, blk);
+            idx = builder->make_binary(CBIN_DIV, required_cast(i64, bytes, pc, blk),
+                builder->make_const_int(til_stride, i64, true, false, pc, blk), i64, pc, blk);
+          } else {
+            idx = signed_subscript(idx, pc, blk);
+          }
           CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
           return builder->make_field(elem, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      false, elem_ty, pc, blk);

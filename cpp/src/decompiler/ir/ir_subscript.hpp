@@ -22,6 +22,14 @@ constexpr int64_t negative_subscript(int64_t delta, unsigned bytes) {
   return delta / static_cast<int64_t>(bytes);
 }
 
+// PR #10139 (test_ir_type_env_native, ir-subscript-proof.py):
+// only a power-of-two stride divides every wrapped 64-bit displacement.
+// TIL object sizes are uint32_t. Zero is the byte-address fallback.
+constexpr uint32_t reversible_til_stride(uint64_t scale) {
+  return scale && scale <= UINT32_MAX && (scale & (scale - 1u)) == 0u
+      ? static_cast<uint32_t>(scale) : 0u;
+}
+
 // REG-SSA-MIXED-SIGN: for a signed load through unsigned storage,
 // cast the value at its actual width before extension. A cast to int64_t
 // would zero-extend 0x80000000. See ir-subscript-proof.py.
