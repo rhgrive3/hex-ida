@@ -692,6 +692,21 @@ uint64_t __hex_ror64(uint64_t x, uint64_t n) {
     std::abort();
   }
   text += prev;
+  // REG-SSA-MIXED-SIGN: zero-extend [x0], sign-extend [x0,#8], add X.
+  const uint32_t mixed8[]  = {0x39400001u, 0x39802002u, 0x8B010040u, 0xD65F03C0u};
+  const uint32_t mixed16[] = {0x79400001u, 0x79801002u, 0x8B010040u, 0xD65F03C0u};
+  const uint32_t mixed32[] = {0xB9400001u, 0xB9800802u, 0x8B010040u, 0xD65F03C0u};
+  const auto append_mixed = [&](const auto& words, const char* name, const char* access) {
+    const auto c = decompile(words, name);
+    if (c.find(access) == std::string::npos) {
+      std::fprintf(stderr, "missing signed element load: %s\n", c.c_str());
+      std::abort();
+    }
+    text += c;
+  };
+  append_mixed(mixed8, "mixed8", "(int8_t)a1[8]");
+  append_mixed(mixed16, "mixed16", "(int16_t)a1[4]");
+  append_mixed(mixed32, "mixed32", "(int32_t)a1[2]");
   // Both operands can be inferred as pointers from their other uses.
   // These controls compile as standalone C; arbitrary pointer sums are not executed.
   const uint32_t dual_ptr[] = {0xf9400023u, 0xf8617800u, 0xca030000u, 0xd65f03c0u};
@@ -1006,6 +1021,15 @@ int main(void) {
     uint64_t access_words[] = {17, 34, 51};
     uint8_t bytes_sp[] = {4, 9, 16};
     assert(preceding(&access_words[1]) == 17);
+    uint8_t m8[9] = {UINT8_MAX, [8] = UINT8_C(0x80)};
+    uint16_t m16[5] = {UINT16_MAX, [4] = UINT16_C(0x8000)};
+    uint32_t m32[3] = {UINT32_MAX, [2] = UINT32_C(0x80000000)};
+    assert(mixed8(m8) == INT8_MAX);
+    assert(mixed16(m16) == INT16_MAX);
+    assert(mixed32(m32) == INT32_MAX);
+    m32[0] = 0;
+    m32[2] = UINT32_MAX;
+    assert((uint64_t)mixed32(m32) == UINT64_MAX);
     assert(scaled_sxtw(&access_words[1], wneg, &sink) == 17 && sink == wneg);
     assert(scaled_uxtw(&access_words[1], upper_dirty, &sink) == 51 && sink == upper_dirty);
     assert(scaled_lslx(&access_words[1], 1, &sink) == 51 && sink == 1);

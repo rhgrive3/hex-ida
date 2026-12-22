@@ -22,4 +22,12 @@ constexpr int64_t negative_subscript(int64_t delta, unsigned bytes) {
   return delta / static_cast<int64_t>(bytes);
 }
 
+// REG-SSA-MIXED-SIGN: for a signed load through unsigned storage,
+// cast the value at its actual width before extension. A cast to int64_t
+// would zero-extend 0x80000000. See ir-subscript-proof.py.
+constexpr unsigned signed_load_cast_bits(unsigned bytes, unsigned storage_bits) {
+  if (bytes != 1u && bytes != 2u && bytes != 4u) return 0u;
+  return storage_bits == bytes * 8u ? storage_bits : 0u;
+}
+
 }  // namespace hex::decompiler::ir

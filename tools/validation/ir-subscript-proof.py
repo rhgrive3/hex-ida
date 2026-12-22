@@ -6,6 +6,11 @@ byte-address equality modulo 2^64 for all base and register bits, including
 dirty upper halves. The native probe enumerates every admitted metadata tuple
 and exercises invalid neighbours. Extraction and pointer provenance are separate
 backend preconditions, outside this arithmetic proof.
+
+REG-SSA-MIXED-SIGN additionally checks every native (uint8_t mem_bytes,
+uint16_t storage_bits) pair. For admitted signed loads, prove the offset
+and sign extension of the unsigned element cast on LP64, assuming the
+target compiler converts to signed by preserving the low bits.
 """
 import os
 from pathlib import Path
@@ -21,6 +26,11 @@ using namespace hex::decompiler::ir;
 static_assert(kByteAddress == 0 && kUxtwIndex == 1 && kSxtwIndex == 2 && kPreviousSlot == 3);
 
 int main() {
+  for (unsigned bytes = 0; bytes <= UINT8_MAX; ++bytes)
+  for (unsigned width = 0; width <= UINT16_MAX; ++width) {
+    const unsigned bits = signed_load_cast_bits(bytes, width);
+    if (bits) printf("load %u %u %u\n", bytes, width, bits);
+  }
   constexpr unsigned sizes[] = {0,1,2,3,4,5,6,7,8,9,12,16,32,64,UINT32_MAX};
   constexpr unsigned shifts[] = {0,1,2,3,4,5,8,16,31,32,63,64,UINT32_MAX};
   constexpr unsigned widths[] = {0,1,8,16,31,32,33,63,64,65,128,UINT32_MAX};
@@ -64,7 +74,23 @@ def bv(n):
 
 
 mismatches = []
+loads = {(size, size * 8, size * 8) for size in (1, 2, 4)}
 for line in output.splitlines():
+    if line.startswith("load "):
+        size, storage, bits = map(int, line.split()[1:])
+        loads.remove((size, storage, bits))  # rejects any extra accepted pair
+        # Machine load: shift the sign bit to bit 63, then ASR. C reads
+        # the same unsigned object, converts at slot width and sign extends.
+        shift = bv(64 - 8 * size)
+        machine = f"(bvashr (bvshl x {shift}) {shift})"
+        cast = f"((_ sign_extend {64 - bits}) ((_ extract {storage - 1} 0) x))"
+        offset = "((_ zero_extend 32) y)"
+        index = f"((_ zero_extend 32) (bvudiv y (_ bv{size} 32)))"
+        scaled = f"(bvmul {index} {bv(size)})"
+        aligned = f"(= (bvurem y (_ bv{size} 32)) (_ bv0 32))"
+        mismatches.append(f"(or (distinct {machine} {cast}) "
+                          f"(and {aligned} (distinct {offset} {scaled})))")
+        continue
     size, shift, bits, sign, delta, plan, index = map(int, line.split())
     key = (size, shift, bits, sign, delta, plan)
     if key not in expected:
@@ -85,6 +111,8 @@ for line in output.splitlines():
     wide = f"(bvmul ((_ sign_extend 64) {element}) (_ bv{size} 128))"
     mismatches.append(f"(or (distinct (bvadd base {offset}) (bvadd base {scaled})) "
                       f"(distinct ((_ sign_extend 64) {offset}) {wide}))")
+if loads:
+    raise RuntimeError(f"missing signed load widths: {loads}")
 if expected:
     raise RuntimeError(f"missing planner result: {min(expected)}")
 
@@ -92,6 +120,7 @@ smt = f"""
 (set-logic QF_BV)
 (declare-const base (_ BitVec 64))
 (declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 32))
 (assert (or {' '.join(mismatches)}))
 (check-sat)
 """
@@ -99,4 +128,5 @@ proof = subprocess.run(["z3", "-in"], input=smt, text=True, capture_output=True,
                        timeout=30, check=True)
 if proof.stdout.strip() != "unsat":
     raise RuntimeError(f"subscript counterexample or incomplete proof: {proof.stdout} {proof.stderr}")
-print(f"REG-IR-WINDEX: {len(mismatches)} native plans, address mismatch UNSAT")
+print(f"REG-IR-WINDEX: {len(mismatches) - 3} native plans, address mismatch UNSAT")
+print("REG-SSA-MIXED-SIGN: 3 native widths, address and extension mismatch UNSAT")

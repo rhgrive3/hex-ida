@@ -27,6 +27,10 @@ static const char kImplicitParamNames[kImplicitParamRegs][3] = {
     {'a', '5', '\0'}, {'a', '6', '\0'}, {'a', '7', '\0'}, {'a', '8', '\0'},
 };
 
+static constexpr char kImplicitVecParamNames[kImplicitParamRegs][4] = {
+    "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "fa8",
+};
+
 inline bool is_scalar_int(const IrType& t) {
   return t.kind == TypeKind::INT_N || t.kind == TypeKind::UINT_N;
 }
@@ -1645,8 +1649,24 @@ HexStatus propagate_ssa_types(
 
   // 1a. Named values (explicit + implicit param names) from TypeEnv.
   for (uint32_t v = 0u; v < value_count; ++v) {
-    if (ctx.val_names[v] == nullptr || ctx.val_name_lens[v] == 0u) continue;
     TypeSource resolved_src = TypeSource::NONE;
+    if (ctx.val_names[v] == nullptr || ctx.val_name_lens[v] == 0u) {
+      // REG-SSA-FP-PARAM: v7 is fa8 regardless of live GP arguments.
+      // Resolve hints only. Publishing unhinted NEON inference as "fa1"
+      // contaminates the next scalar function sharing this environment.
+      // See test_implicit_vec_param_names / test_neon_vec128_param_and_negative_guards.
+      const IrInst& ins = fn.insts[v];
+      if (ins.dead || ins.op != OP_PARAM || ins.reg_class != REG_CLASS_VEC ||
+          ins.block != 0u || ins.imm >= kImplicitParamRegs) continue;
+      const char* name = kImplicitVecParamNames[ins.imm];
+      const IrType hint = env.resolve(name, 3u, &resolved_src);
+      if (resolved_src <= TypeSource::INFERRED ||
+          (!is_float_like(hint) && hint.kind != TypeKind::VEC)) continue;
+      ctx.val_names[v] = name;
+      ctx.val_name_lens[v] = 3u;
+      if (ctx.constrain(v, hint, resolved_src)) ++ctx.stats.seeds_applied;
+      continue;
+    }
     const IrType resolved_ty = env.resolve(ctx.val_names[v], ctx.val_name_lens[v], &resolved_src);
     if (!resolved_ty.is_unknown() && resolved_src != TypeSource::NONE) {
       if (ctx.constrain(v, resolved_ty, resolved_src)) ++ctx.stats.seeds_applied;
@@ -2078,7 +2098,7 @@ HexStatus propagate_ssa_types(
   // Phase 2b: Uniform pointee type inference on pointer webs (T* / void**)
   // ==========================================================================
   // When every dereference reachable from an unnamed inferred pointer equivalence
-  // class agrees on one scalar or void* element type T and every byte offset/step
+  // class agrees on one storage type T and every byte offset/step
   // is a multiple of sizeof(T), refine unnamed void* members to T* / void**.
   // Heterogeneous webs (structs/unions) stay void* for downstream struct recovery.
   if (!budget_hit && value_count > 0u) {
@@ -2093,7 +2113,7 @@ HexStatus propagate_ssa_types(
         EK_U8, EK_I8, EK_U16, EK_I16, EK_U32, EK_I32, EK_U64, EK_I64,
         EK_F32, EK_F64, EK_VOID_PTR
       };
-      auto elem_bytes = [](uint8_t ek) -> uint64_t {
+      constexpr auto elem_bytes = [](uint8_t ek) -> uint64_t {
         switch (ek) {
           case EK_U8: case EK_I8: return 1ULL;
           case EK_U16: case EK_I16: return 2ULL;
@@ -2101,6 +2121,40 @@ HexStatus propagate_ssa_types(
           case EK_U64: case EK_I64: case EK_F64: case EK_VOID_PTR: return 8ULL;
           default: return 0ULL;
         }
+      };
+      // REG-SSA-MIXED-SIGN (test_mixed_integer_pointees): LDR W and
+      // LDRSW can share uint32_t storage, but -1 loaded with LDRSW must
+      // still extend to UINT64_MAX. Refine only the pointer, never the
+      // load type or flags. The backend keeps its signed access cast.
+      constexpr auto merge_elem = [](uint8_t a, uint8_t b) -> uint8_t {
+        if (a == EK_NONE) return b;
+        if (b == EK_NONE || a == b) return a;
+        const uint8_t lo = a < b ? a : b;
+        const uint8_t hi = a < b ? b : a;
+        if ((lo == EK_U8 && hi == EK_I8) || (lo == EK_U16 && hi == EK_I16) ||
+            (lo == EK_U32 && hi == EK_I32) || (lo == EK_U64 && hi == EK_I64)) return lo;
+        return EK_NONE;
+      };
+      // Exhaust the complete nonempty domain. Only equally wide integer
+      // pairs may coalesce distinct types, in either order.
+      static_assert([=]() {
+        for (uint8_t a = EK_U8; a <= EK_VOID_PTR; ++a) {
+          for (uint8_t b = EK_U8; b <= EK_VOID_PTR; ++b) {
+            const uint8_t m = merge_elem(a, b);
+            if (a == b) {
+              if (m != a) return false;
+            } else if (a <= EK_I64 && b <= EK_I64 && elem_bytes(a) == elem_bytes(b)) {
+              if (elem_bytes(m) != elem_bytes(a) ||
+                  (m != EK_U8 && m != EK_U16 && m != EK_U32 && m != EK_U64)) return false;
+            } else if (m != EK_NONE) return false;
+          }
+        }
+        return true;
+      }());
+      auto record_elem = [&](uint32_t root, uint8_t elem) {
+        if (elem == EK_NONE) return;
+        web_elem[root] = merge_elem(web_elem[root], elem);
+        if (web_elem[root] == EK_NONE) web_inelig[root] = 1u;
       };
       auto gcd_u64 = [](uint64_t a, uint64_t b) -> uint64_t {
         while (b != 0ULL) {
@@ -2134,10 +2188,7 @@ HexStatus propagate_ssa_types(
         uf_parent[drop] = keep;
         web_inelig[keep] = (web_inelig[keep] | web_inelig[drop]);
         web_gcd[keep] = gcd_u64(web_gcd[keep], web_gcd[drop]);
-        if (web_elem[drop] != EK_NONE) {
-          if (web_elem[keep] == EK_NONE) web_elem[keep] = web_elem[drop];
-          else if (web_elem[keep] != web_elem[drop]) web_inelig[keep] = 1u;
-        }
+        record_elem(keep, web_elem[drop]);
       };
       auto is_refinable_ptr = [&](uint32_t v) -> bool {
         if (!ctx.valid_val(v)) return false;
@@ -2398,8 +2449,7 @@ HexStatus propagate_ssa_types(
           continue;
         }
 
-        if (web_elem[r] == EK_NONE) web_elem[r] = ek;
-        else if (web_elem[r] != ek) web_inelig[r] = 1u;
+        record_elem(r, ek);
       }
 
       // Apply uniform typed pointers to all eligible unnamed pointer webs.

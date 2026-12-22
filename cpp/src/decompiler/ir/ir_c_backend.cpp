@@ -1440,6 +1440,25 @@ struct LoweringCtx {
     if (const PromotedStackSlot* slot = find_stack_slot(addr_val)) {
       return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
     }
+    // REG-SSA-MIXED-SIGN: LD{R,UR}S* from an inferred unsigned array
+    // uses the existing aligned slot, then casts its *value* to signed.
+    // Stores require a writable lvalue. Never apply to declared types,
+    // pointer loads, FP lanes or expressions with an uncertain base type.
+    // See test_ir_c_semantics_native and ir-subscript-proof.py.
+    const auto signed_slot = [&](CExpr* base, uint32_t id, uint32_t offset) -> CExpr* {
+      if (for_store || !is_signed || is_fp || elem_ty_override || !types ||
+          id >= inst_count || types->source_of(id) != TypeSource::INFERRED ||
+          !base || base->kind != CEXPR_VAR || base->type.ptr_depth != 1u ||
+          base->type.kind != CTYPE_UINT) return nullptr;
+      const unsigned bits = signed_load_cast_bits(mem_bytes, base->type.width_bits);
+      if (!bits || offset % mem_bytes != 0u) return nullptr;
+      const auto width = static_cast<uint8_t>(bits);
+      CExpr* val = offset == 0u
+          ? builder->make_deref(base, CType::u(width), pc, blk)
+          : builder->make_index(base, builder->make_const_int(offset / mem_bytes, CType::u(64u),
+                                false, false, pc, blk), CType::u(width), pc, blk);
+      return required_cast(CType::i(width), val, pc, blk);
+    };
     const auto original_byte_lvalue = [&]() {
       CExpr* addr = widen_int_for_ptr_cast(build_val_expr(addr_val, depth + 1u), pc, blk, addr_val);
       CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
@@ -1600,6 +1619,7 @@ struct LoweringCtx {
           const uint32_t fn = format_prefixed_hex("field_0x", static_cast<uint64_t>(pa.field_offset), fbuf, sizeof(fbuf));
           return builder->make_field(field_base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
         }
+        if (CExpr* load = signed_slot(base, pa.base_val, off32)) return load;
         // Uniformly typed scalar/void** pointer with non-negative aligned element offset:
         // emit `*base` (offset 0) or `base[k]` (offset k * sizeof(T)) directly.
         if (base != nullptr && base->kind != CEXPR_CONST_INT &&
@@ -1655,6 +1675,7 @@ struct LoweringCtx {
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
+    if (CExpr* load = signed_slot(ptr, addr_val, 0u)) return load;
     if (ptr && (ptr->kind == CEXPR_CONST_INT || ptr_needs_cast(ptr->type, elem_ty, for_store))) {
       ptr = builder->make_cast(CType::ptr_to(elem_ty), widen_int_for_ptr_cast(ptr, pc, blk, addr_val), pc, blk);
     }
