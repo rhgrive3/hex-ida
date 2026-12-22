@@ -53,8 +53,8 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.deepEqual(resumeCases, {rtti:{notice:1,action:false},
     both:{notice:1,action:true},failed:{notice:1,action:false},invoked:1});
 
-  const show = async (pin, candidates = [], lang = 'en') => {
-    await page.evaluate(async ({ pin, candidates, lang }) => {
+  const show = async (pin, candidates = [], lang = 'en', query = null) => {
+    await page.evaluate(async ({ pin, candidates, lang, query }) => {
       const { closeAllSheets } = await import('/js/ui.js');
       const { setLang } = await import('/js/i18n.js');
       const { showCandidates } = await import('/js/ui/panels/investigation.js');
@@ -70,11 +70,13 @@ test('candidate sheet separates field evidence from navigable function candidate
       window.__lastApp = app;
       investigationServiceFor(app).investigate = async () => ({
         completeness: { complete: true, reasons: [] },
-        ranked: { candidates },
+        ranked: { candidates, matchedStrings:[] },
         pin,
       });
-      showCandidates(app, { en: 'Brightness', ja: '明るさ', text: 'brightness' });
-    }, { pin, candidates, lang });
+      const {compileGoal} = await import('/js/goalc.js');
+      const compiled = query && compileGoal(query);
+      showCandidates(app, compiled ? {...compiled.goal,query:compiled} : { en: 'Brightness', ja: '明るさ', text: 'brightness' });
+    }, { pin, candidates, lang, query });
     return page.locator('#overlays .sheet:not(.parked) .sheet-body');
   };
   const field = { kind: 'field', className: 'Display', field: { name: '_brightness', offset: 0, size: 4 } };
@@ -220,10 +222,43 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
   assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext.pinpoint), null);
 
+  // REG-AUTO-STRUCTURE: a full page of name or text matches must not hide
+  // a distinct structural observation or present it as the strongest answer.
+  const structural = {addr:0x30n, structuralOnly:true, reasons:[{code:'threshold-coefficient'}]};
+  sheet = await show(null, [
+    ...Array.from({length:12},(_,i)=>({addr:0x200n+BigInt(i*16),reasons:[ref]})),
+    structural, {...structural,addr:0x40n}, { addr:0x50n, reasons:[owner,ref] },
+  ]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  const preview = sheet.locator('li.tappable').filter({hasText:'Structural lead'}).visible();
+  assert.equal(await preview.count(),1);
+  assert.equal(await sheet.locator('li.tappable').filter({hasText:'Refers to'}).visible().count(),2);
+  assert.match(await sheet.innerText(),/Text references only \(11\)/);
+  assert.match(await preview.innerText(),/purpose unverified/);
+  assert.doesNotMatch(await preview.innerText(),/#1/);
+  await sheet.getByRole('searchbox').fill('0x00000040');
+  assert.equal(await preview.count(),1);
+  assert.match(await preview.innerText(),/0x00000040/);
+
+  // An explicit label is itself the user's target. Preserve its direct references.
+  sheet = await show(null, [{addr:0x10n,reasons:[ref]}, {addr:0x20n,reasons:[ref]}], 'en', '"brightness"');
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.equal(await sheet.locator('li.tappable').filter({hasText:'Refers to'}).visible().count(),2);
+
+  sheet = await show(null, [{addr:0x20n,reasons:[owner],bodyHint:'numeric-store'}, {addr:0x40n,reasons:[ref]}]);
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  assert.match(await sheet.innerText(),/Arithmetic and writes in an estimated range/);
+  assert.match(await sheet.innerText(),/Unverified Display::render/);
+  sheet = await show(null, [], 'ja', '即停止');
+  await sheet.locator('p.doc-p').first().waitFor();
+  assert.match(await sheet.innerText(),/「即停止」.*文字列/);
+
   // REG-RESULT-INVESTIGATION: no address for an ambiguous location.
   // It must be possible to investigate the goal without inventing a jump.
   await page.evaluate(async () => {
     const { closeAllSheets } = await import('/js/ui.js');
+    const { setLang } = await import('/js/i18n.js');
+    setLang('en');
     const { showOverview } = await import('/js/ui/panels/investigation.js');
     const { investigationServiceFor } = await import('/js/analysis/investigation-service.js');
     const { goalFromPreset } = await import('/js/goals.js');
@@ -232,7 +267,11 @@ test('candidate sheet separates field evidence from navigable function candidate
     const app = { store:{ get:k => k === 'fileInfo' ? file : null } };
     const service = investigationServiceFor(app);
     const row = { goal:goalFromPreset('login'), top:{ kind:'location' }, verdict:'ambiguous' };
-    service.overview = async () => ({ context:{}, report:{ pinned:[row] } });
+    const structuralLeads = [
+      {addr:0x30n, structuralOnly:true, reasons:[{code:'threshold-coefficient'}]},
+      {addr:0x40n, structuralOnly:true, reasons:[{code:'threshold-input-return'}]},
+    ];
+    service.overview = async () => ({ context:{}, report:{ pinned:[row], structuralLeads } });
     service.investigate = async goal => {
       window.__investigatedId = goal.id;
       return { ranked:{ candidates:[] } };
@@ -241,6 +280,9 @@ test('candidate sheet separates field evidence from navigable function candidate
   });
   const overview = page.locator('#overlays .sheet:not(.parked)');
   await overview.locator('summary').filter({ hasText:'Unverified candidates' }).click();
+  assert.equal(await overview.getByText('Structural leads',{exact:true}).count(),1);
+  assert.match(await overview.innerText(),/purpose unverified/);
+  assert.equal(await overview.locator('li.tappable').filter({hasText:'Structural lead'}).visible().count(),2);
   const retryGoal = overview.getByRole('button', { name:/Login.*Investigate goal/ });
   assert.equal(await retryGoal.count(), 1);
   await retryGoal.click();

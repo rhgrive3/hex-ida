@@ -1,4 +1,4 @@
-import { groupReportRows, reportPreset, reportSections } from './auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
@@ -163,6 +163,7 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
 // has no title; a finding row still carries the text it found (a path, a
 // string), which says far more.
 function claimTitle(claim) {
+  if (claim?.source?.structuralOnly) return text('構造候補', 'Structural lead');
   const localized = ja() ? claim?.source?.goal?.ja : claim?.source?.goal?.en;
   if (localized && !claim.source.title && !claim.source.label) return String(localized);
   const title = String(claim?.title ?? '');
@@ -532,6 +533,9 @@ function indexSummary(app) {
 function claimReasons(claim) {
   const item = claim.source;
   const reasons = new Set();
+  if (item?.structuralOnly && Array.isArray(item.reasons)) {
+    for (const reason of item.reasons) reasons.add(structuralReason(reason?.code, text));
+  }
   const top = item?.top;
   if (top?.className && top.field?.name) reasons.add(top.className + '.' + top.field.name);
   const why = top?.why?.length ? top.why : top?.evidence;
@@ -661,7 +665,8 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       }
       const renderRow = (claim) => listRow({
         title:claimTitle(claim),
-        subtitle:claim.address != null ? addressText(claim.address) : '',
+        subtitle:[claim.address != null ? addressText(claim.address) : '',
+          claim.source?.structuralOnly ? claimReasons(claim)[0] : ''].filter(Boolean).join(' · '),
         badge:evidenceBadge(verdictBadge(claim.verdict)),
         onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`),
       });

@@ -44,6 +44,10 @@ function numericLeadProgram(program) {
 function withNumericLeads(ranked, goal, details, limit, symbols) {
   if (limit <= 0 || (goal?.id !== 'level' && goal?.id !== 'score')) return ranked;
   const code = goal.id === 'level' ? 'threshold-coefficient' : 'threshold-input-return';
+  return appendNumericObservations(ranked, code, details, symbols);
+}
+
+function appendNumericObservations(ranked, code, details, symbols) {
   const rows = Array.from(ranked.candidates || []);
   const originalSemantic = ranked.semanticCandidates ?? rows.filter((row) => !row.structuralOnly);
   const newLeads = [];
@@ -71,6 +75,28 @@ function withNumericLeads(ranked, goal, details, limit, symbols) {
     numericLeadCount:newLeads.length,
   };
 }
+
+async function numericObservations(input, program, signal, includeSources) {
+  abortIfNeeded(signal);
+  if (!program || !/^arm64(?:e)?$/i.test(input.architecture ?? '') ||
+      !input.codeBytes || input.textVa == null || !input.dataSections?.length) return null;
+  const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(program), signal };
+  const anchors = await findThresholdCoefficients(scan);
+  abortIfNeeded(signal);
+  const sources = includeSources && anchors.length ? traceThresholdSources({ ...scan, anchors }) : [];
+  return { anchors, sources };
+}
+
+// REG-AUTO-STRUCTURE (tests/threshold-coefficient.test.mjs): the overview
+// missed anonymous numeric relationships until a specific preset was run.
+// Scan once and publish independently of all goal rankings and pin evidence.
+async function overviewStructuralLeads(input, program, signal) {
+  const observations = await numericObservations(input, program, signal, true);
+  if (!observations) return [];
+  const rows = appendNumericObservations({candidates:[]}, 'threshold-coefficient', observations.anchors);
+  return appendNumericObservations(rows, 'threshold-input-return', observations.sources).candidates;
+}
+
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
 
 function abortError(signal, message = 'Investigation cancelled') {
@@ -1167,11 +1193,9 @@ export class InvestigationService {
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal);
-        if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
-          const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(context.program), signal:options.signal };
-          const anchors = await findThresholdCoefficients(scan);
-          abortIfNeeded(options.signal);
-          const details = goal.id === 'level' ? anchors : traceThresholdSources({ ...scan, anchors });
+        const observations = await numericObservations(input, context.program, options.signal, goal.id === 'score');
+        if (observations) {
+          const details = goal.id === 'level' ? observations.anchors : observations.sources;
           ranked = withNumericLeads(ranked, goal, details, rankingLimit, context.symbols);
         }
       } catch (error) {
@@ -1378,6 +1402,18 @@ export class InvestigationService {
     } finally {
       overviewAnalyzer.dispose?.();
     }
+    abortIfNeeded(options.signal);
+    if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
+      try {
+        const input = await this.#fileBackedCodeInput(options.signal);
+        report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
+      } catch (error) {
+        abortIfNeeded(options.signal);
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        recordFallback('investigation:threshold-shape-failed');
+        report.notes.push('threshold-shape-failed');
+      }
+    }
     await this.app.analysisQueries.binaryInfo(context.snapshot, {
       signal:options.signal,
       priority:priorityOf(options),
@@ -1424,4 +1460,4 @@ export function investigationServiceFor(app) {
   return service;
 }
 
-export const __investigationInternalsForTests = Object.freeze({ compactFileBackedProjection, needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches, withNumericLeads, numericLeadProgram });
+export const __investigationInternalsForTests = Object.freeze({ compactFileBackedProjection, needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches, withNumericLeads, numericLeadProgram, overviewStructuralLeads });

@@ -114,3 +114,20 @@ test('honors cancellation before the producer runs', async () => {
   const signal = AbortSignal.abort();
   await assert.rejects(findThresholdCoefficients(setup({ signal })), { name:'AbortError' });
 });
+
+test('REG-AUTO-STRUCTURE: anonymous evidence is available without a preset or domain claim', async () => {
+  const {__investigationInternalsForTests:service} = await import('../js/analysis/investigation-service.js');
+  const input = setup({wide:true});
+  const program = {...input.program,callersOf:()=>[]};
+  const options = {...input,architecture:'arm64',textVa:base,textLo:base-64n};
+  const leads = await service.overviewStructuralLeads(options,program);
+  assert.equal(leads.length,1);
+  assert.equal(leads[0].addr,base);
+  assert.equal(leads[0].reasons[0].code,'threshold-coefficient');
+  assert.equal(leads[0].structuralOnly,true);
+  assert.equal(leads[0].score,0);
+  assert.equal(leads[0].goal,undefined);
+  assert.deepEqual(await service.overviewStructuralLeads({...options,architecture:'x86_64'},program),[]);
+  assert.deepEqual(await service.overviewStructuralLeads({...options,dataSections:[]},program),[]);
+  await assert.rejects(service.overviewStructuralLeads(options,program,AbortSignal.abort()),{name:'AbortError'});
+});

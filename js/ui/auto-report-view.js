@@ -70,3 +70,12 @@ export function reportSections(t) {
     ['secondary', t('参照元が未確認の手がかり', 'Leads without known references')],
   ];
 }
+
+const STRUCTURAL_REASONS = {
+  'threshold-coefficient':['閾値表の係数から整数を計算（用途は未確認）', 'Computes an integer using a threshold-table coefficient (purpose unverified)'],
+  'threshold-input-return':['呼び出し後の結果レジスタが閾値表の検索キーになる（用途は未確認）', 'Result register after call feeds a threshold-table lookup (purpose unverified)'],
+};
+
+export function structuralReason(code, t) {
+  return Object.hasOwn(STRUCTURAL_REASONS, code) ? t(...STRUCTURAL_REASONS[code]) : '';
+}

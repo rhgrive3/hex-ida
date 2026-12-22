@@ -733,7 +733,9 @@ export async function autoAnalyze(opts) {
       }
       const entry = rankedByGoal.get(goalOrder[i]);
       const goal = entry ? entry.goal : goalFromPreset(goalOrder[i]);
-      const ranked = entry ? entry.ranked.candidates : [];
+      // REG-OWNER-TIE: display-only hints cannot change pinpoint seeds
+      // (tests/rank-purpose-precision.test.mjs).
+      const ranked = entry?.ranked.semanticCandidates ?? entry?.ranked.candidates ?? [];
       const common = {
         goal, fields, program, symbols, strings, region, map: report.map,
         matchedStrings: entry ? entry.ranked.matchedStrings : null,
