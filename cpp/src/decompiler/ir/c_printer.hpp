@@ -43,6 +43,7 @@ struct CPrinterOptions {
   // false: preserve display output without inserting unproven int->ptr casts;
   // true: fail closed (declaration_conflict) on unproven signed narrow int->ptr assignments.
   bool strict_int_to_ptr = false;
+  bool compact_zero_tests = false;
   bool ambiguous_return = false;
   bool forward_stack_receiver = false;  // Materialize X20 at the original SP.
   bool forward_joined_result = false;  // Restore the last BL result after C cleanup.

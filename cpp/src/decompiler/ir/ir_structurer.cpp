@@ -810,6 +810,34 @@ class CfgStructurer {
     return true;
   }
 
+  // REG-DISPLAY-LATCH (test_ir_structure_equivalence_native). For
+  // while (1) { work(); if (done()) break; }, test done() exactly once
+  // after work(). A continue would start evaluating done() on a path
+  // that skipped it, and a preceding label could lose its statement.
+  CStmt* make_display_loop(CExpr* cond, CStmt* body, uint64_t pc, uint32_t block) {
+    if (!cond || !body) return nullptr;
+    if (opts_.compact_display && cond->kind == CEXPR_CONST_INT && cond->int_val == 1u &&
+        body->stmt_count >= 2u) {
+      const CStmt* tail = body->stmts[body->stmt_count - 1u];
+      if (tail->kind == CSTMT_IF && tail->cond && !tail->else_body && tail->comment.empty() &&
+          tail->body && tail->body->kind == CSTMT_BLOCK && tail->body->stmt_count == 1u &&
+          tail->body->stmts[0] && tail->body->stmts[0]->kind == CSTMT_BREAK &&
+          tail->body->stmts[0]->comment.empty() &&
+          body->stmts[body->stmt_count - 2u]->kind != CSTMT_LABEL &&
+          stats_.num_if && stats_.num_break && !stmt_has_continue(body)) {
+        CExpr* repeat = negate_branch(tail->cond, tail->source_addr, tail->source_block);
+        if (!repeat) return nullptr;
+        --body->stmt_count;
+        --stats_.num_if;
+        --stats_.num_break;
+        ++stats_.num_do_while;
+        return builder_.make_do_while(body, repeat, tail->source_addr, tail->source_block);
+      }
+    }
+    ++stats_.num_while;
+    return builder_.make_while(cond, body, pc, block);
+  }
+
   bool structure_loop(const LoopInfo& lp,
                       int32_t stop_block,
                       uint32_t depth,
@@ -911,9 +939,8 @@ class CfgStructurer {
                                           static_cast<uint32_t>(body_stmts.size()),
                                           hdr.addr,
                                           lp.header);
-    CStmt* w = builder_.make_while(one, body_blk, hdr.addr, lp.header);
+    CStmt* w = make_display_loop(one, body_blk, hdr.addr, lp.header);
     if (!w || !out.push_back(w)) return false;
-    ++stats_.num_while;
     return true;
   }
 
@@ -1410,6 +1437,18 @@ class CfgStructurer {
           CStmt* ifs = builder_.make_if(ncond, then_blk, nullptr, effective_term_addr(blk), blk.id);
           if (!ifs || !out.push_back(ifs)) return false;
           ++stats_.num_if;
+        } else if (opts_.compact_display && !else_stmts.empty() && then_stmts.size() == 1u &&
+                   then_stmts.back()->kind == CSTMT_RETURN) {
+          // #10119: count_bits(0) returns immediately. Keep the original
+          // polarity when only the else arm returns: in test_guarded_object_fields
+          // (v19 != v15) must still guard the unresolved failure call.
+          CStmt* ret = then_stmts.back();
+          CStmt* arm = builder_.make_block(&ret, 1u, ret->source_addr, ret->source_block);
+          if (!arm) return false;
+          CStmt* branch = builder_.make_if(blk.cond, arm, nullptr, effective_term_addr(blk), blk.id);
+          if (!branch || !out.push_back(branch)) return false;
+          ++stats_.num_if;
+          for (CStmt* stmt : else_stmts) if (!out.push_back(stmt)) return false;
         } else {
           CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
                                                 is_valid_block(t) ? cfg_.blocks[t].addr : effective_term_addr(blk),
@@ -1456,12 +1495,14 @@ class CfgStructurer {
 
   enum class Transfer : uint8_t { Fallthrough, Break, Continue, Goto };
 
+  enum class GuardArm : uint8_t { None, Absorbed, KeepTransfer };
+
   struct LayoutBlock {
     uint32_t next;
     uint32_t owner;
     uint32_t guard_first;
     uint32_t guard_second;
-    bool absorbed;
+    GuardArm arm;
     bool needs_label;
     bool while_test;
     bool guard_chain;
@@ -1493,13 +1534,13 @@ class CfgStructurer {
 
   void plan_layout_guards(LayoutBlock* layout) const {
     // A guard arm can move inside its conditional only if no other CFG
-    // edge enters it. Both arms must either terminate or reach the next
-    // sibling in their original lexical scope.
+    // edge enters it. A transfer that does not reach the next sibling
+    // must be emitted inside the arm, including its destination label reference.
     for (uint32_t i = 0u; i < rpo_len_; ++i) {
       const uint32_t block = rpo_order_[i];
       const StructurerBlock& blk = cfg_.blocks[block];
       LayoutBlock& plan = layout[block];
-      if (!is_cond_term(blk.term_op) || !blk.cond || plan.absorbed ||
+      if (!is_cond_term(blk.term_op) || !blk.cond || plan.arm != GuardArm::None ||
           (plan.owner != kNoVertex && loop_forest_.header_loop[block] != kNoVertex)) continue;
       const uint32_t first = plan.next;
       const uint32_t t = layout_target(blk.succ_true);
@@ -1512,13 +1553,24 @@ class CfgStructurer {
       if (other == layout_next(layout, first) && layout_guard_arm(layout, block, first, other)) {
         plan.guard_first = first;
         plan.next = second;
-        layout[first].absorbed = true;
+        layout[first].arm = GuardArm::Absorbed;
       } else if (other == second && layout_guard_arm(layout, block, second, layout_next(layout, second)) &&
                  layout_guard_arm(layout, block, first, layout_next(layout, second))) {
         plan.guard_first = first;
         plan.guard_second = second;
         plan.next = layout[second].next;
-        layout[first].absorbed = layout[second].absorbed = true;
+        layout[first].arm = layout[second].arm = GuardArm::Absorbed;
+      } else if (opts_.compact_display && other == second &&
+                 pred_off_[first + 1u] - pred_off_[first] == 1u &&
+                 pred_src_[pred_off_[first]] == block &&
+                 (layout[first].owner == kNoVertex || loop_forest_.header_loop[first] == kNoVertex) &&
+                 (cfg_.blocks[first].term_op == TERM_BR || is_cond_term(cfg_.blocks[first].term_op))) {
+        // REG-DISPLAY-GUARD: 0 -> {1,2}, 1 -> {2,3}. Guard 1 but keep
+        // its jump to 3. If 1 has another entry its label must remain
+        // reachable outside the guard (test_ir_structure_equivalence_native).
+        plan.guard_first = first;
+        plan.next = other;
+        layout[first].arm = GuardArm::KeepTransfer;
       } else if (opts_.compact_display) {
         // REG-GUARD-CHAIN (test_ir_structure_equivalence_native): in
         // 0 -> {1,3}, 1 -> 2 -> 3, guard both statements and fall through
@@ -1534,19 +1586,21 @@ class CfgStructurer {
         plan.guard_first = first;
         plan.guard_chain = true;
         plan.next = other;
-        for (cur = first; cur != other; cur = layout[cur].next) layout[cur].absorbed = true;
+        for (cur = first; cur != other; cur = layout[cur].next) layout[cur].arm = GuardArm::Absorbed;
       }
     }
   }
 
-  bool emit_layout_guard(const LayoutBlock* layout, const LayoutBlock& plan,
+  bool emit_layout_guard(const LayoutBlock* layout, const LayoutScope* scopes, const LayoutBlock& plan,
                          const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
     const uint64_t pc = effective_term_addr(blk);
     const auto arm_body = [&](uint32_t block) -> CStmt* {
       if (block == kNoVertex) return nullptr;
       const StructurerBlock& arm = cfg_.blocks[block];
       hex::Vec<CStmt*> stmts(arena_);
-      if (plan.guard_chain) {
+      if (layout[block].arm == GuardArm::KeepTransfer) {
+        if (!emit_layout_block(block, layout, scopes, stmts)) return nullptr;
+      } else if (plan.guard_chain) {
         for (uint32_t i = block; i != plan.next; i = layout[i].next) {
           if (!emit_block_stmts(cfg_.blocks[i], stmts)) return nullptr;
         }
@@ -1615,7 +1669,7 @@ class CfgStructurer {
     const StructurerBlock& blk = cfg_.blocks[block];
     const uint64_t pc = effective_term_addr(blk);
     if (!emit_block_stmts(blk, out)) return false;
-    if (layout[block].guard_first != kNoVertex) return emit_layout_guard(layout, layout[block], blk, out);
+    if (layout[block].guard_first != kNoVertex) return emit_layout_guard(layout, scopes, layout[block], blk, out);
     const auto edge = [&](int32_t dst, bool in_switch = false) {
       return emit_layout_transfer(layout_transfer(layout, scopes, block, dst, in_switch), dst, blk);
     };
@@ -1703,9 +1757,8 @@ class CfgStructurer {
       }
       if (!emit_layout_scope(owner, depth + 1u, layout, scopes, body)) return false;
       CStmt* body_block = builder_.make_block(body.data(), static_cast<uint32_t>(body.size()), blk.addr, blk.id);
-      CStmt* loop = builder_.make_while(cond, body_block, pc, blk.id);
-      if (!cond || !body_block || !loop || !out.push_back(loop)) return false;
-      ++stats_.num_while;
+      CStmt* loop = make_display_loop(cond, body_block, pc, blk.id);
+      if (!loop || !out.push_back(loop)) return false;
     }
     return true;
   }
@@ -1756,7 +1809,8 @@ class CfgStructurer {
     for (uint32_t i = 0u; i < rpo_len_; ++i) {
       const uint32_t block = rpo_order_[i];
       const StructurerBlock& blk = cfg_.blocks[block];
-      if (layout[block].absorbed || layout[block].guard_first != kNoVertex) continue;
+      // A guarded block can still jump to a non-adjacent label.
+      if (layout[block].arm == GuardArm::Absorbed || layout[block].guard_first != kNoVertex) continue;
       const uint32_t owner = layout[block].owner;
       if (owner != kNoVertex && loop_forest_.loops[owner].header == block &&
           is_cond_term(blk.term_op) && blk.cond && !blk.stmt_count && layout[block].next != kNoVertex) {

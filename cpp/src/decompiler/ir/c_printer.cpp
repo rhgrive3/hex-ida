@@ -7874,6 +7874,23 @@ typedef struct {
         const uint8_t pprec = expr_precedence(e);
         const CExpr* l = unwrap_cast(e->lhs, depth + 1u);
         const CExpr* r = unwrap_cast(e->rhs, depth + 1u);
+        // REG-DISPLAY-ZERO: (uint32_t)byte != 0 tests the byte itself.
+        // A 64-bit value of 1 << 32 must still test zero after truncation.
+        // Consult the actual declaration, not the expression annotation.
+        // See probe_zero_tests in cast-expr-simplify-proof.py.
+        if (opts_.compact_zero_tests && opts_.elide_redundant_casts &&
+            (e->op == CCMP_EQ || e->op == CCMP_NE) &&
+            r && r->kind == CEXPR_CONST_INT && r->int_val == 0u &&
+            l && l->kind == CEXPR_CAST && !l->type.ptr_depth && l->type.kind == CTYPE_UINT &&
+            (l->type.width_bits == 32u || l->type.width_bits == 64u)) {
+          CType declared{};
+          uint16_t bits = 0u;
+          if (declared_var_type(l->lhs, &declared) && declared.width_bits &&
+              (declared.kind == CTYPE_INT || declared.kind == CTYPE_UINT) &&
+              gp_int_cast_info(declared, &bits, nullptr) && bits <= l->type.width_bits) {
+            l = l->lhs;
+          }
+        }
         const uint8_t lprec = expr_precedence(l);
         const uint8_t rprec = expr_precedence(r);
         const bool lp = opts_.minimal_parens ? (lprec < pprec) : (lprec < 15u);
