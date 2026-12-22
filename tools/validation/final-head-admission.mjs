@@ -16,8 +16,8 @@ export const REQUIRED_STATUS_CONTEXTS = Object.freeze([
   'ci/circleci: agent-loop-resilience',
   'ci/circleci: issue-2528-canonical-claims',
   'ci/circleci: ai-eval-contract',
-  // 'ci/circleci: phase7-ownership' is no longer required: the CircleCI job is
-  // manual only and does not run automatically on each push.
+  // 'ci/circleci: phase7-ownership' is not required: that CircleCI job is retired.
+  // Manual runs use .github/workflows/phase7-ownership.yml.
 ]);
 
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
@@ -787,6 +787,20 @@ export async function admitPullRequest({
           description: 'CI evidence kept changing during admission; awaiting re-evaluation',
         });
       }
+    }
+    // CI-ADMISSION-MAIN-NOISE: final-head-admission-events.yml ignores
+    // workflow_run events whose head branch is the default branch. A fork PR
+    // opened from the fork's own `main` has that head_branch too, so a later
+    // rerun or failure could not revoke a success live. Input: green fork PR
+    // with head.ref 'main' -> expected 'pending', never 'success'. Regression:
+    // 'a head branch named like the default branch is never admitted' in
+    // tests/ci/final-head-admission-controller.test.mjs.
+    if (result.state === 'success' && currentPr.head?.ref === defaultBranch) {
+      result = Object.freeze({
+        ...result,
+        state: 'pending',
+        description: 'Head branch is named like the default branch; use another branch name for live admission',
+      });
     }
     const { data: finalPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
     if (finalPr.state !== 'open' || finalPr.head?.sha !== headSha || finalPr.base?.ref !== defaultBranch) return { outcome: 'moved' };

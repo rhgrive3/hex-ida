@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import { BASE, HEAD, LANE, githubWorkflow, ownershipLaneTrace, runOwnershipLane } from '../../ci/support/ownership-lane.mjs';
 import { BRANCH, BRANCH_ALIAS, loadRoadmapManifest, validateRoadmapManifest, validateRoadmapInventory } from '../../../tools/validation/analysis-roadmap/ownership.mjs';
 
 test('v8 ownership validates the complete declared component union before selecting either phase', () => {
@@ -227,27 +228,33 @@ test('135-case import declares its exact compatibility, semantic-version and reg
   }
 });
 
-test('v8 ownership is wired in both CircleCI and permanent exact-SHA fallbacks', () => {
-  const read = file => fs.readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
-  const circle = read('.circleci/config.yml');
-  for (const phase of ['phase7', 'phase8']) {
-    const job = circle.split(`  ${phase}-ownership:`)[1].split('\n  phase')[0];
-    assert.ok(job.includes(BRANCH));
-    assert.ok(job.includes(BRANCH_ALIAS));
-    if (phase === 'phase7') assert.ok(job.includes(`${BRANCH}|${BRANCH_ALIAS}|${CONTINUATION_BRANCH})`));
-    else assert.ok(job.includes(`|| [ "\${CIRCLE_BRANCH:-}" = '${BRANCH_ALIAS}' ]`));
-    assert.ok(job.includes(CONTINUATION_BRANCH));
-    if (phase === 'phase8') assert.ok(job.includes(`|| [ "\${CIRCLE_BRANCH:-}" = '${CONTINUATION_BRANCH}' ]`));
-    assert.match(job, /tools\/validation\/analysis-roadmap\/ownership\.mjs/);
-    assert.ok(job.includes(`--phase ${phase}`));
-    assert.ok(job.includes(`node tools/validation/${phase}-ownership.mjs --files-json`));
-    const fallback = read(`.github/workflows/${phase}-ownership.yml`);
-    assert.ok(fallback.includes(BRANCH));
-    assert.ok(fallback.includes(BRANCH_ALIAS));
-    assert.ok(fallback.includes(`"${BRANCH}" || "$HEAD_REF" == "${BRANCH_ALIAS}"`));
-    assert.ok(fallback.includes(`|| "$HEAD_REF" == "${CONTINUATION_BRANCH}"`));
-    assert.ok(fallback.includes(`--phase ${phase}`));
-    assert.ok(fallback.includes(`node tools/validation/${phase}-ownership.mjs --files-json`));
+test('v8 ownership is wired in the shared lane and permanent exact-SHA fallbacks', () => {
+  for (const [phase, number] of [['phase7', 7], ['phase8', 8]]) {
+    for (const branch of [BRANCH, BRANCH_ALIAS, CONTINUATION_BRANCH]) {
+      const job = ownershipLaneTrace(number, branch);
+      const projection = job.indexOf(`node tools/validation/analysis-roadmap/ownership.mjs --branch "${branch}" --phase "${phase}"`);
+      assert.ok(projection >= 0);
+      assert.ok(job.includes(`--base-sha "${BASE}" --head-sha "${HEAD}"`));
+      const validator = job.indexOf(`node tools/validation/${phase}-ownership.mjs --files-json "PROJECTED"`);
+      assert.ok(validator >= 0);
+      assert.ok(validator > projection);
+      assert.ok(!job.includes(`node tools/validation/${phase}-ownership.mjs --base-sha`), 'no second route may run');
+      const fallback = ownershipLaneTrace(number, branch, githubWorkflow(number));
+      assert.ok(fallback.includes(`--branch "${branch}"`));
+      assert.ok(fallback.includes(`--phase "${phase}"`));
+      assert.ok(fallback.includes(`node tools/validation/${phase}-ownership.mjs --files-json "PROJECTED"`));
+      assert.equal(fallback, job);
+      for (const via of [LANE, githubWorkflow(number)]) {
+        const refused = runOwnershipLane(number, branch, { via, fail: 'analysis-roadmap/ownership.mjs' });
+        assert.equal(refused.status, 1, 'an undeclared roadmap path must fail the lane');
+        assert.ok(!refused.trace.includes('--files-json'), 'nothing may be projected after a refusal');
+      }
+    }
+    const similar = ownershipLaneTrace(number, `${BRANCH}-similar`);
+    assert.ok(!similar.includes('analysis-roadmap/ownership.mjs'));
+    assert.ok(similar.includes(`node tools/validation/${phase}-ownership.mjs --base-sha`));
+    assert.ok(!similar.includes('PROJECTED'));
+    assert.equal(ownershipLaneTrace(number, ''), similar, 'an unnamed head takes the same strict default route');
   }
 });
 

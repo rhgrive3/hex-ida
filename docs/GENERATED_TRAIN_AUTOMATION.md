@@ -13,11 +13,26 @@ cannot discard cancelled source work. A matching generated-only merge skips
 the rebuild. Publication uses the exact source SHA and never force-pushes or
 writes main. Retries verify and reuse identical existing branch trees.
 
+### Fewer, equally strict trains
+
+- **Provenance-only rebuilds are not published.** When a main push leaves every
+  artifact byte-identical and the manifest differs only in `generatedAt`,
+  `baseCommit` and `trainProjection.sourceFingerprint`, `stage` reports `false`
+  and no PR is opened. The old fingerprint stays on main, so the next main push
+  still rebuilds; nothing can become permanently stale.
+- **Superseded trains are closed.** After its own PR is open and main has not
+  moved, `publish` closes older `automation/generated-<sha>` PRs of this
+  repository whose source is a proven ancestor. Strict up-to-date protection
+  already prevents them from merging as they are.
+- **Native C++ tests skip a head that changes only `wasm/hex_engine.wasm`.** The
+  suites compile `cpp/` and `third_party/` and never read that file. The registry
+  lanes still test the committed WASM on every generated head.
+
 ## Production handoff
 
 Source PR CI can rebuild and test an exact-head `registry-current-source-wasm` artifact without updating the tracked release files. Passing that job or merging the source PR does not publish a browser build. The main-sync workflow builds the canonical outputs when needed. With the publisher credential configured, a changed projection for the still-current main SHA is published via a separate, protected `generated-train` PR.
 
-Before deploying from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; wait for the matching generated-train PR to merge and recheck. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
+Before deploying from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; wait for the matching generated-train PR to merge and recheck. The one exception is a provenance-only rebuild: if the main-sync run of that exact main SHA succeeded and its stage step logged `Rebuilt artifacts equal HEAD`, the committed artifacts are current and no PR will follow. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
 
 ## One-time activation
 

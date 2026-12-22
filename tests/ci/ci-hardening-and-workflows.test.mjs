@@ -163,9 +163,11 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   const circle = read('.circleci/config.yml');
   assert.match(circle, /universal-platform-verify:[\s\S]*?circleci-impact\.sh pr-only/);
   const universal = read('.github/workflows/universal-platform.yml');
-  for (const path of ['package-lock.json', '.circleci/config.yml', 'scripts/ci/circleci-impact.sh', 'package.json', 'js/binary/**']) {
+  for (const path of ['package-lock.json', '.circleci/config.yml', 'scripts/ci/circleci-impact.sh', 'scripts/ci/lanes/universal-platform-verify.sh', 'package.json', 'js/binary/**']) {
     assert.ok(universal.includes(`      - '${path}'`), `main handoff must cover ${path}`);
   }
+  for (const provider of [circle, universal]) assert.match(provider, /bash scripts\/ci\/lanes\/universal-platform-verify\.sh/);
+  assert.ok(circle.includes('scripts/ci/lanes/universal-platform-verify\\.sh$|'), 'lane edits must run the CircleCI PR suite');
   assert.ok(!universal.includes("      - 'docs/**'"));
   assert.match(quality, /Restore & warm quality ccache \(main\)\n\s+if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
 });
@@ -205,6 +207,48 @@ test('native impact detection reports true for early match in a large diff and f
   }
 });
 
+
+test('CI-NATIVE-WASM-OUTPUT: only the generated engine binary is dropped from native inputs', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/cpp-native-tests.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /      - 'wasm\/\*\*'\n      - '!wasm\/hex_engine\.wasm'/, 'the push exclusion must follow the include');
+  const start = workflow.indexOf('          set -euo pipefail', workflow.indexOf('id: changes'));
+  const body = workflow.slice(start, workflow.indexOf('\n\n      - uses:', start)).replaceAll('${{ github.event_name }}', 'pull_request');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-native-output-'));
+  try {
+    const git = (...args) => {
+      const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const commit = (files) => {
+      for (const [file, text] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), text);
+      }
+      git('add', '-A');
+      git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x');
+      return git('rev-parse', 'HEAD');
+    };
+    git('init', '-q');
+    git('remote', 'add', 'origin', root);
+    const base = commit({ 'wasm/hex_engine.wasm': 'old', 'wasm/scan.c': 'old', 'cpp/a.cpp': 'old' });
+    const detect = (files) => {
+      git('checkout', '-q', '--detach', base);
+      const target = commit(files);
+      const output = path.join(root, '.git', 'out');
+      fs.writeFileSync(output, '');
+      const result = spawnSync('bash', ['-c', body], { cwd: root, encoding: 'utf8', env: { ...process.env, TARGET_SHA: target, BASE_SHA: base, GITHUB_OUTPUT: output } });
+      assert.equal(result.status, 0, result.stderr);
+      return fs.readFileSync(output, 'utf8').trim();
+    };
+    assert.equal(detect({ 'wasm/hex_engine.wasm': 'new', 'MANIFEST.json': '{}' }), 'run=false');
+    assert.equal(detect({ 'wasm/hex_engine.wasm': 'new', 'cpp/a.cpp': 'new' }), 'run=true');
+    assert.equal(detect({ 'wasm/scan.c': 'new' }), 'run=true');
+    assert.equal(detect({ 'wasm/other.wasm': 'new' }), 'run=true');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('non-PR CI runs cannot replace pending main checks or manual dispatches', () => {
   for (const file of ['cpp-native-tests','decompiler-quality','test-registry']) {
