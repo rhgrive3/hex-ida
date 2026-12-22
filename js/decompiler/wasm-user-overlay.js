@@ -1617,8 +1617,12 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   // Reuse the scoped overlay's token handling only when both DWARF views
   // agree with the function and GP position. Never rename an existing
   // user symbol, a member, or a helper's identically named argument.
-  const prototype = opts.functionPrototype;
-  const bindings = opts.functionDwarfTypes?.params;
+  /** @type {{ functionPrototype?: {name?: string, params?: {name: string, type: string}[]},
+   *  functionDwarfTypes?: {params?: Record<string, {name: string, isPointer: boolean,
+   *    byValIndirect?: boolean, paramIndex: number, regIdx: number, structName: string}>} }} */
+  const metadata = opts;
+  const prototype = metadata.functionPrototype;
+  const bindings = metadata.functionDwarfTypes?.params;
   if (bindings && Array.isArray(prototype?.params) && !cxxInfo.active && sigIdx >= 0) {
     const sig = matchSignatureLine(rawLines[sigIdx]);
     const params = sig && sig[3] === prototype.name ? splitTopLevelCommas(sig[4]).map(parseParamEntry) : [];
