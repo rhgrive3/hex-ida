@@ -4029,13 +4029,7 @@ export class App {
     this.navigation.reset(region ? this.navigationEntry(region.vmAddr, pick('解析の開始', 'Analysis start')) : null);
 
     if (canDisassemble) {
-      this.backend.probe().catch((err) => {
-        if (epoch !== this.backend.gen || (err && err.stale)) return;
-        this.store.set({ canDisassemble: false, displayMode: 'hex' });
-        this.viewer.setMode('hex');
-        this.updateChrome();
-        alertDialog(t('err.engineTitle'), friendly(err.message));
-      });
+      if (mode === 'asm') this._probeDisassembler();
     } else if (slice && slice.info) {
       toast(t('err.notArm64', { arch: arch || pick('このファイル', 'This binary') }));
     }
@@ -4622,17 +4616,41 @@ export class App {
     if (!silent) toast(region.name);
   }
 
+  // REG-CAPSTONE-LAZY-PROBE: the probe starts the disassembler engine (Capstone,
+  // 3.6 MB), so run it when assembly is shown, not when a file opens in hex view.
+  // Test: tests/capstone-lazy-load.test.mjs.
+  _probeDisassembler() {
+    const epoch = this.backend.gen;
+    this._disassemblerFailedGen = null;
+    this.backend.probe().catch((err) => {
+      if (epoch !== this.backend.gen || (err && err.stale)) return;
+      this._disassemblerFailedGen = epoch;
+      this.store.set({ canDisassemble: false, displayMode: 'hex' });
+      this.viewer.setMode('hex');
+      this.updateChrome();
+      alertDialog(t('err.engineTitle'), friendly(err.message));
+    });
+  }
+
   setMode(mode) {
     if (mode !== 'asm' && mode !== 'hex') return;
+    // A failed engine load is not a missing capability: asking for assembly
+    // again retries it instead of blaming the architecture of the file.
+    if (mode === 'asm' && this._disassemblerFailedGen != null
+      && this._disassemblerFailedGen === this.backend.gen) {
+      this.store.set({ canDisassemble: true });
+    }
     if (mode === 'asm' && !this.store.get('canDisassemble')) {
       const arch = this.store.get('architecture') || pick('このファイル', 'This binary');
       alertDialog(t('err.disasmTitle'), t('err.arm64Only', { arch }));
       return;
     }
     this.preferredMode = mode;
+    const showsAssembly = mode === 'asm' && this.store.get('displayMode') !== 'asm';
     this.store.set({ displayMode: mode });
     this.viewer.setMode(mode);
     this.updateModeUI();
+    if (showsAssembly) this._probeDisassembler();
     if (!this._applyingDelta) this.scheduleDeltaSave();
   }
 
