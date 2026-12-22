@@ -1,6 +1,7 @@
 // WASM bridge for ida-style.js idaStyleCore (Phase 15 full-body migration).
 // Strictly INV-005 compliant: imports only from ../core/.
 
+import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -388,8 +389,8 @@ function invokeStyleCoreOnce(ex, params) {
     return { status: 'fallback', reason: 'ida_style_full:scratch_budget' };
   }
 
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const pText = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
     const pRecs = ex.hex_engine_scratch_alloc(recCount * IN_REC_SIZE) >>> 0;
     const pLitsBuf = litsBufLen > 0 ? (ex.hex_engine_scratch_alloc(litsBufLen) >>> 0) : 0;
@@ -749,10 +750,11 @@ function invokeStyleCoreOnce(ex, params) {
         outTypedefsText,
       },
     };
-  } catch {
-    return { status: 'fallback', reason: 'ida_style_full:exception' };
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_style_full:exception', err);
+    return { status: 'failed' };
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_style_full');
   }
 }
 
@@ -871,6 +873,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     premasked: false,
   });
 
+  if (res1.status === 'failed') return undefined;
   if (res1.status === 'fallback') {
     recordFallback(res1.reason);
     return undefined;
@@ -1007,6 +1010,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   }
 
   const call2Flags = (baseFlags | HEX_STYLE_OPT_INPUT_PREMASKED | HEX_STYLE_OPT_HAS_BODY_INDENT) >>> 0;
+  if (isRetiredEngine(ex)) return undefined;
   const res2 = invokeStyleCoreOnce(ex, {
     inRecs: inRecs2,
     phaseMask: HEX_STYLE_PHASE_POST_NAMES,
@@ -1025,6 +1029,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     premasked: true,
   });
 
+  if (res2.status === 'failed') return undefined;
   if (res2.status === 'fallback') {
     recordFallback(res2.reason);
     return undefined;

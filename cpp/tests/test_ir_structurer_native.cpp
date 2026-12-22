@@ -252,6 +252,35 @@ static void test_for_recovery_preserves_deep_continue(bool has_continue, bool la
   }
 }
 
+// REG-GUARD-JOIN-REF (#10131): B0 guards B1, which still jumps to B4.
+// Folding B2's skip over the loop removes just one of the two references.
+static void test_guard_join_keeps_nested_target() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  StructurerBlock blocks[5]{};
+  const int32_t targets[][2] = {{1, 2}, {2, 4}, {3, 4}, {3, 4}};
+  const char* names[] = {"enter", "check", "run", "again"};
+  for (uint32_t i = 0; i < 4u; ++i) {
+    CExpr* cond = b.make_var(names[i], CType::i(32u), i, i);
+    blocks[i] = {i, i, i, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, targets[i][0], targets[i][1]};
+  }
+  CStmt* effect[] = {b.make_assign(blocks[0].cond, b.make_const_int(0u), CASSIGN_EQ, 1u, 1u)};
+  blocks[1].stmts = effect;
+  blocks[1].stmt_count = 1u;
+  blocks[4] = {4u, 4u, 4u, nullptr, 0u, TERM_RET};
+
+  StructurerOptions opts{};
+  opts.max_work_steps = 0u;
+  opts.compact_display = true;
+  const auto result = structure_cfg(b, {blocks, 5u, 0u}, opts);
+  assert(result.ok && result.degraded_to_goto && result.num_goto == 1u);
+  const auto printed = print_c_stmt(arena, result.root_block);
+  assert(printed.ok && contains(printed.text, "goto L_4;") && contains(printed.text, "L_4:"));
+  assert(!contains(printed.text, "L_2:"));
+}
+
 static void test_switch_case_default() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -291,6 +320,19 @@ static void test_switch_case_default() {
   assert(contains(pr.text, "case 2:\n"));
   assert(contains(pr.text, "default:\n"));
   assert(contains(pr.text, "break;\n"));
+
+  // REG-SWITCH-DISABLED: a disabled transform still preserves the switch
+  // dispatch through the layout fallback, without exhausting the budget.
+  StructurerOptions opts{};
+  opts.enable_switch_recovery = false;
+  const auto layout = structure_cfg(b, {blocks, 5u, 0u}, opts);
+  assert(layout.ok && layout.degraded_to_goto && layout.num_switch == 1u);
+  assert(layout.degrade_reason == STRUCT_DEGRADE_UNHANDLED_TERMINATOR);
+
+  opts.max_work_steps = 0u;
+  const auto limited = structure_cfg(b, {blocks, 5u, 0u}, opts);
+  assert(limited.ok && limited.degraded_to_goto && limited.num_switch == 1u);
+  assert(limited.degrade_reason == STRUCT_DEGRADE_WORK_BUDGET);
 }
 
 static void test_reference_switch_transfers() {
@@ -997,6 +1039,7 @@ int main() {
   test_for_recovery_preserves_deep_continue(false, false);
   test_for_recovery_preserves_deep_continue(true, true);
   test_for_recovery_preserves_deep_continue(false, true);
+  test_guard_join_keeps_nested_target();
   test_switch_case_default();
   test_reference_switch_transfers();
   test_switch_exit_in_top_tested_loop(false);

@@ -53,6 +53,7 @@ enum StructurerDegradeReason : uint8_t {
   STRUCT_DEGRADE_RECURSION_DEPTH = 3,
   STRUCT_DEGRADE_ARENA_OOM = 4,
   STRUCT_DEGRADE_REGION_BOUNDARY = 5,
+  STRUCT_DEGRADE_UNHANDLED_TERMINATOR = 6,
 };
 
 struct StructurerResult {

@@ -27,7 +27,7 @@ async function xrefsRaw(targetLiteral) {
   context.importScripts = () => {};
   for (const file of [
     'js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js',
-    'js/worker-legacy.js', 'js/worker-fixes.js', 'js/worker-xref-target-identity-fix.js',
+    'js/worker-legacy.js', 'js/worker-fixes.js',
     'js/worker-xref-memory-fix.js', 'js/worker-loop-provenance-fix.js',
     'js/worker-loop-unconditional-fix.js',
   ]) {

@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""REG-IR-WINDEX. Check the production planner, then prove its address math.
+
+For defined accesses within a single C array on two's-complement LP64, prove
+byte-address equality modulo 2^64 for all base and register bits, including
+dirty upper halves. The native probe enumerates every admitted metadata tuple
+and exercises invalid neighbours. Extraction and pointer provenance are separate
+backend preconditions, outside this arithmetic proof.
+"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+PROBE = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include "decompiler/ir/ir_subscript.hpp"
+using namespace hex::decompiler::ir;
+static_assert(kByteAddress == 0 && kUxtwIndex == 1 && kSxtwIndex == 2 && kPreviousSlot == 3);
+
+int main() {
+  constexpr unsigned sizes[] = {0,1,2,3,4,5,6,7,8,9,12,16,32,64,UINT32_MAX};
+  constexpr unsigned shifts[] = {0,1,2,3,4,5,8,16,31,32,63,64,UINT32_MAX};
+  constexpr unsigned widths[] = {0,1,8,16,31,32,33,63,64,65,128,UINT32_MAX};
+  constexpr int64_t edges[] = {INT64_MIN, -4096, -512, 256, 512, INT64_MAX};
+  for (unsigned size : sizes)
+  for (unsigned shift : shifts)
+  for (unsigned bits : widths)
+  for (unsigned sign = 0; sign < 2; ++sign) {
+    auto check = [&](int64_t delta) {
+      const int plan = subscript_plan(size, shift, bits, sign != 0, delta);
+      if (!plan) return;
+      const int64_t index = plan == 3 && size ? negative_subscript(delta, size) : 0;
+      printf("%u %u %u %u %lld %d %lld\n", size, shift, bits, sign,
+             (long long)delta, plan, (long long)index);
+    };
+    for (int delta = -264; delta <= 8; ++delta) check(delta);
+    for (int64_t delta : edges) check(delta);
+  }
+}
+"""
+
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / "probe"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2",
+                    "-I", ROOT / "cpp/src", "-x", "c++", "-", "-o", exe],
+                   input=PROBE, text=True, check=True, timeout=60)
+    output = subprocess.check_output([exe], text=True, timeout=30)
+
+# Compare the entire accepted set, so a missing rewrite also fails.
+expected = set()
+for shift in range(4):
+    size = 1 << shift
+    for sign in (0, 1):
+        expected.add((size, shift, 32, sign, 0, 1 + sign))
+    for delta in range(-256, 0, size):
+        expected.add((size, 0, 0, 0, delta, 3))
+
+
+def bv(n):
+    return f"#x{n % (1 << 64):016x}"
+
+
+mismatches = []
+for line in output.splitlines():
+    size, shift, bits, sign, delta, plan, index = map(int, line.split())
+    key = (size, shift, bits, sign, delta, plan)
+    if key not in expected:
+        raise RuntimeError(f"unexpected planner result: {line}")
+    expected.remove(key)
+    if bits == 32:
+        # AArch64 extends W before shifting. Model the C cast independently.
+        w = (f"(bvashr (bvshl x {bv(32)}) {bv(32)})" if sign
+             else "(bvand x #x00000000ffffffff)")
+        offset = f"(bvshl {w} {bv(shift)})"
+        extend = "sign_extend" if plan == 2 else "zero_extend"
+        element = f"((_ {extend} 32) ((_ extract 31 0) x))"
+    else:
+        offset, element = bv(delta), bv(index)
+    scaled = f"(bvmul {element} {bv(size)})"
+    # Even an offset congruent modulo 2^64 must select the same array
+    # element. Check the signed displacement without wrap in 128 bits.
+    wide = f"(bvmul ((_ sign_extend 64) {element}) (_ bv{size} 128))"
+    mismatches.append(f"(or (distinct (bvadd base {offset}) (bvadd base {scaled})) "
+                      f"(distinct ((_ sign_extend 64) {offset}) {wide}))")
+if expected:
+    raise RuntimeError(f"missing planner result: {min(expected)}")
+
+smt = f"""
+(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const x (_ BitVec 64))
+(assert (or {' '.join(mismatches)}))
+(check-sat)
+"""
+proof = subprocess.run(["z3", "-in"], input=smt, text=True, capture_output=True,
+                       timeout=30, check=True)
+if proof.stdout.strip() != "unsat":
+    raise RuntimeError(f"subscript counterexample or incomplete proof: {proof.stdout} {proof.stderr}")
+print(f"REG-IR-WINDEX: {len(mismatches)} native plans, address mismatch UNSAT")

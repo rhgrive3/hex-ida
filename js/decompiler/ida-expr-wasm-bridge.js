@@ -1,6 +1,7 @@
 // Phase 7: WASM bridge for `ida-expr.js` hot kernels (parseType, literalType, tokenize).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
+import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
@@ -87,11 +88,11 @@ export function parseTypeWasm(text, opts = null) {
     }
     recordWasmCall('ida_expr');
     return res;
-  } catch {
-    recordFallback('ida_expr:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_expr:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_expr');
   }
 }
 
@@ -115,11 +116,11 @@ export function literalTypeWasm(text, opts = null) {
     const code = ex.hex_expr_literal_type(inPtr, bytes.length >>> 0) >>> 0;
     recordWasmCall('ida_expr');
     return FROZEN_LIT[code] ?? FROZEN_LIT[0];
-  } catch {
-    recordFallback('ida_expr:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_expr:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_expr');
   }
 }
 
@@ -175,11 +176,11 @@ export function tokenizeWasm(expr, opts = null) {
     }
     recordWasmCall('ida_expr');
     return out;
-  } catch {
-    recordFallback('ida_expr:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_expr:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_expr');
   }
 }
 
@@ -446,10 +447,10 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
     recordWasmCall('ida_expr');
     recordWasmCall('ida_expr_full');
     return rc;
-  } catch {
-    recordFallback('ida_expr_full:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_expr_full:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_expr_full');
   }
 }

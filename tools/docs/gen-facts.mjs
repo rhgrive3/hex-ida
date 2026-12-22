@@ -116,7 +116,7 @@ export function renderFactsMarkdown(facts) {
     '',
     '## Silent Catches (`G-SILENT`)',
     '',
-    `- Total: **${facts.silentCatches.total}** (${Object.entries(facts.silentCatches.byOwner).map(([k, v]) => `${k}=${v}`).join(', ')})`,
+    `- Budget: **${facts.silentCatches.total}** (${Object.entries(facts.silentCatches.byOwner).map(([k, v]) => `${k}=${v}`).join(', ')})`,
     '',
     '## Active WO-2 Quality Gates',
     '',

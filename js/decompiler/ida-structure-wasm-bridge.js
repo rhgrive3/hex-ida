@@ -1,6 +1,7 @@
 // Phase 6: WASM bridge for `ida-structure.js` hot kernels.
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
+import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
@@ -55,11 +56,11 @@ export function findTopComparisonWasm(expr, opts = null) {
       ? opOff
       : textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, opOff)).length;
     return { k, op };
-  } catch {
-    recordFallback('ida_structure:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_structure:wasm_exception', err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_structure');
   }
 }
 
@@ -111,11 +112,11 @@ export function negateConditionWasm(cond, isFloat, customNegate = null, opts = n
       return outStr;
     }
     var customInput = outStr;
-  } catch {
-    recordFallback('ida_structure:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_structure:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_structure');
   }
   return customNegate(customInput);
 }
@@ -249,11 +250,11 @@ export function analyseCfgWasm(blocks, entry, hasSideEffectCondFn, opts = null) 
       entry: outEntry,
       graph: { rpo, index, preds, idom, children, dominates, reducible, backEdge },
     };
-  } catch {
-    recordFallback('ida_structure:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_structure:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_structure');
   }
 }
 
@@ -570,11 +571,11 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
       out[i] = clone;
     }
     return out;
-  } catch {
-    recordFallback('ida_structure_full:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_structure_full:wasm_exception', err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_structure_full');
   }
 }
 

@@ -97,3 +97,109 @@ describe('hex-engine-wasm async init, error caching, and injection', () => {
     assert.match(source, /restoreHexEngineBytes\(\)/);
   });
 });
+
+it('REG-WASM-CLEANUP: distinguish JS exceptions, call traps and reset traps on a real bridge', async () => {
+  const { classifyExprWasm } = await import('../js/decompiler/ida-passes-wasm-bridge.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const Native = WebAssembly.Instance;
+  for (const phase of ['js', 'call', 'cleanup', 'entry']) {
+    resetHexEngineForTest();
+    let resets = 0;
+    let ex;
+    const before = getFallbackCount('ida_passes:scratch_reset');
+    try {
+      WebAssembly.Instance = function(module, imports) {
+        const instance = new Native(module, imports);
+        return { exports: { ...instance.exports,
+          hex_engine_scratch_reset() {
+            resets++;
+            if ((phase === 'cleanup' && resets === 2) || phase === 'entry') {
+              throw new WebAssembly.RuntimeError('reset trap');
+            }
+            instance.exports.hex_engine_scratch_reset();
+          },
+          hex_ida_classify_expr() {
+            if (phase === 'js') throw new TypeError('local copy');
+            if (phase === 'call') throw new WebAssembly.RuntimeError('call trap');
+            return 1;
+          },
+        } };
+      };
+      ex = getHexEngineExports();
+      assert.ok(ex);
+    } finally {
+      WebAssembly.Instance = Native;
+    }
+    const result = classifyExprWasm('x', 1, { _engine:'wasm' });
+    if (phase !== 'cleanup') assert.equal(result, null);
+    else assert.notEqual(result, null);
+    assert.equal(getFallbackCount('ida_passes:scratch_reset') - before, Number(phase === 'cleanup'));
+    assert.equal(resets, phase === 'call' || phase === 'entry' ? 1 : 2, 'never re-enter a trapped instance');
+    assert.equal(getHexEngineStatus().ready, phase === 'js', phase);
+    assert.equal(getHexEngineExports().memory === ex.memory, phase === 'js', phase);
+  }
+});
+
+it('REG-WASM-CLEANUP: a trap during a scan callback stops the next subchunk', async () => {
+  const { wasmCreateArm64ProgramScanSession } = await import('../js/core/hex-engine-bridge.js');
+  const { recordBridgeFailure } = await import('../js/core/wasm-scratch.js');
+  resetHexEngineForTest();
+  const words = new Uint32Array(32769).fill(0xd503201f);
+  const options = { rangeStart:0x1000n, totalWords:words.length };
+  const session = wasmCreateArm64ProgramScanSession(options);
+  assert.ok(session);
+  const ex = getHexEngineExports();
+  let calls = 0;
+  assert.throws(() => session.scanChunk(words, words.length, () => {
+    calls++;
+    recordBridgeFailure(ex, 'test:trap', new WebAssembly.RuntimeError('call trap'));
+  }), /session_disposed/);
+  assert.equal(calls, 1);
+  const replacement = wasmCreateArm64ProgramScanSession(options);
+  assert.ok(replacement);
+  replacement.dispose();
+  resetHexEngineForTest();
+});
+
+it('PR #10134: scan setup batches release scratch on early exits but never after a trap', async () => {
+  const { wasmCreateArm64ProgramScanSession } = await import('../js/core/hex-engine-bridge.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const Native = WebAssembly.Instance;
+  for (const [name, options] of [
+    ['hex_arm64_program_scan_add_func_starts', { functionStarts:[0x1000n] }],
+    ['hex_arm64_program_scan_add_entry_kills', { entryKills:new Map([[0x1000n, [0]]]) }],
+  ]) {
+    for (const phase of ['trap', 'status', 'js', 'reset']) {
+      resetHexEngineForTest();
+      let resets = 0;
+      try {
+        WebAssembly.Instance = function(module, imports) {
+          const { exports:ex } = new Native(module, imports);
+          return { exports:{ ...ex,
+            hex_engine_scratch_reset() {
+              resets++;
+              if (phase === 'reset' && resets === 2) throw new WebAssembly.RuntimeError('cleanup');
+              ex.hex_engine_scratch_reset();
+            },
+            [name]() {
+              if (phase === 'trap') throw new WebAssembly.RuntimeError('batch');
+              if (phase === 'js') throw new TypeError('copy');
+              return phase === 'status' ? 1 : 0;
+            },
+          } };
+        };
+        assert.ok(getHexEngineExports());
+      } finally {
+        WebAssembly.Instance = Native;
+      }
+      const before = getFallbackCount('program_scan:wasm_exception');
+      const session = wasmCreateArm64ProgramScanSession({ rangeStart:0x1000n, totalWords:1, ...options });
+      assert.equal(session, null);
+      const trapped = phase === 'trap' || phase === 'reset';
+      assert.equal(getFallbackCount('program_scan:wasm_exception') - before, Number(trapped));
+      assert.equal(resets, phase === 'trap' ? 1 : 2, name + ' ' + phase);
+      assert.equal(getHexEngineStatus().ready, !trapped);
+    }
+  }
+  resetHexEngineForTest();
+});

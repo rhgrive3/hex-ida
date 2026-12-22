@@ -3,6 +3,7 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
+import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -37,8 +38,8 @@ export function magicDivisorWasm(M, S, kind, opts = null) {
     const res = ex.hex_ida_magic_divisor(mBig, Number(sBig) >>> 0, kind === 'unsigned' ? 1 : 0) >>> 0;
     recordWasmCall('ida_passes');
     return res === 0 ? null : BigInt(res);
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return undefined;
   }
 }
@@ -80,11 +81,11 @@ export function matchMagicDivisionWasm(expanded, opts = null) {
     if (rc === 0) return null;
     const outLen = new DataView(ex.memory.buffer).getUint32(lenPtr, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -104,11 +105,11 @@ export function classifyExprWasm(expr, mask, opts = null) {
     const res = ex.hex_ida_classify_expr(ptr, bytes.length, mask >>> 0) >>> 0;
     recordWasmCall('ida_passes');
     return res;
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -137,11 +138,11 @@ export function countIdentWasm(code, name, opts = null) {
     const res = ex.hex_ida_count_ident(cp, cb.length, np, nb.length) >>> 0;
     recordWasmCall('ida_passes');
     return res;
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -170,11 +171,11 @@ export function writesAnywhereWasm(code, name, opts = null) {
     const res = ex.hex_ida_writes_anywhere(cp, cb.length, np, nb.length) !== 0;
     recordWasmCall('ida_passes');
     return res;
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -243,11 +244,11 @@ export function replaceIdentsWasm(code, map, opts = null) {
     if (rc === 0) return code;
     const outLen = new DataView(ex.memory.buffer).getUint32(lenPtr, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -280,11 +281,11 @@ export function dropRedundantParensWasm(code, opts = null) {
     if (rc === 0) return s;
     const outLen = new DataView(ex.memory.buffer).getUint32(lenPtr, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -317,11 +318,11 @@ export function simplifyNegationsWasm(code, hasFloatVar, opts = null) {
     if (rc === 0) return s;
     const outLen = new DataView(ex.memory.buffer).getUint32(lenPtr, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -346,11 +347,11 @@ export function intInfoWasm(type, opts = null) {
     const res = ex.hex_ida_int_info(ptr, bytes.length >>> 0) >>> 0;
     recordWasmCall('ida_passes');
     return res;
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -375,11 +376,11 @@ export function sameTypeWasm(a, b, opts = null) {
     const res = ex.hex_ida_same_type(pa, ba.length >>> 0, pb, bb.length >>> 0) >>> 0;
     recordWasmCall('ida_passes');
     return res !== 0;
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -414,11 +415,11 @@ export function parseAssignWasm(code, opts = null) {
       lhs: textDecoder.decode(mem.subarray(ptr + lhsOff, ptr + lhsOff + lhsLen)),
       rhs: textDecoder.decode(mem.subarray(ptr + rhsOff, ptr + rhsOff + rhsLen)),
     };
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -447,11 +448,11 @@ export function bareCallWasm(expr, opts = null) {
     const off = dv.getUint32(0, true);
     const len = dv.getUint32(4, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr + off, len));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -505,11 +506,11 @@ export function maskWasm(text, opts = null) {
     }
     const cmt = cmtLen > 0 ? textDecoder.decode(mem.subarray(inPtr + cmtOff, inPtr + cmtOff + cmtLen)) : '';
     return { code, lits, cmt };
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -568,11 +569,11 @@ export function unmaskWasm(code, lits, opts = null) {
     if (rc === 0) return s;
     const outLen = new DataView(ex.memory.buffer, lenPtr, 4).getUint32(0, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -605,11 +606,11 @@ export function foldConstTernariesWasm(code, opts = null) {
     if (rc === 0) return s;
     const outLen = new DataView(ex.memory.buffer, lenPtr, 4).getUint32(0, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }
 
@@ -710,10 +711,10 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     if (rc === 0) return s;
     const outLen = new DataView(ex.memory.buffer, lenPtr, 4).getUint32(0, true);
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
-  } catch {
-    recordFallback('ida_passes:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_passes:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_passes');
   }
 }

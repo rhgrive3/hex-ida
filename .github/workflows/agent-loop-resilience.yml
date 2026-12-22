@@ -14,6 +14,7 @@ on:
       - 'js/decompiler/call-prototypes.js'
       - 'js/core/hex-engine-wasm.js'
       - 'js/core/wasm-telemetry.js'
+      - 'js/core/wasm-scratch.js'
       - 'tests/dev-agent/agent-loop-resilience.mjs'
       - 'tests/dev-agent/agent-loop-trigger-coverage.mjs'
       - '.github/workflows/agent-loop-resilience.yml'

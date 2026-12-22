@@ -10,6 +10,7 @@ import {
   buildBaselineObject,
   scanSilentCatches,
   scanSourceForSilentCatches,
+  tokenizeJs,
   validateSilentCatches,
 } from "../../tools/validation/no-silent-catch.mjs";
 
@@ -169,4 +170,59 @@ test("ratchet: passes on baseline match, fails when increased, passes with updat
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('REG-SILENT-LABEL: moving an old label is safe, adding one or replacing it with another is rejected', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-label-'));
+  try {
+    fs.mkdirSync(path.join(root, 'js'));
+    const write = text => fs.writeFileSync(path.join(root, 'js/test.js'), text);
+    const first = "try { op() } catch { recordFallback('test:catch_L3') }";
+    write(first);
+    const baselinePath = path.join(root, 'baseline.json');
+    fs.writeFileSync(baselinePath, JSON.stringify(buildBaselineObject(scanSilentCatches({ repoRoot:root }))));
+    const ok = () => validateSilentCatches({ repoRoot:root, baselinePath }).ok;
+    write('// recordFallback("test:catch_L9")\n' + first);
+    assert.equal(ok(), true);
+    write(first + '\n' + first);
+    assert.equal(ok(), false);
+    write('try { op() } catch { recordFallback(`test:catch_L4`) }');
+    assert.equal(ok(), false);
+    write('bridge.recordFallback?.("test:catch_L3")');
+    assert.equal(ok(), true);
+    write('bridge.recordFallback?.("test:catch_L4")');
+    assert.equal(ok(), false);
+    write('recordFallback(`test:catch_L3${reason}`)');
+    assert.equal(ok(), false);
+    write('try { op() } catch { recordFallback("test:read") }');
+    assert.equal(ok(), true);
+  } finally {
+    fs.rmSync(root, { recursive:true, force:true });
+  }
+});
+
+test('REG-SILENT-LABEL: inspect static parts of the first template argument only', () => {
+  const labels = [];
+  tokenizeJs([
+    'recordFallback(`${domain}:catch_L123`);',
+    'recordFallback(`test:catch_L4_${reason}`);',
+    'recordFallback(`${get({key: `nested${x}`})}:catch_L5:${x}`);',
+    'recordFallback(`${"ignore:catch_L6" /* catch_L7 */}:${`inner:catch_L8`}`);',
+    'recordFallback("ok", `${domain}:catch_L9`);',
+    'recordFallback(`catch_L${line}10`);',
+  ].join('\n'), labels);
+  assert.deepEqual(labels, ['${…}:catch_L123', 'test:catch_L4_${…}', '${…}:catch_L5:${…}']);
+});
+
+test('REG-SILENT-LABEL: optional calls use the same literal quotas', () => {
+  const labels = [];
+  tokenizeJs([
+    'recordFallback?.("a:catch_L1");',
+    "bridge.recordFallback?.(/* tag */ 'b:catch_L2');",
+    'bridge?.recordFallback?.(`${domain}:catch_L3`);',
+    'other?.("ignored:catch_L4"); // recordFallback?.("ignored:catch_L5")',
+    'recordFallback?.("ok", "ignored:catch_L6");',
+    'const text = "recordFallback?.(\'ignored:catch_L7\')";',
+  ].join('\n'), labels);
+  assert.deepEqual(labels, ['a:catch_L1', 'b:catch_L2', '${…}:catch_L3']);
 });

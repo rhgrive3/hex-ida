@@ -11,6 +11,15 @@
 namespace hex {
 namespace til {
 
+// The name borrows the mounted string pool until unmount/reset.
+struct TilField {
+  const char* name;
+  uint32_t name_len;
+  HexTypeId type;
+  uint32_t size;
+  uint32_t struct_size;
+};
+
 // Lightweight non-owning view over currently mounted TIL slots.
 // When no TIL slot is mounted, degrades safely to an empty view (`mounted_slot_mask == 0`).
 struct TilView {
@@ -61,6 +70,10 @@ struct TilView {
 
   // Lookup a 24B unified HexTypeRecord by 16-bit TilTypeId.
   bool lookup_type(TilTypeId tid, HexTypeRecord* out_rec) const;
+
+  // Exact member of a named struct, never a partial access or a bitfield.
+  bool lookup_struct_field(TilTypeId tid, const char* name, uint32_t name_len,
+                           uint32_t offset, TilField* out) const;
 
   // Fetch the 12B raw HexTilTypeDesc (with remapped pointee_tid) by TilTypeId.
   bool get_type(TilTypeId tid, HexTilTypeDesc* out_desc, uint8_t* out_slot_id = nullptr) const;

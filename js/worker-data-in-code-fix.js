@@ -107,16 +107,6 @@ getChunk = async function getChunkDataInCode(args) {
   return { ...result, mn:mn.join('\n'), ops:ops.join('\n') };
 };
 
-let __dicTempRegionSeq = 0;
-function __dicTempRegionKey(regionId) {
-  let key;
-  do {
-    __dicTempRegionSeq += 1;
-    key = `${regionId}:__dic:${__dicTempRegionSeq}`;
-  } while (regions.has(key));
-  return key;
-}
-
 scanProgram = async function scanProgramDataInCode(args) {
   const region = regions.get(args.regionId);
   const reasons = [];
@@ -159,21 +149,13 @@ scanProgram = async function scanProgramDataInCode(args) {
     const remainingCalls = Math.min(Math.max(0, callCap - totalCalls), Math.floor(remainingDataBytes / CALL_ENTRY_BYTES));
     const remainingRefs = Math.min(Math.max(0, refCap - totalRefs), Math.floor(remainingDataBytes / REF_ENTRY_BYTES));
     const sub = { ...original, fileOffset:BigInt(original.fileOffset) + delta, vmAddr:span.start, size:span.end - span.start, dataInCode:[] };
-    const tempKey = __dicTempRegionKey(args.regionId);
-    regions.set(tempKey, sub);
-    let part;
-    try {
-      part = await __dicScanProgram({
-        ...args,
-        regionId: tempKey,
-        callLimit: remainingCalls,
-        refLimit: remainingRefs,
-        kindLimit: remainingKinds,
-      });
-    } finally {
-      regions.delete(tempKey);
-    }
+    // REG-WORKER-SCOPE: a code span must stay private across awaits.
+    const part = await __dicScanProgram({
+      ...args, callLimit:remainingCalls, refLimit:remainingRefs, kindLimit:remainingKinds,
+    }, sub);
     if (part?.cancelled) { cancelledResult = true; break; }
+    // REG-WORKER-SCOPE: never merge a partial response as a zero-edge span.
+    if (!part || !('callCount' in part)) throw new Error('Invalid program scan result.');
     if (part.kinds?.length && wordBase < kinds.length) {
       const copyLen = Math.min(part.kinds.length, kinds.length - wordBase);
       if (copyLen > 0) {
@@ -284,14 +266,7 @@ findXrefs = async function findXrefsDataInCode(args) {
     const rowBaseBig = delta / 4n;
     const rowBase = Number(rowBaseBig);
     const sub = { ...original, fileOffset:BigInt(original.fileOffset)+delta, vmAddr:span.start, size:span.end-span.start, dataInCode:[] };
-    const tempKey = __dicTempRegionKey(args.regionId);
-    regions.set(tempKey, sub);
-    let part;
-    try {
-      part = await __dicFindXrefs({ ...args, regionId: tempKey, limit:Math.max(0, cap-results.length) });
-    } finally {
-      regions.delete(tempKey);
-    }
+    const part = await __dicFindXrefs({ ...args, limit:Math.max(0, cap-results.length) }, sub);
     if (part?.cancelled) return { results, cancelled:true, capped:false };
     for (const entry of part?.results || []) {
       if (entry && typeof entry.row === 'number') {

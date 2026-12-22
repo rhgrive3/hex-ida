@@ -91,6 +91,10 @@ IrType parse_c_type(const char* type_cstr);
 // Convert a canonical 32-bit HexTypeId (with optional TilView lookup) into IrType.
 IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til);
 
+// Only direct, precisely sized scalar members of a known TIL struct pointer.
+IrType resolve_til_struct_field(const hex::til::TilView& til, const IrType& base,
+                                uint32_t offset, hex::til::TilField* out = nullptr);
+
 // Convert a 4-bit HexArgClass code from HexFuncSig into IrType.
 IrType from_abi_arg_class(uint8_t arg_class);
 

@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildBaselineObject, scanSilentCatches } from './no-silent-catch.mjs';
+import { buildBaselineObject, newLineFallbacks, scanSilentCatches } from './no-silent-catch.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const OWNERS = ['wo1', 'wo2', 'wo3', 'wo4', 'wo5'];
@@ -92,6 +92,11 @@ export function checkOwnerBaselines({ repoRoot = DEFAULT_ROOT, update = false } 
   const scan = buildBaselineObject(raw);
   const grouped = groupSilentCatchesByOwner(scan);
   const failures = [];
+  if (!update && Object.keys(raw.legacyFallbacks).length) {
+    const globalPath = path.join(repoRoot, 'tools/validation/silent-catch-baseline.json');
+    const baseline = fs.existsSync(globalPath) ? JSON.parse(fs.readFileSync(globalPath, 'utf8')) : {};
+    failures.push(...newLineFallbacks(raw, baseline));
+  }
   const summary = {};
 
   for (const owner of OWNERS) {

@@ -218,8 +218,9 @@ async function handle(msg) {
 const STREAM_SCAN_BLOCK = 4 * 1024 * 1024;
 const META_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const META_DATA_PTR_CAP = 1_000_000;
-const __inlineStringRefFilteredResults = new WeakSet();
-const __inlineCanonicalKindsResults = new WeakSet();
+// Standalone consumers keep the raw instruction tags and memory references.
+// The classic worker installs its canonical projection once at startup.
+const workerIndexPolicy = { stringRanges:null, canonicalKinds:false };
 const __metaReadCacheByReq = new Map();
 
 function minBigInt(a, b) {
@@ -1606,8 +1607,8 @@ function arm64ObjectBranchRelocationSites(info, region) {
   return bySection.get(JSON.stringify([region.segment || '', region.section || ''])) ?? null;
 }
 
-async function guessFunctions({ regionId, limit, requestId, epoch }) {
-  const region = regions.get(regionId);
+async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope) {
+  const region = windowScope?.region ?? regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = Math.min(Number(limit) || 400_000, 400_000);
   const total = Number(region.size);
@@ -1626,7 +1627,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
     set.add(value); return true;
   };
 
-  const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
+  const slice = windowScope?.slice ?? slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
   const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
   const imageBase = slice && slice.info ? slice.info.textVM : null;
   const unwind = slice ? (slice.regions || []).find((r) => r.section === '__unwind_info' && r.size > 0n) : null;
@@ -2141,8 +2142,7 @@ function functionStartsForRegion(region) {
  *
  * Capstone は通さない。逆アセンブルより桁違いに速いので、数十 MB でも一気に走る。
  */
-async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }) {
-  const region = regions.get(regionId);
+async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }, region = regions.get(regionId), entryKills = null) {
   if (!region) throw new Error('Unknown region.');
   const total = Number(region.size);
   const words = Math.floor(total / 4);
@@ -2165,9 +2165,9 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   const fnStarts = functionStartsForRegion(region);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
   const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
-  const inlineStringRefFilter = typeof __programStringRanges === 'function';
-  const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(__programStringRanges()) : null;
-  const inlineCanonicalKinds = typeof __crossBinaryExactKind === 'function';
+  const inlineStringRefFilter = typeof workerIndexPolicy.stringRanges === 'function';
+  const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(workerIndexPolicy.stringRanges()) : null;
+  const inlineCanonicalKinds = workerIndexPolicy.canonicalKinds;
   const maybeYield = createYielder(16);
 
   const allocatedBytes = () => callFrom.byteLength + callTo.byteLength + refFrom.byteLength + refTo.byteLength + refKind.byteLength + kinds.byteLength;
@@ -2175,10 +2175,10 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   const isHostLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
   let reusableBlockWords = null;
 
-  // Create AddressProvenance synchronously BEFORE any await so overlays like
-  // worker-loop-provenance-fix.js (#1900/#2117) can inject entryKills within the
-  // initial synchronous turn.
+  // REG-WORKER-SCOPE (#1900, #2117): the loop prepass belongs to this
+  // request, even when other scans yield before creating their provenance.
   const provenance = AddressProvenance.create({
+    entryKills,
     words: Words,
     pairWindow: PAIR_WINDOW,
     functionStarts: fnStarts,
@@ -2474,8 +2474,6 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     completeness: { complete: truncationReasons.length === 0, reasons: truncationReasons, memoryBudgetBytes: PROGRAM_INDEX_BUDGET_BYTES, allocatedBytes: allocatedBytes() },
     __transfer: [outCallFrom.buffer, outCallTo.buffer, outRefFrom.buffer, outRefTo.buffer, outRefKind.buffer, outKinds.buffer],
   };
-  if (inlineStringRefFilter) __inlineStringRefFilteredResults.add(result);
-  if (inlineCanonicalKinds) __inlineCanonicalKindsResults.add(result);
   return result;
 
   function addCall(pc, target) {
@@ -3271,8 +3269,7 @@ const pairedOffset = Words.pairedOffset;
  * 直接の分岐に加えて、adrp + add / adrp + ldr の 2 行組も解決する
  * （文字列やデータを「誰が使っているか」を追うにはこれが要る）。
  */
-async function findXrefs({ regionId, target, limit, requestId, epoch }) {
-  const region = regions.get(regionId);
+async function findXrefs({ regionId, target, limit, requestId, epoch }, region = regions.get(regionId), entryKills = null) {
   if (!region) throw new Error('Unknown region.');
   const want = BigInt(target);
   const cap = Math.min(Number(limit) || XREF_LIMIT, XREF_LIMIT);
@@ -3280,6 +3277,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }) {
   const out = [];
 
   const provenance = AddressProvenance.create({
+    entryKills,
     words: Words,
     pairWindow: PAIR_WINDOW,
     functionStarts: functionStartsForRegion(region),
@@ -3457,8 +3455,8 @@ function getScanMeta({ regionId }) {
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const functionStarts = new BigUint64Array(rawStarts.length);
   for (let i = 0; i < rawStarts.length; i++) functionStarts[i] = rawStarts[i];
-  const stringRanges = typeof __programStringRanges === 'function'
-    ? buildSortedStringRanges(__programStringRanges())
+  const stringRanges = typeof workerIndexPolicy.stringRanges === 'function'
+    ? buildSortedStringRanges(workerIndexPolicy.stringRanges())
     : [];
   return {
     region: {

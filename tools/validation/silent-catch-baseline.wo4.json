@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "owner": "WO4",
-  "total": 90,
-  "fileCount": 28,
+  "total": 67,
+  "fileCount": 25,
   "files": {
     "js/ai/capabilities/executor-base.js": 4,
     "js/ai/control/runtime-support.js": 1,
@@ -27,10 +27,7 @@
     "js/ai/ui/hex-context-legacy.js": 4,
     "js/ai/ui/session-menu.js": 3,
     "js/ai/ui/session.js": 5,
-    "js/analysis/investigation-service.js": 6,
-    "js/analysis/query/app-adapter.js": 8,
     "js/analysis/query/product-adapter.js": 3,
-    "js/script.js": 5,
-    "js/tools-base.js": 9
+    "js/script.js": 5
   }
 }

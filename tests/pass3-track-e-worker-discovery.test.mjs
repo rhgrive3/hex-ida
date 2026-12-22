@@ -60,9 +60,9 @@ function mountCodeRegion(context, words, vmAddr = 0x1000n) {
 }
 
 const WORKER_LEGACY = ['js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js', 'js/worker-legacy.js'];
-const WORKER_FIXES = [...WORKER_LEGACY, 'js/worker-fixes.js', 'js/worker-xref-target-identity-fix.js'];
+const WORKER_FIXES = [...WORKER_LEGACY, 'js/worker-fixes.js'];
 const WORKER_XREF_MEM = [...WORKER_FIXES, 'js/worker-xref-memory-fix.js'];
-const WORKER_LOOP_SAFE = [...WORKER_XREF_MEM, 'js/worker-loop-provenance-fix.js'];
+const WORKER_LOOP_SAFE = [...WORKER_XREF_MEM, 'js/worker-loop-provenance-fix.js', 'js/worker-loop-unconditional-fix.js'];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // P3-S02-001: functionCandidates() + createDiscoveryArtifact() fusion contract
