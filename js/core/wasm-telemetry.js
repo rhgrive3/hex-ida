@@ -16,7 +16,7 @@ export function getWasmCallCount(moduleName) {
 export function getWasmCallCounts() {
   return { ...counts };
 }
-function isWasmRuntimeError(err) {
+export function isWasmRuntimeError(err) {
   return typeof WebAssembly === 'object' && WebAssembly !== null
     && typeof WebAssembly.RuntimeError === 'function'
     && err instanceof WebAssembly.RuntimeError;

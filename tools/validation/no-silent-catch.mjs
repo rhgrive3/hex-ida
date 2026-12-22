@@ -123,7 +123,7 @@ function canStartRegex(prevToken) {
  * lexing string literals, template literals (including nested `${...}` expressions),
  * and regular expression literals. Preserves 1-based line numbers.
  */
-export function tokenizeJs(source) {
+export function tokenizeJs(source, lineLabels = null) {
   const tokens = [];
   const n = source.length;
   let i = 0;
@@ -143,7 +143,17 @@ export function tokenizeJs(source) {
     return tokens.length > 0 ? tokens[tokens.length - 1] : null;
   }
 
+  // REG-SILENT-LABEL (tests/validation/no-silent-catch.test.mjs): moving a
+  // catch must not make its telemetry point at an unrelated line. Inspect
+  // actual call arguments only, excluding comments, regexes and quoted code.
+  function noteFallbackLabel(start) {
+    if (!lineLabels || lastToken()?.text !== "(" || tokens.at(-2)?.text !== "recordFallback") return;
+    const label = source.slice(start, i - 1);
+    if (/catch_L[0-9]+/.test(label)) lineLabels.push(label);
+  }
+
   function scanTemplateQuasi(startLine) {
+    const start = i;
     while (i < n) {
       const ch = source[i];
       if (ch === "\\") {
@@ -165,6 +175,7 @@ export function tokenizeJs(source) {
       }
       if (ch === "`") {
         i += 1;
+        noteFallbackLabel(start);
         pushToken({ kind: "template_tail", text: "`", line: startLine });
         return;
       }
@@ -222,6 +233,7 @@ export function tokenizeJs(source) {
 
     // String literals
     if (ch === '"' || ch === "'") {
+      const start = i + 1;
       const quote = ch;
       const startLine = line;
       i += 1;
@@ -250,6 +262,7 @@ export function tokenizeJs(source) {
         }
         i += 1;
       }
+      noteFallbackLabel(start);
       pushToken({ kind: "str", text: quote === '"' ? '""' : "''", line: startLine });
       continue;
     }
@@ -388,8 +401,8 @@ export function tokenizeJs(source) {
  * Scan a JavaScript source string and return all silent `catch` clauses
  * (empty body or comment-only body).
  */
-export function scanSourceForSilentCatches(source) {
-  const tokens = tokenizeJs(source);
+export function scanSourceForSilentCatches(source, lineLabels = null) {
+  const tokens = tokenizeJs(source, lineLabels);
   const findings = [];
 
   for (let i = 0; i < tokens.length; i++) {
@@ -444,13 +457,16 @@ export function scanSilentCatches(options = {}) {
   const files = collectJsFiles(repoRoot, targetDir);
 
   const perFile = {};
+  const legacyFallbacks = {};
   let totalSilentCatches = 0;
   let totalFilesWithSilentCatches = 0;
 
   for (const absPath of files) {
     const relPath = normalizeRepoPath(absPath, repoRoot);
     const src = fs.readFileSync(absPath, "utf8");
-    const findings = scanSourceForSilentCatches(src);
+    const labels = [];
+    const findings = scanSourceForSilentCatches(src, labels);
+    if (labels.length) legacyFallbacks[relPath] = labels.sort(cmpCodePoint);
     if (findings.length > 0) {
       perFile[relPath] = {
         count: findings.length,
@@ -468,6 +484,7 @@ export function scanSilentCatches(options = {}) {
     totalFilesWithSilentCatches,
     totalSilentCatches,
     files: perFile,
+    legacyFallbacks,
   };
 }
 
@@ -482,7 +499,23 @@ export function buildBaselineObject(scanResult) {
     totalSilentCatches: scanResult.totalSilentCatches,
     totalFilesWithSilentCatches: scanResult.totalFilesWithSilentCatches,
     files: sortedFiles,
+    legacyFallbacks: scanResult.legacyFallbacks,
   };
+}
+
+// No transfer of quota between files or labels. Counts also prevent copying
+// an old line-based label to another catch in the same file.
+export function newLineFallbacks(scan, baseline) {
+  const errors = [];
+  for (const [file, labels] of Object.entries(scan.legacyFallbacks || {})) {
+    const allowed = [...(baseline.legacyFallbacks?.[file] || [])];
+    for (const label of labels) {
+      const index = allowed.indexOf(label);
+      if (index < 0) errors.push(file + " uses a new line-based fallback " + label);
+      else allowed.splice(index, 1);
+    }
+  }
+  return errors;
 }
 
 export function validateSilentCatches(options = {}) {
@@ -535,11 +568,12 @@ export function validateSilentCatches(options = {}) {
   }
 
   const totalDelta = scan.totalSilentCatches - (baseline.totalSilentCatches ?? 0);
-  const ok = violations.length === 0 && totalDelta <= 0;
+  const labelErrors = newLineFallbacks(scan, baseline);
+  const ok = violations.length === 0 && totalDelta <= 0 && !labelErrors.length;
 
   return {
     ok,
-    error: null,
+    error: labelErrors.join("\n") || null,
     scan,
     baseline,
     totalDelta,

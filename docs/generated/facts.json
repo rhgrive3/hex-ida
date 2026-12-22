@@ -28,13 +28,13 @@
     "totalWeakenings": 24
   },
   "silentCatches": {
-    "total": 682,
+    "total": 426,
     "byOwner": {
-      "WO1": 125,
-      "WO2": 289,
+      "WO1": 68,
+      "WO2": 247,
       "WO3": 0,
-      "WO4": 90,
-      "WO5": 178
+      "WO4": 67,
+      "WO5": 44
     }
   },
   "activeWo2Gates": [

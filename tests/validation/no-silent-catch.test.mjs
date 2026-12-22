@@ -170,3 +170,26 @@ test("ratchet: passes on baseline match, fails when increased, passes with updat
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('REG-SILENT-LABEL: moving an old label is safe, adding one or replacing it with another is rejected', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-label-'));
+  try {
+    fs.mkdirSync(path.join(root, 'js'));
+    const write = text => fs.writeFileSync(path.join(root, 'js/test.js'), text);
+    const first = "try { op() } catch { recordFallback('test:catch_L3') }";
+    write(first);
+    const baselinePath = path.join(root, 'baseline.json');
+    fs.writeFileSync(baselinePath, JSON.stringify(buildBaselineObject(scanSilentCatches({ repoRoot:root }))));
+    const ok = () => validateSilentCatches({ repoRoot:root, baselinePath }).ok;
+    write('// recordFallback("test:catch_L9")\n' + first);
+    assert.equal(ok(), true);
+    write(first + '\n' + first);
+    assert.equal(ok(), false);
+    write('try { op() } catch { recordFallback(`test:catch_L4`) }');
+    assert.equal(ok(), false);
+    write('try { op() } catch { recordFallback("test:read") }');
+    assert.equal(ok(), true);
+  } finally {
+    fs.rmSync(root, { recursive:true, force:true });
+  }
+});

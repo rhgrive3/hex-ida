@@ -21,7 +21,7 @@
 
 ## Silent Catches (`G-SILENT`)
 
-- Total: **682** (WO1=125, WO2=289, WO3=0, WO4=90, WO5=178)
+- Budget: **426** (WO1=68, WO2=247, WO3=0, WO4=67, WO5=44)
 
 ## Active WO-2 Quality Gates
 
