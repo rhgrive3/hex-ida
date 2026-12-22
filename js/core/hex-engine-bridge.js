@@ -10222,8 +10222,12 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           }
           const st = ex.hex_arm64_program_scan_add_func_starts(ptr, cnt);
           if (st !== HEX_OK) return noteFallback('program_scan', `starts_status_${st}`);
+        } catch (err) {
+          // PR #10134 (scan setup batches): retire before finally. The
+          // outer handler must not report the same batch trap again.
+          return noteFallback('program_scan', 'wasm_exception', err, ex);
         } finally {
-          ex.hex_engine_scratch_reset();
+          if (!isRetiredEngine(ex)) ex.hex_engine_scratch_reset();
         }
       }
     }
@@ -10274,8 +10278,12 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
             }
             const st = ex.hex_arm64_program_scan_add_entry_kills(idxPtr, maskPtr, cnt);
             if (st !== HEX_OK) return noteFallback('program_scan', `entry_kills_status_${st}`);
+          } catch (err) {
+            // PR #10134 (scan setup batches): retire before finally. The
+            // outer handler must not report the same batch trap again.
+            return noteFallback('program_scan', 'wasm_exception', err, ex);
           } finally {
-            ex.hex_engine_scratch_reset();
+            if (!isRetiredEngine(ex)) ex.hex_engine_scratch_reset();
           }
         }
       }

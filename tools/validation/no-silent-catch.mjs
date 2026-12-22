@@ -129,7 +129,7 @@ export function tokenizeJs(source, lineLabels = null) {
   let i = 0;
   let line = 1;
 
-  // Stack of `{` depths for active template literal `${ ... }` interpolations.
+  // Each interpolation tracks its own brace depth and optional label parts.
   const templateBraceStack = [];
   // Stack of paren contexts (`"stmt"` for `if/while/for/with (...)`, `"expr"` otherwise).
   const parenStack = [];
@@ -146,13 +146,17 @@ export function tokenizeJs(source, lineLabels = null) {
   // REG-SILENT-LABEL (tests/validation/no-silent-catch.test.mjs): moving a
   // catch must not make its telemetry point at an unrelated line. Inspect
   // actual call arguments only, excluding comments, regexes and quoted code.
-  function noteFallbackLabel(start) {
-    if (!lineLabels || lastToken()?.text !== "(" || tokens.at(-2)?.text !== "recordFallback") return;
-    const label = source.slice(start, i - 1);
+  function isFallbackArgument() {
+    if (!lineLabels || lastToken()?.text !== "(") return false;
+    const callee = tokens.at(-2)?.text === "?." ? tokens.at(-3) : tokens.at(-2);
+    return callee?.text === "recordFallback";
+  }
+
+  function noteFallbackLabel(label) {
     if (/catch_L[0-9]+/.test(label)) lineLabels.push(label);
   }
 
-  function scanTemplateQuasi(startLine) {
+  function scanTemplateQuasi(startLine, labelParts) {
     const start = i;
     while (i < n) {
       const ch = source[i];
@@ -174,15 +178,21 @@ export function tokenizeJs(source, lineLabels = null) {
         continue;
       }
       if (ch === "`") {
+        if (labelParts) {
+          labelParts.push(source.slice(start, i));
+          // Keep interpolation boundaries so a dynamic label cannot reuse
+          // a literal's allowance or join "catch_L" to unrelated digits.
+          noteFallbackLabel(labelParts.join("${…}"));
+        }
         i += 1;
-        noteFallbackLabel(start);
         pushToken({ kind: "template_tail", text: "`", line: startLine });
         return;
       }
       if (ch === "$" && source[i + 1] === "{") {
         const exprLine = line;
+        if (labelParts) labelParts.push(source.slice(start, i));
         i += 2;
-        templateBraceStack.push(1);
+        templateBraceStack.push({ depth: 1, labelParts });
         pushToken({ kind: "punct", text: "${", line: exprLine });
         return;
       }
@@ -262,7 +272,7 @@ export function tokenizeJs(source, lineLabels = null) {
         }
         i += 1;
       }
-      noteFallbackLabel(start);
+      if (isFallbackArgument()) noteFallbackLabel(source.slice(start, i - 1));
       pushToken({ kind: "str", text: quote === '"' ? '""' : "''", line: startLine });
       continue;
     }
@@ -271,7 +281,7 @@ export function tokenizeJs(source, lineLabels = null) {
     if (ch === "`") {
       const startLine = line;
       i += 1;
-      scanTemplateQuasi(startLine);
+      scanTemplateQuasi(startLine, isFallbackArgument() ? [] : null);
       continue;
     }
 
@@ -370,7 +380,7 @@ export function tokenizeJs(source, lineLabels = null) {
 
     if (ch === "{") {
       if (templateBraceStack.length > 0) {
-        templateBraceStack[templateBraceStack.length - 1] += 1;
+        templateBraceStack.at(-1).depth += 1;
       }
       pushToken({ kind: "punct", text: "{", line });
       i += 1;
@@ -380,12 +390,10 @@ export function tokenizeJs(source, lineLabels = null) {
     if (ch === "}") {
       pushToken({ kind: "punct", text: "}", line });
       i += 1;
-      if (templateBraceStack.length > 0) {
-        templateBraceStack[templateBraceStack.length - 1] -= 1;
-        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
-          templateBraceStack.pop();
-          scanTemplateQuasi(line);
-        }
+      const frame = templateBraceStack.at(-1);
+      if (frame && --frame.depth === 0) {
+        templateBraceStack.pop();
+        scanTemplateQuasi(line, frame.labelParts);
       }
       continue;
     }

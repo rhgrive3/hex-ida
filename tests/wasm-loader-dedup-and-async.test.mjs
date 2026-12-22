@@ -160,3 +160,46 @@ it('REG-WASM-CLEANUP: a trap during a scan callback stops the next subchunk', as
   replacement.dispose();
   resetHexEngineForTest();
 });
+
+it('PR #10134: scan setup batches release scratch on early exits but never after a trap', async () => {
+  const { wasmCreateArm64ProgramScanSession } = await import('../js/core/hex-engine-bridge.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const Native = WebAssembly.Instance;
+  for (const [name, options] of [
+    ['hex_arm64_program_scan_add_func_starts', { functionStarts:[0x1000n] }],
+    ['hex_arm64_program_scan_add_entry_kills', { entryKills:new Map([[0x1000n, [0]]]) }],
+  ]) {
+    for (const phase of ['trap', 'status', 'js', 'reset']) {
+      resetHexEngineForTest();
+      let resets = 0;
+      try {
+        WebAssembly.Instance = function(module, imports) {
+          const { exports:ex } = new Native(module, imports);
+          return { exports:{ ...ex,
+            hex_engine_scratch_reset() {
+              resets++;
+              if (phase === 'reset' && resets === 2) throw new WebAssembly.RuntimeError('cleanup');
+              ex.hex_engine_scratch_reset();
+            },
+            [name]() {
+              if (phase === 'trap') throw new WebAssembly.RuntimeError('batch');
+              if (phase === 'js') throw new TypeError('copy');
+              return phase === 'status' ? 1 : 0;
+            },
+          } };
+        };
+        assert.ok(getHexEngineExports());
+      } finally {
+        WebAssembly.Instance = Native;
+      }
+      const before = getFallbackCount('program_scan:wasm_exception');
+      const session = wasmCreateArm64ProgramScanSession({ rangeStart:0x1000n, totalWords:1, ...options });
+      assert.equal(session, null);
+      const trapped = phase === 'trap' || phase === 'reset';
+      assert.equal(getFallbackCount('program_scan:wasm_exception') - before, Number(trapped));
+      assert.equal(resets, phase === 'trap' ? 1 : 2, name + ' ' + phase);
+      assert.equal(getHexEngineStatus().ready, !trapped);
+    }
+  }
+  resetHexEngineForTest();
+});
