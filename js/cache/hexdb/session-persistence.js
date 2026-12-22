@@ -242,18 +242,33 @@ function mergeV2DeltaNonDestructive(current, incoming) {
     }
   }
 
-  const mergeArray = (baseArr, incArr, keyFn) => {
-    const out = Array.isArray(baseArr) ? baseArr.map((x) => ({ ...x })) : [];
-    const seen = new Set(out.map(keyFn));
-    if (Array.isArray(incArr)) {
-      for (const item of incArr) {
-        if (!item || typeof item !== 'object') continue;
-        const k = keyFn(item);
-        if (seen.has(k)) continue;
-        seen.add(k);
-        out.push({ ...item });
-        addedCount++;
+  // AUDIT-T02-MAP-KEYS: accept both arrays and plain-object maps for recovery collections
+  // so object-keyed entries are never dropped during non-destructive merge.
+  // Regression: tests/audit-t02-export-overlay.test.mjs
+  const toCollectionEntries = (val, keyField = null, aliasField = null) => {
+    if (Array.isArray(val)) return val.filter((x) => x && typeof x === 'object');
+    if (isPlainObject(val)) {
+      const entries = [];
+      for (const [k, v] of Object.entries(val)) {
+        if (UNSAFE_KEYS.has(k) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+        const hasKey = keyField && v[keyField] != null && String(v[keyField]).trim() !== '';
+        const hasAlias = aliasField && v[aliasField] != null && String(v[aliasField]).trim() !== '';
+        entries.push(keyField && !hasKey && !hasAlias ? { ...v, [keyField]: k } : v);
       }
+      return entries;
+    }
+    return [];
+  };
+
+  const mergeArray = (baseColl, incColl, keyFn, keyField = null, aliasField = null) => {
+    const out = toCollectionEntries(baseColl, keyField, aliasField).map((x) => ({ ...x }));
+    const seen = new Set(out.map(keyFn));
+    for (const item of toCollectionEntries(incColl, keyField, aliasField)) {
+      const k = keyFn(item);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ ...item });
+      addedCount++;
     }
     return out;
   };
@@ -272,16 +287,27 @@ function mergeV2DeltaNonDestructive(current, incoming) {
     base.customAbis,
     incoming.customAbis,
     (a) => `${String(a?.funcVa ?? a?.fnVa ?? '')}`,
+    'funcVa',
+    'fnVa',
   );
+  // AUDIT-T02-STACK-FP-REL: C++ keys stack overrides by (fn_va, fp_rel, sp_offset)
+  // (cpp/src/recovery/custom_abi_spec.cpp: stack_key_less / HEX_STACK_FLAG_FP_REL = 8).
+  // Regression: tests/audit-t02-export-overlay.test.mjs
+  const stackFpRelBit = (o) => (o?.fpRel || ((Number(o?.slotFlags ?? 0) & 8) !== 0) ? 1 : 0);
   const stackSlotOverrides = mergeArray(
     base.stackSlotOverrides,
     incoming.stackSlotOverrides,
-    (o) => `${String(o?.funcVa ?? o?.fnVa ?? '')}|${String(o?.offset ?? o?.spOffset ?? '')}`,
+    (o) => `${String(o?.funcVa ?? o?.fnVa ?? '')}|${stackFpRelBit(o)}|${String(o?.spOffset ?? o?.offset ?? '')}`,
   );
+  // AUDIT-T02-SHIFTED-SCHEMA: canonical shiftedPtrs use varKey/shiftOffset (matching C++
+  // HexShiftedPtrSpec); fall back to legacy key/offset so both forms coexist and deduplicate.
+  // Regression: tests/audit-t02-export-overlay.test.mjs
   const shiftedPtrs = mergeArray(
     base.shiftedPtrs,
     incoming.shiftedPtrs,
-    (p) => `${String(p?.funcVa ?? p?.fnVa ?? '')}|${String(p?.key ?? '')}|${String(p?.offset ?? '')}`,
+    (p) => `${String(p?.funcVa ?? p?.fnVa ?? '')}|${String(p?.varKey ?? p?.key ?? '')}|${String(p?.shiftOffset ?? p?.offset ?? '')}`,
+    'varKey',
+    'key',
   );
 
   if (addedCount === 0) return { merged: null, addedCount: 0 };

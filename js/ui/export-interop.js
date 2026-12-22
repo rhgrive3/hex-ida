@@ -811,10 +811,90 @@ function extractDeltaBody(raw) {
   return raw ?? {};
 }
 
-function normalizeCollectionEntries(val) {
+// AUDIT-T02-MAP-KEYS: preserve object-map keys when flattening recovery collections
+// (customAbis keyed by funcVa, shiftedPtrs keyed by varKey). Regression: tests/audit-t02-export-overlay.test.mjs
+function normalizeCollectionEntries(val, keyField = null, aliasField = null) {
   if (Array.isArray(val)) return val;
-  if (val && typeof val === 'object') return Object.values(val);
+  if (val && typeof val === 'object') {
+    const out = [];
+    for (const [k, v] of Object.entries(val)) {
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      if (keyField && v && typeof v === 'object' && !Array.isArray(v)) {
+        const hasKey = v[keyField] != null && String(v[keyField]).trim() !== '';
+        const hasAlias = aliasField && v[aliasField] != null && String(v[aliasField]).trim() !== '';
+        if (!hasKey && !hasAlias) {
+          out.push({ ...v, [keyField]: k });
+          continue;
+        }
+      }
+      out.push(v);
+    }
+    return out;
+  }
   return [];
+}
+
+// AUDIT-T02-FINGERPRINT: align hex-delta-session v2 fingerprint fields with
+// js/cache/delta-session.js (sha256, prefix, name, size, format, sliceIndex, uuid, architecture)
+// so fat Mach-O slice identity and prefix-only keys survive round-trips.
+// Regression: tests/audit-t02-export-overlay.test.mjs
+function normalizeSafeFingerprintSize(value) {
+  if (typeof value === 'bigint') return value >= 0n ? value.toString() : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) ? n : trimmed;
+    }
+  }
+  return null;
+}
+
+function normalizeFingerprintString(value, maxLen) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : null;
+}
+
+function normalizeDeltaFingerprint(state = {}) {
+  const fp = (state?.fingerprint && typeof state.fingerprint === 'object' && !Array.isArray(state.fingerprint))
+    ? state.fingerprint
+    : {};
+  const rawSha = String(fp.sha256 ?? state?.binarySha256 ?? '').trim().toLowerCase().slice(0, 128);
+  const sha256 = rawSha || null;
+  const rawPrefix = typeof fp.prefix === 'string' && fp.prefix.trim()
+    ? fp.prefix.trim().toLowerCase().slice(0, 64)
+    : (sha256 ? sha256.slice(0, 16) : null);
+  const rawArch = fp.architecture ?? state?.arch ?? null;
+  const archStr = typeof rawArch === 'bigint' ? rawArch.toString() : rawArch;
+  const rawName = String(fp.name ?? state?.binaryName ?? '').trim().slice(0, 256);
+  const sliceIndex = Number.isSafeInteger(fp.sliceIndex) ? fp.sliceIndex : -1;
+  return {
+    sha256,
+    prefix: rawPrefix,
+    name: rawName || null,
+    size: normalizeSafeFingerprintSize(fp.size ?? state?.binarySize),
+    format: normalizeFingerprintString(fp.format ?? state?.binaryFormat, 64),
+    sliceIndex,
+    uuid: normalizeFingerprintString(fp.uuid, 128),
+    architecture: normalizeFingerprintString(archStr, 64),
+  };
+}
+
+// AUDIT-T02-SHIFTED-SCHEMA: align shiftedPtrs legacy key/offset aliases with canonical
+// varKey/shiftOffset (matching C++ HexShiftedPtrSpec in cpp/include/hex_manual_recovery.hpp).
+// Regression: tests/audit-t02-export-overlay.test.mjs
+function normalizeShiftedPtrEntry(entry) {
+  const cloned = deepCloneSafe(entry);
+  if (!cloned || typeof cloned !== 'object' || Array.isArray(cloned)) return cloned;
+  if ((typeof cloned.varKey !== 'string' || !cloned.varKey.trim()) && typeof cloned.key === 'string' && cloned.key.trim()) {
+    cloned.varKey = cloned.key;
+  }
+  if (!Number.isSafeInteger(cloned.shiftOffset) && Number.isSafeInteger(cloned.offset)) {
+    cloned.shiftOffset = cloned.offset;
+  }
+  return cloned;
 }
 
 // #9993: match delta-session.js on resume records, not arrays.
@@ -831,8 +911,6 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
   state = (state && typeof state === 'object') ? state : {};
   options = (options && typeof options === 'object') ? options : {};
   const srcDelta = extractDeltaBody(state);
-  const sha256 = String(state.fingerprint?.sha256 ?? state.binarySha256 ?? '');
-  const binaryName = String(state.fingerprint?.name ?? state.binaryName ?? '');
   const rawUpdated = options.updatedAt ?? state.updatedAt;
   // Number(false), Number([]) and Number(' ') would invent an epoch date.
   const numericUpdated = typeof rawUpdated === 'string' && rawUpdated.trim() !== ''
@@ -867,11 +945,7 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
   const bundle = {
     format: HEXDB_DELTA_FORMAT,
     version: HEXDB_DELTA_VERSION,
-    fingerprint: {
-      sha256: sha256 || null,
-      name: binaryName || null,
-      architecture: (() => { const a = state.fingerprint?.architecture ?? state.arch ?? null; return typeof a === 'bigint' ? a.toString() : a; })(),
-    },
+    fingerprint: normalizeDeltaFingerprint(state),
     updatedAt,
     delta,
     resume: cloneResumeSettings(state.resume),
@@ -960,12 +1034,12 @@ export function validateHexDbDeltaBundle(input) {
     if (typeof body.customAbis !== 'object') {
       errors.push('customAbis must be an array or object');
     } else {
-      normalizeCollectionEntries(body.customAbis).forEach((abi, i) => {
+      normalizeCollectionEntries(body.customAbis, 'funcVa', 'fnVa').forEach((abi, i) => {
         if (!abi || typeof abi !== 'object') {
           errors.push(`customAbis[${i}] must be an object`);
           return;
         }
-        if (parseVaToBigInt(abi.funcVa) == null) errors.push(`customAbis[${i}].funcVa is invalid`);
+        if (parseVaToBigInt(abi.funcVa ?? abi.fnVa) == null) errors.push(`customAbis[${i}].funcVa is invalid`);
         const argCount = Array.isArray(abi.args) ? abi.args.length : Number(abi.argCount ?? 0);
         if (!Number.isSafeInteger(argCount) || argCount < 0 || argCount > 12) {
           errors.push(`customAbis[${i}] exceeds 12 arguments`);
@@ -993,9 +1067,11 @@ export function validateHexDbDeltaBundle(input) {
     if (typeof body.shiftedPtrs !== 'object') {
       errors.push('shiftedPtrs must be an array or object');
     } else {
-      normalizeCollectionEntries(body.shiftedPtrs).forEach((sp, i) => {
-        if (typeof sp?.varKey !== 'string' || !sp.varKey.trim()) errors.push(`shiftedPtrs[${i}].varKey is required`);
-        if (!Number.isSafeInteger(sp?.shiftOffset)) errors.push(`shiftedPtrs[${i}].shiftOffset must be an integer`);
+      normalizeCollectionEntries(body.shiftedPtrs, 'varKey', 'key').forEach((sp, i) => {
+        const varKey = sp?.varKey ?? sp?.key;
+        const shiftOffset = sp?.shiftOffset ?? sp?.offset;
+        if (typeof varKey !== 'string' || !varKey.trim()) errors.push(`shiftedPtrs[${i}].varKey is required`);
+        if (!Number.isSafeInteger(shiftOffset)) errors.push(`shiftedPtrs[${i}].shiftOffset must be an integer`);
       });
     }
   }
@@ -1044,9 +1120,10 @@ export function importHexDbDeltaBundle(input) {
     }
   }
 
-  const sha256 = String(d.fingerprint?.sha256 ?? d.binarySha256 ?? '');
-  const binaryName = String(d.fingerprint?.name ?? d.binaryName ?? '');
-  const architecture = d.fingerprint?.architecture ?? d.arch ?? null;
+  const fingerprint = normalizeDeltaFingerprint(d);
+  const sha256 = fingerprint.sha256 ?? '';
+  const binaryName = fingerprint.name ?? '';
+  const architecture = fingerprint.architecture ?? null;
   const namesObj = deepCloneSafe(body.names ?? body.renames ?? {});
 
   return {
@@ -1061,7 +1138,7 @@ export function importHexDbDeltaBundle(input) {
       architecture,
       arch: architecture,
       updatedAt: typeof d.updatedAt === 'string' || Number.isFinite(d.updatedAt) ? d.updatedAt : null,
-      fingerprint: { sha256: sha256 || null, name: binaryName || null, architecture },
+      fingerprint,
       resume: cloneResumeSettings(d.resume),
       renames: namesObj,
       names: namesObj,
@@ -1075,9 +1152,9 @@ export function importHexDbDeltaBundle(input) {
       displayHints: deepCloneSafe(body.displayHints ?? {}),
       manualSegments,
       funcChunks: Array.isArray(body.funcChunks) ? deepCloneSafe(body.funcChunks) : [],
-      customAbis: normalizeCollectionEntries(body.customAbis).map((x) => deepCloneSafe(x)),
+      customAbis: normalizeCollectionEntries(body.customAbis, 'funcVa', 'fnVa').map((x) => deepCloneSafe(x)),
       stackSlotOverrides: normalizeCollectionEntries(body.stackSlotOverrides).map((x) => deepCloneSafe(x)),
-      shiftedPtrs: normalizeCollectionEntries(body.shiftedPtrs).map((x) => deepCloneSafe(x)),
+      shiftedPtrs: normalizeCollectionEntries(body.shiftedPtrs, 'varKey', 'key').map((x) => normalizeShiftedPtrEntry(x)),
       pinnedMasks: deepCloneSafe(body.pinnedMasks ?? {}),
     },
   };
