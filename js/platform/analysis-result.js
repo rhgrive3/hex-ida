@@ -249,6 +249,7 @@ const DWARF_NORMALIZED_KEYS = new Set([
   'debug_str',
   'debug_str_offsets',
   'debug_addr',
+  'debug_rnglists',
   'debug_line_str',
 ]);
 

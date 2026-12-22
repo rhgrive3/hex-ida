@@ -800,6 +800,46 @@ function addrxAddress(index, unit, sections, state = null) {
   return value;
 }
 
+// REG-RET-X0-CU-RANGES (tests/dwarf-and-rename-wiring.test.mjs).
+// Only a direct four-byte function extent may use this CU coverage check.
+// #5731: do not invent a low_pc or mark a range-only DIE complete.
+const retCuIntervals = new WeakMap();
+function readRetCuIntervals(table, target, byteBudget, endian) {
+  // DWARF32 v5, one bounded contribution with no offset table. Scan from
+  // the header to reject sec_offset into the payload of another list.
+  if (!(table instanceof Uint8Array) || table.length > 65536 || target == null ||
+      target < 12n || target >= BigInt(table.length)) return null;
+  const r = new Cursor(table, 0, byteBudget, endian);
+  if (r.u32() !== table.length - 4 || r.u16() !== 5 || r.u8() !== 8 ||
+      r.u8() !== 0 || r.u32() !== 0) return null;
+  const intervals = [];
+  while (!r.eof) {
+    const selected = r.offset === Number(target);
+    if (!selected && r.offset > Number(target)) return null;
+    let base = null;
+    while (true) {
+      const op = r.u8();
+      if (op === 0) break;
+      if (op === 5) { base = r.u64(); continue; } // DW_RLE_base_address
+      let start, end;
+      if (op === 4 && base != null) { // DW_RLE_offset_pair
+        start = base + r.uleb();
+        end = base + r.uleb();
+      } else if (op === 7) { // DW_RLE_start_length
+        start = r.u64();
+        end = start + r.uleb();
+      } else return null;
+      if (start > end || end > 0xffffffffffffffffn) return null;
+      if (selected && start !== end) {
+        if (intervals.length >= 64 || intervals.some(([lo, hi]) => start < hi && end > lo)) return null;
+        intervals.push([start, end]);
+      }
+    }
+    if (selected) return intervals;
+  }
+  return null;
+}
+
 /**
  * Walks `.debug_info` and returns the DIE forest.
  *
@@ -838,6 +878,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
 
   const units = [];
   const structurallyMalformedUnits = new Set();
+  let rangeRoot = null;
   const byteBudget = createByteBudget(maxBytesScanned);
   const strings = createStringResolver(byteBudget, maxDecodedStringBytes);
   const attributeBudget = createAttributeEntryBudget(maxDieAttributeEntries);
@@ -1292,6 +1333,13 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // and the parse result never reports complete (#5731). Sibling DIEs
       // keep parsing so their facts remain available.
       if (attributes.has(DW_AT.ranges)) {
+        if (dieComplete && declaration.tag === DW_TAG.compile_unit && !stack.length &&
+            unit.version === 5 && unit.offsetSize === 4 && unit.addressSize === 8 &&
+            attributes.get(DW_AT.ranges)?.form === DW_FORM.sec_offset &&
+            attributes.get(DW_AT.low_pc)?.form === DW_FORM.addr &&
+            attributes.get(DW_AT.low_pc).value === 0n && !attributes.has(DW_AT.high_pc)) {
+          rangeRoot = dieOffset;
+        }
         dieComplete = false;
         complete = false;
         if (!unit.rangesUnsupportedReported) {
@@ -1410,6 +1458,21 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
   if (structurallyMalformedUnits.size > 0) {
     for (const die of dies.values()) {
       if (structurallyMalformedUnits.has(die.unit)) die.complete = false;
+    }
+  }
+  // Optional coverage is read once, only after a complete root traversal.
+  // A read failure, incomplete unit or exhausted shared byte budget leaves
+  // the range witness absent. Other consumers still see #5731 partial data.
+  const root = dies.get(rangeRoot);
+  if (root?.childrenComplete && units.length === 1 && !structurallyMalformedUnits.size &&
+      !cancelled && cursor.offset === info.length && !signal?.aborted) {
+    try {
+      const intervals = readRetCuIntervals(sections.debug_rnglists,
+        bigNumeric(attributeValue(root, DW_AT.ranges)), byteBudget, resolvedEndian);
+      if (intervals?.length) retCuIntervals.set(root, intervals);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      diagnostics.push(isByteBudgetError(error) ? BYTE_BUDGET_DIAGNOSTIC : 'invalid CU range list');
     }
   }
   return { dies, units, diagnostics, complete, cancelled };
@@ -2447,7 +2510,9 @@ function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
   }
   if (!attributeFlag(signature, DW_AT.prototyped)) return null;
   const cu = dies.get(die.parent);
-  const language = cu?.complete && cu.unit === die.unit && cu.tag === DW_TAG.compile_unit
+  const covered = cu?.complete || retCuIntervals.get(cu)?.some(([lo, hi]) =>
+    lowPc >= lo && lowPc + 4n <= hi);
+  const language = covered && cu.unit === die.unit && cu.tag === DW_TAG.compile_unit
     ? Number(attributeValue(cu, DW_AT.language)) : null;
   // Known C languages only; nonstandard/unknown calling conventions have
   // no evidence that the callee returns through the platform's GP bank.

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { extractFunctionPrototypes } from '../js/analysis/debug/dwarf.js';
+import { extractFunctionPrototypes, parseDebugInfo } from '../js/analysis/debug/dwarf.js';
 import { mergeMachOAnalysisResults } from '../js/macho-analysis-merge.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
@@ -587,6 +587,45 @@ test('RET X30 DWARF witness distinguishes locals and paired origin types from ex
       arg.attributes.delete(2);
     },
   ]) assert.equal(make(true, edit), undefined);
+});
+
+// REG-RET-X0-CU-RANGES: verify containment separately from the provider's
+// completeness claim. #5731 still withholds every range-only DIE.
+test('RET X30 requires the entire PC extent to lie inside one verified CU interval', () => {
+  const u32 = n => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24];
+  const addr = n => [...u32(n), ...u32(0)];
+  const section = bytes => Uint8Array.from([...u32(bytes.length), ...bytes]);
+  const debug_abbrev = Uint8Array.of(
+    1, 0x11, 1, 0x13, 0x0b, 0x55, 0x17, 0x11, 1, 0, 0, // C CU, ranges/sec_offset, low_pc
+    2, 0x24, 0, 3, 8, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // int
+    3, 0x2e, 1, 3, 8, 0x27, 0x19, 0x49, 0x13, 0x11, 1, 0x12, 0x0b, 0, 0, // function
+    4, 5, 0, 3, 8, 0x49, 0x13, 2, 0x18, 0, 0, 0, // argument in X0
+  );
+  const run = ({ pc = 4096, size = 4, offset = 25, end = [0], addressSize = 8,
+    headerVersion = 5, signal, budget } = {}) => {
+    const debug_info = section([
+      5, 0, 1, 8, ...u32(0), 1, 0x1d, ...u32(offset), ...addr(0),
+      2, 105, 110, 116, 0, 4, 5,
+      3, 102, 0, ...u32(26), ...addr(pc), 4,
+      4, 120, 0, ...u32(26), 1, 0x50, 0, 0,
+    ]);
+    const debug_rnglists = section([
+      headerVersion, 0, addressSize, 0, ...u32(0),
+      5, ...addr(2048), 4, 0, 4, 0, // another valid range list
+      7, ...addr(4096), size, ...end,
+    ]);
+    const parsed = parseDebugInfo({ debug_info, debug_abbrev, debug_rnglists }, budget, { signal });
+    assert.equal(parsed.complete, false);
+    if (parsed.dies.has(12)) assert.equal(parsed.dies.get(12).complete, false);
+    return extractFunctionPrototypes(parsed)[pc]?.dwarfRetX0;
+  };
+  assert.equal(run()?.paramName, 'x');
+  for (const options of [
+    { size: 3 }, { pc: 4100 }, { offset: 26 }, { offset: 12 }, { offset: 13 },
+    { end: [] }, { end: [1, 0] }, { end: [7, ...addr(4096), 4, 0] },
+    { addressSize: 4 }, { headerVersion: 4 }, { signal: AbortSignal.abort() },
+    { budget: { maxBytesScanned: 8 } },
+  ]) assert.equal(run(options), undefined);
 });
 
 // Generated from ordinary C, clang-19 --target=aarch64-linux-gnu -std=c11
