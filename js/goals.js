@@ -922,9 +922,22 @@ function labelKey(text) {
     c => String.fromCharCode(c.charCodeAt(0) + 0x60));
 }
 
+// Quickstart and Investigate use shorter captions for some purposes.
+// Register the same captions without adding scoped goals to automatic scans.
+export const GOAL_BUTTON_LABELS = {
+  money: ['所持金・コイン', 'Money / coins'],
+  network: ['通信・API', 'Network / API'],
+  item: ['アイテム・所持品', 'Items / inventory'],
+  ads: ['広告', 'Ads'],
+  purchase: ['アプリ内購入', 'In-app purchases'],
+  cooldown: ['クールダウン', 'Cooldown'],
+  speed: ['移動速度', 'Movement speed'],
+};
+
 const presetLabels = new Map();
-for (const goal of GOALS) {
-  for (const label of [goal.ja, goal.en, ...goal.ja.split('・')]) {
+for (const goal of [...GOALS, BATTLE_FUNDS_GOAL]) {
+  const captions = GOAL_BUTTON_LABELS[goal.id] || [];
+  for (const label of [goal.ja, goal.en, ...goal.ja.split('・'), ...captions]) {
     const key = labelKey(label);
     if (presetLabels.has(key) && presetLabels.get(key) !== goal.id) presetLabels.set(key, null);
     else presetLabels.set(key, goal.id);

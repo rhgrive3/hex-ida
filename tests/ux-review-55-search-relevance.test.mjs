@@ -586,7 +586,11 @@ test('REG-GOAL-LABEL: whole labels tolerate mixed kana but keep literal searches
       assert.equal(parseGoal(label)?.id, preset.id, label);
     }
   }
-  for (const [query, id] of [['ＨＰ','hp'], ['セーフ\u3099', 'save'], ['ろぐイン', 'login'], ['ｽﾀみﾅ', 'stamina'], ['せーふ\u3099', 'save'], ['HP','hp']]) {
+  for (const [query, id] of [
+    ['Ads','ads'], ['Ｂａｔｔｌｅ　ｆｕｎｄｓ','battle-money'], ['Money / coins','money'],
+    ['Items / inventory','item'], ['Network / API','network'], ['通信・API','network'],
+    ['Movement speed','speed'], ['In-app purchases','purchase'], ['アプリ内購入','purchase'],
+    ['ＨＰ','hp'], ['セーフ\u3099', 'save'], ['ろぐイン', 'login'], ['ｽﾀみﾅ', 'stamina'], ['せーふ\u3099', 'save'], ['HP','hp']]) {
     assert.equal(parseGoal(query).id, id, query);
     assert.equal(compileGoal(query).goal.id, id, query);
     const { items } = await buildOmniboxCandidates(app, query, deps);
