@@ -314,9 +314,11 @@ static void test_oom_and_zero_leak() {
 static void test_malformed_and_irreducible_cfg_terminates() {
   static uint8_t pbuf[64 * 1024];
   static uint8_t sbuf[64 * 1024];
-  Arena pa(pbuf, sizeof(pbuf));
-  Arena sa(sbuf, sizeof(sbuf));
-  IrStore store(pa, sa);
+  Arena pa, sa;
+  pa.init_fixed(pbuf, sizeof(pbuf));
+  sa.init_fixed(sbuf, sizeof(sbuf));
+  IrStore store;
+  store.init(&pa, &sa);
 
   // Irreducible two-entry cycle with cross edges + self-loop.
   HexIrHandle h = 0;
