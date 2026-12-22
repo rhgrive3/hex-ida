@@ -996,7 +996,7 @@ static void test_jump_table_and_unresolvable_local_branch() {
       0x540001C8u,  // 1: b.hi +14 (-> 15)
       0x100000C9u,  // 2: adr x9, +24 (-> 8)
       0x1000006Au,  // 3: adr x10, +12 (-> 6)
-      0x3860692Bu,  // 4: ldrb w11, [x9, x0]
+      0x3860492Bu,  // 4: ldrb w11, [x9, w0, uxtw]
       0x8B0B094Au,  // 5: add x10, x10, x11, lsl #2
       0xD61F0140u,  // 6: br x10
       0xD503201Fu,  // 7: nop
@@ -1057,7 +1057,7 @@ static void test_jump_table_and_unresolvable_local_branch() {
       0xB0000009u,  // 2: adrp x9, 0x2000
       0x91000129u,  // 3: add x9, x9, #0
       0x1000006Au,  // 4: adr x10, +12 (-> 7)
-      0x3860692Bu,  // 5: ldrb w11, [x9, x0]
+      0x3860492Bu,  // 5: ldrb w11, [x9, w0, uxtw]
       0x8B0B094Au,  // 6: add x10, x10, x11, lsl #2
       0xD61F0140u,  // 7: br x10
       enc_movz_w(0, 10), enc_ret(),  // 8..9  (offset 1 from word 7)
