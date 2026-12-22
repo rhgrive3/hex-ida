@@ -447,6 +447,10 @@ class CfgStructurer {
         pred_src_[seen[succ_dst_[e]]++] = b;
       }
     }
+    // #10131, test_large_independent_loops: storing a count in LayoutBlock
+    // cost 8 extra bytes per block with padding. The predecessor cursors are
+    // dead now. Reuse their n_ slots, allocated before any layout rollback.
+    jump_refs_ = seen;
     return true;
   }
 
@@ -1504,7 +1508,6 @@ class CfgStructurer {
     uint32_t guard_first;
     uint32_t guard_second;
     GuardArm arm;
-    uint32_t jump_refs;
     bool while_test;
     bool guard_chain;
   };
@@ -1802,9 +1805,9 @@ class CfgStructurer {
     if (depth > max_depth_) max_depth_ = depth;
     for (uint32_t block = scopes[scope].first; block != kNoVertex; block = layout[block].next) {
       const StructurerBlock& blk = cfg_.blocks[block];
-      if (layout[block].jump_refs) {
+      if (jump_refs_[block]) {
         const auto name = make_label_name(builder_, blk.id);
-        uint32_t refs = layout[block].jump_refs;
+        uint32_t refs = jump_refs_[block];
         if (fold_forward_joins_ && !close_forward_join(out, name, refs, depth)) return false;
         if (refs) {
           CStmt* label = builder_.make_label(name, blk.addr, blk.id);
@@ -1868,6 +1871,7 @@ class CfgStructurer {
         if (loop_forest_.loops[owner].header == block) scope = loop_forest_.loops[owner].parent;
         if (scope == kNoVertex) scope = root_scope;
       }
+      jump_refs_[block] = 0u;
       layout[block].owner = owner;
       layout[block].next = kNoVertex;
       layout[block].guard_first = kNoVertex;
@@ -1908,7 +1912,7 @@ class CfgStructurer {
       for (uint32_t e = succ_off_[block]; e < succ_off_[block + 1u]; ++e) {
         const uint32_t target = succ_dst_[e];
         if (layout_transfer(layout, scopes, block, static_cast<int32_t>(target), in_switch) == Transfer::Goto) {
-          ++layout[target].jump_refs;
+          ++jump_refs_[target];
         }
       }
     }
@@ -1926,6 +1930,7 @@ class CfgStructurer {
     return stats_;
   }
 
+  uint32_t* jump_refs_ = nullptr;
   bool fold_forward_joins_ = false;
   CAstBuilder& builder_;
   hex::Arena* arena_ = nullptr;
