@@ -203,3 +203,42 @@ it('PR #10134: scan setup batches release scratch on early exits but never after
   }
   resetHexEngineForTest();
 });
+
+it('PR #10139: a value scan never re-enters trapped exports, including during teardown', async () => {
+  const { wasmScanArm64Values } = await import('../js/core/hex-engine-bridge.js');
+  const Native = WebAssembly.Instance;
+  for (const state of [null, new Uint32Array(384)]) {
+    const name = state ? 'hex_arm64_value_shapes' : 'hex_arm64_field_accesses';
+    for (const phase of ['entry', 'scan', 'cleanup', 'js']) {
+      resetHexEngineForTest();
+      let resets = 0;
+      let ex;
+      try {
+        WebAssembly.Instance = function(module, imports) {
+          const { exports:original } = new Native(module, imports);
+          return { exports:{ ...original,
+            hex_engine_scratch_reset() {
+              ++resets;
+              if (phase === 'entry' || (phase === 'cleanup' && resets === 2)) throw new WebAssembly.RuntimeError('reset');
+              original.hex_engine_scratch_reset();
+            },
+            [name]() {
+              if (phase === 'scan') throw new WebAssembly.RuntimeError('scan');
+              if (phase === 'js') throw new TypeError('conversion');
+              return 0;
+            },
+          } };
+        };
+        ex = getHexEngineExports();
+      } finally {
+        WebAssembly.Instance = Native;
+      }
+      const events = wasmScanArm64Values(new Uint32Array([0xd503201f]), state);
+      if (phase === 'cleanup') assert.deepEqual(events, new Int32Array(0));
+      else assert.equal(events, null);
+      assert.equal(resets, phase === 'entry' || phase === 'scan' ? 1 : 2);
+      assert.equal(getHexEngineExports().memory === ex.memory, phase === 'js');
+    }
+  }
+  resetHexEngineForTest();
+});

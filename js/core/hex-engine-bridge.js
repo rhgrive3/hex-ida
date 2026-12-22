@@ -10211,9 +10211,10 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
     recordWasmCall(domain);
     return events;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error);
+    return noteFallback(domain, 'wasm_exception', error, ex);
   } finally {
-    resetEngineScratch(ex);
+    // PR #10139: a failed value scan must still allow the Worker to retry in JS.
+    resetScratchSafe(ex, domain);
   }
 }
 
