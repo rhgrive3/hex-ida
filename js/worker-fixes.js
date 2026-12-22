@@ -366,6 +366,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const relocatedBranchSites = slice?.info?.filetype === 1 ? arm64ObjectBranchRelocationSites(slice.info, region) : null;
   const imageBase = slice && slice.info ? slice.info.textVM : null;
+  const discoveryBridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
   const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Map();
   const exactMetadata = __addressBitmap(region);
   const directBranches = [];
@@ -465,7 +466,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       try {
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-        for (let p = 0; p + 4 <= buf.byteLength; p += 4) {
+        for (const p of functionMetadataSlots(discoveryBridge, buf, 0n, imageBase, lo, hi, 3)) {
           const target = imageBase + BigInt(dv.getUint32(p, true));
           if (target >= lo && target < hi && !(target & 3n)) { structured.add(target); exactMetadata.add(target); }
         }
@@ -504,8 +505,10 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       try {
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-        let previous = null;
-        for (let p = 0; p + 4 <= buf.byteLength; p += 4) {
+        let previous = null, next = 0;
+        for (const p of functionMetadataSlots(discoveryBridge, buf, r.vmAddr, imageBase, lo, hi, imageOffsets ? 2 : 1)) {
+          if (p !== next) previous = null;
+          next = p + 4;
           const delta = dv.getInt32(p, true);
           const target = r.vmAddr + BigInt(p) + BigInt(delta);
           if (target >= lo && target < hi && !(target & 3n)) relativeCodeCandidates.add(target);
@@ -529,40 +532,32 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       try {
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-        const q = Math.floor(buf.byteLength / 8);
-        const raw = new Array(q);
-        const ptr = new Array(q);
-        for (let i = 0; i < q; i++) {
-          raw[i] = dv.getBigUint64(i * 8, true);
-          ptr[i] = sanitizeStubPointer(raw[i], imageBase);
-          const t = ptr[i];
-          if (t != null && t >= lo && t < hi && !(t & 3n)) data.add(t);
-        }
-
-        /* Itanium ABI vtable: [offset-to-top][typeinfo][method...].  Requiring
-         * the header plus a mapped non-code typeinfo pointer distinguishes a
-         * vtable from an arbitrary switch/state table of code labels. */
-        for (let i = 2; i < q; i++) {
-          const first = ptr[i];
-          if (first == null || first < lo || first >= hi || (first & 3n)) continue;
-          const off = BigInt.asIntN(64, raw[i - 2]);
-          const ti = ptr[i - 1];
-          if (off < -0x100000n || off > 0x100000n || !__mappedDataAddress(slice, ti, region)) continue;
-          let j = i;
-          while (j < q) {
-            const t = ptr[j];
-            if (t == null || t < lo || t >= hi || (t & 3n)) break;
-            j++;
+        // REG-DISCOVERY-POINTERS: keep only the current Itanium vtable
+        // run. A section of 32 MiB used to allocate two arrays of four
+        // million boxed pointers even if no method was present.
+        let nextMethod = -1;
+        for (const p of functionMetadataSlots(discoveryBridge, buf, 0n, imageBase, lo, hi, 0)) {
+          const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase);
+          if (t == null || t < lo || t >= hi || (t & 3n)) continue;
+          data.add(t);
+          if (p !== nextMethod) {
+            // [offset-to-top][typeinfo][method...]. Only a mapped header
+            // outside the code region can authorize a new method run.
+            if (p < 16) continue;
+            const off = dv.getBigInt64(p - 16, true);
+            if (off < -0x100000n || off > 0x100000n) continue;
+            const ti = sanitizeStubPointer(dv.getBigUint64(p - 8, true), imageBase);
+            if (!__mappedDataAddress(slice, ti, region)) continue;
           }
-          if (j > i) for (let k = i; k < j; k++) structured.add(ptr[k]);
-          i = Math.max(i, j - 1);
+          structured.add(t);
+          nextMethod = p + 8;
         }
       } catch { /* unreadable metadata is ignored */ }
       if (cancelled(requestId, epoch)) break;
     }
   }
 
-  let pos = 0, prevEnd = true, prevWord = null, prevPrevWord = null, prevThirdWord = null;
+  let pos = 0, prevEnd = true, prevTrap = false, prevWord = null, prevPrevWord = null, prevThirdWord = null;
   let lastAddressLeafStart = null;
   let lastIndirectBranch = null, betweenIndirectKinds = [];
   let lastDirectNextBranch = null, betweenDirectNextKinds = [];
@@ -656,204 +651,224 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
     if (blk.length < 4) break;
     const n = Math.floor(blk.length / 4);
     const dv = new DataView(blk.buffer, blk.byteOffset, n * 4);
-    for (let i = 0; i < n; i++) {
-      const w = dv.getUint32(i * 4, true);
-      const pc = region.vmAddr + BigInt(pos + i * 4);
-      if (Words.looksLikePrologue(w)) prologues.add(pc);
-      if (Words.isRet(w) && prevWord != null && prevPrevWord != null &&
-          Words.classifyWord(prevPrevWord) === Words.KIND.ADRP && Words.classifyWord(prevWord) === Words.KIND.ARITH) {
-        const start = pc - 8n;
-        const baseReg = prevPrevWord & 31;
-        const addRd = prevWord & 31, addRn = (prevWord >>> 5) & 31;
-        if (baseReg === 0 && addRd === 0 && addRn === 0) {
-          if (lastAddressLeafStart === start - 12n) {
-            denseAddressLeafStarts.add(lastAddressLeafStart);
-            denseAddressLeafStarts.add(start);
-          }
-          lastAddressLeafStart = start;
-        } else {
-          lastAddressLeafStart = null;
+    for (const { base, events, length } of functionDiscoveryBatches(discoveryBridge, blk, n, true)) {
+      if (cancelled(requestId, epoch)) return { cancelled: true, incomplete: true, truncationReason: 'cancelled' };
+      let nextIndex = base;
+      for (let row = 0; row < length; row++) {
+        const header = events ? events[row * 2] : 0;
+        const local = events ? header & 0xffff : row;
+        const i = base + local;
+        const w = dv.getUint32(i * 4, true);
+        const pc = region.vmAddr + BigInt(pos + i * 4);
+        // REG-DISCOVERY-WINDOW: the sparse scanner preserves every active
+        // run and its flush instruction. After a gap recover the raw words
+        // needed for the next RET/BR thunk, including the masked load form.
+        if (i !== nextIndex) {
+          prevThirdWord = dv.getUint32((i - 3) * 4, true);
+          prevPrevWord = dv.getUint32((i - 2) * 4, true);
+          prevWord = dv.getUint32((i - 1) * 4, true);
+          prevEnd = false;
+          prevTrap = false;
         }
-      }
-      if (prevWord != null) {
-        const pm = Words.memoryAccess(prevWord);
-        const fpSetup = ((w >>> 23) & 0x1ff) === 0x122 && ((w >>> 5) & 31) === 31 && (w & 31) === 29;
-        const savedFpLr = pm && pm.store && pm.pair && pm.base === 31 &&
-          ((pm.reg === 29 && pm.reg2 === 30) || (pm.reg === 30 && pm.reg2 === 29));
-        if (fpSetup && savedFpLr) interiorFrameSetups.add(pc);
-      }
-      if (prevEnd) terminalStarts.add(pc);
-      if (prevWord != null && Words.isBr(prevWord)) indirectTerminalStarts.add(pc);
-      if (prevWord != null && Words.classifyWord(prevWord) === Words.KIND.TRAP) trapTerminalStarts.add(pc);
-      if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
-        const t = Words.branchImm26(w, pc);
-        if (t != null && t >= lo && t < hi) directCalls.add(t);
-      }
-      if (Words.isCondBranch(w)) {
-        const t = Words.condBranchTarget(w, pc);
-        if (t != null && t >= lo && t < hi) conditionalTargets.add(t);
-      }
-      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
-        const t = Words.branchImm26(w, pc);
-        if (t != null && t >= lo && t < hi && directBranches.length < 400000) {
-          directBranches.push(Number(pc - lo), Number(t - lo));
-        }
-      }
-      // Repeated `adrp; add; ret` leaf blocks can be either genuine
-      // address-returning functions or labels inside a larger compiler-emitted
-      // code island. Record their resolved targets so the hardened pass can
-      // distinguish independently seeded function tables from duplicated
-      // in-function islands without relying on addresses or immediates.
-      if (prevPrevWord != null && prevWord != null && Words.isRet(w)) {
-        const rel = Words.pcRelTarget(prevPrevWord, pc - 8n);
-        const off = Words.pairedOffset(prevWord);
-        if (rel && off && !off.load && rel.reg === off.rn) {
+        nextIndex = i + 1;
+        const currentKind = events ? (header >>> 16) & 255 : Words.classifyWord(w);
+        const hasHistory = events && local >= 3;
+        if (events ? header & DISCOVERY_PROLOGUE : Words.looksLikePrologue(w)) prologues.add(pc);
+        if (Words.isRet(w) && prevWord != null && prevPrevWord != null &&
+            Words.classifyWord(prevPrevWord) === Words.KIND.ADRP && Words.classifyWord(prevWord) === Words.KIND.ARITH) {
           const start = pc - 8n;
-          const item = { start, target: rel.value + off.imm };
-          if (adrpReturnRun.length && start !== adrpReturnRun[adrpReturnRun.length - 1].start + 12n) flushAdrpReturnRun();
-          adrpReturnRun.push(item);
-        } else {
+          const baseReg = prevPrevWord & 31;
+          const addRd = prevWord & 31, addRn = (prevWord >>> 5) & 31;
+          if (baseReg === 0 && addRd === 0 && addRn === 0) {
+            if (lastAddressLeafStart === start - 12n) {
+              denseAddressLeafStarts.add(lastAddressLeafStart);
+              denseAddressLeafStarts.add(start);
+            }
+            lastAddressLeafStart = start;
+          } else {
+            lastAddressLeafStart = null;
+          }
+        }
+        if (hasHistory) {
+          if (header & DISCOVERY_INTERIOR_FRAME) interiorFrameSetups.add(pc);
+        } else if (prevWord != null) {
+          const pm = Words.memoryAccess(prevWord);
+          const fpSetup = ((w >>> 23) & 0x1ff) === 0x122 && ((w >>> 5) & 31) === 31 && (w & 31) === 29;
+          const savedFpLr = pm && pm.store && pm.pair && pm.base === 31 &&
+            ((pm.reg === 29 && pm.reg2 === 30) || (pm.reg === 30 && pm.reg2 === 29));
+          if (fpSetup && savedFpLr) interiorFrameSetups.add(pc);
+        }
+        if (prevEnd) terminalStarts.add(pc);
+        if (prevWord != null && Words.isBr(prevWord)) indirectTerminalStarts.add(pc);
+        if (prevTrap) trapTerminalStarts.add(pc);
+        const conditional = Words.isCondBranch(w);
+        const direct = Words.isBranchImm(w) && !relocatedBranchSites?.has(pc);
+        const call = Words.isCallImm(w) && !relocatedBranchSites?.has(pc);
+        const target = !(direct || call || conditional) ? null
+          : events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1]))
+          : conditional ? Words.condBranchTarget(w, pc) : Words.branchImm26(w, pc);
+        if (target != null && target >= lo && target < hi) {
+          if (call) directCalls.add(target);
+          if (conditional) conditionalTargets.add(target);
+          if (direct && directBranches.length < 400000) directBranches.push(Number(pc - lo), Number(target - lo));
+        }
+        // Repeated `adrp; add; ret` leaf blocks can be either genuine
+        // address-returning functions or labels inside a larger compiler-emitted
+        // code island. Record their resolved targets so the hardened pass can
+        // distinguish independently seeded function tables from duplicated
+        // in-function islands without relying on addresses or immediates.
+        if (prevPrevWord != null && prevWord != null && Words.isRet(w)) {
+          const rel = Words.pcRelTarget(prevPrevWord, pc - 8n);
+          const off = Words.pairedOffset(prevWord);
+          if (rel && off && !off.load && rel.reg === off.rn) {
+            const start = pc - 8n;
+            const item = { start, target: rel.value + off.imm };
+            if (adrpReturnRun.length && start !== adrpReturnRun[adrpReturnRun.length - 1].start + 12n) flushAdrpReturnRun();
+            adrpReturnRun.push(item);
+          } else {
+            flushAdrpReturnRun();
+          }
+        } else if (adrpReturnRun.length && (prevPrevWord == null || prevWord == null || pc > adrpReturnRun[adrpReturnRun.length - 1].start + 20n)) {
           flushAdrpReturnRun();
         }
-      } else if (adrpReturnRun.length && (prevPrevWord == null || prevWord == null || pc > adrpReturnRun[adrpReturnRun.length - 1].start + 20n)) {
-        flushAdrpReturnRun();
-      }
 
-      if (prevWord != null && Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
-        const t = Words.branchImm26(w, pc);
-        const pairRestoresFrame = (x) => {
-          if (x == null) return false;
-          const m = Words.memoryAccess(x);
-          return !!(m && m.load && m.pair && m.base === 31 &&
-            ((m.reg === 29 && m.reg2 === 30) || (m.reg === 30 && m.reg2 === 29)));
-        };
-        const addRestoresSp = (x) => x != null && ((x >>> 23) & 0x1ff) === 0x122 &&
-          ((x >>> 5) & 31) === 31 && (x & 31) === 31;
-        if (t != null && t >= lo && t < hi) {
-          if (pairRestoresFrame(prevWord)) tailCallCounts.set(t, (tailCallCounts.get(t) || 0) + 1);
-          // Tail calls commonly restore several callee-saved pairs before the
-          // final branch, so FP/LR need not be the immediately preceding ldp.
-          if (pairRestoresFrame(prevWord) || pairRestoresFrame(prevPrevWord) || pairRestoresFrame(prevThirdWord)) {
-            tailFrameTargets.add(t);
-            tailFrameCounts.set(t, (tailFrameCounts.get(t) || 0) + 1);
+        if (prevWord != null && direct) {
+          const t = target;
+          const pairRestoresFrame = (x) => {
+            if (x == null) return false;
+            const m = Words.memoryAccess(x);
+            return !!(m && m.load && m.pair && m.base === 31 &&
+              ((m.reg === 29 && m.reg2 === 30) || (m.reg === 30 && m.reg2 === 29)));
+          };
+          const addRestoresSp = (x) => x != null && ((x >>> 23) & 0x1ff) === 0x122 &&
+            ((x >>> 5) & 31) === 31 && (x & 31) === 31;
+          if (t != null && t >= lo && t < hi) {
+            if (hasHistory ? header & DISCOVERY_RESTORED_PAIR : pairRestoresFrame(prevWord)) tailCallCounts.set(t, (tailCallCounts.get(t) || 0) + 1);
+            // Tail calls commonly restore several callee-saved pairs before the
+            // final branch, so FP/LR need not be the immediately preceding ldp.
+            if (hasHistory ? header & DISCOVERY_RESTORED_FRAME : pairRestoresFrame(prevWord) || pairRestoresFrame(prevPrevWord) || pairRestoresFrame(prevThirdWord)) {
+              tailFrameTargets.add(t);
+              tailFrameCounts.set(t, (tailFrameCounts.get(t) || 0) + 1);
+            }
+            // A final `add sp, sp, #imm ; b target` is a stack-teardown tail
+            // call. It is promoted only after the target is independently seen
+            // at another terminal/prologue boundary below.
+            if (hasHistory ? header & DISCOVERY_RESTORED_SP : addRestoresSp(prevWord)) tailAddSpTargets.add(t);
           }
-          // A final `add sp, sp, #imm ; b target` is a stack-teardown tail
-          // call. It is promoted only after the target is independently seen
-          // at another terminal/prologue boundary below.
-          if (addRestoresSp(prevWord)) tailAddSpTargets.add(t);
         }
-      }
 
-      // Common virtual-dispatch thunk: load the dispatch object through an
-      // x0 pre-index access, load a method pointer from it, then `br` to that
-      // pointer. The indirect branch has no fallthrough; the following word
-      // is therefore a fresh code island/function candidate rather than part
-      // of the thunk. Register chaining prevents treating jump-table `br`s as
-      // this pattern.
-      if (prevPrevWord != null && prevWord != null && Words.isBr(w)) {
-        const a = Words.memoryAccess(prevPrevWord);
-        const b = Words.memoryAccess(prevWord);
-        const brReg = (w >>> 5) & 31;
-        if (a && b && a.load && b.load && a.base === 0 && a.mode === 'pre' &&
-            b.base === a.reg && b.reg === brReg && pc + 4n < hi) {
-          indirectThunkStarts.add(pc + 4n);
-        }
-        // Masked dispatch tail used by pointer-auth/vtable style thunks:
-        //   ldr rBase, [...] ; and rBase, rBase, rMask
-        //   ldr rTarget, [rBase, ...] ; br rTarget
-        // The register chain makes this distinct from a generic computed
-        // switch branch, and the indirect branch terminates the thunk.
-        if (prevThirdWord != null) {
-          const baseLoad = Words.memoryAccess(prevThirdWord);
-          const targetLoad = Words.memoryAccess(prevWord);
-          const logicReg = prevPrevWord & 31;
-          const logicRn = (prevPrevWord >>> 5) & 31;
-          if (baseLoad && targetLoad && baseLoad.load && targetLoad.load &&
-              Words.classifyWord(prevPrevWord) === Words.KIND.LOGIC &&
-              baseLoad.reg === logicReg && logicRn === logicReg &&
-              targetLoad.base === logicReg && targetLoad.reg === brReg && pc + 4n < hi) {
+        // Common virtual-dispatch thunk: load the dispatch object through an
+        // x0 pre-index access, load a method pointer from it, then `br` to that
+        // pointer. The indirect branch has no fallthrough; the following word
+        // is therefore a fresh code island/function candidate rather than part
+        // of the thunk. Register chaining prevents treating jump-table `br`s as
+        // this pattern.
+        if (prevPrevWord != null && prevWord != null && Words.isBr(w)) {
+          const a = Words.memoryAccess(prevPrevWord);
+          const b = Words.memoryAccess(prevWord);
+          const brReg = (w >>> 5) & 31;
+          if (a && b && a.load && b.load && a.base === 0 && a.mode === 'pre' &&
+              b.base === a.reg && b.reg === brReg && pc + 4n < hi) {
             indirectThunkStarts.add(pc + 4n);
           }
+          // Masked dispatch tail used by pointer-auth/vtable style thunks:
+          //   ldr rBase, [...] ; and rBase, rBase, rMask
+          //   ldr rTarget, [rBase, ...] ; br rTarget
+          // The register chain makes this distinct from a generic computed
+          // switch branch, and the indirect branch terminates the thunk.
+          if (prevThirdWord != null) {
+            const baseLoad = Words.memoryAccess(prevThirdWord);
+            const targetLoad = Words.memoryAccess(prevWord);
+            const logicReg = prevPrevWord & 31;
+            const logicRn = (prevPrevWord >>> 5) & 31;
+            if (baseLoad && targetLoad && baseLoad.load && targetLoad.load &&
+                Words.classifyWord(prevPrevWord) === Words.KIND.LOGIC &&
+                baseLoad.reg === logicReg && logicRn === logicReg &&
+                targetLoad.base === logicReg && targetLoad.reg === brReg && pc + 4n < hi) {
+              indirectThunkStarts.add(pc + 4n);
+            }
+          }
         }
-      }
-      // Repeated short indirect-branch thunks are a common compiler ABI
-      // layout (vtable/witness forwarding tables). Detect the repetition
-      // structurally instead of hard-coding any one instruction sequence.
-      // Three adjacent same-shape thunks are required before contributing
-      // boundaries, which avoids treating an ordinary switch CFG as a table
-      // of functions.
-      const currentKind = Words.classifyWord(w);
-      // Some compiler-generated leaf helpers are emitted as repeated, fixed-
-      // shape straight-line blocks whose final `b` targets the very next word.
-      // A single `b .+4` proves nothing, but five adjacent blocks with the same
-      // shape and no other control-flow instruction form a robust table-like
-      // function layout. Learn both the width and shape from the binary.
-      if (lastDirectNextBranch != null && betweenDirectNextKinds.length <= 8) betweenDirectNextKinds.push(currentKind);
-      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
-        const nextTarget = Words.branchImm26(w, pc);
-        if (nextTarget === pc + 4n) {
-          if (lastDirectNextBranch != null && betweenDirectNextKinds.length >= 2 && betweenDirectNextKinds.length <= 8) {
-            const controlCount = betweenDirectNextKinds.reduce((n, k) => n + Number(
-              k === Words.KIND.BRANCH || k === Words.KIND.CONDBR || k === Words.KIND.CALL ||
-              k === Words.KIND.INDCALL || k === Words.KIND.RET), 0);
-            if (controlCount === 1 && betweenDirectNextKinds[betweenDirectNextKinds.length - 1] === Words.KIND.BRANCH) {
-              const sig = betweenDirectNextKinds.length + ':' + betweenDirectNextKinds.join(',');
-              if (sig === directRepeatSig) directRepeatStarts.push(pc + 4n);
-              else {
+        // Repeated short indirect-branch thunks are a common compiler ABI
+        // layout (vtable/witness forwarding tables). Detect the repetition
+        // structurally instead of hard-coding any one instruction sequence.
+        // Three adjacent same-shape thunks are required before contributing
+        // boundaries, which avoids treating an ordinary switch CFG as a table
+        // of functions.
+        // Some compiler-generated leaf helpers are emitted as repeated, fixed-
+        // shape straight-line blocks whose final `b` targets the very next word.
+        // A single `b .+4` proves nothing, but five adjacent blocks with the same
+        // shape and no other control-flow instruction form a robust table-like
+        // function layout. Learn both the width and shape from the binary.
+        if (lastDirectNextBranch != null && betweenDirectNextKinds.length <= 8) betweenDirectNextKinds.push(currentKind);
+        if (direct) {
+          const nextTarget = target;
+          if (nextTarget === pc + 4n) {
+            if (lastDirectNextBranch != null && betweenDirectNextKinds.length >= 2 && betweenDirectNextKinds.length <= 8) {
+              const controlCount = betweenDirectNextKinds.reduce((n, k) => n + Number(
+                k === Words.KIND.BRANCH || k === Words.KIND.CONDBR || k === Words.KIND.CALL ||
+                k === Words.KIND.INDCALL || k === Words.KIND.RET), 0);
+              if (controlCount === 1 && betweenDirectNextKinds[betweenDirectNextKinds.length - 1] === Words.KIND.BRANCH) {
+                const sig = betweenDirectNextKinds.length + ':' + betweenDirectNextKinds.join(',');
+                if (sig === directRepeatSig) directRepeatStarts.push(pc + 4n);
+                else {
+                  flushRepeatedDirectTails();
+                  directRepeatSig = sig;
+                  directRepeatStarts = [lastDirectNextBranch + 4n, pc + 4n];
+                }
+              } else {
                 flushRepeatedDirectTails();
-                directRepeatSig = sig;
-                directRepeatStarts = [lastDirectNextBranch + 4n, pc + 4n];
               }
             } else {
               flushRepeatedDirectTails();
             }
-          } else {
-            flushRepeatedDirectTails();
+            lastDirectNextBranch = pc;
+            betweenDirectNextKinds = [];
           }
-          lastDirectNextBranch = pc;
+        }
+        if (lastDirectNextBranch != null && betweenDirectNextKinds.length > 8) {
+          flushRepeatedDirectTails();
+          lastDirectNextBranch = null;
           betweenDirectNextKinds = [];
         }
-      }
-      if (lastDirectNextBranch != null && betweenDirectNextKinds.length > 8) {
-        flushRepeatedDirectTails();
-        lastDirectNextBranch = null;
-        betweenDirectNextKinds = [];
-      }
-      const smallUdf = w !== 0 && (w >>> 16) === 0;
-      if (smallUdf) {
-        if (inlineUdfRunStart == null) inlineUdfRunStart = pc;
-        if (inlineUdfValues.length < 257) inlineUdfValues.push(w);
-      } else {
-        flushInlineUdfRun();
-      }
-      if (currentKind === Words.KIND.TRAP) {
-        if (trapRunStart == null) trapRunStart = pc;
-        if (trapRunValues.length < 4097) trapRunValues.push(w);
-      } else {
-        flushTrapRun();
-      }
-      if (lastIndirectBranch != null && betweenIndirectKinds.length <= 12) betweenIndirectKinds.push(currentKind);
-      if (Words.isBr(w)) {
-        if (lastIndirectBranch != null && betweenIndirectKinds.length > 0 && betweenIndirectKinds.length <= 12) {
-          const start = lastIndirectBranch + 4n;
-          const sig = betweenIndirectKinds.join(',');
-          if (sig === repeatSig) repeatStarts.push(start);
-          else { flushRepeatedThunks(); repeatSig = sig; repeatStarts = [start]; }
+        const smallUdf = w !== 0 && (w >>> 16) === 0;
+        if (smallUdf) {
+          if (inlineUdfRunStart == null) inlineUdfRunStart = pc;
+          if (inlineUdfValues.length < 257) inlineUdfValues.push(w);
         } else {
-          flushRepeatedThunks();
+          flushInlineUdfRun();
         }
-        lastIndirectBranch = pc;
-        betweenIndirectKinds = [];
-      } else if (lastIndirectBranch != null && betweenIndirectKinds.length > 12) {
-        flushRepeatedThunks();
-        lastIndirectBranch = null;
-        betweenIndirectKinds = [];
-      }
+        if (currentKind === Words.KIND.TRAP) {
+          if (trapRunStart == null) trapRunStart = pc;
+          if (trapRunValues.length < 4097) trapRunValues.push(w);
+        } else {
+          flushTrapRun();
+        }
+        if (lastIndirectBranch != null && betweenIndirectKinds.length <= 12) betweenIndirectKinds.push(currentKind);
+        if (Words.isBr(w)) {
+          if (lastIndirectBranch != null && betweenIndirectKinds.length > 0 && betweenIndirectKinds.length <= 12) {
+            const start = lastIndirectBranch + 4n;
+            const sig = betweenIndirectKinds.join(',');
+            if (sig === repeatSig) repeatStarts.push(start);
+            else { flushRepeatedThunks(); repeatSig = sig; repeatStarts = [start]; }
+          } else {
+            flushRepeatedThunks();
+          }
+          lastIndirectBranch = pc;
+          betweenIndirectKinds = [];
+        } else if (lastIndirectBranch != null && betweenIndirectKinds.length > 12) {
+          flushRepeatedThunks();
+          lastIndirectBranch = null;
+          betweenIndirectKinds = [];
+        }
 
-      prevEnd = Words.looksLikeEnd(w) || currentKind === Words.KIND.TRAP;
-      prevThirdWord = prevPrevWord;
-      prevPrevWord = prevWord;
-      prevWord = w;
+        prevTrap = currentKind === Words.KIND.TRAP;
+        prevEnd = events ? !!(header & DISCOVERY_TERMINAL) : Words.looksLikeEnd(w) || prevTrap;
+        prevThirdWord = prevPrevWord;
+        prevPrevWord = prevWord;
+        prevWord = w;
+      }
+      if (base + discoveryBridge?.DISCOVERY_SCAN_WORDS < n) await maybeYield();
     }
     pos += n * 4;
     await maybeYield();
@@ -1012,6 +1027,7 @@ async function __precollectDataPointers(region, slice, requestId, epoch) {
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const cap = typeof META_DATA_PTR_CAP === 'number' ? META_DATA_PTR_CAP : 1_000_000;
   const seen = new Set();
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
   const readMeta = typeof readMetadataRange === 'function'
     ? (off, len) => readMetadataRange(off, len, requestId, epoch)
     : readRange;
@@ -1021,7 +1037,7 @@ async function __precollectDataPointers(region, slice, requestId, epoch) {
     try {
       const buf = await readMeta(r.fileOffset, Number(r.size));
       const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-      for (let p = 0; p + 8 <= buf.byteLength; p += 8) {
+      for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0)) {
         const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase);
         if (t == null || t < lo || t >= hi || (t & 3n)) continue;
         if (!seen.has(t)) {

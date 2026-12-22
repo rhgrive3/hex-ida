@@ -43,6 +43,11 @@ HexStatus HEX_WASM_EXPORT("hex_identity_digest_utf8") hex_identity_digest_utf8(
     uint32_t len,
     char* out_hex32);
 
+// Fold one bounded batch of canonical JSON tokens into two little-endian
+// low/high word pairs. On invalid input the caller's state is unchanged.
+HexStatus HEX_WASM_EXPORT("hex_identity_feed_json") hex_identity_feed_json(
+    const uint16_t* tokens, uint32_t count, uint32_t* state);
+
 // Byte-native equivalent of `stableDigestBytes(bytes, start, end, maskStart, maskEnd)`.
 // Writes 32 lowercase hex ASCII bytes into `out_hex32`.
 HexStatus HEX_WASM_EXPORT("hex_identity_digest_bytes") hex_identity_digest_bytes(

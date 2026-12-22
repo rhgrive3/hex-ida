@@ -9,19 +9,39 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
 
   const vmAddr = region.vmAddr;
   const vmEnd = vmAddr + region.size;
-  const fnOffsets = Array.from(functionStartsForRegion(region) || [], (value) => {
+  const starts = Array.from(functionStartsForRegion(region) || [], (value) => {
     try {
       const v = typeof value === 'bigint' ? value : BigInt(value);
-      return (v >= vmAddr && v < vmEnd) ? Number(v - vmAddr) : -1;
+      return (v >= vmAddr && v < vmEnd) ? v : null;
     } catch {
-      return -1;
+      return null;
     }
-  }).filter((off) => off >= 0).sort((a, b) => a - b);
+  }).filter((v) => v !== null);
 
+  const reader = typeof readScanBlock === 'function' ? readScanBlock : readRange;
+  // REG-STAGE1-BATCH: single-Worker scans and xrefs must see the same
+  // back-edges as a one-chunk parallel scan. Keep the standalone prepass
+  // below for hosts that load only the loop layer without scan-core.js.
+  if (globalThis.HexScanCore?.scanStage1Chunk && vmAddr >= 0n && vmEnd <= 0xffffffffffffffffn) {
+    const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
+    const result = await globalThis.HexScanCore.scanStage1Chunk({
+      bridge, region, chunkStart:0, chunkEnd:total,
+      functionStarts:starts,
+      isCancelled:() => cancelled(requestId, epoch),
+      readBlock:(pos, len) => reader(region.fileOffset + BigInt(pos), len),
+    });
+    if (result.cancelled) return { entries, cancelled:true };
+    for (let i = 0; i < result.loopKillAddrs.length; i++) {
+      const mask = result.loopKillMasks[i], regs = new Set();
+      for (let r = 0; r < 32; r++) if (mask & (1 << r)) regs.add(r);
+      entries.set(result.loopKillAddrs[i], regs);
+    }
+    return { entries, cancelled:false };
+  }
+  const fnOffsets = starts.map(v => Number(v - vmAddr)).sort((a,b) => a - b);
   const edgeTargets = new Map();
   const targetSet = new Set();
   const fastBranch = typeof Words.isCondBranch === 'function' && typeof Words.isBranchImm === 'function';
-  const reader = typeof readScanBlock === 'function' ? readScanBlock : readRange;
   const blockSize = typeof STREAM_SCAN_BLOCK === 'number' ? STREAM_SCAN_BLOCK : 1024 * 1024;
   const maybeYield = typeof createYielder === 'function' ? createYielder(16) : yieldToQueue;
   const activeFuncs = fnOffsets.length > 0 ? new Uint8Array(fnOffsets.length + 1) : null;

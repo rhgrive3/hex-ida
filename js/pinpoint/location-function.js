@@ -621,7 +621,7 @@ export async function pinpointFunction(opts) {
     : getCachedStringsByFunction(o.program, o.strings);
   const rttiSeeds = cxxRtti
     ? collectCxxRttiGoalSeeds(goal, {
-      cxxRtti,
+      cxxRtti, rttiGoals: o.rttiGoals,
       wasmAnalysis: o.wasmAnalysis,
       program: o.program,
       matchText,

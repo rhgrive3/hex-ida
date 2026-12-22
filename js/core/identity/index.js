@@ -1,5 +1,5 @@
 import { fnv64Text, fnv64Hex } from './fnv64.js';
-import { getEngineMode, wasmStableStringify, wasmStableDigest } from '../hex-engine-bridge.js';
+import { getEngineMode, wasmStableStringify, wasmStableDigest, wasmFeedIdentityJson, wasmDigestByteRange } from '../hex-engine-bridge.js';
 
 const ID_SCHEMA_VERSION = 1;
 const HEX_RE = /^[0-9a-f]+$/i;
@@ -374,33 +374,18 @@ export function stableStringify(value) {
 const FNV_OFFSET_LOW = 0x84222325;
 const FNV_OFFSET_HIGH = 0xcbf29ce4;
 
-export function stableDigest(value) {
-  const cacheObj = lightweightIdentityDepth > 0 && value !== null && typeof value === 'object' && lightweightDigestCache !== null;
-  if (cacheObj) {
-    const hit = lightweightDigestCache.get(value);
-    if (hit !== undefined) return hit;
-  }
-  const customToJson = hasCustomToJson();
-  if (value === undefined || (Array.isArray(value) && value.map !== Array.prototype.map) || customToJson) {
-    const text = stableStringify(value);
-    return fnv64Text(text) + fnv64Text(text, FNV_OFFSET_HIGH, FNV_OFFSET_LOW);
-  }
-  let target = value;
-  if (lightweightIdentityDepth === 0) {
-    const mode = getEngineMode();
-    if (mode !== 'js' && !isTrivialInlineDigestValue(value, mode)) {
-    const safe = jsonSafe(value);
-    if (safe !== undefined && shouldUseWasmForSafeValue(safe, mode) && isWasmJsonSafe(safe)) {
-      const wasmHash = typeof safe === 'string'
-        ? wasmStableDigest(JSON.stringify(safe))
-        : wasmStableDigest(safe);
-      if (wasmHash !== null) return wasmHash;
-    }
-      target = safe;
-    }
-  }
-  let aLow = FNV_OFFSET_LOW; let aHigh = FNV_OFFSET_HIGH;
-  let bLow = FNV_OFFSET_HIGH; let bHigh = FNV_OFFSET_LOW;
+// One reusable 64 KiB transfer buffer per realm. Never lend the same buffer
+// to an inner digest reached through a getter. No input object is cached here.
+let spareTokens = null;
+const QUOTED = 384;
+const RAW = 385;
+const BATCH_WORDS = 32768;
+
+function jsDigestWriter(state) {
+  let aLow = state ? state[0] : FNV_OFFSET_LOW;
+  let aHigh = state ? state[1] : FNV_OFFSET_HIGH;
+  let bLow = state ? state[2] : FNV_OFFSET_HIGH;
+  let bHigh = state ? state[3] : FNV_OFFSET_LOW;
   const feedCode = (code) => {
     aLow ^= code;
     const aCarry = ((aLow >>> 16) * 0x1b3 + (((aLow & 0xffff) * 0x1b3) >>> 16)) >>> 16;
@@ -475,6 +460,108 @@ export function stableDigest(value) {
       feedCode(0x30 + byte);
     }
   };
+  const finish = () => fnv64Hex(aLow, aHigh) + fnv64Hex(bLow, bHigh);
+  return { feedCode, feedStr, feedJsonString, feedByte, finish };
+}
+
+function wasmDigestWriter() {
+  const tokens = spareTokens ?? new Uint16Array(BATCH_WORDS);
+  spareTokens = null;
+  let count = 0;
+  let fallback = null;
+  const state = new Uint32Array([FNV_OFFSET_LOW, FNV_OFFSET_HIGH, FNV_OFFSET_HIGH, FNV_OFFSET_LOW]);
+
+  function flush() {
+    if (!count) return;
+    // REG-IDENTITY-STREAM: a failed second batch must continue at the last
+    // accepted state. Retrying streamValue would call getters twice. See
+    // tests/wasm-identity-stream.test.mjs (failure after a full batch).
+    if (!wasmFeedIdentityJson(tokens, count, state)) {
+      fallback = jsDigestWriter(state);
+      for (let i = 0; i < count;) {
+        const tag = tokens[i++];
+        if (tag < 128) fallback.feedCode(tag);
+        else if (tag < QUOTED) fallback.feedByte(tag - 128);
+        else {
+          const end = i + 1 + tokens[i];
+          let text = '';
+          for (i++; i < end; i++) text += String.fromCharCode(tokens[i]);
+          if (tag === QUOTED) fallback.feedJsonString(text);
+          else fallback.feedStr(text);
+        }
+      }
+    }
+    count = 0;
+  }
+  function feedCode(code) {
+    if (count === BATCH_WORDS) flush();
+    if (fallback) fallback.feedCode(code);
+    else tokens[count++] = code;
+  }
+  function feedByte(byte) {
+    if (count === BATCH_WORDS) flush();
+    if (fallback) fallback.feedByte(byte);
+    else tokens[count++] = 128 + byte;
+  }
+  function feedStr(text) {
+    let i = 0;
+    while (i < text.length) {
+      if (count + 2 >= BATCH_WORDS) flush();
+      if (fallback) return fallback.feedStr(text.slice(i));
+      const n = Math.min(text.length - i, BATCH_WORDS - count - 2);
+      tokens[count++] = RAW;
+      tokens[count++] = n;
+      const end = i + n;
+      while (i < end) tokens[count++] = text.charCodeAt(i++);
+    }
+  }
+  function feedJsonString(text) {
+    const n = text.length;
+    if (count + n + 2 > BATCH_WORDS) flush();
+    // Keep surrogate pairs together. Very long strings use the host's
+    // well-formed JSON quoting once, then stream the resulting code units.
+    if (fallback) return fallback.feedJsonString(text);
+    if (n + 2 > BATCH_WORDS) return feedStr(JSON.stringify(text));
+    tokens[count++] = QUOTED;
+    tokens[count++] = n;
+    for (let i = 0; i < n; i++) tokens[count++] = text.charCodeAt(i);
+  }
+  function finish() {
+    flush();
+    spareTokens = tokens;
+    if (fallback) return fallback.finish();
+    return fnv64Hex(state[0], state[1]) + fnv64Hex(state[2], state[3]);
+  }
+  return { feedCode, feedStr, feedJsonString, feedByte, finish };
+}
+
+export function stableDigest(value) {
+  const cacheObj = lightweightIdentityDepth > 0 && value !== null && typeof value === 'object' && lightweightDigestCache !== null;
+  if (cacheObj) {
+    const hit = lightweightDigestCache.get(value);
+    if (hit !== undefined) return hit;
+  }
+  const customToJson = hasCustomToJson();
+  if (value === undefined || (Array.isArray(value) && value.map !== Array.prototype.map) || customToJson) {
+    const text = stableStringify(value);
+    return fnv64Text(text) + fnv64Text(text, FNV_OFFSET_HIGH, FNV_OFFSET_LOW);
+  }
+  let target = value;
+  if (lightweightIdentityDepth === 0) {
+    const mode = getEngineMode();
+    if (mode !== 'js' && !isTrivialInlineDigestValue(value, mode)) {
+    const safe = jsonSafe(value);
+    if (safe !== undefined && shouldUseWasmForSafeValue(safe, mode) && isWasmJsonSafe(safe)) {
+      const wasmHash = typeof safe === 'string'
+        ? wasmStableDigest(JSON.stringify(safe))
+        : wasmStableDigest(safe);
+      if (wasmHash !== null) return wasmHash;
+    }
+      target = safe;
+    }
+  }
+  const { feedCode, feedStr, feedJsonString, feedByte, finish } =
+    lightweightIdentityDepth > 0 && getEngineMode() !== 'js' ? wasmDigestWriter() : jsDigestWriter();
   let seen = null;
   const streamValue = (cur) => {
     if (cur === null) { feedStr('null'); return; }
@@ -604,7 +691,7 @@ export function stableDigest(value) {
     }
   };
   streamValue(target);
-  const digest = fnv64Hex(aLow, aHigh) + fnv64Hex(bLow, bHigh);
+  const digest = finish();
   if (cacheObj) lightweightDigestCache.set(value, digest);
   return digest;
 }
@@ -620,6 +707,13 @@ export function stableDigest(value) {
 export function stableDigestBytes(bytes, start = 0, end = bytes == null ? 0 : bytes.length, maskStart = -1, maskEnd = -1) {
   if (bytes == null || typeof bytes.length !== 'number') fail('identity-bytes-required');
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end > bytes.length || end < start) fail('identity-byte-range-invalid');
+  // Only unboxed, contiguous bytes have a guaranteed 0..255 domain.
+  // Preserve validation and masked element reads for arbitrary array-likes.
+  if (bytes instanceof Uint8Array && Object.getPrototypeOf(bytes) === Uint8Array.prototype &&
+      end - start <= 1024 * 1024 && Number.isSafeInteger(maskStart) && Number.isSafeInteger(maskEnd)) {
+    const digest = wasmDigestByteRange(bytes, start, end, maskStart, maskEnd);
+    if (digest !== null) return digest;
+  }
   let aLow = FNV_OFFSET_LOW; let aHigh = FNV_OFFSET_HIGH;
   let bLow = FNV_OFFSET_HIGH; let bHigh = FNV_OFFSET_LOW;
   const feed = (code) => {

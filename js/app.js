@@ -23,6 +23,7 @@ import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-
 import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
+import { fingerprintFunctions } from './fingerprint/index.js';
 import { rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
@@ -156,7 +157,7 @@ export async function buildRecognitionState({
     };
     if ((i & 8191) === 8191) await Promise.resolve();
   }
-  const ranked = rankApplicationFunctions(functions, () => ({ notKnownVendor: true }));
+  const ranked = rankApplicationFunctions(fingerprintFunctions(functions), () => ({ notKnownVendor: true }));
   const knowledgeCount = Math.min(limit, ranked.length);
   let knowledgeMatches = 0, knowledgeAmbiguous = 0;
   for (let i = 0; i < knowledgeCount; i++) {

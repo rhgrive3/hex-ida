@@ -1,3 +1,5 @@
+import { runAutoBatch } from '../core/wasm-auto-batch.js';
+import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { parseOperands } from '../arm64.js';
 import { fnv64ByteView, fnv64Hex } from '../core/identity/fnv64.js';
 
@@ -504,7 +506,75 @@ function stackShape(input = {}) {
   };
 }
 
+// REG-RECOGNITION-BATCH (wasm-auto-evidence.test.mjs). Component digests
+// feed the outer hash, so keep two passes and preserve lexical field order.
+// Each transfer is bounded even if a symbol carries an enormous identifier.
+function hashTexts(texts) {
+  const result = new Array(texts.length);
+  for (let base = 0; base < texts.length;) {
+    let count = 0, capacity = 0;
+    while (base + count < texts.length && count < 8192) {
+      const bytes = 8 + 3 * texts[base + count].length;
+      if (capacity + bytes > 1024 * 1024) break;
+      capacity += bytes;
+      count++;
+    }
+    const ok = count && runAutoBatch('auto_fingerprints', 'hex_auto_fingerprint_texts', capacity,
+      (hash, buffer, ptr) => {
+        const data = new Uint8Array(buffer, ptr, capacity);
+        const words = new Uint32Array(buffer, ptr, count * 2);
+        let pos = count * 8;
+        for (let i = 0; i < count; ++i) {
+          const text = texts[base + i];
+          const { read, written } = SHARED_TEXT_ENCODER.encodeInto(text, data.subarray(pos));
+          if (read !== text.length) return null;
+          words[2 * i] = written;
+          pos += written;
+        }
+        if (hash(ptr, pos, count) !== 0) return null;
+        for (let i = 0; i < count; ++i) result[base + i] = fnv64Hex(words[2 * i], words[2 * i + 1]);
+        return true;
+      });
+    if (!ok) {
+      if (!count) count = 1;
+      for (let i = 0; i < count; ++i) result[base + i] = hashText(texts[base + i]);
+    }
+    base += count;
+  }
+  return result;
+}
+
+export function fingerprintFunctions(functions) {
+  if (getEngineMode() === 'js') return functions.map(fn => fingerprintFunction(fn));
+  const result = new Array(functions.length);
+  for (let start = 0; start < functions.length; start += 2048) {
+    const pending = [], texts = [];
+    const end = Math.min(start + 2048, functions.length);
+    for (let i = start; i < end; ++i) {
+      result[i] = makeFingerprint(functions[i], {}, { pending, texts });
+    }
+    const components = hashTexts(texts);
+    const outer = [];
+    for (const entry of pending) {
+      const { record, fields } = entry;
+      if (entry.objcIndex >= 0) fields.objc = components[entry.objcIndex];
+      if (entry.swiftIndex >= 0) fields.swift = components[entry.swiftIndex];
+      outer.push(stable({architecture:record.architecture, size:record.size, components:fields}));
+    }
+    const hashes = hashTexts(outer);
+    for (let i = 0; i < pending.length; ++i) {
+      pending[i].record.hash = hashes[i];
+      Object.freeze(pending[i].record);
+    }
+  }
+  return result;
+}
+
 export function fingerprintFunction(fn = {}, options = {}) {
+  return makeFingerprint(fn, options, null);
+}
+
+function makeFingerprint(fn = {}, options, batch) {
   assertFingerprintCompatible(fn);
   if (fn?.schema === 'hex.function-fingerprint' && fn.version === FUNCTION_FINGERPRINT_VERSION && options.includeSemantic !== false) return fn;
   const bytes = canonicalFingerprintBytes(fn.bytes);
@@ -537,16 +607,19 @@ export function fingerprintFunction(fn = {}, options = {}) {
   const normalizedOperandBagHash = structuredOperandsValid && bagOperands.length ? nonEmptyHash([...bagOperands].sort()) : (structuredOperandsValid ? (fn.normalizedOperandBagHash || null) : null);
   const cfgHash = (cfg.blocks || cfg.edges || cfg.exits || cfg.loops || cfg.calls) ? nonEmptyHash({ cfg, blocks }) : (fn.cfgHash || null);
   const semanticHash = options.includeSemantic === false ? null : (hasEvidence(semantic) ? nonEmptyHash(semantic) : (fn.semanticHash || fn.irHash || null));
+  const objcIndex = batch && hasEvidence(objc) ? batch.texts.push(stable(objc)) - 1 : -1;
+  const swiftIndex = batch && hasEvidence(swift) ? batch.texts.push(stable(swift)) - 1 : -1;
   const components = {
     normalizedBytesHash, instructionSequenceHash, instructionBagHash, normalizedOperandsHash, normalizedOperandBagHash, cfgHash, semanticHash,
     strings: strings.length ? nonEmptyHash(strings) : null,
     imports: imports.length ? nonEmptyHash(imports) : null,
     calls: calls.length ? nonEmptyHash(calls) : null,
     constants: constants.length ? nonEmptyHash(constants) : null,
-    objc: hasEvidence(objc) ? nonEmptyHash(objc) : null,
-    swift: hasEvidence(swift) ? nonEmptyHash(swift) : null,
+    objc: !batch && hasEvidence(objc) ? nonEmptyHash(objc) : null,
+    swift: !batch && hasEvidence(swift) ? nonEmptyHash(swift) : null,
   };
-  const hash = Object.values(components).some(Boolean) ? nonEmptyHash({ architecture, size, components }) : null;
+  const hasHash = objcIndex !== -1 || swiftIndex !== -1 || Object.values(components).some(Boolean);
+  const hash = !batch && hasHash ? nonEmptyHash({ architecture, size, components }) : null;
   const preservedReloc = !bytes?.length && fn?.relocationNormalization && typeof fn.relocationNormalization === 'object'
     ? fn.relocationNormalization
     : null;
@@ -563,7 +636,7 @@ export function fingerprintFunction(fn = {}, options = {}) {
         masked: relocation.masked.length,
         unknown: relocation.unknown.length,
       });
-  return Object.freeze({
+  const record = {
     schema: 'hex.function-fingerprint', version: FUNCTION_FINGERPRINT_VERSION,
     address: canonicalFingerprintAddress(fn.address), name: fn.name || null, architecture, size,
     exactBytesHash, byteHash: exactBytesHash, normalizedBytesHash, normalizedByteHash: normalizedBytesHash,
@@ -572,7 +645,12 @@ export function fingerprintFunction(fn = {}, options = {}) {
     cfg, semantic, constants, strings, imports, calls, callees, callers, fieldAccessShape: fields, stackShape: stack,
     runtimeMetadata, objc, swift, relocationNormalization,
     hash,
-  });
+  };
+  if (batch && hasHash) {
+    batch.pending.push({ record, fields:components, objcIndex, swiftIndex });
+    return record;
+  }
+  return Object.freeze(record);
 }
 
 export function fingerprintFunctionFast(fn = {}) {

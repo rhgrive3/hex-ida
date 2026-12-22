@@ -1,3 +1,6 @@
+import { getEngineMode, recordFallback } from '../core/hex-engine-bridge.js';
+import { runAutoBatch } from '../core/wasm-auto-batch.js';
+import { rankCandidateBatch } from '../analysis/rank-wasm.js';
 import { fingerprintFunction } from '../fingerprint/index.js';
 export const FUNCTION_CLASSES = Object.freeze(['APPLICATION','SYSTEM','RUNTIME','SDK','LIBRARY','GENERATED','UNKNOWN']);
 
@@ -162,14 +165,124 @@ export function clusterFunctions(functions = []) {
   return [...groups.values()].sort((a,b) => b.functions.length - a.functions.length);
 }
 
+const MAX_RECOGNITION_BYTES = 1024 * 1024;
+const RECOGNITION_ROW_BYTES = 24;
+
+function rankIndividual(row, context) {
+  row.classification = classifyFingerprint(row.function, context);
+  row.score = scoreFingerprint(row.function, row.classification, context);
+  return row;
+}
+
+function rankFingerprintBatch(batch, bytes) {
+  const result = runAutoBatch('auto_recognition', 'hex_auto_recognition', bytes, (recognize, buffer, ptr) => {
+    const data = new DataView(buffer, ptr, bytes);
+    let cursor = batch.length * RECOGNITION_ROW_BYTES;
+    for (let i = 0; i < batch.length; ++i) {
+      const at = i * RECOGNITION_ROW_BYTES;
+      const { name, flags } = batch[i];
+      data.setUint32(at, flags, true);
+      data.setUint32(at + 4, name.length, true);
+      for (let j = 0; j < name.length; ++j) {
+        data.setUint16(cursor, name.charCodeAt(j), true);
+        cursor += 2;
+      }
+    }
+    if (recognize(ptr, bytes, batch.length) !== 0) return null;
+    for (let i = 0; i < batch.length; ++i) {
+      const at = i * RECOGNITION_ROW_BYTES;
+      const { row, flags, runtimeImport } = batch[i];
+      const classification = FUNCTION_CLASSES[data.getUint32(at, true)];
+      const confidence = data.getFloat64(at + 8, true);
+      const score = data.getFloat64(at + 16, true);
+      if (!(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
+      const evidence = [];
+      if (classification === 'GENERATED') evidence.push('compiler-generated-name');
+      else if (classification === 'RUNTIME') evidence.push('runtime-symbol-name');
+      else if (classification === 'APPLICATION' || classification === 'UNKNOWN') {
+        if (flags & 1) evidence.push('custom-objc-type');
+        if (flags & 2) evidence.push('custom-swift-type');
+        if (flags & 4) evidence.push('state-writes');
+        if (flags & 16) evidence.push('application-entry-path');
+        if (flags & 32) evidence.push('not-known-vendor');
+        if (runtimeImport) evidence.push('uses-runtime-api');
+      } else return null;
+      row.classification = { classification, confidence, evidence, hardSuppress:classification === 'GENERATED' || classification === 'RUNTIME' };
+      row.score = score;
+    }
+    return true;
+  });
+  if (!result) {
+    for (const { row, flags } of batch) {
+      rankIndividual(row, { calledFromApplication:!!(flags & 16), notKnownVendor:!!(flags & 32) });
+    }
+  }
+}
+
+/**
+ * @param {object[]} [functions]
+ * @param {(fn: object, index: number) => { calledFromApplication?: boolean, notKnownVendor?: boolean, [key: string]: unknown }} [contextFor]
+ */
 export function rankApplicationFunctions(functions = [], contextFor = () => ({})) {
-  return functions.map((fn, index) => {
+  const native = getEngineMode() !== 'js';
+  const batch = [];
+  let bytes = 0;
+  const rows = functions.map((fn, index) => {
     const context = contextFor(fn, index);
     const fp = fingerprintFunction(fn);
-    const classification = classifyFingerprint(fp, context);
-    const score = scoreFingerprint(fp, classification, context);
-    return { function: fp, index, score, classification };
-  }).sort((a,b) => b.score - a.score);
+    const row = { function:fp, index, score:0, classification:null };
+    // REG-RECOGNITION-BATCH: keep externally supplied authority and
+    // observable lookups (e.g. appStrings.has) in their original order.
+    // Snapshot ordinary inputs before the next call to contextFor.
+    if (!native || !context || typeof context !== 'object' ||
+        'vendor' in context || 'signature' in context || 'owningLibrary' in context || 'appStrings' in context ||
+        Object.getOwnPropertyDescriptor(context, 'notKnownVendor')?.get ||
+        Object.getOwnPropertyDescriptor(context, 'calledFromApplication')?.get) {
+      return rankIndividual(row, context);
+    }
+    const name = fp.name || '';
+    if (typeof name !== 'string' || name.length > (MAX_RECOGNITION_BYTES - RECOGNITION_ROW_BYTES) / 2) {
+      recordFallback('auto_recognition:name_domain');
+      return rankIndividual(row, context);
+    }
+    const size = RECOGNITION_ROW_BYTES + name.length * 2;
+    const flags = (fp.objc.class ? 1 : 0) | (fp.swift.typeDescriptor ? 2 : 0) |
+      (fp.semantic.writes.length ? 4 : 0) | (fp.fieldAccessShape.length ? 8 : 0) |
+      (context.calledFromApplication ? 16 : 0) | (context.notKnownVendor ? 32 : 0);
+    const runtimeImport = fp.imports.length && fp.imports.some(x => RUNTIME_IMPORTS.some(rx => rx.test(String(x))));
+    if (batch.length === 8192 || bytes + size > MAX_RECOGNITION_BYTES) {
+      rankFingerprintBatch(batch, bytes);
+      batch.length = 0;
+      bytes = 0;
+    }
+    batch.push({ row, name, flags, runtimeImport });
+    bytes += size;
+    return row;
+  });
+  if (batch.length) rankFingerprintBatch(batch, bytes);
+
+  // A 500k-function image exceeds scratch if sorted as individual rows.
+  // The default signals yield only a handful of distinct scores. Rank
+  // those scores once and keep input order for ties across all batches.
+  if (native && rows.length > 1) {
+    const groups = new Map();
+    for (const row of rows) {
+      if (!row) return rows.sort((a,b) => b.score - a.score);
+      let group = groups.get(row.score);
+      if (!group) {
+        if ((groups.size + 1) * 24 > MAX_RECOGNITION_BYTES) return rows.sort((a,b) => b.score - a.score);
+        groups.set(row.score, group = { score:row.score, addr:BigInt(row.index), rows:[] });
+      }
+      group.rows.push(row);
+    }
+    const order = rankCandidateBatch([...groups.values()]);
+    if (order) {
+      let pos = 0;
+      for (const group of order) for (const row of group.rows) rows[pos++] = row;
+      return rows;
+    }
+  }
+  return rows.sort((a,b) => b.score - a.score);
 }
 
 export function classificationMetrics(results = []) {

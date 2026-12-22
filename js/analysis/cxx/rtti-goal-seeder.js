@@ -16,6 +16,8 @@
  *    the candidate budget.
  */
 
+import { scoreRttiNames } from '../auto-evidence-wasm.js';
+
 const ASSET_PATH_RE = /(?:^|[\s"'(\[])(?:[\w.%/-]+\/)?[\w.%-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|astc|ktx|mp3|wav|ogg|m4a|aac|mp4|mov|json|xml|plist|yaml|yml|ini|cfg|csv|tsv|txt|bin|dat|ttf|otf|woff2?|fnt|shader|glsl|metal|hlsl|html?|css)(?:$|\b|[\s"')\]:])/i;
 const LOG_OR_FMT_RE = /^(?:\s*(?:\[[^\]]{1,40}\]\s*|<[A-Za-z0-9_.:-]{1,32}>\s*|(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|FATAL|LOG|ASSERT(?:ION)?)\s*[:\[])|[^A-Za-z]*%[0-9.#+-]*[diouxXeEfFgGaAcspn%]+[^A-Za-z]*$)/i;
 
@@ -210,6 +212,38 @@ export function isDisplayOrLogLeaf(strings) {
   return nonLogic > 0 && (nonLogic / list.length) >= 0.6;
 }
 
+// A single automatic investigation supplies the same set of preset goals to
+// every class. Bind each score to the original name and term list. A rename
+// or new query falls through to the ordinary scorer (REG-RTTI-REUSE).
+const preparedScores = new WeakMap();
+export function prepareRttiGoals(cxxRtti, goals, textMasks, goalBit, matchText) {
+  const classes = cxxRtti?.classes;
+  if (!Array.isArray(classes) || !classes.length || classes.length > 100000 ||
+      !goals.length || goals.length > 32) return null;
+  const infos = new Array(classes.length);
+  const texts = [];
+  const variants = new Int32Array(classes.length);
+  for (let i = 0; i < classes.length; i++) {
+    const cls = classes[i];
+    const name = cls?.className;
+    if (typeof name !== 'string' || !name || name.length > 4096 || !cls.methods?.length ||
+        isStlControlBlockClass(name)) continue;
+    const info = infos[i] = prepareClassName(name, cls);
+    variants[i] = texts.length;
+    texts.push(info.outer);
+    if (info.outer !== name) texts.push(name);
+  }
+  if (!texts.length) return null;
+  const queries = goals.map(extractGoalTerms);
+  const scores = scoreRttiNames(infos, queries);
+  if (!scores) return null;
+  const masks = textMasks(texts);
+  const handle = {};
+  const columns = new Map(goals.map((g, i) => [g, { index:i, terms:JSON.stringify(queries[i]) }]));
+  preparedScores.set(handle, { columns, infos, variants, scores, masks, goalBit, matchText, width:goals.length });
+  return handle;
+}
+
 /**
  * Collect and rank C++ RTTI class method seeds for a Pinpoint `goal`.
  */
@@ -235,6 +269,10 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
   const maxPerClass = Number.isSafeInteger(opts.maxPerClass) && opts.maxPerClass > 0 ? opts.maxPerClass : 3;
   const trivialLimit = trivialMaxBytesFor(program);
 
+  const batch = preparedScores.get(opts.rttiGoals);
+  const column = batch?.columns.get(goal);
+  const useBatch = column && column.terms === JSON.stringify(queryTerms);
+  const bit = useBatch && batch.masks && matchText === batch.matchText ? batch.goalBit(goal) : 0;
   const matchedClasses = [];
   for (let i = 0; i < cxxRtti.classes.length; i++) {
     const cls = cxxRtti.classes[i];
@@ -243,13 +281,16 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
     if (!Array.isArray(cls.methods) || cls.methods.length === 0) continue;
 
     const info = prepareClassName(cls.className, cls);
-    let specificity = scorePreparedName(queryTerms.primary, queryTerms.secondary, info);
+    const hit = useBatch && batch.infos[i] === info;
+    let specificity = hit ? batch.scores[i * batch.width + column.index]
+      : scorePreparedName(queryTerms.primary, queryTerms.secondary, info);
     if (specificity <= 0 && matchText) {
       const outer = info.outer;
-      const mOuter = matchText(goal, outer);
+      const row = hit && bit ? batch.variants[i] : -1;
+      const mOuter = row < 0 || (batch.masks[row] & bit) ? matchText(goal, outer) : null;
       if (mOuter && mOuter.score > 0) {
         specificity = mOuter.score * 0.35;
-      } else if (outer !== cls.className) {
+      } else if (outer !== cls.className && (row < 0 || (batch.masks[row + 1] & bit))) {
         const mFull = matchText(goal, cls.className);
         if (mFull && mFull.score > 0) specificity = mFull.score * 0.35 * 0.35;
       }

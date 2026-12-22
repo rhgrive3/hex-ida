@@ -4,8 +4,9 @@ import { stableDigest, jsonSafe } from './core/identity/index.js';
  * 自動解析 — 利用者が何も指示しなくても、分かることを全部やる。
  * 重い処理は索引 → 採点 → pinpoint → 深掘りの順で、失敗を隠さない。
  */
-import { GOALS, goalFromPreset } from './goals.js';
-import { rankCandidates, prepareRankContext } from './rank.js';
+import { GOALS, goalFromPreset, matchText } from './goals.js';
+import { prepareRttiGoals } from './analysis/cxx/rtti-goal-seeder.js';
+import { rankCandidates, prepareRankContext, presetTextGoalMasks, presetGoalBit } from './rank.js';
 import { vendorsOf } from './vendors.js';
 import { groupByFeature, detectEngine } from './features.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from './dataflow.js';
@@ -727,6 +728,7 @@ export async function autoAnalyze(opts) {
   report.stats.pinpointModes = { field: 0, location: 0, function: 0 };
 
   if (memo || hasClasses) {
+    let rttiGoals;
     for (let i = 0; i < goalOrder.length; i++) {
       if (cancelled()) {
         report.notes.push('pin-cancelled');
@@ -786,7 +788,11 @@ export async function autoAnalyze(opts) {
         const fnPin = await runWithBudget(goalBudget, functionBudget,
           (purse) => {
             report.stats.pinpointModes.function++;
-            return pinpointFunction({ ...common, ranked, budget: purse, functionCount: symbols ? symbols.functionCount : 0, field: fieldHint });
+            if (rttiGoals === undefined) {
+              rttiGoals = prepareRttiGoals(common.cxxRtti, Array.from(rankedByGoal.values(), e => e.goal),
+                presetTextGoalMasks, presetGoalBit, matchText);
+            }
+            return pinpointFunction({ ...common, rttiGoals, ranked, budget: purse, functionCount: symbols ? symbols.functionCount : 0, field: fieldHint });
           },
           `pinpoint-function:${goal.id}`);
         if (fnPin) alternatives.push(fnPin);

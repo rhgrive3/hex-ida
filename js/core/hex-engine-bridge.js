@@ -300,6 +300,63 @@ export function wasmStableStringify(value) {
   }
 }
 
+// Keep the hash state outside scratch between batches. Enumerating the next
+// object can run JS getters, including nested calls into the engine.
+export function wasmFeedIdentityJson(tokens, count, state) {
+  const domain = 'identity_stream';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!ex?.hex_identity_feed_json || !isWasmBulkMemorySupported()) return noteFallback(domain, 'wasm_unavailable');
+  if (!(tokens instanceof Uint16Array) || !(state instanceof Uint32Array) || state.length !== 4 ||
+      !Number.isInteger(count) || count <= 0 || count > 32768 || count > tokens.length) {
+    return noteFallback(domain, 'invalid_batch');
+  }
+  try {
+    ex.hex_identity_reset();
+    const ptr = ex.hex_identity_alloc(16 + count * 2);
+    if (!ptr) return noteFallback(domain, 'oom');
+    new Uint32Array(ex.memory.buffer, ptr, 4).set(state);
+    new Uint16Array(ex.memory.buffer, ptr + 16, count).set(tokens.subarray(0, count));
+    const rc = ex.hex_identity_feed_json(ptr + 16, count, ptr);
+    if (rc !== HEX_OK) return noteFallback(domain, 'wasm_status_' + rc);
+    state.set(new Uint32Array(ex.memory.buffer, ptr, 4));
+    recordWasmCall(domain);
+    return true;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
+export function wasmDigestByteRange(bytes, start, end, maskStart, maskEnd) {
+  const domain = 'identity_bytes';
+  if (getEngineMode() === 'js') return null;
+  const ex = getHexEngineExportsSafe();
+  if (!ex?.hex_identity_digest_bytes || !isWasmBulkMemorySupported()) return noteFallback(domain, 'wasm_unavailable');
+  if (!(bytes instanceof Uint8Array) || ![start, end, maskStart, maskEnd].every(Number.isSafeInteger) ||
+      start < 0 || end < start || end > bytes.length || end - start > 1024 * 1024) {
+    return noteFallback(domain, 'invalid_range');
+  }
+  const length = end - start;
+  try {
+    ex.hex_identity_reset();
+    const ptr = ex.hex_identity_alloc(32 + length);
+    if (!ptr) return noteFallback(domain, 'oom');
+    new Uint8Array(ex.memory.buffer, ptr + 32, length).set(new Uint8Array(bytes.buffer, bytes.byteOffset + start, length));
+    const relative = n => Math.min(length, Math.max(0, n - start));
+    const rc = ex.hex_identity_digest_bytes(ptr + 32, length, 0, length, relative(maskStart), relative(maskEnd), ptr);
+    if (rc !== HEX_OK) return noteFallback(domain, 'wasm_status_' + rc);
+    const result = textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, 32));
+    recordWasmCall(domain);
+    return result;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
 export function wasmStableDigest(value) {
   if (getEngineMode() === 'js') return noteFallback('identity', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
@@ -10223,6 +10280,59 @@ export function wasmExtractElfSymbols(
 let activeProgramScanGeneration = 0;
 let nextProgramScanGeneration = 1;
 
+// Sparse function-boundary records. Always detach the output from scratch
+// before returning to the worker, which may call other engine APIs or yield.
+export const DISCOVERY_SCAN_WORDS = 65536;
+export function wasmArm64FunctionDiscovery(bytes, evidence = false) {
+  const domain = evidence ? 'function_evidence' : 'function_discovery';
+  const flags = (evidence ? 1 : 0) | (getEngineMode() === 'wasm' ? 2 : 0);
+  return scanFunctionBlock(domain, bytes, [flags], false);
+}
+
+export function wasmArm64FunctionMetadata(bytes, field, image, lo, hi, kind, format) {
+  const domain = 'function_metadata';
+  // REG-DISCOVERY-POINTERS: a JS address beyond uint64 must not wrap
+  // through an i64 argument. Fall back to BigInt for such domains.
+  if (![field, image, lo, hi].every(a => typeof a === 'bigint' && a === BigInt.asUintN(64, a)) ||
+      lo >= hi || !Number.isInteger(kind) || kind < 0 || kind > 3 ||
+      !Number.isInteger(format) || format < 0 || format > 0xffffffff) {
+    return noteFallback(domain, 'invalid_domain');
+  }
+  return scanFunctionBlock(domain, bytes, [field, image, lo, hi, kind, format], true);
+}
+
+function scanFunctionBlock(domain, bytes, params, metadata) {
+  const mode = getEngineMode();
+  if (mode === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  const scan = metadata ? ex?.hex_arm64_function_metadata : ex?.hex_arm64_function_discovery;
+  if (typeof scan !== 'function' || !isWasmBulkMemorySupported()) {
+    return noteFallback(domain, 'wasm_unavailable');
+  }
+  if (!(bytes instanceof Uint8Array) || bytes.length % 4 || bytes.length > DISCOVERY_SCAN_WORDS * 4) {
+    return noteFallback(domain, 'invalid_block');
+  }
+  const count = bytes.length / 4;
+  if (!count) return new Int32Array(0);
+  try {
+    resetEngineScratch(ex);
+    const input = allocEngineScratch(ex, bytes.length);
+    const stride = metadata ? 1 : 2;
+    const output = allocEngineScratch(ex, count * stride * 4);
+    if (!input || !output) return noteFallback(domain, 'oom');
+    new Uint8Array(ex.memory.buffer, input, bytes.length).set(bytes);
+    const n = scan(input, count, ...params, output, count);
+    if (!Number.isInteger(n) || n < (metadata ? 0 : 1) || n > count) return noteFallback(domain, 'invalid_result');
+    const events = new Int32Array(ex.memory.buffer, output, n * stride).slice();
+    recordWasmCall(domain);
+    return events;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
 // The ARM64 value-scan ABI uses a caller-owned register file (32 registers
 // and 32 spans) and 9 words/event for shapes or 4 words/access for fields.
 // Never retain a view into shared scratch storage across a yield.
@@ -10259,6 +10369,71 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
     return noteFallback(domain, 'wasm_exception', error, ex);
   } finally {
     // PR #10139: a failed value scan must still allow the Worker to retry in JS.
+    resetScratchSafe(ex, domain);
+  }
+}
+
+// REG-STAGE1-BATCH (scan-parallel-equivalence): transfer a bounded block,
+// never a scratch pointer. A second job may reset the arena at any await.
+export function wasmScanArm64Branches(words, base, offset, start, end, size) {
+  const domain = 'arm64_decode';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!isWasmBulkMemorySupported() || !ex?.hex_arm64_scan_branches) return noteFallback(domain, 'branches_unavailable');
+  if (!(words instanceof Uint32Array) || !words.length || words.length > 65536 ||
+      typeof base !== 'bigint' || base < 0n || base > 0xffffffffffffffffn ||
+      ![offset, start, end, size].every(x => Number.isSafeInteger(x) && x >= 0 && x <= 0xffffffff)) {
+    return noteFallback(domain, 'invalid_branch_block');
+  }
+  try {
+    resetEngineScratch(ex);
+    const input = allocEngineScratch(ex, words.byteLength);
+    const output = allocEngineScratch(ex, words.byteLength * 2);
+    if (!input || !output) return noteFallback(domain, 'oom');
+    new Uint32Array(ex.memory.buffer, input, words.length).set(words);
+    const n = ex.hex_arm64_scan_branches(input, words.length, base, offset, start, end, size, output, words.length);
+    if (!Number.isInteger(n) || n < 0 || n > words.length) return noteFallback(domain, 'invalid_branches');
+    const edges = new Uint32Array(ex.memory.buffer, output, 2 * n).slice();
+    recordWasmCall(domain);
+    return edges;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
+export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges) {
+  const domain = 'loop_kills';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!isWasmBulkMemorySupported() || !ex?.hex_arm64_scan_loop_kills) return noteFallback(domain, 'wasm_unavailable');
+  const arrays = [words, marks, state, headers];
+  if (!arrays.every(x => x instanceof Uint32Array) || !words.length || words.length > 8192 ||
+      typeof base !== 'bigint' || base < 0n || base > 0xffffffffffffffffn ||
+      !Number.isSafeInteger(offset) || offset < 0 || offset > 0xffffffff ||
+      marks.length !== words.length || state.length !== 100 || headers.length % 68 || headers.length > 16384 * 68 ||
+      !Number.isSafeInteger(edges) || edges < 0 || edges > words.length) {
+    return noteFallback(domain, 'invalid_block');
+  }
+  try {
+    resetEngineScratch(ex);
+    const ptrs = arrays.map(x => allocEngineScratch(ex, Math.max(8, x.byteLength)));
+    const output = allocEngineScratch(ex, Math.max(8, edges * 4));
+    if (ptrs.includes(0) || !output) return noteFallback(domain, 'oom');
+    const views = arrays.map((x, i) => new Uint32Array(ex.memory.buffer, ptrs[i], x.length));
+    views.forEach((v, i) => v.set(arrays[i]));
+    const n = ex.hex_arm64_scan_loop_kills(ptrs[0], words.length, base, offset, ptrs[1], ptrs[2], ptrs[3],
+      headers.length / 68, output, edges);
+    if (n !== edges) return noteFallback(domain, 'invalid_result');
+    const masks = new Uint32Array(ex.memory.buffer, output, n).slice();
+    state.set(views[2]);
+    headers.set(views[3]);
+    recordWasmCall(domain);
+    return masks;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
     resetScratchSafe(ex, domain);
   }
 }

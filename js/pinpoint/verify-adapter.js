@@ -18,7 +18,7 @@
  */
 
 import {
-  OBJC_HELPER_ID,
+  OBJC_HELPER_ID, OBJC_RUNTIME_HELPERS,
   lookupObjcHelper,
 } from '../analysis/objc-runtime-helpers.js';
 import {
@@ -28,6 +28,8 @@ import {
   HEX_FIELD_VERIFY_MODE,
   verifyFieldAccessBatch,
 } from '../analysis/wasm-suite.js';
+
+import { resolveHelperNames } from '../analysis/auto-evidence-wasm.js';
 
 export {
   HEX_FIELD_ARCH,
@@ -62,6 +64,8 @@ const OBJC_ID_TO_WASM_HELPER_ID = Object.freeze(Object.fromEntries([
   [OBJC_HELPER_ID.ARC_IDENTITY, HEX_FIELD_HELPER_ID.ARC_IDENTITY],
   [OBJC_HELPER_ID.ARC_RELEASE, HEX_FIELD_HELPER_ID.ARC_RELEASE],
 ]));
+
+const helperDictionary = Object.keys(OBJC_RUNTIME_HELPERS).map(name => [name, resolveWasmHelperId(name)]);
 
 function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value;
@@ -127,8 +131,9 @@ export function buildHelperTable(symbols, extraHelpers = null) {
     // Production SymbolIndex layout: parallel addrs (BigUint64Array) & names (string[])
     if (symbols.addrs && Array.isArray(symbols.names)) {
       const len = Math.min(symbols.addrs.length, symbols.names.length);
+      const ids = resolveHelperNames(symbols.names, len, helperDictionary, resolveWasmHelperId);
       for (let i = 0; i < len; i++) {
-        const helperId = resolveWasmHelperId(symbols.names[i]);
+        const helperId = ids ? ids[i] : resolveWasmHelperId(symbols.names[i]);
         if (helperId !== HEX_FIELD_HELPER_ID.NONE) {
           addEntry(symbols.addrs[i], helperId);
         }

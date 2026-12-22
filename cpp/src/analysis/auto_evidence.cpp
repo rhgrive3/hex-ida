@@ -1,0 +1,142 @@
+#include "hex_abi.hpp"
+#include "core/identity_engine.hpp"
+
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
+namespace {
+bool valid(const void* block, uint32_t size) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(block);
+  if (!block || (addr & 7u) || size > 4u * 1024u * 1024u) return false;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* arena = hex::runtime::shared_scratch_arena();
+  const auto start = reinterpret_cast<uintptr_t>(arena->base());
+  return addr >= start && size <= arena->used() && addr - start <= arena->used() - size;
+#else
+  return true;
+#endif
+}
+
+struct Name {
+  const uint8_t* s;
+  uint32_t len;
+  bool equal(Name other) const {
+    if (len != other.len) return false;
+    for (uint32_t i = 0; i < len; ++i) if (s[i] != other.s[i]) return false;
+    return true;
+  }
+  template<size_t N> bool strip(const char (&text)[N], bool suffix = false) {
+    if (len < N - 1) return false;
+    const auto* at = s + (suffix ? len - (N - 1) : 0);
+    for (size_t j = 0; j < N - 1; ++j) if (at[j] != text[j]) return false;
+    len -= N - 1;
+    if (!suffix) s += N - 1;
+    return true;
+  }
+  // REG-HELPER-DECORATION: '__objc_retain' is not '_objc_retain'.
+  // Each layer of verify-adapter and objc-runtime-helpers strips once.
+  void normalize() {
+    strip("imp.");
+    strip("$stub", true);
+    if (!strip("$stub", true)) strip("@plt", true);
+    if (!strip("imp___stubs__") && !strip("imp___auth_stubs__") &&
+        !strip("imp___objc_stubs__") && !strip("imp___got__") &&
+        !strip("imp___auth_got__") && !strip("imp___la_symbol_ptr__") &&
+        !strip("imp___nl_symbol_ptr__") && !strip("__imp_") && !strip("j_")) strip("stub.");
+    strip("_");
+  }
+};
+} // namespace
+
+// The canonical helper dictionary and IDs come from objc-runtime-helpers.js.
+// Each row holds a byte length, an ID and then its ASCII name padded to 4 bytes.
+extern "C" HEX_WASM_EXPORT("hex_auto_helper_ids")
+HexStatus hex_auto_helper_ids(uint32_t* rows, uint32_t bytes, uint32_t helpers, uint32_t count) {
+  if (!valid(rows, bytes) || !helpers || helpers > 64 || !count || count > 8192 ||
+      bytes % 4) return HEX_ERR_INVALID_ARG;
+  const uint32_t words = bytes / 4;
+  Name names[64];
+  uint32_t ids[64];
+  uint32_t pos = 0;
+  for (uint32_t i = 0; i < helpers + count; i++) {
+    if (words - pos < 2) return HEX_ERR_INVALID_ARG;
+    const uint32_t len = rows[pos];
+    if (len > 128 || len > (words - pos - 2) * 4) return HEX_ERR_INVALID_ARG;
+    Name name{reinterpret_cast<uint8_t*>(rows + pos + 2), len};
+    uint32_t& id = rows[pos + 1];
+    if (i < helpers) {
+      names[i] = name;
+      ids[i] = id;
+    } else {
+      id = 0;
+      name.normalize();
+      for (uint32_t j = 0; j < helpers; ++j) {
+        if (name.equal(names[j])) { id = ids[j]; break; }
+      }
+    }
+    pos += 2 + (len + 3) / 4;
+  }
+  return pos == words ? HEX_OK : HEX_ERR_INVALID_ARG;
+}
+
+// Output matrix [class,goal] followed by rows containing the lambda flag,
+// then two segment lists (outer and full). Segment headers give total tokens
+// and distinct hits. Each hit has primary and secondary goal bitsets.
+extern "C" HEX_WASM_EXPORT("hex_auto_rtti_scores")
+HexStatus hex_auto_rtti_scores(uint8_t* block, uint32_t bytes, uint32_t count, uint32_t goals) {
+  if (!valid(block, bytes) || !count || count > 4096 || !goals || goals > 32 ||
+      bytes % 4 || count * goals * 8 > bytes) return HEX_ERR_INVALID_ARG;
+  auto* scores = reinterpret_cast<double*>(block);
+  const auto* data = reinterpret_cast<const uint32_t*>(block);
+  uint32_t at = count * goals * 2;
+  const uint32_t words = bytes / 4;
+  for (uint32_t row = 0; row < count; ++row) {
+    if (at == words || data[at] > 1) return HEX_ERR_INVALID_ARG;
+    const bool lambda = data[at++] != 0;
+    double best[2][32] = {};
+    for (uint32_t list = 0; list < 2; list++) {
+      if (at == words) return HEX_ERR_INVALID_ARG;
+      const uint32_t segments = data[at++];
+      for (uint32_t j = 0; j < segments; ++j) {
+        if (words - at < 2) return HEX_ERR_INVALID_ARG;
+        const uint32_t total = data[at++], hits = data[at++];
+        if (!total || hits > total || hits > (words - at) / 2) return HEX_ERR_INVALID_ARG;
+        uint32_t primary[32] = {}, secondary[32] = {};
+        for (uint32_t k = 0; k < hits; ++k) {
+          uint32_t p = data[at++], s = data[at++];
+          while (p) { ++primary[__builtin_ctz(p)]; p &= p - 1; }
+          while (s) { ++secondary[__builtin_ctz(s)]; s &= s - 1; }
+        }
+        for (uint32_t g = 0; g < goals; ++g) {
+          const double score = primary[g] ? double(primary[g]) / total : double(secondary[g]) / total * 0.55;
+          if (best[list][g] < score) best[list][g] = score;
+        }
+      }
+    }
+    for (uint32_t g = 0; g < goals; ++g) {
+      const double score = best[0][g] > 0 ? best[0][g] : best[1][g] * 0.35;
+      scores[row * goals + g] = lambda ? score * 0.35 : score;
+    }
+  }
+  return at == words ? HEX_OK : HEX_ERR_INVALID_ARG;
+}
+
+// Fingerprint component values use FNV over UTF-8 bytes, unlike semantic
+// identity which consumes UTF-16 code units. Output contains low/high pairs.
+extern "C" HEX_WASM_EXPORT("hex_auto_fingerprint_texts")
+HexStatus hex_auto_fingerprint_texts(uint32_t* block, uint32_t bytes, uint32_t count) {
+  if (!valid(block, bytes) || !count || count > 8192 || bytes < count * 8)
+    return HEX_ERR_INVALID_ARG;
+  uint32_t offset = count * 8;
+  const auto* data = reinterpret_cast<const uint8_t*>(block);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t length = block[i * 2];
+    if (length > bytes - offset) return HEX_ERR_INVALID_ARG;
+    const uint64_t digest = hex_identity_fnv64_bytes(data + offset, length, HEX_FNV64_OFFSET_BASIS);
+    block[i * 2] = static_cast<uint32_t>(digest);
+    block[i * 2 + 1] = static_cast<uint32_t>(digest >> 32);
+    offset += length;
+  }
+  return offset == bytes ? HEX_OK : HEX_ERR_INVALID_ARG;
+}

@@ -117,6 +117,40 @@ struct DualFnvState {
     }
   }
 
+  // REG-IDENTITY-STREAM (test_identity_native.cpp). JS strings are UTF-16:
+  // U+D800 alone becomes "\\ud800", whereas a valid pair is hashed verbatim.
+  // UTF-8 conversion before quoting would replace the lone surrogate with U+FFFD.
+  void feed_quoted(const uint16_t* units, uint32_t length) {
+    feed_u16('"');
+    for (uint32_t i = 0; i < length; ++i) {
+      const uint16_t c = units[i];
+      if (c >= 0x20 && c != '"' && c != '\\' && (c < 0xd800 || c > 0xdfff)) {
+        feed_u16(c);
+        continue;
+      }
+      if (c >= 0xd800 && c < 0xdc00 && i + 1 < length &&
+          units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff) {
+        feed_u16(c);
+        feed_u16(units[++i]);
+        continue;
+      }
+      feed_u16('\\');
+      switch (c) {
+        case '"': case '\\': feed_u16(c); break;
+        case '\b': feed_u16('b'); break;
+        case '\t': feed_u16('t'); break;
+        case '\n': feed_u16('n'); break;
+        case '\f': feed_u16('f'); break;
+        case '\r': feed_u16('r'); break;
+        default:
+          feed_u16('u');
+          for (int shift = 12; shift >= 0; shift -= 4)
+            feed_u16(static_cast<uint16_t>(kHexDigits[(c >> shift) & 15]));
+      }
+    }
+    feed_u16('"');
+  }
+
   void write_hex32(char* out) const {
     fnv64_to_hex(a, out);
     fnv64_to_hex(b, out + 16);
@@ -1420,6 +1454,45 @@ HexStatus hex_identity_digest_utf8(const uint8_t* utf8, uint32_t len, char* out_
     state.feed_utf8(utf8, static_cast<size_t>(len));
   }
   state.write_hex32(out_hex32);
+  return HEX_OK;
+}
+
+HexStatus hex_identity_feed_json(const uint16_t* tokens, uint32_t count, uint32_t* state) {
+  if (!state || !tokens || count == 0 || count > 32768) return HEX_ERR_INVALID_ARG;
+#if defined(HEX_UNIFIED_WASM)
+  // The bridge borrows a single block: four state words followed by UTF-16
+  // tokens. Reject stale offsets before dereferencing either pointer.
+  const auto& arena = hex::identity::active_arena();
+  const uintptr_t start = reinterpret_cast<uintptr_t>(arena.base());
+  const uintptr_t ptr = reinterpret_cast<uintptr_t>(state);
+  const uint32_t bytes = 16u + 2u * count;
+  if ((ptr & 3u) || ptr < start || bytes > arena.used() || ptr - start > arena.used() - bytes ||
+      reinterpret_cast<uintptr_t>(tokens) != ptr + 16u) return HEX_ERR_INVALID_ARG;
+#endif
+  hex::identity::DualFnvState hash;
+  hash.a = state[0] | (static_cast<uint64_t>(state[1]) << 32);
+  hash.b = state[2] | (static_cast<uint64_t>(state[3]) << 32);
+  for (uint32_t i = 0; i < count;) {
+    const uint16_t tag = tokens[i++];
+    if (tag < 128) {
+      hash.feed_u16(tag);
+    } else if (tag < 384) {
+      hash.feed_decimal_byte(static_cast<uint8_t>(tag - 128));
+    } else if (tag == 384 || tag == 385) {
+      if (i == count) return HEX_ERR_INVALID_ARG;
+      const uint32_t length = tokens[i++];
+      if (length > count - i) return HEX_ERR_INVALID_ARG;
+      if (tag == 384) hash.feed_quoted(tokens + i, length);
+      else for (uint32_t j = 0; j < length; ++j) hash.feed_u16(tokens[i + j]);
+      i += length;
+    } else {
+      return HEX_ERR_INVALID_ARG;
+    }
+  }
+  state[0] = static_cast<uint32_t>(hash.a);
+  state[1] = static_cast<uint32_t>(hash.a >> 32);
+  state[2] = static_cast<uint32_t>(hash.b);
+  state[3] = static_cast<uint32_t>(hash.b >> 32);
   return HEX_OK;
 }
 

@@ -1,6 +1,7 @@
 'use strict';
 
 importScripts('./worker-legacy.js');
+importScripts('./scan-core.js');
 importScripts('./worker-fixes.js');
 importScripts('./worker-xref-memory-fix.js');
 /* #1900 and #2117 share one prepass for conditional and direct back-edges. */
