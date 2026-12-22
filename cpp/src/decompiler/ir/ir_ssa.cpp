@@ -477,7 +477,9 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
 
   if (ld_idx == UINT32_MAX) return false;
   const DecInsn& ld = dec[ld_idx];
-  if (ld.rm >= 31u) return false;
+  // REG-IR-RODATA (test_arm64_general_emit_native): ldr x8,[x8,w1,sxtw]
+  // advances one byte. Reading consecutive u64 entries would invent cases.
+  if (ld.rm >= 31u || ld.subop > 3u || (1u << ld.subop) != ld.aux) return false;
 
   uint64_t table_addr = 0ULL;
   if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, ld_idx, ld.rn, 0u, &table_addr)) {
@@ -553,6 +555,7 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
     }
   }
   if (!found_bounds || case_count == 0u) return false;
+  if (table_addr > UINT64_MAX - (static_cast<uint64_t>(case_count) * ld.aux - 1u)) return false;
   // A recovered selector must still contain the checked index at BR.
   for (uint32_t q = ld_idx; q < br_idx; ++q) {
     if (insn_writes_gp_reg(dec[q], sel_reg)) return false;

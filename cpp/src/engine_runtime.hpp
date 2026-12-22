@@ -67,6 +67,15 @@ void* hex_engine_scratch_alloc(uint32_t bytes);
 HEX_WASM_EXPORT("hex_engine_scratch_reset")
 void hex_engine_scratch_reset(void);
 
+// Supply up to 256 KiB from live shared scratch for external jump tables.
+// The default session borrows this span until clear, scratch reset or rebind.
+// Invalid input revokes any earlier slice.
+HEX_WASM_EXPORT("hex_engine_decompile_set_rodata_slice")
+void hex_engine_decompile_set_rodata_slice(uint32_t va_lo, uint32_t va_hi, const uint8_t* ptr, uint32_t len);
+
+HEX_WASM_EXPORT("hex_engine_decompile_clear_rodata_slice")
+void hex_engine_decompile_clear_rodata_slice(void);
+
 // Sets the active ARM64 ABI profile on the process-global default decompile session:
 //   0 = AAPCS64 (default), 1 = DARWIN_ARM64, 2 = DARWIN_SWIFT_ARM64.
 // Contract:

@@ -6,11 +6,6 @@
 
 #include "engine_runtime.hpp"
 
-extern "C" {
-void hex_engine_decompile_set_rodata_slice(uint32_t, uint32_t, const uint8_t*, uint32_t);
-void hex_engine_decompile_clear_rodata_slice(void);
-}
-
 namespace {
 
 std::string decompile_ir(const uint32_t* words, uint32_t count, uint64_t base,
@@ -97,6 +92,53 @@ int main() {
     const uint8_t rodata[] = "hello";
     hex_engine_decompile_set_rodata_slice(0x1000u, 0u, rodata, 5u);
     hex_engine_decompile_clear_rodata_slice();
+  }
+  // REG-IR-RODATA: an out-of-line absolute address table at a high VA.
+  // The bounds check jumps over the default return to an indexed BR.
+  {
+    constexpr uint64_t base = 0x100001000ULL;
+    uint32_t code[] = {
+      0x7100043fu, 0x54000069u, 0x12800000u, 0xd65f03c0u, // cmp w1,#1; b.ls; return -1
+      0xb0000008u, 0x91002108u, 0xf861d908u, 0xd61f0100u, // adrp; add; ldr x8,[x8,w1,sxtw #3]; br x8
+      0x528009a0u, 0xd65f03c0u, 0x52800c60u, 0xd65f03c0u, // return 77; return 99
+    };
+    const auto emit = [&]() {
+      assert(hex_engine_decompile_arm64(code, 12u, base, "dispatch", 8u, 0u) == HEX_OK);
+      return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+    };
+    const auto stage = [](uint32_t len, uint64_t target) {
+      auto* table = static_cast<uint8_t*>(hex_engine_scratch_alloc(16u));
+      assert(table);
+      for (uint32_t i = 0; i < 8u; ++i) {
+        table[i] = static_cast<uint8_t>(target >> (8u * i));
+        table[i + 8u] = static_cast<uint8_t>((base + 32u) >> (8u * i));
+      }
+      hex_engine_decompile_set_rodata_slice(0x2008u, 1u, table, len);
+    };
+    const auto no_switch = [&]() { assert(emit().find("switch") == std::string::npos); };
+    no_switch();
+    stage(16u, base + 40u);
+    const auto text = emit();
+    assert(text.find("switch") != std::string::npos);
+    const auto zero = text.find("case 0");
+    const auto one = text.find("case 1");
+    assert(zero < text.find("return 99;") && text.find("return 99;") < one);
+    assert(one < text.find("return 77;") && text.find("return 77;") != std::string::npos);
+    code[6] &= ~(1u << 12u);  // unscaled byte index cannot address a packed u64 table
+    no_switch();
+    code[6] |= 1u << 12u;
+    hex_engine_decompile_clear_rodata_slice();
+    no_switch();
+    stage(15u, base + 40u);
+    no_switch();
+    stage(16u, base + 40u);
+    hex_engine_decompile_set_rodata_slice(0x2008u, 1u, nullptr, 16u);
+    no_switch();
+    stage(16u, base + 41u);
+    no_switch();
+    stage(16u, base + 40u);
+    hex_engine_scratch_reset();
+    no_switch();
   }
   std::printf("test_arm64_general_emit_native (unified IR): ALL PASS\n");
   return 0;
