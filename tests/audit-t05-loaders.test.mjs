@@ -244,6 +244,38 @@ test('T05-2d: Mach-O unknown symbolsFormat=2 remains unsupported', () => {
   assert.equal(image.metadata.chainedFixups.partialReason, 'unknown-symbol-pool-format');
 });
 
+test('T05-2e: Mach-O symbolsFormat=1 rejects 6-byte truncated zlib prefix as partial', () => {
+  const compressed = deflateSync(Buffer.from('_target\0'));
+  const truncated6 = new Uint8Array(compressed.subarray(0, 6));
+  const { r, dc, image } = buildChainedFixupsFixture({
+    symbolsFormat: 1,
+    symbolPoolBytes: truncated6,
+  });
+  const parsed = parseChainedImports(r, dc, image);
+  assert.equal(parsed, null);
+  assert.equal(image.metadata.chainedFixups.complete, false);
+  assert.equal(image.metadata.chainedFixups.symbolsComplete, false);
+  assert.equal(image.metadata.chainedFixups.importsComplete, false);
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, false);
+  assert.equal(image.metadata.chainedFixups.partialReason, 'compressed-symbol-pool');
+});
+
+test('T05-2f: Mach-O symbolsFormat=1 guards compressedEnd > r.length safely as partial', () => {
+  const compressed = deflateSync(Buffer.from('_target\0'));
+  const { r, dc, image } = buildChainedFixupsFixture({
+    symbolsFormat: 1,
+    symbolPoolBytes: new Uint8Array(compressed),
+  });
+  const corruptDc = { ...dc, size: dc.size + 1024 };
+  const parsed = parseChainedImports(r, corruptDc, image);
+  assert.equal(parsed, null);
+  assert.equal(image.metadata.chainedFixups.complete, false);
+  assert.equal(image.metadata.chainedFixups.symbolsComplete, false);
+  assert.equal(image.metadata.chainedFixups.importsComplete, false);
+  assert.equal(image.metadata.chainedFixups.bindingSitesComplete, false);
+  assert.equal(image.metadata.chainedFixups.partialReason, 'invalid-or-truncated-payload');
+});
+
 test('T05-3a: wasm-input-builder propagates and records dataSectionsTruncated on large slice (rttiOnly=false)', async () => {
   resetAllTelemetry();
   const sectionSize = MAX_SECTION_BYTES + 4096;

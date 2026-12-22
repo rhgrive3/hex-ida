@@ -242,11 +242,20 @@ export function parseMachO(input, opts = {}) {
   const thin = selectedThinBytes(input, image);
   if (thin) {
     const cacheBudgetExhausted = opts.cacheBudgetExhausted === true;
+    const thinLength = (typeof thin.length === 'bigint' || (typeof thin.length === 'number' && Number.isFinite(thin.length)))
+      ? BigInt(thin.length)
+      : null;
+    const isWithinFileBounds = (error) => {
+      if (thinLength === null || error?.offset == null || error?.length == null) return true;
+      const off = BigInt(error.offset);
+      const len = BigInt(error.length);
+      return off >= 0n && len >= 0n && (off + len) <= thinLength;
+    };
     const runOptionalCacheBounded = (reason, message, fn) => {
       try {
         fn();
       } catch (error) {
-        if (cacheBudgetExhausted && error?.code === 'BINARY_SOURCE_RANGE_MISSING') {
+        if (cacheBudgetExhausted && error?.code === 'BINARY_SOURCE_RANGE_MISSING' && isWithinFileBounds(error)) {
           markMachOMetadataPartial(image, reason);
           ensureMachOMetadataBudget(image).warn(message);
           return;

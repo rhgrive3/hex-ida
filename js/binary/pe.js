@@ -471,11 +471,20 @@ export function parsePE(input, options = {}) {
   const metadataBudget = createPEMetadataBudget(image, { signal: options.signal, limits: options.metadataLimits });
   if (directoryShortfall > 0) metadataBudget.partial('optional-header:data-directories-truncated');
   const cacheBudgetExhausted = options.cacheBudgetExhausted === true;
+  const readerLength = (typeof r.length === 'bigint' || (typeof r.length === 'number' && Number.isFinite(r.length)))
+    ? BigInt(r.length)
+    : null;
+  const isWithinFileBounds = (error) => {
+    if (readerLength === null || error?.offset == null || error?.length == null) return true;
+    const off = BigInt(error.offset);
+    const len = BigInt(error.length);
+    return off >= 0n && len >= 0n && (off + len) <= readerLength;
+  };
   const runOptionalCacheBounded = (reason, message, fn) => {
     try {
       return fn();
     } catch (error) {
-      if (cacheBudgetExhausted && error?.code === 'BINARY_SOURCE_RANGE_MISSING') {
+      if (cacheBudgetExhausted && error?.code === 'BINARY_SOURCE_RANGE_MISSING' && isWithinFileBounds(error)) {
         metadataBudget.partial(reason, message);
         return false;
       }

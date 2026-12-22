@@ -24,19 +24,26 @@ function decompressChainedSymbolPool(compressed, maxBytes) {
   if (!isValidZlibHeader(compressed)) {
     return { bytes: null, reason: 'invalid-header' };
   }
+  if (compressed.length < 8) {
+    return { bytes: null, reason: 'malformed-stream' };
+  }
   const chunks = [];
   let total = 0;
   let exceeded = false;
+  let finished = false;
   try {
-    const inflater = new Unzlib((chunk) => {
-      if (exceeded || !chunk || chunk.length === 0) return;
-      total += chunk.length;
-      if (total > maxBytes) {
-        exceeded = true;
-        chunks.length = 0;
-        return;
+    const inflater = new Unzlib((chunk, final) => {
+      if (exceeded) return;
+      if (chunk && chunk.length > 0) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          exceeded = true;
+          chunks.length = 0;
+          return;
+        }
+        chunks.push(chunk);
       }
-      chunks.push(chunk);
+      if (final) finished = true;
     });
     for (let offset = 0; offset < compressed.length && !exceeded; offset += COMPRESSED_SYMBOL_CHUNK_BYTES) {
       const end = Math.min(offset + COMPRESSED_SYMBOL_CHUNK_BYTES, compressed.length);
@@ -47,6 +54,9 @@ function decompressChainedSymbolPool(compressed, maxBytes) {
   }
   if (exceeded) {
     return { bytes: null, reason: 'limit-exceeded' };
+  }
+  if (!finished || total === 0) {
+    return { bytes: null, reason: 'malformed-stream' };
   }
   const out = new Uint8Array(total);
   let pos = 0;
@@ -704,6 +714,15 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
   if (symbolsFormat === 1) {
     const compressedEnd = base + dc.size;
     const compressedLen = compressedEnd - stringsBase;
+    const readerLength = (typeof r.length === 'bigint' || (typeof r.length === 'number' && Number.isFinite(r.length)))
+      ? BigInt(r.length)
+      : null;
+    if (!Number.isSafeInteger(compressedLen) || compressedLen <= 0 || (readerLength !== null && BigInt(compressedEnd) > readerLength)) {
+      status.complete = false; status.symbolsComplete = false; status.importsComplete = false; status.bindingSitesComplete = false;
+      status.partialReason = 'compressed-symbol-pool';
+      budget.warn('chained-fixups compressed symbol pool range is invalid or truncated; results are partial');
+      return null;
+    }
     if (!budget.take({ inputBytes: compressedLen }, 'chained-import-compressed-pool')) {
       status.complete = false; status.symbolsComplete = false; status.importsComplete = false; status.bindingSitesComplete = false;
       status.partialReason = 'compressed-symbol-pool';
