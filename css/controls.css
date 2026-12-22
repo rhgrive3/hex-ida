@@ -377,6 +377,8 @@
   .product-ui-ready .titlebar :is(.brand-lockup, .tb-sub),
   .product-ui-ready .ui-nav-item > .ui-nav-icon { display: none; }
   .product-ui-ready .ui-nav-item { padding-inline: 10px; }
+  /* The field is short here: its words come before the shortcut. */
+  .product-ui-ready .ui-global-command:placeholder-shown:not(:focus) ~ .ui-command-key { display: none; }
 }
 
 /* ── phone and tablet: the analysis line sits on the navigation ────────── */

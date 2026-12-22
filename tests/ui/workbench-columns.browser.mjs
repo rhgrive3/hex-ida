@@ -369,6 +369,7 @@ async function frame() {
       const [file, chrome] = await Promise.all([page.locator('.titlebar').boundingBox(), page.locator('.ui-product-chrome').boundingBox()]);
       assert.ok(chrome.y < file.y + file.height - 1 && chrome.x >= file.x + file.width - 1, JSON.stringify({ file, chrome }));
       assert.ok((await page.locator('.ui-global-command').boundingBox()).width >= 120, 'the search field keeps room for a query');
+      assert.equal(await page.locator('.ui-command-key').isVisible(), false, 'the shortcut does not take the room of the words');
     });
     if (name === 'small desktop') await check(`${name}: REG-NAV-ICON-LANGUAGE: the navigation keeps its icons in the other language`, async () => {
       await go(page, '/settings');
