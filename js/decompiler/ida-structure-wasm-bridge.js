@@ -55,8 +55,8 @@ export function findTopComparisonWasm(expr, opts = null) {
       ? opOff
       : textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, opOff)).length;
     return { k, op };
-  } catch {
-    recordFallback('ida_structure:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_structure:wasm_exception', err);
     return undefined;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -111,8 +111,8 @@ export function negateConditionWasm(cond, isFloat, customNegate = null, opts = n
       return outStr;
     }
     var customInput = outStr;
-  } catch {
-    recordFallback('ida_structure:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_structure:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -249,8 +249,8 @@ export function analyseCfgWasm(blocks, entry, hasSideEffectCondFn, opts = null) 
       entry: outEntry,
       graph: { rpo, index, preds, idom, children, dominates, reducible, backEdge },
     };
-  } catch {
-    recordFallback('ida_structure:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_structure:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -570,8 +570,8 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
       out[i] = clone;
     }
     return out;
-  } catch {
-    recordFallback('ida_structure_full:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_structure_full:wasm_exception', err);
     return undefined;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}

@@ -26,8 +26,8 @@ const SIZEOF_THUNK_OUT = 16;
 const SIZEOF_STUB_RANGE = 16;
 const SIZEOF_VTABLE_REC = 8;
 
-function noteFallback(reason) {
-  recordFallback(`${DOMAIN}:${reason}`);
+function noteFallback(reason, err = undefined) {
+  recordFallback(`${DOMAIN}:${reason}`, err);
   return null;
 }
 
@@ -176,8 +176,8 @@ export async function swiftUnwrapArm64ThunkBatch(codeBuf, reqs, stubRanges = [],
         allOut.push({ valid, reason, targetVa: valid ? targetVa : null });
       }
       recordWasmCall(DOMAIN);
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err);
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-swift:catch_L176'); }
     }
@@ -237,8 +237,8 @@ export async function swiftResolveVtableLabelsBatch(methods) {
       }
       initOffset += batchInits;
       recordWasmCall(DOMAIN);
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err);
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-swift:catch_L237'); }
     }
@@ -356,8 +356,8 @@ export async function swiftInspectMetadataAccessorBatch(codeBuf, reqs) {
         });
       }
       recordWasmCall(DOMAIN);
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err);
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-swift:catch_L348'); }
     }

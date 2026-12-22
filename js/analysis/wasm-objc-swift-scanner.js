@@ -319,8 +319,8 @@ export function scanObjcPtrList(bytes, opts = {}) {
       ));
       recordWasmCall('objc_ptr_scanner');
       return { entries, engine: 'wasm', truncated };
-    } catch {
-      recordFallback('objc_ptr_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('objc_ptr_scanner:wasm_exception', err);
     }
   }
 
@@ -471,8 +471,8 @@ export function scanSwift5Rel32List(bytes, opts = {}) {
       ));
       recordWasmCall('swift5_rel32_scanner');
       return { entries, engine: 'wasm', truncated };
-    } catch {
-      recordFallback('swift5_rel32_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('swift5_rel32_scanner:wasm_exception', err);
     }
   }
 
@@ -693,8 +693,8 @@ export function scanSwift5FieldMd(bytes, opts = {}) {
       );
       recordWasmCall('swift5_fieldmd_scanner');
       return { descriptors, consumedBytes, engine: 'wasm', truncated };
-    } catch {
-      recordFallback('swift5_fieldmd_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('swift5_fieldmd_scanner:wasm_exception', err);
     }
   }
 

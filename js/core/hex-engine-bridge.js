@@ -15,6 +15,8 @@ import {
   getWasmCallCount,
   getFallbackCount,
   resetAllTelemetry,
+  isWasmTrapError,
+  registerWasmTrapObserver,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS, RESERVED_C_POSIX_GLOBAL_NAMES } from './standard-c-headers.js';
 
@@ -53,15 +55,9 @@ const textDecoder = new TextDecoder();
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
-function isWasmRuntimeError(err) {
-  return typeof WebAssembly === 'object' && WebAssembly !== null
-    && typeof WebAssembly.RuntimeError === 'function'
-    && err instanceof WebAssembly.RuntimeError;
-}
-
 function noteFallback(domain, reason, err = undefined) {
   if (reason === 'wasm_exception') {
-    const isTrap = err === undefined ? true : isWasmRuntimeError(err);
+    const isTrap = err === undefined ? true : isWasmTrapError(err);
     if (isTrap) {
       activeProgramScanGeneration = 0;
       if (wasmModuleApi && typeof wasmModuleApi.invalidateHexEngineInstanceOnTrap === 'function') {
@@ -101,8 +97,21 @@ export function isWasmBulkMemorySupported() {
 
 let degradedNotified = false;
 
-function notifyHexEngineDegraded(errorOrStatus = null, opts = null) {
-  recordFallback('hex_engine_init:compile_failed');
+// REG-WASM-TRAP-RESIDENT-STATE: about 30 modules use the loader directly, and a
+// trap in any of them drops the shared instance. A program-scan session opened
+// here went on scanning with the dropped instance and returned rows from
+// corrupt memory. Expected: its next chunk throws `session_disposed`, so the
+// caller falls back. When the loader has given up on recovery, say so in the UI.
+// The loader registered its observer first, so its status is already current.
+// Test: tests/wasm-trap-recovery.test.mjs.
+registerWasmTrapObserver(() => {
+  activeProgramScanGeneration = 0;
+  const status = getHexEngineStatus();
+  if (status?.failed) notifyHexEngineDegraded(status, null, 'trap_recovery_exhausted');
+});
+
+function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'compile_failed') {
+  recordFallback(`hex_engine_init:${reason}`);
   const status = getHexEngineStatus();
   const detail = {
     failed: true,

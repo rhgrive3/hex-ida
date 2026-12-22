@@ -134,7 +134,7 @@ export function websRunRdWasm({
     if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
       invalidateHexEngineInstanceOnTrap();
     }
-    recordFallback('ida_webs:wasm_exception');
+    recordFallback('ida_webs:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -250,8 +250,8 @@ export function websRunLivenessAdjWasm({
       adj.set(new Uint32Array(outBuf, adjPtr, K * Ww));
     }
     return rc; // 0 converged, 1 not converged -> break
-  } catch {
-    recordFallback('ida_webs:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_webs:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -292,8 +292,8 @@ export function frameSlotRefMatchesWasm(code, base, off, opts = null) {
     const hit = ex.hex_frame_slot_ref_matches(ptr, bytes.length >>> 0, base === 'x29' ? 1 : 0, offBig) >>> 0;
     recordWasmCall('ida_frame');
     return hit !== 0;
-  } catch {
-    recordFallback('ida_frame:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_frame:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -316,8 +316,8 @@ export function frameClassifyLineWasm(code, opts = null) {
     const mask = ex.hex_frame_classify_line(ptr, bytes.length >>> 0) >>> 0;
     recordWasmCall('ida_frame');
     return mask;
-  } catch {
-    recordFallback('ida_frame:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_frame:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -392,8 +392,8 @@ export function ptrScanSpansWasm(code, elemTypeFn, opts = null) {
       spans[i] = { ...rs, elem: elemTypeFn(rs.rawType) };
     }
     return spans;
-  } catch {
-    recordFallback('ida_pointers:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_pointers:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -424,8 +424,8 @@ export function namesScanHexFlagsWasm(code, opts = null) {
     const flags = ex.hex_names_scan_hex_flags(ptr, bytes.length >>> 0) >>> 0;
     recordWasmCall('ida_names');
     return flags;
-  } catch {
-    recordFallback('ida_names:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_names:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -456,8 +456,8 @@ export function namesIsSafePtrHexWasm(code, start, end, opts = null) {
     const ok = ex.hex_names_is_safe_ptr_hex(ptr, bytes.length >>> 0, start >>> 0, end >>> 0) >>> 0;
     recordWasmCall('ida_names');
     return ok !== 0;
-  } catch {
-    recordFallback('ida_names:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_names:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}

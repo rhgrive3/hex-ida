@@ -994,8 +994,8 @@ export function demangleSymbol(name, opts = null) {
       }
     }
     return demangleSymbolJsFallback(name);
-  } catch {
-    recordFallback(`${DOMAIN}:wasm_exception`);
+  } catch (err) {
+    recordFallback(`${DOMAIN}:wasm_exception`, err);
     return demangleSymbolJsFallback(name);
   }
 }

@@ -19373,6 +19373,11 @@
       }
     },
     {
+      "path": "tests/wasm-trap-recovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-vtable-scanner.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
