@@ -189,3 +189,96 @@ test('C11 _Generic selects matching association or default in constant expressio
     `expected bad generic diagnostic, got: ${JSON.stringify(neg.diagnostics)}`,
   );
 });
+
+test('Finding 1: _Alignof computes ABI alignment for struct, union, and typedefs on demand', () => {
+  const res = parse(`
+    struct Mixed {
+      char c;
+      double d;
+    };
+    union ValU {
+      short s;
+      int i;
+      double d;
+    };
+    struct __attribute__((packed)) PackedMixed {
+      char c;
+      double d;
+    };
+    typedef struct Mixed MixedTD;
+    typedef union ValU ValUTD;
+    _Static_assert(_Alignof(struct Mixed) == 8, "struct Mixed align");
+    _Static_assert(_Alignof(union ValU) == 8, "union ValU align");
+    _Static_assert(_Alignof(MixedTD) == 8, "typedef struct Mixed align");
+    _Static_assert(_Alignof(ValUTD) == 8, "typedef union ValU align");
+    _Static_assert(_Alignof(struct PackedMixed) == 1, "packed struct align");
+  `);
+  assert.equal(res.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+
+  const neg = parse(`
+    struct MixedNeg {
+      char c;
+      double d;
+    };
+    _Static_assert(_Alignof(struct MixedNeg) == 1, "must not be pre-layout 1");
+  `);
+  assert.ok(
+    neg.diagnostics.some((d) => /static assertion failed: must not be pre-layout 1/.test(d.message)),
+    `expected static assert failure for _Alignof(struct MixedNeg) == 1, got: ${JSON.stringify(neg.diagnostics)}`,
+  );
+});
+
+test('Finding 2 & 3: _Generic unwraps _Atomic(...) before qualifiers and preserves pointee const', () => {
+  const res = parse(`
+    _Static_assert(_Generic(0, _Atomic(int): 1, default: 2) == 1, "atomic int matches int");
+    _Static_assert(_Generic((const int *)0, int *: 1, const int *: 2, default: 3) == 2, "const int* matches const int*");
+    _Static_assert(_Generic((const int *)0, int *: 1, default: 3) == 3, "const int* does not match int*");
+  `);
+  assert.equal(res.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+});
+
+test('Finding 4: _Atomic(T) tracks balanced parens and diagnoses unsupported nested function-pointer declarators', () => {
+  const res = parse(`
+    struct CallbackHolder {
+      _Atomic(void (*)(int)) cb;
+      int tail;
+    };
+  `);
+  assert.ok(
+    res.diagnostics.some((d) => /Unsupported nested declarator inside _Atomic/.test(d.message)),
+    `expected nested declarator diagnostic for _Atomic(void (*)(int)), got: ${JSON.stringify(res.diagnostics)}`,
+  );
+});
+
+test('Finding 5: bare _Complex emits C11 constraint diagnostic instead of silent unknown primitive', () => {
+  const res = parse(`
+    struct BadComplex {
+      _Complex x;
+    };
+  `);
+  assert.ok(
+    res.diagnostics.some((d) => /Invalid _Complex type specifier combination/.test(d.message)),
+    `expected Invalid _Complex diagnostic, got: ${JSON.stringify(res.diagnostics)}`,
+  );
+});
+
+test('Finding 6 & 7: _Alignof(_Atomic(int) const / int[4] / enum E) and _Generic nested/char/no-default diagnostics', () => {
+  const res = parse(`
+    enum SmallEnum { SE_A = 1, SE_B = 2 };
+    _Static_assert(_Alignof(_Atomic(int) const) == 4, "atomic int const align");
+    _Static_assert(_Alignof(int[4]) == 4, "array align equals element align");
+    _Static_assert(_Alignof(enum SmallEnum) == 4, "enum align");
+    _Static_assert(_Generic(_Generic(0, int: 1.5, default: 0), double: 7, default: 0) == 7, "nested generic");
+    _Static_assert(_Generic('a', int: 5, char: 9, default: 0) == 5, "char literal is int");
+  `);
+  assert.equal(res.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+
+  const noMatch = parse(`
+    _Static_assert(_Generic(0, double: 1) == 1, "no match without default");
+  `);
+  assert.ok(
+    noMatch.diagnostics.some((d) => /No matching association in _Generic/.test(d.message)),
+    `expected no-matching-association diagnostic, got: ${JSON.stringify(noMatch.diagnostics)}`,
+  );
+});
+

@@ -1616,38 +1616,76 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (nonSubsetEntries.some((a) => a.val !== candidateVal)) return null;
     return contextCoversAllWorlds(nonSubsetEntries.map((a) => a.defMap), useMap) ? candidateVal : null;
   };
-  const stripConstExprQuals = (tokList) => tokList.filter(
-    (tok) => tok.value !== 'const' && tok.value !== '__const'
-      && tok.value !== 'volatile' && tok.value !== 'restrict'
-      && tok.value !== '__restrict' && tok.value !== '__restrict__'
-      && tok.value !== '_Atomic',
+  const isQualTok = (val) => (
+    val === 'const' || val === '__const'
+    || val === 'volatile' || val === 'restrict'
+    || val === '__restrict' || val === '__restrict__'
+    || val === '_Atomic'
   );
 
-  const canonicalizeTypeNameForMatch = (rawToks) => {
-    let toks = stripConstExprQuals(rawToks);
-    if (toks.length >= 2 && toks[0].value === '_Atomic' && toks[1].value === '(') {
-      // Unwrap _Atomic(T) for alignment / matching
-      let d = 0;
-      let end = -1;
-      for (let k = 1; k < toks.length; k++) {
-        if (toks[k].value === '(') d++;
-        else if (toks[k].value === ')') { d--; if (d === 0) { end = k; break; } }
+  const stripConstExprQuals = (tokList) => tokList.filter((tok) => !isQualTok(tok.value));
+
+  const unwrapAtomicParens = (rawToks) => {
+    const out = [];
+    for (let i = 0; i < rawToks.length; i++) {
+      if (rawToks[i].value === '_Atomic' && rawToks[i + 1]?.value === '(') {
+        let d = 0;
+        let end = -1;
+        for (let k = i + 1; k < rawToks.length; k++) {
+          if (rawToks[k].value === '(') d++;
+          else if (rawToks[k].value === ')') { d--; if (d === 0) { end = k; break; } }
+        }
+        if (end > i + 1) {
+          out.push(...unwrapAtomicParens(rawToks.slice(i + 2, end)));
+          i = end;
+          continue;
+        }
       }
-      if (end > 1) {
-        toks = [...toks.slice(2, end), ...toks.slice(end + 1)];
-      }
+      out.push(rawToks[i]);
     }
+    return out;
+  };
+
+  // Strip qualifiers after the last '*' (top-level pointer qualifiers),
+  // or all qualifiers when there is no '*' (C11 §6.5.1.1p2 lvalue conversion).
+  const stripTopLevelQuals = (tokList) => {
+    let lastStar = -1;
+    for (let i = 0; i < tokList.length; i++) {
+      if (tokList[i].value === '*') lastStar = i;
+    }
+    if (lastStar === -1) return stripConstExprQuals(tokList);
+    const prefix = tokList.slice(0, lastStar + 1);
+    const suffix = tokList.slice(lastStar + 1).filter((tok) => !isQualTok(tok.value));
+    return [...prefix, ...suffix];
+  };
+
+  const canonicalizeTypeNameForMatch = (rawToks) => {
+    // Unwrap _Atomic(...) BEFORE stripping qualifiers so `_Atomic(int)` matches `int`.
+    const unwrapped = unwrapAtomicParens(rawToks);
+    const toks = stripTopLevelQuals(unwrapped);
     if (toks.length === 0) return null;
     if (toks[toks.length - 1].value === '*') {
       let ptrCount = 0;
       let baseEnd = toks.length;
       while (baseEnd > 0 && toks[baseEnd - 1].value === '*') { ptrCount++; baseEnd--; }
-      const base = baseEnd > 0 ? canonicalizeTypeNameForMatch(toks.slice(0, baseEnd)) : 'void';
-      return `${base || 'void'} ${'*'.repeat(ptrCount)}`;
+      const baseToks = toks.slice(0, baseEnd);
+      // Preserve pointee const/volatile/restrict qualifiers on pointers!
+      let pointeeQuals = [];
+      const coreToks = [];
+      for (const bt of baseToks) {
+        if (bt.value === 'const' || bt.value === '__const') pointeeQuals.push('const');
+        else if (bt.value === 'volatile') pointeeQuals.push('volatile');
+        else if (bt.value === 'restrict' || bt.value === '__restrict' || bt.value === '__restrict__') pointeeQuals.push('restrict');
+        else coreToks.push(bt);
+      }
+      pointeeQuals = [...new Set(pointeeQuals)].sort();
+      const base = coreToks.length > 0 ? canonicalizeTypeNameForMatch(coreToks) : 'void';
+      const qualPrefix = pointeeQuals.length > 0 ? `${pointeeQuals.join(' ')} ` : '';
+      return `${qualPrefix}${base || 'void'} ${'*'.repeat(ptrCount)}`;
     }
     if (toks.length === 1 && typedefs.has(toks[0].value)) {
       const td = typedefs.get(toks[0].value);
-      if (td.ptrDepth > 0) return `${td.name} ${'*'.repeat(td.ptrDepth)}`;
+      if (td.ptrDepth > 0) return `${td.isConst ? 'const ' : ''}${td.name} ${'*'.repeat(td.ptrDepth)}`;
       if (td.kind === 'primitive') return primitiveSynonyms.get(td.name) ?? td.name;
       return `${td.kind} ${td.name}`.trim();
     }
@@ -1660,7 +1698,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     return primitiveSynonyms.get(raw) ?? raw;
   };
 
-  const inferControllingExprType = (exprToks) => {
+  const inferControllingExprType = (exprToks, depth = 0) => {
+    if (depth > maxDepth) return null;
     let toks = exprToks.slice();
     while (toks.length >= 2 && toks[0].value === '(' && toks[toks.length - 1].value === ')') {
       let d = 0;
@@ -1674,6 +1713,20 @@ export function parseLocalTypesHeader(source, options = {}) {
       toks = toks.slice(1, -1);
     }
     if (toks.length === 0) return null;
+    // Nested controlling _Generic(...)
+    if (toks[0].value === '_Generic' && toks[1]?.value === '(') {
+      let d = 0;
+      let closeIdx = -1;
+      for (let k = 1; k < toks.length; k++) {
+        if (toks[k].value === '(') d++;
+        else if (toks[k].value === ')') { d--; if (d === 0) { closeIdx = k; break; } }
+      }
+      if (closeIdx === toks.length - 1) {
+        const selected = evalGenericTokens(toks.slice(2, closeIdx), toks[0].line || 0, depth + 1);
+        if (selected) return inferControllingExprType(selected, depth + 1);
+        return null;
+      }
+    }
     // Cast: (type-name) expr
     if (toks[0].value === '(') {
       let d = 0;
@@ -1690,6 +1743,11 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     if (toks.length === 1) {
       const tok = toks[0];
+      // C11 §6.4.4.4p10: integer character constant has type int.
+      // Check before tok.type === 'str' because tokenizeC11 tags '...' as type 'str'.
+      if (tok.type === 'char' || (typeof tok.value === 'string' && /^'(?:\\.|[^'\\])+'$/.test(tok.value))) {
+        return 'int';
+      }
       if (tok.type === 'str') return 'char *';
       if (tok.type === 'num') {
         const v = String(tok.value);
@@ -1734,10 +1792,79 @@ export function parseLocalTypesHeader(source, options = {}) {
     return parts;
   };
 
+  const computeAlignOfTypeObj = (typeObj, visiting = new Set()) => {
+    if (!typeObj) return null;
+    if (typeObj.ptrDepth > 0 || typeObj.isFuncPtr) {
+      return Math.max(abi.ptrAlign ?? abi.ptrSize ?? 8, typeObj.explicitAlign || 0);
+    }
+    if (typeObj.kind === 'primitive') {
+      const p = resolvePrimitiveForAbi(typeObj.name);
+      return p ? Math.max(p.align, typeObj.explicitAlign || 0) : null;
+    }
+    if (typeObj.kind === 'named') {
+      if (!typedefs.has(typeObj.name)) return null;
+      const td = typedefs.get(typeObj.name);
+      if (visiting.has(td)) return null;
+      visiting.add(td);
+      try {
+        const a = computeAlignOfTypeObj(td, visiting);
+        return a === null ? null : Math.max(a, typeObj.explicitAlign || 0);
+      } finally {
+        visiting.delete(td);
+      }
+    }
+    if (typeObj.kind === 'struct' && structs.has(typeObj.name)) {
+      const a = computeAlignOfComposite(structs.get(typeObj.name), visiting);
+      return a === null ? null : Math.max(a, typeObj.explicitAlign || 0);
+    }
+    if (typeObj.kind === 'union' && unions.has(typeObj.name)) {
+      const a = computeAlignOfComposite(unions.get(typeObj.name), visiting);
+      return a === null ? null : Math.max(a, typeObj.explicitAlign || 0);
+    }
+    if (typeObj.kind === 'enum' && enums.has(typeObj.name)) {
+      const eDef = enums.get(typeObj.name);
+      if (eDef.align && eDef.align > 0) return Math.max(eDef.align, typeObj.explicitAlign || 0);
+      if (eDef.underlyingType) {
+        const uAlign = computeAlignOfTypeObj(eDef.underlyingType, visiting);
+        if (uAlign !== null) return Math.max(uAlign, typeObj.explicitAlign || 0);
+      }
+      return Math.max(4, typeObj.explicitAlign || 0);
+    }
+    return null;
+  };
+
+  const computeAlignOfComposite = (def, visiting = new Set()) => {
+    if (!def || def.layoutUnknown || def.layoutState !== 'defined') return null;
+    if (visiting.has(def) || visiting.size > maxDepth) return null;
+    visiting.add(def);
+    try {
+      const packLimit = def.pack > 0 ? def.pack : Infinity;
+      let maxAlign = def.explicitAlign || 1;
+      for (const f of def.fields) {
+        const rawAlign = computeAlignOfTypeObj(f.type, visiting);
+        if (rawAlign === null) return null;
+        const baseEffAlign = f.isPacked ? 1 : Math.max(1, Math.min(rawAlign, packLimit));
+        const effAlign = Math.max(baseEffAlign, f.explicitAlign || f.type?.explicitAlign || 0);
+        if (effAlign > maxAlign) maxAlign = effAlign;
+      }
+      return maxAlign;
+    } finally {
+      visiting.delete(def);
+    }
+  };
+
   const evalAlignofTokens = (argToks) => {
-    let toks = argToks.slice();
-    if (toks.length >= 2 && toks[0].value === '_Atomic' && toks[1].value === '(' && toks[toks.length - 1].value === ')') {
-      toks = toks.slice(2, -1);
+    let toks = unwrapAtomicParens(argToks);
+    // C11 §6.2.8: alignment of an array type equals alignment of its element type.
+    while (toks.length >= 2 && toks[toks.length - 1].value === ']') {
+      let d = 0;
+      let openIdx = -1;
+      for (let k = toks.length - 1; k >= 0; k--) {
+        if (toks[k].value === ']') d++;
+        else if (toks[k].value === '[') { d--; if (d === 0) { openIdx = k; break; } }
+      }
+      if (openIdx === -1) break;
+      toks = toks.slice(0, openIdx);
     }
     const stripped = stripConstExprQuals(toks);
     if (stripped.length === 0) return null;
@@ -1755,32 +1882,24 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
     }
     if (stripped.length === 1 && typedefs.has(stripped[0].value)) {
-      const td = typedefs.get(stripped[0].value);
-      if (td.ptrDepth > 0) return abi.ptrAlign ?? abi.ptrSize ?? 8;
-      if (td.kind === 'primitive') {
-        const p = resolvePrimitiveForAbi(td.name);
-        if (p) return p.align;
-      } else if (td.kind === 'struct' && structs.has(td.name) && !structs.get(td.name).layoutUnknown) {
-        return structs.get(td.name).align || null;
-      } else if (td.kind === 'union' && unions.has(td.name) && !unions.get(td.name).layoutUnknown) {
-        return unions.get(td.name).align || null;
-      }
+      return computeAlignOfTypeObj(typedefs.get(stripped[0].value));
     }
     if (stripped.length === 2 && stripped[0].value === 'struct' && structs.has(stripped[1].value)) {
-      const sd = structs.get(stripped[1].value);
-      if (!sd.layoutUnknown && sd.layoutState === 'defined') return sd.align || null;
+      return computeAlignOfComposite(structs.get(stripped[1].value));
     }
     if (stripped.length === 2 && stripped[0].value === 'union' && unions.has(stripped[1].value)) {
-      const ud = unions.get(stripped[1].value);
-      if (!ud.layoutUnknown && ud.layoutState === 'defined') return ud.align || null;
+      return computeAlignOfComposite(unions.get(stripped[1].value));
+    }
+    if (stripped.length === 2 && stripped[0].value === 'enum' && enums.has(stripped[1].value)) {
+      return computeAlignOfTypeObj({ kind: 'enum', name: stripped[1].value, ptrDepth: 0 });
     }
     return null;
   };
 
-  const evalGenericTokens = (argToks) => {
+  const evalGenericTokens = (argToks, line = 0, depth = 0) => {
     const parts = splitTopLevelCommas(argToks);
     if (parts.length < 2) return null;
-    const ctrlType = inferControllingExprType(parts[0]);
+    const ctrlType = inferControllingExprType(parts[0], depth);
     if (!ctrlType) return null;
     let defaultExprToks = null;
     for (let k = 1; k < parts.length; k++) {
@@ -1802,7 +1921,12 @@ export function parseLocalTypesHeader(source, options = {}) {
       const assocType = canonicalizeTypeNameForMatch(lhsToks);
       if (assocType === ctrlType) return rhsToks;
     }
-    return defaultExprToks;
+    if (defaultExprToks) return defaultExprToks;
+    diagnostics.push({
+      line,
+      message: `No matching association in _Generic for controlling type '${ctrlType}' and no default branch`,
+    });
+    return null;
   };
 
   const expandC11ConstExprTokens = (exprTokens, depth = 0) => {
@@ -1836,7 +1960,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
         if (d !== 0) return null;
         const inner = exprTokens.slice(i + 2, j - 1);
-        const selected = evalGenericTokens(inner);
+        const selected = evalGenericTokens(inner, tok.line || 0, depth + 1);
         if (!selected) return null;
         const expanded = expandC11ConstExprTokens(selected, depth + 1);
         if (!expanded) return null;
@@ -2621,7 +2745,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function canonicalizePrimitiveSpec(words, line = 0) {
-    if (words.length === 1) return words[0];
+    if (words.length === 1 && words[0] !== '_Complex' && words[0] !== '__complex__') return words[0];
     let longCount = 0;
     let shortCount = 0;
     let hasSigned = false;
@@ -2653,13 +2777,12 @@ export function parseLocalTypesHeader(source, options = {}) {
       return null;
     }
     if (hasComplex) {
-      if (hasVoid || hasBool || hasChar || shortCount > 0 || hasSigned || hasUnsigned || hasInt128 || other) {
+      if (hasVoid || hasBool || hasChar || shortCount > 0 || hasSigned || hasUnsigned || hasInt128 || other || (!hasFloat && !hasDouble)) {
         diagnostics.push({ line, message: `Invalid _Complex type specifier combination '${words.join(' ')}'` });
         return null;
       }
       if (hasFloat) return 'float _Complex';
-      if (hasDouble) return longCount > 0 ? 'long double _Complex' : 'double _Complex';
-      return 'double _Complex';
+      return longCount > 0 ? 'long double _Complex' : 'double _Complex';
     }
     if (other) return other;
     if (hasVoid) return 'void';
@@ -2700,25 +2823,47 @@ export function parseLocalTypesHeader(source, options = {}) {
         continue;
       }
       if (t.value === '_Atomic' && peek(1)?.value === '(') {
+        const atomicLine = t.line || 0;
         consume(); // '_Atomic'
         consume(); // '('
         const inner = parseTypeSpecifier(depth + 1, fileScope);
         let ptrDepth = inner?.ptrDepth || 0;
         let innerConst = Boolean(inner?.isConst);
-        while (pos < tokens.length && peek()?.value !== ')') {
-          if (peek()?.value === '*') {
+        let parenDepth = 1;
+        let unsupportedNested = false;
+        while (pos < tokens.length && parenDepth > 0) {
+          const curVal = peek()?.value;
+          if (curVal === '(') {
+            unsupportedNested = true;
+            parenDepth++;
+            consume();
+            continue;
+          }
+          if (curVal === ')') {
+            parenDepth--;
+            consume();
+            continue;
+          }
+          if (parenDepth === 1 && curVal === '*') {
             ptrDepth++;
             consume();
-          } else if (peek()?.value === 'const' || peek()?.value === '__const') {
+          } else if (parenDepth === 1 && (curVal === 'const' || curVal === '__const')) {
             innerConst = true;
             consume();
-          } else if (SKIP_QUALIFIERS.has(peek()?.value)) {
+          } else if (parenDepth === 1 && SKIP_QUALIFIERS.has(curVal)) {
             consume();
           } else {
+            if (parenDepth === 1 && curVal === '[') unsupportedNested = true;
             consume();
           }
         }
-        match(')');
+        if (unsupportedNested) {
+          diagnostics.push({
+            line: atomicLine,
+            message: 'Unsupported nested declarator inside _Atomic(...)',
+          });
+          return null;
+        }
         if (!inner) return null;
         const res = {
           ...inner,
