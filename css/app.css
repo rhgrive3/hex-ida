@@ -203,7 +203,7 @@ button { font: inherit; color: inherit; }
   color: var(--accent);
   padding: 8px 10px;
   min-height: 40px; min-width: 44px;
-  border-radius: 8px;
+  border-radius: var(--ui-radius-sm);
   touch-action: manipulation;
   cursor: pointer;
   white-space: nowrap;
@@ -227,7 +227,7 @@ button { font: inherit; color: inherit; }
 .segmented {
   display: inline-flex;
   background: var(--fill);
-  border-radius: 9px;
+  border-radius: var(--ui-radius-sm);
   padding: 2px;
   flex: 0 0 auto;
 }
@@ -266,7 +266,7 @@ button { font: inherit; color: inherit; }
 }
 .addr-cur { flex: 0 0 auto; font-weight: 600; font-size: 13px; }
 .addr-region { flex: 0 0 auto; max-width: 18ch; color: var(--label-2); overflow: hidden; text-overflow: ellipsis; }
-.addr-range { margin-left: auto; color: var(--label-3); font-size: 11px; }
+.addr-range { margin-left: auto; color: var(--label-2); font-size: 11px; }
 /* Address bar parts are controls: the address jumps, the section switches,
    the function opens, 検索 searches. They read as tappable but stay compact. */
 .addr-action {
@@ -295,7 +295,7 @@ button { font: inherit; color: inherit; }
   min-height: 28px;
   padding: 2px 10px;
   border: 0.5px solid var(--separator);
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--surface);
   color: var(--accent);
   font: inherit; font-size: 12px; font-weight: 600;
@@ -317,7 +317,7 @@ button { font: inherit; color: inherit; }
      over its column, and shrink only the label text. */
   font-size: var(--code-size);
   letter-spacing: .06em;
-  color: var(--label-3);
+  color: var(--label-2);
   background: var(--surface-2);
   border-bottom: 0.5px solid var(--separator);
   white-space: nowrap; overflow: hidden;
@@ -470,7 +470,7 @@ button { font: inherit; color: inherit; }
   padding-left: 1.2ch;
   font-size: var(--note-size);
   line-height: var(--note-h);
-  color: var(--code-note);
+  color: var(--ui-text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -489,7 +489,7 @@ button { font: inherit; color: inherit; }
 .rows > .row .c-note .fnname {
   font-style: normal;
   font-weight: 600;
-  color: var(--fn-accent);
+  color: color-mix(in srgb, var(--ui-accent) 85%, var(--ui-text));
   margin-right: .6em;
 }
 .rows > .row .c-note .fnname:empty { display: none; margin: 0; }
@@ -586,7 +586,7 @@ button { font: inherit; color: inherit; }
   border: none; background: var(--accent); color: var(--on-accent);
   font-size: 16px; font-weight: 600;
   padding: 12px 22px; min-height: 46px;
-  border-radius: 12px;
+  border-radius: var(--ui-radius-sm);
   touch-action: manipulation; cursor: pointer;
 }
 .btn-primary:active { opacity: .8; }
@@ -698,7 +698,7 @@ button { font: inherit; color: inherit; }
   height: 94dvh; max-height: 94dvh;
   display: flex; flex-direction: column;
   background: var(--surface);
-  border-radius: 14px 14px 0 0;
+  border-radius: var(--ui-radius-lg) var(--ui-radius-lg) 0 0;
   box-shadow: var(--shadow);
   padding-bottom: env(safe-area-inset-bottom);
 }
@@ -711,7 +711,7 @@ button { font: inherit; color: inherit; }
     transform: translate(-50%, 50%);
     width: min(880px, 94vw);
     height: auto; max-height: 90dvh;
-    border-radius: 14px;
+    border-radius: var(--ui-radius-lg);
   }
   .sheet.wide { width: min(1100px, 96vw); }
   .sheet.full { width: 96vw; max-height: 94dvh; height: 94dvh; }
@@ -722,7 +722,7 @@ button { font: inherit; color: inherit; }
     transform: none;
     width: 100%;
     height: auto; max-height: 46dvh;
-    border-radius: 14px 14px 0 0;
+    border-radius: var(--ui-radius-lg) var(--ui-radius-lg) 0 0;
   }
 }
 /* 図・逆コンパイル・デバッガは、狭い画面でも縦いっぱいに使う。 */
@@ -768,7 +768,7 @@ button { font: inherit; color: inherit; }
 }
 .list li.tappable { cursor: pointer; }
 .list li.tappable:active { background: var(--fill); }
-.list li.disabled { color: var(--label-3); }
+.list li.disabled { color: var(--label-2); }
 /*
  * 行の本文は、必ず自分の幅の中で折り返す。
  * クラス名（ISAdQualitySegment.inAppPurchasesTotal）のような切れ目のない
@@ -801,7 +801,7 @@ input[type="text"], input[type="search"] {
   font: 16px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
   padding: 10px 12px; min-height: 44px;
   background: var(--fill); color: var(--label);
-  border: none; border-radius: 10px;
+  border: none; border-radius: var(--ui-radius-sm);
 }
 input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 
@@ -809,7 +809,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .chip {
   -webkit-appearance: none; appearance: none;
   border: 0.5px solid var(--separator); background: transparent;
-  padding: 7px 12px; min-height: 34px; border-radius: 17px;
+  padding: 7px 12px; min-height: 34px; border-radius: var(--ui-radius-sm);
   font-size: 13px; touch-action: manipulation; cursor: pointer;
 }
 .chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
@@ -852,7 +852,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   min-width: 220px;
   background: var(--surface);
   border: 0.5px solid var(--separator);
-  border-radius: 12px;
+  border-radius: var(--ui-radius-md);
   box-shadow: var(--shadow);
   /* Taller than the screen (the instruction menu on a landscape phone):
      scroll instead of cutting off the last items. */
@@ -886,7 +886,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   left: 50%; top: 50%; transform: translate(-50%,-50%);
   width: min(340px, 88vw);
   background: var(--surface);
-  border-radius: 14px;
+  border-radius: var(--ui-radius-lg);
   box-shadow: var(--shadow);
   padding: 20px 18px 8px;
   text-align: center;
@@ -932,7 +932,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   border: 0.5px solid var(--separator); background: var(--surface); color: var(--accent);
   font-size: 15px; font-weight: 500;
   padding: 11px 20px; min-height: 44px;
-  border-radius: 12px;
+  border-radius: var(--ui-radius-sm);
   touch-action: manipulation; cursor: pointer;
 }
 .btn-secondary:active { background: var(--fill); }
@@ -952,7 +952,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .doc-short {
   font-size: 15px; line-height: 1.5;
   padding: 10px 12px; margin: 6px 0 12px;
-  background: var(--accent-soft); border-radius: 10px;
+  background: var(--accent-soft); border-radius: var(--ui-radius-md);
 }
 .doc-h {
   margin: 22px 0 6px; font-size: 15px; font-weight: 600;
@@ -966,7 +966,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   margin: 0 0 14px; padding: 12px 14px;
   background: var(--surface-2);
   border: 0.5px solid var(--separator-2);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-md);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px; line-height: 1.65;
   overflow-x: auto; -webkit-overflow-scrolling: touch;
@@ -990,7 +990,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   -webkit-appearance: none; appearance: none;
   border: 0.5px solid var(--accent); background: var(--accent-soft);
   color: var(--accent);
-  padding: 6px 11px; min-height: 34px; border-radius: 17px;
+  padding: 6px 11px; min-height: 34px; border-radius: var(--ui-radius-sm);
   font-size: 13px; cursor: pointer; touch-action: manipulation;
 }
 .termchip:active { background: var(--accent); color: var(--on-accent); }
@@ -1000,7 +1000,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   display: block; width: 100%;
   border: none; background: var(--accent); color: var(--on-accent);
   padding: 13px 16px; min-height: 46px;
-  border-radius: 12px; margin: 4px 0 18px;
+  border-radius: var(--ui-radius-sm); margin: 4px 0 18px;
   font-size: 15px; font-weight: 600; text-align: center;
   cursor: pointer; touch-action: manipulation;
 }
@@ -1016,7 +1016,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .guide-title { margin: 8px 0 14px; font: 700 22px/1.4 "Inter", "IBM Plex Sans JP", sans-serif; letter-spacing: -.02em; }
 .guide-example {
   display: block; margin: 0 0 16px; padding: 16px 12px;
-  background: var(--accent-soft); color: var(--accent); border-radius: 12px;
+  background: var(--accent-soft); color: var(--accent); border-radius: var(--ui-radius-md);
   text-align: center; overflow-wrap: anywhere; white-space: pre-wrap;
   font: 600 16px/1.5 "IBM Plex Mono", monospace;
 }
@@ -1117,7 +1117,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 14px; line-height: 1.6;
   padding: 10px 12px; margin-bottom: 10px;
-  background: var(--accent-soft); border-radius: 8px;
+  background: var(--accent-soft); border-radius: var(--ui-radius-md);
   word-break: break-all;
   -webkit-user-select: text; user-select: text;
 }
@@ -1152,7 +1152,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* ツールバーの切り替えボタン */
 .tb-btn.pill {
   border: 0.5px solid var(--separator);
-  border-radius: 16px;
+  border-radius: var(--ui-radius-sm);
   padding: 6px 12px;
   min-height: 32px;
   font-size: 13px;
@@ -1243,7 +1243,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
  */
 .verdict {
   margin: 12px 16px 0; padding: 12px 14px;
-  border-radius: 12px;
+  border-radius: var(--ui-radius-md);
   border-left: 4px solid var(--label-3);
   background: var(--fill);
 }
@@ -1269,7 +1269,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
  */
 .rolebox {
   margin: 10px 16px 4px; padding: 12px 14px;
-  border-radius: 12px;
+  border-radius: var(--ui-radius-md);
   border-left: 4px solid var(--label-3);
   background: var(--fill);
 }
@@ -1320,7 +1320,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .calltree .list, .calltree li { border: none; }
 .calltree-self {
   margin: 8px 16px; padding: 10px 12px;
-  background: var(--accent-soft); border-radius: 10px;
+  background: var(--accent-soft); border-radius: var(--ui-radius-md);
 }
 .calltree-self .fn-name { font-size: 16px; }
 .calltree-self .fn-range { font-size: 11px; }
@@ -1334,7 +1334,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   margin: 4px 16px 0;
   padding: 10px 12px;
   background: var(--accent-soft);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-md);
   font-size: 15px; line-height: 1.6;
 }
 
@@ -1460,7 +1460,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
    being trapped (horizontal drag and pinch stay with the graph). */
 .graphwrap.graph-fits-y { touch-action: pan-y; overscroll-behavior-y: auto; }
 .graphwrap.dragging { cursor: grabbing; }
-.graph { display: block; grid-area: 1 / 1; justify-self: start; align-self: start; }
+.graph { display: block; grid-area: 1 / 1; justify-self: center; align-self: start; }
 .graph .g-box {
   fill: var(--surface);
   stroke: var(--separator);
@@ -1499,7 +1499,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   display: flex; gap: 4px; padding: 4px;
   background: var(--surface);
   border: 0.5px solid var(--separator);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-sm);
   box-shadow: var(--shadow);
 }
 .graph-tools .tb-btn { min-width: 40px; min-height: 36px; padding: 4px 8px; }
@@ -1545,7 +1545,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   margin: 8px 16px;
   padding: 10px;
   border: 0.5px solid var(--separator);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-sm);
   background: var(--surface);
   color: var(--label);
   font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1584,7 +1584,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   --fill-strong: color-mix(in srgb, var(--ui-text) 14%, transparent);
   --label: var(--ui-text);
   --label-2: var(--ui-text-muted);
-  --label-3: color-mix(in srgb, var(--ui-text) 42%, transparent);
+  --label-3: color-mix(in srgb, var(--ui-text-muted) 88%, var(--ui-surface));
   --separator: var(--ui-border);
   --separator-2: color-mix(in srgb, var(--ui-border) 60%, transparent);
   --accent: var(--ui-accent);
@@ -1604,7 +1604,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
     --fill-strong: color-mix(in srgb, var(--ui-text) 17%, transparent);
     --label: var(--ui-text);
     --label-2: var(--ui-text-muted);
-    --label-3: color-mix(in srgb, var(--ui-text) 42%, transparent);
+    --label-3: color-mix(in srgb, var(--ui-text-muted) 88%, var(--ui-surface));
     --separator: var(--ui-border);
     --separator-2: color-mix(in srgb, var(--ui-border) 60%, transparent);
     --accent: var(--ui-accent);
@@ -1647,7 +1647,7 @@ html, body {
 .tb-btn:not(:disabled):active { transform: scale(.97); }
 .tb-btn:focus-visible, .tool-overflow summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .toolbar { padding: 7px 12px; }
-.workspace-nav { display: flex; align-items: center; gap: 2px; padding: 2px; background: var(--surface-2); border: 1px solid var(--separator-2); border-radius: 8px; flex: 0 0 auto; }
+.workspace-nav { display: flex; align-items: center; gap: 2px; padding: 2px; background: var(--surface-2); border: 1px solid var(--separator-2); border-radius: var(--ui-radius-md); flex: 0 0 auto; }
 .workspace-nav .tb-btn { min-width: auto; min-height: 34px; padding: 6px 11px; font-size: 13px; color: var(--label-2); }
 .workspace-nav .nav-primary { background: var(--accent); color: var(--on-accent); box-shadow: 0 2px 5px color-mix(in srgb, var(--accent) 22%, transparent); }
 .workspace-nav .nav-item:not(:disabled):hover { color: var(--label); background: var(--surface); }
@@ -1671,7 +1671,7 @@ html, body {
 .empty-proof { position: relative; display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0 0 24px; color: var(--label-2); font-size: 12px; }
 .empty-proof span { display: inline-flex; align-items: center; gap: 6px; }
 .empty-proof i { display: block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.btn-primary, .btn-secondary { border-radius: 8px; }
+.btn-primary, .btn-secondary { border-radius: var(--ui-radius-sm); }
 .graphwrap { min-height: 340px; background-color: var(--surface-2); background-image: radial-gradient(var(--separator-2) 1px, transparent 1px); background-size: 18px 18px; border: 1px solid var(--separator-2); }
 .graph .g-node.entry .g-box { fill: var(--accent-soft); stroke: var(--accent); }
 .graph .g-node.loop .g-box { fill: rgba(217,119,6,.10); stroke: #d97706; }
@@ -1751,7 +1751,7 @@ html, body {
   margin-top: 7px;
   padding: 10px 11px;
   border: 0.5px solid var(--separator);
-  border-radius: 9px;
+  border-radius: var(--ui-radius-md);
   background: var(--surface);
   color: var(--label);
   font: inherit;
@@ -1776,7 +1776,7 @@ html, body {
   min-height: 34px;
   padding: 5px 28px 5px 9px;
   border: 0.5px solid var(--separator);
-  border-radius: 8px;
+  border-radius: var(--ui-radius-md);
   background: var(--surface);
   color: var(--label);
   font: inherit;
@@ -1792,7 +1792,7 @@ html, body {
   padding: 14px 16px;
   overflow: auto;
   border: 0.5px solid var(--separator);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-md);
   background: var(--surface-2);
   color: var(--label);
   white-space: normal;
@@ -1841,7 +1841,7 @@ html, body {
   margin: .7em 0;
   padding: 11px 12px;
   overflow-x: auto;
-  border-radius: 8px;
+  border-radius: var(--ui-radius-md);
   background: var(--fill);
   white-space: pre;
   font: 12px/1.55 ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
@@ -1909,7 +1909,7 @@ html, body {
   -webkit-appearance: none; appearance: none;
   display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
   min-height: 58px; padding: 10px 13px;
-  border: 0.5px solid var(--separator); border-radius: 12px;
+  border: 0.5px solid var(--separator); border-radius: var(--ui-radius-sm);
   background: var(--surface-2); color: var(--label);
   text-align: left; cursor: pointer; touch-action: manipulation;
 }
@@ -2220,7 +2220,7 @@ body.is-file-loading #overlays {
   min-height: 32px;
   padding: 4px 12px;
   border: 1px solid var(--ui-border, var(--separator));
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-surface-2, transparent);
   color: var(--ui-text, inherit);
   font: inherit;

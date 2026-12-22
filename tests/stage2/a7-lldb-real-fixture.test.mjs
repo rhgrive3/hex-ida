@@ -117,15 +117,23 @@ function activeMarker(overrides = {}) {
   const value = {
     kind:'active-provider-operation-set',
     attach:attach(101, 4242),
-    pause:{ observed:true, continueAccepted:true, stopAccepted:true, runningObserved:true, runningEvidence:'exact-host-process-cpu-progress+lldb-stop-id', executionEvidence:'exact-host-process-cpu-ticks-during-provider-running-window', executionWindow:'after-continue-before-interrupt', progressTransport:'linux-proc-stat+lldb-stop-id', stoppedObserved:true, executionAdvanced:true, interruptIssued:true, processId:101, cpuTicksBefore:1, cpuTicksAfter:2, processStartTimeTicks:4242, stopIdBefore:1, stopIdAfter:2, stopIdAdvanced:true, state:'stopped' },
+    pause:{ observed:true, runningEvent:'running', interruptEvent:'stopped', continueAccepted:true, stopAccepted:true, runningObserved:true, runningEvidence:'exact-host-process-cpu-progress+lldb-stop-id', executionEvidence:'exact-host-process-cpu-ticks-during-provider-running-window', executionWindow:'after-continue-before-interrupt', progressTransport:'linux-proc-stat+lldb-stop-id', stoppedObserved:true, executionAdvanced:true, interruptIssued:true, processId:101, cpuTicksBefore:1, cpuTicksAfter:2, processStartTimeTicks:4242, stopIdBefore:1, stopIdAfter:2, stopIdAdvanced:true, state:'stopped' },
     cancelAttach:attach(202, 5252),
-    cancel:{ observed:true, inFlightObserved:true, continueAccepted:true, inFlightEvidence:'async-continue+exact-host-process-cpu-progress-before-cancel', executionEvidence:'exact-host-process-cpu-ticks-during-provider-running-window', executionWindow:'after-continue-before-cancel-interrupt', progressTransport:'linux-proc-stat+lldb-stop-id', executionAdvanced:true, interruptAccepted:true, operationSettled:true, processId:202, cpuTicksBefore:2, cpuTicksAfter:3, processStartTimeTicks:5252, stopIdBefore:1, stopIdAfter:2, stopIdAdvanced:true, settlement:'cancelled', providerDisposition:'lldb-async-interrupt-observed', lateResultRejected:true, lateStateStable:true, lateStopIdStable:true, lateProcessInstanceStable:true, state:'stopped' },
+    cancel:{ observed:true, runningEvent:'running', interruptEvent:'stopped', inFlightObserved:true, continueAccepted:true, inFlightEvidence:'async-continue+exact-host-process-cpu-progress-before-cancel', executionEvidence:'exact-host-process-cpu-ticks-during-provider-running-window', executionWindow:'after-continue-before-cancel-interrupt', progressTransport:'linux-proc-stat+lldb-stop-id', executionAdvanced:true, interruptAccepted:true, operationSettled:true, processId:202, cpuTicksBefore:2, cpuTicksAfter:3, processStartTimeTicks:5252, stopIdBefore:1, stopIdAfter:2, stopIdAdvanced:true, settlement:'cancelled', providerDisposition:'lldb-async-interrupt-observed', lateResultRejected:true, lateStateStable:true, lateStopIdStable:true, lateProcessInstanceStable:true, state:'stopped' },
     operationResults:{ attach:true, pause:true, cancel:true },
     ...overrides,
   };
   return `A7_LLDB_ACTIVE_OPS=${JSON.stringify(value)}`;
 }
 
+// REG-A7-ASYNC-STOP: the old attach state and an internal restart are
+// insufficient evidence even when /proc reports CPU progress and a new stop ID.
+const validOps = JSON.parse(activeMarker().slice('A7_LLDB_ACTIVE_OPS='.length));
+for (const op of ['pause', 'cancel']) {
+  for (const stale of [{ runningEvent:'stopped' }, { interruptEvent:'running' }, { interruptEvent:undefined }]) {
+    assert.throws(() => parseLldbActiveOpsOutput(activeMarker({ [op]:{ ...validOps[op], ...stale } })), /transition-missing/);
+  }
+}
 assert.doesNotThrow(() => parseLldbActiveOpsOutput(activeMarker(), { fixturePath:'/tmp/fixture', probeWord:0x2000n }));
 assert.throws(() => parseLldbActiveOpsOutput(activeMarker({ attach:{ ...attach(101), attachedPid:202 } }), { fixturePath:'/tmp/fixture', probeWord:0x2000n }), /pause-attach-process-identity-mismatch/);
 assert.throws(() => parseLldbActiveOpsOutput(activeMarker({ attach:attach(101, 4242, '/tmp/wrong') }), { fixturePath:'/tmp/fixture', probeWord:0x2000n }), /pause-attach-module-identity-mismatch/);

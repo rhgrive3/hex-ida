@@ -87,7 +87,7 @@ function canonicalCfgGraph(model, cfg, opts = {}) {
     return {
       id: String(block.id),
       title: (addr != null ? `0x${addr.toString(16).toUpperCase()}` : String(block.id))
-        + (isLoopHeader ? pick('  ← ここへ戻ってくる', '  ← loop header') : ''),
+        + (isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : ''),
       lines,
       kind: isLoopHeader ? 'loop' : (String(block.id) === String(cfg.entryBlockId) ? 'entry' : ''),
       addr,

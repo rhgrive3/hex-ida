@@ -996,7 +996,7 @@ static void test_jump_table_and_unresolvable_local_branch() {
       0x540001C8u,  // 1: b.hi +14 (-> 15)
       0x100000C9u,  // 2: adr x9, +24 (-> 8)
       0x1000006Au,  // 3: adr x10, +12 (-> 6)
-      0x3860692Bu,  // 4: ldrb w11, [x9, x0]
+      0x3860492Bu,  // 4: ldrb w11, [x9, w0, uxtw]
       0x8B0B094Au,  // 5: add x10, x10, x11, lsl #2
       0xD61F0140u,  // 6: br x10
       0xD503201Fu,  // 7: nop
@@ -1057,7 +1057,7 @@ static void test_jump_table_and_unresolvable_local_branch() {
       0xB0000009u,  // 2: adrp x9, 0x2000
       0x91000129u,  // 3: add x9, x9, #0
       0x1000006Au,  // 4: adr x10, +12 (-> 7)
-      0x3860692Bu,  // 5: ldrb w11, [x9, x0]
+      0x3860492Bu,  // 5: ldrb w11, [x9, w0, uxtw]
       0x8B0B094Au,  // 6: add x10, x10, x11, lsl #2
       0xD61F0140u,  // 7: br x10
       enc_movz_w(0, 10), enc_ret(),  // 8..9  (offset 1 from word 7)
@@ -3208,6 +3208,73 @@ static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
   };
   run(false, HEX_ERR_UNSUPPORTED);
   run(true, HEX_OK);
+}
+
+// REG-IR-LIBC-PROTOTYPES: BL malloc used to emit "extern uint64_t malloc();"
+// and BL printf "extern uint32_t printf(void*, ...);", both conflicting with
+// the hosted C headers. User declarations with identical names take priority.
+static void test_known_c_library_declarations() {
+  struct Input {
+    const char* name;
+    const char* declaration;
+  };
+  const Input cases[] = {
+      {"malloc", "extern void* malloc(__SIZE_TYPE__);"},
+      {"calloc", "extern void* calloc(__SIZE_TYPE__, __SIZE_TYPE__);"},
+      {"realloc", "extern void* realloc(void*, __SIZE_TYPE__);"},
+      {"free", "extern void free(void*);"},
+      {"strlen", "extern __SIZE_TYPE__ strlen(const char*);"},
+      {"printf", "extern int32_t printf(const char*, ...);"},
+      {"puts", "extern int32_t puts(const char*);"},
+      {"memcmp", "extern int32_t memcmp(const void*, const void*, __SIZE_TYPE__);"},
+      {"memcpy", "extern void* memcpy(void*, const void*, __SIZE_TYPE__);"},
+  };
+  for (auto& c : cases) {
+    const uint32_t words[] = {0xA9BF7BFDu, enc_bl(16), 0xA8C17BFDu, enc_ret()};
+    struct Context { const char* name; bool library; TypeDesc args[8]; };
+    Context ctx{c.name, true, {}};
+    SsaCallProtoLookup protos{};
+    protos.user = &ctx;
+    protos.resolve = [](void* u, uint64_t, uint32_t, CallPrototype* out) {
+      auto& c = *static_cast<Context*>(u);
+      // An unverified symbol may have the same coarse ABI as a library call.
+      return hex::decompiler::passes::resolve_known_library_call_proto(c.name, out, c.args, 8u, c.library);
+    };
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 4u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.emit_stdint_header = true;
+    in.callee_name = [](void* u, uint64_t, uint32_t* len) {
+      auto& c = *static_cast<Context*>(u);
+      *len = static_cast<uint32_t>(std::strlen(c.name));
+      return c.name;
+    };
+    in.callee_name_user = &ctx;
+    in.protos = &protos;
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.text && str_contains(res.text, res.text_len, c.declaration));
+    for (const auto* cmd : {
+        "gcc -std=gnu11 -Werror=int-conversion -Werror=incompatible-pointer-types -fsyntax-only -x c -",
+        "clang -std=gnu11 -Werror=int-conversion -Werror=incompatible-pointer-types -fsyntax-only -x c -"}) {
+      auto* pipe = popen(cmd, "w");
+      CHECK(pipe != nullptr);
+      std::fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n", pipe);
+      const auto n = std::fwrite(res.text, 1u, res.text_len, pipe);
+      const int status = pclose(pipe);
+      CHECK(n == res.text_len && status == 0);
+    }
+    ctx.library = false;
+    out.reset();
+    scratch.reset();
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.text && !str_contains(res.text, res.text_len, c.declaration));
+  }
 }
 
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
@@ -9661,6 +9728,7 @@ int main() {
   test_joined_forwarded_fp_survives_store();
   test_split_forwarded_fp_return_widths();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();
+  test_known_c_library_declarations();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();

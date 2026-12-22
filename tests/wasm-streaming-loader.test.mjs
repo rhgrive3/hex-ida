@@ -13,12 +13,11 @@ const wasmBytes = fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta
 const buildWasmSrc = fs.readFileSync(new URL('../scripts/build-wasm.mjs', import.meta.url), 'utf8');
 const indexHtml = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 
-test('scripts/build-wasm.mjs template and index.html include streaming preload support', () => {
+test('streaming preload is opt-in and does not duplicate the embedded startup load', () => {
   assert.match(buildWasmSrc, /export async function preloadHexEngineWasm\(/);
-  assert.match(
-    indexHtml,
-    /<link\s+rel="preload"\s+as="fetch"\s+href="\.\/wasm\/hex_engine\.wasm"\s+crossorigin>/,
-  );
+  assert.doesNotMatch(indexHtml, /<link\b[^>]*\bpreload\b[^>]*hex_engine\.wasm/i);
+  const app = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /void initHexEngineWasmAsync\(\);/);
 });
 
 test('preloadHexEngineWasm gracefully falls back to embedded base64 in Node / offline and shares singleton', async () => {
