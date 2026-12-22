@@ -77,3 +77,16 @@ test('default Pinpoint worker uses the compiled identity engine on real IR', asy
   assert.equal(response.ok, true);
   assert.ok(getWasmCallCount('identity_stream') > calls);
 });
+
+test('REG-IDENTITY-LARGE: cross-batch masks, exact multiples and the last byte use WASM', () => {
+  const block = 1024 * 1024;
+  const data = new Uint8Array(block * 2 + 25).subarray(7);
+  for (let i = 0; i < data.length; i++) data[i] = i;
+  const before = getWasmCallCount('identity_bytes');
+  for (const args of [[8, block + 9, block + 7, block + 9], [2, block * 2 + 2, -1, 12],
+    [0, data.length, block - 1, 2 * block + 1], [13, data.length, 40, 32]]) {
+    const expected = mode('js', () => stableDigestBytes(data, ...args));
+    assert.equal(mode('auto', () => stableDigestBytes(data, ...args)), expected);
+  }
+  assert.equal(getWasmCallCount('identity_bytes') - before, 4);
+});

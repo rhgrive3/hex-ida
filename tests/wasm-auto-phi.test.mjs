@@ -3,6 +3,9 @@ import test from 'node:test';
 import { getWasmCallCount, getFallbackCount } from '../js/core/hex-engine-bridge.js';
 import { buildSemanticSsa } from '../js/semantics/ssa/build.js';
 import { wasmPhiBlocks } from '../js/semantics/ssa/phi-wasm.js';
+import { analyzeSemanticDominance, createSemanticCfg, dominatesBlock } from '../js/semantics/cfg/index.js';
+import { handlePinpointWorkerMessage } from '../js/analysis/pinpoint-worker.js';
+import { withLightweightIdentity } from '../js/core/identity/index.js';
 
 function engine(mode, call) {
   const old = globalThis.HEX_ENGINE;
@@ -112,4 +115,111 @@ test('REG-AUTO-PHI: public SSA builder keeps virtual entry phi, abort checks and
     assert.throws(() => run(mode, {}, wasm.first), {name:'AbortError'});
     assert.throws(() => run(mode, {maxDefinitions:1}), /budget-exceeded-maxDefinitions/);
   }
+});
+
+function cfgInput(ids, edges) {
+  return { functionId:'graph', entryBlockId:ids[0], blocks:ids.map((id, i) => ({
+    id, successors:edges(i).map((k, j) => ({ to:ids[k], kind:'branch', metadata:{slot:j} })),
+  })) };
+}
+
+function dominanceRun(mode, input, maxWorkItems = 4194304, stop = Infinity) {
+  const cfg = createSemanticCfg(input);
+  let reads = 0;
+  const signal = { get aborted() { return ++reads === stop; } };
+  const result = engine(mode, () => analyzeSemanticDominance(cfg, { signal, budget:{ maxWorkItems } }));
+  return { cfg, result, reads };
+}
+
+test('REG-AUTO-DOMINANCE: public CFG, lexical DFS, repeated edges, dead blocks and entry backedges', () => {
+  let seed = 329;
+  const ids = ['start', '__proto__', '10', '2', 'a', 'a\0a', '💡', '私', 'dead'];
+  const pick = () => (seed = (seed * 16807) % 2147483647) % (ids.length - 1);
+  for (let i = 0; i < 96; i++) {
+    const input = cfgInput(ids, k => k ? [pick(), pick(), pick()] : [4, 5, 4, pick()]);
+    const before = getWasmCallCount('auto_dominance');
+    const js = dominanceRun('js', input);
+    assert.equal(getWasmCallCount('auto_dominance'), before);
+    const wasm = dominanceRun('auto', input);
+    assert.equal(getWasmCallCount('auto_dominance'), before + 1);
+    assert.equal(wasm.reads, js.reads);
+    assert.deepEqual(wasm.result, js.result);
+    assert.ok(Object.isFrozen(wasm.result.dominators.start));
+    for (const a of ids) for (const b of ids) {
+      assert.equal(dominatesBlock(wasm.result, a, b), js.result.dominators[b].includes(a));
+    }
+  }
+});
+
+test('REG-AUTO-DOMINANCE: #4551 exact shared budget and abort checks survive caching and retries', () => {
+  const input = cfgInput(['entry', 'a', 'b', 'c', 'd', 'exit'], k =>
+    [[1, 2], [3], [3], [4], [1, 2, 0, 5], []][k]);
+  const js = dominanceRun('js', input);
+  let minimum = 1;
+  for (; minimum < 512; minimum++) {
+    try { analyzeSemanticDominance(js.cfg, { budget:{ maxWorkItems:minimum } }); break; }
+    catch (error) { assert.match(error.message, /semantic-cfg-budget-exceeded-maxWorkItems/); }
+  }
+  assert.ok(minimum > 1 && minimum < 512);
+  const before = getWasmCallCount('auto_dominance');
+  const wasm = dominanceRun('auto', input, minimum);
+  assert.equal(getWasmCallCount('auto_dominance'), before + 1);
+  assert.deepEqual(wasm.result, js.result);
+  assert.equal(wasm.reads, js.reads);
+  assert.equal(analyzeSemanticDominance(wasm.cfg, { budget:{ maxWorkItems:minimum } }), wasm.result);
+  assert.throws(() => analyzeSemanticDominance(wasm.cfg, { budget:{ maxWorkItems:minimum - 1 } }), /budget-exceeded/);
+  for (const mode of ['js', 'auto']) {
+    assert.throws(() => dominanceRun(mode, input, minimum - 1), /semantic-cfg-budget-exceeded-maxWorkItems/);
+    for (const stop of [1, 2, Math.floor(js.reads / 2), js.reads]) {
+      assert.throws(() => dominanceRun(mode, input, minimum, stop), {name:'AbortError'});
+    }
+  }
+});
+
+test('REG-AUTO-DOMINANCE: oversized chain and mutable callers use the original live graph walk', () => {
+  const ids = Array.from({length:375}, (_, i) => String(i));
+  const input = cfgInput(ids, i => i + 1 === ids.length ? [] : [i + 1]);
+  const before = getWasmCallCount('auto_dominance');
+  const js = dominanceRun('js', input);
+  const wasm = dominanceRun('auto', input);
+  assert.deepEqual(wasm.result, js.result);
+  assert.equal(wasm.reads, js.reads);
+  const mutable = structuredClone(js.cfg);
+  assert.deepEqual(analyzeSemanticDominance(mutable), js.result);
+  mutable.blocks[0].successors.length = 0;
+  assert.deepEqual(analyzeSemanticDominance(mutable).reachable, ['0']);
+  assert.equal(getWasmCallCount('auto_dominance'), before);
+});
+
+test('REG-AUTO-DOMINANCE: Pinpoint worker uses both dominance and phi placement on a conditional update', async () => {
+  const graph = getWasmCallCount('auto_dominance');
+  const phi = getWasmCallCount('auto_phi');
+  const response = await handlePinpointWorkerMessage({id:1, addr:4096n, rows:[
+    {mn:'ldr', ops:'w8, [x0, #4]', word:0xb9400408},
+    {mn:'cbz', ops:'w8, #0x100c', word:0x34000048},
+    {mn:'add', ops:'w8, w8, #1', word:0x11000508},
+    {mn:'str', ops:'w8, [x0, #4]', word:0xb9000408},
+    {mn:'ret', ops:'', word:0xd65f03c0},
+  ]});
+  assert.equal(response.ok, true);
+  assert.equal(response.result.model._precomputedEngine, 'semantic-ir');
+  assert.ok(getWasmCallCount('auto_dominance') > graph);
+  assert.ok(getWasmCallCount('auto_phi') > phi);
+});
+
+test('REG-AUTO-DOMINANCE-LIVE: lightweight graph reads mutations from either cancellation getter', () => {
+  const input = cfgInput(['a', 'b', 'c'], i => i < 2 ? [i + 1] : []);
+  const before = getWasmCallCount('auto_dominance');
+  withLightweightIdentity(() => {
+    for (const getter of ['signal', 'aborted']) {
+      const cfg = createSemanticCfg(input);
+      let reads = 0;
+      const change = () => { if (++reads === 2) cfg.blocks[1].successors.length = 0; };
+      const options = getter === 'signal'
+        ? { get signal() { change(); return undefined; } }
+        : { signal:{ get aborted() { change(); return false; } } };
+      assert.deepEqual(analyzeSemanticDominance(cfg, options).reachable, ['a', 'b']);
+    }
+  });
+  assert.equal(getWasmCallCount('auto_dominance'), before);
 });

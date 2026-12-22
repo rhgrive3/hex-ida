@@ -22,7 +22,8 @@ import {
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
 } from './wasm-objc-swift-scanner.js';
-import { linkWasmStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
+import { runAutoBatch } from '../core/wasm-auto-batch.js';
+import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
 import { resolveVtableRefOwners } from './cxx/vtable-ref-resolver.js';
 import { resolveStrippedObjcMethods } from './apple/objc-method-resolver.js';
@@ -59,7 +60,6 @@ export {
   scanSwift5Rel32List,
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
-  linkWasmStructuralHints,
   normalizeFunctions,
   resolveStrippedCxxRtti,
   resolveVtableRefOwners,
@@ -195,14 +195,14 @@ function mergeVtableRefLinks(byFunction, addedByFunction) {
   });
 }
 
-function isSortedUniqueU32(u32, n) {
+function isSortedU32(u32, n, unique = true) {
   let prevLo = u32[0];
   let prevHi = u32[1];
   for (let i = 1; i < n; i++) {
     const i2 = i << 1;
     const lo = u32[i2];
     const hi = u32[i2 + 1];
-    if (hi < prevHi || (hi === prevHi && lo <= prevLo)) return false;
+    if (hi < prevHi || (hi === prevHi && (unique ? lo <= prevLo : lo < prevLo))) return false;
     prevLo = lo;
     prevHi = hi;
   }
@@ -428,10 +428,133 @@ function mergeCallsSameHiU32(
   };
 }
 
+
+// The linker remains independent of the engine. The suite injects this
+// scanner only for the ordinary ARM64 path, preserving standalone JS use.
+function scanConstRefs(code, base, count, tables, emit) {
+  if (!IS_LITTLE_ENDIAN || tables.length > 65536) return false;
+  const bounds = new BigUint64Array(3 * tables.length);
+  for (let i = 0; i < tables.length; i++) {
+    bounds[i * 3] = tables[i].va;
+    bounds[i * 3 + 1] = tables[i].endVa;
+    bounds[i * 3 + 2] = tables[i].prefixMaxEnd;
+  }
+  const chunk = 131072;
+  for (let first = 0; first < count; first += chunk) {
+    const skip = Math.min(first, 8);
+    const start = first - skip;
+    const n = Math.min(count - first, chunk) + skip;
+    const bytes = bounds.byteLength + 12 * n;
+    const input = code.subarray(start * 4, (start + n) * 4);
+    const hits = runAutoBatch('auto_const_refs', 'hex_auto_const_refs', bytes, (scan, buffer, ptr) => {
+      new BigUint64Array(buffer, ptr, bounds.length).set(bounds);
+      new Uint8Array(buffer, ptr + bounds.byteLength, input.length).set(input);
+      const used = scan(ptr, bytes, tables.length, n, skip, base + BigInt(start * 4));
+      if (used < 0 || used > n - skip) return null;
+      const rows = new Uint32Array(buffer, ptr + bounds.byteLength + n * 4, used * 2);
+      let last = skip - 1;
+      for (let j = 0; j < rows.length; j += 2) {
+        if (rows[j] <= last || rows[j] >= n || rows[j + 1] >= tables.length) return null;
+        last = rows[j];
+      }
+      return rows.slice();
+    });
+    // A rejected later batch replays JS from word zero. The linker's
+    // first-site deduplication leaves already accepted hits untouched.
+    if (!hits) return false;
+    for (let j = 0; j < hits.length; j += 2) emit(start + hits[j], tables[hits[j + 1]]);
+  }
+  return true;
+}
+
+function linksEnabled(opts) {
+  return !opts?.wasmExports && getEngineMode({ _engine: opts?._engine ?? opts?.engine }) !== 'js';
+}
+
+export function linkWasmStructuralHints(opts = {}) {
+  return linkStructuralHints(opts, linksEnabled(opts) ? scanConstRefs : null);
+}
+
+function firstCallAtOrAbove(from, length, address) {
+  let lo = 0, hi = length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (from[mid] < address) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Resolve ends in JS once (SymbolIndex may supply a callback), then give
+// WASM the entire destination index and a bounded range of sorted calls.
+// Do not split a caller across batches: its 200 distinct-target budget
+// includes destinations outside the function index.
+function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen) {
+  const blocks = [];
+  let total = 0;
+  const effective = new BigUint64Array(nodes.length);
+  for (let i = 0; i < nodes.length; i++) {
+    const end = ends[i];
+    if (end == null) continue;
+    if (typeof end !== 'bigint' || end < 0n || end > 0xffffffffffffffffn) return null;
+    effective[i] = end;
+  }
+  for (let first = 0; first < nodes.length;) {
+    const start = firstCallAtOrAbove(callFrom, callLen, nodes[first]);
+    if (start === callLen) break;
+    const boundary = start + 65536 < callLen ? callFrom[start + 65536] : null;
+    let hi = nodes[first], n = 0;
+    while (first + n < nodes.length && n < 16384) {
+      const end = effective[first + n];
+      if (boundary !== null && end > boundary) break;
+      if (end > hi) hi = end;
+      n++;
+    }
+    if (!n) return null;
+    const calls = firstCallAtOrAbove(callFrom, callLen, hi) - start;
+    if (calls) {
+      const capacity = Math.min(98304, n * CALLEE_LIMIT);
+      const kinds = callKind == null ? 0 : 1;
+      const bytes = (nodes.length + n + calls * 2 + capacity) * 8 + calls * kinds;
+      const from = callFrom.subarray(start, start + calls), to = callTo.subarray(start, start + calls);
+      const kind = kinds ? callKind.subarray(start, start + calls) : null;
+      const local = effective.subarray(first, first + n);
+      const block = runAutoBatch('auto_merge_calls', 'hex_auto_merge_calls', bytes, (merge, buffer, ptr) => {
+        const input = new BigUint64Array(buffer, ptr, nodes.length + n + calls * 2);
+        input.set(nodes);
+        input.set(local, nodes.length);
+        input.set(from, nodes.length + n);
+        input.set(to, nodes.length + n + calls);
+        if (kind) new Uint8Array(buffer, ptr + bytes - calls, calls).set(kind);
+        const used = merge(ptr, bytes, nodes.length, first, n, calls, capacity, kinds);
+        if (used < 0 || used > capacity) return null;
+        const src = new Uint32Array(buffer, ptr + input.byteLength, used);
+        const dst = new Uint32Array(buffer, ptr + input.byteLength + capacity * 4, used);
+        for (let j = 0; j < used; j++) {
+          if (src[j] < first || src[j] >= first + n || dst[j] >= nodes.length) return null;
+        }
+        return { src:src.slice(), dst:dst.slice() };
+      });
+      if (!block) return null;
+      blocks.push(block);
+      total += block.src.length;
+    }
+    first += n;
+  }
+  const edgeSrc = new Uint32Array(total), edgeDst = new Uint32Array(total);
+  let offset = 0;
+  for (const {src, dst} of blocks) {
+    edgeSrc.set(src, offset);
+    edgeDst.set(dst, offset);
+    offset += src.length;
+  }
+  return {edgeSrc, edgeDst};
+}
+
+
 function mergeCallsGeneral(
   nodes,
   numNodes,
-  program,
   callFrom,
   callTo,
   callLen,
@@ -442,13 +565,7 @@ function mergeCallsGeneral(
   maxNode,
   minNodeNum,
   addrToIdxMap,
-  progSym,
-  directSymMatch,
-  hasExplicitEnds,
-  regionBounds,
-  regLen,
-  b0,
-  fbRegEnd,
+  resolveEnd,
   callKind,
   calleeLimit,
 ) {
@@ -462,47 +579,7 @@ function mergeCallsGeneral(
 
   for (let u = 0; u < numNodes; u++) {
     const start = nodes[u];
-    let end = null;
-    let regEnd = null;
-
-    if (progSym) {
-      if (directSymMatch) {
-        if (hasExplicitEnds && typeof progSym._functionEnd === 'function') {
-          end = progSym._functionEnd(u);
-        }
-        if (regLen === 1) {
-          regEnd = (start >= b0.vmAddr && start < b0.vmEnd) ? (b0.vmEnd > b0.vmAddr ? b0.vmEnd : null) : fbRegEnd;
-        } else if (regLen > 1) {
-          let matched = false;
-          for (let ri = 0; ri < regLen; ri++) {
-            const b = regionBounds[ri];
-            if (start >= b.vmAddr && start < b.vmEnd) {
-              regEnd = b.vmEnd > b.vmAddr ? b.vmEnd : null;
-              matched = true;
-              break;
-            }
-          }
-          if (!matched) regEnd = fbRegEnd;
-        } else {
-          regEnd = fbRegEnd;
-        }
-      } else if (typeof program.functionRange === 'function') {
-        const range = program.functionRange(start);
-        end = toBigIntOrNull(range?.end);
-        const rs = toBigIntOrNull(range?.region?.vmAddr);
-        const rsz = toBigIntOrNull(range?.region?.size);
-        regEnd = rs != null && rsz != null && rsz > 0n ? rs + rsz : null;
-      }
-    }
-
-    if (end == null || end <= start) {
-      const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
-      if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
-        end = nextStart;
-      } else if (regEnd != null && regEnd > start) {
-        end = regEnd;
-      }
-    }
+    const end = resolveEnd(u);
     if (end == null || end <= start) continue;
 
     if (cIdx > 0 && callFrom[cIdx - 1] >= start) {
@@ -616,7 +693,7 @@ function mergeCallsGeneral(
   };
 }
 
-export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false } = {}) {
+export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false, engine = null, wasmExports = null } = {}) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   const limit = 262144;
   let nodes = null;
@@ -632,7 +709,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       let sortedUnique = true;
       if (IS_LITTLE_ENDIAN) {
         const u32 = new Uint32Array(funcs.buffer, funcs.byteOffset, n * 2);
-        sortedUnique = isSortedUniqueU32(u32, n);
+        sortedUnique = isSortedU32(u32, n);
         if (sortedUnique) funcsU32 = u32;
       } else {
         for (let i = 1; i < n; i++) {
@@ -735,6 +812,78 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       };
     }
 
+    const regionBounds = Array.isArray(program._regionBounds) ? program._regionBounds : null;
+    const regLen = regionBounds ? regionBounds.length : 0;
+    const b0 = regLen === 1 ? regionBounds[0] : null;
+    const fbStart = toBigIntOrNull(program.region?.vmAddr);
+    const fbSize = toBigIntOrNull(program.region?.size);
+    const fbRegEnd = fbStart != null && fbSize != null && fbSize > 0n ? fbStart + fbSize : null;
+
+    const progSym = program.symbols && program.symbols.functionCount ? program.symbols : null;
+    const directSymMatch = Boolean(progSym && progSym === symbols && nodesMatchSymbolsFuncs);
+    const hasExplicitEnds = Boolean(
+      progSym
+      && ((progSym.funcEnds && progSym.funcEnds.length > 0)
+        || (progSym.functionTopologyEnds && progSym.functionTopologyEnds.size > 0)),
+    );
+
+    const resolveEnd = (u) => {
+      const start = nodes[u];
+      let end = null;
+      let regEnd = null;
+
+      if (progSym) {
+        if (directSymMatch) {
+          if (hasExplicitEnds && typeof progSym._functionEnd === 'function') {
+            end = progSym._functionEnd(u);
+          }
+          if (regLen === 1) {
+            regEnd = (start >= b0.vmAddr && start < b0.vmEnd) ? (b0.vmEnd > b0.vmAddr ? b0.vmEnd : null) : fbRegEnd;
+          } else if (regLen > 1) {
+            let matched = false;
+            for (let ri = 0; ri < regLen; ri++) {
+              const b = regionBounds[ri];
+              if (start >= b.vmAddr && start < b.vmEnd) {
+                regEnd = b.vmEnd > b.vmAddr ? b.vmEnd : null;
+                matched = true;
+                break;
+              }
+            }
+            if (!matched) regEnd = fbRegEnd;
+          } else {
+            regEnd = fbRegEnd;
+          }
+        } else if (typeof program.functionRange === 'function') {
+          const range = program.functionRange(start);
+          end = toBigIntOrNull(range?.end);
+          const rs = toBigIntOrNull(range?.region?.vmAddr);
+          const rsz = toBigIntOrNull(range?.region?.size);
+          regEnd = rs != null && rsz != null && rsz > 0n ? rs + rsz : null;
+        }
+      }
+
+      if (end == null || end <= start) {
+        const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
+        if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
+          end = nextStart;
+        } else if (regEnd != null && regEnd > start) {
+          end = regEnd;
+        }
+      }
+      return end;
+    };
+
+    let cachedEnds = null;
+    if (linksEnabled({engine, wasmExports}) && !allIndexedCallees && IS_LITTLE_ENDIAN &&
+        nodes instanceof BigUint64Array && Number.isSafeInteger(callLen) && callLen > 0 &&
+        (callKind == null || (callKind instanceof Uint8Array && callKind.length >= callLen)) &&
+        isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false)) {
+      cachedEnds = new Array(numNodes);
+      for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
+      const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen);
+      if (merged) return {numNodes, nodes, ...merged};
+    }
+
     // Build cache-friendly interleaved Int32 open-addressing hash table for addr -> nodeIdx
     // when range fits in 31-bit offset within 53-bit safe integers.
     const minNode = nodes[0];
@@ -771,21 +920,6 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       addrToIdxMap = new Map();
       for (let i = 0; i < numNodes; i++) addrToIdxMap.set(nodes[i], i);
     }
-
-    const regionBounds = Array.isArray(program._regionBounds) ? program._regionBounds : null;
-    const regLen = regionBounds ? regionBounds.length : 0;
-    const b0 = regLen === 1 ? regionBounds[0] : null;
-    const fbStart = toBigIntOrNull(program.region?.vmAddr);
-    const fbSize = toBigIntOrNull(program.region?.size);
-    const fbRegEnd = fbStart != null && fbSize != null && fbSize > 0n ? fbStart + fbSize : null;
-
-    const progSym = program.symbols && program.symbols.functionCount ? program.symbols : null;
-    const directSymMatch = Boolean(progSym && progSym === symbols && nodesMatchSymbolsFuncs);
-    const hasExplicitEnds = Boolean(
-      progSym
-      && ((progSym.funcEnds && progSym.funcEnds.length > 0)
-        || (progSym.functionTopologyEnds && progSym.functionTopologyEnds.size > 0)),
-    );
 
     if (
       useInt32Hash
@@ -838,28 +972,9 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
     }
 
     const { edgeSrc, edgeDst } = mergeCallsGeneral(
-      nodes,
-      numNodes,
-      program,
-      callFrom,
-      callTo,
-      callLen,
-      useInt32Hash,
-      ht,
-      htMask,
-      minNode,
-      maxNode,
-      minNodeNum,
-      addrToIdxMap,
-      progSym,
-      directSymMatch,
-      hasExplicitEnds,
-      regionBounds,
-      regLen,
-      b0,
-      fbRegEnd,
-      callKind,
-      calleeLimit,
+      nodes, numNodes, callFrom, callTo, callLen, useInt32Hash,
+      ht, htMask, minNode, maxNode, minNodeNum, addrToIdxMap,
+      cachedEnds ? i => cachedEnds[i] : resolveEnd, callKind, calleeLimit,
     );
     return { numNodes, nodes, edgeSrc, edgeDst };
   }
@@ -1128,7 +1243,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
       edgeDst: o.callgraph.edgeDst,
     };
   } else if (o.program) {
-    const cg = extractCallGraphFromProgram(o.program, o.symbols);
+    const cg = extractCallGraphFromProgram(o.program, o.symbols, common);
     if (cg && cg.numNodes > 0) {
       const metrics = analyzeCallGraphMetrics(cg.numNodes, cg.edgeSrc, cg.edgeDst, common);
       const summary = summarizeCallGraphRoles(metrics.role);
@@ -1274,6 +1389,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (fnSource && (out.vtables || out.constTables || out.cxxRtti)) {
     try {
       const links = linkWasmStructuralHints({
+        ...common,
         codeBytes: o.codeBytes instanceof Uint8Array ? o.codeBytes : null,
         textVa: xrefTextVa,
         functions: normalizedFns.length > 0 ? normalizedFns : fnSource,

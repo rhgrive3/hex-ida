@@ -321,6 +321,17 @@ static void test_merge_origins_and_bind_arena_ptr() {
 }
 
 static void test_streamed_digest() {
+  uint32_t bytes_state[8] = {};
+  const uint8_t data[] = {0, 1, 10, 19, 100, 255};
+  char expected[32] = {};
+  assert(hex_identity_digest_bytes(data, 6, 0, 6, 2, 4, expected) == HEX_OK);
+  assert(hex_identity_feed_bytes(data, 3, 2, 3, 1, bytes_state) == HEX_OK);
+  assert(hex_identity_feed_bytes(data, 1048577, 0, 0, 0, bytes_state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_bytes(data, 3, 0, 4, 0, bytes_state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_bytes(data, 3, 0, 0, 4, bytes_state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_bytes(data + 3, 1, 0, 1, 0, bytes_state) == HEX_OK);
+  assert(hex_identity_feed_bytes(data + 4, 2, 0, 0, 2, bytes_state) == HEX_OK);
+  assert(std::memcmp(expected, bytes_state, sizeof(expected)) == 0);
   uint32_t state[] = {HEX_FNV64_OFFSET_LOW, HEX_FNV64_OFFSET_HIGH,
                       HEX_FNV64_OFFSET_HIGH, HEX_FNV64_OFFSET_LOW};
   const uint16_t malformed[] = { '[', 384, 2, 'a' };

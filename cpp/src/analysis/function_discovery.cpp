@@ -53,6 +53,8 @@ constexpr uint32_t kInteriorFrame = 1u << 26;
 constexpr uint32_t kRestoredPair = 1u << 27;
 constexpr uint32_t kRestoredFrame = 1u << 28;
 constexpr uint32_t kRestoredSp = 1u << 29;
+constexpr uint32_t kAfterTerminal = 1u << 30;
+constexpr uint32_t kBitmapOnly = 1u << 31;
 
 }  // namespace
 
@@ -69,6 +71,8 @@ int32_t hex_arm64_function_discovery(const uint32_t* words, uint32_t count,
   // Preserve the closing word too. The longest open sequence is twelve
   // instructions after BR. At word 13 the caller must flush its signature.
   uint32_t keep = evidence ? 13u : 3u;
+  uint32_t window_end = keep;
+  bool previous_terminal = false;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t w = words[i];
     const uint32_t kind = discovery_kind(w, full);
@@ -102,10 +106,21 @@ int32_t hex_arm64_function_discovery(const uint32_t* words, uint32_t count,
     // words below preserve the worker's rolling FP/LR and thunk history.
     const bool interesting = terminal || target || (evidence && (prologue || (header & kInteriorFrame)));
     if (interesting || i < keep || i + 3u >= count) {
+      // REG-DISCOVERY-BITMAP (wasm-function-discovery.test.mjs). An ordinary
+      // branch, call or prologue outside a live thunk/trap window requires
+      // only region-relative evidence. Never bypass the B .+4 seed, a tail
+      // epilogue or a closing window record. For B; RET, the RET still
+      // starts at a boundary even when its predecessor used the fast path.
+      if (evidence && previous_terminal) header |= kAfterTerminal;
+      if (evidence && i >= window_end && i + 3u < count &&
+          (!terminal || (direct && delta != 4u && !(header & (kRestoredFrame | kRestoredSp))))) {
+        header |= kBitmapOnly;
+      }
       out[written * 2u] = header;
       out[written * 2u + 1u] = static_cast<uint32_t>(delta);
       ++written;
     }
+    previous_terminal = terminal;
     uint32_t following = 0;
     if (terminal) {
       following = evidence ? 1u : 3u;
@@ -115,6 +130,7 @@ int32_t hex_arm64_function_discovery(const uint32_t* words, uint32_t count,
       following = 1u;  // possible prologue after a noreturn call
     }
     if (i + 1u + following > keep) keep = i + 1u + following;
+    if (evidence && (kind == HEX_ARM64_KIND_TRAP || following > 1u)) window_end = keep;
   }
   return static_cast<int32_t>(written);
 }

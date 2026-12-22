@@ -315,6 +315,10 @@ function __addressBitmap(region) {
     return Number.isSafeInteger(index) ? index : -1;
   };
   return {
+    addByteOffset(offset) {
+      const index = offset >>> 2;
+      bits[index >>> 3] |= 1 << (index & 7);
+    },
     add(addr) {
       const index = indexOf(addr);
       if (index >= 0) bits[index >> 3] |= 1 << (index & 7);
@@ -366,6 +370,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const relocatedBranchSites = slice?.info?.filetype === 1 ? arm64ObjectBranchRelocationSites(slice.info, region) : null;
   const imageBase = slice && slice.info ? slice.info.textVM : null;
+  const Words = globalThis.Words;
   const discoveryBridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
   const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Map();
   const exactMetadata = __addressBitmap(region);
@@ -642,6 +647,12 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
     }
     trapRunStart = null; trapRunValues = [];
   };
+  // REG-DISCOVERY-BITMAP: a signed B/BL displacement can carry over the
+  // 64-bit address boundary, but wrapping cannot land back in a region of
+  // at most 4 GiB. Keep the BigInt path for wider/non-canonical regions.
+  const regionBytes = Number(region.size);
+  const bitmapOffsets = regionBytes <= 0x100000000 && lo >= 0n && hi <= (1n << 64n);
+  const afterTerminal = 1 << 30, bitmapOnly = 1 << 31;
   const scanReader = typeof readScanBlock === 'function' ? readScanBlock : readRange;
   const scanBlockSize = typeof STREAM_SCAN_BLOCK === 'number' ? STREAM_SCAN_BLOCK : 1024 * 1024;
   const maybeYield = typeof createYielder === 'function' ? createYielder(16) : yieldToQueue;
@@ -658,6 +669,23 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         const header = events ? events[row * 2] : 0;
         const local = events ? header & 0xffff : row;
         const i = base + local;
+        if (bitmapOffsets && (header & bitmapOnly)) {
+          const offset = pos + i * 4;
+          if (header & afterTerminal) terminalStarts.addByteOffset(offset);
+          if (header & DISCOVERY_PROLOGUE) prologues.addByteOffset(offset);
+          if (header & DISCOVERY_INTERIOR_FRAME) interiorFrameSetups.addByteOffset(offset);
+          const dest = offset + events[row * 2 + 1];
+          if (dest >= 0 && dest < regionBytes) {
+            const kind = (header >>> 16) & 255;
+            if (kind === Words.KIND.CONDBR) conditionalTargets.addByteOffset(dest);
+            else if ((kind === Words.KIND.CALL || kind === Words.KIND.BRANCH) &&
+                     !relocatedBranchSites?.has(lo + BigInt(offset))) {
+              if (kind === Words.KIND.CALL) directCalls.addByteOffset(dest);
+              else if (directBranches.length < 400000) directBranches.push(offset, dest);
+            }
+          }
+          continue;
+        }
         const w = dv.getUint32(i * 4, true);
         const pc = region.vmAddr + BigInt(pos + i * 4);
         // REG-DISCOVERY-WINDOW: the sparse scanner preserves every active
@@ -667,7 +695,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
           prevThirdWord = dv.getUint32((i - 3) * 4, true);
           prevPrevWord = dv.getUint32((i - 2) * 4, true);
           prevWord = dv.getUint32((i - 1) * 4, true);
-          prevEnd = false;
+          prevEnd = !!(header & afterTerminal);
           prevTrap = false;
         }
         nextIndex = i + 1;

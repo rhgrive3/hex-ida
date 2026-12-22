@@ -156,3 +156,58 @@ test('REG-DISCOVERY-WINDOW: bound scratch and packed offsets even on dense input
   assert.equal(ex.hex_arm64_function_discovery(-8, 3, 1, -8, 3), -1);
   assert.equal(ex.hex_arm64_function_metadata(-8, 4, 0n, 0n, 0n, 100n, 1, 0, -8, 4), -1);
 });
+
+test('REG-DISCOVERY-BITMAP: direct evidence preserves mixed windows and high addresses', async (t) => {
+  const old = globalThis.HEX_ENGINE;
+  t.after(() => { if (old === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = old; });
+  globalThis.HEX_ENGINE = 'auto';
+  const words = new Uint32Array(512).fill(NOP);
+  // The first BL is relocated, the second one is real. B; RET must still
+  // mark the RET boundary when B is handled as a bitmap-only event.
+  words.set([0x94000000, 0x94000000, 0x14000002, RET, STP, FRAME, 0x54ffffc0], 32);
+  words.set([LDP, 0x17fffffe, BR, LOAD, BR, LOAD, BR, LOAD, BR], 88);
+  words.set([ADRP, ADD, RET, ADRP, ADD, RET, 0x14000001, NOP, 0x14000001], 150);
+  words.set([16, 4, 4, 4, 16, 4, 4, 4, 16, 4, 4, 4, 16, 4, 4, 4], 180);
+  words.set([0x96000000, 0x95ffffff, 0x14800000, 0xb4ffffe0, 0x37ffffc0], 250);
+
+  const events = engine.wasmArm64FunctionDiscovery(new Uint8Array(words.buffer), true);
+  const flags = new Map();
+  for (let i = 0; i < events.length; i += 2) flags.set(events[i] & 0xffff, events[i]);
+  assert.ok(flags.get(32) & (1 << 31));
+  assert.ok(flags.get(34) & (1 << 31));
+  assert.ok(flags.get(35) & (1 << 30));
+  assert.ok(flags.get(89) & (1 << 27));
+  assert.equal(flags.get(89) & (1 << 31), 0);
+  assert.equal(flags.get(156) & (1 << 31), 0);
+  assert.equal(flags.get(196) & (1 << 31), 0);
+
+  async function collect(bridge, origin) {
+    const worker = loadWorker(bridge);
+    worker.origin = origin;
+    worker.binary = new Blob([words]);
+    return structuredClone(await vm.runInContext(`(async () => {
+      file = binary;
+      fileSize = BigInt(file.size);
+      const region = { id:'code', vmAddr:origin, size:fileSize, fileOffset:0n };
+      const slice = { regions:[region], info:{ filetype:1, isArm64:true,
+        relocations:[{segment:'', section:'', address:origin + 128n, type:2, pcrel:true, length:2}] } };
+      const ev = await __functionEvidence(region, slice, 1, 200000, 0);
+      for (const key in ev) {
+        if (ev[key]?.forEach && !Array.isArray(ev[key])) {
+          const addrs = [];
+          ev[key].forEach(addr => addrs.push(addr));
+          ev[key] = addrs;
+        }
+      }
+      return ev;
+    })()`, worker));
+  }
+  for (const origin of [0n, (1n << 64n) - BigInt(words.byteLength), 1n << 64n]) {
+    const reference = await collect({}, origin);
+    assert.equal(reference.directCalls.includes(origin + 128n), false);
+    assert.ok(reference.terminalStarts.includes(origin + 140n));
+    for (const size of [63, 64, 512]) {
+      assert.deepEqual(await collect({ ...engine, DISCOVERY_SCAN_WORDS:size }, origin), reference);
+    }
+  }
+});

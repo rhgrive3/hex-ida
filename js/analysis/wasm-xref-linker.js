@@ -936,7 +936,7 @@ function gpWriteMaskArm64(w) {
  *   skippedCodeScan: boolean,
  * }}
  */
-export function linkWasmStructuralHints(opts = {}) {
+export function linkWasmStructuralHints(opts = {}, scanConstRefs = null) {
   const {
     codeBytes = null,
     textVa = null,
@@ -1308,7 +1308,18 @@ export function linkWasmStructuralHints(opts = {}) {
     const tablesSafe53 = normConstTables[0].vaNum >= 0 && lastTbl.prefixMaxEndNum >= 0;
     const scanSafe53 = tablesSafe53 && textVaBig >= 0n && textEndBig <= ADRP_MAX_SAFE_TEXT_END;
 
-    if (scanSafe53) {
+    // The suite can inject the engine without changing this module's
+    // single-import boundary. Keep function lookup, deduplication and tags
+    // identical to the local path. See tests/wasm-auto-links.test.mjs.
+    const scanned = scanSafe53 && hasNormalizedFns && scanConstRefs &&
+      scanConstRefs(codeBytes, textVaBig, totalInsns, normConstTables, (index, table) => {
+        const insnVa = textVaBig + BigInt(index * 4);
+        const fnIdx = fnSafe53
+          ? findContainingFunctionIdxBinaryNum(fnStartsNum, fnEndsNum, Number(insnVa))
+          : findContainingFunctionIdx(normalizedFunctions, insnVa, fnMeta);
+        if (fnIdx >= 0) recordConstTableHit(table, insnVa, fnIdx);
+      });
+    if (scanSafe53 && !scanned) {
       const textVaNum = Number(textVaBig);
       const textVaLow12 = Number(textVaBig & 0xfffn);
       const minVaNum = normConstTables[0].vaNum;
@@ -1493,7 +1504,7 @@ export function linkWasmStructuralHints(opts = {}) {
           activeMask &= ~gpWrite;
         }
       }
-    } else {
+    } else if (!scanSafe53) {
       const regPages = new Map();
 
       for (let insnIdx = 0; insnIdx < totalInsns; insnIdx++) {

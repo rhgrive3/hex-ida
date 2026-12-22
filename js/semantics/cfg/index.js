@@ -1,4 +1,5 @@
-import { deepFreeze, jsonSafe, stableStringify } from '../../core/identity/index.js';
+import { deepFreeze, isLightweightIdentityActive, jsonSafe, stableStringify } from '../../core/identity/index.js';
+import { wasmDominance } from './dominance-wasm.js';
 
 export const SEMANTIC_CFG_CONTRACT_VERSION = '2.0.0';
 export const SEMANTIC_CFG_EDGE_KINDS = Object.freeze([
@@ -128,6 +129,7 @@ function normalizeBlock(input, rawSuccessors) {
 
 const immutableCfgIndexes = new WeakMap();
 const canonicalSemanticCfgs = new WeakSet();
+const lightweightCfgs = new WeakSet();
 const canonicalDominanceCache = new WeakMap();
 const canonicalDominanceResults = new WeakSet();
 const dominanceTreeIndexCache = new WeakMap();
@@ -227,6 +229,7 @@ export function createSemanticCfg(input, options = {}) {
     blocks: normalizedBlocks,
   });
   canonicalSemanticCfgs.add(published);
+  if (!Object.isFrozen(published)) lightweightCfgs.add(published);
   return published;
 }
 
@@ -338,6 +341,17 @@ export function deterministicTraversal(cfg, options = {}) {
   return Object.freeze(options.includeUnreachable === false ? rpo : [...rpo, ...unreachable]);
 }
 
+function canBatchDominance(cfg, options) {
+  if (!lightweightCfgs.has(cfg)) return true;
+  // REG-AUTO-DOMINANCE-LIVE (wasm-auto-phi): lightweight identity
+  // skips freezing. A signal getter may remove b -> c at DFS tick 1.
+  // Only batch the synchronous worker path with its own nullish signal
+  // data property. Never invoke a caller's getter to test eligibility.
+  if (!isLightweightIdentityActive() || !options) return false;
+  const signal = Object.getOwnPropertyDescriptor(options, 'signal');
+  return Boolean(signal && 'value' in signal && signal.value == null);
+}
+
 export function analyzeSemanticDominance(cfg, options = {}) {
   assertNotAborted(options);
   const maxWork = limit(options, 'maxWorkItems');
@@ -347,6 +361,16 @@ export function analyzeSemanticDominance(cfg, options = {}) {
     if (cached !== undefined) {
       if (cached.workUsed > maxWork) fail('semantic-cfg-budget-exceeded-maxWorkItems');
       return cached.result;
+    }
+    // REG-AUTO-DOMINANCE (#4551, wasm-auto-phi): preserve every abort
+    // read outside shared scratch. A rejected batch spends no ticks.
+    const batch = canBatchDominance(cfg, options) ? wasmDominance(cfg, maxWork) : null;
+    if (batch) {
+      for (let i = 0; i < batch.checks; ++i) assertNotAborted(options);
+      const result = deepFreeze(batch.result);
+      canonicalDominanceResults.add(result);
+      canonicalDominanceCache.set(cfg, { result, workUsed:batch.work });
+      return result;
     }
   }
   let workUsed = 0;

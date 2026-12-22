@@ -335,18 +335,33 @@ export function wasmDigestByteRange(bytes, start, end, maskStart, maskEnd) {
   const ex = getHexEngineExportsSafe();
   if (!ex?.hex_identity_digest_bytes || !isWasmBulkMemorySupported()) return noteFallback(domain, 'wasm_unavailable');
   if (!(bytes instanceof Uint8Array) || ![start, end, maskStart, maskEnd].every(Number.isSafeInteger) ||
-      start < 0 || end < start || end > bytes.length || end - start > 1024 * 1024) {
+      start < 0 || end < start || end > bytes.length) {
     return noteFallback(domain, 'invalid_range');
   }
+  // REG-IDENTITY-LARGE: hash the entire file with one bounded allocation.
+  // Keep mask coordinates absolute until each slice is ready to copy.
+  const capacity = 1024 * 1024;
   const length = end - start;
+  if (length > capacity && !ex.hex_identity_feed_bytes) return noteFallback(domain, 'stream_unavailable');
   try {
+    const source = new Uint8Array(bytes.buffer, bytes.byteOffset + start, length);
+    if (source.buffer === ex.memory.buffer) return noteFallback(domain, 'scratch_alias');
     ex.hex_identity_reset();
-    const ptr = ex.hex_identity_alloc(32 + length);
+    const ptr = ex.hex_identity_alloc(32 + Math.min(length, capacity));
     if (!ptr) return noteFallback(domain, 'oom');
-    new Uint8Array(ex.memory.buffer, ptr + 32, length).set(new Uint8Array(bytes.buffer, bytes.byteOffset + start, length));
-    const relative = n => Math.min(length, Math.max(0, n - start));
-    const rc = ex.hex_identity_digest_bytes(ptr + 32, length, 0, length, relative(maskStart), relative(maskEnd), ptr);
-    if (rc !== HEX_OK) return noteFallback(domain, 'wasm_status_' + rc);
+    const dest = new Uint8Array(ex.memory.buffer, ptr + 32, Math.min(length, capacity));
+    for (let offset = 0; ; offset += capacity) {
+      const n = Math.min(capacity, length - offset);
+      const last = offset + n === length;
+      dest.set(source.subarray(offset, offset + n));
+      const relative = pos => Math.min(n, Math.max(0, pos - (start + offset)));
+      const lo = relative(maskStart), hi = relative(maskEnd);
+      const rc = length <= capacity
+        ? ex.hex_identity_digest_bytes(ptr + 32, n, 0, n, lo, hi, ptr)
+        : ex.hex_identity_feed_bytes(ptr + 32, n, lo, hi, (offset === 0 ? 1 : 0) | (last ? 2 : 0), ptr);
+      if (rc !== HEX_OK) return noteFallback(domain, 'wasm_status_' + rc);
+      if (last) break;
+    }
     const result = textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, 32));
     recordWasmCall(domain);
     return result;

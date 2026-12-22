@@ -1143,6 +1143,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/wasm-auto-links.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-memory.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-phi.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

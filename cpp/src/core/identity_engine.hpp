@@ -48,6 +48,12 @@ HexStatus HEX_WASM_EXPORT("hex_identity_digest_utf8") hex_identity_digest_utf8(
 HexStatus HEX_WASM_EXPORT("hex_identity_feed_json") hex_identity_feed_json(
     const uint16_t* tokens, uint32_t count, uint32_t* state);
 
+// Feed a bounded slice of a single decimal byte array. The first slice
+// initializes state and the last replaces it with 32 lowercase ASCII bytes.
+HexStatus HEX_WASM_EXPORT("hex_identity_feed_bytes") hex_identity_feed_bytes(
+    const uint8_t* data, uint32_t len, uint32_t mask_start, uint32_t mask_end,
+    uint32_t flags, uint32_t* state);
+
 // Byte-native equivalent of `stableDigestBytes(bytes, start, end, maskStart, maskEnd)`.
 // Writes 32 lowercase hex ASCII bytes into `out_hex32`.
 HexStatus HEX_WASM_EXPORT("hex_identity_digest_bytes") hex_identity_digest_bytes(

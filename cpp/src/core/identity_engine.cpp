@@ -1496,6 +1496,42 @@ HexStatus hex_identity_feed_json(const uint16_t* tokens, uint32_t count, uint32_
   return HEX_OK;
 }
 
+HexStatus hex_identity_feed_bytes(const uint8_t* data, uint32_t len,
+    uint32_t mask_start, uint32_t mask_end, uint32_t flags, uint32_t* state) {
+  if (!state || !data || !len || len > 1048576u || mask_start > len ||
+      mask_end > len || flags > 3u) return HEX_ERR_INVALID_ARG;
+#if defined(HEX_UNIFIED_WASM)
+  const auto& arena = hex::identity::active_arena();
+  const uintptr_t base = reinterpret_cast<uintptr_t>(arena.base());
+  const uintptr_t ptr = reinterpret_cast<uintptr_t>(state);
+  const uint32_t bytes = 32u + len;
+  if ((ptr & 3u) || ptr < base || bytes > arena.used() || ptr - base > arena.used() - bytes ||
+      reinterpret_cast<uintptr_t>(data) != ptr + 32u) return HEX_ERR_INVALID_ARG;
+#endif
+  hex::identity::DualFnvState hash;
+  if (flags & 1u) {
+    hash.feed_u16('[');
+  } else {
+    hash.a = state[0] | (static_cast<uint64_t>(state[1]) << 32);
+    hash.b = state[2] | (static_cast<uint64_t>(state[3]) << 32);
+    hash.feed_u16(',');
+  }
+  for (uint32_t i = 0; i < len; ++i) {
+    if (i) hash.feed_u16(',');
+    hash.feed_decimal_byte(i >= mask_start && i < mask_end ? 0 : data[i]);
+  }
+  if (flags & 2u) {
+    hash.feed_u16(']');
+    hash.write_hex32(reinterpret_cast<char*>(state));
+  } else {
+    state[0] = static_cast<uint32_t>(hash.a);
+    state[1] = static_cast<uint32_t>(hash.a >> 32);
+    state[2] = static_cast<uint32_t>(hash.b);
+    state[3] = static_cast<uint32_t>(hash.b >> 32);
+  }
+  return HEX_OK;
+}
+
 HexStatus hex_identity_digest_bytes(
     const uint8_t* data,
     uint32_t len,

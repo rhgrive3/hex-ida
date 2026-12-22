@@ -710,7 +710,7 @@ export function stableDigestBytes(bytes, start = 0, end = bytes == null ? 0 : by
   // Only unboxed, contiguous bytes have a guaranteed 0..255 domain.
   // Preserve validation and masked element reads for arbitrary array-likes.
   if (bytes instanceof Uint8Array && Object.getPrototypeOf(bytes) === Uint8Array.prototype &&
-      end - start <= 1024 * 1024 && Number.isSafeInteger(maskStart) && Number.isSafeInteger(maskEnd)) {
+      Number.isSafeInteger(maskStart) && Number.isSafeInteger(maskEnd)) {
     const digest = wasmDigestByteRange(bytes, start, end, maskStart, maskEnd);
     if (digest !== null) return digest;
   }

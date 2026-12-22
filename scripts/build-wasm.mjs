@@ -142,6 +142,7 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/auto_rank.cpp',
   'cpp/src/analysis/auto_evidence.cpp',
   'cpp/src/analysis/auto_phi.cpp',
+  'cpp/src/analysis/auto_links.cpp',
   'cpp/src/analysis/auto_recognition.cpp',
   'cpp/src/analysis/func_fingerprint_wasm.cpp',
   'cpp/src/analysis/jumptable_scanner.cpp',
