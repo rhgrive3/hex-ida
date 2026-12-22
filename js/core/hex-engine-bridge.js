@@ -3330,6 +3330,28 @@ function extractIndirectBranchTableVas(words, baseAddr) {
   return out;
 }
 
+// REG-IR-RODATA (test_arm64_general_emit_native, wave3-wasm-engine-bridge):
+// a pointer array in writable data can change before BR. A relocatable
+// table becomes read-only only when PT_GNU_RELRO covers the same file bytes.
+function elfTableIsReadOnly(file, sec) {
+  if (sec.type !== 1 || (sec.flags & 0xc06n) !== 2n) return false; // allocated PROGBITS, no TLS/code/compression
+  if (!(sec.flags & 1n)) return true;
+  const dv = new DataView(file.buffer, file.byteOffset, file.byteLength);
+  const off = Number(dv.getBigUint64(32, true));
+  const stride = dv.getUint16(54, true);
+  const count = dv.getUint16(56, true);
+  if (off < 64 || stride < 56 || off + stride * count > file.length) return false;
+  for (let i = 0; i < count; i++) {
+    const p = off + i * stride;
+    if (dv.getUint32(p, true) !== 0x6474e552) continue;
+    const delta = sec.addr - dv.getBigUint64(p + 16, true);
+    if (delta >= 0n && dv.getBigUint64(p + 8, true) + delta === sec.offset &&
+        delta + sec.size <= dv.getBigUint64(p + 32, true) &&
+        delta + sec.size <= dv.getBigUint64(p + 40, true)) return true;
+  }
+  return false;
+}
+
 function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
   const MAX_RODATA_BYTES = 256 * 1024;
   const targetVas = extractIndirectBranchTableVas(words, baseAddr);
@@ -3337,7 +3359,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
   if (elfInfo && fileBytes instanceof Uint8Array) {
     /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const buildElfSlice = (sec, focusVa) => {
-      if (!sec || sec.type === 8 || sec.size <= 0n || sec.addr <= 0n) return null;
+      if (!sec || sec.size <= 0n || sec.addr <= 0n || !elfTableIsReadOnly(fileBytes, sec)) return null;
       let baseDelta = 0n;
       if (focusVa != null && Number(sec.size) > MAX_RODATA_BYTES && focusVa > sec.addr) {
         const delta = focusVa - sec.addr;
@@ -3382,15 +3404,17 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
 
     const exact = elfInfo.secs.find((s) => s.name === '.rodata' && s.type !== 8 && s.size > 0n && s.addr > 0n);
     const sec = exact || elfInfo.secs.find((s) => s.name.startsWith('.rodata') && s.type !== 8 && s.size > 0n && s.addr > 0n);
-    if (sec) {
-      const res = buildElfSlice(sec, null);
-      if (res) return res;
-    }
+    // Authoritative ELF flags take precedence over generic section hints.
+    return sec ? buildElfSlice(sec, null) : null;
   }
   if (Array.isArray(sections)) {
     /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const readGenericSec = (sec, focusVa) => {
-      if (!sec) return null;
+      if (!sec || sec.zerofill || sec.nobits || sec.writable === true || sec.isWritable === true ||
+          sec.perms?.write === true || String(sec.permissions ?? sec.perm ?? '').includes('w')) return null;
+      const readOnly = sec.readOnly === true || sec.readonly === true || sec.writable === false ||
+        sec.isWritable === false || sec.perms?.write === false || sec.permissions === 'r--' || sec.perm === 'r--';
+      if (!readOnly) return null;
       let start, size, foff;
       try {
         start = BigInt(sec.address ?? sec.vmAddr ?? sec.addr ?? 0);

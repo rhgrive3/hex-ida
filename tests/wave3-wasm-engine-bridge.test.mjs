@@ -288,6 +288,7 @@ test('findRodataSlice: R_AARCH64_RELATIVE relocation with addend >= 2^63 does no
   };
   writeShdr(1, 1, 3, 0n, 0x100n, BigInt(shstrBytes.length)); // .shstrtab (SHT_STRTAB)
   writeShdr(2, 11, 1, 0x20000n, 0x200n, 64n); // .rodata (SHT_PROGBITS)
+  dv.setBigUint64(0x388, 2n, true); // SHF_ALLOC
   writeShdr(3, 19, 4, 0x20280n, 0x280n, 24n, 24n); // .rela.dyn (SHT_RELA)
 
   // Function with indirect branch (`br x0`) so wasmDecompileArm64Function invokes findRodataSlice
@@ -367,4 +368,24 @@ test('wasmDecompileArm64Function Track A: preserves lossFlags & 2 for 0-arg exte
   assert.ok(resThunk && typeof resThunk.pseudocode === 'string');
   assert.equal(resThunk.pseudocode.includes('/* arguments unknown */'), false);
   assert.equal((resThunk.lossFlags & 2) !== 0, true, 'commentless rawLossFlags & 2 must remain fail-closed');
+});
+
+test('REG-IR-RODATA: only read immutable sections as external jump tables', () => {
+  const words = [0xd61f0000]; // br x0 requests a candidate read-only window
+  const bytes = encodeWords([0x1028, 0, 0x1020, 0]);
+  for (const writable of [true, false, undefined]) {
+    let reads = 0;
+    const result = wasmDecompileArm64Function({
+      words, baseAddr:0x1000n, funcName:'dispatch',
+      sections:[{ name:'.rodata', address:0x2008n, size:16n, writable }],
+      readBytes(addr, length) {
+        if (addr !== 0x2008n || length !== 16) return null;
+        reads++;
+        return bytes;
+      },
+    });
+    assert.ok(result?.pseudocode);
+    assert.equal(reads, writable === false ? 1 : 0);
+    if (writable !== false) assert.doesNotMatch(result.pseudocode, /\bswitch\s*\(/);
+  }
 });

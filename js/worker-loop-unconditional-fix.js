@@ -2,6 +2,7 @@
 
 /* #2117: extend the #1900 backward-loop prepass to unconditional direct B edges. */
 async function __backwardLoopEntryKills(region, requestId, epoch) {
+  const Words = globalThis.Words;
   const entries = new Map();
   const total = Number(region?.size ?? 0n);
   if (!Number.isSafeInteger(total) || total <= 0) return { entries, cancelled:false };
