@@ -151,7 +151,7 @@ function workerContext() {
   context.globalThis = context;
   context.self.postMessage = () => {};
   context.importScripts = () => {};
-  for (const file of ['js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js', 'js/worker-legacy.js', 'js/worker-fixes.js', 'js/worker-xref-target-identity-fix.js', 'js/worker-xref-memory-fix.js', 'js/worker-kind-fix.js', 'js/worker-function-provenance-fix.js', 'js/worker-loop-provenance-fix.js', 'js/worker-loop-unconditional-fix.js', 'js/worker-data-in-code-fix.js']) {
+  for (const file of ['js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js', 'js/worker-legacy.js', 'js/worker-fixes.js', 'js/worker-xref-memory-fix.js', 'js/worker-function-provenance-fix.js', 'js/worker-loop-provenance-fix.js', 'js/worker-loop-unconditional-fix.js', 'js/worker-data-in-code-fix.js']) {
     vm.runInContext(fs.readFileSync(path.join(repoRoot, file), 'utf8'), context, { filename:file });
   }
   return context;

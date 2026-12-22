@@ -79,9 +79,10 @@ test('P1-1: findXrefsDataInCode adds delta / 4n to row for 2nd and subsequent co
     functionStartsForRegion: () => [],
     readRange: async () => new Uint8Array(0),
     Words: { isCallImm: () => false, isBranchImm: () => false, branchImm26: () => null },
-    findXrefs: async ({ regionId }) => {
-      const sub = regions.get(regionId);
-      assert.ok(sub, 'temporary sub-region must exist during __dicFindXrefs');
+    findXrefs: async ({ regionId }, sub) => {
+      assert.ok(sub, 'private sub-region must exist during __dicFindXrefs');
+      assert.equal(regions.get(regionId), baseRegion);
+      assert.equal(regions.size, 1, 'a span must never become visible to other requests');
       const idx = callIndex++;
       if (idx === 0) {
         // Span 0: vmAddr=0x1000n, local row=1 -> addr=0x1004n, global row=1

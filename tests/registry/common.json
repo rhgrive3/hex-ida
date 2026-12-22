@@ -5656,12 +5656,7 @@
     {
       "path": "tests/issues-2117.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "TypeError: Words.pairedOffset is not a function",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-245-298.mjs",
