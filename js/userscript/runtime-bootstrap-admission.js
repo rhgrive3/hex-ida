@@ -51,6 +51,7 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
   now = Date.now(),
   policy = RUNTIME_BOOTSTRAP_ADMISSION,
   randomId = () => crypto.randomUUID(),
+  authenticated = false,
 } = {}) {
   const nonce = nonEmpty(input?.nonce);
   const sessionId = nonEmpty(input?.sessionId);
@@ -61,6 +62,17 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
     return admissionFailure('bootstrap-admission-invalid');
   }
 
+  // T03-1b: reserve headroom for authenticated callers so unauthenticated
+  // bursts cannot exhaust the single RuntimeBootstrap Durable Object.
+  const anonymousCap = (limit, explicit) => {
+    if (Number.isFinite(explicit) && explicit >= 0) return Math.min(limit, Math.floor(explicit));
+    return limit < 4 ? limit : Math.max(1, Math.floor(limit * 0.75));
+  };
+  const globalLimit = authenticated ? policy.maxGlobalPerWindow : anonymousCap(policy.maxGlobalPerWindow, policy.maxAnonymousGlobalPerWindow);
+  const trackedBucketLimit = authenticated ? policy.maxTrackedBuckets : anonymousCap(policy.maxTrackedBuckets, policy.maxAnonymousTrackedBuckets);
+  const concurrentLimit = authenticated ? policy.maxConcurrent : anonymousCap(policy.maxConcurrent, policy.maxAnonymousConcurrent);
+  const outstandingLimit = authenticated ? policy.maxOutstanding : anonymousCap(policy.maxOutstanding, policy.maxAnonymousOutstanding);
+
   await pruneRuntimeBootstrapState(storage, {
     now,
     policy,
@@ -69,9 +81,9 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
 
   return storage.transaction(async (tx) => {
     const rate = normalizeRateState(await tx.get(RATE_KEY), now, policy);
-    if (rate.globalCount >= policy.maxGlobalPerWindow) return admissionFailure('bootstrap-global-rate-limit');
+    if (rate.globalCount >= globalLimit) return admissionFailure('bootstrap-global-rate-limit');
     const existingBucket = Object.hasOwn(rate.buckets, bucket) ? rate.buckets[bucket] : null;
-    if (!existingBucket && Object.keys(rate.buckets).length >= policy.maxTrackedBuckets) {
+    if (!existingBucket && Object.keys(rate.buckets).length >= trackedBucketLimit) {
       return admissionFailure('bootstrap-bucket-capacity');
     }
     const bucketState = existingBucket ?? { count: 0 };
@@ -94,7 +106,7 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
     // them; until then, refusing is safer than under-counting concurrency.
     if (leaseRecords.size > policy.maxConcurrent) return admissionFailure('bootstrap-concurrency-limit');
     const leases = activeEntries(leaseRecords, now);
-    if (leases.length >= policy.maxConcurrent) return admissionFailure('bootstrap-concurrency-limit');
+    if (leases.length >= concurrentLimit) return admissionFailure('bootstrap-concurrency-limit');
 
     const sessionRecords = await tx.list({ prefix: 'session:', limit: policy.maxOutstanding + 1 });
     // Same fail-closed rule for retained sessions: when the bounded read cannot
@@ -102,7 +114,7 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
     // for the bounded alarm cleanup instead of guessing from a prefix.
     if (sessionRecords.size > policy.maxOutstanding) return admissionFailure('bootstrap-outstanding-limit');
     const sessions = activeEntries(sessionRecords, now);
-    if (sessions.length >= policy.maxOutstanding) return admissionFailure('bootstrap-outstanding-limit');
+    if (sessions.length >= outstandingLimit) return admissionFailure('bootstrap-outstanding-limit');
     const bucketOutstanding = sessions.reduce((count, state) => count + (state.bucket === bucket ? 1 : 0), 0);
     if (bucketOutstanding >= policy.maxOutstandingPerBucket) return admissionFailure('bootstrap-bucket-outstanding-limit');
 

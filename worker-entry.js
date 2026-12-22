@@ -53,7 +53,7 @@ export class RuntimeBootstrap extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.ctx = ctx; }
   async beginIssue(input) {
     const now = Date.now();
-    const result = await beginRuntimeBootstrapIssuance(this.ctx.storage, input, { now });
+    const result = await beginRuntimeBootstrapIssuance(this.ctx.storage, input, { now, authenticated: input?.authenticated === true });
     if (!result.ok) return result;
     try {
       await scheduleRuntimeBootstrapCleanup(this.ctx.storage, Math.min(input.expiry, result.leaseExpiry));
@@ -136,16 +136,14 @@ export default {
           buildId: RUNTIME_BUILD.manifest.buildId,
         };
         const authHeader = request.headers.get('authorization');
-        if (authHeader !== null) {
-          const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authHeader);
-          if (!match) {
-            return withApiCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability is required.' } }, 401), origin);
-          }
-          const raw = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(match[1])));
-          let hex = ''; for (let i = 0; i < raw.length; i++) hex += raw[i].toString(16).padStart(2, '0');
-          verifyOptions.subject = hex;
-          verifyOptions.requireSubject = true;
+        const match = typeof authHeader === 'string' ? /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authHeader) : null;
+        if (!match) {
+          return withApiCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability and bound Bearer session are required.' } }, 401), origin);
         }
+        const raw = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(match[1])));
+        let hex = ''; for (let i = 0; i < raw.length; i++) hex += raw[i].toString(16).padStart(2, '0');
+        verifyOptions.subject = hex;
+        verifyOptions.requireSubject = true;
         const sessionHeader = request.headers.get('x-hex-session');
         if (sessionHeader !== null && !/^[A-Za-z0-9._:-]{1,128}$/.test(sessionHeader.trim())) {
           return withApiCors(json({ error: { code: 'invalid_session', message: 'Invalid X-Hex-Session header.' } }, 401), origin);
@@ -236,6 +234,7 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
     return withOpenJevCors(json({ error: { code: 'origin_not_allowed', message: 'Origin not allowed.' } }, 403), origin, workerOrigin);
   }
   if (request.method !== 'POST') return withOpenJevCors(methodNotAllowed('POST, OPTIONS'), origin, workerOrigin);
+  let verifiedSid = null;
   if (requireCapability) {
     if (!AI_CAPABILITY_SIGNING_KEY) {
       return withOpenJevCors(json({ error: { code: 'auth_unavailable', message: 'Hex AI capability verification is unavailable.' } }, 503), origin, workerOrigin);
@@ -244,9 +243,12 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
     let verifiedCap = null;
     if (typeof capability === 'string' && capability.length > 0) {
       try {
+        // OpenJev's Authorization header carries the upstream api.openjev.sh key,
+        // not the Hex session token, so subject binding cannot be compared here.
         verifiedCap = await verifyAICapability(capability, {
           signingKey: AI_CAPABILITY_SIGNING_KEY,
           buildId: RUNTIME_BUILD.manifest.buildId,
+          requireSubject: false,
         });
       } catch {
         verifiedCap = null;
@@ -255,6 +257,7 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
     if (!verifiedCap || typeof verifiedCap.sid !== 'string' || !verifiedCap.sid.trim()) {
       return withOpenJevCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability is required.' } }, 401), origin, workerOrigin);
     }
+    verifiedSid = verifiedCap.sid.trim();
   }
   const auth = request.headers.get('authorization') || '';
   const bearerMatch = /^Bearer[ \t]+([^\s\x00-\x1f\x7f]{12,512})$/i.exec(auth);
@@ -277,9 +280,16 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
   }
   if (quotaBinding) {
     try {
-      const ip = (request.headers.get('cf-connecting-ip') || '').trim().slice(0, 128) || 'unknown';
+      const ip = (request.headers.get('cf-connecting-ip') || '').trim().slice(0, 128);
       const tokenHash = await shortHash(bearerMatch[1]);
-      const quotaKey = `openjev:${ip}`;
+      const quotaKey = verifiedSid
+        ? `openjev:principal:${verifiedSid}`
+        : ip
+          ? `openjev:ip:${ip}`
+          : null;
+      if (!quotaKey) {
+        return withOpenJevCors(json({ error: { code: 'quota_principal_unavailable', message: 'OpenJev rate limit principal is unavailable.' } }, 503), origin, workerOrigin);
+      }
       const stub = typeof quotaBinding.getByName === 'function'
         ? quotaBinding.getByName(quotaKey)
         : quotaBinding.get(quotaBinding.idFromName(quotaKey));
@@ -480,15 +490,14 @@ async function protectedRuntime(request, env, url) {
   const token = raw.startsWith('Bearer ') ? raw.slice(7) : '';
   const payload = await verifyRuntimeSession(token, decodeBase64URL(RUNTIME_BUILD.signingKey));
   if (!payload || payload.bid !== buildId) return json({ error: 'invalid-or-expired-session' }, 403, origin);
+  const consumed = await runtimeState(env).consume({ sessionId: payload.sid, requestId: payload.rid });
+  if (!consumed.ok) {
+    return json({ error: consumed.reason }, 403, origin);
+  }
   const response = await asset(env, url, RUNTIME_BUILD.manifest.assetPath);
   if (!response.ok) {
     try { await response.body?.cancel?.(); } catch { /* best effort */ }
     return json({ error: 'runtime-unavailable' }, 503, origin);
-  }
-  const consumed = await runtimeState(env).consume({ sessionId: payload.sid, requestId: payload.rid });
-  if (!consumed.ok) {
-    await response.body?.cancel?.().catch(() => {});
-    return json({ error: consumed.reason }, 403, origin);
   }
   const headers = new Headers(securityHeaders()); headers.set('content-type', 'application/octet-stream'); headers.set('content-length', String(RUNTIME_BUILD.manifest.byteLength)); headers.set('cache-control', 'private, max-age=120'); headers.set('x-hex-runtime-build', buildId);
   if (origin && CHATGPT_ORIGINS.has(origin)) { headers.set('access-control-allow-origin', origin); headers.set('vary', 'Origin'); }
@@ -507,13 +516,14 @@ async function wrapContentKey(clientJwk, sessionId) {
   return { serverPublicKey: await crypto.subtle.exportKey('jwk', serverKeys.publicKey), keyEnvelope: { algorithm: 'ECDH-P256+HKDF-SHA256+A256GCM', salt: encodeBase64URL(salt), iv: encodeBase64URL(iv), ciphertext: encodeBase64URL(new Uint8Array(ciphertext)) } };
 }
 
-async function runtimeBootstrapAuthorityBucket(request, sessionIdentity) {
-  // Cloudflare supplies CF-Connecting-IP at the edge; callers cannot use a
-  // self-declared Origin/session string to escape per-client admission. The
-  // session identity is only the headless/test fallback when the platform IP
-  // authority is unavailable.
-  const connectingIp = request.headers.get('cf-connecting-ip');
-  return shortHash(connectingIp ? `ip:${connectingIp}` : `session:${sessionIdentity}`);
+async function runtimeBootstrapAuthorityBucket(request, _sessionIdentity, authenticatedSid = null) {
+  // T03-1c: never let an unauthenticated caller vary self-declared
+  // sessionIdentity to mint distinct buckets and exhaust maxTrackedBuckets.
+  if (typeof authenticatedSid === 'string' && authenticatedSid.trim()) {
+    return shortHash(`auth:${authenticatedSid.trim()}`);
+  }
+  const connectingIp = (request.headers.get('cf-connecting-ip') || '').trim();
+  return shortHash(connectingIp ? `ip:${connectingIp}` : 'untrusted:no-ip');
 }
 
 async function scheduleRuntimeBootstrapCleanup(storage, when, replace = false) {

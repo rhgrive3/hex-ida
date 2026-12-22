@@ -1,0 +1,349 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFile } from 'node:fs/promises';
+import { webcrypto } from 'node:crypto';
+import { mintAICapability, verifyAICapability } from '../js/auth/server/ai-capability.js';
+import { signRuntimeSession, verifyRuntimeSession } from '../js/userscript/runtime-security.js';
+import {
+  RUNTIME_BOOTSTRAP_ADMISSION,
+  beginRuntimeBootstrapIssuance,
+} from '../js/userscript/runtime-bootstrap-admission.js';
+import {
+  acquireDistributedQuota,
+  readLimitedText,
+} from '../js/ai/provider/worker-transport.js';
+import { handleAITurn } from '../js/ai/provider/worker-turn.js';
+
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+
+const ROOT = new URL('../', import.meta.url);
+const BUILD_ID = 'a'.repeat(24) + '.' + 'b'.repeat(24);
+const RAW_SIGNING_KEY = new Uint8Array(32).fill(9);
+const SIGNING_KEY_B64 = Buffer.from(RAW_SIGNING_KEY).toString('base64url');
+const CONTENT_KEY_B64 = Buffer.alloc(32, 5).toString('base64url');
+
+class MemoryStorage {
+  constructor() { this.map = new Map(); this.alarm = null; }
+  async get(key) { return this.map.get(key); }
+  async put(key, value) { this.map.set(key, structuredClone(value)); }
+  async delete(keys) {
+    if (Array.isArray(keys)) { for (const k of keys) this.map.delete(k); return; }
+    this.map.delete(keys);
+  }
+  async list({ prefix = '', limit = 1000, startAfter } = {}) {
+    const out = new Map();
+    const keys = [...this.map.keys()].filter((k) => k.startsWith(prefix)).sort();
+    for (const k of keys) {
+      if (startAfter != null && k <= startAfter) continue;
+      out.set(k, structuredClone(this.map.get(k)));
+      if (out.size >= limit) break;
+    }
+    return out;
+  }
+  async transaction(fn) { return fn(this); }
+  async getAlarm() { return this.alarm; }
+  async setAlarm(v) { this.alarm = Number(v); }
+}
+
+async function loadWorkerEntry() {
+  const context = vm.createContext({
+    Request, Response, Headers, URL, URLSearchParams,
+    TextEncoder, TextDecoder, AbortController, AbortSignal,
+    crypto: webcrypto, console, setTimeout, clearTimeout,
+    setInterval, clearInterval, atob, btoa, performance, structuredClone,
+  });
+  const cache = new Map();
+  async function moduleFor(id) {
+    if (cache.has(id)) return cache.get(id);
+    let source;
+    if (id === 'cloudflare:workers') source = 'export class DurableObject { constructor() {} }';
+    else if (id.endsWith('/.runtime-build/runtime-secrets.js')) {
+      source = `export const RUNTIME_BUILD=${JSON.stringify({
+        manifest: { buildId: BUILD_ID, assetPath: '/.runtime/runtime.bin', byteLength: 8, privileged: { buildId: BUILD_ID } },
+        signingKey: SIGNING_KEY_B64,
+        contentKey: CONTENT_KEY_B64,
+      })};`;
+    } else if (id.endsWith('/.runtime-build/privileged-assets.js')) {
+      source = `export const PRIVILEGED_BUILD=${JSON.stringify({
+        buildId: BUILD_ID, parentSource: '/* p */', childSource: '/* c */', adminSource: '/* a */',
+      })};`;
+    } else {
+      source = await readFile(new URL(id), 'utf8');
+    }
+    const mod = new vm.SourceTextModule(source, { context, identifier: id, initializeImportMeta(m) { m.url = id; } });
+    cache.set(id, mod);
+    return mod;
+  }
+  const entry = await moduleFor(new URL('worker-entry.js', ROOT).href);
+  await entry.link((spec, ref) => moduleFor(spec.startsWith('cloudflare:') ? spec : new URL(spec, ref.identifier).href));
+  await entry.evaluate({ timeout: 10000 });
+  return entry.namespace;
+}
+
+async function legacyRawHmac(value, rawKey) {
+  const key = await webcrypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await webcrypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(value))));
+}
+
+function b64url(bytes) {
+  return Buffer.from(bytes).toString('base64url');
+}
+
+test('T03-1a: protectedRuntime calls DO consume() BEFORE loading runtime asset from ASSETS', async () => {
+  const ns = await loadWorkerEntry();
+  const worker = ns.default;
+  const order = [];
+  const token = await signRuntimeSession({
+    v: 1,
+    sid: 'session-id-012345',
+    bid: BUILD_ID,
+    rid: 'request-id-012345',
+    exp: Math.floor(Date.now() / 1000) + 120,
+  }, RAW_SIGNING_KEY);
+  const env = {
+    RUNTIME_BOOTSTRAP: {
+      idFromName: () => 'runtime-v1',
+      get: () => ({
+        async consume() {
+          order.push('consume');
+          return { ok: false, reason: 'replayed-session' };
+        },
+      }),
+    },
+    ASSETS: {
+      async fetch() {
+        order.push('asset');
+        return new Response(new Uint8Array(8), { status: 200 });
+      },
+    },
+  };
+  const res = await worker.fetch(new Request(`https://hex.test/_runtime/${BUILD_ID}`, {
+    method: 'GET',
+    headers: {
+      origin: 'https://chatgpt.com',
+      authorization: `Bearer ${token}`,
+    },
+  }), env, {});
+  assert.equal(res.status, 403);
+  assert.deepEqual(order, ['consume'], 'replayed/invalid runtime session must not trigger ASSETS.fetch');
+});
+
+test('T03-1b: anonymous runtime bootstrap callers cannot exhaust capacity reserved for authenticated users', async () => {
+  const storage = new MemoryStorage();
+  const policy = {
+    ...RUNTIME_BOOTSTRAP_ADMISSION,
+    maxGlobalPerWindow: 4,
+    maxBucketPerWindow: 10,
+    maxConcurrent: 4,
+    maxOutstanding: 4,
+    maxOutstandingPerBucket: 10,
+    maxTrackedBuckets: 4,
+  };
+  const now = 10_000;
+  // Fill anonymous share with distinct anonymous buckets
+  for (let i = 0; i < 4; i++) {
+    await beginRuntimeBootstrapIssuance(storage, {
+      nonce: `anon-nonce-${String(i).padStart(16, '0')}`,
+      sessionId: `anon-sess-${String(i).padStart(16, '0')}`,
+      requestId: `anon-req-${String(i).padStart(16, '0')}`,
+      bucket: `anon-${i}`,
+      expiry: now + 60_000,
+    }, { now, policy, authenticated: false });
+  }
+  const authed = await beginRuntimeBootstrapIssuance(storage, {
+    nonce: 'auth-nonce-0000000000000001',
+    sessionId: 'auth-sess-0000000000000001',
+    requestId: 'auth-req-0000000000000001',
+    bucket: 'auth:verified-user',
+    expiry: now + 60_000,
+  }, { now, policy, authenticated: true });
+  assert.equal(authed.ok, true, 'authenticated user must still have reserved admission headroom after anonymous flood');
+});
+
+test('T03-1c: runtimeBootstrapAuthorityBucket without cf-connecting-ip does not let caller vary sessionIdentity to create buckets', async () => {
+  const ns = await loadWorkerEntry();
+  const { runtimeBootstrapAuthorityBucket } = ns.__runtimeTest;
+  const req1 = new Request('https://hex.test/runtime/bootstrap', { method: 'POST' });
+  const req2 = new Request('https://hex.test/runtime/bootstrap', { method: 'POST' });
+  const b1 = await runtimeBootstrapAuthorityBucket(req1, 'attacker-identity-111111');
+  const b2 = await runtimeBootstrapAuthorityBucket(req2, 'attacker-identity-222222');
+  assert.equal(b1, b2, 'missing cf-connecting-ip must collapse to shared untrusted bucket instead of attacker-controlled sessionIdentity');
+});
+
+test('T03-2a: verifyAICapability requires subject strictly by default and fails closed', async () => {
+  const subject = 'c'.repeat(64);
+  const now = 1_700_000_000_000;
+  const grant = await mintAICapability({ signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now });
+  const withoutSubject = await verifyAICapability(grant.capability, {
+    signingKey: RAW_SIGNING_KEY,
+    buildId: BUILD_ID,
+    now: now + 1000,
+  });
+  assert.equal(withoutSubject, null, 'verifyAICapability must fail closed when subject is omitted');
+});
+
+test('T03-2b: /api/ai/turn and /api/gemini reject capability without bound Authorization Bearer token', async () => {
+  const ns = await loadWorkerEntry();
+  const worker = ns.default;
+  const bearerToken = b64url(new Uint8Array(32).fill(42)); // 43 base64url chars
+  assert.equal(bearerToken.length, 43);
+  const hashBuf = new Uint8Array(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(bearerToken)));
+  const subject = [...hashBuf].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const { capability } = await mintAICapability({
+    signingKey: RAW_SIGNING_KEY,
+    buildId: BUILD_ID,
+    subject,
+    now: Date.now(),
+  });
+  const env = { GEMINI_API_KEY: 'fixture-key' };
+
+  for (const path of ['/api/ai/turn', '/api/gemini']) {
+    const noAuth = await worker.fetch(new Request(`https://hex.test${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-hex-ai-capability': capability },
+      body: 'null',
+    }), env, {});
+    assert.equal(noAuth.status, 401, `${path} must fail closed (401) when Authorization Bearer token is omitted`);
+  }
+
+  // With matching Authorization Bearer token, capability passes admission and reaches body validation (400 on 'null')
+  const withAuth = await worker.fetch(new Request('https://hex.test/api/ai/turn', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-hex-ai-capability': capability,
+      authorization: `Bearer ${bearerToken}`,
+    },
+    body: 'null',
+  }), env, {});
+  assert.equal(withAuth.status, 400, '/api/ai/turn with matching Authorization Bearer token must pass admission');
+});
+
+test('T03-3: HKDF purpose-separated HMAC keys prevent cross-purpose verification while supporting rollover', async () => {
+  const now = 1_700_000_000_000;
+  const subject = 'e'.repeat(64);
+
+  // Construct a legacy raw-key-signed runtime session token
+  const sessionPayload = { v: 1, sid: 'session-legacy-1', bid: BUILD_ID, rid: 'req-legacy-1', exp: Math.floor(now / 1000) + 120 };
+  const sessionEnc = b64url(new TextEncoder().encode(JSON.stringify(sessionPayload)));
+  const legacySessionSig = b64url(await legacyRawHmac(sessionEnc, RAW_SIGNING_KEY));
+  const legacySessionToken = `${sessionEnc}.${legacySessionSig}`;
+
+  // With allowLegacyKey: false, raw-key-signed token MUST be rejected
+  assert.equal(await verifyRuntimeSession(legacySessionToken, RAW_SIGNING_KEY, { now, allowLegacyKey: false }), null,
+    'legacy raw-key runtime session must be rejected when allowLegacyKey=false');
+  // With default migration rollover, legacy token still verifies
+  assert.ok(await verifyRuntimeSession(legacySessionToken, RAW_SIGNING_KEY, { now }),
+    'legacy raw-key runtime session verifies during rollover');
+
+  // Newly minted runtime session must NOT verify under raw legacy key (proves HKDF separation)
+  const freshSession = await signRuntimeSession(sessionPayload, RAW_SIGNING_KEY);
+  const freshParts = freshSession.split('.');
+  const rawExpected = b64url(await legacyRawHmac(freshParts[0], RAW_SIGNING_KEY));
+  assert.notEqual(freshParts[1], rawExpected, 'fresh runtime session signature must use HKDF-derived key, not raw master key');
+
+  // Newly minted AI capability must NOT verify under raw legacy key
+  const freshCap = await mintAICapability({ signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now });
+  const capParts = freshCap.capability.split('.');
+  const rawCapExpected = b64url(await legacyRawHmac(capParts[0], RAW_SIGNING_KEY));
+  assert.notEqual(capParts[1], rawCapExpected, 'fresh AI capability signature must use HKDF-derived key, not raw master key');
+
+  // Legacy raw-key AI capability rejected when allowLegacyKey=false
+  const legacySid = b64url((await legacyRawHmac(`session:${subject}`, RAW_SIGNING_KEY)).slice(0, 16));
+  const legacyCapPayload = { v: 1, aud: 'hex-ai-provider', bid: BUILD_ID, sid: legacySid, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 60, jti: b64url(new Uint8Array(16).fill(1)) };
+  const legacyCapEnc = b64url(new TextEncoder().encode(JSON.stringify(legacyCapPayload)));
+  const legacyCap = `${legacyCapEnc}.${b64url(await legacyRawHmac(legacyCapEnc, RAW_SIGNING_KEY))}`;
+  assert.equal(await verifyAICapability(legacyCap, { signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now: now + 1000, allowLegacyKey: false }), null,
+    'legacy raw-key AI capability must be rejected when allowLegacyKey=false');
+  assert.ok(await verifyAICapability(legacyCap, { signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now: now + 1000 }),
+    'legacy raw-key AI capability verifies during rollover');
+});
+
+test('T03-4a: acquireDistributedQuota isolates by authenticated principal and fails closed without principal or IP', async () => {
+  const seenKeys = [];
+  const env = {
+    AI_QUOTA: {
+      getByName(name) {
+        seenKeys.push(name);
+        return {
+          async acquire() { return { allowed: true, token: 'tok-1' }; },
+          async release() { return { released: true }; },
+        };
+      },
+    },
+  };
+
+  // Same NAT IP, two different verified principals -> different buckets
+  const r1 = new Request('https://hex.test/api/ai/turn', { method: 'POST', headers: { 'cf-connecting-ip': '203.0.113.5' } });
+  const r2 = new Request('https://hex.test/api/ai/turn', { method: 'POST', headers: { 'cf-connecting-ip': '203.0.113.5' } });
+  const q1 = await acquireDistributedQuota(r1, env, 'sid-a', { sid: 'sid-a' });
+  const q2 = await acquireDistributedQuota(r2, env, 'sid-b', { sid: 'sid-b' });
+  assert.equal(q1.response, null);
+  assert.equal(q2.response, null);
+  assert.notEqual(seenKeys[0], seenKeys[1], 'distinct authenticated principals behind same IP must not share one quota bucket');
+
+  // Missing both auth.sid and cf-connecting-ip -> fail closed (no shared ip:unknown bucket)
+  const rNoIp = new Request('https://hex.test/api/ai/turn', { method: 'POST' });
+  const qNoIp = await acquireDistributedQuota(rNoIp, env, 'anon');
+  assert.equal(qNoIp.response?.status, 503, 'missing both principal and cf-connecting-ip must fail closed instead of sharing ip:unknown');
+  assert.equal(seenKeys.includes('ip:unknown'), false, 'must never route to global shared ip:unknown bucket');
+});
+
+test('T03-4b: readLimitedText aborts and cancels reader immediately when AbortSignal fires', async () => {
+  let cancelled = false;
+  const controller = new AbortController();
+  const stream = new ReadableStream({
+    pull() {
+      return new Promise(() => {}); // never emits unless cancelled
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const response = new Response(stream, { status: 200 });
+  const readPromise = readLimitedText(response, 1024, { signal: controller.signal });
+  setTimeout(() => controller.abort(new Error('cancelled')), 15);
+  await assert.rejects(
+    Promise.race([
+      readPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('HUNG_WITHOUT_ABORT')), 500)),
+    ]),
+    (err) => err?.name === 'AbortError',
+    'readLimitedText must reject with AbortError when signal aborts',
+  );
+  assert.equal(cancelled, true, 'readLimitedText must cancel underlying stream reader on abort');
+});
+
+test('T03-4c: handleAITurn enforces server-side AI_TOOL_NAMES allowlist and JSON schema validation', async () => {
+  const quotaStub = {
+    async acquire() { return { allowed: true, token: 'tok' }; },
+    async release() { return { released: true }; },
+  };
+  const env = {
+    GEMINI_API_KEY: 'fixture-key',
+    AI_QUOTA: { getByName: () => quotaStub },
+  };
+  const makeReq = (tools) => new Request('https://hex.test/api/ai/turn', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
+    body: JSON.stringify({
+      mode: 'agent',
+      style: 'analyst',
+      scope: 'auto',
+      context: { request: { goal: 'test tools' } },
+      messages: [],
+      tools,
+    }),
+  });
+
+  const unknownRes = await handleAITurn(makeReq([
+    { name: 'exec_shell', description: 'arbitrary tool', inputSchema: { type: 'object', properties: {} } },
+  ]), env, { sid: 'sid-test-1' });
+  assert.equal(unknownRes.status, 422, 'unknown non-allowlisted tool must be rejected with 422');
+
+  const badSchemaRes = await handleAITurn(makeReq([
+    { name: 'search_functions', description: 'valid name bad schema', inputSchema: { type: 'not_a_real_type' } },
+  ]), env, { sid: 'sid-test-1' });
+  assert.equal(badSchemaRes.status, 422, 'invalid tool inputSchema must be rejected with 422');
+});

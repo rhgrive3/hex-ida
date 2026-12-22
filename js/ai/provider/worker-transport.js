@@ -15,25 +15,73 @@ export function isJsonRequest(request) {
 export function byteLength(value) { return new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value)).byteLength; }
 export function boundedText(value, max) { return typeof value === 'string' ? value.slice(0, max) : ''; }
 
-export async function readLimitedText(request, limit = MAX_REQUEST_BYTES) {
+export async function readLimitedText(request, limit = MAX_REQUEST_BYTES, { signal = null } = {}) {
   const announced = Number(request.headers.get('content-length') || 0);
   if (Number.isFinite(announced) && announced > limit) throw new HttpError(413, 'request_too_large', 'The analysis request is too large.');
   if (!request.body) throw new HttpError(400, 'missing_body', 'A JSON request body is required.');
   const reader = request.body.getReader(), chunks = []; let size = 0;
+  // T03-4b: propagate abort signals into streaming body reads so disconnected
+  // or timed-out requests cancel immediately instead of hanging in reader.read().
+  let onAbort = null;
+  let abortReject = null;
+  const aborted = signal && typeof signal.addEventListener === 'function'
+    ? new Promise((_resolve, reject) => {
+      abortReject = () => {
+        const err = new Error('Body read aborted.');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      onAbort = () => {
+        abortReject();
+        void reader.cancel().catch(() => {});
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    })
+    : null;
+  if (aborted) aborted.catch(() => {});
   try {
     while (true) {
-      const { done, value } = await reader.read(); if (done) break;
+      if (signal?.aborted) {
+        const err = new Error('Body read aborted.');
+        err.name = 'AbortError';
+        await reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on abort', cancelErr?.message || cancelErr));
+        throw err;
+      }
+      const { done, value } = await (aborted ? Promise.race([reader.read(), aborted]) : reader.read());
+      if (signal?.aborted) {
+        const err = new Error('Body read aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (done) break;
       size += value.byteLength;
       if (size > limit) { await reader.cancel(); throw new HttpError(413, 'request_too_large', 'The analysis request is too large.'); }
       chunks.push(value);
     }
-  } finally { reader.releaseLock(); }
+  } finally {
+    if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onAbort);
+    }
+    reader.releaseLock();
+  }
   const joined = new Uint8Array(size); let offset = 0;
   for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
   return new TextDecoder('utf-8', { fatal: true }).decode(joined);
 }
 
 export function quotaClientKey(request) { return boundedText(request.headers.get('cf-connecting-ip'), 128).trim() || 'unknown'; }
+// T03-4a: prefer verified principal identity (auth.sid) over IP so users
+// behind NAT are isolated, and never fall back to a global shared 'ip:unknown'
+// bucket when neither verified principal nor CF-Connecting-IP is present.
+export function quotaPrincipalKey(request, auth = null) {
+  if (auth && typeof auth.sid === 'string' && auth.sid.trim()) {
+    return 'principal:' + boundedText(auth.sid.trim(), 128);
+  }
+  const ip = typeof request?.headers?.get === 'function' ? boundedText(request.headers.get('cf-connecting-ip'), 128).trim() : '';
+  if (ip) return 'ip:' + ip;
+  return null;
+}
 export function quotaSessionId(value) { return boundedText(value, 128).trim() || 'anonymous'; }
 // Quota control-plane RPCs are bounded: a hung Durable Object must neither
 // outlive the turn deadline nor block the fail-closed response forever (#5617).
@@ -61,11 +109,15 @@ function boundedRpc(promise, label, env, abortSignal = null) {
     }
   });
 }
-export async function acquireDistributedQuota(request, env, sessionId) {
+export async function acquireDistributedQuota(request, env, sessionId, auth = null) {
   const binding = env?.[AI_QUOTA_BINDING];
   if (!binding || typeof binding.getByName !== 'function') return { response: jsonError(503, 'quota_unavailable', 'AI quota enforcement is unavailable; requests are blocked fail-closed.'), lease: null };
+  const principalKey = quotaPrincipalKey(request, auth);
+  if (!principalKey) {
+    return { response: jsonError(503, 'quota_principal_unavailable', 'A trustworthy quota principal is required; requests without verified identity or client IP are blocked fail-closed.'), lease: null };
+  }
   try {
-    const stub = binding.getByName('ip:' + quotaClientKey(request));
+    const stub = binding.getByName(principalKey);
     if (!stub || typeof stub.acquire !== 'function' || typeof stub.release !== 'function') throw new Error('invalid quota stub');
     // A client disconnect while the quota wait is pending also ends the wait
     // here: the turn must never start an upstream fetch after the client is
@@ -154,10 +206,10 @@ function normalizeUpstreamErrorCode(error) {
   if (error.status.toUpperCase() === 'RESOURCE_EXHAUSTED' && (hasQuotaMetadata(error.details) || hasQuotaMessage(error.message))) return 'quota_exceeded';
   return error.status.toLowerCase();
 }
-export async function readUpstreamFailure(response, limit = MAX_RESPONSE_BYTES) {
+export async function readUpstreamFailure(response, limit = MAX_RESPONSE_BYTES, { signal = null } = {}) {
   let code = null;
   try {
-    const body = JSON.parse(await readLimitedText(response, limit));
+    const body = JSON.parse(await readLimitedText(response, limit, { signal }));
     if (body?.error && typeof body.error === 'object') code = normalizeUpstreamErrorCode(body.error);
   } catch { try { await response.body?.cancel(); } catch {} }
   return { code: typeof code === 'string' ? code.slice(0, 80) : null };

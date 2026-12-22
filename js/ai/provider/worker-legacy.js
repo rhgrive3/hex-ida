@@ -31,7 +31,7 @@ export async function handleGemini(request, env, _executionCtx = null, auth = nu
   catch (error) { return error instanceof HttpError ? jsonError(error.status, error.code, error.message) : jsonError(400, 'invalid_request', 'The analysis request is invalid.'); }
 
   const quotaSid = auth?.sid ? auth.sid.trim() : request.headers.get('x-hex-session');
-  const quota = await acquireDistributedQuota(request, env, quotaSid);
+  const quota = await acquireDistributedQuota(request, env, quotaSid, auth);
   if (quota.response) return quota.response;
   let quotaReleased = false;
   const releaseQuota = async () => { if (quotaReleased) return; quotaReleased = true; await releaseDistributedQuota(quota.lease); };
