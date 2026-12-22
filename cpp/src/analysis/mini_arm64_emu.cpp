@@ -10,6 +10,7 @@ using namespace hex::arm64_sf;
 static constexpr HexArm64EmuFault kFaultUninitRead = HEX_ARM64_FAULT_MEM_OOB;
 
 struct EmuInitShadow {
+  bool in_use = false;
   const void* key = nullptr;
   uint32_t gpr_init_mask = 0u;
   bool nzcv_known = false;
@@ -58,23 +59,36 @@ inline EmuCoreView make_view_v2(HexArm64EmuStateV2* s) {
       s->v, &s->fpcr, &s->fpsr, &s->v_init_mask};
 }
 
+// Regression: audit/t06-cpp-stability (mini_arm64_emu g_shadows[16]).
+// Failing input: >=17 concurrent initialized states silently evicted slot 0 via
+// ring-buffer indexing, clobbering active init masks and zero-valued seeded GPRs.
+// Expected: never overwrite an active slot; return nullptr when full so callers
+// report HEX_ERR_RESOURCE_LIMIT; support explicit release and clean reuse.
+// Covered by: cpp/tests/test_t06_cpp_stability_native.cpp.
 static constexpr uint32_t kShadowSlots = 16u;
 EmuInitShadow g_shadows[kShadowSlots];
-uint32_t g_shadow_next = 0u;
 
 EmuInitShadow* find_shadow(const void* key) {
+  if (key == nullptr) return nullptr;
   for (uint32_t i = 0u; i < kShadowSlots; ++i) {
-    if (g_shadows[i].key == key) return &g_shadows[i];
+    if (g_shadows[i].in_use && g_shadows[i].key == key) return &g_shadows[i];
   }
   return nullptr;
 }
 
 EmuInitShadow* alloc_shadow(const void* key) {
+  if (key == nullptr) return nullptr;
   EmuInitShadow* slot = find_shadow(key);
   if (slot == nullptr) {
-    slot = &g_shadows[g_shadow_next % kShadowSlots];
-    ++g_shadow_next;
+    for (uint32_t i = 0u; i < kShadowSlots; ++i) {
+      if (!g_shadows[i].in_use) {
+        slot = &g_shadows[i];
+        break;
+      }
+    }
+    if (slot == nullptr) return nullptr;
   }
+  slot->in_use = true;
   slot->key = key;
   slot->gpr_init_mask = (1u << 30) | (1u << 31);  // LR (x30) and SP initialized at entry
   slot->nzcv_known = false;
@@ -93,6 +107,17 @@ EmuInitShadow* alloc_shadow(const void* key) {
     }
   }
   return slot;
+}
+
+bool release_shadow(const void* key) {
+  EmuInitShadow* slot = find_shadow(key);
+  if (slot == nullptr) return false;
+  slot->in_use = false;
+  slot->key = nullptr;
+  slot->gpr_init_mask = 0u;
+  slot->nzcv_known = false;
+  slot->shadow_nzcv = 0u;
+  return true;
 }
 
 // Detect direct external writes to state->x[i], nzcv, stack, or v[i] made after init.
@@ -1667,7 +1692,7 @@ HexStatus emu_step_core(const EmuCoreView& state, const uint8_t* code_ptr, uint3
 
   EmuInitShadow* sh = find_shadow(state.key);
   if (sh == nullptr) {
-    sh = alloc_shadow(state.key);
+    return HEX_ERR_INVALID_ARG;
   }
   sync_external_writes(state, sh);
 
@@ -2632,6 +2657,7 @@ void hex_arm64_emu_mark_gpr_init(const HexArm64EmuState* state, uint32_t reg_mas
   if (state == nullptr) return;
   EmuInitShadow* sh = find_shadow(state);
   if (sh == nullptr) sh = alloc_shadow(state);
+  if (sh == nullptr) return;
   sh->gpr_init_mask |= reg_mask;
   for (uint32_t i = 0u; i < 31u; ++i) {
     if (((reg_mask >> i) & 1u) != 0u) {
@@ -2648,6 +2674,7 @@ void hex_arm64_emu_mark_inputs_v2(const HexArm64EmuStateV2* state, uint32_t reg_
       stack_len > HEX_ARM64_EMU_STACK_SIZE - stack_off) return;
   EmuInitShadow* sh = find_shadow(state);
   if (!sh) sh = alloc_shadow(state);
+  if (!sh) return;
   sh->gpr_init_mask |= reg_mask & 0x7fffffffu;
   for (uint32_t i = 0u; i < 31u; ++i)
     if (reg_mask & (1u << i)) sh->shadow_x[i] = state->x[i];
@@ -2663,6 +2690,9 @@ HexStatus hex_arm64_emu_init(
     uint32_t code_len, uint32_t step_limit) {
   if (state == nullptr || code_len < 4u || step_limit == 0u) {
     return HEX_ERR_INVALID_ARG;
+  }
+  if (alloc_shadow(state) == nullptr) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
   for (uint32_t i = 0u; i < 31u; ++i) state->x[i] = 0ULL;
   state->x[30] = HEX_ARM64_EMU_SENTINEL_LR;
@@ -2680,7 +2710,6 @@ HexStatus hex_arm64_emu_init(
   for (uint32_t i = 0u; i < HEX_ARM64_EMU_STACK_SIZE; ++i) {
     state->stack[i] = 0u;
   }
-  alloc_shadow(state);
   return HEX_OK;
 }
 
@@ -2706,6 +2735,14 @@ HexStatus hex_arm64_emu_set_gpr_init_mask(const void* state, uint32_t mask) {
   return HEX_OK;
 }
 
+HEX_WASM_EXPORT("hex_arm64_emu_release")
+HexStatus hex_arm64_emu_release(const void* state) {
+  if (state == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  return release_shadow(state) ? HEX_OK : HEX_ERR_INVALID_ARG;
+}
+
 HEX_WASM_EXPORT("hex_arm64_emu_run")
 HexStatus hex_arm64_emu_run(
     HexArm64EmuState* state, const uint8_t* code_ptr, uint32_t code_len) {
@@ -2727,6 +2764,9 @@ HexStatus hex_arm64_emu_init_v2(
     uint32_t code_len, uint32_t step_limit) {
   if (state == nullptr || code_len < 4u || step_limit == 0u) {
     return HEX_ERR_INVALID_ARG;
+  }
+  if (alloc_shadow(state) == nullptr) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
   state->version = HEX_ARM64_EMU_STATE_V2_VERSION;
   state->size = sizeof(HexArm64EmuStateV2);
@@ -2755,7 +2795,6 @@ HexStatus hex_arm64_emu_init_v2(
   state->fpsr = 0u;
   state->v_init_mask = 0u;
   state->reserved = 0u;
-  alloc_shadow(state);
   return HEX_OK;
 }
 
