@@ -32,6 +32,7 @@ function verdictLabel(verdict) {
 const REASON_LABELS = {
   'string-ref':['文字列を参照', 'Refers to a string'],
   'name-match':['名前が一致', 'Name match'],
+  'class-owner':['クラス名が一致', 'Class name matches'],
   'callee-name':['呼び先の名前が一致', 'Callee name match'],
   'caller-name':['呼び元の名前が一致', 'Caller name match'],
   'calls-match':['有力候補を呼ぶ', 'Calls a candidate'],
@@ -86,6 +87,10 @@ export function formatCandidateReason(reason) {
       return target
         ? pick(`関数名 "${target}" が一致`, `Name matches "${target}"`)
         : reasonLabel(code);
+    }
+    case 'class-owner': {
+      const owner = symName || clipDetail(d.owner);
+      return owner ? pick(`クラス名「${owner}」が一致`, `Class name matches “${owner}”`) : reasonLabel(code);
     }
     case 'callee-name':
     case 'calls-match':
@@ -458,6 +463,20 @@ function fieldLabel(target) {
   return `${target.className}.${String(target.field.name || '').replace(/^_/, '') || '?'}`;
 }
 
+// REG-GOAL-LEAD-NOISE (tests/ui/investigation-candidate-presentation.test.mjs):
+// 40 members of one matching class can fill the sheet. Popularity and score
+// penalties add no evidence of purpose. Keep unfamiliar or mixed evidence visible.
+function candidateGroup(candidate) {
+  if (candidate.contradictions?.length || candidate.evidenceIds?.length
+      || (candidate.verdict && candidate.verdict !== VERDICT.NONE && candidate.verdict !== VERDICT.AMBIGUOUS)) return 'main';
+  if (candidate.structuralOnly) return 'structure';
+  if (!Array.isArray(candidate.reasons)) return 'main';
+  const codes = candidate.reasons.map(reason => typeof reason === 'string' ? reason : reason?.code);
+  return codes.some(code => code === 'class-owner' || code === 'name-match')
+      && codes.every(code => ['class-owner', 'name-match', 'popular', 'size-penalty', 'vendor'].includes(code))
+    ? 'names' : 'main';
+}
+
 export function showCandidates(app, goal) {
   if (!goal) return null;
   app.lastGoal = goal;
@@ -542,6 +561,7 @@ export function showCandidates(app, goal) {
       answer.append(el('h3', null, answerField
         ? pick('見つかったフィールド', 'Field result')
         : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
+        : pin.verdict === VERDICT.AMBIGUOUS ? pick('関数の候補', 'Function candidate')
         : pick('最も強い答え', 'Strongest answer')));
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
@@ -593,20 +613,35 @@ export function showCandidates(app, goal) {
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
-    const rows = list();
-    let semanticRank = 0;
+    const groups = { main:[], names:[], structure:[] };
     functionCandidates.forEach((candidate) => {
+      const group = candidateGroup(candidate);
       const reasons = formatCandidateReasons(candidate?.reasons, 2).join(' · ');
-      if (!candidate.structuralOnly) semanticRank++;
+      const rank = groups.main.length + 1;
       const rankTag = candidate.structuralOnly
-        ? pick('構造候補', 'Structural lead') : semanticRank <= 3 ? `#${semanticRank}` : '';
-      rows.append(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate.addr)}`, {
+        ? pick('構造候補', 'Structural lead') : group === 'main' && rank <= 3 ? `#${rank}` : '';
+      groups[group].push(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate.addr)}`, {
         sub:[safeAddrHex(candidate.addr), reasons].filter(Boolean).join(' · '),
         right:'›',
         onTap:() => openCandidateFunction(candidate.addr, candidate, 'pseudocode'),
       }));
     });
-    host.append(rows);
+    if (groups.main.length) {
+      const rows = list();
+      rows.append(...groups.main);
+      host.append(rows);
+    }
+    for (const [items, label] of [
+      [groups.names, pick('名前の一致', 'Name matches')],
+      [groups.structure, pick('構造からの候補', 'Structural leads')],
+    ]) {
+      if (!items.length) continue;
+      const more = el('details', 'auto-secondary');
+      const rows = list();
+      rows.append(...items);
+      more.append(el('summary', null, `${label} (${items.length})`), rows);
+      host.append(more);
+    }
   }).catch((error) => {
     progress.done();
     if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
