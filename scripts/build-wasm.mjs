@@ -198,6 +198,36 @@ export function listHexEngineUnits() {
   return [...HEX_ENGINE_CPP_SRCS, ...OPTIONAL_TARGET_SRCS, ...OPTIONAL_RUNTIME_SRCS];
 }
 
+// Advisory only: growth is reported on the PR that causes it, so the hard cap
+// does not have to be raised (or hit) to notice it. Never fails the build.
+const WASM_GROWTH_WARN_BYTES = 50 * 1024;
+
+export function wasmSizeWarnings({ rawBytes, budgetUse, baselineBytes }) {
+  const warnings = [];
+  if (budgetUse > 0.95) {
+    warnings.push(`hex_engine.wasm uses ${(budgetUse * 100).toFixed(1)}% of its size budget; reclaim space before adding code`);
+  }
+  if (baselineBytes === null) {
+    warnings.push('hex_engine.wasm growth not checked: committed baseline is unavailable');
+  } else if (rawBytes - baselineBytes >= WASM_GROWTH_WARN_BYTES) {
+    warnings.push(`hex_engine.wasm grew by ${((rawBytes - baselineBytes) / 1024).toFixed(1)} KiB (${baselineBytes} -> ${rawBytes} bytes) against the committed build`);
+  }
+  return warnings;
+}
+
+// Read the size from Git: the working-tree file may be an earlier local build
+// or already removed by an isolated shadow build.
+function committedWasmBytes() {
+  try {
+    const size = Number(execFileSync('git', ['cat-file', '-s', 'HEAD:wasm/hex_engine.wasm'], {
+      cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }));
+    return Number.isSafeInteger(size) && size > 0 ? size : null;
+  } catch {
+    return null; // reported by wasmSizeWarnings; source archives have no Git data
+  }
+}
+
 function buildLegacyCTarget(target, tmpDir) {
   const srcPath = path.join(ROOT, target.src);
   if (!fs.existsSync(srcPath)) return;
@@ -606,11 +636,11 @@ function buildHexEngineUnified(tmpDir) {
   if (gzipBytes > MAX_HEX_ENGINE_GZIP_BYTES) {
     throw new Error(`hex_engine.wasm gzip size ${gzipBytes} exceeds 1.50 MiB budget (${MAX_HEX_ENGINE_GZIP_BYTES})`);
   }
-  // Surface shrinking headroom before an unrelated PR hits the hard cap.
-  const budgetUse = Math.max(wasmBytes.length / MAX_HEX_ENGINE_RAW_BYTES, gzipBytes / MAX_HEX_ENGINE_GZIP_BYTES);
-  if (budgetUse > 0.95) {
-    console.warn(`::warning::hex_engine.wasm uses ${(budgetUse * 100).toFixed(1)}% of its size budget; reclaim space before adding code`);
-  }
+  for (const message of wasmSizeWarnings({
+    rawBytes: wasmBytes.length,
+    budgetUse: Math.max(wasmBytes.length / MAX_HEX_ENGINE_RAW_BYTES, gzipBytes / MAX_HEX_ENGINE_GZIP_BYTES),
+    baselineBytes: committedWasmBytes(),
+  })) console.warn(`::warning::${message}`);
   console.log(`hex_engine.wasm budget OK: raw=${wasmBytes.length} B (${(wasmBytes.length/1024).toFixed(1)} KiB), gzip=${gzipBytes} B (${(gzipBytes/1024).toFixed(1)} KiB)`);
   const b64 = wasmBytes.toString('base64');
 

@@ -38,3 +38,17 @@ test('whole-binary hot paths keep -O3 (negative control)', () => {
     assert.equal(level(rel), '-O3', rel);
   }
 });
+
+test('growth of 50 KiB or more is reported, smaller changes and shrinkage are not', () => {
+  const at = (rawBytes, baselineBytes = 3_684_275) => build.wasmSizeWarnings({ rawBytes, baselineBytes, budgetUse: 0.9 });
+  assert.deepEqual(at(3_684_275 + 51_199), []);
+  assert.deepEqual(at(3_000_000), []);
+  assert.match(at(3_684_275 + 51_200)[0], /grew by 50\.0 KiB/);
+  assert.match(at(3_684_275, null)[0], /not checked/);
+});
+
+test('low headroom is reported independently of growth', () => {
+  const at = (budgetUse) => build.wasmSizeWarnings({ rawBytes: 1, baselineBytes: 1, budgetUse });
+  assert.deepEqual(at(0.95), []);
+  assert.match(at(0.981)[0], /98\.1%/);
+});
