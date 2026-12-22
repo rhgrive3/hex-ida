@@ -174,7 +174,7 @@ function memAccess(expr) {
   const m = MEM_ACCESS_RE.exec(s);
   if (!m) return null;
   const size = sizeOfType(m[1]);
-  if (size == null) return null;
+  if (size == null || hasTopLevelBinaryOp(m[2])) return null;
   return { size, addr: m[2] };
 }
 
@@ -219,6 +219,19 @@ const CMP_BY_OP = Object.fromEntries(CMP_WORDS.map((entry) => [entry[0], entry])
 const INVERSE = { '<=': '>', '>=': '<', '==': '!=', '!=': '==', '<': '>=', '>': '<=' };
 
 function conditionWords(cond) {
+  // REG-READER-FLOW: only verbalise a pair of atomic tests. Splitting
+  // a || b && c as (a || b) && c would describe the wrong branch.
+  const pair = /^([\w !<>=]+?)(&&|\|\|)([\w !<>=]+)$/.exec(cond.trim());
+  if (pair) {
+    const a = conditionWords(pair[1]);
+    const b = conditionWords(pair[3]);
+    if (!a || !b) return null;
+    const both = pair[2] === '&&';
+    return note(
+      a.ja.replace(TOKI_END_RE, '') + (both ? '、かつ ' : '、または ') + b.ja,
+      a.en + (both ? ' and ' : ' or ') + b.en.replace(/^when /, ''),
+    );
+  }
   let c = plain(cond);
   let negate = false;
   if (NEGATED_PAREN_RE.test(c) && matchParen(c, 1) === c.length - 1) { negate = true; c = c.slice(2, -1).trim(); }
@@ -269,7 +282,21 @@ function whenPrefix(cond) {
 
 function returnNote(value) {
   if (value == null || value === '') return note('関数を終える', 'leave the function');
-  const v = short(value);
+  const direct = /^\*\s*([A-Za-z_]\w*)$/.exec(value);
+  if (direct) return note(`${direct[1]} が指す場所から値を読んで返す`, `read the value at ${direct[1]} and return it`);
+  const load = memAccess(value);
+  if (load) {
+    const n = bytes(load.size);
+    return note(`メモリから ${n.ja}読んで返す`, `read ${n.en} from memory and return the value`);
+  }
+  const choice = /^([\w !<>=]+)\?\s*(\w+)\s*:\s*(\w+)$/.exec(value);
+  if (choice) {
+    const test = conditionWords(choice[1]);
+    if (test) return note(`${test.ja}は ${choice[2]}、それ以外は ${choice[3]} を返す`,
+      `${test.en}, return ${choice[2]}, otherwise ${choice[3]}`);
+  }
+  // A narrowing return (uint32_t)x need not return x.
+  const v = value.length <= MAX_EXPR ? value : null;
   return v
     ? note(`${v} を返して関数を終える`, `return ${v} and leave`)
     : note('計算した値を返して関数を終える', 'return the computed value and leave');
@@ -317,6 +344,8 @@ function selfOpNote(lhs, op, kJa, kEn = kJa) {
 
 function assignNote(lhs, rhs) {
   const r = rhs.trim();
+  const direct = /^\*\s*([A-Za-z_]\w*)$/.exec(r);
+  if (direct) return note(`${direct[1]} が指す場所から値を読み、${lhs} に入れる`, `read the value at ${direct[1]} into ${lhs}`);
   const mem = memAccess(r);
   if (mem) {
     const a = short(mem.addr);
@@ -408,12 +437,12 @@ function explainLineStripped(t) {
 
   const lastCh = t.charCodeAt(t.length - 1);
   if (lastCh === 58 /* ':' */) {
+    if (c0 === 100 /* 'd' */ && DEFAULT_RE.test(t)) return note('どの case にも当たらないとき', 'when no case matches');
     if (LABEL_ONLY_RE.test(t)) return note(`飛び先 ${t.slice(0, -1)}（goto でここへ来る）`, `jump target ${t.slice(0, -1)}`);
     if (c0 === 99 /* 'c' */ && CASE_RE.test(t)) {
       const val = plain(t.replace(CASE_STRIP_RE, ''));
       return note(`値が ${val} のとき`, `when the value is ${val}`);
     }
-    if (c0 === 100 /* 'd' */ && DEFAULT_RE.test(t)) return note('どの case にも当たらないとき', 'when no case matches');
   }
 
   if (lastCh === 59 /* ';' */) {
@@ -451,7 +480,10 @@ function explainLineStripped(t) {
         const v = short(cond);
         return note(`${v ?? '値'} によって行き先を分ける`, `branch on ${v ?? 'a value'}`);
       }
-      if (kw === 'for') return note('決まった回数だけ繰り返す', 'a counted loop');
+      if ((kw === 'for' && /^\s*;\s*;\s*$/.test(cond)) || (kw === 'while' && cond.trim() === '1')) {
+        return note('ここには終了条件がないので、中の処理で抜けるまで繰り返す', 'no exit test here, repeat until control leaves the loop');
+      }
+      if (kw === 'for') return note('最初に準備し、繰り返すたびに条件を確認する', 'set up once and check the loop condition before each iteration');
       const w = whenPrefix(cond);
       if (kw === 'while') return note(`${w.ja.replace(TOKI_END_RE, '間')}、繰り返す`, `repeat ${w.en.replace(WHEN_START_RE, 'while')}`);
       const pre = kw === 'else if' ? note('そうでなく、', 'otherwise, ') : note('', '');
@@ -477,6 +509,7 @@ function explainLineStripped(t) {
     const decl = DECL_RE.exec(t);
     if (decl && !DECL_NOT_TYPE_RE.test(decl[1].trim())) {
       const [, , name, init, more] = decl;
+      if (!more && init && init.trim().startsWith('*')) return assignNote(name, init);
       const arg = init && ARG_INIT_RE.exec(init.trim());
       if (arg && !more) return note(`${arg[1]} 番目の引数を ${name} に置く`, `argument ${arg[1]} goes into ${name}`);
       if (more || init == null) return note('作業用の変数を用意する', 'declare working variables');
@@ -487,6 +520,8 @@ function explainLineStripped(t) {
 
   // memory store
   if (c0 === 42 /* '*' */) {
+    const direct = /^\*\s*([A-Za-z_]\w*)\s*=\s*(\w+);$/.exec(t);
+    if (direct) return note(`${direct[1]} が指す場所に ${direct[2]} を書き込む`, `write ${direct[2]} to the address in ${direct[1]}`);
     const store = STORE_RE.exec(t);
     if (store) {
       const mem = memAccess(store[1]);

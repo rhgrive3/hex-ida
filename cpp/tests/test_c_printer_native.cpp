@@ -3026,6 +3026,50 @@ static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
   assert(std::memcmp(aliased.text, linear.text, linear.text_len) == 0);
 }
 
+// REG-NOT-ADDRESS: corpus v1 #4606. A pointer inferred from uses of MVN's
+// result cannot make the C expression ~(uint64_t)p itself a pointer.
+static void test_complement_address() {
+  static uint8_t buf[256 * 1024];
+  const CType ptr = CType::ptr_to(CType::void_t());
+  const CType word = CType::u(64u);
+  for (bool strict : {false, true}) {
+    hex::Arena arena;
+    init_arena(buf, sizeof(buf), arena);
+    CAstBuilder b(&arena);
+    CDecl param = b.make_decl("p", ptr);
+    CDecl local = b.make_decl("result", ptr);
+    CExpr* p = b.make_var("p", ptr);
+    CExpr* dst = b.make_var("result", ptr);
+    CExpr* inverted = b.make_unary(CUN_BIT_NOT, b.make_cast(word, p), ptr);
+    CStmt* stmts[] = {b.make_assign(dst, p), b.make_assign(dst, inverted), b.make_return(dst)};
+    CFuncAst fn{};
+    fn.name = "invert_address";
+    fn.ret_type = ptr;
+    fn.params = &param;
+    fn.param_count = 1u;
+    fn.locals = &local;
+    fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 3u);
+    CPrinterOptions opts{};
+    opts.strict_int_to_ptr = strict;
+    opts.emit_stdint_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "result = p;"));
+    assert(check_c_syntax_gnu11(pr.text));
+    const std::string program = std::string(pr.text) + R"(
+int main(void) {
+  const uint64_t inputs[] = {0, 1, 0x8000000000000000ULL, 0x0123456789abcdefULL, UINT64_MAX};
+  for (unsigned i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i)
+    if ((uintptr_t)invert_address((void*)(uintptr_t)inputs[i]) != UINT64_MAX - inputs[i]) return 1;
+  return 0;
+}
+)";
+    assert(compile_and_run_c_cc("clang", program));
+    assert(compile_and_run_c_cc("gcc", program));
+  }
+}
+
 static void test_conditional_bit_to_pointer() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -5151,6 +5195,7 @@ int main() {
     return EXIT_FAILURE;
   }
   test_indirect_x8_mixed_call_extern_declarations();
+  test_complement_address();
   test_conditional_bit_to_pointer();
   test_call_declaration_visit_budget();
   test_return_preserves_integer_narrowing();

@@ -56,7 +56,7 @@ import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyC
 import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenanceStatus } from './evidence-model.js';
 import { uiRoot } from '../ui-root.js';
 import {
-  createDecompilerProvenanceView, appendHighlighted, attachTokenHighlight,
+  createDecompilerProvenanceView, createReadingControls, appendHighlighted, attachTokenHighlight,
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
@@ -3579,7 +3579,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (node.nodeType === 1 && node.classList?.contains('ui-line-note')) continue;
       lineText += node.textContent || '';
     }
-    lineText = lineText.replace(/\n$/, '');
+    lineText = lineEl.dataset?.originalC ?? lineText.replace(/\n$/, '');
     if (!lineText.trim()) return [];
     return [{ label: text('この行をコピー', 'Copy this line'), action: () => copyText(lineText, text('疑似Cの行', 'Pseudocode line')) }];
   };
@@ -4139,6 +4139,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
     });
 
+    const reading = createReadingControls(text, code, () => renderFallbackLines(false));
     const renderFallbackLines = (isInitial = false) => {
       tokHl?.destroy?.();
       tokHl = null;
@@ -4175,6 +4176,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         return noteCache.get(key);
       };
 
+      const commentState = { inBlockComment: false };
       for (let index = 0; index < activeLines.length; index++) {
         const lineObj = activeLines[index];
         const lineText = lineStrings[index];
@@ -4208,7 +4210,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (plain) row.append(plain);
           plainFallbackPrelude.push({ row, lineText, hasTail });
         } else {
-          appendHighlighted(row, lineText, { ...calleeOpts, isSig });
+          appendHighlighted(row, lineText, { ...calleeOpts, isSig, commentState, reading: reading.enabled && index >= prelude });
           if (notesOn && index >= prelude) {
             const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
             if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
@@ -4252,7 +4254,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     renderFallbackLines(true);
 
-    let wrap = false;
     const findBar = createPseudocodeFindBar(code);
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
@@ -4282,8 +4283,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     });
     toolbar.append(
       uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudo-C')) }),
-      uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; code.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } }),
+      reading.wrap,
       cleanToggle,
+      reading.button,
       notesToggle,
       findBtn,
       functionXrefsButton(),
@@ -4299,7 +4301,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     markMission(app, 'read-pseudo');
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines,
       initialFirstGoalHighlight && (() => initialFirstGoalHighlight.scrollIntoView?.({ behavior: 'smooth', block: 'center' }))) : null;
-    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, foldBar, code);
+    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, reading.hint, foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
@@ -4491,7 +4493,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
         if (initialAddr == null) initialAddr = syncAddressFor(app, addr);
         const functionComment = app.notes?.comment?.(addr) || '';
-        let wrap = false;
         let codeRef = null;
         let provenanceViewRef = null;
         let findBarRef = null;
@@ -4502,7 +4503,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             : codeRef?.textContent;
           if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudo-C'));
         } });
-        const wrapBtn = uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; codeRef?.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } });
         const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
         findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
         // One row of actions; display toggles (Wrap / Clean View / type
@@ -4590,7 +4590,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             ];
           },
           extraToolbarActions,
-          viewToggles: [wrapBtn],
           hostViewMenu: true,
           functionComment,
           initialAddr,

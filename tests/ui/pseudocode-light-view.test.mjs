@@ -359,3 +359,64 @@ test('fallback pseudo-C renderer also keeps the folded preamble as plain text un
   assert.match(src, /if \(fallbackPreludeShown\) upgradeFallbackPrelude\(\);/);
   assert.match(src, /const upgradeFallbackPrelude = \(\) => \{[\s\S]{0,300}appendHighlighted\(row, lineText, \{ \.\.\.calleeOpts, isSig: false \}\);[\s\S]{0,120}tokHl\?\.refresh\?\.\(\);/);
 });
+
+test('JS-style reading is reversible, keeps source rows and never links a synthetic read', () => {
+  const restore = installFakeDom();
+  try {
+    const lines = [...PRELUDE, ...BODY.slice(0, 2),
+      { kind: 'decl', indent: 1, text: 'uint32_t value = *(uint32_t*)a1;', addr: 4096n },
+      { kind: 'stmt', indent: 1, text: '*(uint32_t*)a1 = 0;' },
+      { kind: 'stmt', indent: 1, text: '/* start' },
+      { kind: 'stmt', indent: 1, text: 'return *a1;' },
+      { kind: 'stmt', indent: 1, text: '*/' },
+      { kind: 'stmt', indent: 1, text: 'return readUint32(value);' }, BODY.at(-1)];
+    const raw = lines.map(lineText).join('\n');
+    const view = createDecompilerProvenanceView({ value: { pseudocode: raw, lines } }, {
+      text: ja => ja, hostViewMenu: true, cleanView: false, idaStyle: false, lineNotes: false,
+      resolveCallee: name => name === 'readUint32' ? 4096n : null, onOpenCallee() {},
+    });
+    const mode = () => view.viewMenuItems().find(item => item.label === 'JS風に読む');
+    assert.equal(mode().checked, false);
+    assert.equal(view.code.textContent, raw);
+    mode().action();
+    assert.equal(mode().checked, true);
+    assert.equal(view.code.classList.contains('wrap'), true);
+    assert.equal(view.root.querySelector('.ui-reading-hint').hidden, false);
+    const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+    assert.equal(rows.length, lines.length);
+    assert.equal(rows[0].textContent, PRELUDE[0].text + '\n');
+    assert.match(view.code.textContent, /function jump\(a1: uint32\): uint32/);
+    assert.match(view.code.textContent, /let value: uint32 = memory\.readUint32\(a1\);/);
+    assert.match(view.code.textContent, /memory\.writeUint32\(a1, 0\);/);
+    assert.match(view.code.textContent, /return \*a1;/);
+    assert.equal(rows[PRELUDE.length + 2].dataset.originalC, lineText(lines[PRELUDE.length + 2]));
+    assert.equal(view.code.querySelectorAll('.tok-fn-link').length, 1);
+    assert.equal(view.getCompilableText(), raw);
+    view.setStringAt(() => null);
+    assert.match(view.code.textContent, /memory\.readUint32/);
+    mode().action();
+    assert.equal(view.code.textContent, raw);
+    assert.equal(view.root.querySelector('.ui-reading-hint').hidden, true);
+    assert.equal(view.code.classList.contains('wrap'), false);
+    view.destroy();
+  } finally { restore(); }
+});
+
+test('reading syntax keeps width, signedness, evaluation order and ambiguous C expressions', async () => {
+  const { readingLine } = await import('../../js/decompiler/reading-view.js');
+  assert.equal(readingLine('void reset(void)', true), 'function reset(): void');
+  assert.equal(readingLine('unsigned __int64 f(int32_t* p, int n)', true),
+    'function f(p: Pointer<int32>, n: int32): uint64');
+  assert.equal(readingLine('int32_t a, b;'), 'let a: int32, b: int32;');
+  assert.equal(readingLine('    return (uint32_t)a1 << 1;'), '    return uint32(a1) << 1;');
+  assert.equal(readingLine('if ((uint8_t)x != 0) {'), 'if (uint8(x) != 0) {');
+  assert.equal(readingLine('return *(int16_t*)((uint64_t)p + 4);'), 'return memory.readInt16(uint64(p) + 4);');
+  assert.equal(readingLine('v = *p; // old'), 'v = memory.read(p); // old');
+  assert.equal(readingLine('*p = 0;'), 'memory.write(p, 0);');
+  for (const c of [
+    '*p += 2;', '*p++ = n;', '*p = a, b;', 'return *p + 1;', 'return *(int32_t*)p + 1;',
+    'return *(int32_t*)(uint64_t)p + 4;', 'return (uint32_t)x++;', 'return (uint32_t)f();',
+    'return (uint32_t)x[i];', 'const char* message = "let a = *p;";', '/* *p = 0; */',
+    'int *p, n;', 'volatile int* p;', 'return *(uint32_t*)(p + offset());',
+  ]) assert.equal(readingLine(c), c);
+});
