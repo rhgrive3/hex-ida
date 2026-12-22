@@ -292,12 +292,7 @@
     {
       "path": "tests/claude-review-agent-d.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/claude-review-agent-e.test.mjs",

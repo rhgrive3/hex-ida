@@ -69,7 +69,10 @@ function buildWorkerBackendAndRange(addr, rows) {
       const slice = rows.slice(i, i + CHUNK_ROWS);
       const mn = slice.map((r) => String(r?.mn ?? r?.mnemonic ?? ''));
       const ops = slice.map((r) => String(r?.ops ?? r?.operands ?? ''));
-      const bytes = new Uint8Array(slice.length * 4);
+      // REG-PINPOINT-MISSING-WORD (tests/wasm-identity-stream.test.mjs):
+      // a zero-filled slot decodes as UDF #0 and suppresses text-only
+      // LDR/ADD/STR updates. Keep absent bytes distinct from a real zero.
+      const bytes = new Array(slice.length * 4).fill(null);
       for (let j = 0; j < slice.length; j++) {
         const b = slice[j]?.bytes;
         if (b && b.length >= 4) {

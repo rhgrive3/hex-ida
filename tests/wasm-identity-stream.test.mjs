@@ -90,3 +90,19 @@ test('REG-IDENTITY-LARGE: cross-batch masks, exact multiples and the last byte u
   }
   assert.equal(getWasmCallCount('identity_bytes') - before, 4);
 });
+
+test('REG-PINPOINT-MISSING-WORD: text-only rows survive beside real encodings and UDF #0', async () => {
+  const rows = [
+    {mn:'ldr', ops:'w8, [x0, #0x20]'},
+    {mn:'add', ops:'w8, w8, #5', word:0x11001508},
+    {mn:'str', ops:'w8, [x0, #0x20]', bytes:null},
+    {mn:'cmp', ops:'w8, #50'},
+    {mn:'ret', ops:'', bytes:new Uint8Array([0xc0, 3, 0x5f, 0xd6])},
+  ];
+  const { result } = await handlePinpointWorkerMessage({id:1, addr:4096n, rows});
+  assert.deepEqual(result.model.instructions.map(i => i.word), [null, 0x11001508, null, null, 0xd65f03c0]);
+  assert.ok(result.model._precomputedUpdates.length);
+  assert.ok(result.model._precomputedConstants.some(c => c.value === 50n));
+  const actual = await handlePinpointWorkerMessage({id:2, addr:4096n, rows:[{mn:'udf', ops:'#0', word:0}]});
+  assert.equal(actual.result.model.instructions[0].word, 0);
+});

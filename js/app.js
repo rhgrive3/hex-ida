@@ -7,7 +7,6 @@
  */
 import { fileBackedRegionForAddress, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
-import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
 import { Backend } from './backend.js';
@@ -28,7 +27,6 @@ import { rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
-import { foldShapes } from './shapes.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
 import { annotateSchemaResult, dependencyCompleteness, schemaDependencyGeneration, schemaResultSatisfies } from './analysis/schema-recovery-contract.js';
 import { NoteStore, noteKeyFromBinaryId, findLegacyV3NoteKey, legacyV2NoteKeyFor, legacyNoteKeyForSlice, EMPTY_NOTES } from './names.js';
@@ -1733,7 +1731,11 @@ export class App {
       try {
         const scan = await this.backend.valueShapes(region.id,
           progressFn && ((p) => progressFn({ phase: 'shapes', done: p.done, all: p.all })));
-        if (epoch === this.backend.gen && scan && !scan.cancelled) {
+        // #2622: only load the reducer for successful shape scans. Opening a
+        // different file while the module loads must not publish stale rows.
+        if (epoch !== this.backend.gen || !scan || scan.cancelled) return null;
+        const { foldShapes } = await import('./shapes.js');
+        if (epoch === this.backend.gen) {
           this.shapes = foldShapes(scan);
           void this.persistAnalysisSession(['shapes']);
         }
@@ -1817,6 +1819,8 @@ export class App {
     this.cryptoScanBusyEpoch = epoch;
     this.cryptoScanBusy = (async () => {
       try {
+        const { scanBinaryRegionsCrypto } = await import('./analysis/crypto-entropy.js');
+        if (epoch !== (this.backend?.gen ?? 0)) return null;
         const res = await scanBinaryRegionsCrypto(this.backend?.file, this.store.get('regions') || []);
         if (epoch === (this.backend?.gen ?? 0)) this.cryptoScan = res;
         return epoch === (this.backend?.gen ?? 0) ? res : null;
