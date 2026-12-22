@@ -470,14 +470,58 @@ export function parsePE(input, options = {}) {
   if (entryRva) seedValidatedEntrypoint(image, entryRva, sizeOfImage, machine);
   const metadataBudget = createPEMetadataBudget(image, { signal: options.signal, limits: options.metadataLimits });
   if (directoryShortfall > 0) metadataBudget.partial('optional-header:data-directories-truncated');
-  parseCoffSymbols(r, ptrSymbols, numberOfSymbols, image, metadataBudget);
-  parseImports(r, directory(directories, IMAGE_DIRECTORY_ENTRY_IMPORT), image, metadataBudget);
-  parseExports(r, directory(directories, IMAGE_DIRECTORY_ENTRY_EXPORT), image, metadataBudget);
-  parseExceptionFunctions(r, directory(directories, IMAGE_DIRECTORY_ENTRY_EXCEPTION), image, machine, metadataBudget);
-  parseBaseRelocations(r, directory(directories, IMAGE_DIRECTORY_ENTRY_BASERELOC), image, machine, metadataBudget);
-  parseDelayImports(r, directory(directories, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT), image, metadataBudget);
-  parseTlsDirectory(r, directory(directories, IMAGE_DIRECTORY_ENTRY_TLS), image, metadataBudget);
-  parseLoadConfig(r, directory(directories, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG), image, metadataBudget);
+  const cacheBudgetExhausted = options.cacheBudgetExhausted === true;
+  const runOptionalCacheBounded = (reason, message, fn) => {
+    try {
+      return fn();
+    } catch (error) {
+      if (cacheBudgetExhausted && error?.code === 'BINARY_SOURCE_RANGE_MISSING') {
+        metadataBudget.partial(reason, message);
+        return false;
+      }
+      throw error;
+    }
+  };
+  runOptionalCacheBounded(
+    'coff-symbols:source-cache-budget',
+    'PE COFF symbol table truncated by source cache limit',
+    () => { parseCoffSymbols(r, ptrSymbols, numberOfSymbols, image, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'imports:source-cache-budget',
+    'PE import directory truncated by source cache limit',
+    () => { parseImports(r, directory(directories, IMAGE_DIRECTORY_ENTRY_IMPORT), image, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'exports:source-cache-budget',
+    'PE export directory truncated by source cache limit',
+    () => { parseExports(r, directory(directories, IMAGE_DIRECTORY_ENTRY_EXPORT), image, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'exceptions:source-cache-budget',
+    'PE exception directory truncated by source cache limit',
+    () => { parseExceptionFunctions(r, directory(directories, IMAGE_DIRECTORY_ENTRY_EXCEPTION), image, machine, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'base-relocs:source-cache-budget',
+    'PE base relocation table truncated by source cache limit',
+    () => { parseBaseRelocations(r, directory(directories, IMAGE_DIRECTORY_ENTRY_BASERELOC), image, machine, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'delay-imports:source-cache-budget',
+    'PE delay-import directory truncated by source cache limit',
+    () => { parseDelayImports(r, directory(directories, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT), image, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'tls:source-cache-budget',
+    'PE TLS directory truncated by source cache limit',
+    () => { parseTlsDirectory(r, directory(directories, IMAGE_DIRECTORY_ENTRY_TLS), image, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'load-config:source-cache-budget',
+    'PE load-config directory truncated by source cache limit',
+    () => { parseLoadConfig(r, directory(directories, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG), image, metadataBudget); return true; },
+  );
   reconcileExportFunctionEvidence(image);
   return image.finalize();
 }

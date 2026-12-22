@@ -578,27 +578,54 @@ function parseThin(bytes, opts) {
   const text = image.segments.find((s) => s.name === '__TEXT') || image.segments.find((s) => s.perms.execute) || image.segments[0];
   image.imageBase = text ? text.address : 0n;
 
+  const cacheBudgetExhausted = opts.cacheBudgetExhausted === true;
+  const runOptionalCacheBounded = (reason, message, fn) => {
+    try {
+      return fn();
+    } catch (error) {
+      if (cacheBudgetExhausted && error?.code === 'BINARY_SOURCE_RANGE_MISSING') {
+        markMachOMetadataPartial(image, reason);
+        metadataBudget.warn(message);
+        return false;
+      }
+      throw error;
+    }
+  };
+
   if (linkeditData.codeSignature && codeSignatureDeclarationCount === 1) {
-    const parsedCodeSignature = parseAppleCodeSignature(r.bytes, {
-      dataOffset: linkeditData.codeSignature.offset,
-      dataSize: linkeditData.codeSignature.size,
-      commandOffset: BigInt(image.fileOffset) + BigInt(linkeditData.codeSignature.commandOffset),
-      containerOffset: image.fileOffset,
-    });
-    image.metadata.codeSignatureStructure = parsedCodeSignature;
-    // A declaration remains useful when its payload is opaque. Recognized
-    // valid/malformed structures retain the richer Apple parser result, while
-    // an unsupported magic value leaves the declaration DTO intact.
-    if (parsedCodeSignature.status !== 'unsupported') {
-      image.metadata.codeSignature = parsedCodeSignature;
-    }
-    if (parsedCodeSignature.status !== 'structurally-valid' && parsedCodeSignature.status !== 'unsupported') {
-      markMachOMetadataPartial(image, 'code-signature-structure-incomplete');
-      image.warnings.push(`code signature structure is ${parsedCodeSignature.status}; validity remains unknown`);
-    }
+    runOptionalCacheBounded(
+      'code-signature:source-cache-budget',
+      'Mach-O LC_CODE_SIGNATURE truncated by source cache limit',
+      () => {
+        const parsedCodeSignature = parseAppleCodeSignature(r.bytes, {
+          dataOffset: linkeditData.codeSignature.offset,
+          dataSize: linkeditData.codeSignature.size,
+          commandOffset: BigInt(image.fileOffset) + BigInt(linkeditData.codeSignature.commandOffset),
+          containerOffset: image.fileOffset,
+        });
+        image.metadata.codeSignatureStructure = parsedCodeSignature;
+        // A declaration remains useful when its payload is opaque. Recognized
+        // valid/malformed structures retain the richer Apple parser result, while
+        // an unsupported magic value leaves the declaration DTO intact.
+        if (parsedCodeSignature.status !== 'unsupported') {
+          image.metadata.codeSignature = parsedCodeSignature;
+        }
+        if (parsedCodeSignature.status !== 'structurally-valid' && parsedCodeSignature.status !== 'unsupported') {
+          markMachOMetadataPartial(image, 'code-signature-structure-incomplete');
+          image.warnings.push(`code signature structure is ${parsedCodeSignature.status}; validity remains unknown`);
+        }
+        return true;
+      },
+    );
   }
 
-  if (linkeditData.dataInCode) parseDataInCode(r, linkeditData.dataInCode, image, metadataBudget);
+  if (linkeditData.dataInCode) {
+    runOptionalCacheBounded(
+      'data-in-code:source-cache-budget',
+      'Mach-O LC_DATA_IN_CODE truncated by source cache limit',
+      () => { parseDataInCode(r, linkeditData.dataInCode, image, metadataBudget); return true; },
+    );
+  }
 
   if (linkeditData.main) {
     image.entrypoint = image.offsetToAddress(linkeditData.main.entryoff);
@@ -631,28 +658,107 @@ function parseThin(bytes, opts) {
     image.warnings.push('Ignored LC_MAIN entrypoint 0x0 outside executable/aligned mapping');
   }
 
-  for (const st of symtabs) parseSymbolTable(r, st, image, bits, metadataBudget);
-  if (filetype === 1) parseObjectRelocations(r, symtabs, image, bits, metadataBudget);
+  for (let i = 0; i < symtabs.length; i++) {
+    const st = symtabs[i];
+    runOptionalCacheBounded(
+      `symbols:${i}:source-cache-budget`,
+      `Mach-O symbol table ${i} truncated by source cache limit`,
+      () => { parseSymbolTable(r, st, image, bits, metadataBudget); return true; },
+    );
+  }
+  if (filetype === 1) {
+    runOptionalCacheBounded(
+      'object-relocations:source-cache-budget',
+      'Mach-O object relocations truncated by source cache limit',
+      () => { parseObjectRelocations(r, symtabs, image, bits, metadataBudget); return true; },
+    );
+  }
   const hadFunctionStarts = !!linkeditData.functionStarts;
-  if (linkeditData.functionStarts) parseFunctionStarts(r, linkeditData.functionStarts, image, metadataBudget);
-  parseCompactUnwind(r, image, metadataBudget);
+  if (linkeditData.functionStarts) {
+    runOptionalCacheBounded(
+      'function-starts:source-cache-budget',
+      'Mach-O LC_FUNCTION_STARTS truncated by source cache limit',
+      () => { parseFunctionStarts(r, linkeditData.functionStarts, image, metadataBudget); return true; },
+    );
+  }
+  runOptionalCacheBounded(
+    'compact-unwind:source-cache-budget',
+    'Mach-O compact unwind table truncated by source cache limit',
+    () => { parseCompactUnwind(r, image, metadataBudget); return true; },
+  );
   let chainedImports = null;
-  if (linkeditData.chainedFixups) chainedImports = parseChainedImports(r, linkeditData.chainedFixups, image, metadataBudget);
-  if (linkeditData.chainedFixups) parseChainedBindingSites(r, linkeditData.chainedFixups, image, chainedImports, segmentOrder, metadataBudget);
-  for (const info of dyldInfos) {
+  if (linkeditData.chainedFixups) {
+    const ok = runOptionalCacheBounded(
+      'chained-fixups:imports:source-cache-budget',
+      'Mach-O chained fixups imports truncated by source cache limit',
+      () => { chainedImports = parseChainedImports(r, linkeditData.chainedFixups, image, metadataBudget); return true; },
+    );
+    if (!ok) {
+      chainedImports = null;
+      if (image.metadata.chainedFixups) {
+        image.metadata.chainedFixups.complete = false;
+        image.metadata.chainedFixups.importsComplete = false;
+        image.metadata.chainedFixups.bindingSitesComplete = false;
+        image.metadata.chainedFixups.partialReason ||= 'source-cache-budget';
+      }
+    }
+    runOptionalCacheBounded(
+      'chained-fixups:bindings:source-cache-budget',
+      'Mach-O chained fixups binding sites truncated by source cache limit',
+      () => { parseChainedBindingSites(r, linkeditData.chainedFixups, image, chainedImports, segmentOrder, metadataBudget); return true; },
+    );
+  }
+  for (let i = 0; i < dyldInfos.length; i++) {
+    const info = dyldInfos[i];
     if (info.rebase.size > 0 && BigInt(info.rebase.offset) + BigInt(info.rebase.size) > r.lengthBigInt) {
       markMachOMetadataPartial(image, 'dyld-info-rebase-out-of-range');
       image.warnings.push(`LC_DYLD_INFO rebase range ${info.rebase.offset}+${info.rebase.size} exceeds ${r.lengthBigInt}-byte image`);
     }
-    parseClassicBindings(r, info.bind, image, segmentOrder, 'bind', metadataBudget);
-    parseClassicBindings(r, info.weakBind, image, segmentOrder, 'weak-bind', metadataBudget);
-    parseClassicBindings(r, info.lazyBind, image, segmentOrder, 'lazy-bind', metadataBudget);
-    if (!linkeditData.exportsTrie && info.export.size) parseExportTrie(r, info.export, image, metadataBudget);
+    runOptionalCacheBounded(
+      `dyld-info:${i}:bind:source-cache-budget`,
+      'Mach-O LC_DYLD_INFO bind stream truncated by source cache limit',
+      () => { parseClassicBindings(r, info.bind, image, segmentOrder, 'bind', metadataBudget); return true; },
+    );
+    runOptionalCacheBounded(
+      `dyld-info:${i}:weak-bind:source-cache-budget`,
+      'Mach-O LC_DYLD_INFO weak-bind stream truncated by source cache limit',
+      () => { parseClassicBindings(r, info.weakBind, image, segmentOrder, 'weak-bind', metadataBudget); return true; },
+    );
+    runOptionalCacheBounded(
+      `dyld-info:${i}:lazy-bind:source-cache-budget`,
+      'Mach-O LC_DYLD_INFO lazy-bind stream truncated by source cache limit',
+      () => { parseClassicBindings(r, info.lazyBind, image, segmentOrder, 'lazy-bind', metadataBudget); return true; },
+    );
+    if (!linkeditData.exportsTrie && info.export.size) {
+      runOptionalCacheBounded(
+        `dyld-info:${i}:export:source-cache-budget`,
+        'Mach-O LC_DYLD_INFO export trie truncated by source cache limit',
+        () => { parseExportTrie(r, info.export, image, metadataBudget); return true; },
+      );
+    }
   }
-  if (linkeditData.exportsTrie) parseExportTrie(r, linkeditData.exportsTrie, image, metadataBudget);
-  parseInterposingSections(r, image, bits, metadataBudget);
-  parseModLifecycleFunctions(r, image, bits, metadataBudget);
-  parseInitFuncOffsets(r, image, metadataBudget);
+  if (linkeditData.exportsTrie) {
+    runOptionalCacheBounded(
+      'exports-trie:source-cache-budget',
+      'Mach-O LC_DYLD_EXPORTS_TRIE truncated by source cache limit',
+      () => { parseExportTrie(r, linkeditData.exportsTrie, image, metadataBudget); return true; },
+    );
+  }
+  runOptionalCacheBounded(
+    'interposing:source-cache-budget',
+    'Mach-O interposing sections truncated by source cache limit',
+    () => { parseInterposingSections(r, image, bits, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'mod-lifecycle:source-cache-budget',
+    'Mach-O mod init/term functions truncated by source cache limit',
+    () => { parseModLifecycleFunctions(r, image, bits, metadataBudget); return true; },
+  );
+  runOptionalCacheBounded(
+    'init-func-offsets:source-cache-budget',
+    'Mach-O init func offsets truncated by source cache limit',
+    () => { parseInitFuncOffsets(r, image, metadataBudget); return true; },
+  );
 
   const namesByAddr = new Map();
   const nameIndexEntries = image.symbols.length + image.exports.length;

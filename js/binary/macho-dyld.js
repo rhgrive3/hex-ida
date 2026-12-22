@@ -3,6 +3,59 @@ import { machoInstructionUnit } from './macho-instruction-unit.js';
 import { functionSeed } from './model.js';
 import { chainedPointerReservedBitsReason } from './macho-chained-pointer.js';
 import { authoritativeDyldSharedCacheBase } from '../apple/dyld-cache.js';
+import { Unzlib } from '../vendor/fflate.js';
+
+const MAX_COMPRESSED_SYMBOL_POOL_BYTES = 16 * 1024 * 1024;
+const COMPRESSED_SYMBOL_CHUNK_BYTES = 4096;
+
+function isValidZlibHeader(bytes) {
+  if (!bytes || bytes.length < 2) return false;
+  const cmf = bytes[0];
+  const flg = bytes[1];
+  if ((cmf & 0x0f) !== 8 || (cmf >>> 4) > 7) return false;
+  if ((flg & 0x20) !== 0) return false; // reject preset dictionary (FDICT)
+  return (((cmf << 8) | flg) % 31) === 0;
+}
+
+function decompressChainedSymbolPool(compressed, maxBytes) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    return { bytes: null, reason: 'limit-exceeded' };
+  }
+  if (!isValidZlibHeader(compressed)) {
+    return { bytes: null, reason: 'invalid-header' };
+  }
+  const chunks = [];
+  let total = 0;
+  let exceeded = false;
+  try {
+    const inflater = new Unzlib((chunk) => {
+      if (exceeded || !chunk || chunk.length === 0) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        exceeded = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    for (let offset = 0; offset < compressed.length && !exceeded; offset += COMPRESSED_SYMBOL_CHUNK_BYTES) {
+      const end = Math.min(offset + COMPRESSED_SYMBOL_CHUNK_BYTES, compressed.length);
+      inflater.push(compressed.subarray(offset, end), end === compressed.length);
+    }
+  } catch {
+    return { bytes: null, reason: 'malformed-stream' };
+  }
+  if (exceeded) {
+    return { bytes: null, reason: 'limit-exceeded' };
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.length;
+  }
+  return { bytes: out, reason: null };
+}
 
 const CHAINED_POINTER_SITES = new WeakMap();
 const CHAINED_POINTER_COVERAGE = new WeakMap();
@@ -633,12 +686,12 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
     image.warnings.push(`chained-fixups version ${version} is not supported; results are partial`);
     return null;
   }
-  if (symbolsFormat !== 0) {
+  if (symbolsFormat !== 0 && symbolsFormat !== 1) {
     image.metadata.chainedFixups.complete = false;
     image.metadata.chainedFixups.symbolsComplete = false;
     image.metadata.chainedFixups.importsComplete = false;
     image.metadata.chainedFixups.bindingSitesComplete = false;
-    image.metadata.chainedFixups.partialReason = symbolsFormat === 1 ? 'compressed-symbol-pool' : 'unknown-symbol-pool-format';
+    image.metadata.chainedFixups.partialReason = 'unknown-symbol-pool-format';
     budget.warn(`chained-fixups symbol pool format ${symbolsFormat} is not supported; results are partial`);
     return null;
   }
@@ -647,6 +700,45 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
   const entrySize = importsFormat === 1 ? 4 : importsFormat === 2 ? 8 : importsFormat === 3 ? 16 : 0;
   if (!entrySize) { status.complete=false; status.importsComplete=false; status.importsPartialReason='unsupported-import-format'; image.warnings.push(`unknown chained import format ${importsFormat}`); return null; }
   if (importsOffset >= dc.size || symbolsOffset >= dc.size || importsBase + importsCount * entrySize > base + dc.size) { status.complete=false; status.importsComplete=false; status.importsPartialReason='truncated-import-table'; image.warnings.push('chained imports are truncated'); return null; }
+  let poolBytes = null;
+  if (symbolsFormat === 1) {
+    const compressedEnd = base + dc.size;
+    const compressedLen = compressedEnd - stringsBase;
+    if (!budget.take({ inputBytes: compressedLen }, 'chained-import-compressed-pool')) {
+      status.complete = false; status.symbolsComplete = false; status.importsComplete = false; status.bindingSitesComplete = false;
+      status.partialReason = 'compressed-symbol-pool';
+      budget.warn('chained-fixups compressed symbol pool exceeded metadata input budget; results are partial');
+      return null;
+    }
+    const compressed = typeof r.slice === 'function'
+      ? r.slice(stringsBase, compressedLen)
+      : (r.bytes instanceof Uint8Array
+        ? r.bytes.subarray(stringsBase, compressedEnd)
+        : (() => {
+            const tmp = new Uint8Array(compressedLen);
+            for (let j = 0; j < compressedLen; j++) tmp[j] = r.u8(stringsBase + j);
+            return tmp;
+          })());
+    const maxDecompressedBytes = Math.min(MAX_COMPRESSED_SYMBOL_POOL_BYTES, budget.remaining('estimatedHeapBytes'));
+    const decompressed = decompressChainedSymbolPool(compressed, maxDecompressedBytes);
+    if (!decompressed.bytes) {
+      status.complete = false; status.symbolsComplete = false; status.importsComplete = false; status.bindingSitesComplete = false;
+      status.partialReason = 'compressed-symbol-pool';
+      const detail = decompressed.reason === 'limit-exceeded'
+        ? `exceeded decompressed size limit (${maxDecompressedBytes} bytes)`
+        : `failed validation (${decompressed.reason})`;
+      budget.warn(`chained-fixups compressed symbol pool ${detail}; results are partial`);
+      return null;
+    }
+    if (!budget.take({ estimatedHeapBytes: decompressed.bytes.byteLength }, 'chained-import-compressed-pool')) {
+      status.complete = false; status.symbolsComplete = false; status.importsComplete = false; status.bindingSitesComplete = false;
+      status.partialReason = 'compressed-symbol-pool';
+      budget.warn('chained-fixups compressed symbol pool exceeded metadata heap budget; results are partial');
+      return null;
+    }
+    poolBytes = decompressed.bytes;
+  }
+  const poolDecoder = poolBytes ? new TextDecoder() : null;
   const parsed = [];
   for(let i=0;i<importsCount;i++){
     if(!budget.take({inputBytes:entrySize,records:1,objects:1,operations:2,estimatedHeapBytes:224},'chained-import-record')){status.complete=false;status.importsComplete=false;status.importsPartialReason='metadata-budget';break;}
@@ -665,30 +757,59 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
       nameOffset = r.u32(p + 4);
       addend = r.u64(p + 8);
     }
-    const strp = stringsBase + nameOffset;
-    const poolEnd = base + dc.size;
-    if (strp < base || strp >= poolEnd) { status.complete=false;status.importsComplete=false;status.importsPartialReason ||= 'invalid-name-offset';continue; }
-    const maxNameScan = Math.min(poolEnd - strp, budget.remaining('inputBytes'), budget.remaining('stringBytes') * 2 + 1);
-    let nul = -1; if (maxNameScan > 0) { if (typeof r.findZero === 'function') nul = r.findZero(strp, strp + maxNameScan); else if (typeof r.u8 === 'function') { for (let j = 0; j < maxNameScan; j++) { if (r.u8(strp + j) === 0) { nul = strp + j; break; } } } else if (r.bytes instanceof Uint8Array) { const idx = r.bytes.indexOf(0, strp); nul = (idx >= 0 && idx < strp + maxNameScan) ? idx : -1; } }
-    if (nul < 0) {
-      if (maxNameScan > 0) budget.take({ inputBytes: maxNameScan }, 'chained-import-name-scan');
-      if (strp + maxNameScan < poolEnd || budget.stopped) {
-        if (!budget.stopped) {
-          if (budget.remaining('inputBytes') === 0) budget.take({ inputBytes: 1 }, 'chained-import-name-scan');
-          else budget.take({ stringBytes: budget.remaining('stringBytes') + 1 }, 'chained-import-name');
+    let name = '';
+    if (poolBytes) {
+      if (nameOffset < 0 || nameOffset >= poolBytes.length) {
+        status.complete = false; status.importsComplete = false; status.importsPartialReason ||= 'invalid-name-offset'; continue;
+      }
+      const maxNameScan = Math.min(poolBytes.length - nameOffset, budget.remaining('inputBytes'), budget.remaining('stringBytes') * 2 + 1);
+      const nul = maxNameScan > 0 ? poolBytes.indexOf(0, nameOffset) : -1;
+      const inRange = nul >= 0 && nul < nameOffset + maxNameScan;
+      if (!inRange) {
+        if (maxNameScan > 0) budget.take({ inputBytes: maxNameScan }, 'chained-import-name-scan');
+        if (nameOffset + maxNameScan < poolBytes.length || budget.stopped) {
+          if (!budget.stopped) {
+            if (budget.remaining('inputBytes') === 0) budget.take({ inputBytes: 1 }, 'chained-import-name-scan');
+            else budget.take({ stringBytes: budget.remaining('stringBytes') + 1 }, 'chained-import-name');
+          }
+          status.complete = false; status.importsComplete = false; status.importsPartialReason = 'metadata-budget';
+          break;
         }
+        status.complete = false; status.importsComplete = false; status.importsPartialReason ||= 'non-terminated-import-name';
+        continue;
+      }
+      const rawLen = nul - nameOffset;
+      if (!budget.take({ inputBytes: rawLen + 1 }, 'chained-import-name-scan')) {
         status.complete = false; status.importsComplete = false; status.importsPartialReason = 'metadata-budget';
         break;
       }
-      status.complete = false; status.importsComplete = false; status.importsPartialReason ||= 'non-terminated-import-name';
-      continue;
+      name = poolDecoder.decode(poolBytes.subarray(nameOffset, nul));
+    } else {
+      const strp = stringsBase + nameOffset;
+      const poolEnd = base + dc.size;
+      if (strp < base || strp >= poolEnd) { status.complete=false;status.importsComplete=false;status.importsPartialReason ||= 'invalid-name-offset';continue; }
+      const maxNameScan = Math.min(poolEnd - strp, budget.remaining('inputBytes'), budget.remaining('stringBytes') * 2 + 1);
+      let nul = -1; if (maxNameScan > 0) { if (typeof r.findZero === 'function') nul = r.findZero(strp, strp + maxNameScan); else if (typeof r.u8 === 'function') { for (let j = 0; j < maxNameScan; j++) { if (r.u8(strp + j) === 0) { nul = strp + j; break; } } } else if (r.bytes instanceof Uint8Array) { const idx = r.bytes.indexOf(0, strp); nul = (idx >= 0 && idx < strp + maxNameScan) ? idx : -1; } }
+      if (nul < 0) {
+        if (maxNameScan > 0) budget.take({ inputBytes: maxNameScan }, 'chained-import-name-scan');
+        if (strp + maxNameScan < poolEnd || budget.stopped) {
+          if (!budget.stopped) {
+            if (budget.remaining('inputBytes') === 0) budget.take({ inputBytes: 1 }, 'chained-import-name-scan');
+            else budget.take({ stringBytes: budget.remaining('stringBytes') + 1 }, 'chained-import-name');
+          }
+          status.complete = false; status.importsComplete = false; status.importsPartialReason = 'metadata-budget';
+          break;
+        }
+        status.complete = false; status.importsComplete = false; status.importsPartialReason ||= 'non-terminated-import-name';
+        continue;
+      }
+      const rawLen = nul - strp;
+      if (!budget.take({ inputBytes: rawLen + 1 }, 'chained-import-name-scan')) {
+        status.complete = false; status.importsComplete = false; status.importsPartialReason = 'metadata-budget';
+        break;
+      }
+      name = typeof r.decodeString === 'function' ? r.decodeString(strp, nul) : (typeof r.cstring === 'function' ? r.cstring(strp, rawLen + 1) : (typeof r.u8 === 'function' ? (() => { const bytes = new Uint8Array(rawLen); for (let j = 0; j < rawLen; j++) bytes[j] = r.u8(strp + j); return new TextDecoder().decode(bytes); })() : ''));
     }
-    const rawLen = nul - strp;
-    if (!budget.take({ inputBytes: rawLen + 1 }, 'chained-import-name-scan')) {
-      status.complete = false; status.importsComplete = false; status.importsPartialReason = 'metadata-budget';
-      break;
-    }
-    const name = typeof r.decodeString === 'function' ? r.decodeString(strp, nul) : (typeof r.cstring === 'function' ? r.cstring(strp, rawLen + 1) : (typeof r.u8 === 'function' ? (() => { const bytes = new Uint8Array(rawLen); for (let j = 0; j < rawLen; j++) bytes[j] = r.u8(strp + j); return new TextDecoder().decode(bytes); })() : ''));
     if (!name) { status.complete=false;status.importsComplete=false;status.importsPartialReason ||= 'invalid-import-name';continue; }
     if(!budget.take({stringBytes:name.length*2,estimatedHeapBytes:name.length*2+32},'chained-import-name')){status.complete=false;status.importsComplete=false;status.importsPartialReason='metadata-budget';break;}
     // A positive library ordinal is a 1-based index into the dependent dylib

@@ -424,6 +424,11 @@
       }
     },
     {
+      "path": "tests/audit-t05-loaders.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-track-1.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
