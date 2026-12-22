@@ -542,6 +542,43 @@ void test_display_guards_and_latches() {
   CHECK(h.contains(diamond, "else {"));
 }
 
+// REG-FORWARD-JOIN: these shapes occur in the fallback, where a whole
+// single-entry loop or a nested conditional can precede the common tail.
+// Fixture::run compares the CFG and the emitted AST, including branch()
+// calls, mark() order and the final return, for both branch outcomes.
+void test_display_forward_joins() {
+  for (bool display : {false, true}) {
+    Fixture f;
+    const auto loop = f.run({{1, 3, false}, {2}, {2, 3}, {-1}}, true, display);
+    CHECK(loop.num_goto == (display ? 0u : 1u));
+    CHECK(f.contains(loop, "L_3:") == !display);
+    if (display) {
+      CHECK(f.contains(loop, "if (branch(0))"));
+      CHECK(loop.num_do_while == 1u);
+    }
+    Fixture g;
+    const auto diamond = g.run({{1, 3, false}, {2}, {4}, {4}, {-1}}, true, display);
+    CHECK(diamond.num_goto == (display ? 0u : 2u));
+    CHECK(g.contains(diamond, "else {") == display);
+  }
+  Fixture f;
+  const auto nested = f.run({{1, 4, false}, {2, 3}, {3}, {4}, {-1}}, true, true);
+  CHECK(nested.num_goto == 0 && nested.num_if == 2);
+  // A branch from block 3 can enter block 2 in the middle of the span.
+  Fixture g;
+  const auto shared = g.run({{1, 3, false}, {2}, {4}, {2, 4}, {-1}}, true, true);
+  CHECK(shared.num_goto == 2 && g.contains(shared, "L_2:") && g.contains(shared, "L_4:"));
+
+  // Multiple guards can skip the same loop. Keep the label until the last
+  // jump disappears, and do not replace a long series with deep nesting.
+  Fixture h;
+  const auto pair = h.run({{1, 3, false}, {2, 3}, {2, 3}, {-1}}, true, true);
+  CHECK(pair.num_goto == 0 && !h.contains(pair, "L_3:"));
+  Fixture k;
+  const auto chain = k.run({{1, 5, false}, {2, 5}, {3, 5}, {4, 5}, {4, 5}, {-1}}, true, true);
+  CHECK(chain.num_goto == 2 && k.contains(chain, "L_5:"));
+}
+
 void test_boundaries() {
   {
     Fixture f;
@@ -836,6 +873,7 @@ int main() {
   test_trap_after_side_effect();
   test_boundaries();
   test_display_guards_and_latches();
+  test_display_forward_joins();
   test_short_circuit();
   test_short_circuit_oom();
   test_dominance_with_nonreturning_arm();
