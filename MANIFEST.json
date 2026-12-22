@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T02:37:27.000Z",
-  "baseCommit": "612f536a93da",
+  "generatedAt": "2026-12-22T03:26:44.000Z",
+  "baseCommit": "d66c93698b99",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "56c0e75aff391fcd89a5edacbbfa8f61f271acbe50bdec82326f0a1bdcc3d479",
+    "sourceFingerprint": "1b568f5408571bda0b644ecabee80cbe119942bc792979ff385d27e5d6d27c15",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "518c3d3d0e5858e72c22497469b300b81f58e8e6",
       "js/core/hex-engine-wasm.js": "e56c4d99950fc39e630fa582857a4e68f58bbf6c",
-      "userscript/hex.user.template.js": "f839a58ed1ba0dd3922f77c71daab6463e1c5cd2",
-      "userscript/release-version.json": "1ef28fc7f0bfa404083e48f831d8a906012b3387"
+      "userscript/hex.user.template.js": "a5fb677b8f675ca815341082a0a896480227e19c",
+      "userscript/release-version.json": "92e9f3781c48bdfbdc5d3e0c42ae6002b5f2acd7"
     }
   },
   "summary": {
     "totalFiles": 1219,
-    "totalLines": 599873,
+    "totalLines": 599879,
     "totalFunctions": 15887,
     "totalClasses": 319,
     "totalConstants": 7517,
@@ -54,7 +54,7 @@
       },
       "analysis": {
         "files": 219,
-        "lines": 108244,
+        "lines": 108250,
         "functions": 2467,
         "classes": 60
       },
@@ -8760,7 +8760,7 @@
       "path": "js/analysis/investigation-service.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1422,
+      "lines": 1428,
       "dependencies": [
         "js/analysis/conditioned-state-check.js",
         "js/analysis/investigation-rtti.js",
