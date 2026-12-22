@@ -1,8 +1,8 @@
 {
   "version": 1,
   "targetDir": "js",
-  "totalSilentCatches": 426,
-  "totalFilesWithSilentCatches": 200,
+  "totalSilentCatches": 422,
+  "totalFilesWithSilentCatches": 199,
   "files": {
     "js/agent/runtime.js": 2,
     "js/agent/tools-core.js": 2,
@@ -201,8 +201,7 @@
     "js/userscript/sandbox-storage.js": 2,
     "js/userscript/worker-assets.js": 1,
     "js/worker-data-in-code-fix.js": 1,
-    "js/worker-fixes.js": 8,
-    "js/worker-function-provenance-fix.js": 3,
+    "js/worker-fixes.js": 7,
     "js/worker-legacy.js": 10
   },
   "legacyFallbacks": {

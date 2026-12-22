@@ -1864,9 +1864,9 @@ test('5.1 guessFunctions bit-exactness: __addressBitmap.forEach parity, cached v
     delete globalThis.__testSlice;
   `);
 
-  const uncached = await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: null, epoch: 1 });
-  const cached1 = await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: 101, epoch: 1 });
-  const cached2 = await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: 102, epoch: 1 });
+  const uncached = await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: null, epoch: 1 });
+  const cached1 = await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: 101, epoch: 1 });
+  const cached2 = await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: 102, epoch: 1 });
 
   assert.deepEqual(cached1.starts, uncached.starts, 'cached guessFunctions starts must be bit-exact with uncached');
   assert.deepEqual(cached2.starts, uncached.starts, 'second cached guessFunctions call must remain bit-exact');
@@ -1885,7 +1885,7 @@ test('5.1 guessFunctions bit-exactness: __addressBitmap.forEach parity, cached v
     cancelledRequests.add('1:103');
     delete globalThis.__testSlice;
   `);
-  await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: 103, epoch: 1 });
+  await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: 103, epoch: 1 });
   const metaCache = worker.evalInContext('__metaReadCacheByReq');
   assert.equal(metaCache.has('1:103'), false, 'cancelled guessFunctions must clean up its request cache entry');
   assert.equal(freshSlice.__validCache?.dataPointers, undefined, 'cancelled guessFunctions must not cache partial dataPointers');
@@ -2017,7 +2017,7 @@ test('REG-PRFM-PRFOP: prefetch emits an address reference without writing the ma
     const worker = createClassicLegacyWorker({ standalone });
     await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
     check(await worker.call('scanProgram', { regionId:region.id }), standalone ? 'legacy' : 'classic');
-    const hits = await worker.sandbox.findXrefs({ regionId:region.id, target:a + 8n, epoch:1 });
+    const hits = await worker.call('xrefs', { regionId:region.id, target:a + 8n, epoch:1 });
     assert.deepEqual(Array.from(hits.results, hit => hit.addr), [base + 12n], standalone ? 'legacy' : 'classic');
   }
 });
