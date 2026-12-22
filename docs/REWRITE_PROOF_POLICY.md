@@ -130,3 +130,13 @@ both layouts and checks single-entry guard chains and shared entries.
   oracle in `test_ir_structure_equivalence_native.cpp`. It records branch
   evaluation order and side effects, including a shared entry into a
   guarded block and a continue that bypasses the final exit test.
+- `REG-FORWARD-JOIN` is restricted to the display fallback. For
+  `if (c) { A; goto L; } B; L:`, true executes A and reaches L if A
+  completes. False executes B and reaches L if B completes. The same
+  traces result from `if (c) { A; } else { B; }`. For empty A the guard
+  becomes `if (!c) { B; }`, using the existing unordered-safe negation.
+  The matcher requires a direct final jump, no existing else, no interior
+  labels and a common lexical scope. It preserves exits in both arms,
+  evaluates c once and keeps L for other incoming jumps. The independent
+  CFG and AST interpreters in `test_display_forward_joins` exercise nested
+  tests, loop entry and bypass, an external entry and a shared destination.

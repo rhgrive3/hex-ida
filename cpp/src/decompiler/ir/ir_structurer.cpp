@@ -1503,7 +1503,7 @@ class CfgStructurer {
     uint32_t guard_first;
     uint32_t guard_second;
     GuardArm arm;
-    bool needs_label;
+    uint32_t jump_refs;
     bool while_test;
     bool guard_chain;
   };
@@ -1729,14 +1729,86 @@ class CfgStructurer {
     return emit_block_return_if_needed(blk, out);
   }
 
+  // REG-FORWARD-JOIN (test_display_forward_joins): keep short skips local.
+  // Never indent a label under an if: a second entry could bypass the test.
+  // Count the whole subtree so repeated folds cannot produce a staircase of
+  // deeply nested tests or repeatedly scan a large function.
+  static bool short_arm(const CStmt* stmt, uint32_t depth, uint32_t& budget) {
+    if (!stmt || !budget) return false;
+    --budget;
+    switch (stmt->kind) {
+      case CSTMT_LABEL:
+      case CSTMT_SWITCH:
+      case CSTMT_FOR:
+        return false;
+      case CSTMT_BLOCK:
+        for (uint32_t i = 0; i < stmt->stmt_count; ++i) {
+          if (!short_arm(stmt->stmts[i], depth, budget)) return false;
+        }
+        return true;
+      case CSTMT_IF:
+      case CSTMT_WHILE:
+      case CSTMT_DO_WHILE:
+        return depth && short_arm(stmt->body, depth - 1u, budget) &&
+               (!stmt->else_body || short_arm(stmt->else_body, depth - 1u, budget));
+      default:
+        return true;
+    }
+  }
+
+  bool close_forward_join(hex::Vec<CStmt*>& out, hex::StringView label, uint32_t& refs,
+                          uint32_t loop_depth) {
+    // Allow at most three nested control statements here, and at most
+    // four including surrounding loops. Prefer a jump to a deep staircase.
+    if (loop_depth >= 3u) return true;
+    const uint32_t span_depth = loop_depth == 2u ? 1u : 2u;
+    uint32_t budget = 24u;
+    for (size_t i = out.size(); i && refs; ) {
+      CStmt* branch = out[--i];
+      if (!short_arm(branch, span_depth, budget)) break;
+      if (branch->kind != CSTMT_IF || branch->else_body || !branch->cond ||
+          branch->body->kind != CSTMT_BLOCK || !branch->body->stmt_count) continue;
+      CStmt* body = branch->body;
+      const CStmt* tail = body->stmts[body->stmt_count - 1u];
+      if (tail->kind != CSTMT_GOTO || tail->text != label || i + 1u == out.size()) continue;
+
+      // if (c) { A; goto join; } B; join:  ->  if (c) { A; } else { B; }
+      // With no A, invert the guard instead. The original condition still
+      // runs once, before either arm, and neither arm is cloned.
+      const auto count = static_cast<uint32_t>(out.size() - i - 1u);
+      CStmt* first = out[i + 1u];
+      CStmt* span = builder_.make_block(out.data() + i + 1u, count, first->source_addr, first->source_block);
+      if (!span) return false;
+      if (body->stmt_count == 1u) {
+        branch->cond = negate_branch(branch->cond, branch->source_addr, branch->source_block);
+        if (!branch->cond) return false;
+        branch->body = span;
+      } else {
+        --body->stmt_count;
+        branch->else_body = span;
+      }
+      while (out.size() > i + 1u) out.pop_back();
+      --refs;
+      --stats_.num_goto;
+      // Check the new nesting before another branch can wrap this one.
+      if (!short_arm(branch, span_depth, budget)) break;
+    }
+    return true;
+  }
+
   bool emit_layout_scope(uint32_t scope, uint32_t depth, const LayoutBlock* layout,
                          const LayoutScope* scopes, hex::Vec<CStmt*>& out) {
     if (depth > max_depth_) max_depth_ = depth;
     for (uint32_t block = scopes[scope].first; block != kNoVertex; block = layout[block].next) {
       const StructurerBlock& blk = cfg_.blocks[block];
-      if (layout[block].needs_label) {
-        CStmt* label = builder_.make_label(make_label_name(builder_, blk.id), blk.addr, blk.id);
-        if (!label || !out.push_back(label)) return false;
+      if (layout[block].jump_refs) {
+        const auto name = make_label_name(builder_, blk.id);
+        uint32_t refs = layout[block].jump_refs;
+        if (fold_forward_joins_ && !close_forward_join(out, name, refs, depth)) return false;
+        if (refs) {
+          CStmt* label = builder_.make_label(name, blk.addr, blk.id);
+          if (!label || !out.push_back(label)) return false;
+        }
       }
       const uint32_t owner = layout[block].owner;
       const bool loop_header = owner != kNoVertex && loop_forest_.loops[owner].header == block;
@@ -1806,9 +1878,17 @@ class CfgStructurer {
     }
 
     plan_layout_guards(layout);
+    fold_forward_joins_ = opts_.compact_display;
     for (uint32_t i = 0u; i < rpo_len_; ++i) {
       const uint32_t block = rpo_order_[i];
       const StructurerBlock& blk = cfg_.blocks[block];
+      // The reference counts cover only generated CFG transfers. A caller
+      // supplying its own control statements also owns their AST nodes.
+      for (uint32_t j = 0; fold_forward_joins_ && blk.stmts && j < blk.stmt_count; ++j) {
+        const CStmt* s = blk.stmts[j];
+        if (s && s->kind != CSTMT_ASSIGN && s->kind != CSTMT_EXPR &&
+            s->kind != CSTMT_RETURN && s->kind != CSTMT_COMMENT) fold_forward_joins_ = false;
+      }
       // A guarded block can still jump to a non-adjacent label.
       if (layout[block].arm == GuardArm::Absorbed || layout[block].guard_first != kNoVertex) continue;
       const uint32_t owner = layout[block].owner;
@@ -1825,7 +1905,7 @@ class CfgStructurer {
       for (uint32_t e = succ_off_[block]; e < succ_off_[block + 1u]; ++e) {
         const uint32_t target = succ_dst_[e];
         if (layout_transfer(layout, scopes, block, static_cast<int32_t>(target), in_switch) == Transfer::Goto) {
-          layout[target].needs_label = true;
+          ++layout[target].jump_refs;
         }
       }
     }
@@ -1843,6 +1923,7 @@ class CfgStructurer {
     return stats_;
   }
 
+  bool fold_forward_joins_ = false;
   CAstBuilder& builder_;
   hex::Arena* arena_ = nullptr;
   StructurerCfg cfg_;
