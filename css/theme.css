@@ -424,31 +424,6 @@
 .ui-asm-pane,
 .product-ui-ready .ui-asm-strip { display: none; }
 
-@media (min-width: 1200px) {
-  /* Every row of the shell has a fixed place, so the list can stand beside the
-     whole workbench without wrapping it. */
-  .product-ui-ready .app:has(> .ui-function-list) {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    grid-template-rows: repeat(9, auto) minmax(0, 1fr) auto auto;
-    container: hex-shell / inline-size;
-  }
-  .product-ui-ready .app:has(> .ui-function-list) > * { grid-column: 2; }
-  .product-ui-ready .app > .titlebar { grid-area: 1 / 1 / 2 / -1 !important; }
-  .product-ui-ready .app > .ui-product-chrome { grid-area: 2 / 1 / 3 / -1 !important; }
-  .product-ui-ready .app > .ui-delta-strip { grid-area: 3 / 1 / 4 / -1 !important; }
-  .product-ui-ready .app > .ui-quickstart-host { grid-row: 4; }
-  .product-ui-ready .app > .integrity-banner { grid-area: 5 / 1 / 6 / -1 !important; }
-  .product-ui-ready .app > .nav-history { grid-row: 6; }
-  .product-ui-ready .app > .toolbar { grid-row: 7; }
-  .product-ui-ready .app > .addrbar { grid-row: 8; }
-  .product-ui-ready .app > .colhead { grid-row: 9; }
-  .product-ui-ready .app > .viewwrap,
-  .product-ui-ready .app > .ui-route-host { grid-row: 10; }
-  .product-ui-ready .app > .selbar { grid-row: 11; }
-  .product-ui-ready .app > .statusbar { grid-row: 12; }
-  .product-ui-ready .app > .ui-function-list { grid-area: 6 / 1 / 13 / 2 !important; }
-}
 @container hex-shell (min-width: 700px) {
   /* One row, also beside the docked assistant: the tabs scroll instead of pushing the actions down. */
   .product-ui-ready .ui-function-list ~ .ui-route-host .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
@@ -589,3 +564,252 @@
 .ui-asm-row .asm-cmt { flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #8a9a96; font-style: italic; }
 .product-ui-ready .ui-asm-row .asm-target { min-width: 24px; min-height: 0; padding: 0; border: 0; background: transparent; color: #b5de8c; font: inherit; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; cursor: pointer; }
 .product-ui-ready .ui-asm-row .asm-target:hover { text-decoration-style: solid; }
+
+/* ── the instrument frame ──────────────────────────────────────────────── */
+/* Everything inside reads the ordinary tokens, so no component needs a second
+   set of rules to live on ink. */
+.titlebar,
+.empty,
+.auto-hud,
+.ui-file-map,
+.product-ui-ready .ui-product-chrome,
+.product-ui-ready .ui-investigate-hero {
+  color-scheme: dark;
+  --ui-bg: var(--hex-ink);
+  --ui-surface: var(--hex-ink);
+  --ui-surface-2: var(--hex-ink-2);
+  --ui-surface-3: var(--hex-ink-3);
+  --ui-text: var(--hex-ink-text);
+  --ui-text-muted: var(--hex-ink-muted);
+  --ui-border: var(--hex-ink-line);
+  --ui-accent: var(--hex-signal);
+  --ui-accent-strong: #9af5d6;
+  --ui-accent-soft: #123a2f;
+  --ui-danger: #ef9993;
+  --ui-confirmed: #75d1ad;
+  --ui-unverified: #aeb9b4;
+  --bg: var(--ui-bg);
+  --surface: var(--ui-surface);
+  --surface-2: var(--ui-surface-2);
+  --fill: rgb(255 255 255 / .08);
+  --fill-strong: rgb(255 255 255 / .14);
+  --label: var(--ui-text);
+  --label-2: var(--ui-text-muted);
+  --label-3: #6f837b;
+  --separator: var(--ui-border);
+  --separator-2: var(--ui-border);
+  --accent: var(--ui-accent);
+  --accent-soft: var(--ui-accent-soft);
+  color: var(--ui-text);
+}
+.titlebar { background: var(--hex-ink); border-bottom-color: var(--hex-ink-line); }
+.product-ui-ready .ui-product-chrome { background: var(--hex-ink); }
+.product-ui-ready .ui-bottom-nav { background: var(--hex-ink); }
+.product-ui-ready .titlebar :is(#btn-open, #btn-open-2) { flex: none; border-radius: var(--ui-radius-md); background: var(--hex-ink-3); color: var(--ui-text); }
+.product-ui-ready .titlebar :is(#btn-open, #btn-open-2) > .ui-icon { flex: none; }
+.product-ui-ready .titlebar :is(#btn-open, #btn-open-2):hover { background: var(--ui-accent-soft); color: var(--ui-accent-strong); }
+.product-ui-ready .ui-global-command { background: var(--hex-ink-2); }
+.product-ui-ready .ui-global-command::placeholder { color: var(--ui-text-muted); }
+.product-ui-ready .ui-command-go { background: var(--hex-ink-3); }
+.brand-lockup { color: var(--ui-text); letter-spacing: .2em; }
+.brand-lockup .brand-mark { width: 28px; height: 28px; color: var(--hex-signal); }
+.brand-mark-frame { fill: color-mix(in srgb, var(--hex-signal) 14%, transparent); stroke: var(--hex-signal); stroke-width: 2; stroke-linejoin: round; }
+/* The file name keeps its room; the format gives way first. */
+.product-ui-ready .titlebar .tb-name { flex: 0 0 auto; max-width: 100%; }
+.product-ui-ready .titlebar .tb-sub { flex: 0 1 auto; min-width: 0; }
+.titlebar .tb-name { font-family: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace; }
+/* Where you are is a light under the name, not a filled button. */
+.product-ui-ready .ui-nav-item[aria-current="page"] {
+  background: linear-gradient(0deg, color-mix(in srgb, var(--hex-signal) 16%, transparent), transparent 70%);
+  color: var(--hex-signal);
+  box-shadow: inset 0 -2px 0 var(--hex-signal);
+}
+
+/* ── shape and type ────────────────────────────────────────────────────── */
+.product-ui-ready .ui-screen[data-screen="function"] .ui-screen-title,
+.product-ui-ready .ui-screen-subtitle.mono { font-family: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: -.03em; }
+.product-ui-ready .ui-workspace-head .ui-tab { border-radius: 0; }
+.product-ui-ready .ui-workspace-head .ui-tab.active { background: transparent; color: var(--ui-accent-strong); box-shadow: inset 0 -2px 0 var(--ui-accent); }
+.product-ui-ready .ui-state-icon { width: 60px; height: 66px; border-radius: 0; clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
+.product-ui-ready .ui-suggestion { border-radius: var(--ui-radius-md); }
+.product-ui-ready .addrbar .addr-pseudo,
+.product-ui-ready .addrbar .addr-xrefs,
+.product-ui-ready .addrbar .addr-patch,
+.product-ui-ready .addrbar .addr-patches,
+.addrbar .addr-search,
+.product-ui-ready .tb-btn.pill,
+.ai-panel .ai-suggestion,
+.ai-panel .ai-scope,
+.empty-formats li { border-radius: var(--ui-radius-sm); }
+.product-ui-ready .ui-segment-option { border-radius: var(--ui-radius-sm); }
+.product-ui-ready .ui-investigate-hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-color: var(--hex-ink-line);
+  background: radial-gradient(90% 130% at 100% 0, #12382e, transparent 62%), var(--hex-ink);
+}
+.product-ui-ready .ui-investigate-hero .ui-command-input { background: var(--hex-ink-2); }
+.product-ui-ready .ui-investigate-hero .ui-primary-action { color: var(--hex-ink); }
+
+/* ── welcome ───────────────────────────────────────────────────────────── */
+.empty { background: radial-gradient(70% 60% at 50% 38%, #12352c, var(--hex-ink) 70%); }
+.empty::before { background: radial-gradient(62% 58% at 50% 42%, transparent 34%, color-mix(in srgb, var(--hex-signal) 34%, transparent)); }
+.empty-mark { width: 104px; height: 104px; filter: drop-shadow(0 0 26px color-mix(in srgb, var(--hex-signal) 46%, transparent)); }
+.empty-mark-frame { fill: color-mix(in srgb, var(--hex-signal) 9%, var(--hex-ink)); stroke-width: 2; }
+.empty-mark-letter { stroke: var(--hex-ink-text); stroke-linecap: square; }
+.empty .btn-primary { background: var(--hex-signal); color: var(--hex-ink); box-shadow: 0 0 32px -8px var(--hex-signal); }
+.empty .btn-primary, .empty .btn-secondary { border-radius: var(--ui-radius-md); }
+.empty .empty-text, .empty .empty-drop, .empty #btn-learn-2 { background: rgb(13 28 24 / .8); box-shadow: 0 0 10px 8px rgb(13 28 24 / .8); }
+
+/* ── one row above the code, nothing floating over it ──────────────────── */
+.ui-file-map { display: none; }
+@media (min-width: 900px) {
+  /* REG-WORKBENCH-FRAME: the assistant button covered the last instructions
+     and the finished-analysis card covered the function list. Both have a
+     place of their own in the frame. */
+  .ai-launcher:not(.is-docked) {
+    top: calc(1px + var(--ui-safe-top));
+    bottom: auto;
+    border-color: transparent;
+    background: var(--hex-ink);
+    color: var(--hex-signal);
+    box-shadow: none;
+  }
+  .ai-launcher:not(.is-docked):hover { background: var(--hex-ink-3); }
+  .ai-launcher:not(.is-docked).open { background: #123a2f; border-color: var(--hex-signal); }
+  .product-ui-ready .titlebar { padding-right: calc(60px + var(--ui-safe-right)); }
+  .product-ui-ready .ui-asm-body > .ui-virtual-list { padding-bottom: 8px; }
+  .product-ui-ready .selbar { padding-right: calc(12px + var(--ui-safe-right)); }
+
+  .auto-hud,
+  .product-ui-ready:has(.ui-code-route) .auto-hud {
+    --auto-hud-bottom: 0px;
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+    height: var(--hex-strip);
+    padding: 0 12px;
+    gap: 10px;
+    border-width: 1px 0 0;
+    border-radius: 0;
+    box-shadow: none;
+    font-size: 12px;
+  }
+  html.ai-docked .auto-hud { right: var(--ai-panel-width); }
+  .auto-hud-main { flex-direction: row; align-items: center; gap: 14px; }
+  .auto-hud .st-auto-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .auto-hud-steps { flex: none; flex-wrap: nowrap; }
+  .auto-hud-kicker { flex: none; }
+  .auto-hud-bar { flex: 1 1 60px; min-width: 40px; }
+  .auto-hud-icon { width: 14px; height: 14px; }
+  .auto-hud[data-state="done"] .auto-hud-icon::after { left: 4.5px; top: 1.5px; width: 3px; height: 7px; }
+  .auto-hud[data-state="cancelled"] .auto-hud-icon::after { inset: 3px; }
+  .auto-hud .st-auto-cancel { min-height: calc(var(--hex-strip) - 6px); padding-block: 0; border-radius: var(--ui-radius-sm); }
+  :root { --hex-strip: 30px; }
+  .product-ui-ready:has(.auto-hud:not([hidden])) .app { padding-bottom: calc(var(--hex-strip) + var(--ui-safe-bottom)); }
+}
+@media (min-width: 900px) and (pointer: coarse) { :root { --hex-strip: 50px; } }
+
+@media (min-width: 1200px) {
+  /* Every row of the shell has a fixed place, so the list can stand beside the
+     whole workbench without wrapping it. */
+  .product-ui-ready .app {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: repeat(10, auto) minmax(0, 1fr) auto auto;
+    container: hex-shell / inline-size;
+  }
+  .product-ui-ready .app > * { grid-column: 2; }
+  .product-ui-ready .app > .titlebar { grid-area: 1 / 1 / 2 / -1 !important; }
+  .product-ui-ready .app > .ui-product-chrome { grid-area: 2 / 1 / 3 / -1 !important; }
+  .product-ui-ready .app > .ui-file-map { grid-area: 3 / 1 / 4 / -1 !important; }
+  .product-ui-ready .app > .ui-delta-strip { grid-area: 4 / 1 / 5 / -1 !important; }
+  .product-ui-ready .app > .ui-quickstart-host { grid-row: 5; }
+  .product-ui-ready .app > .integrity-banner { grid-area: 6 / 1 / 7 / -1 !important; }
+  .product-ui-ready .app > .nav-history { grid-row: 7; }
+  .product-ui-ready .app > .toolbar { grid-row: 8; }
+  .product-ui-ready .app > .addrbar { grid-row: 9; }
+  .product-ui-ready .app > .colhead { grid-row: 10; }
+  .product-ui-ready .app > .viewwrap,
+  .product-ui-ready .app > .ui-route-host { grid-row: 11; }
+  .product-ui-ready .app > .selbar { grid-row: 12; }
+  .product-ui-ready .app > .statusbar { grid-row: 13; }
+  .product-ui-ready .app > .ui-function-list { grid-area: 7 / 1 / 14 / 2 !important; }
+}
+@container hex-shell (min-width: 1180px) {
+  /* The file and the navigation share the first row, so hiding the file saves nothing. */
+  .product-ui-ready .app:has(.ui-screen[data-screen="function"]) > .titlebar { display: flex; }
+  .product-ui-ready .app > .titlebar {
+    --hex-file-room: clamp(300px, 27cqi, 480px);
+    width: var(--hex-file-room);
+    min-height: 48px;
+    padding-right: 0;
+    border-bottom: 0;
+  }
+  .product-ui-ready .titlebar .brand-lockup { order: -1; margin-right: 6px; }
+  .product-ui-ready .app > .ui-product-chrome {
+    grid-area: 1 / 1 / 2 / -1 !important;
+    margin-left: clamp(300px, 27cqi, 480px);
+    min-height: 48px;
+    padding: 1px calc(64px + var(--ui-safe-right)) 1px 8px;
+    border-bottom: 0;
+  }
+  .product-ui-ready .app > .ui-product-chrome:has(.ai-launcher.is-docked) { padding-right: calc(8px + var(--ui-safe-right)); }
+  .product-ui-ready .ui-product-chrome .ui-bottom-nav { padding: 0; border-color: transparent; background: transparent; }
+  .product-ui-ready .ui-file-map:not([hidden]) {
+    display: block;
+    height: 10px;
+    border-bottom: 1px solid var(--hex-ink-line);
+    background: var(--hex-ink);
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .ui-file-map > canvas { display: block; width: 100%; height: 100%; }
+}
+@container hex-shell (min-width: 1180px) {
+  /* The function screen is a workbench: its panes meet the frame. */
+  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 0 10px 10px; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: 100%; }
+  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head { margin-bottom: 0; min-height: 44px; }
+  .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: 1.0625rem; }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: 0; }
+  .product-ui-ready .ui-workspace-content > .ui-asm-pane { height: calc(var(--ui-visual-height) - 114px); }
+  /* A short function fills its pane instead of leaving a hole beside the assembly. */
+  .product-ui-ready .ui-decompiler-provenance .ui-pseudocode { min-height: calc(var(--ui-visual-height) - 151px); }
+  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-workspace-content > .ui-asm-pane { height: calc(var(--ui-visual-height) - 114px - var(--hex-strip)); }
+  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-decompiler-provenance .ui-pseudocode { min-height: calc(var(--ui-visual-height) - 151px - var(--hex-strip)); }
+}
+
+/* With a mouse the controls beside the code are as dense as the code. The
+   navigation and the assistant button keep their 44px everywhere. */
+@media (min-width: 900px) and (hover: hover) and (pointer: fine) {
+  .product-ui-ready .titlebar .tb-btn,
+  .product-ui-ready .ui-global-command,
+  .product-ui-ready .ui-command-go,
+  .product-ui-ready .ui-chrome-back,
+  .product-ui-ready .ui-chrome-forward,
+  .product-ui-ready .ui-chrome-undo,
+  .product-ui-ready .ui-chrome-redo,
+  .product-ui-ready .ui-more-button { min-height: 34px; min-width: 34px; font-size: var(--ui-font-sm); }
+  .product-ui-ready .titlebar :is(#btn-open, #btn-open-2) { padding: 0 12px 0 10px; }
+  .product-ui-ready .ui-command-go { padding-inline: 12px; }
+  .product-ui-ready .ui-workspace-head .ui-tab { min-height: 44px; padding: 0 11px; font-size: var(--ui-font-sm); }
+  .product-ui-ready .ui-workspace-head .ui-screen-actions { gap: 4px; align-items: center; }
+  .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-sample-guide,
+  .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-width: 32px; min-height: 32px; padding: 0 9px; font-size: var(--ui-font-sm); }
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child { gap: 2px; padding: 3px 4px; }
+  .product-ui-ready .ui-code-toolbar .ui-secondary-action,
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar,
+  .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { min-height: 28px; padding: 0 10px; border-color: transparent; font-size: 13px; }
+  .product-ui-ready .ui-asm-head { min-height: 35px; padding: 0 2px 0 12px; }
+  .product-ui-ready .ui-asm-head > .ui-icon-action { min-width: 30px; min-height: 30px; }
+  .product-ui-ready .ui-function-list .ui-function-filter { min-height: 32px; }
+  .product-ui-ready .ui-function-list-head .ui-function-list-toggle { min-width: 32px; min-height: 32px; }
+}
+/* Where the file row is hidden (components.css, mobile.css) the assistant
+   button meets the navigation row instead. */
+@media (min-width: 900px) and (max-width: 1199px), (min-width: 900px) and (max-height: 820px), (min-width: 900px) and (pointer: coarse) {
+  .product-ui-ready .app:has(.ui-screen[data-screen="function"]) > .ui-product-chrome:not(:has(.ai-launcher.is-docked)) { padding-right: calc(60px + var(--ui-safe-right)); }
+}

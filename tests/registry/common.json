@@ -1196,6 +1196,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/file-map.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/finding-to-code.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

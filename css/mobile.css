@@ -421,3 +421,13 @@
 @media (pointer: coarse) {
   .product-ui-ready:has(.ui-screen[data-screen="function"]) .titlebar { display: none; }
 }
+
+/* Landscape phone: the ink rail meets the ink rows above it, with or without
+   the file row, instead of leaving a light notch in the corner. */
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
+  .product-ui-ready .ui-bottom-nav { top: calc(var(--ui-safe-top) + 92px); }
+  .product-ui-ready:has(.ui-screen[data-screen="function"]) .ui-bottom-nav { top: calc(var(--ui-safe-top) + 44px); }
+}
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 320px) {
+  .product-ui-ready .ui-bottom-nav { top: calc(var(--ui-safe-top) + 44px); }
+}

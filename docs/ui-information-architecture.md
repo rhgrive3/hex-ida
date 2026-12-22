@@ -116,8 +116,8 @@ focus the field for expert use.
 
 ## AI Assistant
 
-The assistant is ambient, never a destination: a 48px launcher at the bottom
-right, a docked column beside the code from 900px up, a bottom sheet on a
+The assistant is ambient, never a destination: a 44px launcher (in the
+navigation on touch screens, at the end of the frame from 900px up), a docked column beside the code from 900px up, a bottom sheet on a
 tablet, full screen on a phone. The docked layout shrinks the workspace rather
 than covering it; the overlay layouts step aside as soon as an action
 navigates.
@@ -319,6 +319,20 @@ decide, not the viewport width, so a docked assistant takes its column first:
 - Either column can be put away; the choice is remembered.
 - A column that is not displayed is not built. Rows are dense with a mouse and
   44px with a finger.
+
+The frame around the workbench is the same dark ink (`--hex-ink*`) in both
+themes; whatever is inside reads the ordinary tokens.
+
+- Shell ≥ 1180px: the file and the navigation share one row. Nothing else but
+  the function's own head and the pane toolbar stands above the code.
+- Nothing floats over content from 900px up: the assistant button sits in the
+  frame, and background analysis reports in a strip along the bottom that takes
+  its height from the page.
+- The code map (`js/ui/file-map.js`) draws every function on one band under the
+  frame and opens the one pressed. It repeats the function list for the pointer,
+  so it is hidden from assistive technology.
+- With a mouse, controls beside the code may be 28–34px. Primary navigation and
+  the assistant button stay 44px everywhere.
 
 ## Code viewer & Mobile Safari rules
 

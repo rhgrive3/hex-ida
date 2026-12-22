@@ -63,6 +63,7 @@ import {
 } from './decompiler-provenance.js';
 import { createAssemblyPane } from './assembly-pane.js';
 import { createFunctionSidebar } from './function-sidebar.js';
+import { createFileMap } from './file-map.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -7115,6 +7116,17 @@ export function installProductUI(app, { beforeStart } = {}) {
   const addrbar = appRoot.querySelector('.addrbar');
   if (addrbar) appRoot.insertBefore(routeHost, addrbar); else appRoot.append(routeHost);
   let listedFunction = null;
+  const shownFunction = () => {
+    const shown = routeFunctionAddress(router.current);
+    return shown != null ? safeBigInt(shown) : listedFunction;
+  };
+  // Reading goes on in the same view: the listing stays the listing, a tab stays that tab.
+  const openListedFunction = (address) => {
+    const current = router.current;
+    router.navigate(current?.route?.id === 'function'
+      ? functionTabPath(address, current.params?.tab || 'overview')
+      : '/code/' + address.toString());
+  };
   const functionSidebar = createFunctionSidebar({
     app, text,
     query: async (q, { signal, limit, showLibraries }) => {
@@ -7123,31 +7135,35 @@ export function installProductUI(app, { beforeStart } = {}) {
       return matchingFunctionItems(app, q, { signal, limit, excludeSet: !showLibraries && library?.folded?.size ? library.folded : null });
     },
     labelOf: (item) => prettyName(item.name) || item.name,
-    currentFunction: () => {
-      const shown = routeFunctionAddress(router.current);
-      return shown != null ? safeBigInt(shown) : listedFunction;
-    },
-    // Reading goes on in the same view: the listing stays the listing, a tab stays that tab.
-    open: (address) => {
-      const current = router.current;
-      router.navigate(current?.route?.id === 'function'
-        ? functionTabPath(address, current.params?.tab || 'overview')
-        : '/code/' + address.toString());
-    },
+    currentFunction: shownFunction,
+    open: openListedFunction,
     isBusy: () => app.store?.get?.('symbolsReady') === false || app.store?.get?.('fileLoading') === true || Boolean(app.functionsBusy),
     mount: (root) => routeHost.before(root),
   });
+  const fileMap = createFileMap({
+    starts: () => app.symbols?.funcs || null,
+    region: () => app.codeRegion?.() || null,
+    nameAt: (address) => { try { return app.symbols?.nameAt?.(address) || null; } catch { return null; } },
+    currentFunction: shownFunction,
+    bookmarks: () => bookmarkListOf(app).map((mark) => safeBigInt(mark?.addr)).filter((address) => address != null),
+    open: openListedFunction,
+  });
+  chrome.after(fileMap.root);
   const syncFunctionSidebar = () => {
     const id = router?.current?.route?.id;
-    functionSidebar.setVisible(!!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function'));
+    const visible = !!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function');
+    functionSidebar.setVisible(visible);
+    fileMap.setVisible(visible);
+    fileMap.markCurrent();
   };
-  const onFunctionsChanged = () => functionSidebar.invalidate();
+  const onFunctionsChanged = () => { functionSidebar.invalidate(); fileMap.invalidate(); };
   document.addEventListener('hex:symbol-renamed', onFunctionsChanged);
   document.addEventListener('hex:notes-attached', onFunctionsChanged);
+  const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
     if (!patch) return;
     if ('fileInfo' in patch) syncFunctionSidebar();
-    if ('symbolsGen' in patch || 'symbolsReady' in patch) functionSidebar.invalidate();
+    if ('symbolsGen' in patch || 'symbolsReady' in patch) onFunctionsChanged();
   });
   /*
    * The destinations live in the chrome row, not in a rail down the left edge.
@@ -7748,7 +7764,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const cleanupViewport = installViewportBridge();
   const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'), {
     // The bar and the function list always name the same function.
-    onFunction: (start) => { listedFunction = safeBigInt(start); functionSidebar.markCurrent(); },
+    onFunction: (start) => { listedFunction = safeBigInt(start); functionSidebar.markCurrent(); fileMap.markCurrent(); },
   });
   const prevJumpTarget = app.viewer ? app.viewer.onJumpTarget : null;
   if (app.viewer) {
@@ -8074,6 +8090,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   const onFileOpened = (event) => {
     closeAllSheets();
     functionSidebar.reset();
+    fileMap.invalidate();
     app._pseudocodeCache?.clear?.();
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
@@ -8091,7 +8108,6 @@ export function installProductUI(app, { beforeStart } = {}) {
 
   const onLanguageChanged = () => {
     nav.setAttribute('aria-label', text('主要ナビゲーション', 'Primary navigation'));
-    backBtn.textContent = text('← 戻る', '← Back');
     backBtn.setAttribute('aria-label', text('前の画面へ戻る', 'Go back'));
     forwardBtn.setAttribute('aria-label', text('次の画面へ進む', 'Go forward'));
     syncNavButtons();
@@ -8103,8 +8119,9 @@ export function installProductUI(app, { beforeStart } = {}) {
     syncSaveErrorBadge();
     more.setAttribute('aria-label', text('その他', 'More'));
     for (const item of PRIMARY_NAV) {
-      const btn = nav.querySelector(`[data-route-id="${item.routeId}"]`);
-      if (btn) btn.textContent = item.icon + '\n' + (!ja() && item.labelEn ? item.labelEn : item.label);
+      // REG-NAV-ICON-LANGUAGE: setting the text of the button removed its icon.
+      const label = nav.querySelector(`[data-route-id="${item.routeId}"] > .ui-nav-label`);
+      if (label) label.textContent = !ja() && item.labelEn ? item.labelEn : item.label;
     }
     commandCenter.refreshLanguage();
     addressBar.refreshLanguage();
@@ -8174,6 +8191,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);
     if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();
     functionSidebar.destroy();
+    if (typeof unsubMapBookmarks === 'function') unsubMapBookmarks();
+    fileMap.destroy();
     clearLandingHost();
     landingHost.remove(); deltaStrip.remove(); chrome.remove(); nav.remove(); routeHost.remove();
     uiRoot()?.classList.remove('product-ui-ready');

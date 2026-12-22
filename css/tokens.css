@@ -17,6 +17,15 @@
   --ui-contradicted: #9e3e3a;
   --ui-code-bg: #0c1412;
   --ui-code-text: #e7eeeb;
+  /* The instrument frame (file row, navigation, status strip, welcome): the
+     same dark ink in both themes, so the code always sits in one frame. */
+  --hex-ink: #0b1412;
+  --hex-ink-2: #14211e;
+  --hex-ink-3: #1e2f2a;
+  --hex-ink-line: #2a3e38;
+  --hex-ink-text: #eaf4f0;
+  --hex-ink-muted: #9db1a9;
+  --hex-signal: #4fe3b2;
 
   --ui-space-1: 4px;
   --ui-space-2: 8px;
@@ -33,9 +42,9 @@
   --ui-font-lg: 1.25rem;
   --ui-font-xl: clamp(1.5rem, 2vw, 2rem);
   --ui-line: 1.55;
-  --ui-radius-sm: 8px;
-  --ui-radius-md: 12px;
-  --ui-radius-lg: 18px;
+  --ui-radius-sm: 4px;
+  --ui-radius-md: 6px;
+  --ui-radius-lg: 10px;
   --ui-shadow: 0 12px 36px rgb(10 26 20 / 0.10);
   --ui-touch: 44px;
   --ui-content: 1120px;

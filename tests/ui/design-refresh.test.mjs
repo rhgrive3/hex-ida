@@ -32,14 +32,16 @@ test('REG-UI-DESIGN-STACK: the visual layer loads after components and before th
   assert.ok(at('theme.css') < at('mobile.css'));
 });
 
-test('REG-UI-DESIGN-CHROME: the browser bar has the colour of the page', () => {
+test('REG-UI-DESIGN-CHROME: the browser bar has the colour of the frame below it', () => {
   const html = read('index.html');
-  const { light, darks } = palettes();
+  // The file row right under it is the same ink in both themes.
+  const ink = read('css/tokens.css').match(/--hex-ink:\s*(#[0-9a-f]{6})/i)?.[1].toLowerCase();
+  assert.match(read('css/theme.css'), /\.titlebar \{ background: var\(--hex-ink\);/);
   const meta = [...html.matchAll(/<meta name="theme-color"[^>]*>/g)].map((m) => m[0]);
   const color = (scheme) => meta.find((m) => m.includes(scheme))?.match(/content="(#[0-9a-f]{6})"/i)?.[1].toLowerCase();
-  assert.equal(color('light'), light['--ui-bg']);
-  assert.ok(darks.length >= 1);
-  for (const dark of darks) assert.equal(color('dark'), dark['--ui-bg']);
+  assert.ok(ink);
+  assert.equal(color('light'), ink);
+  assert.equal(color('dark'), ink);
 });
 
 test('REG-UI-DESIGN-CONTRAST: body and secondary text stay readable on every surface (WCAG AA)', () => {
@@ -51,6 +53,17 @@ test('REG-UI-DESIGN-CONTRAST: body and secondary text stay readable on every sur
         const ratio = contrast(p[ink], p[surface]);
         assert.ok(ratio >= 4.5, `${name} ${ink} on ${surface}: ${ratio.toFixed(2)}`);
       }
+    }
+  }
+});
+
+test('REG-UI-DESIGN-CONTRAST: text on the ink frame stays readable (WCAG AA)', () => {
+  const css = read('css/tokens.css');
+  const token = (name) => css.match(new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, 'i'))[1];
+  for (const ink of ['hex-ink-text', 'hex-ink-muted', 'hex-signal']) {
+    for (const surface of ['hex-ink', 'hex-ink-2', 'hex-ink-3']) {
+      const ratio = contrast(token(ink), token(surface));
+      assert.ok(ratio >= 4.5, `${ink} on ${surface}: ${ratio.toFixed(2)}`);
     }
   }
 });

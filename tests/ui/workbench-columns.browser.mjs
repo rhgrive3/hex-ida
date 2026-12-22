@@ -6,6 +6,7 @@
  *   instructions stand side by side and select each other's lines.
  * - A phone, a tablet and a window narrowed by the assistant keep the old
  *   single column, and do not even build the side columns they cannot show.
+ * - One row of frame above the workbench, and nothing floating over it.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -292,8 +293,95 @@ async function narrower() {
   }
 }
 
+/*
+ * REG-WORKBENCH-FRAME: at 1440x900 four rows stood above the code (it began at
+ * y=233), the finished-analysis card covered the function list and the
+ * assistant button covered the last instructions.
+ */
+const overlaps = (page) => page.evaluate(() => {
+  const seen = (n) => n && n.getClientRects().length > 0 && getComputedStyle(n).visibility !== 'hidden';
+  const hud = document.getElementById('st-auto');
+  hud.hidden = false;
+  const box = (n) => n.getBoundingClientRect();
+  const hit = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+  const launcher = document.getElementById('ai-launcher');
+  const content = [...document.querySelectorAll('.ui-function-list, .viewwrap, .statusbar, .ui-route-host, .ui-asm-pane:not(.ui-route-host *), .ui-product-chrome button:not(#ai-launcher), .ui-product-chrome input, .titlebar button, .titlebar .tb-title')].filter(seen);
+  const out = [];
+  for (const [name, node] of [['card', hud], ['assistant', launcher]]) {
+    for (const other of content) if (!other.contains(node) && hit(box(node), box(other))) out.push(`${name} over ${other.className || other.id}`);
+  }
+  return out;
+});
+async function frame() {
+  for (const [name, width, height, options, wants] of [
+    ['desktop', 1440, 900, {}, { top: 145, rows: 1, map: true }],
+    ['short desktop', 1366, 768, {}, { top: 145, rows: 1, map: true }],
+    ['small desktop', 1100, 900, {}, { rows: 2 }],
+    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { rows: 1, map: true }],
+  ]) {
+    const { page, errors, close } = await open(width, height, options);
+    const map = page.locator('.ui-file-map');
+    await check(`${name}: REG-WORKBENCH-FRAME: nothing floats over the code or the controls`, async () => {
+      await page.locator('#ai-launcher').waitFor();
+      await go(page, `/code/${await address(page, '_main')}`);
+      await page.waitForTimeout(200);
+      assert.deepEqual(await overlaps(page), [], 'code');
+      await go(page, '/results');
+      await page.waitForTimeout(200);
+      assert.deepEqual(await overlaps(page), [], 'results');
+      const [file, chrome] = await Promise.all([page.locator('.titlebar').boundingBox(), page.locator('.ui-product-chrome').boundingBox()]);
+      assert.equal(chrome.y < file.y + file.height - 1 ? 1 : 2, wants.rows, 'rows of the frame');
+      await pseudocode(page, '_apply_damage');
+      assert.deepEqual(await overlaps(page), [], 'function');
+    });
+    if (wants.top) await check(`${name}: REG-WORKBENCH-FRAME: the code begins right under the frame`, async () => {
+      const box = await page.locator('.ui-pseudocode').boundingBox();
+      assert.ok(box.y <= wants.top, `code starts at ${box.y}`);
+      // What a finger needs too keeps its size; what sits beside the code does not.
+      for (const node of await page.locator('.ui-bottom-nav .ui-nav-item, #ai-launcher').all()) assert.ok((await node.boundingBox()).height >= 44);
+      for (const node of await page.locator('.ui-code-toolbar .ui-secondary-action:visible').all()) assert.ok((await node.boundingBox()).height <= 32);
+    });
+    if (wants.map) await check(`${name}: REG-WORKBENCH-FRAME: the map lights the open function and opens the one pressed`, async () => {
+      const lit = () => page.evaluate(() => {
+        const canvas = document.querySelector('.ui-file-map canvas');
+        const { data } = canvas.getContext('2d').getImageData(0, canvas.height - 1, canvas.width, 1);
+        for (let x = 0; x < canvas.width; x++) if (data[x * 4] === 0x5c && data[x * 4 + 1] === 0xf2) return x / canvas.width;
+        return -1;
+      });
+      await page.waitForTimeout(400);
+      const before = await lit();
+      assert.ok(before > 0, String(before));
+      const box = await map.boundingBox();
+      await page.mouse.click(box.x + box.width - 4, box.y + 4);
+      await page.locator('.ui-screen-title').filter({ hasText: '_main' }).waitFor();
+      await page.waitForTimeout(400);
+      assert.ok((await lit()) > before);
+      assert.equal(await page.evaluate(() => window.__hexUi.router.current.params.tab), 'pseudocode');
+    });
+    if (!options.hasTouch && width >= 1200) await check(`${name}: REG-WORKBENCH-FRAME: also beside the docked assistant`, async () => {
+      await page.locator('#ai-launcher').click();
+      await page.locator('.ai-panel .ai-panel-head').waitFor();
+      await page.waitForTimeout(400);
+      assert.deepEqual(await overlaps(page), []);
+      assert.equal(await map.isVisible(), false);
+    });
+    if (name === 'small desktop') await check(`${name}: REG-NAV-ICON-LANGUAGE: the navigation keeps its icons in the other language`, async () => {
+      await go(page, '/settings');
+      await page.getByText('English', { exact: true }).click();
+      await page.locator('.ui-nav-label', { hasText: 'Results' }).waitFor();
+      assert.equal(await page.locator('.ui-bottom-nav .ui-nav-item > svg.ui-nav-icon').count(), 4);
+      assert.equal(await page.locator('.ui-chrome-back svg').count(), 1);
+    });
+    await check(`${name}: REG-WORKBENCH-FRAME: no page errors, no sideways scroll`, async () => {
+      assert.deepEqual(errors, []);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    });
+    await close();
+  }
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await findings(); await Promise.all([columns(), narrower()]); }
+try { await findings(); await Promise.all([columns(), narrower(), frame()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;
