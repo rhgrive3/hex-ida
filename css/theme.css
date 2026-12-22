@@ -1,0 +1,666 @@
+/*
+ * Visual layer: depth, accents and the few signature surfaces (welcome, goal
+ * search, segmented settings). Structure stays in components.css; the narrow
+ * layouts in mobile.css load after this file and win.
+ */
+
+/* ── lists: rows are flush, only the frame is rounded ──────────────────── */
+.product-ui-ready .ui-list > .ui-list-row,
+.product-ui-ready .ui-list > [role="radiogroup"] > .ui-list-row,
+.product-ui-ready .ui-evidence-stack > .ui-list-row,
+.product-ui-ready .ui-card-body > .ui-list-row { border-radius: 0; }
+.product-ui-ready .ui-card-body > .ui-list-row { padding-inline: 0; background: transparent; }
+.product-ui-ready .ui-card-body > .ui-list-row + .ui-list-row { border-top: 1px solid var(--ui-border); }
+.product-ui-ready .ui-list > .ui-list-row:focus-visible,
+.product-ui-ready .ui-evidence-stack > .ui-list-row:focus-visible,
+.product-ui-ready .ui-virtual-row:focus-visible { outline-offset: -3px; }
+.product-ui-ready .ui-list-row-main { flex: 1 1 auto; }
+.product-ui-ready .ui-list-row-title { font-weight: 600; }
+.product-ui-ready .ui-list-row-icon { flex: none; color: var(--ui-accent); }
+.product-ui-ready .ui-chevron { color: var(--ui-text-muted); transition: transform 140ms ease, color 140ms ease; }
+.product-ui-ready .ui-list-row:hover .ui-chevron { color: var(--ui-accent); transform: translateX(2px); }
+
+/* ── rhythm: neighbours never touch ────────────────────────────────────── */
+.product-ui-ready .ui-screen-body > * + .ui-card,
+.product-ui-ready .ui-screen-body > .ui-card + *,
+.product-ui-ready .ui-screen-body > * + .ui-list,
+.product-ui-ready .ui-screen-body > .ui-state + * { margin-top: var(--ui-space-5); }
+.product-ui-ready .ui-screen-body > .ui-section-heading { margin-top: var(--ui-space-8); }
+.product-ui-ready .ui-screen-body > .ui-section-heading:first-child { margin-top: 0; }
+.product-ui-ready .ui-screen-body > .ui-section-heading + .ui-list { margin-top: 0; }
+.product-ui-ready .ui-section-heading h2 {
+  color: var(--ui-text-muted);
+  font-size: var(--ui-font-sm);
+  font-weight: 700;
+  letter-spacing: .02em;
+}
+.product-ui-ready .ui-card-body > .ui-list + .ui-secondary-action { margin-top: var(--ui-space-3); }
+
+/* A short name is never squeezed into two lines by the tabs beside it. */
+@media (max-height: 520px) {
+  .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { flex-shrink: 0; }
+  .product-ui-ready .ui-workspace-head:has(.ui-sample-guide) .ui-screen-title { white-space: nowrap; }
+}
+
+/* ── surfaces ──────────────────────────────────────────────────────────── */
+.product-ui-ready .ui-screen-title { font-weight: 700; letter-spacing: -.02em; }
+.product-ui-ready .ui-card {
+  box-shadow: none;
+}
+.product-ui-ready .ui-card-title { font-size: 1.0625rem; font-weight: 700; letter-spacing: -.01em; }
+.product-ui-ready button:disabled { cursor: default; }
+.product-ui-ready .ui-primary-action:disabled,
+.product-ui-ready .ui-secondary-action:disabled { opacity: .5; }
+.product-ui-ready .ui-global-command,
+.product-ui-ready .ui-command-input,
+.product-ui-ready .ui-search-field { transition: border-color 140ms ease, box-shadow 140ms ease; }
+.product-ui-ready .ui-global-command:focus-visible,
+.product-ui-ready .ui-command-input:focus-visible,
+.product-ui-ready .ui-search-field:focus-visible {
+  border-color: var(--ui-accent);
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 0;
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--ui-accent) 16%, transparent);
+}
+.product-ui-ready ::placeholder { color: var(--ui-text-muted); opacity: 1; }
+
+/* Every screen shares one disclosure mark. */
+.product-ui-ready .auto-secondary > summary,
+.product-ui-ready .ui-diagnostics-disclosure > summary,
+.product-ui-ready .ui-status-details > summary,
+.product-ui-ready .ui-graph-text > summary,
+.product-ui-ready .ui-faq-item > summary { list-style: none; }
+.product-ui-ready .auto-secondary > summary::-webkit-details-marker,
+.product-ui-ready .ui-diagnostics-disclosure > summary::-webkit-details-marker,
+.product-ui-ready .ui-status-details > summary::-webkit-details-marker,
+.product-ui-ready .ui-graph-text > summary::-webkit-details-marker,
+.product-ui-ready .ui-faq-item > summary::-webkit-details-marker { display: none; }
+.product-ui-ready .auto-secondary > summary::after,
+.product-ui-ready .ui-diagnostics-disclosure > summary::after,
+.product-ui-ready .ui-status-details > summary::after,
+.product-ui-ready .ui-graph-text > summary::after,
+.product-ui-ready .ui-faq-item > summary::after {
+  content: "";
+  flex: none;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline: auto 6px;
+  border: solid var(--ui-text-muted);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 160ms ease;
+}
+.product-ui-ready .ui-status-details > summary::after { margin-inline-start: 8px; }
+.product-ui-ready details[open] > summary::after { transform: translateY(2px) rotate(-135deg); }
+.product-ui-ready .auto-secondary {
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  overflow: hidden;
+}
+.product-ui-ready .auto-secondary > summary { display: flex; align-items: center; min-height: var(--ui-touch); padding: 10px 14px; font-weight: 600; }
+.product-ui-ready .auto-secondary > .ui-list { border: 0; border-top: 1px solid var(--ui-border); border-radius: 0; }
+
+/* In a sheet the row already runs edge to edge. */
+.product-ui-ready .sheet .auto-secondary { border-width: 1px 0 0; border-radius: 0; }
+
+/* Empty: an icon, one line, and what to press. */
+.product-ui-ready .ui-empty-state { border-style: solid; }
+.product-ui-ready .ui-state-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background: var(--ui-accent-soft);
+  color: var(--ui-accent-strong);
+}
+.product-ui-ready .ui-state-text { margin: 0; }
+
+/* Two cards share the width; they do not leave a third, empty column. */
+@media (min-width: 900px) {
+  .product-ui-ready .ui-workspace-content .ui-card-grid { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+}
+.product-ui-ready .ui-workspace-content:has(> .ui-card-grid),
+.product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content:has(> .ui-card-grid, > .ui-state, > .ui-evidence-stack) { margin-top: var(--ui-space-2); }
+
+/* ── chrome ────────────────────────────────────────────────────────────── */
+.product-ui-ready .titlebar #btn-open-2,
+.product-ui-ready .titlebar #btn-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 999px;
+  padding-inline: 14px 16px;
+  background: var(--ui-accent-soft);
+  color: var(--ui-accent-strong);
+  font-weight: 600;
+}
+.product-ui-ready .ui-chrome-back,
+.product-ui-ready .ui-chrome-forward,
+.product-ui-ready .ui-chrome-undo,
+.product-ui-ready .ui-chrome-redo,
+.product-ui-ready .ui-more-button {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  cursor: pointer;
+}
+.product-ui-ready .ui-chrome-back:hover,
+.product-ui-ready .ui-chrome-forward:hover,
+.product-ui-ready .ui-chrome-undo:hover:not(:disabled),
+.product-ui-ready .ui-chrome-redo:hover:not(:disabled),
+.product-ui-ready .ui-more-button:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-screen-actions .ui-icon-action,
+.product-ui-ready .ui-delta-dismiss { display: inline-grid; place-items: center; }
+.product-ui-ready .ui-bottom-nav { background: color-mix(in srgb, var(--ui-surface) 96%, var(--ui-accent)); }
+.product-ui-ready .menu {
+  padding: 6px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  box-shadow: 0 18px 48px -12px rgb(0 0 0 / .32);
+}
+.product-ui-ready .menu button { gap: 10px; border-radius: var(--ui-radius-sm); }
+.product-ui-ready .menu .menu-icon { flex: none; color: var(--ui-accent); }
+.product-ui-ready .menu .menu-header.is-section { padding: 10px 10px 4px; border: 0; }
+.product-ui-ready .menu .menu-header.is-section:not(:first-child) { margin-top: 4px; border-top: 1px solid var(--ui-border); }
+.product-ui-ready .menu .is-section .menu-header-title { color: var(--ui-text-muted); font-family: inherit; font-size: 12px; font-weight: 700; }
+@media (hover: hover) { .product-ui-ready .menu button:hover:not(:disabled) { background: var(--ui-surface-2); } }
+
+/* ── investigate ───────────────────────────────────────────────────────── */
+.product-ui-ready .ui-investigate-hero > .ui-card-title { font-size: 1.25rem; }
+.product-ui-ready .ui-mission-card > .ui-card-body { margin-top: 0; }
+.product-ui-ready .ui-mission-step.is-done { border-style: solid; background: var(--ui-surface-2); }
+
+/* ── settings ──────────────────────────────────────────────────────────── */
+.product-ui-ready .ui-setting-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2) var(--ui-space-4);
+  padding-block: var(--ui-space-3);
+}
+.product-ui-ready .ui-setting-row + .ui-setting-row,
+.product-ui-ready .ui-choice-row + .ui-setting-row { border-top: 1px solid var(--ui-border); }
+.product-ui-ready .ui-setting-row:first-child { padding-top: 0; }
+.product-ui-ready .ui-setting-row:last-child { padding-bottom: 0; }
+.product-ui-ready .ui-setting-label { font-weight: 600; }
+/* On/off reads as a switch, at the end of its row. */
+.product-ui-ready .ui-choice-row.toggle { padding-block: 0 var(--ui-space-3); }
+.product-ui-ready .ui-choice-row.toggle:hover { background: transparent; }
+.product-ui-ready .ui-choice-row.toggle .ui-choice-mark {
+  margin-left: auto;
+  order: 2;
+  width: 48px;
+  height: 28px;
+  padding: 3px;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-text-muted) 70%, var(--ui-surface));
+  place-items: center start;
+  transition: background-color 160ms ease;
+}
+.product-ui-ready .ui-choice-row.toggle .ui-choice-mark::before { content: ""; width: 22px; height: 22px; border-radius: 50%; background: var(--ui-surface); grid-area: 1 / 1; }
+.product-ui-ready .ui-choice-row.toggle[aria-pressed="true"] .ui-choice-mark { place-items: center end; background: var(--ui-accent); }
+.product-ui-ready .ui-choice-row.toggle[aria-pressed="true"] .ui-choice-mark::after { grid-area: 1 / 1; width: 22px; color: var(--ui-accent-strong); text-align: center; }
+
+/* ── help and learning ─────────────────────────────────────────────────── */
+.product-ui-ready .ui-faq-item { background: var(--ui-surface); }
+.product-ui-ready .ui-faq-item > summary { display: flex; align-items: center; gap: var(--ui-space-3); min-height: 48px; padding: 10px 14px; font-weight: 600; cursor: pointer; }
+.product-ui-ready .ui-faq-item > summary:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-faq-item > summary:focus-visible { outline-offset: -3px; }
+.product-ui-ready .ui-faq-item > .ui-help-answer { padding: 0 14px 14px; color: var(--ui-text-muted); }
+.product-ui-ready .ui-shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); column-gap: var(--ui-space-8); margin: 0; }
+.product-ui-ready .ui-shortcut { display: flex; align-items: center; justify-content: space-between; gap: var(--ui-space-3); min-height: 44px; border-bottom: 1px solid var(--ui-border); font-size: var(--ui-font-sm); }
+.product-ui-ready .ui-shortcut dd { display: flex; flex: none; gap: 4px; margin: 0; }
+.product-ui-ready kbd {
+  padding: 3px 8px;
+  border: 1px solid var(--ui-border);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--ui-surface-2);
+  color: var(--ui-text);
+  font: 600 12px/1.3 "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  white-space: nowrap;
+}
+/* A phone without a keyboard cannot use these. */
+@media (max-width: 599px) and (hover: none) { .product-ui-ready .ui-shortcuts-card { display: none; } }
+.product-ui-ready .ui-progress { display: block; width: 100%; height: 8px; border: 0; border-radius: 999px; overflow: hidden; background: var(--ui-surface-3); accent-color: var(--ui-accent); -webkit-appearance: none; appearance: none; }
+.product-ui-ready .ui-progress::-webkit-progress-bar { background: var(--ui-surface-3); }
+.product-ui-ready .ui-progress::-webkit-progress-value { border-radius: 999px; background: var(--ui-accent); }
+.product-ui-ready .ui-progress::-moz-progress-bar { border-radius: 999px; background: var(--ui-accent); }
+.product-ui-ready .ui-learn-progress .ui-actions { margin-top: var(--ui-space-4); }
+
+/* ── results ───────────────────────────────────────────────────────────── */
+.product-ui-ready .auto-index .ui-card-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: var(--ui-space-3); }
+.product-ui-ready .auto-index .ui-card-body > .ui-list-row {
+  flex-direction: column-reverse;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 2px;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface-2);
+}
+.product-ui-ready .auto-index .ui-list-row-main { flex: none; }
+.product-ui-ready .auto-index .ui-list-row-title { color: var(--ui-text-muted); font-size: var(--ui-font-sm); font-weight: 500; }
+.product-ui-ready .auto-index .ui-list-row-tail { max-width: 100%; }
+.product-ui-ready .auto-index .ui-list-row-meta { color: var(--ui-text); font-size: 1.25rem; font-weight: 700; text-align: start; }
+.product-ui-ready .ui-reason-list { display: grid; gap: var(--ui-space-2); margin: var(--ui-space-3) 0; padding: 0; list-style: none; }
+.product-ui-ready .ui-reason-list > li { position: relative; margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
+.product-ui-ready .ui-reason-list > li::before { content: ""; position: absolute; left: 4px; top: .62em; width: 7px; height: 7px; border-radius: 2px; background: var(--ui-accent); transform: rotate(45deg); }
+
+/* ── explorer: a row is one height, so nothing may wrap past it ────────── */
+.product-ui-ready .ui-virtual-row .ui-list-row-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+}
+
+@media (max-width: 599px) {
+  /* The section name took the room the text itself needs. */
+  .product-ui-ready .ui-virtual-row .ui-list-row-tail:has(.ui-row-xrefs) > .ui-list-row-meta { display: none; }
+}
+
+/* ── graph ─────────────────────────────────────────────────────────────── */
+/* The assistant button owns the bottom-right corner. */
+.product-ui-ready .graph-tools { left: 10px; right: auto; justify-self: start; margin: 0 0 10px 10px; }
+.graph .g-box { filter: drop-shadow(0 2px 5px rgb(0 0 0 / .10)); }
+
+/* ── sheets, toast ─────────────────────────────────────────────────────── */
+/* A sheet takes focus so Escape and screen readers work; a ring around the
+   whole surface says nothing. */
+.product-ui-ready .sheet:focus-visible,
+.product-ui-ready .sheet-body:focus-visible,
+.product-ui-ready .ui-route-host:focus-visible { outline: none; }
+.product-ui-ready .toast { padding: 11px 18px; border-radius: var(--ui-radius-md); border: 1px solid rgb(255 255 255 / .16); background: rgb(20 34 29 / .97); box-shadow: 0 12px 32px -8px rgb(0 0 0 / .4); }
+@media (max-width: 899px) {
+  /* Above the bottom navigation, not on it. */
+  .product-ui-ready .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
+}
+
+/* ── assistant ─────────────────────────────────────────────────────────── */
+.ai-launcher { border-color: color-mix(in srgb, var(--ui-accent) 40%, var(--ui-border)); }
+.ai-empty { justify-items: start; padding-top: var(--ui-space-2); }
+.ai-panel .ai-empty-title { color: var(--ui-text); font-size: var(--ui-font-md); font-weight: 600; }
+.ai-panel .ai-input:focus-visible { border-color: var(--ui-accent); outline: 2px solid var(--ui-accent); outline-offset: 0; }
+.ai-account { display: flex; align-items: center; gap: var(--ui-space-2); flex: none; margin-left: auto; font-size: var(--ui-font-xs); white-space: nowrap; }
+.ai-account span:empty { display: none; }
+/* Tighter gaps, so the chat's name fits beside the mode switch and ×. */
+.ai-panel .ai-panel-head { gap: 2px; }
+.ai-panel .ai-session-button { padding-inline: 4px; font-size: 13px; }
+.ai-panel .ai-panel-head .ai-seg { padding-inline: 7px; }
+
+/* Addresses are something to read and copy, not decoration. */
+.product-ui-ready .rows > .row { --code-addr: var(--ui-text-muted); }
+
+/* ── results: the row explains, the button beside it opens the code ───── */
+.product-ui-ready .ui-finding-row { display: flex; align-items: center; background: var(--ui-surface); }
+.product-ui-ready .ui-finding-row > .ui-list-row { flex: 1 1 0; min-width: 0; }
+.product-ui-ready .ui-finding-code { flex: none; display: inline-flex; align-items: center; gap: 6px; margin-right: var(--ui-space-3); }
+@media (max-width: 599px) {
+  .product-ui-ready .ui-finding-code { min-width: 44px; justify-content: center; padding-inline: 0; margin-right: var(--ui-space-2); }
+  .product-ui-ready .ui-finding-code > span { display: none; }
+}
+
+/* ── wide workbench: functions · pseudo-C · assembly ───────────────────── */
+/* Both side columns appear where the space left for the code allows it, not at
+   a viewport width: the docked assistant takes its column first. */
+.ui-function-list,
+.ui-asm-pane,
+.product-ui-ready .ui-asm-strip { display: none; }
+
+@container hex-shell (min-width: 700px) {
+  /* One row, also beside the docked assistant: the tabs scroll instead of pushing the actions down. */
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-tabs { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head .ui-tab,
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-screen-actions { flex: none; }
+}
+@container hex-shell (min-width: 1180px) {
+  .ui-function-list {
+    display: flex;
+    flex-direction: column;
+    width: clamp(220px, 17cqi, 300px);
+    min-height: 0;
+    border-right: 1px solid var(--ui-border);
+    background: var(--ui-surface);
+  }
+  .ui-function-list.is-collapsed { width: 52px; }
+  .ui-function-list.is-collapsed > .ui-function-list-body,
+  .ui-function-list.is-collapsed > .ui-function-list-foot,
+  .ui-function-list.is-collapsed .ui-function-filter { display: none; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { max-width: none; margin-inline: 0; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: min(100%, 1680px); }
+}
+.ui-function-list-head { display: flex; gap: 4px; padding: 6px; }
+.ui-function-filter { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 0 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-bg); color: var(--ui-text); font: inherit; font-size: var(--ui-font-sm); }
+@media (pointer: coarse) { .ui-function-filter { min-height: 44px; font-size: 16px; } .product-ui-ready .ui-function-list-head .ui-function-list-toggle { min-width: 44px; min-height: 44px; } }
+.product-ui-ready .ui-function-list-head .ui-function-list-toggle { flex: none; min-width: 40px; min-height: 40px; padding: 0; display: grid; place-items: center; border-color: transparent; background: transparent; color: var(--ui-text-muted); }
+.product-ui-ready .ui-function-list-head .ui-function-list-toggle:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+.ui-function-list-body { flex: 1 1 0; min-height: 0; }
+.ui-function-list-body > .ui-hint { padding: var(--ui-space-3); }
+.product-ui-ready .ui-function-list-body > .ui-virtual-list { height: 100%; min-height: 0; max-height: none; border: 0; border-radius: 0; background: transparent; }
+.product-ui-ready .ui-function-list-row {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 0 12px;
+  border: 0;
+  border-left: 3px solid transparent;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: max(12px, calc(var(--code-size) - 1px));
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.product-ui-ready .ui-function-list-row:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-function-list-row:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+.product-ui-ready .ui-function-list-row[aria-current="true"] { border-left-color: var(--ui-accent); background: var(--ui-accent-soft); color: var(--ui-accent-strong); font-weight: 700; }
+.ui-function-list-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; padding: 0 12px; border-top: 1px solid var(--ui-border); color: var(--ui-text-muted); font-size: var(--ui-font-xs); font-variant-numeric: tabular-nums; }
+.product-ui-ready .ui-function-list-libraries { min-height: 28px; padding: 0 4px; border: 0; background: transparent; color: var(--ui-accent-strong); font-size: inherit; font-weight: 600; cursor: pointer; }
+
+.product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-body:has(.ui-asm-pane, .ui-asm-strip) { container: hex-code / inline-size; }
+@container hex-code (min-width: 840px) {
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 44px;
+    column-gap: var(--ui-space-2);
+    align-items: start;
+  }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > * { grid-column: 1; min-width: 0; }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > .goal-candidate-summary { grid-column: 1 / -1; }
+  .product-ui-ready .ui-workspace-content > .ui-asm-strip {
+    grid-column: 2;
+    position: sticky;
+    top: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    min-height: 132px;
+    padding: 0;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-md);
+    background: var(--ui-surface);
+    color: var(--ui-text-muted);
+    font: inherit;
+    font-size: var(--ui-font-sm);
+    writing-mode: vertical-rl;
+    cursor: pointer;
+  }
+  .product-ui-ready .ui-workspace-content > .ui-asm-strip:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(330px, 36%, 520px);
+    column-gap: var(--ui-space-2);
+    align-items: start;
+  }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > * { grid-column: 1; min-width: 0; }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > .goal-candidate-summary { grid-column: 1 / -1; }
+  /* A line brought into view stops below the pinned toolbar. */
+  .product-ui-ready .ui-pseudocode-line { scroll-margin: 76px 0 24px; }
+  /* The pane already shows the instructions of the selected line; the address
+     chips repeated them and pushed the code down on every selection. */
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-toolbar-addr,
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-provenance-details,
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-hint:has(+ .ui-provenance-details:not(:empty)) { display: none; }
+  .product-ui-ready .ui-workspace-content > .ui-asm-pane {
+    grid-column: 2;
+    position: sticky;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    /* The whole pane is on screen both before and after the head scrolls away. */
+    height: calc(var(--ui-visual-height) - 176px);
+    min-height: 260px;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-md);
+    background: var(--ui-code-bg);
+    color: var(--ui-code-text);
+    overflow: hidden;
+  }
+}
+.ui-asm-head { display: flex; align-items: center; gap: 4px; min-height: 60px; padding: 0 8px 0 14px; border-bottom: 1px solid var(--ui-border); background: var(--ui-surface); color: var(--ui-text); font-size: var(--ui-font-sm); }
+.ui-asm-head > strong { flex: 1 1 auto; }
+.product-ui-ready .ui-asm-head > .ui-icon-action { min-width: 40px; min-height: 40px; padding: 0; border-color: transparent; background: transparent; color: var(--ui-text-muted); }
+.product-ui-ready .ui-asm-head > .ui-icon-action:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+.ui-asm-body { flex: 1 1 0; min-height: 0; }
+.ui-asm-body > .ui-hint { padding: var(--ui-space-3); color: inherit; }
+.product-ui-ready .ui-asm-body > .ui-virtual-list { height: 100%; min-height: 0; max-height: none; border: 0; border-radius: 0; background: transparent; }
+.product-ui-ready .ui-asm-pane .ui-virtual-row,
+.product-ui-ready .ui-function-list .ui-virtual-row { border: 0; }
+/* The assistant button floats over the end of the pane: its last rows scroll clear of it. */
+.product-ui-ready .ui-asm-body > .ui-virtual-list { padding-bottom: 64px; }
+.ui-asm-row { display: flex; align-items: center; gap: 10px; padding: 0 12px; font-size: max(12px, calc(var(--code-size) - 1px)); white-space: pre; cursor: pointer; }
+.ui-asm-row:hover { background: rgb(255 255 255 / .06); }
+.ui-asm-row:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+/* The pointer rests on the line it just selected: keep the selection's colour. */
+.product-ui-ready .ui-pseudocode-line.selected[role="button"]:hover { background: color-mix(in srgb, var(--ui-accent) 28%, transparent); }
+.ui-asm-row.selected { background: color-mix(in srgb, var(--ui-accent) 34%, transparent); box-shadow: inset 3px 0 0 #5fd3ae; }
+.ui-asm-row .asm-addr { flex: none; color: #8a9a96; }
+.ui-asm-row .asm-mn { flex: none; min-width: 5ch; color: #9ec7ff; }
+.ui-asm-row .asm-mn.flow { color: #f0a6c9; font-weight: 600; }
+.ui-asm-row .asm-ops { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ui-asm-row .asm-reg { color: #7fd1c7; }
+.ui-asm-row .asm-num { color: #f2c27b; }
+.ui-asm-row .asm-cmt { flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #8a9a96; font-style: italic; }
+.product-ui-ready .ui-asm-row .asm-target { min-width: 24px; min-height: 0; padding: 0; border: 0; background: transparent; color: #b5de8c; font: inherit; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; cursor: pointer; }
+.product-ui-ready .ui-asm-row .asm-target:hover { text-decoration-style: solid; }
+
+/* ── the instrument frame ──────────────────────────────────────────────── */
+/* Everything inside reads the ordinary tokens, so no component needs a second
+   set of rules to live on ink. */
+.titlebar,
+.empty,
+.auto-hud,
+.ui-file-map,
+.product-ui-ready .ui-product-chrome,
+.product-ui-ready .ui-investigate-hero {
+  color-scheme: dark;
+  --ui-bg: var(--hex-ink);
+  --ui-surface: var(--hex-ink);
+  --ui-surface-2: var(--hex-ink-2);
+  --ui-surface-3: var(--hex-ink-3);
+  --ui-text: var(--hex-ink-text);
+  --ui-text-muted: var(--hex-ink-muted);
+  --ui-border: var(--hex-ink-line);
+  --ui-accent: var(--hex-signal);
+  --ui-accent-strong: #9af5d6;
+  --ui-accent-soft: #123a2f;
+  --ui-danger: #ef9993;
+  --ui-confirmed: #75d1ad;
+  --ui-unverified: #aeb9b4;
+  --bg: var(--ui-bg);
+  --surface: var(--ui-surface);
+  --surface-2: var(--ui-surface-2);
+  --fill: rgb(255 255 255 / .08);
+  --fill-strong: rgb(255 255 255 / .14);
+  --label: var(--ui-text);
+  --label-2: var(--ui-text-muted);
+  --label-3: #6f837b;
+  --separator: var(--ui-border);
+  --separator-2: var(--ui-border);
+  --accent: var(--ui-accent);
+  --accent-soft: var(--ui-accent-soft);
+  color: var(--ui-text);
+}
+.titlebar { background: var(--hex-ink); border-bottom-color: var(--hex-ink-line); }
+.product-ui-ready .ui-product-chrome { background: var(--hex-ink); }
+.product-ui-ready .ui-bottom-nav { background: var(--hex-ink); }
+.product-ui-ready .titlebar :is(#btn-open, #btn-open-2) { flex: none; border-radius: var(--ui-radius-md); background: var(--hex-ink-3); color: var(--ui-text); }
+.product-ui-ready .titlebar :is(#btn-open, #btn-open-2) > .ui-icon { flex: none; }
+.product-ui-ready .titlebar :is(#btn-open, #btn-open-2):hover { background: var(--ui-accent-soft); color: var(--ui-accent-strong); }
+.product-ui-ready .ui-global-command { background: var(--hex-ink-2); }
+.product-ui-ready .ui-global-command::placeholder { color: var(--ui-text-muted); }
+.brand-lockup { color: var(--ui-text); letter-spacing: .2em; }
+.brand-lockup .brand-mark { width: 28px; height: 28px; color: var(--hex-signal); }
+.brand-mark-frame { fill: color-mix(in srgb, var(--hex-signal) 14%, transparent); stroke: var(--hex-signal); stroke-width: 2; stroke-linejoin: round; }
+/* The file name keeps its room; the format gives way first. */
+.product-ui-ready .titlebar .tb-name { flex: 0 0 auto; max-width: 100%; }
+.product-ui-ready .titlebar .tb-sub { flex: 0 1 auto; min-width: 0; }
+.titlebar .tb-name { font-family: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace; }
+/* ── shape and type ────────────────────────────────────────────────────── */
+.product-ui-ready .ui-screen[data-screen="function"] .ui-screen-title,
+.product-ui-ready .ui-screen-subtitle.mono { font-family: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: -.03em; }
+.product-ui-ready .ui-state-icon { width: 60px; height: 66px; border-radius: 0; clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
+/* ── one row above the code, nothing floating over it ──────────────────── */
+.ui-file-map { display: none; }
+@media (min-width: 900px) {
+  /* REG-WORKBENCH-FRAME: the assistant button covered the last instructions
+     and the finished-analysis card covered the function list. Both have a
+     place of their own in the frame. */
+  .ai-launcher:not(.is-docked) {
+    top: calc(1px + var(--ui-safe-top));
+    bottom: auto;
+    border-color: transparent;
+    background: var(--hex-ink);
+    color: var(--hex-signal);
+    box-shadow: none;
+  }
+  .ai-launcher:not(.is-docked):hover { background: var(--hex-ink-3); }
+  .ai-launcher:not(.is-docked).open { background: #123a2f; border-color: var(--hex-signal); }
+  .product-ui-ready .titlebar { padding-right: calc(60px + var(--ui-safe-right)); }
+  .product-ui-ready .ui-asm-body > .ui-virtual-list { padding-bottom: 8px; }
+  .product-ui-ready .selbar { padding-right: calc(12px + var(--ui-safe-right)); }
+
+  .auto-hud,
+  .product-ui-ready:has(.ui-code-route) .auto-hud {
+    --auto-hud-bottom: 0px;
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+    height: var(--hex-strip);
+    padding: 0 12px;
+    gap: 10px;
+    border-width: 1px 0 0;
+    border-radius: 0;
+    box-shadow: none;
+    font-size: 12px;
+  }
+  html.ai-docked .auto-hud { right: var(--ai-panel-width); }
+  .auto-hud-main { flex-direction: row; align-items: center; gap: 14px; }
+  .auto-hud .st-auto-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .auto-hud-steps { flex: none; flex-wrap: nowrap; }
+  .auto-hud-kicker { flex: none; }
+  .auto-hud-bar { flex: 1 1 60px; min-width: 40px; }
+  .auto-hud-icon { width: 14px; height: 14px; }
+  .auto-hud[data-state="done"] .auto-hud-icon::after { left: 4.5px; top: 1.5px; width: 3px; height: 7px; }
+  .auto-hud[data-state="cancelled"] .auto-hud-icon::after { inset: 3px; }
+  .auto-hud .st-auto-cancel { min-height: calc(var(--hex-strip) - 6px); padding-block: 0; border-radius: var(--ui-radius-sm); }
+  :root { --hex-strip: 30px; }
+  .product-ui-ready:has(.auto-hud:not([hidden])) .app { padding-bottom: calc(var(--hex-strip) + var(--ui-safe-bottom)); }
+}
+@media (min-width: 900px) and (pointer: coarse) { :root { --hex-strip: 50px; } }
+
+@media (min-width: 920px) {
+  /* Every row of the shell has a fixed place, so the list can stand beside the
+     whole workbench without wrapping it. */
+  .product-ui-ready .app {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: repeat(10, auto) minmax(0, 1fr) auto auto;
+    container: hex-shell / inline-size;
+  }
+  .product-ui-ready .app > * { grid-column: 2; }
+  .product-ui-ready .app > .titlebar { grid-area: 1 / 1 / 2 / -1 !important; }
+  .product-ui-ready .app > .ui-product-chrome { grid-area: 2 / 1 / 3 / -1 !important; }
+  .product-ui-ready .app > .ui-file-map { grid-area: 3 / 1 / 4 / -1 !important; }
+  .product-ui-ready .app > .ui-delta-strip { grid-area: 4 / 1 / 5 / -1 !important; }
+  .product-ui-ready .app > .ui-quickstart-host { grid-row: 5; }
+  .product-ui-ready .app > .integrity-banner { grid-area: 6 / 1 / 7 / -1 !important; }
+  .product-ui-ready .app > .nav-history { grid-row: 7; }
+  .product-ui-ready .app > .toolbar { grid-row: 8; }
+  .product-ui-ready .app > .addrbar { grid-row: 9; }
+  .product-ui-ready .app > .colhead { grid-row: 10; }
+  .product-ui-ready .app > .viewwrap,
+  .product-ui-ready .app > .ui-route-host { grid-row: 11; }
+  .product-ui-ready .app > .selbar { grid-row: 12; }
+  .product-ui-ready .app > .statusbar { grid-row: 13; }
+  .product-ui-ready .app > .ui-function-list { grid-area: 7 / 1 / 14 / 2 !important; }
+}
+@container hex-shell (min-width: 920px) {
+  /* The file and the navigation share the first row, so hiding the file saves nothing. */
+  .product-ui-ready .app:has(.ui-screen[data-screen="function"]) > .titlebar { display: flex; }
+  .product-ui-ready .app > .titlebar {
+    width: clamp(210px, 27cqi, 480px);
+    min-height: 48px;
+    padding-right: 0;
+    border-bottom: 0;
+  }
+  .product-ui-ready .titlebar .brand-lockup { order: -1; margin-right: 6px; }
+  .product-ui-ready .app > .ui-product-chrome {
+    grid-area: 1 / 1 / 2 / -1 !important;
+    margin-left: clamp(210px, 27cqi, 480px);
+    min-height: 48px;
+    padding: 1px calc(64px + var(--ui-safe-right)) 1px 8px;
+    border-bottom: 0;
+  }
+  .product-ui-ready .app > .ui-product-chrome:has(.ai-launcher.is-docked) { padding-right: calc(8px + var(--ui-safe-right)); }
+  .product-ui-ready .ui-product-chrome .ui-bottom-nav { padding: 0; border-color: transparent; background: transparent; }
+  .product-ui-ready .ui-file-map:not([hidden]) {
+    display: block;
+    height: 10px;
+    border-bottom: 1px solid var(--hex-ink-line);
+    background: var(--hex-ink);
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .ui-file-map > canvas { display: block; width: 100%; height: 100%; }
+}
+@container hex-shell (min-width: 920px) {
+  /* The function screen is a workbench: its panes meet the frame. */
+  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 0 10px 10px; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: 100%; }
+  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head { margin-bottom: 0; min-height: 44px; }
+  .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: 1.0625rem; }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: 0; }
+  .product-ui-ready .ui-workspace-content > .ui-asm-pane { height: calc(var(--ui-visual-height) - 114px); }
+  /* A short function fills its pane instead of leaving a hole beside the assembly. */
+  .product-ui-ready .ui-decompiler-provenance .ui-pseudocode { min-height: calc(var(--ui-visual-height) - 151px); }
+  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-workspace-content > .ui-asm-pane { height: calc(var(--ui-visual-height) - 114px - var(--hex-strip)); }
+  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-decompiler-provenance .ui-pseudocode { min-height: calc(var(--ui-visual-height) - 151px - var(--hex-strip)); }
+}
+
+/* With a mouse the controls beside the code are as dense as the code. The
+   navigation and the assistant button keep their 44px everywhere. */
+@media (min-width: 900px) and (hover: hover) and (pointer: fine) {
+  .product-ui-ready .titlebar .tb-btn,
+  .product-ui-ready .ui-global-command,
+  .product-ui-ready .ui-command-go,
+  .product-ui-ready .ui-chrome-back,
+  .product-ui-ready .ui-chrome-forward,
+  .product-ui-ready .ui-chrome-undo,
+  .product-ui-ready .ui-chrome-redo,
+  .product-ui-ready .ui-more-button { min-height: 34px; min-width: 34px; font-size: var(--ui-font-sm); }
+  .product-ui-ready .titlebar :is(#btn-open, #btn-open-2) { padding: 0 12px 0 10px; }
+  .product-ui-ready .ui-command-go { padding-inline: 12px; }
+  .product-ui-ready .ui-workspace-head .ui-tab { min-height: 44px; padding: 0 11px; font-size: var(--ui-font-sm); }
+  .product-ui-ready .ui-workspace-head .ui-screen-actions { gap: 4px; align-items: center; }
+  .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-sample-guide,
+  .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-width: 32px; min-height: 32px; padding: 0 9px; font-size: var(--ui-font-sm); }
+  .product-ui-ready .ui-code-toolbar .ui-secondary-action,
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar,
+  .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { min-height: 34px; padding: 0 12px; border-color: transparent; font-size: 13px; }
+  .product-ui-ready .ui-asm-head { min-height: 35px; padding: 0 2px 0 12px; }
+  .product-ui-ready .ui-asm-head > .ui-icon-action { min-width: 30px; min-height: 30px; }
+  .product-ui-ready .ui-function-list .ui-function-filter { min-height: 32px; }
+  .product-ui-ready .ui-function-list-head .ui-function-list-toggle { min-width: 32px; min-height: 32px; }
+}
+/* Where the file row is hidden (components.css, mobile.css) the assistant
+   button meets the navigation row instead. */
+@media (min-width: 900px) and (max-width: 1199px), (min-width: 900px) and (max-height: 820px), (min-width: 900px) and (pointer: coarse) {
+  .product-ui-ready .app:has(.ui-screen[data-screen="function"]) > .ui-product-chrome:not(:has(.ai-launcher.is-docked)) { padding-right: calc(60px + var(--ui-safe-right)); }
+}

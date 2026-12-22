@@ -37,8 +37,9 @@ The persistent navigation has four entries only (`PRIMARY_NAV` in
 4. **結果 / Results** (`/results`) — revisit conclusions and evidence.
 
 The four entries live in the chrome row as compact tabs from 900px up, and are
-pinned to the bottom of the viewport below that. There is no left rail: the
-width it would reserve belongs to the disassembly.
+pinned to the bottom of the viewport below that. There is no left navigation
+rail: the width it would reserve belongs to the code (see Desktop for the
+function list, which appears only where the code keeps enough room).
 
 **Code is the default route**, before a file exists as well as after. With no
 file open the workbench shows a compact open/sample card in the viewer area;
@@ -115,8 +116,8 @@ focus the field for expert use.
 
 ## AI Assistant
 
-The assistant is ambient, never a destination: a 48px launcher at the bottom
-right, a docked column beside the code from 900px up, a bottom sheet on a
+The assistant is ambient, never a destination: a 44px launcher (in the
+navigation on touch screens, at the end of the frame from 900px up), a docked column beside the code from 900px up, a bottom sheet on a
 tablet, full screen on a phone. The docked layout shrinks the workspace rather
 than covering it; the overlay layouts step aside as soon as an action
 navigates.
@@ -303,6 +304,50 @@ Canonical screen content is width-bounded for readability while supporting
 docked AI Assistant and contextual inspectors without changing routes or domain
 APIs.
 
+The workbench adds columns as the room left for it grows. CSS container queries
+decide, not the viewport width, so a docked assistant takes its column first:
+
+| Room | Columns |
+|---|---|
+| pseudo-C area ≥ 840px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
+| shell ≥ 1180px | functions (`js/ui/function-sidebar.js`) · the above |
+
+- The function list belongs to the shell and shows on Code and Function routes
+  only; its filter and scroll position survive navigation, and opening a
+  function keeps the current tab.
+- Selecting a pseudo-C line marks its instructions and the reverse.
+- Either column can be put away; the choice is remembered.
+- A column that is not displayed is not built. Rows are dense with a mouse and
+  44px with a finger.
+
+The frame around the workbench is the same dark ink (`--hex-ink*`) in both
+themes; whatever is inside reads the ordinary tokens.
+
+- Shell ≥ 920px: the file and the navigation share one row, also beside the
+  docked assistant (below 1180px without the wordmark and the icons). Nothing else but
+  the function's own head and the pane toolbar stands above the code.
+- Nothing floats over content from 900px up: the assistant button sits in the
+  frame, and background analysis reports in a strip along the bottom that takes
+  its height from the page. Below 900px that strip sits on the navigation and
+  takes the place of the status row.
+- The code map (`js/ui/file-map.js`) draws every function on one band under the
+  frame and opens the one pressed. It repeats the function list for the pointer,
+  so it is hidden from assistive technology.
+- With a mouse, controls beside the code may be 28–34px. Primary navigation and
+  the assistant button stay 44px everywhere.
+
+### Controls
+
+`css/controls.css` holds one language for every control:
+
+- Flat surfaces divided by hairlines. Neighbours that belong together (an
+  address's actions, a pane's toolbar, the goals, the steps) share one outline.
+- Solid is the main action of the screen and nothing else. The one a screen is
+  about carries an arrow in a cell of its own.
+- What is current, open or chosen has a line of the signal colour under it.
+- No shadows, glows or gradients on controls. Icons stand only where they are
+  read faster than the word.
+
 ## Code viewer & Mobile Safari rules
 
 - preserve row virtualization; body must never horizontally scroll;
@@ -328,6 +373,8 @@ css/ux.css        compatibility entrypoint only
   css/base.css        document/focus/reduced-motion foundations
   css/shell.css       application/navigation layout
   css/components.css  shared components
+  css/theme.css       visual layer (cards, buttons, menus, welcome); after ai/, before mobile
+  css/controls.css    buttons, choices, tabs, plates of cells; after theme
   css/mobile.css      phone/tablet responsive behavior
 css/app.css           workbench application styles
 css/ai/               launcher.css, panel.css, message.css
@@ -357,6 +404,7 @@ graph transforms, and measured viewport values.
   `tests/format-mnemonic-class.test.mjs`, `tests/arm64-presentation-compat.mjs`,
   `tests/panels-compat-surface.mjs`, and `tests/ui/issue-5481-call-graph-self-edge-dedupe.test.mjs`.
 - `npm run ui:browser` — Playwright browser verification across
+  `tests/ui/workbench-columns.browser.mjs` (result → code, side columns),
   `tests/ui/pseudocode-layout.browser.mjs`, `tests/ui/browser.mjs` (Chromium
   viewport matrix 375×667 through 1440×900 + WebKit),
   `tests/ui/project-settings-import.browser.mjs`, `tests/ui/analysis-navigation.mjs`,

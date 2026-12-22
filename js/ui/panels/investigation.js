@@ -813,7 +813,7 @@ export function showOverview(app) {
           sub:address != null ? `${functionLabel(app, address)} · ${safeAddrHex(address)} · ${verdictLabel(verdict)}` : verdictLabel(verdict),
           right:address != null ? '›' : '',
           disabled:address == null,
-          onTap:address != null ? () => openFunction(app, sheet, address) : null,
+          onTap:address != null ? () => openFunction(app, sheet, address, 'pseudocode') : null,
         }));
       }
       parent.append(rows);

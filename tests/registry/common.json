@@ -1173,6 +1173,19 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/design-refresh.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/design-refresh.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/fewer-clearer-screens.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1184,6 +1197,16 @@
     },
     {
       "path": "tests/ui/fewer-steps-frequent-tasks.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/file-map.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/finding-to-code.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1231,6 +1254,14 @@
       "path": "tests/ui/review-fixes-ui.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/workbench-columns.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/evidence-calib-hygiene.test.mjs",

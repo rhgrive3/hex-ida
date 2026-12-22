@@ -882,11 +882,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
   // A later render chunk can contain more rows for an already selected origin.
   let selectedOrigIndices = null;
   let ensureRenderedThrough = null;
+  let nextScroll = 'center';
   const scrollRowIntoView = (row) => {
+    const block = nextScroll;
+    nextScroll = 'center';
     if (!row || typeof row.scrollIntoView !== 'function') return;
     const doScroll = () => {
       if (options.signal?.aborted || options.isCurrent?.() === false) return;
-      row.scrollIntoView({ block: 'center' });
+      row.scrollIntoView({ block });
     };
     if (row.isConnected === false) {
       const schedule = typeof requestAnimationFrame === 'function'
@@ -1023,7 +1026,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.textContent = `${outcome.entities.length} ` + text('行が対応しています。下のアドレスを押すと元の命令へ移動します。', 'matching lines. Press an address below to jump to its instruction.');
     const addresses = [...new Set(outcome.entities.flatMap(entity => Array.isArray(entity?.origins?.addresses) ? entity.origins.addresses : []).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
-    if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
+    if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr, addresses.map(safeBigInt).filter((value) => value != null)); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
     setToolbarAddresses(addresses, async (value) => {
       const serial = ++action;
       const addrBig = safeBigInt(value);
@@ -1160,7 +1163,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (at > 0) addrs.unshift(...addrs.splice(at, 1));
     }
     currentSelectedAddr = addrs[0];
-    try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L803'); }
+    try { options.onSelectAddress?.(currentSelectedAddr, addrs); } catch { recordFallback('decompiler-provenance:catch_L803'); }
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
     });
@@ -1921,8 +1924,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     code.textContent = typeof content === 'string' ? content : decompiledText(content);
   }
   const statusMessage = navigation.available
-    ? text('行を選ぶと元の命令を表示します。命令アドレスから逆引きもできます。', 'Select a line to inspect its instructions, or look up an instruction address.')
-    : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.')
+    ? text('行を選ぶと元の命令を表示します。', 'Select a line to see its instructions.')
+    : sourceMap ? text('行を押すと元の命令の位置を表示します（対応は未確認）。', 'Tap a line to see its instructions (unverified mapping).')
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
   status.textContent = statusMessage;
   if (!navigation.available && navigation.reason) {
@@ -1985,12 +1988,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
         action: () => node.click(),
       })),
     addressLookup: Object.freeze({ input, button:find }),
-    /** Select the line(s) for an instruction address; false when unavailable. */
-    lookupAddress: (address) => {
+    /** Select the line(s) for an instruction address; false when unavailable.
+        `scroll: 'nearest'` leaves the screen alone when the line is visible. */
+    lookupAddress: (address, { scroll = 'center' } = {}) => {
       if (find.disabled) return false;
       const big = safeBigInt(address);
       if (big == null || big < 0n) return false;
       input.value = addrHex(big);
+      nextScroll = scroll;
       find.click();
       return true;
     },

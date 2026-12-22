@@ -1,5 +1,6 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { getAuthContext } from './runtime-context.js';
+import { pick } from '../i18n.js';
 /** The Standard graph knows only this small extension interface, not Dev code. */
 export function createAssistantExtensionHost(standardEngine, context = getAuthContext()) {
   let mounted = null, destroyed = false;
@@ -27,7 +28,7 @@ export function createAssistantExtensionHost(standardEngine, context = getAuthCo
 }
 export function installAccountControl(panel, context = getAuthContext()) {
   const root = document.createElement('div'); root.className = 'ai-account';
-  const label = document.createElement('span'), button = document.createElement('button'); button.type = 'button';
+  const label = document.createElement('span'), button = document.createElement('button'); button.type = 'button'; button.className = 'ai-chip ai-account-action';
   const status = document.createElement('span'); status.setAttribute('role', 'status');
   root.append(label, button, status);
   const target = panel.root.querySelector('.ai-context-bar') || panel.root;
@@ -35,13 +36,13 @@ export function installAccountControl(panel, context = getAuthContext()) {
   const render = () => {
     const identity = context.auth.getIdentity();
     label.textContent = identity.authenticated ? `${identity.username || identity.discordId} · ${identity.role} ` : '';
-    button.textContent = identity.authenticated ? 'Logout' : 'Login with Discord';
+    button.textContent = identity.authenticated ? pick('ログアウト', 'Log out') : pick('Discord でログイン', 'Log in with Discord');
   };
   button.onclick = async () => {
     status.textContent = '';
     if (!context.auth.getIdentity().authenticated) { context.login(); return; }
     button.disabled = true;
-    try { await context.logout(); } catch { status.textContent = 'Logout could not reach the server. Retry when connected.'; }
+    try { await context.logout(); } catch { status.textContent = pick('ログアウトできませんでした。接続を確認してください。', 'Could not log out. Check your connection.'); }
     finally { button.disabled = false; render(); }
   };
   const unsubscribe = context.auth.subscribe(render); render();

@@ -556,7 +556,7 @@ export function menu(items, x, y) {
     if (it === '-') { m.append(el('hr')); continue; }
     /* 見出し（押せない）。長押しで出したとき、どの行のメニューかを示す。 */
     if (it && it.header != null) {
-      const head = el('div', 'menu-header');
+      const head = el('div', 'menu-header' + (it.section ? ' is-section' : ''));
       head.setAttribute('role', 'presentation');
       head.append(el('span', 'menu-header-title', it.header));
       if (it.sub) head.append(el('span', 'menu-header-sub', it.sub));
@@ -573,6 +573,10 @@ export function menu(items, x, y) {
       b.prepend(mark);
     } else {
       b.setAttribute('role', 'menuitem');
+      // REG-STARTUP-GRAPH: the caller draws the icon. Importing icons.js here
+      // put it into the startup graph (200 modules, the limit is under 200:
+      // tests/issue-2622-startup-module-graph.mjs).
+      if (it.icon) b.prepend(it.icon);
     }
     /* まだ押せないものは、消さずに「今は押せない」と見せる（項目が動くと迷うため）。 */
     if (it.disabled) { b.disabled = true; b.classList.add('is-disabled'); }

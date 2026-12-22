@@ -59,115 +59,77 @@ function choiceRow({ title, subtitle, selected, onClick, toggle = false, nested 
   return row;
 }
 
+/* One setting on one line: its name, and its choices as a segmented radio group. */
+function settingRow(label, id, options, selected, onSelect) {
+  const row = h('div', 'ui-setting-row');
+  const group = radioGroup(label, id, 'ui-segment');
+  for (const [key, title, ariaLabel] of options) {
+    const option = uiButton(title, { cls: 'ui-segment-option', ariaLabel, onClick: () => onSelect(key) });
+    option.setAttribute('role', 'radio');
+    option.setAttribute('aria-checked', String(key === selected));
+    option.tabIndex = key === selected ? 0 : -1;
+    group.append(option);
+  }
+  row.append(h('span', 'ui-setting-label', label), group);
+  return row;
+}
+
 function renderSettings(app, router) {
-  const s = screen(pick('設定', 'Settings'), {
-    id: 'settings',
-    subtitle: pick('表示・言語・解析の見せ方をここで直接変更します。', 'Adjust appearance, language and analysis presentation here.'),
-  });
+  const s = screen(pick('設定', 'Settings'), { id: 'settings' });
 
   const render = () => {
     const focusedGroup = document.activeElement?.closest('[data-setting-group]')?.dataset.settingGroup;
     const focusedToggle = document.activeElement?.matches('.ui-choice-row.toggle');
     s.body.replaceChildren();
 
-    const explain = card(pick('解析の説明', 'Analysis explanation'), {
-      subtitle: pick('命令の下に初心者向けの説明を表示するかを選びます。', 'Choose whether plain-language explanations appear under instructions.'),
-    });
-    const explainRows = list();
-    explainRows.append(choiceRow({
-      title: pick('命令の解説を表示', 'Show instruction explanations'),
-      subtitle: pick('専門用語だけでなく、何をしている命令かも表示します。', 'Also show what each instruction does in plain language.'),
+    const appearance = card(pick('表示', 'Appearance'));
+    appearance.body.append(
+      settingRow(pick('テーマ', 'Theme'), 'theme', [
+        ['system', pick('自動', 'Auto'), pick('端末に合わせる', 'Follow system')],
+        ['light', pick('ライト', 'Light')],
+        ['dark', pick('ダーク', 'Dark')],
+      ], app.store.get('theme') || app.prefs.theme || 'system', (key) => { app.setTheme(key); render(); }),
+      settingRow(pick('文字サイズ', 'Text size'), 'text-size', [
+        ['s', 'S'], ['m', 'M'], ['l', 'L'], ['xl', 'XL'],
+      ], app.prefs.textSize || 'm', (key) => { app.setTextSize(key); render(); }),
+      settingRow(pick('言語', 'Language'), 'language', [
+        ['ja', '日本語'], ['en', 'English'],
+      ], app.prefs?.lang || lang() || 'ja', (key) => {
+        app.setLanguage(key);
+        router.navigate('/settings?lang=' + key, { replace: true });
+      }),
+    );
+    s.body.append(appearance.root);
+
+    const code = card(pick('コード', 'Code'));
+    code.body.append(choiceRow({
+      title: pick('命令の解説を表示', 'Explain each instruction'),
+      subtitle: pick('命令の下に、何をしているかを出します', 'Shows what it does under each instruction'),
       selected: !!app.prefs.explain,
       toggle: true,
       onClick: () => { app.setExplain(!app.prefs.explain); render(); },
     }));
     if (app.prefs.explain) {
-      const styles = radioGroup(pick('説明の形式', 'Explanation style'), 'note-style');
-      for (const [key, ja, en] of [
-        ['ja', '日本語の説明', 'Plain-language explanation'],
-        ['pseudo', '疑似コード', 'Pseudocode'],
-        ['both', '日本語 + 疑似コード', 'Explanation + pseudocode'],
-      ]) {
-        styles.append(choiceRow({
-          title: pick(ja, en),
-          selected: (app.prefs.noteStyle || 'ja') === key,
-          nested: true,
-          onClick: () => { app.setNoteStyle(key); render(); },
-        }));
-      }
-      explainRows.append(styles);
+      code.body.append(settingRow(pick('解説の形式', 'Explanation style'), 'note-style', [
+        ['ja', pick('日本語', 'Plain')],
+        ['pseudo', pick('疑似コード', 'Pseudocode')],
+        ['both', pick('両方', 'Both')],
+      ], app.prefs.noteStyle || 'ja', (key) => { app.setNoteStyle(key); render(); }));
     }
-    explain.body.append(explainRows);
-    s.body.append(explain.root);
-
-    const appearance = card(pick('見た目', 'Appearance'));
-    const themes = radioGroup(pick('テーマ', 'Theme'), 'theme');
-    for (const [key, ja, en] of [
-      ['system', '端末に合わせる', 'Follow system'],
-      ['light', 'ライト', 'Light'],
-      ['dark', 'ダーク', 'Dark'],
-    ]) {
-      themes.append(choiceRow({
-        title: pick(ja, en),
-        selected: (app.store.get('theme') || app.prefs.theme || 'system') === key,
-        onClick: () => { app.setTheme(key); render(); },
-      }));
-    }
-    appearance.body.append(themes, sectionTitle(pick('文字サイズ', 'Text size')));
-    const sizes = radioGroup(pick('文字サイズ', 'Text size'), 'text-size', 'ui-setting-chips');
-    for (const [key, label] of [['s', 'S'], ['m', 'M'], ['l', 'L'], ['xl', 'XL']]) {
-      const selected = (app.prefs.textSize || 'm') === key;
-      const option = uiButton(label, {
-        cls: 'ui-secondary-action',
-        onClick: () => { app.setTextSize(key); render(); },
-      });
-      option.setAttribute('role', 'radio');
-      option.setAttribute('aria-checked', String(selected));
-      option.tabIndex = selected ? 0 : -1;
-      sizes.append(option);
-    }
-    appearance.body.append(sizes);
-    s.body.append(appearance.root);
-
-    const hex = card(pick('16進表示', 'Hex display'));
-    const hexRows = radioGroup(pick('バイトの区切り', 'Byte spacing'), 'hex-spacing');
-    hexRows.append(choiceRow({
-      title: 'F6 57 BD A9',
-      subtitle: pick('1バイトずつ空けて表示', 'Space-separated bytes'),
-      selected: !app.store.get('hexJoined'),
-      onClick: () => { app.setHexJoined(false); render(); },
-    }));
-    hexRows.append(choiceRow({
-      title: 'F657BDA9',
-      subtitle: pick('続けて表示', 'Joined bytes'),
-      selected: !!app.store.get('hexJoined'),
-      onClick: () => { app.setHexJoined(true); render(); },
-    }));
-    hex.body.append(hexRows);
-    s.body.append(hex.root);
-
-    const language = card(pick('言語', 'Language'), {
-      subtitle: pick('変更すると現在の画面もその場で更新されます。', 'The current screen updates immediately.'),
-    });
-    const languageRows = radioGroup(pick('言語', 'Language'), 'language');
-    for (const [key, label] of [['ja', '日本語'], ['en', 'English']]) {
-      languageRows.append(choiceRow({
-        title: label,
-        selected: (app.prefs?.lang || lang() || 'ja') === key,
-        onClick: () => { app.setLanguage(key); router.navigate('/settings?lang=' + key, { replace: true }); },
-      }));
-    }
-    language.body.append(languageRows);
-    s.body.append(language.root);
+    code.body.append(settingRow(pick('16進の区切り', 'Hex spacing'), 'hex-spacing', [
+      ['spaced', 'F6 57 BD', pick('1バイトずつ空ける', 'Space-separated bytes')],
+      ['joined', 'F657BD', pick('続けて表示', 'Joined bytes')],
+    ], app.store.get('hexJoined') ? 'joined' : 'spaced', (key) => { app.setHexJoined(key === 'joined'); render(); }));
+    s.body.append(code.root);
 
     const about = card(pick('このアプリについて', 'About'));
     about.body.append(listRow({
       title: 'Hex',
-      subtitle: pick('ブラウザ内で解析します。開いたバイナリを解析のために外部へ送信しません。', 'Analysis runs in the browser; opened binaries are not uploaded for analysis.'),
+      subtitle: pick('解析は端末内だけで行います', 'Analysis stays on this device'),
       meta: 'Capstone ' + (app.capstoneVersion || '5'),
     }));
     const aboutActions = h('div', 'ui-actions');
-    aboutActions.append(uiButton(pick('初回ガイドをもう一度表示する', 'Show onboarding again'), {
+    aboutActions.append(uiButton(pick('初回ガイドをもう一度表示', 'Show onboarding again'), {
       cls: 'ui-secondary-action',
       onClick: () => {
         app.prefs.guideSeen = false;
@@ -188,67 +150,66 @@ function renderSettings(app, router) {
 const FAQ = [
   [
     ['最初に何をすればいいですか？', 'Where should I start?'],
-    ['まず「調べる」に、知りたいことを普通の言葉で入力してください。文字列・関数・値の流れなど、どの探索手段を使うかはHexが選びます。',
-      'Start in Investigate and describe what you want to know. Hex chooses whether to use strings, functions, value flow, or another strategy.'],
+    ['「調べる」に、知りたいことを普通の言葉で入力してください。',
+      'Open Investigate and type what you want to know.'],
   ],
   [
     ['命令のところが「…」のままです', 'Rows show “…”'],
-    ['その範囲をまだ読み込んでいます。少し待つか、一度スクロールし直してください。', 'That range is still loading. Wait a moment or scroll again.'],
+    ['読み込み中です。少し待つか、スクロールし直してください。', 'Still loading. Wait a moment or scroll again.'],
   ],
   [
     ['「.byte」ばかり並んでいます', 'Everything shows “.byte”'],
-    ['その場所はコードではなくデータの可能性があります。全体がそうなら、暗号化された実行ファイルや未対応CPUも確認してください。',
-      'That area may be data rather than code. If the whole file looks like this, also check for an encrypted executable or unsupported CPU.'],
+    ['コードではなくデータの部分です。全体がそうなら、暗号化されたファイルか未対応の CPU かもしれません。',
+      'That part is data, not code. If the whole file looks like this, it may be encrypted or for an unsupported CPU.'],
   ],
   [
     ['関数名が出てきません', 'No function names'],
-    ['配布用アプリでは自作関数名が削除されることがあります。Hexは呼び出し関係・データフロー・メタデータ・既知関数の特徴から正体を絞ります。',
-      'Release builds often strip application function names. Hex narrows identity from calls, data flow, metadata, and known-function fingerprints.'],
+    ['配布用のアプリでは名前が消されています。Hex は使われ方から役割を推測します。',
+      'Released apps usually have names removed. Hex infers the role from how a function is used.'],
   ],
   [
     ['ファイルはどこかに送られますか？', 'Is my file uploaded?'],
-    ['通常のバイナリ解析はこのブラウザ内で行われます。外部AI機能を明示的に使う場合は、その機能が送る解析用情報だけが別扱いです。',
-      'Normal binary analysis runs in this browser. If you explicitly use an external AI feature, only the analysis context used by that feature is handled separately.'],
+    ['解析は端末内で行い、送信しません。AI に質問したときだけ、その回答に必要な解析情報を送ります。',
+      'No. Analysis runs on this device. Only when you ask the AI is the analysis it needs sent.'],
   ],
   [
     ['大きいファイルでも大丈夫ですか？', 'Can it handle large files?'],
-    ['表示と解析は範囲読み込み・仮想リスト・遅延解析を使います。巨大バイナリでも全内容を一度にDOMへ展開しません。',
-      'Range reads, virtual lists, and lazy analysis avoid expanding the entire binary into the DOM at once.'],
+    ['はい。必要な部分だけを少しずつ読み込みます。',
+      'Yes. Only the parts you need are loaded.'],
   ],
 ];
 
 function renderHelp(app, router) {
   const s = screen(pick('ヘルプ', 'Help'), {
     id: 'help',
-    subtitle: pick('迷ったときは、目的から始めるのが最短です。', 'When in doubt, start from the question you want answered.'),
   });
 
   const start = card(pick('すぐ始める', 'Quick start'));
   const actions = list();
   actions.append(listRow({
+    icon: 'investigate',
     title: pick('知りたいことから調べる', 'Investigate a question'),
-    subtitle: pick('HP・経験値・通信など、目的を普通の言葉で入力します。', 'Describe a goal such as HP, experience, or network behavior.'),
     onClick: () => router.navigate('/investigate'),
   }));
   actions.append(listRow({
+    icon: 'learn',
     title: pick('基礎から学ぶ', 'Learn from the basics'),
-    subtitle: pick('ARM64やメモリをゼロから学べます。', 'Learn ARM64 and memory concepts from zero.'),
     onClick: () => router.navigate('/learn'),
   }));
   actions.append(listRow({
+    icon: 'type',
     title: pick('用語を調べる', 'Open glossary'),
-    subtitle: pick('分からない専門用語を検索します。', 'Search unfamiliar reverse-engineering terms.'),
     onClick: () => router.navigate('/learn?mode=glossary'),
   }));
   actions.append(listRow({
+    icon: 'sample',
     title: pick('練習用サンプルを開く', 'Open practice sample'),
-    subtitle: pick('小さなARM64サンプルで操作を試します。', 'Practice on a small ARM64 sample.'),
     onClick: () => app.openSample(),
   }));
   start.body.append(actions);
 
-  const shortcuts = card(pick('キーボードショートカット', 'Keyboard Shortcuts'));
-  const shortcutRows = list();
+  const shortcuts = card(pick('キーボードショートカット', 'Keyboard Shortcuts'), { className: 'ui-shortcuts-card' });
+  const shortcutRows = h('dl', 'ui-shortcuts');
   const shortcutItems = [
     ['Ctrl/Cmd+K · / · G', '検索 / ジャンプを開く', 'Open search / Jump to address'],
     ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
@@ -268,17 +229,22 @@ function renderHelp(app, router) {
     ['?', 'ヘルプ・ショートカット一覧を開く', 'Open Help & shortcuts'],
   ];
   for (const [keys, ja, en] of shortcutItems) {
-    shortcutRows.append(listRow({ title: pick(ja, en), meta: keys }));
+    const row = h('div', 'ui-shortcut');
+    const combo = h('dd');
+    // "A · / · B" are alternatives; "Alt+←/→" stays one key cap.
+    for (const key of keys.split(' · ')) combo.append(h('kbd', null, key));
+    row.append(h('dt', null, pick(ja, en)), combo);
+    shortcutRows.append(row);
   }
   shortcuts.body.append(shortcutRows);
 
-  s.body.append(start.root, shortcuts.root, sectionTitle(pick('よくある質問', 'Frequently asked questions')));
-
+  const faq = h('div', 'ui-list ui-faq');
   for (const [q, a] of FAQ) {
-    const c = card(pick(q[0], q[1]));
-    c.body.append(h('p', 'ui-help-answer', pick(a[0], a[1])));
-    s.body.append(c.root);
+    const item = h('details', 'ui-faq-item');
+    item.append(h('summary', null, pick(q[0], q[1])), h('p', 'ui-help-answer', pick(a[0], a[1])));
+    faq.append(item);
   }
+  s.body.append(start.root, sectionTitle(pick('よくある質問', 'Frequently asked questions')), faq, shortcuts.root);
   return { root: s.root };
 }
 
@@ -372,7 +338,7 @@ function renderChapter(app, router, chapter) {
 function renderGlossary(router, selectedTerm) {
   const entry = selectedTerm && Object.hasOwn(GLOSSARY, selectedTerm) ? GLOSSARY[selectedTerm] : null;
   const s = screen(pick('用語集', 'Glossary'), {
-    id: 'learn', subtitle: pick('解析で出てくる言葉を検索できます。', 'Search terms used throughout the analysis UI.'),
+    id: 'learn',
   });
   const top = h('div', 'ui-learning-nav');
   top.append(uiButton(pick('← 学習コース', '← Learning'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn') }));
@@ -428,13 +394,16 @@ function renderLearn(app, router, route) {
   if (chapter) return renderChapter(app, router, chapter);
 
   const s = screen(pick('学ぶ', 'Learn'), {
-    id: 'learn', subtitle: pick('機械語を初めて見るところから、実際の解析まで段階的に進みます。', 'Progress from first principles to real binary analysis.'),
+    id: 'learn',
   });
   const progress = loadProgress();
   const done = CHAPTERS.filter((c) => progress[c.id]).length;
-  const progressCard = card(pick('進み具合', 'Progress'), {
-    subtitle: pick(`${CHAPTERS.length}章中 ${done}章を読了`, `${done} of ${CHAPTERS.length} chapters complete`),
-  });
+  const progressCard = card(pick(`${CHAPTERS.length}章中 ${done}章を読了`, `${done} of ${CHAPTERS.length} chapters complete`), { className: 'ui-learn-progress' });
+  const meter = h('progress', 'ui-progress');
+  meter.max = CHAPTERS.length;
+  meter.value = done;
+  meter.setAttribute('aria-label', pick('進み具合', 'Progress'));
+  progressCard.body.append(meter);
   const progressActions = h('div', 'ui-actions');
   progressActions.append(uiButton(pick('用語集を開く', 'Open glossary'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn?mode=glossary') }));
   if (done) progressActions.append(uiButton(pick('進捗をリセット', 'Reset progress'), {
@@ -445,7 +414,7 @@ function renderLearn(app, router, route) {
 
   const rows = list();
   CHAPTERS.forEach((chapter, index) => rows.append(listRow({
-    title: pick(`第${index + 1}章`, `Chapter ${index + 1}`) + '　' + chapter.title,
+    title: `${index + 1}. ${chapter.title}`,
     subtitle: chapter.subtitle,
     meta: progress[chapter.id] ? '✓' : '',
     onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id)),

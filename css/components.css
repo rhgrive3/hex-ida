@@ -133,7 +133,7 @@
   gap: 6px;
   padding: 3px 8px;
   border: 1px solid currentColor;
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   font-size: var(--ui-font-xs);
   font-weight: 700;
   white-space: nowrap;
@@ -864,7 +864,7 @@
   gap: 4px;
   padding: 2px 6px;
   border: 1px solid var(--ui-border);
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-surface-2);
   color: var(--ui-text-muted);
   font-size: var(--ui-font-xs);
@@ -879,7 +879,7 @@
   min-height: 24px;
   padding: 0 4px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: transparent;
   color: var(--ui-text);
   font-size: var(--ui-font-xs);
@@ -941,7 +941,7 @@
   min-width: 22px;
   height: 22px;
   padding: 0 5px;
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: color-mix(in srgb, var(--ui-accent) 16%, var(--ui-surface));
   color: var(--ui-accent-strong);
   font-size: var(--ui-font-xs);
@@ -974,7 +974,6 @@
 .product-ui-ready .ui-mission-step > button { flex: none; min-height: 32px; padding: 4px 10px; font-size: var(--ui-font-xs); }
 .product-ui-ready .ui-mission-step.is-next { border-color: color-mix(in srgb, var(--ui-accent) 55%, var(--ui-border)); background: var(--ui-accent-soft); color: var(--ui-text); font-weight: 600; }
 .product-ui-ready .ui-mission-step.is-done { background: transparent; border-style: dashed; }
-.product-ui-ready .ui-mission-step.is-done .ui-mission-label { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ui-text-muted) 60%, transparent); }
 .product-ui-ready .ui-mission-mark { display: inline-flex; width: 22px; height: 22px; align-items: center; justify-content: center; border: 1px solid var(--ui-border); border-radius: 50%; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ui-text-muted); flex: none; }
 .product-ui-ready .ui-mission-mark:empty::before { content: counter(mission-step); }
 .product-ui-ready .ui-mission-step.is-next .ui-mission-mark { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); }
@@ -1051,7 +1050,7 @@
   min-height: 24px;
   padding: 2px 8px;
   border: 1px solid var(--ui-border);
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-surface-2);
   color: var(--ui-text-muted);
   font-size: var(--ui-font-xs);
@@ -1280,7 +1279,7 @@
 .class-tree-func-item .class-tree-row::before { content: "ƒ"; flex: none; width: 16px; color: var(--ui-accent); font-style: italic; text-align: center; }
 .class-tree-badge {
   display: inline-flex; align-items: center; flex: none; margin-left: 6px; padding: 1px 8px;
-  border: 1px solid var(--ui-border); border-radius: 999px; background: var(--ui-surface-2);
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-surface-2);
   color: var(--ui-text-muted); font-size: 11px; line-height: 1.5;
 }
 .class-tree-count { margin-left: auto; font-variant-numeric: tabular-nums; }
@@ -1301,7 +1300,7 @@
 }
 .class-tree-filter-btn {
   min-height: 36px; padding: 0 12px;
-  border: 1px solid var(--ui-border); border-radius: 999px;
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm);
   background: var(--ui-surface-2); color: var(--ui-text-muted);
   font-size: var(--ui-font-sm); cursor: pointer; touch-action: manipulation;
 }
@@ -1328,7 +1327,7 @@
 .class-tree-load-more-btn { width: calc(100% - 16px); margin: 8px; min-height: 40px; border-radius: var(--ui-radius-md); }
 .class-tree-back-root-btn {
   margin: 8px; min-height: 36px; padding: 0 12px; border: 1px solid var(--ui-border);
-  border-radius: 999px; background: var(--ui-surface-2); color: var(--ui-text); cursor: pointer;
+  border-radius: var(--ui-radius-sm); background: var(--ui-surface-2); color: var(--ui-text); cursor: pointer;
 }
 .class-tree-search-empty { padding: 16px; color: var(--ui-text-muted); }
 .product-ui-ready .ui-class-tree-entry {
@@ -1371,7 +1370,7 @@
   min-height: 32px;
   padding: 0 11px;
   border: 1px solid color-mix(in srgb, var(--ui-accent, #1d6954) 38%, var(--ui-border, #33433d));
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: linear-gradient(135deg,
     color-mix(in srgb, var(--ui-accent, #1d6954) 16%, var(--ui-surface-2, #eef1ee)),
     color-mix(in srgb, var(--ui-accent, #1d6954) 6%, var(--ui-surface, #ffffff)));
@@ -1406,7 +1405,7 @@
 }
 .product-ui-ready .ui-toolbar-addr-more {
   padding: 2px 5px;
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: color-mix(in srgb, var(--ui-accent, #1d6954) 18%, transparent);
   color: var(--ui-accent, #1d6954);
   font-size: 0.72em;
@@ -1426,7 +1425,7 @@
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary {
-  min-height: var(--ui-touch); padding: 0 10px; border-radius: 999px; white-space: nowrap;
+  min-height: var(--ui-touch); padding: 0 10px; border-radius: var(--ui-radius-sm); white-space: nowrap;
 }
 .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary:hover { background: var(--ui-surface-2); }
 .product-ui-ready .ui-decompile-notice-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1458,7 +1457,9 @@
 .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-height: 40px; min-width: 40px; }
 @media (max-width: 899px) {
   .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { max-width: none; flex: 1 1 0; min-width: 0; }
-  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 4; flex-basis: 100%; }
+  /* flex-shrink 0: the tabs always take their own row. When they could shrink,
+     a head without actions placed them on top of the title (REG-UI-DESIGN-EVIDENCE-HEAD). */
+  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 4; flex: 1 0 100%; }
   .product-ui-ready .ui-workspace-head .ui-screen-subtitle { display: none; }
   .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: var(--ui-font-md); }
   /* Keep the complete sample name (_apply_damage on a 320px phone)
@@ -1708,7 +1709,7 @@
   align-items: center;
   padding: 2px 8px;
   border: 1px solid var(--ui-border, var(--separator, #d5ddd8));
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-accent-soft, var(--accent-soft, #e2f1eb));
   color: var(--ui-accent-strong, var(--accent, #11503f));
   font-size: var(--ui-font-xs, 0.75rem);
@@ -1795,7 +1796,7 @@
 .beginner-active-card .beginner-glossary-chip {
   padding: 2px 8px;
   border: 1px solid var(--ui-border, var(--separator, #d5ddd8));
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-surface, var(--surface, #ffffff));
   color: var(--ui-accent-strong, var(--accent, #11503f));
   font-size: var(--ui-font-xs, 0.75rem);
@@ -1812,7 +1813,7 @@
   display: inline-block;
   padding: 0 6px;
   border: 1px solid var(--ui-border);
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-surface-2);
   color: var(--ui-text-muted);
   font-size: var(--ui-font-xs);
@@ -1851,7 +1852,7 @@
 .patch-studio .patch-preview {
   margin: 0 16px 8px;
   border: 0.5px solid var(--separator);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-md);
   overflow-x: auto;
   font-size: 12.5px;
   background: var(--surface);
@@ -1874,7 +1875,7 @@
 .patch-studio .patch-row.same .patch-before { text-decoration: none; }
 .patch-studio .patch-hex { color: #c96f00; }
 .patch-studio .patch-warnings { margin: 0 16px; display: grid; gap: 6px; }
-.patch-studio .patch-warn { padding: 7px 10px; border-radius: 8px; font-size: 12.5px; white-space: pre-wrap; background: var(--fill); }
+.patch-studio .patch-warn { padding: 7px 10px; border-radius: var(--ui-radius-md); font-size: 12.5px; white-space: pre-wrap; background: var(--fill); }
 .patch-studio .patch-warn.warn { background: rgb(255 149 0 / 0.16); }
 .patch-studio .patch-warn.danger { background: rgb(255 59 48 / 0.16); color: var(--danger); font-weight: 600; }
 .patch-studio .patch-actions { margin-top: 8px; }
@@ -1906,7 +1907,7 @@
 .rows .inline-patch-status.bad { color: var(--danger); font-weight: 700; }
 .rows .inline-patch-hint {
   position: absolute; z-index: 7; right: 8px; max-width: 760px;
-  padding: 8px 10px; border-radius: 10px;
+  padding: 8px 10px; border-radius: var(--ui-radius-md);
   background: var(--surface); color: var(--label);
   box-shadow: var(--shadow); border: 0.5px solid var(--separator);
   font-size: 12.5px; line-height: 1.5; display: grid; gap: 4px;
