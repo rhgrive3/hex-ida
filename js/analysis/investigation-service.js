@@ -564,6 +564,7 @@ export class InvestigationService {
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
     this.fileBackedInput = null;
+    this._stringScanState = null;
     this.cacheGeneration++;
   }
 
@@ -732,7 +733,13 @@ export class InvestigationService {
     if (state.rows?.complete === true || state.rows?.canContinue === false) return Promise.resolve(state.rows);
     const profile = budgetProfileKey(state.config);
     const seq = `${state.cursor.regionIndex}:${state.cursor.byteOffset}`;
-    return this.#shared(`strings-continue:${epoch}:${profile}:${seq}`, async (signal) => {
+    const sharedKey = `strings-continue:${epoch}:${profile}:${seq}`;
+    for (const [k, entry] of this.shared) {
+      if (k.startsWith('strings-continue:') && k !== sharedKey && entry?.settled === true) {
+        this.shared.delete(k);
+      }
+    }
+    return this.#shared(sharedKey, async (signal) => {
       const prevLen = state.table.length;
       const prevRegions = state.cursor.regionIndex;
       let res = null;
@@ -868,7 +875,12 @@ export class InvestigationService {
   collectShapes(options = {}) {
     const epoch = this.#syncEpoch();
     if (this.app.shapes) return Promise.resolve(this.app.shapes);
-    return this.#shared(`shapes:${epoch}`, (signal) => {
+    const sharedKey = `shapes:${epoch}`;
+    const settled = this.shared.get(sharedKey);
+    if (settled?.settled && (settled.value == null || settled.value.complete === false)) {
+      this.shared.delete(sharedKey);
+    }
+    return this.#shared(sharedKey, (signal) => {
       const optionsObj = {
         signal,
         onProgress:(p) => progress(options, p),
@@ -882,7 +894,12 @@ export class InvestigationService {
 
   ensureMetadata(options = {}) {
     const epoch = this.#syncEpoch();
-    return this.#shared(`metadata:${epoch}`, async (signal) => {
+    const sharedKey = `metadata:${epoch}`;
+    const settled = this.shared.get(sharedKey);
+    if (settled?.settled && settled.value?.complete === false) {
+      this.shared.delete(sharedKey);
+    }
+    return this.#shared(sharedKey, async (signal) => {
       abortIfNeeded(signal);
       const sliceIndex = strictInteger(storeValue(this.app, 'sliceIndex'), -1);
       const work = [];

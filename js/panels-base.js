@@ -2048,6 +2048,29 @@ function makeAccessScanner(app, region, signal = null) {
  * 自動解析ですでに決着していればそれを使い、なければその場で決めにいく。
  * 同じ目的を開き直すたびに逆アセンブルし直さないよう、結果は取っておく。
  */
+const PINNED_CACHE_MAX_ENTRIES = 128;
+const ROLE_CACHE_MAX_ENTRIES = 4096;
+
+function lruGet(map, key) {
+  if (!map || !map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+function lruSet(map, key, value, maxEntries, canEvict = null) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size <= maxEntries) return;
+  for (const [k, v] of map) {
+    if (map.size <= maxEntries) break;
+    if (k === key) continue;
+    if (canEvict && !canEvict(v)) continue;
+    map.delete(k);
+  }
+}
+
 async function pinnedFor(app, goal, ctx) {
   if (!goal) return null;
   const cxxFields = cxxMemberIndexForApp(app);
@@ -2064,7 +2087,7 @@ async function pinnedFor(app, goal, ctx) {
     goal.id, goal.text, app.backend?.gen ?? 0, app.sliceIndex ?? 0, region?.id ?? null,
     app.symbols.gen, cxxFields?.snapshotId, cxxFields?.revision,
   ]);
-  let entry = app.pinnedCache.get(key);
+  let entry = lruGet(app.pinnedCache, key);
   if (!entry) {
     if (ctx.box) ctx.box.say(pick('値を 1 つに絞り込んでいます…', 'Narrowing down to one value…'));
     const sharedController = new AbortController();
@@ -2122,7 +2145,7 @@ async function pinnedFor(app, goal, ctx) {
       }
     })();
     entry = { promise, controller: sharedController, waiters: 0, settled: false };
-    app.pinnedCache.set(key, entry);
+    lruSet(app.pinnedCache, key, entry, PINNED_CACHE_MAX_ENTRIES, (e) => e.settled && e.waiters === 0);
     promise.then(() => {
       entry.settled = true;
       if ((sharedController.signal.aborted || retryableFailure) && app.pinnedCache.get(key) === entry) {
@@ -4690,7 +4713,7 @@ function roleSketchFor(app, addr) {
   if (!program || addr == null) return null;
   if (!program.roleCache) program.roleCache = new Map();
   const key = addr.toString();
-  if (program.roleCache.has(key)) return program.roleCache.get(key);
+  if (program.roleCache.has(key)) return lruGet(program.roleCache, key);
   let role = null;
   try {
     role = sketchRole({
@@ -4698,7 +4721,7 @@ function roleSketchFor(app, addr) {
       fields: app.fields, strings: app.stringIndex || [],
     });
   } catch { role = null; }        // 下見でつまずいても、一覧そのものは出す
-  program.roleCache.set(key, role);
+  lruSet(program.roleCache, key, role, ROLE_CACHE_MAX_ENTRIES);
   return role;
 }
 
