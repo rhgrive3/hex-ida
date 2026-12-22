@@ -535,6 +535,27 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         const boundary = unsupportedInstructionBoundary(bytecode, pos, opcode);
         pos = boundary.nextOffset;
         mnemonic = opcode === 0x43 ? 'f32.const' : opcode === 0x44 ? 'f64.const' : `wasm_op_0x${opcode.toString(16)}`;
+        if (boundary.complete && opcode === 0x43) {
+          const dv = new DataView(bytecode.buffer, bytecode.byteOffset + opOffset + 1, 4);
+          const rawBits = dv.getUint32(0, true);
+          const floatValue = dv.getFloat32(0, true);
+          producedValues.push({
+            bits: 32,
+            type: { kind: 'float', widthBits: 32, format: 'binary32' },
+            constantBits: `0x${rawBits.toString(16).padStart(8, '0')}`,
+            constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
+          });
+        } else if (boundary.complete && opcode === 0x44) {
+          const dv = new DataView(bytecode.buffer, bytecode.byteOffset + opOffset + 1, 8);
+          const rawBits = dv.getBigUint64(0, true);
+          const floatValue = dv.getFloat64(0, true);
+          producedValues.push({
+            bits: 64,
+            type: { kind: 'float', widthBits: 64, format: 'binary64' },
+            constantBits: `0x${rawBits.toString(16).padStart(16, '0')}`,
+            constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
+          });
+        }
         completeness = 'partial';
         unknownEffects.push({ category:'other', reason:`unsupported-opcode-0x${opcode.toString(16)}` });
         unknownEffects.push({
@@ -548,7 +569,6 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
       }
     }
 
-    if (stoppedOnUnsupported) drafts.length = 0;
     budget.chargeValues(consumedValues.length + producedValues.length - preChargedValues);
     const origin = createOriginSet({ operationIds: [opId], byteRanges: [{ start: instructionBase + opOffset, end: instructionBase + pos }] });
     drafts.push({ frontendId:'wasm', frontendSemanticVersion:'1.0.0', profileId:wasmModule.vmSpecEdition, methodId, operationId:opId, bytecodeOffset:opOffset, opcode, mnemonic, consumedValues, producedValues, locationReads, locationWrites, memoryEffects, callEffects, controlEffects, possibleExceptions, origin, completeness, unknownEffects, compare });

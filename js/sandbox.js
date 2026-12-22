@@ -81,11 +81,27 @@ const WORKER_PRELUDE = String.raw`
   const nativeImportScripts = globalThis.importScripts.bind(globalThis);
   const nativePostMessage = globalThis.postMessage.bind(globalThis);
   const nativeStructuredClone = globalThis.structuredClone.bind(globalThis);
+  const nativeClose = typeof globalThis.close === 'function' ? globalThis.close.bind(globalThis) : (() => {});
   const NativeObjectPrototype = Object.prototype;
   const NativeSet = Set;
   const NativeMap = Map;
   const NativePromise = Promise;
+  const nativePromiseResolve = Promise.resolve.bind(Promise);
   const NativeError = Error;
+  const NativeBigInt = BigInt;
+  const nativeBigIntToString = Function.prototype.call.bind(BigInt.prototype.toString);
+  const NativeString = String;
+  const nativeStringSlice = Function.prototype.call.bind(String.prototype.slice);
+  const nativeStringToUpperCase = Function.prototype.call.bind(String.prototype.toUpperCase);
+  const nativeStringPadStart = Function.prototype.call.bind(String.prototype.padStart);
+  const NativeBlob = typeof Blob === 'function' ? Blob : null;
+  const nativeCreateObjectURL = typeof URL === 'function' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL.bind(URL) : null;
+  const nativeRevokeObjectURL = typeof URL === 'function' && typeof URL.revokeObjectURL === 'function' ? URL.revokeObjectURL.bind(URL) : null;
+  const nativeObjectCreate = Object.create.bind(Object);
+  const nativeObjectFreeze = Object.freeze.bind(Object);
+  const nativeObjectDefineProperty = Object.defineProperty.bind(Object);
+  const NativeProxy = Proxy;
+  const nativeNumberIsSafeInteger = Number.isSafeInteger.bind(Number);
   const nativeMathMin = Math.min.bind(Math);
   const nativeArrayIsArray = Array.isArray.bind(Array);
   const nativeArrayBufferIsView = ArrayBuffer.isView.bind(ArrayBuffer);
@@ -119,7 +135,7 @@ const WORKER_PRELUDE = String.raw`
     'fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest', 'Worker',
     'SharedWorker', 'importScripts', 'WebTransport', 'BroadcastChannel'
   ]) {
-    try { Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false }); }
+    try { nativeObjectDefineProperty(globalThis, name, { value: undefined, writable: false, configurable: false }); }
     catch { try { globalThis[name] = undefined; } catch {} }
   }
 
@@ -170,16 +186,23 @@ const WORKER_PRELUDE = String.raw`
       // enumerable own properties. Opaque cloneables (Blob/File/Error/etc.)
       // may carry hidden payload and therefore fail closed.
       if (!nativeArrayIsArray(x)) {
-        const proto = nativeGetPrototypeOf(x);
+        let proto;
+        try { proto = nativeGetPrototypeOf(x); }
+        catch { return OUTPUT_MAX_BYTES + 1; }
         if (proto !== NativeObjectPrototype && proto !== null) return OUTPUT_MAX_BYTES + 1;
       }
-      const keys=nativeKeys(x); bytes += keys.length * 8;
+      let keys;
+      try { keys = nativeKeys(x); }
+      catch { return OUTPUT_MAX_BYTES + 1; }
+      bytes += keys.length * 8;
       // The key scan is capped for measurer work, but an uncapped tail must
       // never look small: anything beyond the cap is unmeasurable, so the
       // whole message fails closed instead of bypassing the byte budget.
       if (keys.length > 2048) return OUTPUT_MAX_BYTES + 1;
       for (let i=0;i<keys.length;i++) {
-        const descriptor=nativeDescriptor(x,keys[i]);
+        let descriptor;
+        try { descriptor = nativeDescriptor(x,keys[i]); }
+        catch { return OUTPUT_MAX_BYTES + 1; }
         // Structured clone reads enumerable properties. An accessor can return
         // one value while measuring and a different value while cloning, so it
         // cannot provide stable byte authority and must fail closed.
@@ -192,13 +215,15 @@ const WORKER_PRELUDE = String.raw`
   };
   const outputLimit = (message) => {
     const now=nativeNow(); if (now-outputWindow >= 1000) { outputWindow=now; outputWindowCount=0; }
-    const bytes=outputSize(message);
+    let bytes;
+    try { bytes = outputSize(message); }
+    catch { bytes = OUTPUT_MAX_BYTES + 1; }
     outputMessages++; outputWindowCount++; outputBytes+=bytes;
     return bytes > OUTPUT_MAX_BYTES || outputMessages > OUTPUT_MAX_MESSAGES || outputBytes > OUTPUT_MAX_BYTES || outputWindowCount > OUTPUT_MAX_PER_SECOND;
   };
   const send = (message) => {
     try {
-      if (!controlPostMessage) throw new Error('sandbox control channel is not ready');
+      if (!controlPostMessage) throw new NativeError('sandbox control channel is not ready');
       controlPostMessage(message);
     } catch {
       // A structured-clone failure on the original payload (for example a
@@ -209,14 +234,14 @@ const WORKER_PRELUDE = String.raw`
       try {
         if (controlPostMessage) controlPostMessage({ t: 'error', error: 'sandbox制御メッセージを送信できませんでした。' });
       } catch {}
-      try { close(); } catch {}
+      try { nativeClose(); } catch {}
     }
   };
   const sendOutput = (message) => {
     const envelope = { t: 'userOutput', value: message };
     if (outputLimit(envelope)) {
       send({t:'outputLimit', error:'sandbox output budget exceeded'});
-      try { close(); } catch {}
+      try { nativeClose(); } catch {}
       return;
     }
     // Public postMessage is user output only. It never enters the privileged
@@ -321,7 +346,7 @@ const WORKER_PRELUDE = String.raw`
     send({ t: 'rpc', id, method, args: prepared.args });
   });
 
-  const emulatorProxy = (id) => Object.freeze({
+  const emulatorProxy = (id) => nativeObjectFreeze({
     id,
     setup: (addr, args = []) => rpc('emulatorSetup', [id, addr, args]),
     step: () => rpc('emulatorStep', [id]),
@@ -338,14 +363,14 @@ const WORKER_PRELUDE = String.raw`
     destroy: () => rpc('emulatorDestroy', [id]),
   });
 
-  const makeHex = () => new Proxy(Object.create(null), {
+  const makeHex = () => new NativeProxy(nativeObjectCreate(null), {
     get(_target, prop) {
       if (typeof prop !== 'string' || prop === 'then' || prop === '__proto__' || prop === 'constructor') return undefined;
-      if (prop === 'hex') return (value, pad = 8) => '0x' + BigInt(value).toString(16).toUpperCase().padStart(pad, '0');
+      if (prop === 'hex') return (value, pad = 8) => '0x' + nativeStringPadStart(nativeStringToUpperCase(nativeBigIntToString(NativeBigInt(value), 16)), pad, '0');
       if (prop === 'emulator') {
         return async (addr = null, args = [], options = null) => {
           const created = await rpc('emulatorCreate', options == null ? [addr, args] : [addr, args, options]);
-          if (!created || !created.id) throw new Error('エミュレータを作れませんでした。');
+          if (!created || !created.id) throw new NativeError('エミュレータを作れませんでした。');
           return emulatorProxy(created.id);
         };
       }
@@ -358,7 +383,7 @@ const WORKER_PRELUDE = String.raw`
     const message = { t: 'print', args };
     if (outputLimit(message)) {
       send({t:'outputLimit', error:'sandbox output budget exceeded'});
-      try { close(); } catch {}
+      try { nativeClose(); } catch {}
       return;
     }
     send(message);
@@ -369,23 +394,23 @@ const WORKER_PRELUDE = String.raw`
   let cumulativeMetadataBytes = 0;
   let discoveryFailed = false;
   let discoveryFailureReason = '';
-  const registrar = Object.freeze({ plugin(def) {
-    if (!def || typeof def.run !== 'function') throw new Error('run（実行する処理）がありません。');
+  const registrar = nativeObjectFreeze({ plugin(def) {
+    if (!def || typeof def.run !== 'function') throw new NativeError('run（実行する処理）がありません。');
     if (defs.length >= MAX_PLUGIN_DEFINITIONS) {
       discoveryFailed = true;
       discoveryFailureReason = 'プラグイン定義数の上限（' + MAX_PLUGIN_DEFINITIONS + '件）を超えました。';
-      throw new Error(discoveryFailureReason);
+      throw new NativeError(discoveryFailureReason);
     }
-    const name = String(def.name || '名前のないプラグイン').slice(0, 80);
-    const description = String(def.description || '').slice(0, 200);
+    const name = nativeStringSlice(NativeString(def.name || '名前のないプラグイン'), 0, 80);
+    const description = nativeStringSlice(NativeString(def.description || ''), 0, 200);
     const itemBytes = (name.length + description.length) * 2;
     if (cumulativeMetadataBytes + itemBytes > MAX_PLUGIN_METADATA_BYTES) {
       discoveryFailed = true;
       discoveryFailureReason = 'プラグイン定義メタデータサイズの上限（' + MAX_PLUGIN_METADATA_BYTES + 'バイト）を超えました。';
-      throw new Error(discoveryFailureReason);
+      throw new NativeError(discoveryFailureReason);
     }
     cumulativeMetadataBytes += itemBytes;
-    defs.push(def);
+    nativeArrayPush(defs, def);
   } });
 
   const loadUserFactory = (source, params, asyncFactory, sourceURL) => {
@@ -393,27 +418,27 @@ const WORKER_PRELUDE = String.raw`
     try { delete globalThis[key]; } catch {}
     const declaration = '"use strict";\nglobalThis.' + key + ' = '
       + (asyncFactory ? 'async ' : '') + 'function(' + params + ') { "use strict";\n'
-      + String(source) + '\n};\n//# sourceURL=' + sourceURL + '\n';
-    const blob = new Blob([declaration], { type: 'text/javascript' });
-    const url = URL.createObjectURL(blob);
+      + NativeString(source) + '\n};\n//# sourceURL=' + sourceURL + '\n';
+    const blob = new NativeBlob([declaration], { type: 'text/javascript' });
+    const url = nativeCreateObjectURL(blob);
     try {
       // importScripts evaluates a distinct classic Script. The user factory can
       // see the worker global, but cannot capture this IIFE's lexical bindings.
       nativeImportScripts(url);
     } finally {
-      URL.revokeObjectURL(url);
+      nativeRevokeObjectURL(url);
     }
     const factory = globalThis[key];
     try { delete globalThis[key]; } catch {}
-    if (typeof factory !== 'function') throw new Error('ユーザーコードを安全に読み込めませんでした。');
+    if (typeof factory !== 'function') throw new NativeError('ユーザーコードを安全に読み込めませんでした。');
     return factory;
   };
 
   const onControlMessage = (e) => {
     const m = e.data || {};
-    if (m.t !== 'rpcResult' || !Number.isSafeInteger(m.id) || m.id <= 0) {
+    if (m.t !== 'rpcResult' || !nativeNumberIsSafeInteger(m.id) || m.id <= 0) {
       send({ t: 'error', error: '不正なsandbox制御メッセージです。' });
-      try { close(); } catch {}
+      try { nativeClose(); } catch {}
       return;
     }
     const p = nativeMapGet(waiting, m.id);
@@ -422,20 +447,26 @@ const WORKER_PRELUDE = String.raw`
     m.error ? p.reject(new NativeError(m.error)) : p.resolve(m.value);
   };
 
-  const errorText = (err) => String(err && err.message ? err.message : err).slice(0, MAX_ERROR_LENGTH);
+  const errorText = (err) => {
+    try {
+      return nativeStringSlice(NativeString(err && err.message ? err.message : err), 0, MAX_ERROR_LENGTH);
+    } catch {
+      return 'sandbox error';
+    }
+  };
 
   self.onmessage = (e) => {
     const m = e.data || {};
     const control = e.ports && e.ports[0];
     if (m.t !== 'start' || !control || controlPostMessage) {
-      try { close(); } catch {}
+      try { nativeClose(); } catch {}
       return;
     }
     controlPostMessage = control.postMessage.bind(control);
     control.onmessage = onControlMessage;
     control.start();
     self.onmessage = null;
-    Promise.resolve(__hexRun()).catch((err) => {
+    nativePromiseResolve(__hexRun()).catch((err) => {
       send({ t: 'error', error: errorText(err) });
     });
   };

@@ -62,16 +62,17 @@ export function parseWasm(bytes, options = {}) {
     || descriptor?.indexType === 0x7e
     || (Number.isSafeInteger(descriptor?.flags) && (descriptor.flags & 0x04) !== 0)
   );
-  const importedTables = (module.imports || [])
-    .filter((entry) => entry?.desc?.kind === 1)
-    .map((entry) => entry.desc);
-  const importedMemories = (module.imports || [])
-    .filter((entry) => entry?.desc?.kind === 2)
-    .map((entry) => entry.desc);
-  const importedGlobals = (module.imports || [])
-    .filter((entry) => entry?.desc?.kind === 3)
-    .map((entry) => entry.desc);
-  const importedFunctions = (module.imports || []).filter((entry) => entry?.desc?.kind === 0);
+  const importedTables = [];
+  const importedMemories = [];
+  const importedGlobals = [];
+  const importedFunctions = [];
+  for (const entry of module.imports || []) {
+    const kind = entry?.desc?.kind;
+    if (kind === 0) importedFunctions.push(entry);
+    else if (kind === 1) importedTables.push(entry.desc);
+    else if (kind === 2) importedMemories.push(entry.desc);
+    else if (kind === 3) importedGlobals.push(entry.desc);
+  }
   const functionCount = importedFunctions.length + (module.functions?.length || 0);
   const allTables = [...importedTables, ...(module.tables || [])];
   const allMemories = [...importedMemories, ...(module.memories || [])];
