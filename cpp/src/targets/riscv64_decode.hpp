@@ -22,6 +22,7 @@ typedef enum HexRiscv64Kind {
   HEX_RISCV64_KIND_OP_32 = 11,
   HEX_RISCV64_KIND_SYSTEM = 12,
   HEX_RISCV64_KIND_RVC_COMPRESSED = 13,
+  HEX_RISCV64_KIND_AMO = 14,
 } HexRiscv64Kind;
 
 typedef enum HexRiscv64DecompCap {
