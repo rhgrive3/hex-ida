@@ -32,7 +32,6 @@ function __programStringRanges() {
   return ranges;
 }
 
-// The JS and WASM paths of scanProgram both project these tags and filter
-// supplemental references inline. No second pass over instructions is needed.
-workerIndexPolicy.stringRanges = __programStringRanges;
-workerIndexPolicy.canonicalKinds = true;
+function getProgramScanMeta(args) {
+  return getScanMeta(args, __programStringRanges());
+}

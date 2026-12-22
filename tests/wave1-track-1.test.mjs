@@ -272,7 +272,7 @@ describe('Wave 1 Track 1 — Issue 3: worker-data-in-code-fix.js cumulative budg
       guessFunctions: async () => ({ starts: [] }),
       runSearch: async () => ({ results: [] }),
       findXrefs: async () => ({ results: [] }),
-      scanProgram: async (args) => onScan(args, regions.get(args.regionId)),
+      scanProgramWithLoopProvenance: onScan,
     };
     vm.runInNewContext(source, sandbox);
     return sandbox;
@@ -337,7 +337,7 @@ describe('Wave 1 Track 1 — Issue 3: worker-data-in-code-fix.js cumulative budg
       },
     });
 
-    const out = await sandbox.scanProgram({ regionId: 'text' });
+    const out = await sandbox.scanProgramDataInCode({ regionId: 'text' });
     assert.equal(observedLimits.length, 2, 'must scan both code spans');
     assert.ok(observedLimits[1].callLimit < observedLimits[0].callLimit, 'second span callLimit must reflect cumulative bytes already consumed');
     assert.ok(observedLimits[1].refLimit < observedLimits[0].refLimit, 'second span refLimit must reflect cumulative bytes already consumed');
@@ -388,7 +388,7 @@ describe('Wave 1 Track 1 — Issue 3: worker-data-in-code-fix.js cumulative budg
       },
     });
 
-    const out = await sandbox.scanProgram({ regionId: 'text' });
+    const out = await sandbox.scanProgramDataInCode({ regionId: 'text' });
     assert.deepEqual(seenSpans, [
       { vmAddr: 0x1000n, fileOffset: 0x200n, size: 4n },
       { vmAddr: 0x1008n, fileOffset: 0x208n, size: 0x18n },
@@ -430,7 +430,7 @@ describe('Wave 1 Track 1 — Issue 3: worker-data-in-code-fix.js cumulative budg
       },
     });
 
-    const out = await sandbox.scanProgram({ regionId: 'text' });
+    const out = await sandbox.scanProgramDataInCode({ regionId: 'text' });
     assert.deepEqual(seenSpans, [
       { vmAddr: 0x1000n, size: 4n },
       { vmAddr: 0x1008n, size: 8n },

@@ -261,7 +261,7 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
       getChunk: async () => ({}),
       scanProgram: async () => ({}),
       findXrefs: async () => ({ results: [] }),
-      guessFunctions: async () => guessResult,
+      guessFunctionsHardened: async () => guessResult,
       runSearch: async () => ({ results: [] }),
     });
     ctx.globalThis = ctx;
@@ -287,7 +287,7 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
       [0x94000010],
     );
 
-    const out = await ctx.guessFunctions({ regionId: 'text' });
+    const out = await ctx.guessFunctionsDataInCode({ regionId: 'text' });
     assert.ok(out.starts instanceof ctx.BigUint64Array || out.starts instanceof BigUint64Array);
     assert.deepEqual(Array.from(out.starts), [0x1000n, 0x1020n, 0x1080n]);
     assert.equal(out.__transfer.length, 2);
@@ -299,7 +299,7 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
   it('sets __transfer to [filtered.buffer] when original __transfer is absent', async () => {
     const starts = new BigUint64Array([0x1000n, 0x1024n, 0x1080n]);
     const ctx = setupDataInCodeVM({ starts });
-    const out = await ctx.guessFunctions({ regionId: 'text' });
+    const out = await ctx.guessFunctionsDataInCode({ regionId: 'text' });
     assert.deepEqual(Array.from(out.starts), [0x1000n, 0x1080n]);
     assert.equal(out.__transfer.length, 1);
     assert.equal(out.__transfer[0], out.starts.buffer);
@@ -307,13 +307,13 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
 
   it('preserves plain Array behavior and passes through unsupported starts types untouched', async () => {
     const ctxArr = setupDataInCodeVM({ starts: [0x1000n, 0x1024n, 0x1080n] });
-    const outArr = await ctxArr.guessFunctions({ regionId: 'text' });
+    const outArr = await ctxArr.guessFunctionsDataInCode({ regionId: 'text' });
     assert.ok(Array.isArray(outArr.starts));
     assert.deepEqual(outArr.starts, [0x1000n, 0x1080n]);
 
     const other = new Uint32Array([1, 2, 3]);
     const ctxOther = setupDataInCodeVM({ starts: other });
-    const outOther = await ctxOther.guessFunctions({ regionId: 'text' });
+    const outOther = await ctxOther.guessFunctionsDataInCode({ regionId: 'text' });
     assert.equal(outOther.starts, other);
   });
 });

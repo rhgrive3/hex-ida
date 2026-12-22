@@ -193,21 +193,22 @@ function errText(err) {
 }
 
 async function handle(msg) {
+  const ops = typeof workerOperations === 'undefined' ? rawWorkerOperations : workerOperations;
   switch (msg.t) {
     case 'open':    return openFile(msg.file, msg);
     case 'setRegions': return setRegions(msg.regions);
-    case 'chunk':   return getChunk(msg);
-    case 'search':  return runSearch(msg);
+    case 'chunk':   return ops.getChunk(msg);
+    case 'search':  return ops.runSearch(msg);
     case 'probe':   return probeCapstone();
     case 'analyze': return analyzeSlice(msg);
     case 'strings': return scanStrings(msg);
-    case 'xrefs':   return findXrefs(msg);
+    case 'xrefs':   return ops.findXrefs(msg);
     case 'readAt':  return readAtAddress(msg);
-    case 'guessFunctions': return guessFunctions(msg);
-    case 'scanProgram': return scanProgram(msg);
+    case 'guessFunctions': return ops.guessFunctions(msg);
+    case 'scanProgram': return ops.scanProgram(msg);
     case 'fieldAccess': return findFieldAccess(msg);
     case 'valueShapes': return scanValueShapes(msg);
-    case 'getScanMeta': return getScanMeta(msg);
+    case 'getScanMeta': return ops.getScanMeta(msg);
     case 'classifyExecutableCoverage': return classifyExecutableCoverage(msg);
     default: throw new Error('Unknown request: ' + msg.t);
   }
@@ -215,12 +216,14 @@ async function handle(msg) {
 
 /* ── Worker-private scan caches & streaming helpers (below handle for VM test slice) ── */
 
+// worker-legacy.js can also run standalone, without the production entrypoint.
+const rawWorkerOperations = Object.freeze({
+  getChunk, runSearch, findXrefs, guessFunctions, scanProgram, getScanMeta,
+});
+
 const STREAM_SCAN_BLOCK = 4 * 1024 * 1024;
 const META_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const META_DATA_PTR_CAP = 1_000_000;
-// Standalone consumers keep the raw instruction tags and memory references.
-// The classic worker installs its canonical projection once at startup.
-const workerIndexPolicy = { stringRanges:null, canonicalKinds:false };
 const __metaReadCacheByReq = new Map();
 
 function minBigInt(a, b) {
@@ -2142,7 +2145,7 @@ function functionStartsForRegion(region) {
  *
  * Capstone は通さない。逆アセンブルより桁違いに速いので、数十 MB でも一気に走る。
  */
-async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }, region = regions.get(regionId), entryKills = null) {
+async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }, region = regions.get(regionId), entryKills = null, programRanges = null) {
   if (!region) throw new Error('Unknown region.');
   const total = Number(region.size);
   const words = Math.floor(total / 4);
@@ -2165,9 +2168,10 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   const fnStarts = functionStartsForRegion(region);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
   const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
-  const inlineStringRefFilter = typeof workerIndexPolicy.stringRanges === 'function';
-  const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(workerIndexPolicy.stringRanges()) : null;
-  const inlineCanonicalKinds = workerIndexPolicy.canonicalKinds;
+  // Only a production index requests canonical tags, even with zero string sections.
+  const inlineStringRefFilter = programRanges !== null;
+  const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(programRanges) : null;
+  const inlineCanonicalKinds = inlineStringRefFilter;
   const maybeYield = createYielder(16);
 
   const allocatedBytes = () => callFrom.byteLength + callTo.byteLength + refFrom.byteLength + refTo.byteLength + refKind.byteLength + kinds.byteLength;
@@ -3442,7 +3446,7 @@ async function readAtAddress({ addr, len, text }) {
   return result;
 }
 
-function getScanMeta({ regionId }) {
+function getScanMeta({ regionId }, programRanges = null) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const vmAddr = BigInt(region.vmAddr);
@@ -3455,9 +3459,7 @@ function getScanMeta({ regionId }) {
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const functionStarts = new BigUint64Array(rawStarts.length);
   for (let i = 0; i < rawStarts.length; i++) functionStarts[i] = rawStarts[i];
-  const stringRanges = typeof workerIndexPolicy.stringRanges === 'function'
-    ? buildSortedStringRanges(workerIndexPolicy.stringRanges())
-    : [];
+  const stringRanges = programRanges === null ? [] : buildSortedStringRanges(programRanges);
   return {
     region: {
       id: region.id,

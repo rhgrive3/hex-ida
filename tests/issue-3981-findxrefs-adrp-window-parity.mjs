@@ -77,8 +77,8 @@ async function runFixture(words, { starts = [] } = {}) {
     slices = [{ regions: [__region], functionStarts: Array.from(__starts, (x) => BigInt(x)) }];
     currentEpoch = 0;
   `, context);
-  const scan = await vm.runInContext(`scanProgram({ regionId:'code', requestId:null, epoch:0 })`, context);
-  const xrefs = await vm.runInContext(`findXrefs({ regionId:'code', target:0x1100n, limit:100, requestId:null, epoch:0 })`, context);
+  const scan = await vm.runInContext(`scanProgramWithLoopProvenance({ regionId:'code', requestId:null, epoch:0 })`, context);
+  const xrefs = await vm.runInContext(`findXrefsLoopSafe({ regionId:'code', target:0x1100n, limit:100, requestId:null, epoch:0 })`, context);
   const scanCount = Number(scan.refCount ?? 0);
   const scanHits = Array.from(scan.refTo.subarray(0, scanCount)).filter((x) => BigInt(x) === TARGET).length;
   const xrefHits = (xrefs.results || []).filter((x) => x.kind !== 'branch').length;

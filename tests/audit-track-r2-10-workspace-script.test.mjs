@@ -79,8 +79,8 @@ test('P1-1: findXrefsDataInCode adds delta / 4n to row for 2nd and subsequent co
     functionStartsForRegion: () => [],
     readRange: async () => new Uint8Array(0),
     Words: { isCallImm: () => false, isBranchImm: () => false, branchImm26: () => null },
-    findXrefs: async ({ regionId }, sub) => {
-      assert.ok(sub, 'private sub-region must exist during __dicFindXrefs');
+    findXrefsLoopSafe: async ({ regionId }, sub) => {
+      assert.ok(sub, 'private sub-region must exist during findXrefsLoopSafe');
       assert.equal(regions.get(regionId), baseRegion);
       assert.equal(regions.size, 1, 'a span must never become visible to other requests');
       const idx = callIndex++;
@@ -109,7 +109,7 @@ test('P1-1: findXrefsDataInCode adds delta / 4n to row for 2nd and subsequent co
 
   vm.runInNewContext(WORKER_DIC_SOURCE, ctx);
 
-  const out = await ctx.findXrefs({ regionId: 'text', target: 0x2000n, limit: 100 });
+  const out = await ctx.findXrefsDataInCode({ regionId: 'text', target: 0x2000n, limit: 100 });
   assert.equal(out.cancelled, false);
   assert.equal(out.results.length, 4);
 

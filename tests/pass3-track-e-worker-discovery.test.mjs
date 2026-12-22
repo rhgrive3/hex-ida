@@ -357,12 +357,12 @@ test('P3-S10-002: findXrefs invalidates provenance on LDP reg2, pre/post writeba
     ['STXR exclusive store statusReg', [ADRP_X8, STXR_W8_X1_X2, ADD_X0_X8_100]],
   ];
 
-  for (const [stackName, files] of [['findXrefsCanonicalMemory', WORKER_XREF_MEM], ['findXrefsLoopSafe', WORKER_LOOP_SAFE]]) {
+  for (const [stackName, files] of [['findXrefsHardened', WORKER_XREF_MEM], ['findXrefsLoopSafe', WORKER_LOOP_SAFE]]) {
     for (const [label, words] of cases) {
       const ctx = loadWorker(files);
       mountCodeRegion(ctx, words, 0x1000n);
       const res = await vm.runInContext(
-        `findXrefs({ regionId:'code', target:0x1100n, limit:100, requestId:null, epoch:0 })`,
+        `${stackName}({ regionId:'code', target:0x1100n, limit:100, requestId:null, epoch:0 })`,
         ctx,
       );
       assert.equal(res.results.length, 0, `${stackName} (${label}): expected 0 stale xrefs, got ${JSON.stringify(res.results)}`);
@@ -383,15 +383,15 @@ test('P3-S10-003: findXrefs classifies literal-pool loads as load and branches a
   const words = [0x58000080, 0x5c000060, 0x14000002, 0xd503201f, 0x12345678];
 
   for (const [stackName, files] of [
-    ['worker-legacy', WORKER_LEGACY],
-    ['worker-fixes', WORKER_FIXES],
-    ['worker-xref-memory-fix', WORKER_XREF_MEM],
-    ['worker-loop-provenance-fix', WORKER_LOOP_SAFE],
+    ['findXrefs', WORKER_LEGACY],
+    ['findXrefsHardened', WORKER_FIXES],
+    ['findXrefsHardened', WORKER_XREF_MEM],
+    ['findXrefsLoopSafe', WORKER_LOOP_SAFE],
   ]) {
     const ctx = loadWorker(files);
     mountCodeRegion(ctx, words, 0x1000n);
     const res = await vm.runInContext(
-      `findXrefs({ regionId:'code', target:0x1010n, limit:100, requestId:null, epoch:0 })`,
+      `${stackName}({ regionId:'code', target:0x1010n, limit:100, requestId:null, epoch:0 })`,
       ctx,
     );
     assert.equal(res.results.length, 3, `${stackName}: expected 3 xrefs`);

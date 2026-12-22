@@ -4,8 +4,6 @@
  * Production search, memory xrefs and discovery for the classic worker.
  */
 
-const __legacyRunSearch = runSearch;
-const __legacyGuessFunctions = guessFunctions;
 const __activeGuessEpochByReq = new Map();
 // Guard ID: lane2-worker-fixes-002 — keep __activeGuessEpochByReq strictly keyed
 // by requestKey(epoch, requestId) so a bare requestId (e.g. "0:req") cannot
@@ -34,8 +32,8 @@ const __allAscii = (u8) => {
 /* Issue #287: text search must search the bytes that are actually stored in
  * the binary.  ASCII keeps the legacy case-insensitive behaviour; non-ASCII is
  * exact UTF-8 so Japanese/emoji remain byte-accurate across chunk boundaries. */
-runSearch = async function runSearchHardened(args) {
-  if (!args || args.kind !== 'text') return __legacyRunSearch(args);
+async function runSearchHardened(args) {
+  if (!args || args.kind !== 'text') return runSearch(args);
   const region = regions.get(args.regionId);
   if (!region) throw new Error('Unknown region.');
   const results = [];
@@ -99,7 +97,7 @@ runSearch = async function runSearchHardened(args) {
     await yieldToQueue();
   }
   return { results, scanned, capped, cancelled: false };
-};
+}
 
 function __clearPages(pageOf, pageAt) {
   pageOf.fill(null);
@@ -128,8 +126,7 @@ const __XREF_PAIR_WINDOW = Number.MAX_SAFE_INTEGER;
 /* Canonical xref target identity (#5872): bigint, non-negative safe integer,
  * or exact integer numeric string. Structured values must never reach
  * BigInt()'s ToPrimitive: a malformed request gets a hard error instead of
- * aliasing a canonical address and leaking xref evidence. Classic scripts
- * share the worker global scope, so later findXrefs overrides reuse this. */
+ * aliasing a canonical address and leaking xref evidence. */
 // Guard ID: #5872 / lane2-worker-fixes-001 — reject -0 and '-0' directly so
 // the same parser protects all production xref paths.
 // Failing input: -0 or '-0' -> expected throw 'Invalid xref target.'.
@@ -152,7 +149,7 @@ function canonicalAddress(value) {
 
 /* Issue #289: ADRP provenance is local to an uninterrupted definition/use
  * chain.  Register redefinitions and CFG/call boundaries invalidate it. */
-findXrefs = async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, region = regions.get(regionId), entryKills = null) {
+async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, region = regions.get(regionId), entryKills = null) {
   if (!region) throw new Error('Unknown region.');
   const Words = globalThis.Words;
   const want = canonicalAddress(target);
@@ -264,7 +261,7 @@ findXrefs = async function findXrefsHardened({ regionId, target, limit, requestI
     await yieldToQueue();
   }
   return { results:out, cancelled:false, capped:out.length >= cap };
-};
+}
 
 function __mappedDataAddress(slice, addr, codeRegion) {
   if (addr == null) return false;
@@ -368,7 +365,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const relocatedBranchSites = slice?.info?.filetype === 1 ? arm64ObjectBranchRelocationSites(slice.info, region) : null;
   const imageBase = slice && slice.info ? slice.info.textVM : null;
-  const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Set();
+  const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Map();
   const exactMetadata = __addressBitmap(region);
   const directBranches = [];
   const unwind = __addressBitmap(region);
@@ -489,25 +486,6 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       } catch { /* malformed Objective-C metadata is not evidence */ }
     }
 
-    // Some Darwin metadata/vtable layouts store 32-bit offsets from the
-    // image base rather than field-relative displacements. __DATA_CONST,__const
-    // is immutable linker/runtime metadata, but arbitrary 32-bit words in it
-    // are still only candidates. Promote them below only when the code stream
-    // independently proves a fresh boundary after an indirect branch or trap.
-    for (const r of slice.regions || []) {
-      if (r.segment !== '__DATA_CONST' || r.section !== '__const' ||
-          r.size <= 0n || r.size > 32n * 1024n * 1024n) continue;
-      try {
-        const buf = await readMeta(r.fileOffset, Number(r.size));
-        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-        for (let p = 0; p + 4 <= buf.byteLength; p += 4) {
-          const target = imageBase + BigInt(dv.getUint32(p, true));
-          if (target >= lo && target < hi && !(target & 3n)) imageRelativeCodeCandidates.add(target);
-        }
-      } catch { /* malformed metadata is not evidence */ }
-      if (cancelled(requestId, epoch)) break;
-    }
-
     // Apple runtimes frequently store code references as signed 32-bit
     // offsets relative to the metadata field. Treat them as candidates only;
     // the code scan below must independently confirm an actual boundary.
@@ -517,13 +495,28 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       const relativeMetadata = sec === '__constg_swiftt' || sec.startsWith('__swift5_') ||
         (sec === '__const' && (r.segment === '__TEXT' || r.segment === '__DATA_CONST'));
       if (!relativeMetadata) continue;
+      // REG-WORKER-PROVENANCE (worker-fixes-hardening.test.mjs): Darwin
+      // __DATA_CONST,__const may also hold raw image offsets. Track table
+      // adjacency within each section and repeated targets across sections
+      // while reading the same words, without rescanning vtables or metadata.
+      const imageOffsets = sec === '__const' && r.segment === '__DATA_CONST';
       try {
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        let previous = null;
         for (let p = 0; p + 4 <= buf.byteLength; p += 4) {
           const delta = dv.getInt32(p, true);
           const target = r.vmAddr + BigInt(p) + BigInt(delta);
           if (target >= lo && target < hi && !(target & 3n)) relativeCodeCandidates.add(target);
+          if (!imageOffsets) continue;
+          const address = imageBase + BigInt(delta >>> 0);
+          if (address < lo || address >= hi || (address & 3n)) {
+            previous = null;
+            continue;
+          }
+          if (previous !== null) imageRelativeCodeCandidates.set(previous, true);
+          imageRelativeCodeCandidates.set(address, previous !== null || imageRelativeCodeCandidates.has(address));
+          previous = address;
         }
       } catch { /* malformed metadata is not evidence */ }
       if (cancelled(requestId, epoch)) break;
@@ -889,8 +882,18 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       structured.add(target);
     }
   }
-  for (const target of imageRelativeCodeCandidates) {
-    if (indirectTerminalStarts.has(target) || trapTerminalStarts.has(target)) structured.add(target);
+  // A BR immediately before a lone raw offset cannot double as independent
+  // evidence. Earlier field-relative and validated vtable entries stay intact.
+  for (const [target, layoutBacked] of imageRelativeCodeCandidates) {
+    if (!indirectTerminalStarts.has(target)) {
+      if (trapTerminalStarts.has(target)) structured.add(target);
+      continue;
+    }
+    if (layoutBacked || exactMetadata.has(target) || unwind.has(target) ||
+        directCalls.has(target) || prologues.has(target) || tailCalls.has(target) ||
+        indirectThunkStarts.has(target) || repeatedThunkStarts.has(target) ||
+        repeatedDirectTailStarts.has(target) || exceptionLandingPads.has(target) ||
+        denseAddressLeafStarts.has(target)) structured.add(target);
   }
   return { data, structured, exactMetadata, directBranches, trapPeriodicGroups, trapStrideGroups, adrpReturnGroups, ehFrameRanges, exceptionLandingPads, interiorFrameSetups, denseAddressLeafStarts, unwind, directCalls, prologues, terminalStarts, indirectTerminalStarts, conditionalTargets, tailCalls, indirectThunkStarts, repeatedThunkStarts, repeatedDirectTailStarts, incomplete: metadataIncomplete, truncationReason: metadataTruncationReason };
 }
@@ -913,9 +916,9 @@ function __minBigInt(a, b) { return a < b ? a : b; }
  */
 async function __budgetedLegacyGuessFunctions(args) {
   const region = regions.get(args.regionId);
-  if (!region || region.size <= __FUNCTION_DIRECT_BYTES) return __legacyGuessFunctions(args);
+  if (!region || region.size <= __FUNCTION_DIRECT_BYTES) return guessFunctions(args);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === args.regionId));
-  if (!slice) return __legacyGuessFunctions(args);
+  if (!slice) return guessFunctions(args);
 
   const cap = Math.min(Number(args.limit) || 400_000, 400_000);
   const originalRegions = slice.regions;
@@ -938,7 +941,7 @@ async function __budgetedLegacyGuessFunctions(args) {
     const tempSlice = { ...slice, regions: [...originalRegions, temp] };
     // REG-WORKER-SCOPE (worker-fixes-hardening.test.mjs): publishing
     // code:fn:0 used to overwrite and delete a real region with that id.
-    const part = await __legacyGuessFunctions(
+    const part = await guessFunctions(
       { ...args, regionId:temp.id, limit:cap }, { region:temp, slice:tempSlice });
     if (!part || part.cancelled) return part || { starts: new BigUint64Array(0), cancelled: true };
 
@@ -1034,7 +1037,7 @@ async function __precollectDataPointers(region, slice, requestId, epoch) {
   return out;
 }
 
-guessFunctions = async function guessFunctionsHardened(args) {
+async function guessFunctionsHardened(args) {
   const region = regions.get(args.regionId);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === args.regionId));
   const reqEpoch = args.epoch ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined);
@@ -1264,4 +1267,4 @@ guessFunctions = async function guessFunctionsHardened(args) {
       }
     }
   }
-};
+}

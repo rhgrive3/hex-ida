@@ -56,7 +56,7 @@ async function xrefsRaw(targetLiteral) {
     slices = [{ regions: [region], functionStarts: [] }];
     currentEpoch = 0;
   `, context);
-  return vm.runInContext(`findXrefs({ regionId:'code', target: (${targetLiteral}), limit:100, requestId:null, epoch:0 })`, context);
+  return vm.runInContext(`findXrefsLoopSafe({ regionId:'code', target: (${targetLiteral}), limit:100, requestId:null, epoch:0 })`, context);
 }
 
 // Canonical primitive identities keep returning the existing xref evidence.

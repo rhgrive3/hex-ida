@@ -15,19 +15,17 @@
 // REG-WORKER-SCOPE (worker-fixes-hardening.test.mjs): never change the
 // global provenance factory. Only internal calls can supply a scan window or
 // prepass entries, through positional arguments outside the worker message.
-const __scanProgramBeforeLoopProvenanceFix = scanProgram;
-const __findXrefsBeforeLoopProvenanceFix = findXrefs;
 
-scanProgram = async function scanProgramWithLoopProvenance(args, region = regions.get(args.regionId)) {
+async function scanProgramWithLoopProvenance(args, region = regions.get(args.regionId)) {
   if (!region) throw new Error('Unknown region.');
   const prepass = await __backwardLoopEntryKills(region, args.requestId, args.epoch);
   if (prepass.cancelled) return { cancelled:true, __transfer:[] };
-  return __scanProgramBeforeLoopProvenanceFix(args, region, prepass.entries);
-};
+  return scanProgram(args, region, prepass.entries, __programStringRanges());
+}
 
-findXrefs = async function findXrefsLoopSafe(args, region = regions.get(args.regionId)) {
+async function findXrefsLoopSafe(args, region = regions.get(args.regionId)) {
   if (!region) throw new Error('Unknown region.');
   const prepass = await __backwardLoopEntryKills(region, args.requestId, args.epoch);
   if (prepass.cancelled) return { results:[], cancelled:true, capped:false };
-  return __findXrefsBeforeLoopProvenanceFix(args, region, prepass.entries);
-};
+  return findXrefsHardened(args, region, prepass.entries);
+}

@@ -158,7 +158,7 @@ const AddressProvenance = loadProvenance();
     return bytes.slice(start, start + length);
   };
   context.WRITES_LOW_REG = Object.create(null);
-  context.findXrefs = async () => ({ results: [], cancelled: false, capped: false });
+  context.__programStringRanges = () => [];
 
   context.scanProgram = async (_args, span, entryKills) => {
     assert.equal(span, region);
@@ -191,7 +191,7 @@ const AddressProvenance = loadProvenance();
     context,
     { filename: 'js/worker-loop-unconditional-fix.js' },
   );
-  const result = await context.scanProgram({ regionId: region.id, requestId: 'issue-6225' });
+  const result = await context.scanProgramWithLoopProvenance({ regionId: region.id, requestId: 'issue-6225' });
   assert.equal(result.pendingEntries, 0, 'same-target inherited/prepass kills must collapse to one consumed entry');
   assert.equal(result.r0, null, 'inherited x0 kill must survive worker composition');
   assert.equal(result.r1, null, 'prepass x1 kill must survive same-target worker composition');

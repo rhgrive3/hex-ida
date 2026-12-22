@@ -228,12 +228,7 @@
     {
       "path": "tests/audit-abi-backend-worker-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - 4. panels-base.js has no broken no-arg cancelSearch() calls and guards showFunctionSummary & showStrings",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-binary-loaders-fixes.test.mjs",
