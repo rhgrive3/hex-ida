@@ -16,6 +16,9 @@ import {
   SESSION_SCHEMA_VERSION,
   HexDbSessionPersistence,
 } from '../js/cache/hexdb/session-persistence.js';
+import {
+  createManualRecoveryPopoverController,
+} from '../js/ui/manual-recovery-popover.js';
 
 function createScratchPersistence(initialDelta) {
   let currentDelta = initialDelta;
@@ -271,4 +274,132 @@ test('T02-4: legacy v1 structOverrides + fat Mach-O fingerprint migrate lossless
   assert.equal(parsed.record.fingerprint.sliceIndex, 1);
   assert.equal(parsed.record.fingerprint.uuid, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
   assert.equal(makeDeltaKey(parsed.record.fingerprint), makeDeltaKey(imp.state.fingerprint));
+});
+
+test('T02-R1-1: manual-recovery-popover setStackSlotOverride keeps same-offset spRel and fpRel entries distinct', () => {
+  const ctrl = createManualRecoveryPopoverController();
+  const r1 = ctrl.setStackSlotOverride({
+    funcVa: '0x100004000',
+    fpRel: false,
+    spOffset: 16,
+    byteSize: 8,
+    type: 'uint64_t',
+    name: 'sp_slot',
+  });
+  const r2 = ctrl.setStackSlotOverride({
+    funcVa: '0x100004000',
+    fpRel: true,
+    spOffset: 16,
+    byteSize: 8,
+    type: 'int64_t',
+    name: 'fp_slot',
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  const slots = ctrl.exportState().stackSlotOverrides;
+  assert.equal(slots.length, 2, `expected 2 distinct (funcVa, fpRel, spOffset) overrides, got ${slots.length}`);
+  assert.deepEqual(slots.map((s) => [s.fpRel, s.name]), [[false, 'sp_slot'], [true, 'fp_slot']]);
+
+  // Updating the same (funcVa, fpRel=false, spOffset=16) replaces only the spRel entry
+  const r3 = ctrl.setStackSlotOverride({
+    funcVa: '0x100004000',
+    fpRel: false,
+    spOffset: 16,
+    byteSize: 4,
+    type: 'uint32_t',
+    name: 'sp_slot_updated',
+  });
+  assert.equal(r3.ok, true);
+  const updated = ctrl.exportState().stackSlotOverrides;
+  assert.equal(updated.length, 2);
+  assert.deepEqual(updated.map((s) => [s.fpRel, s.name]), [[false, 'sp_slot_updated'], [true, 'fp_slot']]);
+});
+
+test('T02-R1-2: stackSlotOverrides object-map keys (<va>:(sp|fp):<offset>) preserve funcVa and fpRel in export-interop and session-persistence', () => {
+  const mapInput = {
+    '0x100004000:sp:16': { spOffset: 16, byteSize: 8, type: 'uint64_t', name: 'fn1_sp' },
+    '0x100004000:fp:16': { spOffset: 16, byteSize: 8, type: 'int64_t', name: 'fn1_fp' },
+    '0x100008000:sp:16': { spOffset: 16, byteSize: 4, type: 'uint32_t', name: 'fn2_sp' },
+  };
+
+  const imp = importHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { name: 'stack-map.bin', format: 'mach-o', sliceIndex: 0 },
+    delta: { stackSlotOverrides: mapInput },
+  });
+  assert.equal(imp.ok, true, `import failed: ${imp.errors.join('; ')}`);
+  assert.equal(imp.state.stackSlotOverrides.length, 3);
+  assert.deepEqual(
+    imp.state.stackSlotOverrides.map((s) => [s.funcVa, s.fpRel, s.spOffset, s.name]),
+    [
+      ['0x100004000', false, 16, 'fn1_sp'],
+      ['0x100004000', true, 16, 'fn1_fp'],
+      ['0x100008000', false, 16, 'fn2_sp'],
+    ],
+  );
+
+  const { persistence, getDelta } = createScratchPersistence({
+    displayHints: {},
+    pinnedMasks: {},
+    manualSegments: [],
+    funcChunks: [],
+    customAbis: [],
+    stackSlotOverrides: { '0x100004000:sp:16': { spOffset: 16, byteSize: 8, type: 'uint64_t', name: 'fn1_sp' } },
+    shiftedPtrs: [],
+  });
+  const mergedRes = persistence.applySessionSnapshot({
+    version: SESSION_SCHEMA_VERSION,
+    binaryKey: 'k-stack-map',
+    v2Delta: {
+      stackSlotOverrides: {
+        '0x100004000:fp:16': { spOffset: 16, byteSize: 8, type: 'int64_t', name: 'fn1_fp' },
+        '0x100008000:sp:16': { spOffset: 16, byteSize: 4, type: 'uint32_t', name: 'fn2_sp' },
+      },
+    },
+  }, { binaryKey: 'k-stack-map' });
+  assert.equal(mergedRes.restored, true);
+  assert.equal(getDelta().stackSlotOverrides.length, 3);
+});
+
+test('T02-R1-3: exportHexDbDeltaBundle normalizes legacy shiftedPtrs key/offset to varKey/shiftOffset for arrays and maps', () => {
+  const arrOut = exportHexDbDeltaBundle({
+    fingerprint: { name: 'exp-shifted.bin' },
+    shiftedPtrs: [{ funcVa: '0x1000', key: 'arg:0', offset: 12, parentType: 'Outer' }],
+  });
+  assert.equal(arrOut.bundle.delta.shiftedPtrs[0].varKey, 'arg:0');
+  assert.equal(arrOut.bundle.delta.shiftedPtrs[0].shiftOffset, 12);
+
+  const mapOut = exportHexDbDeltaBundle({
+    fingerprint: { name: 'exp-shifted-map.bin' },
+    shiftedPtrs: { 'arg:1': { funcVa: '0x2000', key: 'arg:1', offset: 0, parentType: 'Zero' } },
+  });
+  assert.equal(mapOut.bundle.delta.shiftedPtrs['arg:1'].varKey, 'arg:1');
+  assert.equal(mapOut.bundle.delta.shiftedPtrs['arg:1'].shiftOffset, 0);
+});
+
+test('T02-R1-4: session-persistence falls back to legacy key when varKey is empty or whitespace', () => {
+  const { persistence, getDelta } = createScratchPersistence({
+    displayHints: {},
+    pinnedMasks: {},
+    manualSegments: [],
+    funcChunks: [],
+    customAbis: [],
+    stackSlotOverrides: [],
+    shiftedPtrs: [{ funcVa: '0x1000', varKey: '   ', key: 'arg:0', shiftOffset: 8, parentType: 'Base' }],
+  });
+
+  const res = persistence.applySessionSnapshot({
+    version: SESSION_SCHEMA_VERSION,
+    binaryKey: 'k-blank-varkey',
+    v2Delta: {
+      shiftedPtrs: [
+        { funcVa: '0x1000', varKey: 'arg:0', shiftOffset: 8, parentType: 'DupCanonicalShouldSkip' },
+        { funcVa: '0x1000', varKey: '', key: 'arg:1', shiftOffset: 8, parentType: 'DistinctBlankVarKey' },
+      ],
+    },
+  }, { binaryKey: 'k-blank-varkey' });
+
+  assert.equal(res.restored, true);
+  assert.deepEqual(getDelta().shiftedPtrs.map((p) => p.parentType), ['Base', 'DistinctBlankVarKey']);
 });

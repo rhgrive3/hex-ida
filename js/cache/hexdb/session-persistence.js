@@ -245,12 +245,33 @@ function mergeV2DeltaNonDestructive(current, incoming) {
   // AUDIT-T02-MAP-KEYS: accept both arrays and plain-object maps for recovery collections
   // so object-keyed entries are never dropped during non-destructive merge.
   // Regression: tests/audit-t02-export-overlay.test.mjs
-  const toCollectionEntries = (val, keyField = null, aliasField = null) => {
+  const STACK_MAP_KEY_RE = /^((?:0x[0-9a-f]+|\d+))(?::(sp|fp)(?::(-?(?:0x[0-9a-f]+|\d+)))?)?$/i;
+  const applyStackMapKey = (k, v) => {
+    const m = STACK_MAP_KEY_RE.exec(k);
+    if (!m) return v;
+    const out = { ...v };
+    if ((out.funcVa == null || String(out.funcVa).trim() === '') && (out.fnVa == null || String(out.fnVa).trim() === '')) {
+      out.funcVa = m[1];
+    }
+    if (out.fpRel === undefined && m[2]) {
+      out.fpRel = m[2].toLowerCase() === 'fp';
+    }
+    if (out.spOffset == null && out.offset == null && m[3] != null) {
+      const parsedOff = Number(m[3]);
+      if (Number.isSafeInteger(parsedOff)) out.spOffset = parsedOff;
+    }
+    return out;
+  };
+  const toCollectionEntries = (val, keyField = null, aliasField = null, keyMapper = null) => {
     if (Array.isArray(val)) return val.filter((x) => x && typeof x === 'object');
     if (isPlainObject(val)) {
       const entries = [];
       for (const [k, v] of Object.entries(val)) {
         if (UNSAFE_KEYS.has(k) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+        if (keyMapper) {
+          entries.push(keyMapper(k, v));
+          continue;
+        }
         const hasKey = keyField && v[keyField] != null && String(v[keyField]).trim() !== '';
         const hasAlias = aliasField && v[aliasField] != null && String(v[aliasField]).trim() !== '';
         entries.push(keyField && !hasKey && !hasAlias ? { ...v, [keyField]: k } : v);
@@ -260,10 +281,10 @@ function mergeV2DeltaNonDestructive(current, incoming) {
     return [];
   };
 
-  const mergeArray = (baseColl, incColl, keyFn, keyField = null, aliasField = null) => {
-    const out = toCollectionEntries(baseColl, keyField, aliasField).map((x) => ({ ...x }));
+  const mergeArray = (baseColl, incColl, keyFn, keyField = null, aliasField = null, keyMapper = null) => {
+    const out = toCollectionEntries(baseColl, keyField, aliasField, keyMapper).map((x) => ({ ...x }));
     const seen = new Set(out.map(keyFn));
-    for (const item of toCollectionEntries(incColl, keyField, aliasField)) {
+    for (const item of toCollectionEntries(incColl, keyField, aliasField, keyMapper)) {
       const k = keyFn(item);
       if (seen.has(k)) continue;
       seen.add(k);
@@ -298,14 +319,18 @@ function mergeV2DeltaNonDestructive(current, incoming) {
     base.stackSlotOverrides,
     incoming.stackSlotOverrides,
     (o) => `${String(o?.funcVa ?? o?.fnVa ?? '')}|${stackFpRelBit(o)}|${String(o?.spOffset ?? o?.offset ?? '')}`,
+    null,
+    null,
+    applyStackMapKey,
   );
   // AUDIT-T02-SHIFTED-SCHEMA: canonical shiftedPtrs use varKey/shiftOffset (matching C++
-  // HexShiftedPtrSpec); fall back to legacy key/offset so both forms coexist and deduplicate.
+  // HexShiftedPtrSpec); fall back to legacy key/offset when varKey is missing or blank.
   // Regression: tests/audit-t02-export-overlay.test.mjs
+  const nonEmptyStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
   const shiftedPtrs = mergeArray(
     base.shiftedPtrs,
     incoming.shiftedPtrs,
-    (p) => `${String(p?.funcVa ?? p?.fnVa ?? '')}|${String(p?.varKey ?? p?.key ?? '')}|${String(p?.shiftOffset ?? p?.offset ?? '')}`,
+    (p) => `${String(p?.funcVa ?? p?.fnVa ?? '')}|${nonEmptyStr(p?.varKey) || nonEmptyStr(p?.key)}|${String(p?.shiftOffset ?? p?.offset ?? '')}`,
     'varKey',
     'key',
   );

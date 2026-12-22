@@ -812,19 +812,44 @@ function extractDeltaBody(raw) {
 }
 
 // AUDIT-T02-MAP-KEYS: preserve object-map keys when flattening recovery collections
-// (customAbis keyed by funcVa, shiftedPtrs keyed by varKey). Regression: tests/audit-t02-export-overlay.test.mjs
-function normalizeCollectionEntries(val, keyField = null, aliasField = null) {
+// (customAbis keyed by funcVa, shiftedPtrs keyed by varKey, stackSlotOverrides keyed
+// by `<va>` or `<va>:(sp|fp):<offset>`). Regression: tests/audit-t02-export-overlay.test.mjs
+const STACK_MAP_KEY_RE = /^((?:0x[0-9a-f]+|\d+))(?::(sp|fp)(?::(-?(?:0x[0-9a-f]+|\d+)))?)?$/i;
+function applyStackMapKey(k, v) {
+  const m = STACK_MAP_KEY_RE.exec(k);
+  if (!m) return v;
+  const out = { ...v };
+  if ((out.funcVa == null || String(out.funcVa).trim() === '') && (out.fnVa == null || String(out.fnVa).trim() === '')) {
+    out.funcVa = m[1];
+  }
+  if (out.fpRel === undefined && m[2]) {
+    out.fpRel = m[2].toLowerCase() === 'fp';
+  }
+  if (out.spOffset == null && out.offset == null && m[3] != null) {
+    const parsedOff = Number(m[3]);
+    if (Number.isSafeInteger(parsedOff)) out.spOffset = parsedOff;
+  }
+  return out;
+}
+
+function normalizeCollectionEntries(val, keyField = null, aliasField = null, keyMapper = null) {
   if (Array.isArray(val)) return val;
   if (val && typeof val === 'object') {
     const out = [];
     for (const [k, v] of Object.entries(val)) {
       if (FORBIDDEN_KEYS.has(k)) continue;
-      if (keyField && v && typeof v === 'object' && !Array.isArray(v)) {
-        const hasKey = v[keyField] != null && String(v[keyField]).trim() !== '';
-        const hasAlias = aliasField && v[aliasField] != null && String(v[aliasField]).trim() !== '';
-        if (!hasKey && !hasAlias) {
-          out.push({ ...v, [keyField]: k });
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        if (keyMapper) {
+          out.push(keyMapper(k, v));
           continue;
+        }
+        if (keyField) {
+          const hasKey = v[keyField] != null && String(v[keyField]).trim() !== '';
+          const hasAlias = aliasField && v[aliasField] != null && String(v[aliasField]).trim() !== '';
+          if (!hasKey && !hasAlias) {
+            out.push({ ...v, [keyField]: k });
+            continue;
+          }
         }
       }
       out.push(v);
@@ -918,6 +943,17 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
     : rawUpdated;
   const updatedAt = Number.isFinite(numericUpdated) ? numericUpdated : Date.now();
 
+  const rawShifted = srcDelta.shiftedPtrs;
+  const shiftedPtrs = Array.isArray(rawShifted)
+    ? rawShifted.map((x) => normalizeShiftedPtrEntry(x))
+    : (rawShifted && typeof rawShifted === 'object'
+      ? Object.fromEntries(
+        Object.entries(deepCloneSafe(rawShifted) ?? {})
+          .filter(([k]) => !FORBIDDEN_KEYS.has(k))
+          .map(([k, v]) => [k, normalizeShiftedPtrEntry(v)]),
+      )
+      : []);
+
   const delta = {
     names: deepCloneSafe(srcDelta.names ?? srcDelta.renames ?? {}),
     comments: deepCloneSafe(srcDelta.comments ?? {}),
@@ -936,9 +972,7 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
     stackSlotOverrides: Array.isArray(srcDelta.stackSlotOverrides)
       ? deepCloneSafe(srcDelta.stackSlotOverrides)
       : deepCloneSafe(srcDelta.stackSlotOverrides ?? []),
-    shiftedPtrs: Array.isArray(srcDelta.shiftedPtrs)
-      ? deepCloneSafe(srcDelta.shiftedPtrs)
-      : deepCloneSafe(srcDelta.shiftedPtrs ?? []),
+    shiftedPtrs,
     pinnedMasks: deepCloneSafe(srcDelta.pinnedMasks ?? {}),
   };
 
@@ -1056,7 +1090,7 @@ export function validateHexDbDeltaBundle(input) {
     if (typeof body.stackSlotOverrides !== 'object') {
       errors.push('stackSlotOverrides must be an array or object');
     } else {
-      normalizeCollectionEntries(body.stackSlotOverrides).forEach((slot, i) => {
+      normalizeCollectionEntries(body.stackSlotOverrides, null, null, applyStackMapKey).forEach((slot, i) => {
         if (!Number.isSafeInteger(slot?.spOffset)) errors.push(`stackSlotOverrides[${i}].spOffset must be an integer`);
         if (!Number.isSafeInteger(slot?.byteSize) || slot.byteSize < 1) errors.push(`stackSlotOverrides[${i}].byteSize must be >= 1`);
       });
@@ -1153,7 +1187,7 @@ export function importHexDbDeltaBundle(input) {
       manualSegments,
       funcChunks: Array.isArray(body.funcChunks) ? deepCloneSafe(body.funcChunks) : [],
       customAbis: normalizeCollectionEntries(body.customAbis, 'funcVa', 'fnVa').map((x) => deepCloneSafe(x)),
-      stackSlotOverrides: normalizeCollectionEntries(body.stackSlotOverrides).map((x) => deepCloneSafe(x)),
+      stackSlotOverrides: normalizeCollectionEntries(body.stackSlotOverrides, null, null, applyStackMapKey).map((x) => deepCloneSafe(x)),
       shiftedPtrs: normalizeCollectionEntries(body.shiftedPtrs, 'varKey', 'key').map((x) => normalizeShiftedPtrEntry(x)),
       pinnedMasks: deepCloneSafe(body.pinnedMasks ?? {}),
     },

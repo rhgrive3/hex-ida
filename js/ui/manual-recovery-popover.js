@@ -606,8 +606,12 @@ export function createManualRecoveryPopoverController(options = {}) {
     const res = validateStackSlotOverride(entry);
     if (!res.valid) return fail(res.errors);
     applyMutation((c) => {
+      // AUDIT-T02-STACK-FP-REL: C++ keys stack overrides by (fn_va, fp_rel, sp_offset).
+      // Regression: tests/audit-t02-export-overlay.test.mjs
       const idx = c.stackSlotOverrides.findIndex(
-        (s) => s.funcVa === res.normalized.funcVa && s.spOffset === res.normalized.spOffset,
+        (s) => s.funcVa === res.normalized.funcVa
+          && Boolean(s.fpRel) === Boolean(res.normalized.fpRel)
+          && s.spOffset === res.normalized.spOffset,
       );
       if (idx >= 0) c.stackSlotOverrides[idx] = res.normalized;
       else c.stackSlotOverrides.push(res.normalized);
