@@ -98,7 +98,9 @@ int main() {
                      ((ref == "ref_carry" || ref == "ref_masked") && text.find("(uint64_t)") != std::string::npos) ||
                      (ref == "ref_order" && (text.find(" ? ") != std::string::npos ||
                                               text.find("t_") != std::string::npos)) ||
-                     (ref == "ref_count_bits" && text.find("continue;") != std::string::npos))) {
+                     (ref == "ref_masked" && text.find("return (uint32_t)(") != std::string::npos) ||
+                     (ref == "ref_count_bits" && (text.find("continue;") != std::string::npos ||
+                                                   text.find("else {") != std::string::npos)))) {
         std::fprintf(stderr, "Redundant control or expression in %s\n%s", name, text.c_str());
         readable = false;
       }
@@ -114,6 +116,19 @@ int main() {
                             0x2a0203e9, 0x93c96100, 0xd65f03c0}, "fixed_extract", flags) << '\n';
     checks += "if ((uint64_t)fixed_rotate(a,b) != ref_rotate(a,b,s)) return 2;\n";
     checks += "if ((uint64_t)fixed_extract(a,b,s) != ref_extract(a,b,s)) return 3;\n";
+    // REG-DISPLAY-RETURN: a final load may be returned directly, but
+    // moving it past the zero store would erase the original value.
+    const auto load = decompile({0xb9400000, 0xd65f03c0}, "read_word", flags);
+    const auto clear = decompile({0xaa0003e8, 0xb9400100, 0xb900011f, 0xd65f03c0},
+                                 "read_clear", flags);
+    if ((load.find("return *a1;") != std::string::npos) != !flags ||
+        clear.find("return *a1;") != std::string::npos) {
+      std::fprintf(stderr, "Unexpected return load order\n%s%s", load.c_str(), clear.c_str());
+      return 1;
+    }
+    generated << load << '\n' << clear << '\n';
+    checks += "uint32_t value = a; if (read_word(&value) != a || value != a) return 4;\n";
+    checks += "if (read_clear(&value) != a || value != 0) return 5;\n";
     generated.close();
     driver << R"C(
 #include "generated.c"

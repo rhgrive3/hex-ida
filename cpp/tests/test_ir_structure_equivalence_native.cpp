@@ -508,6 +508,40 @@ void test_trap_after_side_effect() {
   }
 }
 
+void test_display_guards_and_latches() {
+  // REG-DISPLAY-GUARD: skip over a conditional but preserve its taken edge.
+  // The trace includes the branch calls as well as every marked statement.
+  for (bool compact : {false, true}) {
+    Fixture f;
+    const auto jump = f.run({{1, 2, false}, {2, 3}, {3}, {-1}}, true, compact);
+    CHECK(jump.num_goto == (compact ? 1u : 2u));
+    CHECK(f.contains(jump, "goto L_3;"));
+    CHECK(f.contains(jump, "L_2:") == !compact);
+    Fixture g;
+    const auto latch = g.run({{1}, {0, 2}, {-1}}, true, compact);
+    CHECK(latch.num_do_while == (compact ? 1u : 0u));
+    CHECK(latch.num_break == (compact ? 0u : 1u));
+    CHECK(g.contains(latch, "} while (branch(1));") == compact);
+    Fixture h;
+    const auto guard = h.run({{1, 2, false}, {-1, -1, false}, {-1}}, false, compact);
+    CHECK(h.contains(guard, "else {") == !compact);
+  }
+  // #10119: keep the exceptional path under its original predicate.
+  Fixture failure;
+  const auto inverted = failure.run({{1, 2, false}, {-1}, {-1, -1, false}}, false, true);
+  CHECK(failure.contains(inverted, "if (branch(0))") && failure.contains(inverted, "else {"));
+  // REG-DISPLAY-LATCH: taking the first backedge must skip branch(2).
+  Fixture f;
+  const auto early = f.run({{1}, {0, 2}, {0, 3}, {-1}}, true, true);
+  CHECK(early.num_while == 1u && early.num_continue == 1u && early.num_do_while == 0u);
+  Fixture g;
+  const auto shared = g.run({{1, 2, false}, {2, 3}, {1, 3}, {-1}}, true, true);
+  CHECK(g.contains(shared, "L_1:") && g.contains(shared, "L_2:"));
+  Fixture h;
+  const auto diamond = h.run({{1, 2, false}, {3}, {3}, {-1}}, false, true);
+  CHECK(h.contains(diamond, "else {"));
+}
+
 void test_boundaries() {
   {
     Fixture f;
@@ -801,6 +835,7 @@ int main() {
   test_oracle_controls();
   test_trap_after_side_effect();
   test_boundaries();
+  test_display_guards_and_latches();
   test_short_circuit();
   test_short_circuit_oom();
   test_dominance_with_nonreturning_arm();
