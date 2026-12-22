@@ -1143,6 +1143,11 @@
       }
     },
     {
+      "path": "tests/wasm-size-opt-levels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/dwarf-and-rename-wiring.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

@@ -174,6 +174,30 @@ const OPTIONAL_RUNTIME_SRCS = [
   'cpp/src/runtime/engine_runtime.cpp',
 ];
 
+// REG-WASM-SIZE-HEADROOM: the 4 MiB raw cap was hit twice (PR #10016: 4,194,430
+// bytes; #10101: 4,220,632 bytes) and patched one file at a time. At 7ec90de the
+// engine was 4,114,680 bytes (98.1%), so any ordinary source PR could overflow.
+// Decompiler/ABI units run once per opened function and are built for size; the
+// three units that dominate decompile time stay at -Os, because -Oz there costs
+// ~18% on large functions. Decoders, scanners, hashing, CFG and paging stay at
+// -O3: they run over whole binaries. Only code generation changes, never
+// semantics. Regression: tests/wasm-size-opt-levels.test.mjs.
+const HEX_ENGINE_OS_SRCS = new Set([
+  'cpp/src/decompiler/ir/ir_ssa.cpp',
+  'cpp/src/decompiler/ir/ir_c_backend.cpp',
+  'cpp/src/decompiler/ir/c_printer.cpp',
+]);
+const HEX_ENGINE_OZ_SRC = /^cpp\/src\/(?:decompiler\/|abi\/|targets\/x86_64_(?:decomp|semantic_emit)\.cpp$)/;
+
+export function hexEngineUnitOptLevel(rel) {
+  if (HEX_ENGINE_OS_SRCS.has(rel)) return '-Os';
+  return HEX_ENGINE_OZ_SRC.test(rel) ? '-Oz' : '-O3';
+}
+
+export function listHexEngineUnits() {
+  return [...HEX_ENGINE_CPP_SRCS, ...OPTIONAL_TARGET_SRCS, ...OPTIONAL_RUNTIME_SRCS];
+}
+
 function buildLegacyCTarget(target, tmpDir) {
   const srcPath = path.join(ROOT, target.src);
   if (!fs.existsSync(srcPath)) return;
@@ -546,23 +570,12 @@ function buildHexEngineUnified(tmpDir) {
     rawWasm,
     '-Wl,--gc-sections',
   ];
-  // PR #10016: Clang 18.1.3 produced 4,194,430 bytes at -O3, exceeding
-  // the 4 MiB limit checked by wave3-wasm-engine-bridge.test.mjs. Limit
-  // inlining in the C printer while preserving link order in both modes.
   const split = TOOL_ENV.HEX_CI_CCACHE === '1' && TOOL_ENV.HEX_CI_SPLIT_WASM === '1';
-  // REG-ADDS-W-GE (#10101): Clang 19.1.7 + Binaryen 108 already
-  // produced 4,220,632 bytes before the new display predicates. Keep
-  // the same hard budget and limit inlining across the C output passes.
-  const sizeOptimized = new Set([
-    'cpp/src/decompiler/ir/c_printer.cpp',
-    'cpp/src/decompiler/ir/ir_c_backend.cpp',
-    'cpp/src/decompiler/ida_style_opt.cpp',
-  ].map(file => path.join(ROOT, file)));
+  // Explicit objects keep link order identical in split and combined modes.
   const inputs = srcs.map((source, index) => {
-    if (!split && !sizeOptimized.has(source)) return source;
-    const flags = sizeOptimized.has(source)
-      ? compileFlags.map(flag => flag === '-O3' ? '-Os' : flag)
-      : compileFlags;
+    const level = hexEngineUnitOptLevel(path.relative(ROOT, source).split(path.sep).join('/'));
+    if (!split && level === '-O3') return source;
+    const flags = compileFlags.map(flag => flag === '-O3' ? level : flag);
     const object = path.join(tmpDir, `hex-unified-${index}.o`);
     runWasmCompiler(CLANGXX, [...flags, '-c', source, '-o', object], { stdio: 'inherit', env: TOOL_ENV });
     return object;
@@ -592,6 +605,11 @@ function buildHexEngineUnified(tmpDir) {
   }
   if (gzipBytes > MAX_HEX_ENGINE_GZIP_BYTES) {
     throw new Error(`hex_engine.wasm gzip size ${gzipBytes} exceeds 1.50 MiB budget (${MAX_HEX_ENGINE_GZIP_BYTES})`);
+  }
+  // Surface shrinking headroom before an unrelated PR hits the hard cap.
+  const budgetUse = Math.max(wasmBytes.length / MAX_HEX_ENGINE_RAW_BYTES, gzipBytes / MAX_HEX_ENGINE_GZIP_BYTES);
+  if (budgetUse > 0.95) {
+    console.warn(`::warning::hex_engine.wasm uses ${(budgetUse * 100).toFixed(1)}% of its size budget; reclaim space before adding code`);
   }
   console.log(`hex_engine.wasm budget OK: raw=${wasmBytes.length} B (${(wasmBytes.length/1024).toFixed(1)} KiB), gzip=${gzipBytes} B (${(gzipBytes/1024).toFixed(1)} KiB)`);
   const b64 = wasmBytes.toString('base64');
