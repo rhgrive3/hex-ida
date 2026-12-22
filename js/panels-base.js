@@ -1963,6 +1963,11 @@ export function showOverview(app) {
       const analyze = makeAnalyzer(app, region, runController.signal);
       let report;
       try {
+        // REG-PINPOINT-COLD-START (#10138, tests/pinpoint-ui-runtime.mjs):
+        // a cold module load over 1.5 s used to consume the first method's
+        // entire analysis budget and cache an HP result without its write.
+        await analyze?.prepareWorker?.();
+        if (isStale()) return;
         report = await autoAnalyze({
           cxxFields,
           strings, program, symbols: app.symbols, region, fields: app.fields,

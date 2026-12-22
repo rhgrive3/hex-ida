@@ -121,4 +121,59 @@ const app = {
   assert.equal(cancelled, 1, 'racing cancellation sources must cancel the worker once');
 }
 
+// REG-PINPOINT-COLD-START (#10138): the first method must not time out
+// before the worker has even loaded. Exercise the production overview adapter.
+assert.match(panels, /await analyze\?\.prepareWorker\?\.\(\);[\s\S]{0,100}report = await autoAnalyze\(/);
+{
+  const workers = [];
+  class ColdWorker {
+    constructor() { this.sent = []; this.killed = 0; workers.push(this); }
+    postMessage(data) {
+      this.sent.push(data);
+      this.onmessage({ data: { id:data.id, ok:true, result:{ model:{ ok:true } } } });
+    }
+    ready() { this.onmessage({ data: { type:'pinpoint-ready' } }); }
+    terminate() { this.killed++; }
+  }
+  const workerApp = { ...app, backend: { fetchChunk() { throw new Error('rows already present'); } } };
+  const make = (signal, analyze) => makePinpointAnalyzer(workerApp, region, signal, analyze,
+    { WorkerCtor:ColdWorker, idleTimeoutMs:0 });
+  const adapter = make(null);
+  let ready = false;
+  const pending = adapter.prepareWorker().then(() => { ready = true; });
+  await Promise.resolve();
+  assert.equal(ready, false);
+  assert.equal(workers.length, 1);
+  workers[0].ready();
+  await pending;
+  assert.equal(workers[0].sent.length, 0);
+  assert.equal((await adapter(0x1000n, 0x1100n, { rows:[] })).ok, true);
+  assert.equal(workers[0].sent.length, 1);
+  adapter.dispose();
+  assert.equal(workers[0].killed, 1);
+
+  const parent = new AbortController();
+  const cancelled = make(parent.signal);
+  const wait = cancelled.prepareWorker();
+  parent.abort('sheet-closed');
+  await assert.rejects(wait, (error) => error?.name === 'AbortError' && error.reason === 'sheet-closed');
+  workers[1].ready();
+  assert.equal(workers[1].killed, 1);
+  cancelled.dispose();
+
+  const fallback = make(null, async () => ({ model: { source: 'local' } }));
+  const unavailable = fallback.prepareWorker();
+  workers[2].onerror({ message:'CSP denied worker startup' });
+  await unavailable;
+  assert.equal((await fallback(0x1000n, 0x1100n)).source, 'local');
+  assert.equal(workers.length, 3);
+  fallback.dispose();
+
+  const other = makePinpointAnalyzer({ ...workerApp, store:new Map([['canDisassemble', true], ['architecture', 'x86_64']]) },
+    region, null, undefined, { WorkerCtor:ColdWorker });
+  await other.prepareWorker?.();
+  assert.equal(workers.length, 3);
+  other.dispose();
+}
+
 console.log('pinpoint-ui-runtime: PASS');
