@@ -428,6 +428,7 @@ void scan_chunk_impl(
   uint32_t ek_cursor = g_scan.entry_kill_cursor;
   const uint32_t ek_count = g_scan.entry_kill_count;
   const bool parallel = (g_scan.flags & 4u) != 0;
+  const bool full_decode = (g_scan.flags & 8u) != 0;
   uint32_t n_calls = 0u;
   uint32_t n_refs = 0u;
   uint32_t idx = g_scan.cur_index;
@@ -485,7 +486,8 @@ void scan_chunk_impl(
     // register effects and canonical index tags, e.g. SVC #0 is SYS.
     uint8_t kind;
     if (parallel) {
-      kind = hex::value_scan::scan_kind(w);
+      // REG-STAGE1-ST1: use the same classifier as the loop prepass.
+      kind = full_decode ? hex_arm64_classify_word(w) : hex::value_scan::scan_kind(w);
       emitted_kind = kind;
       if ((w & 0x7f20001fU) == 0x6a20001fU) emitted_kind = HEX_ARM64_KIND_LOGIC;
       else if ((w & 0x7f800000U) == 0x13800000U) emitted_kind = HEX_ARM64_KIND_SHIFT;
@@ -942,7 +944,7 @@ struct LoopState {
 static_assert(sizeof(LoopHeader) == 68 * sizeof(uint32_t));
 static_assert(sizeof(LoopState) == 100 * sizeof(uint32_t));
 
-void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint32_t offset) {
+void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint32_t offset, bool full_decode) {
   LoopValues& v = state.values;
   auto forget = [&](uint32_t r) {
     v.valid &= ~(1u << r);
@@ -989,7 +991,9 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
     return;
   }
   HexArm64MemAccess mem;
-  if (!hex::value_scan::structure_transfer(word) && hex_arm64_memory_access(word, &mem)) {
+  // REG-STAGE1-ST1 (#10157): in full decode, LD1/ST1 etc. transfer
+  // SIMD registers. Their Rt is not a write to the corresponding GPR.
+  if ((full_decode || !hex::value_scan::structure_transfer(word)) && hex_arm64_memory_access(word, &mem)) {
     if (mem.load && !mem.vector && !mem.prefetch) {
       forget(mem.reg);
       if (mem.pair && mem.has_reg2) forget(mem.reg2);
@@ -1034,8 +1038,8 @@ int32_t hex_arm64_scan_branches(const uint32_t* words, uint32_t count, uint64_t 
 HEX_WASM_EXPORT("hex_arm64_scan_loop_kills")
 int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_t base,
     uint32_t offset, const uint32_t* marks, LoopState* state, LoopHeader* headers,
-    uint32_t slots, uint32_t* masks, uint32_t capacity) {
-  if (count > 8192u || slots > 16384u || capacity > count ||
+    uint32_t slots, uint32_t* masks, uint32_t capacity, uint32_t full_decode) {
+  if (full_decode > 1u || count > 8192u || slots > 16384u || capacity > count ||
       count > (UINT32_MAX - offset) / 4u || base > UINT64_MAX - offset - count * 4u ||
       !stage1_slice(words, count) || !stage1_slice(marks, count) || !stage1_slice(state, 1) ||
       !stage1_slice(headers, slots) || !stage1_slice(masks, capacity)) return -1;
@@ -1050,8 +1054,8 @@ int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_
     const uint32_t save = mark & 0x7fffu, check = (mark >> 15) & 0x7fffu;
     if (save > slots || check > slots) return -1;
     if (save) headers[save - 1] = {state->values, offset, 0};
-    const uint8_t kind = hex::value_scan::scan_kind(words[i]);
-    step_loop(*state, words[i], kind, base + offset, offset);
+    const uint8_t kind = full_decode ? hex_arm64_classify_word(words[i]) : hex::value_scan::scan_kind(words[i]);
+    step_loop(*state, words[i], kind, base + offset, offset, full_decode != 0);
 
     // #2117: an unconditional backward B consumes its state before reset.
     if (check) {

@@ -215,7 +215,7 @@
   // REG-STAGE1-BATCH (scan-parallel-equivalence): only iterate sparse
   // boundaries and branch events in JS. A header survives a batch boundary
   // only if a later edge still needs it. Never share state between jobs.
-  function createLoopScan(bridge, regionVm, ranges, lastEdge, edgeTargets, entries) {
+  function createLoopScan(bridge, regionVm, ranges, lastEdge, edgeTargets, entries, fullDecode) {
     const state = new Uint32Array(100);
     const headers = new Map();
     const targets = Uint32Array.from(lastEdge.keys()).sort();
@@ -256,7 +256,7 @@
         for (const [target, slot] of slots) {
           if (target < lo) snapshots.set(headers.get(target), (slot - 1) * 68);
         }
-        const masks = bridge.wasmScanArm64LoopKills(part, regionVm, lo, marks, state, snapshots, checks.length);
+        const masks = bridge.wasmScanArm64LoopKills(part, regionVm, lo, marks, state, snapshots, checks.length, fullDecode);
         if (!masks || masks.length !== checks.length) return false;
         for (const [target, slot] of slots) {
           if (lastEdge.get(target) < hi) headers.delete(target);
@@ -425,7 +425,7 @@
       }
 
       const scanLoops = useNative && ctx.bridge?.wasmScanArm64LoopKills
-        ? createLoopScan(ctx.bridge, regionVm, activeRanges, lastEdge, edgeTargets, entries) : null;
+        ? createLoopScan(ctx.bridge, regionVm, activeRanges, lastEdge, edgeTargets, entries, Words.isExplicitWasmMode?.()) : null;
       const K = Words.KIND;
       const values = new Array(32).fill(null);
       const lastWrite = new Float64Array(32);
@@ -788,6 +788,7 @@
       && (loopKillAddrs == null || loopKillAddrs instanceof BigUint64Array)
       && bridge?.wasmCreateArm64ProgramScanSession?.({
         rangeStart:chunkStartVm, totalWords:chunkWords, canonicalKinds:true, parallel:true,
+        fullDecode:Words.isExplicitWasmMode?.(),
         tagMemWriteRefs:stringRanges.length > 0,
         functionStarts:ctx.incomingForwardTargets?.length
           ? [...fnStarts, ...ctx.incomingForwardTargets] : fnStarts,

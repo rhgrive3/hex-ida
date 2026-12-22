@@ -10403,11 +10403,13 @@ export function wasmScanArm64Branches(words, base, offset, start, end, size) {
   }
 }
 
-export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges) {
+export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges, fullDecode = getEngineMode() === 'wasm') {
   const domain = 'loop_kills';
   if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   if (!isWasmBulkMemorySupported() || !ex?.hex_arm64_scan_loop_kills) return noteFallback(domain, 'wasm_unavailable');
+  // REG-STAGE1-ST1: older binaries silently ignore the added mode argument.
+  if (fullDecode && ex.hex_arm64_scan_loop_kills.length < 11) return noteFallback(domain, 'full_decode_unavailable');
   const arrays = [words, marks, state, headers];
   if (!arrays.every(x => x instanceof Uint32Array) || !words.length || words.length > 8192 ||
       typeof base !== 'bigint' || base < 0n || base > 0xffffffffffffffffn ||
@@ -10424,7 +10426,7 @@ export function wasmScanArm64LoopKills(words, base, offset, marks, state, header
     const views = arrays.map((x, i) => new Uint32Array(ex.memory.buffer, ptrs[i], x.length));
     views.forEach((v, i) => v.set(arrays[i]));
     const n = ex.hex_arm64_scan_loop_kills(ptrs[0], words.length, base, offset, ptrs[1], ptrs[2], ptrs[3],
-      headers.length / 68, output, edges);
+      headers.length / 68, output, edges, fullDecode ? 1 : 0);
     if (n !== edges) return noteFallback(domain, 'invalid_result');
     const masks = new Uint32Array(ex.memory.buffer, output, n).slice();
     state.set(views[2]);
@@ -10461,7 +10463,9 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
   }
   const rangeStart = BigInt(opts.rangeStart ?? 0n);
   const totalWords = (opts.totalWords >>> 0);
-  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0) | (opts.parallel ? 4 : 0);
+  const fullDecode = opts.parallel && (opts.fullDecode ?? getEngineMode(opts) === 'wasm');
+  if (fullDecode && !(ex.hex_arm64_scan_loop_kills?.length >= 11)) return noteFallback('program_scan', 'full_decode_unavailable');
+  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0) | (opts.parallel ? 4 : 0) | (fullDecode ? 8 : 0);
 
   try {
     const rsLo = Number(rangeStart & 0xffffffffn) >>> 0;

@@ -132,3 +132,34 @@ test('REG-STAGE1-BATCH: ABI rejects bad ranges, excessive blocks and invalid sna
   assert.deepEqual(state, new Uint32Array(100));
   assert.deepEqual(header, new Uint32Array(68));
 });
+
+test('REG-STAGE1-ST1: full WASM decode preserves X0 across NEON transfers and resets on ERETAA/B', async () => {
+  const calls = () => [getWasmCallCount('loop_kills'), getWasmCallCount('program_scan')];
+  for (const mode of ['auto', 'wasm']) {
+    const { context } = worker('scan-worker.js', mode);
+    const core = context.HexScanCore;
+    for (const op of [0x4c007020, 0x4c407020, 0xd69f0bff, 0xd69f0fff]) {
+      const transfer = op < 0x80000000;
+      // ADRP X0,page; NOP; loop: ADD X2,X0,#16; op; B.eq loop
+      const code = new Uint32Array([0x90000000, nop, 0x91004002, op, cond(4, 2)]);
+      const region = { vmAddr:base, fileOffset:0n, size:BigInt(code.byteLength) };
+      const input = { file:new Blob([code]), region, chunkStart:0, chunkEnd:code.byteLength };
+      const reference = await core.scanStage1Chunk(input);
+      const expected = await core.scanProgramChunk({ ...input, ...reference });
+      const before = calls();
+      const native = await core.scanStage1Chunk({ ...input, bridge });
+      const actual = await core.scanProgramChunk({ ...input, ...native, bridge });
+      assert.deepEqual(calls(), before.map(x => x + 1));
+      assert.deepEqual(native.loopKillAddrs, reference.loopKillAddrs);
+      assert.deepEqual(native.loopKillMasks, reference.loopKillMasks);
+      assert.deepEqual(actual.kinds, expected.kinds);
+      assert.deepEqual(actual.refTo, expected.refTo);
+      if (transfer) {
+        assert.deepEqual([...native.loopKillMasks], [mode === 'wasm' ? 4 : 5]);
+        assert.deepEqual([...actual.refTo], mode === 'wasm' ? [base + 16n] : []);
+      } else if (mode === 'wasm') {
+        assert.equal(native.loopKillMasks.length, 0);
+      }
+    }
+  }
+});

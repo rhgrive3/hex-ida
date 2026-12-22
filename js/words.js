@@ -600,6 +600,9 @@ acquire, release,
   // REG-FP-GP (scan-parallel-equivalence): FMOV D0,X2 preserves X0,
   // while FMOV X0,D2 overwrites it. Match writes_fp_dest_reg in ProgramScan.
   function writesFpDestination(w, kind) {
+    // REG-STAGE1-ST1: the full decoder identifies NEON structure loads.
+    // memoryAccess() does not model this family in the scalar JS fallback.
+    if (kind === KIND.LOAD && masked(w, 0xbe000000) === 0x0c000000) return true;
     if (kind === KIND.LITERAL) return ((w >>> 26) & 1) !== 0;
     if (kind === KIND.MOVIMM) return isFpImm(w);
     if (kind === KIND.CSEL) return isFpCondSelect(w);
@@ -1153,6 +1156,6 @@ acquire, release,
     isNop, writesFpDestination,
     isStpToSp, isSubSp, looksLikePrologue, looksLikeEnd,
     classifyWord, decodeWord, classifyWordsBatch, decodeWordsBatch,
-    setWasmBridge, initWasmBridge,
+    setWasmBridge, initWasmBridge, isExplicitWasmMode,
   };
 })(typeof self !== 'undefined' ? self : globalThis);
