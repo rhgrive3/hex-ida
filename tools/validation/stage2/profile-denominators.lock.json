@@ -237,8 +237,8 @@
         "tools/validation/stage2/a7-profile-contract.mjs",
         "tools/validation/stage2/build-profile-denominator-inventory.mjs"
       ],
-      "inventoryHash": "stage2-denominator-inventory:471b9036470286ede0063e61a14b8f16",
-      "lockHash": "stage2-denominator-item:bf89a5d5b386a1e2233c3bee8925b501"
+      "inventoryHash": "stage2-denominator-inventory:6087b9d9fed59a50e4dd15d3490f7343",
+      "lockHash": "stage2-denominator-item:d9ba371de60f6b9b9f7296f194e5e864"
     },
     "S2-M6-WASM": {
       "id": "stage2-denominator:S2-M6-WASM:v1",
@@ -626,5 +626,5 @@
       "lockHash": "stage2-denominator-item:ce99df2bf56d59d53ab8a7c7cdc9ee80"
     }
   },
-  "lockHash": "stage2-denominator-lock:b2956d261077f9cf9614f7f58a2ef1a4"
+  "lockHash": "stage2-denominator-lock:8487a58418bdcf071bc86093466f2f64"
 }
