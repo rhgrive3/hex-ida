@@ -345,7 +345,7 @@ test('T9-M1: worker-turn releases quota lease on all exits and maps mid-body dis
     };
     const req = new Request('https://example.test/api/ai/turn', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
       signal: clientAbort.signal,
       body: JSON.stringify({
         mode: 'chat',
@@ -399,7 +399,7 @@ test('T9-M2: worker-legacy handleGemini uses pull-based backpressure and release
 
     const req = new Request('https://example.test/api/gemini', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
       body: JSON.stringify({
         question: 'explain',
         thinkingLevel: 'high',

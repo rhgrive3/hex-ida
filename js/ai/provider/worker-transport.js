@@ -33,7 +33,7 @@ export async function readLimitedText(request, limit = MAX_REQUEST_BYTES, { sign
       };
       onAbort = () => {
         abortReject();
-        void reader.cancel().catch(() => {});
+        void reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on abort', cancelErr?.message || cancelErr));
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });

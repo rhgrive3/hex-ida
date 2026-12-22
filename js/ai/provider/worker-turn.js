@@ -26,6 +26,18 @@ function validateToolSchema(schema, depth = 0) {
   if (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some((r) => typeof r !== 'string' || !r))) {
     return 'Tool inputSchema.required must be an array of non-empty strings.';
   }
+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || schema.enum.length === 0)) {
+    return 'Tool inputSchema.enum must be a non-empty array.';
+  }
+  if (schema.minLength !== undefined && (!Number.isSafeInteger(schema.minLength) || schema.minLength < 0)) {
+    return 'Tool inputSchema.minLength must be a non-negative integer.';
+  }
+  if (schema.maxLength !== undefined && (!Number.isSafeInteger(schema.maxLength) || schema.maxLength < 0)) {
+    return 'Tool inputSchema.maxLength must be a non-negative integer.';
+  }
+  if (schema.minLength !== undefined && schema.maxLength !== undefined && schema.minLength > schema.maxLength) {
+    return 'Tool inputSchema.minLength must not exceed maxLength.';
+  }
   if (schema.properties !== undefined) {
     if (!schema.properties || typeof schema.properties !== 'object' || Array.isArray(schema.properties)) {
       return 'Tool inputSchema.properties must be an object.';
@@ -35,7 +47,12 @@ function validateToolSchema(schema, depth = 0) {
       if (err) return err;
     }
   }
-  if (schema.items !== undefined) {
+  if (schema.type === 'array' && schema.items !== undefined) {
+    const err = validateToolSchema(schema.items, depth + 1);
+    if (err) return err;
+  } else if (schema.type === 'array' && schema.items === undefined) {
+    return 'Tool inputSchema with type "array" must define an items schema object.';
+  } else if (schema.items !== undefined) {
     const err = validateToolSchema(schema.items, depth + 1);
     if (err) return err;
   }

@@ -426,13 +426,37 @@ async function runtimeBootstrap(request, env, url) {
 
   const sessionId = crypto.randomUUID(), expiryMs = Date.now() + SESSION_TTL_MS;
   const replay = runtimeState(env);
-  const bucket = await runtimeBootstrapAuthorityBucket(request, input.sessionIdentity);
+  let authenticatedSid = null;
+  const capability = request.headers.get(AI_CAPABILITY_HEADER);
+  const authHeader = request.headers.get('authorization');
+  if (AI_CAPABILITY_SIGNING_KEY && typeof capability === 'string' && capability.length > 0 && typeof authHeader === 'string') {
+    const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authHeader);
+    if (match) {
+      try {
+        const raw = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(match[1])));
+        let hex = ''; for (let i = 0; i < raw.length; i++) hex += raw[i].toString(16).padStart(2, '0');
+        const verifiedCap = await verifyAICapability(capability, {
+          signingKey: AI_CAPABILITY_SIGNING_KEY,
+          buildId: RUNTIME_BUILD.manifest.buildId,
+          subject: hex,
+          requireSubject: true,
+        });
+        if (verifiedCap && typeof verifiedCap.sid === 'string' && verifiedCap.sid.trim()) {
+          authenticatedSid = verifiedCap.sid.trim();
+        }
+      } catch {
+        authenticatedSid = null;
+      }
+    }
+  }
+  const bucket = await runtimeBootstrapAuthorityBucket(request, input.sessionIdentity, authenticatedSid);
   const issued = await replay.beginIssue({
     nonce: input.nonce,
     sessionId,
     expiry: expiryMs,
     requestId: input.requestId,
     bucket,
+    authenticated: Boolean(authenticatedSid),
   });
   if (!issued.ok) {
     const status = issued.reason === 'replayed-nonce' ? 403 : 429;

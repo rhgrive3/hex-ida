@@ -346,4 +346,123 @@ test('T03-4c: handleAITurn enforces server-side AI_TOOL_NAMES allowlist and JSON
     { name: 'search_functions', description: 'valid name bad schema', inputSchema: { type: 'not_a_real_type' } },
   ]), env, { sid: 'sid-test-1' });
   assert.equal(badSchemaRes.status, 422, 'invalid tool inputSchema must be rejected with 422');
+
+  const badArrayRes = await handleAITurn(makeReq([
+    { name: 'search_functions', description: 'array without items', inputSchema: { type: 'object', properties: { ids: { type: 'array' } } } },
+  ]), env, { sid: 'sid-test-1' });
+  assert.equal(badArrayRes.status, 422, 'array schema missing items must be rejected with 422');
+
+  const badEnumRes = await handleAITurn(makeReq([
+    { name: 'search_functions', description: 'empty enum', inputSchema: { type: 'object', properties: { q: { type: 'string', enum: [] } } } },
+  ]), env, { sid: 'sid-test-1' });
+  assert.equal(badEnumRes.status, 422, 'empty enum must be rejected with 422');
+
+  const badLenRes = await handleAITurn(makeReq([
+    { name: 'search_functions', description: 'min>max', inputSchema: { type: 'object', properties: { q: { type: 'string', minLength: 10, maxLength: 5 } } } },
+  ]), env, { sid: 'sid-test-1' });
+  assert.equal(badLenRes.status, 422, 'minLength > maxLength must be rejected with 422');
+});
+
+test('T03-R1-3: runtimeBootstrap forwards authenticated=true and auth bucket when verified capability+Bearer are presented', async () => {
+  const ns = await loadWorkerEntry();
+  const { runtimeBootstrap } = ns.__runtimeTest;
+  const bearerToken = b64url(new Uint8Array(32).fill(55));
+  const hashBuf = new Uint8Array(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(bearerToken)));
+  const subject = [...hashBuf].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const { capability } = await mintAICapability({ signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now: Date.now() });
+
+  const calls = [];
+  const env = {
+    RUNTIME_BOOTSTRAP: {
+      idFromName: () => 'runtime-v1',
+      get: () => ({
+        async beginIssue(input) { calls.push(input); return { ok: false, reason: 'bootstrap-global-rate-limit' }; },
+      }),
+    },
+  };
+  const body = JSON.stringify({
+    nonce: 'nonce-0123456789abcdef',
+    requestId: 'request-0123456789',
+    sessionIdentity: 'session-identity-0123456789',
+    loaderVersion: '2.0.1',
+    buildId: BUILD_ID,
+    clientPublicKey: { kty: 'EC', crv: 'P-256', x: 'AAAAAAAAAAAAAAAAAAAA', y: 'BBBBBBBBBBBBBBBBBBBB' },
+  });
+
+  // Anonymous request
+  const anonReq = new Request('https://hex.test/runtime/bootstrap', {
+    method: 'POST',
+    headers: { origin: 'https://chatgpt.com', 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+    body,
+  });
+  await runtimeBootstrap(anonReq, env, new URL(anonReq.url));
+  assert.equal(calls[0].authenticated, false, 'anonymous bootstrap must pass authenticated=false');
+
+  // Authenticated request with bound capability + Bearer
+  const authReq = new Request('https://hex.test/runtime/bootstrap', {
+    method: 'POST',
+    headers: {
+      origin: 'https://chatgpt.com',
+      'content-type': 'application/json',
+      'cf-connecting-ip': '203.0.113.10',
+      'x-hex-ai-capability': capability,
+      authorization: `Bearer ${bearerToken}`,
+    },
+    body,
+  });
+  await runtimeBootstrap(authReq, env, new URL(authReq.url));
+  assert.equal(calls[1].authenticated, true, 'authenticated bootstrap must pass authenticated=true');
+  assert.notEqual(calls[1].bucket, calls[0].bucket, 'authenticated caller must use auth:<sid> bucket distinct from IP bucket');
+});
+
+test('T03-R1-1: WorkerAIProvider and streamGemini attach Authorization Bearer alongside x-hex-ai-capability', async () => {
+  const { setAuthContext } = await import('../js/auth/runtime-context.js');
+  const { WorkerAIProvider } = await import('../js/ai/provider/index.js');
+  const { streamGemini } = await import('../js/gemini.js');
+  const bearerToken = b64url(new Uint8Array(32).fill(77));
+  setAuthContext({
+    auth: {
+      aiCapability: async () => ({ capability: 'cap-fixture', bearer: bearerToken }),
+    },
+    childExtension: null,
+    login: () => {},
+    logout: async () => {},
+  });
+
+  try {
+    let seenWorkerHeaders = null;
+    const provider = new WorkerAIProvider({
+      endpoint: '/api/ai/turn',
+      fetchImpl: async (_url, opts) => {
+        seenWorkerHeaders = new Headers(opts.headers);
+        return new Response(JSON.stringify({
+          decision: { type: 'final', answer: 'ok', evidenceIds: [], hypothesisIds: [], hypotheses: [], suggestedActions: [], proposals: [], followups: [] },
+          capabilities: {},
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    await provider.nextTurn({
+      mode: 'chat',
+      context: { request: { goal: 'hi' } },
+      tools: [],
+    });
+    assert.equal(seenWorkerHeaders.get('x-hex-ai-capability'), 'cap-fixture');
+    assert.equal(seenWorkerHeaders.get('authorization'), `Bearer ${bearerToken}`);
+
+    let seenGeminiHeaders = null;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, opts) => {
+      seenGeminiHeaders = new Headers(opts.headers);
+      return new Response('data: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    try {
+      await streamGemini({ question: 'hi' }, {});
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    assert.equal(seenGeminiHeaders.get('x-hex-ai-capability'), 'cap-fixture');
+    assert.equal(seenGeminiHeaders.get('authorization'), `Bearer ${bearerToken}`);
+  } finally {
+    setAuthContext(null);
+  }
 });

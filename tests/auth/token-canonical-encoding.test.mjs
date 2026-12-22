@@ -21,9 +21,10 @@ const buildId = `${'a'.repeat(24)}.${'b'.repeat(24)}`;
 const now = 1_700_000_000_000;
 
 test('AI capability accepts only the canonical signature spelling', async () => {
-  const { capability } = await mintAICapability({ signingKey: key, buildId, subject: 'c'.repeat(64), now });
-  assert.ok(await verifyAICapability(capability, { signingKey: key, buildId, now: now + 1000 }));
-  assert.equal(await verifyAICapability(alternateSpelling(capability), { signingKey: key, buildId, now: now + 1000 }), null);
+  const subject = 'c'.repeat(64);
+  const { capability } = await mintAICapability({ signingKey: key, buildId, subject, now });
+  assert.ok(await verifyAICapability(capability, { signingKey: key, buildId, now: now + 1000, subject }));
+  assert.equal(await verifyAICapability(alternateSpelling(capability), { signingKey: key, buildId, now: now + 1000, subject }), null);
 });
 
 test('runtime session accepts only the canonical signature spelling', async () => {

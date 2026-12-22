@@ -37,7 +37,7 @@ function envFor(counters) {
 function request() {
   return new Request('https://example.test/api/ai/turn', {
     method:'POST',
-    headers:{ 'content-type':'application/json' },
+    headers:{ 'content-type':'application/json', 'cf-connecting-ip':'203.0.113.10' },
     body:TURN_BODY,
   });
 }

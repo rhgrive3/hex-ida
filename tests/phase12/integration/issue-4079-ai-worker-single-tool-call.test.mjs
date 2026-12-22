@@ -83,7 +83,7 @@ assert.equal(groqRequest.parallel_tool_calls, false, 'Groq wire requests disable
     };
     const response = await worker.fetch(new Request('https://example.test/api/ai/turn', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
       body: JSON.stringify({
         mode: 'chat', style: 'analyst', scope: 'auto',
         context: { request: { goal: 'find coin' } }, messages: [],
