@@ -220,9 +220,10 @@ test('T01-IDB-2: _withQuotaRetry preserves all persistent data and WAL and fails
   await db.close();
 });
 
-test('T01-IDB-3: _withQuotaRetry evicts regenerable cache entries across multiple batches before giving up', async () => {
+test('T01-IDB-3: _withQuotaRetry respects bounded quotaRetryLimit (default 1, configurable multi-batch)', async () => {
+  // Part A: configured quotaRetryLimit: 3 retries up to 3 eviction batches and succeeds on 4th attempt
   const mock = createMockIndexedDB();
-  const db = new HexDbIdbBackend({ indexedDB: mock.factory, binaryKey: 'bin-t01-3' });
+  const db = new HexDbIdbBackend({ indexedDB: mock.factory, binaryKey: 'bin-t01-3', quotaRetryLimit: 3 });
   await db.open();
 
   await db.put('session_state', 'session:v1:bin-t01-3', ENC.encode('keep-me'));
@@ -231,12 +232,31 @@ test('T01-IDB-3: _withQuotaRetry evicts regenerable cache entries across multipl
   }
   await db.checkpoint();
 
-  // Fail initial attempt + first 2 eviction retries; succeed on the 3rd retry (4th attempt)
   mock.setFailWalPutCount(3);
   const res = await db.put('session_state', 'session:v1:bin-t01-3', ENC.encode('updated-session'));
   assert.equal(res.degraded, true);
   assert.equal(DEC.decode(await db.get('session_state', 'session:v1:bin-t01-3')), 'updated-session');
   await db.close();
+
+  // Part B: default quotaRetryLimit (1) bounds eviction and throws enriched HEXDB_QUOTA_EXCEEDED without wiping all cache
+  const mockDef = createMockIndexedDB();
+  const dbDef = new HexDbIdbBackend({ indexedDB: mockDef.factory, binaryKey: 'bin-t01-3b' });
+  await dbDef.open();
+  await dbDef.put('session_state', 'session:v1:bin-t01-3b', ENC.encode('keep-me-def'));
+  for (let i = 0; i < 8; i++) {
+    await dbDef.put('func_table', `fn_${i}`, ENC.encode(`val_${i}`));
+  }
+  await dbDef.checkpoint();
+
+  mockDef.setFailWalPutCount(5);
+  await assert.rejects(
+    () => dbDef.put('session_state', 'session:v1:bin-t01-3b', ENC.encode('fail-session')),
+    (err) => err && err.name === 'QuotaExceededError' && err.code === 'HEXDB_QUOTA_EXCEEDED',
+  );
+  // Only 1 batch (25% of 8 = 2 entries) evicted; remaining regenerable entries + session_state stay intact
+  assert.equal(DEC.decode(await dbDef.get('session_state', 'session:v1:bin-t01-3b')), 'keep-me-def');
+  assert.notEqual(await dbDef.get('func_table', 'fn_7'), null, 'bounded retry must not wipe all regenerable cache entries');
+  await dbDef.close();
 });
 
 // =============================================================================

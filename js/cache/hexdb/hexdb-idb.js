@@ -70,6 +70,16 @@ function isQuotaError(err) {
   return err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014 || err.code === 'HEXDB_QUOTA_EXCEEDED';
 }
 
+function makeQuotaExceededError(err, reason) {
+  const quotaErr = new Error(
+    `QuotaExceededError (HEXDB_QUOTA_EXCEEDED): ${reason} (${err?.message || 'quota full'})`,
+    { cause: err },
+  );
+  quotaErr.name = 'QuotaExceededError';
+  quotaErr.code = 'HEXDB_QUOTA_EXCEEDED';
+  return quotaErr;
+}
+
 function computeSerializedShardBytes(shardMap) {
   let total = HEXDB_SHARD_HEADER_SIZE + 4;
   if (shardMap) {
@@ -88,6 +98,9 @@ export class HexDbIdbBackend {
     this._binaryKey = options.binaryKey ?? 'default';
     this._shardMaxBytes = options.shardMaxBytes ?? HEXDB_DEFAULT_SHARD_MAX_BYTES;
     this._walMaxBytes = options.walMaxBytes ?? WAL_DEFAULT_MAX_BYTES;
+    this._quotaRetryLimit = Number.isSafeInteger(options.quotaRetryLimit) && options.quotaRetryLimit >= 0
+      ? options.quotaRetryLimit
+      : 1;
     this._protectedShards = new Set(IDB_PROTECTED_SHARDS);
     if (options.protectedShards) {
       for (const s of options.protectedShards) {
@@ -364,26 +377,25 @@ export class HexDbIdbBackend {
   }
 
   async _withQuotaRetry(fn, protectedCompositeKeys = null, rollbackSnap = null) {
-    let lastErr;
+    let retries = 0;
     while (true) {
       try {
         return await fn();
       } catch (err) {
         if (!isQuotaError(err)) throw err;
-        lastErr = err;
+        if (retries >= this._quotaRetryLimit) {
+          throw makeQuotaExceededError(err, 'persistent data and WAL preserved; quota retry budget exhausted');
+        }
         const evictable = this._countEvictableEntries(protectedCompositeKeys);
         if (evictable === 0) {
-          const quotaErr = new Error(
-            `QuotaExceededError (HEXDB_QUOTA_EXCEEDED): persistent data and WAL preserved; no regenerable cache entries remain to evict (${err?.message || 'quota full'})`,
-            { cause: err },
-          );
-          quotaErr.name = 'QuotaExceededError';
-          quotaErr.code = 'HEXDB_QUOTA_EXCEEDED';
-          throw quotaErr;
+          throw makeQuotaExceededError(err, 'persistent data and WAL preserved; no regenerable cache entries remain to evict');
         }
         const evictBatch = Math.max(1, Math.ceil(evictable * 0.25));
         const evicted = await this._evictOldestEntries(evictBatch, protectedCompositeKeys, rollbackSnap);
-        if (evicted === 0) throw lastErr;
+        if (evicted === 0) {
+          throw makeQuotaExceededError(err, 'persistent data and WAL preserved; no regenerable cache entries could be evicted');
+        }
+        retries += 1;
       }
     }
   }
