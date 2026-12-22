@@ -1,0 +1,326 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { RangeReader } from '../../js/bytesource/range-reader.js';
+import { getFallbackCounts, resetAllTelemetry } from '../../js/core/wasm-telemetry.js';
+import * as appAdapter from '../../js/analysis/query/app-adapter.js';
+import * as engineWorker from '../../js/platform/engine-worker.js';
+const { imageDecompilerOptionsForApp, releaseFileBytesCache } = appAdapter;
+const {
+  createWorkerMessageDispatcher,
+  getStoredBinary,
+  getBinaryStoreStats,
+  clearBinaryStore,
+  MAX_BINARY_STORE_BYTES,
+} = engineWorker;
+import { buildWasmAnalysisInputs } from '../../js/analysis/wasm-input-builder.js';
+import {
+  createRebuildPlan,
+  materializeRebuildPlan,
+  validateRebuildOutput,
+} from '../../js/rebuild/index.js';
+import {
+  createRebuildTransaction,
+  materializeRebuildTransaction,
+} from '../../js/rebuild/transaction-v2.js';
+import { stableDigestBytes } from '../../js/core/identity/index.js';
+
+const MIB = 1024 * 1024;
+const HUGE_SIZE = 128 * MIB + 64 * 1024; // >128 MiB virtual/sparse size
+
+function makeSparseBlob(size, onFullRead = null) {
+  return {
+    size,
+    type: 'application/octet-stream',
+    arrayBuffer() {
+      if (typeof onFullRead === 'function') onFullRead();
+      throw new Error(`Unexpected full arrayBuffer() read on ${size}-byte sparse Blob`);
+    },
+    slice(start = 0, end = size) {
+      const s = Math.max(0, Math.min(size, start));
+      const e = Math.max(s, Math.min(size, end));
+      const len = e - s;
+      return {
+        size: len,
+        async arrayBuffer() {
+          const buf = new Uint8Array(len);
+          for (let i = 0; i < Math.min(len, 16); i++) {
+            buf[i] = (s + i) & 0xff;
+          }
+          return buf.buffer;
+        },
+      };
+    },
+  };
+}
+
+function makeSparseRangeReader(size, { onRead } = {}) {
+  let bytesRead = 0;
+  let readCalls = 0;
+  const reader = new RangeReader({
+    size,
+    readRaw: async (offset, length) => {
+      readCalls++;
+      bytesRead += length;
+      if (onRead) onRead(offset, length);
+      const out = new Uint8Array(length);
+      for (let i = 0; i < length; i++) {
+        out[i] = (offset + i) & 0xff;
+      }
+      return out;
+    },
+  }, { pageSize: 64 * 1024, maxCachedBytes: 4 * 1024 * 1024 });
+  return {
+    reader,
+    getBytesRead: () => bytesRead,
+    getReadCalls: () => readCalls,
+  };
+}
+
+async function invokeWorker(dispatcher, method, args = {}, { id = 1, budgetUnits = 1000 } = {}) {
+  const replies = [];
+  const res = await dispatcher.handleMessage({ type: 'call', id, method, args, budgetUnits });
+  void res;
+  return replies;
+}
+
+function makeWorkerHarness() {
+  const replies = [];
+  const dispatcher = createWorkerMessageDispatcher((msg) => replies.push(msg));
+  return {
+    dispatcher,
+    async call(method, args = {}, id = 1) {
+      replies.length = 0;
+      await dispatcher.handleMessage({ type: 'call', id, method, args, budgetUnits: 1000 });
+      return replies[replies.length - 1];
+    },
+  };
+}
+
+test('Track4 app-adapter: oversized Blob skips full arrayBuffer() read and records fallback', async () => {
+  resetAllTelemetry();
+  let fullReadCalled = false;
+  const fakeFile = makeSparseBlob(HUGE_SIZE, () => { fullReadCalled = true; });
+  const app = { backend: { file: fakeFile }, store: { get: () => null } };
+
+  const opts = await imageDecompilerOptionsForApp(app, null);
+  assert.equal(fullReadCalled, false, 'must not call file.arrayBuffer() for >64 MiB file');
+  assert.equal(opts.fileBytes ?? null, null, 'must not populate fileBytes for oversized file');
+  const counts = getFallbackCounts();
+  assert.ok(
+    (counts['app_adapter:file_bytes_cache_size_limit'] || 0) >= 1,
+    `expected app_adapter:file_bytes_cache_size_limit fallback, got ${JSON.stringify(counts)}`,
+  );
+});
+
+test('Track4 app-adapter: small Blob caches and releaseFileBytesCache clears it', async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  let reads = 0;
+  const smallFile = {
+    size: bytes.byteLength,
+    arrayBuffer: async () => {
+      reads++;
+      return bytes.buffer.slice(0);
+    },
+  };
+  const app = { backend: { file: smallFile }, store: { get: () => null } };
+
+  const first = await imageDecompilerOptionsForApp(app, null);
+  assert.deepEqual(first.fileBytes, bytes);
+  assert.equal(reads, 1);
+
+  const second = await imageDecompilerOptionsForApp(app, null);
+  assert.deepEqual(second.fileBytes, bytes);
+  assert.equal(reads, 1, 'second call should hit cache');
+
+  assert.equal(typeof releaseFileBytesCache, 'function', 'releaseFileBytesCache must be exported');
+  releaseFileBytesCache(smallFile);
+
+  const third = await imageDecompilerOptionsForApp(app, null);
+  assert.deepEqual(third.fileBytes, bytes);
+  assert.equal(reads, 2, 'after release, file should be re-read');
+  releaseFileBytesCache();
+});
+
+test('Track4 app-adapter: abort signal cancels before full-file read', async () => {
+  let fullReadCalled = false;
+  const smallBlob = {
+    size: 16,
+    arrayBuffer: async () => {
+      fullReadCalled = true;
+      return new Uint8Array(16).buffer;
+    },
+  };
+  const ac = new AbortController();
+  ac.abort(new Error('cancelled-by-test'));
+  const app = { backend: { file: smallBlob }, store: { get: () => null } };
+
+  await assert.rejects(
+    () => imageDecompilerOptionsForApp(app, null, { signal: ac.signal }),
+    (err) => err?.name === 'AbortError' || /cancelled-by-test/.test(String(err?.message || err)),
+  );
+  assert.equal(fullReadCalled, false, 'aborted signal must prevent arrayBuffer() read');
+});
+
+test('Track4 engine-worker: rejects oversized Blob before arrayBuffer() and enforces LRU byte cap', async () => {
+  resetAllTelemetry();
+  clearBinaryStore();
+  const harness = makeWorkerHarness();
+
+  // 1) Oversized Blob rejected before full read
+  let fullReadCalled = false;
+  const hugeBlob = new Blob([]);
+  Object.defineProperty(hugeBlob, 'size', { value: HUGE_SIZE });
+  hugeBlob.arrayBuffer = async () => {
+    fullReadCalled = true;
+    throw new Error('Must not read huge Blob');
+  };
+  const rHuge = await harness.call('binary.load', { binaryId: 'huge', bytes: hugeBlob }, 1);
+  assert.equal(rHuge.ok, false, 'binary.load must reject oversized Blob');
+  assert.equal(fullReadCalled, false, 'must not call Blob.arrayBuffer() for oversized Blob');
+  const counts = getFallbackCounts();
+  assert.ok(
+    (counts['engine_worker:binary_store_size_limit'] || 0) >= 1,
+    `expected engine_worker:binary_store_size_limit fallback, got ${JSON.stringify(counts)}`,
+  );
+
+  // 2) LRU eviction keeps total bytes <= MAX_BINARY_STORE_BYTES
+  assert.ok(Number.isSafeInteger(MAX_BINARY_STORE_BYTES) && MAX_BINARY_STORE_BYTES > 0);
+  const chunkSize = Math.floor(MAX_BINARY_STORE_BYTES * 0.45);
+  const a = new Uint8Array(chunkSize);
+  const b = new Uint8Array(chunkSize);
+  const c = new Uint8Array(chunkSize);
+
+  const r1 = await harness.call('binary.load', { binaryId: 'a', bytes: a }, 2);
+  const r2 = await harness.call('binary.load', { binaryId: 'b', bytes: b }, 3);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  // Touch 'a' so 'b' becomes LRU
+  assert.equal(getStoredBinary('a')?.byteLength, chunkSize);
+
+  const r3 = await harness.call('binary.load', { binaryId: 'c', bytes: c }, 4);
+  assert.equal(r3.ok, true);
+  assert.equal(getStoredBinary('b'), null, 'LRU entry b should be evicted');
+  assert.ok(getStoredBinary('a') != null, 'recently used entry a should remain');
+  assert.ok(getStoredBinary('c') != null, 'new entry c should remain');
+  const stats = getBinaryStoreStats();
+  assert.ok(stats.bytes <= MAX_BINARY_STORE_BYTES, `stored bytes ${stats.bytes} exceeded cap ${MAX_BINARY_STORE_BYTES}`);
+
+  // 3) Explicit binary.clear releases everything
+  const rClear = await harness.call('binary.clear', {}, 5);
+  assert.equal(rClear.ok, true);
+  assert.equal(getBinaryStoreStats().bytes, 0);
+  assert.equal(getBinaryStoreStats().count, 0);
+});
+
+test('Track4 wasm-input-builder: accepts RangeReader for >100MB sparse binary with bounded memory and reads', async () => {
+  const { reader, getBytesRead, getReadCalls } = makeSparseRangeReader(HUGE_SIZE);
+  const memBefore = process.memoryUsage();
+  const app = {
+    backend: { file: reader },
+    store: {
+      get: (k) => k === 'regions' ? [
+        { segment: '__TEXT', section: '__text', exec: true, fileOffset: 0x1000, size: 0x2000, vmAddr: 0x100001000n },
+        { segment: '__DATA_CONST', section: '__const', exec: false, fileOffset: 0x100000, size: 0x4000, vmAddr: 0x100100000n },
+      ] : null,
+    },
+    currentSlice: () => ({ offset: 0, size: HUGE_SIZE }),
+  };
+
+  const result = await buildWasmAnalysisInputs(app, { reader });
+  const memAfter = process.memoryUsage();
+  const heapDeltaMiB = (memAfter.heapUsed - memBefore.heapUsed) / MIB;
+
+  assert.ok(result.image, 'should build packed image from >100MB RangeReader');
+  assert.ok(result.codeBytes && result.codeBytes.byteLength === 0x2000, 'should read only needed __text range');
+  assert.ok(result.dataSections && result.dataSections.length === 1, 'should extract __const section');
+  assert.ok(getBytesRead() < 1 * MIB, `expected <1 MiB read from 128 MiB binary, got ${getBytesRead()}`);
+  assert.ok(getReadCalls() <= 4, `expected bounded RangeReader calls, got ${getReadCalls()}`);
+  assert.ok(heapDeltaMiB < 32, `expected heap delta <32 MiB, got ${heapDeltaMiB.toFixed(2)} MiB`);
+
+  reader.clear();
+});
+
+test('Track4 rebuild/index.js: rejects oversized Blob before read, honors pre-abort, supports RangeReader', async () => {
+  resetAllTelemetry();
+  let fullReadCalled = false;
+  const hugeBlob = makeSparseBlob(HUGE_SIZE, () => { fullReadCalled = true; });
+  const dummyHash = `bytes:${stableDigestBytes(new Uint8Array([0, 1, 2, 3]))}`;
+  const plan = createRebuildPlan({
+    binaryId: 'bin-huge',
+    sourceHash: dummyHash,
+    operations: [{ offset: 0, before: [0], after: [1] }],
+  });
+
+  // 1) Pre-abort must NOT read source
+  const ac = new AbortController();
+  ac.abort('stop');
+  const cancelled = await materializeRebuildPlan(plan, hugeBlob, { signal: ac.signal });
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(fullReadCalled, false, 'pre-abort must happen before sourceBytes()');
+
+  // 2) Oversized Blob rejected before full read
+  const rejected = await materializeRebuildPlan(plan, hugeBlob);
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(fullReadCalled, false, 'must not call arrayBuffer() on oversized Blob');
+  const counts = getFallbackCounts();
+  assert.ok(
+    (counts['rebuild:source_size_limit'] || 0) >= 1,
+    `expected rebuild:source_size_limit fallback, got ${JSON.stringify(counts)}`,
+  );
+
+  // 3) Legitimate RangeReader rebuild preserves exact bytes
+  const small = new Uint8Array([0x10, 0x20, 0x30, 0x40]);
+  const smallPlan = createRebuildPlan({
+    binaryId: 'bin-small',
+    sourceHash: `bytes:${stableDigestBytes(small)}`,
+    operations: [{ offset: 1, before: [0x20], after: [0x99] }],
+  });
+  const rr = RangeReader.fromBytes(small);
+  const mat = await materializeRebuildPlan(smallPlan, rr);
+  assert.equal(mat.status, 'materialized');
+  assert.deepEqual(Array.from(mat.bytes), [0x10, 0x99, 0x30, 0x40]);
+
+  const val = await validateRebuildOutput(smallPlan, mat, { original: hugeBlob });
+  assert.equal(val.status, 'invalid');
+  assert.equal(fullReadCalled, false, 'validateRebuildOutput must not call arrayBuffer() on oversized original');
+});
+
+test('Track4 rebuild/transaction-v2.js: rejects oversized Blob before read without explicit maxOutputBytes', async () => {
+  resetAllTelemetry();
+  let fullReadCalled = false;
+  const hugeBlob = makeSparseBlob(HUGE_SIZE, () => { fullReadCalled = true; });
+  const tx = createRebuildTransaction({
+    binaryId: 'tx-huge',
+    format: 'elf',
+    architecture: 'arm64',
+    loaderVersion: 'v1',
+    sourceHash: `bytes:${stableDigestBytes(new Uint8Array([0, 1, 2, 3]))}`,
+    operations: [{ id: 'op1', offset: 0, before: [0], after: [1], provenance: { source: 'test' } }],
+  });
+
+  // Without explicit maxOutputBytes, default bound must reject huge Blob BEFORE arrayBuffer()
+  const rejected = await materializeRebuildTransaction(tx, hugeBlob);
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(fullReadCalled, false, 'must not call arrayBuffer() on oversized Blob');
+  const counts = getFallbackCounts();
+  assert.ok(
+    (counts['rebuild_v2:source_size_limit'] || 0) >= 1,
+    `expected rebuild_v2:source_size_limit fallback, got ${JSON.stringify(counts)}`,
+  );
+
+  // Legitimate RangeReader rebuild preserves exact bytes
+  const small = new Uint8Array([0xAA, 0xBB, 0xCC, 0xDD]);
+  const smallTx = createRebuildTransaction({
+    binaryId: 'tx-small',
+    format: 'elf',
+    architecture: 'arm64',
+    loaderVersion: 'v1',
+    sourceHash: `bytes:${stableDigestBytes(small)}`,
+    operations: [{ id: 'op1', offset: 2, before: [0xCC], after: [0xEE], provenance: { source: 'test' } }],
+  });
+  const rr = RangeReader.fromBytes(small);
+  const mat = await materializeRebuildTransaction(smallTx, rr);
+  assert.equal(mat.status, 'materialized');
+  assert.deepEqual(Array.from(mat.bytes), [0xAA, 0xBB, 0xEE, 0xDD]);
+});

@@ -7415,6 +7415,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/performance/large-binary-oom-track04.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/performance/issue-8887-natural-loop-membership-budget.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

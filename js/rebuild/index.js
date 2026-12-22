@@ -1,6 +1,9 @@
 import { deepFreeze, stableDigest, stableDigestBytes } from '../core/identity/index.js';
 import { PatchSet } from '../patch.js';
+import { RangeReader } from '../bytesource/range-reader.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
+export const DEFAULT_MAX_REBUILD_BYTES = 128 * 1024 * 1024;
 export const REBUILD_PLAN_VERSION = 'hex-rebuild-plan-v1';
 export const REBUILD_LEVELS = Object.freeze(['R0', 'R1', 'R2', 'R3', 'R4', 'R5']);
 // Publication accepts only validation artifacts emitted by this module. A
@@ -87,8 +90,68 @@ export function adaptPatchSetToRebuildPlan(patchSet, input = {}) {
   return createRebuildPlan({ ...input, operations });
 }
 
-async function sourceBytes(source) {
-  if (typeof Blob !== 'undefined' && source instanceof Blob) return new Uint8Array(await source.arrayBuffer());
+function declaredSourceLength(source) {
+  if (source instanceof RangeReader) return source.size;
+  if (typeof Blob !== 'undefined' && source instanceof Blob) {
+    return Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
+  }
+  if (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0) {
+    return source.size;
+  }
+  if (source instanceof Uint8Array || source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return source.byteLength;
+  if (Array.isArray(source)) return source.length;
+  return null;
+}
+
+async function readBoundedWithRangeReader(reader, maxBytes, signal) {
+  const total = reader.size;
+  if (total > maxBytes) {
+    recordFallback('rebuild:source_size_limit');
+    const err = new RangeError(`source-size-limit-exceeded: ${total} > ${maxBytes}`);
+    err.code = 'SOURCE_SIZE_LIMIT';
+    throw err;
+  }
+  if (total === 0) return new Uint8Array(0);
+  const out = new Uint8Array(total);
+  const step = Math.max(64 * 1024, Math.min(reader.maxPageSize || 2 * 1024 * 1024, total));
+  for (let offset = 0; offset < total; offset += step) {
+    if (signal?.aborted) {
+      const err = new Error('cancelled-during-read');
+      err.name = 'AbortError';
+      throw err;
+    }
+    const len = Math.min(step, total - offset);
+    const chunk = await reader.read(offset, len, { signal });
+    out.set(chunk, offset);
+  }
+  return out;
+}
+
+async function sourceBytes(source, { maxBytes = DEFAULT_MAX_REBUILD_BYTES, signal = null } = {}) {
+  if (signal?.aborted) {
+    const err = new Error('cancelled-before-read');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const declared = declaredSourceLength(source);
+  if (declared != null && declared > maxBytes) {
+    recordFallback('rebuild:source_size_limit');
+    const err = new RangeError(`source-size-limit-exceeded: ${declared} > ${maxBytes}`);
+    err.code = 'SOURCE_SIZE_LIMIT';
+    throw err;
+  }
+  if (source instanceof RangeReader) {
+    return readBoundedWithRangeReader(source, maxBytes, signal);
+  }
+  if ((typeof Blob !== 'undefined' && source instanceof Blob)
+    || (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0)) {
+    const ownedReader = RangeReader.fromBlob(source);
+    try {
+      return await readBoundedWithRangeReader(ownedReader, maxBytes, signal);
+    } finally {
+      ownedReader.clear();
+    }
+  }
   return bytes(source);
 }
 
@@ -109,7 +172,22 @@ function applyRebuildOperations(plan, original, cancelReason = () => null) {
 
 export async function materializeRebuildPlan(plan, source, options = {}) {
   assertRebuildPlanIntegrity(plan);
-  const original = await sourceBytes(source);
+  if (options.signal?.aborted) return { status: 'cancelled', reason: 'cancelled-before-materialization', planId: plan.planId };
+  const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
+    ? options.maxBytes
+    : DEFAULT_MAX_REBUILD_BYTES;
+  let original;
+  try {
+    original = await sourceBytes(source, { maxBytes, signal: options.signal });
+  } catch (error) {
+    if (options.signal?.aborted || error?.name === 'AbortError') {
+      return { status: 'cancelled', reason: 'cancelled-during-materialization', planId: plan.planId };
+    }
+    if (error?.code === 'SOURCE_SIZE_LIMIT') {
+      return { status: 'rejected', reason: 'source-size-limit-exceeded', maxBytes, planId: plan.planId };
+    }
+    throw error;
+  }
   if (options.signal?.aborted) return { status: 'cancelled', reason: 'cancelled-before-materialization', planId: plan.planId };
   if (plan.sourceHash && plan.sourceHash !== hashBytes(original) && options.allowSourceHashMismatch !== true) return { status: 'rejected', reason: 'source-identity-mismatch', planId: plan.planId, expected: plan.sourceHash, observed: hashBytes(original) };
   const applied = applyRebuildOperations(plan, original, () => (options.signal?.aborted ? 'cancelled-during-materialization' : null));
@@ -184,7 +262,10 @@ export async function validateRebuildOutput(plan, materialized, options = {}) {
 
   if (options.original != null) {
     try {
-      const original = await sourceBytes(options.original);
+      const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
+        ? options.maxBytes
+        : DEFAULT_MAX_REBUILD_BYTES;
+      const original = await sourceBytes(options.original, { maxBytes, signal: options.signal });
       const applied = applyRebuildOperations(plan, original);
       const declared = Array.isArray(materialized.touched) ? materialized.touched : null;
       let reason = null;

@@ -324,7 +324,11 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     : (primaryExec?.bytes instanceof Uint8Array ? primaryExec.bytes : null));
 
   const file = app?.backend?.file ?? null;
-  if (!file || typeof file.slice !== 'function' || signal?.aborted) {
+  const callerReader = o.reader instanceof RangeReader
+    ? o.reader
+    : (file instanceof RangeReader ? file : null);
+  const canSliceBlob = Boolean(file && typeof file.slice === 'function');
+  if ((!callerReader && !canSliceBlob) || signal?.aborted) {
     return {
       image,
       dataSections,
@@ -340,7 +344,10 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     };
   }
 
-  const fileSizeBig = toBigIntOrNull(file.size) ?? 0n;
+  let ownedReader = null;
+  const activeReader = callerReader || (toSafeNonNegInt(file?.size) != null ? (ownedReader = RangeReader.fromBlob(file)) : null);
+  try {
+  const fileSizeBig = toBigIntOrNull(callerReader ? callerReader.size : file?.size) ?? 0n;
   const sliceOffsetBig = toBigIntOrNull(slice?.offset ?? sliceInfo?.sliceOffset) ?? 0n;
   let sliceSizeBig = toBigIntOrNull(slice?.size ?? sliceInfo?.sliceSize);
   if (sliceSizeBig == null || sliceSizeBig <= 0n) {
@@ -364,8 +371,8 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       const sliceStart = toSafeNonNegInt(sliceOffsetBig);
       const sliceLen = toSafeNonNegInt(sliceSizeBig);
       if (sliceStart != null && sliceLen != null && sliceLen > 0) {
-        const sliceBytes = await readBlobSlice(file, sliceStart, sliceLen, signal);
-        if (sliceBytes && sliceBytes.length > 0) {
+        const sliceBytes = await readBlobSlice(file, sliceStart, sliceLen, signal, activeReader);
+        if (sliceBytes && sliceBytes.length > 0 && !signal?.aborted) {
           const sections = [];
           const builtDataSections = [];
           for (const r of fileBackedRegions) {
@@ -460,7 +467,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
         if (remaining <= 0) { dataSectionsTruncated = true; break; }
         const want = Math.min(item.readLen, remaining);
         if (want <= 0) continue;
-        const chunk = await readBlobSlice(file, item.absOff, want, signal);
+        const chunk = await readBlobSlice(file, item.absOff, want, signal, activeReader);
         if (!chunk || chunk.length < item.readLen) dataSectionsTruncated = true;
         if (!chunk || chunk.length === 0) continue;
         loaded.push({ ...item, chunk, packedOff: totalBytes });
@@ -474,6 +481,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
         for (const item of loaded) {
           packed.set(item.chunk, item.packedOff);
           const len = item.chunk.length;
+          item.chunk = null;
           sections.push({
             segment: item.seg,
             segname: item.seg,
@@ -493,6 +501,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             });
           }
         }
+        loaded.length = 0;
         const packedImage = {
           bytes: packed,
           sections,
@@ -517,7 +526,8 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       if (rawLen > MAX_CODE_BYTES) {
         recordFallback('wasm_input_builder:size-limit');
       }
-      codeBytes = await readBlobSlice(file, absOff, readLen, signal);
+      codeBytes = await readBlobSlice(file, absOff, readLen, signal, activeReader);
+      if (signal?.aborted) codeBytes = null;
     }
   }
 
@@ -534,4 +544,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     pointerFormat,
     ...(rttiOnly ? { dataSectionsTruncated, rttiImage } : {}),
   };
+  } finally {
+    ownedReader?.clear();
+  }
 }
