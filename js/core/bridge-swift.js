@@ -5,6 +5,7 @@
  * to wasm/hex_engine.wasm with <= 128 KiB scratch framing and fail-closed
  * telemetry under domain `swift_metadata`.
  */
+import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import * as wasmModuleApi from './hex-engine-wasm.js';
 import { recordWasmCall, recordFallback } from './wasm-telemetry.js';
 
@@ -26,8 +27,10 @@ const SIZEOF_THUNK_OUT = 16;
 const SIZEOF_STUB_RANGE = 16;
 const SIZEOF_VTABLE_REC = 8;
 
-function noteFallback(reason, err = undefined) {
-  recordFallback(`${DOMAIN}:${reason}`, err);
+function noteFallback(reason, err = undefined, ex = null) {
+  const key = `${DOMAIN}:${reason}`;
+  if (ex) recordBridgeFailure(ex, key, err);
+  else recordFallback(key, err);
   return null;
 }
 
@@ -177,10 +180,12 @@ export async function swiftUnwrapArm64ThunkBatch(codeBuf, reqs, stubRanges = [],
       }
       recordWasmCall(DOMAIN);
     } catch (err) {
-      return noteFallback('wasm_exception', err);
+      return noteFallback('wasm_exception', err, ex);
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-swift:catch_L176'); }
+      resetScratchSafe(ex, DOMAIN);
     }
+    // #10139: a cleanup trap also ends the batch before the next WASM call.
+    if (isRetiredEngine(ex)) return null;
   }
 
   return allOut;
@@ -238,10 +243,12 @@ export async function swiftResolveVtableLabelsBatch(methods) {
       initOffset += batchInits;
       recordWasmCall(DOMAIN);
     } catch (err) {
-      return noteFallback('wasm_exception', err);
+      return noteFallback('wasm_exception', err, ex);
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-swift:catch_L237'); }
+      resetScratchSafe(ex, DOMAIN);
     }
+    // #10139: a cleanup trap also ends the batch before the next WASM call.
+    if (isRetiredEngine(ex)) return null;
     cursor += n;
   }
 
@@ -357,10 +364,12 @@ export async function swiftInspectMetadataAccessorBatch(codeBuf, reqs) {
       }
       recordWasmCall(DOMAIN);
     } catch (err) {
-      return noteFallback('wasm_exception', err);
+      return noteFallback('wasm_exception', err, ex);
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-swift:catch_L348'); }
+      resetScratchSafe(ex, DOMAIN);
     }
+    // #10139: a cleanup trap also ends the batch before the next WASM call.
+    if (isRetiredEngine(ex)) return null;
   }
 
   return allOut;

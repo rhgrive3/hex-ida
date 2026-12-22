@@ -242,3 +242,44 @@ it('PR #10139: a value scan never re-enters trapped exports, including during te
   }
   resetHexEngineForTest();
 });
+
+it('PR #10139: Swift and HexSig never reset or reuse a trapped engine', async () => {
+  const { swiftResolveVtableLabelsBatch } = await import('../js/core/bridge-swift.js');
+  const { hexsigStripArm64LandingPads } = await import('../js/core/bridge-hexsig.js');
+  const Native = WebAssembly.Instance;
+  for (const [name, run] of [
+    ['hex_swift_resolve_vtable_labels_batch', () => swiftResolveVtableLabelsBatch(Array(2049).fill({}))],
+    ['hex_hexsig_strip_arm64_landing_pads', () => hexsigStripArm64LandingPads(new Uint8Array(8))],
+  ]) {
+    for (const phase of ['call', 'cleanup', 'js']) {
+      resetHexEngineForTest();
+      let resets = 0, calls = 0, ex;
+      try {
+        WebAssembly.Instance = function(module, imports) {
+          const native = new Native(module, imports).exports;
+          return { exports: { ...native,
+            hex_engine_scratch_reset() {
+              if (++resets === 2 && phase === 'cleanup') throw new WebAssembly.RuntimeError('cleanup');
+              native.hex_engine_scratch_reset();
+            },
+            [name]() {
+              calls++;
+              if (phase === 'js') throw new TypeError('local copy');
+              if (phase === 'call') throw new WebAssembly.RuntimeError('body');
+              return 0;
+            },
+          } };
+        };
+        ex = getHexEngineExports();
+        assert.ok(ex);
+      } finally {
+        WebAssembly.Instance = Native;
+      }
+      await run();
+      assert.equal(calls, 1, name + ' ' + phase);
+      assert.equal(resets, phase === 'call' ? 1 : 2, name + ' ' + phase);
+      assert.equal(getHexEngineExports().memory === ex.memory, phase === 'js', name + ' ' + phase);
+    }
+  }
+  resetHexEngineForTest();
+});

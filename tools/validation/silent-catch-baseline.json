@@ -429,19 +429,6 @@
       "backends:catch_L454",
       "backends:catch_L75"
     ],
-    "js/core/bridge-hexsig.js": [
-      "bridge-hexsig:catch_L110",
-      "bridge-hexsig:catch_L145",
-      "bridge-hexsig:catch_L280",
-      "bridge-hexsig:catch_L427",
-      "bridge-hexsig:catch_L538",
-      "bridge-hexsig:catch_L614"
-    ],
-    "js/core/bridge-swift.js": [
-      "bridge-swift:catch_L176",
-      "bridge-swift:catch_L237",
-      "bridge-swift:catch_L348"
-    ],
     "js/debug/remote-protocol.js": [
       "remote-protocol:catch_L410",
       "remote-protocol:catch_L420",

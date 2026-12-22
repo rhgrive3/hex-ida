@@ -19246,12 +19246,7 @@
     {
       "path": "tests/wasm-loader-init-order.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - discovers all 34 js/ files referencing getHexEngineExports (1 canonical loader + 33 callers)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-memory-detached-view-regression.test.mjs",
@@ -19361,12 +19356,7 @@
     {
       "path": "tests/wasm-streaming-loader.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - scripts/build-wasm.mjs template and index.html include streaming preload support",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-trap-recovery-and-engine-fixes.test.mjs",
