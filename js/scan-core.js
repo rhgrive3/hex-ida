@@ -1075,6 +1075,7 @@
 
         if (Words.isCallImm(w) || Words.isIndirectCall(w)) {
           for (let r = 0; r <= 18; r++) forget(r);
+          forget(30); // REG-SHAPE-LR: BL/BLR replace LR with the return PC.
           pAmtKind[0] = AMT_CALL;
           continue;
         }

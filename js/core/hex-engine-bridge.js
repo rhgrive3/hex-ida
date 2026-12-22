@@ -10249,7 +10249,7 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
     if (!input || !output || (state && !registers)) return noteFallback(domain, 'oom');
     new Uint32Array(ex.memory.buffer, input, words.length).set(words);
     if (state) new Uint32Array(ex.memory.buffer, registers, state.length).set(state);
-    const n = state ? scan(input, words.length, registers, output, cap) : scan(input, words.length, output);
+    const n = state ? scan(input, words.length, registers, output, cap) : scan(input, words.length, output, cap);
     if (!Number.isInteger(n) || n < 0 || n > cap) return noteFallback(domain, 'invalid_result');
     const events = new Int32Array(ex.memory.buffer, output, n * stride).slice();
     if (state) state.set(new Uint32Array(ex.memory.buffer, registers, state.length));

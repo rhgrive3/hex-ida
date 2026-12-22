@@ -2081,3 +2081,49 @@ test('REG-FP-GP: only a GPR destination kills a tracked GPR with the same regist
     }
   }
 });
+
+test('REG-SHAPE-LR: BL and BLR clobber x30 but preserve x19 across a call', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x4000n;
+  for (const call of [0x94000001, 0xd63f0100]) {
+    const file = makeFileFromBytes('call.bin', wordsToBytes([
+      encLdrUoff32(30, 20, 4), encAddImm32(30, 30, 1),
+      encLdrUoff32(19, 20, 8), encAddImm32(19, 19, 1), call,
+      encStrUoff32(30, 20, 4), encStrUoff32(19, 20, 8), RET,
+    ]));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    const check = result => assert.deepEqual(Array.from(result.addr), [base + 24n]);
+    for (const engine of [undefined, bridge]) {
+      check(await core.scanValueShapesChunk({ file, region, chunkStart:0, chunkEnd:file.size, bridge:engine }));
+    }
+    const worker = createClassicLegacyWorker();
+    await setupWorkerWithRegions(worker, { file, regions:[region] });
+    check(await worker.call('valueShapes', { regionId:region.id }));
+  }
+});
+
+test('REG-FIELD-CAP: field descriptor writes stay within the supplied event capacity', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  // Source PRs can still be running the previously published engine.
+  if (!ex?.hex_arm64_field_accesses) return;
+  ex.hex_engine_scratch_reset();
+  try {
+    const input = ex.hex_engine_scratch_alloc(8);
+    const output = ex.hex_engine_scratch_alloc(32);
+    assert.ok(input && output);
+    new Uint32Array(ex.memory.buffer, input, 2).fill(encLdrUoff32(1, 2, 4));
+    const words = new Uint32Array(ex.memory.buffer, output, 8);
+    words.fill(0xfeedface);
+    // Omitted i32 argument in an older JS bridge becomes zero in WASM.
+    assert.equal(ex.hex_arm64_field_accesses(input, 2, output), -1);
+    assert.equal(ex.hex_arm64_field_accesses(input, 2, output, 3), -1);
+    assert.ok(words.every(x => x === 0xfeedface));
+    assert.equal(ex.hex_arm64_field_accesses(input, 2, output, 1), 1);
+    assert.deepEqual(Array.from(words.subarray(0, 3)), [0, 4, 4]);
+    assert.ok(words.subarray(4).every(x => x === 0xfeedface));
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});

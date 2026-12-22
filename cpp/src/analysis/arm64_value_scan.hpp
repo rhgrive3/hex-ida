@@ -58,6 +58,7 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
   const uint8_t kind = scan_kind(w);
   if (kind == HEX_ARM64_KIND_CALL || kind == HEX_ARM64_KIND_INDCALL) {
     for (unsigned i = 0; i <= 18; ++i) forget(s, i);
+    forget(s, 30);  // REG-SHAPE-LR: BL/BLR write the return PC into LR.
     s.reg[0].amount = Call;
     return false;
   }
@@ -174,10 +175,13 @@ int32_t hex_arm64_value_shapes(const uint32_t* words, uint32_t n, hex::value_sca
 // One compact descriptor per matching instruction. The caller handles the
 // requested sizes, per-offset caps and pair expansion in encounter order.
 HEX_WASM_EXPORT("hex_arm64_field_accesses")
-int32_t hex_arm64_field_accesses(const uint32_t* words, uint32_t n, uint32_t* events) {
-  if (!words || !events || n > hex::value_scan::kBlockWords) return -1;
+int32_t hex_arm64_field_accesses(const uint32_t* words, uint32_t n, uint32_t* events, uint32_t cap) {
+  // REG-FIELD-CAP (scan-parallel-equivalence): cap counts four-word events.
+  // An older JS caller omits cap, which WASM receives as zero. Return an
+  // error for nonempty input so it retries in JS instead of losing matches.
+  if (!words || !events || n > hex::value_scan::kBlockWords || cap > n || (n && !cap)) return -1;
   uint32_t count = 0;
-  for (uint32_t i = 0; i < n; ++i) {
+  for (uint32_t i = 0; i < n && count < cap; ++i) {
     const auto w = words[i];
     const auto kind = hex::value_scan::scan_kind(w);
     if (kind != HEX_ARM64_KIND_LOAD && kind != HEX_ARM64_KIND_STORE && kind != HEX_ARM64_KIND_ATOMIC) continue;

@@ -2704,6 +2704,8 @@ async function scanValueShapes({ regionId, requestId, epoch }) {
        */
       if (Words.isCallImm(w) || Words.isIndirectCall(w)) {
         for (let r = 0; r <= 18; r++) { pBase[r] = -1; spanOf[r] = 0; }
+        forget(30); // REG-SHAPE-LR: BL/BLR replace LR with the return PC.
+        pAmtKind[30] = AMT_NONE;
         pBase[0] = -1;
         // 戻り値は「呼んだ先で決まった量」。ダメージ計算はたいていこの形。
         pAmtKind[0] = AMT_NONE;
