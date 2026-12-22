@@ -420,3 +420,20 @@ test('reading syntax keeps width, signedness, evaluation order and ambiguous C e
     'int *p, n;', 'volatile int* p;', 'return *(uint32_t*)(p + offset());',
   ]) assert.equal(readingLine(c), c);
 });
+
+test('only reader-generated tokens lose navigation on a reformatted line', async () => {
+  const restore = installFakeDom();
+  try {
+    const { appendHighlighted } = await import('../../js/ui/decompiler-provenance.js');
+    const row = new FakeElement('span');
+    const calls = [];
+    const options = { reading: true, resolveCallee: name => { calls.push(name); return 1000n; }, onOpenCallee() {} };
+    appendHighlighted(row, 'int32_t out = Pointer<4;', options);
+    appendHighlighted(row, 'int32_t v = memory.read(p);', options);
+    appendHighlighted(row, 'int32_t* p = *memory;', options);
+    appendHighlighted(row, 'int32_t let = function(3);', options);
+    const tokens = row.querySelectorAll('[data-tok]').map(el => el.getAttribute('data-tok'));
+    assert.deepEqual(tokens, ['out', 'Pointer', 'v', 'memory', 'read', 'p', 'p', 'memory', 'let', 'function']);
+    assert.deepEqual(calls, ['read', 'function']);
+  } finally { restore(); }
+});

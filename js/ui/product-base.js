@@ -3673,16 +3673,17 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       matchIdx = -1;
       countEl.textContent = '0/0';
     };
-    const focusMatch = (nextIdx) => {
+    const focusMatch = (nextIdx, scroll = true) => {
       if (!matches.length) { countEl.textContent = '0/0'; return; }
       if (matchIdx >= 0 && matches[matchIdx]) matches[matchIdx].classList.remove('ui-find-active');
       matchIdx = ((nextIdx % matches.length) + matches.length) % matches.length;
       const node = matches[matchIdx];
       node.classList.add('ui-find-active');
-      node.scrollIntoView?.({ block: 'center' });
+      if (scroll) node.scrollIntoView?.({ block: 'center' });
       countEl.textContent = `${matchIdx + 1}/${matches.length}`;
     };
-    const runFind = () => {
+    const runFind = (scroll = true) => {
+      const requested = scroll ? 0 : Math.max(0, matchIdx);
       clearHighlights();
       const q = findInput.value.trim().toLowerCase();
       if (!q || !codeEl) return;
@@ -3693,7 +3694,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           matches.push(line);
         }
       }
-      if (matches.length) focusMatch(0);
+      if (matches.length) focusMatch(Math.min(requested, matches.length - 1), scroll);
     };
     const closeBar = () => {
       clearHighlights();
@@ -3708,7 +3709,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const prevBtn = uiButton('↑', { cls: 'ui-icon-action', ariaLabel: text('前の一致', 'Previous match'), onClick: () => focusMatch(matchIdx - 1) });
     const nextBtn = uiButton('↓', { cls: 'ui-icon-action', ariaLabel: text('次の一致', 'Next match'), onClick: () => focusMatch(matchIdx + 1) });
     const closeBtn = uiButton('×', { cls: 'ui-icon-action ui-find-close', ariaLabel: text('検索を閉じる', 'Close find'), onClick: closeBar });
-    findInput.addEventListener('input', runFind);
+    findInput.addEventListener('input', () => runFind());
     findInput.addEventListener('keydown', (event) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeBar(); return; }
@@ -3720,7 +3721,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
     });
     bar.append(findInput, countEl, prevBtn, nextBtn, closeBtn);
-    return { root: bar, open: openBar, close: closeBar };
+    // REG-READER-FIND: toggling JS-style replaces matched nodes. Refresh
+    // their references without scrolling away from the reader's position.
+    const refresh = () => { if (!bar.hidden) runFind(false); };
+    return { root: bar, open: openBar, close: closeBar, refresh };
   };
   s.root._openPseudocodeFind = () => activeFindBar?.open?.();
 
@@ -4139,6 +4143,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
     });
 
+    const findBar = createPseudocodeFindBar(code);
     const reading = createReadingControls(text, code, () => renderFallbackLines(false));
     const renderFallbackLines = (isInitial = false) => {
       tokHl?.destroy?.();
@@ -4230,6 +4235,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         },
       });
       activeFallbackTokHl = tokHl;
+      findBar.refresh();
 
       if (isInitial) {
         initialHighlightLines = highlightLines;
@@ -4254,7 +4260,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     renderFallbackLines(true);
 
-    const findBar = createPseudocodeFindBar(code);
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
     findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
@@ -4566,6 +4571,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           return { indices, apply: applyGoalLineHighlight };
         } : undefined;
         const provenanceView = createDecompilerProvenanceView(res, {
+          onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt,
           symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },

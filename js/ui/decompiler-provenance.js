@@ -80,11 +80,23 @@ export function appendHighlighted(row, content, opts = {}) {
   const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, resolveString = null, onOpenString = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
   const original = content;
+  let memoryAt = -1;
+  let keywordAt = -1;
+  let typeEnd = -1;
   if (opts?.reading && !commentState?.inBlockComment) {
     content = readingLine(original, isSig);
     if (content !== original) {
       row.title = original.trim();
       row.dataset.originalC = original;
+      // REG-READER-LINK: retain actual memory.read(p) and Pointer<4
+      // inside initializers. The address grammar never consumes a member
+      // access, so only a newly introduced memory. denotes a helper.
+      if (!original.split('//', 1)[0].includes('memory.')) memoryAt = content.indexOf('memory.');
+      if (isSig || /^\s*let \w+: /.test(content)) {
+        keywordAt = content.search(/\S/);
+        typeEnd = content.indexOf('=');
+        if (typeEnd < 0) typeEnd = content.length;
+      }
     }
   }
   let last = 0;
@@ -106,14 +118,9 @@ export function appendHighlighted(row, content, opts = {}) {
     const group = match.slice(1).findIndex(value => value !== undefined);
     let cls = C_TOKEN_CLASS[group] || null;
     const tokenText = match[0];
-    // REG-READER-LINK: the annotation memory.read(p) must never navigate
-    // to a symbol named "read". Preserve real calls on unchanged lines.
-    if (content !== original) {
-      if (tokenText === 'function' || tokenText === 'let') cls = 'tok-kw';
-      if ((tokenText === 'Pointer' && content[match.index + 7] === '<') ||
-          (tokenText === 'memory' && content[match.index + 6] === '.') ||
-          (cls === 'tok-fn' && content.slice(match.index - 7, match.index) === 'memory.')) cls = 'tok-type';
-    }
+    if (match.index === keywordAt) cls = 'tok-kw';
+    if ((memoryAt >= 0 && (match.index === memoryAt || match.index === memoryAt + 'memory.'.length)) ||
+        (match.index < typeEnd && tokenText === 'Pointer' && content[match.index + 7] === '<')) cls = 'tok-type';
     if (cls === 'tok-cmt' && typeof onOpenAddress === 'function') {
       const addrMatch = CMT_ADDR_RE.exec(tokenText);
       if (addrMatch) {
@@ -1822,7 +1829,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (upgrading || renderEpoch !== renderSeq || !plainPrelude.length) return;
         upgrading = true;
         const state = { inBlockComment: false };
-        const opts = { ...highlightOpts, isSig: false, commentState: state };
+        const opts = { ...highlightOpts, isSig: false, reading: false, commentState: state };
         const step = () => {
           if (renderEpoch !== renderSeq || options.signal?.aborted) { upgrading = false; return; }
           for (const { row, content, startsInComment, hasTail } of plainPrelude.splice(0, PRELUDE_UPGRADE_LINES)) {
@@ -1869,6 +1876,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           }
           if (preludeNext < activePrelude) renderPreludeThrough(preludeNext + PRELUDE_PLAIN_CHUNK);
           if (nextIdx < activeLines.length || preludeNext < activePrelude) setTimeout(pump, 0);
+          else options.onRowsRendered?.();
         };
         setTimeout(pump, 0);
       }
@@ -1876,6 +1884,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
         code.prepend(makeCommentRow());
         commentInserted = true;
       }
+      // Rebind Find after the synchronous slice and once after the last
+      // asynchronous slice. Scanning the entire view on every chunk is quadratic.
+      options.onRowsRendered?.();
       tokenHighlight = options.signal?.aborted ? null : attachTokenHighlight(code, {
         onHighlightChange: ({ token, count, index }) => {
           if (!token || !count) {

@@ -53,6 +53,8 @@ test('withLineNotes fills only missing notes', () => {
 
 test('reading notes follow the actual control flow and selected return value', () => {
   assert.match(ja('for (;;) {'), /終了条件がない/);
+  assert.match(ja('for (i = init("x;"); ; ++i) {'), /終了条件がない/);
+  assert.match(ja('for (i = 0; ; ++i) {'), /終了条件がない/);
   assert.match(ja('while (1) {'), /終了条件がない/);
   assert.doesNotMatch(ja('for (p = head; p; p = p->next) {'), /決まった回数/);
   assert.equal(ja('default:'), 'どの case にも当たらないとき');
@@ -70,6 +72,6 @@ test('reading notes distinguish a loaded value from its address and from later a
   assert.match(ja('*p = 0;'), /p が指す場所に 0 を書き込む/);
   assert.match(ja('return *p;'), /p が指す場所から.*返す/);
   assert.match(ja('return *(uint32_t*)p;'), /4 バイト.*返す/);
-  assert.doesNotMatch(ja('v1 = *(uint32_t*)p + 4;'), /p \\+ 4 の場所/);
+  assert.doesNotMatch(ja('v1 = *(uint32_t*)p + 4;'), /p \+ 4 の場所/);
   assert.doesNotMatch(ja('return *p + 1;'), /p が指す場所から値を読んで返す/);
 });

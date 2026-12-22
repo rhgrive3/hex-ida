@@ -255,6 +255,25 @@ function conditionWords(cond) {
   return null;
 }
 
+// Only the middle clause tests for exit. Skip quoted semicolons and
+// nested expressions, e.g. for (i = init("x;"); ; ++i).
+function missingForTest(header) {
+  let first = -1;
+  for (let i = 0; i < header.length; ++i) {
+    const ch = header[i];
+    if (ch === '"' || ch === "'") {
+      while (++i < header.length && header[i] !== ch) if (header[i] === '\\') ++i;
+    } else if (ch === '(') {
+      i = matchParen(header, i);
+      if (i < 0) return false;
+    } else if (ch === ';') {
+      if (first >= 0) return !header.slice(first + 1, i).trim();
+      first = i;
+    }
+  }
+  return false;
+}
+
 function splitOnce(s, op) {
   let depth = 0;
   for (let i = 0; i < s.length; i++) {
@@ -480,10 +499,10 @@ function explainLineStripped(t) {
         const v = short(cond);
         return note(`${v ?? '値'} によって行き先を分ける`, `branch on ${v ?? 'a value'}`);
       }
-      if ((kw === 'for' && /^\s*;\s*;\s*$/.test(cond)) || (kw === 'while' && cond.trim() === '1')) {
+      if ((kw === 'for' && missingForTest(cond)) || (kw === 'while' && cond.trim() === '1')) {
         return note('ここには終了条件がないので、中の処理で抜けるまで繰り返す', 'no exit test here, repeat until control leaves the loop');
       }
-      if (kw === 'for') return note('最初に準備し、繰り返すたびに条件を確認する', 'set up once and check the loop condition before each iteration');
+      if (kw === 'for') return note('括弧の中は順に、最初の準備、続ける条件、次の回の準備', 'the three parts are setup, the test to continue, and the update');
       const w = whenPrefix(cond);
       if (kw === 'while') return note(`${w.ja.replace(TOKI_END_RE, '間')}、繰り返す`, `repeat ${w.en.replace(WHEN_START_RE, 'while')}`);
       const pre = kw === 'else if' ? note('そうでなく、', 'otherwise, ') : note('', '');
