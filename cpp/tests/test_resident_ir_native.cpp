@@ -310,6 +310,36 @@ static void test_oom_and_zero_leak() {
   }
 }
 
+
+static void test_malformed_and_irreducible_cfg_terminates() {
+  static uint8_t pbuf[64 * 1024];
+  static uint8_t sbuf[64 * 1024];
+  Arena pa(pbuf, sizeof(pbuf));
+  Arena sa(sbuf, sizeof(sbuf));
+  IrStore store(pa, sa);
+
+  // Irreducible two-entry cycle with cross edges + self-loop.
+  HexIrHandle h = 0;
+  assert(store.create(0, &h) == HEX_OK);
+  for (int b = 0; b < 5; ++b) assert(store.add_block(h, nullptr) == HEX_OK);
+  assert(store.add_edge(h, 0, 1) == HEX_OK);
+  assert(store.add_edge(h, 0, 2) == HEX_OK);
+  assert(store.add_edge(h, 1, 2) == HEX_OK);
+  assert(store.add_edge(h, 2, 1) == HEX_OK);
+  assert(store.add_edge(h, 1, 1) == HEX_OK);
+  assert(store.add_edge(h, 2, 3) == HEX_OK);
+  assert(store.add_edge(h, 1, 3) == HEX_OK);
+  assert(store.add_edge(h, 3, 4) == HEX_OK);
+  assert(store.add_edge(h, 4, 1) == HEX_OK);
+  // Unreachable self-loop node check (if added).
+  assert(store.add_block(h, nullptr) == HEX_OK);
+  assert(store.add_edge(h, 5, 5) == HEX_OK);
+  assert(store.run_cfg_and_ssa(h) == HEX_OK);
+  assert(sa.used() == 0);
+  assert(store.release(h) == HEX_OK);
+  assert(store.active_count() == 0 && pa.used() == 0);
+}
+
 int main() {
   test_unified_subop_constants();
   test_diamond_and_determinism();
@@ -317,6 +347,7 @@ int main() {
   test_phi_var_order_and_operand_slot_parity();
   test_handle_uaf_and_validation();
   test_oom_and_zero_leak();
+  test_malformed_and_irreducible_cfg_terminates();
   std::printf("test_resident_ir_native (ASan+UBSan, self-contained): ALL PASS\n");
   return 0;
 }
