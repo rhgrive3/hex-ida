@@ -361,7 +361,7 @@ export function createPinpointWorkerClient({
     // rules as real work. Never post a dummy analysis to the worker.
     prepare(signal) {
       if (workerReady) return Promise.resolve();
-      return this.run({ signal }, true);
+      return this.run({ addr: undefined, rows: undefined, signal }, true);
     },
     run({ addr, rows, options = {}, signal = null }, prepareOnly = false) {
       if (disposed) return Promise.reject(abortError({ reason: 'pinpoint-worker-disposed' }));
