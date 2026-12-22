@@ -1,21 +1,21 @@
 :root {
-  --ui-bg: #f6f7f5;
+  --ui-bg: #f4f7f6;
   --ui-surface: #ffffff;
-  --ui-surface-2: #eef1ee;
-  --ui-surface-3: #e4e9e5;
-  --ui-text: #17201d;
-  --ui-text-muted: #5c6863;
-  --ui-border: #d5ddd8;
-  --ui-accent: #1d6954;
-  --ui-accent-strong: #11503f;
-  --ui-accent-soft: #e2f1eb;
+  --ui-surface-2: #edf2f0;
+  --ui-surface-3: #e0e8e5;
+  --ui-text: #0e1a17;
+  --ui-text-muted: #52605b;
+  --ui-border: #d3dcd8;
+  --ui-accent: #0b7a5e;
+  --ui-accent-strong: #075743;
+  --ui-accent-soft: #dcf3eb;
   --ui-danger: #a33d36;
   --ui-warning: #8a661d;
   --ui-confirmed: #176448;
   --ui-likely: #7a5c18;
   --ui-unverified: #606a66;
   --ui-contradicted: #9e3e3a;
-  --ui-code-bg: #111817;
+  --ui-code-bg: #0c1412;
   --ui-code-text: #e7eeeb;
 
   --ui-space-1: 4px;
@@ -60,16 +60,16 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --ui-bg: #0f1513;
-    --ui-surface: #151e1b;
-    --ui-surface-2: #1c2824;
-    --ui-surface-3: #24322d;
-    --ui-text: #edf3f0;
-    --ui-text-muted: #aebbb5;
-    --ui-border: #33433d;
-    --ui-accent: #71d0ae;
-    --ui-accent-strong: #9ce2c9;
-    --ui-accent-soft: #183a30;
+    --ui-bg: #090e0d;
+    --ui-surface: #101816;
+    --ui-surface-2: #17221f;
+    --ui-surface-3: #21302b;
+    --ui-text: #e9f2ee;
+    --ui-text-muted: #a3b3ad;
+    --ui-border: #283833;
+    --ui-accent: #4fdcae;
+    --ui-accent-strong: #8eefcd;
+    --ui-accent-soft: #10352b;
     --ui-danger: #ef9993;
     --ui-warning: #dfc078;
     --ui-confirmed: #75d1ad;
@@ -80,16 +80,16 @@
 }
 
 :root[data-theme="dark"] {
-  --ui-bg: #0f1513;
-  --ui-surface: #151e1b;
-  --ui-surface-2: #1c2824;
-  --ui-surface-3: #24322d;
-  --ui-text: #edf3f0;
-  --ui-text-muted: #aebbb5;
-  --ui-border: #33433d;
-  --ui-accent: #71d0ae;
-  --ui-accent-strong: #9ce2c9;
-  --ui-accent-soft: #183a30;
+  --ui-bg: #090e0d;
+  --ui-surface: #101816;
+  --ui-surface-2: #17221f;
+  --ui-surface-3: #21302b;
+  --ui-text: #e9f2ee;
+  --ui-text-muted: #a3b3ad;
+  --ui-border: #283833;
+  --ui-accent: #4fdcae;
+  --ui-accent-strong: #8eefcd;
+  --ui-accent-soft: #10352b;
   --ui-danger: #ef9993;
   --ui-warning: #dfc078;
   --ui-confirmed: #75d1ad;

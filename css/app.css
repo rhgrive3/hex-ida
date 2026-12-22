@@ -266,7 +266,7 @@ button { font: inherit; color: inherit; }
 }
 .addr-cur { flex: 0 0 auto; font-weight: 600; font-size: 13px; }
 .addr-region { flex: 0 0 auto; max-width: 18ch; color: var(--label-2); overflow: hidden; text-overflow: ellipsis; }
-.addr-range { margin-left: auto; color: var(--label-3); font-size: 11px; }
+.addr-range { margin-left: auto; color: var(--label-2); font-size: 11px; }
 /* Address bar parts are controls: the address jumps, the section switches,
    the function opens, 検索 searches. They read as tappable but stay compact. */
 .addr-action {
@@ -317,7 +317,7 @@ button { font: inherit; color: inherit; }
      over its column, and shrink only the label text. */
   font-size: var(--code-size);
   letter-spacing: .06em;
-  color: var(--label-3);
+  color: var(--label-2);
   background: var(--surface-2);
   border-bottom: 0.5px solid var(--separator);
   white-space: nowrap; overflow: hidden;
@@ -470,7 +470,7 @@ button { font: inherit; color: inherit; }
   padding-left: 1.2ch;
   font-size: var(--note-size);
   line-height: var(--note-h);
-  color: var(--code-note);
+  color: var(--ui-text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -489,7 +489,7 @@ button { font: inherit; color: inherit; }
 .rows > .row .c-note .fnname {
   font-style: normal;
   font-weight: 600;
-  color: var(--fn-accent);
+  color: color-mix(in srgb, var(--ui-accent) 85%, var(--ui-text));
   margin-right: .6em;
 }
 .rows > .row .c-note .fnname:empty { display: none; margin: 0; }
@@ -768,7 +768,7 @@ button { font: inherit; color: inherit; }
 }
 .list li.tappable { cursor: pointer; }
 .list li.tappable:active { background: var(--fill); }
-.list li.disabled { color: var(--label-3); }
+.list li.disabled { color: var(--label-2); }
 /*
  * 行の本文は、必ず自分の幅の中で折り返す。
  * クラス名（ISAdQualitySegment.inAppPurchasesTotal）のような切れ目のない
@@ -1460,7 +1460,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
    being trapped (horizontal drag and pinch stay with the graph). */
 .graphwrap.graph-fits-y { touch-action: pan-y; overscroll-behavior-y: auto; }
 .graphwrap.dragging { cursor: grabbing; }
-.graph { display: block; grid-area: 1 / 1; justify-self: start; align-self: start; }
+.graph { display: block; grid-area: 1 / 1; justify-self: center; align-self: start; }
 .graph .g-box {
   fill: var(--surface);
   stroke: var(--separator);
@@ -1584,7 +1584,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   --fill-strong: color-mix(in srgb, var(--ui-text) 14%, transparent);
   --label: var(--ui-text);
   --label-2: var(--ui-text-muted);
-  --label-3: color-mix(in srgb, var(--ui-text) 42%, transparent);
+  --label-3: color-mix(in srgb, var(--ui-text-muted) 88%, var(--ui-surface));
   --separator: var(--ui-border);
   --separator-2: color-mix(in srgb, var(--ui-border) 60%, transparent);
   --accent: var(--ui-accent);
@@ -1604,7 +1604,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
     --fill-strong: color-mix(in srgb, var(--ui-text) 17%, transparent);
     --label: var(--ui-text);
     --label-2: var(--ui-text-muted);
-    --label-3: color-mix(in srgb, var(--ui-text) 42%, transparent);
+    --label-3: color-mix(in srgb, var(--ui-text-muted) 88%, var(--ui-surface));
     --separator: var(--ui-border);
     --separator-2: color-mix(in srgb, var(--ui-border) 60%, transparent);
     --accent: var(--ui-accent);

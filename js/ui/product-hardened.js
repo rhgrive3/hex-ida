@@ -221,11 +221,6 @@ const REFINEMENT_LABELS = {
   'semantic-evidence-refined-classification':['意味解析で分類を修正しました', 'semantic evidence refined the classification'],
   'semantic-evidence-unavailable':['意味解析の根拠はまだありません', 'no semantic evidence yet'],
 };
-const COMPLETENESS_LABELS = {
-  complete:['完全', 'complete'],
-  partial:['一部のみ', 'partial'],
-  unsupported:['未対応', 'unsupported'],
-};
 
 function labelFrom(table, value) {
   const key = String(value ?? '');
@@ -234,7 +229,6 @@ function labelFrom(table, value) {
 }
 function classificationLabel(value) { return labelFrom(CLASSIFICATION_LABELS, value || 'UNKNOWN'); }
 function refinementLabel(value) { return value ? labelFrom(REFINEMENT_LABELS, value) : ''; }
-function completenessLabel(value) { return labelFrom(COMPLETENESS_LABELS, value); }
 
 /**
  * Consolidates completeness + evidence level into a single non-contradictory
@@ -332,6 +326,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   const starBtn = makeStarButton(app, address, currentFunctionName(app, address));
   const unsubBookmarks = app.bookmarks?.subscribe?.(() => starBtn._syncStar?.()) || null;
   actions.append(starBtn, uiButton('•••', {
+    icon: 'more', iconOnly: true,
     cls: 'ui-icon-action',
     ariaLabel: text('関数の操作', 'Function actions'),
     onClick: (e) => {
@@ -398,10 +393,20 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       );
       if (overviewDisposed || localController.signal.aborted || signal?.aborted) return;
       const value = result.value || {};
-      const grid = h('div', 'ui-card-grid');
-      const identity = card(text('コードの分類', 'Code identity'), {
-        subtitle:text('シグネチャと意味解析による推定分類。', 'Uses the same classification authority as Explorer, with explicit semantic refinement after function analysis.'),
-      });
+      const grid = h('div', 'ui-card-grid ui-overview-grid');
+      const facts = card(text('基本情報', 'Basic facts'));
+      facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
+      facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
+      facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      const roleClass = value.classification || 'UNKNOWN';
+      const unifiedStatus = formatAnalysisStatus(result.completeness, roleClass);
+      facts.body.append(listRow({
+        title: text('解析の完了度', 'Completeness'),
+        badge: unifiedStatus.badge,
+      }));
+      grid.append(facts.root);
+
+      const identity = card(text('役割の分類', 'Role classification'));
       identity.body.append(listRow({
         title:classificationLabel(value.classification),
         // Confidence rides in the subtitle: the narrow meta column cut it to "確からしさ 3…" on phones.
@@ -410,7 +415,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       }));
       if (value.base || value.refinement) {
         const diagnostics = h('details', 'ui-diagnostics-disclosure');
-        diagnostics.append(h('summary', null, text('分類の詳しい内訳（技術情報）', 'Classification details (diagnostics)')));
+        diagnostics.append(h('summary', null, text('分類の内訳', 'Classification details')));
         const diagList = h('div', 'ui-list');
         if (value.base) {
           diagList.append(listRow({
@@ -434,7 +439,6 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
 
       const subsystems = card(text('関連サブシステム', 'Subsystems'));
       const rows = value.subsystems || [];
-      if (!rows.length) subsystems.body.append(h('p', 'ui-sub', text('関連するサブシステム（通信・保存・ゲーム処理など）は、まだ見つかっていません。', 'No subsystem inference yet.')));
       for (const item of rows.slice(0, 5)) {
         subsystems.body.append(listRow({
           title:item.subsystem,
@@ -442,25 +446,9 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
           badge:evidenceBadge(item.confidence >= 0.72 ? 'likely' : 'unverified'),
         }));
       }
-      grid.append(subsystems.root);
+      // Nothing inferred is not a card of its own.
+      if (rows.length) grid.append(subsystems.root);
 
-      const facts = card(text('基本情報', 'Basic facts'));
-      facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
-      facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
-      facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
-      const roleClass = value.classification || 'UNKNOWN';
-      facts.body.append(listRow({
-        title: text('役割の分類', 'Role classification'),
-        meta: classificationLabel(roleClass),
-        badge: evidenceBadge(roleClass === 'UNKNOWN' ? 'unverified' : 'likely'),
-      }));
-      const unifiedStatus = formatAnalysisStatus(result.completeness, roleClass);
-      facts.body.append(listRow({
-        title: text('解析の完了度', 'Analysis completeness'),
-        meta: completenessLabel(result.completeness),
-        badge: unifiedStatus.badge,
-      }));
-      grid.append(facts.root);
       // No "related views" card: it repeated the tab bar above under other names.
       content.replaceChildren(grid);
     } catch (error) {
@@ -557,7 +545,6 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
   const detailId = route.route.id === 'finding' || route.params?.id != null ? String(route.params.id || '') : null;
   const s = screen(detailId ? text('結果の詳細', 'Finding Detail') : text('結果', 'Results'), {
     id:detailId ? 'finding' : 'results',
-    subtitle:detailId ? text('検出結果と根拠の判定。', 'Claim and evidence verdict.') : text('目的別の解析結果', 'Results by goal'),
   });
   const host = h('div', 'ui-stack');
   if (detailId && !app.store?.get?.('fileInfo')) {
@@ -567,9 +554,10 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
   }
   if (!detailId && !app.store?.get?.('fileInfo')) {
     host.append(emptyState(
-      text('ファイルが開かれていません', 'No binary open'),
-      text('バイナリを開いて自動解析を実行すると、見つかった結果と根拠がここに並びます。', 'Open a binary or try the sample to see analysis findings and evidence here.'),
+      text('ファイルを開いてください', 'Open a file to start'),
+      text('見つかった結果がここに並びます。', 'Findings appear here.'),
       noFileActions(app),
+      { icon:'results' },
     ));
     s.body.append(host);
     return { root:s.root };
@@ -595,7 +583,11 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         c.body.append(listRow({ title:text('判定', 'Verdict'), badge:evidenceBadge(verdictBadge(claim.verdict)) }));
         if (claim.summary) c.body.append(h('p', 'ui-lead', String(claim.summary)));
         const reasons = claimReasons(claim);
-        for (const reason of reasons) c.body.append(h('p', 'ui-lead', reason));
+        if (reasons.length) {
+          const why = h('ul', 'ui-reason-list');
+          for (const reason of reasons) why.append(h('li', 'ui-lead', reason));
+          c.body.append(why);
+        }
         if (!reasons.length && !claim.summary && !claim.contradictions?.length) {
           c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
         }
@@ -631,8 +623,8 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           disposables.push(index);
           host.replaceChildren(index.root, emptyState(
             text('目的別の解析はまだです', 'Goal analysis has not run'),
-            text('HPや攻撃力などの手がかりを探します。', 'Automatic analysis findings appear here. Run automatic analysis to scan the binary for goals such as HP and attack.'),
-            run,
+            text('HPや攻撃力などの手がかりを探します。', 'Look for goals such as HP and attack.'),
+            run, { icon:'results' },
           ));
         }
         return;
@@ -716,7 +708,7 @@ function runAutomaticAnalysis(app, router) {
 }
 
 function renderCanonicalStrings(app, router, route, meta, queries) {
-  const s = screen(text('索引', 'Explorer'), { id:'explorer', subtitle:text('ファイルの中の文字列を探します。大きいファイルは少しずつ読み込みます。', 'Finds text in the file. Large files are read a piece at a time.') });
+  const s = screen(text('索引', 'Explorer'), { id:'explorer' });
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, 'strings', (id) => router.navigate(`/explorer/${id}` + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId:'ui-explorer-panel', label:text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
@@ -742,9 +734,10 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
       host.replaceChildren(emptyState(
-        text('ファイルが開かれていません', 'No binary open'),
-        text('バイナリを開くと、ファイル内の文字列を一覧から検索できます。', 'Open a binary or try the sample to search strings in the file.'),
+        text('ファイルを開いてください', 'Open a file to start'),
+        text('ファイルの中の文字列を検索できます。', 'Search the text inside the file.'),
         noFileActions(app),
+        { icon:'open' },
       ));
       return;
     }

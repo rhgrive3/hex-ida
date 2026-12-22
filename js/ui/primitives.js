@@ -2,6 +2,7 @@
 
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
+import { icon as lineIcon } from './icons.js';
 
 /**
  * Identifier / address / search fields: iOS must not capitalize the first
@@ -271,10 +272,17 @@ export function focusRouteHostSoon(routeHost) {
 
 /**
  * @param {string} label
- * @param {{ cls?: string, ariaLabel?: string, pressed?: boolean|null, onClick?: (event: any) => void }} [options]
+ * @param {{ cls?: string, ariaLabel?: string, pressed?: boolean|null, onClick?: (event: any) => void, icon?: string|null, iconOnly?: boolean }} [options]
+ * `icon` names a shared line icon. With `iconOnly` the label is the text
+ * fallback for hosts that cannot draw SVG, so pass `ariaLabel` as well.
  */
-export function uiButton(label, { cls = '', ariaLabel, pressed, onClick } = {}) {
-  const node = h('button', cls, label);
+export function uiButton(label, { cls = '', ariaLabel, pressed, onClick, icon = null, iconOnly = false } = {}) {
+  const glyph = icon ? lineIcon(icon, { size: 20 }) : null;
+  const node = h('button', cls, glyph ? null : label);
+  if (glyph) {
+    node.append(glyph);
+    if (!iconOnly && label != null) node.append(h('span', null, label));
+  }
   node.type = 'button';
   if (ariaLabel) node.setAttribute('aria-label', ariaLabel);
   if (pressed != null) node.setAttribute('aria-pressed', String(!!pressed));
@@ -339,8 +347,14 @@ export function card(title, { subtitle, className = '' } = {}) {
   return { root, body };
 }
 
-export function emptyState(title, text, action) {
+export function emptyState(title, text, action, { icon = null } = {}) {
   const root = h('div', 'ui-state ui-empty-state');
+  const glyph = icon ? lineIcon(icon, { size: 28 }) : null;
+  if (glyph) {
+    const mark = h('span', 'ui-state-icon');
+    mark.append(glyph);
+    root.append(mark);
+  }
   root.append(h('strong', 'ui-state-title', title));
   appendStateText(root, text);
   if (action) root.append(action);
@@ -508,7 +522,7 @@ export function sectionTitle(title, detail) {
   return wrap;
 }
 
-export function listRow({ title, subtitle, meta, badge, action, onClick, mono = false }) {
+export function listRow({ title, subtitle, meta, badge, action, onClick, mono = false, icon = null }) {
   const interactive = typeof onClick === 'function';
   const useButton = interactive && !action;
   const tag = useButton ? 'button' : 'div';
@@ -531,6 +545,8 @@ export function listRow({ title, subtitle, meta, badge, action, onClick, mono = 
   const main = h('span', 'ui-list-row-main');
   main.append(h('strong', 'ui-list-row-title', title));
   if (subtitle) main.append(h('span', 'ui-list-row-subtitle', subtitle));
+  const glyph = icon ? lineIcon(icon, { size: 20, cls: 'ui-list-row-icon' }) : null;
+  if (glyph) row.append(glyph);
   row.append(main);
   const tail = h('span', 'ui-list-row-tail');
   if (badge) tail.append(badge);

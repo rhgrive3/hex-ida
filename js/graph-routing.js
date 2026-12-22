@@ -3,6 +3,16 @@
 export const CHAR_W = 7.9;
 export const LINE_H = 18;
 export const PAD_X = 12;
+/*
+ * Width of a label in CHAR_W units. REG-UI-DESIGN-GRAPH-TITLE: counting a
+ * Japanese character as one unit made 「ループの先頭」 run out of its box; full
+ * width characters are about 1.6 units, so count them as 2.
+ */
+export function textUnits(value) {
+  let units = 0;
+  for (const ch of String(value ?? '')) units += ch.codePointAt(0) >= 0x2e80 ? 2 : 1;
+  return units;
+}
 export const PAD_Y = 10;
 export const MAX_LINES = 14;
 export const MAX_CHARS = 46;
@@ -81,7 +91,7 @@ export function layoutNodes(nodes, edges, byId) {
   for (const n of nodes) {
     const lines = (n.lines || []).slice(0, MAX_LINES + 1);
     const longest = Math.max(
-      n.title ? String(n.title).length : 0,
+      n.title ? textUnits(n.title) : 0,
       ...lines.map((l) => Math.min(String(l ?? '').length, MAX_CHARS)), 8);
     size.set(n.id, {
       w: Math.round(longest * CHAR_W + PAD_X * 2),

@@ -324,6 +324,7 @@ css/ux.css        compatibility entrypoint only
   css/base.css        document/focus/reduced-motion foundations
   css/shell.css       application/navigation layout
   css/components.css  shared components
+  css/theme.css       visual layer (cards, buttons, menus, welcome); after ai/, before mobile
   css/mobile.css      phone/tablet responsive behavior
 css/app.css           workbench application styles
 css/ai/               launcher.css, panel.css, message.css

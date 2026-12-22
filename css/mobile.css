@@ -110,8 +110,6 @@
   .product-ui-ready .ui-card { padding: var(--ui-space-4); border-radius: var(--ui-radius-md); }
   .product-ui-ready .ui-goal-form { grid-template-columns: 1fr; }
   .product-ui-ready .ui-goal-form .ui-primary-action { width: 100%; }
-  .product-ui-ready .ui-goal-suggestions { display: grid; grid-template-columns: 1fr; }
-  .product-ui-ready .ui-suggestion { width: 100%; }
   .product-ui-ready .ui-tabs,
   .product-ui-ready .ui-scope-tabs { margin-inline: calc(-1 * var(--ui-space-3)); padding-inline: var(--ui-space-3); scroll-padding-inline: var(--ui-space-3); }
   .product-ui-ready .ui-tab,

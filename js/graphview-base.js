@@ -593,7 +593,7 @@ export function cfgGraph(model, opts) {
     return {
       id: b.index,
       title: (addr != null ? '0x' + addr.toString(16).toUpperCase() : '#' + b.index) +
-        (b.isLoopHeader ? pick('  ← ここへ戻ってくる', '  ← loop header') : ''),
+        (b.isLoopHeader ? pick('  ↺ ループの先頭', '  ↺ loop start') : ''),
       lines,
       kind: b.isLoopHeader ? 'loop' : (b.index === 0 ? 'entry' : ''),
       addr,

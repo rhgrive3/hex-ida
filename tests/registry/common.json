@@ -1168,6 +1168,19 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/design-refresh.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/design-refresh.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/fewer-clearer-screens.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

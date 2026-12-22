@@ -966,6 +966,11 @@ function noFileActions(app) {
   return actions;
 }
 
+/** The one "nothing is open yet" screen body: what is missing and the two ways on. */
+export function noFileState(app) {
+  return emptyState(text('ファイルを開いてください', 'Open a file to start'), '', noFileActions(app), { icon: 'open' });
+}
+
 export function formatBlockCount(blocks, { instructions = null, size = null } = {}) {
   const hasCode = (Number(instructions) > 0) || (Number(size) > 0);
   if (blocks == null) return hasCode ? text('計算中', 'Computing...') : '—';
@@ -1073,6 +1078,7 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
     const fn = missionFunction(app);
     for (const step of steps) {
       const li = h('li', 'ui-mission-step' + (step.done ? ' is-done' : '') + (step === next ? ' is-next' : ''));
+      if (step === next) li.setAttribute('aria-current', 'step');
       li.append(h('span', 'ui-mission-mark', step.done ? '✓' : ''), h('span', 'ui-mission-label', text(step.ja, step.en)));
       if (step === next) {
         let action = null;
@@ -1425,14 +1431,12 @@ function runInvestigation(app, query) {
 export function renderInvestigate(app, router, route = null, routeContext = {}) {
   const s = screen(text('調べる', 'Investigate'), {
     id: 'investigate',
-    subtitle: text('処理や値の説明から、候補関数を順位付けします。',
-      'Rank candidate routines from a description of the behavior or value.'),
   });
-  const hero = card(null, { className: 'ui-investigate-hero' });
+  const hero = card(text('何を探しますか？', 'What are you looking for?'), { className: 'ui-investigate-hero' });
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('例: 経験値が増える場所、または「名前」', 'e.g. where experience increases, or “name in quotes”');
+  input.placeholder = text('例: 経験値が増える場所、または「名前」', 'e.g. where XP increases, or “name”');
   plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
   submit.type = 'submit';
@@ -1491,11 +1495,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
 let disposed = false;
 if (!app.store?.get?.('fileInfo')) {
-  s.body.append(emptyState(
-    text('ファイルが開かれていません', 'No binary open'),
-    text('まずは解析したいバイナリを開くか、サンプルで操作を試してみてください。', 'Open a binary to investigate, or try the built-in sample first.'),
-    noFileActions(app),
-  ));
+  s.body.append(noFileState(app));
   if (typeof app.listRecentDeltaBinaries === 'function') {
     const recentDeltaHost = h('div', 'ui-recent-delta-host');
     s.body.append(recentDeltaHost);
@@ -1509,7 +1509,6 @@ if (!app.store?.get?.('fileInfo')) {
       if (disposed || !Array.isArray(entries) || !entries.length) return;
       const recentCard = card(text('最近のバイナリ（差分あり）', 'Recent binaries (with saved delta)'), {
         className: 'ui-recent-delta-card',
-        subtitle: text('同じバイナリを開くと保存した差分を自動で復元します。', 'Open the matching binary to restore your saved changes automatically.'),
       });
       const list = h('div', 'ui-list');
       const savedFile = saved?.file || null;
@@ -1556,7 +1555,10 @@ if (!app.store?.get?.('fileInfo')) {
     }).catch(() => {});
   }
 }
-s.body.append(hero.root);
+/* REG-UI-DESIGN-NOFILE: a search box that can only answer "open a file first"
+   is a dead end, so without a file this screen offers just the ways to open
+   one. The field still exists (deep links restore a query into it). */
+if (app.store?.get?.('fileInfo')) s.body.append(hero.root);
 let missionSection = null;
 if (app.store?.get?.('fileInfo')) {
   const missionCard = card(null, { className: 'ui-mission-card' });
@@ -1565,14 +1567,16 @@ if (app.store?.get?.('fileInfo')) {
   s.body.append(missionCard.root);
 }
 
-  const overview = card(text('自動解析', 'Auto analysis'), {
-    subtitle: text('バイナリ全体を走査し、候補・根拠・未確認点を集計します。',
-      'Scans the whole binary and tallies candidates, evidence and unknowns.'),
-  });
-  overview.body.append(uiButton(text('概要を更新する', 'Refresh overview'), {
-    cls: 'ui-secondary-action', onClick: () => requireFile(app, () => app.openOverview()),
-  }));
-  s.body.append(overview.root);
+  if (app.store?.get?.('fileInfo')) {
+    const overview = h('div', 'ui-list');
+    overview.append(listRow({
+      icon: 'results',
+      title: text('ファイル全体を自動解析', 'Analyse the whole file'),
+      subtitle: text('候補をまとめて探す', 'Find likely places in one pass'),
+      onClick: () => requireFile(app, () => app.openOverview()),
+    }));
+    s.body.append(overview);
+  }
 
   const initialQuery = route?.query?.get?.('q') || '';
   if (initialQuery) {
@@ -2521,8 +2525,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const scope = EXPLORER_SCOPES.some((x) => x.id === normalizedScope) ? normalizedScope : 'functions';
   const s = screen(text('索引', 'Explorer'), {
     id: 'explorer',
-    subtitle: text('関数・文字列・型・データ・外部API・セクション',
-      'Functions, strings, types, data, external APIs and sections'),
   });
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, scope, (id) => router.navigate('/explorer/' + id + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId: 'ui-explorer-panel', label: text('索引の種類', 'Explorer categories') });
@@ -2685,7 +2687,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const continuation = Number.isSafeInteger(page.next) && page.next > page.offset;
       const counts = scope === 'functions' ? getCanonicalCounts(app) : null;
       const countSuffix = scope === 'functions'
-        ? ` (${t('l5.counts.discoveredFunctions')}${counts?.functions?.inProgress ? t('l5.counts.inProgressSuffix') : ''})`
+        ? (counts?.functions?.inProgress ? ` · ${text('検出中', 'still detecting')}` : '')
         : '';
       status.textContent = !items.length ? text('0 件', '0 results') : total != null
         ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
@@ -2781,11 +2783,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (disposed) return;
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
-      content.replaceChildren(emptyState(
-        text('ファイルが開かれていません', 'No binary open'),
-        text('バイナリを開くと、関数・文字列・型・データ・外部API・セクションをまとめて探せます。', 'Open a binary or try the sample to browse functions, strings, types, data, external APIs, and sections.'),
-        noFileActions(app),
-      ));
+      content.replaceChildren(noFileState(app));
       return;
     }
     const signal = queryScope.spawn('explorer-query-replaced');
@@ -3406,7 +3404,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   }
   const starBtn = makeStarButton(app, addr, functionName(app, addr));
   const unsubBookmarks = app.bookmarks?.subscribe?.(() => starBtn._syncStar?.()) || null;
-  actions.append(starBtn, uiButton('•••', { cls: 'ui-icon-action', ariaLabel: text('関数の操作', 'Function actions'), onClick: (e) => {
+  actions.append(starBtn, uiButton('•••', { icon: 'more', iconOnly: true, cls: 'ui-icon-action', ariaLabel: text('関数の操作', 'Function actions'), onClick: (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     const assistant = window.__hexAi;
     // 参照元 and アセンブリ live in the 呼び出し / アセンブリ tabs; the pseudo-C
@@ -5052,7 +5050,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
       }
-      callersCard.body.append(allRefsBtn);
+      const allRefsActions = h('div', 'ui-actions');
+      allRefsActions.append(allRefsBtn);
+      callersCard.body.append(allRefsActions);
       listsGrid.append(callersCard.root, calleesCard.root);
       /* The lists answer "who calls this" at once; the graph and the entry
          paths are below them instead of pushing them off screen. */
@@ -5196,7 +5196,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const runScope = createChildTaskScope(routeSignal);
     const ioScope = createChildTaskScope(routeSignal);
     const root = h('div', 'ui-card-grid');
-    const c = card(text('実行時に確かめる', 'Verify at runtime'), { subtitle: text('この関数だけを、端末の中の安全な実行環境（サンドボックス）で動かして、何が起きるかを記録します。', 'Run this function in the Runtime Analysis Platform local sandbox and record evidence.') });
+    const c = card(text('実行時に確かめる', 'Verify at runtime'), { subtitle: text('この関数だけを安全な環境で動かします。', 'Runs only this function, in a sandbox.') });
     const resultHost = h('div', 'ui-runtime-result');
     const run = uiButton(text('ローカル実行で観測する', 'Run local observation'), { cls: 'ui-primary-action' });
     run.addEventListener('click', async () => {
@@ -5276,7 +5276,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     io.body.append(ioRun, ioHost);
     root.append(io.root, c.root);
 
-    const capability = card(text('実機のデバッガ', 'Live Debugger'), { subtitle: text('ブラウザだけでは、動いている iOS アプリに接続できません。実機での観測は、外部の Hex bridge に接続したときだけ使えます。', 'Safari cannot arbitrarily attach to an iOS process. LLDB/Frida-compatible live observation requires an external Hex bridge.') });
+    const capability = card(text('実機のデバッガ', 'Live Debugger'), { subtitle: text('外部の Hex bridge に接続したときだけ使えます。', 'Needs an external Hex bridge.') });
     capability.body.append(uiButton(text('デバッガを開く', 'Open advanced debugger'), { cls: 'ui-secondary-action', onClick: () => showDebugger(app, addr) }));
     root.append(capability.root);
     content.replaceChildren(root);
@@ -5457,13 +5457,9 @@ function renderResults(app, router, route) {
   if (route?.route?.id === 'finding' || route?.params?.id != null) {
     return renderFindingDetail(app, router, route.params.id);
   }
-  const s = screen(text('結果', 'Results'), { id: 'results', subtitle: text('確認した答え、根拠、履歴、ピンをここへ集めます。', 'Confirmed answers, evidence, history and pins live here.') });
+  const s = screen(text('結果', 'Results'), { id: 'results' });
   if (!app.store?.get?.('fileInfo')) {
-    s.body.append(emptyState(
-      text('ファイルが開かれていません', 'No binary open'),
-      text('バイナリを開いて自動解析を実行すると、見つかった結果と根拠がここに並びます。', 'Open a binary or try the sample to see analysis findings and evidence here.'),
-      noFileActions(app),
-    ));
+    s.body.append(noFileState(app));
     return { root: s.root };
   }
   const report = app.autoReport && app.autoReport.report;
@@ -5631,7 +5627,7 @@ async function resetDeltaFromProduct(app) {
 }
 
 function renderDiff(app,router,routeContext = {}) {
-  const s=screen(text('バイナリ差分','Binary Diff'),{id:'diff',subtitle:text('前のバージョンと現在のバージョンを関数単位で比較します。','Compare a previous version with the current binary at function granularity.')});
+  const s=screen(text('バイナリ差分','Binary Diff'),{id:'diff'});
   const host=h('div','ui-stack');s.body.append(host);
   const fallbackRouteController=routeContext.signal?null:new AbortController();
   const routeSignal=routeContext.signal||fallbackRouteController.signal;
@@ -5641,7 +5637,7 @@ function renderDiff(app,router,routeContext = {}) {
   const renderContent=()=>{
     disposeVirtual();
     host.replaceChildren();
-    if(!app.store.get('fileInfo')){host.append(emptyState(text('先に現在のバイナリを開いてください','Open the current binary first'),'',uiButton(text('コードへ','Go to Code'),{onClick:()=>router.navigate('/code')})));return;}
+    if(!app.store.get('fileInfo')){host.append(noFileState(app));return;}
     const state=app.getBinaryDiff?.(); const baseline=app.workspace?.baseline;
     const controls=h('div','ui-actions');
     controls.append(uiButton(baseline?text('比較元を変更','Change baseline'):text('前のバージョンを選ぶ','Choose previous version'),{cls:'ui-primary-action',onClick:async()=>{
@@ -5655,7 +5651,7 @@ function renderDiff(app,router,routeContext = {}) {
         if(!signal.aborted&&!routeSignal.aborted)renderContent();
       } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
-    if(baseline)controls.append(uiButton(text('再比較','Compare again'),{onClick:async()=>{
+    if(baseline)controls.append(uiButton(text('再比較','Compare again'),{cls:'ui-secondary-action',onClick:async()=>{
       const signal=compareScope.spawn('diff-rerun-replaced');
       disposeVirtual();
       host.replaceChildren(loadingState(text('比較しています…','Comparing…')));
@@ -5663,7 +5659,7 @@ function renderDiff(app,router,routeContext = {}) {
       catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     host.append(controls);
-    if(!state){host.append(emptyState(text('比較元を選ぶと変更された関数を抽出します','Choose a baseline to find changed functions'),text('同じ CPU 向けのファイルどうしだけを比べます。比較が途中までのときは「新しい」「削除された」と決めつけません。','Only matching architectures/slices are compared; incomplete matching never invents new/deleted certainty.')));return;}
+    if(!state){host.append(emptyState(text('比べるファイルを選んでください','Choose a file to compare with'),text('同じ CPU 向けのファイルどうしを比べます。','Compares files for the same CPU.'),undefined,{icon:'diff'}));return;}
     const counts={same:0,moved:0,changed:0,rewritten:0,new:0,deleted:0,unresolved:0};
     for(const c of state.changes||[])counts[c.changeType]=(counts[c.changeType]||0)+1;
     const summary=card(text('比較結果','Diff summary'));
@@ -5696,19 +5692,31 @@ function renderDiff(app,router,routeContext = {}) {
 }
 
 function renderAdvanced(app) {
-  const s = screen(text('高度な機能', 'Advanced / Lab'), { id: 'advanced', subtitle: text('通常の調査では不要な低レベル機能だけをまとめています。', 'Low-level tools that are not required for the normal question-to-answer flow.') });
-  const list = h('div', 'ui-list');
-  list.append(listRow({ title: text('ファイル情報', 'File information'), onClick: () => requireFile(app, () => showFileInfo(app)) }));
-  list.append(listRow({ title: text('セクション詳細', 'Section details'), onClick: () => requireFile(app, () => showSections(app)) }));
-  list.append(listRow({ title: text('構造 / 生データ', 'Structure / raw data'), onClick: () => requireFile(app, () => showStructure(app)) }));
-  list.append(listRow({ title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン等', 'Patching, scripting, plugins, etc.'), onClick: () => requireFile(app, () => showTools(app)) }));
-  list.append(listRow({ title:text('プロジェクトを書き出す (.hexproj)','Export project (.hexproj)'), subtitle:text('名前・メモ・型・パッチ・解析結果・AI調査・移動履歴を保存','Save names, notes, types, patches, findings, AI investigation and navigation'), onClick:()=>requireFile(app,()=>exportProjectFromProduct(app)) }));
-  list.append(listRow({ title:text('プロジェクトを読み込む','Import project'), subtitle:text('いま開いているファイルと同じファイルのときだけ復元します','Restores only when binary hash and slice identity match'), onClick:()=>requireFile(app,()=>importProjectFromProduct(app)) }));
-  list.append(listRow({ title:text('差分を書き出し (.json)','Export delta (.json)'), subtitle:text('ブックマーク・名前・メモの軽量差分を書き出します','Export lightweight delta of bookmarks, renames, and comments'), onClick:()=>requireFile(app,()=>exportDeltaFromProduct(app)) }));
-  list.append(listRow({ title:text('差分を読み込み (.json)','Import delta (.json)'), subtitle:text('保存した差分 JSON を現在のバイナリに適用します','Apply a saved delta JSON file to the current binary'), onClick:()=>requireFile(app,()=>importDeltaFromProduct(app)) }));
-  list.append(listRow({ title:text('差分セッションをリセット','Reset delta session'), subtitle:text('このバイナリに自動保存された差分を初期化します','Clear auto-saved delta session for this binary'), onClick:()=>requireFile(app,()=>resetDeltaFromProduct(app)) }));
-  list.append(listRow({ title:text('バージョン差分','Binary Diff'), subtitle:text('前のバイナリと変更関数を比較','Compare changed functions against a previous binary'), onClick:()=>requireFile(app,()=>window.__hexUi?.router?.navigate('/diff')) }));
-  s.body.append(list);
+  const s = screen(text('高度な機能', 'Advanced / Lab'), { id: 'advanced' });
+  const file = (action) => () => requireFile(app, action);
+  const groups = [
+    [text('ファイルの中を見る', 'Look inside the file'), [
+      { icon: 'info', title: text('ファイル情報', 'File information'), onClick: file(() => showFileInfo(app)) },
+      { icon: 'sections', title: text('セクション詳細', 'Section details'), onClick: file(() => showSections(app)) },
+      { icon: 'structure', title: text('構造 / 生データ', 'Structure / raw data'), onClick: file(() => showStructure(app)) },
+      { icon: 'tools', title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
+      { icon: 'diff', title: text('前のバージョンと比べる', 'Compare with a previous version'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
+    ]],
+    [text('プロジェクト（作業のすべて）', 'Project (all of your work)'), [
+      { icon: 'export', title: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
+      { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じファイルを開いているときだけ復元', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
+    ]],
+    [text('変更点だけ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
+      { icon: 'export', title: text('変更点を書き出す (.json)', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
+      { icon: 'import', title: text('変更点を読み込む (.json)', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
+      { icon: 'reset', title: text('自動保存した変更点を消す', 'Clear auto-saved changes'), onClick: file(() => resetDeltaFromProduct(app)) },
+    ]],
+  ];
+  for (const [title, rows] of groups) {
+    const list = h('div', 'ui-list');
+    for (const row of rows) list.append(listRow(row));
+    s.body.append(sectionTitle(title), list);
+  }
   return { root: s.root };
 }
 
@@ -7186,7 +7194,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     });
   };
 
-  const backBtn = uiButton(text('← 戻る', '← Back'), {
+  const backBtn = uiButton('←', {
+    icon: 'back', iconOnly: true,
     cls: 'ui-chrome-back',
     ariaLabel: text('前の画面へ戻る', 'Go back'),
     onClick: () => goBack(),
@@ -7195,6 +7204,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   backBtn.hidden = true;
   bindHistoryMenuTriggers(backBtn, -1);
   const forwardBtn = uiButton('→', {
+    icon: 'forward', iconOnly: true,
     cls: 'ui-chrome-forward',
     ariaLabel: text('次の画面へ進む', 'Go forward'),
     onClick: () => goForward(),
@@ -7203,6 +7213,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   forwardBtn.hidden = true;
   bindHistoryMenuTriggers(forwardBtn, 1);
   const undoBtn = uiButton('↶', {
+    icon: 'undo', iconOnly: true,
     cls: 'ui-chrome-undo',
     ariaLabel: text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)'),
     onClick: () => {
@@ -7214,6 +7225,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   undoBtn.title = text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)');
   undoBtn.setAttribute('data-action', 'undo');
   const redoBtn = uiButton('↷', {
+    icon: 'redo', iconOnly: true,
     cls: 'ui-chrome-redo',
     ariaLabel: text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)'),
     onClick: () => {
@@ -7258,10 +7270,10 @@ export function installProductUI(app, { beforeStart } = {}) {
   deltaStrip.hidden = true;
   const deltaText = h('span', 'ui-delta-strip-text');
   const deltaActions = h('div', 'ui-delta-strip-actions');
-  const deltaExportBtn = uiButton(text('差分を書き出し (.json)', 'Export delta (.json)'), { cls: 'ui-secondary-action ui-delta-btn', onClick: () => requireFile(app, () => exportDeltaFromProduct(app)) });
-  const deltaImportBtn = uiButton(text('差分を読み込み (.json)', 'Import delta (.json)'), { cls: 'ui-secondary-action ui-delta-btn', onClick: () => requireFile(app, () => importDeltaFromProduct(app, router)) });
+  const deltaExportBtn = uiButton(text('書き出す', 'Export'), { cls: 'ui-secondary-action ui-delta-btn', onClick: () => requireFile(app, () => exportDeltaFromProduct(app)) });
+  const deltaImportBtn = uiButton(text('読み込む', 'Import'), { cls: 'ui-secondary-action ui-delta-btn', onClick: () => requireFile(app, () => importDeltaFromProduct(app, router)) });
   const deltaResetBtn = uiButton(text('リセット', 'Reset'), { cls: 'ui-secondary-action ui-delta-btn', onClick: async () => { const ok = await resetDeltaFromProduct(app); if (ok) { deltaDismissed = true; deltaStrip.hidden = true; } } });
-  const deltaDismissBtn = uiButton('×', { cls: 'ui-icon-action ui-delta-dismiss', ariaLabel: text('閉じる', 'Dismiss'), onClick: () => { deltaDismissed = true; deltaStrip.hidden = true; } });
+  const deltaDismissBtn = uiButton('×', { icon: 'close', iconOnly: true, cls: 'ui-icon-action ui-delta-dismiss', ariaLabel: text('閉じる', 'Dismiss'), onClick: () => { deltaDismissed = true; deltaStrip.hidden = true; } });
   deltaActions.append(deltaExportBtn, deltaImportBtn, deltaResetBtn, deltaDismissBtn);
   deltaStrip.append(deltaText, deltaActions);
   chrome.after(deltaStrip);
@@ -7397,7 +7409,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (deltaDismissed) { deltaStrip.hidden = true; return; }
     const count = deltaCountOf(info);
     if (count <= 0) { deltaStrip.hidden = true; return; }
-    deltaText.textContent = text(`前回の続きを復元 (${count}件の差分)`, `Restored previous session (${count} changes)`);
+    deltaText.textContent = text(`前回の続きを復元（変更 ${count}件）`, `Restored previous session (${count} changes)`);
     deltaStrip.hidden = false;
   };
 
@@ -7581,27 +7593,31 @@ export function installProductUI(app, { beforeStart } = {}) {
     };
   }
   const commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
-  const more = uiButton('•••', { cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
+  const more = uiButton('•••', { icon: 'more', iconOnly: true, cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
     const r = event.currentTarget.getBoundingClientRect();
     let hasVirtualTree = false;
     try { hasVirtualTree = Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { hasVirtualTree = false; }
+    /* File actions need a file: without one they are left out, so the menu is
+       only what works now (settings, learning, help). */
+    const hasFile = !!app.store.get('fileInfo');
     menu([
-      ...(hasVirtualTree ? [{ label: text('クラスツリー', 'Class Tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
-      { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
-      { label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
-      { label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
-      { label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
-      { label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
-      ...(app.v6 ? [
-        { label: text('相互運用データの書き出し・読み込み (Interop)', 'Export / Import Interop'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) },
-        { label: text('型・署名を編集 (Edit Type)', 'Edit Type'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) },
+      ...(hasFile ? [
+        { header: text('解析', 'Analysis'), section: true },
+        ...(hasVirtualTree ? [{ icon: 'tree', label: text('クラスツリー', 'Class tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
+        ...(app.v6 ? [{ icon: 'type', label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
+        { icon: 'patch', label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
+        { header: text('保存と共有', 'Save and share'), section: true },
+        { icon: 'export', label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
+        { icon: 'import', label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
+        { icon: 'report', label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
+        { icon: 'report', label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
+        ...(app.v6 ? [{ icon: 'exchange', label: text('他ツールとの連携 (Interop)', 'Other tools (Interop)'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
+        { header: text('アプリ', 'App'), section: true },
       ] : []),
-      '-',
-      { label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
-      { label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
-      { label: text('ヘルプ', 'Help'), action: () => router.navigate('/help') },
-      '-',
-      { label: text('高度な機能', 'Advanced / Lab'), action: () => router.navigate('/advanced') },
+      { icon: 'settings', label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
+      { icon: 'learn', label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
+      { icon: 'help', label: text('ヘルプ', 'Help'), action: () => router.navigate('/help') },
+      { icon: 'advanced', label: text('高度な機能', 'Advanced / Lab'), action: () => router.navigate('/advanced') },
     ], r.left + r.width / 2, r.bottom + 4);
   } });
   chrome.append(saveErrorBadge, more);
