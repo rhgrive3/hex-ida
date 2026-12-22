@@ -282,3 +282,26 @@ test('Finding 6 & 7: _Alignof(_Atomic(int) const / int[4] / enum E) and _Generic
   );
 });
 
+
+test('_Generic multi-level pointer qualifier normalization per star level', () => {
+  const header = `
+    int a = _Generic((const int * volatile * const)0,
+      const int * volatile *: 11,
+      const volatile int **: 22,
+      default: 99);
+    int b = _Generic((int * const *)0,
+      int * const *: 33,
+      const int **: 44,
+      default: 99);
+    int c = _Generic((int const * restrict *)0,
+      const int * restrict *: 55,
+      int * restrict *: 66,
+      default: 99);
+    int d = _Generic((int const * const * volatile)0,
+      const int * const *: 77,
+      default: 99);
+  `;
+  const r = parseC11Header(header);
+  assert.ok(r, 'parseC11Header should return result');
+  assert.equal(r.diagnostics.filter((d) => /_Generic/.test(d.message)).length, 0);
+});

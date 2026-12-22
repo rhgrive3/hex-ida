@@ -1664,24 +1664,48 @@ export function parseLocalTypesHeader(source, options = {}) {
     const unwrapped = unwrapAtomicParens(rawToks);
     const toks = stripTopLevelQuals(unwrapped);
     if (toks.length === 0) return null;
-    if (toks[toks.length - 1].value === '*') {
-      let ptrCount = 0;
-      let baseEnd = toks.length;
-      while (baseEnd > 0 && toks[baseEnd - 1].value === '*') { ptrCount++; baseEnd--; }
-      const baseToks = toks.slice(0, baseEnd);
-      // Preserve pointee const/volatile/restrict qualifiers on pointers!
+    const normQualName = (v) => {
+      if (v === 'const' || v === '__const' || v === '__const__') return 'const';
+      if (v === 'volatile' || v === '__volatile' || v === '__volatile__') return 'volatile';
+      if (v === 'restrict' || v === '__restrict' || v === '__restrict__') return 'restrict';
+      return null;
+    };
+    let lastStarIdx = -1;
+    for (let i = toks.length - 1; i >= 0; i--) {
+      if (toks[i].value === '*') { lastStarIdx = i; break; }
+    }
+    if (lastStarIdx !== -1) {
+      // Split into base type (before first '*') and per-pointer-level qualifier sets
+      // following each '*'. Outer/top-level qualifiers after the last '*' were already
+      // stripped by stripTopLevelQuals for C11 §6.5.1.1p2 lvalue conversion.
+      const starIndices = [];
+      for (let i = 0; i < toks.length; i++) {
+        if (toks[i].value === '*') starIndices.push(i);
+      }
+      const baseToks = toks.slice(0, starIndices[0]);
       let pointeeQuals = [];
       const coreToks = [];
       for (const bt of baseToks) {
-        if (bt.value === 'const' || bt.value === '__const') pointeeQuals.push('const');
-        else if (bt.value === 'volatile') pointeeQuals.push('volatile');
-        else if (bt.value === 'restrict' || bt.value === '__restrict' || bt.value === '__restrict__') pointeeQuals.push('restrict');
+        const q = normQualName(bt.value);
+        if (q) pointeeQuals.push(q);
         else coreToks.push(bt);
       }
       pointeeQuals = [...new Set(pointeeQuals)].sort();
       const base = coreToks.length > 0 ? canonicalizeTypeNameForMatch(coreToks) : 'void';
       const qualPrefix = pointeeQuals.length > 0 ? `${pointeeQuals.join(' ')} ` : '';
-      return `${qualPrefix}${base || 'void'} ${'*'.repeat(ptrCount)}`;
+      let out = `${qualPrefix}${base || 'void'}`;
+      for (let s = 0; s < starIndices.length; s++) {
+        const start = starIndices[s] + 1;
+        const end = (s + 1 < starIndices.length) ? starIndices[s + 1] : toks.length;
+        const lvlQuals = [];
+        for (let j = start; j < end; j++) {
+          const q = normQualName(toks[j].value);
+          if (q) lvlQuals.push(q);
+        }
+        const sortedLvl = [...new Set(lvlQuals)].sort();
+        out += sortedLvl.length > 0 ? ` * ${sortedLvl.join(' ')}` : ' *';
+      }
+      return out.replace(/\s+/g, ' ').trim();
     }
     if (toks.length === 1 && typedefs.has(toks[0].value)) {
       const td = typedefs.get(toks[0].value);
