@@ -10,9 +10,9 @@
 
 ## Test Registry (`G-REGISTERED`)
 
-- Registered tests: **5082** (unregistered baseline: **0**)
-- Known-failing (with deadlines): **147**
-- By owner: COMMON=3809, independent-verify=1, WO-1=267, WO-2=204, WO-3=61, WO-4=203, WO-5=535, x86-64-isa-oracle=2
+- Registered tests: **5094** (unregistered baseline: **0**)
+- Known-failing (with deadlines): **139**
+- By owner: COMMON=3819, independent-verify=1, WO-1=268, WO-2=205, WO-3=61, WO-4=203, WO-5=535, x86-64-isa-oracle=2
 
 ## Assertion Strength (`G-STRENGTH`)
 
@@ -21,7 +21,7 @@
 
 ## Silent Catches (`G-SILENT`)
 
-- Total: **682** (WO1=125, WO2=289, WO3=0, WO4=90, WO5=178)
+- Budget: **422** (WO1=68, WO2=243, WO3=0, WO4=67, WO5=44)
 
 ## Active WO-2 Quality Gates
 

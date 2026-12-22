@@ -1485,8 +1485,9 @@ class CfgStructurer {
         continue;
       }
 
-      // Unhandled terminator (e.g. switch disabled): degrade safely.
-      abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
+      // REG-SWITCH-DISABLED (test_switch_case_default): a disabled
+      // switch transform reaches layout even with plenty of work left.
+      abort_reason_ = STRUCT_DEGRADE_UNHANDLED_TERMINATOR;
       return false;
     }
 
@@ -1893,7 +1894,9 @@ class CfgStructurer {
         if (s && s->kind != CSTMT_ASSIGN && s->kind != CSTMT_EXPR &&
             s->kind != CSTMT_RETURN && s->kind != CSTMT_COMMENT) fold_forward_joins_ = false;
       }
-      // A guarded block can still jump to a non-adjacent label.
+      // REG-GUARD-JOIN-REF: emit_layout_guard replaces the parent's
+      // transfers. Its KeepTransfer arm still emits its own jumps, counted
+      // separately here so folding another jump cannot erase their label.
       if (layout[block].arm == GuardArm::Absorbed || layout[block].guard_first != kNoVertex) continue;
       const uint32_t owner = layout[block].owner;
       if (owner != kNoVertex && loop_forest_.loops[owner].header == block &&

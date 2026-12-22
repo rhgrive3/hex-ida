@@ -1537,6 +1537,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/public-benchmark/holdout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/public-benchmark/ida-parser.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1672,12 +1677,7 @@
     {
       "path": "tests/wasm-phase5-ida-style-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave3-arm64-emu-effects-deobf.test.mjs",

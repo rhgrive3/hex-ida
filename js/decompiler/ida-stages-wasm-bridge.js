@@ -1,7 +1,8 @@
 // Phase 8: WASM bridge for `ida-webs.js`, `ida-frame.js`, `ida-pointers.js`, `ida-names.js`.
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
-import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
+import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
 export const HEX_PTR_SPAN_DEREF  = 1 << 0;
@@ -131,13 +132,10 @@ export function websRunRdWasm({
     OUT.set(new Uint32Array(outBuf, outPtr, N * W));
     return rc; // 0 converged, 1 not converged -> bail()
   } catch (err) {
-    if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
-      invalidateHexEngineInstanceOnTrap();
-    }
-    recordFallback('ida_webs:wasm_exception');
+    recordBridgeFailure(ex, 'ida_webs:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_webs');
   }
 }
 
@@ -250,11 +248,11 @@ export function websRunLivenessAdjWasm({
       adj.set(new Uint32Array(outBuf, adjPtr, K * Ww));
     }
     return rc; // 0 converged, 1 not converged -> break
-  } catch {
-    recordFallback('ida_webs:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_webs:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_webs');
   }
 }
 
@@ -292,11 +290,11 @@ export function frameSlotRefMatchesWasm(code, base, off, opts = null) {
     const hit = ex.hex_frame_slot_ref_matches(ptr, bytes.length >>> 0, base === 'x29' ? 1 : 0, offBig) >>> 0;
     recordWasmCall('ida_frame');
     return hit !== 0;
-  } catch {
-    recordFallback('ida_frame:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_frame:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_frame');
   }
 }
 
@@ -316,11 +314,11 @@ export function frameClassifyLineWasm(code, opts = null) {
     const mask = ex.hex_frame_classify_line(ptr, bytes.length >>> 0) >>> 0;
     recordWasmCall('ida_frame');
     return mask;
-  } catch {
-    recordFallback('ida_frame:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_frame:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_frame');
   }
 }
 
@@ -392,11 +390,11 @@ export function ptrScanSpansWasm(code, elemTypeFn, opts = null) {
       spans[i] = { ...rs, elem: elemTypeFn(rs.rawType) };
     }
     return spans;
-  } catch {
-    recordFallback('ida_pointers:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_pointers:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_pointers');
   }
 }
 
@@ -424,11 +422,11 @@ export function namesScanHexFlagsWasm(code, opts = null) {
     const flags = ex.hex_names_scan_hex_flags(ptr, bytes.length >>> 0) >>> 0;
     recordWasmCall('ida_names');
     return flags;
-  } catch {
-    recordFallback('ida_names:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_names:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_names');
   }
 }
 
@@ -456,10 +454,10 @@ export function namesIsSafePtrHexWasm(code, start, end, opts = null) {
     const ok = ex.hex_names_is_safe_ptr_hex(ptr, bytes.length >>> 0, start >>> 0, end >>> 0) >>> 0;
     recordWasmCall('ida_names');
     return ok !== 0;
-  } catch {
-    recordFallback('ida_names:wasm_exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_names:wasm_exception', err);
     return null;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch {}
+    resetScratchSafe(ex, 'ida_names');
   }
 }

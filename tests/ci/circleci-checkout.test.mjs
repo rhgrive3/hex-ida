@@ -13,8 +13,6 @@ const CHECKOUT_JOBS = [
   'agent-loop-resilience',
   'issue-2528-canonical-claims',
   'ai-eval-contract',
-  'phase7-ownership',
-  'phase8-ownership',
   'universal-platform-verify',
   'universal-platform-benchmark',
 ];
@@ -49,6 +47,13 @@ test('every CircleCI checkout uses the public HTTPS pre-checkout command', () =>
       `${job} configures the transport immediately before checkout`,
     );
   }
+});
+
+test('every CircleCI job definition is scheduled by a workflow', () => {
+  // CI-LANE-SINGLE-SOURCE: two retired ownership jobs stayed here as ~580 lines
+  // that no workflow could run, while tests still counted them as coverage.
+  const scheduled = new Set(lines.slice(lines.indexOf('workflows:')).flatMap((line) => line.match(/^      - ([\w-]+):?$/)?.[1] ?? []));
+  assert.deepEqual(jobNames().filter((job) => !scheduled.has(job)), []);
 });
 
 test('checkout transport mapping is exact and narrowly scoped to this public repository', () => {

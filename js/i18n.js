@@ -50,11 +50,11 @@ const STRINGS = {
     'btn.clear': '解除',
 
     /* ── 空の画面 ── */
-    'empty.title': 'バイナリを開く',
-    'empty.text':
-      'Mach-O・ELF・生バイナリを逆アセンブルします。疑似C は ARM64 のみです。\n' +
-      '解析は端末内で行い、ファイルは外部に送信しません。\n' +
-      '続きから再開できるよう、開いたファイルは端末内に一時保存します。',
+    'empty.title': 'プログラムの中身を読む',
+    'empty.text': 'ファイルは外部に送信しません。\n再開できるよう端末内に一時保存します。',
+    'empty.raw': '生バイナリ',
+    'empty.pseudo': '疑似C（ARM64）',
+    'empty.drop': 'ドロップでも開けます',
     'empty.firstTime': '',
 
     /* ── 列見出し ── */
@@ -473,11 +473,11 @@ const STRINGS = {
     'btn.copy': 'Copy',
     'btn.clear': 'Clear',
 
-    'empty.title': 'Open a binary',
-    'empty.text':
-      'Disassembles Mach-O, ELF and raw binaries. Pseudo-C is ARM64 only.\n' +
-      'Analysis runs on this device; files are never uploaded.\n' +
-      'Opened files are cached on this device so you can resume.',
+    'empty.title': 'See inside a program',
+    'empty.text': 'Files are never uploaded.\nThey are cached on this device so you can resume.',
+    'empty.raw': 'Raw binary',
+    'empty.pseudo': 'Pseudo-C (ARM64)',
+    'empty.drop': 'You can also drop a file here',
     'empty.firstTime': '',
 
     'col.address': 'ADDRESS',

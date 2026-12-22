@@ -3,11 +3,11 @@
  * Runs off the main thread so scrolling and tapping never wait on it.
  *
  * Classic worker (not a module) because capstone.js is a UMD bundle that has
- * to come in through importScripts().
+ * to come in through importScripts(). It loads on the first disassembly.
  */
 'use strict';
 
-importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js', '../capstone.js');
+importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js');
 const WORKER_BUDGET = globalThis.HexWorkerBudget;
 
 /* ── Constants ──────────────────────────────────────────────── */
@@ -151,7 +151,10 @@ self.onmessage = async (e) => {
     if (isOpen) openChain = task.then(() => undefined, () => undefined);
     const result = await task;
     if (isOpen && !msg.transactional) committedEpoch = reqEpoch;
-    if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, result && result.__transfer);
+    if (msg.id != null) {
+      const transfer = result && typeof result === 'object' && '__transfer' in result ? result.__transfer : undefined;
+      post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, transfer);
+    }
   } catch (err) {
     // Match openFile's rollback without invalidating a newer queued open.
     if (latestOpen === scheduledEntry) currentEpoch = committedEpoch;
@@ -193,21 +196,22 @@ function errText(err) {
 }
 
 async function handle(msg) {
+  const ops = typeof workerOperations === 'undefined' ? rawWorkerOperations : workerOperations;
   switch (msg.t) {
     case 'open':    return openFile(msg.file, msg);
     case 'setRegions': return setRegions(msg.regions);
-    case 'chunk':   return getChunk(msg);
-    case 'search':  return runSearch(msg);
+    case 'chunk':   return ops.getChunk(msg);
+    case 'search':  return ops.runSearch(msg);
     case 'probe':   return probeCapstone();
     case 'analyze': return analyzeSlice(msg);
     case 'strings': return scanStrings(msg);
-    case 'xrefs':   return findXrefs(msg);
+    case 'xrefs':   return ops.findXrefs(msg);
     case 'readAt':  return readAtAddress(msg);
-    case 'guessFunctions': return guessFunctions(msg);
-    case 'scanProgram': return scanProgram(msg);
+    case 'guessFunctions': return ops.guessFunctions(msg);
+    case 'scanProgram': return ops.scanProgram(msg);
     case 'fieldAccess': return findFieldAccess(msg);
     case 'valueShapes': return scanValueShapes(msg);
-    case 'getScanMeta': return getScanMeta(msg);
+    case 'getScanMeta': return ops.getScanMeta(msg);
     case 'classifyExecutableCoverage': return classifyExecutableCoverage(msg);
     default: throw new Error('Unknown request: ' + msg.t);
   }
@@ -215,11 +219,14 @@ async function handle(msg) {
 
 /* ── Worker-private scan caches & streaming helpers (below handle for VM test slice) ── */
 
+// worker-legacy.js can also run standalone, without the production entrypoint.
+const rawWorkerOperations = Object.freeze({
+  getChunk, runSearch, findXrefs, guessFunctions, scanProgram, getScanMeta,
+});
+
 const STREAM_SCAN_BLOCK = 4 * 1024 * 1024;
 const META_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const META_DATA_PTR_CAP = 1_000_000;
-const __inlineStringRefFilteredResults = new WeakSet();
-const __inlineCanonicalKindsResults = new WeakSet();
 const __metaReadCacheByReq = new Map();
 
 function minBigInt(a, b) {
@@ -318,18 +325,33 @@ async function readMetadataRange(offset, length, requestId, epoch = currentEpoch
 
 let csPromise = null;
 
+// REG-CAPSTONE-LAZY-SCRIPT: capstone.js (331 KB) used to load with the worker,
+// so every file open paid for it, and one failed fetch killed the worker for
+// file reads, strings and symbols too. Load it with the engine it belongs to:
+// a failure is then an ordinary initCapstone() rejection and can be retried.
+// Test: tests/capstone-lazy-load.test.mjs.
+function loadCapstoneFactory() {
+  if (typeof globalThis.MCapstone === 'function') return globalThis.MCapstone;
+  // Keep the literal path: the userscript builds inline this call in place.
+  importScripts('../capstone.js');
+  return MCapstone;
+}
+
 function initCapstone() {
   if (cs) return Promise.resolve(cs);
   if (csPromise) return csPromise;
   csPromise = (async () => {
     let M;
     try {
-      M = await MCapstone({
+      // The protected userscript hands the WASM bytes over in memory.
+      const wasmBinary = globalThis.__HEX_CAPSTONE_WASM__;
+      M = await loadCapstoneFactory()({
+        ...(wasmBinary ? { wasmBinary } : {}),
         locateFile: (p) => new URL('../' + p, self.location.href).href,
         print: () => {}, printErr: () => {},
       });
     } catch (err) {
-      csError = 'Could not start the disassembler engine (capstone.wasm failed to load). ' +
+      csError = 'Could not start the disassembler engine (capstone.js or capstone.wasm failed to load). ' +
                 'Make sure capstone.js and capstone.wasm are both deployed next to index.html.';
       throw new Error(csError);
     }
@@ -1606,8 +1628,8 @@ function arm64ObjectBranchRelocationSites(info, region) {
   return bySection.get(JSON.stringify([region.segment || '', region.section || ''])) ?? null;
 }
 
-async function guessFunctions({ regionId, limit, requestId, epoch }) {
-  const region = regions.get(regionId);
+async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope) {
+  const region = windowScope?.region ?? regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = Math.min(Number(limit) || 400_000, 400_000);
   const total = Number(region.size);
@@ -1626,7 +1648,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
     set.add(value); return true;
   };
 
-  const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
+  const slice = windowScope?.slice ?? slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
   const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
   const imageBase = slice && slice.info ? slice.info.textVM : null;
   const unwind = slice ? (slice.regions || []).find((r) => r.section === '__unwind_info' && r.size > 0n) : null;
@@ -2141,8 +2163,7 @@ function functionStartsForRegion(region) {
  *
  * Capstone は通さない。逆アセンブルより桁違いに速いので、数十 MB でも一気に走る。
  */
-async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }) {
-  const region = regions.get(regionId);
+async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }, region = regions.get(regionId), entryKills = null, programRanges = null) {
   if (!region) throw new Error('Unknown region.');
   const total = Number(region.size);
   const words = Math.floor(total / 4);
@@ -2165,9 +2186,10 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   const fnStarts = functionStartsForRegion(region);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
   const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
-  const inlineStringRefFilter = typeof __programStringRanges === 'function';
-  const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(__programStringRanges()) : null;
-  const inlineCanonicalKinds = typeof __crossBinaryExactKind === 'function';
+  // Only a production index requests canonical tags, even with zero string sections.
+  const inlineStringRefFilter = programRanges !== null;
+  const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(programRanges) : null;
+  const inlineCanonicalKinds = inlineStringRefFilter;
   const maybeYield = createYielder(16);
 
   const allocatedBytes = () => callFrom.byteLength + callTo.byteLength + refFrom.byteLength + refTo.byteLength + refKind.byteLength + kinds.byteLength;
@@ -2175,10 +2197,10 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   const isHostLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
   let reusableBlockWords = null;
 
-  // Create AddressProvenance synchronously BEFORE any await so overlays like
-  // worker-loop-provenance-fix.js (#1900/#2117) can inject entryKills within the
-  // initial synchronous turn.
+  // REG-WORKER-SCOPE (#1900, #2117): the loop prepass belongs to this
+  // request, even when other scans yield before creating their provenance.
   const provenance = AddressProvenance.create({
+    entryKills,
     words: Words,
     pairWindow: PAIR_WINDOW,
     functionStarts: fnStarts,
@@ -2404,7 +2426,8 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         if (pair && base != null) {
           const full = base + pair.imm;
           addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-          if (!pair.load && !pair.store) provenance.note(pair.rd, full, index);
+          // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+          if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
           else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
           continue;
         }
@@ -2412,7 +2435,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         if (kind === Words.KIND.LITERAL) {
           const t = Words.literalTarget(w, pc);
           if (t != null) addRef(pc, t, 1);
-          if (!Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
+          if (!Words.writesFpDestination(w, kind) && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
           continue;
         }
 
@@ -2435,8 +2458,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
           if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
           continue;
         }
-        if (kind === Words.KIND.FARITH || kind === Words.KIND.FMUL || kind === Words.KIND.SIMD ||
-            (kind === Words.KIND.CSEL && Words.isFpCondSelect?.(w))) continue;
+        if (Words.writesFpDestination(w, kind)) continue;
         if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
       }
 
@@ -2473,8 +2495,6 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     completeness: { complete: truncationReasons.length === 0, reasons: truncationReasons, memoryBudgetBytes: PROGRAM_INDEX_BUDGET_BYTES, allocatedBytes: allocatedBytes() },
     __transfer: [outCallFrom.buffer, outCallTo.buffer, outRefFrom.buffer, outRefTo.buffer, outRefKind.buffer, outKinds.buffer],
   };
-  if (inlineStringRefFilter) __inlineStringRefFilteredResults.add(result);
-  if (inlineCanonicalKinds) __inlineCanonicalKindsResults.add(result);
   return result;
 
   function addCall(pc, target) {
@@ -2684,6 +2704,8 @@ async function scanValueShapes({ regionId, requestId, epoch }) {
        */
       if (Words.isCallImm(w) || Words.isIndirectCall(w)) {
         for (let r = 0; r <= 18; r++) { pBase[r] = -1; spanOf[r] = 0; }
+        forget(30); // REG-SHAPE-LR: BL/BLR replace LR with the return PC.
+        pAmtKind[30] = AMT_NONE;
         pBase[0] = -1;
         // 戻り値は「呼んだ先で決まった量」。ダメージ計算はたいていこの形。
         pAmtKind[0] = AMT_NONE;
@@ -2747,6 +2769,7 @@ if (mem.load && !mem.vector && !mem.prefetch) {
 continue;
         }
         // Store-back: if the value returns to the same location, record the mutation.
+        if (!mem.store || mem.vector) continue;
         const src = mem.reg;
         if (src < 31 && pBase[src] >= 0 && pDir[src] !== 0 &&
   pBase[src] === mem.base && pDisp[src] === d) {
@@ -2904,7 +2927,39 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     return true;
   };
 
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
   let found = 0;
+  function collectAccess(byteOff, mem) {
+    const hasPairElement = mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0;
+    const accessSize = hasPairElement ? mem.elementSize : mem.size;
+    const baseDisp = mem.mode === 'post' ? 0 : Number(mem.disp);
+    const disps = hasPairElement ? [baseDisp, baseDisp + mem.elementSize] : [baseDisp];
+
+    const accessKinds = mem.rmw ? ['load', 'store'] : [mem.load ? 'load' : 'store'];
+    for (let idx = 0; idx < disps.length; idx++) {
+      const disp = disps[idx];
+      const slot = wanted.get(disp.toString());
+      if (!slot || slot.out.length >= cap) continue;
+      // 大きさが分かっているなら、それも合わせる（別の変数を拾わないため）
+      const elemMatches = accessSize === slot.size || (slot.size > 8 && accessSize === 8);
+      const pairMatches = hasPairElement && idx === 0 && mem.size === slot.size;
+      if (slot.size > 0 && !elemMatches && !pairMatches) continue;
+      const matchedSize = (slot.size > 0 && pairMatches) ? mem.size : accessSize;
+      for (const accessKind of accessKinds) {
+        if (slot.out.length >= cap) break;
+        slot.out.push({
+          row: byteOff / 4,
+          addr: region.vmAddr + BigInt(byteOff),
+          kind: accessKind,
+          base: mem.base,
+          size: matchedSize,
+          atomic: !!mem.atomic,
+          rmw: !!mem.rmw,
+        });
+        found++;
+      }
+    }
+  }
   let pos = 0;
   while (pos < total && !allFull()) {
     if (cancelled(requestId, epoch)) return { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
@@ -2912,41 +2967,29 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     const blk = await readRange(region.fileOffset + BigInt(pos), wantBytes);
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
-    const dv = new DataView(blk.buffer, blk.byteOffset, words * 4);
-    for (let i = 0; i < words; i++) {
-      const w = dv.getUint32(i * 4, true);
-      const kind = Words.classifyWord(w);
-      if (kind !== Words.KIND.LOAD && kind !== Words.KIND.STORE && kind !== Words.KIND.ATOMIC) continue;
-      const mem = Words.memoryAccess(w);
-      if (!mem || mem.disp == null || mem.indexed) continue;
-      const hasPairElement = mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0;
-      const accessSize = hasPairElement ? mem.elementSize : mem.size;
-      const baseDisp = mem.mode === 'post' ? 0n : mem.disp;
-      const disps = hasPairElement ? [baseDisp, baseDisp + BigInt(mem.elementSize)] : [baseDisp];
-      const byteOff = pos + i * 4;
-      const accessKinds = mem.rmw ? ['load', 'store'] : [mem.load ? 'load' : 'store'];
-      for (let idx = 0; idx < disps.length; idx++) {
-        const disp = disps[idx];
-        const slot = wanted.get(disp.toString());
-        if (!slot || slot.out.length >= cap) continue;
-        // 大きさが分かっているなら、それも合わせる（別の変数を拾わないため）
-        const elemMatches = accessSize === slot.size || (slot.size > 8 && accessSize === 8);
-        const pairMatches = hasPairElement && idx === 0 && mem.size === slot.size;
-        if (slot.size > 0 && !elemMatches && !pairMatches) continue;
-        const matchedSize = (slot.size > 0 && pairMatches) ? mem.size : accessSize;
-        for (const accessKind of accessKinds) {
-          if (slot.out.length >= cap) break;
-          slot.out.push({
-            row: byteOff / 4,
-            addr: region.vmAddr + BigInt(byteOff),
-            kind: accessKind,
-            base: mem.base,
-            size: matchedSize,
-            atomic: !!mem.atomic,
-            rmw: !!mem.rmw,
+    const bytes = blk.byteOffset % 4 ? blk.slice() : blk;
+    const block = new Uint32Array(bytes.buffer, bytes.byteOffset, words);
+    const step = bridge?.VALUE_SCAN_WORDS || words;
+    for (let off = 0; off < words; off += step) {
+      const part = block.subarray(off, off + step);
+      const events = bridge?.wasmScanArm64Values?.(part);
+      if (events) {
+        for (let j = 0; j < events.length; j += 4) {
+          const disp = events[j+1], sizes = events[j+2], flags = events[j+3];
+          const elementSize = sizes >>> 8;
+          if (!elementSize && !wanted.has(String(disp))) continue;
+          collectAccess(pos + (off + events[j]) * 4, {
+            disp, size:sizes & 255, pair:elementSize > 0, elementSize, base:flags & 31,
+            load:flags & 256, rmw:flags & 512, atomic:flags & 1024,
           });
-          found++;
         }
+        continue;
+      }
+      for (let i = 0; i < part.length; ++i) {
+        const w = part[i], kind = Words.classifyWord(w);
+        if (kind !== Words.KIND.LOAD && kind !== Words.KIND.STORE && kind !== Words.KIND.ATOMIC) continue;
+        const mem = Words.memoryAccess(w);
+        if (mem && mem.disp != null && !mem.indexed) collectAccess(pos + (off + i) * 4, mem);
       }
     }
     pos += words * 4;
@@ -3250,8 +3293,7 @@ const pairedOffset = Words.pairedOffset;
  * 直接の分岐に加えて、adrp + add / adrp + ldr の 2 行組も解決する
  * （文字列やデータを「誰が使っているか」を追うにはこれが要る）。
  */
-async function findXrefs({ regionId, target, limit, requestId, epoch }) {
-  const region = regions.get(regionId);
+async function findXrefs({ regionId, target, limit, requestId, epoch }, region = regions.get(regionId), entryKills = null) {
   if (!region) throw new Error('Unknown region.');
   const want = BigInt(target);
   const cap = Math.min(Number(limit) || XREF_LIMIT, XREF_LIMIT);
@@ -3259,6 +3301,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }) {
   const out = [];
 
   const provenance = AddressProvenance.create({
+    entryKills,
     words: Words,
     pairWindow: PAIR_WINDOW,
     functionStarts: functionStartsForRegion(region),
@@ -3315,7 +3358,8 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }) {
           });
           if (out.length >= cap) break;
         }
-        if (!pair.load && !pair.store) provenance.note(pair.rd, full, index);
+        // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+        if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
         else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
         continue;
       }
@@ -3338,8 +3382,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }) {
         if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
         continue;
       }
-      if (kind === Words.KIND.FARITH || kind === Words.KIND.FMUL || kind === Words.KIND.SIMD ||
-          (kind === Words.KIND.CSEL && Words.isFpCondSelect?.(w))) continue;
+      if (Words.writesFpDestination(w, kind)) continue;
       if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
     }
     pos += words * 4;
@@ -3422,7 +3465,7 @@ async function readAtAddress({ addr, len, text }) {
   return result;
 }
 
-function getScanMeta({ regionId }) {
+function getScanMeta({ regionId }, programRanges = null) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const vmAddr = BigInt(region.vmAddr);
@@ -3435,9 +3478,7 @@ function getScanMeta({ regionId }) {
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const functionStarts = new BigUint64Array(rawStarts.length);
   for (let i = 0; i < rawStarts.length; i++) functionStarts[i] = rawStarts[i];
-  const stringRanges = typeof __programStringRanges === 'function'
-    ? buildSortedStringRanges(__programStringRanges())
-    : [];
+  const stringRanges = programRanges === null ? [] : buildSortedStringRanges(programRanges);
   return {
     region: {
       id: region.id,

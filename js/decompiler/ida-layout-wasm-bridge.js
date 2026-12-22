@@ -1,6 +1,7 @@
 // WASM bridge for ida-layout.js polishLayout (Phase 14 full-body migration).
 // Strictly INV-005 compliant: imports only from ../core/.
 
+import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -156,8 +157,8 @@ export function polishLayoutWasm(recs, options = null) {
   const alignComments = !(options && options.alignComments === false);
   if (alignComments) optFlags |= HEX_LAYOUT_OPT_ALIGN_COMMENTS;
 
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const pText = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
     const pRecs = ex.hex_engine_scratch_alloc(recCount * IN_REC_SIZE) >>> 0;
     const pLits = litCount > 0 ? (ex.hex_engine_scratch_alloc(litCount * 4) >>> 0) : 0;
@@ -347,10 +348,10 @@ export function polishLayoutWasm(recs, options = null) {
 
     recordWasmCall('ida_layout_full');
     return result;
-  } catch {
-    recordFallback('ida_layout_full:exception');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_layout_full:exception', err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_layout_full');
   }
 }

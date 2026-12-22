@@ -1,17 +1,21 @@
 'use strict';
 
-/* Preserve the latest main worker implementation byte-for-byte in
- * worker-legacy.js, then override only audited entry points. */
 importScripts('./worker-legacy.js');
 importScripts('./worker-fixes.js');
-/* #5872 follow-up: reject -0 identities before every later xref override. */
-importScripts('./worker-xref-target-identity-fix.js');
 importScripts('./worker-xref-memory-fix.js');
-importScripts('./worker-kind-fix.js');
-importScripts('./worker-function-provenance-fix.js');
-/* Install merge-point hardening last so it wraps the current canonical scanners. */
+/* #1900 and #2117 share one prepass for conditional and direct back-edges. */
 importScripts('./worker-loop-provenance-fix.js');
-/* #2117: extend the loop-entry prepass to unconditional direct B back-edges. */
 importScripts('./worker-loop-unconditional-fix.js');
-/* #8255: apply authoritative ELF AArch64 mapping-data exclusions last. */
 importScripts('./worker-data-in-code-fix.js');
+
+// REG-WORKER-DISPATCH (worker-fixes-hardening.test.mjs): load-time aliases
+// used to bypass data-in-code filtering if scripts changed order. Only the
+// message boundary selects the public operations. None replace the raw APIs.
+const workerOperations = Object.freeze({
+  getChunk: getChunkDataInCode,
+  runSearch: runSearchDataInCode,
+  findXrefs: findXrefsDataInCode,
+  guessFunctions: guessFunctionsDataInCode,
+  scanProgram: scanProgramDataInCode,
+  getScanMeta: getProgramScanMeta,
+});

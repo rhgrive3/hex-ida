@@ -71,11 +71,11 @@ test('Finding 1: worker-data-in-code-fix isolates sub-regions across awaits and 
     getChunk: async () => ({ bytes: new Uint8Array(0), mn: '', ops: '' }),
     guessFunctions: async () => ({ starts: [] }),
     runSearch: async () => ({ results: [] }),
-    scanProgram: async (args) => {
+    scanProgramWithLoopProvenance: async (args, sub) => {
       observedScanArgs.push({ regionId: args.regionId, kindLimit: args.kindLimit, callLimit: args.callLimit, refLimit: args.refLimit });
-      const sub = regions.get(args.regionId);
-      assert.ok(sub, 'sub-region must exist under isolated key');
-      assert.notEqual(args.regionId, originalRegion.id, 'must not overwrite args.regionId');
+      assert.notEqual(sub, originalRegion, 'scan must use a private span');
+      assert.equal(regions.size, 1, 'a private span must never enter the shared map');
+      assert.equal(args.regionId, originalRegion.id, 'scan must not overwrite args.regionId');
       assert.equal(sub.id, originalRegion.id, 'sub-region must preserve original region.id for functionStartsForRegion');
       // Yield to simulate async readRange/yieldToQueue and verify concurrent access to original regionId
       await new Promise((resolve) => setTimeout(resolve, 5));
@@ -102,19 +102,21 @@ test('Finding 1: worker-data-in-code-fix isolates sub-regions across awaits and 
         completeness: { complete: cap >= words, reasons: cap < words ? ['kind-stat-budget'] : [] },
       };
     },
-    findXrefs: async (args) => {
+    findXrefsLoopSafe: async (args, sub) => {
       observedXrefArgs.push({ regionId: args.regionId, limit: args.limit });
-      assert.notEqual(args.regionId, originalRegion.id, 'findXrefs must not overwrite args.regionId');
+      assert.equal(args.regionId, originalRegion.id, 'findXrefs must not overwrite args.regionId');
+      assert.notEqual(sub, originalRegion, 'xrefs must use a private span');
+      assert.equal(regions.size, 1, 'a private span must never enter the shared map');
       await new Promise((resolve) => setTimeout(resolve, 5));
       assert.equal(regions.get(originalRegion.id), originalRegion, 'original region must remain untouched during findXrefs await');
-      return { results: [{ addr: regions.get(args.regionId).vmAddr }], cancelled: false, capped: false };
+      return { results: [{ addr: sub.vmAddr }], cancelled: false, capped: false };
     },
   };
 
   vm.runInNewContext(source, sandbox);
 
   // 1. Explicit kindLimit cap (10 words out of 64)
-  const limited = await sandbox.scanProgram({ regionId: originalRegion.id, kindLimit: 10 });
+  const limited = await sandbox.scanProgramDataInCode({ regionId: originalRegion.id, kindLimit: 10 });
   assert.equal(limited.kinds.length, 10, 'kinds must respect args.kindLimit');
   assert.equal(limited.kindsCovered, 10);
   assert.ok(limited.completeness.reasons.includes('kind-stat-budget'));
@@ -125,14 +127,14 @@ test('Finding 1: worker-data-in-code-fix isolates sub-regions across awaits and 
   }
 
   // 2. Default MAX_KIND_WORDS cap (20 words out of 64)
-  const hardCapped = await sandbox.scanProgram({ regionId: originalRegion.id });
+  const hardCapped = await sandbox.scanProgramDataInCode({ regionId: originalRegion.id });
   assert.equal(hardCapped.kinds.length, 20, 'kinds must respect MAX_KIND_WORDS when args.kindLimit is omitted');
   assert.equal(hardCapped.kindsCovered, 20);
   assert.ok(hardCapped.completeness.reasons.includes('kind-stat-budget'));
   assert.equal(regions.size, 1);
 
   // 3. findXrefsDataInCode isolates sub-regions and cleans up temporary keys
-  const xrefs = await sandbox.findXrefs({ regionId: originalRegion.id, target: 0x2000n, limit: 10 });
+  const xrefs = await sandbox.findXrefsDataInCode({ regionId: originalRegion.id, target: 0x2000n, limit: 10 });
   assert.equal(xrefs.results.length, 2);
   assert.equal(regions.size, 1, 'temporary region keys must be cleaned up after findXrefs');
   assert.equal(regions.get(originalRegion.id), originalRegion);

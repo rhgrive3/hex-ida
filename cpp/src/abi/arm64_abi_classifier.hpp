@@ -180,6 +180,7 @@ struct CallPrototype {
   // Arity inferred from the caller's register setup, not a declared prototype.
   bool caller_inferred = false;
   bool callee_inferred = false;  // Scalar register use observed in the target body.
+  bool library_proto = false;  // Resolved by the known library signature table.
 };
 
 struct AbiPiece {

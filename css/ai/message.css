@@ -58,7 +58,7 @@
   gap: 5px;
   padding: 2px 8px;
   border: 1px solid currentColor;
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   font-size: var(--ui-font-xs);
   font-weight: 700;
   white-space: nowrap;
@@ -204,7 +204,7 @@
   min-height: 32px;
   padding: 0 10px;
   border: 1px solid var(--ui-border);
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-surface);
   color: var(--ui-accent-strong);
   font-size: var(--ui-font-xs);
