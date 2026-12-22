@@ -19,6 +19,17 @@ agent. Do not delete or weaken this file to make a task easier.
   docs/GENERATED_TRAIN_AUTOMATION.md. A reviewed explicit contract change
   is required to supersede a normative rule.
 
+## Prefer WebAssembly for new analysis code
+
+- When a feature can run in WebAssembly, implement it in the shared C++20
+  engine from the start. Check for an existing engine API first. Exercise the
+  default browser and worker paths, including parallel scans.
+- Batch work across the JS/WASM boundary. Keep UI, browser I/O and scheduling
+  in JavaScript. If JS is preferable for a computation, document the reason
+  and include a representative measurement for performance decisions.
+- Test parity, resource limits, cancellation and unavailable-engine behavior.
+  Keep explicit JS mode and required fallbacks functional.
+
 ## Semantic correctness and regression prevention
 
 1. Identify the earliest deterministic divergence; reproduce against the

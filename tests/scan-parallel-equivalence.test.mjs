@@ -1891,3 +1891,102 @@ test('5.1 guessFunctions bit-exactness: __addressBitmap.forEach parity, cached v
   assert.equal(freshSlice.__validCache?.dataPointers, undefined, 'cancelled guessFunctions must not cache partial dataPointers');
   assert.equal(freshSlice.__validCache?.unwind, undefined, 'cancelled guessFunctions must not cache partial unwind');
 });
+
+test('REG-SCAN-BATCH: parallel ARM64 scans use real WASM and match the JS chunk contract', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const current = typeof getHexEngineExports()?.hex_arm64_value_shapes === 'function';
+  const enabled = bridge.getEngineMode() !== 'js';
+  const count = enabled && current ? () => bridge.getWasmCallCount('program_scan')
+    : () => bridge.getFallbackCount(enabled ? 'program_scan:parallel_unavailable' : 'program_scan:wasm_disabled');
+  const { file, region, explicit4Chunks:chunks, cstringRegion } = buildComprehensiveArm64Fixture();
+  const { HexScanCore:core } = createVmScanWorker();
+  const first = await Promise.all(chunks.map(c => core.scanStage1Chunk({ ...c, words:undefined, file, region })));
+  const incoming = routeCrossChunkForwardTargets(chunks, first);
+  const before = count();
+  const decoded = bridge.getWasmCallCount('arm64_decode');
+  for (const c of chunks) {
+    const i = c.chunkIndex;
+    assert.deepEqual(await core.scanStage1Chunk({ ...c, words:undefined, file, region, bridge }), first[i]);
+    const opts = { ...c, words:undefined, file, region, incomingForwardTargets:incoming[i],
+      loopKillAddrs:first[i].loopKillAddrs, loopKillMasks:first[i].loopKillMasks,
+      stringRanges:[{ start:cstringRegion.vmAddr, end:cstringRegion.vmAddr + cstringRegion.size }] };
+    for (const limits of [{}, { callLimit:0, refLimit:1, globalKindCap:4501 }, { chunkBudgetBytes:16 }]) {
+      const baseline = await core.scanProgramChunk({ ...opts, ...limits });
+      const result = await core.scanProgramChunk({ ...opts, ...limits, bridge });
+      assert.deepEqual(result, baseline);
+    }
+  }
+  assert.ok(count() >= before + chunks.length);
+  assert.equal(bridge.getWasmCallCount('arm64_decode') - decoded, enabled ? chunks.length : 0);
+});
+
+test('REG-SCAN-BATCH: shape state across batches, REV, field pairs, caps and atomics', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const current = typeof getHexEngineExports()?.hex_arm64_value_shapes === 'function';
+  const enabled = bridge.getEngineMode() !== 'js';
+  const count = domain => enabled && current ? bridge.getWasmCallCount(domain)
+    : bridge.getFallbackCount(domain + (enabled ? ':wasm_unavailable' : ':wasm_disabled'));
+  const words = Array(16383).fill(NOP);
+  // First load crosses the batch boundary. REV must not propagate scaling.
+  words.push(0xb9400e68, 0x11000508, 0xb9000e68, RET,
+    0xb9400e68, 0x5ac00919, 0x11030339, 0x5ac00b28, 0xb9000e68,
+    LDADD_X1_X0_X2, CAS_X0_X1_X2, 0xa9400440, 0xf8408440, 0xf81f8040);
+  const file = makeFileFromBytes('test', wordsToBytes(words));
+  const region = { id:1, vmAddr:0x100000000n, fileOffset:0n, size:BigInt(file.size), section:'__text' };
+  const opts = { file, region, chunkStart:0, chunkEnd:file.size };
+  const { HexScanCore:core } = createVmScanWorker();
+  const before = count('value_shapes');
+  const expected = await core.scanValueShapesChunk(opts);
+  assert.equal(expected.count, 3);
+  for (const shapeLimit of [0, 1, 2, 3, 10]) {
+    assert.deepEqual(await core.scanValueShapesChunk({ ...opts, shapeLimit, bridge }),
+      await core.scanValueShapesChunk({ ...opts, shapeLimit }));
+  }
+  assert.ok(count('value_shapes') > before);
+  let attempts = 0;
+  const broken = { VALUE_SCAN_WORDS:16384, wasmScanArm64Values() {
+    return ++attempts === 1 ? new Int32Array(9) : null;
+  } };
+  assert.deepEqual(await core.scanValueShapesChunk({ ...opts, bridge:broken }), expected);
+  assert.equal(attempts, 2);
+  const worker = createClassicLegacyWorker();
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  const call = limit => worker.call('fieldAccess', { regionId:region.id, limit,
+    offsets:[0, 8, 12, -8, 1024].map(offset => ({ offset, size:0 })) });
+  worker.sandbox.Words.setWasmBridge({});
+  const all = await call(50), limited = await call(1);
+  assert.ok(all.groups['0'].some(a => a.atomic && a.rmw));
+  assert.ok(all.groups['8'].length && all.groups['-8'].length);
+  assert.equal(limited.capped, true);
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const initial = count('field_accesses');
+  assert.deepEqual(await call(50), all);
+  assert.deepEqual(await call(1), limited);
+  assert.ok(count('field_accesses') > initial);
+});
+
+test('REG-SCAN-BATCH: release failed or cancelled sessions and discard partial results', async () => {
+  const { HexScanCore:core } = createVmScanWorker();
+  const { file, region, explicit4Chunks:[chunk] } = buildComprehensiveArm64Fixture();
+  const opts = { ...chunk, words:undefined, file, region };
+  let disposed = 0, retries = 0;
+  const bridge = {
+    wasmCreateArm64ProgramScanSession:() => ({
+      scanChunk(words, n, emit) {
+        emit(new Uint8Array(n), [region.vmAddr], [0n], 1, [], [], [], 0);
+        throw new Error('simulated scan failure');
+      },
+      dispose() { disposed++; },
+    }),
+    recordFallback() { retries++; },
+  };
+  assert.deepEqual(await core.scanProgramChunk({ ...opts, bridge }), await core.scanProgramChunk(opts));
+  assert.equal(retries, 1);
+  assert.equal((await core.scanProgramChunk({ ...opts, bridge, isCancelled:() => true })).cancelled, true);
+  assert.equal(disposed, 2);
+  await assert.rejects(core.scanProgramChunk({ ...opts, bridge, incomingForwardTargets:[{}] }),
+    /address-provenance-boundary-address-invalid/);
+  assert.equal(disposed, 2, 'invalid boundary must not enter the native scanner');
+});

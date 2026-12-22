@@ -10180,6 +10180,45 @@ export function wasmExtractElfSymbols(
 let activeProgramScanGeneration = 0;
 let nextProgramScanGeneration = 1;
 
+// The ARM64 value-scan ABI uses a caller-owned register file (32 registers
+// and 32 spans) and 9 words/event for shapes or 4 words/access for fields.
+// Never retain a view into shared scratch storage across a yield.
+export const VALUE_SCAN_WORDS = 16384;
+export function wasmScanArm64Values(words, state = null, limit = words?.length) {
+  const domain = state ? 'value_shapes' : 'field_accesses';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  const scan = state ? ex?.hex_arm64_value_shapes : ex?.hex_arm64_field_accesses;
+  if (typeof scan !== 'function' || !isWasmBulkMemorySupported()) return noteFallback(domain, 'wasm_unavailable');
+  if (!(words instanceof Uint32Array) || words.length > VALUE_SCAN_WORDS ||
+      !Number.isSafeInteger(limit) || limit < 0 ||
+      (state !== null && (!(state instanceof Uint32Array) || state.length !== 384))) {
+    return noteFallback(domain, 'invalid_block');
+  }
+  const cap = state ? Math.min(words.length, limit) : words.length;
+  if (!cap) return new Int32Array(0);
+  const stride = state ? 9 : 4;
+  try {
+    resetEngineScratch(ex);
+    const input = allocEngineScratch(ex, words.byteLength);
+    const output = allocEngineScratch(ex, cap * stride * 4);
+    const registers = state ? allocEngineScratch(ex, state.byteLength) : 0;
+    if (!input || !output || (state && !registers)) return noteFallback(domain, 'oom');
+    new Uint32Array(ex.memory.buffer, input, words.length).set(words);
+    if (state) new Uint32Array(ex.memory.buffer, registers, state.length).set(state);
+    const n = state ? scan(input, words.length, registers, output, cap) : scan(input, words.length, output);
+    if (!Number.isInteger(n) || n < 0 || n > cap) return noteFallback(domain, 'invalid_result');
+    const events = new Int32Array(ex.memory.buffer, output, n * stride).slice();
+    if (state) state.set(new Uint32Array(ex.memory.buffer, registers, state.length));
+    recordWasmCall(domain);
+    return events;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error);
+  } finally {
+    resetEngineScratch(ex);
+  }
+}
+
 export function wasmCreateArm64ProgramScanSession(opts = {}) {
   if (getEngineMode(opts) === 'js') return noteFallback('program_scan', 'wasm_disabled');
   if (activeProgramScanGeneration !== 0) return noteFallback('program_scan', 'session_busy');
@@ -10197,9 +10236,13 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     return noteFallback('program_scan', 'wasm_unavailable');
   }
 
+  // Older engines ignore flag 4 and would classify SVC as OTHER.
+  if (opts.parallel && typeof ex.hex_arm64_value_shapes !== 'function') {
+    return noteFallback('program_scan', 'parallel_unavailable');
+  }
   const rangeStart = BigInt(opts.rangeStart ?? 0n);
   const totalWords = (opts.totalWords >>> 0);
-  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0);
+  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0) | (opts.parallel ? 4 : 0);
 
   try {
     const rsLo = Number(rangeStart & 0xffffffffn) >>> 0;

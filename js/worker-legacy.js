@@ -2904,7 +2904,39 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     return true;
   };
 
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
   let found = 0;
+  function collectAccess(byteOff, mem) {
+    const hasPairElement = mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0;
+    const accessSize = hasPairElement ? mem.elementSize : mem.size;
+    const baseDisp = mem.mode === 'post' ? 0 : Number(mem.disp);
+    const disps = hasPairElement ? [baseDisp, baseDisp + mem.elementSize] : [baseDisp];
+
+    const accessKinds = mem.rmw ? ['load', 'store'] : [mem.load ? 'load' : 'store'];
+    for (let idx = 0; idx < disps.length; idx++) {
+      const disp = disps[idx];
+      const slot = wanted.get(disp.toString());
+      if (!slot || slot.out.length >= cap) continue;
+      // 大きさが分かっているなら、それも合わせる（別の変数を拾わないため）
+      const elemMatches = accessSize === slot.size || (slot.size > 8 && accessSize === 8);
+      const pairMatches = hasPairElement && idx === 0 && mem.size === slot.size;
+      if (slot.size > 0 && !elemMatches && !pairMatches) continue;
+      const matchedSize = (slot.size > 0 && pairMatches) ? mem.size : accessSize;
+      for (const accessKind of accessKinds) {
+        if (slot.out.length >= cap) break;
+        slot.out.push({
+          row: byteOff / 4,
+          addr: region.vmAddr + BigInt(byteOff),
+          kind: accessKind,
+          base: mem.base,
+          size: matchedSize,
+          atomic: !!mem.atomic,
+          rmw: !!mem.rmw,
+        });
+        found++;
+      }
+    }
+  }
   let pos = 0;
   while (pos < total && !allFull()) {
     if (cancelled(requestId, epoch)) return { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
@@ -2912,41 +2944,29 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     const blk = await readRange(region.fileOffset + BigInt(pos), wantBytes);
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
-    const dv = new DataView(blk.buffer, blk.byteOffset, words * 4);
-    for (let i = 0; i < words; i++) {
-      const w = dv.getUint32(i * 4, true);
-      const kind = Words.classifyWord(w);
-      if (kind !== Words.KIND.LOAD && kind !== Words.KIND.STORE && kind !== Words.KIND.ATOMIC) continue;
-      const mem = Words.memoryAccess(w);
-      if (!mem || mem.disp == null || mem.indexed) continue;
-      const hasPairElement = mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0;
-      const accessSize = hasPairElement ? mem.elementSize : mem.size;
-      const baseDisp = mem.mode === 'post' ? 0n : mem.disp;
-      const disps = hasPairElement ? [baseDisp, baseDisp + BigInt(mem.elementSize)] : [baseDisp];
-      const byteOff = pos + i * 4;
-      const accessKinds = mem.rmw ? ['load', 'store'] : [mem.load ? 'load' : 'store'];
-      for (let idx = 0; idx < disps.length; idx++) {
-        const disp = disps[idx];
-        const slot = wanted.get(disp.toString());
-        if (!slot || slot.out.length >= cap) continue;
-        // 大きさが分かっているなら、それも合わせる（別の変数を拾わないため）
-        const elemMatches = accessSize === slot.size || (slot.size > 8 && accessSize === 8);
-        const pairMatches = hasPairElement && idx === 0 && mem.size === slot.size;
-        if (slot.size > 0 && !elemMatches && !pairMatches) continue;
-        const matchedSize = (slot.size > 0 && pairMatches) ? mem.size : accessSize;
-        for (const accessKind of accessKinds) {
-          if (slot.out.length >= cap) break;
-          slot.out.push({
-            row: byteOff / 4,
-            addr: region.vmAddr + BigInt(byteOff),
-            kind: accessKind,
-            base: mem.base,
-            size: matchedSize,
-            atomic: !!mem.atomic,
-            rmw: !!mem.rmw,
+    const bytes = blk.byteOffset % 4 ? blk.slice() : blk;
+    const block = new Uint32Array(bytes.buffer, bytes.byteOffset, words);
+    const step = bridge?.VALUE_SCAN_WORDS || words;
+    for (let off = 0; off < words; off += step) {
+      const part = block.subarray(off, off + step);
+      const events = bridge?.wasmScanArm64Values?.(part);
+      if (events) {
+        for (let j = 0; j < events.length; j += 4) {
+          const disp = events[j+1], sizes = events[j+2], flags = events[j+3];
+          const elementSize = sizes >>> 8;
+          if (!elementSize && !wanted.has(String(disp))) continue;
+          collectAccess(pos + (off + events[j]) * 4, {
+            disp, size:sizes & 255, pair:elementSize > 0, elementSize, base:flags & 31,
+            load:flags & 256, rmw:flags & 512, atomic:flags & 1024,
           });
-          found++;
         }
+        continue;
+      }
+      for (let i = 0; i < part.length; ++i) {
+        const w = part[i], kind = Words.classifyWord(w);
+        if (kind !== Words.KIND.LOAD && kind !== Words.KIND.STORE && kind !== Words.KIND.ATOMIC) continue;
+        const mem = Words.memoryAccess(w);
+        if (mem && mem.disp != null && !mem.indexed) collectAccess(pos + (off + i) * 4, mem);
       }
     }
     pos += words * 4;

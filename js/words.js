@@ -863,6 +863,11 @@ acquire, release,
   function initWasmBridge() {
     if (wasmBridge) return Promise.resolve(wasmBridge);
     if (wasmBridgePromise) return wasmBridgePromise;
+    if (global?.__HEX_SCAN_BRIDGE__) {
+      defaultWasmBridge = global.__HEX_SCAN_BRIDGE__;
+      wasmBridge = defaultWasmBridge;
+      return Promise.resolve(wasmBridge);
+    }
     const bridgeSpec = './core/hex-engine-bridge.js';
     const wasmSpec = './core/hex-engine-wasm.js';
     try {

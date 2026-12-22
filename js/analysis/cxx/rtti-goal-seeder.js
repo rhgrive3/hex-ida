@@ -130,6 +130,23 @@ export function extractGoalTerms(goal) {
   };
 }
 
+// REG-RTTI-REUSE (rtti-goal-seeder.test.mjs): one automatic run asks many
+// goals about the same RTTI records. Cache only the name decomposition.
+// A renamed class must be tokenized again, and each goal scores independently.
+const classNames = new WeakMap();
+function prepareClassName(name, cls) {
+  const prior = cls && classNames.get(cls);
+  if (prior?.name === name) return prior;
+  const outer = stripTemplateArgs(name);
+  const tokenize = text => text.split('::').filter(Boolean).map(splitIdentifierTokens);
+  const info = {
+    name, outer, segments:tokenize(outer),
+    full:outer === name ? null : tokenize(name), lambda:isLambdaClosureClass(name),
+  };
+  if (cls && name.length <= 4096) classNames.set(cls, info);
+  return info;
+}
+
 /**
  * Pure Information Retrieval segment-specificity score for a qualified C++ class name.
  * Exact standalone `::` segments (e.g. `::Coin::` -> 1/1 = 1.0) strictly outrank
@@ -143,12 +160,14 @@ export function scoreQualifiedClassSpecificity(queryTerms, className) {
     return 0;
   }
   if (isStlControlBlockClass(className)) return 0;
-  const isLambda = isLambdaClosureClass(className);
-  const scoreSegments = (text) => {
-    const segments = text.split('::').filter(Boolean);
+  return scorePreparedName(primary, secondary, prepareClassName(className));
+}
+
+function scorePreparedName(primary, secondary, info) {
+  const scoreSegments = (segments) => {
     let best = 0;
     for (let si = 0; si < segments.length; si++) {
-      const tokens = splitIdentifierTokens(segments[si]);
+      const tokens = segments[si];
       if (tokens.length === 0) continue;
       let pMatch = 0;
       for (let qi = 0; qi < primary.length; qi++) {
@@ -169,14 +188,13 @@ export function scoreQualifiedClassSpecificity(queryTerms, className) {
     return best;
   };
 
-  const outer = stripTemplateArgs(className);
-  let bestScore = scoreSegments(outer);
-  if (bestScore <= 0 && outer !== className) {
+  let bestScore = scoreSegments(info.segments);
+  if (bestScore <= 0 && info.full) {
     // Template-argument-only matches are heavily discounted relative to the owning class name
-    bestScore = scoreSegments(className) * 0.35;
+    bestScore = scoreSegments(info.full) * 0.35;
   }
   if (bestScore <= 0) return 0;
-  return isLambda ? bestScore * 0.35 : bestScore;
+  return info.lambda ? bestScore * 0.35 : bestScore;
 }
 
 export function isDisplayOrLogLeaf(strings) {
@@ -224,9 +242,10 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
     if (isStlControlBlockClass(cls.className)) continue;
     if (!Array.isArray(cls.methods) || cls.methods.length === 0) continue;
 
-    let specificity = scoreQualifiedClassSpecificity(queryTerms, cls.className);
+    const info = prepareClassName(cls.className, cls);
+    let specificity = scorePreparedName(queryTerms.primary, queryTerms.secondary, info);
     if (specificity <= 0 && matchText) {
-      const outer = stripTemplateArgs(cls.className);
+      const outer = info.outer;
       const mOuter = matchText(goal, outer);
       if (mOuter && mOuter.score > 0) {
         specificity = mOuter.score * 0.35;
@@ -234,7 +253,7 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
         const mFull = matchText(goal, cls.className);
         if (mFull && mFull.score > 0) specificity = mFull.score * 0.35 * 0.35;
       }
-      if (specificity > 0 && isLambdaClosureClass(cls.className)) {
+      if (specificity > 0 && info.lambda) {
         specificity *= 0.35;
       }
     }

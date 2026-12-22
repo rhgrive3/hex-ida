@@ -147,6 +147,29 @@ try {
     }
     runtime.cleanup();
   }
+  // REG-SCAN-BLOB: both classic scanners receive exactly one engine
+  // bootstrap, after Capstone where applicable. No bytes cross origins.
+  globalThis.location = PAGE;
+  delete globalThis.__HEX_RUNTIME_HOST_LOCATION__;
+  const scanAssets = {
+    ...ASSETS, hexEngineWasm:Buffer.from('engine').toString('base64'),
+    scanBridge:'var __HEX_SCAN_BRIDGE__ = {};',
+    classic:{ ...ASSETS.classic, 'js/scan-worker.js':'/* scans */' },
+  };
+  const scanURL = new URL(`data:text/javascript,export const PROTECTED_WORKER_ASSETS=${JSON.stringify(scanAssets)};`);
+  const scanSource = instrumented.replace(JSON.stringify(assetsURL.href), JSON.stringify(scanURL.href));
+  const scanModule = await import(`data:text/javascript,${encodeURIComponent(scanSource)}`);
+  runtime = scanModule.installProtectedWorkers();
+  for (const path of ['js/worker.js', 'js/scan-worker.js']) {
+    const worker = new Worker('/' + path);
+    const expected = path === 'js/worker.js' ? ['__hex_capstone_wasm__', '__hex_engine_wasm__'] : ['__hex_engine_wasm__'];
+    assert.deepEqual(worker.messages.map(({message}) => message.t), expected);
+    assert.equal(Buffer.from(worker.messages.at(-1).message.wasmBinary).toString(), 'engine');
+    assert.ok((await (await fetch(worker.value)).text()).includes(scanAssets.scanBridge));
+    assert.deepEqual(new Worker('https://foreign.invalid/' + path).messages, []);
+  }
+  assert.deepEqual(new Worker('/js/platform/capstone-probe-worker.js').messages.map(({message}) => message.t),
+    ['__hex_capstone_wasm__']);
 } finally {
   if (runtime) runtime.cleanup();
   for (const [name, value] of [['__HEX_RUNTIME_HOST_LOCATION__', previous.host], ['__HEX_RUNTIME_HOST_HREF__', previous.hostHref], ['__HEX_RUNTIME_HOST_ORIGIN__', previous.hostOrigin]]) {

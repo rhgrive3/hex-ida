@@ -223,7 +223,11 @@ async function buildWorkerAssets() {
   }
   const wasm = await readStableRepositoryFile('capstone.wasm', { rootDir: root, normalizePath, sourceLabel: 'Capstone WASM source' });
   const hexEngineWasm = await readStableRepositoryFile('wasm/hex_engine.wasm', { rootDir: root, normalizePath, sourceLabel: 'Hex Engine WASM source' });
-  return { classic, modules, wasm: wasm.toString('base64'), hexEngineWasm: hexEngineWasm.toString('base64') };
+  const scanBridge = (await bundle('js/core/scan-worker-bridge.js', {
+    format: 'iife', globalName: '__HEX_SCAN_BRIDGE__', graph: 'standard',
+    stripInlineHexEngineWasm: true, inventory: 'embedded-worker-scan-bridge',
+  })).toString('utf8');
+  return { classic, modules, scanBridge, wasm: wasm.toString('base64'), hexEngineWasm: hexEngineWasm.toString('base64') };
 }
 function pathIsWithin(rootPath, targetPath) {
   const rel = relative(rootPath, targetPath);
