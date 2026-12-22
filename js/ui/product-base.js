@@ -4554,7 +4554,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             assemblyPane = activeAssemblyPane = makeAssemblyPane();
             const selected = provenanceViewRef?.selectedAddress?.();
             if (selected != null) assemblyPane.mark([selected]);
-            assemblyStrip.replaceWith(assemblyPane.root);
+            if (assemblyStrip.isConnected) assemblyStrip.replaceWith(assemblyPane.root);
           } else {
             assemblyPane.root.replaceWith(assemblyStrip);
             assemblyPane.destroy();
