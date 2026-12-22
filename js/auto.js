@@ -735,7 +735,7 @@ export async function autoAnalyze(opts) {
       const goal = entry ? entry.goal : goalFromPreset(goalOrder[i]);
       // REG-OWNER-TIE: display-only hints cannot change pinpoint seeds
       // (tests/rank-purpose-precision.test.mjs).
-      const ranked = entry?.ranked.semanticCandidates ?? entry?.ranked.candidates ?? [];
+      const ranked = entry?.ranked.semanticCandidates ?? [];
       const common = {
         goal, fields, program, symbols, strings, region, map: report.map,
         matchedStrings: entry ? entry.ranked.matchedStrings : null,
@@ -884,7 +884,7 @@ export async function autoAnalyze(opts) {
       // REG-OWNER-TIE (tests/wave2-auto-goals-rank.test.mjs): a weak
       // preview of C must not evict B from the deep-analysis budget for A,B.
       const ranked = rankedByGoal.get(g.goal.id)?.ranked;
-      const inputs = ranked?.semanticCandidates ?? g.candidates;
+      const inputs = ranked?.semanticCandidates ?? [];
       for (const candidate of inputs.slice(0, 2)) push(candidate.addr, 'goal', g.goal);
     }
     for (const n of report.notable) push(n.addr, 'notable', null);

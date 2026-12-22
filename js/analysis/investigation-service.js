@@ -69,6 +69,9 @@ function appendNumericObservations(ranked, code, details, symbols) {
     if (newLeads.length >= THRESHOLD_LEAD_LIMIT) break;
   }
   if (!used.size) return ranked;
+  // REG-AUTO-STRUCTURE (tests/investigation-numeric-leads.test.mjs):
+  // total is the pre-cutoff ranking pool. Anonymous observations may also
+  // occur below that cutoff, so count them separately, never twice.
   const candidates = [...rows, ...newLeads];
   return {
     ...ranked, candidates, semanticCandidates:originalSemantic,
@@ -391,6 +394,12 @@ function classOwnerInputsMatch(left, right) {
   return left && left.sliceIndex === right.sliceIndex && left.symbols === right.symbols
     && left.symbolsGen === right.symbolsGen && left.regions === right.regions;
 }
+// Keep the same precedence as buildWasmAnalysisInputs, including an empty
+// store value when the selected slice supplies the actual architecture.
+function analysisArchitecture(app, slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null) {
+  return storeValue(app, 'architecture') || slice?.capability?.architecture || slice?.info?.architecture || null;
+}
+
 // Everything that decides which file bytes a file-backed operation input
 // holds. Identity, not contents: a new file, slice, or region table is a miss.
 function fileBackedInputKey(app) {
@@ -402,7 +411,7 @@ function fileBackedInputKey(app) {
     sliceOffset:slice?.offset ?? slice?.info?.sliceOffset ?? null,
     sliceSize:slice?.size ?? slice?.info?.sliceSize ?? null,
     regions:storeValue(app, 'regions'),
-    architecture:storeValue(app, 'architecture') ?? slice?.capability?.architecture ?? slice?.info?.architecture ?? null,
+    architecture:analysisArchitecture(app, slice),
   };
 }
 function sameFileBackedInputKey(left, right) {
@@ -469,6 +478,7 @@ function captureAnalysisBinding(app, resolved = {}) {
   return Object.freeze({
     epoch,
     sliceIndex,
+    architecture:analysisArchitecture(app),
     symbols,
     symbolsGen,
     fields:resolved.fields ?? app?.fields ?? null,
@@ -490,6 +500,10 @@ function analysisBindingCurrent(app, binding) {
   if (binding.cxxRttiInput && !classOwnerInputsMatch(binding.cxxRttiInput, classOwnerInputs(app))) return false;
   const currentSlice = strictInteger(storeValue(app, 'sliceIndex'), -1);
   if (currentSlice == null || currentSlice !== binding.sliceIndex) return false;
+  // REG-STRUCTURAL-BINDING (tests/investigation-numeric-leads.test.mjs):
+  // ARM64 -> x86_64 can retain the slice index and epoch during an await.
+  // Never publish observations from a different instruction set.
+  if (analysisArchitecture(app) !== binding.architecture) return false;
   if (app?.symbols !== binding.symbols) return false;
   const currentSymbolsGen = strictInteger(app?.symbols?.gen, 0);
   if (currentSymbolsGen == null || currentSymbolsGen !== binding.symbolsGen) return false;
@@ -512,8 +526,8 @@ function analysisBindingCurrent(app, binding) {
   const region = app?.codeRegion?.() || execRegions(app)[0] || null;
   return (region?.id ?? null) === binding.regionId;
 }
-function assertAnalysisBinding(app, binding) {
-  if (analysisBindingCurrent(app, binding)) return;
+function assertAnalysisBinding(app, binding, input = null) {
+  if (analysisBindingCurrent(app, binding) && (!input || input.architecture === binding.architecture)) return;
   const error = new Error('investigation-analysis-binding-changed');
   error.code = 'ANALYSIS_SNAPSHOT_STALE';
   error.stale = true;
@@ -1365,6 +1379,7 @@ export class InvestigationService {
       signal:options.signal || null,
     });
     abortIfNeeded(options.signal);
+    assertAnalysisBinding(this.app, context.binding, wasmInputs);
     const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, this.functionModelCache);
     let report;
     try {
@@ -1406,9 +1421,11 @@ export class InvestigationService {
     if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal);
+        assertAnalysisBinding(this.app, context.binding, input);
         report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
       } catch (error) {
         abortIfNeeded(options.signal);
+        if (error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
         recordFallback('investigation:threshold-shape-failed');
         report.notes.push('threshold-shape-failed');

@@ -133,3 +133,29 @@ test('preset scans reuse the bound file bytes until the file, slice, or regions 
   await run('score');
   assert.ok(reads.length > second, 'a different file is a cache miss');
 });
+
+test('REG-STRUCTURAL-BINDING: an architecture change invalidates an in-flight overview', async () => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const { ProgramIndex } = await import('../js/program.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const region = {id:'code',section:'.text',exec:true,fileOffset:0,size:64n,vmAddr:0x1000n};
+  const state = {architecture:'arm64',regions:[region],sliceIndex:0};
+  const symbols = new SymbolIndex({funcs:[0x1000n],regions:state.regions});
+  const program = new ProgramIndex({regions:state.regions},symbols,region);
+  let change = false;
+  const app = {
+    backend:{gen:1,file:new Blob([new Uint8Array(64)])},symbols,program,
+    codeRegion:()=>region,store:{get:key=>state[key] ?? null},ensureRecognition:async()=>null,
+    analysisQueries:{binaryInfo:async()=>{if(change)state.architecture='x86_64';return {};}},
+  };
+  const investigation = new InvestigationService(app);
+  investigation.prepareGoal = async goal => ({
+    snapshotId:'s',snapshot:{snapshotId:'s'},strings:[],program,symbols,region,goal,
+    binding:service.captureAnalysisBinding(app,{program}),completeness:{complete:true,reasons:[]},
+  });
+  const initial = await investigation.overview();
+  assert.deepEqual(initial.report.structuralLeads,[]);
+  change = true;
+  await assert.rejects(investigation.overview(),{code:'ANALYSIS_SNAPSHOT_STALE'});
+  assert.equal(service.analysisBindingCurrent(app,initial.context.binding),false);
+});
