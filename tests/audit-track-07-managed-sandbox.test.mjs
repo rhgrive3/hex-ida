@@ -333,3 +333,15 @@ test('Sandbox WORKER_PRELUDE errorText handles adversarial thrown objects withou
   await new Promise((r) => setTimeout(r, 30));
   assert.ok(events.sent.some((m) => m.t === 'error' && typeof m.error === 'string'), 'must send safe error string');
 });
+
+test('Sandbox WORKER_PRELUDE reports top-level rejection even when Promise.prototype.catch is tampered', async () => {
+  const { events } = runPreludeHarness(`
+    Promise.prototype.catch = () => { /* suppress error handler */ };
+    throw new Error('uncaught-after-catch-tamper');
+  `);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    events.sent.some((m) => m.t === 'error' && m.error === 'uncaught-after-catch-tamper'),
+    'captured nativePromiseCatch must still report top-level rejection',
+  );
+});

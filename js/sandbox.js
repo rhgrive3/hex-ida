@@ -87,6 +87,7 @@ const WORKER_PRELUDE = String.raw`
   const NativeMap = Map;
   const NativePromise = Promise;
   const nativePromiseResolve = Promise.resolve.bind(Promise);
+  const nativePromiseCatch = Function.prototype.call.bind(Promise.prototype.catch);
   const NativeError = Error;
   const NativeBigInt = BigInt;
   const nativeBigIntToString = Function.prototype.call.bind(BigInt.prototype.toString);
@@ -250,7 +251,7 @@ const WORKER_PRELUDE = String.raw`
   };
   // Direct user postMessage is fire-and-forget output too; route it through the
   // same budget instead of letting it bypass print().
-  try { Object.defineProperty(globalThis,'postMessage',{value:sendOutput,writable:false,configurable:false}); } catch {}
+  try { nativeObjectDefineProperty(globalThis,'postMessage',{value:sendOutput,writable:false,configurable:false}); } catch {}
 
   const measure = (value, seen = new NativeSet(), limit = MAX_ARGUMENT_UNITS + 1, buffers = new NativeSet()) => {
     const minUnits = typeof nativeMathMin === 'function' ? nativeMathMin : ((a, b) => (a < b ? a : b));
@@ -466,7 +467,7 @@ const WORKER_PRELUDE = String.raw`
     control.onmessage = onControlMessage;
     control.start();
     self.onmessage = null;
-    nativePromiseResolve(__hexRun()).catch((err) => {
+    nativePromiseCatch(nativePromiseResolve(__hexRun()), (err) => {
       send({ t: 'error', error: errorText(err) });
     });
   };
