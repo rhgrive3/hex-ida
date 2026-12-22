@@ -261,12 +261,34 @@ export async function validateRebuildOutput(plan, materialized, options = {}) {
   results.set('structure', validatorResult('structure', structurePassed ? 'passed' : 'failed', structurePassed ? null : 'materialized-structure-invalid'));
 
   if (options.original != null) {
+    if (options.signal?.aborted) {
+      return canonicalValidation({
+        status: 'cancelled',
+        reason: 'cancelled-before-validation',
+        planId: plan.planId,
+        validators: [],
+        failures: [],
+      });
+    }
     try {
       const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
         ? options.maxBytes
         : DEFAULT_MAX_REBUILD_BYTES;
       const original = await sourceBytes(options.original, { maxBytes, signal: options.signal });
-      const applied = applyRebuildOperations(plan, original);
+      const applied = applyRebuildOperations(
+        plan,
+        original,
+        () => (options.signal?.aborted ? 'cancelled-during-validation' : null),
+      );
+      if (applied.status === 'cancelled') {
+        return canonicalValidation({
+          status: 'cancelled',
+          reason: applied.reason,
+          planId: plan.planId,
+          validators: [],
+          failures: [],
+        });
+      }
       const declared = Array.isArray(materialized.touched) ? materialized.touched : null;
       let reason = null;
       if (applied.status !== 'materialized') {
@@ -283,7 +305,20 @@ export async function validateRebuildOutput(plan, materialized, options = {}) {
       }
       results.set('unchanged-regions', validatorResult('unchanged-regions', reason ? 'failed' : 'passed', reason));
     } catch (error) {
-      results.set('unchanged-regions', validatorResult('unchanged-regions', 'failed', error?.message || String(error)));
+      if (options.signal?.aborted || error?.name === 'AbortError') {
+        return canonicalValidation({
+          status: 'cancelled',
+          reason: 'cancelled-during-validation',
+          planId: plan.planId,
+          validators: [],
+          failures: [],
+        });
+      }
+      if (error?.code === 'SOURCE_SIZE_LIMIT') {
+        results.set('unchanged-regions', validatorResult('unchanged-regions', 'failed', 'source-size-limit-exceeded'));
+      } else {
+        results.set('unchanged-regions', validatorResult('unchanged-regions', 'failed', error?.message || String(error)));
+      }
     }
   } else {
     results.set('unchanged-regions', validatorResult('unchanged-regions', 'unavailable', 'original-source-unavailable'));

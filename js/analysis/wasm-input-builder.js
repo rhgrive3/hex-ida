@@ -139,7 +139,12 @@ async function readBlobSlice(file, start, length, signal = null, reader = null) 
     if (start >= rr.size) return null;
     const clampedLen = Math.min(length, rr.size - start);
     if (clampedLen <= 0) return null;
-    return await rr.read(start, clampedLen, { signal });
+    try {
+      return await rr.read(start, clampedLen, { signal });
+    } catch (error) {
+      if (signal?.aborted || error?.reason === 'aborted') return null;
+      throw error;
+    }
   }
   if (!file || typeof file.slice !== 'function') return null;
   const fileSize = toSafeNonNegInt(file.size);
@@ -150,6 +155,9 @@ async function readBlobSlice(file, start, length, signal = null, reader = null) 
     const tempReader = RangeReader.fromBlob(file);
     try {
       return await tempReader.read(start, clampedLen, { signal });
+    } catch (error) {
+      if (signal?.aborted || error?.reason === 'aborted') return null;
+      throw error;
     } finally {
       tempReader.clear();
     }
@@ -468,13 +476,21 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
         const want = Math.min(item.readLen, remaining);
         if (want <= 0) continue;
         const chunk = await readBlobSlice(file, item.absOff, want, signal, activeReader);
+        if (signal?.aborted) {
+          for (const prev of loaded) prev.chunk = null;
+          loaded.length = 0;
+          break;
+        }
         if (!chunk || chunk.length < item.readLen) dataSectionsTruncated = true;
         if (!chunk || chunk.length === 0) continue;
         loaded.push({ ...item, chunk, packedOff: totalBytes });
         totalBytes += chunk.length;
       }
 
-      if (loaded.length > 0 && !signal?.aborted) {
+      if (signal?.aborted) {
+        for (const prev of loaded) prev.chunk = null;
+        loaded.length = 0;
+      } else if (loaded.length > 0) {
         const packed = new Uint8Array(totalBytes);
         const sections = [];
         const builtDataSections = [];

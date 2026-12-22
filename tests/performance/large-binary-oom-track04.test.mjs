@@ -22,6 +22,7 @@ import {
 import {
   createRebuildTransaction,
   materializeRebuildTransaction,
+  validateRebuildTransaction,
 } from '../../js/rebuild/transaction-v2.js';
 import { stableDigestBytes } from '../../js/core/identity/index.js';
 
@@ -323,4 +324,106 @@ test('Track4 rebuild/transaction-v2.js: rejects oversized Blob before read witho
   const mat = await materializeRebuildTransaction(smallTx, rr);
   assert.equal(mat.status, 'materialized');
   assert.deepEqual(Array.from(mat.bytes), [0xAA, 0xBB, 0xEE, 0xDD]);
+});
+
+test('Track4 R1 #5: inflight read cannot repopulate FILE_BYTES_CACHE after releaseFileBytesCache(file)', async () => {
+  releaseFileBytesCache();
+  let resolveBuf;
+  let reads = 0;
+  const file = {
+    size: 8,
+    arrayBuffer: () => {
+      reads++;
+      if (reads === 1) {
+        return new Promise((resolve) => { resolveBuf = resolve; });
+      }
+      return Promise.resolve(new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]).buffer);
+    },
+  };
+  const app = { backend: { file }, store: { get: () => null } };
+
+  const pending = imageDecompilerOptionsForApp(app, null);
+  await Promise.resolve();
+  // Release while the first read is still inflight
+  releaseFileBytesCache(file);
+  resolveBuf(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer);
+  const first = await pending;
+  assert.deepEqual(Array.from(first.fileBytes), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+  // Next call must NOT hit a stale repopulated cache entry
+  const second = await imageDecompilerOptionsForApp(app, null);
+  assert.equal(reads, 2, 'stale inflight read must not repopulate cache after releaseFileBytesCache(file)');
+  assert.deepEqual(Array.from(second.fileBytes), [9, 9, 9, 9, 9, 9, 9, 9]);
+  releaseFileBytesCache();
+});
+
+test('Track4 R1 #2: validateRebuildTransaction rejects invalid maxOutputBytes before reading source', async () => {
+  let readCalled = false;
+  const small = new Uint8Array([0xAA, 0xBB, 0xCC, 0xDD]);
+  const tx = createRebuildTransaction({
+    binaryId: 'tx-invalid-budget',
+    format: 'elf',
+    architecture: 'arm64',
+    loaderVersion: 'v1',
+    sourceHash: `bytes:${stableDigestBytes(small)}`,
+    operations: [{ id: 'op1', offset: 2, before: [0xCC], after: [0xEE], provenance: { source: 'test' } }],
+  });
+  const mat = await materializeRebuildTransaction(tx, small);
+  assert.equal(mat.status, 'materialized');
+
+  const blob = makeSparseBlob(HUGE_SIZE, () => { readCalled = true; });
+  const res = await validateRebuildTransaction(tx, mat, { original: blob, maxOutputBytes: Number.NaN });
+  assert.equal(res.status, 'invalid');
+  assert.equal(res.reason, 'rebuild-v2-max-output-budget-invalid');
+  assert.equal(readCalled, false, 'invalid maxOutputBytes must reject before reading source');
+});
+
+test('Track4 R1 #3: wasm-input-builder aborts immediately inside packedImage loop without partial image', async () => {
+  const ac = new AbortController();
+  let reads = 0;
+  const { reader } = makeSparseRangeReader(HUGE_SIZE, {
+    onRead: () => {
+      reads++;
+      if (reads === 1) ac.abort('mid-pack-abort');
+    },
+  });
+  const app = {
+    backend: { file: reader },
+    store: {
+      get: (k) => k === 'regions' ? [
+        { segment: '__DATA_CONST', section: '__const', exec: false, fileOffset: 0x100000, size: 0x4000, vmAddr: 0x100100000n },
+        { segment: '__DATA', section: '__data', exec: false, fileOffset: 0x200000, size: 0x4000, vmAddr: 0x100200000n },
+      ] : null,
+    },
+    currentSlice: () => ({ offset: 0, size: HUGE_SIZE }),
+  };
+
+  const result = await buildWasmAnalysisInputs(app, { reader, signal: ac.signal });
+  assert.equal(result.image, null, 'aborted packedImage build must not publish partial image');
+  assert.equal(reads, 1, 'must stop reading subsequent sections after abort');
+  reader.clear();
+});
+
+test('Track4 R1 #4: validateRebuildOutput returns cancelled on aborted signal and source-size-limit-exceeded on huge original', async () => {
+  const small = new Uint8Array([0x10, 0x20, 0x30, 0x40]);
+  const smallPlan = createRebuildPlan({
+    binaryId: 'bin-val-cancel',
+    sourceHash: `bytes:${stableDigestBytes(small)}`,
+    operations: [{ offset: 1, before: [0x20], after: [0x99] }],
+  });
+  const mat = await materializeRebuildPlan(smallPlan, small);
+  assert.equal(mat.status, 'materialized');
+
+  const ac = new AbortController();
+  ac.abort('stop-validation');
+  const cancelled = await validateRebuildOutput(smallPlan, mat, { original: small, signal: ac.signal });
+  assert.equal(cancelled.status, 'cancelled');
+
+  let readCalled = false;
+  const hugeBlob = makeSparseBlob(HUGE_SIZE, () => { readCalled = true; });
+  const oversized = await validateRebuildOutput(smallPlan, mat, { original: hugeBlob });
+  assert.equal(oversized.status, 'invalid');
+  assert.equal(readCalled, false);
+  const unchanged = oversized.validators.find((v) => v.validator === 'unchanged-regions');
+  assert.equal(unchanged?.reason, 'source-size-limit-exceeded');
 });

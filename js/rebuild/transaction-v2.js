@@ -991,10 +991,12 @@ export async function materializeRebuildTransaction(transaction, source, options
   // is read, hashed, and copied; otherwise the advertised resource budget
   // cannot protect materialization admission. The implicit budget is derived
   // from the source length itself, so only an explicit limit is evaluable here.
+  let maxSourceBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
   if (options.maxOutputBytes != null) {
     let declaredLimit;
     try { declaredLimit = positiveSafe(options.maxOutputBytes, 2_147_483_647, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
     catch { return { status: 'rejected', reason: 'rebuild-v2-max-output-budget-invalid' }; }
+    maxSourceBytes = declaredLimit;
     const declaredLength = declaredSourceLength(source);
     if (declaredLength != null) {
       const declaredFinal = declaredLength + transaction.sizeDelta;
@@ -1003,9 +1005,6 @@ export async function materializeRebuildTransaction(transaction, source, options
       }
     }
   }
-  const maxSourceBytes = options.maxOutputBytes != null
-    ? positiveSafe(options.maxOutputBytes, DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid')
-    : DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
   let original;
   try { original = await sourceBytes(source, { maxBytes: maxSourceBytes, signal: options.signal }); }
   catch (error) {
@@ -1157,8 +1156,21 @@ export async function validateRebuildTransaction(transaction, materialized, opti
   if (!materialized || materialized.status !== 'materialized' || materialized.transactionId !== transaction.transactionId) return { status: 'invalid', reason: 'rebuild-v2-materialization-invalid' };
   let original;
   if (options.original == null) return { status: 'invalid', reason: 'rebuild-v2-original-source-required', transactionId: transaction.transactionId };
-  try { original = await sourceBytes(options.original, { maxBytes: options.maxOutputBytes ?? DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, signal: options.signal }); }
-  catch (error) { return { status: 'invalid', reason: 'rebuild-v2-original-source-unavailable', detail: String(error?.message || error), transactionId: transaction.transactionId }; }
+  let maxSourceBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
+  if (options.maxOutputBytes != null) {
+    try { maxSourceBytes = positiveSafe(options.maxOutputBytes, DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
+    catch { return { status: 'invalid', reason: 'rebuild-v2-max-output-budget-invalid', transactionId: transaction.transactionId }; }
+  }
+  try { original = await sourceBytes(options.original, { maxBytes: maxSourceBytes, signal: options.signal }); }
+  catch (error) {
+    if (options.signal?.aborted || error?.name === 'AbortError') {
+      return { status: 'cancelled', reason: 'rebuild-v2-cancelled-during-validation', transactionId: transaction.transactionId };
+    }
+    if (error?.code === 'SOURCE_SIZE_LIMIT') {
+      return { status: 'invalid', reason: 'rebuild-v2-source-size-limit-exceeded', maxBytes: maxSourceBytes, transactionId: transaction.transactionId };
+    }
+    return { status: 'invalid', reason: 'rebuild-v2-original-source-unavailable', detail: String(error?.message || error), transactionId: transaction.transactionId };
+  }
   if (!materializationIdentityValid(transaction, materialized, original)) return { status: 'invalid', reason: 'rebuild-v2-materialization-identity-invalid', transactionId: transaction.transactionId };
   if (transaction.requireIndependentOracle === true && options.loaderReparse === options.independentOracle) {
     return { status: 'invalid', reason: 'rebuild-v2-independent-oracle-reuses-loader', transactionId: transaction.transactionId };
