@@ -165,6 +165,32 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByRole('button', { name: 'Pseudo-C' }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
 
+  // REG-GOAL-LEAD-NOISE: a whole class can fill the list. Keep indirect
+  // leads clickable without presenting them as function-level answers.
+  const owner = { code:'class-owner', detail:{ name:'Display' } };
+  const name = { code:'name-match', detail:{ name:'render' } };
+  const ref = { code:'string-ref', detail:{ text:'brightness' } };
+  sheet = await show({ kind:'function', verdict:'ambiguous', top:{ addr:0x80n } }, [
+    { addr:0x10n, reasons:[owner, { code:'popular' }] },
+    { addr:0x20n, reasons:[name] },
+    { addr:0x30n, structuralOnly:true },
+    { addr:0x40n, reasons:[owner, ref] },
+    { addr:0x50n, reasons:[name], verdict:'confirmed' },
+    { addr:0x60n, reasons:[owner], contradictions:['different receiver'] },
+    { addr:0x70n, reasons:[{ code:'unknown-evidence' }] },
+  ]);
+  await sheet.getByText('Ranked function candidates', { exact:true }).waitFor();
+  assert.equal(await sheet.locator('.tappable:visible:has-text("0x000")').count(), 4);
+  assert.equal(await sheet.locator('details.auto-secondary .tappable').count(), 3);
+  assert.match(await sheet.innerText(), /Function candidate/);
+  assert.doesNotMatch(await sheet.innerText(), /Strongest answer|Display::render/);
+  await sheet.getByText('Name matches (2)', { exact:true }).click();
+  assert.match(await sheet.innerText(), /Class name matches.*Display/);
+  assert.doesNotMatch(await sheet.innerText(), /class-owner/);
+  await sheet.getByRole('button', { name:/Display::render/ }).click();
+  assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
+  assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext.pinpoint), null);
+
   const historyFixedOps = await page.evaluate(async () => {
     const { closeAllSheets } = await import('/js/ui.js');
     const { setLang } = await import('/js/i18n.js');
