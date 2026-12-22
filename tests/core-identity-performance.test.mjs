@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { jsonSafe, stableStringify, stableDigest } from '../js/core/identity/index.js';
+import { jsonSafe, stableStringify, stableDigest, withLightweightIdentity } from '../js/core/identity/index.js';
 import { fnv64Text, fnv64Bytes, fnv64Hex } from '../js/core/identity/fnv64.js';
 import * as baseline from './helpers/core-identity-baseline-oracle.mjs';
 
@@ -217,4 +217,43 @@ test('stableDigest does not return stale results when mutable children or nested
   frozenParent.nestedArray[0].x = 99;
   const digestAfterNestedArrayMutate = stableDigest(frozenParent);
   assert.notEqual(digestAfterNestedArrayMutate, digestAfterListMutate, 'mutating object inside nested array must change digest');
+});
+
+test('REG-SSA-KEY-ORDER: repeated IR row layouts share sorting, never values or getter reads', () => {
+  const rows = Array.from({ length:128 }, (_, i) => ({ nodeId:i, variable:'v'+i, inputs:[i, i + 1], blockId:i % 4 }));
+  const original = Array.prototype.sort;
+  let sorts = 0;
+  const measure = () => {
+    Array.prototype.sort = function (...args) {
+      if (this.length === 4 && this[0] === 'nodeId') sorts++;
+      return Reflect.apply(original, this, args);
+    };
+    try {
+      return withLightweightIdentity(() => [stableDigest(rows), stableStringify(rows)]);
+    } finally {
+      Array.prototype.sort = original;
+    }
+  };
+  const [digest, text] = measure();
+  assert.equal(digest, baseline.stableDigest(rows));
+  assert.equal(text, baseline.stableStringify(rows));
+  assert.ok(sorts <= 2, 'each key order needs sorting at most once per pass, got ' + sorts);
+
+  // Matching first key and length alone cannot prove the order. Numeric keys
+  // also differ between lexical normalization and JSON enumeration.
+  const mixed = [rows[0], { nodeId:1, outputs:[], variable:'b', blockId:0 },
+    { nodeId:2, variable:'c', inputs:[2], different:1 }];
+  const reads = [];
+  const record = () => Object.defineProperties({}, Object.fromEntries(['2','10','x'].map(key =>
+    [key, { enumerable:true, get() { reads.push(key); return key; } }])));
+  withLightweightIdentity(() => {
+    assert.equal(stableDigest(mixed), baseline.stableDigest(mixed));
+    assert.equal(stableStringify(mixed), baseline.stableStringify(mixed));
+    assert.deepEqual(jsonSafe([record(), record()]), [{'2':'2','10':'10',x:'x'}, {'2':'2','10':'10',x:'x'}]);
+    assert.deepEqual(reads, ['10','2','x','10','2','x']);
+    reads.length = 0;
+    assert.equal(stableDigest([record(),record()]), baseline.stableDigest([{'2':'2','10':'10',x:'x'}, {'2':'2','10':'10',x:'x'}]));
+    assert.deepEqual(reads, ['2','10','x','2','10','x']);
+  });
+  assert.ok(measure()[0] === digest && sorts <= 4);
 });

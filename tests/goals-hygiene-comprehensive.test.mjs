@@ -9,6 +9,8 @@ import {
   goalFromPreset,
   matchField,
   matchText,
+  normalizeIdentifierBoundaries,
+  normalizeFieldName,
   numericSymbolRole,
   parseGoal,
   typeFits,
@@ -309,4 +311,21 @@ test('NFC and NFD inputs produce identical matchText results when valid terms fo
   const nfdHit = matchText(hp, nfdText);
   assert.ok(nfcHit, 'NFC input must match trailing HP');
   assert.deepEqual(nfdHit, nfcHit, 'NFD input must produce identical matchText result to NFC');
+});
+
+test('REG-GOAL-BOUNDARIES: preserve acronym, camel, digit and underscore splits', () => {
+  function check(raw, depth) {
+    const expected = raw.length < 2 ? raw : raw.replace(/_/g, ' ')
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+    assert.equal(normalizeIdentifierBoundaries(raw), expected, raw);
+    if (depth) for (const c of 'Aa9_-.') check(raw + c, depth - 1);
+  }
+  check('', 5);
+  assert.equal(normalizeIdentifierBoundaries('m_HP2ABCCount'), 'm HP2 ABC Count');
+  assert.equal(normalizeFieldName('m_HP2ABCCount'), 'hp 2 abc count');
+  assert.equal(normalizeIdentifierBoundaries('E\u0301tat_NuméroID'), 'État Numéro ID');
+  const goal = { strong:[/\bcount\b/i], weak:[], avoid:[/excluded_count/i] };
+  assert.equal(matchText(goal, 'excluded_count'), null);
+  assert.equal(matchText(goal, 'excluded_count_HTTPCount')?.score, 1);
 });

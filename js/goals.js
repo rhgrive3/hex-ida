@@ -339,9 +339,8 @@ function normalizeFieldNameUncached(name) {
       .replace(/[_\-.]+/g, ' ')
       .replace(/([\p{L}])([\p{N}])/gu, '$1 $2');
   } else {
-    s = s.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-      .replace(/[_\-.]+/g, ' ')
+    s = splitAsciiIdentifier(s)
+      .replace(/[\-.]+/g, ' ')
       .replace(/([A-Za-z])([0-9])/g, '$1 $2');
   }
   return s.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -1172,8 +1171,33 @@ function allMatches(re, s, hasAvoid) {
  */
 const IDENT_BOUNDARY_CHECK_RE = /[_]|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/;
 const IDENT_UNDERSCORE_RE = /_/g;
-const IDENT_CAMEL_RE = /([a-z0-9])([A-Z])/g;
-const IDENT_ACRONYM_RE = /([A-Z]+)([A-Z][a-z])/g;
+
+// REG-GOAL-BOUNDARIES (goals-hygiene-comprehensive.test.mjs): split
+// HP2ABCCount at 2|A and C|C in a single pass. Avoid backtracking over
+// long uppercase runs. The strings already reside in JS, and the non-ASCII
+// path needs ECMAScript Unicode normalization and character properties.
+function asciiBreakBeforeUpper(text, i) {
+  const prev = text.charCodeAt(i - 1);
+  if ((prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57)) return true;
+  const next = text.charCodeAt(i + 1);
+  return prev >= 65 && prev <= 90 && next >= 97 && next <= 122;
+}
+
+function splitAsciiIdentifier(text) {
+  if (!IDENT_BOUNDARY_CHECK_RE.test(text)) return text;
+  let from = 0, out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 95) {
+      out += text.slice(from, i) + ' ';
+      from = i + 1;
+    } else if (i && c >= 65 && c <= 90 && asciiBreakBeforeUpper(text, i)) {
+      out += text.slice(from, i) + ' ';
+      from = i;
+    }
+  }
+  return out + text.slice(from);
+}
 
 export function normalizeIdentifierBoundaries(text) {
   if (typeof text !== 'string' || text.length < 2) return text;
@@ -1183,11 +1207,7 @@ export function normalizeIdentifierBoundaries(text) {
       .replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, '$1 $2')
       .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, '$1 $2');
   }
-  if (!IDENT_BOUNDARY_CHECK_RE.test(text)) return text;
-  return text
-    .replace(IDENT_UNDERSCORE_RE, ' ')
-    .replace(IDENT_CAMEL_RE, '$1 $2')
-    .replace(IDENT_ACRONYM_RE, '$1 $2');
+  return splitAsciiIdentifier(text);
 }
 
 const UNICODE_MARK_OR_JAMO_RE = /[\p{M}\u1160-\u11FF\uD7B0-\uD7FF]/u;
@@ -1259,14 +1279,7 @@ function mapAvoidSpansToNormalized(s, rawSpans) {
   } else {
     for (let i = 0; i < base.length; i++) {
       const c = base.charCodeAt(i);
-      if (i > 0 && c >= 65 && c <= 90) {
-        const prev = base.charCodeAt(i - 1);
-        const next = i + 1 < base.length ? base.charCodeAt(i + 1) : 0;
-        const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
-        const prevUpper = prev >= 65 && prev <= 90;
-        const nextLower = next >= 97 && next <= 122;
-        if (prevLowerOrDigit || (prevUpper && nextLower)) outLen++;
-      }
+      if (i > 0 && c >= 65 && c <= 90 && asciiBreakBeforeUpper(base, i)) outLen++;
       posMap[i] = outLen;
       outLen++;
     }
@@ -1346,8 +1359,9 @@ function matchTextSingle(goal, s, extraBlocked = null, precomputedBlocked = null
   }
 
   if (hasExtra) {
+    const lower = s.toLowerCase();
     for (const term of goal.extraTerms) {
-      for (const i of findExtraTermMatches(s, term.word)) {
+      for (const i of findExtraTermMatches(s, lower, term.word)) {
         consider(0.85 * term.weight, term.word, i);
       }
     }
@@ -1571,9 +1585,8 @@ function isTokenBoundaryEnd(s, end) {
   if (isAsciiUpper(prev) && isAsciiUpper(next) && end + 1 < s.length && isAsciiLowerOrDigit(s[end + 1])) return true;
   return false;
 }
-function findExtraTermMatches(s, word) {
+function findExtraTermMatches(s, lower, word) {
   if (typeof word !== 'string' || !word.length) return [];
-  const lower = s.toLowerCase();
   const needle = word.toLowerCase();
   const asciiWord = /^[a-z0-9]+$/i.test(word);
   const requireEnd = asciiWord && word.length <= 4;

@@ -138,6 +138,11 @@ export async function buildRecognitionState({
   const total = sym.functionCount || 0;
   const count = Math.min(total, max);
   const functions = new Array(count);
+  // REG-RECOGNITION-SPARSE: ranking only reads the empty input lists.
+  // Reuse them until the fingerprint layer creates the public records.
+  const empty = Object.freeze([]);
+  const emptyMetadata = Object.freeze({});
+  const emptySemantic = Object.freeze({ writes:empty, thresholds:empty });
   for (let i = 0; i < count; i++) {
     if (!isCurrent()) return null;
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
@@ -146,9 +151,9 @@ export async function buildRecognitionState({
     const swiftName = name && /^(.*)::method_(\d+)$/.exec(name);
     functions[i] = {
       address, name, size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0,
-      objc: owner?.className ? { class: owner.className } : {},
-      swift: swiftName ? { typeDescriptor: swiftName[1] } : {},
-      strings: [], calls: [], imports: [], semantic: { writes: [], thresholds: [] }, fieldAccessShape: [],
+      objc: owner?.className ? { class: owner.className } : emptyMetadata,
+      swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
+      strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
     };
     if ((i & 8191) === 8191) await Promise.resolve();
   }
