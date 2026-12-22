@@ -5905,6 +5905,8 @@ export function pickLandingFunction(app, { sample = false } = {}) {
  * name opens that function, and 検索 reaches instruction / byte / number
  * search, which had no entry point once the old toolbar buttons were retired.
  */
+const menuIcon = (name) => uiIcon(name, { size: 18, cls: 'menu-icon' });
+
 function addressIsMapped(app, addr) {
   try {
     const target = BigInt(addr);
@@ -7733,21 +7735,21 @@ export function installProductUI(app, { beforeStart } = {}) {
     menu([
       ...(hasFile ? [
         { header: text('解析', 'Analysis'), section: true },
-        ...(hasVirtualTree ? [{ icon: 'tree', label: text('クラスツリー', 'Class tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
-        ...(app.v6 ? [{ icon: 'type', label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
-        { icon: 'patch', label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
+        ...(hasVirtualTree ? [{ icon: menuIcon('tree'), label: text('クラスツリー', 'Class tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
+        ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
+        { icon: menuIcon('patch'), label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
         { header: text('保存と共有', 'Save and share'), section: true },
-        { icon: 'export', label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
-        { icon: 'import', label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
-        { icon: 'report', label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
-        { icon: 'report', label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
-        ...(app.v6 ? [{ icon: 'exchange', label: text('他ツールとの連携 (Interop)', 'Other tools (Interop)'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
+        { icon: menuIcon('export'), label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
+        { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
+        { icon: menuIcon('report'), label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
+        { icon: menuIcon('report'), label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
+        ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('他ツールとの連携 (Interop)', 'Other tools (Interop)'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
         { header: text('アプリ', 'App'), section: true },
       ] : []),
-      { icon: 'settings', label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
-      { icon: 'learn', label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
-      { icon: 'help', label: text('ヘルプ', 'Help'), action: () => router.navigate('/help') },
-      { icon: 'advanced', label: text('高度な機能', 'Advanced / Lab'), action: () => router.navigate('/advanced') },
+      { icon: menuIcon('settings'), label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
+      { icon: menuIcon('learn'), label: text('学ぶ', 'Learn'), action: () => router.navigate('/learn') },
+      { icon: menuIcon('help'), label: text('ヘルプ', 'Help'), action: () => router.navigate('/help') },
+      { icon: menuIcon('advanced'), label: text('高度な機能', 'Advanced / Lab'), action: () => router.navigate('/advanced') },
     ], r.left + r.width / 2, r.bottom + 4);
   } });
   chrome.append(saveErrorBadge, more);

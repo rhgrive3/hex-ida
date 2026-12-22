@@ -6,7 +6,6 @@
 
 import { recordFallback } from './core/wasm-telemetry.js';
 import { t } from './i18n.js';
-import { icon as lineIcon } from './ui/icons.js';
 import { uiRoot } from './ui-root.js';
 
 const overlays = () => document.getElementById('overlays');
@@ -574,8 +573,10 @@ export function menu(items, x, y) {
       b.prepend(mark);
     } else {
       b.setAttribute('role', 'menuitem');
-      const glyph = it.icon ? lineIcon(it.icon, { size: 18, cls: 'menu-icon' }) : null;
-      if (glyph) b.prepend(glyph);
+      // REG-STARTUP-GRAPH: the caller draws the icon. Importing icons.js here
+      // put it into the startup graph (200 modules, the limit is under 200:
+      // tests/issue-2622-startup-module-graph.mjs).
+      if (it.icon) b.prepend(it.icon);
     }
     /* まだ押せないものは、消さずに「今は押せない」と見せる（項目が動くと迷うため）。 */
     if (it.disabled) { b.disabled = true; b.classList.add('is-disabled'); }

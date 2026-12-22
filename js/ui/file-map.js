@@ -134,7 +134,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
   }
 
   // Discovery reports many times a second; the band follows at its own pace.
-  const invalidate = () => { if (!timer && !destroyed && !root.hidden) timer = setTimeout(draw, REDRAW_DELAY); };
+  const invalidate = () => { if (!timer && !destroyed && !root.hidden) timer = setTimeout(draw, REDRAW_DELAY); }; // clock-ok: paces redraws of the band (UI only)
 
   root.addEventListener('pointermove', (event) => {
     const start = functionAtPointer(event);

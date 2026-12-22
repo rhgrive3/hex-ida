@@ -45,7 +45,6 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   let displayed = false;
   let stale = true;
   let timer = 0;
-  let lastCost = 0;
   let controller = null;
   let current = null;
   let destroyed = false;
@@ -109,7 +108,6 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     stale = false;
     controller?.abort('function-list-replaced');
     const own = controller = new AbortController();
-    const startedAt = performance.now();
     try {
       const found = await query(search.value.trim(), { signal: own.signal, limit: PAGE, showLibraries });
       if (own.signal.aborted || destroyed) return;
@@ -134,7 +132,6 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
         current = null;
         markCurrent({ reveal: !sameQuery || !previous });
       }
-      lastCost = performance.now() - startedAt;
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0));
     } catch (error) {
       if (own.signal.aborted || destroyed || error?.name === 'AbortError') return;
@@ -148,8 +145,10 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     stale = true;
     if (!displayed || collapsed || destroyed || timer) return;
     // Discovery reports new functions many times a second; a list of a hundred
-    // thousand must not spend that time rebuilding itself.
-    timer = setTimeout(() => void refresh(), Math.max(REFRESH_DELAY, lastCost * 4));
+    // thousand must not spend that time rebuilding itself. The pause follows
+    // the number of functions, not a measured time (G-CLOCK).
+    const pause = Math.max(REFRESH_DELAY, Math.ceil(Number(app.symbols?.funcs?.length || 0) / 100));
+    timer = setTimeout(() => void refresh(), pause); // clock-ok: paces redraws of the list (UI only)
   };
 
   function setCollapsed(next) {
