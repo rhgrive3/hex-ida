@@ -529,7 +529,15 @@ HexStatus hex_engine_decompile_riscv64(
   }
   tb.put_str(") {\n");
 
-  // Declare any non-parameter used registers (including ra if used by non-ret insns).
+  // Fail closed when any non-parameter register (e.g., ra/sp/gp/tp/s0-s11/t0-t6)
+  // is live-in rather than silently zero-initializing it to 0ULL.
+  constexpr uint32_t kParamRegMask = 0x0003fc00u;  // a0 (x10) .. a7 (x17)
+  if ((live_in_regs & ~kParamRegMask) != 0u) {
+    clear_rv64_output();
+    return HEX_ERR_UNSUPPORTED;
+  }
+
+  // Declare any non-parameter used registers (defined before any read).
   for (uint32_t r = 1u; r < 32u; ++r) {
     if (r >= 10u && r < 10u + max_arg) continue;
     if ((used_regs & (1u << r)) != 0u) {
