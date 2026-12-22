@@ -1240,17 +1240,23 @@ export class InvestigationService {
         onProgress:(value) => progress(options, { phase:'pinpoint', ...value }),
       };
       let candidate = null;
-      const attempt = async (fn) => {
+      // REG-INDIVIDUAL-SHARED-BUDGET (tests/phase7/issue-5284-pin-cache-request-identity.test.mjs):
+      // A dense field pass exhausted all 48 checks. With ranked functions,
+      // save up to one four-candidate round for each remaining phase.
+      const share = Math.min(4, semanticCandidates.length, Math.floor(common.budget.left / 3));
+      const attempt = async (fn, reserve = 0) => {
         abortIfNeeded(options.signal);
+        common.budget.left -= reserve;
         try { return await fn(); }
         catch (error) { if (options.signal?.aborted) throw error; return null; }
+        finally { common.budget.left += reserve; }
       };
       try {
-        if (context.fields?.classCount || context.cxxFields?.fieldCount) candidate = await attempt(() => pinpointField(common));
+        if (context.fields?.classCount || context.cxxFields?.fieldCount) candidate = await attempt(() => pinpointField(common), 2 * share);
         abortIfNeeded(options.signal);
         const undecided = (value) => !value?.top || verdictRank(value.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
         if (undecided(candidate) && (semanticCandidates.length || context.shapes?.size)) {
-          const location = await attempt(() => pinpointLocation({ ...common, ranked:semanticCandidates }));
+          const location = await attempt(() => pinpointLocation({ ...common, ranked:semanticCandidates }), share);
           if (beats(location, candidate)) candidate = location;
         }
         abortIfNeeded(options.signal);
