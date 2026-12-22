@@ -22,6 +22,7 @@
  */
 
 import { countCodeBraces, countIdent, isIdentCharCode, matchParen, splitTop } from './ida-style-lex.js';
+import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
 import { cleanupReexecutableLines } from './ida-reexecutable.js';
 import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
@@ -176,10 +177,6 @@ const CALLEE_SAVED_RE = /^(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5]))$/;
 const NEON_OPS = new Map([['+', 'vadd'], ['-', 'vsub'], ['*', 'vmul'], ['&', 'vand'], ['|', 'vorr'], ['^', 'veor']]);
 
 /* ── small text helpers ─────────────────────────────────────────────── */
-
-function lineText(item) {
-  return typeof item === 'string' ? item : String(item?.text ?? '');
-}
 
 /** Masks string/char literals and comments so rewrites never touch them. */
 function mask(text) {
@@ -691,27 +688,9 @@ function makeRec(src, indent, code, lits, cmt, extra = {}) {
   return { src, indent, code, lits, cmt, kind: extra.kind ?? src?.kind ?? 'stmt', blank: false, ...extra };
 }
 
-function detectIndentUnit(lines) {
-  if (!Array.isArray(lines)) return 4;
-  let minPos = Infinity;
-  for (let i = 0; i < lines.length; i++) {
-    const item = lines[i];
-    if (typeof item === 'object' && item && Number.isInteger(item.indent)) return 4;
-    const text = lineText(item);
-    if (!text || text.trim() === '') continue;
-    const ws = /^\s*/.exec(text)[0];
-    if (!ws || ws.includes('\t')) continue;
-    if (ws.length > 0 && ws.length < minPos) minPos = ws.length;
-  }
-  return minPos === 2 ? 2 : 4;
-}
-
 function recFromLine(item, indentUnit = 4) {
   const text = lineText(item);
-  const unit = indentUnit === 2 ? 2 : 4;
-  const indent = typeof item === 'object' && item && Number.isInteger(item.indent)
-    ? item.indent
-    : Math.floor((/^\s*/.exec(text)[0].replace(/\t/g, '    ').length) / unit);
+  const indent = lineIndent(item, text, indentUnit);
   const blank = (typeof item === 'object' && item?.kind === 'blank') || text.trim() === '';
   const { code, lits, cmt } = mask(text.trim());
   return { src: item, indent, code, lits, cmt, kind: typeof item === 'object' ? item?.kind ?? null : null, blank };
@@ -726,43 +705,9 @@ function absorbRecSource(target, srcRec) {
   }
 }
 
-function mergeSourceObjects(base, extraSrcs) {
-  if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
-  const addrList = [];
-  const addrSeen = new Set();
-  const rowList = [];
-  const rowSeen = new Set();
-  const addAddr = (a) => {
-    if (a === null || a === undefined || a === '') return;
-    const k = String(a);
-    if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
-  };
-  const addRow = (r) => {
-    if (r === null || r === undefined) return;
-    const k = String(r);
-    if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
-  };
-  const collect = (it) => {
-    if (!it || typeof it !== 'object') return;
-    if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
-    addAddr(it.addr);
-    if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
-    addRow(it.row);
-  };
-  collect(base);
-  for (const s of extraSrcs) collect(s);
-  if (addrList.length === 0 && rowList.length === 0) return base;
-  const prevSrc = (base.source && typeof base.source === 'object') ? base.source : {};
-  return { ...base, source: { ...prevSrc, addresses: addrList, rows: rowList } };
-}
-
 function recToLine(rec, usesObjects) {
-  const text = rec.blank ? '' : unmask(rec.code, rec.lits) + (rec.cmt ? (rec.code ? ' ' : '') + rec.cmt : '');
-  if (!usesObjects) return rec.blank ? '' : '    '.repeat(Math.max(0, rec.indent)) + text;
-  const rawBase = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null, _origIdx: -1 };
-  const base = rec.mergedSrcs ? mergeSourceObjects(rawBase, rec.mergedSrcs) : rawBase;
-  // Keep the decompiler's own line kind: provenance keys (`L<n>:<kind>`) depend on it.
-  return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
+  const code = rec.blank ? '' : unmask(rec.code, rec.lits);
+  return formatFinalLine(rec.src, rec.indent, code, rec.cmt, rec.kind, rec.blank, usesObjects, rec.mergedSrcs);
 }
 
 const GLOBAL_WINDOW_ALIAS_COMPILE_TYPEDEF_RE = /^typedef\b.*\b__hex_alias_u\d+\s*;/;

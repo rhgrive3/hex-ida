@@ -19245,12 +19245,7 @@
     {
       "path": "tests/wasm-phase11-ida-webs-full-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase12-ida-frame-full-parity.test.mjs",
@@ -19275,12 +19270,7 @@
     {
       "path": "tests/wasm-phase3-ida-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase6-ida-structure-parity.test.mjs",
