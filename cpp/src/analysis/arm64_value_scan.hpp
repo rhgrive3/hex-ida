@@ -86,6 +86,9 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
       }
       return mem.rmw != 0;
     }
+    // REG-SHAPE-STORE (scan-parallel-equivalence): PRFM's prfop and a
+    // SIMD store's source number must never stand for a tracked GPR.
+    if (!mem.store || mem.vector) return false;
     const auto& src = s.reg[mem.reg];
     if (mem.reg == 31 || !src.direction || src.base != base + 1 || src.disp != disp) return false;
     uint32_t flags = src.direction;

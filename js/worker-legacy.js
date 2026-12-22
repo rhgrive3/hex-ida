@@ -2420,7 +2420,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         if (kind === Words.KIND.LITERAL) {
           const t = Words.literalTarget(w, pc);
           if (t != null) addRef(pc, t, 1);
-          if (!Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
+          if (!Words.writesFpDestination(w, kind) && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
           continue;
         }
 
@@ -2443,8 +2443,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
           if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
           continue;
         }
-        if (kind === Words.KIND.FARITH || kind === Words.KIND.FMUL || kind === Words.KIND.SIMD ||
-            (kind === Words.KIND.CSEL && Words.isFpCondSelect?.(w))) continue;
+        if (Words.writesFpDestination(w, kind)) continue;
         if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
       }
 
@@ -2753,6 +2752,7 @@ if (mem.load && !mem.vector && !mem.prefetch) {
 continue;
         }
         // Store-back: if the value returns to the same location, record the mutation.
+        if (!mem.store || mem.vector) continue;
         const src = mem.reg;
         if (src < 31 && pBase[src] >= 0 && pDir[src] !== 0 &&
   pBase[src] === mem.base && pDisp[src] === d) {
@@ -3365,8 +3365,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
         if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
         continue;
       }
-      if (kind === Words.KIND.FARITH || kind === Words.KIND.FMUL || kind === Words.KIND.SIMD ||
-          (kind === Words.KIND.CSEL && Words.isFpCondSelect?.(w))) continue;
+      if (Words.writesFpDestination(w, kind)) continue;
       if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
     }
     pos += words * 4;

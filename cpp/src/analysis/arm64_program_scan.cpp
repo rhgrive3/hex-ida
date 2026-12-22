@@ -674,7 +674,8 @@ void scan_chunk_impl(
             static_cast<int64_t>(static_cast<int32_t>(((w >> 5) & 0x7ffffu) << 13) >> 13) * 4LL;
         emit_ref(pc, pc + static_cast<uint64_t>(delta), 1u);
       }
-      if (!is_prefetch_literal(w) && (parallel || ((w >> 26) & 1u) == 0u)) {
+      // REG-FP-GP (scan-parallel-equivalence): LDR D0,literal leaves X0 intact.
+      if (!is_prefetch_literal(w) && ((w >> 26) & 1u) == 0u) {
         const uint32_t rb = 1u << (w & 0x1fu);
         active_page_mask &= ~rb;
         active_fallback_mask &= ~rb;
@@ -736,9 +737,7 @@ void scan_chunk_impl(
     }
 
     if (((kKillLowRegKinds >> kind) & 1u) != 0u) {
-      const bool preserve = parallel ? (kind == HEX_ARM64_KIND_CSEL && is_fp_cond_select(w))
-                                     : writes_fp_dest_reg(w, kind);
-      if (!preserve && !is_prefetch_literal(w)) {
+      if (!writes_fp_dest_reg(w, kind) && !is_prefetch_literal(w)) {
         const uint32_t rb = 1u << (w & 0x1fu);
         active_page_mask &= ~rb;
         active_fallback_mask &= ~rb;

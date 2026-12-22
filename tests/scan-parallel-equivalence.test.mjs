@@ -2021,3 +2021,63 @@ test('REG-PRFM-PRFOP: prefetch emits an address reference without writing the ma
     assert.deepEqual(Array.from(hits.results, hit => hit.addr), [base + 12n], standalone ? 'legacy' : 'classic');
   }
 });
+
+test('REG-SHAPE-STORE: PRFM and SIMD stores cannot write back an incremented GPR', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x4000n;
+  const words = [
+    encLdrUoff64(0, 1, 0), encAddImm64(0, 0, 1),
+    0xf9800020, // prfm pldl1keep, [x1]
+    0xf8800020, // prfum pldl1keep, [x1]
+    0xfd000020, // str d0, [x1]
+    0xf9000020, // str x0, [x1]
+    RET,
+  ];
+  const file = makeFileFromBytes('writes.bin', wordsToBytes(words));
+  const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+  const check = result => {
+    assert.equal(result.count, 1);
+    assert.deepEqual(Array.from(result.addr), [base + 20n]);
+    assert.deepEqual(Array.from(result.flags), [2]);
+  };
+  for (const engine of [undefined, bridge]) {
+    check(await core.scanValueShapesChunk({ file, region, chunkStart:0, chunkEnd:file.size, bridge:engine }));
+  }
+  const worker = createClassicLegacyWorker();
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  check(await worker.call('valueShapes', { regionId:region.id }));
+});
+
+test('REG-FP-GP: only a GPR destination kills a tracked GPR with the same register number', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x3000n, target = 0x8008n;
+  for (const [label, word, keepsBase] of [
+    ['fmov d0, #1.0', 0x1e6e1000, true], ['scvtf d0, x2', 0x9e620040, true],
+    ['fmov d0, x2', 0x9e670040, true], ['ldr d0, literal', 0x5c000080, true],
+    ['fcvtzs x0, d2', 0x9e780040, false], ['fmov x0, d2', 0x9e660040, false],
+    ['ldr x0, literal', 0x58000080, false],
+  ]) {
+    const words = [encAdrp(0, base, target), word, encLdrUoff64(1, 0, 8),
+      encBcond(base + 12n, base + 4n), RET];
+    const file = makeFileFromBytes('registers.bin', wordsToBytes(words));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    const opts = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base] };
+    const check = result => assert.equal(Array.from(result.refTo).includes(target), keepsBase, label);
+    for (const engine of [undefined, bridge]) {
+      const ctx = { ...opts, bridge:engine };
+      check(await core.scanProgramChunk(ctx));
+      const pass = await core.scanStage1Chunk(ctx);
+      assert.equal(Array.from(pass.loopKillMasks).some(mask => mask & 1), !keepsBase, label);
+      assert.ok(Array.from(pass.loopKillMasks).some(mask => mask & 2), label);
+    }
+    for (const standalone of [true, false]) {
+      const worker = createClassicLegacyWorker({ standalone });
+      await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
+      check(await worker.call('scanProgram', { regionId:region.id }));
+      const hits = await worker.call('xrefs', { regionId:region.id, target });
+      assert.deepEqual(Array.from(hits.results, hit => hit.addr), keepsBase ? [base + 8n] : [], label);
+    }
+  }
+});

@@ -112,6 +112,7 @@ function __controlBoundary(w) {
 function __writesLowReg(w) {
   const K = Words.KIND;
   const kind = Words.classifyWord(w);
+  if (Words.writesFpDestination(w, kind)) return false;
   // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PLDL1KEEP must preserve x0.
   if (kind === K.OTHER && (Words.isPrefetchImmediate(w) || Words.isPrefetchLiteral(w) ||
       Words.isPrefetchUnscaled(w) || Words.isPrefetchRegister(w))) return false;
@@ -247,7 +248,7 @@ async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, 
         }
       }
 
-      if (__writesLowReg(w)) {
+      if (!mem?.vector && __writesLowReg(w)) {
         const d = w & 31;
         if (d < 31 && d !== propagated) {
           pageOf[d] = null;

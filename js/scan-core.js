@@ -195,7 +195,7 @@
       return;
     }
 
-    if (kind === K.LITERAL) { unknown(word & 0x1f); return; }
+    if (kind === K.LITERAL) { if (!Words.writesFpDestination(word, kind)) unknown(word & 0x1f); return; }
 
     const mem = Words.memoryAccess(word);
     if (mem) {
@@ -208,8 +208,7 @@
       return;
     }
 
-    if (kind === K.FARITH || kind === K.FMUL || kind === K.SIMD ||
-        (kind === K.CSEL && Words.isFpCondSelect && Words.isFpCondSelect(word))) return;
+    if (Words.writesFpDestination(word, kind)) return;
     if (writesLowReg[kind]) unknown(word & 0x1f);
   }
 
@@ -413,9 +412,11 @@
                   if (r >= 0 && r < 32) { values[r] = null; lastWrite[r] = byteOff; }
                 }
               } else if (kind === K.LITERAL) {
-                const r = word & 0x1f;
-                values[r] = null;
-                lastWrite[r] = byteOff;
+                if (!Words.writesFpDestination(word, kind)) {
+                  const r = word & 0x1f;
+                  values[r] = null;
+                  lastWrite[r] = byteOff;
+                }
               } else {
                 const mem = Words.memoryAccess(word);
                 if (mem) {
@@ -436,8 +437,7 @@
                     if (b >= 0 && b < 32) { values[b] = null; lastWrite[b] = byteOff; }
                   }
                 } else if (
-                  kind !== K.FARITH && kind !== K.FMUL && kind !== K.SIMD &&
-                  !(kind === K.CSEL && Words.isFpCondSelect && Words.isFpCondSelect(word)) &&
+                  !Words.writesFpDestination(word, kind) &&
                   writesLowReg[kind]
                 ) {
                   const r = word & 0x1f;
@@ -812,7 +812,7 @@
           if (kind === K.LITERAL) {
             const t = Words.literalTarget(w, pc);
             if (t != null) addRef(pc, t, 1);
-            if (!Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
+            if (!Words.writesFpDestination(w, kind) && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
             if (budgetCapped) break;
             continue;
           }
@@ -838,8 +838,7 @@
             continue;
           }
 
-          if (kind === K.FARITH || kind === K.FMUL || kind === K.SIMD ||
-              (kind === K.CSEL && Words.isFpCondSelect && Words.isFpCondSelect(w))) continue;
+          if (Words.writesFpDestination(w, kind)) continue;
           if (writesLowReg[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
         }
 
@@ -1146,6 +1145,7 @@
             continue;
           }
 
+          if (!mem.store || mem.vector) continue;
           const src = mem.reg;
           if (src < 31 && pBase[src] >= 0 && pDir[src] !== 0 &&
               pBase[src] === mem.base && pDisp[src] === d) {

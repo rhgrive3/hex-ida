@@ -156,9 +156,11 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
               if (r >= 0 && r < 32) { values[r] = null; lastWrite[r] = byteOff; }
             }
           } else if (kind === K.LITERAL) {
-            const r = word & 0x1f;
-            values[r] = null;
-            lastWrite[r] = byteOff;
+            if (!Words.writesFpDestination(word, kind)) {
+              const r = word & 0x1f;
+              values[r] = null;
+              lastWrite[r] = byteOff;
+            }
           } else {
             const mem = Words.memoryAccess(word);
             if (mem) {
@@ -179,8 +181,7 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
                 if (b >= 0 && b < 32) { values[b] = null; lastWrite[b] = byteOff; }
               }
             } else if (
-              kind !== K.FARITH && kind !== K.FMUL && kind !== K.SIMD &&
-              !(kind === K.CSEL && Words.isFpCondSelect?.(word)) &&
+              !Words.writesFpDestination(word, kind) &&
               writesLow && writesLow[kind]
             ) {
               const r = word & 0x1f;
