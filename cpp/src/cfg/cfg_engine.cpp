@@ -605,8 +605,8 @@ int32_t idom_intersect(
   if (rank[a] < 0 || rank[b] < 0) return -1;
 
   // Bounded step budget across outer and both inner loops.
-  // Since valid CFG sizes are capped at INT32_MAX/4, n*2u+4u cannot overflow uint32_t.
-  uint32_t steps_left = n * 2u + 4u;
+  // Use uint64_t so direct callers passing large n cannot wrap the step budget.
+  uint64_t steps_left = static_cast<uint64_t>(n) * 2ull + 4ull;
   while (a != b) {
     if (steps_left == 0u) return -1;
     const int32_t start_a = a;

@@ -61,6 +61,14 @@ static void test_cfg_idom_intersect_guards() {
     assert(hex::cfg::idom_intersect(4u, idom, rank, 2, 0) == 0);
     assert(hex::cfg::idom_intersect(4u, idom, rank, 3, 3) == 3);
   }
+
+  // 6. Large n where (n * 2u + 4u) would wrap in uint32_t: must still traverse
+  //    a valid chain of length > 4 without hitting wrapped step budget.
+  {
+    const int32_t idom[] = {0, 0, 1, 2, 3, 4, 5, 6};
+    const int32_t rank[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    assert(hex::cfg::idom_intersect(0x80000000u, idom, rank, 7, 0) == 0);
+  }
 }
 
 static void test_cfg_valid_diamond_and_loop_regression() {
@@ -174,10 +182,39 @@ static void test_shadow_capacity_release_and_zero_value_states() {
   }
 }
 
+static void test_deobf_eval_propagates_resource_limit() {
+  const uint32_t prog[] = {
+      0x54000040u,  // b.eq +8
+      0xD65F03C0u,  // ret
+  };
+  uint8_t code[sizeof(prog)];
+  encode_le32(code + 0, prog[0]);
+  encode_le32(code + 4, prog[1]);
+
+  constexpr uint32_t kCap = 16u;
+  HexArm64EmuState states[kCap]{};
+  for (uint32_t i = 0u; i < kCap; ++i) {
+    assert(hex_arm64_emu_init(&states[i], 0x1000u, 0x1000u, sizeof(code), 16u) == HEX_OK);
+  }
+
+  HexOpaqueBranchResult opaque_out{};
+  assert(hex_deobf_eval_opaque_branch(code, sizeof(code), 0x1000u, 0x1000u, 0x1000u, 16u, &opaque_out)
+         == HEX_ERR_RESOURCE_LIMIT);
+
+  HexIndirectTargetResult indirect_out{};
+  assert(hex_deobf_resolve_indirect_target(code, sizeof(code), 0x1000u, 0x1000u, 0x2000u, 16u, &indirect_out)
+         == HEX_ERR_RESOURCE_LIMIT);
+
+  for (uint32_t i = 0u; i < kCap; ++i) {
+    assert(hex_arm64_emu_release(&states[i]) == HEX_OK);
+  }
+}
+
 int main() {
   test_cfg_idom_intersect_guards();
   test_cfg_valid_diamond_and_loop_regression();
   test_shadow_capacity_release_and_zero_value_states();
+  test_deobf_eval_propagates_resource_limit();
   std::puts("PASS: test_t06_cpp_stability_native");
   return 0;
 }

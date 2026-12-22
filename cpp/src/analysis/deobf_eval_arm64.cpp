@@ -844,8 +844,9 @@ HexStatus hex_deobf_eval_opaque_branch(
     ~EmuReleaseGuard() { (void)hex_arm64_emu_release(s); }
   } emu_guard{&emu};
   for (uint32_t s = 0u; s < total_samples; ++s) {
-    if (hex_arm64_emu_init(&emu, entry_va, code_va, code_len, step_limit) != HEX_OK) {
-      return HEX_ERR_INVALID_ARG;
+    const HexStatus init_st = hex_arm64_emu_init(&emu, entry_va, code_va, code_len, step_limit);
+    if (init_st != HEX_OK) {
+      return init_st;
     }
     if (s < 8u) {
       for (uint32_t r = 0u; r < 8u; ++r) {
@@ -942,8 +943,9 @@ HexStatus hex_deobf_resolve_indirect_target(
     const HexArm64EmuState* s;
     ~EmuReleaseGuard() { (void)hex_arm64_emu_release(s); }
   } emu_guard{&emu};
-  if (hex_arm64_emu_init(&emu, entry_va, code_va, code_len, step_limit) != HEX_OK) {
-    return HEX_ERR_INVALID_ARG;
+  const HexStatus init_st = hex_arm64_emu_init(&emu, entry_va, code_va, code_len, step_limit);
+  if (init_st != HEX_OK) {
+    return init_st;
   }
   emu.x[0] = init_x0;
   hex_arm64_emu_mark_gpr_init(&emu, 1u << 0);
