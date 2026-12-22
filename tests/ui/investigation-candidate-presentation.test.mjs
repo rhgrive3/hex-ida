@@ -165,6 +165,32 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByRole('button', { name: 'Pseudo-C' }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
 
+  // REG-GOAL-LEAD-NOISE: a whole class can fill the list. Keep indirect
+  // leads clickable without presenting them as function-level answers.
+  const owner = { code:'class-owner', detail:{ name:'Display' } };
+  const name = { code:'name-match', detail:{ name:'render' } };
+  const ref = { code:'string-ref', detail:{ text:'brightness' } };
+  sheet = await show({ kind:'function', verdict:'ambiguous', top:{ addr:0x80n } }, [
+    { addr:0x10n, reasons:[owner, { code:'popular' }] },
+    { addr:0x20n, reasons:[name] },
+    { addr:0x30n, structuralOnly:true },
+    { addr:0x40n, reasons:[owner, ref] },
+    { addr:0x50n, reasons:[name], verdict:'confirmed' },
+    { addr:0x60n, reasons:[owner], contradictions:['different receiver'] },
+    { addr:0x70n, reasons:[{ code:'unknown-evidence' }] },
+  ]);
+  await sheet.getByText('Ranked function candidates', { exact:true }).waitFor();
+  assert.equal(await sheet.locator('.tappable').filter({ hasText: '0x000' }).visible().count(), 4);
+  assert.equal(await sheet.locator('details.auto-secondary .tappable').count(), 3);
+  assert.match(await sheet.innerText(), /Function candidate/);
+  assert.doesNotMatch(await sheet.innerText(), /Strongest answer|Display::render/);
+  await sheet.getByText('Name matches (2)', { exact:true }).click();
+  assert.match(await sheet.innerText(), /Class name matches.*Display/);
+  assert.doesNotMatch(await sheet.innerText(), /class-owner/);
+  await sheet.getByRole('button', { name:/Display::render/ }).click();
+  assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
+  assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext.pinpoint), null);
+
   const historyFixedOps = await page.evaluate(async () => {
     const { closeAllSheets } = await import('/js/ui.js');
     const { setLang } = await import('/js/i18n.js');
@@ -174,6 +200,15 @@ test('candidate sheet separates field evidence from navigable function candidate
     setLang('en');
     sessionStorage.clear();
     const seen = [];
+    // REG-GOAL-LEAD-NOISE: a cold panel import left 0/6 calls after six
+    // 20 ms sleeps. Observe each real dispatch before remounting the view.
+    const waitForCall = async count => {
+      const deadline = performance.now() + 5000;
+      while (seen.length < count && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      if (seen.length !== count) throw new Error(`Expected ${count} investigations, got ${seen.length}`);
+    };
     const app = {
       backend: { gen: 1 },
       store: { get: (k) => k === 'fileInfo' ? { name: 'sample.bin' } : null },
@@ -192,16 +227,16 @@ test('candidate sheet separates field evidence from navigable function candidate
     };
     let view = mount();
     host.querySelector('[data-goal-preset="hp"]').click();
-    await new Promise(r => setTimeout(r, 20));
+    await waitForCall(1);
     host.querySelector('form.ui-goal-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise(r => setTimeout(r, 20));
+    await waitForCall(2);
     view.dispose();
     view = mount();
     const presetRow = [...host.querySelectorAll('.ui-list .ui-list-row')].find(r => r.textContent.includes('where HP is written'));
     presetRow.click();
-    await new Promise(r => setTimeout(r, 20));
+    await waitForCall(3);
     host.querySelector('form.ui-goal-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise(r => setTimeout(r, 20));
+    await waitForCall(4);
     sessionStorage.setItem('hex.ui.recentQueries:sample.bin', JSON.stringify([
       { query: 'where HP is written', id: 'hp' },
       { query: 'where HP is written' },
@@ -212,9 +247,9 @@ test('candidate sheet separates field evidence from navigable function candidate
     const labels = rows.map(r => r.getAttribute('aria-label'));
     const freeRow = rows.find(r => r.getAttribute('aria-label')?.includes('Free text'));
     freeRow.click();
-    await new Promise(r => setTimeout(r, 20));
+    await waitForCall(5);
     host.querySelector('form.ui-goal-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise(r => setTimeout(r, 20));
+    await waitForCall(6);
     view.dispose();
     host.remove();
     closeAllSheets();
