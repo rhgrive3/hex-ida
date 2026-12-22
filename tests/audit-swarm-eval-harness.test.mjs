@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -385,6 +386,7 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
   try {
     const corpusPath = path.join(tmp, 'corpus.json');
     fs.writeFileSync(corpusPath, JSON.stringify({ suite: 'test-suite', tasks: [{ id: 'task0' }] }), 'utf8');
+    const corpusSha256 = createHash('sha256').update(fs.readFileSync(corpusPath)).digest('hex');
     const outDir = path.join(tmp, 'out');
     const casesDir = path.join(outDir, 'cases');
     fs.mkdirSync(casesDir, { recursive: true });
@@ -395,7 +397,7 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
       JSON.stringify({
         id: 'task0-O2',
         opt: 'O2',
-        provenance: { git: { sha: '0'.repeat(40), headSha: '0'.repeat(40), dirty: false, dirtyEntries: [] } },
+        provenance: { git: { sha: '0'.repeat(40), headSha: '0'.repeat(40), dirty: false, dirtyEntries: [] }, corpusSha256 },
         original: 'PASS',
         engine: 'wasm',
         raw: 'PASS',
@@ -418,7 +420,7 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
       JSON.stringify({
         id: 'task0-O2',
         opt: 'O2',
-        provenance: { git: currentGit },
+        provenance: { git: currentGit, corpusSha256 },
         original: 'PASS',
         engine: 'wasm',
         raw: 'PASS',
@@ -435,6 +437,17 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
     const summary = JSON.parse(fs.readFileSync(path.join(outDir, 'summary.json'), 'utf8'));
     assert.equal(summary.cleanWasmPass, 1);
     assert.equal(summary.provenance.git.headSha, currentGit.headSha);
+    assert.equal(summary.provenance.corpusSha256, corpusSha256);
+
+    // Same task IDs and revision, different corpus bytes: the old receipt is stale.
+    fs.appendFileSync(corpusPath, '\n');
+    const changed = spawnSync(
+      process.execPath,
+      [RUN_EXEBENCH_MJS, '--out', outDir, '--corpus', corpusPath, '--opt', 'O2', '--merge'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(changed.status, 0);
+    assert.match(changed.stderr, /corpusSha256 mismatch/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

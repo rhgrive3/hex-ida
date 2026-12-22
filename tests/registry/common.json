@@ -401,12 +401,7 @@
     {
       "path": "tests/audit-swarm-eval-harness.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - run-exebench --merge validates receipt id, opt, and provenance.git SHA consistency",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-swarm-js-boundary.test.mjs",
@@ -1623,12 +1618,7 @@
     {
       "path": "tests/ida-supremacy-dwarf-structs.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-expr-names.test.mjs",
@@ -19245,12 +19235,7 @@
     {
       "path": "tests/wasm-phase12-ida-frame-full-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-phase13-ida-pointers-full-parity.test.mjs",

@@ -1606,6 +1606,9 @@ it('REG-MCP-ELF-READONLY-COPY-DISPLAY narrows a named read-only byte copy, witho
   const result = run();
   assert.ok(result.includes(expected));
   assert.ok(result.includes('    memcpy(a1, initial, 12);'));
+  const typed = before.replace('extern uint64_t memcpy();', 'extern void* memcpy(void*, const void*, __SIZE_TYPE__);');
+  assert.ok(run(typed).includes(expected));
+  assert.ok(!run(typed.replace('const void*', 'float*')).includes(expected));
   assert.ok(!result.includes('0xee'));
   assert.equal(run(rawFor({ extra:'    /* memcpy(initial, unknown, n); */' })).includes(expected), true);
   const staticCopy = rawFor({ name:'unk_100', prefix:Array(16).fill(0) })
