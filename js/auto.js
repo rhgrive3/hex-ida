@@ -10,7 +10,7 @@ import { vendorsOf } from './vendors.js';
 import { groupByFeature, detectEngine } from './features.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from './dataflow.js';
 import { buildAppMap, buildStringMap } from './appmap.js';
-import { pinpointField, pinpointFunction, pinpointLocation } from './pinpoint.js';
+import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT, verdictRank } from './evidence.js';
 import { inferRole } from './role.js';
 import { runWasmStructuralAnalysis } from './analysis/wasm-suite.js';
@@ -675,6 +675,13 @@ export async function autoAnalyze(opts) {
     }
     return baseMemo(addr, end, options);
   } : null;
+  const startup = pinpointWorkerStartup.get(o.analyze);
+  if (memo && startup) {
+    pinpointWorkerStartup.set(memo, (addr, end, options) => {
+      if (budgetExceeded.has(`${typeof addr}:${String(addr)}`)) return;
+      return startup(addr, end, options);
+    });
+  }
   const hasClasses = !!(fields?.classCount || o.cxxFields?.fieldCount);
 
   const pinProbability = (p) => p?.top?.fusion ? p.top.fusion.probability : 0;
@@ -895,6 +902,7 @@ export async function autoAnalyze(opts) {
       const range = program ? program.functionRange(t.addr) : null;
       let model = null;
       try {
+        if (startup) await pinpointWorkerStartup.get(memo)(t.addr, range?.end ?? null);
         model = await (memo || o.analyze)(t.addr, range ? range.end : null);
       } catch (error) {
         diagnose('deep-analyze', error, { address: t.addr.toString() });

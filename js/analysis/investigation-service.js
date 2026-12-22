@@ -4,7 +4,7 @@ import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../progra
 import { prepareBoundedIndexedBodyWindows, rankCandidates } from '../rank.js';
 import { findConditionedStateChecks } from './conditioned-state-check.js';
 import { vendorsOf } from '../vendors.js';
-import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
+import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointWorkerStartup, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
 import { VERDICT, verdictRank } from '../evidence.js';
 import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
@@ -1010,6 +1010,10 @@ export class InvestigationService {
       if (end != null && te !== 'bigint' && te !== 'number' && te !== 'string') return null;
       return `${regionId}:${ta}:${String(address)}:${end == null ? 'null' : `${te}:${String(end)}`}`;
     };
+    const analyzerFor = (region) => {
+      if (!cache.has(region.id)) cache.set(region.id, makePinpointAnalyzer(this.app, region, signal));
+      return cache.get(region.id);
+    };
     const fn = async (address, end, options = {}) => {
       abortIfNeeded(signal);
       abortIfNeeded(options?.signal);
@@ -1024,8 +1028,7 @@ export class InvestigationService {
         sharedModelCache.set(key, hit);
         return hit;
       }
-      let analyzer = cache.get(region.id);
-      if (!analyzer) { analyzer = makePinpointAnalyzer(this.app, region, signal); cache.set(region.id, analyzer); }
+      const analyzer = analyzerFor(region);
       const model = analyzer ? await analyzer(address, end, options) : null;
       if (key != null && model != null) {
         if (sharedModelCache.size >= LRU_LIMIT) {
@@ -1036,6 +1039,17 @@ export class InvestigationService {
       }
       return model;
     };
+    // #10138: use the requested address's region. A cached model, including
+    // one from a previous goal, needs neither a worker nor a startup wait.
+    pinpointWorkerStartup.set(fn, (address, end, options) => {
+      abortIfNeeded(signal);
+      const region = regionForAddress(this.app, address) || this.app.codeRegion?.();
+      if (!region) return;
+      const key = sharedModelCache && isCacheableOptions(options)
+        ? modelCacheKey(region.id, address, end) : null;
+      if (key != null && sharedModelCache.has(key)) return;
+      return analyzerFor(region)?.prepareWorker?.(address, end, options);
+    });
     fn.dispose = () => {
       for (const analyzer of cache.values()) {
         try { analyzer?.dispose?.(); } catch { recordFallback('investigation-service:catch_L752'); /* best-effort cleanup */ }

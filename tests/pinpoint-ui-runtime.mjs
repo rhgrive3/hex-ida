@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
+import { mock } from 'node:test';
+import { __guardedAnalyzeForTests, pinpointWorkerStartup } from '../js/pinpoint.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,7 +126,7 @@ const app = {
 
 // REG-PINPOINT-COLD-START (#10138): the first method must not time out
 // before the worker has even loaded. Exercise the production overview adapter.
-assert.match(panels, /await analyze\?\.prepareWorker\?\.\(\);[\s\S]{0,100}report = await autoAnalyze\(/);
+assert.match(panels, /pinpointWorkerStartup\.set\(analyze, analyze\.prepareWorker\)/);
 {
   const workers = [];
   class ColdWorker {
@@ -140,12 +143,14 @@ assert.match(panels, /await analyze\?\.prepareWorker\?\.\(\);[\s\S]{0,100}report
     { WorkerCtor:ColdWorker, idleTimeoutMs:0 });
   const adapter = make(null);
   let ready = false;
-  const pending = adapter.prepareWorker().then(() => { ready = true; });
+  const startupSignal = new AbortController().signal;
+  const pending = adapter.prepareWorker(0x1000n, 0x1100n, { signal:startupSignal }).then(() => { ready = true; });
   await Promise.resolve();
   assert.equal(ready, false);
   assert.equal(workers.length, 1);
   workers[0].ready();
   await pending;
+  assert.equal(getEventListeners(startupSignal, 'abort').length, 0, 'remove the startup abort handler on ready');
   assert.equal(workers[0].sent.length, 0);
   assert.equal((await adapter(0x1000n, 0x1100n, { rows:[] })).ok, true);
   assert.equal(workers[0].sent.length, 1);
@@ -174,6 +179,33 @@ assert.match(panels, /await analyze\?\.prepareWorker\?\.\(\);[\s\S]{0,100}report
   await other.prepareWorker?.();
   assert.equal(workers.length, 3);
   other.dispose();
+
+  const lazy = make(null);
+  pinpointWorkerStartup.set(lazy, lazy.prepareWorker);
+  const guarded = __guardedAnalyzeForTests(lazy, { perFunctionBudgetMs:1500 });
+  assert.equal(workers.length, 3, 'no worker until an analysis is requested');
+  mock.timers.enable({ apis:['setTimeout'] });
+  try {
+    const first = guarded(0x1000n, 0x1100n, { rows:[] });
+    mock.timers.tick(1600);
+    assert.equal(workers[3].sent.length, 0);
+    workers[3].ready();
+    assert.equal((await first).ok, true);
+    lazy.dispose();
+
+    const hung = make(null, async () => ({ model: { source:'local' } }));
+    const startup = hung.prepareWorker();
+    mock.timers.tick(29999);
+    assert.equal(workers[4].killed, 0);
+    mock.timers.tick(1);
+    await startup;
+    assert.equal(workers[4].killed, 1);
+    assert.equal((await hung(0x1000n, 0x1100n)).source, 'local');
+    assert.equal(workers.length, 5);
+    hung.dispose();
+  } finally {
+    mock.timers.reset();
+  }
 }
 
 console.log('pinpoint-ui-runtime: PASS');

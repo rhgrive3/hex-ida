@@ -331,6 +331,7 @@ export function createPinpointWorkerClient({
       if (entry.signal?.aborted || queue[0] !== entry) continue;
       queue.shift();
       if (entry.prepareOnly) {
+        entry.cleanup();
         entry.resolve();
         continue;
       }
@@ -358,14 +359,11 @@ export function createPinpointWorkerClient({
     // REG-PINPOINT-COLD-START (#10138, tests/pinpoint-ui-runtime.mjs).
     // Queue the readiness wait under the same startup watchdog and disposal
     // rules as real work. Never post a dummy analysis to the worker.
-    prepare() {
-      if (disposed) return Promise.reject(abortError({ reason: 'pinpoint-worker-disposed' }));
-      return new Promise((resolve, reject) => {
-        queue.push({ prepareOnly: true, resolve, reject, cleanup() {} });
-        drainQueue();
-      });
+    prepare(signal) {
+      if (workerReady) return Promise.resolve();
+      return this.run({ signal }, true);
     },
-    run({ addr, rows, options = {}, signal = null }) {
+    run({ addr, rows, options = {}, signal = null }, prepareOnly = false) {
       if (disposed) return Promise.reject(abortError({ reason: 'pinpoint-worker-disposed' }));
       if (signal?.aborted) return Promise.reject(abortError(signal));
       clearIdleTimer();
@@ -377,6 +375,7 @@ export function createPinpointWorkerClient({
           addr,
           rows,
           options,
+          prepareOnly,
           signal,
           resolve,
           reject,
@@ -708,8 +707,9 @@ export function makePinpointAnalyzer(
   };
 
   if (legacyArm64 && workerClient && typeof app?.backend?.fetchChunk === 'function') {
-    analyzer.prepareWorker = async () => {
-      try { await workerClient.prepare(); }
+    analyzer.prepareWorker = async (_addr, _end, options) => {
+      if (bootFailed || options?.useWorker === false) return;
+      try { await workerClient.prepare(options?.signal); }
       catch (error) {
         if (!error?.pinpointWorkerFallback) throw error;
         // The module failed to load. Use the ordinary local fallback for
