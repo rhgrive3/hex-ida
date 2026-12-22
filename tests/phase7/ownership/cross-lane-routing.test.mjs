@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { BASE, HEAD, LANE, githubWorkflow, ownershipLaneTrace, runOwnershipLane } from '../../ci/support/ownership-lane.mjs';
 
 import {
   CROSS_LANE_ROUTES,
@@ -37,8 +38,8 @@ assert.throws(
   'a route without Phase 7 evidence must fail closed',
 );
 
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, branch, file);
   assert.match(workflow, /codex\/lane5-6633-abi-a8b2/);
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -53,8 +54,8 @@ const objcOwnedFiles = [
 const objcForeignFiles = CROSS_LANE_ROUTES[objcBranch];
 const objcInventory = [...objcOwnedFiles, ...objcForeignFiles];
 
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, objcBranch, file);
   assert.match(workflow, /fix\/objc-protocol-class-properties-3979/);
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -114,8 +115,8 @@ assert.throws(
   'a similar analysis batch branch name must not activate the route',
 );
 
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, analysisBatchBranch, file);
   assert.match(workflow, /fix\/analysis-batch-20260907-l62/);
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -194,38 +195,51 @@ assert.throws(
   'the #7535 route must fail closed when no Phase 7 evidence is present',
 );
 
-function routeBlock(workflow, startMarker, endMarker) {
-  const start = workflow.indexOf(startMarker);
-  assert.ok(start >= 0, `workflow must contain exact route marker ${startMarker}`);
-  const end = workflow.indexOf(endMarker, start + startMarker.length);
-  assert.ok(end > start, `workflow route ${startMarker} must end at the next case`);
-  return workflow.slice(start, end);
+// The provider copies are retired: CircleCI must not regain a second routing
+// table, and every declared route must be wired without listing it by hand.
+assert.doesNotMatch(readFileSync('.circleci/config.yml', 'utf8'), /cross-lane-inventory\.mjs/);
+for (const route of Object.keys(CROSS_LANE_ROUTES)) {
+  assert.ok(ownershipLaneTrace(7, route).includes(`phase7/cross-lane-inventory.mjs --branch "${route}" --base-sha "${BASE}" --head-sha "${HEAD}"`), `${route} must be wired`);
+}
+// Before: the GitHub copy ended the default route with `|| echo ::notice::`.
+for (const via of [LANE, githubWorkflow(7)]) {
+  assert.ok(ownershipLaneTrace(7, 'feature/ordinary', via).includes(`phase7-ownership.mjs --base-sha "${BASE}" --head-sha "${HEAD}"`));
+  assert.equal(runOwnershipLane(7, 'feature/ordinary', { via, fail: '--base-sha' }).status, 1, 'an ownership violation must fail the lane');
+  assert.equal(runOwnershipLane(7, 'fix/main-gate-recovery-20260913', { via, fail: 'cross-lane-inventory.mjs' }).status, 1, 'an undeclared foreign path must fail the lane');
+}
+assert.notEqual(runOwnershipLane(9, 'feature/ordinary').status, 0);
+// Exact inventories (PR #8995, #8939, #9014) reject one extra or missing file.
+{
+  const branch = 'codex/issue-campaign-20260914-lane-04-b01r';
+  const changed = ['js/semantics/compat/index.js', '.circleci/config.yml', 'js/semantics/ir/from-machine-effects.js',
+    'js/semantics/ir/nodes.js', 'js/semantics/ssa/validate.js', 'tests/semantic-v2/lowering-memory-control.test.mjs'];
+  const exact = runOwnershipLane(7, branch, { changed });
+  assert.equal(exact.status, 0, exact.stderr);
+  assert.ok(exact.trace.includes('--files-json "["js/semantics/compat/index.js"]"'));
+  assert.equal(runOwnershipLane(7, branch, { changed: [...changed, 'js/app.js'] }).status, 1);
+  assert.equal(runOwnershipLane(7, branch, { changed: changed.slice(1) }).status, 1);
+  for (const other of ['lane-02-batch-03', 'lane-12-batch-02']) {
+    assert.equal(runOwnershipLane(7, `codex/issue-campaign-20260914-${other}`, { changed }).status, 1);
+  }
+  const aggregate = 'fix/unlinked-top10-r3-20260830';
+  assert.ok(runOwnershipLane(7, aggregate, { changed: ['js/analysis/x.js', 'js/ui/y.js'] }).trace.includes('--files-json "["js/analysis/x.js"]"'));
+  assert.equal(runOwnershipLane(7, aggregate, { changed: ['js/ui/y.js'] }).status, 1, 'an aggregate without Phase 7 files proves nothing');
 }
 
-const circleciWorkflow = readFileSync('.circleci/config.yml', 'utf8');
-const circleciIntegrationRoute = routeBlock(
-  circleciWorkflow,
-  `              ${integrationBatchBranch})`,
-  '              *)',
-);
-assert.ok(circleciIntegrationRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-assert.ok(circleciIntegrationRoute.includes('--branch "$CIRCLE_BRANCH"'));
-assert.ok(circleciIntegrationRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
+const laneIntegrationRoute = ownershipLaneTrace(7, integrationBatchBranch);
+assert.ok(laneIntegrationRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
+assert.ok(laneIntegrationRoute.includes(`--branch "${integrationBatchBranch}"`));
+assert.ok(laneIntegrationRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"'));
 assert.ok(
-  circleciIntegrationRoute.indexOf('cross-lane-inventory.mjs')
-    < circleciIntegrationRoute.indexOf('phase7-ownership.mjs --files-json'),
-  'CircleCI must derive the subset with the cross-lane helper before validating it',
+  laneIntegrationRoute.indexOf('cross-lane-inventory.mjs')
+    < laneIntegrationRoute.indexOf('phase7-ownership.mjs --files-json'),
+  'the lane must derive the subset with the cross-lane helper before validating it',
 );
 
-const githubWorkflow = readFileSync('.github/workflows/phase7-ownership.yml', 'utf8');
-const githubIntegrationRoute = routeBlock(
-  githubWorkflow,
-  `          elif [[ "$HEAD_REF" == "${integrationBatchBranch}" ]]; then`,
-  '          elif [[',
-);
+const githubIntegrationRoute = ownershipLaneTrace(7, integrationBatchBranch, githubWorkflow(7));
 assert.ok(githubIntegrationRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-assert.ok(githubIntegrationRoute.includes('--branch "$HEAD_REF"'));
-assert.ok(githubIntegrationRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
+assert.ok(githubIntegrationRoute.includes(`--branch "${integrationBatchBranch}"`));
+assert.ok(githubIntegrationRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"'));
 assert.ok(
   githubIntegrationRoute.indexOf('cross-lane-inventory.mjs')
     < githubIntegrationRoute.indexOf('phase7-ownership.mjs --files-json'),
@@ -269,28 +283,20 @@ assert.throws(
   'the gate-repair route must fail closed without Phase 7 evidence',
 );
 
-const mainGateCircleciRoute = routeBlock(
-  circleciWorkflow,
-  `              ${mainGateBranch})`,
-  '              *)',
-);
-assert.ok(mainGateCircleciRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-assert.ok(mainGateCircleciRoute.includes('--branch "$CIRCLE_BRANCH"'));
-assert.ok(mainGateCircleciRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
+const mainGateLaneRoute = ownershipLaneTrace(7, mainGateBranch);
+assert.ok(mainGateLaneRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
+assert.ok(mainGateLaneRoute.includes(`--branch "${mainGateBranch}"`));
+assert.ok(mainGateLaneRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"'));
 assert.ok(
-  mainGateCircleciRoute.indexOf('cross-lane-inventory.mjs')
-    < mainGateCircleciRoute.indexOf('phase7-ownership.mjs --files-json'),
-  'CircleCI must validate the exact gate-repair subset after routing it',
+  mainGateLaneRoute.indexOf('cross-lane-inventory.mjs')
+    < mainGateLaneRoute.indexOf('phase7-ownership.mjs --files-json'),
+  'the lane must validate the exact gate-repair subset after routing it',
 );
 
-const mainGateGithubRoute = routeBlock(
-  githubWorkflow,
-  `          elif [[ "$HEAD_REF" == "${mainGateBranch}" ]]; then`,
-  '          elif [[',
-);
+const mainGateGithubRoute = ownershipLaneTrace(7, mainGateBranch, githubWorkflow(7));
 assert.ok(mainGateGithubRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-assert.ok(mainGateGithubRoute.includes('--branch "$HEAD_REF"'));
-assert.ok(mainGateGithubRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
+assert.ok(mainGateGithubRoute.includes(`--branch "${mainGateBranch}"`));
+assert.ok(mainGateGithubRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"'));
 assert.ok(
   mainGateGithubRoute.indexOf('cross-lane-inventory.mjs')
     < mainGateGithubRoute.indexOf('phase7-ownership.mjs --files-json'),
@@ -345,8 +351,8 @@ assert.throws(
   () => validateCrossLaneInventory(consolidatedOwner3Branch, consolidatedOwner3ForeignFiles),
   /no Phase 7-owned paths/,
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, consolidatedOwner3Branch, file);
   assert.ok(workflow.includes(consolidatedOwner3Branch));
   assert.ok(workflow.includes('tools/validation/phase7/cross-lane-inventory.mjs'));
 }
@@ -372,8 +378,8 @@ assert.throws(
   /unexpected foreign paths|outside-lane|forbidden/,
   'Dependabot workflow route must reject undeclared expansion',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, actionsGroupBranch, file);
   assert.ok(workflow.includes(actionsGroupBranch));
 }
 
@@ -427,8 +433,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8519 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8519Branch, file);
   assert.ok(workflow.includes(pr8519Branch), 'PR #8519 workflow route must be wired');
 }
 
@@ -455,8 +461,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8510 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8510Branch, file);
   assert.ok(workflow.includes(pr8510Branch), 'PR #8510 workflow route must be wired');
 }
 
@@ -513,8 +519,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8420 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8420Branch, file);
   assert.ok(workflow.includes(pr8420Branch), 'PR #8420 workflow route must be wired');
 }
 
@@ -576,8 +582,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8419 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8419Branch, file);
   assert.ok(workflow.includes(pr8419Branch), 'PR #8419 workflow route must be wired');
 }
 
@@ -627,8 +633,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8418 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8418Branch, file);
   assert.ok(workflow.includes(pr8418Branch), 'PR #8418 workflow route must be wired');
 }
 
@@ -678,8 +684,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8417 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8417Branch, file);
   assert.ok(workflow.includes(pr8417Branch), 'PR #8417 workflow route must be wired');
 }
 
@@ -725,8 +731,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8415 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8415Branch, file);
   assert.ok(workflow.includes(pr8415Branch), 'PR #8415 workflow route must be wired');
 }
 
@@ -794,8 +800,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'PR #8414 route must be branch-exact',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, pr8414Branch, file);
   assert.ok(workflow.includes(pr8414Branch), 'PR #8414 workflow route must be wired');
 }
 
@@ -833,8 +839,8 @@ assert.throws(
   /no exact Phase 7 cross-lane route/,
   'a similar branch name must not activate #8536 routing',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, analysisQueryBranch, file);
   assert.match(workflow, /fix\/batch-4075-owner12/);
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -981,27 +987,13 @@ assert.throws(
   () => validateCrossLaneInventory(benchmarkAuthBranch, CROSS_LANE_ROUTES[benchmarkAuthBranch]),
   /no Phase 7-owned paths/,
 );
-for (const [file, start, end, ref] of [
-  ['.circleci/config.yml', '              ' + benchmarkAuthBranch + ')', '                ;;', '$CIRCLE_BRANCH'],
-  ['.github/workflows/phase7-ownership.yml', '          elif [[ "$HEAD_REF" == "' + benchmarkAuthBranch + '" ]]; then', '          elif [[', '$HEAD_REF'],
-]) {
-  const workflow = readFileSync(file, 'utf8');
-  let validationWorkflow = workflow;
-  if (file === '.circleci/config.yml') {
-    const phase7Job = routeBlock(workflow, '\n  phase7-ownership:', '\n  phase8-ownership:');
-    const prepareIndex = phase7Job.indexOf('name: Prepare exact ownership inventory');
-    const validateIndex = phase7Job.indexOf('name: Validate Phase 7 ownership');
-    assert.ok(prepareIndex >= 0 && validateIndex > prepareIndex, 'exact SHAs must be prepared before ownership validation');
-    assert.ok(!phase7Job.slice(0, prepareIndex).includes('$OWNERSHIP_BASE_SHA'), 'impact detection must not consume the unprepared base SHA');
-    assert.ok(!phase7Job.slice(0, prepareIndex).includes('$OWNERSHIP_HEAD_SHA'), 'impact detection must not consume the unprepared head SHA');
-    validationWorkflow = phase7Job.slice(validateIndex);
-  }
-  const route = routeBlock(validationWorkflow, start, end);
+for (const file of [LANE, githubWorkflow(7)]) {
+  const route = ownershipLaneTrace(7, benchmarkAuthBranch, file);
   const inventoryIndex = route.indexOf('node tools/validation/phase7/cross-lane-inventory.mjs');
-  const validatorIndex = route.indexOf('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"');
+  const validatorIndex = route.indexOf('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"');
   assert.ok(inventoryIndex >= 0 && validatorIndex > inventoryIndex, file + ': full inventory must be validated before projection');
-  assert.ok(route.includes('--branch "' + ref + '"'));
-  assert.ok(route.includes('--base-sha "') && route.includes('--head-sha "'));
+  assert.ok(route.includes(`--branch "${benchmarkAuthBranch}"`));
+  assert.ok(route.includes(`--base-sha "${BASE}"`) && route.includes(`--head-sha "${HEAD}"`));
 }
 
 
@@ -1035,8 +1027,8 @@ assert.throws(
   /no Phase 7-owned paths/,
   'the #8936 route must fail closed without Phase 7 evidence',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, batch8936Branch, file);
   assert.ok(workflow.includes(batch8936Branch), 'the #8936 workflow route must be wired');
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -1085,8 +1077,8 @@ assert.throws(
   /no Phase 7-owned paths/,
   'the PR #9006 route must fail closed without Phase 7 evidence',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, lane02Batch04Branch, file);
   assert.ok(workflow.includes(lane02Batch04Branch), 'the PR #9006 workflow route must be wired');
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -1128,8 +1120,8 @@ assert.throws(
   /no Phase 7-owned paths/,
   'the agy route must fail closed without Phase 7 evidence',
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, agyIssueFollowupBranch, file);
   assert.ok(workflow.includes(agyIssueFollowupBranch), 'the agy workflow route must be wired');
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -1159,8 +1151,8 @@ assert.throws(
   () => validateCrossLaneInventory(b1aBranch, [...b1aOwnedFiles, ...b1aForeignFiles, 'js/ui/__undeclared_9232.js']),
   /unexpected foreign paths/,
 );
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, b1aBranch, file);
   assert.ok(workflow.includes(b1aBranch));
   assert.match(workflow, /tools\/validation\/phase7\/cross-lane-inventory\.mjs/);
 }
@@ -1238,7 +1230,7 @@ assert.throws(
   /unexpected foreign paths/,
   'the #9263 Phase 7 route must reject an undeclared foreign path',
 );
-assert.ok(circleciWorkflow.includes(`              ${perfIndexBranch})`), 'CircleCI must route the #9263 Phase 7 subset');
+assert.ok(ownershipLaneTrace(7, perfIndexBranch).includes(`cross-lane-inventory.mjs --branch "${perfIndexBranch}"`), 'the lane must route the #9263 Phase 7 subset');
 
 const wo5Branch = 'wo5/large-binary-range-reader';
 const wo5Owned = [
@@ -1278,8 +1270,8 @@ assert.deepEqual(validateCrossLaneInventory(wo5Branch, [...wo5Owned, ...wo5Forei
 assert.throws(() => validateCrossLaneInventory(wo5Branch, [...wo5Owned, ...wo5Foreign, 'js/semantics/ir/nodes.js']), /unexpected foreign paths/);
 assert.throws(() => validateCrossLaneInventory(wo5Branch + '-unapproved', [...wo5Owned, ...wo5Foreign]), /no exact Phase 7 cross-lane route/);
 assert.throws(() => validateCrossLaneInventory(wo5Branch, wo5Foreign), /no Phase 7-owned paths/);
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, wo5Branch, file);
   assert.ok(workflow.includes(wo5Branch));
   assert.ok(workflow.includes('tools/validation/phase7/cross-lane-inventory.mjs'));
 }
@@ -1322,8 +1314,8 @@ assert.deepEqual(validateCrossLaneInventory(wo3Branch, [...wo3Owned, ...wo3Forei
 assert.throws(() => validateCrossLaneInventory(wo3Branch, [...wo3Owned, ...wo3Foreign, 'js/semantics/ir/nodes.js']), /unexpected foreign paths/);
 assert.throws(() => validateCrossLaneInventory(wo3Branch + '-unapproved', [...wo3Owned, ...wo3Foreign]), /no exact Phase 7 cross-lane route/);
 assert.throws(() => validateCrossLaneInventory(wo3Branch, wo3Foreign), /no Phase 7-owned paths/);
-for (const file of ['.circleci/config.yml', '.github/workflows/phase7-ownership.yml']) {
-  const workflow = readFileSync(file, 'utf8');
+for (const file of [LANE, githubWorkflow(7)]) {
+  const workflow = ownershipLaneTrace(7, wo3Branch, file);
   assert.ok(workflow.includes(wo3Branch), `${file} must route ${wo3Branch}`);
   assert.ok(workflow.includes('tools/validation/phase7/cross-lane-inventory.mjs'));
 }

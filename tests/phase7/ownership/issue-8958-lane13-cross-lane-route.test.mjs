@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { githubWorkflow, ownershipLaneTrace } from '../../ci/support/ownership-lane.mjs';
 
 import {
   CROSS_LANE_ROUTES,
@@ -52,32 +52,16 @@ assert.throws(
   'the #8958 route must fail closed when no Phase 7 evidence is present',
 );
 
-function routeBlock(workflow, startMarker, endMarker) {
-  const start = workflow.indexOf(startMarker);
-  assert.ok(start >= 0, `workflow must contain exact route marker ${startMarker}`);
-  const end = workflow.indexOf(endMarker, start + startMarker.length);
-  assert.ok(end > start, `workflow route ${startMarker} must end at the next branch`);
-  return workflow.slice(start, end);
-}
+const laneRoute = ownershipLaneTrace(7, branch);
+assert.ok(laneRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
+assert.ok(laneRoute.includes(`--branch "${branch}"`));
+assert.ok(laneRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"'));
+assert.ok(!ownershipLaneTrace(7, `${branch}-similar`).includes('cross-lane-inventory.mjs'), 'a similar branch must take the default route');
 
-const circleci = readFileSync('.circleci/config.yml', 'utf8');
-const circleciRoute = routeBlock(
-  circleci,
-  `              ${branch})`,
-  '              *)',
-);
-assert.ok(circleciRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-assert.ok(circleciRoute.includes('--branch "$CIRCLE_BRANCH"'));
-assert.ok(circleciRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
-
-const github = readFileSync('.github/workflows/phase7-ownership.yml', 'utf8');
-const githubRoute = routeBlock(
-  github,
-  `          elif [[ "$HEAD_REF" == "${branch}" ]]; then`,
-  '          else',
-);
+const githubRoute = ownershipLaneTrace(7, branch, githubWorkflow(7));
 assert.ok(githubRoute.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-assert.ok(githubRoute.includes('--branch "$HEAD_REF"'));
-assert.ok(githubRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
+assert.ok(githubRoute.includes(`--branch "${branch}"`));
+assert.ok(githubRoute.includes('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"'));
+assert.equal(githubRoute, laneRoute, 'both entry points must run the same commands');
 
 console.log('issue-8958 Phase 7 cross-lane route PASS');

@@ -1,5 +1,5 @@
 // @ts-check
-import { isWasmRuntimeError, recordFallback } from './wasm-telemetry.js';
+import { isWasmTrapError, recordFallback } from './wasm-telemetry.js';
 
 // REG-WASM-CLEANUP (wasm-loader-dedup-and-async.test.mjs): a JS copy
 // error used to evict a healthy engine, while a reset trap was invisible.
@@ -10,7 +10,7 @@ export function isRetiredEngine(ex) {
   return retired.has(ex);
 }
 export function recordBridgeFailure(ex, reason, error) {
-  const isWasmTrap = isWasmRuntimeError(error);
+  const isWasmTrap = isWasmTrapError(error);
   if (isWasmTrap) retired.add(ex);
   recordFallback(reason, { isWasmTrap });
 }

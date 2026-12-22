@@ -98,6 +98,45 @@ try {
 assert.match(mainSyncWorkflow, /\n  publish:\n    needs: sync\n/);
 assert.match(mainSyncWorkflow, /git apply --index --binary/);
 assert.match(mainSyncWorkflow, /name: generated-projection-\$\{\{ github.sha \}\}/);
+// CI-TRAIN-SUPERSEDE: run the real step against a fake gh/git. An older train is
+// closed only after this source's own PR exists, main is unmoved and the old
+// source is a proven ancestor.
+{
+  const closeStep = mainSyncWorkflow.split('\n      - name: ').find((step) => step.startsWith('Close generated PRs superseded'));
+  assert.ok(closeStep && mainSyncWorkflow.indexOf('gh pr create') < mainSyncWorkflow.indexOf(closeStep), 'supersede must follow publication');
+  const script = closeStep.split('        run: |\n')[1].replace(/^ {10}/gm, '');
+  const [now, older, unrelated] = ['a', 'b', 'c'].map((digit) => digit.repeat(40));
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-train-supersede-'));
+  try {
+    fs.writeFileSync(path.join(bin, 'git'), '#!/bin/bash\nprintf "%s\\trefs/heads/main\\n" "$MOCK_MAIN"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'gh'), [
+      '#!/bin/bash',
+      'case "$*" in',
+      '  "pr list"*) echo "$MOCK_CURRENT" ;;',
+      '  *"/pulls?"*) cat "$MOCK_PRS" ;;',
+      `  *"/compare/${older}..."*) echo ahead ;;`,
+      '  *"/compare/"*) echo diverged ;;',
+      '  "pr close"*) echo "$3" >> "$MOCK_CLOSED" ;;',
+      '  *) exit 9 ;;',
+      'esac',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const train = (number, sha) => ({ number, state: 'open', base: { ref: 'main' }, labels: [{ name: 'generated-train' }],
+      head: { ref: `automation/generated-${sha}`, repo: { full_name: 'o/r' } } });
+    fs.writeFileSync(path.join(bin, 'prs'), JSON.stringify([[train(1, older), train(2, unrelated)], [train(3, now)]]));
+    for (const [main, current, closed] of [[now, '3', '1\n'], [unrelated, '3', ''], [now, '', '']]) {
+      const log = path.join(bin, 'closed');
+      fs.writeFileSync(log, '');
+      const result = spawnSync('bash', ['-c', script], { cwd: ROOT, encoding: 'utf8', env: { ...process.env,
+        PATH: bin + path.delimiter + process.env.PATH, GITHUB_SHA: now, GITHUB_REPOSITORY: 'o/r',
+        MOCK_MAIN: main, MOCK_CURRENT: current, MOCK_PRS: path.join(bin, 'prs'), MOCK_CLOSED: log } });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(fs.readFileSync(log, 'utf8'), closed);
+    }
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
+}
 const syncJob = mainSyncWorkflow.split('\n  publish:\n')[0];
 assert.doesNotMatch(syncJob, /secrets\.GENERATED_TRAIN_TOKEN/);
 

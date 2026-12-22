@@ -3,11 +3,11 @@
  * Runs off the main thread so scrolling and tapping never wait on it.
  *
  * Classic worker (not a module) because capstone.js is a UMD bundle that has
- * to come in through importScripts().
+ * to come in through importScripts(). It loads on the first disassembly.
  */
 'use strict';
 
-importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js', '../capstone.js');
+importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js');
 const WORKER_BUDGET = globalThis.HexWorkerBudget;
 
 /* ── Constants ──────────────────────────────────────────────── */
@@ -325,18 +325,33 @@ async function readMetadataRange(offset, length, requestId, epoch = currentEpoch
 
 let csPromise = null;
 
+// REG-CAPSTONE-LAZY-SCRIPT: capstone.js (331 KB) used to load with the worker,
+// so every file open paid for it, and one failed fetch killed the worker for
+// file reads, strings and symbols too. Load it with the engine it belongs to:
+// a failure is then an ordinary initCapstone() rejection and can be retried.
+// Test: tests/capstone-lazy-load.test.mjs.
+function loadCapstoneFactory() {
+  if (typeof globalThis.MCapstone === 'function') return globalThis.MCapstone;
+  // Keep the literal path: the userscript builds inline this call in place.
+  importScripts('../capstone.js');
+  return MCapstone;
+}
+
 function initCapstone() {
   if (cs) return Promise.resolve(cs);
   if (csPromise) return csPromise;
   csPromise = (async () => {
     let M;
     try {
-      M = await MCapstone({
+      // The protected userscript hands the WASM bytes over in memory.
+      const wasmBinary = globalThis.__HEX_CAPSTONE_WASM__;
+      M = await loadCapstoneFactory()({
+        ...(wasmBinary ? { wasmBinary } : {}),
         locateFile: (p) => new URL('../' + p, self.location.href).href,
         print: () => {}, printErr: () => {},
       });
     } catch (err) {
-      csError = 'Could not start the disassembler engine (capstone.wasm failed to load). ' +
+      csError = 'Could not start the disassembler engine (capstone.js or capstone.wasm failed to load). ' +
                 'Make sure capstone.js and capstone.wasm are both deployed next to index.html.';
       throw new Error(csError);
     }

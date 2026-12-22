@@ -7,12 +7,13 @@
 // taking even the staged restoration with it.
 //
 // Enforced contract:
-//   1. freebuff-1..12 exist at the repo root, are executable, set an isolated
-//      HOME under /mnt/workspace/.dev-state, and cd to the repo root at
+//   1. freebuff-1..12 exist at the repo root, are executable, and only pin N;
+//      the one implementation, scripts/freebuff-launch.sh, sets an isolated
+//      HOME under /mnt/workspace/.dev-state and cds to the repo root at
 //      launch. HOME must be outside both the repo (git clean/reset reach)
 //      and the launch cwd: freebuff shows its "Select project directory"
 //      picker on startup iff HOME is inside cwd — never /tmp, never the repo.
-//   2. Every wrapper delegates HOME preparation to scripts/freebuff-setup.mjs
+//   2. The launcher delegates HOME preparation to scripts/freebuff-setup.mjs
 //      (single source of truth — `npm run freebuff:setup` restores them, with
 //      an off-repo mirror at /mnt/workspace/.dev-state/freebuff-restore/).
 //   3. The data dir lives outside git; the wrappers themselves must be
@@ -23,6 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { launchScript, wrapperScript } from '../scripts/freebuff-setup.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NUMS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'];
@@ -52,7 +54,21 @@ for (const n of NUMS) {
   check((stat.mode & 0o111) !== 0, `${name}: not executable`);
   const text = fs.readFileSync(p, 'utf8');
   check(text.startsWith('#!/usr/bin/env bash'), `${name}: must have bash shebang`);
-  check(text.includes(`N="${n}"`), `${name}: must pin N="${n}"`);
+  check(text === wrapperScript(n), `${name}: differs from scripts/freebuff-setup.mjs (run npm run freebuff:setup)`);
+  check(!text.includes('/tmp/'), `${name}: must not reference /tmp (does not survive restart)`);
+}
+
+// Every launch rule lives in one file; the behaviour test below proves that
+// all twelve names reach it.
+{
+  const name = 'scripts/freebuff-launch.sh';
+  const p = path.join(root, name);
+  const stat = fs.lstatSync(p);
+  check(stat.isFile(), `${name}: not a regular file`);
+  check((stat.mode & 0o111) !== 0, `${name}: not executable`);
+  const text = fs.readFileSync(p, 'utf8');
+  check(text === launchScript(), `${name}: differs from scripts/freebuff-setup.mjs (run npm run freebuff:setup)`);
+  check(text.startsWith('#!/usr/bin/env bash'), `${name}: must have bash shebang`);
   check(
     text.includes('.dev-state/freebuff-homes/$N/home'),
     `${name}: must set HOME to isolated .dev-state/freebuff-homes/$N/home`,
@@ -68,12 +84,42 @@ for (const n of NUMS) {
   );
 }
 
+// REG-FREEBUFF-SHARED-LAUNCHER: run every committed name against a stub repo.
+// Expected: N, HOME, cwd, arguments and exit status all arrive unchanged, from
+// any working directory, and a rejected --ensure stops before freebuff starts.
+{
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hex freebuff launch-')));
+  try {
+    fs.mkdirSync(path.join(repo, 'scripts'));
+    fs.mkdirSync(path.join(repo, '.tools/npm/bin'), { recursive: true });
+    fs.copyFileSync(path.join(root, 'scripts/freebuff-launch.sh'), path.join(repo, 'scripts/freebuff-launch.sh'));
+    fs.writeFileSync(path.join(repo, 'scripts/freebuff-setup.mjs'),
+      "if (process.env.REJECT) process.exit(3);\nconsole.log('ensure ' + process.argv.slice(2).join(' '));\n");
+    fs.writeFileSync(path.join(repo, '.tools/npm/bin/freebuff'),
+      '#!/usr/bin/env bash\nprintf "%s\\n" "$HOME" "$PWD" "$@"\nexit 7\n', { mode: 0o755 });
+    for (const n of NUMS) {
+      const wrapper = path.join(repo, `freebuff-${n}`);
+      fs.copyFileSync(path.join(root, `freebuff-${n}`), wrapper);
+      const run = spawnSync(wrapper, ['a b', '', '--flag'], { cwd: os.tmpdir(), encoding: 'utf8' });
+      check(run.status === 7, `freebuff-${n}: must return the exit status of freebuff (got ${run.status}: ${run.stderr})`);
+      check(
+        run.stdout === `ensure --ensure ${n}\n/mnt/workspace/.dev-state/freebuff-homes/${n}/home\n${repo}\na b\n\n--flag\n`,
+        `freebuff-${n}: wrong launch: ${JSON.stringify(run.stdout)}`,
+      );
+    }
+    const rejected = spawnSync(path.join(repo, 'freebuff-1'), [], { env: { ...process.env, REJECT: '1' }, encoding: 'utf8' });
+    check(rejected.status === 3 && rejected.stdout === '', 'a failed --ensure must stop the launch');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+}
+
 // Wrappers must be tracked, data must not be: query git directly so a future
 // .gitignore/.git/info/exclude edit that hides the wrappers fails loudly.
-for (const n of NUMS) {
+for (const name of ['scripts/freebuff-launch.sh', ...NUMS.map((n) => `freebuff-${n}`)]) {
   try {
-    const tracked = execFileSync('git', ['ls-files', '--', `freebuff-${n}`], { cwd: root, encoding: 'utf8' }).trim();
-    check(tracked === `freebuff-${n}`, `freebuff-${n} must be git-tracked (untracked wrappers are lost by cleanup)`);
+    const tracked = execFileSync('git', ['ls-files', '--', name], { cwd: root, encoding: 'utf8' }).trim();
+    check(tracked === name, `${name} must be git-tracked (untracked wrappers are lost by cleanup)`);
   } catch (error) {
     check(false, `git ls-files failed: ${error.message}`);
   }

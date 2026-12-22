@@ -2881,8 +2881,8 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
         V: (nzcv >>> 28) & 1,
       },
     };
-  } catch {
-    recordFallback('EMU_WASM_EXCEPTION');
+  } catch (err) {
+    recordFallback('EMU_WASM_EXCEPTION', err);
     return null;
   }
 }

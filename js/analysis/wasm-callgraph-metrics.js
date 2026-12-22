@@ -453,8 +453,8 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
           }
         }
       }
-    } catch {
-      recordFallback('callgraph:wasm_exception');
+    } catch (err) {
+      recordFallback('callgraph:wasm_exception', err);
     }
   }
 

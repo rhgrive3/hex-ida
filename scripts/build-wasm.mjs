@@ -174,6 +174,60 @@ const OPTIONAL_RUNTIME_SRCS = [
   'cpp/src/runtime/engine_runtime.cpp',
 ];
 
+// REG-WASM-SIZE-HEADROOM: the 4 MiB raw cap was hit twice (PR #10016: 4,194,430
+// bytes; #10101: 4,220,632 bytes) and patched one file at a time. At 7ec90de the
+// engine was 4,114,680 bytes (98.1%), so any ordinary source PR could overflow.
+// Decompiler/ABI units run once per opened function and are built for size; the
+// three units that dominate decompile time stay at -Os, because -Oz there costs
+// ~18% on large functions. Decoders, scanners, hashing, CFG and paging stay at
+// -O3: they run over whole binaries. Only code generation changes, never
+// semantics. Regression: tests/wasm-size-opt-levels.test.mjs.
+const HEX_ENGINE_OS_SRCS = new Set([
+  'cpp/src/decompiler/ir/ir_ssa.cpp',
+  'cpp/src/decompiler/ir/ir_c_backend.cpp',
+  'cpp/src/decompiler/ir/c_printer.cpp',
+]);
+const HEX_ENGINE_OZ_SRC = /^cpp\/src\/(?:decompiler\/|abi\/|targets\/x86_64_(?:decomp|semantic_emit)\.cpp$)/;
+
+export function hexEngineUnitOptLevel(rel) {
+  if (HEX_ENGINE_OS_SRCS.has(rel)) return '-Os';
+  return HEX_ENGINE_OZ_SRC.test(rel) ? '-Oz' : '-O3';
+}
+
+export function listHexEngineUnits() {
+  return [...HEX_ENGINE_CPP_SRCS, ...OPTIONAL_TARGET_SRCS, ...OPTIONAL_RUNTIME_SRCS];
+}
+
+// Advisory only: growth is reported on the PR that causes it, so the hard cap
+// does not have to be raised (or hit) to notice it. Never fails the build.
+const WASM_GROWTH_WARN_BYTES = 50 * 1024;
+
+export function wasmSizeWarnings({ rawBytes, budgetUse, baselineBytes }) {
+  const warnings = [];
+  if (budgetUse > 0.95) {
+    warnings.push(`hex_engine.wasm uses ${(budgetUse * 100).toFixed(1)}% of its size budget; reclaim space before adding code`);
+  }
+  if (baselineBytes === null) {
+    warnings.push('hex_engine.wasm growth not checked: committed baseline is unavailable');
+  } else if (rawBytes - baselineBytes >= WASM_GROWTH_WARN_BYTES) {
+    warnings.push(`hex_engine.wasm grew by ${((rawBytes - baselineBytes) / 1024).toFixed(1)} KiB (${baselineBytes} -> ${rawBytes} bytes) against the committed build`);
+  }
+  return warnings;
+}
+
+// Read the size from Git: the working-tree file may be an earlier local build
+// or already removed by an isolated shadow build.
+function committedWasmBytes() {
+  try {
+    const size = Number(execFileSync('git', ['cat-file', '-s', 'HEAD:wasm/hex_engine.wasm'], {
+      cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }));
+    return Number.isSafeInteger(size) && size > 0 ? size : null;
+  } catch {
+    return null; // reported by wasmSizeWarnings; source archives have no Git data
+  }
+}
+
 function buildLegacyCTarget(target, tmpDir) {
   const srcPath = path.join(ROOT, target.src);
   if (!fs.existsSync(srcPath)) return;
@@ -546,23 +600,12 @@ function buildHexEngineUnified(tmpDir) {
     rawWasm,
     '-Wl,--gc-sections',
   ];
-  // PR #10016: Clang 18.1.3 produced 4,194,430 bytes at -O3, exceeding
-  // the 4 MiB limit checked by wave3-wasm-engine-bridge.test.mjs. Limit
-  // inlining in the C printer while preserving link order in both modes.
   const split = TOOL_ENV.HEX_CI_CCACHE === '1' && TOOL_ENV.HEX_CI_SPLIT_WASM === '1';
-  // REG-ADDS-W-GE (#10101): Clang 19.1.7 + Binaryen 108 already
-  // produced 4,220,632 bytes before the new display predicates. Keep
-  // the same hard budget and limit inlining across the C output passes.
-  const sizeOptimized = new Set([
-    'cpp/src/decompiler/ir/c_printer.cpp',
-    'cpp/src/decompiler/ir/ir_c_backend.cpp',
-    'cpp/src/decompiler/ida_style_opt.cpp',
-  ].map(file => path.join(ROOT, file)));
+  // Explicit objects keep link order identical in split and combined modes.
   const inputs = srcs.map((source, index) => {
-    if (!split && !sizeOptimized.has(source)) return source;
-    const flags = sizeOptimized.has(source)
-      ? compileFlags.map(flag => flag === '-O3' ? '-Os' : flag)
-      : compileFlags;
+    const level = hexEngineUnitOptLevel(path.relative(ROOT, source).split(path.sep).join('/'));
+    if (!split && level === '-O3') return source;
+    const flags = compileFlags.map(flag => flag === '-O3' ? level : flag);
     const object = path.join(tmpDir, `hex-unified-${index}.o`);
     runWasmCompiler(CLANGXX, [...flags, '-c', source, '-o', object], { stdio: 'inherit', env: TOOL_ENV });
     return object;
@@ -593,6 +636,11 @@ function buildHexEngineUnified(tmpDir) {
   if (gzipBytes > MAX_HEX_ENGINE_GZIP_BYTES) {
     throw new Error(`hex_engine.wasm gzip size ${gzipBytes} exceeds 1.50 MiB budget (${MAX_HEX_ENGINE_GZIP_BYTES})`);
   }
+  for (const message of wasmSizeWarnings({
+    rawBytes: wasmBytes.length,
+    budgetUse: Math.max(wasmBytes.length / MAX_HEX_ENGINE_RAW_BYTES, gzipBytes / MAX_HEX_ENGINE_GZIP_BYTES),
+    baselineBytes: committedWasmBytes(),
+  })) console.warn(`::warning::${message}`);
   console.log(`hex_engine.wasm budget OK: raw=${wasmBytes.length} B (${(wasmBytes.length/1024).toFixed(1)} KiB), gzip=${gzipBytes} B (${(gzipBytes/1024).toFixed(1)} KiB)`);
   const b64 = wasmBytes.toString('base64');
 
@@ -604,7 +652,7 @@ function buildHexEngineUnified(tmpDir) {
 
 export function renderHexEngineLoader(b64) {
   return `// Auto-generated by scripts/build-wasm.mjs (C++20 unified hex_engine.wasm). Do not edit manually.
-import { registerWasmTrapObserver } from './wasm-telemetry.js';
+import { getWasmCallTotal, recordFallback, registerWasmTrapObserver } from './wasm-telemetry.js';
 
 export const HEX_ENGINE_WASM_BASE64 = ${JSON.stringify(b64)};
 
@@ -713,9 +761,21 @@ let initPromise = null;
 let bulkMemorySupported = null;
 let initGeneration = 0;
 
+// REG-WASM-TRAP-RECOVERY: a trap drops the instance, never the compiled module:
+// rebuilding the 4 MB engine took 3-14 ms per trap in Node, a fresh instance of
+// the kept module about 0.5 ms. Only a trap that follows no successful WASM call
+// since the previous one uses up the budget, so an input that always traps ends
+// in an explicit failed status, while rare traps in a long analysis recover.
+// Test: tests/wasm-trap-recovery.test.mjs.
+const MAX_TRAPS_WITHOUT_PROGRESS = 8;
+let recoveryInput = null;
+let trapsWithoutProgress = 0;
+let callsAtLastTrap = -1;
+
 function resolveWasmInput() {
   const module = readInjectedWasmModule();
   if (module) return { module, source: 'injected-module' };
+  if (recoveryInput) return recoveryInput;
   const bytes = readInjectedWasmBytes();
   if (bytes) return { bytes, source: 'injected-bytes' };
   if (!cachedBytes) cachedBytes = decodeBase64(HEX_ENGINE_WASM_BASE64);
@@ -734,6 +794,7 @@ function publishEngine(gen, module, inst, source) {
   cachedSource = source;
   cachedExports = ex;
   cachedBytes = null;
+  recoveryInput = null;
   cachedInitFailed = false;
   lastInitError = null;
   return ex;
@@ -819,6 +880,7 @@ export async function initHexEngineWasmAsync(opts = null) {
   if (forced === 'js' || (forced !== 'wasm' && forced !== 'auto' && isJsEngineForced())) return null;
   if (!isWasmBulkMemorySupported()) return null;
   if (cachedExports !== null) return cachedExports;
+  if (trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) return null;
   if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
   if (initPromise) return initPromise;
 
@@ -840,6 +902,7 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   if (forced === 'js' || (forced !== 'wasm' && forced !== 'auto' && isJsEngineForced())) return null;
   if (!isWasmBulkMemorySupported()) return null;
   if (cachedExports !== null) return cachedExports;
+  if (trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) return null;
   if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
   if (initPromise) return initPromise;
 
@@ -848,7 +911,7 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
     typeof location === 'object' && location !== null &&
     (location.protocol === 'http:' || location.protocol === 'https:');
 
-  if (!canStream) {
+  if (!canStream || recoveryInput) {
     return initHexEngineWasmAsync(opts);
   }
 
@@ -875,7 +938,16 @@ export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts 
   return initPromise;
 }
 
+// Callers report one trap twice (directly and through telemetry); only the call
+// that finds a live instance counts it.
 export function invalidateHexEngineInstanceOnTrap() {
+  const trapped = cachedExports !== null;
+  if (trapped) {
+    recoveryInput = { module: cachedModule, source: cachedSource };
+    const calls = getWasmCallTotal();
+    trapsWithoutProgress = calls === callsAtLastTrap ? trapsWithoutProgress + 1 : 1;
+    callsAtLastTrap = calls;
+  }
   initGeneration += 1;
   cachedBytes = null;
   cachedSource = null;
@@ -884,12 +956,28 @@ export function invalidateHexEngineInstanceOnTrap() {
   cachedExports = null;
   cachedInitFailed = false;
   initPromise = null;
+  if (trapsWithoutProgress >= MAX_TRAPS_WITHOUT_PROGRESS) {
+    cachedInitFailed = true;
+    lastInitError = {
+      name: 'WasmTrapRecoveryExhausted',
+      message: 'WASM engine trapped ' + trapsWithoutProgress + ' times without a successful call.',
+    };
+    if (trapped) recordFallback('hex_engine:trap_recovery_exhausted', { isWasmTrap: false });
+  }
 }
 registerWasmTrapObserver(invalidateHexEngineInstanceOnTrap);
-export const recoverHexEngineAfterTrap = invalidateHexEngineInstanceOnTrap;
+
+// Explicit retry: drops the instance and restores the full trap budget.
+export function recoverHexEngineAfterTrap() {
+  invalidateHexEngineInstanceOnTrap();
+  trapsWithoutProgress = 0;
+  cachedInitFailed = false;
+  lastInitError = null;
+}
 
 export function resetHexEngineForTest() {
-  invalidateHexEngineInstanceOnTrap();
+  recoverHexEngineAfterTrap();
+  recoveryInput = null;
   bulkMemorySupported = null;
 }
 `;

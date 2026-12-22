@@ -728,8 +728,8 @@ export function scanVtables(bytes, opts = {}) {
       );
       recordWasmCall('vtable_scanner');
       return { vtables, engine: 'wasm', truncated };
-    } catch {
-      recordFallback('vtable_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('vtable_scanner:wasm_exception', err);
     }
   }
 

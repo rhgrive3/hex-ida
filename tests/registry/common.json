@@ -32,6 +32,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/capstone-lazy-load.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/reg-named-global-storage.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",
@@ -551,7 +556,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 4 - \u00a71.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
+        "reason": "not ok 4 - §1.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
@@ -1097,7 +1102,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 2 - WS-1: ARM64 general emitter \u2014 LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
+        "reason": "not ok 2 - WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
@@ -1133,6 +1138,11 @@
       }
     },
     {
+      "path": "tests/wasm-size-opt-levels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/dwarf-and-rename-wiring.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1144,6 +1154,11 @@
     },
     {
       "path": "tests/ui/beginner-ui-wiring.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/explicit-dom-anchors.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -19143,6 +19158,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/wasm-bridge-decode-views.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-c2-c3-c5-perfection.test.mjs",
       "runner": "node-test",
       "lane": "pr-full",
@@ -19326,6 +19346,11 @@
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
+    },
+    {
+      "path": "tests/wasm-trap-recovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-vtable-scanner.test.mjs",
