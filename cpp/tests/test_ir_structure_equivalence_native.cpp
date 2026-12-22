@@ -526,6 +526,10 @@ void test_display_guards_and_latches() {
     const auto guard = h.run({{1, 2, false}, {-1, -1, false}, {-1}}, false, compact);
     CHECK(h.contains(guard, "else {") == !compact);
   }
+  // #10119: keep the exceptional path under its original predicate.
+  Fixture failure;
+  const auto inverted = failure.run({{1, 2, false}, {-1}, {-1, -1, false}}, false, true);
+  CHECK(failure.contains(inverted, "if (branch(0))") && failure.contains(inverted, "else {"));
   // REG-DISPLAY-LATCH: taking the first backedge must skip branch(2).
   Fixture f;
   const auto early = f.run({{1}, {0, 2}, {0, 3}, {-1}}, true, true);

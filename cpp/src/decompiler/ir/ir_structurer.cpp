@@ -821,7 +821,8 @@ class CfgStructurer {
       const CStmt* tail = body->stmts[body->stmt_count - 1u];
       if (tail->kind == CSTMT_IF && tail->cond && !tail->else_body && tail->comment.empty() &&
           tail->body && tail->body->kind == CSTMT_BLOCK && tail->body->stmt_count == 1u &&
-          tail->body->stmts[0]->kind == CSTMT_BREAK && tail->body->stmts[0]->comment.empty() &&
+          tail->body->stmts[0] && tail->body->stmts[0]->kind == CSTMT_BREAK &&
+          tail->body->stmts[0]->comment.empty() &&
           body->stmts[body->stmt_count - 2u]->kind != CSTMT_LABEL &&
           stats_.num_if && stats_.num_break && !stmt_has_continue(body)) {
         CExpr* repeat = negate_branch(tail->cond, tail->source_addr, tail->source_block);
@@ -1436,22 +1437,18 @@ class CfgStructurer {
           CStmt* ifs = builder_.make_if(ncond, then_blk, nullptr, effective_term_addr(blk), blk.id);
           if (!ifs || !out.push_back(ifs)) return false;
           ++stats_.num_if;
-        } else if (opts_.compact_display && !else_stmts.empty() &&
-                   ((then_stmts.size() == 1u && then_stmts.back()->kind == CSTMT_RETURN) ||
-                    (else_stmts.size() == 1u && else_stmts.back()->kind == CSTMT_RETURN))) {
-          // REG-DISPLAY-GUARD: count_bits(0) returns immediately. Only a
-          // terminating arm may guard a fallthrough suffix (roundtrip test).
-          const bool direct = then_stmts.size() == 1u && then_stmts.back()->kind == CSTMT_RETURN;
-          auto& guard = direct ? then_stmts : else_stmts;
-          auto& rest = direct ? else_stmts : then_stmts;
-          const auto pc = effective_term_addr(blk);
-          CExpr* test = direct ? blk.cond : negate_branch(blk.cond, pc, blk.id);
-          CStmt* arm = builder_.make_block(guard.data(), 1u, guard.back()->source_addr, guard.back()->source_block);
-          if (!test || !arm) return false;
-          CStmt* branch = builder_.make_if(test, arm, nullptr, pc, blk.id);
+        } else if (opts_.compact_display && !else_stmts.empty() && then_stmts.size() == 1u &&
+                   then_stmts.back()->kind == CSTMT_RETURN) {
+          // #10119: count_bits(0) returns immediately. Keep the original
+          // polarity when only the else arm returns: in test_guarded_object_fields
+          // (v19 != v15) must still guard the unresolved failure call.
+          CStmt* ret = then_stmts.back();
+          CStmt* arm = builder_.make_block(&ret, 1u, ret->source_addr, ret->source_block);
+          if (!arm) return false;
+          CStmt* branch = builder_.make_if(blk.cond, arm, nullptr, effective_term_addr(blk), blk.id);
           if (!branch || !out.push_back(branch)) return false;
           ++stats_.num_if;
-          for (CStmt* stmt : rest) if (!out.push_back(stmt)) return false;
+          for (CStmt* stmt : else_stmts) if (!out.push_back(stmt)) return false;
         } else {
           CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
                                                 is_valid_block(t) ? cfg_.blocks[t].addr : effective_term_addr(blk),
