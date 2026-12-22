@@ -403,3 +403,38 @@ test('T02-R1-4: session-persistence falls back to legacy key when varKey is empt
   assert.equal(res.restored, true);
   assert.deepEqual(getDelta().shiftedPtrs.map((p) => p.parentType), ['Base', 'DistinctBlankVarKey']);
 });
+
+test('T02-R2: validateHexDbDeltaBundle accepts blank varKey with valid legacy key and popover checks slotFlags FP_REL bit', () => {
+  const v = validateHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { name: 'r2.bin', format: 'mach-o', sliceIndex: 0 },
+    delta: {
+      shiftedPtrs: [{ funcVa: '0x1000', varKey: '   ', key: 'arg:0', offset: 12, parentType: 'Node' }],
+    },
+  });
+  assert.equal(v.valid, true, `expected valid bundle, got: ${v.errors.join('; ')}`);
+
+  const ctrl = createManualRecoveryPopoverController();
+  const baseRes = ctrl.setStackSlotOverride({
+    funcVa: '0x100004000',
+    fpRel: false,
+    slotFlags: 8,
+    spOffset: 16,
+    byteSize: 8,
+    type: 'uint64_t',
+    name: 'flag_fp',
+  });
+  const spRes = ctrl.setStackSlotOverride({
+    funcVa: '0x100004000',
+    fpRel: false,
+    slotFlags: 0,
+    spOffset: 16,
+    byteSize: 8,
+    type: 'uint64_t',
+    name: 'plain_sp',
+  });
+  assert.equal(baseRes.ok, true);
+  assert.equal(spRes.ok, true);
+  assert.equal(ctrl.exportState().stackSlotOverrides.length, 2, 'slotFlags & 8 (HEX_STACK_FLAG_FP_REL) must stay distinct from spRel');
+});

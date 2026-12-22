@@ -368,7 +368,7 @@ export function validateStackSlotOverride(entry) {
     forceSplit: Boolean(entry.forceSplit),
     forceMerge: Boolean(entry.forceMerge),
     noRegPromote: Boolean(entry.noRegPromote),
-    fpRel: Boolean(entry.fpRel),
+    fpRel: Boolean(entry.fpRel) || ((Number(entry.slotFlags ?? 0) & 8) !== 0),
   } : null;
 
   return { valid: errors.length === 0, errors, normalized };
@@ -606,11 +606,13 @@ export function createManualRecoveryPopoverController(options = {}) {
     const res = validateStackSlotOverride(entry);
     if (!res.valid) return fail(res.errors);
     applyMutation((c) => {
-      // AUDIT-T02-STACK-FP-REL: C++ keys stack overrides by (fn_va, fp_rel, sp_offset).
+      // AUDIT-T02-STACK-FP-REL: C++ keys stack overrides by (fn_va, fp_rel, sp_offset),
+      // checking both explicit fpRel and HEX_STACK_FLAG_FP_REL (bit 3 = 8).
       // Regression: tests/audit-t02-export-overlay.test.mjs
+      const isFpRel = (o) => Boolean(o?.fpRel) || ((Number(o?.slotFlags ?? 0) & 8) !== 0);
       const idx = c.stackSlotOverrides.findIndex(
         (s) => s.funcVa === res.normalized.funcVa
-          && Boolean(s.fpRel) === Boolean(res.normalized.fpRel)
+          && isFpRel(s) === isFpRel(res.normalized)
           && s.spOffset === res.normalized.spOffset,
       );
       if (idx >= 0) c.stackSlotOverrides[idx] = res.normalized;

@@ -1101,10 +1101,11 @@ export function validateHexDbDeltaBundle(input) {
     if (typeof body.shiftedPtrs !== 'object') {
       errors.push('shiftedPtrs must be an array or object');
     } else {
+      const nonEmptyStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
       normalizeCollectionEntries(body.shiftedPtrs, 'varKey', 'key').forEach((sp, i) => {
-        const varKey = sp?.varKey ?? sp?.key;
+        const varKey = nonEmptyStr(sp?.varKey) || nonEmptyStr(sp?.key);
         const shiftOffset = sp?.shiftOffset ?? sp?.offset;
-        if (typeof varKey !== 'string' || !varKey.trim()) errors.push(`shiftedPtrs[${i}].varKey is required`);
+        if (!varKey) errors.push(`shiftedPtrs[${i}].varKey is required`);
         if (!Number.isSafeInteger(shiftOffset)) errors.push(`shiftedPtrs[${i}].shiftOffset must be an integer`);
       });
     }
