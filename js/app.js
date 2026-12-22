@@ -26,7 +26,6 @@ import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch }
 import { rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
-import { makeSampleFile } from './sample.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { foldShapes } from './shapes.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
@@ -4002,10 +4001,19 @@ export class App {
 
   /** 練習用のサンプルをその場で組み立てて開く。 */
   async openSample() {
+    // #2622: the practice binary is optional. A later file open must win
+    // even if the first dynamic import is still fetching its module.
+    const sequence = this._openSequence;
+    const stale = () => sequence !== this._openSequence || this._lifecycleController?.signal?.aborted;
+    let opened = false;
     try {
+      const { makeSampleFile } = await import('./sample.js');
+      if (stale()) return;
       const file = makeSampleFile();
+      opened = true;
       await this.openFile(file, { sample: true });
     } catch (err) {
+      if (!opened && stale()) return;
       alertDialog(t('err.openTitle'), friendly(err && err.message));
     }
   }
