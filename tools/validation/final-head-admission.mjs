@@ -788,6 +788,20 @@ export async function admitPullRequest({
         });
       }
     }
+    // CI-ADMISSION-MAIN-NOISE: final-head-admission-events.yml ignores
+    // workflow_run events whose head branch is the default branch. A fork PR
+    // opened from the fork's own `main` has that head_branch too, so a later
+    // rerun or failure could not revoke a success live. Input: green fork PR
+    // with head.ref 'main' -> expected 'pending', never 'success'. Regression:
+    // 'a head branch named like the default branch is never admitted' in
+    // tests/ci/final-head-admission-controller.test.mjs.
+    if (result.state === 'success' && currentPr.head?.ref === defaultBranch) {
+      result = Object.freeze({
+        ...result,
+        state: 'pending',
+        description: 'Head branch is named like the default branch; use another branch name for live admission',
+      });
+    }
     const { data: finalPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
     if (finalPr.state !== 'open' || finalPr.head?.sha !== headSha || finalPr.base?.ref !== defaultBranch) return { outcome: 'moved' };
     const needsPublication = shouldPublishFinalHeadAdmission({ result, statuses: evidence.statuses });
