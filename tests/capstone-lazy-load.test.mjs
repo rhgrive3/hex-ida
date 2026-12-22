@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { App } from '../js/app.js';
+import { CodeViewer } from '../js/viewer.js';
 import { inlineImports, parseImports } from '../scripts/build-userscript.mjs';
 
 const WORKER_URL = new URL('../js/worker.js', import.meta.url);
@@ -187,3 +188,23 @@ test('a failure for a replaced file changes nothing', async () => {
   assert.equal(app.store.get('displayMode'), 'asm');
   assert.equal(app.store.get('canDisassemble'), true);
 });
+
+test('REG-CAPSTONE-REGION-RETRY: switching regions in hex view after a failed probe must not disable assembly on retry', () => withDom(async () => {
+  const app = makeApp(async (n) => { if (n === 1) throw new Error('capstone load failed'); }, 'asm');
+  app.open();
+  await settle();
+  assert.equal(app.store.get('displayMode'), 'hex');
+  app.backend.dropQueued = () => {};
+  app.viewer.setRegion = (region) => { app.viewer.region = region; };
+  const selected = { id: 'next', size: 64n };
+  App.prototype.selectRegion.call(app, selected, { silent: true });
+  let requested = false;
+  app.viewer.setMode = (mode) => {
+    app.viewer.mode = mode;
+    requested = CodeViewer.prototype.wantAsm.call(app.viewer);
+  };
+  app.setMode('asm');
+  await settle();
+  assert.equal(app.probes, 2);
+  assert.equal(requested, true, 'the viewer must receive a disassemblable region before setMode');
+}));

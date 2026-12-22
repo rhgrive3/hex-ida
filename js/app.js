@@ -4643,6 +4643,11 @@ export class App {
     // again retries it instead of blaming the architecture of the file.
     if (mode === 'asm' && this._disassemblerFailedGen != null
       && this._disassemblerFailedGen === this.backend.gen) {
+      // REG-CAPSTONE-REGION-RETRY (capstone-lazy-load.test.mjs): selectRegion
+      // copied the temporary failure into the region while hex view was active.
+      // CodeViewer.wantAsm reads this flag synchronously during setMode.
+      const region = this.store.get('currentRegion');
+      if (region) region.disasm = true;
       this.store.set({ canDisassemble: true });
     }
     if (mode === 'asm' && !this.store.get('canDisassemble')) {
