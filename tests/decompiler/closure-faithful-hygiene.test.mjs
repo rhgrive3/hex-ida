@@ -352,3 +352,26 @@ test('result.globalEvidence does not misclassify hex-letter C identifier keys (d
   assert.equal(binDead.address, 0xdeadn);
   assert.equal(binDead.provenance, 'closure-binary-data');
 });
+
+test('REG-ELF-GLOBAL-SHF-ALLOC excludes file-only headers from the global address space', () => {
+  const fileBytes = new Uint8Array(512);
+  const view = new DataView(fileBytes.buffer);
+  view.setBigUint64(40, 0x123456789abcdef0n, true);
+  view.setBigUint64(256 + 64, 0xdeadbeefn, true);
+  const runtime = { source: 'section-header', address: 64n, size: 8n, flags: 2n, fileOffset: 40n };
+  // A larger .debug_info-like section at sh_addr=0 overlaps the entire
+  // low address space of a linked image, but is not mapped by the loader.
+  const metadata = { source: 'section-header', address: 0n, size: 128n, flags: 0n, fileOffset: 256n };
+  const viewer = { kind: 'section', vmAddr: 0n, size: 128n, fileOffset: 256n,
+    read: false, write: false, exec: false, zerofill: false };
+  for (const sections of [[metadata, runtime], [runtime, metadata], [viewer, runtime]]) {
+    const data = createGlobalDataResolver({}, { sections, fileBytes });
+    assert.equal(data.resolveWord64(64n)?.value, 0x123456789abcdef0n);
+    assert.equal(data.hasSectionAt(32n), false);
+    assert.equal(data.sectionAt(64n)?.sec, runtime);
+  }
+  // Zero is itself a valid allocated address. Names are not evidence.
+  const atZero = { ...runtime, name: '.debug_alias', address: 0n };
+  const data = createGlobalDataResolver({}, { sections: [metadata, atZero], fileBytes });
+  assert.equal(data.resolveWord64(0n)?.value, 0x123456789abcdef0n);
+});

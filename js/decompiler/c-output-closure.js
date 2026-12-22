@@ -60,6 +60,8 @@
  * would publish render-provenance loss.
  */
 
+import { sectionHasMappedAddress } from '../binary/model.js';
+import { isUnmappedFileRegion } from '../binary/region-lookup.js';
 import { sourceOf, mergeSource } from './ast/nodes.js';
 import { FUNCTION_ADDRESS_EXTRA_HEADERS, FUNCTION_ADDRESS_GNU_SOURCE_NAMES, STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
 import { C_STANDARD_MACRO_NAMES, functionAddressDeclaration, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
@@ -4193,8 +4195,16 @@ function sectionBoundsForGlobal(sec) {
   if (!sec || typeof sec !== 'object') return null;
   const rawStart = sec.addr ?? sec.vaddr ?? sec.va ?? sec.start ?? sec.address ?? sec.vmAddr;
   if (rawStart == null) return null;
+  // REG-ELF-GLOBAL-SHF-ALLOC (closure-faithful-hygiene.test.mjs):
+  // a file-only section at VA zero can overlap all of .rodata. Check
+  // both original section headers and projected viewer regions before
+  // considering bytes or reporting a binary-backed global.
   let start;
-  try { start = BigInt(rawStart); } catch { return null; }
+  try {
+    if (!sectionHasMappedAddress(sec) || sec.alloc === false ||
+        (sec.zerofill !== true && isUnmappedFileRegion(sec))) return null;
+    start = BigInt(rawStart);
+  } catch { return null; }
   const rawSize = sec.size ?? sec.memsz ?? sec.length ?? sec.bytes?.length ?? sec.data?.length;
   if (rawSize == null) return null;
   let size;
