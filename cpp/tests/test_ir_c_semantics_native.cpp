@@ -667,6 +667,10 @@ uint64_t __hex_ror64(uint64_t x, uint64_t n) {
   const uint32_t byte_uxtw[] = {0xf9000041u, 0x38614800u, 0xd65f03c0u};
   const auto append_indexed = [&](const auto& words, const char* name, bool extends) {
     const auto c = decompile(words, name);
+    if (extends && c.find("a1[") == std::string::npos) {
+      std::fprintf(stderr, "missing extended subscript: %s\n", c.c_str());
+      std::abort();
+    }
     // Do not execute the old, potentially out-of-bounds C as a control.
     if (extends && c.find("a1[a2]") != std::string::npos) {
       std::fprintf(stderr, "dropped register-index extension: %s\n", name);
@@ -679,6 +683,15 @@ uint64_t __hex_ror64(uint64_t x, uint64_t n) {
   append_indexed(scaled_lslx, "scaled_lslx", false);
   append_indexed(byte_sxtw, "byte_sxtw", true);
   append_indexed(byte_uxtw, "byte_uxtw", true);
+  const uint32_t preceding[] = {0xf85f8000u, 0xd65f03c0u}; // ldur x0, [x0, #-8]
+  const uint32_t misaligned[] = {0xf85f9000u, 0xd65f03c0u};
+  const auto prev = decompile(preceding, "preceding");
+  if (prev.find("a1[-1]") == std::string::npos ||
+      decompile(misaligned, "misaligned").find("a1[") != std::string::npos) {
+    std::fprintf(stderr, "incorrect negative subscript: %s\n", prev.c_str());
+    std::abort();
+  }
+  text += prev;
   // Both operands can be inferred as pointers from their other uses.
   // These controls compile as standalone C; arbitrary pointer sums are not executed.
   const uint32_t dual_ptr[] = {0xf9400023u, 0xf8617800u, 0xca030000u, 0xd65f03c0u};
@@ -992,6 +1005,7 @@ int main(void) {
     uint64_t sink = 0;
     uint64_t access_words[] = {17, 34, 51};
     uint8_t bytes_sp[] = {4, 9, 16};
+    assert(preceding(&access_words[1]) == 17);
     assert(scaled_sxtw(&access_words[1], wneg, &sink) == 17 && sink == wneg);
     assert(scaled_uxtw(&access_words[1], upper_dirty, &sink) == 51 && sink == upper_dirty);
     assert(scaled_lslx(&access_words[1], 1, &sink) == 51 && sink == 1);

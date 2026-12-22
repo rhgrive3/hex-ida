@@ -1,3 +1,4 @@
+#include "decompiler/ir/ir_subscript.hpp"
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
@@ -652,6 +653,7 @@ struct LoweringCtx {
   const SparseInstMap<PtrAccessInfo>* ptr_accesses = nullptr;
   const SparseInstMap<MagicDivMatch>* magic_divs = nullptr;
   const IrNameTable* name_table = nullptr;
+  hex::til::TilView til_view = hex::til::TilView::empty();
   const hex::decompiler::UserDecompileContext* user_ctx = nullptr;
   const LoweredCallInfo* lowered_calls = nullptr;
   uint32_t lowered_call_count = 0u;
@@ -1469,9 +1471,50 @@ struct LoweringCtx {
     }
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses->get(inst_idx);
-      // Array recognition strips index extensions. Lower the original
-      // byte address rather than indexing by the full register value.
-      if (pa.index_unwrapped) return original_byte_lvalue();
+      // REG-IR-WINDEX: verify the actual address DAG. The pointer summary
+      // alone cannot distinguish W extensions from byte or halfword ones.
+      if (pa.index_unwrapped || (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.field_offset < 0)) {
+        if (addr_val >= inst_count || pa.base_val >= inst_count || pa.elem_bytes != mem_bytes ||
+            elem_ty.ptr_depth || (elem_ty.kind != CTYPE_INT && elem_ty.kind != CTYPE_UINT) ||
+            elem_ty.width_bits != mem_bytes * 8u) return original_byte_lvalue();
+        const IrInst& add = insts[addr_val];
+        if (add.op != OP_ADD || add.width != 64 || add.src0 != pa.base_val ||
+            add.src1 >= inst_count) return original_byte_lvalue();
+        const IrInst& offset = insts[add.src1];
+        SubscriptPlan plan = kByteAddress;
+        if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.scale == mem_bytes && pa.index_val < inst_count) {
+          unsigned shift = 0;
+          const IrInst* ext = &offset;
+          if (offset.op == OP_SHL) {
+            if (offset.width != 64 || offset.src0 >= inst_count || offset.src1 >= inst_count ||
+                insts[offset.src1].op != OP_CONST || insts[offset.src1].imm > 3)
+              return original_byte_lvalue();
+            shift = static_cast<unsigned>(insts[offset.src1].imm);
+            ext = &insts[offset.src0];
+          }
+          if (ext->op == (pa.index_signed ? OP_SEXT : OP_ZEXT) && ext->width == 64 &&
+              ext->src0 == pa.index_val && ext->imm <= 64 && pa.field_offset == 0)
+            plan = subscript_plan(mem_bytes, shift, static_cast<unsigned>(ext->imm), pa.index_signed, 0);
+        } else if (pa.kind == PTR_EXPR_STRUCT_FIELD && offset.op == OP_CONST &&
+                   offset.width == 64 && offset.imm == static_cast<uint64_t>(pa.field_offset)) {
+          plan = subscript_plan(mem_bytes, 0, 0, false, pa.field_offset);
+        }
+        if (plan == kByteAddress) return original_byte_lvalue();
+        CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+        if (!base || base->kind == CEXPR_CONST_INT || ptr_needs_cast(base->type, elem_ty, for_store))
+          return original_byte_lvalue();
+        CExpr* idx = nullptr;
+        if (plan == kPreviousSlot) {
+          const int64_t slot = negative_subscript(pa.field_offset, mem_bytes);
+          idx = builder->make_const_int(static_cast<uint64_t>(slot), CType::i(64u), true, false, pc, blk);
+        } else {
+          CExpr* raw = build_val_expr(pa.index_val, depth + 1u);
+          if (!raw || pointer_index(raw) || (raw->type.kind != CTYPE_INT && raw->type.kind != CTYPE_UINT) ||
+              (raw->type.width_bits != 32 && raw->type.width_bits != 64)) return original_byte_lvalue();
+          idx = required_cast(plan == kSxtwIndex ? CType::i(32u) : CType::u(32u), raw, pc, blk);
+        }
+        return builder->make_index(base, idx, elem_ty, pc, blk);
+      }
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         uint32_t base_id = pa.base_val;
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
@@ -1535,9 +1578,17 @@ struct LoweringCtx {
         return builder->make_deref(typed_ptr, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
+        if (pa.field_offset > 0xffffffffLL) return original_byte_lvalue();
         const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
         const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+        if (!fname && base && types && !til_view.is_empty() && is_struct_ptr_type(base->type)) {
+          const IrType bt = types->type_of(pa.base_val);
+          if (bt.til_tid >= TIL_CORE_MIN) {
+            fname = resolve_ir_til_field_name(til_view, bt, base->type, off32, elem_ty, 0u);
+            if (!fname) return original_byte_lvalue();
+          }
+        }
         if (fname && fname[0] != '\0') {
           CExpr* field_base = strip_const_ptr_for_store(base);
           return builder->make_field(field_base, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
@@ -1577,12 +1628,21 @@ struct LoweringCtx {
         return builder->make_deref(p, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.base_val != kNoVal && pa.index_val != kNoVal) {
-        const char* fname = (pa.field_offset >= 0LL)
-                                ? resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val,
-                                                               static_cast<uint32_t>(pa.field_offset))
-                                : nullptr;
+        if (pa.field_offset < 0LL || pa.field_offset > 0xffffffffLL) return original_byte_lvalue();
+        const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
+        const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
+        CExpr* base = nullptr;
+        if (!fname && types && !til_view.is_empty() && pa.scale > 0u) {
+          const IrType bt = types->type_of(pa.base_val);
+          if (bt.til_tid >= TIL_CORE_MIN) {
+            base = build_val_expr(pa.base_val, depth + 1u);
+            if (base && is_struct_ptr_type(base->type))
+              fname = resolve_ir_til_field_name(til_view, bt, base->type, off32, elem_ty, pa.scale);
+            if (!fname) return original_byte_lvalue();
+          }
+        }
         if (fname && fname[0] != '\0') {
-          CExpr* base = strip_const_ptr_for_store(build_val_expr(pa.base_val, depth + 1u));
+          base = strip_const_ptr_for_store(base ? base : build_val_expr(pa.base_val, depth + 1u));
           CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
           if (pointer_index(idx)) return original_byte_lvalue();
           // Review 4906177388: `base[idx].field` indexes with the same
@@ -9737,6 +9797,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     probe.self_addr = input.code_begin;
     probe.self_addr_known = input.code_end > input.code_begin;
     probe.user_ctx = input.user_ctx;
+    probe.til_view = input.til_view;
 
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const IrInst& ins = input.insts[i];
@@ -10331,6 +10392,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.magic_divs = magic_divs;
   lctx.name_table = &name_table;
   lctx.user_ctx = input.user_ctx;
+  lctx.til_view = input.til_view;
   lctx.lowered_calls = lowered_calls;
   lctx.lowered_call_count = lowered_count;
   lctx.materialized = materialized;

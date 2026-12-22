@@ -1198,6 +1198,20 @@ IrType TypeEnv::resolve(const char* var_cstr, TypeSource* out_source) {
   return resolve(var_cstr, cstr_len(var_cstr), out_source);
 }
 
+IrType resolve_til_struct_field(const hex::til::TilView& til, const IrType& base,
+                                uint32_t offset, hex::til::TilField* out) {
+  hex::til::TilField field{};
+  if (base.kind != TypeKind::PTR || base.ptr_depth != 1u || base.name_len >= sizeof(base.name) ||
+      !til.lookup_struct_field(base.til_tid, base.name, base.name_len, offset, &field))
+    return IrType::unknown();
+  // REG-TIL-FIELD: do not erase pointer, bitfield, enum, bool or const semantics.
+  if (field.type < TIL_TYPE_I8 || field.type > TIL_TYPE_F64) return IrType::unknown();
+  const IrType ty = from_hex_type_id(field.type, til);
+  if (ty.is_unknown() || ty.bit_width != field.size * 8u) return IrType::unknown();
+  if (out) *out = field;
+  return ty;
+}
+
 IrType TypeEnv::resolve_struct_field(
     const char* var_name,
     uint32_t var_len,
@@ -1230,9 +1244,16 @@ IrType TypeEnv::resolve_struct_field(
     }
   }
 
-  // 2. Fallback to base variable binding if it carries a matching STRUCT_OFFSET.
+  // 2. Resolve the base with the normal precedence before consulting its layout.
   TypeSource base_src = TypeSource::NONE;
   const IrType base_ty = resolve(var_name, var_len, &base_src);
+  if (byte_offset >= 0 && has_til()) {
+    const IrType member = resolve_til_struct_field(til_view, base_ty, static_cast<uint32_t>(byte_offset));
+    if (!member.is_unknown()) {
+      if (out_source) *out_source = TypeSource::TIL;
+      return member;
+    }
+  }
   if (base_ty.kind == TypeKind::STRUCT_OFFSET && base_ty.struct_offset == byte_offset) {
     if (out_source != nullptr) *out_source = base_src;
     return base_ty;
