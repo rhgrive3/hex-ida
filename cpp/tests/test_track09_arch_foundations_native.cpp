@@ -122,6 +122,47 @@ void test_riscv64_decomp_foundation() {
               code, sizeof(code), 0x40000ULL, nullptr, 0u, HEX_RISCV64_ABI_LP64) ==
           HEX_ERR_UNSUPPORTED);
   }
+
+  // Early ret before final instruction must fail closed.
+  {
+    uint8_t code[8];
+    put_u32_le(code + 0, 0x00008067u);  // ret (early!)
+    put_u32_le(code + 4, 0x00150513u);  // addi a0, a0, 1
+    CHECK(hex_engine_decompile_riscv64(
+              code, sizeof(code), 0x50000ULL, nullptr, 0u, HEX_RISCV64_ABI_LP64) ==
+          HEX_ERR_UNSUPPORTED);
+    CHECK(hex_riscv64_decomp_get_text_ptr() == nullptr);
+  }
+
+  // Non-ret use of ra (x1) must declare local uint64_t ra.
+  {
+    uint8_t code[12];
+    put_u32_le(code + 0, 0x00150093u);  // addi ra, a0, 1 (rd=1, rs1=10, imm=1)
+    put_u32_le(code + 4, 0x00008513u);  // mv a0, ra (addi a0, ra, 0)
+    put_u32_le(code + 8, 0x00008067u);  // ret
+    const HexStatus st = hex_engine_decompile_riscv64(
+        code, sizeof(code), 0x60000ULL, "uses_ra", 7u, HEX_RISCV64_ABI_LP64);
+    CHECK(st == HEX_OK);
+    const char* text = hex_riscv64_decomp_get_text_ptr();
+    CHECK(text != nullptr && std::strstr(text, "uint64_t ra = 0ULL;") != nullptr);
+    CHECK(std::strstr(text, "ra = a0 + (uint64_t)(1LL);") != nullptr);
+    CHECK(std::strstr(text, "return a0;") != nullptr);
+  }
+
+  // Scratch write to a2 before any read must NOT expose a1/a2 as parameters.
+  {
+    uint8_t code[12];
+    put_u32_le(code + 0, 0x00150613u);  // addi a2, a0, 1 (rd=12, rs1=10, imm=1)
+    put_u32_le(code + 4, 0x00c50533u);  // add a0, a0, a2 (rd=10, rs1=10, rs2=12)
+    put_u32_le(code + 8, 0x00008067u);  // ret
+    const HexStatus st = hex_engine_decompile_riscv64(
+        code, sizeof(code), 0x70000ULL, "scratch_a2", 10u, HEX_RISCV64_ABI_LP64);
+    CHECK(st == HEX_OK);
+    const char* text = hex_riscv64_decomp_get_text_ptr();
+    CHECK(text != nullptr && std::strstr(text, "uint64_t scratch_a2(uint64_t a0)") != nullptr);
+    CHECK(std::strstr(text, "uint64_t a2 = 0ULL;") != nullptr);
+    CHECK(std::strstr(text, "return a0;") != nullptr);
+  }
 }
 
 void test_x86_64_honest_rejections() {

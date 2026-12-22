@@ -456,6 +456,8 @@ HexStatus hex_engine_decompile_riscv64(
   uint32_t count = 0u;
   uint32_t off = 0u;
   uint32_t used_regs = 0u;
+  uint32_t defined_regs = 0u;
+  uint32_t live_in_regs = 0u;
 
   while (off < byte_len) {
     if (count >= kMaxRv64Insns) return HEX_ERR_UNSUPPORTED;
@@ -468,9 +470,28 @@ HexStatus hex_engine_decompile_riscv64(
     if (!is_supported_rv64_leaf_insn(d)) {
       return HEX_ERR_UNSUPPORTED;
     }
-    if (d.rd != 0xffu) mark_reg(used_regs, d.rd);
-    if (d.rs1 != 0xffu) mark_reg(used_regs, d.rs1);
-    if (d.rs2 != 0xffu) mark_reg(used_regs, d.rs2);
+    if (d.is_ret != 0u && off + ilen < byte_len) {
+      return HEX_ERR_UNSUPPORTED;
+    }
+    if (d.is_ret == 0u) {
+      // Mark reads before writes so live-in captures read-before-write inputs.
+      if (d.rs1 != 0xffu) {
+        if (d.rs1 > 0u && d.rs1 < 32u && (defined_regs & (1u << d.rs1)) == 0u) {
+          mark_reg(live_in_regs, d.rs1);
+        }
+        mark_reg(used_regs, d.rs1);
+      }
+      if (d.rs2 != 0xffu) {
+        if (d.rs2 > 0u && d.rs2 < 32u && (defined_regs & (1u << d.rs2)) == 0u) {
+          mark_reg(live_in_regs, d.rs2);
+        }
+        mark_reg(used_regs, d.rs2);
+      }
+      if (d.rd != 0xffu) {
+        mark_reg(defined_regs, d.rd);
+        mark_reg(used_regs, d.rd);
+      }
+    }
     off += ilen;
     ++count;
   }
@@ -498,7 +519,7 @@ HexStatus hex_engine_decompile_riscv64(
   tb.put_str("(");
   uint32_t max_arg = 0u;
   for (uint32_t r = 10u; r <= 17u; ++r) {
-    if ((used_regs & (1u << r)) != 0u) max_arg = r - 9u;
+    if ((live_in_regs & (1u << r)) != 0u) max_arg = r - 9u;
   }
   if (max_arg == 0u) max_arg = 1u;
   for (uint32_t i = 0u; i < max_arg; ++i) {
@@ -508,10 +529,9 @@ HexStatus hex_engine_decompile_riscv64(
   }
   tb.put_str(") {\n");
 
-  // Declare any non-parameter used registers initialized to 0.
+  // Declare any non-parameter used registers (including ra if used by non-ret insns).
   for (uint32_t r = 1u; r < 32u; ++r) {
     if (r >= 10u && r < 10u + max_arg) continue;
-    if (r == 1u) continue;  // ra not needed in straight-line leaf return
     if ((used_regs & (1u << r)) != 0u) {
       tb.put_str("    uint64_t ");
       tb.put_str(kRv64RegNames[r]);
