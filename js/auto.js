@@ -641,8 +641,12 @@ export async function autoAnalyze(opts) {
   // instead of coercing through Math.min/comparisons (#3286).
   const budgetOption = (value, fallback) =>
     typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
-  const startBudget = budgetOption(o.pinpointBudget, 360);
-  const perGoal = budgetOption(o.pinpointPerGoal, 24);
+  // REG-AUTO-GOAL-COVERAGE (tests/issue-5109-pinpoint-cancel-unexamined.mjs):
+  // 360 checks left 4 of 20 presets unexamined on dense inputs. Allow every
+  // preset its default share without letting a per-goal override lift the total.
+  const defaultPerGoal = 24;
+  const startBudget = budgetOption(o.pinpointBudget, all * defaultPerGoal);
+  const perGoal = budgetOption(o.pinpointPerGoal, defaultPerGoal);
   const fieldBudget = budgetOption(o.pinpointFieldBudget, 7);
   const locationBudget = budgetOption(o.pinpointLocationBudget, 7);
   const functionBudget = budgetOption(o.pinpointFunctionBudget, 12);
