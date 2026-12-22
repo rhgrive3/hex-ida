@@ -439,3 +439,16 @@ test('REG-RECOGNITION-SPARSE: sparse fingerprints share immutable empty evidence
   assert.deepEqual(strings, ['beta', 'alpha', 'alpha', null, '']);
   assert.ok(populated.hash);
 });
+
+test('REG-RECOGNITION-SPARSE: preserve stored fingerprints and prefer current semantic evidence', () => {
+  const stored = fingerprintFunction({ address:1n, semantic:{ returnOrigin:0 } });
+  assert.ok(stored.semanticHash, 'a zero return origin is evidence');
+  for (const key of ['semanticHash', 'irHash']) {
+    const record = { address:1n, [key]:stored.semanticHash };
+    assert.equal(fingerprintFunction(record).semanticHash, stored.semanticHash);
+    assert.equal(fingerprintFunction(record, { includeSemantic:false }).semanticHash, null);
+    const fresh = fingerprintFunction({ ...record, semantic:{ writes:['field'] } });
+    assert.notEqual(fresh.semanticHash, stored.semanticHash);
+    assert.equal(fresh.semanticHash, fingerprintFunction({ address:1n, semantic:{ writes:['field'] } }).semanticHash);
+  }
+});

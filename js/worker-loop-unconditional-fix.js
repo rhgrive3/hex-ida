@@ -143,7 +143,8 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
         } else {
           const pair = Words.pairedOffset(word);
           if (pair) {
-            if (!pair.load && !pair.store) {
+            // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+            if (!pair.load && !pair.store && !pair.prefetch) {
               const r = pair.rd;
               if (r >= 0 && r < 32) {
                 const rnVal = values[pair.rn];

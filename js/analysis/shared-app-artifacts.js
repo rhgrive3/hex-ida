@@ -198,6 +198,15 @@ function artifactSourceGeneration(app) {
   ARTIFACT_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, generation });
   return generation;
 }
+function programArchitecture(app) {
+  return storeValue(app, 'architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown';
+}
+// REG-SCAN-ARCH (ux-review-51-staged-auto-analysis.test.mjs): the decoder
+// can change without changing the epoch, slice, or function-discovery key.
+// Bind the producer, its published graph and discovery retries together.
+function programArtifactIdentity(app, architecture = programArchitecture(app)) {
+  return `${artifactIdentityOf(app)}|arch:${architecture}`;
+}
 function programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration) {
   return `${epoch}:${artifact}:${symbolsGeneration}:${key}:${sourceGeneration}`;
 }
@@ -483,13 +492,13 @@ function createStringEntry(app, key, initialOptions = {}) {
   return entry;
 }
 
-function createProgramEntry(app, key, regions, initialOptions = {}) {
+function createProgramEntry(app, key, regions, architecture, initialOptions = {}) {
   const controller = new AbortController();
   const epoch = epochOf(app);
-  const artifact = artifactIdentityOf(app);
+  const artifact = programArtifactIdentity(app, architecture);
   const sourceGeneration = artifactSourceGeneration(app);
   const isCurrent = () => sourceGeneration === artifactSourceGeneration(app)
-    && epoch === epochOf(app) && sameArtifactOrSettled(artifact, artifactIdentityOf(app));
+    && epoch === epochOf(app) && sameArtifactOrSettled(artifact, programArtifactIdentity(app));
   let boundSymbolsGeneration = null;
   const entry = {
     controller, waiters:0, settled:false, subscribers:new Set(), result:null, promise:null,
@@ -588,7 +597,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
         if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
         publishProgress(entry, { phase:'program', region:region.id, done:index + fraction, all:regions.length });
       }, {
-        architecture:storeValue(app, 'architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown',
+        architecture,
         callLimit:splitLimit(calls, size, remainingBytes),
         refLimit:splitLimit(refs, size, remainingBytes),
         kindLimit:splitLimit(kinds, size, remainingBytes),
@@ -797,7 +806,8 @@ export function installSharedAppArtifacts(app) {
     const regions = executableRegions(app);
     if (!regions.length) return Promise.resolve(null);
     const epoch = epochOf(app);
-    const artifact = artifactIdentityOf(app);
+    const architecture = programArchitecture(app);
+    const artifact = programArtifactIdentity(app, architecture);
     const key = regions.map((region) => region.id).join('|');
     const sourceGeneration = artifactSourceGeneration(app);
     const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key, sourceGeneration);
@@ -811,7 +821,7 @@ export function installSharedAppArtifacts(app) {
       && cachedProgram.completeness?.complete === true && programStampMatches && programSourceMatches) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
     if (!entry) {
-      entry = createProgramEntry(app, key, regions, options);
+      entry = createProgramEntry(app, key, regions, architecture, options);
       // Same producer-start race as ensureStrings (#5816): invalidate a
       // zero-waiter entry whose consumer aborted during producer start.
       if (options.signal?.aborted) {

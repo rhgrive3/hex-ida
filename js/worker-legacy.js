@@ -2404,7 +2404,8 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         if (pair && base != null) {
           const full = base + pair.imm;
           addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-          if (!pair.load && !pair.store) provenance.note(pair.rd, full, index);
+          // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+          if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
           else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
           continue;
         }
@@ -3335,7 +3336,8 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }) {
           });
           if (out.length >= cap) break;
         }
-        if (!pair.load && !pair.store) provenance.note(pair.rd, full, index);
+        // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+        if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
         else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
         continue;
       }

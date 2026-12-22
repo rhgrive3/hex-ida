@@ -1990,3 +1990,34 @@ test('REG-SCAN-BATCH: release failed or cancelled sessions and discard partial r
     /address-provenance-boundary-address-invalid/);
   assert.equal(disposed, 2, 'invalid boundary must not enter the native scanner');
 });
+
+test('REG-PRFM-PRFOP: prefetch emits an address reference without writing the matching GP register', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x1000n, a = 0x5000n, b = 0x9000n;
+  const prfm = 0xf9800020; // PRFM PLDL1KEEP, [x1] encodes prfop=0, not x0.
+  const words = [encAdrp(0, base, a), encAdrp(1, base + 4n, b), prfm, encLdrUoff64(2, 0, 8),
+    encBcond(base + 16n, base + 8n), RET];
+  const file = makeFileFromBytes('prfm.bin', wordsToBytes(words));
+  const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+  const opts = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base] };
+  function check(result, label) {
+    assert.deepEqual(Array.from(result.refTo), [b, a + 8n], label);
+    assert.deepEqual(Array.from(result.refFrom), [base + 8n, base + 12n], label);
+    assert.deepEqual(Array.from(result.refKind), [0, 1], label);
+  }
+  for (const engine of [undefined, bridge]) {
+    const ctx = { ...opts, bridge:engine };
+    check(await core.scanProgramChunk(ctx), engine ? 'bridge' : 'JS fallback');
+    const pass = await core.scanStage1Chunk(ctx);
+    assert.ok(Array.from(pass.loopKillMasks).every(mask => !(mask & 1)), 'PRFM does not kill x0 at loop entry');
+    assert.ok(Array.from(pass.loopKillMasks).some(mask => mask & 4), 'a real LDR still kills x2');
+  }
+  for (const standalone of [true, false]) {
+    const worker = createClassicLegacyWorker({ standalone });
+    await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
+    check(await worker.call('scanProgram', { regionId:region.id }), standalone ? 'legacy' : 'classic');
+    const hits = await worker.sandbox.findXrefs({ regionId:region.id, target:a + 8n, epoch:1 });
+    assert.deepEqual(Array.from(hits.results, hit => hit.addr), [base + 12n], standalone ? 'legacy' : 'classic');
+  }
+});

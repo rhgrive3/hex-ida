@@ -185,7 +185,8 @@
 
     const pair = Words.pairedOffset(word);
     if (pair) {
-      if (!pair.load && !pair.store) {
+      // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+      if (!pair.load && !pair.store && !pair.prefetch) {
         const value = values && values[pair.rn] != null ? values[pair.rn] + pair.imm : null;
         write(pair.rd, value, pair.rd !== pair.rn);
       } else if (pair.load && pair.gpDest !== false) {
@@ -399,7 +400,8 @@
             } else {
               const pair = Words.pairedOffset(word);
               if (pair) {
-                if (!pair.load && !pair.store) {
+                // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+                if (!pair.load && !pair.store && !pair.prefetch) {
                   const r = pair.rd;
                   if (r >= 0 && r < 32) {
                     const rnVal = values[pair.rn];
@@ -800,7 +802,8 @@
           if (pair && base != null) {
             const full = base + pair.imm;
             addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-            if (!pair.load && !pair.store) provenance.note(pair.rd, full, index);
+            // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
+            if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
             else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
             if (budgetCapped) break;
             continue;

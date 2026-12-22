@@ -886,3 +886,53 @@ test('REG-SCAN-REUSE: retry discovery without rereading a healthy graph, invalid
   assert.equal(complete.completeness.complete, true);
   app.v6.dispose();
 });
+
+for (const complete of [false, true]) {
+  test(`REG-SCAN-ARCH: bind ${complete ? 'complete' : 'discovery-only'} graphs to the effective scan architecture`, async t => {
+    const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = complete;
+    app.symbols.functionDiscovery = { attempted:true, complete, discoveryKey:'same-binary' };
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    let sliceArch = 'arm64';
+    app.currentSlice = () => ({ capability:{ architecture:sliceArch } });
+    const reads = [];
+    app.backend.scanProgram = async (regionId, _, { architecture }) => {
+      reads.push(architecture);
+      return { regionId };
+    };
+    installSharedAppArtifacts(app);
+    const arm = await app.ensureProgram();
+    app.store.set({ architecture:null });
+    assert.equal(await app.ensureProgram(), arm);
+    sliceArch = 'x86_64';
+    const x86 = await app.ensureProgram();
+    assert.deepEqual(reads, ['arm64', 'x86_64']);
+    assert.notEqual(x86, arm);
+    assert.equal(await app.ensureProgram(), x86);
+    assert.equal(reads.length, 2);
+  });
+
+  test(`REG-SCAN-ARCH: reject a stale ${complete ? 'complete' : 'discovery-only'} graph during the scan`, async t => {
+    const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = complete;
+    app.symbols.functionDiscovery = { attempted:true, complete, discoveryKey:'same-binary' };
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    const reads = [];
+    app.backend.scanProgram = async (regionId, _, { architecture }) => {
+      reads.push(architecture);
+      if (reads.length === 1) app.store.set({ architecture:'x86_64' });
+      return { regionId };
+    };
+    installSharedAppArtifacts(app);
+    await assert.rejects(app.ensureProgram(), { stale:true });
+    assert.ok(!app.program);
+    await app.ensureProgram();
+    assert.deepEqual(reads, ['arm64', 'x86_64']);
+  });
+}

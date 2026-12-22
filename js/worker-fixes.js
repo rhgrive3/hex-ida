@@ -116,6 +116,9 @@ function __controlBoundary(w) {
 function __writesLowReg(w) {
   const K = Words.KIND;
   const kind = Words.classifyWord(w);
+  // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PLDL1KEEP must preserve x0.
+  if (kind === K.OTHER && (Words.isPrefetchImmediate(w) || Words.isPrefetchLiteral(w) ||
+      Words.isPrefetchUnscaled(w) || Words.isPrefetchRegister(w))) return false;
   return !new Set([
     K.NOP, K.CONDBR, K.CMP, K.BRANCH, K.CALL, K.INDCALL,
     K.RET, K.STORE, K.SYS, K.TRAP,
