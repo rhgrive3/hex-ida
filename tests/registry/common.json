@@ -1163,6 +1163,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/explicit-dom-anchors.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/listing-note-cache-branch-targets.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

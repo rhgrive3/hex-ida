@@ -353,8 +353,17 @@ export function loadingState(text = isJa() ? '読み込み中…' : 'Loading…'
   root.setAttribute('aria-live', 'polite');
   const spinner = h('span', 'ui-spinner');
   spinner.setAttribute('aria-hidden', 'true');
-  root.append(spinner, h('span', null, text));
+  root.append(spinner, h('span', 'ui-loading-label', text));
   return root;
+}
+
+/**
+ * The text of a loadingState(), for progress updates. REG-UI-LOADING-LABEL: the
+ * string search looked for a `.ui-state-text` that loadingState() never had, so
+ * its progress never showed. Test: tests/ui/explicit-dom-anchors.test.mjs.
+ */
+export function loadingLabel(root) {
+  return root?.querySelector?.('.ui-loading-label') || null;
 }
 
 export function errorState(title, text, action) {
@@ -385,6 +394,11 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
   const root = h('div', 'ui-tabs');
   root.setAttribute('role', 'tablist');
   if (label) root.setAttribute('aria-label', label);
+  // REG-UI-TABS-REPLACEMENT-KEY: names this tab bar, so focus finds its rebuilt
+  // copy even when the new screen has another tab bar before it.
+  // Test: tests/ui/explicit-dom-anchors.test.mjs.
+  const key = String(panelId || label || '');
+  root.dataset.tabsKey = key;
   root.setAttribute('aria-orientation', orientation === 'vertical' ? 'vertical' : 'horizontal');
   const buttons = [];
   const activate = (index, { focus = true } = {}) => {
@@ -392,15 +406,15 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
     const item = items[index];
     if (!button || !item || button.disabled) return;
     const focusHost = root.closest?.('main, [role="dialog"]') || root.parentElement;
-    const groupIndex = focusHost ? [...focusHost.querySelectorAll('[role="tablist"]')].indexOf(root) : -1;
     if (typeof onChange === 'function') onChange(item.id);
     if (focus) {
       if (root.isConnected !== false) button.focus({ preventScroll: true });
-      else if (focusHost?.isConnected && groupIndex >= 0) {
+      else if (focusHost?.isConnected) {
         // Product navigation replaces the tab bar synchronously. Move focus
         // to its replacement after the route host's own focus callback.
         requestAnimationFrame(() => {
-          const replacement = focusHost.querySelectorAll('[role="tablist"]')[groupIndex];
+          const replacement = [...focusHost.querySelectorAll('[role="tablist"]')]
+            .find((node) => node.dataset.tabsKey === key);
           replacement?.querySelector('[aria-selected="true"]')?.focus({ preventScroll:true });
         });
       }
