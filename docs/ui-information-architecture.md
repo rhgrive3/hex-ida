@@ -37,8 +37,9 @@ The persistent navigation has four entries only (`PRIMARY_NAV` in
 4. **結果 / Results** (`/results`) — revisit conclusions and evidence.
 
 The four entries live in the chrome row as compact tabs from 900px up, and are
-pinned to the bottom of the viewport below that. There is no left rail: the
-width it would reserve belongs to the disassembly.
+pinned to the bottom of the viewport below that. There is no left navigation
+rail: the width it would reserve belongs to the code (see Desktop for the
+function list, which appears only where the code keeps enough room).
 
 **Code is the default route**, before a file exists as well as after. With no
 file open the workbench shows a compact open/sample card in the viewer area;
@@ -303,6 +304,22 @@ Canonical screen content is width-bounded for readability while supporting
 docked AI Assistant and contextual inspectors without changing routes or domain
 APIs.
 
+The workbench adds columns as the room left for it grows. CSS container queries
+decide, not the viewport width, so a docked assistant takes its column first:
+
+| Room | Columns |
+|---|---|
+| pseudo-C area ≥ 840px | pseudo-C · assembly (`js/ui/assembly-pane.js`) |
+| shell ≥ 1180px | functions (`js/ui/function-sidebar.js`) · the above |
+
+- The function list belongs to the shell and shows on Code and Function routes
+  only; its filter and scroll position survive navigation, and opening a
+  function keeps the current tab.
+- Selecting a pseudo-C line marks its instructions and the reverse.
+- Either column can be put away; the choice is remembered.
+- A column that is not displayed is not built. Rows are dense with a mouse and
+  44px with a finger.
+
 ## Code viewer & Mobile Safari rules
 
 - preserve row virtualization; body must never horizontally scroll;
@@ -358,6 +375,7 @@ graph transforms, and measured viewport values.
   `tests/format-mnemonic-class.test.mjs`, `tests/arm64-presentation-compat.mjs`,
   `tests/panels-compat-surface.mjs`, and `tests/ui/issue-5481-call-graph-self-edge-dedupe.test.mjs`.
 - `npm run ui:browser` — Playwright browser verification across
+  `tests/ui/workbench-columns.browser.mjs` (result → code, side columns),
   `tests/ui/pseudocode-layout.browser.mjs`, `tests/ui/browser.mjs` (Chromium
   viewport matrix 375×667 through 1440×900 + WebKit),
   `tests/ui/project-settings-import.browser.mjs`, `tests/ui/analysis-navigation.mjs`,

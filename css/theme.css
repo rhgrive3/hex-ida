@@ -407,3 +407,185 @@
 
 /* Addresses are something to read and copy, not decoration. */
 .product-ui-ready .rows > .row { --code-addr: var(--ui-text-muted); }
+
+/* ── results: the row explains, the button beside it opens the code ───── */
+.product-ui-ready .ui-finding-row { display: flex; align-items: center; background: var(--ui-surface); }
+.product-ui-ready .ui-finding-row > .ui-list-row { flex: 1 1 0; min-width: 0; }
+.product-ui-ready .ui-finding-code { flex: none; display: inline-flex; align-items: center; gap: 6px; margin-right: var(--ui-space-3); }
+@media (max-width: 599px) {
+  .product-ui-ready .ui-finding-code { min-width: 44px; justify-content: center; padding-inline: 0; margin-right: var(--ui-space-2); }
+  .product-ui-ready .ui-finding-code > span { display: none; }
+}
+
+/* ── wide workbench: functions · pseudo-C · assembly ───────────────────── */
+/* Both side columns appear where the space left for the code allows it, not at
+   a viewport width: the docked assistant takes its column first. */
+.ui-function-list,
+.ui-asm-pane,
+.product-ui-ready .ui-asm-strip { display: none; }
+
+@media (min-width: 1200px) {
+  /* Every row of the shell has a fixed place, so the list can stand beside the
+     whole workbench without wrapping it. */
+  .product-ui-ready .app:has(> .ui-function-list) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: repeat(9, auto) minmax(0, 1fr) auto auto;
+    container: hex-shell / inline-size;
+  }
+  .product-ui-ready .app:has(> .ui-function-list) > * { grid-column: 2; }
+  .product-ui-ready .app > .titlebar { grid-area: 1 / 1 / 2 / -1 !important; }
+  .product-ui-ready .app > .ui-product-chrome { grid-area: 2 / 1 / 3 / -1 !important; }
+  .product-ui-ready .app > .ui-delta-strip { grid-area: 3 / 1 / 4 / -1 !important; }
+  .product-ui-ready .app > .ui-quickstart-host { grid-row: 4; }
+  .product-ui-ready .app > .integrity-banner { grid-area: 5 / 1 / 6 / -1 !important; }
+  .product-ui-ready .app > .nav-history { grid-row: 6; }
+  .product-ui-ready .app > .toolbar { grid-row: 7; }
+  .product-ui-ready .app > .addrbar { grid-row: 8; }
+  .product-ui-ready .app > .colhead { grid-row: 9; }
+  .product-ui-ready .app > .viewwrap,
+  .product-ui-ready .app > .ui-route-host { grid-row: 10; }
+  .product-ui-ready .app > .selbar { grid-row: 11; }
+  .product-ui-ready .app > .statusbar { grid-row: 12; }
+  .product-ui-ready .app > .ui-function-list { grid-area: 6 / 1 / 13 / 2 !important; }
+}
+@container hex-shell (min-width: 700px) {
+  /* One row, also beside the docked assistant: the tabs scroll instead of pushing the actions down. */
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-tabs { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head .ui-tab,
+  .product-ui-ready .ui-function-list ~ .ui-route-host .ui-workspace-head > .ui-screen-actions { flex: none; }
+}
+@container hex-shell (min-width: 1180px) {
+  .ui-function-list {
+    display: flex;
+    flex-direction: column;
+    width: clamp(220px, 17cqi, 300px);
+    min-height: 0;
+    border-right: 1px solid var(--ui-border);
+    background: var(--ui-surface);
+  }
+  .ui-function-list.is-collapsed { width: 52px; }
+  .ui-function-list.is-collapsed > .ui-function-list-body,
+  .ui-function-list.is-collapsed > .ui-function-list-foot,
+  .ui-function-list.is-collapsed .ui-function-filter { display: none; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { max-width: none; margin-inline: 0; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: min(100%, 1680px); }
+}
+.ui-function-list-head { display: flex; gap: 4px; padding: 6px; }
+.ui-function-filter { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 0 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-bg); color: var(--ui-text); font: inherit; font-size: var(--ui-font-sm); }
+@media (pointer: coarse) { .ui-function-filter { min-height: 44px; font-size: 16px; } .product-ui-ready .ui-function-list-head .ui-function-list-toggle { min-width: 44px; min-height: 44px; } }
+.product-ui-ready .ui-function-list-head .ui-function-list-toggle { flex: none; min-width: 40px; min-height: 40px; padding: 0; display: grid; place-items: center; border-color: transparent; background: transparent; color: var(--ui-text-muted); }
+.product-ui-ready .ui-function-list-head .ui-function-list-toggle:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+.ui-function-list-body { flex: 1 1 0; min-height: 0; }
+.ui-function-list-body > .ui-hint { padding: var(--ui-space-3); }
+.product-ui-ready .ui-function-list-body > .ui-virtual-list { height: 100%; min-height: 0; max-height: none; border: 0; border-radius: 0; background: transparent; }
+.product-ui-ready .ui-function-list-row {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 0 12px;
+  border: 0;
+  border-left: 3px solid transparent;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: max(12px, calc(var(--code-size) - 1px));
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.product-ui-ready .ui-function-list-row:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-function-list-row:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+.product-ui-ready .ui-function-list-row[aria-current="true"] { border-left-color: var(--ui-accent); background: var(--ui-accent-soft); color: var(--ui-accent-strong); font-weight: 700; }
+.ui-function-list-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; padding: 0 12px; border-top: 1px solid var(--ui-border); color: var(--ui-text-muted); font-size: var(--ui-font-xs); font-variant-numeric: tabular-nums; }
+.product-ui-ready .ui-function-list-libraries { min-height: 28px; padding: 0 4px; border: 0; background: transparent; color: var(--ui-accent-strong); font-size: inherit; font-weight: 600; cursor: pointer; }
+
+.product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-body:has(.ui-asm-pane, .ui-asm-strip) { container: hex-code / inline-size; }
+@container hex-code (min-width: 840px) {
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 44px;
+    column-gap: var(--ui-space-2);
+    align-items: start;
+  }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > * { grid-column: 1; min-width: 0; }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-strip) > .goal-candidate-summary { grid-column: 1 / -1; }
+  .product-ui-ready .ui-workspace-content > .ui-asm-strip {
+    grid-column: 2;
+    position: sticky;
+    top: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    min-height: 132px;
+    padding: 0;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-md);
+    background: var(--ui-surface);
+    color: var(--ui-text-muted);
+    font: inherit;
+    font-size: var(--ui-font-sm);
+    writing-mode: vertical-rl;
+    cursor: pointer;
+  }
+  .product-ui-ready .ui-workspace-content > .ui-asm-strip:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(330px, 36%, 520px);
+    column-gap: var(--ui-space-2);
+    align-items: start;
+  }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > * { grid-column: 1; min-width: 0; }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) > .goal-candidate-summary { grid-column: 1 / -1; }
+  /* A line brought into view stops below the pinned toolbar. */
+  .product-ui-ready .ui-pseudocode-line { scroll-margin: 76px 0 24px; }
+  /* The pane already shows the instructions of the selected line; the address
+     chips repeated them and pushed the code down on every selection. */
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-toolbar-addr,
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-provenance-details,
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-hint:has(+ .ui-provenance-details:not(:empty)) { display: none; }
+  .product-ui-ready .ui-workspace-content > .ui-asm-pane {
+    grid-column: 2;
+    position: sticky;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    /* The whole pane is on screen both before and after the head scrolls away. */
+    height: calc(var(--ui-visual-height) - 176px);
+    min-height: 260px;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-md);
+    background: var(--ui-code-bg);
+    color: var(--ui-code-text);
+    overflow: hidden;
+  }
+}
+.ui-asm-head { display: flex; align-items: center; gap: 4px; min-height: 60px; padding: 0 8px 0 14px; border-bottom: 1px solid var(--ui-border); background: var(--ui-surface); color: var(--ui-text); font-size: var(--ui-font-sm); }
+.ui-asm-head > strong { flex: 1 1 auto; }
+.product-ui-ready .ui-asm-head > .ui-icon-action { min-width: 40px; min-height: 40px; padding: 0; border-color: transparent; background: transparent; color: var(--ui-text-muted); }
+.product-ui-ready .ui-asm-head > .ui-icon-action:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+.ui-asm-body { flex: 1 1 0; min-height: 0; }
+.ui-asm-body > .ui-hint { padding: var(--ui-space-3); color: inherit; }
+.product-ui-ready .ui-asm-body > .ui-virtual-list { height: 100%; min-height: 0; max-height: none; border: 0; border-radius: 0; background: transparent; }
+.product-ui-ready .ui-asm-pane .ui-virtual-row,
+.product-ui-ready .ui-function-list .ui-virtual-row { border: 0; }
+/* The assistant button floats over the end of the pane: its last rows scroll clear of it. */
+.product-ui-ready .ui-asm-body > .ui-virtual-list { padding-bottom: 64px; }
+.ui-asm-row { display: flex; align-items: center; gap: 10px; padding: 0 12px; font-size: max(12px, calc(var(--code-size) - 1px)); white-space: pre; cursor: pointer; }
+.ui-asm-row:hover { background: rgb(255 255 255 / .06); }
+.ui-asm-row:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+/* The pointer rests on the line it just selected: keep the selection's colour. */
+.product-ui-ready .ui-pseudocode-line.selected[role="button"]:hover { background: color-mix(in srgb, var(--ui-accent) 28%, transparent); }
+.ui-asm-row.selected { background: color-mix(in srgb, var(--ui-accent) 34%, transparent); box-shadow: inset 3px 0 0 #5fd3ae; }
+.ui-asm-row .asm-addr { flex: none; color: #8a9a96; }
+.ui-asm-row .asm-mn { flex: none; min-width: 5ch; color: #9ec7ff; }
+.ui-asm-row .asm-mn.flow { color: #f0a6c9; font-weight: 600; }
+.ui-asm-row .asm-ops { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ui-asm-row .asm-reg { color: #7fd1c7; }
+.ui-asm-row .asm-num { color: #f2c27b; }
+.ui-asm-row .asm-cmt { flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #8a9a96; font-style: italic; }
+.product-ui-ready .ui-asm-row .asm-target { min-width: 24px; min-height: 0; padding: 0; border: 0; background: transparent; color: #b5de8c; font: inherit; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; cursor: pointer; }
+.product-ui-ready .ui-asm-row .asm-target:hover { text-decoration-style: solid; }

@@ -61,6 +61,8 @@ import {
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
+import { createAssemblyPane } from './assembly-pane.js';
+import { createFunctionSidebar } from './function-sidebar.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -3442,7 +3444,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let disposed = false;
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
+  let activeAssemblyPane = null;
   const disposeProvenanceView = () => {
+    activeAssemblyPane?.destroy();
+    activeAssemblyPane = null;
     if (!activeProvenanceView) return;
     if (typeof activeProvenanceView.destroy === 'function') activeProvenanceView.destroy();
     else activeProvenanceView.tokenHighlight?.destroy?.();
@@ -4513,6 +4518,61 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         // definitions) are grouped in the provenance view's "View" menu. The
         // assembly is the アセンブリ tab, so it has no button here.
         const xrefsBtn = functionXrefsButton();
+        /* The instructions stay beside the pseudo-C where the screen has room
+           (css/theme.css decides). Put away, it leaves a narrow strip that
+           brings it back; the toolbar and the tabs keep one 'Assembly' only. */
+        let assemblyPane = null;
+        // The instruction the reader pressed in the pane; its line answers it.
+        let askedFromAssembly = null;
+        const assemblyStrip = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-asm-strip', ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
+        assemblyStrip.title = assemblyStrip.getAttribute('aria-label');
+        const assemblySide = () => assemblyPane?.root || assemblyStrip;
+        const makeAssemblyPane = () => createAssemblyPane({
+          text,
+          load: async () => {
+            const known = res.value?.model?.instructions;
+            if (known?.length) return known;
+            return (await app.analyzeFunctionAt?.(addr))?.model?.instructions ?? null;
+          },
+          nameAt: (a) => { try { return prettyName(app.symbols?.nameAt?.(a)) || null; } catch { return null; } },
+          commentAt: (a) => app.notes?.comment?.(a) || '',
+          onSelect: (a) => {
+            askedFromAssembly = a;
+            setSyncAddress(app, addr, a);
+            provenanceViewRef?.lookupAddress?.(a, { scroll: 'nearest' });
+          },
+          onOpenTarget: (a) => { openAddressTarget(app, router, a, { preferTab: 'pseudocode' }); },
+          onOpenCode: (a) => {
+            if (a != null) setSyncAddress(app, addr, a);
+            router.navigate(functionTabPath(addr, 'assembly', { lineAddress: a }));
+          },
+          onClose: () => { setAssemblyShown(false); assemblyStrip.focus?.(); },
+        });
+        const setAssemblyShown = (shown, { remember = true } = {}) => {
+          if (shown === !!assemblyPane) return;
+          if (shown) {
+            assemblyPane = activeAssemblyPane = makeAssemblyPane();
+            const selected = provenanceViewRef?.selectedAddress?.();
+            if (selected != null) assemblyPane.mark([selected]);
+            assemblyStrip.replaceWith(assemblyPane.root);
+          } else {
+            assemblyPane.root.replaceWith(assemblyStrip);
+            assemblyPane.destroy();
+            assemblyPane = activeAssemblyPane = null;
+          }
+          if (remember && app.prefs) { app.prefs.sideAssembly = shown; app.saveSettings?.(); }
+        };
+        const onLineSelected = (selected, addresses = [selected]) => {
+          const asked = askedFromAssembly;
+          askedFromAssembly = null;
+          setSyncAddress(app, addr, asked ?? selected);
+          if (!assemblyPane) return;
+          if (asked == null) { assemblyPane.mark(addresses, { reveal: true }); return; }
+          assemblyPane.mark([asked, ...addresses.filter((a) => a !== asked)]);
+          // Selecting the line focuses it; keep the arrow keys in the pane the reader is in.
+          const from = document.activeElement;
+          if (from && assemblyPane.root.contains(from)) queueMicrotask(() => { if (from.isConnected) from.focus({ preventScroll: true }); });
+        };
         const extraToolbarActions = [copyBtn, findBtn, xrefsBtn];
 
         // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
@@ -4569,6 +4629,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }
           return { indices, apply: applyGoalLineHighlight };
         } : undefined;
+        disposeProvenanceView();
+        setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
         const provenanceView = createDecompilerProvenanceView(res, {
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
@@ -4598,7 +4660,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           hostViewMenu: true,
           functionComment,
           initialAddr,
-          onSelectAddress:(selected) => setSyncAddress(app, addr, selected),
+          onSelectAddress:onLineSelected,
           onBookmarkAddress:(targetAddr) => {
             if (targetAddr == null) return;
             const big = BigInt(targetAddr);
@@ -4610,10 +4672,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               : text(`☆「${name}」のブックマークを解除しました。`, `☆ Removed bookmark "${name}".`));
           },
         });
-        disposeProvenanceView();
         activeFallbackTokHl?.destroy?.();
         activeFallbackTokHl = null;
         provenanceViewRef = provenanceView;
+        for (const type of ['pointerdown', 'keydown']) provenanceView.root.addEventListener?.(type, () => { askedFromAssembly = null; }, true);
         activeProvenanceView = provenanceView;
         if (pendingStringLoad && stringsMod && typeof provenanceView?.setStringAt === 'function') {
           const loadRef = pendingStringLoad;
@@ -4636,10 +4698,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         activeFindBar = findBar;
         if (!provenanceView.root.contains(copyBtn)) {
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
-          if (innerToolbar) innerToolbar.prepend(copyBtn, findBtn, asmBtn);
+          if (innerToolbar) innerToolbar.prepend(...extraToolbarActions);
         }
         code.before(findBar.root);
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
+        content.append(assemblySide());
         const notice = decompileNotice(res);
         if (notice) {
           // Sits inside the toolbar row (an ⓘ summary) so it costs no extra line.
@@ -5883,7 +5946,7 @@ function setAttrIfChanged(node, name, value) {
   if (node.getAttribute?.(name) !== value) node.setAttribute(name, value);
 }
 
-function installAddressBar(app, router, addrbar) {
+function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   if (!addrbar) return { refreshLanguage() {}, destroy() {} };
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   const sigOpts = ac ? { signal: ac.signal } : undefined;
@@ -6078,6 +6141,7 @@ function installAddressBar(app, router, addrbar) {
       try { start = sym.functionAt?.(addr)?.start ?? sym.functionStartAt?.(addr) ?? null; } catch { start = null; }
     }
     fnStart = start;
+    onFunction?.(start);
     syncAddrStar();
     addrXrefs.hidden = curAddr == null;
     // Runs on every scroll frame of the listing. The overflow cue is not
@@ -7050,6 +7114,41 @@ export function installProductUI(app, { beforeStart } = {}) {
   titlebar?.after(chrome);
   const addrbar = appRoot.querySelector('.addrbar');
   if (addrbar) appRoot.insertBefore(routeHost, addrbar); else appRoot.append(routeHost);
+  let listedFunction = null;
+  const functionSidebar = createFunctionSidebar({
+    app, text,
+    query: async (q, { signal, limit, showLibraries }) => {
+      let library = null;
+      try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
+      return matchingFunctionItems(app, q, { signal, limit, excludeSet: !showLibraries && library?.folded?.size ? library.folded : null });
+    },
+    labelOf: (item) => prettyName(item.name) || item.name,
+    currentFunction: () => {
+      const shown = routeFunctionAddress(router.current);
+      return shown != null ? safeBigInt(shown) : listedFunction;
+    },
+    // Reading goes on in the same view: the listing stays the listing, a tab stays that tab.
+    open: (address) => {
+      const current = router.current;
+      router.navigate(current?.route?.id === 'function'
+        ? functionTabPath(address, current.params?.tab || 'overview')
+        : '/code/' + address.toString());
+    },
+    isBusy: () => app.store?.get?.('symbolsReady') === false || app.store?.get?.('fileLoading') === true || Boolean(app.functionsBusy),
+    mount: (root) => routeHost.before(root),
+  });
+  const syncFunctionSidebar = () => {
+    const id = router?.current?.route?.id;
+    functionSidebar.setVisible(!!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function'));
+  };
+  const onFunctionsChanged = () => functionSidebar.invalidate();
+  document.addEventListener('hex:symbol-renamed', onFunctionsChanged);
+  document.addEventListener('hex:notes-attached', onFunctionsChanged);
+  const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
+    if (!patch) return;
+    if ('fileInfo' in patch) syncFunctionSidebar();
+    if ('symbolsGen' in patch || 'symbolsReady' in patch) functionSidebar.invalidate();
+  });
   /*
    * The destinations live in the chrome row, not in a rail down the left edge.
    * On a wide screen they are compact tabs beside the omnibox, which returns
@@ -7442,6 +7541,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       if (lastRouteId != null && id !== lastRouteId) { closeMenu(); closeAllSheets(); }
       lastRouteId = id;
       syncNavButtons();
+      syncFunctionSidebar();
     },
     onRoute: (route, routeContext = {}) => {
       if (!routeContext.replace && !routeContext.historyNavigation && route.fullPath !== '/code') {
@@ -7646,7 +7746,10 @@ export function installProductUI(app, { beforeStart } = {}) {
   actions.register('function.open', (addr, tab) => openAddressTarget(app, router, addr, { preferTab: tab }));
 
   const cleanupViewport = installViewportBridge();
-  const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'));
+  const addressBar = installAddressBar(app, router, appRoot.querySelector('.addrbar'), {
+    // The bar and the function list always name the same function.
+    onFunction: (start) => { listedFunction = safeBigInt(start); functionSidebar.markCurrent(); },
+  });
   const prevJumpTarget = app.viewer ? app.viewer.onJumpTarget : null;
   if (app.viewer) {
     app.viewer.onJumpTarget = (targetAddr) => {
@@ -7970,6 +8073,7 @@ export function installProductUI(app, { beforeStart } = {}) {
   }) || null;
   const onFileOpened = (event) => {
     closeAllSheets();
+    functionSidebar.reset();
     app._pseudocodeCache?.clear?.();
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
@@ -8004,6 +8108,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     }
     commandCenter.refreshLanguage();
     addressBar.refreshLanguage();
+    functionSidebar.refreshLanguage();
     const isUnboundCodeDeepLink = router.current?.route?.id === 'code' && Boolean(router.current?.params?.address) && !app.store?.get?.('fileInfo');
     if (router.current?.route?.id === 'code' && !isUnboundCodeDeepLink) { updateScreenTitle(null); syncLandingCard(); }
     else if (router.current?.fullPath) router._render(router.current.fullPath, { replace: true, restoredState: null });
@@ -8065,6 +8170,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;
     if (originalSelectSlice) app.selectSlice = originalSelectSlice;
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;
+    document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
+    document.removeEventListener('hex:notes-attached', onFunctionsChanged);
+    if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();
+    functionSidebar.destroy();
     clearLandingHost();
     landingHost.remove(); deltaStrip.remove(); chrome.remove(); nav.remove(); routeHost.remove();
     uiRoot()?.classList.remove('product-ui-ready');

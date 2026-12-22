@@ -1,7 +1,8 @@
+import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, reportPreset, reportSections } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
-import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
+import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
@@ -541,6 +542,30 @@ function claimReasons(claim) {
   return [...reasons].filter(Boolean);
 }
 
+// The code a finding is about, or null for data and for findings that recorded none.
+function claimCodeSite(app, claim) {
+  const site = findingCodeSite(claim, {
+    ownerStart:(address) => {
+      try { return safeNonNegativeBigInt(app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address)); }
+      catch { return null; }
+    },
+  });
+  return site && inCodeRegion(app, site.address) ? site : null;
+}
+
+function openClaimCode(app, router, site) {
+  const architecture = String(app.store?.get?.('architecture') || '').toLowerCase();
+  // Pseudo-C is ARM64 only; elsewhere the instruction itself is the code.
+  if (architecture && architecture !== 'arm64' && architecture !== 'aarch64') return router.navigate(`/code/${site.address.toString()}`);
+  if (site.address === site.functionStart) return router.navigate(functionTabPath(site.functionStart, 'pseudocode'));
+  return openAddressInPseudocode(app, router, site.address, { functionStart:site.functionStart });
+}
+
+function claimPlace(app, claim, site) {
+  if (site) return `${currentFunctionName(app, site.functionStart)} · ${addressText(site.address)}`;
+  return claim.address != null ? addressText(claim.address) : '';
+}
+
 function renderCanonicalClaims(app, router, route, meta, queries) {
   const detailId = route.route.id === 'finding' || route.params?.id != null ? String(route.params.id || '') : null;
   const s = screen(detailId ? text('結果の詳細', 'Finding Detail') : text('結果', 'Results'), {
@@ -579,27 +604,29 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('現在の解析結果の中に、この結果はありません。', 'This claim is not present in the current snapshot.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
           return;
         }
-        const c = card(claimTitle(claim), { subtitle:claim.address != null ? addressText(claim.address) : '' });
+        const site = claimCodeSite(app, claim);
+        const c = card(claimTitle(claim), { subtitle:claimPlace(app, claim, site) });
         c.body.append(listRow({ title:text('判定', 'Verdict'), badge:evidenceBadge(verdictBadge(claim.verdict)) }));
-        if (claim.summary) c.body.append(h('p', 'ui-lead', String(claim.summary)));
-        const reasons = claimReasons(claim);
-        if (reasons.length) {
-          const why = h('ul', 'ui-reason-list');
-          for (const reason of reasons) why.append(h('li', 'ui-lead', reason));
-          c.body.append(why);
-        }
-        if (!reasons.length && !claim.summary && !claim.contradictions?.length) {
-          c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
-        }
-        if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:evidenceBadge('unverified') }));
         const actions = h('div', 'ui-actions');
         // A claim about data (a string, a table) has no function to open;
         // show its bytes instead of a made-up sub_<address> function.
         const target = safeNonNegativeBigInt(claim.address);
-        if (target != null) {
-          actions.append(inCodeRegion(app, target)
-            ? uiButton(text('該当関数を開く', 'Open function'), { cls:'ui-primary-action', onClick:() => router.navigate(`/function/${target.toString()}/overview`) })
-            : uiButton(text('この場所を開く', 'Open this location'), { cls:'ui-primary-action', onClick:() => router.navigate(`/code/${target.toString()}`) }));
+        if (site) {
+          actions.append(uiButton(text('コードを開く', 'Open code'), { cls:'ui-primary-action', onClick:() => openClaimCode(app, router, site) }));
+        } else if (target != null) {
+          actions.append(uiButton(text('この場所を開く', 'Open this location'), { cls:'ui-primary-action', onClick:() => router.navigate(`/code/${target.toString()}`) }));
+        }
+        // The analysis may name a field without having read the code that uses
+        // it; its accesses are then one search away instead of a dead end.
+        const top = claim.source?.top;
+        if (!site && top?.kind === 'field' && top.className && top.field) {
+          actions.append(uiButton(text('使う場所を探す', 'Find where it is used'), {
+            cls:'ui-primary-action',
+            onClick:() => {
+              import('../panels.js').then((panels) => { if (!disposed && !signal?.aborted) panels.showField(app, top.className, top.field); })
+                .catch(() => toast(text('使う場所を表示できませんでした。', 'Could not show where it is used.')));
+            },
+          }));
         }
         const preset = reportPreset(claim.source);
         if (preset) {
@@ -625,6 +652,17 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }
         actions.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
         c.body.append(actions);
+        if (claim.summary) c.body.append(h('p', 'ui-lead', String(claim.summary)));
+        const reasons = claimReasons(claim);
+        if (reasons.length) {
+          const why = h('ul', 'ui-reason-list');
+          for (const reason of reasons) why.append(h('li', 'ui-lead', reason));
+          c.body.append(why);
+        }
+        if (!reasons.length && !claim.summary && !claim.contradictions?.length) {
+          c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
+        }
+        if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:evidenceBadge('unverified') }));
         host.replaceChildren(c.root);
         return;
       }
@@ -651,12 +689,24 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }
         return;
       }
-      const renderRow = (claim) => listRow({
-        title:claimTitle(claim),
-        subtitle:claim.address != null ? addressText(claim.address) : '',
-        badge:evidenceBadge(verdictBadge(claim.verdict)),
-        onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`),
-      });
+      const renderRow = (claim) => {
+        const site = claimCodeSite(app, claim);
+        const row = listRow({
+          title:claimTitle(claim),
+          subtitle:claimPlace(app, claim, site),
+          badge:evidenceBadge(verdictBadge(claim.verdict)),
+          onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`),
+        });
+        if (!site) return row;
+        // The row explains the finding; the button beside it goes straight to the code.
+        const wrap = h('div', 'ui-finding-row');
+        wrap.append(row, uiButton(text('コード', 'Code'), {
+          cls:'ui-secondary-action ui-finding-code', icon:'code',
+          ariaLabel:text(`${claimTitle(claim)}のコードを開く`, `Open code for ${claimTitle(claim)}`),
+          onClick:() => openClaimCode(app, router, site),
+        }));
+        return wrap;
+      };
       const appendRows = (parent, items) => {
         if (items.length > 80) {
           const list = new VirtualList({ items, rowHeight:64, ariaLabel:text('解析結果', 'Analysis results'), renderRow });

@@ -588,9 +588,13 @@ function cappedMetrics(length, rowHeight, height, spacerHeight = MAX_SPACER_HEIG
 }
 
 export class VirtualList {
-  constructor({ items = [], rowHeight = 60, overscan = 6, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
+  /** @param {{ items?: any, rowHeight?: number, overscan?: number, dense?: boolean, renderRow?: (item: any, index: number) => any, ariaLabel?: string }} [options] */
+  constructor({ items = [], rowHeight = 60, overscan = 6, dense = false, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
     this.items = items;
-    this.rowHeight = Number.isFinite(Number(rowHeight)) ? Math.max(44, Number(rowHeight)) : 44;
+    // `dense` is for lists that only a mouse reaches (see dense-rows.js);
+    // every other row stays a full touch target.
+    const minimum = dense ? 20 : 44;
+    this.rowHeight = Number.isFinite(Number(rowHeight)) ? Math.max(minimum, Number(rowHeight)) : minimum;
     const rawOverscan = Number(overscan);
     this.overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.min(100, Math.floor(rawOverscan))) : 6;
     this.renderRow = renderRow;
@@ -743,6 +747,32 @@ export class VirtualList {
         this.root.focus({ preventScroll: true });
       }
     }
+  }
+
+  /** Bring a row into view; 'auto' leaves the list alone when the row is already visible. */
+  scrollToIndex(index, { align = 'auto' } = {}) {
+    const length = sourceLength(this.items);
+    if (!Number.isInteger(index) || index < 0 || index >= length) return;
+    const height = this.root.clientHeight || this._renderedHeight || 480;
+    const total = length * this.rowHeight;
+    let top;
+    let scrollTop = Number(this.root.scrollTop) || 0;
+    if (Number.isFinite(total) && total <= MAX_SPACER_HEIGHT) {
+      const rowTop = index * this.rowHeight;
+      const above = rowTop < scrollTop;
+      const below = rowTop + this.rowHeight > scrollTop + height;
+      if (!above && !below) return;
+      top = align === 'nearest' ? (above ? rowTop : rowTop + this.rowHeight - height) : rowTop - (height - this.rowHeight) / 2;
+    } else {
+      const { maxScroll, maxVirtualRow } = cappedMetrics(length, this.rowHeight, height);
+      const first = maxScroll > 0 ? (scrollTop / maxScroll) * maxVirtualRow : 0;
+      const visible = height / this.rowHeight;
+      if (index >= first && index + 1 <= first + visible) return;
+      const wanted = align === 'nearest' ? (index < first ? index : index + 1 - visible) : index - (visible - 1) / 2;
+      top = maxVirtualRow > 0 ? (Math.max(0, Math.min(maxVirtualRow, wanted)) / maxVirtualRow) * maxScroll : 0;
+    }
+    this.root.scrollTop = Math.max(0, top);
+    this.render();
   }
 
   getState() { return { scrollTop: this.root.scrollTop, activeIndex: this.root.dataset.activeVirtualIndex || null }; }

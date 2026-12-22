@@ -1196,6 +1196,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/finding-to-code.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/pseudocode-light-view.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1239,6 +1244,14 @@
       "path": "tests/ui/review-fixes-ui.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/workbench-columns.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/evidence-calib-hygiene.test.mjs",
