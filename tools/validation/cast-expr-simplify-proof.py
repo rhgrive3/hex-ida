@@ -79,6 +79,38 @@ static const char* gp_cast_token(uint16_t bits, bool is_signed) {
   }
 }
 
+// REG-DISPLAY-ZERO: deliberately disagree with the variable annotation.
+// The emitted parameter declaration determines whether a cast truncates.
+static void probe_zero_tests() {
+  static uint8_t ast[32768], out[262144];
+  const CCmpOp ops[] = {CCMP_EQ, CCMP_NE, CCMP_LT};
+  for (unsigned compact = 0; compact <= 1; ++compact)
+  for (unsigned bits = 8; bits <= 64; bits *= 2)
+  for (unsigned sign = 0; sign <= 1; ++sign)
+  for (unsigned width = 32; width <= 64; width *= 2)
+  for (unsigned op = 0; op < 3; ++op)
+  for (unsigned rhs = 0; rhs <= 1; ++rhs) {
+    hex::Arena aa, oa;
+    aa.init_fixed(ast, sizeof(ast)); oa.init_fixed(out, sizeof(out));
+    CAstBuilder b(&aa);
+    CDecl param = b.make_decl("x", make_gp_ctype(bits, sign));
+    CExpr* cast = b.make_cast(CType::u(width), b.make_var("x", CType::u(8)));
+    cast->flags |= kCExprFlagKeepCast;
+    CStmt* ret = b.make_return(b.make_compare(ops[op], cast, b.make_const_int(rhs)));
+    CFuncAst fn{};
+    fn.name = "zero_test"; fn.ret_type = CType::i(32);
+    fn.params = &param; fn.param_count = 1; fn.body = b.make_block(&ret, 1);
+    CPrinterOptions opts{};
+    opts.compact_zero_tests = compact;
+    const auto r = print_c_function(oa, fn, opts);
+    const char* start = r.ok && r.text ? strstr(r.text, "return ") : nullptr;
+    const char* end = start ? strchr(start, ';') : nullptr;
+    if (!end) { fprintf(stderr, "zero test missing"); return; }
+    printf("ZERO %u %u %u %u %u %u | %.*s\n", compact, bits, sign, width, op, rhs,
+           (int)(end-start-7), start+7);
+  }
+}
+
 static void probe_cast_collapse() {
   static uint8_t ast_mem[256 * 1024];
   static uint8_t pr_mem[256 * 1024];
@@ -458,6 +490,7 @@ static void probe_select_shift() {
 }
 
 int main() {
+  probe_zero_tests();
   probe_select_shift();
   probe_adds();
   probe_ccmp_cset();
@@ -560,6 +593,7 @@ def run_production_probe() -> tuple[
     sext_obs: list[tuple[int, int, int, bool, int]] = []
     negoff_obs: list[tuple[int, str, int, str]] = []
 
+    prove_zero_tests([line for line in run.stdout.splitlines() if line.startswith("ZERO ")])
     prove_word_flags([line for line in run.stdout.splitlines() if line.startswith("WORD ")])
     prove_select_shift([line for line in run.stdout.splitlines() if line.startswith("SHIFT ")])
     prove_adds_projection([line for line in run.stdout.splitlines() if line.startswith("ADDS ")])
@@ -581,6 +615,38 @@ def run_production_probe() -> tuple[
             negoff_obs.append((int(parts[1]), parts[2], int(parts[3]), expr.strip()))
 
     return cast_obs, sext_obs, negoff_obs, ccmp_obs
+
+
+def prove_zero_tests(lines):
+    expected = {(compact, bits, sign, width, op, rhs)
+                for compact in (0, 1) for bits in (8, 16, 32, 64) for sign in (0, 1)
+                for width in (32, 64) for op in range(3) for rhs in (0, 1)}
+    checks = []
+    for line in lines:
+        key, text = line.split(" | ", 1)
+        case = tuple(map(int, key.split()[1:]))
+        if case not in expected:
+            raise AssertionError(f"Unexpected zero test {case}")
+        expected.remove(case)
+        compact, bits, sign, width, op, rhs = case
+        identity = bits == width and not sign
+        elide = compact and bits <= width and op < 2 and rhs == 0
+        prefix = "" if identity or elide else f"(uint{width}_t)"
+        relation = ("==", "!=", "<")[op]
+        if text != f"{prefix}x {relation} {rhs}":
+            raise AssertionError(f"Zero comparison {case}: {text}")
+        if elide:
+            cast = smt_cast("x", bits, sign, width)
+            checks.append((str(case), f"""
+(declare-const x (_ BitVec {bits}))
+(assert (distinct (= x (_ bv0 {bits})) (= {cast} (_ bv0 {width}))))
+"""))
+    if expected:
+        raise AssertionError("Missing zero tests")
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"{label}: {verdict}")
+    print(f"Zero tests: {len(lines)} production witnesses, {len(checks)} whole-domain UNSAT")
 
 
 def prove_word_flags(lines):
@@ -649,6 +715,14 @@ def prove_select_shift(lines):
 
     checks = []
     for w in (32, 64):
+        # REG-DISPLAY-RETURN. C predicates produce signed int 0/1. Model
+        # direct return conversion versus a cast to the return type followed
+        # by assignment. Sign and zero extension agree on both values.
+        checks.append((f"return_predicate_{w}", f"""
+(declare-const p Bool)
+(define-fun c () (_ BitVec 32) (ite p (_ bv1 32) (_ bv0 32)))
+(assert (distinct ((_ sign_extend {w-32}) c) (ite p (_ bv1 {w}) (_ bv0 {w}))))
+"""))
         # The outer uint32_t count conversion and mask are redundant
         # exactly on an already bounded count. Check all source bits.
         for shift in ("bvshl", "bvlshr", "bvashr"):
@@ -792,7 +866,7 @@ def prove_ccmp_projection(observations):
         }[cc]
 
     leaf = r"(?:\((u?int(?:32|64)_t)\))?a([1-4])\s*(==|!=|<=|>=|<|>)\s*(?:\((u?int(?:32|64)_t)\))?a([1-4])"
-    expr_re = re.compile(rf"\s*\(uint32_t\)\({leaf}\s*(&&|\|\|)\s*{leaf}\)\s*")
+    expr_re = re.compile(rf"\s*{leaf}\s*(&&|\|\|)\s*{leaf}\s*")
     oracle = {
         0: "z", 1: "(not z)", 2: "c", 3: "(not c)",
         8: "(and c (not z))", 9: "(or (not c) z)", 10: "(= n v)",

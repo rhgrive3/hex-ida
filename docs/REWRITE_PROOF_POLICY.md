@@ -111,3 +111,22 @@ C and C++ to AArch64 with Clang 18, extracts the code with llvm-objcopy or
 aarch64-linux-gnu-objcopy, and runs the emitted C with UBSan against
 native builds of the original source. The structurer trace oracle runs
 both layouts and checks single-entry guard chains and shared entries.
+
+### Display predicates and control flow
+
+- `REG-DISPLAY-ZERO` removes an unsigned 32- or 64-bit cast only in
+  equality or inequality with integer zero, for an integer variable whose
+  declaration is no wider than the cast. Modulo conversion is zero only for
+  zero in that domain. For a wider variable, 0x100000000 becomes zero in
+  32 bits. The cast/expression probe checks 192 actual printer outputs
+  (including stale expression annotations, nonzero RHS and ordered
+  comparisons) and proves all 28 admitted cases with Z3.
+- `REG-DISPLAY-RETURN` relies on C comparisons and logical AND/OR producing
+  int 0 or 1. Only the outer conversion to the integer return type is
+  redundant. The CCMP proof checks the emitted predicates and the shift
+  probe checks the required inner casts. The ARM64 roundtrip also tests
+  adjacent return loads and a negative control with an intervening store.
+- `REG-DISPLAY-GUARD` and `REG-DISPLAY-LATCH` use the independent CFG trace
+  oracle in `test_ir_structure_equivalence_native.cpp`. It records branch
+  evaluation order and side effects, including a shared entry into a
+  guarded block and a continue that bypasses the final exit test.
