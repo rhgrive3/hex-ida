@@ -151,7 +151,10 @@ self.onmessage = async (e) => {
     if (isOpen) openChain = task.then(() => undefined, () => undefined);
     const result = await task;
     if (isOpen && !msg.transactional) committedEpoch = reqEpoch;
-    if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, result && result.__transfer);
+    if (msg.id != null) {
+      const transfer = result && typeof result === 'object' && '__transfer' in result ? result.__transfer : undefined;
+      post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, transfer);
+    }
   } catch (err) {
     // Match openFile's rollback without invalidating a newer queued open.
     if (latestOpen === scheduledEntry) currentEpoch = committedEpoch;

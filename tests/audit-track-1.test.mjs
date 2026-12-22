@@ -56,11 +56,12 @@ class MockWorker {
   }
 }
 
-function createScanWorkerVM({ stubCore = null } = {}) {
+function createScanWorkerVM({ stubCore = null, onReply } = {}) {
   const posted = [];
   const ctx = vm.createContext({
     postMessage(msg, transfer) {
       posted.push({ msg, transfer });
+      if (msg.t === 'res') onReply?.(msg);
     },
     onmessage: null,
     console,
@@ -593,7 +594,12 @@ describe('Track 1: T1-P2-2 scanStage1 two-pass monotonic progress callback wirin
     assert.equal(progLinear[progLinear.length - 1].done, chunkLen);
 
     // Case C: wired end-to-end through js/scan-worker.js
-    const worker = createScanWorkerVM();
+    // WASM initialization may yield before the first scan block. Wait for
+    // the worker response rather than assuming a fixed number of microtasks.
+    const response = Promise.withResolvers();
+    const worker = createScanWorkerVM({ onReply: (msg) => {
+      if (msg.id === 55) response.resolve(msg);
+    } });
     worker.send({
       t: 'scanStage1',
       id: 55,
@@ -606,7 +612,8 @@ describe('Track 1: T1-P2-2 scanStage1 two-pass monotonic progress callback wirin
       chunkIndex: 0,
       functionStarts: [0x1000n],
     });
-    await flushMicrotasks(20);
+    const timeout = setTimeout(() => response.reject(new Error('scanStage1 worker timed out')), 5000);
+    try { await response.promise; } finally { clearTimeout(timeout); }
     const progressMsgs = worker.posted.filter((p) => p.msg.t === 'progress' && p.msg.id === 55);
     const resMsg = worker.posted.find((p) => p.msg.t === 'res' && p.msg.id === 55);
     assert.ok(resMsg && resMsg.msg.ok === true, 'scanStage1 worker task must succeed');
