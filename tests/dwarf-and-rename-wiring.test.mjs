@@ -536,6 +536,59 @@ test('RET X30 DWARF witness rejects unbound and inexact parameter evidence', () 
   ]) assert.equal(make(option), undefined, JSON.stringify(option));
 });
 
+// REG-RET-X0-LOCALS: optimized locals are not extra ABI parameters.
+// The concrete definition alone must bind the full four-byte RET and X0.
+test('RET X30 DWARF witness distinguishes locals and paired origin types from extra parameters', () => {
+  const unit = { start: 0, version: 5, addressSize: 8 };
+  const attr = (value, form = 0x13) => ({ value, form });
+  const node = (offset, tag, parent, children, attrs = []) => ({
+    offset, tag, parent, unit, children, complete: true, childrenComplete: true, attributes: new Map(attrs),
+  });
+  const make = (useOrigin, change = () => {}) => {
+    const sig = [[3, attr('pass', 8)], [0x27, attr(true, 0x0c)], [0x49, attr(40)]];
+    const param = [[3, attr('x', 8)], [0x49, attr(40)]];
+    const fn = node(10, 0x2e, 1, [20, 30], [[0x11, attr(4096n, 1)], [0x12, attr(4, 6)],
+      ...(useOrigin ? [[0x31, attr(50)]] : sig)]);
+    const arg = node(20, 5, 10, [], [[2, attr(Uint8Array.of(0x50), 0x18)],
+      ...(useOrigin ? [[0x31, attr(60)]] : param)]);
+    const local = node(30, 0x34, 10, []);
+    const origin = node(50, 0x2e, 1, [60, 70], [...sig, [0x20, attr(1, 0x0b)]]);
+    const formal = node(60, 5, 50, [], param);
+    const block = node(70, 0x0b, 50, [80]);
+    const nested = node(80, 0x34, 70, []);
+    const dies = new Map([
+      node(1, 0x11, null, [10, 40, 50], [[0x13, attr(0x1d, 5)]]), fn, arg, local,
+      node(40, 0x24, 1, [], [[3, attr('int', 8)], [0x0b, attr(4, 0x0b)], [0x3e, attr(5, 0x0b)]]),
+      origin, formal, block, nested,
+    ].map((die) => [die.offset, die]));
+    change({ fn, arg, local, origin, formal, nested });
+    return extractFunctionPrototypes({ dies })['4096']?.dwarfRetX0;
+  };
+  for (const inherited of [false, true]) {
+    assert.deepEqual(make(inherited), { address: '4096', type: 'int', paramName: 'x' });
+    for (const edit of [
+      ({ local }) => { local.tag = 0x18; }, // unspecified_parameters
+      ({ local }) => { local.tag = 5; },
+      ({ local }) => { local.complete = false; },
+      ({ local }) => { local.parent = 50; },
+      ({ arg }) => { arg.attributes.set(2, attr(Uint8Array.of(0x51), 0x18)); },
+    ]) assert.equal(make(inherited, edit), undefined);
+  }
+  for (const edit of [
+    ({ origin }) => { origin.unit = { ...unit }; },
+    ({ origin }) => { origin.attributes.set(0x36, attr(3, 0x0b)); },
+    ({ origin }) => { origin.attributes.set(0x31, attr(50)); },
+    ({ formal }) => { formal.parent = 10; },
+    ({ nested }) => { nested.tag = 0x18; },
+    ({ fn }) => { fn.attributes.set(0x49, attr(40)); },
+    ({ arg }) => { arg.attributes.set(0x31, attr(60, 0x10)); }, // nonlocal
+    ({ arg, formal }) => {
+      formal.attributes.set(2, arg.attributes.get(2));
+      arg.attributes.delete(2);
+    },
+  ]) assert.equal(make(true, edit), undefined);
+});
+
 // Generated from ordinary C, clang-19 --target=aarch64-linux-gnu -std=c11
 // -ffreestanding -O2 -g -fno-asynchronous-unwind-tables -fdebug-prefix-map=<dir>=.,
 // then ld.lld-19 -e blank. Source, no hand-authored debug annotations:
