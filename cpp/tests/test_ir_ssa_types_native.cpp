@@ -502,6 +502,45 @@ const uint32_t kPhiProg[] = {
 };
 constexpr uint32_t kPhiProgLen = sizeof(kPhiProg) / sizeof(kPhiProg[0]);
 
+// REG-SSA-MEM-PHI: use the same call IDs in a memory join and a real
+// register join. Only the latter relates the types of the two results.
+void test_memory_phi_is_not_a_value_join() {
+  using namespace hex::decompiler::ir;
+  for (auto cls : {REG_CLASS_MEM, REG_CLASS_GP}) {
+    SsaHarness h;
+    IrInst insts[4]{};
+    for (auto& ins : insts) {
+      ins.reg_class = REG_CLASS_GP;
+      ins.width = 64u;
+      ins.src0 = ins.src1 = ins.src2 = kNoVal;
+    }
+    insts[0].op = insts[1].op = OP_CALL;
+    insts[2].op = OP_MEM_LOAD;
+    insts[2].src0 = 0u;
+    insts[2].width = 32u;
+    insts[2].mem_bytes = 4u;
+    insts[3].op = OP_PHI;
+    insts[3].reg_class = cls;
+    insts[3].slot = cls == REG_CLASS_MEM ? kSlotMemToken : kSlotX0;
+    insts[3].phi_cnt = 2u;
+    PhiArg args[] = {{0u, 0u}, {1u, 1u}};
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = 4u;
+    fn.num_blocks = 3u;
+    fn.phi_args = args;
+    fn.num_phi_args = 2u;
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(map.type_of(0u).kind == TypeKind::PTR);
+    const auto expected = cls == REG_CLASS_MEM ? TypeKind::UNKNOWN : TypeKind::PTR;
+    assert(map.type_of(1u).kind == expected && map.type_of(3u).kind == expected);
+    ++g_checks;
+  }
+}
+
 void test_phi_join_and_bidirectional_propagation() {
   hex_engine_user_ctx_reset();
   UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
@@ -1945,6 +1984,7 @@ int main(void) {
   test_til_call_from_call_site_meta();
   test_long_call_symbol_til_lookup();
   test_phi_join_and_bidirectional_propagation();
+  test_memory_phi_is_not_a_value_join();
   test_nested_phi_concrete_width_floor();
   test_pointer_offset_and_mem_ops();
   test_type_conflict_diagnostics();

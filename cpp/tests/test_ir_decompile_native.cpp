@@ -3210,6 +3210,58 @@ static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
   run(true, HEX_OK);
 }
 
+// REG-SSA-MEM-PHI: a failed allocation and the successful path's free
+// meet at a second free. Their memory tokens join, their X0 results do not.
+static void test_memory_phi_does_not_merge_call_results() {
+  const uint32_t words[] = {
+      0xa9be7bfdu, 0xa90153f3u,                 // save fp/lr and x19/x20
+      0xaa0003f3u, enc_movz_w(20, 0),           // save caller's pointer, zero result
+      enc_movz_w(0, 16), enc_movz_w(1, 1),
+      enc_bl(26), 0xb4000060u,                  // calloc; cbz x0, cleanup
+      0xb9400014u, enc_bl(27),                  // ldr w20,[x0]; free
+      0xaa1303e0u, enc_bl(25),                  // cleanup: mov x0,x19; free
+      0x2a1403e0u, 0xa94153f3u, 0xa8c27bfdu, enc_ret(),
+  };
+  static constexpr auto symbol = [](uint64_t target) -> const char* {
+    if (target == kBase + 32u * 4u) return "calloc";
+    if (target == kBase + 36u * 4u) return "free";
+    return nullptr;
+  };
+  TypeDesc args[2]{};
+  SsaCallProtoLookup protos{};
+  protos.user = args;
+  protos.resolve = [](void* user, uint64_t target, uint32_t, CallPrototype* proto) {
+    return hex::decompiler::passes::resolve_known_library_call_proto(
+        symbol(target), proto, static_cast<TypeDesc*>(user), 2u, true);
+  };
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.emit_stdint_header = true;
+  in.protos = &protos;
+  in.callee_name = [](void*, uint64_t target, uint32_t* len) {
+    const auto* name = symbol(target);
+    *len = name ? static_cast<uint32_t>(std::strlen(name)) : 0u;
+    return name;
+  };
+  for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+    in.output_intent = intent;
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.loss_flags == HEX_DECOMP_LOSS_NONE);
+    CHECK(str_contains(res.text, res.text_len, "extern void* calloc(__SIZE_TYPE__, __SIZE_TYPE__);"));
+    CHECK(str_contains(res.text, res.text_len, "extern void free(void*);"));
+    const auto* body = body_text(res.text);
+    const auto* first = body ? std::strstr(body, "free(") : nullptr;
+    CHECK(first && std::strstr(first + 5, "free("));
+  }
+}
+
 // REG-IR-LIBC-PROTOTYPES: BL malloc used to emit "extern uint64_t malloc();"
 // and BL printf "extern uint32_t printf(void*, ...);", both conflicting with
 // the hosted C headers. User declarations with identical names take priority.
@@ -9729,6 +9781,7 @@ int main() {
   test_split_forwarded_fp_return_widths();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();
   test_known_c_library_declarations();
+  test_memory_phi_does_not_merge_call_results();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();
