@@ -3237,10 +3237,8 @@ static void test_known_c_library_declarations() {
     protos.user = &ctx;
     protos.resolve = [](void* u, uint64_t, uint32_t, CallPrototype* out) {
       auto& c = *static_cast<Context*>(u);
-      if (!hex::decompiler::passes::resolve_known_library_call_proto(c.name, out, c.args, 8u)) return false;
-      // A user may supply the exact same coarse ABI without a library binding.
-      if (!c.library) out->library_proto = false;
-      return true;
+      // An unverified symbol may have the same coarse ABI as a library call.
+      return hex::decompiler::passes::resolve_known_library_call_proto(c.name, out, c.args, 8u, c.library);
     };
     IrV2Inputs in{};
     in.words = words;

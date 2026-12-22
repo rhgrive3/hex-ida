@@ -549,7 +549,7 @@ bool resolve_known_library_call_proto(
   if (ks->param_count > 0u && !arg_buf) return false;
   *out = hex::abi::CallPrototype{};
   out->has_args = true;
-  out->library_proto = true;
+  out->library_proto = verified_import;
   out->arg_count = ks->param_count;
   out->variadic = (ks->flags & 1u) != 0u;
   out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;

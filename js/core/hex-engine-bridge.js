@@ -1352,7 +1352,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
 // PLT0/thunk instruction structure, and O(1) .dynsym/.dynstr lookups for PLT
 // entries (never scans .symtab/.eh_frame or sorts symbols). Revalidates the
 // current byte view on every call so in-place patches are detected immediately.
-function verifiedElfMathImports(bytes) {
+function verifiedElfPltImports(bytes) {
   const imports = new Map();
   if (!(bytes instanceof Uint8Array) || bytes.length < 64 ||
       bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46 ||
@@ -1728,7 +1728,7 @@ function verifiedElfMathImports(bytes) {
 // Call-prototype ABI constants matching known_call_sigs_table.hpp & arm64_ir_pipeline.cpp:
 // - HEX_KNOWN_SIG_RET_UINT64 (9): fallback return kind (overridden by known library table)
 // - HEX_CALL_PROTO_FLAG_CALLER_INFERRED (2): allow known-library table to override
-// - HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT (4): unlock verified POSIX/GNU math signatures
+// - HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT (4): enable hosted C declarations and verified POSIX/GNU math signatures
 const HEX_KNOWN_SIG_RET_UINT64 = 9;
 const HEX_CALL_PROTO_FLAG_CALLER_INFERRED = 2;
 const HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT = 4;
@@ -8296,8 +8296,10 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             const symBuf = writeUtf8ToScratch(ex, baseSym);
             if (symBuf) userCtxState.dirty = true;
             const infer = registerDecompileTarget(ex, target, symBuf, () => {
-              if (!/^(?:lgammaf_r|[jy][01]f)$/.test(baseSym)) return false;
-              verifiedImports ??= verifiedElfMathImports(fileBytes);
+              // REG-IR-LIBC-PROTOTYPES: only a matching PLT jump slot proves
+              // the import. A user or stale symbol name alone cannot do that.
+              if (!/^(?:lgammaf_r|[jy][01]f|malloc|calloc|aligned_alloc|realloc|free|strlen|puts|printf|strcmp|strncmp|memcmp|memcpy|memmove|memset|strcpy|strncpy)$/.test(baseSym)) return false;
+              verifiedImports ??= verifiedElfPltImports(fileBytes);
               return verifiedImports.get(target) === baseSym;
             });
             if (!infer) continue;
