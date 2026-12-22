@@ -10,6 +10,7 @@ import {
   h, uiButton, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
   tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
+import { indexRowHeight } from './dense-rows.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
@@ -2778,7 +2779,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
       return;
     }
-    virtual = new VirtualList({ items, rowHeight: 64, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    virtual = new VirtualList({ items, rowHeight: indexRowHeight(), ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     content.append(virtual.root);
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
   };
@@ -3591,7 +3592,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   /* 参照元 of this function has one home: the 呼び出し tab, whose callers
      list comes first (the X key goes there too). */
   const functionXrefsButton = () => {
-    const btn = uiButton(text('参照元', 'Xrefs'), { cls: 'ui-secondary-action', onClick: () => router.navigate(functionTabPath(addr, 'calls')) });
+    const btn = uiButton(text('参照元', 'Xrefs'), { icon: 'callers', cls: 'ui-secondary-action', onClick: () => router.navigate(functionTabPath(addr, 'calls')) });
     btn.title = text('この関数の参照元（呼び出し元）を見る (X)', 'Show what calls this function (X)');
     return btn;
   };
@@ -4266,7 +4267,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     renderFallbackLines(true);
 
     activeFindBar = findBar;
-    const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
+    const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBar.open() });
     findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
     const cleanToggle = uiButton(text('整形表示', 'Clean View'), {
       cls: 'ui-secondary-action',
@@ -4507,13 +4508,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         let provenanceViewRef = null;
         let findBarRef = null;
 
-        const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => {
+        const copyBtn = uiButton(text('コピー', 'Copy'), { icon: 'copy', cls: 'ui-secondary-action', onClick: () => {
           const copyValue = typeof provenanceViewRef?.getCompilableText === 'function'
             ? provenanceViewRef.getCompilableText()
             : codeRef?.textContent;
           if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudo-C'));
         } });
-        const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
+        const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
         findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
         // One row of actions; display toggles (Wrap / Clean View / type
         // definitions) are grouped in the provenance view's "View" menu. The
@@ -5914,13 +5915,13 @@ function addressIsMapped(app, addr) {
 /*
  * On touch screens the floating AI button covered the last code rows (iPad)
  * and the address chips (iPhone). There it joins the navigation instead: the
- * chrome row on a wide screen, the bottom bar on a phone. Mouse users keep
- * the floating button.
+ * chrome row on a wide screen, the bottom bar on a phone or in a window that
+ * narrow. With a mouse a wide window has room for it at the end of the frame.
  */
 function dockLauncherOnTouch(nav) {
   if (typeof window === 'undefined' || typeof document === 'undefined' || !nav) return () => {};
   const launcherEl = document.getElementById('ai-launcher');
-  const mq = window.matchMedia?.('(pointer: coarse)');
+  const mq = window.matchMedia?.('(pointer: coarse), (max-width: 899px)');
   if (!launcherEl || !mq) return () => {};
   const home = launcherEl.parentNode;
   const sync = () => {
@@ -6575,7 +6576,14 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   input.setAttribute('aria-autocomplete', 'list');
   input.setAttribute('aria-controls', results.id);
   input.setAttribute('aria-expanded', 'false');
-  form.append(input, hint, go, results);
+  // The shortcut stands where the button will be, until there is something to run.
+  const keys = h('span', 'ui-command-key');
+  keys.setAttribute('aria-hidden', 'true');
+  const apple = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || '');
+  keys.append(...(apple ? ['⌘', 'K'] : ['Ctrl', 'K']).map((key) => h('kbd', null, key)));
+  const glyph = uiIcon('investigate', { size: 20 });
+  if (glyph) form.append(glyph);
+  form.append(input, hint, keys, go, results);
 
   let dropdownItems = [];
   let dropdownQuery = '';

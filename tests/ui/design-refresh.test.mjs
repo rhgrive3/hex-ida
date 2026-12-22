@@ -68,6 +68,15 @@ test('REG-UI-DESIGN-CONTRAST: text on the ink frame stays readable (WCAG AA)', (
   }
 });
 
+test('REG-UI-DESIGN-CONTRAST: a solid control is readable in both themes and on ink', () => {
+  const css = read('css/tokens.css');
+  const pairs = [...css.matchAll(/--hex-solid:\s*(#[0-9a-f]{6});\s*--hex-solid-text:\s*(#[0-9a-f]{6})/gi)].map((m) => [m[1], m[2]]);
+  assert.equal(pairs.length, 3, 'light, dark by preference, dark by choice');
+  assert.deepEqual(pairs[1], pairs[2]);
+  const token = (name) => css.match(new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, 'i'))[1];
+  for (const [fill, ink] of [...pairs, [token('hex-signal'), token('hex-ink')]]) assert.ok(contrast(ink, fill) >= 4.5, `${ink} on ${fill}`);
+});
+
 test('REG-UI-DESIGN-GRAPH-TITLE: Japanese graph titles are measured at their real width', () => {
   // 「ループの先頭」 is drawn two columns per character; counting it as one per
   // character cut the title off at the edge of its block.

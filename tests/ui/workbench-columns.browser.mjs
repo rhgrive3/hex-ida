@@ -316,7 +316,8 @@ async function frame() {
   for (const [name, width, height, options, wants] of [
     ['desktop', 1440, 900, {}, { top: 145, rows: 1, map: true }],
     ['short desktop', 1366, 768, {}, { top: 145, rows: 1, map: true }],
-    ['small desktop', 1100, 900, {}, { rows: 2 }],
+    ['small desktop', 1100, 900, {}, { top: 145, rows: 1, map: true }],
+    ['tablet on its side', 1024, 768, { hasTouch: true, isMobile: true }, { rows: 1, map: true }],
     ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { rows: 1, map: true }],
   ]) {
     const { page, errors, close } = await open(width, height, options);
@@ -339,7 +340,8 @@ async function frame() {
       assert.ok(box.y <= wants.top, `code starts at ${box.y}`);
       // What a finger needs too keeps its size; what sits beside the code does not.
       for (const node of await page.locator('.ui-bottom-nav .ui-nav-item, #ai-launcher').all()) assert.ok((await node.boundingBox()).height >= 44);
-      for (const node of await page.locator('.ui-code-toolbar .ui-secondary-action:visible').all()) assert.ok((await node.boundingBox()).height <= 32);
+      const strip = await page.locator('.ui-code-toolbar').first().boundingBox();
+      assert.ok(strip.height <= 36, `toolbar ${strip.height}`);
     });
     if (wants.map) await check(`${name}: REG-WORKBENCH-FRAME: the map lights the open function and opens the one pressed`, async () => {
       const lit = () => page.evaluate(() => {
@@ -363,7 +365,10 @@ async function frame() {
       await page.locator('.ai-panel .ai-panel-head').waitFor();
       await page.waitForTimeout(400);
       assert.deepEqual(await overlaps(page), []);
-      assert.equal(await map.isVisible(), false);
+      // What is left still holds the file and the navigation in one row.
+      const [file, chrome] = await Promise.all([page.locator('.titlebar').boundingBox(), page.locator('.ui-product-chrome').boundingBox()]);
+      assert.ok(chrome.y < file.y + file.height - 1 && chrome.x >= file.x + file.width - 1, JSON.stringify({ file, chrome }));
+      assert.ok((await page.locator('.ui-global-command').boundingBox()).width >= 120, 'the search field keeps room for a query');
     });
     if (name === 'small desktop') await check(`${name}: REG-NAV-ICON-LANGUAGE: the navigation keeps its icons in the other language`, async () => {
       await go(page, '/settings');
@@ -380,8 +385,63 @@ async function frame() {
   }
 }
 
+/* REG-WORKBENCH-FRAME below 900px: the analysis card floated over the last
+   instructions; its line now takes the place of the status row. */
+async function narrowFrame() {
+  for (const [name, width, height] of [['phone', 393, 852], ['tablet', 820, 1180], ['phone on its side', 844, 390]]) {
+    const { page, close } = await open(width, height, { isMobile: width < 600 });
+    await check(`${name}: REG-WORKBENCH-FRAME: the analysis line covers neither the code nor the navigation`, async () => {
+      await go(page, `/code/${await address(page, '_main')}`);
+      for (const state of ['running', 'done']) {
+        const boxes = await page.evaluate(async (value) => {
+          const hud = document.getElementById('st-auto');
+          hud.hidden = false;
+          hud.dataset.state = value;
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const box = (selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; };
+          return { hud: box('#st-auto'), code: box('.viewwrap'), nav: box('.ui-bottom-nav') };
+        }, state);
+        const hit = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+        assert.ok(!hit(boxes.hud, boxes.code), `${state}: over the code ${JSON.stringify(boxes)}`);
+        assert.ok(!hit(boxes.hud, boxes.nav), `${state}: over the navigation ${JSON.stringify(boxes)}`);
+        assert.ok(boxes.code.bottom - boxes.code.top >= 90, `${state}: the code keeps its room ${JSON.stringify(boxes)}`);
+      }
+    });
+    await close();
+  }
+}
+
+/* REG-CONTROL-LANGUAGE: every plate of cells is full, so its lines never read
+   as a grey slab, and no control draws a shadow or a second outline. */
+async function controls() {
+  for (const [name, width, height] of [['phone', 393, 852], ['tablet', 820, 1180], ['desktop', 1440, 900]]) {
+    const { page, close } = await open(width, height);
+    await check(`${name}: REG-CONTROL-LANGUAGE: the goals and the steps fill their plates`, async () => {
+      await go(page, '/investigate');
+      await page.locator('.ui-purpose-presets .ui-suggestion').first().waitFor();
+      const holes = await page.evaluate(() => [...document.querySelectorAll('.ui-investigate-hero .ui-goal-suggestions, .ui-mission-steps')].map((plate) => {
+        const last = plate.lastElementChild.getBoundingClientRect(); const box = plate.getBoundingClientRect();
+        return Math.max(box.right - last.right, box.bottom - last.bottom);
+      }));
+      assert.equal(holes.length, 3);
+      for (const hole of holes) assert.ok(hole <= 2, JSON.stringify(holes));
+      assert.equal(await page.locator('.ui-purpose-presets .ui-suggestion').count(), 12);
+    });
+    await check(`${name}: REG-CONTROL-LANGUAGE: controls are flat, an index row fits its height`, async () => {
+      await go(page, '/explorer/functions');
+      await page.locator('.ui-virtual-row').first().waitFor();
+      const state = await page.evaluate(() => ({
+        lifted: [...document.querySelectorAll('.ui-screen button')].filter((n) => /rgba?\([^)]*\) 0px [1-9]/.test(getComputedStyle(n).boxShadow) && !/inset/.test(getComputedStyle(n).boxShadow)).length,
+        spill: [...document.querySelectorAll('.ui-virtual-row')].filter((row) => [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, button')].some((n) => { const a = n.getBoundingClientRect(); const b = row.getBoundingClientRect(); return a.top < b.top - 1 || a.bottom > b.bottom + 1; })).length,
+      }));
+      assert.deepEqual(state, { lifted: 0, spill: 0 });
+    });
+    await close();
+  }
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await findings(); await Promise.all([columns(), narrower(), frame()]); }
+try { await findings(); await Promise.all([columns(), narrower(), frame()]); await Promise.all([narrowFrame(), controls()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;

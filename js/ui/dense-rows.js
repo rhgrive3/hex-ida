@@ -1,6 +1,14 @@
 // @ts-check
 import { uiRoot } from '../ui-root.js';
 
+/** The width and pointer for which css/controls.css sets an index row on one line. */
+const ONE_LINE_ROWS = '(min-width: 900px) and (hover: hover) and (pointer: fine)';
+
+/** Height of a row with a name and an address: beside each other or stacked. */
+export function indexRowHeight() {
+  return typeof matchMedia === 'function' && matchMedia(ONE_LINE_ROWS).matches ? 44 : 64;
+}
+
 /**
  * Height of one row in a dense list: the reader's text size with a mouse, a
  * full touch target with a finger.

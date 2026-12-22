@@ -26,6 +26,9 @@
   --hex-ink-text: #eaf4f0;
   --hex-ink-muted: #9db1a9;
   --hex-signal: #4fe3b2;
+  /* A solid control: the one main action, and whatever is chosen. */
+  --hex-solid: #0e1a17;
+  --hex-solid-text: #ffffff;
 
   --ui-space-1: 4px;
   --ui-space-2: 8px;
@@ -44,7 +47,7 @@
   --ui-line: 1.55;
   --ui-radius-sm: 4px;
   --ui-radius-md: 6px;
-  --ui-radius-lg: 10px;
+  --ui-radius-lg: 8px;
   --ui-shadow: 0 12px 36px rgb(10 26 20 / 0.10);
   --ui-touch: 44px;
   --ui-content: 1120px;
@@ -69,6 +72,8 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    --hex-solid: #e9f2ee;
+    --hex-solid-text: #0b1412;
     --ui-bg: #090e0d;
     --ui-surface: #101816;
     --ui-surface-2: #17221f;
@@ -89,6 +94,8 @@
 }
 
 :root[data-theme="dark"] {
+  --hex-solid: #e9f2ee;
+  --hex-solid-text: #0b1412;
   --ui-bg: #090e0d;
   --ui-surface: #101816;
   --ui-surface-2: #17221f;

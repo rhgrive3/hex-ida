@@ -110,18 +110,25 @@
     -->
     <div class="empty" id="empty">
       <div class="empty-inner">
-        <svg class="empty-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path class="empty-mark-frame" d="M32 4 56.2 18v28L32 60 7.8 46V18z"/><path class="empty-mark-letter" d="M23 21v22M41 21v22M23 32h18"/></svg>
-        <div class="empty-title" data-i18n="empty.title">プログラムの中身を読む</div>
-        <ul class="empty-formats">
-          <li>Mach-O</li><li>ELF</li><li data-i18n="empty.raw">生バイナリ</li><li data-i18n="empty.pseudo">疑似C（ARM64）</li>
-        </ul>
-        <div class="empty-actions">
-          <button class="btn-primary" id="btn-open-welcome" type="button" data-i18n="btn.openFile">ファイルを開く…</button>
-          <button class="btn-secondary" id="btn-sample" type="button" data-i18n="btn.sample">サンプルを開く</button>
+        <div class="empty-lead">
+          <svg class="empty-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path class="empty-mark-frame" d="M32 4 56.2 18v28L32 60 7.8 46V18z"/><path class="empty-mark-letter" d="M23 21v22M41 21v22M23 32h18"/></svg>
+          <div class="empty-title" data-i18n="empty.title">プログラムの中身を読む</div>
+          <ul class="empty-formats">
+            <li>Mach-O</li><li>ELF</li><li data-i18n="empty.raw">生バイナリ</li><li data-i18n="empty.pseudo">疑似C（ARM64）</li>
+          </ul>
+          <div class="empty-actions">
+            <button class="btn-primary" id="btn-open-welcome" type="button" data-i18n="btn.openFile">ファイルを開く…</button>
+            <button class="btn-secondary" id="btn-sample" type="button" data-i18n="btn.sample">サンプルを開く</button>
+          </div>
+          <p class="empty-text" data-i18n-html="empty.text"></p>
+          <p class="empty-drop" data-i18n="empty.drop">ドロップでも開けます</p>
+          <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
         </div>
-        <p class="empty-text" data-i18n-html="empty.text"></p>
-        <p class="empty-drop" data-i18n="empty.drop">ドロップでも開けます</p>
-        <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
+        <!-- _sum_to of the bundled sample, as the app itself shows it. -->
+        <figure class="empty-specimen" aria-hidden="true">
+          <div><span><i>02 00 80 52</i>  <s>mov </s>  w2, #0</span><span><i>21 00 80 52</i>  <s>mov </s>  w1, #1</span><span><i>3F 00 00 6B</i>  <s>cmp </s>  w1, w0</span><span><i>8C 00 00 54</i>  <s>b.gt</s>  0x10000046c</span><span><i>42 00 01 0B</i>  <s>add </s>  w2, w2, w1</span><span class="is-same"><i>21 04 00 11</i>  <s>add </s>  w1, w1, #1</span><span><i>FC FF FF 17</i>  <s>b   </s>  0x100000458</span></div>
+          <div><span><s>while</s> ( v1 &lt;= a1 )</span><span>{</span><span>    t1 = (<s>unsigned int</s>)res + v1;</span><span class="is-same">    v1 += 1u;</span><span>    res = t1;</span><span>}</span></div>
+        </figure>
       </div>
     </div>
 

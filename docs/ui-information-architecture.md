@@ -323,16 +323,30 @@ decide, not the viewport width, so a docked assistant takes its column first:
 The frame around the workbench is the same dark ink (`--hex-ink*`) in both
 themes; whatever is inside reads the ordinary tokens.
 
-- Shell ≥ 1180px: the file and the navigation share one row. Nothing else but
+- Shell ≥ 920px: the file and the navigation share one row, also beside the
+  docked assistant (below 1180px without the wordmark and the icons). Nothing else but
   the function's own head and the pane toolbar stands above the code.
 - Nothing floats over content from 900px up: the assistant button sits in the
   frame, and background analysis reports in a strip along the bottom that takes
-  its height from the page.
+  its height from the page. Below 900px that strip sits on the navigation and
+  takes the place of the status row.
 - The code map (`js/ui/file-map.js`) draws every function on one band under the
   frame and opens the one pressed. It repeats the function list for the pointer,
   so it is hidden from assistive technology.
 - With a mouse, controls beside the code may be 28–34px. Primary navigation and
   the assistant button stay 44px everywhere.
+
+### Controls
+
+`css/controls.css` holds one language for every control:
+
+- Flat surfaces divided by hairlines. Neighbours that belong together (an
+  address's actions, a pane's toolbar, the goals, the steps) share one outline.
+- Solid is the main action of the screen and nothing else. The one a screen is
+  about carries an arrow in a cell of its own.
+- What is current, open or chosen has a line of the signal colour under it.
+- No shadows, glows or gradients on controls. Icons stand only where they are
+  read faster than the word.
 
 ## Code viewer & Mobile Safari rules
 
@@ -360,6 +374,7 @@ css/ux.css        compatibility entrypoint only
   css/shell.css       application/navigation layout
   css/components.css  shared components
   css/theme.css       visual layer (cards, buttons, menus, welcome); after ai/, before mobile
+  css/controls.css    buttons, choices, tabs, plates of cells; after theme
   css/mobile.css      phone/tablet responsive behavior
 css/app.css           workbench application styles
 css/ai/               launcher.css, panel.css, message.css
