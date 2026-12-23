@@ -78,6 +78,6 @@ export function missionSteps(app) {
     { id: 'pseudo', ja: '疑似Cを読む', en: 'Read the pseudocode', done: s.readPseudo },
     { id: 'name', ja: '名前を付ける', en: 'Give it a name', done: hasUserNames(app) },
     { id: 'note', ja: 'メモを書く', en: 'Write a note', done: hasNotes(app) },
-    { id: 'report', ja: 'レポートを書き出す', en: 'Export a report', done: s.report },
+    { id: 'report', ja: 'レポート出力', en: 'Export a report', done: s.report },
   ];
 }

@@ -26,7 +26,6 @@ import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch }
 import { rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
-import { makeSampleFile } from './sample.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { foldShapes } from './shapes.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
@@ -138,6 +137,11 @@ export async function buildRecognitionState({
   const total = sym.functionCount || 0;
   const count = Math.min(total, max);
   const functions = new Array(count);
+  // REG-RECOGNITION-SPARSE: ranking only reads the empty input lists.
+  // Reuse them until the fingerprint layer creates the public records.
+  const empty = Object.freeze([]);
+  const emptyMetadata = Object.freeze({});
+  const emptySemantic = Object.freeze({ writes:empty, thresholds:empty });
   for (let i = 0; i < count; i++) {
     if (!isCurrent()) return null;
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
@@ -146,9 +150,9 @@ export async function buildRecognitionState({
     const swiftName = name && /^(.*)::method_(\d+)$/.exec(name);
     functions[i] = {
       address, name, size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0,
-      objc: owner?.className ? { class: owner.className } : {},
-      swift: swiftName ? { typeDescriptor: swiftName[1] } : {},
-      strings: [], calls: [], imports: [], semantic: { writes: [], thresholds: [] }, fieldAccessShape: [],
+      objc: owner?.className ? { class: owner.className } : emptyMetadata,
+      swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
+      strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
     };
     if ((i & 8191) === 8191) await Promise.resolve();
   }
@@ -3997,10 +4001,19 @@ export class App {
 
   /** 練習用のサンプルをその場で組み立てて開く。 */
   async openSample() {
+    // #2622: the practice binary is optional. A later file open must win
+    // even if the first dynamic import is still fetching its module.
+    const sequence = this._openSequence;
+    const stale = () => sequence !== this._openSequence || this._lifecycleController?.signal?.aborted;
+    let opened = false;
     try {
+      const { makeSampleFile } = await import('./sample.js');
+      if (stale()) return;
       const file = makeSampleFile();
+      opened = true;
       await this.openFile(file, { sample: true });
     } catch (err) {
+      if (!opened && stale()) return;
       alertDialog(t('err.openTitle'), friendly(err && err.message));
     }
   }
@@ -4029,13 +4042,7 @@ export class App {
     this.navigation.reset(region ? this.navigationEntry(region.vmAddr, pick('解析の開始', 'Analysis start')) : null);
 
     if (canDisassemble) {
-      this.backend.probe().catch((err) => {
-        if (epoch !== this.backend.gen || (err && err.stale)) return;
-        this.store.set({ canDisassemble: false, displayMode: 'hex' });
-        this.viewer.setMode('hex');
-        this.updateChrome();
-        alertDialog(t('err.engineTitle'), friendly(err.message));
-      });
+      if (mode === 'asm') this._probeDisassembler();
     } else if (slice && slice.info) {
       toast(t('err.notArm64', { arch: arch || pick('このファイル', 'This binary') }));
     }
@@ -4622,17 +4629,46 @@ export class App {
     if (!silent) toast(region.name);
   }
 
+  // REG-CAPSTONE-LAZY-PROBE: the probe starts the disassembler engine (Capstone,
+  // 3.6 MB), so run it when assembly is shown, not when a file opens in hex view.
+  // Test: tests/capstone-lazy-load.test.mjs.
+  _probeDisassembler() {
+    const epoch = this.backend.gen;
+    this._disassemblerFailedGen = null;
+    this.backend.probe().catch((err) => {
+      if (epoch !== this.backend.gen || (err && err.stale)) return;
+      this._disassemblerFailedGen = epoch;
+      this.store.set({ canDisassemble: false, displayMode: 'hex' });
+      this.viewer.setMode('hex');
+      this.updateChrome();
+      alertDialog(t('err.engineTitle'), friendly(err.message));
+    });
+  }
+
   setMode(mode) {
     if (mode !== 'asm' && mode !== 'hex') return;
+    // A failed engine load is not a missing capability: asking for assembly
+    // again retries it instead of blaming the architecture of the file.
+    if (mode === 'asm' && this._disassemblerFailedGen != null
+      && this._disassemblerFailedGen === this.backend.gen) {
+      // REG-CAPSTONE-REGION-RETRY (capstone-lazy-load.test.mjs): selectRegion
+      // copied the temporary failure into the region while hex view was active.
+      // CodeViewer.wantAsm reads this flag synchronously during setMode.
+      const region = this.store.get('currentRegion');
+      if (region) region.disasm = true;
+      this.store.set({ canDisassemble: true });
+    }
     if (mode === 'asm' && !this.store.get('canDisassemble')) {
       const arch = this.store.get('architecture') || pick('このファイル', 'This binary');
       alertDialog(t('err.disasmTitle'), t('err.arm64Only', { arch }));
       return;
     }
     this.preferredMode = mode;
+    const showsAssembly = mode === 'asm' && this.store.get('displayMode') !== 'asm';
     this.store.set({ displayMode: mode });
     this.viewer.setMode(mode);
     this.updateModeUI();
+    if (showsAssembly) this._probeDisassembler();
     if (!this._applyingDelta) this.scheduleDeltaSave();
   }
 

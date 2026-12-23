@@ -15,6 +15,7 @@ on:
       - 'docs/ai-integration-contract.md'
       - 'docs/ai-quality-gate.md'
       - '.github/workflows/ai-eval-contract.yml'
+      - 'scripts/ci/lanes/ai-eval-contract.sh'
   workflow_dispatch:
 
 permissions:
@@ -34,15 +35,5 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Validate workflow trigger coverage
-        run: node tests/ai-eval/workflow-trigger.mjs
-      - name: Validate AI evaluation corpus
-        run: node tests/ai-eval/selftest.mjs
-      - name: Exercise grader with example trace
-        run: node tests/ai-eval/grade.mjs tests/ai-eval/results.example.jsonl /tmp/ai-eval-report.json
-      - name: Ensure release mode rejects an incomplete corpus
-        run: |
-          if node tests/ai-eval/grade.mjs tests/ai-eval/results.example.jsonl /tmp/ai-eval-partial.json --require-all; then
-            echo 'Expected --require-all to reject a one-case trace.' >&2
-            exit 1
-          fi
+      - name: Run AI evaluation contract
+        run: bash scripts/ci/lanes/ai-eval-contract.sh

@@ -1,3 +1,4 @@
+#include "decompiler/ir/ir_subscript.hpp"
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
@@ -214,6 +215,68 @@ static DisplayCcmpCset match_display_ccmp_cset(const IrInst* insts, uint32_t cou
   p.flag = id;
   p.fallback = ((kConditionMasks[cc] >> imm->imm) & 1u) != 0u;
   return p;
+}
+
+// REG-IR-LIBC-PROTOTYPES (test_known_c_library_declarations): malloc's
+// X0 can be used as either a pointer or an integer. The C declaration is
+// void *malloc(size_t) in both cases. A symbol spelling alone, a user
+// prototype or caller-inferred arity cannot establish this contract.
+static const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
+                                        uint32_t argc, const CType& result) {
+  using Class = hex::abi::AbiClass;
+  using Return = hex::decomp::ir::CallReturnKind;
+  if (!site.library_proto || !site.has_arg_proto() || !site.ret_declared ||
+      site.proto_inferred || site.callee_inferred || site.abi.uses_x8_sret) return nullptr;
+
+  static constexpr auto ptr = CType::ptr_to(CType::void_t());
+  static constexpr auto cptr = [] { auto t = ptr; t.is_const = 1u; return t; }();
+  static constexpr auto str = CType::custom("char", 8u, 1u);
+  static constexpr auto cstr = [] { auto t = str; t.is_const = 1u; return t; }();
+  static constexpr auto i32 = CType::i(32u);
+  // Keep the LP64 width for the IR, and the compiler's actual size_t
+  // spelling for hosted C (uint64_t need not be the same typedef).
+  static constexpr auto size = [] { auto t = CType::u(64u); t.custom_name = "__SIZE_TYPE__"; return t; }();
+  static constexpr CType sizes[] = {size, size};
+  static constexpr CType resize[] = {ptr, size};
+  static constexpr CType text[] = {cstr, cstr, size};
+  static constexpr CType compare[] = {cptr, cptr, size};
+  static constexpr CType copy[] = {ptr, cptr, size};
+  static constexpr CType fill[] = {ptr, i32, size};
+  static constexpr CType string_copy[] = {str, cstr, size};
+  static constexpr struct { hex::StringView name; CFuncSig sig; } signatures[] = {
+      {"malloc", {ptr, sizes, 1}}, {"calloc", {ptr, sizes, 2}},
+      {"aligned_alloc", {ptr, sizes, 2}}, {"realloc", {ptr, resize, 2}},
+      {"free", {CType::void_t(), resize, 1}},
+      {"strlen", {size, text, 1}}, {"puts", {i32, text, 1}},
+      {"printf", {i32, text, 1, true}},
+      {"strcmp", {i32, text, 2}}, {"strncmp", {i32, text, 3}},
+      {"memcmp", {i32, compare, 3}}, {"memcpy", {ptr, copy, 3}},
+      {"memmove", {ptr, copy, 3}}, {"memset", {ptr, fill, 3}},
+      {"strcpy", {str, string_copy, 2}}, {"strncpy", {str, string_copy, 3}},
+  };
+  for (const auto& entry : signatures) {
+    if (entry.name != name) continue;
+    const auto& sig = entry.sig;
+    if (sig.is_variadic != site.is_variadic ||
+        (sig.is_variadic ? site.fixed_param_count != sig.param_count || argc < sig.param_count
+                         : argc != sig.param_count) ||
+        site.arg_count < sig.param_count) return nullptr;
+    for (uint32_t i = 0; i < sig.param_count; ++i) {
+      const auto& arg = site.abi.args[i];
+      const auto& type = sig.param_types[i];
+      if (arg.param_index != static_cast<int32_t>(i) || arg.is_aggregate || arg.is_variadic_anonymous ||
+          arg.abi_class != (type.ptr_depth ? Class::POINTER : Class::INTEGER) ||
+          arg.bits != (type.ptr_depth ? 64u : type.width_bits)) return nullptr;
+    }
+    if (sig.ret_type.equals(CType::void_t()))
+      return site.abi.ret.kind == Return::VOID && result.equals(CType::void_t()) ? &sig : nullptr;
+    if (site.abi.ret.kind != Return::GPR1 || site.abi.ret.is_aggregate ||
+        site.abi.ret.bits != (sig.ret_type.ptr_depth ? 64u : sig.ret_type.width_bits) ||
+        (!result.ptr_depth && result.kind != CTYPE_PTR && result.kind != CTYPE_UINT &&
+         result.kind != CTYPE_INT)) return nullptr;
+    return &sig;
+  }
+  return nullptr;
 }
 
 static inline CType ctype_from_ir_inst(const IrInst& ins) {
@@ -652,6 +715,7 @@ struct LoweringCtx {
   const SparseInstMap<PtrAccessInfo>* ptr_accesses = nullptr;
   const SparseInstMap<MagicDivMatch>* magic_divs = nullptr;
   const IrNameTable* name_table = nullptr;
+  hex::til::TilView til_view = hex::til::TilView::empty();
   const hex::decompiler::UserDecompileContext* user_ctx = nullptr;
   const LoweredCallInfo* lowered_calls = nullptr;
   uint32_t lowered_call_count = 0u;
@@ -1438,6 +1502,25 @@ struct LoweringCtx {
     if (const PromotedStackSlot* slot = find_stack_slot(addr_val)) {
       return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
     }
+    // REG-SSA-MIXED-SIGN: LD{R,UR}S* from an inferred unsigned array
+    // uses the existing aligned slot, then casts its *value* to signed.
+    // Stores require a writable lvalue. Never apply to declared types,
+    // pointer loads, FP lanes or expressions with an uncertain base type.
+    // See test_ir_c_semantics_native and ir-subscript-proof.py.
+    const auto signed_slot = [&](CExpr* base, uint32_t id, uint32_t offset) -> CExpr* {
+      if (for_store || !is_signed || is_fp || elem_ty_override || !types ||
+          id >= inst_count || types->source_of(id) != TypeSource::INFERRED ||
+          !base || base->kind != CEXPR_VAR || base->type.ptr_depth != 1u ||
+          base->type.kind != CTYPE_UINT) return nullptr;
+      const unsigned bits = signed_load_cast_bits(mem_bytes, base->type.width_bits);
+      if (!bits || offset % mem_bytes != 0u) return nullptr;
+      const auto width = static_cast<uint8_t>(bits);
+      CExpr* val = offset == 0u
+          ? builder->make_deref(base, CType::u(width), pc, blk)
+          : builder->make_index(base, builder->make_const_int(offset / mem_bytes, CType::u(64u),
+                                false, false, pc, blk), CType::u(width), pc, blk);
+      return required_cast(CType::i(width), val, pc, blk);
+    };
     const auto original_byte_lvalue = [&]() {
       CExpr* addr = widen_int_for_ptr_cast(build_val_expr(addr_val, depth + 1u), pc, blk, addr_val);
       CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
@@ -1469,9 +1552,50 @@ struct LoweringCtx {
     }
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses->get(inst_idx);
-      // Array recognition strips index extensions. Lower the original
-      // byte address rather than indexing by the full register value.
-      if (pa.index_unwrapped) return original_byte_lvalue();
+      // REG-IR-WINDEX: verify the actual address DAG. The pointer summary
+      // alone cannot distinguish W extensions from byte or halfword ones.
+      if (pa.index_unwrapped || (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.field_offset < 0)) {
+        if (addr_val >= inst_count || pa.base_val >= inst_count || pa.elem_bytes != mem_bytes ||
+            elem_ty.ptr_depth || (elem_ty.kind != CTYPE_INT && elem_ty.kind != CTYPE_UINT) ||
+            elem_ty.width_bits != mem_bytes * 8u) return original_byte_lvalue();
+        const IrInst& add = insts[addr_val];
+        if (add.op != OP_ADD || add.width != 64 || add.src0 != pa.base_val ||
+            add.src1 >= inst_count) return original_byte_lvalue();
+        const IrInst& offset = insts[add.src1];
+        SubscriptPlan plan = kByteAddress;
+        if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.scale == mem_bytes && pa.index_val < inst_count) {
+          unsigned shift = 0;
+          const IrInst* ext = &offset;
+          if (offset.op == OP_SHL) {
+            if (offset.width != 64 || offset.src0 >= inst_count || offset.src1 >= inst_count ||
+                insts[offset.src1].op != OP_CONST || insts[offset.src1].imm > 3)
+              return original_byte_lvalue();
+            shift = static_cast<unsigned>(insts[offset.src1].imm);
+            ext = &insts[offset.src0];
+          }
+          if (ext->op == (pa.index_signed ? OP_SEXT : OP_ZEXT) && ext->width == 64 &&
+              ext->src0 == pa.index_val && ext->imm <= 64 && pa.field_offset == 0)
+            plan = subscript_plan(mem_bytes, shift, static_cast<unsigned>(ext->imm), pa.index_signed, 0);
+        } else if (pa.kind == PTR_EXPR_STRUCT_FIELD && offset.op == OP_CONST &&
+                   offset.width == 64 && offset.imm == static_cast<uint64_t>(pa.field_offset)) {
+          plan = subscript_plan(mem_bytes, 0, 0, false, pa.field_offset);
+        }
+        if (plan == kByteAddress) return original_byte_lvalue();
+        CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+        if (!base || base->kind == CEXPR_CONST_INT || ptr_needs_cast(base->type, elem_ty, for_store))
+          return original_byte_lvalue();
+        CExpr* idx = nullptr;
+        if (plan == kPreviousSlot) {
+          const int64_t slot = negative_subscript(pa.field_offset, mem_bytes);
+          idx = builder->make_const_int(static_cast<uint64_t>(slot), CType::i(64u), true, false, pc, blk);
+        } else {
+          CExpr* raw = build_val_expr(pa.index_val, depth + 1u);
+          if (!raw || pointer_index(raw) || (raw->type.kind != CTYPE_INT && raw->type.kind != CTYPE_UINT) ||
+              (raw->type.width_bits != 32 && raw->type.width_bits != 64)) return original_byte_lvalue();
+          idx = required_cast(plan == kSxtwIndex ? CType::i(32u) : CType::u(32u), raw, pc, blk);
+        }
+        return builder->make_index(base, idx, elem_ty, pc, blk);
+      }
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         uint32_t base_id = pa.base_val;
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
@@ -1535,9 +1659,17 @@ struct LoweringCtx {
         return builder->make_deref(typed_ptr, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
+        if (pa.field_offset > 0xffffffffLL) return original_byte_lvalue();
         const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
         const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+        if (!fname && base && types && !til_view.is_empty() && is_struct_ptr_type(base->type)) {
+          const IrType bt = types->type_of(pa.base_val);
+          if (bt.til_tid >= TIL_CORE_MIN) {
+            fname = resolve_ir_til_field_name(til_view, bt, base->type, off32, elem_ty, 0u);
+            if (!fname) return original_byte_lvalue();
+          }
+        }
         if (fname && fname[0] != '\0') {
           CExpr* field_base = strip_const_ptr_for_store(base);
           return builder->make_field(field_base, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
@@ -1549,6 +1681,7 @@ struct LoweringCtx {
           const uint32_t fn = format_prefixed_hex("field_0x", static_cast<uint64_t>(pa.field_offset), fbuf, sizeof(fbuf));
           return builder->make_field(field_base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
         }
+        if (CExpr* load = signed_slot(base, pa.base_val, off32)) return load;
         // Uniformly typed scalar/void** pointer with non-negative aligned element offset:
         // emit `*base` (offset 0) or `base[k]` (offset k * sizeof(T)) directly.
         if (base != nullptr && base->kind != CEXPR_CONST_INT &&
@@ -1577,17 +1710,41 @@ struct LoweringCtx {
         return builder->make_deref(p, elem_ty, pc, blk);
       }
       if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.base_val != kNoVal && pa.index_val != kNoVal) {
-        const char* fname = (pa.field_offset >= 0LL)
-                                ? resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val,
-                                                               static_cast<uint32_t>(pa.field_offset))
-                                : nullptr;
+        if (pa.field_offset < 0LL || pa.field_offset > 0xffffffffLL) return original_byte_lvalue();
+        const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
+        const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
+        CExpr* base = nullptr;
+        uint32_t til_stride = 0u;
+        if (!fname && types && !til_view.is_empty() && pa.scale > 0u) {
+          const IrType bt = types->type_of(pa.base_val);
+          if (bt.til_tid >= TIL_CORE_MIN) {
+            base = build_val_expr(pa.base_val, depth + 1u);
+            if (base && is_struct_ptr_type(base->type))
+              fname = resolve_ir_til_field_name(til_view, bt, base->type, off32, elem_ty, pa.scale);
+            til_stride = reversible_til_stride(pa.scale);
+            if (!fname || !til_stride) return original_byte_lvalue();
+          }
+        }
         if (fname && fname[0] != '\0') {
-          CExpr* base = strip_const_ptr_for_store(build_val_expr(pa.base_val, depth + 1u));
+          base = strip_const_ptr_for_store(base ? base : build_val_expr(pa.base_val, depth + 1u));
           CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
           if (pointer_index(idx)) return original_byte_lvalue();
           // Review 4906177388: `base[idx].field` indexes with the same
           // register as the array form and needs the same normalization.
-          idx = signed_subscript(normalize_address_index(idx, pa.index_val, pc, blk), pc, blk);
+          idx = normalize_address_index(idx, pa.index_val, pc, blk);
+          // PR #10139: X1=0x1000000000000001, LSL #4 selects element 1.
+          // Scale in unsigned 64 bits *before* interpreting the displacement
+          // as signed. The checked stride divides it exactly, including for
+          // negative offsets (test_ir_type_env_native, ir-subscript-proof.py).
+          if (til_stride > 1u) {
+            const CType u64 = CType::u(64u), i64 = CType::i(64u);
+            CExpr* bytes = builder->make_binary(CBIN_MUL, required_cast(u64, idx, pc, blk),
+                builder->make_const_int(til_stride, u64, false, false, pc, blk), u64, pc, blk);
+            idx = builder->make_binary(CBIN_DIV, required_cast(i64, bytes, pc, blk),
+                builder->make_const_int(til_stride, i64, true, false, pc, blk), i64, pc, blk);
+          } else {
+            idx = signed_subscript(idx, pc, blk);
+          }
           CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
           return builder->make_field(elem, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      false, elem_ty, pc, blk);
@@ -1595,6 +1752,7 @@ struct LoweringCtx {
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
+    if (CExpr* load = signed_slot(ptr, addr_val, 0u)) return load;
     if (ptr && (ptr->kind == CEXPR_CONST_INT || ptr_needs_cast(ptr->type, elem_ty, for_store))) {
       ptr = builder->make_cast(CType::ptr_to(elem_ty), widen_int_for_ptr_cast(ptr, pc, blk, addr_val), pc, blk);
     }
@@ -3475,6 +3633,11 @@ struct LoweringCtx {
     CExpr* call_e = builder->make_call(direct_callee, arg_buf, argc, direct_ret, ins.pc, ins.block);
     if (call_e) {
       call_e->call_sig = direct_call_sig;
+      if (site && !fail_closed_unproto_decl) {
+        if (const auto* sig = library_signature(*site, direct_callee, argc, direct_ret)) {
+          call_e->call_sig = sig;
+        }
+      }
       if (fail_closed_unproto_decl) {
         call_e->flags |= kCExprFlagNoUnprotoDecl;
       }
@@ -9737,6 +9900,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     probe.self_addr = input.code_begin;
     probe.self_addr_known = input.code_end > input.code_begin;
     probe.user_ctx = input.user_ctx;
+    probe.til_view = input.til_view;
 
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const IrInst& ins = input.insts[i];
@@ -10331,6 +10495,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.magic_divs = magic_divs;
   lctx.name_table = &name_table;
   lctx.user_ctx = input.user_ctx;
+  lctx.til_view = input.til_view;
   lctx.lowered_calls = lowered_calls;
   lctx.lowered_call_count = lowered_count;
   lctx.materialized = materialized;

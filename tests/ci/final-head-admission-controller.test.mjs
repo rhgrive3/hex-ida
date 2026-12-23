@@ -600,6 +600,37 @@ test('all admission writers share the exact-head lock and status events remain l
   assert.match(workflow, /name: Final head admission \/ read-only planner/);
 });
 
+// CI-ADMISSION-MAIN-NOISE: the trigger filter drops default-branch noise. Each
+// dropped event must be one that could not have revoked a published success.
+test('default-branch events are dropped at the trigger without skipping any PR revocation', () => {
+  const events = fs.readFileSync(new URL('../../.github/workflows/final-head-admission-events.yml', import.meta.url), 'utf8');
+  const trigger = events.slice(events.indexOf('  workflow_run:'), events.indexOf('\npermissions:'));
+  assert.match(trigger, /^    branches-ignore: \[main\]$/m);
+  assert.match(trigger, /^    types: \[in_progress, completed\]$/m, 'first attempts can start after a success too');
+  const condition = events.slice(events.indexOf('    if: >-'), events.indexOf('    concurrency:'));
+  const statusClause = condition.slice(condition.indexOf("event_name == 'status'"), condition.indexOf("|| github.event_name == 'pull_request_review'"));
+  assert.match(statusClause, /&& !contains\(github\.event\.branches\.\*\.name, github\.event\.repository\.default_branch\)\)/);
+  assert.doesNotMatch(condition, /pending/, 'pending statuses must still revoke an earlier success');
+});
+
+test('a head branch named like the default branch is never admitted', async () => {
+  // workflow_run events of a fork PR from its own `main` are ignored by the
+  // trigger filter, so a published success could not be revoked live.
+  const forkMain = openPr();
+  forkMain.head = { ...forkMain.head, ref: 'main' };
+  const previous = status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T2, 'github-actions[bot]');
+  for (const statuses of [greenStatuses(), [...greenStatuses(), previous]]) {
+    const fake = fakeGithub({ pr: forkMain, statusesSeq: [statuses], checksSeq: [greenChecks()] });
+    await runTestController({ github: fake.github, context: ctx('schedule'), core: quietCore });
+    assert.deepEqual(fake.published.map((item) => item.state), ['pending']);
+  }
+  const named = openPr();
+  named.head = { ...named.head, ref: 'feature/main' };
+  const fake = fakeGithub({ pr: named, statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  await runTestController({ github: fake.github, context: ctx('schedule'), core: quietCore });
+  assert.deepEqual(fake.published.map((item) => item.state), ['success']);
+});
+
 test('review blocker arriving during confirmation prevents stale admission success', async () => {
   const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()],
     reviewsSeq: [[], [{ id: 1, state: 'CHANGES_REQUESTED', user: {login: 'reviewer'}, submitted_at: T1, commit_id: HEAD }]] });

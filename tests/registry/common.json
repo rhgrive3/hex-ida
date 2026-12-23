@@ -32,6 +32,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/capstone-lazy-load.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/reg-named-global-storage.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",
@@ -228,12 +233,7 @@
     {
       "path": "tests/audit-abi-backend-worker-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - 4. panels-base.js has no broken no-arg cancelSearch() calls and guards showFunctionSummary & showStrings",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-binary-loaders-fixes.test.mjs",
@@ -406,12 +406,7 @@
     {
       "path": "tests/audit-swarm-eval-harness.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - run-exebench --merge validates receipt id, opt, and provenance.git SHA consistency",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/audit-swarm-js-boundary.test.mjs",
@@ -566,7 +561,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 4 - \u00a71.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
+        "reason": "not ok 4 - §1.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
@@ -1112,7 +1107,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 2 - WS-1: ARM64 general emitter \u2014 LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
+        "reason": "not ok 2 - WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
@@ -1148,6 +1143,11 @@
       }
     },
     {
+      "path": "tests/wasm-size-opt-levels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/dwarf-and-rename-wiring.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1163,12 +1163,30 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/explicit-dom-anchors.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/listing-note-cache-branch-targets.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
     {
       "path": "tests/ui/assistant-lazy-panels-rejection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/design-refresh.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
+      "path": "tests/ui/design-refresh.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1184,6 +1202,16 @@
     },
     {
       "path": "tests/ui/fewer-steps-frequent-tasks.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/file-map.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/finding-to-code.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1231,6 +1259,14 @@
       "path": "tests/ui/review-fixes-ui.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/workbench-columns.browser.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/evidence-calib-hygiene.test.mjs",
@@ -1633,12 +1669,7 @@
     {
       "path": "tests/ida-supremacy-dwarf-structs.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ida-supremacy-expr-names.test.mjs",
@@ -5661,12 +5692,7 @@
     {
       "path": "tests/issues-2117.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "TypeError: Words.pairedOffset is not a function",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-245-298.mjs",
@@ -19168,6 +19194,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/wasm-bridge-decode-views.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-c2-c3-c5-perfection.test.mjs",
       "runner": "node-test",
       "lane": "pr-full",
@@ -19220,12 +19251,7 @@
     {
       "path": "tests/wasm-loader-init-order.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - discovers all 34 js/ files referencing getHexEngineExports (1 canonical loader + 33 callers)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-memory-detached-view-regression.test.mjs",
@@ -19255,22 +19281,12 @@
     {
       "path": "tests/wasm-phase11-ida-webs-full-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase12-ida-frame-full-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-phase13-ida-pointers-full-parity.test.mjs",
@@ -19285,12 +19301,7 @@
     {
       "path": "tests/wasm-phase3-ida-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-phase6-ida-structure-parity.test.mjs",
@@ -19350,12 +19361,7 @@
     {
       "path": "tests/wasm-streaming-loader.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - scripts/build-wasm.mjs template and index.html include streaming preload support",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-trap-recovery-and-engine-fixes.test.mjs",
@@ -19366,6 +19372,11 @@
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
+    },
+    {
+      "path": "tests/wasm-trap-recovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-vtable-scanner.test.mjs",
