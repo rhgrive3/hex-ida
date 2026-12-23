@@ -937,15 +937,15 @@ export class InvestigationService {
 
   collectShapes(options = {}) {
     const epoch = this.#syncEpoch();
-    if (options.autoWasm) {
-      if (!this.app.ensureAutoShapes) return Promise.resolve(null);
-      return this.#shared(`autoShapes:${epoch}`, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
-    }
-    if (this.app.shapes) return Promise.resolve(this.app.shapes);
-    const sharedKey = `shapes:${epoch}`;
+    if (!options.autoWasm && this.app.shapes) return Promise.resolve(this.app.shapes);
+    const sharedKey = options.autoWasm ? `autoShapes:${epoch}` : `shapes:${epoch}`;
     const settled = this.shared.get(sharedKey);
     if (settled?.settled && (settled.value == null || settled.value.complete === false)) {
       this.shared.delete(sharedKey);
+    }
+    if (options.autoWasm) {
+      if (!this.app.ensureAutoShapes) return Promise.resolve(null);
+      return this.#shared(sharedKey, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
     }
     return this.#shared(sharedKey, (signal) => {
       const optionsObj = {

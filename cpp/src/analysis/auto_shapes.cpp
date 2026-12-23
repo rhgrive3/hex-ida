@@ -220,6 +220,14 @@ bool rate(Shape* r,unsigned n,unsigned m) {
 extern "C" HEX_WASM_EXPORT("hex_auto_shapes")
 HexStatus hex_auto_shapes(void* ptr,uint32_t bytes,uint32_t cmd,uint32_t n,uint32_t m) {
   if (!valid(ptr,bytes) || !n || m > 200000) return HEX_ERR_INVALID_ARG;
+  if (cmd == 3 && n == 1 && !m && bytes == 8*sizeof(uint32_t)) {
+    // Transport flags: missing, cancelled, capped, unsupported, partial
+    // scan, partial worker coverage. Only complete scans are reusable.
+    auto* flags = static_cast<uint32_t*>(ptr);
+    flags[6] = !(flags[0] || flags[1] || flags[2] || flags[3] || flags[4] || flags[5]);
+    flags[7] = flags[3] ? 1 : flags[2] ? 2 : flags[1] ? 3 : 0;
+    return HEX_OK;
+  }
   if (cmd <= 1 && n <= 4096 && bytes == n*sizeof(Fold)+m*sizeof(Event))
     return fold(static_cast<Fold*>(ptr),n,m,cmd) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 2 && n <= 29000 && bytes == n*sizeof(Shape)+m*16)

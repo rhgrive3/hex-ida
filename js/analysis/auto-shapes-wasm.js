@@ -89,10 +89,14 @@ function reduce(scan, out, amount) {
 }
 export function foldAutoShapes(scan) {
   const out = new Map();
+  const flags = new Uint32Array([+(scan == null), +!!scan?.cancelled, +!!scan?.capped,
+    +!!scan?.unsupported, +(scan?.complete === false), +(scan?.completeness?.complete === false), 0, 0]);
+  send(flags, 3, 1, 0);
+  const reasons = [null, 'unsupported-architecture', 'capped', 'cancelled'];
   Object.defineProperties(out,{
-    complete:{value:!scan?.capped && !scan?.unsupported && scan?.complete !== false && scan?.completeness?.complete !== false, configurable:true},
+    complete:{value:!!flags[6], configurable:true},
     capped:{value:!!scan?.capped, configurable:true}, unsupported:{value:scan?.unsupported === true, configurable:true},
-    incompleteReason:{value:scan?.incompleteReason || (scan?.unsupported ? 'unsupported-architecture' : scan?.capped ? 'capped' : null), configurable:true},
+    incompleteReason:{value:scan?.incompleteReason || reasons[flags[7]], configurable:true},
   });
   if (scan?.count && !scan.unsupported) {
     reduce(scan,out,false);

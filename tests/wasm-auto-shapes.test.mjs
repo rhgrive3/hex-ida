@@ -28,3 +28,31 @@ test('object identity, transfers, clamps, duplicate sites, opposite roles and tr
     }
   }
 });
+
+test('automatic shape cache retries cancelled and partial worker scans without using manual shapes', async () => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const { App } = await import('../js/app.js');
+  const scans = [{cancelled:true}, {count:0, capped:true}, {count:0, completeness:{complete:false}}, {count:0}];
+  let calls = 0;
+  const app = {
+    backend: { gen:1, async valueShapes(id, progress, automatic) {
+      assert.equal(automatic, true);
+      return scans[calls++];
+    } },
+    store: { get: () => null }, codeRegion: () => ({id:1}),
+    shapes:new Map(), ensureAutoShapes:App.prototype.ensureAutoShapes,
+    ensureShapes() { assert.fail('unexpected manual scan'); },
+  };
+  const service = new InvestigationService(app);
+  const read = () => service.collectShapes({autoWasm:true});
+  assert.equal(await read(), null);
+  const capped = await read();
+  assert.equal(capped.complete, false);
+  assert.equal(capped.incompleteReason, 'capped');
+  assert.equal((await read()).complete, false);
+  const [a,b] = await Promise.all([read(),read()]);
+  assert.equal(a.complete, true);
+  assert.equal(a,b);
+  assert.equal(await read(),a);
+  assert.equal(calls,4);
+});

@@ -1739,10 +1739,10 @@ export class App {
     const epoch = this.backend.gen;
     const { foldAutoShapes, isAutoShapes } = await import('./analysis/auto-shapes-wasm.js');
     if (epoch !== this.backend.gen) return null;
-    if (isAutoShapes(this.shapes)) return this.shapes;
+    if (isAutoShapes(this.shapes) && this.shapes.complete) return this.shapes;
     const scan = await this.backend.valueShapes(region.id,
       p => onProgress?.({ phase: 'shapes', done: p.done, all: p.all }), true);
-    if (epoch !== this.backend.gen || scan?.cancelled) return null;
+    if (epoch !== this.backend.gen || !scan || scan.cancelled) return null;
     this.shapes = foldAutoShapes(scan);
     return this.shapes;
   }
