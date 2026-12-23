@@ -788,7 +788,6 @@
     // #5084: the planner supplies BigUint64Array boundaries. Let the JS
     // validator handle other iterables (including malformed elements) before
     // any BigInt coercion can turn them into a different boundary.
-    if (isCancelled?.()) return { cancelled:true, __transfer:[] };
     const session = chunkWords > 0 && chunkWords <= MAX_KIND_WORDS
       && (ctx.incomingForwardTargets == null || ctx.incomingForwardTargets instanceof BigUint64Array)
       && (loopKillAddrs == null || loopKillAddrs instanceof BigUint64Array)
@@ -800,7 +799,12 @@
           ? [...fnStarts, ...ctx.incomingForwardTargets] : fnStarts,
         entryKills,
       });
-    if (ctx.autoWasm && chunkWords && !session) throw new Error('AUTO_WASM_REQUIRED: program_scan');
+    // REG-SCAN-BATCH: always dispose an acquired session via finally. If no
+    // session was acquired, cancellation still precedes an engine error.
+    if (ctx.autoWasm && chunkWords && !session) {
+      if (isCancelled?.()) return { cancelled:true, __transfer:[] };
+      throw new Error('AUTO_WASM_REQUIRED: program_scan');
+    }
     if (session) {
       try {
         for (let pos = chunkStart; pos < chunkEnd && !budgetCapped;) {

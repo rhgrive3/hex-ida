@@ -28,7 +28,7 @@ const STP = 0xa9bf7bfd, LDP = 0xa8c17bfd, FRAME = 0x910003fd;
 const ADRP = 0x90000000, ADD = 0x91002000, LOAD = 0xf9400000;
 const base = 0x100000000n;
 
-async function discover(bridge, limit = 400000, cancel = false) {
+async function discover(bridge, limit = 400000, cancel = false, autoWasm = false) {
   const w = loadWorker(bridge);
   const words = new Uint32Array(768).fill(NOP);
   words.set([0x94000008, 0x94000000, 0x54000060, 0x14000003, LOAD, RET, STP, FRAME, RET]);
@@ -50,6 +50,7 @@ async function discover(bridge, limit = 400000, cancel = false) {
   w.codeSize = BigInt(words.byteLength);
   w.limit = limit;
   w.cancel = cancel;
+  w.autoWasm = autoWasm;
   const result = await vm.runInContext(`(async () => {
     file = binary;
     fileSize = BigInt(file.size);
@@ -65,7 +66,7 @@ async function discover(bridge, limit = 400000, cancel = false) {
     regions.set(code.id, code);
     slices = [slice];
     if (cancel) cancelledRequests.add('0:1');
-    const result = await handle({t:'guessFunctions', regionId:'code', limit, requestId:1, epoch:0});
+    const result = await handle({t:'guessFunctions', regionId:'code', autoWasm, limit, requestId:1, epoch:0});
     if (cancel) return {cancelled:result.cancelled, cacheSize:__metaReadCacheByReq.size};
     const ev = await __functionEvidence(code, slice, 2, limit, 0);
     for (const [key, value] of Object.entries(ev)) {
@@ -98,6 +99,9 @@ test('REG-DISCOVERY-WINDOW: classic worker sparse scans preserve open windows, r
   const before = domains.map(d => getWasmCallCount(d));
   const batch = { ...engine, DISCOVERY_SCAN_WORDS:64 };
   assert.deepEqual(await discover(batch), expected);
+  const decisions = getWasmCallCount('function_decisions');
+  assert.deepEqual(await discover(batch, 400000, false, true), expected);
+  assert.ok(getWasmCallCount('function_decisions') >= decisions+2);
   domains.forEach((d, i) => assert.ok(getWasmCallCount(d) > before[i], d));
   assert.deepEqual(await discover(batch, 2), await discover({}, 2));
   assert.deepEqual(await discover(batch, 100, true), {cancelled:true, cacheSize:0});
@@ -111,6 +115,7 @@ test('REG-DISCOVERY-WINDOW: classic worker sparse scans preserve open windows, r
   const disabled = getFallbackCount('function_discovery:wasm_disabled');
   assert.deepEqual(await discover(batch), expected);
   assert.ok(getFallbackCount('function_discovery:wasm_disabled') > disabled);
+  await assert.rejects(discover(batch, 400000, false, true), /AUTO_WASM_REQUIRED/);
 });
 
 test('REG-DISCOVERY-POINTERS: pointer formats, signed deltas, no wraparound or partial records', (t) => {
