@@ -241,7 +241,7 @@ export class Sheet {
     } finally {
       if (!openSheet && !parkedSheet && !overlays().querySelector('.sheet')) {
         uiRoot()?.classList.remove('sheet-open');
-        if (this.returnFocus instanceof HTMLElement && this.returnFocus.isConnected) {
+        if (this.returnFocus && this.returnFocus.isConnected && typeof /** @type {{ focus?: unknown }} */ (this.returnFocus).focus === 'function') {
           try { this.returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L238'); }
         }
       }
@@ -664,7 +664,7 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
     if (idx >= 0) openDialogs.splice(idx, 1);
     document.removeEventListener('keydown', key, true);
     backdrop.remove(); d.remove();
-    if (returnFocus instanceof HTMLElement && returnFocus.isConnected) {
+    if (returnFocus && returnFocus.isConnected && typeof /** @type {{ focus?: unknown }} */ (returnFocus).focus === 'function') {
       try { returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L603'); }
     }
     return true;
@@ -830,7 +830,7 @@ function legacyCopy(text) {
         for (const range of ranges) selection.addRange(range);
       } catch { recordFallback('ui:catch_L766'); }
     }
-    if (active instanceof HTMLElement && active !== document.body) {
+    if (active && active !== document.body && typeof /** @type {{ focus?: unknown }} */ (active).focus === 'function') {
       try { active.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L769'); }
     }
     if (typeof window.scrollTo === 'function') {

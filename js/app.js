@@ -571,15 +571,17 @@ export class App {
   /** data-i18n が付いた要素の文言を、今の言語で入れ直す。 */
   applyLabels() {
     for (const node of document.querySelectorAll('[data-i18n]')) {
-      if (node instanceof HTMLElement) node.textContent = t(node.dataset.i18n);
+      const el = /** @type {HTMLElement} */ (node);
+      el.textContent = t(el.dataset.i18n);
     }
     for (const node of document.querySelectorAll('[data-i18n-aria]')) {
-      if (node instanceof HTMLElement) node.setAttribute('aria-label', t(node.dataset.i18nAria));
+      const el = /** @type {HTMLElement} */ (node);
+      el.setAttribute('aria-label', t(el.dataset.i18nAria));
     }
     for (const node of document.querySelectorAll('[data-i18n-html]')) {
-      if (!(node instanceof HTMLElement)) continue;
-      node.replaceChildren();
-      const lines = t(node.dataset.i18nHtml).split('\n');
+      const el = /** @type {HTMLElement} */ (node);
+      el.replaceChildren();
+      const lines = t(el.dataset.i18nHtml).split('\n');
       lines.forEach((line, i) => {
         if (i) node.append(document.createElement('br'));
         node.append(document.createTextNode(line));
@@ -651,7 +653,7 @@ export class App {
     this.dom.sample.addEventListener('click', () => this.openSample(), listenerOpts);
     this.dom.learn.addEventListener('click', () => showLearn(this), listenerOpts);
     this.dom.fileInput.addEventListener('change', (e) => {
-      const input = e.target instanceof HTMLInputElement ? e.target : null;
+      const input = /** @type {HTMLInputElement | null} */ (e.target);
       if (!input) return;
       const f = input.files && input.files[0];
       input.value = '';
@@ -659,8 +661,9 @@ export class App {
     }, listenerOpts);
 
     this.dom.modeSwitch.addEventListener('click', (e) => {
-      const b = e.target instanceof Element ? e.target.closest('.seg') : null;
-      if (b instanceof HTMLElement) this.setMode(b.dataset.mode);
+      const target = /** @type {Element | null} */ (e.target);
+      const b = target && typeof target.closest === 'function' ? /** @type {HTMLElement | null} */ (target.closest('.seg')) : null;
+      if (b) this.setMode(b.dataset.mode);
     }, listenerOpts);
 
     this.dom.explain.addEventListener('click', () => this.setExplain(!this.prefs.explain), listenerOpts);
@@ -678,8 +681,9 @@ export class App {
      * 中身は同じボタンをそのまま押すので、有効・無効の扱いは 1 か所のままになる。
      */
     this.dom.overflow.addEventListener('click', (e) => {
-      if (!(e.currentTarget instanceof Element)) return;
-      const r = e.currentTarget.getBoundingClientRect();
+      const cur = /** @type {Element | null} */ (e.currentTarget);
+      if (!cur || typeof cur.getBoundingClientRect !== 'function') return;
+      const r = cur.getBoundingClientRect();
       const item = (el2) => ({
         label: el2.textContent,
         disabled: el2.disabled,
@@ -698,13 +702,15 @@ export class App {
     this.dom.selAll.addEventListener('click', () => this.viewer.selectAllRows(), listenerOpts);
     this.dom.selDone.addEventListener('click', () => this.viewer.clearRange(), listenerOpts);
     this.dom.selCopy.addEventListener('click', (e) => {
-      if (!(e.currentTarget instanceof Element)) return;
-      const r = e.currentTarget.getBoundingClientRect();
+      const cur = /** @type {Element | null} */ (e.currentTarget);
+      if (!cur || typeof cur.getBoundingClientRect !== 'function') return;
+      const r = cur.getBoundingClientRect();
       rangeCopyMenu(this, r.left + r.width / 2, r.top);
     }, listenerOpts);
     this.dom.more.addEventListener('click', (e) => {
-      if (!(e.currentTarget instanceof Element)) return;
-      const r = e.currentTarget.getBoundingClientRect();
+      const cur = /** @type {Element | null} */ (e.currentTarget);
+      if (!cur || typeof cur.getBoundingClientRect !== 'function') return;
+      const r = cur.getBoundingClientRect();
       const needFile = (fn) => () => (this.store.get('fileInfo') ? fn() : toast(t('err.openFirst')));
       menu([
         { label: t('file.title') + '…', action: needFile(() => showFileInfo(this)) },
@@ -1153,7 +1159,8 @@ export class App {
   updateModeUI() {
     const mode = this.store.get('displayMode');
     for (const b of this.dom.modeSwitch.querySelectorAll('.seg')) {
-      if (b instanceof HTMLElement) b.setAttribute('aria-selected', String(b.dataset.mode === mode));
+      const el = /** @type {HTMLElement} */ (b);
+      el.setAttribute('aria-selected', String(el.dataset.mode === mode));
     }
     this.dom.colhead.classList.toggle('mode-asm-head', mode === 'asm');
     this.dom.colhead.classList.toggle('mode-hex-head', mode === 'hex');

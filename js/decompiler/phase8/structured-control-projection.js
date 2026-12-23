@@ -994,7 +994,7 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
   // already adopted, publishing that partial result would violate the
   // referential fail-closed contract. The predicate is checked again as well, for
   // an abort that lands after the loop stage returned.
-  if (loopOutcome === LOOP_PROJECTION_CANCELLED || 'cancelled' in loopOutcome || opts.shouldAbort?.() === true) return result;
+  if (loopOutcome === LOOP_PROJECTION_CANCELLED || (loopOutcome && 'cancelled' in loopOutcome) || opts.shouldAbort?.() === true) return result;
   if (loopOutcome && loopOutcome.records.length > 0) {
     if (!hasBalancedBodyBraces(workingBody) || hasBalancedBodyBraces(loopOutcome.body)) {
       workingBody = loopOutcome.body;
