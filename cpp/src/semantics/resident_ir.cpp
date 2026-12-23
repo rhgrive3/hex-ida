@@ -10,6 +10,10 @@ int32_t intersect_idom_guarded(
     const int32_t* idom,
     const int32_t* rank) {
   if (!idom || !rank || n == 0u) return -1;
+  if (a < 0 || b < 0 || static_cast<uint32_t>(a) >= n ||
+      static_cast<uint32_t>(b) >= n || rank[a] < 0 || rank[b] < 0) {
+    return -1;
+  }
   // Stop condition (resident_ir.compute_idom_chk.intersect_guard):
   // Bound inner rank-walk steps and bail out on self-loops, out-of-range ids,
   // negative ranks, or equal-rank non-convergence so malformed dominator state
@@ -20,10 +24,6 @@ int32_t intersect_idom_guarded(
       (n <= (UINT32_MAX - 4u) / 2u) ? (n * 2u + 4u) : UINT32_MAX;
   uint32_t guard = max_guard;
   while (a != b && guard > 0u) {
-    if (a < 0 || b < 0 || static_cast<uint32_t>(a) >= n ||
-        static_cast<uint32_t>(b) >= n || rank[a] < 0 || rank[b] < 0) {
-      return -1;
-    }
     while (rank[a] > rank[b]) {
       if (guard == 0u) return -1;
       --guard;

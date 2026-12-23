@@ -370,6 +370,8 @@ static void test_intersect_idom_guarded_catches_malformed_chains() {
     assert(intersect_idom_guarded(2, 1, 3, idom_lo, rank) == -1);
     assert(intersect_idom_guarded(3, 1, 3, idom_hi, rank) == -1);
     assert(intersect_idom_guarded(-1, 1, 3, idom_hi, rank) == -1);
+    assert(intersect_idom_guarded(99, 99, 3, idom_hi, rank) == -1);
+    assert(intersect_idom_guarded(-1, -1, 3, idom_hi, rank) == -1);
   }
 
   // 4. Negative rank on current or next node.
@@ -378,6 +380,7 @@ static void test_intersect_idom_guarded_catches_malformed_chains() {
     const int32_t idom[] = {0, 0, 1};
     assert(intersect_idom_guarded(2, 0, 3, idom, rank) == -1);
     assert(intersect_idom_guarded(1, 0, 3, idom, rank) == -1);
+    assert(intersect_idom_guarded(1, 1, 3, idom, rank) == -1);
   }
 
   // 5. Equal ranks with distinct nodes (non-converging).
