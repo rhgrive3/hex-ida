@@ -34,6 +34,7 @@ struct Node {
   uint64_t clobbers; // callee-saved registers not restored at a return; grows
   int32_t sp_exit;   // SP change at the returns; kUnknownStack is the top
   int32_t stack_hi;  // bytes read above the entry SP; 0 = none; grows
+  bool abi_stack;    // unknown AAPCS64 code gets our entry stack; grows
   bool queued;
 };
 
@@ -116,7 +117,7 @@ uint32_t node_for(Ctx& c, uint64_t target) {
   }
   if (c.node_count == kMaxNodes) return UINT32_MAX;
   const uint32_t i = c.node_count++;
-  c.nodes[i] = Node{target, 0u, kAll, 0u, kNoExit, 0, false};
+  c.nodes[i] = Node{target, 0u, kAll, 0u, kNoExit, 0, false, false};
   c.node_hash[h] = i + 1u;
   enqueue(c, i);
   return i;
@@ -179,6 +180,7 @@ struct BodyWalk {
   bool exit_conforms = false;
   int32_t save_off[64];  // entry-SP offset of a saved callee-saved register
   int32_t stack_hi = 0;
+  bool abi_stack = false;
   bool failed = false;
 
   uint32_t find(uint64_t pc, bool add) {
@@ -252,19 +254,25 @@ struct BodyWalk {
     stack_hi = hi >= kUnbounded ? kUnbounded : static_cast<int32_t>(hi);
   }
 
-  // `s.sp` is the callee's entry SP. A callee with a bounded extent reads our
-  // incoming stack only if that extent passes our own frame; an outlined
-  // `ldr x0,[sp,#0x100]; ret` can. An unbounded one follows AAPCS64 and
-  // reads the arguments its caller stored, which lie in our frame if we have one.
+  // Unknown code that follows AAPCS64 reads only the arguments stored at the SP
+  // of the call. They are ours only when we have no frame of our own.
+  void unknown_callee(const State& s) {
+    if (s.sp == kUnknownStack || s.sp >= 0) abi_stack = true;
+  }
+
+  // `s.sp` is the callee's entry SP. Its extent reaches our incoming stack if
+  // it passes our own frame; an outlined `ldr x0,[sp,#0x100]; ret` can.
   void apply_callee(State& s, const Node& n) {
     reads |= n.reads & ~s.written;
-    // An outlined `ldr x0,[x29,#16]; ret` reaches our incoming stack.
-    for (uint32_t r = 19u; r < 30u; ++r)
+    // An outlined `ldr x0,[x29,#16]; ret`, or the same with X9 = SP, reaches
+    // our incoming stack. X0-X8 carry pointers to local objects.
+    for (uint32_t r = 9u; r < 30u; ++r)
       if (((n.reads >> r) & 1ULL) && s.off[r] != kNotStack) stack_unbounded();
     s.written |= n.written;
     s.clobbers |= n.clobbers;
+    if (n.abi_stack) unknown_callee(s);
     if (n.stack_hi == kUnbounded) {
-      if (s.sp == kUnknownStack || s.sp >= 0) stack_unbounded();
+      stack_unbounded();
     } else if (n.stack_hi > 0) {
       touch(s.sp, 0, static_cast<uint32_t>(n.stack_hi));
     }
@@ -299,18 +307,18 @@ struct BodyWalk {
 
   // Code after a call that never returns runs on into the next function, whose
   // epilogue does not match our frame. Where another path returns properly,
-  // such an unbalanced return is not one of ours. Its reads still count.
+  // such an unbalanced return is not one of ours. Its reads still count, and
+  // so do the registers it leaves unwritten, in case it does return.
   void leave(const State& s) {
+    exit_written &= s.written;
     const bool conforms = s.sp == 0 && s.clobbers == 0u;
     if (conforms) leaders[current].returns = true;
     if (exit_conforms && !conforms) return;
     if (conforms && !exit_conforms) {
       exit_conforms = true;
-      exit_written = kAll;
       exit_clobbers = 0u;
       exit_sp = kNoExit;
     }
-    exit_written &= s.written;
     exit_clobbers |= s.clobbers;
     if (exit_sp == kNoExit) exit_sp = s.sp;
     else if (exit_sp != s.sp) exit_sp = kUnknownStack;
@@ -475,11 +483,12 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       } else if (derived && !harmless) {
         bw.stack_unbounded();
       }
-      // The destination is not a known frame address any more. Writers that
-      // arm64_reg_effects does not claim are covered through the Rd field.
-      if (rd != 31u && !harmless) s.off[rd] = kNotStack;
-      for (uint32_t r = 0u; r < 31u; ++r)
+      // A definite destination is not a frame address any more. A possible
+      // one may still be. `movi v29.16b,#1` leaves X29 alone.
+      for (uint32_t r = 0u; r < 31u; ++r) {
         if ((e.writes >> r) & 1ULL) s.off[r] = kNotStack;
+        else if (((e.may_write >> r) & 1ULL) && s.off[r] != kNotStack) s.off[r] = kUnknownStack;
+      }
       break;
     }
   }
@@ -554,8 +563,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (is_indirect_jump(d)) {
         // An import stub or an unresolved table: unknown code that follows
         // AAPCS64 can use every argument register and the stack.
-        bw.reads |= kPassed & ~s.written;
-        bw.stack_unbounded();
+        // `br x9` also reads X9 itself.
+        bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
+        bw.unknown_callee(s);
         bw.leave(s);
         break;
       }
@@ -564,7 +574,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         // accessors and __chkstk_darwin preserve the argument registers, and
         // the caller goes on reading its own arguments from them.
         bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
-        if (s.sp == kUnknownStack || s.sp >= 0) bw.stack_unbounded();
+        bw.unknown_callee(s);
         continue;
       }
       if (d.kind == DEC_BL) {
@@ -594,6 +604,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   result->clobbers = bw.exit_clobbers;
   result->sp_exit = bw.exit_sp;
   result->stack_hi = bw.stack_hi;
+  result->abi_stack = bw.abi_stack;
   return true;
 }
 
@@ -781,6 +792,8 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
       return e;
     }
     case DEC_SIMD_MOVI:
+      // aux2 2 and 3 are ORR and BIC (vector, immediate), which modify Vd.
+      if (d.aux2 >= 2u) e.reads = vec(rd);
       e.writes = vec(rd);
       return e;
     case DEC_SIMD_DUP:
@@ -863,7 +876,9 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
       next.written = 0u;
       next.clobbers = 0u;
       next.sp_exit = 0;
-      next.stack_hi = kUnbounded;
+      // Unmapped, undecodable or too large: ordinary unknown code.
+      next.stack_hi = 0;
+      next.abi_stack = true;
     }
     if (c.steps > kMaxTotalSteps) {
       converged = false;
@@ -874,14 +889,16 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     next.written &= cur.written;
     next.clobbers |= cur.clobbers;
     if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
+    next.abi_stack = next.abi_stack || cur.abi_stack;
     if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
     if (next.reads == cur.reads && next.written == cur.written && next.clobbers == cur.clobbers &&
-        next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi) continue;
+        next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi && next.abi_stack == cur.abi_stack) continue;
     cur.reads = next.reads;
     cur.written = next.written;
     cur.clobbers = next.clobbers;
     cur.sp_exit = next.sp_exit;
     cur.stack_hi = next.stack_hi;
+    cur.abi_stack = next.abi_stack;
     for (uint32_t k = 0u; k < c.edge_count; ++k)
       if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
   }
@@ -896,7 +913,7 @@ HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion*
     const Node& f = c.nodes[n];
     if ((f.reads & ~kPassed) != 0u || f.clobbers != 0u || (f.sp_exit != 0 && f.sp_exit != kNoExit)) continue;
     out[i].reads = c.nodes[n].reads;
-    out[i].stack = c.nodes[n].stack_hi != 0;
+    out[i].stack = c.nodes[n].stack_hi != 0 || c.nodes[n].abi_stack;
   }
   return HEX_OK;
 }

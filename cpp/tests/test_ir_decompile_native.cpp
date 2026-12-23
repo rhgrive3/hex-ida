@@ -9839,6 +9839,20 @@ static void test_vec128_return_inference() {
     IrV2Result res{};
     CHECK(run(words, 2u, IrV2OutputIntent::Recompile, &res) == HEX_ERR_UNSUPPORTED);
   }
+  {
+    // {a+b, 0}: add v0.4s,v1.4s,v0.4s; movi v1.2d,#0; ret. Q1 is a result.
+    const uint32_t words[] = {0x4ea08420u, 0x6f00e401u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 3u, IrV2OutputIntent::Recompile, &res) == HEX_ERR_UNSUPPORTED);
+  }
+  {
+    // cbz w0,+12; add v0.4s,v1.4s,v0.4s; ret; ret: the second RET returns the entry Q0.
+    const uint32_t words[] = {0x34000060u, 0x4ea08420u, enc_ret(), enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 4u, IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret("));
+    CHECK(!str_contains(res.text, res.text_len, "return;"));
+  }
   // A declared result: only the vector type we print is evidence for Q0.
   auto declared = [](const char* type, std::string* text) {
     hex::Arena out, scratch;

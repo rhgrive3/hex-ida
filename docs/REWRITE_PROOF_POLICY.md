@@ -166,7 +166,9 @@ It is a monotone fixpoint over the callee and everything it calls:
   full. A read counts unless the register is written on all paths before it.
   Partial writes such as MOVK or a lane insert count as reads.
 - SP and copies of SP are tracked as offsets from the entry SP. An access that
-  ends above it, or whose offset is unknown, may read stack arguments.
+  ends above it, or whose offset is unknown, may read stack arguments. That
+  includes accesses made by an analyzed callee, through SP or a copy in X9-X29.
+  Unknown code reached while we have a frame reads only that frame (AAPCS64).
 - Indirect calls, import stubs, unmapped or undecodable code and any exhausted
   limit count as reading every argument. A limit discards all results.
 - A callee that reads X9-X29 or V8-V31 from its caller, moves SP, or does not

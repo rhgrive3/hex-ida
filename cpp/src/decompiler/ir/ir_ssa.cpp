@@ -10006,10 +10006,11 @@ HexStatus build_arm64_ssa(
           if (used(s)) return true;
         return false;
       };
-      auto unused_vec128 = [&](uint32_t root, uint32_t entry_reg, const uint32_t* consumed) -> bool {
+      // Every definition reaching `root` fits a returned Q register. *defined
+      // is set when one of them establishes the 128-bit width.
+      auto fits_vec128 = [&](uint32_t root, uint32_t entry_reg, const uint32_t* consumed, bool* defined) -> bool {
         uint32_t defs[64] = {root};
         uint32_t count = 1u;
-        bool any_def = false;
         for (uint32_t j = 0u; j < count; ++j) {
           const uint32_t id = defs[j];
           if (id >= out->num_insts) return false;
@@ -10032,25 +10033,31 @@ HexStatus build_arm64_ssa(
           // `movi v0.2d,#0; ret` also materializes 0.0 and 0.0f, so a zero
           // alone does not establish a vector return (P1-2 regression 4 in
           // test_arm64_ir_ssa_native). It is compatible with one.
-          if (v.width == 128u && v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI && v.imm == 0ULL) continue;
+          if (v.width == 128u && v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI && v.imm == 0ULL) {
+            // Beside an established Q0, a zero Q1 is the second piece of {q, 0}.
+            if (entry_reg != 0u) *defined = true;
+            continue;
+          }
           if (v.width != 128u || v.op == OP_PARAM || v.op == OP_CALL_CLOBBER ||
               v.op == OP_CALLEE_SAVED || v.op == OP_CALL || v.op == OP_ICALL) return false;
           if (load_sibling_used(id)) return false;
-          any_def = true;
+          *defined = true;
         }
-        return any_def;
+        return true;
       };
-      bool any_ret = false, all_vec = true, hva = false;
+      bool q0_defined = false, all_vec = true, hva = false;
       for (uint32_t b = 0u; b < nb && all_vec; ++b) {
         if (!out->cfg.reachable_mask[b]) continue;
         if (out->terms[b].op == TERM_TAILCALL) all_vec = false;
         if (out->terms[b].op != TERM_RET) continue;
-        any_ret = true;
-        all_vec = unused_vec128(ret_vec[b], 0u, effect_live);
+        // One RET may return the entry Q0 (`cbz w0,done; add v0...; ret; done: ret`)
+        // when another one establishes the width.
+        all_vec = fits_vec128(ret_vec[b], 0u, effect_live, &q0_defined);
         // The pieces of an HVA are contiguous: without Q1, Q2 and Q3 are scratch.
-        hva = hva || (all_vec && unused_vec128(ret_vec_hi[b * 3u], 1u, hfa_sink_live));
+        bool q1_defined = false;
+        if (all_vec && fits_vec128(ret_vec_hi[b * 3u], 1u, hfa_sink_live, &q1_defined)) hva = hva || q1_defined;
       }
-      if (any_ret && all_vec) {
+      if (q0_defined && all_vec) {
         if (hva) out->ret_abi_ambiguous = true;
         out->has_ret_val = true;
         out->ret_is_fp = true;

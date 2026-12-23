@@ -58,6 +58,11 @@ static void test_register_reads() {
   CHECK(!r.never_reads_gp(4u) && !r.never_reads_vec_args());
   // sqdmulh v0.8h,v0.8h,v1.h[1]: bit 20 is part of the index, not of Vm.
   CHECK(((prove({0x4F51C000u, 0xD65F03C0u}).reads >> 33u) & 1u) != 0u);
+  // orr/bic v0.4s,#1 modify V0. movi and mvni define it.
+  CHECK(!prove({0x4F001420u, 0xD65F03C0u}).never_reads_vec_args());
+  CHECK(!prove({0x6F001420u, 0xD65F03C0u}).never_reads_vec_args());
+  CHECK(prove({0x4F000420u, 0xD65F03C0u}).never_reads_vec_args());
+  CHECK(prove({0x6F000420u, 0xD65F03C0u}).never_reads_vec_args());
   // str x8,[x0]; ret
   CHECK(!prove({0xF9000008u, 0xD65F03C0u}).never_reads_gp(8u));
 }
@@ -73,6 +78,9 @@ static void test_stack_reads() {
   CHECK(!prove({0xA9BF7BFDu, 0x910003FDu, 0xF94007A0u, 0xA8C17BFDu, 0xD65F03C0u}).stack);
   // add x8,sp,#0; ldr x0,[x8]: through a copied base. va_start does the same.
   CHECK(prove({0x910003E8u, 0xF9400100u, 0xD65F03C0u}).stack);
+  // stp x29,x30,[sp,#-16]!; mov x29,sp; movi v29.16b,#1; ldr x0,[x29,#16]; ldp; ret:
+  // a write of V29 does not change the frame address in X29.
+  CHECK(prove({0xA9BF7BFDu, 0x910003FDu, 0x4F00E43Du, 0xF9400BA0u, 0xA8C17BFDu, 0xD65F03C0u}).stack);
   // ldr x0,[sp,x1,lsl #3]
   CHECK(prove({0xF8617BE0u, 0xD65F03C0u}).stack);
 }
@@ -91,6 +99,18 @@ static void test_interprocedural() {
   CHECK(nothing_proven(r));
   r = prove({0x90000010u, 0xF9400210u, 0xD61F0200u});               // adrp/ldr/br x16
   CHECK(!r.never_reads_gp(0u) && !r.never_reads_gp(8u) && !r.never_reads_vec_args() && r.stack);
+  // helper: ldr x0,[sp,x1]; ret with X1 = 16 reads above the frame of f.
+  CHECK(prove({0xA9BF7BFDu, 0xD2800201u, bl(2u, 5u), 0xA8C17BFDu, 0xD65F03C0u, 0xF8616BE0u, 0xD65F03C0u}).stack);
+  // mov x9,sp; bl helper; helper: ldr x0,[x9,#16]; ret
+  CHECK(prove({0xA9BF7BFDu, 0x910003E9u, bl(2u, 5u), 0xA8C17BFDu, 0xD65F03C0u, 0xF9400920u, 0xD65F03C0u}).stack);
+  // stp x19,x30,[sp,#-16]!; bl h; mov x0,x1; ldp x19,x30,[sp],#16; ret
+  // h: cbz x0,+12; mov x1,#1; ret; mov x19,#2; ret. X1 survives the second return.
+  CHECK(!prove({0xA9BF7BF3u, bl(1u, 5u), 0xAA0103E0u, 0xA8C17BF3u, 0xD65F03C0u, 0xB4000060u, 0xD2800021u,
+                0xD65F03C0u, 0xD2800053u, 0xD65F03C0u}).never_reads_gp(1u));
+  // mov x1,#0; br x9 (and braa x9,x10) read X9 from the caller: an outlined
+  // fragment, so nothing is concluded about X1.
+  CHECK(!prove({0xD2800001u, 0xD61F0120u}).never_reads_gp(1u));
+  CHECK(!prove({0xD2800001u, 0xD71F092Au}).never_reads_gp(1u));
   // A tail branch passes our own stack arguments on.
   CHECK(prove({b(0u, 1u), 0xF94003E0u, 0xD65F03C0u}).stack);
 }
