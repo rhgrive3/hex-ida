@@ -365,6 +365,13 @@
   text-overflow: ellipsis;
   cursor: pointer;
 }
+/* In line with the text above and the rows below it. */
+.xref-open { margin-inline: 14px; }
+/* The class shrinks to a few letters before the selector loses any. */
+.product-ui-ready .ui-function-list-row.is-method { display: flex; align-items: center; }
+.ui-fn-class { flex: 0 1000 auto; min-width: 6ch; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text-muted); font-weight: 400; }
+.ui-fn-selector { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ui-fn-class, .ui-fn-selector { white-space: pre; }
 .product-ui-ready .ui-function-list-row:hover { background: var(--ui-surface-2); }
 .product-ui-ready .ui-function-list-row:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
 .product-ui-ready .ui-function-list-row[aria-current="true"] { border-left-color: var(--ui-accent); background: var(--ui-accent-soft); color: var(--ui-accent-strong); font-weight: 700; }

@@ -26,7 +26,7 @@ function safeBigInt(value) {
  * Display-only C highlighting. Each token is a child span of its line, so the
  * line's text (what Copy and the provenance map see) stays byte-identical.
  */
-const C_TOKEN = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(^\s*#(?:include|define|ifdef|ifndef|if|elif|else|endif|pragma)\b)|(\b0[xX][0-9a-fA-F]+(?:[uUlL]{1,3})?\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:[fFlLuU]{1,3})?\b)|\b(if|else|while|for|do|return|break|continue|switch|case|default|goto|typedef|struct|union|enum|sizeof|const|static|extern)\b|\b(void|bool|char|short|int|long|float|double|unsigned|signed|size_t|uintptr_t|intptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\b|\b(__hex_(?:state|nzcv|stack_frame)\w*)\b|\b([A-Za-z_]\w*)(?=\s*\()|\b([A-Za-z_]\w*)\b/g;
+const C_TOKEN = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(^\s*#(?:include|define|ifdef|ifndef|if|elif|else|endif|pragma)\b)|(\b0[xX][0-9a-fA-F]+(?:[uUlL]{1,3})?\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:[fFlLuU]{1,3})?\b)|\b(if|else|while|for|do|return|break|continue|switch|case|default|goto|typedef|struct|union|enum|sizeof|const|static|extern)\b|\b(void|bool|char|short|int|long|float|double|unsigned|signed|size_t|uintptr_t|intptr_t|u?int(?:8|16|32|64|128)(?:_t)?|__int(?:8|16|32|64|128)|_(?:BYTE|WORD|DWORD|QWORD|OWORD))\b|\b(__hex_(?:state|nzcv|stack_frame)\w*)\b|\b([A-Za-z_]\w*)(?=\s*\()|\b([A-Za-z_]\w*)\b/g;
 const C_TOKEN_CLASS = ['tok-cmt', 'tok-str', 'tok-pp', 'tok-num', 'tok-kw', 'tok-type', 'tok-internal', 'tok-fn', 'tok-id'];
 const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$/;
 
@@ -1182,6 +1182,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
     }
     scrollRowIntoView(rows[idx]);
   };
+  // The nearest line before an address only stands for it while control can run
+  // from one to the other. REG-UNMAPPED-INSN: 0x100007728 in sub_10000761C is a
+  // landing pad behind the `ret` at 0x100007718 that the engine leaves out;
+  // following a reference to it selected `return 1;` as if that were the call.
+  const codeBreaks = (Array.isArray(query?.value?.codeBreaks) ? query.value.codeBreaks : [])
+    .map(safeBigInt).filter((value) => value != null);
+  const flowEndsBetween = (from, to) => codeBreaks.some((value) => value >= from && value < to);
+  const NOT_IN_CODE = -2;
   const sourceLineFor = (address) => {
     let visibleExact = -1, visibleNearest = -1, visibleNearestAddr = null;
     let hiddenExact = -1, hiddenNearest = -1, hiddenNearestAddr = null;
@@ -1205,10 +1213,17 @@ export function createDecompilerProvenanceView(query, options = {}) {
     }
     if (visibleExact >= 0) return visibleExact;
     if (hiddenExact >= 0) return hiddenExact;
+    const nearestAddr = hiddenNearestAddr == null || (visibleNearestAddr != null && visibleNearestAddr >= hiddenNearestAddr)
+      ? visibleNearestAddr : hiddenNearestAddr;
+    if (nearestAddr != null && flowEndsBetween(nearestAddr, address)) return NOT_IN_CODE;
     if (visibleNearest >= 0 && hiddenNearest >= 0) {
       return visibleNearestAddr >= hiddenNearestAddr ? visibleNearest : hiddenNearest;
     }
     return visibleNearest >= 0 ? visibleNearest : hiddenNearest;
+  };
+  const reportUnmapped = (address) => {
+    status.textContent = text(`${label(address)} の命令は、この疑似Cには出ていません。`, `The instruction at ${label(address)} does not appear in this pseudocode.`);
+    try { options.onUnmappedAddress?.(address); } catch { recordFallback('decompiler-provenance:unmapped'); }
   };
   const find = uiButton(text('行へ', 'Go to line'), { cls:'ui-secondary-action ui-addr-lookup-go', ariaLabel:text('命令アドレスの行へ移動', 'Go to the line for this instruction address'), onClick:() => {
     const address = parseAddress(input.value);
@@ -1234,7 +1249,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           }
         }
         currentSelectedAddr = null;
-        status.textContent = text('この命令に対応する表示行はありません。', 'No rendered line maps to this instruction.');
+        reportUnmapped(address);
       }
       return;
     }
@@ -1955,6 +1970,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       else {
         const idx = sourceLineFor(initAddr);
         if (idx >= 0) selectSource(idx, null, initAddr);
+        else if (idx === NOT_IN_CODE) reportUnmapped(initAddr);
       }
     }
   }
