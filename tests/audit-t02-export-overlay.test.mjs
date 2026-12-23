@@ -438,3 +438,93 @@ test('T02-R2: validateHexDbDeltaBundle accepts blank varKey with valid legacy ke
   assert.equal(spRes.ok, true);
   assert.equal(ctrl.exportState().stackSlotOverrides.length, 2, 'slotFlags & 8 (HEX_STACK_FLAG_FP_REL) must stay distinct from spRel');
 });
+
+test('T02-R3: negative rejections and signed hex / string sliceIndex / non-string fingerprint guards', () => {
+  // shiftedPtrs missing both varKey and key
+  const noVarKey = validateHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { name: 'neg.bin', format: 'mach-o', sliceIndex: 0 },
+    delta: { shiftedPtrs: [{ funcVa: '0x1000', shiftOffset: 8, parentType: 'Node' }] },
+  });
+  assert.equal(noVarKey.valid, false);
+  assert.ok(noVarKey.errors.some((e) => /shiftedPtrs\[0\]\.varKey is required/.test(e)), `unexpected errors: ${noVarKey.errors.join('; ')}`);
+
+  // customAbis invalid funcVa / fnVa (including array-form empty funcVa with invalid fnVa)
+  const badAbi = validateHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { name: 'neg.bin', format: 'mach-o', sliceIndex: 0 },
+    delta: {
+      customAbis: [
+        { funcVa: '', fnVa: 'not-a-va', args: [] },
+      ],
+    },
+  });
+  assert.equal(badAbi.valid, false);
+  assert.ok(badAbi.errors.some((e) => /customAbis\[0\]\.funcVa is invalid/.test(e)), `unexpected errors: ${badAbi.errors.join('; ')}`);
+
+  // customAbis array-form empty funcVa falls back to valid fnVa
+  const fallbackAbi = validateHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { name: 'neg.bin', format: 'mach-o', sliceIndex: 0 },
+    delta: {
+      customAbis: [
+        { funcVa: '   ', fnVa: '0x2000', args: [] },
+      ],
+    },
+  });
+  assert.equal(fallbackAbi.valid, true, `expected valid fallback fnVa, got: ${fallbackAbi.errors.join('; ')}`);
+
+  // stackSlotOverrides invalid spOffset
+  const badSlot = validateHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { name: 'neg.bin', format: 'mach-o', sliceIndex: 0 },
+    delta: {
+      stackSlotOverrides: [{ funcVa: '0x1000', spOffset: 'bad', byteSize: 8 }],
+    },
+  });
+  assert.equal(badSlot.valid, false);
+  assert.ok(badSlot.errors.some((e) => /stackSlotOverrides\[0\]\.spOffset must be an integer/.test(e)), `unexpected errors: ${badSlot.errors.join('; ')}`);
+
+  // negative hex offset "-0x10" in stackSlotOverrides map key parses to -16
+  const negHex = importHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { name: 'neg.bin', format: 'mach-o', sliceIndex: 0 },
+    delta: {
+      stackSlotOverrides: {
+        '0x1000:fp:-0x10': { byteSize: 8, type: 'int64_t', name: 'saved_neg' },
+      },
+    },
+  });
+  assert.equal(negHex.ok, true, `expected -0x10 map key to pass, got: ${(negHex.errors || []).join('; ')}`);
+  assert.equal(negHex.state.stackSlotOverrides[0].spOffset, -16);
+  assert.equal(negHex.state.stackSlotOverrides[0].fpRel, true);
+
+  // non-string sha256 / name (object or array) must normalize to null, never "[object Object]"
+  const badFpObj = importHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { sha256: { bad: true }, name: ['not', 'a', 'string'], format: 'mach-o', sliceIndex: '1' },
+    delta: {},
+  });
+  assert.equal(badFpObj.ok, true);
+  assert.equal(badFpObj.state.fingerprint.sha256, null);
+  assert.equal(badFpObj.state.fingerprint.name, null);
+  // numeric string sliceIndex "1" parses as safe integer 1
+  assert.equal(badFpObj.state.fingerprint.sliceIndex, 1);
+
+  const badFpArr = importHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT,
+    version: 2,
+    fingerprint: { sha256: ['deadbeef'], name: { bad: 1 }, sliceIndex: 'not-an-int' },
+    delta: {},
+  });
+  assert.equal(badFpArr.ok, true);
+  assert.equal(badFpArr.state.fingerprint.sha256, null);
+  assert.equal(badFpArr.state.fingerprint.name, null);
+  assert.equal(badFpArr.state.fingerprint.sliceIndex, -1);
+});

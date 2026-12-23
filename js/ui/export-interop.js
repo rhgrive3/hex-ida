@@ -1,4 +1,5 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { applyStackMapKey } from '../cache/hexdb/stack-map-key.js';
 /*
  * Track 10 (§9.3 / §10.2 / §15.1): Export / Import Interoperability Module.
  *
@@ -814,24 +815,6 @@ function extractDeltaBody(raw) {
 // AUDIT-T02-MAP-KEYS: preserve object-map keys when flattening recovery collections
 // (customAbis keyed by funcVa, shiftedPtrs keyed by varKey, stackSlotOverrides keyed
 // by `<va>` or `<va>:(sp|fp):<offset>`). Regression: tests/audit-t02-export-overlay.test.mjs
-const STACK_MAP_KEY_RE = /^((?:0x[0-9a-f]+|\d+))(?::(sp|fp)(?::(-?(?:0x[0-9a-f]+|\d+)))?)?$/i;
-function applyStackMapKey(k, v) {
-  const m = STACK_MAP_KEY_RE.exec(k);
-  if (!m) return v;
-  const out = { ...v };
-  if ((out.funcVa == null || String(out.funcVa).trim() === '') && (out.fnVa == null || String(out.fnVa).trim() === '')) {
-    out.funcVa = m[1];
-  }
-  if (out.fpRel === undefined && m[2]) {
-    out.fpRel = m[2].toLowerCase() === 'fp';
-  }
-  if (out.spOffset == null && out.offset == null && m[3] != null) {
-    const parsedOff = Number(m[3]);
-    if (Number.isSafeInteger(parsedOff)) out.spOffset = parsedOff;
-  }
-  return out;
-}
-
 function normalizeCollectionEntries(val, keyField = null, aliasField = null, keyMapper = null) {
   if (Array.isArray(val)) return val;
   if (val && typeof val === 'object') {
@@ -886,19 +869,30 @@ function normalizeDeltaFingerprint(state = {}) {
   const fp = (state?.fingerprint && typeof state.fingerprint === 'object' && !Array.isArray(state.fingerprint))
     ? state.fingerprint
     : {};
-  const rawSha = String(fp.sha256 ?? state?.binarySha256 ?? '').trim().toLowerCase().slice(0, 128);
-  const sha256 = rawSha || null;
+  const shaCandidate = fp.sha256 ?? state?.binarySha256;
+  const sha256 = typeof shaCandidate === 'string' && shaCandidate.trim()
+    ? shaCandidate.trim().toLowerCase().slice(0, 128)
+    : null;
   const rawPrefix = typeof fp.prefix === 'string' && fp.prefix.trim()
     ? fp.prefix.trim().toLowerCase().slice(0, 64)
     : (sha256 ? sha256.slice(0, 16) : null);
   const rawArch = fp.architecture ?? state?.arch ?? null;
   const archStr = typeof rawArch === 'bigint' ? rawArch.toString() : rawArch;
-  const rawName = String(fp.name ?? state?.binaryName ?? '').trim().slice(0, 256);
-  const sliceIndex = Number.isSafeInteger(fp.sliceIndex) ? fp.sliceIndex : -1;
+  const nameCandidate = fp.name ?? state?.binaryName;
+  const name = typeof nameCandidate === 'string' && nameCandidate.trim()
+    ? nameCandidate.trim().slice(0, 256)
+    : null;
+  let sliceIndex = -1;
+  if (typeof fp.sliceIndex === 'number' && Number.isSafeInteger(fp.sliceIndex)) {
+    sliceIndex = fp.sliceIndex;
+  } else if (typeof fp.sliceIndex === 'string' && /^-?\d+$/.test(fp.sliceIndex.trim())) {
+    const parsedSlice = Number(fp.sliceIndex.trim());
+    if (Number.isSafeInteger(parsedSlice)) sliceIndex = parsedSlice;
+  }
   return {
     sha256,
     prefix: rawPrefix,
-    name: rawName || null,
+    name,
     size: normalizeSafeFingerprintSize(fp.size ?? state?.binarySize),
     format: normalizeFingerprintString(fp.format ?? state?.binaryFormat, 64),
     sliceIndex,
@@ -1073,7 +1067,10 @@ export function validateHexDbDeltaBundle(input) {
           errors.push(`customAbis[${i}] must be an object`);
           return;
         }
-        if (parseVaToBigInt(abi.funcVa ?? abi.fnVa) == null) errors.push(`customAbis[${i}].funcVa is invalid`);
+        const abiFuncVa = (typeof abi.funcVa === 'string' && abi.funcVa.trim()) || (typeof abi.funcVa !== 'string' && abi.funcVa != null)
+          ? abi.funcVa
+          : abi.fnVa;
+        if (parseVaToBigInt(abiFuncVa) == null) errors.push(`customAbis[${i}].funcVa is invalid`);
         const argCount = Array.isArray(abi.args) ? abi.args.length : Number(abi.argCount ?? 0);
         if (!Number.isSafeInteger(argCount) || argCount < 0 || argCount > 12) {
           errors.push(`customAbis[${i}] exceeds 12 arguments`);

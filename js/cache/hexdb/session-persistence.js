@@ -21,6 +21,7 @@
 
 import { EMPTY_NOTES } from '../../names.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
+import { applyStackMapKey } from './stack-map-key.js';
 
 export const SESSION_SHARD = 'session_state';
 export const SESSION_SCHEMA_VERSION = 1;
@@ -245,23 +246,6 @@ function mergeV2DeltaNonDestructive(current, incoming) {
   // AUDIT-T02-MAP-KEYS: accept both arrays and plain-object maps for recovery collections
   // so object-keyed entries are never dropped during non-destructive merge.
   // Regression: tests/audit-t02-export-overlay.test.mjs
-  const STACK_MAP_KEY_RE = /^((?:0x[0-9a-f]+|\d+))(?::(sp|fp)(?::(-?(?:0x[0-9a-f]+|\d+)))?)?$/i;
-  const applyStackMapKey = (k, v) => {
-    const m = STACK_MAP_KEY_RE.exec(k);
-    if (!m) return v;
-    const out = { ...v };
-    if ((out.funcVa == null || String(out.funcVa).trim() === '') && (out.fnVa == null || String(out.fnVa).trim() === '')) {
-      out.funcVa = m[1];
-    }
-    if (out.fpRel === undefined && m[2]) {
-      out.fpRel = m[2].toLowerCase() === 'fp';
-    }
-    if (out.spOffset == null && out.offset == null && m[3] != null) {
-      const parsedOff = Number(m[3]);
-      if (Number.isSafeInteger(parsedOff)) out.spOffset = parsedOff;
-    }
-    return out;
-  };
   const toCollectionEntries = (val, keyField = null, aliasField = null, keyMapper = null) => {
     if (Array.isArray(val)) return val.filter((x) => x && typeof x === 'object');
     if (isPlainObject(val)) {
