@@ -419,6 +419,11 @@
       }
     },
     {
+      "path": "tests/audit-track-01-data-loss.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-track-1.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -7437,6 +7442,11 @@
     },
     {
       "path": "tests/performance/issue-8880-virtual-mapping-run-index.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/performance/large-binary-oom-track04.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
