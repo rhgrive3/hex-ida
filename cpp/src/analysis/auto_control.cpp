@@ -235,3 +235,28 @@ int32_t hex_auto_numeric_leads(uint64_t* rows, uint32_t bytes, uint32_t anchors)
   }
   return 0;
 }
+
+// External API edges. A page first requests caller lookups for eligible
+// targets. Page-local function handles index caller-owned 16-name snapshots.
+extern "C" HEX_WASM_EXPORT("hex_auto_api_edges")
+int32_t hex_auto_api_edges(uint32_t* words, uint32_t bytes, uint32_t n, uint32_t groups, uint32_t pass) {
+  if (!valid(words,bytes,8) || n>8192 || groups>n || bytes!=4*(2*n+16*groups)) return -1;
+  if (pass>1 || (!pass && groups)) return -1;
+  for (unsigned i=0; i<n; ++i) {
+    uint32_t &tag=words[2*i], name=words[2*i+1];
+    if (!pass) {
+      // 1=stub, 2=pointer. Bit 16 marks name-only providers, bit 0 then indicates a local definition.
+      tag = name && (tag==1 || tag==2 || tag==65536);
+      continue;
+    }
+    if (!tag || !name) continue;
+    if (tag>groups) return -1;
+    auto* names=words+2*n+16*(tag-1);
+    tag=0;
+    for (unsigned j=0; j<16; ++j) {
+      if (names[j]==name) break;
+      if (!names[j]) { names[j]=name; tag=1; break; }
+    }
+  }
+  return 0;
+}

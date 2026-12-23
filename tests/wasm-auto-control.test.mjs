@@ -131,3 +131,15 @@ test('WASM selects unseen offsets across transfer boundaries without rounding', 
   const scan = autoEvidence.location.missingOffsets(keys,new Set(['0']));
   assert.deepEqual(scan.map(item=>item.offset),[-8n,9007199254740993n,9007199254740992n]);
 });
+
+test('API edges preserve first occurrence per caller and cap across WASM pages', async () => {
+  const {apiEdges}=await import('../js/analysis/auto-control-wasm.js');
+  const callTo=Array(8192).fill(1n).concat([0n,1n,2n,3n,...Array.from({length:18},(_,i)=>BigInt(4+i)),1n]);
+  const callFrom=callTo.map((_,i)=>i===callTo.length-1 ? 0n : 0x20000000000001n);
+  const program={callFrom,callTo,functionStartOf:va=>va};
+  const exact=va=>({name:'api'+va,kind:va===0n?0:va===3n?3:va===2n?2:1});
+  const byFn=apiEdges(program,{exact});
+  assert.deepEqual(byFn.get(0n),['api1']);
+  assert.deepEqual(byFn.get(callFrom[0]),['api1','api2',...Array.from({length:14},(_,i)=>'api'+(4+i))]);
+  assert.deepEqual(apiEdges(program,{nameAt:va=>'api'+va,isFunctionStart:va=>va===0n||va===3n}),byFn);
+});

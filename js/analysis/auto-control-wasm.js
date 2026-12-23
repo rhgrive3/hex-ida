@@ -158,3 +158,68 @@ export function numericLeadRows({anchors, sources}) {
   }
   return rows;
 }
+
+export function apiEdges(program, symbols) {
+  const from = program?.callFrom, to = program?.callTo;
+  if (!from?.length || !to || !symbols || typeof program.functionStartOf !== 'function') return null;
+  const exact = typeof symbols.exact === 'function';
+  if (!exact && typeof symbols.nameAt !== 'function') return null;
+  const targets = new Map(), dictionary = new Map(), names = [null];
+  const result = new Map(), snapshots = new Map();
+  const length = Math.min(from.length, to.length, 200000);
+  function send(data,n,groups,pass) {
+    requireAutoBatch('auto_api_edges','hex_auto_api_edges',data.byteLength,(run,memory,ptr)=>{
+      const view = new Uint32Array(memory,ptr,data.length);
+      view.set(data);
+      if (run(ptr,data.byteLength,n,groups,pass)) return null;
+      data.set(view);
+      return true;
+    });
+  }
+  for (let start=0;start<length;start+=8192) {
+    const n=Math.min(length-start,8192);
+    const edges=new Uint32Array(n*2);
+    for (let i=0;i<n;++i) {
+      const va=to[start+i];
+      if (typeof va!=='bigint') continue;
+      let entry=targets.get(va);
+      if (!entry) {
+        const symbol=exact ? symbols.exact(va) : null;
+        const name=exact ? symbol?.name : symbols.nameAt(va);
+        const kind=exact ? symbol?.kind : undefined;
+        const tag=exact ? (Number.isInteger(kind) && kind>=0 && kind<=65535 ? kind : 0)
+          : 65536 + Number(typeof symbols.isFunctionStart==='function' && !!symbols.isFunctionStart(va));
+        if (typeof name==='string' && name && !dictionary.has(name)) dictionary.set(name,names.push(name)-1);
+        entry=[tag,dictionary.get(name)??0];
+        targets.set(va,entry);
+      }
+      edges.set(entry,2*i);
+    }
+    send(edges,n,0,0);
+    const groups=new Map(), callers=[];
+    for (let i=0;i<n;++i) {
+      if (!edges[2*i]) continue;
+      const site=from[start+i];
+      const fn=typeof site==='bigint' ? program.functionStartOf(site) : null;
+      if (typeof fn!=='bigint') { edges[2*i]=0; continue; }
+      if (!groups.has(fn)) groups.set(fn,groups.size);
+      callers[i]=fn;
+      edges[2*i]=groups.get(fn)+1;
+    }
+    const page=new Uint32Array(2*n+16*groups.size);
+    page.set(edges);
+    for (const [fn,id] of groups) {
+      const prior=snapshots.get(fn);
+      if (prior) page.set(prior,2*n+16*id);
+    }
+    send(page,n,groups.size,1);
+    for (const [fn,id] of groups) snapshots.set(fn,page.slice(2*n+16*id,2*n+16*(id+1)));
+    for (let i=0;i<n;++i) {
+      if (!page[2*i]) continue;
+      const fn=callers[i];
+      if (!result.has(fn)) result.set(fn,[]);
+      result.get(fn).push(names[page[2*i+1]]);
+    }
+  }
+  return result.size ? result : null;
+}
