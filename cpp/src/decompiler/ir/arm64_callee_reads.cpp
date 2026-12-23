@@ -380,6 +380,17 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
   bw.reads |= entry_reads;
   s.clobbers |= clobbers;
 
+  // REG-CALLEE-READS-STORED-FRAME: `add x29,sp,#32; str x29,[sp,#16];
+  // ldr x9,[sp,#16]; ldr x0,[x9]` reads our incoming stack. A slot does not
+  // carry its offset, so the store is the escape. X29 is a frame address and
+  // not a local object: with add x29,sp,#16 the load is ldr x0,[x9,#16].
+  // STP X29,X30 is a frame record, which only an epilogue reloads. The walk
+  // meets one in the next function, behind a call that does not return.
+  const bool frame_record = d.kind == DEC_STP && rd == 29u && ((w >> 10u) & 31u) == 30u;
+  auto store_data = [&](uint32_t r) {
+    if (r == 31u || s.off[r] == kNotStack) return;
+    if (s.off[r] == kUnknownStack || s.off[r] >= 0 || (r == 29u && !frame_record)) bw.stack_unbounded();
+  };
   auto base_of = [&](uint32_t r) { return r == 31u ? s.sp : s.off[r]; };
   auto set_reg = [&](uint32_t r, int32_t v, bool sp_form) {
     if (r == 31u) {
@@ -449,17 +460,9 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       } else {
         bw.touch(base, post ? 0 : d.imm_s, bytes);
       }
-      // REG-CALLEE-READS-STORED-FRAME: `add x29,sp,#32; str x29,[sp,#16];
-      // ldr x9,[sp,#16]; ldr x0,[x9]` reads our incoming stack. set_reg exempts
-      // X29, and a slot does not carry its offset, so the store is the escape.
-      // An address below the entry SP is a local object.
       if ((d.kind == DEC_MEM_STORE || d.kind == DEC_STP) && ((w >> 26u) & 1u) == 0u) {
-        const uint32_t data[2] = {rd, (w >> 10u) & 31u};
-        for (uint32_t k = 0u; k < (pair ? 2u : 1u); ++k) {
-          if (data[k] == 31u) continue;
-          const int32_t v = s.off[data[k]];
-          if (v == kUnknownStack || (v != kNotStack && v >= 0)) bw.stack_unbounded();
-        }
+        store_data(rd);
+        if (pair) store_data((w >> 10u) & 31u);
       }
       for (uint32_t r = 0u; r < 31u; ++r)
         if ((e.writes >> r) & 1ULL) s.off[r] = kNotStack;
@@ -493,6 +496,10 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       }
       if (atomic) {
         bw.touch(base_of(rn), 0, 16u);
+        // STLR, STXP, SWP and CAS store Rt, Rt2 or Rs. Loads count as well.
+        store_data(rd);
+        store_data(rm);
+        store_data((w >> 10u) & 31u);
       } else if (derived && !harmless) {
         bw.stack_unbounded();
       }

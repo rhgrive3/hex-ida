@@ -10,6 +10,7 @@
 #include <string>
 
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/ir_frame_display.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -128,6 +129,26 @@ int main() {
     assert(has(c, "__hex_save_entry_registers(frame.saved_regs, \"d9 d8 x20 x19 x29 x30\");"));
     assert(lacks(c, "in_v8"));
     assert(lacks(c, "in_v9"));
+  }
+
+  // REG-FRAME-DISPLAY-ONE-ARENA: with one arena for both roles the names would
+  // be released on return, so the AST must stay as it is.
+  for (const bool shared : {false, true}) {
+    hex::Arena ast, scratch;
+    ast.init_fixed(g_out, sizeof(g_out));
+    scratch.init_fixed(g_scratch, sizeof(g_scratch));
+    CAstBuilder b(&ast);
+    const CType u64 = CType::u(64u);
+    CDecl local = b.make_decl("stack_frame[32]", CType::custom("uint8_t"));
+    CExpr* slot = b.make_binary(CBIN_ADD, b.make_var("stack_frame", CType::ptr_to(CType::u(8u))),
+                                b.make_const_int(8u), CType::ptr_to(CType::u(8u)));
+    CStmt* ret = b.make_return(b.make_deref(b.make_cast(CType::ptr_to(u64), slot), u64));
+    CFuncAst fn{};
+    fn.locals = &local;
+    fn.local_count = 1u;
+    fn.body = b.make_block(&ret, 1u);
+    name_frame_objects(ast, shared ? ast : scratch, &fn, 32u);
+    assert((fn.locals[0].name == kFrameObject) == !shared);
   }
 
   std::puts("PASS: frame display");

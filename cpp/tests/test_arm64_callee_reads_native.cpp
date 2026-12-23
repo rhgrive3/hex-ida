@@ -83,9 +83,19 @@ static void test_stack_reads() {
   CHECK(prove({0xA9BF7BFDu, 0x910003FDu, 0x4F00E43Du, 0xF9400BA0u, 0xA8C17BFDu, 0xD65F03C0u}).stack);
   // REG-CALLEE-READS-STORED-FRAME: stp x29,x30,[sp,#-32]!; add x29,sp,#32;
   // str x29,[sp,#16]; ldr x9,[sp,#16]; ldr x0,[x9]; ldp x29,x30,[sp],#32; ret.
-  // X9 is the entry SP again. With add x29,sp,#16 it is one of our own slots.
+  // X9 is the entry SP again.
   CHECK(prove({0xA9BE7BFDu, 0x910083FDu, 0xF9000BFDu, 0xF9400BE9u, 0xF9400120u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
-  CHECK(!prove({0xA9BE7BFDu, 0x910043FDu, 0xF9000BFDu, 0xF9400BE9u, 0xF9400120u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
+  // add x29,sp,#16 and ldr x0,[x9,#16] reach the same address.
+  CHECK(prove({0xA9BE7BFDu, 0x910043FDu, 0xF9000BFDu, 0xF9400BE9u, 0xF9400920u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
+  // stp x29,x30,[sp,#-16]!; mov x29,sp; cbz x0,+12; ldp x29,x30,[sp],#16; ret;
+  // bl g; and the next function: stp x29,x30,[sp,#-16]!; ldp; ret. g: brk #0.
+  CHECK(!prove({0xA9BF7BFDu, 0x910003FDu, 0xB4000060u, 0xA8C17BFDu, 0xD65F03C0u, bl(5u, 9u), 0xA9BF7BFDu,
+                0xA8C17BFDu, 0xD65F03C0u, 0xD4200000u}).stack);
+  // The first form through stlr x29,[x0]; ldr x9,[x0].
+  CHECK(prove({0xA9BE7BFDu, 0x910083FDu, 0xC89FFC1Du, 0xF9400009u, 0xF9400120u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
+  // sub sp,sp,#32; add x8,sp,#16; str x8,[sp,#8]; ldr x9,[sp,#8]; ldr x0,[x9];
+  // add sp,sp,#32; ret stores the address of a local object.
+  CHECK(!prove({0xD10083FFu, 0x910043E8u, 0xF90007E8u, 0xF94007E9u, 0xF9400120u, 0x910083FFu, 0xD65F03C0u}).stack);
   // ldr x0,[sp,x1,lsl #3]
   CHECK(prove({0xF8617BE0u, 0xD65F03C0u}).stack);
 }
