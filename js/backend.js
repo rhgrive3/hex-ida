@@ -1207,7 +1207,9 @@ export class Backend {
   guessFunctions(regionId, limit, onProgress, options = {}) {
     const architecture = String(options.architecture || this._activeMachArchitecture || this.platformInfo?.capability?.architecture || '').toLowerCase();
     if (this.formatId === 'macho' && architecture && !isLegacyMachArchitecture(architecture)) {
-      return this._callTo('platform', 'guessFunctions', { regionId, limit, architecture }, null, onProgress);
+      const params={regionId,limit,architecture,...(options.autoWasm?{autoWasm:true}:{})};
+      const request=this._callTo('platform','guessFunctions',params,null,onProgress);
+      return options.autoWasm ? restoreAutoWasmError(request,request,'function_seeds','関数候補の WASM を実行できません') : request;
     }
     const params = options.autoWasm ? { regionId, limit, autoWasm:true } : { regionId, limit };
     const request = this.call('guessFunctions', params, null, onProgress);
@@ -1708,10 +1710,10 @@ export class Backend {
     if (this.disposed) return rejectedDisposedRequest();
     const effectiveArch = this._resolveScanEffectiveArch(null);
     if (this.formatId === 'macho' && effectiveArch && !isLegacyMachArchitecture(effectiveArch)) {
-      return this._callTo('platform', 'valueShapes', { regionId }, null, onProgress);
+      return this._callTo('platform', 'valueShapes', autoWasm ? { regionId,autoWasm } : { regionId }, null, onProgress);
     }
     if (this._engineWorker('valueShapes') !== 'legacy') {
-      return this._callTo('platform', 'valueShapes', { regionId }, null, onProgress);
+      return this._callTo('platform', 'valueShapes', autoWasm ? { regionId,autoWasm } : { regionId }, null, onProgress);
     }
 
     // The automatic path uses one continuous native state, even below

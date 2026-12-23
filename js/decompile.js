@@ -11,12 +11,14 @@ import {
   getEngineMode,
   isWasmEngineAvailable,
   recordFallback,
+  wasmDiscoveryDecisions,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
 } from './core/hex-engine-bridge.js';
 import { recordWasmCall } from './core/wasm-telemetry.js';
 import { buildRenderProvenance } from './decompiler/phase8/render-provenance.js';
 import { autoWasmRequired } from './core/wasm-auto-batch.js';
+import { cleanupBatchWasm, mergeLayoutsWasm } from './decompiler/ida-batch-wasm.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
@@ -43,7 +45,14 @@ function getBinaryInferredStructRegistry(fileBytes) {
   return new Map();
 }
 
-function mergeIntoStructRegistry(registry, fnKey, paramIdx, layout) {
+function mergeLayouts(left,right,opts) {
+  const merged=mergeLayoutsWasm(left,right,opts);
+  if (merged) return merged;
+  if (opts.autoWasm) autoWasmRequired('ida_merge','hex_ida_cleanup');
+  return mergeInferredStructLayouts(left,right);
+}
+
+function mergeIntoStructRegistry(registry, fnKey, paramIdx, layout, opts) {
   if (!registry || !fnKey || !Number.isInteger(paramIdx) || paramIdx < 0 || !layout) return;
   let paramMap = registry.get(fnKey);
   if (!paramMap) {
@@ -51,11 +60,11 @@ function mergeIntoStructRegistry(registry, fnKey, paramIdx, layout) {
     registry.set(fnKey, paramMap);
   }
   const prev = paramMap.get(paramIdx);
-  const merged = prev ? mergeInferredStructLayouts(prev, layout) : layout;
+  const merged = prev ? mergeLayouts(prev, layout, opts) : layout;
   if (merged) paramMap.set(paramIdx, merged);
 }
 
-function lookupInferredParamStructs(registry, addrHex, fnName) {
+function lookupInferredParamStructs(registry, addrHex, fnName, opts) {
   if (!registry || registry.size === 0) return null;
   const byAddr = addrHex ? registry.get(`addr:${addrHex}`) : null;
   const byName = fnName ? registry.get(`name:${fnName}`) : null;
@@ -66,7 +75,7 @@ function lookupInferredParamStructs(registry, addrHex, fnName) {
   }
   if (byName) {
     for (const [idx, lay] of byName) {
-      out.set(idx, out.has(idx) ? (mergeInferredStructLayouts(out.get(idx), lay) || lay) : lay);
+      out.set(idx, out.has(idx) ? (mergeLayouts(out.get(idx), lay, opts) || lay) : lay);
     }
   }
   return out.size > 0 ? out : null;
@@ -246,9 +255,12 @@ function extractX86_64Bytes(insns) {
   return bytes;
 }
 
-export function normalizeStackSlotAliases(inputLines) {
+export function normalizeStackSlotAliases(inputLines, options = {}) {
   if (!Array.isArray(inputLines) || inputLines.length === 0) return inputLines;
   const getText = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
+  const native=cleanupBatchWasm(inputLines,1,options);
+  if (native) return native;
+  if (options?.autoWasm) autoWasmRequired('ida_aliases','hex_ida_cleanup');
   const normHex = (hex) => hex.replace(/^0+(?=[0-9A-Fa-f])/, '').toUpperCase();
   const varByHex = new Map();
   const negLocalByHex = new Map();
@@ -605,26 +617,24 @@ function tryWasmDecompile(model, opts) {
         baseAddr,
         funcName,
       });
-      // Both alias rules require a local_ token. Avoid scanning every
-      // character of native lines twice when no such token can occur.
-      const normalizedLines = inputLines.some(line => (typeof line==='string' ? line : line?.text)?.includes('local_'))
-        ? normalizeStackSlotAliases(inputLines) : inputLines;
+      const normalizedLines = normalizeStackSlotAliases(inputLines,liftOpts);
       const lifted = liftReexecutableLines(normalizedLines, liftOpts);
       skippedStyle = lifted?.styleSkipped;
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
         try {
-          const extracted = extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
+          const extracted = liftOpts.autoWasm || liftOpts._nativeLayouts.native ? liftOpts._nativeLayouts : extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
           for (const entry of extracted) {
-            if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry);
-            if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry);
+            if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry, liftOpts);
+            if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry, liftOpts);
           }
           if (Array.isArray(extracted.calleeArgs)) {
             for (const ca of extracted.calleeArgs) {
-              if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca);
-              if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca);
+              if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca, liftOpts);
+              if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca, liftOpts);
             }
           }
-        } catch {
+        } catch (error) {
+          if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
           // Fail-closed: cross-function struct propagation is best-effort.
         }
       }
@@ -668,7 +678,7 @@ function tryWasmDecompile(model, opts) {
     partial,
     lossFlags,
     lossReasons,
-    codeBreaks: arm64CodeBreaks(words, baseAddr),
+    codeBreaks: arm64CodeBreaks(words, baseAddr, opts),
     ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
   if (overlayActive && !wasmRes.userContextApplied) {
@@ -690,7 +700,16 @@ function tryWasmDecompile(model, opts) {
  * it (REG-UNMAPPED-INSN, bainary-test 0x100007728 → 0x100007718).
  * @param {ArrayLike<number>} words @param {bigint} baseAddr @returns {bigint[]}
  */
-export function arm64CodeBreaks(words, baseAddr) {
+export function arm64CodeBreaks(words, baseAddr, options = {}) {
+  if (words.length && getEngineMode(options)!=='js') {
+    const mask=wasmDiscoveryDecisions(Uint32Array.from(words),19,words.length);
+    if (mask) {
+      const addresses=[];
+      for (let i=0;i<mask.length;++i) if (mask[i]) addresses.push(baseAddr+BigInt(i*4));
+      return addresses;
+    }
+  }
+  if (options.autoWasm && words.length) autoWasmRequired('code_breaks','hex_auto_structure');
   const out = [];
   for (let i = 0; i < words.length; i++) {
     const w = words[i] >>> 0;
@@ -748,9 +767,10 @@ function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr
   const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;
   const structRegistry = getBinaryInferredStructRegistry(binaryBytes);
   const addrHex = baseAddr != null ? BigInt(baseAddr).toString(16).toLowerCase() : '';
-  const knownInferred = lookupInferredParamStructs(structRegistry, addrHex, funcName);
+  const knownInferred = lookupInferredParamStructs(structRegistry, addrHex, funcName, liftOpts);
   if (knownInferred) liftOpts.inferredParamStructs = knownInferred;
   liftOpts._outInferredTypedefs = [];
+  liftOpts._nativeLayouts = [];
   return { liftOpts, structRegistry, addrHex };
 }
 
@@ -830,24 +850,25 @@ function applyFallbackStackFrameLift(res, model, opts) {
       baseAddr,
       funcName,
     });
-    const normalizedLines = normalizeStackSlotAliases(res.lines);
+    const normalizedLines = normalizeStackSlotAliases(res.lines,liftOpts);
     const lifted = liftReexecutableLines(normalizedLines, liftOpts);
     if (!lifted?.applied || !Array.isArray(lifted.lines) || lifted.lines.length === 0) {
       return res;
     }
     try {
-      const extracted = extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
+      const extracted = liftOpts.autoWasm || liftOpts._nativeLayouts.native ? liftOpts._nativeLayouts : extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
       for (const entry of extracted) {
-        if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry);
-        if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry);
+        if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry, liftOpts);
+        if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry, liftOpts);
       }
       if (Array.isArray(extracted.calleeArgs)) {
         for (const ca of extracted.calleeArgs) {
-          if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca);
-          if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca);
+          if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca, liftOpts);
+          if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca, liftOpts);
         }
       }
-    } catch {
+    } catch (error) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
       // Fail-closed: cross-function struct propagation is best-effort.
     }
     const rendered = renderLiftedLines(lifted.lines);
@@ -979,6 +1000,7 @@ export function tryDecompileFastPath(model, opts = {}) {
 
 /** The second half of `decompile()`: the JS decompiler after the fast path declined. */
 export function decompileJsFallback(model, opts = {}, fallbackReason = null) {
+  if (opts?.autoWasm) autoWasmRequired('decompile',fallbackReason ?? 'js_fallback');
   recordFallback('decompile_result:js');
   let jsRes;
   if (getEngineMode(opts) === 'js') {

@@ -86,3 +86,173 @@ export function unusedDefinitionsWasm(texts, definitions, helpers, options) {
     return drop;
   });
 }
+
+// Materialize user-owned lines before the lease. Only offsets, lengths and
+// omission bits cross back. Preserve the exact identity of unchanged rows.
+export function cleanupBatchWasm(lines, op, options) {
+  const n=lines.length;
+  if (!n || n>65536 || getEngineMode(options)==='js') return null;
+  const texts=lines.map(line=>typeof line==='string'?line:String(line?.text??''));
+  if (texts.some(text=>/[\uD800-\uDFFF]|[^\S\x00-\x7f]/u.test(text))) return null;
+  const input=pack(texts);
+  if (!input || 12*n+input.length>MAX_BYTES) return null;
+  const flags=Uint32Array.from(lines,line=>op===8?(line.indent<<5):op===6?(line.stackSlot?4:0):typeof line==='string'?3:(line?.indent??0)===0?1:0);
+  const size=Math.min(MAX_BYTES,65536+160*n+20*input.length);
+  const batch=runAutoBatch(op===7?'ida_layouts':op===1?'ida_aliases':'ida_types','hex_ida_cleanup',size,(run,buffer,ptr)=>{
+    const words=new Uint32Array(buffer,ptr,3*n);
+    const bytes=new Uint8Array(buffer,ptr,size);
+    for (let i=0;i<n;++i) words[i*3]=flags[i];
+    bytes.set(input,12*n);
+    const head=run(ptr,size,n,input.length,op);
+    if (head<0 || (op!==7 && op!==11 && head)) return null;
+    const layouts=head?readLayouts(bytes,head,n,12*n+input.length):[];
+    const changes=[];
+    for (let i=0;i<n;++i) {
+      const off=words[3*i],len=words[3*i+1],drop=words[3*i+2];
+      if (drop>7 || off<12*n || off+len>size) return null;
+      if (drop&2) changes.push([i,undefined]);
+      if (drop&1) changes.push([i,null]);
+      else if (off>=12*n+input.length) changes.push([i,decoder.decode(bytes.subarray(off,off+len))]);
+      if (drop&4) changes.push([i+1,undefined]);
+    }
+    return {changes,layouts};
+  });
+  if (!batch) return null;
+  const {changes,layouts}=batch;
+  if (op===11) return layouts.map(item=>item.layout);
+  if (!changes.length && !layouts.length) return lines;
+  const out=[];
+  let next=0;
+  for (const [i,text] of changes) {
+    while (next<i) out.push(lines[next++]);
+    if (text===undefined) {
+      const inc='#include <string.h>';
+      out.push(lines.some(x=>x && typeof x==='object')?{kind:'decl',indent:0,text:inc,row:null,addr:null,note:null}:inc);
+      continue;
+    }
+    const row=lines[next++];
+    if (text!=null) out.push(typeof row==='string'?text:{...row,text});
+  }
+  while (next<n) out.push(lines[next++]);
+  return layouts.length?insertLayouts(out,layouts,options):out;
+}
+
+export function mergeLayoutsWasm(left,right,options) {
+  if (left===right) return left;
+  const fields=[...left.fields,...right.fields].map(f=>f.offset+' '+f.size+' '+f.kind);
+  const result=cleanupBatchWasm(fields,11,options);
+  return result ? result[0] ?? left : null;
+}
+
+function readLayouts(bytes,offset,n,inputEnd) {
+  const words=new Uint32Array(bytes.buffer,bytes.byteOffset,bytes.length>>>2);
+  const read=(pos,len)=>{
+    if (pos<12*n || pos+len>bytes.length) throw new RangeError('invalid layout text');
+    return decoder.decode(bytes.subarray(pos,pos+len));
+  };
+  const out=[];
+  while (offset) {
+    if (offset<inputEnd || (offset&7) || offset+60>bytes.length) throw new RangeError('invalid layout record');
+    const k=offset/4;
+    const [next,before,after,param,name,nlen,alias,alen,td,tlen,hash,count,start,sites,total]=words.subarray(k,k+15);
+    if (before>=n || after>=n || count<2 || count>256 || (start&7) || start<inputEnd ||
+        start+count*16>bytes.length || (next && next<=offset)) throw new RangeError('invalid layout spans');
+    const hash8=hash.toString(16).padStart(8,'0');
+    const fields=[];
+    let byteSize=0;
+    for (let i=0;i<count;++i) {
+      const [pos,size,kind]=words.subarray(start/4+4*i,start/4+4*i+3);
+      if (pos<byteSize || ![1,2,4,8,16].includes(size)) throw new RangeError('invalid field extent');
+      fields.push({offset:pos,size,kind:String.fromCharCode(kind),name:'f'+pos.toString(16)});
+      byteSize=pos+size;
+    }
+    const calls=[];
+    if (total && (sites<inputEnd || (sites&7) || sites+16*total>bytes.length)) throw new RangeError('invalid call sites');
+    for (let j=0;j<total;++j) {
+      const [name,length,index]=words.subarray(sites/4+4*j,sites/4+4*j+3);
+      const calleeName=read(name,length);
+      calls.push({calleeName,calleeAddrHex:/^sub_([0-9a-f]+)$/i.exec(calleeName)?.[1]?.toLowerCase()??null,argIdx:index});
+    }
+    out.push({before,after,calls,alias:read(alias,alen),layout:{
+      paramIdx:param,paramName:read(name,nlen),hash8,structName:'hex_s_'+hash8,byteSize,fields,typedefText:read(td,tlen),
+    }});
+    offset=next;
+  }
+  return out;
+}
+
+function insertLayouts(lines,layouts,options) {
+  const obj=typeof lines[0]==='object';
+  const lead=!obj || lines.some(line=>/^\s+\S/.test(line?.text));
+  const make=(text,indent)=>{
+    if (lead) text='    '.repeat(indent)+text;
+    return obj?{text,kind:'decl',indent}:text;
+  };
+  const definitions=new Set(), inserts=new Map();
+  for (const {after,alias,layout,calls} of layouts) {
+    const row=lines[after];
+    const indent=row?.indent || Math.max(1,Math.round((/^\s*/.exec(obj?row.text:row)?.[0].length??0)/4));
+    let group=inserts.get(after);
+    if (!group) inserts.set(after,group=[]);
+    group.push(make(alias,layout.paramIdx===0xffffffff?indent:1));
+    definitions.add(layout.typedefText);
+    if (layout.paramIdx!==0xffffffff) options?._nativeLayouts?.push(layout);
+    if (options?._nativeLayouts && calls.length) {
+      options._nativeLayouts.calleeArgs??=[];
+      for (const call of calls) options._nativeLayouts.calleeArgs.push({...layout,...call});
+    }
+  }
+  const out=[];
+  for (let i=0;i<lines.length;++i) {
+    if (i===layouts[0].before) for (const td of definitions) {
+      options?._outInferredTypedefs?.push(td);
+      for (const line of td.split('\n')) out.push(make(line,0));
+    }
+    out.push(lines[i]);
+    if (inserts.has(i)) for (const line of inserts.get(i).reverse()) out.push(line);
+  }
+  return out;
+}
+
+// A separate prefix transports debug records. The engine checks identifiers,
+// type widths, conflicting layouts, use sites and the function scope. Original
+// lines are referenced by index so DWARF never supplies source provenance.
+export function debugLayoutsWasm(lines,options) {
+  if (!lines.length || getEngineMode(options)==='js') return null;
+  const meta=[];
+  const entries=x=>x instanceof Map?x.entries():Object.entries(x??{});
+  const add=(name,def,synthetic)=>{
+    if (!def || !Array.isArray(def.fields)) return;
+    meta.push('D '+name+' '+def.byteSize+(synthetic?' S':''));
+    for (const f of def.fields) {
+      if (!f) continue;
+      meta.push('F '+f.name+' '+f.offset+' '+f.size+' '+(synthetic?f.kind+f.size:f.type));
+    }
+  };
+  for (const [key,def] of entries(options.dwarfTypes)) add(def?.name??key,def,false);
+  for (const [name,p] of entries(options.functionDwarfTypes?.params)) {
+    if (p?.structName) meta.push('P '+(p.paramIndex??p.regIdx??4294967289)+' '+name+' '+p.structName+(p.isConst?' C':''));
+  }
+  for (const [idx,def] of entries(options.inferredParamStructs)) {
+    add(def.structName,def,true);
+    meta.push('P '+idx+' _ '+def.structName);
+  }
+  const header=meta.length+' '+(+!!options.reexecutable);
+  const input=[header,...meta,...lines];
+  const native=cleanupBatchWasm(input,10,options);
+  if (!native || native.length!==lines.length) return null;
+  const out=[];
+  for (let i=0;i<native.length;++i) {
+    const line=native[i],obj=typeof line!=='string',text=obj?line.text:line;
+    if (line===lines[i] || !text.includes('\n')) {out.push(line);continue;}
+    const parts=text.split('\n');
+    const anchor=parts[0]==='{'?0:parts.length-1;
+    for (let k=0;k<parts.length;++k) {
+      const part=parts[k];
+      if (!obj) out.push(part);
+      else if (k===anchor) out.push({...line,text:part});
+      else out.push({kind:'decl',indent:part.startsWith('    ')?1:0,text:part.trimStart()});
+    }
+  }
+  return out;
+}

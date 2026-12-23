@@ -10,7 +10,70 @@ extern "C" int32_t hex_auto_structure(uint32_t*, uint32_t, uint32_t, uint32_t, u
 
 extern "C" int32_t hex_discovery_records(uint32_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t);
 
+extern "C" int32_t hex_ida_cleanup(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int32_t hex_function_stream(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t);
+
 int main() {
+  {
+    alignas(8) static uint32_t wire[65536];
+    const char input[]="void f(void *p)\0{\0    *(uint64_t *)p = 1;\0    *(uint64_t *)((uint8_t *)p + 8) = 2;\0}";
+    for (uint32_t op=1;op<=13;++op) {
+      if (op==10 || op==11) continue;
+      auto* base=reinterpret_cast<char*>(wire);
+      std::memset(wire,0,sizeof(wire));
+      std::memcpy(base+60,input,sizeof(input));
+      assert(hex_ida_cleanup(wire,60+sizeof(input)-1,5,sizeof(input),op)<0);
+      assert(hex_ida_cleanup(wire,sizeof(wire),5,sizeof(input)-1,op)<0);
+      // A rejected call owns the entire lease, including the omitted terminator.
+      std::memcpy(base+60,input,sizeof(input));
+      int32_t result=hex_ida_cleanup(wire,sizeof(wire),5,sizeof(input),op);
+      if (result<0) std::fprintf(stderr,"cleanup rejected op %u\n",op);
+      assert(result>=0);
+      if (op==7) {
+        assert(result>0 && (result&7)==0 && size_t(result)+52<sizeof(wire));
+        assert(wire[result/4+10]==0xf2e2c3fdu);
+        assert(wire[result/4+11]==2);
+      }
+      for (int i=0;i<5;++i) assert(wire[3*i]>=60 && wire[3*i]+wire[3*i+1]<=sizeof(wire));
+    }
+    auto records=[&](uint32_t op,const char* data,uint32_t n,uint32_t bytes) {
+      std::memset(wire,0,sizeof(wire));
+      std::memcpy(reinterpret_cast<char*>(wire)+12*n,data,bytes);
+      assert(hex_ida_cleanup(wire,sizeof(wire),n,bytes-1,op)<0);
+      std::memcpy(reinterpret_cast<char*>(wire)+12*n,data,bytes);
+      for (uint32_t i=0;i<n;++i) wire[3*i]=3; // pre-indented strings
+      return hex_ida_cleanup(wire,sizeof(wire),n,bytes,op);
+    };
+    const char facts[]="0 8 u\0" "8 8 u";
+    const int32_t joined=records(11,facts,2,sizeof(facts));
+    assert(joined>0 && wire[joined/4+10]==0xf2e2c3fdu);
+    const char debug[]="3 1\0D S 4\0F x 0 4 int32_t\0P 0 p S\0"
+                       "int f(void *p)\0{\0    return *(int32_t *)p;\0}";
+    assert(records(10,debug,8,sizeof(debug))==0);
+    assert(wire[19]==std::strlen("    return p->x;"));
+    const char slots[]="int var_010;\0int local_10;\0return local_10;";
+    std::memset(wire,0,sizeof(wire));
+    std::memcpy(reinterpret_cast<char*>(wire)+36,slots,sizeof(slots));
+    assert(hex_ida_cleanup(wire,sizeof(wire),3,sizeof(slots),1)==0);
+    assert(wire[5]==1 && wire[7]==15);
+    assert(!std::memcmp(reinterpret_cast<char*>(wire)+wire[6],"return var_010;",15));
+    std::memset(wire,0,sizeof(wire));
+    assert(hex_function_stream(wire,18432,1,0,8,0,0,0)<0);
+    wire[4608]=0xd65f03c0;
+    assert(hex_function_stream(wire,sizeof(wire),1,0,8,0,0,0)==3);
+    assert(wire[4610]&4);
+    wire[4608]=0xd503201f;
+    assert(hex_function_stream(wire,sizeof(wire),1,4,8,0,0,1)==3);
+    assert(wire[4610]&4);
+    wire[6]=0xffffffff;
+    assert(hex_function_stream(wire,sizeof(wire),0,8,8,0,0,1)<0);
+    assert(hex_auto_structure(wire,4,17,1,0,0)<0);
+    assert(hex_auto_structure(wire,12,18,1,1,0)<0);
+    assert(hex_auto_structure(wire,4,19,2,0,0)<0);
+    assert(hex_auto_structure(wire,4,20,1,0,0)<0);
+    assert(hex_auto_structure(wire,8,21,1,0,0)<0);
+  }
+
   alignas(8) uint32_t data[2048]{};
   auto* bytes = reinterpret_cast<char*>(data);
   data[0]=14; data[1]=3; data[2]=14; data[3]=10;

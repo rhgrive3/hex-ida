@@ -10381,9 +10381,9 @@ export function wasmDiscoveryRecords(bytes, op, arg, aux, field=0n, image=0n, lo
   return result;
 }
 
-export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0) {
+export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0, falls = 0) {
   const domain = 'function_decisions';
-  if (getEngineMode()==='js' || (op!==15 && op!==16) || !(data instanceof Uint32Array) ||
+  if (getEngineMode()==='js' || (!Number.isInteger(op) || op<15 || (op>20 && op!==22)) || !(data instanceof Uint32Array) ||
       !data.length || data.byteLength>8388608) return noteFallback(domain,'invalid_input');
   const ex = getHexEngineExportsSafe();
   if (!ex?.hex_auto_structure || isRetiredEngine(ex) || data.buffer===ex.memory.buffer)
@@ -10395,7 +10395,9 @@ export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0) {
     if (!ptr) return noteFallback(domain,'oom');
     const rows = new Uint32Array(ex.memory.buffer,ptr,data.length);
     rows.set(data);
-    if (ex.hex_auto_structure(ptr,data.byteLength,op,n,m,size)!==0) return noteFallback(domain,'rejected');
+    const rc=op===22 ? ex.hex_function_windows?.(ptr,data.byteLength,n,m,size,falls)
+      : ex.hex_auto_structure(ptr,data.byteLength,op,n,m,size);
+    if (rc!==0) return noteFallback(domain,'rejected');
     if (op===15) {
       if (rows[0]>n+m || rows[0]+2>rows.length) return noteFallback(domain,'invalid_count');
       result=rows.slice(2,2+rows[0]);
@@ -10952,4 +10954,36 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
   } finally {
     resetScratchSafe(ex, 'ida_ptr_array');
   }
+}
+
+// Opaque, pointer-free cursor. The worker may yield or cancel after every
+// page without holding the shared arena or leaking state into another scan.
+export function wasmFunctionStream(cursor, input, relocations, start, size, base, finish) {
+  const domain='function_stream';
+  const n=input.length;
+  if (getEngineMode()==='js' || n>32768 || cursor.length!==4608 ||
+      relocations.length!==n || !Number.isInteger(size) || size<0 || size>0xffffffff ||
+      !Number.isInteger(start) || start<0 || start+4*n>size || base<0n || base+BigInt(size)>0xffffffffffffffffn)
+    return noteFallback(domain,'invalid_input');
+  const ex=getHexEngineExportsSafe();
+  if (!ex?.hex_function_stream || isRetiredEngine(ex)) return noteFallback(domain,'unavailable');
+  const offset=4608+2*n, length=offset+24*n+4096;
+  const full=+(getEngineMode()==='wasm');
+  let result=null;
+  try {
+    resetEngineScratch(ex);
+    const ptr=allocEngineScratch(ex,length*4);
+    if (!ptr) return noteFallback(domain,'oom');
+    const data=new Uint32Array(ex.memory.buffer,ptr,length);
+    data.set(cursor); data.set(input,4608); data.set(relocations,4608+n);
+    const used=ex.hex_function_stream(ptr,length*4,n,start,size,base,full,+finish);
+    if (used<0 || used%3 || used>length-offset) return noteFallback(domain,'invalid_count');
+    result={cursor:data.slice(0,4608), events:data.slice(offset,offset+used)};
+  } catch (error) {
+    return noteFallback(domain,'exception',error,ex);
+  } finally {
+    if (!resetScratchSafe(ex,domain)) result=null;
+  }
+  if (result) recordWasmCall(domain);
+  return result;
 }

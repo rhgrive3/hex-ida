@@ -523,12 +523,103 @@ bool select_starts(U* ptr, U words, U n) {
   return true;
 }
 
+// REG-DISCOVERY-TAIL (wasm-worker-strings.test.mjs): one restored SP
+// alone is ambiguous. Each lane contains independent evidence, including
+// the raw multiplicity (saturated by the caller only at the wire limit).
+bool promote(U* ptr,U words,U n,U type) {
+  if (n>words/2 || type>6) return false;
+  for (U i=0;i<n;++i) {
+    const U bits=ptr[2*i], count=ptr[2*i+1];
+    bool accept=false;
+    switch (type) {
+      case 0: accept=count>=2 || (bits&3); break;
+      case 1: accept=bits&3; break;
+      case 2: accept=(bits&1) || count>=2; break;
+      case 3: accept=bits!=0; break;
+      case 4: accept=(bits&1)?(bits&~3u)!=0:(bits&2)!=0; break;
+      case 5: accept=(bits&1) && ((bits&2) || !(bits&12)); break;
+      case 6: accept=(bits&1) || count>=6; break;
+    }
+    ptr[i]=accept;
+  }
+  return true;
+}
+
+// Equal target vectors must compare in full (including carry above bit
+// 63). A hash collision must never suppress a function.
+bool address_groups(U* p,U words,U n,U m) {
+  if (n>words/4 || m>(words-4*n)/4) return false;
+  auto* rows=p+4*n;
+  auto* order=p+2*n;
+  U next=0;
+  for (U i=0;i<n;++i) {
+    if (p[2*i]!=next || p[2*i+1]>m-next) return false;
+    next+=p[2*i+1];
+    order[i]=i;
+  }
+  if (next!=m) return false;
+  auto compare=[&](U i,U j) {
+    U a=p[i*2], b=p[j*2], len=p[i*2+1];
+    if (len!=p[j*2+1]) return len<p[j*2+1]?-1:1;
+    for (U k=0;k<len;++k) for (U h=0;h<3;++h) {
+      U x=rows[(a+k)*4+h],y=rows[(b+k)*4+h];
+      if (x!=y) return x<y?-1:1;
+    }
+    return 0;
+  };
+  sort(order,order+n,n,[&](U i,U j){return compare(i,j)<0;});
+  for (U i=0;i<n;++i) {
+    const U idx=order[i], pos=2*idx, len=p[pos+1];
+    bool keep=len<10 && !(i && !compare(idx,order[i-1])) &&
+                       !(i+1<n && !compare(idx,order[i+1]));
+    for (U k=0;k<len;++k) if (rows[(p[pos]+k)*4+3]) keep=true;
+    order[n+idx]=keep;
+  }
+  for (U i=0;i<n;++i) p[i]=order[n+i];
+  return true;
+}
+
+bool breaks(U* p,U words,U n) {
+  if (n>words) return false;
+  for (U i=0;i<n;++i) {
+    const U w=p[i];
+    p[i]=(w&0xfc000000)==0x14000000 || (w&0xfffffc1f)==0xd61f0000 ||
+         (w&0xfffff800)==0xd61f0800 || (w&0xfffff800)==0xd71f0800 ||
+         (w&0xfffffc1f)==0xd65f0000 || w==0xd65f0bff || w==0xd65f0fff ||
+         w==0xd69f03e0 || w==0xd69f0bff || w==0xd69f0fff ||
+         (w&0xffe0001f)==0xd4200000 || !(w>>16);
+  }
+  return true;
+}
+
+// #5950 (wasm-worker-strings): confidence from a merged source does
+// not establish exactness. Check all records before deduplicating VAs.
+bool seeds(U* p,U words,U n) {
+  if (words<2 || n>(words-2)/6) return false;
+  auto* values=reinterpret_cast<V*>(p+2);
+  bool exact=n!=0;
+  for (U i=0;i<n;++i) {
+    auto* row=p+2+6*i;
+    double confidence;
+    __builtin_memcpy(&confidence,row+2,8);
+    const U flags=row[4],source=row[5];
+    if (!(confidence>=0.9 && confidence<=1.0) ||
+        (!(flags&3) && ((flags&4) || source>=7))) exact=false;
+    values[i]=V(row[0])|(V(row[1])<<32);
+  }
+  sort(values,values+n,n,[](V a,V b){return a<b;});
+  U k=0;
+  for (U i=0;i<n;++i) if (!k || values[i]!=values[k-1]) values[k++]=values[i];
+  p[0]=k; p[1]=exact;
+  return true;
+}
+
 }  // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());
@@ -555,6 +646,17 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 14: ok = global_refs(ptr,words,n,m); break;
     case 15: ok = propagate_tails(ptr,words,n,m,flags); break;
     case 16: ok = select_starts(ptr,words,n); break;
+    case 17: ok = promote(ptr,words,n,m); break;
+    case 18: ok = address_groups(ptr,words,n,m); break;
+    case 19: ok = breaks(ptr,words,n); break;
+    case 21: ok=seeds(ptr,words,n); break;
+    case 20:
+      if (n<=words/4) {
+        auto* addresses=reinterpret_cast<V*>(ptr);
+        sort(addresses,addresses+n,n,[](V a,V b){return a<b;});
+        ok=true;
+      }
+      break;
   }
   return ok ? 0 : -1;
 }

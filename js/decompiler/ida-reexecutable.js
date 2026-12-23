@@ -1,7 +1,7 @@
 // @ts-check
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { unusedDefinitionsWasm } from './ida-batch-wasm.js';
+import { cleanupBatchWasm, unusedDefinitionsWasm } from './ida-batch-wasm.js';
 import { countCodeBraces, countIdent, matchParen, splitTop } from './ida-style-lex.js';
 
 function inlineRoStringGlobalDefines(lines) {
@@ -1604,11 +1604,25 @@ function ensureStringHeaderForMemset(lines) {
 }
 
 /** Clean up lifted C before the engine checks the complete translation unit. */
-export function cleanupReexecutableLines(lines, options = {}) {
+export function cleanupReexecutableLines(lines, options = {}, bufferPass = null) {
+  if (!lines.length) return lines;
+  const native=cleanupBatchWasm(lines,12,options);
+  if (!native && options?.autoWasm) autoWasmRequired('ida_types','hex_ida_cleanup');
+  const cleaned=native ?? cleanupReexecutableCasts(
+    foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(lines))),
+  );
+  if (!cleaned.length) return cleaned;
   const finalLines = pruneUnusedGlobalDefines(
     pruneUnusedStaticInlineHelpers(
-      cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(lines)))), options,
+      cleaned, options,
     ), options,
   );
+  if (!finalLines.length) return finalLines;
+  const finished=cleanupBatchWasm(finalLines,bufferPass?13:3,options);
+  if (finished) {
+    if (bufferPass) bufferPass.applied=true;
+    return finished;
+  }
+  if (options?.autoWasm) autoWasmRequired('ida_types','hex_ida_cleanup');
   return ensureStringHeaderForMemset(castOwnIntegerCallsIntoPointerLocals(finalLines));
 }

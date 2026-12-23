@@ -64,6 +64,10 @@ test('REG-STREAM-STRINGS: platform preserves scalar counts, CR policy and exact 
   const bytes=new Uint8Array(262144+mixed.length-2);
   bytes.set(mixed,262144-2);
   await client.open(machoBytes(bytes));
+  const seedCalls=getWasmCallCount('function_seeds');
+  assert.deepEqual(await client.request({t:'guessFunctions',autoWasm:true}),await client.request({t:'guessFunctions'}));
+  assert.equal(getWasmCallCount('function_seeds'),seedCalls+1);
+  assert.equal((await client.request({t:'valueShapes',autoWasm:true})).complete,false);
   const before=getWasmCallCount('worker_strings');
   for (const opts of [{min:4},{min:2,limit:2},{min:2,utf16:'both'},{min:2,utf16:false}]) {
     const msg={t:'strings',regionId:'raw',...opts};

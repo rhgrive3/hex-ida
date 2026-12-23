@@ -68,7 +68,7 @@ async function discover(bridge, limit = 400000, cancel = false, autoWasm = false
     if (cancel) cancelledRequests.add('0:1');
     const result = await handle({t:'guessFunctions', regionId:'code', autoWasm, limit, requestId:1, epoch:0});
     if (cancel) return {cancelled:result.cancelled, cacheSize:__metaReadCacheByReq.size};
-    const ev = await __functionEvidence(code, slice, 2, limit, 0);
+    const ev = await __functionEvidence(code, slice, 2, limit, 0, autoWasm);
     for (const [key, value] of Object.entries(ev)) {
       if (value?.forEach && !Array.isArray(value)) {
         const addrs = [];
@@ -99,9 +99,12 @@ test('REG-DISCOVERY-WINDOW: classic worker sparse scans preserve open windows, r
   const before = domains.map(d => getWasmCallCount(d));
   const batch = { ...engine, DISCOVERY_SCAN_WORDS:64 };
   assert.deepEqual(await discover(batch), expected);
+  const streams = getWasmCallCount("function_stream");
   const decisions = getWasmCallCount('function_decisions');
   assert.deepEqual(await discover(batch, 400000, false, true), expected);
   assert.ok(getWasmCallCount('function_decisions') >= decisions+2);
+  assert.ok(getWasmCallCount("function_stream") > streams);
+  await assert.rejects(discover({...batch, wasmFunctionStream:null},400000,false,true), /AUTO_WASM_REQUIRED/);
   domains.forEach((d, i) => assert.ok(getWasmCallCount(d) > before[i], d));
   assert.deepEqual(await discover(batch, 2), await discover({}, 2));
   assert.deepEqual(await discover(batch, 100, true), {cancelled:true, cacheSize:0});
@@ -345,4 +348,11 @@ test('REG-DISCOVERY-SWIFT: descriptor aliases, metadata initialization, vtables 
   assert.deepEqual(await read(engine),oracle);
   put(32,0xe0010090);
   assert.deepEqual([...(await read(engine))],[base+128n]);
+});
+
+test('REG-DISCOVERY-OFFSET: oversized windows fail before reading or wrapping offsets',async()=>{
+  const w=loadWorker(engine);
+  await assert.rejects(w.guessFunctions({autoWasm:true},{
+    region:{vmAddr:base,size:0x100000001n},
+  }),{code:'AUTO_WASM_REQUIRED'});
 });

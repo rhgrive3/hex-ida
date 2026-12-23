@@ -86,6 +86,12 @@ int32_t hex_arm64_function_discovery(const uint32_t* words, uint32_t count,
     uint32_t header = i | (kind << 16);
     if (prologue) header |= kPrologue;
     if (terminal) header |= kTerminal;
+    if (!evidence) {
+      if (direct) header|=1u<<26;
+      if ((w&0xfffffc1fu)==0xd61f0000u || (w&0xfffff81fu)==0xd61f081fu ||
+          (w&0xfffff800u)==0xd71f0800u) header|=1u<<27;
+      if (ret) header|=1u<<28;
+    }
     uint64_t delta = 0;
     const bool target = hex_arm64_branch_imm26(w, 0, &delta) ||
                         hex_arm64_cond_branch_target(w, 0, &delta);
@@ -555,4 +561,304 @@ int32_t hex_discovery_records(uint32_t* h, uint32_t bytes, uint32_t op,
     }
   } else return -1;
   return static_cast<int32_t>(used);
+}
+
+namespace stream {
+using U = uint32_t;
+using V = uint64_t;
+
+// REG-DISCOVERY-WINDOW (wasm-function-discovery.test.mjs): a thunk, a
+// descriptor or a restored FP/LR pair can straddle any page. The cursor is
+// request-local and contains no addresses into scratch. Validate every
+// externally supplied count before using it, even on a final empty page.
+struct Pattern {
+  U active, length, width, run, last;
+  U kinds[12], signature[12];
+};
+struct State {
+  U prev, second, third, terminal, trap, leaf, ntrap, nudf, groups;
+  Pattern indirect, direct;
+  U traps[4097], udf[257];
+};
+static_assert(sizeof(State) <= 18432);
+enum Event : U {
+  Prologue=1, Frame=2, Terminal=4, Indirect=8, Trap=16, Dense=32,
+  Thunk=64, Repeat=128, DirectRepeat=256, Call=512, Conditional=1024,
+  Branch=2048, Pair=4096, Restore=8192, Sp=16384,
+  Address=32768, Stride=65536, Period=131072
+};
+
+struct Sink {
+  U *out, cap, used;
+  bool failed;
+  void write(U a,U b,U c) {
+    if (used+3>cap) { failed=true; return; }
+    out[used++]=a; out[used++]=b; out[used++]=c;
+  }
+  void pattern(Pattern& p,U pos,U kind,bool hit,bool direct) {
+    const U limit=direct?8:12, minimum=direct?5:3;
+    if (p.active && p.length<limit) {
+      p.kinds[p.length++]=kind;
+      if (!hit) return;
+      bool ok=true;
+      if (direct) {
+        ok=p.length>=2 && kind==HEX_ARM64_KIND_BRANCH;
+        for (U j=0;j+1<p.length;++j) {
+          U k=p.kinds[j];
+          if (k==HEX_ARM64_KIND_BRANCH || k==HEX_ARM64_KIND_CONDBR || k==HEX_ARM64_KIND_CALL ||
+              k==HEX_ARM64_KIND_INDCALL || k==HEX_ARM64_KIND_RET) ok=false;
+        }
+      }
+      bool same=ok && p.length==p.width;
+      for (U j=0;j<p.length;++j) {
+        if (p.kinds[j]!=p.signature[j]) same=false;
+        p.signature[j]=p.kinds[j];
+      }
+      p.width=ok?p.length:0;
+      p.run=!ok?0:same?p.run+1:direct?2:1;
+      if (p.run>=minimum) {
+        U end=(direct?pos:p.last)+4;
+        for (U j=0;j<(p.run==minimum?minimum:1);++j)
+          write(direct?DirectRepeat:Repeat,end-j*4*p.width,0);
+      }
+    } else {
+      if (!hit && !p.active) return;
+      p.run=p.width=0;
+    }
+    p.length=0; p.last=pos; p.active=hit;
+  }
+  void flushUdf(State& s,U pos) {
+    const U n=s.nudf;
+    s.nudf=0;
+    if (n<8 || n>256 || n%4 || s.groups>=1024) return;
+    V seen=0;
+    for (U i=0;i<n;i+=4) {
+      U x=s.udf[i];
+      if (!x || x>64) return;
+      seen|=V(1)<<(x-1);
+    }
+    if (__builtin_popcountll(seen)<=3) {
+      ++s.groups;
+      write(Period,pos-n*4,(n/4)<<8|4);
+    }
+  }
+  void flushTraps(State& s,U pos) {
+    const U n=s.ntrap;
+    s.ntrap=0;
+    if (n<12 || n>4096 || s.groups>=1024) return;
+    const U start=pos-4*n, width=s.traps[0];
+    if (width>=12 && width<=128 && !(width&3)) {
+      U step=width/4,count=0;
+      for (U i=0;i<n;i+=step) {
+        U v=s.traps[i];
+        if (!v || v>256 || (v&3)) { count=0; break; }
+        ++count;
+      }
+      if (count>=4) write(Stride,start,count<<8|step);
+    }
+    // Preserve first occurrence order and the shared endpoint between
+    // successive periods. Chains are built backwards in bounded storage.
+    uint16_t heads[8192]{}, next[4096];
+    for (U i=n;i--;) {
+      U slot=(s.traps[i]*2654435761u)>>19;
+      while (heads[slot] && s.traps[heads[slot]-1]!=s.traps[i]) slot=(slot+1)&8191;
+      next[i]=heads[slot]; heads[slot]=i+1;
+    }
+    for (U i=0;i<n && s.groups<1024;++i) {
+      U slot=(s.traps[i]*2654435761u)>>19;
+      while (s.traps[heads[slot]-1]!=s.traps[i]) slot=(slot+1)&8191;
+      if (heads[slot]!=i+1) continue;
+      U j=i;
+      while (next[j] && s.groups<1024) {
+        U k=next[j]-1, gap=k-j;
+        if (gap>=3 && gap<=16) {
+          U count=2;
+          while (next[k]==k+gap+1) { k+=gap; ++count; }
+          if (count>=4) {
+            write(Period,start+4*j,count<<8|gap);
+            ++s.groups;
+          }
+        }
+        j=k;
+      }
+    }
+  }
+};
+bool br(U w) {
+  return (w&0xfffffc1fu)==0xd61f0000u || (w&0xfffff81fu)==0xd61f081fu ||
+         (w&0xfffff800u)==0xd71f0800u;
+}
+} // namespace stream
+
+extern "C" HEX_WASM_EXPORT("hex_function_stream")
+int32_t hex_function_stream(uint32_t* data,uint32_t bytes,uint32_t count,uint32_t start,
+                            uint32_t size,uint64_t base,uint32_t full,uint32_t finish) {
+  using namespace stream;
+  if (count>32768 || start>size || (start&3) || count>(size-start)/4 ||
+      bytes>4194304 || bytes<18432+8*count || (bytes&3) || !valid_span(data,bytes) ||
+      full>1 || finish>1 || base>UINT64_MAX-size) return -1;
+  State& s=*reinterpret_cast<State*>(data);
+  if (s.ntrap>4097 || s.nudf>257 || s.groups>1024 || s.direct.length>8 || s.indirect.length>12 ||
+      s.ntrap>start/4 || s.nudf>start/4) return -1;
+  auto* words=data+4608;
+  Sink sink{words+2*count,bytes/4-4608-2*count,0,false};
+  for (U i=0;i<count && !sink.failed;++i) {
+    const U pos=start+i*4,w=words[i],kind=discovery_kind(w,full);
+    const bool relocated=words[count+i]!=0, indirect=br(w);
+    const bool direct=!relocated && (w&0xfc000000u)==0x14000000u;
+    const bool ret=kind==HEX_ARM64_KIND_RET && (w&0xfffffbffu)!=0xd69f0bffu;
+    const bool trap=kind==HEX_ARM64_KIND_TRAP;
+    U bits=0,dest=0;
+    if (hex_arm64_looks_like_prologue(w) && w!=0xd503241fu && w!=0xd503249fu) bits|=Prologue;
+    if (pos && (w>>23)==0x122 && (w&1023)==1021 && frame_pair(s.prev,false)) bits|=Frame;
+    if (!pos || s.terminal) bits|=Terminal;
+    if (pos && br(s.prev)) bits|=Indirect;
+    if (s.trap) bits|=Trap;
+    V target=0;
+    const bool imm=!relocated && hex_arm64_branch_imm26(w,pos,&target);
+    if ((imm || hex_arm64_cond_branch_target(w,pos,&target)) && target<size) {
+      dest=U(target);
+      bits|=!imm?Conditional:direct?Branch:Call;
+      if (direct && pos) {
+        if (frame_pair(s.prev,true)) bits|=Pair|Restore;
+        else if ((pos>=8 && frame_pair(s.second,true)) || (pos>=12 && frame_pair(s.third,true))) bits|=Restore;
+        if ((s.prev>>23)==0x122 && (s.prev&1023)==1023) bits|=Sp;
+      }
+    }
+    if (bits) sink.write(bits,pos,dest);
+    if (ret && pos>=8) {
+      if (discovery_kind(s.second,full)==HEX_ARM64_KIND_ADRP &&
+          discovery_kind(s.prev,full)==HEX_ARM64_KIND_ARITH) {
+        if (!(s.second&31) && !(s.prev&1023)) {
+          if (pos>=20 && s.leaf==pos-12) {
+            sink.write(Dense,pos-20,0);
+            sink.write(Dense,pos-8,0);
+          }
+          s.leaf=pos;
+        } else s.leaf=0;
+      }
+      HexArm64PcRel rel{};
+      HexArm64PairedOffset off{};
+      if (hex_arm64_pc_rel_target(s.second,base+pos-8,&rel) &&
+          hex_arm64_paired_offset(s.prev,&off) && !off.load && rel.reg==off.rn) {
+        const V address=rel.value+off.imm;
+        sink.write(Address|(address<rel.value),pos-8,U(address));
+        sink.write(0,U(address>>32),0);
+      }
+    }
+    if (indirect && pos>=8 && pos+4<size) {
+      HexArm64MemAccess a{},b{};
+      if (hex_arm64_memory_access(s.prev,&b) && b.load && b.reg==((w>>5)&31)) {
+        const U reg=s.second&31;
+        if ((hex_arm64_memory_access(s.second,&a) && a.load && !a.base && a.mode==HEX_ARM64_MEM_MODE_PRE && b.base==a.reg) ||
+            (pos>=12 && discovery_kind(s.second,full)==HEX_ARM64_KIND_LOGIC && reg==((s.second>>5)&31) &&
+             b.base==reg && hex_arm64_memory_access(s.third,&a) && a.load && a.reg==reg))
+          sink.write(Thunk,pos+4,0);
+      }
+    }
+    sink.pattern(s.direct,pos,kind,direct && target==V(pos)+4,true);
+    if (w && w<65536) { if (s.nudf<257) s.udf[s.nudf++]=w; }
+    else if (s.nudf) sink.flushUdf(s,pos);
+    if (trap) { if (s.ntrap<4097) s.traps[s.ntrap++]=w; }
+    else if (s.ntrap) sink.flushTraps(s,pos);
+    sink.pattern(s.indirect,pos,kind,indirect,false);
+    s.trap=trap; s.terminal=ret || kind==HEX_ARM64_KIND_BRANCH || trap;
+    s.third=s.second; s.second=s.prev; s.prev=w;
+  }
+  if (finish) {
+    sink.flushUdf(s,start+count*4);
+    sink.flushTraps(s,start+count*4);
+  }
+  return sink.failed?-1:int32_t(sink.used);
+}
+
+namespace stream {
+// Three-word leaf signatures used by guessFunctions. Unknown trailing
+// words have kind 255. Targets admitted earlier in this same page must
+// participate immediately in the branch-to-known rule.
+enum Kind:U {
+  adrp=HEX_ARM64_KIND_ADRP, imm=HEX_ARM64_KIND_MOVIMM, mov=HEX_ARM64_KIND_MOVREG,
+  alu=HEX_ARM64_KIND_ARITH, load=HEX_ARM64_KIND_LOAD, store=HEX_ARM64_KIND_STORE,
+  cmp=HEX_ARM64_KIND_CMP, cond=HEX_ARM64_KIND_CONDBR, branch=HEX_ARM64_KIND_BRANCH,
+  ret=HEX_ARM64_KIND_RET, logic=HEX_ARM64_KIND_LOGIC, trap=HEX_ARM64_KIND_TRAP,
+  csel=HEX_ARM64_KIND_CSEL
+};
+bool window(U* data,U i,U mode,U cohort,U falls) {
+  auto* r=data+8*i;
+  U f=r[0],w=r[1],x=r[2],y=r[3],k=r[4]&255,b=(r[4]>>8)&255,c=(r[4]>>16)&255;
+  const U rd=w&31,rn=(w>>5)&31,rm=(w>>16)&31,dx=x&31,nx=(x>>5)&31,dy=y&31,ny=(y>>5)&31;
+  if (mode==6) return !(cohort>=1000 && falls>=1000 && V(falls)*50>=cohort && (f&16) && !(f&32));
+  if (f&1) return false;
+  if (mode==4) return !(f&2);
+  if (mode==5) return k==branch && !(f&34) && (f&64);
+  if (mode==2) return !(f&2) && (k==adrp || k==alu || k==store);
+  HexArm64MemAccess a{},m{},z{};
+  const bool mem=(k==load || k==store) && hex_arm64_memory_access(w,&a);
+  if (mode==0) {
+    if (k==HEX_ARM64_KIND_SHIFT && rd==8 && rn==0 && b==adrp && dx==9 && c==alu && dy==9 && ny==9) return true;
+    if (f&2) return false;
+    return k==load || k==adrp || k==ret || k==logic || k==HEX_ARM64_KIND_FCONV ||
+      k==HEX_ARM64_KIND_FARITH || k==HEX_ARM64_KIND_SIMD ||
+      (k==mov && (b==adrp || b==imm || (b==store && c==load))) ||
+      (k==imm && (b==branch || b==ret || (b==imm && c==branch) || (b==store && c==ret))) ||
+      (k==branch && b==store) || (k==alu && (b==cmp || b==imm)) ||
+      (k==store && (b==store || (b==imm && c==store) || (b==ret &&
+        ((mem && a.store && !a.pair && !a.base && a.reg==2) || c==load || c==alu || c==mov || c==imm)))) ||
+      (k==cond && (b==alu || b==store || b==load || b==cond)) ||
+      (k==cmp && ((b==csel && c==ret) || (b==cond && c==adrp))) ||
+      (k==trap && b==trap && c==trap);
+  }
+  if (mem && a.load && a.reg==1 && a.base==1 && b==alu && !dx && !nx && c==imm && dy==2) return true;
+  if (mode==3 && k==adrp && rd==1 && b==alu && dx==1 && nx==1 && c==alu && dy==2 && ny==1) return true;
+  if (f&2) return false;
+  const bool mem1=(b==load || b==store) && hex_arm64_memory_access(x,&m);
+  const bool mem2=(c==load || c==store) && hex_arm64_memory_access(y,&z);
+  if (mode==1) {
+    return (k==load && mem && a.load && a.pair && !a.base && b==load && mem1 && m.load &&
+             m.base==a.reg2 && c==mov && !dy && ((y>>16)&31)==a.reg2) ||
+           (k==adrp && b==load && c==load && mem1 && mem2 && m.load && m.base==rd && m.reg==rd &&
+             z.load && (!z.indexed || z.reg!=z.base)) ||
+           (k==branch && (w&0xfc000000)==0x14000000 && (b==store || b==adrp || b==alu || b==ret || b==cmp || b==mov));
+  }
+  auto known=[&](U slot) {
+    if (f&(4u<<slot)) return true;
+    U lo=0,hi=i,dest=r[6+slot];
+    while (lo<hi) {
+      U mid=(lo+hi)/2;
+      if (data[8*mid+5]<dest) lo=mid+1;
+      else hi=mid;
+    }
+    return lo<i && data[8*lo+5]==dest && (data[8*lo]&128);
+  };
+  switch (k) {
+    case ret: return true;
+    case adrp:
+      if (b==adrp) return true;
+      if (b==load) return c==branch || c==ret || c==load || c==adrp || c==alu || c==cmp ||
+        (c==store && mem1 && mem2 && m.load && m.base==rd && m.reg==rd && z.store && !z.base && z.indexed);
+      if (b==store) return mem1 && m.base==rd;
+      return b==alu && dx==rd && nx==rd &&
+        ((c==load && mem2 && z.base==rd) || c==imm || c==ret || (c==branch && known(1)));
+    case alu: return (!rd && !rn) || b==cmp || (b==load && c==cmp) || (b==branch && known(0));
+    case load: return (mem && a.load && !a.base && !a.reg) || (b==logic && c==ret) ||
+      (b==cmp && c==csel) || (b==branch && (c==alu || known(0))) || ((b==load || b==mov) && c==branch && known(1));
+    case mov: return ((b==mov || b==load) && c==adrp) || (b==branch && known(0)) ||
+      (rd==1 && rn==31 && rm==2 && b==alu && !dx && !nx && c==branch && (y&0xfc000000)==0x14000000);
+    case cond: return b==store && c==store;
+    case imm: return b==ret || (b==branch && (c==store || c==mov)) ||
+      (b==imm && c==branch && ((rd>=2 && rd<=7) || (dx>=2 && dx<=7)));
+    default: return false;
+  }
+}
+} // namespace stream
+
+extern "C" HEX_WASM_EXPORT("hex_function_windows")
+int32_t hex_function_windows(uint32_t* p,uint32_t bytes,uint32_t n,uint32_t mode,uint32_t cohort,uint32_t falls) {
+  if (!n || n>32768 || bytes!=n*32 || !valid_span(p,bytes) || mode>6) return -1;
+  for (uint32_t i=0;i<n;++i) {
+    if (p[8*i]&~127u) return -1;
+    if (stream::window(p,i,mode,cohort,falls)) p[8*i]|=128;
+  }
+  for (uint32_t i=0;i<n;++i) p[i]=p[8*i]>>7;
+  return 0;
 }

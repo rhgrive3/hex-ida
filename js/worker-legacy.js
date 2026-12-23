@@ -1737,6 +1737,11 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
   if (!region) throw new Error('Unknown region.');
   const cap = Math.min(Number(limit) || 400_000, 400_000);
   const total = Number(region.size);
+  // REG-DISCOVERY-OFFSET: the window ABI reserves UINT32_MAX for no
+  // target. Absolute addresses remain 64-bit, including above 4 GiB.
+  if (autoWasm && (region.size < 0n || region.size > 0xffffffffn)) {
+    throw Object.assign(new RangeError('AUTO_WASM_REQUIRED: function_window_extent'), {code:'AUTO_WASM_REQUIRED'});
+  }
   const found = new Set();
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const auxLimit = Math.min(FUNCTION_CANDIDATE_BUDGET, WORKER_BUDGET.functionAuxLimit(cap));
@@ -1858,6 +1863,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
   let prevWasRet = false;
   let prevKind = null;
   let prevWord = null;
+  let prevDirect=false,prevIndirect=false;
   let prevWasNoreturnCall = false;
 
   /*
@@ -1909,8 +1915,11 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
         const currentKind = events ? (header >>> 16) & 255 : Words.classifyWord(w);
         const prologue = events ? !!(header & DISCOVERY_PROLOGUE) : looksLikePrologue(w);
 
-        if (prevWord != null && Words.isBr(prevWord) && dataCandidates.has(pc) &&
-            !prologue && !Words.isBranchImm(w) && !Words.isRet(w)) {
+        const isDirect=autoWasm?!!(header&(1<<26)):Words.isBranchImm(w);
+        const isIndirect=autoWasm?!!(header&(1<<27)):Words.isBr(w);
+        const isReturn=autoWasm?!!(header&(1<<28)):Words.isRet(w);
+        const delta=autoWasm && isDirect?events[row*2+1]:null;
+        if (prevIndirect && dataCandidates.has(pc) && !prologue && !isDirect && !isReturn) {
           addAux(indirectFallthroughData, pc);
         }
 
@@ -1918,16 +1927,16 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
         for (let q = pendingWindows.length - 1; q >= 0; q--) {
           const c = pendingWindows[q];
           const d = pc - c.addr;
-          if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; }
-          else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; pendingWindows.splice(q, 1); }
+          if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; c.nextDelta=delta; }
+          else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; c.thirdDelta=delta; pendingWindows.splice(q, 1); }
           else if (d > 8n) pendingWindows.splice(q, 1);
         }
 
         if (prevWasEnd && prologue && found.size < cap) found.add(pc);
         if (prevWasRet) beginWindow(postRet, pc, w, currentKind);
-        else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBranchImm(prevWord)) {
+        else if (prevKind === Words.KIND.BRANCH && prevDirect) {
           beginWindow(postBranch, pc, w, currentKind);
-        } else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBr(prevWord)) {
+        } else if (prevKind === Words.KIND.BRANCH && prevIndirect) {
           beginWindow(postIndirectBranch, pc, w, currentKind);
         } else if (prevKind === Words.KIND.TRAP) {
           beginWindow(postTrap, pc, w, currentKind);
@@ -1936,24 +1945,24 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
           if (reserveAux()) postNoreturn.push(pc);
         }
 
-        if (Words.isCondBranch(w)) {
+        if (autoWasm?currentKind===Words.KIND.CONDBR:Words.isCondBranch(w)) {
           const t = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.condBranchTarget(w, pc);
           if (t != null && t >= lo && t < hi) addAux(conditionalTargets, t);
         }
 
-        if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
+        if (isDirect && !relocatedBranchSites?.has(pc)) {
           const t = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.branchImm26(w, pc);
           if (t != null && t >= lo && t < hi) addAux(directBranchTargets, t);
         }
 
         // bl の飛び先
         let callTarget = null;
-        if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
+        if ((autoWasm?currentKind===Words.KIND.CALL:Words.isCallImm(w)) && !relocatedBranchSites?.has(pc)) {
           callTarget = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.branchImm26(w, pc);
           if (callTarget != null && callTarget >= lo && callTarget < hi && found.size < cap) found.add(callTarget);
         }
 
-        prevWasRet = Words.isRet(w);
+        prevWasRet=isReturn; prevDirect=isDirect; prevIndirect=isIndirect;
         prevWasEnd = events ? !!(header & DISCOVERY_TERMINAL) : Words.looksLikeEnd(w) || Words.isBr(w) || currentKind === Words.KIND.TRAP;
         prevWasNoreturnCall = callTarget != null && noreturnTargets.has(callTarget);
         prevKind = currentKind;
@@ -1966,6 +1975,57 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
     await maybeYield();
   }
 
+  let starts;
+  if (autoWasm) {
+    const addWindows=(source,mode)=>{
+      const cohort=dataCandidates.size, falls=indirectFallthroughData.size;
+      const rows=new Uint32Array(8*Math.min(source.length,32768));
+      for (let base=0;base<source.length && found.size<cap;base+=32768) {
+        const n=Math.min(source.length-base,32768);
+        for (let i=0;i<n;++i) {
+          const c=source[base+i],a=c.addr??c,j=i*8;
+          rows[j]=+conditionalTargets.has(a) | (+directBranchTargets.has(a)<<1) |
+            (+indirectFallthroughData.has(a)<<4) | (+found.has(a)<<5);
+          rows[j+1]=c.word; rows[j+2]=c.nextWord; rows[j+3]=c.thirdWord;
+          rows[j+4]=(c.kind??255) | ((c.nextKind??255)<<8) | ((c.thirdKind??255)<<16);
+          rows[j+5]=Number(a-lo);
+          rows[j+6]=rows[j+7]=0xffffffff;
+          if (mode===3) {
+            for (let s=0;s<2;++s) {
+              const delta=s?c.thirdDelta:c.nextDelta;
+              if (delta==null) continue;
+              const pc=a+BigInt(4+s*4);
+              if (relocatedBranchSites?.has(pc)) continue;
+              const target=BigInt.asUintN(64,pc+BigInt(delta));
+              rows[j]|=(+found.has(target) | +dataCandidates.has(target))<<(2+s);
+              if (target>=lo && target<hi) rows[j+6+s]=Number(target-lo);
+            }
+          } else if (mode===5) rows[j]|=(+found.has(a+4n) | +dataCandidates.has(a+4n))<<6;
+        }
+        const result=bridge.wasmDiscoveryDecisions?.(rows.subarray(0,n*8),22,n,mode,cohort,falls);
+        if (!result) throw new Error('AUTO_WASM_REQUIRED: function_windows');
+        for (let i=0;i<n && found.size<cap;++i) if (result[i]) {
+          const c=source[base+i];
+          found.add(c.addr??c);
+        }
+      }
+    };
+    addWindows(postRet,0);
+    addWindows(postIndirectBranch,1);
+    addWindows(postTrap,2);
+    addWindows(postBranch,3);
+    addWindows(postNoreturn,4);
+    let previous;
+    do { previous=found.size; addWindows(postBranch,5); } while (previous!==found.size && found.size<cap);
+    addWindows(Array.from(dataCandidates),6);
+    if (found.size) {
+      const data=new Uint32Array(4*found.size);
+      new BigUint64Array(data.buffer).set(Array.from(found));
+      const sorted=bridge.wasmDiscoveryDecisions?.(data,20,found.size);
+      if (!sorted) throw new Error('AUTO_WASM_REQUIRED: function_order');
+      starts=new BigUint64Array(sorted.buffer,sorted.byteOffset,found.size).slice();
+    } else starts=new BigUint64Array();
+  } else {
   const isBlocked = (c) => conditionalTargets.has(c.addr) || directBranchTargets.has(c.addr);
   const rdOf = (w) => w == null ? -1 : (w & 0x1f);
   const rnOf = (w) => w == null ? -1 : ((w >>> 5) & 0x1f);
@@ -2235,8 +2295,9 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
   }
 
   const list = Array.from(found).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const starts = new BigUint64Array(list.length);
+  starts = new BigUint64Array(list.length);
   for (let i = 0; i < list.length; i++) starts[i] = list[i];
+  }
   const startCapHit = found.size >= cap;
   const capped = startCapHit || candidateBudgetHit || unwindMetadataTruncated || swiftMetadataTruncated || legacyMetadataTruncated;
   const truncationReason = candidateBudgetHit ? 'candidate-memory-budget' : startCapHit ? 'function-start-cap-reached' : unwindMetadataReason || swiftMetadataReason || legacyMetadataReason;
@@ -2245,7 +2306,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
     completeness: {
       complete: !capped,
       reason: truncationReason,
-      discovered: list.length,
+      discovered: starts.length,
       cap,
       addressRange: { regionId, vmAddr: region.vmAddr, size: region.size, complete: !capped },
     },

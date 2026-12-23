@@ -568,6 +568,90 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
     }
   }
 
+  if (native) {
+    // No memory views survive a page boundary. Only materialize addresses
+    // for evidence which is not already backed by a region bitmap.
+    let cursor=new Uint32Array(4608), pos=0, run=[];
+    const scan=typeof readScanBlock==='function'?readScanBlock:readRange;
+    const blockSize=typeof STREAM_SCAN_BLOCK==='number'?STREAM_SCAN_BLOCK:1048576;
+    const pause=typeof createYielder==='function'?createYielder(16):yieldToQueue;
+    const page=Math.min(32768,native.DISCOVERY_SCAN_WORDS || 32768);
+    const size=Number(region.size);
+    const consume=(words,finish)=>{
+      const relocations=new Uint32Array(words.length);
+      if (relocatedBranchSites?.size) {
+        for (let i=0;i<words.length;++i) relocations[i]=+relocatedBranchSites.has(lo+BigInt(pos+4*i));
+      }
+      const data=native.wasmFunctionStream?.(cursor,words,relocations,pos,size,lo,finish);
+      if (!data) throw new Error('AUTO_WASM_REQUIRED: function_stream');
+      cursor=data.cursor;
+      const events=data.events;
+      for (let i=0;i<events.length;i+=3) {
+        const f=events[i], offset=events[i+1], dest=events[i+2];
+        if (f&32768) {
+          const start=lo+BigInt(offset);
+          const target=(BigInt(f&1)<<64n)+(BigInt(events[i+4])<<32n)+BigInt(dest);
+          if (run.length && run[run.length-1].start+12n!==start) {
+            if (run.length>=2) adrpReturnGroups.push(run);
+            run=[];
+          }
+          run.push({start,target});
+          i+=3;
+          continue;
+        }
+        if (f&196608) {
+          const group=Array.from({length:dest>>>8},(_,j)=>lo+BigInt(offset+j*4*(dest&255)));
+          (f===65536?trapStrideGroups:trapPeriodicGroups).push(group);
+          continue;
+        }
+        if (f&1) prologues.addByteOffset(offset);
+        if (f&2) interiorFrameSetups.addByteOffset(offset);
+        if (f&4) terminalStarts.addByteOffset(offset);
+        if (f&8) indirectTerminalStarts.addByteOffset(offset);
+        if (f&16) trapTerminalStarts.addByteOffset(offset);
+        if (f&32) denseAddressLeafStarts.addByteOffset(offset);
+        if (f&64) indirectThunkStarts.addByteOffset(offset);
+        if (f&128) repeatedThunkStarts.addByteOffset(offset);
+        if (f&256) repeatedDirectTailStarts.addByteOffset(offset);
+        if (f&512) directCalls.addByteOffset(dest);
+        if (f&1024) conditionalTargets.addByteOffset(dest);
+        if ((f&2048) && directBranches.length<400000) directBranches.push(offset,dest);
+        if (f&28672) {
+          const t=lo+BigInt(dest);
+          if (f&4096) tailCallCounts.set(t,(tailCallCounts.get(t)||0)+1);
+          if (f&8192) tailFrameCounts.set(t,(tailFrameCounts.get(t)||0)+1);
+          if (f&16384) tailAddSpTargets.add(t);
+        }
+      }
+      pos+=4*words.length;
+    };
+    while (pos+4<=size) {
+      if (cancelled(requestId,epoch)) return {cancelled:true,incomplete:true,truncationReason:'cancelled'};
+      const buf=await scan(region.fileOffset+BigInt(pos),Math.min(blockSize,size-pos));
+      if (buf.length<4) break;
+      for (let i=0;i+4<=buf.length;i+=4*page) {
+        if (cancelled(requestId,epoch)) return {cancelled:true,incomplete:true,truncationReason:'cancelled'};
+        const n=Math.min(page,Math.floor((buf.length-i)/4));
+        const block=buf.byteOffset%4?buf.slice(i,i+n*4):buf.subarray(i,i+n*4);
+        consume(new Uint32Array(block.buffer,block.byteOffset,n),false);
+        await pause();
+      }
+    }
+    consume(new Uint32Array(),true);
+    if (run.length>=2) adrpReturnGroups.push(run);
+    const boundary=a=>+prologues.has(a) | (+terminalStarts.has(a)<<1);
+    __nativePromote(native,tailCallCounts,0,boundary,tailCalls);
+    __nativePromote(native,tailAddSpTargets,1,boundary,tailCalls);
+    __nativePromote(native,tailFrameCounts,2,boundary,tailCalls);
+    __nativePromote(native,relativeCodeCandidates,3,a=>boundary(a) |
+      (+indirectTerminalStarts.has(a)<<2) | (+directCalls.has(a)<<3) | (+unwind.has(a)<<4),structured);
+    __nativePromote(native,imageRelativeCodeCandidates,4,(a,layout)=>
+      +indirectTerminalStarts.has(a) | (+trapTerminalStarts.has(a)<<1) | (+layout<<2) |
+      (+exactMetadata.has(a)<<3) | (+unwind.has(a)<<4) | (+directCalls.has(a)<<5) |
+      (+prologues.has(a)<<6) | (+tailCalls.has(a)<<7) | (+indirectThunkStarts.has(a)<<8) |
+      (+repeatedThunkStarts.has(a)<<9) | (+repeatedDirectTailStarts.has(a)<<10) |
+      (+exceptionLandingPads.has(a)<<11) | (+denseAddressLeafStarts.has(a)<<12),structured);
+  } else {
   let pos = 0, prevEnd = true, prevTrap = false, prevWord = null, prevPrevWord = null, prevThirdWord = null;
   let lastAddressLeafStart = null;
   let lastIndirectBranch = null, betweenIndirectKinds = [];
@@ -945,6 +1029,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         repeatedDirectTailStarts.has(target) || exceptionLandingPads.has(target) ||
         denseAddressLeafStarts.has(target)) structured.add(target);
   }
+  }
   return { data, structured, exactMetadata, directBranches, trapPeriodicGroups, trapStrideGroups, adrpReturnGroups, ehFrameRanges, exceptionLandingPads, interiorFrameSetups, denseAddressLeafStarts, unwind, directCalls, prologues, terminalStarts, indirectTerminalStarts, conditionalTargets, tailCalls, indirectThunkStarts, repeatedThunkStarts, repeatedDirectTailStarts, incomplete: metadataIncomplete, truncationReason: metadataTruncationReason };
 }
 
@@ -1090,6 +1175,60 @@ async function __precollectDataPointers(region, slice, requestId, epoch, autoWas
 
 // REG-DISCOVERY-TAIL. Pack evidence before borrowing engine memory. The
 // worker owns BigInt addresses, the engine owns selection and propagation.
+function __nativePromote(bridge,source,mode,flags,output) {
+  if (!source.size) return;
+  const keys=[], data=new Uint32Array(2*Math.min(32768,source.size));
+  const flush=()=>{
+    const result=bridge?.wasmDiscoveryDecisions?.(data,17,keys.length,mode);
+    if (!result) throw new Error('AUTO_WASM_REQUIRED: function_promotion');
+    for (let i=0;i<keys.length;++i) if (result[i]) output.add(keys[i]);
+    keys.length=0;
+  };
+  for (const item of source) {
+    const [addr,count]=Array.isArray(item)?item:[item,0];
+    data[2*keys.length]=flags(addr,count);
+    data[2*keys.length+1]=+count;
+    keys.push(addr);
+    if (keys.length===32768) flush();
+  }
+  if (keys.length) flush();
+}
+
+function __nativeGroups(bridge,ev,kept) {
+  const groups=ev.adrpReturnGroups;
+  if (groups.length) {
+    let m=0;
+    for (const group of groups) m+=group.length;
+    const n=groups.length;
+    if (n+m>262144) throw new Error('AUTO_WASM_REQUIRED: function_group_limit');
+    const data=new Uint32Array(4*(n+m));
+    let j=4*n;
+    for (let i=0;i<n;++i) {
+      data[2*i]=j/4-n;
+      data[2*i+1]=groups[i].length;
+      for (const {start,target} of groups[i]) {
+        data[j++]=Number(target&0xffffffffn);
+        data[j++]=Number((target>>32n)&0xffffffffn);
+        data[j++]=Number(target>>64n);
+        data[j++]=+ev.unwind.has(start) | (+ev.directCalls.has(start)<<1) | (+ev.exactMetadata.has(start)<<2);
+      }
+    }
+    const result=bridge.wasmDiscoveryDecisions(data,18,n,m);
+    if (!result) throw new Error('AUTO_WASM_REQUIRED: address_groups');
+    for (let i=0;i<n;++i) if (!result[i]) for (const {start} of groups[i]) kept.delete(start);
+  }
+  // Groups may overlap. Apply each decision before reading the next seed.
+  for (const groups of [ev.trapStrideGroups,ev.trapPeriodicGroups]) {
+    for (const group of groups) {
+      const flags=new Uint32Array([0,groups===ev.trapPeriodicGroups?group.length:0]);
+      for (const a of group) flags[0]|=+kept.has(a);
+      const result=bridge.wasmDiscoveryDecisions(flags,17,1,6);
+      if (!result) throw new Error('AUTO_WASM_REQUIRED: trap_groups');
+      if (result[0]) for (const a of group) kept.add(a);
+    }
+  }
+}
+
 function __selectNativeStarts(bridge, candidates, ev, kept) {
   let filtered = 0;
   for (let base=0; base<candidates.length; base+=32768) {
@@ -1230,7 +1369,10 @@ async function guessFunctionsHardened(args) {
   }
   // Runtime-defined Objective-C method lists are exact function-start metadata
   // even when their relative IMPs never appear as raw data pointers.
-  for (const a of ev.structured) {
+  if (args.autoWasm) __nativePromote(decisionBridge,ev.structured,5,a=>
+    +(a>=region.vmAddr && a<region.vmAddr+region.size) | (+ev.exactMetadata.has(a)<<1) |
+    (+ev.exceptionLandingPads.has(a)<<2) | (+__strictlyInsideFunctionRange(ev.ehFrameRanges,a)<<3),kept);
+  else for (const a of ev.structured) {
     if (a < region.vmAddr || a >= region.vmAddr + region.size) continue;
     if (!ev.exactMetadata.has(a) && (ev.exceptionLandingPads.has(a) || __strictlyInsideFunctionRange(ev.ehFrameRanges, a))) continue;
     kept.add(a);
@@ -1249,6 +1391,18 @@ async function guessFunctionsHardened(args) {
   // copied/inlined code islands, while a long unreferenced run has no external
   // entry evidence at all. Suppress only those two conservative cases. Exact
   // unwind/call/runtime metadata always wins.
+  let starts;
+  if (args.autoWasm) {
+    __nativeGroups(decisionBridge,ev,kept);
+    if (!kept.size) starts=new BigUint64Array();
+    else {
+      const data=new Uint32Array(4*kept.size);
+      new BigUint64Array(data.buffer).set(Array.from(kept));
+      const sorted=decisionBridge.wasmDiscoveryDecisions(data,20,kept.size);
+      if (!sorted) throw new Error('AUTO_WASM_REQUIRED: sort_starts');
+      starts=new BigUint64Array(sorted.buffer,sorted.byteOffset,kept.size).slice();
+    }
+  } else {
   const adrpRunByTargets = new Map();
   for (const group of ev.adrpReturnGroups || []) {
     const sig = group.map((x) => x.target.toString(16)).join(',');
@@ -1287,8 +1441,9 @@ async function guessFunctionsHardened(args) {
   }
 
   const ordered = Array.from(kept).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const starts = new BigUint64Array(ordered.length);
+  starts = new BigUint64Array(ordered.length);
   for (let i = 0; i < ordered.length; i++) starts[i] = ordered[i];
+  }
   const evidenceIncomplete = ev.incomplete === true;
   const capped = !!result.capped || evidenceIncomplete;
   const truncationReason = result.truncationReason || (evidenceIncomplete ? (ev.truncationReason || 'function-evidence-truncated') : null);

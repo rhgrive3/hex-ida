@@ -2732,3 +2732,4 @@ int32_t hex_ida_mask_lines(uint32_t* buffer, uint32_t bytes, uint32_t rows, uint
   }
   return start==end ? 0 : -1;
 }
+#include "ida_cleanup.hpp"
