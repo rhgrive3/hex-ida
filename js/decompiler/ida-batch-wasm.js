@@ -263,6 +263,9 @@ export function unitPlanWasm(records,lines,options) {
   const n=records.length;
   if (!n || n>65536 || getEngineMode(options)==='js') return null;
   const texts=records.map(r=>r.code);
+  // REG-IDA-UNIT: JS treats NBSP as a separator in a manual signature.
+  // The native lexer must decline before it can report an empty unit.
+  if (texts.some(text=>/[\uD800-\uDFFF]|[^\S\x00-\x7f]/u.test(text))) return null;
   const input=pack(texts);
   if (!input || 12*n+input.length>MAX_BYTES) return null;
   const size=Math.min(MAX_BYTES,65536+240*n+4*input.length);

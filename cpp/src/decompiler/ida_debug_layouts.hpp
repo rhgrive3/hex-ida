@@ -45,6 +45,37 @@ void debugDefinition(Arena& a,DebugType& def,Member* fields) {
   a.put(packed?"} __attribute__((packed));\n#endif\n":"};\n#endif\n");
 }
 
+// REG-IDA-DWARF-ELEMENT: a clean view may already contain p[1] * *p.
+// Scale by the declared pointee width. A binary multiplication is not a
+// unary dereference, and a dynamic index cannot prove a member offset.
+bool element(Cursor& c,Str name,U width,Field& result) {
+  if (!width) return false;
+  U start=c.i;
+  if (c.take('*')) {
+    U prev=start;
+    while (prev && is_ws(c.t.p[prev-1])) --prev;
+    if (prev && (c.t.p[prev-1]==']' || c.t.p[prev-1]==')' ||
+        (is_word(c.t.p[prev-1]) && !eq(previousWord(c.t,prev),"return")))) return false;
+    c.space();
+    if (!eq(c.id(),name)) return false;
+    Cursor suffix=c;suffix.space();
+    if (suffix.at()=='[' || suffix.at()=='.' || suffix.take("->") ||
+        suffix.take("++") || suffix.take("--")) return false;
+    result={0,width,'u',0};
+    return true;
+  }
+  if ((start && (is_word(c.t.p[start-1]) || c.t.p[start-1]=='.' || c.t.p[start-1]=='>')) ||
+      !eq(c.id(),name)) return false;
+  c.space();
+  if (!c.take('[')) return false;
+  U index;c.space();
+  if (!decimal(c,index) || index>1048576/width) return false;
+  c.space();
+  if (!c.take(']')) return false;
+  result={index*width,width,'u',0};
+  return true;
+}
+
 bool debugLayouts(Arena& a,Row* rows,U n) {
   Cursor controlRow{rows[0].text};
   U count,reexec;
@@ -138,6 +169,16 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
     U id=0; while (id<nd && !eq(defs[id].name,type)) ++id;
     if (id==nd || !defs[id].valid || !defs[id].count) continue;
     auto& def=defs[id];
+    U star=findChar(arg,'*');
+    Str scalar=str_trim(sub(arg,0,star));
+    if (begins(scalar,"const ")) {
+      constant=true;scalar=str_trim(sub(scalar,6,scalar.n));
+    }
+    // Display-only sugar uses the DWARF type. For compilable output,
+    // retain existing typed-array expressions and arithmetic promotions.
+    U width=0;
+    if (!reexec && star<arg.n && eq(str_trim(sub(arg,star+1,arg.n)),name) &&
+        !any(scalar,"float double")) width=typeBytes(scalar);
     bool view=reexec && def.synthetic;
     U mark=a.pos;
     if (view) a.put("s_");
@@ -157,7 +198,18 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
         U end=skipLiteral(t,k);
         if (end!=k) {k=end;continue;}
         Cursor c{t,k}; Field field{};
-        if (!dereference(c,name,field)) {++k;continue;}
+        bool indexed=!dereference(c,name,field);
+        if (indexed) {
+          c.i=k;
+          if (!element(c,name,width,field)) {
+            Cursor atom{t,k};
+            if ((!k || !is_word(t.p[k-1])) && eq(atom.id(),name)) {
+              atom.space();
+              if (atom.at()=='[' || atom.take("++") || atom.take("--")) {unsafe=true;break;}
+            }
+            ++k;continue;
+          }
+        }
         U j=0;
         for (;j<def.count;++j) {
           Member f=fields[def.first+j];
@@ -165,7 +217,7 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
           bool sign=begins(f.type,"int") || begins(f.type,"__int") || begins(f.type,"signed") ||
                     any(f.type,"char short long") || eq(f.type,"long long");
           if (f.off==field.offset && f.size==field.size && floating==(field.kind=='f') &&
-              (floating || sign==(field.kind=='i'))) break;
+              (indexed || floating || sign==(field.kind=='i'))) break;
         }
         if (j==def.count || hitCount>=1024 || (constant && writeOp(c))) {unsafe=true;break;}
         hits[hitCount++]={i,k,c.i,def.first+j};

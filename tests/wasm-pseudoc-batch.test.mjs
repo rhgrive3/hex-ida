@@ -261,3 +261,17 @@ test('REG-IDA-UNIT: function boundaries, signed nested shadows, global types and
   assert.equal(plan.plans[1].guard,true);
   assert.equal(unitPlanWasm(recs,input,{_engine:'js'}),null);
 });
+
+test('REG-IDA-DWARF-ELEMENT: SmallStruct display uses pointee width without changing executable arithmetic',async()=>{
+  const {debugLayoutsWasm,unitPlanWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  const input=['int f(unsigned int*p)','{','    return p == 0 ? 0xFFFFFFFF : p[1] * *p;','}'];
+  const options={autoWasm:true,dwarfTypes:{SmallStruct:{byteSize:8,fields:[
+    {name:'x',type:'int32_t',offset:0,size:4},{name:'y',type:'int32_t',offset:4,size:4}]}},
+    functionDwarfTypes:{params:{p:{structName:'SmallStruct',paramIndex:0}}}};
+  assert.equal(debugLayoutsWasm(input,options)[2],'    return p == 0 ? 0xFFFFFFFF : p->y * p->x;');
+  assert.deepEqual(debugLayoutsWasm(input,{...options,reexecutable:true}),input);
+  const dynamic=input.map(x=>x.replace('p[1]','p[i]'));
+  assert.deepEqual(debugLayoutsWasm(dynamic,options),dynamic);
+  const code='int\u00a0f(void)';
+  assert.equal(unitPlanWasm([{code,indent:0}],[code],{}),null);
+});
