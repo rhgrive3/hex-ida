@@ -567,8 +567,8 @@ function hasBalancedBodyBraces(nodes) {
  * into the final C AST.
  *
  * @param {{cAst?: any, ir?: any, labels?: any, metrics?: any, phase8Projection?: any, renderProvenance?: any, rewriteProof?: any, types?: any}} result - Decompilation result containing cAst, ir, lines, etc.
- * @param {object} analysis - Authoritative Phase 8 AnalysisState.
- * @param {object} opts - Decompiler options.
+ * @param {{ get: (key: string) => any }} analysis - Authoritative Phase 8 AnalysisState.
+ * @param {{ shouldAbort?: () => boolean, analysisIdentityBinding?: any, analysisIdentity?: { identity?: any }, columnWidth?: number, prettyColumnWidth?: number, renderProvenance?: boolean, renderProvenanceBudget?: any }} [opts] - Decompiler options.
  * @returns {object} Updated or unchanged result.
  */
 export function applyStructuredControlProjection(result, analysis, opts = {}) {
@@ -994,7 +994,7 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
   // already adopted, publishing that partial result would violate the
   // referential fail-closed contract. The predicate is checked again as well, for
   // an abort that lands after the loop stage returned.
-  if (loopOutcome === LOOP_PROJECTION_CANCELLED || opts.shouldAbort?.() === true) return result;
+  if (loopOutcome === LOOP_PROJECTION_CANCELLED || 'cancelled' in loopOutcome || opts.shouldAbort?.() === true) return result;
   if (loopOutcome && loopOutcome.records.length > 0) {
     if (!hasBalancedBodyBraces(workingBody) || hasBalancedBodyBraces(loopOutcome.body)) {
       workingBody = loopOutcome.body;

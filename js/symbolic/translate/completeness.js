@@ -8,6 +8,11 @@ export const COMPLETENESS_STATUS = Object.freeze({
   UNSUPPORTED: 'unsupported',
 });
 
+/** @typedef {'complete' | 'partial' | 'unsupported'} CompletenessStatus */
+
+/**
+ * @param {{ translation?: CompletenessStatus, controlFlow?: CompletenessStatus, memoryEffects?: CompletenessStatus, pathCoverage?: CompletenessStatus, queryScope?: CompletenessStatus }} [opts]
+ */
 export function createCompleteness({
   translation = COMPLETENESS_STATUS.COMPLETE,
   controlFlow = COMPLETENESS_STATUS.COMPLETE,

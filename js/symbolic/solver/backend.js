@@ -17,6 +17,9 @@ const AUTHORITY_VALUES = new Set(Object.values(PROOF_AUTHORITY));
 const BACKEND_INSTANCES = new WeakSet();
 
 export class SolverBackend {
+  /**
+   * @param {{ id: string, version: string, proofAuthority?: 'none' | 'test-only' | 'heuristic' | 'exact', isRemote?: boolean | null, isWasm?: boolean | null }} opts
+   */
   constructor({
     id,
     version,
@@ -47,6 +50,7 @@ export class SolverBackend {
   /**
    * Capabilities which participate in the immutable capability fingerprint.
    * Subclasses should override this method rather than capabilities().
+   * @returns {Record<string, unknown>}
    */
   baseCapabilities() {
     return {
