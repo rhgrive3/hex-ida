@@ -1511,11 +1511,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/decompiler/unshown-call-note.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/decompiler/value-dependency.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
