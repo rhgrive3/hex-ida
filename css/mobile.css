@@ -428,7 +428,7 @@
 @media (max-width: 899px) {
   .product-ui-ready .ui-bottom-nav:has(> .ai-launcher.is-docked) { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; }
   /* The floating button is gone, so only the bar itself needs clearing. */
-  .product-ui-ready:has(.ui-bottom-nav > .ai-launcher.is-docked) .ui-route-host {
+  .product-ui-ready:where(:has(.ui-bottom-nav > .ai-launcher.is-docked)) .ui-route-host {
     padding-bottom: calc(84px + var(--ui-safe-bottom) + var(--ui-keyboard-inset));
   }
 }
@@ -504,7 +504,7 @@
 /* Keep the full command row for editing and the function workspace. */
 @media (max-width: 599px) and (orientation: portrait) {
   .product-ui-ready .app:not(:has([data-screen="function"], .ui-chrome-undo:enabled, .ui-chrome-redo:enabled, .integrity-banner:not([hidden]))) {
-    --file-width: clamp(124px, 37vw, 196px);
+    --file-width: clamp(96px, 100vw - 212px, min(37vw, 196px));
     --phone-bar-height: 53px;
 
     &:has(#empty:not([hidden])) { --file-width: 56px; }
@@ -565,4 +565,72 @@
 }
 @media (max-width: 599px) and (max-height: 700px) {
   .product-ui-ready .ui-screen[data-screen="results"] .ui-empty-state .ui-state-icon { display: none; }
+}
+
+/* REG-WORKBENCH-FRAME: at 844×390 the extra pane left only 58px of
+   scrollable code. In landscape a second tap opens the full row as usual. */
+#instruction-detail { display: none; }
+@media (max-width: 919px) and (min-height: 481px) {
+  .product-ui-ready .ui-code-route > #instruction-detail:not([hidden]) {
+    display: block;
+    flex: none;
+    max-height: 22dvh;
+    padding: 8px 14px;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    border-top: 2px solid var(--ui-accent);
+    background: var(--ui-surface);
+    color: var(--ui-text);
+    line-height: 1.5;
+    font-size: var(--ui-font-sm);
+  }
+  #instruction-detail code { display: block; font: 600 var(--code-size)/1.6 ui-monospace, monospace; color: var(--ui-accent-strong); }
+}
+@media (max-width: 599px) {
+  .product-ui-ready .ui-code-route .mode-asm-head,
+  .product-ui-ready .ui-code-route .mode-asm .rows > .row {
+    --addr-w: 10ch;
+    --mn-w: 5.5ch;
+    letter-spacing: normal;
+    column-gap: 6px;
+    padding-inline: 10px 22px;
+  }
+  .ui-code-route .mode-asm .rows > .row.sel:not(.sel-first):not(.sel-last)::after { right: 16px; padding: 0; background: none; }
+  .ui-code-route .mode-asm .rows > .row.sel { padding-right: 32px; }
+  .mode-asm .rows > .row .c-mn { overflow: hidden; text-overflow: ellipsis; }
+  .mode-asm .rows > .row .c-ops { text-overflow: ellipsis; }
+}
+
+/* REG-UI-SEARCH-WIDTH and REG-UI-SAMPLE-NAME: reserve room for the
+   search hint and the full function name on narrow phones. */
+@media (max-width: 359px) {
+  .product-ui-ready .ui-command-center > .ui-icon { margin-left: 6px; }
+  .product-ui-ready .ui-command-center > .ui-global-command { padding-inline: 5px; }
+  .product-ui-ready .ui-workspace-head .ui-sample-guide { width: 44px; padding: 0; }
+  .product-ui-ready .ui-workspace-head .ui-sample-guide span { display: none; }
+}
+@media (min-width: 360px) {
+  .product-ui-ready .ui-workspace-head .ui-sample-guide .ui-icon { display: none; }
+}
+
+/* REG-UI-LANDSCAPE-ROWS: Open alone cost a full row, leaving just
+   2.4 instructions at 844×390 while the index was running. */
+@media (min-width: 500px) and (max-width: 899px) and (orientation: landscape) and (min-height: 321px) and (max-height: 480px) {
+  .product-ui-ready .app:not(:has([data-screen="function"], .integrity-banner:not([hidden]))) {
+    --landscape-file: calc(106px + var(--ui-safe-left));
+    --landscape-bar: calc(50px + var(--ui-safe-top));
+    & > .titlebar {
+      width: var(--landscape-file);
+      min-height: var(--landscape-bar);
+      padding-right: 0;
+      z-index: calc(var(--ui-z-sticky) + 1);
+    }
+    & > .ui-product-chrome {
+      margin-left: var(--landscape-file);
+      margin-top: calc(-1 * var(--landscape-bar));
+      min-height: var(--landscape-bar);
+      padding-left: 0;
+    }
+    & .ui-bottom-nav { top: var(--landscape-bar); }
+  }
 }

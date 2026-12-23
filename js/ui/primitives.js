@@ -331,16 +331,31 @@ export function screen(title, { subtitle, actions, id } = {}) {
    actions) so the code starts near the top of the screen. Falls back to the
    body when the host cannot place it (minimal DOMs in tests). */
 export function placeWorkspaceTabs(s, tabbar) {
+  const rail = tabRail(tabbar);
   try {
     const actions = typeof s.head.querySelector === 'function' ? s.head.querySelector('.ui-screen-actions') : null;
     s.head.classList?.add?.('ui-workspace-head');
-    if (actions && typeof s.head.insertBefore === 'function') s.head.insertBefore(tabbar, actions);
-    else if (typeof s.head.append === 'function') s.head.append(tabbar);
-    else s.body.append(tabbar);
+    if (actions && typeof s.head.insertBefore === 'function') s.head.insertBefore(rail, actions);
+    else if (typeof s.head.append === 'function') s.head.append(rail);
+    else s.body.append(rail);
   } catch {
-    s.body.append(tabbar);
+    s.body.append(rail);
   }
   return tabbar;
+}
+
+// REG-UI-RAIL: a fade after “Calls” gave no indication of the hidden
+// Evidence and Runtime tabs. Keep paging controls outside the ARIA tablist.
+export function tabRail(tabs) {
+  const rail = h('div', 'ui-tab-rail');
+  const arrow = (forward) => uiButton(forward ? '›' : '‹', {
+    cls: forward ? 'ui-tab-forward' : 'ui-tab-back',
+    ariaLabel: forward ? (isJa() ? '右のタブを表示' : 'Show tabs to the right')
+      : (isJa() ? '左のタブを表示' : 'Show tabs to the left'),
+    onClick: () => { tabs.scrollLeft += (forward ? 1 : -1) * Math.max(44, tabs.clientWidth - 92); },
+  });
+  rail.append(arrow(false), tabs, arrow(true));
+  return rail;
 }
 
 export function updateScreenTitle(root) {
@@ -520,8 +535,9 @@ export function scrollStrip(root, activeSelector = '.active, [aria-selected="tru
       const item = active.getBoundingClientRect();
       const left = item.left - box.left + root.scrollLeft;
       const right = left + item.width;
-      if (left < root.scrollLeft) root.scrollLeft = Math.max(0, left - 24);
-      else if (right > root.scrollLeft + root.clientWidth) root.scrollLeft = right - root.clientWidth + 24;
+      const inset = root.parentElement?.classList.contains('ui-tab-rail') ? 44 : 24;
+      if (left < root.scrollLeft + inset) root.scrollLeft = Math.max(0, left - inset);
+      else if (right > root.scrollLeft + root.clientWidth - inset) root.scrollLeft = right - root.clientWidth + inset;
     }
     update();
   };

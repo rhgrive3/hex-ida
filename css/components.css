@@ -1453,7 +1453,7 @@
   flex-wrap: wrap; align-items: center; column-gap: var(--ui-space-3); row-gap: 2px;
 }
 .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { order: 1; flex: 0 1 auto; max-width: 40%; }
-.product-ui-ready .ui-workspace-head > .ui-tabs { order: 2; flex: 1 1 auto; }
+.product-ui-ready .ui-workspace-head > .ui-tab-rail { order: 2; flex: 1 1 auto; }
 .product-ui-ready .ui-workspace-head .ui-sample-guide { padding-inline: 9px; color: var(--ui-accent-strong); background: var(--ui-accent-soft); font-weight: 600; }
 .product-ui-ready .ui-workspace-head > .ui-screen-actions { order: 3; margin-left: auto; }
 .product-ui-ready .ui-workspace-head .ui-screen-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; }
@@ -1463,7 +1463,7 @@
   .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { max-width: none; flex: 1 1 0; min-width: 0; }
   /* flex-shrink 0: the tabs always take their own row. When they could shrink,
      a head without actions placed them on top of the title (REG-UI-DESIGN-EVIDENCE-HEAD). */
-  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 4; flex: 1 0 100%; }
+  .product-ui-ready .ui-workspace-head > .ui-tab-rail { order: 4; flex: 1 0 100%; }
   .product-ui-ready .ui-workspace-head .ui-screen-subtitle { display: none; }
   .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: var(--ui-font-md); }
   /* Keep the complete sample name (_apply_damage on a 320px phone)
@@ -1499,7 +1499,7 @@
   /* One row, always: with longer (English) tab labels the actions used to
      wrap to a second row and push the code below the middle of the screen. */
   .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
-  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 2; flex: 1 1 0; flex-basis: auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .product-ui-ready .ui-workspace-head > .ui-tab-rail { order: 2; flex: 1 1 0; flex-basis: auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .product-ui-ready .ui-workspace-head > .ui-screen-actions { flex: none; }
   .product-ui-ready .ui-workspace-head .ui-tab { min-height: 36px; padding-inline: 10px; flex: none; }
   .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-height: 36px; min-width: 36px; }
@@ -1968,3 +1968,27 @@
   }
   .product-ui-ready .ui-pseudocode { touch-action: manipulation; }
 }
+
+.product-ui-ready .ui-tab-rail { position: relative; min-width: 0; }
+.product-ui-ready .ui-tab-rail > .ui-tabs { margin-inline: 0; padding-inline: 0; scroll-padding-inline: 44px; }
+.product-ui-ready .ui-tab-rail > button {
+  display: none;
+  position: absolute;
+  inset-block: 0;
+  z-index: 1;
+  width: 44px;
+  padding: 0;
+  border: 0;
+  background: linear-gradient(to right, transparent, var(--ui-bg) 45%);
+  color: var(--ui-accent-strong);
+  font: 600 24px/1 system-ui;
+  cursor: pointer;
+}
+.product-ui-ready .ui-tab-rail > .ui-tab-forward { right: 0; text-align: right; padding-right: 6px; }
+.product-ui-ready .ui-tab-rail > .ui-tab-back { left: 0; text-align: left; padding-left: 6px; background-image: linear-gradient(to left, transparent, var(--ui-bg) 45%); }
+.product-ui-ready .ui-tab-rail > .ui-tab-back:has(+ .can-scroll-left),
+.product-ui-ready .ui-tab-rail > .can-scroll-right + .ui-tab-forward { display: block; }
+.product-ui-ready .ui-role-summary { flex-wrap: wrap; }
+.product-ui-ready .ui-role-summary .ui-list-row-main { flex: 0 1 auto; }
+.ui-role-reasons { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--ui-text-muted); font-size: var(--ui-font-sm); line-height: 1.6; margin-bottom: 12px; }
+.ui-role-reasons span { white-space: nowrap; }

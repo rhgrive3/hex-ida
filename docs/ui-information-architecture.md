@@ -206,9 +206,11 @@ A function is one route (`/function/:address/:tab?`) with progressive tabs
   plus text representation. GraphView UI chrome, node aria-labels, overflow
   line counts, zoom/fit controls, legends, loop-header markers, and branch
   labels are fully localized in Japanese and English via `js/i18n.js`
-  (`pick()`).
+  (`pick()`). Single-column forward graphs use closer row spacing so
+  instructions are readable at 100%. Fit remains available in the toolbar.
 - **Calls** (`calls`) — callers/callees, entry paths
-  (`js/analysis/entry-paths.js`), and deduplicated call graph.
+  (`js/analysis/entry-paths.js`), and deduplicated call graph. Entry paths
+  expand on demand. Wide screens place the lists beside the graph.
 - **Evidence** (`evidence`) — observed facts vs inference.
 - **Runtime** (`runtime`) — runtime verification/debugger entry.
 
@@ -284,7 +286,9 @@ JavaScript avoids breakpoint-dependent behavior whenever CSS can express it.
 
 - persistent 4-item bottom navigation;
 - 44px minimum touch target;
-- address + assembly prioritized in ASM viewer;
+- address + assembly prioritized in ASM viewer, with the selected instruction
+  and explanation repeated in a wrapping pane below fixed-height rows,
+- paging arrows for overflowing tab lists, outside the tablist focus group,
 - bytes de-emphasized on narrow ASM layouts, available through Hex mode;
 - code and pseudocode own their horizontal scrolling;
 - Function Workspace is full route content, not nested sheets;

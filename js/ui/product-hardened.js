@@ -5,7 +5,7 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
-import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
+import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu, toast } from '../ui.js';
 
@@ -409,12 +409,14 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       grid.append(facts.root);
 
       const identity = card(text('役割の分類', 'Role classification'));
-      identity.body.append(listRow({
-        title:classificationLabel(value.classification),
-        // Confidence rides in the subtitle: the narrow meta column cut it to "確からしさ 3…" on phones.
-        subtitle:[evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'), text('確からしさ ', 'confidence ') + confidenceText(value.confidence)].join(' · '),
-        badge:evidenceBadge(value.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
-      }));
+      const role = listRow({
+        title: classificationLabel(value.classification),
+        badge: evidenceBadge(value.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
+      });
+      role.classList.add('ui-role-summary');
+      const reasons = h('div', 'ui-role-reasons', evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'));
+      reasons.append(h('span', null, text('確からしさ ', 'Confidence ') + confidenceText(value.confidence)));
+      identity.body.append(role, reasons);
       if (value.base || value.refinement) {
         const diagnostics = h('details', 'ui-diagnostics-disclosure');
         diagnostics.append(h('summary', null, text('分類の内訳', 'Classification details')));
@@ -808,7 +810,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   search.setAttribute('aria-label', text('文字列を検索', 'Search strings'));
   search.value = meta?.restoredState?.query ?? route.query.get('q') ?? '';
   let pendingVirtualState = meta?.restoredState?.virtual ?? null;
-  controls.append(scopes, search);
+  controls.append(tabRail(scopes), search);
   s.body.append(controls);
   const host = tabPanel(scopes, 'ui-explorer-content');
   s.body.append(host);
@@ -987,7 +989,7 @@ export function wrapHardenedRoutes(app, installed) {
     const safeMeta = meta && typeof meta === 'object' ? meta : {};
     const targetOverview = route.route.id === 'function' && (!route.params.tab || route.params.tab === 'overview');
     const targetClaims = route.route.id === 'results' || route.route.id === 'finding';
-    const targetStrings = route.route.id === 'explorer' && route.params.scope === 'strings';
+    const targetStrings = route.route.id === 'explorer' && route.params.scope === 'strings' && !!app.store?.get?.('fileInfo');
     if (!targetOverview && !targetClaims && !targetStrings) return originalOnRoute(route, safeMeta);
     prepareRouteShell(appRoot, routeHost, route);
     const view = targetOverview

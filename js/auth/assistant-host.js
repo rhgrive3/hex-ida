@@ -31,7 +31,7 @@ export function installAccountControl(panel, context = getAuthContext()) {
   const label = document.createElement('span'), button = document.createElement('button'); button.type = 'button'; button.className = 'ai-chip ai-account-action';
   const status = document.createElement('span'); status.setAttribute('role', 'status');
   root.append(label, button, status);
-  const target = panel.root.querySelector('.ai-context-bar') || panel.root;
+  const target = panel.root.querySelector('.ai-composer-bar') || panel.root.querySelector('.ai-context-bar') || panel.root;
   target.append(root);
   const render = () => {
     const identity = context.auth.getIdentity();

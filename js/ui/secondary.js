@@ -1,5 +1,5 @@
 import {
-  h, uiButton, screen, card, listRow, sectionTitle, emptyState,
+  h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
 } from './primitives.js';
 import { pick, lang } from '../i18n.js';
 import { CHAPTERS, loadProgress, saveProgress, chapterById } from '../learn.js';
@@ -103,8 +103,7 @@ function renderSettings(app, router) {
 
     const code = card(pick('コード', 'Code'));
     code.body.append(choiceRow({
-      title: pick('命令の解説を表示', 'Explain each instruction'),
-      subtitle: pick('命令の下に、何をしているかを出します', 'Shows what it does under each instruction'),
+      title: pick('命令の下に解説を表示', 'Explain each instruction'),
       selected: !!app.prefs.explain,
       toggle: true,
       onClick: () => { app.setExplain(!app.prefs.explain); render(); },
@@ -184,7 +183,7 @@ function renderHelp(app, router) {
     id: 'help',
   });
 
-  const start = card(pick('すぐ始める', 'Quick start'));
+  const start = sectionTitle(pick('すぐ始める', 'Quick start'));
   const actions = list();
   actions.append(listRow({
     icon: 'investigate',
@@ -206,7 +205,7 @@ function renderHelp(app, router) {
     title: pick('練習用サンプルを開く', 'Open practice sample'),
     onClick: () => app.openSample(),
   }));
-  start.body.append(actions);
+
 
   const shortcuts = card(pick('キーボードショートカット', 'Keyboard Shortcuts'), { className: 'ui-shortcuts-card' });
   const shortcutRows = h('dl', 'ui-shortcuts');
@@ -244,7 +243,7 @@ function renderHelp(app, router) {
     item.append(h('summary', null, pick(q[0], q[1])), h('p', 'ui-help-answer', pick(a[0], a[1])));
     faq.append(item);
   }
-  s.body.append(start.root, sectionTitle(pick('よくある質問', 'Frequently asked questions')), faq, shortcuts.root);
+  s.body.append(start, actions, sectionTitle(pick('よくある質問', 'Frequently asked questions')), faq, shortcuts.root);
   return { root: s.root };
 }
 
@@ -379,10 +378,11 @@ function renderGlossary(router, selectedTerm) {
       results.append(listRow({ title: item.term, subtitle: item.short, onClick: () => router.navigate('/learn?term=' + encodeURIComponent(id)) }));
     }
   };
-  field.addEventListener('input', render);
+  const cancelSearch = bindIndexSearch(field, render, 80);
+  field.setAttribute('aria-label', field.placeholder);
   s.body.append(field, results);
   render();
-  return { root: s.root, focus: () => field.focus() };
+  return { root: s.root, focus: () => field.focus(), dispose: cancelSearch };
 }
 
 function renderLearn(app, router, route) {
@@ -395,31 +395,42 @@ function renderLearn(app, router, route) {
 
   const s = screen(pick('学ぶ', 'Learn'), {
     id: 'learn',
-    subtitle: pick('', 'Lessons in Japanese'),
+    subtitle: lang() === 'ja' ? undefined : 'Lessons in Japanese',
   });
   const progress = loadProgress();
   const done = CHAPTERS.filter((c) => progress[c.id]).length;
-  const progressCard = card(pick(`${CHAPTERS.length}章中 ${done}章を読了`, `${done} of ${CHAPTERS.length} chapters complete`), { className: 'ui-learn-progress' });
+  const next = CHAPTERS.findIndex(c => !progress[c.id]);
+  const progressCard = card(done ? pick(`${done} / ${CHAPTERS.length} 章を読了`, `${done} of ${CHAPTERS.length} chapters complete`) : null, { className: 'ui-learn-progress' });
   const meter = h('progress', 'ui-progress');
   meter.max = CHAPTERS.length;
   meter.value = done;
   meter.setAttribute('aria-label', pick('進み具合', 'Progress'));
-  progressCard.body.append(meter);
+  if (done) progressCard.body.append(meter);
   const progressActions = h('div', 'ui-actions');
+  if (next >= 0) {
+    const label = done ? pick(`第${next + 1}章から続ける`, `Continue at chapter ${next + 1}`) : pick('第1章を読む', 'Read chapter 1');
+    progressActions.append(uiButton(label, { cls: 'ui-primary-action', onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(CHAPTERS[next].id)) }));
+  }
   progressActions.append(uiButton(pick('用語集を開く', 'Open glossary'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn?mode=glossary') }));
   if (done) progressActions.append(uiButton(pick('進捗をリセット', 'Reset progress'), {
-    cls: 'ui-secondary-action', onClick: () => { saveProgress({}); router.navigate('/learn?reset=' + Date.now(), { replace: true }); },
+    cls: 'ui-secondary-action ui-reset-progress', onClick: () => { saveProgress({}); router.navigate('/learn?reset=' + Date.now(), { replace: true }); },
   }));
   progressCard.body.append(progressActions);
   s.body.append(progressCard.root);
 
   const rows = list();
-  CHAPTERS.forEach((chapter, index) => rows.append(listRow({
-    title: `${index + 1}. ${chapter.title}`,
-    subtitle: chapter.subtitle,
-    meta: progress[chapter.id] ? '✓' : '',
-    onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id)),
-  })));
+  CHAPTERS.forEach((chapter, index) => {
+    const row = listRow({
+      title: chapter.title,
+      subtitle: chapter.subtitle,
+      onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id)),
+    });
+    const number = h('span', 'ui-lesson-number', progress[chapter.id] ? '✓' : String(index + 1));
+    if (progress[chapter.id]) number.setAttribute('aria-label', pick('読了', 'Complete'));
+    if (index === next) row.setAttribute('aria-current', 'step');
+    row.prepend(number);
+    rows.append(row);
+  });
   s.body.append(rows);
   return { root: s.root };
 }

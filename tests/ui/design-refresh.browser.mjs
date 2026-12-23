@@ -42,6 +42,32 @@ if (!pw) {
 } else {
   const browser = await pw.chromium.launch({ args: ['--no-sandbox'] });
   try {
+    await check('REG-UI-SEARCH-WIDTH: both search hints fit in English at 320px', async () => {
+      const page = await browser.newPage({ viewport: { width: 320, height: 667 }, locale: 'en-US', hasTouch: true });
+      try {
+        await page.goto(`http://127.0.0.1:${server.address().port}/`);
+        await page.waitForFunction(() => !!window.__hexUi);
+        await page.locator('#btn-guide').click();
+        const guide = page.locator('#overlays .guide');
+        await guide.waitFor();
+        assert.match(await guide.locator('.doc-p').innerText(), /book icon/);
+        await page.locator('#overlays .sheet-done').last().click();
+        await guide.waitFor({ state: 'detached' });
+        await page.evaluate(async () => { await window.__app.openSample(); window.__hexUi.router.navigate('/explorer/functions'); });
+        await page.locator('.ui-explorer-controls input').waitFor();
+        const measured = await page.evaluate(() => {
+          const ctx = document.createElement('canvas').getContext('2d');
+          return ['.ui-global-command', '.ui-explorer-controls input'].map(selector => {
+            const field = document.querySelector(selector);
+            const style = getComputedStyle(field);
+            ctx.font = style.fontSize + ' ' + style.fontFamily;
+            return { label: field.getAttribute('aria-label'), text: field.placeholder, width: ctx.measureText(field.placeholder).width,
+              available: field.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) };
+          });
+        });
+        for (const item of measured) assert.ok(item.label && item.text && item.width <= item.available + 1, JSON.stringify(item));
+      } finally { await page.close(); }
+    });
     for (const [name, width, height] of [['phone', 393, 852], ['landscape', 844, 390], ['desktop', 1440, 900]]) {
       const page = await browser.newPage({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 });
       page.setDefaultTimeout(8000);
@@ -106,6 +132,39 @@ if (!pw) {
         }
       });
 
+      if (name === 'phone') {
+        await check('REG-UI-PREOPEN: tools that need a file offer a way to open one first', async () => {
+          for (const route of ['/advanced', '/explorer/functions', '/explorer/strings']) {
+            await go(route);
+            const screen = page.locator('.ui-screen:visible');
+            assert.equal(await screen.getByRole('button', { name: 'サンプルで試す' }).count(), 1, route);
+            assert.equal(await screen.locator('input, select, .ui-list-row').count(), 0, route);
+          }
+        });
+        await check('REG-UI-GLOSSARY-IME: conversion leaves the terms intact until confirmed', async () => {
+          await go('/learn?mode=glossary');
+          const field = page.locator('[data-screen=learn]').getByRole('searchbox');
+          const rows = page.locator('[data-screen="learn"] .ui-list-row');
+          const before = await rows.count();
+          assert.ok(before > 1);
+          await field.evaluate(input => {
+            input.dispatchEvent(new CompositionEvent('compositionstart'));
+            input.value = '未確定の入力';
+            input.dispatchEvent(new InputEvent('input', { isComposing: true }));
+          });
+          await page.waitForTimeout(200);
+          assert.equal(await rows.count(), before);
+          await field.evaluate(input => {
+            input.value = 'レジスタ';
+            input.dispatchEvent(new CompositionEvent('compositionend'));
+          });
+          await page.waitForFunction(n => {
+            const rows = document.querySelectorAll('[data-screen="learn"] .ui-list-row');
+            return rows.length > 0 && rows.length < n && [...rows].some(row => row.textContent.includes('レジスタ'));
+          }, before);
+        });
+      }
+
       await page.evaluate(() => window.__app.openSample());
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });
@@ -150,6 +209,154 @@ if (!pw) {
         });
       }
 
+      if (name === 'phone') {
+        await page.setViewportSize({ width: 320, height: 667 });
+        const damage = await page.evaluate(() => {
+          const a = window.__app;
+          return a.symbols.functionList(a.codeRegion(), 50).find(f => f.name === '_apply_damage').addr.toString();
+        });
+        await check('REG-UI-READ-SELECTION: complete operands and explanation follow a phone selection', async () => {
+          await go('/code/' + damage);
+          const row = page.locator('#rows .row.sel:visible').first();
+          await row.locator('.c-ops').filter({ hasText: /0x20/ }).waitFor();
+          const read = async () => {
+            const detail = page.locator('#instruction-detail');
+            assert.ok(await detail.isVisible());
+            const body = await detail.innerText();
+            assert.ok(body.includes(await row.locator('.c-ops').textContent()), body);
+            const note = await row.locator('.c-note').evaluate(n => n.lastChild.textContent);
+            assert.ok(note && body.includes(note), body);
+            assert.ok(await detail.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+            return body;
+          };
+          const first = await read();
+          await page.locator('#rows .row:visible').filter({ hasText: '100000494' }).click();
+          await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-mn')?.textContent === 'mov');
+          assert.notEqual(await read(), first);
+          await go('/settings');
+          assert.equal(await page.locator('#instruction-detail').isVisible(), false);
+        });
+        await check('REG-UI-HUD-END: the last action scrolls above the visible progress strip', async () => {
+          await go('/advanced');
+          const reset = page.locator('.ui-reset-file');
+          await reset.waitFor();
+          assert.ok(await reset.evaluate(n => {
+            const host = n.closest('.ui-route-host');
+            const strip = window.__app._ensureAutoAnalysisStatusDom();
+            const hidden = strip.hidden;
+            try {
+              strip.hidden = false;
+              host.scrollTop = host.scrollHeight;
+              const label = n.querySelector('span');
+              const range = document.createRange();
+              range.selectNodeContents(label);
+              return n.getBoundingClientRect().bottom <= strip.getBoundingClientRect().top && range.getClientRects().length === 1;
+            } finally { strip.hidden = hidden; }
+          }));
+        });
+        await check('REG-UI-SAMPLE-NAME: sample function fits next to its guide at 320px', async () => {
+          await go('/function/' + damage + '/pseudocode');
+          const title = page.locator('.ui-workspace-head .ui-screen-title');
+          await title.filter({ hasText: '_apply_damage' }).waitFor();
+          assert.ok(await title.evaluate(n => {
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            return range.getClientRects().length === 1 && n.scrollWidth <= n.clientWidth + 1;
+          }));
+          assert.ok(await page.getByRole('button', { name: '練習ガイド', exact: true }).isVisible());
+        });
+        await check('REG-UI-RAIL: hidden tabs are reachable in both directions without switching views', async () => {
+          await go('/function/' + damage + '/overview');
+          const bar = page.locator('.ui-workspace-head .ui-tabs');
+          await bar.locator('[aria-selected="true"]').waitFor();
+          const next = page.locator('.ui-tab-forward');
+          const prev = page.locator('.ui-tab-back');
+          await next.waitFor();
+          assert.ok(await next.isVisible());
+          assert.equal(await prev.isVisible(), false);
+          await next.click();
+          await prev.waitFor();
+          assert.ok(await bar.evaluate(n => n.scrollLeft > 0));
+          assert.equal(await bar.locator('[aria-selected="true"]').innerText(), '概要');
+          await prev.click();
+          await prev.waitFor({ state: 'hidden' });
+        });
+        await check('REG-UI-FLOW-FRAME: compact flows show every instruction above the toolbar', async () => {
+          await page.setViewportSize({ width: 390, height: 844 });
+          try {
+            await go('/function/' + damage + '/flow');
+            const graph = page.locator('.ui-graph-host .graphwrap');
+            await graph.locator('.g-line').first().waitFor();
+            await page.waitForTimeout(150);
+            assert.ok(await graph.evaluate(n => {
+              const bounds = n.getBoundingClientRect();
+              const bottom = n.querySelector('.graph-tools').getBoundingClientRect().top;
+              const nodes = [...n.querySelectorAll('.g-box, .g-label, .g-line')];
+              return nodes.length > 20 && nodes.every(el => {
+                const r = el.getBoundingClientRect();
+                return r.top >= bounds.top && r.bottom <= bottom && r.left >= bounds.left && r.right <= bounds.right;
+              });
+            }));
+          } finally { await page.setViewportSize({ width: 320, height: 667 }); }
+        });
+        await check('REG-UI-FLOW-READ: a legible default and a true whole-graph view', async () => {
+          await go('/function/' + damage + '/flow');
+          const graph = page.locator('.ui-graph-host .graphwrap');
+          await graph.locator('.g-line').first().waitFor();
+          await page.waitForTimeout(150);
+          const pct = graph.locator('.graph-tools button').nth(1);
+          assert.equal(await pct.innerText(), '100%');
+          await graph.getByRole('button', { name: '全体を画面に収める' }).click();
+          assert.ok(await graph.evaluate(n => n.scrollHeight <= n.clientHeight + 1 && n.scrollWidth <= n.clientWidth + 1));
+          await pct.click();
+          assert.equal(await pct.innerText(), '100%');
+        });
+        await check('REG-UI-FLOW-SWIPE: a continuous drag on a block reaches the last instruction', async () => {
+          const graph = page.locator('.ui-graph-host .graphwrap');
+          const block = await graph.locator('.g-box').nth(1).boundingBox();
+          const x = Math.round(block.x + block.width / 2);
+          const y = Math.round(block.y + block.height / 2);
+          const client = await page.context().newCDPSession(page);
+          const touch = (type, delta) => client.send('Input.dispatchTouchEvent', {
+            type, touchPoints: type === 'touchEnd' ? [] : [{ x, y: y - delta }],
+          });
+          try {
+            await graph.evaluate(n => { n.scrollTop = 0; });
+            await touch('touchStart', 0);
+            for (let dy = 10; dy <= 260; dy += 10) await touch('touchMove', dy);
+            await touch('touchEnd');
+            await graph.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            const result = await graph.evaluate(n => {
+              const lines = n.querySelectorAll('.g-line');
+              return { scroll: n.scrollTop, last: lines[lines.length - 1].getBoundingClientRect().bottom,
+                tools: n.querySelector('.graph-tools').getBoundingClientRect().top };
+            });
+            assert.ok(result.scroll > 100 && result.last <= result.tools, JSON.stringify(result));
+          } finally { await client.detach(); }
+        });
+        await page.setViewportSize({ width, height });
+      }
+      if (name !== 'landscape') {
+        await check(name + ': REG-UI-CALLS-VIEW: graph and lists are visible together', async () => {
+          await go('/function/' + fn + '/calls');
+          const graph = page.locator('.ui-graph-shell .graphwrap');
+          await graph.waitFor();
+          const rect = await graph.boundingBox();
+          assert.ok(rect.y < height - 280, JSON.stringify(rect));
+          if (width > 1000) assert.ok(rect.x > (await page.locator('.ui-graph-shell .ui-card').first().boundingBox()).x + 250);
+        });
+        await check(name + ': REG-UI-LEARN-NEXT: first unread chapter advances after marking complete', async () => {
+          await go('/learn');
+          const current = page.locator('[data-screen="learn"] [aria-current="step"]');
+          assert.equal(await current.count(), 1);
+          const first = await current.innerText();
+          await current.click();
+          await page.getByRole('button', { name: '読了にする' }).click();
+          await go('/learn');
+          assert.notEqual(await current.innerText(), first);
+        });
+      }
+
       await check(`${name}: REG-UI-DESIGN-CODE-CONTRAST: explanations and addresses are readable (WCAG AA)`, async () => {
         await go(`/code/${fn}`);
         await page.locator('#rows .row .c-note').nth(3).waitFor();
@@ -164,6 +371,19 @@ if (!pw) {
         });
         assert.deepEqual(poor, []);
       });
+
+      if (name === 'landscape') {
+        await check('REG-UI-LANDSCAPE-ROWS: file and search share a row above three full instructions', async () => {
+          const result = await page.evaluate(() => {
+            const box = selector => document.querySelector(selector).getBoundingClientRect();
+            const file = box('.titlebar');
+            const chrome = box('.ui-product-chrome');
+            const rows = box('.viewwrap').height / box('#rows .row.sel').height;
+            return { gap: chrome.left - file.right, y: Math.abs(chrome.top - file.top), rows };
+          });
+          assert.ok(result.gap >= -1 && result.y < 2 && result.rows >= 3, JSON.stringify(result));
+        });
+      }
 
       await check(`${name}: REG-UI-DESIGN-AI-HEAD: the AI panel shows its whole title and its close button`, async () => {
         await go(`/code/${fn}`);
@@ -188,7 +408,9 @@ if (!pw) {
             return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === input;
           } finally { strip.hidden = hidden; }
         });
+        const accountByModel = await page.locator('.ai-composer-bar .ai-account-action').isVisible();
         await head.locator(':scope > :last-child').click();
+        assert.ok(accountByModel, 'REG-UI-AI-ACCOUNT: account sits with the model picker');
         assert.ok(reachable, 'the index status must not intercept the composer');
       });
 

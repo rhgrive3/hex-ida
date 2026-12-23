@@ -450,6 +450,7 @@ export class App {
     this.viewer = new CodeViewer({
       viewport: this.dom.viewport,
       rows: this.dom.rows,
+      instructionDetail: $('instruction-detail'),
       backend: this.backend,
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),

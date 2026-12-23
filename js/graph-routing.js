@@ -87,6 +87,17 @@ export function layoutNodes(nodes, edges, byId) {
     }
   }
 
+  // REG-UI-FLOW-FRAME (tests/ui/design-refresh.browser.mjs): for a
+  // single column with forward edges, a 96px corridor consumed more space
+  // than a four-line block. Keep the regular lanes for cycles and fan-out.
+  const compact = nodes.length > 0 && new Set(rank.values()).size === nodes.length &&
+    edges.length <= nodes.length && edges.every(e => rank.get(e.to) > rank.get(e.from));
+  const singleLines = compact && nodes.every(n => !n.title && n.lines?.length === 1);
+  const gap = compact ? (singleLines ? 38 : 44) : GAP_Y;
+  const margin = compact ? 12 : GRAPH_PAD + 18;
+  const padX = compact ? 8 : PAD_X;
+  const padY = compact && !singleLines ? 6 : PAD_Y;
+  const lineHeight = compact && !singleLines ? 16 : LINE_H;
   const size = new Map();
   for (const n of nodes) {
     const lines = (n.lines || []).slice(0, MAX_LINES + 1);
@@ -94,8 +105,8 @@ export function layoutNodes(nodes, edges, byId) {
       n.title ? textUnits(n.title) : 0,
       ...lines.map((l) => Math.min(String(l ?? '').length, MAX_CHARS)), 8);
     size.set(n.id, {
-      w: Math.round(longest * CHAR_W + PAD_X * 2),
-      h: PAD_Y * 2 + (n.title ? LINE_H : 0) + Math.max(1, lines.length) * LINE_H + 4,
+      w: Math.round(longest * (compact ? 7.65 : CHAR_W) + padX * 2),
+      h: padY * 2 + (n.title ? lineHeight : 0) + Math.max(1, lines.length) * lineHeight + 4,
     });
   }
 
@@ -148,7 +159,7 @@ export function layoutNodes(nodes, edges, byId) {
 
   const pos = new Map();
   const rowBounds = new Map();
-  let y = GRAPH_PAD + 18;
+  let y = margin;
   for (const r of ranksSorted) {
     const ids = rows.get(r);
     let x = GRAPH_PAD + (contentWidth - rowWidth(ids)) / 2;
@@ -160,15 +171,15 @@ export function layoutNodes(nodes, edges, byId) {
       tallest = Math.max(tallest, s.h);
     }
     rowBounds.set(r, { top: y, bottom: y + tallest });
-    y += tallest + GAP_Y;
+    y += tallest + gap;
   }
 
   return {
-    pos, rank, rows, rowBounds, ranksSorted,
+    pos, rank, rows, rowBounds, ranksSorted, compact, padX, padY, lineHeight,
     width: contentWidth + GRAPH_PAD * 2,
     // With no ranks, the row loop never adds GAP_Y. Keep the canvas usable
     // for an empty CFG instead of subtracting that absent trailing gap.
-    height: Math.max(GRAPH_PAD * 2, y - GAP_Y + GRAPH_PAD + 18),
+    height: Math.max(GRAPH_PAD * 2, y - gap + margin),
   };
 }
 
@@ -482,10 +493,15 @@ function fitRoutesIntoLayout(layout, routes) {
   let maxX = nodeBounds.right;
   for (const r of routes) {
     for (const p of r.points) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); }
-    if (r.label) { minX = Math.min(minX, r.label.x - 50); maxX = Math.max(maxX, r.label.x + 50); }
+    if (r.label) {
+      const half = layout.compact ? r.edge.label.length * 6 + 5 : 50;
+      minX = Math.min(minX, r.label.x - half);
+      maxX = Math.max(maxX, r.label.x + half);
+    }
   }
 
-  const shift = minX < GRAPH_PAD ? GRAPH_PAD - minX : 0;
+  // Include the complete branch label when centering a narrow flow.
+  const shift = layout.compact ? 4 - minX : Math.max(0, GRAPH_PAD - minX);
   if (shift) {
     for (const p of layout.pos.values()) p.x += shift;
     for (const r of routes) {
@@ -494,7 +510,7 @@ function fitRoutesIntoLayout(layout, routes) {
     }
     maxX += shift;
   }
-  layout.width = Math.max(layout.width + shift, maxX + GRAPH_PAD);
+  layout.width = layout.compact ? maxX + 4 : Math.max(layout.width + shift, maxX + GRAPH_PAD);
 }
 
 function simplifyPoints(points) {

@@ -83,6 +83,7 @@ export class CodeViewer {
   constructor(opts) {
     this.vp = opts.viewport;
     this.rowsEl = opts.rows;
+    this.instructionDetail = opts.instructionDetail;
     this.backend = opts.backend;
     this.onTopChange = opts.onTopChange || (() => {});
     this.onSelect = opts.onSelect || (() => {});
@@ -1166,6 +1167,23 @@ export class CodeViewer {
     this.invalidate();
   }
 
+  // REG-UI-READ-SELECTION (tests/ui/design-refresh.browser.mjs): on a
+  // 320px phone the stp operand and note run past the fixed row. Reuse
+  // the painted strings without measuring rows or changing scroll offsets.
+  _showInstruction(row) {
+    const detail = this.instructionDetail;
+    if (!detail) return;
+    if (!row || !row._mn || row._mn === '…') {
+      if (!detail.hidden) detail.hidden = true;
+      return;
+    }
+    const code = row._mn + (row._ops ? ' ' + row._ops : '');
+    const note = row._note || '';
+    if (detail.firstElementChild.textContent !== code) detail.firstElementChild.textContent = code;
+    if (detail.lastElementChild.textContent !== note) detail.lastElementChild.textContent = note;
+    if (detail.hidden) detail.hidden = false;
+  }
+
   _render() {
     this.frame=0;
     // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
@@ -1178,6 +1196,7 @@ export class CodeViewer {
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
     if(!this.region||!this.totalRows){
+      this._showInstruction(null);
       if(this.region&&this.isVariableAsm()&&this.variablePending){
         const skeletonCount=Math.max(1,Math.min(24,visible));
         this._selLo=-1; this._selHi=-1;
@@ -1217,6 +1236,11 @@ export class CodeViewer {
     } finally {
       this._frameArch = null;
       this._frameIsVarAsm = null;
+    }
+    if (this.instructionDetail) {
+      const selected = this.selectedRow;
+      const inWindow = this.mode === 'asm' && selected >= startRow && selected < endRow;
+      this._showInstruction(inWindow ? this.pool[Number(toRowBig(selected) - toRowBig(startRow))] : null);
     }
     for(let i=rowCount;i<this.pool.length;i++) if(this.pool[i].style.display!=='none')this.pool[i].style.display='none';
     const localTop=Math.max(0,this.baseRow+Math.floor(scrollTop/rowH));

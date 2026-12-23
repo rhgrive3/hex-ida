@@ -5967,6 +5967,8 @@ const GUIDE_PAGES = [
   {
     title: ['足し算の関数を開く', 'Open the addition function'],
     example: ['練習ガイド → _add', 'Practice → _add'],
+    // REG-UI-SAMPLE-NAME: the narrow header uses a book in place of Practice.
+    narrow: ['サンプルを開き、画面上部の本のアイコンを押します。', 'Open the sample and tap the book icon at the top.'],
     body: [
       'サンプルを開くと、画面上部に「練習ガイド」があります。',
       'Open the sample to find Practice at the top of the screen.',
@@ -6015,12 +6017,13 @@ export function showWelcome(app, force) {
   const render = (index) => {
     page = index;
     const p = GUIDE_PAGES[page];
+    const body = p.narrow && globalThis.matchMedia?.('(max-width: 359px)').matches ? p.narrow : p.body;
     const example = Array.isArray(p.example) ? pick(p.example[0], p.example[1]) : p.example;
     holder.replaceChildren(
       el('div', 'guide-step', (page + 1) + ' / ' + GUIDE_PAGES.length),
       el('h3', 'guide-title', pick(p.title[0], p.title[1])),
       el('code', 'guide-example', example),
-      para(pick(p.body[0], p.body[1])),
+      para(pick(body[0], body[1])),
     );
     sheet.body.scrollTop = 0;
     if (page === 0 && document.activeElement === prev) next.focus();

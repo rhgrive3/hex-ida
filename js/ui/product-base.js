@@ -8,7 +8,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { indexRowHeight } from './dense-rows.js';
 import { renderSecondaryRoute } from './secondary.js';
@@ -2543,13 +2543,17 @@ function renderExplorer(app, router, route, routeContext = {}) {
     id: 'explorer',
   });
   s.root.dataset.scope = scope;
+  if (!app.store?.get?.('fileInfo')) {
+    s.body.append(noFileState(app));
+    return { root: s.root };
+  }
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, scope, (id) => router.navigate('/explorer/' + id + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId: 'ui-explorer-panel', label: text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
   scopes.setAttribute('aria-label', text('索引の種類', 'Explorer categories'));
   for (const button of scopes.querySelectorAll('button')) button.classList.add('ui-scope');
   const search = h('input', 'ui-search-field');
-  search.type = 'search'; search.placeholder = text('名前・文字列・アドレスで検索', 'Search names, strings or addresses');
+  search.type = 'search'; search.placeholder = text('名前・文字列・アドレスで検索', 'Name, string or address');
   search.setAttribute('aria-label', text('索引を検索', 'Search explorer'));
   plainTextInput(search, { enterKeyHint: 'search' });
   const restored = routeContext.restoredState;
@@ -2614,7 +2618,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     syncFilterChips();
     void update();
   };
-  controls.append(scopes, searchRow);
+  controls.append(tabRail(scopes), searchRow);
   let classTreeBar = null;
   let syncClassTreeAction = null;
   if (scope === 'classes') {
@@ -3413,7 +3417,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   // covered Explorer, then left no way back to the annotated function list.
   if (app.sampleOpen) {
     actions.append(uiButton(text('練習ガイド', 'Practice'), {
-      cls: 'ui-secondary-action ui-sample-guide',
+      cls: 'ui-secondary-action ui-sample-guide', icon: 'learn', ariaLabel: text('練習ガイド', 'Practice'),
       onClick: () => {
         import('../panels.js').then((m) => app.sampleOpen && actions.isConnected && m.showSampleGuide(app)).catch(() => {
           recordFallback('product-base:sample-guide-import');
@@ -5043,13 +5047,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       /* Calls are one kind of reference; data reads, pointers and tables are
          the rest. The full 参照元 list keeps those, with names. */
-      const allRefsBtn = uiButton(text('参照元（データ参照も含む）', 'Xrefs (including data references)'), {
+      const allRefsBtn = uiButton(text('全参照元', 'All xrefs'), {
         cls: 'ui-secondary-action',
         onClick: () => requireFile(app, () => showXrefs(app, addr)),
       });
       allRefsBtn.title = text('呼び出し以外の参照（データの読み書き・ポインタ）も一覧にします', 'List every reference, including data reads, writes and pointers');
       callsActions.append(depthGroup);
-      const origin = card(text('入口からの呼び出し経路', 'Call paths from an entry point'));
+      const origin = { root: h('details', 'ui-call-paths'), body: h('div', 'ui-path-list') };
+      origin.root.append(h('summary', null, text('入口からの呼び出し経路', 'Call paths from an entry point')), origin.body);
       const nameOf = (a) => {
         const sym = app.symbols?.nameAt?.(a);
         if (sym) return sym;
@@ -5096,7 +5101,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
       disposeGraphWraps();
 
-      const listsGrid = h('div', 'ui-card-grid');
+      const listsGrid = h('div', 'ui-card-grid ui-call-summary');
       const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
       const callersTruncated = rawCallers.length > callersLimit;
       const callers = callersTruncated ? rawCallers.slice(0, callersLimit) : rawCallers;
@@ -5163,12 +5168,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
       }
-      const allRefsActions = h('div', 'ui-actions');
-      allRefsActions.append(allRefsBtn);
-      callersCard.body.append(allRefsActions);
+      callsActions.append(allRefsBtn);
       listsGrid.append(callersCard.root, calleesCard.root);
-      /* The lists answer "who calls this" at once; the graph and the entry
-         paths are below them instead of pushing them off screen. */
+      // REG-UI-CALLS-VIEW: repeated entry steps left no graph visible on phones.
+      shell.classList.add('ui-calls');
       shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
       content.replaceChildren(shell);
     } catch (err) {
@@ -5308,8 +5311,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const renderRuntimeTab = () => {
     const runScope = createChildTaskScope(routeSignal);
     const ioScope = createChildTaskScope(routeSignal);
-    const root = h('div', 'ui-card-grid');
-    const c = card(text('実行時に確かめる', 'Verify at runtime'), { subtitle: text('この関数だけを安全な環境で動かします。', 'Runs only this function, in a sandbox.') });
+    const root = h('div', 'ui-card-grid ui-runtime-grid');
+    const c = card(text('実行記録', 'Execution trace'), { subtitle: text('関数を単独で動かし、分岐や書き込みを記録します。', 'Run the function in isolation and record branches and writes.') });
     const resultHost = h('div', 'ui-runtime-result');
     const run = uiButton(text('ローカル実行で観測する', 'Run local observation'), { cls: 'ui-primary-action' });
     run.addEventListener('click', async () => {
@@ -5340,9 +5343,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     });
     c.body.append(run, resultHost);
 
-    const io = card(text('入力と出力', 'Inputs and outputs'));
+    const io = card(text('入力と出力', 'Inputs and outputs'), { subtitle: text('入力値を変えて戻り値を比較します。', 'Compare return values for different inputs.') });
     const ioHost = h('div', 'ui-io-result');
-    const ioRun = uiButton(text('試す', 'Try'), { cls: 'ui-primary-action ui-io-run' });
+    const ioRun = uiButton(text('入力値を試す', 'Test inputs'), { cls: 'ui-secondary-action ui-io-run' });
     ioRun.addEventListener('click', async () => {
       if (guardFileLoading(app)) return;
       ioRun.disabled = true;
@@ -5814,6 +5817,10 @@ function renderDiff(app,router,routeContext = {}) {
 
 function renderAdvanced(app) {
   const s = screen(text('高度な機能', 'Advanced / Lab'), { id: 'advanced' });
+  if (!app.store?.get?.('fileInfo')) {
+    s.body.append(noFileState(app));
+    return { root: s.root };
+  }
   const file = (action) => () => requireFile(app, action);
   const groups = [
     [text('ファイルの中を見る', 'Look inside the file'), [
@@ -5830,7 +5837,6 @@ function renderAdvanced(app) {
     [text('変更点だけ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
       { icon: 'export', title: text('変更点を書き出す (.json)', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
       { icon: 'import', title: text('変更点を読み込む (.json)', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
-      { icon: 'reset', title: text('自動保存した変更点を消す', 'Clear auto-saved changes'), onClick: file(() => resetDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -5838,6 +5844,10 @@ function renderAdvanced(app) {
     for (const row of rows) list.append(listRow(row));
     s.body.append(sectionTitle(title), list);
   }
+  const reset = uiButton(text('自動保存した変更を削除', 'Clear auto-saved changes'), {
+    cls: 'ui-secondary-action ui-reset-file', icon: 'reset', onClick: file(() => resetDeltaFromProduct(app)),
+  });
+  s.body.append(reset);
   return { root: s.root };
 }
 

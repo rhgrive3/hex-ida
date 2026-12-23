@@ -306,3 +306,10 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
 @media (prefers-reduced-motion: reduce) {
   .ai-panel { animation: none; }
 }
+.ai-panel .ai-composer-bar { flex-wrap: wrap; }
+.ai-panel .ai-composer-bar .ai-account {
+  max-width: 100%;
+  flex-wrap: wrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
