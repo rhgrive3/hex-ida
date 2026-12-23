@@ -348,8 +348,8 @@ export function fingerprintArm64Func(bytes, opts = {}) {
         }
       }
       recordFallback('func_fingerprint:wasm_failed');
-    } catch {
-      recordFallback('func_fingerprint:wasm_exception');
+    } catch (err) {
+      recordFallback('func_fingerprint:wasm_exception', err);
     } finally {
       wasm.scratch.reset();
     }
@@ -388,8 +388,8 @@ export function simhashHamming64(a, b, opts = {}) {
       const dist = wasm.ex.hex_simhash_hamming64(pa.lo, pa.hi, pb.lo, pb.hi) >>> 0;
       recordWasmCall('func_fingerprint');
       return dist;
-    } catch {
-      recordFallback('func_fingerprint:wasm_exception');
+    } catch (err) {
+      recordFallback('func_fingerprint:wasm_exception', err);
     }
   }
   return popcount32((pa.lo ^ pb.lo) >>> 0) + popcount32((pa.hi ^ pb.hi) >>> 0);
@@ -511,8 +511,8 @@ export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
       const matches = allMatches.length > limit ? allMatches.slice(0, limit) : allMatches;
       recordWasmCall('func_fingerprint');
       return { matches, simhashVersion, engine: 'wasm', truncated };
-    } catch {
-      recordFallback('func_fingerprint:wasm_exception');
+    } catch (err) {
+      recordFallback('func_fingerprint:wasm_exception', err);
     } finally {
       wasm.scratch.reset();
     }

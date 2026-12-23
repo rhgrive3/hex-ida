@@ -354,8 +354,8 @@ export class HexSigIndex {
         exactPatternMatch: validCandidate,
         wasmResult: res,
       };
-    } catch {
-      recordFallback('HEXSIG_WASM_EXCEPTION');
+    } catch (err) {
+      recordFallback('HEXSIG_WASM_EXCEPTION', err);
       return null;
     }
   }

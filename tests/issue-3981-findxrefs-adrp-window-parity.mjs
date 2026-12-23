@@ -45,7 +45,7 @@ function loadWorker() {
   context.importScripts = () => {};
   for (const file of [
     'js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js',
-    'js/worker-legacy.js', 'js/worker-fixes.js', 'js/worker-xref-target-identity-fix.js',
+    'js/worker-legacy.js', 'js/worker-fixes.js',
     'js/worker-xref-memory-fix.js', 'js/worker-loop-provenance-fix.js',
     'js/worker-loop-unconditional-fix.js',
   ]) {
@@ -77,8 +77,8 @@ async function runFixture(words, { starts = [] } = {}) {
     slices = [{ regions: [__region], functionStarts: Array.from(__starts, (x) => BigInt(x)) }];
     currentEpoch = 0;
   `, context);
-  const scan = await vm.runInContext(`scanProgram({ regionId:'code', requestId:null, epoch:0 })`, context);
-  const xrefs = await vm.runInContext(`findXrefs({ regionId:'code', target:0x1100n, limit:100, requestId:null, epoch:0 })`, context);
+  const scan = await vm.runInContext(`scanProgramWithLoopProvenance({ regionId:'code', requestId:null, epoch:0 })`, context);
+  const xrefs = await vm.runInContext(`findXrefsLoopSafe({ regionId:'code', target:0x1100n, limit:100, requestId:null, epoch:0 })`, context);
   const scanCount = Number(scan.refCount ?? 0);
   const scanHits = Array.from(scan.refTo.subarray(0, scanCount)).filter((x) => BigInt(x) === TARGET).length;
   const xrefHits = (xrefs.results || []).filter((x) => x.kind !== 'branch').length;

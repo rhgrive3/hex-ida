@@ -50,9 +50,18 @@ export function installProtectedWorkers() {
       URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' })));
     revoke.push(wasmURL);
 
+    // REG-SCAN-BLOB (issue-5016-protected-workers-origin-guard.mjs): relative imports
+    // from blob: URLs fail. Supply the shared bridge and bootstrap bytes to
+    // both scan entry points, leaving other classic workers untouched.
+    const scanPaths = new Set();
     for (const [path, source] of Object.entries(PROTECTED_WORKER_ASSETS.classic)) {
       const parts = [logicalWorkerPrelude(path)];
       if (CAPSTONE_CLASSIC_WORKERS.has(path)) parts.push(capstonePrelude(wasmURL));
+      if (hexEngineWasmBytes && PROTECTED_WORKER_ASSETS.scanBridge &&
+          (path === 'js/scan-worker.js' || path === 'js/worker.js')) {
+        scanPaths.add(path);
+        parts.push(hexEngineWasmPrelude(), PROTECTED_WORKER_ASSETS.scanBridge, '\n');
+      }
       parts.push(source);
       const url = workerStage(`protected classic worker Blob (${path})`, () =>
         URL.createObjectURL(new Blob(parts, { type: 'text/javascript' })));
@@ -88,7 +97,7 @@ export function installProtectedWorkers() {
       if (local && CAPSTONE_CLASSIC_WORKERS.has(path)) {
         bootstrapCapstone(worker, wasmBytes, path);
       }
-      if (local && hexEngineWasmBytes && modulePaths.has(path)) {
+      if (local && hexEngineWasmBytes && (modulePaths.has(path) || scanPaths.has(path))) {
         bootstrapHexEngine(worker, hexEngineWasmBytes, path);
       }
       if (local && path === PLATFORM_WORKER) {

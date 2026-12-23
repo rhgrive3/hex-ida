@@ -569,6 +569,7 @@ const DWARF_SECTION_KEYS = new Set([
   'debug_str',
   'debug_str_offsets',
   'debug_addr',
+  'debug_rnglists',
   'debug_line_str',
 ]);
 const DWARF_PREFETCH_MAX_BYTES = 64 * 1024 * 1024;

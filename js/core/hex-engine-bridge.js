@@ -9,12 +9,15 @@
  * - Records `recordFallback(domain + ':' + reason)` on every fallback path (no
  *   silent fallbacks).
  */
+import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
   recordFallback,
   getWasmCallCount,
   getFallbackCount,
   resetAllTelemetry,
+  isWasmTrapError,
+  registerWasmTrapObserver,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS, RESERVED_C_POSIX_GLOBAL_NAMES } from './standard-c-headers.js';
 
@@ -53,20 +56,12 @@ const textDecoder = new TextDecoder();
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
-function isWasmRuntimeError(err) {
-  return typeof WebAssembly === 'object' && WebAssembly !== null
-    && typeof WebAssembly.RuntimeError === 'function'
-    && err instanceof WebAssembly.RuntimeError;
-}
-
-function noteFallback(domain, reason, err = undefined) {
+function noteFallback(domain, reason, err = undefined, ex = null) {
   if (reason === 'wasm_exception') {
-    const isTrap = err === undefined ? true : isWasmRuntimeError(err);
-    if (isTrap) {
-      activeProgramScanGeneration = 0;
-      if (wasmModuleApi && typeof wasmModuleApi.invalidateHexEngineInstanceOnTrap === 'function') {
-        wasmModuleApi.invalidateHexEngineInstanceOnTrap();
-      }
+    const isTrap = err === undefined ? true : isWasmTrapError(err);
+    if (isTrap && ex && err !== undefined) {
+      recordBridgeFailure(ex, `${domain}:${reason}`, err);
+    } else if (isTrap) {
       recordFallback(`${domain}:${reason}`, { isWasmTrap: true });
     } else {
       recordFallback(`${domain}:js_exception`, { isWasmTrap: false });
@@ -101,8 +96,21 @@ export function isWasmBulkMemorySupported() {
 
 let degradedNotified = false;
 
-function notifyHexEngineDegraded(errorOrStatus = null, opts = null) {
-  recordFallback('hex_engine_init:compile_failed');
+// REG-WASM-TRAP-RESIDENT-STATE: about 30 modules use the loader directly, and a
+// trap in any of them drops the shared instance. A program-scan session opened
+// here went on scanning with the dropped instance and returned rows from
+// corrupt memory. Expected: its next chunk throws `session_disposed`, so the
+// caller falls back. When the loader has given up on recovery, say so in the UI.
+// The loader registered its observer first, so its status is already current.
+// Test: tests/wasm-trap-recovery.test.mjs.
+registerWasmTrapObserver(() => {
+  activeProgramScanGeneration = 0;
+  const status = getHexEngineStatus();
+  if (status?.failed) notifyHexEngineDegraded(status, null, 'trap_recovery_exhausted');
+});
+
+function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'compile_failed') {
+  recordFallback(`hex_engine_init:${reason}`);
   const status = getHexEngineStatus();
   const detail = {
     failed: true,
@@ -187,11 +195,23 @@ export function isWasmEngineAvailable() {
     && Boolean(getHexEngineExportsSafe());
 }
 
-function readCString(mem, ptr, maxLen) {
-  const bytes = new Uint8Array(mem, ptr, maxLen);
-  let len = 0;
-  while (len < maxLen && bytes[len] !== 0) len += 1;
-  return textDecoder.decode(bytes.subarray(0, len));
+// REG-BRIDGE-DECODE-VIEW-CHURN: the batch decoders used to build one DataView
+// and one or two Uint8Arrays over WASM memory for every instruction (4096 ARM64
+// rows => 12288 throwaway views), which is GC pressure on iPad. One pair of
+// views now serves a whole chunk. Take the pair only after the WASM call returned and
+// drop it before the next one: memory.grow detaches both, and a detached
+// Uint8Array reads as undefined instead of throwing.
+// Test: tests/wasm-bridge-decode-views.test.mjs.
+function memoryViews(ex) {
+  const mem = ex.memory.buffer;
+  return { dv: new DataView(mem), bytes: new Uint8Array(mem) };
+}
+
+function readCString(bytes, ptr, maxLen) {
+  let end = ptr;
+  const limit = ptr + maxLen;
+  while (end < limit && bytes[end] !== 0) end += 1;
+  return end === ptr ? '' : textDecoder.decode(bytes.subarray(ptr, end));
 }
 
 function allocScratch(ex, bytes) {
@@ -364,10 +384,10 @@ export function wasmInspectBinary(bytes) {
     recordWasmCall('binary');
     return info;
   } catch (err) {
-    return noteFallback('binary', 'wasm_exception', err);
+    return noteFallback('binary', 'wasm_exception', err, ex);
   } finally {
-    if (handle) {
-      try { ex.hex_image_close(handle); } catch { recordFallback('hex-engine-bridge:catch_L370'); /* ignore */ }
+    if (handle && !isRetiredEngine(ex)) {
+      try { ex.hex_image_close(handle); } catch (error) { recordBridgeFailure(ex, 'binary:image_close', error); }
     }
   }
 }
@@ -375,27 +395,26 @@ export function wasmInspectBinary(bytes) {
 // ---------------------------------------------------------------------------
 // ARM64 Decode API
 // ---------------------------------------------------------------------------
-function readArm64Decoded(mem, basePtr) {
-  const dv = new DataView(mem, basePtr, SIZEOF_HEX_ARM64_DECODED);
+function readArm64Decoded({ dv, bytes }, basePtr) {
   return {
-    word: dv.getUint32(0, true),
-    kind: dv.getUint8(4),
-    cap: dv.getUint8(5),
-    rd: dv.getUint8(6),
-    rn: dv.getUint8(7),
-    rm: dv.getUint8(8),
-    hasTarget: dv.getUint8(9) !== 0,
-    hasPcRel: dv.getUint8(10) !== 0,
-    hasMemory: dv.getUint8(11) !== 0,
-    hasCompareWith: dv.getUint8(12) !== 0,
-    hasPairedOffset: dv.getUint8(13) !== 0,
-    isPrologue: dv.getUint8(14) !== 0,
-    isEnd: dv.getUint8(15) !== 0,
-    pc: dv.getBigUint64(24, true),
-    target: dv.getBigUint64(32, true),
-    compareWith: dv.getBigInt64(40, true),
-    mn: readCString(mem, basePtr + 128, 16),
-    ops: readCString(mem, basePtr + 144, 64),
+    word: dv.getUint32(basePtr, true),
+    kind: dv.getUint8(basePtr + 4),
+    cap: dv.getUint8(basePtr + 5),
+    rd: dv.getUint8(basePtr + 6),
+    rn: dv.getUint8(basePtr + 7),
+    rm: dv.getUint8(basePtr + 8),
+    hasTarget: dv.getUint8(basePtr + 9) !== 0,
+    hasPcRel: dv.getUint8(basePtr + 10) !== 0,
+    hasMemory: dv.getUint8(basePtr + 11) !== 0,
+    hasCompareWith: dv.getUint8(basePtr + 12) !== 0,
+    hasPairedOffset: dv.getUint8(basePtr + 13) !== 0,
+    isPrologue: dv.getUint8(basePtr + 14) !== 0,
+    isEnd: dv.getUint8(basePtr + 15) !== 0,
+    pc: dv.getBigUint64(basePtr + 24, true),
+    target: dv.getBigUint64(basePtr + 32, true),
+    compareWith: dv.getBigInt64(basePtr + 40, true),
+    mn: readCString(bytes, basePtr + 128, 16),
+    ops: readCString(bytes, basePtr + 144, 64),
   };
 }
 
@@ -411,7 +430,7 @@ export function wasmDecodeArm64Word(word, pc = 0n) {
     if (!outPtr) return noteFallback('arm64_decode', 'oom');
     const status = ex.hex_arm64_decode_word(word >>> 0, BigInt(pc), outPtr);
     if (status !== HEX_OK) return noteFallback('arm64_decode', `wasm_status_${status}`);
-    const decoded = readArm64Decoded(ex.memory.buffer, outPtr);
+    const decoded = readArm64Decoded(memoryViews(ex), outPtr);
     recordWasmCall('arm64_decode');
     return decoded;
   } catch (err) {
@@ -444,9 +463,9 @@ export function wasmDecodeArm64Batch(words, basePc = 0n) {
       for (let i = 0; i < chunkCount; i += 1) inView[i] = words[offset + i] >>> 0;
       const status = ex.hex_arm64_decode_batch(inPtr, chunkCount, basePcBig + BigInt(offset * 4), outPtr);
       if (status !== HEX_OK) return noteFallback('arm64_decode', `wasm_status_${status}`);
-      const mem = ex.memory.buffer;
+      const views = memoryViews(ex);
       for (let i = 0; i < chunkCount; i += 1) {
-        out[offset + i] = readArm64Decoded(mem, outPtr + i * SIZEOF_HEX_ARM64_DECODED);
+        out[offset + i] = readArm64Decoded(views, outPtr + i * SIZEOF_HEX_ARM64_DECODED);
       }
     }
     recordWasmCall('arm64_decode');
@@ -522,41 +541,40 @@ export function wasmDecodeX86_64Batch(bytes, basePc = 0n) {
       new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(bytes.subarray(offset, offset + chunkLen));
       const status = ex.hex_x86_64_decode_batch(inPtr, chunkLen, basePcBig + BigInt(offset), outPtr, maxInsns, countPtr);
       if (status !== HEX_OK) return noteFallback('x86_64_decode', `wasm_status_${status}`);
-      const mem = ex.memory.buffer;
-      const count = new DataView(mem).getUint32(countPtr, true);
+      const { dv, bytes: memBytes } = memoryViews(ex);
+      const count = dv.getUint32(countPtr, true);
       let consumed = 0;
       let hitInvalid = false;
       for (let i = 0; i < count; i += 1) {
         const base = outPtr + i * SIZEOF_HEX_X86_DECODED;
-        const dv = new DataView(mem, base, SIZEOF_HEX_X86_DECODED);
-        const ilen = dv.getUint8(36);
-        const valid = dv.getUint8(51) !== 0;
+        const ilen = dv.getUint8(base + 36);
+        const valid = dv.getUint8(base + 51) !== 0;
         if (!valid && offset + chunkLen < bytes.length && consumed > 0 && chunkLen - consumed < 15) {
           break;
         }
         out.push({
-          pc: dv.getBigUint64(0, true),
-          target: dv.getBigUint64(8, true),
-          disp: dv.getBigInt64(16, true),
-          imm: dv.getBigInt64(24, true),
-          flags: dv.getUint32(32, true),
+          pc: dv.getBigUint64(base, true),
+          target: dv.getBigUint64(base + 8, true),
+          disp: dv.getBigInt64(base + 16, true),
+          imm: dv.getBigInt64(base + 24, true),
+          flags: dv.getUint32(base + 32, true),
           length: ilen,
-          kind: dv.getUint8(37),
-          cap: dv.getUint8(38),
-          rex: dv.getUint8(39),
-          opcode: dv.getUint8(40),
-          opcode2: dv.getUint8(41),
-          modrm: dv.getUint8(42),
-          sib: dv.getUint8(43),
-          opSize: dv.getUint8(44),
-          reg: dv.getUint8(45),
-          rm: dv.getUint8(46),
-          indexReg: dv.getUint8(47),
-          scale: dv.getUint8(48),
-          dispSize: dv.getUint8(49),
-          immSize: dv.getUint8(50),
+          kind: dv.getUint8(base + 37),
+          cap: dv.getUint8(base + 38),
+          rex: dv.getUint8(base + 39),
+          opcode: dv.getUint8(base + 40),
+          opcode2: dv.getUint8(base + 41),
+          modrm: dv.getUint8(base + 42),
+          sib: dv.getUint8(base + 43),
+          opSize: dv.getUint8(base + 44),
+          reg: dv.getUint8(base + 45),
+          rm: dv.getUint8(base + 46),
+          indexReg: dv.getUint8(base + 47),
+          scale: dv.getUint8(base + 48),
+          dispSize: dv.getUint8(base + 49),
+          immSize: dv.getUint8(base + 50),
           valid,
-          mn: readCString(mem, base + 52, 16),
+          mn: readCString(memBytes, base + 52, 16),
         });
         consumed += ilen;
         if (!valid || ilen === 0) {
@@ -1334,7 +1352,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
 // PLT0/thunk instruction structure, and O(1) .dynsym/.dynstr lookups for PLT
 // entries (never scans .symtab/.eh_frame or sorts symbols). Revalidates the
 // current byte view on every call so in-place patches are detected immediately.
-function verifiedElfMathImports(bytes) {
+function verifiedElfPltImports(bytes) {
   const imports = new Map();
   if (!(bytes instanceof Uint8Array) || bytes.length < 64 ||
       bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46 ||
@@ -1710,7 +1728,7 @@ function verifiedElfMathImports(bytes) {
 // Call-prototype ABI constants matching known_call_sigs_table.hpp & arm64_ir_pipeline.cpp:
 // - HEX_KNOWN_SIG_RET_UINT64 (9): fallback return kind (overridden by known library table)
 // - HEX_CALL_PROTO_FLAG_CALLER_INFERRED (2): allow known-library table to override
-// - HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT (4): unlock verified POSIX/GNU math signatures
+// - HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT (4): enable hosted C declarations and verified POSIX/GNU math signatures
 const HEX_KNOWN_SIG_RET_UINT64 = 9;
 const HEX_CALL_PROTO_FLAG_CALLER_INFERRED = 2;
 const HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT = 4;
@@ -1767,7 +1785,7 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
   const hasInlineBytes = (sec.bytes && sec.bytes.length > 0) || (sec.data && sec.data.length > 0);
   let hasEmptySize = false;
   if (sec.size != null) {
-    try { hasEmptySize = BigInt(sec.size) <= 0n; } catch { recordFallback('hex-engine-bridge:catch_L1361'); }
+    try { hasEmptySize = BigInt(sec.size) <= 0n; } catch { recordFallback('hex-engine-bridge:section_size'); }
   }
   let hasFileSize = false;
   let fileSize = 0n;
@@ -2267,7 +2285,7 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
         }
         if (size <= 0n) continue;
         const nobits = (classifySectionWasm(sec, false) & HEX_SEC_CLASS_ZEROFILL) !== 0;
-        let fsize = null; if (sec.fileSize != null) { try { fsize = BigInt(sec.fileSize); } catch { recordFallback('hex-engine-bridge:catch_L1859'); } }
+        let fsize = null; if (sec.fileSize != null) { try { fsize = BigInt(sec.fileSize); } catch { recordFallback('hex-engine-bridge:section_file_size'); } }
         norm.push({ start, end: start + size, size, foff, fsize, nobits });
       }
       NORMALIZED_SECTIONS_CACHE.set(sections, norm);
@@ -2292,7 +2310,7 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
     try {
       const b = readBytes(addr, len);
       if (b && b.length > 0) return b instanceof Uint8Array ? b : new Uint8Array(b);
-    } catch { recordFallback('hex-engine-bridge:catch_L1883'); }
+    } catch { recordFallback('hex-engine-bridge:read_bytes'); }
   }
   return null;
 }
@@ -2420,7 +2438,7 @@ function readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, 
         const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
         return formatCStringBytes(u8, 0, u8.length, escape);
       }
-    } catch { recordFallback('hex-engine-bridge:catch_L2007'); }
+    } catch { recordFallback('hex-engine-bridge:read_cstring'); }
   }
   return null;
 }
@@ -3211,7 +3229,7 @@ function resolveThinWrapperArgSpec(startAddr, initialBytes, { symbolFor, readByt
     visited.add(next.target);
     let nextSym = null;
     if (typeof symbolFor === 'function') {
-      try { nextSym = symbolFor(next.target) || null; } catch { recordFallback('hex-engine-bridge:catch_L2796'); }
+      try { nextSym = symbolFor(next.target) || null; } catch { recordFallback('hex-engine-bridge:next_symbol'); }
     }
     if (nextSym && !resolvedTargetSym) resolvedTargetSym = nextSym;
     if (nextSym) {
@@ -3335,6 +3353,28 @@ function extractIndirectBranchTableVas(words, baseAddr) {
   return out;
 }
 
+// REG-IR-RODATA (test_arm64_general_emit_native, wave3-wasm-engine-bridge):
+// a pointer array in writable data can change before BR. A relocatable
+// table becomes read-only only when PT_GNU_RELRO covers the same file bytes.
+function elfTableIsReadOnly(file, sec) {
+  if (sec.type !== 1 || (sec.flags & 0xc06n) !== 2n) return false; // allocated PROGBITS, no TLS/code/compression
+  if (!(sec.flags & 1n)) return true;
+  const dv = new DataView(file.buffer, file.byteOffset, file.byteLength);
+  const off = Number(dv.getBigUint64(32, true));
+  const stride = dv.getUint16(54, true);
+  const count = dv.getUint16(56, true);
+  if (off < 64 || stride < 56 || off + stride * count > file.length) return false;
+  for (let i = 0; i < count; i++) {
+    const p = off + i * stride;
+    if (dv.getUint32(p, true) !== 0x6474e552) continue;
+    const delta = sec.addr - dv.getBigUint64(p + 16, true);
+    if (delta >= 0n && dv.getBigUint64(p + 8, true) + delta === sec.offset &&
+        delta + sec.size <= dv.getBigUint64(p + 32, true) &&
+        delta + sec.size <= dv.getBigUint64(p + 40, true)) return true;
+  }
+  return false;
+}
+
 function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
   const MAX_RODATA_BYTES = 256 * 1024;
   const targetVas = extractIndirectBranchTableVas(words, baseAddr);
@@ -3342,7 +3382,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
   if (elfInfo && fileBytes instanceof Uint8Array) {
     /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const buildElfSlice = (sec, focusVa) => {
-      if (!sec || sec.type === 8 || sec.size <= 0n || sec.addr <= 0n) return null;
+      if (!sec || sec.size <= 0n || sec.addr <= 0n || !elfTableIsReadOnly(fileBytes, sec)) return null;
       let baseDelta = 0n;
       if (focusVa != null && Number(sec.size) > MAX_RODATA_BYTES && focusVa > sec.addr) {
         const delta = focusVa - sec.addr;
@@ -3387,15 +3427,17 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
 
     const exact = elfInfo.secs.find((s) => s.name === '.rodata' && s.type !== 8 && s.size > 0n && s.addr > 0n);
     const sec = exact || elfInfo.secs.find((s) => s.name.startsWith('.rodata') && s.type !== 8 && s.size > 0n && s.addr > 0n);
-    if (sec) {
-      const res = buildElfSlice(sec, null);
-      if (res) return res;
-    }
+    // Authoritative ELF flags take precedence over generic section hints.
+    return sec ? buildElfSlice(sec, null) : null;
   }
   if (Array.isArray(sections)) {
     /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const readGenericSec = (sec, focusVa) => {
-      if (!sec) return null;
+      if (!sec || sec.zerofill || sec.nobits || sec.writable === true || sec.isWritable === true ||
+          sec.perms?.write === true || String(sec.permissions ?? sec.perm ?? '').includes('w')) return null;
+      const readOnly = sec.readOnly === true || sec.readonly === true || sec.writable === false ||
+        sec.isWritable === false || sec.perms?.write === false || sec.permissions === 'r--' || sec.perm === 'r--';
+      if (!readOnly) return null;
       let start, size, foff;
       try {
         start = BigInt(sec.address ?? sec.vmAddr ?? sec.addr ?? 0);
@@ -3426,7 +3468,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
             const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
             return { vaLo: sliceStart, vaHi: sliceStart + BigInt(u8.length), bytes: u8 };
           }
-        } catch { recordFallback('hex-engine-bridge:catch_L3009'); }
+        } catch { recordFallback('hex-engine-bridge:read_slice'); }
       }
       return null;
     };
@@ -3479,7 +3521,7 @@ function resolveObjcIvarGlobals(text, symbolFor) {
     const hex = m[1];
     if (replacements.has(hex)) continue;
     let rawSym = null;
-    try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch { recordFallback('hex-engine-bridge:catch_L3062'); }
+    try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch { recordFallback('hex-engine-bridge:address_symbol'); }
     const ivar = extractObjcIvarLabel(rawSym);
     if (ivar) replacements.set(hex, ivar);
   }
@@ -6022,7 +6064,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const hex = m[1];
       if (resolvedHexes.has(hex)) continue;
       let rawSym = null;
-      try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch { recordFallback('hex-engine-bridge:catch_L4412'); }
+      try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch { recordFallback('hex-engine-bridge:global_symbol'); }
       const norm = normalizeLibcSymbolName(rawSym);
       if (norm) resolvedHexes.set(hex, WASM_GENERAL_LIBC_SPECS[norm]);
     }
@@ -6538,7 +6580,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         const isSelfCall = baseAddr > 0n && callAddr === baseAddr && Boolean(outerName);
         let rawSym = null;
         if (!isSelfCall && typeof symbolFor === 'function') {
-          try { rawSym = symbolFor(callAddr); } catch { recordFallback('hex-engine-bridge:catch_L4928'); }
+          try { rawSym = symbolFor(callAddr); } catch { recordFallback('hex-engine-bridge:call_symbol'); }
         }
         if (!isSelfCall && !rawSym && elfInfoShared?.globalFuncSyms?.has(callAddr)) {
           rawSym = elfInfoShared.globalFuncSyms.get(callAddr);
@@ -6941,7 +6983,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const gAddr = BigInt(`0x${hex}`);
       let rawSym = null;
       if (typeof symbolFor === 'function') {
-        try { rawSym = symbolFor(gAddr); } catch { recordFallback('hex-engine-bridge:catch_L5331'); }
+        try { rawSym = symbolFor(gAddr); } catch { recordFallback('hex-engine-bridge:variable_symbol'); }
       }
       const inExecSec = isCodeSectionAddr(gAddr);
       const isElfFuncSym = Boolean(elfInfoShared && elfInfoShared.syms.has(gAddr));
@@ -7755,7 +7797,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
       try {
         const n = sanitizeSymbol(notes.nameOf(addrBig) ?? notes.nameOf(addrFallbackKey));
         if (n) funcNameOverride = n;
-      } catch { recordFallback('hex-engine-bridge:catch_L6145'); }
+      } catch { recordFallback('hex-engine-bridge:note_function_name'); }
     }
     if (notes.names instanceof Map) {
       for (const [k, v] of notes.names.entries()) {
@@ -7776,7 +7818,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
       try {
         const rt = sanitizeType(notes.typeOf(addrBig, 'ret') ?? notes.typeOf(addrFallbackKey, 'ret'));
         if (rt) retTypeOverride = rt;
-      } catch { recordFallback('hex-engine-bridge:catch_L6166'); }
+      } catch { recordFallback('hex-engine-bridge:note_return_type'); }
     }
     if (notes.types instanceof Map) {
       const addrKeys = new Set([String(addrBig), `0x${addrBig.toString(16)}`, addrBig.toString(16)]);
@@ -8254,8 +8296,10 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             const symBuf = writeUtf8ToScratch(ex, baseSym);
             if (symBuf) userCtxState.dirty = true;
             const infer = registerDecompileTarget(ex, target, symBuf, () => {
-              if (!/^(?:lgammaf_r|[jy][01]f)$/.test(baseSym)) return false;
-              verifiedImports ??= verifiedElfMathImports(fileBytes);
+              // REG-IR-LIBC-PROTOTYPES: only a matching PLT jump slot proves
+              // the import. A user or stale symbol name alone cannot do that.
+              if (!/^(?:lgammaf_r|[jy][01]f|malloc|calloc|aligned_alloc|realloc|free|strlen|puts|printf|strcmp|strncmp|memcmp|memcpy|memmove|memset|strcpy|strncpy)$/.test(baseSym)) return false;
+              verifiedImports ??= verifiedElfPltImports(fileBytes);
               return verifiedImports.get(target) === baseSym;
             });
             if (!infer) continue;
@@ -9258,13 +9302,13 @@ export function wasmRunResidentIrAndOptimize({
     recordWasmCall('ir_optimizer');
     return { stats, changedCount };
   } catch (err) {
-    return noteFallback('resident_ir', 'wasm_exception', err);
+    return noteFallback('resident_ir', 'wasm_exception', err, ex);
   } finally {
-    if (handle) {
+    if (handle && !isRetiredEngine(ex)) {
       try {
         ex.hex_ir_release(handle);
-      } catch { recordFallback('hex-engine-bridge:catch_L7442');
-        // Ignore cleanup failure
+      } catch (error) {
+        recordBridgeFailure(ex, 'resident_ir:release', error);
       }
     }
   }
@@ -9297,24 +9341,23 @@ export function wasmDecodeRiscv64Batch(bytes, basePc = 0n) {
       if (!inPtr || !outPtr) return noteFallback('riscv64_decode', 'oom');
       new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(bytes.subarray(offset, offset + chunkLen));
       const count = ex.hex_riscv64_decode_batch(inPtr, chunkLen, basePcBig + BigInt(offset), outPtr, maxInsns) >>> 0;
-      const mem = ex.memory.buffer;
+      const { dv, bytes: memBytes } = memoryViews(ex);
       let consumed = 0;
       for (let i = 0; i < count; i += 1) {
         const base = outPtr + i * SIZEOF_HEX_RISCV64_DECODED;
-        const dv = new DataView(mem, base, SIZEOF_HEX_RISCV64_DECODED);
-        const ilen = dv.getUint8(28);
+        const ilen = dv.getUint8(base + 28);
         out.push({
-          pc: dv.getBigUint64(0, true),
-          target: dv.getBigUint64(8, true),
-          imm: dv.getBigInt64(16, true),
-          raw: dv.getUint32(24, true),
+          pc: dv.getBigUint64(base, true),
+          target: dv.getBigUint64(base + 8, true),
+          imm: dv.getBigInt64(base + 16, true),
+          raw: dv.getUint32(base + 24, true),
           length: ilen,
-          kind: dv.getUint8(29),
-          rd: dv.getUint8(34),
-          rs1: dv.getUint8(35),
-          rs2: dv.getUint8(36),
-          valid: dv.getUint8(41) !== 0,
-          mn: readCString(mem, base + 42, 16),
+          kind: dv.getUint8(base + 29),
+          rd: dv.getUint8(base + 34),
+          rs1: dv.getUint8(base + 35),
+          rs2: dv.getUint8(base + 36),
+          valid: dv.getUint8(base + 41) !== 0,
+          mn: readCString(memBytes, base + 42, 16),
         });
         consumed += ilen;
       }
@@ -10180,6 +10223,46 @@ export function wasmExtractElfSymbols(
 let activeProgramScanGeneration = 0;
 let nextProgramScanGeneration = 1;
 
+// The ARM64 value-scan ABI uses a caller-owned register file (32 registers
+// and 32 spans) and 9 words/event for shapes or 4 words/access for fields.
+// Never retain a view into shared scratch storage across a yield.
+export const VALUE_SCAN_WORDS = 16384;
+export function wasmScanArm64Values(words, state = null, limit = words?.length) {
+  const domain = state ? 'value_shapes' : 'field_accesses';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  const scan = state ? ex?.hex_arm64_value_shapes : ex?.hex_arm64_field_accesses;
+  if (typeof scan !== 'function' || !isWasmBulkMemorySupported()) return noteFallback(domain, 'wasm_unavailable');
+  if (!(words instanceof Uint32Array) || words.length > VALUE_SCAN_WORDS ||
+      !Number.isSafeInteger(limit) || limit < 0 ||
+      (state !== null && (!(state instanceof Uint32Array) || state.length !== 384))) {
+    return noteFallback(domain, 'invalid_block');
+  }
+  const cap = state ? Math.min(words.length, limit) : words.length;
+  if (!cap) return new Int32Array(0);
+  const stride = state ? 9 : 4;
+  try {
+    resetEngineScratch(ex);
+    const input = allocEngineScratch(ex, words.byteLength);
+    const output = allocEngineScratch(ex, cap * stride * 4);
+    const registers = state ? allocEngineScratch(ex, state.byteLength) : 0;
+    if (!input || !output || (state && !registers)) return noteFallback(domain, 'oom');
+    new Uint32Array(ex.memory.buffer, input, words.length).set(words);
+    if (state) new Uint32Array(ex.memory.buffer, registers, state.length).set(state);
+    const n = state ? scan(input, words.length, registers, output, cap) : scan(input, words.length, output, cap);
+    if (!Number.isInteger(n) || n < 0 || n > cap) return noteFallback(domain, 'invalid_result');
+    const events = new Int32Array(ex.memory.buffer, output, n * stride).slice();
+    if (state) state.set(new Uint32Array(ex.memory.buffer, registers, state.length));
+    recordWasmCall(domain);
+    return events;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    // PR #10139: a failed value scan must still allow the Worker to retry in JS.
+    resetScratchSafe(ex, domain);
+  }
+}
+
 export function wasmCreateArm64ProgramScanSession(opts = {}) {
   if (getEngineMode(opts) === 'js') return noteFallback('program_scan', 'wasm_disabled');
   if (activeProgramScanGeneration !== 0) return noteFallback('program_scan', 'session_busy');
@@ -10197,9 +10280,13 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     return noteFallback('program_scan', 'wasm_unavailable');
   }
 
+  // Older engines ignore flag 4 and would classify SVC as OTHER.
+  if (opts.parallel && typeof ex.hex_arm64_value_shapes !== 'function') {
+    return noteFallback('program_scan', 'parallel_unavailable');
+  }
   const rangeStart = BigInt(opts.rangeStart ?? 0n);
   const totalWords = (opts.totalWords >>> 0);
-  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0);
+  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0) | (opts.parallel ? 4 : 0);
 
   try {
     const rsLo = Number(rangeStart & 0xffffffffn) >>> 0;
@@ -10224,8 +10311,12 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           }
           const st = ex.hex_arm64_program_scan_add_func_starts(ptr, cnt);
           if (st !== HEX_OK) return noteFallback('program_scan', `starts_status_${st}`);
+        } catch (err) {
+          // PR #10134 (scan setup batches): retire before finally. The
+          // outer handler must not report the same batch trap again.
+          return noteFallback('program_scan', 'wasm_exception', err, ex);
         } finally {
-          ex.hex_engine_scratch_reset();
+          if (!isRetiredEngine(ex)) ex.hex_engine_scratch_reset();
         }
       }
     }
@@ -10276,8 +10367,12 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
             }
             const st = ex.hex_arm64_program_scan_add_entry_kills(idxPtr, maskPtr, cnt);
             if (st !== HEX_OK) return noteFallback('program_scan', `entry_kills_status_${st}`);
+          } catch (err) {
+            // PR #10134 (scan setup batches): retire before finally. The
+            // outer handler must not report the same batch trap again.
+            return noteFallback('program_scan', 'wasm_exception', err, ex);
           } finally {
-            ex.hex_engine_scratch_reset();
+            if (!isRetiredEngine(ex)) ex.hex_engine_scratch_reset();
           }
         }
       }
@@ -10319,6 +10414,9 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           const total = rawCount >>> 0;
           let pos = 0;
           while (pos < total) {
+            // REG-WASM-CLEANUP: user callbacks between chunks can retire this instance.
+            if (disposed || activeProgramScanGeneration !== sessionGen)
+              throw new Error('program_scan:session_disposed');
             const n = Math.min(SUB_CHUNK_WORDS, total - pos);
             let kindsCopy;
             let callFromCopy;
@@ -10378,14 +10476,10 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
               refKindCopy = nRefs > 0 ? new Uint8Array(outBuf, refKindPtr, nRefs).slice() : null;
             } catch (err) {
               dispose();
-              noteFallback('program_scan', 'wasm_exception', err);
+              noteFallback('program_scan', 'wasm_exception', err, ex);
               throw err;
             } finally {
-              try {
-                ex.hex_engine_scratch_reset();
-              } catch { recordFallback('hex-engine-bridge:catch_L8562');
-                // ignore scratch reset failure after trap
-              }
+              resetScratchSafe(ex, 'program_scan');
             }
             onSubChunk(
               kindsCopy,
@@ -10405,7 +10499,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
       },
     };
   } catch (err) {
-    return noteFallback('program_scan', 'wasm_exception', err);
+    return noteFallback('program_scan', 'wasm_exception', err, ex);
   }
 }
 
@@ -10515,12 +10609,8 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
 
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));
   } catch (err) {
-    return noteFallback('decompile', 'wasm_exception', err);
+    return noteFallback('decompile', 'wasm_exception', err, ex);
   } finally {
-    try {
-      ex.hex_engine_scratch_reset();
-    } catch { recordFallback('hex-engine-bridge:catch_L8698');
-      // ignore scratch reset failure during cleanup
-    }
+    resetScratchSafe(ex, 'ida_ptr_array');
   }
 }

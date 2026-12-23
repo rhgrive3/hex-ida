@@ -1,7 +1,8 @@
 import { FUNCTION_TABS, primaryNavOwner, functionTabPath } from './registry.js';
-import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product-base.js';
+import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, functionActionMenuItems, makeStarButton } from './product-base.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
 import { addrHex } from '../format.js';
+import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
 
 const ja = () => (uiRoot()?.lang || globalThis.navigator?.language || 'ja').toLowerCase().startsWith('ja');
@@ -258,9 +259,25 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
   }
 
   // Same heading as the other function tabs: the function, not the tab name.
+  // REG-UI-DESIGN-EVIDENCE-HEAD: and the same actions. Without them this head
+  // had room for the tabs beside the title, so on phones the two overlapped.
+  const headActions = h('div', 'ui-screen-actions');
+  const starBtn = makeStarButton(app, address, functionTitle(actions, address));
+  const unsubBookmarks = app.bookmarks?.subscribe?.(() => starBtn._syncStar?.()) || null;
+  headActions.append(starBtn, uiButton('•••', {
+    icon:'more', iconOnly:true,
+    cls:'ui-icon-action',
+    ariaLabel:text('関数の操作', 'Function actions'),
+    onClick:(event) => {
+      const r = event.currentTarget.getBoundingClientRect();
+      const anchor = { x:r.left + r.width / 2, y:r.bottom + 4 };
+      menu(functionActionMenuItems(app, address, { assistant:window.__hexAi, anchor }), anchor.x, anchor.y);
+    },
+  }));
   const s = screen(functionTitle(actions, address), {
     id:'function',
     subtitle:addressText(address),
+    actions:headActions,
   });
   const tabbar = tabs(FUNCTION_TABS, 'evidence', (next) => router.navigate(functionTabPath(address, next), { replace: next !== 'assembly' }), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
@@ -321,19 +338,13 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
           }));
         });
 
-        const note = card(text('表示の意味', 'How to read this'), {
-          subtitle:text(
-            '各行の状態（確認済み・可能性が高い・未確認・矛盾あり）は、解析エンジンの判定をそのまま表示しています。画面側で判定を強めたり弱めたりはしません。',
-            'Statuses are projections of verdicts returned by the AnalysisQuery evidence producer; the UI does not derive certainty from proof or confidence.',
-          ),
-        });
         if (finalResult?.completeness !== 'complete' || finalResult?.page?.next != null || rows.length > MAX_RENDERED_EVIDENCE) {
           nodes.push(h('p', 'ui-partial-note', text(
-            '根拠集合は部分的です。未取得の根拠を「存在しない」とは扱いません。',
-            'The evidence set is partial; evidence outside the returned pages is not treated as absent.',
+            '一部の根拠だけを表示しています。',
+            'Only part of the evidence is shown.',
           )));
         }
-        nodes.push(note.root, stack);
+        nodes.push(stack);
       }
 
       if (pinpointSection) {
@@ -349,7 +360,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     }
   })();
 
-  return { root:s.root, dispose:() => { disposed = true; tabbar.disposeScrollStrip?.(); } };
+  return { root:s.root, dispose:() => { disposed = true; if (typeof unsubBookmarks === 'function') unsubBookmarks(); tabbar.disposeScrollStrip?.(); } };
 }
 
 export function installCanonicalProductEvidence(app, installed) {

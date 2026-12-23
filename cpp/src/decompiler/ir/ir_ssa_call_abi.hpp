@@ -111,6 +111,7 @@ struct SsaCallSite {
   // test_missing_wide_candidate_at_join (Q0 on only one predecessor).
   bool gp_return_only;
   bool has_arg_proto() const { return has_proto && !gp_return_only; }
+  bool library_proto;                  // from the library table, not a user override
   bool partial;                        // no proto, or some arg/ret value could not be bound
   hex::decomp::ir::IrCallSiteMaterialization abi;   // valid when has_proto
   uint32_t arg_count;

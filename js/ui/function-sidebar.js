@@ -1,0 +1,240 @@
+// @ts-check
+/*
+ * The function list beside the code on a wide screen.
+ *
+ * It belongs to the shell, not to a screen: its filter and scroll position
+ * stay while the reader moves from function to function. CSS decides when
+ * there is room for it (css/theme.css, a container query that also accounts
+ * for the docked assistant); this module builds and refreshes the list only
+ * while it is really displayed, so a phone pays nothing for it.
+ */
+import { h, uiButton, plainTextInput, VirtualList } from './primitives.js';
+import { rowHeightFor } from './dense-rows.js';
+
+const REFRESH_DELAY = 200;
+const PAGE = 1_000_000;
+
+/**
+ * @param {{
+ *   app: any,
+ *   text: (ja: string, en: string) => string,
+ *   query: (q: string, options: { signal: AbortSignal, limit: number, showLibraries: boolean }) => Promise<any>,
+ *   labelOf: (item: any) => string,
+ *   currentFunction: () => (bigint | null),
+ *   open: (address: bigint) => void,
+ *   isBusy: () => boolean,
+ *   mount: (root: HTMLElement) => void,
+ * }} options
+ */
+export function createFunctionSidebar({ app, text, query, labelOf, currentFunction, open, isBusy, mount }) {
+  const root = h('aside', 'ui-function-list');
+  const head = h('div', 'ui-function-list-head');
+  const search = h('input', 'ui-function-filter');
+  search.type = 'search';
+  plainTextInput(search, { enterKeyHint: 'go' });
+  const collapse = uiButton('', { cls: 'ui-icon-action ui-function-list-toggle', icon: 'explorer', iconOnly: true, onClick: () => setCollapsed(!collapsed) });
+  head.append(search, collapse);
+  const body = h('div', 'ui-function-list-body');
+  const foot = h('div', 'ui-function-list-foot');
+  root.append(head, body, foot);
+
+  let collapsed = app.prefs?.functionList === false;
+  let list = null;
+  let rows = [];
+  let showLibraries = false;
+  let displayed = false;
+  let stale = true;
+  let timer = 0;
+  let controller = null;
+  let current = null;
+  let destroyed = false;
+  let mounted = false;
+  let scrollTop = 0;
+
+  const setLabels = () => {
+    root.setAttribute('aria-label', text('関数一覧', 'Functions'));
+    search.placeholder = text('関数を絞り込む', 'Filter functions');
+    search.setAttribute('aria-label', search.placeholder);
+    const label = collapsed ? text('関数一覧を表示', 'Show functions') : text('関数一覧を隠す', 'Hide functions');
+    collapse.setAttribute('aria-label', label);
+    collapse.setAttribute('aria-expanded', String(!collapsed));
+    collapse.title = label;
+  };
+
+  const rowFor = (item) => {
+    const address = BigInt(item.addr);
+    const row = h('button', 'ui-function-list-row mono', labelOf(item));
+    row.type = 'button';
+    row.title = `${row.textContent}\n0x${address.toString(16).toUpperCase()}`;
+    row.dataset.address = address.toString();
+    if (address === current) row.setAttribute('aria-current', 'true');
+    row.addEventListener('click', () => open(address));
+    return row;
+  };
+
+  const markCurrent = ({ reveal = true } = {}) => {
+    const next = currentFunction();
+    const changed = next !== current;
+    current = next;
+    // Called for every scroll frame of the listing: do nothing for the same function.
+    if (!list || !changed) return;
+    for (const row of list.window.querySelectorAll('.ui-function-list-row')) {
+      if (current != null && row.dataset.address === current.toString()) row.setAttribute('aria-current', 'true');
+      else row.removeAttribute('aria-current');
+    }
+    if (!reveal || current == null) return;
+    const index = rows.findIndex((item) => BigInt(item.addr) === current);
+    // The row the reader just pressed is already in view: do not move the list.
+    if (index >= 0) list.scrollToIndex(index);
+  };
+
+  const showFoot = (total, hidden) => {
+    foot.replaceChildren(h('span', null, text(`${total.toLocaleString()} 件`, `${total.toLocaleString()} functions`)));
+    if (hidden > 0 || showLibraries) {
+      foot.append(uiButton(showLibraries
+        ? text('ライブラリを隠す', 'Hide libraries')
+        : text(`＋ライブラリ ${hidden.toLocaleString()}`, `+ ${hidden.toLocaleString()} in libraries`), {
+        cls: 'ui-function-list-libraries', pressed: showLibraries,
+        onClick: () => { showLibraries = !showLibraries; void refresh(); },
+      }));
+    }
+  };
+
+  async function refresh() {
+    clearTimeout(timer);
+    timer = 0;
+    if (destroyed) return;
+    if (!displayed || collapsed) { stale = true; return; }
+    stale = false;
+    controller?.abort('function-list-replaced');
+    const own = controller = new AbortController();
+    try {
+      const found = await query(search.value.trim(), { signal: own.signal, limit: PAGE, showLibraries });
+      if (own.signal.aborted || destroyed) return;
+      const previous = list?.root.scrollTop || 0;
+      const sameQuery = body.dataset.query === search.value;
+      rows = found || [];
+      body.dataset.query = search.value;
+      const rowHeight = rowHeightFor(4);
+      if (list && list.rowHeight !== rowHeight) { list.dispose(); list = null; }
+      if (!rows.length) {
+        list?.dispose();
+        list = null;
+        body.replaceChildren(h('p', 'ui-hint', isBusy() ? text('関数を探しています…', 'Finding functions…') : text('該当する関数はありません', 'No matching functions')));
+      } else {
+        if (list) list.setItems(rows);
+        else {
+          list = new VirtualList({ items: rows, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('関数一覧', 'Functions') });
+          body.replaceChildren(list.root);
+        }
+        // Names arriving in the background must not throw the reader back to the top.
+        if (sameQuery) { list.root.scrollTop = previous; list.render(); }
+        current = null;
+        markCurrent({ reveal: !sameQuery || !previous });
+      }
+      showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0));
+    } catch (error) {
+      if (own.signal.aborted || destroyed || error?.name === 'AbortError') return;
+      list?.dispose();
+      list = null;
+      body.replaceChildren(h('p', 'ui-hint', text('関数一覧を表示できません', 'Could not list functions')));
+    }
+  }
+
+  const invalidate = () => {
+    stale = true;
+    if (!displayed || collapsed || destroyed || timer) return;
+    // Discovery reports new functions many times a second; a list of a hundred
+    // thousand must not spend that time rebuilding itself. The pause follows
+    // the number of functions, not a measured time (G-CLOCK).
+    const pause = Math.max(REFRESH_DELAY, Math.ceil(Number(app.symbols?.funcs?.length || 0) / 100));
+    timer = setTimeout(() => void refresh(), pause); // clock-ok: paces redraws of the list (UI only)
+  };
+
+  function setCollapsed(next) {
+    collapsed = !!next;
+    root.classList.toggle('is-collapsed', collapsed);
+    if (app.prefs) { app.prefs.functionList = !collapsed; app.saveSettings?.(); }
+    setLabels();
+    if (!collapsed && stale) void refresh();
+  }
+
+  search.addEventListener('input', (event) => { if (!event.isComposing) invalidate(); });
+  search.addEventListener('compositionend', invalidate);
+  search.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'ArrowDown') { event.preventDefault(); list?.window.querySelector('button')?.focus(); }
+    if (event.key === 'Escape' && search.value) { event.preventDefault(); event.stopPropagation(); search.value = ''; invalidate(); }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      // Enter means the first match of what is typed now, not of the list
+      // that is still on screen from the previous letter.
+      void refresh().then(() => { if (rows.length && body.dataset.query === search.value) open(BigInt(rows[0].addr)); });
+    }
+  });
+  body.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const row = event.target.closest?.('[data-virtual-index]');
+    if (!row || !list) return;
+    event.preventDefault();
+    const index = Number(row.dataset.virtualIndex) + (event.key === 'ArrowDown' ? 1 : -1);
+    if (index < 0) { search.focus(); return; }
+    list.scrollToIndex(index, { align: 'nearest' });
+    list.window.querySelector(`[data-virtual-index="${index}"] button`)?.focus({ preventScroll: true });
+  });
+
+  root.classList.toggle('is-collapsed', collapsed);
+  setLabels();
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+    const now = root.offsetWidth > 0;
+    if (now === displayed) return;
+    displayed = now;
+    if (displayed && stale) void refresh();
+  }) : null;
+  observer?.observe(root);
+
+  return {
+    root,
+    /** Show the list on screens that show code; `visible` is about the route, CSS decides about room. */
+    setVisible(visible) {
+      // Off the code screens it leaves the page: a hidden list would still be
+      // the first list and the first field there for keyboard and scripts.
+      if (visible && !mounted) {
+        mount(root);
+        if (list) { list.root.scrollTop = scrollTop; list.render(); }
+      } else if (!visible && mounted) {
+        scrollTop = list?.root.scrollTop || 0;
+        root.remove();
+      }
+      mounted = visible;
+      if (!visible) return;
+      if (list && list.rowHeight !== rowHeightFor(4)) invalidate();
+      markCurrent();
+    },
+    markCurrent,
+    invalidate,
+    /** Another file: nothing typed or scrolled for the old one applies. */
+    reset() {
+      controller?.abort('function-list-reset');
+      list?.dispose();
+      list = null;
+      rows = [];
+      current = null;
+      search.value = '';
+      showLibraries = false;
+      delete body.dataset.query;
+      body.replaceChildren();
+      foot.replaceChildren();
+      invalidate();
+    },
+    refreshLanguage() { setLabels(); invalidate(); },
+    destroy() {
+      destroyed = true;
+      clearTimeout(timer);
+      controller?.abort('function-list-destroyed');
+      observer?.disconnect();
+      list?.dispose();
+      root.remove();
+    },
+  };
+}

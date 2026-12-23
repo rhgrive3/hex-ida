@@ -597,6 +597,18 @@ acquire, release,
   // Advanced-SIMD scalar SCVTF/UCVTF (e.g. scvtf s0, s0).  Ignore the U
   // (signed/unsigned) and precision bits while retaining the opcode family.
   function isSimdScalarIntFloatConvert(w) { return masked(w, 0xdf3ffc00) === 0x5e21d800; }
+  // REG-FP-GP (scan-parallel-equivalence): FMOV D0,X2 preserves X0,
+  // while FMOV X0,D2 overwrites it. Match writes_fp_dest_reg in ProgramScan.
+  function writesFpDestination(w, kind) {
+    if (kind === KIND.LITERAL) return ((w >>> 26) & 1) !== 0;
+    if (kind === KIND.MOVIMM) return isFpImm(w);
+    if (kind === KIND.CSEL) return isFpCondSelect(w);
+    if (kind !== KIND.FCONV) return kind === KIND.FARITH || kind === KIND.FMUL || kind === KIND.SIMD;
+    if (isFpDp1(w) || isSimdScalarIntFloatConvert(w)) return true;
+    const op = (w >>> 16) & 7;
+    if (isFpFixedConvert(w)) return op === 2 || op === 3;
+    return isFpToInt(w) && (op === 2 || op === 3 || op === 7);
+  }
   // RBIT/REV*/CLZ/CLS are integer one-source bit transforms.
   function isIntegerOneSourceBitOp(w) { return masked(w, 0x7fe00000) === 0x5ac00000; }
   function isSvc(w) { return masked(w, 0xffe0001f) === 0xd4000001; }
@@ -863,6 +875,11 @@ acquire, release,
   function initWasmBridge() {
     if (wasmBridge) return Promise.resolve(wasmBridge);
     if (wasmBridgePromise) return wasmBridgePromise;
+    if (global?.__HEX_SCAN_BRIDGE__) {
+      defaultWasmBridge = global.__HEX_SCAN_BRIDGE__;
+      wasmBridge = defaultWasmBridge;
+      return Promise.resolve(wasmBridge);
+    }
     const bridgeSpec = './core/hex-engine-bridge.js';
     const wasmSpec = './core/hex-engine-wasm.js';
     try {
@@ -1133,7 +1150,7 @@ acquire, release,
     memoryAccess, compareImmediate, isPrefetchImmediate, isPrefetchUnscaled, isPrefetchRegister, isPrefetchLiteral,
     isCallImm, isBranchImm, isCondBranch, isIndirectCall, isRet, isBr,
     isCompare, isMultiply, isDivide, isShiftOp, isFpMulDiv, isFpAddSub, isFpCondSelect, isSimd, isMoveWide,
-    isNop,
+    isNop, writesFpDestination,
     isStpToSp, isSubSp, looksLikePrologue, looksLikeEnd,
     classifyWord, decodeWord, classifyWordsBatch, decodeWordsBatch,
     setWasmBridge, initWasmBridge,

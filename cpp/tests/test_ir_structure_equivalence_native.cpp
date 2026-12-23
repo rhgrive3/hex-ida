@@ -742,9 +742,8 @@ void test_dominance_with_nonreturning_arm() {
   CHECK(idom[0] == 6u && idom[2] == 6u && idom[1] == 3u && idom[3] == 4u);
 }
 
-void test_large_independent_loops() {
-  constexpr uint32_t count = 8192u;
-  std::vector<uint8_t> storage(8u * 1024u * 1024u);
+void test_large_independent_loops(uint32_t count, size_t bytes, bool display) {
+  std::vector<uint8_t> storage(bytes);
   hex::Arena arena;
   arena.init_fixed(storage.data(), storage.size());
   CAstBuilder builder(&arena);
@@ -761,6 +760,7 @@ void test_large_independent_loops() {
   blocks.back().term_op = TERM_RET;
   StructurerOptions opts{};
   opts.max_work_steps = 0u;
+  opts.compact_display = display;
   const auto result = structure_cfg(builder, {blocks.data(), count, 0u}, opts);
   CHECK(result.ok && result.num_while == count - 1u && result.num_goto == 0u);
   CHECK(arena.used() < 6u * 1024u * 1024u);
@@ -877,7 +877,11 @@ int main() {
   test_short_circuit();
   test_short_circuit_oom();
   test_dominance_with_nonreturning_arm();
-  test_large_independent_loops();
+  test_large_independent_loops(8192u, 8u * 1024u * 1024u, false);
+  // #10131: adding a per-block reference count exhausted a 1 MiB arena
+  // even on strict output with no jumps to fold. All loops must survive.
+  for (bool display : {false, true})
+    test_large_independent_loops(2200u, 1024u * 1024u, display);
   test_grouped_cases_and_float_inversion();
   test_cfg_fragment_exit();
   test_generated_graphs();

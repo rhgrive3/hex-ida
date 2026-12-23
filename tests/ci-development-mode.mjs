@@ -38,6 +38,18 @@ for (const name of [
 ]) noPr(name);
 
 const fast = read('pr-fast-gate.yml');
+// REG-CI-TOOL-TIMEOUTS: run 51142585425 stalled after apt update.
+// Package downloads need their own transport limits. CodeQL run
+// 51131410300 finished its queries but hit 30 minutes packing the DB.
+const commands = fast.replace(/\\\n\s*/g, ' ').split('\n');
+for (const tool of ['binaryen', 'lldb-18']) {
+  const install = commands.find(line => line.includes('apt-get') && line.includes('install -y') && line.includes(tool)) ?? '';
+  for (const option of ['Acquire::Retries=3', 'Acquire::http::Timeout=30', 'Acquire::https::Timeout=30']) {
+    assert.ok(install.includes(option), tool + ' install missing ' + option);
+  }
+}
+const codeql = read('codeql-javascript.yml');
+assert.ok(Number(codeql.match(/^    timeout-minutes: (\d+)$/m)?.[1]) >= 60, 'allow time for CodeQL bundle upload');
 assert.match(fast, /^  pull_request:/m);
 assert.match(fast, /^  workflow_dispatch:\n    inputs:\n      sha:/m, 'fast gate manual dispatch must require exact SHA input');
 assert.match(fast, /ref: \$\{\{ inputs\.sha \|\| github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
