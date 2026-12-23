@@ -181,6 +181,22 @@ export async function consumeRuntimeBootstrapSession(storage, {
   });
 }
 
+export async function releaseRuntimeBootstrapSession(storage, {
+  sessionId,
+  requestId,
+  now = Date.now(),
+} = {}) {
+  if (!nonEmpty(sessionId) || !nonEmpty(requestId)) return { released: false };
+  return storage.transaction(async (tx) => {
+    const key = `session:${sessionId}`;
+    const state = await tx.get(key);
+    if (!state || Number(state.expiry) <= now || state.ready !== true) return { released: false };
+    if (!state.consumed || state.requestId !== requestId) return { released: false };
+    await tx.put(key, { ...state, consumed: false });
+    return { released: true };
+  });
+}
+
 async function prunePrefix(storage, prefix, {
   now,
   pageSize,

@@ -20,6 +20,9 @@ import { signRuntimeSession, verifyRuntimeSession } from '../js/userscript/runti
 import {
   RUNTIME_BOOTSTRAP_ADMISSION,
   beginRuntimeBootstrapIssuance,
+  consumeRuntimeBootstrapSession,
+  finishRuntimeBootstrapIssuance,
+  releaseRuntimeBootstrapSession,
 } from '../js/userscript/runtime-bootstrap-admission.js';
 import {
   acquireDistributedQuota,
@@ -478,3 +481,109 @@ test('T03-R1-1: WorkerAIProvider and streamGemini attach Authorization Bearer al
     setAuthContext(null);
   }
 });
+
+test('T03-1d: protectedRuntime releases consumed runtime session on ASSETS outage (non-ok and thrown) without allowing post-success replay', async () => {
+  const ns = await loadWorkerEntry();
+  const worker = ns.default;
+  const storage = new MemoryStorage();
+  const now = Date.now();
+  const sessionId = 'session-rollback-012345';
+  const requestId = 'request-rollback-012345';
+  const begin = await beginRuntimeBootstrapIssuance(storage, {
+    nonce: 'nonce-rollback-012345',
+    sessionId,
+    requestId,
+    bucket: 'auth:rollback-user',
+    expiry: now + 60_000,
+  }, { now, authenticated: true });
+  assert.equal(begin.ok, true);
+  // Cannot release before finish/consume
+  assert.deepEqual(
+    await releaseRuntimeBootstrapSession(storage, { sessionId, requestId, now }),
+    { released: false },
+  );
+  assert.equal((await finishRuntimeBootstrapIssuance(storage, { leaseId: begin.leaseId, sessionId, now })).ok, true);
+  // Cannot release an unconsumed session
+  assert.deepEqual(
+    await releaseRuntimeBootstrapSession(storage, { sessionId, requestId, now }),
+    { released: false },
+  );
+
+  const token = await signRuntimeSession({
+    v: 1,
+    sid: sessionId,
+    bid: BUILD_ID,
+    rid: requestId,
+    exp: Math.floor(now / 1000) + 120,
+  }, RAW_SIGNING_KEY);
+
+  let mode = 'throw';
+  let calls = 0;
+  let releaseCalls = 0;
+  const env = {
+    RUNTIME_BOOTSTRAP: {
+      idFromName: () => 'runtime-v1',
+      get: () => ({
+        async consume(input) {
+          return consumeRuntimeBootstrapSession(storage, { ...input, now: Date.now() });
+        },
+        async releaseConsume(input) {
+          releaseCalls += 1;
+          return releaseRuntimeBootstrapSession(storage, { ...input, now: Date.now() });
+        },
+      }),
+    },
+    ASSETS: {
+      async fetch() {
+        calls += 1;
+        if (mode === 'throw') throw new Error('ASSETS outage');
+        if (mode === '503') return new Response('unavailable', { status: 503 });
+        return new Response(new Uint8Array(8), { status: 200 });
+      },
+    },
+  };
+  const makeReq = () => new Request(`https://hex.test/_runtime/${BUILD_ID}`, {
+    method: 'GET',
+    headers: {
+      origin: 'https://chatgpt.com',
+      authorization: `Bearer ${token}`,
+    },
+  });
+
+  // 1. Thrown exception rolls back lease and returns 503
+  const thrownRes = await worker.fetch(makeReq(), env, {});
+  assert.equal(thrownRes.status, 503);
+  assert.equal((await thrownRes.json()).error, 'runtime-unavailable');
+  assert.equal(releaseCalls, 1);
+
+  // 2. Non-ok ASSETS response rolls back lease and returns 503
+  mode = '503';
+  const nonOkRes = await worker.fetch(makeReq(), env, {});
+  assert.equal(nonOkRes.status, 503);
+  assert.equal((await nonOkRes.json()).error, 'runtime-unavailable');
+  assert.equal(releaseCalls, 2);
+
+  // 3. Mismatched requestId cannot release a consumed session
+  assert.equal((await consumeRuntimeBootstrapSession(storage, { sessionId, requestId, now: Date.now() })).ok, true);
+  assert.deepEqual(
+    await releaseRuntimeBootstrapSession(storage, { sessionId, requestId: 'wrong-request-id', now: Date.now() }),
+    { released: false },
+  );
+  assert.deepEqual(
+    await releaseRuntimeBootstrapSession(storage, { sessionId, requestId, now: Date.now() }),
+    { released: true },
+  );
+
+  // 4. Retry succeeds once ASSETS recovers
+  mode = 'ok';
+  const okRes = await worker.fetch(makeReq(), env, {});
+  assert.equal(okRes.status, 200);
+  assert.equal(calls, 3);
+  assert.equal(releaseCalls, 2);
+
+  // 5. Post-success replay is still rejected with 403
+  const replayRes = await worker.fetch(makeReq(), env, {});
+  assert.equal(replayRes.status, 403);
+  assert.equal((await replayRes.json()).error, 'replayed-session');
+});
+

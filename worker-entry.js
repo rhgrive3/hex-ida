@@ -19,6 +19,7 @@ import {
   consumeRuntimeBootstrapSession,
   finishRuntimeBootstrapIssuance,
   pruneRuntimeBootstrapState,
+  releaseRuntimeBootstrapSession,
 } from './js/userscript/runtime-bootstrap-admission.js';
 
 const AI_CAPABILITY_SIGNING_KEY = runtimeAICapabilitySigningKey();
@@ -74,6 +75,9 @@ export class RuntimeBootstrap extends DurableObject {
   }
   async consume(input) {
     return consumeRuntimeBootstrapSession(this.ctx.storage, { ...input, now: Date.now() });
+  }
+  async releaseConsume(input) {
+    return releaseRuntimeBootstrapSession(this.ctx.storage, { ...input, now: Date.now() });
   }
   async prune(options = {}) {
     return pruneRuntimeBootstrapState(this.ctx.storage, {
@@ -514,13 +518,27 @@ async function protectedRuntime(request, env, url) {
   const token = raw.startsWith('Bearer ') ? raw.slice(7) : '';
   const payload = await verifyRuntimeSession(token, decodeBase64URL(RUNTIME_BUILD.signingKey));
   if (!payload || payload.bid !== buildId) return json({ error: 'invalid-or-expired-session' }, 403, origin);
-  const consumed = await runtimeState(env).consume({ sessionId: payload.sid, requestId: payload.rid });
+  const state = runtimeState(env);
+  const consumed = await state.consume({ sessionId: payload.sid, requestId: payload.rid });
   if (!consumed.ok) {
     return json({ error: consumed.reason }, 403, origin);
   }
-  const response = await asset(env, url, RUNTIME_BUILD.manifest.assetPath);
+  const releaseConsumed = async () => {
+    if (typeof state.releaseConsume !== 'function') return;
+    try {
+      await state.releaseConsume({ sessionId: payload.sid, requestId: payload.rid });
+    } catch { /* best effort */ }
+  };
+  let response;
+  try {
+    response = await asset(env, url, RUNTIME_BUILD.manifest.assetPath);
+  } catch {
+    await releaseConsumed();
+    return json({ error: 'runtime-unavailable' }, 503, origin);
+  }
   if (!response.ok) {
     try { await response.body?.cancel?.(); } catch { /* best effort */ }
+    await releaseConsumed();
     return json({ error: 'runtime-unavailable' }, 503, origin);
   }
   const headers = new Headers(securityHeaders()); headers.set('content-type', 'application/octet-stream'); headers.set('content-length', String(RUNTIME_BUILD.manifest.byteLength)); headers.set('cache-control', 'private, max-age=120'); headers.set('x-hex-runtime-build', buildId);

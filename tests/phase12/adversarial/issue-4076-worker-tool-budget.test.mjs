@@ -9,7 +9,7 @@ function safeCaps(env) {
 function turnRequest(tools = []) {
   return new Request('https://example.test/api/ai/turn', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.10' },
     body: JSON.stringify({
       mode: 'chat', style: 'analyst', scope: 'auto',
       context: { request: { goal: 'inspect this binary' } }, messages: [], tools,
