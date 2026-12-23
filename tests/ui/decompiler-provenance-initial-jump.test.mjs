@@ -213,6 +213,43 @@ test('sourceLineFor nearest fallback picks closest address past INITIAL_SYNC_LIN
   }
 });
 
+test('REG-SOURCE-LINE-OPERANDS: a declaration with a value is a line of its instructions', async () => {
+  const at = (kind, text, ...addresses) => ({ kind, indent: 1, text, source: { addresses } });
+  const lines = [
+    { kind: 'sig', indent: 0, text: 'int apply_damage(int *a1, int a2)', source: { addresses: [0x490n] } },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    at('decl', 'unsigned int v1;', 0x4c4n),
+    at('decl', 'int v2 = a1[8] - a2 * a1[9];', 0x4a8n, 0x4a0n, 0x49cn, 0x4a4n),
+    at('stmt', 'a1[8] = v2;', 0x4acn),
+    at('ctrl', 'if ( v2 > 0 )', 0x4b4n, 0x4b0n),
+    at('stmt', '    v1 = v2;', 0x4b8n),
+    at('stmt', 'return v1;', 0x4dcn),
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  for (const [address, expected, shown] of [
+    [0x49cn, /int v2 =/, 0x49cn], [0x4a8n, /int v2 =/, 0x4a8n], [0x4acn, /a1\[8\] = v2/, 0x4acn],
+    [0x4b0n, /if \( v2/, 0x4b0n], [0x4c4n, /v1 = v2/, 0x4b8n], [0x4e0n, /return v1/, 0x4dcn],
+  ]) {
+    const dom = installMockDom();
+    const controller = new AbortController();
+    try {
+      const view = createDecompilerProvenanceView({ snapshotId: 'snap-ops', value: { lines } },
+        { signal: controller.signal, initialAddr: address, isCurrent: () => true, idaStyle: false });
+      const docRoot = new dom.El('div');
+      docRoot._isDocRoot = true;
+      docRoot.replaceChildren(view.root);
+      await new Promise((r) => setTimeout(r, 30));
+      const selected = view.code.querySelectorAll('.selected');
+      assert.equal(selected.length, 1, address.toString(16));
+      assert.match(selected[0].textContent, expected, address.toString(16));
+      assert.equal(view.selectedAddress(), shown, address.toString(16));
+    } finally {
+      controller.abort();
+      dom.restore();
+    }
+  }
+});
+
 import { postprocessWasmGeneralC } from '../../js/core/hex-engine-bridge.js';
 
 test('postprocessWasmGeneralC preserves negative exactAdded when header shrinks so body linemap does not shift down', () => {

@@ -1139,6 +1139,11 @@ bool call_stage_layout_polish(StyleCtx& ctx, const StyleRec& sig_rec, const Styl
         const StyleRec& ls = full[static_cast<uint32_t>(o.lits_src_idx)];
         nr.lit_start = ls.lit_start;
         nr.lit_count = ls.lit_count;
+        // REG-LINE-MAP-OPERANDS: `int v2; ... v2 = a1[8] - a2 * a1[9];` became
+        // one line that kept the source of the empty declaration. The addresses
+        // of the assignment are the ones that computed the value.
+        // Regression: tests/phase8/provenance/folded-declaration-source.test.mjs.
+        nr.src_idx = ls.src_idx;
       }
       if ((o.flags & HEX_LAYOUT_OUT_BLANK) != 0u) {
         nr.set_blank(true);

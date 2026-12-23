@@ -1240,6 +1240,15 @@ function collectCppSources(dir, out = []) {
   return out;
 }
 
+// REG-RUNNER-REJECT-EPIPE: main d1edefd1 failed with `accepted a malformed code
+// map: field 3 = "junk"`. The runner rejects a bad --code-map before it reads
+// stdin, so the write of the input can end in EPIPE. The exit code and the empty
+// output still have to prove the rejection. Regression:
+// tests/validation/wo1-q-corpus-and-measure.test.mjs.
+export function nativeRunnerRejected({ error, status, stdout }) {
+  return (!error || error.code === 'EPIPE') && status === 2 && String(stdout ?? '').trim() === '';
+}
+
 // Exercise the actual newly linked executable, not the injected fake runner.
 // Historical external worktrees are measured with their original protocol.
 function verifyNativeRunnerProtocol(nativeBin) {
@@ -1269,7 +1278,7 @@ function verifyNativeRunnerProtocol(nativeBin) {
   ];
   for (const [args, input] of invalid) {
     const result = run(args, input);
-    if (result.error || result.status !== 2 || result.stdout.trim() !== '') {
+    if (!nativeRunnerRejected(result)) {
       throw Error('Native runner accepted malformed protocol input: ' + JSON.stringify({args, input}));
     }
   }
@@ -1287,7 +1296,7 @@ function verifyNativeRunnerProtocol(nativeBin) {
     const fields = ['8', '5000', image, '0', '8'];
     for (const [k, bad] of [[0, 'junk'], [1, '50zz'], [3, 'junk'], [3, ''], [4, '8x'], [4, '99999999999999999999999']]) {
       const result = withMap([fields.with(k, bad)], row(8, 'd65f03c0'));
-      if (result.error || result.status !== 2 || result.stdout.trim() !== '') {
+      if (!nativeRunnerRejected(result)) {
         throw Error(`Native runner accepted a malformed code map: field ${k} = ${JSON.stringify(bad)}`);
       }
     }
