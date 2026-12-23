@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseLocalTypesHeader } from '../js/analysis/types/core/c11-header-parser.js';
+import { parseLocalTypesHeader, compileParsedHeaderToIr } from '../js/analysis/types/core/c11-header-parser.js';
 
 function parse(src, opts = {}) {
   return parseLocalTypesHeader(src, opts);
@@ -228,9 +228,11 @@ test('Finding 1: _Alignof computes ABI alignment for struct, union, and typedefs
   );
 });
 
-test('Finding 2 & 3: _Generic unwraps _Atomic(...) before qualifiers and preserves pointee const', () => {
+test('Finding 2 & 3: _Generic preserves qualifiers and _Atomic on association types while stripping top-level on controlling expr', () => {
   const res = parse(`
-    _Static_assert(_Generic(0, _Atomic(int): 1, default: 2) == 1, "atomic int matches int");
+    _Static_assert(_Generic(0, _Atomic(int): 1, default: 2) == 2, "atomic int assoc does not match int");
+    _Static_assert(_Generic(0, const int: 1, int: 2) == 2, "const int assoc does not match int");
+    _Static_assert(_Generic((_Atomic(int) *)0, int *: 1, default: 2) == 2, "atomic int* does not match int*");
     _Static_assert(_Generic((const int *)0, int *: 1, const int *: 2, default: 3) == 2, "const int* matches const int*");
     _Static_assert(_Generic((const int *)0, int *: 1, default: 3) == 3, "const int* does not match int*");
   `);
@@ -303,3 +305,156 @@ test('_Generic multi-level pointer qualifier normalization per star level', () =
   `);
   assert.equal(ok.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(ok.diagnostics)}`);
 });
+
+test('HeyDeer #1: _Alignof(enum E) uses explicit underlying type alignment instead of default 4', () => {
+  const res = parse(`
+    enum Small : unsigned char { S_A = 0 };
+    enum Big : unsigned long long { B_A = 0 };
+    enum AlignVals {
+      AV_SMALL = _Alignof(enum Small),
+      AV_BIG = _Alignof(enum Big),
+    };
+    _Static_assert(_Alignof(enum Small) == 1, "enum Small align is 1");
+    _Static_assert(_Alignof(enum Big) == 8, "enum Big align is 8");
+    struct Wrap {
+      char buf[_Alignof(enum Small)];
+    };
+  `, { target: 'x86_64-linux-gnu' });
+  assert.equal(res.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+  const av = new Map(res.enums.get('AlignVals').items.map((m) => [m.name, m.value]));
+  assert.equal(av.get('AV_SMALL'), 1);
+  assert.equal(av.get('AV_BIG'), 8);
+  assert.equal(res.structs.get('Wrap').size, 1);
+});
+
+test('HeyDeer #2: conditional #if typedef ambiguity is not collapsed to last-wins in _Alignof', () => {
+  const res = parse(`
+    #if feature(1)
+    typedef char CondT;
+    #else
+    typedef double CondT;
+    #endif
+    struct S {
+      char data[_Alignof(CondT)];
+    };
+  `);
+  assert.ok(
+    res.diagnostics.some((d) => /Conflicting conditional typedef for CondT/i.test(d.message)),
+    `expected conditional typedef conflict diagnostic, got: ${JSON.stringify(res.diagnostics)}`,
+  );
+  const s = res.structs.get('S');
+  assert.ok(s, 'struct S should exist');
+  assert.notEqual(s.size, 8, 'must not collapse _Alignof(CondT) to last-branch double (8)');
+});
+
+test('HeyDeer #4: _Generic resolves multi-level typedefs and matches pointer spacing canonically', () => {
+  const res = parse(`
+    typedef int IntA;
+    typedef IntA IntB;
+    typedef int **IntPP;
+    struct Foo { int x; };
+    typedef struct Foo *FooPtr;
+    enum MultiTd {
+      M_BASE = _Generic((IntB)0, int: 1, default: 2),
+      M_PP = _Generic((IntPP)0, int **: 3, default: 4),
+      M_STR = _Generic((FooPtr)0, struct Foo *: 5, default: 6),
+    };
+    _Static_assert(_Generic((IntB)0, int: 1, default: 2) == 1, "multi-level typedef matches int");
+    _Static_assert(_Generic((IntPP)0, int **: 3, default: 4) == 3, "typedef int** matches int**");
+    _Static_assert(_Generic((FooPtr)0, struct Foo *: 5, default: 6) == 5, "typedef struct Foo* matches struct Foo*");
+  `);
+  assert.equal(res.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+  const map = new Map(res.enums.get('MultiTd').items.map((m) => [m.name, m.value]));
+  assert.equal(map.get('M_BASE'), 1);
+  assert.equal(map.get('M_PP'), 3);
+  assert.equal(map.get('M_STR'), 5);
+});
+
+test('HeyDeer #5: _Generic does not misclassify parenthesized expr or comparison after cast as cast type', () => {
+  const res = parse(`
+    _Static_assert(_Generic((1) + 2, int: 3, default: 4) == 3, "(1)+2 is int");
+    _Static_assert(_Generic((double)1 > 0, int: 3, default: 4) == 3, "(double)1 > 0 is int");
+    _Static_assert(_Generic((double)1, double: 5, default: 6) == 5, "pure cast (double)1 is double");
+  `);
+  assert.equal(res.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+});
+
+test('HeyDeer #6: _Generic types integer literals by radix, suffix, value, and ABI', () => {
+  const lp64 = parse(`
+    _Static_assert(_Generic(0xffffffff, int: 1, unsigned int: 2, default: 9) == 2, "0xffffffff is unsigned int");
+    _Static_assert(_Generic(2147483648, int: 1, long: 2, long long: 3, default: 9) == 2, "2147483648 is long on LP64");
+    _Static_assert(_Generic(1uLL, long long: 1, unsigned long long: 2, default: 9) == 2, "1uLL is unsigned long long");
+  `, { target: 'x86_64-linux-gnu' });
+  assert.equal(lp64.diagnostics.length, 0, `unexpected lp64 diagnostics: ${JSON.stringify(lp64.diagnostics)}`);
+
+  const llp64 = parse(`
+    _Static_assert(_Generic(2147483648, int: 1, long: 2, long long: 3, default: 9) == 3, "2147483648 is long long on LLP64");
+  `, { target: 'x86_64-pc-windows-msvc' });
+  assert.equal(llp64.diagnostics.length, 0, `unexpected llp64 diagnostics: ${JSON.stringify(llp64.diagnostics)}`);
+});
+
+test('HeyDeer #7: sizeof and _Alignof result type follows ABI size_t', () => {
+  const ilp32 = parse(`
+    typedef unsigned int size_t;
+    _Static_assert(_Generic(_Alignof(int), size_t: 1, default: 2) == 1, "32-bit _Alignof is size_t (unsigned int)");
+    _Static_assert(_Generic(sizeof(int), unsigned int: 1, unsigned long: 2, default: 3) == 1, "32-bit sizeof is unsigned int");
+  `, { target: 'i686-linux-gnu' });
+  assert.equal(ilp32.diagnostics.length, 0, `unexpected ilp32 diagnostics: ${JSON.stringify(ilp32.diagnostics)}`);
+
+  const llp64 = parse(`
+    _Static_assert(_Generic(sizeof(int), unsigned long long: 1, unsigned long: 2, default: 3) == 1, "LLP64 sizeof is unsigned long long");
+  `, { target: 'x86_64-pc-windows-msvc' });
+  assert.equal(llp64.diagnostics.length, 0, `unexpected llp64 diagnostics: ${JSON.stringify(llp64.diagnostics)}`);
+});
+
+test('HeyDeer #8: _Complex function signatures are not emitted as bogus real F64 IR signatures', () => {
+  const parsed = parse(`
+    double _Complex cpx_fn(double _Complex z);
+    double real_fn(double x);
+  `, { target: 'x86_64-linux-gnu' });
+  const ir = compileParsedHeaderToIr(parsed);
+  const fnNames = ir.functions.map((f) => f.name);
+  assert.ok(!fnNames.includes('cpx_fn'), `cpx_fn must not be emitted as real F64 signature, got: ${fnNames}`);
+  assert.ok(fnNames.includes('real_fn'), `real_fn should still be emitted, got: ${fnNames}`);
+});
+
+test('HeyDeer #9: long double _Complex typedef bit-width matches target ABI', () => {
+  const arm64 = parse(`typedef long double _Complex Z;`, { target: 'arm64-apple-darwin' });
+  const arm64Ir = compileParsedHeaderToIr(arm64);
+  const arm64Z = arm64Ir.types.find((t) => t.name === 'Z');
+  assert.ok(arm64Z, 'typedef Z should exist in Apple ARM64 IR');
+  assert.equal(arm64Z.bits, 128, 'Apple ARM64 long double _Complex should be 128 bits (16 bytes)');
+
+  const x86 = parse(`typedef long double _Complex Z;`, { target: 'i686-linux-gnu' });
+  const x86Ir = compileParsedHeaderToIr(x86);
+  const x86Z = x86Ir.types.find((t) => t.name === 'Z');
+  assert.ok(x86Z, 'typedef Z should exist in i686 IR');
+  assert.equal(x86Z.bits, 192, 'i686 Linux long double _Complex should be 192 bits (24 bytes)');
+
+  const x64 = parse(`typedef long double _Complex Z;`, { target: 'x86_64-linux-gnu' });
+  const x64Ir = compileParsedHeaderToIr(x64);
+  const x64Z = x64Ir.types.find((t) => t.name === 'Z');
+  assert.ok(x64Z, 'typedef Z should exist in x86_64 IR');
+  assert.equal(x64Z.bits, 256, 'x86_64 Linux long double _Complex should be 256 bits (32 bytes)');
+});
+
+test('HeyDeer #10: _Static_assert evaluates sizeof and diagnoses unevaluable assertions', () => {
+  const ok = parse(`
+    _Static_assert(sizeof(int) == 4, "int is 4 bytes");
+    _Static_assert(sizeof(char[8]) == 8, "char[8] is 8 bytes");
+  `, { target: 'x86_64-linux-gnu' });
+  assert.equal(ok.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(ok.diagnostics)}`);
+
+  const bad = parse(`_Static_assert(sizeof(int) == 99, "wrong ABI");`);
+  assert.ok(
+    bad.diagnostics.some((d) => /static assertion failed: wrong ABI/.test(d.message)),
+    `expected failing sizeof static assertion diagnostic, got: ${JSON.stringify(bad.diagnostics)}`,
+  );
+
+  const uneval = parse(`_Static_assert(UNKNOWN_SYM == 1, "cannot eval");`);
+  assert.ok(
+    uneval.diagnostics.some((d) => /static assertion could not be evaluated: cannot eval/.test(d.message)),
+    `expected unevaluable static assertion diagnostic, got: ${JSON.stringify(uneval.diagnostics)}`,
+  );
+});
+

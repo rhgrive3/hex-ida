@@ -1864,9 +1864,9 @@ test('5.1 guessFunctions bit-exactness: __addressBitmap.forEach parity, cached v
     delete globalThis.__testSlice;
   `);
 
-  const uncached = await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: null, epoch: 1 });
-  const cached1 = await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: 101, epoch: 1 });
-  const cached2 = await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: 102, epoch: 1 });
+  const uncached = await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: null, epoch: 1 });
+  const cached1 = await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: 101, epoch: 1 });
+  const cached2 = await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: 102, epoch: 1 });
 
   assert.deepEqual(cached1.starts, uncached.starts, 'cached guessFunctions starts must be bit-exact with uncached');
   assert.deepEqual(cached2.starts, uncached.starts, 'second cached guessFunctions call must remain bit-exact');
@@ -1885,9 +1885,245 @@ test('5.1 guessFunctions bit-exactness: __addressBitmap.forEach parity, cached v
     cancelledRequests.add('1:103');
     delete globalThis.__testSlice;
   `);
-  await worker.sandbox.guessFunctions({ regionId: 'r_text', limit: 1000, requestId: 103, epoch: 1 });
+  await worker.call('guessFunctions', { regionId: 'r_text', limit: 1000, requestId: 103, epoch: 1 });
   const metaCache = worker.evalInContext('__metaReadCacheByReq');
   assert.equal(metaCache.has('1:103'), false, 'cancelled guessFunctions must clean up its request cache entry');
   assert.equal(freshSlice.__validCache?.dataPointers, undefined, 'cancelled guessFunctions must not cache partial dataPointers');
   assert.equal(freshSlice.__validCache?.unwind, undefined, 'cancelled guessFunctions must not cache partial unwind');
+});
+
+test('REG-SCAN-BATCH: parallel ARM64 scans use real WASM and match the JS chunk contract', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const current = typeof getHexEngineExports()?.hex_arm64_value_shapes === 'function';
+  const enabled = bridge.getEngineMode() !== 'js';
+  const count = enabled && current ? () => bridge.getWasmCallCount('program_scan')
+    : () => bridge.getFallbackCount(enabled ? 'program_scan:parallel_unavailable' : 'program_scan:wasm_disabled');
+  const { file, region, explicit4Chunks:chunks, cstringRegion } = buildComprehensiveArm64Fixture();
+  const { HexScanCore:core } = createVmScanWorker();
+  const first = await Promise.all(chunks.map(c => core.scanStage1Chunk({ ...c, words:undefined, file, region })));
+  const incoming = routeCrossChunkForwardTargets(chunks, first);
+  const before = count();
+  const decoded = bridge.getWasmCallCount('arm64_decode');
+  for (const c of chunks) {
+    const i = c.chunkIndex;
+    assert.deepEqual(await core.scanStage1Chunk({ ...c, words:undefined, file, region, bridge }), first[i]);
+    const opts = { ...c, words:undefined, file, region, incomingForwardTargets:incoming[i],
+      loopKillAddrs:first[i].loopKillAddrs, loopKillMasks:first[i].loopKillMasks,
+      stringRanges:[{ start:cstringRegion.vmAddr, end:cstringRegion.vmAddr + cstringRegion.size }] };
+    for (const limits of [{}, { callLimit:0, refLimit:1, globalKindCap:4501 }, { chunkBudgetBytes:16 }]) {
+      const baseline = await core.scanProgramChunk({ ...opts, ...limits });
+      const result = await core.scanProgramChunk({ ...opts, ...limits, bridge });
+      assert.deepEqual(result, baseline);
+    }
+  }
+  assert.ok(count() >= before + chunks.length);
+  assert.equal(bridge.getWasmCallCount('arm64_decode') - decoded, enabled ? chunks.length : 0);
+});
+
+test('REG-SCAN-BATCH: shape state across batches, REV, field pairs, caps and atomics', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const current = typeof getHexEngineExports()?.hex_arm64_value_shapes === 'function';
+  const enabled = bridge.getEngineMode() !== 'js';
+  const count = domain => enabled && current ? bridge.getWasmCallCount(domain)
+    : bridge.getFallbackCount(domain + (enabled ? ':wasm_unavailable' : ':wasm_disabled'));
+  const words = Array(16383).fill(NOP);
+  // First load crosses the batch boundary. REV must not propagate scaling.
+  words.push(0xb9400e68, 0x11000508, 0xb9000e68, RET,
+    0xb9400e68, 0x5ac00919, 0x11030339, 0x5ac00b28, 0xb9000e68,
+    LDADD_X1_X0_X2, CAS_X0_X1_X2, 0xa9400440, 0xf8408440, 0xf81f8040);
+  const file = makeFileFromBytes('test', wordsToBytes(words));
+  const region = { id:1, vmAddr:0x100000000n, fileOffset:0n, size:BigInt(file.size), section:'__text' };
+  const opts = { file, region, chunkStart:0, chunkEnd:file.size };
+  const { HexScanCore:core } = createVmScanWorker();
+  const before = count('value_shapes');
+  const expected = await core.scanValueShapesChunk(opts);
+  assert.equal(expected.count, 3);
+  for (const shapeLimit of [0, 1, 2, 3, 10]) {
+    assert.deepEqual(await core.scanValueShapesChunk({ ...opts, shapeLimit, bridge }),
+      await core.scanValueShapesChunk({ ...opts, shapeLimit }));
+  }
+  assert.ok(count('value_shapes') > before);
+  let attempts = 0;
+  const broken = { VALUE_SCAN_WORDS:16384, wasmScanArm64Values() {
+    return ++attempts === 1 ? new Int32Array(9) : null;
+  } };
+  assert.deepEqual(await core.scanValueShapesChunk({ ...opts, bridge:broken }), expected);
+  assert.equal(attempts, 2);
+  const worker = createClassicLegacyWorker();
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  const call = limit => worker.call('fieldAccess', { regionId:region.id, limit,
+    offsets:[0, 8, 12, -8, 1024].map(offset => ({ offset, size:0 })) });
+  worker.sandbox.Words.setWasmBridge({});
+  const all = await call(50), limited = await call(1);
+  assert.ok(all.groups['0'].some(a => a.atomic && a.rmw));
+  assert.ok(all.groups['8'].length && all.groups['-8'].length);
+  assert.equal(limited.capped, true);
+  worker.sandbox.Words.setWasmBridge(bridge);
+  const initial = count('field_accesses');
+  assert.deepEqual(await call(50), all);
+  assert.deepEqual(await call(1), limited);
+  assert.ok(count('field_accesses') > initial);
+});
+
+test('REG-SCAN-BATCH: release failed or cancelled sessions and discard partial results', async () => {
+  const { HexScanCore:core } = createVmScanWorker();
+  const { file, region, explicit4Chunks:[chunk] } = buildComprehensiveArm64Fixture();
+  const opts = { ...chunk, words:undefined, file, region };
+  let disposed = 0, retries = 0;
+  const bridge = {
+    wasmCreateArm64ProgramScanSession:() => ({
+      scanChunk(words, n, emit) {
+        emit(new Uint8Array(n), [region.vmAddr], [0n], 1, [], [], [], 0);
+        throw new Error('simulated scan failure');
+      },
+      dispose() { disposed++; },
+    }),
+    recordFallback() { retries++; },
+  };
+  assert.deepEqual(await core.scanProgramChunk({ ...opts, bridge }), await core.scanProgramChunk(opts));
+  assert.equal(retries, 1);
+  assert.equal((await core.scanProgramChunk({ ...opts, bridge, isCancelled:() => true })).cancelled, true);
+  assert.equal(disposed, 2);
+  await assert.rejects(core.scanProgramChunk({ ...opts, bridge, incomingForwardTargets:[{}] }),
+    /address-provenance-boundary-address-invalid/);
+  assert.equal(disposed, 2, 'invalid boundary must not enter the native scanner');
+});
+
+test('REG-PRFM-PRFOP: prefetch emits an address reference without writing the matching GP register', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x1000n, a = 0x5000n, b = 0x9000n;
+  const prfm = 0xf9800020; // PRFM PLDL1KEEP, [x1] encodes prfop=0, not x0.
+  const words = [encAdrp(0, base, a), encAdrp(1, base + 4n, b), prfm, encLdrUoff64(2, 0, 8),
+    encBcond(base + 16n, base + 8n), RET];
+  const file = makeFileFromBytes('prfm.bin', wordsToBytes(words));
+  const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+  const opts = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base] };
+  function check(result, label) {
+    assert.deepEqual(Array.from(result.refTo), [b, a + 8n], label);
+    assert.deepEqual(Array.from(result.refFrom), [base + 8n, base + 12n], label);
+    assert.deepEqual(Array.from(result.refKind), [0, 1], label);
+  }
+  for (const engine of [undefined, bridge]) {
+    const ctx = { ...opts, bridge:engine };
+    check(await core.scanProgramChunk(ctx), engine ? 'bridge' : 'JS fallback');
+    const pass = await core.scanStage1Chunk(ctx);
+    assert.ok(Array.from(pass.loopKillMasks).every(mask => !(mask & 1)), 'PRFM does not kill x0 at loop entry');
+    assert.ok(Array.from(pass.loopKillMasks).some(mask => mask & 4), 'a real LDR still kills x2');
+  }
+  for (const standalone of [true, false]) {
+    const worker = createClassicLegacyWorker({ standalone });
+    await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
+    check(await worker.call('scanProgram', { regionId:region.id }), standalone ? 'legacy' : 'classic');
+    const hits = await worker.call('xrefs', { regionId:region.id, target:a + 8n, epoch:1 });
+    assert.deepEqual(Array.from(hits.results, hit => hit.addr), [base + 12n], standalone ? 'legacy' : 'classic');
+  }
+});
+
+test('REG-SHAPE-STORE: PRFM and SIMD stores cannot write back an incremented GPR', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x4000n;
+  const words = [
+    encLdrUoff64(0, 1, 0), encAddImm64(0, 0, 1),
+    0xf9800020, // prfm pldl1keep, [x1]
+    0xf8800020, // prfum pldl1keep, [x1]
+    0xfd000020, // str d0, [x1]
+    0xf9000020, // str x0, [x1]
+    RET,
+  ];
+  const file = makeFileFromBytes('writes.bin', wordsToBytes(words));
+  const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+  const check = result => {
+    assert.equal(result.count, 1);
+    assert.deepEqual(Array.from(result.addr), [base + 20n]);
+    assert.deepEqual(Array.from(result.flags), [2]);
+  };
+  for (const engine of [undefined, bridge]) {
+    check(await core.scanValueShapesChunk({ file, region, chunkStart:0, chunkEnd:file.size, bridge:engine }));
+  }
+  const worker = createClassicLegacyWorker();
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  check(await worker.call('valueShapes', { regionId:region.id }));
+});
+
+test('REG-FP-GP: only a GPR destination kills a tracked GPR with the same register number', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x3000n, target = 0x8008n;
+  for (const [label, word, keepsBase] of [
+    ['fmov d0, #1.0', 0x1e6e1000, true], ['scvtf d0, x2', 0x9e620040, true],
+    ['fmov d0, x2', 0x9e670040, true], ['ldr d0, literal', 0x5c000080, true],
+    ['fcvtzs x0, d2', 0x9e780040, false], ['fmov x0, d2', 0x9e660040, false],
+    ['ldr x0, literal', 0x58000080, false],
+  ]) {
+    const words = [encAdrp(0, base, target), word, encLdrUoff64(1, 0, 8),
+      encBcond(base + 12n, base + 4n), RET];
+    const file = makeFileFromBytes('registers.bin', wordsToBytes(words));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    const opts = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base] };
+    const check = result => assert.equal(Array.from(result.refTo).includes(target), keepsBase, label);
+    for (const engine of [undefined, bridge]) {
+      const ctx = { ...opts, bridge:engine };
+      check(await core.scanProgramChunk(ctx));
+      const pass = await core.scanStage1Chunk(ctx);
+      assert.equal(Array.from(pass.loopKillMasks).some(mask => mask & 1), !keepsBase, label);
+      assert.ok(Array.from(pass.loopKillMasks).some(mask => mask & 2), label);
+    }
+    for (const standalone of [true, false]) {
+      const worker = createClassicLegacyWorker({ standalone });
+      await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
+      check(await worker.call('scanProgram', { regionId:region.id }));
+      const hits = await worker.call('xrefs', { regionId:region.id, target });
+      assert.deepEqual(Array.from(hits.results, hit => hit.addr), keepsBase ? [base + 8n] : [], label);
+    }
+  }
+});
+
+test('REG-SHAPE-LR: BL and BLR clobber x30 but preserve x19 across a call', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x4000n;
+  for (const call of [0x94000001, 0xd63f0100]) {
+    const file = makeFileFromBytes('call.bin', wordsToBytes([
+      encLdrUoff32(30, 20, 4), encAddImm32(30, 30, 1),
+      encLdrUoff32(19, 20, 8), encAddImm32(19, 19, 1), call,
+      encStrUoff32(30, 20, 4), encStrUoff32(19, 20, 8), RET,
+    ]));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    const check = result => assert.deepEqual(Array.from(result.addr), [base + 24n]);
+    for (const engine of [undefined, bridge]) {
+      check(await core.scanValueShapesChunk({ file, region, chunkStart:0, chunkEnd:file.size, bridge:engine }));
+    }
+    const worker = createClassicLegacyWorker();
+    await setupWorkerWithRegions(worker, { file, regions:[region] });
+    check(await worker.call('valueShapes', { regionId:region.id }));
+  }
+});
+
+test('REG-FIELD-CAP: field descriptor writes stay within the supplied event capacity', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  // Source PRs can still be running the previously published engine.
+  if (!ex?.hex_arm64_field_accesses) return;
+  ex.hex_engine_scratch_reset();
+  try {
+    const input = ex.hex_engine_scratch_alloc(8);
+    const output = ex.hex_engine_scratch_alloc(32);
+    assert.ok(input && output);
+    new Uint32Array(ex.memory.buffer, input, 2).fill(encLdrUoff32(1, 2, 4));
+    const words = new Uint32Array(ex.memory.buffer, output, 8);
+    words.fill(0xfeedface);
+    // Omitted i32 argument in an older JS bridge becomes zero in WASM.
+    assert.equal(ex.hex_arm64_field_accesses(input, 2, output), -1);
+    assert.equal(ex.hex_arm64_field_accesses(input, 2, output, 3), -1);
+    assert.ok(words.every(x => x === 0xfeedface));
+    assert.equal(ex.hex_arm64_field_accesses(input, 2, output, 1), 1);
+    assert.deepEqual(Array.from(words.subarray(0, 3)), [0, 4, 4]);
+    assert.ok(words.subarray(4).every(x => x === 0xfeedface));
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
 });

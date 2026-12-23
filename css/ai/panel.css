@@ -166,7 +166,7 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
   min-height: 30px;
   padding: 4px 10px;
   border: 1px solid var(--ui-border);
-  border-radius: 999px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-surface);
   color: var(--ui-text);
   font-size: var(--ui-font-sm);

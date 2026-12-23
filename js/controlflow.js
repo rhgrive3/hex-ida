@@ -7,6 +7,11 @@ import { recordFallback, recordWasmCall } from './core/wasm-telemetry.js';
 
 import * as hexEngineModule from './core/hex-engine-wasm.js';
 
+// REG-CFG-STATUS-NOT-TRAP: `cfg:wasm_error` also reports a returned status or a
+// full arena. Those leave the instance healthy, but the reason text alone reads
+// as a trap and used to drop the engine. Test: tests/wasm-trap-recovery.test.mjs.
+const CFG_STATUS_ERROR = Object.freeze({ isWasmTrap: false });
+
 function resolveEngineMode(options = null) {
   const raw = (options && typeof options === 'object' && options._engine != null ? options._engine : null)
     ?? (typeof globalThis === 'object' && globalThis !== null
@@ -432,7 +437,7 @@ function tryAnalyzeGraphWasm(succ, predecessors, edgeCount, canonicalEntry, term
     const dstPtr = edgeCount > 0 ? ex.cfg_alloc(edgeCount * 4) : 0;
     const termPtr = hasTerminating ? ex.cfg_alloc(n) : 0;
     if (!offPtr || (edgeCount > 0 && !dstPtr) || (hasTerminating && !termPtr)) {
-      recordFallback('cfg:wasm_error');
+      recordFallback('cfg:wasm_error', CFG_STATUS_ERROR);
       return null;
     }
 
@@ -458,7 +463,7 @@ function tryAnalyzeGraphWasm(succ, predecessors, edgeCount, canonicalEntry, term
 
     const cfgRc = ex.cfg_analyze(n, offPtr, dstPtr, canonicalEntry, termPtr);
     if (cfgRc !== 0) {
-      recordFallback('cfg:wasm_error');
+      recordFallback('cfg:wasm_error', CFG_STATUS_ERROR);
       return null;
     }
 
@@ -555,7 +560,7 @@ function tryAnalyzeGraphWasm(succ, predecessors, edgeCount, canonicalEntry, term
     const lDstPtr = edgeCount > 0 ? ex.hex_loop_alloc(edgeCount * 4) : 0;
     const lTermPtr = hasTerminating ? ex.hex_loop_alloc(n) : 0;
     if (!lOffPtr || (edgeCount > 0 && !lDstPtr) || (hasTerminating && !lTermPtr)) {
-      recordFallback('cfg:wasm_error');
+      recordFallback('cfg:wasm_error', CFG_STATUS_ERROR);
       return null;
     }
 
@@ -589,7 +594,7 @@ function tryAnalyzeGraphWasm(succ, predecessors, edgeCount, canonicalEntry, term
       limits.maxLoopWalkSteps,
     );
     if (loopRc !== 0) {
-      recordFallback('cfg:wasm_error');
+      recordFallback('cfg:wasm_error', CFG_STATUS_ERROR);
       return null;
     }
 
@@ -687,8 +692,8 @@ function tryAnalyzeGraphWasm(succ, predecessors, edgeCount, canonicalEntry, term
       immediatePostDominators,
       nonTerminatingReachable,
     };
-  } catch {
-    recordFallback('cfg:wasm_error');
+  } catch (err) {
+    recordFallback('cfg:wasm_error', err);
     return null;
   }
 }

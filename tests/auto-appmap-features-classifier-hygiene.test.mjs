@@ -416,3 +416,39 @@ test('classifier.js: rankApplicationFunctions fingerprints once per function and
     assert.ok(!g.key.includes('Infinity'), `cluster key must not contain Infinity: ${g.key}`);
   }
 });
+
+test('REG-RECOGNITION-SPARSE: sparse fingerprints share immutable empty evidence only', () => {
+  const empty = fingerprintFunction({ address:1n, strings:[], constants:[], objc:{} });
+  const next = fingerprintFunction({ address:2n });
+  assert.equal(empty.hash, null);
+  for (const key of ['basicBlockHashes', 'constants', 'strings', 'imports', 'calls', 'fieldAccessShape', 'runtimeMetadata']) {
+    assert.equal(empty[key], next[key], key);
+    assert.equal(Object.isFrozen(empty[key]), true);
+    assert.throws(() => empty[key].push('incorrect'), TypeError);
+  }
+  // Mutable outputs must never share with another function or the caller.
+  empty.semantic.writes.push('sample');
+  empty.objc.selectors.push('sample:');
+  assert.deepEqual(next.semantic.writes, []);
+  assert.deepEqual(next.objc.selectors, []);
+  const strings = ['beta', 'alpha', 'alpha', null, ''];
+  const populated = fingerprintFunction({ address:3n, strings, calls:['run'], constants:[4n, 4, 0] });
+  assert.deepEqual(populated.strings, ['alpha', 'beta']);
+  assert.deepEqual(populated.calls, ['run']);
+  assert.deepEqual(populated.constants, ['0', '4']);
+  assert.deepEqual(strings, ['beta', 'alpha', 'alpha', null, '']);
+  assert.ok(populated.hash);
+});
+
+test('REG-RECOGNITION-SPARSE: preserve stored fingerprints and prefer current semantic evidence', () => {
+  const stored = fingerprintFunction({ address:1n, semantic:{ returnOrigin:0 } });
+  assert.ok(stored.semanticHash, 'a zero return origin is evidence');
+  for (const key of ['semanticHash', 'irHash']) {
+    const record = { address:1n, [key]:stored.semanticHash };
+    assert.equal(fingerprintFunction(record).semanticHash, stored.semanticHash);
+    assert.equal(fingerprintFunction(record, { includeSemantic:false }).semanticHash, null);
+    const fresh = fingerprintFunction({ ...record, semantic:{ writes:['field'] } });
+    assert.notEqual(fresh.semanticHash, stored.semanticHash);
+    assert.equal(fresh.semanticHash, fingerprintFunction({ address:1n, semantic:{ writes:['field'] } }).semanticHash);
+  }
+});

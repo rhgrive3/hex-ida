@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -115,6 +116,23 @@ function makeFullPassingMetrics(overrides = {}) {
 }
 
 /* ── 1. ida-differential.py ──────────────────────────────────────────────── */
+
+test('REG-IDA-GNU11: both differential drivers use the product dialect and reject incompatible declarations', () => {
+  const result = spawnSync('python3', ['-I', '-B', '-c', `
+import runpy, tempfile
+from pathlib import Path
+compile_c = runpy.run_path(${JSON.stringify(IDA_DIFF_PY)})['compile_c']
+with tempfile.TemporaryDirectory() as d:
+    for tag in ('ida', 'hex'):
+        code = '#if __STDC_VERSION__ != 201112L || defined(__STRICT_ANSI__)\\n#error expected GNU11\\n#endif\\nint main(void){return 0;}'
+        _, status, err = compile_c(code, Path(d), tag)
+        assert status == 'ok', err
+        bad = '#include <stdlib.h>\\nextern unsigned long malloc();\\nint main(void){return 0;}'
+        _, status, err = compile_c(bad, Path(d), tag)
+        assert status == 'compile_error', (status, err)
+`], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
 
 test('ida-differential.py penalizes missing_in_hex in denominator and fails --gate', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-diff-missing-'));
@@ -368,6 +386,7 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
   try {
     const corpusPath = path.join(tmp, 'corpus.json');
     fs.writeFileSync(corpusPath, JSON.stringify({ suite: 'test-suite', tasks: [{ id: 'task0' }] }), 'utf8');
+    const corpusSha256 = createHash('sha256').update(fs.readFileSync(corpusPath)).digest('hex');
     const outDir = path.join(tmp, 'out');
     const casesDir = path.join(outDir, 'cases');
     fs.mkdirSync(casesDir, { recursive: true });
@@ -378,7 +397,7 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
       JSON.stringify({
         id: 'task0-O2',
         opt: 'O2',
-        provenance: { git: { sha: '0'.repeat(40), headSha: '0'.repeat(40), dirty: false, dirtyEntries: [] } },
+        provenance: { git: { sha: '0'.repeat(40), headSha: '0'.repeat(40), dirty: false, dirtyEntries: [] }, corpusSha256 },
         original: 'PASS',
         engine: 'wasm',
         raw: 'PASS',
@@ -401,7 +420,7 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
       JSON.stringify({
         id: 'task0-O2',
         opt: 'O2',
-        provenance: { git: currentGit },
+        provenance: { git: currentGit, corpusSha256 },
         original: 'PASS',
         engine: 'wasm',
         raw: 'PASS',
@@ -418,6 +437,17 @@ test('run-exebench --merge validates receipt id, opt, and provenance.git SHA con
     const summary = JSON.parse(fs.readFileSync(path.join(outDir, 'summary.json'), 'utf8'));
     assert.equal(summary.cleanWasmPass, 1);
     assert.equal(summary.provenance.git.headSha, currentGit.headSha);
+    assert.equal(summary.provenance.corpusSha256, corpusSha256);
+
+    // Same task IDs and revision, different corpus bytes: the old receipt is stale.
+    fs.appendFileSync(corpusPath, '\n');
+    const changed = spawnSync(
+      process.execPath,
+      [RUN_EXEBENCH_MJS, '--out', outDir, '--corpus', corpusPath, '--opt', 'O2', '--merge'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(changed.status, 0);
+    assert.match(changed.stderr, /corpusSha256 mismatch/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

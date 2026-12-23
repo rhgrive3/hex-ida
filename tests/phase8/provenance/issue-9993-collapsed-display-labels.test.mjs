@@ -6,6 +6,8 @@ import test from 'node:test';
 const url = new URL('../../../js/decompiler/clean-view-wasm-bridge.js?labels-only', import.meta.url);
 const hooks = registerHooks({resolve(spec, ctx, next) {
   if(ctx.parentURL !== url.href) return next(spec,ctx);
+  // #9993: run the production cleanup against the fixture's scratch buffer.
+  if (spec === '../core/wasm-scratch.js') return next(spec, ctx);
   const stub = {
     '../core/hex-engine-bridge.js':'export const getEngineMode=()=>"wasm", recordWasmCall=()=>{}, recordFallback=()=>{};',
     '../core/hex-engine-wasm.js':'export const getHexEngineExports=o=>o.fixture, isWasmBulkMemorySupported=()=>true;',
@@ -44,6 +46,7 @@ function show(lines, replies, enabled=true) {
   const flags=api.HEX_CV_FLAG_USES_LINE_OBJECTS | (enabled ? api.HEX_CV_FLAG_COLLAPSE_DUP_ASM : 0);
   const result = api.runCleanViewWasm(lines,flags,null,{fixture});
   assert.ok(result);
+  assert.equal(offset, 8, 'clean-view releases its scratch allocations');
   assert.deepEqual(lines,preserved);
   assert.equal(result.lines.length, replies.length);
   return result.lines;

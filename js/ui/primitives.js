@@ -2,6 +2,7 @@
 
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
+import { icon as lineIcon } from './icons.js';
 
 /**
  * Identifier / address / search fields: iOS must not capitalize the first
@@ -271,10 +272,17 @@ export function focusRouteHostSoon(routeHost) {
 
 /**
  * @param {string} label
- * @param {{ cls?: string, ariaLabel?: string, pressed?: boolean|null, onClick?: (event: any) => void }} [options]
+ * @param {{ cls?: string, ariaLabel?: string, pressed?: boolean|null, onClick?: (event: any) => void, icon?: string|null, iconOnly?: boolean }} [options]
+ * `icon` names a shared line icon. With `iconOnly` the label is the text
+ * fallback for hosts that cannot draw SVG, so pass `ariaLabel` as well.
  */
-export function uiButton(label, { cls = '', ariaLabel, pressed, onClick } = {}) {
-  const node = h('button', cls, label);
+export function uiButton(label, { cls = '', ariaLabel, pressed, onClick, icon = null, iconOnly = false } = {}) {
+  const glyph = icon ? lineIcon(icon, { size: 20 }) : null;
+  const node = h('button', cls, glyph ? null : label);
+  if (glyph) {
+    node.append(glyph);
+    if (!iconOnly && label != null) node.append(h('span', null, label));
+  }
   node.type = 'button';
   if (ariaLabel) node.setAttribute('aria-label', ariaLabel);
   if (pressed != null) node.setAttribute('aria-pressed', String(!!pressed));
@@ -339,8 +347,14 @@ export function card(title, { subtitle, className = '' } = {}) {
   return { root, body };
 }
 
-export function emptyState(title, text, action) {
+export function emptyState(title, text, action, { icon = null } = {}) {
   const root = h('div', 'ui-state ui-empty-state');
+  const glyph = icon ? lineIcon(icon, { size: 28 }) : null;
+  if (glyph) {
+    const mark = h('span', 'ui-state-icon');
+    mark.append(glyph);
+    root.append(mark);
+  }
   root.append(h('strong', 'ui-state-title', title));
   appendStateText(root, text);
   if (action) root.append(action);
@@ -353,8 +367,17 @@ export function loadingState(text = isJa() ? '読み込み中…' : 'Loading…'
   root.setAttribute('aria-live', 'polite');
   const spinner = h('span', 'ui-spinner');
   spinner.setAttribute('aria-hidden', 'true');
-  root.append(spinner, h('span', null, text));
+  root.append(spinner, h('span', 'ui-loading-label', text));
   return root;
+}
+
+/**
+ * The text of a loadingState(), for progress updates. REG-UI-LOADING-LABEL: the
+ * string search looked for a `.ui-state-text` that loadingState() never had, so
+ * its progress never showed. Test: tests/ui/explicit-dom-anchors.test.mjs.
+ */
+export function loadingLabel(root) {
+  return root?.querySelector?.('.ui-loading-label') || null;
 }
 
 export function errorState(title, text, action) {
@@ -385,6 +408,11 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
   const root = h('div', 'ui-tabs');
   root.setAttribute('role', 'tablist');
   if (label) root.setAttribute('aria-label', label);
+  // REG-UI-TABS-REPLACEMENT-KEY: names this tab bar, so focus finds its rebuilt
+  // copy even when the new screen has another tab bar before it.
+  // Test: tests/ui/explicit-dom-anchors.test.mjs.
+  const key = String(panelId || label || '');
+  root.dataset.tabsKey = key;
   root.setAttribute('aria-orientation', orientation === 'vertical' ? 'vertical' : 'horizontal');
   const buttons = [];
   const activate = (index, { focus = true } = {}) => {
@@ -392,15 +420,15 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
     const item = items[index];
     if (!button || !item || button.disabled) return;
     const focusHost = root.closest?.('main, [role="dialog"]') || root.parentElement;
-    const groupIndex = focusHost ? [...focusHost.querySelectorAll('[role="tablist"]')].indexOf(root) : -1;
     if (typeof onChange === 'function') onChange(item.id);
     if (focus) {
       if (root.isConnected !== false) button.focus({ preventScroll: true });
-      else if (focusHost?.isConnected && groupIndex >= 0) {
+      else if (focusHost?.isConnected) {
         // Product navigation replaces the tab bar synchronously. Move focus
         // to its replacement after the route host's own focus callback.
         requestAnimationFrame(() => {
-          const replacement = focusHost.querySelectorAll('[role="tablist"]')[groupIndex];
+          const replacement = [...focusHost.querySelectorAll('[role="tablist"]')]
+            .find((node) => node.dataset.tabsKey === key);
           replacement?.querySelector('[aria-selected="true"]')?.focus({ preventScroll:true });
         });
       }
@@ -508,7 +536,7 @@ export function sectionTitle(title, detail) {
   return wrap;
 }
 
-export function listRow({ title, subtitle, meta, badge, action, onClick, mono = false }) {
+export function listRow({ title, subtitle, meta, badge, action, onClick, mono = false, icon = null }) {
   const interactive = typeof onClick === 'function';
   const useButton = interactive && !action;
   const tag = useButton ? 'button' : 'div';
@@ -531,6 +559,8 @@ export function listRow({ title, subtitle, meta, badge, action, onClick, mono = 
   const main = h('span', 'ui-list-row-main');
   main.append(h('strong', 'ui-list-row-title', title));
   if (subtitle) main.append(h('span', 'ui-list-row-subtitle', subtitle));
+  const glyph = icon ? lineIcon(icon, { size: 20, cls: 'ui-list-row-icon' }) : null;
+  if (glyph) row.append(glyph);
   row.append(main);
   const tail = h('span', 'ui-list-row-tail');
   if (badge) tail.append(badge);
@@ -572,9 +602,13 @@ function cappedMetrics(length, rowHeight, height, spacerHeight = MAX_SPACER_HEIG
 }
 
 export class VirtualList {
-  constructor({ items = [], rowHeight = 60, overscan = 6, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
+  /** @param {{ items?: any, rowHeight?: number, overscan?: number, dense?: boolean, renderRow?: (item: any, index: number) => any, ariaLabel?: string }} [options] */
+  constructor({ items = [], rowHeight = 60, overscan = 6, dense = false, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
     this.items = items;
-    this.rowHeight = Number.isFinite(Number(rowHeight)) ? Math.max(44, Number(rowHeight)) : 44;
+    // `dense` is for lists that only a mouse reaches (see dense-rows.js);
+    // every other row stays a full touch target.
+    const minimum = dense ? 20 : 44;
+    this.rowHeight = Number.isFinite(Number(rowHeight)) ? Math.max(minimum, Number(rowHeight)) : minimum;
     const rawOverscan = Number(overscan);
     this.overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.min(100, Math.floor(rawOverscan))) : 6;
     this.renderRow = renderRow;
@@ -727,6 +761,32 @@ export class VirtualList {
         this.root.focus({ preventScroll: true });
       }
     }
+  }
+
+  /** Bring a row into view; 'auto' leaves the list alone when the row is already visible. */
+  scrollToIndex(index, { align = 'auto' } = {}) {
+    const length = sourceLength(this.items);
+    if (!Number.isInteger(index) || index < 0 || index >= length) return;
+    const height = this.root.clientHeight || this._renderedHeight || 480;
+    const total = length * this.rowHeight;
+    let top;
+    let scrollTop = Number(this.root.scrollTop) || 0;
+    if (Number.isFinite(total) && total <= MAX_SPACER_HEIGHT) {
+      const rowTop = index * this.rowHeight;
+      const above = rowTop < scrollTop;
+      const below = rowTop + this.rowHeight > scrollTop + height;
+      if (!above && !below) return;
+      top = align === 'nearest' ? (above ? rowTop : rowTop + this.rowHeight - height) : rowTop - (height - this.rowHeight) / 2;
+    } else {
+      const { maxScroll, maxVirtualRow } = cappedMetrics(length, this.rowHeight, height);
+      const first = maxScroll > 0 ? (scrollTop / maxScroll) * maxVirtualRow : 0;
+      const visible = height / this.rowHeight;
+      if (index >= first && index + 1 <= first + visible) return;
+      const wanted = align === 'nearest' ? (index < first ? index : index + 1 - visible) : index - (visible - 1) / 2;
+      top = maxVirtualRow > 0 ? (Math.max(0, Math.min(maxVirtualRow, wanted)) / maxVirtualRow) * maxScroll : 0;
+    }
+    this.root.scrollTop = Math.max(0, top);
+    this.render();
   }
 
   getState() { return { scrollTop: this.root.scrollTop, activeIndex: this.root.dataset.activeVirtualIndex || null }; }

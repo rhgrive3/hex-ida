@@ -812,3 +812,43 @@ test('REG-IDA-REGISTER-ADDRESS: retain the pointer conversion in a saved integer
   const scalar = input.replace('void *a1', 'int64 a1');
   assert.match(assertTextParity('integer register', scalar).wasmOut.code, /v1 = a1;/);
 });
+
+test('REG-IDA-BODY-INDENT: two-space declarations and nested calls keep their depth in WASM', () => {
+  for (const indent of ['  ', '    ', '\t']) {
+    const src = [
+      'uint64 count(uint64 a1) {',
+      indent + 'uint64 x8 = 0;',
+      indent + 'x8 = a1;',
+      indent + 'if (a1) {',
+      indent.repeat(2) + 'log(x8);',
+      indent + '}',
+      indent + 'return x8;',
+      '}',
+    ].join('\n');
+    for (const check of [assertTextParity, assertReexecParity]) {
+      const { wasmOut, calls } = check(JSON.stringify(indent), src);
+      assert.ok(calls.ida_style_full >= 1);
+      assert.match(wasmOut.code, /^        log\(\w+\);$/m);
+      assert.match(wasmOut.code, /^    return \w+;$/m);
+    }
+  }
+});
+
+test('Phase 15: folding a local preserves return metadata and both source rows', () => {
+  const lines = ['uint64 f(uint64 a1)', '{', 'uint64 x8 = 0;', 'x8 = a1 + 1;', 'return x8;', '}']
+    .map((text, i) => ({
+      text, kind: ['sig', 'stmt', 'decl', 'stmt', 'return', 'stmt'][i],
+      indent: i >= 2 && i <= 4 ? 1 : 0,
+      row: i + 1, addr: 0x1000n + BigInt(i * 4), note: 'note' + i, _origIdx: i,
+    }));
+  const expected = {
+    ...lines[4], text: 'return a1 + 1;',
+    source: { addresses: [0x1010n, 0x100cn], rows: [5, 4] },
+  };
+  for (const _engine of ['js', 'wasm']) {
+    resetAllTelemetry();
+    const out = idaStyleLines(lines, { _engine });
+    assert.deepStrictEqual(out.lines.find((l) => l.kind === 'return'), expected);
+    assert.equal(getWasmCallCount('ida_style_full') > 0, _engine === 'wasm');
+  }
+});

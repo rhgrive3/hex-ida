@@ -5,7 +5,13 @@ const FNV_OFFSET_LOW = 0x84222325;
 const FNV_OFFSET_HIGH = 0xcbf29ce4;
 const SHARED_TEXT_ENCODER = new TextEncoder();
 const SORTED_FROZEN_ARRAYS = new WeakSet();
+// REG-RECOGNITION-SPARSE (auto-appmap-features-classifier-hygiene.test.mjs).
+// An unnamed function often has seven empty evidence lists. Only the arrays
+// frozen here may be shared: callers can still edit semantic and ObjC lists.
+const EMPTY_SORTED = Object.freeze([]);
+SORTED_FROZEN_ARRAYS.add(EMPTY_SORTED);
 function freezeSorted(arr) {
+  if (arr.length === 0) return EMPTY_SORTED;
   Object.freeze(arr);
   SORTED_FROZEN_ARRAYS.add(arr);
   return arr;
@@ -84,10 +90,22 @@ function canonicalFingerprintAddress(value) {
   throw new TypeError('function-fingerprint-address-invalid');
 }
 function uniq(values) {
-  return [...new Set((values || []).filter((v) => v != null && String(v).length).map((v) => String(v)))].sort();
+  if (!values || (Array.isArray(values) && values.length === 0)) return [];
+  return [...new Set(values.filter((v) => v != null && String(v).length).map((v) => String(v)))].sort();
 }
 function numericUniq(values) {
-  return [...new Set((values || []).filter((v) => v != null).map((v) => typeof v === 'bigint' ? v.toString() : String(v)))].sort();
+  if (!values || (Array.isArray(values) && values.length === 0)) return [];
+  return [...new Set(values.filter((v) => v != null).map((v) => typeof v === 'bigint' ? v.toString() : String(v)))].sort();
+}
+// Inspect the local records directly, without building an array of all
+// fields for every sparse fingerprint. Numeric zero remains evidence.
+function hasEvidence(record) {
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    const v = record[key];
+    if (Array.isArray(v) ? v.length : v != null) return true;
+  }
+  return false;
 }
 function nonEmptyHash(value) {
   if (value == null) return null;
@@ -323,10 +341,12 @@ function canonicalOperand(op, mnemonic, index, options) {
 }
 
 function normalizeInstructionList(instructions = [], options = {}) {
+  if (Array.isArray(instructions) && instructions.length === 0) return [];
   const shared = { ...options, registerMap:new Map(), registerCounters:new Map() };
   return instructions.map((x) => normalizeInstruction(x, shared)).filter(Boolean);
 }
 function normalizeInstructionBag(instructions = [], options = {}) {
+  if (Array.isArray(instructions) && instructions.length === 0) return [];
   return instructions.map((x) => normalizeInstruction(x, { ...options, registerMap:new Map(), registerCounters:new Map() })).filter(Boolean);
 }
 
@@ -516,18 +536,17 @@ export function fingerprintFunction(fn = {}, options = {}) {
   const normalizedOperandsHash = structuredOperandsValid && operands.length ? nonEmptyHash(operands) : (structuredOperandsValid ? (fn.normalizedOperandsHash || null) : null);
   const normalizedOperandBagHash = structuredOperandsValid && bagOperands.length ? nonEmptyHash([...bagOperands].sort()) : (structuredOperandsValid ? (fn.normalizedOperandBagHash || null) : null);
   const cfgHash = (cfg.blocks || cfg.edges || cfg.exits || cfg.loops || cfg.calls) ? nonEmptyHash({ cfg, blocks }) : (fn.cfgHash || null);
-  const semanticHash = options.includeSemantic === false ? null : (Object.values(semantic).some((v) => Array.isArray(v) ? v.length : v != null) ? nonEmptyHash(semantic) : (fn.semanticHash || fn.irHash || null));
+  const semanticHash = options.includeSemantic === false ? null : (hasEvidence(semantic) ? nonEmptyHash(semantic) : (fn.semanticHash || fn.irHash || null));
   const components = {
     normalizedBytesHash, instructionSequenceHash, instructionBagHash, normalizedOperandsHash, normalizedOperandBagHash, cfgHash, semanticHash,
     strings: strings.length ? nonEmptyHash(strings) : null,
     imports: imports.length ? nonEmptyHash(imports) : null,
     calls: calls.length ? nonEmptyHash(calls) : null,
     constants: constants.length ? nonEmptyHash(constants) : null,
-    objc: Object.values(objc).some((v) => Array.isArray(v) ? v.length : v != null) ? nonEmptyHash(objc) : null,
-    swift: Object.values(swift).some((v) => Array.isArray(v) ? v.length : v != null) ? nonEmptyHash(swift) : null,
+    objc: hasEvidence(objc) ? nonEmptyHash(objc) : null,
+    swift: hasEvidence(swift) ? nonEmptyHash(swift) : null,
   };
-  const strong = Object.values(components).filter(Boolean);
-  const hash = strong.length ? nonEmptyHash({ architecture, size, components }) : null;
+  const hash = Object.values(components).some(Boolean) ? nonEmptyHash({ architecture, size, components }) : null;
   const preservedReloc = !bytes?.length && fn?.relocationNormalization && typeof fn.relocationNormalization === 'object'
     ? fn.relocationNormalization
     : null;
