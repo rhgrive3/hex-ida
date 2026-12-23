@@ -76,8 +76,7 @@ function makeQuotaExceededError(err, reason) {
     { cause: err },
   );
   quotaErr.name = 'QuotaExceededError';
-  quotaErr.code = 'HEXDB_QUOTA_EXCEEDED';
-  return quotaErr;
+  return Object.assign(quotaErr, { code: 'HEXDB_QUOTA_EXCEEDED' });
 }
 
 function computeSerializedShardBytes(shardMap) {
