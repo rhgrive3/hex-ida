@@ -1967,6 +1967,7 @@ export function showOverview(app) {
       const cxxRevision = cxxFields?.revision || 0;
       const sliceInfo = app.currentSlice?.()?.info || null;
       const wasmInputs = await buildWasmAnalysisInputs(app, {
+        autoWasm: true,
         region,
         program,
         symbols: app.symbols,
