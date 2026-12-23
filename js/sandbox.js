@@ -96,8 +96,9 @@ const WORKER_PRELUDE = String.raw`
   const nativeStringToUpperCase = Function.prototype.call.bind(String.prototype.toUpperCase);
   const nativeStringPadStart = Function.prototype.call.bind(String.prototype.padStart);
   const NativeBlob = typeof Blob === 'function' ? Blob : null;
-  const nativeCreateObjectURL = typeof URL === 'function' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL.bind(URL) : null;
-  const nativeRevokeObjectURL = typeof URL === 'function' && typeof URL.revokeObjectURL === 'function' ? URL.revokeObjectURL.bind(URL) : null;
+  const nativeURL = typeof URL !== 'undefined' ? URL : null;
+  const nativeCreateObjectURL = nativeURL && typeof nativeURL.createObjectURL === 'function' ? nativeURL.createObjectURL.bind(nativeURL) : null;
+  const nativeRevokeObjectURL = nativeURL && typeof nativeURL.revokeObjectURL === 'function' ? nativeURL.revokeObjectURL.bind(nativeURL) : null;
   const nativeObjectCreate = Object.create.bind(Object);
   const nativeObjectFreeze = Object.freeze.bind(Object);
   const nativeObjectDefineProperty = Object.defineProperty.bind(Object);
@@ -420,6 +421,9 @@ const WORKER_PRELUDE = String.raw`
     const declaration = '"use strict";\nglobalThis.' + key + ' = '
       + (asyncFactory ? 'async ' : '') + 'function(' + params + ') { "use strict";\n'
       + NativeString(source) + '\n};\n//# sourceURL=' + sourceURL + '\n';
+    if (!NativeBlob || !nativeCreateObjectURL || !nativeRevokeObjectURL) {
+      throw new NativeError('sandbox Blob URL APIが利用できません。');
+    }
     const blob = new NativeBlob([declaration], { type: 'text/javascript' });
     const url = nativeCreateObjectURL(blob);
     try {
