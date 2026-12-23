@@ -445,9 +445,10 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       try {
         const buf = await readMeta(exceptRegion.fileOffset, Number(exceptRegion.size));
         for (const a of MachO.parseLsdaLandingPads(buf, exceptRegion.vmAddr, unwindLsdaEntries, {
+          records:native && ((...args)=>discoveryRecords(native,...args)),
           pointerSize: slice.info?.is64 === false ? 4 : 8, textBase: imageBase,
         })) if (a >= lo && a < hi) exceptionLandingPads.add(a);
-      } catch { /* malformed LSDA is not evidence */ }
+      } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; /* malformed LSDA is not evidence */ }
     }
 
     // `.eh_frame` FDEs carry both an exact function start and its extent.
@@ -459,11 +460,12 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       try {
         const buf = await readMeta(ehFrameRegion.fileOffset, Number(ehFrameRegion.size));
         ehFrameRanges = MachO.parseEhFrameRanges(buf, ehFrameRegion.vmAddr, {
+          records:native && ((...args)=>discoveryRecords(native,...args)),
           pointerSize: slice.info?.is64 === false ? 4 : 8, textBase: imageBase,
           execRanges: __executableCodeRanges(slice), align: __execInstructionAlign(slice),
         }).filter((x) => x.end > lo && x.start < hi);
         for (const x of ehFrameRanges) if (x.start >= lo && x.start < hi) unwind.add(x.start);
-      } catch { ehFrameRanges = []; /* malformed DWARF is not evidence */ }
+      } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; ehFrameRanges = []; /* malformed DWARF is not evidence */ }
     }
 
     // S_MOD_INIT_FUNC_OFFSETS stores 32-bit offsets from the image base to
@@ -486,6 +488,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       try {
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const starts = MachO.parseObjcMethodStarts(buf, r.vmAddr, {
+          records:native && ((...args)=>discoveryRecords(native,...args)),
           regions: slice.regions || [], imageBase, architecture: slice.info?.architecture || 'arm64',
           shouldCancel: () => cancelled(requestId, epoch),
         });
@@ -493,7 +496,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
           if (a >= lo && a < hi) { structured.add(a); exactMetadata.add(a); }
         }
         if (starts.truncated) { metadataIncomplete = true; metadataTruncationReason ||= 'objc-method-starts-' + (starts.truncationReason || 'truncated'); }
-      } catch { /* malformed Objective-C metadata is not evidence */ }
+      } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; /* malformed Objective-C metadata is not evidence */ }
     }
 
     // Apple runtimes frequently store code references as signed 32-bit

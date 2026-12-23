@@ -67,5 +67,26 @@ int main() {
   data[0]=8;data[1]=1;data[2]=1;
   assert(hex_discovery_records(data,48,3,0,0,0,0)==1);
   assert(data[4]==1 && data[10]==0x8000000c && data[11]==1);
+  // REG-DISCOVERY-EH: malformed ranges, overlong signed fields, short
+  // record pages, and output exhaustion cannot escape a borrowed arena.
+  std::memset(data,0,sizeof(data));
+  data[0]=20; data[8]=0xe0010010; data[11]=4;
+  assert(hex_discovery_records(data,56,9,0x1000,0,0x1000,0x2000)<0);
+  assert(hex_discovery_records(data,64,9,0x1000,0,0x1000,0x2000)==1);
+  assert(data[3]==48 && data[4]==13 && data[14]==0x1010);
+  data[0]=40;data[2]=8;data[8]=0;data[9]=0x2009;
+  std::memset(bytes+40,0x80,32);
+  assert(hex_discovery_records(data,88,6,0,0,0,0)==0);
+  uint32_t seed=123;
+  for (uint32_t i=0;i<5000;++i) {
+    const uint32_t n=i%160;
+    for (uint32_t j=0;j<48;++j) data[8+j]=(seed=1664525u*seed+1013904223u);
+    for (uint32_t op=4;op<=10;++op) {
+      data[0]=n;data[1]=op==4 ? n/2:op==8 ? i%16:n;data[2]=(i&1)?4:8;
+      const uint32_t size=32+n+i%88;
+      const auto count=hex_discovery_records(data,size,op,0x1000,0,n,op==8 ? n:0);
+      assert(count<0 || uint32_t(count)*8+32+n<=size);
+    }
+  }
   std::puts("WASM batch boundaries passed");
 }

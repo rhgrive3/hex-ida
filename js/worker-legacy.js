@@ -1453,6 +1453,21 @@ const SWIFT_REFLECTION_WORK_MAX = 200_000;
  * span cannot multiply total byte/entry work proportionally to their count. */
 const LEGACY_METADATA_WORK_MAX = 2_000_000;
 
+function* swiftDescriptors(records,vm,native) {
+  if (native) {
+    for (let p=0;p<records.length;p+=262144) {
+      const block=records.subarray(p,p+262144);
+      yield* discoveryRecords(native,block,10,0,0,vm+BigInt(p)).values;
+    }
+    return;
+  }
+  const rv=new DataView(records.buffer,records.byteOffset,records.byteLength);
+  for (let p=0;p+4<=records.length;p+=4) {
+    const rel=rv.getInt32(p,true);
+    if (rel) yield vm+BigInt(p)+BigInt(rel);
+  }
+}
+
 async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = currentEpoch, native = null) {
   const out = new Set();
   if (!slice) return out;
@@ -1470,43 +1485,47 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
     if (sec.size > 16n * 1024n * 1024n) continue;
     let records;
     try { records = await readMetadataRange(sec.fileOffset, Number(sec.size), requestId, epoch); } catch { continue; }
-    const rv = new DataView(records.buffer, records.byteOffset, records.byteLength);
-    for (let p = 0; p + 4 <= records.byteLength; p += 4) {
-      const rel = rv.getInt32(p, true);
-      if (!rel) continue;
-      const field = sec.vmAddr + BigInt(p);
-      const desc = field + BigInt(rel);
+    for (const desc of swiftDescriptors(records,sec.vmAddr,native)) {
       let targets = descriptorTargets.get(desc);
       if (targets === undefined) {
         if (++work > SWIFT_REFLECTION_WORK_MAX) { markTruncated('work-limit'); return finish(); }
         targets = [];
         const head = await readMappedVM(slice, desc, 20);
         if (head) {
-          const hv = new DataView(head.buffer, head.byteOffset, head.byteLength);
-          const flags = hv.getUint32(0, true);
-          const kind = flags & 0x1f; // class=16, struct=17, enum=18
-          if (kind === 16 || kind === 17 || kind === 18) {
-            // TargetTypeContextDescriptor::AccessFunction (metadata accessor).
-            const accessor = addRelative(desc + 12n, hv.getInt32(12, true));
-            if (accessor != null) targets.push(accessor);
-
-            const generic = !!(flags & 0x80);
-            const specific = (flags >>> 16) & 0xffff;
-            const metadataInit = specific & 0x3;
-            const resilientSuperclass = kind === 16 && !!(specific & (1 << 13));
-            const hasVTable = kind === 16 && !!(specific & (1 << 15));
-            const hasOverrideTable = kind === 16 && !!(specific & (1 << 14));
-            const fixedSize = kind === 16 ? 44 : 28;
-
-            if (!generic && metadataInit <= 2) {
-              let cursor = desc + BigInt(fixedSize);
-              if (resilientSuperclass) cursor += 4n;
-
+          // REG-DISCOVERY-SWIFT: the descriptor owns the layout and
+          // accessor. Only the mapped reads are scheduled by the worker.
+          let cursor=null, metadataInit=0, hasVTable=false, hasOverrideTable=false;
+          if (native) {
+            const plan=discoveryRecords(native,head,9,0,0,desc,0n,lo,hi);
+            for (const value of plan.values) targets.push(value);
+            if (plan.status) cursor=desc+BigInt(plan.status);
+            metadataInit=plan.charged&3;
+            hasVTable=!!(plan.charged&8);
+            hasOverrideTable=!!(plan.charged&4);
+          } else {
+            const hv=new DataView(head.buffer,head.byteOffset,head.byteLength);
+            const flags=hv.getUint32(0,true),kind=flags&31;
+            if (kind>=16 && kind<=18) {
+              const accessor=addRelative(desc+12n,hv.getInt32(12,true));
+              if (accessor!=null) targets.push(accessor);
+              const specific=flags>>>16;
+              metadataInit=specific&3;
+              if (!(flags&0x80) && metadataInit<=2) {
+                cursor=desc+(kind===16 ? 44n:28n);
+                if (kind===16 && specific&0x2000) cursor+=4n;
+                hasVTable=kind===16 && !!(specific&0x8000);
+                hasOverrideTable=kind===16 && !!(specific&0x4000);
+              }
+            }
+          }
+          if (cursor!=null) {
               // Trailing initialization record: SingletonMetadataInitialization (12B)
               // or ForeignMetadataInitialization (4B).
               if (metadataInit === 1) {
                 const init = await readMappedVM(slice, cursor, 12);
-                if (init) {
+                if (init && native) {
+                  for (const t of discoveryRecords(native,init,1,12,8,cursor,0n,lo,hi).values) targets.push(t);
+                } else if (init) {
                   const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
                   const t = addRelative(cursor + 8n, iv.getInt32(8, true));
                   if (t != null) targets.push(t);
@@ -1514,7 +1533,9 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                 cursor += 12n;
               } else if (metadataInit === 2) {
                 const init = await readMappedVM(slice, cursor, 4);
-                if (init) {
+                if (init && native) {
+                  for (const t of discoveryRecords(native,init,1,4,0,cursor,0n,lo,hi).values) targets.push(t);
+                } else if (init) {
                   const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
                   const t = addRelative(cursor, iv.getInt32(0, true));
                   if (t != null) targets.push(t);
@@ -1590,7 +1611,6 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                   }
                 }
               }
-            }
           }
         }
         descriptorTargets.set(desc, targets);   // negatives cached too: repeated bad aliases stay bounded
@@ -1606,11 +1626,15 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
     try {
       const eb = await readMetadataRange(esec.fileOffset, 4, requestId, epoch);
       if (eb && eb.byteLength >= 4) {
+        if (native) {
+          for (const t of discoveryRecords(native,eb,1,4,0,esec.vmAddr,0n,lo,hi).values) out.add(t);
+          continue;
+        }
         const ev = new DataView(eb.buffer, eb.byteOffset, eb.byteLength);
         const target = addRelative(esec.vmAddr, ev.getInt32(0, true));
         if (target != null) out.add(target);
       }
-    } catch { /* ignore */ }
+    } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; /* malformed entry */ }
   }
   function finish() {
     if (truncationReason) { out.truncated = true; out.truncationReason = truncationReason; }

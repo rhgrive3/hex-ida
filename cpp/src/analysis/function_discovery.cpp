@@ -200,6 +200,97 @@ int32_t hex_arm64_function_metadata(const uint32_t* words, uint32_t count,
   return static_cast<int32_t>(n);
 }
 
+namespace {
+// REG-DISCOVERY-EH (wasm-function-discovery): bounded DW_EH_PE fields.
+// Keep sign and magnitude separate so a negative displacement at VA zero
+// cannot wrap and become executable. ULEB may carry 70 bits when skipped.
+struct DiscoveryCursor {
+  const uint8_t* b;
+  uint32_t p, end, width;
+  uint64_t origin, text;
+  uint32_t section_offset;
+  struct Value { uint64_t magnitude=0; bool negative=false, large=false; };
+  bool read(uint32_t n, uint64_t& x) {
+    if (p>end || n>end-p || n>8) return false;
+    x=0;
+    for (uint32_t i=0;i<n;i++) x|=uint64_t(b[p++])<<(i*8);
+    return true;
+  }
+  bool leb(Value& v, bool sign=false) {
+    v={};
+    for (uint32_t i=0;i<10 && p<end;i++) {
+      const uint32_t c=b[p++];
+      v.magnitude|=uint64_t(c&127)<<(7*i);
+      if (c&128) continue;
+      if (i==9) {
+        if (sign && c!=0 && c!=127) return false;
+        v.large=!sign && c>1;
+      }
+      if (sign && (c&64)) {
+        if (i<9) v.magnitude|=UINT64_MAX<<(7*i+7);
+        v.negative=true;
+        v.magnitude=0-v.magnitude;
+      }
+      return true;
+    }
+    return false;
+  }
+  bool encoded(uint32_t enc, Value& v, bool skip=false) {
+    v={};
+    if (enc==255) return skip;
+    const uint32_t app=enc&112, fmt=enc&15;
+    if (app>80 || (!skip && ((enc&128) || app==48 || app==64))) return false;
+    if (app==80) p+=uint32_t((0-(section_offset+p))&(width-1));
+    const uint64_t pos=origin+p;
+    if (fmt==1 || fmt==9) {
+      if (!leb(v,fmt==9)) return false;
+    } else {
+      const uint32_t len=fmt==0 ? width : (fmt&7)>=2 && (fmt&7)<=4 ? 1u<<((fmt&7)-1) : 0;
+      if (!len || !read(len,v.magnitude)) return false;
+      if ((fmt>=10 || (!fmt && app)) && (v.magnitude>>(8*len-1))) {
+        v.negative=true;
+        v.magnitude=(0-v.magnitude)&(UINT64_MAX>>(64-8*len));
+      }
+    }
+    if (skip || (app!=16 && app!=32)) return true;
+    const uint64_t base=app==16 ? pos:text;
+    if (v.negative) {
+      if (v.magnitude<=base) { v.magnitude=base-v.magnitude; v.negative=false; }
+    } else if (v.magnitude>UINT64_MAX-base) v.large=true;
+    else v.magnitude+=base;
+    return true;
+  }
+  // #5519: CIE v4 adds two bytes. A personality pointer can be
+  // indirect because its encoding is used only to advance the cursor.
+  int cie(uint32_t record_end) {
+    if (p>=end) return -1;
+    const uint32_t version=b[p++], start=p;
+    while (p<end && b[p] && p-start<64) ++p;
+    if (p>=end || b[p]) return -1;
+    const uint32_t last=p++;
+    if (version>=4) p+=2;
+    Value v;
+    if (!leb(v) || !leb(v,true)) return -1;
+    if (version==1) ++p;
+    else if (!leb(v)) return -1;
+    int encoding=0;
+    if (b[start]!='z') return encoding;
+    if (!leb(v) || v.large || v.magnitude>record_end-p) return -1;
+    if (end>p+v.magnitude) end=p+uint32_t(v.magnitude);
+    for (uint32_t j=start+1;j<last;j++) {
+      const auto ch=b[j];
+      if (ch=='S' || ch=='B') continue;
+      if (p>=end) return -1;
+      const uint32_t enc=b[p++];
+      if (ch=='R') encoding=int(enc);
+      else if (ch=='P') { if (!encoded(enc,v,true)) return -1; }
+      else if (ch!='L') return -1;
+    }
+    return encoding;
+  }
+};
+}  // namespace
+
 // REG-DISCOVERY-RECORDS (tests/wasm-function-discovery.test.mjs). These
 // variable-length metadata lists can cross an I/O window. The worker supplies
 // a lookahead, the decoder reports the next unconsumed header. No borrowed
@@ -207,10 +298,10 @@ int32_t hex_arm64_function_metadata(const uint32_t* words, uint32_t count,
 extern "C" HEX_WASM_EXPORT("hex_discovery_records")
 int32_t hex_discovery_records(uint32_t* h, uint32_t bytes, uint32_t op,
                               uint64_t field, uint64_t image, uint64_t lo, uint64_t hi) {
-  if (bytes<32 || bytes>2097152 || (reinterpret_cast<uintptr_t>(h)&7) ||
+  if (bytes<32 || bytes>(op==4 ? 8388608u:2097152u) || (reinterpret_cast<uintptr_t>(h)&7) ||
       !valid_span(h,bytes)) return -1;
   const uint32_t n=h[0], arg=h[1], aux=h[2];
-  if (n>bytes-32 || n>UINT64_MAX-field) return -1;
+  if (n>bytes-32 || ((op!=4 && op!=6 ? n:arg)>UINT64_MAX-field)) return -1;
   const uint32_t off=(32+n+7)&~7u;
   if (off>bytes) return -1;
   const auto* b=reinterpret_cast<const uint8_t*>(h+8);
@@ -296,6 +387,171 @@ int32_t hex_discovery_records(uint32_t* h, uint32_t bytes, uint32_t op,
       if (!table || table>UINT64_MAX-image || fn>UINT64_MAX-image) continue;
       if (used>=cap) return -2;
       out[used++]=(uint64_t(table)<<32)|fn;
+    }
+  } else if (op==4) {
+    // #8798 / #8811: a selector, type and implementation must all
+    // belong to their own authority ranges. Publish whole lists only.
+    if (n<24 || arg>n-24 || aux>200000) return -1;
+    const uint32_t flags=u32(arg), stop=u32(arg+4);
+    const uint32_t width=(flags&1) ? 4:8, align=(flags&2) ? 4:(flags&4) ? 2:1;
+    uint32_t ranges[5]={arg+24};
+    for (uint32_t i=0;i<4;i++) {
+      const uint32_t count=u32(arg+8+4*i);
+      if (count>(n-ranges[i])/16) return -1;
+      ranges[i+1]=ranges[i]+count*16;
+    }
+    auto wide=[&](uint32_t x) { return uint64_t(u32(x)) | (uint64_t(u32(x+4))<<32); };
+    auto inside=[&](uint32_t k,uint64_t x) {
+      uint32_t l=ranges[k],r=ranges[k+1];
+      while (l<r) {
+        const uint32_t mid=l+((r-l)/32)*16;
+        if (wide(mid)<=x) l=mid+16; else r=mid;
+      }
+      return l>ranges[k] && x<=wide(l-8);
+    };
+    auto pointer=[&](uint32_t q,uint64_t& x) {
+      uint64_t v=width==4 ? u32(q):wide(q);
+      if (!v) return false;
+      const bool high=v>=(1ull<<48);
+      if ((flags&8) && high) {
+        if (v&(1ull<<62)) return false;
+        if (v>>63) { x=image+(v&0xffffffffu); return x>=image; }
+        v&=0x7ffffffffffull;
+        if (!v) return false;
+      } else if (high && v>=image) {
+        const bool auth=v>>63;
+        v&=0xfffffffffull;
+        if (!v || (auth && v<image)) return false;
+      }
+      x=v<image ? image+v:v;
+      return x>=image;
+    };
+    uint32_t p=0;
+    while (p<stop && p+8<=arg) {
+      if (h[4]>=aux) { h[3]=UINT32_MAX; return int32_t(used); }
+      ++h[4];
+      const uint32_t raw=u32(p), stride=raw&0xfffc, count=u32(p+4);
+      const bool rel=raw>>31;
+      if (!count || count>20000 || stride<(rel ? 12:3*width) || stride>256 ||
+          count>(arg-p-8)/stride) { p+=4; continue; }
+      const uint32_t first=used;
+      for (uint32_t i=0;i<count;i++) {
+        if (h[4]>=aux) { h[3]=UINT32_MAX; return int32_t(first); }
+        ++h[4];
+        const uint32_t q=p+8+i*stride;
+        uint64_t name,type,imp;
+        if (rel) {
+          if (!relative(q,name) || !relative(q+4,type) || !relative(q+8,imp)) break;
+        } else if (!pointer(q,name) || !pointer(q+width,type) || !pointer(q+2*width,imp)) break;
+        if (align==2) imp&=~uint64_t(1);
+        if (!inside(rel && !(raw&0x40000000u) ? 1:0,name) ||
+            !inside(2,type) || !inside(3,imp) || (imp&(align-1))) break;
+        if (used>=cap) return -2;
+        out[used++]=imp;
+      }
+      if (used-first==count) p+=8+count*stride;
+      else { used=first; p+=4; }
+    }
+    h[3]=p;
+  } else if (op==5) {
+    // Frame index. Lookahead covers the maximum CIE augmentation prefix
+    // (64 encodings of up to 10 bytes plus alignment and length fields).
+    if (arg>n || hi>16777216 || (aux!=4 && aux!=8) || lo<n || lo>16777216) return -1;
+    uint32_t p=0;
+    while (p<arg && p+4<=n) {
+      const uint32_t start=p;
+      uint64_t len=u32(p); p+=4;
+      if (!len) continue;
+      const bool wide=len==UINT32_MAX;
+      if (wide) {
+        if (p+8>n) { p=uint32_t(lo); break; }
+        len=u32(p)|(uint64_t(u32(p+4))<<32); p+=8;
+      }
+      const uint32_t width=wide ? 8:4;
+      if (len<width || len>lo-p || p+width>n) { p=uint32_t(lo); break; }
+      const uint32_t end=p+uint32_t(len), q=p+width;
+      const uint64_t id=u32(p)|(wide ? uint64_t(u32(p+4))<<32:0);
+      if (cap-used<2) return -2;
+      if (!id) {
+        DiscoveryCursor c{b,q,end<n ? end:n,aux,field,image,uint32_t(hi)};
+        // A large z-augmentation may contain padding outside this window.
+        const int enc=c.cie(end);
+        if (enc>=0) { out[used++]=uint64_t(start)<<32; out[used++]=uint32_t(enc); }
+      } else if (id<=uint64_t(p)+hi && id<=UINT32_MAX) {
+        out[used++]=(uint64_t(q)<<32)|(end-q);
+        out[used++]=(uint64_t(p)<<32)|id;
+      }
+      p=end;
+    }
+    h[3]=p;
+  } else if (op==6) {
+    // Each FDE needs only two encoded fields, at most 7+10+10 bytes.
+    if (n%40 || (aux!=4 && aux!=8)) return -1;
+    for (uint32_t j=0;j<n;j+=40) {
+      const uint32_t pos=u32(j), enc=b[j+4], len=b[j+5];
+      if (len>32 || pos>UINT64_MAX-field || len>UINT64_MAX-field-pos) return -1;
+      DiscoveryCursor c{b+j+8,0,len,aux,field+pos,image,pos};
+      DiscoveryCursor::Value start,span;
+      if (!c.encoded(enc,start) || start.negative || start.large ||
+          !c.encoded(enc&15,span) || span.negative || span.large || !span.magnitude ||
+          span.magnitude>UINT64_MAX-start.magnitude) continue;
+      if (cap-used<2) return -2;
+      out[used++]=start.magnitude;
+      out[used++]=start.magnitude+span.magnitude;
+    }
+  } else if (op==7 || op==8) {
+    if (aux!=4 && aux!=8) return -1;
+    DiscoveryCursor c{b,0,n,aux,field,image,uint32_t(hi)};
+    DiscoveryCursor::Value v;
+    if (op==7) {
+      if (!n) return 0;
+      const uint32_t enc=b[c.p++];
+      uint64_t base=0;
+      if (enc!=255) {
+        if (!c.encoded(enc,v) || v.negative || v.large) return 0;
+        base=v.magnitude;
+      }
+      if (c.p>=n || (b[c.p++]!=255 && !c.leb(v)) || c.p>=n) return 0;
+      const uint32_t format=b[c.p++]&15;
+      if (!c.leb(v) || v.large || v.magnitude>16777216) return 0;
+      if (cap<2) return -2;
+      h[3]=c.p; h[4]=format|(enc!=255 ? 16:0);
+      out[used++]=base; out[used++]=v.magnitude;
+    } else {
+      if (arg>15 || lo>2000000 || hi>n) return -1;
+      while (c.p<hi) {
+        if (++h[4]>=lo) { h[3]=UINT32_MAX; return int32_t(used); }
+        if (!c.encoded(arg,v) || !c.encoded(arg,v) || !c.encoded(arg,v)) {
+          h[3]=UINT32_MAX; return int32_t(used);
+        }
+        const auto landing=v;
+        if (!c.leb(v)) { h[3]=UINT32_MAX; return int32_t(used); }
+        if (!landing.magnitude && !landing.large) continue;
+        if (used>=cap) return -2;
+        // An invalid nonzero landing still consumes one expansion step.
+        out[used++]=landing.negative || landing.large ? 0:landing.magnitude;
+      }
+      h[3]=c.p;
+    }
+  } else if (op==9) {
+    if (n<20 || lo>=hi) return -1;
+    const uint32_t flags=u32(0),kind=flags&31,init=(flags>>16)&3;
+    if (kind<16 || kind>18) return 0;
+    uint64_t target;
+    if (u32(12) && relative(12,target) && target>=lo && target<hi && !(target&3)) {
+      if (!cap) return -2;
+      out[used++]=target;
+    }
+    if (!(flags&128) && init!=3) {
+      h[3]=kind==16 ? 44+((flags>>29)&1)*4:28;
+      h[4]=init|(kind==16 ? ((flags>>28)&12):0);
+    }
+  } else if (op==10) {
+    for (uint32_t p=0;p+4<=n;p+=4) {
+      uint64_t target;
+      if (!u32(p) || !relative(p,target)) continue;
+      if (used>=cap) return -2;
+      out[used++]=target;
     }
   } else return -1;
   return static_cast<int32_t>(used);

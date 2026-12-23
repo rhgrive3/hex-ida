@@ -10350,14 +10350,16 @@ export const DISCOVERY_SCAN_WORDS = 65536;
 // view. Discard the entire result if the scratch reset retires this engine.
 export function wasmDiscoveryRecords(bytes, op, arg, aux, field=0n, image=0n, lo=0n, hi=0n) {
   const domain = 'discovery_records';
-  if (getEngineMode()==='js' || !(bytes instanceof Uint8Array) || bytes.length>524288 ||
+  if (getEngineMode()==='js' || !(bytes instanceof Uint8Array) || bytes.length>(op===4 ? 7800000:524288) ||
       ![field,image,lo,hi].every(v=>typeof v==='bigint' && BigInt.asUintN(64,v)===v) ||
       ![op,arg,aux].every(v=>Number.isInteger(v) && (v>>>0)===v)) return noteFallback(domain,'invalid_input');
   const ex=getHexEngineExportsSafe();
   if (!ex?.hex_discovery_records || isRetiredEngine(ex) || bytes.buffer===ex.memory.buffer)
     return noteFallback(domain,'unavailable');
   const offset=(32+bytes.length+7)&~7;
-  const capacity=Math.floor(bytes.length/(op===3 ? 8:4));
+  // #8811: at most one validated list extends beyond the 256 KiB
+  // header window. It adds at most 20,000 addresses to the output.
+  const capacity=op===4 ? 42000:op===7 ? 2:Math.floor(bytes.length/(op===3 ? 8:4));
   const size=offset+8*capacity;
   let result=null;
   try {

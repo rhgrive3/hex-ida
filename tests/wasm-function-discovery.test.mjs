@@ -265,3 +265,84 @@ test('REG-DISCOVERY-RECORDS: atomic ObjC lists across windows, Swift slots and i
   const records=engine.wasmDiscoveryRecords(data.subarray(0,24),1,8,4,base,0n,base,base+64n);
   assert.deepEqual([...records.values],[base+12n]);
 });
+
+test('REG-DISCOVERY-EH: cross-window CIEs, pointer widths, negative PC offsets, aliases and short fields',()=>{
+  const ctx=loadWorker(engine);
+  const records=(...args)=>ctx.discoveryRecords(engine,...args);
+  const buf=new Uint8Array(262144+48), dv=new DataView(buf.buffer);
+  const put=(i,x)=>dv.setUint32(i,x,true);
+  put(0,16);
+  buf.set([1,122,82,0,1,120,30,1,0x1b],8);
+  for (const i of [20,262140,262156]) {
+    put(i,12);put(i+4,i+4);put(i+8,4-i-8);put(i+12,8);
+  }
+  const opts={pointerSize:8,textBase:base,align:4n,execRanges:[{start:base,end:base+64n}]};
+  const read=(data,extra={})=>ctx.MachO.parseEhFrameRanges(data,base,{...opts,...extra});
+  const expected=read(buf);
+  assert.equal(expected.length,3);
+  assert.equal(expected[2].start,base+4n);
+  assert.deepEqual(read(buf,{records}),expected);
+  for (const pointerSize of [4,8]) {
+    for (const enc of [0,1,2,3,4,9,10,11,12,16,27,32,80,128,255]) {
+      buf[16]=enc;
+      for (const n of [30,36,48]) {
+        const data=buf.subarray(0,n);
+        assert.deepEqual(read(data,{pointerSize,records}),read(data,{pointerSize}));
+      }
+    }
+  }
+  const entries=[{lsda:base,functionStart:base+16n},{lsda:base,functionStart:base+32n}];
+  const table=Uint8Array.of(255,255,1,8,0,1,4,0,1,2,0,0);
+  const pads=(b,extra={})=>ctx.MachO.parseLsdaLandingPads(b,base,entries,{...opts,...extra});
+  assert.deepEqual([...pads(table,{records})],[base+20n,base+36n]);
+  let seed=123;
+  for (let k=0;k<256;k++) {
+    const data=new Uint8Array(48);
+    for (let i=0;i<48;i++) data[i]=(seed=(seed*1664525+1013904223)>>>0)>>>24;
+    data.set([255,255,k&15,44]);
+    assert.deepEqual(pads(data,{records}),pads(data));
+  }
+});
+
+test('REG-DISCOVERY-OBJC: require selector, type and executable membership before accepting the entire list',()=>{
+  const ctx=loadWorker(engine);
+  const records=(...args)=>ctx.discoveryRecords(engine,...args);
+  const buf=new Uint8Array(262144+64),dv=new DataView(buf.buffer);
+  const regions=['__objc_methname','__objc_methtype','__text'].map((section,i)=>({
+    section,vmAddr:base+BigInt(i*64),size:64n,exec:i===2,
+  }));
+  const p=262140;
+  dv.setUint32(p,0xc000000c,true);
+  dv.setUint32(p+4,2,true);
+  for (let j=0;j<6;j++) {
+    const q=p+8+j*4;
+    dv.setInt32(q,64*(j%3)+(j>=3?4:0)-q,true);
+  }
+  const read=(extra={})=>ctx.MachO.parseObjcMethodStarts(buf,base,{regions,imageBase:base,...extra});
+  assert.deepEqual([...read({records})],[base+128n,base+132n]);
+  for (const maxWork of [0,32,65536,65537,65538,200000]) {
+    const expected=read({maxWork}), actual=read({records,maxWork});
+    assert.deepEqual(actual,expected);
+    assert.equal(actual.truncationReason,expected.truncationReason);
+  }
+  dv.setInt32(p+24,8,true);
+  assert.deepEqual([...read({records})],[]);
+  assert.deepEqual(read({records}),read());
+});
+
+test('REG-DISCOVERY-SWIFT: descriptor aliases, metadata initialization, vtables and override targets',async()=>{
+  const ctx=loadWorker(engine);
+  const bytes=new Uint8Array(256),dv=new DataView(bytes.buffer);
+  const put=(p,x)=>dv.setUint32(p,x,true);
+  put(0,32);put(4,28);put(32,0xe0010010);put(44,128-44);put(88,132-88);
+  put(96,1);put(104,136-104);put(108,1);put(120,140-120);
+  ctx.readMetadataRange=async()=>bytes.subarray(0,8);
+  ctx.readMappedVM=async(_,addr,len)=>bytes.subarray(Number(addr-base),Number(addr-base)+len);
+  const slice={regions:[{section:'__swift5_types',fileOffset:0n,vmAddr:base,size:8n}]};
+  const read=native=>ctx.swiftReflectionFunctionStarts(slice,base+128n,base+192n,1,0,native);
+  const oracle=await read(null);
+  assert.deepEqual([...oracle],[128n,132n,136n,140n].map(x=>base+x));
+  assert.deepEqual(await read(engine),oracle);
+  put(32,0xe0010090);
+  assert.deepEqual([...(await read(engine))],[base+128n]);
+});
