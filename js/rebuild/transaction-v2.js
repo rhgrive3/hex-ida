@@ -803,7 +803,6 @@ async function readBoundedWithRangeReader(reader, maxBytes, signal) {
   const total = reader.size;
   if (total > maxBytes) {
     recordFallback('rebuild_v2:source_size_limit');
-    /** @type {RangeError & { code?: string }} */
     const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${total} > ${maxBytes}`);
     throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
   }
@@ -819,7 +818,6 @@ async function readBoundedWithRangeReader(reader, maxBytes, signal) {
     const len = Math.min(step, total - offset);
     const chunk = await reader.read(offset, len, { signal });
     if (!(chunk instanceof Uint8Array) || chunk.byteLength !== len) {
-      /** @type {Error & { code?: string }} */
       const err = new Error(`rebuild-v2-source-truncated-at-offset: offset=${offset} expected=${len} got=${chunk?.byteLength ?? 0}`);
       throw Object.assign(err, { code: 'SOURCE_TRUNCATED' });
     }
@@ -837,7 +835,6 @@ async function sourceBytes(source, { maxBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BY
   const declared = declaredSourceLength(source);
   if (declared != null && declared > maxBytes) {
     recordFallback('rebuild_v2:source_size_limit');
-    /** @type {RangeError & { code?: string }} */
     const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${declared} > ${maxBytes}`);
     throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
   }

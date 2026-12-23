@@ -41,6 +41,10 @@ export async function mintAICapability({ signingKey, buildId, subject, now = Dat
   return { capability: `${encoded}.${encodeBase64URL(signature)}`, expiresAt: Math.min(expiresAt * 1000, sessionExpiryMs) };
 }
 
+/**
+ * @param {unknown} value
+ * @param {{ signingKey?: Uint8Array | null, buildId?: string, now?: number, subject?: string, requireSubject?: boolean, allowLegacyKey?: boolean }} [options]
+ */
 export async function verifyAICapability(value, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   // T03-2a: fail closed by requiring bound subject verification by default.

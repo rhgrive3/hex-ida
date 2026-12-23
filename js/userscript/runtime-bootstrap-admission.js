@@ -47,6 +47,20 @@ function admissionFailure(reason, extra = {}) {
   return { ok: false, reason, ...extra };
 }
 
+/**
+ * @typedef {{ [K in keyof typeof RUNTIME_BOOTSTRAP_ADMISSION]: number } & {
+ *   maxAnonymousGlobalPerWindow?: number,
+ *   maxAnonymousTrackedBuckets?: number,
+ *   maxAnonymousConcurrent?: number,
+ *   maxAnonymousOutstanding?: number,
+ * }} BootstrapPolicy
+ */
+
+/**
+ * @param {any} storage
+ * @param {any} input
+ * @param {{ now?: number, policy?: BootstrapPolicy, randomId?: () => string, authenticated?: boolean }} [options]
+ */
 export async function beginRuntimeBootstrapIssuance(storage, input, {
   now = Date.now(),
   policy = RUNTIME_BOOTSTRAP_ADMISSION,
@@ -127,6 +141,10 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
   });
 }
 
+/**
+ * @param {any} storage
+ * @param {{ leaseId?: string, sessionId?: string, now?: number }} [input]
+ */
 export async function finishRuntimeBootstrapIssuance(storage, {
   leaseId,
   sessionId,
@@ -148,6 +166,10 @@ export async function finishRuntimeBootstrapIssuance(storage, {
   });
 }
 
+/**
+ * @param {any} storage
+ * @param {{ leaseId?: string, sessionId?: string }} [input]
+ */
 export async function abortRuntimeBootstrapIssuance(storage, {
   leaseId,
   sessionId,
@@ -165,6 +187,10 @@ export async function abortRuntimeBootstrapIssuance(storage, {
   });
 }
 
+/**
+ * @param {any} storage
+ * @param {{ sessionId?: string, requestId?: string, now?: number }} [input]
+ */
 export async function consumeRuntimeBootstrapSession(storage, {
   sessionId,
   requestId,
@@ -181,6 +207,10 @@ export async function consumeRuntimeBootstrapSession(storage, {
   });
 }
 
+/**
+ * @param {any} storage
+ * @param {{ sessionId?: string, requestId?: string, now?: number }} [input]
+ */
 export async function releaseRuntimeBootstrapSession(storage, {
   sessionId,
   requestId,
