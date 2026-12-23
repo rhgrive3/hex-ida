@@ -265,6 +265,15 @@ function carryCancellation(mapped, source) {
   return mapped;
 }
 
+// REG-AUTO-WASM-WORKER-CODE: workers report errors as text, while automatic
+// callers stop on `error.code`. Regression: tests/backend-disposal.mjs.
+function restoreAutoWasmError(mapped, source, domain, message) {
+  return carryCancellation(mapped.catch((err) => {
+    if (!String(err?.message || err).includes('AUTO_WASM_REQUIRED')) throw err;
+    throw Object.assign(new Error(message), { code: 'AUTO_WASM_REQUIRED', domain, cause: err });
+  }), source);
+}
+
 function freezeArchitectureProbeResult(value, seen = new WeakSet()) {
   if (!value || typeof value !== 'object' || seen.has(value)) return value;
   seen.add(value);
@@ -1695,7 +1704,10 @@ export class Backend {
 
     // The automatic path uses one continuous native state, even below
     // the worker-pool threshold. It never retries a failed chunk in JS.
-    if (autoWasm) return this._callTo('legacy', 'valueShapes', { regionId, autoWasm }, null, onProgress);
+    if (autoWasm) {
+      const request = this._callTo('legacy', 'valueShapes', { regionId, autoWasm }, null, onProgress);
+      return restoreAutoWasmError(request, request, 'valueShapes', '値の変化を解析する WASM を実行できません');
+    }
     if (!this._canUseParallelScan(effectiveArch)) {
       return this._callTo('legacy', 'valueShapes', { regionId }, null, onProgress);
     }
@@ -1881,14 +1893,7 @@ export class Backend {
       for (const key of Object.keys(res?.groups || {})) out.set(key, res.groups[key]);
       return out;
     });
-    if (autoWasm) return carryCancellation(mapped.catch(err => {
-      if (String(err?.message || err).includes('AUTO_WASM_REQUIRED')) {
-        throw Object.assign(new Error('フィールド参照を解析する WASM を実行できません'), {
-          code: 'AUTO_WASM_REQUIRED', domain: 'fieldAccess', cause: err,
-        });
-      }
-      throw err;
-    }), request);
+    if (autoWasm) return restoreAutoWasmError(mapped, request, 'fieldAccess', 'フィールド参照を解析する WASM を実行できません');
     return carryCancellation(mapped, request);
   }
   strings(params, onProgress) { return this.call('strings', params, null, onProgress); }

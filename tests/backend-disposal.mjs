@@ -185,4 +185,32 @@ const makeBackend=(hash,{fail=false}={})=>({
   b.dispose();
 }
 
+// REG-AUTO-WASM-WORKER-CODE: worker errors cross as plain text, but automatic
+// callers stop on error.code. Every automatic scan must restore that code, stay
+// cancellable, and leave other failures and manual scans unchanged.
+for (const [name, start] of [
+  ['fieldAccess', (b, auto) => b.fieldAccessMany('r', [], auto)],
+  ['valueShapes', (b, auto) => b.valueShapes('r', null, auto)],
+]) {
+  const b = new Backend();
+  let fail;
+  let cancelled = 0;
+  b._engineWorker = () => 'legacy';
+  b._canUseParallelScan = () => false;
+  b.call = b._callTo = () => Object.assign(new Promise((_, reject) => { fail = reject; }), { requestId: 7, cancel: () => { cancelled++; return true; } });
+  const auto = start(b, true);
+  assert.equal(auto.requestId, 7);
+  assert.equal(auto.cancel(), true);
+  assert.equal(cancelled, 1);
+  fail(new Error(`AUTO_WASM_REQUIRED: ${name}`));
+  await assert.rejects(auto, (e) => e.code === 'AUTO_WASM_REQUIRED' && e.domain === name);
+  const other = start(b, true);
+  fail(new Error('other failure'));
+  await assert.rejects(other, (e) => e.code === undefined && e.message === 'other failure');
+  const manual = start(b, false);
+  fail(new Error('AUTO_WASM_REQUIRED'));
+  await assert.rejects(manual, (e) => e.code === undefined);
+  b.dispose();
+}
+
 console.log('backend/workspace disposal regressions: PASS');
