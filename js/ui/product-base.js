@@ -5910,9 +5910,11 @@ function decompileNotice(res) {
   summary.title = summaryText;
   summary.append(h('span', 'ui-decompile-notice-text', summaryText));
   if (partial || warnings.length || fallback) {
-    const compact = h('span', 'ui-notice-compact', warnings.length
-      ? text(`注意 ${warnings.length}`, `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`)
-      : partial ? text('一部', 'Partial') : text('簡易', 'Basic'));
+    const compact = h('span', 'ui-notice-compact');
+    if (warnings.length) {
+      compact.append(text(`注意 ${warnings.length}`, String(warnings.length)));
+      if (!ja()) compact.append(h('span', 'ui-notice-word', warnings.length === 1 ? ' warning' : ' warnings'));
+    } else compact.textContent = partial ? text('一部', 'Partial') : text('簡易', 'Basic');
     compact.setAttribute('aria-hidden', 'true');
     summary.append(compact);
   }

@@ -405,6 +405,14 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     await page.locator('.ui-product-chrome').getByRole('button', { name: ja ? '前の画面へ戻る' : 'Go back', exact: true }).tap();
     await title.filter({ hasText: /^_main$/ }).waitFor();
     await page.setViewportSize({ width: 320, height: 568 });
+    // REG-UI-SMALL-EN: the first link lost its last letters and the
+    // warning moved to a second toolbar row when the phone was 320px wide.
+    await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+    const labels = page.locator('.ui-bottom-nav .ui-nav-label');
+    check(label + ': small phone navigation labels are complete',
+      await labels.evaluateAll(nodes => nodes.length === 4 && nodes.every(n => n.clientWidth > 0 && n.scrollWidth <= n.clientWidth + 1)));
+    check(label + ': small phone code controls share one row',
+      await workspace.locator('.ui-code-toolbar').first().evaluate(n => n.clientHeight > 0 && n.clientHeight < 60 && n.scrollWidth <= n.clientWidth + 1));
     await practice.tap();
     await rows.filter({ hasText: /^_apply_damage/ }).tap();
     await title.filter({ hasText: /^_apply_damage$/ }).waitFor();

@@ -439,6 +439,17 @@
   }
 }
 
+/* REG-UI-SMALL-EN: allow for “Investigate” beside the launcher. */
+@media (max-width: 374px) and (orientation: portrait) {
+  .product-ui-ready .ui-bottom-nav:lang(en):has(> .ai-launcher.is-docked) {
+    grid-template-columns: 1.24fr .8fr 1.06fr .9fr auto;
+  }
+  .product-ui-ready .ui-nav-item:lang(en) { padding-inline: 1px; letter-spacing: 0; }
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar:lang(en) { padding-inline: 3px; }
+  .product-ui-ready .ui-notice-compact:lang(en) .ui-notice-word { display: none; }
+  .product-ui-ready .ui-notice-compact:lang(en):has(.ui-notice-word)::before { content: "⚠︎ "; }
+}
+
 /* Wide screens: the asm/hex switch and 解説 sit at the end of the address
    bar (see installAddressBar), so their old row is not needed. */
 .product-ui-ready .ui-code-route > .toolbar.ui-modes-moved { display: none !important; }
