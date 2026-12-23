@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { idaStyleLines } from '../../../js/decompiler/ida-style.js';
+import { getWasmCallCount, resetAllTelemetry } from '../../../js/core/wasm-telemetry.js';
 
 const line = (kind, indent, text, ...addresses) => ({
   kind, indent, text, row: null, addr: addresses[0] ?? null, note: null, source: { addresses, rows: [] },
@@ -22,9 +23,11 @@ const input = () => [
   line('ctrl', 0, '}'),
 ];
 
-for (const [mode, options] of [['js', { _engine: 'js' }], ['wasm', {}]]) {
+for (const [mode, options] of [['js', { _engine: 'js' }], ['wasm', { _engine: 'wasm' }]]) {
   test(`REG-LINE-MAP-OPERANDS: a declaration with a value has the instructions of the value (${mode})`, () => {
+    resetAllTelemetry();
     const { lines: out } = idaStyleLines(input(), options);
+    assert.equal(getWasmCallCount('ida_style_full') > 0, mode === 'wasm');
     const at = (re) => {
       const found = out.filter((l) => re.test(l.text));
       assert.equal(found.length, 1, `${re}: ${out.map((l) => l.text).join('\n')}`);

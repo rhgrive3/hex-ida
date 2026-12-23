@@ -437,6 +437,22 @@ void test_linemap_has_operand_instructions() {
   };
   for (const uint64_t addr : {0x4000ULL, 0x4004ULL, 0x4008ULL, 0x400cULL}) assert(maps("a1[9]", addr));
   assert(maps("if (", 0x4014ULL) && maps("if (", 0x4018ULL));
+  // cmp w0, w1; csel w0, w0, w1, gt; ret prints as one `return a > b ? a : b;`.
+  const uint32_t select[] = {0x6b01001fu, 0x1a81c000u, 0xd65f03c0u};
+  assert(hex_engine_decompile_arm64(select, 3u, 0x4000ULL, "g", 1u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+  const std::string choice(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  const size_t ret = choice.find(" ? ");
+  assert(ret != std::string::npos);
+  uint32_t line = 1u;
+  for (size_t i = 0u; i < ret; ++i) line += choice[i] == '\n';
+  const HexLineMapEntry* sm = hex_engine_decompile_get_linemap_ptr();
+  bool cmp = false, csel = false;
+  for (uint32_t i = 0u; i < hex_engine_decompile_get_linemap_count(); ++i) {
+    if (sm[i].line_no != line) continue;
+    cmp |= sm[i].addr == 0x4000ULL;
+    csel |= sm[i].addr == 0x4004ULL;
+  }
+  assert(cmp && csel);
   std::printf("  [PASS] line map has the instructions of operands and conditions\n");
 }
 

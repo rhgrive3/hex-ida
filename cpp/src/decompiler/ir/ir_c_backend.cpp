@@ -1200,7 +1200,16 @@ struct LoweringCtx {
     return required_cast(CType::u(width), value, pc, blk);
   }
 
+  // REG-LINE-MAP-OPERANDS: the statement or the select has the address of the
+  // branch or the CSEL, and the condition has the one of its CMP or TST.
+  // Regression: test_linemap_has_operand_instructions.
   CExpr* build_folded_cmp_expr(const FoldedCmp& fc, uint64_t addr, uint32_t blk, uint32_t depth) const {
+    CExpr* e = build_folded_cmp(fc, addr, blk, depth);
+    if (e && e->kind == CEXPR_COMPARE && fc.flag_inst < inst_count) e->source_addr = insts[fc.flag_inst].pc;
+    return e;
+  }
+
+  CExpr* build_folded_cmp(const FoldedCmp& fc, uint64_t addr, uint32_t blk, uint32_t depth) const {
     if (fc.op == CMP_NONE) return nullptr;
     if (fc.is_const != 0u || fc.op == CMP_ALWAYS_TRUE || fc.op == CMP_ALWAYS_FALSE) {
       const bool truth = (fc.op == CMP_ALWAYS_TRUE) || (fc.is_const != 0u && fc.const_val != 0u);
@@ -5717,10 +5726,6 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
   if (term.op == TERM_COND_FLAG) {
     if (folded_cmp && folded_cmp->op != CMP_NONE) {
       CExpr* e = lctx.build_folded_cmp_expr(*folded_cmp, pc, blk_id, 0u);
-      // REG-LINE-MAP-OPERANDS: the statement has the address of the branch, and
-      // the condition has the one of the CMP or TST that it prints.
-      if (e && e->kind == CEXPR_COMPARE && folded_cmp->flag_inst < lctx.inst_count)
-        e->source_addr = lctx.insts[folded_cmp->flag_inst].pc;
       if (e) return e;
     }
     return lctx.build_nzcv_condition(term.val, term.cond, pc, blk_id, 0u);
