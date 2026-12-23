@@ -1,6 +1,7 @@
 #include "decompiler/ir/ir_subscript.hpp"
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
+#include "decompiler/ir/ir_frame_display.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/ir_sp_analysis.hpp"
 
@@ -804,7 +805,9 @@ struct LoweringCtx {
   mutable bool post_call_s_used = false;
   mutable bool post_call_d_used = false;
   mutable bool post_call_q_used = false;
-  mutable bool frame_entry_used[2]{}; // Display-only x29 (FP) and x30 (LR) snapshots.
+  // Display-only snapshots of X19..X30 / V8..V15 at entry, by SSA slot.
+  mutable bool entry_value_used[kSlotV0 + 32u]{};
+  const uint8_t* entry_save_only = nullptr;  // OP_CALLEE_SAVED used by frame stores only
   bool objc_c_syntax = false;
   bool emit_stdint_header = false;
   bool promote_sp = false;
@@ -970,8 +973,12 @@ struct LoweringCtx {
         // (e.g. SP+16 in macho-sample-arm64::_main). Keep both stores, but
         // don't turn implicit machine state into C arguments, including on
         // self-calls. Recompile keeps explicit inputs. See Wave 2 cluster 7b.
-        if (display_abi_gaps && sl >= kSlotX0 + 29u && sl <= kSlotX30) {
-          frame_entry_used[sl - (kSlotX0 + 29u)] = true;
+        // REG-FRAME-DISPLAY-ENTRY-SAVES: the same holds for X19..X28 and
+        // V8..V15 that are only stored to the frame. As parameters they made
+        // js/core/hex-engine-bridge.js reject the function for a false signature.
+        if (display_abi_gaps && ((sl >= kSlotX0 + 29u && sl <= kSlotX30) ||
+                                 (entry_save_only && entry_save_only[idx] != 0u))) {
+          entry_value_used[sl] = true;
         } else {
           callee_in_used[sl] = 1u;
         }
@@ -10825,6 +10832,27 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.callee_in_used = callee_in_used;
   lctx.callee_in_types = callee_in_types;
   lctx.callee_saved_spill_only = callee_saved_spill_only;
+  if (config.display_abi_gaps) {
+    uint8_t* save_only = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
+    uint32_t* saves = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_alloc_n);
+    if (!save_only || !saves) {
+      res.arena_oom = true;
+      res.arena_bytes_used = out_arena.used() - arena_start;
+      return res;
+    }
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      const IrInst& ins = input.insts[i];
+      if (ins.dead || ins.op != OP_MEM_STORE || mem_bytes_of(ins) != 8u) continue;
+      const uint32_t v = follow_copies(input.insts, inst_count, ins.src1);
+      const uint32_t a = follow_copies(input.insts, inst_count, ins.src0);
+      if (v < inst_count && input.insts[v].op == OP_CALLEE_SAVED && a < inst_count && has_sp_off[a] && sp_off[a] <= -8)
+        ++saves[v];
+    }
+    // use_counts covers operands, PHIs, call bindings and terminators, so an
+    // equal count leaves no other reader of the entry value.
+    for (uint32_t i = 0u; i < inst_count; ++i) save_only[i] = saves[i] != 0u && saves[i] == use_counts[i];
+    lctx.entry_save_only = save_only;
+  }
   lctx.callee_saved_local_used = callee_saved_local_used;
   lctx.objc_c_syntax = config.objc_c_syntax || (input.user_ctx && input.user_ctx->objc_c_syntax);
   lctx.emit_stdint_header = config.printer.emit_stdint_header;
@@ -12433,8 +12461,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
            input.insts[ve.inst_idx].reg_class == REG_CLASS_GP && input.insts[ve.inst_idx].imm == 8u;
   };
   uint32_t param_count = lctx.forward_entry_vectors ? 2u : 0u;
-  uint32_t extra_saved_locals = lctx.frame_entry_used[0] + lctx.frame_entry_used[1];
+  uint32_t extra_saved_locals = 0u;
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
+    if (lctx.entry_value_used[sl]) ++extra_saved_locals;
     if (callee_saved_local_used[sl] != 0u) ++extra_saved_locals;
   }
   uint32_t local_count = (promote_sp ? stack_slot_count : 0u) +
@@ -12661,19 +12690,25 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       locals[li++] = extra_call_ret_decls[k];
     }
   }
-  for (uint32_t i = 0u; i < 2u; ++i) {
-    if (!lctx.frame_entry_used[i]) continue;
-    const CType ty = callee_in_types[kSlotX0 + 29u + i].is_known()
-        ? callee_in_types[kSlotX0 + 29u + i] : CType::u(64u);
-    CExpr* reg = builder.make_const_int(29u + i, CType::u(32u), false, false, 0ULL, input.entry_block);
-    const auto local = i == 0u ? hex::StringView("in_x29") : hex::StringView("in_x30");
-    const auto helper = hex::StringView("__hex_entry_register");
+  for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
+    if (!lctx.entry_value_used[sl]) continue;
+    const bool vec = reg_slot_is_vec(sl);
+    const uint32_t num = vec ? sl - kSlotV0 : sl - kSlotX0;
+    const CType raw = vec ? CType::f(64u) : CType::u(64u);
+    const CType ty = !vec && callee_in_types[sl].is_known() ? callee_in_types[sl] : raw;
+    CExpr* reg = builder.make_const_int(num, CType::u(32u), false, false, 0ULL, input.entry_block);
+    char nb[8] = {'i', 'n', '_', vec ? 'v' : 'x'};
+    uint32_t n = 4u;
+    if (num >= 10u) nb[n++] = static_cast<char>('0' + num / 10u);
+    nb[n++] = static_cast<char>('0' + num % 10u);
+    const hex::StringView local(nb, n);
+    const auto helper = vec ? hex::StringView("__hex_entry_fp_register") : hex::StringView("__hex_entry_register");
     if (name_table_has_name(&name_table, helper.data(), helper.size()) ||
         name_table_has_name(&name_table, local.data(), local.size())) {
       ++res.unhandled_op_count; // Never rebind an existing identifier to an implicit input.
     }
-    CExpr* entry = builder.make_call(helper, &reg, 1u, CType::u(64u), 0ULL, input.entry_block);
-    if (!ty.equals(CType::u(64u))) entry = lctx.required_cast(ty, entry, 0ULL, input.entry_block);
+    CExpr* entry = builder.make_call(helper, &reg, 1u, raw, 0ULL, input.entry_block);
+    if (!ty.equals(raw)) entry = lctx.required_cast(ty, entry, 0ULL, input.entry_block);
     locals[li++] = builder.make_decl(local, ty, entry, {}, 0ULL, input.entry_block, false);
   }
   if (extra_saved_locals > 0u) {
@@ -13002,7 +13037,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.arm64_fp_to_int_helper = uses_arm64_fp_to_int || neon_fp_to_int || neon_fp_helpers;
   func_ast.arm64_fp_minmax_helper = uses_arm64_fp_minmax;
   func_ast.arm64_svc_helper = uses_arm64_svc;
-  func_ast.arm64_entry_register_helper = lctx.frame_entry_used[0] || lctx.frame_entry_used[1];
+  for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
+    if (!lctx.entry_value_used[sl]) continue;
+    (reg_slot_is_vec(sl) ? func_ast.arm64_entry_fp_register_helper : func_ast.arm64_entry_register_helper) = true;
+  }
   func_ast.unknown_gp_arg = lctx.unknown_gp_arg;
   func_ast.unknown_fp_arg_bits = lctx.unknown_fp_arg_bits;
   func_ast.mixed_fp_arg_holes = lctx.mixed_fp_arg_holes;
@@ -13452,6 +13490,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     }
   }
+
+  // Display: name the frame's slots. A bridge or a resumable frame addresses
+  // `stack_frame` outside this AST and keeps the byte array.
+  if (config.display_abi_gaps && !entry_frame && !lctx.private_stack_bytes && !resume_frame &&
+      !func_ast.arm64_bridge_overrides && !func_ast.arm64_frame_vecs && (frame_size != 0u || promote_sp))
+    name_frame_objects(scratch_arena, out_arena, &func_ast, frame_size);
 
   res.func_ast = func_ast;
   auto print_options = config.printer;

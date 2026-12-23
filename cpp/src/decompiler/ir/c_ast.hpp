@@ -446,6 +446,8 @@ struct CFuncAst {
   bool arm64_jumpout_helper = false; // Display only, table destinations unavailable.
   bool arm64_entry_register_helper = false; // Display only; snapshot of implicit entry state.
   uint8_t arm64_unmodeled_notes = 0u; // Display only; UnmodeledNote bits for the header.
+  bool arm64_entry_fp_register_helper = false;  // Display only; the same for D8..D15.
+  bool arm64_save_registers_helper = false;     // Display only; prologue saves stated as one call.
   bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
   CResumeSite* resume_sites = nullptr;
   uint32_t resume_count = 0u;

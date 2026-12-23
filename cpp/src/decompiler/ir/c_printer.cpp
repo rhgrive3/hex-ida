@@ -1445,6 +1445,13 @@ class CPrinter {
         for (uint32_t k = 0u; k < sizeof(kNotes) / sizeof(kNotes[0]); ++k)
           if (func.arm64_unmodeled_notes & (1u << k)) emit_c(kNotes[k]);
       }
+      if (func.arm64_entry_fp_register_helper) {
+        emit_c("extern double __hex_entry_fp_register(uint32_t); // implicit register value at entry\n");
+      }
+      if (func.arm64_save_registers_helper) {
+        emit_c("extern void __hex_save_entry_registers(uint64_t *slots, const char *registers); "
+               "// stores the listed registers' values at entry\n");
+      }
       if (func.arm64_svc_helper) {
         emit_c(
             "#ifndef HEX_A64_SVC_DECL\n"

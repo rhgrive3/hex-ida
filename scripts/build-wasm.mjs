@@ -106,6 +106,7 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/abi/arm64_abi_wasm_bridge.cpp',
   'cpp/src/decompiler/ir/arm64_decode.cpp',
   'cpp/src/decompiler/ir/arm64_callee_reads.cpp',
+  'cpp/src/decompiler/ir/ir_frame_display.cpp',
   'cpp/src/decompiler/ir/ir_ssa.cpp',
   'cpp/src/decompiler/ir/ir_shadow.cpp',
   'cpp/src/decompiler/ir/ir_call_abi.cpp',
