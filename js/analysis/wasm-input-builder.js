@@ -242,7 +242,7 @@ function collectApisByFunc(program, symbols) {
  *   apisByFunc: Map<bigint, string[]> | null,
  *   architecture: string | null,
  *   pointerFormat: number | null,
- *   dataSectionsTruncated?: boolean,
+ *   dataSectionsTruncated: boolean,
  * }>}
  */
 export async function buildWasmAnalysisInputs(app, opts = {}) {
@@ -349,7 +349,8 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       apisByFunc,
       architecture,
       pointerFormat,
-      ...(rttiOnly ? { dataSectionsTruncated, rttiImage } : {}),
+      dataSectionsTruncated,
+      ...(rttiOnly ? { rttiImage } : {}),
     };
   }
 
@@ -391,7 +392,13 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             const relOff = toSafeNonNegInt(absOff - sliceOffsetBig);
             const byteLen = toSafeNonNegInt(szBig);
             if (relOff == null || byteLen == null || byteLen <= 0) continue;
-            if (relOff + byteLen > sliceBytes.length) continue;
+            if (relOff + byteLen > sliceBytes.length) {
+              const { seg, sec } = sectionNamesOf(r);
+              if (isConstOrVtableDataSection(seg, sec) && byteLen >= 16 && (!fileBackedOnly || r.write !== true)) {
+                dataSectionsTruncated = true;
+              }
+              continue;
+            }
 
             const { seg, sec, displayName } = sectionNamesOf(r);
             const vmAddr = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
@@ -409,6 +416,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
 
             if (isConstOrVtableDataSection(seg, sec) && byteLen >= 16 && (!fileBackedOnly || r.write !== true)) {
               const cappedLen = Math.min(byteLen, MAX_SECTION_BYTES);
+              if (cappedLen < byteLen) dataSectionsTruncated = true;
               builtDataSections.push({
                 name: displayName || sec,
                 bytes: sliceBytes.subarray(relOff, relOff + cappedLen),
@@ -475,7 +483,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       const loaded = [];
       let totalBytes = 0;
       for (const item of candidates) {
-        if (signal?.aborted) break;
+        if (signal?.aborted) { dataSectionsTruncated = true; break; }
         const remaining = MAX_TOTAL_IMAGE_BYTES - totalBytes;
         if (remaining <= 0) { dataSectionsTruncated = true; break; }
         const want = Math.min(item.readLen, remaining);
@@ -552,6 +560,10 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     }
   }
 
+  if (dataSectionsTruncated) {
+    recordFallback('wasm_input_builder:data-sections-truncated');
+  }
+
   return {
     image,
     dataSections,
@@ -563,7 +575,8 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     apisByFunc,
     architecture,
     pointerFormat,
-    ...(rttiOnly ? { dataSectionsTruncated, rttiImage } : {}),
+    dataSectionsTruncated,
+    ...(rttiOnly ? { rttiImage } : {}),
   };
   } finally {
     ownedReader?.clear();
