@@ -1460,6 +1460,23 @@ static bool accesses_fp_environment(const SsaFunction& fn) {
   return false;
 }
 
+// REG-DISPLAY-FPSR-FLAGS (`fdiv d2,d0,d1; mrs x0,fpsr; ret`): FP operations
+// accumulate exception and saturation flags in FPSR. The IR has no such
+// dependency, so DCE drops the unused quotient that set the flag. True when a
+// reachable FPSR access shares the function with any SIMD&FP data-processing
+// word (bits [27:25] = 111).
+static bool fpsr_depends_on_fp_ops(const SsaFunction& fn, const uint32_t* words) {
+  bool fpsr = false, fp = false;
+  for (uint32_t i = 0u; i < fn.word_count; ++i) {
+    const uint32_t block = fn.insn_to_blk[i];
+    if (block >= fn.num_blocks || !fn.cfg.reachable_mask[block]) continue;
+    const DecInsn& ins = fn.dec[i];
+    fpsr = fpsr || ((ins.kind == DEC_MRS || ins.kind == DEC_MSR) && ins.imm_u == kSysRegFpsr);
+    fp = fp || ((words[i] >> 25u) & 7u) == 7u;
+  }
+  return fpsr && fp;
+}
+
 // A call to a prototyped void callee defines no return value: x0 after it is
 // register residue. When every reachable RET only forwards such proven void
 // call results (directly or through a shared epilogue PHI of proven void calls),
@@ -2130,8 +2147,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // convention. The current SSA does not model those register effects.
   // Reject reachable SVC before type/return inference and C rendering rather
   // than construct diagnostic C with a stale pre-SVC result.
-  // Display has no SVC here: mark_unmodeled_insns made it an opaque call that
-  // replaces X0 and every other caller-saved register.
+  // Display reaches this only for an SVC without a known syscall convention:
+  // mark_unmodeled_insns made #0 and #0x80 an opaque call that replaces X0
+  // and every other caller-saved register.
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (ins.op != OP_SYS_INTRINSIC || ins.subop != IR_SYS_SVC ||
@@ -2226,7 +2244,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // integer-only soft-float): Display keeps the access in place as an
   // unresolved __hex_read_fpcr() with a note and the loss flag instead of
   // dropping all 741 instructions. See test_display_unmodeled_effects_native.
-  if (in.output_intent != IrV2OutputIntent::Display && accesses_fp_environment(fn)) {
+  if (in.output_intent != IrV2OutputIntent::Display ? accesses_fp_environment(fn)
+                                                    : fpsr_depends_on_fp_ops(fn, in.words)) {
     out->status = HEX_ERR_UNSUPPORTED;
     out->failed_stage = IRV2_VALIDATE;
     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;

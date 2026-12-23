@@ -2783,13 +2783,14 @@ HexStatus build_arm64_ssa(
         m.imm_u = words[i];
         m.pc = pc;
         m.target_idx = kInvalidTargetIdx;
-      } else if (m.kind == DEC_SVC) {
+      } else if (m.kind == DEC_SVC && (m.imm_u == 0u || m.imm_u == 0x80u)) {
         // REG-DISPLAY-SVC-OPAQUE-CALL (corpus 4920, 4921): MOV W16,#39;
         // SVC #0x80; CMP W0,#1 must not compare the X0 from before the
         // kernel call. The syscall convention is OS-specific, so reuse the
         // conservative BLR effects: X0 is a new value, and flags, memory and
         // every other caller-saved register are unknown. Darwin (#0x80)
-        // passes the number in X16, Linux in X8.
+        // passes the number in X16, Linux (#0) in X8, and both preserve
+        // X19-X29. Nothing is known about any other immediate: still rejected.
         m.kind = DEC_BLR;
         m.width = 64u;
         m.rn = m.imm_u == 0x80u ? 16u : 8u;

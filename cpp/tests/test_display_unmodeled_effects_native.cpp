@@ -75,6 +75,13 @@ int main() {
   marked({0xd53b4400u, kRet});  // mrs x0, fpcr
   CHECK(has("= __hex_read_fpcr();"));
 
+  // REG-DISPLAY-FPSR-FLAGS: fdiv d2,d0,d1; mrs x0,fpsr; ret returns the
+  // divide-by-zero flag. The unused quotient must not vanish from the text.
+  CHECK(run({0x1e611802u, 0xd53b4420u, kRet}, IrV2OutputIntent::Display).status == HEX_ERR_UNSUPPORTED);
+  CHECK(run({0x4e61d402u, 0xd53b4420u, kRet}, IrV2OutputIntent::Display).status == HEX_ERR_UNSUPPORTED);
+  marked({0xd53b4420u, kRet});  // mrs x0, fpsr alone
+  CHECK(has("= __hex_read_fpsr();"));
+
   // REG-MSR-SILENTLY-DROPPED: used to publish an empty body with loss 0.
   marked({0xd51bd040u, kRet});  // msr tpidr_el0, x0
   CHECK(has("__hex_sys_op(1, 0xDE82, a1);"));
@@ -86,6 +93,11 @@ int main() {
   // Flags and scratch registers do not survive: mov x9,#5; svc; mov x0,x9.
   marked({0xd28004f0u, 0xd28000a9u, 0xd4001001u, 0xaa0903e0u, kRet});
   CHECK(has("__hex_unknown_post_call_x(0x1008, 9)") && !has("return 5;"));
+
+  // svc #0 passes the number in X8 (Linux). No convention is known for svc #1.
+  marked({0xd2800808u, 0xd4000001u, kRet});  // mov x8,#64; svc #0
+  CHECK(has("__hex_svc(0x0, 64"));
+  CHECK(run({0xd2800808u, 0xd4000021u, kRet}, IrV2OutputIntent::Display).status == HEX_ERR_UNSUPPORTED);
 
   // REG-DISPLAY-UNDECODED-WORD. cbz x0,+12; mov x0,#1; ret; junk; junk.
   marked({0xb4000060u, 0xd2800020u, kRet, kJunk, 0x83dfa1f3u});
