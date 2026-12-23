@@ -74,13 +74,13 @@ async function streamGeminiAttempt(payload, handlers, signal) {
     const auth = getAuthContext()?.auth;
     const grant = await auth?.aiCapability?.();
     if (typeof grant?.capability === 'string' && grant.capability) {
-      headers['x-hex-ai-capability'] = grant.capability;
       const token = typeof grant?.bearer === 'string' && grant.bearer
         ? grant.bearer
         : (typeof grant?.token === 'string' && grant.token
           ? grant.token
           : (typeof auth?.getBearerToken === 'function' ? await auth.getBearerToken() : null));
       if (typeof token === 'string' && token.length > 0) {
+        headers['x-hex-ai-capability'] = grant.capability;
         headers.authorization = `Bearer ${token}`;
       }
     }

@@ -44,7 +44,7 @@ export async function mintAICapability({ signingKey, buildId, subject, now = Dat
 export async function verifyAICapability(value, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   // T03-2a: fail closed by requiring bound subject verification by default.
-  const { signingKey, buildId, now = Date.now(), subject, requireSubject = true, allowLegacyKey = true } = opts;
+  const { signingKey, buildId, now = Date.now(), subject, requireSubject = true, allowLegacyKey = false } = opts;
   const key = normalizeKey(signingKey);
   if (!key || !BUILD_ID.test(String(buildId || '')) || typeof value !== 'string' || value.length > 2048) return null;
   const parts = value.split('.');

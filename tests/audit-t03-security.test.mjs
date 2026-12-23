@@ -245,12 +245,12 @@ test('T03-3: HKDF purpose-separated HMAC keys prevent cross-purpose verification
   const legacySessionSig = b64url(await legacyRawHmac(sessionEnc, RAW_SIGNING_KEY));
   const legacySessionToken = `${sessionEnc}.${legacySessionSig}`;
 
-  // With allowLegacyKey: false, raw-key-signed token MUST be rejected
-  assert.equal(await verifyRuntimeSession(legacySessionToken, RAW_SIGNING_KEY, { now, allowLegacyKey: false }), null,
-    'legacy raw-key runtime session must be rejected when allowLegacyKey=false');
-  // With default migration rollover, legacy token still verifies
-  assert.ok(await verifyRuntimeSession(legacySessionToken, RAW_SIGNING_KEY, { now }),
-    'legacy raw-key runtime session verifies during rollover');
+  // By default (allowLegacyKey=false), raw-key-signed token MUST be rejected
+  assert.equal(await verifyRuntimeSession(legacySessionToken, RAW_SIGNING_KEY, { now }), null,
+    'legacy raw-key runtime session must be rejected by default');
+  // Explicit allowLegacyKey: true supports migration rollover
+  assert.ok(await verifyRuntimeSession(legacySessionToken, RAW_SIGNING_KEY, { now, allowLegacyKey: true }),
+    'legacy raw-key runtime session verifies only when allowLegacyKey=true');
 
   // Newly minted runtime session must NOT verify under raw legacy key (proves HKDF separation)
   const freshSession = await signRuntimeSession(sessionPayload, RAW_SIGNING_KEY);
@@ -264,15 +264,15 @@ test('T03-3: HKDF purpose-separated HMAC keys prevent cross-purpose verification
   const rawCapExpected = b64url(await legacyRawHmac(capParts[0], RAW_SIGNING_KEY));
   assert.notEqual(capParts[1], rawCapExpected, 'fresh AI capability signature must use HKDF-derived key, not raw master key');
 
-  // Legacy raw-key AI capability rejected when allowLegacyKey=false
+  // Legacy raw-key AI capability rejected by default (allowLegacyKey=false)
   const legacySid = b64url((await legacyRawHmac(`session:${subject}`, RAW_SIGNING_KEY)).slice(0, 16));
   const legacyCapPayload = { v: 1, aud: 'hex-ai-provider', bid: BUILD_ID, sid: legacySid, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 60, jti: b64url(new Uint8Array(16).fill(1)) };
   const legacyCapEnc = b64url(new TextEncoder().encode(JSON.stringify(legacyCapPayload)));
   const legacyCap = `${legacyCapEnc}.${b64url(await legacyRawHmac(legacyCapEnc, RAW_SIGNING_KEY))}`;
-  assert.equal(await verifyAICapability(legacyCap, { signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now: now + 1000, allowLegacyKey: false }), null,
-    'legacy raw-key AI capability must be rejected when allowLegacyKey=false');
-  assert.ok(await verifyAICapability(legacyCap, { signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now: now + 1000 }),
-    'legacy raw-key AI capability verifies during rollover');
+  assert.equal(await verifyAICapability(legacyCap, { signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now: now + 1000 }), null,
+    'legacy raw-key AI capability must be rejected by default');
+  assert.ok(await verifyAICapability(legacyCap, { signingKey: RAW_SIGNING_KEY, buildId: BUILD_ID, subject, now: now + 1000, allowLegacyKey: true }),
+    'legacy raw-key AI capability verifies only when allowLegacyKey=true');
 });
 
 test('T03-4a: acquireDistributedQuota isolates by authenticated principal and fails closed without principal or IP', async () => {
@@ -376,6 +376,33 @@ test('T03-4c: handleAITurn enforces server-side AI_TOOL_NAMES allowlist and JSON
     { name: 'search_functions', description: 'min>max', inputSchema: { type: 'object', properties: { q: { type: 'string', minLength: 10, maxLength: 5 } } } },
   ]), env, { sid: 'sid-test-1' });
   assert.equal(badLenRes.status, 422, 'minLength > maxLength must be rejected with 422');
+
+  for (const kw of ['oneOf', 'anyOf', 'allOf', '$ref', 'patternProperties', '$defs', 'definitions']) {
+    const kwRes = await handleAITurn(makeReq([
+      { name: 'search_functions', description: `disallowed ${kw}`, inputSchema: { type: 'object', [kw]: kw === '$ref' ? '#/definitions/X' : [] } },
+    ]), env, { sid: 'sid-test-1' });
+    assert.equal(kwRes.status, 422, `disallowed schema keyword "${kw}" must be rejected with 422`);
+  }
+
+  const tooManyProps = {};
+  for (let i = 0; i < 65; i++) tooManyProps[`p${i}`] = { type: 'string' };
+  const propsRes = await handleAITurn(makeReq([
+    { name: 'search_functions', description: 'too many props', inputSchema: { type: 'object', properties: tooManyProps } },
+  ]), env, { sid: 'sid-test-1' });
+  assert.equal(propsRes.status, 422, 'object schema with >64 properties must be rejected with 422');
+
+  // 1 root + 5 children * (1 node + 52 leaf properties) = 266 nodes (> 256 limit) while each object has <= 64 props
+  const makeWideChild = () => {
+    const props = {};
+    for (let j = 0; j < 52; j++) props[`k${j}`] = { type: 'string' };
+    return { type: 'object', properties: props };
+  };
+  const nodeBudgetProps = {};
+  for (let i = 0; i < 5; i++) nodeBudgetProps[`c${i}`] = makeWideChild();
+  const nodeRes = await handleAITurn(makeReq([
+    { name: 'search_functions', description: 'too many nodes', inputSchema: { type: 'object', properties: nodeBudgetProps } },
+  ]), env, { sid: 'sid-test-1' });
+  assert.equal(nodeRes.status, 422, 'schema exceeding 256 visited nodes must be rejected with 422');
 });
 
 test('T03-R1-3: runtimeBootstrap forwards authenticated=true and auth bucket when verified capability+Bearer are presented', async () => {

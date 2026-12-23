@@ -58,16 +58,13 @@ async function currentAIAuthHeaders() {
     const auth = getAuthContext()?.auth;
     const grant = await auth?.aiCapability?.();
     if (typeof grant?.capability !== 'string' || !grant.capability) return null;
-    const headers = { 'x-hex-ai-capability': grant.capability };
     const token = typeof grant?.bearer === 'string' && grant.bearer
       ? grant.bearer
       : (typeof grant?.token === 'string' && grant.token
         ? grant.token
         : (typeof auth?.getBearerToken === 'function' ? await auth.getBearerToken() : null));
-    if (typeof token === 'string' && token.length > 0) {
-      headers.authorization = `Bearer ${token}`;
-    }
-    return headers;
+    if (typeof token !== 'string' || token.length === 0) return null;
+    return { 'x-hex-ai-capability': grant.capability, authorization: `Bearer ${token}` };
   } catch { return null; }
 }
 

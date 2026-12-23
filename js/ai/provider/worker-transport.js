@@ -19,6 +19,11 @@ export async function readLimitedText(request, limit = MAX_REQUEST_BYTES, { sign
   const announced = Number(request.headers.get('content-length') || 0);
   if (Number.isFinite(announced) && announced > limit) throw new HttpError(413, 'request_too_large', 'The analysis request is too large.');
   if (!request.body) throw new HttpError(400, 'missing_body', 'A JSON request body is required.');
+  if (signal?.aborted) {
+    const err = new Error('Body read aborted.');
+    err.name = 'AbortError';
+    throw err;
+  }
   const reader = request.body.getReader(), chunks = []; let size = 0;
   // T03-4b: propagate abort signals into streaming body reads so disconnected
   // or timed-out requests cancel immediately instead of hanging in reader.read().
@@ -35,8 +40,7 @@ export async function readLimitedText(request, limit = MAX_REQUEST_BYTES, { sign
         abortReject();
         void reader.cancel().catch((cancelErr) => console.debug('[body-read] cancel on abort', cancelErr?.message || cancelErr));
       };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
+      signal.addEventListener('abort', onAbort, { once: true });
     })
     : null;
   if (aborted) aborted.catch(() => {});

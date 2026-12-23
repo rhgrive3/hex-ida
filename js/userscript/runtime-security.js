@@ -17,7 +17,7 @@ export async function signRuntimeSession(payload, signingKey) {
   return `${encoded}.${encodeBase64URL(signature)}`;
 }
 
-export async function verifyRuntimeSession(value, signingKey, { now = Date.now(), requireUnexpired = true, allowLegacyKey = true } = {}) {
+export async function verifyRuntimeSession(value, signingKey, { now = Date.now(), requireUnexpired = true, allowLegacyKey = false } = {}) {
   const parts = String(value).split('.'); if (parts.length !== 2) return null;
   // #5206: a malformed Base64URL signature part throws InvalidCharacterError
   // from atob(); authentication failure must be reported as null (403 path),

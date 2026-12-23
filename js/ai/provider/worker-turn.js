@@ -11,16 +11,26 @@ import {
 
 const SERVER_ALLOWED_TOOLS = new Set(AI_TOOL_NAMES);
 const VALID_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
+const MAX_SCHEMA_NODES = 256;
+const MAX_SCHEMA_PROPERTIES = 64;
+const DISALLOWED_SCHEMA_KEYWORDS = ['oneOf', 'anyOf', 'allOf', '$ref', 'patternProperties', '$defs', 'definitions'];
 
-function validateToolSchema(schema, depth = 0) {
+function validateToolSchema(schema, depth = 0, state = { nodes: 0 }) {
   if (depth > 8) return 'Tool inputSchema exceeds maximum nesting depth.';
+  state.nodes += 1;
+  if (state.nodes > MAX_SCHEMA_NODES) return `Tool inputSchema exceeds maximum node count (${MAX_SCHEMA_NODES}).`;
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return 'Tool inputSchema must be an object.';
   if (depth === 0 && schema.type !== 'object') return 'Top-level tool inputSchema.type must be "object".';
   if (schema.type !== undefined && (typeof schema.type !== 'string' || !VALID_SCHEMA_TYPES.has(schema.type))) {
     return `Tool inputSchema.type "${String(schema.type)}" is invalid.`;
   }
+  for (const keyword of DISALLOWED_SCHEMA_KEYWORDS) {
+    if (Object.hasOwn(schema, keyword) && schema[keyword] !== undefined) {
+      return `Tool inputSchema keyword "${keyword}" is not allowed.`;
+    }
+  }
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean') {
-    const nested = validateToolSchema(schema.additionalProperties, depth + 1);
+    const nested = validateToolSchema(schema.additionalProperties, depth + 1, state);
     if (nested) return nested;
   }
   if (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some((r) => typeof r !== 'string' || !r))) {
@@ -42,18 +52,22 @@ function validateToolSchema(schema, depth = 0) {
     if (!schema.properties || typeof schema.properties !== 'object' || Array.isArray(schema.properties)) {
       return 'Tool inputSchema.properties must be an object.';
     }
-    for (const propSchema of Object.values(schema.properties)) {
-      const err = validateToolSchema(propSchema, depth + 1);
+    const propEntries = Object.values(schema.properties);
+    if (propEntries.length > MAX_SCHEMA_PROPERTIES) {
+      return `Tool inputSchema.properties exceeds maximum property count (${MAX_SCHEMA_PROPERTIES}).`;
+    }
+    for (const propSchema of propEntries) {
+      const err = validateToolSchema(propSchema, depth + 1, state);
       if (err) return err;
     }
   }
   if (schema.type === 'array' && schema.items !== undefined) {
-    const err = validateToolSchema(schema.items, depth + 1);
+    const err = validateToolSchema(schema.items, depth + 1, state);
     if (err) return err;
   } else if (schema.type === 'array' && schema.items === undefined) {
     return 'Tool inputSchema with type "array" must define an items schema object.';
   } else if (schema.items !== undefined) {
-    const err = validateToolSchema(schema.items, depth + 1);
+    const err = validateToolSchema(schema.items, depth + 1, state);
     if (err) return err;
   }
   return null;
