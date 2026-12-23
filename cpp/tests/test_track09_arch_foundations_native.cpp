@@ -102,6 +102,9 @@ void test_riscv64_decomp_foundation() {
       0x00b50863u,  // beq a0, a1, +16
       0x000000efu,  // jal ra, 0
       (0x02u << 27) | (0u << 20) | (11u << 15) | (3u << 12) | (10u << 7) | 0x2fu,  // lr.d
+      (0x00u << 27) | (12u << 20) | (11u << 15) | (2u << 12) | (10u << 7) | 0x2fu, // amoadd.w (RV64A)
+      (0x10u << 25) | (12u << 20) | (11u << 15) | (2u << 12) | (10u << 7) | 0x33u, // sh1add (Zba)
+      (0x20u << 25) | (12u << 20) | (11u << 15) | (7u << 12) | (10u << 7) | 0x33u, // andn (Zbb)
   };
   for (uint32_t insn : bad_ops) {
     uint8_t code[8];
@@ -179,6 +182,63 @@ void test_riscv64_decomp_foundation() {
     CHECK(text != nullptr && std::strstr(text, "uint64_t scratch_a2(uint64_t a0)") != nullptr);
     CHECK(std::strstr(text, "uint64_t a2 = 0ULL;") != nullptr);
     CHECK(std::strstr(text, "return a0;") != nullptr);
+  }
+
+  // Bare `ret` reads incoming a0: must declare uint64_t a0 parameter and NOT zero-init a0.
+  {
+    uint8_t code[4];
+    put_u32_le(code + 0, 0x00008067u);  // ret
+    const HexStatus st = hex_engine_decompile_riscv64(
+        code, sizeof(code), 0x71000ULL, "id_ret", 6u, HEX_RISCV64_ABI_LP64);
+    CHECK(st == HEX_OK);
+    const char* text = hex_riscv64_decomp_get_text_ptr();
+    CHECK(text != nullptr && std::strstr(text, "uint64_t id_ret(uint64_t a0)") != nullptr);
+    CHECK(std::strstr(text, "uint64_t a0 = 0ULL;") == nullptr);
+    CHECK(std::strstr(text, "return a0;") != nullptr);
+  }
+
+  // `li a1, 1; ret` does not define a0 before ret: a0 must be live-in parameter, a1 local.
+  {
+    uint8_t code[8];
+    put_u32_le(code + 0, 0x00100593u);  // addi a1, zero, 1
+    put_u32_le(code + 4, 0x00008067u);  // ret
+    const HexStatus st = hex_engine_decompile_riscv64(
+        code, sizeof(code), 0x72000ULL, "foo-bar", 7u, HEX_RISCV64_ABI_LP64);
+    CHECK(st == HEX_OK);
+    const char* text = hex_riscv64_decomp_get_text_ptr();
+    CHECK(text != nullptr && std::strstr(text, "uint64_t foo_bar(uint64_t a0)") != nullptr);
+    CHECK(std::strstr(text, "uint64_t a0 = 0ULL;") == nullptr);
+    CHECK(std::strstr(text, "uint64_t a1 = 0ULL;") != nullptr);
+    CHECK(std::strstr(text, "return a0;") != nullptr);
+  }
+
+  // Bare RVC `c.jr ra` also reads incoming a0.
+  {
+    uint8_t code[2];
+    put_u16_le(code + 0, 0x8082u);  // c.jr ra
+    const HexStatus st = hex_engine_decompile_riscv64(
+        code, sizeof(code), 0x73000ULL, "rvc_id", 6u, HEX_RISCV64_ABI_LP64);
+    CHECK(st == HEX_OK);
+    const char* text = hex_riscv64_decomp_get_text_ptr();
+    CHECK(text != nullptr && std::strstr(text, "uint64_t rvc_id(uint64_t a0)") != nullptr);
+    CHECK(std::strstr(text, "uint64_t a0 = 0ULL;") == nullptr);
+  }
+
+  // Non-parameter live-in registers ra (x1), gp (x3), tp (x4) must fail closed.
+  const uint32_t live_in_non_param[] = {
+      0x00008513u,  // addi a0, ra, 0 (ra read without clobber)
+      0x00018513u,  // addi a0, gp, 0
+      0x00020513u,  // addi a0, tp, 0
+  };
+  for (uint32_t insn : live_in_non_param) {
+    uint8_t code[8];
+    put_u32_le(code + 0, insn);
+    put_u32_le(code + 4, 0x00008067u);  // ret
+    CHECK(hex_engine_decompile_riscv64(
+              code, sizeof(code), 0x74000ULL, "non_param", 9u, HEX_RISCV64_ABI_LP64) ==
+          HEX_ERR_UNSUPPORTED);
+    CHECK(hex_riscv64_decomp_get_text_ptr() == nullptr);
+    CHECK(hex_riscv64_decomp_get_linemap_count() == 0u);
   }
 }
 

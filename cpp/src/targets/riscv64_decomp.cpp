@@ -506,7 +506,11 @@ HexStatus hex_engine_decompile_riscv64(
     return HEX_ERR_UNSUPPORTED;
   }
 
-  // Always expose a0 as return carrier.
+  // Always expose a0 as return carrier. If a0 was never defined before `ret`,
+  // the trailing `return a0;` reads the caller's incoming a0, so treat it as live-in.
+  if ((defined_regs & (1u << 10)) == 0u) {
+    live_in_regs |= (1u << 10);
+  }
   used_regs |= (1u << 10);
 
   RvTextBuf tb{g_rv64_text, sizeof(g_rv64_text), 0u, 1u, false};
