@@ -234,7 +234,11 @@ bool merge_hits(U* p,U words,U n,U mode,U width,bool streaming=false) {
       if (mode<8 && row.start<end && group(last,mode)==group(row,mode)) {
         if (!unit) return false;
         if (next>end) end=next;
-        last.len=U((end-last.start)/(mode==6?unit:1));
+        // REG-MERGE-SPAN-WIDE: overlapping 3 GiB rows at 0 and 2 GiB span 5 GiB,
+        // which a 32-bit length cannot hold. Reject the request; do not wrap the length.
+        const V span=(end-last.start)/(mode==6?unit:1);
+        if (span>0xffffffffu) return false;
+        last.len=U(span);
         if (mode==6) last.flags=(last.flags&15)|(row.flags&2);
         continue;
       }

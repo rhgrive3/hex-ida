@@ -2203,7 +2203,9 @@ export function parseLocalTypesHeader(source, options = {}) {
         const v = toks[k].value;
         if (v === '(' || v === '[') d++;
         else if (v === ')' || v === ']') d = Math.max(0, d - 1);
-        else if (d === 0 && k > 0 && (v === '+' || v === '-' || v === '*' || v === '/' || v === '%')) {
+        // After an operator, `+ - *` are unary: 1.0 + -1 splits at the `+`.
+        else if (d === 0 && k > 0 && (v === '+' || v === '-' || v === '*' || v === '/' || v === '%')
+          && !BINARY_ARITH_OPS.has(toks[k - 1].value) && toks[k - 1].value !== '!' && toks[k - 1].value !== '~') {
           splitIdx = k;
         }
       }
@@ -2447,7 +2449,14 @@ export function parseLocalTypesHeader(source, options = {}) {
     return null;
   };
 
+  // REG-C11-SIZEOF-UNSAFE: sizeof(int[1<<30][1<<30]) is 2^62, which a double
+  // cannot carry exactly. An unknown size is better than a rounded one.
   const evalSizeofTokens = (argToks) => {
+    const size = sizeofTokens(argToks);
+    return Number.isSafeInteger(size) ? size : null;
+  };
+
+  const sizeofTokens = (argToks) => {
     let toks = unwrapAtomicParens(argToks);
     // Unwrap enclosing parens on expressions like sizeof((int)).
     while (toks.length >= 2 && toks[0].value === '(' && toks[toks.length - 1].value === ')') {
@@ -2515,6 +2524,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     const joined = stripped.map((tok) => tok.value).join(' ').trim();
     const prim = resolvePrimitiveForAbi(joined);
+    // void is an incomplete type: no size and no alignment (C11 6.5.3.4p1).
+    if (joined === 'void') return null;
     if (prim) return prim.size * arrMult;
     if (stripped.every((t) => TYPE_SPEC_KEYWORDS.has(t.value))) {
       const canon = canonicalizePrimitiveSpec(stripped.map((t) => t.value), stripped[0]?.line || 0);
@@ -2576,6 +2587,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     const joined = stripped.map((tok) => tok.value).join(' ').trim();
     const prim = resolvePrimitiveForAbi(joined);
+    if (joined === 'void') return null;
     if (prim) return prim.align;
     if (stripped.every((t) => TYPE_SPEC_KEYWORDS.has(t.value))) {
       const canon = canonicalizePrimitiveSpec(stripped.map((t) => t.value), stripped[0]?.line || 0);
@@ -2608,7 +2620,15 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (parts.length < 2) return null;
     const ctrlType = inferControllingExprType(parts[0], depth);
     if (!ctrlType) return null;
+    // REG-C11-GENERIC-DUPLICATE: `_Generic(0, int: 1, int: 2)` is a constraint
+    // violation (C11 6.5.1.1p2) and selects nothing.
+    const duplicate = (what) => {
+      diagnostics.push({ line, message: `Duplicate association '${what}' in _Generic` });
+      return null;
+    };
     let defaultExprToks = null;
+    let matchToks = null;
+    const seenTypes = new Set();
     let unresolvedAssociation = false;
     for (let k = 1; k < parts.length; k++) {
       const assoc = parts[k];
@@ -2623,14 +2643,21 @@ export function parseLocalTypesHeader(source, options = {}) {
       const lhsToks = assoc.slice(0, colonIdx);
       const rhsToks = assoc.slice(colonIdx + 1);
       if (lhsToks.length === 1 && lhsToks[0].value === 'default') {
+        if (defaultExprToks) return duplicate('default');
         defaultExprToks = rhsToks;
         continue;
       }
       // C11 §6.5.1.1p2: do NOT strip qualifiers or _Atomic from association types.
       const assocType = canonicalizeTypeNameForMatch(lhsToks, { stripTopLevel: false });
-      if (assocType === ctrlType) return rhsToks;
-      if (assocType === null) unresolvedAssociation = true;
+      if (assocType === null) {
+        unresolvedAssociation = true;
+        continue;
+      }
+      if (seenTypes.has(assocType)) return duplicate(assocType);
+      seenTypes.add(assocType);
+      if (assocType === ctrlType) matchToks = rhsToks;
     }
+    if (matchToks) return matchToks;
     // REG-C11-GENERIC-UNRESOLVED: a type with conditional definitions might be
     // the match, so neither `default` nor "no match" is known.
     if (unresolvedAssociation) return null;

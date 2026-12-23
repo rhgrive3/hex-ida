@@ -1,5 +1,5 @@
 import { composePrompt } from '../prompts/compose.js';
-import { AI_TOOL_NAMES } from '../tools/names.js';
+import { AI_TOOL_NAMES, SCOPED_AI_TOOL_NAMES } from '../tools/names.js';
 import { clientSafeCapabilities, clientToolBudget, resolveInferenceAdapter } from './worker-adapters.js';
 import { finalResultTool, normalizeAIInteraction, normalizeAITurnRequest, promptWorkbench } from './worker-protocol.js';
 import {
@@ -9,11 +9,12 @@ import {
   upstreamError, waitForRetry,
 } from './worker-transport.js';
 
-const SERVER_ALLOWED_TOOLS = new Set(AI_TOOL_NAMES);
+const SERVER_ALLOWED_TOOLS = new Set([...AI_TOOL_NAMES, ...SCOPED_AI_TOOL_NAMES]);
 const VALID_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
 const MAX_SCHEMA_NODES = 256;
 const MAX_SCHEMA_PROPERTIES = 64;
-const DISALLOWED_SCHEMA_KEYWORDS = ['oneOf', 'anyOf', 'allOf', '$ref', 'patternProperties', '$defs', 'definitions'];
+const MAX_SCHEMA_BRANCHES = 8; // sanitizeToolSchema keeps the same number.
+const DISALLOWED_SCHEMA_KEYWORDS = ['allOf', '$ref', 'patternProperties', '$defs', 'definitions'];
 
 function validateToolSchema(schema, depth = 0, state = { nodes: 0 }) {
   if (depth > 8) return 'Tool inputSchema exceeds maximum nesting depth.';
@@ -27,6 +28,20 @@ function validateToolSchema(schema, depth = 0, state = { nodes: 0 }) {
   for (const keyword of DISALLOWED_SCHEMA_KEYWORDS) {
     if (Object.hasOwn(schema, keyword) && schema[keyword] !== undefined) {
       return `Tool inputSchema keyword "${keyword}" is not allowed.`;
+    }
+  }
+  // REG-AI-SERVER-TOOL-PARITY: find_field_reads and four other canonical tools
+  // use anyOf, and one rejected tool fails the whole turn.
+  // Regression: tests/audit-t03-security.test.mjs.
+  for (const keyword of ['anyOf', 'oneOf']) {
+    const branches = schema[keyword];
+    if (branches === undefined) continue;
+    if (!Array.isArray(branches) || branches.length === 0 || branches.length > MAX_SCHEMA_BRANCHES) {
+      return `Tool inputSchema.${keyword} must be an array of 1 to ${MAX_SCHEMA_BRANCHES} schemas.`;
+    }
+    for (const branch of branches) {
+      const err = validateToolSchema(branch, depth + 1, state);
+      if (err) return err;
     }
   }
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean') {

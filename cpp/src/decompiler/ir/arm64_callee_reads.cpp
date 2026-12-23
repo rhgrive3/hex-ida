@@ -179,6 +179,9 @@ struct BodyWalk {
   int32_t exit_sp = kNoExit;
   bool exit_conforms = false;
   int32_t save_off[64];  // entry-SP offset of a saved callee-saved register
+  static constexpr int64_t kSlots = 512;
+  static constexpr uint8_t kManyOwners = 0xFFu;
+  uint8_t slot_owner[kSlots]{};  // register + 1 that is spilled there
   int32_t stack_hi = 0;
   bool abi_stack = false;
   bool failed = false;
@@ -275,6 +278,7 @@ struct BodyWalk {
       stack_unbounded();
     } else if (n.stack_hi > 0) {
       touch(s.sp, 0, static_cast<uint32_t>(n.stack_hi));
+      stored(s.sp, static_cast<uint32_t>(n.stack_hi), kManyOwners);
     }
     if (n.sp_exit == kUnknownStack) s.sp = kUnknownStack;
     else if (n.sp_exit != kNoExit) s.sp = shifted(s.sp, n.sp_exit);
@@ -325,6 +329,27 @@ struct BodyWalk {
     else if (exit_sp != s.sp) exit_sp = kUnknownStack;
   }
 
+  // REG-CALLEE-READS-SLOT-REUSED: `str x19,[sp,#-16]!; mov x19,#42;
+  // str x0,[sp]; ldr x19,[sp],#16; ret` returns X0 in X19. Records which
+  // register is spilled to each 8-byte slot below the entry SP. The walk visits
+  // blocks in any order, so lost_saves() judges the slots after it. A store
+  // whose offset is not known stays inside its own local object.
+  void stored(int32_t at, uint32_t bytes, uint8_t owner) {
+    if (at == kNotStack || at == kUnknownStack || bytes == 0u) return;
+    const int64_t end = static_cast<int64_t>(at) + bytes;
+    for (int64_t i = end < 0 ? -end / 8 : 0; at < 0 && i <= (-static_cast<int64_t>(at) - 1) / 8 && i < kSlots; ++i)
+      slot_owner[i] = slot_owner[i] == 0u || slot_owner[i] == owner ? owner : kManyOwners;
+  }
+  uint64_t lost_saves() const {
+    uint64_t lost = 0u;
+    for (uint32_t r = 19u; r < 48u; ++r) {
+      if (save_off[r] == kNotStack) continue;
+      const int64_t slot = (-static_cast<int64_t>(save_off[r]) - 1) / 8;
+      if (save_off[r] % 8 != 0 || slot >= kSlots || slot_owner[slot] != r + 1u) lost |= 1ULL << r;
+    }
+    return lost;
+  }
+
   // Moves callee-saved registers between their entry value and its spill slot.
   // A spill is no use of the caller's value, and only a reload from the same
   // slot undoes a clobber.
@@ -363,8 +388,15 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
     const uint32_t regs[2] = {rd, (w >> 10u) & 31u};
     uint64_t saved = 0u, restored = 0u;
     for (uint32_t k = 0u; k < (pair ? 2u : 1u); ++k) {
-      if (!fp && regs[k] == 31u) continue;
       const uint32_t reg = regs[k] + (fp ? 32u : 0u);
+      if (!load) {
+        // A register that was reloaded holds its entry value again and can be
+        // spilled again, for example on a second path with its own frame.
+        const bool spill = bytes == 8u && ((kCalleeSaved & ~s.clobbers) >> reg) & 1u;
+        bw.stored(shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + bytes * static_cast<int64_t>(k)), bytes,
+                  spill ? static_cast<uint8_t>(reg + 1u) : BodyWalk::kManyOwners);
+      }
+      if (!fp && regs[k] == 31u) continue;
       // AAPCS64 preserves only D8-D15, so an 8-byte slot is complete.
       const int32_t at = bytes == 8u
           ? shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + 8 * static_cast<int64_t>(k)) : kNotStack;
@@ -488,6 +520,7 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       if (simd_struct) {
         // LD1..LD4/ST1..ST4 access at most 64 bytes from the base.
         bw.touch(base_of(rn), 0, 64u);
+        if (((w >> 22u) & 1u) == 0u) bw.stored(base_of(rn), 64u, BodyWalk::kManyOwners);
         if (((w >> 23u) & 1u) != 0u && base_of(rn) != kNotStack) {
           if (rn == 31u) s.sp = kUnknownStack;
           else set_reg(rn, kUnknownStack, false);
@@ -496,6 +529,7 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       }
       if (atomic) {
         bw.touch(base_of(rn), 0, 16u);
+        bw.stored(base_of(rn), 16u, BodyWalk::kManyOwners);
         // STLR, STXP, SWP and CAS store Rt, Rt2 or Rs. Loads count as well.
         store_data(rd);
         store_data(rm);
@@ -627,7 +661,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
   if (bw.failed) return false;
   result->reads = bw.reads | bw.unpassed_reads();
   result->written = bw.exit_written;
-  result->clobbers = bw.exit_clobbers;
+  result->clobbers = bw.exit_clobbers | (bw.exit_sp == kNoExit ? 0u : bw.lost_saves());
   result->sp_exit = bw.exit_sp;
   result->stack_hi = bw.stack_hi;
   result->abi_stack = bw.abi_stack;

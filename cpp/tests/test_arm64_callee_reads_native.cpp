@@ -139,6 +139,14 @@ static void test_nonstandard_callees() {
   CHECK(r.never_reads_gp(0u) && !r.never_reads_gp(1u) && !r.stack);
   // The same with X19 and X20 exchanged at the reload.
   CHECK(nothing_proven(prove({0xA9BF4FF4u, 0xAA0103F3u, 0xAA1303E0u, 0xA8C153F3u, 0xD65F03C0u})));
+  // REG-CALLEE-READS-SLOT-REUSED: str x19,[sp,#-16]!; mov x19,#42; <store>;
+  // ldr x19,[sp],#16; ret. A store to the slot is lost, one beside it is not.
+  for (const uint32_t over : {0xF90003E0u, 0x390007E0u, 0xA90007E0u, 0xC89FFFE0u, 0x3D8003E0u, 0xF90003FFu})
+    CHECK(nothing_proven(prove({0xF81F0FF3u, 0xD2800553u, over, 0xF84107F3u, 0xD65F03C0u})));
+  CHECK(prove({0xF81F0FF3u, 0xD2800553u, 0xF90007E0u, 0xF84107F3u, 0xD65F03C0u}).never_reads_gp(1u));
+  // The same spill and reload twice: the second spill stores the entry value.
+  CHECK(prove({0xF81F0FF3u, 0xD2800553u, 0xF84107F3u, 0xF81F0FF3u, 0xD2800553u, 0xF84107F3u, 0xD65F03C0u})
+            .never_reads_gp(1u));
   // REG-CALLEE-READS-TRAP: cbz w0,+8; ret; str w1,[x20]; brk #0 needs X20 on
   // its own path. So does the same read behind a call to `ret`, which returns.
   CHECK(nothing_proven(prove({0x34000040u, 0xD65F03C0u, 0xB9000281u, 0xD4200000u})));

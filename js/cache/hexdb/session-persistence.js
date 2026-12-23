@@ -57,19 +57,18 @@ function canonicalRecoveryRecord(kind, record, key = null) {
   } else if (kind === 'stackSlotOverrides') {
     const m = key == null ? null : STACK_MAP_KEY_RE.exec(key);
     if (m && out.funcVa == null && out.fnVa == null) out.funcVa = m[1];
-    if (out.fpRel === undefined && m?.[2]) out.fpRel = m[2].toLowerCase() === 'fp';
-    if (out.spOffset == null && Number.isSafeInteger(out.offset)) out.spOffset = out.offset;
-    if (out.spOffset == null && out.offset == null && m?.[3] != null) {
-      const parsed = parseSignedIntOrHex(m[3]);
-      if (parsed !== null) out.spOffset = parsed;
-    }
+    const fpFlag = (Number(out.slotFlags ?? 0) & FP_REL_FLAG) !== 0;
+    if (out.fpRel === undefined && (m?.[2] || fpFlag)) out.fpRel = fpFlag || m[2].toLowerCase() === 'fp';
+    const parsed = parseSignedIntOrHex(out.offset) ?? parseSignedIntOrHex(m?.[3]);
+    if (out.spOffset == null && parsed !== null) out.spOffset = parsed;
     if (out.fpRel && out.slotFlags != null) out.slotFlags = (Number(out.slotFlags) | FP_REL_FLAG) >>> 0;
   } else if (kind === 'shiftedPtrs') {
     if (typeof out.varKey !== 'string' || isBlank(out.varKey)) {
       const varKey = typeof out.key === 'string' && !isBlank(out.key) ? out.key : key;
       if (varKey != null) out.varKey = varKey;
     }
-    if (out.shiftOffset == null && Number.isSafeInteger(out.offset)) out.shiftOffset = out.offset;
+    const parsed = parseSignedIntOrHex(out.offset);
+    if (out.shiftOffset == null && parsed !== null) out.shiftOffset = parsed;
   }
   return out;
 }

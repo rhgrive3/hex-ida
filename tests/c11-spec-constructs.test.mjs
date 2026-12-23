@@ -647,3 +647,22 @@ test('REG-C11-GENERIC-POINTER-QUAL / TERNARY / UNRESOLVED', () => {
   assert.equal(conditional.structs.get('S').layoutUnknown, true, 'default must not win over an unresolved type');
   assert.equal(conditional.structs.get('Known').size, 2, 'an exact match stays exact');
 });
+
+test('REG-C11-SIZEOF-UNSAFE / GENERIC-DUPLICATE / void / unary operand', () => {
+  const values = (src) => {
+    const res = parse(src);
+    return { res, enums: Object.fromEntries((res.enums.get('E')?.items ?? []).map((m) => [m.name, m.value == null ? null : Number(m.value)])) };
+  };
+  const ok = values('enum E { A = _Generic(1.0 + -1, double: 1, default: 2), B = _Generic(2 * -1.0, double: 1, default: 2), C = _Generic(1 - +1u, unsigned int: 1, default: 2) };\n_Static_assert(sizeof(int[1024][1024]) == 4194304, "2d");');
+  assert.deepEqual(ok.res.diagnostics, []);
+  assert.deepEqual(ok.enums, { A: 1, B: 1, C: 1 });
+  for (const dup of ['int: 1, int: 2', 'int: 1, signed int: 2', 'int: 1, default: 2, default: 3', 'double: 1, double: 2, int: 3']) {
+    const res = parse(`struct S { char a[_Generic(0, ${dup})]; };`);
+    assert.ok(res.diagnostics.some((d) => /Duplicate association/.test(d.message)), dup);
+    assert.notEqual(res.structs.get('S')?.size, 1, dup);
+  }
+  for (const bad of ['sizeof(int[1073741824][1073741824])', 'sizeof(void)', 'sizeof(const void)', '_Alignof(void)']) {
+    const res = parse(`_Static_assert(${bad} >= 0, "x");`);
+    assert.notDeepEqual(res.diagnostics, [], bad);
+  }
+});

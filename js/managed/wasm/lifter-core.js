@@ -385,7 +385,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         else if (defFrame.kind !== 'function') defFrame.pendingBranches.push({ effect: defHolder, field: 'targetOffset' });
         ce.caseKinds = caseFrames.map((frame) => (frame.kind === 'function' ? 'function-exit' : 'offset'));
         ce.defaultKind = defFrame.kind === 'function' ? 'function-exit' : 'offset';
-        switchResolutions.push({ effect: ce, cases: caseHolders, defaultHolder: defHolder, draftIndex: drafts.length });
+        switchResolutions.push({ effect: ce, cases: caseHolders, defaultHolder: defHolder });
         controlEffects.push(ce);
         markUnreachable();
         break;
@@ -578,18 +578,20 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
   }
 
   if (!stoppedOnUnsupported && controlStack.length !== 0) fail('wasm-missing-function-end');
-  for (const { effect: c, cases, defaultHolder, draftIndex } of switchResolutions) {
+  for (const { effect: c, cases, defaultHolder } of switchResolutions) {
     for (const { holder, index } of cases) c.targetOffsets[index] = holder.targetOffset;
     c.defaultTargetOffset = defaultHolder.targetOffset;
-    if (
-      stoppedOnUnsupported &&
-      (c.defaultTargetOffset === null || c.targetOffsets.some((t) => t === null))
-    ) {
-      const draft = drafts[draftIndex];
-      if (draft) {
-        draft.completeness = 'partial';
-        draft.unknownEffects.push({ category: 'other', reason: 'unresolved-branch-target-after-early-stop' });
-      }
+  }
+  if (stoppedOnUnsupported) {
+    // REG-WASM-EARLY-STOP-BRANCH: in `block; br 0; f32.const` the block end is
+    // never reached, so BR has no target and is not exact. The same is true for
+    // BR_IF, IF, and a target that is one of the dropped synthetic bundles.
+    // Regression: tests/audit-track-07-managed-sandbox.test.mjs.
+    const unresolved = (t) => t === null || t > bytecode.length;
+    for (const draft of drafts) {
+      if (!draft.controlEffects.some((c) => [c.targetOffset, c.falseTargetOffset, c.defaultTargetOffset, ...(c.targetOffsets ?? [])].some(unresolved))) continue;
+      draft.completeness = 'partial';
+      draft.unknownEffects.push({ category: 'other', reason: 'unresolved-branch-target-after-early-stop' });
     }
   }
   if (!stoppedOnUnsupported && syntheticDrafts.length) drafts.push(...syntheticDrafts);

@@ -7,12 +7,19 @@ import { webcrypto } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 if (typeof vm.SourceTextModule !== 'function' && !process.env.HEX_T03_VM_REEXEC) {
+  // REG-T03-NESTED-RUNNER: with the outer runner's NODE_TEST_CONTEXT, a nested
+  // `node --test` skips the file and exits 0, so no test here ran in CI.
+  const env = { ...process.env, HEX_T03_VM_REEXEC: '1' };
+  delete env.NODE_TEST_CONTEXT;
   const res = spawnSync(
     process.execPath,
     ['--no-warnings', '--experimental-vm-modules', '--test', fileURLToPath(import.meta.url)],
-    { stdio: 'inherit', env: { ...process.env, HEX_T03_VM_REEXEC: '1' } },
+    { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', env },
   );
-  process.exit(res.status ?? 1);
+  // Exit 0 with no executed test is a failure, not a pass.
+  const ran = /^\S+ pass [1-9]\d*$/m.test(res.stdout ?? '');
+  if (res.status !== 0 || !ran) console.error(res.stdout);
+  process.exit(res.status === 0 && !ran ? 1 : res.status ?? 1);
 }
 
 import { mintAICapability, verifyAICapability } from '../js/auth/server/ai-capability.js';
@@ -619,3 +626,33 @@ test('T03-1d: protectedRuntime releases consumed runtime session on ASSETS outag
   assert.equal((await replayRes.json()).error, 'replayed-session');
 });
 
+
+test('REG-AI-SERVER-TOOL-PARITY: every tool a client can register passes the server', async () => {
+  const { createHexToolRegistry } = await import('../js/ai/tools/registry.js');
+  const { AI_TOOL_NAMES, SCOPED_AI_TOOL_NAMES } = await import('../js/ai/tools/names.js');
+  const registry = createHexToolRegistry({ analysisAuthority: 'AnalysisQueryAPI', runScopedAnalysis() {}, runtime: {}, binaryDiff: {} });
+  const defs = registry.definitionsForModel({ scope: 'auto' });
+  const plain = createHexToolRegistry({ runtime: {}, binaryDiff: {} }).names({ includeMutations: true });
+  assert.deepEqual(registry.names({ includeMutations: true }).filter((n) => !plain.includes(n)).sort(), [...SCOPED_AI_TOOL_NAMES].sort());
+  assert.ok(defs.some((d) => d.name === 'find_field_reads') && defs.length > AI_TOOL_NAMES.length);
+  const env = {
+    GEMINI_API_KEY: 'fixture-key',
+    AI_QUOTA: { getByName: () => ({ async acquire() { return { allowed: true, token: 'tok' }; }, async release() { return { released: true }; } }) },
+  };
+  const post = (tool) => handleAITurn(new Request('https://hex.test/api/ai/turn', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
+    body: JSON.stringify({ mode: 'agent', style: 'analyst', scope: 'auto', context: { request: { goal: 'x' } }, messages: [], tools: [tool] }),
+  }), env, { sid: 'sid-parity' });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('{}', { status: 400 });
+  try {
+    for (const { name, description, inputSchema } of defs) {
+      const res = await post({ name, description, inputSchema });
+      assert.notEqual(res.status, 422, `${name}: ${res.status === 422 ? await res.text() : ''}`);
+    }
+    for (const anyOf of [[], {}, Array(9).fill({ type: 'string' }), [{ type: 'bogus' }], [{ $ref: '#/x' }]]) {
+      const res = await post({ name: 'search_functions', description: 'x', inputSchema: { type: 'object', properties: { q: { anyOf } } } });
+      assert.equal(res.status, 422, JSON.stringify(anyOf));
+    }
+  } finally { globalThis.fetch = realFetch; }
+});

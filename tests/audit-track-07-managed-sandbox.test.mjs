@@ -375,3 +375,22 @@ test('Sandbox WORKER_PRELUDE reports top-level rejection even when Promise.proto
     'captured nativePromiseCatch must still report top-level rejection',
   );
 });
+
+test('REG-WASM-EARLY-STOP-BRANCH: br, br_if, if and dropped trampolines are partial after an early stop', () => {
+  const stop = [0x43, 0x00, 0x00, 0x80, 0x3f, 0x0b, 0x0b]; // f32.const; end; end
+  const cases = {
+    br: [0x02, 0x40, 0x0c, 0x00, ...stop],
+    br_if: [0x02, 0x40, 0x41, 0x00, 0x0d, 0x00, ...stop],
+    if: [0x41, 0x00, 0x04, 0x40, ...stop],
+    'br_if ': [0x02, 0x40, 0x41, 0x07, 0x41, 0x00, 0x0d, 0x00, 0x1a, ...stop], // excess value: trampoline
+  };
+  for (const [name, code] of Object.entries(cases)) {
+    const lifted = liftWasmFunctionCore(0, wasmModuleWith(code));
+    const bundle = lifted.bundles.find((b) => b.mnemonic === name.trim());
+    assert.equal(bundle.completeness, 'partial', name);
+    assert.ok(bundle.unknownEffects.some((u) => u.reason === 'unresolved-branch-target-after-early-stop'), name);
+  }
+  // A backward branch is known before the stop.
+  const loop = liftWasmFunctionCore(0, wasmModuleWith([0x03, 0x40, 0x41, 0x00, 0x0d, 0x00, ...stop]));
+  assert.equal(loop.bundles.find((b) => b.mnemonic === 'br_if').completeness, 'exact');
+});

@@ -586,3 +586,13 @@ test('REG-RECOVERY-CANONICAL: restore, bundle import and file replay agree on al
     assert.ok(bad.errors.some((e) => re.test(e)), String(re));
   }
 });
+
+test('REG-RECOVERY-CANONICAL: flags and string offsets win over the map key', async () => {
+  const { canonicalRecoveryCollection } = await import('../js/cache/hexdb/session-persistence.js');
+  const slot = (key, record) => canonicalRecoveryCollection('stackSlotOverrides', { [key]: record })[0];
+  assert.deepEqual([slot('0x1000:sp:16', { slotFlags: 8 }).fpRel, slot('0x1000:sp:16', { slotFlags: 1 }).fpRel], [true, false]);
+  assert.equal(slot('0x1000:sp:16', { offset: '-16' }).spOffset, -16);
+  assert.equal(slot('0x1000:sp:16', { offset: '' }).spOffset, 16);
+  assert.equal(slot('0x1000:sp:16', { offset: '-16', spOffset: 4 }).spOffset, 4);
+  assert.equal(canonicalRecoveryCollection('shiftedPtrs', [{ varKey: 'a', offset: '0x10' }])[0].shiftOffset, 16);
+});

@@ -1030,6 +1030,14 @@ it('REG-MCP-DIRECT-CALL-DISPLAY-NAMES: fold only the spelled operand of a known 
   const nested = data.with(3, { ...data[3], addr: site + 8n, text: 'f(1, (int)sub_40101C(g(x0)));' });
   assert.match(check(codeFor(nested), nested), /f\(1, \(int\)sub_40101c\(g\(x0\)\)\);/);
   assert.equal(check(codeFor(nested), nested, session, () => []), codeFor(nested));
+  // One BL site cannot prove a direct and a nested call, in either order.
+  const inner = { ...data[3], addr: site + 8n, text: 'f(sub_40101C(x0));' };
+  for (const pair of [[data[3], inner], [inner, data[3]]]) {
+    const both = [...data.slice(0, 3), ...pair, data[4]];
+    assert.equal(check(codeFor(both), both), codeFor(both));
+    const twoSites = (va) => va === target ? [{ caller: entry, site }, { caller: entry, site: site + 4n }] : [];
+    assert.equal(check(codeFor(both), both, session, twoSites), codeFor(both).replaceAll(rendered, name));
+  }
   assert.equal(check(code, data, session, () => [{ caller: entry + 8n, site }]), code);
   assert.equal(check(code, data, session, () => [{ caller: entry, site: site + 4n }]), code);
   assert.equal(check(code, data, { ...session, symbols: [{ name: '_sub_40101C', address: entry + 8n }] }), code);

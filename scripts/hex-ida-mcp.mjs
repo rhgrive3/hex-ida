@@ -695,7 +695,7 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
     const target = BigInt('0x' + lower.slice(4));
     if (target !== entry && session.nameByAddr.get(target) === lower
         && (session.calleesByAddr.get(entry)?.has(target) || session.bytes instanceof Uint8Array)) {
-      byName.set(lower, { rendered, target, rows: [], calls: 0, nested: 0, prototypes: 0 });
+      byName.set(lower, { rendered, target, rows: [], sites: new Set(), calls: 0, nested: 0, prototypes: 0 });
     }
   }
   if (!byName.size) return code;
@@ -738,7 +738,8 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
           || item.rows.at(-1) === i) { byName.delete(lower); continue; }
       if (nested) {
         const sites = callSitesTo(item.target).filter((edge) => edge.caller === entry);
-        if (++item.nested > new Set(sites.map((edge) => edge.site)).size) { byName.delete(lower); continue; }
+        item.nested++;
+        for (const edge of sites) item.sites.add(edge.site);
         item.calls++;
       } else if (line.kind === 'stmt') {
         const site = toBigIntOrNull(line.addr);
@@ -752,6 +753,7 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
             continue;
           }
         }
+        item.sites.add(site);
         item.calls++;
       } else if (++item.prototypes > 1) {
         byName.delete(lower);
@@ -761,7 +763,9 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
     }
   }
   for (const [lower, item] of byName) {
-    if (item.calls === 0) continue;
+    // A nested call has no address of its own, so direct and nested calls
+    // together need one BL site each.
+    if (item.calls === 0 || (item.nested && item.calls > item.sites.size)) continue;
     const token = new RegExp('\\b' + item.rendered + '\\b');
     for (const i of item.rows) source[i] = source[i].replace(token, lower);
   }

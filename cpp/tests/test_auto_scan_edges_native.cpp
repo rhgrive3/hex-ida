@@ -12,6 +12,8 @@ extern "C" int32_t hex_arm64_scan_loop_kills(const uint32_t*, uint32_t, uint64_t
                                              void*, uint32_t, uint32_t*, uint32_t, uint32_t);
 extern "C" int32_t hex_auto_function_window(uint8_t*, uint32_t, uint32_t, uint64_t);
 
+extern "C" int32_t hex_auto_xref(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+
 static int g_failures = 0;
 #define CHECK(cond) \
   do { \
@@ -52,7 +54,16 @@ static bool rv64_named(const char* name, const char* signature) {
   return text.find(signature) != std::string::npos;
 }
 
+// REG-MERGE-SPAN-WIDE: rows {0, len} and {start, len} of one-byte elements.
+static int32_t merge(uint32_t start, uint32_t len) {
+  alignas(8) uint32_t p[] = {0u, 0u, len, 0u, 0u, 1u, 0u, start, len, 0u, 0u, 1u, 1u};
+  return hex_auto_xref(p, sizeof(p), 7u, 2u, 0u);
+}
+
 int main() {
+  CHECK(merge(0x10u, 0x20u) == 0);
+  CHECK(merge(0x80000000u, 0xC0000000u) != 0);
+
   CHECK(kills(0x3C810401u) == 1u);  // str q1,[x0],#16
   CHECK(kills(0x3C810C01u) == 1u);  // str q1,[x0,#16]!
   CHECK(kills(0x3DC00001u) == 0u);  // ldr q1,[x0]: X1 is not written
