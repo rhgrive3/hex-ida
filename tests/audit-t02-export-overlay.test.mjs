@@ -528,3 +528,61 @@ test('T02-R3: negative rejections and signed hex / string sliceIndex / non-strin
   assert.equal(badFpArr.state.fingerprint.name, null);
   assert.equal(badFpArr.state.fingerprint.sliceIndex, -1);
 });
+
+test('REG-RECOVERY-CANONICAL: restore, bundle import and file replay agree on aliases and map keys', async () => {
+  const { V6Workbench } = await import('../js/ui/v6-workbench-bridge.js');
+  const incoming = {
+    customAbis: { '0x1000': { fnVa: '', args: [] } },
+    stackSlotOverrides: {
+      '0x1000:fp:16': { byteSize: 8, type: 'uint64_t', slotFlags: 0, name: 'fp_slot' },
+      '0x1000:sp:16': { offset: 32, byteSize: 8, name: 'alias_slot' },
+      '4096:sp:16': { byteSize: 8, name: 'must_not_replace_live' },
+    },
+    shiftedPtrs: {
+      'arg:0': { funcVa: '0x1000', offset: 12, parentType: 'Node' },
+      'arg:1': { funcVa: '0x1000', shiftOffset: 0, offset: 12, parentType: 'Zero' },
+    },
+  };
+  const live = {
+    stackSlotOverrides: [{ funcVa: '0x1000', spOffset: 16, byteSize: 8, slotFlags: 0, name: 'live_sp' }],
+    shiftedPtrs: [{ funcVa: '0x1000', varKey: 'arg:2', shiftOffset: 4, parentType: 'Live' }],
+  };
+  const slots = (d) => d.stackSlotOverrides.map((s) => [s.name, s.spOffset, (s.slotFlags & 8) !== 0]).sort();
+  const shifts = (d) => Object.fromEntries(d.shiftedPtrs.map((p) => [p.varKey, [p.shiftOffset, p.parentType]]));
+
+  const wb = new V6Workbench({});
+  try {
+    // Session restore: merge into live state, then replay through the workbench.
+    const { persistence, getDelta } = createScratchPersistence(live);
+    const conflicting = { ...incoming.shiftedPtrs, 'arg:2': { funcVa: '4096', shiftOffset: 99, parentType: 'Snapshot' } };
+    assert.equal(persistence.applySessionSnapshot({
+      version: SESSION_SCHEMA_VERSION, binaryKey: 'k-canonical', v2Delta: { ...incoming, shiftedPtrs: conflicting },
+    }, { binaryKey: 'k-canonical' }).restored, true);
+    wb.importV2DeltaFields(getDelta(), { silent: true });
+    let out = wb.exportV2DeltaFields();
+    assert.deepEqual(slots(out), [['alias_slot', 32, false], ['fp_slot', 16, true], ['live_sp', 16, false]]);
+    assert.deepEqual(shifts(out), { 'arg:0': [12, 'Node'], 'arg:1': [0, 'Zero'], 'arg:2': [4, 'Live'] });
+    assert.equal(out.customAbis.length, 1);
+
+    // Interactive file import replays the keyed maps directly.
+    wb.importV2DeltaFields(incoming, { silent: true });
+    out = wb.exportV2DeltaFields();
+    assert.deepEqual(shifts(out), { 'arg:0': [12, 'Node'], 'arg:1': [0, 'Zero'] });
+    assert.deepEqual(slots(out), [['alias_slot', 32, false], ['fp_slot', 16, true], ['must_not_replace_live', 16, false]]);
+    assert.equal(out.customAbis.length, 1);
+
+    const bundle = importHexDbDeltaBundle(JSON.stringify({ format: HEXDB_DELTA_FORMAT, version: 2, fingerprint: { name: 'x' }, delta: incoming }));
+    assert.equal(bundle.ok, true, bundle.errors.join('; '));
+    wb.importV2DeltaFields(bundle.state, { silent: true });
+    assert.deepEqual(shifts(wb.exportV2DeltaFields()), { 'arg:0': [12, 'Node'], 'arg:1': [0, 'Zero'] });
+  } finally { wb.dispose?.(); }
+
+  const bad = validateHexDbDeltaBundle({
+    format: HEXDB_DELTA_FORMAT, version: 2, fingerprint: { name: 'x' },
+    delta: { customAbis: [{ fnVa: 'zz' }], stackSlotOverrides: { 'junk': { byteSize: 8 } }, shiftedPtrs: [{ offset: 1 }] },
+  });
+  assert.equal(bad.valid, false);
+  for (const re of [/customAbis\[0\]\.funcVa is invalid/, /spOffset must be an integer/, /varKey is required/]) {
+    assert.ok(bad.errors.some((e) => re.test(e)), String(re));
+  }
+});

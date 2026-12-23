@@ -40,21 +40,54 @@ export function parseSignedIntOrHex(raw) {
   return null;
 }
 
-export function applyStackMapKey(k, v) {
-  const m = STACK_MAP_KEY_RE.exec(k);
-  if (!m) return v;
-  const out = { ...v };
-  if ((out.funcVa == null || String(out.funcVa).trim() === '') && (out.fnVa == null || String(out.fnVa).trim() === '')) {
-    out.funcVa = m[1];
-  }
-  if (out.fpRel === undefined && m[2]) {
-    out.fpRel = m[2].toLowerCase() === 'fp';
-  }
-  if (out.spOffset == null && out.offset == null && m[3] != null) {
-    const parsedOff = parseSignedIntOrHex(m[3]);
-    if (parsedOff !== null) out.spOffset = parsedOff;
+const isBlank = (v) => v == null || String(v).trim() === '';
+const FP_REL_FLAG = 8; // HEX_STACK_FLAG_FP_REL
+
+// REG-RECOVERY-CANONICAL: file import, bundle import, session restore and the
+// workbench each read recovery records, but the registries read canonical
+// fields only. Without one shared form, `0x1000:fp:16` with slotFlags 0 replaced
+// the SP slot at 16, `offset: 12` restored as shift 0, and a blank `fnVa` hid a
+// valid address. Canonical fields win; aliases and map keys only fill gaps.
+// Regression: tests/audit-t02-export-overlay.test.mjs.
+function canonicalRecoveryRecord(kind, record, key = null) {
+  const out = { ...record };
+  for (const field of ['fnVa', 'funcVa']) if (field in out && isBlank(out[field])) delete out[field];
+  if (kind === 'customAbis') {
+    if (out.funcVa == null && out.fnVa == null && key != null) out.funcVa = key;
+  } else if (kind === 'stackSlotOverrides') {
+    const m = key == null ? null : STACK_MAP_KEY_RE.exec(key);
+    if (m && out.funcVa == null && out.fnVa == null) out.funcVa = m[1];
+    if (out.fpRel === undefined && m?.[2]) out.fpRel = m[2].toLowerCase() === 'fp';
+    if (out.spOffset == null && Number.isSafeInteger(out.offset)) out.spOffset = out.offset;
+    if (out.spOffset == null && out.offset == null && m?.[3] != null) {
+      const parsed = parseSignedIntOrHex(m[3]);
+      if (parsed !== null) out.spOffset = parsed;
+    }
+    if (out.fpRel && out.slotFlags != null) out.slotFlags = (Number(out.slotFlags) | FP_REL_FLAG) >>> 0;
+  } else if (kind === 'shiftedPtrs') {
+    if (typeof out.varKey !== 'string' || isBlank(out.varKey)) {
+      const varKey = typeof out.key === 'string' && !isBlank(out.key) ? out.key : key;
+      if (varKey != null) out.varKey = varKey;
+    }
+    if (out.shiftOffset == null && Number.isSafeInteger(out.offset)) out.shiftOffset = out.offset;
   }
   return out;
+}
+
+/**
+ * Array or keyed-map collection to an array of canonical records. Entries that
+ * are not records are kept, so validators can still report them.
+ * @param {'customAbis' | 'stackSlotOverrides' | 'shiftedPtrs'} kind
+ * @param {unknown} collection
+ * @returns {any[]}
+ */
+export function canonicalRecoveryCollection(kind, collection) {
+  const one = (value, key) => (isPlainObject(value) ? canonicalRecoveryRecord(kind, value, key) : value);
+  if (Array.isArray(collection)) return collection.map((value) => one(value, null));
+  if (!isPlainObject(collection)) return [];
+  return Object.entries(collection)
+    .filter(([key]) => !UNSAFE_KEYS.has(key))
+    .map(([key, value]) => one(value, key));
 }
 
 export const SESSION_SHARD = 'session_state';
@@ -277,39 +310,27 @@ function mergeV2DeltaNonDestructive(current, incoming) {
     }
   }
 
-  // AUDIT-T02-MAP-KEYS: accept both arrays and plain-object maps for recovery collections
-  // so object-keyed entries are never dropped during non-destructive merge.
+  // AUDIT-T02-MAP-KEYS: recovery collections may be arrays or keyed maps.
   // Regression: tests/audit-t02-export-overlay.test.mjs
-  const toCollectionEntries = (val, keyField = null, aliasField = null, keyMapper = null) => {
-    if (Array.isArray(val)) return val.filter((x) => x && typeof x === 'object');
-    if (isPlainObject(val)) {
-      const entries = [];
-      for (const [k, v] of Object.entries(val)) {
-        if (UNSAFE_KEYS.has(k) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
-        if (keyMapper) {
-          entries.push(keyMapper(k, v));
-          continue;
-        }
-        const hasKey = keyField && v[keyField] != null && String(v[keyField]).trim() !== '';
-        const hasAlias = aliasField && v[aliasField] != null && String(v[aliasField]).trim() !== '';
-        entries.push(keyField && !hasKey && !hasAlias ? { ...v, [keyField]: k } : v);
-      }
-      return entries;
-    }
-    return [];
-  };
-
-  const mergeArray = (baseColl, incColl, keyFn, keyField = null, aliasField = null, keyMapper = null) => {
-    const out = toCollectionEntries(baseColl, keyField, aliasField, keyMapper).map((x) => ({ ...x }));
+  const mergeArray = (baseColl, incColl, keyFn, kind = null) => {
+    const entries = (coll) => (kind ? canonicalRecoveryCollection(kind, coll) : (Array.isArray(coll) ? coll : []))
+      .filter((x) => x && typeof x === 'object' && !Array.isArray(x))
+      .map((x) => ({ ...x }));
+    const out = entries(baseColl);
     const seen = new Set(out.map(keyFn));
-    for (const item of toCollectionEntries(incColl, keyField, aliasField, keyMapper)) {
+    for (const item of entries(incColl)) {
       const k = keyFn(item);
       if (seen.has(k)) continue;
       seen.add(k);
-      out.push({ ...item });
+      out.push(item);
       addedCount++;
     }
     return out;
+  };
+  // The registries key functions by numeric address: 0x1000 and 4096 are one.
+  const functionId = (o) => {
+    const va = o?.funcVa ?? o?.fnVa ?? '';
+    try { return String(va).trim() ? BigInt(va).toString() : ''; } catch { return String(va); }
   };
 
   const manualSegments = mergeArray(
@@ -325,32 +346,26 @@ function mergeV2DeltaNonDestructive(current, incoming) {
   const customAbis = mergeArray(
     base.customAbis,
     incoming.customAbis,
-    (a) => `${String(a?.funcVa ?? a?.fnVa ?? '')}`,
-    'funcVa',
-    'fnVa',
+    functionId,
+    'customAbis',
   );
   // AUDIT-T02-STACK-FP-REL: C++ keys stack overrides by (fn_va, fp_rel, sp_offset)
   // (cpp/src/recovery/custom_abi_spec.cpp: stack_key_less / HEX_STACK_FLAG_FP_REL = 8).
   // Regression: tests/audit-t02-export-overlay.test.mjs
-  const stackFpRelBit = (o) => (o?.fpRel || ((Number(o?.slotFlags ?? 0) & 8) !== 0) ? 1 : 0);
+  const stackFpRelBit = (o) => (o?.fpRel || ((Number(o?.slotFlags ?? 0) & FP_REL_FLAG) !== 0) ? 1 : 0);
   const stackSlotOverrides = mergeArray(
     base.stackSlotOverrides,
     incoming.stackSlotOverrides,
-    (o) => `${String(o?.funcVa ?? o?.fnVa ?? '')}|${stackFpRelBit(o)}|${String(o?.spOffset ?? o?.offset ?? '')}`,
-    null,
-    null,
-    applyStackMapKey,
+    (o) => `${functionId(o)}|${stackFpRelBit(o)}|${String(o?.spOffset ?? '')}`,
+    'stackSlotOverrides',
   );
-  // AUDIT-T02-SHIFTED-SCHEMA: canonical shiftedPtrs use varKey/shiftOffset (matching C++
-  // HexShiftedPtrSpec); fall back to legacy key/offset when varKey is missing or blank.
-  // Regression: tests/audit-t02-export-overlay.test.mjs
-  const nonEmptyStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+  // One spec per (function, variable) in ShiftedPtrRegistry: a snapshot with
+  // another offset must not replace the live one.
   const shiftedPtrs = mergeArray(
     base.shiftedPtrs,
     incoming.shiftedPtrs,
-    (p) => `${String(p?.funcVa ?? p?.fnVa ?? '')}|${nonEmptyStr(p?.varKey) || nonEmptyStr(p?.key)}|${String(p?.shiftOffset ?? p?.offset ?? '')}`,
-    'varKey',
-    'key',
+    (p) => `${functionId(p)}|${String(p?.varKey ?? '').trim()}`,
+    'shiftedPtrs',
   );
 
   if (addedCount === 0) return { merged: null, addedCount: 0 };

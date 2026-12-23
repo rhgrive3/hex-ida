@@ -10,7 +10,7 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { detectRuntimeProfile } from '../core/budgets/runtime-profile.js';
 import { MemoryBudget } from '../core/budgets/memory-budget.js';
 import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
-import { HexDbSessionPersistence, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
+import { HexDbSessionPersistence, canonicalRecoveryCollection, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
 import {
   STAGED_AUTO_ANALYSIS_STAGES,
   STAGED_AUTO_ANALYSIS_VERSION,
@@ -2778,9 +2778,7 @@ export class V6Workbench {
       }
     }
 
-    const abiItems = Array.isArray(delta.customAbis)
-      ? delta.customAbis
-      : (delta.customAbis && typeof delta.customAbis === 'object' ? Object.values(delta.customAbis) : []);
+    const abiItems = canonicalRecoveryCollection('customAbis', delta.customAbis);
     if (typeof this.customAbis?.set === 'function') {
       for (const abi of abiItems) {
         if (!abi || typeof abi !== 'object') continue;
@@ -2803,9 +2801,7 @@ export class V6Workbench {
       }
     }
 
-    const stackItems = Array.isArray(delta.stackSlotOverrides)
-      ? delta.stackSlotOverrides
-      : (delta.stackSlotOverrides && typeof delta.stackSlotOverrides === 'object' ? Object.values(delta.stackSlotOverrides) : []);
+    const stackItems = canonicalRecoveryCollection('stackSlotOverrides', delta.stackSlotOverrides);
     const setOverrideFn = typeof this.stackOverrides?.setOverride === 'function'
       ? (va, ov) => this.stackOverrides.setOverride(va, ov)
       : (typeof this.stackOverrides?.set === 'function' ? (va, ov) => this.stackOverrides.set(va, ov) : null);
@@ -2820,9 +2816,7 @@ export class V6Workbench {
       }
     }
 
-    const shiftedItems = Array.isArray(delta.shiftedPtrs)
-      ? delta.shiftedPtrs
-      : (delta.shiftedPtrs && typeof delta.shiftedPtrs === 'object' ? Object.values(delta.shiftedPtrs) : []);
+    const shiftedItems = canonicalRecoveryCollection('shiftedPtrs', delta.shiftedPtrs);
     const registerShiftedFn = typeof this.shiftedPtrs?.register === 'function'
       ? (va, sp) => this.shiftedPtrs.register(va, sp)
       : (typeof this.shiftedPtrs?.set === 'function' ? (va, sp) => this.shiftedPtrs.set(va, sp) : null);

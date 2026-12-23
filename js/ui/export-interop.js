@@ -1,5 +1,5 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { applyStackMapKey } from '../cache/hexdb/session-persistence.js';
+import { canonicalRecoveryCollection } from '../cache/hexdb/session-persistence.js';
 /*
  * Track 10 (§9.3 / §10.2 / §15.1): Export / Import Interoperability Module.
  *
@@ -812,36 +812,6 @@ function extractDeltaBody(raw) {
   return raw ?? {};
 }
 
-// AUDIT-T02-MAP-KEYS: preserve object-map keys when flattening recovery collections
-// (customAbis keyed by funcVa, shiftedPtrs keyed by varKey, stackSlotOverrides keyed
-// by `<va>` or `<va>:(sp|fp):<offset>`). Regression: tests/audit-t02-export-overlay.test.mjs
-function normalizeCollectionEntries(val, keyField = null, aliasField = null, keyMapper = null) {
-  if (Array.isArray(val)) return val;
-  if (val && typeof val === 'object') {
-    const out = [];
-    for (const [k, v] of Object.entries(val)) {
-      if (FORBIDDEN_KEYS.has(k)) continue;
-      if (v && typeof v === 'object' && !Array.isArray(v)) {
-        if (keyMapper) {
-          out.push(keyMapper(k, v));
-          continue;
-        }
-        if (keyField) {
-          const hasKey = v[keyField] != null && String(v[keyField]).trim() !== '';
-          const hasAlias = aliasField && v[aliasField] != null && String(v[aliasField]).trim() !== '';
-          if (!hasKey && !hasAlias) {
-            out.push({ ...v, [keyField]: k });
-            continue;
-          }
-        }
-      }
-      out.push(v);
-    }
-    return out;
-  }
-  return [];
-}
-
 // AUDIT-T02-FINGERPRINT: align hex-delta-session v2 fingerprint fields with
 // js/cache/delta-session.js (sha256, prefix, name, size, format, sliceIndex, uuid, architecture)
 // so fat Mach-O slice identity and prefix-only keys survive round-trips.
@@ -1062,7 +1032,7 @@ export function validateHexDbDeltaBundle(input) {
     if (typeof body.customAbis !== 'object') {
       errors.push('customAbis must be an array or object');
     } else {
-      normalizeCollectionEntries(body.customAbis, 'funcVa', 'fnVa').forEach((abi, i) => {
+      canonicalRecoveryCollection('customAbis', body.customAbis).forEach((abi, i) => {
         if (!abi || typeof abi !== 'object') {
           errors.push(`customAbis[${i}] must be an object`);
           return;
@@ -1087,7 +1057,7 @@ export function validateHexDbDeltaBundle(input) {
     if (typeof body.stackSlotOverrides !== 'object') {
       errors.push('stackSlotOverrides must be an array or object');
     } else {
-      normalizeCollectionEntries(body.stackSlotOverrides, null, null, applyStackMapKey).forEach((slot, i) => {
+      canonicalRecoveryCollection('stackSlotOverrides', body.stackSlotOverrides).forEach((slot, i) => {
         if (!Number.isSafeInteger(slot?.spOffset)) errors.push(`stackSlotOverrides[${i}].spOffset must be an integer`);
         if (!Number.isSafeInteger(slot?.byteSize) || slot.byteSize < 1) errors.push(`stackSlotOverrides[${i}].byteSize must be >= 1`);
       });
@@ -1099,7 +1069,7 @@ export function validateHexDbDeltaBundle(input) {
       errors.push('shiftedPtrs must be an array or object');
     } else {
       const nonEmptyStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
-      normalizeCollectionEntries(body.shiftedPtrs, 'varKey', 'key').forEach((sp, i) => {
+      canonicalRecoveryCollection('shiftedPtrs', body.shiftedPtrs).forEach((sp, i) => {
         const varKey = nonEmptyStr(sp?.varKey) || nonEmptyStr(sp?.key);
         const shiftOffset = sp?.shiftOffset ?? sp?.offset;
         if (!varKey) errors.push(`shiftedPtrs[${i}].varKey is required`);
@@ -1184,9 +1154,9 @@ export function importHexDbDeltaBundle(input) {
       displayHints: deepCloneSafe(body.displayHints ?? {}),
       manualSegments,
       funcChunks: Array.isArray(body.funcChunks) ? deepCloneSafe(body.funcChunks) : [],
-      customAbis: normalizeCollectionEntries(body.customAbis, 'funcVa', 'fnVa').map((x) => deepCloneSafe(x)),
-      stackSlotOverrides: normalizeCollectionEntries(body.stackSlotOverrides, null, null, applyStackMapKey).map((x) => deepCloneSafe(x)),
-      shiftedPtrs: normalizeCollectionEntries(body.shiftedPtrs, 'varKey', 'key').map((x) => normalizeShiftedPtrEntry(x)),
+      customAbis: canonicalRecoveryCollection('customAbis', body.customAbis).map((x) => deepCloneSafe(x)),
+      stackSlotOverrides: canonicalRecoveryCollection('stackSlotOverrides', body.stackSlotOverrides).map((x) => deepCloneSafe(x)),
+      shiftedPtrs: canonicalRecoveryCollection('shiftedPtrs', body.shiftedPtrs).map((x) => normalizeShiftedPtrEntry(x)),
       pinnedMasks: deepCloneSafe(body.pinnedMasks ?? {}),
     },
   };
