@@ -1,4 +1,5 @@
 #include "ida_structure_common.hpp"
+#include "ida_message_send.hpp"
 
 namespace hex_struct {
 
@@ -477,7 +478,9 @@ bool is_return_stmt(Str code) {
   return after.starts_with_c("return") && (after.n == 6u || !is_word(after.p[6]));
 }
 
-static bool has_call_side_effect(Str cond) {
+bool has_call_side_effect(Str cond) {
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (hex_ida_msg::has_message_send(cond.p, cond.n)) return true;
   if (cond.find_char('(') < 0) return false;
   for (uint32_t i = 0u; i < cond.n; ) {
     char c = cond.p[i];

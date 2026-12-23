@@ -5707,6 +5707,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/ida-call-conservation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-bainary-call-conservation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-bainary-L6-prelude-fold.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

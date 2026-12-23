@@ -1,4 +1,5 @@
 #include "ida_style_common.hpp"
+#include "ida_message_send.hpp"
 #include "ida_expr_ast.hpp"
 
 namespace hex_style {
@@ -1400,7 +1401,7 @@ struct MentionTable {
   }
 };
 
-static bool post_dead_after(const AVec<StyleRec>& body, const AVec<uint32_t>& cur,
+static bool post_dead_after(StyleCtx& ctx, const AVec<StyleRec>& body, const AVec<uint32_t>& cur,
                             uint32_t cur_idx, Str name, int32_t def_body_idx,
                             int32_t body_indent, const MentionTable& mentions,
                             bool has_goto_or_label) {
@@ -1416,6 +1417,7 @@ static bool post_dead_after(const AVec<StyleRec>& body, const AVec<uint32_t>& cu
     if (n.removed() || n.blank()) continue;
     if (n.indent != ind) return false;
     if (is_label_code(n.code)) return false;
+    if (style_hidden_entry(ctx, body) && may_reach_hidden_entry(n.code)) return false;
     if (starts_with_kw(n.code, "return")) return c_count_ident(n.code, name) == 0u;
     if (!is_simple_stmt_post(n)) return false;
     AssignPair a = c_parse_assign(n.code);
@@ -3137,7 +3139,7 @@ static bool parse_signed_int_imm_fitting_type(Str imm, uint32_t int_info, bool& 
   return true;
 }
 
-static bool is_dead_after_loop_safe(const AVec<StyleRec>& body, const AVec<uint32_t>& cur,
+static bool is_dead_after_loop_safe(StyleCtx& ctx, const AVec<StyleRec>& body, const AVec<uint32_t>& cur,
                                     uint32_t def_cur_idx, uint32_t use_cur_idx,
                                     Str name, int32_t body_indent, bool has_goto_or_label) {
   // Check total mentions across ALL live non-decl lines + decl initializers in body
@@ -3179,6 +3181,7 @@ static bool is_dead_after_loop_safe(const AVec<StyleRec>& body, const AVec<uint3
     if (n.indent != ind) return false;
     if (is_label_code(n.code) || starts_with_kw(n.code, "case") || starts_with_kw(n.code, "default")) return false;
     if (n.code.find_char('{') >= 0 || n.code.find_char('}') >= 0) return false;
+    if (style_hidden_entry(ctx, body) && may_reach_hidden_entry(n.code)) return false;
     if (starts_with_kw(n.code, "return")) return c_count_ident(n.code, name) == 0u;
     if (!is_simple_stmt_post(n)) return false;
     AssignPair ap = c_parse_assign(n.code);
@@ -4069,6 +4072,8 @@ static bool is_simple_int_offset_post(Str off, const StrMap& types, const StrMap
 }
 
 static bool has_call_in_expr_post(Str s) {
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (hex_ida_msg::has_message_send(s.p, s.n)) return true;
   for (uint32_t i = 0u; i < s.n; ++i) {
     if (s.p[i] == '"' || s.p[i] == '\'') {
       char qch = s.p[i++];
@@ -11855,7 +11860,7 @@ static void run_reexec_safe_polish(
           if (vi != 0u && xi != 0u && !c_int_signed(vi) && !c_int_signed(xi) &&
               c_int_width(vi) == c_int_width(xi) &&
               c_count_ident(ap.rhs, v) == 0u &&
-              is_dead_after_loop_safe(body, cur, i, i + 1u, v, ctx.body_indent, has_goto_or_label)) {
+              is_dead_after_loop_safe(ctx, body, cur, i, i + 1u, v, ctx.body_indent, has_goto_or_label)) {
             Str inc = str_concat3(a, str_c("++"), ap2.lhs, str_c(";"));
             if (ctx.check_oom()) return;
             r2.code = inc;
@@ -11876,7 +11881,7 @@ static void run_reexec_safe_polish(
         if (vi != 0u &&
             parse_signed_int_imm_fitting_type(ap.rhs, vi, is_neg, mag) &&
             match_simple_if_eq_v(r2.code, v, pref, suff) &&
-            is_dead_after_loop_safe(body, cur, i, i + 1u, v, ctx.body_indent, has_goto_or_label)) {
+            is_dead_after_loop_safe(ctx, body, cur, i, i + 1u, v, ctx.body_indent, has_goto_or_label)) {
           (void)is_neg;
           (void)mag;
           Str new_if = str_concat3(a, pref, ap.rhs.trim(), suff);
@@ -13633,12 +13638,12 @@ void run_post_tidy_polish(
         bool pure = c_is_pure_expr(a_rec.rhs);
         Str rhs_bc = c_bare_call(a_rec.rhs);
 
-        if (pure && lhs_is_decl && post_dead_after(body, cur, i, v, -1, ctx.body_indent, mentions, has_post_goto_or_label)) {
+        if (pure && lhs_is_decl && post_dead_after(ctx, body, cur, i, v, -1, ctx.body_indent, mentions, has_post_goto_or_label)) {
           r.set_removed(true);
           touched = true;
           continue;
         }
-        if (!pure && rhs_bc.n > 0u && lhs_is_decl && post_dead_after(body, cur, i, v, -1, ctx.body_indent, mentions, has_post_goto_or_label)) {
+        if (!pure && rhs_bc.n > 0u && lhs_is_decl && post_dead_after(ctx, body, cur, i, v, -1, ctx.body_indent, mentions, has_post_goto_or_label)) {
           Str sc = str_concat2(a, rhs_bc, str_c(";"));
           if (ctx.check_oom()) return;
           r.code = sc;
@@ -13742,7 +13747,7 @@ void run_post_tidy_polish(
                 uint32_t next_after = static_cast<uint32_t>(close_idx) + 1u;
                 while (next_after < cur.len && body[cur[next_after]].removed()) ++next_after;
                 if (next_after >= cur.len || !starts_with_kw(body[cur[next_after]].code, "else")) {
-                  if (post_dead_after(body, cur, static_cast<uint32_t>(close_idx), v, static_cast<int32_t>(cur[i]),
+                  if (post_dead_after(ctx, body, cur, static_cast<uint32_t>(close_idx), v, static_cast<int32_t>(cur[i]),
                                       ctx.body_indent, mentions, has_post_goto_or_label)) {
                     dead_after_if = true;
                   }
@@ -13778,7 +13783,7 @@ void run_post_tidy_polish(
           if (has_ustore && ustore_lhs_cnt > 0u) {
             uint32_t total = ustore_lhs_cnt + ustore_rhs_cnt;
             if (type_safe && pure && (total == 1u || atom) && (atom || a_rec.rhs.n <= 90u) &&
-                post_dead_after(body, cur, j, v, static_cast<int32_t>(cur[i]), ctx.body_indent, mentions, has_post_goto_or_label) &&
+                post_dead_after(ctx, body, cur, j, v, static_cast<int32_t>(cur[i]), ctx.body_indent, mentions, has_post_goto_or_label) &&
                 (!c_reads_memory(a_rec.rhs) || (c_is_pure_expr(ustore_lhs) && c_is_pure_expr(ustore_rhs)))) {
               Str rhs_s = (r.lit_count > 0u && use.lit_count > 0u) ? shift_hexlit_indices(a, a_rec.rhs, use.lit_count) : a_rec.rhs;
               Str repl = atom ? rhs_s : paren_expr(a, rhs_s);
@@ -13814,13 +13819,18 @@ void run_post_tidy_polish(
               uint32_t n_cnt = c_count_ident(target, v);
               bool len_ok = atom || is_ret_use || a_rec.rhs.n <= 90u;
               bool dead_ok = (ua.valid && ua.lhs.eq(v)) || is_ret_use ||
-                             post_dead_after(body, cur, j, v, static_cast<int32_t>(cur[i]), ctx.body_indent, mentions, has_post_goto_or_label);
+                             post_dead_after(ctx, body, cur, j, v, static_cast<int32_t>(cur[i]), ctx.body_indent, mentions, has_post_goto_or_label);
               bool mem_ok = true;
               if (c_reads_memory(a_rec.rhs) && (!c_is_pure_expr(target) || (has_ustore && !c_is_pure_expr(ustore_lhs)))) {
                 mem_ok = false;
-                if (pure && !has_ustore) {
+                if ((pure || (target.n > 0u && target.p[0] == '[')) && !has_ustore) {
                   Str bc = c_bare_call(target);
-                  if (bc.n > 0u) {
+                  if (bc.n > 0u && bc.p[0] == '[') {
+                    // `[recv sel:v]`: the receiver and every argument must be pure; a call
+                    // moved here (next line only, see below) must also not cross a load
+                    Str inner = c_replace_ident_one(a, bc.slice(1u, bc.n - 1u), v, str_c("0"));
+                    if (c_is_pure_expr(inner) && (pure || !c_reads_memory(inner))) mem_ok = true;
+                  } else if (bc.n > 0u) {
                     int32_t op = bc.find_char('(');
                     if (op > 0 && bc.n > static_cast<uint32_t>(op) + 1u) {
                       AVec<Str> cargs{};
@@ -13846,7 +13856,13 @@ void run_post_tidy_polish(
                     Str rhs_callee = rhs_bc.n > 0u ? extract_call_callee(rhs_bc) : Str{nullptr, 0u};
                     bool is_io = rhs_callee.n > 0u && is_io_call_name(rhs_callee);
                     Str bc = !is_io ? c_bare_call(target) : Str{nullptr, 0u};
-                    if (bc.n > 0u && n_cnt == 1u) {
+                    if (bc.n > 0u && n_cnt == 1u && bc.p[0] == '[') {
+                      // `v = f(a); [v sel:b];` -> `[f(a) sel:b];` when nothing else in the send can observe the move
+                      Str inner = c_replace_ident_one(a, bc.slice(1u, bc.n - 1u), v, str_c("0"));
+                      if (c_is_pure_expr(inner) && !c_reads_memory(inner) && target.n + a_rec.rhs.n <= 120u) {
+                        call_ok = true;
+                      }
+                    } else if (bc.n > 0u && n_cnt == 1u) {
                       int32_t op = bc.find_char('(');
                       if (op > 0 && bc.n > static_cast<uint32_t>(op) + 1u) {
                         AVec<Str> cargs{};
@@ -14482,7 +14498,7 @@ void run_post_tidy_polish(
           if (writes_w) break;
         }
         if (edits.len == 0u) continue;
-        if (!(overwritten || post_dead_after(body, cur, last, v, static_cast<int32_t>(cur[i]), ctx.body_indent, mentions, has_post_goto_or_label))) continue;
+        if (!(overwritten || post_dead_after(ctx, body, cur, last, v, static_cast<int32_t>(cur[i]), ctx.body_indent, mentions, has_post_goto_or_label))) continue;
         for (uint32_t ei = 0u; ei < edits.len; ++ei) body[cur[edits[ei].cur_idx]].code = edits[ei].code;
         r.set_removed(true);
         touched = true;

@@ -28,6 +28,95 @@ export function splitTop(s, sep) {
   return out;
 }
 
+/**
+ * End index of the Objective-C message send opening at `[` (`[recv sel]`,
+ * `[recv sel:arg]`), or -1. A `[` right after an operand is a subscript.
+ */
+function messageSendEnd(s, open) {
+  let p = open - 1;
+  while (p >= 0 && /\s/.test(s[p])) p--;
+  if (p >= 0) {
+    if (s[p] === ')') {
+      // `(id)[recv sel]` is a cast; `(p)[i]` a subscript. The inside decides.
+    } else if (s[p] === ']') return -1;
+    else if (isIdentCharCode(s.charCodeAt(p))) {
+      let w = p;
+      while (w > 0 && isIdentCharCode(s.charCodeAt(w - 1))) w--;
+      if (s.slice(w, p + 1) !== 'return') return -1;
+    }
+  }
+  let depth = 0;
+  let quote = '';
+  let selector = false;
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '[' || c === '(' || c === '{') depth++;
+    else if (c === ']' || c === ')' || c === '}') {
+      depth--;
+      if (depth === 0) return selector ? i : -1;
+    } else if (depth === 1 && !selector && /\s/.test(s[i - 1]) && (/[A-Za-z_]/.test(c) || c === ':')) {
+      // the selector: a word after the receiver that ends the send or takes an argument
+      let e = i;
+      while (e < s.length && isIdentCharCode(s.charCodeAt(e))) e++;
+      while (e < s.length && /\s/.test(s[e])) e++;
+      if (s[e] === ']' || s[e] === ':') {
+        let r = i - 1;
+        while (r > open && /\s/.test(s[r])) r--;
+        // an operand must come before it: `[c ? a : b]` and `[i + n]` are subscripts
+        if (r > open && (/[A-Za-z0-9_)\]"']/.test(s[r])) && !hasTopTernary(s, open + 1, i)) selector = true;
+      }
+    }
+  }
+  return -1;
+}
+
+function hasTopTernary(s, from, to) {
+  let depth = 0;
+  for (let i = from; i < to; i++) {
+    if (s[i] === '(' || s[i] === '[') depth++;
+    else if (s[i] === ')' || s[i] === ']') depth--;
+    else if (s[i] === '?' && depth === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * True when `code` holds an Objective-C message send.
+ *
+ * REG-IDA-MESSAGE-SEND-IS-CALL: `[x setSdkPackage:v]` has no `name(`, so the
+ * call tests read it as a side-effect-free value. For
+ *   `x0_8 = [x20 setSdkPackage:x19];`  with `x0_8` never read
+ * the write-only pass then removed the whole statement (0x1016f94f0 of
+ * bainary-test). It must stay as `[x20 setSdkPackage:x19];`.
+ * Mirror: cpp/src/decompiler/ida_message_send.hpp.
+ * Test: tests/decompiler/ida-call-conservation.test.mjs.
+ */
+export function hasMessageSend(code) {
+  let quote = '';
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '[' && messageSendEnd(code, i) >= 0) return true;
+  }
+  return false;
+}
+
+/** True when `code` is one whole message send. */
+export function isWholeMessageSend(code) {
+  return code[0] === '[' && messageSendEnd(code, 0) === code.length - 1;
+}
+
 export function isIdentCharCode(c) {
   return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 }
