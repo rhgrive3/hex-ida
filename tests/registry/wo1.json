@@ -698,6 +698,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_t06_cpp_stability_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_objc_swift_metadata_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

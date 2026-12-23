@@ -11,9 +11,12 @@
  */
 import { WorkBudget, AbortError } from './work-budget.js';
 import { createWorkerAbortRegistry } from './engine-worker-abort.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
+export const MAX_BINARY_STORE_BYTES = 128 * 1024 * 1024;
 const handlers = new Map();
 const binaryStore = new Map();
+let binaryStoreBytes = 0;
 let compiledWasmModule = null;
 let engineWorkerRefCount = 0;
 let engineWorkerHostActive = false;
@@ -48,7 +51,50 @@ export function getRegisteredHandlers() {
 }
 
 export function getStoredBinary(binaryId) {
-  return binaryStore.get(String(binaryId)) || null;
+  const key = String(binaryId);
+  const existing = binaryStore.get(key) || null;
+  if (existing) {
+    binaryStore.delete(key);
+    binaryStore.set(key, existing);
+  }
+  return existing;
+}
+
+export function getBinaryStoreStats() {
+  return { count: binaryStore.size, bytes: binaryStoreBytes, maxBytes: MAX_BINARY_STORE_BYTES };
+}
+
+export function clearBinaryStore() {
+  const released = binaryStore.size;
+  binaryStore.clear();
+  binaryStoreBytes = 0;
+  return released;
+}
+
+function storeBinaryBounded(id, bytes) {
+  if (bytes.byteLength > MAX_BINARY_STORE_BYTES) {
+    recordFallback('engine_worker:binary_store_size_limit');
+    throw new RangeError(`binary.load payload (${bytes.byteLength} bytes) exceeds MAX_BINARY_STORE_BYTES (${MAX_BINARY_STORE_BYTES})`);
+  }
+  const existing = binaryStore.get(id);
+  if (existing) {
+    binaryStoreBytes = Math.max(0, binaryStoreBytes - existing.byteLength);
+    binaryStore.delete(id);
+  }
+  const evicted = [];
+  while (binaryStoreBytes + bytes.byteLength > MAX_BINARY_STORE_BYTES && binaryStore.size > 0) {
+    const oldestKey = binaryStore.keys().next().value;
+    const oldest = binaryStore.get(oldestKey);
+    binaryStore.delete(oldestKey);
+    binaryStoreBytes = Math.max(0, binaryStoreBytes - (oldest?.byteLength ?? 0));
+    evicted.push(oldestKey);
+  }
+  if (evicted.length > 0) {
+    recordFallback('engine_worker:binary_store_evicted');
+  }
+  binaryStore.set(id, bytes);
+  binaryStoreBytes += bytes.byteLength;
+  return evicted;
 }
 
 export function getCompiledWasmModule() {
@@ -63,6 +109,7 @@ registerHandler('ping', async (args, { budget }) => {
 
 registerHandler('binary.load', async (args, { budget }) => {
   budget.spend(1);
+  budget.throwIfAborted();
   const id = String(args?.binaryId || 'default');
   const raw = args?.bytes;
   let bytes = null;
@@ -73,20 +120,36 @@ registerHandler('binary.load', async (args, { budget }) => {
   } else if (ArrayBuffer.isView(raw)) {
     bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   } else if (typeof Blob !== 'undefined' && raw instanceof Blob) {
+    const blobSize = Number(raw.size);
+    if (Number.isFinite(blobSize) && blobSize > MAX_BINARY_STORE_BYTES) {
+      recordFallback('engine_worker:binary_store_size_limit');
+      throw new RangeError(`binary.load Blob (${blobSize} bytes) exceeds MAX_BINARY_STORE_BYTES (${MAX_BINARY_STORE_BYTES})`);
+    }
     const ab = await raw.arrayBuffer();
+    budget.throwIfAborted();
     bytes = new Uint8Array(ab);
   } else {
     throw new TypeError('binary.load requires Uint8Array, ArrayBuffer, TypedArray, or Blob');
   }
-  binaryStore.set(id, bytes);
-  return { binaryId: id, byteLength: bytes.byteLength };
+  const evicted = storeBinaryBounded(id, bytes);
+  return { binaryId: id, byteLength: bytes.byteLength, ...(evicted.length > 0 ? { evicted } : {}) };
 });
 
 registerHandler('binary.release', async (args, { budget }) => {
   budget.spend(1);
   const id = String(args?.binaryId || 'default');
+  const existing = binaryStore.get(id);
   const existed = binaryStore.delete(id);
+  if (existing) {
+    binaryStoreBytes = Math.max(0, binaryStoreBytes - existing.byteLength);
+  }
   return { binaryId: id, released: existed };
+});
+
+registerHandler('binary.clear', async (_args, { budget }) => {
+  budget.spend(1);
+  const released = clearBinaryStore();
+  return { cleared: true, released };
 });
 
 registerHandler('wasm.init', async (args, { budget }) => {

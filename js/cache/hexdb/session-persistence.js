@@ -322,12 +322,16 @@ export class HexDbSessionPersistence {
     this._dispatchEventImpl = typeof options.dispatchEvent === 'function'
       ? options.dispatchEvent
       : null;
+    this._onSaveError = typeof options.onSaveError === 'function'
+      ? options.onSaveError
+      : null;
 
     this._binaryKey = null;
     this._disposed = false;
     this._isRestoring = false;
     this._saveTimer = null;
     this._dirtyPending = false;
+    this._lastSaveError = null;
     // The database lifecycle queue may not have started a requested write yet.
     this._queuedSaves = new Set();
     this._saveGeneration = 0;
@@ -348,6 +352,10 @@ export class HexDbSessionPersistence {
 
     this._onTypeChanged = (ev) => this._handleTypeChanged(ev?.detail ?? ev);
     this._onNotesAttached = () => this._handleNotesAttached();
+  }
+
+  get lastSaveError() {
+    return this._lastSaveError;
   }
 
   get binaryKey() {
@@ -564,6 +572,32 @@ export class HexDbSessionPersistence {
     }
   }
 
+  _notifySaveFailure(detail) {
+    const payload = {
+      binaryKey: detail.binaryKey ?? this._binaryKey,
+      reason: detail.reason || 'save_failed',
+      byteLength: detail.byteLength,
+      error: detail.error ?? null,
+      at: Date.now(),
+    };
+    this._lastSaveError = payload;
+    recordFallback(`session-persistence:save_failed:${payload.reason}`);
+    if (this._onSaveError) {
+      try { this._onSaveError(payload); } catch { recordFallback('session-persistence:onSaveError_threw'); }
+    }
+    if (this._dispatchEventImpl) {
+      try { this._dispatchEventImpl('hex:session-save-error', payload); } catch { recordFallback('session-persistence:dispatchSaveError_threw'); }
+      return;
+    }
+    if (this._eventTarget && typeof this._eventTarget.dispatchEvent === 'function') {
+      try {
+        const EvCtor = typeof globalThis.CustomEvent === 'function' ? globalThis.CustomEvent : null;
+        const ev = EvCtor ? new EvCtor('hex:session-save-error', { detail: payload }) : { type: 'hex:session-save-error', detail: payload };
+        this._eventTarget.dispatchEvent(ev);
+      } catch { recordFallback('session-persistence:emitSaveError_threw'); }
+    }
+  }
+
   attachBinary(binaryKey) {
     if (this._disposed || !binaryKey) return;
     const key = String(binaryKey);
@@ -575,6 +609,7 @@ export class HexDbSessionPersistence {
     }
     this._clearSaveTimer();
     this._dirtyPending = false;
+    this._lastSaveError = null;
     this._binaryKey = key;
     this._localDirtyKeys.clear();
     this._localDirtyBookmarks.clear();
@@ -593,6 +628,7 @@ export class HexDbSessionPersistence {
   detachBinary() {
     this._clearSaveTimer();
     this._dirtyPending = false;
+    this._lastSaveError = null;
     this._binaryKey = null;
     this._pendingSnapshot = null;
     this._localDirtyKeys.clear();
@@ -617,7 +653,9 @@ export class HexDbSessionPersistence {
     this._clearSaveTimer();
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
-      void this.flush().catch(() => {});
+      void this.flush().catch(() => {
+        recordFallback('session-persistence:scheduled_flush_rejected');
+      });
     }, this._debounceMs);
     this._saveTimer?.unref?.();
   }
@@ -716,16 +754,30 @@ export class HexDbSessionPersistence {
       return { ok: false, reason: 'inactive' };
     }
     const binaryKey = this._binaryKey;
+    const generation = ++this._saveGeneration;
+    const isLatest = () => !this._disposed && this._binaryKey === binaryKey && this._saveGeneration === generation;
     this._dirtyPending = false;
-    const snapshot = this.captureSnapshot({ binaryKey, attachedStores });
+    let snapshot;
+    try {
+      snapshot = this.captureSnapshot({ binaryKey, attachedStores });
+    } catch (err) {
+      if (isLatest()) {
+        this._dirtyPending = true;
+        this._notifySaveFailure({ binaryKey, reason: 'serialize_error', error: err });
+      }
+      return { ok: false, reason: 'serialize_error', error: err };
+    }
     let encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) {
-      return { ok: false, reason: encoded.reason || 'encode_failed', byteLength: encoded.byteLength };
+      const reason = encoded.reason || 'encode_failed';
+      if (isLatest()) {
+        this._dirtyPending = true;
+        this._notifySaveFailure({ binaryKey, reason, byteLength: encoded.byteLength, error: encoded.error });
+      }
+      return { ok: false, reason, byteLength: encoded.byteLength };
     }
     const storageKey = sessionStorageKey(binaryKey);
-    const generation = ++this._saveGeneration;
     const queued = this._enqueueHexdbOp && !hexdb ? this._savePayload(binaryKey, encoded.bytes) : null;
-    const isLatest = () => !this._disposed && this._binaryKey === binaryKey && this._saveGeneration === generation;
     const performPut = async (restoredAfterCapture = false) => {
       // Once started, a put is already ordered before close and must not replay.
       const retired = queued && !this._queuedSaves.delete(queued);
@@ -734,7 +786,10 @@ export class HexDbSessionPersistence {
       }
       const client = hexdb || this._getHexdb();
       if (!client || typeof client.put !== 'function') {
-        if (isLatest()) this._dirtyPending = true;
+        if (isLatest()) {
+          this._dirtyPending = true;
+          this._notifySaveFailure({ binaryKey, reason: 'hexdb_unavailable' });
+        }
         return { ok: false, reason: 'hexdb_unavailable' };
       }
       let captured = queued;
@@ -757,7 +812,10 @@ export class HexDbSessionPersistence {
       if (previous) {
         const merged = this.mergePendingSave(captured ?? this._savePayload(binaryKey, encoded.bytes), previous);
         if (!merged) {
-          if (isLatest()) this._dirtyPending = true;
+          if (isLatest()) {
+            this._dirtyPending = true;
+            this._notifySaveFailure({ binaryKey, reason: 'merge_failed' });
+          }
           return { ok: false, reason: 'merge_failed' };
         }
         encoded.bytes = merged;
@@ -765,8 +823,14 @@ export class HexDbSessionPersistence {
       try {
         await client.put(SESSION_SHARD, storageKey, encoded.bytes);
       } catch (err) {
-        if (isLatest()) this._dirtyPending = true;
+        if (isLatest()) {
+          this._dirtyPending = true;
+          this._notifySaveFailure({ binaryKey, reason: 'write_failed', byteLength: encoded.bytes.byteLength, error: err });
+        }
         throw err;
+      }
+      if (isLatest()) {
+        this._lastSaveError = null;
       }
       return { ok: true, bytes: encoded.bytes.byteLength, trimmedMeta: encoded.trimmedMeta };
     };
