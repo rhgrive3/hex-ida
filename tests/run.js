@@ -86,6 +86,20 @@ function encodeMockArm64Word(s) {
     const rd = Number(m[1]), rm = Number(m[2]);
     if (rd < 32 && rm < 32) return (0xaa0003e0 | ((rm & 0x1f) << 16) | (rd & 0x1f)) >>> 0;
   }
+  // REG-AUTO-FIXTURE-WORDS: automatic analysis reads the encoded instruction in
+  // the engine, so a fixture with only the text of MUL, SUB or CMP is rejected.
+  m = /^(mul|sub)\s+w(\d+),\s*w(\d+),\s*w(\d+)$/.exec(s);
+  if (m) {
+    const [rd, rn, rm] = [Number(m[2]), Number(m[3]), Number(m[4])];
+    if (rd < 31 && rn < 31 && rm < 31) {
+      return ((m[1] === 'mul' ? 0x1b007c00 : 0x4b000000) | (rm << 16) | (rn << 5) | rd) >>> 0;
+    }
+  }
+  m = /^cmp\s+w(\d+),\s*#(0x[0-9a-fA-F]+|\d+)$/.exec(s);
+  if (m) {
+    const rn = Number(m[1]), imm = Number(m[2]);
+    if (rn < 31 && imm < 4096) return (0x7100001f | (imm << 10) | (rn << 5)) >>> 0;
+  }
   return undefined;
 }
 
