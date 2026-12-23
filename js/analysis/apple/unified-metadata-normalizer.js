@@ -107,9 +107,9 @@ function compareBigInt(a, b) {
 }
 
 /**
- * Normalize a Map<bigint|string, T> or plain Record<string, T> into Map<bigint, T>.
+ * Check whether source is a non-empty Map with non-negative bigint keys and non-nullish values.
  * @param {unknown} source
- * @returns {Map<bigint, unknown>}
+ * @returns {source is Map<bigint, unknown>}
  */
 function isFastBigIntMap(source) {
   if (!(source instanceof Map) || source.size === 0) return false;
@@ -119,6 +119,11 @@ function isFastBigIntMap(source) {
   return true;
 }
 
+/**
+ * Normalize a Map<bigint|string, T> or plain Record<string, T> into Map<bigint, T>.
+ * @param {unknown} source
+ * @returns {Map<bigint, unknown>}
+ */
 function normalizeFnMap(source, allowDirectBigIntMap = false) {
   if (!source || typeof source !== 'object') return new Map();
   if (allowDirectBigIntMap && isFastBigIntMap(source)) return source;
@@ -388,6 +393,7 @@ class LazyUnifiedMethodMap extends Map {
     }
   }
 
+  /** @returns {MapIterator<[any, any]>} */
   *entries() {
     yield* super.entries();
     if (!this._backing || this._initialBackingCount === 0) return;
@@ -399,6 +405,7 @@ class LazyUnifiedMethodMap extends Map {
     }
   }
 
+  /** @returns {MapIterator<[any, any]>} */
   [Symbol.iterator]() {
     return this.entries();
   }
@@ -763,12 +770,39 @@ Object.defineProperty(LazyUnifiedClassRecord.prototype, '_methodCount', {
  *   },
  * }}
  */
+/**
+ * @typedef {object} CxxRttiClassLike
+ * @property {string} [className]
+ * @property {Array<string> | string} [namespacePath]
+ * @property {string} [shortClassName]
+ * @property {string} [shortName]
+ * @property {Array<string>} [baseClassNames]
+ * @property {Array<{ fnVa?: unknown, va?: unknown, address?: unknown, addr?: unknown, slotIndex?: number | null, isShared?: boolean, sharedOwners?: Array<string>, isPrimaryOwner?: boolean, methodName?: string, name?: string }>} [methods]
+ */
+/**
+ * @typedef {object} CxxRttiByFnLike
+ * @property {Function} [_forEachPrimaryDetailed]
+ * @property {Function} [_backingGet]
+ */
+/**
+ * @typedef {object} CxxRttiLinkLike
+ * @property {string} [primaryOwner]
+ * @property {boolean} [isShared]
+ * @property {number | null} [slotIndex]
+ * @property {Array<string>} [sharedOwners]
+ */
 export function normalizeUnifiedMetadata(opts = {}) {
+  /** @type {Record<string, unknown>} */
   const o = opts && typeof opts === 'object' ? opts : {};
+  /** @type {{ byFunction?: (Map<unknown, CxxRttiLinkLike> & CxxRttiByFnLike) | (Record<string, CxxRttiLinkLike> & CxxRttiByFnLike), classes?: Array<CxxRttiClassLike>, truncated?: boolean, completeness?: string } | null} */
   const cxxRtti = o.cxxRtti && typeof o.cxxRtti === 'object' ? o.cxxRtti : null;
+  /** @type {{ objc?: { classes?: Array<unknown>, categories?: Array<unknown> }, swift5?: { types?: Array<unknown> }, objcClasslist?: Array<unknown>, objcCatlist?: Array<unknown>, swiftTypes?: Array<unknown>, truncated?: boolean, completeness?: string } | null} */
   const objcSwift = o.objcSwift && typeof o.objcSwift === 'object' ? o.objcSwift : null;
+  /** @type {{ classes?: Array<unknown>, methodsByIMP?: Map<unknown, unknown> | Record<string, unknown>, types?: Array<unknown>, vtables?: Array<unknown>, truncated?: boolean, completeness?: string } | null} */
   const objcModel = o.objcModel && typeof o.objcModel === 'object' ? o.objcModel : null;
+  /** @type {{ types?: Array<Record<string, unknown>>, classes?: Array<Record<string, unknown>>, vtables?: Array<Record<string, unknown>>, truncated?: boolean, completeness?: string } | null} */
   const swiftModel = o.swiftModel && typeof o.swiftModel === 'object' ? o.swiftModel : null;
+  /** @type {{ funcs?: ArrayLike<bigint | number | string>, addrs?: ArrayLike<bigint | number | string>, names?: Array<string>, renames?: Map<string, string>, functionList?: (filter?: unknown, limit?: number) => Array<{ addr?: unknown, address?: unknown, va?: unknown, start?: unknown, name?: string }>, nameAt?: (addr: bigint | number | string) => string | null } | Array<unknown> | null} */
   const symbols = o.symbols && typeof o.symbols === 'object' ? o.symbols : null;
 
   const hasFastCxxRtti = Boolean(
@@ -778,6 +812,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
   );
 
   const classMap = new Map(); // classId -> internal builder
+  /** @type {Map<bigint, { fnVa: bigint, classId: string|null, className: string|null, language: 'cpp'|'objc'|'swift'|'symbol', methodName: string|null, slotIndex: number|null, isShared: boolean, sharedOwners: string[] }> & { _backingGet?: (va: bigint) => unknown }} */
   let methodsByFn = new Map(); // fnVa: bigint -> UnifiedMethodRef (or LazyUnifiedMethodMap)
   const partialReasonSet = new Set();
 

@@ -70,9 +70,25 @@ function defaultPermsForKind(kind) {
   return MANUAL_SEG_PERM.R | MANUAL_SEG_PERM.W;
 }
 
+/**
+ * @typedef {object} ManualSegmentEntry
+ * @property {bigint} startVa
+ * @property {bigint} endVa
+ * @property {number} byteLen
+ * @property {number} kind
+ * @property {number} elemSize
+ * @property {number} strEncoding
+ * @property {number} alignPow2
+ * @property {number} perms
+ * @property {number} flags
+ * @property {number} nameOff
+ * @property {number} offsetBaseRel
+ * @property {bigint | null} fileOffset
+ */
+
 export class ManualSegmentMap {
   constructor(options = {}) {
-    /** @type {Array<object>} sorted ascending by startVa, strictly non-overlapping */
+    /** @type {Array<ManualSegmentEntry>} sorted ascending by startVa, strictly non-overlapping */
     this.entries = [];
     this.maxSegments = options.maxSegments ?? MAX_MANUAL_SEGMENTS;
     this.archAdapter = options.archAdapter || null;

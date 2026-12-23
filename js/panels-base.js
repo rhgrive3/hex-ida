@@ -234,9 +234,9 @@ export function showFunctionSummary(app, row) {
   let name = null;
   const fn = sym.functionCount ? sym.functionAt(addr) : null;
   if (fn && fn.start >= region.vmAddr) {
-    startRow = Number((fn.start - region.vmAddr) / 4n);
+    startRow = Number((BigInt(fn.start) - BigInt(region.vmAddr)) / 4n);
     endRow = fn.end != null
-      ? Math.min(app.viewer.totalRows - 1, Number((fn.end - region.vmAddr) / 4n) - 1)
+      ? Math.min(app.viewer.totalRows - 1, Number((BigInt(fn.end) - BigInt(region.vmAddr)) / 4n) - 1)
       : app.viewer.totalRows - 1;
     name = sym.nameAt(fn.start);
   } else {
@@ -1624,6 +1624,11 @@ function openFunctionSurfaceOrToast(app, address, view = 'report', goal = app.la
  * ボタンには短い説明を添える。「フロー」「CFG」だけでは、押す前に何が
  * 出るのか分からないため。出せないものは消さずに、押せない理由を書く。
  */
+/**
+ * @param {object} app
+ * @param {bigint | number | null | undefined} addr
+ * @param {{ sheet?: { close: () => void } | null, goal?: unknown, exclude?: string[], primary?: string, title?: string }} [opts]
+ */
 function nextViewsRow(app, addr, { sheet, goal = null, exclude = [], primary = 'report', title } = {}) {
   /* 関数が特定できていない結果に、押せないボタンの列を出しても仕方がない。 */
   if (addr == null) return null;
@@ -1692,6 +1697,11 @@ function progressBox(parent, text) {
   };
 }
 
+/**
+ * @param {HTMLElement} parent
+ * @param {unknown} err
+ * @param {{ actionLabel?: string, onAction?: (() => void) | null }} [opts]
+ */
 function beginnerFailure(parent, err, { actionLabel, onAction } = {}) {
   console.error('[hex] analysis view failed', err);
   const box = el('div', 'beginner-empty');
@@ -1704,6 +1714,12 @@ function beginnerFailure(parent, err, { actionLabel, onAction } = {}) {
   return box;
 }
 
+/**
+ * @param {HTMLElement} parent
+ * @param {string} title
+ * @param {string} text
+ * @param {{ actionLabel?: string, onAction?: (() => void) | null }} [opts]
+ */
 function beginnerEmpty(parent, title, text, { actionLabel, onAction } = {}) {
   const box = el('div', 'beginner-empty');
   box.append(el('h4', null, title), para(text));
@@ -4892,7 +4908,7 @@ function comprehensionSection(app, c, sheet, region) {
         mono: true,
         onTap: () => {
           sheet.close();
-          const row = Number((s.address - region.vmAddr) / 4n);
+          const row = Number((BigInt(s.address) - BigInt(region.vmAddr)) / 4n);
           jumpToRegionRow(app, region, row);
         },
       }));
@@ -4925,7 +4941,7 @@ function comprehensionSection(app, c, sheet, region) {
             right: addrHex(h.address),
             onTap: () => {
               sheet.close();
-              const row = Number((h.address - region.vmAddr) / 4n);
+              const row = Number((BigInt(h.address) - BigInt(region.vmAddr)) / 4n);
               jumpToRegionRow(app, region, row);
             },
           }));
@@ -4986,7 +5002,7 @@ function functionAnalysisWindow(app, addr) {
   if (end != null && end > regionEnd) end = regionEnd;
   if (end != null && end <= start) return null;
   const endRow = end != null
-    ? Math.min(totalRows - 1, Number((end - region.vmAddr) / 4n) - 1)
+    ? Math.min(totalRows - 1, Number((BigInt(end) - BigInt(region.vmAddr)) / 4n) - 1)
     : Math.min(totalRows - 1, startRow + 2048);
   if (endRow < startRow) return null;
   return { region, start, end, startRow, endRow, function: null };

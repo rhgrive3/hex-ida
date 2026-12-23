@@ -1162,6 +1162,21 @@ function escapeRegExp(str) {
 /**
  * 疑似Cコードから目的・特定結果に関連する行インデックス（0始まり・昇順）を返す純粋関数。
  * オフセット・アドレス・文字列参照・シンボル呼び出し・対象レジスタ/変数への演算やストアを検出する。
+ *
+ * @param {unknown} pseudocode
+ * @param {{
+ *   goal?: unknown,
+ *   candidate?: unknown,
+ *   pinpoint?: unknown,
+ *   fields?: unknown,
+ *   addresses?: unknown,
+ *   offsets?: unknown,
+ *   registers?: unknown,
+ *   strings?: unknown,
+ *   symbols?: unknown,
+ *   functionAddr?: unknown,
+ *   [key: string]: unknown,
+ * }} [context]
  */
 export function findGoalHighlightLines(pseudocode, context = {}) {
   const entries = normalizePseudocodeEntries(pseudocode);

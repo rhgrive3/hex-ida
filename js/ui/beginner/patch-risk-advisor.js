@@ -201,7 +201,16 @@ function buildFailSafeResult(reasons, cautions, glossaryKeys) {
  *   `score: null`, `isFailSafe: true` rather than falsely claiming `LOW`.
  * - Scores are clamped to `0..100`.
  *
- * @param {object|null|undefined} evidence
+ * @param {{
+ *   instructions?: unknown[],
+ *   deobfOverlay?: Record<string, unknown>|null,
+ *   wasmHints?: Record<string, unknown>|null,
+ *   hasStackCanary?: boolean,
+ *   isSystemLibrary?: boolean,
+ *   xrefs?: Record<string, unknown>|unknown[]|null,
+ *   cfg?: Record<string, unknown>|null,
+ *   [key: string]: unknown,
+ * }|null|undefined} evidence
  * @returns {{
  *   level: 'LOW'|'MEDIUM'|'HIGH'|'UNKNOWN',
  *   score: number|null,
@@ -579,6 +588,7 @@ export function assessPatchRisk(evidence) {
     return buildFailSafeResult(reasons, cautions, glossaryKeys);
   }
 
+  /** @type {'LOW'|'MEDIUM'|'HIGH'|'UNKNOWN'} */
   let level = PATCH_RISK_LEVEL.LOW;
   if (clampedScore >= HIGH_RISK_THRESHOLD) {
     level = PATCH_RISK_LEVEL.HIGH;

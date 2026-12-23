@@ -119,6 +119,15 @@ function coverageBudgetNumber(value, fallback) {
  * constructing the browser UI.  The browser path and the regression harness
  * therefore share the exact same population, naming, window, completeness,
  * and knowledge-count logic.
+ * @param {{
+ *   sym?: import('./symbols.js').SymbolIndex | null,
+ *   maxFunctions?: number,
+ *   knowledgeLimit?: number,
+ *   fields?: import('./fields.js').FieldIndex | null,
+ *   knowledge?: { propagate?: Function } | null,
+ *   binaryHash?: string | null,
+ *   isCurrent?: () => boolean,
+ * }} [opts]
  */
 export async function buildRecognitionState({
   sym,
@@ -156,6 +165,7 @@ export async function buildRecognitionState({
     };
     if ((i & 8191) === 8191) await Promise.resolve();
   }
+  /** @type {Array<{ function: Record<string, unknown>, index: number, score: number, classification: { classification: unknown, confidence: number, evidence: unknown, hardSuppress: boolean }, knowledge?: { propagated?: boolean, ambiguous?: boolean, truncated?: boolean, candidate?: { names?: string[] }, confidence?: number, sourceId?: string | null } }>} */
   const ranked = rankApplicationFunctions(functions, () => ({ notKnownVendor: true }));
   const knowledgeCount = Math.min(limit, ranked.length);
   let knowledgeMatches = 0, knowledgeAmbiguous = 0;
@@ -356,36 +366,37 @@ export class App {
        英語の端末でもツールバーが日本語のままだった。 */
     setLang(this.prefs.lang || detectLang());
 
+    const $btn = (id) => /** @type {HTMLButtonElement | null} */ ($(id));
     this.dom = {
       app: $('app'),
       name: $('tb-name'),
       sub: $('tb-sub'),
-      open: $('btn-open'),
+      open: $btn('btn-open'),
       /* Welcome-screen open button. The titlebar's own Open is re-bound by the
          canonical UI bootstrap, so this one keeps its own id. */
-      open2: $('btn-open-welcome'),
-      sample: $('btn-sample'),
-      learn: $('btn-learn-2'),
-      help: $('btn-help'),
-      more: $('btn-more'),
+      open2: $btn('btn-open-welcome'),
+      sample: $btn('btn-sample'),
+      learn: $btn('btn-learn-2'),
+      help: $btn('btn-help'),
+      more: $btn('btn-more'),
       modeSwitch: $('mode-switch'),
-      explain: $('btn-explain'),
-      sections: $('btn-sections'),
-      investigate: $('btn-investigate'),
-      tools: $('btn-tools'),
-      functions: $('btn-functions'),
-      strings: $('btn-strings'),
-      struct: $('btn-struct'),
-      jump: $('btn-jump'),
-      overflow: $('btn-overflow'),
-      search: $('btn-search'),
-      select: $('btn-select'),
+      explain: $btn('btn-explain'),
+      sections: $btn('btn-sections'),
+      investigate: $btn('btn-investigate'),
+      tools: $btn('btn-tools'),
+      functions: $btn('btn-functions'),
+      strings: $btn('btn-strings'),
+      struct: $btn('btn-struct'),
+      jump: $btn('btn-jump'),
+      overflow: $btn('btn-overflow'),
+      search: $btn('btn-search'),
+      select: $btn('btn-select'),
       selbar: $('selbar'),
       selCount: $('sel-count'),
       selRange: $('sel-range'),
-      selAll: $('btn-sel-all'),
-      selCopy: $('btn-sel-copy'),
-      selDone: $('btn-sel-done'),
+      selAll: $btn('btn-sel-all'),
+      selCopy: $btn('btn-sel-copy'),
+      selDone: $btn('btn-sel-done'),
       addrCur: $('addr-cur'),
       addrRegion: $('addr-region'),
       addrRange: $('addr-range'),
@@ -401,11 +412,11 @@ export class App {
       stLeft: $('st-left'),
       stRight: $('st-right'),
       navHistory: $('nav-history'),
-      navBack: $('nav-back'),
-      navForward: $('nav-forward'),
+      navBack: $btn('nav-back'),
+      navForward: $btn('nav-forward'),
       navCrumbs: $('nav-crumbs'),
       integrityBanner: $('integrity-banner'),
-      fileInput: $('file-input'),
+      fileInput: /** @type {HTMLInputElement | null} */ ($('file-input')),
     };
 
     this.navigation = new NavigationHistory({
@@ -560,14 +571,17 @@ export class App {
   /** data-i18n が付いた要素の文言を、今の言語で入れ直す。 */
   applyLabels() {
     for (const node of document.querySelectorAll('[data-i18n]')) {
-      node.textContent = t(node.dataset.i18n);
+      const el = /** @type {HTMLElement} */ (node);
+      el.textContent = t(el.dataset.i18n);
     }
     for (const node of document.querySelectorAll('[data-i18n-aria]')) {
-      node.setAttribute('aria-label', t(node.dataset.i18nAria));
+      const el = /** @type {HTMLElement} */ (node);
+      el.setAttribute('aria-label', t(el.dataset.i18nAria));
     }
     for (const node of document.querySelectorAll('[data-i18n-html]')) {
-      node.replaceChildren();
-      const lines = t(node.dataset.i18nHtml).split('\n');
+      const el = /** @type {HTMLElement} */ (node);
+      el.replaceChildren();
+      const lines = t(el.dataset.i18nHtml).split('\n');
       lines.forEach((line, i) => {
         if (i) node.append(document.createElement('br'));
         node.append(document.createTextNode(line));
@@ -639,13 +653,16 @@ export class App {
     this.dom.sample.addEventListener('click', () => this.openSample(), listenerOpts);
     this.dom.learn.addEventListener('click', () => showLearn(this), listenerOpts);
     this.dom.fileInput.addEventListener('change', (e) => {
-      const f = e.target.files && e.target.files[0];
-      e.target.value = '';
+      const input = /** @type {HTMLInputElement | null} */ (e.target);
+      if (!input) return;
+      const f = input.files && input.files[0];
+      input.value = '';
       if (f) this.openFile(f);
     }, listenerOpts);
 
     this.dom.modeSwitch.addEventListener('click', (e) => {
-      const b = e.target.closest('.seg');
+      const target = /** @type {Element | null} */ (e.target);
+      const b = target && typeof target.closest === 'function' ? /** @type {HTMLElement | null} */ (target.closest('.seg')) : null;
       if (b) this.setMode(b.dataset.mode);
     }, listenerOpts);
 
@@ -664,7 +681,9 @@ export class App {
      * 中身は同じボタンをそのまま押すので、有効・無効の扱いは 1 か所のままになる。
      */
     this.dom.overflow.addEventListener('click', (e) => {
-      const r = e.currentTarget.getBoundingClientRect();
+      const cur = /** @type {Element | null} */ (e.currentTarget);
+      if (!cur || typeof cur.getBoundingClientRect !== 'function') return;
+      const r = cur.getBoundingClientRect();
       const item = (el2) => ({
         label: el2.textContent,
         disabled: el2.disabled,
@@ -683,11 +702,15 @@ export class App {
     this.dom.selAll.addEventListener('click', () => this.viewer.selectAllRows(), listenerOpts);
     this.dom.selDone.addEventListener('click', () => this.viewer.clearRange(), listenerOpts);
     this.dom.selCopy.addEventListener('click', (e) => {
-      const r = e.currentTarget.getBoundingClientRect();
+      const cur = /** @type {Element | null} */ (e.currentTarget);
+      if (!cur || typeof cur.getBoundingClientRect !== 'function') return;
+      const r = cur.getBoundingClientRect();
       rangeCopyMenu(this, r.left + r.width / 2, r.top);
     }, listenerOpts);
     this.dom.more.addEventListener('click', (e) => {
-      const r = e.currentTarget.getBoundingClientRect();
+      const cur = /** @type {Element | null} */ (e.currentTarget);
+      if (!cur || typeof cur.getBoundingClientRect !== 'function') return;
+      const r = cur.getBoundingClientRect();
       const needFile = (fn) => () => (this.store.get('fileInfo') ? fn() : toast(t('err.openFirst')));
       menu([
         { label: t('file.title') + '…', action: needFile(() => showFileInfo(this)) },
@@ -875,14 +898,15 @@ export class App {
   }
 
   setBusy(on, text) {
-    const dom = this.dom || {};
-    if (dom.loading) dom.loading.hidden = !on;
-    if (text && dom.loadingText) dom.loadingText.textContent = text;
-    dom.app?.setAttribute?.('aria-busy', on ? 'true' : 'false');
+    /** @type {{ loading?: HTMLElement | null, loadingText?: HTMLElement | null, loadingMeta?: HTMLElement | null, app?: HTMLElement | null } | null} */
+    const dom = this.dom || null;
+    if (dom?.loading) dom.loading.hidden = !on;
+    if (text && dom?.loadingText) dom.loadingText.textContent = text;
+    dom?.app?.setAttribute?.('aria-busy', on ? 'true' : 'false');
     if (on) {
       if (!this._busyStartedAt) this._busyStartedAt = Date.now();
       // 長い読み込みでも「止まっていない」と分かるように、経過秒数を出す。
-      if (!this._busyTimer && dom.loadingMeta && typeof setInterval === 'function') {
+      if (!this._busyTimer && dom?.loadingMeta && typeof setInterval === 'function') {
         const tick = () => {
           const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000);
           if (sec < 2) { dom.loadingMeta.textContent = ''; return; }
@@ -890,15 +914,16 @@ export class App {
           dom.loadingMeta.textContent = sec >= 6 ? elapsed + ' · ' + t('status.slowHint') : elapsed;
         };
         tick();
-        this._busyTimer = setInterval(tick, 1000);
-        this._busyTimer?.unref?.();
+        const timer = setInterval(tick, 1000);
+        this._busyTimer = timer;
+        if (timer && typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') timer.unref();
       }
       return;
     }
     if (this._busyTimer) clearInterval(this._busyTimer);
     this._busyTimer = null;
     this._busyStartedAt = 0;
-    if (dom.loadingMeta) dom.loadingMeta.textContent = '';
+    if (dom?.loadingMeta) dom.loadingMeta.textContent = '';
   }
 
   _applySymbolRenames(entries, { replace = false } = {}) {
@@ -1133,7 +1158,8 @@ export class App {
   updateModeUI() {
     const mode = this.store.get('displayMode');
     for (const b of this.dom.modeSwitch.querySelectorAll('.seg')) {
-      b.setAttribute('aria-selected', String(b.dataset.mode === mode));
+      const el = /** @type {HTMLElement} */ (b);
+      el.setAttribute('aria-selected', String(el.dataset.mode === mode));
     }
     this.dom.colhead.classList.toggle('mode-asm-head', mode === 'asm');
     this.dom.colhead.classList.toggle('mode-hex-head', mode === 'hex');

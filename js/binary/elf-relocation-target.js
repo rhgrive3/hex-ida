@@ -59,7 +59,7 @@ const X86_64_RELOCATION_FIELD_BYTES = new Map([
 // storage field. COPY is size-dependent, so it has no type-fixed width authority
 // here; dynamic consumers prove it from symbol st_size. Unallocated/reserved codes
 // are not present and therefore fail closed for this recognized machine.
-const AARCH64_RELOCATION_FIELD_BYTES = new Map([
+const AARCH64_RELOCATION_FIELD_BYTES = new Map(/** @type {ReadonlyArray<[number, bigint]>} */ ([
   [0, 0n], [256, 0n], // R_AARCH64_NONE (both encodings are specified)
   [257, 8n], [258, 4n], [259, 2n], // ABS64/32/16
   [260, 8n], [261, 4n], [262, 2n], // PREL64/32/16
@@ -81,7 +81,7 @@ const AARCH64_RELOCATION_FIELD_BYTES = new Map([
   [1031, 16n], // TLSDESC is a consecutive pair of pointer-sized values
   [1032, 8n],
   [1041, 8n], [1042, 8n], [1043, 16n], [1044, 8n],
-]);
+]));
 const X86_64_WORDCLASS_RELOCATIONS = new Set([
   6, // R_X86_64_GLOB_DAT
   7, // R_X86_64_JUMP_SLOT

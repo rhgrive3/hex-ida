@@ -39,11 +39,11 @@ export function x86VectorEncodingInfo(instruction){
   return Object.freeze({kind:'invalid',prefixKind:kind||null,vectorWidthBits:null,valid:false,maskRegister:null,zeroing:false});
 }
 
-const SIMD_VECTOR_PP=new Map([
+const SIMD_VECTOR_PP=new Map(/** @type {ReadonlyArray<[string, number|number[]]>} */ ([
   ['movaps',0],['movups',0],['movapd',1],['movupd',1],['movdqa',1],['movdqu',2],['movd',1],['movq',[1,2]],
   ['andps',0],['andpd',1],['pand',1],['orps',0],['orpd',1],['por',1],['xorps',0],['xorpd',1],['pxor',1],
   ...[...PACKED_ARITHMETIC.keys(),...PACKED_COMPARE.keys(),...PACKED_SHIFT.keys(),'pshufd','punpckldq','pandn'].map((name)=>[name,1]),
-]);
+]));
 
 const SIMD_LEGACY_PREFIX_BYTES=new Set([0x26,0x2e,0x36,0x3e,0x64,0x65,0x67]);
 

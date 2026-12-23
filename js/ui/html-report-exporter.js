@@ -220,11 +220,17 @@ const REPORT_SCRIPT = [
 /**
  * Generates an offline-complete, searchable single-file HTML investigation report.
  *
- * @param {object} [model] - Extended (§3.1) or minimal export-interop model.
- * @param {object} [options]
- * @param {number} [options.maxBytes=16777216] - UTF-8 byte budget (default 16 MiB).
- * @param {string|Date} [options.generatedAt] - Optional timestamp.
- * @param {string} [options.title] - Optional report title override.
+ * @param {{
+ *   fileInfo?: { name?: unknown, format?: unknown, arch?: unknown, bits?: unknown, sha256?: unknown },
+ *   binaryName?: unknown,
+ *   format?: unknown,
+ *   arch?: unknown,
+ *   bits?: unknown,
+ *   binarySha256?: unknown,
+ *   summary?: { functionCount?: unknown, classCount?: unknown, stringCount?: unknown, renameCount?: unknown, commentCount?: unknown, bookmarkCount?: unknown },
+ *   [key: string]: unknown,
+ * }} [model] - Extended (§3.1) or minimal export-interop model.
+ * @param {{ maxBytes?: number, generatedAt?: string|Date, title?: string, [key: string]: unknown }} [options]
  * @throws {RangeError} If a positive budget is smaller than MIN_HTML_REPORT_BYTES.
  * @returns {{ html: string, bytes: number, truncated: boolean, stats: object }}
  */

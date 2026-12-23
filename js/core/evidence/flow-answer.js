@@ -17,6 +17,7 @@ export const FLOW_ANSWER_SCHEMA = 'flow-answer/v1';
 export const FLOW_ANSWER_BUNDLE_SCHEMA = 'scpa-flow-answer-publication/v1';
 const family = owner => owner === 'semantic-ir' ? 'SemanticEvidence' : 'DataflowEvidence';
 
+/** @param {Record<string, any>} [options] */
 export async function assembleFlowAnswer({ plan, result, members, specializations, dispatchBounds, slices,
   frontier = [], investigation = null, world, assumptions, snapshotId, dependencies, work, readRange = null, isCurrent } = {}) {
   assertWorldScope(world); assertAssumptionSet(assumptions, world); assertScopedAnalysisWork(work);
@@ -259,6 +260,10 @@ export async function assembleFlowAnswer({ plan, result, members, specialization
   return { payload: deepFreeze(payload), graph, rootId: claim.id };
 }
 
+/**
+ * @param {Record<string, any>} bundle
+ * @param {Record<string, any>} [options]
+ */
 export async function publishFlowAnswer(bundle, { store, world, snapshotId, work, isCurrent } = {}) {
   assertWorldScope(world); assertScopedAnalysisWork(work);
   if (!store || typeof store.publish !== 'function') return { status: 'unsupported', reason: 'canonical-artifact-store-unavailable', exact: false };

@@ -338,6 +338,10 @@ export function tabPanel(tabbar, cls) {
   return root;
 }
 
+/**
+ * @param {unknown} title
+ * @param {{ subtitle?: unknown, className?: string }} [options]
+ */
 export function card(title, { subtitle, className = '' } = {}) {
   const root = h('section', ('ui-card ' + className).trim());
   if (title) root.append(h('h2', 'ui-card-title', title));
@@ -536,7 +540,19 @@ export function sectionTitle(title, detail) {
   return wrap;
 }
 
-export function listRow({ title, subtitle, meta, badge, action, onClick, mono = false, icon = null }) {
+/**
+ * @param {{
+ *   title?: unknown,
+ *   subtitle?: unknown,
+ *   meta?: unknown,
+ *   badge?: unknown,
+ *   action?: unknown,
+ *   onClick?: ((event: Event) => unknown) | null,
+ *   mono?: boolean,
+ *   icon?: unknown,
+ * }} [options]
+ */
+export function listRow({ title, subtitle, meta, badge, action, onClick, mono = false, icon = null } = {}) {
   const interactive = typeof onClick === 'function';
   const useButton = interactive && !action;
   const tag = useButton ? 'button' : 'div';

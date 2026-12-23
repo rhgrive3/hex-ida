@@ -400,7 +400,9 @@ class TieredSolverSession extends SolverSession {
           clearInterval(pollTimer);
         }
       }, 5);
-      pollTimer.unref?.();
+      if (pollTimer && typeof pollTimer === 'object' && 'unref' in pollTimer && typeof pollTimer.unref === 'function') {
+        pollTimer.unref();
+      }
       detachListeners.push(() => clearInterval(pollTimer));
     }
     const childSignal = hasCancelCallback
@@ -596,6 +598,26 @@ export class TieredBvBackend extends SolverBackend {
     const wideProvider = capabilityData(wide);
     super({ id, version, proofAuthority: PROOF_AUTHORITY.EXACT, isRemote: false, isWasm: false });
     Object.assign(this, values);
+    /** @type {number} */
+    this.maxBvWidth = values.maxBvWidth;
+    /** @type {number} */
+    this.exhaustiveMaxAssignments = values.exhaustiveMaxAssignments;
+    /** @type {number} */
+    this.exhaustiveMaxBvWidth = values.exhaustiveMaxBvWidth;
+    /** @type {number} */
+    this.maxConstraints = values.maxConstraints;
+    /** @type {number} */
+    this.maxExprNodes = values.maxExprNodes;
+    /** @type {number} */
+    this.maxExprDepth = values.maxExprDepth;
+    /** @type {number} */
+    this.maxVariables = values.maxVariables;
+    /** @type {number} */
+    this.maxClauses = values.maxClauses;
+    /** @type {number} */
+    this.maxDecisions = values.maxDecisions;
+    /** @type {number} */
+    this.maxPropagations = values.maxPropagations;
     this.timeoutMs = timeoutMs;
     this.deterministic = deterministic;
     this.narrowBackend = narrow;
@@ -609,11 +631,13 @@ export class TieredBvBackend extends SolverBackend {
   baseCapabilities() {
     const narrow = this._providerContracts.narrow;
     const wide = this._providerContracts.wide;
+    const narrowSorts = /** @type {readonly string[]} */ (narrow.contract.supportedSorts);
+    const wideSorts = /** @type {readonly string[]} */ (wide.contract.supportedSorts);
     return {
       ...super.baseCapabilities(),
-      supportedSorts: Object.freeze([...new Set([...narrow.contract.supportedSorts, ...wide.contract.supportedSorts])].sort()),
+      supportedSorts: Object.freeze([...new Set([...narrowSorts, ...wideSorts])].sort()),
       supportedLogic: 'QF_BV',
-      maxBvWidth: Math.min(this.maxBvWidth, wide.contract.maxBvWidth),
+      maxBvWidth: Math.min(this.maxBvWidth, Number(wide.contract.maxBvWidth)),
       supportsIncremental: false,
       supportsCancellation: true,
       supportsModelExtraction: true,
