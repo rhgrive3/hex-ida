@@ -155,8 +155,7 @@ V group(const Hit& r,U mode) {
   return (V(r.flags)<<32)+(V(r.stride)<<16)+(r.flags==3 && r.stride?r.start%r.stride:0);
 }
 
-void sort_hits(Hit* t,U n,U mode) {
-  auto before=[mode](const Hit& x,const Hit& y) {
+bool hit_before(const Hit& x,const Hit& y,U mode) {
     const V a=group(x,mode), b=group(y,mode);
     if (a!=b) return a<b;
     if (mode==2) {
@@ -167,7 +166,10 @@ void sort_hits(Hit* t,U n,U mode) {
     if ((mode==7 || mode==9) && x.len!=y.len) return x.len<y.len;
     if (mode==1 && x.flags!=y.flags) return x.flags<y.flags;
     return x.index<y.index;
-  };
+}
+
+void sort_hits(Hit* t,U n,U mode) {
+  auto before=[mode](const Hit& x,const Hit& y) { return hit_before(x,y,mode); };
   auto sift=[&](U at,U count) {
     const auto row=t[at];
     while (2*at+1<count) {
@@ -189,13 +191,41 @@ void sort_hits(Hit* t,U n,U mode) {
   }
 }
 
-bool merge_hits(U* p,U words,U n,U mode,U width) {
-  if (1ull+6ull*n!=words || (mode==6 && width!=4 && width!=8)) return false;
-  auto* t=reinterpret_cast<Hit*>(p+1);
-  sort_hits(t,n,mode);
-  U used=0;
-  V end=0;
-  for (U i=0;i<n;++i) {
+// Merge only the safe prefix of two sorted pages. An exhausted page may
+// have a successor with a key before the opposite page's remaining keys.
+bool hit_order(U* p,U words,U n,U mode,bool merge) {
+  if (!(mode==1 || mode==2 || (mode>=6 && mode<=9))) return false;
+  if (!merge) {
+    if (6ull*n!=words) return false;
+    sort_hits(reinterpret_cast<Hit*>(p),n,mode);
+    return true;
+  }
+  if (2ull+12ull*n!=words || !p[0] || p[0]>=n) return false;
+  auto* rows=reinterpret_cast<Hit*>(p+2);
+  const U split=p[0];
+  U i=0,j=split;
+  while (i<split && j<n) {
+    const U out=n+i+j-split;
+    rows[out]=hit_before(rows[j],rows[i],mode) ? rows[j++] : rows[i++];
+  }
+  p[0]=i;
+  p[1]=j-split;
+  return true;
+}
+
+// The streaming form receives globally sorted hits, with the preceding
+// unfinished row first. Retain the unrounded 64-bit end across boundaries:
+// a merged vtable's integer entry count alone cannot represent that end.
+bool merge_hits(U* p,U words,U n,U mode,U width,bool streaming=false) {
+  const U header=streaming?6:1;
+  if (header+6ull*n!=words || mode<6 || mode>9 || (mode==6 && width!=4 && width!=8)) return false;
+  auto* t=reinterpret_cast<Hit*>(p+header);
+  if (!streaming) sort_hits(t,n,mode);
+  const bool final=!streaming || p[3];
+  U used=streaming ? p[2] : 0;
+  if (streaming && (used>1 || used>=n)) return false;
+  V end=used ? (V(p[5])<<32)|p[4] : 0;
+  for (U i=used;i<n;++i) {
     const auto row=t[i];
     const U unit=mode==6 ? (row.flags&8 ? 4 : width) : (row.flags==3 ? row.stride : row.elem);
     const V next=row.start+V(row.len)*(mode==6 ? unit : 1);
@@ -217,13 +247,19 @@ bool merge_hits(U* p,U words,U n,U mode,U width) {
     t[used++]=row;
     end=next;
   }
-  if (mode<8) sort_hits(t,used,mode-5);
-  if (mode==7) for (U i=0;i<used;++i) {
+  if (streaming) {
+    p[2]=!final;
+    p[3]=mode<8 ? mode-5 : 0;
+    p[4]=U(end);
+    p[5]=U(end>>32);
+  } else if (mode<8) sort_hits(t,used,mode-5);
+  const U complete=used-!final;
+  if (mode==7) for (U i=0;i<complete;++i) {
     const U unit=t[i].flags==3 ? t[i].stride : t[i].elem;
     if (!unit) return false;
     t[i].elem=t[i].len/unit;
   }
-  p[0]=used;
+  p[0]=complete;
   return true;
 }
 // One request spans multiple input blocks. Return only selected hits, and
@@ -307,6 +343,8 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 6: case 7: case 8: case 9:
       ok=merge_hits(p,words,n,cmd,flags); break;
     case 11: ok=field_access(p,words,n,flags); break;
+    case 12: case 13: ok=hit_order(p,words,n,flags,cmd==13); break;
+    case 14: if (words>=6) ok=merge_hits(p,words,n,flags,p[1],true); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;
       const auto* roles=reinterpret_cast<const uint8_t*>(p+5);

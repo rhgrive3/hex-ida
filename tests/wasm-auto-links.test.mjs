@@ -156,3 +156,38 @@ test('REG-AUTO-SCAN sparse, invalid and empty edges retain original SCC identiti
     assert.equal(autoRoleCounts(native.role).recursiveCount,manual.role.filter(v=>v===4).length);
   }
 });
+
+test('REG-AUTO-SCAN dense constant runs exceed a single 8 MiB lease, without truncation or reordering',async()=>{
+  const {autoMerge,CONSTANT}=await import('../js/analysis/auto-scan-merge.js');
+  const n=350000;
+  const input=Array.from({length:n},(_,i)=>({
+    startOff:(n-1-i)*20,byteLen:16,kind:1,elemSize:4,stride:0,
+  }));
+  const result=autoMerge(input,CONSTANT);
+  assert.equal(result.length,n);
+  assert.ok(result.every((r,i)=>r===input[n-1-i] && r.startOff===20*i && r.elementCount===4));
+});
+
+test('REG-AUTO-SCAN carries unfinished intervals and stable duplicate winners across scratch windows',async()=>{
+  const {autoMerge,VTABLE,CONSTANT,JUMP,RMW}=await import('../js/analysis/auto-scan-merge.js');
+  const n=16384;
+  const ct=(startOff,byteLen)=>({startOff,byteLen,kind:3,stride:12,elemSize:4});
+  const runs=Array.from({length:n*2+1},(_,i)=>ct(i*12,36));
+  const merged=autoMerge([ct(4,36),...runs.reverse()],CONSTANT);
+  assert.equal(merged.length,2);
+  assert.equal(merged[0].elementCount,2*n+3);
+  assert.equal(merged[0].byteLen,(2*n+3)*12);
+  assert.equal(merged[1].startOff,4);
+  const vt=(vtableOff,entryCount,flags)=>({vtableOff,entryCount,flags});
+  // The second page starts at 16. The first page's true end is 17 even
+  // though its two whole entries would suggest an end of 16.
+  const tables=[vt(0,2,1),...Array(n-1).fill(vt(1,2,0)),vt(16,3,2)];
+  assert.deepEqual(autoMerge(tables,VTABLE,8),[{...vt(0,5,3),pacStripped:true}]);
+  const jumps=[{brOff:8,flags:7},...Array(n-1).fill({brOff:8,flags:1}),{brOff:8,flags:11}];
+  assert.equal(autoMerge(jumps,JUMP)[0],jumps[0]);
+  const pair=flags=>({loadOff:4,storeOff:16,flags});
+  // This preference is not associative. Reducing the second page first
+  // would discard the flag-1 hit and incorrectly retain the first page.
+  const pairs=[...Array(n).fill(pair(14)),pair(1),pair(6)];
+  assert.deepEqual(autoMerge(pairs,RMW),[pairs.at(-1)]);
+});
