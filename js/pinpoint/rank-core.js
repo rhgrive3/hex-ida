@@ -42,6 +42,7 @@ import {
 import {
   verifyFieldAccessesBatch,
 } from './verify-adapter.js';
+import { autoVerificationAllowed } from '../analysis/auto-control-wasm.js';
 import { autoSlotProof, autoPickMethods, autoDeepProof } from '../analysis/auto-accessors-wasm.js';
 import {
   verifyFunctionHandlesField,
@@ -184,13 +185,21 @@ function isCancellationError(err) {
     || err.reason === 'cancelled';
 }
 
-function isBudgetExhausted(budget) {
+function isBudgetExhausted(o, deepIndex = -1) {
+  if (o.autoWasm) return !autoVerificationAllowed(o.budget, false, deepIndex, o.maxDeepChecks);
+  if (deepIndex >= 0) {
+    const cap = Number.isSafeInteger(o.maxDeepChecks) && o.maxDeepChecks >= 0
+      ? o.maxDeepChecks : DEFAULT_MAX_DEEP_CHECKS;
+    if (deepIndex >= cap) return true;
+  }
+  const budget = o.budget;
   if (!budget || budget.left == null) return false;
   return !(budget.left > 0);
 }
 
-function chargeBudget(budget, n = 1) {
-  if (budget && budget.left != null) budget.left -= n;
+function chargeBudget(o) {
+  if (o.autoWasm) { autoVerificationAllowed(o.budget, true); return; }
+  if (o.budget && o.budget.left != null) o.budget.left -= 1;
 }
 
 function stripHeavyIrRefs(item) {
@@ -554,9 +563,9 @@ function makeDefaultDeepVerifier(o, fields) {
       pick = pickMethodsToRead(methods, goal, 3);
     }
     for (const m of pick) {
-      if (m.addr == null || isBudgetExhausted(o.budget)) continue;
+      if (m.addr == null || isBudgetExhausted(o)) continue;
       if (typeof o.isCancelled === 'function' && o.isCancelled()) break;
-      chargeBudget(o.budget, 1);
+      chargeBudget(o);
       const model = await o.analyze(m.addr, endOf(m.addr));
       if (!model) continue;
       const use = o.autoWasm ? autoDeepProof(model, m.addr, offset)
@@ -657,9 +666,6 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
   const onProgress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
   const budget = o.budget || null;
-  const maxDeepChecks = Number.isSafeInteger(o.maxDeepChecks) && o.maxDeepChecks >= 0
-    ? o.maxDeepChecks
-    : DEFAULT_MAX_DEEP_CHECKS;
 
   let checked = 0;
   let aborted = false;
@@ -675,7 +681,7 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
 
   // ── フェーズ A: 全候補（recallLane / C++ 含む）の安いアクセサ証明を WASM バッチ 1 回で実行 ──
   const hasAccessorInput = ranked.some((c) => c && (c.accessors?.getter || c.accessors?.setter));
-  if (!isCancelled() && !isBudgetExhausted(budget) && o.skipAccessorBatch !== true && hasAccessorInput) {
+  if (!isCancelled() && !isBudgetExhausted(o) && o.skipAccessorBatch !== true && hasAccessorInput) {
     const batchFn = typeof o.verifyAccessorsBatch === 'function'
       ? o.verifyAccessorsBatch
       : verifyFieldAccessesBatch;
@@ -686,11 +692,11 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
         ? {
           ...baseCtx,
           analyze: async (addr, ...rest) => {
-            if (isBudgetExhausted(budget)) {
+            if (isBudgetExhausted(o)) {
               budgetExhausted = true;
               return null;
             }
-            chargeBudget(budget, 1);
+            chargeBudget(o);
             return rawAnalyze(addr, ...rest);
           },
         }
@@ -719,7 +725,7 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
         diagnostics.push({ phase: 'verify-accessor-batch', message: String(err?.message || err) });
       }
     }
-  } else if (isBudgetExhausted(budget)) {
+  } else if (isBudgetExhausted(o)) {
     budgetExhausted = true;
   }
 
@@ -742,7 +748,7 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
         aborted = true;
         break;
       }
-      if (isBudgetExhausted(budget) || deepChecks >= maxDeepChecks) {
+      if (isBudgetExhausted(o, deepChecks)) {
         budgetExhausted = true;
         break;
       }
@@ -750,7 +756,7 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
       const next = contenders[0].candidate;
       deepChecked.add(next.key);
       deepChecks++;
-      chargeBudget(budget, 1);
+      chargeBudget(o);
       onProgress({ phase: 'verify', done: checked, all: checked + contenders.length });
 
       const beforeLen = Array.isArray(next.evidence) ? next.evidence.length : 0;

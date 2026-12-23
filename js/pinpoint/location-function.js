@@ -7,6 +7,7 @@
  * field のランキング核（pinpointField / narrowedPriorCount / byRecallLane / bestVerdict）は
  * js/pinpoint/rank-core.js へ単一化済みのため、ここには含めない。
  */
+import { autoVerificationAllowed } from '../analysis/auto-control-wasm.js';
 import { wasmVerifyCandidate } from '../analysis/auto-verify-wasm.js';
 import { analyzeCryptoInsnDensity } from '../analysis/crypto-entropy.js';
 import { scanArm64RmwFields, classifyArm64Behavior, inferArm64Abi, fingerprintArm64Func } from '../analysis/wasm-suite.js';
@@ -78,12 +79,14 @@ function isCancellationError(err) {
 }
 
 function spent(o) {
+  if (o.autoWasm) return !autoVerificationAllowed(o.budget);
   const b = o.budget;
   if (!b) return false;
   return !(b.left > 0);
 }
 
 function charge(o, n) {
+  if (o.autoWasm) { autoVerificationAllowed(o.budget, true); return; }
   if (o.budget && o.budget.left != null) o.budget.left -= (n || 1);
 }
 

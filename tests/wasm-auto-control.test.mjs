@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createAutoControl } from '../js/analysis/auto-control-wasm.js';
+import { autoVerificationAllowed, createAutoControl } from '../js/analysis/auto-control-wasm.js';
 import { requireAutoBatch } from '../js/core/wasm-auto-batch.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import { autoAnalyze } from '../js/auto.js';
@@ -49,6 +49,33 @@ test('interleaved reports keep purses separate, including fractional limits and 
   assert.equal(y.stats.pinpointUsed, 1);
   assert.equal(y.stats.pinpointBudget, 480);
   assert.deepEqual(x.stats.pinpointModes, { field: 1, location: 0, function: 1 });
+});
+
+test('per-check debits stay in WASM and cannot overdraw a fractional mode limit', () => {
+  const control = createAutoControl({ ...inputs, pinpointBudget: 2, pinpointFieldBudget: 0.25 }, 1);
+  const r = report();
+  control.order([], r);
+  const next = control.begin([1]);
+  const field = next().budget;
+  assert.equal(autoVerificationAllowed(field, true, 0, 0), false);
+  assert.equal(field.left, 0.25);
+  assert.equal(autoVerificationAllowed(field, true, 0, 1), true);
+  assert.equal(field.left, 0);
+  assert.equal(autoVerificationAllowed(field, true), false);
+  const location = next(null, field.left).budget;
+  assert.equal(location.left, 1.75);
+  assert.equal(autoVerificationAllowed(location, false, 48), false);
+  assert.equal(autoVerificationAllowed(location, false, 47), true);
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => autoVerificationAllowed(location, true),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'auto_control' });
+    assert.equal(location.left, 1.75);
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
 });
 
 test('confirmed fields short-circuit, ties need independent verification, unusable alternatives stay out', () => {

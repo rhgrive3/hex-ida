@@ -130,6 +130,22 @@ export function createAutoControl(o, goalCount) {
   };
 }
 
+// A negative deep index denotes an ordinary check, outside the deep cap.
+// The budget object belongs to the caller and never aliases engine memory.
+export function autoVerificationAllowed(budget, consume = false, deepIndex = -1, maxDeep = undefined) {
+  const left = budget?.left;
+  const args = [left ?? Infinity, Number(consume), deepIndex, typeof maxDeep === 'number' ? maxDeep : NaN];
+  const bytes = (HEADER + args.length) * 8;
+  const result = requireAutoBatch('auto_control', 'hex_auto_control', bytes, (run, buffer, ptr) => {
+    const row = new Float64Array(buffer, ptr + HEADER * 8, args.length);
+    row.set(args);
+    if (run(ptr, bytes, 6, 1) !== 0) return null;
+    return { left: row[0], allowed: !!row[1] };
+  });
+  if (consume && left != null && result.allowed) budget.left = result.left;
+  return result.allowed;
+}
+
 export function assertAutoEngine() {
   createAutoControl({}, 0);
 }

@@ -6,7 +6,7 @@ namespace hex::runtime { Arena* shared_scratch_arena(); }
 namespace {
 // Snapshots cross async worker calls, so no addresses in the shared arena
 // survive an invocation. Layout is shared with auto-control-wasm.js.
-enum Command { Init, Order, Step, Finalize, Targets, DeepOrder };
+enum Command { Init, Order, Step, Finalize, Targets, DeepOrder, VerifyBudget };
 enum Slot {
   Total, PerGoal, Field, Location, Function, DeepLimit, Enabled, Classes, Shapes,
   Rtti, HasRanked, Remaining, GoalLeft, Next, Issued, Returned, Hint, Best,
@@ -108,6 +108,18 @@ HexStatus hex_auto_control(double* s, uint32_t bytes, uint32_t cmd, uint32_t n) 
   if (!valid(s, bytes)) return HEX_ERR_INVALID_ARG;
   const unsigned slots = bytes / 8 - kHeader;
   double* data = s + kHeader;
+  if (cmd == VerifyBudget) {
+    // One verification request. A fractional final unit is usable, but the
+    // debit must not consume units reserved for the next mode or goal.
+    if (n != 1 || slots != 4 || !(data[1] == 0 || data[1] == 1))
+      return HEX_ERR_INVALID_ARG;
+    const double cap = data[3] >= 0 && data[3] <= 9007199254740991. &&
+                       __builtin_floor(data[3]) == data[3] ? data[3] : 48;
+    const bool allowed = data[0] > 0 && data[2] < cap;
+    if (allowed && data[1]) data[0] = sub(data[0], 1);
+    data[1] = allowed;
+    return HEX_OK;
+  }
   if (cmd == Targets) {
     if (n > 12 * kGoals + 64 || slots != 3 * n + 1) return HEX_ERR_INVALID_ARG;
     double* selected = data + 2 * n;
