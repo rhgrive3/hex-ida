@@ -49,8 +49,8 @@ int main() {
   std::memset(data,0,sizeof(data));
   data[2]=4; data[3]=32; data[4]=8; data[5]=48|2;
   data[6]=8; data[7]=1;
-  assert(hex_auto_structure(data,47,15,2,2,64)<0);
-  assert(hex_auto_structure(data,48,15,2,2,64)==0);
+  assert(hex_auto_structure(data,52,15,2,2,64)<0);
+  assert(hex_auto_structure(data,56,15,2,2,64)==0);
   assert(data[0]==4 && data[2]==0 && data[3]==8 && data[4]==32 && data[5]==48);
   assert(hex_auto_structure(data,8,15,0,200001,64)<0);
   assert(hex_auto_structure(data,8,16,3,0,0)<0);
