@@ -295,20 +295,21 @@ function renderGoalSummaryBanner(summary, highlightLines, onJumpToHighlight) {
   }
   banner.append(topRow);
 
-  const headline = el('div', 'goal-summary-headline', summary.headline);
+  const [primary, ...details] = summary.evidence;
+  const headline = el('div', 'goal-summary-headline', primary);
   if (headline.style) {
     headline.style.fontWeight = '600';
-    headline.style.marginBottom = summary.bullets.length ? '6px' : '0';
+    headline.style.marginBottom = details.length ? '6px' : '0';
   }
-  banner.append(headline);
+  if (primary) banner.append(headline);
 
-  if (summary.bullets.length) {
+  if (details.length) {
     const ul = el('ul', 'goal-summary-list');
     if (ul.style) {
       ul.style.margin = '0';
       ul.style.paddingLeft = '18px';
     }
-    for (const item of summary.bullets) {
+    for (const item of details) {
       ul.append(el('li', 'goal-summary-item', item));
     }
     banner.append(ul);

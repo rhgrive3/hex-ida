@@ -3977,19 +3977,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       topRow.append(badge);
     }
     banner.append(topRow);
-    const headline = h('div', 'goal-summary-headline', summary.headline);
+    const [primary, ...details] = summary.evidence;
+    const headline = h('div', 'goal-summary-headline', primary);
     if (headline.style) {
       headline.style.fontWeight = '600';
-      headline.style.marginBottom = summary.bullets.length ? '6px' : '0';
+      headline.style.marginBottom = details.length ? '6px' : '0';
     }
-    banner.append(headline);
-    if (summary.bullets.length) {
+    if (primary) banner.append(headline);
+    if (details.length) {
       const ul = h('ul', 'goal-summary-list');
       if (ul.style) {
         ul.style.margin = '0';
         ul.style.paddingLeft = '18px';
       }
-      for (const item of summary.bullets) {
+      for (const item of details) {
         ul.append(h('li', 'goal-summary-item', item));
       }
       banner.append(ul);
@@ -5233,7 +5234,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           title: goalSummary.goalLabel
             ? text(`目的との関連: ${goalSummary.goalLabel}`, `Goal context: ${goalSummary.goalLabel}`)
             : text('目的検索の根拠', 'Goal investigation evidence'),
-          subtitle: [goalSummary.headline, ...goalSummary.bullets].filter(Boolean).join(' · '),
+          subtitle: goalSummary.evidence.join(' · '),
           badge: evidenceBadge(goalVerdict),
         }));
       }
@@ -5293,7 +5294,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               title: goalSummary.goalLabel
                 ? text(`目的との関連: ${goalSummary.goalLabel}`, `Goal context: ${goalSummary.goalLabel}`)
                 : text('目的検索の根拠', 'Goal investigation evidence'),
-              subtitle: [goalSummary.headline, ...goalSummary.bullets].filter(Boolean).join(' · '),
+              subtitle: goalSummary.evidence.join(' · '),
               badge: evidenceBadge(goalVerdict),
             }));
           }

@@ -499,6 +499,27 @@ if (!pw) {
         assert.match(await rows.first().innerText(), /_apply_damage/);
       });
 
+      await check(`${name}: REG-UI-VERDICT-EVIDENCE: ambiguous function matches keep their label without a fabricated field`, async () => {
+        await page.evaluate(addr => {
+          const targetAddr = BigInt(addr);
+          window.__app.lastGoalContext = {
+            targetAddr,
+            goal: { text: '合計', free: true },
+            pinpoint: { verdict: 'ambiguous', top: { addr: targetAddr, name: '_sum_to' } },
+          };
+        }, fn);
+        try {
+          await go(`/function/${fn}/pseudocode`);
+          const banner = page.locator('.goal-candidate-summary');
+          assert.equal(await banner.locator('.goal-summary-verdict').innerText(), '候補あり');
+          const message = await banner.innerText();
+          assert.doesNotMatch(message, /sum_to から/);
+          assert.equal(message.split('候補あり').length - 1, 1);
+        } finally {
+          await page.evaluate(() => { window.__app.lastGoalContext = null; });
+        }
+      });
+
       await check(`${name}: REG-UI-DIFF: the file picker is in the empty state`, async () => {
         await go('/diff');
         await page.locator('[data-screen="diff"] .ui-empty-state').waitFor();
