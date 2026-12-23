@@ -39,6 +39,11 @@ syntactically valid and carries no loss flag, G-RECOMPILE counts it as a
 success. Relevant to #10016 (NEON lowering): accepting more NEON functions
 must not route them into this silent path.
 
+Status: fixed in source (REG-IV-S1-VEC128-RETURN, `test_vec128_return_inference`).
+Still open: a function that only returns a zero vector (`movi v0.2d,#0; ret`)
+stays `void`, because the zero does not say whether the result is a scalar or a
+vector.
+
 ### S2. 64-bit loop-carried values narrowed to 32 bits (rotating PHI)
 `f_loop_phi_{2,14}` at -O1/-O2. Fixture: `f_loop_phi_2_O1`.
 ```c
@@ -53,6 +58,12 @@ decompiled returns `0`. The output declares `uint32_t a1, a2, a3` and
 `uint32_t` PHI temporaries: the width of the PHI web is taken from the
 32-bit loop counter that shares the web. Overlaps CFG/PHI work only in the
 loop shape; the defect is type inference of the PHI web.
+
+Status: `f_loop_phi_2` is fixed in source (REG-IV-S2-PHI-WIDTH,
+`test_rotating_phi_keeps_64_bit_params`). Still open: the reduced fixture
+`f_loop_phi_2_O1` only returns the PHI. RET does not show the result width, and
+Case A of `test_phi_join_and_bidirectional_propagation` fixes the 32-bit typing
+for that shape. Changing it needs a reviewed contract change.
 
 ### S3. Pointer return dropped (`T *` → `void`)
 `f_memory_alias_{3,4,5}` at -O1. Fixture: `f_memory_alias_5_O1`.

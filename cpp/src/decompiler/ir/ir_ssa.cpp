@@ -9886,6 +9886,71 @@ HexStatus build_arm64_ssa(
         if (pieces.count == count) out->fp_returns[b] = pieces;
       }
     }
+    // REG-IV-S1-VEC128-RETURN (independent-verify FINDINGS S1): a full Q0
+    // result was not a return candidate, so DCE deleted the whole body:
+    //   add v2.4s,v1.4s,v0.4s; mla v2.4s,v1.4s,v0.4s; mov v0.16b,v2.16b; ret
+    // became `void f(uint64_t a1) { return; }` without any loss flag.
+    // f_simd_1(v0=0, v1=1) must return v0=1. Accept only when no X0 result
+    // competes and every RET reaches a 128-bit definition of V0 that nothing
+    // else consumes. `ldr q0,[x1]; str q0,[x0]; ret` stays void: Q0 is
+    // the residue of a copy. Unused local Q1..Q3 beside Q0 is an HVA, which
+    // one root cannot express: mark it ambiguous instead of dropping it.
+    // Regressions: test_vec128_return_inference,
+    // tools/validation/independent-verify/regressions/f_simd_*.json.
+    // The type returned as 128 bits is lane-agnostic; Q0 bits are unchanged.
+    if (!out->has_ret_val && !out->ret_is_fp && !out->ret_abi_ambiguous && !out->hfa_count &&
+        eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE) {
+      auto unused_vec128 = [&](uint32_t root, uint32_t entry_reg) -> bool {
+        uint32_t defs[64] = {root};
+        uint32_t count = 1u;
+        bool any_def = false;
+        for (uint32_t j = 0u; j < count; ++j) {
+          const uint32_t id = defs[j];
+          if (id >= out->num_insts) return false;
+          const IrInst& v = out->insts[id];
+          if (v.dead || v.reg_class != REG_CLASS_VEC) return false;
+          if (v.op == OP_PARAM && v.imm == entry_reg) continue;
+          if (((non_ret_used[id >> 5u] >> (id & 31u)) & 1u) != 0u) return false;
+          if (v.op == OP_PHI || v.op == OP_COPY) {
+            const uint32_t n = v.op == OP_PHI ? v.phi_cnt : 1u;
+            for (uint32_t k = 0u; k < n; ++k) {
+              const uint32_t in = v.op == OP_PHI ? out->phi_args[v.phi_off + k].val : v.src0;
+              uint32_t seen = 0u;
+              while (seen < count && defs[seen] != in) ++seen;
+              if (seen != count) continue;
+              if (count == sizeof(defs) / sizeof(defs[0])) return false;
+              defs[count++] = in;
+            }
+            continue;
+          }
+          // `movi v0.2d,#0; ret` also materializes 0.0 and 0.0f, so a zero
+          // alone does not establish a vector return (P1-2 regression 4 in
+          // test_arm64_ir_ssa_native). It is compatible with one.
+          if (v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI && v.imm == 0ULL) continue;
+          if (v.width != 128u || v.op == OP_PARAM || v.op == OP_CALL_CLOBBER ||
+              v.op == OP_CALLEE_SAVED || v.op == OP_CALL || v.op == OP_ICALL) return false;
+          any_def = true;
+        }
+        return any_def;
+      };
+      bool any_ret = false, all_vec = true, hva = false;
+      for (uint32_t b = 0u; b < nb && all_vec; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        any_ret = true;
+        all_vec = unused_vec128(ret_vec[b], 0u);
+        for (uint32_t k = 0u; k < 3u && all_vec; ++k)
+          hva = hva || unused_vec128(ret_vec_hi[b * 3u + k], k + 1u);
+      }
+      if (any_ret && all_vec) {
+        if (hva) out->ret_abi_ambiguous = true;
+        out->has_ret_val = true;
+        out->ret_is_fp = true;
+        out->ret_width = 128u;
+        for (uint32_t b = 0u; b < nb; ++b) {
+          if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) out->terms[b].val = ret_vec[b];
+        }
+      }
+    }
     // Label the selected FP candidate after installing its roots. Taking
     // the generic ambiguous path earlier would remove the load or FCVT.
     if ((display_only_gp_load || ambiguous_cvt_bank) && out->ret_is_fp)

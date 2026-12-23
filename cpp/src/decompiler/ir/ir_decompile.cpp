@@ -3121,7 +3121,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
             ? fn.ret_width
             : 64u;
-    backend_cfg.ret_type = fn.ret_is_fp ? CType::f(rw)
+    // REG-IV-S1-VEC128-RETURN: AAPCS64 returns hex_vec128_t in Q0. An
+    // unsigned __int128 would be returned in X0:X1.
+    backend_cfg.ret_type = fn.ret_is_fp && fn.ret_width == 128u
+                               ? CType::custom(hex::StringView("hex_vec128_t", 12u), 128u)
+                           : fn.ret_is_fp ? CType::f(rw)
                                         : (rw == 32u ? CType::u(32u) : CType::i(rw));
     if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
       if (rw == 64u) {

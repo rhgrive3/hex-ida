@@ -9727,7 +9727,107 @@ static void test_joined_scalar_selection() {
   reject(26u, 0x1e270100u);  // Move W8 rather than call-derived bits.
 }
 
+// independent-verify FINDINGS S1 (REG-IV-S1-VEC128-RETURN): Q0 results were
+// published as `void f(uint64_t a1) { return; }` with no loss flag.
+static void test_vec128_return_inference() {
+  auto run = [](const uint32_t* words, uint32_t count, IrV2OutputIntent intent, IrV2Result* res) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = "vec_ret";
+    in.name_len = 7u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, res);
+  };
+  const IrV2OutputIntent intents[] = {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile};
+  for (const IrV2OutputIntent intent : intents) {
+    {
+      // add v0.4s, v1.4s, v0.4s; ret. (v0=0, v1=1) must return 1.
+      const uint32_t words[] = {0x4ea08420u, enc_ret()};
+      IrV2Result res{};
+      CHECK(run(words, 2u, intent, &res) == HEX_OK);
+      CHECK(res.loss_flags == 0u);
+      CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret(hex_vec128_t"));
+      CHECK(str_contains(res.text, res.text_len, "__hex_a64_neon_bin(0, 32, 128,"));
+      CHECK(!str_contains(res.text, res.text_len, "return;"));
+    }
+    {
+      // ldr q0,[x1]; str q0,[x0]; ret: Q0 is copy residue, the result stays void.
+      const uint32_t words[] = {0x3dc00020u, 0x3d800000u, enc_ret()};
+      IrV2Result res{};
+      CHECK(run(words, 3u, intent, &res) == HEX_OK);
+      CHECK(str_contains(res.text, res.text_len, "void vec_ret("));
+    }
+  }
+  {
+    // cbz w0,+12; add v0.4s,v1.4s,v0.4s; ret; mul v0.4s,v1.4s,v0.4s; ret.
+    const uint32_t words[] = {0x34000060u, 0x4ea08420u, enc_ret(), 0x4ea09c20u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 5u, IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret("));
+    CHECK(!str_contains(res.text, res.text_len, "return;"));
+  }
+  {
+    // uint32x4x2_t {a+b, a-b}: one root cannot return Q0 and Q1, so
+    // Recompile must reject and Display must report the loss.
+    const uint32_t words[] = {0x4ea08422u, 0x6ea18401u, 0x4ea21c40u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 4u, IrV2OutputIntent::Recompile, &res) == HEX_ERR_UNSUPPORTED);
+    IrV2Result shown{};
+    CHECK(run(words, 4u, IrV2OutputIntent::Display, &shown) != HEX_OK || shown.loss_flags != 0u);
+  }
+}
+
+// independent-verify FINDINGS S2 (REG-IV-S2-PHI-WIDTH), f_loop_phi_2 at -O1:
+//   for (i = 0; i < (n & 31); ++i) { t = x; x = y; y = z; z = t; }
+//   return x * 3 + y * 5 + z;
+// The W counter arm narrowed a1/a2 and every PHI to uint32_t. Expected
+// f(0x100000000, 0, 1) == 0x100000000; the old output returned 0.
+static void test_rotating_phi_keeps_64_bit_params() {
+  const uint32_t words[] = {
+      0x12001048u,  // and w8, w2, #0x1f
+      0x2a0203ebu,  // mov w11, w2
+      0x11000508u,  // add w8, w8, #1
+      0xaa0003eau,  // mov x10, x0
+      0xaa0b03e9u,  // mov x9, x11
+      0x71000508u,  // subs w8, w8, #1
+      0xaa0103e0u,  // mov x0, x1
+      0xaa0b03e1u,  // mov x1, x11
+      0xaa0a03ebu,  // mov x11, x10
+      0x54ffff41u,  // b.ne -24
+      0x8b000808u,  // add x8, x0, x0, lsl #2
+      0x8b0a054au,  // add x10, x10, x10, lsl #1
+      0x8b080128u,  // add x8, x9, x8
+      0x8b0a0100u,  // add x0, x8, x10
+      enc_ret(),
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.name = "rotate";
+  in.name_len = 6u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+  CHECK(!str_contains(res.text, res.text_len, "int32_t a1"));
+  CHECK(!str_contains(res.text, res.text_len, "int32_t a2"));
+  CHECK(str_contains(res.text, res.text_len, "uint32_t a3") ||
+        str_contains(res.text, res.text_len, "int32_t a3"));
+}
+
 int main() {
+  test_vec128_return_inference();
+  test_rotating_phi_keeps_64_bit_params();
   test_joined_scalar_selection();
   test_joined_cursor_store();
   test_joined_copy_loops();
