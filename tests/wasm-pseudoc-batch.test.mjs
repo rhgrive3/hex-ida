@@ -272,6 +272,12 @@ test('REG-IDA-DWARF-ELEMENT: SmallStruct display uses pointee width without chan
   assert.deepEqual(debugLayoutsWasm(input,{...options,reexecutable:true}),input);
   const dynamic=input.map(x=>x.replace('p[1]','p[i]'));
   assert.deepEqual(debugLayoutsWasm(dynamic,options),dynamic);
+  // REG-IDA-DWARF-SHADOW: the array's second element is not p->y.
+  for (const body of [['    if (c) {','        int p[2];','        return p[1];','    }'],
+    ['    if (c) { int p[2]; return p[1]; }'],['    p += 2;'],['    return p[010];']]) {
+    const shadow=[...input.slice(0,2),...body,...input.slice(2)];
+    assert.deepEqual(debugLayoutsWasm(shadow,options),shadow);
+  }
   const code='int\u00a0f(void)';
   assert.equal(unitPlanWasm([{code,indent:0}],[code],{}),null);
 });

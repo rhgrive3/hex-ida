@@ -66,9 +66,14 @@ bool element(Cursor& c,Str name,U width,Field& result) {
   }
   if ((start && (is_word(c.t.p[start-1]) || c.t.p[start-1]=='.' || c.t.p[start-1]=='>')) ||
       !eq(c.id(),name)) return false;
+  U prev=start;
+  while (prev && is_ws(c.t.p[prev-1])) --prev;
+  if (prev && ((is_word(c.t.p[prev-1]) && !eq(previousWord(c.t,prev),"return")) ||
+               c.t.p[prev-1]=='.' || c.t.p[prev-1]=='>')) return false;
   c.space();
   if (!c.take('[')) return false;
   U index;c.space();
+  if (c.at()=='0' && c.i+1<c.t.n && is_digit(c.t.p[c.i+1])) return false;
   if (!decimal(c,index) || index>1048576/width) return false;
   c.space();
   if (!c.take(']')) return false;
@@ -192,6 +197,14 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
       if (budget<t.n+1) return false;
       budget-=t.n+1;
       if (view && contains(t,alias)) {unsafe=true;break;}
+      // REG-IDA-DWARF-SHADOW: int p[2] inside a nested scope shadows
+      // the parameter p. An implicit element view requires a flat body
+      // and every pointer occurrence must be accounted for, including
+      // array subscript, unary load, or null test. Decline the whole view
+      // before publishing any edit when binding or stride is ambiguous.
+      if (width && (findChar(t,'{')<t.n || findChar(t,'}')<t.n || begins(str_trim(t),"for ("))) {
+        unsafe=true;break;
+      }
       if (!contains(t,name)) continue;
       if (view && writes_anywhere_impl(t,name)) {unsafe=true;break;}
       for (U k=0;k<t.n;) {
@@ -205,9 +218,13 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
             Cursor atom{t,k};
             if ((!k || !is_word(t.p[k-1])) && eq(atom.id(),name)) {
               atom.space();
-              if (atom.at()=='[' || atom.take("++") || atom.take("--")) {unsafe=true;break;}
+              if (atom.at()=='[' || atom.take("++") || atom.take("--") ||
+                  (width && !atom.take("==") && !atom.take("!="))) {unsafe=true;break;}
             }
-            ++k;continue;
+            if (is_word(t.p[k])) {
+              do {++k;} while (k<t.n && is_word(t.p[k]));
+            } else ++k;
+            continue;
           }
         }
         U j=0;
