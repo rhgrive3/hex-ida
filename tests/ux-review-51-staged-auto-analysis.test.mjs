@@ -427,8 +427,9 @@ test('Review 5.1: persists staged results alongside delta session and skips comp
     return { callCount: 14, refCount: 9 };
   };
 
+  const finished1 = waitForIndexes(app1.v6);
   app1._startV6AutoAnalysis(1, 0);
-  await waitTick(90);
+  await finished1;
 
   assert.deepEqual(run1Stages, ['names', 'strings', 'callgraph']);
   const state1 = app1.getAutoAnalysisState();
@@ -469,8 +470,9 @@ test('Review 5.1: persists staged results alongside delta session and skips comp
   // Recovered symbol should already be restored into symbols immediately!
   assert.equal(app2.symbols.nameAt(0x1200n), '-[GameState applyDamage:]');
 
+  const finished2 = waitForIndexes(app2.v6);
   app2._startV6AutoAnalysis(1, 0);
-  await waitTick(80);
+  await finished2;
 
   // Already-completed stages must NOT be re-executed!
   assert.deepEqual(run2Stages, [], 'completed stages must be skipped on reopen');
@@ -502,6 +504,7 @@ test('Review 5.1: partial cache restore skips completed stages and runs only rem
   });
 
   const ran = [];
+  const finished = waitForIndexes(wb);
   wb.onBinaryReady({ sha256: 'partial_resume_bin', sliceIndex: 0 }, {
     cachedStagedAnalysis: partialCache,
     getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64' }),
@@ -513,7 +516,7 @@ test('Review 5.1: partial cache restore skips completed stages and runs only rem
     rankGoalCandidates: async () => { ran.push('goals'); return { count: 1, candidates: [{ vaHex: '0x1000', name: 'main', score: 92 }] }; },
   });
 
-  await waitTick(80);
+  await finished;
 
   assert.deepEqual(ran, ['callgraph', 'goals'], 'must skip cached names/strings and run only callgraph/goals');
   const st = wb.getAutoAnalysisState().staged;
@@ -544,6 +547,7 @@ test('Review 5.1: HexSig-recovered names update Stage 1 counts, status bar, and 
   wb.hexsigIndex.libs = db.libs;
   for (const entry of db.entries) wb.hexsigIndex.addEntry(entry);
 
+  const finished = waitForIndexes(wb);
   wb.onBinaryReady({ sha256: 'hexsig_stage1_bin', sliceIndex: 0 }, {
     getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64' }),
     getFunctions: () => [
@@ -565,7 +569,7 @@ test('Review 5.1: HexSig-recovered names update Stage 1 counts, status bar, and 
     rankGoalCandidates: async () => ({ count: 0, candidates: [] }),
   });
 
-  await waitTick(100);
+  await finished;
 
   const st = wb.getAutoAnalysisState().staged;
   assert.equal(st.status, AUTO_ANALYSIS_STATUS.DONE);
@@ -594,6 +598,7 @@ test('Review 5.1: failed names stage is marked ERROR (not DONE) and all-failed r
   });
 
   const completedStages = [];
+  const finished = waitForIndexes(wb);
   wb.onBinaryReady({ sha256: 'all_error_bin', sliceIndex: 0 }, {
     getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64' }),
     getFunctions: () => [],
@@ -605,7 +610,7 @@ test('Review 5.1: failed names stage is marked ERROR (not DONE) and all-failed r
     onStageComplete: (stageId) => completedStages.push(stageId),
   });
 
-  await waitTick(80);
+  await finished;
 
   const state = wb.getAutoAnalysisState();
   assert.equal(state.staged.stages.names.status, AUTO_ANALYSIS_STATUS.ERROR, 'failed names stage must be ERROR');
@@ -637,7 +642,11 @@ test('Review 5.1 + 5.2: post-callgraph anchor refinement pass auto-names require
     const len = entry.prologueLen ?? entry.length;
     const buf = new Uint8Array(Math.max(48, len + 16));
     for (let i = 0; i < len; i++) {
-      buf[i] = entry.mask[i] === 0xff ? entry.pattern[i] : ((0x14 + i * 3) & 0xff);
+      // REG-ANCHOR-MASK: mask 0x9f at ADRP byte 15 fixes opcode bits.
+      // 0x41 there used to destroy the instruction before the scan.
+      const mask = entry.mask[i];
+      buf[i] = (entry.pattern[i] & mask) | ((0x14 + i * 3) & ~mask);
+      assert.equal(buf[i] & mask, entry.pattern[i] & mask);
     }
     for (let off = len; off + 4 <= buf.length - 4; off += 4) {
       buf[off] = 0x1f; buf[off + 1] = 0x20; buf[off + 2] = 0x03; buf[off + 3] = 0xd5;
@@ -697,8 +706,9 @@ test('Review 5.1 + 5.2: post-callgraph anchor refinement pass auto-names require
     return app.program;
   };
 
+  const finished = waitForIndexes(app.v6);
   app._startV6AutoAnalysis(1, 0);
-  await waitTick(140);
+  await finished;
 
   const st = app.getAutoAnalysisState().staged;
   assert.equal(st.status, AUTO_ANALYSIS_STATUS.DONE);
@@ -845,3 +855,84 @@ test('REG-AUTO-RETRY: installed browser producer retries an unreadable graph wit
   assert.equal(app.program.completeness.regionCount, 1);
   app.v6.dispose();
 });
+
+test('REG-SCAN-REUSE: retry discovery without rereading a healthy graph, invalidate on source change', async () => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
+  const app = createHarnessApp();
+  let reads = 0, discoveries = 0;
+  app.symbols.functionStartsComplete = false;
+  app.symbols.functionDiscovery = { attempted:true, complete:false, discoveryKey:'same-binary' };
+  app.ensureFunctions = async () => { discoveries++; return app.symbols; };
+  app.recoverRangeAppleMetadata = async () => {};
+  app.backend.scanProgram = async regionId => {
+    reads++;
+    return { regionId, vmAddr:0x1000n, callFrom:new BigUint64Array(), callTo:new BigUint64Array(),
+      refFrom:new BigUint64Array(), refTo:new BigUint64Array(), refKind:new Uint8Array(), callCount:0, refCount:0 };
+  };
+  installSharedAppArtifacts(app);
+  const initial = await app.ensureProgram();
+  assert.deepEqual(initial.completeness.reasons, ['function-discovery-incomplete']);
+  const next = await investigationServiceFor(app).buildProgram();
+  assert.equal(discoveries, 2);
+  assert.equal(reads, 1);
+  assert.equal(next.completeness.complete, false);
+  app.backend.file = {};
+  await app.ensureProgram();
+  assert.equal(reads, 2);
+  app.symbols.functionStartsComplete = true;
+  const complete = await app.ensureProgram();
+  assert.equal(reads, 3);
+  assert.equal(complete.completeness.complete, true);
+  app.v6.dispose();
+});
+
+for (const complete of [false, true]) {
+  test(`REG-SCAN-ARCH: bind ${complete ? 'complete' : 'discovery-only'} graphs to the effective scan architecture`, async t => {
+    const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = complete;
+    app.symbols.functionDiscovery = { attempted:true, complete, discoveryKey:'same-binary' };
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    let sliceArch = 'arm64';
+    app.currentSlice = () => ({ capability:{ architecture:sliceArch } });
+    const reads = [];
+    app.backend.scanProgram = async (regionId, _, { architecture }) => {
+      reads.push(architecture);
+      return { regionId };
+    };
+    installSharedAppArtifacts(app);
+    const arm = await app.ensureProgram();
+    app.store.set({ architecture:null });
+    assert.equal(await app.ensureProgram(), arm);
+    sliceArch = 'x86_64';
+    const x86 = await app.ensureProgram();
+    assert.deepEqual(reads, ['arm64', 'x86_64']);
+    assert.notEqual(x86, arm);
+    assert.equal(await app.ensureProgram(), x86);
+    assert.equal(reads.length, 2);
+  });
+
+  test(`REG-SCAN-ARCH: reject a stale ${complete ? 'complete' : 'discovery-only'} graph during the scan`, async t => {
+    const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+    const app = createHarnessApp();
+    t.after(() => app.v6.dispose());
+    app.symbols.functionStartsComplete = complete;
+    app.symbols.functionDiscovery = { attempted:true, complete, discoveryKey:'same-binary' };
+    app.ensureFunctions = async () => app.symbols;
+    app.recoverRangeAppleMetadata = async () => {};
+    const reads = [];
+    app.backend.scanProgram = async (regionId, _, { architecture }) => {
+      reads.push(architecture);
+      if (reads.length === 1) app.store.set({ architecture:'x86_64' });
+      return { regionId };
+    };
+    installSharedAppArtifacts(app);
+    await assert.rejects(app.ensureProgram(), { stale:true });
+    assert.ok(!app.program);
+    await app.ensureProgram();
+    assert.deepEqual(reads, ['arm64', 'x86_64']);
+  });
+}

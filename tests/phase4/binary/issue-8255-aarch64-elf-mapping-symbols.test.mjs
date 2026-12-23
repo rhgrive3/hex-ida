@@ -151,7 +151,7 @@ function workerContext() {
   context.globalThis = context;
   context.self.postMessage = () => {};
   context.importScripts = () => {};
-  for (const file of ['js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js', 'js/worker-legacy.js', 'js/worker-fixes.js', 'js/worker-xref-target-identity-fix.js', 'js/worker-xref-memory-fix.js', 'js/worker-kind-fix.js', 'js/worker-function-provenance-fix.js', 'js/worker-loop-provenance-fix.js', 'js/worker-loop-unconditional-fix.js', 'js/worker-data-in-code-fix.js']) {
+  for (const file of ['js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js', 'js/worker-legacy.js', 'js/worker-fixes.js', 'js/worker-xref-memory-fix.js', 'js/worker-loop-provenance-fix.js', 'js/worker-loop-unconditional-fix.js', 'js/worker-data-in-code-fix.js']) {
     vm.runInContext(fs.readFileSync(path.join(repoRoot, file), 'utf8'), context, { filename:file });
   }
   return context;
@@ -185,7 +185,7 @@ async function scanFakeCall({ dataInterval }) {
     slices = [{ regions:[__region], functionStarts:[0x1000n] }];
     currentEpoch = 0;
   `, context);
-  return vm.runInContext(`scanProgram({ regionId:'code', requestId:null, epoch:0 })`, context);
+  return vm.runInContext(`scanProgramDataInCode({ regionId:'code', requestId:null, epoch:0 })`, context);
 }
 
 test('#8255 raw program scan suppresses BL-shaped data while preserving the no-mapping fallback', async () => {

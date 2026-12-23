@@ -328,3 +328,22 @@ test('addReason ignores non-finite or zero points and out.sort handles equal sco
     assert.equal(c.reasons.some((r) => !Number.isFinite(r.points) || r.points === 0), false);
   }
 });
+
+test('REG-DISTINCT-LABELS: copied labels do not vote twice or consume another label’s slot', () => {
+  const goal = goalFromPreset('damage');
+  const program = makeProgram({
+    functionsReferencing: addr => Object.assign([
+      {addr:0x100n, site:addr + 4n}, {addr:0x200n, site:addr + 8n},
+    ], {complete:true}),
+  });
+  const run = labels => rankCandidates({goal, program, strings:labels.map((text,i)=>({text,addr:BigInt(i+1)*256n}))});
+  const once = run(['damage dealt','damage received']);
+  const copies = run(['damage dealt','damage dealt','damage dealt','damage received']);
+  assert.equal(once.candidates.length,2);
+  for (const [i,row] of copies.candidates.entries()) {
+    assert.equal(row.strings.length,4, 'all reference sites remain available');
+    assert.equal(row.score,once.candidates[i].score);
+    assert.deepEqual(row.reasons.filter(r=>r.code===REASON.STRING_REF).map(r=>r.detail.text),
+      ['damage dealt','damage received']);
+  }
+});

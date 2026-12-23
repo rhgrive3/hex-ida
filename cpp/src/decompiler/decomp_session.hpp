@@ -88,6 +88,23 @@ struct DecompResult {
   }
 };
 
+// A caller-owned, immutable window of virtual memory. Validate both ends
+// before touching bytes, including when an entry straddles the slice end.
+struct RodataSlice {
+  uint64_t va = 0u;
+  const uint8_t* bytes = nullptr;
+  uint32_t len = 0u;
+
+  static bool read(void* user, uint64_t addr, uint32_t size, uint8_t* out) {
+    const auto* slice = static_cast<const RodataSlice*>(user);
+    if (!slice || !slice->bytes || !out || !size || addr < slice->va || size > slice->len) return false;
+    const uint64_t off = addr - slice->va;
+    if (off > slice->len - size) return false;
+    for (uint32_t i = 0; i < size; ++i) out[i] = slice->bytes[off + i];
+    return true;
+  }
+};
+
 struct DecompSession {
   hex::Arena* emit = nullptr;
   hex::Arena* scratch = nullptr;
@@ -97,6 +114,7 @@ struct DecompSession {
   uint32_t emit_flags = HEX_EMIT_FLAG_NONE;
   WorkBudget budget{};
   DecompResult result{};
+  RodataSlice rodata{};
 
   void reset_result() {
     result.clear();

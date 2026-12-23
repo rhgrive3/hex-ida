@@ -2369,7 +2369,13 @@ function run(body, bodyIndent, opts = null) {
     if (baseNames.length === 1 ? !r.code.includes(spName) : !baseNames.some((bn) => r.code.includes(bn))) continue;
     for (let pass = 0; pass < 3; pass++) {
       nestedBaseOffRe.lastIndex = 0;
-      const next = r.code.replace(nestedBaseOffRe, (_, b, c1, c2) => {
+      const next = r.code.replace(nestedBaseOffRe, (match, b, c1, c2, at, text) => {
+        // REG-FRAME-VALUE-OFFSET (wasm-phase12-ida-frame-full-parity):
+        // *(T *)(uintptr_t)(sp - 52) + 1 increments a load. Only combine
+        // groups in operand position, never across a cast, call or unary op.
+        const prev = text.slice(0, at).trimEnd().slice(-1);
+        if (prev && !'(=[,?:'.includes(prev)) return match;
+        if (/^\s*[*/%]/.test(text.slice(at + match.length))) return match;
         const tot = sumOffsetChain(c1) + sumOffsetChain(c2);
         return tot === 0 ? b : tot > 0 ? `${b} + ${tot}` : `${b} - ${-tot}`;
       });

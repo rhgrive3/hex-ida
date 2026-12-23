@@ -73,6 +73,7 @@ const DW_AT = Object.freeze({
   language: 0x13,
   comp_dir: 0x1b,
   const_value: 0x1c,
+  inline: 0x20,
   upper_bound: 0x2f,
   abstract_origin: 0x31,
   producer: 0x25,
@@ -799,6 +800,46 @@ function addrxAddress(index, unit, sections, state = null) {
   return value;
 }
 
+// REG-RET-X0-CU-RANGES (tests/dwarf-and-rename-wiring.test.mjs).
+// Only a direct four-byte function extent may use this CU coverage check.
+// #5731: do not invent a low_pc or mark a range-only DIE complete.
+const retCuIntervals = new WeakMap();
+function readRetCuIntervals(table, target, byteBudget, endian) {
+  // DWARF32 v5, one bounded contribution with no offset table. Scan from
+  // the header to reject sec_offset into the payload of another list.
+  if (!(table instanceof Uint8Array) || table.length > 65536 || target == null ||
+      target < 12n || target >= BigInt(table.length)) return null;
+  const r = new Cursor(table, 0, byteBudget, endian);
+  if (r.u32() !== table.length - 4 || r.u16() !== 5 || r.u8() !== 8 ||
+      r.u8() !== 0 || r.u32() !== 0) return null;
+  const intervals = [];
+  while (!r.eof) {
+    const selected = r.offset === Number(target);
+    if (!selected && r.offset > Number(target)) return null;
+    let base = null;
+    while (true) {
+      const op = r.u8();
+      if (op === 0) break;
+      if (op === 5) { base = r.u64(); continue; } // DW_RLE_base_address
+      let start, end;
+      if (op === 4 && base != null) { // DW_RLE_offset_pair
+        start = base + r.uleb();
+        end = base + r.uleb();
+      } else if (op === 7) { // DW_RLE_start_length
+        start = r.u64();
+        end = start + r.uleb();
+      } else return null;
+      if (start > end || end > 0xffffffffffffffffn) return null;
+      if (selected && start !== end) {
+        if (intervals.length >= 64 || intervals.some(([lo, hi]) => start < hi && end > lo)) return null;
+        intervals.push([start, end]);
+      }
+    }
+    if (selected) return intervals;
+  }
+  return null;
+}
+
 /**
  * Walks `.debug_info` and returns the DIE forest.
  *
@@ -837,6 +878,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
 
   const units = [];
   const structurallyMalformedUnits = new Set();
+  let rangeRoot = null;
   const byteBudget = createByteBudget(maxBytesScanned);
   const strings = createStringResolver(byteBudget, maxDecodedStringBytes);
   const attributeBudget = createAttributeEntryBudget(maxDieAttributeEntries);
@@ -1291,6 +1333,13 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // and the parse result never reports complete (#5731). Sibling DIEs
       // keep parsing so their facts remain available.
       if (attributes.has(DW_AT.ranges)) {
+        if (dieComplete && declaration.tag === DW_TAG.compile_unit && !stack.length &&
+            unit.version === 5 && unit.offsetSize === 4 && unit.addressSize === 8 &&
+            attributes.get(DW_AT.ranges)?.form === DW_FORM.sec_offset &&
+            attributes.get(DW_AT.low_pc)?.form === DW_FORM.addr &&
+            attributes.get(DW_AT.low_pc).value === 0n && !attributes.has(DW_AT.high_pc)) {
+          rangeRoot = dieOffset;
+        }
         dieComplete = false;
         complete = false;
         if (!unit.rangesUnsupportedReported) {
@@ -1409,6 +1458,21 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
   if (structurallyMalformedUnits.size > 0) {
     for (const die of dies.values()) {
       if (structurallyMalformedUnits.has(die.unit)) die.complete = false;
+    }
+  }
+  // Optional coverage is read once, only after a complete root traversal.
+  // A read failure, incomplete unit or exhausted shared byte budget leaves
+  // the range witness absent. Other consumers still see #5731 partial data.
+  const root = dies.get(rangeRoot);
+  if (root?.childrenComplete && units.length === 1 && !structurallyMalformedUnits.size &&
+      !cancelled && cursor.offset === info.length && !signal?.aborted) {
+    try {
+      const intervals = readRetCuIntervals(sections.debug_rnglists,
+        bigNumeric(attributeValue(root, DW_AT.ranges)), byteBudget, resolvedEndian);
+      if (intervals?.length) retCuIntervals.set(root, intervals);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      diagnostics.push(isByteBudgetError(error) ? BYTE_BUDGET_DIAGNOSTIC : 'invalid CU range list');
     }
   }
   return { dies, units, diagnostics, complete, cancelled };
@@ -2396,22 +2460,63 @@ const DWARF_IDENTITY_SCALARS = new Map([
   ['int', [4, 0x05]], ['unsigned int', [4, 0x07]],
 ]);
 
+// REG-RET-X0-LOCALS (tests/dwarf-and-rename-wiring.test.mjs). A
+// compiler can retain optimized-out locals alongside the sole X0 formal.
+// Accept only complete local leaves and one lexical level containing them.
+// In particular, never treat a variadic marker or missing DIE as a local.
+function singleRetFormal(fn, param, dies) {
+  if (!fn?.complete || !fn.childrenComplete || fn.tag !== DW_TAG.subprogram ||
+      !param?.complete || param.tag !== DW_TAG.formal_parameter || param.unit !== fn.unit ||
+      param.parent !== fn.offset || fn.children[0] !== param.offset || param.children?.length ||
+      param.childrenComplete === false || param.attributes.has(DW_AT.artificial) ||
+      param.attributes.has(DW_AT.specification) || fn.attributes.has(DW_AT.specification) ||
+      attributeFlag(fn, DW_AT.declaration) || fn.attributes.has(DW_AT.ranges)) return false;
+  const local = (child, parent) => child?.complete && child.childrenComplete &&
+    child.unit === fn.unit && child.parent === parent.offset &&
+    child.tag === DW_TAG.variable && child.children.length === 0;
+  for (let k = 1; k < fn.children.length; k++) {
+    const child = dies.get(fn.children[k]);
+    if (local(child, fn)) continue;
+    if (!child?.complete || !child.childrenComplete || child.unit !== fn.unit ||
+        child.parent !== fn.offset || child.tag !== DW_TAG.lexical_block ||
+        !child.children.every(off => local(dies.get(off), child))) return false;
+  }
+  return true;
+}
+
 function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
-  if (die.complete !== true || die.childrenComplete !== true || paramDie?.complete !== true ||
-      (die.unit?.version !== 4 && die.unit?.version !== 5) ||
-      die.unit?.addressSize !== 8 ||
-      !attributeFlag(die, DW_AT.prototyped) || attributeFlag(die, DW_AT.declaration) ||
-      die.attributes.has(DW_AT.abstract_origin) || die.attributes.has(DW_AT.specification) ||
-      die.attributes.has(DW_AT.ranges) ||
-      paramDie.parent !== die.offset || die.children.length !== 1 ||
-      die.children[0] !== paramDie.offset ||
-      paramDie.attributes.has(DW_AT.abstract_origin) || paramDie.attributes.has(DW_AT.specification)) return null;
+  if ((die.unit?.version !== 4 && die.unit?.version !== 5) ||
+      die.unit?.addressSize !== 8 || !singleRetFormal(die, paramDie, dies)) return null;
+  let signature = die;
+  let formal = paramDie;
+  // GCC emits a concrete PC range and direct X0 location but places the
+  // signature on an abstract inline definition. Require both local links
+  // to agree on the same function. Never inherit a range or a location.
+  if (die.attributes.has(DW_AT.abstract_origin) || paramDie.attributes.has(DW_AT.abstract_origin)) {
+    const origin = (owner) => {
+      const ref = owner.attributes.get(DW_AT.abstract_origin);
+      if (![DW_FORM.ref1, DW_FORM.ref2, DW_FORM.ref4, DW_FORM.ref8, DW_FORM.ref_udata].includes(ref?.form)) return null;
+      return currentDebugInfoReferenceTarget(ref, owner, dies);
+    };
+    signature = origin(die);
+    formal = origin(paramDie);
+    if (!singleRetFormal(signature, formal, dies) || signature.unit !== die.unit ||
+        signature.parent !== die.parent || ![1, 3].includes(Number(attributeValue(signature, DW_AT.inline))) ||
+        signature.attributes.has(DW_AT.abstract_origin) || formal.attributes.has(DW_AT.abstract_origin) ||
+        signature.attributes.has(DW_AT.low_pc) || signature.attributes.has(DW_AT.high_pc) ||
+        formal.attributes.has(DW_AT.location) || die.attributes.has(DW_AT.calling_convention) ||
+        die.attributes.has(DW_AT.prototyped) || die.attributes.has(DW_AT.type) || die.attributes.has(DW_AT.name) ||
+        paramDie.attributes.has(DW_AT.type) || paramDie.attributes.has(DW_AT.name)) return null;
+  }
+  if (!attributeFlag(signature, DW_AT.prototyped)) return null;
   const cu = dies.get(die.parent);
-  const language = cu?.complete && cu.tag === DW_TAG.compile_unit
+  const covered = cu?.complete || retCuIntervals.get(cu)?.some(([lo, hi]) =>
+    lowPc >= lo && lowPc + 4n <= hi);
+  const language = covered && cu.unit === die.unit && cu.tag === DW_TAG.compile_unit
     ? Number(attributeValue(cu, DW_AT.language)) : null;
   // Known C languages only; nonstandard/unknown calling conventions have
   // no evidence that the callee returns through the platform's GP bank.
-  const callConvention = attributeValue(die, DW_AT.calling_convention);
+  const callConvention = attributeValue(signature, DW_AT.calling_convention);
   if ((callConvention != null && Number(callConvention) !== 1) ||
       (language !== 0x01 && language !== 0x02 && language !== 0x0c &&
        language !== 0x1d && language !== 0x2c)) return null;
@@ -2431,13 +2536,8 @@ function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
       hi.form !== DW_FORM.implicit_const) return null;
   if ((addressForm ? hiValue - lowPc : hiValue) !== 4n) return null;
 
-  const returnRef = die.attributes.get(DW_AT.type);
-  const paramRef = paramDie.attributes.get(DW_AT.type);
-  const isLocalTypeRef = (ref) => ref?.form === DW_FORM.ref1 || ref?.form === DW_FORM.ref2 ||
-    ref?.form === DW_FORM.ref4 || ref?.form === DW_FORM.ref8 || ref?.form === DW_FORM.ref_udata;
-  if (!isLocalTypeRef(returnRef) || !isLocalTypeRef(paramRef)) return null;
-  const type = currentDebugInfoReferenceTarget(returnRef, die, dies);
-  const paramType = currentDebugInfoReferenceTarget(paramRef, paramDie, dies);
+  const type = localDwarfType(signature, dies, DW_TAG.base_type);
+  const paramType = localDwarfType(formal, dies, DW_TAG.base_type);
   // REG-RET-NARROW (#10101): int -> short/signed char on AAPCS64
   // may be a bare RET. Require both real scalar DIEs, not just their names.
   const narrow = paramType?.complete === true && paramType.unit === die.unit &&
@@ -2450,8 +2550,8 @@ function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
   const scalar = DWARF_IDENTITY_SCALARS.get(typeName);
   if (!scalar || Number(attributeValue(type, DW_AT.byte_size)) !== scalar[0] ||
       Number(attributeValue(type, DW_AT.encoding)) !== scalar[1]) return null;
-  const name = attributeValue(die, DW_AT.name);
-  const paramName = attributeValue(paramDie, DW_AT.name);
+  const name = attributeValue(signature, DW_AT.name);
+  const paramName = attributeValue(formal, DW_AT.name);
   if (typeof name !== 'string' || typeof paramName !== 'string' ||
       !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(paramName)) return null;
   if (type !== paramType && !['short', 'short int', 'signed char'].includes(typeName)) return null;

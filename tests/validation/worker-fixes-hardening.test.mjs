@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
-function loadWorkerContext({ withIdentityFix = false, withProvenanceFix = false } = {}) {
+function loadWorkerContext({ withScanLayers = false } = {}) {
   const context = vm.createContext({
     console, TextDecoder, TextEncoder, Uint8Array, Uint8ClampedArray, Uint16Array,
     Uint32Array, Int32Array, BigUint64Array, BigInt64Array, DataView, ArrayBuffer,
@@ -27,8 +27,8 @@ function loadWorkerContext({ withIdentityFix = false, withProvenanceFix = false 
     'js/worker-legacy.js',
     'js/worker-fixes.js',
   ];
-  if (withIdentityFix) files.push('js/worker-xref-target-identity-fix.js');
-  if (withProvenanceFix) files.push('js/worker-function-provenance-fix.js');
+  if (withScanLayers) files.push('js/worker-xref-memory-fix.js', 'js/worker-loop-provenance-fix.js',
+    'js/worker-loop-unconditional-fix.js', 'js/worker-data-in-code-fix.js');
   for (const rel of files) {
     vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'), context, { filename: rel });
   }
@@ -66,7 +66,7 @@ test('#10085 lane2-worker-fixes-000: dead js/worker-fixes-base.js is removed', (
 });
 
 test('#10085 lane2-worker-fixes-001: canonicalAddress rejects -0 and "-0" directly in worker-fixes.js', () => {
-  const ctx = loadWorkerContext({ withIdentityFix: false });
+  const ctx = loadWorkerContext({ withScanLayers: false });
   assert.equal(vm.runInContext('canonicalAddress(0)', ctx), 0n);
   assert.equal(vm.runInContext('canonicalAddress("0")', ctx), 0n);
   assert.equal(vm.runInContext('canonicalAddress(4096)', ctx), 4096n);
@@ -75,14 +75,14 @@ test('#10085 lane2-worker-fixes-001: canonicalAddress rejects -0 and "-0" direct
   assert.throws(() => vm.runInContext('canonicalAddress("-0")', ctx), /Invalid xref target/);
   assert.throws(() => vm.runInContext('canonicalAddress("-1")', ctx), /Invalid xref target/);
 
-  const ctxWithFix = loadWorkerContext({ withIdentityFix: true });
+  const ctxWithFix = loadWorkerContext({ withScanLayers: true });
   assert.throws(() => vm.runInContext('canonicalAddress(-0)', ctxWithFix), /Invalid xref target/);
   assert.throws(() => vm.runInContext('canonicalAddress("-0")', ctxWithFix), /Invalid xref target/);
   assert.equal(vm.runInContext('canonicalAddress(0x1000n)', ctxWithFix), 0x1000n);
 });
 
 test('#10085 lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId namespace and concurrent epochs', async () => {
-  const ctx = loadWorkerContext({ withProvenanceFix: true });
+  const ctx = loadWorkerContext();
   installSyntheticBinary(ctx);
   const result = await vm.runInContext(`(async () => {
     let releaseFirst, releaseSameA, releaseSameB;
@@ -102,13 +102,13 @@ test('#10085 lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare reque
       else if (calls === 4) { sameBEntered(); await sameBGate; }
       return { starts: new BigUint64Array(0), cancelled: false };
     };
-    const p1 = guessFunctions({ regionId: 'code', requestId: '0:req', epoch: 1 });
+    const p1 = guessFunctionsHardened({ regionId: 'code', requestId: '0:req', epoch: 1 });
     await enteredPromise;
     const hasBareKey = __activeGuessEpochByReq.has('0:req');
     const hasCompositeKey = __activeGuessEpochByReq.has('1:0:req');
     const resolvedSingle = __resolveActiveGuessEpoch('0:req');
 
-    const p2 = guessFunctions({ regionId: 'code', requestId: '0:req', epoch: 2 });
+    const p2 = guessFunctionsHardened({ regionId: 'code', requestId: '0:req', epoch: 2 });
     const resolvedAmbiguous = __resolveActiveGuessEpoch('0:req');
     const ambiguousEv = await __functionEvidence(regions.get('code'), slices[0], '0:req');
     releaseFirst();
@@ -116,9 +116,9 @@ test('#10085 lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare reque
 
     // Overlapping same-(epoch, requestId) calls with 1 vs '1' normalize together
     // and keep __metaReadCacheByReq + __activeGuessEpochByReq alive until BOTH finish.
-    const sameA = guessFunctions({ regionId: 'code', requestId: 'same', epoch: 1 });
+    const sameA = guessFunctionsHardened({ regionId: 'code', requestId: 'same', epoch: 1 });
     await sameAEnteredPromise;
-    const sameB = guessFunctions({ regionId: 'code', requestId: 'same', epoch: '1' });
+    const sameB = guessFunctionsHardened({ regionId: 'code', requestId: 'same', epoch: '1' });
     await sameBEnteredPromise;
     const resolvedNormalized = __resolveActiveGuessEpoch('same');
     releaseSameA();
@@ -158,7 +158,7 @@ test('#10085 lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare reque
 });
 
 test('#10085 lane2-worker-fixes-003: __functionEvidence does not borrow currentEpoch cache when epoch is null', async () => {
-  const ctx = loadWorkerContext({ withProvenanceFix: false });
+  const ctx = loadWorkerContext();
   installSyntheticBinary(ctx);
   const result = await vm.runInContext(`(async () => {
     currentEpoch = 2;
@@ -192,4 +192,124 @@ test('#10085 lane2-worker-fixes-003: __functionEvidence does not borrow currentE
   assert.equal(result.cacheReadCount, 0, 'null epoch must not borrow currentEpoch cache via readMetadataRange');
   assert.equal(result.cancelled, true, 'null epoch must fail closed');
   assert.equal(result.reason, 'missing-request-epoch');
+});
+
+test('REG-WORKER-SCOPE: loop scans work with read-only provenance and do not publish private code spans', async () => {
+  const ctx = loadWorkerContext({ withScanLayers:true });
+  installSyntheticBinary(ctx);
+  const result = await vm.runInContext(`(async () => {
+    const dv = new DataView(__bytes.buffer);
+    dv.setUint32(0, 0x90000008, true); // ADRP x8
+    dv.setUint32(4, 0x58000001, true); // LDR x1, literal
+    dv.setUint32(8, 0x54ffffc0, true); // B.EQ -> first word
+    dv.setUint32(12, 0x94000000, true); // BL-shaped data
+    Object.defineProperty(globalThis, 'AddressProvenance', {value:AddressProvenance, writable:false});
+    const args = { regionId:'code', epoch:1, requestId:'scope' };
+    const plain = await scanProgramDataInCode(args);
+    regions.get('code').dataInCode = [{address:0x100cn, length:4}];
+    const put = regions.set;
+    let writes = 0;
+    regions.set = function(...values) { writes++; return put.apply(this,values); };
+    const [mapped, xrefs] = await Promise.all([
+      scanProgramDataInCode(args), findXrefsDataInCode({...args, target:0x100cn, requestId:'xref'})
+    ]);
+    return {writes, plain:plain.callCount, mapped:mapped.callCount, hits:xrefs.results.length};
+  })()`, ctx);
+  assert.equal(result.plain, 1);
+  assert.equal(result.mapped, 0);
+  assert.equal(result.hits, 0);
+  assert.equal(result.writes, 0, 'no transient region may leak across a yield');
+});
+
+test('REG-WORKER-SCOPE: overlapping discovery windows cannot remove a real region with a colliding id', async () => {
+  const ctx = loadWorkerContext();
+  installSyntheticBinary(ctx);
+  const result = await vm.runInContext(`(async () => {
+    const original = regions.get('code');
+    original.size = 25n * 1024n * 1024n;
+    const existing = {id:'code:fn:0'};
+    regions.set(existing.id, existing);
+    const before = slices.length;
+    const part = await __budgetedLegacyGuessFunctions({regionId:'code', requestId:1, epoch:1});
+    return {kept:regions.get(existing.id) === existing, clean:slices.length === before, cancelled:part.cancelled};
+  })()`, ctx);
+  assert.equal(result.cancelled, false);
+  assert.equal(result.kept, true);
+  assert.equal(result.clean, true);
+});
+
+test('REG-WORKER-SCOPE: an incomplete code span cannot silently erase edges', async () => {
+  const ctx = loadWorkerContext();
+  installSyntheticBinary(ctx);
+  vm.runInContext(`
+    regions.get('code').dataInCode = [{address:0x1004n, length:4}];
+    globalThis.scanProgramWithLoopProvenance = async () => ({cancelled:false});
+  `, ctx);
+  const rel = 'js/worker-data-in-code-fix.js';
+  vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'), ctx, { filename:rel });
+  await assert.rejects(vm.runInContext("scanProgramDataInCode({regionId:'code'})", ctx), /Invalid program scan result/);
+});
+
+test('REG-WORKER-PROVENANCE: classify image-relative metadata during the first pass', async () => {
+  const ctx = loadWorkerContext();
+  installSyntheticBinary(ctx);
+  const inspect = vm.runInContext(`async (words) => {
+    const code = new DataView(__bytes.buffer);
+    code.setUint32(0, 0xd61f0100, true); // br x8
+    code.setUint32(4, 0xd503201f, true); // nop
+    code.setUint32(8, 0xd503201f, true);
+    code.setUint32(12, 0xd65f03c0, true);
+    const section = new Uint8Array(words.length * 4);
+    words.forEach((value, i) => new DataView(section.buffer).setUint32(i * 4, value, true));
+    const slice = { info:{textVM:0x1000n, architecture:'arm64'}, regions:[
+      regions.get('code'),
+      { segment:'__DATA_CONST', section:'__const', vmAddr:0x2000n, fileOffset:16n, size:BigInt(section.length) },
+    ] };
+    let reads = 0;
+    readMetadataRange = async () => { reads++; return section; };
+    const ev = await __functionEvidence(regions.get('code'), slice, 'meta', 100, 1);
+    return {reads, structured:ev.structured.has(0x1004n)};
+  }`, ctx);
+  const gap = 0xffffffff;
+  for (const [words, expected] of [
+    [[4, gap], false], // BR alone cannot confirm an isolated raw offset
+    [[4, 8], true], // adjacent offsets
+    [[4, gap, 4], true], // repeated offsets
+    [[4, -0x1000], true], // field-relative reference at 0x2004
+  ]) {
+    const result = await inspect(words);
+    assert.equal(result.structured, expected, String(words));
+    assert.equal(result.reads, 2, 'one relative pass and one vtable pass');
+  }
+});
+
+test('REG-WORKER-DISPATCH: loading the classic worker never replaces a previously loaded operation', async () => {
+  const names = ['getChunk', 'runSearch', 'scanProgram', 'findXrefs', 'guessFunctions', '__functionEvidence'];
+  const seen = new Map();
+  const ctx = vm.createContext({
+    console, TextDecoder, TextEncoder, setTimeout, clearTimeout, postMessage() {},
+    importScripts(...files) {
+      for (const file of files) {
+        if (file === '../capstone.js') continue;
+        vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, 'js', file), 'utf8'), ctx, {filename:file});
+        for (const name of names) {
+          if (seen.has(name)) assert.equal(ctx[name], seen.get(name), file + ' replaced ' + name);
+          if (typeof ctx[name] === 'function') seen.set(name, ctx[name]);
+        }
+      }
+    },
+  });
+  ctx.self = ctx;
+  ctx.importScripts('./worker.js');
+  assert.equal(seen.size, names.length);
+  installSyntheticBinary(ctx);
+  await assert.rejects(ctx.handle({t:'xrefs', regionId:'code', target:'-0', epoch:1}), /Invalid xref target/);
+  const result = await vm.runInContext(`(async () => {
+    new DataView(__bytes.buffer).setUint32(4, 0x94000000, true);
+    regions.get('code').dataInCode = [{address:0x1004n, length:4}];
+    const raw = await scanProgram({regionId:'code', epoch:1});
+    const mapped = await handle({t:'scanProgram', regionId:'code', epoch:1});
+    return [raw.callCount, mapped.callCount];
+  })()`, ctx);
+  assert.deepEqual(Array.from(result), [1, 0]);
 });

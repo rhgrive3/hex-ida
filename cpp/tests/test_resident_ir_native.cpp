@@ -333,13 +333,79 @@ static void test_malformed_and_irreducible_cfg_terminates() {
   assert(store.add_edge(h, 1, 3) == HEX_OK);
   assert(store.add_edge(h, 3, 4) == HEX_OK);
   assert(store.add_edge(h, 4, 1) == HEX_OK);
-  // Unreachable self-loop node check (if added).
+  // Unreachable self-loop node.
   assert(store.add_block(h, nullptr) == HEX_OK);
   assert(store.add_edge(h, 5, 5) == HEX_OK);
   assert(store.run_cfg_and_ssa(h) == HEX_OK);
   assert(sa.used() == 0);
   assert(store.release(h) == HEX_OK);
   assert(store.active_count() == 0 && pa.used() == 0);
+}
+
+static void test_intersect_idom_guarded_catches_malformed_chains() {
+  using hex::ir::intersect_idom_guarded;
+
+  // 1. Self-loop in idom while rank[a] > rank[b]: unguarded inner while hangs forever.
+  {
+    const int32_t rank[] = {0, 2, 1};
+    const int32_t idom[] = {0, 1, 0};  // node 1 points to itself
+    assert(intersect_idom_guarded(1, 2, 3, idom, rank) == -1);
+    assert(intersect_idom_guarded(2, 1, 3, idom, rank) == -1);
+  }
+
+  // 2. 2-node cycle in idom above rank[b]: unguarded inner while hangs forever.
+  {
+    const int32_t rank[] = {0, 1, 3, 2};
+    const int32_t idom[] = {0, 0, 3, 2};  // 2 -> 3 -> 2, both rank > rank[1]
+    assert(intersect_idom_guarded(2, 1, 4, idom, rank) == -1);
+    assert(intersect_idom_guarded(1, 2, 4, idom, rank) == -1);
+  }
+
+  // 3. Out-of-range idom target (>= n and < 0).
+  {
+    const int32_t rank[] = {0, 1, 2};
+    const int32_t idom_hi[] = {0, 0, 99};
+    const int32_t idom_lo[] = {0, 0, -2};
+    assert(intersect_idom_guarded(2, 1, 3, idom_hi, rank) == -1);
+    assert(intersect_idom_guarded(2, 1, 3, idom_lo, rank) == -1);
+    assert(intersect_idom_guarded(3, 1, 3, idom_hi, rank) == -1);
+    assert(intersect_idom_guarded(-1, 1, 3, idom_hi, rank) == -1);
+  }
+
+  // 4. Negative rank on current or next node.
+  {
+    const int32_t rank[] = {0, -1, 2};
+    const int32_t idom[] = {0, 0, 1};
+    assert(intersect_idom_guarded(2, 0, 3, idom, rank) == -1);
+    assert(intersect_idom_guarded(1, 0, 3, idom, rank) == -1);
+  }
+
+  // 5. Equal ranks with distinct nodes (non-converging).
+  {
+    const int32_t rank[] = {0, 1, 1};
+    const int32_t idom[] = {0, 0, 0};
+    assert(intersect_idom_guarded(1, 2, 3, idom, rank) == -1);
+  }
+
+  // 6. Null pointers / empty graph.
+  {
+    const int32_t rank[] = {0};
+    const int32_t idom[] = {0};
+    assert(intersect_idom_guarded(0, 0, 0, idom, rank) == -1);
+    assert(intersect_idom_guarded(0, 0, 1, nullptr, rank) == -1);
+    assert(intersect_idom_guarded(0, 0, 1, idom, nullptr) == -1);
+  }
+
+  // 7. Valid converging dominator tree returns exact LCA.
+  {
+    // Tree: 0 -> 1 -> 2, 1 -> 3
+    const int32_t rank[] = {0, 1, 2, 3};
+    const int32_t idom[] = {0, 0, 1, 1};
+    assert(intersect_idom_guarded(2, 3, 4, idom, rank) == 1);
+    assert(intersect_idom_guarded(3, 2, 4, idom, rank) == 1);
+    assert(intersect_idom_guarded(2, 0, 4, idom, rank) == 0);
+    assert(intersect_idom_guarded(1, 1, 4, idom, rank) == 1);
+  }
 }
 
 int main() {
@@ -350,6 +416,7 @@ int main() {
   test_handle_uaf_and_validation();
   test_oom_and_zero_leak();
   test_malformed_and_irreducible_cfg_terminates();
+  test_intersect_idom_guarded_catches_malformed_chains();
   std::printf("test_resident_ir_native (ASan+UBSan, self-contained): ALL PASS\n");
   return 0;
 }

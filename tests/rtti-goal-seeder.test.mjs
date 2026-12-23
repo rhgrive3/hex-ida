@@ -91,6 +91,16 @@ import { vendorOf, vendorConflicts } from '../js/vendors.js';
   assert.equal(seeds[0].addr, 0x2100n, 'core logic method in exact-segment class must rank #1');
   assert.ok(isDisplayOrLogLeaf(stringsByFunc.get(0x2000n)));
 
+  // REG-RTTI-REUSE: a second query or symbol correction must never inherit
+  // the first goal's match even though the class object itself is unchanged.
+  const cls = { className:'Inventory::Medal<Trophy>', methods:[{ fnVa:0x2100n, slotIndex:2 }] };
+  const lookup = text => collectCxxRttiGoalSeeds(parseGoal(text), { cxxRtti:{ classes:[cls] }, program:prog });
+  assert.equal(lookup('medal').length, 1);
+  assert.equal(lookup('velocity').length, 0);
+  cls.className = 'Motion::Velocity';
+  assert.equal(lookup('medal').length, 0);
+  assert.equal(lookup('velocity').length, 1);
+
   // Verify ranking survives fuse() inside pinpointFunction
   const res = await pinpointFunction({
     goal,

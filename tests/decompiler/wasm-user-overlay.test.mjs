@@ -853,3 +853,28 @@ test('#9993 B270: comment callbacks see each covered line in source order throug
   assert.deepEqual(seen, [12n, 11n, 12n, 11n, 13n]);
   assert.equal(out.pseudocode, pseudocode);
 });
+
+test('REG-DWARF-STRUCT-ARG restores a proven struct parameter without capturing locals or members', () => {
+  const input = { pseudocode: [
+    'int read(struct Node *a1)', '{',
+    '    int saved = a1->a1; // keep a1',
+    '    return saved + a1->n;', '}',
+  ].join('\n') };
+  const opts = (name, regIdx = 0) => ({
+    addr: 4096n,
+    functionPrototype: { name: 'read', returnType: 'int', params: [{ name, type: 'Node *' }] },
+    functionDwarfTypes: { params: { [name]: {
+      name, paramIndex: 0, regIdx, isPointer: true, type: 'struct Node *', structName: 'Node',
+    } } },
+  });
+  const out = applyWasmUserOverlay(input, opts('node')).pseudocode;
+  assert.match(out, /struct Node \*node\)/);
+  assert.match(out, /saved = node->a1; \/\/ keep a1/);
+  assert.match(out, /return saved \+ node->n;/);
+  for (const invalid of [opts('saved'), opts('while'), opts('node', 1),
+    { ...opts('node'), functionPrototype: { ...opts('node').functionPrototype, name: 'other' } }]) {
+    assert.equal(applyWasmUserOverlay(input, invalid).pseudocode, input.pseudocode);
+  }
+  const user = { ...opts('node'), notes: { vars: new Map([['4096:a1', 'marked']]) } };
+  assert.match(applyWasmUserOverlay(input, user).pseudocode, /struct Node \*marked\)/);
+});
