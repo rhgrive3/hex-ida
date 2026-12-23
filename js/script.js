@@ -106,9 +106,44 @@ function awaitRequest(request, signal) {
 }
 
 /**
+ * @typedef {{
+ *   codeRegion?: () => { vmAddr?: bigint, size?: bigint, name?: string, fileOffset?: bigint, [k: string]: unknown } | null,
+ *   store?: { get: (k: string) => any, set?: (v: Record<string, unknown>) => void },
+ *   currentSlice?: () => { capability?: unknown, model?: string, [k: string]: unknown } | null,
+ *   symbols?: {
+ *     functionAt?: Function,
+ *     functionList?: Function,
+ *     label?: Function,
+ *     nameAt?: Function,
+ *     rename?: Function,
+ *     setFunctionRegions?: Function,
+ *     [k: string]: unknown,
+ *   },
+ *   analysisQueries?: {
+ *     callees?: Function,
+ *     functions?: Function,
+ *     snapshot?: Function,
+ *     xrefs?: Function,
+ *     [k: string]: unknown,
+ *   },
+ *   notes?: { setComment?: Function, setName?: Function, [k: string]: unknown },
+ *   viewer?: { setSymbols?: Function, [k: string]: unknown },
+ *   backend?: { disassembleAt?: Function, fetchChunk?: Function, readAt?: Function, [k: string]: unknown },
+ *   analyzeFunctionAt?: Function,
+ *   stringIndex?: Record<string, unknown> | null,
+ *   strings?: Array<Record<string, unknown>> | null,
+ *   objcModel?: { classes?: unknown, [k: string]: unknown } | null,
+ *   fields?: { classInfo?: Function, [k: string]: unknown } | null,
+ *   patches?: { add?: Function, size?: number, [k: string]: unknown } | null,
+ *   goToAddress?: Function,
+ *   openFunctionReport?: Function,
+ * }} ScriptAppHost
+ */
+/**
  * スクリプトから触れる道具一式を作る。
- * @param {object} app
- * @param {function} out 1 行出力する関数
+ * @param {ScriptAppHost} app
+ * @param {Function} out 1 行出力する関数
+ * @param {{ signal?: AbortSignal | null }} [options]
  */
 export function createApi(app, out, options = {}) {
   const print = (...args) => {
@@ -616,7 +651,7 @@ export function createApi(app, out, options = {}) {
 
     /**
      * 関数を動かしてみる。
-     * @returns {{x0, steps, stopped, log}}
+     * @returns {Promise<{ x0?: unknown, regs?: unknown, steps?: unknown, stopped?: unknown, log?: unknown }>}
      */
     async run(...rawArgs) {
       const { args: callArgs, context: trailingContext, hasHostContext } = resolveExecution(rawArgs, 3);

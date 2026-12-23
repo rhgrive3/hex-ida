@@ -1484,7 +1484,7 @@ const FLOW_COMPUTE = {
 
 /**
  * 段 1 つを「見出し」と「中身」にする。
- * @param {object} step slice.js の causalChain / valueChain が返す段
+ * @param {{ kind?: string, value?: { const?: bigint }, location?: unknown, slot?: unknown, indirect?: boolean, op?: string, operands?: Array<{ const?: bigint }> } | null} step slice.js の causalChain / valueChain が返す段
  * @returns {{label:string, text:string, kind:string}|null}
  */
 export function flowStepText(step) {
@@ -2968,7 +2968,7 @@ export function changeText(c) {
 
 /**
  * 関数 1 つを 1 行で。命令から確かめられることが無ければ空文字を返す（埋めない）。
- * @param {object} purpose describePurpose の結果
+ * @param {{ headline?: { code?: string, change?: unknown, n?: number, texts?: Array<{ text?: string }> } | null } | null} purpose describePurpose の結果
  */
 export function purposeText(purpose) {
   if (!purpose || !purpose.headline) return '';
