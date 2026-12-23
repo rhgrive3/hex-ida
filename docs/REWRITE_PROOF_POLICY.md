@@ -140,3 +140,17 @@ both layouts and checks single-entry guard chains and shared entries.
   evaluates c once and keeps L for other incoming jumps. The independent
   CFG and AST interpreters in `test_display_forward_joins` exercise nested
   tests, loop entry and bypass, an external entry and a shared destination.
+
+### REG-NARROW-NOT
+
+The value of a GP `OP_NOT` has the unsigned W or X type of the instruction.
+Type inference can annotate it with a narrower type taken from an extension
+reader. Using that annotation made the printer drop the extension:
+`mvn w8,w1; cmp w0,w8,uxtb` became `a1 >= ~a2`. The cast/expression probe
+feeds nine annotations (none and signed/unsigned 8 to 64 bits) to the
+production backend and printer in both modes, for each NOT width and each
+valid 8/16/32-bit extension. Z3 evaluates each of the 360 emitted cast chains
+with C integer promotions and proves it equal to the A64 extension for all
+64-bit inputs. The text without the narrowing cast is a refuted control.
+The native test `check_narrow_not_extension` executes the full decompilation
+of 600 CMP/CMN/ADD/SUB extended-register functions with UBSan.

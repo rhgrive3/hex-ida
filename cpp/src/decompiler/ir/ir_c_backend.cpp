@@ -4263,7 +4263,15 @@ struct LoweringCtx {
         // was typed as a 32-bit integer must widen first, or the high half is lost.
         if (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u)) {
           CExpr* operand = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
-          return builder->make_unary(CUN_BIT_NOT, operand, ty, pc, blk);
+          // Guard REG-NARROW-NOT (FINDINGS.md S5, f_int_expr_9@O2): the result is
+          // the whole W/X word, never `ty`. A UXTB/UXTH/SXTB/SXTH/UXTW/SXTW reader
+          // makes type inference call the NOT value uint8_t etc.; with that
+          // annotation the printer sees `(uint8_t)<uint8_t>` and drops the cast.
+          // Failing input: mvn w8,w1; cmp w0,w8,uxtb; cset w0,lo with w0 = 0,
+          // w1 = 0xff: expected 0 (0 < 0x00), got 1 (0 < 0xffffff00).
+          // Regression: check_narrow_not_extension in test_ir_c_semantics_native.cpp.
+          // Proof: prove_narrow_not_extension in cast-expr-simplify-proof.py.
+          return builder->make_unary(CUN_BIT_NOT, operand, CType::u(ins.width), pc, blk);
         }
         CExpr* operand = build_val_expr(ins.src0, depth + 1u);
         return builder->make_unary(CUN_BIT_NOT, operand, ty, pc, blk);

@@ -363,6 +363,98 @@ bool launch(const char* file, char* const argv[]) {
   int status = 0;
   return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+// REG-NARROW-NOT (independent-verify FINDINGS.md S5, f_int_expr_9@O2).
+// `mvn w8,w1; cmp w0,w8,uxtb` printed `a1 >= ~a2`: the NOT was annotated with
+// the uint8_t type inferred from its reader, so the printer dropped the
+// extension as an identity cast. With w0 = 0 and w1 = 0xff, LO must be 0
+// (0 < 0x00 is false), not 1 (0 < 0xffffff00). Run the emitted C of every
+// narrowing extension against an independent model of the extended operand,
+// for CMP/CMN with all 14 conditions and for the ADD/SUB result itself.
+bool check_narrow_not_extension() {
+  std::string code = R"C(#include <stdint.h>
+static uint64_t ref(int sf, int sub, int option, int shift, int cond, uint64_t a, uint64_t b) {
+    const uint64_t mask = sf ? UINT64_MAX : UINT32_MAX;
+    const uint64_t top = sf ? UINT64_C(1) << 63 : UINT64_C(1) << 31;
+    const int bits = 8 << (option & 3);
+    uint64_t m = ~b & (UINT64_MAX >> (64 - bits));
+    if ((option & 4) && ((m >> (bits - 1)) & 1)) m |= ~(UINT64_MAX >> (64 - bits));
+    m = (m << shift) & mask;
+    a &= mask;
+    const uint64_t r = (sub ? a - m : a + m) & mask;
+    if (cond == 14) return r;
+    const int n = (r & top) != 0, z = r == 0, c = sub ? a >= m : r < a;
+    const int v = ((sub ? (a ^ m) & (a ^ r) : (a ^ r) & (m ^ r)) & top) != 0;
+    int h;
+    switch (cond >> 1) {
+        case 0: h = z; break;
+        case 1: h = c; break;
+        case 2: h = n; break;
+        case 3: h = v; break;
+        case 4: h = c && !z; break;
+        case 5: h = n == v; break;
+        default: h = n == v && !z; break;
+    }
+    return (uint64_t)(h ^ (cond & 1));
+}
+)C";
+  std::string checks;
+  unsigned count = 0u;
+  for (const auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile})
+  for (uint32_t sf = 0u; sf < 2u; ++sf)
+  for (uint32_t option = 0u; option < 7u; ++option) {
+    // The extension must be narrower than the operation (option 2/6 are W).
+    if ((8u << (option & 3u)) >= (sf ? 64u : 32u)) continue;
+    for (uint32_t sub = 0u; sub < 2u; ++sub)
+    for (uint32_t cond = 0u; cond < 15u; ++cond) {
+      const uint32_t shift = cond % 3u;
+      const uint32_t arith = (sf << 31u) | (sub << 30u) | 0x0b280000u | (option << 13u) | (shift << 10u);
+      const uint32_t mvn = 0x2a2103e8u | (sf << 31u);
+      const std::string name = "narrow_not_" + std::to_string(count++);
+      if (cond == 14u) {
+        const uint32_t words[] = {mvn, arith, 0xd65f03c0u};
+        code += decompile(words, name.c_str(), true, nullptr, nullptr, intent) + "\n";
+      } else {
+        const uint32_t words[] = {mvn, arith | 0x2000001fu, 0x1a9f07e0u | ((cond ^ 1u) << 12u), 0xd65f03c0u};
+        code += decompile(words, name.c_str(), true, nullptr, nullptr, intent) + "\n";
+      }
+      checks += "        if ((uint64_t)" + name + "(a, b) != ref(" + std::to_string(sf) + ", " +
+                std::to_string(sub) + ", " + std::to_string(option) + ", " + std::to_string(shift) +
+                ", " + std::to_string(cond) + ", a, b)) { printf(\"" + name +
+                " a=%llx b=%llx\\n\", (unsigned long long)a, (unsigned long long)b); ++bad; }\n";
+    }
+  }
+  code += R"C(#include <stdio.h>
+int main(void) {
+    static const uint64_t s[] = {0, 1, 2, 0x7e, 0x7f, 0x80, 0xfe, 0xff, 0x100, 0x7fff, 0x8000, 0xffff,
+        0x10000, 0x7fffffff, 0x80000000u, 0xffffff00u, 0xffffff7fu, 0xffffff80u, 0xffff0000u, 0xffff7fffu,
+        0xffffffffu, UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000), UINT64_MAX};
+    const unsigned n = sizeof(s) / sizeof(s[0]);
+    int bad = 0;
+    for (unsigned i = 0; i < n; ++i) for (unsigned j = 0; j < n; ++j) {
+        const uint64_t a = s[i], b = s[j];
+)C" + checks + "    }\n    return bad != 0;\n}\n";
+  char dir[] = "./.hex-ir-narrow-not-XXXXXX";
+  if (!mkdtemp(dir)) return false;
+  const std::string src = std::string(dir) + "/n.c", bin = std::string(dir) + "/run";
+  {
+    std::ofstream f(src);
+    f << code;
+  }
+  char cc[] = "cc", std_flag[] = "-std=gnu11", opt[] = "-O1", ubsan[] = "-fsanitize=undefined",
+       halt[] = "-fno-sanitize-recover=undefined", out[] = "-o";
+  char* compile[] = {cc, std_flag, opt, ubsan, halt, out, const_cast<char*>(bin.c_str()),
+                     const_cast<char*>(src.c_str()), nullptr};
+  char* run[] = {const_cast<char*>(bin.c_str()), nullptr};
+  if (count != 600u || !launch(cc, compile) || !launch(run[0], run)) {
+    std::fprintf(stderr, "REG-NARROW-NOT: %u functions, extension of ~x lost (see %s)\n", count, src.c_str());
+    return false;
+  }
+  unlink(src.c_str());
+  unlink(bin.c_str());
+  rmdir(dir);
+  return true;
+}
+
 static std::string check_ccmp_display_conjunction() {
   // Original simple signed and unsigned scalar forms, built by the same
   // ARM64 decode/SSA/native emitter as the product. No source types supplied.
@@ -441,6 +533,7 @@ static std::string check_ccmp_display_conjunction() {
 
 int main() {
   check_movz_indirect_branch_targets();
+  if (!check_narrow_not_extension()) return 1;
   // Barriers must never disappear into successful executable C.
   const uint32_t dmb[] = {0xd50339bfu, 0xf9400020u, 0xd65f03c0u};
   const uint32_t dsb[] = {0xd5033f9fu, 0xd65f03c0u};

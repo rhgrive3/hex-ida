@@ -489,7 +489,51 @@ static void probe_select_shift() {
   }
 }
 
+// REG-NARROW-NOT: an extension reader makes type inference annotate MVN with
+// a narrow type. Feed every integer annotation to the production backend and
+// printer so an annotation can never select the printed operand width.
+static void probe_narrow_not() {
+  static uint8_t out[262144], scratch[262144];
+  for (unsigned display = 0; display <= 1; ++display)
+  for (unsigned w = 32; w <= 64; w += 32)
+  for (unsigned dst = 32; dst <= 64; dst += 32)
+  for (unsigned sb = 8; sb < dst; sb *= 2)
+  for (unsigned sign = 0; sign <= 1; ++sign)
+  for (unsigned ann = 0; ann < 9; ++ann) {
+    hex::Arena oa, sa;
+    oa.init_fixed(out, sizeof(out)); sa.init_fixed(scratch, sizeof(scratch));
+    IrInst ins[4]{};
+    for (unsigned i = 0; i < 3; ++i) {
+      ins[i].src0 = ins[i].src1 = ins[i].src2 = ins[i].mem_token = kNoVal;
+      ins[i].reg_class = REG_CLASS_GP; ins[i].pc = 0x1000 + i*4;
+    }
+    ins[0].op = OP_PARAM; ins[0].width = 64;
+    ins[1].op = OP_NOT; ins[1].width = w; ins[1].src0 = 0;
+    ins[2].op = sign ? OP_SEXT : OP_ZEXT; ins[2].width = dst; ins[2].src0 = 1; ins[2].imm = sb;
+    IrType tys[4] = {IrType::uint_n(64), IrType::unknown(), IrType::unknown(), IrType::unknown()};
+    if (ann) tys[1] = (ann & 1) ? IrType::uint_n(8u << ((ann - 1) / 2)) : IrType::int_n(8u << ((ann - 1) / 2));
+    TypeSource srcs[4]{};
+    IrTypeMap types{}; types.value_count = 3; types.types = tys; types.sources = srcs;
+    uint32_t count = 3;
+    BlockTerm t{}; t.op = TERM_RET; t.val = 2; t.pc = 0x1040;
+    const uint64_t addr = 0x1000;
+    IrCBackendInput it{};
+    it.insts = ins; it.io_inst_count = &count; it.inst_cap = 4; it.types = &types;
+    it.block_terms = &t; it.block_count = 1; it.block_addrs = &addr;
+    IrCBackendConfig cfg{}; cfg.display_abi_gaps = display; cfg.ret_type = CType::u(dst);
+    cfg.printer.emit_function_header = true; cfg.printer.elide_redundant_casts = true;
+    const auto r = run_ir_c_backend(oa, sa, it, cfg);
+    const char* params = r.ok && r.printed.ok ? strstr(r.printed.text, "(uint64_t a1)") : nullptr;
+    const char* ret = params ? strstr(params, "return ") : nullptr;
+    const char* end = ret ? strchr(ret, ';') : nullptr;
+    if (!end) { fprintf(stderr, "narrow NOT missing: %s", r.printed.text ? r.printed.text : ""); return; }
+    printf("NOTEXT %u %u %u %u %u %u | %.*s\n", display, w, dst, sb, sign, ann,
+           (int)(end-ret-7), ret+7);
+  }
+}
+
 int main() {
+  probe_narrow_not();
   probe_zero_tests();
   probe_select_shift();
   probe_adds();
@@ -594,6 +638,7 @@ def run_production_probe() -> tuple[
     negoff_obs: list[tuple[int, str, int, str]] = []
 
     prove_zero_tests([line for line in run.stdout.splitlines() if line.startswith("ZERO ")])
+    prove_narrow_not_extension([line for line in run.stdout.splitlines() if line.startswith("NOTEXT ")])
     prove_word_flags([line for line in run.stdout.splitlines() if line.startswith("WORD ")])
     prove_select_shift([line for line in run.stdout.splitlines() if line.startswith("SHIFT ")])
     prove_adds_projection([line for line in run.stdout.splitlines() if line.startswith("ADDS ")])
@@ -647,6 +692,57 @@ def prove_zero_tests(lines):
         if verdict != "unsat":
             raise AssertionError(f"{label}: {verdict}")
     print(f"Zero tests: {len(lines)} production witnesses, {len(checks)} whole-domain UNSAT")
+
+
+def prove_narrow_not_extension(lines):
+    # Evaluate the emitted cast chain with C's integer promotions and prove
+    # it equal to the A64 extension of the W/X NOT for every register value.
+    expected = {(display, w, dst, sb, sign, ann)
+                for display in (0, 1) for w in (32, 64) for dst in (32, 64)
+                for sb in (8, 16, 32) if sb < dst for sign in (0, 1) for ann in range(9)}
+    shape = re.compile(r"((?:\(u?int(?:8|16|32|64)_t\))*)~((?:\(u?int(?:8|16|32|64)_t\))*)a1")
+
+    def casts(text, expr, width, signed):
+        for unsigned, bits in reversed(re.findall(r"\((u?)int(\d+)_t\)", text)):
+            expr = smt_cast(expr, width, signed, int(bits))
+            width, signed = int(bits), not unsigned
+        return expr, width, signed
+
+    def emitted(text, dst):
+        parsed = shape.fullmatch(text)
+        if not parsed:
+            raise AssertionError(f"Unexpected NOT extension shape: {text}")
+        expr, width, signed = casts(parsed[2], "x", 64, False)
+        if width < 32:  # integer promotion to int
+            expr, width, signed = smt_cast(expr, width, signed, 32), 32, True
+        expr, width, signed = casts(parsed[1], f"(bvnot {expr})", width, signed)
+        return smt_cast(expr, width, signed, dst)  # conversion to the return type
+
+    def check(label, text, w, dst, sb, sign):
+        machine = smt_cast(f"(bvnot {smt_cast('x', 64, False, w)})", w, False, sb)
+        machine = smt_cast(machine, sb, bool(sign), dst)
+        return label, f"""
+(declare-const x (_ BitVec 64))
+(assert (distinct {emitted(text, dst)} {machine}))
+"""
+
+    checks = []
+    for line in lines:
+        key, text = line.split(" | ", 1)
+        case = tuple(map(int, key.split()[1:]))
+        if case not in expected:
+            raise AssertionError(f"Unexpected NOT extension witness {case}")
+        expected.remove(case)
+        checks.append(check(f"{case} {text}", text, *case[1:5]))
+    if expected:
+        raise AssertionError(f"Missing {len(expected)} NOT extension witnesses")
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"NOT extension {label}: {verdict}")
+    # Negative control: the S5 text without its narrowing cast must be refuted.
+    if run_z3_batch([check("lost_uxtb", "~(uint32_t)a1", 32, 32, 8, 0)]) != ["sat"]:
+        raise AssertionError("Lost UXTB on NOT was not refuted")
+    print(f"NOT extension: {len(lines)} production witnesses, {len(checks)} whole-domain UNSAT, 1 control SAT")
 
 
 def prove_word_flags(lines):

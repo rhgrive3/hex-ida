@@ -94,6 +94,11 @@ output compares `(a2 << v2 & 255) >= (uint32_t)~a2` (no `& 255` on `~a2`), so
 the comparison selects the wrong operand. Input `a1 = 0x80, others
 0`: expected `1`, actual `0x80`.
 
+Status: fixed in source (REG-NARROW-NOT, `check_narrow_not_extension`). The C
+backend gave `~x` the narrow type inferred from its extension reader, so the
+printer removed the extension cast as an identity. This affected every
+UXTB/UXTH/UXTW/SXTB/SXTH/SXTW reader of an MVN result, not only comparisons.
+
 ### S6. Integer→FP conversion lost at -O0 (load re-typed as float)
 `f_fp_12` at -O0. Fixture: `f_fp_12_O0`.
 ```c
