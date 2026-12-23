@@ -1195,6 +1195,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/ida-nested-typed-decl.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/ida-pointers.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1244,6 +1249,21 @@
         "expires": "2026-12-26",
         "firstError": "Cases 2 and 3: p00_simple_01_ret_only expected 52 bytes, got 71. All 45 output hashes differ on 39f0a3eaa."
       }
+    },
+    {
+      "path": "tests/decompiler/landing-pad-registers.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/legacy-indirect-branch-targets.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/legacy-memory-access-fidelity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/legacy-pretty-review-fixes.test.mjs",
@@ -1482,6 +1502,11 @@
     },
     {
       "path": "tests/decompiler/type-recovery-flag-review-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/uac-sign-cast.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
