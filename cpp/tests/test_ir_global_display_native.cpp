@@ -126,6 +126,23 @@ int main() {
     }
     assert(e->kind == CEXPR_CAST && e->type.equals(c.base) && e->lhs->text == hex::StringView(c.shown));
   }
+  // REG-GLOBAL-DISPLAY-SHADOWED: a parameter that is spelled like the folded
+  // address would be read instead of the global.
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_ast, sizeof(g_ast));
+    CAstBuilder b(&arena);
+    CExpr* e = b.make_binary(CBIN_ADD, b.make_cast(CType::u(64u), b.make_var("unk_1000", kPtr)),
+                             b.make_const_int(8u, CType::u(64u), false), CType::u(64u));
+    CStmt* ret = b.make_return(e);
+    CDecl param = b.make_decl("unk_1008", CType::u(64u));
+    CFuncAst fn{};
+    fn.params = &param;
+    fn.param_count = 1u;
+    fn.body = b.make_block(&ret, 1u);
+    fold_global_addresses(arena, &fn, nullptr, 0u, nullptr);
+    assert(e->kind == CEXPR_BINARY);
+  }
   std::puts("test_ir_global_display_native: OK");
   return 0;
 }

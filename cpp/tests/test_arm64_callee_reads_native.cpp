@@ -81,6 +81,11 @@ static void test_stack_reads() {
   // stp x29,x30,[sp,#-16]!; mov x29,sp; movi v29.16b,#1; ldr x0,[x29,#16]; ldp; ret:
   // a write of V29 does not change the frame address in X29.
   CHECK(prove({0xA9BF7BFDu, 0x910003FDu, 0x4F00E43Du, 0xF9400BA0u, 0xA8C17BFDu, 0xD65F03C0u}).stack);
+  // REG-CALLEE-READS-STORED-FRAME: stp x29,x30,[sp,#-32]!; add x29,sp,#32;
+  // str x29,[sp,#16]; ldr x9,[sp,#16]; ldr x0,[x9]; ldp x29,x30,[sp],#32; ret.
+  // X9 is the entry SP again. With add x29,sp,#16 it is one of our own slots.
+  CHECK(prove({0xA9BE7BFDu, 0x910083FDu, 0xF9000BFDu, 0xF9400BE9u, 0xF9400120u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
+  CHECK(!prove({0xA9BE7BFDu, 0x910043FDu, 0xF9000BFDu, 0xF9400BE9u, 0xF9400120u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
   // ldr x0,[sp,x1,lsl #3]
   CHECK(prove({0xF8617BE0u, 0xD65F03C0u}).stack);
 }
@@ -124,6 +129,10 @@ static void test_nonstandard_callees() {
   CHECK(r.never_reads_gp(0u) && !r.never_reads_gp(1u) && !r.stack);
   // The same with X19 and X20 exchanged at the reload.
   CHECK(nothing_proven(prove({0xA9BF4FF4u, 0xAA0103F3u, 0xAA1303E0u, 0xA8C153F3u, 0xD65F03C0u})));
+  // REG-CALLEE-READS-TRAP: cbz w0,+8; ret; str w1,[x20]; brk #0 needs X20 on
+  // its own path. Behind a call that does not return the read is not ours.
+  CHECK(nothing_proven(prove({0x34000040u, 0xD65F03C0u, 0xB9000281u, 0xD4200000u})));
+  CHECK(prove({0x34000040u, 0xD65F03C0u, bl(2u, 5u), 0xB9000281u, 0xD4200000u, 0xD65F03C0u}).never_reads_gp(2u));
   // An outlined `ldr x0,[x29,#16]; ret` reads the stack arguments of its caller.
   CHECK(prove({0xA9BF7BFDu, 0x910003FDu, bl(2u, 5u), 0xA8C17BFDu, 0xD65F03C0u, 0xF9400BA0u, 0xD65F03C0u}).stack);
 }

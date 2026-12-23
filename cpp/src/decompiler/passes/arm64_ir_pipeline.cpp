@@ -485,6 +485,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
         }
       }
     }
+    // REG-CALLEE-READS-RETRY-SCRATCH: the retry must not need room for both graphs.
+    const size_t scratch_mark = scratch_arena->used();
     const hex::decompiler::WorkBudget budget_before = session_budget ? *session_budget : hex::decompiler::WorkBudget{};
     v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
         emit_arena, *scratch_arena, v2_in, &v2_res);
@@ -494,6 +496,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     // accept must not be lost by supplying it.
     if (v2_st == HEX_ERR_UNSUPPORTED && v2_in.callee_reads) {
       emit_arena.restore(emit_mark);
+      scratch_arena->restore(scratch_mark);
       if (session_budget) *session_budget = budget_before;
       v2_in.callee_reads = nullptr;
       v2_in.callee_reads_count = 0u;

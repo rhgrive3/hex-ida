@@ -533,6 +533,11 @@ HexStatus hex_engine_decompile_riscv64(
         "int","long","register","restrict","return","short","signed","sizeof",
         "static","struct","switch","typedef","union","unsigned","void",
         "volatile","while",
+        // REG-RV64-RESERVED-NAME: C11 keywords, and the typedefs that this
+        // output uses (`uint64_t uint64_t(uint64_t a0)` does not compile).
+        "_Alignas","_Alignof","_Atomic","_Bool","_Complex","_Generic",
+        "_Imaginary","_Noreturn","_Static_assert","_Thread_local",
+        "int32_t","int64_t","uint32_t","uint64_t",
     };
     bool is_kw = false;
     for (const char* kw : kCKeywords) {

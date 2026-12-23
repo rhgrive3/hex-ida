@@ -54,11 +54,15 @@ class GlobalFolder {
       found = true;
     }
     if (!found && !parse(e->text, "unk_", 4u, out) && !parse(e->text, "g_", 2u, out)) return false;
+    return !shadowed(e->text);
+  }
+
+  bool shadowed(hex::StringView name) const {
     for (uint32_t i = 0u; i < f_.param_count; ++i)
-      if (f_.params[i].name == e->text) return false;
+      if (f_.params[i].name == name) return true;
     for (uint32_t i = 0u; i < f_.local_count; ++i)
-      if (f_.locals[i].name == e->text) return false;
-    return true;
+      if (f_.locals[i].name == name) return true;
+    return false;
   }
 
   bool is_global(const IrCallSymbolEntry& c) const {
@@ -69,7 +73,7 @@ class GlobalFolder {
     for (uint32_t i = 0u; names_ && i < names_->call_count; ++i) {
       const IrCallSymbolEntry& c = names_->calls[i];
       if (c.target_addr == addr && c.name_len != 0u && is_global(c))
-        return b_.make_var(hex::StringView(c.name, c.name_len), CType::ptr_to(CType::void_t()), at->source_addr,
+        return shadowed(hex::StringView(c.name, c.name_len)) ? nullptr : b_.make_var(hex::StringView(c.name, c.name_len), CType::ptr_to(CType::void_t()), at->source_addr,
                            at->source_block);
     }
     char buf[24] = "unk_";
@@ -79,6 +83,9 @@ class GlobalFolder {
       buf[n++] = "0123456789ABCDEF"[(addr >> shift) & 15u];
       if (shift == 0u) break;
     }
+    // REG-GLOBAL-DISPLAY-SHADOWED: with a parameter `unk_1008`, the global at
+    // 0x1008 has no usable name: keep `(uint64_t)unk_1000 + 8`.
+    if (shadowed(hex::StringView(buf, n))) return nullptr;
     return b_.make_var(hex::StringView(buf, n), CType::ptr_to(CType::void_t()), at->source_addr, at->source_block);
   }
 

@@ -403,8 +403,11 @@ int32_t hex_auto_function_window(uint8_t* block,U bytes,U n,A anchor) {
     if(starts[ids[mid]]<anchor) a=mid+1;
     else b=mid;
   }
+  // REG-FUNCTION-WINDOW-ABSENT: without a start at the anchor, ids[a] is
+  // already its nearest neighbor above, not the anchor itself.
+  const U above=a<n && starts[ids[a]]==anchor ? a : a-1;
   for(U d=1;d<=512;++d) for(U dir=0;dir<2;++dir) {
-    const U i=dir?a-d:a+d;
+    const U i=dir?a-d:above+d;
     if(i>=n) continue;
     const A addr=starts[ids[i]];
     const A dist=addr>anchor?addr-anchor:anchor-addr;

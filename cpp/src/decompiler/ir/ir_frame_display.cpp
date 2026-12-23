@@ -721,7 +721,8 @@ class FrameNamer {
 }  // namespace
 
 void name_frame_objects(hex::Arena& arena, hex::Arena& scratch, CFuncAst* func, uint64_t frame_size) {
-  if (!func || frame_size > (1ULL << 20u)) return;
+  // REG-FRAME-DISPLAY-ONE-ARENA: the scope would release the new names.
+  if (!func || frame_size > (1ULL << 20u) || &arena == &scratch) return;
   hex::ArenaScope scope(scratch);
   FrameNamer(arena, scratch, *func, frame_size).run();
 }

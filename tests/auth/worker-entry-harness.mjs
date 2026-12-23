@@ -74,6 +74,10 @@ try {
   const preflight = await worker.fetch(new Request('https://hex.test/api/ai/turn', { method: 'OPTIONS', headers: { origin: 'https://chatgpt.com', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type,x-hex-ai-capability' } }), env, {});
   assert.equal(preflight.status, 204);
   assert.match(preflight.headers.get('access-control-allow-headers') || '', /X-Hex-AI-Capability/i);
+  // REG-BOOTSTRAP-PREFLIGHT: the authenticated bootstrap sends both headers.
+  const bootPreflight = await worker.fetch(new Request('https://hex.test/runtime/bootstrap', { method: 'OPTIONS', headers: { origin: 'https://chatgpt.com', 'access-control-request-method': 'POST', 'access-control-request-headers': 'authorization,content-type,x-hex-ai-capability' } }), env, {});
+  assert.equal(bootPreflight.status, 204);
+  assert.deepEqual((bootPreflight.headers.get('access-control-allow-headers') || '').toLowerCase().split(/,\s*/).sort(), ['authorization', 'content-type', 'x-hex-ai-capability']);
   const privateChild = await get(`/_privileged/dev/${buildId}/child.js`, token);
   assert.equal(await privateChild.text(), '/* private child */');
   assert.equal(privateChild.headers.get('cross-origin-resource-policy'), 'same-origin');

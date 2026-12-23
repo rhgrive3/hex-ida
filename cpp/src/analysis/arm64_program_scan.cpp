@@ -999,7 +999,10 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
       if (mem.pair && mem.has_reg2) forget(mem.reg2);
     }
     if (mem.has_status_reg) forget(mem.status_reg);
-    if (!mem.vector && (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST)) {
+    // REG-LOOP-KILL-VECTOR-BASE: `str q1,[x0],#16` in a loop moves X0. The
+    // vector register is Rt; the base is a GPR and must be killed (cpp/tests/
+    // test_auto_scan_edges_native.cpp).
+    if (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST) {
       forget(mem.base);
     }
     return;

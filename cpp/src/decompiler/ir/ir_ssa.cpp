@@ -10028,12 +10028,14 @@ HexStatus build_arm64_ssa(
             (v.subop == 0xFDu || v.subop == IR_NEON_LD1R || v.subop == IR_NEON_LD_LANE ||
              v.subop == IR_NEON_LD_STRUCT_LANE));
       };
+      // REG-VEC128-SIBLING-PHI: in `ldp q0,q1,[x0]; cbz w2,L; ldr q1,[x3];
+      // L: str q1,[x1]; ret`, Q1 reaches the store through a PHI. That is a use.
       auto load_sibling_used = [&](uint32_t id) -> bool {
         if (!is_vec_load(out->insts[id])) return false;
         const uint64_t pc = out->insts[id].pc;
         auto used = [&](uint32_t s) {
           const IrInst& v = out->insts[s];
-          return v.reg_class == REG_CLASS_VEC && !v.dead && is_vec_load(v) && bit(non_ret_used, s);
+          return v.reg_class == REG_CLASS_VEC && !v.dead && is_vec_load(v) && bit(effect_live, s);
         };
         for (uint32_t s = id; s-- > 0u && out->insts[s].pc == pc;)
           if (used(s)) return true;

@@ -570,6 +570,22 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_callee_reads_retry_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_scan_edges_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_global_display_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

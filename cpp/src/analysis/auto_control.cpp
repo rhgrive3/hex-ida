@@ -236,9 +236,11 @@ int32_t hex_auto_numeric_leads(uint64_t* rows, uint32_t bytes, uint32_t anchors)
     for (unsigned i = group ? anchors : 0; i < end; ++i) {
       uint64_t* row = rows + 2*i;
       row[1] = 0;
-      if (added == 2) continue;
       unsigned j = 0;
       while (j < count && kept[j] != row[0]) ++j;
+      // REG-NUMERIC-LEAD-ANCHOR: anchors A,B and sources C,D,A: A is kept, so
+      // its source reason stays although C and D used both new slots.
+      if (j == count && added == 2) continue;
       if (seen & (1u << j)) continue;
       seen |= 1u << j;
       if (j == count) { kept[count++] = row[0]; ++added; }

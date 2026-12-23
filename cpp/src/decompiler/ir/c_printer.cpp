@@ -6820,6 +6820,13 @@ typedef struct {
     }
   }
 
+  // REG-LINE-MAP-FOLDED-ELSE-IF: `else { v = f(); if (v) ... }` folds into an
+  // `else if`, which does not pass emit_stmt: keep the address of `v = f()`.
+  void record_else_if_line(const CStmt* s) {
+    folded_line_ = s->folded_count ? s : nullptr;
+    record_line(s->source_addr, s->source_block);
+  }
+
   void record_line(uint64_t addr, uint32_t block_id) {
     if (const CStmt* s = folded_line_) {
       folded_line_ = nullptr;
@@ -8149,7 +8156,7 @@ typedef struct {
           if (eb->kind == CSTMT_IF) {
             emit_indent(indent);
             emit_c("} else ");
-            record_line(eb->source_addr, eb->source_block);
+            record_else_if_line(eb);
             emit_else_if_chain(eb, indent, depth + 1u);
             return;
           }
@@ -8451,7 +8458,7 @@ typedef struct {
       if (eb->kind == CSTMT_IF) {
         emit_indent(indent);
         emit_c("} else ");
-        record_line(eb->source_addr, eb->source_block);
+        record_else_if_line(eb);
         emit_else_if_chain(eb, indent, depth + 1u);
         return;
       }

@@ -9785,6 +9785,14 @@ static void test_vec128_return_inference() {
     }
   }
   {
+    // REG-VEC128-SIBLING-PHI: ldp q0,q1,[x0]; cbz w2,+8; ldr q1,[x3];
+    // str q1,[x1]; ret. Q1 is stored through a PHI, so Q0 is copy residue.
+    const uint32_t words[] = {0xad400400u, 0x34000042u, 0x3dc00061u, 0x3d800021u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 5u, IrV2OutputIntent::Display, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "void vec_ret("));
+  }
+  {
     // cbz w0,+12; add v0.4s,v1.4s,v0.4s; ret; mul v0.4s,v1.4s,v0.4s; ret.
     const uint32_t words[] = {0x34000060u, 0x4ea08420u, enc_ret(), 0x4ea09c20u, enc_ret()};
     IrV2Result res{};

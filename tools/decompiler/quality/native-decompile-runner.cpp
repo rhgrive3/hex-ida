@@ -14,6 +14,7 @@
 //   Without it (the CI measurement) every function is decompiled in isolation.
 //   where <abi> is one of: aapcs64 | darwin | darwin_arm64 | darwin_swift | darwin_swift_arm64 | swift
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +91,13 @@ struct CodeSpan {
 std::map<std::string, std::string> g_images;
 std::multimap<long long, CodeSpan> g_code_map;
 
+// REG-CODE-MAP-FIELDS: strtoull reads `junk` as 0, which would supply the
+// image header as callee code.
+bool number(const std::string& s, int base, uint64_t* out) {
+  const auto r = std::from_chars(s.data(), s.data() + s.size(), *out, base);
+  return !s.empty() && r.ec == std::errc{} && r.ptr == s.data() + s.size();
+}
+
 bool load_code_map(const char* path) {
   std::ifstream in(path);
   if (!in) return false;
@@ -105,10 +113,13 @@ bool load_code_map(const char* path) {
       if (!b) return false;
       it = g_images.emplace(image, std::string(std::istreambuf_iterator<char>(b), {})).first;
     }
-    const CodeSpan span{std::strtoull(va.c_str(), nullptr, 16), &it->second,
-                        std::strtoull(offset.c_str(), nullptr, 10), std::strtoull(size.c_str(), nullptr, 10)};
+    uint64_t id = 0u;
+    CodeSpan span{0u, &it->second, 0u, 0u};
+    if (va.rfind("0x", 0u) == 0u) va.erase(0u, 2u);
+    if (!number(idx, 10, &id) || id > INT64_MAX || !number(va, 16, &span.va) ||
+        !number(offset, 10, &span.offset) || !number(size, 10, &span.size)) return false;
     if (span.offset > it->second.size() || span.size > it->second.size() - span.offset) return false;
-    g_code_map.emplace(std::strtoll(idx.c_str(), nullptr, 10), span);
+    g_code_map.emplace(static_cast<long long>(id), span);
   }
   return true;
 }
@@ -119,10 +130,12 @@ void map_callee_code(long long idx, const std::vector<uint32_t>& words, uint64_t
   if (range.first == range.second) return;
   constexpr uint32_t kChunkWords = 256u;
   for (uint32_t round = 0u; round < 16u; ++round) {
-    uint64_t missing[64];
+    // The query reports at most 1024 direct targets. A smaller buffer could
+    // hold only unmapped ones and hide a mapped target behind them.
+    uint64_t missing[1024];
     const uint32_t n = hex_engine_callee_code_missing(
         words.data(), static_cast<uint32_t>(words.size()), static_cast<uint32_t>(base),
-        static_cast<uint32_t>(base >> 32u), missing, 64u);
+        static_cast<uint32_t>(base >> 32u), missing, 1024u);
     bool mapped = false;
     for (uint32_t i = 0u; i < n; ++i) {
       for (auto it = range.first; it != range.second; ++it) {

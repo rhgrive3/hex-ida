@@ -204,7 +204,7 @@
         if (mem.pair && mem.reg2 != null) unknown(mem.reg2);
       }
       if (mem.statusReg != null) unknown(mem.statusReg);
-      if ((mem.mode === 'pre' || mem.mode === 'post') && !mem.vector) unknown(mem.base);
+      if ((mem.mode === 'pre' || mem.mode === 'post')) unknown(mem.base); // REG-LOOP-KILL-VECTOR-BASE
       return;
     }
 
@@ -528,7 +528,7 @@
                     const sr = mem.statusReg;
                     if (sr >= 0 && sr < 32) { values[sr] = null; lastWrite[sr] = byteOff; }
                   }
-                  if ((mem.mode === 'pre' || mem.mode === 'post') && !mem.vector) {
+                  if (mem.mode === 'pre' || mem.mode === 'post') { // REG-LOOP-KILL-VECTOR-BASE
                     const b = mem.base;
                     if (b >= 0 && b < 32) { values[b] = null; lastWrite[b] = byteOff; }
                   }

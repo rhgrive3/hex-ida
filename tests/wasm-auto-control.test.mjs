@@ -150,6 +150,10 @@ test('overview keeps separate reason limits and matches exact 64-bit addresses',
   assert.deepEqual(rows.map(row=>row.addr),[a,a+1n,a+3n,a+4n]);
   assert.deepEqual(rows[0].reasons.map(r=>r.code),['threshold-input-return','threshold-coefficient']);
   assert.ok(rows.every(row=>row.structuralOnly && !row.score));
+  // REG-NUMERIC-LEAD-ANCHOR: both new slots are used before the source at an anchor.
+  const late = numericLeadRows({anchors:[{addr:1n},{addr:2n}],sources:[3n,4n,5n,1n].map(addr=>({addr}))});
+  assert.deepEqual(late.map(row=>row.addr),[1n,2n,3n,4n]);
+  assert.deepEqual(late[0].reasons.map(r=>r.code),['threshold-input-return','threshold-coefficient']);
 });
 
 test('WASM selects unseen offsets across transfer boundaries without rounding', async () => {

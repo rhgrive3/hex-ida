@@ -158,6 +158,24 @@ void test_folds() {
     d.text(&store_line, 0x48u);
     check(load_line && load_line == store_line, __LINE__, "folded address left the line map", t);
   }
+  {  // REG-LINE-MAP-FOLDED-ELSE-IF: the first and the second `else if`.
+    Ast a;
+    auto arm = [&](int i, uint64_t pc, CStmt* tail) {
+      CStmt* test[] = {a.set(a.v(i), a.call("g", {}), pc),
+                       a.b.make_if(a.v(i), a.b.make_expr_stmt(a.call("h", {})), tail, pc + 4u)};
+      return a.b.make_block(test, 2u);
+    };
+    a.add(a.b.make_if(a.x(), a.b.make_expr_stmt(a.call("h", {})), arm(1, 0x50u, arm(2, 0x60u, nullptr)), 0x4cu));
+    uint32_t line = 0u;
+    const std::string t = a.text(&line, 0x50u);
+    HAS(t, "} else if (g()) {");
+    LACKS(t, "v1");
+    LACKS(t, "v2");
+    check(line != 0u, __LINE__, "first folded else-if address", t);
+    line = 0u;
+    a.text(&line, 0x60u);
+    check(line != 0u, __LINE__, "second folded else-if address", t);
+  }
   {  // Pure values cross calls and stores.
     Ast a;
     a.add(a.set(a.v(0), a.b.make_binary(CBIN_ADD, a.x(), a.b.make_const_int(8u, a.u64), a.u64)));

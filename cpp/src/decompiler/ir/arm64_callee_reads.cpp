@@ -448,6 +448,18 @@ void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
       } else {
         bw.touch(base, post ? 0 : d.imm_s, bytes);
       }
+      // REG-CALLEE-READS-STORED-FRAME: `add x29,sp,#32; str x29,[sp,#16];
+      // ldr x9,[sp,#16]; ldr x0,[x9]` reads our incoming stack. set_reg exempts
+      // X29, and a slot does not carry its offset, so the store is the escape.
+      // An address below the entry SP is a local object.
+      if ((d.kind == DEC_MEM_STORE || d.kind == DEC_STP) && ((w >> 26u) & 1u) == 0u) {
+        const uint32_t data[2] = {rd, (w >> 10u) & 31u};
+        for (uint32_t k = 0u; k < (pair ? 2u : 1u); ++k) {
+          if (data[k] == 31u) continue;
+          const int32_t v = s.off[data[k]];
+          if (v == kUnknownStack || (v != kNotStack && v >= 0)) bw.stack_unbounded();
+        }
+      }
       for (uint32_t r = 0u; r < 31u; ++r)
         if ((e.writes >> r) & 1ULL) s.off[r] = kNotStack;
       if (post || pre) {
@@ -546,6 +558,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
     bw.current = l;
     const uint64_t reads_before = bw.reads;
     bw.reads = 0u;
+    bool called = false;
     for (uint64_t pc = bw.leaders[l].pc;; pc += 4u) {
       if (pc != bw.leaders[l].pc && bw.find(pc, false) != UINT32_MAX) {
         bw.flow(pc, s);
@@ -554,7 +567,13 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       uint32_t w = 0u;
       DecInsn d{};
       if (++c.steps > kMaxTotalSteps || !fetch(c, pc, &w) || !decode_arm64_word(w, pc, pc, 1u, &d)) return false;
-      if (d.kind == DEC_TRAP) break;
+      if (d.kind == DEC_TRAP) {
+        // REG-CALLEE-READS-TRAP: `cbz w0,L; ret; L: str w1,[x20]; brk` needs
+        // X20 from its caller. Only a trap behind a call that does not return
+        // is outside the function's own paths.
+        if (!called) bw.leaders[l].returns = true;
+        break;
+      }
       if (is_return(d)) {
         bw.reads |= arm64_reg_effects(w, d).reads & ~s.written;
         bw.leave(s);
@@ -575,6 +594,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         // the caller goes on reading its own arguments from them.
         bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
         bw.unknown_callee(s);
+        called = true;
         continue;
       }
       if (d.kind == DEC_BL) {
@@ -582,6 +602,7 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         if (n == UINT32_MAX || c.edge_count == kMaxEdges) return false;
         c.edges[c.edge_count++] = Edge{n, self};
         bw.apply_callee(s, c.nodes[n]);
+        called = true;
         continue;
       }
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
