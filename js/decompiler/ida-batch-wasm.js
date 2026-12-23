@@ -256,3 +256,57 @@ export function debugLayoutsWasm(lines,options) {
   }
   return out;
 }
+
+// The plan links signatures to their own braces. Only the caller knows
+// the original line objects, addresses and source-map identities.
+export function unitPlanWasm(records,lines,options) {
+  const n=records.length;
+  if (!n || n>65536 || getEngineMode(options)==='js') return null;
+  const texts=records.map(r=>r.code);
+  const input=pack(texts);
+  if (!input || 12*n+input.length>MAX_BYTES) return null;
+  const size=Math.min(MAX_BYTES,65536+240*n+4*input.length);
+  const flags=Uint32Array.from(records,(r,i)=>{
+    const line=lines[i],text=typeof line==='string'?line:line?.text;
+    return (r.indent<<8) | +(r.kind==='sig') | (+r.blank<<1) | (+(r.kind==='decl')<<2) |
+      (+/^[ \t]+\{\s*$/.test(text)<<5);
+  });
+  const result=runAutoBatch('ida_unit','hex_ida_cleanup',size,(run,buffer,ptr)=>{
+    const words=new Uint32Array(buffer,ptr,3*n);
+    const bytes=new Uint8Array(buffer,ptr,size);
+    for (let i=0;i<n;++i) words[i*3]=flags[i];
+    bytes.set(input,n*12);
+    if (run(ptr,size,n,input.length,14)!==0) return null;
+    const read=(pos,len)=>{
+      if (pos<12*n+input.length || pos+len>size) throw new RangeError('invalid plan string');
+      return decoder.decode(bytes.subarray(pos,pos+len));
+    };
+    const chunks=[],plans=[],globalTypes=new Map(),changes=[];
+    let start=0;
+    for (let i=0;i<n;++i) {
+      const code=words[3*i],a=words[3*i+1],b=words[3*i+2];
+      if (code&1) {
+        if (i<start || a<i || a>=b || b>=n) return null;
+        plans.push({sig:i-start,open:a-start,close:b-start,guard:!!(code&2),stack:!!(code&4)});
+        chunks.push([start,b+1]);
+        start=b+1;
+        if (code&64) {
+          if (words[3*b]!==64) return null;
+          changes.push({i,text:read(words[3*b+1],words[3*b+2])});
+        }
+      } else if (code===32) {
+        const global=read(a,b),split=global.indexOf(' ');
+        if (split<1) return null;
+        globalTypes.set(global.slice(0,split),global.slice(split+1));
+      } else if (code===8 || code===16) changes.push({i,kind:code===8?'stmt':'ctrl'});
+      else if (code!==0 && code!==64) return null;
+    }
+    return {chunks,plans,tail:start,globalTypes,changes};
+  });
+  if (!result) return null;
+  const updated=result.changes.length?lines.slice():lines;
+  for (const {i,...data} of result.changes) {
+    updated[i]=typeof lines[i]==='string'?(data.text??lines[i]):{...lines[i],...data};
+  }
+  return {...result,lines:updated};
+}

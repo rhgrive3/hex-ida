@@ -51,6 +51,14 @@ int main() {
                        "int f(void *p)\0{\0    return *(int32_t *)p;\0}";
     assert(records(10,debug,8,sizeof(debug))==0);
     assert(wire[19]==std::strlen("    return p->x;"));
+    const char unit[]="int f(int x)\0{\0if (x) {\0int x = 2;\0}\0return x;\0}";
+    assert(records(14,unit,7,sizeof(unit))==0);
+    // Rebuild with normal signature/statement flags, not text-mode flags.
+    std::memset(wire,0,sizeof(wire));
+    std::memcpy(reinterpret_cast<char*>(wire)+84,unit,sizeof(unit));
+    wire[6]=wire[12]=wire[15]=1u<<8; wire[9]=2u<<8;
+    assert(hex_ida_cleanup(wire,sizeof(wire),7,sizeof(unit),14)==0);
+    assert((wire[0]&3)==3 && wire[1]==1 && wire[2]==6);
     const char slots[]="int var_010;\0int local_10;\0return local_10;";
     std::memset(wire,0,sizeof(wire));
     std::memcpy(reinterpret_cast<char*>(wire)+36,slots,sizeof(slots));

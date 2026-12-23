@@ -24,7 +24,7 @@
 import { countCodeBraces, countIdent, hasMessageSend, isIdentCharCode, isWholeMessageSend, matchParen, splitTop } from './ida-style-lex.js';
 import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { cleanupBatchWasm, debugLayoutsWasm, maskLinesWasm } from './ida-batch-wasm.js';
+import { cleanupBatchWasm, debugLayoutsWasm, maskLinesWasm, unitPlanWasm } from './ida-batch-wasm.js';
 import { hideRepeatedCompareComments } from './ida-compare-comments.js';
 import { cleanupReexecutableLines } from './ida-reexecutable.js';
 import { cStringLiteral } from './string-literals.js';
@@ -4191,7 +4191,7 @@ function coalesceContiguousMemCopiesJs(sig, body) {
   flush();
 }
 
-function idaStyleCore(lines, options) {
+function idaStyleCore(lines, options, plan = null) {
   // Safe bail guard for pathological mega-lines (e.g. 345KB single-line hash expansions)
   let totalChars = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -4201,7 +4201,7 @@ function idaStyleCore(lines, options) {
     if (totalChars > 1048576) return null;
   }
   const rawLinesArr = Array.isArray(lines) ? lines : [];
-  const hasAllmanStateMachine = rawLinesArr.some((l) => /\b__hex_state\b/.test(lineText(l)))
+  const hasAllmanStateMachine = !plan && rawLinesArr.some((l) => /\b__hex_state\b/.test(lineText(l)))
     && rawLinesArr.some((l) => /^[ \t]+\{\s*$/.test(lineText(l)));
   // REG-IDA-NESTED-DECL-KIND / U16 / U17 / A-NEW-6 / A-R2-6: pre-built WASM
   // idaStyleCore does not recognize demoted/stmt-kind block-scoped declarations
@@ -4221,7 +4221,7 @@ function idaStyleCore(lines, options) {
   // (A-NEW-7, braces elided). Single-line inline blocks keep the old rule.
   // Regressions: tests/reg-ida-nested-decl-kind.test.mjs and
   // tests/wasm-phase15-ida-style-full-parity.test.mjs.
-  const hasNestedBodyDecl = (() => {
+  const hasNestedBodyDecl = plan?.guard ?? (() => {
     const lex = { inBlockComment: false, inString: '' };
     let depth = 0;
     let seenSig = false;
@@ -4297,13 +4297,13 @@ function idaStyleCore(lines, options) {
     ? { ...options, dwarfStackVars }
     : options;
   let wasmInputLines = lines;
-  if (!hasAllmanStateMachine && !hasNestedBodyDecl && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
+  if (!hasAllmanStateMachine && !hasNestedBodyDecl && (plan?.stack ?? (rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))))) {
     const preObj = lines.some((x) => x !== null && typeof x === 'object'), preIndent = preObj ? 4 : detectIndentUnit(lines);
     const preRecs = recordsFromLines(lines, preIndent, options);
-    const pSig = findSignature(preRecs);
-    let pOpen = pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1;
+    const pSig = plan?.sig ?? findSignature(preRecs);
+    let pOpen = plan?.open ?? (pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1);
     while (pOpen >= 0 && pOpen < preRecs.length && preRecs[pOpen].blank) pOpen++;
-    const pClose = pOpen >= 0 && preRecs[pOpen]?.code.trimEnd().endsWith('{') ? preRecs.findLastIndex((r, i) => i > pOpen && !r.blank && r.code === '}' && r.indent === preRecs[pSig].indent) : -1;
+    const pClose = plan?.close ?? (pOpen >= 0 && preRecs[pOpen]?.code.trimEnd().endsWith('{') ? preRecs.findLastIndex((r, i) => i > pOpen && !r.blank && r.code === '}' && r.indent === preRecs[pSig].indent) : -1);
     if (pClose >= 0) {
       const preBody = preRecs.slice(pOpen + 1, pClose);
       const indent=preRecs[pSig].indent+1;
@@ -17337,12 +17337,15 @@ export function idaStyleLines(lines, options = {}) {
     if (options.reexecutable !== true && fixPosixArity(recsAll)) {
       lines = recsAll.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
     }
-    const { chunks, tail } = functionChunks(recsAll);
+    const unit=options.reexecutable || options.autoWasm ? unitPlanWasm(recsAll,lines,options) : null;
+    if (!unit && options.autoWasm) autoWasmRequired('ida_unit','hex_ida_cleanup');
+    const { chunks, tail } = unit ?? functionChunks(recsAll);
+    if (unit) lines=unit.lines;
     if (!chunks.length) return { lines: lines.slice(), applied: false };
     // the unit's globals: `#define global_1A2F (__hex_global_1A2F_buf[0])` is one byte
     if (!options.globalTypes) {
-      const globalTypes = new Map();
-      for (const item of lines) {
+      const globalTypes = unit?.globalTypes ?? new Map();
+      if (!unit) for (const item of lines) {
         const t = lineText(item).trim();
         if (!t.includes('global_')) continue;
         let m = /^#define\s+(global_[0-9A-Fa-f]+)\s+\(__hex_global_\1_buf\[0\]\)$/.exec(t);
@@ -17362,13 +17365,13 @@ export function idaStyleLines(lines, options = {}) {
       const sigAt = findSignature(recsAll, from, to);
       return sigAt < 0 ? null : recsAll[sigAt];
     };
-    const sigs = chunks.map(chunkSig);
+    const sigs = unit ? unit.plans.map(({sig},i)=>recsAll[chunks[i][0]+sig]) : chunks.map(chunkSig);
     // the function being read comes last; everything before it is a helper
     let target = -1;
     for (let c = 0; c < sigs.length; c++) if (sigs[c]) target = c;
     const reexecutable = options.reexecutable === true;
     const foldHelpers = !reexecutable && options.hideHelpers !== false && chunks.length > 1 && target > 0;
-    const repaired = repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target);
+    const repaired = !unit && repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target);
     if (repaired) {
       lines = repaired;
       const recsRep = recordsFromLines(lines, null, options);
@@ -17379,15 +17382,15 @@ export function idaStyleLines(lines, options = {}) {
       }
       applied = true;
     }
-    const targetName = target >= 0 ? parseSignature(sigs[target].code)?.name : null;
+    const targetName = foldHelpers && target >= 0 ? parseSignature(sigs[target].code)?.name : null;
     const segments = [];
     for (let c = 0; c < chunks.length; c++) {
       const [from, to] = chunks[c];
-      const part = demoteNestedDeclKinds(lines.slice(from, to), sigs[c]?.indent);
+      const part = unit ? lines.slice(from,to) : demoteNestedDeclKinds(lines.slice(from, to), sigs[c]?.indent);
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
         : (from === 0 ? options : { ...options, hideCompilePrelude: true });
-      let done = idaStyleCore(part, chunkOpts);
+      let done = idaStyleCore(part, chunkOpts, unit?.plans[c]);
       if (done && !reexecutable) {
         // REG-IDA-CALL-ARGUMENT-LOSS: Folding t = f(/* arguments unknown */)
         // into return t can render f() in the native style core. Reuse the

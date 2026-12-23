@@ -242,3 +242,22 @@ test('REG-IDA-CONST-SIGN: const int32_t retains signed comparisons in inferred v
   assert.deepEqual(facts[0].fields.map(f=>f.kind),['i','u']);
   assert.ok(lines.includes('    return s_p->f0 < 0 && s_p->f4;'));
 });
+
+test('REG-IDA-UNIT: function boundaries, signed nested shadows, global types and helper recovery',async()=>{
+  const {unitPlanWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  const lines=['static int live(int arg);','extern uint32_t global_AB;',
+    'static int main(int x)','{','    return x;','}',
+    'int main(int x) {','    if (x) {','        int x = 2;','        live(x);','    }','    return live(x);','}'];
+  const recs=lines.map((text,i)=>({code:text.trim(),indent:text.search(/\S/)/4,kind:i===8?'decl':'stmt'}));
+  const input=lines.map((text,i)=>({text,kind:recs[i].kind,row:i}));
+  const plan=unitPlanWasm(recs,input,{autoWasm:true});
+  assert.deepEqual(plan.chunks,[[0,6],[6,13]]);
+  assert.equal(plan.globalTypes.get('global_AB'),'uint32_t');
+  assert.equal(plan.lines[2].text,'static int live(int x)');
+  assert.equal(plan.lines[2].row,2);
+  assert.equal(plan.lines[8].kind,'stmt');
+  assert.equal(input[8].kind,'decl');
+  assert.equal(plan.plans[0].guard,false);
+  assert.equal(plan.plans[1].guard,true);
+  assert.equal(unitPlanWasm(recs,input,{_engine:'js'}),null);
+});

@@ -246,7 +246,7 @@ bool contains(Str t,Str word) {
 }
 bool foldAliases(Arena& a,Row* rows,U n) {
   // Walk backwards once to index the final use within each function.
-  struct Use { Str name; U last; };
+  struct Use { Str name; U last,scope; };
   U cap=2;
   while (cap<2*n) cap*=2;
   auto* uses=a.alloc<Use>(cap);
@@ -268,19 +268,19 @@ bool foldAliases(Arena& a,Row* rows,U n) {
     if (!u) return false;
     u->name=d.name;
   }
-  for (U i=n;i--;) {
+  for (U i=n,scope=1;i--;) {
     Str t=rows[i].text;
     if ((rows[i].flags&1) && t.n && t.p[0]=='}') {
-      for (U j=0;j<cap;++j) uses[j].last=0;
+      ++scope;
     }
-    if (decls[i].name.n) ends[i]=find(decls[i].name)->last;
+    if (decls[i].name.n) { auto* u=find(decls[i].name); if (u->scope==scope) ends[i]=u->last; }
     Cursor c{t};
     while (c.i<t.n) {
       if (!is_word(c.at())) { ++c.i; continue; }
       U start=c.i;
       while (is_word(c.at())) ++c.i;
       auto* u=find(sub(t,start,c.i));
-      if (u && u->name.n && !u->last) u->last=i;
+      if (u && u->name.n && u->scope!=scope) {u->scope=scope;u->last=i;}
     }
   }
   for (U i=0;i+1<n;++i) {
@@ -942,6 +942,7 @@ bool stack(Arena& a,Row* rows,U n) {
 #include "ida_casts.hpp"
 #include "ida_uniform_buffers.hpp"
 #include "ida_debug_layouts.hpp"
+#include "ida_unit_plan.hpp"
 namespace ida_cleanup {
 // Preserve original row indices between passes without another JS copy.
 template<class Pass>
@@ -980,6 +981,7 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
     ++pos;
   }
   if (pos!=end) return -1;
+  if (op==14) return unitPlan(a,rows,n);
   U head=0;
   Layouts layouts{a,&head};
   bool ok=false;
