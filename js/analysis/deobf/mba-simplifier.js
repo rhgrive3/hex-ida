@@ -637,8 +637,8 @@ function trySimplifyMbaWasm(root, info, opts) {
       newCost: simpCost,
       stats: { dagsInspected: 1, patternRewrites: 0, basisRewrites: 1, proofRejected: 0, nodesEliminated: Math.max(0, origCost - simpCost) },
     };
-  } catch {
-    recordFallback('MBA_WASM_EXCEPTION');
+  } catch (err) {
+    recordFallback('MBA_WASM_EXCEPTION', err);
     return null;
   }
 }

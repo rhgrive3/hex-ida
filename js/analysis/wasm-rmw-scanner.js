@@ -291,8 +291,8 @@ export function scanArm64RmwFields(bytes, opts = {}) {
           unsupportedArch: false,
         };
       }
-    } catch {
-      recordFallback('rmw_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('rmw_scanner:wasm_exception', err);
     }
   }
 

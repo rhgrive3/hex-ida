@@ -133,7 +133,10 @@ test('4. panels-base.js has no broken no-arg cancelSearch() calls and guards sho
   const summaryEnd = src.indexOf('export function applySemantic(', summaryStart);
   const summarySrc = src.slice(summaryStart, summaryEnd);
   assert.match(summarySrc, /const epoch = app\.backend\.gen;/);
-  assert.match(summarySrc, /if \(!sheet\.root\.isConnected \|\| epoch !== app\.backend\.gen\) return;/);
+  assert.match(summarySrc, /const isCurrent = \(\) => sheet\.root\.isConnected !== false && epoch === app\.backend\.gen && sliceIndex === app\.store\?\.get\?\.\('sliceIndex'\);/);
+  assert.match(summarySrc, /if \(controller\.signal\.aborted \|\| !isCurrent\(\)\) return;\s*box\.set/);
+  assert.match(summarySrc, /if \(controller\.signal\.aborted \|\| !isCurrent\(\)\) return;\s*box\.done\(\);\s*applySemantic/);
+  assert.match(summarySrc, /if \(controller\.signal\.aborted \|\| err\?\.name === 'AbortError' \|\| !isCurrent\(\)\) return;/);
 
   // Verify showStrings tracks scanToken + activeRequest and cancels prior/onClose requests
   const stringsStart = src.indexOf('export function showStrings(');
@@ -201,10 +204,24 @@ test('5. CodeViewer.scrollByRows guards previousBoundary callback against naviga
     assert.equal(invalidateCalls.length, 0);
   }
 
-  // Case D: still current -> updates variableError and invalidates
+  // A live page keeps its decoded rows and reports the boundary to the UI.
+  {
+    const { viewer, resolve, invalidateCalls } = makeViewer();
+    const notices = [];
+    viewer.onVariableBoundaryNotice = (notice) => notices.push(notice);
+    viewer.scrollByRows(-1);
+    resolve({ status: 'ambiguous' });
+    await Promise.resolve();
+    assert.deepEqual(notices, [{ address: 0x1000n, status: 'ambiguous' }]);
+    assert.equal(viewer.variableError, null);
+    assert.equal(invalidateCalls.length, 0);
+  }
+
+  // With no rows left and no UI callback, the error must be rendered inline.
   {
     const { viewer, resolve, invalidateCalls } = makeViewer();
     viewer.scrollByRows(-1);
+    viewer.variableRows = [];
     resolve({ status: 'ambiguous' });
     await Promise.resolve();
     await Promise.resolve();
@@ -218,8 +235,8 @@ test('6. worker-legacy.js keys activeRequests/cancelledRequests by epoch:id and 
 
   // Verify epoch:id keying and no redundant .slice() in scanProgram
   assert.match(src, /requestKey\s*=\s*\(epoch,\s*id\)\s*=>\s*`\$\{epoch\}:\$\{id\}`/);
-  assert.match(src, /const outCallFrom = nCalls === callFrom\.length \? callFrom : callFrom\.slice\(0, nCalls\);/);
-  assert.match(src, /const outRefFrom = nRefs === refFrom\.length \? refFrom : refFrom\.slice\(0, nRefs\);/);
+  assert.match(src, /const outCallFrom = nCalls === callFrom\.length \? callFrom : callFrom\.subarray\(0, nCalls\);/);
+  assert.match(src, /const outRefFrom = nRefs === refFrom\.length \? refFrom : refFrom\.subarray\(0, nRefs\);/);
   assert.match(src, /const outKinds = kinds\.length <= words \? kinds : kinds\.slice\(0, words\);/);
 
   // Behavioral test of cross-epoch request deletion isolation by executing the onmessage logic in VM

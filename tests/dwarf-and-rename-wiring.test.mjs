@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { extractFunctionPrototypes } from '../js/analysis/debug/dwarf.js';
+import { extractFunctionPrototypes, parseDebugInfo } from '../js/analysis/debug/dwarf.js';
 import { mergeMachOAnalysisResults } from '../js/macho-analysis-merge.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
@@ -534,6 +534,98 @@ test('RET X30 DWARF witness rejects unbound and inexact parameter evidence', () 
     { form: 0x17, location: 0 },                  // section offset
     { bytes: 8 }, { childrenComplete: false }, { prototyped: false }, { convention: 3 }, { complete: false },
   ]) assert.equal(make(option), undefined, JSON.stringify(option));
+});
+
+// REG-RET-X0-LOCALS: optimized locals are not extra ABI parameters.
+// The concrete definition alone must bind the full four-byte RET and X0.
+test('RET X30 DWARF witness distinguishes locals and paired origin types from extra parameters', () => {
+  const unit = { start: 0, version: 5, addressSize: 8 };
+  const attr = (value, form = 0x13) => ({ value, form });
+  const node = (offset, tag, parent, children, attrs = []) => ({
+    offset, tag, parent, unit, children, complete: true, childrenComplete: true, attributes: new Map(attrs),
+  });
+  const make = (useOrigin, change = () => {}) => {
+    const sig = [[3, attr('pass', 8)], [0x27, attr(true, 0x0c)], [0x49, attr(40)]];
+    const param = [[3, attr('x', 8)], [0x49, attr(40)]];
+    const fn = node(10, 0x2e, 1, [20, 30], [[0x11, attr(4096n, 1)], [0x12, attr(4, 6)],
+      ...(useOrigin ? [[0x31, attr(50)]] : sig)]);
+    const arg = node(20, 5, 10, [], [[2, attr(Uint8Array.of(0x50), 0x18)],
+      ...(useOrigin ? [[0x31, attr(60)]] : param)]);
+    const local = node(30, 0x34, 10, []);
+    const origin = node(50, 0x2e, 1, [60, 70], [...sig, [0x20, attr(1, 0x0b)]]);
+    const formal = node(60, 5, 50, [], param);
+    const block = node(70, 0x0b, 50, [80]);
+    const nested = node(80, 0x34, 70, []);
+    const dies = new Map([
+      node(1, 0x11, null, [10, 40, 50], [[0x13, attr(0x1d, 5)]]), fn, arg, local,
+      node(40, 0x24, 1, [], [[3, attr('int', 8)], [0x0b, attr(4, 0x0b)], [0x3e, attr(5, 0x0b)]]),
+      origin, formal, block, nested,
+    ].map((die) => [die.offset, die]));
+    change({ fn, arg, local, origin, formal, nested });
+    return extractFunctionPrototypes({ dies })['4096']?.dwarfRetX0;
+  };
+  for (const inherited of [false, true]) {
+    assert.deepEqual(make(inherited), { address: '4096', type: 'int', paramName: 'x' });
+    for (const edit of [
+      ({ local }) => { local.tag = 0x18; }, // unspecified_parameters
+      ({ local }) => { local.tag = 5; },
+      ({ local }) => { local.complete = false; },
+      ({ local }) => { local.parent = 50; },
+      ({ arg }) => { arg.attributes.set(2, attr(Uint8Array.of(0x51), 0x18)); },
+    ]) assert.equal(make(inherited, edit), undefined);
+  }
+  for (const edit of [
+    ({ origin }) => { origin.unit = { ...unit }; },
+    ({ origin }) => { origin.attributes.set(0x36, attr(3, 0x0b)); },
+    ({ origin }) => { origin.attributes.set(0x31, attr(50)); },
+    ({ formal }) => { formal.parent = 10; },
+    ({ nested }) => { nested.tag = 0x18; },
+    ({ fn }) => { fn.attributes.set(0x49, attr(40)); },
+    ({ arg }) => { arg.attributes.set(0x31, attr(60, 0x10)); }, // nonlocal
+    ({ arg, formal }) => {
+      formal.attributes.set(2, arg.attributes.get(2));
+      arg.attributes.delete(2);
+    },
+  ]) assert.equal(make(true, edit), undefined);
+});
+
+// REG-RET-X0-CU-RANGES: verify containment separately from the provider's
+// completeness claim. #5731 still withholds every range-only DIE.
+test('RET X30 requires the entire PC extent to lie inside one verified CU interval', () => {
+  const u32 = n => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24];
+  const addr = n => [...u32(n), ...u32(0)];
+  const section = bytes => Uint8Array.from([...u32(bytes.length), ...bytes]);
+  const debug_abbrev = Uint8Array.of(
+    1, 0x11, 1, 0x13, 0x0b, 0x55, 0x17, 0x11, 1, 0, 0, // C CU, ranges/sec_offset, low_pc
+    2, 0x24, 0, 3, 8, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // int
+    3, 0x2e, 1, 3, 8, 0x27, 0x19, 0x49, 0x13, 0x11, 1, 0x12, 0x0b, 0, 0, // function
+    4, 5, 0, 3, 8, 0x49, 0x13, 2, 0x18, 0, 0, 0, // argument in X0
+  );
+  const run = ({ pc = 4096, size = 4, offset = 25, end = [0], addressSize = 8,
+    headerVersion = 5, signal, budget } = {}) => {
+    const debug_info = section([
+      5, 0, 1, 8, ...u32(0), 1, 0x1d, ...u32(offset), ...addr(0),
+      2, 105, 110, 116, 0, 4, 5,
+      3, 102, 0, ...u32(26), ...addr(pc), 4,
+      4, 120, 0, ...u32(26), 1, 0x50, 0, 0,
+    ]);
+    const debug_rnglists = section([
+      headerVersion, 0, addressSize, 0, ...u32(0),
+      5, ...addr(2048), 4, 0, 4, 0, // another valid range list
+      7, ...addr(4096), size, ...end,
+    ]);
+    const parsed = parseDebugInfo({ debug_info, debug_abbrev, debug_rnglists }, budget, { signal });
+    assert.equal(parsed.complete, false);
+    if (parsed.dies.has(12)) assert.equal(parsed.dies.get(12).complete, false);
+    return extractFunctionPrototypes(parsed)[pc]?.dwarfRetX0;
+  };
+  assert.equal(run()?.paramName, 'x');
+  for (const options of [
+    { size: 3 }, { pc: 4100 }, { offset: 26 }, { offset: 12 }, { offset: 13 },
+    { end: [] }, { end: [1, 0] }, { end: [7, ...addr(4096), 4, 0] },
+    { addressSize: 4 }, { headerVersion: 4 }, { signal: AbortSignal.abort() },
+    { budget: { maxBytesScanned: 8 } },
+  ]) assert.equal(run(options), undefined);
 });
 
 // Generated from ordinary C, clang-19 --target=aarch64-linux-gnu -std=c11

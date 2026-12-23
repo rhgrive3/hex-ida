@@ -7,6 +7,7 @@ import { commitFunctionTopologyRefinement } from './discovery/topology-refinemen
 const INSTALL_VERSION = 'shared-app-artifacts/v3';
 const STRING_ENTRIES = new WeakMap();
 const PROGRAM_ENTRIES = new WeakMap();
+const DISCOVERY_ONLY_GRAPHS = new WeakMap();
 const ARTIFACT_SOURCES = new WeakMap();
 const SOURCE_OBJECT_IDS = new WeakMap();
 let nextSourceObjectId = 0;
@@ -196,6 +197,15 @@ function artifactSourceGeneration(app) {
   const generation = (prev?.generation ?? 0) + 1;
   ARTIFACT_SOURCES.set(app, { backend, file, backendFile, patches, patchVersion, generation });
   return generation;
+}
+function programArchitecture(app) {
+  return storeValue(app, 'architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown';
+}
+// REG-SCAN-ARCH (ux-review-51-staged-auto-analysis.test.mjs): the decoder
+// can change without changing the epoch, slice, or function-discovery key.
+// Bind the producer, its published graph and discovery retries together.
+function programArtifactIdentity(app, architecture = programArchitecture(app)) {
+  return `${artifactIdentityOf(app)}|arch:${architecture}`;
 }
 function programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration) {
   return `${epoch}:${artifact}:${symbolsGeneration}:${key}:${sourceGeneration}`;
@@ -482,13 +492,13 @@ function createStringEntry(app, key, initialOptions = {}) {
   return entry;
 }
 
-function createProgramEntry(app, key, regions, initialOptions = {}) {
+function createProgramEntry(app, key, regions, architecture, initialOptions = {}) {
   const controller = new AbortController();
   const epoch = epochOf(app);
-  const artifact = artifactIdentityOf(app);
+  const artifact = programArtifactIdentity(app, architecture);
   const sourceGeneration = artifactSourceGeneration(app);
   const isCurrent = () => sourceGeneration === artifactSourceGeneration(app)
-    && epoch === epochOf(app) && sameArtifactOrSettled(artifact, artifactIdentityOf(app));
+    && epoch === epochOf(app) && sameArtifactOrSettled(artifact, programArtifactIdentity(app));
   let boundSymbolsGeneration = null;
   const entry = {
     controller, waiters:0, settled:false, subscribers:new Set(), result:null, promise:null,
@@ -502,7 +512,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
   entry.promise = (async () => {
     const primary = regions.find((region) => region.section === '__text') || regions[0];
     let discoveryProgressOpen = true;
-    const discovery = app.ensureFunctions?.(primary, {
+    const discoveryRequest = app.ensureFunctions?.(primary, {
       signal:controller.signal,
       onProgress:(progress) => { if (discoveryProgressOpen) publishProgress(entry, progress); },
       priority:entry.producerOptions.priority,
@@ -518,7 +528,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     // Changes after this boundary are still rejected below, so a refinement
     // racing the actual program scan cannot publish a projection against stale
     // symbols (#4487).
-    try { await discovery; } finally { discoveryProgressOpen = false; }
+    try { await discoveryRequest; } finally { discoveryProgressOpen = false; }
     throwIfAborted(controller.signal);
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     // Apple symbol recovery must precede the generation binding and program
@@ -545,9 +555,30 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
       cacheKey = nextCacheKey;
       live.set(cacheKey, entry);
     }
-    const scans = [], failures = [];
+    // REG-SCAN-REUSE (ux-review-51-staged-auto-analysis.test.mjs): a complete
+    // region scan with unresolved function starts is still partial. Retry
+    // discovery above, but reuse its graph only while every input is unchanged.
+    const discovery = app.symbols?.functionDiscovery;
     const dataRangeUniverse = dataRanges(app);
     const ranges = dataRangeUniverse.ranges;
+    const cached = app.program;
+    const stamp = cached && DISCOVERY_ONLY_GRAPHS.get(cached);
+    if (stamp && stamp.appId === sourceObjectId(app) && stamp.mapKey === cacheKey && app.programKey === key
+        && stamp.symbols === app.symbols && stamp.discovery === discovery
+        && discovery?.attempted === true && discovery.complete === false
+        && discovery.discoveryKey === stamp.discoveryKey && app.symbols.functionStartsComplete !== true
+        && cached.completeness?.reasons?.length === 1
+        && cached.completeness.reasons[0] === 'function-discovery-incomplete'
+        && stamp.complete === dataRangeUniverse.complete && stamp.ranges.length === ranges.length
+        && stamp.ranges.every((r, i) => r.lo === ranges[i].lo && r.hi === ranges[i].hi)
+        && stamp.regions.length === regions.length && stamp.regions.every((r, i) =>
+          r.id === regions[i].id && r.size === regions[i].size && r.vmAddr === regions[i].vmAddr
+          && r.fileOffset === regions[i].fileOffset)) {
+      entry.retryableIncomplete = true;
+      entry.result = cached;
+      return cached;
+    }
+    const scans = [], failures = [];
     const counts = new Map();
     let scannedRefs = 0;
     let calls = PROGRAM_MERGE_LIMITS.calls, refs = PROGRAM_MERGE_LIMITS.refs, kinds = PROGRAM_MERGE_LIMITS.kindWords;
@@ -566,7 +597,7 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
         if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
         publishProgress(entry, { phase:'program', region:region.id, done:index + fraction, all:regions.length });
       }, {
-        architecture:storeValue(app, 'architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown',
+        architecture,
         callLimit:splitLimit(calls, size, remainingBytes),
         refLimit:splitLimit(refs, size, remainingBytes),
         kindLimit:splitLimit(kinds, size, remainingBytes),
@@ -610,6 +641,16 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
     // pin: the next caller retries and can upgrade to complete (#5312).
     entry.retryableIncomplete = program?.completeness?.complete === false
       && program?.unsupported !== true && program?.refsCapped !== true && program?.callsCapped !== true;
+    if (discovery?.attempted === true && discovery.complete === false && discovery.discoveryKey
+        && failures.length === 1 && failures[0] === 'function-discovery-incomplete'
+        && program.completeness?.reasons?.length === 1 && !program.unsupported
+        && !program.callsCapped && !program.refsCapped && scans.length === regions.length) {
+      DISCOVERY_ONLY_GRAPHS.set(program, {
+        appId:sourceObjectId(app), mapKey:cacheKey, symbols:app.symbols, discovery, discoveryKey:discovery.discoveryKey,
+        ranges, complete:dataRangeUniverse.complete,
+        regions:regions.map(({ id, size, vmAddr, fileOffset }) => ({ id, size, vmAddr, fileOffset })),
+      });
+    }
     app.programScan = merged;
     app.programKey = key;
     app.program = program;
@@ -765,7 +806,8 @@ export function installSharedAppArtifacts(app) {
     const regions = executableRegions(app);
     if (!regions.length) return Promise.resolve(null);
     const epoch = epochOf(app);
-    const artifact = artifactIdentityOf(app);
+    const architecture = programArchitecture(app);
+    const artifact = programArtifactIdentity(app, architecture);
     const key = regions.map((region) => region.id).join('|');
     const sourceGeneration = artifactSourceGeneration(app);
     const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key, sourceGeneration);
@@ -779,7 +821,7 @@ export function installSharedAppArtifacts(app) {
       && cachedProgram.completeness?.complete === true && programStampMatches && programSourceMatches) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
     if (!entry) {
-      entry = createProgramEntry(app, key, regions, options);
+      entry = createProgramEntry(app, key, regions, architecture, options);
       // Same producer-start race as ensureStrings (#5816): invalidate a
       // zero-waiter entry whose consumer aborted during producer start.
       if (options.signal?.aborted) {

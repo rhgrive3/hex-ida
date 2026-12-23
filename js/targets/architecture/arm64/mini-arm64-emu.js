@@ -2868,13 +2868,13 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
           : (faultCode === 3 || faultCode === 4)
             ? HEX_EMU_STOP_REASON.UNINIT_READ
             : HEX_EMU_STOP_REASON.UNSUPPORTED_INSN,
-      faultCode,
-      stepsUsed: stepCount,
-      cowPagesUsed: 0,
-      partialRun: faultCode !== 1,
-      dirtySpans: [],
-      x0,
-      sp,
+        faultCode,
+        stepsUsed: stepCount,
+        cowPagesUsed: 0,
+        partialRun: faultCode !== 1,
+        dirtySpans: [],
+        x0,
+        sp,
         flags: {
           N: (nzcv >>> 31) & 1,
           Z: (nzcv >>> 30) & 1,
@@ -2887,8 +2887,8 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
         ex.hex_arm64_emu_release(statePtr);
       }
     }
-  } catch {
-    recordFallback('EMU_WASM_EXCEPTION');
+  } catch (err) {
+    recordFallback('EMU_WASM_EXCEPTION', err);
     return null;
   }
 }

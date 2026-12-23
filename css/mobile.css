@@ -110,8 +110,6 @@
   .product-ui-ready .ui-card { padding: var(--ui-space-4); border-radius: var(--ui-radius-md); }
   .product-ui-ready .ui-goal-form { grid-template-columns: 1fr; }
   .product-ui-ready .ui-goal-form .ui-primary-action { width: 100%; }
-  .product-ui-ready .ui-goal-suggestions { display: grid; grid-template-columns: 1fr; }
-  .product-ui-ready .ui-suggestion { width: 100%; }
   .product-ui-ready .ui-tabs,
   .product-ui-ready .ui-scope-tabs { margin-inline: calc(-1 * var(--ui-space-3)); padding-inline: var(--ui-space-3); scroll-padding-inline: var(--ui-space-3); }
   .product-ui-ready .ui-tab,
@@ -422,4 +420,14 @@
    narrower screens (see components.css), so the code starts 49px higher. */
 @media (pointer: coarse) {
   .product-ui-ready:has(.ui-screen[data-screen="function"]) .titlebar { display: none; }
+}
+
+/* Landscape phone: the ink rail meets the ink rows above it, with or without
+   the file row, instead of leaving a light notch in the corner. */
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
+  .product-ui-ready .ui-bottom-nav { top: calc(var(--ui-safe-top) + 92px); }
+  .product-ui-ready:has(.ui-screen[data-screen="function"]) .ui-bottom-nav { top: calc(var(--ui-safe-top) + 44px); }
+}
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 320px) {
+  .product-ui-ready .ui-bottom-nav { top: calc(var(--ui-safe-top) + 44px); }
 }
