@@ -313,6 +313,28 @@ test('real codefuse-arm64 ELF resolves all PLT thunks and decompile uses real na
   assert.doesNotMatch(output, new RegExp(`sub_${strlenThunk.toString(16)}`, 'i'), 'decompile output must not fall back to sub_<HEX>');
 });
 
+test('REG-IR-LIBC-PROTOTYPES: a stale or local name does not establish a hosted C declaration', () => {
+  for (const sectionless of [false, true]) {
+    const { bytes } = buildAarch64PltElf({ sectionless, symbolNames:['malloc','strlen'] });
+    const baseAddr = 0x1000n;
+    const target = RESOLVER + 32n;
+    const bl = Number(((target - (baseAddr + 4n)) / 4n) & 0x03ffffffn);
+    const words = [0xa9bf7bfd, (0x94000000 | bl) >>> 0, 0xa8c17bfd, 0xd65f03c0];
+    const run = fileBytes => {
+      resetHexEngineForTest();
+      const dec = wasmDecompileArm64Function({ words, baseAddr, funcName:'alloc',
+        fileBytes, symbolFor:addr => addr === target ? 'malloc' : null, allowHelperInlining:false });
+      assert.ok(dec?.pseudocode);
+      return dec.pseudocode;
+    };
+    const decl = /extern void\* malloc\(__SIZE_TYPE__\);/;
+    assert.match(run(bytes), decl);
+    const unrelated = buildAarch64PltElf({ sectionless, symbolNames:['strlen','malloc'] });
+    assert.doesNotMatch(run(unrelated.bytes), decl);
+    assert.doesNotMatch(run(null), decl);
+  }
+});
+
 test('verified ELF math imports preserve fixed float prototypes with or without section headers', () => {
   for (const sectionless of [false, true]) {
     resetHexEngineForTest();
@@ -416,7 +438,7 @@ test('name registration failure and rejected verified import never permit caller
   assert.deepEqual(calls,[]);
 });
 
-test('verifiedElfMathImports hardening: duplicate identical PT_LOAD accepted; invalid PT_LOAD, truncated .dynstr, st_shndx!=0, duplicate PT_DYNAMIC, and .dynsym table overflow rejected', () => {
+test('verifiedElfPltImports hardening: duplicate identical PT_LOAD accepted; invalid PT_LOAD, truncated .dynstr, st_shndx!=0, duplicate PT_DYNAMIC, and .dynsym table overflow rejected', () => {
   const { bytes } = buildAarch64PltElf({ sectionless: true, symbolNames: ['j0f', 'lgammaf_r'] });
   const target = RESOLVER + 32n;
   const baseAddr = 0x1000n;

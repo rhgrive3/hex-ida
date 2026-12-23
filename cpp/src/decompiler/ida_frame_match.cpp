@@ -1910,7 +1910,17 @@ bool match_nested_base_off(VolatileArena& a, Str code, bool has_x29, Str* out_re
   bool changed = false;
   uint32_t i = 0u;
   while (i < code.n) {
+    // REG-FRAME-VALUE-OFFSET (wasm-phase12-ida-frame-full-parity):
+    // *(T *)(uintptr_t)(sp - 52) + 1 increments the loaded value. Folding
+    // through a cast, call or unary op would instead shift the address.
     if (code.p[i] == '(') {
+      uint32_t prev = i;
+      while (prev && is_ws(code.p[prev - 1u])) --prev;
+      const char ch = prev ? code.p[prev - 1u] : '(';
+      if (ch != '(' && ch != '=' && ch != '[' && ch != ',' && ch != '?' && ch != ':') {
+        sb.push_ch(a, code.p[i++]);
+        continue;
+      }
       uint32_t p = i + 1u;
       while (p < code.n && is_ws(code.p[p])) ++p;
       Str b = {nullptr, 0u};
@@ -1934,6 +1944,12 @@ bool match_nested_base_off(VolatileArena& a, Str code, bool has_x29, Str* out_re
             uint32_t c2e = p;
             int64_t off2 = 0;
             if (parse_offset_chain_at(code, p, &c2e, &off2)) {
+              uint32_t next = c2e;
+              while (next < code.n && is_ws(code.p[next])) ++next;
+              if (next < code.n && (code.p[next] == '*' || code.p[next] == '/' || code.p[next] == '%')) {
+                sb.push_ch(a, code.p[i++]);
+                continue;
+              }
               int64_t tot = off1 + off2;
               sb.push_str(a, b);
               if (tot > 0) {

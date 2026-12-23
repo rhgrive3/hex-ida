@@ -52,4 +52,10 @@ for (const path of required) {
   assert.equal(result.status, 0, `CircleCI ai-eval must route ${path} (sample ${sample})`);
 }
 
+// Both providers run one shared lane; editing it must trigger both.
+const LANE = 'scripts/ci/lanes/ai-eval-contract.sh';
+for (const provider of [text, job]) assert.ok(provider.includes(`bash ${LANE}`), `both providers must run ${LANE}`);
+assert.ok(pushPaths.has(LANE));
+assert.equal(spawnSync('grep', ['-Eq', circlePattern], { input: `${LANE}\n` }).status, 0);
+
 console.log('AI evaluation workflow trigger coverage PASS (push main + dispatch; PR routed by CircleCI)');

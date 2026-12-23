@@ -378,6 +378,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     const hex::til::TilView* session_til,
     const hex::decompiler::AbiProfile* session_abi,
     hex::decompiler::WorkBudget* session_budget,
+    hex::decompiler::RodataSlice* rodata,
     hex::Arena& emit_arena,
     hex::Arena* scratch_arena,
     const char** out_text,
@@ -446,6 +447,10 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.user_ctx = uctx_ptr;
   v2_in.til = session_til;
   v2_in.budget = session_budget;
+  if (rodata && rodata->bytes) {
+    v2_in.read_mem = hex::decompiler::RodataSlice::read;
+    v2_in.read_mem_user = rodata;
+  }
   v2_in.emit_stdint_header = true;
   v2_in.emit_unk_extern_decls = true;
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
@@ -544,6 +549,7 @@ bool resolve_known_library_call_proto(
   if (ks->param_count > 0u && !arg_buf) return false;
   *out = hex::abi::CallPrototype{};
   out->has_args = true;
+  out->library_proto = verified_import;
   out->arg_count = ks->param_count;
   out->variadic = (ks->flags & 1u) != 0u;
   out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;
@@ -670,7 +676,7 @@ HexStatus try_emit_arm64_ir_pipeline_session(
   uint32_t loss_flags = HEX_DECOMP_LOSS_NONE;
   const HexStatus st = try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
-      session.emit_flags, session.uctx, session.til, session.abi, &session.budget,
+      session.emit_flags, session.uctx, session.til, session.abi, &session.budget, &session.rodata,
       *session.emit, session.scratch,
       &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags);
   if (st == HEX_OK && txt && txt_len > 0u) {
@@ -699,7 +705,7 @@ HexStatus try_emit_arm64_ir_pipeline(
     uint32_t* out_linemap_count) {
   return try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
-      emit_flags, nullptr, nullptr, nullptr, nullptr,
+      emit_flags, nullptr, nullptr, nullptr, nullptr, nullptr,
       emit_arena, g_ir_scratch_arena,
       out_text, out_text_len, out_linemap, out_linemap_count, nullptr, nullptr);
 }

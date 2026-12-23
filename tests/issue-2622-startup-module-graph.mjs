@@ -58,7 +58,7 @@ test('#2622 static graph follows export-from edges without an arbitrary depth cu
 test('#2622 app.js startup graph excludes optional script/sandbox/plugin feature modules', () => {
   const graph = staticGraph('js/app.js');
   for (const optional of [
-    'js/script.js', 'js/sandbox.js', 'js/emu.js', 'js/decompile.js', 'js/decompile-base.js',
+    'js/sample.js', 'js/script.js', 'js/sandbox.js', 'js/emu.js', 'js/decompile.js', 'js/decompile-base.js',
     'js/decompile-legacy.js', 'js/tools-base.js', 'js/dataflow.js', 'js/semantic.js',
     'js/auto.js', 'js/pinpoint.js', 'js/analysis/investigation-service.js',
     'js/targets/architecture/index.js',
@@ -83,4 +83,18 @@ test('#2622 plugin install/run still route through the sandbox with the shared l
   assert.match(source, /const \{ createApi, runInSandbox \} = await loadScriptSandbox\(\)/);
   assert.match(source, /mode: 'discover'/);
   assert.match(source, /mode: 'plugin'/);
+});
+
+test('#2622 the optional sample never replaces a file opened while it loads', async () => {
+  const { App } = await import('../js/app.js');
+  const opened = [];
+  const app = { _openSequence: 0, openFile: (file, opts) => opened.push({ file, opts }) };
+  const pending = App.prototype.openSample.call(app);
+  ++app._openSequence;
+  await pending;
+  assert.equal(opened.length, 0);
+  await App.prototype.openSample.call(app);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].opts.sample, true);
+  assert.ok(opened[0].file.size > 0);
 });

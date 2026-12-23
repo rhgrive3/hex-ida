@@ -10,7 +10,7 @@ import { vendorsOf } from './vendors.js';
 import { groupByFeature, detectEngine } from './features.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from './dataflow.js';
 import { buildAppMap, buildStringMap } from './appmap.js';
-import { pinpointField, pinpointFunction, pinpointLocation } from './pinpoint.js';
+import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT, verdictRank } from './evidence.js';
 import { inferRole } from './role.js';
 import { runWasmStructuralAnalysis } from './analysis/wasm-suite.js';
@@ -675,6 +675,13 @@ export async function autoAnalyze(opts) {
     }
     return baseMemo(addr, end, options);
   } : null;
+  const startup = pinpointWorkerStartup.get(o.analyze);
+  if (memo && startup) {
+    pinpointWorkerStartup.set(memo, (addr, end, options) => {
+      if (budgetExceeded.has(`${typeof addr}:${String(addr)}`)) return;
+      return startup(addr, end, options);
+    });
+  }
   const hasClasses = !!(fields?.classCount || o.cxxFields?.fieldCount);
 
   const pinProbability = (p) => p?.top?.fusion ? p.top.fusion.probability : 0;
@@ -733,7 +740,9 @@ export async function autoAnalyze(opts) {
       }
       const entry = rankedByGoal.get(goalOrder[i]);
       const goal = entry ? entry.goal : goalFromPreset(goalOrder[i]);
-      const ranked = entry ? entry.ranked.candidates : [];
+      // REG-OWNER-TIE: display-only hints cannot change pinpoint seeds
+      // (tests/rank-purpose-precision.test.mjs).
+      const ranked = entry?.ranked.semanticCandidates ?? [];
       const common = {
         goal, fields, program, symbols, strings, region, map: report.map,
         matchedStrings: entry ? entry.ranked.matchedStrings : null,
@@ -879,8 +888,11 @@ export async function autoAnalyze(opts) {
       seen.add(key); targets.push({ addr, why, goal: goal || null });
     };
     for (const g of report.goals) {
-      push(g.best.addr, 'goal', g.goal);
-      if (g.candidates[1]) push(g.candidates[1].addr, 'goal', g.goal);
+      // REG-OWNER-TIE (tests/wave2-auto-goals-rank.test.mjs): a weak
+      // preview of C must not evict B from the deep-analysis budget for A,B.
+      const ranked = rankedByGoal.get(g.goal.id)?.ranked;
+      const inputs = ranked?.semanticCandidates ?? [];
+      for (const candidate of inputs.slice(0, 2)) push(candidate.addr, 'goal', g.goal);
     }
     for (const n of report.notable) push(n.addr, 'notable', null);
     for (let i = 0; i < targets.length; i++) {
@@ -890,6 +902,7 @@ export async function autoAnalyze(opts) {
       const range = program ? program.functionRange(t.addr) : null;
       let model = null;
       try {
+        if (startup) await pinpointWorkerStartup.get(memo)(t.addr, range?.end ?? null);
         model = await (memo || o.analyze)(t.addr, range ? range.end : null);
       } catch (error) {
         diagnose('deep-analyze', error, { address: t.addr.toString() });

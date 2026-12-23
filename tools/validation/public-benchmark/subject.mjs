@@ -7,8 +7,12 @@ if (!binary) {
   process.exit(2);
 }
 
+// Holdout writes stdout only at completion. Keep the last attempted stage
+// on stderr so a timed-out subject still identifies where it stopped.
+const progress = process.argv[3] === '--progress';
 let product;
 try {
+  if (progress) console.error('[subject] opening product');
   product = await openProduct(binary);
   if (product.unsupported) {
     console.log(JSON.stringify(classifySubjectResult({
@@ -19,6 +23,7 @@ try {
     })));
     process.exitCode = 2;
   } else {
+    if (progress) console.error('[subject] listing functions', JSON.stringify(product.profile));
     const snapshot = await product.query.snapshot();
     let offset = 0;
     const discovered = [];
@@ -31,6 +36,7 @@ try {
 
     const functions = [];
     for (const fn of discovered) {
+      if (progress) console.error(`[subject] decompile ${functions.length + 1}/${discovered.length} at ${fn.address}`);
       try {
         const currentSnapshot = await product.query.snapshot();
         const response = await product.query.decompile(currentSnapshot, fn.address);

@@ -932,7 +932,61 @@ static void test_rescued_instruction_ssa() {
   ++g_checks;
 }
 
+// REG-IR-JUMP-ENTRY-EXT: both 11 - 1 and 11 + 255 are valid targets.
+// Checking only for TERM_SWITCH would miss a wrong but in-bounds edge.
+static void test_jump_entry_extension() {
+  uint32_t words[268] = {
+      0x7100041fu,  // cmp w0, #1
+      0x540001c8u,  // b.hi -> 15
+      0x100000c9u,  // adr x9, +24 -> 8 (table)
+      0x1000010au,  // adr x10, +32 -> 11 (target base)
+      0u, 0u, enc_br(10u), enc_nop(),
+      0x140002ffu,  // table bytes ff, 02
+  };
+  for (uint32_t i = 9; i < 268; ++i) words[i] = enc_nop();
+  words[10] = words[13] = words[15] = words[266] = words[267] = enc_ret();
+  auto check = [&](uint32_t load, uint32_t add, int first) {
+    words[4] = load;
+    words[5] = add;
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), words, 268u);
+    if (first < 0) {
+      assert(fn.terms[1].op != TERM_SWITCH);
+      return;
+    }
+    assert(fn.terms[1].op == TERM_SWITCH && fn.switch_target_counts[1] == 2u);
+    const auto* edges = fn.switch_targets[1];
+    assert(edges[0].value == 0 && edges[0].target_block >= 0);
+    assert(edges[1].value == 1 && edges[1].target_block >= 0);
+    assert(fn.blk_start[edges[0].target_block] == static_cast<uint32_t>(first));
+    assert(fn.blk_start[edges[1].target_block] == 13u);
+  };
+  constexpr uint32_t ldrb = 0x3860492bu;   // ldrb w11,[x9,w0,uxtw]
+  constexpr uint32_t ldrsb_w = 0x38e0492bu;
+  constexpr uint32_t ldrsb_x = 0x38a0492bu;
+  constexpr uint32_t lsl2 = 0x8b0b094au;   // add x10,x10,x11,lsl #2
+  check(ldrb, 0x8b2b894au, 10);            // sxtb #2: 0xff becomes -1
+  check(ldrb, 0x8b2b094au, 266);           // uxtb #2: 0xff stays +255
+  check(ldrsb_x, 0x8b2b094au, 266);        // discard the sign extension
+  check(ldrsb_x, lsl2, 10);
+  check(ldrsb_w, lsl2, -1);               // W writes clear X[63:32]
+  check(ldrsb_w, 0x8b2bc94au, 10);         // sxtw #2 restores the sign
+
+  // Shift high bits out before adding the base. Signed scaling or negating
+  // INT64_MIN here would be undefined in C++.
+  words[2] = 0x100001c9u;  // adr x9, +56 -> 16
+  words[16] = 0xffffffffu;
+  words[17] = 0x7fffffffu;
+  words[18] = 2u;
+  words[19] = 0x80000000u;
+  constexpr uint32_t ldr_x = 0xf860592bu;  // ldr x11,[x9,w0,uxtw #3]
+  check(ldr_x, lsl2, 10);
+  words[16] = 0u;
+  words[17] = 0x80000000u;
+  check(ldr_x, 0x8b0b014au, -1);  // unshifted INT64_MIN is outside the function
+}
+
 int main() {
+  test_jump_entry_extension();
   test_rescued_instruction_ssa();
   test_straightline_alu_and_opt();
   test_branch_and_loop();
@@ -1105,7 +1159,7 @@ int main() {
     //  1: b.hi #10 (-> 11)    (0x54000148)
     //  2: adr x9, #24 (-> 8)  (0x100000c9)  [table at word 8 = 0x1020]
     //  3: adr x10, #12 (-> 6) (0x1000006a)  [base_pc at word 6 = 0x1018]
-    //  4: ldrb w11, [x9, x0]  (0x3860692b)
+    //  4: ldrb w11, [x9, w0, uxtw]  (0x3860492b)
     //  5: add x10, x10, x11, lsl #2 (0x8b0b094a)
     //  6: br x10              (0xd61f0140)
     //  7: nop                 (0xd503201f)
@@ -1116,7 +1170,7 @@ int main() {
         0x540001C8u,  // 1: b.hi +14 (-> 15: default)
         0x100000C9u,  // 2: adr x9, +24 (-> 8: table)
         0x1000006Au,  // 3: adr x10, +12 (-> 6: base_pc = word 6)
-        0x3860692Bu,  // 4: ldrb w11, [x9, x0]
+        0x3860492Bu,  // 4: ldrb w11, [x9, w0, uxtw]
         0x8B0B094Au,  // 5: add x10, x10, x11, lsl #2
         0xD61F0140u,  // 6: br x10
         0xD503201Fu,  // 7: nop
@@ -1129,6 +1183,56 @@ int main() {
     const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), jtbl_ok, 17u);
     assert(fn.terms[1].op == TERM_SWITCH);
     assert(fn.switch_target_counts && fn.switch_target_counts[1] == 3u);
+    ++g_checks;
+
+    // REG-IR-SWITCH-WIDTH: cmp w0,#2 also accepts x0=0x100000001.
+    // Only the W-index forms can use that check. CMP X0 bounds all four.
+    for (uint32_t option = 2u; option <= 7u; ++option) {
+      if (option == 4u || option == 5u) continue;
+      for (uint32_t wide = 0; wide <= 1u; ++wide) {
+        uint32_t code[17];
+        for (uint32_t i = 0; i < 17u; ++i) code[i] = jtbl_ok[i];
+        code[0] |= wide << 31u;
+        code[4] = (code[4] & ~(7u << 13u)) | (option << 13u);
+        const auto r = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), code, 17u);
+        assert((r.terms[1].op == TERM_SWITCH) == (wide || option == 2u || option == 6u));
+      }
+    }
+
+    // REG-IR-SWITCH-GUARD: the original w0 selector is valid only if
+    // sub w1,w0,#10 dominates CMP and w1 reaches the indexed load intact.
+    constexpr uint32_t nop = 0xd503201fu;
+    constexpr uint32_t invert = 0x52000021u;  // eor w1,w1,#1
+    uint32_t code[20] = {0x51002801u, 0x7100083fu, nop, enc_b_cond(8u, 15), nop};
+    for (uint32_t i = 2u; i < 17u; ++i) code[i + 3u] = jtbl_ok[i];
+    code[7] = 0x3861492bu; // ldrb w11,[x9,w1,uxtw]
+    const auto first_case = [&]() -> int64_t {
+      const auto r = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), code, 20u);
+      const uint32_t block = r.insn_to_blk[9];
+      return r.terms[block].op == TERM_SWITCH ? r.switch_targets[block][0].value : -1;
+    };
+    assert(first_case() == 10);
+    code[2] = invert;
+    assert(first_case() == -1); // CMP -> branch
+    code[2] = nop;
+    code[4] = invert;
+    assert(first_case() == -1); // branch -> LDR
+    code[4] = enc_movz(false, 0u, 7u);
+    assert(first_case() == 0); // clobbered original selector, valid normalized w1
+    code[4] = nop;
+    code[10] = enc_b(-9);
+    assert(first_case() == 0); // extra edge into CMP bypasses SUB
+    code[10] = enc_b(-7);
+    assert(first_case() == -1); // extra edge into B.HI bypasses CMP
+    code[10] = enc_b(-6);
+    assert(first_case() == -1); // extra edge into dispatch bypasses B.HI
+    code[10] = nop;
+    code[3] = enc_b_cond(9u, 2);
+    assert(first_case() == -1); // default falls into B.LS destination
+    code[4] = enc_ret();
+    assert(first_case() == 10);
+    code[10] = enc_b(-5);
+    assert(first_case() == -1); // second incoming branch at B.LS destination
     ++g_checks;
 
     // Negative fail-closed: corrupt entry 2 to point past word_count -> must NOT recover TERM_SWITCH.

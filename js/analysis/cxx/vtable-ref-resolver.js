@@ -790,12 +790,12 @@ export function resolveVtableRefOwners(opts = {}) {
 
       recordWasmCall('vtable_ref_scanner');
       wasmSucceeded = true;
-    } catch {
+    } catch (err) {
       // Clear any partial results before clean JS fallback
       addedByFunction.clear();
       resolvedUnique = 0;
       resolvedShared = 0;
-      recordFallback('vtable_ref_scanner:wasm_exception');
+      recordFallback('vtable_ref_scanner:wasm_exception', err);
     }
   }
 

@@ -552,6 +552,11 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       set.sigs[i] = call_sig;
       return;
     case CallExternState::DirectAgreed: {
+      // REG-IR-LIBC-PROTOTYPES: two pointer views of malloc share the same
+      // prototype. Preserve it; declared_call_type casts each use separately.
+      if (call_sig && call_sig == set.sigs[i] && is_x0_castable_ret(call_sig->ret_type) &&
+          is_x0_castable_ret(site) && is_x0_castable_ret(set.ret_types[i]) &&
+          !is_scalar_bool(site) && !is_scalar_bool(set.ret_types[i])) return;
       if (same_decl_type(set.ret_types[i], site)) {
         if (!same_func_sig(set.sigs[i], call_sig)) {
           if (sig_requires_proto(set.sigs[i]) || sig_requires_proto(call_sig)) {
@@ -7030,7 +7035,7 @@ typedef struct {
           case 8u: emit_c("uint8_t"); break;
           case 16u: emit_c("uint16_t"); break;
           case 32u: emit_c("uint32_t"); break;
-          case 64u: emit_c("uint64_t"); break;
+          case 64u: emit_c(t.custom_name == hex::StringView("__SIZE_TYPE__") ? "__SIZE_TYPE__" : "uint64_t"); break;
           case 128u: emit_c("unsigned __int128"); break;
           default: emit_c("unsigned int"); break;
         }

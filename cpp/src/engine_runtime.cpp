@@ -271,15 +271,16 @@ hex::Arena* select_decomp_scratch_arena(uint32_t word_count,
   return &g_dynamic_scratch_arena;
 }
 
-void reset_shared_scratch_arena() {
-  g_scratch_arena.reset();
-}
-
 // Default decompile session backing legacy C/WASM getter exports (Phase 1).
 // Lifetime contract: pointers in g_default_decomp_session.result remain valid
 // only until the next decompile call resets g_emit_arena.
 static hex::decompiler::DecompSession g_default_decomp_session{};
 static hex::decompiler::AbiProfile g_default_abi_profile{};
+
+void reset_shared_scratch_arena() {
+  g_default_decomp_session.rodata = {};
+  g_scratch_arena.reset();
+}
 
 void clear_last_output() {
   g_default_decomp_session.result.text = nullptr;
@@ -292,6 +293,7 @@ void clear_last_output() {
 }
 
 void bind_all_subsystems() {
+  g_default_decomp_session.rodata = {};
   hex::identity::bind_global_arena_ptr(&g_scratch_arena);
   hex::identity::set_scratch_reset_hook(&reset_shared_scratch_arena);
   hex::binary::bind_global_arenas(&g_image_arena, &g_scratch_arena);
@@ -642,6 +644,10 @@ uint32_t hex_engine_decompile_arm64_ir_v2_probe(
   in.abi_variant = hex::decompiler::abi_variant_of(g_default_decomp_session.abi);
   in.swift_abi = g_default_decomp_session.abi ? g_default_decomp_session.abi->swift_abi : false;
   in.user_ctx = g_default_decomp_session.uctx;
+  if (g_default_decomp_session.rodata.bytes) {
+    in.read_mem = hex::decompiler::RodataSlice::read;
+    in.read_mem_user = &g_default_decomp_session.rodata;
+  }
   hex::decompiler::ir::IrV2Result res{};
   (void)hex::decompiler::ir::decompile_arm64_ir_v2(*active_emit, *active_scratch, in, &res);
   return static_cast<uint32_t>(res.failed_stage);
@@ -650,16 +656,22 @@ uint32_t hex_engine_decompile_arm64_ir_v2_probe(
 HEX_WASM_EXPORT("hex_engine_decompile_set_rodata_slice")
 void hex_engine_decompile_set_rodata_slice(
     uint32_t va_lo, uint32_t va_hi, const uint8_t* ptr, uint32_t len) {
-  // Retained as ABI-compatible export after arm64_general_emit retirement.
-  (void)va_lo;
-  (void)va_hi;
-  (void)ptr;
-  (void)len;
+  // REG-IR-RODATA (test_arm64_general_emit_native): the retired emitter
+  // left this export inert, so a bounded LDR/BR lost its out-of-line table.
+  ensure_initialized();
+  auto& slice = g_default_decomp_session.rodata;
+  slice = {};
+  const uint64_t va = va_lo | (static_cast<uint64_t>(va_hi) << 32u);
+  if (!ptr || !len || len > 256u * 1024u || va > UINT64_MAX - (len - 1u)) return;
+  const uintptr_t start = reinterpret_cast<uintptr_t>(g_scratch_arena.base());
+  const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+  if (p < start || len > g_scratch_arena.used() || p - start > g_scratch_arena.used() - len) return;
+  slice = {va, ptr, len};
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_clear_rodata_slice")
 void hex_engine_decompile_clear_rodata_slice(void) {
-  // Retained as ABI-compatible export after arm64_general_emit retirement.
+  g_default_decomp_session.rodata = {};
 }
 
 HEX_WASM_EXPORT("hex_engine_rewrite_typed_pointers_c")

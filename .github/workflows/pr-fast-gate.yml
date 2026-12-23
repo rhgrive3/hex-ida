@@ -170,7 +170,10 @@ jobs:
           set -euo pipefail
           if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen ccache
+            # REG-CI-TOOL-TIMEOUTS: apt install fetches packages separately
+            # from the index refresh (tests/ci-development-mode.mjs).
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+              install -y -qq --no-install-recommends clang-18 lld-18 binaryen ccache
           fi
           /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
           /usr/lib/llvm-18/bin/wasm-ld --version
@@ -273,8 +276,17 @@ jobs:
           if frozen_present; then
             echo "Frozen LLVM 18 toolchain already present; skipping apt."
           else
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+            # #10139: a stalled index refresh exhausted all eight minutes on
+            # shard 3. Bound each attempt and leave time for the actual install.
+            refresh_indexes() {
+              sudo timeout --kill-after=10s 120s apt-get -o Acquire::Retries=1 \
+                -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+            }
+            refresh_indexes || refresh_indexes
+            # REG-CI-TOOL-TIMEOUTS: apt install fetches packages separately
+            # from the index refresh (tests/ci-development-mode.mjs).
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+              install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           fi
           for tool in "${frozen_tools[@]}"; do
             out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
