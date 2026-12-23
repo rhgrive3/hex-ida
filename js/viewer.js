@@ -1245,7 +1245,7 @@ export class CodeViewer {
     for(let r=startRow,i=0;r<endRow;r++,i++){
       const el=this.pool[i],c=big?Number(r/BigInt(CHUNK_ROWS)):Math.floor(r/CHUNK_ROWS);
       if(c!==chunkIdx){chunkIdx=c;entry=this.backend.peek(this.region.id,c,false);asmEntry=wantAsm?this.backend.peek(this.region.id,c,true):null;if(!entry||(wantAsm&&!asmEntry))this.backend.request(this.region.id,c,wantAsm,{priority:'visible'});}
-      this._paintFixedRow(el,r,entry,asmEntry,(big?Number(r-globalBase):r-this.baseRow)*this.rowH);
+      this._paintFixedRow(el,r,entry,asmEntry,(big?Number(BigInt(r)-BigInt(globalBase)):Number(r)-Number(this.baseRow))*this.rowH);
     }
     for(let c=Math.max(0,firstChunk-PREFETCH_CHUNKS);c<=Math.min(maxChunk,lastChunk+PREFETCH_CHUNKS);c++){if(c>=firstChunk&&c<=lastChunk)continue;this.backend.request(this.region.id,c,wantAsm,{priority:'prefetch'});}
   }
@@ -1257,6 +1257,7 @@ export class CodeViewer {
       ? document.createDocumentFragment()
       : this.rowsEl;
     while(this.pool.length<n){
+      /** @type {HTMLDivElement & { _a?: HTMLSpanElement, _h?: HTMLSpanElement, _m?: HTMLSpanElement, _o?: HTMLSpanElement, _s?: HTMLSpanElement, _n?: HTMLSpanElement, _f?: HTMLElement, _nt?: Text, _bt?: HTMLElement, _row?: number, _addr?: string | null, _hex?: string | null, _mn?: string | null, _ops?: string | null, _ascii?: string | null, _top?: number, _cls?: string, _note?: string | null, _fn?: string | null, _sblk?: string | null, _sblkName?: string | null }} */
       const el=document.createElement('div');el.className='row';
       const a=document.createElement('span');a.className='c-addr';const h=document.createElement('span');h.className='c-hex';const m=document.createElement('span');m.className='c-mn';const o=document.createElement('span');o.className='c-ops';const s=document.createElement('span');s.className='c-ascii';
       const note=document.createElement('span');note.className='c-note';const f=document.createElement('i');f.className='fnname';const bt=document.createElement('i');bt.className='sblkname';const nt=document.createTextNode('');note.append(f,bt,nt);el.append(a,h,m,o,s,note);
@@ -1374,8 +1375,8 @@ export class CodeViewer {
     const visible=measuredVisible!=null?measuredVisible:this.visibleRows();
     const top=measuredTop!=null?measuredTop:this.topRow();
     const thumbH=this._thumbHeight(trackH,visible);let frac=0;
-    if(this.isVariableAsm()){const address=this.rowAddress(top)??this.region.vmAddr;frac=this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}
-    else if(this.totalRows){if(this._bigRows()){const address=this.rowAddress(top);frac=address!=null&&this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}else{const span=Math.max(1,this.totalRows-visible);frac=Math.max(0,Math.min(1,top/span));}}
+    if(this.isVariableAsm()){const address=this.rowAddress(top)??this.region.vmAddr;frac=BigInt(this.region.size)>0n?Number(((BigInt(address)-BigInt(this.region.vmAddr))*1_000_000n)/BigInt(this.region.size))/1_000_000:0;}
+    else if(this.totalRows){if(this._bigRows()){const address=this.rowAddress(top);frac=address!=null&&BigInt(this.region.size)>0n?Number(((BigInt(address)-BigInt(this.region.vmAddr))*1_000_000n)/BigInt(this.region.size))/1_000_000:0;}else{const span=Math.max(1,this.totalRows-visible);frac=Math.max(0,Math.min(1,top/span));}}
     const y=Math.round(Math.max(0,Math.min(1,frac))*Math.max(0,trackH-thumbH)),style=this.thumb.style,h=thumbH+'px',t=y+'px';if(style.height!==h)style.height=h;if(style.top!==t)style.top=t;
   }
 

@@ -609,7 +609,22 @@ function roleSpace(input) {
 /**
  * 関数 1 つの役割を決める。
  *
- * @param {object} input
+ * @param {{
+ *   name?: string | null,
+ *   owner?: { className?: string, sel?: string } | null,
+ *   updates?: unknown[],
+ *   comprehension?: unknown,
+ *   apis?: Array<{ id?: string, cat?: string }>,
+ *   selectors?: unknown[],
+ *   strings?: Array<{ text?: string } | string>,
+ *   callers?: Array<{ name?: string }>,
+ *   callees?: Array<{ name?: string }>,
+ *   comparisons?: number,
+ *   conditionals?: number,
+ *   calls?: number,
+ *   stores?: number,
+ *   verified?: boolean,
+ * } | null} input
  *   name         関数の名前（無ければ null）
  *   owner        {className, sel}   Objective-C のメソッドなら
  *   updates      findValueUpdates の結果（field 解決済みが望ましい）
@@ -783,8 +798,25 @@ export function inferRole(input) {
 /**
  * 関数レポート（report.js）から役割を決める。命令まで降りた入力なので verified。
  *
- * @param {object} report buildFunctionReport の結果
- * @param {object} [extra] {name, apis, comparisons…} 足りないものを補うとき
+ * @param {{
+ *   facts?: Array<{ code?: string, detail?: Record<string, any> }>,
+ *   identity?: { name?: string | null } | null,
+ *   name?: string | null,
+ *   owner?: { className?: string, sel?: string } | null,
+ *   updates?: unknown[],
+ *   comprehension?: unknown,
+ *   apis?: Array<{ id?: string, cat?: string }>,
+ *   selectors?: unknown[],
+ *   strings?: Array<{ text?: string } | string>,
+ *   callers?: Array<{ name?: string }>,
+ *   callees?: Array<{ name?: string }>,
+ *   comparisons?: unknown[],
+ * } | null} report buildFunctionReport の結果
+ * @param {{
+ *   name?: string | null,
+ *   comprehension?: unknown,
+ *   apis?: Array<{ id?: string, cat?: string }>,
+ * }} [extra] {name, apis, comparisons…} 足りないものを補うとき
  */
 export function roleFromReport(report, extra) {
   if (!report) return null;
@@ -926,7 +958,14 @@ export function stringLookup(list) {
 /**
  * 逆アセンブルせずに役割を下見する。
  *
- * @param {object} o
+ * @param {{
+ *   start?: bigint | number | null,
+ *   end?: bigint | number | null,
+ *   program?: unknown,
+ *   symbols?: unknown,
+ *   fields?: unknown,
+ *   strings?: unknown,
+ * } | null} o
  *   start, end   関数の範囲
  *   program      ProgramIndex
  *   symbols      SymbolIndex
