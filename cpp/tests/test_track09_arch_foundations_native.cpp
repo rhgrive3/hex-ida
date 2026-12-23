@@ -134,7 +134,7 @@ void test_riscv64_decomp_foundation() {
     CHECK(hex_riscv64_decomp_get_text_ptr() == nullptr);
   }
 
-  // Non-ret use of ra (x1) must declare local uint64_t ra.
+  // Clobbering ra (x1) before trailing ret must fail closed instead of emitting `return a0;`.
   {
     uint8_t code[12];
     put_u32_le(code + 0, 0x00150093u);  // addi ra, a0, 1 (rd=1, rs1=10, imm=1)
@@ -142,11 +142,28 @@ void test_riscv64_decomp_foundation() {
     put_u32_le(code + 8, 0x00008067u);  // ret
     const HexStatus st = hex_engine_decompile_riscv64(
         code, sizeof(code), 0x60000ULL, "uses_ra", 7u, HEX_RISCV64_ABI_LP64);
-    CHECK(st == HEX_OK);
-    const char* text = hex_riscv64_decomp_get_text_ptr();
-    CHECK(text != nullptr && std::strstr(text, "uint64_t ra = 0ULL;") != nullptr);
-    CHECK(std::strstr(text, "ra = a0 + (uint64_t)(1LL);") != nullptr);
-    CHECK(std::strstr(text, "return a0;") != nullptr);
+    CHECK(st == HEX_ERR_UNSUPPORTED);
+  }
+
+  // Zero live-in argument leaf must emit `void`, and leading-digit / keyword names must sanitize.
+  {
+    uint8_t code[8];
+    put_u32_le(code + 0, 0x02a00513u);  // addi a0, zero, 42
+    put_u32_le(code + 4, 0x00008067u);  // ret
+    CHECK(hex_engine_decompile_riscv64(code, sizeof(code), 0x61000ULL, "123foo", 6u, HEX_RISCV64_ABI_LP64) == HEX_OK);
+    const char* t1 = hex_riscv64_decomp_get_text_ptr();
+    CHECK(t1 != nullptr && std::strstr(t1, "uint64_t _123foo(void)") != nullptr);
+    CHECK(hex_engine_decompile_riscv64(code, sizeof(code), 0x62000ULL, "switch", 6u, HEX_RISCV64_ABI_LP64) == HEX_OK);
+    const char* t2 = hex_riscv64_decomp_get_text_ptr();
+    CHECK(t2 != nullptr && std::strstr(t2, "uint64_t fn_switch(void)") != nullptr);
+  }
+
+  // Non-parameter live-in register (sp=x2) must fail closed instead of zero-initializing.
+  {
+    uint8_t code[8];
+    put_u32_le(code + 0, 0x00010513u);  // addi a0, sp, 0
+    put_u32_le(code + 4, 0x00008067u);  // ret
+    CHECK(hex_engine_decompile_riscv64(code, sizeof(code), 0x63000ULL, "uses_sp", 7u, HEX_RISCV64_ABI_LP64) == HEX_ERR_UNSUPPORTED);
   }
 
   // Scratch write to a2 before any read must NOT expose a1/a2 as parameters.

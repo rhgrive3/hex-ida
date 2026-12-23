@@ -499,6 +499,12 @@ HexStatus hex_engine_decompile_riscv64(
   if (count == 0u || insns[count - 1u].is_ret == 0u) {
     return HEX_ERR_UNSUPPORTED;
   }
+  // If ra (x1) was clobbered before the trailing ret, the indirect jump does not
+  // necessarily return to the caller; fail closed instead of emitting `return a0;`.
+  if ((defined_regs & (1u << 1)) != 0u) {
+    clear_rv64_output();
+    return HEX_ERR_UNSUPPORTED;
+  }
 
   // Always expose a0 as return carrier.
   used_regs |= (1u << 10);
@@ -506,12 +512,32 @@ HexStatus hex_engine_decompile_riscv64(
   RvTextBuf tb{g_rv64_text, sizeof(g_rv64_text), 0u, 1u, false};
   tb.put_str("uint64_t ");
   if (func_name_utf8 != nullptr && func_name_len > 0u) {
+    char sanitized[130];
+    uint32_t slen = 0u;
+    const char c0 = func_name_utf8[0];
+    if (c0 >= '0' && c0 <= '9') sanitized[slen++] = '_';
     for (uint32_t i = 0u; i < func_name_len && i < 128u; ++i) {
       const char c = func_name_utf8[i];
       const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                       (c >= '0' && c <= '9') || c == '_';
-      tb.put_ch(ok ? c : '_');
+      sanitized[slen++] = ok ? c : '_';
     }
+    sanitized[slen] = '\0';
+    static const char* const kCKeywords[] = {
+        "auto","break","case","char","const","continue","default","do",
+        "double","else","enum","extern","float","for","goto","if","inline",
+        "int","long","register","restrict","return","short","signed","sizeof",
+        "static","struct","switch","typedef","union","unsigned","void",
+        "volatile","while",
+    };
+    bool is_kw = false;
+    for (const char* kw : kCKeywords) {
+      uint32_t k = 0u;
+      while (kw[k] != '\0' && k < slen && sanitized[k] == kw[k]) ++k;
+      if (kw[k] == '\0' && k == slen) { is_kw = true; break; }
+    }
+    if (is_kw) tb.put_str("fn_");
+    tb.put_str(sanitized);
   } else {
     tb.put_str("sub_");
     tb.put_u64_hex(base_addr);
@@ -521,11 +547,14 @@ HexStatus hex_engine_decompile_riscv64(
   for (uint32_t r = 10u; r <= 17u; ++r) {
     if ((live_in_regs & (1u << r)) != 0u) max_arg = r - 9u;
   }
-  if (max_arg == 0u) max_arg = 1u;
-  for (uint32_t i = 0u; i < max_arg; ++i) {
-    if (i > 0u) tb.put_str(", ");
-    tb.put_str("uint64_t ");
-    tb.put_str(kRv64RegNames[10u + i]);
+  if (max_arg == 0u) {
+    tb.put_str("void");
+  } else {
+    for (uint32_t i = 0u; i < max_arg; ++i) {
+      if (i > 0u) tb.put_str(", ");
+      tb.put_str("uint64_t ");
+      tb.put_str(kRv64RegNames[10u + i]);
+    }
   }
   tb.put_str(") {\n");
 
