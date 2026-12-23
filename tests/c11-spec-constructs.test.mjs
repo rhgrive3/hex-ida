@@ -458,3 +458,99 @@ test('HeyDeer #10: _Static_assert evaluates sizeof and diagnoses unevaluable ass
   );
 });
 
+
+test('Cross-review #1: _Static_assert(sizeof(struct S)) and typedef struct do not hit TDZ on resolvedLayoutCache', () => {
+  const ok = parse(`
+    struct S { int a; int b; };
+    typedef struct S TypedefStruct;
+    _Static_assert(sizeof(struct S) == 8, "struct S is 8 bytes");
+    _Static_assert(sizeof(TypedefStruct) == 8, "TypedefStruct is 8 bytes");
+  `, { target: 'x86_64-linux-gnu' });
+  assert.equal(ok.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(ok.diagnostics)}`);
+
+  const bad = parse(`
+    struct S { int a; int b; };
+    _Static_assert(sizeof(struct S) == 16, "struct S wrong size");
+  `, { target: 'x86_64-linux-gnu' });
+  assert.ok(
+    bad.diagnostics.some((d) => /static assertion failed: struct S wrong size/.test(d.message)),
+    `expected failing struct sizeof diagnostic, got: ${JSON.stringify(bad.diagnostics)}`,
+  );
+});
+
+test('Cross-review #2: const typedef pointer places qualifier after * (int * const, not const int *)', () => {
+  const res = parse(`
+    typedef int *P;
+    typedef const P CP;
+    enum Cr2 {
+      A = _Generic((CP)0, int *: 1, const int *: 2, default: 0),
+      B = _Generic((P)0, int *: 1, const int *: 2, default: 0),
+    };
+  `);
+  const map = new Map(res.enums.get('Cr2').items.map((m) => [m.name, m.value]));
+  assert.equal(map.get('A'), 1, 'top-level const on pointer typedef strips to int *');
+  assert.equal(map.get('B'), 1, 'plain pointer typedef matches int *');
+});
+
+test('Cross-review #3: _Generic unwraps _Atomic(...) anywhere in non-pointer controlling expr', () => {
+  const res = parse(`
+    enum Cr3 {
+      A = _Generic((const _Atomic(int))0, int: 1, default: 0),
+      B = _Generic((_Atomic(int) const)0, int: 1, default: 0),
+    };
+  `);
+  const map = new Map(res.enums.get('Cr3').items.map((m) => [m.name, m.value]));
+  assert.equal(map.get('A'), 1, '(const _Atomic(int))0 should match int');
+  assert.equal(map.get('B'), 1, '(_Atomic(int) const)0 should match int');
+});
+
+test('Cross-review #4: tokenizeC11 supports hexadecimal floating-point literals (0x1.fp3)', () => {
+  const res = parse(`
+    enum Cr4 {
+      A = _Generic(0x1.fp3, double: 1, float: 2, default: 0),
+      B = _Generic(0x1.fp3f, float: 1, double: 2, default: 0),
+      C = _Generic(0X2P-4, double: 1, default: 0),
+    };
+  `);
+  const map = new Map(res.enums.get('Cr4').items.map((m) => [m.name, m.value]));
+  assert.equal(map.get('A'), 1, '0x1.fp3 should be double');
+  assert.equal(map.get('B'), 1, '0x1.fp3f should be float');
+  assert.equal(map.get('C'), 1, '0X2P-4 should be double');
+});
+
+test('Cross-review #5: _Alignof((int)) unwraps balanced outer parens', () => {
+  const ok = parse(`
+    _Static_assert(_Alignof((int)) == 4, "_Alignof((int)) is 4");
+    _Static_assert(_Alignof(((double))) == 8, "_Alignof(((double))) is 8");
+  `, { target: 'x86_64-linux-gnu' });
+  assert.equal(ok.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(ok.diagnostics)}`);
+});
+
+test('Cross-review #6: _Generic handles leading unary +/-/~/! and mixed integer usual arithmetic conversions', () => {
+  const res = parse(`
+    enum Cr6 {
+      U1 = _Generic(-1, int: 1, default: 0),
+      U2 = _Generic(+1L, long: 1, default: 0),
+      U3 = _Generic(~1u, unsigned int: 1, default: 0),
+      U4 = _Generic(!1.0, int: 1, double: 2, default: 0),
+      M1 = _Generic(1 + 2u, unsigned int: 1, int: 2, default: 0),
+      M2 = _Generic(1 + 2L, long: 1, int: 2, default: 0),
+    };
+  `, { target: 'x86_64-linux-gnu' });
+  const map = new Map(res.enums.get('Cr6').items.map((m) => [m.name, m.value]));
+  assert.equal(map.get('U1'), 1, '-1 should be int');
+  assert.equal(map.get('U2'), 1, '+1L should be long');
+  assert.equal(map.get('U3'), 1, '~1u should be unsigned int');
+  assert.equal(map.get('U4'), 1, '!1.0 should be int');
+  assert.equal(map.get('M1'), 1, '1 + 2u should be unsigned int');
+  assert.equal(map.get('M2'), 1, '1 + 2L should be long');
+});
+
+test('Cross-review #7: _Static_assert evaluates sizeof on string literals', () => {
+  const ok = parse(`
+    _Static_assert(sizeof("abc") == 4, "abc + NUL is 4");
+    _Static_assert(sizeof("") == 1, "empty string + NUL is 1");
+    _Static_assert(sizeof("a\\nb\\x41") == 5, "escaped string + NUL is 5");
+  `, { target: 'x86_64-linux-gnu' });
+  assert.equal(ok.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(ok.diagnostics)}`);
+});

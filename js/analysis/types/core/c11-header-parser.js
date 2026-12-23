@@ -1304,9 +1304,21 @@ function tokenizeC11(code) {
 
     if (/[0-9]/.test(ch)) {
       let j = i;
-      if (ch === '0' && (code[j + 1] === 'x' || code[j + 1] === 'X' || code[j + 1] === 'b' || code[j + 1] === 'B')) {
+      if (ch === '0' && (code[j + 1] === 'x' || code[j + 1] === 'X')) {
         j += 2;
         while (j < n && /[0-9a-fA-F_]/.test(code[j])) j++;
+        if (j < n && code[j] === '.') {
+          j++;
+          while (j < n && /[0-9a-fA-F_]/.test(code[j])) j++;
+        }
+        if (j < n && (code[j] === 'p' || code[j] === 'P')) {
+          j++;
+          if (j < n && (code[j] === '+' || code[j] === '-')) j++;
+          while (j < n && /[0-9_]/.test(code[j])) j++;
+        }
+      } else if (ch === '0' && (code[j + 1] === 'b' || code[j + 1] === 'B')) {
+        j += 2;
+        while (j < n && /[01_]/.test(code[j])) j++;
       } else {
         while (j < n && /[0-9._eE]/.test(code[j])) j++;
       }
@@ -1750,7 +1762,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     // Apply base qualifiers before adding outer pointer stars.
     let out = baseStr;
     if (sortedQuals.length > 0 && (typeObj.ptrDepth || 0) === 0) {
-      out = `${sortedQuals.join(' ')} ${out}`;
+      out = out.includes('*')
+        ? `${out} ${sortedQuals.join(' ')}`
+        : `${sortedQuals.join(' ')} ${out}`;
     } else if (sortedQuals.length > 0 && (typeObj.ptrDepth || 0) > 0) {
       // If typedef itself had `isConst` on a pointer target (e.g. `const int *`),
       // place qualifier on pointee only when base has no stars yet.
@@ -1778,20 +1792,30 @@ export function parseLocalTypesHeader(source, options = {}) {
         else if (rawToks[i].value === '*' && dParen === 0) starIndices.push(i);
       }
     }
-    // Unwrap outer _Atomic( ... ) wrapping the whole non-pointer type ONLY when stripTop is true.
+    // Unwrap _Atomic( ... ) anywhere in a non-pointer controlling expr when stripTop is true
+    // (handles both `_Atomic(int)` and `const _Atomic(int)` / `_Atomic(int) const`).
     let toks = rawToks.slice();
     if (stripTop && starIndices.length === 0) {
-      while (toks.length >= 4 && toks[0].value === '_Atomic' && toks[1].value === '(') {
-        let d = 0;
-        let end = -1;
-        for (let k = 1; k < toks.length; k++) {
-          if (toks[k].value === '(') d++;
-          else if (toks[k].value === ')') { d--; if (d === 0) { end = k; break; } }
-        }
-        if (end === toks.length - 1) {
-          toks = toks.slice(2, end);
-        } else {
-          break;
+      let changed = true;
+      while (changed) {
+        changed = false;
+        let dParen = 0;
+        for (let i = 0; i < toks.length; i++) {
+          if (toks[i].value === '(') { dParen++; continue; }
+          if (toks[i].value === ')') { dParen = Math.max(0, dParen - 1); continue; }
+          if (dParen === 0 && toks[i].value === '_Atomic' && i + 1 < toks.length && toks[i + 1].value === '(') {
+            let d = 0;
+            let end = -1;
+            for (let k = i + 1; k < toks.length; k++) {
+              if (toks[k].value === '(') d++;
+              else if (toks[k].value === ')') { d--; if (d === 0) { end = k; break; } }
+            }
+            if (end > i + 1) {
+              toks.splice(i, end - i + 1, ...toks.slice(i + 2, end));
+              changed = true;
+              break;
+            }
+          }
         }
       }
     }
@@ -2118,13 +2142,53 @@ export function parseLocalTypesHeader(source, options = {}) {
           if (lt === 'long double' || rt === 'long double') return 'long double';
           if (lt === 'double' || rt === 'double') return 'double';
           if (lt === 'float' || rt === 'float') return 'float';
-          if (lt === rt) return lt;
-          // Standard integer promotion for small int types -> int.
-          const isSmallInt = (t) => t === 'char' || t === 'signed char' || t === 'unsigned char'
-            || t === 'signed short' || t === 'unsigned short' || t === '_Bool' || t === 'int';
-          if (isSmallInt(lt) && isSmallInt(rt)) return 'int';
+          const promoteInt = (t) => (
+            t === 'char' || t === 'signed char' || t === 'unsigned char'
+            || t === 'short' || t === 'signed short' || t === 'unsigned short'
+            || t === '_Bool'
+          ) ? 'int' : t;
+          const pl = promoteInt(lt);
+          const pr = promoteInt(rt);
+          if (pl === pr) return pl;
+          const intInfo = (t) => {
+            if (t === 'int' || t === 'signed int') return { rank: 1, unsigned: false, size: abi.intSize ?? 4 };
+            if (t === 'unsigned int') return { rank: 1, unsigned: true, size: abi.intSize ?? 4 };
+            if (t === 'long' || t === 'signed long') return { rank: 2, unsigned: false, size: abi.longSize ?? abi.ptrSize ?? 8 };
+            if (t === 'unsigned long') return { rank: 2, unsigned: true, size: abi.longSize ?? abi.ptrSize ?? 8 };
+            if (t === 'long long' || t === 'signed long long') return { rank: 3, unsigned: false, size: 8 };
+            if (t === 'unsigned long long') return { rank: 3, unsigned: true, size: 8 };
+            return null;
+          };
+          const il = intInfo(pl);
+          const ir = intInfo(pr);
+          if (il && ir) {
+            if (il.unsigned === ir.unsigned) return il.rank >= ir.rank ? pl : pr;
+            const u = il.unsigned ? { info: il, name: pl } : { info: ir, name: pr };
+            const s = il.unsigned ? { info: ir, name: pr } : { info: il, name: pl };
+            if (u.info.rank >= s.info.rank) return u.name;
+            if (s.info.size > u.info.size) return s.name;
+            return s.name.startsWith('unsigned ') ? s.name : `unsigned ${s.name.replace(/^signed\s+/, '')}`;
+          }
         }
         return null;
+      }
+    }
+    // Leading unary +/-/~/! operators (C11 §6.5.3.3).
+    if (toks.length >= 2) {
+      const uv = toks[0].value;
+      if (uv === '!') {
+        const inner = inferControllingExprType(toks.slice(1), depth + 1);
+        return inner ? 'int' : null;
+      }
+      if (uv === '+' || uv === '-' || uv === '~') {
+        const inner = inferControllingExprType(toks.slice(1), depth + 1);
+        if (!inner) return null;
+        if (inner === 'char' || inner === 'signed char' || inner === 'unsigned char'
+          || inner === 'short' || inner === 'signed short' || inner === 'unsigned short'
+          || inner === '_Bool') {
+          return 'int';
+        }
+        return inner;
       }
     }
     if (toks.length === 1) {
@@ -2137,9 +2201,13 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (tok.type === 'str') return 'char *';
       if (tok.type === 'num') {
         const v = String(tok.value);
-        if (/^[+-]?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?[fF]$/.test(v) || /^[+-]?[0-9]+[eE][+-]?[0-9]+[fF]$/.test(v)) return 'float';
-        if (/^[+-]?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?[lL]$/.test(v) || /^[+-]?[0-9]+[eE][+-]?[0-9]+[lL]$/.test(v)) return 'long double';
-        if (/[.eEpP]/.test(v) && !/^0[xX][0-9a-fA-F]+[uUlL]*$/.test(v)) return 'double';
+        if (/^[+-]?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?[fF]$/.test(v)
+          || /^[+-]?[0-9]+[eE][+-]?[0-9]+[fF]$/.test(v)
+          || /^0[xX]([0-9a-fA-F_]*\.[0-9a-fA-F_]+|[0-9a-fA-F_]+\.?)[pP][+-]?[0-9_]+[fF]$/.test(v)) return 'float';
+        if (/^[+-]?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?[lL]$/.test(v)
+          || /^[+-]?[0-9]+[eE][+-]?[0-9]+[lL]$/.test(v)
+          || /^0[xX]([0-9a-fA-F_]*\.[0-9a-fA-F_]+|[0-9a-fA-F_]+\.?)[pP][+-]?[0-9_]+[lL]$/.test(v)) return 'long double';
+        if (/[.eEpP]/.test(v) && !/^0[xX][0-9a-fA-F_]+[uUlL]*$/.test(v)) return 'double';
         return inferIntLiteralType(v);
       }
     }
@@ -2247,6 +2315,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
   };
 
+  const resolvedLayoutCache = new Map();
+  const enumTagUncertain = ref => uncertainEnumTags.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !typedefs.has(ref.name) && !structs.has(ref.name) && !unions.has(ref.name)));
+
   const computeSizeOfTypeObj = (typeObj, visiting = new Set()) => {
     if (!typeObj) return null;
     if (typeObj.ptrDepth > 0 || typeObj.isFuncPtr) {
@@ -2274,26 +2345,16 @@ export function parseLocalTypesHeader(source, options = {}) {
       const def = structs.get(typeObj.name);
       if (!def || def.layoutUnknown || def.layoutState !== 'defined') return null;
       if (visiting.has(def)) return null;
-      visiting.add(def);
-      try {
-        computeCompositeLayout(def, visiting);
-        return def.layoutUnknown ? null : def.size;
-      } finally {
-        visiting.delete(def);
-      }
+      computeCompositeLayout(def, visiting);
+      return def.layoutUnknown ? null : def.size;
     }
     if (typeObj.kind === 'union' && unions.has(typeObj.name)) {
       if (isCompositeAmbiguousAt('union', typeObj.name)) return null;
       const def = unions.get(typeObj.name);
       if (!def || def.layoutUnknown || def.layoutState !== 'defined') return null;
       if (visiting.has(def)) return null;
-      visiting.add(def);
-      try {
-        computeCompositeLayout(def, visiting);
-        return def.layoutUnknown ? null : def.size;
-      } finally {
-        visiting.delete(def);
-      }
+      computeCompositeLayout(def, visiting);
+      return def.layoutUnknown ? null : def.size;
     }
     if (typeObj.kind === 'enum' && enums.has(typeObj.name)) {
       if (isEnumAmbiguousAt(typeObj.name)) return null;
@@ -2348,6 +2409,27 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (stripped.length === 1 && (stripped[0].type === 'char' || /^'(?:\\.|[^'\\])+'$/.test(String(stripped[0].value)))) {
       return 4 * arrMult;
     }
+    if (stripped.length === 1 && stripped[0].type === 'str' && /^"(?:\\.|[^"\\])*"$/.test(String(stripped[0].value))) {
+      const inner = String(stripped[0].value).slice(1, -1);
+      let bytes = 0;
+      for (let i = 0; i < inner.length; i++) {
+        if (inner[i] === '\\' && i + 1 < inner.length) {
+          const next = inner[i + 1];
+          if (next === 'x') {
+            i += 1;
+            while (i + 1 < inner.length && /[0-9a-fA-F]/.test(inner[i + 1])) i++;
+          } else if (/[0-7]/.test(next)) {
+            i += 1;
+            let oct = 1;
+            while (oct < 3 && i + 1 < inner.length && /[0-7]/.test(inner[i + 1])) { i++; oct++; }
+          } else {
+            i += 1;
+          }
+        }
+        bytes++;
+      }
+      return (bytes + 1) * arrMult;
+    }
     if (stripped[stripped.length - 1].value === '*') {
       return (abi.ptrSize ?? 8) * arrMult;
     }
@@ -2383,6 +2465,18 @@ export function parseLocalTypesHeader(source, options = {}) {
 
   const evalAlignofTokens = (argToks) => {
     let toks = unwrapAtomicParens(argToks);
+    // Unwrap balanced outer parens on expressions like _Alignof((int)).
+    while (toks.length >= 2 && toks[0].value === '(' && toks[toks.length - 1].value === ')') {
+      let d = 0;
+      let wraps = true;
+      for (let k = 0; k < toks.length - 1; k++) {
+        if (toks[k].value === '(') d++;
+        else if (toks[k].value === ')') d--;
+        if (d === 0) { wraps = false; break; }
+      }
+      if (!wraps) break;
+      toks = toks.slice(1, -1);
+    }
     // C11 §6.2.8: alignment of an array type equals alignment of its element type.
     while (toks.length >= 2 && toks[toks.length - 1].value === ']') {
       let d = 0;
@@ -4039,8 +4133,6 @@ export function parseLocalTypesHeader(source, options = {}) {
   // #10046: an enum may name a typedef in an included header. The SDK
   // discovery pass sees it before that header is loaded, so size lookup
   // must be safe before scoped representatives have been built.
-  const enumTagUncertain = ref => uncertainEnumTags.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !typedefs.has(ref.name) && !structs.has(ref.name) && !unions.has(ref.name)));
-  const resolvedLayoutCache = new Map();
   const enumRepsByName=new Map();
   const enumDefinitions=[];
   for (const [name, entries] of enumHistory) {
