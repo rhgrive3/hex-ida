@@ -106,6 +106,10 @@ static OracleOut run_arm64_oracle(const Arm64DiffCase& c, const InputVec& iv) {
   if (hex_arm64_emu_init_v2(&st, base, base, code.size(), 512u) != HEX_OK) {
     return {};
   }
+  struct EmuReleaseGuard {
+    const void* s;
+    ~EmuReleaseGuard() { (void)hex_arm64_emu_release(s); }
+  } release_guard{&st};
   bool has_mem = false;
   uint8_t gp_idx = 0;
   uint8_t fp_idx = 0;

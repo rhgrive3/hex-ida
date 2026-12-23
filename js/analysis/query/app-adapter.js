@@ -520,11 +520,121 @@ function mergeGlobalEvidence(primary, secondary) {
 // replaced while an app object or source wrapper is reused.
 const SLICE_CXX_PROVIDERS = new WeakMap();
 const CXX_QUERY_PLANNERS = new WeakMap();
+export const MAX_FULL_FILE_BYTES_CACHE_BYTES = 64 * 1024 * 1024;
 const FILE_BYTES_CACHE = new WeakMap();
+const FILE_BYTES_LRU = new Map();
+const FILE_BYTES_INFLIGHT = new WeakMap();
+let fileBytesCacheTotalBytes = 0;
+let fileBytesCacheEpoch = 0;
+const FILE_BYTES_FINALIZER = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry((token) => {
+      const lruEntry = FILE_BYTES_LRU.get(token);
+      if (lruEntry) {
+        FILE_BYTES_LRU.delete(token);
+        fileBytesCacheTotalBytes = Math.max(0, fileBytesCacheTotalBytes - lruEntry.byteLength);
+      }
+    })
+  : null;
 const PATCHED_FILE_BYTES_CACHE = new WeakMap();
+
+function sweepDeadFileBytesEntries() {
+  for (const [token, lruEntry] of FILE_BYTES_LRU) {
+    if (lruEntry.ref && lruEntry.ref.deref() === undefined) {
+      FILE_BYTES_LRU.delete(token);
+      fileBytesCacheTotalBytes = Math.max(0, fileBytesCacheTotalBytes - lruEntry.byteLength);
+    }
+  }
+}
+
+function getFileBytesCacheEntry(file) {
+  const entry = FILE_BYTES_CACHE.get(file);
+  if (!entry || entry.epoch !== fileBytesCacheEpoch) return null;
+  const lruEntry = FILE_BYTES_LRU.get(entry.token);
+  if (!lruEntry) {
+    FILE_BYTES_CACHE.delete(file);
+    return null;
+  }
+  return entry;
+}
+
+function touchFileBytesCache(file, entry) {
+  const lruEntry = FILE_BYTES_LRU.get(entry.token);
+  if (lruEntry) {
+    FILE_BYTES_LRU.delete(entry.token);
+    FILE_BYTES_LRU.set(entry.token, lruEntry);
+  }
+  return entry.bytes;
+}
+
+function storeFileBytesCache(file, bytes) {
+  if (!(bytes instanceof Uint8Array)) return;
+  if (bytes.byteLength > MAX_FULL_FILE_BYTES_CACHE_BYTES) {
+    recordFallback('app_adapter:file_bytes_cache_size_limit');
+    return;
+  }
+  sweepDeadFileBytesEntries();
+  const existing = FILE_BYTES_CACHE.get(file);
+  if (existing) {
+    const oldLru = FILE_BYTES_LRU.get(existing.token);
+    if (oldLru) {
+      FILE_BYTES_LRU.delete(existing.token);
+      fileBytesCacheTotalBytes = Math.max(0, fileBytesCacheTotalBytes - oldLru.byteLength);
+    }
+    FILE_BYTES_FINALIZER?.unregister(existing.token);
+    FILE_BYTES_CACHE.delete(file);
+  }
+  while (fileBytesCacheTotalBytes + bytes.byteLength > MAX_FULL_FILE_BYTES_CACHE_BYTES && FILE_BYTES_LRU.size > 0) {
+    const oldestToken = FILE_BYTES_LRU.keys().next().value;
+    const oldest = FILE_BYTES_LRU.get(oldestToken);
+    FILE_BYTES_LRU.delete(oldestToken);
+    fileBytesCacheTotalBytes = Math.max(0, fileBytesCacheTotalBytes - (oldest?.byteLength ?? 0));
+    FILE_BYTES_FINALIZER?.unregister(oldestToken);
+    const oldestFile = oldest?.ref?.deref?.();
+    if (oldestFile) FILE_BYTES_CACHE.delete(oldestFile);
+  }
+  const token = {};
+  const ref = typeof WeakRef === 'function' ? new WeakRef(file) : null;
+  const entry = { bytes, byteLength: bytes.byteLength, token, epoch: fileBytesCacheEpoch };
+  FILE_BYTES_CACHE.set(file, entry);
+  FILE_BYTES_LRU.set(token, { ref, byteLength: bytes.byteLength });
+  fileBytesCacheTotalBytes += bytes.byteLength;
+  FILE_BYTES_FINALIZER?.register(file, token, token);
+}
+
+export function releaseFileBytesCache(file = undefined) {
+  if (file === undefined) {
+    fileBytesCacheEpoch += 1;
+    for (const [token, lruEntry] of FILE_BYTES_LRU) {
+      FILE_BYTES_FINALIZER?.unregister(token);
+      const target = lruEntry?.ref?.deref?.();
+      if (target) FILE_BYTES_CACHE.delete(target);
+    }
+    FILE_BYTES_LRU.clear();
+    fileBytesCacheTotalBytes = 0;
+    return true;
+  }
+  const existing = FILE_BYTES_CACHE.get(file);
+  let deleted = false;
+  if (existing) {
+    const lruEntry = FILE_BYTES_LRU.get(existing.token);
+    if (lruEntry) {
+      FILE_BYTES_LRU.delete(existing.token);
+      fileBytesCacheTotalBytes = Math.max(0, fileBytesCacheTotalBytes - lruEntry.byteLength);
+      deleted = true;
+    }
+    FILE_BYTES_FINALIZER?.unregister(existing.token);
+    FILE_BYTES_CACHE.delete(file);
+  }
+  FILE_BYTES_INFLIGHT.delete(file);
+  return deleted;
+}
 
 function overlayFilePatchesCached(patches, fileBytes) {
   if (!(fileBytes instanceof Uint8Array) || !(patches?.size > 0)) return fileBytes;
+  if (fileBytes.byteLength > MAX_FULL_FILE_BYTES_CACHE_BYTES) {
+    recordFallback('app_adapter:file_bytes_cache_size_limit');
+    return overlayFilePatches(patches, fileBytes);
+  }
   const version = patches.version ?? 0;
   const size = patches.size ?? 0;
   const cached = PATCHED_FILE_BYTES_CACHE.get(fileBytes);
@@ -745,13 +855,16 @@ function cachedFileBytesForApp(app) {
   if (file instanceof Uint8Array) return file;
   if (file instanceof ArrayBuffer) return new Uint8Array(file);
   if (typeof file === 'object' || typeof file === 'function') {
-    const cached = FILE_BYTES_CACHE.get(file);
-    if (cached instanceof Uint8Array) return cached;
+    const cached = getFileBytesCacheEntry(file);
+    if (cached && cached.bytes instanceof Uint8Array) {
+      return touchFileBytesCache(file, cached);
+    }
   }
   return null;
 }
 
 async function ensureFileBytesForApp(app, options = {}) {
+  throwIfAborted(options.signal);
   const explicit = options.fileBytes ?? options.bytes ?? null;
   if (explicit instanceof Uint8Array) return explicit;
   const file = fileSourceForApp(app);
@@ -765,29 +878,50 @@ async function ensureFileBytesForApp(app, options = {}) {
     if ((typeof file !== 'object' && typeof file !== 'function') || typeof file.arrayBuffer !== 'function') {
       return null;
     }
-    const cached = FILE_BYTES_CACHE.get(file);
-    if (cached instanceof Uint8Array) {
-      rawBytes = cached;
-    } else if (cached && typeof cached.then === 'function') {
-      rawBytes = await cached;
+    const declaredSize = Number(file.size);
+    if (Number.isFinite(declaredSize) && declaredSize > MAX_FULL_FILE_BYTES_CACHE_BYTES) {
+      recordFallback('app_adapter:file_bytes_cache_size_limit');
+      return null;
+    }
+    const cached = getFileBytesCacheEntry(file);
+    if (cached && cached.bytes instanceof Uint8Array) {
+      rawBytes = touchFileBytesCache(file, cached);
     } else {
-      const task = Promise.resolve()
-        .then(() => file.arrayBuffer())
-        .then((buf) => {
-          let bytes = null;
-          if (buf instanceof Uint8Array) bytes = buf;
-          else if (buf instanceof ArrayBuffer) bytes = new Uint8Array(buf);
-          else if (ArrayBuffer.isView(buf)) bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-          if (bytes) FILE_BYTES_CACHE.set(file, bytes);
-          else FILE_BYTES_CACHE.delete(file);
-          return bytes;
-        })
-        .catch(() => {
-          FILE_BYTES_CACHE.delete(file);
-          return null;
-        });
-      FILE_BYTES_CACHE.set(file, task);
-      rawBytes = await task;
+      const inflight = FILE_BYTES_INFLIGHT.get(file);
+      if (inflight && typeof inflight.then === 'function') {
+        rawBytes = await inflight;
+        throwIfAborted(options.signal);
+      } else {
+        const taskEpoch = fileBytesCacheEpoch;
+        let task = null;
+        task = Promise.resolve()
+          .then(() => file.arrayBuffer())
+          .then((buf) => {
+            let bytes = null;
+            if (buf instanceof Uint8Array) bytes = buf;
+            else if (buf instanceof ArrayBuffer) bytes = new Uint8Array(buf);
+            else if (ArrayBuffer.isView(buf)) bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+            const isCurrent = FILE_BYTES_INFLIGHT.get(file) === task;
+            if (isCurrent) FILE_BYTES_INFLIGHT.delete(file);
+            if (bytes) {
+              if (bytes.byteLength > MAX_FULL_FILE_BYTES_CACHE_BYTES) {
+                recordFallback('app_adapter:file_bytes_cache_size_limit');
+                return null;
+              }
+              if (isCurrent && taskEpoch === fileBytesCacheEpoch) {
+                storeFileBytesCache(file, bytes);
+              }
+            }
+            return bytes;
+          })
+          .catch(() => {
+            if (FILE_BYTES_INFLIGHT.get(file) === task) FILE_BYTES_INFLIGHT.delete(file);
+            return null;
+          });
+        FILE_BYTES_INFLIGHT.set(file, task);
+        rawBytes = await task;
+        throwIfAborted(options.signal);
+      }
     }
   }
   if (rawBytes instanceof Uint8Array && app?.patches?.size > 0) {
