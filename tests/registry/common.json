@@ -42,6 +42,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/chained-imports-unwind-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/objc-data-slots.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/reg-named-global-storage.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",

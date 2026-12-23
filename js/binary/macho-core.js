@@ -690,11 +690,12 @@ function parseThin(bytes, opts) {
       () => { parseFunctionStarts(r, linkeditData.functionStarts, image, metadataBudget); return true; },
     );
   }
-  runOptionalCacheBounded(
-    'compact-unwind:source-cache-budget',
-    'Mach-O compact unwind table truncated by source cache limit',
-    () => { parseCompactUnwind(r, image, metadataBudget); return true; },
-  );
+  // REG-CHAINED-IMPORTS-UNWIND-BUDGET: an app with 249,727 compact-unwind and
+  // function records left none of the shared 250,000 for its 2,843 chained
+  // imports, so every import name was dropped and the reader was told the
+  // import table is incomplete, although the file is intact. The table is small
+  // and names everything the image calls: read it before the unwind entries.
+  // Regression: tests/chained-imports-unwind-budget.test.mjs.
   let chainedImports = null;
   if (linkeditData.chainedFixups) {
     const ok = runOptionalCacheBounded(
@@ -719,6 +720,13 @@ function parseThin(bytes, opts) {
         };
       }
     }
+  }
+  runOptionalCacheBounded(
+    'compact-unwind:source-cache-budget',
+    'Mach-O compact unwind table truncated by source cache limit',
+    () => { parseCompactUnwind(r, image, metadataBudget); return true; },
+  );
+  if (linkeditData.chainedFixups) {
     runOptionalCacheBounded(
       'chained-fixups:bindings:source-cache-budget',
       'Mach-O chained fixups binding sites truncated by source cache limit',

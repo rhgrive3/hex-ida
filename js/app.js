@@ -4951,6 +4951,11 @@ function plainWarningText(message) {
   if (/^chained-fixups: chained import table is incomplete/.test(m)) {
     return pick('外部関数の結び付け表が一部欠けています（chained-fixups）', m);
   }
+  // The file is intact here; only the reader's own size limit was reached.
+  if (/^chained-fixups: .*shared metadata budget/.test(m)) {
+    return pick('ファイルが大きいため、データ内のポインタの一覧は途中までです（chained-fixups）',
+      'This file is large, so the list of pointers in its data stops partway (chained-fixups)');
+  }
   return translateKnownWarning(m);
 }
 

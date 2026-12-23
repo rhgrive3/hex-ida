@@ -1,0 +1,363 @@
+// @ts-check
+/**
+ * Names for Objective-C data slots in the displayed pseudocode.
+ *
+ * REG-OBJC-SLOT-NAMES: function 0x100569A7C of an iOS app read as
+ *   `[global_10291F370 stringWithUTF8String:…]`, `[global_10291F5D0 defaultManager]`
+ *   and `NSLog(&global_1027620F0)`.
+ * 0x10291F370 is an `__objc_classrefs` slot whose chained fixup binds
+ * `_OBJC_CLASS_$_NSString`, and 0x1027620F0 is a `__cfstring` object, so the
+ * reader must see `[NSString stringWithUTF8String:…]` and `NSLog(@"…")`.
+ *
+ * Every decompiler route (WASM engine, semantic, fallback) prints such a slot
+ * as `global_HEX`, so the names are put in once, on the finished display lines,
+ * instead of in each renderer. The self-contained C behind the Copy button is
+ * not touched.
+ *
+ * A name is published only when the section says what the slot is and the exact
+ * fixup in the file says what it holds. Anything else stays `global_HEX`:
+ *   - a slot that is off its fixup chain, or whose import has an addend;
+ *   - a CFString whose class, flags, length or terminator does not match;
+ *   - a name that is not an identifier.
+ *
+ * Why this is not in the C++ engine: it reads the handful of slots one function
+ * shows (tens of bytes each) through the async file API and edits display text.
+ * Measured on a 44 MB app (Node, five slots): 54 ms for the first function of a
+ * session, most of it reading the import table, and 4 ms after that. All 41,000
+ * slots of that app resolve in under 3 s.
+ *
+ * Regression: tests/decompiler/objc-data-slots.test.mjs.
+ */
+
+import { cStringLiteral, loadStringLiteralsForApp, stringLookup } from './string-literals.js';
+import { openMachOSlots } from '../chained.js';
+
+const MAX_SLOTS = 4096;
+const MAX_CFSTRING_UNITS = 2048;
+const MAX_NAME_BYTES = 1024;
+const CFSTRING_BYTES = 32n;
+const CFSTRING_CLASS = '___CFConstantStringClassReference';
+const CFSTRING_ASCII = 0x7c8n;
+const CFSTRING_UTF16 = 0x7d0n;
+const RO_META = 1;
+
+const GLOBAL_RE = /\bglobal_([0-9A-Fa-f]{3,16})\b/g;
+const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SELECTOR_RE = /^[A-Za-z_$][\w$]*$|^[A-Za-z_$][\w$:]*:$/;
+const CLASS_IMPORT_RE = /^_OBJC_(META)?CLASS_\$_(.+)$/;
+
+/**
+ * @typedef {{ kind: 'class' | 'metaclass' | 'selector' | 'cfstring', name: string, address: bigint }} DataSlot
+ */
+
+/** Addresses printed as `global_HEX` in the given lines. */
+export function globalSlotAddresses(lines) {
+  const found = new Set();
+  if (!Array.isArray(lines)) return found;
+  for (const line of lines) {
+    const text = typeof line === 'string' ? line : line?.text;
+    if (typeof text !== 'string' || !text.includes('global_')) continue;
+    for (const match of text.matchAll(GLOBAL_RE)) {
+      found.add(BigInt('0x' + match[1]));
+      if (found.size >= MAX_SLOTS) return found;
+    }
+  }
+  return found;
+}
+
+const u32 = (bytes, at) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(at, true);
+const u64 = (bytes, at) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(at, true);
+
+/** NUL-terminated ASCII name at `addr`, or null when it does not end within the limit. */
+async function readName(image, addr) {
+  const section = image.sectionAt(addr);
+  if (!section) return null;
+  const left = section.addr + section.size - addr;
+  const bytes = await image.readBytes(addr, Number(left < BigInt(MAX_NAME_BYTES) ? left : BigInt(MAX_NAME_BYTES)));
+  const end = bytes ? bytes.indexOf(0) : -1;
+  if (end <= 0) return null;
+  const name = bytes.subarray(0, end);
+  return name.every((b) => b > 0x20 && b < 0x7f) ? String.fromCharCode(...name) : null;
+}
+
+async function classOf(image, held) {
+  if (held.kind === 'import') {
+    const match = CLASS_IMPORT_RE.exec(held.name);
+    return match ? { kind: match[1] ? 'metaclass' : 'class', name: match[2] } : null;
+  }
+  // A class defined in this image: objc_class.data (+0x20, low bits are flags)
+  // -> class_ro_t { flags, …, name at +0x18 }.
+  if (!/^__(?:objc_data|data)$/.test(image.sectionAt(held.target)?.section ?? '')) return null;
+  const data = await image.readSlot(held.target + 0x20n);
+  if (data?.kind !== 'rebase') return null;
+  const ro = data.target & ~7n;
+  const flags = await image.readBytes(ro, 4);
+  const nameSlot = await image.readSlot(ro + 0x18n);
+  if (!flags || nameSlot?.kind !== 'rebase') return null;
+  const name = await readName(image, nameSlot.target);
+  return name ? { kind: u32(flags, 0) & RO_META ? 'metaclass' : 'class', name } : null;
+}
+
+async function cfStringText(image, addr) {
+  const isa = await image.readSlot(addr);
+  if (isa?.kind !== 'import' || isa.name !== CFSTRING_CLASS) return null;
+  const fields = await image.readBytes(addr, Number(CFSTRING_BYTES));
+  const chars = await image.readSlot(addr + 16n);
+  if (!fields || chars?.kind !== 'rebase') return null;
+  const flags = u64(fields, 8);
+  const length = u64(fields, 24);
+  const width = flags === CFSTRING_ASCII ? 1 : flags === CFSTRING_UTF16 ? 2 : 0;
+  if (!width || length > BigInt(MAX_CFSTRING_UNITS)) return null;
+  const units = Number(length);
+  const bytes = await image.readBytes(chars.target, (units + 1) * width);
+  if (!bytes) return null;
+  let text = '';
+  for (let i = 0; i <= units; i++) {
+    const unit = width === 1 ? bytes[i] : bytes[2 * i] | (bytes[2 * i + 1] << 8);
+    // The length is right only when exactly `units` characters precede the
+    // terminator. A string with a NUL inside is left alone as well.
+    if ((unit === 0) !== (i === units)) return null;
+    if (width === 1 && unit > 0x7f) return null;
+    if (i < units) text += String.fromCharCode(unit);
+  }
+  // Unpaired surrogates have no source spelling.
+  return /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text) ? null : text;
+}
+
+/** @param {any} image @param {bigint} address @returns {Promise<DataSlot | null>} */
+async function resolveSlot(image, address) {
+  const section = image.sectionAt(address);
+  if (!section || !section.segment.startsWith('__DATA')) return null;
+  /** @type {bigint} */
+  const offset = address - section.addr;
+  if (section.section === '__cfstring') {
+    if (offset % CFSTRING_BYTES !== 0n) return null;
+    const text = await cfStringText(image, address);
+    return text == null ? null : { kind: 'cfstring', name: text, address };
+  }
+  if (offset % 8n !== 0n) return null;
+  if (section.section === '__objc_classrefs' || section.section === '__objc_superrefs') {
+    const held = await image.readSlot(address);
+    const cls = held && await classOf(image, held);
+    return cls && IDENT_RE.test(cls.name)
+      ? { kind: /** @type {'class' | 'metaclass'} */ (cls.kind), name: cls.name, address } : null;
+  }
+  if (section.section === '__objc_selrefs') {
+    const held = await image.readSlot(address);
+    if (held?.kind !== 'rebase' || image.sectionAt(held.target)?.section !== '__objc_methname') return null;
+    const name = await readName(image, held.target);
+    return name && SELECTOR_RE.test(name) ? { kind: 'selector', name, address } : null;
+  }
+  return null;
+}
+
+/** @type {WeakMap<object, Map<number, Promise<any>>>} */
+const IMAGES = new WeakMap();
+function imageFor(file, sliceIndex) {
+  let bySlice = IMAGES.get(file);
+  if (!bySlice) IMAGES.set(file, bySlice = new Map());
+  let image = bySlice.get(sliceIndex);
+  if (!image) {
+    const slices = bySlice;
+    image = openMachOSlots(file, sliceIndex).catch((error) => { slices.delete(sliceIndex); throw error; });
+    bySlice.set(sliceIndex, image);
+  }
+  return image;
+}
+
+/**
+ * What the data slots at `addresses` hold; an unproven slot is left out.
+ * @param {Blob} file
+ * @param {Set<bigint>} addresses
+ * @returns {Promise<Map<bigint, DataSlot>>}
+ */
+export async function loadDataSlots(file, sliceIndex, addresses, { signal } = /** @type {{ signal?: AbortSignal }} */ ({})) {
+  const slots = new Map();
+  if (!file || !addresses.size) return slots;
+  const image = await imageFor(file, sliceIndex);
+  if (!image) return slots;
+  image.beginBatch();
+  for (const address of addresses) {
+    if (signal?.aborted) break;
+    const slot = await resolveSlot(image, address);
+    if (slot) slots.set(address, slot);
+  }
+  return slots;
+}
+
+/** `loadDataSlots` for the app's open file; an unreadable file names nothing. */
+async function loadDataSlotsForApp(app, addresses, options = {}) {
+  const file = app?.backend?.file ?? app?.store?.get?.('file') ?? null;
+  const sliceIndex = Number(app?.store?.get?.('sliceIndex') ?? 0);
+  if (!file || typeof file.slice !== 'function' || !Number.isSafeInteger(sliceIndex) || sliceIndex < 0) return new Map();
+  try { return await loadDataSlots(file, sliceIndex, addresses, options); } catch { return new Map(); }
+}
+
+/** Everything a pseudocode view reads from the file to show its lines. */
+export async function loadDisplayDataForApp(app, lines, options = {}) {
+  const [strings, slots] = await Promise.all([
+    loadStringLiteralsForApp(app, lines, options), loadDataSlotsForApp(app, globalSlotAddresses(lines), options),
+  ]);
+  return { stringAt: stringLookup(strings), slots };
+}
+
+/**
+ * Comments for the instructions of `model` that load a class or selector slot
+ * or form the address of a CFString (`class NSString`), by instruction address.
+ * @returns {Promise<Map<string, string>>}
+ */
+export async function loadSlotCommentsForApp(app, model, options = {}) {
+  const comments = new Map();
+  const refs = (Array.isArray(model?.addressRefs) ? model.addressRefs : [])
+    .filter((ref) => typeof ref?.addr === 'bigint' && !ref.value?.partial && !ref.value?.page).slice(0, MAX_SLOTS);
+  const slots = await loadDataSlotsForApp(app, new Set(refs.map((ref) => ref.addr)), options);
+  if (!slots.size) return comments;
+  const addressOfRow = new Map(model.instructions.map((instruction) => [instruction.row, instruction.address]));
+  for (const ref of refs) {
+    const slot = slots.get(ref.addr);
+    const at = addressOfRow.get(ref.row);
+    // The class or selector is what the slot holds, the string is the object itself.
+    if (!slot || at == null || (ref.load === true) === (slot.kind === 'cfstring')) continue;
+    comments.set(String(at), slot.kind === 'cfstring' ? '@' + cStringLiteral(slot.name) : `${slot.kind} ${slot.name}`);
+  }
+  return comments;
+}
+
+const symbolOf = (slot) => `OBJC_${slot.kind === 'metaclass' ? 'METACLASS' : 'CLASS'}___${slot.name}`;
+
+/**
+ * Replacement for one `global_HEX` token, or null to keep it.
+ * @param {string} before code left of the token (and of its `&`)
+ * @param {string} after code right of the token
+ */
+function spelling(slot, addressOf, before, after) {
+  const next = after.trimStart();
+  if (slot.kind === 'cfstring') {
+    // Only the object's address is the string; `global_X` is its first field.
+    if (!addressOf || /[&*]$/.test(before) || /^(?:\[|\.|->|[+-])/.test(next)) return null;
+    return { text: '@' + cStringLiteral(slot.name), token: null };
+  }
+  // `&global_X` is the slot, not the class it holds, and a store changes the slot.
+  if (addressOf || /^(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--|\[|\(|\.|->)/.test(next)
+      || /(?:\+\+|--)\s*$/.test(before)) return null;
+  if (slot.kind === 'selector') return { text: `@selector(${slot.name})`, token: null };
+  const receiver = slot.kind === 'class' && /^\s+[A-Za-z_]/.test(after)
+    && /(?:^|[^\w)\]\s"]|\breturn)\s*\[\s*$/.test(before);
+  if (receiver) return { text: slot.name, token: slot.name };
+  const symbol = symbolOf(slot);
+  return { text: /&$/.test(before) ? `(&${symbol})` : `&${symbol}`, token: symbol };
+}
+
+/** Apply `edit` to the code of a line, skipping string literals and comments. */
+function mapCode(text, state, edit) {
+  let out = '';
+  let from = 0;
+  let at = 0;
+  const flush = (end) => { if (end > from) out += edit(text.slice(from, end)); from = end; };
+  while (at < text.length) {
+    if (state.comment) {
+      const end = text.indexOf('*/', at);
+      at = end < 0 ? text.length : end + 2;
+      state.comment = end < 0;
+      out += text.slice(from, at);
+      from = at;
+      continue;
+    }
+    const ch = text[at];
+    if (ch === '"' || ch === '\'') {
+      flush(at);
+      at++;
+      while (at < text.length && text[at] !== ch) at += text[at] === '\\' ? 2 : 1;
+      at = Math.min(at + 1, text.length);
+      out += text.slice(from, at);
+      from = at;
+    } else if (ch === '/' && text[at + 1] === '/') {
+      flush(at);
+      return out + text.slice(at);
+    } else if (ch === '/' && text[at + 1] === '*') {
+      flush(at);
+      state.comment = true;
+      at += 2;
+    } else at++;
+  }
+  flush(text.length);
+  return out;
+}
+
+// The definitions the C output puts before the function for one global: its
+// storage, its value, or an alias macro.
+const DEFINITION_RE = /^\s*(?:#define\s+global_([0-9A-Fa-f]+)\b|(?:(?:static|extern|const|volatile)\s+)+[A-Za-z_][\w ]*[ *](?:__hex_)?global_([0-9A-Fa-f]+)(?:_(?:backing|buf))?(?:\[\d*\])?\s*(?:=.*)?;\s*$)/;
+const GLOBAL_USE_RE = /\b(?:__hex_)?global_([0-9A-Fa-f]{3,16})(?:_(?:backing|buf))?\b/g;
+
+/**
+ * Put the names of proven data slots into finished display lines.
+ *
+ * Definitions of a slot nothing refers to any more are replaced by what the
+ * name stands for: `static uint64 global_10291F370 = 0x8010000000000a14ULL;`
+ * shows the raw fixup word, which is never the value at run time.
+ *
+ * @param {Array<any>} lines
+ * @param {Map<bigint, DataSlot> | null | undefined} slots
+ * @returns {{ lines: Array<any>, tokens: Map<string, bigint>, literals: Map<string, bigint | null> }}
+ *   `tokens` and `literals` give the slot address behind a displayed name or
+ *   string (null when two slots read the same).
+ */
+export function nameDataSlots(lines, slots) {
+  const tokens = new Map();
+  const literals = new Map();
+  if (!Array.isArray(lines) || !slots?.size) return { lines, tokens, literals };
+  const textOf = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
+  const signature = lines.findIndex((line) => line?.kind === 'sig');
+  const definitions = new Map();
+  const state = { comment: false };
+  const named = lines.map((line, index) => {
+    const text = textOf(line);
+    if (!state.comment && !text.includes('global_') && !text.includes('/*')) return line;
+    const definition = index < signature ? DEFINITION_RE.exec(text) : null;
+    if (definition) {
+      const address = BigInt('0x' + (definition[1] ?? definition[2]));
+      if (slots.has(address)) {
+        definitions.set(index, address);
+        return line;
+      }
+    }
+    const next = mapCode(text, state, (code) => code.replace(/(&?)\bglobal_([0-9A-Fa-f]{3,16})\b/g, (whole, amp, hex, at) => {
+      const slot = slots.get(BigInt('0x' + hex));
+      const named = slot && spelling(slot, amp === '&', code.slice(0, at), code.slice(at + whole.length));
+      if (!named) return whole;
+      if (named.token) {
+        if (!tokens.has(named.token)) tokens.set(named.token, slot.address);
+      } else if (slot.kind === 'cfstring') {
+        const literal = named.text.slice(1);
+        literals.set(literal, literals.has(literal) && literals.get(literal) !== slot.address ? null : slot.address);
+      }
+      return named.text;
+    }));
+    return next === text ? line : typeof line === 'string' ? next : { ...line, text: next };
+  });
+  if (!definitions.size) return { lines: named, tokens, literals };
+
+  const stillUsed = new Set();
+  named.forEach((line, index) => {
+    const own = definitions.get(index);
+    for (const match of textOf(line).matchAll(GLOBAL_USE_RE)) {
+      const address = BigInt('0x' + match[1]);
+      if (address !== own) stillUsed.add(address);
+    }
+  });
+  const declared = new Set();
+  const out = [];
+  named.forEach((line, index) => {
+    const address = definitions.get(index);
+    if (address == null || stillUsed.has(address)) { out.push(line); return; }
+    const slot = slots.get(address);
+    if (declared.has(address) || !slot || (slot.kind !== 'class' && slot.kind !== 'metaclass')) return;
+    declared.add(address);
+    const where = ` // class reference at 0x${address.toString(16).toUpperCase()}`;
+    const texts = [];
+    if (slot.kind === 'class' && tokens.get(slot.name) === address) texts.push(`@class ${slot.name};${where}`);
+    if (tokens.get(symbolOf(slot)) === address) texts.push(`extern struct objc_class ${symbolOf(slot)};${where}`);
+    for (const text of texts) out.push(typeof line === 'string' ? text : { ...line, text });
+  });
+  return { lines: out, tokens, literals };
+}
