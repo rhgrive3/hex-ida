@@ -198,7 +198,7 @@ test('T03-2a: verifyAICapability requires subject strictly by default and fails 
   assert.equal(withoutSubject, null, 'verifyAICapability must fail closed when subject is omitted');
 });
 
-test('T03-2b: /api/ai/turn and /api/gemini reject capability without bound Authorization Bearer token', async () => {
+test('T03-2b: /api/ai/turn and /api/gemini admit a signed capability and reject a mismatched Bearer session', async () => {
   const ns = await loadWorkerEntry();
   const worker = ns.default;
   const bearerToken = b64url(new Uint8Array(32).fill(42)); // 43 base64url chars
@@ -214,12 +214,17 @@ test('T03-2b: /api/ai/turn and /api/gemini reject capability without bound Autho
   const env = { GEMINI_API_KEY: 'fixture-key' };
 
   for (const path of ['/api/ai/turn', '/api/gemini']) {
-    const noAuth = await worker.fetch(new Request(`https://hex.test${path}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-hex-ai-capability': capability },
-      body: 'null',
+    const send = (headers) => worker.fetch(new Request(`https://hex.test${path}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: 'null',
     }), env, {});
-    assert.equal(noAuth.status, 401, `${path} must fail closed (401) when Authorization Bearer token is omitted`);
+    // REG-AI-CAPABILITY-ONLY: shipped clients never hold the session secret.
+    assert.equal((await send({ 'x-hex-ai-capability': capability })).status, 400, `${path} must admit the signed capability alone`);
+    assert.equal((await send({})).status, 401, `${path} must reject a missing capability`);
+    assert.equal((await send({ 'x-hex-ai-capability': `${capability.slice(0, -2)}AA` })).status, 401, `${path} must reject a forged capability`);
+    const other = b64url(new Uint8Array(32).fill(43));
+    for (const authorization of [`Bearer ${other}`, 'Bearer short', 'Basic x']) {
+      assert.equal((await send({ 'x-hex-ai-capability': capability, authorization })).status, 401, `${path} must reject ${authorization}`);
+    }
   }
 
   // With matching Authorization Bearer token, capability passes admission and reaches body validation (400 on 'null')

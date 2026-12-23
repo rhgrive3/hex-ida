@@ -79,10 +79,10 @@ async function streamGeminiAttempt(payload, handlers, signal) {
         : (typeof grant?.token === 'string' && grant.token
           ? grant.token
           : (typeof auth?.getBearerToken === 'function' ? await auth.getBearerToken() : null));
-      if (typeof token === 'string' && token.length > 0) {
-        headers['x-hex-ai-capability'] = grant.capability;
-        headers.authorization = `Bearer ${token}`;
-      }
+      // REG-AI-CAPABILITY-ONLY: real grants carry no session secret, so the
+      // capability is sent whether or not a bearer is available.
+      headers['x-hex-ai-capability'] = grant.capability;
+      if (typeof token === 'string' && token.length > 0) headers.authorization = `Bearer ${token}`;
     }
   } catch { recordFallback('gemini:catch_L75'); }
   const response = await fetch('/api/gemini', {

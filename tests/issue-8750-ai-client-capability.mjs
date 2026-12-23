@@ -6,7 +6,10 @@ import { createAuthRpcServer, createAuthRpcClient } from '../js/auth/rpc.js';
 import { streamGemini } from '../js/gemini.js';
 
 const capability = 'capability.fixture.token';
-const bearer = 'bearer.fixture.token';
+// REG-AI-CAPABILITY-ONLY: production grants carry no bearer; the capability
+// must still be sent, without inventing an Authorization header.
+for (const bearer of [undefined, 'bearer.fixture.token']) {
+const expectedAuthorization = bearer ? `Bearer ${bearer}` : null;
 const context = {
   auth: {
     aiCapability: async () => ({ capability, bearer, expiresAt: Date.now() + 60_000 }),
@@ -22,7 +25,7 @@ try {
       assert.equal(url, '/api/ai/turn');
       const headers = new Headers(options.headers);
       assert.equal(headers.get('x-hex-ai-capability'), capability);
-      assert.equal(headers.get('authorization'), `Bearer ${bearer}`);
+      assert.equal(headers.get('authorization'), expectedAuthorization);
       return new Response(JSON.stringify({ decision: { type: 'final', answer: 'ok' } }), { status: 200, headers: { 'content-type': 'application/json' } });
     },
   });
@@ -37,7 +40,7 @@ try {
   globalThis.fetch = async (_url, options = {}) => {
     const headers = new Headers(options.headers);
     assert.equal(headers.get('x-hex-ai-capability'), capability);
-    assert.equal(headers.get('authorization'), `Bearer ${bearer}`);
+    assert.equal(headers.get('authorization'), expectedAuthorization);
     return new Response('event: interaction.completed\ndata: {"event_type":"interaction.completed"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
   try {
@@ -46,6 +49,7 @@ try {
     assert.equal(done, true);
   } finally { globalThis.fetch = originalFetch; }
 } finally { release(); }
+}
 
 {
   const { port1, port2 } = new MessageChannel();

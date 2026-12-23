@@ -571,3 +571,79 @@ test('Cross-review Round 2: tokenizeC11 supports signed exponents in decimal flo
   assert.equal(map.get('C'), 2, '1.0E+3 should be double');
   assert.equal(map.get('D'), 3, '1.0e-3L should be long double');
 });
+
+test('REG-C11-SIZEOF-DURING-PARSE: early sizeof uses the declared enum type and never publishes a provisional layout', () => {
+  const res = parse(`
+    enum E : unsigned char { A };
+    struct Inner { enum E e; char c; };
+    struct S { struct Inner i; enum E last; };
+    union U { enum E e; char c; };
+    _Static_assert(sizeof(struct S) == 3, "struct");
+    _Static_assert(sizeof(union U) == 1, "union");
+    struct Late { struct S s; short tail; };
+  `);
+  assert.deepEqual(res.diagnostics, []);
+  assert.equal(res.structs.get('S').size, 3);
+  assert.equal(res.structs.get('Inner').size, 2);
+  assert.equal(res.unions.get('U').size, 1);
+  assert.equal(res.structs.get('Late').size, 6);
+});
+
+test('REG-C11-SIZEOF-ARRAY-TYPEDEF: every typedef level contributes its array length once', () => {
+  const res = parse(`
+    typedef char Buffer[16];
+    typedef Buffer Pair[2];
+    typedef int *Ptrs[4];
+    struct Q { Pair p; };
+    _Static_assert(sizeof(Buffer) == 16, "one level");
+    _Static_assert(sizeof(Pair) == 32, "nested");
+    _Static_assert(sizeof(Buffer[3]) == 48, "explicit dimension");
+    _Static_assert(sizeof(Ptrs) == 32, "pointer elements");
+    _Static_assert(sizeof(struct Q) == 32, "member");
+  `);
+  assert.deepEqual(res.diagnostics, []);
+  const open = parse('typedef char Open[]; _Static_assert(sizeof(Open) == 1, "no size");');
+  assert.ok(open.diagnostics.length > 0, 'an incomplete array has no size');
+});
+
+test('REG-C11-SIZEOF-SUBSCRIPT: a subscript on a string selects one char', () => {
+  const res = parse(`
+    _Static_assert(sizeof("abc"[0]) == 1, "zero index");
+    _Static_assert(sizeof("abc"[2]) == 1, "nonzero index");
+    _Static_assert(sizeof("abc") == 4, "whole array");
+    _Static_assert(sizeof(int[3]) == 12, "type dimension");
+  `);
+  assert.deepEqual(res.diagnostics, []);
+});
+
+test('REG-C11-GENERIC-POINTER-QUAL / TERNARY / UNRESOLVED', () => {
+  const res = parse(`
+    typedef int *P;
+    typedef const P *Q;
+    enum R {
+      PTR = _Generic((const P *)0, int * const *: 1, const int **: 2, default: 3),
+      TD = _Generic((Q)0, int * const *: 1, const int **: 2, default: 3),
+      ASSOC = _Generic((int **)0, const P *: 1, P *: 2, default: 3),
+      TOP = _Generic((const P)0, int *: 1, default: 3),
+      TERN = _Generic(1 < 2 ? 1.0 : 2.0, int: 1, double: 2, default: 3),
+      MIXED = _Generic(1 ? 1 : 2u, int: 1, unsigned int: 2, default: 3),
+      NEST = _Generic(1 ? 0 ? 1 : 2 : 3.0f, int: 1, float: 2, default: 3),
+      CMP = _Generic((1 ? 1.0 : 2.0) < 3, int: 1, double: 2, default: 3),
+    };
+  `);
+  assert.deepEqual(res.diagnostics, []);
+  assert.deepEqual(Object.fromEntries(res.enums.get('R').items.map((m) => [m.name, Number(m.value)])),
+    { PTR: 1, TD: 1, ASSOC: 2, TOP: 1, TERN: 2, MIXED: 2, NEST: 2, CMP: 1 });
+
+  const conditional = parse(`
+#if feature(1)
+    typedef int T;
+#else
+    typedef double T;
+#endif
+    struct S { char a[_Generic(0, T: 4, default: 8)]; };
+    struct Known { char a[_Generic(0, T: 4, int: 2, default: 8)]; };
+  `);
+  assert.equal(conditional.structs.get('S').layoutUnknown, true, 'default must not win over an unresolved type');
+  assert.equal(conditional.structs.get('Known').size, 2, 'an exact match stays exact');
+});

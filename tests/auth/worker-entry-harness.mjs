@@ -62,8 +62,12 @@ try {
   // Use a deterministically malformed JSON value so the assertion checks only
   // that capability admission reaches worker validation, not which missing
   // field the normalizer reports first.
-  const rejectedNoBearer = await aiRequest('/api/ai/turn', { 'x-hex-ai-capability': cap.capability }, 'null');
-  assert.equal(rejectedNoBearer.status, 401, 'capability without bound Bearer session must fail closed');
+  // REG-AI-CAPABILITY-ONLY: this is the exact grant shape shipped clients get.
+  assert.deepEqual(Object.keys(cap).sort(), ['capability', 'expiresAt'], 'grant must not expose the session secret');
+  const capabilityOnly = await aiRequest('/api/ai/turn', { 'x-hex-ai-capability': cap.capability }, 'null');
+  assert.equal(capabilityOnly.status, 400, 'capability alone passes admission');
+  const wrongBearer = await aiRequest('/api/ai/turn', { 'x-hex-ai-capability': cap.capability, authorization: `Bearer ${'A'.repeat(43)}` }, 'null');
+  assert.equal(wrongBearer.status, 401, 'capability bound to another session must fail closed');
   const admitted = await aiRequest('/api/ai/turn', { 'x-hex-ai-capability': cap.capability, authorization: `Bearer ${token}` }, 'null');
   assert.equal(admitted.status, 400, 'valid capability with bound Bearer session passes admission and reaches request validation');
   assert.equal(quotaLookups, 0, 'invalid AI payload still fails before quota after successful auth');

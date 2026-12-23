@@ -140,14 +140,23 @@ export default {
           buildId: RUNTIME_BUILD.manifest.buildId,
         };
         const authHeader = request.headers.get('authorization');
-        const match = typeof authHeader === 'string' ? /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authHeader) : null;
-        if (!match) {
-          return withApiCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability and bound Bearer session are required.' } }, 401), origin);
+        // REG-AI-CAPABILITY-ONLY: page code holds only the short-lived signed
+        // capability; js/auth/rpc.js must never expose the session secret. A
+        // request without Authorization is therefore admitted on the capability
+        // alone, and a presented bearer must be the capability's own subject.
+        // Regression: tests/audit-t03-security.test.mjs (T03-2b).
+        if (authHeader !== null) {
+          const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authHeader);
+          if (!match) {
+            return withApiCors(json({ error: { code: 'unauthorized', message: 'A valid Hex AI capability is required.' } }, 401), origin);
+          }
+          const raw = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(match[1])));
+          let hex = ''; for (let i = 0; i < raw.length; i++) hex += raw[i].toString(16).padStart(2, '0');
+          verifyOptions.subject = hex;
+          verifyOptions.requireSubject = true;
+        } else {
+          verifyOptions.requireSubject = false;
         }
-        const raw = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(match[1])));
-        let hex = ''; for (let i = 0; i < raw.length; i++) hex += raw[i].toString(16).padStart(2, '0');
-        verifyOptions.subject = hex;
-        verifyOptions.requireSubject = true;
         const sessionHeader = request.headers.get('x-hex-session');
         if (sessionHeader !== null && !/^[A-Za-z0-9._:-]{1,128}$/.test(sessionHeader.trim())) {
           return withApiCors(json({ error: { code: 'invalid_session', message: 'Invalid X-Hex-Session header.' } }, 401), origin);

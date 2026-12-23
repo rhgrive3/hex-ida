@@ -63,8 +63,13 @@ async function currentAIAuthHeaders() {
       : (typeof grant?.token === 'string' && grant.token
         ? grant.token
         : (typeof auth?.getBearerToken === 'function' ? await auth.getBearerToken() : null));
-    if (typeof token !== 'string' || token.length === 0) return null;
-    return { 'x-hex-ai-capability': grant.capability, authorization: `Bearer ${token}` };
+    // REG-AI-CAPABILITY-ONLY: the auth RPC never gives this context the session
+    // secret (web: HttpOnly cookie; userscript: kept in the parent), so a real
+    // grant has no bearer. Dropping the capability then made every turn a 401.
+    return {
+      'x-hex-ai-capability': grant.capability,
+      ...(typeof token === 'string' && token ? { authorization: `Bearer ${token}` } : {}),
+    };
   } catch { return null; }
 }
 
