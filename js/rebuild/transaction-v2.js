@@ -446,6 +446,24 @@ function machoLayoutEvidenceValid(transaction, validation) {
  * until a format-aware production adapter and focused evidence exist. The
  * evaluator reports those blockers instead of allowing profile-level proof to
  * promote them.
+ *
+ * @param {{
+ *   transaction?: Record<string, unknown>,
+ *   validation?: Record<string, unknown>,
+ *   publication?: Record<string, unknown>,
+ *   proof?: {
+ *     atomicInterruptionTest?: boolean,
+ *     exactHead?: boolean,
+ *     formatSpecificValidatorTests?: boolean,
+ *     negativeValidatorTest?: boolean,
+ *     realFixture?: boolean,
+ *     realFixtureEvidence?: boolean,
+ *     staleIdentityTest?: boolean,
+ *     truncationTest?: boolean,
+ *     wrongIdentityTest?: boolean,
+ *     [key: string]: unknown,
+ *   },
+ * }} [options]
  */
 export function evaluateF6RebuildDenominator({ transaction, validation, publication, proof = {} } = {}) {
   const profileId = f6ProfileId(transaction);
@@ -1238,6 +1256,28 @@ export async function publishRebuildTransaction(materialized, validation, option
   }
 }
 
+/**
+ * @param {{
+ *   transaction?: Record<string, any>,
+ *   validation?: Record<string, any>,
+ *   publication?: Record<string, any>,
+ *   proof?: {
+ *     atomicInterruptionTest?: boolean,
+ *     exactHead?: boolean,
+ *     formatSpecificValidatorTests?: boolean,
+ *     negativeValidatorTest?: boolean,
+ *     realFixture?: boolean,
+ *     realFixtureEvidence?: boolean,
+ *     staleIdentityTest?: boolean,
+ *     truncationTest?: boolean,
+ *     wrongIdentityTest?: boolean,
+ *     [key: string]: unknown,
+ *   },
+ *   profileProof?: Record<string, any>|null,
+ *   expectedCommitSha?: string|null,
+ *   expectedTreeSha?: string|null,
+ * }} [options]
+ */
 export function rebuildProfileSupport({ transaction, validation, publication, proof = {}, profileProof = null, expectedCommitSha = null, expectedTreeSha = null } = {}) {
   const requiredCount = transaction?.requiredValidators?.length || 0;
   const executedCount = validation?.validators?.filter((item) => item.executed === true && item.status === 'passed').length || 0;

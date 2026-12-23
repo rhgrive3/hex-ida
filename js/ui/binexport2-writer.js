@@ -642,6 +642,43 @@ function encodeComment(c) {
  * Encodes a BinExport2 model object into a real Protobuf `.BinExport` v2 `Uint8Array`.
  * Accepts both camelCase (`metaInformation`, `callGraph`, `basicBlock`, ...) and
  * snake_case (`meta_information`, `call_graph`, `basic_block`, ...) field names.
+ *
+ * @param {{
+ *   metaInformation?: Record<string, unknown>,
+ *   meta_information?: Record<string, unknown>,
+ *   meta?: Record<string, unknown>,
+ *   expression?: Array<Record<string, unknown>>,
+ *   expressions?: Array<Record<string, unknown>>,
+ *   operand?: Array<Record<string, unknown>>,
+ *   operands?: Array<Record<string, unknown>>,
+ *   mnemonic?: Array<string | Record<string, unknown>>,
+ *   mnemonics?: Array<string | Record<string, unknown>>,
+ *   instruction?: Array<Record<string, unknown>>,
+ *   instructions?: Array<Record<string, unknown>>,
+ *   basicBlock?: Array<Record<string, unknown>>,
+ *   basic_block?: Array<Record<string, unknown>>,
+ *   basicBlocks?: Array<Record<string, unknown>>,
+ *   flowGraph?: Array<Record<string, unknown>>,
+ *   flow_graph?: Array<Record<string, unknown>>,
+ *   flowGraphs?: Array<Record<string, unknown>>,
+ *   callGraph?: Record<string, unknown>,
+ *   call_graph?: Record<string, unknown>,
+ *   stringTable?: Array<unknown>,
+ *   string_table?: Array<unknown>,
+ *   section?: Array<Record<string, unknown>>,
+ *   sections?: Array<Record<string, unknown>>,
+ *   library?: Array<Record<string, unknown>>,
+ *   libraries?: Array<Record<string, unknown>>,
+ *   dataReference?: Array<Record<string, unknown>>,
+ *   data_reference?: Array<Record<string, unknown>>,
+ *   dataReferences?: Array<Record<string, unknown>>,
+ *   module?: Array<string | { name?: unknown }>,
+ *   modules?: Array<string | { name?: unknown }>,
+ *   comment?: Array<Record<string, unknown>>,
+ *   comments?: Array<Record<string, unknown>>,
+ *   mdIndex?: Array<Record<string, unknown>>,
+ *   md_index?: Array<Record<string, unknown>>,
+ * }} [model]
  */
 export function encodeBinExport2(model = {}) {
   if (!model || typeof model !== 'object' || Array.isArray(model)) {

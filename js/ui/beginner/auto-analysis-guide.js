@@ -9,7 +9,7 @@ import {
 } from '../../analysis/common/v6-auto-contracts.js';
 import { pick } from '../../i18n.js';
 
-const ALL_STATUS_VALUES = new Set(Object.values(AUTO_ANALYSIS_STATUS));
+const ALL_STATUS_VALUES = new Set(/** @type {string[]} */ (Object.values(AUTO_ANALYSIS_STATUS)));
 
 const TERMINAL_STATUSES = new Set([
   AUTO_ANALYSIS_STATUS.DONE,
@@ -461,8 +461,8 @@ function buildStarterReason(category, { hasTrueDemangle, stlRecognized }) {
 /**
  * Rank starter functions for beginners using exclusive category priority and additive scoring.
  * Category priority: entrypoint > crypto > obfuscated > rmw > library > app_logic.
- * @param {Array<object>} [functions=[]]
- * @param {{ limit?: number, enrichmentsByVa?: Map<unknown, object>|Record<string, object>|null }} [opts]
+ * @param {Array<Record<string, unknown>>} [functions]
+ * @param {{ limit?: number, enrichmentsByVa?: Map<unknown, Record<string, unknown>>|Record<string, Record<string, unknown>>|null }} [opts]
  * @returns {Array<{ vaHex: string, displayName: string, score: number, reason: string, category: 'entrypoint'|'crypto'|'obfuscated'|'rmw'|'app_logic'|'library' }>}
  */
 export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByVa = null } = {}) {
