@@ -8,6 +8,8 @@ let lightweightIdentityDepth = 0;
 let lightweightIdentitySeq = 0;
 let lightweightDigestCache = null;
 let lightweightStringifyCache = null;
+let digestKeyOrders = null;
+let normalizationKeyOrders = null;
 
 export function isLightweightIdentityActive() {
   return lightweightIdentityDepth > 0;
@@ -19,6 +21,8 @@ export function withLightweightIdentity(fn) {
   if (isRoot) {
     lightweightDigestCache = new WeakMap();
     lightweightStringifyCache = new WeakMap();
+    digestKeyOrders = new Map();
+    normalizationKeyOrders = new Map();
   }
   try {
     return fn();
@@ -27,6 +31,8 @@ export function withLightweightIdentity(fn) {
     if (isRoot) {
       lightweightDigestCache = null;
       lightweightStringifyCache = null;
+      digestKeyOrders = null;
+      normalizationKeyOrders = null;
     }
   }
 }
@@ -158,6 +164,28 @@ function sortCanonicalJsonKeys(keys) {
   return keys;
 }
 
+// REG-SSA-KEY-ORDER (tests/core-identity-performance.test.mjs): 128 rows
+// with the same fields previously sorted their keys 256 times. Keep only
+// key orders during this synchronous pass. Object.keys and all value reads
+// still run for every row. JS must observe proxy enumeration and getters
+// before any WASM transfer. Normalization reads "10" before "2", while
+// JSON emission reads numeric indices in ascending order.
+function orderedKeys(value, orders, sort) {
+  const keys = Object.keys(value);
+  if (!orders || keys.length < 2 || keys.length > 64) return sort(keys);
+  const first = keys[0];
+  const previous = orders.get(first);
+  if (previous && previous.input.length === keys.length) {
+    let i = 1;
+    while (i < keys.length && keys[i] === previous.input[i]) i++;
+    if (i === keys.length) return previous.sorted;
+  }
+  if (!previous && orders.size >= 64) return sort(keys);
+  const sorted = sort(keys.slice());
+  orders.set(first, { input:keys, sorted });
+  return sorted;
+}
+
 const MAX_JSON_SAFE_DEPTH = 512;
 
 export function jsonSafe(value, seen = null, depth = 0) {
@@ -219,7 +247,7 @@ export function jsonSafe(value, seen = null, depth = 0) {
     } else {
       rejectUnsupportedCanonicalObject(value);
       out = {};
-      const keys = sortKeysIfNeeded(Object.keys(value));
+      const keys = orderedKeys(value, normalizationKeyOrders, sortKeysIfNeeded);
       for (let i = 0; i < keys.length; i += 1) {
         const key = keys[i];
         const raw = value[key];
@@ -536,7 +564,7 @@ export function stableDigest(value) {
       } else {
         rejectUnsupportedCanonicalObject(cur);
         feedCode(0x7b);
-        const keys = sortCanonicalJsonKeys(Object.keys(cur));
+        const keys = orderedKeys(cur, digestKeyOrders, sortCanonicalJsonKeys);
         let first = true;
         for (let i = 0; i < keys.length; i += 1) {
           const key = keys[i];

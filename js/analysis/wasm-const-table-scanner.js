@@ -457,8 +457,8 @@ export function scanConstTables(bytes, opts = {}) {
         scanChunkWasm(ex, buf, start, len, limit));
       recordWasmCall('const_table_scanner');
       return { tables: res.tables, engine: 'wasm', truncated: res.truncated };
-    } catch {
-      recordFallback('const_table_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('const_table_scanner:wasm_exception', err);
     }
   }
 

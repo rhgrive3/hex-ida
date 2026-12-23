@@ -1,22 +1,34 @@
 :root {
-  --ui-bg: #f6f7f5;
+  --ui-bg: #f4f7f6;
   --ui-surface: #ffffff;
-  --ui-surface-2: #eef1ee;
-  --ui-surface-3: #e4e9e5;
-  --ui-text: #17201d;
-  --ui-text-muted: #5c6863;
-  --ui-border: #d5ddd8;
-  --ui-accent: #1d6954;
-  --ui-accent-strong: #11503f;
-  --ui-accent-soft: #e2f1eb;
+  --ui-surface-2: #edf2f0;
+  --ui-surface-3: #e0e8e5;
+  --ui-text: #0e1a17;
+  --ui-text-muted: #52605b;
+  --ui-border: #d3dcd8;
+  --ui-accent: #0b7a5e;
+  --ui-accent-strong: #075743;
+  --ui-accent-soft: #dcf3eb;
   --ui-danger: #a33d36;
   --ui-warning: #8a661d;
   --ui-confirmed: #176448;
   --ui-likely: #7a5c18;
   --ui-unverified: #606a66;
   --ui-contradicted: #9e3e3a;
-  --ui-code-bg: #111817;
+  --ui-code-bg: #0c1412;
   --ui-code-text: #e7eeeb;
+  /* The instrument frame (file row, navigation, status strip, welcome): the
+     same dark ink in both themes, so the code always sits in one frame. */
+  --hex-ink: #0b1412;
+  --hex-ink-2: #14211e;
+  --hex-ink-3: #1e2f2a;
+  --hex-ink-line: #2a3e38;
+  --hex-ink-text: #eaf4f0;
+  --hex-ink-muted: #9db1a9;
+  --hex-signal: #4fe3b2;
+  /* A solid control: the one main action, and whatever is chosen. */
+  --hex-solid: #0e1a17;
+  --hex-solid-text: #ffffff;
 
   --ui-space-1: 4px;
   --ui-space-2: 8px;
@@ -33,9 +45,9 @@
   --ui-font-lg: 1.25rem;
   --ui-font-xl: clamp(1.5rem, 2vw, 2rem);
   --ui-line: 1.55;
-  --ui-radius-sm: 8px;
-  --ui-radius-md: 12px;
-  --ui-radius-lg: 18px;
+  --ui-radius-sm: 4px;
+  --ui-radius-md: 6px;
+  --ui-radius-lg: 8px;
   --ui-shadow: 0 12px 36px rgb(10 26 20 / 0.10);
   --ui-touch: 44px;
   --ui-content: 1120px;
@@ -60,16 +72,18 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --ui-bg: #0f1513;
-    --ui-surface: #151e1b;
-    --ui-surface-2: #1c2824;
-    --ui-surface-3: #24322d;
-    --ui-text: #edf3f0;
-    --ui-text-muted: #aebbb5;
-    --ui-border: #33433d;
-    --ui-accent: #71d0ae;
-    --ui-accent-strong: #9ce2c9;
-    --ui-accent-soft: #183a30;
+    --hex-solid: #e9f2ee;
+    --hex-solid-text: #0b1412;
+    --ui-bg: #090e0d;
+    --ui-surface: #101816;
+    --ui-surface-2: #17221f;
+    --ui-surface-3: #21302b;
+    --ui-text: #e9f2ee;
+    --ui-text-muted: #a3b3ad;
+    --ui-border: #283833;
+    --ui-accent: #4fdcae;
+    --ui-accent-strong: #8eefcd;
+    --ui-accent-soft: #10352b;
     --ui-danger: #ef9993;
     --ui-warning: #dfc078;
     --ui-confirmed: #75d1ad;
@@ -80,16 +94,18 @@
 }
 
 :root[data-theme="dark"] {
-  --ui-bg: #0f1513;
-  --ui-surface: #151e1b;
-  --ui-surface-2: #1c2824;
-  --ui-surface-3: #24322d;
-  --ui-text: #edf3f0;
-  --ui-text-muted: #aebbb5;
-  --ui-border: #33433d;
-  --ui-accent: #71d0ae;
-  --ui-accent-strong: #9ce2c9;
-  --ui-accent-soft: #183a30;
+  --hex-solid: #e9f2ee;
+  --hex-solid-text: #0b1412;
+  --ui-bg: #090e0d;
+  --ui-surface: #101816;
+  --ui-surface-2: #17221f;
+  --ui-surface-3: #21302b;
+  --ui-text: #e9f2ee;
+  --ui-text-muted: #a3b3ad;
+  --ui-border: #283833;
+  --ui-accent: #4fdcae;
+  --ui-accent-strong: #8eefcd;
+  --ui-accent-soft: #10352b;
   --ui-danger: #ef9993;
   --ui-warning: #dfc078;
   --ui-confirmed: #75d1ad;

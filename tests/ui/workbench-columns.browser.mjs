@@ -1,0 +1,448 @@
+/*
+ * REG-FINDING-TO-CODE and REG-WORKBENCH-COLUMNS, in a real browser.
+ *
+ * - A finding opens the instruction it is about, from the list and from its page.
+ * - Where the window is wide enough, the functions, the pseudo-C and its
+ *   instructions stand side by side and select each other's lines.
+ * - A phone, a tablet and a window narrowed by the assistant keep the old
+ *   single column, and do not even build the side columns they cannot show.
+ * - One row of frame above the workbench, and nothing floating over it.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm' };
+let failures = 0;
+async function check(name, run) {
+  try { await run(); console.log(`ok    ${name}`); }
+  catch (error) { failures++; console.log(`FAIL  ${name} — ${String(error.message).split('\n').slice(0, 2).join(' ')}`); }
+}
+const server = http.createServer((req, res) => {
+  const file = path.resolve(ROOT, decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html');
+  if (!file.startsWith(ROOT + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+  res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+  fs.createReadStream(file).pipe(res);
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+const { chromium } = await import('playwright');
+const browser = await chromium.launch({ args: ['--no-sandbox'] });
+
+async function open(width, height, options = {}) {
+  const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900, ...options });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await load(page);
+  return { context, page, errors, close: () => context.close() };
+}
+async function load(page) {
+  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  await page.waitForFunction(() => !!window.__hexUi);
+  const done = page.locator('#overlays .sheet:not(.parked) .sheet-done');
+  await done.last().click({ timeout: 2500 }).catch(() => { /* no first-run guide */ });
+  await done.first().waitFor({ state: 'detached', timeout: 4000 }).catch(() => { /* already gone */ });
+  await page.evaluate(() => window.__app.openSample());
+  await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
+  await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); });
+}
+const go = (page, route) => page.evaluate((r) => window.__hexUi.router.navigate(r), route);
+const address = (page, name) => page.evaluate((n) => { const a = window.__app; return a.symbols.functionList(a.codeRegion(), 50).find((f) => f.name === n).addr.toString(); }, name);
+const line = (page, pattern) => page.locator('.ui-pseudocode-line:not(.prelude)').filter({ hasText: pattern }).first();
+const selectedInstructions = (page) => page.locator('.ui-asm-row.selected').evaluateAll((rows) => rows.map((row) => BigInt(row.dataset.address).toString(16)));
+async function pseudocode(page, name) {
+  await go(page, `/function/${await address(page, name)}/pseudocode`);
+  await page.locator('.ui-screen-title').filter({ hasText: name }).waitFor();
+  await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+}
+
+async function findings() {
+  for (const [name, width, height] of [['phone', 393, 852], ['desktop', 1440, 900]]) {
+    const { page, errors, close } = await open(width, height);
+    const run = async () => {
+      await go(page, '/results');
+      await page.locator('[data-screen="results"] .ui-primary-action').click();
+      const sheet = page.locator('#overlays .sheet:not(.parked)');
+      await sheet.filter({ hasText: 'このアプリを解析しました' }).waitFor();
+      await sheet.locator('.sheet-done').click();
+      await page.locator('[data-screen="results"] button.ui-list-row').first().waitFor();
+      // On a busy machine the analysis can end before it has read the methods
+      // of the class; the field is then named without a recorded instruction.
+      for (let again = 0; again < 4 && !await verified(); again++) {
+        await page.evaluate(() => window.__app.openOverview());
+        await sheet.filter({ hasText: 'このアプリを解析しました' }).waitFor();
+        await sheet.locator('.sheet-done').click();
+      }
+      assert.ok(await verified(), 'the analysis read the code of the HP field');
+      await go(page, '/results?again');
+    };
+    const verified = () => page.evaluate(() => window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
+    const atUpdate = async () => {
+      await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
+      await page.locator('.ui-pseudocode-line.selected').filter({ hasText: '-=' }).waitFor();
+    };
+    await check(`${name}: REG-FINDING-TO-CODE: a field result opens the instruction that changes it`, async () => {
+      await run();
+      const button = page.getByRole('button', { name: 'HP・体力のコードを開く' });
+      const box = await button.boundingBox();
+      if (width < 900) assert.ok(box.width >= 43.5 && box.height >= 43.5, `touch target ${JSON.stringify(box)}`);
+      await button.click();
+      await atUpdate();
+    });
+    await check(`${name}: REG-FINDING-TO-CODE: its page opens the same place, above the reasons`, async () => {
+      await go(page, '/results');
+      await page.locator('[data-screen="results"] button.ui-list-row').filter({ hasText: 'HP・体力' }).click();
+      const detail = page.locator('[data-screen="finding"]');
+      const button = detail.getByRole('button', { name: 'コードを開く', exact: true });
+      await button.waitFor();
+      assert.ok((await button.boundingBox()).y < (await detail.locator('.ui-reason-list').boundingBox()).y);
+      await button.click();
+      await atUpdate();
+    });
+    await check(`${name}: REG-FINDING-TO-CODE: a field whose code was not read yet leads to its uses`, async () => {
+      await page.evaluate(() => {
+        const top = window.__app.autoReport.report.pinned.find((p) => p.goal?.id === 'hp').top;
+        top.sites = [];
+        top.evidence = top.evidence.filter((e) => !/-verified$/.test(e.code));
+      });
+      await go(page, '/results');
+      const rows = page.locator('[data-screen="results"] button.ui-list-row');
+      await rows.first().waitFor();
+      assert.equal(await page.getByRole('button', { name: 'HP・体力のコードを開く' }).count(), 0);
+      await rows.filter({ hasText: 'HP・体力' }).click();
+      const detail = page.locator('[data-screen="finding"]');
+      await detail.getByRole('button', { name: '使う場所を探す' }).click();
+      const sheet = page.locator('#overlays .sheet:not(.parked)');
+      await sheet.filter({ hasText: 'BattleManager.' }).waitFor();
+      await sheet.locator('.sheet-done').click();
+    });
+    await check(`${name}: results fit the screen without page errors`, async () => {
+      await go(page, '/results');
+      await page.locator('.ui-finding-row').first().waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      assert.deepEqual(errors, []);
+    });
+    await close();
+  }
+}
+
+async function columns() {
+  const { page, errors, close } = await open(1440, 900);
+  const list = page.locator('.ui-function-list');
+  const pane = page.locator('.ui-asm-pane');
+  await check('desktop: REG-WORKBENCH-COLUMNS: functions, pseudo-C and assembly stand side by side', async () => {
+    await pseudocode(page, '_apply_damage');
+    await pane.locator('.ui-asm-row').first().waitFor();
+    const [a, b, c] = await Promise.all([list, page.locator('.ui-pseudocode'), pane].map((n) => n.boundingBox()));
+    assert.ok(a.x + a.width <= b.x && b.x + b.width <= c.x && c.x + c.width <= 1440, JSON.stringify([a, b, c]));
+    assert.ok(b.width >= 480 && c.y + c.height <= 900, JSON.stringify([b, c]));
+    assert.equal(await list.locator('[aria-current="true"]').innerText(), '_apply_damage');
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: a pseudo-C line marks its instructions', async () => {
+    await line(page, '-=').click();
+    await page.locator('.ui-asm-row.selected').first().waitFor();
+    assert.ok((await selectedInstructions(page)).includes('1000004ac'));
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: an instruction marks its pseudo-C line and keeps the keyboard', async () => {
+    const top = () => page.locator('.ui-route-host').evaluate((n) => n.scrollTop);
+    const before = await top();
+    const row = pane.locator('.ui-asm-row').filter({ hasText: '1000004B0' });
+    await row.locator('.asm-addr').click();
+    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: 'if' }).waitFor();
+    assert.ok((await selectedInstructions(page)).includes('1000004b0'));
+    assert.equal(await top(), before, 'a line that is already visible does not move the screen');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('ui-asm-row'));
+    await page.keyboard.press('ArrowUp');
+    assert.match(await page.evaluate(() => document.activeElement.textContent), /^1000004AC/);
+    await page.keyboard.press('Enter');
+    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: '-=' }).waitFor();
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: a branch target stays in the pane, a call opens its function', async () => {
+    await pane.locator('.asm-target').filter({ hasText: '1000004C4' }).click();
+    assert.ok((await selectedInstructions(page)).includes('1000004c4'));
+    await pseudocode(page, '_main');
+    await pane.locator('.asm-target').filter({ hasText: /^_apply_damage$/ }).click();
+    await page.locator('.ui-screen-title').filter({ hasText: '_apply_damage' }).waitFor();
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: the filter opens a function in the same tab and stays', async () => {
+    const search = list.locator('input');
+    await search.fill('sum');
+    await search.press('Enter');
+    await page.locator('.ui-screen-title').filter({ hasText: '_sum_to' }).waitFor();
+    assert.match(page.url(), /\/pseudocode/);
+    assert.equal(await search.inputValue(), 'sum');
+    assert.equal(await list.locator('.ui-function-list-row').count(), 1);
+    await search.press('Escape');
+    await list.locator('.ui-function-list-row').nth(3).waitFor();
+    await list.getByRole('button', { name: '_square', exact: true }).click();
+    await page.locator('.ui-screen-title').filter({ hasText: '_square' }).waitFor();
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: the listing keeps the list and moves with it', async () => {
+    await go(page, `/code/${await address(page, '_square')}`);
+    await list.locator('[aria-current="true"]').filter({ hasText: '_square' }).waitFor();
+    await list.getByRole('button', { name: '_main', exact: true }).click();
+    await page.waitForURL(new RegExp(`/code/${await address(page, '_main')}`));
+    await list.locator('[aria-current="true"]').filter({ hasText: '_main' }).waitFor();
+    const [bar, view] = await Promise.all([list, page.locator('.viewwrap')].map((n) => n.boundingBox()));
+    assert.ok(bar.x + bar.width <= view.x && view.height > 500, JSON.stringify([bar, view]));
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: a renamed function is renamed in the list', async () => {
+    const target = await address(page, '_square');
+    await page.evaluate((a) => { const app = window.__app; app.symbols.rename(BigInt(a), 'my_square'); document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr: BigInt(a), newName: 'my_square' } })); }, target);
+    await list.getByRole('button', { name: 'my_square', exact: true }).waitFor();
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: the list leaves the other screens alone', async () => {
+    for (const route of ['/investigate', '/explorer/functions', '/results', '/settings']) {
+      await go(page, route);
+      assert.equal(await list.count(), 0, route);
+    }
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: the filter and the scroll position wait for the reader', async () => {
+    await page.setViewportSize({ width: 1440, height: 260 });
+    await go(page, `/code/${await address(page, '_main')}`);
+    const scroller = list.locator('.ui-virtual-list');
+    await scroller.locator('.ui-function-list-row').first().waitFor();
+    const top = await scroller.evaluate((n) => { n.scrollTop = 40; return n.scrollTop; });
+    assert.ok(top > 0);
+    await go(page, '/results');
+    await go(page, `/code/${await address(page, '_main')}`);
+    assert.equal(await scroller.evaluate((n) => n.scrollTop), top);
+    await page.setViewportSize({ width: 1440, height: 900 });
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: the docked assistant takes the place of the list, not of the code', async () => {
+    await pseudocode(page, '_apply_damage');
+    await page.locator('.ai-launcher').first().click();
+    await page.locator('.ai-panel .ai-panel-head').waitFor();
+    await list.waitFor({ state: 'hidden' });
+    const code = await page.locator('.ui-pseudocode').boundingBox();
+    assert.ok(code.width >= 400, JSON.stringify(code));
+    await page.locator('.ai-panel .ai-panel-head > :last-child').click();
+    await list.waitFor();
+  });
+  await check('desktop: REG-WORKBENCH-COLUMNS: both columns can be put away, and that is remembered', async () => {
+    await list.getByRole('button', { name: '関数一覧を隠す' }).click();
+    await pane.getByRole('button', { name: 'アセンブリを隠す' }).click();
+    assert.equal(await pane.count(), 0);
+    assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('ui-asm-strip')), 'focus stays where the pane was');
+    await load(page);
+    await pseudocode(page, '_apply_damage');
+    assert.ok((await list.boundingBox()).width <= 60);
+    assert.equal(await pane.count(), 0);
+    // Without room the strip is gone too, not a loose button under the code.
+    await page.setViewportSize({ width: 820, height: 900 });
+    assert.equal(await page.locator('.ui-asm-strip').isVisible(), false);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await list.getByRole('button', { name: '関数一覧を表示' }).click();
+    await list.locator('.ui-function-list-row').first().waitFor();
+    await page.getByRole('button', { name: 'アセンブリを横に表示' }).click();
+    await pane.locator('.ui-asm-row').first().waitFor();
+  });
+  await check('desktop: a dense list reaches any row, also past the browser scroll limit', async () => {
+    const seen = await page.evaluate(async () => {
+      const { VirtualList } = await import('/js/ui/primitives.js');
+      const out = [];
+      for (const length of [500, 3_000_000]) {
+        const list = new VirtualList({ items: { length, itemAt: (i) => i }, rowHeight: 24, dense: true, renderRow: (i) => Object.assign(document.createElement('div'), { textContent: String(i) }) });
+        list.root.style.cssText = 'position:fixed;inset:0;height:400px';
+        document.getElementById('app').append(list.root);
+        for (const index of [0, length - 1, Math.floor(length / 2), 7]) {
+          list.scrollToIndex(index);
+          const box = list.root.getBoundingClientRect();
+          const row = list.window.querySelector(`[data-virtual-index="${index}"]`)?.getBoundingClientRect();
+          out.push([length, index, !!row && row.top >= box.top - 2 && row.bottom <= box.bottom + 2]);
+        }
+        list.dispose();
+        list.root.remove();
+      }
+      return out;
+    });
+    assert.deepEqual(seen.filter(([, , visible]) => !visible), []);
+  });
+  await check('desktop: no page errors', async () => { assert.deepEqual(errors, []); });
+  await close();
+}
+
+async function narrower() {
+  for (const [name, width, height, options, wants] of [
+    ['phone', 393, 852, {}, { list: false, pane: false }],
+    ['tablet', 820, 1180, {}, { list: false, pane: false }],
+    ['small desktop', 1100, 800, {}, { list: false, pane: true }],
+    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44 }],
+  ]) {
+    const { page, errors, close } = await open(width, height, options);
+    await check(`${name}: REG-WORKBENCH-COLUMNS: shows only the columns it has room for`, async () => {
+      await pseudocode(page, '_apply_damage');
+      if (wants.pane) await page.locator('.ui-asm-row').first().waitFor();
+      if (wants.list) await page.locator('.ui-function-list-row').first().waitFor();
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator('.ui-function-list').isVisible(), wants.list);
+      assert.equal(await page.locator('.ui-asm-pane').isVisible(), wants.pane);
+      assert.equal(await page.locator('.ui-asm-strip').count(), 0, 'the strip only stands in for a closed pane');
+      if (!wants.list) assert.equal(await page.locator('.ui-function-list-row').count(), 0, 'no hidden list is built');
+      if (!wants.pane) assert.equal(await page.locator('.ui-asm-row').count(), 0, 'no hidden instructions are built');
+      if (wants.row) for (const row of ['.ui-asm-row', '.ui-function-list-row']) assert.ok((await page.locator(row).first().boundingBox()).height >= wants.row, row);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      assert.deepEqual(errors, []);
+    });
+    await close();
+  }
+}
+
+/*
+ * REG-WORKBENCH-FRAME: at 1440x900 four rows stood above the code (it began at
+ * y=233), the finished-analysis card covered the function list and the
+ * assistant button covered the last instructions.
+ */
+const overlaps = (page) => page.evaluate(() => {
+  const seen = (n) => n && n.getClientRects().length > 0 && getComputedStyle(n).visibility !== 'hidden';
+  const hud = document.getElementById('st-auto');
+  hud.hidden = false;
+  const box = (n) => n.getBoundingClientRect();
+  const hit = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+  const launcher = document.getElementById('ai-launcher');
+  const content = [...document.querySelectorAll('.ui-function-list, .viewwrap, .statusbar, .ui-route-host, .ui-asm-pane:not(.ui-route-host *), .ui-product-chrome button:not(#ai-launcher), .ui-product-chrome input, .titlebar button, .titlebar .tb-title')].filter(seen);
+  const out = [];
+  for (const [name, node] of [['card', hud], ['assistant', launcher]]) {
+    for (const other of content) if (!other.contains(node) && hit(box(node), box(other))) out.push(`${name} over ${other.className || other.id}`);
+  }
+  return out;
+});
+async function frame() {
+  for (const [name, width, height, options, wants] of [
+    ['desktop', 1440, 900, {}, { top: 145, rows: 1, map: true }],
+    ['short desktop', 1366, 768, {}, { top: 145, rows: 1, map: true }],
+    ['small desktop', 1100, 900, {}, { top: 145, rows: 1, map: true }],
+    ['tablet on its side', 1024, 768, { hasTouch: true, isMobile: true }, { rows: 1, map: true }],
+    ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { rows: 1, map: true }],
+  ]) {
+    const { page, errors, close } = await open(width, height, options);
+    const map = page.locator('.ui-file-map');
+    await check(`${name}: REG-WORKBENCH-FRAME: nothing floats over the code or the controls`, async () => {
+      await page.locator('#ai-launcher').waitFor();
+      await go(page, `/code/${await address(page, '_main')}`);
+      await page.waitForTimeout(200);
+      assert.deepEqual(await overlaps(page), [], 'code');
+      await go(page, '/results');
+      await page.waitForTimeout(200);
+      assert.deepEqual(await overlaps(page), [], 'results');
+      const [file, chrome] = await Promise.all([page.locator('.titlebar').boundingBox(), page.locator('.ui-product-chrome').boundingBox()]);
+      assert.equal(chrome.y < file.y + file.height - 1 ? 1 : 2, wants.rows, 'rows of the frame');
+      await pseudocode(page, '_apply_damage');
+      assert.deepEqual(await overlaps(page), [], 'function');
+    });
+    if (wants.top) await check(`${name}: REG-WORKBENCH-FRAME: the code begins right under the frame`, async () => {
+      const box = await page.locator('.ui-pseudocode').boundingBox();
+      assert.ok(box.y <= wants.top, `code starts at ${box.y}`);
+      // What a finger needs too keeps its size; what sits beside the code does not.
+      for (const node of await page.locator('.ui-bottom-nav .ui-nav-item, #ai-launcher').all()) assert.ok((await node.boundingBox()).height >= 44);
+      const strip = await page.locator('.ui-code-toolbar').first().boundingBox();
+      assert.ok(strip.height <= 36, `toolbar ${strip.height}`);
+    });
+    if (wants.map) await check(`${name}: REG-WORKBENCH-FRAME: the map lights the open function and opens the one pressed`, async () => {
+      const lit = () => page.evaluate(() => {
+        const canvas = document.querySelector('.ui-file-map canvas');
+        const { data } = canvas.getContext('2d').getImageData(0, canvas.height - 1, canvas.width, 1);
+        for (let x = 0; x < canvas.width; x++) if (data[x * 4] === 0x5c && data[x * 4 + 1] === 0xf2) return x / canvas.width;
+        return -1;
+      });
+      await page.waitForTimeout(400);
+      const before = await lit();
+      assert.ok(before > 0, String(before));
+      const box = await map.boundingBox();
+      await page.mouse.click(box.x + box.width - 4, box.y + 4);
+      await page.locator('.ui-screen-title').filter({ hasText: '_main' }).waitFor();
+      await page.waitForTimeout(400);
+      assert.ok((await lit()) > before);
+      assert.equal(await page.evaluate(() => window.__hexUi.router.current.params.tab), 'pseudocode');
+    });
+    if (!options.hasTouch && width >= 1200) await check(`${name}: REG-WORKBENCH-FRAME: also beside the docked assistant`, async () => {
+      await page.locator('#ai-launcher').click();
+      await page.locator('.ai-panel .ai-panel-head').waitFor();
+      await page.waitForTimeout(400);
+      assert.deepEqual(await overlaps(page), []);
+      // What is left still holds the file and the navigation in one row.
+      const [file, chrome] = await Promise.all([page.locator('.titlebar').boundingBox(), page.locator('.ui-product-chrome').boundingBox()]);
+      assert.ok(chrome.y < file.y + file.height - 1 && chrome.x >= file.x + file.width - 1, JSON.stringify({ file, chrome }));
+      assert.ok((await page.locator('.ui-global-command').boundingBox()).width >= 120, 'the search field keeps room for a query');
+      assert.equal(await page.locator('.ui-command-key').isVisible(), false, 'the shortcut does not take the room of the words');
+    });
+    if (name === 'small desktop') await check(`${name}: REG-NAV-ICON-LANGUAGE: the navigation keeps its icons in the other language`, async () => {
+      await go(page, '/settings');
+      await page.getByText('English', { exact: true }).click();
+      await page.locator('.ui-nav-label', { hasText: 'Results' }).waitFor();
+      assert.equal(await page.locator('.ui-bottom-nav .ui-nav-item > svg.ui-nav-icon').count(), 4);
+      assert.equal(await page.locator('.ui-chrome-back svg').count(), 1);
+    });
+    await check(`${name}: REG-WORKBENCH-FRAME: no page errors, no sideways scroll`, async () => {
+      assert.deepEqual(errors, []);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    });
+    await close();
+  }
+}
+
+/* REG-WORKBENCH-FRAME below 900px: the analysis card floated over the last
+   instructions; its line now takes the place of the status row. */
+async function narrowFrame() {
+  for (const [name, width, height] of [['phone', 393, 852], ['tablet', 820, 1180], ['phone on its side', 844, 390]]) {
+    const { page, close } = await open(width, height, { isMobile: width < 600 });
+    await check(`${name}: REG-WORKBENCH-FRAME: the analysis line covers neither the code nor the navigation`, async () => {
+      await go(page, `/code/${await address(page, '_main')}`);
+      for (const state of ['running', 'done']) {
+        const boxes = await page.evaluate(async (value) => {
+          const hud = document.getElementById('st-auto');
+          hud.hidden = false;
+          hud.dataset.state = value;
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const box = (selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; };
+          return { hud: box('#st-auto'), code: box('.viewwrap'), nav: box('.ui-bottom-nav') };
+        }, state);
+        const hit = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+        assert.ok(!hit(boxes.hud, boxes.code), `${state}: over the code ${JSON.stringify(boxes)}`);
+        assert.ok(!hit(boxes.hud, boxes.nav), `${state}: over the navigation ${JSON.stringify(boxes)}`);
+        assert.ok(boxes.code.bottom - boxes.code.top >= 90, `${state}: the code keeps its room ${JSON.stringify(boxes)}`);
+      }
+    });
+    await close();
+  }
+}
+
+/* REG-CONTROL-LANGUAGE: every plate of cells is full, so its lines never read
+   as a grey slab, and no control draws a shadow or a second outline. */
+async function controls() {
+  for (const [name, width, height] of [['phone', 393, 852], ['tablet', 820, 1180], ['desktop', 1440, 900]]) {
+    const { page, close } = await open(width, height);
+    await check(`${name}: REG-CONTROL-LANGUAGE: the goals and the steps fill their plates`, async () => {
+      await go(page, '/investigate');
+      await page.locator('.ui-purpose-presets .ui-suggestion').first().waitFor();
+      const holes = await page.evaluate(() => [...document.querySelectorAll('.ui-investigate-hero .ui-goal-suggestions, .ui-mission-steps')].map((plate) => {
+        const last = plate.lastElementChild.getBoundingClientRect(); const box = plate.getBoundingClientRect();
+        return Math.max(box.right - last.right, box.bottom - last.bottom);
+      }));
+      assert.equal(holes.length, 3);
+      for (const hole of holes) assert.ok(hole <= 2, JSON.stringify(holes));
+      assert.equal(await page.locator('.ui-purpose-presets .ui-suggestion').count(), 12);
+    });
+    await check(`${name}: REG-CONTROL-LANGUAGE: controls are flat, an index row fits its height`, async () => {
+      await go(page, '/explorer/functions');
+      await page.locator('.ui-virtual-row').first().waitFor();
+      const state = await page.evaluate(() => ({
+        lifted: [...document.querySelectorAll('.ui-screen button')].filter((n) => /rgba?\([^)]*\) 0px [1-9]/.test(getComputedStyle(n).boxShadow) && !/inset/.test(getComputedStyle(n).boxShadow)).length,
+        spill: [...document.querySelectorAll('.ui-virtual-row')].filter((row) => [...row.querySelectorAll('.ui-list-row-title, .ui-list-row-subtitle, button')].some((n) => { const a = n.getBoundingClientRect(); const b = row.getBoundingClientRect(); return a.top < b.top - 1 || a.bottom > b.bottom + 1; })).length,
+      }));
+      assert.deepEqual(state, { lifted: 0, spill: 0 });
+    });
+    await close();
+  }
+}
+
+// The analysis has a wall-clock budget per function: give it the machine alone.
+try { await findings(); await Promise.all([columns(), narrower(), frame()]); await Promise.all([narrowFrame(), controls()]); }
+finally { await browser.close(); server.close(); }
+console.log(`${failures} failure(s)`);
+process.exitCode = failures ? 1 : 0;

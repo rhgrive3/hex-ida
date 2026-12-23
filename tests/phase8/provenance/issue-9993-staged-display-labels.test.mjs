@@ -8,6 +8,8 @@ const url = new URL('../../../js/decompiler/ida-style-wasm-bridge.js?staged-capt
 const hooks = registerHooks({
   resolve(spec, ctx, next) {
     if (ctx.parentURL !== url.href) return next(spec, ctx);
+    // #9993: exercise the shared line formatter and engine retirement check.
+    if (spec === '../core/wasm-scratch.js' || spec === './ida-style-lines.js') return next(spec, ctx);
     const stub = {
       '../core/hex-engine-bridge.js': 'export const getEngineMode=()=>"wasm", recordWasmCall=()=>{}, recordFallback=s=>{throw Error(s)};',
       '../core/hex-engine-wasm.js': 'export const getHexEngineExports=o=>o.fixture, isWasmBulkMemorySupported=()=>true;',
