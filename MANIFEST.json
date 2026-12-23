@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T21:15:41.000Z",
-  "baseCommit": "ada283c91612",
+  "generatedAt": "2026-12-23T07:35:41.000Z",
+  "baseCommit": "2b8cd74d82d4",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "d65999b958cfc79dc35daef6f1accf1f7efb9d42b9320b8345ff8024f4951c31",
+    "sourceFingerprint": "250b77509236c3029a7f6283757bcb041ef8eb104f7f9a6ce01d039f9901d4e3",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "2181c12189236e9889271545327b69ad685a0cad",
-      "js/core/hex-engine-wasm.js": "e4da62bfb62bb72f38867223062c3737ee267f90",
-      "userscript/hex.user.template.js": "06e873a190fc5c103b920b4ad0bc3525d5184951",
-      "userscript/release-version.json": "090dcb8bbc812aeb5b0bf5cc543c42cf1e2f7048"
+      "wasm/hex_engine.wasm": "1fb265468d3f1db35b98dd849c4489bf91c8552e",
+      "js/core/hex-engine-wasm.js": "919823ea798e6ba46eaececd1668ad7c50ee56c7",
+      "userscript/hex.user.template.js": "e2c357b909c20535c6b6a9d3f832148c0c7cec3e",
+      "userscript/release-version.json": "adfc3a27d3ac0282dd60a7594d6786b752562268"
     }
   },
   "summary": {
     "totalFiles": 1227,
-    "totalLines": 601384,
-    "totalFunctions": 15948,
+    "totalLines": 601504,
+    "totalFunctions": 15949,
     "totalClasses": 319,
-    "totalConstants": 7532,
-    "totalExports": 7344,
+    "totalConstants": 7533,
+    "totalExports": 7345,
     "totalGlobals": 234,
     "parseErrors": 0,
     "byGroup": {
@@ -90,8 +90,8 @@
       },
       "cache": {
         "files": 13,
-        "lines": 8977,
-        "functions": 136,
+        "lines": 9097,
+        "functions": 137,
         "classes": 15
       },
       "collaboration": {
@@ -19767,7 +19767,7 @@
       "path": "js/cache/hexdb/hexdb-idb.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 804,
+      "lines": 860,
       "dependencies": [
         "js/cache/hexdb/hexdb-memory.js",
         "js/cache/hexdb/hexdb-wal.js"
@@ -19777,6 +19777,7 @@
         "idbRequestToPromise",
         "txDone",
         "isQuotaError",
+        "makeQuotaExceededError",
         "computeSerializedShardBytes"
       ],
       "classes": [
@@ -19788,6 +19789,7 @@
         "IDB_STORE_SHARDS",
         "IDB_STORE_WAL",
         "IDB_STORE_META",
+        "IDB_PROTECTED_SHARDS",
         "TEXT_ENCODER"
       ],
       "exports": [
@@ -19796,6 +19798,7 @@
         "IDB_STORE_SHARDS",
         "IDB_STORE_WAL",
         "IDB_STORE_META",
+        "IDB_PROTECTED_SHARDS",
         "isIdbAvailable",
         "HexDbIdbBackend"
       ],
@@ -19994,7 +19997,7 @@
       "path": "js/cache/hexdb/session-persistence.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 1001,
+      "lines": 1065,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/names.js"
