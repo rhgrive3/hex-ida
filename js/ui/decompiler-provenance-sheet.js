@@ -63,15 +63,17 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
       return sheet;
     }
     let stringAt = null;
+    let dataSlots = null;
     try {
-      const strings = await import('../decompiler/string-literals.js');
-      stringAt = strings.stringLookup(await strings.loadStringLiteralsForApp(app, query.value?.lines, { signal:controller.signal }));
+      const { loadDisplayDataForApp } = await import('../decompiler/data-slots.js');
+      ({ stringAt, slots: dataSlots } = await loadDisplayDataForApp(app, query.value?.lines, { signal:controller.signal }));
     } catch { stringAt = null; }
     if (!isCurrent()) return sheet;
     const view = createDecompilerProvenanceView(query, {
       text:(jaText, enText) => pick(jaText, enText ?? jaText),
       signal:controller.signal,
       stringAt,
+      dataSlots,
       symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
       isCurrent,
       currentSnapshot:() => api.snapshot({ signal:controller.signal }),

@@ -29,6 +29,7 @@ import { decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
+import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
@@ -4037,6 +4038,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     let notesOn = false;
     let notesTouched = false;
     let activeStringAt = null;
+    let activeDataSlots = null;
 
     const buildActiveLines = (stringAt) => {
       if (!structuredRawLines) {
@@ -4064,7 +4066,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             stringAt,
             symbolFor,
           });
-          active = Array.isArray(styled?.lines) ? styled.lines : baseClean;
+          active = nameDataSlots(Array.isArray(styled?.lines) ? styled.lines : baseClean, activeDataSlots).lines;
         } catch {
           active = structuredRawLines;
         }
@@ -4317,12 +4319,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
-      void import('../decompiler/string-literals.js')
-        .then(async (strings) => {
-          const mapRes = await strings.loadStringLiteralsForApp(app, structuredRawLines, { signal: fallbackSignal });
-          if (!mapRes || mapRes.size === 0) return;
+      void loadDisplayDataForApp(app, structuredRawLines, { signal: fallbackSignal })
+        .then(({ stringAt, slots }) => {
+          if (!stringAt && slots.size === 0) return;
           if (!viewCurrent() || fallbackSignal?.aborted || routeSignal.aborted) return;
-          activeStringAt = strings.stringLookup(mapRes);
+          activeStringAt = stringAt;
+          activeDataSlots = slots;
           renderFallbackLines(false);
         })
         .catch(() => { /* string literal hydration is optional */ });
@@ -4530,15 +4532,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const assemblyStrip = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-asm-strip', ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
         assemblyStrip.title = assemblyStrip.getAttribute('aria-label');
         const assemblySide = () => assemblyPane?.root || assemblyStrip;
+        // `class NSString` for an instruction that loads that class reference.
+        let slotComments = new Map();
         const makeAssemblyPane = () => createAssemblyPane({
           text,
           load: async () => {
-            const known = res.value?.model?.instructions;
-            if (known?.length) return known;
-            return (await app.analyzeFunctionAt?.(addr))?.model?.instructions ?? null;
+            let model = res.value?.model;
+            if (!model?.instructions?.length) model = (await app.analyzeFunctionAt?.(addr))?.model;
+            slotComments = await loadSlotCommentsForApp(app, model, { signal: localSignal });
+            return model?.instructions ?? null;
           },
           nameAt: (a) => { try { return prettyName(app.symbols?.nameAt?.(a)) || null; } catch { return null; } },
-          commentAt: (a) => app.notes?.comment?.(a) || '',
+          commentAt: (a) => [slotComments.get(String(a)), app.notes?.comment?.(a)].filter(Boolean).join(' · '),
           onSelect: (a) => {
             askedFromAssembly = a;
             setSyncAddress(app, addr, a);
@@ -4579,24 +4584,25 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const extraToolbarActions = [copyBtn, findBtn, xrefsBtn];
 
         // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
+        // The same pass reads what Objective-C class, selector and CFString slots hold.
         let stringAt = null;
+        let dataSlots = null;
         let pendingStringLoad = null;
-        let stringsMod = null;
         try {
-          stringsMod = await import('../decompiler/string-literals.js');
           let timerId = null;
-          pendingStringLoad = stringsMod.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal })
+          pendingStringLoad = loadDisplayDataForApp(app, res.value?.lines, { signal: localSignal })
             .catch(() => null);
-          const fastMap = await Promise.race([
+          const loaded = await Promise.race([
             pendingStringLoad,
             new Promise((resolve) => { timerId = setTimeout(() => resolve(null), 20); }),
           ]);
           if (timerId != null) clearTimeout(timerId);
-          if (fastMap) {
-            stringAt = stringsMod.stringLookup(fastMap);
+          if (loaded) {
+            stringAt = loaded.stringAt;
+            dataSlots = loaded.slots;
             pendingStringLoad = null;
           }
-        } catch { stringAt = null; pendingStringLoad = null; }
+        } catch { stringAt = null; dataSlots = null; pendingStringLoad = null; }
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const goalCtx = resolveMatchingGoalContext();
         let goalBanner = null;
@@ -4637,7 +4643,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const provenanceView = createDecompilerProvenanceView(res, {
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
-          text, signal:routeSignal, stringAt,
+          text, signal:routeSignal, stringAt, dataSlots,
           symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
           userVarNames:() => functionVarNames(app, addr),
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
@@ -4680,12 +4686,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         provenanceViewRef = provenanceView;
         for (const type of ['pointerdown', 'keydown']) provenanceView.root.addEventListener?.(type, () => { askedFromAssembly = null; }, true);
         activeProvenanceView = provenanceView;
-        if (pendingStringLoad && stringsMod && typeof provenanceView?.setStringAt === 'function') {
+        if (pendingStringLoad && typeof provenanceView?.setStringAt === 'function') {
           const loadRef = pendingStringLoad;
           pendingStringLoad = null;
-          loadRef.then((lateMap) => {
-            if (!lateMap || activeProvenanceView !== provenanceView || !viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-            provenanceView.setStringAt(stringsMod.stringLookup(lateMap));
+          loadRef.then((late) => {
+            if (!late || activeProvenanceView !== provenanceView || !viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+            provenanceView.setStringAt(late.stringAt, late.slots);
           }).catch(() => {});
         }
         markMission(app, 'read-pseudo');

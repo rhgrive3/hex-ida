@@ -7,6 +7,7 @@ import { readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
+import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
 
 const EMPTY = Object.freeze([]);
@@ -1359,7 +1360,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
     tokActions.replaceChildren();
     if (!token || typeof options.tokenActions !== 'function') return;
     let actions = null;
-    try { actions = options.tokenActions(token); } catch { actions = null; }
+    // `NSString` stands for the slot `global_10291F370`: act on that slot.
+    const slot = slotTokens.get(token);
+    try { actions = options.tokenActions(slot == null ? token : `global_${slot.toString(16).toUpperCase()}`); } catch { actions = null; }
     if (!Array.isArray(actions)) return;
     for (const act of actions) {
       if (!act || typeof act.onClick !== 'function') continue;
@@ -1370,6 +1373,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
   };
 
   let setStringAtImpl = null;
+  /** Slot address behind a displayed class name (`NSString`), set with the lines. */
+  let slotTokens = new Map();
   let destroyed = false;
   const rawLines = query?.value?.lines;
   let userVarNames = null;
@@ -1424,8 +1429,18 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       return value;
     } : null);
-    const styleLines = () => applyUserVarNames(
-      options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines,
+    let dataSlots = options.dataSlots ?? null;
+    const nameSlots = (lines) => {
+      const named = nameDataSlots(lines, dataSlots);
+      slotTokens = named.tokens;
+      if (userVarNames instanceof Map) for (const name of userVarNames.values()) slotTokens.delete(name);
+      for (const [literal, address] of named.literals) {
+        literalAddr.set(literal, literalAddr.has(literal) && literalAddr.get(literal) !== address ? null : address);
+      }
+      return named.lines;
+    };
+    const styleLines = () => applyUserVarNames(nameSlots(
+      options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines),
       userVarNames,
     );
     let cleanLines = styleLines();
@@ -1557,12 +1572,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
       return commentRow;
     };
 
-    setStringAtImpl = (nextStringAt) => {
+    setStringAtImpl = (nextStringAt, nextSlots = dataSlots) => {
       if (destroyed || options.signal?.aborted) return;
       const fn = typeof nextStringAt === 'function' ? nextStringAt : null;
-      if (fn === stringAt) return;
+      if (fn === stringAt && nextSlots === dataSlots) return;
       const prevAddr = currentSelectedAddr;
       stringAt = fn;
+      dataSlots = nextSlots;
       noteCache.clear();
       literalAddr.clear();
       cleanLines = styleLines();
@@ -1964,7 +1980,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     foldBar,
     navigation,
     getCompilableText: () => compilableText,
-    setStringAt: (fn) => { if (setStringAtImpl) setStringAtImpl(fn); },
+    setStringAt: (fn, slots) => { if (setStringAtImpl) setStringAtImpl(fn, slots); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
     /** Select the code row that holds `el` (as a click on it would) and
