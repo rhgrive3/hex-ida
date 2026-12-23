@@ -71,6 +71,7 @@ function isQuotaError(err) {
 }
 
 function makeQuotaExceededError(err, reason) {
+  /** @type {Error & { code?: string }} */
   const quotaErr = new Error(
     `QuotaExceededError (HEXDB_QUOTA_EXCEEDED): ${reason} (${err?.message || 'quota full'})`,
     { cause: err },
