@@ -613,6 +613,8 @@ export class InvestigationService {
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
     this.fileBackedInput = null;
+    if (this._stringScanState != null) this._stringScanEpochResetPending = true;
+    this._stringScanState = null;
     this.cacheGeneration++;
   }
 
@@ -702,6 +704,7 @@ export class InvestigationService {
 
   collectStrings(options = {}) {
     const epoch = this.#syncEpoch();
+    this._stringScanEpochResetPending = false;
     if (this.app.stringIndex?.complete === true) return Promise.resolve(this.app.stringIndex);
     const config = budgetConfig(options, 'strings', STRING_SCAN_BUDGET);
     const profile = budgetProfileKey(config);
@@ -771,17 +774,29 @@ export class InvestigationService {
     const sliceIndex = Number(storeValue(this.app, 'sliceIndex') ?? -1);
     const state = this._stringScanState;
     if (!state || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
-      const hadPrevious = Boolean(state);
+      const hadPrevious = Boolean(state) || Boolean(this._stringScanEpochResetPending);
       this._stringScanState = null;
+      this._stringScanEpochResetPending = false;
       return this.collectStrings(options).then((rows) => {
         if (rows && hadPrevious) rows.epochReset = true;
         return rows;
       });
     }
-    if (state.rows?.complete === true || state.rows?.canContinue === false) return Promise.resolve(state.rows);
+    if (state.rows?.complete === true || state.rows?.canContinue === false) {
+      for (const [k, entry] of this.shared) {
+        if (k.startsWith('strings-continue:') && entry?.settled === true) this.shared.delete(k);
+      }
+      return Promise.resolve(state.rows);
+    }
     const profile = budgetProfileKey(state.config);
     const seq = `${state.cursor.regionIndex}:${state.cursor.byteOffset}`;
-    return this.#shared(`strings-continue:${epoch}:${profile}:${seq}`, async (signal) => {
+    const sharedKey = `strings-continue:${epoch}:${profile}:${seq}`;
+    for (const [k, entry] of this.shared) {
+      if (k.startsWith('strings-continue:') && k !== sharedKey && entry?.settled === true) {
+        this.shared.delete(k);
+      }
+    }
+    return this.#shared(sharedKey, async (signal) => {
       const prevLen = state.table.length;
       const prevRegions = state.cursor.regionIndex;
       let res = null;
@@ -828,7 +843,13 @@ export class InvestigationService {
       });
       if (epoch === epochOf(this.app) && (/** @type {any} */ (state.rows)).complete === true) this.app.stringIndex = state.rows;
       return state.rows;
-    }, options);
+    }, options).then((rows) => {
+      if (rows && (rows.complete === true || rows.canContinue === false)) {
+        const entry = this.shared.get(sharedKey);
+        if (entry?.settled === true) this.shared.delete(sharedKey);
+      }
+      return rows;
+    });
   }
 
   async discoverFunctions(options = {}) {
@@ -921,7 +942,12 @@ export class InvestigationService {
       return this.#shared(`autoShapes:${epoch}`, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
     }
     if (this.app.shapes) return Promise.resolve(this.app.shapes);
-    return this.#shared(`shapes:${epoch}`, (signal) => {
+    const sharedKey = `shapes:${epoch}`;
+    const settled = this.shared.get(sharedKey);
+    if (settled?.settled && (settled.value == null || settled.value.complete === false)) {
+      this.shared.delete(sharedKey);
+    }
+    return this.#shared(sharedKey, (signal) => {
       const optionsObj = {
         signal,
         onProgress:(p) => progress(options, p),
@@ -935,28 +961,47 @@ export class InvestigationService {
 
   ensureMetadata(options = {}) {
     const epoch = this.#syncEpoch();
-    return this.#shared(`metadata:${epoch}`, async (signal) => {
+    const sharedKey = `metadata:${epoch}`;
+    const settled = this.shared.get(sharedKey);
+    if (settled?.settled && (settled.value == null || settled.value.complete === false)) {
+      this.shared.delete(sharedKey);
+    }
+    return this.#shared(sharedKey, async (signal) => {
       abortIfNeeded(signal);
       const sliceIndex = strictInteger(storeValue(this.app, 'sliceIndex'), -1);
       const work = [];
       const producerOptions = { signal, priority:priorityOf(options), budget:options.budget ?? null };
       if (typeof this.app.ensureObjc === 'function' && sliceIndex != null && sliceIndex >= 0) {
-        work.push(Promise.resolve().then(() => this.app.ensureObjc(sliceIndex, producerOptions)));
+        work.push(Promise.resolve().then(() => this.app.ensureObjc(sliceIndex, producerOptions)).then((value) => ({ producer: 'objc', value })));
       }
       if (typeof this.app.ensureSwift === 'function') {
-        work.push(Promise.resolve().then(() => this.app.ensureSwift(producerOptions)));
+        work.push(Promise.resolve().then(() => this.app.ensureSwift(producerOptions)).then((value) => ({ producer: 'swift', value })));
       }
       const settled = await Promise.allSettled(work);
       abortIfNeeded(signal);
       if (epoch !== epochOf(this.app)) throw Object.assign(new Error('stale investigation metadata'), { stale:true });
-      const failures = settled.filter((s) => s.status === 'rejected');
-      const complete = failures.length === 0;
+      const regions = storeValue(this.app, 'regions') || [];
+      const hasSwiftSections = Array.isArray(regions) && regions.some((r) => /^__swift5_/.test(r?.section || ''));
+      const reasons = [];
+      for (const s of settled) {
+        if (s.status === 'rejected') {
+          reasons.push(s.reason?.message || 'metadata-producer-failure');
+        } else {
+          const { producer, value } = s.value;
+          if (producer === 'swift' && value == null && hasSwiftSections) {
+            reasons.push('swift-metadata-unavailable');
+          } else if (value && typeof value === 'object' && value.complete === false) {
+            reasons.push(`${producer}-metadata-incomplete`);
+          }
+        }
+      }
+      const complete = reasons.length === 0;
       return {
         fields:this.app.fields,
         objc:this.app.objcModel,
         swift:this.app.swiftModel,
         complete,
-        reasons:failures.map((f) => f.reason?.message || 'metadata-producer-failure'),
+        reasons,
       };
     }, options);
   }

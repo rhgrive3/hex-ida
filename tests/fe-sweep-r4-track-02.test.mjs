@@ -50,6 +50,7 @@ test('R4-T2-01: dispose clears loading synchronously; a settled open cannot muta
         updateChrome() { effects.push(['chrome']); },
         applySlice() { effects.push(['slice']); },
         _resetDeltaReadiness() {},
+        _clearV6AutoDeferTimer() {},
         forgetSemantics() {},
       };
 
