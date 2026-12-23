@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EVIDENCE, evidence, adapterEvidence, manualEvidence } from '../js/evidence.js';
+import { EVIDENCE, FAMILY, EVIDENCE_TABLE_V2_SCHEMA, loadEvidenceTableV2, evidence, adapterEvidence, manualEvidence } from '../js/evidence.js';
 import { autoEvidence } from '../js/analysis/auto-fusion-wasm.js';
 import { byRecallLane } from '../js/pinpoint/rank-core.js';
 
@@ -168,4 +168,50 @@ test('offset variables, interior fields, inheritance, shared IMP and self proven
   }
   loc.resolveAccesses(fields,'Child',updates);
   for (const {location,field:found} of updates) assert.deepEqual(found,fields.resolveAccess(location,'Child'));
+});
+
+test('automatic proof source selection rejects invalid overrides and incomplete C++ provenance', () => {
+  const goal=goalFromPreset('money'), manual=goalFromPreset('money');
+  bindAutoGoal(goal,{type:t=>typeFits(manual,t)});
+  const cache={accessProven:true,proofId:' p ',provenance:{producer:'compiler',language:'swift'}};
+  const receiver={snapshotId:'s',digest:' r ',functionId:'f'};
+  const member={accessProven:true,digest:' m '};
+  const type={kind:'int',bytes:4};
+  const row={cls:{name:'Wallet'},source:'cxx',cxx:true,nameHit:{term:'coins',score:1,exact:true},
+    ctx:{vendorConflict:true,vendor:{confidence:'high'}},accessors:{getter:null,setter:null},fit:typeFits(manual,type)};
+  const iv={name:'_coins',type,size:4,offset:12n,readCount:2,writeCount:3,provenance:[{receiver,member}]};
+  const rows=[
+    {},{anonymous:true},{conflict:true},{offset:-1},{offset:null},
+    {provenance:[{receiver,member:{...member,digest:' '}}]},
+    {precomputedProof:cache},{precomputedProof:{}},{precomputedProof:{...cache,loads:-1,stores:0}},
+    {precomputedProof:{...cache,offset:'8',loads:0.5,stores:2}},
+    {precomputedProof:{...cache,offset:2**53}},{precomputedProof:{...cache,proofId:'  '}},
+  ].map(delta=>({...row,iv:{...iv,...delta}}));
+  for (const proof of [false,cache,{...cache,loads:1,offset:8}]) {
+    rows.push({...row,proof,iv:{...iv,precomputedProof:cache}});
+  }
+  for (const opts of [{},{legacyAccessVerified:true}]) {
+    const actual=autoEvidence.fieldEvidence(rows,goal,opts);
+    for (const [i,r] of rows.entries()) {
+      const {verified,...details}=actual[i];
+      assert.deepEqual(details,buildFieldEvidence(r,manual,opts),String(i));
+      assert.equal(verified,details.evidence.some(e=>['access-proven','access-verified'].includes(e.code)));
+    }
+  }
+});
+
+test('empty decision, explicit LR and valid caller caps override table values', () => {
+  close(autoEvidence.decide([]),manualEvidence.decide([]));
+  const code='field-name-exact', info=EVIDENCE[code];
+  const evidenceTable=loadEvidenceTableV2({
+    schemaVersion:EVIDENCE_TABLE_V2_SCHEMA,corpusSha256:'a'.repeat(64),tableSha256:'b'.repeat(64),
+    lrTable:{[code]:{...info,lr:1200,id:!!info.id}},
+    familyCaps:Object.fromEntries(Object.values(FAMILY).map(f=>[f,10])),
+    calibrationCurve:[{score:0,observed:0},{score:1,observed:1}],
+  });
+  for (const lr of [undefined,2]) for (const cap of [1.5,'2',-1,Infinity,undefined]) {
+    const opts={evidenceTable,familyCaps:{[info.family]:cap}};
+    const items=[evidence(code,1,null,lr)];
+    close(autoEvidence.fuse(items,opts),manualEvidence.fuse(items,opts));
+  }
 });

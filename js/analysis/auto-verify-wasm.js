@@ -1,6 +1,7 @@
 // @ts-check
 // Binary transport for the automatic ARM64 verifier. No disassembly text is
 // parsed here. Descriptions are retained verbatim for the UI.
+import { sortObjects } from './auto-structure-wasm.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { arm64DecodedEncodingWord, arm64EncodingWord } from '../targets/architecture/arm64/encoding-word.js';
 import { OBJC_RUNTIME_HELPERS } from './objc-runtime-helpers.js';
@@ -36,7 +37,7 @@ function invalidInput(reason) {
 
 function encodeSymbols(names, input, pos) {
   if (!names.size) return;
-  const entries = [...names.entries()].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0);
+  const entries = sortObjects(Array.from(names, pair => ({va:BigInt(pair[0]),pair}))).map(row=>row.pair);
   const raw = new Uint32Array(34 * (dictionary.length + entries.length));
   const bytes = new Uint8Array(raw.buffer);
   const offsets = [];

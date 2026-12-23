@@ -90,6 +90,68 @@ export function lexical(source) {
   return names.map((_, i) => names[out[3 * i + 2]]);
 }
 
+// WASM sorts each window, merges the proven prefix and reports both read
+// cursors. JS owns only the windows and the original strings for each ID.
+function mergeNames(keys, split, unique, result) {
+  let units = 0;
+  for (const key of keys) units += key.length;
+  const n = keys.length, input = new Uint32Array(3 + 3 * n + Math.ceil(units / 2));
+  const chars = new Uint16Array(input.buffer, (3 + 3 * n) * 4);
+  let used = 0;
+  keys.forEach((key, i) => {
+    input[3 + n + 2 * i] = used;
+    input[4 + n + 2 * i] = key.length;
+    for (let j = 0; j < key.length; ++j) chars[used++] = key.charCodeAt(j);
+  });
+  const out = requireAutoBatch('auto_tree.19', 'hex_auto_tree', input.byteLength, (run, memory, ptr) => {
+    const data = new Uint32Array(memory, ptr, input.length);
+    data.set(input);
+    if (run(ptr, input.byteLength, 19, n, split, Number(unique)) !== 0) return null;
+    return data.slice(0, 3 + n);
+  });
+  for (let k = 0; k < out[2]; ++k) result.push(keys[out[k + 3]]);
+  return out;
+}
+
+export function sortedWords(source, unique = false) {
+  const keys = Array.from(source);
+  if (!keys.length) return keys;
+  function endOfBatch(list, start) {
+    let stop = start, units = 0;
+    while (stop < list.length && stop < start + 8192 && units < 240000) units += list[stop++].length;
+    return stop;
+  }
+  function merge(a, b) {
+    let i = 0, j = 0;
+    const result = [];
+    while (i < a.length && j < b.length) {
+      const u = endOfBatch(a, i), v = endOfBatch(b, j);
+      const out = mergeNames(a.slice(i, u).concat(b.slice(j, v)), u - i, unique, result);
+      i += out[0];
+      j += out[1];
+    }
+    return result.concat(a.slice(i), b.slice(j));
+  }
+  let runs = [];
+  for (let i = 0; i < keys.length;) {
+    const end = endOfBatch(keys, i);
+    const run = lexical(keys.slice(i, end));
+    if (unique) {
+      const compact = [];
+      mergeNames(run, run.length, true, compact);
+      if (compact.length) runs.push(compact);
+    } else runs.push(run);
+    i = end;
+  }
+  while (runs.length > 1) {
+    const next = [];
+    for (let i = 0; i < runs.length; i += 2)
+      next.push(i + 1 < runs.length ? merge(runs[i], runs[i + 1]) : runs[i]);
+    runs = next;
+  }
+  return runs[0] ?? [];
+}
+
 function symbolRanges(o) {
   const src = o.functions;
   if (!src) return [];

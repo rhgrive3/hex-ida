@@ -96,7 +96,7 @@ test('WASM semantic cards preserve source precedence, class pools, confidence an
 test('WASM tree rejects malformed records and cannot run automatically in JS mode', () => {
   const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
   try {
-    for (let op = 1; op <= 18; ++op) {
+    for (let op = 1; op <= 19; ++op) {
       assert.equal(ex.hex_auto_tree(ptr, 4, op, 0xffffffff, 0xffffffff, 0), -1);
       assert.equal(ex.hex_auto_tree(ptr + 1, 16, op, 0, 0, 0), -1);
     }
@@ -235,4 +235,27 @@ test('REG-AUTO-POOL: a class can exceed one million input labels without losing 
   }
   const card = checkNames({ maxFunctions: 1, cxxRtti: { byFunction }, stringsByFunc }).byFunction.get(0n);
   assert.deepEqual(card.evidence.siblingStrings, ['tail']);
+});
+
+test('WASM tree merges UTF-16 names across windows and compacts only shared owners', () => {
+  const native = autoTree.unified();
+  const keys = Array.from({ length: 25003 }, (_, i) =>
+    'Type::' + ['\ud800', '🍁', '猫', 'K', '\0'][i % 5] + '<' + (i * 31 % 13007) + '>');
+  keys[8191] = keys[8192] = '🍁';
+  keys[16383] = keys[16384] = '';
+  keys[20000] = 'Node<' + 'α'.repeat(244000) + '>';
+  assert.deepEqual(native.sortedWords(keys), keys.slice().sort());
+  const owners = [...keys, '  🍁  ', '\u3000', '\uFEFF K\n', 'K', 1, null];
+  delete owners[7];
+  const expected = new Set(owners.map(x => typeof x === 'string' ? x.trim() : '').filter(Boolean));
+  assert.deepEqual(native.words(owners), [...expected].sort());
+  assert.deepEqual(native.words([' ', null, '\n']), []);
+  const saved = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => native.words([' a ']), { code: 'AUTO_WASM_REQUIRED' });
+  } finally {
+    if (saved == null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = saved;
+  }
 });

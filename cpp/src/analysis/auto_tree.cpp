@@ -256,7 +256,10 @@ bool transform(U* p, U words, U n, U mode, U limit) {
         const U end=j;
         while (j && s[j-1]!='/') --j;
         const auto part=s.slice(j,end);
-        if (listed(part,dictionary)) { out.add(part); break; }
+        if (listed(part,dictionary)) {
+          for (U k=0;k<part.n;++k) out.p[out.used++]=fold(part[k]);
+          break;
+        }
         if (j) --j;
       }
     } else if (mode==8 || mode==9) qualified(s,out,mode==9,false);
@@ -264,10 +267,47 @@ bool transform(U* p, U words, U n, U mode, U limit) {
     else if (mode==11 || mode==12) tokens(s,out,mode==12);
     else if (mode==13) out.add(leaf(s.slice(0,find(s,lit(u"(")))));
     else if (mode==14) out.add(leaf(s));
+    else if (mode==15) out.add(trim(s));
+    else if (mode==16) {
+      if (at(s,0,lit(u"_Z")) || at(s,0,lit(u"__Z"))) out.add(lit(u"1"));
+    }
     else return false;
     p[2*i+1]=out.used;
     left-=3*len+4; base+=3*len+4;
   }
+  return true;
+}
+
+// Two sorted windows share one UTF-16 payload. Consume only the prefix
+// proved final by both heads. A single run compacts duplicate owner names.
+// Equal owner keys retire together, including at either window's boundary.
+bool merge_names(U* p,U words,U n,U split,U unique) {
+  if (words<3 || n>(words-3)/3 || split>n || unique>1) return false;
+  U* output=p+3;
+  U* offsets=output+n;
+  auto* chars=reinterpret_cast<const C*>(offsets+2*n);
+  const U units=(words-3-3*n)*2;
+  for (U k=0;k<n;++k)
+    if (offsets[2*k]>units || offsets[2*k+1]>units-offsets[2*k]) return false;
+  auto key=[&](U k) { return Text{chars+offsets[2*k],offsets[2*k+1]}; };
+  U i=0,j=split,count=0;
+  while (i<split && (j<n || split==n)) {
+    U index=i;
+    if (split==n) ++i;
+    else {
+      const auto a=key(i),b=key(j);
+      U k=0;
+      while (k<a.n && k<b.n && a[k]==b[k]) ++k;
+      if (k==b.n && k==a.n) {
+        ++i;
+        if (unique) ++j;
+      } else if (k==b.n || (k<a.n && b[k]<a[k])) index=j++;
+      else ++i;
+    }
+    if (unique && (!key(index).n || (count && eq(key(output[count-1]),key(index))))) continue;
+    output[count++]=index;
+  }
+  p[0]=i; p[1]=j-split; p[2]=count;
   return true;
 }
 
@@ -445,7 +485,7 @@ bool decide(U* p,U words,U n) {
     const bool first=r.owner || (!r.locality && r.source>=1 && r.source<=3);
     const bool role=r.source==4 || r.kind==4;
     const bool named=r.labels || r.api || r.crypto;
-    r.has_write=r.write || r.rmw;
+    r.has_write=r.write || r.rmw || r.has_write;
     const bool proof=named || r.has_write;
     r.confidence=first && proof ? 2 : first || named || role ? 1 : 0;
     ++p[r.confidence];
@@ -608,7 +648,7 @@ bool allow(U* p,U words,U n) {
 
 // References are handles into the query's token dictionary. Count each
 // matching token once and exclude every token present in the owner.
-bool hits(U* p,U words,U n,U units) {
+bool hits(U* p,U words,U n,U units,U membership) {
   if (n>words/4 || units>words-4*n) return false;
   const U* terms=p+4*n;
   for (U i=0;i<n;++i) {
@@ -618,6 +658,7 @@ bool hits(U* p,U words,U n,U units) {
     const U* t=terms+r[0];
     for (U j=r[1];j<r[1]+r[2];++j) {
       if (!t[j]) continue;
+      if (membership) { r[3]=1; break; }
       U k=0;
       while (k<j && t[k]!=t[j]) ++k;
       if (k==j) ++r[3];
@@ -713,8 +754,9 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 14: ok=backing(ptr,words,n); break;
     case 15: ok=summary(ptr,words,n); break;
     case 16: ok=allow(ptr,words,n); break;
-    case 17: ok=hits(ptr,words,n,m); break;
+    case 17: ok=hits(ptr,words,n,m,flags); break;
     case 18: ok=preference(ptr,words,n,m,flags); break;
+    case 19: ok=merge_names(ptr,words,n,m,flags); break;
   }
   return ok ? 0 : -1;
 }

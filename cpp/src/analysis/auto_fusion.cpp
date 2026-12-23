@@ -59,6 +59,11 @@ bool fuse(double* p, unsigned n, unsigned m) {
   double odds = log(prior / (1 - prior));
   for (unsigned i = 0; i < n; ++i) {
     double* r = row(i);
+    // Output slots 10..14 initially carry authority metadata and the
+    // three optional table/caller values. An adapter LR is never calibrated.
+    if (!r[10] && r[11] && __builtin_isfinite(r[12])) r[Lr]=r[12];
+    if (__builtin_isfinite(r[13]) && r[13]>1) r[Cap]=r[13];
+    if (__builtin_isfinite(r[14]) && r[14]>1) r[Cap]=r[14];
     if (!index_ok(r[Family], 7) || !index_ok(r[Group], 8) ||
         !index_ok(r[Source], n+1) || !index_ok(r[Correlation], n+1) ||
         !index_ok(r[Code], 65536) || !__builtin_isfinite(r[Lr]) || r[Lr] <= 0 ||
@@ -257,9 +262,10 @@ void field(double* p, unsigned n) {
   bool name_rival=false, reachable=false;
   double best_upper=0;
   for (unsigned i=0;i<n;++i) {
-    const auto* r=first+i*FieldWidth;
+    auto* r=p+H+i*FieldWidth;
+    r[UnknownOffset]=r[UnknownOffset] || r[1];
     if (i && (!rival || r[Odds]>first[rival*FieldWidth+Odds])) rival=i;
-    if (r[IsVerified]) continue;
+    if (r[IsVerified] || r[0]) continue;
     const double cap=p[0]>1 && __builtin_isfinite(p[0]) ? p[0] : 4000;
     const double gain=r[Scale]*max(0,log(cap)-max(0,r[VerifiedGain]));
     const double upper=r[Odds]+gain+max(0,r[RawOdds]-log(0.97/0.03));
@@ -288,12 +294,37 @@ void field_decision(double* p) {
 }
 // Static evidence for preset goals. The host supplies observation IDs and
 // raw counts only. The strength columns are zero when a rule did not fire.
-constexpr unsigned FieldRow = 44;
+constexpr unsigned FieldRow = 60;
+enum ProofSource { Missing, Explicit, Cached, Member };
+// Fail closed. The presence of a malformed explicit proof or cache forbids
+// retrying a lower priority source. Only cache records inherit field counts
+// and then only if the recorded value was not a safe integer.
+void select_proof(double* r) {
+  constexpr double limit=9007199254740992.0;
+  const auto safe=[](double v) { return index_ok(__builtin_fabs(v),limit); };
+  ProofSource source=Missing;
+  double loads=r[51], stores=r[52], offset=r[53];
+  if (r[44]) {
+    if (r[21]==31) source=Explicit;
+    loads=r[22]; stores=r[23]; offset=r[24];
+  } else if (r[45]) {
+    if (r[46]==31) source=Cached;
+    if (safe(r[47])) loads=r[47];
+    if (safe(r[48])) stores=r[48];
+    if (r[50]) offset=r[49];
+  } else if (r[25] && r[54]==31) {
+    source=Member;
+  }
+  r[40]=index_ok(loads,limit) ? loads : 0;
+  r[41]=index_ok(stores,limit) ? stores : 0;
+  r[55]=index_ok(offset,limit) && r[40]+r[41]>0 ? source : Missing;
+}
 bool preset_fields(double* p, unsigned n) {
   const double width = index_ok(p[0], 9007199254740992.0) && p[0] > 0 ? p[0] : 8;
   p[0]=width;
   for (unsigned i=0;i<n;++i) {
     double* r=p+H+FieldRow*i;
+    if (r[7]==-1) r[7]=0;
     if (!index_ok(r[7],15)) return false;
     const bool name=r[0], prop=r[3], primary=name || prop;
     const double value=name ? r[1] : r[4];
@@ -311,13 +342,11 @@ bool preset_fields(double* p, unsigned n) {
     r[33]=r[9]; r[34]=r[10] ? r[11] : 0;
     r[35]=r[12]>=2 ? min(1,r[12]/4) : 0;
     r[36]=min(1,r[13]/3); r[37]=min(1,r[14]/3);
-    r[38]=r[15];
+    r[38]=!r[15] ? 0 : r[56] ? 2 : 1;
     r[39]=r[17] && r[18] ? 1 : r[17] || r[18] ? 0.7 : 0;
-    r[40]=index_ok(r[22],9007199254740992.0) ? r[22] : 0;
-    r[41]=index_ok(r[23],9007199254740992.0) ? r[23] : 0;
+    select_proof(r);
     const bool eligible=intent && !r[19] && !r[20];
-    const bool proven=r[21]==15 && index_ok(r[24],9007199254740992.0) && r[40]+r[41]>0;
-    r[42]=!eligible ? 0 : p[2] ? (r[25] ? 2 : 0) : proven;
+    r[42]=!eligible ? 0 : p[2] ? (r[25] ? 2 : 0) : r[55]!=0;
     r[43]=prop && (!name || r[0]==2);
   }
   return true;
@@ -331,7 +360,7 @@ bool finish_functions(double* p, unsigned n) {
   for (unsigned i=0;i<n;++i) {
     double* r=p+H+7*i;
     if (!index_ok(r[0],n+1)) return false;
-    if (i && !r[1] && r[2]+log(4000)>=p[1]-log(20)) threat=true;
+    if (i && !r[1] && !r[6] && r[2]+log(4000)>=p[1]-log(20)) threat=true;
     if (r[0]) {
       double& seen=p[H+(unsigned(r[0])-1)*7+5];
       if (seen) continue;
@@ -388,7 +417,9 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
     return HEX_OK;
   }
   if ((cmd == 1 || cmd == 6) && bytes == H*8 && index_ok(p[6], 256) && (p[9] == -1 || index_ok(p[9], 4))) {
-    if (cmd == 6) field_decision(p); else decide(p);
+    if (p[16]) {
+      p[0]=0; p[1]=0; p[2]=1; p[3]=0; p[4]=2048; // no candidate
+    } else if (cmd == 6) field_decision(p); else decide(p);
     return HEX_OK;
   }
   return HEX_ERR_INVALID_ARG;

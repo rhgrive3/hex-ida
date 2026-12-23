@@ -1,4 +1,5 @@
 // @ts-check
+import { sortedWords } from '../auto-structure-wasm.js';
 import { requireAutoBatch, autoWasmRequired } from '../../core/wasm-auto-batch.js';
 
 // mode 0 selects the most-derived constructor class, modes 1 and 2 resolve
@@ -94,7 +95,7 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
     if (shared) ++resolvedShared;
     else ++resolvedUnique;
     addedByFunction.set(fnVa,{fnVa,primaryOwner:cls?.className ?? null,primaryRttiVa:cls?.rttiVa ?? null,
-      slotIndex:null,isShared:!!shared,sharedOwners:shared?Array.from(shared,i=>classes[i].className).sort():[],isVtableRef:true});
+      slotIndex:null,isShared:!!shared,sharedOwners:shared?sortedWords(Array.from(shared,i=>classes[i].className)):[],isVtableRef:true});
   });
   // Worst case one reference per instruction. Limit both covered bytes and
   // summed range lengths to avoid overrunning output even for nested ranges.
@@ -220,7 +221,7 @@ export function compactOwners(state,types,vtIds,vtOffsets,primary,slot,shared) {
   const owners = nativeOwners(types.map(t => t.baseIds),1,(h,id,index,ids) => {
     primary[h]=id;
     slot[h]=index;
-    if (ids) shared.set(h,[...new Set(Array.from(ids,i=>types[i].className))].sort());
+    if (ids) shared.set(h,sortedWords(Array.from(ids,i=>types[i].className), true));
   });
   const {slotPack,slotNext,slotVtIdArr,slotIdxArr,htHead,htKey} = state;
   const next = p => slotPack ? slotPack[2*p] : slotNext[p];
@@ -247,7 +248,7 @@ export function generalOwners(groups,types,byFunction,empty) {
     if (ids) ++sharedCount;
     byFunction.set(fnVa,{
       fnVa,primaryOwner:primary?.className ?? null,primaryRttiVa:primary?.rttiVa ?? null,
-      slotIndex,isShared:!!ids,sharedOwners:ids?[...new Set(Array.from(ids,i=>types[i].className))].sort():empty,
+      slotIndex,isShared:!!ids,sharedOwners:ids?sortedWords(Array.from(ids,i=>types[i].className), true):empty,
       allOwners:groups.get(fnVa),
     });
   });

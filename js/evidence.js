@@ -1613,12 +1613,14 @@ export function automaticEvidenceInputs(items, opts) {
     const { code, explicitLr, producer } = provenance;
     const registry = producer === ADAPTER_EVIDENCE_FACTORY ? ADAPTER_EVIDENCE : EVIDENCE;
     const info = Object.hasOwn(registry, code) ? registry[code] : null;
-    const lr = !explicitLr && producer === STATIC_EVIDENCE_FACTORY && table && Object.hasOwn(table.lrTable, code)
-      ? table.lrTable[code].lr : provenance.lr;
+    const tableLr = table && Object.hasOwn(table.lrTable, code) ? table.lrTable[code].lr : undefined;
     const family = info?.family ?? FAMILY.CONTEXT;
-    rows.push({ code, lr, family, kind: info?.kind ?? 'inference', id: !!info?.id, detail: x.detail || null,
+    const requestedCap = typeof opts.familyCaps === 'object' && opts.familyCaps !== null &&
+      Object.prototype.propertyIsEnumerable.call(opts.familyCaps, family) ? opts.familyCaps[family] : undefined;
+    rows.push({ code, lr: provenance.lr, explicitLr, staticFactory: producer === STATIC_EVIDENCE_FACTORY,
+      tableLr, requestedCap, tableCap: table?.familyCaps?.[family], family, kind: info?.kind ?? 'inference', id: !!info?.id, detail: x.detail || null,
       strength: x.strength ?? 1, group: canonicalRegisteredGroup(code), correlated: CODE_TO_CORRELATED_GROUP.get(code),
-      cap: table?.familyCaps?.[family] ?? FAMILY_CAP[family] });
+      cap: FAMILY_CAP[family] });
   }
   return { rows, curve: opts.calibration === undefined ? table?.calibrationCurve : opts.calibration };
 }

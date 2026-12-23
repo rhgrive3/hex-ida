@@ -1,7 +1,7 @@
 // @ts-check
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
-import { address, lexical, ordered, resolveSites } from './auto-structure-wasm.js';
+import { address, lexical, ordered, resolveSites, sortedWords } from './auto-structure-wasm.js';
 
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return requireAutoBatch('auto_tree.' + op, 'hex_auto_tree', input.byteLength, (run, memory, ptr) => {
@@ -291,11 +291,13 @@ function selectLabels(groups, mode) {
 
 function metadata(unified, rtti, raw, tags) {
   const keys = new Set(raw.keys()), names = dictionary();
+  const tagIds = new Map(Array.from(tags, (name, i) => [name, i + 1]));
   for (const va of unified.keys()) keys.add(va);
   for (const va of rtti.keys()) keys.add(va);
   const addresses = Array.from(keys), records = new Map(), xrefs = new Map();
   for (let base = 0; base < keys.size; base += 8192) {
     const n = Math.min(keys.size - base, 8192), input = new Uint32Array(n * 16), group = [];
+    const tagRows = [];
     for (let i = 0; i < n; ++i) {
       const va = addresses[base + i], x = raw.get(va), p = i * 16;
       const refs = [unified.get(va), rtti.get(va), x?.cxxClass];
@@ -307,10 +309,11 @@ function metadata(unified, rtti, raw, tags) {
         input[p + 3 + j] = Number(Number.isInteger(refs[j]?.slotIndex));
         input[p + 6 + j] = Number(!!refs[j]?.isShared);
       }
-      input[p + 9] = Number(Array.isArray(x?.tags) && x.tags.some(tag => tags.has(tag)));
+      tagRows.push(Array.isArray(x?.tags) ? x.tags : []);
       input[p + 10] = Number(!!x && !!unified._hasCompleteOwnerAndSlot?.(va));
       input[p + 11] = Number(!!refs[2]);
     }
+    anyMatch(tagRows, tagIds).forEach((hit, i) => { input[i * 16 + 9] = hit; });
     const out = call(input, 8, n);
     for (let i = 0; i < n; ++i) {
       const va = addresses[base + i], p = i * 16, refs = group[i];
@@ -332,6 +335,9 @@ function callerOwners(graph, records) {
   const result = new Map();
   if (!graph) return result;
   const names = dictionary(), state = new Map();
+  const raw = Array.from(new Set(Array.from(records.values(), record => record.owner || '')));
+  const labels = transform(raw, 15);
+  const trimmed = new Map(raw.map((name, i) => [name, labels[i]]));
   const keys = new Map(), links = [];
   function flush() {
     if (!links.length) return;
@@ -356,7 +362,7 @@ function callerOwners(graph, records) {
   function write(from, to) {
     if (from == null || to == null || from === to) return;
     if (!keys.has(to)) keys.set(to, keys.size);
-    links.push(keys.get(to), names.id(records.get(from)?.owner?.trim()));
+    links.push(keys.get(to), names.id(trimmed.get(records.get(from)?.owner)));
     if (links.length >= 32768) flush();
   }
   if (graph instanceof Map) {
@@ -509,9 +515,9 @@ function semantic(o, env) {
   const subjects = new Map(ownerNames.map((name, i) => [name, { raw: segments[i], mask: ownerMask[i] }]));
   const pathNames = Array.from(paths);
   const roleNames = transform(pathNames, 7, Array.from(dict.folderSubjects.keys()).join('|'));
-  const roles = new Map(pathNames.map((path, i) => [path, dict.folderSubjects.get(roleNames[i].toLowerCase())]));
-  const saves = new Set(), apiTexts = Array.from(apiNames);
-  for (const hit of matches([dict.purposes[2]], apiTexts)) saves.add(apiTexts[hit.index]);
+  const roles = new Map(pathNames.map((path, i) => [path, dict.folderSubjects.get(roleNames[i])]));
+  const saves = new Map(), apiTexts = Array.from(apiNames);
+  for (const hit of matches([dict.purposes[2]], apiTexts)) saves.set(apiTexts[hit.index], hit.index + 1);
   const labelsList = Array.from(labels), markers = new Map(), namespaces = new Map();
   for (const hit of matches(dict.crypto.map(x => x.re), labelsList)) {
     const text = labelsList[hit.index];
@@ -543,6 +549,7 @@ function semantic(o, env) {
     const purposes = masks(dict.purposes, text.concat(siblings.map(row => row.join(' '))));
     const ownMasks = purposes.subarray(0, n), siblingMasks = purposes.subarray(n);
     const subjectsMask = subjectMasks(dict, text);
+    const saveHits = anyMatch(evidence.map(item => item.api), saves);
     const input = new Uint32Array(4 + n * 24);
     input.set(totals);
     addresses.forEach((va, i) => {
@@ -552,11 +559,12 @@ function semantic(o, env) {
       input.set([
         Number(!!owner), SOURCE.indexOf(node?.source || ''),
         KIND.indexOf(node?.kind), Number(local), own.length, api.length, types[i].length,
-        Number(rec?.write || api.some(name => saves.has(name))),
+        Number(rec?.write),
         rmw.get(va)?.count ?? 0, Number(rmw.get(va)?.clamped), Number(xrefs.has(va) || callers.has(va)),
         siblings[i].length, siblingMasks[i], ownMasks[i], subjects.get(owner)?.mask ?? subjectsMask[i],
         Number(roles.has(node?.fullPath) && !!roles.get(node?.fullPath)),
       ], 4 + i * 24);
+      input[4 + i * 24 + 20] = saveHits[i];
       input[4 + i * 24 + 23] = Number(rec?.shared);
     });
     const out = call(input, 9, n);
@@ -596,46 +604,6 @@ function semantic(o, env) {
   } };
 }
 
-// Class names are unique wire keys. Only retire the prefix that is known to
-// precede both remaining runs, even for a large table of long C++ templates.
-function sortedWords(source) {
-  const keys = Array.from(source);
-  if (keys.length < 2) return keys;
-  function endOfBatch(list, start) {
-    let stop = start, units = 0;
-    while (stop < list.length && stop < start + 8192 && units < 240000) units += list[stop++].length;
-    return stop;
-  }
-  function merge(a, b) {
-    let i = 0, j = 0;
-    const result = [], left = new Set(a);
-    while (i < a.length && j < b.length) {
-      const u = endOfBatch(a, i), v = endOfBatch(b, j);
-      const sorted = lexical(a.slice(i, u).concat(b.slice(j, v)));
-      for (const item of sorted) {
-        result.push(item);
-        if (left.has(item)) ++i;
-        else ++j;
-        if (i === u || j === v) break;
-      }
-    }
-    return result.concat(a.slice(i), b.slice(j));
-  }
-  let runs = [];
-  for (let i = 0; i < keys.length;) {
-    const end = endOfBatch(keys, i);
-    runs.push(lexical(keys.slice(i, end)));
-    i = end;
-  }
-  while (runs.length > 1) {
-    const next = [];
-    for (let i = 0; i < runs.length; i += 2)
-      next.push(i + 1 < runs.length ? merge(runs[i], runs[i + 1]) : runs[i]);
-    runs = next;
-  }
-  return runs[0];
-}
-
 function unified() {
   const languages = ['', 'symbol', 'swift', 'objc', 'cpp'];
   const policy = call(new Uint32Array(8), 15);
@@ -645,11 +613,8 @@ function unified() {
     return result ? result.split('\0') : [];
   }
   function words(raw) {
-    const items = new Set();
-    for (const word of Array.isArray(raw) ? raw : []) {
-      if (typeof word === 'string' && word.trim()) items.add(word.trim());
-    }
-    return sortedWords(items);
+    const values = Array.isArray(raw) ? Array.from(raw, word => typeof word === 'string' ? word : '') : [];
+    return sortedWords(transform(values, 15), true);
   }
   function flush() {
     if (!queue.length) return;
@@ -701,7 +666,7 @@ function unified() {
         methodName: mask & 2 ? entry.name : previous?.methodName ?? null,
         slotIndex: mask & 4 ? entry.slot : previous?.slotIndex ?? null,
         isShared: mask & 16 ? !!(mask & 8) : previous.isShared,
-        sharedOwners: mask & 32 ? sortedWords(new Set([...owners, ...entry.owners])) : owners,
+        sharedOwners: mask & 32 ? sortedWords([...owners, ...entry.owners], true) : owners,
       };
       slot.value = value;
       slot.map.set(entry.va, value);
@@ -720,7 +685,10 @@ function unified() {
       const input = new Uint32Array(2 + pending.length * 8);
       input[0] = total;
       const slots = new Float64Array(input.buffer);
-      pending.forEach(({ slot, rec, shared, owners, vtable }, i) => {
+      const names = transform(pending.map(row => row.name), 15);
+      pending.forEach((entry, i) => {
+        const { slot, shared, owners, vtable } = entry;
+        const rec = entry.rec = names[i] ? getClass(names[i]) : null;
         slots[1 + i * 4] = typeof slot === 'number' ? slot : NaN;
         const pos = 2 + 8 * i;
         input[pos + 2] = Number(!!rec);
@@ -742,8 +710,7 @@ function unified() {
       pending.length = 0;
     }
     links._forEachPrimaryDetailed((va, name, _, slot, shared, owners, vtable) => {
-      const rec = typeof name === 'string' && name.trim() ? getClass(name.trim()) : null;
-      pending.push({ va, rec, slot, shared, owners, vtable });
+      pending.push({ va, name: typeof name === 'string' ? name : '', slot, shared, owners, vtable });
       if (pending.length === 8192) drain();
     });
     drain();
@@ -787,7 +754,6 @@ function preferenceGate(policy, local, goal) {
 }
 
 function demangle(name) {
-  if (!name.startsWith('_Z') && !name.startsWith('__Z')) return name;
   const bytes = new TextEncoder().encode(name);
   return requireAutoBatch('auto_tree.cxx', 'hex_demangle_symbol', bytes.length + 16388, (fn, memory, ptr) => {
     const start = ptr + 4, dest = start + bytes.length;
@@ -810,7 +776,11 @@ function queryTerms(query, labels, mode) {
   return result;
 }
 
-function tokenHits(rows) {
+function anyMatch(groups, keys) {
+  return tokenHits(groups.map(group => [[], group.map(key => keys.get(key) ?? 0)]), 1);
+}
+
+function tokenHits(rows, membership = 0) {
   const result = [];
   for (let base = 0; base < rows.length;) {
     let n = 0;
@@ -818,12 +788,13 @@ function tokenHits(rows) {
     while (base + n < rows.length && n < 4096 && ids.length < 240000) {
       const [exclude, terms] = rows[base + n++];
       table.push(ids.length, exclude.length, terms.length, 0);
-      ids.push(...exclude, ...terms);
+      for (const id of exclude) ids.push(id);
+      for (const id of terms) ids.push(id);
     }
     const input = new Uint32Array(table.length + ids.length);
     input.set(table);
     input.set(ids, table.length);
-    const out = call(input, 17, n, ids.length, 0, table.length);
+    const out = call(input, 17, n, ids.length, membership, table.length);
     for (let i = 0; i < n; ++i) result.push(out[i * 4 + 3]);
     base += n;
   }
@@ -840,7 +811,8 @@ function preferenceScores(query, views, objectMode, store, mutator) {
     }
   }
   const symbols = Array.from(names);
-  const methods = transform(symbols.map(demangle), 13);
+  const mangled = transform(symbols, 16);
+  const methods = transform(symbols.map((name, i) => mangled[i] ? demangle(name) : name), 13);
   const methodBySymbol = new Map(symbols.map((symbol, i) => [symbol, methods[i]]));
   const mutators = new Set(matches([mutator], methods).map(hit => methods[hit.index]));
   const plain = queryTerms(query, [...classes, ...methods], 11);

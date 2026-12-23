@@ -1,7 +1,6 @@
 // @ts-check
 import { locationOperations } from './auto-location-wasm.js';
 import { lookupForAutoGoal } from '../goals.js';
-import { extractPrecomputedProof } from '../pinpoint/evidence-build.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { automaticEvidenceInputs, evidence, FAMILY, GROUP, EVIDENCE, ADAPTER_EVIDENCE } from '../evidence.js';
 
@@ -9,7 +8,7 @@ const families = Object.values(FAMILY);
 const groups = [null, ...Object.values(GROUP)];
 const verdicts = ['none', 'ambiguous', 'likely', 'confirmed'];
 const missing = ['need-name-evidence', 'need-verification', 'need-independent-evidence',
-  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified'];
+  'need-more-evidence', 'need-separation', 'unverified-rival', 'no-name', 'verification-budget', 'unverified-contender', 'no-physical-offset', 'scope-unverified', 'no-candidate'];
 // Dictionary order is the stable wire ID for a code, including when
 // different factories share the same observation.
 const codes = new Map([...Object.keys(EVIDENCE), ...Object.keys(ADAPTER_EVIDENCE)].sort().map((key,i) => [key,i]));
@@ -42,7 +41,8 @@ function fuse(items, opts = {}) {
     d.set([codes.get(r.code) ?? codes.size + intern(unknown, r.code), families.indexOf(r.family),
       groups.indexOf(r.group), Number(r.id), Number(r.kind === 'verified'),
       intern(sources, r.detail?.sourceKey), intern(correlated, r.correlated),
-      r.lr, num(r.strength), r.cap], H+W*i);
+      r.lr, num(r.strength), r.cap, Number(!!r.explicitLr), Number(r.staticFactory),
+      num(r.tableLr), num(r.tableCap), num(r.requestedCap)], H+W*i);
     d[H+W*i+21] = Number(!!r.detail);
   }
   for (const [i, pt] of points.entries()) d.set([num(pt.score), num(pt.observed)], H+W*n+2*i);
@@ -64,8 +64,8 @@ function fuse(items, opts = {}) {
   out.independentGroups = out.groups.length;
   for (let i = 0; i < d[8]; ++i) {
     const id = d[H+W*i+15], at = H + W*id;
-    const { code, lr, family, kind, id: identifies, detail } = rows[id];
-    out.items.push({ code, strength: d[at+8], lr, family, kind, id: identifies, detail,
+    const { code, family, kind, id: identifies, detail } = rows[id];
+    out.items.push({ code, strength: d[at+8], lr: d[at+7], family, kind, id: identifies, detail,
       applied: d[at+11], factor: d[at+12], nth: d[at+13] });
   }
   const reasons = [];
@@ -80,10 +80,10 @@ function fuse(items, opts = {}) {
 }
 function decide(list, opts = {}, fieldInfo = null) {
   const [top = null, runnerUp = null] = list;
-  if (!top) return { verdict: 'none', top, runnerUp, margin: 0, marginRatio: 1, independentGroups: 0, missing: ['no-candidate'] };
-  const f = top.fusion, details = meta.get(f);
+  const f = top?.fusion, details = meta.get(f);
   const d = new Float64Array(H);
-  d.set([f.logOdds, Number(!!runnerUp), runnerUp?.fusion.logOdds ?? 0, f.probability, f.identifying,
+  d[16] = Number(!top);
+  if (top) d.set([f.logOdds, Number(!!runnerUp), runnerUp?.fusion.logOdds ?? 0, f.probability, f.identifying,
     f.verified, details.mask, Number(opts.allowTrustedTwoGroup === true), Number(opts.hasUnverifiedNameRival === true),
     verdicts.indexOf(opts.maxVerdict), details.unknown]);
   if (fieldInfo) d.set(fieldInfo,11);
@@ -122,8 +122,9 @@ function fieldPlan(list, opts, checked = null) {
   d[0] = num(opts.verifiedFamilyCap);
   for (const [i,c] of list.entries()) {
     const f = c.fusion;
-    d.set([f.logOdds,f.rawLogOdds,f.byFamily.name || 0,Number(!!(c.verified || f.verified)),
-      Number(!!checked?.has(c.key)),Number(c.offset === null || c.physicalOffsetKnown === false),
+    d.set([Number(!!f.verified),Number(c.physicalOffsetKnown === false)], H+13*i);
+    d.set([f.logOdds,f.rawLogOdds,f.byFamily.name || 0,Number(!!c.verified),
+      Number(!!checked?.has(c.key)),Number(c.offset === null),
       Number(c.context?.peripheralPurposeScope === true),f.corroborationScale,f.byFamily.verified || 0], H+13*i+4);
   }
   send(d,5,list.length);
@@ -160,30 +161,67 @@ const fitId = { conflict:-1, unknown:0, fit:1 };
 const flag = v => Number(Boolean(v));
 const textFlag = value => flag(typeof value === 'string' && value.trim());
 
+// Serialize all three independent sources. The engine selects the source,
+// validates it and supplies the final read and write counts.
+function proofFlags(p) {
+  return flag(p?.accessProven===true) | textFlag(p?.proofId)<<1 |
+    textFlag(p?.provenance?.producer)<<2 | textFlag(p?.provenance?.language)<<3 |
+    flag(typeof p?.provenance==='object' && p.provenance!==null)<<4;
+}
+function proofOffset(x) {
+  return typeof x==='symbol' ? NaN : Number(x ?? NaN);
+}
+function proofDetail(r,v) {
+  const {iv,cls}=r;
+  const counts={loads:v[40],stores:v[41]};
+  if (v[55]===3) {
+    const {receiver,member}=iv.provenance[0];
+    const snapshotId=receiver.snapshotId??member.snapshotId;
+    return {
+      proofId:`cxx:${snapshotId}:${receiver.digest.trim()}:${member.digest.trim()}`,
+      provenance:{producer:'cxx-member-index',language:'cxx',snapshotId,
+        functionId:member.functionId??receiver.functionId??null,
+        functionAddress:member.functionAddress??receiver.functionAddress??null,
+        via:'cxx-this',sources:iv.provenance},
+      source:'cxx',className:cls.name??null,offset:iv.offset,size:iv.size??null,...counts,
+    };
+  }
+  const cached=v[55]===2;
+  const p=cached ? iv.precomputedProof : r.proof;
+  return {proofId:p.proofId.trim(),provenance:p.provenance,source:p.provenance.language,
+    className:p.className??(cached ? cls.name : null)??null,
+    offset:p.offset??iv.offset,size:p.size??(cached ? iv.size : null)??null,...counts};
+}
+
 function fieldEvidence(rows, goal, opts) {
   const lookup = lookupForAutoGoal(goal);
   if (!goal?.isPreset || !lookup) autoWasmRequired('auto_fusion','preset');
   const result = [];
-  const stride=44;
-  for (let base=0; base<rows.length; base+=4096) {
-    const batch=rows.slice(base,base+4096);
+  const stride=60;
+  for (let base=0; base<rows.length; base+=2048) {
+    const batch=rows.slice(base,base+2048);
     const d=new Float64Array(H+stride*batch.length);
     d.set([num(opts.pointerBytes),flag(opts.legacySizeFits),flag(opts.legacyAccessVerified)]);
-    const proofs=[];
     for (const [i,r] of batch.entries()) {
       const {iv,cls,ctx,accessors:a,nameHit:h,propHit:b}=r;
       const prop=iv.property;
-      const proof=r.proof ?? extractPrecomputedProof(cls,iv,r.cxx);
-      proofs.push(proof);
-      const proofFlags=flag(proof?.accessProven===true) | textFlag(proof?.proofId)<<1 |
-        textFlag(proof?.provenance?.producer)<<2 | textFlag(proof?.provenance?.language)<<3;
+      const proof=r.proof, cache=iv.precomputedProof;
+      const first=Array.isArray(iv.provenance) ? iv.provenance[0] : null;
+      const receiver=first?.receiver,member=first?.member;
+      const memberFlags=flag(receiver) | flag(member?.accessProven===true)<<1 |
+        flag(receiver?.snapshotId??member?.snapshotId)<<2 |
+        textFlag(receiver?.digest)<<3 | textFlag(member?.digest)<<4;
+      d.set([flag(proof!=null),flag(typeof cache==='object' && cache!==null),proofFlags(cache),
+        num(cache?.loads),num(cache?.stores),proofOffset(cache?.offset),flag(cache?.offset!=null),
+        num(iv.readCount),num(iv.writeCount),proofOffset(iv.offset),memberFlags,0,
+        flag(ctx.vendor?.confidence==='high')],H+i*stride+44);
       const propFit=prop ? lookup.type(prop.type || iv.declaredType) : 'unknown';
       d.set([h && h===b ? 2 : flag(h),h?.score??0,flag(h?.exact),flag(b),b?.score??0,flag(b?.exact),fitId[propFit],
-        Math.max(0,kinds.indexOf(iv.type?.kind?.toLowerCase?.())),
+        kinds.indexOf(iv.type?.kind?.toLowerCase?.()),
         fitId[r.fit],flag(ctx.categoryHit),flag(ctx.nameHit),ctx.nameHit?.score??0,ctx.siblings||0,
-        ctx.selectors||0,ctx.strings||0,ctx.vendorConflict ? ctx.vendor?.confidence==='high' ? 2 : 1 : 0,
-        num(iv.size),flag(a.getter),flag(a.setter),flag(iv.anonymous),flag(iv.conflict),proofFlags,
-        num(proof?.loads),num(proof?.stores),Number(proof?.offset ?? NaN),flag(r.cxx)], H+i*stride);
+        ctx.selectors||0,ctx.strings||0,flag(ctx.vendorConflict),
+        num(iv.size),flag(a.getter),flag(a.setter),flag(iv.anonymous),flag(iv.conflict),proofFlags(proof),
+        num(proof?.loads),num(proof?.stores),proofOffset(proof?.offset),flag(r.cxx)], H+i*stride);
     }
     send(d,7,batch.length);
     for (const [i,r] of batch.entries()) {
@@ -208,12 +246,7 @@ function fieldEvidence(rows, goal, opts) {
         via:ctx.vendor?.via??null,classes:ctx.vendor?.classes||null }));
       if (v[39]) ev.push(evidence('accessor-name',v[39],{
         getter:a.getter?.sel??null,setter:a.setter?.sel??null,className }));
-      if (v[42]===1) {
-        const proof=proofs[i];
-        ev.push(evidence('access-proven',1,{
-          proofId:proof.proofId.trim(),provenance:proof.provenance,source:proof.provenance.language,
-          className:proof.className??null,offset:proof.offset??null,size:proof.size??null,loads:v[40],stores:v[41] }));
-      }
+      if (v[42]===1) ev.push(evidence('access-proven',1,proofDetail(r,v)));
       if (v[42]===2) ev.push(evidence('access-verified',1,{className,offset:iv.offset,size,
         provenance:iv.provenance,source:'cxx',loads:iv.readCount,stores:iv.writeCount}));
       result.push({evidence:ev,typeClass:typeNames[v[26]],accessors:a,verified:!!v[42],
@@ -230,8 +263,8 @@ function finishFunctions(candidates, result, analyze, exhausted) {
     result.top?.fusion.probability??0,result.margin??0,flag(analyze),flag(exhausted)]);
   for (const [i,c] of candidates.entries()) {
     const addr=c.addr??c.address;
-    d.set([addr==null ? 0 : intern(ids,BigInt(addr).toString()),flag(c.verified || c.verifications?.length),
-      c.fusion.rawLogOdds??c.fusion.logOdds,c.fusion.verified,c.fusion.probability],H+i*7);
+    d.set([addr==null ? 0 : intern(ids,BigInt(addr).toString()),flag(c.verified),
+      c.fusion.rawLogOdds??c.fusion.logOdds,c.fusion.verified,c.fusion.probability,0,flag(c.verifications?.length)],H+i*7);
   }
   send(d,8,candidates.length);
   const missing=result.missing.slice();
