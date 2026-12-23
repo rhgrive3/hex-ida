@@ -5717,6 +5717,10 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
   if (term.op == TERM_COND_FLAG) {
     if (folded_cmp && folded_cmp->op != CMP_NONE) {
       CExpr* e = lctx.build_folded_cmp_expr(*folded_cmp, pc, blk_id, 0u);
+      // REG-LINE-MAP-OPERANDS: the statement has the address of the branch, and
+      // the condition has the one of the CMP or TST that it prints.
+      if (e && e->kind == CEXPR_COMPARE && folded_cmp->flag_inst < lctx.inst_count)
+        e->source_addr = lctx.insts[folded_cmp->flag_inst].pc;
       if (e) return e;
     }
     return lctx.build_nzcv_condition(term.val, term.cond, pc, blk_id, 0u);

@@ -15974,6 +15974,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/phase8/provenance/folded-declaration-source.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase8/provenance/forward.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

@@ -6849,6 +6849,21 @@ typedef struct {
     }
   }
 
+  // REG-LINE-MAP-OPERANDS: `cmp w8,#0; b.gt L` prints as one `if (v > 0)` with
+  // the address of B.GT, and `v = a1[8] - a2 * a1[9]` holds two loads and a MUL.
+  // An instruction that is printed inside a line belongs to that line. A name or
+  // a constant is not one: its address can be that of an earlier definition.
+  // Half of the entries stay reserved for the lines themselves.
+  void record_operand(const CExpr* e) {
+    if (e->source_addr == 0ULL || e->kind == CEXPR_VAR || e->kind == CEXPR_CONST_INT ||
+        e->kind == CEXPR_CONST_FLOAT || e->kind == CEXPR_CONST_STR || e->kind == CEXPR_CAST) return;
+    const size_t n = linemap_.size();
+    if (n == 0u || n >= opts_.max_linemap_entries / 2u || linemap_.back().line_no != current_line_) return;
+    for (size_t i = n; i > 0u && n - i < 32u && linemap_[i - 1u].line_no == current_line_; --i)
+      if (linemap_[i - 1u].addr == e->source_addr) return;
+    record_line(e->source_addr, e->source_block);
+  }
+
   void emit_u64_dec(uint64_t v) {
     char tmp[24];
     uint32_t n = 0u;
@@ -7692,6 +7707,7 @@ typedef struct {
       return;
     }
 
+    record_operand(e);
     switch (e->kind) {
       case CEXPR_CONST_INT: {
         const bool is_signed = (e->flags & kCExprFlagSigned) != 0u;

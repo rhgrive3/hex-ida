@@ -30,6 +30,7 @@
  */
 
 import { polishLayoutWasm } from './ida-layout-wasm-bridge.js';
+import { foldedDeclSource } from './ida-style-lines.js';
 
 const KEYWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'return',
@@ -1244,6 +1245,7 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
     nameSet.add(lhs);
     foldedDecls.push({
       ...entry.rec,
+      src: foldedDeclSource(entry.rec.src, r.src),
       code: formatDecl(entry.info.baseType, [{ ...entry.decl, init: rhs }]),
       lits: [...r.lits],
       cmt: mergedCmt,
@@ -1487,6 +1489,7 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
       nameSet.add(lhs);
       foldedDecls.push({
         ...entry.rec,
+        src: foldedDeclSource(entry.rec.src, r.src),
         code: formatDecl(entry.info.baseType, [{ ...entry.decl, init: rhs }]),
         lits: [...r.lits],
         cmt: mergedCmt,
