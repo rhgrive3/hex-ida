@@ -6821,6 +6821,12 @@ typedef struct {
   }
 
   void record_line(uint64_t addr, uint32_t block_id) {
+    if (const CStmt* s = folded_line_) {
+      folded_line_ = nullptr;
+      record_line(addr, block_id);
+      for (uint32_t i = 0u; i < s->folded_count; ++i) record_line(s->folded_addrs[i], block_id);
+      return;
+    }
     if (oom_ || truncated_ || addr == 0ULL) return;
     if (linemap_.size() >= opts_.max_linemap_entries) return;
     if (!linemap_.empty()) {
@@ -8098,6 +8104,7 @@ typedef struct {
       truncated_ = true;
       return;
     }
+    folded_line_ = s->folded_count ? s : nullptr;
 
     if (cur_func_ && cur_func_->resume_sites &&
         (s->kind == CSTMT_ASSIGN || s->kind == CSTMT_EXPR ||
@@ -8467,6 +8474,7 @@ typedef struct {
   uint32_t current_line_ = 1u;
   bool oom_ = false;
   bool declaration_conflict_ = false;
+  const CStmt* folded_line_ = nullptr;  // statement whose folded addresses are still to be recorded
   hex::StringView renamed_main_{};
   hex::StringView entry_x8_{"hex_entry_x8"};
   hex::StringView entry_x20_{"hex_entry_x20"};

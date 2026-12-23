@@ -124,7 +124,7 @@ int main() {
                           0xB9400100u, 0x910043FFu, 0xD65F03C0u};
     const std::string c = decompile_ir(w, 9u, 0x1000ULL, "stack_reload_pointer");
     assert(c.find("uint64_t sv_8;") != std::string::npos);
-    assert(c.find(" = (uint32_t*)sv_8;") != std::string::npos);
+    assert(c.find("return *(uint32_t*)sv_8;") != std::string::npos);
   }
   // The same 64-bit slot feeding integer arithmetic stays integer.
   {
@@ -133,7 +133,7 @@ int main() {
                           0x91000500u, 0x910043FFu, 0xD65F03C0u};
     const std::string c = decompile_ir(w, 9u, 0x1000ULL, "stack_reload_integer");
     assert(c.find("uint64_t sv_8;") != std::string::npos);
-    assert(c.find(" = sv_8;") != std::string::npos);
+    assert(c.find("return sv_8 + 1;") != std::string::npos);
     assert(c.find("(void*)sv_8") == std::string::npos);
   }
   // Partial overwrite invalidates promotion of the overlapping 64-bit slot.

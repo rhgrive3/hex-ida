@@ -320,7 +320,7 @@ static void test_pr2_review_regressions() {
   //    byte offset 0x100000008, not 8.
   const uint32_t w_ll_idx32[] = {0xB9400022u, 0xF8627800u, 0xD65F03C0u};
   const std::string c_ll_idx32 = decomp(w_ll_idx32, 3u, 0x3F00ULL, "load_ll_idx32", &uctx_ll_idx);
-  assert(c_ll_idx32.find("(uint64_t)v1 * 8") != std::string::npos);
+  assert(c_ll_idx32.find("(uint64_t)*a2 * 8") != std::string::npos);
 
   // 17.-20. PR #10061 Devin review 4906141596: the index extension follows
   //    the defining instruction's register write, not the C type. `ldrsw x2`
@@ -344,7 +344,7 @@ static void test_pr2_review_regressions() {
   // 0xFFFFFFFF needs a base outside any array, which is undefined behavior in
   // C. Check the emitted form instead; the byte-address (`long long*`) forms
   // above keep their runtime checks because they compute in uintptr_t.
-  assert(c_u64_ldrsb.find("a1[(uint32_t)v") != std::string::npos);
+  assert(c_u64_ldrsb.find("a1[(uint32_t)(int8_t)*a2]") != std::string::npos);
 
   // 21. PR #10061 HeyDeer review 4906147800: a value loaded from a declared
   //    `long long` slot and then dereferenced is read as `long long` and
@@ -763,7 +763,7 @@ static void test_pr10061_review_regressions() {
     PR10061_REQUIRE_OK(u.add_struct_field("Pair", 4u, 0x8u, "val", 3u, "uint64_t", 8u, 8u));
     const uint32_t w[] = {0x39C00022u, 0x8B021003u, 0xF9400460u, 0xD65F03C0u};
     const std::string t = decompile_pr10061_case(w, 4u, 0x4700ULL, "pr10061_struct_array_w_index", &u);
-    assert(t.find("a1[(uint32_t)v1].val") != std::string::npos);
+    assert(t.find("a1[(uint32_t)(int8_t)*a2].val") != std::string::npos);
   }
   std::printf("  [PASS] PR #10061 review regressions (void** slot load, long spellings, NEON lane, field address store)\n");
 }

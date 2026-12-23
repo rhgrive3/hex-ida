@@ -828,14 +828,13 @@ static void test_display_post_call_scalar() {
   const auto d = decompile_words(copy, 5u, "fp_copy");
   CHECK(d.validate.ok && d.validate.unresolved_post_call_fp && (d.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
   CHECK(std::strstr(d.text, "extern double __hex_unknown_post_call_d("));
-  CHECK(std::strstr(d.text, " = __hex_unknown_post_call_d(0x100000, 0);"));
-  CHECK(std::strstr(d.text, "*in_x19 = ") && std::strstr(d.text, " + 1;"));
+  CHECK(std::strstr(d.text, "*in_x19 = (double)__hex_unknown_post_call_d(0x100000, 0);") && std::strstr(d.text, " + 1;"));
   decompile_words(copy, 5u, "fp_copy", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
   const uint32_t flags[] = {enc_bl(16), 0xf100011fu, 0x9a9f0000u, enc_ret()}; // cmp x8,#0
   const auto x = decompile_words(flags, 4u, "gp_cmp");
   CHECK(x.validate.ok && x.validate.unresolved_post_call_gp);
-  CHECK(std::strstr(x.text, "v2 = __hex_unknown_post_call_x(0x100000, 8);"));
-  CHECK(std::strstr(x.text, "return v2 == 0 ? v1 : 0;"));
+  CHECK(std::strstr(x.text, "v1 = sub_100040("));
+  CHECK(std::strstr(x.text, "return (uint64_t)__hex_unknown_post_call_x(0x100000, 8) == 0 ? v1 : 0;"));
   decompile_words(flags, 4u, "gp_cmp", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
   // #10016. CMP X8,#1 followed by CSEL VS expands into multiple
   // NZCV expressions, all of which must read the same post-BL X8.

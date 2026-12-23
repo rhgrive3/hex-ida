@@ -312,8 +312,15 @@ struct CStmt {
   uint32_t source_block = kNoVal;
 
   // Payload fields
-  CStmt** stmts = nullptr;       // CSTMT_BLOCK children
+  // REG-DISPLAY-FOLD: folded_addrs are the addresses of definitions folded into
+  // this statement (never a CSTMT_BLOCK), kept so that the line map still leads
+  // to those instructions. The union and the count keep the node size.
+  union {
+    CStmt** stmts = nullptr;     // CSTMT_BLOCK children
+    const uint64_t* folded_addrs;
+  };
   uint32_t stmt_count = 0u;
+  uint32_t folded_count = 0u;
 
   CExpr* cond = nullptr;         // CSTMT_IF, CSTMT_WHILE, CSTMT_DO_WHILE, CSTMT_FOR, CSTMT_SWITCH (selector)
   CExpr* expr = nullptr;         // CSTMT_RETURN, CSTMT_EXPR, CSTMT_ASSIGN (lhs), CSTMT_FOR (step)

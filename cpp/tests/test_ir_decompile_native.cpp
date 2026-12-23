@@ -658,8 +658,8 @@ static void test_tail_call_return_contract() {
       {plain, 1u, &no_value, "void wrapper(", "target();", false},
       {plain, 1u, nullptr, "void wrapper(", "target(", true},
       {plain, 1u, &i64, "void wrapper(", "target(", true, true},
-      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void"},
-      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void "},
+      {plain, 1u, &i64, "void wrapper(", "target();\n}", false, false, "void"},
+      {plain, 1u, &i64, "void wrapper(", "target();\n}", false, false, "void "},
       {plain, 1u, &i64, "int64_t wrapper(", "return target();", false, false, "int64_t"},
       {plain, 1u, &f64, "int64_t wrapper(", "target(", true, false, "int64_t"},
       {plain, 1u, &no_value, "int64_t wrapper(", "target(", true, false, "int64_t"},
@@ -699,7 +699,8 @@ static void test_tail_call_return_contract() {
     CHECK(((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == test.unknown);
     if ((test.callee_type == &no_value && !test.caller_ret) ||
         (test.caller_ret && std::strncmp(test.caller_ret, "void", 4u) == 0)) {
-      CHECK(str_contains(res.text, res.text_len, "return;"));
+      // The call is the last statement; REG-DISPLAY-FOLD drops `return;` there.
+      CHECK(str_contains(res.text, res.text_len, "target();\n}"));
       CHECK(!str_contains(res.text, res.text_len, "return target();"));
     }
   }
@@ -1472,8 +1473,7 @@ static void test_known_fp_callee_return_forwarded_from_d0() {
     CHECK(res.validate.ok);
     CHECK(res.text != nullptr);
     CHECK(str_contains(res.text, res.text_len, "double "));
-    CHECK(str_contains(res.text, res.text_len, "= target("));
-    CHECK(str_contains(res.text, res.text_len, "return "));
+    CHECK(str_contains(res.text, res.text_len, "return target("));
   }
 }
 
@@ -1665,7 +1665,7 @@ static void test_known_fp_callee_result_at_opaque_or_proven_call() {
     CHECK(status == HEX_OK);
     CHECK(res.validate.ok);
     CHECK(res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "= sub_100044("));
+    CHECK(str_contains(res.text, res.text_len, "sub_100088(sub_100044())"));
     // Check inside function body (after '{') so K&R extern declaration
     // `extern void sub_100088();` emitted by #10014 does not match the call site.
     const char* body = std::strchr(res.text, '{');
@@ -3979,7 +3979,7 @@ static void test_display_local_hfa_candidates() {
                     Case{shared, 4u, "__possible_hfa(", nullptr},
                     Case{calc, 4u, "in_v13 + ", "hex_ret_f64x2_t"},
                     Case{calc4, 6u, "in_v13 + ", "hex_ret_f64x4_t"},
-                    Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)", "hex_ret_f64x4_t"},
+                    Case{quad, 3u, "__possible_hfa(*a1, a1[1], a1[2], a1[3])", "hex_ret_f64x4_t"},
                     Case{triple, 4u, "__possible_hfa(", "hex_ret_f32x3_t"},
                     Case{gap, 3u, nullptr, nullptr},
                     Case{extra, 4u, "__possible_hfa(", nullptr},

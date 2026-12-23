@@ -1,5 +1,6 @@
 #include "decompiler/ir/ir_subscript.hpp"
 #include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_c_display_fold.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
 #include "decompiler/ir/ir_frame_display.hpp"
 #include "decompiler/ir/arm64_decode.hpp"
@@ -13496,6 +13497,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (config.display_abi_gaps && !entry_frame && !lctx.private_stack_bytes && !resume_frame &&
       !func_ast.arm64_bridge_overrides && !func_ast.arm64_frame_vecs && (frame_size != 0u || promote_sp))
     name_frame_objects(scratch_arena, out_arena, &func_ast, frame_size);
+
+  // REG-DISPLAY-FOLD (corpus v1 #3181). Recompile text is not touched.
+  if (config.display_abi_gaps)
+    DisplayFolder(func_ast, builder, scratch_arena).run(name_table, input.insts, inst_count);
 
   res.func_ast = func_ast;
   auto print_options = config.printer;

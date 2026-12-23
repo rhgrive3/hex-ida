@@ -5869,17 +5869,10 @@ static void test_track_b_f02_f03_f04_regressions() {
     CHECK(body != std::string::npos);
     const auto source_call = text.find("sub_100190", body);
     CHECK(source_call != std::string::npos);
-    const auto source_line = text.rfind('\n', source_call);
-    const auto eq = text.rfind('=', source_call);
-    CHECK(eq != std::string::npos && source_line != std::string::npos && eq > source_line);
-    const auto ident_end = text.find_last_not_of(" \t", eq - 1u);
-    CHECK(ident_end != std::string::npos && ident_end > source_line);
-    const auto delim = text.find_last_not_of(
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ident_end);
-    CHECK(delim != std::string::npos);
-    const std::string result = text.substr(delim + 1u, ident_end - delim);
-    CHECK(!result.empty());
-    const auto sink_call = text.find("sub_10032C", source_call + 1u);
+    // The source call is evaluated once, as the argument itself.
+    CHECK(text.find("sub_100190", source_call + 1u) == std::string::npos);
+    const std::string result = "sub_100190()";
+    const auto sink_call = text.find("sub_10032C", body);
     CHECK(sink_call != std::string::npos);
     const auto sink_end = text.find(';', sink_call);
     CHECK(sink_end != std::string::npos);
