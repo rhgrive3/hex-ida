@@ -1063,7 +1063,7 @@
     {
       "path": "tests/wasm-suite-integration.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wave5-ai-context-local-window.test.mjs",

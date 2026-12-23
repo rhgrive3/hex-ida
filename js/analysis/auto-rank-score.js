@@ -17,7 +17,81 @@ function address(value) {
   return n;
 }
 
+// At most two runs occupy scratch at once. Keep an identity together
+// until the native alias winner has been chosen, including aliases whose
+// combined UTF-16 bodies do not fit a single transfer.
+const RUN_BYTES = 1900000;
 export function pick(rows, mode, flags) {
+  let bytes = 16;
+  for (const row of rows) bytes += 76 + (mode ? row.name.length*2 : 0);
+  if (bytes<=RUN_BYTES*2) return pickBlock(rows,mode,flags);
+  const groups = new Map();
+  const cost = row => 76+(mode ? row.name.length*2 : 0);
+  for (const row of rows) {
+    if (!groups.has(row.slot)) groups.set(row.slot,[]);
+    groups.get(row.slot).push(row);
+  }
+  function chunk(list, start) {
+    let end=start, used=0;
+    while (end<list.length && used+cost(list[end])<=RUN_BYTES) used+=cost(list[end++]);
+    if (end===start) throw Object.assign(new RangeError('WASM 名称長の上限を超えています'),{code:'AUTO_WASM_REQUIRED'});
+    return list.slice(start,end);
+  }
+  function merge(a,b) {
+    const out = [];
+    let l=0,r=0;
+    while (l<a.length && r<b.length) {
+      const left=chunk(a,l), right=chunk(b,r);
+      const result=pickBlock(left.concat(right),mode,flags,true,left.length);
+      out.push(...result.all);
+      l+=result.left;
+      r+=result.right;
+    }
+    return out.concat(a.slice(l),b.slice(r));
+  }
+  let runs=[], pending=[], used=0;
+  function flush() {
+    if (pending.length) runs.push(pickBlock(pending,mode,flags,true).all);
+    pending=[];used=0;
+  }
+  for (const group of groups.values()) {
+    let total=0;
+    for (const row of group) total+=cost(row);
+    if (used+total>RUN_BYTES) flush();
+    if (total>RUN_BYTES) {
+      let winners=[];
+      for (let j=0;j<group.length;) {
+        const next=chunk(group,j);
+        winners=pickBlock(winners.concat(next),mode,flags,true).all;
+        j+=next.length;
+      }
+      if (winners.length) runs.push(winners);
+    } else {
+      pending.push(...group);
+      used+=total;
+    }
+  }
+  flush();
+  while (runs.length>1) {
+    const next=[];
+    for (let i=0;i<runs.length;i+=2) next.push(i+1<runs.length?merge(runs[i],runs[i+1]):runs[i]);
+    runs=next;
+  }
+  const all=runs[0] || [];
+  const n=all.length;
+  if (!n) return {all:[],selected:[],capped:false};
+  const size=16+n*8;
+  const owners=Uint32Array.from(all,row => row.owner || 0);
+  const result=requireAutoBatch('auto_rank_sample','hex_auto_rank_sample',size,(run,buffer,ptr) => {
+    const data=new Uint32Array(buffer,ptr,size/4);
+    data.set(owners,4);
+    if (run(ptr,size,n,mode,flags) || data[1]>n) return null;
+    return {ids:data.slice(4+n,4+n+data[1]),capped:!!data[2]};
+  });
+  return {all:mode?[]:all,selected:Array.from(result.ids,i=>all[i]),capped:result.capped};
+}
+
+function pickBlock(rows, mode, flags, runOnly = false, split = 0) {
   const n = rows.length;
   if (!n) return { all:[], selected:[], capped:false };
   const names = new Map();
@@ -28,6 +102,8 @@ export function pick(rows, mode, flags) {
   const bytes = 16 + n * 76 + 2 * chars;
   return requireAutoBatch('auto_rank_pick', 'hex_auto_rank_pick', bytes, (run, buffer, ptr) => {
     const data = new DataView(buffer, ptr, bytes);
+    data.setUint32(12, split, true);
+    const slot = identitySlots();
     const units = new Uint16Array(buffer, ptr + 16 + 76 * n, chars);
     for (const [text, offset] of names) for (let i = 0; i < text.length; ++i) units[offset + i] = text.charCodeAt(i);
     for (let i = 0; i < n; ++i) {
@@ -42,13 +118,22 @@ export function pick(rows, mode, flags) {
       data.setUint32(pos + 44, a.match.length, true);
       data.setUint32(pos + 48, names.get(a.name) || 0, true);
       data.setUint32(pos + 52, a.name.length, true);
-      data.setUint32(pos + 56, a.slot, true);
+      data.setUint32(pos + 56, runOnly ? slot(a.slot) : a.slot, true);
       data.setUint32(pos + 60, a.primary || 0, true);
     }
     if (run(ptr, bytes, n, mode, flags)) return null;
     const count = data.getUint32(0, true), kept = data.getUint32(4, true);
     if (count > n || kept > count) return null;
     const order = new Uint32Array(buffer, ptr + 16 + 64 * n, n * 2);
+    if (runOnly) {
+      const right = data.getUint32(8,true);
+      if (split && (!count || kept+right!==count)) return null;
+      const all = Array.from(order.subarray(0,count),j => {
+        rows[j].weight = data.getFloat64(16 + j * 64 + (mode === 1 ? 24 : 16), true);
+        return rows[j];
+      });
+      return {all,left:kept,right,selected:[],capped:false};
+    }
     const selected = new Array(kept), all = [];
     for (let i = 0; !mode && i < count; ++i) all.push(rows[order[i]]);
     for (let i = 0; i < kept; ++i) {

@@ -77,13 +77,21 @@ int32_t hex_auto_const_refs(uint8_t* block, uint32_t bytes, uint32_t tables_coun
                             uint32_t count, uint32_t skip, uint64_t base) {
   if (!valid(block, bytes) || !tables_count || tables_count > 65536 ||
       count > 131072 + kWindow || skip > kWindow || skip >= count ||
-      base > 0x1fffefffffffffull || bytes != tables_count * 24 + count * 12) return -1;
+      base > UINT64_MAX - 4ull * count || bytes != tables_count * 24 + count * 12) return -1;
   const auto* tables = reinterpret_cast<const Interval*>(block);
   const auto* code = reinterpret_cast<const uint32_t*>(tables + tables_count);
   auto* hits = reinterpret_cast<uint32_t*>(block + tables_count * 24 + count * 4);
   uint32_t used = 0, live = 0, last = 0;
   uint32_t at[31];
-  uint64_t pages[31];
+  // Keep page displacement relative to the ADRP site. A page may lie
+  // below zero even when a subsequent positive load displacement recovers
+  // an in-range VA. Do not wrap such an address into a high-VA table.
+  int64_t page_delta[31];
+  auto relative=[](uint64_t pc,int64_t delta) {
+    const uint64_t result=pc+static_cast<uint64_t>(delta);
+    if (delta<0 ? result>pc : result<pc) return UINT64_MAX;
+    return result;
+  };
   for (uint32_t i = 0; i < count; ++i) {
     const auto w = code[i];
     if (i - last > kWindow) live = 0;
@@ -95,12 +103,12 @@ int32_t hex_auto_const_refs(uint8_t* block, uint32_t bytes, uint32_t tables_coun
       const uint32_t imm = ((w >> 3) & 0x1ffffcu) | ((w >> 29) & 3u);
       const int64_t delta = int64_t(imm) - ((imm & 0x100000u) ? 0x200000 : 0);
       if (w >> 31) {
-        pages[rd] = (pc & ~uint64_t(4095)) + delta * 4096;
+        page_delta[rd] = delta * 4096 - int64_t(pc & 4095u);
         live |= 1u << rd;
         last = at[rd] = i;
         continue;
       }
-      target = pc + delta;
+      target = relative(pc,delta);
       live &= ~(1u << rd);
     } else if (live) {
       if (hex::arm64::is_call_or_ret(w) || hex::arm64::is_uncond_branch(w)) {
@@ -110,10 +118,11 @@ int32_t hex_auto_const_refs(uint8_t* block, uint32_t bytes, uint32_t tables_coun
       const auto mem = hex::arm64::decode_imm_mem(w);
       if ((live & (1u << rn)) && i - at[rn] <= kWindow) {
         if ((w & 0xff800000u) == 0x91000000u && rd != 31) {
-          target = pages[rn] + (((w >> 10) & 4095u) << ((w & 0x400000u) ? 12 : 0));
+          const uint32_t imm=((w >> 10) & 4095u) << ((w & 0x400000u) ? 12 : 0);
+          target = relative(base+4ull*at[rn],page_delta[rn]+imm);
         } else if (mem.valid && !mem.is_store) {
           // #9993/203: post-index reads the old address, then kills Rn.
-          target = pages[rn] + (mem.idx_mode == 1 ? 0 : mem.disp);
+          target = relative(base+4ull*at[rn],page_delta[rn]+(mem.idx_mode == 1 ? 0 : mem.disp));
         }
       }
       live &= ~writes(w, mem);

@@ -1,0 +1,241 @@
+// @ts-check
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { evidence } from '../evidence.js';
+import { stripHeavyIrRefs } from '../dataflow.js';
+
+const H=52, UPDATE=15, PLACE=28, FN=5, SITE=14;
+const shapeCodes=new Set(['loc-damage-source','loc-resource-drain','loc-self-resource']);
+function ids() {
+  const map=new Map();
+  return key=>{
+    if (!map.has(key)) map.set(key,map.size);
+    return map.get(key);
+  };
+}
+function blank(key,identity,base,offset,size) {
+  return {key,kind:'location',identity,base,offset,size,className:null,
+    functions:[],updates:[],compares:[],goalStringRefs:0,evidence:[],verifications:[],
+    sites:[],siteCount:0,fusion:null};
+}
+function gather(send, models, shapes) {
+  const keys=ids(), functions=ids(), rows=[];
+  for (const {model,cand,ownerClass} of models) {
+    if (model._precomputedEngine!=='wasm-arm64') autoWasmRequired('auto_location','model');
+    for (const u of model._autoVisible) {
+      const loc=u.location;
+      const identity=loc.identity!=null ? String(loc.identity) : ownerClass || null;
+      const key=(identity==null?'':identity+':')+loc.base+'@'+loc.disp;
+      rows.push({u,key,identity,ownerClass,cand,compares:model._autoScoped});
+    }
+  }
+  for (const sh of shapes) {
+    const identity=sh.identityKnown && sh.identity!=null ? String(sh.identity) : null;
+    rows.push({sh,identity,key:'shape@'+(identity==null?'':identity+'@')+sh.offset});
+  }
+  const d=new Float64Array(H+UPDATE*rows.length);
+  for (const [i,{key,u,cand,compares,sh}] of rows.entries()) {
+    d.set([u && u.location.key==null ? 0 : keys(key)+1, +!!u?.location.stack,
+      cand ? functions(cand.addr)+1 : 0, +(u?.kind==='read-modify-write'),compares?.length||0,+!!sh],H+UPDATE*i);
+  }
+  send(d,9,rows.length);
+  const places=[], result=[];
+  for (const [i,{key,u,identity,cand,ownerClass,compares,sh}] of rows.entries()) {
+    const start=H+UPDATE*i, id=d[start+6]-1;
+    if (id<0) continue;
+    if (sh) {
+      const e=blank(key,identity,null,BigInt(sh.offset),sh.size||4);
+      const shapeSites=(sh.sites||[]).map(s=>s.addr);
+      result.push({...e,fromShape:true,shape:sh,shapeSites,proof:[],
+        siteCount:sh.usedAsAmount||(sh.decreases+sh.increases),
+        sites:shapeSites.map(first=>({first,addr:null,loads:0,stores:1}))});
+      continue;
+    }
+    if (id===i) {
+      const loc=u.location;
+      places[i]=blank(key,identity,loc.base,loc.disp,loc.size);
+      places[i].className=ownerClass;
+      result.push(places[i]);
+    }
+    const e=places[id];
+    if (d[start+7]) e.functions.push({addr:cand.addr,name:cand.name||null,strings:cand.strings?.length||0});
+    if (d[start+8]) e.updates.push(stripHeavyIrRefs(u));
+    if (d[start+14]) e.compares.push(...compares.slice(0,d[start+14]));
+  }
+  return result;
+}
+
+function merge(send,list,o,goal) {
+  const offsets=ids(), owners=ids(), addresses=ids();
+  const funcs=list.flatMap((e,i)=>e.functions.map(f=>({i,f})));
+  const tail=H+PLACE*list.length;
+  const d=new Float64Array(tail+FN*funcs.length);
+  d[0]=o.shapes?.size||0;
+  d[1]=o.shapes ? o.shapeIndex.byGoal(goal.id,64).length : 0;
+  for (const [i,e] of list.entries()) {
+    const owner=e.className || (e.identity ?? (e.shape?.identityKnown ? e.shape.identity : null));
+    d.set([offsets(e.offset?.toString()??e.key),owner==null?0:owners(String(owner))+1,
+      e.size||0,+!!e.sizeVerified,+!!e.base,e.siteCount||0,e.sites?.length||0,
+      e.updates.length,0,e.compares.length,e.verifyTried||0],H+i*PLACE);
+    for (const u of e.updates) d[H+i*PLACE+8]+=u.steps?.length||0;
+  }
+  for (const [j,{i,f}] of funcs.entries()) d.set([i,addresses(f.addr),f.strings||0],tail+FN*j);
+  send(d,10,list.length,funcs.length);
+  const result=[];
+  for (const [i,e] of list.entries()) {
+    const id=d[H+i*PLACE+11],a=list[id];
+    if (i===id) { a.functions=[]; result.push(e); continue; }
+    a.className ||= e.className;
+    a.identity ??= e.identity;
+    a.base ||= e.base;
+    if (e.fromShape) {
+      a.fromShape=true;
+      a.shape ||= e.shape;
+      a.shapeSites=(a.shapeSites||[]).concat(e.shapeSites||[]);
+      a.proof=(a.proof||[]).concat(e.proof||[]);
+    }
+    a.updates.push(...e.updates);
+    a.compares.push(...e.compares);
+  }
+  for (const [j,{f}] of funcs.entries()) {
+    const at=tail+FN*j;
+    if (d[at+4]) list[d[at]].functions.push({...f,strings:d[at+2]});
+  }
+  for (const [i,e] of list.entries()) {
+    const r=d.subarray(H+i*PLACE,H+(i+1)*PLACE);
+    if (r[11]!==i) continue;
+    e.size=r[2];
+    if (r[3]) e.sizeVerified=true;
+    e.siteCount=r[5];
+    if (r[14]) e.sites=list[r[14]-1].sites;
+    if (r[10]) e.verifyTried=r[10];
+    e.goalStringRefs=r[16];
+    const ev=e.evidence;
+    if (r[18]) ev.push(evidence('loc-rmw',1,{n:r[7],address:e.updates[0].store.address,
+      op:e.updates[0].steps.at(-1)?.op??null}));
+    if (r[19]) ev.push(evidence('loc-arith',1,{n:r[7]}));
+    if (r[20]) ev.push(evidence('loc-guard',r[20],{value:e.compares[0].value}));
+    if (r[21]) ev.push(evidence('loc-in-goal-fn',r[21],{n:r[16],name:e.functions[0].name,addr:e.functions[0].addr}));
+    if (r[22]) ev.push(evidence('loc-shared',r[22],{n:r[17]}));
+    if (r[23]) ev.push(evidence('loc-size',r[23],{size:e.size}));
+    if (r[24]) ev.push(evidence('loc-not-stack',r[24],{base:e.base}));
+    const sh=o.shapes && o.shapeIndex.evidence(Number(e.offset),goal.id);
+    if (sh) {
+      e.shape=sh.shape;
+      for (const c of sh.codes) {
+        const lr=shapeCodes.has(c.code) ? d[2] : null;
+        if (lr!==0) ev.push(evidence(c.code,c.strength,c.detail,lr));
+      }
+    }
+  }
+  return result;
+}
+
+function groupSites(send,sites,program,fields,className) {
+  const keys=ids(), addresses=ids(), names=new Map(), parents=[], owners=[];
+  function name(s) {
+    if (!s) return 0;
+    if (!names.has(s)) names.set(s,names.size+1);
+    return names.get(s);
+  }
+  function register(s) {
+    const id=name(s);
+    for (let k=0;k<8 && s && !parents[name(s)-1];++k) {
+      const parent=fields?.classInfo?.(s)?.superName;
+      parents[name(s)-1]=name(parent);
+      s=parent;
+    }
+    return id;
+  }
+  const target=register(className);
+  const records=sites.map(({addr,kind})=>{
+    const fn=program?.functionStartOf(addr)??null;
+    const key=keys(fn==null?'s'+addr:String(fn));
+    owners[key]??={addr:fn,owner:fn==null?null:ownerOf(send,fields,fn)};
+    const owner=owners[key].owner;
+    return [key,addresses(addr),+(kind!=='load'),register(owner?.className)];
+  });
+  const d=new Float64Array(H+SITE*records.length+names.size);
+  d[0]=target;
+  for (const [i,row] of records.entries()) d.set(row,H+i*SITE);
+  d.set(parents,H+SITE*records.length);
+  send(d,11,records.length,names.size);
+  const out=[], mapping=[];
+  for (let i=0;i<d[0];++i) {
+    const idx=d[H+i*SITE+13], at=H+idx*SITE;
+    const row={...owners[d[at]],first:sites[idx].addr,addrs:[],
+      sameClass:!!d[at+6],subclass:!!d[at+7],stores:d[at+8],loads:d[at+9]};
+    mapping[idx]=row;
+    out.push(row);
+  }
+  for (const [i,s] of sites.entries()) {
+    const at=H+i*SITE;
+    if (d[at+12]) mapping[d[at+10]-1]?.addrs.push(s.addr);
+  }
+  return out;
+}
+
+export function locationOperations(send) {
+  return Object.freeze({gather:gather.bind(null,send),merge:merge.bind(null,send),groupSites:groupSites.bind(null,send),
+    ownerOf:ownerOf.bind(null,send), resolveAccesses:resolveAccesses.bind(null,send), accessWidths:accessWidths.bind(null,send)});
+}
+
+function accessWidths(send,sites,size) {
+  const out=[];
+  for (let i=0;i<sites.length;i+=32768) {
+    const block=sites.slice(i,i+32768);
+    const d=new Float64Array(H+block.length);
+    d[0]=size;
+    for (const [j,s] of block.entries()) d[H+j]=s?.size??NaN;
+    send(d,13,block.length);
+    for (let j=0;j<d[0];++j) out.push(block[d[H+j]]);
+  }
+  return out;
+}
+
+function ownerOf(send,fields,addr) {
+  if (!fields) return null;
+  // A custom symbol provider may expose only the resolved owner as input.
+  if (typeof fields.ownersOf!=='function') return fields.ownerOf?.(addr)??null;
+  const owners=fields.ownersOf(addr);
+  const d=new Float64Array(H);
+  d[0]=owners.length;
+  send(d,14);
+  if (!d[0]) return null;
+  return d[0]===1 ? owners[0] : {className:null,sel:null,kind:null,accessorField:null,ambiguous:true,owners};
+}
+
+function resolveAccesses(send,fields,className,updates) {
+  const rows=[], seen=new Set();
+  let prev=null;
+  for (let name=className;name && !seen.has(name) && seen.size<256;) {
+    const cls=fields?.classInfo?.(name);
+    if (!cls) break;
+    seen.add(name);
+    rows.push({header:true,first:prev});
+    // Preserve the index's duplicate policy and exact-before-containing order.
+    for (const [offset,field] of cls.byOffset||[]) rows.push({className:name,field,offset,exact:true});
+    for (const field of cls.sizedIvars||[]) rows.push({className:name,field,offset:field.offset});
+    name=cls.superName;
+    prev=cls.firstOwnOffset;
+  }
+  const via=updates.map(({location:l})=>l.indexAddr==null ? null : fields?.fieldAtOffsetVar?.(l.indexAddr));
+  const tail=H+8*updates.length;
+  const d=new Float64Array(tail+6*rows.length);
+  for (const [i,{location:l}] of updates.entries()) {
+    d.set([l.self===false ? -1 : +(l.self===true),l.base==='x0'?1:l.base==='x19'?20:l.base==='x20'?21:0,
+      +!!via[i],Number(l.disp??NaN)],H+8*i);
+  }
+  for (const [j,r] of rows.entries()) {
+    d.set(r.header?[1,r.first]:[0,0,+!!r.exact,Number(r.offset),+!r.exact,r.field.size||r.field.type?.bytes||0],tail+6*j);
+  }
+  send(d,12,updates.length,rows.length);
+  for (const [i,u] of updates.entries()) {
+    const at=H+8*i;
+    const match=d[at+5]?via[i]:rows[d[at+4]-1];
+    if (!match) { u.field=null; continue; }
+    const f=match.field;
+    u.field={className:match.className,name:f.name,plain:String(f.name||'').replace(/^_+/,''),
+      offset:f.offset,size:f.size,type:f.type && f.type.kind!=='unknown'?f.type:f.declaredType||f.type||null,
+      exact:!!d[at+6],certain:!!d[at+7],viaRegister:u.location.base,...(d[at+5]?{viaOffsetVar:true}:{})};
+  }
+}

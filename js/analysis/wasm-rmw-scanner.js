@@ -2,6 +2,7 @@
  * ARM64 Read-Modify-Write (+ Clamp) field scanner.
  * WASM-accelerated via `hex_scan_arm64_rmw_fields` with 1:1 JS fallback parity.
  */
+import { autoMerge, RMW } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -124,7 +125,7 @@ function mergeChunkHits(target, seen, chunkHits, chunkStart, dedupLeft, dedupRig
       width: h.width,
       flags: h.flags,
     };
-    if (loadOff >= dedupLeft && storeOff < dedupRight) {
+    if (!seen || (loadOff >= dedupLeft && storeOff < dedupRight)) {
       target.push(rec);
     } else {
       insertBoundaryHit(target, seen, rec);
@@ -160,7 +161,7 @@ function decodeAndMergeWasmHits(buffer, outPtr, count, chunkStart, dedupLeft, de
       width,
       flags,
     };
-    if (loadOff >= dedupLeft && storeOff < dedupRight) {
+    if (!seen || (loadOff >= dedupLeft && storeOff < dedupRight)) {
       target.push(rec);
     } else {
       insertBoundaryHit(target, seen, rec);
@@ -168,9 +169,9 @@ function decodeAndMergeWasmHits(buffer, outPtr, count, chunkStart, dedupLeft, de
   }
 }
 
-function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
-  const hits = [];
-  const seen = new Map();
+function runChunkedScan(u8, maxOut, effChunkSize, scanChunk, autoWasm=false) {
+  let hits = [];
+  const seen = autoWasm ? null : new Map();
   let truncated = false;
 
   const effOverlap = effChunkSize > OVERLAP
@@ -228,7 +229,8 @@ function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
     chunkStart = chunkEnd - effOverlap;
   }
 
-  hits.sort((a, b) => (a.loadOff - b.loadOff) || (a.storeOff - b.storeOff));
+  if (autoWasm) hits = autoMerge(hits, RMW);
+  else hits.sort((a, b) => (a.loadOff - b.loadOff) || (a.storeOff - b.storeOff));
   if (hits.length > maxOut) {
     hits.length = maxOut;
     truncated = true;
@@ -281,7 +283,7 @@ export function scanArm64RmwFields(bytes, opts = {}) {
         } finally {
           ex.hex_engine_scratch_reset();
         }
-      });
+      }, opts.autoWasm);
 
       if (wasmResult !== null) {
         recordWasmCall('rmw_scanner');

@@ -322,8 +322,8 @@ export function autoSymbolWindows(rows) {
     const text = new Uint16Array(data,24*n);
     let pos = 0;
     for (let i=0; i<n; ++i) {
-      const { address, windowEnd, name } = rows[start+i];
-      header.set([BigInt(address), BigInt(windowEnd ?? 0), BigInt(name?.length ?? 0)],3*i);
+      const { address, windowEnd, name, ownerCount } = rows[start+i];
+      header.set([BigInt(address), BigInt(windowEnd ?? 0), (BigInt(ownerCount ?? 0)<<32n) | BigInt(name?.length ?? 0)],3*i);
       if (name) for (let j=0; j<name.length; ++j) text[pos++] = name.charCodeAt(j);
     }
     requireAutoBatch('auto_symbol_windows','hex_auto_symbol_windows',bytes,(run,buffer,ptr) => {
@@ -336,7 +336,9 @@ export function autoSymbolWindows(rows) {
       const row = rows[start+i];
       row.size = Number(header[3*i]);
       if (header[3*i+1]) row.swift = { typeDescriptor:row.name.slice(0,Number(header[3*i+1])) };
+      if (!header[3*i+2] && row.objc?.class) row.objc = {};
       delete row.windowEnd;
+      delete row.ownerCount;
     }
     start = end;
   }

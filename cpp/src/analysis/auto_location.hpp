@@ -1,0 +1,192 @@
+// Included in auto_fusion.cpp. Indices refer to rows of a single synchronous
+// call. No VA or signed displacement is rounded through a floating point value.
+namespace location {
+constexpr unsigned Update=15, Place=28, Fn=5, Site=14;
+bool gather(double* p,unsigned n) {
+  // One slot per interned (owner, base, displacement) or shape key.
+  auto row=[&](unsigned i){ return p+H+Update*i; };
+  for (unsigned i=0;i<n;++i) {
+    double* r=row(i);
+    if (r[1] || !r[0]) continue;
+    if (!index_ok(r[0]-1,n) || !index_ok(r[2],9)) return false;
+    double* slot=row(unsigned(r[0])-1);
+    if (slot[9]==0) slot[9]=i+1;
+    else if (r[5]) continue;
+    r[6]=slot[9];
+    const unsigned bit=1u<<unsigned(r[2]);
+    if (!(unsigned(slot[10]) & bit)) { slot[10]+=bit; r[7]=1; }
+    if (!r[3]) continue;
+    if (slot[11]<4) { ++slot[11]; r[8]=1; }
+    if (!(unsigned(slot[12]) & bit)) {
+      slot[12]+=bit;
+      r[14]=min(4-slot[13],max(0,r[4]));
+      slot[13]+=r[14];
+    }
+  }
+  return true;
+}
+bool merge(double* p,unsigned n,unsigned m) {
+  // Each offset owns a linked list of different known owners and at most
+  // one unknown owner. Ambiguous observations must not join two classes.
+  auto row=[&](unsigned i){return p+H+Place*i;};
+  auto fn=[&](unsigned j){return p+H+Place*n+Fn*j;};
+  for (unsigned i=0;i<n;++i) {
+    double* r=row(i);
+    if (!index_ok(r[0],n)) return false;
+    double& head=row(unsigned(r[0]))[12];
+    unsigned hit=n,unknown=n;
+    for (unsigned j=unsigned(head);j;j=unsigned(row(j-1)[13])) {
+      double* a=row(j-1);
+      if (r[1] && a[1]==r[1]) { hit=j-1; break; }
+      if (!a[1]) unknown=j-1;
+    }
+    if (hit==n) hit=!r[1] && head && !row(unsigned(head)-1)[13] ? unsigned(head)-1 : unknown;
+    if (hit==n) {
+      hit=i; r[13]=head; head=i+1;
+    } else {
+      double* a=row(hit);
+      if (!a[1]) a[1]=r[1];
+      if (!a[2] || (r[3] && !a[3])) { a[2]=r[2]; a[3]=r[3]; }
+      if (!a[4]) a[4]=r[4];
+      if (r[5]>a[5]) { a[5]=r[5]; if (r[6]) a[14]=i+1; }
+      for (unsigned k=7;k<=10;++k) a[k]+=r[k];
+    }
+    r[11]=hit;
+  }
+  for (unsigned i=0;i<m;++i) {
+    double* f=fn(i);
+    if (!index_ok(f[0],n)) return false;
+    const unsigned hit=unsigned(row(unsigned(f[0]))[11]);
+    double* a=row(hit);
+    f[0]=hit;
+    bool found=false;
+    for (unsigned j=unsigned(a[15]);j;j=unsigned(fn(j-1)[3])) {
+      double* prev=fn(j-1);
+      if (prev[1]!=f[1]) continue;
+      if (!prev[2] && f[2]) ++a[16];
+      prev[2]=max(prev[2],f[2]);
+      found=true; break;
+    }
+    if (!found) {
+      f[3]=a[15]; a[15]=i+1; f[4]=1; ++a[17];
+      if (f[2]) ++a[16];
+    }
+  }
+  const double total=max(2,p[0]), matches=p[1];
+  p[2]=matches>0 && matches<total ? min(10000,max(1,total/matches*0.3)) : 0;
+  for (unsigned i=0;i<n;++i) {
+    double* r=row(i);
+    r[18]=r[7]>0; r[19]=r[8]>0; r[20]=unit(r[9]/2);
+    r[21]=unit(r[16]/2); r[22]=r[17]>=2 ? unit(r[17]/3) : 0;
+    r[23]=r[2]==4 || r[2]==8 ? 0.8 : 0;
+    r[24]=r[4]!=0;
+  }
+  return true;
+}
+bool sites(double* p,unsigned n,unsigned m) {
+  auto row=[&](unsigned i){return p+H+Site*i;};
+  // Rows encode alternating parent-chain IDs. Check at most eight levels
+  // in either direction, even when the metadata has a cycle.
+  const double* parents=p+H+Site*n;
+  auto related=[&](double a,double b){
+    for (unsigned k=0;k<8 && a && b && index_ok(a,m+1);++k) {
+      if (a==b) return true;
+      a=parents[unsigned(a)-1];
+    }
+    return false;
+  };
+  unsigned count=0;
+  for (unsigned i=0;i<n;++i) {
+    auto* r=row(i);
+    if (!index_ok(r[0],n) || !index_ok(r[1],n)) return false;
+    double& id=row(unsigned(r[0]))[5];
+    if (!id) {
+      id=i+1; r[6]=p[0] && r[3]==p[0];
+      r[7]=related(r[3],p[0]) || related(p[0],r[3]);
+    }
+    auto* a=row(unsigned(id)-1);
+    ++a[r[2] ? 8 : 9];
+    r[10]=id;
+    double& first=row(unsigned(r[1]))[11];
+    if (!first) { first=1; r[12]=1; }
+  }
+  for (unsigned i=0;i<n;++i) {
+    const double* r=row(i);
+    if (r[10]!=i+1) continue;
+    unsigned j=count;
+    while (j) {
+      const auto* prev=row(unsigned(row(j-1)[13]));
+      unsigned k=6;
+      while (k<10 && r[k]==prev[k]) ++k;
+      if (k==10 || r[k]<prev[k]) break;
+      if (j<40) row(j)[13]=row(j-1)[13];
+      --j;
+    }
+    if (j<40) row(j)[13]=i;
+    if (count<40) ++count;
+  }
+  p[0]=count;
+  return true;
+}
+// Class ranges and fields are stored once per batch. An explicit non-self
+// access is never promoted, even when it uses a known offset variable.
+bool lookup(double* p,unsigned n,unsigned m) {
+  constexpr unsigned A=8,F=6;
+  for (unsigned i=0;i<n;++i) {
+    auto* r=p+H+i*A;
+    const bool by_var=r[2]!=0;
+    r[4]=r[5]=r[6]=r[7]=0;
+    if (r[0]<0) continue;
+    if (by_var) {
+      r[5]=1; r[6]=1; r[7]=r[0]>0;
+      continue;
+    }
+    if ((!r[0] && r[1]!=1 && r[1]!=20 && r[1]!=21) ||
+        !(r[3]>=-9007199254740991. && r[3]<=9007199254740991.) ||
+        __builtin_floor(r[3])!=r[3]) continue;
+    unsigned depth=0;
+    for (unsigned j=0;j<m;++j) {
+      const auto* f=p+H+n*A+j*F;
+      if (f[0]) {
+        if (++depth>256 || (depth>1 && !(r[3]<f[1]))) break;
+        continue;
+      }
+      const bool exact=f[2] && f[3]==r[3];
+      if (!exact && !(f[4] && r[3]>f[3] && r[3]<f[3]+f[5])) continue;
+      r[4]=j+1; r[6]=exact; r[7]=r[0]>0;
+      break;
+    }
+  }
+  return true;
+}
+bool dispatch(double* p,unsigned bytes,unsigned cmd,unsigned n,unsigned m) {
+  if (n>65536 || m>262144) return false;
+  if (cmd==12 && n<=1024 && m<=65536 && bytes==8*(H+8*n+6*m)) return lookup(p,n,m);
+  if (cmd==13 && bytes==8*(H+n)) {
+    unsigned kept=0;
+    for (unsigned i=0;i<n;++i) {
+      const double width=p[H+i];
+      if (p[0]<=0 || !__builtin_isfinite(width) || width==p[0] || (p[0]>8 && width==8)) p[H+kept++]=i;
+    }
+    p[0]=kept;
+    return true;
+  }
+  if (cmd==14 && bytes==8*H) {
+    p[0]=p[0]==0 ? 0 : p[0]==1 ? 1 : 2;
+    return true;
+  }
+  // Never trust scratch columns from a caller. In particular all linked-list
+  // heads, parent links and bit masks start empty before their first read.
+  const unsigned width=cmd==9 ? Update : cmd==10 ? Place : Site;
+  const unsigned first=cmd==9 ? 6 : cmd==10 ? 11 : 5;
+  if (bytes<8*(H+n*width)) return false;
+  for (unsigned i=0;i<n;++i) __builtin_memset(p+H+i*width+first,0,8*(width-first));
+  if (cmd==10 && bytes==8*(H+n*Place+m*Fn)) {
+    for (unsigned i=0;i<m;++i) __builtin_memset(p+H+n*Place+i*Fn+3,0,16);
+  }
+  if (cmd==9 && bytes==8*(H+n*Update)) return gather(p,n);
+  if (cmd==10 && n<=8192 && m<=16384 && bytes==8*(H+n*Place+m*Fn)) return merge(p,n,m);
+  if (cmd==11 && bytes==8*(H+n*Site+m)) return sites(p,n,m);
+  return false;
+}
+}  // namespace location

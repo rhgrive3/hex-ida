@@ -8,7 +8,7 @@ import { GOALS, goalFromPreset, matchText } from './goals.js';
 import { prepareRttiGoals } from './analysis/cxx/rtti-goal-seeder.js';
 import { rankCandidates, prepareRankContext, presetTextGoalMasks, presetGoalBit } from './rank.js';
 import { vendorsOf } from './vendors.js';
-import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from './dataflow.js';
+import { stripHeavyIrRefs } from './dataflow.js';
 import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
 import { VERDICT } from './evidence.js';
 import { runWasmStructuralAnalysis } from './analysis/wasm-suite.js';
@@ -394,11 +394,11 @@ export async function autoAnalyze(opts) {
   const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
   const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
   const control = createAutoControl(o, GOALS.length);
-  const [{ autoStringSummary, autoNotable }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure }, { autoTree }] = await Promise.all([
+  const [{ autoStringSummary, autoNotable, autoStringsByFunction, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
     import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-map-wasm.js'),
     import('./analysis/auto-fusion-wasm.js'), import('./analysis/auto-shapes-wasm.js'),
     import('./analysis/auto-verify-wasm.js'), import('./analysis/auto-role-wasm.js'),
-    import('./analysis/auto-structure-wasm.js'), import('./analysis/auto-tree-wasm.js'),
+    import('./analysis/auto-structure-wasm.js'), import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
   ]);
 
   const report = {
@@ -436,6 +436,7 @@ export async function autoAnalyze(opts) {
   report.stats.fields = fields ? fields.fieldCount : 0;
   await tick();
 
+  let stringsByFunc=o.stringsByFunc ?? null;
   try {
     const codeBytes = o.codeBytes
       || (o.region && o.region.bytes instanceof Uint8Array ? o.region.bytes : null)
@@ -483,8 +484,9 @@ export async function autoAnalyze(opts) {
       const textHi = o.textHi ?? (o.region?.vmAddr != null && o.region?.size != null
         ? BigInt(o.region.vmAddr) + BigInt(o.region.size)
         : imgTextHi);
+      stringsByFunc ??= autoStringsByFunction(program,strings);
       const wa = runWasmStructuralAnalysis({
-        autoWasm: true, autoStructure, autoTree, codeBytes,
+        autoWasm: true, autoStructure, autoTree, autoXref, autoObjc, codeBytes,
         dataBytes,
         dataSections,
         image: o.image,
@@ -500,39 +502,7 @@ export async function autoAnalyze(opts) {
         pointerFormat: o.pointerFormat ?? o.image?.pointerFormat ?? null,
         onError: (stage, err) => diagnose(`wasm-analysis:${stage}`, err),
         resolveBindSymbol: typeof o.resolveBindSymbol === 'function' ? o.resolveBindSymbol : null,
-        stringsByFunc: (() => {
-          if (o.stringsByFunc != null) return o.stringsByFunc;
-          if (!Array.isArray(strings) || strings.length === 0 || !program) {
-            return null;
-          }
-          if (typeof program.collectStringsByFunction === 'function') {
-            return program.collectStringsByFunction(strings, 100000, 16, 16);
-          }
-          if (typeof program.functionsReferencing !== 'function') {
-            return null;
-          }
-          const map = new Map();
-          const maxStrScan = Math.min(strings.length, 100000);
-          for (let si = 0; si < maxStrScan; si++) {
-            const st = strings[si];
-            if (!st || st.addr == null || typeof st.text !== 'string' || st.text.length < 3) continue;
-            const strAddr = toBigIntAddress(st.addr);
-            if (strAddr == null) continue;
-            const refs = program.functionsReferencing(strAddr, 1n, 16);
-            if (!Array.isArray(refs) || refs.length === 0) continue;
-            for (let ri = 0; ri < refs.length; ri++) {
-              const fnAddr = refs[ri]?.addr ?? refs[ri];
-              if (typeof fnAddr !== 'bigint') continue;
-              let list = map.get(fnAddr);
-              if (!list) {
-                list = [];
-                map.set(fnAddr, list);
-              }
-              if (list.length < 16) list.push(st.text);
-            }
-          }
-          return map.size > 0 ? map : null;
-        })(),
+        stringsByFunc,
         apisByFunc: o.apisByFunc ?? null,
         cryptoHints: o.cryptoHints ?? null,
         objcModel: o.objcModel ?? null,
@@ -626,7 +596,7 @@ export async function autoAnalyze(opts) {
       const ranked = entry.semanticCandidates ?? [];
       const common = {
         goal, fields, program, symbols, strings, region, map: report.map,
-        matchedStrings: entry.matchedStrings, autoWasm: true, autoEvidence, shapeIndex,
+        matchedStrings: entry.matchedStrings, autoWasm: true, autoEvidence, shapeIndex, stringsByFunc, autoMutationSites,
         cxxFields: o.cxxFields || null, wasmAnalysis: report.wasmAnalysis || null,
         cxxRtti: report.wasmAnalysis?.cxxRtti || null,
         binaryContextPreference: true,
@@ -683,15 +653,10 @@ export async function autoAnalyze(opts) {
         diagnose('deep-analyze', error, { address: t.addr.toString() });
       }
       if (!model) continue;
-      const updates = findValueUpdates(model).filter((u) => u.kind !== 'compute-store');
-      const compares = constantComparisons(model);
-      const owner = fields ? fields.ownerOf(t.addr) : null;
-      for (const u of updates) {
-        u.field = fields ? fields.resolveAccess({
-          base: u.location.base, disp: u.location.disp,
-          indexAddr: u.location.indexAddr, self: u.location.self,
-        }, owner ? owner.className : null) : null;
-      }
+      const updates = autoDeepUpdates(model._autoVisible);
+      const compares = model._autoScoped;
+      const owner = autoEvidence.location.ownerOf(fields,t.addr);
+      autoEvidence.location.resolveAccesses(fields,owner?.className,updates);
       const f = model.facts || {};
       const selectors = (model.calls || []).map((c) => c.selector).filter(Boolean);
       const stringFacts = f.strings || [];

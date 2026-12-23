@@ -112,3 +112,60 @@ test('unverified rivals limit confidence, exact 64-bit addresses collapse once',
   assert.equal(out.result.verdict,'likely');
   assert.deepEqual(out.result.missing,['unverified-contender','verification-budget']);
 });
+
+import { groupSites } from '../js/pinpoint/location-function.js';
+import { FieldIndex } from '../js/fields.js';
+
+test('location identity distinguishes overlapping owners and exact 64-bit addresses',()=>{
+  const {gather,merge}=autoEvidence.location;
+  const cand={addr:1n,strings:['coins']};
+  const update=(base,disp,stack=false)=>({kind:'read-modify-write',
+    location:{base,disp,size:4,stack,key:'k'},steps:[{op:'add'}],store:{address:1n}});
+  const models=['A','B'].map(ownerClass=>({cand,ownerClass,model:{_precomputedEngine:'wasm-arm64',
+    _autoVisible:[update('x1',8n),update('x2',8n),update('sp',8n,true),update('x1',8n)],
+    _autoScoped:[{value:42}]}}));
+  const list=gather(models,[{offset:8,decreases:1,increases:0,sites:[]}]);
+  assert.equal(list.length,5);
+  const combined=merge(list,{},{});
+  assert.deepEqual(combined.map(e=>e.identity),['A','B',null]);
+  assert.equal(combined[0].updates.length,3);
+  assert.equal(combined[0].functions.length,1);
+  assert.equal(combined[0].goalStringRefs,1);
+  assert.equal(combined[0].compares.length,2);
+  assert.equal(combined[2].updates.length,0);
+});
+
+test('site priority, independent stores, cyclic class metadata and 40-function bound',()=>{
+  const program={functionStartOf:addr=>addr&~3n};
+  const fields={
+    ownerOf:addr=>({className:['A','B','C'][Number(addr%3n)]}),
+    classInfo:name=>({name,superName:name==='C'?null:name==='A'?'B':'A'}),
+  };
+  const sites=Array.from({length:1100},(_,i)=>({addr:(1n<<60n)+BigInt((i*7)%197),
+    kind:i%4?'store':'load',size:i%2?8:4}));
+  const loc=autoEvidence.location;
+  assert.deepEqual(loc.groupSites(sites,program,fields,'A'),groupSites(sites,program,fields,'A'));
+  assert.deepEqual(loc.accessWidths(sites,12),sites.filter(s=>s.size===8));
+  assert.deepEqual(loc.accessWidths(sites,0),sites);
+});
+
+test('offset variables, interior fields, inheritance, shared IMP and self provenance',()=>{
+  const fields=new FieldIndex(null);
+  const field={offset:8,size:8,name:'_coins',type:{kind:'int'}};
+  const parent={name:'Parent',firstOwnOffset:8,byOffset:new Map([[8,field]]),sizedIvars:[field]};
+  const child={name:'Child',superName:'Parent',firstOwnOffset:16,byOffset:new Map(),sizedIvars:[]};
+  fields.classes.set('Child',child);
+  fields.classes.set('Parent',parent);
+  fields.byOffsetVar.set('456',{field,className:'Parent'});
+  fields.methodOwner.set('345',[{className:'Child'},{className:'Parent'}]);
+  const loc=autoEvidence.location;
+  assert.deepEqual(loc.ownerOf(fields,345n),fields.ownerOf(345n));
+  const updates=[];
+  for (const self of [true,false,undefined]) for (const disp of [8n,9n,16n,123n]) {
+    for (const base of ['x0','x11','x19']) for (const indexAddr of [null,456n]) {
+      updates.push({location:{disp,base,indexAddr,self}});
+    }
+  }
+  loc.resolveAccesses(fields,'Child',updates);
+  for (const {location,field:found} of updates) assert.deepEqual(found,fields.resolveAccess(location,'Child'));
+});

@@ -347,11 +347,13 @@ bool finish_functions(double* p, unsigned n) {
   p[8]=count; p[9]=ties;
   return true;
 }
+#include "auto_location.hpp"
 } // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_fusion")
 HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, uint32_t m) {
   if (!valid(p, bytes)) return HEX_ERR_INVALID_ARG;
+  if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {
     return preset_fields(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   }

@@ -1,4 +1,5 @@
 // @ts-check
+import { locationOperations } from './auto-location-wasm.js';
 import { lookupForAutoGoal } from '../goals.js';
 import { extractPrecomputedProof } from '../pinpoint/evidence-build.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
@@ -239,6 +240,6 @@ function finishFunctions(candidates, result, analyze, exhausted) {
   return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9],
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }
-export const autoEvidence = Object.freeze({ fuse, decide, order, explain, stars,
+export const autoEvidence = Object.freeze({ fuse, decide, order, explain, stars, location:locationOperations(send),
   fieldPrior, fieldResult, contenders, fieldEvidence, finishFunctions,
   score: f => meta.get(f).score, tied: f => meta.get(f).tied });

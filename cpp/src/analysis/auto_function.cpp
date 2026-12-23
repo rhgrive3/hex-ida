@@ -132,7 +132,7 @@ int32_t hex_auto_function_labels(uint8_t* block,U bytes,U n,U goal,U vendor,doub
 }
 
 namespace {
-enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked };
+enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked,Thin,Local };
 struct Row {
   double f[16];
   double& operator[](U i) { return f[i]; }
@@ -162,7 +162,7 @@ double positive(double v,double fallback) { return v && !__builtin_isnan(v)?v:fa
 extern "C" HEX_WASM_EXPORT("hex_auto_function")
 int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
   if(!valid(block,bytes) || count>64000 || tail>1000000 ||
-     bytes!=(count+1)*sizeof(Row)+8*(count+tail) || stage>Ranked) return -1;
+     bytes!=(count+1)*sizeof(Row)+8*(count+tail) || stage>Local) return -1;
   auto& h=*reinterpret_cast<Row*>(block);
   auto* data=reinterpret_cast<Row*>(block+sizeof(Row));
   auto* extra=reinterpret_cast<const double*>(data+count);
@@ -171,7 +171,30 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
   U used=0;
   auto keep=[&](U index) { data[used++][15]=index+1; };
   using hex::auto_math::log;
-  if(stage==Location || stage==Ranked) {
+  if(stage==Thin) {
+    for(U i=0;i<count && used<3;++i)
+      if(!data[i][0] && !(data[i][1]>512) && data[i][2]<=4) keep(i);
+  } else if(stage==Local) {
+    if(count>3072) return -1;
+    auto* best=order+count;
+    __builtin_memset(best,0,count*4);
+    U unique=0;
+    for(U i=0;i<count;++i) {
+      auto& r=data[i];
+      if(!valid_count(r[0],count-1)) return -1;
+      r[4]=__builtin_fabs((r[3]-r[5])*4294967296.+r[4]-r[6])/1024;
+      const double ln2=log(2);
+      r[5]=(log(r[1])/ln2)*(1+log(1+r[2])/ln2)*(1/(1+r[4]/128));
+      r[6]=clamp(r[5]/(r[5]+40),0.25,0.92);
+      r[7]=__builtin_floor(r[4]+0.5);
+      U& id=best[static_cast<U>(r[0])];
+      if(!id) id=++unique;
+      else if(data[order[id-1]][5]>=r[5]) continue;
+      order[id-1]=i;
+    }
+    sorted(order,best,unique,[&](U i,U j) { return data[i][5]>data[j][5]; });
+    for(U i=0;i<unique && used<4;++i) keep(order[i]);
+  } else if(stage==Location || stage==Ranked) {
     if(!valid_count(h[0],255)) return -1;
     for(U i=0;i<count;++i) {
       if(!valid_count(data[i][0],15)) return -1;
@@ -221,7 +244,10 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
       if(r[10] || r[12]) keep(i);
     }
   } else if(stage==Anchors) {
-    if(count<=4) for(U i=0;i<count && used<3;++i) if(data[i][0] && data[i][1]) keep(i);
+    if(count<=4) for(U i=0;i<count && used<3;++i) {
+      if(!valid_count(data[i][1],65535)) return -1;
+      if(data[i][0] && (static_cast<U>(data[i][1])&(32|64|2048|4096))) keep(i);
+    }
   } else if(stage==Shapes) {
     for(U i=0;i<count;++i) {
       auto& r=data[i];
@@ -306,4 +332,108 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     }
   }
   return used;
+}
+
+namespace {
+// Linkage names from Objective-C, Itanium, Swift, MSVC and ordinary C.
+Text library_root(Text name) {
+  const auto s=trim(name);
+  auto identifier=[](C c) { return upper(c)||lower(c)||c=='_'; };
+  auto run=[&](U i) {
+    if(!identifier(s[i])) return Text{};
+    const U start=i;
+    while(word(s[i])) ++i;
+    return s.slice(start,i);
+  };
+  if(in(s[0],lit(u"-+")) && s[1]=='[' && identifier(s[2])) return run(2);
+  if(s[0]=='?') {
+    Text last{};
+    U count=0;
+    for(U i=1;i<s.n && !at(s,i,lit(u"@@"));) {
+      if(s[i]=='@') { ++i;continue; }
+      const U begin=i;
+      while(i<s.n && s[i]!='@') ++i;
+      last=s.slice(begin,i);
+      ++count;
+    }
+    if(count>=2) return last;
+  }
+  U i=s[0]=='_'?1:0;
+  bool nested=at(s,i,lit(u"_ZN")) || at(s,0,lit(u"_ZN"));
+  if(nested || at(s,i,lit(u"$s"))) {
+    i=nested?(s[1]=='_'?4:3):i+2;
+    if(nested) while(in(s[i],lit(u"KVr"))) ++i;
+    const U len=number(s,i);
+    const auto root=run(i);
+    if(len && root.n>=len) return root.slice(0,len);
+  }
+  const auto bare=strip(s);
+  i=0;
+  while(word(bare[i]) && bare[i]!='_') ++i;
+  return bare.slice(0,i);
+}
+bool same_library(Text anchor,Text other) {
+  if(!anchor.n || !other.n || (anchor.n<4 && anchor.n!=other.n)) return false;
+  for(U i=0;i<anchor.n && i<other.n;++i)
+    if(unicode::lowercase(anchor[i])!=unicode::lowercase(other[i])) return false;
+  return true;
+}
+struct WindowRow { A addr;double size;U direction,id; };
+struct LocalRow { double size,fallback;U direction,length,excluded,selected; };
+} // namespace
+
+// Return the interleaved +/-512 neighbors, already clipped to the 256KiB
+// distance limit. Sort unsorted sources without mutating the symbol table.
+extern "C" HEX_WASM_EXPORT("hex_auto_function_window")
+int32_t hex_auto_function_window(uint8_t* block,U bytes,U n,A anchor) {
+  if(!valid(block,bytes) || n>520000 || bytes!=16*n+1024*sizeof(WindowRow)) return -1;
+  auto* starts=reinterpret_cast<const A*>(block);
+  auto* ids=reinterpret_cast<U*>(block+8*n);
+  auto* rows=reinterpret_cast<WindowRow*>(block+16*n);
+  bool ordered=true;
+  for(U i=0;i<n;++i) {
+    if(i && starts[i]<starts[i-1]) ordered=false;
+    ids[i]=i;
+  }
+  if(!ordered) sorted(ids,ids+n,n,[&](U i,U j) { return starts[i]<starts[j]; });
+  U a=0,b=n,used=0;
+  while(a<b) {
+    const U mid=(a+b)/2;
+    if(starts[ids[mid]]<anchor) a=mid+1;
+    else b=mid;
+  }
+  for(U d=1;d<=512;++d) for(U dir=0;dir<2;++dir) {
+    const U i=dir?a-d:a+d;
+    if(i>=n) continue;
+    const A addr=starts[ids[i]];
+    const A dist=addr>anchor?addr-anchor:anchor-addr;
+    if(!dist || dist>262144) continue;
+    rows[used++]={addr,i+1<n?double(starts[ids[i+1]]-addr):0,dir,ids[i]};
+  }
+  return used;
+}
+
+extern "C" HEX_WASM_EXPORT("hex_auto_function_local")
+int32_t hex_auto_function_local(uint8_t* block,U bytes,U n,U name_length) {
+  if(!valid(block,bytes) || n>1024) return -1;
+  Memory mem{block,bytes};
+  auto* rows=mem.take<LocalRow>(n);
+  auto* name=mem.take<C>(name_length);
+  if(!rows || !name) return -1;
+  const auto root=library_root({name,name_length});
+  U crossings[2]={};
+  for(U i=0;i<n;++i) {
+    auto& row=rows[i];
+    const auto* symbol=mem.take<C>(row.length);
+    if(!symbol || row.direction>1) return -1;
+    row.selected=0;
+    if(crossings[row.direction]>=2) continue;
+    if(row.length) {
+      if(!same_library(root,library_root({symbol,row.length}))) ++crossings[row.direction];
+    } else if(!row.excluded) {
+      if(!(row.size>0)) row.size=row.fallback;
+      row.selected=row.size>=512;
+    }
+  }
+  return 0;
 }

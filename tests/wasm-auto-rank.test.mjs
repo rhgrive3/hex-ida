@@ -349,3 +349,160 @@ test('large automatic labels retain exact native ordering and sample the same 12
   assert.equal(actual.refs.length,1200);
   assert.equal(actual.result.matchedStringsComplete,false);
 });
+
+test('automatic function evidence rejects diagnostic and resource names in native code and keeps the most exclusive labels', async () => {
+  const {autoFunctions,autoLocationSeeds} = await import('../js/analysis/auto-function-wasm.js');
+  const {exclusiveLR} = await import('../js/evidence.js');
+  const texts = ['<TAG> ERROR score', 'score.png', 'bad.cpp:48', 'score[index]', '使いますか？',
+    'https://a/b', 'Warning: %d', 'void updateScore(int)', 'SIGNAL(score(int))', '1counter()',
+    '-[Player score]', '/score[i]/g', 'score = %d', '%%d', 'Score: %d', 'ポイント × %1$#x',
+    '得点を計算', '得点を表示します', 'assertion failed', 'score / 10', 'Coin count', '[tag] Score %d'];
+  const calls = getWasmCallCount('auto_function_labels');
+  const api = autoFunctions({functionCount:1000}, goalFromPreset('score'), []);
+  for (const text of texts) {
+    const c = api.build({addr:1n,strings:[{text,users:1,score:1}]});
+    assert.equal(c.evidence[0]?.lr || 0,exclusiveLR(1000,1,1,text),text);
+  }
+  const strings = ['Score 1','Score 2','Score 1','Score 3','Score 4','Score 5']
+    .map((text,i) => ({text,users:i===0?2:1,score:1}));
+  const hit = api.build({addr:1n,strings,name:'addScore',reasons:[
+    {code:'numeric',points:13},{code:'numeric',points:15},{code:'ignored',points:50},
+  ]});
+  assert.deepEqual(hit.evidence.map(e => e.detail?.text || e.code),
+    ['fn-numeric','Score 2','Score 3','Score 4','Score 5','fn-name-exact']);
+  assert.equal(getWasmCallCount('auto_function_labels'),calls+texts.length+1);
+  const ranked = ['system','ads','crypto','purchase','analytics','ui','test',null,null,null,null,null,null,null,null,null]
+    .map((kind,i) => ({addr:BigInt(i),vendor:kind?{kind}:null}));
+  for (const {id} of GOALS) {
+    assert.deepEqual(autoLocationSeeds(goalFromPreset(id),ranked),
+      ranked.filter(c => !vendorConflicts(id,c.vendor)).slice(0,8),id);
+  }
+  assert.throws(() => mode('js', () => api.build({addr:1n,strings})),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('automatic caller expansion preserves proven edges, write priority, hop attenuation, duplicate suppression and partial reasons', async () => {
+  const {pinpointFunction} = await import('../js/pinpoint/location-function.js');
+  const {autoEvidence} = await import('../js/analysis/auto-fusion-wasm.js');
+  const base = 0xf000000000000000n;
+  const ranked = [{addr:base,name:'addScore',strings:[{text:'Score: %d',users:1,score:1}],
+    reasons:[{code:'string-ref',points:24,detail:{text:'Score: %d'}}]}];
+  const program = {
+    callersOf:addr => [addr,addr+1n,{addr:addr+2n,kind:'tail',site:addr+7n}],
+    indirectCallersOf:addr => [{addr:addr+3n,kind:'address-taken'},{addr:addr+2n,kind:'candidate'}],
+    functionRange:start => ({start,end:start+4n}),
+    statsOf:start => ({total:4,store:0,atomic:Number(start%3n===0n)}),
+  };
+  const before = getWasmCallCount('auto_function');
+  const view = r => [r.verdict,r.completeness,r.candidates.map(c => [c.addr,c.hop,c.edgeKind,c.hasWriteStats,
+    c.isStringRelay,c.hasExpandedCallers,c.evidence.map(e => [e.code,e.strength,e.lr,e.detail])])];
+  for (const {id} of GOALS) {
+    const opts = {ranked,program,callerNodeBudget:5,goal:goalFromPreset(id),limit:20,
+      shapeIndex:{byGoal:()=>[]},autoEvidence};
+    const actual = await pinpointFunction({...opts,autoWasm:true});
+    assert.deepEqual(view(actual),view(await pinpointFunction(opts)),id);
+    assert.equal(actual.candidates.length,6);
+    assert.equal(actual.partialReason,'caller-node-budget');
+    assert.equal(actual.candidates.find(c => c.addr===base+2n).edgeKind,'tail');
+  }
+  assert.ok(getWasmCallCount('auto_function')>before);
+});
+
+test('automatic VA-locality expansion sorts full-width addresses and stops after two unrelated named symbols', async () => {
+  const {pinpointFunction} = await import('../js/pinpoint/location-function.js');
+  const {autoEvidence} = await import('../js/analysis/auto-fusion-wasm.js');
+  const base = 0xdeadbeeffffff800n;
+  const offsets = [2048n,-2048n,1024n,0n,3072n,4096n,5120n];
+  const opts = {goal:goalFromPreset('score'),autoEvidence,shapeIndex:{byGoal:()=>[]},
+    ranked:[{addr:base,name:'Score',reasons:[{code:'name-match',points:18}]}],
+    symbols:{functionStarts:offsets.map(d => base+d),nameAt:a => [2048n,4096n].includes(a-base)?'Other':null},
+    program:{functionRange:start => ({start,end:start+(start===base?16n:1024n)}),calleesOf:()=>[base]}};
+  const before = getWasmCallCount('auto_function_local');
+  const actual = await pinpointFunction({...opts,autoWasm:true});
+  const manual = await pinpointFunction(opts);
+  const view = r => r.candidates.map(c => [c.addr,c.evidence.map(e => [e.code,e.strength,e.detail])]);
+  assert.deepEqual(view(actual),view(manual));
+  assert.equal(actual.candidates.length,4);
+  assert.ok(!actual.candidates.some(c => c.addr===base+5120n));
+  assert.equal(getWasmCallCount('auto_function_local'),before+1);
+});
+
+test('automatic ranking samples globally across transfer boundaries and resolves distant symbol aliases before capping', async () => {
+  const {pick,makePick} = await import('../js/analysis/auto-rank-score.js');
+  const before = getWasmCallCount('auto_rank_sample');
+  const n = 110001;
+  const match = {effectiveScore:1,score:1,diagFactor:1,flags:5};
+  const rows = Array.from({length:n},(_,i) => {
+    const a = BigInt((i*371)%n);
+    return makePick(a,a,'coin',match,i);
+  });
+  rows.push({...rows[3]});
+  const labels = pick(rows,0,128);
+  assert.equal(labels.all.length,n);
+  assert.equal(labels.selected.length,1200);
+  assert.equal(labels.capped,true);
+  for (let i=0;i<n;++i) assert.equal(labels.all[i].addr,BigInt(i));
+  for (let i=0;i<1200;++i) {
+    const expected=i<600?i:600+Math.floor(((i-600)*2+1)*(n-600)/1200);
+    assert.equal(labels.selected[i].addr,BigInt(expected));
+  }
+  const symbols = Array.from({length:600},(_,i) => {
+    const a=BigInt(i);
+    return makePick(a,a,'x'.repeat(8000)+String(i).padStart(3,'0'),match,i,i===599?1:0);
+  });
+  symbols.push(makePick(9999n,500n,'Coin',{...match,score:2},500));
+  const ranked = pick(symbols,1,0);
+  assert.equal(ranked.selected.length,401);
+  assert.equal(ranked.selected[0].addr,9999n);
+  assert.equal(ranked.selected[0].weight,50);
+  assert.equal(ranked.selected.at(-1).addr,599n);
+  assert.equal(getWasmCallCount('auto_rank_sample'),before+2);
+});
+
+test('automatic RTTI keeps inherited slots, pure virtual holes and shared owners in the native index', async () => {
+  const {resolveStrippedCxxRtti} = await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase = 0x100000000n, dataVa = imageBase+0x20000n;
+  const dataBytes = new Uint8Array(2048), dv = new DataView(dataBytes.buffer);
+  const bind = 1n<<63n;
+  const vtables = ['4Base','7Derived','5Other'].map((name,i) => {
+    const offset = 32*i;
+    dataBytes.set(new TextEncoder().encode(name),offset);
+    dv.setBigUint64(256+offset,bind|1n,true);
+    dv.setBigUint64(264+offset,0x20000n+BigInt(offset),true);
+    if (i===1) dv.setBigUint64(272+offset,0x20100n,true);
+    dv.setBigUint64(512+offset,i===2?0x2020n:0x2010n,true);
+    dv.setBigUint64(520+offset,bind|64n,true);
+    dv.setBigUint64(528+offset,i===0?0x2040n:0x2020n,true);
+    return {va:dataVa+BigInt(512+offset),entryCount:3,hasRtti:true,rttiVa:dataVa+BigInt(256+offset),encoding:'chained_offset'};
+  });
+  const opts = {imageBase,dataVa,dataBytes,vtables,textLo:imageBase+0x1000n,textHi:imageBase+0x4000n,pointerFormat:6};
+  const domains = ['auto_rtti_type','auto_rtti_name','auto_rtti_bases','auto_rtti_slots','auto_rtti_index','auto_rtti_owners'];
+  const counts = domains.map(getWasmCallCount);
+  const manual = resolveStrippedCxxRtti(opts);
+  const actual = resolveStrippedCxxRtti({...opts,autoWasm:true});
+  assert.deepEqual(actual.classes.map(c => [c.className,c.baseClassNames,c.methods]),
+    manual.classes.map(c => [c.className,c.baseClassNames,c.methods]));
+  assert.equal(actual.byFunction.get(imageBase+0x2010n).primaryOwner,'Base');
+  assert.equal(actual.byFunction.get(imageBase+0x2040n).slotIndex,2);
+  assert.deepEqual(actual.byFunction.get(imageBase+0x2020n).sharedOwners,['Derived','Other']);
+  for (const [i,d] of domains.entries()) assert.ok(getWasmCallCount(d)>counts[i],d);
+  assert.throws(() => mode('js', () => resolveStrippedCxxRtti({...opts,autoWasm:true})),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('automatic vtable scanner carries ADRP over a chunk boundary, then clears it for the next function', async () => {
+  const {resolveVtableRefOwners} = await import('../js/analysis/cxx/vtable-ref-resolver.js');
+  const boundary = 256*1024;
+  const textVa = 0x100000000n, second = textVa+BigInt(boundary+4);
+  const codeBytes = new Uint8Array(boundary+8), dv = new DataView(codeBytes.buffer);
+  const va = textVa+BigInt(boundary-4096+256);
+  dv.setUint32(boundary-4,0x90000008,true); // ADRP x8, current page
+  dv.setUint32(boundary,0x91040109,true); // ADD x9, x8, #256
+  dv.setUint32(boundary+4,0x91040109,true);
+  const opts = {autoWasm:true,codeBytes,textVa,functions:[second,textVa,second],
+    cxxRtti:{classes:[{className:'Wallet',vtableVas:[{va}]}],byFunction:new Map()}};
+  const before = getWasmCallCount('auto_vtable_refs');
+  const result = resolveVtableRefOwners(opts);
+  assert.deepEqual([...result.addedByFunction.keys()],[textVa]);
+  assert.equal(result.addedByFunction.get(textVa).primaryOwner,'Wallet');
+  assert.ok(getWasmCallCount('auto_vtable_refs')>=before+3);
+  assert.throws(() => mode('js', () => resolveVtableRefOwners(opts)),{code:'AUTO_WASM_REQUIRED'});
+});

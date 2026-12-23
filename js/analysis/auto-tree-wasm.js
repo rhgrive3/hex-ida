@@ -234,7 +234,7 @@ function finish(nodes, parents, unclassified) {
       for (const va of node.functionAddrs) sortRows.push({ va, group: i });
       node.functionAddrs.length = 0;
     }
-    if (node.childFolderIds.length > 1) node.childFolderIds = lexical(node.childFolderIds);
+    if (node.childFolderIds.length > 1) node.childFolderIds = sortedWords(node.childFolderIds);
   });
   const sorted = ordered(sortRows, 4);
   const vas = new BigUint64Array(sorted.buffer, sorted.byteOffset, sorted.length / 2);
@@ -243,4 +243,647 @@ function finish(nodes, parents, unclassified) {
   nodes.forEach((node, i) => { node.functionCount = out[2 * i + 1]; });
 }
 
-export const autoTree = Object.freeze({ policy, split, common, anchor, place, finish });
+export const autoTree = Object.freeze({ policy, split, common, anchor, place, finish, semantic, unified, preferenceGate, preferenceScores });
+
+// Host references (metadata objects, string values, BigInt addresses) stay
+// in the caller's table. A zero handle denotes an absent value.
+function dictionary() {
+  const values = [null], keys = new Map();
+  function id(text) {
+    if (typeof text !== 'string' || !text) return 0;
+    if (!keys.has(text)) { keys.set(text, values.length); values.push(text); }
+    return keys.get(text);
+  }
+  return { id, values };
+}
+
+function selectLabels(groups, mode) {
+  const width = 4 + [24, 12, 12, 8, 16][mode], results = [];
+  for (let base = 0; base < groups.length;) {
+    const names = dictionary();
+    let count = 0, units = 0;
+    while (count < 2048 && base + count < groups.length && units < 180000) {
+      const [excluded, candidates] = groups[base + count++];
+      units += excluded.length + candidates.length;
+    }
+    const header = count * width;
+    const ids = [], input = new Uint32Array(header);
+    for (let i = 0; i < count; ++i) {
+      const [excluded, candidates] = groups[base + i];
+      input[i * width] = ids.length;
+      input[i * width + 1] = excluded.length;
+      input[i * width + 2] = candidates.length;
+      for (const text of excluded) ids.push(names.id(text));
+      for (const text of candidates) ids.push(names.id(text));
+    }
+    const block = new Uint32Array(header + ids.length);
+    block.set(input);
+    block.set(ids, header);
+    const out = call(block, 10, count, ids.length, mode, header);
+    for (let i = 0; i < count; ++i) {
+      const start = i * width + 4;
+      results.push(Array.from(out.subarray(start, start + out[start - 1]), h => names.values[h]));
+    }
+    base += count;
+  }
+  return results;
+}
+
+function metadata(unified, rtti, raw, tags) {
+  const keys = new Set(raw.keys()), names = dictionary();
+  for (const va of unified.keys()) keys.add(va);
+  for (const va of rtti.keys()) keys.add(va);
+  const addresses = Array.from(keys), records = new Map(), xrefs = new Map();
+  for (let base = 0; base < keys.size; base += 8192) {
+    const n = Math.min(keys.size - base, 8192), input = new Uint32Array(n * 16), group = [];
+    for (let i = 0; i < n; ++i) {
+      const va = addresses[base + i], x = raw.get(va), p = i * 16;
+      const refs = [unified.get(va), rtti.get(va), x?.cxxClass];
+      group.push(refs);
+      input[p] = names.id(refs[0]?.className);
+      input[p + 1] = names.id(refs[1]?.primaryOwner);
+      input[p + 2] = names.id(refs[2]?.primaryOwner);
+      for (let j = 0; j < 3; ++j) {
+        input[p + 3 + j] = Number(Number.isInteger(refs[j]?.slotIndex));
+        input[p + 6 + j] = Number(!!refs[j]?.isShared);
+      }
+      input[p + 9] = Number(Array.isArray(x?.tags) && x.tags.some(tag => tags.has(tag)));
+      input[p + 10] = Number(!!x && !!unified._hasCompleteOwnerAndSlot?.(va));
+      input[p + 11] = Number(!!refs[2]);
+    }
+    const out = call(input, 8, n);
+    for (let i = 0; i < n; ++i) {
+      const va = addresses[base + i], p = i * 16, refs = group[i];
+      const record = {
+        owner: names.values[out[p + 12]], slot: refs[out[p + 13] - 1]?.slotIndex ?? null,
+        shared: !!out[p + 14], write: !!out[p + 9],
+        sharedOwners: refs.find(ref => Array.isArray(ref?.sharedOwners))?.sharedOwners ?? [],
+      };
+      records.set(va, record);
+      if (out[p + 15]) xrefs.set(va, record);
+    }
+  }
+  return { records, xrefs };
+}
+
+// Carry the caller cap and collected names across arbitrarily many windows.
+// The output map follows the first *accepted* edge, relevant to maxFunctions.
+function callerOwners(graph, records) {
+  const result = new Map();
+  if (!graph) return result;
+  const names = dictionary(), state = new Map();
+  const keys = new Map(), links = [];
+  function flush() {
+    if (!links.length) return;
+    const size = keys.size * 10, input = new Uint32Array(size + links.length);
+    for (const [va, slot] of keys) {
+      const prior = state.get(va);
+      if (prior) input.set(prior, slot * 10);
+    }
+    input.set(links, size);
+    const out = call(input, 11, keys.size, links.length / 2);
+    const addrs = Array.from(keys.keys());
+    for (let j = size; j < out.length; j += 2)
+      if (out[j + 1]) result.set(addrs[out[j]], null);
+    for (const [va, slot] of keys) {
+      const p = slot * 10, row = out.subarray(p, p + 10);
+      state.set(va, row);
+      if (row[1]) result.set(va, Array.from(row.subarray(2, 2 + row[1]), h => names.values[h]));
+    }
+    keys.clear();
+    links.length = 0;
+  }
+  function write(from, to) {
+    if (from == null || to == null || from === to) return;
+    if (!keys.has(to)) keys.set(to, keys.size);
+    links.push(keys.get(to), names.id(records.get(from)?.owner?.trim()));
+    if (links.length >= 32768) flush();
+  }
+  if (graph instanceof Map) {
+    for (const [from, rows] of graph) {
+      if (!(Array.isArray(rows) || rows instanceof Set)) continue;
+      for (const to of new Set(Array.from(rows, va => address(va)))) write(address(from), to);
+    }
+  } else if (graph.nodes && graph.edgeSrc && graph.edgeDst) {
+    for (let i = 0; i < Math.min(graph.edgeSrc.length, graph.edgeDst.length); ++i)
+      write(address(graph.nodes[graph.edgeSrc[i]]), address(graph.nodes[graph.edgeDst[i]]));
+  }
+  flush();
+  return result;
+}
+
+function readRmw(o, intervals) {
+  const hits = [], sites = [];
+  for (const source of [o.rmw, o.x86Rmw]) {
+    for (const hit of (Array.isArray(source) ? source : source?.hits ?? [])) {
+      if (!hit || typeof hit !== 'object') continue;
+      const entry = { va: address(hit.fnVa ?? hit.addr ?? hit.funcVa), hit };
+      hits.push(entry);
+      if (entry.va == null) {
+        const off = address(hit.loadOff ?? hit.storeOff ?? hit.arithOff);
+        if (off != null) sites.push({ off, hit: entry });
+      }
+    }
+  }
+  resolveSites(sites, { functions: intervals, textVa: o.textVa }, (va, entry) => { entry.va = va; });
+  const result = new Map();
+  for (let base = 0; base < hits.length; base += 32768) {
+    const ids = new Map(), rows = [];
+    for (const { va, hit } of hits.slice(base, base + 32768)) {
+      if (va == null) continue;
+      if (!ids.has(va)) ids.set(va, ids.size);
+      rows.push(ids.get(va), Number(!!hit.clamped));
+    }
+    if (!rows.length) continue;
+    const data = new Uint32Array(ids.size * 2 + rows.length);
+    for (const [va, i] of ids) {
+      data[i * 2] = result.get(va)?.count;
+      data[i * 2 + 1] = Number(result.get(va)?.clamped);
+    }
+    data.set(rows, ids.size * 2);
+    const out = call(data, 12, ids.size, rows.length / 2);
+    for (const [va, i] of ids) result.set(va, { count: out[i * 2], clamped: !!out[i * 2 + 1] });
+  }
+  return result;
+}
+
+function masks(patterns, values) {
+  const texts = Array.from(new Set(values));
+  const lookup = new Map();
+  for (const hit of matches(patterns, texts)) {
+    const key = texts[hit.index];
+    lookup.set(key, (lookup.get(key) || 0) | (1 << hit.id));
+  }
+  return Uint32Array.from(values, value => lookup.get(value) || 0);
+}
+
+function subjectMasks(dict, inputs) {
+  return masks(dict.subjects.map(x => x.re), transform(inputs, 5));
+}
+
+function semantic(o, env) {
+  const { unified, rtti, folders, nodes, locality, strings, apis, hints, intervals, dict, view } = env;
+  const { maxFunctions } = policy(o);
+  const { records, xrefs } = metadata(unified, rtti, env.xrefs, dict.tags);
+  const rmw = readRmw(o, intervals);
+  const callers = callerOwners(o.callgraph, records);
+  const rawPool = new Map();
+  for (const [va, list] of strings) {
+    const owner = records.get(va)?.owner;
+    if (!owner || !list.length) continue;
+    if (!rawPool.has(owner)) rawPool.set(owner, []);
+    const pool = rawPool.get(owner);
+    for (const text of list) pool.push(text);
+    // REG-AUTO-POOL: append subsequent windows to the selected prefix.
+    // For stable first-unique selection, dropped keys can never re-enter.
+    if (pool.length >= 8192) rawPool.set(owner, selectLabels([[[], pool]], 0)[0]);
+  }
+  const pools = new Map();
+  const selected = selectLabels(Array.from(rawPool.values(), list => [[], list]), 0);
+  Array.from(rawPool.keys()).forEach((key, i) => pools.set(key, selected[i]));
+
+  const order = new Set();
+  function enqueue(keys) {
+    for (const va of keys) {
+      if (order.size >= maxFunctions) break;
+      if (va != null) order.add(va);
+    }
+  }
+  for (const input of [rmw, strings, apis, hints, xrefs, callers]) enqueue(input.keys());
+  if (nodes) for (const node of nodes.values()) {
+    if (node?.id === 'root' || node?.id === 'Unclassified' ||
+        ['unclassified', 'cxx-rtti', 'objc', 'swift'].includes(node?.source)) continue;
+    if (Array.isArray(node?.functionAddrs)) enqueue(node.functionAddrs);
+  }
+  enqueue(unified.keys());
+  enqueue(rtti.keys());
+  if (locality) enqueue(locality.keys());
+  const unclassified = nodes?.get('Unclassified')?.functionAddrs;
+  const lazy = [];
+  if (Array.isArray(unclassified)) {
+    for (const va of sortedVas(new Set(unclassified))) {
+      if (order.size >= maxFunctions) break;
+      if (!order.has(va)) { order.add(va); lazy.push(va); }
+    }
+  }
+  if (order.size < folders.size) enqueue(folders.keys());
+  let functionListFallback = false;
+  function list(rows) {
+    if (!rows?.length) return;
+    for (const entry of rows) {
+      if (order.size >= maxFunctions) break;
+      const va = address(entry?.start ?? entry?.va ?? entry?.addr ?? entry?.address ?? entry);
+      if (va != null) order.add(va);
+    }
+  }
+  if (env.hasRmwInput) list(intervals);
+  else if (o.functions) {
+    if (Array.isArray(o.functions) || ArrayBuffer.isView(o.functions)) list(o.functions);
+    else {
+      list(o.functions.symbols?.funcs);
+      list(o.functions.funcs);
+      if (Array.isArray(o.functions.functions)) list(o.functions.functions);
+      else if (typeof o.functions.functionList === 'function') {
+        try { list(o.functions.functionList(null, maxFunctions)); }
+        catch (error) {
+          if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+          functionListFallback = true;
+        }
+      }
+    }
+  }
+  for (const va of lazy) order.delete(va);
+  const all = Array.from(order);
+  const owners = new Set(), labels = new Set(), paths = new Set(), apiNames = new Set();
+  for (const va of all) {
+    const owner = records.get(va)?.owner, path = nodes?.get(folders.get(va))?.fullPath;
+    if (owner) { owners.add(owner); labels.add(owner); }
+    if (path) paths.add(path);
+    for (const s of strings.get(va) || []) labels.add(s);
+    for (const s of apis.get(va) || []) { labels.add(s); apiNames.add(s); }
+  }
+  for (const owner of owners) for (const s of pools.get(owner) ?? []) labels.add(s);
+  const ownerNames = Array.from(owners);
+  const segments = transform(ownerNames, 6, Array.from(dict.generic).join('|'));
+  const ownerMask = subjectMasks(dict, segments);
+  const subjects = new Map(ownerNames.map((name, i) => [name, { raw: segments[i], mask: ownerMask[i] }]));
+  const pathNames = Array.from(paths);
+  const roleNames = transform(pathNames, 7, Array.from(dict.folderSubjects.keys()).join('|'));
+  const roles = new Map(pathNames.map((path, i) => [path, dict.folderSubjects.get(roleNames[i].toLowerCase())]));
+  const saves = new Set(), apiTexts = Array.from(apiNames);
+  for (const hit of matches([dict.purposes[2]], apiTexts)) saves.add(apiTexts[hit.index]);
+  const labelsList = Array.from(labels), markers = new Map(), namespaces = new Map();
+  for (const hit of matches(dict.crypto.map(x => x.re), labelsList)) {
+    const text = labelsList[hit.index];
+    if (!markers.has(text)) markers.set(text, []);
+    markers.get(text).push(dict.crypto[hit.id].label ?? hit.term);
+    if (hit.id === 0) namespaces.set(text, hit.term);
+  }
+
+  const byFunction = new view.Map(view.empty, view.low);
+  const totals = new Uint32Array(4);
+  totals[0] = lazy.length;
+  const medium = new Map();
+  const empty = view.empty.ownStrings;
+  for (let base = 0; base < all.length; base += 2048) {
+    const addresses = all.slice(base, base + 2048), n = addresses.length;
+    const siblings = selectLabels(addresses.map(va => [strings.get(va) ?? empty,
+      pools.get(records.get(va)?.owner) ?? empty]), 1);
+    const evidence = addresses.map((va, i) => {
+      const owner = records.get(va)?.owner;
+      const own = strings.get(va) ?? empty, api = apis.get(va) ?? empty;
+      const types = [...(hints.get(va) ?? empty), ...(markers.get(owner) ?? empty)];
+      for (const text of own) for (const hit of markers.get(text) ?? empty) types.push(hit);
+      for (const text of api) for (const hit of markers.get(text) ?? empty) types.push(hit);
+      for (const text of siblings[i]) types.push(namespaces.get(text));
+      return { own, api, types, owner, node: nodes?.get(folders.get(va)) };
+    });
+    const types = selectLabels(evidence.map(x => [[], x.types]), 2);
+    const text = evidence.map(x => x.own.join(' ') + ' ' + x.api.join(' '));
+    const purposes = masks(dict.purposes, text.concat(siblings.map(row => row.join(' '))));
+    const ownMasks = purposes.subarray(0, n), siblingMasks = purposes.subarray(n);
+    const subjectsMask = subjectMasks(dict, text);
+    const input = new Uint32Array(4 + n * 24);
+    input.set(totals);
+    addresses.forEach((va, i) => {
+      const { own, api, owner, node } = evidence[i], rec = records.get(va);
+      const local = locality ? locality.has(va) :
+        ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
+      input.set([
+        Number(!!owner), SOURCE.indexOf(node?.source || ''),
+        KIND.indexOf(node?.kind), Number(local), own.length, api.length, types[i].length,
+        Number(rec?.write || api.some(name => saves.has(name))),
+        rmw.get(va)?.count ?? 0, Number(rmw.get(va)?.clamped), Number(xrefs.has(va) || callers.has(va)),
+        siblings[i].length, siblingMasks[i], ownMasks[i], subjects.get(owner)?.mask ?? subjectsMask[i],
+        Number(roles.has(node?.fullPath) && !!roles.get(node?.fullPath)),
+      ], 4 + i * 24);
+      input[4 + i * 24 + 23] = Number(rec?.shared);
+    });
+    const out = call(input, 9, n);
+    totals.set(out.subarray(0, 4));
+    addresses.forEach((va, i) => {
+      const p = 4 + i * 24;
+      const { own, api, owner, node } = evidence[i], rec = records.get(va);
+      const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][out[p + 16]];
+      const actions = [dict.actions[out[p + 17]], dict.actions[out[p + 18]]].filter(Boolean);
+      let subject = dict.subjects[out[p + 21] - 1] ?? dict.data;
+      if (out[p + 19] === 2) subject = roles.get(path);
+      else if (out[p + 19] === 1 && !out[p + 21]) {
+        const raw = subjects.get(owner)?.raw;
+        if (raw) subject = { ja: raw, en: view.identifier(raw) };
+      }
+      const write = !!out[p + 20], callerOwners = callers.get(va) ?? empty;
+      const noEvidence = !own.length && !api.length && !write && !types[i].length &&
+        !siblings[i].length && !callerOwners.length;
+      const details = noEvidence ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings[i],
+        cryptoTypes: types[i], writesGlobalSingleton: write, callerOwners };
+      const key = noEvidence && owner && confidence === 'medium' ? owner : null;
+      let naming = key && medium.get(key);
+      if (!naming) {
+        naming = view.format(subject, actions, confidence, owner, path, own, siblings[i],
+          api, types[i], write, rmw.get(va), callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
+        if (key) medium.set(key, naming);
+      }
+      const slot = out[p + 22] ? null : rec?.slot ?? null;
+      byFunction._superSet(va, new view.Card(va, owner ?? null, path, slot, details, naming));
+    });
+  }
+  if (lazy.length) byFunction._unclassifiedAddrs = lazy;
+  return { byFunction, stats: {
+    totalScored: byFunction.size, highCount: totals[2], mediumCount: totals[1], lowCount: totals[0],
+    elapsedMs: Math.round((view.now() - env.started) * 100) / 100,
+    ...(functionListFallback ? { functionListFallback: true } : {}),
+  } };
+}
+
+// Class names are unique wire keys. Only retire the prefix that is known to
+// precede both remaining runs, even for a large table of long C++ templates.
+function sortedWords(source) {
+  const keys = Array.from(source);
+  if (keys.length < 2) return keys;
+  function endOfBatch(list, start) {
+    let stop = start, units = 0;
+    while (stop < list.length && stop < start + 8192 && units < 240000) units += list[stop++].length;
+    return stop;
+  }
+  function merge(a, b) {
+    let i = 0, j = 0;
+    const result = [], left = new Set(a);
+    while (i < a.length && j < b.length) {
+      const u = endOfBatch(a, i), v = endOfBatch(b, j);
+      const sorted = lexical(a.slice(i, u).concat(b.slice(j, v)));
+      for (const item of sorted) {
+        result.push(item);
+        if (left.has(item)) ++i;
+        else ++j;
+        if (i === u || j === v) break;
+      }
+    }
+    return result.concat(a.slice(i), b.slice(j));
+  }
+  let runs = [];
+  for (let i = 0; i < keys.length;) {
+    const end = endOfBatch(keys, i);
+    runs.push(lexical(keys.slice(i, end)));
+    i = end;
+  }
+  while (runs.length > 1) {
+    const next = [];
+    for (let i = 0; i < runs.length; i += 2)
+      next.push(i + 1 < runs.length ? merge(runs[i], runs[i + 1]) : runs[i]);
+    runs = next;
+  }
+  return runs[0];
+}
+
+function unified() {
+  const languages = ['', 'symbol', 'swift', 'objc', 'cpp'];
+  const policy = call(new Uint32Array(8), 15);
+  const queue = [];
+  function parts(text, delim) {
+    const result = transform([text], delim === '.' ? 9 : 8)[0];
+    return result ? result.split('\0') : [];
+  }
+  function words(raw) {
+    const items = new Set();
+    for (const word of Array.isArray(raw) ? raw : []) {
+      if (typeof word === 'string' && word.trim()) items.add(word.trim());
+    }
+    return sortedWords(items);
+  }
+  function flush() {
+    if (!queue.length) return;
+    const keys = new Map(), groups = [], rows = [];
+    function write(map, entry, accept) {
+      if (!keys.has(map)) keys.set(map, new Map());
+      const handles = keys.get(map);
+      const va = entry.va;
+      if (!handles.has(va)) {
+        handles.set(va, groups.length);
+        groups.push({ map, va, value: map.get(va) });
+      }
+      rows.push({ key: handles.get(va), entry, accept });
+    }
+    for (const entry of queue) {
+      if (!entry.rec.methodsByAddr) entry.rec.methodsByAddr = new Map();
+      write(entry.rec.methodsByAddr, entry, true);
+      write(entry.map, entry, entry.primary);
+    }
+    const data = new Uint32Array(rows.length * 10 + groups.length * 4);
+    const numbers = new Float64Array(data.buffer);
+    groups.forEach(({ value }, i) => {
+      const pos = rows.length * 10 + i * 4;
+      data[pos] = value ? languages.indexOf(value.language) : 0;
+      data[pos + 1] = Number(value?.methodName != null);
+      data[pos + 2] = Number(value?.slotIndex != null);
+      data[pos + 3] = Number(value?.isShared);
+    });
+    rows.forEach(({ key, entry, accept }, i) => {
+      const p = i * 10;
+      numbers[i * 5] = typeof entry.slot === 'number' ? entry.slot : NaN;
+      data[p + 2] = key;
+      data[p + 3] = languages.indexOf(entry.rec.language);
+      data[p + 4] = Number(!!entry.name);
+      data[p + 5] = Number(entry.shared);
+      data[p + 6] = entry.owners.length;
+      data[p + 7] = Number(accept);
+    });
+    const out = call(data, 13, rows.length, groups.length);
+    rows.forEach(({ key, entry }, i) => {
+      const mask = out[i * 10 + 8];
+      if (!(mask & 23)) return;
+      const slot = groups[key], previous = slot.value, cls = entry.rec;
+      const owners = previous?.sharedOwners ?? [];
+      const value = {
+        fnVa: entry.va, classId: mask & 1 ? cls.id : previous.classId,
+        className: mask & 1 ? cls.className : previous.className,
+        language: mask & 1 ? cls.language : previous.language,
+        methodName: mask & 2 ? entry.name : previous?.methodName ?? null,
+        slotIndex: mask & 4 ? entry.slot : previous?.slotIndex ?? null,
+        isShared: mask & 16 ? !!(mask & 8) : previous.isShared,
+        sharedOwners: mask & 32 ? sortedWords(new Set([...owners, ...entry.owners])) : owners,
+      };
+      slot.value = value;
+      slot.map.set(entry.va, value);
+    });
+    queue.length = 0;
+  }
+  function register(map, rec, va, name, slot, shared, owners, primary) {
+    queue.push({ map, rec, va, name, slot, shared, owners, primary });
+    if (queue.length === 4096) flush();
+  }
+  function backing(links, getClass) {
+    const pending = [], incomplete = new Set();
+    let total = 0;
+    function drain() {
+      if (!pending.length) return;
+      const input = new Uint32Array(2 + pending.length * 8);
+      input[0] = total;
+      const slots = new Float64Array(input.buffer);
+      pending.forEach(({ slot, rec, shared, owners, vtable }, i) => {
+        slots[1 + i * 4] = typeof slot === 'number' ? slot : NaN;
+        const pos = 2 + 8 * i;
+        input[pos + 2] = Number(!!rec);
+        input[pos + 3] = Number(shared);
+        input[pos + 4] = owners?.length ? words(owners).length : 0;
+        input[pos + 5] = Number(vtable);
+        input[pos + 6] = Number(!!rec?._lazyCxxClsList);
+      });
+      const out = call(input, 14, pending.length);
+      total = out[0];
+      pending.forEach(({ va, rec, slot, shared, owners }, i) => {
+        const flags = out[9 + i * 8];
+        if (flags & 1) incomplete.add(va);
+        if (flags & 2) {
+          if (!rec._lazyExtraCxx) rec._lazyExtraCxx = [];
+          rec._lazyExtraCxx.push({ fnVa: va, slotIndex: slot, isShared: shared, sharedOwners: owners });
+        }
+      });
+      pending.length = 0;
+    }
+    links._forEachPrimaryDetailed((va, name, _, slot, shared, owners, vtable) => {
+      const rec = typeof name === 'string' && name.trim() ? getClass(name.trim()) : null;
+      pending.push({ va, rec, slot, shared, owners, vtable });
+      if (pending.length === 8192) drain();
+    });
+    drain();
+    return { total, incomplete: incomplete.size ? incomplete : null };
+  }
+  function symbols(entries, visit) {
+    const text = transform(entries.map(row => row.name), 10);
+    text.forEach((value, i) => {
+      if (!value) return;
+      const [cls, method] = value.slice(1).split('\0');
+      visit(entries[i].va, value[0] === 'o' ? 'objc' : 'symbol', cls, method);
+    });
+  }
+  function stats(classes, partial) {
+    const data = new Uint32Array(classes.length + 8);
+    data[1] = partial.length;
+    classes.forEach((cls, i) => { data[i + 8] = languages.indexOf(cls.language); });
+    const out = call(data, 15, classes.length);
+    return { completeness: out[0] ? 'complete' : 'partial', swiftClasses: out[2], objcClasses: out[3], cppClasses: out[4] };
+  }
+  function sortedMethods(map) {
+    return sortedVas(map.keys()).map(va => map.get(va));
+  }
+  return { parts, words, sortedWords, sortedMethods, register, flush, backing, symbols, stats, symbolLimit: policy[5] };
+}
+
+function preferenceGate(policy, local, goal) {
+  const rows = Array.isArray(local?.candidates) ? local.candidates : [];
+  const input = new Uint32Array(8 + Math.min(rows.length, 401));
+  input[0] = ['legacy', 'object-context-v4'].indexOf(policy) + 1;
+  input[1] = ['confirmed', 'likely'].indexOf(local?.verdict) + 1;
+  input[2] = Number(!!goal?.expects?.store);
+  input[3] = ['increase', 'decrease', 'set'].indexOf(goal?.query?.action) + 1;
+  for (let i = 8; i < input.length; ++i) {
+    const candidate = rows[i - 8];
+    input[i] = Number(candidate?.source === 'cxx') + 2 * Number(candidate?.anonymous === true)
+      + 4 * Number(!!candidate?.askedByName);
+  }
+  const result = call(input, 16, input.length - 8);
+  return { eligible: !!result[4], store: !!result[5] };
+}
+
+function demangle(name) {
+  if (!name.startsWith('_Z') && !name.startsWith('__Z')) return name;
+  const bytes = new TextEncoder().encode(name);
+  return requireAutoBatch('auto_tree.cxx', 'hex_demangle_symbol', bytes.length + 16388, (fn, memory, ptr) => {
+    const start = ptr + 4, dest = start + bytes.length;
+    new Uint8Array(memory, start, bytes.length).set(bytes);
+    const status = fn(start, bytes.length, dest, 16384, ptr);
+    // Unrecognized or over-limit names retain their literal binary spelling.
+    if (status !== 0) return name;
+    const size = new Uint32Array(memory, ptr, 1)[0];
+    return size < 16384 ? new TextDecoder().decode(new Uint8Array(memory, dest, size)) : null;
+  });
+}
+
+function queryTerms(query, labels, mode) {
+  const [asked, ...terms] = transform([String(query ?? ''), ...labels], mode);
+  const keys = dictionary();
+  for (const word of asked.split('\0')) keys.id(word);
+  const result = new Map();
+  const codes = new Map(keys.values.map((term, i) => [term, i]));
+  labels.forEach((text, i) => result.set(text, terms[i].split('\0').map(w => codes.get(w) ?? 0)));
+  return result;
+}
+
+function tokenHits(rows) {
+  const result = [];
+  for (let base = 0; base < rows.length;) {
+    let n = 0;
+    const ids = [], table = [];
+    while (base + n < rows.length && n < 4096 && ids.length < 240000) {
+      const [exclude, terms] = rows[base + n++];
+      table.push(ids.length, exclude.length, terms.length, 0);
+      ids.push(...exclude, ...terms);
+    }
+    const input = new Uint32Array(table.length + ids.length);
+    input.set(table);
+    input.set(ids, table.length);
+    const out = call(input, 17, n, ids.length, 0, table.length);
+    for (let i = 0; i < n; ++i) result.push(out[i * 4 + 3]);
+    base += n;
+  }
+  return result;
+}
+
+function preferenceScores(query, views, objectMode, store, mutator) {
+  const classes = views.map(view => view.className || ''), owners = transform(classes, 14);
+  const names = new Set(), contexts = [];
+  for (const view of views) {
+    for (const ctx of (view.functionContexts ?? []).slice(0, 64)) {
+      names.add(ctx.name || '');
+      contexts.push(ctx);
+    }
+  }
+  const symbols = Array.from(names);
+  const methods = transform(symbols.map(demangle), 13);
+  const methodBySymbol = new Map(symbols.map((symbol, i) => [symbol, methods[i]]));
+  const mutators = new Set(matches([mutator], methods).map(hit => methods[hit.index]));
+  const plain = queryTerms(query, [...classes, ...methods], 11);
+  const objects = queryTerms(query, owners, 12);
+  const rows = [], functions = new Map(), labels = dictionary();
+  const table = new Uint32Array(4 + views.length * 10 + contexts.length * 6);
+  table[0] = Number(objectMode);
+  table[1] = Number(store);
+  const header = 4 + views.length * 10;
+  let cursor = 0;
+  views.forEach((view, i) => {
+    const p = 4 + 10 * i, group = (view.functionContexts ?? []).slice(0, 64);
+    table[p + 3] = Number(!!view.conflict);
+    table[p + 4] = cursor;
+    table[p + 5] = group.length;
+    table[p + 6] = labels.id(owners[i]);
+    table[p + 7] = labels.id('~' + owners[i]);
+    rows.push([[], objects.get(owners[i]), p + 1], [[], plain.get(classes[i]), p + 2]);
+    for (const ctx of group) {
+      const pos = header + cursor++ * 6;
+      const method = methodBySymbol.get(ctx.name || '');
+      const key = classes[i] + '@' + (ctx.address || ctx.name || '');
+      if (!functions.has(key)) functions.set(key, functions.size);
+      table[pos] = functions.get(key);
+      table[pos + 1] = labels.id(method);
+      rows.push([plain.get(classes[i]), plain.get(method), pos + 2]);
+      const roles = ctx.accessRoles ?? [];
+      table[pos + 3] = Number(roles.includes('return-input')) | (Number(roles.includes('computed-return-input')) << 1)
+        | (Number(roles.includes('store-value')) << 2) | (Number(roles.includes('write')) << 3)
+        | (Number(!!ctx.writtenArgumentRegisters?.length) << 4) | (Number(mutators.has(method)) << 5);
+      table[pos + 4] = Number(ctx.returnedMemberCount === 1);
+      table[pos + 5] = Number(ctx.returnExpressionIncomplete === true);
+    }
+  });
+  tokenHits(rows).forEach((hits, i) => { table[rows[i][2]] = hits; });
+  const input = new Uint32Array(table.length + functions.size);
+  input.set(table);
+  const out = call(input, 18, views.length, contexts.length, functions.size, header);
+  const values = new Float64Array(out.buffer);
+  const scores = views.map((_, i) => {
+    const p = 4 + 10 * i, index = out[p];
+    return Object.freeze({ key: views[index].key, index, score: values[p / 2 + 4],
+      ...(objectMode ? { objectMatches: out[p + 1] } : {}) });
+  });
+  return { selected: !!out[2], decisive: !!out[3], scores };
+}

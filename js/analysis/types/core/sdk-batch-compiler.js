@@ -720,11 +720,16 @@ export async function compileSdkBatch(inputs, {
       // compute the fallback basename only on an exact-path miss, so a
       // repeated exact include allocates no split array per occurrence.
       const deps = new Set();
+      // Only identical, already validated spellings can share resolution.
+      // Never normalize or collapse a new spelling before validation.
+      const validatedIncludes = new Set();
       for (const inc of parsed.includes) {
+        if (validatedIncludes.has(inc.path)) continue;
         const incCheck = validateSdkFilePath(inc.path);
         if (!incCheck.ok) {
           throw new Error(`Unsafe #include '${inc.path}' in '${f.path}': ${incCheck.error}`);
         }
+        validatedIncludes.add(inc.path);
         const resolved = byPath.has(incCheck.normalized)
           ? incCheck.normalized
           : byBasename.get(incCheck.normalized.split('/').pop());

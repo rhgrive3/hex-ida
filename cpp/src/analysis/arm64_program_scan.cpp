@@ -1010,6 +1010,10 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
 
 extern "C" {
 
+// Count-returning scan ABI (int32_t): non-negative is the exact number
+// of complete output records, including zero for a successful empty scan.
+// -1 rejects the entire batch (bad span, arguments, or capacity). The caller
+// must discard any partial output. Operations without a count use HexStatus.
 HEX_WASM_EXPORT("hex_arm64_scan_branches")
 int32_t hex_arm64_scan_branches(const uint32_t* words, uint32_t count, uint64_t base,
     uint32_t offset, uint32_t start, uint32_t end, uint32_t size, uint32_t* edges, uint32_t capacity) {

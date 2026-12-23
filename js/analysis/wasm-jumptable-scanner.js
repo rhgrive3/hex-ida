@@ -6,6 +6,7 @@
  * bounds checks (`cmp` + `b.hi`/`b.hs`), indexed table loads, relative target
  * additions, and PC-relative table virtual addresses (`adrp`+`add` / `adr`).
  */
+import { autoMerge, JUMP } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
@@ -493,8 +494,9 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
   return results;
 }
 
-function runChunkedScan(u8, baseTextVa, maxOut, effectiveChunkSize, scanChunkFn) {
+function runChunkedScan(u8, baseTextVa, maxOut, effectiveChunkSize, scanChunkFn, autoWasm=false) {
   const byBrOff = new Map();
+  const raw = autoWasm ? [] : null;
   let truncated = false;
   const effOverlap = effectiveChunkSize > OVERLAP
     ? OVERLAP
@@ -544,6 +546,7 @@ function runChunkedScan(u8, baseTextVa, maxOut, effectiveChunkSize, scanChunkFn)
         hasTableVa: h.hasTableVa,
         flags: h.flags,
       };
+      if (raw) { raw.push(merged); continue; }
       const prev = byBrOff.get(absBrOff);
       if (!prev || popcount8(merged.flags) > popcount8(prev.flags)) {
         byBrOff.set(absBrOff, merged);
@@ -563,7 +566,7 @@ function runChunkedScan(u8, baseTextVa, maxOut, effectiveChunkSize, scanChunkFn)
     chunkStart = chunkEnd - effOverlap;
   }
 
-  const tables = Array.from(byBrOff.values()).sort((a, b) => a.brOff - b.brOff);
+  const tables = raw ? autoMerge(raw, JUMP) : Array.from(byBrOff.values()).sort((a, b) => a.brOff - b.brOff);
   if (tables.length > maxOut) {
     tables.length = maxOut;
     truncated = true;
@@ -634,6 +637,7 @@ export function scanArm64JumpTables(bytes, opts = {}) {
         maxOutVal,
         effectiveChunkSize,
         (slice, va, limit) => scanChunkWasm(ex, slice, va, limit),
+        opts.autoWasm,
       );
       recordWasmCall('jumptable_scanner');
       return { tables, engine: 'wasm', truncated, unsupportedArch: false };

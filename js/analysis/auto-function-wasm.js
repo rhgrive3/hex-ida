@@ -20,7 +20,7 @@ const structure = ['fn-writes-field', 'fn-field-rmw-clamped', 'fn-field-rmw', 'f
 const kinds = ['', 'direct', 'indirect-resolved', 'tail'];
 const W = 16;
 const mode = { reasons:0, seeds:1, frontier:2, admission:3, edges:4, expanded:5,
-  verify:6, relay:7, anchors:8, shapes:9, strengths:10, location:11, ranked:12 };
+  verify:6, relay:7, anchors:8, shapes:9, strengths:10, location:11, ranked:12, thin:13, local:14 };
 
 // Scratch is never live across a ProgramIndex query, owner lookup or evidence
 // factory call. The indirection vector carries native selections and ordering.
@@ -165,7 +165,7 @@ export function autoFunctions(o, goal, ranked) {
   const inputs = batch(mode.ranked,ranked.map(c => [+(c?.addr != null)])).selected.map(({i}) => ranked[i]);
   preload(inputs.map(c => c.name));
   function build(c) {
-    const ev = [], owner = o.fields ? o.fields.ownerOf(c.addr) : null;
+    const ev = [], owner = o.fields ? o.autoEvidence.location.ownerOf(o.fields,c.addr) : null;
     const name = c.name || null;
     preload([name]);
     const details = names.get(name);
@@ -192,7 +192,7 @@ export function autoFunctions(o, goal, ranked) {
     return {key:c.addr.toString(),kind:'function',addr:c.addr,name,owner,stats:c.stats || null,strings,
       evidence:ev,verifications:[],updates:[],fusion:null};
   }
-  return {build,inputs,universe,preload,verify,relay,strengths,shapeSeeds,callers};
+  return {build,inputs,universe,preload,verify,relay,strengths,shapeSeeds,callers,localCores};
 }
 
 // ProgramIndex owns the adjacency lists and their work budget. Keep those
@@ -301,4 +301,86 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
 export function autoLocationSeeds(goal, ranked) {
   const flags = goalFlags(goal,null,presetScopeLexicon.values.has(goal.id));
   return batch(mode.location,ranked.map(c => [encodeVendor(c?.vendor)]),[flags]).selected.map(({i}) => ranked[i]);
+}
+
+function windowRows(starts, anchor) {
+  const n = starts.length, size = n*16+1024*24;
+  return requireAutoBatch('auto_function_window','hex_auto_function_window',size,(run,buffer,ptr) => {
+    new BigUint64Array(buffer,ptr,n).set(starts);
+    const count = run(ptr,size,n,anchor);
+    if (count<0 || count>1024) return null;
+    const view = new DataView(buffer,ptr+16*n);
+    return Array.from({length:count},(_,i) => ({
+      addr:view.getBigUint64(i*24,true),fallback:view.getFloat64(i*24+8,true),
+      direction:view.getUint32(i*24+16,true),
+    }));
+  });
+}
+function localRows(rows, anchor) {
+  const n = rows.length;
+  const size = n*32 + 2*rows.reduce((len,row) => len+row.name.length,anchor.length);
+  if (!n) return [];
+  return requireAutoBatch('auto_function_local','hex_auto_function_local',size,(run,buffer,ptr) => {
+    const view = new DataView(buffer,ptr,size);
+    const units = new Uint16Array(buffer,ptr+32*n);
+    let at = 0;
+    const put = s => { for (let i=0;i<s.length;++i) units[at++] = s.charCodeAt(i); };
+    put(anchor);
+    rows.forEach((row,i) => {
+      const p = i*32;
+      view.setFloat64(p,row.size,true);
+      view.setFloat64(p+8,row.fallback,true);
+      view.setUint32(p+16,row.direction,true);
+      view.setUint32(p+20,row.name.length,true);
+      view.setUint32(p+24,+row.excluded,true);
+      put(row.name);
+    });
+    if (run(ptr,size,n,anchor.length)) return null;
+    const out = [];
+    for (let i=0;i<n;++i) {
+      if (view.getUint32(i*32+28,true)) out.push({i,size:view.getFloat64(i*32,true)});
+    }
+    return out;
+  });
+}
+
+function localCores(candidates, o) {
+  const {program,symbols} = o;
+  const anchors = batch(mode.anchors,candidates.map(c => [+!!c.name,bits(c)])).selected;
+  if (!anchors.length) return [];
+  const list = symbols.functionStarts ?? symbols.funcs ?? symbols.listFunctions?.() ?? [];
+  const starts = [];
+  for (const item of list) {
+    const va = address(item?.start ?? item);
+    if (va != null && va>=0n && va<=0xffffffffffffffffn) starts.push(va);
+  }
+  if (!starts.length) return [];
+  const excluded = new Set(candidates.map(c => c.key));
+  function info(addr) {
+    const range = program.functionRange?.(addr);
+    const size = range?.start!=null && range?.end!=null ? Number(range.end-range.start) : 0;
+    return {range,size};
+  }
+  function calleeCount(row,limit) {
+    return row.size>0 ? program.calleesOf?.(row.range.start,row.range.end,limit)?.length || 0 : 0;
+  }
+  const wrappers = anchors.map(({i}) => ({c:candidates[i],...info(candidates[i].addr)}));
+  const thin = batch(mode.thin,wrappers.map(row => [row.c.strings.length,row.size,calleeCount(row,5)]));
+  const candidatesByAddress = new Map(), all = [];
+  for (const {i} of thin.selected) {
+    const {c} = wrappers[i];
+    const neighbors = windowRows(starts,c.addr).map(row => ({
+      ...row,name:symbols.nameAt?.(row.addr) || '',excluded:excluded.has(row.addr.toString()),...info(row.addr),
+    }));
+    for (const {i:index,size} of localRows(neighbors,c.name)) {
+      const row = neighbors[index];
+      if (!candidatesByAddress.has(row.addr)) candidatesByAddress.set(row.addr,candidatesByAddress.size);
+      all.push({c,addr:row.addr,id:candidatesByAddress.get(row.addr),size,callees:calleeCount(row,200)});
+    }
+  }
+  const values = all.map(row => [row.id,row.size,row.callees,...columns(row.addr),...columns(row.c.addr)]);
+  return batch(mode.local,values).selected.map(({i,r}) => {
+    const {c,addr,size,callees} = all[i];
+    return {addr,strength:r[6],detail:{anchor:c.addr,anchorName:c.name,distKb:r[7],size,callees,via:'va-locality-core'}};
+  });
 }

@@ -2,6 +2,7 @@
  * Constant array / IEEE-754 float (f32/f64) table / strided struct ID table
  * scanner (WASM-accelerated with exact-parity JS fallback).
  */
+import { autoMerge, CONSTANT } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -334,7 +335,7 @@ function resolveChunkParams(chunkSizeOpt) {
   return { effChunkSize, effOverlap };
 }
 
-function runChunkedScan(u8, maxOut, effChunkSize, effOverlap, scanChunkFn) {
+function runChunkedScan(u8, maxOut, effChunkSize, effOverlap, scanChunkFn, autoWasm=false) {
   let truncated = false;
   const alignMask = ~7;
   const minBisectLen = Math.max((effOverlap * 4) & alignMask, 256);
@@ -383,7 +384,7 @@ function runChunkedScan(u8, maxOut, effChunkSize, effOverlap, scanChunkFn) {
       truncated = true;
       for (let i = 0; i < singleHits.length; i++) rawTables.push(singleHits[i]);
     }
-    const merged = mergeChunkTables(rawTables);
+    const merged = autoWasm ? autoMerge(rawTables, CONSTANT) : mergeChunkTables(rawTables);
     if (merged.length > maxOut) {
       merged.length = maxOut;
       truncated = true;
@@ -428,7 +429,7 @@ function runChunkedScan(u8, maxOut, effChunkSize, effOverlap, scanChunkFn) {
     chunkStart = chunkEnd - effOverlap;
   }
 
-  const merged = mergeChunkTables(rawTables);
+  const merged = autoWasm ? autoMerge(rawTables, CONSTANT) : mergeChunkTables(rawTables);
   if (merged.length > maxOut) {
     merged.length = maxOut;
     truncated = true;
@@ -455,7 +456,7 @@ export function scanConstTables(bytes, opts = {}) {
   if (ex) {
     try {
       const res = runChunkedScan(u8, maxOut, effChunkSize, effOverlap, (buf, start, len, limit) =>
-        scanChunkWasm(ex, buf, start, len, limit));
+        scanChunkWasm(ex, buf, start, len, limit), opts.autoWasm);
       recordWasmCall('const_table_scanner');
       return { tables: res.tables, engine: 'wasm', truncated: res.truncated };
     } catch (err) {

@@ -249,6 +249,17 @@ function analyzeActiveJs(numNodes, edgeSrc, edgeDst, numEdges) {
 
 export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
   const n = Number.isInteger(numNodes) && numNodes > 0 ? (numNodes >>> 0) : 0;
+  const rawE = edgeSrc && edgeDst
+    ? Math.min(edgeSrc.length >>> 0, edgeDst.length >>> 0)
+    : 0;
+
+  // The native Tarjan pass already ignores invalid endpoints and emits
+  // each isolated vertex as its own SCC. Keep original node IDs throughout.
+  if (opts.autoWasm && n) {
+    const column = a => a instanceof Uint32Array ? a.subarray(0,rawE)
+      : Uint32Array.from({length:rawE},(_,i)=>(a[i]>>>0)===a[i]?a[i]:0xffffffff);
+    return runMetrics(n,rawE,column(edgeSrc),column(edgeDst),opts);
+  }
   const finalScc = new Uint32Array(n);
   const finalRole = new Uint8Array(n);
   const finalScore = new Uint32Array(n);
@@ -257,10 +268,6 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
   if (n === 0) {
     return { scc: finalScc, role: finalRole, score: finalScore, engine: 'js', truncated: false };
   }
-
-  const rawE = edgeSrc && edgeDst
-    ? Math.min(edgeSrc.length >>> 0, edgeDst.length >>> 0)
-    : 0;
 
   // Common pre-processing: compress active nodes (appearing in valid edges) in ascending original ID order.
   const used = new Uint8Array(n);
@@ -308,6 +315,26 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
     }
   }
 
+  const {scc:activeScc, role:activeRole, score:activeScore, engine} =
+    runMetrics(activeN, activeE, compSrc, compDst, opts);
+  // Common post-processing: expand compressed results back to original node IDs.
+  for (let a = 0; a < activeN; a++) {
+    const orig = origId[a];
+    finalScc[orig] = origId[activeScc[a]];
+    finalRole[orig] = activeRole[a];
+    finalScore[orig] = activeScore[a];
+  }
+
+  return {
+    scc: finalScc,
+    role: finalRole,
+    score: finalScore,
+    engine,
+    truncated: false,
+  };
+}
+
+function runMetrics(activeN, activeE, compSrc, compDst, opts) {
   let activeScc = null;
   let activeRole = null;
   let activeScore = null;
@@ -467,19 +494,5 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
     activeScore = jsRes.score;
   }
 
-  // Common post-processing: expand compressed results back to original node IDs.
-  for (let a = 0; a < activeN; a++) {
-    const orig = origId[a];
-    finalScc[orig] = origId[activeScc[a]];
-    finalRole[orig] = activeRole[a];
-    finalScore[orig] = activeScore[a];
-  }
-
-  return {
-    scc: finalScc,
-    role: finalRole,
-    score: finalScore,
-    engine,
-    truncated: false,
-  };
+  return {scc:activeScc, role:activeRole, score:activeScore, engine, truncated:false};
 }

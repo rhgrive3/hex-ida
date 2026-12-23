@@ -1,0 +1,238 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildVirtualFolderTree, splitCppSegments, splitSwiftSegments } from '../js/analysis/virtual-tree.js';
+import { buildSemanticNames } from '../js/analysis/semantic-namer.js';
+import { normalizeUnifiedMetadata } from '../js/analysis/apple/unified-metadata-normalizer.js';
+import { autoTree } from '../js/analysis/auto-tree-wasm.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+
+const wasm = { autoWasm: true, autoTree };
+const base = 0xf100000000000000n;
+
+function stats(o) {
+  const { elapsedMs, ...data } = o.stats;
+  return data;
+}
+
+function checkTree(input) {
+  const expected = buildVirtualFolderTree(input), actual = buildVirtualFolderTree({ ...input, ...wasm });
+  assert.deepEqual(stats(actual), stats(expected));
+  assert.deepEqual(actual.nodes, expected.nodes);
+  assert.deepEqual(actual.vaLocalityByAddr, expected.vaLocalityByAddr);
+  assert.deepEqual(new Map(actual.functionToFolderId), new Map(expected.functionToFolderId));
+  return actual;
+}
+
+function checkNames(input) {
+  const expected = buildSemanticNames(input), actual = buildSemanticNames({ ...input, ...wasm });
+  assert.deepEqual(stats(actual), stats(expected));
+  for (const [va, card] of expected.byFunction) assert.deepEqual(actual.byFunction.get(va), card, 'card at ' + va);
+  return actual;
+}
+
+test('WASM namespace split preserves C++ operators, nested templates, Swift names and truncation', () => {
+  for (const text of ['::A:: X<int, Foo::Bar>::operator<<:: C', 'F::operator<=>::a', 'A::operator ->*::z',
+    'Swift.A<net.Box<Leaf.X>>.Z', ':: a:::: B ::', '', '猫::🐈::A::X', 'A.B<C.D>.E..G']) {
+    for (const depth of [1, 2, 3, 32]) {
+      assert.deepEqual(autoTree.split(text, depth), splitCppSegments(text, depth));
+      assert.deepEqual(autoTree.split(text, depth, true), splitSwiftSegments(text, depth));
+    }
+  }
+});
+
+test('WASM roles, module conflict, helper votes, duplicate calls and the 64-function locality boundary', () => {
+  const functions = Array.from({ length: 9000 }, (_, i) => base + 64n * BigInt(i));
+  const methods = [4070, 4135, 4201, 8170, 8200].map(i => [functions[i], { primaryOwner: i > 8192 ? 'A::Y' : 'A::X' }]);
+  const graph = {
+    nodes: functions, edgeSrc: Uint32Array.of(4070, 4070, 90, 91), edgeDst: Uint32Array.of(90, 90, 91, 92),
+  };
+  const input = {
+    functions, cxxRtti: { byFunction: new Map(methods) }, callgraph: graph,
+    stringsByFunc: new Map([
+      [functions[31], ['https://host/a.swift', '/Users/person/app/Module/include/z.cpp']],
+      [functions[32], ['src/Mod/A.cc', 'src/Other/C.cc', 'loadFile', 'https://host']],
+      [functions[33], ['build/src/constructor/main.c', 'anti_debug', 'ptrace']],
+      [functions[34], ['C:\\Windows\\source\\File\\M.cpp', 'Audio_Mixer']],
+      [functions[35], ['src/🎵/x.m', 'keychain', 'UIView']],
+    ]),
+    cocitationClusters: { clusters: [{ hubVa: functions[100], members: [functions[101]],
+      anchors: ['Function::App::LF::Core::Mission::lambda21'] }] },
+  };
+  const tree = checkTree(input);
+  assert.equal(tree.stats.vaLocalityClassCount, 64);
+  assert.equal(tree.stats.vaLocalityNamespaceCount, 29);
+  assert.equal(tree.functionToFolderId.get(functions[91]), 'A/X/helpers');
+  assert.equal(tree.functionToFolderId.get(functions[92]), 'Unclassified');
+  checkTree({ ...input, maxNodes: 4 });
+});
+
+test('WASM semantic cards preserve source precedence, class pools, confidence and both action slots', () => {
+  const owners = ['Game::Coin::Manager', 'App::UI::ShopDialog', 'A::Net::Wolf', 'A::Global', 'Core::System',
+    'Crypto::Value<int>', 'X::PlayerDB', 'Game::Quest', 'お金', 'Session.Auth.Login', 'C::Item::Data'];
+  const names = ['saveValue', 'SHA-256', 'iv1,', 'serialize', 'savefile', 'purchase', 'verify', 'KeyChain',
+    'HMAC', 'decrypt', 'attack_id', 'CCCrypt', 'Crypto::Member', 'socket', 'recv', 'render', 'health',
+    'cc_SHA256', 'ne', 'uiview', 'login', 'fwrite', 'Read', 'skill_value', 'commit', 'stage_start'];
+  const functions = Array.from({ length: 500 }, (_, i) => ({ start: base + 64n * BigInt(i), size: 48n }));
+  const at = i => functions[i].start;
+  const byFunction = new Map(), stringsByFunc = new Map(), apisByFunc = new Map(), xrefs = new Map();
+  const sources = [], destinations = [], hits = [];
+  for (let i = 0; i < functions.length; ++i) {
+    const va = at(i);
+    if (i % 4) byFunction.set(va, { primaryOwner: owners[i % owners.length], slotIndex: i });
+    if (i % 7 === 0) stringsByFunc.set(va, [names[i % names.length], names[(i * 3) % names.length]]);
+    if (i % 5 === 0) apisByFunc.set(va, [names[i % names.length]]);
+    if (i % 11 === 0) xrefs.set(va, { tags: ['singleton_write'], cxxClass: { primaryOwner: 'B', slotIndex: i + 1 } });
+    if (i % 17 === 0) hits.push({ loadOff: 64 * i + 4, clamped: i % 2 });
+    if (i % 3 === 0) { sources.push(i); destinations.push((i + 4) % functions.length); }
+  }
+  const data = { functions, textVa: base, cxxRtti: { byFunction }, stringsByFunc, apisByFunc,
+    callgraph: { nodes: functions.map(x => x.start), edgeSrc: sources, edgeDst: destinations },
+    xrefLinks: { byFunction: xrefs }, rmw: { hits } };
+  const virtualTree = checkTree(data);
+  for (const maxFunctions of [10, 200, 500, 1000]) checkNames({ ...data, virtualTree, maxFunctions });
+  checkNames({ ...data, virtualTree: null, rmw: null });
+});
+
+test('WASM tree rejects malformed records and cannot run automatically in JS mode', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
+  try {
+    for (let op = 1; op <= 18; ++op) {
+      assert.equal(ex.hex_auto_tree(ptr, 4, op, 0xffffffff, 0xffffffff, 0), -1);
+      assert.equal(ex.hex_auto_tree(ptr + 1, 16, op, 0, 0, 0), -1);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+  const saved = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    for (const fn of [buildVirtualFolderTree, buildSemanticNames, normalizeUnifiedMetadata]) {
+      assert.throws(() => fn({ autoWasm: true }), { code: 'AUTO_WASM_REQUIRED' });
+      assert.throws(() => fn(wasm), { code: 'AUTO_WASM_REQUIRED' });
+    }
+  } finally {
+    if (saved == null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = saved;
+  }
+});
+
+test('WASM unified methods preserve precedence, template paths, categories and duplicate binding across windows', () => {
+  const methods = Array.from({ length: 4300 }, (_, i) => ({ fnVa: base + BigInt(4300 - i), slotIndex: i }));
+  methods.push({ fnVa: base + 4300n, methodName: 'resolved', slotIndex: 9 });
+  const options = {
+    cxxRtti: { classes: [{ className: '内::Member<A::B(int, C::D)>::Class', methods,
+      baseClassNames: ['B', 'A', 'A'] }] },
+    objcModel: {
+      classes: [{ name: 'App', methods: [{ imp: base + 1n, selector: 'objcFromName:' }, { imp: base, selector: 'read' }] }],
+      methodsByIMP: new Map([[base, [{ className: 'App', selector: 'load' }, { className: 'Other', selector: 'other:' }]]]),
+    },
+    swiftModel: { types: [{ fullName: 'Swift.T<A.B>.Inner', methods: [{ fnVa: base + 1n, name: 'swift' }] }] },
+    symbols: [
+      { addr: base + 2n, name: 'Core::Handler::operator()(int)' }, { addr: base + 3n, name: 'sub_777' },
+      { addr: base + 4n, name: '-[NSObject(Category) viewDidLoad:]' }, { addr: base + 5n, name: 'plain' },
+    ],
+  };
+  const actual = normalizeUnifiedMetadata({ ...options, ...wasm });
+  assert.deepEqual(actual, normalizeUnifiedMetadata(options));
+  assert.equal(actual.methodsByFn.get(base + 2n).methodName, 'operator()');
+  assert.equal(actual.methodsByFn.get(base + 4n).methodName, '-viewDidLoad:');
+  assert.equal(actual.methodsByFn.get(base + 1n).language, 'cpp');
+  assert.equal(actual.methodsByFn.get(base + 4300n).methodName, 'resolved');
+});
+
+test('WASM unified backing counts unresolved and shared references, preserving lazy class APIs', () => {
+  const byFunction = new Map([
+    [base, { primaryOwner: 'A', slotIndex: 2, sharedOwners: [] }],
+    [base + 1n, { primaryOwner: 'B', slotIndex: -1, sharedOwners: ['B', 'C', 'B'] }],
+    [base + 2n, { primaryOwner: '', slotIndex: 0, sharedOwners: [] }],
+    [base + 3n, { primaryOwner: null, slotIndex: 0, sharedOwners: ['B', 'C'] }],
+  ]);
+  byFunction._forEachPrimaryDetailed = visit => {
+    for (const [va, link] of byFunction)
+      visit(va, link.primaryOwner, 0n, link.slotIndex, false, link.sharedOwners, false);
+  };
+  const data = { cxxRtti: { byFunction, classes: [{ className: 'A', methods: [{ fnVa: base }] }] } };
+  const actual = normalizeUnifiedMetadata({ ...data, ...wasm }), expected = normalizeUnifiedMetadata(data);
+  assert.deepEqual(actual.stats, expected.stats);
+  assert.deepEqual(new Map(actual.methodsByFn), new Map(expected.methodsByFn));
+  for (const [va] of byFunction)
+    assert.equal(actual.methodsByFn._hasCompleteOwnerAndSlot(va), expected.methodsByFn._hasCompleteOwnerAndSlot(va));
+  assert.deepEqual(actual.classes.map(x => x.methods), expected.classes.map(x => x.methods));
+});
+
+import { cxxSemanticScores, cxxObjectSemanticScores, compareCxxSemanticScores, withCxxSemanticPreference }
+  from '../js/analysis/query/cxx-semantic-preference.js';
+import { CxxMemberIndex } from '../js/analysis/cxx/member-index.js';
+import { createCppReceiverEvidence, createCppMemberEvidence } from '../js/analysis/cxx/object-evidence.js';
+import { pinpointField } from '../js/pinpoint.js';
+import { parseGoal } from '../js/goals.js';
+
+test('WASM object-context and legacy scores preserve fan-out, getter/setter damping and stable ties', () => {
+  const views = [
+    { key: 'a', source: 'cxx', className: 'Entity', functionContexts: [
+      { address: '1', name: '_ZNK6Entity11getMovementEv', accessRoles: ['comparison-input'] },
+    ] },
+    { key: 'b', source: 'cxx', className: 'Subtitles', functionContexts: [
+      { address: '2', name: '_ZNK9Subtitles10getEnabledEv', accessRoles: ['return-input'] },
+    ] },
+    { key: 'c', source: 'cxx', className: 'Game::SDLDevice', functionContexts: [
+      { address: '3', name: 'SDLDevice::readPlayers()', accessRoles: ['computed-return-input'], returnedMemberCount: 1 },
+      { address: '4', name: 'SDLDevice::setPlayer(bool)' },
+    ] },
+  ];
+  for (let i = 0; i < 14; ++i) views.push({
+    key: 'shared-' + i, source: 'cxx', className: 'Game::SDLDevice', conflict: i === 8,
+    functionContexts: [{ address: '4', name: 'SDLDevice::setPlayer(bool)' },
+      { address: '5', name: 'SDLDevice::readStars(int)', accessRoles: ['computed-return-input'],
+        returnedMemberCount: 1, returnExpressionIncomplete: true }],
+  });
+  for (const query of ['Which movement capabilities does this entity have enabled?', 'SDL Device player stars', 'No hits']) {
+    for (const object of [true, false]) for (const store of [true, false]) {
+      const goal = { expects: { store } };
+      const manual = (object ? cxxObjectSemanticScores : cxxSemanticScores)(query, views, { goal }).sort(compareCxxSemanticScores);
+      const result = autoTree.preferenceScores(query, views, object, store, /^set/i);
+      assert.deepEqual(result.scores, manual);
+    }
+  }
+});
+
+test('WASM member preference keeps canonical evidence and cannot promote a forged context', async () => {
+  const fields = new CxxMemberIndex();
+  for (const address of [0x1000n, 0x2000n]) {
+    const receiver = createCppReceiverEvidence({
+      functionId: 'method_' + address, functionAddress: address, canonicalValueId: 'arg0',
+      receiverRole: 'this', classIdentity: { kind: 'named', className: 'Thing' },
+      nonStaticProof: { rule: 'vtable-slot', isStatic: false },
+      abiBinding: { architecture: 'arm64', register: 'x0', argumentIndex: 0 },
+      snapshotId: 'object-test:0', completeness: 'complete',
+    });
+    const member = createCppMemberEvidence({
+      functionId: receiver.functionId, receiverDigest: receiver.digest, snapshotId: receiver.snapshotId,
+      offsetBytes: address === 0x1000n ? 8n : 12n, sizeBytes: 4,
+      category: 'int32', typeLabel: 'int32_t', rule: 'width-32', readCount: 1, writeCount: 0,
+    });
+    fields.publish({ receiver, members: [member] });
+  }
+  const options = { goal: parseGoal('speed'), cxxFields: fields, limit: 400,
+    symbols: { nameAt: va => va === 0x1000n ? '_ZN5Thing8getSpeedEv' : '_ZN5Thing8getColorEv' } };
+  const baseline = await pinpointField(options);
+  const policy = 'object-context-v4';
+  const preferred = withCxxSemanticPreference('speed', baseline, options.symbols, { ...wasm, policy });
+  assert.deepEqual(preferred, withCxxSemanticPreference('speed', baseline, options.symbols, { policy }));
+  assert.equal(preferred.top.offset, 8);
+  assert.equal(preferred.verdict, baseline.verdict);
+  const forged = { ...baseline, candidates: baseline.candidates.map(c => ({ ...c, field: { ...c.field } })) };
+  for (const original of [forged, { ...baseline, verdict: 'confirmed' }, { ...baseline, verdict: 'likely' }])
+    assert.equal(withCxxSemanticPreference('speed', original, options.symbols, { ...wasm, policy }), original);
+});
+
+test('REG-AUTO-POOL: a class can exceed one million input labels without losing a late sibling', () => {
+  const own = Array.from({ length: 16 }, (_, i) => 'Tag' + i);
+  const owner = { primaryOwner: 'App::Cache' };
+  const byFunction = new Map(), stringsByFunc = new Map();
+  for (let i = 0; i <= 65536; ++i) {
+    const va = BigInt(i);
+    byFunction.set(va, owner);
+    stringsByFunc.set(va, i === 65536 ? ['tail'] : own);
+  }
+  const card = checkNames({ maxFunctions: 1, cxxRtti: { byFunction }, stringsByFunc }).byFunction.get(0n);
+  assert.deepEqual(card.evidence.siblingStrings, ['tail']);
+});

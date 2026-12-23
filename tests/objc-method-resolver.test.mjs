@@ -1,7 +1,19 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { autoObjc } from '../js/analysis/auto-objc-wasm.js';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { resolveStrippedObjcMethods } from '../js/analysis/apple/objc-method-resolver.js';
+
+function compareResolution(input) {
+  const manual=resolveStrippedObjcMethods(input);
+  const before=getWasmCallCount('auto_objc');
+  const native=resolveStrippedObjcMethods({...input,autoWasm:true,autoObjc});
+  assert.equal(getWasmCallCount('auto_objc'),before+1);
+  native.stats.elapsedMs=manual.stats.elapsedMs;
+  assert.deepEqual(native,manual);
+  return manual;
+}
 
 function writeCString(buf, off, str) {
   for (let i = 0; i < str.length; i++) buf[off + i] = str.charCodeAt(i);
@@ -15,7 +27,7 @@ function encodeChainedOffset(va, imageBase) {
 describe('objc-method-resolver', () => {
   it('fails closed on null, undefined, or empty inputs', () => {
     for (const input of [undefined, null, {}, { image: { bytes: new Uint8Array(8), sections: [] } }]) {
-      const res = resolveStrippedObjcMethods(input);
+      const res = compareResolution(input);
       assert.equal(res.classes.length, 0);
       assert.equal(res.methodsByIMP.size, 0);
       assert.equal(res.completeness, 'complete');
@@ -143,7 +155,7 @@ describe('objc-method-resolver', () => {
       { name: '__objc_catlist', segment: '__DATA_CONST', address: catListVa, size: 8, fileOffset: catListOff, fileSize: 8 },
     ];
 
-    const res = resolveStrippedObjcMethods({
+    const res = compareResolution({
       image: { bytes, sections, imageBase },
       imageBase,
       textLo: textVa,
@@ -151,6 +163,12 @@ describe('objc-method-resolver', () => {
       ptrSize: 8,
     });
 
+    for (const pointerFormat of [1, 7, 9, 10, 12, null]) {
+      compareResolution({image:{bytes, sections, imageBase},pointerFormat});
+    }
+    const limited=compareResolution({image:{bytes,sections,imageBase},maxTotalMethods:1});
+    assert.equal(limited.truncated,true);
+    assert.equal(limited.methodsByIMP.size,1);
     assert.equal(res.completeness, 'complete');
     assert.equal(res.classes.length, 1);
     const cls = res.classes[0];
@@ -176,7 +194,7 @@ describe('objc-method-resolver', () => {
     dv.setBigUint64(0x3100 + 32, encodeChainedOffset(imageBase + 0x3000n, imageBase), true);
     dv.setBigUint64(0x3200, encodeChainedOffset(imageBase + 0x3100n, imageBase), true);
 
-    const res = resolveStrippedObjcMethods({
+    const res = compareResolution({
       image: {
         bytes,
         imageBase,

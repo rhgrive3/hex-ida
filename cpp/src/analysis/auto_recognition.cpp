@@ -147,7 +147,9 @@ HexStatus hex_auto_recognition(uint8_t* block, uint32_t bytes, uint32_t count) {
 }
 
 // Input: symbol and window end addresses followed by UTF-16 symbol names.
-// Output: nonnegative byte extent and optional Swift descriptor length.
+// Word 2 stores owner count in the high half and UTF-16 length in the low
+// half. Only a unique IMP owner may identify a class in a fingerprint.
+// Output: nonnegative extent, Swift descriptor length and unique-owner flag.
 extern "C" HEX_WASM_EXPORT("hex_auto_symbol_windows")
 HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
   const auto addr = reinterpret_cast<uintptr_t>(data);
@@ -164,8 +166,9 @@ HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
   unsigned remaining = (bytes - n*24)/2;
   for (unsigned i=0; i<n; ++i) {
     auto* r = data+3*i;
-    if (r[2] > remaining) return HEX_ERR_INVALID_ARG;
     const unsigned len = unsigned(r[2]);
+    if (len > remaining) return HEX_ERR_INVALID_ARG;
+    r[2] = (r[2] >> 32) == 1;
     unsigned j = len;
     while (j && p[j-1] >= '0' && p[j-1] <= '9') --j;
     bool method = j < len && j > 9 && Name{p,len}.at(j-9,"::method_",false);

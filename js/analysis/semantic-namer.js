@@ -1437,6 +1437,40 @@ export function buildSemanticNames(opts = {}) {
   const stringsMap = normalizeFuncMap(o.stringsByFunc, normalizeStringItems);
   const apisMap = normalizeFuncMap(o.apisByFunc, normalizeApiItems);
   const cryptoHintMap = ingestCryptoHints(o.cryptoHints);
+  const EMPTY_EVIDENCE = Object.freeze({
+    ownStrings: EMPTY_ARR,
+    siblingStrings: EMPTY_ARR,
+    apiCalls: EMPTY_ARR,
+    cryptoTypes: EMPTY_ARR,
+    writesGlobalSingleton: false,
+    callerOwners: EMPTY_ARR,
+  });
+  const DEFAULT_LOW_NAMING = Object.freeze({
+    labelJa: LOW_CONFIDENCE_LABEL_JA,
+    nameEn: null,
+    confidence: 'low',
+    reasons: Object.freeze(['直接的なクラス・文字列・API証拠が不足しているため推定を保留']),
+  });
+  if (o.autoWasm) {
+    if (!o.autoTree?.semantic)
+      throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（semantic names）'), { code: 'AUTO_WASM_REQUIRED' });
+    return o.autoTree.semantic(o, {
+      started, unified: unifiedMethods, rtti: rttiByFunc, folders: fnToFolderId, nodes: treeNodes,
+      locality: vaLocalityByAddr, strings: stringsMap, apis: apisMap, hints: cryptoHintMap, intervals,
+      xrefs: normalizeFuncMap(xrefLinks?.byFunction, null), hasRmwInput,
+      dict: {
+        tags: SINGLETON_WRITE_TAGS, subjects: SUBJECT_DICTIONARY, folderSubjects: ROLE_FOLDER_SUBJECTS,
+        generic: GENERIC_CLASS_SEGMENTS, crypto: CRYPTO_PATTERNS, data: DEFAULT_DATA_SUBJECT,
+        purposes: [ALL_PURPOSES_RE, VERIFY_RE, SAVE_RE, LOAD_RE, ENCRYPT_RE, NETWORK_RE, PURCHASE_RE, AUDIO_RE, UI_RE, MUTATE_RE],
+        actions: [null, ACTION_PURCHASE, ACTION_VERIFY, ACTION_CRYPTO, ACTION_SAVE, ACTION_UPDATE_CLAMPED,
+          ACTION_UPDATE, ACTION_LOAD, ACTION_NETWORK, ACTION_AUDIO, ACTION_UI],
+      },
+      view: {
+        Map: LazySemanticNameMap, Card: SemanticCard, empty: EMPTY_EVIDENCE, low: DEFAULT_LOW_NAMING,
+        format: formatNaming, identifier: sanitizeEnIdentifier, now: nowMs,
+      },
+    });
+  }
   const xrefByFunc = normalizeFilteredXrefMap(xrefLinks?.byFunction ?? null, unifiedMethods, rttiByFunc);
 
   const rmwByFunc = new Map();
@@ -1540,20 +1574,6 @@ export function buildSemanticNames(opts = {}) {
   };
 
   // 4. Score and generate FunctionEvidenceCard using hybrid 3-layer LazySemanticNameMap.
-  const EMPTY_EVIDENCE = Object.freeze({
-    ownStrings: EMPTY_ARR,
-    siblingStrings: EMPTY_ARR,
-    apiCalls: EMPTY_ARR,
-    cryptoTypes: EMPTY_ARR,
-    writesGlobalSingleton: false,
-    callerOwners: EMPTY_ARR,
-  });
-  const DEFAULT_LOW_NAMING = Object.freeze({
-    labelJa: LOW_CONFIDENCE_LABEL_JA,
-    nameEn: null,
-    confidence: 'low',
-    reasons: Object.freeze(['直接的なクラス・文字列・API証拠が不足しているため推定を保留']),
-  });
   const byFunction = new LazySemanticNameMap(EMPTY_EVIDENCE, DEFAULT_LOW_NAMING);
   let highCount = 0;
   let mediumCount = 0;

@@ -275,7 +275,7 @@ function functionRows(program, symbols, region) {
 
 const TOP = 728;
 function structuralFacts(list, program, symbols, region) {
-  const fast = region != null && program.symbols === symbols && typeof program._regionFor === 'function';
+  const fast = region != null && program?.symbols === symbols && !!program && typeof program._regionFor === 'function';
   const facts = [];
   let indices;
   for (let first = 0; first < list.length; first += 8192) {
@@ -402,4 +402,68 @@ export function autoNotable(program, symbols, region, recognition) {
     sampled: { value: !!(state[7] & 64) },
   });
   return out;
+}
+
+// Snapshot addresses before invoking the index. The maps here carry the
+// native dictionary IDs and per-function append positions across batches.
+export function autoStringsByFunction(program,strings) {
+  if (!program || !strings?.length || typeof program.functionsReferencing!=='function') return null;
+  const map=new Map();
+  for (let base=0;base<strings.length && base<100000;base+=4096) {
+    const block=strings.slice(base,base+4096);
+    const input=new Uint32Array(1+3*block.length);
+    const addresses=block.map(s=>summaryAddress(s?.addr));
+    for (const [i,s] of block.entries()) {
+      input[1+i*2]=+(addresses[i]!=null);
+      input[2+i*2]=typeof s?.text==='string'?s.text.length:0;
+    }
+    const queries=summaryBatch(14,input,block.length,base);
+    const slots=new Map(), hits=[];
+    for (let k=1;k<=queries[0];++k) {
+      const i=queries[k];
+      const refs=program.functionsReferencing(addresses[i],1n,16);
+      if (!Array.isArray(refs)) continue;
+      for (const [j,ref] of refs.slice(0,16).entries()) {
+        const addr=ref?.addr??ref;
+        if (typeof addr!=='bigint') continue;
+        if (!slots.has(addr)) slots.set(addr,slots.size);
+        hits.push({addr,j,i});
+      }
+    }
+    if (!hits.length) continue;
+    const users=new Uint32Array(1+hits.length*2+slots.size);
+    for (const [i,h] of hits.entries()) users.set([slots.get(h.addr),h.j],1+i*2);
+    for (const [key,id] of slots) users[1+hits.length*2+id]=map.get(key)?.length||0;
+    const selected=summaryBatch(15,users,hits.length,slots.size);
+    for (let k=1;k<=selected[0];++k) {
+      const {addr,i}=hits[selected[k]];
+      if (!map.has(addr)) map.set(addr,[]);
+      map.get(addr).push(block[i].text);
+    }
+  }
+  return map.size?map:null;
+}
+export function autoMutationSites(entries) {
+  const families=new Map(), sites=new Map(), rows=[];
+  for (const entry of entries) {
+    const owner=entry?.identity??null;
+    if (!families.has(owner)) families.set(owner,families.size);
+    for (const {addr} of entry?.sites||[]) {
+      if (addr==null) continue;
+      const key=String(addr);
+      if (!sites.has(key)) sites.set(key,sites.size);
+      rows.push({addr,family:families.get(owner),id:sites.get(key)});
+    }
+  }
+  const d=new Uint32Array(1+3*rows.length);
+  for (const [i,r] of rows.entries()) d.set([r.family,r.id],1+2*i);
+  const out=summaryBatch(16,d,rows.length);
+  return Array.from(out.subarray(1,1+out[0]),i=>({addr:rows[i].addr,kind:'store'}));
+}
+
+export function autoDeepUpdates(updates) {
+  const d=new Uint32Array(1+updates.length);
+  for (const [i,u] of updates.entries()) d[i+1]=+(u.kind==='compute-store');
+  const out=summaryBatch(17,d,updates.length);
+  return Array.from(out.subarray(1,1+out[0]),i=>updates[i]);
 }

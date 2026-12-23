@@ -122,3 +122,17 @@ test('automatic symbol windows and fingerprints retain UTF-16 names and reject d
     else globalThis.HEX_ENGINE = old;
   }
 });
+
+test('automatic recognition keeps a unique IMP owner and does not attribute a shared IMP', async () => {
+  const { autoSymbolWindows } = await import('../js/recognition/classifier.js');
+  const rows = [0,1,2,256].map((ownerCount,i) => ({
+    address:BigInt(i),windowEnd:BigInt(i+8),ownerCount,name:'Wallet::method_2',objc:{class:'Wallet'},
+  }));
+  autoSymbolWindows(rows);
+  assert.deepEqual(rows.map(r => r.objc.class),[undefined,'Wallet',undefined,undefined]);
+  for (const r of rows) {
+    assert.equal(r.size,8);
+    assert.equal(r.swift.typeDescriptor,'Wallet');
+    assert.equal('ownerCount' in r,false);
+  }
+});

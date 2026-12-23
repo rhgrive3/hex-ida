@@ -1060,7 +1060,7 @@
     {
       "path": "tests/deep-audit-track-04.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-fast"
     },
     {
       "path": "tests/deep-audit-track-05.test.mjs",
@@ -1194,6 +1194,11 @@
     },
     {
       "path": "tests/wasm-auto-summary.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-tree.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -19516,7 +19521,7 @@
     {
       "path": "tests/wave1-track-6.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wave1-track-7.test.mjs",

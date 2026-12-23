@@ -802,7 +802,9 @@ function batchedScanAccess(scanAccess, opts) {
       if (offKey == null || !state.scannedOffsets.has(offKey)) continue;
       const size = Number(item?.size) || 0;
       const compKey = size > 0 ? `${offKey}:${size}` : offKey;
-      const filtered = groupAt(groups, offKey).filter((site) => sizeMatches(site, size));
+      const sites = groupAt(groups, offKey);
+      const filtered = opts.autoWasm ? opts.autoEvidence.location.accessWidths(sites,size)
+        : sites.filter((site) => sizeMatches(site, size));
       out.set(compKey, filtered);
       if (compKey !== offKey && !out.has(offKey)) {
         out.set(offKey, filtered);
@@ -915,10 +917,12 @@ function shapeMutationSites(shapes, offset) {
 function hydrateShapeChangeSites(pin, opts) {
   if (pin?.top?.source === 'cxx') return pin;
   if (!pin?.top || opts?.shapes == null || pin.changeSites?.length) return pin;
-  const sites = shapeMutationSites(opts.shapes, pin.top.offset);
+  const sites = opts.autoWasm
+    ? opts.autoMutationSites(entriesAtOffset(opts.shapes, Number(pin.top.offset)))
+    : shapeMutationSites(opts.shapes, pin.top.offset);
   if (!sites.length) return pin;
   const className = pin.kind === 'field' ? pin.top.className : null;
-  const grouped = groupSites(sites, opts.program || null, opts.fields || null, className);
+  const grouped = (opts.autoWasm ? opts.autoEvidence.location.groupSites : groupSites)(sites, opts.program || null, opts.fields || null, className);
   pin.top.sites = grouped;
   pin.top.siteCount = sites.length;
   pin.changeSites = grouped;
@@ -942,7 +946,10 @@ export async function pinpointField(opts = {}) {
     return applyBudgetExceededMetadata(coreResult, budgetTracker);
   }
   const preferred = opts.binaryContextPreference === true
-    ? withCxxSemanticPreference(opts.goal?.text, coreResult, opts.symbols, { policy: opts.cxxSemanticPolicy || 'object-context-v4', goal: opts.goal })
+    ? withCxxSemanticPreference(opts.goal?.text, coreResult, opts.symbols, {
+        policy: opts.cxxSemanticPolicy || 'object-context-v4', goal: opts.goal,
+        autoWasm: opts.autoWasm, autoTree: opts.autoWasm ? (await import('./analysis/auto-tree-wasm.js')).autoTree : null,
+      })
     : coreResult;
   const hydrated = hydrateShapeChangeSites({ ...preferred, candidates: preferred.candidates.slice(0, requestedLimit) }, opts);
   return applyBudgetExceededMetadata(hydrated, budgetTracker);

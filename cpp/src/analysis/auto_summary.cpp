@@ -315,6 +315,47 @@ bool notable(uint32_t* buf, unsigned size, unsigned count) {
   return true;
 }
 
+// The host exposes an address index via functionsReferencing. Retain its
+// insertion order, with independent caps on strings, users and labels.
+bool strings_for_functions(uint32_t* buf,unsigned size,unsigned n,unsigned base) {
+  if (n>4096 || size!=1+3*n) return false;
+  unsigned count=0;
+  for (unsigned i=0;i<n && base<100000 && i<100000-base;++i) {
+    if (buf[1+2*i] && buf[2+2*i]>=3) buf[1+count++]=i;
+  }
+  buf[0]=count;
+  return true;
+}
+bool string_users(uint32_t* buf,unsigned size,unsigned n,unsigned keys) {
+  if (n>65536 || keys>n || size!=1+2*n+keys) return false;
+  auto* counts=buf+1+2*n;
+  unsigned count=0;
+  for (unsigned i=0;i<n;++i) {
+    const unsigned id=buf[1+2*i];
+    if (id>=keys) return false;
+    if (buf[2+2*i]<16 && counts[id]<16) {
+      ++counts[id];
+      buf[1+count++]=i;
+    }
+  }
+  buf[0]=count;
+  return true;
+}
+bool mutation_sites(uint32_t* buf,unsigned size,unsigned n) {
+  if (n>65536 || size!=1+3*n) return false;
+  auto* seen=buf+1+2*n;
+  __builtin_memset(seen,0,4*n);
+  unsigned count=0;
+  const unsigned family=n ? buf[1] : 0;
+  for (unsigned i=0;i<n;++i) {
+    if (buf[1+2*i]!=family) { count=0; break; }
+    const unsigned key=buf[2+2*i];
+    if (key>=n) return false;
+    if (!seen[key]) { seen[key]=1; buf[1+count++]=i; }
+  }
+  buf[0]=count;
+  return true;
+}
 }  // namespace hex::summary
 
 extern "C" HEX_WASM_EXPORT("hex_auto_summary")
@@ -345,6 +386,16 @@ int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
     case 10: ok = string_map(buf,size,count,base); break;
     case 11: ok = classify(buf,size,count,base,mode); break;
     case 12: ok = class_groups(buf,size,count); break;
+    case 14: ok = strings_for_functions(buf,size,count,base); break;
+    case 15: ok = string_users(buf,size,count,base); break;
+    case 16: ok = mutation_sites(buf,size,count); break;
+    case 17:
+      if (count==size-1) {
+        unsigned kept=0;
+        for (unsigned i=0;i<count;++i) if (!buf[i+1]) buf[++kept]=i;
+        buf[0]=kept; ok=true;
+      }
+      break;
     case 13: ok = order_classes(buf,size,count,base,mode); break;
   }
   return ok ? 0 : -1;

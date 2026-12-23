@@ -90,6 +90,64 @@ void split_name(Text s, Writer& out, bool swift, U max_depth) {
   }
 }
 
+void qualified(Text s, Writer& out, bool swift, bool as_symbol) {
+  U angle=0, parens=0, start=0, count=0, separator=0;
+  for (U i=0;i<=s.n;++i) {
+    if (s[i]=='<') ++angle;
+    else if (s[i]=='>' && angle) --angle;
+    else if (s[i]=='(') ++parens;
+    else if (s[i]==')' && parens) --parens;
+    if (i==s.n || (count<31 && !angle && !parens && (swift ? s[i]=='.' : at(s,i,lit(u"::"))))) {
+      const auto part=trim(s.slice(start,i));
+      if (part.n) {
+        if (count++) {
+          separator=out.used;
+          if (as_symbol) out.add(lit(u"::")); else out.p[out.used++]=0;
+        }
+        out.add(part);
+      }
+      if (!swift) ++i;
+      start=i+1;
+    }
+  }
+  if (as_symbol) {
+    if (count<2) out.used=0;
+    else {
+      out.p[separator]=0;
+      for (U j=separator+1;j+1<out.used;++j) out.p[j]=out.p[j+1];
+      --out.used;
+    }
+  }
+}
+
+// Recognize a complete Objective-C method spelling, including an optional
+// category. A partial match must not consume an unrelated C++ symbol.
+bool objc_symbol(Text s, Writer& out) {
+  if (s.n<6 || !in(s[0],lit(u"+-")) || s[1]!='[' || s[s.n-1]!=']') return false;
+  U i=2;
+  while (i<s.n && !space(s[i]) && !in(s[i],lit(u"]()"))) ++i;
+  if (i==2) return false;
+  auto cls=s.slice(2,i);
+  if (s[i]=='(') {
+    while (i<s.n && s[i]!=')') ++i;
+    if (i>=s.n) return false;
+    ++i;
+  }
+  if (!space(s[i])) return false;
+  while (i<s.n-2 && space(s[i])) ++i;
+  if (i>=s.n-1 || find(s,lit(u"]"),i)!=s.n-1) return false;
+  out.p[out.used++]='o'; out.add(cls); out.p[out.used++]=0;
+  out.p[out.used++]=s[0]; out.add(s.slice(i,s.n-1));
+  return true;
+}
+void symbol(Text s,Writer& out) {
+  if (objc_symbol(s,out) || find(s,lit(u"::"))==none) return;
+  const auto op=find(s,lit(u"operator()"));
+  const auto split=find(s,lit(u"("),op==none?0:op+10);
+  out.p[out.used++]='s';
+  qualified(split ? trim(s.slice(0,split)):s,out,false,true);
+}
+
 void cluster_label(Text s, Writer& out) {
   U start=0;
   if (at(s,0,lit(u"Function::"))) {
@@ -137,6 +195,41 @@ Text subject(Text s, Text generic) {
 
 // Each text record owns two output units per input unit and four spare
 // units. No data-dependent write can reach another record.
+// Match the published V2 and V3 query vocabularies. V3 separates the last
+// capital of an acronym before applying the 4,096 UTF-16 input ceiling.
+void tokens(Text s, Writer& out, bool recovery) {
+  U start=0, used=0;
+  auto close=[&]() {
+    const auto candidate=Text{out.p+start,out.used-start};
+    if (candidate.n<2 || listed(candidate,lit(u"a|an|and|are|as|at|be|being|by|current|field|find|for|from|has|have|in|is|it|member|of|on|or|stored|that|the|this|to|used|value|what|where|which|with"),false)) {
+      out.used=start;
+      return;
+    }
+    if (candidate.n>4 && candidate[candidate.n-1]=='s' && candidate[candidate.n-2]!='s') --out.used;
+    out.p[out.used++]=0;
+    start=out.used;
+  };
+  for (U j=0;j<s.n && used<4096;++j,++used) {
+    const C c=s[j], prev=j?s[j-1]:C(0);
+    if (upper(c) && (lower(prev) || digit(prev))) close();
+    else if (recovery && upper(prev) && upper(c) && lower(s[j+1])) {
+      close();
+      if (++used>=4096) break;
+    }
+    if (upper(c) || lower(c) || (digit(c) && out.used>start)) out.p[out.used++]=fold(c);
+    else if (c==0x212a) out.p[out.used++]='k';
+    else if (c==0x130) { out.p[out.used++]='i'; close(); }
+    else close();
+  }
+  close();
+  if (out.used) --out.used;
+}
+
+Text leaf(Text s) {
+  U from=0;
+  for (U j=0;j+1<s.n;++j) if (s[j]==':' && s[j+1]==':') { from=j+2; ++j; }
+  return s.slice(from);
+}
 bool transform(U* p, U words, U n, U mode, U limit) {
   if (n>words/2) return false;
   auto* base=reinterpret_cast<C*>(p+2*n);
@@ -166,7 +259,12 @@ bool transform(U* p, U words, U n, U mode, U limit) {
         if (listed(part,dictionary)) { out.add(part); break; }
         if (j) --j;
       }
-    } else return false;
+    } else if (mode==8 || mode==9) qualified(s,out,mode==9,false);
+    else if (mode==10) symbol(trim(s),out);
+    else if (mode==11 || mode==12) tokens(s,out,mode==12);
+    else if (mode==13) out.add(leaf(s.slice(0,find(s,lit(u"(")))));
+    else if (mode==14) out.add(leaf(s));
+    else return false;
     p[2*i+1]=out.used;
     left-=3*len+4; base+=3*len+4;
   }
@@ -300,11 +398,286 @@ bool policy(U* p,U words) {
   constexpr U defaults[]={250000,32,250000};
   for (U i=0;i<3;++i) {
     const auto v=values[i];
-    p[6+i]=__builtin_isfinite(v) && v>0 ? (v>0xffffffff?0xffffffff:U(v)) : defaults[i];
+    p[6+i]=__builtin_isfinite(v) && (i==2 ? v>0 : v>=1) ? (v>0xffffffff?0xffffffff:U(v)) : defaults[i];
   }
   if (!p[6]) p[6]=1;
   if (!p[7]) p[7]=1;
   p[9]=p[10]?1:p[11]?2:0;
+  return true;
+}
+// Row keys and labels are one-based JS dictionary handles, never addresses.
+// Preserve owner and slot precedence independently (a partial record may
+// have a name yet require a lower-priority slot). Repeated RTTI data in
+// the xref table must not consume the high-priority scoring budget.
+struct Meta {
+  U owner[3], slot[3], shared[3], write, known, xref;
+  U name, slot_src, multi, keep;
+};
+bool metadata(U* p,U words,U n) {
+  if (n>words/16) return false;
+  auto* rows=reinterpret_cast<Meta*>(p);
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    r.keep=r.write || (r.xref && (!r.known || r.shared[2]) &&
+      ((!r.owner[0] && !r.owner[1] && r.owner[2]) || (!r.slot[0] && !r.slot[1] && r.slot[2]) ||
+       (!r.shared[0] && !r.shared[1] && r.shared[2])));
+    r.name=r.slot_src=r.multi=0;
+    for (U j=0;j<(r.keep?3u:2u);++j) {
+      if (!r.name) r.name=r.owner[j];
+      if (!r.slot_src && r.slot[j]) r.slot_src=j+1;
+      if (r.shared[j]) r.multi=1;
+    }
+  }
+  return true;
+}
+
+struct Proof {
+  U owner, source, kind, locality, labels, api, crypto, write;
+  U rmw, clamped, direct, sibling, sibling_mask, own_mask, subject, folder;
+  U confidence, first, second, subject_source, has_write, subject_id, empty_slot, shared;
+};
+static_assert(sizeof(Proof)==96);
+bool decide(U* p,U words,U n) {
+  if (words<4 || n>(words-4)/24) return false;
+  auto* rows=reinterpret_cast<Proof*>(p+4);
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    const bool first=r.owner || (!r.locality && r.source>=1 && r.source<=3);
+    const bool role=r.source==4 || r.kind==4;
+    const bool named=r.labels || r.api || r.crypto;
+    r.has_write=r.write || r.rmw;
+    const bool proof=named || r.has_write;
+    r.confidence=first && proof ? 2 : first || named || role ? 1 : 0;
+    ++p[r.confidence];
+    r.empty_slot=!r.owner && (!r.source || r.source==7 || (r.locality && !role)) &&
+      !proof && !r.direct && !r.shared;
+    r.subject_source=r.owner ? 1 : r.folder ? 2 : 3;
+    r.subject_id=r.subject ? U(__builtin_ctz(r.subject))+1 : 0;
+    r.first=r.second=0;
+    if (!r.confidence) continue;
+    U mask=first && !proof && r.sibling ? r.sibling_mask : r.own_mask;
+    if (!(mask&1)) mask=0;
+    auto emit=[&](U id) {
+      if (!r.first) r.first=id;
+      else if (!r.second) r.second=id;
+    };
+    const bool save=r.has_write || (mask&4), verify=mask&2;
+    if (mask&64) emit(1);
+    if (verify) emit(2);
+    if (r.crypto && ((!save && !verify) || (mask&16))) emit(3);
+    if (save) emit(4);
+    else {
+      if (r.rmw || (mask&512)) emit(r.clamped ? 5 : 6);
+      if (mask&8) emit(7);
+    }
+    if (mask&32) emit(8);
+    if (mask&128) emit(9);
+    if (mask&256) emit(10);
+  }
+  return true;
+}
+
+// Preserve insertion order while enforcing caps on class pools, caller
+// owners, siblings, and labels. The excluded prefix contains own strings.
+bool unique_labels(U* p,U words,U groups,U n,U mode) {
+  constexpr U caps[]={24,12,12,8,16};
+  if (mode>=5) return false;
+  const U cap=caps[mode];
+  if (groups>words/(4+cap) || n>words-groups*(4+cap)) return false;
+  const U* data=p+groups*(4+cap);
+  for (U i=0;i<groups;++i) {
+    auto* row=p+i*(4+cap);
+    U start=row[0], exclude=row[1], len=row[2];
+    if (start>n || exclude>n-start || len>n-start-exclude) return false;
+    U used=0;
+    auto* candidates=data+start+exclude;
+    for (U j=0;j<len && used<cap;++j) {
+      const U h=candidates[j];
+      if (!h) continue;
+      U k=0;
+      while (k<exclude && data[start+k]!=h) ++k;
+      if (k<exclude) continue;
+      k=0;
+      while (k<used && row[4+k]!=h) ++k;
+      if (k==used) row[4+used++]=h;
+    }
+    row[3]=used;
+  }
+  return true;
+}
+
+bool caller_owners(U* p,U words,U groups,U n) {
+  if (groups>words/10 || n>(words-groups*10)/2) return false;
+  U* edges=p+groups*10;
+  for (U i=0;i<n;++i) {
+    const U dst=edges[2*i], name=edges[2*i+1];
+    if (dst>=groups) return false;
+    edges[2*i+1]=0;
+    U* row=p+10*dst;
+    if (row[1]>8) return false;
+    if (row[0]>=32) continue;
+    ++row[0];
+    if (!name || row[1]>=8) continue;
+    U j=0;
+    while (j<row[1] && row[j+2]!=name) ++j;
+    if (!row[1]) edges[2*i+1]=1;
+    if (j==row[1]) row[2+row[1]++]=name;
+  }
+  return true;
+}
+
+bool rmw(U* p,U words,U groups,U n) {
+  if (groups>words/2 || n>(words-groups*2)/2) return false;
+  U* hits=p+groups*2;
+  for (U i=0;i<n;++i) {
+    const U dst=hits[i*2];
+    if (dst>=groups) return false;
+    ++p[dst*2];
+    p[dst*2+1]|=hits[i*2+1];
+  }
+  return true;
+}
+// The class-local view and primary function view are two distinct streams.
+// A lower-priority source can fill an empty method name but may not change
+// the binding or the vtable slot selected by richer runtime metadata.
+struct Method {
+  double slot;
+  U key, language, named, shared, owners, primary, mask, reserved;
+};
+static_assert(sizeof(Method)==40);
+struct Binding { U language, named, slot, shared; };
+bool unify(U* p,U words,U n,U count) {
+  if (n>words/10 || count>(words-10*n)/4) return false;
+  auto* methods=reinterpret_cast<Method*>(p);
+  auto* state=reinterpret_cast<Binding*>(methods+n);
+  for (U i=0;i<n;++i) {
+    auto& r=methods[i];
+    if (r.key>=count) return false;
+    auto& prev=state[r.key];
+    r.mask=0;
+    if (!r.primary) continue;
+    const bool slot=r.slot>=0 && __builtin_isfinite(r.slot) && __builtin_floor(r.slot)==r.slot;
+    const bool replace=r.language>prev.language;
+    const bool equal=r.language==prev.language;
+    const bool shared=r.shared || r.owners>1;
+    if (replace) r.mask|=1;
+    if (r.named && (replace || !prev.named)) { r.mask|=2; prev.named=1; }
+    if (slot && (replace || (equal && !prev.slot))) { r.mask|=4; prev.slot=1; }
+    if (replace || equal) {
+      if (shared || (equal && prev.shared)) r.mask|=8;
+      if (replace || (shared && !prev.shared) || r.owners) r.mask|=16;
+      if (r.owners) r.mask|=32;
+      prev.language=r.language;
+      prev.shared=(r.mask&8)!=0;
+    }
+  }
+  return true;
+}
+
+struct Backing {
+  double slot;
+  U owner, shared, owners, vtable, known, flags;
+};
+bool backing(U* p,U words,U n) {
+  if (words<2 || n>(words-2)/8) return false;
+  auto* rows=reinterpret_cast<Backing*>(p+2);
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    const bool valid=r.slot>=0 && __builtin_isfinite(r.slot) && __builtin_floor(r.slot)==r.slot;
+    if (r.owner || r.owners) ++p[0];
+    r.flags=(!valid || !r.owner || r.shared || r.owners>1) ? 1 : 0;
+    if (r.owner && (!r.known || r.vtable)) r.flags|=2;
+  }
+  return true;
+}
+
+bool summary(U* p,U words,U n) {
+  if (words<8 || n>words-8) return false;
+  for (U i=0;i<n;++i) if (p[8+i]>=2 && p[8+i]<=4) ++p[p[8+i]];
+  p[0]=!p[1];
+  p[5]=200000;
+  return true;
+}
+bool allow(U* p,U words,U n) {
+  if (words<8 || n>words-8) return false;
+  p[4]=p[0] && p[0]<=2 && !p[1] && n && n<=400;
+  p[5]=p[2] || (p[3] && p[3]<=3);
+  for (U i=0;i<n;++i) if (p[8+i]!=3) p[4]=0;
+  return true;
+}
+
+// References are handles into the query's token dictionary. Count each
+// matching token once and exclude every token present in the owner.
+bool hits(U* p,U words,U n,U units) {
+  if (n>words/4 || units>words-4*n) return false;
+  const U* terms=p+4*n;
+  for (U i=0;i<n;++i) {
+    auto* r=p+4*i;
+    if (r[0]>units || r[1]>units-r[0] || r[2]>units-r[0]-r[1]) return false;
+    r[3]=0;
+    const U* t=terms+r[0];
+    for (U j=r[1];j<r[1]+r[2];++j) {
+      if (!t[j]) continue;
+      U k=0;
+      while (k<j && t[k]!=t[j]) ++k;
+      if (k==j) ++r[3];
+    }
+  }
+  return true;
+}
+
+struct Candidate {
+  U index, object, class_hits, conflict, start, len, name, dtor;
+  double score;
+};
+struct Context {
+  U function, method, hits, roles, count, incomplete;
+};
+bool preference(U* p,U words,U n,U edges,U keys) {
+  if (n>400 || edges>64*n || keys>edges || words<4+10*n+6*edges+keys) return false;
+  auto* rows=reinterpret_cast<Candidate*>(p+4);
+  auto* ctx=reinterpret_cast<Context*>(rows+n);
+  U* counts=reinterpret_cast<U*>(ctx+edges);
+  for (U i=0;i<keys;++i) counts[i]=0;
+  for (U i=0;i<edges;++i) {
+    if (ctx[i].function>=keys) return false;
+    ++counts[ctx[i].function];
+  }
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (r.start>edges || r.len>64 || r.len>edges-r.start) return false;
+    r.index=i;
+    r.score=0;
+    if (!p[0] || r.conflict) r.object=0;
+    if (r.conflict) continue;
+    double getter=0,setter=0,other=0;
+    for (U j=0;j<r.len;++j) {
+      const auto& entry=ctx[r.start+j];
+      const auto degree=counts[entry.function];
+      const double dilution=degree>3 ? 1. / __builtin_sqrt(degree / 2.) : 1.;
+      const bool ctor=r.name && (entry.method==r.name || entry.method==r.dtor);
+      const double value=4.*entry.hits*dilution*(ctor?.35:1.);
+      if ((entry.roles&1) || ((entry.roles&2) && entry.count==1 && !entry.incomplete)) {
+        if (2*value>getter) getter=2*value;
+      } else if (!ctor && (entry.roles&~3u)) {
+        const double x=value*(p[1]?2.2:1.6);
+        if (x>setter) setter=x;
+      } else if (value>other) other=value;
+    }
+    const double best=getter>setter?getter:setter;
+    r.score=2.*r.class_hits+(best>other?best:other)+(getter<setter?getter:setter)*.45;
+  }
+  for (U i=1;i<n;++i) {
+    const auto key=rows[i];
+    U j=i;
+    while (j && (rows[j-1].object<key.object || (rows[j-1].object==key.object && rows[j-1].score<key.score))) {
+      rows[j]=rows[j-1]; --j;
+    }
+    rows[j]=key;
+  }
+  p[2]=n && (rows[0].score>0 || rows[0].object);
+  p[3]=n && (n==1 || rows[0].score>rows[1].score ||
+             (p[0] && rows[0].score==rows[1].score && rows[0].object>rows[1].object));
   return true;
 }
 } // namespace
@@ -331,6 +704,17 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 5: ok=common(ptr,words,n); break;
     case 6: ok=counts(ptr,words,n); break;
     case 7: ok=policy(ptr,words); break;
+    case 8: ok=metadata(ptr,words,n); break;
+    case 9: ok=decide(ptr,words,n); break;
+    case 10: ok=unique_labels(ptr,words,n,m,flags); break;
+    case 11: ok=caller_owners(ptr,words,n,m); break;
+    case 12: ok=rmw(ptr,words,n,m); break;
+    case 13: ok=unify(ptr,words,n,m); break;
+    case 14: ok=backing(ptr,words,n); break;
+    case 15: ok=summary(ptr,words,n); break;
+    case 16: ok=allow(ptr,words,n); break;
+    case 17: ok=hits(ptr,words,n,m); break;
+    case 18: ok=preference(ptr,words,n,m,flags); break;
   }
   return ok ? 0 : -1;
 }

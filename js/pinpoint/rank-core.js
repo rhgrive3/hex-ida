@@ -227,7 +227,7 @@ async function collectChangeSites(top, o, fields) {
   const req = [{ offset: top.offset, size: top.size || 0 }];
   const res = o.signal ? await o.scanAccess(req, { signal: o.signal }) : await o.scanAccess(req);
   const list = readAccessGroup(res, top.offset, top.size || 0) || [];
-  return groupSites(list, o.program, fields, top.className);
+  return (o.autoWasm ? o.autoEvidence.location.groupSites : groupSites)(list, o.program, fields, top.className);
 }
 
 /**

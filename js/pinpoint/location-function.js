@@ -241,8 +241,12 @@ export async function pinpointLocation(opts) {
   /* 1. 目的に関係する関数を読んで、触っている場所を集める */
   const byKey = new Map();
   let checked = 0;
-  const orderedRanked = ranked.filter((cand) => !(cand.vendor && vendorConflicts(goal.id, cand.vendor)));
-  const toAnalyze = o.analyze ? orderedRanked.slice(0, 8) : [];
+  const nativeLocations = o.autoWasm ? o.autoEvidence.location : null;
+  const models = [];
+  const orderedRanked = o.autoWasm
+    ? (await import('../analysis/auto-function-wasm.js')).autoLocationSeeds(goal, ranked)
+    : ranked.filter((cand) => !(cand.vendor && vendorConflicts(goal.id, cand.vendor)));
+  const toAnalyze = o.analyze ? (o.autoWasm ? orderedRanked : orderedRanked.slice(0, 8)) : [];
   for (const cand of toAnalyze) {
     if (cancelled() || spent(o)) break;
     progress({ phase: 'verify-loc', done: checked, all: toAnalyze.length });
@@ -253,8 +257,12 @@ export async function pinpointLocation(opts) {
     if (!model) continue;
     checked++;
 
-    const owner = o.fields ? o.fields.ownerOf(cand.addr) : null;
+    const owner = o.autoWasm ? nativeLocations.ownerOf(o.fields,cand.addr) : o.fields ? o.fields.ownerOf(cand.addr) : null;
     const ownerClass = owner ? owner.className : null;
+    if (o.autoWasm) {
+      models.push({model,cand,ownerClass});
+      continue;
+    }
     const goalStrings = (cand.strings || []).length;
     const rmwTouched = [];
     for (const u of findValueUpdates(model)) {
@@ -300,8 +308,11 @@ export async function pinpointLocation(opts) {
    * 「attack」も「攻撃」もバイナリ中に無い）。そこで、コード全体の増減の形から
    * 直接候補を立てる。名前も文言も要らない、この 1 本だけが通る道になる。
    */
-  if (o.shapes && o.shapes.size) {
-    for (const sh of (o.autoWasm ? o.shapeIndex.byGoal(goal.id, 8) : shapesByGoal(o.shapes, goal.id, 8))) {
+  if (o.autoWasm) {
+    const shapes = haveShapes ? o.shapeIndex.byGoal(goal.id, 8) : [];
+    for (const e of nativeLocations.gather(models, shapes)) byKey.set(e.key, e);
+  } else if (o.shapes && o.shapes.size) {
+    for (const sh of shapesByGoal(o.shapes, goal.id, 8)) {
       const shIdentity = sh.identityKnown && sh.identity != null ? String(sh.identity) : null;
       const key = shIdentity != null ? ('shape@' + shIdentity + '@' + sh.offset) : ('shape@' + sh.offset);
       if (byKey.has(key)) continue;
@@ -337,7 +348,7 @@ export async function pinpointLocation(opts) {
         const sites = readAccessGroup(groups, e.offset, e.size || 0);
         if (sites == null) continue;
         e.siteCount = sites.length;
-        e.sites = groupSites(sites, program, o.fields, null);
+        e.sites = (o.autoWasm ? nativeLocations.groupSites : groupSites)(sites, program, o.fields, null);
       }
     } catch (err) {
       if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
@@ -384,68 +395,11 @@ export async function pinpointLocation(opts) {
    * クラス表の無いバイナリでは、場所の身元はずらし幅そのもの
    * （ベースレジスタ名 x8 / x19 は、その関数の中でしか意味を持たない）。
    */
-  list = mergeByOffset(list);
+  list = o.autoWasm ? nativeLocations.merge(list, o, goal) : mergeByOffset(list);
 
   /* 3. 証拠を組む */
   for (const e of list) {
-    if (e.updates.length) {
-      const last = e.updates[0].steps.length ? e.updates[0].steps[e.updates[0].steps.length - 1] : null;
-      e.evidence.push(evidence('loc-rmw', 1, {
-        n: e.updates.length,
-        address: e.updates[0].store.address,
-        op: last ? last.op : null,
-      }));
-      if (e.updates.some((u) => u.steps && u.steps.length)) {
-        e.evidence.push(evidence('loc-arith', 1, { n: e.updates.length }));
-      }
-    }
-    if (e.compares.length) {
-      e.evidence.push(evidence('loc-guard', Math.min(1, e.compares.length / 2), {
-        value: e.compares[0].value,
-      }));
-    }
-    if (e.goalStringRefs) {
-      e.evidence.push(evidence('loc-in-goal-fn', Math.min(1, e.goalStringRefs / 2), {
-        n: e.goalStringRefs,
-        name: e.functions[0] ? e.functions[0].name : null,
-        addr: e.functions[0] ? e.functions[0].addr : null,
-      }));
-    }
-    if (e.functions.length >= 2) {
-      e.evidence.push(evidence('loc-shared', Math.min(1, e.functions.length / 3), { n: e.functions.length }));
-    }
-    if (e.size === 4 || e.size === 8) e.evidence.push(evidence('loc-size', 0.8, { size: e.size }));
-    if (e.base) e.evidence.push(evidence('loc-not-stack', 1, { base: e.base }));
-
-    /*
-     * コード全体でのふるまい。名前が 1 つも残っていないアプリでは、
-     * これが「その値がその目的のものだ」と言える唯一の手がかりになる。
-     */
-    if (o.shapes) {
-      const sh = o.autoWasm ? o.shapeIndex.evidence(Number(e.offset), goal.id) : shapeEvidenceFor(o.shapes, Number(e.offset), goal.id);
-      if (sh) {
-        e.shape = sh.shape;
-        /*
-         * そのふるまいが、どれだけ珍しいか。
-         *
-         * 走査で見えた位置は 342 個あって、そのうち体力の形（減って・増えて・
-         * 0 で止まって・減らす量がよそから来る）に当てはまるのは 4 個しかない。
-         * ここを固定の ×7 で数えていたので、いくら形が合っていても
-         * 「文言を参照している関数の中にあった」に負けていた。
-         * 珍しさは測れるのだから、測った値を使う。
-         */
-        for (const c of sh.codes) {
-          let lr = null;
-          if (SHAPE_CODES.has(c.code)) {
-            const matched = o.autoWasm ? o.shapeIndex.byGoal(goal.id, 64).length : shapeMatchCount(o.shapes, goal.id);
-            if (matched <= 0) continue;
-            lr = rarityLR(o.shapes.size, matched);
-            if (!(lr > 0)) continue;
-          }
-          e.evidence.push(evidence(c.code, c.strength, c.detail, lr));
-        }
-      }
-    }
+    if (!o.autoWasm) addManualLocationEvidence(e, o, goal);
 
     /*
      * 命令まで降りて確かめられたこと。ここだけが「開いて見せられる」証拠になる。
@@ -620,14 +574,15 @@ export async function pinpointFunction(opts) {
   if (!goal) {
     return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
   }
-  const shapeSeeds = collectShapeSeedFunctions(o, goal);
+  const native = o.autoWasm ? (await import('../analysis/auto-function-wasm.js')).autoFunctions(o, goal, ranked) : null;
+  const shapeSeeds = native ? native.shapeSeeds(o, goalShapesFor(o, goal)) : collectShapeSeedFunctions(o, goal);
   const cxxRtti = o.cxxRtti || o.wasmAnalysis?.cxxRtti || null;
   if (!ranked.length && !shapeSeeds.size && !cxxRtti?.classes?.length) {
     return { goal, kind: 'function', verdict: VERDICT.NONE, top: null, candidates: [], checked: 0 };
   }
   const stringsByFunc = o.stringsByFunc instanceof Map
     ? o.stringsByFunc
-    : getCachedStringsByFunction(o.program, o.strings);
+    : o.autoWasm ? null : getCachedStringsByFunction(o.program, o.strings);
   const rttiSeeds = cxxRtti
     ? collectCxxRttiGoalSeeds(goal, {
       cxxRtti, rttiGoals: o.rttiGoals,
@@ -646,13 +601,14 @@ export async function pinpointFunction(opts) {
   }
 
   // 事前オッズは「関数の総数」から。1 万個あるなら 1/10000 から始める。
-  const universe = Math.max(50, o.functionCount || (o.symbols ? o.symbols.functionCount : 0) || 2000);
+  const universe = native ? native.universe : Math.max(50, o.functionCount || (o.symbols ? o.symbols.functionCount : 0) || 2000);
 
   const candidates = [];
   const candByKey = new Map();
-  for (const rawCand of ranked.slice(0, 60)) {
+  const build = native ? native.build : c => buildFunctionCandidate(c, goal, o);
+  for (const rawCand of (native ? native.inputs : ranked.slice(0, 60))) {
     if (!rawCand || rawCand.addr == null) continue;
-    const built = buildFunctionCandidate(rawCand, goal, o);
+    const built = build(rawCand);
     const existing = candByKey.get(built.key);
     if (existing) {
       if (Array.isArray(rawCand.strings) && rawCand.strings.length) {
@@ -671,8 +627,10 @@ export async function pinpointFunction(opts) {
   }
 
   // Attach shape-site seeds (works even when ranked is empty / zero-string binaries).
+  const shapeWeights = native?.strengths(0, Array.from(shapeSeeds.values(), s => s.score));
+  let shapeIndex = 0;
   for (const [key, seed] of shapeSeeds.entries()) {
-    const strength = Math.max(0.4, Math.min(1, seed.score || 0.7));
+    const strength = native ? shapeWeights[shapeIndex++] : Math.max(0.4, Math.min(1, seed.score || 0.7));
     const evItem = evidence('fn-shape-site', strength, {
       offset: seed.offset, goal: goal.id, sites: seed.sites,
     });
@@ -681,7 +639,7 @@ export async function pinpointFunction(opts) {
       if (!existing.evidence.some((e) => e.code === 'fn-shape-site')) existing.evidence.push(evItem);
     } else {
       const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
-      const cand = buildFunctionCandidate({ addr: seed.addr, name, reasons: [], strings: [] }, goal, o);
+      const cand = build({ addr: seed.addr, name, reasons: [], strings: [] });
       cand.evidence.push(evItem);
       candidates.push(cand);
       candByKey.set(key, cand);
@@ -694,9 +652,11 @@ export async function pinpointFunction(opts) {
     const s = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0.2;
     return Math.max(0.12, Math.min(0.98, s / (s + 0.85)));
   };
+  const rttiWeights = native?.strengths(1, rttiSeeds.map(s => s.rankScore));
+  let rttiIndex = 0;
   for (const seed of rttiSeeds) {
     const key = seed.addr.toString();
-    const evOwner = evidence('fn-owner-class', normalizeRttiStrength(seed.rankScore), {
+    const evOwner = evidence('fn-owner-class', native ? rttiWeights[rttiIndex++] : normalizeRttiStrength(seed.rankScore), {
       className: seed.className,
       slotIndex: seed.slotIndex,
       via: seed.via,
@@ -711,7 +671,7 @@ export async function pinpointFunction(opts) {
     } else {
       const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
       const fnStrs = stringsByFunc ? (stringsByFunc.get(seed.addr) || []).map((text) => ({ text })) : [];
-      const cand = buildFunctionCandidate({ addr: seed.addr, name, reasons: [], strings: fnStrs }, goal, o);
+      const cand = build({ addr: seed.addr, name, reasons: [], strings: fnStrs });
       const idx = cand.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
       if (idx >= 0) cand.evidence[idx] = evOwner;
       else if (!cand.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
@@ -725,7 +685,14 @@ export async function pinpointFunction(opts) {
   // Expand stripped core functions in the same linked-library VA neighborhood when
   // matching candidates are thin named wrappers (e.g. ObjC/C API shims).
   // Guard 1: only activate VA-locality fallback when normal search/RTTI yielded sparse candidates.
-  if (o.program && o.symbols && candidates.length <= 4) {
+  if (native && o.program && o.symbols) {
+    for (const lc of native.localCores(candidates, o)) {
+      const cand = build({ addr:lc.addr, name:null, reasons:[], strings:[] });
+      cand.evidence.push(evidence('fn-va-locality-core', lc.strength, lc.detail));
+      candidates.push(cand);
+      candByKey.set(cand.key, cand);
+    }
+  } else if (o.program && o.symbols && candidates.length <= 4) {
     const wrapperAnchors = candidates
       .filter((c) => c.name && c.evidence.some((e) => e.code === 'fn-name-exact' || e.code === 'fn-name-match' || e.code === 'fn-owner-class' || e.code === 'fn-selector'))
       .slice(0, 3);
@@ -739,7 +706,7 @@ export async function pinpointFunction(opts) {
       for (const lc of localCores) {
         const key = lc.addr.toString();
         if (candByKey.has(key)) continue;
-        const cand = buildFunctionCandidate({ addr: lc.addr, name: null, reasons: [], strings: [] }, goal, o);
+        const cand = build({ addr: lc.addr, name: null, reasons: [], strings: [] });
         const strength = Math.max(0.25, Math.min(0.92, lc.score / (lc.score + 40)));
         cand.evidence.push(evidence('fn-va-locality-core', strength, {
           anchor: lc.anchorAddr, anchorName: lc.anchorName, distKb: Math.round(lc.distKb), size: lc.size, callees: lc.callees, via: lc.via,
@@ -758,7 +725,16 @@ export async function pinpointFunction(opts) {
   const expandedCallers = [];
   let callerBfsPartial = false;
   const callerBfsReasons = [];
-  if (o.program && (typeof o.program.callersOf === 'function' || typeof o.program.indirectCallersOf === 'function')) {
+  const canExpand = o.program && (typeof o.program.callersOf === 'function' || typeof o.program.indirectCallersOf === 'function');
+  if (native && canExpand) {
+    const bfs = native.callers(o, native, candidates, candByKey, callerBfsReasons, () => cancelled() || spent(o));
+    callerBfsPartial = bfs.partial;
+    expandedCallers.push(...bfs.expanded);
+    if (expandedCallers.length) {
+      order(candidates);
+      result = decide(candidates);
+    }
+  } else if (canExpand) {
     const maxHops = Math.max(1, Math.min(4, Number(o.maxCallerHops) || 4));
     const nodeBudget = Math.max(2, Number(o.callerNodeBudget) || 64);
     const bfsBudget = o.callerWorkBudget instanceof WorkBudget
@@ -968,11 +944,16 @@ export async function pinpointFunction(opts) {
   if (o.analyze) {
     const seen = new Set();
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
-      const hasChallengingUnverified = candidates.some((cand, idx) => idx > 0 && !seen.has(cand.key) && !cand.verified && ((cand.fusion?.rawLogOdds ?? cand.fusion?.logOdds ?? -Infinity) + Math.log(4000)) >= (topLo - Math.log(20)));
-      if (aborted || (result.verdict === VERDICT.CONFIRMED && !hasChallengingUnverified)) break;
-      if (cancelled() || spent(o)) break;
-      const targets = candidates.filter((c) => !seen.has(c.key)).slice(0, VERIFY_ROUND);
+      if (aborted || cancelled() || spent(o)) break;
+      let targets;
+      if (native) {
+        targets = native.verify(candidates, seen, result.verdict === VERDICT.CONFIRMED, VERIFY_ROUND);
+      } else {
+        const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
+        const hasChallengingUnverified = candidates.some((cand, idx) => idx > 0 && !seen.has(cand.key) && !cand.verified && ((cand.fusion?.rawLogOdds ?? cand.fusion?.logOdds ?? -Infinity) + Math.log(4000)) >= (topLo - Math.log(20)));
+        if (result.verdict === VERDICT.CONFIRMED && !hasChallengingUnverified) break;
+        targets = candidates.filter((c) => !seen.has(c.key)).slice(0, VERIFY_ROUND);
+      }
       if (!targets.length) break;
       const dirty = [];
       for (const c of targets) {
@@ -1000,7 +981,7 @@ export async function pinpointFunction(opts) {
       }
     }
     if (!aborted && expandedCallers.length && result.verdict !== VERDICT.CONFIRMED && !cancelled() && !spent(o)) {
-      const pendingCallers = expandedCallers.filter((c) => !seen.has(c.key));
+      const pendingCallers = native ? native.verify(expandedCallers, seen, false, Infinity) : expandedCallers.filter((c) => !seen.has(c.key));
       const dirty = [];
       for (const c of pendingCallers) {
         if (cancelled() || spent(o)) break;
@@ -1029,8 +1010,8 @@ export async function pinpointFunction(opts) {
   }
 
   // Structural relay demotion & write-function promotion (strictly structural, no name lists).
-  let structuralDirty = false;
-  for (const c of candidates) {
+  let structuralDirty = native ? native.relay(candidates, goal) : false;
+  if (!native) for (const c of candidates) {
     const hasVerifiedWrite = c.evidence.some((e) =>
       e.code === 'fn-writes-field' || e.code === 'fn-field-rmw-clamped' ||
       e.code === 'fn-field-rmw' || e.code === 'fn-store-observed'
@@ -1229,6 +1210,67 @@ async function verifyShapes(list, o, progress, cancelled) {
  * 読んだ命令と比較を持っているので、そちらを台にして、ふるまい側の
  * 裏取り（proof / shape / 走査で数えた場所）を足し込む。
  */
+function addManualLocationEvidence(e, o, goal) {
+  if (e.updates.length) {
+    const last = e.updates[0].steps.length ? e.updates[0].steps[e.updates[0].steps.length - 1] : null;
+    e.evidence.push(evidence('loc-rmw', 1, {
+      n: e.updates.length,
+      address: e.updates[0].store.address,
+      op: last ? last.op : null,
+    }));
+    if (e.updates.some((u) => u.steps && u.steps.length)) {
+      e.evidence.push(evidence('loc-arith', 1, { n: e.updates.length }));
+    }
+  }
+  if (e.compares.length) {
+    e.evidence.push(evidence('loc-guard', Math.min(1, e.compares.length / 2), {
+      value: e.compares[0].value,
+    }));
+  }
+  if (e.goalStringRefs) {
+    e.evidence.push(evidence('loc-in-goal-fn', Math.min(1, e.goalStringRefs / 2), {
+      n: e.goalStringRefs,
+      name: e.functions[0] ? e.functions[0].name : null,
+      addr: e.functions[0] ? e.functions[0].addr : null,
+    }));
+  }
+  if (e.functions.length >= 2) {
+    e.evidence.push(evidence('loc-shared', Math.min(1, e.functions.length / 3), { n: e.functions.length }));
+  }
+  if (e.size === 4 || e.size === 8) e.evidence.push(evidence('loc-size', 0.8, { size: e.size }));
+  if (e.base) e.evidence.push(evidence('loc-not-stack', 1, { base: e.base }));
+
+  /*
+   * コード全体でのふるまい。名前が 1 つも残っていないアプリでは、
+   * これが「その値がその目的のものだ」と言える唯一の手がかりになる。
+   */
+  if (o.shapes) {
+    const sh = shapeEvidenceFor(o.shapes, Number(e.offset), goal.id);
+    if (sh) {
+      e.shape = sh.shape;
+      /*
+       * そのふるまいが、どれだけ珍しいか。
+       *
+       * 走査で見えた位置は 342 個あって、そのうち体力の形（減って・増えて・
+       * 0 で止まって・減らす量がよそから来る）に当てはまるのは 4 個しかない。
+       * ここを固定の ×7 で数えていたので、いくら形が合っていても
+       * 「文言を参照している関数の中にあった」に負けていた。
+       * 珍しさは測れるのだから、測った値を使う。
+       */
+      for (const c of sh.codes) {
+        let lr = null;
+        if (SHAPE_CODES.has(c.code)) {
+          const matched = shapeMatchCount(o.shapes, goal.id);
+          if (matched <= 0) continue;
+          lr = rarityLR(o.shapes.size, matched);
+          if (!(lr > 0)) continue;
+        }
+        e.evidence.push(evidence(c.code, c.strength, c.detail, lr));
+      }
+    }
+  }
+}
+
 function locationIdentityOf(e) {
   if (!e) return null;
   if (e.className) return String(e.className);

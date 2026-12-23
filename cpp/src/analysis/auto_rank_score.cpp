@@ -142,6 +142,31 @@ bool better(const Pick& a,const Pick& b,const uint16_t* text,U mode,bool same) {
   if(a.candidate!=b.candidate) return a.candidate<b.candidate;
   return a.address<b.address;
 }
+int32_t select_picks(U* meta,const U* order,U* tmp,U count,U mode,U goal,const Pick* rows,const U* owners) {
+  const auto index=[&](U i){ return order?order[i]:i; };
+  U kept=0;
+  if(mode==Label) {
+    if(goal&Program) {
+      if(count<=1200) {
+        for(U i=0;i<count;++i) tmp[kept++]=index(i);
+      } else {
+        for(U i=0;i<600;++i) tmp[kept++]=index(i);
+        for(U i=0;i<600;++i) tmp[kept++]=index(600+((2*i+1)*(count-600))/1200);
+      }
+    }
+  } else {
+    U added=0;
+    for(U i=0;i<count;++i) {
+      const U owner=rows?rows[index(i)].owner:owners[i];
+      if(!(owner&Existing) && ++added>400) continue;
+      tmp[kept++]=index(i);
+    }
+  }
+  meta[0]=count;
+  meta[1]=kept;
+  meta[2]=kept<count && (mode!=Label || (goal&Program));
+  return 0;
+}
 } // namespace
 
 // One identity slot per candidate, or per (address, exact UTF-16 label).
@@ -150,6 +175,8 @@ extern "C" HEX_WASM_EXPORT("hex_auto_rank_pick")
 int32_t hex_auto_rank_pick(uint8_t* block,U bytes,U n,U mode,U goal) {
   if(!valid(block,bytes) || mode>Owner || !n || n>110000 || bytes<16+n*76 || (bytes&1)) return -1;
   auto* meta=reinterpret_cast<U*>(block);
+  const U split=meta[3];
+  if(split>=n) return -1;
   auto* rows=reinterpret_cast<Pick*>(block+16);
   auto* order=reinterpret_cast<U*>(rows+n);
   auto* tmp=order+n;
@@ -183,29 +210,27 @@ int32_t hex_auto_rank_pick(uint8_t* block,U bytes,U n,U mode,U goal) {
     else if(mode!=Label && better(row,rows[prev],text,mode,true)) prev=i;
   }
   for(U i=0;i<count;++i) order[i]=best[order[i]];
-  sort_indices(order,tmp,count,[&](U a,U b){return better(rows[a],rows[b],text,mode,false);});
-  U kept=0;
-  if(mode==Label) {
-    if(goal&Program) {
-      if(count<=1200) {
-        for(U i=0;i<count;++i) tmp[kept++]=order[i];
-      } else {
-        for(U i=0;i<600;++i) tmp[kept++]=order[i];
-        for(U i=0;i<600;++i) tmp[kept++]=order[600+((2*i+1)*(count-600))/1200];
-      }
+  // Two sorted runs without cross-run aliases. Consume only the prefix
+  // which cannot be affected by unseen tails of either run.
+  if(split) {
+    if(count!=n) return -1;
+    U l=0,r=split,consumed=0;
+    while(l<split && r<n) {
+      const bool right=better(rows[r],rows[l],text,mode,false);
+      order[consumed++]=right?r++:l++;
     }
-  } else {
-    U added=0;
-    for(U i=0;i<count;++i) {
-      const auto& r=rows[order[i]];
-      if(!(r.owner&Existing) && ++added>400) continue;
-      tmp[kept++]=order[i];
-    }
+    meta[0]=consumed;meta[1]=l;meta[2]=r-split;
+    return 0;
   }
-  meta[0]=count;
-  meta[1]=kept;
-  meta[2]=kept<count && (mode!=Label || (goal&Program));
-  return 0;
+  sort_indices(order,tmp,count,[&](U a,U b){return better(rows[a],rows[b],text,mode,false);});
+  return select_picks(meta,order,tmp,count,mode,goal,rows,nullptr);
+}
+
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_sample")
+int32_t hex_auto_rank_sample(uint8_t* block,U bytes,U n,U mode,U goal) {
+  if(!valid(block,bytes) || mode>Owner || !n || n>1000000 || bytes!=16+n*8) return -1;
+  auto* meta=reinterpret_cast<U*>(block);
+  return select_picks(meta,nullptr,meta+4+n,n,mode,goal,nullptr,meta+4);
 }
 
 namespace {

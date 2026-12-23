@@ -915,7 +915,9 @@ function gpWriteMaskArm64(w) {
  * Link Vtable and ConstTable scan results back to normalized functions as
  * non-destructive structural hints.
  *
- * @param {object} [opts]
+ * @param {{ autoWasm?: boolean, autoXref?: {link: Function}, codeBytes?: Uint8Array,
+ *   textVa?: bigint|number, functions?: unknown, vtables?: any, constTables?: any,
+ *   cxxRtti?: any, dataVa?: bigint|number, arch?: string, maxInsns?: number }} [opts]
  * @returns {{
  *   byFunction: Record<string, {
  *     start: bigint,
@@ -937,6 +939,12 @@ function gpWriteMaskArm64(w) {
  * }}
  */
 export function linkWasmStructuralHints(opts = {}, scanConstRefs = null) {
+  if (opts?.autoWasm) {
+    if (typeof opts.autoXref?.link !== 'function' || !scanConstRefs) {
+      throw Object.assign(new Error('自動解析の参照リンク処理を読み込めません'), { code: 'AUTO_WASM_REQUIRED' });
+    }
+    return opts.autoXref.link(opts, scanConstRefs);
+  }
   const {
     codeBytes = null,
     textVa = null,

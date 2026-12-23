@@ -273,6 +273,9 @@ HexStatus hex_auto_memory_flow(uint32_t* rows, uint32_t bytes, uint32_t n,
   // In addition to the public work ticks, bound edge visits even for a
   // malformed graph or a large fan-in. Fall back before publishing any row.
   uint32_t visits = 0, work = 0;
+  // take() clears each leaf and both parent bits. A completed region
+  // drains both queues. Every early exit returns from this invocation.
+  Pending queues[2]{};
   for (uint32_t r = 0; r < regions; ++r) {
     const auto* seed = inputs + 2u * n * r;
     const auto* write = seed + n;
@@ -280,7 +283,6 @@ HexStatus hex_auto_memory_flow(uint32_t* rows, uint32_t bytes, uint32_t n,
     auto* in = ticks + 1;
     auto* out = in + n;
     const auto before = work;
-    Pending queues[2]{};
     for (uint32_t b = 0; b < n; ++b) {
       if (seed[b] <= n || (write[b] && write[b] <= n)) return HEX_ERR_INVALID_ARG;
       in[b] = out[b] = seed[b];

@@ -13,6 +13,7 @@
  *
  * WASM-accelerated via `hex_scan_arm64_vtable_refs` with 1:1 JS fallback parity.
  */
+import { automaticReferences } from './auto-rtti-wasm.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../../core/hex-engine-bridge.js';
 
@@ -428,6 +429,7 @@ function scanSingleFunctionJs(
  *   stats: { scannedFunctions: number, resolvedUnique: number, resolvedShared: number, elapsedMs: number }
  * }}
  */
+/** @param {any} opts */
 export function resolveVtableRefOwners(opts = {}) {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const empty = () => ({
@@ -468,6 +470,7 @@ export function resolveVtableRefOwners(opts = {}) {
 
   // Collect & filter candidate function ranges in a single pass using 53-bit safe Number arithmetic
   const { candFnVas, candStarts, candEnds, count: scannedFunctions } =
+    opts.autoWasm ? { candFnVas:null, candStarts:null, candEnds:null, count:opts.functions?.length || 0 } :
     collectCandidateRanges(opts.functions, textVa, textEnd, textVaNum, codeLen, existingByFn);
   if (scannedFunctions === 0) return empty();
 
@@ -500,6 +503,12 @@ export function resolveVtableRefOwners(opts = {}) {
   }
 
   if (vtableNumToClassIds.size === 0) return empty();
+  if (opts.autoWasm) {
+    const result = automaticReferences(opts,classRecords,vtableNumToClassIds,codeBytes,textVa,toBigIntSafe);
+    const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    result.stats.elapsedMs = Number((t1-t0).toFixed(2));
+    return result;
+  }
 
   // Lazily build classNameToId and ancestor sets ONLY if a function references multiple vtable classes
   let classNameToId = null;

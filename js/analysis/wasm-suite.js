@@ -3,6 +3,7 @@
  * Provides direct exports for every engine plus `runWasmStructuralAnalysis`
  * for whole-binary / call-graph structural scans.
  */
+import { autoRoleCounts } from './auto-scan-merge.js';
 import { scanArm64RmwFields } from './wasm-rmw-scanner.js';
 import { scanVtables, mergeVtableRuns } from './wasm-vtable-scanner.js';
 import {
@@ -1299,7 +1300,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     const cg = extractCallGraphFromProgram(o.program, o.symbols, common);
     if (cg && cg.numNodes > 0) {
       const metrics = analyzeCallGraphMetrics(cg.numNodes, cg.edgeSrc, cg.edgeDst, common);
-      const summary = summarizeCallGraphRoles(metrics.role);
+      const summary = o.autoWasm ? autoRoleCounts(metrics.role) : summarizeCallGraphRoles(metrics.role);
       cgEdges = {
         nodes: cg.nodes,
         edgeSrc: cg.edgeSrc,
@@ -1332,6 +1333,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (out.vtables && Array.isArray(out.vtables.vtables) && out.vtables.vtables.length > 0) {
     try {
       const rtti = resolveStrippedCxxRtti({
+        ...common,
         vtables: out.vtables,
         image: objcSwiftImg,
         sections: scannedSections,
@@ -1352,6 +1354,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.cxxRtti = rtti;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.cxxRtti = null;
       if (typeof o.onError === 'function') o.onError('cxxRtti', err);
     }
@@ -1365,7 +1368,12 @@ export function runWasmStructuralAnalysis(opts = {}) {
       ? xrefTextVa + BigInt(o.codeBytes.length)
       : null
   );
-  const normalizedFns = fnSource ? normalizeFunctions(fnSource, derivedTextHi) : [];
+  if (o.autoWasm && fnSource && typeof o.autoXref?.normalize !== 'function') {
+    autoWasmRequired('auto_xref', 'hex_auto_xref');
+  }
+  const normalizedFns = !fnSource ? [] : o.autoWasm
+    ? o.autoXref.normalize(fnSource, derivedTextHi)
+    : normalizeFunctions(fnSource, derivedTextHi);
 
   if (
     out.cxxRtti
@@ -1376,6 +1384,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   ) {
     try {
       const vtRef = resolveVtableRefOwners({
+        ...common,
         cxxRtti: out.cxxRtti,
         codeBytes: o.codeBytes instanceof Uint8Array ? o.codeBytes : null,
         image: objcSwiftImg,
@@ -1394,6 +1403,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         }
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.vtableRefOwners = null;
       if (typeof o.onError === 'function') o.onError('vtableRefOwners', err);
     }
@@ -1403,6 +1413,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (!effectiveObjcModel && objcSwiftImg && Array.isArray(objcSwiftImg.sections) && objcSwiftImg.bytes instanceof Uint8Array) {
     try {
       const objcRes = resolveStrippedObjcMethods({
+        ...common, autoObjc: o.autoObjc,
         image: objcSwiftImg,
         imageBase: imageBase ?? 0n,
         textLo: textLo ?? 0n,
@@ -1416,6 +1427,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         effectiveObjcModel = objcRes;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.objcMethods = null;
       if (typeof o.onError === 'function') o.onError('objcMethods', err);
     }
@@ -1424,6 +1436,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (out.cxxRtti || out.objcSwift || effectiveObjcModel || swiftModel) {
     try {
       const unified = normalizeUnifiedMetadata({
+        ...common, autoTree: o.autoTree,
         cxxRtti: out.cxxRtti,
         objcSwift: out.objcSwift,
         objcModel: effectiveObjcModel,
@@ -1434,6 +1447,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.unifiedMetadata = unified;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.unifiedMetadata = null;
       if (typeof o.onError === 'function') o.onError('unifiedMetadata', err);
     }
@@ -1442,7 +1456,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (fnSource && (out.vtables || out.constTables || out.cxxRtti)) {
     try {
       const links = linkWasmStructuralHints({
-        ...common,
+        ...common, autoXref: o.autoXref,
         codeBytes: o.codeBytes instanceof Uint8Array ? o.codeBytes : null,
         textVa: xrefTextVa,
         functions: normalizedFns.length > 0 ? normalizedFns : fnSource,
@@ -1457,6 +1471,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.xrefLinks = links;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.xrefLinks = null;
       if (typeof o.onError === 'function') o.onError('xrefLinks', err);
     }
@@ -1475,6 +1490,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.tinyFunctions = tiny;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.tinyFunctions = null;
       if (typeof o.onError === 'function') o.onError('tinyFunctions', err);
     }
@@ -1487,6 +1503,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.cocitationClusters = cc;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.cocitationClusters = null;
       if (typeof o.onError === 'function') o.onError('cocitationClusters', err);
     }
@@ -1521,6 +1538,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
           : tree;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.virtualTree = null;
       if (typeof o.onError === 'function') o.onError('virtualTree', err);
     }
@@ -1556,6 +1574,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.semanticNames = names;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.semanticNames = null;
       if (typeof o.onError === 'function') o.onError('semanticNames', err);
     }

@@ -2,6 +2,7 @@
  * Architecture-independent C++ Vtable / RTTI scanner (WASM-accelerated with
  * identical chunked JS fallback and strict-overlap interval merge).
  */
+import { autoMerge, VTABLE } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -570,7 +571,7 @@ function computeChunkParams(requestedChunkSize, ptrSize, minLen) {
   return { chunkSize, overlap };
 }
 
-function runChunkedScan(u8, chunkSize, effOverlap, ptrSize, minLen, maxOut, scanChunkFn) {
+function runChunkedScan(u8, chunkSize, effOverlap, ptrSize, minLen, maxOut, scanChunkFn, autoWasm=false) {
   const rawRecords = [];
   const chunkMaxOut = Math.min(CHUNK_MAX_OUT, maxOut + 1);
   const alignMask = ~7;
@@ -612,7 +613,7 @@ function runChunkedScan(u8, chunkSize, effOverlap, ptrSize, minLen, maxOut, scan
     chunkStart = chunkEnd - effOverlap;
   }
 
-  const merged = mergeVtableRuns(rawRecords, ptrSize, true);
+  const merged = autoWasm ? autoMerge(rawRecords, VTABLE, ptrSize) : mergeVtableRuns(rawRecords, ptrSize, true);
   if (merged.length > maxOut) {
     merged.length = maxOut;
     truncated = true;
@@ -726,6 +727,7 @@ export function scanVtables(bytes, opts = {}) {
           minLen,
           chunkMaxOut,
         ),
+        opts.autoWasm,
       );
       recordWasmCall('vtable_scanner');
       return { vtables, engine: 'wasm', truncated };

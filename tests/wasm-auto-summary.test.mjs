@@ -191,3 +191,18 @@ test('#5109: host returning twelve references preserves all initial users in bot
   assert.deepEqual(autoStringSummary(strings, program).findings, expected(strings, program));
   assert.deepEqual(autoMap({ strings, program }), buildStringMap({ strings, program }));
 });
+
+import { autoStringsByFunction, autoMutationSites, autoDeepUpdates } from '../js/analysis/auto-summary-wasm.js';
+
+test('summary projection caps span transfers and filters unresolved owners',()=>{
+  const strings=Array.from({length:4105},(_,i)=>({text:'label'+i,addr:BigInt(i)}));
+  const p={functionsReferencing:addr=>[{addr:7n},{addr:addr<4090n?null:8n}]};
+  const map=autoStringsByFunction(p,strings);
+  assert.deepEqual(map.get(7n),strings.slice(0,16).map(s=>s.text));
+  assert.deepEqual(map.get(8n),strings.slice(4090).map(s=>s.text));
+  const hit={identity:'a',sites:[{addr:10n},{addr:10n}]};
+  assert.deepEqual(autoMutationSites([hit,hit]),[{addr:10n,kind:'store'}]);
+  assert.deepEqual(autoMutationSites([hit,{...hit,identity:'b'}]),[]);
+  assert.deepEqual(autoDeepUpdates([{kind:'compute-store'},{kind:'read'}]),[{kind:'read'}]);
+  assert.deepEqual(Array.from(autoNotable(null,{functionCount:1},{vmAddr:1n,size:4n},null)),[]);
+});

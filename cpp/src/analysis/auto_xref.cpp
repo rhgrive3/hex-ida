@@ -1,0 +1,269 @@
+#include "hex_abi.hpp"
+
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
+namespace {
+using U=uint32_t;
+using V=uint64_t;
+
+// [text end, output count][start, end, size, name handle, flags].
+// The final row of a non-final window carries into the next window. This
+// preserves independent first-name and first-extent precedence at a split.
+struct Function { V start,end,size; U name,flags; };
+static_assert(sizeof(Function)==32);
+bool normalize(U* p, U words, U n, U flags) {
+  if (4ull+8ull*n!=words) return false;
+  const V hi=*reinterpret_cast<V*>(p);
+  auto* rows=reinterpret_cast<Function*>(p+4);
+  U used=0;
+  for (U i=0;i<n;++i) {
+    auto row=rows[i];
+    if (row.end<=row.start) {
+      if (row.size>UINT64_MAX-row.start) return false;
+      row.end=row.size ? row.start+row.size : 0;
+    }
+    if (used && rows[used-1].start==row.start) {
+      auto& prev=rows[used-1];
+      if (!prev.name) prev.name=row.name;
+      if (!prev.end) prev.end=row.end;
+    } else {
+      if (used && rows[used-1].start>row.start) return false;
+      rows[used++]=row;
+    }
+  }
+  const U done=(flags&1) && used ? used-1 : used;
+  for (U i=0;i<done;++i) {
+    auto& row=rows[i];
+    row.flags=!row.name || !row.end;
+    if (!row.end && !(flags&2)) {
+      if (i+1<used) row.end=rows[i+1].start;
+      else if (hi>row.start) row.end=hi;
+      else if (row.start<=UINT64_MAX-4) row.end=row.start+4;
+      else return false;
+    }
+  }
+  p[2]=done;
+  p[3]=used;
+  return true;
+}
+
+struct Table { V start,end,prefix; U raw,kind; };
+static_assert(sizeof(Table)==32);
+bool tables(U* p,U words,U n) {
+  if (8ull*n!=words || n>65536) return false;
+  auto* t=reinterpret_cast<Table*>(p);
+  auto before=[](const Table& a,const Table& b) {
+    if (a.start!=b.start) return a.start<b.start;
+    if (a.end!=b.end) return a.end>b.end;
+    return a.raw<b.raw;
+  };
+  auto sift=[&](U at,U count) {
+    const auto row=t[at];
+    while (2*at+1<count) {
+      U child=2*at+1;
+      if (child+1<count && before(t[child],t[child+1])) ++child;
+      if (!before(row,t[child])) break;
+      t[at]=t[child];
+      at=child;
+    }
+    t[at]=row;
+  };
+  for (U i=0;i<n;++i) {
+    if (!t[i].end || t[i].end>UINT64_MAX-t[i].start) return false;
+    t[i].end+=t[i].start;
+  }
+  for (U i=n/2;i;--i) sift(i-1,n);
+  for (U i=n;i>1;--i) {
+    const auto first=t[0]; t[0]=t[i-1]; t[i-1]=first;
+    sift(0,i-1);
+  }
+  V prefix=0;
+  for (U i=0;i<n;++i) {
+    if (prefix<t[i].end) prefix=t[i].end;
+    t[i].prefix=prefix;
+  }
+  return true;
+}
+
+// State travels with the host's address handles across batches. Dedup keys
+// are exact (function, constant address, kind) triples. Vtable and RTTI
+// records retain their original multiplicity, even at the same address.
+struct Link { U owner,key,tags,seen,type,kind,bases; };
+static_assert(sizeof(Link)==28);
+bool link(U* p,U words,U n) {
+  if (4ull+9ull*n!=words) return false;
+  auto* rows=reinterpret_cast<Link*>(p+4);
+  auto* tags=p+4+7*n;
+  auto* seen=tags+n;
+  for (U i=0;i<n;++i) {
+    const auto& r=rows[i];
+    if (r.owner>=n || r.key>=n || r.type>3) return false;
+    tags[r.owner]=r.tags;
+    seen[r.key]=r.seen;
+  }
+  auto tag=[](U& state,U id) {
+    const U bit=1u<<(20+id);
+    if (!(state&bit)) state=(state&0x0fe00000u)|bit|((state<<3)&0x001fffffu)|id;
+  };
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    U& state=tags[r.owner];
+    r.seen=1;
+    if (!r.type) {
+      ++p[0];
+      tag(state,1);
+    } else if (r.type<=2) {
+      ++p[1];
+      tag(state,r.type);
+      tag(state,3);
+      r.bases=(r.bases&1)?0:(r.bases&2)?1:(r.bases&4)?2:3;
+    } else if (seen[r.key]) r.seen=0;
+    else {
+      ++p[2];
+      seen[r.key]=1;
+      if (r.kind>=1 && r.kind<=3) tag(state,3+r.kind);
+    }
+    r.tags=state;
+  }
+  return true;
+}
+
+bool policy(U* p,U words) {
+  if (words!=8) return false;
+  const double limit=*reinterpret_cast<double*>(p);
+  const U cap=__builtin_isfinite(limit) && limit>=0 ?
+    (limit>=4294967295.0 ? UINT32_MAX : static_cast<U>(limit)) : 16000000;
+  const U available=p[2]/4;
+  const bool scan=p[3] && p[4] && p[5] && p[6];
+  p[0]=scan ? (available<cap ? available : cap) : 0;
+  p[1]=scan && available>cap;
+  p[2]=!scan;
+  p[3]=scan && p[7];
+  return true;
+}
+// Chunk boundary decisions for vtables (6), constants (7), jump tables
+// (8) and read/modify/write pairs (9). The index breaks ties in input order.
+struct Hit { U start,len,flags,stride,elem,index; };
+static_assert(sizeof(Hit)==24);
+V group(const Hit& r,U mode) {
+  if (mode==6) return r.flags&12;
+  if (mode!=7) return 0;
+  return (V(r.flags)<<32)+(V(r.stride)<<16)+(r.flags==3 && r.stride?r.start%r.stride:0);
+}
+
+void sort_hits(Hit* t,U n,U mode) {
+  auto before=[mode](const Hit& x,const Hit& y) {
+    const V a=group(x,mode), b=group(y,mode);
+    if (a!=b) return a<b;
+    if (mode==2) {
+      if (x.flags!=y.flags) return x.flags<y.flags;
+      if (x.stride!=y.stride) return x.stride<y.stride;
+    }
+    if (x.start!=y.start) return x.start<y.start;
+    if ((mode==7 || mode==9) && x.len!=y.len) return x.len<y.len;
+    if (mode==1 && x.flags!=y.flags) return x.flags<y.flags;
+    return x.index<y.index;
+  };
+  auto sift=[&](U at,U count) {
+    const auto row=t[at];
+    while (2*at+1<count) {
+      U child=2*at+1;
+      if (child+1<count && before(t[child],t[child+1])) ++child;
+      if (!before(row,t[child])) break;
+      t[at]=t[child];
+      at=child;
+    }
+    t[at]=row;
+  };
+  for (U i=1;i<n;++i) if (before(t[i],t[i-1])) {
+    for (U j=n/2;j;--j) sift(j-1,n);
+    for (U j=n;j>1;--j) {
+      const auto first=t[0]; t[0]=t[j-1]; t[j-1]=first;
+      sift(0,j-1);
+    }
+    break;
+  }
+}
+
+bool merge_hits(U* p,U words,U n,U mode,U width) {
+  if (1ull+6ull*n!=words || (mode==6 && width!=4 && width!=8)) return false;
+  auto* t=reinterpret_cast<Hit*>(p+1);
+  sort_hits(t,n,mode);
+  U used=0;
+  V end=0;
+  for (U i=0;i<n;++i) {
+    const auto row=t[i];
+    const U unit=mode==6 ? (row.flags&8 ? 4 : width) : (row.flags==3 ? row.stride : row.elem);
+    const V next=row.start+V(row.len)*(mode==6 ? unit : 1);
+    if (used) {
+      auto& last=t[used-1];
+      if (mode<8 && row.start<end && group(last,mode)==group(row,mode)) {
+        if (!unit) return false;
+        if (next>end) end=next;
+        last.len=U((end-last.start)/(mode==6?unit:1));
+        if (mode==6) last.flags=(last.flags&15)|(row.flags&2);
+        continue;
+      }
+      if (mode>=8 && row.start==last.start && (mode==8 || row.len==last.len)) {
+        if (__builtin_popcount(row.flags&255)>__builtin_popcount(last.flags&255) ||
+            (mode==9 && (row.flags&1) && !(last.flags&1))) last=row;
+        continue;
+      }
+    }
+    t[used++]=row;
+    end=next;
+  }
+  if (mode<8) sort_hits(t,used,mode-5);
+  if (mode==7) for (U i=0;i<used;++i) {
+    const U unit=t[i].flags==3 ? t[i].stride : t[i].elem;
+    if (!unit) return false;
+    t[i].elem=t[i].len/unit;
+  }
+  p[0]=used;
+  return true;
+}
+} // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_xref")
+HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint32_t flags) {
+  const uintptr_t addr=reinterpret_cast<uintptr_t>(p);
+  if (!addr || (addr&7) || !bytes || (bytes&3) || bytes>8*1024*1024) return HEX_ERR_INVALID_ARG;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* a=hex::runtime::shared_scratch_arena();
+  const auto base=reinterpret_cast<uintptr_t>(a->base());
+  if (addr<base || bytes>a->used() || addr-base>a->used()-bytes) return HEX_ERR_INVALID_ARG;
+#elif defined(__wasm__)
+  if (uint64_t(addr)+bytes>uint64_t(__builtin_wasm_memory_size(0))*65536u) return HEX_ERR_INVALID_ARG;
+#endif
+  const U words=bytes/4;
+  bool ok=false;
+  switch (cmd) {
+    case 1: ok=normalize(p,words,n,flags); break;
+    case 2: ok=tables(p,words,n); break;
+    case 3: ok=link(p,words,n); break;
+    case 4: ok=policy(p,words); break;
+    case 6: case 7: case 8: case 9:
+      ok=merge_hits(p,words,n,cmd,flags); break;
+    case 10: {
+      if (bytes<20 || n>bytes-20) break;
+      const auto* roles=reinterpret_cast<const uint8_t*>(p+5);
+      for (U i=0;i<n;++i) if (roles[i]<=4) ++p[roles[i]];
+      ok=true;
+      break;
+    }
+    case 5: {
+      if (words<2 || 2ull*n+2!=words) break;
+      const auto* addresses=reinterpret_cast<V*>(p+2);
+      p[0]=p[1]=1;
+      for (U i=1;i<n;++i) {
+        if (addresses[i]<addresses[i-1]) p[0]=0;
+        if (addresses[i]<=addresses[i-1]) p[1]=0;
+      }
+      ok=true;
+      break;
+    }
+  }
+  return ok ? HEX_OK : HEX_ERR_INVALID_ARG;
+}

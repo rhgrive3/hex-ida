@@ -147,10 +147,11 @@ export async function buildRecognitionState({
     if (!isCurrent()) return null;
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
     const windowEnd = sym.functionWindowBound?.(address) || null;
-    const owner = fields?.ownerOf?.(address) || null;
+    const owners = autoWasm ? fields?.ownersOf?.(address) : null;
+    const owner = owners ? owners[0] : fields?.ownerOf?.(address) || null;
     const swiftName = !autoWasm && name && /^(.*)::method_(\d+)$/.exec(name);
     functions[i] = {
-      address, name, ...(autoWasm ? { windowEnd } : { size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0 }),
+      address, name, ...(autoWasm ? { windowEnd, ownerCount:owners?.length ?? Number(!!owner) } : { size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0 }),
       objc: owner?.className ? { class: owner.className } : emptyMetadata,
       swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
       strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
