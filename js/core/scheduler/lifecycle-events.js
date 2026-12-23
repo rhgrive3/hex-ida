@@ -1,3 +1,4 @@
+/** @type {Map<string, any>} */
 const TYPED_ARRAY_CTORS = new Map([
   ['[object Int8Array]', Int8Array],
   ['[object Uint8Array]', Uint8Array],

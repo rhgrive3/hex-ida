@@ -135,7 +135,11 @@ async function actionFrontier(rows, maximum, work) {
   policy: 'Pareto impact/reuse versus all supplied costs; deterministic lexicographic presentation, not a probability model' };
 }
 
-/** Bound input comes from the existing owner adapter; no model verdict writes. */
+/**
+ * Bound input comes from the existing owner adapter; no model verdict writes.
+ * @param {Record<string, any>} request
+ * @param {Record<string, any>} [options]
+ */
 export async function describeInvestigationFrontier(request, { world, assumptions, snapshotId, work,
   getContext = null, resolveDischarge = null } = {}) {
   assertWorldScope(world); assertAssumptionSet(assumptions, world); assertScopedAnalysisWork(work);
@@ -297,6 +301,11 @@ export async function describeInvestigationFrontier(request, { world, assumption
 export class InvestigationViewCache {
   #entries = new Map(); #maximumJobs;
   constructor({ maximumJobs = 2 } = {}) { this.#maximumJobs = exactInteger(maximumJobs, 'investigation-view-cache-cap', { min: 1, max: 4 }); }
+  /**
+   * @param {any} view
+   * @param {any} [previousViewId]
+   * @param {Record<string, any>} [options]
+   */
   project(view, previousViewId = null, { work } = {}) {
     assertScopedAnalysisWork(work);
     if (!VIEWS.has(view) || view?.schema !== INVESTIGATION_FRONTIER_SCHEMA || !view.id || view.exact !== false) contractFail('investigation-view-cache-input');
@@ -343,9 +352,12 @@ export class InvestigationViewCache {
   clear() { this.#entries.clear(); }
 }
 
-/** Frontier of a service-loaded current FlowAnswer. Uses the same dependency
+/**
+ * Frontier of a service-loaded current FlowAnswer. Uses the same dependency
  * and Pareto inspection policy as existing jobs, without creating fake jobs or
  * turning model anchors into authoritative obligations. No actions execute.
+ * @param {any} bundle
+ * @param {Record<string, any>} [options]
  */
 export async function describeDemandInvestigation(bundle, { artifactId, maximumActions = 16,
   world, assumptions, work, isCurrent } = {}) {
