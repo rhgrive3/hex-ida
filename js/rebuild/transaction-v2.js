@@ -988,6 +988,27 @@ function relocationBindingsMatchMaterialization(transaction, materialized) {
   return true;
 }
 
+function resolveMaxSourceBytes(transaction, options, invalidStatus) {
+  let sourceCeiling = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
+  if (options.maxSourceBytes != null) {
+    try { sourceCeiling = positiveSafe(options.maxSourceBytes, DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, 2_147_483_647, 'rebuild-v2-max-source-budget-invalid'); }
+    catch { return { ok: false, result: { status: invalidStatus, reason: 'rebuild-v2-max-source-budget-invalid', transactionId: transaction.transactionId } }; }
+  }
+  if (options.maxOutputBytes == null) {
+    return { ok: true, maxSourceBytes: sourceCeiling, declaredLimit: null };
+  }
+  let declaredLimit;
+  try { declaredLimit = positiveSafe(options.maxOutputBytes, 2_147_483_647, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
+  catch { return { ok: false, result: { status: invalidStatus, reason: 'rebuild-v2-max-output-budget-invalid', transactionId: transaction.transactionId } }; }
+  const sizeDelta = transaction.sizeDelta;
+  if (!Number.isSafeInteger(sizeDelta)) {
+    return { ok: false, result: { status: invalidStatus, reason: 'rebuild-v2-size-delta-invalid', transactionId: transaction.transactionId } };
+  }
+  const shrinkAllowance = sizeDelta < 0 ? Math.min(sourceCeiling, -sizeDelta) : 0;
+  const maxSourceBytes = Math.min(sourceCeiling, Math.max(declaredLimit, declaredLimit + shrinkAllowance));
+  return { ok: true, maxSourceBytes, declaredLimit };
+}
+
 export async function materializeRebuildTransaction(transaction, source, options = {}) {
   if (!transaction || transaction.schemaVersion !== REBUILD_TRANSACTION_SCHEMA) return { status: 'rejected', reason: 'rebuild-v2-transaction-schema-invalid' };
   if (!transactionIdentityValid(transaction)) return { status: 'rejected', reason: 'rebuild-v2-transaction-identity-invalid', transactionId: transaction.transactionId || null };
@@ -996,12 +1017,10 @@ export async function materializeRebuildTransaction(transaction, source, options
   // is read, hashed, and copied; otherwise the advertised resource budget
   // cannot protect materialization admission. The implicit budget is derived
   // from the source length itself, so only an explicit limit is evaluable here.
-  let maxSourceBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
-  if (options.maxOutputBytes != null) {
-    let declaredLimit;
-    try { declaredLimit = positiveSafe(options.maxOutputBytes, 2_147_483_647, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
-    catch { return { status: 'rejected', reason: 'rebuild-v2-max-output-budget-invalid' }; }
-    maxSourceBytes = Math.max(declaredLimit, declaredLimit - Math.min(0, transaction.sizeDelta || 0));
+  const sourceBudget = resolveMaxSourceBytes(transaction, options, 'rejected');
+  if (!sourceBudget.ok) return sourceBudget.result;
+  const { maxSourceBytes, declaredLimit } = sourceBudget;
+  if (declaredLimit != null) {
     const declaredLength = declaredSourceLength(source);
     if (declaredLength != null) {
       const declaredFinal = declaredLength + transaction.sizeDelta;
@@ -1161,13 +1180,9 @@ export async function validateRebuildTransaction(transaction, materialized, opti
   if (!materialized || materialized.status !== 'materialized' || materialized.transactionId !== transaction.transactionId) return { status: 'invalid', reason: 'rebuild-v2-materialization-invalid' };
   let original;
   if (options.original == null) return { status: 'invalid', reason: 'rebuild-v2-original-source-required', transactionId: transaction.transactionId };
-  let maxSourceBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
-  if (options.maxOutputBytes != null) {
-    let declaredLimit;
-    try { declaredLimit = positiveSafe(options.maxOutputBytes, DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
-    catch { return { status: 'invalid', reason: 'rebuild-v2-max-output-budget-invalid', transactionId: transaction.transactionId }; }
-    maxSourceBytes = Math.max(declaredLimit, declaredLimit - Math.min(0, transaction.sizeDelta || 0));
-  }
+  const sourceBudget = resolveMaxSourceBytes(transaction, options, 'invalid');
+  if (!sourceBudget.ok) return sourceBudget.result;
+  const { maxSourceBytes } = sourceBudget;
   try { original = await sourceBytes(options.original, { maxBytes: maxSourceBytes, signal: options.signal }); }
   catch (error) {
     if (options.signal?.aborted || error?.name === 'AbortError') {

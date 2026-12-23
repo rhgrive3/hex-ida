@@ -483,3 +483,47 @@ test('Track4 R1 #7: shrinking rebuild transaction succeeds when maxOutputBytes e
   assert.notEqual(val.reason, 'rebuild-v2-source-size-limit-exceeded');
 });
 
+test('Track4 R2: huge negative sizeDelta cannot bypass DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES cap', async () => {
+  const defaultCap = 128 * 1024 * 1024;
+  const overCapSize = defaultCap + 1024;
+  let fullReadCalled = false;
+  const hugeBlob = makeSparseBlob(overCapSize, () => { fullReadCalled = true; });
+  const small = new Uint8Array([0x10, 0x20, 0x30, 0x40]);
+
+  const tx = createRebuildTransaction({
+    binaryId: 'bin-huge-neg-delta',
+    format: 'elf',
+    architecture: 'arm64',
+    loaderVersion: 'v1',
+    sourceHash: `bytes:${stableDigestBytes(small)}`,
+    operations: [{ id: 'op1', offset: 0, before: [0x10], after: [], provenance: { source: 'test' } }],
+  });
+  // Valid shrinking tx with maxOutputBytes > DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES:
+  // without clamping, maxSourceBytes would be overCapSize + 1 and hugeBlob would be read.
+  const mat = await materializeRebuildTransaction(tx, hugeBlob, { maxOutputBytes: overCapSize });
+  assert.equal(mat.status, 'rejected');
+  assert.equal(fullReadCalled, false, 'must not read oversized Blob even with negative sizeDelta and large maxOutputBytes');
+  assert.equal(mat.reason, 'rebuild-v2-source-size-limit-exceeded');
+  assert.equal(mat.maxBytes, defaultCap, 'maxSourceBytes must be clamped to DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES');
+
+  // Non-finite sizeDelta must fail closed before reading source
+  const nanTx = { ...tx, sizeDelta: Number.NaN };
+  const nanRes = await materializeRebuildTransaction(nanTx, hugeBlob, { maxOutputBytes: 1024 });
+  assert.equal(nanRes.status, 'rejected');
+  assert.equal(fullReadCalled, false);
+
+  // Explicit small maxOutputBytes with valid small shrinking tx still works cleanly
+  const validShrink = await materializeRebuildTransaction(tx, small, { maxOutputBytes: small.length - 1 });
+  assert.equal(validShrink.status, 'materialized');
+  assert.equal(validShrink.bytes.byteLength, small.length - 1);
+
+  // validateRebuildTransaction also rejects oversized original even with maxOutputBytes > defaultCap
+  const valRes = await validateRebuildTransaction(tx, validShrink, {
+    original: hugeBlob,
+    maxOutputBytes: overCapSize,
+  });
+  assert.equal(valRes.status, 'invalid');
+  assert.equal(valRes.reason, 'rebuild-v2-source-size-limit-exceeded');
+  assert.equal(valRes.maxBytes, defaultCap);
+  assert.equal(fullReadCalled, false);
+});
