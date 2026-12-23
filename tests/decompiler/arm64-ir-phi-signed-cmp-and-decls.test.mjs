@@ -19,7 +19,7 @@ test('ARM64 IR signed comparisons emit signed int32_t cast on unsigned locals (s
   });
   assert.ok(raw && typeof raw.pseudocode === 'string');
   // Signed b.le / > 0 comparison on uint32_t local must preserve signedness via (int32_t)
-  assert.match(raw.pseudocode, /\(int32_t\)v\d+\s*>\s*0/);
+  assert.match(raw.pseudocode, /\(int32_t\)(?:v\d+|sv_4)\s*>\s*0/);
   const lifted = liftReexecutableText(raw.pseudocode, {});
   assert.ok(lifted && typeof lifted.code === 'string');
   assert.match(lifted.code, /return\s+sv_4;/);

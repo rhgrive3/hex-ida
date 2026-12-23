@@ -2966,7 +2966,9 @@ function safeStringAt(stringAt, raw) {
 const STYLE_CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|intptr_t|unsigned\s+__int64|__int64|uint64_t|uint64)\)\s*)?(?:(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\b|\(\s*(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\s*\))/g;
 const STYLE_CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}(?:(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)|\(\s*(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*\))\s*$/;
 
-const STYLE_UNK_VALUE_RE = /^\s*(?:\([\w\s]+\**\)\s*)*(unk_[0-9A-Fa-f]+)\s*$/;
+// REG-GLOBAL-DISPLAY-STRING-CAST: only pointer and 64-bit integer casts keep the
+// address; `(uint8_t)(uint64_t)unk_1000` is the number 0, not the text.
+const STYLE_UNK_VALUE_RE = /^\s*(?:\((?:[\w\s]+\*+|(?:unsigned\s+|signed\s+)?__int64|u?int64_t|u?int64|u?intptr_t|_QWORD)\s*\)\s*)*(unk_[0-9A-Fa-f]+)\s*$/;
 const STYLE_BYTE_COPY_RE = /^(?:__hex_\w*|(?:__builtin_|_+)?(?:mem|bcopy|bcmp|bzero)\w*)$/;
 
 // REG-GLOBAL-DISPLAY-STRING: `log((void *)unk_1000A2F0)` passes the text at that

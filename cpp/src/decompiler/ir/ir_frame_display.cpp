@@ -433,7 +433,13 @@ class FrameNamer {
       CExpr* call = b_.make_call(kSaveHelper, args, 2u, CType::void_t(), at->source_addr, at->source_block);
       CStmt* s = b_.make_expr_stmt(call, at->source_addr, at->source_block);
       if (!in_struct && !append_local(array_decl(nm, "uint64_t", n))) return;
-      if (!s || !base || !args[1] || !call) return;
+      // REG-FRAME-DISPLAY-SAVE-LINES: the line map must still lead from the later
+      // stores (`stp x29,x30` after `stp x20,x19`) to this statement.
+      uint64_t* addrs = b_.alloc_zero<uint64_t>(n);
+      if (!s || !base || !args[1] || !call || !addrs) return;
+      for (uint32_t k = i; k < i + n; ++k) addrs[k - i] = saves_[k].stmt->source_addr;
+      s->folded_addrs = addrs;
+      s->folded_count = n;
       for (uint32_t k = i; k < i + n; ++k) f_.body->stmts[saves_[k].index] = nullptr;
       f_.body->stmts[saves_[first].index] = s;
       if (!in_struct)

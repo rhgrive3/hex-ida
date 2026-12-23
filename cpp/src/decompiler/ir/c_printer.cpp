@@ -359,7 +359,7 @@ static bool is_math_header_name(hex::StringView name) {
       "lrint", "lround",
       "modf", "nan", "nearbyint", "nextafter", "nexttoward",
       "pow",
-      "remainder", "remquo", "rint", "round",
+      "remainder", "remquo", "rint", "round", "roundeven",
       "scalbln", "scalbn", "sin", "sinh", "sqrt",
       "tan", "tanh", "tgamma", "trunc",
       "__isnan", "__isinf", "__finite", "__signbit", "__fpclassify"};

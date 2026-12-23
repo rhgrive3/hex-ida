@@ -753,6 +753,7 @@ struct LoweringCtx {
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
+  bool writes_fpcr = false;  // REG-DISPLAY-FPCR-ROUNDING
   bool swift_abi = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
@@ -5531,14 +5532,20 @@ struct LoweringCtx {
         const bool f32 = (ins.width == 32u);
         const char* fn = nullptr;
         // The default FP environment (round to nearest even) is a precondition
-        // of every scalar FP lowering; FPCR access is rejected before this point.
+        // of every Recompile FP lowering, which rejects FPCR access before this point.
         switch (ins.subop) {
           case FP_RINTP: fn = f32 ? "ceilf" : "ceil"; break;
           case FP_RINTM: fn = f32 ? "floorf" : "floor"; break;
           case FP_RINTZ: fn = f32 ? "truncf" : "trunc"; break;
           case FP_RINTA: fn = f32 ? "roundf" : "round"; break;
           case FP_RINTX: fn = f32 ? "rintf" : "rint"; break;  // signals inexact
+          // REG-DISPLAY-FPCR-ROUNDING (`msr fpcr,x0; frintn d0,d0; ret`, 1.25 with
+          // round-up set): FRINTN is always to nearest even (1.0), nearbyint
+          // follows the mode (2.0). Display keeps such functions, so it needs
+          // both names. See test_display_unmodeled_effects_native.
           case FP_RINTN:
+            if (writes_fpcr) { fn = f32 ? "roundevenf" : "roundeven"; break; }
+            [[fallthrough]];
           case FP_RINTI: fn = f32 ? "nearbyintf" : "nearbyint"; break;
           default:
             if (unhandled_op_count) ++*unhandled_op_count;
@@ -10656,6 +10663,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;
+  // `dead` is not consulted: an FPCR write is an effect, and an extra match only
+  // selects the more exact name.
+  for (uint32_t i = 0u; config.display_abi_gaps && i < inst_count; ++i)
+    lctx.writes_fpcr |= input.insts[i].op == OP_SYS_INTRINSIC &&
+                        input.insts[i].subop == IR_SYS_MSR && input.insts[i].imm == kSysRegFpcr;
   lctx.swift_abi = naming_cfg.is_swift_abi;
   lctx.annotate_clobber = annotate_clobber;
   lctx.annotated_arg_count = &res.annotated_arg_count;

@@ -19,7 +19,8 @@ alignas(16) uint8_t g_out[2 * 1024 * 1024];
 alignas(16) uint8_t g_scratch[8 * 1024 * 1024];
 
 template <size_t N>
-std::string run(const uint32_t (&words)[N], const char* name, IrV2OutputIntent intent, HexStatus* status = nullptr) {
+std::string run(const uint32_t (&words)[N], const char* name, IrV2OutputIntent intent, HexStatus* status = nullptr,
+                uint64_t pc = 0u, uint32_t* line_at_pc = nullptr) {
   hex::Arena out_arena, scratch;
   out_arena.init_fixed(g_out, sizeof(g_out));
   scratch.init_fixed(g_scratch, sizeof(g_scratch));
@@ -34,6 +35,9 @@ std::string run(const uint32_t (&words)[N], const char* name, IrV2OutputIntent i
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch, in, &out);
   if (status) *status = st;
   else assert(st == HEX_OK);
+  if (line_at_pc)
+    for (uint32_t i = 0u; i < out.linemap_count; ++i)
+      if (out.linemap[i].addr == pc) *line_at_pc = out.linemap[i].line_no;
   return out.text ? std::string(out.text, out.text_len) : std::string();
 }
 
@@ -74,6 +78,11 @@ int main() {
     assert(has(c, "(&frame.local_38"));
     assert(lacks(c, "stack_frame + "));
     assert(lacks(c, "in_x19"));
+    // REG-FRAME-DISPLAY-SAVE-LINES: both STPs lead to the one save line.
+    uint32_t first = 0u, second = 0u;
+    run(overlap, "t_overlap", IrV2OutputIntent::Display, nullptr, 0x1004u, &first);
+    run(overlap, "t_overlap", IrV2OutputIntent::Display, nullptr, 0x1008u, &second);
+    assert(first != 0u && first == second);
     // Recompile C keeps its byte array and its explicit rejection rules.
     HexStatus st = HEX_OK;
     const std::string r = run(overlap, "t_overlap", IrV2OutputIntent::Recompile, &st);

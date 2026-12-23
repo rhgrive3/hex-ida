@@ -75,6 +75,17 @@ int main() {
   marked({0xd53b4400u, kRet});  // mrs x0, fpcr
   CHECK(has("return (uint64_t)__hex_read_fpcr();"));
 
+  // REG-DISPLAY-FPCR-ROUNDING: FRINTN ignores FPCR, FRINTI follows it. With
+  // round-up set by X0, 1.25 becomes 1.0 and 2.0: the text must differ.
+  marked({0xd51b4400u, 0x1e644000u, kRet});  // msr fpcr,x0; frintn d0,d0
+  CHECK(has("roundeven(") && !has("nearbyint("));
+  marked({0xd51b4400u, 0x1e244000u, kRet});  // msr fpcr,x0; frintn s0,s0
+  CHECK(has("roundevenf(") && !has("nearbyint"));
+  marked({0xd51b4400u, 0x1e67c000u, kRet});  // msr fpcr,x0; frinti d0,d0
+  CHECK(has("nearbyint(") && !has("roundeven"));
+  run({0x1e644000u, kRet}, IrV2OutputIntent::Display);  // frintn alone
+  CHECK(has("nearbyint("));
+
   // REG-DISPLAY-FPSR-FLAGS: fdiv d2,d0,d1; mrs x0,fpsr; ret returns the
   // divide-by-zero flag. The unused quotient must not vanish from the text.
   CHECK(run({0x1e611802u, 0xd53b4420u, kRet}, IrV2OutputIntent::Display).status == HEX_ERR_UNSUPPORTED);

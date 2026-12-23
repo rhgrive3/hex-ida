@@ -155,6 +155,17 @@ test('a pointer to constant text is shown as the text', () => {
   assert.match(style('    v1 = (uint64_t)unk_1000;'), /unk_1000; *\/\/ "result: %d\\n"/);
 });
 
+test('REG-GLOBAL-DISPLAY-STRING-CAST: a cast that drops address bits is not the text', () => {
+  for (const cast of ['(uint8_t)(uint64_t)', '(uint32_t)', '(uint64_t)(uint32_t)', '(int)', '(bool)']) {
+    const out = style(`    log_line(${cast}unk_1000);`);
+    assert.match(out, /unk_1000\)/, cast);
+    assert.doesNotMatch(out, /result/, cast);
+  }
+  for (const cast of ['', '(void*)', '(const char*)', '(uint64_t)', '(int64_t)(uint64_t)', '(uint32_t*)(uint64_t)']) {
+    assert.match(style(`    log_line(${cast}unk_1000);`), /log_line\("result: %d\\n"\)/, cast);
+  }
+});
+
 test('other uses of the address keep the name', () => {
   // Short text and byte copies: a comment, not a literal.
   assert.match(style('    log_line((void*)unk_2000);'), /unk_2000\);.*\/\/ "H"/);
