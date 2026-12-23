@@ -141,7 +141,7 @@ namespace {
 // worker's unbounded address arithmetic. A base close to UINT64_MAX plus
 // an offset must never wrap to a low code address. Zero is not a pointer.
 bool pointer_in_code(uint64_t value, uint64_t base, uint32_t fmt,
-                     uint64_t lo, uint64_t hi) {
+                     uint64_t lo, uint64_t hi, uint64_t* resolved=nullptr) {
   if (!value) return false;
   const bool arm64e = fmt == 1 || fmt == 7 || fmt == 9 || fmt == 10 || fmt == 12;
   const bool auth = value >> 63;
@@ -157,6 +157,7 @@ bool pointer_in_code(uint64_t value, uint64_t base, uint32_t fmt,
   }
   if (!value || (relative && value > UINT64_MAX - base)) return false;
   const uint64_t address = relative ? base + value : value;
+  if (resolved) *resolved=address;
   return address >= lo && address < hi && !(address & 3u);
 }
 
@@ -197,4 +198,105 @@ int32_t hex_arm64_function_metadata(const uint32_t* words, uint32_t count,
     }
   }
   return static_cast<int32_t>(n);
+}
+
+// REG-DISCOVERY-RECORDS (tests/wasm-function-discovery.test.mjs). These
+// variable-length metadata lists can cross an I/O window. The worker supplies
+// a lookahead, the decoder reports the next unconsumed header. No borrowed
+// pointer or partially validated method list may escape a call.
+extern "C" HEX_WASM_EXPORT("hex_discovery_records")
+int32_t hex_discovery_records(uint32_t* h, uint32_t bytes, uint32_t op,
+                              uint64_t field, uint64_t image, uint64_t lo, uint64_t hi) {
+  if (bytes<32 || bytes>2097152 || (reinterpret_cast<uintptr_t>(h)&7) ||
+      !valid_span(h,bytes)) return -1;
+  const uint32_t n=h[0], arg=h[1], aux=h[2];
+  if (n>bytes-32 || n>UINT64_MAX-field) return -1;
+  const uint32_t off=(32+n+7)&~7u;
+  if (off>bytes) return -1;
+  const auto* b=reinterpret_cast<const uint8_t*>(h+8);
+  auto* out=reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(h)+off);
+  const uint32_t cap=(bytes-off)/8;
+  uint32_t used=0;
+  h[3]=h[4]=0;
+  auto u16=[&](uint32_t p)->uint32_t { return b[p] | (uint32_t(b[p+1])<<8); };
+  auto u32=[&](uint32_t p) { return u16(p) | (u16(p+2)<<16); };
+  auto relative=[&](uint32_t p, uint64_t& addr) {
+    const int64_t delta=static_cast<int32_t>(u32(p));
+    addr=field+p+static_cast<uint64_t>(delta);
+    return delta<0 ? addr<=field+p : addr>=field+p;
+  };
+  if (op==0) {
+    if (lo>=hi || arg>n) return -1;
+    uint32_t p=0;
+    while (p<arg && p+8<=n) {
+      const uint32_t raw=u32(p), stride=raw&0xfffc, count=u32(p+4);
+      const bool rel=raw>>31;
+      if (!count || count>8192 || stride!=(rel ? 12u:24u) || count>(n-p-8)/stride) {
+        p+=4; continue;
+      }
+      const uint32_t start=used;
+      bool valid=true;
+      for (uint32_t i=0; i<count; ++i) {
+        const uint32_t k=p+8+stride*i+(rel ? 8:16);
+        uint64_t addr=0;
+        if (rel) valid=relative(k,addr);
+        else {
+          const uint64_t v=u32(k) | (uint64_t(u32(k+4))<<32);
+          valid=pointer_in_code(v,image,aux,lo,hi,&addr);
+        }
+        if (!valid || addr<lo || addr>=hi || (addr&3)) { valid=false; break; }
+        if (used>=cap) return -2;
+        out[used++]=addr;
+      }
+      // #8811: only a wholly valid list owns its payload.
+      if (!valid) { used=start; p+=4; }
+      else p+=8+count*stride;
+    }
+    h[3]=p;
+  } else if (op==1) {
+    // Swift relative fields. A zero delta is absent, not the field itself.
+    if (lo>=hi || (arg!=4 && arg!=8 && arg!=12) || aux>arg-4) return -1;
+    for (uint32_t p=aux; p+4<=n; p+=arg) {
+      uint64_t addr;
+      if (!u32(p) || !relative(p,addr) || addr<lo || addr>=hi || (addr&3)) continue;
+      if (used>=cap) return -2;
+      out[used++]=addr;
+    }
+  } else if (op==2) {
+    // #5371: 4 KiB page plus at most 256 common encodings (8-bit index).
+    // #8789: report skipped words separately for the shared work budget.
+    if (arg<8 || arg>4096 || arg>n || aux>256 || aux>(n-arg)/4) return -1;
+    const uint32_t kind=u32(0), start=u16(4), count=u16(6);
+    h[3]=kind;
+    if (kind!=2 && kind!=3) return 0;
+    const uint32_t stride=kind==2 ? 8:4;
+    for (uint32_t i=0; i<count; ++i) {
+      const uint32_t p=start+i*stride;
+      if (p+stride>arg) break;
+      const uint32_t word=u32(p), idx=word>>24;
+      uint32_t enc=0;
+      if (kind==2) enc=u32(p+4);
+      else if (idx<aux) enc=u32(arg+idx*4);
+      else if (arg>=12 && idx-aux<u16(10)) {
+        const uint32_t q=u16(8)+(idx-aux)*4;
+        if (q+4<=arg) enc=u32(q);
+      }
+      if (enc&0x80000000u) { ++h[4]; continue; }
+      if (used>=cap) return -2;
+      out[used++]=kind==2 ? word : word&0xffffffu;
+    }
+  } else if (op==3) {
+    // #8816: charge every pair, including duplicates and invalid addresses.
+    // The worker can stop at either limit without copying a rejected prefix.
+    for (uint32_t p=0; p+8<=n; p+=8) {
+      if (used>=arg) { h[3]=1; break; }
+      if (h[4]>=aux) { h[3]=2; break; }
+      ++h[4];
+      const uint32_t fn=u32(p), table=u32(p+4);
+      if (!table || table>UINT64_MAX-image || fn>UINT64_MAX-image) continue;
+      if (used>=cap) return -2;
+      out[used++]=(uint64_t(table)<<32)|fn;
+    }
+  } else return -1;
+  return static_cast<int32_t>(used);
 }

@@ -10346,6 +10346,39 @@ let nextProgramScanGeneration = 1;
 // Sparse function-boundary records. Always detach the output from scratch
 // before returning to the worker, which may call other engine APIs or yield.
 export const DISCOVERY_SCAN_WORDS = 65536;
+// REG-DISCOVERY-RECORDS: bounded worker-owned metadata, never an engine
+// view. Discard the entire result if the scratch reset retires this engine.
+export function wasmDiscoveryRecords(bytes, op, arg, aux, field=0n, image=0n, lo=0n, hi=0n) {
+  const domain = 'discovery_records';
+  if (getEngineMode()==='js' || !(bytes instanceof Uint8Array) || bytes.length>524288 ||
+      ![field,image,lo,hi].every(v=>typeof v==='bigint' && BigInt.asUintN(64,v)===v) ||
+      ![op,arg,aux].every(v=>Number.isInteger(v) && (v>>>0)===v)) return noteFallback(domain,'invalid_input');
+  const ex=getHexEngineExportsSafe();
+  if (!ex?.hex_discovery_records || isRetiredEngine(ex) || bytes.buffer===ex.memory.buffer)
+    return noteFallback(domain,'unavailable');
+  const offset=(32+bytes.length+7)&~7;
+  const capacity=Math.floor(bytes.length/(op===3 ? 8:4));
+  const size=offset+8*capacity;
+  let result=null;
+  try {
+    resetEngineScratch(ex);
+    const ptr=allocEngineScratch(ex,size);
+    if (!ptr) return noteFallback(domain,'oom');
+    const h=new Uint32Array(ex.memory.buffer,ptr,8);
+    h.set([bytes.length,arg,aux]);
+    new Uint8Array(ex.memory.buffer,ptr+32,bytes.length).set(bytes);
+    const count=ex.hex_discovery_records(ptr,size,op,field,image,lo,hi);
+    if (count<0 || count>capacity) return noteFallback(domain,'invalid_result');
+    result={values:new BigUint64Array(ex.memory.buffer,ptr+offset,count).slice(),status:h[3],charged:h[4]};
+  } catch (error) {
+    return noteFallback(domain,'exception',error,ex);
+  } finally {
+    if (!resetScratchSafe(ex,domain)) result=null;
+  }
+  if (result) recordWasmCall(domain);
+  return result;
+}
+
 export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0) {
   const domain = 'function_decisions';
   if (getEngineMode()==='js' || (op!==15 && op!==16) || !(data instanceof Uint32Array) ||

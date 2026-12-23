@@ -216,3 +216,52 @@ test('REG-DISCOVERY-BITMAP: direct evidence preserves mixed windows and high add
     }
   }
 });
+
+test('REG-DISCOVERY-RECORDS: compact pages, common encoding bounds, LSDA truncation and aliases',()=>{
+  const ctx=loadWorker(engine);
+  const buf=new Uint8Array(256), view=new DataView(buf.buffer);
+  const set=(p,x)=>view.setUint32(p,x,true);
+  set(0,1);set(4,28);set(8,1);set(20,32);set(24,4);
+  set(28,0x80000000);
+  for (let i=0; i<4; ++i) {
+    set(32+12*i,32*i); set(36+12*i,[80,112,112,0][i]);set(40+12*i,160+16*i);
+  }
+  set(80,2);set(84,8|(2<<16));set(88,8);set(96,16);set(100,0x80000000);
+  set(112,3);set(116,12|(2<<16));set(120,20|(1<<16));set(124,0x01000004);set(128,8);
+  for (let i=0; i<6; ++i) {set(160+8*i,i*4);set(164+8*i,i%2===0?16+i:0);}
+  const records=(...args)=>ctx.discoveryRecords(engine,...args);
+  for (const fn of ['parseUnwindStarts','parseUnwindLsdaEntries']) {
+    for (const cap of [0,1,2,4,8,100]) {
+      const opts={maxWork:cap,maxResults:cap};
+      const expected=ctx.MachO[fn](buf,base,opts);
+      const actual=ctx.MachO[fn](buf,base,{...opts,records});
+      assert.deepEqual(actual,expected);
+      assert.equal(actual.truncationReason,expected.truncationReason);
+    }
+  }
+  assert.throws(()=>ctx.discoveryRecords({},buf,0,0,0),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-DISCOVERY-RECORDS: atomic ObjC lists across windows, Swift slots and initializer filtering',async()=>{
+  const ctx=loadWorker(engine), data=new Uint8Array(262144+64);
+  const view=new DataView(data.buffer), set=(p,x)=>view.setUint32(p,x,true);
+  const start=262144-4;
+  set(start,0x8000000c);set(start+4,2);
+  set(start+16,32-start-16);set(start+28,40-start-28);
+  set(start+32,24);set(start+36,1);
+  view.setBigUint64(start+56,base+48n,true);
+  const slice={info:{textVM:base},regions:[{section:'__objc_methlist',size:BigInt(data.length),fileOffset:0n,vmAddr:base}]};
+  ctx.readMetadataRange=async()=>data;
+  const call=native=>ctx.objcMethodImplementationStarts(slice,base,base+64n,base,1,0,native);
+  const oracle=await call(null);
+  assert.deepEqual([...oracle],[base+32n,base+40n,base+48n]);
+  assert.deepEqual(await call(engine),oracle);
+  set(start+28,3);
+  assert.deepEqual([...(await call(engine))],[base+48n]);
+  slice.regions[0].section='__init_offsets';
+  data.fill(0);set(0,4);set(4,8);set(8,15);set(12,64);
+  const init=native=>ctx.initializerFunctionStarts(slice,base,base+64n,base,1,0,native);
+  assert.deepEqual(await init(engine),await init(null));
+  const records=engine.wasmDiscoveryRecords(data.subarray(0,24),1,8,4,base,0n,base,base+64n);
+  assert.deepEqual([...records.values],[base+12n]);
+});

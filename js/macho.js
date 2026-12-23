@@ -984,12 +984,32 @@
      * expansion across distinct pages, and function starts are deduplicated as
      * they are emitted so aliases do not grow the result.
      */
+    // REG-DISCOVERY-RECORDS: an encoding index is eight bits. Copy
+    // only complete common entries, preserving the zero for a short table.
+    const records = typeof options.records === 'function' ? options.records : null;
+    const common = new Uint8Array(records ? 4*Math.min(256,commonCount) : 0);
+    if (records && commonOff<buf.length) {
+      const len=Math.min(common.length,Math.floor((buf.length-commonOff)/4)*4);
+      common.set(buf.subarray(commonOff,commonOff+len));
+    }
     const pageCache = new Map();
     const decodePage = (pageOff) => {
       const cached = pageCache.get(pageOff);
       if (cached) return cached;
       const rec = { kind: dv.getUint32(pageOff, true), rel: [] };
       const pageEnd = Math.min(buf.length, pageOff + 0x1000);
+      if (records) {
+        const page=buf.subarray(pageOff,pageEnd);
+        const bytes=new Uint8Array(page.length+common.length);
+        bytes.set(page);
+        bytes.set(common,page.length);
+        const batch=records(bytes,2,page.length,common.length/4);
+        for (let k=0; k<batch.charged; ++k) if (!chargeWork()) return rec;
+        rec.kind=batch.status;
+        rec.rel=batch.values;
+        pageCache.set(pageOff,rec);
+        return rec;
+      }
       let pageComplete = true;
       if (rec.kind === 2) {                                    // そのまま並んでいる形
         const entryOff = dv.getUint16(pageOff + 4, true);
@@ -1104,6 +1124,27 @@
       const nextLsdaOff = dv.getUint32(q + 8, true);
       if (!lsdaOff || !nextLsdaOff || nextLsdaOff < lsdaOff || nextLsdaOff > buf.length || lsdaOff + 8 > nextLsdaOff) {
         if (!chargeWork()) break;
+        continue;
+      }
+      if (typeof options.records==='function' && options.bits!==32) {
+        // #8816: every pair consumes work, even if its table is null.
+        for (let x=lsdaOff; x+8<=nextLsdaOff; x+=65536) {
+          const block=buf.subarray(x,Math.min(x+65536,nextLsdaOff));
+          const batch=options.records(block,3,resultLimit-out.length,workLimit-work,0n,base);
+          const before=work;
+          for (let k=0; k<batch.charged; ++k) if (!chargeWork()) break;
+          if (out.truncated) {
+            // A cancellation can stop within a decoded window. Replay the
+            // accepted prefix through the same native operation.
+            const count=Math.max(0,work-before-1);
+            const prefix=options.records(block.subarray(0,count*8),3,resultLimit-out.length,count,0n,base);
+            for (const pair of prefix.values) out.push({functionStart:base+(pair&0xffffffffn),lsda:base+(pair>>32n)});
+            break;
+          }
+          for (const pair of batch.values) out.push({functionStart:base+(pair&0xffffffffn),lsda:base+(pair>>32n)});
+          if (batch.status) { markTruncated(out,batch.status===1 ? 'result-limit':'work-limit'); break; }
+        }
+        if (out.truncated) break;
         continue;
       }
       for (let x = lsdaOff; x + 8 <= nextLsdaOff; x += 8) {

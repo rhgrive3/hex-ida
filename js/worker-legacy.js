@@ -1274,7 +1274,15 @@ async function swiftMetadataSymbolNames(slice, info, requestId = null, epoch = c
  * entry before accepting a list.  A malformed/unknown list is skipped rather
  * than guessed.
  */
-async function objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch) {
+// REG-DISCOVERY-RECORDS: malformed or unavailable native results must
+// escape the best-effort file-read catches in both discovery passes.
+function discoveryRecords(bridge, ...args) {
+  const result = bridge?.wasmDiscoveryRecords?.(...args);
+  if (!result) throw Object.assign(new Error('AUTO_WASM_REQUIRED: discovery_records'), {code:'AUTO_WASM_REQUIRED'});
+  return result;
+}
+
+async function objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch, native = null) {
   const out = new Set();
   if (!slice) return out;
   let truncationReason = null;
@@ -1292,6 +1300,22 @@ async function objcMethodImplementationStarts(slice, lo, hi, imageBase, requestI
     let buf;
     try { buf = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch); }
     catch { continue; }
+    if (native) {
+      // #8811: look ahead one maximum-sized method list. Always restart
+      // at the first header beyond its validated payload.
+      for (let base=0; base+8<=buf.length;) {
+        if (cancelled(requestId,epoch)) { truncationReason='cancelled'; break; }
+        const size=Math.min(buf.length-base,262144);
+        const window=buf.subarray(base,base+size+8+8192*24);
+        const {values,status}=discoveryRecords(native,window,0,size,Number(slice.info?.pointerFormat ?? 0),
+          r.vmAddr+BigInt(base),imageBase ?? 0n,lo,hi);
+        if (!status || status>window.length) throw Object.assign(new Error('AUTO_WASM_REQUIRED: method_list'),{code:'AUTO_WASM_REQUIRED'});
+        for (const a of values) out.add(a);
+        base+=status;
+      }
+      if (truncationReason) break;
+      continue;
+    }
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     for (let p = 0; p + 8 <= buf.byteLength; p += 4) {
       const raw = dv.getUint32(p, true);
@@ -1363,7 +1387,7 @@ async function readMappedVM(slice, vm, len) {
  * This metadata remains valid when the symbol table and LC_FUNCTION_STARTS are
  * absent, so every validated entry is exact function-boundary evidence.
  */
-async function initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch) {
+async function initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch, native = null) {
   const out = new Set();
   if (!slice || imageBase == null) return out;
   let truncationReason = null;
@@ -1384,6 +1408,13 @@ async function initializerFunctionStarts(slice, lo, hi, imageBase, requestId, ep
     let b;
     try { b = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch); } catch { continue; }
     const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    if (native) {
+      for (const p of functionMetadataSlots(native,b,0n,imageBase,lo,hi,3,0,true)) {
+        out.add(imageBase+BigInt(dv.getUint32(p,true)));
+      }
+      if (cancelled(requestId,epoch)) { truncationReason='cancelled'; break; }
+      continue;
+    }
     for (let p = 0; p + 4 <= b.byteLength; p += 4) {
       const target = BigInt(imageBase) + BigInt(dv.getUint32(p, true));
       if (target >= lo && target < hi && !(target & 3n)) out.add(target);
@@ -1422,7 +1453,7 @@ const SWIFT_REFLECTION_WORK_MAX = 200_000;
  * span cannot multiply total byte/entry work proportionally to their count. */
 const LEGACY_METADATA_WORK_MAX = 2_000_000;
 
-async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = currentEpoch) {
+async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = currentEpoch, native = null) {
   const out = new Set();
   if (!slice) return out;
   let truncationReason = null;
@@ -1508,7 +1539,10 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                     work += count;
                     if (count > 0) {
                       const methods = await readMappedVM(slice, cursor + 8n, count * 8);
-                      if (methods) {
+                      if (methods && native) {
+                        const batch=discoveryRecords(native,methods,1,8,4,cursor+8n,0n,lo,hi);
+                        for (const target of batch.values) targets.push(target);
+                      } else if (methods) {
                         const mv = new DataView(methods.buffer, methods.byteOffset, methods.byteLength);
                         for (let i = 0; i < count; i++) {
                           const fieldAddr = cursor + 8n + BigInt(i * 8 + 4);
@@ -1542,7 +1576,10 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                     }
                     work += ovCount;
                     const overrides = await readMappedVM(slice, cursor + 4n, ovCount * 12);
-                    if (overrides) {
+                    if (overrides && native) {
+                        const batch=discoveryRecords(native,overrides,1,12,8,cursor+4n,0n,lo,hi);
+                        for (const target of batch.values) targets.push(target);
+                      } else if (overrides) {
                       const mv = new DataView(overrides.buffer, overrides.byteOffset, overrides.byteLength);
                       for (let i = 0; i < ovCount; i++) {
                         const fieldAddr = cursor + 4n + BigInt(i * 12 + 8);
@@ -1703,6 +1740,9 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
   let legacyMetadataReason = null;
   const reqCache = requestId != null ? __metaReadCacheByReq.get(requestKey(epoch ?? currentEpoch, requestId)) : null;
   const validCache = reqCache && reqCache.file === file && reqCache.epoch === currentEpoch ? reqCache : null;
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
+  if (autoWasm && !bridge?.wasmDiscoveryRecords) throw new Error('AUTO_WASM_REQUIRED: discovery_records');
+  const native = autoWasm ? bridge : null;
   if (unwind && imageBase != null && unwind.size < BigInt(16 * 1024 * 1024)) {
     try {
       const buf = await readMetadataRange(unwind.fileOffset, Number(unwind.size), requestId, epoch);
@@ -1711,7 +1751,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
         const unwindKey = `${unwind.fileOffset}:${unwind.size}:${imageBase}:${remaining}`;
         let unwindStarts = validCache?.unwind?.get(unwindKey);
         if (!unwindStarts) {
-          unwindStarts = MachO.parseUnwindStarts(buf, imageBase, { maxResults: remaining, maxWork: remaining, shouldCancel: () => cancelled(requestId, epoch) });
+          unwindStarts = MachO.parseUnwindStarts(buf, imageBase, { records:native && ((...args)=>discoveryRecords(native,...args)), maxResults: remaining, maxWork: remaining, shouldCancel: () => cancelled(requestId, epoch) });
           if (validCache && unwindStarts.truncationReason !== 'cancelled') {
             validCache.unwind.set(unwindKey, unwindStarts);
           }
@@ -1721,27 +1761,27 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
       }
       await yieldToQueue();
       if (cancelled(requestId, epoch)) return { starts: new BigUint64Array(0), cancelled: true };
-    } catch { /* 読めなければ推測だけで進む */ }
+    } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; /* 読めなければ推測だけで進む */ }
   }
 
 
   /* Objective-C method-list IMPs are exact metadata evidence independent of
      LC_FUNCTION_STARTS. They are especially important for tiny accessors that
      are never reached by a direct BL. */
-  const methodStarts = await objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch);
+  const methodStarts = await objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch, native);
   for (const a of methodStarts) {
     if (found.size >= cap) break;
     found.add(a);
   }
   if (methodStarts.truncated) { legacyMetadataTruncated = true; legacyMetadataReason = 'objc-methodlist-' + (methodStarts.truncationReason || 'truncated'); }
 
-  const initStarts = await initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch);
+  const initStarts = await initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch, native);
   for (const a of initStarts) {
     if (found.size >= cap) break;
     found.add(a);
   }
   if (initStarts.truncated) { legacyMetadataTruncated = true; legacyMetadataReason ||= 'legacy-init-' + (initStarts.truncationReason || 'truncated'); }
-  const swiftStarts = await swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch);
+  const swiftStarts = await swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch, native);
   for (const a of swiftStarts) {
     if (found.size >= cap) break;
     found.add(a);
@@ -1762,7 +1802,6 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
    * internal labels.  Keep them separate until instruction-level evidence has
    * had a chance to confirm them.
    */
-  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
   const dataCandidates = new Set();
   if (slice && imageBase != null) {
     if (validCache && validCache.dataPointers != null) {

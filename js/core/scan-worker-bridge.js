@@ -2,7 +2,7 @@
 // Protected classic workers run at blob: URLs and cannot resolve the normal
 // relative imports in words.js. Bundle only the scan APIs, without WASM bytes.
 export {
-  wasmScanWorkerStrings, wasmDiscoveryDecisions, DISCOVERY_SCAN_WORDS, wasmArm64FunctionDiscovery, wasmArm64FunctionMetadata,
+  wasmScanWorkerStrings, wasmDiscoveryRecords, wasmDiscoveryDecisions, DISCOVERY_SCAN_WORDS, wasmArm64FunctionDiscovery, wasmArm64FunctionMetadata,
   VALUE_SCAN_WORDS, getEngineMode, recordFallback,
   wasmClassifyArm64Batch, wasmCreateArm64ProgramScanSession, wasmScanArm64Values, wasmScanArm64FieldMatches,
   wasmDecodeArm64Word, wasmDecodeArm64Batch,

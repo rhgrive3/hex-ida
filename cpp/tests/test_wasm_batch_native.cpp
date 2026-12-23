@@ -8,6 +8,8 @@ extern "C" int32_t hex_ida_mask_lines(uint32_t*, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_ida_references(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_auto_structure(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
+extern "C" int32_t hex_discovery_records(uint32_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t);
+
 int main() {
   alignas(8) uint32_t data[2048]{};
   auto* bytes = reinterpret_cast<char*>(data);
@@ -54,5 +56,16 @@ int main() {
   assert(data[0]==4 && data[2]==0 && data[3]==8 && data[4]==32 && data[5]==48);
   assert(hex_auto_structure(data,8,15,0,200001,64)<0);
   assert(hex_auto_structure(data,8,16,3,0,0)<0);
+  std::memset(data,0,sizeof(data));
+  data[0]=20; data[1]=20; data[8]=0x8000000c; data[9]=1; data[12]=8;
+  assert(hex_discovery_records(data,64,0,0x1000,0,0x1000,0x2000)==1);
+  assert(data[3]==20 && data[14]==0x1018);
+  assert(hex_discovery_records(data,56,0,0x1000,0,0x1000,0x2000)<0);
+  assert(hex_discovery_records(data,32,1,0,0,0,0)<0);
+  data[1]=21;
+  assert(hex_discovery_records(data,64,2,0,0,0,0)<0);
+  data[0]=8;data[1]=1;data[2]=1;
+  assert(hex_discovery_records(data,48,3,0,0,0,0)==1);
+  assert(data[4]==1 && data[10]==0x8000000c && data[11]==1);
   std::puts("WASM batch boundaries passed");
 }

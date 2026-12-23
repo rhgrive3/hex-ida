@@ -373,6 +373,8 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
   const imageBase = slice && slice.info ? slice.info.textVM : null;
   const Words = globalThis.Words;
   const discoveryBridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
+  if (autoWasm && !discoveryBridge?.wasmDiscoveryRecords) throw new Error('AUTO_WASM_REQUIRED: discovery_records');
+  const native = autoWasm ? discoveryBridge : null;
   const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Map();
   const exactMetadata = __addressBitmap(region);
   const directBranches = [];
@@ -407,13 +409,13 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
     // Merge exact runtime metadata collectors from the current branch with
     // the hardened boundary evidence below. These helpers parse ABI-defined
     // Objective-C, initializer, and Swift reflection function references.
-    const methodStarts = await objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch);
+    const methodStarts = await objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch, native);
     for (const a of methodStarts) exactMetadata.add(a);
     if (methodStarts.truncated) { metadataIncomplete = true; metadataTruncationReason ||= 'objc-methodlist-' + (methodStarts.truncationReason || 'truncated'); }
-    const initStarts = await initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch);
+    const initStarts = await initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch, native);
     for (const a of initStarts) exactMetadata.add(a);
     if (initStarts.truncated) { metadataIncomplete = true; metadataTruncationReason ||= 'legacy-init-' + (initStarts.truncationReason || 'truncated'); }
-    const swiftStarts = await swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch);
+    const swiftStarts = await swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch, native);
     for (const a of swiftStarts) exactMetadata.add(a);
     if (swiftStarts.truncated) { metadataIncomplete = true; metadataTruncationReason ||= 'swift-reflection-' + (swiftStarts.truncationReason || 'truncated'); }
     const unwindRegion = (slice.regions || []).find((r) => r.section === '__unwind_info' && r.size > 0n);
@@ -424,18 +426,18 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         const unwindKey = `${unwindRegion.fileOffset}:${unwindRegion.size}:${imageBase}:${boundedUnwindLimit}`;
         let unwindStarts = validCache?.unwind?.get(unwindKey);
         if (!unwindStarts) {
-          unwindStarts = MachO.parseUnwindStarts(buf, imageBase, { maxResults: boundedUnwindLimit, maxWork: boundedUnwindLimit, shouldCancel: () => cancelled(requestId, epoch) });
+          unwindStarts = MachO.parseUnwindStarts(buf, imageBase, { records:native && ((...args)=>discoveryRecords(native,...args)), maxResults: boundedUnwindLimit, maxWork: boundedUnwindLimit, shouldCancel: () => cancelled(requestId, epoch) });
           if (validCache && unwindStarts.truncationReason !== 'cancelled') {
             validCache.unwind.set(unwindKey, unwindStarts);
           }
         }
         for (const a of unwindStarts) if (a >= lo && a < hi) unwind.add(a);
         if (unwindStarts.truncated) { metadataIncomplete = true; metadataTruncationReason ||= 'unwind-starts-' + (unwindStarts.truncationReason || 'truncated'); }
-        unwindLsdaEntries = MachO.parseUnwindLsdaEntries(buf, imageBase, { maxResults: boundedUnwindLimit, maxWork: boundedUnwindLimit, shouldCancel: () => cancelled(requestId, epoch) });
+        unwindLsdaEntries = MachO.parseUnwindLsdaEntries(buf, imageBase, { records:native && ((...args)=>discoveryRecords(native,...args)), maxResults: boundedUnwindLimit, maxWork: boundedUnwindLimit, shouldCancel: () => cancelled(requestId, epoch) });
         if (unwindLsdaEntries.truncated) { metadataIncomplete = true; metadataTruncationReason ||= 'unwind-lsda-' + (unwindLsdaEntries.truncationReason || 'truncated'); }
         await yieldToQueue();
         if (cancelled(requestId, epoch)) return { cancelled: true, incomplete: true, truncationReason: 'cancelled' };
-      } catch { /* malformed unwind metadata is not evidence */ }
+      } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; /* malformed unwind metadata */ }
     }
 
     const exceptRegion = (slice.regions || []).find((r) => r.section === '__gcc_except_tab' && r.size > 0n);
