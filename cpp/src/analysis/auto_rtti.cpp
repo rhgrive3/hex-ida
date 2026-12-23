@@ -337,11 +337,15 @@ int32_t hex_auto_rtti_name(uint8_t* block,U bytes,U length) {
     if(!nested) break;
   }
   if(i!=end) used=0;
+  // The freestanding LLVM demangler belongs to the unified WASM link.
+  // Native tools omit *_wasm.cpp and use the bounded component reader below.
+#if defined(HEX_UNIFIED_WASM)
   if(!used && !contains(s,n,"IF") && !contains(s,n,"IZN") && !contains(s,n,"$_") && !contains(s,n,"Ul")) {
     const U pad=prefix(s,n,"_Z") || prefix(s,n,"__Z")?0:2;
     if(pad) { block[skip]='_';block[skip+1]='Z'; }
     if(hex_demangle_symbol(s-pad,n+pad,out,16384,&used)) used=0;
   }
+#endif
   if(!used) {
     const bool st=n>2 && prefix(s,n,"St");
     if(st || s[0]=='N' || s[0]=='Z' || (digit(s[0]) && s[0]!='0')) {
