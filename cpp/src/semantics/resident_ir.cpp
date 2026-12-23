@@ -215,6 +215,12 @@ bool compute_idom_chk(
   }
 
   idom[entry] = static_cast<int32_t>(entry);
+  // Stop condition (resident_ir.compute_idom_chk.intersect_guard):
+  // Bound inner rank-walk steps and bail out on self-loops, out-of-range ids,
+  // negative ranks, or equal-rank non-convergence so malformed dominator state
+  // returns -1 (fail-closed) instead of hanging. Overflow-safe cap: 2*n+4.
+  // Regression test: cpp/tests/test_resident_ir_native.cpp
+  // (test_malformed_and_irreducible_cfg_terminates).
   const uint32_t max_guard =
       (n <= (UINT32_MAX - 4u) / 2u) ? (n * 2u + 4u) : UINT32_MAX;
   auto intersect = [&](int32_t a, int32_t b) -> int32_t {
