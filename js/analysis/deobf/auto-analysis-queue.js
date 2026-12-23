@@ -116,10 +116,47 @@ function estimateCandidateMemoryBytes(candidate, input, estimateMemoryBytes) {
 }
 
 /**
+ * @typedef {object} DeobfCandidate
+ * @property {string | bigint | number} [vaHex]
+ * @property {string | bigint | number} [funcVa]
+ * @property {string | bigint | number} [va]
+ * @property {string | bigint | number} [addr]
+ * @property {string | bigint | number} [address]
+ * @property {Array<string>} [tags]
+ * @property {Array<string>} [reasons]
+ * @property {number} [priorityScore]
+ * @property {boolean} [isEntry]
+ * @property {boolean} [isEntrypoint]
+ * @property {number} [blockCount]
+ * @property {number | bigint} [size]
+ * @property {number} [jumpTableCount]
+ * @property {boolean} [isCxx]
+ * @property {string} [name]
+ * @property {string} [rawName]
+ * @property {number | bigint} [estimatedBytes]
+ * @property {{ blocks?: Array<object> } | null} [cfg]
+ * @property {Array<object> | null} [mbaNodes]
+ * @property {Record<string, unknown> | null} [stlInput]
+ * @property {Record<string, unknown> | null} [deobfOpts]
+ */
+
+/**
+ * @typedef {object} AutoAnalysisQueueOptions
+ * @property {((params: Record<string, unknown>) => Promise<unknown> | unknown) | null} [runDeobfuscationPass]
+ * @property {((params: Record<string, unknown>) => Promise<unknown> | unknown) | null} [recognizeStlPattern]
+ * @property {number} [maxBudgetMs]
+ * @property {number} [maxFunctions]
+ * @property {number} [maxMemoryBytes]
+ * @property {((candidate: DeobfCandidate, input: DeobfCandidate | null) => number | bigint) | null} [estimateMemoryBytes]
+ * @property {(() => Promise<unknown> | unknown) | null} [yieldFn]
+ * @property {(() => number)} [nowFn]
+ */
+
+/**
  * Score, deduplicate, and deterministically rank candidate functions for background deobfuscation / STL analysis.
- * @param {Array<object>} [candidates=[]]
+ * @param {Array<DeobfCandidate>} [candidates=[]]
  * @param {{ maxFunctions?: number }} [opts={}]
- * @returns {Array<object>}
+ * @returns {Array<DeobfCandidate & { vaHex: string, priorityScore: number }>}
  */
 export function prioritizeDeobfCandidates(candidates = [], { maxFunctions = DEFAULT_MAX_FUNCTIONS } = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) return [];
@@ -139,6 +176,7 @@ export function prioritizeDeobfCandidates(candidates = [], { maxFunctions = DEFA
     }
     return out;
   };
+  /** @type {Map<string, DeobfCandidate & { vaHex: string, priorityScore: number }>} */
   const deduped = new Map();
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
@@ -189,8 +227,8 @@ export function prioritizeDeobfCandidates(candidates = [], { maxFunctions = DEFA
 
 /**
  * Create a budgeted, generation-aware background queue for CFF/MBA deobfuscation and STL pattern recognition.
- * @param {object} [opts={}]
- * @returns {{ run: (params?: object) => Promise<{ status: string, processed: number, deobfHits: number, stlHits: number, skipped: number, errors: Array<object> }> }}
+ * @param {AutoAnalysisQueueOptions} [opts={}]
+ * @returns {{ run: (params?: { candidates?: Array<DeobfCandidate>, loadCandidateInput?: ((candidate: DeobfCandidate, ctx: { signal: AbortSignal | null, generation: number }) => Promise<DeobfCandidate> | DeobfCandidate) | null, signal?: AbortSignal | null, generation?: number, getCurrentGeneration?: () => number, onResult?: ((res: Record<string, unknown>) => void) | null, onProgress?: ((prog: Record<string, unknown>) => void) | null }) => Promise<{ status: string, processed: number, deobfHits: number, stlHits: number, skipped: number, errors: Array<object> }> }}
  */
 export function createAutoAnalysisQueue({
   runDeobfuscationPass = null,
@@ -220,7 +258,9 @@ export function createAutoAnalysisQueue({
     }
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, 0);
-      timer.unref?.();
+      if (timer && typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
     });
   }
 
