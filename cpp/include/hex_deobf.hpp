@@ -322,6 +322,9 @@ HEX_WASM_EXPORT("hex_arm64_emu_run_v2")
 HexStatus hex_arm64_emu_run_v2(
     HexArm64EmuStateV2* state, const uint8_t* code_ptr, uint32_t code_len);
 
+HEX_WASM_EXPORT("hex_arm64_emu_release")
+HexStatus hex_arm64_emu_release(const void* state);
+
 HEX_WASM_EXPORT("hex_deobf_eval_opaque_branch")
 HexStatus hex_deobf_eval_opaque_branch(
     const uint8_t* code_ptr, uint32_t code_len,

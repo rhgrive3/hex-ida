@@ -12,6 +12,11 @@
 #include "../include/hex_deobf.hpp"
 #include "../src/analysis/arm64_softfloat.hpp"
 
+struct EmuReleaseGuard {
+  const void* s;
+  ~EmuReleaseGuard() { (void)hex_arm64_emu_release(s); }
+};
+
 // G4: Verify frozen v1 ABI layout and critical field offsets.
 static_assert(sizeof(HexArm64EmuState) == 0x1138u, "HexArm64EmuState v1 size must remain 0x1138");
 static_assert(alignof(HexArm64EmuState) == 8u, "HexArm64EmuState v1 align must remain 8");
@@ -77,7 +82,9 @@ static void test_basic_integer_and_determinism() {
   HexArm64EmuState s1{};
   HexArm64EmuState s2{};
   assert(hex_arm64_emu_init(&s1, 0x1000u, 0x1000u, sizeof(code), 64u) == HEX_OK);
+  EmuReleaseGuard s1_guard{&s1};
   assert(hex_arm64_emu_init(&s2, 0x1000u, 0x1000u, sizeof(code), 64u) == HEX_OK);
+  EmuReleaseGuard s2_guard{&s2};
 
   assert(hex_arm64_emu_run(&s1, code, sizeof(code)) == HEX_OK);
   assert(hex_arm64_emu_run(&s2, code, sizeof(code)) == HEX_OK);
@@ -107,6 +114,7 @@ static void test_stack_store_load_and_branch() {
 
   HexArm64EmuState st{};
   assert(hex_arm64_emu_init(&st, 0x2000u, 0x2000u, sizeof(code), 64u) == HEX_OK);
+  EmuReleaseGuard st_guard{&st};
   const uint64_t initial_sp = st.sp;
   assert(hex_arm64_emu_run(&st, code, sizeof(code)) == HEX_OK);
   assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
@@ -126,6 +134,7 @@ static void test_fp_simd_fail_closed_v1() {
 
   HexArm64EmuState st{};
   assert(hex_arm64_emu_init(&st, 0x3000u, 0x3000u, sizeof(code), 16u) == HEX_OK);
+  EmuReleaseGuard st_guard{&st};
   const HexStatus rc = hex_arm64_emu_step(&st, code, sizeof(code));
   (void)rc;
   assert(st.fault_code == HEX_ARM64_FAULT_UNSUPPORTED_INSN);
@@ -265,6 +274,7 @@ static void run_one_vector(const JsonVal& vec, HexArm64EmuStateV2& st) {
   encode_le32(code + 4, 0xD65F03C0u);  // ret
 
   assert(hex_arm64_emu_init_v2(&st, entry_pc, entry_pc, sizeof(code), 64u) == HEX_OK);
+  EmuReleaseGuard st_guard{&st};
   assert(st.version == HEX_ARM64_EMU_STATE_V2_VERSION);
   assert(st.size == sizeof(HexArm64EmuStateV2));
 
@@ -533,6 +543,7 @@ static void test_v2_fp_simd_instructions() {
 
   HexArm64EmuStateV2 st{};
   assert(hex_arm64_emu_init_v2(&st, 0x4000u, 0x4000u, sizeof(code), 128u) == HEX_OK);
+  EmuReleaseGuard st_guard{&st};
   assert(hex_arm64_emu_run_v2(&st, code, sizeof(code)) == HEX_OK);
   assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
 
@@ -561,6 +572,7 @@ static void test_v2_fp_simd_instructions() {
   // Verify v2 rejects corrupted version/size.
   HexArm64EmuStateV2 bad{};
   assert(hex_arm64_emu_init_v2(&bad, 0x4000u, 0x4000u, sizeof(code), 16u) == HEX_OK);
+  EmuReleaseGuard bad_guard{&bad};
   bad.version = 1u;
   assert(hex_arm64_emu_step_v2(&bad, code, sizeof(code)) == HEX_ERR_INVALID_ARG);
   (void)write_u64_le;
@@ -585,6 +597,7 @@ static void test_widening_high_mul_and_lse_atomics() {
   }
   HexArm64EmuStateV2 st{};
   assert(hex_arm64_emu_init_v2(&st, 0x5000u, 0x5000u, sizeof(code), 64u) == HEX_OK);
+  EmuReleaseGuard st_guard{&st};
   st.x[0] = 0x8000000080000000ULL;  // low32 = INT32_MIN (-2^31), full64 = negative
   st.x[1] = 0xFFFFFFFFFFFFFFFFULL;  // low32 = -1, full64 = -1 (UINT64_MAX)
   st.x[2] = 100ULL;
@@ -616,6 +629,7 @@ static void test_widening_high_mul_and_lse_atomics() {
   }
   HexArm64EmuStateV2 lst{};
   assert(hex_arm64_emu_init_v2(&lst, 0x6000u, 0x6000u, sizeof(lse_code), 64u) == HEX_OK);
+  EmuReleaseGuard lst_guard{&lst};
   lst.x[0] = 0xCAFEBABEULL;
   lst.x[1] = 0x00000005ULL;
   lst.x[2] = 0x00000003ULL;
@@ -644,6 +658,7 @@ static void test_widening_high_mul_and_lse_atomics() {
     }
     HexArm64EmuStateV2 ust{};
     assert(hex_arm64_emu_init_v2(&ust, 0x7000u, 0x7000u, sizeof(ucode), 32u) == HEX_OK);
+    EmuReleaseGuard ust_guard{&ust};
     ust.x[1] = 7ULL;
     ust.x[2] = 0xDEADBEEFULL;
     ust.x[8] = 0x11223344ULL;
