@@ -28,6 +28,16 @@ test('units dominating decompile time are not reduced to -Oz', () => {
   }
 });
 
+test('REG-WASM-GZIP-HEADROOM: per-item analysis and recovery units are size-optimised', () => {
+  for (const rel of [
+    'cpp/src/semantics/resident_ir.cpp', 'cpp/src/analysis/mini_arm64_emu.cpp',
+    'cpp/src/analysis/til_engine.cpp', 'cpp/src/recovery/custom_abi_spec.cpp',
+  ]) {
+    assert.ok(build.listHexEngineUnits().includes(rel), rel);
+    assert.equal(level(rel), '-Oz', rel);
+  }
+});
+
 test('whole-binary hot paths keep -O3 (negative control)', () => {
   for (const rel of [
     'cpp/src/targets/arm64_decode.cpp', 'cpp/src/targets/x86_64_decode.cpp',

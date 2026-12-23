@@ -216,7 +216,25 @@ const HEX_ENGINE_OS_SRCS = new Set([
 ]);
 const HEX_ENGINE_OZ_SRC = /^cpp\/src\/(?:decompiler\/|abi\/|targets\/x86_64_(?:decomp|semantic_emit)\.cpp$)/;
 
+// REG-WASM-GZIP-HEADROOM: the callee-argument, bulk auto-analysis and native
+// display work each fit alone, but together reached 1,582,454 gzip bytes
+// against the 1,572,864 cap. These units handle one function, type or user
+// edit per call, so they are built for size too.
+const HEX_ENGINE_OZ_UNITS = new Set([
+  'cpp/src/semantics/resident_ir.cpp',
+  'cpp/src/analysis/mini_arm64_emu.cpp',
+  'cpp/src/analysis/deobf_eval_arm64.cpp',
+  'cpp/src/analysis/field_access_verifier.cpp',
+  'cpp/src/analysis/call_abi_table_wasm.cpp',
+  'cpp/src/analysis/til_engine.cpp',
+  'cpp/src/analysis/type_arena.cpp',
+  'cpp/src/recovery/manual_segment_map.cpp',
+  'cpp/src/recovery/custom_abi_spec.cpp',
+  'cpp/src/recovery/func_chunk_cfg.cpp',
+]);
+
 export function hexEngineUnitOptLevel(rel) {
+  if (HEX_ENGINE_OZ_UNITS.has(rel)) return '-Oz';
   if (HEX_ENGINE_OS_SRCS.has(rel)) return '-Os';
   if (/^cpp\/src\/analysis\/auto_(control|fusion|function|tree|xref|rtti|objc|shapes|threshold|threshold_sources|role|tiny|structure|purpose|verify|rank_score)\.cpp$/.test(rel)) return '-Oz';
   return HEX_ENGINE_OZ_SRC.test(rel) ? '-Oz' : '-O3';
