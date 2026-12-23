@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Bounded LRU helpers over a standard Map (insertion order = recency order).
  */
