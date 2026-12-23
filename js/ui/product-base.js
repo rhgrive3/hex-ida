@@ -2799,6 +2799,11 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
   };
 
+  const indexSearch = bindIndexSearch(search, () => {
+    queryOffset = 0;
+    pendingVirtualState = null;
+    void update();
+  }, 25);
   const update = async () => {
     if (disposed) return;
     if (!app.store?.get?.('fileInfo')) {
@@ -2806,9 +2811,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
       content.replaceChildren(noFileState(app));
       return;
     }
+    // REG-UI-IME-REFRESH (tests/ui/design-refresh.browser.mjs): a symbol
+    // import must not replace visible rows with an uncommitted query.
+    // compositionend schedules one search against the latest data.
+    if (indexSearch.composing) return;
     const signal = queryScope.spawn('explorer-query-replaced');
     const serial = ++querySerial;
-    const current = () => !disposed && !routeSignal.aborted && !signal.aborted && serial === querySerial;
+    const current = () => !disposed && !indexSearch.composing && !routeSignal.aborted && !signal.aborted && serial === querySerial;
     const q = search.value.trim();
     const parsed = parseAddressInput(app, q, { allowBareSymbol: false });
     if (parsed != null && q) {
@@ -3160,11 +3169,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (filterMode === 'edited' || filterMode === 'all') void update();
     }
   }) || null) : null;
-  const cancelSearch = bindIndexSearch(search, () => {
-    queryOffset = 0;
-    pendingVirtualState = null;
-    void update();
-  }, 25);
   update();
   return {
     root: s.root,
@@ -3183,7 +3187,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (typeof unsubStore === 'function') unsubStore();
       queryScope.abort('explorer-disposed');
       fallbackRouteController?.abort('explorer-disposed');
-      cancelSearch();
+      indexSearch.cancel();
       virtual?.dispose();
       scopes.disposeScrollStrip?.();
     },

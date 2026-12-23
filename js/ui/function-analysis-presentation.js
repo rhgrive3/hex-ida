@@ -305,7 +305,7 @@ const GOAL_SYNONYMS = [
 
 const VERDICT_LABELS = Object.freeze({
   confirmed: ['確認済み', 'Confirmed'],
-  likely: ['ほぼ確実', 'Likely'],
+  likely: ['可能性が高い', 'Likely'],
   ambiguous: ['候補あり', 'Ambiguous'],
   none: ['未確認', 'Unverified'],
 });
@@ -531,7 +531,8 @@ function extractGoalKeywords(goal) {
   return [...terms];
 }
 
-function verdictDisplayLabel(verdict) {
+// REG-UI-VERDICT: opening the same candidate must not strengthen Likely.
+export function verdictDisplayLabel(verdict) {
   if (!verdict) return null;
   const key = String(verdict).toLowerCase();
   const entry = Object.hasOwn(VERDICT_LABELS, key) ? VERDICT_LABELS[key] : null;

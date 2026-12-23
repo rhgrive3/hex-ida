@@ -35,7 +35,7 @@ export function bindIndexSearch(field, run, delay) {
   field.addEventListener('input', event => {
     if (!composing && !event.isComposing) schedule();
   });
-  return cancel;
+  return { cancel, get composing() { return composing; } };
 }
 
 const isJa = () => {

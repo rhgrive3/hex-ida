@@ -378,7 +378,7 @@ function renderGlossary(router, selectedTerm) {
       results.append(listRow({ title: item.term, subtitle: item.short, onClick: () => router.navigate('/learn?term=' + encodeURIComponent(id)) }));
     }
   };
-  const cancelSearch = bindIndexSearch(field, render, 80);
+  const { cancel: cancelSearch } = bindIndexSearch(field, render, 80);
   field.setAttribute('aria-label', field.placeholder);
   s.body.append(field, results);
   render();

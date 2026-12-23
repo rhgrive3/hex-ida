@@ -458,6 +458,20 @@ if (!pw) {
         assert.ok(await bar.locator('.ui-library-filter-chip').isVisible());
       });
 
+      await check(`${name}: REG-UI-VERDICT: the function preserves the investigation verdict`, async () => {
+        const labels = await page.evaluate(async () => {
+          const { buildGoalCandidateSummary } = await import('/js/ui/function-analysis-presentation.js');
+          return ['likely', 'confirmed', 'none'].map(verdict => {
+            const summary = buildGoalCandidateSummary({ pinpoint: { verdict, top: { name: '_apply_damage' } } });
+            return summary.bullets.join(' ');
+          });
+        });
+        assert.match(labels[0], /可能性が高い/);
+        assert.doesNotMatch(labels[0], /確認済み|ほぼ確実/);
+        assert.match(labels[1], /確認済み/);
+        assert.match(labels[2], /未確認/);
+      });
+
       await check(`${name}: REG-UI-IME: intermediate input does not replace the index`, async () => {
         const field = page.locator('.ui-explorer-controls input[type="search"]');
         const rows = page.locator('.ui-explorer-content .ui-virtual-row');
@@ -470,6 +484,12 @@ if (!pw) {
           input.dispatchEvent(new InputEvent('input', { isComposing: true }));
         });
         await page.waitForTimeout(200);
+        assert.equal(await rows.count(), before);
+        // REG-UI-IME-REFRESH: symbol imports can arrive between IME keystrokes.
+        const first = await rows.first().elementHandle();
+        await page.evaluate(() => document.dispatchEvent(new Event('hex:wasm-analysis-updated')));
+        await page.waitForTimeout(150);
+        assert.ok(await first.evaluate(n => n.isConnected), 'background refresh replaced the index during conversion');
         assert.equal(await rows.count(), before);
         await field.evaluate(input => {
           input.value = '_apply_damage';

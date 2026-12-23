@@ -932,7 +932,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     }
   };
 
-  const cancelSearch = bindIndexSearch(search, () => {
+  const { cancel: cancelSearch } = bindIndexSearch(search, () => {
     pendingVirtualState = null;
     void run();
   }, 120);

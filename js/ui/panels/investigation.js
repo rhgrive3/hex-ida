@@ -11,7 +11,7 @@ import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
 import { notifyMission } from '../mission.js';
-import { pinpointMatchesAddress, validatedLocationSiteAddresses } from '../function-analysis-presentation.js';
+import { pinpointMatchesAddress, validatedLocationSiteAddresses, verdictDisplayLabel } from '../function-analysis-presentation.js';
 
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
 function functionLabel(app, address) {
@@ -24,10 +24,7 @@ function functionLabel(app, address) {
   }
 }
 function verdictLabel(verdict) {
-  if (verdict === VERDICT.CONFIRMED) return pick('確認済み', 'Confirmed');
-  if (verdict === VERDICT.LIKELY) return pick('可能性が高い', 'Likely');
-  if (verdict === VERDICT.AMBIGUOUS) return pick('候補あり', 'Ambiguous');
-  return pick('未確認', 'Unverified');
+  return verdictDisplayLabel(Object.values(VERDICT).includes(verdict) ? verdict : VERDICT.NONE);
 }
 const REASON_LABELS = {
   'string-ref':['文字列を参照', 'Refers to a string'],
