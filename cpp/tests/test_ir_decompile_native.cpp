@@ -9785,8 +9785,8 @@ static void test_vec128_return_inference() {
   }
   // Q0 at RET that is not the result. Each was once returned or rejected.
   const std::vector<std::vector<uint32_t>> residue = {
-        // gcc -O3 iota loop: only the loop PHI of V0 is stored.
-        {0x4f000482u, 0x90000001u, 0x3dc00020u, 0x91400401u, 0xd503201fu, 0x4ea01c01u, 0x4ea28400u, 0x3c810401u, 0xeb00003fu, 0x54ffff81u, 0xd65f03c0u},
+        // gcc -O3 iota loop (pointer in X3): only the loop PHI of V0 is stored.
+        {0x4f000482u, 0x90000001u, 0x3dc00020u, 0x91400461u, 0xd503201fu, 0x4ea01c01u, 0x4ea28400u, 0x3c810461u, 0xeb03003fu, 0x54ffff81u, 0xd65f03c0u},
         // The minimal form of it.
         {0x4f000481u, 0x4f0004e0u, 0xd2800002u, 0x3ca26800u, 0x4ea18400u, 0x91004042u, 0xf104005fu, 0x54ffff81u, 0xd65f03c0u},
         // Copy loop that preloads the next Q0.
@@ -9803,8 +9803,8 @@ static void test_vec128_return_inference() {
         {0x4c404000u, 0x3d800022u, 0xd65f03c0u},
         // ld4; str q3.
         {0x4c400000u, 0x3d800023u, 0xd65f03c0u},
-        // ld2 with post-index; str q1.
-        {0x4cdf8800u, 0x3d800021u, 0xd65f03c0u},
+        // ld2 [x2] with post-index; str q1.
+        {0x4cdf8840u, 0x3d800021u, 0xd65f03c0u},
         // ldp q0,q1; str q1.
         {0xad400400u, 0x3d800021u, 0xd65f03c0u},
         // Guarded ld2; str q1.
@@ -9845,7 +9845,7 @@ static void test_vec128_return_inference() {
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
     auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
-    CHECK(uctx->set_func("f", 1u, type, static_cast<uint32_t>(std::strlen(type))) == HEX_OK);
+    if (uctx->set_func("f", 1u, type, static_cast<uint32_t>(std::strlen(type))) != HEX_OK) return HEX_ERR_INVALID_ARG;
     const uint32_t words[] = {0x4ea18400u, enc_ret()};  // add v0.4s,v0.4s,v1.4s; ret
     IrV2Inputs in{};
     in.words = words;

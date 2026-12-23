@@ -154,3 +154,27 @@ with C integer promotions and proves it equal to the A64 extension for all
 64-bit inputs. The text without the narrowing cast is a refuted control.
 The native test `check_narrow_not_extension` executes the full decompilation
 of 600 CMP/CMN/ADD/SUB extended-register functions with UBSan.
+
+### REG-CALLEE-READS
+
+Recompile C rejects a call when an argument register X0-X7, X8, V0-V7 or a
+stack argument has an unknown value. `analyze_arm64_callee_reads` drops that
+gap only when the machine code of the direct callee never reads the location.
+It is a monotone fixpoint over the callee and everything it calls:
+
+- `reads` grows from empty and `written` (defined on every path) shrinks from
+  full. A read counts unless the register is written on all paths before it.
+  Partial writes such as MOVK or a lane insert count as reads.
+- SP and copies of SP are tracked as offsets from the entry SP. An access that
+  ends above it, or whose offset is unknown, may read stack arguments.
+- Indirect calls, import stubs, unmapped or undecodable code and any exhausted
+  limit count as reading every argument. A limit discards all results.
+- A callee that reads X9-X29 or V8-V31 from its caller, moves SP, or does not
+  restore X19-X29 or D8-D15 is an outlined fragment. Nothing is concluded.
+
+Two facts are assumed, not proven. Code reached through an unknown call obeys
+AAPCS64. A pointer to a local object is not used to reach another object.
+
+Regression: `test_arm64_callee_reads_native`. Without mapped code the output is
+unchanged. `native-decompile-runner --code-map` measures the effect separately;
+the context-free G-RECOMPILE number does not include it.
