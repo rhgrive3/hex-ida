@@ -13463,6 +13463,13 @@ void run_post_tidy_polish(
         }
       }
     }
+    // REG-IDA-DECL-INIT-READ: `cur` has no declarations; see refresh_addr_taken.
+    for (uint32_t i = 0u; i < post_decls.len; ++i) {
+      const int32_t bi = find_body_idx_by_rec_id(body, post_decls[i].rec_id);
+      if (!post_decls[i].has_init || bi < 0 || body[static_cast<uint32_t>(bi)].removed()) continue;
+      if (!add_decl_init_reads(ctx, body[static_cast<uint32_t>(bi)].code, post_decls[i].name, post_addr_taken,
+                               [&](Str id) { return find_decl_by_name(post_decls, id) >= 0; })) return;
+    }
 
     // ------------------------------------------------------------------------
     // Post-tidy fixed-point loop (2 or 3 passes)

@@ -2464,6 +2464,12 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
   for (let bi = 0; bi < src.length; bi++) {
     const r = src[bi];
     if (!r || r.removed || r.blank) continue;
+    if (r.indent === minIndent) {
+      // REG-IDA-DECL-INIT-READ: `rs` has no declarations; see refreshAddrTaken.
+      // A declaration below a statement has another `kind`.
+      const d = parseDecl(r.code);
+      if (d?.init != null) for (const id of identsOf(r.code)) if (id !== d.name) addrTakenSet.add(id);
+    }
     if (r.indent === minIndent && r.kind === 'decl') {
       if (!/\b(?:static|extern|volatile)\b/.test(r.code)) {
         const d = parseDecl(r.code);
@@ -4500,6 +4506,14 @@ function idaStyleCore(lines, options) {
       const c = (r.code.includes('&&') || r.code.includes('&=')) ? r.code.replace(/&&|&=/g, '  ') : r.code;
       for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b/g)) addrTakenSet.add(m[1]);
     }
+    // REG-IDA-DECL-INIT-READ: `t2 = frame.x; hex_s *s_t2 = t2; f(t2);` became
+    // `hex_s *s_t2 = t2; f(frame.x);` with t2 never set. The statement passes
+    // do not see a declaration's initializer, so a local that one reads must
+    // keep its assignments.
+    for (const d of decls.values()) {
+      if (d.removed || d.init == null) continue;
+      for (const id of identsOf(d.rec.code)) if (id !== d.name && decls.has(id)) addrTakenSet.add(id);
+    }
   };
   refreshAddrTaken();
   const addrTaken = (name) => addrTakenSet.has(name);
@@ -6057,6 +6071,11 @@ function idaStyleCore(lines, options) {
       if (!r.code.includes('&')) continue;
       const c = (r.code.includes('&&') || r.code.includes('&=')) ? r.code.replace(/&&|&=/g, '  ') : r.code;
       for (const m of c.matchAll(/&[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b/g)) postAddrTakenSet.add(m[1]);
+    }
+    // REG-IDA-DECL-INIT-READ: `cur` has no declarations; see refreshAddrTaken.
+    for (const [name, d] of postDecls) {
+      if (d.init == null || d.rec.removed) continue;
+      for (const id of identsOf(d.rec.code)) if (id !== name && postDecls.has(id)) postAddrTakenSet.add(id);
     }
     const postAddrTaken = (name) => postAddrTakenSet.has(name);
     for (let pass = 0; pass < (body.length > 400 ? 2 : 3); pass++) {
