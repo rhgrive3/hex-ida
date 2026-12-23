@@ -1,3 +1,4 @@
+import { hasMessageSend } from './ida-style-lex.js';
 import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
 import { rewritePointersWasm } from './ida-pointers-wasm-bridge.js';
 /*
@@ -6286,6 +6287,7 @@ function isU128ElemRw(ty) {
 }
 
 function hasSideEffectRw(s) {
+  if (hasMessageSend(s)) return true; // REG-IDA-MESSAGE-SEND-IS-CALL
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (c === '+' && i + 1 < s.length && s[i + 1] === '+') return true;

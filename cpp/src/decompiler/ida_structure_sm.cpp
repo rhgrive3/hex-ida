@@ -445,11 +445,48 @@ struct Lowerer {
     return -1;
   }
 
+  static bool code_has_call(Str code) {
+    // `if (`, `while (` ... are not calls.
+    uint32_t w = 0u;
+    if (code.starts_with_c("} ")) code = code.slice(2u, code.n);
+    if (code.starts_with_c("else ")) code = code.slice(5u, code.n);
+    while (w < code.n && is_word(code.p[w])) ++w;
+    Str kw = code.slice(0u, w);
+    if (kw.eq_c("if") || kw.eq_c("while") || kw.eq_c("for") || kw.eq_c("switch") || kw.eq_c("return")) {
+      code = code.slice(w, code.n);
+    }
+    return has_call_side_effect(code);
+  }
+
+  bool list_has_call(uint32_t off, uint32_t len, uint32_t depth) const {
+    if (depth > kMaxTreeDepth) return true;
+    for (uint32_t i = 0u; i < len; ++i) {
+      const SnNode& n = sp.nodes[sp.list_buf[off + i]];
+      if (n.kind == SN_IF && code_has_call(n.cond)) return true;
+      if (n.kind == SN_STMT && code_has_call(sp.live[n.rec_idx].code)) return true;
+      if (n.kind == SN_GROUP || (n.kind == SN_IF && !n.has_xfer)) {
+        for (uint32_t k = n.rec_idx; k < n.rec_end; ++k) {
+          if (code_has_call(sp.live[k].code)) return true;
+        }
+      }
+      if (n.kind == SN_IF && (list_has_call(n.then_off, n.then_len, depth + 1u) ||
+                              list_has_call(n.else_off, n.else_len, depth + 1u))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool lower_list(uint32_t off, uint32_t len, uint32_t cur_in, uint32_t* out_cur, uint32_t depth = 0u) {
     if (depth > kMaxTreeDepth || arena.oom) return false;
     uint32_t cur = cur_in;
     for (uint32_t i = 0u; i < len; ++i) {
-      if (cur == kNoId) break;
+      if (cur == kNoId) {
+        // REG-IDA-HIDDEN-ENTRY-CALLS: code after a jump may still be entered in
+        // a way the text does not show, so a call there is never dropped.
+        if (list_has_call(off + i, len - i, depth)) return false;
+        break;
+      }
       const SnNode& n = sp.nodes[sp.list_buf[off + i]];
       if (n.kind == SN_XFER) {
         int32_t tgt = target_for_state(n.to_state);

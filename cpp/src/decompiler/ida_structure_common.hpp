@@ -157,6 +157,7 @@ bool find_top_cmp(Str expr, HexStructTopCmp* out);
 Str if_head(Str code);
 bool is_return_stmt(Str code);
 bool has_side_effect_cond(Str cond);
+bool has_call_side_effect(Str cond);
 bool is_verbose_o0_expr(Str s);
 bool is_pure_comparison(const StructCtx& ctx, Str cond);
 uint32_t match_cast_strip_at(Str s, uint32_t i);

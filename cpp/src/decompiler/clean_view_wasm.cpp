@@ -2556,6 +2556,9 @@ static Str fold_arc_passthrough_in_line(Str line, HexCleanViewStats* stats, bool
   Str t = str_trim_start(line);
   if (str_starts(t, "extern") && (t.n == 6 || !is_word(t.p[6]))) return line;
   if (str_find_c(line, "objc_") < 0 && str_find_c(line, "swift_") < 0) return line;
+  // REG-CLEAN-ARC-PROTOTYPE: `uint64 objc_retain (__HEX_ANY_ARGS);` is a
+  // declaration; see apple-arc-swift-pass.js.
+  if (str_find_c(line, "(__HEX_ANY_ARGS)") >= 0) return line;
 
   Str cur = line;
   bool changed = true;

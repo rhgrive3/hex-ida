@@ -97,6 +97,9 @@ function hasAtomicBuiltinCall(expr) {
 function isPureExprFallback(expr) {
   if (!expr) return false;
   if (CALL_IN_EXPR_RE.test(expr) || INDIRECT_CALL_RE.test(expr)) return false;
+  // REG-IDA-MESSAGE-SEND-IS-CALL: `v = [x setSdkPackage:y];` is a call; a `[`
+  // that follows no operand is never a subscript.
+  if (/(?:^|[^\w)\]\s])\s*\[/.test(expr)) return false;
   if (expr.includes('++') || expr.includes('--') || expr.includes(',')) return false;
   if (/\b(?:volatile|asm|__asm__|__asm)\b/.test(expr)) return false;
   // Reject any embedded assignment operator (`=` not part of `==`, `!=`, `<=`, `>=`)
