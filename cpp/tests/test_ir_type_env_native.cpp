@@ -5,6 +5,7 @@
 
 #include "../src/analysis/til_engine.hpp"
 #include "../src/decompiler/ir/ir_type_env.hpp"
+#include "../src/decompiler/ir/ir_decompile.hpp"
 #include "../src/decompiler/user_context.hpp"
 
 namespace {
@@ -245,6 +246,107 @@ void test_mounted_til_internal_api(void) {
   // Unmount and confirm safe degradation returns
   assert(hex_til_unmount_pack(0u) == HEX_OK);
   assert(hex::til::current_view().is_empty());
+}
+
+// REG-TIL-FIELD: a real TIL1 extension and an ARM64 field load must agree.
+void test_til_struct_layout() {
+  using namespace hex::decompiler::ir;
+  assert(hex_type_arena_init() == HEX_OK);
+  uint8_t blob[1024];
+  const uint32_t names = build_test_til_blob(blob, sizeof(blob));
+  memcpy(blob + names, "count\0next", 11u);
+  const uint32_t ext = (names + 14u) & ~3u;
+  const uint32_t len = ext + 52u;
+  write_u16_le(blob + 6u, HEX_TIL_FLAG_IS_CORE | HEX_TIL_FLAG_HAS_EXT_CHUNK);
+  write_u32_le(blob + 28u, ext);
+  write_u32_le(blob + ext + 4u, 1u);
+  write_u16_le(blob + ext + 8u, TIL_CORE_MIN);
+  write_u16_le(blob + ext + 10u, 2u);
+  write_u32_le(blob + ext + 12u, 16u);
+  write_u32_le(blob + ext + 16u, 20u);
+  uint8_t* row = blob + ext + 20u;
+  for (uint32_t i = 0; i < 2u; ++i) {
+    write_u32_le(row + 16u * i, 8u + 4u*i);
+    write_u32_le(row + 16u * i + 4u, TIL_TYPE_U32);
+    write_u32_le(row + 16u * i + 8u, 16u + 6u * i);
+    write_u16_le(row + 16u * i + 12u, 4u);
+  }
+  auto mount = [&]() {
+    write_u32_le(blob + 32u, fnv1a_32_til_blob(blob, len));
+    assert(hex_til_load(blob, len) == HEX_OK);
+  };
+  mount();
+  TypeEnv env;
+  env.reset();
+  env.attach_active_til();
+  const auto ptr = from_hex_type_id(hex_type_make(TIL_CORE_MIN, 1u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u),
+                                    env.til_view);
+  assert(env.add_constraint("a1", ptr, TypeSource::TIL));
+  TypeSource src{};
+  alignas(64) static uint8_t scratch[8u << 20], output[1u << 20];
+  hex::Arena sa, oa;
+  auto check = [&](const uint32_t* words, uint32_t count, const char* want, bool present) {
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = 0x1000u;
+    in.type_env = &env;
+    IrV2Result res{};
+    assert(decompile_arm64_ir_v2(oa, sa, in, &res) == HEX_OK && res.text && res.validate.ok);
+    if ((strstr(res.text, want) != nullptr) != present) fprintf(stderr, "%s\n", res.text);
+    assert((strstr(res.text, want) != nullptr) == present);
+  };
+  const uint32_t load[] = {0xb9400800u, 0xd65f03c0u};  // ldr w0, [x0,#8]; ret
+  const uint32_t wide[] = {0xf9400400u, 0xd65f03c0u};  // ldr x0, [x0,#8]; ret
+  const uint32_t array[] = {0x8b011002u, 0xb9400840u, 0xd65f03c0u};  // x2 = x0 + (x1 << 4)
+  const uint32_t wrong_stride[] = {0x8b010c02u, 0xb9400840u, 0xd65f03c0u};
+  const uint32_t store[] = {0xb9000801u, 0xd65f03c0u};  // str w1, [x0,#8]; ret
+  check(load, 2u, "a1->count", true);
+  check(store, 2u, "a1->count =", true);
+  check(wide, 2u, "->count", false);
+  env.reset();
+  env.attach_active_til();
+  assert(env.add_constraint("a1", ptr, TypeSource::TIL));
+  check(array, 3u, "].count", true);
+  // PR #10139: x1=0x1000000000000001 scales to 16 bytes, not a huge C index.
+  check(array, 3u, "a1[(int64_t)(a2 * 16) / 16].count", true);
+  check(wrong_stride, 3u, "].count", false);
+  assert(env.resolve_struct_field("a1", 2u, 8, &src).equals(IrType::uint_n(32u)));
+  assert(src == TypeSource::TIL);
+  assert(env.resolve_struct_field("a1", 2u, 9).is_unknown());
+  assert(env.add_constraint("a2", IrType::ptr(1u, "MyStruct", 8u), TypeSource::ABI));
+  assert(env.resolve_struct_field("a2", 2u, 8).is_unknown());
+  assert(env.add_constraint("a3", IrType::ptr(2u, "MyStruct", 8u, TIL_CORE_MIN), TypeSource::TIL));
+  assert(env.resolve_struct_field("a3", 2u, 8).is_unknown());
+  assert(env.add_constraint("a4", IrType::ptr(1u, "Other", 5u, TIL_CORE_MIN), TypeSource::TIL));
+  assert(env.resolve_struct_field("a4", 2u, 8).is_unknown());
+  UserDecompileContext& ctx = hex::decompiler::get_user_decompile_context();
+  ctx.reset();
+  assert(ctx.bind_var_struct("a1", 2u, "Custom", 6u) == HEX_OK);
+  assert(ctx.add_struct_field("Custom", 6u, 8u, "user", 4u, "int32_t", 7u, 4u) == HEX_OK);
+  env.attach_user_context(&ctx);
+  assert(env.resolve_struct_field("a1", 2u, 8, &src).equals(IrType::int_n(32u)));
+  assert(src == TypeSource::USER_CONTEXT);
+  env.attach_user_context(nullptr);
+  ctx.reset();
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+  assert(env.resolve_struct_field("a1", 2u, 8).is_unknown());
+  row[15] = 1u;
+  mount();
+  assert(env.resolve_struct_field("a1", 2u, 8).is_unknown());  // bitfield
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+  row[15] = 0u;
+  write_u32_le(row + 16u, 10u);
+  mount();
+  assert(env.resolve_struct_field("a1", 2u, 8).is_unknown());  // overlap
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+  write_u32_le(row + 16u, 12u);
+  memcpy(blob + names, "while", 5u);
+  mount();
+  check(load, 2u, "->while", false);  // invalid identifier
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
 }
 
 void test_precedence_and_conflict_diagnostics(void) {
@@ -706,6 +808,7 @@ int main(void) {
   test_unmounted_til_degradation();
   test_explicit_name_lengths_and_type_selection();
   test_mounted_til_internal_api();
+  test_til_struct_layout();
   test_precedence_and_conflict_diagnostics();
   test_type_lattice_and_c_parsing();
   test_reserved_keyword_and_collision_suffix();

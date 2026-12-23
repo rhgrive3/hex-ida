@@ -6,6 +6,7 @@
  * inside wasm/hex_engine.wasm. Every batch call enforces <= 128 KiB scratch
  * framing and resets the WASM scratch arena in a try/finally block.
  */
+import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import * as wasmModuleApi from './hex-engine-wasm.js';
 import { recordWasmCall, recordFallback } from './wasm-telemetry.js';
 
@@ -57,8 +58,10 @@ const MAX_BATCH_REQS = 256;
 const MAX_SCRATCH_BATCH_BYTES = 128 * 1024;
 const MAX_RODATA_VAS_PER_BATCH = 2048;
 
-function noteFallback(reason) {
-  recordFallback(`${DOMAIN}:${reason}`);
+function noteFallback(reason, err = undefined, ex = null) {
+  const key = `${DOMAIN}:${reason}`;
+  if (ex) recordBridgeFailure(ex, key, err);
+  else recordFallback(key, err);
   return null;
 }
 
@@ -103,11 +106,11 @@ export function hexsigStripArm64LandingPads(codeBytes, maxSkip = 2) {
     const skipped = ex.hex_hexsig_strip_arm64_landing_pads(ptr, len, maxSkip >>> 0) >>> 0;
     recordWasmCall(DOMAIN);
     return skipped;
-  } catch {
-    noteFallback('wasm_exception');
+  } catch (err) {
+    noteFallback('wasm_exception', err, ex);
     return 0;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L110'); }
+    resetScratchSafe(ex, DOMAIN);
   }
 }
 
@@ -139,10 +142,10 @@ export function hexsigNormalizeArm64Ex(codeBytes, flags = HEX_SIG_FLAG_CROSS_TOO
     const hash64 = dv.getBigUint64(0, true);
     recordWasmCall(DOMAIN);
     return { norm, mask, hash64 };
-  } catch {
-    return noteFallback('wasm_exception');
+  } catch (err) {
+    return noteFallback('wasm_exception', err, ex);
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L145'); }
+    resetScratchSafe(ex, DOMAIN);
   }
 }
 
@@ -192,6 +195,7 @@ export function hexsigMountPack(packBytes) {
     typeof ex.hex_engine_scratch_reset === 'function' &&
     typeof ex.hex_engine_scratch_alloc === 'function';
   if (canStageInScratch) {
+    let mounted = false;
     try {
       ex.hex_engine_scratch_reset();
       const stagePtr = ex.hex_engine_scratch_alloc(packBytes.length) >>> 0;
@@ -201,13 +205,18 @@ export function hexsigMountPack(packBytes) {
         if (st !== HEX_OK) {
           return noteFallback(`mount_status_${st}`);
         }
-        recordWasmCall(DOMAIN);
-        return true;
+        mounted = true;
       }
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err, ex);
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_mount_reset'); }
+      resetScratchSafe(ex, DOMAIN);
+    }
+    // #10139: a cleanup trap also ends the batch before the next WASM call.
+    if (isRetiredEngine(ex)) return null;
+    if (mounted) {
+      recordWasmCall(DOMAIN);
+      return true;
     }
   }
   try {
@@ -225,8 +234,8 @@ export function hexsigMountPack(packBytes) {
     }
     recordWasmCall(DOMAIN);
     return true;
-  } catch {
-    return noteFallback('wasm_exception');
+  } catch (err) {
+    return noteFallback('wasm_exception', err, ex);
   }
 }
 
@@ -337,11 +346,13 @@ export function hexsigMatchBatch(
         });
       }
       recordWasmCall(DOMAIN);
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err, ex);
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L280'); }
+      resetScratchSafe(ex, DOMAIN);
     }
+    // #10139: a cleanup trap also ends the batch before the next WASM call.
+    if (isRetiredEngine(ex)) return null;
   }
 
   return allResults;
@@ -487,11 +498,13 @@ export function hexsigExtractArm64StructFeaturesBatch(
         });
       }
       recordWasmCall(DOMAIN);
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err, ex);
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L427'); }
+      resetScratchSafe(ex, DOMAIN);
     }
+    // #10139: a cleanup trap also ends the batch before the next WASM call.
+    if (isRetiredEngine(ex)) return null;
   }
 
   return allFeats;
@@ -602,11 +615,13 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
           },
         };
       }
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err, ex);
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L538'); }
+      resetScratchSafe(ex, DOMAIN);
     }
+    // #10139: a cleanup trap also ends the batch before the next WASM call.
+    if (isRetiredEngine(ex)) return null;
   }
 
   let status = HEX_STRUCT_GROUP_NONE;
@@ -679,9 +694,9 @@ export function hexsigMatchFnCandidates(
     }
     recordWasmCall(DOMAIN);
     return out;
-  } catch {
-    return noteFallback('wasm_exception');
+  } catch (err) {
+    return noteFallback('wasm_exception', err, ex);
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L614'); }
+    resetScratchSafe(ex, DOMAIN);
   }
 }

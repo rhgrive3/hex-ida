@@ -79,6 +79,8 @@ jobs:
             ['browser-regression', 'npm run browser'],
             ['workspace-settings', 'node tests/ui/project-settings-import.browser.mjs'],
             ['pseudocode-layout', 'node tests/ui/pseudocode-layout.browser.mjs'],
+            ['design-refresh', 'node tests/ui/design-refresh.browser.mjs'],
+            ['workbench-columns', 'node tests/ui/workbench-columns.browser.mjs'],
             ['analysis-navigation', 'node tests/ui/analysis-navigation.mjs'],
             ['accessibility', 'node tests/ui/accessibility.mjs'],
             ['ai-browser', 'npm run ai:browser'],

@@ -56,11 +56,12 @@ class MockWorker {
   }
 }
 
-function createScanWorkerVM({ stubCore = null } = {}) {
+function createScanWorkerVM({ stubCore = null, onReply } = {}) {
   const posted = [];
   const ctx = vm.createContext({
     postMessage(msg, transfer) {
       posted.push({ msg, transfer });
+      if (msg.t === 'res') onReply?.(msg);
     },
     onmessage: null,
     console,
@@ -261,7 +262,7 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
       getChunk: async () => ({}),
       scanProgram: async () => ({}),
       findXrefs: async () => ({ results: [] }),
-      guessFunctions: async () => guessResult,
+      guessFunctionsHardened: async () => guessResult,
       runSearch: async () => ({ results: [] }),
     });
     ctx.globalThis = ctx;
@@ -287,7 +288,7 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
       [0x94000010],
     );
 
-    const out = await ctx.guessFunctions({ regionId: 'text' });
+    const out = await ctx.guessFunctionsDataInCode({ regionId: 'text' });
     assert.ok(out.starts instanceof ctx.BigUint64Array || out.starts instanceof BigUint64Array);
     assert.deepEqual(Array.from(out.starts), [0x1000n, 0x1020n, 0x1080n]);
     assert.equal(out.__transfer.length, 2);
@@ -299,7 +300,7 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
   it('sets __transfer to [filtered.buffer] when original __transfer is absent', async () => {
     const starts = new BigUint64Array([0x1000n, 0x1024n, 0x1080n]);
     const ctx = setupDataInCodeVM({ starts });
-    const out = await ctx.guessFunctions({ regionId: 'text' });
+    const out = await ctx.guessFunctionsDataInCode({ regionId: 'text' });
     assert.deepEqual(Array.from(out.starts), [0x1000n, 0x1080n]);
     assert.equal(out.__transfer.length, 1);
     assert.equal(out.__transfer[0], out.starts.buffer);
@@ -307,13 +308,13 @@ describe('Track 1: T1-P1-2 guessFunctionsDataInCode BigUint64Array support', () 
 
   it('preserves plain Array behavior and passes through unsupported starts types untouched', async () => {
     const ctxArr = setupDataInCodeVM({ starts: [0x1000n, 0x1024n, 0x1080n] });
-    const outArr = await ctxArr.guessFunctions({ regionId: 'text' });
+    const outArr = await ctxArr.guessFunctionsDataInCode({ regionId: 'text' });
     assert.ok(Array.isArray(outArr.starts));
     assert.deepEqual(outArr.starts, [0x1000n, 0x1080n]);
 
     const other = new Uint32Array([1, 2, 3]);
     const ctxOther = setupDataInCodeVM({ starts: other });
-    const outOther = await ctxOther.guessFunctions({ regionId: 'text' });
+    const outOther = await ctxOther.guessFunctionsDataInCode({ regionId: 'text' });
     assert.equal(outOther.starts, other);
   });
 });
@@ -593,7 +594,12 @@ describe('Track 1: T1-P2-2 scanStage1 two-pass monotonic progress callback wirin
     assert.equal(progLinear[progLinear.length - 1].done, chunkLen);
 
     // Case C: wired end-to-end through js/scan-worker.js
-    const worker = createScanWorkerVM();
+    // WASM initialization may yield before the first scan block. Wait for
+    // the worker response rather than assuming a fixed number of microtasks.
+    const response = Promise.withResolvers();
+    const worker = createScanWorkerVM({ onReply: (msg) => {
+      if (msg.id === 55) response.resolve(msg);
+    } });
     worker.send({
       t: 'scanStage1',
       id: 55,
@@ -606,7 +612,8 @@ describe('Track 1: T1-P2-2 scanStage1 two-pass monotonic progress callback wirin
       chunkIndex: 0,
       functionStarts: [0x1000n],
     });
-    await flushMicrotasks(20);
+    const timeout = setTimeout(() => response.reject(new Error('scanStage1 worker timed out')), 5000);
+    try { await response.promise; } finally { clearTimeout(timeout); }
     const progressMsgs = worker.posted.filter((p) => p.msg.t === 'progress' && p.msg.id === 55);
     const resMsg = worker.posted.find((p) => p.msg.t === 'res' && p.msg.id === 55);
     assert.ok(resMsg && resMsg.msg.ok === true, 'scanStage1 worker task must succeed');

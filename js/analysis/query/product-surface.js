@@ -390,6 +390,25 @@ function claimRows(report, snapshot) {
       source:item,
     });
   }
+  // REG-AUTO-STRUCTURE (tests/issue-2528-canonical-claims.mjs): closing
+  // the sheet hid anonymous observations. Append after legacy ID allocation;
+  // structural observations never inherit a stored verdict or confidence.
+  if (Array.isArray(report?.structuralLeads)) {
+    let suffix = 0;
+    for (const lead of report.structuralLeads) {
+      if (lead?.structuralOnly !== true || !Array.isArray(lead.reasons)) { invalidCount++; continue; }
+      let address;
+      try { address = functionAddress(lead.addr); }
+      catch { invalidCount++; continue; }
+      let claimId;
+      do { claimId = 'structure-' + suffix++; } while (reserved.has(claimId) || seen.has(claimId));
+      rows.push({
+        claimId, address, title:'Structural lead', verdict:'unverified', confidence:0,
+        evidenceIds:[], contradictions:[], assumptions:[], summary:null, snapshotId:snapshot.snapshotId,
+        source:{ addr:address, structuralOnly:true, reasons:lead.reasons },
+      });
+    }
+  }
   return { rows, invalidCount };
 }
 

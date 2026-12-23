@@ -1113,8 +1113,8 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
           unsupportedArch: false,
         };
       }
-    } catch {
-      recordFallback('x86_64_rmw_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('x86_64_rmw_scanner:wasm_exception', err);
     }
   }
 
@@ -1417,8 +1417,8 @@ export function classifyX86_64Behavior(bytes, opts = {}) {
         };
       }
       recordFallback('x86_64_behavior_classifier:wasm_returned_zero');
-    } catch {
-      recordFallback('x86_64_behavior_classifier:wasm_exception');
+    } catch (err) {
+      recordFallback('x86_64_behavior_classifier:wasm_exception', err);
     } finally {
       if (hasScratch) ex.hex_engine_scratch_reset();
     }

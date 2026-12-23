@@ -128,8 +128,8 @@ export function shannonEntropy(bytes, opts = null) {
         recordWasmCall('crypto_entropy');
         return x1000 / 1000;
       }
-    } catch {
-      recordFallback('crypto_entropy:wasm_exception');
+    } catch (err) {
+      recordFallback('crypto_entropy:wasm_exception', err);
     }
   }
   return shannonEntropyJs(u8);
@@ -183,8 +183,8 @@ export function scanHighEntropyWindows(bytes, {
       }
       recordWasmCall('crypto_entropy');
       return out;
-    } catch {
-      recordFallback('crypto_entropy:wasm_exception');
+    } catch (err) {
+      recordFallback('crypto_entropy:wasm_exception', err);
     }
   }
 
@@ -247,8 +247,8 @@ export function scanCryptoConstants(bytes, {
       }
       recordWasmCall('crypto_entropy');
       return out;
-    } catch {
-      recordFallback('crypto_entropy:wasm_exception');
+    } catch (err) {
+      recordFallback('crypto_entropy:wasm_exception', err);
     }
   }
 

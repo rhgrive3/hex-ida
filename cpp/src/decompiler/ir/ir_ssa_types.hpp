@@ -33,7 +33,8 @@ namespace ir {
 //   - value_names[].ssa_value_id = SSA inst id (e.g. an entry OP_PARAM).
 //     Unnamed GP entry params x0..x7 are implicitly named "a1".."a8" so the
 //     function's own prototype (TypeEnv ABI hints / add_abi_func_sig) and
-//     user_context variable types seed them.
+//     user_context variable types seed them. FP/SIMD v0..v7 use "fa1".."fa8"
+//     independently for named TypeEnv hints.
 //   - call_sites[].inst_id = SSA inst id of OP_CALL / OP_ICALL / OP_TAILCALL;
 //     arg_ssa_ids[] = SSA inst ids of the argument values.
 //
