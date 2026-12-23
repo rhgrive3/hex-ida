@@ -1026,6 +1026,10 @@ it('REG-MCP-DIRECT-CALL-DISPLAY-NAMES: fold only the spelled operand of a known 
   const prefix = data.with(3, { ...data[3], text: 'foo_sub_40101C = sub_40101C(x0);' });
   assert.match(check(codeFor(prefix), prefix), /\bfoo_sub_40101C = sub_40101c\(x0\);/);
   assert.equal(check(code, data, session, () => []), code);
+  // REG-DISPLAY-FOLD: a nested call shares the row of the outer call.
+  const nested = data.with(3, { ...data[3], addr: site + 8n, text: 'f(1, (int)sub_40101C(g(x0)));' });
+  assert.match(check(codeFor(nested), nested), /f\(1, \(int\)sub_40101c\(g\(x0\)\)\);/);
+  assert.equal(check(codeFor(nested), nested, session, () => []), codeFor(nested));
   assert.equal(check(code, data, session, () => [{ caller: entry + 8n, site }]), code);
   assert.equal(check(code, data, session, () => [{ caller: entry, site: site + 4n }]), code);
   assert.equal(check(code, data, { ...session, symbols: [{ name: '_sub_40101C', address: entry + 8n }] }), code);
@@ -1036,6 +1040,10 @@ it('REG-MCP-DIRECT-CALL-DISPLAY-NAMES: fold only the spelled operand of a known 
     'v1 = sub_40101C(sub_40101c);',
     'v1 = p.sub_40101C(x0);',
     'void (*sub_40101C)(void) = f;',
+    'v1 = g(p.sub_40101C(x0));',
+    'v1 = g("(sub_40101C(x0)");',
+    'v1 = g(sub_40101C);',
+    'v1 = g(sub_40101C(sub_40101C(x0)));',
   ];
   for (const text of alternatives) {
     const variant = data.with(3, { ...data[3], text });

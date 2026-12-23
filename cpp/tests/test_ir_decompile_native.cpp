@@ -1424,8 +1424,7 @@ static void test_svc_without_syscall_contract_is_rejected() {
     IrV2Result shown{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &shown) == HEX_OK);
     CHECK((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
-    CHECK(str_contains(shown.text, shown.text_len, "v1 = __hex_svc(0x0, in_x8, 7);"));
-    CHECK(str_contains(shown.text, shown.text_len, "return v1;"));
+    CHECK(str_contains(shown.text, shown.text_len, "return (uint64_t)__hex_svc(0x0, in_x8, 7);"));
     CHECK(!str_contains(shown.text, shown.text_len, "return 7;"));
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));

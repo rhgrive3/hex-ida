@@ -262,6 +262,17 @@ void test_shared_return() {
   LACKS(t, "v0");
 }
 
+void test_escaped_frame_member() {
+  // f(sp); X19 = [sp,#8]; g(sp); return X19. `frame.local_40` decays to a
+  // pointer without an `&`, and g may write the slot through it.
+  const std::string t = decompile(
+      {0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x910003e0u, 0x94000040u, 0xf94007f3u, 0x910003e0u,
+       0x94000080u, 0xaa1303e0u, 0xa9437bfdu, 0xa9424ff4u, 0x910103ffu, 0xd65f03c0u}, IrV2OutputIntent::Display);
+  HAS(t, " = frame.local_40;");
+  HAS(t, " = frame.local_38;");
+  LACKS(t, "return frame");
+}
+
 }  // namespace
 
 int main() {
@@ -270,6 +281,7 @@ int main() {
   test_folds();
   test_blocked();
   test_shared_return();
+  test_escaped_frame_member();
   std::printf("[PASS] test_ir_c_display_fold_native (%u checks)\n", checks);
   return 0;
 }

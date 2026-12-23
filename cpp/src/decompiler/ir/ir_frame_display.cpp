@@ -10,7 +10,6 @@ constexpr uint32_t kMaxDepth = 400u;
 constexpr uint32_t kMaxSaves = 24u;
 constexpr uint32_t kLineWidth = 100u;
 const hex::StringView kFrame("stack_frame", 11u);
-const hex::StringView kObject("frame", 5u);
 const hex::StringView kSaveHelper("__hex_save_entry_registers", 26u);
 
 uint32_t type_bytes(const CType& t) {
@@ -287,7 +286,7 @@ class FrameNamer {
       return true;
     };
     // The new names must not capture an existing one.
-    if (n == kObject || n == kSaveHelper) failed_ = true;
+    if (n == kFrameObject || n == kSaveHelper) failed_ = true;
     if (starts("local_") || starts("saved_")) prefix_taken_ = true;
   }
 
@@ -620,12 +619,12 @@ class FrameNamer {
     }
     t.str(";\n    }");
     if (!t.ok) return false;
-    f_.locals[at] = b_.make_decl(kObject, CType::custom(b_.clone_str(t.view())), nullptr, {}, 0ULL, f_.entry_block, false);
+    f_.locals[at] = b_.make_decl(kFrameObject, CType::custom(b_.clone_str(t.view())), nullptr, {}, 0ULL, f_.entry_block, false);
     return !b_.oom();
   }
 
   // --- Rewriting -------------------------------------------------------------------
-  CExpr* object() { return b_.make_var(kObject, CType::custom(kFrame)); }
+  CExpr* object() { return b_.make_var(kFrameObject, CType::custom(kFrame)); }
 
   CExpr* member(Field& d) {
     const CType t = d.array ? CType::ptr_to(d.type) : d.type;

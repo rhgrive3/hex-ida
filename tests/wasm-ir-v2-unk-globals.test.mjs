@@ -412,7 +412,16 @@ int64_t use_three(uint64_t a1, uint64_t a2, uint64_t a3)
   assert.match(out.text, /call_result = combine_three\(a1, a2, a3\);\s*g_counter = call_result;\s*stored = g_counter;/);
   assert.doesNotMatch(out.text, /unk_220000|static.*g_counter/);
 
+  // REG-DISPLAY-FOLD: the store takes the call and the return takes the load.
+  const folded = code.replace('call_result = combine_three(a1, a2, a3);', '')
+    .replace(`${access} = call_result;`, `${access} = combine_three(a1, a2, a3);`)
+    .replace(`stored = ${access};`, '').replace('return stored + 9;', `return ${access} + 9;`);
+  const foldedOut = materializeIrV2UnkGlobals(folded, { fileBytes: buf, allowLinkedStorageDisplay: true });
+  assert.match(foldedOut.text, /g_counter = combine_three\(a1, a2, a3\);\s*return g_counter \+ 9;/);
+
   for (const unavailable of [
+    ...['&%;', 'opaque(&%);', '++%;', '%[1];', '% = 1;', '% += 1;', '(&(%));']
+      .map((use) => folded.replace(`return ${access} + 9;`, `return ${use.replace('%', access)}`)),
     code.replace('0x78', '0x80'), // outside the only named scalar
     code.replace('0x78', 'a1'),
     code.replace('return ', 'uint64_t g_counter = 0; return '), // name collision
@@ -513,7 +522,15 @@ test('REG-IR-V2-ELF-MASKED-RODATA-SIZE: exact static object backs both masked qw
   ].join('\n    '));
   const printOut = materializeIrV2UnkGlobals(printer, { fileBytes:fixture() });
   assert.equal(backing(printOut.text)?.[1], '288');
+  // REG-DISPLAY-FOLD: the index and the loaded word are printed in the return.
+  const folded = code.replace(expr, ['uint32_t sv_4;', 'sv_4 = a1;',
+    'return *(uint64_t*)((uint64_t)unk_1000 + 264 + ((uint64_t)(sv_4 & 1) << 3));'].join('\n    '));
+  assert.equal(backing(materializeIrV2UnkGlobals(folded, { fileBytes:fixture() }).text)?.[1], '288');
   for (const altered of [
+    folded.replace('sv_4 = a1;', 'sv_4 = a1 + 1;'),
+    folded.replace('sv_4 & 1', 'a1 & 1'),
+    folded.replace('sv_4 & 1', 'sv_4 & 3'),
+    folded.replace('uint32_t sv_4;', 'uint64_t sv_4;'),
     printer.replace('v4 = sv_4;', 'v4 = a1;'),
     printer.replace('v4 = sv_4;', 'v4 = sv_4 + 1;'),
     printer.replace('uint32_t v4;', 'uint64_t v4;'),

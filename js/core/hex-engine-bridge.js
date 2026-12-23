@@ -4894,10 +4894,16 @@ function rebaseIrV2ScalarAdrpPage(text, fileBytes, dwarfGlobals) {
     const before = masked.slice(masked.lastIndexOf('\n', use.index) + 1, use.index).trim();
     const tail = masked.indexOf('\n', use.index + use[0].length);
     const after = masked.slice(use.index + use[0].length, tail < 0 ? masked.length : tail).trim();
-    // These exact IR-v2 statement forms exclude an escaping pointer, another
-    // offset/subscript/member, and casts or address arithmetic around the access.
-    if (!before && /^= [A-Za-z_]\w*;$/.test(after)) writes = true;
-    else if (/^[A-Za-z_]\w* =$/.test(before) && after === ';') reads = true;
+    // The match is a whole dereference at this offset. Around it, exclude an
+    // escaping address (&, ++, --), a subscript or member, a call through the
+    // value and a compound assignment. REG-DISPLAY-FOLD puts the access inside
+    // larger expressions, for example in the linked fixture use_three:
+    //   *(uint64_t*)((uint8_t*)unk_220000 + 0x208) = sub_210158(a1, a2, a3);
+    //   return *(uint64_t*)((uint8_t*)unk_220000 + 0x208) + 9;
+    const prev = masked[use.index - 1];
+    if (!before && /^= [^=]/.test(after)) writes = true;
+    else if (before && /[\s()]/.test(prev) && !/(?:[&+\-]|\bsizeof)\s*\(+$/.test(before) &&
+        /^(?:[;,)?:]|[+\-*\/%&|^] |(?:<<|>>|[=!<>]=|[<>]|&&|\|\|) )/.test(after)) reads = true;
     else return null;
   }
   if (!reads || !writes) return null;
@@ -5001,8 +5007,15 @@ function maskedRodataReadEnd(text, ident, base, fileBytes, elfInfo, loadSegs) {
     `\\k<spill>\\s*=\\s*${fn.arg};\\s*\\k<index>\\s*=\\s*\\k<spill>;\\s*\\k<word>\\s*=\\s*${load}` +
     `\\(\\(uint64_t\\)\\(\\k<index>\\s*&\\s*(?:1|0x1)\\)\\s*<<\\s*3\\)\\);\\s*return\\s+\\k<word>;\\s*$`
   ).exec(fn.body)?.groups;
-  if (!direct && (!split || new Set([fn.arg, split.index, split.spill, split.word]).size !== 4)) return 0;
-  const offset = BigInt((direct || split).offset);
+  // REG-DISPLAY-FOLD prints the index and the loaded word inside the return:
+  //   sv_4 = a1; return *(uint64_t*)((uint64_t)unk_200000 + 376 + ((uint64_t)(sv_4 & 1) << 3));
+  const folded = direct || split ? null : new RegExp(
+    `^\\s*${fn.paramType}\\s+(?<spill>${id});\\s*\\k<spill>\\s*=\\s*${fn.arg};\\s*return\\s+${load}` +
+    `\\(\\(uint64_t\\)\\(\\k<spill>\\s*&\\s*(?:1|0x1)\\)\\s*<<\\s*3\\)\\);\\s*$`
+  ).exec(fn.body)?.groups;
+  const names = split ? [fn.arg, split.index, split.spill, split.word] : folded ? [fn.arg, folded.spill] : [];
+  if (!direct && (!names.length || new Set(names).size !== names.length)) return 0;
+  const offset = BigInt((direct || split || folded).offset);
   if (offset + 16n > 65536n) return 0;
   const lo = base + offset, hi = lo + 16n;
   if ((lo & 7n) !== 0n || hi > (1n << 64n)) return 0;

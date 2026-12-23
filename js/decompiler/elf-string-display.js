@@ -536,8 +536,11 @@ export function projectElfStringDisplay(code, { image, bytes, strings, textConsu
     } else {
       const assignment = /^\s*([A-Za-z_]\w*)\s*=\s*/.exec(mask);
       const ret = /^\s*return\s+/.exec(mask);
-      const head = assignment && integerLocals.has(assignment[1]) ? assignment : ptrReturn ? ret : null;
       const end = mask.lastIndexOf(';');
+      // REG-DISPLAY-FOLD: `return (uint64_t)unk_200000 + 349;` replaced
+      // `v9 = (uint64_t)unk_200000 + 349; return v9;` and stays an integer.
+      const intReturn = ret && !ptrReturn && end >= ret[0].length && INTEGER_ADDRESS.test(mask.slice(ret[0].length, end));
+      const head = assignment && integerLocals.has(assignment[1]) ? assignment : ptrReturn || intReturn ? ret : null;
       if (head && end >= head[0].length && !mask.slice(end + 1).trim()) {
         lines[i] = line.slice(0, head[0].length) + rewriteOperand(head[0].length, end, false) + line.slice(end);
       }

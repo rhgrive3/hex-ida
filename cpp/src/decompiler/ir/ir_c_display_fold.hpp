@@ -24,6 +24,7 @@
 // Regression: cpp/tests/test_ir_c_display_fold_native.cpp.
 
 #include "decompiler/ir/c_ast.hpp"
+#include "decompiler/ir/ir_frame_display.hpp"
 #include "decompiler/ir/ir_naming.hpp"
 
 namespace hex::decompiler::ir {
@@ -53,6 +54,12 @@ class DisplayFolder {
       const uint32_t i = find(hex::StringView(n.final_name, n.final_name_len));
       if (i < f_.local_count) infos_[i].foldable = !f_.locals[i].init && scalar(f_.locals[i].type);
     }
+    // REG-DISPLAY-FOLD-FRAME-ALIAS: `g(frame.local_40)` passes an array member
+    // without an `&`, and g can reach every other member. In
+    //   v6 = frame.local_38; g(frame.local_40); return v6;
+    // the return printed the value after the call. The frame always escapes.
+    const uint32_t frame = find(kFrameObject);
+    if (frame < f_.local_count) infos_[frame].address = true;
     for (uint32_t i = 0u; i < f_.local_count; ++i) count_expr(f_.locals[i].init, 0u, false);
     flatten(f_.body, 0u);
     count_stmt(f_.body, 0u);
@@ -80,6 +87,11 @@ class DisplayFolder {
     uint32_t calls = 0u;
     bool hole = false;    // reads __unknown_gp and similar volatile placeholders
     bool bits = false;    // prints a union bit cast
+    // REG-DISPLAY-FOLD-FP-ENV: in `fadd; msr fpcr,x0; fadd` the first sum was
+    // printed after __hex_write_fpcr() and so rounded in the new mode. FP
+    // arithmetic also sets the flags that __hex_read_fpsr() returns.
+    bool fp = false;      // floating-point arithmetic, comparison or conversion
+    bool fp_env = false;  // __hex_read/write_fpcr/fpsr
     bool opaque = false;  // assignment inside an expression, special call form
     uint32_t text = 0u;
   };
@@ -96,6 +108,9 @@ class DisplayFolder {
     if (t.kind == CTYPE_ARRAY || t.kind == CTYPE_FUNC_PTR) return false;
     if (t.ptr_depth) return true;
     return (t.kind == CTYPE_INT || t.kind == CTYPE_UINT || t.kind == CTYPE_FLOAT) && t.width_bits;
+  }
+  static bool is_fp(const CExpr* e) {
+    return e && !e->type.ptr_depth && e->type.kind == CTYPE_FLOAT;
   }
   static bool starts(hex::StringView s, const char* p) {
     uint32_t i = 0u;
@@ -237,6 +252,8 @@ class DisplayFolder {
   void inspect(const CExpr* e, Effects& x, uint32_t depth, bool store_root = false) const {
     if (!e) return;
     if (depth > kMaxDepth) { x.opaque = true; return; }
+    if ((e->kind == CEXPR_BINARY || e->kind == CEXPR_COMPARE || e->kind == CEXPR_UNARY || e->kind == CEXPR_CAST) &&
+        (is_fp(e) || is_fp(e->lhs) || is_fp(e->rhs))) x.fp = true;
     switch (e->kind) {
       case CEXPR_CONST_INT: x.text += e->int_val < 1000u ? 3u : 8u; break;
       case CEXPR_CONST_FLOAT: x.text += 5u; break;
@@ -268,6 +285,7 @@ class DisplayFolder {
       case CEXPR_ADDR_OF: x.text += 1u; break;
       case CEXPR_CALL:
         ++x.calls;
+        if (starts(e->text, "__hex_read_fp") || starts(e->text, "__hex_write_fp")) x.fp_env = true;
         x.text += static_cast<uint32_t>(e->text.size()) + 2u + 2u * e->arg_count;
         // Hidden register inputs are printed by special call forms.
         if (e->rhs || e->third || (e->call_sig && e->call_sig->x8_vector_inout)) x.opaque = true;
@@ -335,6 +353,9 @@ class DisplayFolder {
     if (e && e->kind == CEXPR_FIELD && !(e->flags & kCExprFlagArrow) && e->lhs && e->lhs->kind == CEXPR_VAR &&
         e->lhs->type.kind == CTYPE_CUSTOM && !e->lhs->type.ptr_depth && starts(e->lhs->type.custom_name, "hex_ret_gp"))
       return t.equals(CType::u(64u));  // typedef struct { uint64_t r0, r1, ...; }
+    // The node carries the type that the frame's member is declared with.
+    if (e && e->kind == CEXPR_FIELD && !(e->flags & kCExprFlagArrow) && e->lhs && e->lhs->kind == CEXPR_VAR &&
+        e->lhs->text == kFrameObject) return e->type.equals(t);
     if (e && e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST &&
         e->lhs->type.kind == CTYPE_FUNC_PTR && e->lhs->type.func_sig)
       return e->lhs->type.func_sig->ret_type.equals(t);
@@ -419,6 +440,7 @@ class DisplayFolder {
         inspect(u->expr, around, 0u);
         inspect(u->cond, around, 0u);
       }
+      if ((value.fp && around.fp_env) || (value.fp_env && around.fp)) return false;
       if (!found) {
         // u is crossed. Only straight-line statements qualify.
         if (u->kind != CSTMT_ASSIGN && u->kind != CSTMT_EXPR) return false;

@@ -6,6 +6,9 @@
 
 namespace hex::decompiler::ir {
 
+// The struct variable that name_frame_objects declares.
+inline const hex::StringView kFrameObject("frame", 5u);
+
 // Display C only. Gives the bytes of `uint8_t stack_frame[frame_size]` names:
 //   *(uint64_t*)((uint64_t)(stack_frame + 64) - 56) -> frame.local_38
 // `local_38` is the slot at entry SP - 0x38. The object stays one contiguous

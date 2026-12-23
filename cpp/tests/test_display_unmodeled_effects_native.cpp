@@ -71,16 +71,16 @@ int main() {
   // REG-DISPLAY-FP-ENVIRONMENT. The first sum belongs before the FPCR write.
   marked({0x1e612800u, 0xd51b4400u, 0x1e612800u, kRet});  // fadd; msr fpcr,x0; fadd
   CHECK(at("fa1 + fa2;") < at("__hex_write_fpcr(a1);") && has("__hex_write_fpcr(a1);"));
-  CHECK(last.find(" + fa2;", at("__hex_write_fpcr(a1);")) != std::string::npos);
+  CHECK(last.find(" + fa2)", at("__hex_write_fpcr(a1);")) != std::string::npos);
   marked({0xd53b4400u, kRet});  // mrs x0, fpcr
-  CHECK(has("= __hex_read_fpcr();"));
+  CHECK(has("return (uint64_t)__hex_read_fpcr();"));
 
   // REG-DISPLAY-FPSR-FLAGS: fdiv d2,d0,d1; mrs x0,fpsr; ret returns the
   // divide-by-zero flag. The unused quotient must not vanish from the text.
   CHECK(run({0x1e611802u, 0xd53b4420u, kRet}, IrV2OutputIntent::Display).status == HEX_ERR_UNSUPPORTED);
   CHECK(run({0x4e61d402u, 0xd53b4420u, kRet}, IrV2OutputIntent::Display).status == HEX_ERR_UNSUPPORTED);
   marked({0xd53b4420u, kRet});  // mrs x0, fpsr alone
-  CHECK(has("= __hex_read_fpsr();"));
+  CHECK(has("return (uint64_t)__hex_read_fpsr();"));
 
   // REG-MSR-SILENTLY-DROPPED: used to publish an empty body with loss 0.
   marked({0xd51bd040u, kRet});  // msr tpidr_el0, x0
@@ -89,7 +89,7 @@ int main() {
   // REG-DISPLAY-SVC-OPAQUE-CALL. The compare reads the kernel's result.
   marked({0xd28004f0u, 0xd28000e0u, 0xd4001001u, 0x7100041fu, 0x1a9f17e0u, kRet});
   // mov x16,#39; mov x0,#7; svc #0x80; cmp w0,#1; cset w0,eq
-  CHECK(has("v1 = __hex_svc(0x80, 39, 7);") && has("(uint32_t)v1 == 1"));
+  CHECK(has("(uint32_t)(uint64_t)__hex_svc(0x80, 39, 7) == 1"));
   // Flags and scratch registers do not survive: mov x9,#5; svc; mov x0,x9.
   marked({0xd28004f0u, 0xd28000a9u, 0xd4001001u, 0xaa0903e0u, kRet});
   CHECK(has("__hex_unknown_post_call_x(0x1008, 9)") && !has("return 5;"));
