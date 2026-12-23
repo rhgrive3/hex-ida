@@ -192,6 +192,35 @@ export function computeEvidenceId({
   return `ev_${digest.slice(0, 32)}`;
 }
 
+/**
+ * @param {{
+ *   queryKind: string,
+ *   claimKind: string,
+ *   proofStatement: string,
+ *   targetEntities: unknown,
+ *   queryHash: string | null,
+ *   exprSchemaVersion?: string,
+ *   translatorVersion?: string,
+ *   semanticIrVersion?: string,
+ *   backendId: string,
+ *   backendVersion?: string,
+ *   proofAuthority?: 'none' | 'test-only' | 'heuristic' | 'exact' | string,
+ *   capabilityFingerprint?: string | null,
+ *   solverStatus: string,
+ *   preconditionStatus?: 'satisfiable' | 'inconsistent' | 'unknown' | 'none' | string,
+ *   validationStatus?: 'validated' | 'rejected' | 'unvalidated' | 'not-applicable' | 'failed' | string,
+ *   assumptions?: Array<unknown>,
+ *   completeness?: Record<string, unknown> | null,
+ *   origins?: Record<string, unknown>,
+ *   verdict: string,
+ *   witnessModel?: unknown,
+ *   limits?: Record<string, unknown> | null,
+ *   architecture?: string,
+ *   bitWidth?: number | null,
+ *   proofScope?: unknown,
+ *   metadata?: unknown,
+ * }} params
+ */
 export function createSymbolicEvidence({
   queryKind,
   claimKind,

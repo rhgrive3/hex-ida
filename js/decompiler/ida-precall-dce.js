@@ -197,39 +197,64 @@ function addReadIdents(expr, isLocal, readSet) {
 
 /**
  * Eliminates dead pre-call argument register stores in O(N) time with sound CFG liveness.
+ * @typedef {object} PreCallDceRecord
+ * @property {string} [code]
+ * @property {string} [indent]
+ * @property {string} [kind]
+ * @property {boolean} [removed]
+ * @property {boolean} [blank]
  *
- * @param {Array<object>} body - Full function body records (including decls/blanks).
- * @param {Array<object>|null} cur - Live statement records (filtered in-place when removed).
- * @param {Set<string>|Map<string, object>|object} locals - Local variable set, decls Map, or ctx object.
+ * @typedef {object} PreCallDceContext
+ * @property {Map<string, { rec?: PreCallDceRecord, removed?: boolean }>} [decls]
+ * @property {Set<PreCallDceRecord>} [declRecs]
+ * @property {Set<string>} [locals]
+ * @property {(name: string) => boolean} [isLocal]
+ * @property {(r: PreCallDceRecord) => void} [markRecRemoved]
+ * @property {(expr: string) => boolean} [isPureExpr]
+ * @property {() => boolean} [overBudgetStep]
+ *
+ * @param {Array<PreCallDceRecord>} body - Full function body records (including decls/blanks).
+ * @param {Array<PreCallDceRecord>|null} cur - Live statement records (filtered in-place when removed).
+ * @param {Set<string>|Map<string, { rec?: PreCallDceRecord, removed?: boolean }>|PreCallDceContext} locals - Local variable set, decls Map, or ctx object.
  * @returns {boolean} True if at least one dead pre-call store was removed.
  */
 export function eliminateDeadPreCallStores(body, cur, locals) {
   if (!Array.isArray(body) || body.length === 0) return false;
 
+  /** @type {Set<PreCallDceRecord>|null} */
   let declRecs = null;
+  /** @type {(name: string) => boolean} */
   let isLocal;
+  /** @type {(r: PreCallDceRecord) => void} */
   let markRemoved = (r) => { r.removed = true; };
+  /** @type {(expr: string) => boolean} */
   let isPureExpr = isPureExprFallback;
+  /** @type {(() => boolean)|null} */
   let overBudgetStep = null;
 
-  const declMap = locals instanceof Map ? locals : (locals?.decls instanceof Map ? locals.decls : null);
+  const ctx = locals && typeof locals === 'object' && !(locals instanceof Set) && !(locals instanceof Map)
+    ? locals
+    : null;
+  const declMap = locals instanceof Map ? locals : (ctx?.decls instanceof Map ? ctx.decls : null);
   if (locals instanceof Set) {
     isLocal = (name) => locals.has(name);
   } else if (declMap) {
-    declRecs = locals?.declRecs instanceof Set ? locals.declRecs : new Set([...declMap.values()].map((d) => d?.rec).filter(Boolean));
-    isLocal = typeof locals?.isLocal === 'function' ? locals.isLocal : (name) => declMap.has(name) && !declMap.get(name)?.removed;
-  } else if (locals && typeof locals === 'object') {
-    if (locals.declRecs instanceof Set) declRecs = locals.declRecs;
-    if (typeof locals.isLocal === 'function') isLocal = locals.isLocal;
-    else if (locals.locals instanceof Set) isLocal = (name) => locals.locals.has(name);
-    else return false;
+    declRecs = ctx?.declRecs instanceof Set ? ctx.declRecs : new Set([...declMap.values()].map((d) => d?.rec).filter(Boolean));
+    isLocal = typeof ctx?.isLocal === 'function' ? ctx.isLocal : (name) => declMap.has(name) && !declMap.get(name)?.removed;
+  } else if (ctx) {
+    if (ctx.declRecs instanceof Set) declRecs = ctx.declRecs;
+    if (typeof ctx.isLocal === 'function') isLocal = ctx.isLocal;
+    else if (ctx.locals instanceof Set) {
+      const localSet = ctx.locals;
+      isLocal = (name) => localSet.has(name);
+    } else return false;
   } else {
     return false;
   }
-  if (locals && typeof locals === 'object' && !(locals instanceof Set) && !(locals instanceof Map)) {
-    if (typeof locals.markRecRemoved === 'function') markRemoved = locals.markRecRemoved;
-    if (typeof locals.isPureExpr === 'function') isPureExpr = locals.isPureExpr;
-    if (typeof locals.overBudgetStep === 'function') overBudgetStep = locals.overBudgetStep;
+  if (ctx) {
+    if (typeof ctx.markRecRemoved === 'function') markRemoved = ctx.markRecRemoved;
+    if (typeof ctx.isPureExpr === 'function') isPureExpr = ctx.isPureExpr;
+    if (typeof ctx.overBudgetStep === 'function') overBudgetStep = ctx.overBudgetStep;
   }
 
   if (overBudgetStep && overBudgetStep()) return false;
