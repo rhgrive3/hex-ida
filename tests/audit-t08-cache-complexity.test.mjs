@@ -522,3 +522,177 @@ test('T08-4: app.js _clearV6AutoDeferTimer and forgetSemantics clear timer with 
     globalThis.clearTimeout = origClearTimeout;
   }
 });
+
+test('T08-5a (HeyDeer #1): continueStrings preserves epochReset=true even when #invalidateCaches cleared _stringScanState first', async () => {
+  const app = makeStringScanApp(4);
+  const service = new InvestigationService(app);
+  const budget = { strings: { inputBytes: 64, resultLimit: 1000, estimatedHeapBytes: 1024 * 1024 } };
+
+  const first = await service.collectStrings({ budget });
+  assert.equal(first.epochReset, false);
+  assert.ok(service._stringScanState != null);
+
+  // Switch epoch and trigger #invalidateCaches via another method before continueStrings
+  app.backend.gen = 2;
+  await service.ensureMetadata();
+  assert.equal(service._stringScanState, null, '#invalidateCaches must still release _stringScanState immediately');
+
+  const restarted = await service.continueStrings({ budget });
+  assert.equal(restarted.epochReset, true, 'continueStrings must still notify epochReset=true after #invalidateCaches cleared state');
+  assert.equal(restarted.cursor.epoch, 2);
+
+  // Subsequent collectStrings after a new epoch clears pending flag so later continueStrings does not falsely notify
+  app.backend.gen = 3;
+  const fresh = await service.collectStrings({ budget });
+  assert.equal(fresh.epochReset, false);
+});
+
+function makeMinimalProgram({ indirectResolvedCalls = [], vtableCallSites = [], vtables = [] } = {}) {
+  const fnAddrs = new BigUint64Array([0x1000n, 0x2000n, 0x3000n]);
+  const fnEnds = new BigUint64Array([0x1200n, 0x2100n, 0x3100n]);
+  const names = ['fn_0', 'fn_1', 'fn_2'];
+  const symbols = {
+    gen: 1,
+    addrs: fnAddrs,
+    ends: fnEnds,
+    names,
+    count: fnAddrs.length,
+    nameAt: (addr) => {
+      const i = fnAddrs.indexOf(addr);
+      return i >= 0 ? names[i] : null;
+    },
+    functionCount: fnAddrs.length,
+    functionStartAt: (addr) => {
+      for (let i = 0; i < fnAddrs.length; i++) {
+        if (addr >= fnAddrs[i] && addr < fnEnds[i]) return fnAddrs[i];
+      }
+      return null;
+    },
+    functionAt: (addr) => {
+      for (let i = 0; i < fnAddrs.length; i++) {
+        if (addr >= fnAddrs[i] && addr < fnEnds[i]) return { start: fnAddrs[i], end: fnEnds[i], name: names[i] };
+      }
+      return null;
+    },
+  };
+  return new ProgramIndex(
+    {
+      callFrom: new BigUint64Array(0),
+      callTo: new BigUint64Array(0),
+      callKind: new Uint8Array(0),
+      refFrom: new BigUint64Array(0),
+      refTo: new BigUint64Array(0),
+      indirectResolvedCalls,
+      vtableCallSites,
+      vtables,
+      complete: true,
+    },
+    symbols,
+    { id: 'text', vmAddr: 0x1000n, size: 0x3000n }
+  );
+}
+
+test('T08-5b (HeyDeer #2): ProgramIndex clones and freezes indirectResolvedCalls and vtableCallSites records', () => {
+  const rec = { from: 0x1000n, to: 0x2000n, site: 0x1004n, how: 'test' };
+  const vtRec = { caller: 0x1000n, target: 0x3000n, site: 0x1008n, vtableAddr: 0x5000n, slotIndex: 0 };
+  const idx = makeMinimalProgram({
+    indirectResolvedCalls: [rec],
+    vtableCallSites: [vtRec],
+  });
+  // Warm indices
+  assert.equal(idx.callersOf(0x2000n, { include: ['indirect-resolved'] }).length, 1);
+  assert.equal(idx.callersOf(0x3000n, { include: ['vtable-slot'] }).length, 1);
+
+  // Mutate original objects after indexing
+  rec.to = 0x3000n;
+  vtRec.target = 0x2000n;
+
+  // Stored records must be frozen snapshots unaffected by caller mutations
+  assert.equal(Object.isFrozen(idx.indirectResolvedCalls[0]), true);
+  assert.equal(Object.isFrozen(idx.vtableCallSites[0]), true);
+  assert.equal(idx.indirectResolvedCalls[0].to, 0x2000n);
+  assert.equal(idx.vtableCallSites[0].target, 0x3000n);
+  assert.equal(idx.callersOf(0x2000n, { include: ['indirect-resolved'] }).length, 1);
+  assert.equal(idx.callersOf(0x3000n, { include: ['vtable-slot'] }).length, 1);
+});
+
+test('T08-5c (HeyDeer #3): callersOf preserves original vtableCallSites ordering when mixing explicit-target and slot candidates', () => {
+  const vtableAddr = 0x8000n;
+  const target = 0x2000n;
+  const vtables = [{ addr: vtableAddr, className: 'Base', slots: [target] }];
+  // Slot candidate appears BEFORE explicit-target candidate, with a later site address.
+  // Linear scan processes slotSite first so its provenance (vtableAddr=0x8000n, slotIndex=0)
+  // is paired with the caller edge instead of explicitSite's provenance.
+  const vtableCallSites = [
+    { caller: 0x1000n, site: 0x1020n, vtableAddr: 0x8000n, slotIndex: 0, className: 'SlotClass' },
+    { caller: 0x1000n, site: 0x1010n, target, vtableAddr: 0x9000n, slotIndex: 7, className: 'ExplicitClass' },
+  ];
+  const indexed = makeMinimalProgram({ vtables, vtableCallSites });
+  const indexedRes = indexed.callersOf(target, { include: ['vtable-slot'] });
+  const linearRes = indexed.callersOf(target, { include: ['vtable-slot'], vtableCallSites });
+  assert.deepEqual(indexedRes, linearRes, 'indexed vtableCallSites ordering and provenance must match linear scan exactly');
+});
+
+test('T08-5d (HeyDeer #4): _indirectResolvedIndices and _vtableCallSiteIndices respect WorkBudget and do not cache partial builds', () => {
+  const indirectResolvedCalls = Array.from({ length: 20 }, (_, i) => ({
+    from: 0x1000n, to: 0x2000n + BigInt(i * 4), site: 0x1000n + BigInt(i * 4),
+  }));
+  const vtableCallSites = Array.from({ length: 20 }, (_, i) => ({
+    caller: 0x1000n, target: 0x3000n + BigInt(i * 4), site: 0x1100n + BigInt(i * 4),
+    vtableAddr: 0x8000n, slotIndex: i,
+  }));
+  const idx = makeMinimalProgram({ indirectResolvedCalls, vtableCallSites });
+
+  // Pre-exhausted budget: must not scan records or cache an index
+  let spends = 0;
+  const exhaustedBudget = { exhausted: true, spend: () => { spends++; return false; } };
+  const r1 = idx.callersOf(0x2000n, { include: ['indirect-resolved'], budget: exhaustedBudget });
+  assert.equal(r1.budgetExhausted, true);
+  assert.equal(spends, 0);
+  assert.equal(idx._indirectResolvedIdxSrc, null);
+
+  // Tight budget that exhausts mid-build: must not cache partial index
+  let remaining = 5;
+  const tightBudget = { exhausted: false, spend: (n = 1) => { remaining -= n; if (remaining < 0) { tightBudget.exhausted = true; return false; } return true; } };
+  const r2 = idx.callersOf(0x3000n, { include: ['vtable-slot'], budget: tightBudget });
+  assert.equal(r2.budgetExhausted, true);
+  assert.equal(idx._vtableCallsIdxSrc, null);
+
+  // Subsequent query with ample budget builds complete index and finds the edge
+  const r3 = idx.callersOf(0x3000n, { include: ['vtable-slot'] });
+  assert.equal(r3.budgetExhausted, false);
+  assert.equal(r3.length, 1);
+});
+
+test('T08-5e (HeyDeer #5): ensureMetadata marks complete=false and retries when ensureSwift returns null on a Swift binary', async () => {
+  let swiftAttempts = 0;
+  const app = {
+    backend: { gen: 1 },
+    store: {
+      get: (k) => {
+        if (k === 'sliceIndex') return 0;
+        if (k === 'regions') return [{ section: '__swift5_types', vmAddr: 0x1000n, size: 64n }];
+        return null;
+      },
+    },
+    fields: null,
+    objcModel: null,
+    swiftModel: null,
+    ensureSwift: async () => {
+      swiftAttempts++;
+      if (swiftAttempts === 1) return null; // simulates caught error in App.ensureSwift
+      app.swiftModel = { types: [{ name: 'RecoveredSwiftType' }] };
+      return app.swiftModel;
+    },
+  };
+  const service = new InvestigationService(app);
+  const first = await service.ensureMetadata();
+  assert.equal(first.complete, false, 'null from ensureSwift on Swift binary must be marked incomplete');
+  assert.ok(first.reasons.includes('swift-metadata-unavailable'));
+
+  const second = await service.ensureMetadata();
+  assert.equal(swiftAttempts, 2, 'subsequent ensureMetadata call must retry ensureSwift');
+  assert.equal(second.complete, true);
+  assert.deepEqual(second.swift, { types: [{ name: 'RecoveredSwiftType' }] });
+});
+

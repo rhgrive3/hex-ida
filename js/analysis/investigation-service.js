@@ -604,6 +604,7 @@ export class InvestigationService {
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
     this.fileBackedInput = null;
+    if (this._stringScanState != null) this._stringScanEpochResetPending = true;
     this._stringScanState = null;
     this.cacheGeneration++;
   }
@@ -694,6 +695,7 @@ export class InvestigationService {
 
   collectStrings(options = {}) {
     const epoch = this.#syncEpoch();
+    this._stringScanEpochResetPending = false;
     if (this.app.stringIndex?.complete === true) return Promise.resolve(this.app.stringIndex);
     const config = budgetConfig(options, 'strings', STRING_SCAN_BUDGET);
     const profile = budgetProfileKey(config);
@@ -763,8 +765,9 @@ export class InvestigationService {
     const sliceIndex = Number(storeValue(this.app, 'sliceIndex') ?? -1);
     const state = this._stringScanState;
     if (!state || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
-      const hadPrevious = Boolean(state);
+      const hadPrevious = Boolean(state) || Boolean(this._stringScanEpochResetPending);
       this._stringScanState = null;
+      this._stringScanEpochResetPending = false;
       return this.collectStrings(options).then((rows) => {
         if (rows && hadPrevious) rows.epochReset = true;
         return rows;
@@ -956,22 +959,36 @@ export class InvestigationService {
       const work = [];
       const producerOptions = { signal, priority:priorityOf(options), budget:options.budget ?? null };
       if (typeof this.app.ensureObjc === 'function' && sliceIndex != null && sliceIndex >= 0) {
-        work.push(Promise.resolve().then(() => this.app.ensureObjc(sliceIndex, producerOptions)));
+        work.push(Promise.resolve().then(() => this.app.ensureObjc(sliceIndex, producerOptions)).then((value) => ({ producer: 'objc', value })));
       }
       if (typeof this.app.ensureSwift === 'function') {
-        work.push(Promise.resolve().then(() => this.app.ensureSwift(producerOptions)));
+        work.push(Promise.resolve().then(() => this.app.ensureSwift(producerOptions)).then((value) => ({ producer: 'swift', value })));
       }
       const settled = await Promise.allSettled(work);
       abortIfNeeded(signal);
       if (epoch !== epochOf(this.app)) throw Object.assign(new Error('stale investigation metadata'), { stale:true });
-      const failures = settled.filter((s) => s.status === 'rejected');
-      const complete = failures.length === 0;
+      const regions = storeValue(this.app, 'regions') || [];
+      const hasSwiftSections = Array.isArray(regions) && regions.some((r) => /^__swift5_/.test(r?.section || ''));
+      const reasons = [];
+      for (const s of settled) {
+        if (s.status === 'rejected') {
+          reasons.push(s.reason?.message || 'metadata-producer-failure');
+        } else {
+          const { producer, value } = s.value;
+          if (producer === 'swift' && value == null && hasSwiftSections) {
+            reasons.push('swift-metadata-unavailable');
+          } else if (value && typeof value === 'object' && value.complete === false) {
+            reasons.push(`${producer}-metadata-incomplete`);
+          }
+        }
+      }
+      const complete = reasons.length === 0;
       return {
         fields:this.app.fields,
         objc:this.app.objcModel,
         swift:this.app.swiftModel,
         complete,
-        reasons:failures.map((f) => f.reason?.message || 'metadata-producer-failure'),
+        reasons,
       };
     }, options);
   }

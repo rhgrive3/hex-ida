@@ -77,6 +77,18 @@ function spendBudget(budget, n = 1) {
   return true;
 }
 
+function freezeRecordArray(value) {
+  if (!Array.isArray(value)) return value || null;
+  const copy = new Array(value.length);
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    copy[i] = item && typeof item === 'object' && !Object.isFrozen(item)
+      ? Object.freeze({ ...item })
+      : item;
+  }
+  return Object.freeze(copy);
+}
+
 
 function lowerBound(values, order, addr) {
   let lo = 0, hi = order.length;
@@ -592,7 +604,7 @@ export class ProgramIndex {
     return this._indirectResolvedCalls;
   }
   set indirectResolvedCalls(value) {
-    this._indirectResolvedCalls = Array.isArray(value) ? Object.freeze(value.slice()) : (value || null);
+    this._indirectResolvedCalls = freezeRecordArray(value);
     this._indirectResolvedRev = (this._indirectResolvedRev || 0) + 1;
     this._invalidateIndirectResolvedIndex();
   }
@@ -600,7 +612,7 @@ export class ProgramIndex {
     return this._vtableCallSites;
   }
   set vtableCallSites(value) {
-    this._vtableCallSites = Array.isArray(value) ? Object.freeze(value.slice()) : (value || null);
+    this._vtableCallSites = freezeRecordArray(value);
     this._vtableCallsRev = (this._vtableCallsRev || 0) + 1;
     this._invalidateVtableCallSiteIndex();
   }
@@ -667,7 +679,7 @@ export class ProgramIndex {
     this._invalidateIndirectIndices();
     return this;
   }
-  _indirectResolvedIndices() {
+  _indirectResolvedIndices(budget = null) {
     const arr = this.indirectResolvedCalls;
     if (!Array.isArray(arr) || arr.length === 0) return null;
     if (this._indirectResolvedIdxSrc === arr && this._indirectResolvedIdxLen === arr.length
@@ -679,11 +691,13 @@ export class ProgramIndex {
         unowned: this._indirectResolvedUnowned,
       };
     }
+    if (budget?.exhausted) return { budgetExhausted: true };
     const byTo = new Map();
     const byFrom = new Map();
     const unowned = [];
     for (const item of arr) {
       if (!item) continue;
+      if (!spendBudget(budget, 1)) return { budgetExhausted: true };
       const to = toBigIntAddr(item.to ?? item.target ?? item.callee);
       if (to != null) {
         let bucket = byTo.get(to);
@@ -707,7 +721,7 @@ export class ProgramIndex {
     this._indirectResolvedIdxRev = this._indirectResolvedRev;
     return { byTo, byFrom, unowned };
   }
-  _vtableCallSiteIndices() {
+  _vtableCallSiteIndices(budget = null) {
     const arr = this.vtableCallSites;
     if (!Array.isArray(arr) || arr.length === 0) return null;
     if (this._vtableCallsIdxSrc === arr && this._vtableCallsIdxLen === arr.length
@@ -720,24 +734,27 @@ export class ProgramIndex {
         unowned: this._vtableCallsUnowned,
       };
     }
+    if (budget?.exhausted) return { budgetExhausted: true };
     const byTarget = new Map();
     const bySlot = new Map();
     const byCaller = new Map();
     const unowned = [];
-    for (const cs of arr) {
+    for (let i = 0; i < arr.length; i++) {
+      const cs = arr[i];
       if (!cs) continue;
+      if (!spendBudget(budget, 1)) return { budgetExhausted: true };
       const csTarget = toBigIntAddr(cs.target ?? cs.callee);
       if (csTarget != null) {
         let bucket = byTarget.get(csTarget);
         if (!bucket) { bucket = []; byTarget.set(csTarget, bucket); }
-        bucket.push(cs);
+        bucket.push({ cs, order: i });
       } else {
         const csVt = toBigIntAddr(cs.vtableAddr ?? cs.vtable);
         if (csVt != null && cs.slotIndex != null) {
           const slotKey = `${csVt}:${cs.slotIndex}`;
           let bucket = bySlot.get(slotKey);
           if (!bucket) { bucket = []; bySlot.set(slotKey, bucket); }
-          bucket.push(cs);
+          bucket.push({ cs, order: i });
         }
       }
       const from = toBigIntAddr(cs.caller ?? cs.from);
@@ -964,9 +981,12 @@ export class ProgramIndex {
     // 2. Explicitly proven indirect-resolved calls (constant BLR target, unique ObjC receiver+sel, unique vtable override)
     if (!budgetExhausted && wantsIndirectResolved) {
       const useIdx = !opts.indirectResolvedCalls;
-      const idx = useIdx ? this._indirectResolvedIndices() : null;
-      const resolvedCalls = useIdx ? (idx ? idx.byTo.get(targetAddr) : null) : opts.indirectResolvedCalls;
-      if (Array.isArray(resolvedCalls)) {
+      const idx = useIdx ? this._indirectResolvedIndices(budget) : null;
+      if (idx?.budgetExhausted) {
+        budgetExhausted = true;
+      }
+      const resolvedCalls = useIdx ? (idx && !idx.budgetExhausted ? idx.byTo.get(targetAddr) : null) : opts.indirectResolvedCalls;
+      if (!budgetExhausted && Array.isArray(resolvedCalls)) {
         for (const item of resolvedCalls) {
           if (!item) continue;
           if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
@@ -1176,7 +1196,10 @@ export class ProgramIndex {
         }
       }
       const useVtIdx = !opts.vtableCallSites;
-      const vtIdx = useVtIdx ? this._vtableCallSiteIndices() : null;
+      const vtIdx = useVtIdx && !budgetExhausted ? this._vtableCallSiteIndices(budget) : null;
+      if (vtIdx?.budgetExhausted) {
+        budgetExhausted = true;
+      }
       const rawVtableCallSites = useVtIdx ? this.vtableCallSites : opts.vtableCallSites;
       if (!budgetExhausted && Array.isArray(rawVtableCallSites) && rawVtableCallSites.length > 0) {
         const matchedBySlot = new Map();
@@ -1185,17 +1208,18 @@ export class ProgramIndex {
         }
         const matchedTargetAddrs = new Set([targetAddr]);
         let candidates = rawVtableCallSites;
-        if (useVtIdx && vtIdx) {
+        if (useVtIdx && vtIdx && !vtIdx.budgetExhausted) {
           const collected = [];
           const byTargetBucket = vtIdx.byTarget.get(targetAddr);
-          if (byTargetBucket) for (const cs of byTargetBucket) collected.push(cs);
+          if (byTargetBucket) for (const entry of byTargetBucket) collected.push(entry);
           if (matchedBySlot.size > 0) {
             for (const slotKey of matchedBySlot.keys()) {
               const slotBucket = vtIdx.bySlot.get(slotKey);
-              if (slotBucket) for (const cs of slotBucket) collected.push(cs);
+              if (slotBucket) for (const entry of slotBucket) collected.push(entry);
             }
           }
-          candidates = collected;
+          if (collected.length > 1) collected.sort((a, b) => a.order - b.order);
+          candidates = collected.map((entry) => entry.cs);
         }
         for (const cs of candidates) {
           if (!cs) continue;
@@ -1422,10 +1446,13 @@ export class ProgramIndex {
     // 2. Explicit indirectResolvedCalls
     if (!budgetExhausted && wantsIndirectResolved) {
       const useIdx = !opts.indirectResolvedCalls;
-      const idx = useIdx ? this._indirectResolvedIndices() : null;
+      const idx = useIdx ? this._indirectResolvedIndices(budget) : null;
+      if (idx?.budgetExhausted) {
+        budgetExhausted = true;
+      }
       let resolvedList = opts.indirectResolvedCalls;
       if (useIdx) {
-        if (idx) {
+        if (idx && !idx.budgetExhausted) {
           const fromBucket = idx.byFrom.get(startAddr);
           resolvedList = idx.unowned.length
             ? (fromBucket ? fromBucket.concat(idx.unowned) : idx.unowned)
@@ -1434,7 +1461,7 @@ export class ProgramIndex {
           resolvedList = null;
         }
       }
-      if (Array.isArray(resolvedList)) {
+      if (!budgetExhausted && Array.isArray(resolvedList)) {
         for (const item of resolvedList) {
           if (!item) continue;
           if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
@@ -1474,10 +1501,13 @@ export class ProgramIndex {
     // 4. Vtable call sites (unique override proven vs polymorphic candidate)
     if (!budgetExhausted && (wantsIndirectResolved || wantsVtableSlot)) {
       const useVtIdx = !opts.vtableCallSites;
-      const vtIdx = useVtIdx ? this._vtableCallSiteIndices() : null;
+      const vtIdx = useVtIdx ? this._vtableCallSiteIndices(budget) : null;
+      if (vtIdx?.budgetExhausted) {
+        budgetExhausted = true;
+      }
       let vtableCallSites = opts.vtableCallSites;
       if (useVtIdx) {
-        if (vtIdx) {
+        if (vtIdx && !vtIdx.budgetExhausted) {
           const callerBucket = vtIdx.byCaller.get(startAddr);
           vtableCallSites = vtIdx.unowned.length
             ? (callerBucket ? callerBucket.concat(vtIdx.unowned) : vtIdx.unowned)
