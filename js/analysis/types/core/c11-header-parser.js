@@ -1320,7 +1320,12 @@ function tokenizeC11(code) {
         j += 2;
         while (j < n && /[01_]/.test(code[j])) j++;
       } else {
-        while (j < n && /[0-9._eE]/.test(code[j])) j++;
+        while (j < n && /[0-9._]/.test(code[j])) j++;
+        if (j < n && (code[j] === 'e' || code[j] === 'E')) {
+          j++;
+          if (j < n && (code[j] === '+' || code[j] === '-')) j++;
+          while (j < n && /[0-9_]/.test(code[j])) j++;
+        }
       }
       while (j < n && /[uUlLfF]/.test(code[j])) j++;
       tokens.push({ type: 'num', value: code.slice(i, j), line });

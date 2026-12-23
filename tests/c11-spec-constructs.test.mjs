@@ -554,3 +554,20 @@ test('Cross-review #7: _Static_assert evaluates sizeof on string literals', () =
   `, { target: 'x86_64-linux-gnu' });
   assert.equal(ok.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(ok.diagnostics)}`);
 });
+
+test('Cross-review Round 2: tokenizeC11 supports signed exponents in decimal floating-point literals', () => {
+  const res = parse(`
+    enum CrR2 {
+      A = _Generic(1.0e+3f, float: 1, double: 2, long double: 3, default: 0),
+      B = _Generic(1.0e-3f, float: 1, double: 2, long double: 3, default: 0),
+      C = _Generic(1.0E+3, float: 1, double: 2, long double: 3, default: 0),
+      D = _Generic(1.0e-3L, float: 1, double: 2, long double: 3, default: 0),
+    };
+  `);
+  assert.equal(res.diagnostics.length, 0, `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+  const map = new Map(res.enums.get('CrR2').items.map((m) => [m.name, m.value]));
+  assert.equal(map.get('A'), 1, '1.0e+3f should be float');
+  assert.equal(map.get('B'), 1, '1.0e-3f should be float');
+  assert.equal(map.get('C'), 2, '1.0E+3 should be double');
+  assert.equal(map.get('D'), 3, '1.0e-3L should be long double');
+});
