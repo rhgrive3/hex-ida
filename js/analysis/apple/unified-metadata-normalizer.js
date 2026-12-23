@@ -107,9 +107,9 @@ function compareBigInt(a, b) {
 }
 
 /**
- * Normalize a Map<bigint|string, T> or plain Record<string, T> into Map<bigint, T>.
+ * Check whether source is a non-empty Map with non-negative bigint keys and non-nullish values.
  * @param {unknown} source
- * @returns {Map<bigint, unknown>}
+ * @returns {source is Map<bigint, unknown>}
  */
 function isFastBigIntMap(source) {
   if (!(source instanceof Map) || source.size === 0) return false;
@@ -119,6 +119,11 @@ function isFastBigIntMap(source) {
   return true;
 }
 
+/**
+ * Normalize a Map<bigint|string, T> or plain Record<string, T> into Map<bigint, T>.
+ * @param {unknown} source
+ * @returns {Map<bigint, unknown>}
+ */
 function normalizeFnMap(source, allowDirectBigIntMap = false) {
   if (!source || typeof source !== 'object') return new Map();
   if (allowDirectBigIntMap && isFastBigIntMap(source)) return source;
@@ -388,6 +393,7 @@ class LazyUnifiedMethodMap extends Map {
     }
   }
 
+  /** @returns {MapIterator<[any, any]>} */
   *entries() {
     yield* super.entries();
     if (!this._backing || this._initialBackingCount === 0) return;
@@ -399,6 +405,7 @@ class LazyUnifiedMethodMap extends Map {
     }
   }
 
+  /** @returns {MapIterator<[any, any]>} */
   [Symbol.iterator]() {
     return this.entries();
   }
@@ -717,11 +724,13 @@ Object.defineProperty(LazyUnifiedClassRecord.prototype, '_methodCount', {
  * unified class/method model.
  *
  * @param {object} [opts]
- * @param {object|null} [opts.cxxRtti=null]
+ * @param {{byFunction?: any, classes?: any[], truncated?: boolean, completeness?: string}|null} [opts.cxxRtti=null]
  * @param {object|null} [opts.objcSwift=null]
  * @param {object|null} [opts.objcModel=null]
  * @param {object|null} [opts.swiftModel=null]
  * @param {object|null} [opts.symbols=null]
+ * @param {boolean} [opts.autoWasm]
+ * @param {any} [opts.autoTree]
  * @returns {{
  *   classes: Array<{
  *     id: string,
@@ -763,12 +772,45 @@ Object.defineProperty(LazyUnifiedClassRecord.prototype, '_methodCount', {
  *   },
  * }}
  */
+/**
+ * @typedef {object} CxxRttiClassLike
+ * @property {string} [className]
+ * @property {Array<string> | string} [namespacePath]
+ * @property {string} [shortClassName]
+ * @property {string} [shortName]
+ * @property {Array<string>} [baseClassNames]
+ * @property {Array<{ fnVa?: unknown, va?: unknown, address?: unknown, addr?: unknown, slotIndex?: number | null, isShared?: boolean, sharedOwners?: Array<string>, isPrimaryOwner?: boolean, methodName?: string, name?: string }>} [methods]
+ */
+/**
+ * @typedef {object} CxxRttiByFnLike
+ * @property {Function} [_forEachPrimaryDetailed]
+ * @property {Function} [_backingGet]
+ */
+/**
+ * @typedef {object} CxxRttiLinkLike
+ * @property {string} [primaryOwner]
+ * @property {boolean} [isShared]
+ * @property {number | null} [slotIndex]
+ * @property {Array<string>} [sharedOwners]
+ */
 export function normalizeUnifiedMetadata(opts = {}) {
+  /** @type {Record<string, unknown>} */
   const o = opts && typeof opts === 'object' ? opts : {};
+  if (o.autoWasm && !o.autoTree?.unified)
+    throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（metadata）'), { code: 'AUTO_WASM_REQUIRED' });
+  const native = o.autoWasm ? o.autoTree.unified() : null;
+  const split = native?.parts ?? splitTopLevel;
+  const sharedNames = native?.words ?? extractUniqueSortedStrings;
+  const symbolLimit = native?.symbolLimit ?? MAX_SYMBOL_SCAN;
+  /** @type {{ byFunction?: (Map<unknown, CxxRttiLinkLike> & CxxRttiByFnLike) | (Record<string, CxxRttiLinkLike> & CxxRttiByFnLike), classes?: Array<CxxRttiClassLike>, truncated?: boolean, completeness?: string } | null} */
   const cxxRtti = o.cxxRtti && typeof o.cxxRtti === 'object' ? o.cxxRtti : null;
+  /** @type {{ objc?: { classes?: Array<unknown>, categories?: Array<unknown> }, swift5?: { types?: Array<unknown> }, objcClasslist?: Array<unknown>, objcCatlist?: Array<unknown>, swiftTypes?: Array<unknown>, truncated?: boolean, completeness?: string } | null} */
   const objcSwift = o.objcSwift && typeof o.objcSwift === 'object' ? o.objcSwift : null;
+  /** @type {{ classes?: Array<unknown>, methodsByIMP?: Map<unknown, unknown> | Record<string, unknown>, types?: Array<unknown>, vtables?: Array<unknown>, truncated?: boolean, completeness?: string } | null} */
   const objcModel = o.objcModel && typeof o.objcModel === 'object' ? o.objcModel : null;
+  /** @type {{ types?: Array<Record<string, unknown>>, classes?: Array<Record<string, unknown>>, vtables?: Array<Record<string, unknown>>, truncated?: boolean, completeness?: string } | null} */
   const swiftModel = o.swiftModel && typeof o.swiftModel === 'object' ? o.swiftModel : null;
+  /** @type {{ funcs?: ArrayLike<bigint | number | string>, addrs?: ArrayLike<bigint | number | string>, names?: Array<string>, renames?: Map<string, string>, functionList?: (filter?: unknown, limit?: number) => Array<{ addr?: unknown, address?: unknown, va?: unknown, start?: unknown, name?: string }>, nameAt?: (addr: bigint | number | string) => string | null } | Array<unknown> | null} */
   const symbols = o.symbols && typeof o.symbols === 'object' ? o.symbols : null;
 
   const hasFastCxxRtti = Boolean(
@@ -778,6 +820,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
   );
 
   const classMap = new Map(); // classId -> internal builder
+  /** @type {Map<bigint, { fnVa: bigint, classId: string|null, className: string|null, language: 'cpp'|'objc'|'swift'|'symbol', methodName: string|null, slotIndex: number|null, isShared: boolean, sharedOwners: string[] }> & { _backingGet?: (va: bigint) => unknown }} */
   let methodsByFn = new Map(); // fnVa: bigint -> UnifiedMethodRef (or LazyUnifiedMethodMap)
   const partialReasonSet = new Set();
 
@@ -815,27 +858,27 @@ export function normalizeUnifiedMetadata(opts = {}) {
         if (explicitShort) {
           resolvedShort = explicitShort;
         } else if (language === 'swift') {
-          const parts = splitTopLevel(cleanName, '.');
+          const parts = split(cleanName, '.');
           resolvedShort = parts[parts.length - 1] || cleanName;
         } else if (language === 'objc') {
           resolvedShort = cleanName;
         } else {
-          const parts = splitTopLevel(cleanName, '::');
+          const parts = split(cleanName, '::');
           resolvedShort = parts[parts.length - 1] || cleanName;
         }
       } else if (language === 'cpp') {
-        const parts = splitTopLevel(cleanName, '::');
+        const parts = split(cleanName, '::');
         nsPath = parts.length > 1 ? parts.slice(0, -1) : [];
         resolvedShort = normalizeNonEmptyString(shortName) ?? (parts[parts.length - 1] || cleanName);
       } else if (language === 'swift') {
-        const parts = splitTopLevel(cleanName, '.');
+        const parts = split(cleanName, '.');
         nsPath = parts.length > 1 ? parts.slice(0, -1) : [];
         resolvedShort = normalizeNonEmptyString(shortName) ?? (parts[parts.length - 1] || cleanName);
       } else if (language === 'objc') {
         nsPath = ['ObjC'];
         resolvedShort = normalizeNonEmptyString(shortName) ?? cleanName;
       } else {
-        const parts = splitTopLevel(cleanName, '::');
+        const parts = split(cleanName, '::');
         nsPath = parts.length > 1 ? parts.slice(0, -1) : [];
         resolvedShort = normalizeNonEmptyString(shortName) ?? (parts[parts.length - 1] || cleanName);
       }
@@ -878,12 +921,17 @@ export function normalizeUnifiedMetadata(opts = {}) {
     if (va == null || !classRec) return;
 
     const cleanMethodName = methodName == null ? null : normalizeNonEmptyString(methodName);
+    if (native) {
+      native.register(methodsByFn, classRec, va, cleanMethodName, slotIndex, isShared,
+        sharedAlreadyNormalized ? sharedOwners : sharedNames(sharedOwners), isPrimaryForGlobal);
+      return;
+    }
     const normSlot = typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0
       ? slotIndex
       : null;
     const normSharedOwners = sharedAlreadyNormalized
       ? sharedOwners
-      : extractUniqueSortedStrings(sharedOwners);
+      : sharedNames(sharedOwners);
     const normIsShared = Boolean(isShared || normSharedOwners.length > 1);
 
     const ref = {
@@ -1015,7 +1063,14 @@ export function normalizeUnifiedMetadata(opts = {}) {
         }
         return false;
       };
-      cxxRtti.byFunction._forEachPrimaryDetailed((fnVa, primaryOwner, _rttiVa, slotIndex, isShared, sharedOwners, isVtableRef) => {
+      if (native) {
+        const result = native.backing(cxxRtti.byFunction, (name) => {
+          if (!cxxRecByName.has(name)) cxxRecByName.set(name, getOrCreateClass('cpp', name));
+          return cxxRecByName.get(name);
+        });
+        backingActiveCount = result.total;
+        incompleteBacking = result.incomplete;
+      } else cxxRtti.byFunction._forEachPrimaryDetailed((fnVa, primaryOwner, _rttiVa, slotIndex, isShared, sharedOwners, isVtableRef) => {
         if (!primaryOwner) {
           markIncomplete(fnVa);
           if (hasNonEmptySharedOwner(sharedOwners)) {
@@ -1109,11 +1164,12 @@ export function normalizeUnifiedMetadata(opts = {}) {
       }
 
       // Backfill any function present in cxxRtti.byFunction not yet indexed globally.
+      native?.flush();
       for (const [fnVa, link] of byFunctionMap.entries()) {
         if (!link || typeof link !== 'object') continue;
         if (methodsByFn.has(fnVa)) continue;
         const primaryName = normalizeNonEmptyString(link.primaryOwner);
-        const sharedOwners = extractUniqueSortedStrings(link.sharedOwners);
+        const sharedOwners = sharedNames(link.sharedOwners);
         if (!primaryName) {
           if (sharedOwners.length === 0) continue;
           const normSlot = typeof link.slotIndex === 'number' && Number.isInteger(link.slotIndex) && link.slotIndex >= 0
@@ -1268,7 +1324,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
             methodName = (c0 === 43 || c0 === 45) ? rawSel : ((m.classMethod ? '+' : '-') + rawSel);
           }
           // Hot-path: if already registered in both classRec and global map as objc, update in place without ref allocation
-          const existingInClass = findExistingMethodInClassRec(rec, fnVa);
+          const existingInClass = native ? null : findExistingMethodInClassRec(rec, fnVa);
           if (existingInClass !== null) {
             const existingGlobal = hasFastCxxRtti ? mapGet.call(methodsByFn, fnVa) : methodsByFn.get(fnVa);
             if (existingGlobal !== undefined && existingGlobal.language === 'objc') {
@@ -1289,7 +1345,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
           const cn = list[k]?.className;
           if (cn) rawOwners.push(cn);
         }
-        const normOwners = extractUniqueSortedStrings(rawOwners);
+        const normOwners = sharedNames(rawOwners);
         const isMulti = itemCount > 1;
         for (let i = 0; i < itemCount; i++) {
           const m = list[i];
@@ -1511,10 +1567,13 @@ export function normalizeUnifiedMetadata(opts = {}) {
   // 5. SymbolIndex fallback (lower priority than RTTI / ObjC / Swift models)
   // -------------------------------------------------------------------------
   if (symbols) {
+    const requests = [];
     const ingestSymbol = (rawVa, rawName) => {
       const fnVa = toBigIntVa(rawVa);
       const name = normalizeNonEmptyString(rawName);
-      if (fnVa == null || !name || STRIPPED_NAME_RE.test(name)) return;
+      if (fnVa == null || !name) return;
+      if (native) { requests.push({ va: fnVa, name }); return; }
+      if (STRIPPED_NAME_RE.test(name)) return;
 
       const objcMatch = OBJC_METHOD_RE.exec(name);
       if (objcMatch) {
@@ -1576,8 +1635,8 @@ export function normalizeUnifiedMetadata(opts = {}) {
     );
 
     if (Array.isArray(symbols)) {
-      if (symbols.length > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
-      for (let i = 0; i < symbols.length && scanned < MAX_SYMBOL_SCAN; i++) {
+      if (symbols.length > symbolLimit) addPartialReason('symbols_truncated');
+      for (let i = 0; i < symbols.length && scanned < symbolLimit; i++) {
         const s = symbols[i];
         if (s && typeof s === 'object') {
           ingestSymbol(s.addr ?? s.address ?? s.va ?? s.start, s.name);
@@ -1594,8 +1653,8 @@ export function normalizeUnifiedMetadata(opts = {}) {
       const addrsLen = Math.min(addrs.length, names.length);
       const renames = symbols.renames;
       const hasRenames = renames.size > 0;
-      if (funcLen > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
-      const n = Math.min(funcLen, MAX_SYMBOL_SCAN);
+      if (funcLen > symbolLimit) addPartialReason('symbols_truncated');
+      const n = Math.min(funcLen, symbolLimit);
       let symIdx = 0;
       for (let i = 0; i < n; i++) {
         const addr = funcs[i];
@@ -1616,9 +1675,9 @@ export function normalizeUnifiedMetadata(opts = {}) {
       }
     } else if (typeof symbols.functionList === 'function') {
       try {
-        const list = symbols.functionList(null, MAX_SYMBOL_SCAN + 1) || [];
-        if (list.length > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
-        for (let i = 0; i < list.length && scanned < MAX_SYMBOL_SCAN; i++) {
+        const list = symbols.functionList(null, symbolLimit + 1) || [];
+        if (list.length > symbolLimit) addPartialReason('symbols_truncated');
+        for (let i = 0; i < list.length && scanned < symbolLimit; i++) {
           const s = list[i];
           if (s && typeof s === 'object') {
             ingestSymbol(s.addr ?? s.address ?? s.va ?? s.start, s.name);
@@ -1629,8 +1688,8 @@ export function normalizeUnifiedMetadata(opts = {}) {
         addPartialReason('symbols_enumeration_failed');
       }
     } else if (symbols.funcs && typeof symbols.funcs.length === 'number' && typeof symbols.nameAt === 'function') {
-      if (symbols.funcs.length > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
-      const n = Math.min(symbols.funcs.length, MAX_SYMBOL_SCAN);
+      if (symbols.funcs.length > symbolLimit) addPartialReason('symbols_truncated');
+      const n = Math.min(symbols.funcs.length, symbolLimit);
       for (let i = 0; i < n; i++) {
         const addr = symbols.funcs[i];
         try {
@@ -1642,31 +1701,36 @@ export function normalizeUnifiedMetadata(opts = {}) {
       }
     } else if (symbols.addrs && typeof symbols.addrs.length === 'number' && Array.isArray(symbols.names)) {
       const totalPairs = Math.min(symbols.addrs.length, symbols.names.length);
-      if (totalPairs > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
-      const n = Math.min(totalPairs, MAX_SYMBOL_SCAN);
+      if (totalPairs > symbolLimit) addPartialReason('symbols_truncated');
+      const n = Math.min(totalPairs, symbolLimit);
       for (let i = 0; i < n; i++) {
         ingestSymbol(symbols.addrs[i], symbols.names[i]);
         scanned++;
       }
     }
+    if (native) native.symbols(requests, (va, language, className, method) => {
+      const rec = getOrCreateClass(language, className, null, null, null, 'medium');
+      registerMethodDirect(rec, va, method, null, false, EMPTY_STRINGS, true, true);
+    });
   }
 
   // -------------------------------------------------------------------------
   // 6. Finalize deterministic output arrays and statistics
   // -------------------------------------------------------------------------
+  native?.flush();
   const classes = new Array(classMap.size);
   let cppClasses = 0;
   let objcClasses = 0;
   let swiftClasses = 0;
 
-  const sortedIds = Array.from(classMap.keys()).sort(compareStringsCodepoint);
+  const sortedIds = native ? native.sortedWords(classMap.keys()) : Array.from(classMap.keys()).sort(compareStringsCodepoint);
   const backingRttiByFn = hasFastCxxRtti ? cxxRtti.byFunction : null;
   for (let i = 0; i < sortedIds.length; i++) {
     const rec = classMap.get(sortedIds[i]);
     const baseClassNames = rec.baseSet !== null && rec.baseSet.size > 0
       ? (rec.baseSet.size === 1
         ? [rec.baseSet.values().next().value]
-        : Array.from(rec.baseSet).sort(compareStringsCodepoint))
+        : native ? native.sortedWords(rec.baseSet) : Array.from(rec.baseSet).sort(compareStringsCodepoint))
       : EMPTY_STRINGS;
     if (rec._lazyCxxClsList || rec._lazyExtraCxx) {
       classes[i] = new LazyUnifiedClassRecord(rec, baseClassNames, backingRttiByFn);
@@ -1676,7 +1740,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
         // Strictly ascending and deduplicated during registration; no Map/sort needed.
         methods = rec._methodsArr;
       } else if (rec.methodsByAddr !== null && rec.methodsByAddr.size > 0) {
-        methods = Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
+        methods = native ? native.sortedMethods(rec.methodsByAddr) : Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
       } else {
         methods = [];
       }
@@ -1691,11 +1755,18 @@ export function normalizeUnifiedMetadata(opts = {}) {
         rec.confidence,
       );
     }
+    if (native) continue;
     if (rec.language === 'cpp') cppClasses++;
     else if (rec.language === 'objc') objcClasses++;
     else if (rec.language === 'swift') swiftClasses++;
   }
 
+  if (native) {
+    const partialReasons = native.sortedWords(partialReasonSet);
+    const { completeness, ...counts } = native.stats(classes, partialReasons);
+    return { classes, methodsByFn, completeness, partialReasons,
+      stats: { totalClasses: classes.length, ...counts, totalMethods: methodsByFn.size } };
+  }
   const partialReasons = Array.from(partialReasonSet).sort(compareStringsCodepoint);
   const completeness = partialReasons.length > 0 ? 'partial' : 'complete';
 

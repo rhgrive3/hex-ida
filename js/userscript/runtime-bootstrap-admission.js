@@ -47,10 +47,25 @@ function admissionFailure(reason, extra = {}) {
   return { ok: false, reason, ...extra };
 }
 
+/**
+ * @typedef {{ [K in keyof typeof RUNTIME_BOOTSTRAP_ADMISSION]: number } & {
+ *   maxAnonymousGlobalPerWindow?: number,
+ *   maxAnonymousTrackedBuckets?: number,
+ *   maxAnonymousConcurrent?: number,
+ *   maxAnonymousOutstanding?: number,
+ * }} BootstrapPolicy
+ */
+
+/**
+ * @param {any} storage
+ * @param {any} input
+ * @param {{ now?: number, policy?: BootstrapPolicy, randomId?: () => string, authenticated?: boolean }} [options]
+ */
 export async function beginRuntimeBootstrapIssuance(storage, input, {
   now = Date.now(),
   policy = RUNTIME_BOOTSTRAP_ADMISSION,
   randomId = () => crypto.randomUUID(),
+  authenticated = false,
 } = {}) {
   const nonce = nonEmpty(input?.nonce);
   const sessionId = nonEmpty(input?.sessionId);
@@ -61,6 +76,17 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
     return admissionFailure('bootstrap-admission-invalid');
   }
 
+  // T03-1b: reserve headroom for authenticated callers so unauthenticated
+  // bursts cannot exhaust the single RuntimeBootstrap Durable Object.
+  const anonymousCap = (limit, explicit) => {
+    if (Number.isFinite(explicit) && explicit >= 0) return Math.min(limit, Math.floor(explicit));
+    return limit < 4 ? limit : Math.max(1, Math.floor(limit * 0.75));
+  };
+  const globalLimit = authenticated ? policy.maxGlobalPerWindow : anonymousCap(policy.maxGlobalPerWindow, policy.maxAnonymousGlobalPerWindow);
+  const trackedBucketLimit = authenticated ? policy.maxTrackedBuckets : anonymousCap(policy.maxTrackedBuckets, policy.maxAnonymousTrackedBuckets);
+  const concurrentLimit = authenticated ? policy.maxConcurrent : anonymousCap(policy.maxConcurrent, policy.maxAnonymousConcurrent);
+  const outstandingLimit = authenticated ? policy.maxOutstanding : anonymousCap(policy.maxOutstanding, policy.maxAnonymousOutstanding);
+
   await pruneRuntimeBootstrapState(storage, {
     now,
     policy,
@@ -69,9 +95,9 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
 
   return storage.transaction(async (tx) => {
     const rate = normalizeRateState(await tx.get(RATE_KEY), now, policy);
-    if (rate.globalCount >= policy.maxGlobalPerWindow) return admissionFailure('bootstrap-global-rate-limit');
+    if (rate.globalCount >= globalLimit) return admissionFailure('bootstrap-global-rate-limit');
     const existingBucket = Object.hasOwn(rate.buckets, bucket) ? rate.buckets[bucket] : null;
-    if (!existingBucket && Object.keys(rate.buckets).length >= policy.maxTrackedBuckets) {
+    if (!existingBucket && Object.keys(rate.buckets).length >= trackedBucketLimit) {
       return admissionFailure('bootstrap-bucket-capacity');
     }
     const bucketState = existingBucket ?? { count: 0 };
@@ -94,7 +120,7 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
     // them; until then, refusing is safer than under-counting concurrency.
     if (leaseRecords.size > policy.maxConcurrent) return admissionFailure('bootstrap-concurrency-limit');
     const leases = activeEntries(leaseRecords, now);
-    if (leases.length >= policy.maxConcurrent) return admissionFailure('bootstrap-concurrency-limit');
+    if (leases.length >= concurrentLimit) return admissionFailure('bootstrap-concurrency-limit');
 
     const sessionRecords = await tx.list({ prefix: 'session:', limit: policy.maxOutstanding + 1 });
     // Same fail-closed rule for retained sessions: when the bounded read cannot
@@ -102,7 +128,7 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
     // for the bounded alarm cleanup instead of guessing from a prefix.
     if (sessionRecords.size > policy.maxOutstanding) return admissionFailure('bootstrap-outstanding-limit');
     const sessions = activeEntries(sessionRecords, now);
-    if (sessions.length >= policy.maxOutstanding) return admissionFailure('bootstrap-outstanding-limit');
+    if (sessions.length >= outstandingLimit) return admissionFailure('bootstrap-outstanding-limit');
     const bucketOutstanding = sessions.reduce((count, state) => count + (state.bucket === bucket ? 1 : 0), 0);
     if (bucketOutstanding >= policy.maxOutstandingPerBucket) return admissionFailure('bootstrap-bucket-outstanding-limit');
 
@@ -115,6 +141,10 @@ export async function beginRuntimeBootstrapIssuance(storage, input, {
   });
 }
 
+/**
+ * @param {any} storage
+ * @param {{ leaseId?: string, sessionId?: string, now?: number }} [input]
+ */
 export async function finishRuntimeBootstrapIssuance(storage, {
   leaseId,
   sessionId,
@@ -136,6 +166,10 @@ export async function finishRuntimeBootstrapIssuance(storage, {
   });
 }
 
+/**
+ * @param {any} storage
+ * @param {{ leaseId?: string, sessionId?: string }} [input]
+ */
 export async function abortRuntimeBootstrapIssuance(storage, {
   leaseId,
   sessionId,
@@ -153,6 +187,10 @@ export async function abortRuntimeBootstrapIssuance(storage, {
   });
 }
 
+/**
+ * @param {any} storage
+ * @param {{ sessionId?: string, requestId?: string, now?: number }} [input]
+ */
 export async function consumeRuntimeBootstrapSession(storage, {
   sessionId,
   requestId,
@@ -166,6 +204,26 @@ export async function consumeRuntimeBootstrapSession(storage, {
     if (state.consumed || state.requestId !== requestId) return admissionFailure('replayed-session');
     await tx.put(key, { ...state, consumed: true });
     return { ok: true };
+  });
+}
+
+/**
+ * @param {any} storage
+ * @param {{ sessionId?: string, requestId?: string, now?: number }} [input]
+ */
+export async function releaseRuntimeBootstrapSession(storage, {
+  sessionId,
+  requestId,
+  now,
+} = {}) {
+  if (!nonEmpty(sessionId) || !nonEmpty(requestId) || !Number.isFinite(now)) return { released: false };
+  return storage.transaction(async (tx) => {
+    const key = `session:${sessionId}`;
+    const state = await tx.get(key);
+    if (!state || Number(state.expiry) <= now || state.ready !== true) return { released: false };
+    if (!state.consumed || state.requestId !== requestId) return { released: false };
+    await tx.put(key, { ...state, consumed: false });
+    return { released: true };
   });
 }
 

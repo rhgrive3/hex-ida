@@ -1,0 +1,21 @@
+#pragma once
+
+#include <stdint.h>
+
+#include "decompiler/ir/c_ast.hpp"
+#include "decompiler/ir/ir_core.hpp"
+#include "decompiler/ir/ir_naming.hpp"
+
+namespace hex::decompiler::ir {
+
+// Interactive display only (HEX_EMIT_FLAG_FOLD_GLOBALS). Prints the address of
+// a global as one name instead of an ADRP page plus an offset:
+//   *(uint64_t*)((uint8_t*)unk_1025D0000 + 0x8E8) -> *(uint64_t*)unk_1025D08E8
+//   (uint64_t)unk_1025D0000 + 2280 + x           -> (uint64_t)unk_1025D08E8 + x
+// The access type does not change. Only byte arithmetic with a non-negative
+// constant is folded; every other use of the page keeps its expression.
+// Shared expression nodes keep their value, so all their parents stay valid.
+void fold_global_addresses(hex::Arena& arena, CFuncAst* func, const IrInst* insts, uint32_t inst_count,
+                           const IrNameTable* names);
+
+}  // namespace hex::decompiler::ir

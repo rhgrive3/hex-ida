@@ -32,6 +32,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/c11-spec-constructs.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/capstone-lazy-load.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -322,6 +327,11 @@
     },
     {
       "path": "tests/audit-9993-saved-settings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-t02-export-overlay.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1065,7 +1075,7 @@
     {
       "path": "tests/deep-audit-track-04.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-fast"
     },
     {
       "path": "tests/deep-audit-track-05.test.mjs",
@@ -1146,6 +1156,91 @@
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
+    },
+    {
+      "path": "tests/wasm-auto-control.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-fusion.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-links.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-memory.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-phi.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-rank.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-recognition.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-role.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-shapes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-structure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-summary.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-tree.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-verify.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-function-discovery.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-identity-stream.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-parallel-stage1.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-size-opt-levels.test.mjs",
@@ -19451,7 +19546,7 @@
     {
       "path": "tests/wave1-track-6.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wave1-track-7.test.mjs",
@@ -19755,7 +19850,17 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/audit-t03-security.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-t05-loaders.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-track-07-managed-sandbox.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

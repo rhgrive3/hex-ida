@@ -12,11 +12,6 @@ namespace {
 static constexpr uint32_t kMaxIrV2Words = 8192u;
 static constexpr uint32_t kMaxAstWalkDepth = 128u;
 
-// A64 MRS/MSR system register selector, bits [20:5]. FPCR is S3_3_C4_C4_0;
-// FPSR is S3_3_C4_C4_1. Match only these registers, not generic system ops.
-static constexpr uint64_t kSysRegFpcr = 0xda20u;
-static constexpr uint64_t kSysRegFpsr = 0xda21u;
-
 // #10016, test_joined_call_results_q_copy and test_joined_checked_x1_pair.
 // The frame planner must mirror each live definition to its result register.
 struct JoinedReturnWrites {
@@ -1465,6 +1460,23 @@ static bool accesses_fp_environment(const SsaFunction& fn) {
   return false;
 }
 
+// REG-DISPLAY-FPSR-FLAGS (`fdiv d2,d0,d1; mrs x0,fpsr; ret`): FP operations
+// accumulate exception and saturation flags in FPSR. The IR has no such
+// dependency, so DCE drops the unused quotient that set the flag. True when a
+// reachable FPSR access shares the function with any SIMD&FP data-processing
+// word (bits [27:25] = 111).
+static bool fpsr_depends_on_fp_ops(const SsaFunction& fn, const uint32_t* words) {
+  bool fpsr = false, fp = false;
+  for (uint32_t i = 0u; i < fn.word_count; ++i) {
+    const uint32_t block = fn.insn_to_blk[i];
+    if (block >= fn.num_blocks || !fn.cfg.reachable_mask[block]) continue;
+    const DecInsn& ins = fn.dec[i];
+    fpsr = fpsr || ((ins.kind == DEC_MRS || ins.kind == DEC_MSR) && ins.imm_u == kSysRegFpsr);
+    fp = fp || ((words[i] >> 25u) & 7u) == 7u;
+  }
+  return fpsr && fp;
+}
+
 // A call to a prototyped void callee defines no return value: x0 after it is
 // register residue. When every reachable RET only forwards such proven void
 // call results (directly or through a shared epilogue PHI of proven void calls),
@@ -1788,6 +1800,15 @@ static SsaBuildOptions::ExplicitRetBank user_explicit_ret_bank(
   return SsaBuildOptions::ExplicitRetBank::NONE;
 }
 
+// The 128-bit result type that this decompiler prints itself.
+static bool user_declares_vec128_return(const hex::decompiler::UserDecompileContext* ctx) {
+  static constexpr char kVec128[] = "hex_vec128_t";
+  if (!ctx || !ctx->has_ret_type() || ctx->ret_type_len != sizeof(kVec128) - 1u) return false;
+  for (uint32_t i = 0u; i < sizeof(kVec128) - 1u; ++i)
+    if (ctx->ret_type[i] != kVec128[i]) return false;
+  return true;
+}
+
 static bool explicit_tail_return_matches(
     const hex::decompiler::UserDecompileContext* ctx, const CType& callee,
     hex::abi::Arm64AbiVariant abi) {
@@ -1993,8 +2014,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.require_lowerable_entry = true;
   ssa_opts.preserve_display_returns = in.output_intent == IrV2OutputIntent::Display &&
       !(in.user_ctx && in.user_ctx->has_ret_type());
+  ssa_opts.mark_unmodeled_insns = in.output_intent == IrV2OutputIntent::Display;
   ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;
   ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
+  // An unresolved user spelling gives no evidence for or against Q0.
+  ssa_opts.infer_vec128_return = !in.user_ctx || !in.user_ctx->has_ret_type() ||
+                                 user_declares_vec128_return(in.user_ctx);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
   ssa_opts.call_arg_roots_v2 = resolve_call_arg_roots_v2;
@@ -2095,11 +2120,36 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return ssa_st;
   }
 
+  // REG-DISPLAY-UNDECODED-MOST-LOST: one unknown word at the start of a
+  // function ends its only path. A few lines plus a marker would then replace
+  // the caller's fallback, which can still list the code. Publish the marker
+  // only when at least half of the words remain reachable (4278, 4285 and 4872
+  // do). See test_display_unmodeled_effects_native.
+  if (ssa_opts.mark_unmodeled_insns) {
+    uint32_t shown = 0u;
+    bool undecoded = false;
+    for (uint32_t i = 0u; i < fn.word_count; ++i) {
+      const uint32_t b = fn.insn_to_blk[i];
+      if (b >= fn.num_blocks || !fn.cfg.reachable_mask[b]) continue;
+      if (fn.dec[i].kind == DEC_TRAP && fn.dec[i].subop == TRAP_UNDECODED) undecoded = true;
+      else ++shown;
+    }
+    if (undecoded && shown < fn.word_count - shown) {
+      out->status = HEX_ERR_UNSUPPORTED;
+      out->failed_stage = IRV2_SSA;
+      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+      return out->status;
+    }
+  }
+
   // SVC is an exception instruction, not an ordinary AAPCS64 call. Its
   // argument, return, and NZCV contract depends on the target OS and syscall
   // convention. The current SSA does not model those register effects.
   // Reject reachable SVC before type/return inference and C rendering rather
   // than construct diagnostic C with a stale pre-SVC result.
+  // Display reaches this only for an SVC without a known syscall convention:
+  // mark_unmodeled_insns made #0 and #0x80 an opaque call that replaces X0
+  // and every other caller-saved register.
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (ins.op != OP_SYS_INTRINSIC || ins.subop != IR_SYS_SVC ||
@@ -2190,7 +2240,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // It does not carry FPCR as an SSA input or model cumulative FPSR effects.
   // Reject an explicit reachable access rather than publish a disconnected
   // __hex_sys_op next to FP expressions or equate the host fenv to ARM FPSR.
-  if (accesses_fp_environment(fn)) {
+  // REG-DISPLAY-FP-ENVIRONMENT (corpus 3875-3883, __addtf3: MRS X16,FPCR, then
+  // integer-only soft-float): Display keeps the access in place as an
+  // unresolved __hex_read_fpcr() with a note and the loss flag instead of
+  // dropping all 741 instructions. See test_display_unmodeled_effects_native.
+  if (in.output_intent != IrV2OutputIntent::Display ? accesses_fp_environment(fn)
+                                                    : fpsr_depends_on_fp_ops(fn, in.words)) {
     out->status = HEX_ERR_UNSUPPORTED;
     out->failed_stage = IRV2_VALIDATE;
     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
@@ -2207,7 +2262,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   SsaCallAbiTable table{};
   const HexStatus abi_st =
       materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table, nullptr,
-                                 in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer);
+                                 in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer,
+                                 in.callee_reads, in.callee_reads_count);
   if (abi_st != HEX_OK) {
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
@@ -3121,7 +3177,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
             ? fn.ret_width
             : 64u;
-    backend_cfg.ret_type = fn.ret_is_fp ? CType::f(rw)
+    // REG-IV-S1-VEC128-RETURN: AAPCS64 returns hex_vec128_t in Q0. An
+    // unsigned __int128 would be returned in X0:X1.
+    backend_cfg.ret_type = fn.ret_is_fp && fn.ret_width == 128u
+                               ? CType::custom(hex::StringView("hex_vec128_t", 12u), 128u)
+                           : fn.ret_is_fp ? CType::f(rw)
                                         : (rw == 32u ? CType::u(32u) : CType::i(rw));
     if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
       if (rw == 64u) {
@@ -3199,7 +3259,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
         (declared_fp
           ? (!fn.has_ret_val || !fn.ret_is_fp || declared_fp_bits != fn.ret_width)
-          : (declared_vec || fn.ret_is_fp));
+          : (declared_vec || fn.ret_is_fp) &&
+                !(user_declares_vec128_return(in.user_ctx) && fn.ret_is_fp && fn.ret_width == 128u));
     if (declared_return_bank_mismatch) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;
@@ -3250,6 +3311,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.emit_g_extern_decls = in.emit_unk_extern_decls;
   backend_cfg.printer.strict_int_to_ptr = in.output_intent == IrV2OutputIntent::Recompile;
   backend_cfg.display_abi_gaps = in.output_intent == IrV2OutputIntent::Display;
+  backend_cfg.fold_global_addresses = in.fold_global_addresses;
   backend_cfg.printer.ambiguous_return = fn.ret_abi_ambiguous;
   backend_cfg.printer.forward_stack_receiver = table.resume_stack_receiver;
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);

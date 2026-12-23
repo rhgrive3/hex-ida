@@ -224,6 +224,10 @@ function collectionField(value, field) {
   return value;
 }
 
+/**
+ * @param {Record<string, any>} [recording]
+ * @param {{ maxEvents?: number, maxBytes?: number, [key: string]: unknown }} [options]
+ */
 function normalizeRecording(recording = {}, options = {}) {
   if (!recording || typeof recording !== 'object' || Array.isArray(recording)) throw new DebugAdapterError('trace-invalid-recording', 'trace recording must be an object');
   const maxEvents = boundedInteger(options.maxEvents, 100000, 1, 1000000, 'maxEvents');

@@ -43,6 +43,13 @@ std::string diagnostic(const uint32_t (&words)[N]) {
   in.words = words;
   in.word_count = N;
   in.base_addr = 0x1000u;
+  IrV2Result shown{};
+  assert(decompile_arm64_ir_v2(a, b, in, &shown) == HEX_OK);  // Display: marked loss
+  assert((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  assert(std::string(shown.text, shown.text_len).find("/* unresolved: ") != std::string::npos);
+  a.init_fixed(out_buf, sizeof(out_buf));
+  b.init_fixed(scratch, sizeof(scratch));
+  in.output_intent = IrV2OutputIntent::Recompile;
   IrV2Result out{};
   assert(decompile_arm64_ir_v2(a, b, in, &out) == HEX_ERR_UNSUPPORTED);
   assert(out.failed_stage == IRV2_VALIDATE && !out.validate.ok);

@@ -15,6 +15,14 @@ writes main. Retries verify and reuse identical existing branch trees.
 
 ### Fewer, equally strict trains
 
+- **Publication is daily or manual (CI-TRAIN-DAILY).** A main push still plans,
+  builds and stages the projection in the `sync` job, which G-RED-FREEZE reads,
+  but it opens no PR. The daily schedule or a manual dispatch of
+  `Generated userscript main sync` publishes the then-current main. A generated
+  merge therefore puts open PRs behind main at most once per publication. The
+  committed WASM can lag main by up to a day (longer if main moves during the
+  run); dispatch the workflow before a deploy that needs newer source.
+
 - **Provenance-only rebuilds are not published.** When a main push leaves every
   artifact byte-identical and the manifest differs only in `generatedAt`,
   `baseCommit` and `trainProjection.sourceFingerprint`, `stage` reports `false`
@@ -30,9 +38,9 @@ writes main. Retries verify and reuse identical existing branch trees.
 
 ## Production handoff
 
-Source PR CI can rebuild and test an exact-head `registry-current-source-wasm` artifact without updating the tracked release files. Passing that job or merging the source PR does not publish a browser build. The main-sync workflow builds the canonical outputs when needed. With the publisher credential configured, a changed projection for the still-current main SHA is published via a separate, protected `generated-train` PR.
+Source PR CI can rebuild and test an exact-head `registry-current-source-wasm` artifact without updating the tracked release files. Passing that job or merging the source PR does not publish a browser build. The main-sync workflow builds the canonical outputs when needed. With the publisher credential configured, a changed projection for the still-current main SHA is published via a separate, protected `generated-train` PR by the daily or a manually dispatched run.
 
-Before deploying from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; wait for the matching generated-train PR to merge and recheck. The one exception is a provenance-only rebuild: if the main-sync run of that exact main SHA succeeded and its stage step logged `Rebuilt artifacts equal HEAD`, the committed artifacts are current and no PR will follow. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
+Before deploying from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; dispatch the main-sync workflow (or wait for its daily run), let the matching generated-train PR merge and recheck. The one exception is a provenance-only rebuild: if the main-sync run of that exact main SHA succeeded and its stage step logged `Rebuilt artifacts equal HEAD`, the committed artifacts are current and no PR will follow. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
 
 ## One-time activation
 

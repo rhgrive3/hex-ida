@@ -2,6 +2,14 @@
   "owner": "WO-1",
   "tests": [
     {
+      "path": "cpp/tests/test_display_unmodeled_effects_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -498,6 +506,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_c_display_fold_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_c_semantics_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -539,6 +555,46 @@
     },
     {
       "path": "cpp/tests/test_ir_decompile_e2e_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_ir_frame_display_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_callee_reads_retry_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_auto_scan_edges_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_ir_global_display_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_callee_reads_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -738,6 +794,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_riscv64_ext_decode_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_sha256_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -755,6 +819,14 @@
     },
     {
       "path": "cpp/tests/test_string_scanner_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_track09_arch_foundations_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
@@ -1049,6 +1121,11 @@
     },
     {
       "path": "tests/decompiler/general-c-correctness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/global-data-display.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

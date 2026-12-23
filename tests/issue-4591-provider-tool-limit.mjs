@@ -68,7 +68,7 @@ try {
     upstreamCalls++;
     return new Response(JSON.stringify({ steps: [{ type: 'function_call', name: 'submit_hex_result', arguments: { answer: 'ok' } }] }), { status: 200 });
   };
-  const rejected = await handleAITurn(requestWithTools([readTool('tool_a'), readTool('tool_b')]), quotaEnv({ GEMINI_TOOL_LIMIT: '2' }));
+  const rejected = await handleAITurn(requestWithTools([readTool('search_functions'), readTool('get_xrefs')]), quotaEnv({ GEMINI_TOOL_LIMIT: '2' }));
   assert.equal(rejected.status, 422);
   assert.equal((await rejected.json()).error.code, 'tool_budget_exceeded');
   assert.equal(upstreamCalls, 0, 'over-budget tool set must not reach provider');
@@ -86,7 +86,7 @@ try {
     sentTools = body.tools;
     return new Response(JSON.stringify({ steps: [{ type: 'function_call', name: 'submit_hex_result', arguments: { answer: 'ok' } }] }), { status: 200 });
   };
-  const exact = await handleAITurn(requestWithTools([readTool('tool_a')]), quotaEnv({ GEMINI_TOOL_LIMIT: '2' }));
+  const exact = await handleAITurn(requestWithTools([readTool('search_functions')]), quotaEnv({ GEMINI_TOOL_LIMIT: '2' }));
   assert.equal(exact.status, 200);
   assert.equal(sentTools.length, 2);
   assert.equal(sentTools.some((tool) => tool.name === 'submit_hex_result'), true);
@@ -106,7 +106,7 @@ try {
       choices: [{ message: { tool_calls: [{ function: { name: 'submit_hex_result', arguments: JSON.stringify({ answer: 'ok' }) } }] } }],
     }), { status: 200 });
   };
-  const groqExact = await handleAITurn(requestWithTools([readTool('tool_a')]), quotaEnv({
+  const groqExact = await handleAITurn(requestWithTools([readTool('search_functions')]), quotaEnv({
     AI_PROVIDER: 'groq', GROQ_API_KEY: 'x', GEMINI_API_KEY: undefined, GROQ_TOOL_LIMIT: '2',
   }));
   assert.equal(groqExact.status, 200);

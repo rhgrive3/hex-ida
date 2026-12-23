@@ -1,0 +1,208 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { findings, notableFunctions } from '../js/auto.js';
+import { groupByFeature, detectEngine } from '../js/features.js';
+import { apiInfo, apiDictionarySnapshot } from '../js/blocks-base.js';
+import { extraApiDictionarySnapshot } from '../js/api-cross-binary-families.js';
+import { buildAppMap, buildStringMap } from '../js/appmap.js';
+import { autoApiBatch } from '../js/analysis/auto-api-wasm.js';
+import { autoMap } from '../js/analysis/auto-map-wasm.js';
+import { autoStringSummary, autoNotable, summaryBatch } from '../js/analysis/auto-summary-wasm.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+
+const levels = { high: 0, medium: 1, normal: 1, low: 2 };
+function expected(strings, program) {
+  return findings(strings, program).sort((a, b) =>
+    Number(b.actionable) - Number(a.actionable) || levels[a.level] - levels[b.level]);
+}
+
+test('REG-SUMMARY-LITERAL: engine priority, retained ties, UTF-16, boundaries and local exclusions', () => {
+  const terms = [
+    'React-Native', 'UE4Game', 'UE4', 'Flutter', 'Authorship', 'OAuth', 'drawing', 'drawer DRAW',
+    'Login_Bonus', 'in-progress', 'progress/indicator', 'progress', 'Progress\\View', 'gear.db',
+    'hp', ' hp ', 'hp!', '敵!', '石', '購入', 'buffer', 'Debuffer', 'level_up', 'Unity',
+    'unitTest', 'itemid', 'Area_ID', 'permission', 'submission mission', 'third_party',
+    'PARTY', 'score', '/v3/', '/v34/', 'https://abc', 'https://🧊あx', '/Users/test',
+    '/users/abcde', 'FridaY', 'フレンド', '不正改造', 'root_detect', 'jailbr',
+    'Adjust\xa0SDK', 'rewarded', 'rewarded_video', 'rewarded  ad', 'firebaseAnalytics',
+    'Debug', 'TODO', 'todo', 'AES!', 'sha512', 'sha3', 'private_key', 'storekit',
+    'in_appPurchase', 'dialog', 'SE_a', 'オンボーディング', 'guide_step', '通知設定',
+    'notification'.repeat(15), 'ⓚeychain', '\ud800コイン', '\ufeff設定　', '✈️購入　保存',
+  ];
+  const strings = Array.from({ length: 9000 }, (_, i) => ({ addr: BigInt(i), text: terms[i % terms.length] }));
+  strings.push(null, { text: { toString: () => 'UnityEngine' } }, { text: 'UnityEngine', addr: 81239n },
+    { text: 'ログイン アカウント', addr: 123n }, { text: 'mono_last', addr: 89531n });
+  const program = { functionsReferencing: addr => addr % 7n ? [] : [{ addr, site: addr }] };
+  const result = autoStringSummary(strings, program);
+  assert.deepEqual(result.engine, detectEngine(strings));
+  assert.deepEqual(result.features, groupByFeature(strings));
+  assert.deepEqual(result.findings, expected(strings, program));
+  assert.equal(result.engine.addr, 81239n);
+});
+
+test('REG-SUMMARY-PROMOTE / REG-SUMMARY-SHIFT: preserve probe order, promote late xrefs, close buckets independently', () => {
+  const strings = Array.from({ length: 7000 }, (_, i) => ({
+    addr: BigInt(i),
+    text: (i % 2 ? 'https://test.org/' : 'debug ') + (i % 3 ? 'receipt' : 'cheat') + '/' + (i % 121),
+  }));
+  function run(fn) {
+    const requests = [];
+    const program = { functionsReferencing(addr, span, n) {
+      requests.push([addr, span, n]);
+      const callers = addr < 200n || addr % 5n ? [] : [{ addr: 11n, site: addr }, { addr: 12n, site: addr }];
+      callers.complete = addr % 3n === 0n;
+      return callers;
+    } };
+    return { result: fn(strings, program), requests };
+  }
+  assert.deepEqual(run((s, p) => autoStringSummary(s, p).findings), run(expected));
+  const dead = strings.map(({ addr }) => ({ addr, text: 'https://example.net/' + addr }));
+  const bounded = runProbeLimit(dead);
+  assert.equal(bounded, 6144);
+  function runProbeLimit(rows) {
+    let probes = 0;
+    autoStringSummary(rows, { functionsReferencing() { ++probes; return []; } });
+    return probes;
+  }
+});
+
+test('#5698: raw spans, malformed authorities, caps and reentrant xref callbacks', () => {
+  const strings = [
+    { addr: '0x100', text: 'https://😀あ\\n', byteLength: 16 },
+    { addr: '257', text: 'https://😀あ\\t', byteLength: 17 },
+    { addr: 258n, text: 'https://😀あ\\r', byteLength: 15 },
+    { addr: 259n, text: 'https://😀あ\\t', byteLength: '16' },
+    { addr: 260n, text: 'https://' + 'a'.repeat(600) },
+    { addr: -1n, text: 'https://not-an-address' },
+  ];
+  const reads = [];
+  const program = { functionsReferencing(addr, span) {
+    reads.push([addr, span]);
+    assert.equal(autoStringSummary([{ text: 'UnrealEngine' }]).engine.id, 'unreal');
+    return [{ addr: 300n, site: addr }];
+  } };
+  const output = autoStringSummary(strings, program, null, {
+    cryptoConstants: [{ name: 'AES', id: 'table', address: 500n, length: 8 }],
+    highEntropyWindows: [
+      { kind: 'encrypted-or-packed', address: 200n, entropy: 7.1 },
+      { kind: 'other', entropy: 8 },
+      { kind: 'encrypted-or-packed', address: 300n, entropy: 7.8 },
+    ],
+  });
+  assert.deepEqual(reads, [[256n, 16n], [257n, 17n], [260n, 256n], [500n, 16n]]);
+  assert.ok(output.findings.some(r => r.text === 'High-entropy region (7.80 bits/byte, 2 windows)' && r.addr === 300n));
+  reads.length = 0;
+  assert.deepEqual(autoMap({ strings, program }), buildStringMap({ strings, program }));
+  assert.deepEqual(reads.slice(0, 3), [[256n, 16n], [257n, 17n], [260n, 128n]]);
+});
+
+test('REG-SUMMARY-TOP / #4044: sampling, unbounded ends, recognition dedup and exact score ties', () => {
+  const base = 1n << 63n;
+  const funcs = Array.from({ length: 70001 }, (_, i) => base + 4n * BigInt(i));
+  const symbols = { funcs, functionCount: funcs.length, nameAt: String };
+  const region = { vmAddr: base + 8n, size: 279984n };
+  const program = {
+    functionRange: start => ({ start, end: null }),
+    statsOf: start => ({ total: Number(start % 2000n), numeric: 4, load: 1, store: 5, cmp: 2 }),
+    callCountOf: () => 6,
+  };
+  const ref = notableFunctions(program, symbols, region);
+  const result = autoNotable(program, symbols, region, null);
+  assert.deepEqual(result, ref);
+  assert.equal(result.sampled, true);
+  assert.equal(result.complete, false);
+  assert.equal(result[0].score, 50);
+  const app = (address, score) => ({ address, score, classification: 'APPLICATION' });
+  const top = autoNotable(program, symbols, region, { complete: true, records: [
+    app(String(ref[0].addr), 0.5), app(ref[0].addr, 0.4), app(base, 1), app(base + 100000n, 0.875),
+    app([123], 1), { ...app(base + 200n, 1), classification: 'SDK' },
+  ] });
+  assert.equal(top.length, 13);
+  assert.equal(top[0].score, 88);
+  assert.equal(top[1].reasons[0].code, 'recognition');
+  assert.equal(top[1].addr, ref[0].addr);
+  assert.equal(top.complete, false);
+  const missingRegion = autoNotable(program, { ...symbols, functionList: () => [] });
+  assert.equal(missingRegion.sampled, true);
+});
+
+test('REG-SUMMARY-CLASS: stable groups, name exclusions, method interleaving, API precedence and #5208 bounded extents', () => {
+  const names = ['ItemClass', 'LayoutGuide', 'PlayerPrefs', 'HashMap', 'Party', 'ThirdParty',
+    'AdjustSDK', 'BattleManager', 'MapData', 'UnitTest', 'HUD', 'FileManager', 'UNKNOWN', 'SETTINGS'];
+  const classes = new Map(names.map((name, i) => [name, {
+    name, methods: Array.from({ length: 61 }, (_, j) => ({ addr: BigInt(i * 64 + j), sel: 'start' })),
+    classMethods: [{ addr: 9001n, sel: 'shared' }], ivars: [{ name: 'sample' }],
+  }]));
+  const program = {
+    functionRange: start => ({ start, end: start % 5n ? start + 4n : null }),
+    callCountOf: addr => Number(addr % 11n),
+    refsFrom(start, end) {
+      assert.notEqual(end, null);
+      return [{ target: start }, { target: 1n }];
+    },
+    calleesOf(start, end) {
+      assert.notEqual(end, null);
+      return [{ addr: start }];
+    },
+  };
+  const symbols = { nameAt: a => a === 9001n ? 'NSURLConnection' : '_printf' };
+  const strings = [{ addr: '0x1', text: 'login' }, { addr: 9001n, text: 'Hero Bonus' }];
+  const opts = { fields: { classes, classCount: classes.size }, program, symbols, strings };
+  assert.deepEqual(autoMap(opts), buildAppMap(opts));
+  assert.deepEqual(autoMap({ ...opts, program: null }), buildAppMap({ ...opts, program: null }));
+  const large = Array.from({ length: 5100 }, (_, i) => ({ text: 'Battle Hero ' + i, addr: BigInt(i) }));
+  const p = { functionsReferencing: addr => Array.from({ length: 8 }, (_, j) => ({ addr: addr * 8n + BigInt(j) })) };
+  assert.deepEqual(autoMap({ strings: large, program: p }), buildStringMap({ strings: large, program: p }));
+});
+
+test('#4625: live ordered API tables, precise matches, detached matchers', () => {
+  const entries = [...apiDictionarySnapshot(), ...extraApiDictionarySnapshot()];
+  const names = ['_objc_msgSend', '  printf\n', 'NSURLConnection', 'SecCertificateCopyData',
+    '_SecItemDelete', 'CFPreferences', null, {}, 'sqlite3_column_text', '_swift_retain',
+    ...entries.flatMap(entry => [entry.id, '_' + entry.id])];
+  const result = autoApiBatch(names);
+  assert.deepEqual(result, names.map(apiInfo));
+  result[1].re.compile('wrong');
+  assert.deepEqual(autoApiBatch(['printf']), [apiInfo('printf')]);
+});
+
+test('invalid scratch, malformed rows and disabled engine fail without a JS retry', () => {
+  const ex = getHexEngineExports();
+  assert.equal(ex.hex_auto_summary(-8, 64, 1, 1, 0, 0), -1);
+  assert.throws(() => summaryBatch(1, new Uint32Array([5, 3, 0, 0, 0, 0, 0, 0]), 1, 0, 1),
+    { code: 'AUTO_WASM_REQUIRED' });
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => autoNotable(), { code: 'AUTO_WASM_REQUIRED' });
+    assert.throws(() => autoStringSummary([{ text: 'UnityEngine' }]), { code: 'AUTO_WASM_REQUIRED' });
+    assert.throws(() => autoMap({ strings: [] }), { code: 'AUTO_WASM_REQUIRED' });
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});
+
+test('#5109: host returning twelve references preserves all initial users in both reports', () => {
+  const program = {
+    functionsReferencing: () => Array.from({ length: 12 }, (_, i) => ({ addr: BigInt(i), site: BigInt(i) })),
+  };
+  const strings = [{ text: 'receipt payment', addr: 1n }, { text: 'receipt payment', addr: 2n }];
+  assert.deepEqual(autoStringSummary(strings, program).findings, expected(strings, program));
+  assert.deepEqual(autoMap({ strings, program }), buildStringMap({ strings, program }));
+});
+
+import { autoStringsByFunction, autoMutationSites, autoDeepUpdates } from '../js/analysis/auto-summary-wasm.js';
+
+test('summary projection caps span transfers and filters unresolved owners',()=>{
+  const strings=Array.from({length:4105},(_,i)=>({text:'label'+i,addr:BigInt(i)}));
+  const p={functionsReferencing:addr=>[{addr:7n},{addr:addr<4090n?null:8n}]};
+  const map=autoStringsByFunction(p,strings);
+  assert.deepEqual(map.get(7n),strings.slice(0,16).map(s=>s.text));
+  assert.deepEqual(map.get(8n),strings.slice(4090).map(s=>s.text));
+  const hit={identity:'a',sites:[{addr:10n},{addr:10n}]};
+  assert.deepEqual(autoMutationSites([hit,hit]),[{addr:10n,kind:'store'}]);
+  assert.deepEqual(autoMutationSites([hit,{...hit,identity:'b'}]),[]);
+  assert.deepEqual(autoDeepUpdates([{kind:'compute-store'},{kind:'read'}]),[{kind:'read'}]);
+  assert.deepEqual(Array.from(autoNotable(null,{functionCount:1},{vmAddr:1n,size:4n},null)),[]);
+});

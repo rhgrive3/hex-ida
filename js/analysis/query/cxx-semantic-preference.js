@@ -115,7 +115,39 @@ export function cxxSemanticViews(candidates, symbols) {
   });
 }
 
-export function withCxxSemanticPreference(query, local, symbols, {policy='legacy', goal=null}={}) {
+function publishPreference(local, scores, decisive) {
+  const candidates = scores.map(row => local.candidates[row.index]);
+  const top = candidates[0];
+  return {
+    ...local, top, runnerUp: candidates[1] ?? null, candidates,
+    // A lexical/context preference has no evidence margin or stronger verdict.
+    margin: null, marginRatio: null,
+    changeSites: top === local.top ? local.changeSites : (top.sites ?? []),
+    semanticPreference: Object.freeze({ source: 'binary-method-context', verdict: 'weak-preference',
+      evidenceTopKey: local.top?.key ?? null, selectedKey: top.key,
+      decisive,
+      scores: Object.freeze(scores) }),
+  };
+}
+
+export function withCxxSemanticPreference(query, local, symbols, {policy='legacy', goal=null, autoWasm=false, autoTree=null}={}) {
+  if (autoWasm) {
+    if (!autoTree?.preferenceGate)
+      throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（C++ preference）'), { code: 'AUTO_WASM_REQUIRED' });
+    const gate = autoTree.preferenceGate(policy, local, goal);
+    if (!gate.eligible) return local;
+    // Canonical weak-set membership and binary-symbol reads stay at the host
+    // input boundary. No score exists for a forged or unbound context.
+    let views;
+    try { views = cxxSemanticViews(local.candidates, symbols); }
+    catch (error) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+      return local;
+    }
+    if (!views || views.some(view => !view)) return local;
+    const result = autoTree.preferenceScores(query, views, policy === 'object-context-v4', gate.store, CXX_MUTATOR_RE);
+    return result.selected ? publishPreference(local, result.scores, result.decisive) : local;
+  }
   if(!['legacy','object-context-v4'].includes(policy))return local;
   if (!local || ['confirmed', 'likely'].includes(local.verdict)
     || !Array.isArray(local.candidates) || !local.candidates.length
@@ -126,18 +158,10 @@ export function withCxxSemanticPreference(query, local, symbols, {policy='legacy
     const scores = (policy==='object-context-v4'?cxxObjectSemanticScores:cxxSemanticScores)(query, views, { goal })
       .sort(compareCxxSemanticScores);
     if (!scores.length || scores[0].score <= 0 && (scores[0].objectMatches??0)<=0) return local;
-    const candidates = scores.map(row => local.candidates[row.index]);
-    const top = candidates[0];
-    return {
-      ...local, top, runnerUp: candidates[1] ?? null, candidates,
-      // A lexical/context preference has no evidence margin or stronger verdict.
-      margin: null, marginRatio: null,
-      changeSites: top === local.top ? local.changeSites : (top.sites ?? []),
-      semanticPreference: Object.freeze({ source: 'binary-method-context', verdict: 'weak-preference',
-        evidenceTopKey: local.top?.key ?? null, selectedKey: top.key,
-        decisive: scores.length === 1 || scores[0].score > scores[1].score || (policy === 'object-context-v4' && scores[0].score === scores[1].score && (scores[0].objectMatches ?? 0) > (scores[1].objectMatches ?? 0)),
-        scores: Object.freeze(scores) }),
-    };
+    const decisive = scores.length === 1 || scores[0].score > scores[1].score ||
+      (policy === 'object-context-v4' && scores[0].score === scores[1].score &&
+       (scores[0].objectMatches ?? 0) > (scores[1].objectMatches ?? 0));
+    return publishPreference(local, scores, decisive);
   } catch (_) {
     return local;
   }

@@ -1,0 +1,508 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { GOALS, goalFromPreset, matchText, matchField, normalizeIdentifierBoundaries } from '../js/goals.js';
+import { autoVendorBatch, vendorsOf, vendorOf, vendorConflicts } from '../js/vendors.js';
+import { prepareRttiGoals, collectCxxRttiGoalSeeds } from '../js/analysis/cxx/rtti-goal-seeder.js';
+import { autoPresetTextMatches, autoPresetFieldMatches, presetGoalBit, presetTextGoalMasks, prepareRankContext, rankCandidates } from '../js/rank.js';
+import { compilePresetRules, rankNameBatch, rankCandidateBatch } from '../js/analysis/rank-wasm.js';
+import { getHexEngineExports, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
+import { getFallbackCount, getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { runAutoBatch } from '../js/core/wasm-auto-batch.js';
+
+function mode(engine, fn) {
+  const before = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = engine;
+    return fn();
+  } finally {
+    if (before === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = before;
+  }
+}
+
+// One witness for every preset, plus the nonliteral and boundary rules.
+// Expected masks come directly from the original RegExps, independently
+// of the restricted WASM compiler.
+const words = [
+  'HP', 'HealthCheck', 'Attack', 'Defence', 'Defense', 'Armor', 'Armour', 'Damage', 'Coin',
+  'Gem', 'Gems', 'Reward', 'Gacha', 'InApp', 'In-App', 'In__App', 'In\tApp', 'Subscribe',
+  'SignIn', 'Sign_In', 'UserId', 'Remove__Ads', 'no\t -ad', 'Ad-Free', 'Banner_Ad', 'SaveData',
+  'Save_Data', 'http://', 'https://', '/api/', '/v9/', 'Score', 'Medal', 'Medals', 'Medal_Balance',
+  'Exp', 'LevelUp', 'Level_up', 'Stamina', 'Item_Id', 'Integrity', 'RootCheck', 'friday', 'frida',
+  'MoveSpeed', 'Velocity', 'CoolDown', 'CD', 'License', 'Licence', 'Key', 'Serial', 'Record',
+  'X1', 'subtotal', 'hidden', 'ordinary', 'Map', 'HTTPResponse', 'word\0Score',
+];
+
+test('REG-RANK-MASK: all preset masks agree with raw and normalized JS, including boundary-only filtering', () => {
+  const texts = words.flatMap(w => [w, w.toUpperCase(), 'get' + w, '_' + w + '_', 'x' + w + '2', 'x ' + w + ' y']);
+  const norms = texts.map(normalizeIdentifierBoundaries);
+  const calls = getWasmCallCount('auto_match_goals');
+  for (const boundaryOnly of [false, true]) {
+    const masks = mode('auto', () => presetTextGoalMasks(texts, boundaryOnly));
+    assert.equal(masks.length, texts.length);
+    for (const [i, g] of GOALS.entries()) {
+      const goal = goalFromPreset(g.id);
+      const bit = presetGoalBit(goal);
+      assert.equal(bit, 1 << i);
+      const rules = g.strong.concat(g.weak);
+      let hits = 0;
+      for (let j = 0; j < texts.length; j++) {
+        const expected = rules.some(re => re.test(texts[j]) ||
+          ((!boundaryOnly || /\\[bB]|[\^$]|\[\^/.test(re.source)) && re.test(norms[j])));
+        assert.equal(!!(masks[j] & bit), expected, g.id + ' / ' + texts[j]);
+        if (!boundaryOnly && matchText(goal, texts[j])) assert.ok(masks[j] & bit);
+        if (expected) hits++;
+      }
+      assert.ok(hits > 0, g.id);
+      assert.equal(presetGoalBit({ ...goal, extraTerms:[{ word:'custom' }] }), 0);
+      assert.equal(presetGoalBit({ ...goal, strong:[/custom/i] }), 0);
+    }
+  }
+  assert.equal(getWasmCallCount('auto_match_goals'), calls + 2);
+  assert.equal(compilePresetRules([{ source:'^abc.{2}$', mask:1 }]), null);
+});
+
+function rankAll(input) {
+  const sharedContext = prepareRankContext(input);
+  return GOALS.map(g => rankCandidates({ ...input, sharedContext, goal:goalFromPreset(g.id), limit:100 }));
+}
+
+test('REG-RANK-MASK: batch selection preserves names, evidence, aliases, Unicode, vendor weights and full-width addresses', () => {
+  const names = [
+    '__ZN6Player7addCoinEi', '__ZNK6Player7getCoinEv', '-[ScoreController setScore:]',
+    'addGem', 'increaseScore', 'setScore', '__exp', 'Score_画面', 'setItemId', 'setCount',
+    'Score', 'addCoin', 'setRank', 'getRank', 'addRank', 'updateHP', 'playSound',
+    'Score_🐝', 'Score_\uE001x', 'readMedalCount', 'notifyPowerState', 'addXP',
+    'readPlayerLevel', 'HPView', '__ZN3std5ScoreEv', 'getEXP', 'load_Inventory',
+    'aA'.repeat(2000) + 'Score', 'x'.repeat(4097) + 'Coin',
+  ];
+  const base = 0xfedcba9876540000n;
+  const addrs = names.map((_, i) => base + BigInt(i));
+  const symbols = {
+    addrs, names, symbolCount:names.length, functionCount:names.length,
+    functionStartAt:a => a === base + 1n ? base : a,
+    nameAt:a => names[Number(a - base)], renames:new Map([[base + 31n, 'setScore']]),
+  };
+  const strings = words.concat(['得点', 'スコア', '体力', 'HealthCheck', 'EXP', 'Score', 'Scores', 'score.png'])
+    .map((text, i) => ({ text, addr:base + 50n + BigInt(i) }));
+  const classOwners = new Map([
+    [base, { primaryOwner:'PlayerWallet' }],
+    [base + 6n, { primaryOwner:'App::Scores', sharedOwners:['PlayerInventory'] }],
+    [base + 16n, { primaryOwner:'GameMedal' }],
+  ]);
+  const program = {
+    functionsReferencing:a => [{ addr:addrs[Number(a % 12n)], site:a }],
+    functionRange:addr => ({ start:addr, end:addr + 4n }),
+    calleesOf:() => [], callersOf:() => [], callCountOf:() => 5,
+    statsOf:() => ({ total:6, numeric:1, store:1, cmp:1, covered:true }),
+  };
+  const input = { strings, symbols, classOwners, program };
+  const domains = ['auto_rank_names', 'auto_rank_candidates', 'auto_match_goals'];
+  const calls = domains.map(getWasmCallCount);
+  const reference = mode('js', () => rankAll(input));
+  assert.deepEqual(domains.map(getWasmCallCount), calls);
+  const actual = mode('auto', () => rankAll(input));
+  assert.deepEqual(actual, reference);
+  assert.deepEqual(mode('auto', () => rankAll({...input, autoWasm:true})), reference);
+  assert.ok(actual.some(r => r.candidates.some(c => c.addr === base)));
+  domains.forEach((d, i) => assert.ok(getWasmCallCount(d) > calls[i], d));
+});
+
+test('large batches, unknown text, unsupported addresses and malformed spans never truncate valid rank rows', () => {
+  const texts = new Array(8193).fill('unrelated');
+  texts[0] = 'addCoin';
+  texts[1] = 'a'.repeat(4096);
+  texts[2] = 'a'.repeat(4097);
+  texts[3] = '経験値';
+  texts[4] = null;
+  texts[8192] = 'readPlayerScore';
+  const before = getWasmCallCount('auto_match_goals');
+  const masks = mode('wasm', () => presetTextGoalMasks(texts));
+  assert.equal(getWasmCallCount('auto_match_goals'), before + 2);
+  assert.ok(masks[0] & presetGoalBit(goalFromPreset('money')));
+  assert.equal(masks[1], 0);
+  assert.deepEqual([...masks.slice(2, 5)], [0xffffffff, 0xffffffff, 0xffffffff]);
+  assert.ok(masks[8192] & presetGoalBit(goalFromPreset('score')));
+  assert.equal(mode('js', () => presetTextGoalMasks(texts)), null);
+  assert.equal(rankCandidateBatch([{addr:1n << 64n, score:1}, {addr:1n, score:2}]), null);
+  assert.equal(rankNameBatch([{a:-1n, name:'setScore'}], true), null);
+  const ex = mode('wasm', () => getHexEngineExports());
+  const ptr = ex.hex_engine_scratch_alloc(128);
+  try {
+    assert.ok(ptr);
+    assert.notEqual(ex.hex_auto_match_goals(ptr, 48, 513, 1, 0), 0);
+    assert.notEqual(ex.hex_auto_match_goals(ptr, 47, 1, 1, 0), 0);
+    assert.notEqual(ex.hex_auto_rank_names(ptr, 80, 4, 1), 0);
+    assert.notEqual(ex.hex_auto_rank_candidates(ptr, 32, 2, 0), 0);
+    assert.notEqual(ex.hex_auto_rank_candidates(ptr + 1, 24, 1, 0), 0);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});
+
+test('unavailable engine records fallback, preserving the JS ranking', () => {
+  const prior = globalThis.__HEX_ENGINE_WASM_MODULE__;
+  const input = { strings:[{ addr:1n, text:'Score' }, { addr:2n, text:'HP' }] };
+  const expected = mode('js', () => rankAll(input));
+  const before = getFallbackCount('auto_match_goals:unavailable');
+  try {
+    resetHexEngineForTest();
+    globalThis.__HEX_ENGINE_WASM_MODULE__ = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+    assert.deepEqual(mode('auto', () => rankAll(input)), expected);
+    assert.ok(getFallbackCount('auto_match_goals:unavailable') > before);
+  } finally {
+    if (prior === undefined) delete globalThis.__HEX_ENGINE_WASM_MODULE__;
+    else globalThis.__HEX_ENGINE_WASM_MODULE__ = prior;
+    resetHexEngineForTest();
+  }
+});
+
+test('REG-RANK-MUTABLE: original query references cannot hide changed terms behind a stale mask', () => {
+  const goal = goalFromPreset('score');
+  const strings = [{ text:'newRankingLabelTermXYZ', addr:2n }, { text:'appMetricMarkerXYZ', addr:1n }];
+  const sharedContext = prepareRankContext({strings});
+  const prior = goal.strong[0], length = goal.strong.length;
+  const bit = presetGoalBit(goal);
+  assert.ok(bit);
+  try {
+    goal.strong[0] = /appMetricMarkerXYZ/i;
+    assert.equal(presetGoalBit(goal), 0);
+    const changed = rankCandidates({ goal, strings, sharedContext });
+    assert.ok(changed.matchedStrings.some(row => row.addr === 1n));
+    goal.strong.push(/newRankingLabelTermXYZ/i);
+    const actual = rankCandidates({ goal, strings, sharedContext });
+    assert.deepEqual(actual, rankCandidates({ goal, strings }));
+    assert.equal(actual.matchedStrings.length, 2);
+  } finally {
+    goal.strong[0] = prior;
+    goal.strong.length = length;
+  }
+  assert.equal(presetGoalBit(goal), bit);
+});
+
+test('REG-RANK-ADDRESS: coincident scores retain exact integer ordering and stable string ties', () => {
+  const rows = [
+    { addr:0xffffffffffffffffn, score:1 },
+    { addr:0xfffffffffffffffen, score:1 },
+    { addr:0xffffffffffffffffn, score:1 },
+    { addr:0n, score:-1 },
+  ];
+  const ordered = mode('wasm', () => rankCandidateBatch(rows));
+  for (const [i, index] of [1, 0, 2, 3].entries()) assert.equal(ordered[i], rows[index]);
+  assert.equal(rankCandidateBatch([{ ...rows[0], score:'1' }, rows[1]]), null);
+  assert.equal(rankCandidateBatch([{ ...rows[0], addr:0.5 }, rows[1]]), null);
+  assert.equal(rankCandidateBatch([{ ...rows[0], addr:1n << 64n }, rows[1]]), null);
+  assert.equal(rankCandidateBatch([{ ...rows[0], score:NaN }, rows[1]]), null);
+});
+
+test('a rejected scratch request never runs user code, a trapped batch retires the engine', () => mode('wasm', () => {
+  const name = 'hex_auto_match_goals';
+  const ex = getHexEngineExports();
+  assert.ok(ex?.hex_auto_match_goals);
+  let count = 0;
+  assert.equal(runAutoBatch('auto_rank_test', name, 1.2, () => ++count), null);
+  assert.equal(runAutoBatch('auto_rank_test', name, 2 ** 32 + 1, () => ++count), null);
+  assert.equal(count, 0);
+  const before = getFallbackCount('auto_rank_test:exception');
+  assert.equal(runAutoBatch('auto_rank_test', name, 128, () => { throw new WebAssembly.RuntimeError('test trap'); }), null);
+  assert.equal(getFallbackCount('auto_rank_test:exception'), before + 1);
+  const replacement = getHexEngineExports();
+  assert.ok(replacement && replacement !== ex);
+  assert.ok(presetTextGoalMasks(['Score'])[0]);
+}));
+
+test('automatic vocabulary uses ordered, unblocked UTF-16 matches across all presets', () => mode('auto', () => {
+  const texts = words.concat([
+    'healthCheck health', 'HP_bar_HP', 'lifeCycleHolder', 'marketing ad draw', '画面・メダル',
+    'ダメージ', '広告を非表示', 'ログイン認証', 'Item_Count', 'CD_AUDIO', 'Coins_増加',
+    'XP_Exp', 'PlayerHPCount', 'record.png', 'checkPoint', 'drawRect', 'lowEnergy', 'レベル',
+    'aAbBcCdDeFgGhp', 'HP{~$&}', '\ud800\ud900HP', 'HP_×÷', 'ÉCoin', 'ΔCoin', 'ログ_HP_アイテム',
+    'Score > 30', 'healthcheck and health', 'error HP', 'Player::setHP', 'currency_locale',
+    'HealthCheck'.repeat(8) + ' health', 'lastTokenResponse', 'JSONToken', 'level\nAPI',
+    'a'.repeat(5000) + ' Coin', 'speed up', 'defence', 'move_speed', 'isGacha',
+  ]);
+  const before = getWasmCallCount('auto_rank_text');
+  const labels = autoPresetTextMatches(texts), fields = autoPresetFieldMatches(texts);
+  for (const {id} of GOALS) {
+    const goal = goalFromPreset(id);
+    for (const [i,text] of texts.entries()) {
+      const wanted = matchText(goal, text);
+      const actual = labels.get(id).get(i);
+      assert.deepEqual(actual && { score:actual.score, term:actual.term }, wanted || undefined, id + ' text ' + i);
+      const m = matchField(goal, text);
+      assert.deepEqual(fields.get(id).get(i), m ? {score:m.score, term:m.term, exact:m.exact, role:m.role} : undefined, id + ' field ' + i);
+    }
+  }
+  assert.ok(getWasmCallCount('auto_rank_text') >= before + 2);
+}));
+
+test('automatic ranking preserves duplicate string decay, graph propagation, vendor selection and full-width ties', () => {
+  const base = 0xfedcba9876540000n;
+  const names = ['getCoin', 'addCoins', 'CoinView', 'HealthCheck', 'setHP', 'updateHP', 'GADBannerAd',
+    '__ZN6Player7addCoinEi', '-[Player setScore:]', 'drawRect', 'Score'];
+  const addrs = names.map((_,i) => base + BigInt(48 * i));
+  const strings = ['Coin', 'Coin', 'Coin', 'Coin balance', 'Money', 'Gold', 'HP', '体力', 'Coin.png',
+    'healthCheck health', 'score', 'score'].map((text,i) => ({text,addr:base + BigInt(i+512)}));
+  const symbols = {addrs, names, symbolCount:names.length, nameAt:a => names[addrs.indexOf(a)]};
+  const classOwners = new Map([
+    [base,{sharedOwners:['PlayerWallet','EnemyCoin']}],
+    [addrs[2],{primaryOwner:'CoinView',sharedOwners:['CoinKeeper']}],
+    [addrs[3],{primaryOwner:'GADBannerAd',sharedOwners:['CoinKeeper']}],
+  ]);
+  const program = {
+    functionsReferencing(a) {return [{addr:base,site:a,sites:[a],count:1}, {addr:addrs[1],site:a}];},
+    functionRange:a => ({start:a,end:a+32n}),
+    calleesOf:a => [{addr:addrs[5],site:a+4n},{addr:addrs[6],site:a+8n}],
+    callersOf:a => [{addr:addrs[7],site:a+12n},{addr:addrs[8],site:a+16n}],
+    callCountOf:() => 4, statsOf:() => ({total:33,numeric:3,cmp:2,store:1,covered:true}),
+  };
+  const opts = {strings,symbols,program,classOwners};
+  const domains = ['auto_rank_text','auto_rank_pick','auto_rank_score','auto_rank_reasons'];
+  const before = domains.map(getWasmCallCount);
+  const result = mode('auto', () => rankAll({...opts,autoWasm:true}));
+  assert.deepEqual(result, mode('js', () => rankAll(opts)));
+  domains.forEach((d,i) => assert.ok(getWasmCallCount(d)>before[i], d));
+});
+
+test('automatic vendor prefixes and RTTI method scores use native decisions', () => mode('auto', () => {
+  const names = ['MABanner','MARewarded','MAThird','_TtC12VungleAdsSDK14FirstPartyData','Coin','ns::Medal',
+    'std::__shared_ptr_emplace<Coin>', 'GADBannerAd','Coin::lambda','Damage','Box<Score>','Attack',
+    ...Array.from({length:10},(_,i) => 'YZComponent' + i)];
+  const fields = {classes:new Map(names.map(n => [n,{}]))};
+  const learned = vendorsOf(fields, {autoWasm:true});
+  assert.deepEqual(learned, vendorsOf(fields));
+  assert.deepEqual(autoVendorBatch(names, learned), names.map(n => vendorOf(n, learned)));
+  const cxxRtti = {classes:names.map((className,i) => ({className,methods:
+    Array.from({length:5},(_,k) => ({fnVa:BigInt(1000*i+100*k+1000)}))})),
+    byFunction:new Map([[5000n,{primaryOwner:'Other'}],[5100n,{primaryOwner:'Coin'}]])};
+  const program = {functionRange:a => ({start:a,end:a+(a%1000n===200n?4n:256n)}),calleesOf:() => [1,2,3]};
+  const batch = prepareRttiGoals(cxxRtti, GOALS, null, null, null, {autoWasm:true});
+  for (const goal of GOALS) {
+    const opts = {program,cxxRtti,matchText,vendorOf,vendorConflicts,stringsByFunc:new Map([[5100n,['icon.png']]])};
+    assert.deepEqual(collectCxxRttiGoalSeeds(goal,{...opts,rttiGoals:batch}), collectCxxRttiGoalSeeds(goal,opts));
+  }
+}));
+
+test('automatic rank rejects unavailable engines and invalid ABI blocks explicitly', () => {
+  mode('js', () => assert.throws(() => rankAll({strings:[{addr:32n,text:'coin'}],autoWasm:true}), {code:'AUTO_WASM_REQUIRED'}));
+  const ex = getHexEngineExports();
+  for (const name of ['hex_auto_rank_text','hex_auto_rank_score','hex_auto_rank_pick','hex_auto_rank_vendors',
+    'hex_auto_rank_reasons','hex_auto_rank_classes','hex_auto_rank_methods']) {
+    assert.equal(ex[name](0, 0, 0, 0, 0, 0, 0), -1, name);
+  }
+});
+
+test('automatic field rows preserve type conflicts, class context, setter metadata and normalized names', async () => {
+  const {collectFieldCandidates} = await import('../js/pinpoint/candidates.js');
+  const names = ['PlayerCoin','ScoreStore','HPView','GADBannerAd','Inventory','CurrencyLedger','SaveData'];
+  const keys = ['_hp','m_Gold','_armour','_level','saveData','_balance','setScore','coinCount','itemId','maximumHP'];
+  const classes = new Map(names.map((name,index) => [name,{
+    name, ivars:keys.map((field,i) => ({
+      name:field, type:{kind:['int','float','object','bool'][i%4],bytes:4}, offset:4*i,
+      property:i%3 ? null : { name:i%2?'currentHP':'coin',getter:'value',setter:'setCoin:' },
+    })),
+    methods:['setCoin:','value','isHP','setHP:','getScore','inventory'].map((sel,i) => ({sel,addr:BigInt(512*index+8*i)})),
+  }]));
+  const fields = {classes,classCount:classes.size};
+  const opts = {fields,map:{classes:[{name:'CurrencyLedger',category:'battle'}]}};
+  const sharedContext = prepareRankContext({autoWasm:true});
+  const before = getWasmCallCount('auto_rank_fields');
+  for (const {id} of GOALS) {
+    const goal = goalFromPreset(id, {autoWasm:true});
+    rankCandidates({goal,sharedContext});
+    assert.deepEqual(collectFieldCandidates(goal,opts), collectFieldCandidates(goalFromPreset(id),opts),id);
+  }
+  assert.equal(getWasmCallCount('auto_rank_fields'), before+GOALS.length);
+});
+
+test('automatic owner ties reorder the display only inside an executable non-overlapping window', () => mode('auto', () => {
+  const start = 0x120000000n, second = start+32n, last = second+32n;
+  const region = {vmAddr:start,size:128n,exec:true};
+  const funcs = BigUint64Array.of(start,second,last);
+  const symbols = {funcs,functionCount:3,funcEnds:new BigUint64Array(3),
+    functionRegions:[{start,end:start+128n}],
+    nextFunctionStart:a => funcs[funcs.indexOf(a)+1], isFunctionStart:a => funcs.includes(a)};
+  const program = {symbols,regions:[region],functionRange:a => ({start:a,end:null}),
+    callersOf:() => [],callCountOf:() => 0,
+    statsOf:a => ({covered:true,ret:1,numeric:a===second?1:0,load:1,store:1})};
+  const opts = {symbols,program,region,classOwners:new Map([[start,'InventoryLedger'],[second,'InventoryLedger']]),
+    strings:[],goal:goalFromPreset('item'),limit:1};
+  for (const overlap of [false,true]) {
+    symbols.funcEnds[0] = overlap ? last : 0n;
+    const result = rankCandidates({...opts,autoWasm:true});
+    assert.deepEqual(result, mode('js', () => rankCandidates(opts)));
+    assert.equal(result.candidates[0].addr,overlap?start:second);
+    assert.equal(result.semanticCandidates[0].addr,start);
+  }
+}));
+
+test('large automatic labels retain exact native ordering and sample the same 1200 references', () => {
+  const strings = Array.from({length:1401},(_,i) => ({text:'coin '+i,addr:BigInt(i)}));
+  const run = autoWasm => {
+    const refs = [];
+    const program = {functionsReferencing:(addr,span) => { refs.push([addr,span]); return []; }};
+    const result = rankCandidates({strings,program,goal:goalFromPreset('money'),autoWasm});
+    return {result,refs};
+  };
+  const actual = mode('auto', () => run(true));
+  assert.deepEqual(actual,mode('js', () => run(false)));
+  assert.equal(actual.refs.length,1200);
+  assert.equal(actual.result.matchedStringsComplete,false);
+});
+
+test('automatic function evidence rejects diagnostic and resource names in native code and keeps the most exclusive labels', async () => {
+  const {autoFunctions,autoLocationSeeds} = await import('../js/analysis/auto-function-wasm.js');
+  const {exclusiveLR} = await import('../js/evidence.js');
+  const texts = ['<TAG> ERROR score', 'score.png', 'bad.cpp:48', 'score[index]', '使いますか？',
+    'https://a/b', 'Warning: %d', 'void updateScore(int)', 'SIGNAL(score(int))', '1counter()',
+    '-[Player score]', '/score[i]/g', 'score = %d', '%%d', 'Score: %d', 'ポイント × %1$#x',
+    '得点を計算', '得点を表示します', 'assertion failed', 'score / 10', 'Coin count', '[tag] Score %d'];
+  const calls = getWasmCallCount('auto_function_labels');
+  const api = autoFunctions({functionCount:1000}, goalFromPreset('score'), []);
+  for (const text of texts) {
+    const c = api.build({addr:1n,strings:[{text,users:1,score:1}]});
+    assert.equal(c.evidence[0]?.lr || 0,exclusiveLR(1000,1,1,text),text);
+  }
+  const strings = ['Score 1','Score 2','Score 1','Score 3','Score 4','Score 5']
+    .map((text,i) => ({text,users:i===0?2:1,score:1}));
+  const hit = api.build({addr:1n,strings,name:'addScore',reasons:[
+    {code:'numeric',points:13},{code:'numeric',points:15},{code:'ignored',points:50},
+  ]});
+  assert.deepEqual(hit.evidence.map(e => e.detail?.text || e.code),
+    ['fn-numeric','Score 2','Score 3','Score 4','Score 5','fn-name-exact']);
+  assert.equal(getWasmCallCount('auto_function_labels'),calls+texts.length+1);
+  const ranked = ['system','ads','crypto','purchase','analytics','ui','test',null,null,null,null,null,null,null,null,null]
+    .map((kind,i) => ({addr:BigInt(i),vendor:kind?{kind}:null}));
+  for (const {id} of GOALS) {
+    assert.deepEqual(autoLocationSeeds(goalFromPreset(id),ranked),
+      ranked.filter(c => !vendorConflicts(id,c.vendor)).slice(0,8),id);
+  }
+  assert.throws(() => mode('js', () => api.build({addr:1n,strings})),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('automatic caller expansion preserves proven edges, write priority, hop attenuation, duplicate suppression and partial reasons', async () => {
+  const {pinpointFunction} = await import('../js/pinpoint/location-function.js');
+  const {autoEvidence} = await import('../js/analysis/auto-fusion-wasm.js');
+  const base = 0xf000000000000000n;
+  const ranked = [{addr:base,name:'addScore',strings:[{text:'Score: %d',users:1,score:1}],
+    reasons:[{code:'string-ref',points:24,detail:{text:'Score: %d'}}]}];
+  const program = {
+    callersOf:addr => [addr,addr+1n,{addr:addr+2n,kind:'tail',site:addr+7n}],
+    indirectCallersOf:addr => [{addr:addr+3n,kind:'address-taken'},{addr:addr+2n,kind:'candidate'}],
+    functionRange:start => ({start,end:start+4n}),
+    statsOf:start => ({total:4,store:0,atomic:Number(start%3n===0n)}),
+  };
+  const before = getWasmCallCount('auto_function');
+  const view = r => [r.verdict,r.completeness,r.candidates.map(c => [c.addr,c.hop,c.edgeKind,c.hasWriteStats,
+    c.isStringRelay,c.hasExpandedCallers,c.evidence.map(e => [e.code,e.strength,e.lr,e.detail])])];
+  for (const {id} of GOALS) {
+    const opts = {ranked,program,callerNodeBudget:5,goal:goalFromPreset(id),limit:20,
+      shapeIndex:{byGoal:()=>[]},autoEvidence};
+    const actual = await pinpointFunction({...opts,autoWasm:true});
+    assert.deepEqual(view(actual),view(await pinpointFunction(opts)),id);
+    assert.equal(actual.candidates.length,6);
+    assert.equal(actual.partialReason,'caller-node-budget');
+    assert.equal(actual.candidates.find(c => c.addr===base+2n).edgeKind,'tail');
+  }
+  assert.ok(getWasmCallCount('auto_function')>before);
+});
+
+test('automatic VA-locality expansion sorts full-width addresses and stops after two unrelated named symbols', async () => {
+  const {pinpointFunction} = await import('../js/pinpoint/location-function.js');
+  const {autoEvidence} = await import('../js/analysis/auto-fusion-wasm.js');
+  const base = 0xdeadbeeffffff800n;
+  const offsets = [2048n,-2048n,1024n,0n,3072n,4096n,5120n];
+  const opts = {goal:goalFromPreset('score'),autoEvidence,shapeIndex:{byGoal:()=>[]},
+    ranked:[{addr:base,name:'Score',reasons:[{code:'name-match',points:18}]}],
+    symbols:{functionStarts:offsets.map(d => base+d),nameAt:a => [2048n,4096n].includes(a-base)?'Other':null},
+    program:{functionRange:start => ({start,end:start+(start===base?16n:1024n)}),calleesOf:()=>[base]}};
+  const before = getWasmCallCount('auto_function_local');
+  const actual = await pinpointFunction({...opts,autoWasm:true});
+  const manual = await pinpointFunction(opts);
+  const view = r => r.candidates.map(c => [c.addr,c.evidence.map(e => [e.code,e.strength,e.detail])]);
+  assert.deepEqual(view(actual),view(manual));
+  assert.equal(actual.candidates.length,4);
+  assert.ok(!actual.candidates.some(c => c.addr===base+5120n));
+  assert.equal(getWasmCallCount('auto_function_local'),before+1);
+});
+
+test('automatic ranking samples globally across transfer boundaries and resolves distant symbol aliases before capping', async () => {
+  const {pick,makePick} = await import('../js/analysis/auto-rank-score.js');
+  const before = getWasmCallCount('auto_rank_sample');
+  const n = 110001;
+  const match = {effectiveScore:1,score:1,diagFactor:1,flags:5};
+  const rows = Array.from({length:n},(_,i) => {
+    const a = BigInt((i*371)%n);
+    return makePick(a,a,'coin',match,i);
+  });
+  rows.push({...rows[3]});
+  const labels = pick(rows,0,128);
+  assert.equal(labels.all.length,n);
+  assert.equal(labels.selected.length,1200);
+  assert.equal(labels.capped,true);
+  for (let i=0;i<n;++i) assert.equal(labels.all[i].addr,BigInt(i));
+  for (let i=0;i<1200;++i) {
+    const expected=i<600?i:600+Math.floor(((i-600)*2+1)*(n-600)/1200);
+    assert.equal(labels.selected[i].addr,BigInt(expected));
+  }
+  const symbols = Array.from({length:600},(_,i) => {
+    const a=BigInt(i);
+    return makePick(a,a,'x'.repeat(8000)+String(i).padStart(3,'0'),match,i,i===599?1:0);
+  });
+  symbols.push(makePick(9999n,500n,'Coin',{...match,score:2},500));
+  const ranked = pick(symbols,1,0);
+  assert.equal(ranked.selected.length,401);
+  assert.equal(ranked.selected[0].addr,9999n);
+  assert.equal(ranked.selected[0].weight,50);
+  assert.equal(ranked.selected.at(-1).addr,599n);
+  assert.equal(getWasmCallCount('auto_rank_sample'),before+2);
+});
+
+test('automatic RTTI keeps inherited slots, pure virtual holes and shared owners in the native index', async () => {
+  const {resolveStrippedCxxRtti} = await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase = 0x100000000n, dataVa = imageBase+0x20000n;
+  const dataBytes = new Uint8Array(2048), dv = new DataView(dataBytes.buffer);
+  const bind = 1n<<63n;
+  const vtables = ['4Base','7Derived','5Other'].map((name,i) => {
+    const offset = 32*i;
+    dataBytes.set(new TextEncoder().encode(name),offset);
+    dv.setBigUint64(256+offset,bind|1n,true);
+    dv.setBigUint64(264+offset,0x20000n+BigInt(offset),true);
+    if (i===1) dv.setBigUint64(272+offset,0x20100n,true);
+    dv.setBigUint64(512+offset,i===2?0x2020n:0x2010n,true);
+    dv.setBigUint64(520+offset,bind|64n,true);
+    dv.setBigUint64(528+offset,i===0?0x2040n:0x2020n,true);
+    return {va:dataVa+BigInt(512+offset),entryCount:3,hasRtti:true,rttiVa:dataVa+BigInt(256+offset),encoding:'chained_offset'};
+  });
+  const opts = {imageBase,dataVa,dataBytes,vtables,textLo:imageBase+0x1000n,textHi:imageBase+0x4000n,pointerFormat:6};
+  const domains = ['auto_rtti_type','auto_rtti_name','auto_rtti_bases','auto_rtti_slots','auto_rtti_index','auto_rtti_owners'];
+  const counts = domains.map(getWasmCallCount);
+  const manual = resolveStrippedCxxRtti(opts);
+  const actual = resolveStrippedCxxRtti({...opts,autoWasm:true});
+  assert.deepEqual(actual.classes.map(c => [c.className,c.baseClassNames,c.methods]),
+    manual.classes.map(c => [c.className,c.baseClassNames,c.methods]));
+  assert.equal(actual.byFunction.get(imageBase+0x2010n).primaryOwner,'Base');
+  assert.equal(actual.byFunction.get(imageBase+0x2040n).slotIndex,2);
+  assert.deepEqual(actual.byFunction.get(imageBase+0x2020n).sharedOwners,['Derived','Other']);
+  for (const [i,d] of domains.entries()) assert.ok(getWasmCallCount(d)>counts[i],d);
+  assert.throws(() => mode('js', () => resolveStrippedCxxRtti({...opts,autoWasm:true})),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('automatic vtable scanner carries ADRP over a chunk boundary, then clears it for the next function', async () => {
+  const {resolveVtableRefOwners} = await import('../js/analysis/cxx/vtable-ref-resolver.js');
+  const boundary = 256*1024;
+  const textVa = 0x100000000n, second = textVa+BigInt(boundary+4);
+  const codeBytes = new Uint8Array(boundary+8), dv = new DataView(codeBytes.buffer);
+  const va = textVa+BigInt(boundary-4096+256);
+  dv.setUint32(boundary-4,0x90000008,true); // ADRP x8, current page
+  dv.setUint32(boundary,0x91040109,true); // ADD x9, x8, #256
+  dv.setUint32(boundary+4,0x91040109,true);
+  const opts = {autoWasm:true,codeBytes,textVa,functions:[second,textVa,second],
+    cxxRtti:{classes:[{className:'Wallet',vtableVas:[{va}]}],byFunction:new Map()}};
+  const before = getWasmCallCount('auto_vtable_refs');
+  const result = resolveVtableRefOwners(opts);
+  assert.deepEqual([...result.addedByFunction.keys()],[textVa]);
+  assert.equal(result.addedByFunction.get(textVa).primaryOwner,'Wallet');
+  assert.ok(getWasmCallCount('auto_vtable_refs')>=before+3);
+  assert.throws(() => mode('js', () => resolveVtableRefOwners(opts)),{code:'AUTO_WASM_REQUIRED'});
+});

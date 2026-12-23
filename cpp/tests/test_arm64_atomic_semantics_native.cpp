@@ -27,6 +27,18 @@ std::string emit(const uint32_t* words, uint32_t n, const char* name, bool exclu
   in.name = name;
   in.name_len = static_cast<uint32_t>(std::strlen(name));
   in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+  if (exclusive) {
+    // Display publishes the same access as a named helper with the loss flag.
+    IrV2Result shown{};
+    assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &shown) == HEX_OK);
+    assert(shown.validate.unhandled_op_count != 0u);
+    assert((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    const std::string text(shown.text, shown.text_len);
+    assert(text.find("/* unresolved: __hex_ldxr/stxr/clrex") != text.npos);
+    out_arena.init_fixed(output, sizeof(output));
+    scratch_arena.init_fixed(scratch, sizeof(scratch));
+    in.output_intent = IrV2OutputIntent::Recompile;
+  }
   IrV2Result out{};
   const HexStatus status = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &out);
   assert(status == (exclusive ? HEX_ERR_UNSUPPORTED : HEX_OK));

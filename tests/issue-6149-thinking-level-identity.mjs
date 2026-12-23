@@ -49,7 +49,7 @@ const base = {
   try {
     const response = await worker.fetch(new Request('https://example.test/api/gemini', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
       body: JSON.stringify({ ...base, thinkingLevel: 'minimal' }),
     }), {
       GEMINI_API_KEY: 'test-key',

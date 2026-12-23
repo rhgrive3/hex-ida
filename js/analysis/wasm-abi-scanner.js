@@ -4,6 +4,7 @@
  * compatibility fallback) and 1:1 parity JS fallback.
  */
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -647,5 +648,6 @@ export function inferArm64Abi(bytes, opts = {}) {
     }
   }
 
+  if (opts?.autoWasm) autoWasmRequired('abi_scanner', 'hex_infer_arm64_abi');
   return inferArm64AbiJs(u8, truncated);
 }

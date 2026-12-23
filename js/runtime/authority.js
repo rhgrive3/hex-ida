@@ -114,6 +114,7 @@ const OBSERVATION_BOXED_BINARY_MAX_BYTES = 64 * 1024;
 const CANONICAL_BINARY_ENCODING = 'base64-chunks-v1';
 const TRUSTED_CANONICAL_BINARY_INFO = new WeakMap();
 
+/** @param {{ signal?: unknown, isCancelled?: unknown, deadlineAt?: unknown, now?: unknown, [key: string]: unknown }} [options] */
 function createObservationWorkControl(options = {}) {
   if (options == null) options = {};
   if (typeof options !== 'object' || Array.isArray(options)) throw new TypeError('runtime-observation-work-options-invalid');
@@ -900,6 +901,9 @@ function runtimeReceiptReason(receipt, canonical, providerProfileId, targetProfi
   return null;
 }
 
+/**
+ * @param {Record<string, any>} [options]
+ */
 export function runtimeProfileSupport({
   binding,
   providerProfileId = null,

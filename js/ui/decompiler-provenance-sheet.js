@@ -53,7 +53,7 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     }
     const snapshot = await api.snapshot({ signal:controller.signal });
     if (!isCurrent()) return sheet;
-    const query = await api.decompile(snapshot, address, { signal:controller.signal });
+    const query = await api.decompile(snapshot, address, { signal:controller.signal, globalDataDisplay:true });
     if (!isCurrent()) return sheet;
     if (query?.completeness === 'unsupported' || query?.value == null) {
       status.textContent = pick(

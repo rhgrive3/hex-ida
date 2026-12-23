@@ -15,6 +15,7 @@ const DEFAULT_HYDRATION_SETTLE_MS = 240;
 const DEFAULT_HYDRATION_TIMEOUT_MS = 6000;
 
 export class WorkerChatController {
+  /** @param {Record<string, any>} [opts] */
   constructor({
     adapter,
     router,

@@ -65,11 +65,13 @@ export async function analyzeModelAt(app, address, end = null, options = {}) {
   const fn = sym && sym.functionCount ? sym.functionAt(addr) : null;
   const start = fn ? fn.start : addr;
   if (!containsAddress(region, start)) return null;
+  const vmAddr = BigInt(region.vmAddr);
+  const regionSize = BigInt(region.size);
   const step = BigInt(instructionBytes(app));
-  if (step !== 4n || (start - region.vmAddr) % step !== 0n) return null;
-  const startRow = Number((start - region.vmAddr) / step);
-  const totalRows = Number(region.size / step);
-  const regionEnd = region.vmAddr + region.size;
+  if (step !== 4n || (start - vmAddr) % step !== 0n) return null;
+  const startRow = Number((start - vmAddr) / step);
+  const totalRows = Number(regionSize / step);
+  const regionEnd = vmAddr + regionSize;
   const provenEnd = fn?.end == null ? null : toBigInt(fn.end);
   const requestedEnd = toBigInt(end);
   let boundedEnd = provenEnd;
@@ -173,6 +175,7 @@ export function createHexAIContext(app) {
       const offset = nonNegativeOffset(options.offset);
       const rows = await app.ensureStrings();
       const q = String(query || '').toLowerCase();
+      /** @type {any} */
       const out = [];
       let matches = 0;
       for (const row of rows || []) {
@@ -193,6 +196,7 @@ export function createHexAIContext(app) {
       try { await app.ensureRecognition?.({maxFunctions:350000,knowledgeLimit:512}); } catch {}
       const ranked=app.recognition?.records || [];
       if(ranked.length){
+        /** @type {any} */
         const out=[]; let matches=0;
         for(const item of ranked){
           const name=String(item.name||item.originalName||'');
@@ -215,7 +219,9 @@ export function createHexAIContext(app) {
       }
       const sym = app.symbols;
       if (!sym || !Array.isArray(sym.names)) return [];
-      const maxScan=Math.min(sym.names.length,1_000_000), out=[]; let matches=0;
+      const maxScan=Math.min(sym.names.length,1_000_000);
+      /** @type {any} */
+      const out=[]; let matches=0;
       for (let i = 0; i < maxScan; i++) {
         const name = String(sym.names[i] || '');
         if (q && !name.toLowerCase().includes(q)) continue;
@@ -265,7 +271,7 @@ export function createHexAIContext(app) {
       return false;
     },
     runtime: {
-      getObservations({ functionAddress, limit = 100 } = {}) {
+      getObservations(/** @type {{ functionAddress?: any, limit?: number }} */ { functionAddress, limit = 100 } = {}) {
         const addr = toBigInt(functionAddress);
         const boundedLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
         const results = boundedLimit === 0 ? [] : runtimeEvidenceForApp(app, addr).slice(-boundedLimit);
@@ -298,8 +304,8 @@ function pseudocode(app, model, addr, nameOf) {
   return decompile(model, {
     name: nameOf(addr),
     addr,
-    rowOfAddress: (a) => (region && a != null && containsAddress(region, a) ? Number((a - region.vmAddr) / BigInt(instructionBytes(app))) : null),
-    addrOfRow: (row) => (region ? region.vmAddr + BigInt(row) * BigInt(instructionBytes(app)) : null),
+    rowOfAddress: (a) => (region && a != null && containsAddress(region, a) ? Number((BigInt(a) - BigInt(region.vmAddr)) / BigInt(instructionBytes(app))) : null),
+    addrOfRow: (row) => (region ? BigInt(region.vmAddr) + BigInt(row) * BigInt(instructionBytes(app)) : null),
     symbolFor: (a) => app.symbols?.nameAt?.(a) || null,
     objcModel: app.objcModel || null,
     objcRuntimeIndex: app.objcRuntime || null,

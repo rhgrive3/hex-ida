@@ -9,6 +9,7 @@ const HEX_EMIT_FLAG_NONE = 0;
 const HEX_EMIT_FLAG_JS_PARITY = 1;
 const HEX_EMIT_FLAG_DISABLE_IR_PIPELINE = 2;
 const HEX_EMIT_FLAG_SWIFT_ABI = 16;
+const HEX_EMIT_FLAG_RECOMPILE_C = 1 << 9;
 
 const TIER = {
   NONE: -1,
@@ -190,7 +191,8 @@ test('tier telemetry resets to NONE (-1) on invalid input and when IR pipeline i
   assert.equal(ok2.status, HEX_OK);
   assert.equal(ok2.tier, TIER.PASS_IR_PIPELINE);
 
-  const unsup = decompile(ex, [0xd4000001, 0xd65f03c0]);
+  // Recompile stays fail-closed; Display may show SVC as a marked unresolved call.
+  const unsup = decompile(ex, [0xd4000001, 0xd65f03c0], { flags: HEX_EMIT_FLAG_RECOMPILE_C });
   assert.notEqual(unsup.status, HEX_OK);
   assert.equal(unsup.tier, TIER.NONE);
 

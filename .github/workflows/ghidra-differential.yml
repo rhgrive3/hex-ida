@@ -51,6 +51,7 @@ on:
       - 'js/core/identity/**'
       - 'js/core/wasm-telemetry.js'
       - 'js/core/wasm-scratch.js'
+      - 'js/core/wasm-auto-batch.js'
       - 'js/expr.js'
       - 'js/i18n.js'
       - 'js/ir-base.js'

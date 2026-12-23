@@ -5,6 +5,7 @@
  * Classic worker (not a module) because capstone.js is a UMD bundle that has
  * to come in through importScripts(). It loads on the first disassembly.
  */
+/// <reference path="./types/globals.d.ts" />
 'use strict';
 
 importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js');
@@ -1628,6 +1629,46 @@ function arm64ObjectBranchRelocationSites(info, region) {
   return bySection.get(JSON.stringify([region.segment || '', region.section || ''])) ?? null;
 }
 
+// Matches the high bits of the event header in function_discovery.cpp.
+const DISCOVERY_PROLOGUE = 1 << 24, DISCOVERY_TERMINAL = 1 << 25;
+const DISCOVERY_INTERIOR_FRAME = 1 << 26, DISCOVERY_RESTORED_PAIR = 1 << 27;
+const DISCOVERY_RESTORED_FRAME = 1 << 28, DISCOVERY_RESTORED_SP = 1 << 29;
+
+// REG-DISCOVERY-WINDOW (wasm-function-discovery.test.mjs). Each sparse
+// record has a packed index/kind/flags word followed by a signed branch
+// displacement. Retry just the current batch on engine failure. All sets,
+// budgets and open instruction windows stay with this request.
+function* functionDiscoveryBatches(bridge, block, count, evidence) {
+  const limit = bridge?.wasmArm64FunctionDiscovery && bridge.DISCOVERY_SCAN_WORDS > 0
+    ? bridge.DISCOVERY_SCAN_WORDS : 0;
+  for (let base = 0; base < count;) {
+    const end = limit ? Math.min(count, base + limit) : count;
+    const events = limit ? bridge.wasmArm64FunctionDiscovery(block.subarray(base * 4, end * 4), evidence) : null;
+    yield { base, events, length: events ? events.length / 2 : end - base };
+    base = end;
+  }
+}
+
+// Keep source positions, not just addresses. A gap terminates a vtable
+// or adjacent image-offset run, even when it crosses a WASM batch.
+function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, format = 0) {
+  const stride = kind === 0 ? 8 : 4;
+  const size = bytes.byteLength - bytes.byteLength % stride;
+  const chunk = bridge?.wasmArm64FunctionMetadata && bridge.DISCOVERY_SCAN_WORDS >= 2
+    ? (bridge.DISCOVERY_SCAN_WORDS & ~1) * 4 : 0;
+  for (let base = 0; base < size;) {
+    const end = chunk ? Math.min(size, base + chunk) : size;
+    const offsets = chunk ? bridge.wasmArm64FunctionMetadata(bytes.subarray(base, end),
+      field + BigInt(base), image, lo, hi, kind, Number(format)) : null;
+    if (offsets) {
+      for (const offset of offsets) yield base + offset;
+    } else {
+      for (let p = base; p < end; p += stride) yield p;
+    }
+    base = end;
+  }
+}
+
 async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope) {
   const region = windowScope?.region ?? regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
@@ -1719,6 +1760,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
    * internal labels.  Keep them separate until instruction-level evidence has
    * had a chance to confirm them.
    */
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
   const dataCandidates = new Set();
   if (slice && imageBase != null) {
     if (validCache && validCache.dataPointers != null) {
@@ -1735,7 +1777,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
         try {
           const buf = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch);
           const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          for (let p = 0; p + 8 <= buf.byteLength; p += 8) {
+          for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0, slice.info?.pointerFormat)) {
             const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase, slice.info?.pointerFormat ?? null);
             if (t == null || t < lo || t >= hi || (t & 3n)) continue;
             if (dataCandidates.size < cap) addAux(dataCandidates, t);
@@ -1751,7 +1793,6 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
   let prevWasRet = false;
   let prevKind = null;
   let prevWord = null;
-  let prevPc = null;
   let prevWasNoreturnCall = false;
 
   /*
@@ -1793,61 +1834,67 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
     const dv = new DataView(blk.buffer, blk.byteOffset, words * 4);
-    for (let i = 0; i < words; i++) {
-      const w = dv.getUint32(i * 4, true);
-      const pc = region.vmAddr + BigInt(pos + i * 4);
-      const currentKind = Words.classifyWord(w);
+    for (const { base, events, length } of functionDiscoveryBatches(bridge, blk, words, false)) {
+      if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
+      for (let row = 0; row < length; row++) {
+        const header = events ? events[row * 2] : 0;
+        const i = base + (events ? header & 0xffff : row);
+        const w = dv.getUint32(i * 4, true);
+        const pc = region.vmAddr + BigInt(pos + i * 4);
+        const currentKind = events ? (header >>> 16) & 255 : Words.classifyWord(w);
+        const prologue = events ? !!(header & DISCOVERY_PROLOGUE) : looksLikePrologue(w);
 
-      if (dataCandidates.has(pc) && prevWord != null && Words.isBr(prevWord) &&
-          !looksLikePrologue(w) && !Words.isBranchImm(w) && !Words.isRet(w)) {
-        addAux(indirectFallthroughData, pc);
-      }
+        if (prevWord != null && Words.isBr(prevWord) && dataCandidates.has(pc) &&
+            !prologue && !Words.isBranchImm(w) && !Words.isRet(w)) {
+          addAux(indirectFallthroughData, pc);
+        }
 
-      /* Fill the 2nd/3rd instruction of recently opened tiny-function windows. */
-      for (let q = pendingWindows.length - 1; q >= 0; q--) {
-        const c = pendingWindows[q];
-        const d = pc - c.addr;
-        if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; }
-        else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; pendingWindows.splice(q, 1); }
-        else if (d > 8n) pendingWindows.splice(q, 1);
-      }
+        /* Fill the 2nd/3rd instruction of recently opened tiny-function windows. */
+        for (let q = pendingWindows.length - 1; q >= 0; q--) {
+          const c = pendingWindows[q];
+          const d = pc - c.addr;
+          if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; }
+          else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; pendingWindows.splice(q, 1); }
+          else if (d > 8n) pendingWindows.splice(q, 1);
+        }
 
-      if (prevWasEnd && looksLikePrologue(w) && found.size < cap) found.add(pc);
-      if (prevWasRet) beginWindow(postRet, pc, w, currentKind);
-      else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBranchImm(prevWord)) {
-        beginWindow(postBranch, pc, w, currentKind);
-      } else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBr(prevWord)) {
-        beginWindow(postIndirectBranch, pc, w, currentKind);
-      } else if (prevKind === Words.KIND.TRAP) {
-        beginWindow(postTrap, pc, w, currentKind);
-      }
-      if (prevWasNoreturnCall && looksLikePrologue(w)) {
-        if (reserveAux()) postNoreturn.push(pc);
-      }
+        if (prevWasEnd && prologue && found.size < cap) found.add(pc);
+        if (prevWasRet) beginWindow(postRet, pc, w, currentKind);
+        else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBranchImm(prevWord)) {
+          beginWindow(postBranch, pc, w, currentKind);
+        } else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBr(prevWord)) {
+          beginWindow(postIndirectBranch, pc, w, currentKind);
+        } else if (prevKind === Words.KIND.TRAP) {
+          beginWindow(postTrap, pc, w, currentKind);
+        }
+        if (prevWasNoreturnCall && prologue) {
+          if (reserveAux()) postNoreturn.push(pc);
+        }
 
-      if (Words.isCondBranch(w)) {
-        const t = Words.condBranchTarget(w, pc);
-        if (t != null && t >= lo && t < hi) addAux(conditionalTargets, t);
-      }
+        if (Words.isCondBranch(w)) {
+          const t = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.condBranchTarget(w, pc);
+          if (t != null && t >= lo && t < hi) addAux(conditionalTargets, t);
+        }
 
-      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
-        const t = Words.branchImm26(w, pc);
-        if (t != null && t >= lo && t < hi) addAux(directBranchTargets, t);
-      }
+        if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
+          const t = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.branchImm26(w, pc);
+          if (t != null && t >= lo && t < hi) addAux(directBranchTargets, t);
+        }
 
-      // bl の飛び先
-      let callTarget = null;
-      if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
-        callTarget = Words.branchImm26(w, pc);
-        if (callTarget != null && callTarget >= lo && callTarget < hi && found.size < cap) found.add(callTarget);
-      }
+        // bl の飛び先
+        let callTarget = null;
+        if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
+          callTarget = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.branchImm26(w, pc);
+          if (callTarget != null && callTarget >= lo && callTarget < hi && found.size < cap) found.add(callTarget);
+        }
 
-      prevWasRet = Words.isRet(w);
-      prevWasEnd = Words.looksLikeEnd(w) || Words.isBr(w) || currentKind === Words.KIND.TRAP;
-      prevWasNoreturnCall = callTarget != null && noreturnTargets.has(callTarget);
-      prevKind = currentKind;
-      prevWord = w;
-      prevPc = pc;
+        prevWasRet = Words.isRet(w);
+        prevWasEnd = events ? !!(header & DISCOVERY_TERMINAL) : Words.looksLikeEnd(w) || Words.isBr(w) || currentKind === Words.KIND.TRAP;
+        prevWasNoreturnCall = callTarget != null && noreturnTargets.has(callTarget);
+        prevKind = currentKind;
+        prevWord = w;
+      }
+      if (base + bridge?.DISCOVERY_SCAN_WORDS < words) await maybeYield();
     }
     pos += words * 4;
     scanProgress(requestId, epoch, pos, total, found.size);
@@ -2602,11 +2649,20 @@ const AMT_NONE = 0, AMT_FIELD = 1, AMT_IMM = 2, AMT_CALL = 3;
 
 const MAX_SHAPE_EVENTS = 200_000;
 
-async function scanValueShapes({ regionId, requestId, epoch }) {
+async function scanValueShapes({ regionId, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const total = Number(region.size);
 
+  if (autoWasm) {
+    const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
+    return globalThis.HexScanCore.scanValueShapesChunk({
+      region, chunkStart: 0, chunkEnd: total, autoWasm: true, bridge,
+      readBlock: (pos, length) => readRange(region.fileOffset + BigInt(pos), length),
+      isCancelled: () => cancelled(requestId, epoch),
+      onProgress: (done, all, count) => scanProgress(requestId, epoch, done, all, count),
+    });
+  }
   const evAddr = new BigUint64Array(MAX_SHAPE_EVENTS);
   const evDisp = new Int32Array(MAX_SHAPE_EVENTS);
   const evAmtDisp = new Int32Array(MAX_SHAPE_EVENTS);
@@ -2898,10 +2954,10 @@ if (n >= MAX_SHAPE_EVENTS) capped = true;
  * ベースレジスタが本当に self かどうかまでは、ここでは判定しない
  * （それは呼び出し側が、その関数がどのクラスのメソッドかで絞る）。
  */
-async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch }) {
+async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
-  const cap = Math.min(Number(limit) || 2000, 4000);
+  const cap = autoWasm ? 0 : Math.min(Number(limit) || 2000, 4000);
   const total = Number(region.size);
 
   /*
@@ -2922,12 +2978,31 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   if (!wanted.size) return { results: [], groups: {}, cancelled: false, capped: false, complete: true };
 
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
+  const slots = autoWasm ? Array.from(wanted.values()) : null;
+  const state = slots ? new Uint32Array(6 + 4 * slots.length) : null;
+  function nativeQuery(words) {
+    const rows = bridge?.wasmScanArm64FieldMatches?.(words, state);
+    if (!rows) throw new Error('AUTO_WASM_REQUIRED: fieldAccess');
+    return rows;
+  }
+  if (state) {
+    const values = new Float64Array(state.buffer);
+    values[0] = Number(limit);
+    for (let i = 0; i < slots.length; i++) {
+      const { want, size } = slots[i];
+      values[3 + 2 * i] = size;
+      // Never truncate a 64-bit request onto an unrelated displacement.
+      state[8 + 4 * i] = BigInt.asIntN(32, want) === want ? Number(want) : 0x80000000;
+    }
+    nativeQuery(new Uint32Array());
+  }
   const allFull = () => {
+    if (state) return !!state[4];
     for (const s of wanted.values()) if (s.out.length < cap) return false;
     return true;
   };
 
-  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
   let found = 0;
   function collectAccess(byteOff, mem) {
     const hasPairElement = mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0;
@@ -2972,6 +3047,20 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     const step = bridge?.VALUE_SCAN_WORDS || words;
     for (let off = 0; off < words; off += step) {
       const part = block.subarray(off, off + step);
+      if (state) {
+        const rows = nativeQuery(part);
+        for (let j = 0; j < rows.length; j += 3) {
+          const byteOff = pos + (off + rows[j + 1]) * 4, flags = rows[j + 2];
+          slots[rows[j]].out.push({
+            row: byteOff / 4, addr: region.vmAddr + BigInt(byteOff),
+            kind: flags & 256 ? 'load' : 'store', base: flags & 31, size: flags >>> 16,
+            atomic: !!(flags & 1024), rmw: !!(flags & 512),
+          });
+        }
+        found = state[2];
+        if (state[4]) break;
+        continue;
+      }
       const events = bridge?.wasmScanArm64Values?.(part);
       if (events) {
         for (let j = 0; j < events.length; j += 4) {
@@ -2996,7 +3085,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     scanProgress(requestId, epoch, pos, total, found);
     await yieldToQueue();
   }
-  const capped = Array.from(wanted.values()).some((s) => s.out.length >= cap);
+  const capped = state ? !!state[5] : Array.from(wanted.values()).some((s) => s.out.length >= cap);
   const complete = pos >= total && !capped;
   return { results: firstOf(), groups: groupsOf(), cancelled: false, capped, complete };
 

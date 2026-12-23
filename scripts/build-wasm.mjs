@@ -105,6 +105,9 @@ const HEX_ENGINE_CPP_SRCS = [
   'cpp/src/abi/arm64_abi_classifier.cpp',
   'cpp/src/abi/arm64_abi_wasm_bridge.cpp',
   'cpp/src/decompiler/ir/arm64_decode.cpp',
+  'cpp/src/decompiler/ir/arm64_callee_reads.cpp',
+  'cpp/src/decompiler/ir/ir_frame_display.cpp',
+  'cpp/src/decompiler/ir/ir_global_display.cpp',
   'cpp/src/decompiler/ir/ir_ssa.cpp',
   'cpp/src/decompiler/ir/ir_shadow.cpp',
   'cpp/src/decompiler/ir/ir_call_abi.cpp',
@@ -138,6 +141,30 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/vtable_rtti_scanner.cpp',
   'cpp/src/analysis/vtable_ref_scanner.cpp',
   'cpp/src/analysis/arm64_program_scan.cpp',
+  'cpp/src/analysis/function_discovery.cpp',
+  'cpp/src/analysis/auto_control.cpp',
+  'cpp/src/analysis/auto_fusion.cpp',
+  'cpp/src/analysis/auto_function.cpp',
+  'cpp/src/analysis/auto_shapes.cpp',
+  'cpp/src/analysis/auto_threshold.cpp',
+  'cpp/src/analysis/auto_threshold_sources.cpp',
+  'cpp/src/analysis/auto_role.cpp',
+  'cpp/src/analysis/auto_tiny.cpp',
+  'cpp/src/analysis/auto_structure.cpp',
+  'cpp/src/analysis/auto_tree.cpp',
+  'cpp/src/analysis/auto_xref.cpp',
+  'cpp/src/analysis/auto_rtti.cpp',
+  'cpp/src/analysis/auto_objc.cpp',
+  'cpp/src/analysis/auto_purpose.cpp',
+  'cpp/src/analysis/auto_summary.cpp',
+  'cpp/src/analysis/auto_verify.cpp',
+  'cpp/src/analysis/auto_rank_text.cpp',
+  'cpp/src/analysis/auto_rank_score.cpp',
+  'cpp/src/analysis/auto_rank.cpp',
+  'cpp/src/analysis/auto_evidence.cpp',
+  'cpp/src/analysis/auto_phi.cpp',
+  'cpp/src/analysis/auto_links.cpp',
+  'cpp/src/analysis/auto_recognition.cpp',
   'cpp/src/analysis/func_fingerprint_wasm.cpp',
   'cpp/src/analysis/jumptable_scanner.cpp',
   'cpp/src/analysis/abi_param_scanner.cpp',
@@ -189,8 +216,27 @@ const HEX_ENGINE_OS_SRCS = new Set([
 ]);
 const HEX_ENGINE_OZ_SRC = /^cpp\/src\/(?:decompiler\/|abi\/|targets\/x86_64_(?:decomp|semantic_emit)\.cpp$)/;
 
+// REG-WASM-GZIP-HEADROOM: the callee-argument, bulk auto-analysis and native
+// display work each fit alone, but together reached 1,582,454 gzip bytes
+// against the 1,572,864 cap. These units handle one function, type or user
+// edit per call, so they are built for size too.
+const HEX_ENGINE_OZ_UNITS = new Set([
+  'cpp/src/semantics/resident_ir.cpp',
+  'cpp/src/analysis/mini_arm64_emu.cpp',
+  'cpp/src/analysis/deobf_eval_arm64.cpp',
+  'cpp/src/analysis/field_access_verifier.cpp',
+  'cpp/src/analysis/call_abi_table_wasm.cpp',
+  'cpp/src/analysis/til_engine.cpp',
+  'cpp/src/analysis/type_arena.cpp',
+  'cpp/src/recovery/manual_segment_map.cpp',
+  'cpp/src/recovery/custom_abi_spec.cpp',
+  'cpp/src/recovery/func_chunk_cfg.cpp',
+]);
+
 export function hexEngineUnitOptLevel(rel) {
+  if (HEX_ENGINE_OZ_UNITS.has(rel)) return '-Oz';
   if (HEX_ENGINE_OS_SRCS.has(rel)) return '-Os';
+  if (/^cpp\/src\/analysis\/auto_(control|fusion|function|tree|xref|rtti|objc|shapes|threshold|threshold_sources|role|tiny|structure|purpose|verify|rank_score)\.cpp$/.test(rel)) return '-Oz';
   return HEX_ENGINE_OZ_SRC.test(rel) ? '-Oz' : '-O3';
 }
 

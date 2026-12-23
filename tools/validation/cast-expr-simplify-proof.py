@@ -53,7 +53,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 PROBE_CPP = r'''
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include <string>
 
 #include <hex_core/hex_core.hpp>
 
@@ -61,6 +64,7 @@ PROBE_CPP = r'''
 #include "decompiler/ir/c_printer.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_global_display.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -489,7 +493,86 @@ static void probe_select_shift() {
   }
 }
 
+// REG-NARROW-NOT: an extension reader makes type inference annotate MVN with
+// a narrow type. Feed every integer annotation to the production backend and
+// printer so an annotation can never select the printed operand width.
+static void probe_narrow_not() {
+  static uint8_t out[262144], scratch[262144];
+  for (unsigned display = 0; display <= 1; ++display)
+  for (unsigned w = 32; w <= 64; w += 32)
+  for (unsigned dst = 32; dst <= 64; dst += 32)
+  for (unsigned sb = 8; sb < dst; sb *= 2)
+  for (unsigned sign = 0; sign <= 1; ++sign)
+  for (unsigned ann = 0; ann < 9; ++ann) {
+    hex::Arena oa, sa;
+    oa.init_fixed(out, sizeof(out)); sa.init_fixed(scratch, sizeof(scratch));
+    IrInst ins[4]{};
+    for (unsigned i = 0; i < 3; ++i) {
+      ins[i].src0 = ins[i].src1 = ins[i].src2 = ins[i].mem_token = kNoVal;
+      ins[i].reg_class = REG_CLASS_GP; ins[i].pc = 0x1000 + i*4;
+    }
+    ins[0].op = OP_PARAM; ins[0].width = 64;
+    ins[1].op = OP_NOT; ins[1].width = w; ins[1].src0 = 0;
+    ins[2].op = sign ? OP_SEXT : OP_ZEXT; ins[2].width = dst; ins[2].src0 = 1; ins[2].imm = sb;
+    IrType tys[4] = {IrType::uint_n(64), IrType::unknown(), IrType::unknown(), IrType::unknown()};
+    if (ann) tys[1] = (ann & 1) ? IrType::uint_n(8u << ((ann - 1) / 2)) : IrType::int_n(8u << ((ann - 1) / 2));
+    TypeSource srcs[4]{};
+    IrTypeMap types{}; types.value_count = 3; types.types = tys; types.sources = srcs;
+    uint32_t count = 3;
+    BlockTerm t{}; t.op = TERM_RET; t.val = 2; t.pc = 0x1040;
+    const uint64_t addr = 0x1000;
+    IrCBackendInput it{};
+    it.insts = ins; it.io_inst_count = &count; it.inst_cap = 4; it.types = &types;
+    it.block_terms = &t; it.block_count = 1; it.block_addrs = &addr;
+    IrCBackendConfig cfg{}; cfg.display_abi_gaps = display; cfg.ret_type = CType::u(dst);
+    cfg.printer.emit_function_header = true; cfg.printer.elide_redundant_casts = true;
+    const auto r = run_ir_c_backend(oa, sa, it, cfg);
+    const char* params = r.ok && r.printed.ok ? strstr(r.printed.text, "(uint64_t a1)") : nullptr;
+    const char* ret = params ? strstr(params, "return ") : nullptr;
+    const char* end = ret ? strchr(ret, ';') : nullptr;
+    if (!end) { fprintf(stderr, "narrow NOT missing: %s", r.printed.text ? r.printed.text : ""); return; }
+    printf("NOTEXT %u %u %u %u %u %u | %.*s\n", display, w, dst, sb, sign, ann,
+           (int)(end-ret-7), ret+7);
+  }
+}
+
+// REG-GLOBAL-DISPLAY-SCALE: run the production matcher on `(base)unk_P op k`.
+static void probe_global_fold() {
+  static uint8_t ast[32768], out[262144];
+  const CType bases[] = {CType::u(64), CType::i(64), CType::u(32), CType::ptr_to(CType::u(8)),
+                         CType::ptr_to(CType::i(8)), CType::ptr_to(CType::u(16)), CType::ptr_to(CType::u(64)),
+                         CType::ptr_to(CType::void_t())};
+  const uint64_t pages[] = {0ull, 0x1025D0000ull, 0xFFFFFFFFFFFFF000ull};
+  const uint64_t ks[] = {0ull, 8ull, 2280ull, 4095ull, 0x7fffffffull, 0x80000000ull, 0xfffffff8ull,
+                         0xffffffffffffffe0ull};
+  const char* names[] = {"unk_0", "unk_1025D0000", "unk_FFFFFFFFFFFFF000"};
+  for (unsigned t = 0; t < 8; ++t)
+  for (unsigned p = 0; p < 3; ++p)
+  for (unsigned k = 0; k < 8; ++k)
+  for (unsigned width = 32; width <= 64; width *= 2)
+  for (unsigned form = 0; form < 3; ++form) {  // base + k, k + base, base - k
+    hex::Arena aa, oa;
+    aa.init_fixed(ast, sizeof(ast)); oa.init_fixed(out, sizeof(out));
+    CAstBuilder b(&aa);
+    CExpr* base = b.make_cast(bases[t], b.make_var(names[p], CType::ptr_to(CType::void_t())));
+    CExpr* c = b.make_const_int(ks[k], CType::u(width), false);
+    CExpr* e = form == 1 ? b.make_binary(CBIN_ADD, c, base, bases[t])
+                         : b.make_binary(form == 2 ? CBIN_SUB : CBIN_ADD, base, c, bases[t]);
+    CStmt* ret = b.make_return(e);
+    CFuncAst fn{};
+    fn.name = "f"; fn.ret_type = bases[t]; fn.body = b.make_block(&ret, 1);
+    fold_global_addresses(aa, &fn, nullptr, 0u, nullptr);
+    uint64_t shown = 0;
+    const bool folded = ret->expr->kind == CEXPR_CAST;
+    if (folded) shown = strtoull(std::string(ret->expr->lhs->text.data(), ret->expr->lhs->text.size()).c_str() + 4, nullptr, 16);
+    printf("GLOBAL %u %llu %llu %u %u %d %llu\n", t, (unsigned long long)pages[p], (unsigned long long)ks[k], width,
+           form, folded ? 1 : 0, (unsigned long long)shown);
+  }
+}
+
 int main() {
+  probe_global_fold();
+  probe_narrow_not();
   probe_zero_tests();
   probe_select_shift();
   probe_adds();
@@ -556,6 +639,8 @@ def run_production_probe() -> tuple[
         ROOT / "cpp/src/decompiler/ir/c_printer.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_expr_simplify.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_c_backend.cpp",
+        ROOT / "cpp/src/decompiler/ir/ir_frame_display.cpp",
+        ROOT / "cpp/src/decompiler/ir/ir_global_display.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_ctype_bridge.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_naming.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_structurer.cpp",
@@ -593,7 +678,9 @@ def run_production_probe() -> tuple[
     sext_obs: list[tuple[int, int, int, bool, int]] = []
     negoff_obs: list[tuple[int, str, int, str]] = []
 
+    prove_global_fold([line for line in run.stdout.splitlines() if line.startswith("GLOBAL ")])
     prove_zero_tests([line for line in run.stdout.splitlines() if line.startswith("ZERO ")])
+    prove_narrow_not_extension([line for line in run.stdout.splitlines() if line.startswith("NOTEXT ")])
     prove_word_flags([line for line in run.stdout.splitlines() if line.startswith("WORD ")])
     prove_select_shift([line for line in run.stdout.splitlines() if line.startswith("SHIFT ")])
     prove_adds_projection([line for line in run.stdout.splitlines() if line.startswith("ADDS ")])
@@ -615,6 +702,45 @@ def run_production_probe() -> tuple[
             negoff_obs.append((int(parts[1]), parts[2], int(parts[3]), expr.strip()))
 
     return cast_obs, sext_obs, negoff_obs, ccmp_obs
+
+
+def prove_global_fold(lines):
+    """REG-GLOBAL-DISPLAY-SCALE: page + k is shown as one address."""
+    # Pointee bytes of each probed base; 0: integer base narrower than an address.
+    scale = (1, 1, 0, 1, 1, 2, 8, 1)
+    seen, folded_count, checks = set(), 0, []
+    for line in lines:
+        t, page, k, width, form, folded, shown = map(int, line.split()[1:])
+        seen.add((t, page, k, width, form))
+        expected = t in (0, 3, 4) and form != 2 and k <= 0x7fffffff and page + k < 1 << 64
+        if bool(folded) != expected:
+            raise AssertionError(f"Global fold admission: {line}")
+        if not folded:
+            continue
+        folded_count += 1
+        const = f"((_ zero_extend {64 - width}) ((_ extract {width - 1} 0) (_ bv{k} 64)))"
+        checks.append((line, f"(assert (distinct (bvadd (_ bv{page} 64) (bvmul (_ bv{scale[t]} 64) {const}))"
+                             f" (_ bv{shown} 64)))"))
+    if len(seen) != 8 * 3 * 8 * 2 * 3:
+        raise AssertionError(f"Missing global fold witnesses: {len(seen)}")
+    # Whole admitted domain: for every page and 0 <= k < 2^31 without a carry,
+    # the C sum is the mathematical address, whether the literal is an int or
+    # an unsigned 64-bit constant.
+    domain = ("(declare-const p (_ BitVec 64))\n(declare-const k (_ BitVec 64))\n"
+              "(assert (bvule k #x000000007fffffff))\n(assert (bvule p (bvsub #xffffffffffffffff k)))\n")
+    low = "((_ extract 31 0) k)"
+    exact = "(bvadd ((_ zero_extend 1) p) ((_ zero_extend 1) k))"
+    for ext in ("zero_extend", "sign_extend"):
+        checks.append((f"global {ext}", domain + f"(assert (distinct {exact}"
+                       f" ((_ zero_extend 1) (bvadd p ((_ {ext} 32) {low})))))"))
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"{label}: {verdict}")
+    # Negative control: a uint32_t* base would scale the constant.
+    control = domain + "(assert (distinct (bvadd p k) (bvadd p (bvmul #x0000000000000004 k))))"
+    if run_z3_batch([("global scaled", control)]) != ["sat"]:
+        raise AssertionError("Global fold negative control")
+    print(f"Global addresses: {len(lines)} production witnesses, {folded_count} folded, {len(checks)} UNSAT")
 
 
 def prove_zero_tests(lines):
@@ -647,6 +773,57 @@ def prove_zero_tests(lines):
         if verdict != "unsat":
             raise AssertionError(f"{label}: {verdict}")
     print(f"Zero tests: {len(lines)} production witnesses, {len(checks)} whole-domain UNSAT")
+
+
+def prove_narrow_not_extension(lines):
+    # Evaluate the emitted cast chain with C's integer promotions and prove
+    # it equal to the A64 extension of the W/X NOT for every register value.
+    expected = {(display, w, dst, sb, sign, ann)
+                for display in (0, 1) for w in (32, 64) for dst in (32, 64)
+                for sb in (8, 16, 32) if sb < dst for sign in (0, 1) for ann in range(9)}
+    shape = re.compile(r"((?:\(u?int(?:8|16|32|64)_t\))*)~((?:\(u?int(?:8|16|32|64)_t\))*)a1")
+
+    def casts(text, expr, width, signed):
+        for unsigned, bits in reversed(re.findall(r"\((u?)int(\d+)_t\)", text)):
+            expr = smt_cast(expr, width, signed, int(bits))
+            width, signed = int(bits), not unsigned
+        return expr, width, signed
+
+    def emitted(text, dst):
+        parsed = shape.fullmatch(text)
+        if not parsed:
+            raise AssertionError(f"Unexpected NOT extension shape: {text}")
+        expr, width, signed = casts(parsed[2], "x", 64, False)
+        if width < 32:  # integer promotion to int
+            expr, width, signed = smt_cast(expr, width, signed, 32), 32, True
+        expr, width, signed = casts(parsed[1], f"(bvnot {expr})", width, signed)
+        return smt_cast(expr, width, signed, dst)  # conversion to the return type
+
+    def check(label, text, w, dst, sb, sign):
+        machine = smt_cast(f"(bvnot {smt_cast('x', 64, False, w)})", w, False, sb)
+        machine = smt_cast(machine, sb, bool(sign), dst)
+        return label, f"""
+(declare-const x (_ BitVec 64))
+(assert (distinct {emitted(text, dst)} {machine}))
+"""
+
+    checks = []
+    for line in lines:
+        key, text = line.split(" | ", 1)
+        case = tuple(map(int, key.split()[1:]))
+        if case not in expected:
+            raise AssertionError(f"Unexpected NOT extension witness {case}")
+        expected.remove(case)
+        checks.append(check(f"{case} {text}", text, *case[1:5]))
+    if expected:
+        raise AssertionError(f"Missing {len(expected)} NOT extension witnesses")
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"NOT extension {label}: {verdict}")
+    # Negative control: the S5 text without its narrowing cast must be refuted.
+    if run_z3_batch([check("lost_uxtb", "~(uint32_t)a1", 32, 32, 8, 0)]) != ["sat"]:
+        raise AssertionError("Lost UXTB on NOT was not refuted")
+    print(f"NOT extension: {len(lines)} production witnesses, {len(checks)} whole-domain UNSAT, 1 control SAT")
 
 
 def prove_word_flags(lines):

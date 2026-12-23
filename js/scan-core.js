@@ -204,12 +204,72 @@
         if (mem.pair && mem.reg2 != null) unknown(mem.reg2);
       }
       if (mem.statusReg != null) unknown(mem.statusReg);
-      if ((mem.mode === 'pre' || mem.mode === 'post') && !mem.vector) unknown(mem.base);
+      if ((mem.mode === 'pre' || mem.mode === 'post')) unknown(mem.base); // REG-LOOP-KILL-VECTOR-BASE
       return;
     }
 
     if (Words.writesFpDestination(word, kind)) return;
     if (writesLowReg[kind]) unknown(word & 0x1f);
+  }
+
+  // REG-STAGE1-BATCH (scan-parallel-equivalence): only iterate sparse
+  // boundaries and branch events in JS. A header survives a batch boundary
+  // only if a later edge still needs it. Never share state between jobs.
+  function createLoopScan(bridge, regionVm, ranges, lastEdge, edgeTargets, entries, fullDecode) {
+    const state = new Uint32Array(100);
+    const headers = new Map();
+    const targets = Uint32Array.from(lastEdge.keys()).sort();
+    const sources = edgeTargets.entries();
+    let next = sources.next();
+    let targetIndex = 0;
+    let range = 0;
+    return function scanLoops(words, pos, cancelled) {
+      for (let first = 0; first < words.length; first += 8192) {
+        if (cancelled?.()) return false;
+        const part = words.subarray(first, first + 8192);
+        const lo = pos + first * 4, hi = lo + part.byteLength;
+        while (range < ranges.length && ranges[range].end <= lo) range++;
+        if (range === ranges.length || ranges[range].start >= hi) continue;
+        // Per-word marks: begin / end a function, compare a header
+        // (bits 15..29), save the state before this word (bits 0..14).
+        const marks = new Uint32Array(part.length);
+        for (let r = range; r < ranges.length && ranges[r].start < hi; r++) {
+          const { start, end } = ranges[r];
+          if (start >= lo) marks[(start - lo) / 4] |= 0x80000000;
+          if (end <= hi) marks[(end - lo) / 4 - 1] |= 0x40000000;
+        }
+        const slots = new Map();
+        const checks = [];
+        while (targetIndex < targets.length && targets[targetIndex] < hi) {
+          const target = targets[targetIndex++];
+          slots.set(target, slots.size + 1);
+          marks[(target - lo) / 4] |= slots.size;
+        }
+        while (!next.done && next.value[0] < hi) {
+          const [source, target] = next.value;
+          if (!slots.has(target)) slots.set(target, slots.size + 1);
+          marks[(source - lo) / 4] |= slots.get(target) << 15;
+          checks.push(target);
+          next = sources.next();
+        }
+        const snapshots = new Uint32Array(slots.size * 68);
+        for (const [target, slot] of slots) {
+          if (target < lo) snapshots.set(headers.get(target), (slot - 1) * 68);
+        }
+        const masks = bridge.wasmScanArm64LoopKills(part, regionVm, lo, marks, state, snapshots, checks.length, fullDecode);
+        if (!masks || masks.length !== checks.length) return false;
+        for (const [target, slot] of slots) {
+          if (lastEdge.get(target) < hi) headers.delete(target);
+          else if (target >= lo) headers.set(target, snapshots.slice((slot - 1) * 68, slot * 68));
+        }
+        for (let i = 0; i < checks.length; i++) {
+          if (!masks[i]) continue;
+          const pc = regionVm + BigInt(checks[i]);
+          entries.set(pc, ((entries.get(pc) || 0) | masks[i]) >>> 0);
+        }
+      }
+      return true;
+    };
   }
 
   async function scanStage1Chunk(ctx) {
@@ -248,7 +308,7 @@
     const activeFuncs = fnOffsets.length > 0 ? new Uint8Array(fnOffsets.length + 1) : null;
 
     const edgeTargets = new Map();
-    const targetSet = new Set();
+    const lastEdge = new Map();
     const crossChunkForwardSet = new Set();
 
     let nextFunctionStart = 0;
@@ -256,7 +316,19 @@
     let currentFuncBucket = 0;
     let pos = chunkStart;
 
+    function addBackwardEdge(byteOff, targetOff) {
+      while (nextFunctionStart < fnOffsets.length && fnOffsets[nextFunctionStart] <= byteOff) {
+        currentFuncStartOff = fnOffsets[nextFunctionStart++];
+        currentFuncBucket = nextFunctionStart;
+      }
+      if (targetOff < currentFuncStartOff) return;
+      edgeTargets.set(byteOff, targetOff);
+      lastEdge.set(targetOff, byteOff);
+      if (activeFuncs) activeFuncs[currentFuncBucket] = 1;
+    }
+
     const branchKinds = Words.KIND;
+    let useNative = !ctx.words && !!ctx.bridge?.wasmScanArm64Branches;
     // Pass 1: fast 32-bit bitmask pre-filter collecting local backward loop edges
     // AND cross-chunk forward branch/call targets (~98% non-branch words skipped
     // without BigInt allocation).
@@ -264,12 +336,31 @@
       if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
       const want = Math.min(STREAM_SCAN_BLOCK, chunkEnd - pos);
       const blk = await readBlock(pos, want);
+      if (isCancelled?.()) return { cancelled:true, __transfer:[] };
       if (blk.length < 4) break;
       const count = Math.floor(blk.length / 4);
+      let decoded = 0;
+      if (useNative) {
+        const bytes = blk.byteOffset % 4 ? new Uint8Array(blk) : blk;
+        const words = new Uint32Array(bytes.buffer, bytes.byteOffset, count);
+        while (decoded < count) {
+          if (isCancelled?.()) return { cancelled:true, __transfer:[] };
+          const part = words.subarray(decoded, decoded + 65536);
+          const edges = ctx.bridge.wasmScanArm64Branches(part, regionVm, pos + decoded * 4,
+            chunkStart, chunkEnd, Number(regionSize));
+          if (!edges) { useNative = false; break; }
+          for (let e = 0; e < edges.length; e += 2) {
+            const byteOff = edges[e], targetOff = edges[e + 1];
+            if (targetOff >= chunkEnd) crossChunkForwardSet.add(regionVm + BigInt(targetOff));
+            else addBackwardEdge(byteOff, targetOff);
+          }
+          decoded += part.length;
+        }
+      }
       const dv = new DataView(blk.buffer, blk.byteOffset, count * 4);
-      const tags = blk.byteOffset % 4 ? null : ctx.bridge?.wasmClassifyArm64Batch?.(
+      const tags = decoded || blk.byteOffset % 4 ? null : ctx.bridge?.wasmClassifyArm64Batch?.(
         new Uint32Array(blk.buffer, blk.byteOffset, count));
-      for (let i = 0; i < count; i++) {
+      for (let i = decoded; i < count; i++) {
         // BR is indirect and shares the BRANCH tag with B. Validate the
         // immediate form below before routing an edge into another chunk.
         if (tags && tags[i] !== branchKinds.CONDBR && tags[i] !== branchKinds.BRANCH
@@ -284,19 +375,10 @@
         const byteOff = pos + i * 4;
         const pc = regionVm + BigInt(byteOff);
         if (branchKind !== 3) {
-          while (nextFunctionStart < fnOffsets.length && fnOffsets[nextFunctionStart] <= byteOff) {
-            currentFuncStartOff = fnOffsets[nextFunctionStart++];
-            currentFuncBucket = nextFunctionStart;
-          }
           const target = branchKind === 1 ? Words.condBranchTarget(word, pc) : Words.branchImm26(word, pc);
           if (target != null) {
             if (target >= chunkStartVm && target <= pc) {
-              const targetOff = Number(target - regionVm);
-              if (currentFuncStartOff < 0 || targetOff >= currentFuncStartOff) {
-                edgeTargets.set(byteOff, targetOff);
-                targetSet.add(targetOff);
-                if (activeFuncs) activeFuncs[currentFuncBucket] = 1;
-              }
+              addBackwardEdge(byteOff, Number(target - regionVm));
             } else if (target > pc + 4n && target >= chunkEndVm && target < regionEndVm) {
               crossChunkForwardSet.add(target);
             }
@@ -313,7 +395,7 @@
         const p1Done = chunkLen > 0
           ? Math.min(pass1Budget, Math.floor(((pos - chunkStart) / chunkLen) * pass1Budget))
           : 0;
-        reportProgress(p1Done, targetSet.size + crossChunkForwardSet.size);
+        reportProgress(p1Done, lastEdge.size + crossChunkForwardSet.size);
       }
       if (count * 4 < want) break;
       await maybeYield();
@@ -321,7 +403,7 @@
 
     // Pass 2: compute local loop kills ONLY for functions containing backward targets.
     const entries = new Map();
-    if (targetSet.size > 0) {
+    if (lastEdge.size > 0) {
       const alignUpInChunk = (off) => {
         const rel = off - chunkStart;
         if (rel <= 0) return chunkStart;
@@ -342,6 +424,8 @@
         activeRanges.push({ start: chunkStart, end: chunkEnd });
       }
 
+      const scanLoops = useNative && ctx.bridge?.wasmScanArm64LoopKills
+        ? createLoopScan(ctx.bridge, regionVm, activeRanges, lastEdge, edgeTargets, entries, Words.isExplicitWasmMode?.()) : null;
       const K = Words.KIND;
       const values = new Array(32).fill(null);
       const lastWrite = new Float64Array(32);
@@ -367,12 +451,24 @@
         }
 
         const blk = await readBlock(pos, want);
+        if (isCancelled?.()) return { cancelled:true, __transfer:[] };
         if (blk.length < 4) break;
         const count = Math.floor(blk.length / 4);
         const blockEnd = pos + count * 4;
+        if (scanLoops) {
+          const bytes = blk.byteOffset % 4 ? new Uint8Array(blk) : blk;
+          if (!scanLoops(new Uint32Array(bytes.buffer, bytes.byteOffset, count), pos, isCancelled)) {
+            if (isCancelled?.()) return { cancelled:true, __transfer:[] };
+            // A failed batch cannot be resumed from the middle of a loop.
+            // Replay with normalized starts (the input may be a generator).
+            return scanStage1Chunk({ ...ctx, bridge:null, functionStarts:fnStarts,
+              onProgress:(done, all, hits) => reportProgress(done, hits) });
+          }
+          while (rangeIdx < activeRanges.length && activeRanges[rangeIdx].end <= blockEnd) rangeIdx++;
+        }
         const dv = new DataView(blk.buffer, blk.byteOffset, count * 4);
 
-        while (rangeIdx < activeRanges.length && activeRanges[rangeIdx].start < blockEnd) {
+        while (!scanLoops && rangeIdx < activeRanges.length && activeRanges[rangeIdx].start < blockEnd) {
           const seg = activeRanges[rangeIdx];
           const lo = seg.start > pos ? seg.start : pos;
           const hi = seg.end < blockEnd ? seg.end : blockEnd;
@@ -383,7 +479,7 @@
           }
           for (let byteOff = lo; byteOff < hi; byteOff += 4) {
             const word = dv.getUint32(byteOff - pos, true);
-            if (targetSet.has(byteOff)) targetValues.set(byteOff, values.slice());
+            if (lastEdge.has(byteOff)) targetValues.set(byteOff, values.slice());
 
             const kind = Words.classifyWord(word);
             if (kind === K.CALL || kind === K.INDCALL) {
@@ -432,7 +528,7 @@
                     const sr = mem.statusReg;
                     if (sr >= 0 && sr < 32) { values[sr] = null; lastWrite[sr] = byteOff; }
                   }
-                  if ((mem.mode === 'pre' || mem.mode === 'post') && !mem.vector) {
+                  if (mem.mode === 'pre' || mem.mode === 'post') { // REG-LOOP-KILL-VECTOR-BASE
                     const b = mem.base;
                     if (b >= 0 && b < 32) { values[b] = null; lastWrite[b] = byteOff; }
                   }
@@ -493,6 +589,7 @@
       reportProgress(chunkLen, crossChunkForwardSet.size);
     }
 
+    if (isCancelled?.()) return { cancelled:true, __transfer:[] };
     const forwardList = Array.from(crossChunkForwardSet);
     if (forwardList.length > 1) {
       forwardList.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -691,6 +788,7 @@
       && (loopKillAddrs == null || loopKillAddrs instanceof BigUint64Array)
       && bridge?.wasmCreateArm64ProgramScanSession?.({
         rangeStart:chunkStartVm, totalWords:chunkWords, canonicalKinds:true, parallel:true,
+        fullDecode:Words.isExplicitWasmMode?.(),
         tagMemWriteRefs:stringRanges.length > 0,
         functionStarts:ctx.incomingForwardTargets?.length
           ? [...fnStarts, ...ctx.incomingForwardTargets] : fnStarts,
@@ -1028,6 +1126,7 @@
 
     const bridge = ctx.bridge;
     const state = bridge?.wasmScanArm64Values && bridge.VALUE_SCAN_WORDS > 0 ? new Uint32Array(384) : null;
+    if (ctx.autoWasm && !state) throw new Error('AUTO_WASM_REQUIRED: valueShapes');
     let pos = chunkStart;
     while (pos < chunkEnd && n < limit) {
       if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
@@ -1043,6 +1142,7 @@
           const events = bridge.wasmScanArm64Values(block.subarray(off, off + bridge.VALUE_SCAN_WORDS), state, limit - n);
           // REG-SCAN-BATCH: a trap after a load must not lose its later store
           // or duplicate any prefix. Recompute this chunk with fresh JS state.
+          if (!events && ctx.autoWasm) throw new Error('AUTO_WASM_REQUIRED: valueShapes');
           if (!events) return scanValueShapesChunk({ ...ctx, bridge:null,
             onProgress:(done, all, hits) => {
               if (done >= pos - chunkStart) onProgress?.(done, all, hits);

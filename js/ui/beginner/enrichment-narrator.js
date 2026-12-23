@@ -63,7 +63,20 @@ function describeStlKind(kind) {
  * TIL type signatures, deobfuscation overlays, C++ STL patterns, and WASM hints)
  * into beginner-friendly bilingual text, badges, highlights, and glossary keys.
  *
- * @param {object|null|undefined} v6Enrichment
+ * @param {{
+ *   rawName?: unknown,
+ *   demangledName?: unknown,
+ *   displayName?: unknown,
+ *   hexsigMatch?: { newName?: unknown, symbolName?: unknown, libName?: unknown, lib?: unknown, [key: string]: unknown } | null,
+ *   cxxClass?: { className?: unknown, methodName?: unknown, [key: string]: unknown } | null,
+ *   semanticName?: { naming?: { confidence?: unknown, labelJa?: unknown, nameEn?: unknown, [key: string]: unknown }, [key: string]: unknown } | null,
+ *   virtualFolderPath?: unknown,
+ *   tilSignature?: unknown,
+ *   deobfOverlay?: Record<string, unknown> | null,
+ *   stl?: Record<string, unknown> | null,
+ *   wasmHints?: Record<string, unknown> | null,
+ *   [key: string]: unknown,
+ * }|null|undefined} v6Enrichment
  * @param {{ rawName?: string|null }} [opts]
  * @returns {{
  *   displayName: string|null,

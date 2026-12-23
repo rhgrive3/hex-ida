@@ -131,7 +131,7 @@ try {
     async release(token) { assert.equal(token, 'test-lease'); released++; return { released: true }; },
   };
   const response = await worker.fetch(new Request('https://example.test/api/ai/turn', {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+    method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.1' },
     body: JSON.stringify({ mode: 'chat', style: 'analyst', scope: 'auto', context: { request: { goal: 'What is ASLR?' } }, messages: [], tools: [] }),
   }), {
     GEMINI_API_KEY: 'server-only',
@@ -151,7 +151,7 @@ try {
   let upstreamCalled = false;
   globalThis.fetch = async () => { upstreamCalled = true; throw new Error('must not reach upstream'); };
   const tinyLimitResponse = await worker.fetch(new Request('https://example.test/api/ai/turn', {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+    method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.1' },
     body: JSON.stringify({ mode: 'chat', style: 'analyst', scope: 'auto', context: { request: { goal: 'What is ASLR?' } }, messages: [], tools: [] }),
   }), {
     GEMINI_API_KEY: 'server-only', AI_REQUEST_LIMIT_BYTES: '1024',
@@ -186,7 +186,7 @@ try {
     const quotaStub = { async acquire() { return { allowed: true, token: 't' }; }, async release() { return {}; } };
     const env = { GEMINI_API_KEY: 'server-only', AI_QUOTA: { getByName: () => quotaStub } };
     const request = () => new Request('https://example.test/api/ai/turn', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.1' },
       body: JSON.stringify({ mode: 'chat', style: 'analyst', scope: 'auto', context: { request: { goal: 'What is ASLR?' } }, messages: [], tools: [] }),
     });
 

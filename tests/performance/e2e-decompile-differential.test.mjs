@@ -436,7 +436,9 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
     const wasmCalls = getWasmCallCounts();
     const fallbacks = getFallbackCounts();
     // PR #9987 IR v2 fail-closed contracts:
-    // - 2 load/store-exclusive functions return HEX_ERR_UNSUPPORTED (decompile:wasm_status_4)
+    // - No function fails closed: PR #10160 (REG-DISPLAY-UNMODELED) prints the 2
+    //   load/store-exclusive functions with named __hex_* helpers and a loss flag;
+    //   wave11-arm64-100pct.test.mjs checks their text.
     // - Four named ObjC methods need explicit allowGeneralObjcWasm. At VA 0,
     //   the canonical -[Foo value] name now wins over the local ltmp0 alias.
     const expectedObjcFallbackKeys = [
@@ -448,7 +450,7 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
     assert.deepEqual(objcFallbackKeys.sort(), expectedObjcFallbackKeys.sort(), 'exact default-mode ObjC fallbacks');
     const expectedFailClosed = (fallbacks['decompile:wasm_status_4'] || 0)
       + (fallbacks['decompile:unsupported_objc_name'] || 0);
-    assert.equal(fallbacks['decompile:wasm_status_4'] || 0, 2, `expected 2 fail-closed exclusive fallbacks, got ${JSON.stringify(fallbacks)}`);
+    assert.equal(fallbacks['decompile:wasm_status_4'] || 0, 0, `expected no engine rejection, got ${JSON.stringify(fallbacks)}`);
     assert.equal(
       fallbacks['decompile:unsupported_objc_name'] || 0,
       expectedObjcFallbackKeys.length,

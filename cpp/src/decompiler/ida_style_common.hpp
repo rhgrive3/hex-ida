@@ -1159,6 +1159,20 @@ static inline bool parse_int_literal(Str s, int64_t& out_val, bool& is_unsigned_
 int32_t find_signature(const AVec<StyleRec>& recs, uint32_t start, uint32_t end);
 SigInfo parse_signature(VolatileArena& a, Str code);
 ParsedDecl parse_decl(Str code);
+
+// REG-IDA-DECL-INIT-READ: adds every accepted name but `name` that occurs in
+// the declaration `T *name = init;`.
+template <typename F>
+inline bool add_decl_init_reads(StyleCtx& ctx, Str code, Str name, StrSet& out, F accept) {
+  for (uint32_t k = 0u; k < code.n;) {
+    if (!is_word(code.p[k])) { ++k; continue; }
+    const uint32_t s = k;
+    while (k < code.n && is_word(code.p[k])) ++k;
+    const Str id = code.slice(s, k);
+    if (is_ident_start(code.p[s]) && !id.eq(name) && accept(id) && !out.add(ctx.a, id)) { ctx.oom = true; return false; }
+  }
+  return true;
+}
 bool is_decl_rec(const StyleRec& r);
 bool expand_one_liners(StyleCtx& ctx, const AVec<StyleRec>& body, AVec<StyleRec>& out);
 bool split_declarations(StyleCtx& ctx, const AVec<StyleRec>& body, AVec<StyleRec>& out);

@@ -1,0 +1,768 @@
+#include "hex_abi.hpp"
+#include "auto_rank_unicode.hpp"
+#include "auto_math.hpp"
+
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
+namespace {
+using U=uint32_t;
+using A=uint64_t;
+bool valid(uint8_t* block,U bytes) {
+  const auto p=reinterpret_cast<uintptr_t>(block);
+  if(!p || (p&7) || bytes>8u*1024u*1024u) return false;
+#if defined(HEX_UNIFIED_WASM)
+  auto* a=hex::runtime::shared_scratch_arena();
+  const auto base=reinterpret_cast<uintptr_t>(a->base());
+  return p>=base && bytes<=a->used() && p-base<=a->used()-bytes;
+#elif defined(__wasm__)
+  return A(p)+bytes<=A(__builtin_wasm_memory_size(0))*65536u;
+#else
+  return true;
+#endif
+}
+struct VendorEvent { U kind,id,slot,length; };
+struct VendorGroup { U count,direct,known,mode,matched,base,chosen,confidence; };
+} // namespace
+
+// Native names supply prefix and module events. IDs are dictionary identities,
+// including the separate module fallback when no class matched directly.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_vendors")
+int32_t hex_auto_rank_vendors(uint8_t* block,U bytes,U events,U groups,U vendors) {
+  if(!valid(block,bytes) || !vendors || vendors>1024 || events>400000 || groups>200000 ||
+      bytes!=events*sizeof(VendorEvent)+groups*sizeof(VendorGroup)+vendors*4) return -1;
+  auto* rows=reinterpret_cast<const VendorEvent*>(block);
+  auto* group=reinterpret_cast<VendorGroup*>(block+events*sizeof(VendorEvent));
+  auto* support=reinterpret_cast<U*>(group+groups);
+  __builtin_memset(group,0,groups*sizeof(VendorGroup)+vendors*4);
+  U direct=0;
+  for(U i=0;i<events;++i) {
+    const auto& e=rows[i];
+    if(e.id>=vendors) return -1;
+    if(e.kind==0) { direct=0;continue; }
+    if(e.kind==7) { direct=e.id;support[e.id]+=2;continue; }
+    if(e.kind==8) { ++support[e.id];continue; }
+    if(e.slot>=groups || (e.kind!=11 && e.kind!=12)) return -1;
+    auto& g=group[e.slot];
+    ++g.count;
+    g.mode=e.kind;
+    g.base=e.length;
+    if(e.kind==11) g.known=e.id;
+    else g.matched=e.id;
+    if(!g.direct && direct) g.direct=direct;
+  }
+  for(U i=0;i<groups;++i) {
+    auto& g=group[i];
+    if(g.mode==12) {
+      g.chosen=g.direct?g.direct:g.count>=4?g.matched:0;
+    } else {
+      if(g.count>=3) {
+        if(g.known && (g.base>2 || support[g.known]>=2)) g.chosen=g.known;
+        else if(g.base>=3 || g.known) g.chosen=g.direct;
+      }
+      if(!g.chosen && g.count>=10 && g.base<=4) g.confidence=1;
+    }
+    if(g.chosen) g.confidence=2;
+  }
+  return 0;
+}
+
+namespace {
+enum Goal : U { Numeric=1,Store=2,Compare=4,Crypto=8,Game=16,Ads=32,Purchase=64,Program=128 };
+enum Name : U { Stub=16,Peripheral=32,Context=64,NonValue=128 };
+enum Vendor : U { System=1,Advertising=2,Security=3,Commerce=4,OtherConflict=5,Low=8 };
+constexpr U none=UINT32_MAX;
+bool conflicts(U goal,U v) {
+  v&=7;
+  if(!v) return false;
+  if(v==System || (goal&Game)) return true;
+  if(goal&Ads) return false;
+  if((goal&Crypto) && v==Security) return false;
+  if((goal&Purchase) && (v==Commerce || v==Advertising)) return false;
+  return v==Advertising || v==OtherConflict;
+}
+double decay(U n) { return n==0?1:n==1?0.6:n==2?0.35:0; }
+double rounded(double x) { return __builtin_floor(x+0.5); }
+template<class Less>
+void sort_indices(U* order,U* tmp,U n,Less less) {
+  for(U width=1;width<n;width*=2) {
+    for(U a=0;a<n;a+=2*width) {
+      U mid=a+width,end=mid+width;
+      if(mid>n) mid=n;
+      if(end>n) end=n;
+      U l=a,r=mid;
+      for(U i=a;i<end;++i) {
+        const bool right=l==mid || (r<end && less(order[r],order[l]));
+        tmp[i]=right?order[r++]:order[l++];
+      }
+    }
+    __builtin_memcpy(order,tmp,n*4);
+  }
+}
+struct Pick {
+  A address,candidate;
+  double score,diag;
+  U owner,flags,vendor,leaf,offset,length,slot,primary_vendor;
+};
+static_assert(sizeof(Pick)==64);
+enum Choice : U { Label,Symbol,Owner };
+enum Presence : U { Existing=1,Shared=2,Primary=4,Conflict=8 };
+bool compare_text(const Pick& a,const Pick& b,const uint16_t* text) {
+  const U len=a.length<b.length?a.length:b.length;
+  for(U i=0;i<len;++i) {
+    U x=text[a.offset+i],y=text[b.offset+i];
+    if(x!=y) return x<y;
+  }
+  return a.length<b.length;
+}
+bool better(const Pick& a,const Pick& b,const uint16_t* text,U mode,bool same) {
+  if(mode!=Label) {
+    if(same && mode==Owner && ((a.owner^b.owner)&Shared)) return !(a.owner&Shared);
+    if((a.owner^b.owner)&Conflict) return !(a.owner&Conflict);
+    if(!same || mode!=Owner) {
+      if(!a.vendor!=!b.vendor) return !a.vendor;
+    }
+  }
+  if(a.score!=b.score) return a.score>b.score;
+  if(mode==Label && a.diag!=b.diag) return a.diag>b.diag;
+  if(mode==Symbol) {
+    if((a.flags^b.flags)&3) return (a.flags&3)>(b.flags&3);
+    if((a.flags^b.flags)&12) return (a.flags&12)>(b.flags&12);
+    if(a.leaf!=b.leaf) return a.leaf<b.leaf;
+  } else if(mode==Owner) {
+    if(same) return compare_text(a,b,text);
+    if((a.owner^b.owner)&Shared) return !(a.owner&Shared);
+  }
+  if(a.length!=b.length) return a.length<b.length;
+  if(mode!=Label) {
+    if(compare_text(a,b,text)) return true;
+    if(compare_text(b,a,text)) return false;
+  }
+  if(a.candidate!=b.candidate) return a.candidate<b.candidate;
+  return a.address<b.address;
+}
+int32_t select_picks(U* meta,const U* order,U* tmp,U count,U mode,U goal,const Pick* rows,const U* owners) {
+  const auto index=[&](U i){ return order?order[i]:i; };
+  U kept=0;
+  if(mode==Label) {
+    if(goal&Program) {
+      if(count<=1200) {
+        for(U i=0;i<count;++i) tmp[kept++]=index(i);
+      } else {
+        for(U i=0;i<600;++i) tmp[kept++]=index(i);
+        for(U i=0;i<600;++i) tmp[kept++]=index(600+((2*i+1)*(count-600))/1200);
+      }
+    }
+  } else {
+    U added=0;
+    for(U i=0;i<count;++i) {
+      const U owner=rows?rows[index(i)].owner:owners[i];
+      if(!(owner&Existing) && ++added>400) continue;
+      tmp[kept++]=index(i);
+    }
+  }
+  meta[0]=count;
+  meta[1]=kept;
+  meta[2]=kept<count && (mode!=Label || (goal&Program));
+  return 0;
+}
+} // namespace
+
+// One identity slot per candidate, or per (address, exact UTF-16 label).
+// Select aliases before applying the cap, and retain earlier evidence.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_pick")
+int32_t hex_auto_rank_pick(uint8_t* block,U bytes,U n,U mode,U goal) {
+  if(!valid(block,bytes) || mode>Owner || !n || n>110000 || bytes<16+n*76 || (bytes&1)) return -1;
+  auto* meta=reinterpret_cast<U*>(block);
+  const U split=meta[3];
+  if(split>=n) return -1;
+  auto* rows=reinterpret_cast<Pick*>(block+16);
+  auto* order=reinterpret_cast<U*>(rows+n);
+  auto* tmp=order+n;
+  auto* best=tmp+n;
+  auto* text=reinterpret_cast<const uint16_t*>(best+n);
+  const U chars=(bytes-16-76*n)/2;
+  U count=0;
+  __builtin_memset(best,0xff,n*4);
+  for(U i=0;i<n;++i) {
+    auto& row=rows[i];
+    if(row.slot>=n || !__builtin_isfinite(row.score) || !__builtin_isfinite(row.diag) ||
+        (mode!=Label && (row.offset>chars || row.length>chars-row.offset))) return -1;
+    if(mode!=Label) {
+      const bool conflict=conflicts(goal,row.vendor);
+      if(conflict) row.owner|=Conflict;
+      if(mode==Owner) {
+        if((row.owner&Shared) && (row.owner&Primary) && (conflict || conflicts(goal,row.primary_vendor))) continue;
+        row.score*=(row.flags&(Peripheral|Context))?0.4:1;
+        if(row.owner&Shared) row.score*=0.75;
+      } else {
+        const U role=row.flags&3,mutation=row.flags&12;
+        const double role_weight=(row.flags&Stub)?0.2:role==0?0.4:role==2 && !conflict?1.6:1;
+        const double multiplier=!conflict && role && (goal&Store)?(mutation==8?1.15:mutation==0?0.95:1):1;
+        row.diag=25*row.score*role_weight*multiplier;
+        row.score*=role_weight;
+        row.score*=multiplier;
+      }
+    }
+    auto& prev=best[row.slot];
+    if(prev==none) { order[count++]=row.slot;prev=i; }
+    else if(mode!=Label && better(row,rows[prev],text,mode,true)) prev=i;
+  }
+  for(U i=0;i<count;++i) order[i]=best[order[i]];
+  // Two sorted runs without cross-run aliases. Consume only the prefix
+  // which cannot be affected by unseen tails of either run.
+  if(split) {
+    if(count!=n) return -1;
+    U l=0,r=split,consumed=0;
+    while(l<split && r<n) {
+      const bool right=better(rows[r],rows[l],text,mode,false);
+      order[consumed++]=right?r++:l++;
+    }
+    meta[0]=consumed;meta[1]=l;meta[2]=r-split;
+    return 0;
+  }
+  sort_indices(order,tmp,count,[&](U a,U b){return better(rows[a],rows[b],text,mode,false);});
+  return select_picks(meta,order,tmp,count,mode,goal,rows,nullptr);
+}
+
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_sample")
+int32_t hex_auto_rank_sample(uint8_t* block,U bytes,U n,U mode,U goal) {
+  if(!valid(block,bytes) || mode>Owner || !n || n>1000000 || bytes!=16+n*8) return -1;
+  auto* meta=reinterpret_cast<U*>(block);
+  return select_picks(meta,nullptr,meta+4+n,n,mode,goal,nullptr,meta+4);
+}
+
+namespace {
+enum Status : U {
+  Active=1,Strong=2,OnlyOwner=4,WeakShape=8,Scope=16,Getter=32,
+  Tainted=64,Half=128,LinkedIn=256,LinkedOut=512,HasStats=1024,
+  WeakName=2048,OwnerHit=4096,Tagged=8192,LowVendor=16384,PartialOwners=32768,SymbolScope=65536
+};
+struct State {
+  A address;
+  double score,base;
+  U flag,vendor;
+  U labels[3],constants[3];
+  U reduction,hits;
+};
+struct Event { double x[12]; };
+static_assert(sizeof(State)==64 && sizeof(Event)==96);
+enum Stage : U { Evidence,Classify,Seeds,Expand,Scan,Body,Final,Ties,Reasons };
+enum EvidenceKind : U { Constant,Reference,NameHit,OwnerMatch };
+U unique(U (&seen)[3],U id) {
+  if(!id) return 3;
+  for(U i=0;i<3;++i) {
+    if(seen[i]==id) return 3;
+    if(!seen[i]) { seen[i]=id;return i; }
+  }
+  return 3;
+}
+double add(State& c,double points) {
+  c.flag|=Active;
+  if(!points) return 0;
+  c.score+=points;
+  ++c.hits;
+  return rounded(points);
+}
+double vote(State& c,double* x) {
+  const U kind=x[1];
+  if(kind==Constant) {
+    U nth=unique(c.constants,x[2]);
+    return add(c,nth==0?32:nth==1?16:nth==2?8:0);
+  }
+  if(kind==Reference) {
+    if(x[3]>=0.8) c.flag|=Strong;
+    U nth=unique(c.labels,x[2]);
+    double points=20*x[4]*decay(nth);
+    double shown=add(c,points);
+    x[6]=rounded(shown*0.5);
+    c.reduction+=static_cast<U>(shown-x[6]);
+    x[7]=points!=0;
+    return shown;
+  }
+  double points;
+  if(kind==NameHit) {
+    c.score-=c.reduction;
+    c.flag|=Half;
+    if(!(U(x[2])&3)) c.flag|=WeakName;
+    points=x[4];
+  } else {
+    c.flag|=OwnerHit;
+    points=18*x[4];
+  }
+  x[7]=points!=0;
+  const auto shown=add(c,points);
+  if(shown>=18) c.flag|=Strong;
+  return shown;
+}
+// Vendor events are sent in priority order. A shared-only ownership
+// inference requires every owner to have an attribution.
+void classify(State& c,double* x,U goal) {
+  const U features=x[1],owner=x[2],vendor=x[3],kind=x[5];
+  if((features|owner)&Peripheral) c.flag|=Scope;
+  if(features&Peripheral) c.flag|=SymbolScope;
+  if((c.flag&(Scope|WeakName)) || (features&NonValue)) c.flag|=WeakShape;
+  if(!(features&12)) c.flag|=Getter;
+  if(kind==2 && !vendor) c.flag|=PartialOwners;
+  if(kind==2 && (c.flag&PartialOwners)) {
+    if(c.flag&OnlyOwner) {
+      c.flag&=~(Tainted|LowVendor|OnlyOwner);
+      c.vendor=0;
+    }
+  } else if(!c.vendor && vendor) {
+    c.vendor=x[4];
+    if(conflicts(goal,vendor)) c.flag|=Tainted;
+    if(vendor&Low) c.flag|=LowVendor;
+    if(kind==2) c.flag|=OnlyOwner;
+  }
+  x[6]=0;
+  if(kind==4 && (c.flag&Active) && !(c.flag&Tagged)) {
+    c.flag|=Tagged;
+    x[7]=c.vendor;
+    if(c.flag&Tainted) x[6]=add(c,(c.flag&LowVendor)?-34*0.45:-34);
+  }
+}
+void expand(State& src,State& dst,double* x) {
+  const bool outgoing=x[2];
+  const U flag=outgoing?LinkedOut:LinkedIn;
+  const double m=x[3], w=(src.flag&Scope)?0.25:1;
+  const double other=(dst.flag&((dst.flag&Active)?Scope:SymbolScope))?0.25:1;
+  x[8]=x[5]=x[6]=0;
+  if(src.address==dst.address || (src.flag&Tainted)) return;
+  if(m && !(dst.flag&Tainted)) {
+    U nth=outgoing?src.labels[0]++:src.labels[1]++;
+    const double points=(outgoing?12:10)*m*decay(nth)*other*w;
+    x[8]=add(src,points);
+    x[6]=points!=0;
+  }
+  if(src.base>=9 && !(dst.flag&flag)) {
+    dst.flag|=flag;
+    const double scale=src.base>=20?1:src.base/20;
+    x[5]=add(dst,8*scale*w*other);
+  }
+}
+void body(State& c,double* x,U goal) {
+  const double calls=x[1],total=x[2],numeric=x[3],store=x[4],cmp=x[5];
+  const double factor=(c.flag&WeakShape)?0.25:1;
+  x[6]=calls>=3?add(c,(c.flag&Getter) || !(c.flag&Strong)?2:5):0;
+  x[7]=x[8]=x[9]=x[10]=0;
+  if(!total) return;
+  c.flag|=HasStats;
+  if((goal&Numeric) && numeric>0) x[7]=add(c,factor*(numeric>=3?12:4*numeric));
+  if((goal&Store) && store>0) x[8]=add(c,factor*8);
+  if((goal&Compare) && cmp>0) x[9]=add(c,factor*6);
+  if(total>1500) x[10]=add(c,-6);
+}
+} // namespace
+
+// A state snapshot belongs to one goal and crosses a batch boundary only as
+// copied data. No callback to obtain graph/IR facts runs with borrowed memory.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_score")
+int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U limit) {
+  if(!valid(block,bytes) || n>110000 || count>85000 || stage>Reasons ||
+      bytes!=n*72+count*96+8 || limit>110000) return -1;
+  auto* header=reinterpret_cast<U*>(block);
+  auto* rows=reinterpret_cast<State*>(block+8);
+  auto* events=reinterpret_cast<Event*>(rows+n);
+  auto* order=reinterpret_cast<U*>(events+count);
+  U* tmp=order+n;
+  U used=0;
+  for(U i=0;i<n;++i) if(!__builtin_isfinite(rows[i].score) || !__builtin_isfinite(rows[i].base)) return -1;
+  for(U i=0;i<count;++i) {
+    auto* x=events[i].x;
+    for(U j=0;j<6;++j) if(!__builtin_isfinite(x[j]) || x[j]<0 || x[j]>4294967295.) return -1;
+    if(x[0]>=n) return -1;
+    auto& c=rows[U(x[0])];
+    if(stage==Evidence) x[5]=vote(c,x);
+    if(stage==Classify) classify(c,x,goal);
+    if(stage==Expand) {
+      if(x[1]>=n) return -1;
+      expand(c,rows[U(x[1])],x);
+    }
+    if(stage==Body) body(c,x,goal);
+    if(stage==Ties) x[6]=x[1] && x[2]>0?(x[3]>0 && x[4]>0 && x[5]>0?2:1):0;
+  }
+  if(stage==Seeds || stage==Scan || stage==Final) {
+
+    for(U i=0;i<n;++i) {
+      auto& c=rows[i];
+      if(!(c.flag&Active)) continue;
+      if(stage==Scan && c.score<=10 && (c.flag&Tainted)) continue;
+      if(stage==Seeds) {
+        c.base=c.score;
+        c.labels[0]=c.labels[1]=0;
+      }
+      if(stage==Final) {
+        if(c.score<=0) continue;
+        c.base=1-hex::auto_math::exp(-c.score/45);
+        c.labels[0]=c.base>=0.85?5:c.base>=0.7?4:c.base>=0.5?3:c.base>=0.3?2:1;
+        c.labels[1]=0;
+      }
+      order[used++]=i;
+    }
+    if(stage!=Scan) sort_indices(order,tmp,used,[&](U a,U b) {
+      const auto& l=rows[a];const auto& r=rows[b];
+      return l.score!=r.score?l.score>r.score:l.address<r.address;
+    });
+    if(stage==Seeds) {
+      U selected=0;
+      for(U i=0;i<used && i<40;++i) if(!(rows[order[i]].flag&Tainted)) order[selected++]=order[i];
+      used=selected;
+    }
+    if(stage==Final) {
+      U pending=0,remaining=512;
+      if((goal&(Store|Numeric))==(Store|Numeric)) {
+        for(U i=0,end;i<used && i<limit;i=end) {
+          end=i+1;
+          while(end<used && rows[order[end]].score==rows[order[i]].score) ++end;
+          if(end==i+1) continue;
+          if(end-i>remaining) break;
+          remaining-=end-i;
+          for(U j=i;j<end;++j) {
+            const auto& r=rows[order[j]];
+            if(r.hits==1 && (r.flag&OwnerHit) && r.score>=18 && !(r.flag&(WeakShape|HasStats))) {
+              tmp[pending++]=j;
+              rows[order[j]].labels[1]=i+1;
+            }
+          }
+        }
+      }
+      header[1]=pending;
+    }
+  }
+  if(stage==Ties) {
+    if(count>512 || count>n) return -1;
+    U slots[512];
+    for(U i=0,end;i<count;i=end) {
+      end=i+1;
+      U group=rows[U(events[i].x[0])].labels[1];
+      while(end<count && rows[U(events[end].x[0])].labels[1]==group) ++end;
+      U len=0;
+      for(U j=i;j<end;++j) if(events[j].x[6]) slots[len++]=j;
+      U k=0;
+      for(U pass=2;pass;--pass) for(U j=i;j<end;++j) if(events[j].x[6]==pass) {
+        events[slots[k++]].x[7]=j+1;
+      }
+    }
+  }
+  header[0]=used;
+  return 0;
+}
+
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_reasons")
+int32_t hex_auto_rank_reasons(uint8_t* block,U bytes,U rows,U n) {
+  if(!valid(block,bytes) || rows>110000 || n>500000 || bytes!=8*(rows+n)) return -1;
+  auto* counts=reinterpret_cast<const U*>(block);
+  auto* points=reinterpret_cast<const int32_t*>(counts+rows);
+  auto* order=reinterpret_cast<U*>(block+4*(rows+n));
+  U begin=0;
+  for(U i=0;i<rows;++i) {
+    if(counts[i]>n-begin || counts[i]>512) return -1;
+    const U end=begin+counts[i];
+    for(U j=begin;j<end;++j) {
+      U k=j;
+      while(k>begin && points[order[k-1]]<points[j]) { order[k]=order[k-1];--k; }
+      order[k]=j;
+    }
+    begin=end;
+  }
+  return begin==n?0:-1;
+}
+
+namespace {
+struct ClassRow { double score,vendor; };
+struct Method {
+  A address;
+  double specificity,size,calls,count,display,rank;
+  U group,identity,flags,pad;
+};
+static_assert(sizeof(Method)==72);
+double binary_log(double x) {
+  const auto bits=__builtin_bit_cast(A,x);
+  if((bits&((1ull<<52)-1))==0) return double(int(bits>>52)-1023);
+  return hex::auto_math::log(x)*1.4426950408889634;
+}
+} // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_classes")
+int32_t hex_auto_rank_classes(uint8_t* block,U bytes,U n,U goal) {
+  if(!valid(block,bytes) || n>200000 || bytes!=n*24) return -1;
+  auto* rows=reinterpret_cast<ClassRow*>(block);
+  auto* order=reinterpret_cast<U*>(rows+n);
+  U count=0;
+  for(U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if(!(r.vendor>=0 && r.vendor<=15 && r.score>=0 && r.score<=2)) return -1;
+    const U v=r.vendor;
+    if(v && !(v&Low)) r.score*=v==System?0.08:conflicts(goal,v)?0.15:0.45;
+    if(r.score>0) order[count++]=i;
+  }
+  sort_indices(order,order+n,count,[&](U a,U b){return rows[a].score>rows[b].score;});
+  return count>64?64:static_cast<int32_t>(count);
+}
+
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_methods")
+int32_t hex_auto_rank_methods(uint8_t* block,U bytes,U n,U variable,U max_seeds,U per_class) {
+  if(!valid(block,bytes) || n>95000 || bytes!=n*84 || !max_seeds || !per_class) return -1;
+  auto* rows=reinterpret_cast<Method*>(block);
+  auto* order=reinterpret_cast<U*>(rows+n);
+  auto* seen=order+2*n;
+  __builtin_memset(seen,0,n*4);
+  U count=0;
+  for(U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if(r.identity>=n || r.group>=64 || !(r.size>=0 && r.calls>=0 && r.calls<=4294967295.)) return -1;
+    if(r.flags || (r.size>0 && r.size<=(variable?8:24))) continue;
+    const bool display=r.count>0 && r.display/r.count>=0.6;
+    const double complexity=binary_log(r.size<16?16:r.size)+0.8*binary_log(1+r.calls);
+    r.rank=r.specificity*(display?0.30:1)*(1+complexity/20);
+    r.flags=display;
+    order[count++]=i;
+  }
+  sort_indices(order,order+n,count,[&](U a,U b){
+    const auto& x=rows[a];const auto& y=rows[b];
+    if(x.group!=y.group) return x.group<y.group;
+    return x.rank>y.rank;
+  });
+  U kept=0,yielding=0,last=none,added=0;
+  for(U i=0;i<count && kept<max_seeds;++i) {
+    const auto& r=rows[order[i]];
+    if(r.group!=last) {
+      if(yielding>=12) break;
+      last=r.group;
+      added=0;
+    }
+    if(added>=per_class || seen[r.identity]) continue;
+    seen[r.identity]=1;
+    if(!added++) ++yielding;
+    order[kept++]=order[i];
+  }
+  sort_indices(order,order+n,kept,[&](U a,U b){return rows[a].rank>rows[b].rank;});
+  return static_cast<int32_t>(kept);
+}
+
+namespace {
+using hex::preset::Text;
+using hex::preset::lit;
+enum FieldSource : U { IsCxx=1,IsSwift=2,IsCanonical=4,Adapted=8,Unspecified=16,Anonymous=32 };
+enum MemberOutput : U { Accepted=1,Canonical=2,Recovered=4,Swift=8,HasName=16,HasProperty=32 };
+struct ClassFacts {
+  U members,methods,source,vendor,category,has_name,siblings,selectors,conflict,category_hit;
+};
+struct MemberFacts {
+  U source,type,name,prop,get,set,hit,prop_hit,output,fit,strength,getter,setter;
+};
+struct MethodFacts { U name,defined,hit; };
+struct Strings {
+  const U* offsets;
+  const char16_t* data;
+  U count;
+  Text get(U i) const {
+    if(i>=count) return {};
+    return {data+offsets[i],offsets[i+1]-offsets[i]};
+  }
+};
+U type_fit(U want,U actual) {
+  const U kind=actual&15;
+  bool byte=actual&16,boolean=actual&32;
+  if(want==1) {
+    if(kind==1 || kind==2) return byte && boolean?2:1;
+    if(kind>=3 && kind<=9) return 2;
+  } else if(want==2) {
+    if(kind==3 || (kind==1 && byte)) return 1;
+    if(kind>=2 && kind<=9) return 2;
+  }
+  return 0;
+}
+bool folded_eq(Text a,Text b) {
+  if(a.n!=b.n) return false;
+  for(U i=0;i<a.n;++i) if(hex::preset::unicode::lowercase(a[i])!=hex::preset::unicode::lowercase(b[i])) return false;
+  return true;
+}
+U accessor_base(Text selector,Text name) {
+  if(!name.n) return 0;
+  if(folded_eq(selector,name)) return 1;
+  if(folded_eq(selector.slice(0,3),lit(u"set")) && folded_eq(selector.slice(3),name)) return 2;
+  if(folded_eq(selector.slice(0,2),lit(u"is")) && folded_eq(selector.slice(2),name)) return 1;
+  return 0;
+}
+U accessor(Text selector,Text name) {
+  using namespace hex::preset;
+  if(selector.n && selector[selector.n-1]==':') --selector.n;
+  while(name[0]=='_') name=name.slice(1);
+  U match=accessor_base(selector,name);
+  if(match || name[0]!='m') return match;
+  if(upper(name[1])) return accessor_base(selector,name.slice(1));
+  U i=1;
+  while(name[i]=='_') ++i;
+  return i>1 && (upper(name[i]) || lower(name[i]))?accessor_base(selector,name.slice(i)):0;
+}
+void find_accessors(MemberFacts& v,const MethodFacts* methods,U n,Strings text) {
+  v.getter=v.setter=0;
+  for(U i=0;i<n && (v.get || v.set);++i) {
+    const auto& m=methods[i];
+    if(!m.name || !m.defined) continue;
+    if(m.name==v.get && !v.getter) v.getter=i+1;
+    if(m.name==v.set && !v.setter) v.setter=i+1;
+  }
+  for(U i=0;i<n && !(v.getter && v.setter);++i) {
+    const auto& m=methods[i];
+    if(!m.name || !m.defined) continue;
+    U kind=accessor(text.get(m.name),text.get(v.name));
+    if(!kind && v.prop) kind=accessor(text.get(m.name),text.get(v.prop));
+    if(kind==1 && !v.getter) v.getter=i+1;
+    if(kind==2 && !v.setter) v.setter=i+1;
+  }
+}
+} // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_types")
+int32_t hex_auto_rank_types(uint8_t* block,U bytes) {
+  if(!valid(block,bytes) || bytes!=192) return -1;
+  for(U i=0;i<bytes;++i) block[i]=type_fit(i/64,i%64);
+  return 0;
+}
+
+// Class, member and selector records reference a per-batch string pool.
+// Canonical C++ evidence cannot be discarded on a missing semantic hit.
+// Adapted members still obey the same typed name gates as ObjC and Swift.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_fields")
+int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U want,U categories) {
+  if(!valid(block,bytes) || nc>65536 || ni>140000 || nm>500000 || nt>500000 || !nt || (bytes&1)) return -1;
+  const U fixed=nc*sizeof(ClassFacts)+ni*sizeof(MemberFacts)+nm*sizeof(MethodFacts)+(nt+1)*4;
+  if(fixed>bytes) return -1;
+  auto* classes=reinterpret_cast<ClassFacts*>(block);
+  auto* fields=reinterpret_cast<MemberFacts*>(classes+nc);
+  auto* methods=reinterpret_cast<MethodFacts*>(fields+ni);
+  auto* offsets=reinterpret_cast<U*>(methods+nm);
+  for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>(bytes-fixed)/2) return -1;
+  Strings names{offsets,reinterpret_cast<char16_t*>(block+fixed),nt};
+  U base=0,method=0;
+  for(U ci=0;ci<nc;++ci) {
+    auto& cls=classes[ci];
+    if(cls.members>ni-base || cls.methods>nm-method) return -1;
+    const bool cxx=cls.source&IsCxx;
+    cls.siblings=cls.selectors=0;
+    cls.conflict=conflicts(goal,cls.vendor);
+    cls.category_hit=!cxx && (cls.category&categories);
+    for(U j=0;j<cls.methods && j<120;++j) if(methods[method+j].hit) ++cls.selectors;
+    for(U j=0;j<cls.members;++j) {
+      auto& v=fields[base+j];
+      if(cxx && (v.source&Anonymous)) v.hit=0;
+      if(v.hit || v.prop_hit) ++cls.siblings;
+      v.output=0;
+      bool canonical=v.source&IsCanonical;
+      bool adapted=!canonical && ((v.source&Adapted) || (cxx && (v.source&(IsCxx|Unspecified))));
+      if(!canonical && !adapted && (cxx || (v.source&IsCxx))) continue;
+      v.fit=type_fit(want,v.type);
+      if(!canonical && !v.hit && !v.prop_hit && (v.fit==2 || (!cls.category_hit && !cls.has_name))) continue;
+      v.output=Accepted;
+      if(canonical) v.output|=Canonical;
+      else if(adapted) v.output|=Recovered;
+      else if((v.source|cls.source)&IsSwift) v.output|=Swift;
+      if(v.hit) v.output|=HasName;
+      if(v.prop_hit) v.output|=HasProperty;
+      const U strength=v.hit?v.hit:v.prop_hit;
+      v.strength=strength?((strength&0x10000)?3:strength>=6000?2:1):0;
+      find_accessors(v,methods+method,cls.methods,names);
+    }
+    base+=cls.members;
+    method+=cls.methods;
+  }
+  return base==ni && method==nm?0:-1;
+}
+
+// Stable top 120 string-to-class lookups, in score order rather than the
+// display order used for the 1200 string reference expansion budget.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_class_refs")
+int32_t hex_auto_rank_class_refs(uint8_t* block,U bytes,U count) {
+  if(!valid(block,bytes) || count>400000 || bytes!=count*16) return -1;
+  auto* score=reinterpret_cast<double*>(block);
+  auto* order=reinterpret_cast<U*>(score+count);
+  U used=0;
+  for(U i=0;i<count;++i) if(score[i]>=0.5) order[used++]=i;
+  sort_indices(order,order+count,used,[&](U a,U b){return score[a]>score[b];});
+  return used>120?120:static_cast<int32_t>(used);
+}
+
+namespace {
+struct Declared { A start,end,refined; };
+struct Region { A start,size,not_exec; };
+struct Bound { A start,end; };
+struct Window { A start,next,observed,flags; };
+} // namespace
+
+// Carry the prefix maximum across batches. A non-adjacent declared range
+// can still contain a later start even when its immediate predecessor ends.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_overlaps")
+int32_t hex_auto_rank_overlaps(uint8_t* block,U bytes,U n) {
+  if(!valid(block,bytes) || !n || n>131072 || bytes!=8+28*n) return -1;
+  auto* prefix=reinterpret_cast<A*>(block);
+  auto* rows=reinterpret_cast<const Declared*>(prefix+1);
+  auto* order=reinterpret_cast<U*>(block+8+24*n);
+  U count=0;
+  for(U i=0;i<n;++i) {
+    if(*prefix>rows[i].start) order[count++]=i;
+    if(rows[i].end>*prefix) *prefix=rows[i].end;
+    if(rows[i].refined>*prefix) *prefix=rows[i].refined;
+  }
+  return count;
+}
+
+// A weak observation may reorder a display tie but cannot establish extent.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_windows")
+int32_t hex_auto_rank_windows(uint8_t* block,U bytes,U n,U nr,U ne) {
+  if(!valid(block,bytes) || !n || n>512 || nr>64 || ne>64 ||
+     bytes!=n*sizeof(Window)+nr*sizeof(Region)+ne*sizeof(Bound)) return -1;
+  auto* rows=reinterpret_cast<Window*>(block);
+  const auto* regions=reinterpret_cast<const Region*>(rows+n);
+  const auto* exec=reinterpret_cast<const Bound*>(regions+nr);
+  for(U i=0;i<n;++i) {
+    auto& w=rows[i];
+    bool valid=w.flags==3 && w.observed==w.start && w.next>w.start && w.next-w.start<=1024;
+    U hits=0;
+    for(U j=0;valid && j<nr;++j) {
+      const auto& r=regions[j];
+      if(!r.size || r.start>w.next || r.size>UINT64_MAX-r.start) continue;
+      const A end=r.start+r.size;
+      if(end<=w.start) continue;
+      ++hits;
+      if(r.not_exec || r.start>w.start || end<=w.next) { valid=false;break; }
+      U matches=0;
+      for(U k=0;k<ne;++k) {
+        if(exec[k].start>=end || exec[k].end<=r.start) continue;
+        ++matches;
+        if(exec[k].start!=r.start || exec[k].end!=end) valid=false;
+      }
+      if(matches!=1) valid=false;
+    }
+    w.flags=valid && hits==1;
+  }
+  return 0;
+}
+
+// The two xref consumers use the same bounded byte span. Constant-table
+// observations retain their exact declared length and separate 64-row cap.
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_spans")
+int32_t hex_auto_rank_spans(uint8_t* block,U bytes,U n,U constants,U goal) {
+  if(!valid(block,bytes) || !n || n>500000 || constants>1 || bytes!=n*16) return -1;
+  auto* data=reinterpret_cast<double*>(block);
+  if(!(goal&Program) || (constants && !(goal&Crypto))) return 0;
+  const U kept=constants && n>64?64:n;
+  for(U i=0;i<kept;++i) {
+    double length=data[2*i];
+    const double fallback=data[2*i+1];
+    if(!(length>0 && length<=9007199254740991. && length==__builtin_floor(length)))
+      length=constants?16:fallback;
+    if(!constants) length=length<1?1:length>256?256:length;
+    if(!__builtin_isfinite(length) || length<=0) return -1;
+    data[i]=length;
+  }
+  return kept;
+}
+
+
+namespace hex::preset {
+bool vendor_conflict(uint32_t goal,uint32_t vendor) { return conflicts(goal,vendor); }
+}

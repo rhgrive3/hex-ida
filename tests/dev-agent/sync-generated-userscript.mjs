@@ -42,8 +42,16 @@ assert.doesNotMatch(mainSyncWorkflow, /^permissions:\n  contents: write$/m);
 assert.match(mainSyncWorkflow, /persist-credentials: false/);
 assert.match(mainSyncWorkflow, /npm run userscript:build/);
 assert.match(mainSyncWorkflow, /^\s+npm ci --ignore-scripts --no-audit --no-fund$/m);
-assert.match(mainSyncWorkflow, /group: generated-userscript-main-sync-\$\{\{ \(github\.event_name == 'pull_request' && github\.event\.pull_request\.number\) \|\| \(github\.ref == 'refs\/heads\/main' && github\.ref\) \|\| format\('ineligible-\{0\}', github\.run_id\) \}\}/);
+assert.match(mainSyncWorkflow, /group: generated-userscript-main-sync-\$\{\{ \(github\.event_name == 'pull_request' && github\.event\.pull_request\.number\) \|\| \(github\.ref == 'refs\/heads\/main' && github\.event_name != 'push' && format\('\{0\}-publish', github\.ref\)\) \|\| \(github\.ref == 'refs\/heads\/main' && github\.ref\) \|\| format\('ineligible-\{0\}', github\.run_id\) \}\}/);
 assert.match(mainSyncWorkflow, /generated-train\.mjs plan/);
+// CI-TRAIN-DAILY: main pushes keep the `sync` evidence that G-RED-FREEZE needs,
+// but only a scheduled or manual run may open a generated PR.
+assert.match(mainSyncWorkflow, /^  push:\n    branches: \[main\]\n  schedule:\n    - cron: '\d+ \d+ \* \* \*'/m);
+assert.match(mainSyncWorkflow, /^  workflow_dispatch:$/m);
+const publishJob = mainSyncWorkflow.slice(mainSyncWorkflow.indexOf('\n  publish:\n'));
+assert.match(publishJob, /^    if: github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request' && github\.event_name != 'push' && needs\.sync\.outputs\.changed == 'true'$/m);
+const syncJobText = mainSyncWorkflow.slice(mainSyncWorkflow.indexOf('\n  sync:\n'), mainSyncWorkflow.indexOf('\n  publish:\n'));
+assert.match(syncJobText, /^    if: github\.ref == 'refs\/heads\/main' \|\| github\.event_name == 'pull_request'$/m);
 assert.match(mainSyncWorkflow, /generated-train\.mjs stage/);
 assert.match(mainSyncWorkflow, /gh pr create --base main --head "\$branch" --label generated-train/);
 assert.match(mainSyncWorkflow, /git .*push origin "HEAD:refs\/heads\/\$branch"/);

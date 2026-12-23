@@ -142,8 +142,11 @@ int main() {
     // the signed LR write is not sound. Ordinary getters above still pass.
     constexpr char name[] = "+[Baz sharedCount]";
     assert(hex_engine_decompile_arm64(w, 9u, 0x3000ULL, name, sizeof(name) - 1u,
-                                      HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+                                      HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
     assert(hex_engine_decompile_get_text_len() == 0u);
+    // Display shows the signing by name (REG-DISPLAY-UNMODELED-NAMED).
+    const std::string c = decompile_ir(w, 9u, 0x3000ULL, name);
+    assert(c.find("__hex_pacibsp(") != std::string::npos && c.find("return 42;") != std::string::npos);
   }
   // The linker stub loads the selector into x1, so the three method
   // arguments are the distinct values in x2-x4. An arbitrary x1 is not

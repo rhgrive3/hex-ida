@@ -1925,3 +1925,9 @@ export function attachTexts(model, texts, indirect) {
   }
   return model;
 }
+
+// #4625: pass the ordered knowledge table to the WASM pattern compiler
+// without exposing matchers or argument arrays owned by manual queries.
+export function apiDictionarySnapshot() {
+  return [...PRECISE_API_TABLE, ...API_TABLE].map(freezeApiRecord);
+}

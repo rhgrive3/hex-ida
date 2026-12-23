@@ -5,11 +5,10 @@
  *   1. All 13 real multi-arch binaries x all 40 ARM64 / arm64_32 functions decompile
  *      without error via `_engine: 'auto'`, producing non-empty valid C pseudocode
  *      (balanced syntax, no crashes), non-empty `lines`, and non-empty `sourceMap`.
- *      The default reaches WASM on 34/40; four named ObjC methods must run
- *      in WASM with explicit opt-in, leaving only two exclusive-instruction
- *      functions that intentionally reject in WASM (38/40 incl. opt-in).
+ *      The default reaches WASM on 36/40; four named ObjC methods must run
+ *      in WASM with explicit opt-in (40/40 incl. opt-in).
  *   2. Track the six original targets individually: dispatch uses WASM by
- *      default, the ObjC methods do so with opt-in, and exclusive pairs fail closed.
+ *      default, the ObjC methods do so with opt-in, and exclusive pairs print named helpers.
  *      - `arm64_32-objc::-[Foo count]`
  *      - `arm64_32-objc::-[Foo setCount:]`
  *      - `arm64_32-objc::-[Foo(Cat) p]`
@@ -76,6 +75,11 @@ const REAL_X86_64_SPECS = [
 ];
 
 const EXPECTED_ARM64_FUNCTION_COUNT = 40;
+
+const EXCLUSIVE_HELPERS = {
+  'arm64-semantic-holdout::unsupported_pair_exclusive': ['return __hex_ldaxp('],
+  'arm64-fpsimd-holdout::exclusive_pair': ['= __hex_ldxr(', '__hex_stxr('],
+};
 
 const REQUIRED_WAVE11_FINAL_6_FUNCTIONS = [
   'arm64_32-objc::-[Foo count]',
@@ -315,7 +319,7 @@ function buildFunctionDecompileInputs(fn) {
 // 1. 13 real binaries x all 40 ARM64 / arm64_32 functions:
 //    WASM-first valid C output, with exact allowed fallback identities.
 // ---------------------------------------------------------------------------
-test('Wave 11 ARM64 gate: 40/40 functions produce valid C, 38 use WASM including explicit ObjC opt-in', async (t) => {
+test('Wave 11 ARM64 gate: 40/40 functions produce valid C and use WASM including explicit ObjC opt-in', async (t) => {
   const arm64Cs = await createCapstoneArm64Session();
   try {
     resetAllTelemetry();
@@ -355,6 +359,11 @@ test('Wave 11 ARM64 gate: 40/40 functions produce valid C, 38 use WASM including
         assert.ok(wasmRes && typeof wasmRes === 'object', `${label}: decompile must return result object`);
         const wasmCode = extractPseudocode(wasmRes);
         assertValidCPseudocode(wasmCode, label);
+        const exclusives = EXCLUSIVE_HELPERS[fnKey];
+        if (exclusives) {
+          for (const helper of exclusives) assert.ok(wasmCode.includes(helper), `${label}: must show ${helper}\n${wasmCode}`);
+          assert.match(wasmCode, /unresolved:/, `${label}: must say that exclusives are not modeled`);
+        }
         if (fnKey === 'arm64_32-objc::-[Foo value]') {
           assert.equal(fn.address, 0n, 'the real ObjC name replaces ltmp0 at the same entry');
           assert.match(wasmCode, /-\[Foo value\]/, 'default output preserves the ObjC method identity');
@@ -410,21 +419,20 @@ test('Wave 11 ARM64 gate: 40/40 functions produce valid C, 38 use WASM including
       `Required Wave 11 final-6 functions missing from corpus: ${missingFromCorpus.join(', ')}`,
     );
     // PR #9987 IR v2 fail-closed contracts:
-    // - 2 load/store-exclusive functions intentionally reject in WASM (HEX_ERR_UNSUPPORTED / wasm_status_4)
+    // - PR #10160 (REG-DISPLAY-UNMODELED): the 2 load/store-exclusive functions used
+    //   to reject with wasm_status_4. Display now prints each exclusive as a named
+    //   __hex_* helper with a note; recompile output still rejects them. The names
+    //   are checked per function above, so none can be dropped silently.
     // - 4 ObjC method names require allowGeneralObjcWasm: true under IR v2
     //   (default mode -> unsupported_objc_name). The named function at VA 0
     //   is -[Foo value], not Clang's raw same-address ltmp0 section alias.
-    const EXPECTED_FAIL_CLOSED_EXCLUSIVE = [
-      'arm64-semantic-holdout::unsupported_pair_exclusive',
-      'arm64-fpsimd-holdout::exclusive_pair',
-    ];
     const EXPECTED_DEFAULT_OBJC_FALLBACK = [
       'arm64_32-objc::-[Foo value]',
       'arm64_32-objc::-[Foo count]',
       'arm64_32-objc::-[Foo setCount:]',
       'arm64_32-objc::-[Foo(Cat) p]',
     ];
-    const expectedNonWasm = [...EXPECTED_FAIL_CLOSED_EXCLUSIVE, ...EXPECTED_DEFAULT_OBJC_FALLBACK].sort();
+    const expectedNonWasm = [...EXPECTED_DEFAULT_OBJC_FALLBACK].sort();
     assert.deepEqual(
       [...nonWasmFunctionKeys].sort(),
       expectedNonWasm,
@@ -438,7 +446,7 @@ test('Wave 11 ARM64 gate: 40/40 functions produce valid C, 38 use WASM including
     assert.equal(wasmDecompiledKeys.size, totalArm64Functions - expectedNonWasm.length);
     assert.ok(wasmDecompiledKeys.has('arm64-dispatch-table::copy_word'), 'arm64-dispatch-table::copy_word must execute in WASM');
     const fbCounts = getFallbackCounts();
-    assert.equal(fbCounts['decompile:wasm_status_4'] || 0, EXPECTED_FAIL_CLOSED_EXCLUSIVE.length);
+    assert.equal(fbCounts['decompile:wasm_status_4'] || 0, 0);
     assert.equal(fbCounts['decompile:unsupported_objc_name'] || 0, EXPECTED_DEFAULT_OBJC_FALLBACK.length);
     // Verify the same four arm64_32-objc methods execute via WASM with opt-in.
     const objcSpec = REAL_CORPUS_SPECS.find((sp) => sp.id === 'arm64_32-objc');
@@ -467,7 +475,7 @@ test('Wave 11 ARM64 gate: 40/40 functions produce valid C, 38 use WASM including
       wasmOptInKeys.push(key);
     }
     assert.deepEqual(wasmOptInKeys.sort(), [...EXPECTED_DEFAULT_OBJC_FALLBACK].sort());
-    assert.equal(getWasmCallCount('decompile'), EXPECTED_ARM64_FUNCTION_COUNT - EXPECTED_FAIL_CLOSED_EXCLUSIVE.length);
+    assert.equal(getWasmCallCount('decompile'), EXPECTED_ARM64_FUNCTION_COUNT);
   } finally {
     arm64Cs.close();
   }

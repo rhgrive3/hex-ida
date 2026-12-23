@@ -140,3 +140,56 @@ both layouts and checks single-entry guard chains and shared entries.
   evaluates c once and keeps L for other incoming jumps. The independent
   CFG and AST interpreters in `test_display_forward_joins` exercise nested
   tests, loop entry and bypass, an external entry and a shared destination.
+
+### REG-NARROW-NOT
+
+The value of a GP `OP_NOT` has the unsigned W or X type of the instruction.
+Type inference can annotate it with a narrower type taken from an extension
+reader. Using that annotation made the printer drop the extension:
+`mvn w8,w1; cmp w0,w8,uxtb` became `a1 >= ~a2`. The cast/expression probe
+feeds nine annotations (none and signed/unsigned 8 to 64 bits) to the
+production backend and printer in both modes, for each NOT width and each
+valid 8/16/32-bit extension. Z3 evaluates each of the 360 emitted cast chains
+with C integer promotions and proves it equal to the A64 extension for all
+64-bit inputs. The text without the narrowing cast is a refuted control.
+The native test `check_narrow_not_extension` executes the full decompilation
+of 600 CMP/CMN/ADD/SUB extended-register functions with UBSan.
+
+### REG-CALLEE-READS
+
+Recompile C rejects a call when an argument register X0-X7, X8, V0-V7 or a
+stack argument has an unknown value. `analyze_arm64_callee_reads` drops that
+gap only when the machine code of the direct callee never reads the location.
+It is a monotone fixpoint over the callee and everything it calls:
+
+- `reads` grows from empty and `written` (defined on every path) shrinks from
+  full. A read counts unless the register is written on all paths before it.
+  Partial writes such as MOVK or a lane insert count as reads.
+- SP and copies of SP are tracked as offsets from the entry SP. An access that
+  ends above it, or whose offset is unknown, may read stack arguments. That
+  includes accesses made by an analyzed callee, through SP or a copy in X9-X29.
+  Unknown code reached while we have a frame reads only that frame (AAPCS64).
+- Indirect calls, import stubs, unmapped or undecodable code and any exhausted
+  limit count as reading every argument. A limit discards all results.
+- A callee that reads X9-X29 or V8-V31 from its caller, moves SP, or does not
+  restore X19-X29 or D8-D15 is an outlined fragment. Nothing is concluded.
+
+Two facts are assumed, not proven. Code reached through an unknown call obeys
+AAPCS64. A pointer to a local object is not used to reach another object.
+
+Regression: `test_arm64_callee_reads_native`. Without mapped code the output is
+unchanged. `native-decompile-runner --code-map` measures the effect separately;
+the context-free G-RECOMPILE number does not include it.
+
+### Addresses of global data in the interactive view
+
+ID: REG-GLOBAL-DISPLAY-ADDRESS (`ir_global_display.cpp`, `HEX_EMIT_FLAG_FOLD_GLOBALS`).
+The pass prints `(uint64_t)unk_PAGE + k` as `(uint64_t)unk_<PAGE + k>`. It accepts
+only a 64-bit integer or byte pointer base, addition, `0 <= k < 2^31` and a sum
+without a carry. `cast-expr-simplify-proof.py` runs the production matcher over
+base types, widths, operand orders and limits, and Z3 checks each folded address
+and the whole admitted domain. Regression: `test_ir_global_display_native`.
+
+Only `globalDataDisplay` sets the flag. That option also replaces the embedded
+bytes with extern declarations, so its text is for reading: it does not link, and
+translation units, recompilation and MCP never request or reuse it.

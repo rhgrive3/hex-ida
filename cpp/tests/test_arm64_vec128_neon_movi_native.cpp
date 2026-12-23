@@ -565,7 +565,7 @@ int main() {
         kRet,
     };
     decompile_check(words, "ce07_double_ret_fmov_d1_d0", true,
-                    "sub_308C(1.0, v2)", nullptr, &protos);
+                    "sub_308C(1.0, sub_3040())", nullptr, &protos);
   }
 
   // 22. Positive (M4-R3-F1): nonzero 64-bit movi d0, #0x000000000000ff00 vs bl known_double

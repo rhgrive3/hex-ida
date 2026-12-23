@@ -320,9 +320,42 @@ static void test_merge_origins_and_bind_arena_ptr() {
   assert(hex_identity_alloc(128) == nullptr);  // Still fixed tiny arena after reset!
 }
 
+static void test_streamed_digest() {
+  uint32_t bytes_state[8] = {};
+  const uint8_t data[] = {0, 1, 10, 19, 100, 255};
+  char expected[32] = {};
+  assert(hex_identity_digest_bytes(data, 6, 0, 6, 2, 4, expected) == HEX_OK);
+  assert(hex_identity_feed_bytes(data, 3, 2, 3, 1, bytes_state) == HEX_OK);
+  assert(hex_identity_feed_bytes(data, 1048577, 0, 0, 0, bytes_state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_bytes(data, 3, 0, 4, 0, bytes_state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_bytes(data, 3, 0, 0, 4, bytes_state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_bytes(data + 3, 1, 0, 1, 0, bytes_state) == HEX_OK);
+  assert(hex_identity_feed_bytes(data + 4, 2, 0, 0, 2, bytes_state) == HEX_OK);
+  assert(std::memcmp(expected, bytes_state, sizeof(expected)) == 0);
+  uint32_t state[] = {HEX_FNV64_OFFSET_LOW, HEX_FNV64_OFFSET_HIGH,
+                      HEX_FNV64_OFFSET_HIGH, HEX_FNV64_OFFSET_LOW};
+  const uint16_t malformed[] = { '[', 384, 2, 'a' };
+  assert(hex_identity_feed_json(malformed, 4, state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_json(malformed, 32769, state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_json(nullptr, 1, state) == HEX_ERR_INVALID_ARG);
+  assert(hex_identity_feed_json(malformed, 1, nullptr) == HEX_ERR_INVALID_ARG);
+  const uint16_t a[] = {'[', 384, 7, 0xd800, 0, '\n', '"', '\\', 0xd83d, 0xde00};
+  const uint16_t b[] = {',', 383, ',', 385, 4, 'n', 'u', 'l', 'l', ']'};
+  assert(hex_identity_feed_json(a, 10, state) == HEX_OK);
+  assert(hex_identity_feed_json(b, 10, state) == HEX_OK);
+  const std::u16string text = u"[\"\\ud800\\u0000\\n\\\"\\\\\U0001f600\",255,null]";
+  for (int pair = 0; pair < 2; ++pair) {
+    uint64_t h = pair ? HEX_FNV64_OFFSET_SWAPPED : HEX_FNV64_OFFSET_BASIS;
+    for (char16_t unit : text) h = (h ^ unit) * HEX_FNV64_PRIME;
+    assert(state[2 * pair] == static_cast<uint32_t>(h));
+    assert(state[2 * pair + 1] == (h >> 32));
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_streamed_digest();
   test_golden_identity_outputs();
   test_js_number_parity();
   test_null_guards_and_depth_limit();

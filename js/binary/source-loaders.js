@@ -29,7 +29,7 @@ function detectManagedMagic(prefix) {
   if (prefix.byteLength >= 8
     && prefix[0] === 0xca && prefix[1] === 0xfe && prefix[2] === 0xba && prefix[3] === 0xbe) {
     const major = (prefix[6] << 8) | prefix[7];
-    if (major >= 45 && major <= 100) return 'jvm';
+    if (major >= 45 && major <= 61) return 'jvm';
   }
   return null;
 }

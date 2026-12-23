@@ -33,6 +33,7 @@ export const HEX_OK = 0;
 const HEX_ERR_OOM = 2;
 export const HEX_EMIT_FLAG_JS_PARITY = 1;
 export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
+export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -297,6 +298,78 @@ export function wasmStableStringify(value) {
     return result;
   } catch (err) {
     return noteFallback('identity', 'wasm_exception', err);
+  }
+}
+
+// Keep the hash state outside scratch between batches. Enumerating the next
+// object can run JS getters, including nested calls into the engine.
+export function wasmFeedIdentityJson(tokens, count, state) {
+  const domain = 'identity_stream';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!ex?.hex_identity_feed_json || !isWasmBulkMemorySupported()) return noteFallback(domain, 'wasm_unavailable');
+  if (!(tokens instanceof Uint16Array) || !(state instanceof Uint32Array) || state.length !== 4 ||
+      !Number.isInteger(count) || count <= 0 || count > 32768 || count > tokens.length) {
+    return noteFallback(domain, 'invalid_batch');
+  }
+  try {
+    ex.hex_identity_reset();
+    const ptr = ex.hex_identity_alloc(16 + count * 2);
+    if (!ptr) return noteFallback(domain, 'oom');
+    new Uint32Array(ex.memory.buffer, ptr, 4).set(state);
+    new Uint16Array(ex.memory.buffer, ptr + 16, count).set(tokens.subarray(0, count));
+    const rc = ex.hex_identity_feed_json(ptr + 16, count, ptr);
+    if (rc !== HEX_OK) return noteFallback(domain, 'wasm_status_' + rc);
+    state.set(new Uint32Array(ex.memory.buffer, ptr, 4));
+    recordWasmCall(domain);
+    return true;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
+export function wasmDigestByteRange(bytes, start, end, maskStart, maskEnd) {
+  const domain = 'identity_bytes';
+  if (getEngineMode() === 'js') return null;
+  const ex = getHexEngineExportsSafe();
+  if (!ex?.hex_identity_digest_bytes || !isWasmBulkMemorySupported()) return noteFallback(domain, 'wasm_unavailable');
+  if (!(bytes instanceof Uint8Array) || ![start, end, maskStart, maskEnd].every(Number.isSafeInteger) ||
+      start < 0 || end < start || end > bytes.length) {
+    return noteFallback(domain, 'invalid_range');
+  }
+  // REG-IDENTITY-LARGE: hash the entire file with one bounded allocation.
+  // Keep mask coordinates absolute until each slice is ready to copy.
+  const capacity = 1024 * 1024;
+  const length = end - start;
+  if (length > capacity && !ex.hex_identity_feed_bytes) return noteFallback(domain, 'stream_unavailable');
+  try {
+    const source = new Uint8Array(bytes.buffer, bytes.byteOffset + start, length);
+    if (source.buffer === ex.memory.buffer) return noteFallback(domain, 'scratch_alias');
+    ex.hex_identity_reset();
+    const ptr = ex.hex_identity_alloc(32 + Math.min(length, capacity));
+    if (!ptr) return noteFallback(domain, 'oom');
+    const dest = new Uint8Array(ex.memory.buffer, ptr + 32, Math.min(length, capacity));
+    for (let offset = 0; ; offset += capacity) {
+      const n = Math.min(capacity, length - offset);
+      const last = offset + n === length;
+      dest.set(source.subarray(offset, offset + n));
+      const relative = pos => Math.min(n, Math.max(0, pos - (start + offset)));
+      const lo = relative(maskStart), hi = relative(maskEnd);
+      const rc = length <= capacity
+        ? ex.hex_identity_digest_bytes(ptr + 32, n, 0, n, lo, hi, ptr)
+        : ex.hex_identity_feed_bytes(ptr + 32, n, lo, hi, (offset === 0 ? 1 : 0) | (last ? 2 : 0), ptr);
+      if (rc !== HEX_OK) return noteFallback(domain, 'wasm_status_' + rc);
+      if (last) break;
+    }
+    const result = textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, 32));
+    recordWasmCall(domain);
+    return result;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
   }
 }
 
@@ -4832,17 +4905,25 @@ const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$
 // name the symbol instead of materializing the page. Any other slot, or a
 // slot whose relocation is not an addend-0 GLOB_DAT of that symbol, is left
 // for the caller to reject.
-const IR_V2_GOT_SLOT_LOAD_RE = /\*\(void\*\*\)\(\(uint8_t\*\)(unk_[0-9a-fA-F]+) \+ (0x[0-9a-fA-F]+|\d+)\)/g;
+// The second form is the same load printed with HEX_EMIT_FLAG_FOLD_GLOBALS.
+const IR_V2_GOT_SLOT_LOAD_RE = /\*\(void\*\*\)(?:\(\(uint8_t\*\)(unk_[0-9a-fA-F]+) \+ (0x[0-9a-fA-F]+|\d+)\)|(unk_[0-9a-fA-F]+)\b)/g;
 const IR_V2_STACK_GUARD_SYMBOL = '__stack_chk_guard';
 const R_AARCH64_GLOB_DAT = 1025;
+
+// ET_REL: section addresses and ADRP pages are not assigned yet.
+function isElfRelocatableObject(bytes) {
+  return bytes instanceof Uint8Array && bytes.length >= 18 && bytes[0] === 0x7f && bytes[1] === 0x45
+    && bytes[2] === 0x4c && bytes[3] === 0x46 && (bytes[5] === 2 ? bytes[17] : bytes[16]) === 1
+    && (bytes[5] === 2 ? bytes[16] : bytes[17]) === 0;
+}
 
 function rewriteIrV2StackGuardGotLoads(inputText, fileBytes) {
   if (!fileBytes || !inputText.includes('unk_')) return null;
   const relocs = parseElf64SectionsAndSyms(fileBytes)?.symbolRelocs;
   if (!(relocs instanceof Map) || relocs.size === 0) return null;
   let replaced = 0;
-  const rewritten = inputText.replace(IR_V2_GOT_SLOT_LOAD_RE, (whole, ident, off) => {
-    const slot = BigInt('0x' + ident.slice(4)) + BigInt(off);
+  const rewritten = inputText.replace(IR_V2_GOT_SLOT_LOAD_RE, (whole, page, off, folded) => {
+    const slot = BigInt('0x' + (page ?? folded).slice(4)) + BigInt(off ?? 0);
     const rel = relocs.get(slot);
     if (!rel || rel.name !== IR_V2_STACK_GUARD_SYMBOL || rel.type !== R_AARCH64_GLOB_DAT || rel.addend !== 0n) return whole;
     replaced += 1;
@@ -4894,10 +4975,16 @@ function rebaseIrV2ScalarAdrpPage(text, fileBytes, dwarfGlobals) {
     const before = masked.slice(masked.lastIndexOf('\n', use.index) + 1, use.index).trim();
     const tail = masked.indexOf('\n', use.index + use[0].length);
     const after = masked.slice(use.index + use[0].length, tail < 0 ? masked.length : tail).trim();
-    // These exact IR-v2 statement forms exclude an escaping pointer, another
-    // offset/subscript/member, and casts or address arithmetic around the access.
-    if (!before && /^= [A-Za-z_]\w*;$/.test(after)) writes = true;
-    else if (/^[A-Za-z_]\w* =$/.test(before) && after === ';') reads = true;
+    // The match is a whole dereference at this offset. Around it, exclude an
+    // escaping address (&, ++, --), a subscript or member, a call through the
+    // value and a compound assignment. REG-DISPLAY-FOLD puts the access inside
+    // larger expressions, for example in the linked fixture use_three:
+    //   *(uint64_t*)((uint8_t*)unk_220000 + 0x208) = sub_210158(a1, a2, a3);
+    //   return *(uint64_t*)((uint8_t*)unk_220000 + 0x208) + 9;
+    const prev = masked[use.index - 1];
+    if (!before && /^= [^=]/.test(after)) writes = true;
+    else if (before && /[\s()]/.test(prev) && !/(?:[&+\-]|\bsizeof)\s*\(+$/.test(before) &&
+        /^(?:[;,)?:]|[+\-*\/%&|^] |(?:<<|>>|[=!<>]=|[<>]|&&|\|\|) )/.test(after)) reads = true;
     else return null;
   }
   if (!reads || !writes) return null;
@@ -5001,8 +5088,15 @@ function maskedRodataReadEnd(text, ident, base, fileBytes, elfInfo, loadSegs) {
     `\\k<spill>\\s*=\\s*${fn.arg};\\s*\\k<index>\\s*=\\s*\\k<spill>;\\s*\\k<word>\\s*=\\s*${load}` +
     `\\(\\(uint64_t\\)\\(\\k<index>\\s*&\\s*(?:1|0x1)\\)\\s*<<\\s*3\\)\\);\\s*return\\s+\\k<word>;\\s*$`
   ).exec(fn.body)?.groups;
-  if (!direct && (!split || new Set([fn.arg, split.index, split.spill, split.word]).size !== 4)) return 0;
-  const offset = BigInt((direct || split).offset);
+  // REG-DISPLAY-FOLD prints the index and the loaded word inside the return:
+  //   sv_4 = a1; return *(uint64_t*)((uint64_t)unk_200000 + 376 + ((uint64_t)(sv_4 & 1) << 3));
+  const folded = direct || split ? null : new RegExp(
+    `^\\s*${fn.paramType}\\s+(?<spill>${id});\\s*\\k<spill>\\s*=\\s*${fn.arg};\\s*return\\s+${load}` +
+    `\\(\\(uint64_t\\)\\(\\k<spill>\\s*&\\s*(?:1|0x1)\\)\\s*<<\\s*3\\)\\);\\s*$`
+  ).exec(fn.body)?.groups;
+  const names = split ? [fn.arg, split.index, split.spill, split.word] : folded ? [fn.arg, folded.spill] : [];
+  if (!direct && (!names.length || new Set(names).size !== names.length)) return 0;
+  const offset = BigInt((direct || split || folded).offset);
   if (offset + 16n > 65536n) return 0;
   const lo = base + offset, hi = lo + 16n;
   if ((lo & 7n) !== 0n || hi > (1n << 64n)) return 0;
@@ -5846,7 +5940,10 @@ function maskCCodeForUnkScan(text) {
   return out.join('');
 }
 
-export function nameIrV2UnkGlobals(text, symbolFor) {
+// `display` (globalDataDisplay): the text is only read and declares every global
+// as `extern unsigned char name[]`, so a name always means the address. Scalars
+// and reserved `_X`/`__x` names are shown too, and `$` or `.` prints as `_`.
+export function nameIrV2UnkGlobals(text, symbolFor, { display = false } = {}) {
   if (typeof text !== 'string' || typeof symbolFor !== 'function' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) return text;
   const masked = maskCCodeForUnkScan(text);
   const present = new Set(masked.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
@@ -5861,8 +5958,10 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
     addrByToken.set(token, addr);
     let name = null;
     try { name = symbolFor(addr); } catch { name = null; }
+    if (display && typeof name === 'string') name = name.replace(/[$.]/g, '_');
     if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
-    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__|_[A-Z])/.test(name) || present.has(name)) continue;
+    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || present.has(name)
+      || (display ? /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__builtin_)/ : /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__|_[A-Z])/).test(name)) continue;
     byToken.set(token, name);
     if (!addrsByName.has(name)) addrsByName.set(name, new Set());
     addrsByName.get(name).add(addr);
@@ -5911,7 +6010,7 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
     const addr = addrByToken.get(token);
     const uses = usesByAddr.get(addr) || 0;
     const scalar = scalarByAddr.get(addr) || 0;
-    if (addrsByName.get(name).size > 1 || uses === 0 || scalar >= uses) byToken.delete(token);
+    if (addrsByName.get(name).size > 1 || uses === 0 || (!display && scalar >= uses)) byToken.delete(token);
   }
   if (!byToken.size) return text;
   // Replace only code-span occurrences (preserving exact string literals and comments).
@@ -5926,9 +6025,9 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
   return result + text.slice(lastIdx);
 }
 
-export function applyIrV2UnkSymbolNames(post, symbolFor) {
+export function applyIrV2UnkSymbolNames(post, symbolFor, options = {}) {
   if (!post || typeof post.text !== 'string') return post;
-  const named = nameIrV2UnkGlobals(post.text, symbolFor);
+  const named = nameIrV2UnkGlobals(post.text, symbolFor, options);
   if (named === post.text) return post;
   post.text = named;
   post.lines = named.split('\n');
@@ -8097,7 +8196,7 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -8234,7 +8333,12 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       }
     }
 
-    const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0);
+    // REG-GLOBAL-DISPLAY-ADDRESS: the reader needs the address of a global, not
+    // the bytes that make the C link. A relocatable object has no address yet
+    // (its ADRP holds 0), so it keeps the materializer's checks.
+    const displayGlobals = globalDataDisplay === true && !isElfRelocatableObject(fileBytes);
+    const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0)
+      | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0);
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;
@@ -8492,15 +8596,23 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
-    if (post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
+    // REG-GLOBAL-DISPLAY-REGISTER-INPUT: Swift passes self in X20 and outlined
+    // code reads its caller's registers. `f(uint64_t a1, uint64_t* in_x20)` says
+    // so to a reader; the JS text for the same code (corpus v1 #774) was only
+    // `__hex_unresolved_external_branch();`. Other callers still need a signature
+    // that the function's callers match.
+    if (globalDataDisplay !== true && post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
     let linkedStorageTypeUnproven = false;
-    if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
+    if (displayGlobals && post.bypassedForIrV2) {
+      const guard = rewriteIrV2StackGuardGotLoads(post.text, fileBytes);
+      if (guard) applyIrV2UnkMaterialization(post, guard);
+    } else if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
       const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes, allowLinkedStorageDisplay, dwarfGlobals });
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       linkedStorageTypeUnproven = mat.linkedStorageTypeUnproven === true;
       applyIrV2UnkMaterialization(post, mat);
     }
-    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor);
+    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor, { display: displayGlobals });
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');
@@ -10223,6 +10335,59 @@ export function wasmExtractElfSymbols(
 let activeProgramScanGeneration = 0;
 let nextProgramScanGeneration = 1;
 
+// Sparse function-boundary records. Always detach the output from scratch
+// before returning to the worker, which may call other engine APIs or yield.
+export const DISCOVERY_SCAN_WORDS = 65536;
+export function wasmArm64FunctionDiscovery(bytes, evidence = false) {
+  const domain = evidence ? 'function_evidence' : 'function_discovery';
+  const flags = (evidence ? 1 : 0) | (getEngineMode() === 'wasm' ? 2 : 0);
+  return scanFunctionBlock(domain, bytes, [flags], false);
+}
+
+export function wasmArm64FunctionMetadata(bytes, field, image, lo, hi, kind, format) {
+  const domain = 'function_metadata';
+  // REG-DISCOVERY-POINTERS: a JS address beyond uint64 must not wrap
+  // through an i64 argument. Fall back to BigInt for such domains.
+  if (![field, image, lo, hi].every(a => typeof a === 'bigint' && a === BigInt.asUintN(64, a)) ||
+      lo >= hi || !Number.isInteger(kind) || kind < 0 || kind > 3 ||
+      !Number.isInteger(format) || format < 0 || format > 0xffffffff) {
+    return noteFallback(domain, 'invalid_domain');
+  }
+  return scanFunctionBlock(domain, bytes, [field, image, lo, hi, kind, format], true);
+}
+
+function scanFunctionBlock(domain, bytes, params, metadata) {
+  const mode = getEngineMode();
+  if (mode === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  const scan = metadata ? ex?.hex_arm64_function_metadata : ex?.hex_arm64_function_discovery;
+  if (typeof scan !== 'function' || !isWasmBulkMemorySupported()) {
+    return noteFallback(domain, 'wasm_unavailable');
+  }
+  if (!(bytes instanceof Uint8Array) || bytes.length % 4 || bytes.length > DISCOVERY_SCAN_WORDS * 4) {
+    return noteFallback(domain, 'invalid_block');
+  }
+  const count = bytes.length / 4;
+  if (!count) return new Int32Array(0);
+  try {
+    resetEngineScratch(ex);
+    const input = allocEngineScratch(ex, bytes.length);
+    const stride = metadata ? 1 : 2;
+    const output = allocEngineScratch(ex, count * stride * 4);
+    if (!input || !output) return noteFallback(domain, 'oom');
+    new Uint8Array(ex.memory.buffer, input, bytes.length).set(bytes);
+    const n = scan(input, count, ...params, output, count);
+    if (!Number.isInteger(n) || n < (metadata ? 0 : 1) || n > count) return noteFallback(domain, 'invalid_result');
+    const events = new Int32Array(ex.memory.buffer, output, n * stride).slice();
+    recordWasmCall(domain);
+    return events;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
 // The ARM64 value-scan ABI uses a caller-owned register file (32 registers
 // and 32 spans) and 9 words/event for shapes or 4 words/access for fields.
 // Never retain a view into shared scratch storage across a yield.
@@ -10263,6 +10428,107 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
   }
 }
 
+// Full native field query. Each output row is [slot, word index, flags
+// with measured width in the upper half]. The query is private to a job.
+export function wasmScanArm64FieldMatches(words, state) {
+  const domain = 'field_access_matches';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!isWasmBulkMemorySupported() || typeof ex?.hex_auto_xref !== 'function')
+    return noteFallback(domain, 'wasm_unavailable');
+  if (!(words instanceof Uint32Array) || words.length > VALUE_SCAN_WORDS ||
+      !(state instanceof Uint32Array) || state.length < 10 || (state.length - 6) % 4 ||
+      state.length > 6 + 4 * 65536) return noteFallback(domain, 'invalid_block');
+  const m = (state.length - 6) / 4, n = words.length;
+  const size = 4 * (7 + 6 * m + 17 * n);
+  try {
+    resetEngineScratch(ex);
+    const ptr = allocEngineScratch(ex, size);
+    if (!ptr) return noteFallback(domain, 'oom');
+    const data = new Uint32Array(ex.memory.buffer, ptr, size / 4);
+    data.set(state);
+    data.set(words, state.length);
+    if (ex.hex_auto_xref(ptr, size, 11, n, m) !== HEX_OK || data[3] > 4 * n)
+      return noteFallback(domain, 'invalid_result');
+    const start = state.length + 5 * n;
+    const hits = data.slice(start, start + 3 * data[3]);
+    state.set(data.subarray(0, state.length));
+    recordWasmCall(domain);
+    return hits;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
+// REG-STAGE1-BATCH (scan-parallel-equivalence): transfer a bounded block,
+// never a scratch pointer. A second job may reset the arena at any await.
+export function wasmScanArm64Branches(words, base, offset, start, end, size) {
+  const domain = 'arm64_decode';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!isWasmBulkMemorySupported() || !ex?.hex_arm64_scan_branches) return noteFallback(domain, 'branches_unavailable');
+  if (!(words instanceof Uint32Array) || !words.length || words.length > 65536 ||
+      typeof base !== 'bigint' || base < 0n || base > 0xffffffffffffffffn ||
+      ![offset, start, end, size].every(x => Number.isSafeInteger(x) && x >= 0 && x <= 0xffffffff)) {
+    return noteFallback(domain, 'invalid_branch_block');
+  }
+  try {
+    resetEngineScratch(ex);
+    const input = allocEngineScratch(ex, words.byteLength);
+    const output = allocEngineScratch(ex, words.byteLength * 2);
+    if (!input || !output) return noteFallback(domain, 'oom');
+    new Uint32Array(ex.memory.buffer, input, words.length).set(words);
+    const n = ex.hex_arm64_scan_branches(input, words.length, base, offset, start, end, size, output, words.length);
+    if (!Number.isInteger(n) || n < 0 || n > words.length) return noteFallback(domain, 'invalid_branches');
+    const edges = new Uint32Array(ex.memory.buffer, output, 2 * n).slice();
+    recordWasmCall(domain);
+    return edges;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
+export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges, fullDecode = getEngineMode() === 'wasm') {
+  const domain = 'loop_kills';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!isWasmBulkMemorySupported() || !ex?.hex_arm64_scan_loop_kills) return noteFallback(domain, 'wasm_unavailable');
+  // REG-STAGE1-ST1: older binaries silently ignore the added mode argument.
+  if (fullDecode && ex.hex_arm64_scan_loop_kills.length < 11) return noteFallback(domain, 'full_decode_unavailable');
+  const arrays = [words, marks, state, headers];
+  if (!arrays.every(x => x instanceof Uint32Array) || !words.length || words.length > 8192 ||
+      typeof base !== 'bigint' || base < 0n || base > 0xffffffffffffffffn ||
+      !Number.isSafeInteger(offset) || offset < 0 || offset > 0xffffffff ||
+      marks.length !== words.length || state.length !== 100 || headers.length % 68 || headers.length > 16384 * 68 ||
+      !Number.isSafeInteger(edges) || edges < 0 || edges > words.length) {
+    return noteFallback(domain, 'invalid_block');
+  }
+  try {
+    resetEngineScratch(ex);
+    const ptrs = arrays.map(x => allocEngineScratch(ex, Math.max(8, x.byteLength)));
+    const output = allocEngineScratch(ex, Math.max(8, edges * 4));
+    if (ptrs.includes(0) || !output) return noteFallback(domain, 'oom');
+    const views = arrays.map((x, i) => new Uint32Array(ex.memory.buffer, ptrs[i], x.length));
+    views.forEach((v, i) => v.set(arrays[i]));
+    const n = ex.hex_arm64_scan_loop_kills(ptrs[0], words.length, base, offset, ptrs[1], ptrs[2], ptrs[3],
+      headers.length / 68, output, edges, fullDecode ? 1 : 0);
+    if (n !== edges) return noteFallback(domain, 'invalid_result');
+    const masks = new Uint32Array(ex.memory.buffer, output, n).slice();
+    state.set(views[2]);
+    headers.set(views[3]);
+    recordWasmCall(domain);
+    return masks;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
 export function wasmCreateArm64ProgramScanSession(opts = {}) {
   if (getEngineMode(opts) === 'js') return noteFallback('program_scan', 'wasm_disabled');
   if (activeProgramScanGeneration !== 0) return noteFallback('program_scan', 'session_busy');
@@ -10286,7 +10552,9 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
   }
   const rangeStart = BigInt(opts.rangeStart ?? 0n);
   const totalWords = (opts.totalWords >>> 0);
-  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0) | (opts.parallel ? 4 : 0);
+  const fullDecode = opts.parallel && (opts.fullDecode ?? getEngineMode(opts) === 'wasm');
+  if (fullDecode && !(ex.hex_arm64_scan_loop_kills?.length >= 11)) return noteFallback('program_scan', 'full_decode_unavailable');
+  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0) | (opts.parallel ? 4 : 0) | (fullDecode ? 8 : 0);
 
   try {
     const rsLo = Number(rangeStart & 0xffffffffn) >>> 0;

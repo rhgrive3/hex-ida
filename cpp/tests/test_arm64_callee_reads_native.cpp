@@ -1,0 +1,248 @@
+// REG-CALLEE-READS: register and stack arguments that a direct callee provably
+// never reads, and the unknown-argument gaps this closes in Recompile C.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "decompiler/ir/arm64_callee_reads.hpp"
+#include "engine_runtime.hpp"
+
+using namespace hex::decompiler::ir;
+
+static int g_failures = 0;
+#define CHECK(cond) \
+  do { \
+    if (!(cond)) { \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures; \
+    } \
+  } while (0)
+
+static constexpr uint64_t kVa = 0x100000ULL;
+static uint32_t bl(uint32_t at, uint32_t to) { return 0x94000000u | ((to - at) & 0x3FFFFFFu); }
+static uint32_t b(uint32_t at, uint32_t to) { return 0x14000000u | ((to - at) & 0x3FFFFFFu); }
+
+static Arm64CalleeReads prove(const std::vector<uint32_t>& code, uint32_t at = 0u, uint32_t* missing = nullptr) {
+  const size_t bytes = 16u << 20;
+  auto buf = std::make_unique<uint8_t[]>(bytes);
+  hex::Arena arena;
+  arena.init_fixed(buf.get(), bytes);
+  const Arm64CodeRegion region{kVa, code.data(), static_cast<uint32_t>(code.size())};
+  const uint64_t target = kVa + 4ULL * at;
+  Arm64CalleeReads out{};
+  uint64_t need[4]{};
+  uint32_t n = 0u;
+  CHECK(analyze_arm64_callee_reads(arena, &region, 1u, &target, 1u, &out, need, 4u, &n) == HEX_OK);
+  if (missing) *missing = n;
+  return out;
+}
+static bool nothing_proven(const Arm64CalleeReads& r) { return r.reads == ~0ULL && r.stack; }
+
+static void test_register_reads() {
+  // add x0,x0,x2; ret
+  Arm64CalleeReads r = prove({0x8B020000u, 0xD65F03C0u});
+  CHECK(!r.never_reads_gp(0u) && r.never_reads_gp(1u) && !r.never_reads_gp(2u) && r.never_reads_gp(8u));
+  CHECK(r.never_reads_vec_args() && !r.stack);
+  // mov x1,#1; add x0,x0,x1; ret: X1 is defined first.
+  r = prove({0xD2800021u, 0x8B010000u, 0xD65F03C0u});
+  CHECK(r.never_reads_gp(1u));
+  // cbz x0,+8; mov x1,#1; add x0,x0,x1; ret: one path keeps the entry X1.
+  r = prove({0xB4000040u, 0xD2800021u, 0x8B010000u, 0xD65F03C0u});
+  CHECK(!r.never_reads_gp(1u));
+  // movk x1,#1; ret keeps 48 bits of X1; ins v3.s[0],w4 keeps 96 bits of V3.
+  CHECK(!prove({0xF2800021u, 0xD65F03C0u}).never_reads_gp(1u));
+  r = prove({0x4E041C83u, 0xD65F03C0u});
+  CHECK(!r.never_reads_gp(4u) && !r.never_reads_vec_args());
+  // sqdmulh v0.8h,v0.8h,v1.h[1]: bit 20 is part of the index, not of Vm.
+  CHECK(((prove({0x4F51C000u, 0xD65F03C0u}).reads >> 33u) & 1u) != 0u);
+  // orr/bic v0.4s,#1 modify V0. movi and mvni define it.
+  CHECK(!prove({0x4F001420u, 0xD65F03C0u}).never_reads_vec_args());
+  CHECK(!prove({0x6F001420u, 0xD65F03C0u}).never_reads_vec_args());
+  CHECK(prove({0x4F000420u, 0xD65F03C0u}).never_reads_vec_args());
+  CHECK(prove({0x6F000420u, 0xD65F03C0u}).never_reads_vec_args());
+  // str x8,[x0]; ret
+  CHECK(!prove({0xF9000008u, 0xD65F03C0u}).never_reads_gp(8u));
+}
+
+static void test_stack_reads() {
+  CHECK(prove({0xF94003E0u, 0xD65F03C0u}).stack);                            // ldr x0,[sp]
+  CHECK(!prove({0xF81F0FE0u, 0xF84107E0u, 0xD65F03C0u}).stack);              // str x0,[sp,#-16]!; ldr x0,[sp],#16
+  // sub sp,sp,#16; ldr x0,[sp,#8] / [sp,#16]; add sp,sp,#16; ret
+  CHECK(!prove({0xD10043FFu, 0xF94007E0u, 0x910043FFu, 0xD65F03C0u}).stack);
+  CHECK(prove({0xD10043FFu, 0xF9400BE0u, 0x910043FFu, 0xD65F03C0u}).stack);
+  // stp x29,x30,[sp,#-16]!; mov x29,sp; ldr x0,[x29,#16]; ldp x29,x30,[sp],#16; ret
+  CHECK(prove({0xA9BF7BFDu, 0x910003FDu, 0xF9400BA0u, 0xA8C17BFDu, 0xD65F03C0u}).stack);
+  CHECK(!prove({0xA9BF7BFDu, 0x910003FDu, 0xF94007A0u, 0xA8C17BFDu, 0xD65F03C0u}).stack);
+  // add x8,sp,#0; ldr x0,[x8]: through a copied base. va_start does the same.
+  CHECK(prove({0x910003E8u, 0xF9400100u, 0xD65F03C0u}).stack);
+  // stp x29,x30,[sp,#-16]!; mov x29,sp; movi v29.16b,#1; ldr x0,[x29,#16]; ldp; ret:
+  // a write of V29 does not change the frame address in X29.
+  CHECK(prove({0xA9BF7BFDu, 0x910003FDu, 0x4F00E43Du, 0xF9400BA0u, 0xA8C17BFDu, 0xD65F03C0u}).stack);
+  // REG-CALLEE-READS-STORED-FRAME: stp x29,x30,[sp,#-32]!; add x29,sp,#32;
+  // str x29,[sp,#16]; ldr x9,[sp,#16]; ldr x0,[x9]; ldp x29,x30,[sp],#32; ret.
+  // X9 is the entry SP again.
+  CHECK(prove({0xA9BE7BFDu, 0x910083FDu, 0xF9000BFDu, 0xF9400BE9u, 0xF9400120u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
+  // add x29,sp,#16 and ldr x0,[x9,#16] reach the same address.
+  CHECK(prove({0xA9BE7BFDu, 0x910043FDu, 0xF9000BFDu, 0xF9400BE9u, 0xF9400920u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
+  // stp x29,x30,[sp,#-16]!; mov x29,sp; cbz x0,+12; ldp x29,x30,[sp],#16; ret;
+  // bl g; and the next function: stp x29,x30,[sp,#-16]!; ldp; ret. g: brk #0.
+  CHECK(!prove({0xA9BF7BFDu, 0x910003FDu, 0xB4000060u, 0xA8C17BFDu, 0xD65F03C0u, bl(5u, 9u), 0xA9BF7BFDu,
+                0xA8C17BFDu, 0xD65F03C0u, 0xD4200000u}).stack);
+  // The first form through stlr x29,[x0]; ldr x9,[x0].
+  CHECK(prove({0xA9BE7BFDu, 0x910083FDu, 0xC89FFC1Du, 0xF9400009u, 0xF9400120u, 0xA8C27BFDu, 0xD65F03C0u}).stack);
+  // sub sp,sp,#32; add x8,sp,#16; str x8,[sp,#8]; ldr x9,[sp,#8]; ldr x0,[x9];
+  // add sp,sp,#32; ret stores the address of a local object.
+  CHECK(!prove({0xD10083FFu, 0x910043E8u, 0xF90007E8u, 0xF94007E9u, 0xF9400120u, 0x910083FFu, 0xD65F03C0u}).stack);
+  // ldr x0,[sp,x1,lsl #3]
+  CHECK(prove({0xF8617BE0u, 0xD65F03C0u}).stack);
+}
+
+static void test_interprocedural() {
+  // f: stp x29,x30,[sp,#-16]!; bl g; ldp x29,x30,[sp],#16; ret    g: mov x0,x3; ret
+  std::vector<uint32_t> code = {0xA9BF7BFDu, bl(1u, 4u), 0xA8C17BFDu, 0xD65F03C0u, 0xAA0303E0u, 0xD65F03C0u};
+  Arm64CalleeReads r = prove(code);
+  CHECK(r.never_reads_gp(0u) && r.never_reads_gp(1u) && !r.never_reads_gp(3u) && !r.stack);
+  // A recursive callee converges: g calls itself.
+  code = {0xB40000A0u, 0xA9BF7BFDu, bl(2u, 0u), 0xAA0203E0u, 0xA8C17BFDu, 0xD65F03C0u};  // cbz x0,+20
+  r = prove(code);
+  CHECK(!r.never_reads_gp(2u) && r.never_reads_gp(1u));
+  // An indirect call and an import stub can read every argument.
+  r = prove({0xA9BF7BFDu, 0xD63F0120u, 0xA8C17BFDu, 0xD65F03C0u});  // blr x9
+  CHECK(nothing_proven(r));
+  r = prove({0x90000010u, 0xF9400210u, 0xD61F0200u});               // adrp/ldr/br x16
+  CHECK(!r.never_reads_gp(0u) && !r.never_reads_gp(8u) && !r.never_reads_vec_args() && r.stack);
+  // helper: ldr x0,[sp,x1]; ret with X1 = 16 reads above the frame of f.
+  CHECK(prove({0xA9BF7BFDu, 0xD2800201u, bl(2u, 5u), 0xA8C17BFDu, 0xD65F03C0u, 0xF8616BE0u, 0xD65F03C0u}).stack);
+  // mov x9,sp; bl helper; helper: ldr x0,[x9,#16]; ret
+  CHECK(prove({0xA9BF7BFDu, 0x910003E9u, bl(2u, 5u), 0xA8C17BFDu, 0xD65F03C0u, 0xF9400920u, 0xD65F03C0u}).stack);
+  // stp x19,x30,[sp,#-16]!; bl h; mov x0,x1; ldp x19,x30,[sp],#16; ret
+  // h: cbz x0,+12; mov x1,#1; ret; mov x19,#2; ret. X1 survives the second return.
+  CHECK(!prove({0xA9BF7BF3u, bl(1u, 5u), 0xAA0103E0u, 0xA8C17BF3u, 0xD65F03C0u, 0xB4000060u, 0xD2800021u,
+                0xD65F03C0u, 0xD2800053u, 0xD65F03C0u}).never_reads_gp(1u));
+  // mov x1,#0; br x9 (and braa x9,x10) read X9 from the caller: an outlined
+  // fragment, so nothing is concluded about X1.
+  CHECK(!prove({0xD2800001u, 0xD61F0120u}).never_reads_gp(1u));
+  CHECK(!prove({0xD2800001u, 0xD71F092Au}).never_reads_gp(1u));
+  // A tail branch passes our own stack arguments on.
+  CHECK(prove({b(0u, 1u), 0xF94003E0u, 0xD65F03C0u}).stack);
+}
+
+static void test_nonstandard_callees() {
+  CHECK(nothing_proven(prove({0xAA1303E0u, 0xD65F03C0u})));                 // mov x0,x19; ret
+  CHECK(nothing_proven(prove({0xAA0003F3u, 0xD65F03C0u})));                 // mov x19,x0; ret
+  CHECK(nothing_proven(prove({0xA9BF4FF4u, 0xD65F03C0u})));                 // stp x20,x19,[sp,#-16]!; ret
+  // stp x20,x19,[sp,#-16]!; mov x19,x1; mov x0,x19; ldp x20,x19,[sp],#16; ret
+  const Arm64CalleeReads r = prove({0xA9BF4FF4u, 0xAA0103F3u, 0xAA1303E0u, 0xA8C14FF4u, 0xD65F03C0u});
+  CHECK(r.never_reads_gp(0u) && !r.never_reads_gp(1u) && !r.stack);
+  // The same with X19 and X20 exchanged at the reload.
+  CHECK(nothing_proven(prove({0xA9BF4FF4u, 0xAA0103F3u, 0xAA1303E0u, 0xA8C153F3u, 0xD65F03C0u})));
+  // REG-CALLEE-READS-SLOT-REUSED: str x19,[sp,#-16]!; mov x19,#42; <store>;
+  // ldr x19,[sp],#16; ret. A store to the slot is lost, one beside it is not.
+  for (const uint32_t over : {0xF90003E0u, 0x390007E0u, 0xA90007E0u, 0xC89FFFE0u, 0x3D8003E0u, 0xF90003FFu})
+    CHECK(nothing_proven(prove({0xF81F0FF3u, 0xD2800553u, over, 0xF84107F3u, 0xD65F03C0u})));
+  CHECK(prove({0xF81F0FF3u, 0xD2800553u, 0xF90007E0u, 0xF84107F3u, 0xD65F03C0u}).never_reads_gp(1u));
+  // The same spill and reload twice: the second spill stores the entry value.
+  CHECK(prove({0xF81F0FF3u, 0xD2800553u, 0xF84107F3u, 0xF81F0FF3u, 0xD2800553u, 0xF84107F3u, 0xD65F03C0u})
+            .never_reads_gp(1u));
+  // REG-CALLEE-READS-TRAP: cbz w0,+8; ret; str w1,[x20]; brk #0 needs X20 on
+  // its own path. So does the same read behind a call to `ret`, which returns.
+  CHECK(nothing_proven(prove({0x34000040u, 0xD65F03C0u, 0xB9000281u, 0xD4200000u})));
+  CHECK(nothing_proven(prove({0x34000040u, 0xD65F03C0u, bl(2u, 5u), 0xB9000281u, 0xD4200000u, 0xD65F03C0u})));
+  // An outlined `ldr x0,[x29,#16]; ret` reads the stack arguments of its caller.
+  CHECK(prove({0xA9BF7BFDu, 0x910003FDu, bl(2u, 5u), 0xA8C17BFDu, 0xD65F03C0u, 0xF9400BA0u, 0xD65F03C0u}).stack);
+}
+
+static void test_missing_and_limits() {
+  uint32_t missing = 0u;
+  CHECK(nothing_proven(prove({0xD503201Fu}, 0u, &missing)) && missing == 1u);  // runs off the map
+  CHECK(nothing_proven(prove({0xD65F03C0u}, 9u, &missing)) && missing == 1u);
+  CHECK(nothing_proven(prove({0x00FFFFFFu, 0xD65F03C0u})));                    // undecodable
+  // A call graph larger than the node limit must not leave optimistic results.
+  std::vector<uint32_t> chain;
+  for (uint32_t i = 0u; i < 1100u; ++i) {
+    chain.push_back(0xA9BF7BFDu);
+    chain.push_back(bl(4u * i + 1u, 4u * (i + 1u)));
+    chain.push_back(0xA8C17BFDu);
+    chain.push_back(0xD65F03C0u);
+  }
+  chain.insert(chain.end(), {0xAA0703E0u, 0xD65F03C0u});  // the last one reads X7
+  CHECK(!prove(chain).never_reads_gp(7u));
+}
+
+// The product path: engine exports, demand-driven mapping, Recompile C.
+static void test_callee_reads_resolve_unknown_arguments() {
+  // Corpus function 505: void f(p) { g(p->a); return h(p->a, <X1 left by g>, p->b); }
+  //   stp x20,x19,[sp,#-32]!; stp x29,x30,[sp,#16]; add x29,sp,#16; mov x19,x0; ldr x0,[x0,#32]
+  //   bl g; ldp x0,x2,[x19,#32]; ldp x29,x30,[sp,#16]; ldp x20,x19,[sp],#32; b h
+  const std::vector<uint32_t> f = {0xA9BE4FF4u, 0xA9017BFDu, 0x910043FDu, 0xAA0003F3u, 0xF9401000u,
+                                   bl(5u, 0x100u), 0xA9420A60u, 0xA9417BFDu, 0xA8C24FF4u, b(9u, 0x110u)};
+  const uint32_t g[] = {0x91000400u, 0xD65F03C0u};             // add x0,x0,#1; ret
+  const uint32_t ignores_x1[] = {0x8B020000u, 0xD65F03C0u};    // add x0,x0,x2; ret
+  const uint32_t reads_x1[] = {0x8B010040u, 0xD65F03C0u};      // add x0,x2,x1; ret
+  CHECK(hex_engine_init() == HEX_OK);
+  const uint32_t count = static_cast<uint32_t>(f.size());
+  auto run = [&](const uint32_t* h) {
+    if (h) {
+      uint64_t need[8]{};
+      CHECK(hex_engine_callee_code_missing(f.data(), count, kVa, 0u, need, 8u) == 2u);
+      auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(16u));
+      CHECK(p != nullptr);
+      std::memcpy(p, g, 8u);
+      std::memcpy(p + 2, h, 8u);
+      CHECK(hex_engine_callee_code_map(kVa + 0x400u, 0u, p, 2u) == HEX_OK);
+      CHECK(hex_engine_callee_code_map(kVa + 0x440u, 0u, p + 2, 2u) == HEX_OK);
+      CHECK(hex_engine_callee_code_missing(f.data(), count, kVa, 0u, need, 8u) == 0u);
+    }
+    return hex_engine_decompile_arm64(f.data(), count, kVa, "f", 1u, HEX_EMIT_FLAG_RECOMPILE_C);
+  };
+  hex_engine_scratch_reset();
+  CHECK(run(nullptr) == HEX_ERR_UNSUPPORTED);
+  CHECK(run(ignores_x1) == HEX_OK);
+  const std::string text(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  CHECK(text.find("sub_100440(v") != std::string::npos);
+  // Clearing, resetting and a callee that does read X1 restore the rejection.
+  hex_engine_callee_code_clear();
+  CHECK(run(nullptr) == HEX_ERR_UNSUPPORTED);
+  CHECK(run(reads_x1) == HEX_ERR_UNSUPPORTED);
+  hex_engine_scratch_reset();
+  CHECK(run(ignores_x1) == HEX_OK);
+  hex_engine_scratch_reset();
+  CHECK(run(nullptr) == HEX_ERR_UNSUPPORTED);
+}
+
+static void test_map_validation() {
+  hex_engine_scratch_reset();
+  auto* p = static_cast<uint32_t*>(hex_engine_scratch_alloc(16u));
+  p[0] = 0xD65F03C0u;
+  static const uint32_t outside[] = {0xD65F03C0u};
+  CHECK(hex_engine_callee_code_map(0x1000u, 0u, nullptr, 1u) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_engine_callee_code_map(0x1000u, 0u, outside, 1u) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_engine_callee_code_map(0x1002u, 0u, p, 1u) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_engine_callee_code_map(0x1000u, 0u, p, 0u) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_engine_callee_code_map(0x1000u, 0u, p, 0x40000000u) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_engine_callee_code_map(0xFFFFFFFCu, 0xFFFFFFFFu, p, 2u) == HEX_ERR_INVALID_ARG);
+  for (uint32_t i = 0u; i < 512u; ++i) CHECK(hex_engine_callee_code_map(0x1000u, 0u, p, 1u) == HEX_OK);
+  CHECK(hex_engine_callee_code_map(0x1000u, 0u, p, 1u) == HEX_ERR_RESOURCE_LIMIT);
+  hex_engine_callee_code_clear();
+  CHECK(hex_engine_callee_code_map(0x1000u, 0u, p, 1u) == HEX_OK);
+  hex_engine_scratch_reset();
+}
+
+int main() {
+  test_register_reads();
+  test_stack_reads();
+  test_interprocedural();
+  test_nonstandard_callees();
+  test_missing_and_limits();
+  test_callee_reads_resolve_unknown_arguments();
+  test_map_validation();
+  if (g_failures) {
+    std::fprintf(stderr, "%d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::puts("test_arm64_callee_reads_native: PASS");
+  return 0;
+}

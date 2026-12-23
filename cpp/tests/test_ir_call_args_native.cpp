@@ -828,14 +828,13 @@ static void test_display_post_call_scalar() {
   const auto d = decompile_words(copy, 5u, "fp_copy");
   CHECK(d.validate.ok && d.validate.unresolved_post_call_fp && (d.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
   CHECK(std::strstr(d.text, "extern double __hex_unknown_post_call_d("));
-  CHECK(std::strstr(d.text, " = __hex_unknown_post_call_d(0x100000, 0);"));
-  CHECK(std::strstr(d.text, "*in_x19 = ") && std::strstr(d.text, " + 1;"));
+  CHECK(std::strstr(d.text, "*in_x19 = (double)__hex_unknown_post_call_d(0x100000, 0);") && std::strstr(d.text, " + 1;"));
   decompile_words(copy, 5u, "fp_copy", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
   const uint32_t flags[] = {enc_bl(16), 0xf100011fu, 0x9a9f0000u, enc_ret()}; // cmp x8,#0
   const auto x = decompile_words(flags, 4u, "gp_cmp");
   CHECK(x.validate.ok && x.validate.unresolved_post_call_gp);
-  CHECK(std::strstr(x.text, "v2 = __hex_unknown_post_call_x(0x100000, 8);"));
-  CHECK(std::strstr(x.text, "return v2 == 0 ? v1 : 0;"));
+  CHECK(std::strstr(x.text, "v1 = sub_100040("));
+  CHECK(std::strstr(x.text, "return (uint64_t)__hex_unknown_post_call_x(0x100000, 8) == 0 ? v1 : 0;"));
   decompile_words(flags, 4u, "gp_cmp", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
   // #10016. CMP X8,#1 followed by CSEL VS expands into multiple
   // NZCV expressions, all of which must read the same post-BL X8.
@@ -958,10 +957,15 @@ static void test_display_post_call_gp() {
   CHECK(snap && !std::strstr(snap + 1, "__hex_unknown_post_call_x("));
   CHECK(std::strstr(body, "42;") && std::strstr(body, "*in_x19 = "));
   decompile_words(merged, 6u, "phi_gp", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
-  // A second use in a successor block is outside the local proof.
+  // A second use in a successor block reads the same snapshot, once named.
   const uint32_t split[] = {enc_bl(16), 0xf9000268u, 0xb4000040u, 0xf9000668u,
                             enc_movz_x(0u, 1u), enc_ret()};
-  decompile_words(split, 6u, "nonlocal_snapshot", HEX_ERR_UNSUPPORTED);
+  const auto across = decompile_words(split, 6u, "nonlocal_snapshot");
+  CHECK(across.validate.unresolved_post_call_gp && (across.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  const auto* once = std::strstr(across.text, "v2 = __hex_unknown_post_call_x(0x100000, 8);");
+  CHECK(once && !std::strstr(once + 6, "__hex_unknown_post_call_x("));
+  CHECK(std::strstr(once, "*in_x19 = v2;") && std::strstr(once, "in_x19[1] = v2;"));
+  decompile_words(split, 6u, "nonlocal_snapshot", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
 }
 
 // 13. A register hole can be AAPCS64 128-bit alignment. Retain the

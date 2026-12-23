@@ -359,7 +359,7 @@ static bool is_math_header_name(hex::StringView name) {
       "lrint", "lround",
       "modf", "nan", "nearbyint", "nextafter", "nexttoward",
       "pow",
-      "remainder", "remquo", "rint", "round",
+      "remainder", "remquo", "rint", "round", "roundeven",
       "scalbln", "scalbn", "sin", "sinh", "sqrt",
       "tan", "tanh", "tgamma", "trunc",
       "__isnan", "__isinf", "__finite", "__signbit", "__fpclassify"};
@@ -1430,6 +1430,27 @@ class CPrinter {
       }
       if (func.arm64_entry_register_helper) {
         emit_c("extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry\n");
+      }
+      if (func.arm64_unmodeled_notes) {
+        // Block comments: hex-engine-bridge.js reads a leading // line as the signature
+        // and the IDA style pass then skips the function (REG-DISPLAY-NOTE-FORM).
+        static constexpr const char* kNotes[] = {
+            "/* unresolved: __hex_ldxr/stxr/clrex... are exclusive (LL/SC) memory accesses with no C equivalent; a store returns 0 on success */\n",
+            "/* unresolved: __hex_dmb_..., dsb_... and isb_... are CPU memory barriers with no exact C equivalent */\n",
+            "/* unresolved: __hex_pac..., aut..., xpac... and ret..._check(pointer[, modifier]) sign, check or strip a pointer authentication code */\n",
+            "/* unresolved: __hex_read/write_fpcr/fpsr access the CPU floating-point mode and status; effects between them and other FP operations are not shown */\n",
+            "/* unresolved: __hex_svc(imm, number, ...) is a system call; its arguments and result are guessed from the registers */\n",
+            "extern __attribute__((noreturn)) void __hex_undecoded(uint64_t address, uint32_t word); // unresolved: not a known instruction, the code after it on that path is omitted\n",
+            "/* unresolved: __hex_sys_op(1, register, value) writes a CPU system register */\n"};
+        for (uint32_t k = 0u; k < sizeof(kNotes) / sizeof(kNotes[0]); ++k)
+          if (func.arm64_unmodeled_notes & (1u << k)) emit_c(kNotes[k]);
+      }
+      if (func.arm64_entry_fp_register_helper) {
+        emit_c("extern double __hex_entry_fp_register(uint32_t); // implicit register value at entry\n");
+      }
+      if (func.arm64_save_registers_helper) {
+        emit_c("extern void __hex_save_entry_registers(uint64_t *slots, const char *registers); "
+               "// stores the listed registers' values at entry\n");
       }
       if (func.arm64_svc_helper) {
         emit_c(
@@ -6799,7 +6820,20 @@ typedef struct {
     }
   }
 
+  // REG-LINE-MAP-FOLDED-ELSE-IF: `else { v = f(); if (v) ... }` folds into an
+  // `else if`, which does not pass emit_stmt: keep the address of `v = f()`.
+  void record_else_if_line(const CStmt* s) {
+    folded_line_ = s->folded_count ? s : nullptr;
+    record_line(s->source_addr, s->source_block);
+  }
+
   void record_line(uint64_t addr, uint32_t block_id) {
+    if (const CStmt* s = folded_line_) {
+      folded_line_ = nullptr;
+      record_line(addr, block_id);
+      for (uint32_t i = 0u; i < s->folded_count; ++i) record_line(s->folded_addrs[i], block_id);
+      return;
+    }
     if (oom_ || truncated_ || addr == 0ULL) return;
     if (linemap_.size() >= opts_.max_linemap_entries) return;
     if (!linemap_.empty()) {
@@ -8077,6 +8111,7 @@ typedef struct {
       truncated_ = true;
       return;
     }
+    folded_line_ = s->folded_count ? s : nullptr;
 
     if (cur_func_ && cur_func_->resume_sites &&
         (s->kind == CSTMT_ASSIGN || s->kind == CSTMT_EXPR ||
@@ -8121,7 +8156,7 @@ typedef struct {
           if (eb->kind == CSTMT_IF) {
             emit_indent(indent);
             emit_c("} else ");
-            record_line(eb->source_addr, eb->source_block);
+            record_else_if_line(eb);
             emit_else_if_chain(eb, indent, depth + 1u);
             return;
           }
@@ -8423,7 +8458,7 @@ typedef struct {
       if (eb->kind == CSTMT_IF) {
         emit_indent(indent);
         emit_c("} else ");
-        record_line(eb->source_addr, eb->source_block);
+        record_else_if_line(eb);
         emit_else_if_chain(eb, indent, depth + 1u);
         return;
       }
@@ -8446,6 +8481,7 @@ typedef struct {
   uint32_t current_line_ = 1u;
   bool oom_ = false;
   bool declaration_conflict_ = false;
+  const CStmt* folded_line_ = nullptr;  // statement whose folded addresses are still to be recorded
   hex::StringView renamed_main_{};
   hex::StringView entry_x8_{"hex_entry_x8"};
   hex::StringView entry_x20_{"hex_entry_x20"};

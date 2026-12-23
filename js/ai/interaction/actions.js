@@ -78,9 +78,43 @@ function goToCode(app, ui, addr, { select = false } = {}) {
 }
 
 /**
- * @param {object} app
- * @param {{ui: object, assistant: object}} deps
- * @returns {(action: object) => Promise<void>}
+ * @typedef {object} ActionApp
+ * @property {(addr: bigint, opts?: object) => boolean} [goToAddress]
+ * @property {(addr: bigint) => unknown} [goToFunction]
+ * @property {(addr: bigint) => unknown} [emulateFunction]
+ * @property {(addr: bigint, action?: ActionSpec) => unknown} [openPatchEditor]
+ * @property {{ get: (key: string) => any, set: (patch: Record<string, any>) => void }} [store]
+ * @property {{ rowOfAddress?: (addr: any) => number | null, rowData?: (row: number) => any, select?: (row: number, extend?: boolean) => void }} [viewer]
+ * @property {{ model?: { instructions?: Array<{ address: any, row?: number }> } }} [semantic]
+ */
+
+/**
+ * @typedef {object} ActionUi
+ * @property {{ navigate: (path: string) => void }} [router]
+ * @property {{ has?: (name: string) => boolean, run: (name: string, ...args: any[]) => any }} [actions]
+ * @property {(addr: bigint) => any} [onEmulateFunction]
+ * @property {(addr: bigint, action?: ActionSpec) => any} [onOpenPatchEditor]
+ */
+
+/**
+ * @typedef {object} ActionAssistant
+ * @property {() => void} [collapse]
+ * @property {() => void} [open]
+ * @property {(prompt: string, opts?: { mode?: string }) => void} [ask]
+ * @property {(target: any) => void} [focusProposal]
+ */
+
+/**
+ * @typedef {object} ActionSpec
+ * @property {string} [kind]
+ * @property {bigint | number | string | null} [address]
+ * @property {bigint | number | string | null} [target]
+ */
+
+/**
+ * @param {ActionApp} app
+ * @param {{ ui?: ActionUi, assistant?: ActionAssistant }} [deps]
+ * @returns {(action: ActionSpec | null | undefined) => Promise<void>}
  */
 export function createActionRunner(app, { ui, assistant } = {}) {
   return async function runAction(action) {

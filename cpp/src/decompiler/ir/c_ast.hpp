@@ -312,8 +312,15 @@ struct CStmt {
   uint32_t source_block = kNoVal;
 
   // Payload fields
-  CStmt** stmts = nullptr;       // CSTMT_BLOCK children
+  // REG-DISPLAY-FOLD: folded_addrs are the addresses of definitions folded into
+  // this statement (never a CSTMT_BLOCK), kept so that the line map still leads
+  // to those instructions. The union and the count keep the node size.
+  union {
+    CStmt** stmts = nullptr;     // CSTMT_BLOCK children
+    const uint64_t* folded_addrs;
+  };
   uint32_t stmt_count = 0u;
+  uint32_t folded_count = 0u;
 
   CExpr* cond = nullptr;         // CSTMT_IF, CSTMT_WHILE, CSTMT_DO_WHILE, CSTMT_FOR, CSTMT_SWITCH (selector)
   CExpr* expr = nullptr;         // CSTMT_RETURN, CSTMT_EXPR, CSTMT_ASSIGN (lhs), CSTMT_FOR (step)
@@ -357,6 +364,18 @@ struct CResumeSite {
   const CExpr* temp_x21 = nullptr;  // Ordinary data in X21 before restoring the error.
   const CExpr** saved_d = nullptr;  // Four D snapshots captured with the GP result.
   const CExpr* extra_gp_exprs[8]{};    // Expressions for bits set in extra_gp_mask.
+};
+
+// Operations that C cannot express. Display prints each one in place as a
+// named helper; the function header explains every kind that was used.
+enum UnmodeledNote : uint8_t {
+  kNoteExclusive = 1u << 0u,
+  kNoteBarrier = 1u << 1u,
+  kNotePac = 1u << 2u,
+  kNoteFpEnv = 1u << 3u,
+  kNoteSvc = 1u << 4u,
+  kNoteUndecoded = 1u << 5u,
+  kNoteSysReg = 1u << 6u,
 };
 
 struct CFuncAst {
@@ -433,6 +452,9 @@ struct CFuncAst {
   bool arm64_post_call_gp_helper = false; // Display-only unknown register after a call.
   bool arm64_jumpout_helper = false; // Display only, table destinations unavailable.
   bool arm64_entry_register_helper = false; // Display only; snapshot of implicit entry state.
+  uint8_t arm64_unmodeled_notes = 0u; // Display only; UnmodeledNote bits for the header.
+  bool arm64_entry_fp_register_helper = false;  // Display only; the same for D8..D15.
+  bool arm64_save_registers_helper = false;     // Display only; prologue saves stated as one call.
   bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
   CResumeSite* resume_sites = nullptr;
   uint32_t resume_count = 0u;

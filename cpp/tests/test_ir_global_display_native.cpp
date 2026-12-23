@@ -1,0 +1,148 @@
+// Regression IDs REG-GLOBAL-DISPLAY-ADDRESS, REG-GLOBAL-DISPLAY-SCALE and
+// REG-GLOBAL-DISPLAY-NAMED-PAGE: the address of a global was printed as an ADRP
+// page plus an offset, `(uint64_t)unk_1025D0000 + 2280`, although the address
+// 0x1025D08E8 is known. HEX_EMIT_FLAG_FOLD_GLOBALS prints that address.
+// Proof of the arithmetic: tools/validation/cast-expr-simplify-proof.py.
+#undef NDEBUG
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/ir_global_display.hpp"
+#include "decompiler/user_context.hpp"
+#include "engine_runtime.hpp"
+
+using namespace hex::decompiler::ir;
+
+namespace {
+
+constexpr uint64_t kBase = 0x1025C0000ULL;
+
+template <size_t N>
+std::string engine(const uint32_t (&words)[N], uint32_t flags) {
+  assert(hex_engine_decompile_arm64(words, N, kBase, "f", 1u, flags) == HEX_OK);
+  return std::string(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+}
+
+bool has(const std::string& code, const char* text) {
+  const bool found = code.find(text) != std::string::npos;
+  if (!found) std::fprintf(stderr, "missing: %s\n%s\n", text, code.c_str());
+  return found;
+}
+
+bool lacks(const std::string& code, const char* text) {
+  const bool found = code.find(text) != std::string::npos;
+  if (found) std::fprintf(stderr, "unexpected: %s\n%s\n", text, code.c_str());
+  return !found;
+}
+
+alignas(16) uint8_t g_ast[64 * 1024];
+alignas(16) uint8_t g_out[2 * 1024 * 1024];
+alignas(16) uint8_t g_scratch[8 * 1024 * 1024];
+
+const CType kPtr = CType::ptr_to(CType::void_t());
+
+}  // namespace
+
+int main() {
+  // adrp x8, 0x1025D0000 ; ldr w0, [x8, #0x8e8] ; ret
+  const uint32_t load[] = {0x90000088u, 0xb948e900u, 0xd65f03c0u};
+  // Without the flag the text that the materializer parses does not change.
+  const std::string plain = engine(load, HEX_EMIT_FLAG_NONE);
+  assert(has(plain, "unk_1025D0000 + 0x8E8)") && has(plain, "extern unsigned char unk_1025D0000[];"));
+  const std::string folded = engine(load, HEX_EMIT_FLAG_FOLD_GLOBALS);
+  assert(has(folded, "*(uint32_t*)unk_1025D08E8") && has(folded, "extern unsigned char unk_1025D08E8[];"));
+  assert(lacks(folded, "unk_1025D0000"));
+
+  // Two members of one page, and a store: each access keeps its own width.
+  // adrp x8 ; ldrb w9, [x8, #1] ; str x9, [x8, #16] ; ret
+  const uint32_t members[] = {0x90000088u, 0x39400509u, 0xf9000909u, 0xd65f03c0u};
+  const std::string two = engine(members, HEX_EMIT_FLAG_FOLD_GLOBALS);
+  assert(has(two, "*(uint64_t*)unk_1025D0010 =") && has(two, "*(uint8_t*)unk_1025D0001"));
+
+  // adrp x8 ; add x8, x8, #0x8e8 ; ldr w0, [x8, w0, sxtw #2] ; ret
+  const uint32_t table[] = {0x90000088u, 0x9123a108u, 0xb860d900u, 0xd65f03c0u};
+  const std::string indexed = engine(table, HEX_EMIT_FLAG_FOLD_GLOBALS);
+  assert(has(indexed, "unk_1025D08E8") && lacks(indexed, "2280") && has(indexed, "*(uint32_t*)"));
+
+  // Recompile output is the materializer's input and ignores the flag.
+  assert(engine(load, HEX_EMIT_FLAG_RECOMPILE_C) ==
+         engine(load, HEX_EMIT_FLAG_RECOMPILE_C | HEX_EMIT_FLAG_FOLD_GLOBALS));
+
+  // REG-GLOBAL-DISPLAY-NAMED-PAGE: `header` starts at the page. The data at
+  // +0x8e8 is not `header + 2280`; it has its own address.
+  static hex::decompiler::UserDecompileContext ctx;
+  assert(ctx.add_name(0x1025D0000ULL, "header", 6u) == HEX_OK);
+  for (const bool fold : {false, true}) {
+    hex::Arena out_arena, scratch;
+    out_arena.init_fixed(g_out, sizeof(g_out));
+    scratch.init_fixed(g_scratch, sizeof(g_scratch));
+    IrV2Inputs in{};
+    in.words = load;
+    in.word_count = 3u;
+    in.base_addr = kBase;
+    in.name = "f";
+    in.name_len = 1u;
+    in.user_ctx = &ctx;
+    in.fold_global_addresses = fold;
+    IrV2Result out{};
+    assert(decompile_arm64_ir_v2(out_arena, scratch, in, &out) == HEX_OK);
+    const std::string text(out.text, out.text_len);
+    assert(fold ? has(text, "*(uint32_t*)unk_1025D08E8") && lacks(text, "header") : has(text, "header"));
+  }
+
+  // REG-GLOBAL-DISPLAY-SCALE: only byte arithmetic with a non-negative constant
+  // is an address, and a local that is spelled like a global is not one.
+  struct Case { CType base; const char* name; CBinaryOp op; uint64_t k; const char* shown; };
+  const Case cases[] = {
+      {CType::u(64u), "unk_1000", CBIN_ADD, 8u, "unk_1008"},
+      {CType::ptr_to(CType::u(8u)), "unk_1000", CBIN_ADD, 8u, "unk_1008"},
+      {CType::ptr_to(CType::u(32u)), "unk_1000", CBIN_ADD, 8u, nullptr},
+      {CType::u(64u), "unk_1000", CBIN_SUB, 32u, nullptr},
+      {CType::u(64u), "unk_1000", CBIN_ADD, 0xffffffffffffffe0ULL, nullptr},
+      {CType::u(64u), "unk_FFFFFFFFFFFFFFF8", CBIN_ADD, 8u, nullptr},
+      {CType::u(64u), "unk_2000", CBIN_ADD, 8u, nullptr},
+      {CType::u(64u), "unk_xyz", CBIN_ADD, 8u, nullptr},
+  };
+  for (const Case& c : cases) {
+    hex::Arena arena;
+    arena.init_fixed(g_ast, sizeof(g_ast));
+    CAstBuilder b(&arena);
+    CExpr* e = b.make_binary(c.op, b.make_cast(c.base, b.make_var(c.name, kPtr)),
+                             b.make_const_int(c.k, CType::u(64u), false), c.base);
+    CStmt* ret = b.make_return(e);
+    CDecl local = b.make_decl("unk_2000", CType::u(64u));
+    CFuncAst fn{};
+    fn.locals = &local;
+    fn.local_count = 1u;
+    fn.body = b.make_block(&ret, 1u);
+    fold_global_addresses(arena, &fn, nullptr, 0u, nullptr);
+    if (!c.shown) {
+      assert(e->kind == CEXPR_BINARY);
+      continue;
+    }
+    assert(e->kind == CEXPR_CAST && e->type.equals(c.base) && e->lhs->text == hex::StringView(c.shown));
+  }
+  // REG-GLOBAL-DISPLAY-SHADOWED: a parameter that is spelled like the folded
+  // address would be read instead of the global.
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_ast, sizeof(g_ast));
+    CAstBuilder b(&arena);
+    CExpr* e = b.make_binary(CBIN_ADD, b.make_cast(CType::u(64u), b.make_var("unk_1000", kPtr)),
+                             b.make_const_int(8u, CType::u(64u), false), CType::u(64u));
+    CStmt* ret = b.make_return(e);
+    CDecl param = b.make_decl("unk_1008", CType::u(64u));
+    CFuncAst fn{};
+    fn.params = &param;
+    fn.param_count = 1u;
+    fn.body = b.make_block(&ret, 1u);
+    fold_global_addresses(arena, &fn, nullptr, 0u, nullptr);
+    assert(e->kind == CEXPR_BINARY);
+  }
+  std::puts("test_ir_global_display_native: OK");
+  return 0;
+}

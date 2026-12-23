@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "decompiler/ir/ir_decompile.hpp"
 
@@ -25,7 +26,8 @@ uint8_t g_out[1024 * 1024];
 uint8_t g_scratch[2 * 1024 * 1024];
 
 template<size_t N>
-void check(const uint32_t (&words)[N], const char* name, IrV2Stage expected_stage) {
+void check(const uint32_t (&words)[N], const char* name, IrV2Stage expected_stage,
+           bool display_rejects = false) {
   hex::Arena out_arena;
   hex::Arena scratch_arena;
   out_arena.init_fixed(g_out, sizeof(g_out));
@@ -36,6 +38,18 @@ void check(const uint32_t (&words)[N], const char* name, IrV2Stage expected_stag
   in.base_addr = 0x2000u;
   in.name = name;
   in.name_len = std::strlen(name);
+  if (expected_stage == IRV2_VALIDATE && !display_rejects) {
+    // Display keeps the access as a named helper with the loss flag.
+    IrV2Result shown{};
+    assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &shown) == HEX_OK);
+    assert((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    assert(std::string(shown.text, shown.text_len).find("/* unresolved: __hex_read/write_fpcr/fpsr") !=
+           std::string::npos);
+    out_arena.init_fixed(g_out, sizeof(g_out));
+    scratch_arena.init_fixed(g_scratch, sizeof(g_scratch));
+    in.output_intent = IrV2OutputIntent::Recompile;
+  }
+  // REG-DISPLAY-FPSR-FLAGS: with display_rejects this is still the Display run.
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &out);
   const HexStatus expected = expected_stage == IRV2_OK ? HEX_OK : HEX_ERR_UNSUPPORTED;
@@ -66,7 +80,7 @@ int main() {
   // This read can observe FCMPE's cumulative exception flag even though
   // its NZCV result is unused.
   const uint32_t observe_exceptions[] = {kFcmpeD0Zero, kMrsFpsr, kRet};
-  check(observe_exceptions, "observes_exceptions", IRV2_VALIDATE);
+  check(observe_exceptions, "observes_exceptions", IRV2_VALIDATE, true);
 
   // Even without FP arithmetic, these observable state operations cannot
   // be represented as complete portable C.
@@ -84,7 +98,7 @@ int main() {
   check(signal_compare, "conditional_signaling_compare", IRV2_SSA);
   const uint32_t read_quiet[] = {kCmpX0Zero, kFccmpD0D1Eq5, kMrsFpsr, kRet};
   const uint32_t read_signaling[] = {kCmpX0Zero, kFccmpeD0D1Eq5, kMrsFpsr, kRet};
-  check(read_quiet, "observes_quiet_conditional_exceptions", IRV2_VALIDATE);
+  check(read_quiet, "observes_quiet_conditional_exceptions", IRV2_VALIDATE, true);
   check(read_signaling, "observes_signaling_conditional_exceptions", IRV2_SSA);
 
   // FNMUL is not safely expressible as -(a * b) in ordinary C: a compiler
@@ -92,7 +106,7 @@ int main() {
   const uint32_t fnmul[] = {kFnmulD0D0D1, kRet};
   const uint32_t read_fnmul[] = {kFnmulD0D0D1, kMrsFpsr, kRet};
   check(fnmul, "negated_multiply_result", IRV2_OK);
-  check(read_fnmul, "observes_negated_multiply_exceptions", IRV2_VALIDATE);
+  check(read_fnmul, "observes_negated_multiply_exceptions", IRV2_VALIDATE, true);
 
   // Ordinary scalar routines keep the default environment contract.
   const uint32_t add[] = {kFaddD0D0D1, kRet};

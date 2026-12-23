@@ -492,3 +492,52 @@ describe('classifyTinyFunctions — batch scanner', () => {
     });
   });
 });
+
+describe('REG-AUTO-TINY native batches', () => {
+  it('matches both manual decoders for sparse, malformed, duplicated and cross-batch entries', async () => {
+    const { getWasmCallCount } = await import('../js/core/hex-engine-bridge.js');
+    const textVa = 0x123456789000n;
+    const arm = [
+      [0xd65f03c0], [0xd503245f,0xd65f0fff], [0xd61f0200], [0xf9400800,0xd65f03c0],
+      [0x52800028,0xb9000408,0xd65f03c0], [0xf9400408,0xf9400500,0xd65f03c0],
+      [0x52c00000,0xd65f03c0], [0x528acf00,0x72a24680,0xd65f03c0], [0x324003e0,0xd65f03c0],
+      [0x52800000,0x72c00000,0xd65f03c0], [0x1e2e1000,0xd65f03c0],
+    ].map(arm64Bytes);
+    const x86 = [
+      [0xf3,0x0f,0x1e,0xfa,0xc3], [0xc3,0xcc,0x90], [0xc2,8,0], [0xf3,0xc3],
+      [0x48,0x8b,0x47,0xf3,0xc3], [0x89,0x11,0xc3], [0x31,0xc0,0xc3], [0xeb,0xcc],
+      [0xf2,0xff,0x25,1,2,3,0x90], [0x41,0xff,0xe3], [0xf3,0x90], [0x90],
+    ];
+    for (const [arch, bodies] of [['arm64e',arm],['X86_64',x86],['other',arm]]) {
+      const codeBytes = new Uint8Array(9000*16);
+      const functions = [{addr:textVa,size:17}];
+      for (let i=0; i<9000; ++i) {
+        const start=textVa+BigInt(i*16), body=bodies[i%bodies.length];
+        codeBytes.set(body,i*16);
+        functions.push({start,end:start+BigInt(body.length)});
+      }
+      functions.push({addr:textVa,size:2},{addr:textVa-3n,size:4n},{va:textVa+1000000n,size:9});
+      const options = {functions,codeBytes,textVa,arch};
+      const reference = classifyTinyFunctions(options);
+      const before = getWasmCallCount('auto_tiny');
+      const result = classifyTinyFunctions({...options,autoWasm:true});
+      assert.equal(getWasmCallCount('auto_tiny'),before+2);
+      assert.deepEqual(result.counts,reference.counts);
+      assert.deepEqual([...result.byAddress],[...reference.byAddress]);
+    }
+  });
+  it('supports map keys and custom size limits and refuses an automatic JS retry', () => {
+    const bytes = arm64Bytes([0xd503245f,0x52800000,0x72a00000,0x72a00000,0xd65f03c0]);
+    const options = {functions:new Map([[0n,{end:20n}]]),codeBytes:bytes,maxBytes:20};
+    assert.equal(classifyTinyFunctions({...options,autoWasm:true}).byAddress.get(0n)?.kind,'const-ret');
+    const old = globalThis.HEX_ENGINE;
+    try {
+      globalThis.HEX_ENGINE='js';
+      assert.throws(()=>classifyTinyFunctions({...options,autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+      assert.equal(classifyTinyFunctions(options).counts.constRet,1);
+    } finally {
+      if (old===undefined) delete globalThis.HEX_ENGINE;
+      else globalThis.HEX_ENGINE=old;
+    }
+  });
+});

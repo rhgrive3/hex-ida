@@ -20,6 +20,7 @@ struct IrCValidateResult {
   bool unresolved_post_call_fp = false;
   uint32_t annotated_arg_count = 0u;
   uint32_t unhandled_op_count = 0u;
+  uint32_t annotated_op_count = 0u;  // subset of unhandled_op_count, see IrCBackendResult
   uint32_t undeclared_ref_count = 0u;
   uint32_t unknown_arg_count = 0u;
   uint32_t void_return_value_count = 0u;

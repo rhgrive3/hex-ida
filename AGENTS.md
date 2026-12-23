@@ -28,7 +28,10 @@ agent. Do not delete or weaken this file to make a task easier.
   in JavaScript. If JS is preferable for a computation, document the reason
   and include a representative measurement for performance decisions.
 - Test parity, resource limits, cancellation and unavailable-engine behavior.
-  Keep explicit JS mode and required fallbacks functional.
+  Keep explicit JS mode functional for manual tools. Automatic analysis
+  requires WASM. JavaScript handles UI, I/O and calls only. Fail with
+  AUTO_WASM_REQUIRED if an automatic engine operation is unavailable.
+  Never retry automatic computations or decisions in JavaScript.
 
 ## Semantic correctness and regression prevention
 

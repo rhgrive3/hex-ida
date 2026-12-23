@@ -1,0 +1,216 @@
+#pragma once
+#include "analysis/auto_verify.hpp"
+#include "analysis/auto_rank_pattern.hpp"
+#include "arm64_insn_bits.hpp"
+
+namespace hex::verify {
+// Same UTF-16 grammar as the manual formula query. A source-line number,
+// asset path or C++ signature is not evidence for a numeric instruction.
+using preset::Text;
+using preset::lit;
+struct Formula {
+  static constexpr Text filters[]={
+    lit(uR"re((?:^|\b)_?Z(?:N\d+[A-Za-z_]|K\d+|St|T[A-Z]))re"),
+    lit(uR"re(^\s*(?:\[[^\]]{1,40}\]\s*|<[A-Za-z0-9_.:-]{1,32}>\s*|(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE|FATAL|LOG|ASSERT(?:ION)?)\s*[:\[]))re"),
+    lit(uR"re(\.(?:c|cc|cpp|cxx|h|hpp|m|mm|swift|java|kt|cs|rs|go):\d+)re"),
+    lit(uR"re((?:^|[\s"'(\[])(?:[\w.%/-]+\/)?[\w.%-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|astc|ktx|mp3|wav|ogg|m4a|aac|mp4|mov|json|xml|plist|yaml|yml|ini|cfg|csv|tsv|txt|bin|dat|db|sqlite|sql|lua|js|ts|py|rb|sh|cpp|cxx|cc|c|h|hpp|hh|mm|m|swift|kt|java|cs|rs|go|dll|so|dylib|a|o|obj|exe|apk|ipa|zip|gz|tar|pak|bundle|asset|prefab|unity|fbx|ttf|otf|woff2?|fnt|shader|glsl|metal|hlsl|vert|frag|html?|css)(?:$|\b|[\s"')\]:]))re"),
+    lit(uR"re((?:\b[A-Za-z_]\w*::[A-Za-z_~]\w*\s*\(|\b(?:const\s+)?(?:void|bool|int|float|double|char|size_t|u?int\d+_t|auto|std::\w+)\s+[A-Za-z_]\w*::|::[A-Za-z_]\w*<[^>]*>))re"),
+    lit(uR"re((?:[+×÷*=<≥≤>]|(?:\d|\)|%[diuoxXfFeEgG])\s*[-\/]\s*(?:\d|\(|%[A-Za-z])|%[-+0 #]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|z|t|j|L)?[diuoxXfFeEgG]|\d+\s*%|\b(?:min|max|clamp|floor|ceil|round|mod)\s*\())re"),
+  };
+  preset::Patterns vm[6]{};
+  preset::Re regex[6]{};
+  struct Entry { uint64_t value; uint32_t text, count; };
+  Entry* entries;
+  uint32_t capacity;
+  bool any=false;
+  bool init(preset::Memory& mem) {
+    for (uint32_t i=0;i<6;++i) {
+      const auto n=3*filters[i].n+16;
+      auto* code=mem.take<preset::Inst>(n);
+      if (!code) return false;
+      vm[i]={filters[i],code,n,0,false};
+      regex[i]=vm[i].compile(0,filters[i].n,i!=0);
+      if (vm[i].failed) return false;
+    }
+    entries=mem.take<Entry>(capacity);
+    if (!entries) return false;
+    __builtin_memset(entries,0,sizeof(Entry)*capacity);
+    return true;
+  }
+  Entry* lookup(uint64_t value) {
+    if (value<10 || value>9007199254740991ull) return nullptr;
+    uint32_t index=static_cast<uint32_t>(value*2654435761u)%capacity;
+    for (uint32_t i=0;i<capacity;++i) {
+      auto* e=entries+index;
+      if (!e->value || e->value==value) return e;
+      if (++index==capacity) index=0;
+    }
+    return nullptr;
+  }
+  bool add(Text text, uint32_t id) {
+    const auto t=preset::trim(text);
+    if (!t.n) return true;
+    for (uint32_t i=0;i<6;++i) {
+      const bool found=vm[i].search(regex[i],t).start!=none;
+      if (vm[i].failed) return false;
+      if (found!=(i==5)) return true;
+    }
+    for (uint32_t p=0;p<t.n;) {
+      if (!preset::digit(t[p])) { ++p; continue; }
+      const auto left=t[p-1];
+      uint64_t v=0;
+      do {
+        if (v<=9007199254740991ull) v=10*v+(t[p]-'0');
+        ++p;
+      } while (preset::digit(t[p]));
+      if (preset::word(left) || left=='.' || preset::word(t[p]) ||
+          (t[p]=='.' && preset::digit(t[p+1])) || v<10 || v>9007199254740991ull) continue;
+      auto* e=lookup(v);
+      if (!e) return false;
+      if (!e->value) *e={v,id,0};
+      any=true;
+    }
+    return true;
+  }
+};
+
+enum CandidateFlag : uint32_t {
+  WantsStores=1, WantsNumeric=2, WantsDensity=4, HasField=8, NamedField=16, HasNumeric=32
+};
+struct Candidate {
+  uint32_t* out;
+  double* weights;
+  uint32_t flags;
+  const Row* rows;
+  const uint32_t* words;
+  uint32_t n;
+  static double strength(double value) { return value>1 ? 1 : value; }
+  static bool clamp(const Row& r) {
+    return (r.has(Threshold) && !r.has(UsesFlags)) || r.has(Conditional) ||
+      (r.op>=Csel && r.op<=Csneg) || (r.op>=Fmax && r.op<=Fminnm);
+  }
+  void field(uint32_t load, uint32_t store, uint32_t op, bool clamped) {
+    const uint32_t index=out[2]++;
+    if (clamped) ++out[3];
+    if (index<6) {
+      const auto& r=rows[store];
+      auto* f=out+20+6*index;
+      f[0]=r.base; f[1]=static_cast<uint32_t>(r.disp); f[2]=op;
+      f[3]=clamped; f[4]=load; f[5]=store;
+    }
+  }
+  void rmw(arm64::RmwHit* hits) {
+    for (uint32_t i=0;i<n;++i) {
+      const auto& r=rows[i];
+      if (!r.has(Store) || r.has(Stack|Indexed)) continue;
+      if (!r.has(Stack) && r.has(Self) && !(flags&HasField)) ++out[0];
+      bool sub=false,add=false,clamped=false;
+      for (uint32_t j=i;j && i-j<16;) {
+        const auto& t=rows[--j];
+        if (t.has(Call|Ret|Unknown) || t.writes(r.base)) break;
+        if (t.has(Load|Store) && same_slot(r,t)) {
+          if (t.has(Load) && (sub || add)) {
+            for (uint32_t k=i+1;!clamped && k<n && k<i+4;++k) clamped=clamp(rows[k]);
+            field(j,i,sub ? 1 : 2,clamped);
+          }
+          break;
+        }
+        sub|=t.op==Sub || t.op==Subs || t.op==Fsub;
+        add|=t.op==Add || t.op==Adds || t.op==Fadd;
+        clamped|=clamp(t);
+      }
+    }
+    if (!out[3]) {
+      const auto count=arm64::scan_arm64_rmw_core(reinterpret_cast<const uint8_t*>(words),4*n,hits,n,nullptr);
+      bool has_clamped=false;
+      for (uint32_t j=0;j<count;++j) if (hits[j].flags&1) has_clamped=true;
+      if (count && (has_clamped || !out[2])) {
+        out[2]=0;
+        for (uint32_t j=0;j<count;++j) {
+          const auto& h=hits[j];
+          if (has_clamped && !(h.flags&1)) continue;
+          field(h.load_off/4,h.store_off/4,h.op_kind,has_clamped);
+        }
+      }
+    }
+    if (out[0]) weights[0]=0.55;
+    if (out[2]) weights[2]=out[3] ? strength(0.7+0.15*out[3]) : strength(0.55+0.15*out[2]);
+  }
+  void numeric(Formula& formula) {
+    uint32_t page=0, matched=0;
+    bool arithmetic=false;
+    for (uint32_t i=0;i<n;++i) {
+      const auto& r=rows[i];
+      const auto op=r.op, w=words[i];
+      if ((w&0x9f000000u)==0x90000000u) { page|=regbit(r.dst); continue; }
+      const bool add=op==Add || op==Sub || op==Adds || op==Subs;
+      const bool frame=add && (r.dst==29 || r.a==29 || ((w&0x1f000000u)==0x11000000u &&
+          (((w>>5)&31)==31 || (w&31)==31)));
+      const bool address=op==Add && (page&regbit(r.a));
+      const bool fp_add=op==Fadd || op==Fsub;
+      const bool mul=op==Mul || op==Madd || op==Msub || op==Sdiv || op==Udiv || op==Fmul || op==Fdiv;
+      const bool arith=(add && !frame) || fp_add || mul || op==Smull || op==Umull ||
+        op==Fmadd || op==Fmsub || op==Lsl || op==Lsr || op==Asr;
+      if (mul || fp_add || (add && !frame && r.b!=29 && r.dst!=zr && !(address && r.has(Imm)))) ++out[1];
+      arithmetic|=arith;
+      if (r.has(Call|Branch|Ret)) page=0;
+      else page&=~(regbit(r.dst)|regbit(r.dst2));
+      if (!formula.any || !r.has(Imm) || frame || address) continue;
+      const bool mov=op==Mov || op==Movk;
+      if (!mov && !add && !r.has(Threshold) && !(op==And && r.has(SetsFlags) && r.dst==zr)) continue;
+      if ((w&0x1f800000u)==0x12800000u && (((w>>29)&3)==0 || (w&(3u<<21)))) continue;
+      if ((w&0x1f000000u)==0x11000000u && (w&(1u<<22))) continue;
+      auto* entry=formula.lookup(r.imm);
+      if (!entry || !entry->value) continue;
+      if (!entry->count) ++out[8];
+      if (arith) ++matched;
+      if (++entry->count>out[6]) {
+        out[4]=static_cast<uint32_t>(entry->value);
+        out[5]=static_cast<uint32_t>(entry->value>>32);
+        out[6]=entry->count;
+        out[7]=entry->text;
+      }
+    }
+    if (flags&(HasField|HasNumeric)) out[1]=0;
+    weights[1]=strength(out[1]/3.0);
+    if (out[6]) {
+      out[9]=matched ? matched : uint32_t(arithmetic);
+      weights[3]=strength(0.5+0.1*out[6]);
+    }
+  }
+  static bool is_xor(const Row& r, uint32_t w) {
+    if (r.op==Eor) return r.has(Imm) || r.a!=r.b || (w&(1u<<21));
+    if ((w&0xbfe0fc00u)==0x2e201c00u) return ((w>>5)&31)!=((w>>16)&31);
+    return (w&0xffe08000u)==0xce000000u;
+  }
+  // Count instruction classes for the existing structural summary.
+  void density() {
+    uint32_t bitwise=0;
+    for (uint32_t i=0;i<n;++i) {
+      const auto& r=rows[i];
+      const auto w=words[i];
+      if (is_xor(r,w)) { ++out[11]; ++bitwise; }
+      else if (arm64::is_hw_crypto(w)) ++out[10];
+      else if ((w&0x7f800000u)==0x13800000u || (w&0x7fe0fc00u)==0x1ac02c00u) {
+        ++out[12]; ++bitwise;
+      } else if (r.op==Bic || r.op==And || r.op==Orr || r.op==Lsl || r.op==Lsr || r.op==Asr) ++bitwise;
+      if (r.has(Loop) && !out[13]) {
+        const auto j=static_cast<uint32_t>(r.target/4);
+        if (j>=i || i-j>64) continue;
+        bool load=false,store=false,has_xor=false;
+        for (uint32_t k=j;k<i;++k) {
+          load|=rows[k].has(Load); store|=rows[k].has(Store); has_xor|=is_xor(rows[k],words[k]);
+        }
+        out[13]=load && store && has_xor;
+      }
+    }
+    const auto ratio=double(bitwise)/double(n);
+    out[14]=bitwise;
+    if (out[10]) weights[4]=strength(0.75+0.1*out[10]);
+    else if (out[13] || (bitwise>=6 && ratio>=0.22 && (out[12] || out[11]>=3))) {
+      weights[4]=strength(0.55+(out[13] && ratio<0.25 ? 0.25 : ratio));
+      weights[5]=static_cast<uint32_t>(ratio*100.0+0.5)/100.0;
+    }
+  }
+};
+} // namespace hex::verify

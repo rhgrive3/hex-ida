@@ -47,7 +47,7 @@ const baseModel = {
 function workerRequest() {
   return new Request('https://example.test/api/gemini', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
     body: JSON.stringify({
       question: 'この関数を説明してください。',
       thinkingLevel: 'high',

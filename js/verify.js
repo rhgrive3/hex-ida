@@ -2,6 +2,7 @@
  * 検証 — 「そう書いてある」を「本当にそう動く」に上げる層。
  * 実際の命令とdataflowで裏取りできないものは確定扱いしない。
  */
+import { wasmAutoFieldUse } from './analysis/auto-verify-wasm.js';
 import { findValueUpdates, constantComparisons, regKeyOf, selfRegisters, stripHeavyIrRefs } from './dataflow.js';
 import { findValueUpdates as legacyFindValueUpdates } from './dataflow-legacy.js';
 
@@ -42,6 +43,7 @@ export function verifyAccessor(model, hyp, opts) {
   out.instructions = insns.length;
   if (!insns.length || insns.length > max) return out;
 
+  if (model._precomputedEngine === 'wasm-arm64') return wasmAutoFieldUse(model, offset, true, out, max);
   const { isSelf } = selfRegisters(model);
   let others = 0;
   let hit = null;
@@ -234,6 +236,7 @@ export function fieldUse(model, offset, opts) {
   const want = explicitBigInt(offset);
   const out = { loads: 0, stores: 0, rmw: [], compares: [], sites: [], self: false };
   if (!model || want == null) return out;
+  if (model._precomputedEngine === 'wasm-arm64') return wasmAutoFieldUse(model, want, o.selfOnly !== false);
   const insns = model.instructions || [];
   const { isSelf: selfAt } = selfRegisters(model);
   const selfOnly = o.selfOnly !== false;

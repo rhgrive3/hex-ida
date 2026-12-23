@@ -5,6 +5,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
@@ -656,8 +658,8 @@ static void test_tail_call_return_contract() {
       {plain, 1u, &no_value, "void wrapper(", "target();", false},
       {plain, 1u, nullptr, "void wrapper(", "target(", true},
       {plain, 1u, &i64, "void wrapper(", "target(", true, true},
-      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void"},
-      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void "},
+      {plain, 1u, &i64, "void wrapper(", "target();\n}", false, false, "void"},
+      {plain, 1u, &i64, "void wrapper(", "target();\n}", false, false, "void "},
       {plain, 1u, &i64, "int64_t wrapper(", "return target();", false, false, "int64_t"},
       {plain, 1u, &f64, "int64_t wrapper(", "target(", true, false, "int64_t"},
       {plain, 1u, &no_value, "int64_t wrapper(", "target(", true, false, "int64_t"},
@@ -697,7 +699,8 @@ static void test_tail_call_return_contract() {
     CHECK(((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == test.unknown);
     if ((test.callee_type == &no_value && !test.caller_ret) ||
         (test.caller_ret && std::strncmp(test.caller_ret, "void", 4u) == 0)) {
-      CHECK(str_contains(res.text, res.text_len, "return;"));
+      // The call is the last statement; REG-DISPLAY-FOLD drops `return;` there.
+      CHECK(str_contains(res.text, res.text_len, "target();\n}"));
       CHECK(!str_contains(res.text, res.text_len, "return target();"));
     }
   }
@@ -1310,6 +1313,15 @@ static void test_post_callargs_dce_dead_vs_live_x8_loop() {
     in.word_count = sizeof(words) / sizeof(words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
+    // Display returns the unknown snapshot, never the 1 from before the call.
+    IrV2Result shown{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &shown) == HEX_OK);
+    CHECK(shown.validate.unresolved_post_call_gp && (shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+    CHECK(str_contains(shown.text, shown.text_len, "__hex_unknown_post_call_x("));
+    CHECK(!str_contains(shown.text, shown.text_len, "return 1;"));
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(st == HEX_ERR_UNSUPPORTED);
@@ -1408,6 +1420,15 @@ static void test_svc_without_syscall_contract_is_rejected() {
     in.word_count = 3u;
     in.base_addr = kBase;
     in.abi_variant = abi;
+    // Display shows an opaque call whose result replaces x0, with the loss flag.
+    IrV2Result shown{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &shown) == HEX_OK);
+    CHECK((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(shown.text, shown.text_len, "return (uint64_t)__hex_svc(0x0, in_x8, 7);"));
+    CHECK(!str_contains(shown.text, shown.text_len, "return 7;"));
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
@@ -1451,8 +1472,7 @@ static void test_known_fp_callee_return_forwarded_from_d0() {
     CHECK(res.validate.ok);
     CHECK(res.text != nullptr);
     CHECK(str_contains(res.text, res.text_len, "double "));
-    CHECK(str_contains(res.text, res.text_len, "= target("));
-    CHECK(str_contains(res.text, res.text_len, "return "));
+    CHECK(str_contains(res.text, res.text_len, "return target("));
   }
 }
 
@@ -1644,7 +1664,7 @@ static void test_known_fp_callee_result_at_opaque_or_proven_call() {
     CHECK(status == HEX_OK);
     CHECK(res.validate.ok);
     CHECK(res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "= sub_100044("));
+    CHECK(str_contains(res.text, res.text_len, "sub_100088(sub_100044())"));
     // Check inside function body (after '{') so K&R extern declaration
     // `extern void sub_100088();` emitted by #10014 does not match the call site.
     const char* body = std::strchr(res.text, '{');
@@ -3958,7 +3978,7 @@ static void test_display_local_hfa_candidates() {
                     Case{shared, 4u, "__possible_hfa(", nullptr},
                     Case{calc, 4u, "in_v13 + ", "hex_ret_f64x2_t"},
                     Case{calc4, 6u, "in_v13 + ", "hex_ret_f64x4_t"},
-                    Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)", "hex_ret_f64x4_t"},
+                    Case{quad, 3u, "__possible_hfa(*a1, a1[1], a1[2], a1[3])", "hex_ret_f64x4_t"},
                     Case{triple, 4u, "__possible_hfa(", "hex_ret_f32x3_t"},
                     Case{gap, 3u, nullptr, nullptr},
                     Case{extra, 4u, "__possible_hfa(", nullptr},
@@ -9727,7 +9747,316 @@ static void test_joined_scalar_selection() {
   reject(26u, 0x1e270100u);  // Move W8 rather than call-derived bits.
 }
 
+// independent-verify FINDINGS S1 (REG-IV-S1-VEC128-RETURN): Q0 results were
+// published as `void f(uint64_t a1) { return; }` with no loss flag.
+static void test_vec128_return_inference() {
+  auto run = [](const uint32_t* words, uint32_t count, IrV2OutputIntent intent, IrV2Result* res) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = "vec_ret";
+    in.name_len = 7u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, res);
+  };
+  const IrV2OutputIntent intents[] = {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile};
+  for (const IrV2OutputIntent intent : intents) {
+    {
+      // add v0.4s, v1.4s, v0.4s; ret. (v0=0, v1=1) must return 1.
+      const uint32_t words[] = {0x4ea08420u, enc_ret()};
+      IrV2Result res{};
+      CHECK(run(words, 2u, intent, &res) == HEX_OK);
+      CHECK(res.loss_flags == 0u);
+      CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret(hex_vec128_t"));
+      CHECK(str_contains(res.text, res.text_len, "__hex_a64_neon_bin(0, 32, 128,"));
+      CHECK(!str_contains(res.text, res.text_len, "return;"));
+    }
+    {
+      // ldr q0,[x1]; str q0,[x0]; ret: Q0 is copy residue, the result stays void.
+      const uint32_t words[] = {0x3dc00020u, 0x3d800000u, enc_ret()};
+      IrV2Result res{};
+      CHECK(run(words, 3u, intent, &res) == HEX_OK);
+      CHECK(str_contains(res.text, res.text_len, "void vec_ret("));
+    }
+  }
+  {
+    // REG-VEC128-SIBLING-PHI: ldp q0,q1,[x0]; cbz w2,+8; ldr q1,[x3];
+    // str q1,[x1]; ret. Q1 is stored through a PHI, so Q0 is copy residue.
+    const uint32_t words[] = {0xad400400u, 0x34000042u, 0x3dc00061u, 0x3d800021u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 5u, IrV2OutputIntent::Display, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "void vec_ret("));
+  }
+  {
+    // cbz w0,+12; add v0.4s,v1.4s,v0.4s; ret; mul v0.4s,v1.4s,v0.4s; ret.
+    const uint32_t words[] = {0x34000060u, 0x4ea08420u, enc_ret(), 0x4ea09c20u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 5u, IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret("));
+    CHECK(!str_contains(res.text, res.text_len, "return;"));
+  }
+  {
+    // uint32x4x2_t {a+b, a-b}: one root cannot return Q0 and Q1, so
+    // Recompile must reject and Display must report the loss.
+    const uint32_t words[] = {0x4ea08422u, 0x6ea18401u, 0x4ea21c40u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 4u, IrV2OutputIntent::Recompile, &res) == HEX_ERR_UNSUPPORTED);
+    IrV2Result shown{};
+    CHECK(run(words, 4u, IrV2OutputIntent::Display, &shown) != HEX_OK || shown.loss_flags != 0u);
+  }
+  // Q0 at RET that is not the result. Each was once returned or rejected.
+  const std::vector<std::vector<uint32_t>> residue = {
+        // gcc -O3 iota loop (pointer in X3): only the loop PHI of V0 is stored.
+        {0x4f000482u, 0x90000001u, 0x3dc00020u, 0x91400461u, 0xd503201fu, 0x4ea01c01u, 0x4ea28400u, 0x3c810461u, 0xeb03003fu, 0x54ffff81u, 0xd65f03c0u},
+        // The minimal form of it.
+        {0x4f000481u, 0x4f0004e0u, 0xd2800002u, 0x3ca26800u, 0x4ea18400u, 0x91004042u, 0xf104005fu, 0x54ffff81u, 0xd65f03c0u},
+        // Copy loop that preloads the next Q0.
+        {0x3dc00020u, 0xd2800002u, 0x3ca26800u, 0x91004042u, 0x3ce26820u, 0xf104005fu, 0x54ffff81u, 0xd65f03c0u},
+        // Store loop behind a zero-trip guard.
+        {0xb4000101u, 0x4f000481u, 0x4f0004e0u, 0x3ca26800u, 0x4ea18400u, 0x91004042u, 0xeb01005fu, 0x54ffff81u, 0xd65f03c0u},
+        // ld2 {v0,v1}; str q1: V0 is filled beside a used V1.
+        {0x4c408800u, 0x3d800021u, 0xd65f03c0u},
+        // ld1 {v0,v1}; str q1.
+        {0x4c40a000u, 0x3d800021u, 0xd65f03c0u},
+        // ld3; str q1.
+        {0x4c404000u, 0x3d800021u, 0xd65f03c0u},
+        // ld3; str q2.
+        {0x4c404000u, 0x3d800022u, 0xd65f03c0u},
+        // ld4; str q3.
+        {0x4c400000u, 0x3d800023u, 0xd65f03c0u},
+        // ld2 [x2] with post-index; str q1.
+        {0x4cdf8840u, 0x3d800021u, 0xd65f03c0u},
+        // ldp q0,q1; str q1.
+        {0xad400400u, 0x3d800021u, 0xd65f03c0u},
+        // Guarded ld2; str q1.
+        {0xb4000060u, 0x4c408800u, 0x3d800021u, 0xd65f03c0u},
+        // A tail branch returns an unknown result on the other path.
+        {0x34000060u, 0x4ea18400u, 0xd65f03c0u, 0x14100000u},
+        // The same through BR.
+        {0x34000060u, 0x4ea18400u, 0xd65f03c0u, 0xd61f0020u},
+        // movi v0.2s,#0 defines a 64-bit value on one path.
+        {0x34000060u, 0x0f000400u, 0x14000002u, 0x4ea18400u, 0xd65f03c0u},
+  };
+  for (const auto& words : residue) {
+    IrV2Result res{};
+    CHECK(run(words.data(), static_cast<uint32_t>(words.size()), IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "void vec_ret("));
+  }
+  // Scratch in Q1 (consumed) or Q2 (not contiguous) does not make an HVA.
+  const std::vector<std::vector<uint32_t>> plain = {
+        {0x4ea18400u, 0xd65f03c0u},
+        {0x4c408801u, 0x4ea18400u, 0xd65f03c0u},
+        {0x3dc00001u, 0x4ea11c22u, 0x4ea18400u, 0xd65f03c0u},
+        {0x3dc00000u, 0xd65f03c0u},
+  };
+  for (const auto& words : plain) {
+    IrV2Result res{};
+    CHECK(run(words.data(), static_cast<uint32_t>(words.size()), IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret("));
+  }
+  {
+    // ld2 {v0.4s,v1.4s},[x0]; ret returns both registers.
+    const uint32_t words[] = {0x4c408800u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 2u, IrV2OutputIntent::Recompile, &res) == HEX_ERR_UNSUPPORTED);
+  }
+  {
+    // {a+b, 0}: add v0.4s,v1.4s,v0.4s; movi v1.2d,#0; ret. Q1 is a result.
+    const uint32_t words[] = {0x4ea08420u, 0x6f00e401u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 3u, IrV2OutputIntent::Recompile, &res) == HEX_ERR_UNSUPPORTED);
+  }
+  {
+    // cbz w0,+12; add v0.4s,v1.4s,v0.4s; ret; ret: the second RET returns the entry Q0.
+    const uint32_t words[] = {0x34000060u, 0x4ea08420u, enc_ret(), enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 4u, IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret("));
+    CHECK(!str_contains(res.text, res.text_len, "return;"));
+  }
+  // A declared result: only the vector type we print is evidence for Q0.
+  auto declared = [](const char* type, std::string* text) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    if (uctx->set_func("f", 1u, type, static_cast<uint32_t>(std::strlen(type))) != HEX_OK) return HEX_ERR_INVALID_ARG;
+    const uint32_t words[] = {0x4ea18400u, enc_ret()};  // add v0.4s,v0.4s,v1.4s; ret
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.user_ctx = uctx.get();
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (st == HEX_OK) text->assign(res.text, res.text_len);
+    return st;
+  };
+  std::string text;
+  CHECK(declared("hex_vec128_t", &text) == HEX_OK && text.find("__hex_a64_neon_bin(") != std::string::npos);
+  CHECK(declared("MyVec", &text) == HEX_OK);  // unresolved spelling: as before the inference
+  CHECK(declared("long double", &text) == HEX_ERR_UNSUPPORTED);
+}
+
+// independent-verify FINDINGS S3 (REG-IV-S3-X0-WRITEBACK-RETURN),
+// f_memory_alias_5 at -O1. Base writeback is a write of X0, but the return
+// inference ignored it and published `void` with loss_flags == 0:
+//   f(p, 0, 1) must leave X0 == p + 1; the output left it at p.
+static void test_x0_writeback_return_inference() {
+  auto run = [](const uint32_t* words, uint32_t count, IrV2OutputIntent intent, const char* ret,
+                IrV2Result* res) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    if (ret && uctx->set_func("cur", 3u, ret, static_cast<uint32_t>(std::strlen(ret))) != HEX_OK)
+      return HEX_ERR_INTERNAL;
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = "cur";
+    in.name_len = 3u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    if (ret) in.user_ctx = uctx.get();
+    return decompile_arm64_ir_v2(out, scratch, in, res);
+  };
+  const IrV2OutputIntent intents[] = {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile};
+  // clang emits these exact words both for f_memory_alias_5 and for the same
+  // source without `return p`, so neither `void` nor a pointer is proven.
+  const uint32_t loop[] = {
+      0x72000848u,  // ands w8, w2, #7
+      0x540000c0u,  // b.eq end
+      0x11000429u,  // add w9, w1, #1
+      0x71000508u,  // subs w8, w8, #1
+      0x38001401u,  // strb w1, [x0], #1
+      0x2a0903e1u,  // mov w1, w9
+      0x54ffff81u,  // b.ne loop
+      enc_ret(),
+  };
+  // void copy(u32 *d, const u32 *s, u32 n) and its `return d` twin.
+  const uint32_t copy[] = {
+      0x340000a2u,  // cbz w2, end
+      0xb8404428u,  // ldr w8, [x1], #4
+      0x71000442u,  // subs w2, w2, #1
+      0xb8004408u,  // str w8, [x0], #4
+      0x54ffffa1u,  // b.ne loop
+      enc_ret(),
+  };
+  const struct { const uint32_t* words; uint32_t count; } ambiguous[] = {{loop, 8u}, {copy, 6u}};
+  for (const auto& a : ambiguous) {
+    IrV2Result shown{};
+    CHECK(run(a.words, a.count, IrV2OutputIntent::Display, nullptr, &shown) == HEX_OK);
+    CHECK((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(shown.text, shown.text_len, "unresolved"));
+    CHECK(!str_contains(shown.text, shown.text_len, "return;"));
+    IrV2Result res{};
+    CHECK(run(a.words, a.count, IrV2OutputIntent::Recompile, nullptr, &res) == HEX_ERR_UNSUPPORTED);
+    // A declaration settles it either way.
+    for (const IrV2OutputIntent intent : intents) {
+      IrV2Result ptr{};
+      CHECK(run(a.words, a.count, intent, "uint8_t *", &ptr) == HEX_OK);
+      CHECK(ptr.loss_flags == 0u);
+      CHECK(!str_contains(ptr.text, ptr.text_len, "return;"));
+      CHECK(str_contains(ptr.text, ptr.text_len, "return "));
+      IrV2Result none{};
+      CHECK(run(a.words, a.count, intent, "void", &none) == HEX_OK);
+      CHECK(none.loss_flags == 0u);
+      CHECK(str_contains(none.text, none.text_len, "void cur("));
+      CHECK(!str_contains(none.text, none.text_len, "return "));
+    }
+  }
+  // Nothing reads the updated X0 except the caller: it is the result.
+  const uint32_t post[] = {0xb8004401u, enc_ret()};                // str w1,[x0],#4
+  const uint32_t pre[] = {0xb8004c01u, enc_ret()};                 // str w1,[x0,#4]!
+  const uint32_t guarded[] = {0x34000041u, 0xb8004401u, enc_ret()};  // cbz w1,end; str; end: ret
+  const struct { const uint32_t* words; uint32_t count; } results[] = {
+      {post, 2u}, {pre, 2u}, {guarded, 3u}};
+  for (const auto& r : results) {
+    for (const IrV2OutputIntent intent : intents) {
+      IrV2Result res{};
+      CHECK(run(r.words, r.count, intent, nullptr, &res) == HEX_OK);
+      CHECK(res.loss_flags == 0u);
+      CHECK(str_contains(res.text, res.text_len, "* cur("));
+      CHECK(!str_contains(res.text, res.text_len, "return;"));
+    }
+  }
+  // Negative controls: X0 unchanged, writeback of another base, and a float
+  // reduction whose cursor X0 competes with nothing (S0 is the result).
+  const uint32_t plain[] = {0xb9000001u, enc_ret()};      // str w1,[x0]
+  const uint32_t other[] = {0xb8004420u, enc_ret()};      // str w0,[x1],#4
+  const uint32_t sum[] = {
+      0x2f00e400u,  // movi d0, #0
+      0xbc404401u,  // ldr s1, [x0], #4
+      0x71000421u,  // subs w1, w1, #1
+      0x1e212800u,  // fadd s0, s0, s1
+      0x54ffffa1u,  // b.ne loop
+      enc_ret(),
+  };
+  const struct { const uint32_t* words; uint32_t count; const char* sig; } kept[] = {
+      {plain, 2u, "void cur("}, {other, 2u, "void cur("}, {sum, 6u, "float cur("}};
+  for (const auto& k : kept) {
+    for (const IrV2OutputIntent intent : intents) {
+      IrV2Result res{};
+      CHECK(run(k.words, k.count, intent, nullptr, &res) == HEX_OK);
+      CHECK(res.loss_flags == 0u);
+      CHECK(str_contains(res.text, res.text_len, k.sig));
+    }
+  }
+}
+
+// independent-verify FINDINGS S2 (REG-IV-S2-PHI-WIDTH), f_loop_phi_2 at -O1:
+//   for (i = 0; i < (n & 31); ++i) { t = x; x = y; y = z; z = t; }
+//   return x * 3 + y * 5 + z;
+// The W counter arm narrowed a1/a2 and every PHI to uint32_t. Expected
+// f(0x100000000, 0, 1) == 0x100000000; the old output returned 0.
+static void test_rotating_phi_keeps_64_bit_params() {
+  const uint32_t words[] = {
+      0x12001048u,  // and w8, w2, #0x1f
+      0x2a0203ebu,  // mov w11, w2
+      0x11000508u,  // add w8, w8, #1
+      0xaa0003eau,  // mov x10, x0
+      0xaa0b03e9u,  // mov x9, x11
+      0x71000508u,  // subs w8, w8, #1
+      0xaa0103e0u,  // mov x0, x1
+      0xaa0b03e1u,  // mov x1, x11
+      0xaa0a03ebu,  // mov x11, x10
+      0x54ffff41u,  // b.ne -24
+      0x8b000808u,  // add x8, x0, x0, lsl #2
+      0x8b0a054au,  // add x10, x10, x10, lsl #1
+      0x8b080128u,  // add x8, x9, x8
+      0x8b0a0100u,  // add x0, x8, x10
+      enc_ret(),
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.name = "rotate";
+  in.name_len = 6u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+  CHECK(!str_contains(res.text, res.text_len, "int32_t a1"));
+  CHECK(!str_contains(res.text, res.text_len, "int32_t a2"));
+  CHECK(str_contains(res.text, res.text_len, "uint32_t a3") ||
+        str_contains(res.text, res.text_len, "int32_t a3"));
+}
+
 int main() {
+  test_vec128_return_inference();
+  test_x0_writeback_return_inference();
+  test_rotating_phi_keeps_64_bit_params();
   test_joined_scalar_selection();
   test_joined_cursor_store();
   test_joined_copy_loops();

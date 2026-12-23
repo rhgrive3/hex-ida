@@ -449,6 +449,24 @@ function machoLayoutEvidenceValid(transaction, validation) {
  * until a format-aware production adapter and focused evidence exist. The
  * evaluator reports those blockers instead of allowing profile-level proof to
  * promote them.
+ *
+ * @param {{
+ *   transaction?: Record<string, unknown>,
+ *   validation?: Record<string, unknown>,
+ *   publication?: Record<string, unknown>,
+ *   proof?: {
+ *     atomicInterruptionTest?: boolean,
+ *     exactHead?: boolean,
+ *     formatSpecificValidatorTests?: boolean,
+ *     negativeValidatorTest?: boolean,
+ *     realFixture?: boolean,
+ *     realFixtureEvidence?: boolean,
+ *     staleIdentityTest?: boolean,
+ *     truncationTest?: boolean,
+ *     wrongIdentityTest?: boolean,
+ *     [key: string]: unknown,
+ *   },
+ * }} [options]
  */
 export function evaluateF6RebuildDenominator({ transaction, validation, publication, proof = {} } = {}) {
   const profileId = f6ProfileId(transaction);
@@ -786,8 +804,7 @@ async function readBoundedWithRangeReader(reader, maxBytes, signal) {
   if (total > maxBytes) {
     recordFallback('rebuild_v2:source_size_limit');
     const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${total} > ${maxBytes}`);
-    err.code = 'SOURCE_SIZE_LIMIT';
-    throw err;
+    throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
   }
   if (total === 0) return new Uint8Array(0);
   const out = new Uint8Array(total);
@@ -802,8 +819,7 @@ async function readBoundedWithRangeReader(reader, maxBytes, signal) {
     const chunk = await reader.read(offset, len, { signal });
     if (!(chunk instanceof Uint8Array) || chunk.byteLength !== len) {
       const err = new Error(`rebuild-v2-source-truncated-at-offset: offset=${offset} expected=${len} got=${chunk?.byteLength ?? 0}`);
-      err.code = 'SOURCE_TRUNCATED';
-      throw err;
+      throw Object.assign(err, { code: 'SOURCE_TRUNCATED' });
     }
     out.set(chunk, offset);
   }
@@ -820,8 +836,7 @@ async function sourceBytes(source, { maxBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BY
   if (declared != null && declared > maxBytes) {
     recordFallback('rebuild_v2:source_size_limit');
     const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${declared} > ${maxBytes}`);
-    err.code = 'SOURCE_SIZE_LIMIT';
-    throw err;
+    throw Object.assign(err, { code: 'SOURCE_SIZE_LIMIT' });
   }
   if (source instanceof RangeReader) {
     return readBoundedWithRangeReader(source, maxBytes, signal);
@@ -1338,6 +1353,28 @@ export async function publishRebuildTransaction(materialized, validation, option
   }
 }
 
+/**
+ * @param {{
+ *   transaction?: Record<string, any>,
+ *   validation?: Record<string, any>,
+ *   publication?: Record<string, any>,
+ *   proof?: {
+ *     atomicInterruptionTest?: boolean,
+ *     exactHead?: boolean,
+ *     formatSpecificValidatorTests?: boolean,
+ *     negativeValidatorTest?: boolean,
+ *     realFixture?: boolean,
+ *     realFixtureEvidence?: boolean,
+ *     staleIdentityTest?: boolean,
+ *     truncationTest?: boolean,
+ *     wrongIdentityTest?: boolean,
+ *     [key: string]: unknown,
+ *   },
+ *   profileProof?: Record<string, any>|null,
+ *   expectedCommitSha?: string|null,
+ *   expectedTreeSha?: string|null,
+ * }} [options]
+ */
 export function rebuildProfileSupport({ transaction, validation, publication, proof = {}, profileProof = null, expectedCommitSha = null, expectedTreeSha = null } = {}) {
   const requiredCount = transaction?.requiredValidators?.length || 0;
   const executedCount = validation?.validators?.filter((item) => item.executed === true && item.status === 'passed').length || 0;

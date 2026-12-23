@@ -71,8 +71,19 @@ export async function streamGemini(payload, handlers, signal) {
 async function streamGeminiAttempt(payload, handlers, signal) {
   const headers = { 'content-type': 'application/json' };
   try {
-    const grant = await getAuthContext()?.auth?.aiCapability?.();
-    if (typeof grant?.capability === 'string') headers['x-hex-ai-capability'] = grant.capability;
+    const auth = getAuthContext()?.auth;
+    const grant = await auth?.aiCapability?.();
+    if (typeof grant?.capability === 'string' && grant.capability) {
+      const token = typeof grant?.bearer === 'string' && grant.bearer
+        ? grant.bearer
+        : (typeof grant?.token === 'string' && grant.token
+          ? grant.token
+          : (typeof auth?.getBearerToken === 'function' ? await auth.getBearerToken() : null));
+      // REG-AI-CAPABILITY-ONLY: real grants carry no session secret, so the
+      // capability is sent whether or not a bearer is available.
+      headers['x-hex-ai-capability'] = grant.capability;
+      if (typeof token === 'string' && token.length > 0) headers.authorization = `Bearer ${token}`;
+    }
   } catch { recordFallback('gemini:catch_L75'); }
   const response = await fetch('/api/gemini', {
     method: 'POST',

@@ -56,8 +56,11 @@ int main() {
     const uint32_t w[] = {0xC85F7C20u, 0xC8027C20u, 0xD65F03C0u};
     constexpr char name[] = "ldxr_stxr";
     assert(hex_engine_decompile_arm64(w, 3u, 0x1030ULL, name, sizeof(name) - 1u,
-                                      HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+                                      HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
     assert(hex_engine_decompile_get_text_len() == 0u);
+    // Display names both halves instead (REG-DISPLAY-UNMODELED-NAMED).
+    const std::string c = decompile_ir(w, 3u, 0x1030ULL, name);
+    assert(c.find("__hex_ldxr(") != std::string::npos && c.find("__hex_stxr(") != std::string::npos);
   }
   // 5. FCVT rounding modes: fcvtau w3, d0; mov w0, w3; ret
   {

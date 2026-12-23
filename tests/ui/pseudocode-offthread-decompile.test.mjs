@@ -32,7 +32,7 @@ test('the query adapter lets the JS fallback run off the main thread, with the v
 test('the pseudocode tab re-reads a snapshot that went stale during a long decompile', () => {
   const body = renderPseudocodeTabSource();
   assert.match(body, /for \(let attempt = 1; ; attempt\+\+\) \{\s*const snapshot = await app\.analysisQueries\.snapshot\(\{ signal: localSignal \}\);/);
-  assert.match(body, /res = await app\.analysisQueries\.decompile\(snapshot, addr, \{ signal: localSignal \}\);\s*break;/);
+  assert.match(body, /res = await app\.analysisQueries\.decompile\(snapshot, addr, \{ signal: localSignal, globalDataDisplay: true \}\);\s*break;/);
   assert.match(body, /AnalysisSnapshotStaleError[\s\S]*?if \(!stale \|\| attempt >= 3 \|\| localSignal\.aborted\) throw err;/,
     'bounded retry, only for a stale snapshot, never after Cancel');
 });

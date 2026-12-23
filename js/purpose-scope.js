@@ -1,5 +1,5 @@
 // @ts-check
-import { normalizeIdentifierBoundaries } from './goals.js';
+import { normalizeIdentifierBoundaries, lookupForAutoGoal } from './goals.js';
 
 // These are likely integration roles, not proof of SDK/vendor identity. Match a
 // whole owner role, never a substring such as "ad" in "load" or "level" in a selector.
@@ -17,6 +17,8 @@ const STORAGE_SCOPE_RE = / (?:ledger|repository|storage|database)$/;
 const EXTERNAL_ERROR_SCOPE_RE = /^(?:marketing ads?|ad network|advertising|ads?|billing|in app purchase) (?:error|exception|diagnostic)(?: |$)/;
 
 export function createPeripheralOwnerCheck(goal) {
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) return owner => !!(lookup.scope(owner) & 32);
   const valueGoal = VALUE_SCOPE_GOALS.has(goal?.id) || goal?.expects?.store;
   // Respect requests specifically about integration/display layers.
   const asked = normalizeIdentifierBoundaries(typeof goal?.text === 'string' ? goal.text : '').toLowerCase();
@@ -45,6 +47,8 @@ export function createPeripheralOwnerCheck(goal) {
 // investigation or ordinary class names with coincidental substrings.
 const LEXICAL_CLOSURE_COMPONENT = /(?:^|::)(?:lambda|\{lambda[^}]*\}|[^:]*\$_\d+)(?=::|$)/;
 export function createContextOnlyOwnerCheck(goal) {
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) return owner => !!(lookup.scope(owner) & 64);
   const valueGoal = VALUE_SCOPE_GOALS.has(goal?.id) || goal?.expects?.store;
   const query = normalizeIdentifierBoundaries(typeof goal?.text === 'string' ? goal.text : '');
   const explicitClosure = /\b(?:lambdas?|closures?|callbacks?)\b|ラムダ|クロージャ|コールバック/i.test(query);
@@ -70,3 +74,14 @@ export function createContextOnlyOwnerCheck(goal) {
     return result;
   };
 }
+
+// Shared expression data for the automatic engine's owner classification.
+export const presetScopeLexicon = {
+  values: VALUE_SCOPE_GOALS,
+  currencies: CURRENCY_GOALS,
+  checks: [
+    EXTERNAL_VALUE_SCOPE_RE, UI_DIAGNOSTIC_SCOPE_RE, AD_INVENTORY_SCOPE_RE, EXTERNAL_ERROR_SCOPE_RE,
+    TRANSPORT_FRAME_SCOPE_RE, TRANSPORT_TAIL_RE, TRANSPORT_VERB_RE, TRANSPORT_NAMESPACE_RE,
+    DISPLAY_LAYER_SCOPE_RE, STORAGE_SCOPE_RE, LEXICAL_CLOSURE_COMPONENT,
+  ],
+};

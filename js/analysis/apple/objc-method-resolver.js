@@ -524,6 +524,12 @@ function* resolveRead(value) {
  * }}
  */
 export function resolveStrippedObjcMethods(opts = {}) {
+  if (opts?.autoWasm) {
+    if (typeof opts.autoObjc !== 'function') {
+      throw Object.assign(new Error('自動解析の Objective-C 処理を読み込めません'), { code: 'AUTO_WASM_REQUIRED' });
+    }
+    return opts.autoObjc(opts);
+  }
   const step = parseObjcMethods(opts).next();
   if (!step.done) throw new Error('unexpected asynchronous in-memory ObjC read');
   return step.value;

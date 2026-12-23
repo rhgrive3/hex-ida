@@ -39,6 +39,11 @@ syntactically valid and carries no loss flag, G-RECOMPILE counts it as a
 success. Relevant to #10016 (NEON lowering): accepting more NEON functions
 must not route them into this silent path.
 
+Status: fixed in source (REG-IV-S1-VEC128-RETURN, `test_vec128_return_inference`).
+Still open: a function that only returns a zero vector (`movi v0.2d,#0; ret`)
+stays `void`, because the zero does not say whether the result is a scalar or a
+vector.
+
 ### S2. 64-bit loop-carried values narrowed to 32 bits (rotating PHI)
 `f_loop_phi_{2,14}` at -O1/-O2. Fixture: `f_loop_phi_2_O1`.
 ```c
@@ -54,6 +59,12 @@ decompiled returns `0`. The output declares `uint32_t a1, a2, a3` and
 32-bit loop counter that shares the web. Overlaps CFG/PHI work only in the
 loop shape; the defect is type inference of the PHI web.
 
+Status: `f_loop_phi_2` is fixed in source (REG-IV-S2-PHI-WIDTH,
+`test_rotating_phi_keeps_64_bit_params`). Still open: the reduced fixture
+`f_loop_phi_2_O1` only returns the PHI. RET does not show the result width, and
+Case A of `test_phi_join_and_bidirectional_propagation` fixes the 32-bit typing
+for that shape. Changing it needs a reviewed contract change.
+
 ### S3. Pointer return dropped (`T *` → `void`)
 `f_memory_alias_{3,4,5}` at -O1. Fixture: `f_memory_alias_5_O1`.
 ```c
@@ -64,6 +75,15 @@ Input `p = arena, v = 0, n = 1`: expected `x0 = p + 1`, output is `void`
 pointer (`v2 = v9`) that is computed and then discarded (`return;`).
 Cause candidate: return-value inference ignores a PHI-merged pointer that
 is also used as a store address.
+
+Status: no longer silent (REG-IV-S3-X0-WRITEBACK-RETURN,
+`test_x0_writeback_return_inference`). Cause: pre/post-index base writeback of
+X0 was not counted as a write of X0. clang -O1/-O2 emits the same words for this
+source with and without `return p`, so the return type is not recoverable.
+Display now sets a loss flag and Recompile rejects the function unless the user
+declares the return type. This also rejects real `void` fill/copy loops that
+advance X0. A writeback that no later instruction reads (`str w1,[x0],#4; ret`)
+is returned as a pointer.
 
 ### S4. FP constant emitted as its integer bit pattern
 `f_fp_10` at every level. Fixture: `f_fp_10_O1`.
@@ -82,6 +102,11 @@ The source compares `(uint8_t)(a1 << s) >= (uint8_t)~(uint8_t)a1`; the
 output compares `(a2 << v2 & 255) >= (uint32_t)~a2` (no `& 255` on `~a2`), so
 the comparison selects the wrong operand. Input `a1 = 0x80, others
 0`: expected `1`, actual `0x80`.
+
+Status: fixed in source (REG-NARROW-NOT, `check_narrow_not_extension`). The C
+backend gave `~x` the narrow type inferred from its extension reader, so the
+printer removed the extension cast as an identity. This affected every
+UXTB/UXTH/UXTW/SXTB/SXTH/SXTW reader of an MVN result, not only comparisons.
 
 ### S6. Integer→FP conversion lost at -O0 (load re-typed as float)
 `f_fp_12` at -O0. Fixture: `f_fp_12_O0`.

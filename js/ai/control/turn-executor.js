@@ -191,7 +191,12 @@ function createBudgetedPlannerTools(registry, { budget, scope, signal, onBudgetE
   }]));
 }
 
+/**
+ * @param {Record<string, any>} [input]
+ * @param {Record<string, any>} [options]
+ */
 export async function executeTurn(input = {}, options = {}) {
+    /** @type {Record<string, any>} */
     const request = normalizeTurnRequest(input);
     const budgetOverrides = { ...request.budget, ...options.budget };
     const providerTimeout = this.provider?.turnTimeoutMs?.(request.mode, request);

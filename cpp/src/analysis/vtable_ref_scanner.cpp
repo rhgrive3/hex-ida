@@ -39,8 +39,7 @@ extern "C" {
 // sorted_vt_vas: strictly ascending array of vt_count uint64_t vtable VAs.
 // out_pairs: array of max_out pairs of uint32_t { fn_idx, vt_idx }.
 // Returns number of pairs written, or 0xFFFFFFFFu on output buffer overflow.
-HEX_WASM_EXPORT("hex_scan_arm64_vtable_refs")
-uint32_t hex_scan_arm64_vtable_refs(
+uint32_t hex_scan_arm64_vtable_refs_state(
     const uint8_t* code_ptr,
     uint32_t code_len,
     uint32_t text_va_lo,
@@ -50,7 +49,7 @@ uint32_t hex_scan_arm64_vtable_refs(
     const uint64_t* sorted_vt_vas,
     uint32_t vt_count,
     uint32_t* out_pairs,
-    uint32_t max_out) {
+    uint32_t max_out, uint64_t* state) {
   if (!code_ptr || code_len < 4u || code_len > 0x7FFFFFFFu || !fn_ranges_ptr || fn_count == 0u ||
       !sorted_vt_vas || vt_count == 0u || !out_pairs || max_out == 0u) {
     return 0u;
@@ -80,7 +79,8 @@ uint32_t hex_scan_arm64_vtable_refs(
     return binary_search_u64(sorted_vt_vas, vt_count, target);
   };
 
-  uint64_t adrp_page[32];
+  uint64_t adrp_page[32] = {};
+  if (state) __builtin_memcpy(adrp_page, state, sizeof(adrp_page));
   uint32_t out_count = 0u;
 
   for (uint32_t r = 0u; r < fn_count; ++r) {
@@ -90,7 +90,7 @@ uint32_t hex_scan_arm64_vtable_refs(
     if (f_start >= f_end || (f_end - f_start) < 4u) continue;
 
     const uint32_t limit = f_end - 4u;
-    uint32_t active_mask = 0u;
+    uint32_t active_mask = state && !r ? static_cast<uint32_t>(state[32]) : 0u;
     int32_t last_vt_idx = -1;
     uint32_t o = f_start;
 
@@ -218,9 +218,22 @@ uint32_t hex_scan_arm64_vtable_refs(
       }
       o += 4u;
     }
+    if (state) {
+      __builtin_memcpy(state, adrp_page, sizeof(adrp_page));
+      state[32] = active_mask;
+    }
   }
 
   return out_count;
+}
+
+HEX_WASM_EXPORT("hex_scan_arm64_vtable_refs")
+uint32_t hex_scan_arm64_vtable_refs(
+    const uint8_t* code_ptr, uint32_t code_len, uint32_t text_va_lo, uint32_t text_va_hi,
+    const uint32_t* fn_ranges_ptr, uint32_t fn_count, const uint64_t* sorted_vt_vas, uint32_t vt_count,
+    uint32_t* out_pairs, uint32_t max_out) {
+  return hex_scan_arm64_vtable_refs_state(code_ptr,code_len,text_va_lo,text_va_hi,
+      fn_ranges_ptr,fn_count,sorted_vt_vas,vt_count,out_pairs,max_out,nullptr);
 }
 
 }  // extern "C"

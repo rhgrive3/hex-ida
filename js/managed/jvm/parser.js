@@ -128,19 +128,41 @@ function validateBootstrapMethods(image) {
       }
       if (cursor !== end) fail('jvm-invalid-bootstrap-methods-attribute-length');
       // JVMS §4.7.23: detect cyclic CONSTANT_Dynamic references through BootstrapMethods
-      const state = new Map();
-      const visitDyn = (cpIdx) => {
-        const st = state.get(cpIdx);
-        if (st === 1) fail('jvm-cyclic-constant-dynamic');
-        if (st === 2) return;
-        state.set(cpIdx, 1);
-        const entry = cpEntry(image.constantPool, cpIdx);
-        const deps = entry?.tag === 17 ? (bsmDynamicDeps[entry.bootstrapMethodAttrIndex] ?? []) : [];
-        for (const dep of deps) visitDyn(dep);
-        state.set(cpIdx, 2);
-      };
+      // Iterative DFS avoids JS call-stack overflow on long valid acyclic chains.
+      const state = new Uint8Array(image.constantPool.length);
+      const stackIdx = [];
+      const stackDep = [];
       for (let i = 1; i < image.constantPool.length; i++) {
-        if (image.constantPool[i]?.tag === 17) visitDyn(i);
+        if (image.constantPool[i]?.tag !== 17 || state[i] !== 0) continue;
+        state[i] = 1;
+        stackIdx.push(i);
+        stackDep.push(0);
+        while (stackIdx.length > 0) {
+          const top = stackIdx.length - 1;
+          const cpIdx = stackIdx[top];
+          const depPos = stackDep[top];
+          const entry = cpEntry(image.constantPool, cpIdx);
+          const bsmIdx = entry?.bootstrapMethodAttrIndex;
+          const deps = entry?.tag === 17 && Number.isInteger(bsmIdx) && bsmIdx >= 0 && bsmIdx < bsmDynamicDeps.length
+            ? bsmDynamicDeps[bsmIdx]
+            : null;
+          if (!deps || depPos >= deps.length) {
+            state[cpIdx] = 2;
+            stackIdx.pop();
+            stackDep.pop();
+            continue;
+          }
+          stackDep[top] = depPos + 1;
+          const dep = deps[depPos];
+          if (!Number.isInteger(dep) || dep <= 0 || dep >= image.constantPool.length) continue;
+          if (image.constantPool[dep]?.tag !== 17) continue;
+          if (state[dep] === 1) fail('jvm-cyclic-constant-dynamic');
+          if (state[dep] === 0) {
+            state[dep] = 1;
+            stackIdx.push(dep);
+            stackDep.push(0);
+          }
+        }
       }
     }
     pos = end;

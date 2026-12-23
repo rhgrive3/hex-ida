@@ -1,0 +1,710 @@
+#include "auto_rank_words.hpp"
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
+namespace hex::preset {
+namespace {
+enum Mode : U { Labels, Names, ExactText, SymbolDetails, OwnerDetails,
+                VendorName, VendorText, VendorSymbol, Learn, TrimmedFirstMatch, OwnerNames, Fields, Rtti, Role, FieldDetails, RawName, ClassScope, FunctionSymbol, AllMatches };
+enum Check : U {
+  Dollar,CodeKeyword,Symbols,Dialogue,Asset,Japanese,
+  DiagPrefix,MathSign,DiagIndex,Identifier,
+  Accessor,Predicate,DisplayHead,PeripheralToken,Mutator,
+  External,DisplayScope,AdInventory,ExternalError,TransportFrame,TransportTail,
+  TransportVerb,TransportNamespace,Layer,Storage,Closure,
+  Source,CompareExcl,CompareTag,CompareAssert,Libc,Runtime,Swift,File,Unhandled,
+  Count
+};
+enum Feature : U {
+  NonValue=0,Neutral=1,Value=2,ConstGetter=0,Ordinary=4,Mutation=8,
+  Stub=16,Peripheral=32,Context=64,BodyPeripheral=128
+};
+enum Column : U { Numeric=2,Draw=4,Scoped=8,Currency=16 };
+struct Row {
+  U index,id,flags,length,offset,size;
+  double score,diag,effective;
+};
+static_assert(sizeof(Row)==48);
+struct Answer {
+  Text term{};
+  double score=0;
+};
+struct Goal {
+  U begin[14],end[14];
+  U flags;
+  Text asked;
+};
+struct Rule {
+  Re re;
+  U id,kind,flags;
+  Text text;
+  bool boundary;
+};
+struct Output {
+  uint8_t* block;
+  U bytes,top,used;
+  bool full;
+  void push(U row,U id,U flags,U length,Text term={},double score=0,double diag=1) {
+    if(full || term.n*2+sizeof(Row)>bytes-top-used*sizeof(Row)) { full=true;return; }
+    auto* result=reinterpret_cast<Row*>(block+bytes);
+    result[-static_cast<int32_t>(++used)]={row,id,flags,length,top/2,term.n,score,diag,score*diag};
+    if(term.n) __builtin_memmove(block+top,term.p,term.n*2);
+    top+=term.n*2;
+  }
+};
+struct Subject {
+  Text raw,norm;
+  U* map;
+  U direct;
+  double quality;
+  U possible;
+};
+template<class Emit> void tokens(Text s,Emit emit) {
+  U start=0;
+  for(U i=0;i<=s.n;++i) {
+    const bool stop=!(upper(s[i]) || lower(s[i]) || digit(s[i]));
+    const bool split=upper(s[i]) && (lower(s[i-1]) || digit(s[i-1]) || (upper(s[i-1]) && lower(s[i+1])));
+    if(stop || split) {
+      if(i>start) emit(s.slice(start,i));
+      start=i+stop;
+    }
+  }
+}
+struct Terms {
+  Text words[32];
+  U n,primary;
+  static bool same(Text a,Text b) {
+    if(a.n!=b.n) return false;
+    for(U i=0;i<a.n;++i) if(fold(a[i])!=fold(b[i])) return false;
+    return true;
+  }
+  U lookup(Text token) const {
+    for(U i=0;i<n;++i) if(same(words[i],token)) return 1u<<i;
+    return 0;
+  }
+  void add(Text s,bool first,bool& failed) {
+    tokens(s,[&](Text token){
+      if(token.n<2 || lookup(token)) return;
+      if(n==32) { failed=true;return; }
+      if(first) primary|=1u<<n;
+      words[n++]=token;
+    });
+  }
+  double score(Text s) const {
+    double best=0;
+    U start=0;
+    for(U i=0;i<=s.n;++i) {
+      if(i<s.n && !(s[i]==':' && s[i+1]==':')) continue;
+      U count=0,found=0;
+      tokens(s.slice(start,i),[&](Text token){++count;found|=lookup(token);});
+      if(found) {
+        const U p=found&primary;
+        double score=double(__builtin_popcount(p?p:found))/count;
+        if(!p) score*=0.55;
+        if(score>best) best=score;
+      }
+      ++i;
+      start=i+1;
+    }
+    return best;
+  }
+};
+struct Dictionary {
+  Terms query[31];
+  Re rtti[3];
+
+  Patterns vm;
+  Rule* rules;
+  Re checks[Count],roles[7];
+  Goal goals[31];
+  U size,columns;
+  struct Link { U rule,next; };
+  U singles[1024],pairs[4096],all,links;
+  Link heads[1536];
+  void add(U& bucket,U rule) {
+    if(links+1>=1536) { all|=1u<<rules[rule].id;return; }
+    heads[++links]={rule,bucket};
+    bucket=links;
+  }
+  static U pair(C a,C b) { return ((fold(a)&63)<<6)|(fold(b)&63); }
+  // Derive necessary first-code-unit pairs from the compiled expressions.
+  // Dynamic classes or optional prefixes conservatively admit more columns.
+  void index(U pc,U rule,C first=0,U depth=0) {
+    if(depth>15) { all|=1u<<rules[rule].id;return; }
+    while(true) {
+      const auto& x=vm.ins[pc++];
+      if(x.op==Split) { index(x.a,rule,first,depth+1);index(x.b,rule,first,depth+1);return; }
+      if(x.op==Jump) { pc=x.a;continue; }
+      if(x.op==Start || x.op==Boundary) continue;
+      if(x.op!=Literal || !x.min) {
+        if(first) add(singles[fold(first)&1023],rule);
+        else all|=1u<<rules[rule].id;
+        return;
+      }
+      if(first) { add(pairs[pair(first,x.a)],rule);return; }
+      first=x.a;
+      if(x.max!=1) { add(singles[fold(first)&1023],rule);return; }
+    }
+  }
+  U scan(U bucket,Text s,U i,U result) {
+    while(bucket) {
+      auto& r=rules[heads[bucket].rule];
+      bucket=heads[bucket].next;
+      const U bit=1u<<r.id;
+      if(result&bit) continue;
+      U budget=2000000;
+      if(vm.run(s,r.re.start,i,budget)!=none) result|=bit;
+    }
+    return result;
+  }
+  U mask(Text s) {
+    U result=all;
+    for(U i=0;i<s.n;++i) {
+      result=scan(singles[fold(s[i])&1023],s,i,result);
+      result=scan(pairs[pair(s[i],s[i+1])],s,i,result);
+    }
+    return result;
+  }
+  bool init(Text dict,Memory& mem,U mode) {
+    U count=0,units=0;
+    for(U i=0;i<dict.n;) {
+      if(i+4>dict.n || dict[i+3]>dict.n-i-4) return false;
+      if((dict[i] && dict[i]<=9) || dict[i]==13) units+=dict[i+3]+3;
+      i+=dict[i+3]+4;
+      ++count;
+    }
+    const U cap=units*2+8;
+    rules=mem.take<Rule>(count);
+    vm={dict,mem.take<Inst>(cap),cap,0,false};
+    if(!rules || !vm.ins) return false;
+    U seenChecks=0,seenRoles=0,extra=0;
+    for(U i=0;i<dict.n;) {
+      U kind=dict[i],id=dict[i+1],flags=dict[i+2],n=dict[i+3];
+      i+=4;
+      Text s=dict.slice(i,i+n);
+      Re re{};
+      if((kind && kind<=9) || kind==13) {
+        re=vm.compile(i,i+n,flags&1);
+        if(vm.failed) return false;
+      }
+      i+=n;
+      bool boundary=false;
+      if(kind<=4 || kind==13) {
+        if(id>=31) return false;
+        auto& g=goals[id];
+        if(!kind) {
+          if(id!=columns++) return false;
+          g.flags=flags;
+          g.asked=normalize(s,mem,vm.failed,true);
+        } else {
+          if(id>=columns) return false;
+          if(!g.begin[kind]) g.begin[kind]=size;
+          g.end[kind]=size+1;
+          if(kind<=2) {
+            rules[size].id=id;
+            index(re.start,size);
+            for(U k=0;k<n;++k) if(s[k]=='^' || s[k]=='$' ||
+                (s[k]=='\\' && (s[k+1]=='b' || s[k+1]=='B'))) boundary=true;
+          }
+        }
+      } else if(kind==5) {
+        if(id!=seenRoles++ || id>=7) return false;
+        roles[id]=re;
+      } else if(kind==6) {
+        if(id!=seenChecks++ || id>=Count) return false;
+        checks[id]=re;
+      }
+      else if(kind==9) {
+        if(id!=extra++ || id>=3) return false;
+        rtti[id]=re;
+      } else if(kind==14 || kind==15) {
+        if(id>=columns) return false;
+        query[id].add(s,kind==14,vm.failed);
+      }
+      rules[size++]={re,id,kind,flags,s,boundary};
+    }
+    return !vm.failed && (mode!=Rtti || extra==3) && (mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch) || (seenRoles==7 && seenChecks==Count && columns));
+  }
+  bool test(Check key, Text s) {
+    return vm.search(checks[key],s).start!=none;
+  }
+  bool exclude(Text s) {
+    if(s.n<2) return true;
+    if(s.n>=12 && find(s,lit(u"aAbBcCdDeFgG"))!=none) return true;
+    U punct=0;
+    bool high=false;
+    for(U i=0;i<s.n;++i) {
+      if(s[i]>=128) high=true;
+      if(in(s[i],lit(u"{}~^`$|&"))) ++punct;
+    }
+    return (punct && s.n>=10 && test(Dollar,s)) || (high && garbled(s))
+      || (punct>=4 && s.n>=12 && !test(CodeKeyword,s));
+  }
+  double quality(Text s) {
+    double q=s.n>160?0.6:1;
+    if(test(Symbols,s)) q-=0.5;
+    if(test(Dialogue,s)) q*=0.25;
+    else if(test(Asset,s)) q*=0.35;
+    else if(test(Japanese,s)) q+=0.1;
+    return q<0.15?0.15:q>1.1?1.1:q;
+  }
+  double diagnostic(Text s) {
+    if(test(Source,s)) return 0.15;
+    s=trim(s);
+    if(test(File,s) || test(Unhandled,s)) return 0.18;
+    if(s.n<=48 && !test(CompareExcl,s) && !test(CompareTag,s) && test(CompareAssert,s)) return 0.25;
+    if((test(DiagPrefix,s) && !test(MathSign,s)) || test(DiagIndex,s) || test(Identifier,s)) return 0.45;
+    return 1;
+  }
+  Subject prepare(Text s,Memory& mem) {
+    const U rough=mask(s);
+    if(!rough) {
+      bool high=false;
+      for(U i=0;i<s.n;++i) if(s[i]>=128 || s[i]=='_' || upper(s[i])) { high=true;break; }
+      if(!high) return {};
+    }
+    U* map=mem.take<U>(s.n);
+    if(!map) { vm.failed=true;return {}; }
+    __builtin_memset(map,0xff,4*s.n);
+    auto norm=normalize(s,mem,vm.failed,false,false,map);
+    const U possible=rough|mask(norm);
+    if(!possible || exclude(s)) return {};
+    for(U i=0;i<s.n;++i) if(map[i]==none) map[i]=i?map[i-1]:0;
+    if(eq(s,norm)) norm={};
+    return {s,norm,map,rough,0,possible};
+  }
+  void block(const Goal& g,Text s,uint8_t* avoid,U* map=nullptr,U limit=0) {
+    for(U i=g.begin[3];i<g.end[3];++i) {
+      for(U start=0;start<s.n;) {
+        const auto hit=vm.search(rules[i].re,s,start);
+        if(hit.start==none) break;
+        if(hit.start<hit.end) {
+          U a=map?map[hit.start]:hit.start;
+          U b=map?map[hit.end-1]+1:hit.end;
+          if(b>a && b<=(map?limit:s.n)) __builtin_memset(avoid+a,1,b-a);
+        }
+        start=hit.end+(hit.end==hit.start);
+      }
+    }
+  }
+  Answer single(const Goal& g,Text s,Memory mem,U kind,Text raw,U* map,
+                bool& triggered,bool need_boundary=false) {
+    if(!s.n) return {};
+    bool hit=false;
+    for(U group=kind;group<=(kind==1?2u:kind) && !hit;++group) {
+      for(U i=g.begin[group];i<g.end[group];++i) {
+        if(vm.search(rules[i].re,s).start!=none) { hit=true;break; }
+      }
+    }
+    if(!hit) return {};
+    auto* avoid=mem.take<uint8_t>(s.n);
+    if(!avoid) { vm.failed=true;return {}; }
+    __builtin_memset(avoid,0,s.n);
+    block(g,s,avoid);
+    if(map) block(g,raw,avoid,map,s.n);
+    Answer answer{};
+    for(U group=kind;group<=(kind==1?2u:kind);++group) {
+      for(U i=g.begin[group];i<g.end[group];++i) {
+        const auto& rule=rules[i];
+        if(answer.score && kind!=4 && !rule.boundary) continue;
+        U start=0;
+        for(U k=0;k<8 && start<s.n;++k) {
+          const auto hit=vm.search(rule.re,s,start);
+          if(hit.start==none) break;
+          if(!need_boundary || rule.boundary) triggered=true;
+          if(answer.score && kind!=4) break;
+          bool blocked=false;
+          for(U j=hit.start;j<hit.end;++j) if(avoid[j]) { blocked=true;break; }
+          if(!blocked && hit.end>hit.start) {
+            if(!answer.score || (kind==4 && !hit.start && hit.end==s.n)) answer={s.slice(hit.start,hit.end),group==2?0.5:1};
+            break;
+          }
+          start=hit.end+(hit.start==hit.end);
+        }
+        if(answer.score && triggered && (kind!=4 || answer.term.n==s.n)) return answer;
+      }
+    }
+    return answer;
+  }
+  Answer match(U id,Subject& sub,Memory mem,bool filter) {
+    if(!(sub.possible&(1u<<id))) return {};
+    const auto& g=goals[id];
+    bool triggered=false;
+    Answer best=single(g,sub.raw,mem,1,{},nullptr,triggered);
+    if(best.score<1 && sub.norm.n) {
+      auto normalized=single(g,sub.norm,mem,1,sub.raw,sub.map,triggered,filter);
+      if(normalized.score>best.score) best=normalized;
+    }
+    if(filter && !triggered) return {};
+    if(best.score && !sub.quality) sub.quality=quality(sub.raw);
+    best.score*=sub.quality;
+    return best;
+  }
+  bool has_peripheral(Text tokens,Text asked) {
+    while(tokens.n) {
+      Text tok=first(tokens);
+      if(test(PeripheralToken,tok) && !contains(asked,tok)) return true;
+      tokens=tail(tokens);
+    }
+    return false;
+  }
+  U role(const Goal& g,Callable info,Memory mem) {
+    if(info.glue || info.ctor) return NonValue;
+    Text leaf=normalize(info.leaf,mem,vm.failed,true);
+    if(!leaf.n) return Neutral;
+    Text owner=normalize(info.owner,mem,vm.failed,true);
+    Text a=first(leaf),b=first(tail(leaf));
+    const auto asked=g.asked;
+    if(test(DisplayHead,a) && !contains(asked,a) && !((g.flags&Draw) && eq(a,lit(u"draw")))) return NonValue;
+    if(!contains(asked,lit(u"json"))) {
+      for(Text t=leaf;t.n;t=tail(t)) {
+        if(contains(lit(u"to from"),first(t)) && eq(first(tail(t)),lit(u"json"))) return NonValue;
+      }
+    }
+    if(g.flags&Numeric) {
+      if((test(Predicate,a) && !contains(asked,a)) ||
+          (contains(lit(u"is can has should"),b) && !contains(asked,b))) return NonValue;
+    }
+    if(has_peripheral(owner,asked)) return NonValue;
+    Text core=leaf;
+    for(U i=0;i<3;++i) {
+      auto prefix=vm.search(checks[Accessor],core);
+      if(prefix.start!=0) break;
+      core=core.slice(prefix.end);
+    }
+    bool triggered=false;
+    auto field=single(g,core,mem,4,{},nullptr,triggered);
+    const bool exact=field.score && eq(field.term,core);
+    if(!exact && has_peripheral(leaf,asked)) return NonValue;
+    if((g.flags&Numeric) && field.score) {
+      if(exact) return Value;
+      U r=0;
+      while(r<7 && vm.search(roles[r],core).start==none) ++r;
+      if(g.flags&(256u<<r)) return Value;
+    }
+    return Neutral;
+  }
+  U scope(const Goal& g,Text owner,Memory mem,bool context) {
+    if(!(g.flags&Scoped) || !owner.n) return 0;
+    U pos=last_scope(owner);
+    auto leaf=owner.slice(pos);
+    if(leaf.n && leaf[leaf.n-1]==')') {
+      U i=leaf.n-1;
+      while(i && leaf[i-1]!=')') --i;
+      const U at=find(leaf,lit(u"("),i);
+      if(at!=none) leaf.n=at;
+    }
+    auto norm=trim(normalize(leaf,mem,vm.failed));
+    auto* writable=const_cast<C*>(norm.p);
+    for(U i=0;i<norm.n;++i) writable[i]=fold(norm[i]);
+    U result=0;
+    if(test(External,norm) || test(ExternalError,norm) ||
+       ((g.flags&Currency) && test(AdInventory,norm)) || test(DisplayScope,norm)) result|=Peripheral;
+    if(!context) return result;
+    if(test(Closure,owner)) result|=Context;
+    if((g.flags&Currency) && !test(Storage,norm)) {
+      auto ns=pos?normalize(owner.slice(0,pos-2),mem,vm.failed):Text{};
+      for(U i=0;i<ns.n;++i) const_cast<C*>(ns.p)[i]=fold(ns[i]);
+      if(test(TransportFrame,norm) || test(Layer,norm) ||
+         (test(TransportTail,norm) && (test(TransportVerb,norm)||test(TransportNamespace,ns)))) result|=Context;
+    }
+    return result;
+  }
+  U features(U id,Text name,Callable info,Memory mem,U& length,bool owner) {
+    const auto& g=goals[id];
+    if(owner) return scope(g,name,mem,true);
+    const bool stub=test(Libc,name) || test(Runtime,name) || test(Swift,name);
+    auto leaf=normalize(info.leaf,mem,vm.failed,true);
+    length=leaf.n?leaf.n:name.n;
+    U out=info.is_const?ConstGetter:test(Mutator,first(leaf))?Mutation:Ordinary;
+    if(stub) out|=Stub;
+    Buf buf(mem,3*name.n+8,vm.failed);
+    Text enclosing=owner_of(name,buf);
+    out|=scope(g,enclosing,mem,false);
+    auto demangled=name.slice(0,find(name,lit(u"(")));
+    U pos=last_scope(demangled);
+    if(pos && pos<demangled.n) {
+      Text candidate=demangled.slice(pos);
+      bool ok=!digit(candidate[0]);
+      for(U i=0;i<candidate.n;++i) if(!word(candidate[i])) ok=false;
+      if(ok) info=callable(candidate);
+    }
+    U actual=(out&Peripheral)?NonValue:role(g,info,mem);
+    if(actual==NonValue) out|=BodyPeripheral;
+    return out|(stub?NonValue:actual);
+  }
+};
+} // namespace
+} // namespace hex::preset
+
+namespace hex::preset {
+namespace {
+Text swift_module(Text s) {
+  U i=0;
+  if(at(s,0,lit(u"_TtC"))) { i=4;if(in(s[i],lit(u"VOP"))) ++i; }
+  else {
+    if(s[0]=='_') ++i;
+    if(s[i]=='$' && in(s[i+1],lit(u"sS"))) i+=2;
+    else if(at(s,0,lit(u"_T0"))) i=3;
+    else if(at(s,i,lit(u"_T0"))) i+=3;
+    else return {};
+  }
+  U n=number(s,i);
+  return n && n<=64 && n<=s.n-i?s.slice(i,i+n):Text{};
+}
+template<class Emit>
+void prefixes(Text s,Emit emit) {
+  s=strip(s);
+  U k=0;
+  while(upper(s[k])) ++k;
+  if(k<2) return;
+  if(s[k]=='_') {
+    if(k<=5) emit(s.slice(0,k+1),true);
+    return;
+  }
+  for(U n=k>5?5:k;n>=2;--n) {
+    if(!upper(s[n]) && !lower(s[n])) continue;
+    bool has_lower=false;
+    for(U i=n;i<s.n;++i) if(lower(s[i])) { has_lower=true;break; }
+    emit(s.slice(0,n),has_lower);
+  }
+}
+const Rule* vendor_rule(Dictionary& d,Text name,U kind) {
+  for(U i=0;i<d.size;++i) {
+    const auto& r=d.rules[i];
+    if(r.kind!=kind) continue;
+    if(kind>=10?eq(name,r.text):d.vm.search(r.re,name).start!=none) return &r;
+  }
+  return nullptr;
+}
+void vendor(Dictionary& d,Text name,Memory mem,U mode,U row,Output& out) {
+  if(mode==VendorSymbol) {
+    Buf b(mem,name.n*3+8,d.vm.failed);
+    auto owner=owner_of(name,b);
+    if(owner.n) name=owner;
+  }
+  auto direct=vendor_rule(d,name,7);
+  if(direct) out.push(row,direct->id,7,0);
+  if(mode==VendorText || (direct && mode!=Learn)) return;
+  Text mod=swift_module(name);
+  if(mode==Learn) {
+    for(U i=0;i<d.size;++i) if(d.rules[i].kind==8 && d.vm.search(d.rules[i].re,name).start!=none)
+      out.push(row,d.rules[i].id,8,0);
+    if(mod.n) {
+      auto rule=vendor_rule(d,mod,7);
+      out.push(row,rule?rule->id:none,12,0,mod);
+    }
+    prefixes(name,[&](Text p,bool) {
+      auto known=vendor_rule(d,p,10);
+      out.push(row,known?known->id:none,11,p.n-(p[p.n-1]=='_'),p);
+    });
+    return;
+  }
+  if(mod.n) {
+    auto hit=vendor_rule(d,mod,12);
+    if(hit) { out.push(row,hit->id,12,0,mod);return; }
+  }
+  const Rule* best=nullptr;
+  prefixes(name,[&](Text p,bool has_lower) {
+    auto hit=vendor_rule(d,p,11);
+    if(!hit || (!has_lower && !vendor_rule(d,p,10))) return;
+    if(!best || (!(best->flags&2) && (hit->flags&2))) best=hit;
+  });
+  if(best) out.push(row,best->id,11,0,best->text);
+}
+
+Text outer_name(Text s,Re op,Patterns& vm,Memory& mem) {
+  Buf b(mem,s.n+1,vm.failed);
+  U angle=0,paren=0;
+  for(U i=0;i<s.n;++i) {
+    if(!angle && !paren && s[i]=='o' && at(s,i,lit(u"operator"))) {
+      auto suffix=s.slice(i);
+      const auto hit=vm.search(op,suffix);
+      if(hit.start==0 && hit.end) { b.append(suffix.slice(0,hit.end));i+=hit.end-1;continue; }
+    }
+    if(s[i]=='<') { ++angle;continue; }
+    if(s[i]=='>' && angle) { --angle;continue; }
+    if(s[i]=='(') { ++paren;continue; }
+    if(s[i]==')' && paren) { --paren;continue; }
+    if(!angle && !paren) b.put(s[i]);
+  }
+  return b.text();
+}
+
+void rtti(Dictionary& d,Text name,Memory mem,U row,Output& out) {
+  auto& bad=d.vm.failed;
+  const bool stl=d.vm.search(d.rtti[0],trim(name)).start!=none;
+  const bool lambda=d.vm.search(d.rtti[1],name).start!=none;
+  Text outer=outer_name(name,d.rtti[2],d.vm,mem);
+  const bool templates=!eq(outer,name);
+  auto raw=d.prepare(name,mem);
+  auto head=templates?d.prepare(outer,mem):raw;
+  for(U id=0;id<d.columns;++id) {
+    const auto& terms=d.query[id];
+    double score=stl?0:terms.score(outer);
+    if(!score && templates && !stl) score=terms.score(name)*0.35;
+    if(!score && !stl) {
+      score=d.match(id,head,mem,false).score*0.35;
+      if(!score && templates) score=d.match(id,raw,mem,false).score*0.35*0.35;
+    }
+    if(lambda) score*=0.35;
+    const bool owner=score>0 || d.match(id,raw,mem,false).score>0;
+    if(score || owner) out.push(row,id,owner,0,{},score);
+    if(bad) return;
+  }
+}
+
+void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out) {
+  if(mode==Rtti) { rtti(d,s,mem,row,out);return; }
+  if(mode==AllMatches) {
+    for(U i=0;i<d.size && !out.full;++i) {
+      const auto& rule=d.rules[i];
+      if(rule.kind!=7) { d.vm.failed=true;return; }
+      const auto hit=d.vm.search(rule.re,s);
+      if(hit.start!=none) out.push(row,rule.id,0,hit.start,s.slice(hit.start,hit.end));
+    }
+    return;
+  }
+  if(mode==FunctionSymbol) {
+    const auto& goal=d.goals[column];
+    const auto info=callable(s);
+    auto matches=[&](Text text,Memory local) {
+      auto raw=d.prepare(text,local);
+      if(d.match(column,raw,local,false).score) return true;
+      const auto norm=normalized_callable(callable(text),local,d.vm.failed);
+      if(!norm.n || eq(norm,text)) return false;
+      auto expanded=d.prepare(norm,local);
+      return d.match(column,expanded,local,false).score!=0;
+    };
+    const U role=d.role(goal,info,mem);
+    bool exact=false;
+    if(matches(s,mem) || (info.leaf.n && matches(info.leaf,mem))) {
+      Text base=info.leaf;
+      if(!base.n) {
+        base=s;
+        if((s[0]=='-' || s[0]=='+') && s[1]=='[') {
+          U i=2;
+          while(i<s.n && !space(s[i])) ++i;
+          if(i>2 && i<s.n) base=s.slice(i+1);
+        }
+        if(base[base.n-1]==']') --base.n;
+      }
+      const auto norm=normalize(base,mem,d.vm.failed,true);
+      const auto field=normalize(norm,mem,d.vm.failed,true);
+      bool triggered=false;
+      const auto hit=d.single(goal,field,mem,4,{},nullptr,triggered);
+      exact=role==Value || (hit.score && eq(hit.term,field));
+    }
+    out.push(row,column,role,exact);
+    return;
+  }
+  if(mode==Role) {
+    out.push(row,column,d.role(d.goals[column],callable(s),mem),0);
+    return;
+  }
+  if(mode==ClassScope) {
+    for(U id=0;id<d.columns;++id) {
+      const U features=d.scope(d.goals[id],s,mem,true);
+      if(features) out.push(row,id,features,0);
+    }
+    return;
+  }
+  if(mode==Fields || mode==FieldDetails) {
+    Text field=normalize(s,mem,d.vm.failed,true);
+    U role=0;
+    while(role<7 && d.vm.search(d.roles[role],field).start==none) ++role;
+    if(mode==FieldDetails) out.push(row,31,role,s.n-strip(s).n,field);
+    for(U id=0;id<d.columns;++id) {
+      bool triggered=false;
+      const auto& g=d.goals[id];
+      auto hit=d.single(g,field,mem,4,{},nullptr,triggered);
+      const bool exact=hit.score && eq(hit.term,field);
+      double score=exact?1:0.75;
+      if(!hit.score) {
+        hit=d.single(g,field,mem,13,{},nullptr,triggered);
+        if(!hit.score) continue;
+        score=0.4;
+      }
+      if(!(g.flags&(256u<<role))) score*=role<=2?0.45:role<=4?0.7:0.85;
+      out.push(row,id,role,exact,hit.term,score);
+    }
+    return;
+  }
+  if(mode==TrimmedFirstMatch) { vendor(d,trim(s),mem,VendorText,row,out);return; }
+  if(mode>=VendorName && mode<=TrimmedFirstMatch) { vendor(d,s,mem,mode,row,out);return; }
+  const bool name=mode==RawName || mode==OwnerNames || mode==Names || mode==SymbolDetails || mode==OwnerDetails;
+  const bool detail=mode==SymbolDetails || mode==OwnerDetails;
+  auto raw=d.prepare(s,mem);
+  Callable info{};
+  Subject normalized{};
+  if(name) {
+    info=callable(s);
+    const auto norm=normalized_callable(info,mem,d.vm.failed);
+    if(norm.n && !eq(norm,s)) normalized=d.prepare(norm,mem);
+  }
+  U possible=detail?(1u<<column):(raw.possible|normalized.possible);
+  if(mode==Names || mode==OwnerNames) possible&=raw.direct|normalized.direct;
+  double diag=0;
+  while(possible && !d.vm.failed && !out.full) {
+    U id=__builtin_ctz(possible);
+    possible&=possible-1;
+    Answer best=d.match(id,raw,mem,mode==Labels);
+    if(name) {
+      auto score=d.match(id,normalized,mem,false);
+      if(score.score && score.score>=best.score) best=score;
+    }
+    if(!best.score && !detail) continue;
+    U flags=0,length=0;
+    if(name && mode!=RawName) flags=d.features(id,s,info,mem,length,mode==OwnerDetails || mode==OwnerNames);
+    else if(mode==Labels && !diag) diag=d.diagnostic(s);
+    out.push(row,id,flags,length,best.term,best.score,diag?diag:1);
+  }
+}
+} // namespace
+} // namespace hex::preset
+
+// [rule descriptors][length-prefixed UTF-16 inputs][compiled rules and
+// transient work][reported terms -> ... <- sparse result rows].
+extern "C" HEX_WASM_EXPORT("hex_auto_rank_text")
+int32_t hex_auto_rank_text(uint8_t* block,uint32_t bytes,uint32_t dict_len,
+                           uint32_t count,uint32_t mode,uint32_t column) {
+  using namespace hex::preset;
+  const auto addr=reinterpret_cast<uintptr_t>(block);
+  if(!block || (addr&7) || (bytes&7) || bytes>8u*1024u*1024u || !count || count>8192
+     || dict_len>bytes/2 || mode>AllMatches) return -1;
+#if defined(HEX_UNIFIED_WASM)
+  auto* arena=hex::runtime::shared_scratch_arena();
+  const auto base=reinterpret_cast<uintptr_t>(arena->base());
+  if(addr<base || bytes>arena->used() || addr-base>arena->used()-bytes) return -1;
+#elif defined(__wasm__)
+  if(uint64_t(addr)+bytes>uint64_t(__builtin_wasm_memory_size(0))*65536u) return -1;
+#endif
+  auto* data=reinterpret_cast<const C*>(block);
+  U i=dict_len,maxlen=0;
+  for(U row=0;row<count;++row) {
+    if(i>=bytes/2 || data[i]>bytes/2-i-1) return -1;
+    if(data[i]>maxlen) maxlen=data[i];
+    i+=data[i]+1;
+  }
+  Memory mem{block+2*i,bytes-2*i};
+  auto* dict=mem.take<Dictionary>(1);
+  if(!dict) return -1;
+  __builtin_memset(dict,0,sizeof(*dict));
+  if(!dict->init({data,dict_len},mem,mode) || (mode!=AllMatches && (mode<VendorName || mode>TrimmedFirstMatch) && column>=dict->columns)) return -1;
+  const U work=8192+maxlen*(mode==AllMatches || (mode>=VendorName && mode<=TrimmedFirstMatch)?8:mode==Labels || mode==ExactText?52:180);
+  const U avail=mem.left>8192?mem.left-8192:0;
+  if(!avail) return -1;
+  if(work>avail && count>1) return -2;
+  mem.left=work>avail?avail:work;
+  Output out{block,bytes,static_cast<U>(mem.p-block)+mem.left,0,false};
+  i=dict_len;
+  for(U row=0;row<count;++row) {
+    const U len=data[i++];
+    evaluate(*dict,{data+i,len},mem,mode,column,row,out);
+    if(out.full) return -2;
+    if(dict->vm.failed) return -1;
+    i+=len;
+  }
+  return static_cast<int32_t>(out.used);
+}

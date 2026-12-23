@@ -4007,6 +4007,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const out = decompile(res.model, {
       ...imageOptions,
       allowGeneralObjcWasm: true,
+      globalDataDisplay: true,
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
       symbolFor,
@@ -4480,7 +4481,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
           if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
           try {
-            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal });
+            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal, globalDataDisplay: true });
             break;
           } catch (err) {
             const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';

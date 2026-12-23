@@ -280,6 +280,12 @@ struct SsaSolverCtx {
     if (!valid_val(v)) return false;
     if (fn->terms) for (uint32_t b = 0; b < fn->num_blocks; ++b)
       if (fn->terms[b].val == v && (fn->terms[b].op != TERM_RET || fn->has_ret_val)) return true;
+    return inst_reads_wider(v, bits, phi_neutral);
+  }
+
+  // Instruction reads only: block terminators (including RET) are not counted.
+  bool inst_reads_wider(uint32_t v, uint32_t bits, bool phi_neutral) const {
+    if (!valid_val(v)) return false;
     for (uint32_t i = use_off[v]; i < use_off[v + 1u]; ++i) {
       const IrInst& u = fn->insts[use_ids[i]];
       switch (u.op) {
@@ -1574,7 +1580,52 @@ HexStatus propagate_ssa_types(
       const uint32_t iv = fn.phi_args[phi.phi_off + k].val;
       if (ctx.valid_val(iv) && cursor[iv] > cursor[v]) cursor[v] = cursor[iv];
     }
-    if (cursor[v] != 0u) ctx.enqueue(v);
+  }
+  // REG-IV-S2-PHI-WIDTH (independent-verify FINDINGS S2): an entry X register
+  // carries 64 unknown bits, but it is not a producer above. In
+  //   mov w11,w2; L: mov x0,x1; mov x1,x11; mov x11,x10; ...; b.ne L; add x0,...
+  // f_loop_phi_2(0x100000000, 0, 1) must return 0x100000000; the MOV W arm
+  // typed the whole rotating web uint32_t and returned 0. When an instruction
+  // reads a PHI value at more than 32 bits, an incoming 64-bit entry value is
+  // a 64-bit floor for it. RET alone does not show the result width, so
+  // PHIs that are only returned keep the narrow typing fixed by
+  // test_phi_join_and_bidirectional_propagation Case A.
+  // Regression: test_rotating_phi_keeps_64_bit_params.
+  uint8_t* wide_demand = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, value_count > 0u ? value_count : 1u);
+  if (wide_demand == nullptr) {
+    out_map->reset();
+    return HEX_ERR_OOM;
+  }
+  auto is_gp64 = [&](uint32_t v, IrOp op) {
+    return ctx.valid_val(v) && fn.insts[v].op == op && fn.insts[v].reg_class == REG_CLASS_GP &&
+           fn.insts[v].width == 64u;
+  };
+  auto strip_copy64 = [&](uint32_t v) {
+    for (uint32_t hop = 0u; hop < 64u && is_gp64(v, OP_COPY); ++hop) v = fn.insts[v].src0;
+    return v;
+  };
+  auto demand_wide = [&](uint32_t v) {
+    v = strip_copy64(v);
+    if (!is_gp64(v, OP_PHI) || wide_demand[v] != 0u) return;
+    wide_demand[v] = 1u;
+    ctx.enqueue(v);
+  };
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    if ((is_gp64(v, OP_PHI) || is_gp64(v, OP_COPY)) && ctx.inst_reads_wider(v, 32u, true)) demand_wide(v);
+  }
+  uint32_t demand_val = kNoVal;
+  while (ctx.pop(&demand_val)) {
+    const IrInst& phi = fn.insts[demand_val];
+    if (phi.phi_off > fn.num_phi_args || phi.phi_cnt > fn.num_phi_args - phi.phi_off) continue;
+    for (uint32_t k = 0u; k < phi.phi_cnt; ++k) {
+      const uint32_t iv = strip_copy64(fn.phi_args[phi.phi_off + k].val);
+      if (is_gp64(iv, OP_PARAM)) cursor[demand_val] = 64u;
+      else demand_wide(iv);
+    }
+  }
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    if (ctx.valid_val(v) && fn.insts[v].op == OP_PHI && fn.insts[v].reg_class == REG_CLASS_GP &&
+        cursor[v] != 0u) ctx.enqueue(v);
   }
   uint32_t width_val = kNoVal;
   while (ctx.pop(&width_val)) {

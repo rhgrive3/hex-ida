@@ -279,7 +279,7 @@ const FALLBACK_WORKER_PLAIN_KEYS = new Set([
   'symbols', 'sections', 'regions', 'relocations', 'addressRefs',
   'functionPrototype', 'dwarfTypes', 'functionDwarfTypes', 'dwarfGlobals',
   'profile', 'decompilerTimeBudgetMs', 'phase8TimeBudgetMs', 'phase8WorkBudget',
-  'renderProvenanceBudget', 'renderProvenanceBindingBudget',
+  'renderProvenanceBudget', 'renderProvenanceBindingBudget', 'globalDataDisplay',
 ]);
 
 function isPlainDataValue(value) {

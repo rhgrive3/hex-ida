@@ -21,7 +21,7 @@ import {
   makeHexTypeId,
 } from './til-lite-data.js';
 import { compileTil1, validateTil1Buffer } from './til-binary-compiler.js';
-import { parseLocalTypesHeader, compileParsedHeaderToIr } from './c11-header-parser.js';
+import { preprocessC11Header, parseLocalTypesHeader, compileParsedHeaderToIr } from './c11-header-parser.js';
 import { parseTbd, tbdToSdkIrUnit } from './tbd-parser.js';
 import { parseSwiftInterface, swiftInterfaceToSdkIrUnit } from './swiftinterface-parser.js';
 import { sha256HexSync } from './til-storage.js';
@@ -712,7 +712,10 @@ export async function compileSdkBatch(inputs, {
 
   for (const f of validatedFiles) {
     if (f.kind === 'c-header') {
-      const parsed = parseLocalTypesHeader(f.content, { abiAdapter, target, platform, os, arch, predefinedMacros });
+      // PR9993-DUPINC (tests/deep-audit-track-04.test.mjs): dependency
+      // discovery needs only active include directives. Do not build or
+      // retain one AST per file before parsing the ordered headers together.
+      const { includes } = preprocessC11Header(f.content, { abiAdapter, target, platform, os, arch, predefinedMacros });
       // PR #9993: 2,000 headers reaching a common header with 120,000
       // duplicate includes should visit one resolved edge per traversal.
       // Preserve validation and first-seen edge order (PR9993-DUPINC in
@@ -720,18 +723,23 @@ export async function compileSdkBatch(inputs, {
       // compute the fallback basename only on an exact-path miss, so a
       // repeated exact include allocates no split array per occurrence.
       const deps = new Set();
-      for (const inc of parsed.includes) {
+      // Only identical, already validated spellings can share resolution.
+      // Never normalize or collapse a new spelling before validation.
+      const validatedIncludes = new Set();
+      for (const inc of includes) {
+        if (validatedIncludes.has(inc.path)) continue;
         const incCheck = validateSdkFilePath(inc.path);
         if (!incCheck.ok) {
           throw new Error(`Unsafe #include '${inc.path}' in '${f.path}': ${incCheck.error}`);
         }
+        validatedIncludes.add(inc.path);
         const resolved = byPath.has(incCheck.normalized)
           ? incCheck.normalized
           : byBasename.get(incCheck.normalized.split('/').pop());
         if (resolved !== undefined) deps.add(resolved);
       }
       depsByPath.set(f.path, [...deps]);
-      parsedUnits.set(f.path, { kind: 'c-header', parsed, path: f.path });
+      parsedUnits.set(f.path, { kind: 'c-header', path: f.path });
     } else if (f.kind === 'tbd') {
       const parsed = parseTbd(f.content);
       depsByPath.set(f.path, []);

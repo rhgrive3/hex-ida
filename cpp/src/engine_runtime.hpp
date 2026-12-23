@@ -76,6 +76,23 @@ void hex_engine_decompile_set_rodata_slice(uint32_t va_lo, uint32_t va_hi, const
 HEX_WASM_EXPORT("hex_engine_decompile_clear_rodata_slice")
 void hex_engine_decompile_clear_rodata_slice(void);
 
+// Machine code around the decompiled function, used to prove which registers
+// and stack arguments its direct callees never read. Map spans from live shared
+// scratch; the session borrows them until clear, scratch reset or rebind.
+// `missing` returns up to `cap` addresses whose code a proof still needs: map
+// a chunk at each and ask again. Leaving code unmapped only leaves gaps unknown.
+// Meant for Recompile C. Display C already shows these gaps, so the browser
+// bridge does not pay for the analysis (95th percentile 110 ms, median 0.04 ms).
+HEX_WASM_EXPORT("hex_engine_callee_code_map")
+HexStatus hex_engine_callee_code_map(uint32_t va_lo, uint32_t va_hi, const uint32_t* words, uint32_t count);
+
+HEX_WASM_EXPORT("hex_engine_callee_code_clear")
+void hex_engine_callee_code_clear(void);
+
+HEX_WASM_EXPORT("hex_engine_callee_code_missing")
+uint32_t hex_engine_callee_code_missing(
+    const uint32_t* words, uint32_t word_count, uint32_t base_lo, uint32_t base_hi, uint64_t* out, uint32_t cap);
+
 // Sets the active ARM64 ABI profile on the process-global default decompile session:
 //   0 = AAPCS64 (default), 1 = DARWIN_ARM64, 2 = DARWIN_SWIFT_ARM64.
 // Contract:

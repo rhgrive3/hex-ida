@@ -8,13 +8,22 @@
 //     <idx>\t<base_hex>\t<name>\t<w0,w1,w2,...>
 //   Extended 5-column format (per-function ABI override):
 //     <idx>\t<base_hex>\t<name>\t<w0,w1,w2,...>\t<abi>
+//   Optional `--code-map FILE` supplies the program around each function, so
+//   that callee proofs (REG-CALLEE-READS) can run. Lines:
+//     <idx>\t<va_hex>\t<image path>\t<file offset>\t<byte length>
+//   Without it (the CI measurement) every function is decompiled in isolation.
 //   where <abi> is one of: aapcs64 | darwin | darwin_arm64 | darwin_swift | darwin_swift_arm64 | swift
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -72,6 +81,82 @@ void write_json_escaped(const char* ptr, size_t len) {
   std::putchar('"');
 }
 
+struct CodeSpan {
+  uint64_t va;
+  const std::string* image;
+  uint64_t offset;
+  uint64_t size;
+};
+
+std::map<std::string, std::string> g_images;
+std::multimap<long long, CodeSpan> g_code_map;
+
+// REG-CODE-MAP-FIELDS: strtoull reads `junk` as 0, which would supply the
+// image header as callee code.
+bool number(const std::string& s, int base, uint64_t* out) {
+  const auto r = std::from_chars(s.data(), s.data() + s.size(), *out, base);
+  return !s.empty() && r.ec == std::errc{} && r.ptr == s.data() + s.size();
+}
+
+bool load_code_map(const char* path) {
+  std::ifstream in(path);
+  if (!in) return false;
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream f(line);
+    std::string idx, va, image, offset, size;
+    if (!std::getline(f, idx, '\t') || !std::getline(f, va, '\t') || !std::getline(f, image, '\t') ||
+        !std::getline(f, offset, '\t') || !std::getline(f, size, '\t')) return false;
+    auto it = g_images.find(image);
+    if (it == g_images.end()) {
+      std::ifstream b(image, std::ios::binary);
+      if (!b) return false;
+      it = g_images.emplace(image, std::string(std::istreambuf_iterator<char>(b), {})).first;
+    }
+    uint64_t id = 0u;
+    CodeSpan span{0u, &it->second, 0u, 0u};
+    if (va.rfind("0x", 0u) == 0u) va.erase(0u, 2u);
+    if (!number(idx, 10, &id) || id > INT64_MAX || !number(va, 16, &span.va) ||
+        !number(offset, 10, &span.offset) || !number(size, 10, &span.size)) return false;
+    if (span.offset > it->second.size() || span.size > it->second.size() - span.offset) return false;
+    g_code_map.emplace(static_cast<long long>(id), span);
+  }
+  return true;
+}
+
+// Maps only the chunks that a proof asks for, within the engine's limits.
+void map_callee_code(long long idx, const std::vector<uint32_t>& words, uint64_t base) {
+  const auto range = g_code_map.equal_range(idx);
+  if (range.first == range.second) return;
+  constexpr uint32_t kChunkWords = 256u;
+  for (uint32_t round = 0u; round < 16u; ++round) {
+    // The query reports at most 1024 direct targets. A smaller buffer could
+    // hold only unmapped ones and hide a mapped target behind them.
+    uint64_t missing[1024];
+    const uint32_t n = hex_engine_callee_code_missing(
+        words.data(), static_cast<uint32_t>(words.size()), static_cast<uint32_t>(base),
+        static_cast<uint32_t>(base >> 32u), missing, 1024u);
+    bool mapped = false;
+    for (uint32_t i = 0u; i < n; ++i) {
+      for (auto it = range.first; it != range.second; ++it) {
+        const CodeSpan& c = it->second;
+        if (missing[i] < c.va || missing[i] - c.va >= c.size) continue;
+        const uint64_t delta = missing[i] - c.va;
+        uint64_t count = (c.size - delta) / 4u;
+        if (count > kChunkWords) count = kChunkWords;
+        void* p = count ? hex_engine_scratch_alloc(static_cast<uint32_t>(count * 4u)) : nullptr;
+        if (!p) break;
+        std::memcpy(p, c.image->data() + c.offset + delta, count * 4u);
+        if (hex_engine_callee_code_map(static_cast<uint32_t>(missing[i]), static_cast<uint32_t>(missing[i] >> 32u),
+                                       static_cast<const uint32_t*>(p), static_cast<uint32_t>(count)) != HEX_OK) return;
+        mapped = true;
+        break;
+      }
+    }
+    if (!mapped) return;
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -86,6 +171,11 @@ int main(int argc, char** argv) {
       const char* val = argv[i] + 14;
       if (!parse_abi_target_kind(val, &default_target_kind)) {
         std::fprintf(stderr, "Invalid --default-abi value: %s\n", val);
+        return 2;
+      }
+    } else if (std::strcmp(argv[i], "--code-map") == 0 && i + 1 < argc) {
+      if (!load_code_map(argv[++i])) {
+        std::fprintf(stderr, "Invalid --code-map: %s\n", argv[i]);
         return 2;
       }
     } else {
@@ -171,6 +261,7 @@ int main(int argc, char** argv) {
     }
 
     hex_engine_scratch_reset();
+    map_callee_code(idx, words, base);
     const HexStatus st = hex_engine_decompile_arm64(
         words.data(),
         static_cast<uint32_t>(words.size()),

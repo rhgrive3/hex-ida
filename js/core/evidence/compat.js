@@ -27,6 +27,7 @@ function targetIds(record = {}) {
   return [record.entityId, record.functionId, record.instructionId].filter((value) => value != null);
 }
 
+/** @param {Record<string, any>} [record] */
 export function legacyAiEvidenceToCanonical(record = {}) {
   if (!record || typeof record !== 'object') throw new TypeError('evidence-compat-invalid-ai-record');
   return createEvidenceNode({
@@ -67,6 +68,7 @@ export function legacyAiEvidenceToCanonical(record = {}) {
   });
 }
 
+/** @param {Record<string, any>} [record] */
 export function runtimeEvidenceToCanonical(record = {}) {
   if (!record || typeof record !== 'object') throw new TypeError('evidence-compat-invalid-runtime-record');
   return createEvidenceNode({

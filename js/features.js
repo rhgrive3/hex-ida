@@ -417,3 +417,10 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
   out.sort((a, b) => b.items.length - a.items.length);
   return { features: out, engine: detectedEngine, count: total };
 }
+
+// Presentation only. WASM returns feature ordinals and a one-based engine.
+export function featureIdAt(index) { return FEATURES[index].id; }
+export function engineLabelAt(index) {
+  const e = ENGINES[index];
+  return { id: e.id, note: pick(e.ja, e.en) };
+}

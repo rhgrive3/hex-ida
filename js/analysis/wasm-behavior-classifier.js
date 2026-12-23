@@ -4,6 +4,7 @@
  * using shared bit-level instruction decoding and RMW+Clamp detection.
  */
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -304,5 +305,6 @@ export function classifyArm64Behavior(bytes, opts = {}) {
     }
   }
 
+  if (opts?.autoWasm) autoWasmRequired('behavior_classifier', 'hex_classify_arm64_behavior');
   return classifyArm64BehaviorJs(u8, truncated);
 }

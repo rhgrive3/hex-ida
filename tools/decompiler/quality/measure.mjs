@@ -1273,6 +1273,37 @@ function verifyNativeRunnerProtocol(nativeBin) {
       throw Error('Native runner accepted malformed protocol input: ' + JSON.stringify({args, input}));
     }
   }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-code-map-'));
+  try {
+    const image = path.join(dir, 'image'), map = path.join(dir, 'map');
+    const le = words => Buffer.from(Uint32Array.from(words).buffer);
+    // add x0,x0,#1; ret and add x0,x0,x2; ret. The second ignores X1.
+    fs.writeFileSync(image, le([0x91000400, 0xd65f03c0, 0x8b020000, 0xd65f03c0]));
+    const withMap = (rows, input) => {
+      fs.writeFileSync(map, rows.map(r => r.join('\t') + '\n').join(''));
+      return run(['--code-map', map], input);
+    };
+    // Regression REG-CODE-MAP-FIELDS: `junk` was read as offset 0.
+    const fields = ['8', '5000', image, '0', '8'];
+    for (const [k, bad] of [[0, 'junk'], [1, '50zz'], [3, 'junk'], [3, ''], [4, '8x'], [4, '99999999999999999999999']]) {
+      const result = withMap([fields.with(k, bad)], row(8, 'd65f03c0'));
+      if (result.error || result.status !== 2 || result.stdout.trim() !== '') {
+        throw Error(`Native runner accepted a malformed code map: field ${k} = ${JSON.stringify(bad)}`);
+      }
+    }
+    // 64 unmapped direct targets (never executed) precede the two mapped ones,
+    // whose code proves that the unknown X1 of the tail call is not read.
+    const branch = (op, from, to) => (op | ((to - from) & 0x3ffffff)) >>> 0;
+    const words = [branch(0x14000000, 0, 65), ...Array.from({length: 64}, (_, i) => branch(0x94000000, i + 1, 0x2000 + i)),
+      0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xaa0003f3, 0xf9401000, branch(0x94000000, 70, 0x1000),
+      0xa9420a60, 0xa9417bfd, 0xa8c24ff4, branch(0x14000000, 74, 0x1002)];
+    const input = row(9, words.map(w => w.toString(16)).join(','));
+    const status = r => r.error || r.status !== 0 ? null : JSON.parse(r.stdout).status;
+    const without = status(run([], input)), mapped = status(withMap([['9', '5000', image, '0', '16']], input));
+    if (without === 0 || without === null || mapped !== 0) {
+      throw Error(`Native runner lost a mapped callee behind 64 unmapped ones: ${without} -> ${mapped}`);
+    }
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); }
   console.log('Native runner protocol smoke: PASS');
 }
 

@@ -52,6 +52,10 @@ let sheetSerial = 0;
 const MAX_DEPTH = 8;         // 重ねすぎ（＝DOM の持ちすぎ）を防ぐ
 
 export class Sheet {
+  /**
+   * @param {string} title
+   * @param {{ onClose?: (() => void) | null, anchor?: string, dim?: string, size?: string }} [opts]
+   */
   constructor(title, { onClose, anchor, dim, size } = {}) {
     closeMenu();
     this.title = title;
@@ -237,7 +241,7 @@ export class Sheet {
     } finally {
       if (!openSheet && !parkedSheet && !overlays().querySelector('.sheet')) {
         uiRoot()?.classList.remove('sheet-open');
-        if (this.returnFocus && this.returnFocus.isConnected && typeof this.returnFocus.focus === 'function') {
+        if (this.returnFocus && this.returnFocus.isConnected && typeof /** @type {{ focus?: unknown }} */ (this.returnFocus).focus === 'function') {
           try { this.returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L238'); }
         }
       }
@@ -361,6 +365,10 @@ export function kvRow(k, v, sub) {
   return li;
 }
 
+/**
+ * @param {string} label
+ * @param {{ sub?: string | null, right?: string | null, tag?: string | null, tagClass?: string | null, disabled?: boolean, indent?: boolean, mono?: boolean, onTap?: (() => void) | null }} [opts]
+ */
 export function tapRow(label, { sub, right, tag, tagClass, disabled, indent, mono, onTap } = {}) {
   const li = el('li', disabled ? 'disabled' : 'tappable');
   const main = el('div');
@@ -437,7 +445,7 @@ export function block(title) {
  * 見せるために使う。中身は open のときだけ組み立てる（重い一覧を抱えないため）。
  *
  * @param {string} title
- * @param {{open?:boolean, build?:function(HTMLElement):void}} opts
+ * @param {{ open?: boolean, build?: (el: HTMLElement) => void }} [opts]
  */
 export function disclosure(title, { open = false, build } = {}) {
   const d = el('details', 'disc');
@@ -629,6 +637,11 @@ export function closeMenu() {
 
 const openDialogs = [];
 
+/**
+ * @param {string} title
+ * @param {string} message
+ * @param {{ confirmLabel?: string, cancelLabel?: string, onConfirm?: (() => void) | null, onCancel?: (() => void) | null }} [opts]
+ */
 export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel } = {}) {
   const dialogKey = `${title ?? ''}\0${message ?? ''}`;
   const existing = openDialogs.find((node) => node.isConnected !== false && node._dialogKey === dialogKey);
@@ -651,7 +664,7 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
     if (idx >= 0) openDialogs.splice(idx, 1);
     document.removeEventListener('keydown', key, true);
     backdrop.remove(); d.remove();
-    if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') {
+    if (returnFocus && returnFocus.isConnected && typeof /** @type {{ focus?: unknown }} */ (returnFocus).focus === 'function') {
       try { returnFocus.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L603'); }
     }
     return true;
@@ -817,7 +830,7 @@ function legacyCopy(text) {
         for (const range of ranges) selection.addRange(range);
       } catch { recordFallback('ui:catch_L766'); }
     }
-    if (active && active !== document.body && typeof active.focus === 'function') {
+    if (active && active !== document.body && typeof /** @type {{ focus?: unknown }} */ (active).focus === 'function') {
       try { active.focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L769'); }
     }
     if (typeof window.scrollTo === 'function') {

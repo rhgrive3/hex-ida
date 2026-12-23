@@ -99,7 +99,7 @@ const GEMINI_TRANSIENT_CAPACITY = {
   globalThis.fetch = async () => { calls++; return jsonResponse(GEMINI_QUOTA_WITH_METADATA); };
   try {
     const response = await worker.fetch(new Request('https://example.test/api/ai/turn', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
       body: JSON.stringify({ mode: 'chat', style: 'analyst', scope: 'auto', context: { request: { goal: 'Explain ASLR' } }, messages: [], tools: [] }),
     }), env);
     assert.equal(response.status, 429);

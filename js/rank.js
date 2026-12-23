@@ -1,3 +1,6 @@
+import { prepareAutoRank, rankAutoGoal } from './analysis/auto-rank-run.js';
+import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
+import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
 import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
@@ -83,6 +86,10 @@ function utf8ByteLength(text) {
 function compareAddr(a, b) {
   if (a === b) return 0;
   return a < b ? -1 : 1;
+}
+
+function orderCandidates(rows) {
+  return rankCandidateBatch(rows) ?? rows.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
 }
 
 const NON_ASCII_RE = /[^\x00-\x7f]/;
@@ -199,7 +206,10 @@ const ALL_PRESET_BOUNDARY_PARTS = [];
 const ALL_PRESET_GOALS_MATCHER = (() => {
   const allParts = [];
   for (const g of GOALS) {
-    PRESET_GOAL_BY_ID.set(g.id, g);
+    const snapshot = rules => ({
+      rules, entries:rules.map(re => ({ re, source:re.source, flags:re.flags })),
+    });
+    PRESET_GOAL_BY_ID.set(g.id, { strong:snapshot(g.strong), weak:snapshot(g.weak) });
     const cm = combinedMatcher(g);
     if (cm) PRESET_COMBINED_MATCHERS.set(g.id, cm);
     const bm = buildBoundaryMatcher(g);
@@ -215,6 +225,81 @@ const ALL_PRESET_GOALS_MATCHER = (() => {
 const ALL_PRESET_BOUNDARY_RE = ALL_PRESET_BOUNDARY_PARTS.length
   ? new RegExp(ALL_PRESET_BOUNDARY_PARTS.join('|'), 'i')
   : null;
+
+const PRESET_BITS = new Map(GOALS.map((goal, i) => [goal.id, i < 31 ? 1 << i : 0]));
+const PRESET_RULES = (() => {
+  if (GOALS.length > 31) return null;
+  const branches = [];
+  for (const goal of GOALS) {
+    for (const re of [...goal.strong, ...goal.weak]) {
+      const boundary = BOUNDARY_SENSITIVE_SOURCE_RE.test(re.source);
+      for (const source of splitTopLevelAlternation(re.source)) {
+        if (!hasMandatoryNonAscii(source)) branches.push({ source, mask:PRESET_BITS.get(goal.id), boundary });
+      }
+    }
+  }
+  return compilePresetRules(branches);
+})();
+
+// REG-RANK-MUTABLE (tests/wasm-auto-rank.test.mjs): goalFromPreset
+// shares its arrays. A replaced term must not reuse masks or matchers
+// compiled before the replacement, even if the array length is unchanged.
+function unchangedTerms(current, { rules, entries }) {
+  return current === rules && current.length === entries.length &&
+    entries.every(({ re, source, flags }, i) =>
+      current[i] === re && re.source === source && re.flags === flags && re.exec === RegExp.prototype.exec);
+}
+
+export function presetGoalBit(goal) {
+  const preset = PRESET_GOAL_BY_ID.get(goal?.id);
+  return preset && !goal.literalLabel && (goal.extraTerms == null || (Array.isArray(goal.extraTerms) && !goal.extraTerms.length))
+    && unchangedTerms(goal.strong, preset.strong) && unchangedTerms(goal.weak, preset.weak)
+    ? PRESET_BITS.get(goal.id) : 0;
+}
+
+// A positive mask is a lead. matchText still checks exclusions, quality,
+// and the literal matched span. Unicode and long rows retain every goal.
+export function presetTextGoalMasks(texts, boundaryOnly = false) {
+  const pairs = scanPresetRules(PRESET_RULES, texts, boundaryOnly ? 1 : 2);
+  if (!pairs) return null;
+  const masks = new Uint32Array(texts.length);
+  for (let i = 0; i < masks.length; i++) masks[i] = pairs[i * 2] | pairs[i * 2 + 1];
+  return masks;
+}
+
+// Only a surviving literal head can match after ASCII owner/leaf extraction.
+// Batch these normalized names separately, preserving input order.
+function visitPresetNames(names, accept) {
+  const raw = scanPresetRules(PRESET_RULES, names, 0);
+  const norms = [];
+  if (raw) {
+    for (let i = 0; i < names.length; i++) {
+      if (raw[i * 2 + 1]) norms.push(normalizeCallableName(names[i]));
+    }
+  }
+  const normalized = norms.length ? scanPresetRules(PRESET_RULES, norms, 0) : null;
+  let next = 0;
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (raw && raw[i * 2] !== 0xffffffff) {
+      const more = raw[i * 2 + 1] ? next++ : -1;
+      if (more < 0 || (normalized && normalized[more * 2] !== 0xffffffff)) {
+        const mask = raw[i * 2] | (more < 0 ? 0 : normalized[more * 2]);
+        if (mask) accept(i, { normName:more < 0 ? undefined : norms[more], nonAscii:false, goalMask:mask });
+        continue;
+      }
+    }
+    const nonAscii = NON_ASCII_RE.test(name);
+    if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, name, nonAscii)) {
+      accept(i, { normName:undefined, nonAscii, rawMatchedAll:true });
+      continue;
+    }
+    const normName = normalizeCallableName(name);
+    if (normName && testDualMatcher(ALL_PRESET_GOALS_MATCHER, normName, nonAscii)) {
+      accept(i, { normName, nonAscii, rawMatchedAll:false });
+    }
+  }
+}
 
 const CLASS_OWNER_ADDR_RE = /^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/;
 
@@ -352,6 +437,21 @@ function useOperationEvidence(goal) {
 
 const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$/i;
 
+export function rankDictionary() {
+  return presetDictionary([
+    ASSERT_OR_SOURCE_RE, SHORT_CMP_EXCL_RE, SHORT_CMP_TAG_RE, SHORT_CMP_ASSERT_RE,
+    STUB_LIBC_RE, STUB_RUNTIME_RE, STUB_SWIFT_META_RE, ASSET_FILENAME_RE, /^(?:unhandled|ignoring)\b|\bis invalid\.?$/i,
+  ]);
+}
+
+export function autoPresetFieldMatches(texts) {
+  return matchPresets(rankDictionary(), texts, 11);
+}
+
+export function autoPresetTextMatches(texts) {
+  return matchPresets(rankDictionary(), texts, 2);
+}
+
 function computeDiagFactor(text) {
   const trimmedText = text.trim();
   const isAssertOrSource = ASSERT_OR_SOURCE_RE.test(text);
@@ -420,52 +520,37 @@ function fairPrefix(values, max) {
 }
 
 /**
- * Precompute shared ranking structures once before running the 19 preset goals.
+ * Precompute shared ranking structures once before running the preset goals.
  * Callers should drop the returned reference after the goal loop completes.
  */
-export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null } = {}) {
+export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, autoWasm = false } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
   const normalizedClassOwners = normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
 
-  // Pre-index unique class owner buckets once (~10k unique classes vs ~88k entries x 19 goals).
-  // Only classes matching ALL_PRESET_GOALS_RE allocate a bucket so memory stays minimal.
+  if (autoWasm) return prepareAutoRank({
+    dictionary:rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
+    normalizedRenames, vendors,
+  });
+
+  // Scan each owner once. Allocate entry lists only for owners that hit.
   let presetOwnerBuckets = null;
   if (normalizedClassOwners) {
     presetOwnerBuckets = new Map();
-    const rejectedOwners = new Set();
-    const getOrCreateBucket = (owner) => {
-      let bucket = presetOwnerBuckets.get(owner);
-      if (bucket !== undefined) return bucket;
-      if (rejectedOwners.has(owner)) return null;
-      const nonAscii = NON_ASCII_RE.test(owner);
-      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, owner, nonAscii)) {
-        bucket = { normName: undefined, nonAscii, rawMatchedAll: true, primaryEntries: [], sharedEntries: [] };
-        presetOwnerBuckets.set(owner, bucket);
-        return bucket;
-      }
-      const normName = normalizeCallableName(owner);
-      if (normName !== '' && testDualMatcher(ALL_PRESET_GOALS_MATCHER, normName, nonAscii)) {
-        bucket = { normName, nonAscii, rawMatchedAll: false, primaryEntries: [], sharedEntries: [] };
-        presetOwnerBuckets.set(owner, bucket);
-        return bucket;
-      }
-      rejectedOwners.add(owner);
-      return null;
-    };
+    const unique = new Set();
     for (const entry of normalizedClassOwners.values()) {
       if (regionLo != null && (entry.addr < regionLo || entry.addr >= regionHi)) continue;
-      if (entry.primaryOwner) {
-        const b = getOrCreateBucket(entry.primaryOwner);
-        if (b) b.primaryEntries.push(entry);
-      }
-      const shared = entry.sharedOwners;
-      if (shared.length > 0) {
-        for (let i = 0; i < shared.length; i++) {
-          const b = getOrCreateBucket(shared[i]);
-          if (b) b.sharedEntries.push(entry);
-        }
-      }
+      if (entry.primaryOwner) unique.add(entry.primaryOwner);
+      for (const owner of entry.sharedOwners) unique.add(owner);
+    }
+    const owners = Array.from(unique);
+    visitPresetNames(owners, (i, hit) => {
+      presetOwnerBuckets.set(owners[i], { ...hit, primaryEntries:[], sharedEntries:[] });
+    });
+    for (const entry of normalizedClassOwners.values()) {
+      if (regionLo != null && (entry.addr < regionLo || entry.addr >= regionHi)) continue;
+      if (entry.primaryOwner) presetOwnerBuckets.get(entry.primaryOwner)?.primaryEntries.push(entry);
+      for (const owner of entry.sharedOwners) presetOwnerBuckets.get(owner)?.sharedEntries.push(entry);
     }
     for (const bucket of presetOwnerBuckets.values()) {
       if (bucket.primaryEntries.length > 1) {
@@ -477,41 +562,48 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
   // Single-pass string pre-filter for preset goals
   const presetStrings = [];
   if (Array.isArray(strings) && strings.length > 0) {
-    for (let i = 0; i < strings.length; i++) {
-      const s = strings[i];
-      if (!s || typeof s.text !== 'string') continue;
-      const text = s.text;
-      if (isExcludedText(text)) continue;
-      const nonAscii = NON_ASCII_RE.test(text);
-      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, text, nonAscii)) {
-        presetStrings.push({ s, norm: undefined, nonAscii, rawMatchedAll: true, excluded: false, quality: undefined, diagFactor: undefined });
-      } else if (ALL_PRESET_BOUNDARY_RE) {
-        const norm = normalizeIdentifierBoundaries(text);
-        if (norm !== text && ALL_PRESET_BOUNDARY_RE.test(norm)) {
-          presetStrings.push({ s, norm, nonAscii, rawMatchedAll: false, excluded: false, quality: undefined, diagFactor: undefined });
+    for (let start = 0; start < strings.length; start += 8192) {
+      const rows = strings.slice(start, start + 8192);
+      const texts = rows.map(s => s?.text);
+      const masks = presetTextGoalMasks(texts, true);
+      for (let i = 0; i < rows.length; i++) {
+        const s = rows[i], text = texts[i];
+        if (masks?.[i] === 0 || isExcludedText(text)) continue;
+        if (masks && masks[i] !== 0xffffffff) {
+          presetStrings.push({ s, norm:undefined, nonAscii:false, goalMask:masks[i], excluded:false });
+          continue;
+        }
+        const nonAscii = NON_ASCII_RE.test(text);
+        if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, text, nonAscii)) {
+          presetStrings.push({ s, norm:undefined, nonAscii, rawMatchedAll:true, excluded:false });
+        } else if (ALL_PRESET_BOUNDARY_RE) {
+          const norm = normalizeIdentifierBoundaries(text);
+          if (norm !== text && ALL_PRESET_BOUNDARY_RE.test(norm)) {
+            presetStrings.push({ s, norm, nonAscii, rawMatchedAll:false, excluded:false });
+          }
         }
       }
     }
   }
 
-  // Single-pass symbol pre-filter for preset goals
   let presetSymbols = null;
   if (symbols && (symbols.symbolCount > 0 || (symbols.renames?.size > 0))) {
     presetSymbols = [];
     const seenRenameKeys = normalizedRenames ? new Set() : null;
     const symAddrs = symbols.addrs || [];
     const symNames = symbols.names || [];
+    const names = [], addresses = [];
+    const flush = () => {
+      visitPresetNames(names, (i, hit) => {
+        presetSymbols.push({ a:addresses[i], name:names[i], ...hit });
+      });
+      names.length = addresses.length = 0;
+    };
     const pushIfPreset = (a, name) => {
       if (!name || typeof name !== 'string') return;
-      const nonAscii = NON_ASCII_RE.test(name);
-      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, name, nonAscii)) {
-        presetSymbols.push({ a, name, normName: undefined, nonAscii, rawMatchedAll: true });
-        return;
-      }
-      const normName = normalizeCallableName(name);
-      if (normName && testDualMatcher(ALL_PRESET_GOALS_MATCHER, normName, nonAscii)) {
-        presetSymbols.push({ a, name, normName, nonAscii, rawMatchedAll: false });
-      }
+      names.push(name);
+      addresses.push(a);
+      if (names.length === 8192) flush();
     };
     for (let i = 0; i < symAddrs.length; i++) {
       const a = symAddrs[i];
@@ -530,6 +622,7 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
         pushIfPreset(a, name);
       }
     }
+    if (names.length) flush();
   }
 
   return {
@@ -628,7 +721,13 @@ export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = B
   };
 }
 
-export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null }) {
+export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, autoWasm = false }) {
+  if (autoWasm || sharedContext?.autoWasm) {
+    const ctx = sharedContext?.autoWasm ? sharedContext : prepareRankContext({
+      strings, symbols, program, region, vendors, classOwners, autoWasm:true,
+    });
+    return rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind);
+  }
   const notes = [], byAddr = new Map();
   if (!goal) return { candidates: [], matchedStrings: [], notes: ['no-goal'] };
   const resultLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
@@ -636,13 +735,19 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   if (!hasProgram) notes.push('no-program-index');
 
   const ctx = sharedContext && typeof sharedContext === 'object' ? sharedContext : null;
-  const presetGoal = PRESET_GOAL_BY_ID.get(goal.id);
-  const isExactPreset = !!(
-    presetGoal
-    && goal.strong === presetGoal.strong
-    && goal.weak === presetGoal.weak
-    && (!goal.extraTerms || goal.extraTerms.length === 0)
-  );
+  const goalBit = presetGoalBit(goal);
+  const isExactPreset = goalBit !== 0;
+  if (!isExactPreset) {
+    // matchText caches the ASCII projection by array identity. A same-length
+    // edit must bypass that older projection as well as the compiled masks.
+    const preset = PRESET_GOAL_BY_ID.get(goal.id);
+    if (preset && (goal.strong === preset.strong.rules || goal.weak === preset.weak.rules)) {
+      goal = { ...goal,
+        strong:goal.strong === preset.strong.rules ? goal.strong.slice() : goal.strong,
+        weak:goal.weak === preset.weak.rules ? goal.weak.slice() : goal.weak,
+      };
+    }
+  }
   const matcher = isExactPreset
     ? (PRESET_COMBINED_MATCHERS.get(goal.id) || null)
     : combinedMatcher(goal);
@@ -803,7 +908,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const operationEvidence = useOperationEvidence(goal);
   const adjustDiagnostic = (text, score) => (operationEvidence && ROUTINE_DIAGNOSTIC_RE.test(text.trim())
     ? Math.min(0.18, score) : score) * directionalWeight(text);
-  const matchedStrings = [];
+  let matchedStrings = [];
   const seenStrings = new Set();
   if (isExactPreset && ctx && ctx.strings === strings && Array.isArray(ctx.presetStrings)) {
     const list = ctx.presetStrings;
@@ -811,7 +916,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const item = list[i];
       const s = item.s;
       const text = s.text;
-      if (matcher) {
+      if (item.goalMask != null && goalBit) {
+        if (!(item.goalMask & goalBit)) continue;
+      } else if (matcher) {
         const nonAscii = item.nonAscii;
         if (!item.rawMatchedAll || !testDualMatcher(matcher, text, nonAscii)) {
           if (!boundaryMatcher) continue;
@@ -869,7 +976,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       }
     }
   }
-  matchedStrings.sort((a, b) => (
+  matchedStrings = rankCandidateBatch(matchedStrings, true) ?? matchedStrings.sort((a, b) => (
     b.effectiveScore - a.effectiveScore
     || b.diagFactor - a.diagFactor
     || a.text.length - b.text.length
@@ -964,6 +1071,26 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       || compareAddr(a.a, b.a)
     );
     const bestByCand = new Map();
+    const pendingNames = [];
+    let orderedBatch = false;
+    const flushNames = () => {
+      const ordered = rankNameBatch(pendingNames, wantsMutation);
+      orderedBatch = !!ordered && bestByCand.size === 0;
+      if (!ordered) {
+        for (const row of pendingNames) {
+          const roleWeight = row.isStub ? 0.2 : row.role === 'value' ? 1.6 : row.role === 'non-value' ? 0.4 : 1;
+          row.roleMult = row.vendorConflict ? Math.min(roleWeight, 1) : roleWeight;
+          row.mutatorMult = wantsMutation && row.role !== 'non-value' && !row.vendorConflict
+            ? (row.mutatorRank === 2 ? 1.15 : row.mutatorRank === 0 ? 0.95 : 1) : 1;
+          row.effScore = row.m.score * row.roleMult * row.mutatorMult * row.directionMult;
+        }
+      }
+      for (const row of ordered || pendingNames) {
+        const prev = bestByCand.get(row.candKey);
+        if (!prev || compareNameMatch(row, prev) < 0) bestByCand.set(row.candKey, row);
+      }
+      pendingNames.length = 0;
+    };
     const considerSymbol = (a, name, precomputedNorm = undefined, skipMatcher = false) => {
       if (!name || typeof name !== 'string') return;
       let normName = precomputedNorm;
@@ -979,35 +1106,28 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const isStub = STUB_LIBC_RE.test(name) || STUB_RUNTIME_RE.test(name) || STUB_SWIFT_META_RE.test(name);
       const role = isStub ? 'non-value' : symbolRole(name);
       const roleRank = isStub ? 0 : (role === 'value' ? 2 : role === 'neutral' ? 1 : 0);
-      const roleMult = isStub ? 0.2 : (role === 'value' ? 1.6 : role === 'non-value' ? 0.4 : 1);
       const mutInfo = symbolMutationKind(name);
       const mutatorRank = mutInfo.kind === 'mutator' ? 2 : mutInfo.kind === 'const-getter' ? 0 : 1;
-      const mutatorMult = (wantsMutation && role !== 'non-value')
-        ? (mutInfo.kind === 'mutator' ? 1.15 : mutInfo.kind === 'const-getter' ? 0.95 : 1)
-        : 1;
       const v = getVendor(name);
       const isVendor = !!v;
       const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-      const effectiveRoleMult = vendorConflict ? Math.min(roleMult, 1) : roleMult;
-      const effectiveMutatorMult = vendorConflict ? 1 : mutatorMult;
       const directionMult = directionalNameWeight(name, normName);
-      const effScore = m.score * effectiveRoleMult * effectiveMutatorMult * directionMult;
       const leafLen = mutInfo.leafLen || name.length;
       const candAddr = resolveCandAddr(a);
-      const candKey = candAddr.toString();
-      const entry = {
-        a, candAddr, candKey, name, m, role, roleRank, roleMult: effectiveRoleMult, mutatorRank, mutatorMult: effectiveMutatorMult,
-        effScore, directionMult, isVendor, vendorConflict, leafLen,
-      };
-      const prev = bestByCand.get(candKey);
-      if (!prev || compareNameMatch(entry, prev) < 0) bestByCand.set(candKey, entry);
+      pendingNames.push({
+        a, candAddr, candKey:candAddr.toString(), name, m, role, roleRank, mutatorRank,
+        isStub, directionMult, isVendor, vendorConflict, leafLen,
+      });
+      if (pendingNames.length === 8192) flushNames();
     };
 
     if (isExactPreset && ctx && ctx.symbols === symbols && ctx.regionLo === lo && ctx.regionHi === hi && Array.isArray(ctx.presetSymbols)) {
       const syms = ctx.presetSymbols;
       for (let i = 0; i < syms.length; i++) {
         const item = syms[i];
-        if (matcher) {
+        if (item.goalMask != null && goalBit) {
+          if (!(item.goalMask & goalBit)) continue;
+        } else if (matcher) {
           const nonAscii = item.nonAscii;
           if (!item.rawMatchedAll || !testDualMatcher(matcher, item.name, nonAscii)) {
             if (item.normName === undefined) item.normName = normalizeCallableName(item.name);
@@ -1039,7 +1159,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       }
     }
 
-    const matches = Array.from(bestByCand.values()).sort(compareNameMatch);
+    if (pendingNames.length) flushNames();
+    const matches = Array.from(bestByCand.values());
+    if (!orderedBatch) matches.sort(compareNameMatch);
     const kept = [];
     let newMatchCount = 0;
     let capped = false;
@@ -1087,7 +1209,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const matchedClassMap = new Map();
       const primaryGroups = [];
       for (const [owner, bucket] of ctx.presetOwnerBuckets) {
-        if (matcher) {
+        if (bucket.goalMask != null && goalBit) {
+          if (!(bucket.goalMask & goalBit)) continue;
+        } else if (matcher) {
           const nonAscii = bucket.nonAscii;
           if (!bucket.rawMatchedAll || !testDualMatcher(matcher, owner, nonAscii)) {
             if (bucket.normName === undefined) bucket.normName = normalizeCallableName(owner);
@@ -1467,9 +1591,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     return !!v && vendorConflicts(goal.id, v);
   };
   if (hasProgram) {
-    const seeds = Array.from(byAddr.values())
-      .sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr))
-      .slice(0, 40);
+    const seeds = orderCandidates(Array.from(byAddr.values())).slice(0, 40);
     const baseScores = new Map(seeds.map((s) => [s, s.score]));
     for (const seed of seeds) {
       const seedBaseScore = baseScores.get(seed);
@@ -1534,7 +1656,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const updateBody = operationEvidence && !!operationCode && ['set','update'].includes(goal.query.action);
   const bodyWindowFor = calculateBody || updateBody ? prepareBoundedIndexedBodyWindows(program, symbols) : null;
   let approximateScans = 0;
-  const bodyCandidates = bodyWindowFor ? [...byAddr.values()].sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr)) : byAddr.values();
+  const bodyCandidates = bodyWindowFor ? orderCandidates([...byAddr.values()]) : byAddr.values();
   for (const c of bodyCandidates) {
     if (!hasProgram) break;
     if (c.score <= 10 && c.vendor && vendorConflicts(goal.id, c.vendor)) continue;
@@ -1606,7 +1728,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
   }
 
-  const out = [];
+  const display = [];
   const semantic = [];
   for (const c of byAddr.values()) {
     if (c.score <= 0) continue;
@@ -1616,7 +1738,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     // Text direction and proximity do not establish that input was applied.
     if (goal.persistenceDirection === 'input') c.confidence = Math.min(0.49, c.confidence);
     c.stars = stars(c.confidence);
-    c.reasons.sort((a, b) => b.points - a.points); out.push(c);
+    c.reasons.sort((a, b) => b.points - a.points); display.push(c);
     const semanticScore = c.score - rankingOnly;
     if (!c.structuralOnly && semanticScore > 0) {
       semantic.push(rankingOnly ? {
@@ -1625,9 +1747,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       } : c);
     }
   }
-  out.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
-  semantic.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
-  const semanticCandidates = semantic.slice(0, resultLimit);
+  const sameRows = display.length === semantic.length && display.every((c, i) => c === semantic[i]);
+  const out = orderCandidates(display);
+  const semanticCandidates = (sameRows ? out : orderCandidates(semantic)).slice(0, resultLimit);
 
   // REG-OWNER-TIE (tests/rank-purpose-precision.test.mjs): an earlier
   // class sibling with only a store used to win even over a numeric body.

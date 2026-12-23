@@ -787,6 +787,10 @@ static bool eliminate_straight_line_dead_local_assigns(StyleCtx& ctx, AVec<Style
           if (is_u128_decl_type(d.type)) {
             if (!u128_locals.add(ctx.a, d.name)) { ctx.oom = true; return false; }
           }
+          // REG-IDA-DECL-INIT-READ: `idxs` has no declarations; see refresh_addr_taken.
+          if (d.has_init && !add_decl_init_reads(ctx, r.code, d.name, addr_taken_set, [](Str) { return true; })) {
+            return false;
+          }
         } else if (r.code.find_char('[') < 0 && r.code.find_char('*') < 0 && r.code.find_char('(') < 0) {
           // Handle comma-separated scalar decls like `uint128 t5 = 0, t6 = 0;`
           Str dc = r.code.trim();
@@ -1706,6 +1710,17 @@ struct OptState {
           if (!addr_taken_set.add(ctx.a, c.slice(s, j))) { ctx.oom = true; return; }
         }
       }
+    }
+    // REG-IDA-DECL-INIT-READ: `t2 = frame.x; hex_s *s_t2 = t2; f(t2);` became
+    // `hex_s *s_t2 = t2; f(frame.x);` with t2 never set. The statement passes
+    // do not see a declaration's initializer, so a local that one reads must
+    // keep its assignments.
+    for (uint32_t i = 0u; i < decls.len; ++i) {
+      if (decls[i].removed || decls[i].init.n == 0u) continue;
+      const int32_t bi = find_body_by_rec_id(decls[i].rec_id);
+      if (bi < 0) continue;
+      if (!add_decl_init_reads(ctx, body[static_cast<uint32_t>(bi)].code, decls[i].name, addr_taken_set,
+                               [&](Str id) { return find_decl(id) >= 0; })) return;
     }
   }
 

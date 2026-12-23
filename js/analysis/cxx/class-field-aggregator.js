@@ -646,6 +646,12 @@ function finalizeFieldBuckets(fieldBuckets) {
 /** @param {any} [opts] */
 export function aggregateClassFields(opts = {}) {
   /** @type {any} */ const o = opts && typeof opts === 'object' ? opts : {};
+  if (o.autoWasm) {
+    if (typeof o.autoStructure?.aggregate !== 'function') {
+      throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（class fields）'), { code: 'AUTO_WASM_REQUIRED' });
+    }
+    return o.autoStructure.aggregate(o);
+  }
   const maxClasses = (typeof o.maxClasses === 'number' && Number.isFinite(o.maxClasses) && o.maxClasses >= 0)
     ? Math.floor(o.maxClasses)
     : DEFAULT_MAX_CLASSES;

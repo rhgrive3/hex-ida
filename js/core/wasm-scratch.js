@@ -15,10 +15,12 @@ export function recordBridgeFailure(ex, reason, error) {
   recordFallback(reason, { isWasmTrap });
 }
 export function resetScratchSafe(ex, domain) {
-  if (retired.has(ex)) return;
+  if (retired.has(ex)) return false;
   try {
     ex.hex_engine_scratch_reset();
+    return true;
   } catch (error) {
     recordBridgeFailure(ex, domain + ':scratch_reset', error);
+    return false;
   }
 }

@@ -234,9 +234,9 @@ export function showFunctionSummary(app, row) {
   let name = null;
   const fn = sym.functionCount ? sym.functionAt(addr) : null;
   if (fn && fn.start >= region.vmAddr) {
-    startRow = Number((fn.start - region.vmAddr) / 4n);
+    startRow = Number((BigInt(fn.start) - BigInt(region.vmAddr)) / 4n);
     endRow = fn.end != null
-      ? Math.min(app.viewer.totalRows - 1, Number((fn.end - region.vmAddr) / 4n) - 1)
+      ? Math.min(app.viewer.totalRows - 1, Number((BigInt(fn.end) - BigInt(region.vmAddr)) / 4n) - 1)
       : app.viewer.totalRows - 1;
     name = sym.nameAt(fn.start);
   } else {
@@ -1624,6 +1624,11 @@ function openFunctionSurfaceOrToast(app, address, view = 'report', goal = app.la
  * ボタンには短い説明を添える。「フロー」「CFG」だけでは、押す前に何が
  * 出るのか分からないため。出せないものは消さずに、押せない理由を書く。
  */
+/**
+ * @param {object} app
+ * @param {bigint | number | null | undefined} addr
+ * @param {{ sheet?: { close: () => void } | null, goal?: unknown, exclude?: string[], primary?: string, title?: string }} [opts]
+ */
 function nextViewsRow(app, addr, { sheet, goal = null, exclude = [], primary = 'report', title } = {}) {
   /* 関数が特定できていない結果に、押せないボタンの列を出しても仕方がない。 */
   if (addr == null) return null;
@@ -1692,6 +1697,11 @@ function progressBox(parent, text) {
   };
 }
 
+/**
+ * @param {HTMLElement} parent
+ * @param {unknown} err
+ * @param {{ actionLabel?: string, onAction?: (() => void) | null }} [opts]
+ */
 function beginnerFailure(parent, err, { actionLabel, onAction } = {}) {
   console.error('[hex] analysis view failed', err);
   const box = el('div', 'beginner-empty');
@@ -1704,6 +1714,12 @@ function beginnerFailure(parent, err, { actionLabel, onAction } = {}) {
   return box;
 }
 
+/**
+ * @param {HTMLElement} parent
+ * @param {string} title
+ * @param {string} text
+ * @param {{ actionLabel?: string, onAction?: (() => void) | null }} [opts]
+ */
 function beginnerEmpty(parent, title, text, { actionLabel, onAction } = {}) {
   const box = el('div', 'beginner-empty');
   box.append(el('h4', null, title), para(text));
@@ -1716,7 +1732,11 @@ function beginnerEmpty(parent, title, text, { actionLabel, onAction } = {}) {
  * 解析の材料（文字列とプログラム索引）をそろえる。
  * どちらも 1 ファイルにつき 1 回で済み、2 回目からはすぐ返る。
  */
-async function prepare(app, box) {
+async function prepare(app, box, autoWasm = false) {
+  if (autoWasm) {
+    const { assertAutoEngine } = await import('./analysis/auto-control-wasm.js');
+    assertAutoEngine();
+  }
   // クラスとフィールドの名前がいちばん効くので、まずこれを読む
   if (box) box.say(pick('クラスと、その中の値の名前を読んでいます…', 'Reading classes and their fields…'));
   try {
@@ -1740,14 +1760,18 @@ async function prepare(app, box) {
    * 値のふるまい。名前も文字列も残っていないアプリ（ゲーム本体が C++ のもの）では、
    * ここだけが「その値がその目的のものだ」と言える手がかりになる。
    */
-  const shapes = await app.ensureShapes((p) => {
+  const ensureShapes = autoWasm ? app.ensureAutoShapes : app.ensureShapes;
+  const shapes = await ensureShapes.call(app, (p) => {
     if (box) {
       box.set(p);
       box.say(pick('値の増減のしかたを調べています…', 'Watching how values change…'));
     }
   });
   const cryptoScan = typeof app.ensureCryptoScan === 'function'
-    ? await app.ensureCryptoScan().catch(() => null)
+    ? await app.ensureCryptoScan(autoWasm).catch(error => {
+      if (autoWasm) throw error;
+      return null;
+    })
     : null;
   return { strings, program, shapes, cryptoScan };
 }
@@ -1946,22 +1970,28 @@ export function showOverview(app) {
       app.backend.onScanProgress = null;
     };
 
-    prepare(app, box).then(async ({ strings, program, shapes, cryptoScan }) => {
+    prepare(app, box, true).then(async ({ strings, program, shapes, cryptoScan }) => {
       if (isStale()) return;
       let recognition=null;
-      try { recognition=await app.ensureRecognition?.({maxFunctions:350000,knowledgeLimit:512}); } catch { recognition=null; }
+      try {
+        recognition = await app.ensureRecognition?.({autoWasm:true, maxFunctions:350000, knowledgeLimit:512});
+      } catch (error) {
+        if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+        recordFallback('auto:recognition-input', error);
+      }
       if (isStale()) return;
       const cxxFields = cxxMemberIndexForApp(app);
       const cxxRevision = cxxFields?.revision || 0;
       const sliceInfo = app.currentSlice?.()?.info || null;
       const wasmInputs = await buildWasmAnalysisInputs(app, {
+        autoWasm: true,
         region,
         program,
         symbols: app.symbols,
         signal: runController.signal,
       });
       if (isStale()) return;
-      const analyze = makeAnalyzer(app, region, runController.signal);
+      const analyze = makeAnalyzer(app, region, runController.signal, true);
       let report;
       try {
         if (analyze?.prepareWorker) pinpointWorkerStartup.set(analyze, analyze.prepareWorker);
@@ -1986,7 +2016,7 @@ export function showOverview(app) {
           pointerFormat: wasmInputs?.pointerFormat ?? undefined,
           architecture: wasmInputs.architecture || app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
           analyze,
-          scanAccess: makeAccessScanner(app, region, runController.signal),
+          scanAccess: makePinpointAccessScanner(app, region, runController.signal, true),
           isCancelled: () => isStale(),
           onProgress: (p) => {
             box.set({ done: p.done, all: p.all });
@@ -2268,8 +2298,8 @@ async function fillPurpose(app, region, program, strings, rows, signal = null) {
 }
 
 /** 自動解析の深掘り用。関数 1 つを解析してモデルだけ返す。 */
-function makeAnalyzer(app, region, signal = null) {
-  return makePinpointAnalyzer(app, region, signal);
+function makeAnalyzer(app, region, signal = null, autoVerify = false) {
+  return makePinpointAnalyzer(app, region, signal, undefined, { autoVerify });
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -4892,7 +4922,7 @@ function comprehensionSection(app, c, sheet, region) {
         mono: true,
         onTap: () => {
           sheet.close();
-          const row = Number((s.address - region.vmAddr) / 4n);
+          const row = Number((BigInt(s.address) - BigInt(region.vmAddr)) / 4n);
           jumpToRegionRow(app, region, row);
         },
       }));
@@ -4925,7 +4955,7 @@ function comprehensionSection(app, c, sheet, region) {
             right: addrHex(h.address),
             onTap: () => {
               sheet.close();
-              const row = Number((h.address - region.vmAddr) / 4n);
+              const row = Number((BigInt(h.address) - BigInt(region.vmAddr)) / 4n);
               jumpToRegionRow(app, region, row);
             },
           }));
@@ -4986,7 +5016,7 @@ function functionAnalysisWindow(app, addr) {
   if (end != null && end > regionEnd) end = regionEnd;
   if (end != null && end <= start) return null;
   const endRow = end != null
-    ? Math.min(totalRows - 1, Number((end - region.vmAddr) / 4n) - 1)
+    ? Math.min(totalRows - 1, Number((BigInt(end) - BigInt(region.vmAddr)) / 4n) - 1)
     : Math.min(totalRows - 1, startRow + 2048);
   if (endRow < startRow) return null;
   return { region, start, end, startRow, endRow, function: null };

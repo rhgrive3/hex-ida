@@ -1,3 +1,4 @@
+import { wasmMemoryFlow } from './flow-wasm.js';
 import {
   deepFreeze,
   jsonSafe,
@@ -1807,131 +1808,140 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
   const inNext = new Uint8Array(blockCount);
   const currentHeap = createIndexMinHeap();
   const phiSentinels = Array.from({ length: blockCount }, (_, b) => Symbol(b));
+  const flow = wasmMemoryFlow(predIndices, succIndices, isSyntheticRoot, blockWritesByRegion,
+    hasUnreachableComponents, seedDefForIndex, phiSentinels, maxRounds);
 
   for (let rIdx = 0; rIdx < regionCount; rIdx += 1) {
     const regionId = regionIds[rIdx];
     const writes = blockWritesByRegion[rIdx];
     if (writes.size === 0 && !hasUnreachableComponents) continue;
-    const inDefs = new Array(blockCount);
-    const outDefs = new Array(blockCount);
-    for (let b = 0; b < blockCount; b += 1) {
-      const seed = seedDefForIndex(b, rIdx);
-      inDefs[b] = seed;
-      outDefs[b] = seed;
-    }
-    for (const b of writes.keys()) {
-      if (!inCurrent[b]) {
-        inCurrent[b] = 1;
-        currentHeap.push(b);
-      }
-    }
-    if (hasUnreachableComponents) {
+    const batch = flow?.get(rIdx);
+    const inDefs = batch?.incoming ?? new Array(blockCount);
+    const outDefs = batch?.outgoing ?? new Array(blockCount);
+    if (batch) {
+      // REG-MEMORY-FLOW: never skip cancellation or limit checks, including
+      // the final no-change pass over cyclic phis. Tests cover exact counts.
+      for (let i = 0; i < batch.ticks; i++) tick();
+    } else {
       for (let b = 0; b < blockCount; b += 1) {
-        if (inCurrent[b]) continue;
-        const seed = outDefs[b];
-        const preds = predIndices[b];
-        for (let p = 0; p < preds.length; p += 1) {
-          if (outDefs[preds[p]] !== seed) {
-            inCurrent[b] = 1;
-            currentHeap.push(b);
-            break;
-          }
+        const seed = seedDefForIndex(b, rIdx);
+        inDefs[b] = seed;
+        outDefs[b] = seed;
+      }
+      for (const b of writes.keys()) {
+        if (!inCurrent[b]) {
+          inCurrent[b] = 1;
+          currentHeap.push(b);
         }
       }
-    }
-    if (currentHeap.size > 0) {
-      let converged = false;
-      let nextDirty = [];
-      for (let round = 0; round < maxRounds; round += 1) {
-        let roundChanged = false;
-        while (currentHeap.size > 0) {
-          const b = currentHeap.pop();
-          inCurrent[b] = 0;
-          tick();
+      if (hasUnreachableComponents) {
+        for (let b = 0; b < blockCount; b += 1) {
+          if (inCurrent[b]) continue;
+          const seed = outDefs[b];
           const preds = predIndices[b];
-          let firstVal = null;
-          let hasMultiple = false;
           for (let p = 0; p < preds.length; p += 1) {
-            const val = outDefs[preds[p]];
-            if (firstVal === null) firstVal = val;
-            else if (val !== firstVal) {
-              hasMultiple = true;
+            if (outDefs[preds[p]] !== seed) {
+              inCurrent[b] = 1;
+              currentHeap.push(b);
               break;
             }
           }
-          if (!hasMultiple && (isSyntheticRoot[b] || preds.length === 0)) {
-            const seed = seedDefForIndex(b, rIdx);
-            if (firstVal === null) firstVal = seed;
-            else if (seed !== firstVal) hasMultiple = true;
-          }
-          const merged = hasMultiple ? phiSentinels[b] : firstVal;
-          inDefs[b] = merged;
-          const nextOut = writes.get(b) ?? merged;
-          if (nextOut !== outDefs[b]) {
-            outDefs[b] = nextOut;
-            roundChanged = true;
-            const succs = succIndices[b];
-            for (let s = 0; s < succs.length; s += 1) {
-              const succ = succs[s];
-              if (succ > b) {
-                if (!inCurrent[succ]) {
-                  inCurrent[succ] = 1;
-                  currentHeap.push(succ);
+        }
+      }
+      if (currentHeap.size > 0) {
+        let converged = false;
+        let nextDirty = [];
+        for (let round = 0; round < maxRounds; round += 1) {
+          let roundChanged = false;
+          while (currentHeap.size > 0) {
+            const b = currentHeap.pop();
+            inCurrent[b] = 0;
+            tick();
+            const preds = predIndices[b];
+            let firstVal = null;
+            let hasMultiple = false;
+            for (let p = 0; p < preds.length; p += 1) {
+              const val = outDefs[preds[p]];
+              if (firstVal === null) firstVal = val;
+              else if (val !== firstVal) {
+                hasMultiple = true;
+                break;
+              }
+            }
+            if (!hasMultiple && (isSyntheticRoot[b] || preds.length === 0)) {
+              const seed = seedDefForIndex(b, rIdx);
+              if (firstVal === null) firstVal = seed;
+              else if (seed !== firstVal) hasMultiple = true;
+            }
+            const merged = hasMultiple ? phiSentinels[b] : firstVal;
+            inDefs[b] = merged;
+            const nextOut = writes.get(b) ?? merged;
+            if (nextOut !== outDefs[b]) {
+              outDefs[b] = nextOut;
+              roundChanged = true;
+              const succs = succIndices[b];
+              for (let s = 0; s < succs.length; s += 1) {
+                const succ = succs[s];
+                if (succ > b) {
+                  if (!inCurrent[succ]) {
+                    inCurrent[succ] = 1;
+                    currentHeap.push(succ);
+                  }
+                } else if (!inNext[succ]) {
+                  inNext[succ] = 1;
+                  nextDirty.push(succ);
                 }
-              } else if (!inNext[succ]) {
-                inNext[succ] = 1;
-                nextDirty.push(succ);
               }
             }
           }
-        }
-        if (!roundChanged || nextDirty.length === 0) {
-          converged = true;
-          break;
-        }
-        for (let i = 0; i < nextDirty.length; i += 1) {
-          const idx = nextDirty[i];
-          inNext[idx] = 0;
-          if (!inCurrent[idx]) {
-            inCurrent[idx] = 1;
-            currentHeap.push(idx);
+          if (!roundChanged || nextDirty.length === 0) {
+            converged = true;
+            break;
           }
+          for (let i = 0; i < nextDirty.length; i += 1) {
+            const idx = nextDirty[i];
+            inNext[idx] = 0;
+            if (!inCurrent[idx]) {
+              inCurrent[idx] = 1;
+              currentHeap.push(idx);
+            }
+          }
+          nextDirty = [];
         }
-        nextDirty = [];
+        if (!converged) fail('memory-ssa-build-did-not-converge');
       }
-      if (!converged) fail('memory-ssa-build-did-not-converge');
-    }
-    // Collapse any remaining trivial/cyclic self-referential phis (e.g. nested read-only loops).
-    let simplifiedPhi = true;
-    while (simplifiedPhi) {
-      tick();
-      simplifiedPhi = false;
-      for (let b = 0; b < blockCount; b += 1) {
+      // Collapse any remaining trivial/cyclic self-referential phis (e.g. nested read-only loops).
+      let simplifiedPhi = true;
+      while (simplifiedPhi) {
         tick();
-        const selfPhi = phiSentinels[b];
-        if (inDefs[b] !== selfPhi) continue;
-        const preds = predIndices[b];
-        let uniqueVal = null;
-        let trivial = true;
-        for (let p = 0; p < preds.length; p += 1) {
+        simplifiedPhi = false;
+        for (let b = 0; b < blockCount; b += 1) {
           tick();
-          const val = outDefs[preds[p]];
-          if (val === selfPhi) continue;
-          if (uniqueVal === null) uniqueVal = val;
-          else if (val !== uniqueVal) { trivial = false; break; }
-        }
-        if (trivial && (isSyntheticRoot[b] || preds.length === 0)) {
-          const seed = seedDefForIndex(b, rIdx);
-          if (uniqueVal === null) uniqueVal = seed;
-          else if (seed !== uniqueVal) trivial = false;
-        }
-        if (trivial && uniqueVal !== null) {
-          for (let k = 0; k < blockCount; k += 1) {
+          const selfPhi = phiSentinels[b];
+          if (inDefs[b] !== selfPhi) continue;
+          const preds = predIndices[b];
+          let uniqueVal = null;
+          let trivial = true;
+          for (let p = 0; p < preds.length; p += 1) {
             tick();
-            if (inDefs[k] === selfPhi) inDefs[k] = uniqueVal;
-            if (outDefs[k] === selfPhi) outDefs[k] = uniqueVal;
+            const val = outDefs[preds[p]];
+            if (val === selfPhi) continue;
+            if (uniqueVal === null) uniqueVal = val;
+            else if (val !== uniqueVal) { trivial = false; break; }
           }
-          simplifiedPhi = true;
+          if (trivial && (isSyntheticRoot[b] || preds.length === 0)) {
+            const seed = seedDefForIndex(b, rIdx);
+            if (uniqueVal === null) uniqueVal = seed;
+            else if (seed !== uniqueVal) trivial = false;
+          }
+          if (trivial && uniqueVal !== null) {
+            for (let k = 0; k < blockCount; k += 1) {
+              tick();
+              if (inDefs[k] === selfPhi) inDefs[k] = uniqueVal;
+              if (outDefs[k] === selfPhi) outDefs[k] = uniqueVal;
+            }
+            simplifiedPhi = true;
+          }
         }
       }
     }

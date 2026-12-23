@@ -93,14 +93,14 @@ const DATA_VIEW_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(DataView.pr
 const DATE_GET_TIME = Date.prototype.getTime;
 const MAP_ENTRIES = Map.prototype.entries;
 const SET_VALUES = Set.prototype.values;
-const TYPED_ARRAY_CTORS = new Map([
+const TYPED_ARRAY_CTORS = new Map(/** @type {ReadonlyArray<[string, Function]>} */ ([
   ['Int8Array', Int8Array], ['Uint8Array', Uint8Array], ['Uint8ClampedArray', Uint8ClampedArray],
   ['Int16Array', Int16Array], ['Uint16Array', Uint16Array], ['Int32Array', Int32Array], ['Uint32Array', Uint32Array],
   ...(typeof Float16Array === 'function' ? [['Float16Array', Float16Array]] : []),
   ['Float32Array', Float32Array], ['Float64Array', Float64Array],
   ...(typeof BigInt64Array === 'function' ? [['BigInt64Array', BigInt64Array]] : []),
   ...(typeof BigUint64Array === 'function' ? [['BigUint64Array', BigUint64Array]] : []),
-]);
+]));
 
 function isSharedBuffer(value) {
   if (typeof SHARED_ARRAY_BUFFER_BYTE_LENGTH_GETTER !== 'function' || value == null || typeof value !== 'object') return false;

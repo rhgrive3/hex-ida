@@ -78,6 +78,7 @@ export function createRuntimeProviderDescriptor(input = {}) {
 }
 
 export class RuntimeProviderSession {
+  /** @param {{ provider: Record<string, any>, request?: Record<string, any>, target?: unknown, facets?: Record<string, unknown>, close?: unknown }} opts */
   constructor({ provider, request = {}, target, facets = {}, close }) {
     this.provider = provider;
     const descriptor = provider.descriptor();

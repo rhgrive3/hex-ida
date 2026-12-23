@@ -111,6 +111,11 @@ enum IrSysSubop : uint8_t {
   IR_SYS_SVC = 3,
 };
 
+// A64 MRS/MSR system register selector, bits [20:5]. FPCR is S3_3_C4_C4_0;
+// FPSR is S3_3_C4_C4_1. Match only these registers, not generic system ops.
+inline constexpr uint64_t kSysRegFpcr = 0xda20u;
+inline constexpr uint64_t kSysRegFpsr = 0xda21u;
+
 // Optional external switch-table target hint for indirect branch (DEC_BR -> OP_SWITCH / TERM_SWITCH).
 struct SsaSwitchHint {
   uint32_t br_word_idx = 0u;
@@ -181,7 +186,14 @@ struct SsaBuildOptions {
     FP = 3,
   };
   ExplicitRetBank explicit_ret_bank = ExplicitRetBank::NONE;
+  // False when the user declared a result that is not a known 128-bit vector.
+  bool infer_vec128_return = true;
   bool preserve_display_returns = false;
+  // Display only. A reachable word that the decoder does not know ends its path
+  // with a TRAP_UNDECODED marker, and SVC becomes an opaque call. The backend
+  // prints both as unresolved helpers and reports the loss. When false (the
+  // default, and always in Recompile) such words reject the function.
+  bool mark_unmodeled_insns = false;
   // Width restoration must not silently drop an ABI return piece in executable C.
   bool check_executable_return_abi = false;
   // Only an identified ordinary target can share inferred result banks.

@@ -535,6 +535,29 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         const boundary = unsupportedInstructionBoundary(bytecode, pos, opcode);
         pos = boundary.nextOffset;
         mnemonic = opcode === 0x43 ? 'f32.const' : opcode === 0x44 ? 'f64.const' : `wasm_op_0x${opcode.toString(16)}`;
+        if (boundary.complete && opcode === 0x43) {
+          const dv = new DataView(bytecode.buffer, bytecode.byteOffset + opOffset + 1, 4);
+          const rawBits = dv.getUint32(0, true);
+          const floatValue = dv.getFloat32(0, true);
+          producedValues.push({
+            bits: 32,
+            type: { kind: 'float', widthBits: 32, format: 'binary32' },
+            constantBits: `0x${rawBits.toString(16).padStart(8, '0')}`,
+            constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
+          });
+          produce(1);
+        } else if (boundary.complete && opcode === 0x44) {
+          const dv = new DataView(bytecode.buffer, bytecode.byteOffset + opOffset + 1, 8);
+          const rawBits = dv.getBigUint64(0, true);
+          const floatValue = dv.getFloat64(0, true);
+          producedValues.push({
+            bits: 64,
+            type: { kind: 'float', widthBits: 64, format: 'binary64' },
+            constantBits: `0x${rawBits.toString(16).padStart(16, '0')}`,
+            constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
+          });
+          produce(1);
+        }
         completeness = 'partial';
         unknownEffects.push({ category:'other', reason:`unsupported-opcode-0x${opcode.toString(16)}` });
         unknownEffects.push({
@@ -548,7 +571,6 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
       }
     }
 
-    if (stoppedOnUnsupported) drafts.length = 0;
     budget.chargeValues(consumedValues.length + producedValues.length - preChargedValues);
     const origin = createOriginSet({ operationIds: [opId], byteRanges: [{ start: instructionBase + opOffset, end: instructionBase + pos }] });
     drafts.push({ frontendId:'wasm', frontendSemanticVersion:'1.0.0', profileId:wasmModule.vmSpecEdition, methodId, operationId:opId, bytecodeOffset:opOffset, opcode, mnemonic, consumedValues, producedValues, locationReads, locationWrites, memoryEffects, callEffects, controlEffects, possibleExceptions, origin, completeness, unknownEffects, compare });
@@ -559,6 +581,18 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
   for (const { effect: c, cases, defaultHolder } of switchResolutions) {
     for (const { holder, index } of cases) c.targetOffsets[index] = holder.targetOffset;
     c.defaultTargetOffset = defaultHolder.targetOffset;
+  }
+  if (stoppedOnUnsupported) {
+    // REG-WASM-EARLY-STOP-BRANCH: in `block; br 0; f32.const` the block end is
+    // never reached, so BR has no target and is not exact. The same is true for
+    // BR_IF, IF, and a target that is one of the dropped synthetic bundles.
+    // Regression: tests/audit-track-07-managed-sandbox.test.mjs.
+    const unresolved = (t) => t === null || t > bytecode.length;
+    for (const draft of drafts) {
+      if (!draft.controlEffects.some((c) => [c.targetOffset, c.falseTargetOffset, c.defaultTargetOffset, ...(c.targetOffsets ?? [])].some(unresolved))) continue;
+      draft.completeness = 'partial';
+      draft.unknownEffects.push({ category: 'other', reason: 'unresolved-branch-target-after-early-stop' });
+    }
   }
   if (!stoppedOnUnsupported && syntheticDrafts.length) drafts.push(...syntheticDrafts);
   const bundles = drafts.map((d) => createVMEffectBundle(d, options));

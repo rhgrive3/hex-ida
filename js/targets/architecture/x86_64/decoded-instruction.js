@@ -358,6 +358,7 @@ function normalizePrefixState(input = {}, rawBytes = null) {
   return Object.freeze({ legacy, rex, vector });
 }
 
+/** @param {Record<string, any>} [input] */
 export function createX86DecodedInstruction(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('x86-decoded-instruction-required');
   const contractVersion = input.contractVersion ?? X86_DECODED_INSTRUCTION_CONTRACT_VERSION;

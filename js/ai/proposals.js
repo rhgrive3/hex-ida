@@ -51,6 +51,7 @@ const PROPOSAL_STATE_MAX_NODES = 250_000;
 const PROPOSAL_STATE_MAX_DEPTH = 128;
 
 export class ProposalStore {
+  /** @param {Record<string, any>} [options] */
   constructor({ evidenceStore, binding = null, currentEvidenceBinding = null } = {}) {
     this.evidenceStore = evidenceStore;
     this.binding = typeof binding === 'function' ? binding : null;
@@ -225,6 +226,10 @@ export class ProposalStore {
     return proposalSnapshot(proposal);
   }
 
+  /**
+   * @param {string} id
+   * @param {Record<string, any>} [options]
+   */
   async apply(id, { approvalToken, currentState, apply } = {}) {
     const proposal = requireProposalRecord(this, id);
     const authority = proposalAuthority(proposal);
@@ -1176,6 +1181,7 @@ function decodePersistedBytes(value) {
   return value;
 }
 
+/** @type {Map<string, any>} */
 const PERSISTED_VIEW_CONSTRUCTORS = new Map([
   ['Int8Array', Int8Array],
   ['Uint8Array', Uint8Array],

@@ -18,9 +18,21 @@ function toBigIntVa(v) {
   throw new TypeError(`Invalid VA: ${v}`);
 }
 
+/**
+ * @typedef {object} StackSlotOverrideEntry
+ * @property {number} spOffset
+ * @property {number} byteSize
+ * @property {number} hexTypeId
+ * @property {string | null} typeName
+ * @property {number} arrayLen
+ * @property {number} slotFlags
+ * @property {string | null} name
+ * @property {number} nameOff
+ */
+
 export class StackSlotOverrideRegistry {
   constructor() {
-    /** @type {Map<bigint, Array<object>>} funcVa -> sorted overrides */
+    /** @type {Map<bigint, Array<StackSlotOverrideEntry>>} funcVa -> sorted overrides */
     this.byFunc = new Map();
   }
 

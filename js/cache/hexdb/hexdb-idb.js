@@ -71,13 +71,13 @@ function isQuotaError(err) {
 }
 
 function makeQuotaExceededError(err, reason) {
+  /** @type {Error & { code?: string }} */
   const quotaErr = new Error(
     `QuotaExceededError (HEXDB_QUOTA_EXCEEDED): ${reason} (${err?.message || 'quota full'})`,
     { cause: err },
   );
   quotaErr.name = 'QuotaExceededError';
-  quotaErr.code = 'HEXDB_QUOTA_EXCEEDED';
-  return quotaErr;
+  return Object.assign(quotaErr, { code: 'HEXDB_QUOTA_EXCEEDED' });
 }
 
 function computeSerializedShardBytes(shardMap) {

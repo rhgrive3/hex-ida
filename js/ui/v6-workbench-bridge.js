@@ -10,7 +10,7 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { detectRuntimeProfile } from '../core/budgets/runtime-profile.js';
 import { MemoryBudget } from '../core/budgets/memory-budget.js';
 import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
-import { HexDbSessionPersistence, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
+import { HexDbSessionPersistence, canonicalRecoveryCollection, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
 import {
   STAGED_AUTO_ANALYSIS_STAGES,
   STAGED_AUTO_ANALYSIS_VERSION,
@@ -913,9 +913,14 @@ export class V6Workbench {
     this._mountedWorkflowPanels = new Set();
     this._autoNamedFunctions = new Map();
     this._autoMountedTilSlots = new Map();
+    /** @type {Record<string, any>} */
     this._autoAnalysisState = makeInitialAutoAnalysisState(AUTO_ANALYSIS_STATUS.IDLE);
   }
 
+  /**
+   * @param {string} pseudoC
+   * @param {{ hideTypedefPrelude?: boolean, elideDeadSpills?: boolean, foldCalleeSavedSpills?: boolean, refineAppleSwift?: boolean, collapseDuplicateAsm?: boolean, [key: string]: unknown }} [opts]
+   */
   refineDecompiledCode(pseudoC, opts = {}) {
     const hints = this.displayHints && typeof this.displayHints === 'object' ? this.displayHints : {};
     const cleanViewHints = hints.cleanView && typeof hints.cleanView === 'object' ? hints.cleanView : {};
@@ -1047,6 +1052,9 @@ export class V6Workbench {
     };
   }
 
+  /**
+   * @param {{ funcVa?: unknown, cfg?: Record<string, unknown>|null, mbaNodes?: unknown, opts?: { commit?: boolean, [key: string]: unknown } }} [params]
+   */
   runDeobfuscationPass({ funcVa, cfg = null, mbaNodes = null, opts = {} } = {}) {
     const vaHex = normalizeVaHex(funcVa) || (funcVa != null ? String(funcVa) : null);
     const passOpts = opts && typeof opts === 'object' ? opts : {};
@@ -1147,6 +1155,10 @@ export class V6Workbench {
     return summary;
   }
 
+  /**
+   * @param {{ commit?: boolean, funcVa?: unknown, va?: unknown, funcKey?: unknown, symbols?: unknown[], [key: string]: unknown }} [input]
+   * @param {{ commit?: boolean, [key: string]: unknown }} [opts]
+   */
   recognizeStlPattern(input = {}, opts = {}) {
     const safeInput = input && typeof input === 'object' ? input : {};
     const safeOpts = opts && typeof opts === 'object' ? opts : {};
@@ -1585,6 +1597,10 @@ export class V6Workbench {
     return count;
   }
 
+  /**
+   * @param {unknown} funcVa
+   * @param {{ rawName?: string, name?: string, demangleOpts?: Record<string, unknown>, tilOpts?: Record<string, unknown>, funcEnd?: unknown, textVa?: unknown, stlInput?: Record<string, unknown>, [key: string]: unknown }} [opts]
+   */
   getFunctionEnrichment(funcVa, opts = {}) {
     const vaHex = normalizeVaHex(funcVa);
     const vaBig = toBigIntVa(funcVa);
@@ -2762,9 +2778,7 @@ export class V6Workbench {
       }
     }
 
-    const abiItems = Array.isArray(delta.customAbis)
-      ? delta.customAbis
-      : (delta.customAbis && typeof delta.customAbis === 'object' ? Object.values(delta.customAbis) : []);
+    const abiItems = canonicalRecoveryCollection('customAbis', delta.customAbis);
     if (typeof this.customAbis?.set === 'function') {
       for (const abi of abiItems) {
         if (!abi || typeof abi !== 'object') continue;
@@ -2787,9 +2801,7 @@ export class V6Workbench {
       }
     }
 
-    const stackItems = Array.isArray(delta.stackSlotOverrides)
-      ? delta.stackSlotOverrides
-      : (delta.stackSlotOverrides && typeof delta.stackSlotOverrides === 'object' ? Object.values(delta.stackSlotOverrides) : []);
+    const stackItems = canonicalRecoveryCollection('stackSlotOverrides', delta.stackSlotOverrides);
     const setOverrideFn = typeof this.stackOverrides?.setOverride === 'function'
       ? (va, ov) => this.stackOverrides.setOverride(va, ov)
       : (typeof this.stackOverrides?.set === 'function' ? (va, ov) => this.stackOverrides.set(va, ov) : null);
@@ -2804,9 +2816,7 @@ export class V6Workbench {
       }
     }
 
-    const shiftedItems = Array.isArray(delta.shiftedPtrs)
-      ? delta.shiftedPtrs
-      : (delta.shiftedPtrs && typeof delta.shiftedPtrs === 'object' ? Object.values(delta.shiftedPtrs) : []);
+    const shiftedItems = canonicalRecoveryCollection('shiftedPtrs', delta.shiftedPtrs);
     const registerShiftedFn = typeof this.shiftedPtrs?.register === 'function'
       ? (va, sp) => this.shiftedPtrs.register(va, sp)
       : (typeof this.shiftedPtrs?.set === 'function' ? (va, sp) => this.shiftedPtrs.set(va, sp) : null);
@@ -3240,7 +3250,7 @@ export class V6Workbench {
         ? providers.yieldFn
         : () => new Promise((resolve) => {
           const t = setTimeout(resolve, 0);
-          t.unref?.();
+          if (t && typeof t === 'object' && 'unref' in t && typeof t.unref === 'function') t.unref();
         }));
     const namesAlreadyDone = staged.stages.names.status === AUTO_ANALYSIS_STATUS.DONE;
     const callgraphAlreadyDone = staged.stages.callgraph.status === AUTO_ANALYSIS_STATUS.DONE;

@@ -30,10 +30,11 @@ struct Out {
   bool ssa_rejected = false;
   uint32_t unhandled = 0u;
   std::string text;
+  bool display_marked = false;
 };
 
 template <size_t N>
-Out run(const uint32_t (&words)[N]) {
+Out run_as(const uint32_t (&words)[N], IrV2OutputIntent intent) {
   hex::Arena a, b;
   a.init_fixed(out_buf, sizeof(out_buf));
   b.init_fixed(scratch, sizeof(scratch));
@@ -41,6 +42,7 @@ Out run(const uint32_t (&words)[N]) {
   in.words = words;
   in.word_count = N;
   in.base_addr = 0x1000u;
+  in.output_intent = intent;
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(a, b, in, &out);
   Out r;
@@ -49,7 +51,21 @@ Out run(const uint32_t (&words)[N]) {
   r.ssa_rejected = (st == HEX_ERR_UNSUPPORTED && out.failed_stage == IRV2_SSA);
   r.unhandled = out.validate.unhandled_op_count;
   if (out.text && out.text_len != 0u) r.text.assign(out.text, out.text_len);
+  r.display_marked = intent == IrV2OutputIntent::Display && r.ok && r.unhandled != 0u &&
+                     (out.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u &&
+                     r.text.find("/* unresolved: __hex_ldxr/stxr/clrex") != std::string::npos;
   return r;
+}
+
+// Display shows an access that is not the idiom as a named helper with the loss
+// flag. The fail-closed contract is the Recompile result of the same words.
+template <size_t N>
+Out run(const uint32_t (&words)[N]) {
+  const Out shown = run_as(words, IrV2OutputIntent::Display);
+  if (shown.ok && shown.unhandled == 0u) return shown;
+  Out strict = run_as(words, IrV2OutputIntent::Recompile);
+  strict.display_marked = shown.display_marked;
+  return strict;
 }
 
 bool has(const Out& o, const char* s) { return o.text.find(s) != std::string::npos; }
@@ -67,6 +83,7 @@ void expect_rejected(const Out& o) {
   CHECK_LL(!o.ok);
   CHECK_LL(o.validate_rejected && o.unhandled != 0u);
   CHECK_LL(has(o, "__hex_exclusive_"));
+  CHECK_LL(o.display_marked);
 }
 
 }  // namespace

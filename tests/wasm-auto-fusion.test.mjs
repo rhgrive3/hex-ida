@@ -1,0 +1,244 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EVIDENCE, FAMILY, EVIDENCE_TABLE_V2_SCHEMA, loadEvidenceTableV2, evidence, adapterEvidence, manualEvidence } from '../js/evidence.js';
+import { autoEvidence } from '../js/analysis/auto-fusion-wasm.js';
+import { byRecallLane } from '../js/pinpoint/rank-core.js';
+
+function close(actual, expected, path = '') {
+  if (Object.is(actual, expected)) return;
+  if (typeof expected === 'number') {
+    assert.ok(Number.isFinite(expected) && Number.isFinite(actual) &&
+      Math.abs(actual-expected) <= 1e-12 * Math.max(1, Math.abs(expected)), path+' '+actual+' vs '+expected);
+    return;
+  }
+  if (!expected || typeof expected !== 'object') return assert.equal(actual, expected, path);
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), path);
+  for (const key of Object.keys(expected)) close(actual[key], expected[key], path+'.'+key);
+}
+
+test('all registered codes, source pooling, negative evidence, calibration and verdicts', () => {
+  const codes = Object.keys(EVIDENCE);
+  let seed = 57;
+  const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+  const row = (i) => evidence(codes[i%codes.length], (random()%11)/10,
+    { sourceKey: random()%2 ? '' : 'key'+random()%5 }, random()%4 ? undefined : 0.2);
+  for (let i = 0; i < 1000; ++i) {
+    const opts = { candidates: random()%30000, absent: random()%80,
+      allowTrustedTwoGroup: true, hasUnverifiedNameRival: i%8 === 1,
+      maxVerdict: i%3 ? undefined : 'likely',
+      calibration: i%5 ? undefined : [{score:0,observed:0.02},{score:0.7,observed:0.6},{score:1,observed:0.9}] };
+    const items = [row(i),...Array.from({length:random()%25}, () => row(random()))];
+    if (i%3 === 0) items.push(adapterEvidence('semantic-ir-proof', 1, null, 999));
+    const input = [items, items.slice(0, 4)];
+    const evaluate = (engine) => {
+      const list = input.map(x => ({ fusion: engine.fuse(x, opts) }));
+      const decision = engine.decide(list, opts);
+      return { decision, why: engine.explain(list[0].fusion), stars: engine.stars(list[0].fusion,decision.verdict) };
+    };
+    close(evaluate(autoEvidence),evaluate(manualEvidence),String(i));
+  }
+});
+
+test('field order uses recall lane, raw odds, spelling, C++ and UTF-16 keys', () => {
+  const items = Array.from({length:12000}, (_,i) => ({
+    key: ['a','aa','対象','\u{1F350}'][i%4], source: i%7 ? 'cxx' : 'objc',
+    askedBySpelling: i%3===0, askedByIvarSpelling: i%5===0, recallLane:i%9===0,
+    fusion:{logOdds: i%2, rawLogOdds:i%3}, id:i,
+  }));
+  assert.deepEqual(autoEvidence.order(items.slice(),true), items.slice().sort(byRecallLane));
+});
+
+test('a caller cannot override the evidence registry or serialize a forged observation', () => {
+  assert.throws(() => autoEvidence.fuse([{code:'access-verified'}]), /raw-evidence-item-rejected/);
+  const item = evidence('field-name-asked', 1);
+  item.kind = 'verified'; item.lr = 1e10;
+  assert.equal(autoEvidence.fuse([item]).verified, 0);
+  item.code = 'access-verified';
+  assert.throws(() => autoEvidence.fuse([item]), /evidence-code-mutated/);
+});
+
+import { buildFieldEvidence } from '../js/pinpoint/evidence-build.js';
+import { goalFromPreset, bindAutoGoal, typeFits } from '../js/goals.js';
+import { rankAndDecideFieldCandidates } from '../js/pinpoint/rank-core.js';
+
+test('preset field evidence survives batch boundaries and rejects incomplete access proofs', () => {
+  const goal=goalFromPreset('money'), manual=goalFromPreset('money');
+  const hits=[null,{term:'coins',score:0.2},{term:'coins',score:0.7},{term:'coins',score:1,exact:true}];
+  const types=['int','object','bool','class','array','pointer','unknown','double','union'];
+  const rows=Array.from({length:4200},(_,i)=>{
+    const type={kind:types[i%types.length],bytes:4};
+    const proof={accessProven:true,proofId:'p',offset:i%17,stores:i%2,loads:0,
+      provenance:{producer:i%13?'index':'',language:'objc'}};
+    return {cls:{name:'Wallet'},iv:{name:'_coins',type,size:i%10,anonymous:i%11===0,
+      conflict:i%13===0,property:{name:'coins',type}},ctx:{categoryHit:i%3===0,category:'store',
+      siblings:i%7,selectors:i%4,strings:i%3,vendorConflict:i%5===0,nameHit:hits[i%4]},
+      accessors:{getter:i%2?{sel:'coins'}:null,setter:i%5?null:{sel:'setCoins:'}},
+      proof,nameHit:hits[i%4],propHit:hits[(i>>2)%4],fit:typeFits(manual,type)};
+  });
+  assert.throws(()=>autoEvidence.fieldEvidence(rows,goal,{}),{code:'AUTO_WASM_REQUIRED'});
+  bindAutoGoal(goal,{type:t=>typeFits(manual,t)});
+  for (const opts of [{pointerBytes:4},{legacySizeFits:true}]) {
+    const actual=autoEvidence.fieldEvidence(rows,goal,opts);
+    for (const [i,r] of rows.entries()) {
+      const {verified,...details}=actual[i];
+      assert.deepEqual(details,buildFieldEvidence(r,manual,opts));
+      assert.equal(verified,details.evidence.some(e=>e.code==='access-proven'));
+    }
+  }
+});
+
+test('field prior, rival margin, budget, and unresolved candidates match the independent ranking oracle', () => {
+  for (let k=0;k<128;k++) {
+    const candidates=Array.from({length:1+k%11},(_,i)=>({
+      key:String(i),recallLane:i%3===1,askedByName:k%4===0,source:'objc',offset:i,
+      physicalOffsetKnown:k%8!==3,context:{peripheralPurposeScope:k%9===4},
+      evidence:[evidence('field-name-exact',1-i/20),evidence('type-numeric',1),
+        ...((i+k)%3 ? [evidence('access-proven',1)] : [])],
+    }));
+    const opts={budgetExhausted:k%2===0,unverifiedContenderCount:k%3};
+    const evaluate=autoWasm=>rankAndDecideFieldCandidates(candidates.map(c=>({...c})),100,{...opts,autoWasm,autoEvidence});
+    close(evaluate(true),evaluate(false),String(k));
+  }
+});
+
+test('unverified rivals limit confidence, exact 64-bit addresses collapse once',()=>{
+  const candidates=[0x20000000000001n,0x20000000000000n,0x20000000000001n,null,null].map((addr,i)=>({
+    addr,verified:!i,fusion:{logOdds:6,rawLogOdds:6,verified:+!i,probability:0.999},
+  }));
+  const result={top:candidates[0],verdict:'confirmed',missing:[],margin:2};
+  const out=autoEvidence.finishFunctions(candidates,result,true,true);
+  assert.deepEqual(out.candidates,[candidates[0],candidates[1],candidates[3],candidates[4]]);
+  assert.equal(out.tiedVerified,1);
+  assert.equal(out.result.verdict,'likely');
+  assert.deepEqual(out.result.missing,['unverified-contender','verification-budget']);
+});
+
+import { groupSites } from '../js/pinpoint/location-function.js';
+import { FieldIndex } from '../js/fields.js';
+
+test('location identity distinguishes overlapping owners and exact 64-bit addresses',()=>{
+  const {gather,merge}=autoEvidence.location;
+  const cand={addr:1n,strings:['coins']};
+  const update=(base,disp,stack=false)=>({kind:'read-modify-write',
+    location:{base,disp,size:4,stack,key:'k'},steps:[{op:'add'}],store:{address:1n}});
+  const models=['A','B'].map(ownerClass=>({cand,ownerClass,model:{_precomputedEngine:'wasm-arm64',
+    _autoVisible:[update('x1',8n),update('x2',8n),update('sp',8n,true),update('x1',8n)],
+    _autoScoped:[{value:42}]}}));
+  const list=gather(models,[{offset:8,decreases:1,increases:0,sites:[]}]);
+  assert.equal(list.length,5);
+  const combined=merge(list,{},{});
+  assert.deepEqual(combined.map(e=>e.identity),['A','B',null]);
+  assert.equal(combined[0].updates.length,3);
+  assert.equal(combined[0].functions.length,1);
+  assert.equal(combined[0].goalStringRefs,1);
+  assert.equal(combined[0].compares.length,2);
+  assert.equal(combined[2].updates.length,0);
+});
+
+test('site priority, independent stores, cyclic class metadata and 40-function bound',()=>{
+  const program={functionStartOf:addr=>addr&~3n};
+  const fields={
+    ownerOf:addr=>({className:['A','B','C'][Number(addr%3n)]}),
+    classInfo:name=>({name,superName:name==='C'?null:name==='A'?'B':'A'}),
+  };
+  const sites=Array.from({length:1100},(_,i)=>({addr:(1n<<60n)+BigInt((i*7)%197),
+    kind:i%4?'store':'load',size:i%2?8:4}));
+  const loc=autoEvidence.location;
+  assert.deepEqual(loc.groupSites(sites,program,fields,'A'),groupSites(sites,program,fields,'A'));
+  assert.deepEqual(loc.accessWidths(sites,12),sites.filter(s=>s.size===8));
+  assert.deepEqual(loc.accessWidths(sites,0),sites);
+});
+
+test('offset variables, interior fields, inheritance, shared IMP and self provenance',()=>{
+  const fields=new FieldIndex(null);
+  const field={offset:8,size:8,name:'_coins',type:{kind:'int'}};
+  const parent={name:'Parent',firstOwnOffset:8,byOffset:new Map([[8,field]]),sizedIvars:[field]};
+  const child={name:'Child',superName:'Parent',firstOwnOffset:16,byOffset:new Map(),sizedIvars:[]};
+  fields.classes.set('Child',child);
+  fields.classes.set('Parent',parent);
+  fields.byOffsetVar.set('456',{field,className:'Parent'});
+  fields.methodOwner.set('345',[{className:'Child'},{className:'Parent'}]);
+  const loc=autoEvidence.location;
+  assert.deepEqual(loc.ownerOf(fields,345n),fields.ownerOf(345n));
+  const updates=[];
+  for (const self of [true,false,undefined]) for (const disp of [8n,9n,16n,123n]) {
+    for (const base of ['x0','x11','x19']) for (const indexAddr of [null,456n]) {
+      updates.push({location:{disp,base,indexAddr,self}});
+    }
+  }
+  loc.resolveAccesses(fields,'Child',updates);
+  for (const {location,field:found} of updates) assert.deepEqual(found,fields.resolveAccess(location,'Child'));
+});
+
+test('automatic proof source selection rejects invalid overrides and incomplete C++ provenance', () => {
+  const goal=goalFromPreset('money'), manual=goalFromPreset('money');
+  bindAutoGoal(goal,{type:t=>typeFits(manual,t)});
+  const cache={accessProven:true,proofId:' p ',provenance:{producer:'compiler',language:'swift'}};
+  const receiver={snapshotId:'s',digest:' r ',functionId:'f'};
+  const member={accessProven:true,digest:' m '};
+  const type={kind:'int',bytes:4};
+  const row={cls:{name:'Wallet'},source:'cxx',cxx:true,nameHit:{term:'coins',score:1,exact:true},
+    ctx:{vendorConflict:true,vendor:{confidence:'high'}},accessors:{getter:null,setter:null},fit:typeFits(manual,type)};
+  const iv={name:'_coins',type,size:4,offset:12n,readCount:2,writeCount:3,provenance:[{receiver,member}]};
+  const rows=[
+    {},{anonymous:true},{conflict:true},{offset:-1},{offset:null},
+    {provenance:[{receiver,member:{...member,digest:' '}}]},
+    {precomputedProof:cache},{precomputedProof:{}},{precomputedProof:{...cache,loads:-1,stores:0}},
+    {precomputedProof:{...cache,offset:'8',loads:0.5,stores:2}},
+    {precomputedProof:{...cache,offset:2**53}},{precomputedProof:{...cache,proofId:'  '}},
+  ].map(delta=>({...row,iv:{...iv,...delta}}));
+  for (const proof of [false,cache,{...cache,loads:1,offset:8}]) {
+    rows.push({...row,proof,iv:{...iv,precomputedProof:cache}});
+  }
+  for (const opts of [{},{legacyAccessVerified:true}]) {
+    const actual=autoEvidence.fieldEvidence(rows,goal,opts);
+    for (const [i,r] of rows.entries()) {
+      const {verified,...details}=actual[i];
+      assert.deepEqual(details,buildFieldEvidence(r,manual,opts),String(i));
+      assert.equal(verified,details.evidence.some(e=>['access-proven','access-verified'].includes(e.code)));
+    }
+  }
+});
+
+test('empty decision, explicit LR and valid caller caps override table values', () => {
+  close(autoEvidence.decide([]),manualEvidence.decide([]));
+  const code='field-name-exact', info=EVIDENCE[code];
+  const evidenceTable=loadEvidenceTableV2({
+    schemaVersion:EVIDENCE_TABLE_V2_SCHEMA,corpusSha256:'a'.repeat(64),tableSha256:'b'.repeat(64),
+    lrTable:{[code]:{...info,lr:1200,id:!!info.id}},
+    familyCaps:Object.fromEntries(Object.values(FAMILY).map(f=>[f,10])),
+    calibrationCurve:[{score:0,observed:0},{score:1,observed:1}],
+  });
+  for (const lr of [undefined,2]) for (const cap of [1.5,'2',-1,Infinity,undefined]) {
+    const opts={evidenceTable,familyCaps:{[info.family]:cap}};
+    const items=[evidence(code,1,null,lr)];
+    close(autoEvidence.fuse(items,opts),manualEvidence.fuse(items,opts));
+  }
+});
+
+test('field resolution preserves order across access and class-layout transfer limits', () => {
+  const loc=autoEvidence.location, fields=new FieldIndex(null);
+  const variable={offset:4,size:4,name:'_indirect',type:{kind:'int'}};
+  fields.byOffsetVar.set('123',{field:variable,className:'Base'});
+  const many=Array.from({length:6000},(_,i)=>({
+    location:{base:'x0',disp:BigInt(i*4),indexAddr:i%1024===0?123n:null,self:true},
+  }));
+  loc.resolveAccesses(null,null,many);
+  assert.ok(many.every(u=>u.field===null));
+  loc.resolveAccesses(fields,null,many);
+  for (const [i,u] of many.entries()) assert.equal(u.field?.name,i%1024===0?'_indirect':undefined);
+
+  const child={name:'Child',superName:'Base',firstOwnOffset:32,byOffset:new Map(),sizedIvars:[]};
+  const parent={name:'Base',firstOwnOffset:4,byOffset:new Map(),sizedIvars:[]};
+  for (let i=0;i<65534;++i) child.byOffset.set(32+4*i,{name:'field'+i,size:4,offset:32+4*i});
+  parent.byOffset.set(4,variable);
+  parent.byOffset.set(30_000_000,{name:'hidden',offset:30_000_000,size:4});
+  parent.byOffset.set(32,{name:'shadowed',offset:32,size:4});
+  parent.sizedIvars.push(variable);
+  fields.classes.set('Base',parent);
+  fields.classes.set('Child',child);
+  const updates=[4n,5n,32n,30_000_000n,BigInt(32+4*65533)].map(disp=>({location:{base:'x0',disp,self:true}}));
+  loc.resolveAccesses(fields,'Child',updates);
+  assert.deepEqual(updates.map(u=>u.field?.name),['_indirect','_indirect','field0',undefined,'field65533']);
+  assert.equal(updates[1].field.exact,false);
+});

@@ -1282,3 +1282,54 @@ test('REG-IDA-ELSE-BREAK: pruning alone marks a long function as changed', () =>
   assert.equal(display.applied, true);
   assert.equal(display.code.match(/break;/g)?.length, 1);
 });
+
+test('REG-IDA-DECL-INIT-READ: a local read by a declaration keeps its assignment', () => {
+  for (const [value, read] of [['frame.local_90', /t2 = frame\.local_90;/], ['&frame.local_88', /t2 = &frame\.local_88;/], ['sub_1(a1)', /t2 = sub_1\(a1\);/]]) {
+    const input = `uint64_t sub_2(uint64_t a1)
+{
+    void* t2;
+    uint64_t t3;
+    struct stack_frame {
+        uint8_t local_90[8];
+        uint64_t local_88;
+    } frame;
+
+    t2 = ${value};
+    hex_s_1 *s_t2 = (hex_s_1 *)t2;
+    s_t2->f0 = a1;
+    t3 = sub_1(t2);
+    return t3 + s_t2->f8;
+}`;
+    // The declaration is the only reader when the call does not pass t2.
+    for (const [_engine, text] of ['wasm', 'js'].flatMap((e) => [[e, input], [e, input.replace('sub_1(t2)', 'sub_1(a1)')]])) {
+      const { code } = idaStyleText(text, { _engine });
+      assert.match(code, read);
+      assert.ok(code.search(read) < code.search(/s_t2 = /), code);
+    }
+  }
+  // The parameter homes were dropped, so the sum of the arguments printed as 0.
+  const frame = `uint64 frame_local_sum(uint64 x0, uint64 x1)
+{
+    uint8_t __hex_stack_frame[64] = { 0 };
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    sp = sp - 32;
+    *(uint64 *)((uintptr_t)(sp) + 8) = x0;
+    *(uint64 *)((uintptr_t)(sp) + 16) = x1;
+    uint64 x8 = *(uint64 *)((uintptr_t)(sp) + 8);
+    uint64 x9 = *(uint64 *)((uintptr_t)(sp) + 16);
+    sp = sp + 32;
+    return x8 + x9;
+}`;
+  for (const _engine of ['wasm', 'js']) assert.match(idaStyleText(frame, { _engine }).code, /v1 = x0, v2 = x1;/);
+});
+
+test('REG-IDA-FNPTR-CAST-PARENS: a function pointer cast to an unknown return type keeps its parentheses', () => {
+  for (const _engine of ['wasm', 'js']) {
+    for (const type of ['hex_ret_gp2_t (*)(uint64_t)', 'name_t (*)(void*, uint64_t*)']) {
+      const text = `uint64_t f(uint64_t a1)\n{\n    hex_ret_gp2_t __ret_1;\n    void* v22;\n    v22 = *(void**)a1;\n    __ret_1 = ((${type})v22)(a1);\n    return __ret_1.r0;\n}`;
+      const { code } = liftReexecutableText(text, { _engine });
+      const call = code.split('\n').find((line) => line.includes('__ret_1 ='));
+      assert.ok(call.replaceAll(' ', '').includes(`((${type})`.replaceAll(' ', '')), `${_engine}: ${call}`);
+    }
+  }
+});

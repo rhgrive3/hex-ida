@@ -147,3 +147,8 @@ export function extraApiInfo(name) {
 }
 
 export const EXTRA_API_FAMILY_COUNT = EXTRA_API_TABLE.length;
+
+// Keep the same detached-record contract as extraApiInfo (#4625).
+export function extraApiDictionarySnapshot() {
+  return EXTRA_API_TABLE.map(publicEntry);
+}

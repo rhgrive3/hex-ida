@@ -93,6 +93,9 @@ struct IrCBackendConfig {
   // #10016. Only Display can publish explicitly marked ABI gaps in
   // pseudo-C. Direct backend callers use the strict contract by default.
   bool display_abi_gaps = false;
+  // Interactive display: print page + offset as one address
+  // (ir_global_display.hpp). Ignored without display_abi_gaps.
+  bool fold_global_addresses = false;
 };
 
 struct IrCBackendResult {
@@ -118,6 +121,10 @@ struct IrCBackendResult {
   // argument, or a PHI that could not be turned into assignments.
   // validate_ir_v2_c_output() (ir_c_validate.hpp) rejects such output.
   uint32_t unhandled_op_count = 0u;
+  // A subset of unhandled_op_count, nonzero only with display_abi_gaps: the
+  // operation is printed in place as a named unresolved helper (exclusives,
+  // barriers, PAC, SVC, system registers, undecoded words).
+  uint32_t annotated_op_count = 0u;
   uint32_t undeclared_ref_count = 0u;
   uint32_t unknown_arg_count = 0u;
   uint32_t unassigned_phi_count = 0u;

@@ -695,7 +695,7 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
     const target = BigInt('0x' + lower.slice(4));
     if (target !== entry && session.nameByAddr.get(target) === lower
         && (session.calleesByAddr.get(entry)?.has(target) || session.bytes instanceof Uint8Array)) {
-      byName.set(lower, { rendered, target, rows: [], calls: 0, prototypes: 0 });
+      byName.set(lower, { rendered, target, rows: [], sites: new Set(), calls: 0, nested: 0, prototypes: 0 });
     }
   }
   if (!byName.size) return code;
@@ -730,9 +730,18 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
     for (const [name] of t.matchAll(nameToken)) {
       const lower = name.toLowerCase(), item = byName.get(lower);
       if (!item) continue;
-      if (name !== item.rendered || syntax?.[1] !== name
+      // REG-DISPLAY-FOLD: f(sub_40101C(g(a1))) is one row for three BL sites, so
+      // the row's address cannot name this call. Require its own BL instead.
+      const nested = line.kind === 'stmt' && syntax?.[1] !== name && !/["'\\]|\/[*/]/.test(t)
+        && new RegExp('[(,]\\s*(?:\\([\\w *]+\\))*' + name + '\\(').test(t);
+      if (name !== item.rendered || (syntax?.[1] !== name && !nested)
           || item.rows.at(-1) === i) { byName.delete(lower); continue; }
-      if (line.kind === 'stmt') {
+      if (nested) {
+        const sites = callSitesTo(item.target).filter((edge) => edge.caller === entry);
+        item.nested++;
+        for (const edge of sites) item.sites.add(edge.site);
+        item.calls++;
+      } else if (line.kind === 'stmt') {
         const site = toBigIntOrNull(line.addr);
         if (site == null) { byName.delete(lower); continue; }
         item.provenSites ??= new Set(callSitesTo(item.target)
@@ -744,6 +753,7 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
             continue;
           }
         }
+        item.sites.add(site);
         item.calls++;
       } else if (++item.prototypes > 1) {
         byName.delete(lower);
@@ -753,7 +763,9 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
     }
   }
   for (const [lower, item] of byName) {
-    if (item.calls === 0) continue;
+    // A nested call has no address of its own, so direct and nested calls
+    // together need one BL site each.
+    if (item.calls === 0 || (item.nested && item.calls > item.sites.size)) continue;
     const token = new RegExp('\\b' + item.rendered + '\\b');
     for (const i of item.rows) source[i] = source[i].replace(token, lower);
   }
