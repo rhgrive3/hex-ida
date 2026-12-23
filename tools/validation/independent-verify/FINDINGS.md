@@ -76,6 +76,15 @@ pointer (`v2 = v9`) that is computed and then discarded (`return;`).
 Cause candidate: return-value inference ignores a PHI-merged pointer that
 is also used as a store address.
 
+Status: no longer silent (REG-IV-S3-X0-WRITEBACK-RETURN,
+`test_x0_writeback_return_inference`). Cause: pre/post-index base writeback of
+X0 was not counted as a write of X0. clang -O1/-O2 emits the same words for this
+source with and without `return p`, so the return type is not recoverable.
+Display now sets a loss flag and Recompile rejects the function unless the user
+declares the return type. This also rejects real `void` fill/copy loops that
+advance X0. A writeback that no later instruction reads (`str w1,[x0],#4; ret`)
+is returned as a pointer.
+
 ### S4. FP constant emitted as its integer bit pattern
 `f_fp_10` at every level. Fixture: `f_fp_10_O1`.
 ```c

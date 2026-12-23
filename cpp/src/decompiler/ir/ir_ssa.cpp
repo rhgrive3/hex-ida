@@ -2409,6 +2409,79 @@ static HexStatus mark_proven_callee_saved_spills(
   return HEX_OK;
 }
 
+// REG-IV-S3-X0-WRITEBACK-RETURN: find pre/post-index results of base X0 that
+// reach a RET. *result_only is set when one of them is read by no instruction
+// other than the memory access that produced it. Returns false on OOM.
+bool find_returned_x0_writeback(hex::Arena& arena, const SsaFunction& fn, bool* found,
+                                bool* result_only) {
+  *found = false;
+  *result_only = false;
+  if (!fn.dec || !fn.word_count || !fn.num_insts) return true;
+  hex::ArenaScope scope(arena);
+  const uint32_t ni = fn.num_insts;
+  uint8_t* seen = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
+  uint32_t* work = arena.alloc<uint32_t>(ni);
+  if (!seen || !work) return false;
+  uint32_t count = 0u;
+  auto push = [&](uint32_t id) {
+    if (id >= ni || seen[id]) return;
+    seen[id] = 1u;
+    work[count++] = id;
+  };
+  // Follow COPY and PHI inputs of everything pushed from index `from`.
+  auto close = [&](uint32_t from) {
+    for (uint32_t j = from; j < count; ++j) {
+      const IrInst& v = fn.insts[work[j]];
+      if (v.op == OP_COPY) push(v.src0);
+      if (v.op != OP_PHI || !fn.phi_args) continue;
+      for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+        const PhiArg& arm = fn.phi_args[v.phi_off + k];
+        if (arm.pred_blk >= fn.num_blocks || fn.cfg.reachable_mask[arm.pred_blk]) push(arm.val);
+      }
+    }
+  };
+  auto is_x0_writeback = [&](uint32_t id) {
+    const IrInst& v = fn.insts[id];
+    if (v.op != OP_ADD || v.pc < fn.dec[0].pc) return false;
+    const uint64_t word = (v.pc - fn.dec[0].pc) / 4u;
+    if (word >= fn.word_count) return false;
+    const DecInsn& d = fn.dec[word];
+    return d.rn == 0u && (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX);
+  };
+
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b)
+    if (fn.cfg.reachable_mask[b] && fn.terms[b].op == TERM_RET) push(fn.terms[b].val);
+  close(0u);
+  uint32_t* roots = arena.alloc<uint32_t>(count ? count : 1u);
+  if (!roots) return false;
+  uint32_t num_roots = 0u;
+  for (uint32_t j = 0u; j < count; ++j)
+    if (is_x0_writeback(work[j])) roots[num_roots++] = work[j];
+  if (!num_roots) return true;
+  *found = true;
+
+  // Mark every value read by a real consumer, through COPY and PHI. The access
+  // `str w1,[x0,#4]!` addresses memory with its own writeback result; that is
+  // not a later read.
+  for (uint32_t i = 0u; i < ni; ++i) seen[i] = 0u;
+  count = 0u;
+  for (uint32_t i = 0u; i < ni; ++i) {
+    const IrInst& v = fn.insts[i];
+    if (v.op == OP_PHI || v.op == OP_COPY || !fn.cfg.reachable_mask[v.block]) continue;
+    const uint32_t srcs[] = {v.src0, v.src1, v.src2};
+    for (const uint32_t src : srcs)
+      if (src < ni && !(is_x0_writeback(src) && fn.insts[src].pc == v.pc)) push(src);
+    for (uint32_t k = 0u; fn.call_args && k < v.call_arg_cnt; ++k)
+      if (v.call_arg_off + k < fn.num_call_args) push(fn.call_args[v.call_arg_off + k]);
+  }
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b)
+    if (fn.cfg.reachable_mask[b] && fn.terms[b].op != TERM_RET) push(fn.terms[b].val);
+  close(0u);
+  for (uint32_t j = 0u; j < num_roots; ++j)
+    if (!seen[roots[j]]) *result_only = true;
+  return true;
+}
+
 }  // namespace
 
 bool dec_insn_may_write_gp_reg(const DecInsn& d, uint8_t reg) {
@@ -9985,6 +10058,34 @@ HexStatus build_arm64_ssa(
         for (uint32_t b = 0u; b < nb; ++b) {
           if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) out->terms[b].val = ret_vec[b];
         }
+      }
+    }
+    // REG-IV-S3-X0-WRITEBACK-RETURN (independent-verify FINDINGS S3): base
+    // writeback moves X0 without setting any_x0_written, so a returned cursor
+    // was published as `void` with no loss flag. Failing input:
+    //   uint8_t *f(uint8_t *p, uint8_t v, uint32_t n)
+    //   { for (i = 0; i < (n & 7); ++i) *p++ = v++; return p; }
+    //   ands w8,w2,#7; b.eq end; loop: add w9,w1,#1; subs w8,w8,#1;
+    //   strb w1,[x0],#1; mov w1,w9; b.ne loop; end: ret
+    // f(p, 0, 1) must leave X0 == p + 1, and the output was `void f`.
+    // clang -O1/-O2 emits those same words for the source without
+    // `return p`, so the code does not say which one it was. Never pick a type
+    // there: mark the return ambiguous (Display reports the loss, Recompile
+    // rejects) unless the user declared it.
+    // A writeback that no other instruction reads (`str w1,[x0],#4; ret`) is
+    // different: it only matters to the caller, just like `add x0,x0,#4; ret`,
+    // so it is a result.
+    // Regression: test_x0_writeback_return_inference.
+    if (!out->has_ret_val && !out->ret_is_fp && !out->ret_abi_ambiguous && !out->hfa_count &&
+        eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::FP) {
+      bool result_only = false;
+      bool found = false;
+      if (!find_returned_x0_writeback(arena, *out, &found, &result_only)) return HEX_ERR_OOM;
+      if (found) {
+        out->has_ret_val = true;
+        out->ret_width = 64u;
+        out->ret_abi_ambiguous = !result_only &&
+            eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE;
       }
     }
     // Label the selected FP candidate after installing its roots. Taking
