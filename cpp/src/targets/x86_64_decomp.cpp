@@ -5805,7 +5805,8 @@ HexStatus hex_engine_decompile_x86_64(
     }
   }
 
-  // General fallback: handles 100% of real-world x86-64 functions up to 32 KiB / 4,096 insns.
+  // General fallback: handles modeled x86-64 instructions up to 32 KiB / 4,096 insns.
+  // Fails closed with HEX_ERR_UNSUPPORTED on unmodeled encodings (e.g., AVX/FMA/EVEX/x87/string ops).
   clear_x86_last_output();
   const HexStatus gen_st = try_emit_x86_64_general(
       bytes, byte_len, base_addr, local_name, local_name_len, abi_id);

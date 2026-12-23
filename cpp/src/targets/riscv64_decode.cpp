@@ -476,56 +476,109 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
       return 4u;
     }
 
-    case 0x13u: {  // OP_IMM
+    case 0x13u: {  // OP_IMM (RV64I + Zbb)
       d.kind = HEX_RISCV64_KIND_OP_IMM;
       d.rd = rd;
       d.rs1 = rs1;
-      d.has_imm = 1u;
       if (funct3 == 1u) {
-        if ((w >> 26) != 0u) break;
-        d.imm = static_cast<int64_t>((w >> 20) & 0x3fu);
-        copy_mn(d.mn, "slli");
-        return 4u;
+        const uint32_t hi6 = (w >> 26) & 0x3fu;
+        const uint32_t imm12 = (w >> 20) & 0xfffu;
+        if (hi6 == 0u) {
+          d.has_imm = 1u;
+          d.imm = static_cast<int64_t>((w >> 20) & 0x3fu);
+          copy_mn(d.mn, "slli");
+          return 4u;
+        }
+        // Zbb unary ops (no immediate operand)
+        if (imm12 == 0x600u) { copy_mn(d.mn, "clz"); return 4u; }
+        if (imm12 == 0x601u) { copy_mn(d.mn, "ctz"); return 4u; }
+        if (imm12 == 0x602u) { copy_mn(d.mn, "cpop"); return 4u; }
+        if (imm12 == 0x604u) { copy_mn(d.mn, "sext.b"); return 4u; }
+        if (imm12 == 0x605u) { copy_mn(d.mn, "sext.h"); return 4u; }
+        break;
       }
       if (funct3 == 5u) {
         const uint32_t hi6 = (w >> 26) & 0x3fu;
-        if (hi6 != 0x00u && hi6 != 0x10u) break;
-        d.imm = static_cast<int64_t>((w >> 20) & 0x3fu);
-        copy_mn(d.mn, hi6 == 0x10u ? "srai" : "srli");
-        return 4u;
+        const uint32_t imm12 = (w >> 20) & 0xfffu;
+        if (hi6 == 0x00u || hi6 == 0x10u) {
+          d.has_imm = 1u;
+          d.imm = static_cast<int64_t>((w >> 20) & 0x3fu);
+          copy_mn(d.mn, hi6 == 0x10u ? "srai" : "srli");
+          return 4u;
+        }
+        // Zbb rori (hi6 == 0x18)
+        if (hi6 == 0x18u) {
+          d.has_imm = 1u;
+          d.imm = static_cast<int64_t>((w >> 20) & 0x3fu);
+          copy_mn(d.mn, "rori");
+          return 4u;
+        }
+        // Zbb orc.b (0x287) and RV64 rev8 (0x6b8)
+        if (imm12 == 0x287u) { copy_mn(d.mn, "orc.b"); return 4u; }
+        if (imm12 == 0x6b8u) { copy_mn(d.mn, "rev8"); return 4u; }
+        break;
       }
       static constexpr const char* kImmMn[8] = {
           "addi", nullptr, "slti", "sltiu", "xori", nullptr, "ori", "andi",
       };
+      d.has_imm = 1u;
       d.imm = imm_i;
       copy_mn(d.mn, kImmMn[funct3]);
       return 4u;
     }
 
-    case 0x1bu: {  // OP_IMM_32
+    case 0x1bu: {  // OP_IMM_32 (RV64I + Zba + Zbb)
       d.kind = HEX_RISCV64_KIND_OP_IMM_32;
       d.rd = rd;
       d.rs1 = rs1;
-      d.has_imm = 1u;
       if (funct3 == 0u) {
+        d.has_imm = 1u;
         d.imm = imm_i;
         copy_mn(d.mn, "addiw");
         return 4u;
       }
-      if (funct3 == 1u && funct7 == 0x00u) {
-        d.imm = static_cast<int64_t>((w >> 20) & 0x1fu);
-        copy_mn(d.mn, "slliw");
-        return 4u;
+      if (funct3 == 1u) {
+        const uint32_t hi6 = (w >> 26) & 0x3fu;
+        const uint32_t imm12 = (w >> 20) & 0xfffu;
+        if (funct7 == 0x00u) {
+          d.has_imm = 1u;
+          d.imm = static_cast<int64_t>((w >> 20) & 0x1fu);
+          copy_mn(d.mn, "slliw");
+          return 4u;
+        }
+        // Zba slli.uw (hi6 == 0x02, shamt6)
+        if (hi6 == 0x02u) {
+          d.has_imm = 1u;
+          d.imm = static_cast<int64_t>((w >> 20) & 0x3fu);
+          copy_mn(d.mn, "slli.uw");
+          return 4u;
+        }
+        // Zbb clzw/ctzw/cpopw
+        if (imm12 == 0x600u) { copy_mn(d.mn, "clzw"); return 4u; }
+        if (imm12 == 0x601u) { copy_mn(d.mn, "ctzw"); return 4u; }
+        if (imm12 == 0x602u) { copy_mn(d.mn, "cpopw"); return 4u; }
+        break;
       }
-      if (funct3 == 5u && (funct7 == 0x00u || funct7 == 0x20u)) {
-        d.imm = static_cast<int64_t>((w >> 20) & 0x1fu);
-        copy_mn(d.mn, funct7 == 0x20u ? "sraiw" : "srliw");
-        return 4u;
+      if (funct3 == 5u) {
+        if (funct7 == 0x00u || funct7 == 0x20u) {
+          d.has_imm = 1u;
+          d.imm = static_cast<int64_t>((w >> 20) & 0x1fu);
+          copy_mn(d.mn, funct7 == 0x20u ? "sraiw" : "srliw");
+          return 4u;
+        }
+        // Zbb roriw
+        if (funct7 == 0x30u) {
+          d.has_imm = 1u;
+          d.imm = static_cast<int64_t>((w >> 20) & 0x1fu);
+          copy_mn(d.mn, "roriw");
+          return 4u;
+        }
+        break;
       }
       break;
     }
 
-    case 0x33u: {  // OP (RV64I + RV64M)
+    case 0x33u: {  // OP (RV64I + RV64M + Zba + Zbb)
       d.kind = HEX_RISCV64_KIND_OP;
       d.rd = rd;
       d.rs1 = rs1;
@@ -544,14 +597,39 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
         copy_mn(d.mn, kOp00[funct3]);
         return 4u;
       }
-      if (funct7 == 0x20u && (funct3 == 0u || funct3 == 5u)) {
-        copy_mn(d.mn, funct3 == 0u ? "sub" : "sra");
-        return 4u;
+      if (funct7 == 0x20u) {
+        if (funct3 == 0u) { copy_mn(d.mn, "sub"); return 4u; }
+        if (funct3 == 4u) { copy_mn(d.mn, "xnor"); return 4u; }
+        if (funct3 == 5u) { copy_mn(d.mn, "sra"); return 4u; }
+        if (funct3 == 6u) { copy_mn(d.mn, "orn"); return 4u; }
+        if (funct3 == 7u) { copy_mn(d.mn, "andn"); return 4u; }
+        break;
+      }
+      // Zba sh1add/sh2add/sh3add
+      if (funct7 == 0x10u) {
+        if (funct3 == 2u) { copy_mn(d.mn, "sh1add"); return 4u; }
+        if (funct3 == 4u) { copy_mn(d.mn, "sh2add"); return 4u; }
+        if (funct3 == 6u) { copy_mn(d.mn, "sh3add"); return 4u; }
+        break;
+      }
+      // Zbb min/minu/max/maxu
+      if (funct7 == 0x05u) {
+        if (funct3 == 4u) { copy_mn(d.mn, "min"); return 4u; }
+        if (funct3 == 5u) { copy_mn(d.mn, "minu"); return 4u; }
+        if (funct3 == 6u) { copy_mn(d.mn, "max"); return 4u; }
+        if (funct3 == 7u) { copy_mn(d.mn, "maxu"); return 4u; }
+        break;
+      }
+      // Zbb rol/ror
+      if (funct7 == 0x30u) {
+        if (funct3 == 1u) { copy_mn(d.mn, "rol"); return 4u; }
+        if (funct3 == 5u) { copy_mn(d.mn, "ror"); return 4u; }
+        break;
       }
       break;
     }
 
-    case 0x3bu: {  // OP_32 (RV64I + RV64M)
+    case 0x3bu: {  // OP_32 (RV64I + RV64M + Zba + Zbb)
       d.kind = HEX_RISCV64_KIND_OP_32;
       d.rd = rd;
       d.rs1 = rs1;
@@ -574,7 +652,61 @@ static uint32_t decode_rv32_word(uint32_t w, uint64_t pc, HexRiscv64Decoded& d) 
         copy_mn(d.mn, funct3 == 0u ? "subw" : "sraw");
         return 4u;
       }
+      // Zba add.uw and Zbb zext.h (RV64)
+      if (funct7 == 0x04u) {
+        if (funct3 == 0u) { copy_mn(d.mn, "add.uw"); return 4u; }
+        if (funct3 == 4u && rs2 == 0u) {
+          d.rs2 = kRegNone;
+          copy_mn(d.mn, "zext.h");
+          return 4u;
+        }
+        break;
+      }
+      // Zba sh1add.uw/sh2add.uw/sh3add.uw
+      if (funct7 == 0x10u) {
+        if (funct3 == 2u) { copy_mn(d.mn, "sh1add.uw"); return 4u; }
+        if (funct3 == 4u) { copy_mn(d.mn, "sh2add.uw"); return 4u; }
+        if (funct3 == 6u) { copy_mn(d.mn, "sh3add.uw"); return 4u; }
+        break;
+      }
+      // Zbb rolw/rorw
+      if (funct7 == 0x30u) {
+        if (funct3 == 1u) { copy_mn(d.mn, "rolw"); return 4u; }
+        if (funct3 == 5u) { copy_mn(d.mn, "rorw"); return 4u; }
+        break;
+      }
       break;
+    }
+
+    case 0x2fu: {  // RV64A (AMO: lr/sc/amo*.w/.d)
+      if (funct3 != 2u && funct3 != 3u) break;
+      const uint8_t funct5 = static_cast<uint8_t>((w >> 27) & 0x1fu);
+      const bool is_d = (funct3 == 3u);
+      const char* mn = nullptr;
+      switch (funct5) {
+        case 0x02u:
+          if (rs2 != 0u) break;  // LR requires rs2 == 0
+          mn = is_d ? "lr.d" : "lr.w";
+          break;
+        case 0x03u: mn = is_d ? "sc.d" : "sc.w"; break;
+        case 0x01u: mn = is_d ? "amoswap.d" : "amoswap.w"; break;
+        case 0x00u: mn = is_d ? "amoadd.d" : "amoadd.w"; break;
+        case 0x04u: mn = is_d ? "amoxor.d" : "amoxor.w"; break;
+        case 0x0cu: mn = is_d ? "amoand.d" : "amoand.w"; break;
+        case 0x08u: mn = is_d ? "amoor.d" : "amoor.w"; break;
+        case 0x10u: mn = is_d ? "amomin.d" : "amomin.w"; break;
+        case 0x14u: mn = is_d ? "amomax.d" : "amomax.w"; break;
+        case 0x18u: mn = is_d ? "amominu.d" : "amominu.w"; break;
+        case 0x1cu: mn = is_d ? "amomaxu.d" : "amomaxu.w"; break;
+        default: break;
+      }
+      if (mn == nullptr) break;
+      d.kind = HEX_RISCV64_KIND_AMO;
+      d.rd = rd;
+      d.rs1 = rs1;
+      d.rs2 = (funct5 == 0x02u) ? kRegNone : rs2;
+      copy_mn(d.mn, mn);
+      return 4u;
     }
 
     case 0x0fu: {  // MISC-MEM (FENCE / FENCE.I / PAUSE)
@@ -746,6 +878,7 @@ const char* hex_riscv64_kind_name(uint8_t kind) {
     case HEX_RISCV64_KIND_OP_32: return "op_32";
     case HEX_RISCV64_KIND_SYSTEM: return "system";
     case HEX_RISCV64_KIND_RVC_COMPRESSED: return "rvc_compressed";
+    case HEX_RISCV64_KIND_AMO: return "amo";
     case HEX_RISCV64_KIND_UNKNOWN:
     default:
       return "unknown";

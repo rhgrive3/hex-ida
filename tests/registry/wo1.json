@@ -778,6 +778,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_riscv64_ext_decode_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_sha256_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -795,6 +803,14 @@
     },
     {
       "path": "cpp/tests/test_string_scanner_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_track09_arch_foundations_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [
