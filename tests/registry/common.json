@@ -420,6 +420,7 @@
     },
     {
       "path": "tests/audit-t03-security.test.mjs",
+      "path": "tests/audit-track-01-data-loss.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
