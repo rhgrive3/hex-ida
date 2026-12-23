@@ -51,8 +51,16 @@ if (!pw) {
       await page.goto(`http://127.0.0.1:${server.address().port}/`);
       await page.waitForFunction(() => !!window.__hexUi);
       const done = page.locator('#overlays .sheet:not(.parked) .sheet-done');
-      await done.last().click({ timeout: 4000 }).catch(() => { /* no first-run guide */ });
-      await done.first().waitFor({ state: 'detached', timeout: 4000 }).catch(() => { /* already gone */ });
+      await check(`${name}: REG-UI-GUIDE-ON-DEMAND: open stays available until the guide is requested`, async () => {
+        await page.waitForTimeout(550);
+        assert.equal(await done.count(), 0);
+        await page.locator('#btn-guide').click();
+        await page.locator('#overlays .guide-nav').waitFor();
+      });
+      if (await done.count()) {
+        await done.last().click();
+        await done.first().waitFor({ state: 'detached' });
+      }
 
       await check(`${name}: REG-UI-DESIGN-WELCOME: title and both actions are visible at once`, async () => {
         const boxes = await page.evaluate(() => {
@@ -147,6 +155,77 @@ if (!pw) {
         });
         assert.ok(fit.cut <= 1 && fit.right <= fit.limit + 1 && fit.right <= width, JSON.stringify(fit));
         await head.locator(':scope > :last-child').click();
+      });
+
+      await check(`${name}: REG-UI-LIST-SCROLL: scrolling retains overlapping rows and focus`, async () => {
+        const result = await page.evaluate(async () => {
+          const { VirtualList } = await import('/js/ui/primitives.js');
+          let builds = 0;
+          const list = new VirtualList({
+            items: Array.from({ length: 10000 }, (_, i) => i), rowHeight: 44,
+            renderRow(i) { builds++; return Object.assign(document.createElement('button'), { textContent: String(i) }); },
+          });
+          list.root.style.cssText = 'position:fixed;inset:0;height:400px';
+          document.body.append(list.root);
+          try {
+            const row = i => list.window.querySelector(`[data-virtual-index="${i}"] button`);
+            list.root.scrollTop = 44 * 15;
+            list.render();
+            const retained = row(20);
+            retained.focus({ preventScroll: true });
+            builds = 0;
+            for (let i = 16; i <= 20; i++) { list.root.scrollTop = 44 * i; list.render(); }
+            const forward = builds;
+            for (let i = 19; i >= 15; i--) { list.root.scrollTop = 44 * i; list.render(); }
+            const stable = retained === document.activeElement && row(20) === retained;
+            const backward = builds - forward;
+            const ids = Array.from(list.window.children, n => Number(n.dataset.virtualIndex));
+            list.setItems(['replacement']);
+            return { forward, backward, stable, ids, newText: row(0).textContent };
+          } finally { list.dispose(); list.root.remove(); }
+        });
+        assert.deepEqual([result.forward, result.backward], [5, 5]);
+        assert.ok(result.stable);
+        assert.deepEqual(result.ids, result.ids.map((_, i) => i + 9));
+        assert.equal(result.newText, 'replacement');
+      });
+
+      await check(`${name}: REG-UI-EXPLORER-FILTERS: all filters and sorting fit without sideways scrolling`, async () => {
+        await go('/explorer/functions');
+        const bar = page.locator('.ui-explorer-filter-bar');
+        await bar.locator('select').waitFor();
+        assert.ok(await bar.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+        await bar.locator('.ui-saved-filter-chip').click();
+        assert.equal(await bar.locator('.ui-library-filter-chip').isVisible(), false);
+        await bar.locator('.ui-explorer-filter-chip').first().click();
+        assert.ok(await bar.locator('.ui-library-filter-chip').isVisible());
+      });
+
+      await check(`${name}: REG-UI-IME: intermediate input does not replace the index`, async () => {
+        const field = page.locator('.ui-explorer-controls input[type="search"]');
+        const rows = page.locator('.ui-explorer-content .ui-virtual-row');
+        await rows.first().waitFor();
+        const before = await rows.count();
+        assert.ok(before > 1);
+        await field.evaluate(input => {
+          input.dispatchEvent(new CompositionEvent('compositionstart'));
+          input.value = '未確定';
+          input.dispatchEvent(new InputEvent('input', { isComposing: true }));
+        });
+        await page.waitForTimeout(200);
+        assert.equal(await rows.count(), before);
+        await field.evaluate(input => {
+          input.value = '_apply_damage';
+          input.dispatchEvent(new CompositionEvent('compositionend'));
+        });
+        await page.waitForFunction(() => document.querySelectorAll('.ui-explorer-content .ui-virtual-row').length === 1);
+        assert.match(await rows.first().innerText(), /_apply_damage/);
+      });
+
+      await check(`${name}: REG-UI-DIFF: the file picker is in the empty state`, async () => {
+        await go('/diff');
+        await page.locator('[data-screen="diff"] .ui-empty-state').waitFor();
+        assert.equal(await page.locator('[data-screen="diff"] .ui-empty-state .ui-primary-action').count(), 1);
       });
 
       await check(`${name}: no horizontal page scroll and no page errors`, async () => {

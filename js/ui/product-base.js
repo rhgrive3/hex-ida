@@ -7,7 +7,7 @@ import {
   primaryNavOwner,
 } from './registry.js';
 import {
-  h, uiButton, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
+  h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
   tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { indexRowHeight } from './dense-rows.js';
@@ -1410,6 +1410,10 @@ function rememberQuery(query, app) {
 function goalPresetButton(preset, cls, onClick) {
   const el = uiButton(preset.label || preset.query, { cls, onClick });
   el.dataset.goalPreset = preset.id;
+  if (cls.includes('ui-purpose-chip')) {
+    const glyph = uiIcon('goal-' + preset.id, { size: 18 });
+    if (glyph) el.prepend(glyph);
+  }
   return el;
 }
 
@@ -1444,14 +1448,17 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   const s = screen(text('調べる', 'Investigate'), {
     id: 'investigate',
   });
-  const hero = card(text('何を探しますか？', 'What are you looking for?'), { className: 'ui-investigate-hero' });
+  const hero = card(text('調査対象', 'Search target'), { className: 'ui-investigate-hero' });
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('例: 経験値が増える場所、または「名前」', 'e.g. where XP increases, or “name”');
+  input.placeholder = text('例：経験値が増える場所', 'e.g. where XP increases');
+  input.setAttribute('aria-label', text('調査対象', 'Search target'));
   plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
   submit.type = 'submit';
+  const searchIcon = uiIcon('investigate');
+  if (searchIcon) form.append(searchIcon);
   form.append(input, submit);
   let activePreset = null;
   const setInvestigationInput = (value, preset = null) => {
@@ -2538,6 +2545,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const s = screen(text('索引', 'Explorer'), {
     id: 'explorer',
   });
+  s.root.dataset.scope = scope;
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, scope, (id) => router.navigate('/explorer/' + id + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId: 'ui-explorer-panel', label: text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
@@ -2680,7 +2688,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
   s.body.append(content);
   let disposed = false;
   let virtual = null;
-  let timer = 0;
   let querySerial = 0;
   const fallbackRouteController = routeContext.signal ? null : new AbortController();
   const routeSignal = routeContext.signal || fallbackRouteController.signal;
@@ -3152,7 +3159,11 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (filterMode === 'edited' || filterMode === 'all') void update();
     }
   }) || null) : null;
-  search.addEventListener('input', () => { queryOffset = 0; pendingVirtualState = null; clearTimeout(timer); timer = setTimeout(update, 25); });
+  const cancelSearch = bindIndexSearch(search, () => {
+    queryOffset = 0;
+    pendingVirtualState = null;
+    void update();
+  }, 25);
   update();
   return {
     root: s.root,
@@ -3171,7 +3182,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (typeof unsubStore === 'function') unsubStore();
       queryScope.abort('explorer-disposed');
       fallbackRouteController?.abort('explorer-disposed');
-      clearTimeout(timer);
+      cancelSearch();
       virtual?.dispose();
       scopes.disposeScrollStrip?.();
     },
@@ -5072,12 +5083,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const row = h('div', 'ui-entry-path');
           row.append(h('span', 'ui-entry-kind', ja() ? path.ja : path.en));
           path.nodes.forEach((node, index) => {
-            if (index) row.append(h('span', 'ui-entry-arrow', '→'));
+
             const isSelf = node === addr;
             const step = uiButton(functionName(app, node), { cls: 'ui-secondary-action ui-entry-step' + (isSelf ? ' is-self' : '') });
             if (!isSelf) step.addEventListener('click', () => openAddressTarget(app, router, node));
-            else step.disabled = true;
-            row.append(step);
+            else { step.disabled = true; step.setAttribute('aria-current', 'step'); }
+            if (index) {
+              const link = h('span', 'ui-entry-link');
+              link.append(h('span', 'ui-entry-arrow', '→'), step);
+              row.append(link);
+            } else row.append(step);
           });
           origin.body.append(row);
         }
@@ -5760,8 +5775,13 @@ function renderDiff(app,router,routeContext = {}) {
       try{await app.workspace.diff({signal});if(!signal.aborted&&!routeSignal.aborted)renderContent();}
       catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
+    if (!state) {
+      host.append(emptyState(text('比較するファイル', 'Comparison file'),
+        text('同じ CPU 向けのファイルを選んでください。', 'Choose a file for the same CPU.'),
+        controls, { icon: 'diff' }));
+      return;
+    }
     host.append(controls);
-    if(!state){host.append(emptyState(text('比べるファイルを選んでください','Choose a file to compare with'),text('同じ CPU 向けのファイルどうしを比べます。','Compares files for the same CPU.'),undefined,{icon:'diff'}));return;}
     const counts={same:0,moved:0,changed:0,rewritten:0,new:0,deleted:0,unresolved:0};
     for(const c of state.changes||[])counts[c.changeType]=(counts[c.changeType]||0)+1;
     const summary=card(text('比較結果','Diff summary'));
@@ -5890,6 +5910,13 @@ function decompileNotice(res) {
   summary.setAttribute('aria-label', summaryText);
   summary.title = summaryText;
   summary.append(h('span', 'ui-decompile-notice-text', summaryText));
+  if (partial || warnings.length || fallback) {
+    const compact = h('span', 'ui-notice-compact', warnings.length
+      ? text(`注意 ${warnings.length}`, `! ${warnings.length}`)
+      : partial ? text('一部', 'Partial') : text('簡易', 'Basic'));
+    compact.setAttribute('aria-hidden', 'true');
+    summary.append(compact);
+  }
   disclosure.append(summary);
   for (const line of unique) disclosure.append(h('p', null, line));
   if (warnings.length || res?.status?.reason) {

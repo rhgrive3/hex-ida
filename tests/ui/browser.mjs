@@ -365,6 +365,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     const guide = page.locator('#overlays .sheet:not(.parked)');
     const next = guide.getByRole('button', { name: ja ? '次へ' : 'Next', exact: true });
     const start = guide.getByRole('button', { name: ja ? 'サンプルを開く' : 'Open sample', exact: true });
+    await page.locator('#btn-guide').tap();
     await next.waitFor();
     const first = await next.boundingBox();
     // REG-SAMPLE-COPY: keep the instructions for each step in one short

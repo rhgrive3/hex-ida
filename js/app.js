@@ -385,6 +385,7 @@ export class App {
          canonical UI bootstrap, so this one keeps its own id. */
       open2: $btn('btn-open-welcome'),
       sample: $btn('btn-sample'),
+      guide: $btn('btn-guide'),
       learn: $btn('btn-learn-2'),
       help: $btn('btn-help'),
       more: $btn('btn-more'),
@@ -542,7 +543,9 @@ export class App {
     this.updateChrome();
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
-    if (!this.prefs.guideSeen) {
+    // REG-UI-GUIDE-ON-DEMAND (tests/ui/design-refresh.browser.mjs): on a fresh
+    // profile the delayed sheet covered Open. Only Settings requests a replay.
+    if (this.prefs.guideSeen === false) {
       const scheduleWelcome = () => {
         if (this._lifecycleController?.signal?.aborted) return;
         this._welcomeTimer = setTimeout(() => {
@@ -660,6 +663,7 @@ export class App {
     this.dom.open.addEventListener('click', pick2, listenerOpts);
     if (this.dom.open2) this.dom.open2.addEventListener('click', pick2, listenerOpts);
     this.dom.sample.addEventListener('click', () => this.openSample(), listenerOpts);
+    this.dom.guide?.addEventListener('click', () => showWelcome(this, true), listenerOpts);
     this.dom.learn.addEventListener('click', () => showLearn(this), listenerOpts);
     this.dom.fileInput.addEventListener('change', (e) => {
       const input = /** @type {HTMLInputElement | null} */ (e.target);
@@ -2218,7 +2222,7 @@ export class App {
 
     const kicker = document.createElement('span');
     kicker.className = 'auto-hud-kicker';
-    kicker.textContent = pick('自動解析', 'Auto-analysis');
+    kicker.textContent = pick('索引', 'Index');
 
     const textEl = document.createElement('span');
     textEl.id = 'st-auto-text';

@@ -90,13 +90,34 @@
     right: var(--ui-space-3);
     top: var(--ui-omnibox-top, calc(var(--ui-safe-top, 0px) + 104px));
   }
-  .product-ui-ready .ui-explorer-filter-bar {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
+  /* Keep the three collection filters together. Library visibility and
+     sorting share the second line even at 320px. */
+  .product-ui-ready .ui-explorer-filter-bar:not(.ui-explorer-class-tree-bar) {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
   }
-  .product-ui-ready .ui-explorer-filter-bar::-webkit-scrollbar { display: none; }
+  .product-ui-ready .ui-explorer-filter-chip {
+    grid-column: span 2;
+    min-width: 0;
+    white-space: normal;
+    font-size: .8125rem;
+    line-height: 1.35;
+    padding-inline: 3px;
+  }
+  .product-ui-ready .ui-library-filter-chip { grid-column: span 3; }
+  .product-ui-ready .ui-explorer-sort { grid-column: 4 / -1; min-width: 0; width: 100%; }
+  .product-ui-ready .ui-explorer-controls .ui-scope,
+  .product-ui-ready .ui-workspace-head .ui-tab {
+    padding-inline: 8px;
+    font-size: .875rem;
+    min-width: 44px;
+  }
+  .product-ui-ready .ui-investigate-hero.ui-card { padding: 0; }
+  .product-ui-ready .ui-investigate-hero .ui-goal-form { padding-left: 10px; }
+  .product-ui-ready .ui-investigate-hero .ui-goal-form > .ui-primary-action { padding-inline: 14px; }
+  .product-ui-ready .ui-investigate-hero .ui-suggestion { padding-inline: 10px; }
+  .product-ui-ready .ui-investigate-hero .ui-purpose-chip { gap: 7px; }
+  .product-ui-ready .ui-investigate-hero .ui-purpose-chip::after { display: none; }
   .product-ui-ready .ui-command-go { display: none; }
   .product-ui-ready .ui-global-command { font-size: 16px; }
   .product-ui-ready .ui-route-host input,
@@ -179,7 +200,7 @@
     padding-left: max(var(--ui-space-6), var(--ui-safe-left));
     padding-right: max(var(--ui-space-6), var(--ui-safe-right));
   }
-  .product-ui-ready .ui-investigate-hero { padding: var(--ui-space-8); }
+  .product-ui-ready .ui-investigate-hero.ui-card { padding: 0; }
   .product-ui-ready .ui-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .product-ui-ready .ui-card-grid > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   .product-ui-ready .ui-graph-host,

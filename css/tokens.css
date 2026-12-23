@@ -1,33 +1,34 @@
 :root {
-  --ui-bg: #f4f7f6;
+  --ui-bg: #f5f6fa;
   --ui-surface: #ffffff;
-  --ui-surface-2: #edf2f0;
-  --ui-surface-3: #e0e8e5;
-  --ui-text: #0e1a17;
-  --ui-text-muted: #52605b;
-  --ui-border: #d3dcd8;
-  --ui-accent: #0b7a5e;
-  --ui-accent-strong: #075743;
-  --ui-accent-soft: #dcf3eb;
+  --ui-surface-2: #eff2f9;
+  --ui-surface-3: #e3e8f4;
+  --ui-text: #192237;
+  --ui-text-muted: #556078;
+  --ui-border: #d9dfeb;
+  --ui-accent: #4657cc;
+  --ui-accent-strong: #3444ac;
+  --ui-accent-soft: #e8edff;
   --ui-danger: #a33d36;
   --ui-warning: #8a661d;
   --ui-confirmed: #176448;
   --ui-likely: #7a5c18;
   --ui-unverified: #606a66;
   --ui-contradicted: #9e3e3a;
-  --ui-code-bg: #0c1412;
-  --ui-code-text: #e7eeeb;
+  --ui-code-bg: #121827;
+  --ui-code-text: #e3e9fb;
+  --ui-mono: "SFMono-Regular", "Cascadia Mono", Menlo, "Liberation Mono", monospace;
   /* The instrument frame (file row, navigation, status strip, welcome): the
      same dark ink in both themes, so the code always sits in one frame. */
-  --hex-ink: #0b1412;
-  --hex-ink-2: #14211e;
-  --hex-ink-3: #1e2f2a;
-  --hex-ink-line: #2a3e38;
-  --hex-ink-text: #eaf4f0;
-  --hex-ink-muted: #9db1a9;
-  --hex-signal: #4fe3b2;
+  --hex-ink: #101420;
+  --hex-ink-2: #1c2336;
+  --hex-ink-3: #293149;
+  --hex-ink-line: #35415e;
+  --hex-ink-text: #f3f6ff;
+  --hex-ink-muted: #b2bdd6;
+  --hex-signal: #a6b6ff;
   /* A solid control: the one main action, and whatever is chosen. */
-  --hex-solid: #0e1a17;
+  --hex-solid: #4354c7;
   --hex-solid-text: #ffffff;
 
   --ui-space-1: 4px;
@@ -45,12 +46,12 @@
   --ui-font-lg: 1.25rem;
   --ui-font-xl: clamp(1.5rem, 2vw, 2rem);
   --ui-line: 1.55;
-  --ui-radius-sm: 4px;
-  --ui-radius-md: 6px;
-  --ui-radius-lg: 8px;
+  --ui-radius-sm: 7px;
+  --ui-radius-md: 9px;
+  --ui-radius-lg: 12px;
   --ui-shadow: 0 12px 36px rgb(10 26 20 / 0.10);
   --ui-touch: 44px;
-  --ui-content: 1120px;
+  --ui-content: 1040px;
   --ui-inspector: 360px;
 
   --ui-z-base: 0;
@@ -72,18 +73,18 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --hex-solid: #e9f2ee;
-    --hex-solid-text: #0b1412;
-    --ui-bg: #090e0d;
-    --ui-surface: #101816;
-    --ui-surface-2: #17221f;
-    --ui-surface-3: #21302b;
-    --ui-text: #e9f2ee;
-    --ui-text-muted: #a3b3ad;
-    --ui-border: #283833;
-    --ui-accent: #4fdcae;
-    --ui-accent-strong: #8eefcd;
-    --ui-accent-soft: #10352b;
+    --hex-solid: #acbbff;
+    --hex-solid-text: #101420;
+    --ui-bg: #10131e;
+    --ui-surface: #191f2f;
+    --ui-surface-2: #20283b;
+    --ui-surface-3: #2d3650;
+    --ui-text: #e9edff;
+    --ui-text-muted: #afbbd5;
+    --ui-border: #343e56;
+    --ui-accent: #a6b6ff;
+    --ui-accent-strong: #c7d1ff;
+    --ui-accent-soft: #27335e;
     --ui-danger: #ef9993;
     --ui-warning: #dfc078;
     --ui-confirmed: #75d1ad;
@@ -94,18 +95,18 @@
 }
 
 :root[data-theme="dark"] {
-  --hex-solid: #e9f2ee;
-  --hex-solid-text: #0b1412;
-  --ui-bg: #090e0d;
-  --ui-surface: #101816;
-  --ui-surface-2: #17221f;
-  --ui-surface-3: #21302b;
-  --ui-text: #e9f2ee;
-  --ui-text-muted: #a3b3ad;
-  --ui-border: #283833;
-  --ui-accent: #4fdcae;
-  --ui-accent-strong: #8eefcd;
-  --ui-accent-soft: #10352b;
+  --hex-solid: #acbbff;
+  --hex-solid-text: #101420;
+  --ui-bg: #10131e;
+  --ui-surface: #191f2f;
+  --ui-surface-2: #20283b;
+  --ui-surface-3: #2d3650;
+  --ui-text: #e9edff;
+  --ui-text-muted: #afbbd5;
+  --ui-border: #343e56;
+  --ui-accent: #a6b6ff;
+  --ui-accent-strong: #c7d1ff;
+  --ui-accent-soft: #27335e;
   --ui-danger: #ef9993;
   --ui-warning: #dfc078;
   --ui-confirmed: #75d1ad;

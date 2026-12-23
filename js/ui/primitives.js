@@ -19,6 +19,25 @@ export function plainTextInput(input, { enterKeyHint = 'done' } = {}) {
   return input;
 }
 
+// REG-UI-IME: rebuilding a virtual list on each conversion candidate lost
+// the user's place (tests/ui/design-refresh.browser.mjs). Some keyboards
+// send a final input after compositionend, others send only compositionend.
+export function bindIndexSearch(field, run, delay) {
+  let timer;
+  let composing = false;
+  const cancel = () => clearTimeout(timer);
+  const schedule = () => {
+    cancel();
+    timer = setTimeout(run, delay); // clock-ok: debounce typing in the index
+  };
+  field.addEventListener('compositionstart', () => { composing = true; cancel(); });
+  field.addEventListener('compositionend', () => { composing = false; schedule(); });
+  field.addEventListener('input', event => {
+    if (!composing && !event.isComposing) schedule();
+  });
+  return cancel;
+}
+
 const isJa = () => {
   const rootLang = uiRoot()?.lang;
   if (rootLang) return String(rootLang).toLowerCase().startsWith('ja');
@@ -56,8 +75,8 @@ const REASONS = {
     'This address is outside any executable region.',
   ],
   'evidence-store-unavailable': [
-    'この関数には、まだ表示できる根拠がありません。「調べる」で目的を入力すると、根拠が集まります。',
-    'There is no evidence for this function yet. Enter a goal in Investigate to collect evidence.',
+    '「調べる」で目的を入力してください。',
+    'Enter a goal in Investigate.',
   ],
   'evidence-target-invalid': [
     '根拠を探す対象が正しくありません。',
@@ -296,6 +315,9 @@ export function screen(title, { subtitle, actions, id } = {}) {
   const head = h('header', 'ui-screen-head');
   const copy = h('div', 'ui-screen-head-copy');
   const heading = h('h1', 'ui-screen-title', title);
+  // The same glyph identifies a destination in navigation and on its page.
+  const glyph = lineIcon(id === 'finding' ? 'results' : id, { size: 23, cls: 'ui-screen-icon' });
+  if (glyph) heading.prepend(glyph);
   copy.append(heading);
   if (subtitle) copy.append(h('p', 'ui-screen-subtitle', subtitle));
   head.append(copy);
@@ -739,24 +761,26 @@ export class VirtualList {
       }
       return;
     }
-    this.first = first; this.last = last;
-    this._lastTranslateY = translateY;
-    const frag = document.createDocumentFragment();
-    for (let index = first; index < last; index++) {
-      const row = this.renderRow(sourceItem(this.items, index), index);
-      const item = h('div', 'ui-virtual-row');
-      item.setAttribute('role', 'listitem');
-      item.dataset.virtualIndex = String(index);
-      if (!item.id) item.id = `ui-virtual-row-${index}`;
-      item.style.height = this.rowHeight + 'px'; // virtualization geometry
-      if (row.style) row.style.height = '100%';
-      item.append(row);
-      frag.append(item);
+    // REG-UI-LIST-SCROLL (tests/ui/design-refresh.browser.mjs): a one-row
+    // scroll rebuilt the entire window and moved keyboard focus. Keep only
+    // the overlap of two windows on the same source. setItems invalidates it.
+    const start = Math.max(first, this.first ?? last);
+    const end = Math.min(last, this.last ?? first);
+    const overlap = start < end && this.window.childElementCount === this.last - this.first;
+    if (overlap) {
+      for (let i = this.first; i < start; i++) this.window.firstElementChild.remove();
+      for (let i = this.last; i > end; i--) this.window.lastElementChild.remove();
+      if (first < start) this.window.prepend(this._rows(first, start));
+      if (last > end) this.window.append(this._rows(end, last));
+    } else {
+      this.window.replaceChildren(this._rows(first, last));
     }
-    this.window.replaceChildren(frag);
+    this.first = first;
+    this.last = last;
+    this._lastTranslateY = translateY;
     this.window.style.transform = `translateY(${translateY}px)`; // virtualization geometry
 
-    if (Number.isInteger(focusedIndex)) {
+    if (Number.isInteger(focusedIndex) && document.activeElement !== active) {
       const replacement = this.window.querySelector?.(`[data-virtual-index="${focusedIndex}"]`);
       if (replacement) {
         let target = null;
@@ -777,6 +801,22 @@ export class VirtualList {
         this.root.focus({ preventScroll: true });
       }
     }
+  }
+
+  _rows(first, last) {
+    const frag = document.createDocumentFragment();
+    for (let index = first; index < last; index++) {
+      const row = this.renderRow(sourceItem(this.items, index), index);
+      const item = h('div', 'ui-virtual-row');
+      item.setAttribute('role', 'listitem');
+      item.dataset.virtualIndex = String(index);
+      item.id = `ui-virtual-row-${index}`;
+      item.style.height = this.rowHeight + 'px'; // virtualization geometry
+      if (row.style) row.style.height = '100%';
+      item.append(row);
+      frag.append(item);
+    }
+    return frag;
   }
 
   /** Bring a row into view; 'auto' leaves the list alone when the row is already visible. */

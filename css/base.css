@@ -9,6 +9,7 @@ html.product-ui-ready body {
 }
 
 html.product-ui-ready body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", "Noto Sans CJK JP", sans-serif;
   min-height: 100svh;
   min-height: 100dvh;
   overscroll-behavior-x: none;
@@ -27,7 +28,7 @@ html.product-ui-ready body {
 .product-ui-ready :focus-visible { outline: 3px solid color-mix(in srgb, var(--ui-accent) 70%, transparent); outline-offset: 2px; }
 .product-ui-ready [hidden] { display: none !important; }
 
-.product-ui-ready .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+.product-ui-ready .mono { font-family: var(--ui-mono); }
 
 @media (prefers-reduced-motion: reduce) {
   .product-ui-ready *,

@@ -50,11 +50,11 @@ const STRINGS = {
     'btn.clear': '解除',
 
     /* ── 空の画面 ── */
-    'empty.title': 'プログラムの中身を読む',
-    'empty.text': 'ファイルは外部に送信しません。\n再開できるよう端末内に一時保存します。',
+    'empty.title': 'バイナリ解析',
+    'empty.text': 'ファイルは端末内に一時保存し、外部に送信しません。',
     'empty.raw': '生バイナリ',
     'empty.pseudo': '疑似C（ARM64）',
-    'empty.drop': 'ドロップでも開けます',
+    'empty.drop': 'ファイルをここにドロップして開く',
     'empty.firstTime': '',
 
     /* ── 列見出し ── */
@@ -473,8 +473,8 @@ const STRINGS = {
     'btn.copy': 'Copy',
     'btn.clear': 'Clear',
 
-    'empty.title': 'See inside a program',
-    'empty.text': 'Files are never uploaded.\nThey are cached on this device so you can resume.',
+    'empty.title': 'Binary analysis',
+    'empty.text': 'Files are cached on this device and never uploaded.',
     'empty.raw': 'Raw binary',
     'empty.pseudo': 'Pseudo-C (ARM64)',
     'empty.drop': 'You can also drop a file here',

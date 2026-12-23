@@ -10,6 +10,18 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const ICONS = Object.freeze({
+  'goal-hp': [['path', { d: 'M12 21 4 13C-2 6 7 1 12 7c5-6 14-1 8 6z' }]],
+  'goal-attack': [['path', { d: 'm8 13 9-9 4-1-1 4-9 9M5 11l8 8M4 20l5-5m-6 4 2 2' }]],
+  'goal-damage': [['path', { d: 'M13 2 4 14h7l-1 8 10-13h-8z' }]],
+  'goal-money': [['circle', { cx: 9, cy: 14, r: 6 }], ['path', { d: 'M10 6a6 6 0 1 1 8 9m-9-3v4' }]],
+  'goal-battle-money': [['path', { d: 'M4 7h15v13H4a1 1 0 0 1-1-1V6q0-2 2-2h12M21 11h-6v5h6z' }]],
+  'goal-item': [['path', { d: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7 5l9 5' }]],
+  'goal-score': [['path', { d: 'M4 20v-8h4v8m2 0V4h4v16m2 0V9h4v11' }]],
+  'goal-medal': [['circle', { cx: 12, cy: 9, r: 6 }], ['path', { d: 'm8 14-1 8 5-3 5 3-1-8' }]],
+  'goal-ads': [['path', { d: 'M3 9h5l12-5v15L8 14H3zM6 14l2 6h3l-2-5M8 9v5' }]],
+  'goal-purchase': [['path', { d: 'M5 7h14l2 14H3zM9 10V6a3 3 0 0 1 6 0v4' }]],
+  'goal-cooldown': [['circle', { cx: 12, cy: 14, r: 8 }], ['path', { d: 'M10 2h4M12 6V2m6 6 2-2m-8 8 3-4' }]],
+  'goal-speed': [['path', { d: 'M3 18a10 10 0 1 1 18 0zM12 15l5-6M5 13h1m6-7v1m-5 1 1 1' }]],
   investigate: [['circle', { cx: 10.5, cy: 10.5, r: 6 }], ['path', { d: 'M15 15l5 5' }]],
   code: [['path', { d: 'M8.5 7L3.5 12l5 5' }], ['path', { d: 'M15.5 7l5 5-5 5' }], ['path', { d: 'M13.5 4.5l-3 15' }]],
   explorer: [['path', { d: 'M9 6.5h11M9 12h11M9 17.5h11' }], ['circle', { cx: 4.75, cy: 6.5, r: 1.1 }], ['circle', { cx: 4.75, cy: 12, r: 1.1 }], ['circle', { cx: 4.75, cy: 17.5, r: 1.1 }]],

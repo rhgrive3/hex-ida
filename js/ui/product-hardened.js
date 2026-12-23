@@ -5,7 +5,7 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
+import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu, toast } from '../ui.js';
 
@@ -605,7 +605,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (detailId) {
         const claim = claims[0];
         if (!claim) {
-          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('現在の解析結果の中に、この結果はありません。', 'This claim is not present in the current snapshot.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
+          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('一覧から選び直してください。', 'Choose a finding from the list.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
           return;
         }
         const site = claimCodeSite(app, claim);
@@ -686,7 +686,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           const index = indexSummary(app);
           disposables.push(index);
           host.replaceChildren(index.root, emptyState(
-            text('目的別の解析はまだです', 'Goal analysis has not run'),
+            text('目的別の解析', 'Goal analysis'),
             text('HPや攻撃力などの手がかりを探します。', 'Look for goals such as HP and attack.'),
             run, { icon:'results' },
           ));
@@ -793,6 +793,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   for (const button of scopes.querySelectorAll('button')) button.classList.add('ui-scope');
   const search = h('input', 'ui-search-field');
   search.type = 'search';
+  plainTextInput(search, { enterKeyHint: 'search' });
   search.placeholder = text('文字列を検索', 'Search strings');
   search.setAttribute('aria-label', text('文字列を検索', 'Search strings'));
   search.value = meta?.restoredState?.query ?? route.query.get('q') ?? '';
@@ -802,7 +803,6 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   const host = tabPanel(scopes, 'ui-explorer-content');
   s.body.append(host);
   let disposed = false;
-  let timer = 0;
   let queryController = null;
   let virtual = null;
 
@@ -920,7 +920,10 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     }
   };
 
-  search.addEventListener('input', () => { pendingVirtualState = null; clearTimeout(timer); timer = setTimeout(run, 120); });
+  const cancelSearch = bindIndexSearch(search, () => {
+    pendingVirtualState = null;
+    void run();
+  }, 120);
   run();
   return {
     root:s.root,
@@ -929,7 +932,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       if (virtual) virtual.restoreState(state?.virtual);
       else pendingVirtualState = state?.virtual ?? null;
     },
-    dispose:() => { disposed = true; clearTimeout(timer); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
+    dispose:() => { disposed = true; cancelSearch(); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
   };
 }
 
