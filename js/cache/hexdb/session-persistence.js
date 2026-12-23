@@ -21,7 +21,41 @@
 
 import { EMPTY_NOTES } from '../../names.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
-import { applyStackMapKey } from './stack-map-key.js';
+
+export const STACK_MAP_KEY_RE = /^((?:0x[0-9a-f]+|\d+))(?::(sp|fp)(?::(-?(?:0x[0-9a-f]+|\d+)))?)?$/i;
+
+export function parseSignedIntOrHex(raw) {
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^-0x[0-9a-f]+$/i.test(s)) {
+    const n = -Number(s.slice(1));
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  if (/^(?:0x[0-9a-f]+|-?\d+)$/i.test(s)) {
+    const n = Number(s);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
+export function applyStackMapKey(k, v) {
+  const m = STACK_MAP_KEY_RE.exec(k);
+  if (!m) return v;
+  const out = { ...v };
+  if ((out.funcVa == null || String(out.funcVa).trim() === '') && (out.fnVa == null || String(out.fnVa).trim() === '')) {
+    out.funcVa = m[1];
+  }
+  if (out.fpRel === undefined && m[2]) {
+    out.fpRel = m[2].toLowerCase() === 'fp';
+  }
+  if (out.spOffset == null && out.offset == null && m[3] != null) {
+    const parsedOff = parseSignedIntOrHex(m[3]);
+    if (parsedOff !== null) out.spOffset = parsedOff;
+  }
+  return out;
+}
 
 export const SESSION_SHARD = 'session_state';
 export const SESSION_SCHEMA_VERSION = 1;

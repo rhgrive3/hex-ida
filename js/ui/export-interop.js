@@ -1,5 +1,5 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { applyStackMapKey } from '../cache/hexdb/stack-map-key.js';
+import { applyStackMapKey } from '../cache/hexdb/session-persistence.js';
 /*
  * Track 10 (§9.3 / §10.2 / §15.1): Export / Import Interoperability Module.
  *
