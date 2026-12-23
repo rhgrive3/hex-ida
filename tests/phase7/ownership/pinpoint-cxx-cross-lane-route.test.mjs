@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { BASE, HEAD, LANE, githubWorkflow, ownershipLaneTrace, runOwnershipLane } from '../../ci/support/ownership-lane.mjs';
 
 import { CROSS_LANE_ROUTES, validateCrossLaneInventory } from '../../../tools/validation/phase7/cross-lane-inventory.mjs';
 import { loadManifest, validateFiles } from '../../../tools/validation/phase7-ownership.mjs';
@@ -59,35 +59,29 @@ test('real-game integration declares evaluation paths exactly and rejects unrela
     assert.throws(() => validateCrossLaneInventory(integration,[...actual,path]), /unexpected foreign paths/);
   }
   assert.throws(() => validateCrossLaneInventory(`${integration}-extra`,actual),/no exact Phase 7/);
-  for (const file of ['.circleci/config.yml','.github/workflows/phase7-ownership.yml']) {
-    const source = readFileSync(new URL(`../../../${file}`,import.meta.url),'utf8');
-    assert.ok(source.includes(integration));
+  for (const via of [LANE, githubWorkflow(7)]) {
+    assert.ok(ownershipLaneTrace(7, integration, via).includes(`cross-lane-inventory.mjs --branch "${integration}"`));
   }
 });
 
-function routeBlock(file, start, end) {
-  const text = readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
-  const first = text.indexOf(start);
-  assert.ok(first >= 0, `missing route ${start}`);
-  const last = text.indexOf(end, first + start.length);
-  assert.ok(last > first, `missing route terminator ${end}`);
-  return text.slice(first, last);
-}
-
-test('CircleCI C++ route validates the exact base/head inventory and canonical owned subset', () => {
-  const route = routeBlock('.circleci/config.yml', `              ${branch})`, '              perf/index-repeated-semantic-lookups)');
-  assert.ok(route.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-  for (const argument of ['--branch "$CIRCLE_BRANCH"', '--base-sha "$OWNERSHIP_BASE_SHA"', '--head-sha "$OWNERSHIP_HEAD_SHA"']) {
+test('shared lane C++ route validates the exact base/head inventory and canonical owned subset', () => {
+  const route = ownershipLaneTrace(7, branch);
+  const inventory = route.indexOf('node tools/validation/phase7/cross-lane-inventory.mjs');
+  assert.ok(inventory >= 0);
+  for (const argument of [`--branch "${branch}"`, `--base-sha "${BASE}"`, `--head-sha "${HEAD}"`]) {
     assert.ok(route.includes(argument), `missing exact inventory argument ${argument}`);
   }
-  assert.ok(route.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
+  const validator = route.indexOf('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"');
+  assert.ok(validator > inventory, 'the complete inventory is validated before its projection');
+  assert.ok(!ownershipLaneTrace(7, `${branch}-similar`).includes('cross-lane-inventory.mjs'), 'a lookalike must take the default route');
 });
 
 test('GitHub Actions C++ route validates the exact base/head inventory and canonical owned subset', () => {
-  const route = routeBlock('.github/workflows/phase7-ownership.yml', `          elif [[ "$HEAD_REF" == "${branch}" ]]; then`, '          elif [[ "$HEAD_REF" == "codex/agy-issue-followup-20260918" ]]; then');
+  const route = ownershipLaneTrace(7, branch, githubWorkflow(7));
   assert.ok(route.includes('node tools/validation/phase7/cross-lane-inventory.mjs'));
-  for (const argument of ['--branch "$HEAD_REF"', '--base-sha "$BASE_SHA"', '--head-sha "$HEAD_SHA"']) {
+  for (const argument of [`--branch "${branch}"`, `--base-sha "${BASE}"`, `--head-sha "${HEAD}"`]) {
     assert.ok(route.includes(argument), `missing exact inventory argument ${argument}`);
   }
-  assert.ok(route.includes('node tools/validation/phase7-ownership.mjs --files-json "$FILES_JSON"'));
+  assert.ok(route.includes('node tools/validation/phase7-ownership.mjs --files-json "PROJECTED"'));
+  assert.equal(runOwnershipLane(7, branch, { via: githubWorkflow(7), fail: 'cross-lane-inventory.mjs' }).status, 1, 'an undeclared foreign path must fail');
 });

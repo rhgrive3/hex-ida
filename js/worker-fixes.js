@@ -1,13 +1,9 @@
 'use strict';
 
 /*
- * Compatibility hardening loaded after worker-legacy.js.  Keeping the large
- * worker body byte-for-byte intact makes this patch reviewable while replacing
- * only the three audited entry points.
+ * Production search, memory xrefs and discovery for the classic worker.
  */
 
-const __legacyRunSearch = runSearch;
-const __legacyGuessFunctions = guessFunctions;
 const __activeGuessEpochByReq = new Map();
 // Guard ID: lane2-worker-fixes-002 — keep __activeGuessEpochByReq strictly keyed
 // by requestKey(epoch, requestId) so a bare requestId (e.g. "0:req") cannot
@@ -36,8 +32,8 @@ const __allAscii = (u8) => {
 /* Issue #287: text search must search the bytes that are actually stored in
  * the binary.  ASCII keeps the legacy case-insensitive behaviour; non-ASCII is
  * exact UTF-8 so Japanese/emoji remain byte-accurate across chunk boundaries. */
-runSearch = async function runSearchHardened(args) {
-  if (!args || args.kind !== 'text') return __legacyRunSearch(args);
+async function runSearchHardened(args) {
+  if (!args || args.kind !== 'text') return runSearch(args);
   const region = regions.get(args.regionId);
   if (!region) throw new Error('Unknown region.');
   const results = [];
@@ -101,7 +97,7 @@ runSearch = async function runSearchHardened(args) {
     await yieldToQueue();
   }
   return { results, scanned, capped, cancelled: false };
-};
+}
 
 function __clearPages(pageOf, pageAt) {
   pageOf.fill(null);
@@ -116,6 +112,10 @@ function __controlBoundary(w) {
 function __writesLowReg(w) {
   const K = Words.KIND;
   const kind = Words.classifyWord(w);
+  if (Words.writesFpDestination(w, kind)) return false;
+  // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PLDL1KEEP must preserve x0.
+  if (kind === K.OTHER && (Words.isPrefetchImmediate(w) || Words.isPrefetchLiteral(w) ||
+      Words.isPrefetchUnscaled(w) || Words.isPrefetchRegister(w))) return false;
   return !new Set([
     K.NOP, K.CONDBR, K.CMP, K.BRANCH, K.CALL, K.INDCALL,
     K.RET, K.STORE, K.SYS, K.TRAP,
@@ -127,10 +127,9 @@ const __XREF_PAIR_WINDOW = Number.MAX_SAFE_INTEGER;
 /* Canonical xref target identity (#5872): bigint, non-negative safe integer,
  * or exact integer numeric string. Structured values must never reach
  * BigInt()'s ToPrimitive: a malformed request gets a hard error instead of
- * aliasing a canonical address and leaking xref evidence. Classic scripts
- * share the worker global scope, so later findXrefs overrides reuse this. */
+ * aliasing a canonical address and leaking xref evidence. */
 // Guard ID: #5872 / lane2-worker-fixes-001 — reject -0 and '-0' directly so
-// standalone loads match worker-xref-target-identity-fix.js.
+// the same parser protects all production xref paths.
 // Failing input: -0 or '-0' -> expected throw 'Invalid xref target.'.
 function canonicalAddress(value) {
   if (typeof value === 'bigint') {
@@ -151,9 +150,9 @@ function canonicalAddress(value) {
 
 /* Issue #289: ADRP provenance is local to an uninterrupted definition/use
  * chain.  Register redefinitions and CFG/call boundaries invalidate it. */
-findXrefs = async function findXrefsHardened({ regionId, target, limit, requestId, epoch }) {
-  const region = regions.get(regionId);
+async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, region = regions.get(regionId), entryKills = null) {
   if (!region) throw new Error('Unknown region.');
+  const Words = globalThis.Words;
   const want = canonicalAddress(target);
   const cap = Math.min(Number(limit) || 2000, 2000);
   const total = Number(region.size);
@@ -162,24 +161,34 @@ findXrefs = async function findXrefsHardened({ regionId, target, limit, requestI
   const pageAt = new Int32Array(32); pageAt.fill(-1);
   let index = 0, pos = 0;
 
+  const pushHit = (byteOff, pc, kind) => {
+    out.push({ row:byteOff / 4, addr:pc, kind });
+    return out.length >= cap;
+  };
+
   while (pos < total && out.length < cap) {
-    if (cancelled(requestId, epoch)) return { results: out, cancelled: true, capped: false };
+    if (cancelled(requestId, epoch)) return { results:out, cancelled:true, capped:false };
     const blk = await readRange(region.fileOffset + BigInt(pos), Math.min(1024 * 1024, total - pos));
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
     const dv = new DataView(blk.buffer, blk.byteOffset, words * 4);
+
     for (let i = 0; i < words; i++, index++) {
       const w = dv.getUint32(i * 4, true);
       const byteOff = pos + i * 4;
       const pc = region.vmAddr + BigInt(byteOff);
       const direct = Words.wordTarget(w, pc);
-      if (direct != null && direct === want) {
-        out.push({ row: byteOff / 4, addr: pc, kind: Words.classifyWord(w) === Words.KIND.LITERAL ? 'load' : 'branch' });
-        if (out.length >= cap) break;
+      if (direct != null && direct === want && pushHit(byteOff, pc, Words.classifyWord(w) === Words.KIND.LITERAL ? 'load' : 'branch')) break;
+
+      const loopKills = entryKills?.get(pc);
+      if (loopKills) {
+        for (const reg of loopKills) {
+          pageOf[reg] = null;
+          pageAt[reg] = -1;
+        }
       }
 
-      /* Never carry an address materialisation through another CFG path or a
-       * call. This intentionally prefers a missed xref to an invented one. */
+      /* Preserve worker-fixes.js control-boundary semantics exactly. */
       if (__controlBoundary(w)) {
         __clearPages(pageOf, pageAt);
         continue;
@@ -191,24 +200,16 @@ findXrefs = async function findXrefsHardened({ regionId, target, limit, requestI
           pageOf[rel.reg] = rel.value;
           pageAt[rel.reg] = index;
         }
-        if (!rel.page && rel.value === want) {
-          out.push({ row: byteOff / 4, addr: pc, kind: 'address' });
-          if (out.length >= cap) break;
-        }
+        if (!rel.page && rel.value === want && pushHit(byteOff, pc, 'address')) break;
         continue;
       }
 
+      /* Preserve the pre-existing ADRP+ADD/ordinary unsigned-offset route. */
       const pair = Words.pairedOffset(w);
       let propagated = -1;
       if (pair && pageOf[pair.rn] != null && index - pageAt[pair.rn] <= __XREF_PAIR_WINDOW) {
         const full = BigInt.asUintN(64, pageOf[pair.rn] + pair.imm);
-        if (full === want) {
-          out.push({
-            row: byteOff / 4, addr: pc,
-            kind: pair.load ? 'load' : pair.store ? 'store' : 'address',
-          });
-          if (out.length >= cap) break;
-        }
+        if (full === want && pushHit(byteOff, pc, pair.load ? 'load' : pair.store ? 'store' : 'address')) break;
         if (!pair.load && !pair.store && !pair.prefetch) {
           if (pair.rd < 31) {
             pageOf[pair.rd] = full;
@@ -221,7 +222,33 @@ findXrefs = async function findXrefsHardened({ regionId, target, limit, requestI
         }
       }
 
-      if (__writesLowReg(w)) {
+      const mem = Words.memoryAccess(w);
+      if (mem && !pair && !mem.indexed && mem.disp != null &&
+          pageOf[mem.base] != null && index - pageAt[mem.base] <= __XREF_PAIR_WINDOW) {
+        const first = mem.mode === 'post' ? pageOf[mem.base] : BigInt.asUintN(64, pageOf[mem.base] + mem.disp);
+        const hitKind = mem.rmw ? 'rmw' : mem.load ? 'load' : 'store';
+        if (first === want && pushHit(byteOff, pc, hitKind)) break;
+        if (mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0) {
+          const second = BigInt.asUintN(64, first + BigInt(mem.elementSize));
+          if (second === want && pushHit(byteOff, pc, hitKind)) break;
+        }
+      }
+      if (mem) {
+        if (mem.load && !mem.vector && mem.pair && mem.reg2 != null && mem.reg2 < 31) {
+          pageOf[mem.reg2] = null;
+          pageAt[mem.reg2] = -1;
+        }
+        if ((mem.mode === 'pre' || mem.mode === 'post') && mem.base != null && mem.base < 31) {
+          pageOf[mem.base] = null;
+          pageAt[mem.base] = -1;
+        }
+        if (mem.statusReg != null && mem.statusReg < 31) {
+          pageOf[mem.statusReg] = null;
+          pageAt[mem.statusReg] = -1;
+        }
+      }
+
+      if (!mem?.vector && __writesLowReg(w)) {
         const d = w & 31;
         if (d < 31 && d !== propagated) {
           pageOf[d] = null;
@@ -229,12 +256,13 @@ findXrefs = async function findXrefsHardened({ regionId, target, limit, requestI
         }
       }
     }
+
     pos += words * 4;
     scanProgress(requestId, epoch, pos, total, out.length);
     await yieldToQueue();
   }
-  return { results: out, cancelled: false, capped: out.length >= cap };
-};
+  return { results:out, cancelled:false, capped:out.length >= cap };
+}
 
 function __mappedDataAddress(slice, addr, codeRegion) {
   if (addr == null) return false;
@@ -338,7 +366,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const relocatedBranchSites = slice?.info?.filetype === 1 ? arm64ObjectBranchRelocationSites(slice.info, region) : null;
   const imageBase = slice && slice.info ? slice.info.textVM : null;
-  const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Set();
+  const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Map();
   const exactMetadata = __addressBitmap(region);
   const directBranches = [];
   const unwind = __addressBitmap(region);
@@ -459,25 +487,6 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       } catch { /* malformed Objective-C metadata is not evidence */ }
     }
 
-    // Some Darwin metadata/vtable layouts store 32-bit offsets from the
-    // image base rather than field-relative displacements. __DATA_CONST,__const
-    // is immutable linker/runtime metadata, but arbitrary 32-bit words in it
-    // are still only candidates. Promote them below only when the code stream
-    // independently proves a fresh boundary after an indirect branch or trap.
-    for (const r of slice.regions || []) {
-      if (r.segment !== '__DATA_CONST' || r.section !== '__const' ||
-          r.size <= 0n || r.size > 32n * 1024n * 1024n) continue;
-      try {
-        const buf = await readMeta(r.fileOffset, Number(r.size));
-        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-        for (let p = 0; p + 4 <= buf.byteLength; p += 4) {
-          const target = imageBase + BigInt(dv.getUint32(p, true));
-          if (target >= lo && target < hi && !(target & 3n)) imageRelativeCodeCandidates.add(target);
-        }
-      } catch { /* malformed metadata is not evidence */ }
-      if (cancelled(requestId, epoch)) break;
-    }
-
     // Apple runtimes frequently store code references as signed 32-bit
     // offsets relative to the metadata field. Treat them as candidates only;
     // the code scan below must independently confirm an actual boundary.
@@ -487,13 +496,28 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       const relativeMetadata = sec === '__constg_swiftt' || sec.startsWith('__swift5_') ||
         (sec === '__const' && (r.segment === '__TEXT' || r.segment === '__DATA_CONST'));
       if (!relativeMetadata) continue;
+      // REG-WORKER-PROVENANCE (worker-fixes-hardening.test.mjs): Darwin
+      // __DATA_CONST,__const may also hold raw image offsets. Track table
+      // adjacency within each section and repeated targets across sections
+      // while reading the same words, without rescanning vtables or metadata.
+      const imageOffsets = sec === '__const' && r.segment === '__DATA_CONST';
       try {
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        let previous = null;
         for (let p = 0; p + 4 <= buf.byteLength; p += 4) {
           const delta = dv.getInt32(p, true);
           const target = r.vmAddr + BigInt(p) + BigInt(delta);
           if (target >= lo && target < hi && !(target & 3n)) relativeCodeCandidates.add(target);
+          if (!imageOffsets) continue;
+          const address = imageBase + BigInt(delta >>> 0);
+          if (address < lo || address >= hi || (address & 3n)) {
+            previous = null;
+            continue;
+          }
+          if (previous !== null) imageRelativeCodeCandidates.set(previous, true);
+          imageRelativeCodeCandidates.set(address, previous !== null || imageRelativeCodeCandidates.has(address));
+          previous = address;
         }
       } catch { /* malformed metadata is not evidence */ }
       if (cancelled(requestId, epoch)) break;
@@ -859,8 +883,18 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       structured.add(target);
     }
   }
-  for (const target of imageRelativeCodeCandidates) {
-    if (indirectTerminalStarts.has(target) || trapTerminalStarts.has(target)) structured.add(target);
+  // A BR immediately before a lone raw offset cannot double as independent
+  // evidence. Earlier field-relative and validated vtable entries stay intact.
+  for (const [target, layoutBacked] of imageRelativeCodeCandidates) {
+    if (!indirectTerminalStarts.has(target)) {
+      if (trapTerminalStarts.has(target)) structured.add(target);
+      continue;
+    }
+    if (layoutBacked || exactMetadata.has(target) || unwind.has(target) ||
+        directCalls.has(target) || prologues.has(target) || tailCalls.has(target) ||
+        indirectThunkStarts.has(target) || repeatedThunkStarts.has(target) ||
+        repeatedDirectTailStarts.has(target) || exceptionLandingPads.has(target) ||
+        denseAddressLeafStarts.has(target)) structured.add(target);
   }
   return { data, structured, exactMetadata, directBranches, trapPeriodicGroups, trapStrideGroups, adrpReturnGroups, ehFrameRanges, exceptionLandingPads, interiorFrameSetups, denseAddressLeafStarts, unwind, directCalls, prologues, terminalStarts, indirectTerminalStarts, conditionalTargets, tailCalls, indirectThunkStarts, repeatedThunkStarts, repeatedDirectTailStarts, incomplete: metadataIncomplete, truncationReason: metadataTruncationReason };
 }
@@ -883,9 +917,9 @@ function __minBigInt(a, b) { return a < b ? a : b; }
  */
 async function __budgetedLegacyGuessFunctions(args) {
   const region = regions.get(args.regionId);
-  if (!region || region.size <= __FUNCTION_DIRECT_BYTES) return __legacyGuessFunctions(args);
+  if (!region || region.size <= __FUNCTION_DIRECT_BYTES) return guessFunctions(args);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === args.regionId));
-  if (!slice) return __legacyGuessFunctions(args);
+  if (!slice) return guessFunctions(args);
 
   const cap = Math.min(Number(args.limit) || 400_000, 400_000);
   const originalRegions = slice.regions;
@@ -893,46 +927,36 @@ async function __budgetedLegacyGuessFunctions(args) {
   let incomplete = false;
   let truncationReason = null;
 
-  try {
-    for (let coreStart = 0n; coreStart < region.size && merged.size < cap; coreStart += __FUNCTION_CHUNK_BYTES) {
-      if (cancelled(args.requestId, args.epoch)) return { starts: new BigUint64Array(0), cancelled: true };
-      const coreEnd = __minBigInt(region.size, coreStart + __FUNCTION_CHUNK_BYTES);
-      const scanStart = coreStart > __FUNCTION_CHUNK_OVERLAP ? coreStart - __FUNCTION_CHUNK_OVERLAP : 0n;
-      const scanEnd = __minBigInt(region.size, coreEnd + __FUNCTION_CHUNK_OVERLAP);
-      const temp = {
-        ...region,
-        id: region.id + ':fn:' + coreStart.toString(16),
-        fileOffset: region.fileOffset + scanStart,
-        vmAddr: region.vmAddr + scanStart,
-        size: scanEnd - scanStart,
-      };
-      const tempSlice = { ...slice, regions: [...originalRegions, temp] };
-      regions.set(temp.id, temp);
-      slices.push(tempSlice);
-      let part;
-      try {
-        part = await __legacyGuessFunctions({ ...args, regionId: temp.id, limit: cap });
-      } finally {
-        regions.delete(temp.id);
-        const tempIdx = slices.indexOf(tempSlice);
-        if (tempIdx >= 0) slices.splice(tempIdx, 1);
-      }
-      if (!part || part.cancelled) return part || { starts: new BigUint64Array(0), cancelled: true };
+  for (let coreStart = 0n; coreStart < region.size && merged.size < cap; coreStart += __FUNCTION_CHUNK_BYTES) {
+    if (cancelled(args.requestId, args.epoch)) return { starts: new BigUint64Array(0), cancelled: true };
+    const coreEnd = __minBigInt(region.size, coreStart + __FUNCTION_CHUNK_BYTES);
+    const scanStart = coreStart > __FUNCTION_CHUNK_OVERLAP ? coreStart - __FUNCTION_CHUNK_OVERLAP : 0n;
+    const scanEnd = __minBigInt(region.size, coreEnd + __FUNCTION_CHUNK_OVERLAP);
+    const temp = {
+      ...region,
+      id: region.id + ':fn:' + coreStart.toString(16),
+      fileOffset: region.fileOffset + scanStart,
+      vmAddr: region.vmAddr + scanStart,
+      size: scanEnd - scanStart,
+    };
+    const tempSlice = { ...slice, regions: [...originalRegions, temp] };
+    // REG-WORKER-SCOPE (worker-fixes-hardening.test.mjs): publishing
+    // code:fn:0 used to overwrite and delete a real region with that id.
+    const part = await guessFunctions(
+      { ...args, regionId:temp.id, limit:cap }, { region:temp, slice:tempSlice });
+    if (!part || part.cancelled) return part || { starts: new BigUint64Array(0), cancelled: true };
 
-      const lo = region.vmAddr + coreStart;
-      const hi = region.vmAddr + coreEnd;
-      for (const addr of part.starts || []) {
-        if (addr >= lo && addr < hi) merged.add(addr);
-        if (merged.size >= cap) break;
-      }
-      if (part.complete === false || part.capped) {
-        incomplete = true;
-        truncationReason ||= part.truncationReason || part.completeness?.reason || 'candidate-memory-budget';
-      }
-      await yieldToQueue();
+    const lo = region.vmAddr + coreStart;
+    const hi = region.vmAddr + coreEnd;
+    for (const addr of part.starts || []) {
+      if (addr >= lo && addr < hi) merged.add(addr);
+      if (merged.size >= cap) break;
     }
-  } finally {
-    // original slice.regions is never mutated
+    if (part.complete === false || part.capped) {
+      incomplete = true;
+      truncationReason ||= part.truncationReason || part.completeness?.reason || 'candidate-memory-budget';
+    }
+    await yieldToQueue();
   }
 
   const list = Array.from(merged).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -1014,7 +1038,7 @@ async function __precollectDataPointers(region, slice, requestId, epoch) {
   return out;
 }
 
-guessFunctions = async function guessFunctionsHardened(args) {
+async function guessFunctionsHardened(args) {
   const region = regions.get(args.regionId);
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === args.regionId));
   const reqEpoch = args.epoch ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined);
@@ -1244,4 +1268,4 @@ guessFunctions = async function guessFunctionsHardened(args) {
       }
     }
   }
-};
+}

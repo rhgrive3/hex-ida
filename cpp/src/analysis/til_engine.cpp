@@ -337,10 +337,10 @@ bool try_lookup_with_priority_flags(
 // Locate TypeDesc entry matching `tid` inside a live slot.
 // Supports both implicit dense indexing (local_tid == 0 -> tid_base + i)
 // and explicit/sparse TIDs (local_tid != 0 -> remap_tid(slot, local_tid)).
-const uint8_t* find_type_in_slot(uint32_t slot_id, uint16_t tid) {
+const uint8_t* find_type_in_slot(uint32_t slot_id, uint16_t tid, bool* duplicate = nullptr) {
   if (!is_slot_live(slot_id)) return nullptr;
   const MountedTilSlot& slot = g_til.slots[slot_id];
-  if (slot.header.type_count == 0u) return nullptr;
+  const uint8_t* match = nullptr;
 
   for (uint32_t i = 0u; i < slot.header.type_count; ++i) {
     const uint8_t* tp = slot.data + slot.type_desc_off + i * 12u;
@@ -355,14 +355,20 @@ const uint8_t* find_type_in_slot(uint32_t slot_id, uint16_t tid) {
       resolved_tid = remap_tid(slot, raw_local_tid);
     }
     if (resolved_tid == tid) {
-      return tp;
+      if (!duplicate) return tp;
+      if (match) {
+        *duplicate = true;
+        return match;
+      }
+      match = tp;
     }
   }
-  return nullptr;
+  return match;
 }
 
 bool lookup_ext_layout_size(const MountedTilSlot& slot, uint16_t tid,
-                            uint32_t* out_total_size, uint16_t* out_member_count) {
+                            uint32_t* out_total_size, uint16_t* out_member_count,
+                            const uint8_t** members = nullptr) {
   if ((slot.header.flags & HEX_TIL_FLAG_HAS_EXT_CHUNK) == 0u || slot.header.ext_chunk_off == 0u) return false;
   const uint32_t base = slot.header.ext_chunk_off;
   if (base > slot.len || slot.len - base < 8u) return false;
@@ -377,6 +383,7 @@ bool lookup_ext_layout_size(const MountedTilSlot& slot, uint16_t tid,
   if (!checked_add_u32(enum_defs_off, enum_defs_bytes, &layouts_off)) return false;
   if (!checked_add_u32(layouts_off, layout_defs_bytes, &defs_end)) return false;
   if (defs_end > slot.len) return false;
+  const uint8_t* found = nullptr;
   for (uint32_t i = 0u; i < layout_count; ++i) {
     const uint8_t* lp = slot.data + layouts_off + i * 12u;
     const uint16_t raw_tid = read_u16_le(lp + 0u);
@@ -384,10 +391,19 @@ bool lookup_ext_layout_size(const MountedTilSlot& slot, uint16_t tid,
     if (mapped == tid) {
       if (out_member_count) *out_member_count = read_u16_le(lp + 2u);
       if (out_total_size) *out_total_size = read_u32_le(lp + 4u);
-      return true;
+      if (!members) return true;
+      // REG-TIL-FIELD: duplicate layouts are not evidence for a member.
+      if (found) return false;
+      uint32_t start = 0u;
+      if (!checked_add_u32(base, read_u32_le(lp + 8u), &start) ||
+          start < defs_end || start > slot.len ||
+          read_u16_le(lp + 2u) > (slot.len - start) / 16u) return false;
+      found = slot.data + start;
     }
   }
-  return false;
+  if (!found) return false;
+  *members = found;
+  return true;
 }
 
 }  // namespace
@@ -1092,6 +1108,58 @@ bool TilView::lookup_selector(
     HexTilSigRecord64* out_rec,
     uint32_t slot_mask) const {
   return lookup_selector(reinterpret_cast<const uint8_t*>(key), len, out_rec, slot_mask);
+}
+
+bool TilView::lookup_struct_field(TilTypeId tid, const char* name, uint32_t name_len,
+                                  uint32_t offset, TilField* out) const {
+  if (!out || !name || !name_len || tid < TIL_CORE_MIN || tid == TIL_TYPE_INVALID) return false;
+  for (int s = 3; s >= 0; --s) {
+    const uint32_t sid = static_cast<uint32_t>(s);
+    if (!has_slot(sid)) continue;
+    bool duplicate = false;
+    const uint8_t* tp = find_type_in_slot(sid, tid, &duplicate);
+    if (!tp) continue;
+    const MountedTilSlot& slot = g_til.slots[sid];
+    // Same slot priority as lookup_type. Never mix a type and a lower slot's layout.
+    if (duplicate || read_u16_le(tp) != HEX_TYPE_KIND_STRUCT ||
+        !string_equals_pool(slot.data, slot.header.str_pool_off, slot.str_pool_end,
+                            read_u32_le(tp + 8u), reinterpret_cast<const uint8_t*>(name), name_len))
+      return false;
+    uint32_t total = 0u;
+    uint16_t count = 0u;
+    const uint8_t* members = nullptr;
+    if (!lookup_ext_layout_size(slot, tid, &total, &count, &members) || offset >= total) return false;
+    const uint8_t* match = nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t* m = members + i * 16u;
+      const uint32_t start = read_u32_le(m);
+      const uint32_t size = read_u16_le(m + 12u);
+      if (!size || start >= total || size > total - start) return false;
+      if (start == offset) match = m;
+    }
+    if (!match || match[14] || match[15]) return false;
+    const uint32_t size = read_u16_le(match + 12u);
+    const HexTypeId type = remap_hex_type(slot, read_u32_le(match + 4u));
+    if (hex_type_is_none(type) || hex_type_base_til(type) == TIL_TYPE_UNKNOWN) return false;
+    const uint32_t str = slot.header.str_pool_off;
+    const uint32_t noff = read_u32_le(match + 8u);
+    if (!validate_nul_string(slot.data, str, slot.str_pool_end, noff)) return false;
+    const uint8_t* field = slot.data + str + noff;
+    uint32_t len = 0;
+    while (field[len]) ++len;
+    if (!len) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t* m = members + i * 16u;
+      if (m == match) continue;
+      const uint32_t start = read_u32_le(m);
+      if (start < offset + size && start + read_u16_le(m + 12u) > offset) return false;
+      if (string_equals_pool(slot.data, str, slot.str_pool_end, read_u32_le(m + 8u), field, len))
+        return false;
+    }
+    *out = {reinterpret_cast<const char*>(field), len, type, size, total};
+    return true;
+  }
+  return false;
 }
 
 bool TilView::lookup_type(TilTypeId tid, HexTypeRecord* out_rec) const {

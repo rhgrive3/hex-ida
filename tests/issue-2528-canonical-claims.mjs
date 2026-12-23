@@ -104,4 +104,25 @@ for (const row of report.value) {
   const detail = await loadCanonicalClaims(queries, snapshot, row.claimId);
   assert.equal(detail.value[0].source, row.source, 'every link must open the selected row');
 }
+
+// REG-AUTO-STRUCTURE: closing the overview used to lose every anonymous
+// observation. Keep existing result IDs and never promote imported verdicts.
+app.autoReport = { report:{
+  results:[{title:'Existing',addr:1n,claimId:'structure-0'}],
+  structuralLeads:[{addr:2n,structuralOnly:true,verdict:'confirmed',confidence:1,
+    reasons:[{code:'threshold-coefficient'}]}],
+} };
+const reopened = await loadCanonicalClaims(queries, snapshot);
+assert.equal(reopened.value.length,2);
+assert.equal(reopened.value[0].claimId,'structure-0');
+const observation = reopened.value[1];
+assert.notEqual(observation.claimId,'structure-0');
+assert.equal(observation.verdict,'unverified');
+assert.equal(observation.confidence,0);
+assert.equal(observation.source.reasons[0].code,'threshold-coefficient');
+assert.equal((await loadCanonicalClaims(queries,snapshot,observation.claimId)).value[0].address,2n);
+app.autoReport = { report:{structuralLeads:[{addr:{},structuralOnly:true,reasons:[]}, {addr:2n}]} };
+const invalidLeads = await loadCanonicalClaims(queries,snapshot);
+assert.equal(invalidLeads.completeness,'partial');
+assert.deepEqual(invalidLeads.value,[]);
 console.log('issue #2528 canonical claims authority regression passed');

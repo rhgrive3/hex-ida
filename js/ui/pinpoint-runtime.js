@@ -330,6 +330,11 @@ export function createPinpointWorkerClient({
       // Worker creation can synchronously abort/remove the queue head.
       if (entry.signal?.aborted || queue[0] !== entry) continue;
       queue.shift();
+      if (entry.prepareOnly) {
+        entry.cleanup();
+        entry.resolve();
+        continue;
+      }
       activeEntry = entry;
       try {
         activeWorker.postMessage({
@@ -351,7 +356,14 @@ export function createPinpointWorkerClient({
   };
 
   return {
-    run({ addr, rows, options = {}, signal = null }) {
+    // REG-PINPOINT-COLD-START (#10138, tests/pinpoint-ui-runtime.mjs).
+    // Queue the readiness wait under the same startup watchdog and disposal
+    // rules as real work. Never post a dummy analysis to the worker.
+    prepare(signal) {
+      if (workerReady) return Promise.resolve();
+      return this.run({ addr: undefined, rows: undefined, signal }, true);
+    },
+    run({ addr, rows, options = {}, signal = null }, prepareOnly = false) {
       if (disposed) return Promise.reject(abortError({ reason: 'pinpoint-worker-disposed' }));
       if (signal?.aborted) return Promise.reject(abortError(signal));
       clearIdleTimer();
@@ -363,6 +375,7 @@ export function createPinpointWorkerClient({
           addr,
           rows,
           options,
+          prepareOnly,
           signal,
           resolve,
           reject,
@@ -568,6 +581,7 @@ export function makePinpointAnalyzer(
     }
   }
 
+  let bootFailed = false;
   const analyzer = async (addr, end, options = {}) => {
     const rawBudget = options?.perFunctionBudgetMs === undefined
       ? DEFAULT_PER_FUNCTION_BUDGET_MS
@@ -594,7 +608,7 @@ export function makePinpointAnalyzer(
         }, budgetMs);
       }
 
-      const shouldUseWorker = !!workerClient
+      const shouldUseWorker = !!workerClient && !bootFailed
         && options?.useWorker !== false
         && (options?.rows != null || typeof app?.backend?.fetchChunk === 'function');
 
@@ -691,6 +705,19 @@ export function makePinpointAnalyzer(
       linked.dispose();
     }
   };
+
+  if (legacyArm64 && workerClient && typeof app?.backend?.fetchChunk === 'function') {
+    analyzer.prepareWorker = async (_addr, _end, options) => {
+      if (bootFailed || options?.useWorker === false) return;
+      try { await workerClient.prepare(options?.signal); }
+      catch (error) {
+        if (!error?.pinpointWorkerFallback) throw error;
+        // The module failed to load. Use the ordinary local fallback for
+        // this overview instead of repeating the cold start per function.
+        bootFailed = true;
+      }
+    };
+  }
 
   analyzer.dispose = () => {
     if (!disposeController.signal.aborted) {

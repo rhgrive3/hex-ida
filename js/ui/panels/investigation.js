@@ -1,4 +1,4 @@
-import { groupReportRows, reportPreset, reportSections } from '../auto-report-view.js';
+import { groupReportRows, reportPreset, reportSections, structuralReason } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -37,8 +37,6 @@ const REASON_LABELS = {
   'caller-name':['呼び元の名前が一致', 'Caller name match'],
   'calls-match':['有力候補を呼ぶ', 'Calls a candidate'],
   'called-by-match':['有力候補から呼ばれる', 'Called by a candidate'],
-  'threshold-coefficient':['閾値表の係数から整数を計算（用途は未確認）', 'Computes an integer using a threshold-table coefficient (purpose unverified)'],
-  'threshold-input-return':['呼び出し後の結果レジスタが閾値表の検索キーになる（用途は未確認）', 'Result register after call feeds a threshold-table lookup (purpose unverified)'],
   'increase-shape':['加算して書き戻す形（対象は未特定）', 'Adds and writes back (target not identified)'],
   'crypto-const':['暗号定数を参照', 'References crypto constant'],
   'size-penalty':['関数が大きい', 'Large function'],
@@ -62,7 +60,7 @@ function safeAddrHex(value) {
 }
 function reasonLabel(code) {
   const entry = Object.hasOwn(REASON_LABELS, code) ? REASON_LABELS[code] : null;
-  return entry ? pick(entry[0], entry[1]) : String(code ?? '');
+  return entry ? pick(entry[0], entry[1]) : structuralReason(code, pick) || String(code ?? '');
 }
 
 export function formatCandidateReason(reason) {
@@ -466,12 +464,17 @@ function fieldLabel(target) {
 // REG-GOAL-LEAD-NOISE (tests/ui/investigation-candidate-presentation.test.mjs):
 // 40 members of one matching class can fill the sheet. Popularity and score
 // penalties add no evidence of purpose. Keep unfamiliar or mixed evidence visible.
-function candidateGroup(candidate) {
+function candidateGroup(candidate, explicitLabel) {
   if (candidate.contradictions?.length || candidate.evidenceIds?.length
       || (candidate.verdict && candidate.verdict !== VERDICT.NONE && candidate.verdict !== VERDICT.AMBIGUOUS)) return 'main';
   if (candidate.structuralOnly) return 'structure';
   if (!Array.isArray(candidate.reasons)) return 'main';
   const codes = candidate.reasons.map(reason => typeof reason === 'string' ? reason : reason?.code);
+  // REG-DISTINCT-LABELS (tests/ui/investigation-candidate-presentation.test.mjs):
+  // a dozen references to the same label must not crowd out mixed evidence.
+  // For a quoted label the references themselves are what was requested.
+  if (!explicitLabel && codes.includes('string-ref') && codes.every(code =>
+    ['string-ref', 'popular', 'size-penalty', 'vendor'].includes(code))) return 'references';
   return codes.some(code => code === 'class-owner' || code === 'name-match')
       && codes.every(code => ['class-owner', 'name-match', 'popular', 'size-penalty', 'vendor'].includes(code))
     ? 'names' : 'main';
@@ -480,17 +483,20 @@ function candidateGroup(candidate) {
 // REG-LEAD-PREVIEW (tests/ui/investigation-candidate-presentation.test.mjs):
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
-function appendCandidateList(host, app, candidates, open) {
-  const groups = { main:[], names:[], structure:[] };
+function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false } = {}) {
+  const groups = { main:[], names:[], structure:[], references:[] };
   const entries = candidates.map(candidate => {
-    const group = candidateGroup(candidate);
+    const group = candidateGroup(candidate, explicitLabel);
     const rank = groups.main.length + 1;
     const tag = candidate.structuralOnly ? pick('構造候補', 'Structural lead')
-      : group === 'names' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
+      : group !== 'main' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
     const name = functionLabel(app, candidate.addr);
     const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
-    const sub = [safeAddrHex(candidate.addr), reasons].filter(Boolean).join(' · ');
+    const hint = candidate.bodyHint === 'numeric-store'
+      ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
+    const sub = [safeAddrHex(candidate.addr), reasons, hint].filter(Boolean).join(' · ');
     const entry = {
+      preview: !!hint || (candidate.structuralOnly && !!reasons),
       text: [name, sub].join(' ').normalize('NFC').toLowerCase(),
       row: () => tapRow(tag ? `${tag} ${name}` : name, {
         sub, right:'›', onTap:() => open(candidate.addr, candidate, 'pseudocode'),
@@ -505,11 +511,20 @@ function appendCandidateList(host, app, candidates, open) {
     return result;
   };
   const original = el('div');
-  const visible = groups.main.length ? groups.main
-    : [...groups.names.splice(0, 1), ...groups.structure.splice(0, 1)];
+  // REG-AUTO-STRUCTURE (tests/ui/investigation-candidate-presentation.test.mjs):
+  // forty text hits could bury a single explained observation. Preview one
+  // per group, without assigning a rank or duplicating filter results.
+  const preview = items => {
+    const index = items.findIndex(item => item.preview);
+    if (index < 0 && groups.main.length) return [];
+    return items.splice(Math.max(0, index), 1);
+  };
+  const visible = [...groups.main.slice(0, 3), ...preview(groups.names), ...groups.references.splice(0, 1),
+    ...(showStructure ? groups.structure.splice(0) : preview(groups.structure)), ...groups.main.slice(3)];
   if (visible.length) original.append(rows(visible));
   for (const [items, label] of [
     [groups.names, pick('名前の一致', 'Name matches')],
+    [groups.references, pick('文字列の参照のみ', 'Text references only')],
     [groups.structure, pick('構造からの候補', 'Structural leads')],
   ]) {
     if (!items.length) continue;
@@ -669,7 +684,16 @@ export function showCandidates(app, goal) {
     });
 
     if (!functionCandidates.length) {
-      if (answerField || jumpAddress == null) {
+      // REG-FREE-TERM (tests/ui/investigation-candidate-presentation.test.mjs):
+      // An unrecognized phrase can be just one text term, not a behavior.
+      // Report a miss only for the current scan, not the entire file.
+      if (!answerField && jumpAddress == null && goal.free && goal.query?.userPhrase &&
+          !goal.query.action && !goal.query.event && goal.extraTerms?.length === 1 &&
+          result.ranked?.matchedStrings?.length === 0) {
+        const term = clipDetail(goal.extraTerms[0].word);
+        host.append(para(pick(`調べた範囲に「${term}」と一致する文字列はありません。対象の名前を指定してください。`,
+          `No text matched “${term}” in the scanned data. Try the name of the object.`)));
+      } else if (answerField || jumpAddress == null) {
         host.append(para(answerField
           ? pick('関数候補一覧は0件です。フィールドのアクセス箇所は上の項目から調べられます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
@@ -677,7 +701,9 @@ export function showCandidates(app, goal) {
       return;
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
-    appendCandidateList(host, app, functionCandidates, openCandidateFunction);
+    appendCandidateList(host, app, functionCandidates, openCandidateFunction, {
+      explicitLabel:!!goal.literalLabel,
+    });
   }).catch((error) => {
     progress.done();
     if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
@@ -787,7 +813,7 @@ export function showOverview(app) {
           sub:address != null ? `${functionLabel(app, address)} · ${safeAddrHex(address)} · ${verdictLabel(verdict)}` : verdictLabel(verdict),
           right:address != null ? '›' : '',
           disabled:address == null,
-          onTap:address != null ? () => openFunction(app, sheet, address) : null,
+          onTap:address != null ? () => openFunction(app, sheet, address, 'pseudocode') : null,
         }));
       }
       parent.append(rows);
@@ -815,7 +841,13 @@ export function showOverview(app) {
       host.append(el('div', 'sec-title', pick('見つかった手がかり', 'Notable evidence')));
       appendFindings(host, findings.main);
     }
-    let hasLeads = false;
+    const structural = (report.structuralLeads ?? []).filter(row =>
+      row?.structuralOnly && navigableAddress(row.addr) != null);
+    if (structural.length) {
+      host.append(el('div', 'sec-title', pick('構造からの候補', 'Structural leads')));
+      appendCandidateList(host, app, structural, address => openFunction(app, sheet, address), { showStructure:true });
+    }
+    let hasLeads = structural.length > 0;
     for (const [key, label] of reportSections(pick)) {
       const count = goals[key].length + findings[key].length;
       if (!count) continue;

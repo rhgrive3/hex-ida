@@ -12,14 +12,14 @@ function notifyWasmCancellation() {
   for (const notify of pendingWasmInit) notify();
 }
 
-function isWasmEngineRequested() {
+function allowWasm() {
   const g = globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__;
-  if (g != null) return String(g).trim().toLowerCase() === 'wasm';
+  if (g != null) return String(g).trim().toLowerCase() !== 'js';
   const proc = globalThis.process;
   if (proc && proc.env && proc.env.HEX_ENGINE != null) {
-    return String(proc.env.HEX_ENGINE).trim().toLowerCase() === 'wasm';
+    return String(proc.env.HEX_ENGINE).trim().toLowerCase() !== 'js';
   }
-  return false;
+  return true;
 }
 
 function requestKey(epoch, requestId) {
@@ -101,9 +101,30 @@ async function handleTask(msg) {
     self.postMessage({ t: 'progress', id, epoch, requestId, done, all, hits });
   };
 
+  let bridge = null;
+  if (allowWasm() && globalThis.Words && typeof globalThis.Words.initWasmBridge === 'function') {
+    let notify;
+    const cancelled = new Promise((resolve) => {
+      notify = () => { if (checkCancelled()) resolve(undefined); };
+    });
+    pendingWasmInit.add(notify);
+    try {
+      bridge = await Promise.race([
+        Promise.resolve().then(() => globalThis.Words.initWasmBridge()).catch(() => null),
+        cancelled,
+      ]);
+    } finally {
+      pendingWasmInit.delete(notify);
+    }
+    if (checkCancelled()) {
+      self.postMessage({ t: 'res', id, epoch, requestId, ok: true, result: { cancelled: true } });
+      return;
+    }
+  }
   let result;
   if (t === 'scanStage1') {
     result = await globalThis.HexScanCore.scanStage1Chunk({
+      bridge,
       file: msg.file,
       region: msg.region,
       chunkStart: msg.chunkStart,
@@ -114,26 +135,8 @@ async function handleTask(msg) {
       onProgress,
     });
   } else if (t === 'scanProgramChunk') {
-    if (isWasmEngineRequested() && globalThis.Words && typeof globalThis.Words.initWasmBridge === 'function') {
-      let notify;
-      const cancelled = new Promise((resolve) => {
-        notify = () => { if (checkCancelled()) resolve(undefined); };
-      });
-      pendingWasmInit.add(notify);
-      try {
-        await Promise.race([
-          Promise.resolve().then(() => globalThis.Words.initWasmBridge()).catch(() => null),
-          cancelled,
-        ]);
-      } finally {
-        pendingWasmInit.delete(notify);
-      }
-      if (checkCancelled()) {
-        self.postMessage({ t: 'res', id, epoch, requestId, ok: true, result: { cancelled: true } });
-        return;
-      }
-    }
     result = await globalThis.HexScanCore.scanProgramChunk({
+      bridge,
       file: msg.file,
       region: msg.region,
       chunkStart: msg.chunkStart,
@@ -153,6 +156,7 @@ async function handleTask(msg) {
     });
   } else if (t === 'scanShapesChunk') {
     result = await globalThis.HexScanCore.scanValueShapesChunk({
+      bridge,
       file: msg.file,
       region: msg.region,
       chunkStart: msg.chunkStart,

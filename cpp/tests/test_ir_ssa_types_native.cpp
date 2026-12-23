@@ -502,6 +502,45 @@ const uint32_t kPhiProg[] = {
 };
 constexpr uint32_t kPhiProgLen = sizeof(kPhiProg) / sizeof(kPhiProg[0]);
 
+// REG-SSA-MEM-PHI: use the same call IDs in a memory join and a real
+// register join. Only the latter relates the types of the two results.
+void test_memory_phi_is_not_a_value_join() {
+  using namespace hex::decompiler::ir;
+  for (auto cls : {REG_CLASS_MEM, REG_CLASS_GP}) {
+    SsaHarness h;
+    IrInst insts[4]{};
+    for (auto& ins : insts) {
+      ins.reg_class = REG_CLASS_GP;
+      ins.width = 64u;
+      ins.src0 = ins.src1 = ins.src2 = kNoVal;
+    }
+    insts[0].op = insts[1].op = OP_CALL;
+    insts[2].op = OP_MEM_LOAD;
+    insts[2].src0 = 0u;
+    insts[2].width = 32u;
+    insts[2].mem_bytes = 4u;
+    insts[3].op = OP_PHI;
+    insts[3].reg_class = cls;
+    insts[3].slot = cls == REG_CLASS_MEM ? kSlotMemToken : kSlotX0;
+    insts[3].phi_cnt = 2u;
+    PhiArg args[] = {{0u, 0u}, {1u, 1u}};
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = 4u;
+    fn.num_blocks = 3u;
+    fn.phi_args = args;
+    fn.num_phi_args = 2u;
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(map.type_of(0u).kind == TypeKind::PTR);
+    const auto expected = cls == REG_CLASS_MEM ? TypeKind::UNKNOWN : TypeKind::PTR;
+    assert(map.type_of(1u).kind == expected && map.type_of(3u).kind == expected);
+    ++g_checks;
+  }
+}
+
 void test_phi_join_and_bidirectional_propagation() {
   hex_engine_user_ctx_reset();
   UserDecompileContext& uctx = hex::decompiler::get_user_decompile_context();
@@ -1773,6 +1812,59 @@ void test_neg_does_not_narrow_shared_fp_conversion_input() {
   }
 }
 
+// REG-SSA-MIXED-SIGN. LDR and LDRS* share a storage width but have
+// different extension semantics. The storage type must not depend on order.
+void test_mixed_integer_pointees() {
+  struct Pair { uint32_t u, s; const char* elem; };
+  for (const Pair& p : {Pair{0x39400001u, 0x39802002u, "uint8_t"},
+                        Pair{0x79400001u, 0x79801002u, "uint16_t"},
+                        Pair{0xB9400001u, 0xB9800802u, "uint32_t"}}) {
+    for (bool reverse : {false, true}) {
+      const uint32_t prog[] = {reverse ? p.s : p.u, reverse ? p.u : p.s,
+                               0x8B010040u, enc_ret()};  // add x0, x2, x1
+      SsaHarness h;
+      h.build(prog, 4u);
+      TypeEnv env;
+      env.reset();
+      IrTypeMap map{};
+      assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+      assert(map.type_of(h.gp_param(0u)).equals(
+          IrType::ptr(1u, p.elem, static_cast<uint32_t>(strlen(p.elem)))));
+      ++g_checks;
+    }
+  }
+}
+
+// REG-SSA-FP-PARAM. Use ABI positions even for sparse live parameters.
+// Explicit names take precedence and GP arguments use a separate namespace.
+void test_implicit_vec_param_names() {
+  const uint32_t prog[] = {enc_fadd_d(2u, 0u, 7u), enc_str_d(2u, 0u), enc_ret()};
+  SsaHarness h;
+  h.build(prog, 3u);
+  TypeEnv env;
+  env.reset();
+  assert(env.add_dwarf_hint_cstr("fa1", "double"));
+  assert(env.add_dwarf_hint_cstr("fa8", "double"));
+  assert(env.add_dwarf_hint_cstr("a1", "double *"));
+  IrTypeMap map{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+  for (uint32_t reg : {0u, 7u}) {
+    assert(map.source_of(h.vec_param(reg)) == TypeSource::DWARF);
+    assert(is_kind(map, h.vec_param(reg), TypeKind::DOUBLE));
+  }
+  assert(is_kind(map, h.gp_param(0u), TypeKind::PTR));
+  env.reset();
+  assert(env.add_dwarf_hint_cstr("fa8", "float"));
+  const IrValueName names[] = {{h.vec_param(7u), "weight", 6u}};
+  TypePropConfig cfg{};
+  cfg.value_names = names;
+  cfg.value_name_count = 1u;
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg) == HEX_OK);
+  assert(map.source_of(h.vec_param(7u)) == TypeSource::INFERRED);
+  assert(is_kind(map, h.vec_param(7u), TypeKind::DOUBLE));
+  ++g_checks;
+}
+
 void test_pr2_uniform_pointees_and_cmp_signedness() {
   // 1. Positive: uniform 32-bit aligned loads at +0 and +8 -> uint32_t*
   {
@@ -1892,6 +1984,7 @@ int main(void) {
   test_til_call_from_call_site_meta();
   test_long_call_symbol_til_lookup();
   test_phi_join_and_bidirectional_propagation();
+  test_memory_phi_is_not_a_value_join();
   test_nested_phi_concrete_width_floor();
   test_pointer_offset_and_mem_ops();
   test_type_conflict_diagnostics();
@@ -1911,6 +2004,8 @@ int main(void) {
   test_integer_fp_conversion_preserves_shared_carrier_width();
   test_right_shift_does_not_narrow_shared_address();
   test_neg_does_not_narrow_shared_fp_conversion_input();
+  test_implicit_vec_param_names();
+  test_mixed_integer_pointees();
   test_pr2_uniform_pointees_and_cmp_signedness();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
