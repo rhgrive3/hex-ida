@@ -187,29 +187,22 @@ bool compute_idom(
 
   idom[entry] = entry;
   const uint32_t max_guard = n * 2u + 4u;
-  auto intersect = [&](int32_t a, int32_t b) -> int32_t {
-    uint32_t guard = max_guard;
-    while (a != b && guard-- > 0) {
-      while (a >= 0 && b >= 0 && rank[a] > rank[b]) a = idom[a];
-      while (a >= 0 && b >= 0 && rank[b] > rank[a]) b = idom[b];
-      if (a < 0 || b < 0) return -1;
-    }
-    return (a == b) ? a : -1;
-  };
 
   bool changed = true;
   for (uint32_t round = 0; changed && round < max_guard; ++round) {
     changed = false;
     for (uint32_t ri = 1; ri < post_len; ++ri) {
       const int32_t node = rpo[ri];
+      if (node < 0 || static_cast<uint32_t>(node) >= n) continue;
       const uint32_t pb = pred_off[static_cast<uint32_t>(node)];
       const uint32_t pe = pred_off[static_cast<uint32_t>(node) + 1];
       if (pb == pe) continue;
       int32_t next = -1;
       for (uint32_t e = pb; e < pe; ++e) {
         const int32_t p = pred_src[e];
-        if ((allowed_mask && !allowed_mask[p]) || idom[p] < 0) continue;
-        next = (next < 0) ? p : intersect(next, p);
+        if (p < 0 || static_cast<uint32_t>(p) >= n) continue;
+        if ((allowed_mask && !allowed_mask[p]) || rank[p] < 0 || idom[p] < 0) continue;
+        next = (next < 0) ? p : hex::cfg::idom_intersect(n, idom, rank, next, p);
         if (next < 0) break;
       }
       if (next >= 0 && idom[node] != next) {
@@ -590,6 +583,55 @@ namespace cfg {
 
 void bind_global_arena(hex::Arena* arena) {
   g_bound_cfg_arena = arena;
+}
+
+// Regression: audit/t06-cpp-stability (cfg_engine compute_idom::intersect).
+// Failing input: cyclic/self-loop idom (e.g. idom[1]=1, rank[1]=2, rank[0]=0),
+// equal ranks on distinct nodes, or out-of-bounds/unranked indices.
+// Expected: return -1 safely without OOB read or infinite loop; preserve exact
+// idom results for all valid CFGs (where rank[idom[x]] < rank[x] strictly).
+// Covered by: cpp/tests/test_t06_cpp_stability_native.cpp.
+int32_t idom_intersect(
+    uint32_t n,
+    const int32_t* idom,
+    const int32_t* rank,
+    int32_t a,
+    int32_t b) {
+  if (n == 0u || !idom || !rank) return -1;
+  auto in_bounds = [n](int32_t x) -> bool {
+    return x >= 0 && static_cast<uint32_t>(x) < n;
+  };
+  if (!in_bounds(a) || !in_bounds(b)) return -1;
+  if (rank[a] < 0 || rank[b] < 0) return -1;
+
+  // Bounded step budget across outer and both inner loops.
+  // Use uint64_t so direct callers passing large n cannot wrap the step budget.
+  uint64_t steps_left = static_cast<uint64_t>(n) * 2ull + 4ull;
+  while (a != b) {
+    if (steps_left == 0u) return -1;
+    const int32_t start_a = a;
+    const int32_t start_b = b;
+
+    while (in_bounds(a) && in_bounds(b) && rank[a] >= 0 && rank[b] >= 0 && rank[a] > rank[b]) {
+      if (steps_left-- == 0u) return -1;
+      const int32_t next_a = idom[a];
+      if (!in_bounds(next_a) || next_a == a || rank[next_a] < 0 || rank[next_a] >= rank[a]) {
+        return -1;
+      }
+      a = next_a;
+    }
+    while (in_bounds(a) && in_bounds(b) && rank[a] >= 0 && rank[b] >= 0 && rank[b] > rank[a]) {
+      if (steps_left-- == 0u) return -1;
+      const int32_t next_b = idom[b];
+      if (!in_bounds(next_b) || next_b == b || rank[next_b] < 0 || rank[next_b] >= rank[b]) {
+        return -1;
+      }
+      b = next_b;
+    }
+    if (!in_bounds(a) || !in_bounds(b) || rank[a] < 0 || rank[b] < 0) return -1;
+    if (a != b && a == start_a && b == start_b) return -1;
+  }
+  return a;
 }
 
 }  // namespace cfg

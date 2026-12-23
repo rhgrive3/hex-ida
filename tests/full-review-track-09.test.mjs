@@ -131,8 +131,9 @@ test('T9-H1: jev-context proxy rejects non-loopback Host, non-loopback/null Orig
 test('T9-H2: WorkerAIProvider and UserscriptAIProvider do not leak x-hex-ai-capability to untrusted or plaintext non-loopback origins', async () => {
   const prevApiBase = globalThis.__HEX_API_BASE__;
   const capability = 'cap-secret-token-t9h2';
+  const bearer = 'bearer-secret-token-t9h2';
   const releaseAuth = setAuthContext({
-    auth: { aiCapability: async () => ({ capability, expiresAt: Date.now() + 60_000 }) },
+    auth: { aiCapability: async () => ({ capability, bearer, expiresAt: Date.now() + 60_000 }) },
     close() {},
   });
 
@@ -163,6 +164,7 @@ test('T9-H2: WorkerAIProvider and UserscriptAIProvider do not leak x-hex-ai-capa
       messages: [{ role: 'user', content: 'hi' }], context: { request: { goal: 'hi' } }, tools: [],
     });
     assert.equal(seenHeaders.get('x-hex-ai-capability'), null);
+    assert.equal(seenHeaders.get('authorization'), null);
 
     // UserscriptAIProvider apiEndpoint rejects plaintext non-loopback __HEX_API_BASE__
     globalThis.__HEX_API_BASE__ = 'http://evil.example';
@@ -188,6 +190,7 @@ test('T9-H2: WorkerAIProvider and UserscriptAIProvider do not leak x-hex-ai-capa
       messages: [{ role: 'user', content: 'hi' }], context: { request: { goal: 'hi' } }, tools: [],
     });
     assert.equal(trustedSeen.get('x-hex-ai-capability'), capability);
+    assert.equal(trustedSeen.get('authorization'), `Bearer ${bearer}`);
 
     // Loopback HTTP in __HEX_API_BASE__ is allowed for dev
     globalThis.__HEX_API_BASE__ = 'http://127.0.0.1:8787';

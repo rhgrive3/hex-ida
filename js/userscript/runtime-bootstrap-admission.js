@@ -184,9 +184,9 @@ export async function consumeRuntimeBootstrapSession(storage, {
 export async function releaseRuntimeBootstrapSession(storage, {
   sessionId,
   requestId,
-  now = Date.now(),
+  now,
 } = {}) {
-  if (!nonEmpty(sessionId) || !nonEmpty(requestId)) return { released: false };
+  if (!nonEmpty(sessionId) || !nonEmpty(requestId) || !Number.isFinite(now)) return { released: false };
   return storage.transaction(async (tx) => {
     const key = `session:${sessionId}`;
     const state = await tx.get(key);

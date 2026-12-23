@@ -2816,71 +2816,77 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
       return null;
     }
 
-    const dv = new DataView(ex.memory.buffer);
-    let seededMask = 0;
-    let hasZeroSeededGpr = false;
-    if ((cfg.flags ?? 0) & 0x04) {
-      const val = BigInt(cfg.arg0Val ?? cfg.arg0_val ?? 0n) & MASK64;
-      dv.setBigUint64(statePtr + 0, val, true);
-      seededMask |= 1;
-      if (val === 0n) hasZeroSeededGpr = true;
-    }
-    if (cfg.initialRegs) {
-      for (const [k, v] of Object.entries(cfg.initialRegs)) {
-        const idx = Number(k);
-        if (Number.isInteger(idx) && idx >= 0 && idx < 31) {
-          const val = BigInt(v) & MASK64;
-          dv.setBigUint64(statePtr + idx * 8, val, true);
-          seededMask |= (1 << idx);
-          if (val === 0n) hasZeroSeededGpr = true;
-        } else if (idx === 31) {
-          dv.setBigUint64(statePtr + 0xf8, BigInt(v) & MASK64, true);
-          seededMask |= (1 << 31);
+    try {
+      const dv = new DataView(ex.memory.buffer);
+      let seededMask = 0;
+      let hasZeroSeededGpr = false;
+      if ((cfg.flags ?? 0) & 0x04) {
+        const val = BigInt(cfg.arg0Val ?? cfg.arg0_val ?? 0n) & MASK64;
+        dv.setBigUint64(statePtr + 0, val, true);
+        seededMask |= 1;
+        if (val === 0n) hasZeroSeededGpr = true;
+      }
+      if (cfg.initialRegs) {
+        for (const [k, v] of Object.entries(cfg.initialRegs)) {
+          const idx = Number(k);
+          if (Number.isInteger(idx) && idx >= 0 && idx < 31) {
+            const val = BigInt(v) & MASK64;
+            dv.setBigUint64(statePtr + idx * 8, val, true);
+            seededMask |= (1 << idx);
+            if (val === 0n) hasZeroSeededGpr = true;
+          } else if (idx === 31) {
+            dv.setBigUint64(statePtr + 0xf8, BigInt(v) & MASK64, true);
+            seededMask |= (1 << 31);
+          }
         }
       }
-    }
-    if (seededMask !== 0) {
-      if (typeof ex.hex_arm64_emu_set_gpr_init_mask === 'function') {
-        ex.hex_arm64_emu_set_gpr_init_mask(statePtr, seededMask >>> 0);
-      } else if (hasZeroSeededGpr) {
-        recordFallback('EMU_ZERO_SEED_FALLBACK');
-        return null;
+      if (seededMask !== 0) {
+        if (typeof ex.hex_arm64_emu_set_gpr_init_mask === 'function') {
+          ex.hex_arm64_emu_set_gpr_init_mask(statePtr, seededMask >>> 0);
+        } else if (hasZeroSeededGpr) {
+          recordFallback('EMU_ZERO_SEED_FALLBACK');
+          return null;
+        }
       }
-    }
 
-    ex.hex_arm64_emu_run(statePtr, codePtr, codeBytes.length >>> 0);
-    recordWasmCall('mini_arm64_emu');
+      ex.hex_arm64_emu_run(statePtr, codePtr, codeBytes.length >>> 0);
+      recordWasmCall('mini_arm64_emu');
 
-    const dvOut = new DataView(ex.memory.buffer);
-    const x0 = dvOut.getBigUint64(statePtr + 0, true);
-    const sp = dvOut.getBigUint64(statePtr + 0xf8, true);
-    const nzcv = dvOut.getUint32(statePtr + 0x108, true);
-    const stepCount = dvOut.getUint32(statePtr + 0x10c, true);
-    const faultCode = dvOut.getUint32(statePtr + 0x114, true);
+      const dvOut = new DataView(ex.memory.buffer);
+      const x0 = dvOut.getBigUint64(statePtr + 0, true);
+      const sp = dvOut.getBigUint64(statePtr + 0xf8, true);
+      const nzcv = dvOut.getUint32(statePtr + 0x108, true);
+      const stepCount = dvOut.getUint32(statePtr + 0x10c, true);
+      const faultCode = dvOut.getUint32(statePtr + 0x114, true);
 
-    return {
-      engine: 'wasm',
-      stopReason: faultCode === 1
-        ? HEX_EMU_STOP_REASON.RETURN_OK
-        : faultCode === 2
+      return {
+        engine: 'wasm',
+        stopReason: faultCode === 1
+          ? HEX_EMU_STOP_REASON.RETURN_OK
+          : faultCode === 2
           ? HEX_EMU_STOP_REASON.STEP_LIMIT
           : (faultCode === 3 || faultCode === 4)
             ? HEX_EMU_STOP_REASON.UNINIT_READ
             : HEX_EMU_STOP_REASON.UNSUPPORTED_INSN,
-      faultCode,
-      stepsUsed: stepCount,
-      cowPagesUsed: 0,
-      partialRun: faultCode !== 1,
-      dirtySpans: [],
-      x0,
-      sp,
-      flags: {
-        N: (nzcv >>> 31) & 1,
-        Z: (nzcv >>> 30) & 1,
-        C: (nzcv >>> 29) & 1,
-        V: (nzcv >>> 28) & 1,
-      },
-    };
+        faultCode,
+        stepsUsed: stepCount,
+        cowPagesUsed: 0,
+        partialRun: faultCode !== 1,
+        dirtySpans: [],
+        x0,
+        sp,
+        flags: {
+          N: (nzcv >>> 31) & 1,
+          Z: (nzcv >>> 30) & 1,
+          C: (nzcv >>> 29) & 1,
+          V: (nzcv >>> 28) & 1,
+        },
+      };
+    } finally {
+      if (typeof ex.hex_arm64_emu_release === 'function') {
+        ex.hex_arm64_emu_release(statePtr);
+      }
+    }
   } catch (err) {
     recordFallback('EMU_WASM_EXCEPTION', err);
     return null;

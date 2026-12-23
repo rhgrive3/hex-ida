@@ -750,8 +750,7 @@ export class App {
     if (this.dom?.stAuto?.classList?.contains?.('auto-hud')) this.dom.stAuto.remove?.();
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
-    clearTimeout(this._v6AutoDeferTimer);
-    this._v6AutoDeferTimer = null;
+    this._clearV6AutoDeferTimer();
     clearTimeout(this._detailTimer);
     this._detailTimer = 0;
     this._unsubAutoAnalysisStatus?.();
@@ -1310,9 +1309,17 @@ export class App {
    *   別のファイル・スライスに移ったときだけ true。セクションを移っただけなら
    *   キャッシュ（鍵にセクション id を含む）はそのまま残して、戻ってきたとき速くする。
    */
+  _clearV6AutoDeferTimer() {
+    if (this._v6AutoDeferTimer != null) {
+      clearTimeout(this._v6AutoDeferTimer);
+      this._v6AutoDeferTimer = null;
+    }
+  }
+
   forgetSemantics(dropCache) {
     this.semantic = null;
     if (dropCache) {
+      this._clearV6AutoDeferTimer();
       this.v6?.detach?.();
       this._lastIngestedWasmAnalysis = null;
       this.stagedGoalCandidates = [];
@@ -3821,6 +3828,7 @@ export class App {
     this.workspace?.autosave({ immediate: true });
     this._openSequence = (this._openSequence || 0) + 1;
     const openSeq = this._openSequence;
+    this._clearV6AutoDeferTimer();
     let info;
     let sliceIndex = -1;
     let resolvedOpenEpoch;
@@ -3903,8 +3911,14 @@ export class App {
         try {
           binaryId = await this.backend.ensureBinaryId({ priority: 'current' });
         } catch {
-          if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
-            clearTimeout(this._v6AutoDeferTimer); this._v6AutoDeferTimer = setTimeout(() => { if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) this._startV6AutoAnalysis(openEpoch, sliceIndex); }, 5000);
+          if (openSeq === this._openSequence && openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
+            this._clearV6AutoDeferTimer();
+            this._v6AutoDeferTimer = setTimeout(() => {
+              this._v6AutoDeferTimer = null;
+              if (openSeq === this._openSequence && !this._lifecycleController?.signal?.aborted && openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
+                this._startV6AutoAnalysis(openEpoch, sliceIndex);
+              }
+            }, 5000);
           }
           return false;
         }
