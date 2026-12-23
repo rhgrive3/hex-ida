@@ -7,6 +7,7 @@ import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { machoBytes, workerClient } from './helpers/performance-worker.mjs';
 import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { rankStarterFunctions } from '../js/ui/beginner/auto-analysis-guide.js';
+import { App } from '../js/app.js';
 
 function worker(bridge) {
   const ctx=vm.createContext({
@@ -165,5 +166,28 @@ test('REG-AUTO-CACHE: automatic scans cannot reuse pending or completed manual s
     assert.equal((await manual)[0].text,'manual');
     assert.equal((await strict)[0].text,'wasm');
     assert.deepEqual(calls,[false,true]);
+  }
+});
+
+test('REG-AUTO-CONTINUE: a continuation retains its engine and never appends to a manual prefix in strict mode',async()=>{
+  for (const initial of [false,true]) {
+    const calls=[];
+    const app=Object.assign(Object.create(App.prototype),{
+      store:{get:()=>0},persistAnalysisSession(){},
+      _stringTargets:()=>[{id:'r',size:8388608n,vmAddr:0x1000n}],
+      backend:{gen:1,async strings(opts){
+        calls.push([!!opts.autoWasm,opts.startOffset || 0]);
+        return {complete:true,scannedBytes:opts.maxBytes,results:[]};
+      }},
+    });
+    const first=await app.ensureStrings({autoWasm:initial});
+    assert.equal(first.complete,false);
+    const second=await app.continueStrings(initial ? undefined : {autoWasm:true});
+    assert.deepEqual(calls,[[initial,0],[true,initial ? 4194304 : 0]]);
+    assert.equal(second.__hexAutoWasm,true);
+    assert.equal(second.complete,initial);
+    app.backend.gen++;
+    await app.continueStrings({autoWasm:true});
+    assert.deepEqual(calls.at(-1),[true,0]);
   }
 });

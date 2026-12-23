@@ -1999,6 +1999,7 @@ export class App {
       out.estimatedHeapBytes = res.estimatedHeapBytes;
       out.epochReset = false;
       this._stringScanState = {
+        autoWasm: strict,
         table,
         cursor,
         targets,
@@ -2023,11 +2024,15 @@ export class App {
     const epoch = this.backend.gen;
     const sliceIndex = Number(this.store.get('sliceIndex') ?? -1);
     const state = this._stringScanState;
-    if (!state || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
+    // REG-AUTO-CONTINUE (wasm-worker-strings): resuming a 4 MiB manual
+    // prefix in automatic mode must restart at zero. An automatic prefix
+    // stays automatic even when the next button supplies just a callback.
+    const strict = onProgress?.autoWasm === true || state?.autoWasm === true;
+    if (!state || (strict && !state.autoWasm) || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
       const hadPrevious = Boolean(state || this.stringIndex);
       this.stringIndex = null;
       this._stringScanState = null;
-      const fresh = await this.ensureStrings(progressFn);
+      const fresh = await this.ensureStrings(strict ? { autoWasm:true, onProgress:progressFn, signal:onProgress?.signal } : progressFn);
       if (fresh && hadPrevious) fresh.epochReset = true;
       return fresh;
     }
@@ -2047,6 +2052,7 @@ export class App {
         while (state.cursor.regionIndex < state.targets.length) {
           res = await scanStringBatch({
             backend: this.backend,
+            autoWasm: strict,
             targets: state.targets,
             table: state.table,
             cursor: state.cursor,
@@ -2070,6 +2076,7 @@ export class App {
       }
       if (epoch !== this.backend.gen) return null;
       const out = Array.isArray(this.stringIndex) ? this.stringIndex : state.table.toArray();
+      if (!Array.isArray(this.stringIndex)) Object.defineProperty(out,'__hexAutoWasm',{value:strict, configurable:true});
       if (Array.isArray(this.stringIndex) && state.table.length > prevLen) {
         out.push(...state.table.sliceRows(prevLen));
       }
