@@ -79,7 +79,8 @@ struct Behaviour {
     }
     t=trim(t);
     if(!t.n || (test(Diagnostic,t) && !test(MathSign,t))) return false;
-    for(U i=Assertion;i<=Objc;++i) if(test(Check(i),t)) return false;
+    for(U i=Assertion;i<=Regex;++i) if(test(Check(i),t)) return false;
+    if((find(t,lit(u"("))!=none && (test(Signature,t) || test(Qt,t))) || test(Objc,t)) return false;
     if(test(Japanese,t) && !test(MathSign,t) && !test(Format,t) &&
        (test(Chat,t) || (test(End,t) && test(Hira,t)) || find(t,lit(u"\n"))!=none)) return false;
     return test(Format,s) || (!test(Index,s) && !test(Identifier,s));

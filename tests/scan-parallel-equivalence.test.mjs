@@ -2127,3 +2127,39 @@ test('REG-FIELD-CAP: field descriptor writes stay within the supplied event capa
     ex.hex_engine_scratch_reset();
   }
 });
+
+test('REG-AUTO-FIELD native worker selects pair widths, signed offsets and per-slot RMW limits without JS replay', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const release = await import('../js/core/scan-worker-bridge.js');
+  const worker = createClassicLegacyWorker();
+  const words = Array(16382).fill(NOP);
+  words.push(LDADD_X1_X0_X2, encLdp64(0, 1, 2, 0), CAS_X0_X1_X2,
+    0xf8408440, 0xf81f8040, encLdrUoff32(0, 2, 12), encLdp64(0, 1, 2, 8));
+  const file = makeFileFromBytes('fields', wordsToBytes(words));
+  const region = { id:1, vmAddr:0xf000000000000000n, fileOffset:0n, size:BigInt(file.size), section:'__text' };
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  function call(autoWasm, limit, width) {
+    return worker.call('fieldAccess', { regionId:region.id, autoWasm, limit,
+      offsets:[{offset:0n,size:width},{offset:0n,size:4},{offset:8n,size:8},{offset:12,size:4},
+        {offset:-8,size:8},{offset:16,size:4},{offset:1n<<32n,size:8}] });
+  }
+  worker.sandbox.Words.setWasmBridge({});
+  await assert.rejects(call(true,10,0), /AUTO_WASM_REQUIRED/);
+  if (bridge.getEngineMode() === 'js') return;
+  const before = bridge.getWasmCallCount('field_access_matches');
+  for (const [limit,width] of [[1,0],[2,8],[20,16],[20,4],[0,0],[1.5,0],[-1,0]]) {
+    worker.sandbox.Words.setWasmBridge({});
+    const manual = await call(false,limit,width);
+    worker.sandbox.Words.setWasmBridge({ ...release, wasmScanArm64Values() { throw new Error('JS collector invoked'); } });
+    const auto = await call(true,limit,width);
+    assert.deepEqual(auto,manual);
+    assert.equal(auto.groups['4294967296'].length,0);
+  }
+  assert.ok(bridge.getWasmCallCount('field_access_matches') > before);
+  let batches = 0;
+  worker.sandbox.Words.setWasmBridge({ ...bridge, wasmScanArm64FieldMatches(...args) {
+    return ++batches === 3 ? null : bridge.wasmScanArm64FieldMatches(...args);
+  } });
+  await assert.rejects(call(true,10,0), /AUTO_WASM_REQUIRED/);
+  assert.equal(batches,3);
+});

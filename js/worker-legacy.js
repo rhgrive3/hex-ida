@@ -2956,7 +2956,7 @@ if (n >= MAX_SHAPE_EVENTS) capped = true;
 async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
-  const cap = Math.min(Number(limit) || 2000, 4000);
+  const cap = autoWasm ? 0 : Math.min(Number(limit) || 2000, 4000);
   const total = Number(region.size);
 
   /*
@@ -2977,12 +2977,31 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   if (!wanted.size) return { results: [], groups: {}, cancelled: false, capped: false, complete: true };
 
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
+  const slots = autoWasm ? Array.from(wanted.values()) : null;
+  const state = slots ? new Uint32Array(6 + 4 * slots.length) : null;
+  function nativeQuery(words) {
+    const rows = bridge?.wasmScanArm64FieldMatches?.(words, state);
+    if (!rows) throw new Error('AUTO_WASM_REQUIRED: fieldAccess');
+    return rows;
+  }
+  if (state) {
+    const values = new Float64Array(state.buffer);
+    values[0] = Number(limit);
+    for (let i = 0; i < slots.length; i++) {
+      const { want, size } = slots[i];
+      values[3 + 2 * i] = size;
+      // Never truncate a 64-bit request onto an unrelated displacement.
+      state[8 + 4 * i] = BigInt.asIntN(32, want) === want ? Number(want) : 0x80000000;
+    }
+    nativeQuery(new Uint32Array());
+  }
   const allFull = () => {
+    if (state) return !!state[4];
     for (const s of wanted.values()) if (s.out.length < cap) return false;
     return true;
   };
 
-  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
   let found = 0;
   function collectAccess(byteOff, mem) {
     const hasPairElement = mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0;
@@ -3027,8 +3046,21 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     const step = bridge?.VALUE_SCAN_WORDS || words;
     for (let off = 0; off < words; off += step) {
       const part = block.subarray(off, off + step);
+      if (state) {
+        const rows = nativeQuery(part);
+        for (let j = 0; j < rows.length; j += 3) {
+          const byteOff = pos + (off + rows[j + 1]) * 4, flags = rows[j + 2];
+          slots[rows[j]].out.push({
+            row: byteOff / 4, addr: region.vmAddr + BigInt(byteOff),
+            kind: flags & 256 ? 'load' : 'store', base: flags & 31, size: flags >>> 16,
+            atomic: !!(flags & 1024), rmw: !!(flags & 512),
+          });
+        }
+        found = state[2];
+        if (state[4]) break;
+        continue;
+      }
       const events = bridge?.wasmScanArm64Values?.(part);
-      if (autoWasm && !events) throw new Error('AUTO_WASM_REQUIRED: fieldAccess');
       if (events) {
         for (let j = 0; j < events.length; j += 4) {
           const disp = events[j+1], sizes = events[j+2], flags = events[j+3];
@@ -3052,7 +3084,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     scanProgress(requestId, epoch, pos, total, found);
     await yieldToQueue();
   }
-  const capped = Array.from(wanted.values()).some((s) => s.out.length >= cap);
+  const capped = state ? !!state[5] : Array.from(wanted.values()).some((s) => s.out.length >= cap);
   const complete = pos >= total && !capped;
   return { results: firstOf(), groups: groupsOf(), cancelled: false, capped, complete };
 

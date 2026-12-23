@@ -4,7 +4,7 @@
 export {
   DISCOVERY_SCAN_WORDS, wasmArm64FunctionDiscovery, wasmArm64FunctionMetadata,
   VALUE_SCAN_WORDS, getEngineMode, recordFallback,
-  wasmClassifyArm64Batch, wasmCreateArm64ProgramScanSession, wasmScanArm64Values,
+  wasmClassifyArm64Batch, wasmCreateArm64ProgramScanSession, wasmScanArm64Values, wasmScanArm64FieldMatches,
   wasmDecodeArm64Word, wasmDecodeArm64Batch,
   wasmScanArm64Branches, wasmScanArm64LoopKills,
 } from './hex-engine-bridge.js';

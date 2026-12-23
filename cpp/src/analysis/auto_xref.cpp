@@ -4,6 +4,8 @@
 namespace hex::runtime { Arena* shared_scratch_arena(); }
 #endif
 
+extern "C" int32_t hex_arm64_field_accesses(const uint32_t*,uint32_t,uint32_t*,uint32_t);
+
 namespace {
 using U=uint32_t;
 using V=uint64_t;
@@ -224,6 +226,64 @@ bool merge_hits(U* p,U words,U n,U mode,U width) {
   p[0]=used;
   return true;
 }
+// One request spans multiple input blocks. Return only selected hits, and
+// carry independent per-offset limits through the caller-owned state.
+// [limit:f64, found, emitted, full, capped][queries][words][events][hits][hash]
+struct Query { double size; U disp,count; };
+static_assert(sizeof(Query)==16);
+bool field_access(U* p,U words,U n,U m) {
+  if (n>16384 || !m || m>65536 || words!=7+6*m+17*n) return false;
+  const double limit=*reinterpret_cast<double*>(p);
+  const double cap=limit!=limit || !limit ? 2000 : limit>4000 ? 4000 : limit;
+  auto* queries=reinterpret_cast<Query*>(p+6);
+  auto* code=p+6+4*m;
+  auto* events=code+n;
+  auto* out=events+4*n;
+  auto* slots=out+12*n;
+  const U capacity=2*m+1;
+  __builtin_memset(slots,0,capacity*sizeof(U));
+  auto lookup=[slots,capacity,queries](U disp) -> U& {
+    U i=(disp*2654435761u)%capacity;
+    while (slots[i] && queries[slots[i]-1].disp!=disp) i=i+1==capacity?0:i+1;
+    return slots[i];
+  };
+  for (U i=0;i<m;++i) {
+    if (queries[i].count>4000) return false;
+    auto& slot=lookup(queries[i].disp);
+    if (!slot) slot=i+1;
+  }
+  const auto count=hex_arm64_field_accesses(code,n,events,n);
+  if (count<0 || U(count)>n) return false;
+  U used=0;
+  for (U i=0;i<U(count);++i) {
+    const auto* e=events+4*i;
+    const U total=e[2]&255, element=e[2]>>8, flags=e[3];
+    const U width=element ? element : total;
+    const bool rmw=(flags&512)!=0;
+    for (U k=0;k<(element ? 2u : 1u);++k) {
+      const U slot=lookup(e[1]+k*element);
+      if (!slot) continue;
+      auto& q=queries[slot-1];
+      const bool pair=element && !k && q.size==total;
+      if (q.size>0 && !pair && q.size!=width && !(q.size>8 && width==8)) continue;
+      // RMW contributes a read followed by a write. A limit may split them.
+      for (U j=0;j<(rmw ? 2u : 1u) && q.count<cap;++j) {
+        const bool load=rmw ? !j : (flags&256)!=0;
+        out[3*used]=slot-1;
+        out[3*used+1]=e[0];
+        out[3*used+2]=(flags&~256u)|(U(load)<<8)|((pair?total:width)<<16);
+        ++q.count; ++used;
+      }
+    }
+  }
+  U full=0;
+  for (U i=0;i<m;++i) full+=queries[i].count>=cap;
+  p[2]+=used;
+  p[3]=used;
+  p[4]=full==m;
+  p[5]=full!=0;
+  return true;
+}
 } // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_xref")
@@ -246,6 +306,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 4: ok=policy(p,words); break;
     case 6: case 7: case 8: case 9:
       ok=merge_hits(p,words,n,cmd,flags); break;
+    case 11: ok=field_access(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;
       const auto* roles=reinterpret_cast<const uint8_t*>(p+5);

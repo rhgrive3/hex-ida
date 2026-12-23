@@ -3,6 +3,8 @@ import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 const native = new WeakSet();
 const W = 36;
+// Offsets in the response row populated by rate() in auto_shapes.cpp.
+const hintColumns = new Map([[1,1],[2,3],[4,4],[8,4],[16,5]]);
 const roleName = [null, 'resource', 'damage-source', 'ambiguous'];
 const goalMasks = new Map([['hp',1],['stamina',1],['cooldown',2],['money',4],['score',4],
   ['item',8],['level',8],['attack',16],['damage',16]]);
@@ -144,16 +146,17 @@ export function autoShapeIndex(map) {
       if (map.capped) add('loc-scan-capped',{complete:false});
       if (!e.identityKnown) add('loc-object-identity-unknown',{});
       const b = d[at+16]*W;
-      if (d[at+24]) add('loc-container-head',{events:e.events,objectSpan:e.objectSpan});
-      else if (d[at+26]) add('loc-role-conflict',{resource:d[b+30],damage:d[b+31],...(d[at+2]?{multipleObjects:true}:{})});
-      else if (mask === 16 && d[at+7]) {
+      const hint=d[at+(hintColumns.get(mask)??0)];
+      if (hint===1) add('loc-container-head',{events:e.events,objectSpan:e.objectSpan});
+      else if (hint===2) add('loc-role-conflict',{resource:d[b+30],damage:d[b+31],...(d[at+2]?{multipleObjects:true}:{})});
+      else if (hint===3) {
         const k = d[at+15], v = rows[k];
         add('loc-damage-source',{usedAsAmount:v.usedAsAmount,crossObject:v.usedCross,scaled:v.usedScaled,
           against:Array.from(v.usedAgainst.keys()).slice(0,3),identityKnown:v.identityKnown},d[W*k+23]);
-      } else if (d[at+8] & (mask === 8 ? 4 : mask)) {
+      } else if (hint===4 || hint===5) {
         const k = d[at+22], v = rows[k];
-        add(mask === 1 ? 'loc-resource-drain':'loc-self-resource',{decreases:v.decreases,increases:v.increases,
-          clamped:v.clamped,identityKnown:v.identityKnown,...(mask===1?{crossObject:v.decreaseCrossObject ?? v.crossObject}:{})},d[W*k+17]);
+        add(hint===4 ? 'loc-resource-drain':'loc-self-resource',{decreases:v.decreases,increases:v.increases,
+          clamped:v.clamped,identityKnown:v.identityKnown,...(hint===4?{crossObject:v.decreaseCrossObject ?? v.crossObject}:{})},d[W*k+17]);
       }
       return {codes,shape:e,complete};
     });

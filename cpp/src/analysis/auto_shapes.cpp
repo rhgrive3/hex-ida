@@ -200,6 +200,20 @@ bool rate(Shape* r,unsigned n,unsigned m) {
     s.dec_call = s.role == 1 ? unsigned(r[res].rank)&7u : 0;
     s.dec_cross = s.role == 2 && r[dmg].score;
   }
+  // Reuse consumed input columns as a per-goal evidence table. Keep
+  // admission separate from evidence: item seeds are unrestricted but
+  // their supporting observation must be a self-resource.
+  enum Hint { None, Container, Conflict, Damage, Drain, Self };
+  for (unsigned i=0;i<n;++i) {
+    auto& s=r[i];
+    const unsigned common=s.container ? Container : s.pure ? Conflict : None;
+    const unsigned mask=unsigned(s.dec_call);
+    s.offset=common;
+    s.size=common ? common : (mask & 1) ? Drain : None;
+    s.dec=common ? common : (mask & 2) ? Self : None;
+    s.inc=common ? common : (mask & 4) ? Self : None;
+    s.clamp=common ? common : s.dec_cross ? Damage : None;
+  }
   return true;
 }
 } // namespace

@@ -136,3 +136,55 @@ test('automatic recognition keeps a unique IMP owner and does not attribute a sh
     assert.equal('ownerCount' in r,false);
   }
 });
+
+test('sparse symbol schema v4 preserves both component digests and independent mutable metadata', async () => {
+  const {symbolFingerprints}=await import('../js/fingerprint/index.js');
+  const rows=Array.from({length:4100},(_,i)=>({
+    address:BigInt(i),size:i%7,name:'func',
+    objc:i%2 ? {class:'財布"\n\\\ud800'} : {},
+    swift:i%3 ? {typeDescriptor:'入力🍊'} : {},
+  }));
+  const out=symbolFingerprints(rows);
+  for (const i of [0,1,2,3,4,4095,4096,4099]) assert.deepEqual(out[i],fingerprintFunction(rows[i]));
+  out[0].objc.ivars.push('value');
+  assert.deepEqual(out[1].objc.ivars,[]);
+});
+
+test('native knowledge propagation keeps confidence, ambiguity, rejection and truncation decisions', async () => {
+  const {KnowledgeDB} = await import('../js/knowledge/index.js');
+  const db = new KnowledgeDB({indexedDB:null});
+  const fp = fingerprintFunction({address:0x1234n,bytes:new Uint8Array([1,2,3,4]),name:'Player',
+    cfg:{blocks:3,edges:2},strings:['gain','loss'],semantic:{writes:['score']},
+    objc:{class:'Player'},swift:{typeDescriptor:'Game.Player'}});
+  const sparse = fingerprintFunction({size:4,objc:{class:'Player'},name:'Player'});
+  const before = getWasmCallCount('auto_knowledge');
+  async function check(input, opts = {}) {
+    const expected = await db.propagate(input, opts);
+    const actual = await db.propagate(input,{...opts,autoWasm:true});
+    assert.deepEqual(actual, expected);
+    return actual;
+  }
+  assert.equal((await check(fp)).propagated,false);
+  await db.remember({id:'first',fingerprint:fp,name:'readScore',userConfirmed:true});
+  assert.equal((await check(fp)).propagated,true);
+  assert.equal((await check(sparse)).propagated,false);
+  await db.remember({id:'second',fingerprint:fp,name:'countScore',debuggerConfirmed:true});
+  assert.equal((await check(fp)).ambiguous,true);
+  assert.equal((await check(sparse)).ambiguous,true);
+  await db.reject({candidateName:'countScore',fingerprint:fp});
+  assert.equal((await check(fp)).sourceId,'first');
+  for (let i=0;i<7;++i) await db.remember({id:'other'+i,fingerprint:fp,name:'read'+i,userConfirmed:true});
+  assert.equal((await check(fp)).truncated,true);
+  const masked = {...fp,exactBytesHash:null};
+  await check(masked);
+  await check({...masked,normalizedBytesHash:null});
+  assert.ok(getWasmCallCount('auto_knowledge')>before);
+  const old=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    await assert.rejects(db.propagate(fp,{autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (old===undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=old;
+  }
+});

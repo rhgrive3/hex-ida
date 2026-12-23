@@ -22,7 +22,7 @@ import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-
 import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
-import { fingerprintFunctions } from './fingerprint/index.js';
+import { fingerprintFunctions, symbolFingerprints } from './fingerprint/index.js';
 import { autoSymbolWindows, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
@@ -159,16 +159,20 @@ export async function buildRecognitionState({
     if ((i & 8191) === 8191) await Promise.resolve();
   }
   if (autoWasm) autoSymbolWindows(functions);
-  const ranked = rankApplicationFunctions(fingerprintFunctions(functions, autoWasm), () => ({ notKnownVendor: true }), autoWasm);
+  const fingerprints = autoWasm ? symbolFingerprints(functions) : fingerprintFunctions(functions);
+  const ranked = rankApplicationFunctions(fingerprints, () => ({ notKnownVendor: true }), autoWasm);
   const knowledgeCount = Math.min(limit, ranked.length);
   let knowledgeMatches = 0, knowledgeAmbiguous = 0;
   for (let i = 0; i < knowledgeCount; i++) {
     if (!isCurrent()) return null;
     try {
-      const propagated = await knowledge?.propagate?.(ranked[i].function, { threshold: 0.84, ambiguityWindow: 0.035 });
+      const propagated = await knowledge?.propagate?.(ranked[i].function, { threshold: 0.84, ambiguityWindow: 0.035, ...(autoWasm ? {autoWasm:true} : {}) });
       if (propagated?.propagated) { ranked[i].knowledge = propagated; knowledgeMatches++; }
       else if (propagated?.ambiguous || propagated?.truncated) knowledgeAmbiguous++;
-    } catch { recordFallback('app:catch_L159'); /* local knowledge must never block binary analysis */ }
+    } catch (error) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+      recordFallback('app:knowledge-lookup', error);
+    }
     if ((i & 63) === 63) await Promise.resolve();
   }
   const records = ranked.map((x) => {

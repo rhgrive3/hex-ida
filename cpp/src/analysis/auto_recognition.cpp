@@ -183,3 +183,205 @@ HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
   }
   return remaining == 0 ? HEX_OK : HEX_ERR_INVALID_ARG;
 }
+
+namespace {
+using U=uint32_t;
+double minimum(double a,double b) { return a<b?a:b; }
+double maximum(double a,double b) { return a>b?a:b; }
+double unit(double x) { return __builtin_isfinite(x)?minimum(1,maximum(0,x)):0; }
+double similarity(double a,double b) { return a>0 && b>0?minimum(a,b)/maximum(a,b):-1; }
+bool equal(double a,double b) { return a && a==b; }
+
+// Signal order is shared with auto-knowledge.js. Group maxima avoid counting
+// correlated instruction and runtime features as independent observations.
+constexpr double weights[]={.46,.16,.24,.10,.12,.08,.38,.12,.08,.06,.06,.05,.05,.06,.08,.08,.06,.04};
+constexpr U groups[]={0,1,2,2,2,2,3,4,4,5,5,5,5,6,7,7,7,8};
+struct Scoring {
+  double high[9],weight[9],sum[9],rank[18];
+  U mask,count;
+  void add(U i,double value,double* order) {
+    if(!(value>=0)) return;
+    const U g=groups[i];
+    if(value>=.9 && (g==0 || (g>=2 && g<=4))) mask|=1u<<g;
+    const auto w=weights[i];
+    high[g]=maximum(high[g],w);
+    weight[g]+=w;
+    sum[g]+=w*value;
+    if(value>=.75) {
+      U j=count++;
+      while(j && rank[j-1]<w*value) {
+        order[j]=order[j-1];rank[j]=rank[j-1];--j;
+      }
+      order[j]=i;rank[j]=w*value;
+    }
+  }
+  double confidence() {
+    double total=0,weighted=0;
+    for(U i=0;i<9;++i) if(weight[i]) {
+      weighted+=sum[i]/weight[i]*high[i];
+      total+=high[i];
+    }
+    return total?weighted/total:0;
+  }
+};
+struct Bag { const U* ids; U n; };
+struct Fingerprint {
+  double* r;
+  Bag inputs[10];
+  bool parse(const U*& stream,const U* end) {
+    for(U i=0;i<10;++i) {
+      if(stream==end) return false;
+      const U n=*stream++;
+      if(n>U(end-stream)) return false;
+      inputs[i]={stream,n};
+      stream+=n;
+    }
+    return true;
+  }
+};
+double overlap(Bag a,Bag b,U* marks) {
+  if(!a.n || !b.n) return -1;
+  U hit=0,total=0;
+  for(U i=0;i<a.n;++i) if(!marks[a.ids[i]]) { ++total;marks[a.ids[i]]=1; }
+  for(U i=0;i<b.n;++i) {
+    auto& mark=marks[b.ids[i]];
+    if(mark==1) ++hit;
+    if(!mark) ++total;
+    mark=2;
+  }
+  for(U i=0;i<a.n;++i) marks[a.ids[i]]=0;
+  for(U i=0;i<b.n;++i) marks[b.ids[i]]=0;
+  return double(hit)/total;
+}
+void compare(const Fingerprint& source,const Fingerprint& target,U* marks) {
+  auto* a=source.r;
+  auto* b=target.r;
+  // Metadata rows are overwritten with confidence, identity and ordered
+  // reasons only after consuming their fields.
+  double reasons[18];
+  if(a[0] && b[0] && a[0]!=b[0]) { b[0]=b[1]=b[2]=0;return; }
+  const bool sized=__builtin_isfinite(a[1]) && a[1]>0 && a[1]==b[1];
+  double score=1;
+  U identity=1,count=1;
+  reasons[0]=18;
+  if(!sized || !equal(a[2],b[2])) {
+    Scoring s{};
+    const bool norm=sized && equal(a[3],b[3]);
+    const auto reloc=minimum(a[9],b[9]);
+    if(norm) s.add(0,reloc,reasons);
+    else {
+      const auto& x=source.inputs[0];
+      const auto& y=target.inputs[0];
+      U hit=0;
+      if(x.n && y.n) {
+        for(U i=0;i<x.n && i<y.n;++i) if(x.ids[i]==y.ids[i]) ++hit;
+        s.add(1,hit/maximum(x.n,y.n),reasons);
+      }
+    }
+    for(U i=4;i<=8;++i) if(a[i] && b[i]) s.add(i-2,a[i]==b[i],reasons);
+    double cfg=0;
+    U fields=0;
+    for(U i=10;i<15;++i) {
+      double r=similarity(a[i],b[i]);
+      if(r>=0) { cfg+=r;++fields; }
+    }
+    if(fields) s.add(7,cfg/fields,reasons);
+    for(U i=1;i<10;++i) s.add(7+i,overlap(source.inputs[i],target.inputs[i],marks),reasons);
+    s.add(17,similarity(a[1],b[1]),reasons);
+    score=s.confidence();
+    const U strong=__builtin_popcount(s.mask);
+    const bool semantic=equal(a[8],b[8]);
+    if(!strong) score=minimum(score,.59);
+    if(norm && reloc==1) score=maximum(score,.985);
+    if(semantic && strong>=2) score=maximum(score,.9);
+    if(equal(a[4],b[4]) && equal(a[6],b[6]) && strong>=2) score=maximum(score,.86);
+    if(!norm && strong<2) score=minimum(score,.77);
+    if(reloc<1 && strong<2) score=minimum(score,.7);
+    score=unit(score);
+    identity=norm && reloc==1?2:semantic && strong>=2 && score>=.88?3:
+      score>=.78 && strong>=2?4:score>=.55?5:0;
+    count=s.count;
+  }
+  b[0]=unit(score*(.55+.45*unit(b[15]))*(b[16]<=2?1:b[16]==3?.98:.92));
+  b[1]=identity;
+  b[2]=count;
+  __builtin_memcpy(b+3,reasons,count*8);
+}
+} // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_knowledge")
+int32_t hex_auto_knowledge(double* data,U bytes,U stage,U n,U words,U ids) {
+  const auto addr=reinterpret_cast<uintptr_t>(data);
+  if(!addr || (addr&7) || bytes>8u*1024u*1024u || n>200000 || words>2000000 || ids>2000000 || stage>3) return -1;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* arena=hex::runtime::shared_scratch_arena();
+  const auto base=reinterpret_cast<uintptr_t>(arena->base());
+  if(addr<base || bytes>arena->used() || addr-base>arena->used()-bytes) return -1;
+#elif defined(__wasm__)
+  if(uint64_t(addr)+bytes>uint64_t(__builtin_wasm_memory_size(0))*65536u) return -1;
+#endif
+  const U width=stage==0?4:stage==1?22:stage==2?5:8;
+  if(bytes!=8*(8+width*n)+4*(words+ids)) return -1;
+  auto* rows=data+8;
+  if(!stage) {
+    U strong=0,weak=0;
+    for(U i=0;i<n;++i) {
+      auto* r=rows+4*i;
+      if(equal(data[1],r[1]) || equal(data[2],r[2]) || equal(data[3],r[3])) r[0]=2,++strong;
+      else if(similarity(data[0],r[0])>=.7) r[0]=1,++weak;
+      else r[0]=0;
+    }
+    data[0]=strong?2:1;
+    data[1]=strong?strong:weak;
+  } else if(stage==1) {
+    if(!n) return -1;
+    const U* stream=reinterpret_cast<U*>(rows+22*n);
+    const U* end=stream+words;
+    auto* marks=const_cast<U*>(end);
+    __builtin_memset(marks,0,ids*4);
+    Fingerprint source{};
+    for(U i=0;i<n;++i) {
+      Fingerprint x{};
+      x.r=rows+i*22;
+      if(!x.parse(stream,end)) return -1;
+      for(const auto& bag:x.inputs) for(U j=0;j<bag.n;++j) if(bag.ids[j]>=ids) return -1;
+      if(!i) source=x;
+      else {
+        compare(source,x,marks);
+        x.r[21]=x.r[1] && x.r[0]>=.58;
+      }
+    }
+    if(stream!=end) return -1;
+  } else if(stage==2) {
+    U top[5];
+    U used=0;
+    for(U i=0;i<n;++i) {
+      U j=used;
+      auto* r=rows+i*5;
+      while(j) {
+        auto* prev=rows+top[j-1]*5;
+        if(r[0]<prev[0] || (r[0]==prev[0] && !(r[1]>prev[1]))) break;
+        if(j<5) top[j]=top[j-1];
+        --j;
+      }
+      if(j<5) top[j]=i;
+      if(used<5) ++used;
+    }
+    const double window=data[1]>=0 && __builtin_isfinite(data[1])?data[1]:.045;
+    const bool truncated=data[2] || n>5;
+    auto* best=used?rows+top[0]*5:nullptr;
+    const bool ambiguous=truncated || (used>1 && best[0]-rows[top[1]*5]<window);
+    data[0]=best && !ambiguous && best[0]>=data[0] && best[2]>=1 && best[2]<=4;
+    data[1]=ambiguous;data[2]=truncated;data[3]=used;data[4]=best && best[3]<=2;
+    for(U i=0;i<used;++i) rows[i*5+4]=top[i];
+  } else {
+    for(U i=0;i<n;++i) {
+      auto* r=rows+i*8;
+      if((r[0] && r[0]!=data[0]) || (r[1] && r[1]!=data[1])) continue;
+      if(equal(data[2],r[2]) || equal(data[3],r[3]) ||
+         (r[1] && equal(data[4],r[4]) && (!r[5] || !data[5] || r[5]==data[5])) ||
+         (!r[2] && !r[3] && !r[4] && equal(data[6],r[6]) && equal(data[7],r[7]))) return 1;
+    }
+  }
+  return 0;
+}

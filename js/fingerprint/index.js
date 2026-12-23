@@ -1,4 +1,4 @@
-import { runAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { runAutoBatch, requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { parseOperands } from '../arm64.js';
 import { fnv64ByteView, fnv64Hex } from '../core/identity/fnv64.js';
@@ -543,6 +543,66 @@ function hashTexts(texts, strict) {
     base += count;
   }
   return result;
+}
+
+// The automatic symbol index contains no bytes, instructions or CFG.
+// Preserve v4's public shape, including independent mutable evidence lists.
+// Only encoding scalar inputs and projecting the native digest happen here.
+export function symbolFingerprints(functions) {
+  const results=[];
+  const empty=EMPTY_SORTED;
+  let start=0;
+  while (start<functions.length) {
+    const rows=[];
+    let capacity=0;
+    while (start+rows.length<functions.length && rows.length<4096) {
+      const f=functions[start+rows.length];
+      const fields=[f.objc?.class ? JSON.stringify(f.objc.class) : '',
+        f.swift?.typeDescriptor ? JSON.stringify(f.swift.typeDescriptor) : '',JSON.stringify(f.size)];
+      const bytes=12+3*(fields[0].length+fields[1].length+fields[2].length);
+      if (rows.length && capacity+bytes>1048576) break;
+      if (bytes>4194304) autoWasmRequired('auto_fingerprints','symbol-size');
+      rows.push(fields);
+      capacity+=bytes;
+    }
+    const data=new Uint8Array(capacity);
+    const header=new Uint32Array(data.buffer,0,3*rows.length);
+    let pos=header.byteLength;
+    for (const [i,fields] of rows.entries()) {
+      for (const [j,text] of fields.entries()) {
+        if (!text) continue;
+        const {written}=SHARED_TEXT_ENCODER.encodeInto(text,data.subarray(pos));
+        header[3*i+j]=written;
+        pos+=written;
+      }
+    }
+    requireAutoBatch('auto_fingerprints','hex_auto_symbol_fingerprints',pos,(run,buffer,ptr)=>{
+      new Uint8Array(buffer,ptr,pos).set(data.subarray(0,pos));
+      if (run(ptr,pos,rows.length)) return null;
+      header.set(new Uint32Array(buffer,ptr,header.length));
+      return true;
+    });
+    for (let i=0;i<rows.length;++i) {
+      const f=functions[start+i];
+      results.push(Object.freeze({
+        schema:'hex.function-fingerprint',version:FUNCTION_FINGERPRINT_VERSION,
+        address:canonicalFingerprintAddress(f.address),name:f.name||null,architecture:'unknown',size:f.size,
+        exactBytesHash:null,byteHash:null,normalizedBytesHash:null,normalizedByteHash:null,byteSample:[],
+        instructionSequenceHash:null,instructionBagHash:null,normalizedOperandsHash:null,
+        normalizedOperandBagHash:null,cfgHash:null,basicBlockHashes:empty,semanticHash:null,irHash:null,
+        cfg:{blocks:0,edges:0,exits:0,loops:0,calls:0},
+        semantic:{reads:[],writes:[],rmw:[],calls:[],returnOrigin:null,fieldShape:[],controlFlow:null,thresholds:[],operations:[]},
+        constants:empty,strings:empty,imports:empty,calls:empty,callees:[],callers:[],fieldAccessShape:empty,
+        stackShape:null,runtimeMetadata:empty,
+        objc:{class:f.objc?.class||null,selector:null,methodKind:null,selectors:[],ivars:[],protocols:[],categories:[],messageSendProfile:[]},
+        swift:{typeDescriptor:f.swift?.typeDescriptor||null,conformances:[],witnessUsage:[],vtableUsage:[],metadataAccessors:[],runtimeCalls:[],metadata:[]},
+        relocationNormalization:Object.freeze({confidence:1,masked:0,unknown:0}),
+        hash:header[3*i+2]?fnv64Hex(header[3*i],header[3*i+1]):null,
+      }));
+    }
+    start+=rows.length;
+  }
+  return results;
 }
 
 export function fingerprintFunctions(functions, strict = false) {

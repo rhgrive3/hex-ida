@@ -10388,6 +10388,40 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
   }
 }
 
+// Full native field query. Each output row is [slot, word index, flags
+// with measured width in the upper half]. The query is private to a job.
+export function wasmScanArm64FieldMatches(words, state) {
+  const domain = 'field_access_matches';
+  if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
+  const ex = getHexEngineExportsSafe();
+  if (!isWasmBulkMemorySupported() || typeof ex?.hex_auto_xref !== 'function')
+    return noteFallback(domain, 'wasm_unavailable');
+  if (!(words instanceof Uint32Array) || words.length > VALUE_SCAN_WORDS ||
+      !(state instanceof Uint32Array) || state.length < 10 || (state.length - 6) % 4 ||
+      state.length > 6 + 4 * 65536) return noteFallback(domain, 'invalid_block');
+  const m = (state.length - 6) / 4, n = words.length;
+  const size = 4 * (7 + 6 * m + 17 * n);
+  try {
+    resetEngineScratch(ex);
+    const ptr = allocEngineScratch(ex, size);
+    if (!ptr) return noteFallback(domain, 'oom');
+    const data = new Uint32Array(ex.memory.buffer, ptr, size / 4);
+    data.set(state);
+    data.set(words, state.length);
+    if (ex.hex_auto_xref(ptr, size, 11, n, m) !== HEX_OK || data[3] > 4 * n)
+      return noteFallback(domain, 'invalid_result');
+    const start = state.length + 5 * n;
+    const hits = data.slice(start, start + 3 * data[3]);
+    state.set(data.subarray(0, state.length));
+    recordWasmCall(domain);
+    return hits;
+  } catch (error) {
+    return noteFallback(domain, 'wasm_exception', error, ex);
+  } finally {
+    resetScratchSafe(ex, domain);
+  }
+}
+
 // REG-STAGE1-BATCH (scan-parallel-equivalence): transfer a bounded block,
 // never a scratch pointer. A second job may reset the arena at any await.
 export function wasmScanArm64Branches(words, base, offset, start, end, size) {

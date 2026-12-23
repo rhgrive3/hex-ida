@@ -662,21 +662,20 @@ export function preprocessC11Header(source, options = {}) {
     while (continued-- > 0) logicalLines.push('');
   }
   const text = logicalLines.join('\n');
-  let stripped = '';
+  // Copy intact spans. Appending each character separately creates a
+  // chain of short strings even in headers with no comments.
+  let stripped = '', span = 0;
   let i = 0;
   const n = text.length;
   while (i < n) {
     const ch = text[i];
     if (ch === '"' || ch === "'") {
       const quote = ch;
-      stripped += ch;
       i++;
       while (i < n) {
         const c = text[i];
-        stripped += c;
         i++;
         if (c === '\\' && i < n) {
-          stripped += text[i];
           i++;
         } else if (c === quote) {
           break;
@@ -685,11 +684,14 @@ export function preprocessC11Header(source, options = {}) {
       continue;
     }
     if (ch === '/' && text[i + 1] === '/') {
+      stripped += text.slice(span, i);
       i += 2;
       while (i < n && text[i] !== '\n') i++;
+      span = i;
       continue;
     }
     if (ch === '/' && text[i + 1] === '*') {
+      stripped += text.slice(span, i);
       i += 2;
       while (i < n && !(text[i] === '*' && text[i + 1] === '/')) {
         if (text[i] === '\n') stripped += '\n';
@@ -697,12 +699,13 @@ export function preprocessC11Header(source, options = {}) {
       }
       i += 2;
       stripped += ' ';
+      span = i;
       continue;
     }
-    stripped += ch;
     i++;
   }
 
+  stripped += text.slice(span);
   const rawLines = stripped.split('\n');
   const defines = new Map();
   const includes = [];
