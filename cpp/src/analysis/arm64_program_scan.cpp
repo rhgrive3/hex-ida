@@ -1,5 +1,6 @@
 #include "hex_abi.hpp"
 #include "targets/arm64_decode.hpp"
+#include "arm64_value_scan.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -24,7 +25,7 @@ struct ProgramScanState {
   uint64_t range_end;
   uint32_t total_words;
   uint32_t cur_index;
-  uint32_t flags;  // bit0: canonical_kinds, bit1: tag_memwrite_refs
+  uint32_t flags;  // bit0: canonical_kinds, bit1: tag_memwrite_refs, bit2: parallel worker projection
   uint32_t valid_mask;
   uint32_t fallback_mask;
   uint64_t page_of[32];
@@ -426,6 +427,7 @@ void scan_chunk_impl(
   uint32_t active_fallback_mask = g_scan.fallback_mask;
   uint32_t ek_cursor = g_scan.entry_kill_cursor;
   const uint32_t ek_count = g_scan.entry_kill_count;
+  const bool parallel = (g_scan.flags & 4u) != 0;
   uint32_t n_calls = 0u;
   uint32_t n_refs = 0u;
   uint32_t idx = g_scan.cur_index;
@@ -479,7 +481,20 @@ void scan_chunk_impl(
 
     const uint32_t w = words_ptr[i];
     uint8_t emitted_kind;
-    const uint8_t kind = classify_word_inline<UseCanonical>(w, &emitted_kind);
+    // REG-SCAN-BATCH (scan-parallel-equivalence): preserve both the fast
+    // register effects and canonical index tags, e.g. SVC #0 is SYS.
+    uint8_t kind;
+    if (parallel) {
+      kind = hex::value_scan::scan_kind(w);
+      emitted_kind = kind;
+      if ((w & 0x7f20001fU) == 0x6a20001fU) emitted_kind = HEX_ARM64_KIND_LOGIC;
+      else if ((w & 0x7f800000U) == 0x13800000U) emitted_kind = HEX_ARM64_KIND_SHIFT;
+      else if ((w & 0x5f200000U) == 0x1e000000U) emitted_kind = HEX_ARM64_KIND_FCONV;
+      else if ((w & 0xff3fe000U) == 0x04000000U) emitted_kind = HEX_ARM64_KIND_ARITH;
+      else if (kind == HEX_ARM64_KIND_LITERAL) emitted_kind = HEX_ARM64_KIND_LOAD;
+    } else {
+      kind = classify_word_inline<UseCanonical>(w, &emitted_kind);
+    }
     out_kinds[i] = emitted_kind;
 
     // Fast path when no register holds a tracked ADRP/ADR page or entryFallback:
@@ -659,6 +674,7 @@ void scan_chunk_impl(
             static_cast<int64_t>(static_cast<int32_t>(((w >> 5) & 0x7ffffu) << 13) >> 13) * 4LL;
         emit_ref(pc, pc + static_cast<uint64_t>(delta), 1u);
       }
+      // REG-FP-GP (scan-parallel-equivalence): LDR D0,literal leaves X0 intact.
       if (!is_prefetch_literal(w) && ((w >> 26) & 1u) == 0u) {
         const uint32_t rb = 1u << (w & 0x1fu);
         active_page_mask &= ~rb;

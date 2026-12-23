@@ -9,6 +9,7 @@ on:
       - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
       - 'tools/validation/cast-expr-simplify-proof.py'
+      - 'tools/validation/ir-subscript-proof.py'
       - '.github/workflows/magic-division-proof.yml'
   push:
     branches: [main]
@@ -20,6 +21,7 @@ on:
       - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
       - 'tools/validation/cast-expr-simplify-proof.py'
+      - 'tools/validation/ir-subscript-proof.py'
       - '.github/workflows/magic-division-proof.yml'
   workflow_dispatch:
 permissions:
@@ -37,3 +39,4 @@ jobs:
           sudo apt-get install -y --no-install-recommends z3
       - run: python3 tools/validation/magic-division-proof.py
       - run: python3 tools/validation/cast-expr-simplify-proof.py
+      - run: python3 tools/validation/ir-subscript-proof.py

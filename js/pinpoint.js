@@ -32,6 +32,10 @@ export * from './pinpoint/location-function.js';
 
 export const DEFAULT_PER_FUNCTION_BUDGET_MS = 1500;
 export const PER_FUNCTION_BUDGET_EXCEEDED_REASON = 'per-function-budget-exceeded';
+// REG-PINPOINT-COLD-START (#10138, tests/pinpoint-ui-runtime.mjs).
+// Only the UI adapters register a bounded startup handshake. Never call
+// initialization methods on an arbitrary user-supplied analysis callback.
+export const pinpointWorkerStartup = new WeakMap();
 const DEFAULT_PINPOINT_ANALYSIS_TIMEOUT_MS = DEFAULT_PER_FUNCTION_BUDGET_MS;
 const MAX_PINPOINT_ANALYSIS_TIMEOUT_MS = 120_000;
 const DEFAULT_ACCESS_SCAN_TIMEOUT_MS = 45_000;
@@ -511,6 +515,16 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
     if (!state.uniqueKeys.has(key)) {
       if (state.uniqueKeys.size >= uniqueLimit) throw analysisBudgetError(uniqueLimit);
       state.uniqueKeys.add(key);
+    }
+    // Start only on a real cache miss that has passed the function budget.
+    // #10138: a 1.4 s cold import consumed almost all of the first method's
+    // 1.5 s allowance. Worker bootstrap has a separate 30 s watchdog.
+    const startup = pinpointWorkerStartup.get(analyze);
+    if (startup) {
+      await startup(args[0], args[1], { ...args[2], signal: argSignal || opts?.signal });
+      if (opts?.signal?.aborted || opts?.isCancelled?.() || argSignal?.aborted) {
+        throw abortError(argSignal?.aborted ? argSignal.reason : opts?.signal?.reason);
+      }
     }
     const startedAt = Date.now();
     const controller = new AbortController();

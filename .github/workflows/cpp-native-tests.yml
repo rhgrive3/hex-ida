@@ -8,6 +8,7 @@ on:
       - 'cpp/**'
       - 'third_party/**'
       - 'wasm/**'
+      - '!wasm/hex_engine.wasm' # generated output, see CI-NATIVE-WASM-OUTPUT below
       - 'scripts/run-cpp-native-tests.mjs'
       - 'tools/ci/compiler-cache.mjs'
       - 'tools/ci/toolchains/**'
@@ -67,7 +68,13 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           changed="$(mktemp)"
           trap 'rm -f "$changed"' EXIT
-          git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$changed"
+          # CI-NATIVE-WASM-OUTPUT: the native and sanitizer suites compile cpp/
+          # and third_party/; none reads the generated wasm/hex_engine.wasm. A
+          # generated-train head whose only native-list path is that output (#10124) has
+          # the same native inputs as its base, already tested when they were
+          # merged. Every real input, including other wasm/ sources, still runs.
+          # Regression: tests/ci/ci-hardening-and-workflows.test.mjs.
+          git diff --name-only --no-renames -z "$BASE_SHA" HEAD -- . ':(exclude)wasm/hex_engine.wasm' > "$changed"
           if grep -zE '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|tools/ci/toolchains/|\.github/workflows/toolchain-image\.yml$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)' < "$changed" >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else

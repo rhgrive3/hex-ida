@@ -2,11 +2,6 @@
 
 // AArch64 ELF mapping symbols are delivered as region.dataInCode intervals.
 // Keep those bytes out of every instruction-derived public worker result.
-const __dicGetChunk = getChunk;
-const __dicScanProgram = scanProgram;
-const __dicFindXrefs = findXrefs;
-const __dicGuessFunctions = guessFunctions;
-const __dicRunSearch = runSearch;
 
 const __dicRangeCache = new WeakMap();
 function __dicRanges(region) {
@@ -88,8 +83,8 @@ function __dicCodeSpans(region, reasons = null) {
   return spans;
 }
 
-getChunk = async function getChunkDataInCode(args) {
-  const result = await __dicGetChunk(args);
+async function getChunkDataInCode(args) {
+  const result = await getChunk(args);
   const region = regions.get(args.regionId);
   if (!region || !args.wantAsm || !result?.bytes?.length || !__dicRanges(region).length) return result;
   const mn = String(result.mn || '').split('\n');
@@ -105,23 +100,13 @@ getChunk = async function getChunkDataInCode(args) {
     ops[i] = word == null ? '' : `0x${word.toString(16).padStart(8, '0')}`;
   }
   return { ...result, mn:mn.join('\n'), ops:ops.join('\n') };
-};
-
-let __dicTempRegionSeq = 0;
-function __dicTempRegionKey(regionId) {
-  let key;
-  do {
-    __dicTempRegionSeq += 1;
-    key = `${regionId}:__dic:${__dicTempRegionSeq}`;
-  } while (regions.has(key));
-  return key;
 }
 
-scanProgram = async function scanProgramDataInCode(args) {
+async function scanProgramDataInCode(args) {
   const region = regions.get(args.regionId);
   const reasons = [];
   const spans = region ? __dicCodeSpans(region, reasons) : [];
-  if (!region || !__dicRanges(region).length) return __dicScanProgram(args);
+  if (!region || !__dicRanges(region).length) return scanProgramWithLoopProvenance(args);
   const words = Math.floor(Number(region.size) / 4);
   const capOf = (value, hard) => value == null ? hard : Math.max(0, Math.min(hard, Math.floor(Number(value) || 0)));
   const callCap = capOf(args.callLimit, MAX_EDGES);
@@ -159,21 +144,13 @@ scanProgram = async function scanProgramDataInCode(args) {
     const remainingCalls = Math.min(Math.max(0, callCap - totalCalls), Math.floor(remainingDataBytes / CALL_ENTRY_BYTES));
     const remainingRefs = Math.min(Math.max(0, refCap - totalRefs), Math.floor(remainingDataBytes / REF_ENTRY_BYTES));
     const sub = { ...original, fileOffset:BigInt(original.fileOffset) + delta, vmAddr:span.start, size:span.end - span.start, dataInCode:[] };
-    const tempKey = __dicTempRegionKey(args.regionId);
-    regions.set(tempKey, sub);
-    let part;
-    try {
-      part = await __dicScanProgram({
-        ...args,
-        regionId: tempKey,
-        callLimit: remainingCalls,
-        refLimit: remainingRefs,
-        kindLimit: remainingKinds,
-      });
-    } finally {
-      regions.delete(tempKey);
-    }
+    // REG-WORKER-SCOPE: a code span must stay private across awaits.
+    const part = await scanProgramWithLoopProvenance({
+      ...args, callLimit:remainingCalls, refLimit:remainingRefs, kindLimit:remainingKinds,
+    }, sub);
     if (part?.cancelled) { cancelledResult = true; break; }
+    // REG-WORKER-SCOPE: never merge a partial response as a zero-edge span.
+    if (!part || !('callCount' in part)) throw new Error('Invalid program scan result.');
     if (part.kinds?.length && wordBase < kinds.length) {
       const copyLen = Math.min(part.kinds.length, kinds.length - wordBase);
       if (copyLen > 0) {
@@ -266,12 +243,12 @@ scanProgram = async function scanProgramDataInCode(args) {
     completeness:{ complete:reasons.length===0, reasons, memoryBudgetBytes:budgetBytes, allocatedBytes:usedBytes },
     __transfer:[callFrom.buffer,callTo.buffer,refFrom.buffer,refTo.buffer,refKind.buffer,kinds.buffer],
   };
-};
+}
 
-findXrefs = async function findXrefsDataInCode(args) {
+async function findXrefsDataInCode(args) {
   const region = regions.get(args.regionId);
   const spans = region ? __dicCodeSpans(region) : [];
-  if (!region || !__dicRanges(region).length) return __dicFindXrefs(args);
+  if (!region || !__dicRanges(region).length) return findXrefsLoopSafe(args);
   if (typeof canonicalAddress === 'function') canonicalAddress(args.target);
   else BigInt(args.target);
   const rawLimit = args.limit === undefined || args.limit === null ? 2000 : Number(args.limit);
@@ -284,14 +261,7 @@ findXrefs = async function findXrefsDataInCode(args) {
     const rowBaseBig = delta / 4n;
     const rowBase = Number(rowBaseBig);
     const sub = { ...original, fileOffset:BigInt(original.fileOffset)+delta, vmAddr:span.start, size:span.end-span.start, dataInCode:[] };
-    const tempKey = __dicTempRegionKey(args.regionId);
-    regions.set(tempKey, sub);
-    let part;
-    try {
-      part = await __dicFindXrefs({ ...args, regionId: tempKey, limit:Math.max(0, cap-results.length) });
-    } finally {
-      regions.delete(tempKey);
-    }
+    const part = await findXrefsLoopSafe({ ...args, limit:Math.max(0, cap-results.length) }, sub);
     if (part?.cancelled) return { results, cancelled:true, capped:false };
     for (const entry of part?.results || []) {
       if (entry && typeof entry.row === 'number') {
@@ -305,10 +275,10 @@ findXrefs = async function findXrefsDataInCode(args) {
     if (results.length >= cap) break;
   }
   return { results:results.slice(0,cap), cancelled:false, capped:results.length>=cap };
-};
+}
 
-guessFunctions = async function guessFunctionsDataInCode(args) {
-  const result = await __dicGuessFunctions(args);
+async function guessFunctionsDataInCode(args) {
+  const result = await guessFunctionsHardened(args);
   const region = regions.get(args.regionId);
   const isTyped = result?.starts instanceof BigUint64Array;
   if (!region || !__dicRanges(region).length || !(Array.isArray(result?.starts) || isTyped)) return result;
@@ -354,11 +324,11 @@ guessFunctions = async function guessFunctionsDataInCode(args) {
     return { ...result, starts: filtered, __transfer: transfer };
   }
   return { ...result, starts: result.starts.filter(keep) };
-};
+}
 
-runSearch = async function runSearchDataInCode(args) {
-  const result = await __dicRunSearch(args);
+async function runSearchDataInCode(args) {
+  const result = await runSearchHardened(args);
   const region = regions.get(args?.regionId);
   if (!region || args?.kind !== 'asm' || !Array.isArray(result?.results) || !__dicRanges(region).length) return result;
   return { ...result, results:result.results.filter((entry)=>entry?.addr==null || !__dicContains(region,entry.addr,BigInt(INSN_SIZE))) };
-};
+}

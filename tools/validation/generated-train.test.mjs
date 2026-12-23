@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { outputs, needsTrain, inspectProjection, needsProjection, projectionMetadata } from './generated-train.mjs';
+import { fileURLToPath } from 'node:url';
+import { outputs, needsTrain, inspectProjection, needsProjection, projectionMetadata, isProvenanceOnly, supersededTrains } from './generated-train.mjs';
 assert.equal(needsTrain([]), false);
 assert.equal(needsTrain(outputs), false);
 assert.equal(needsTrain(['cpp/a.cpp', ...outputs]), true);
@@ -68,10 +69,58 @@ try {
   write('wasm/hex_engine.wasm','unexpected stale artifact');
   commit('stale artifact');
   assert.equal(needsProjection(cwd), true, 'artifact mismatch cannot skip recovery');
+  // CI-TRAIN-PROVENANCE-ONLY: exercise the real `stage` CLI on both sides.
+  const stage = () => {
+    const out = execFileSync(process.execPath, [fileURLToPath(new URL('./generated-train.mjs', import.meta.url)), 'stage'],
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    git('reset', '-q');
+    return out;
+  };
+  const manifest = (stamp, extra = {}) => write('MANIFEST.json', JSON.stringify({
+    generatedAt: stamp, baseCommit: stamp, trainProjection: projectionMetadata(cwd), modules: ['a'], ...extra }));
+  manifest('one');
+  assert.equal(stage(), 'true', 'HEAD without provenance fields must be published');
+  commit('provenance projection');
+  write('source.cpp', 'comment-only source event');
+  commit('source event with identical artifacts');
+  assert.equal(needsProjection(cwd), true, 'a source event is always rebuilt');
+  manifest('two');
+  assert.equal(isProvenanceOnly(['MANIFEST.json'], cwd), true);
+  assert.equal(stage(), 'false', 'commit label, time and fingerprint alone must not open a PR');
+  assert.equal(needsProjection(cwd), true, 'a skipped publication must still be rebuilt by the next push');
+  manifest('two', { modules: ['a', 'b'] });
+  assert.equal(stage(), 'true', 'any other manifest difference is content');
+  manifest('two', { trainProjection: { ...projectionMetadata(cwd), version: 2 } });
+  assert.equal(stage(), 'true', 'an unknown projection version is published');
+  write('MANIFEST.json', 'not json');
+  assert.equal(isProvenanceOnly(['MANIFEST.json'], cwd), false, 'unreadable manifests are never equal');
+  manifest('two');
+  write('docs/generated/facts.json', 'new facts');
+  assert.equal(stage(), 'true', 'any second changed output is content');
+  git('restore', 'docs/generated/facts.json', 'MANIFEST.json');
+  write('wasm/hex_engine.wasm', 'artifact not matching the merged marker');
+  commit('artifact drift');
+  const drift = JSON.parse(readFileSync(join(cwd, 'MANIFEST.json'), 'utf8'));
+  write('MANIFEST.json', JSON.stringify({ ...drift, generatedAt: 'three' }));
+  assert.equal(stage(), 'true', 'markers that both miss the committed artifact prove nothing');
+  git('restore', 'MANIFEST.json');
   git('rm', 'MANIFEST.json');
   commit('missing manifest');
   assert.equal(needsProjection(cwd), true, 'missing tracked manifest must rebuild');
 } finally {
   rmSync(cwd,{recursive:true,force:true});
+}
+// CI-TRAIN-SUPERSEDE: only this repository's exact publisher branches qualify.
+{
+  const now = 'a'.repeat(40), old = 'b'.repeat(40), repo = 'owner/repo';
+  const pr = (number, over = {}) => ({ number, state: 'open', base: { ref: 'main' }, labels: [{ name: 'generated-train' }],
+    head: { ref: 'automation/generated-' + old, repo: { full_name: repo } }, ...over });
+  const head = (ref, full_name = repo) => ({ head: { ref, repo: { full_name } } });
+  assert.deepEqual(supersededTrains([
+    pr(1), pr(2, head('automation/generated-' + now)), pr(3, head('automation/generated-' + old, 'fork/repo')),
+    pr(4, head('automation/generated-' + old + '-x')), pr(5, head('fix/feature')), pr(6, { labels: [] }),
+    pr(7, { state: 'closed' }), pr(8, { base: { ref: 'release' } }), pr(9, { head: { ref: 'automation/generated-' + old, repo: null } }),
+  ], now, repo), [{ number: 1, sha: old }]);
+  assert.throws(() => supersededTrains([], 'main', repo), /Invalid supersede/);
 }
 console.log('generated train policy: PASS');

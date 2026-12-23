@@ -1,0 +1,81 @@
+// @ts-check
+
+// JS fallback and WASM share the input line format and source tracking.
+export function lineText(item) {
+  return typeof item === 'string' ? item : String(item?.text ?? '');
+}
+
+// REG-IDA-BODY-INDENT (tests/wasm-phase15-ida-style-full-parity.test.mjs):
+// Sending `  uint64 x8 = 0;` as depth zero prevents WASM from recognizing
+// a body declaration. Decode the same input depth before either pipeline.
+export function detectIndentUnit(lines) {
+  if (!Array.isArray(lines)) return 4;
+  let minPos = Infinity;
+  for (let i = 0; i < lines.length; i++) {
+    const item = lines[i];
+    if (typeof item === 'object' && item && Number.isInteger(item.indent)) return 4;
+    const text = lineText(item);
+    if (!text || text.trim() === '') continue;
+    const ws = /^\s*/.exec(text)[0];
+    if (!ws || ws.includes('\t')) continue;
+    if (ws.length > 0 && ws.length < minPos) minPos = ws.length;
+  }
+  return minPos === 2 ? 2 : 4;
+}
+
+export function lineIndent(item, text, indentUnit) {
+  const unit = indentUnit === 2 ? 2 : 4;
+  return typeof item === 'object' && item && Number.isInteger(item.indent)
+    ? item.indent
+    : Math.floor((/^\s*/.exec(text)[0].replace(/\t/g, '    ').length) / unit);
+}
+
+/** @param {any} base @param {any[] | null} extraSrcs */
+export function mergeSourceObjects(base, extraSrcs) {
+  if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
+  const addrList = [];
+  const addrSeen = new Set();
+  const rowList = [];
+  const rowSeen = new Set();
+  const addAddr = (a) => {
+    if (a === null || a === undefined || a === '') return;
+    const k = String(a);
+    if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
+  };
+  const addRow = (r) => {
+    if (r === null || r === undefined) return;
+    const k = String(r);
+    if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
+  };
+  const collect = (it) => {
+    if (!it || typeof it !== 'object') return;
+    if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
+    addAddr(it.addr);
+    if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
+    addRow(it.row);
+  };
+  collect(base);
+  for (const s of extraSrcs) collect(s);
+  if (addrList.length === 0 && rowList.length === 0) return base;
+  const prevSrc = (base.source && typeof base.source === 'object') ? base.source : {};
+  return { ...base, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+}
+
+/** @param {any} src @param {number} indent @param {string} code @param {string} cmt @param {string} kind @param {boolean} blank @param {boolean} usesObjects @param {any[] | null} [extraSrcs] */
+export function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects, extraSrcs = null) {
+  const text = blank ? '' : code + (cmt ? (code ? ' ' : '') + cmt : '');
+  if (!usesObjects) {
+    return blank ? '' : '    '.repeat(Math.max(0, indent)) + text;
+  }
+  const rawBase = src && typeof src === 'object'
+    ? src
+    : { row: null, addr: null, note: null, _origIdx: -1 };
+  const base = extraSrcs ? mergeSourceObjects(rawBase, extraSrcs) : rawBase;
+  return {
+    ...base,
+    // Keep the decompiler's own line kind: provenance keys (`L<n>:<kind>`) depend on it.
+    kind: blank ? 'blank' : (base.kind ?? kind ?? 'stmt'),
+    indent,
+    text,
+  };
+}

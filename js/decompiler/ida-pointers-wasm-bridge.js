@@ -1,6 +1,7 @@
 // Phase 13: 1-shot WASM bridge for full `ida-pointers.js` (`rewritePointers`).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
+import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
@@ -136,8 +137,8 @@ export function rewritePointersWasm(recs, options = null) {
   }
   const outStrCap = Math.min(SCRATCH_BUDGET - fixedNeed, Math.max(textLen * 3 + 16384, 65536));
 
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const argsPtr = ex.hex_engine_scratch_alloc(ARGS_SIZE) >>> 0;
     const textPtr = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
     const recsPtr = ex.hex_engine_scratch_alloc(n * IN_REC_SIZE) >>> 0;
@@ -307,9 +308,9 @@ export function rewritePointersWasm(recs, options = null) {
     recordWasmCall('ida_pointers_full');
     return outRecs;
   } catch (err) {
-    recordFallback(`ida_pointers_full:exception_${err?.name || 'error'}`);
+    recordBridgeFailure(ex, `ida_pointers_full:exception_${err?.name || 'error'}`, err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_pointers_full');
   }
 }

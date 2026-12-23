@@ -399,19 +399,21 @@ afterEach(() => {
   resetHexEngineForTest();
 });
 
-describe('Phase 9b WASM Loader Init-Order Gate (34 getHexEngineExports files)', () => {
+describe('Phase 9b WASM Loader Init-Order Gate', () => {
   const auditRecords = auditGetHexEngineExportsCallers();
   const callerRecords = auditRecords.filter((r) => !r.isCanonicalDef);
 
-  it('discovers all 34 js/ files referencing getHexEngineExports (1 canonical loader + 33 callers)', () => {
-    assert.equal(
-      auditRecords.length,
-      34,
-      `Expected 34 files referencing getHexEngineExports under js/, found ${auditRecords.length}`,
-    );
+  it('audits every loader reference, including nested modules and new callers', () => {
+    // Independently enumerate callers so moving a wrapper cannot drop coverage.
+    const expected = fs.globSync(['js/**/*.js', 'js/**/*.mjs'], { cwd: REPO_ROOT })
+      .map(toPosix)
+      .filter(file => /\bgetHexEngineExports\w*\b/.test(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8')))
+      .sort();
+    assert.deepEqual(auditRecords.map(r => r.relPath).sort(), expected);
+    assert.ok(expected.includes('js/core/hex-engine-bridge.js'));
     const canonical = auditRecords.find((r) => r.isCanonicalDef);
     assert.ok(canonical, `Canonical loader ${CANONICAL_WASM_LOADER} must be present`);
-    assert.equal(callerRecords.length, 33, 'Expected 33 caller/bridge files');
+    assert.equal(callerRecords.length, expected.length - 1, 'One canonical loader, all other files audited');
 
     for (const rec of callerRecords) {
       assert.ok(
@@ -425,7 +427,7 @@ describe('Phase 9b WASM Loader Init-Order Gate (34 getHexEngineExports files)', 
     }
   });
 
-  it('proves zero synchronous top-level getHexEngineExports calls across all 33 caller files', () => {
+  it('proves zero synchronous top-level getHexEngineExports calls across all caller files', () => {
     const violations = [];
     for (const rec of callerRecords) {
       for (const call of rec.topLevelCalls) {
@@ -468,11 +470,11 @@ describe('Phase 9b WASM Loader Init-Order Gate (34 getHexEngineExports files)', 
 
   it('verifies bootstrap order and acyclic dependency graph from index.html -> js/app.js & js/ux.js -> hex-engine-wasm.js', () => {
     const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'index.html'), 'utf8');
-    const preloadIdx = indexHtml.indexOf('<link rel="preload" as="fetch" href="./wasm/hex_engine.wasm" crossorigin>');
+    // A06-08: source mode starts the embedded loader. A fetch preload downloads it twice.
+    assert.doesNotMatch(indexHtml, /<link\b[^>]*\bpreload\b[^>]*hex_engine\.wasm/i);
     const appScriptIdx = indexHtml.indexOf('<script type="module" src="./js/app.js"></script>');
     const uxScriptIdx = indexHtml.indexOf('<script type="module" src="./js/ux.js"></script>');
-    assert.ok(preloadIdx >= 0, 'index.html must preload ./wasm/hex_engine.wasm');
-    assert.ok(appScriptIdx > preloadIdx, 'js/app.js must load after WASM preload link');
+    assert.ok(appScriptIdx >= 0, 'index.html must start the application module');
     assert.ok(uxScriptIdx > appScriptIdx, 'js/ux.js must load after js/app.js');
 
     const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'js', 'app.js'), 'utf8');
