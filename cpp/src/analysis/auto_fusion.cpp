@@ -1,0 +1,426 @@
+#include "auto_math.hpp"
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
+namespace {
+using hex::auto_math::log;
+using hex::auto_math::exp;
+constexpr unsigned H = 52, W = 22;
+enum Column { Code, Family, Group, Identifies, Verified, Source, Correlation, Lr,
+              Strength, Cap, Raw, Applied, Factor, Nth, Kept, Order, MergeIndex,
+              MergeCount, MergeSum, MergeFactor, MergeDetail, HasDetail };
+constexpr unsigned metadata = 1, structural = 2, dataflow = 3;
+bool valid(double* p, unsigned bytes) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if (!addr || (addr & 7u) || (bytes & 7u) || bytes < H*8 || bytes > 8*1024*1024) return false;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* a = hex::runtime::shared_scratch_arena();
+  const uintptr_t base = reinterpret_cast<uintptr_t>(a->base());
+  return addr >= base && bytes <= a->used() && addr - base <= a->used() - bytes;
+#elif defined(__wasm__)
+  return uint64_t(addr) + bytes <= uint64_t(__builtin_wasm_memory_size(0))*65536;
+#else
+  return true;
+#endif
+}
+double min(double a, double b) { return a < b ? a : b; }
+double max(double a, double b) { return a > b ? a : b; }
+double unit(double a) { return min(1, max(0, a)); }
+double count(double a, double fallback) { return __builtin_isfinite(a) && a >= 0 ? a : fallback; }
+bool index_ok(double v, double bound) { return v >= 0 && v < bound && v == __builtin_floor(v); }
+
+template<typename Before>
+void stable_order(unsigned* order, unsigned n, Before before) {
+  for (unsigned i = 1; i < n; ++i) {
+    const unsigned id = order[i];
+    unsigned j = i;
+    while (j && before(id, order[j-1])) { order[j] = order[j-1]; --j; }
+    order[j] = id;
+  }
+}
+
+double calibrate(double score, const double* pts, unsigned n) {
+  if (!n) return score;
+  if (score <= pts[0]) return unit(pts[1]);
+  for (unsigned i = 2; i < 2*n; i += 2) {
+    if (score > pts[i]) continue;
+    double t = (score - pts[i-2]) / max(1e-12, pts[i] - pts[i-2]);
+    return unit(pts[i-1] + (pts[i+1] - pts[i-1]) * t);
+  }
+  return unit(pts[2*n-1]);
+}
+
+bool fuse(double* p, unsigned n, unsigned m) {
+  const auto row = [p](unsigned i) { return p + H + W*i; };
+  unsigned order[1024];
+  const double prior = __builtin_isfinite(p[2]) ? max(1e-9, min(0.5, p[2]))
+      : 1 / max(2, count(p[0], 200) + count(p[1], 40));
+  double odds = log(prior / (1 - prior));
+  for (unsigned i = 0; i < n; ++i) {
+    double* r = row(i);
+    // Output slots 10..14 initially carry authority metadata and the
+    // three optional table/caller values. An adapter LR is never calibrated.
+    if (!r[10] && r[11] && __builtin_isfinite(r[12])) r[Lr]=r[12];
+    if (__builtin_isfinite(r[13]) && r[13]>1) r[Cap]=r[13];
+    if (__builtin_isfinite(r[14]) && r[14]>1) r[Cap]=r[14];
+    if (!index_ok(r[Family], 7) || !index_ok(r[Group], 8) ||
+        !index_ok(r[Source], n+1) || !index_ok(r[Correlation], n+1) ||
+        !index_ok(r[Code], 65536) || !__builtin_isfinite(r[Lr]) || r[Lr] <= 0 ||
+        !__builtin_isfinite(r[Cap]) || r[Cap] <= 1) return false;
+    r[Strength] = unit(count(r[Strength], 0));
+    r[Raw] = log(max(1e-6, r[Lr])) * r[Strength];
+    r[Kept] = r[Applied] = r[Nth] = 0;
+    order[i] = i;
+  }
+  // A repeated source is consumed even when correlation subsequently
+  // suppresses the item. Negative observations are never pooled.
+  stable_order(order, n, [&](unsigned a, unsigned b) {
+    const auto *x = row(a), *y = row(b);
+    if (x[Raw] <= 0 || y[Raw] <= 0) return x[Raw] <= 0 && y[Raw] > 0;
+    return x[Raw] != y[Raw] ? x[Raw] > y[Raw] : x[Code] < y[Code];
+  });
+  bool source[1025]{}, correlated[1025]{};
+  unsigned used = 0;
+  for (unsigned i = 0; i < n; ++i) {
+    const auto* r = row(order[i]);
+    if (r[Raw] > 0) {
+      const unsigned key = unsigned(r[Source]), group = unsigned(r[Correlation]);
+      if (key && source[key]) continue;
+      source[key] = true;
+      if (group && correlated[group]) continue;
+      correlated[group] = true;
+    }
+    order[used++] = order[i];
+  }
+  stable_order(order, used, [&](unsigned a, unsigned b) {
+    const auto *x = row(a), *y = row(b);
+    if (x[Identifies] != y[Identifies]) return x[Identifies] > y[Identifies];
+    return __builtin_fabs(x[Raw]) > __builtin_fabs(y[Raw]);
+  });
+  double families[7]{}, groups[8]{}, net[8]{};
+  double id = 0;
+  unsigned nf = 0, ng = 0, pos = 0;
+  bool seen_f[7]{}, seen_g[8]{}, positive[7]{};
+  for (unsigned i = 16; i < H; ++i) p[i] = 0;
+  unsigned verified = 0, detail = 0;
+  for (unsigned i = 0; i < used; ++i) {
+    auto* r = row(order[i]);
+    const unsigned f = unsigned(r[Family]), g = unsigned(r[Group]);
+    double delta = r[Raw];
+    if (delta > 0) {
+      unsigned nth = 0;
+      for (unsigned j = 0; j < i; ++j) {
+        const auto* prev = row(order[j]);
+        if (prev[Raw] > 0 && prev[Code] == r[Code]) ++nth;
+      }
+      r[Nth] = nth;
+      const double scale = r[Identifies] ? 1 : 0.2 + 0.8 * unit(id / log(10));
+      delta *= (1 / (1 + nth * (f == 6 ? 0.45 : 1.2))) * scale;
+      delta = min(delta, max(0, log(r[Cap]) - families[f]));
+      if (g == metadata || g == dataflow)
+        delta = min(delta, max(0, log(g == metadata ? 9600 : 6000) - groups[g]));
+      families[f] += delta;
+      groups[g] += delta;
+      if (r[Identifies]) id += delta;
+      if (r[Verified] && delta > 0) ++verified;
+    }
+    if (!seen_f[f]) { p[16+nf++] = f+1; seen_f[f] = true; }
+    if (delta > 0 && !positive[f]) { p[30+pos++] = f+1; positive[f] = true; }
+    if (g && delta && !seen_g[g]) { p[37+ng++] = g; seen_g[g] = true; }
+    p[23+f] += delta;
+    r[Kept] = i+1;
+    r[Applied] = delta;
+    if (!delta) continue;
+    odds += delta;
+    net[g] += delta;
+    r[Factor] = exp(delta);
+    row(detail++)[Order] = order[i];
+  }
+  for (unsigned i = 0; i < detail; ++i) order[i] = unsigned(row(i)[Order]);
+  stable_order(order, detail, [&](unsigned a, unsigned b) { return row(a)[Applied] > row(b)[Applied]; });
+  unsigned merged[1024], codes = 0;
+  for (unsigned i = 0; i < detail; ++i) {
+    row(i)[Order] = order[i];
+    auto* r = row(order[i]);
+    unsigned j = 0;
+    while (j < codes && row(merged[j])[Code] != r[Code]) ++j;
+    if (j == codes) {
+      merged[codes++] = order[i];
+      r[MergeCount] = r[MergeSum] = 0;
+      r[MergeDetail] = order[i];
+    }
+    auto* first = row(merged[j]);
+    first[MergeSum] += r[Applied];
+    ++first[MergeCount];
+    if (!row(unsigned(first[MergeDetail]))[HasDetail]) first[MergeDetail] = order[i];
+  }
+  stable_order(merged, codes, [&](unsigned a, unsigned b) {
+    return __builtin_fabs(row(a)[MergeSum]) > __builtin_fabs(row(b)[MergeSum]);
+  });
+  for (unsigned i = 0; i < codes; ++i) {
+    row(i)[MergeIndex] = merged[i];
+    auto* r = row(merged[i]);
+    r[MergeFactor] = exp(r[MergeSum]);
+  }
+  p[0] = prior;
+  p[1] = odds;
+  p[2] = verified ? odds : min(odds, log(0.97/0.03));
+  p[3] = 1 / (1 + exp(-p[2]));
+  p[4] = calibrate(p[3], row(n), m);
+  p[5] = verified;
+  p[6] = id;
+  p[7] = 0.2 + 0.8 * unit(id / log(10));
+  p[8] = detail;
+  p[9] = codes;
+  unsigned mask = 0;
+  for (unsigned g = 1; g < 8; ++g) if (net[g] > 0) mask |= 1u << g;
+  p[10] = mask;
+  p[11] = __builtin_floor(p[2]*100 + 0.5)/100;
+  p[12] = p[4] >= 0.85 ? 4 : p[4] >= 0.5 ? 3 : p[4] >= 0.15 ? 2 : 1;
+  p[13] = min(3, p[12]);
+  p[14] = p[4] >= 0.99 && verified;
+  p[15] = 0;
+  for (unsigned i = 0; i < detail; ++i) {
+    const auto* r = row(order[i]);
+    if (!r[Group]) p[15] = 1;
+  }
+  for (unsigned i = 1; i < 8; ++i) p[43+i] = net[i];
+  return true;
+}
+
+void decide(double* p) {
+  const double margin = p[1] ? p[0] - p[2] : __builtin_inf();
+  const double prob = p[3];
+  const unsigned mask = unsigned(p[6]), groups = __builtin_popcount(mask);
+  const bool trusted = p[7] && mask == ((1u<<metadata) | (1u<<structural)) && !p[10];
+  unsigned missing = (!(p[4] > 0) ? 1 : 0) | (!(p[5] > 0) ? 2 : 0) | (groups < 3 ? 4 : 0)
+    | (prob < 0.99 ? 8 : 0) | (margin < log(20) ? 16 : 0) | (p[8] ? 32 : 0);
+  unsigned v = !missing ? 3
+    : prob >= 0.85 && margin >= log(4) && (groups >= 3 || trusted) ? 2
+    : prob >= 0.35 || (p[1] && margin < log(4) && prob >= 0.05) ? 1 : 0;
+  if (!(p[4] > 0) && v > 1) v = 1;
+  if (p[9] >= 0 && v) {
+    if (p[9] < v) v = unsigned(p[9]);
+    missing |= 64;
+  }
+  p[0] = v; p[1] = margin; p[2] = exp(margin); p[3] = groups; p[4] = missing;
+}
+// Variable-length UTF-16 keys are used only for tied C++ fields. The
+// ordinary lane is stable even when two capped probabilities are equal.
+bool rank(double* p, unsigned n, unsigned chars, bool field) {
+  constexpr unsigned width = 9;
+  const auto row = [p](unsigned i){ return p + H + width*i; };
+  const double* keys = row(n);
+  // The last slot in each row carries the heap permutation.
+  for (unsigned i = 0; i < n; ++i) {
+    row(i)[8] = i;
+    const double* a = row(i);
+    if (!index_ok(a[6], chars+1) || !index_ok(a[7], chars+1) || a[6]+a[7] > chars) return false;
+  }
+  const auto before = [&](unsigned i, unsigned j) {
+    const double *a = row(i), *b = row(j);
+    if (field && a[0] != b[0]) return a[0] < b[0];
+    if (a[1] != b[1]) return a[1] > b[1];
+    if (!field) return i < j;
+    for (unsigned k = 2; k <= 4; ++k) if (a[k] != b[k]) return a[k] > b[k];
+    if (a[5] != b[5]) return a[5] < b[5];
+    if (!a[5]) return i < j;
+    for (unsigned k = 0; k < a[7] && k < b[7]; ++k) {
+      const double x = keys[unsigned(a[6])+k], y = keys[unsigned(b[6])+k];
+      if (x != y) return x < y;
+    }
+    return a[7] != b[7] ? a[7] < b[7] : i < j;
+  };
+  // The final index tie-breaker makes the result stable. Large metadata
+  // tables must be ordered before narrowing the field candidate set.
+  auto sift = [&](unsigned at,unsigned size) {
+    unsigned id = unsigned(row(at)[8]);
+    while (at*2+1 < size) {
+      unsigned child = at*2+1;
+      if (child+1 < size && before(unsigned(row(child)[8]),unsigned(row(child+1)[8]))) ++child;
+      if (!before(id,unsigned(row(child)[8]))) break;
+      row(at)[8] = row(child)[8];
+      at = child;
+    }
+    row(at)[8] = id;
+  };
+  for (unsigned i=n/2; i; --i) sift(i-1,n);
+  for (unsigned i=n; i>1; --i) {
+    const double tmp = row(0)[8]; row(0)[8] = row(i-1)[8]; row(i-1)[8] = tmp;
+    sift(0,i-1);
+  }
+  return true;
+}
+// Rows carry field metadata and the native evidence totals. A recall-lane
+// demotion must not hide the strongest rival when computing the margin.
+enum FieldSlot { Exact, Recall, Literal, Anonymous, Odds, RawOdds, NameOdds, IsVerified,
+                 Checked, UnknownOffset, Peripheral, Scale, VerifiedGain, FieldWidth };
+void field(double* p, unsigned n) {
+  const double* const first = p+H;
+  unsigned best=n, rank=3, remaining=0, rival=0;
+  bool name_rival=false, reachable=false;
+  double best_upper=0;
+  for (unsigned i=0;i<n;++i) {
+    auto* r=p+H+i*FieldWidth;
+    r[UnknownOffset]=r[UnknownOffset] || r[1];
+    if (i && (!rival || r[Odds]>first[rival*FieldWidth+Odds])) rival=i;
+    if (r[IsVerified] || r[0]) continue;
+    const double cap=p[0]>1 && __builtin_isfinite(p[0]) ? p[0] : 4000;
+    const double gain=r[Scale]*max(0,log(cap)-max(0,r[VerifiedGain]));
+    const double upper=r[Odds]+gain+max(0,r[RawOdds]-log(0.97/0.03));
+    const bool strong_name=first[NameOdds]>0 && r[NameOdds]+1e-9>=first[NameOdds];
+    const bool threat=upper>first[Odds]-log(20);
+    if (i && strong_name) name_rival=true;
+    if (i && threat) reachable=true;
+    if (r[Checked] || r[UnknownOffset] || (i && !strong_name && !threat)) continue;
+    const unsigned next_rank=!i ? 0 : strong_name ? 1 : 2;
+    ++remaining;
+    if (next_rank<rank || (rank==next_rank && upper>best_upper)) {
+      rank=next_rank; best=i; best_upper=upper;
+    }
+  }
+  p[0]=best; p[1]=remaining; p[2]=rival; p[3]=name_rival; p[4]=reachable;
+}
+void field_decision(double* p) {
+  const bool budget=p[11], unverified=p[12] || (budget && p[13]);
+  const bool offset=p[14], peripheral=p[15];
+  decide(p);
+  if (budget) p[4]+=128;
+  if (unverified) p[4]+=256;
+  if (offset) p[4]+=512;
+  if ((unverified || offset) && p[0]==3) p[0]=2;
+  if (peripheral) { p[4]+=1024; p[0]=min(p[0],1); }
+}
+// Static evidence for preset goals. The host supplies observation IDs and
+// raw counts only. The strength columns are zero when a rule did not fire.
+constexpr unsigned FieldRow = 60;
+enum ProofSource { Missing, Explicit, Cached, Member };
+// Fail closed. The presence of a malformed explicit proof or cache forbids
+// retrying a lower priority source. Only cache records inherit field counts
+// and then only if the recorded value was not a safe integer.
+void select_proof(double* r) {
+  constexpr double limit=9007199254740992.0;
+  const auto safe=[](double v) { return index_ok(__builtin_fabs(v),limit); };
+  ProofSource source=Missing;
+  double loads=r[51], stores=r[52], offset=r[53];
+  if (r[44]) {
+    if (r[21]==31) source=Explicit;
+    loads=r[22]; stores=r[23]; offset=r[24];
+  } else if (r[45]) {
+    if (r[46]==31) source=Cached;
+    if (safe(r[47])) loads=r[47];
+    if (safe(r[48])) stores=r[48];
+    if (r[50]) offset=r[49];
+  } else if (r[25] && r[54]==31) {
+    source=Member;
+  }
+  r[40]=index_ok(loads,limit) ? loads : 0;
+  r[41]=index_ok(stores,limit) ? stores : 0;
+  r[55]=index_ok(offset,limit) && r[40]+r[41]>0 ? source : Missing;
+}
+bool preset_fields(double* p, unsigned n) {
+  const double width = index_ok(p[0], 9007199254740992.0) && p[0] > 0 ? p[0] : 8;
+  p[0]=width;
+  for (unsigned i=0;i<n;++i) {
+    double* r=p+H+FieldRow*i;
+    if (r[7]==-1) r[7]=0;
+    if (!index_ok(r[7],15)) return false;
+    const bool name=r[0], prop=r[3], primary=name || prop;
+    const double value=name ? r[1] : r[4];
+    const unsigned kind=unsigned(r[7]);
+    const unsigned type=kind==1 ? 1 : kind>=2 && kind<=6 ? 2 : kind>=7 && kind<=11 ? 3 : kind ? 4 : 0;
+    const bool intent=primary || r[9] || r[10];
+    r[26]=type;
+    r[27]=primary ? (name ? r[2] : r[5]) ? 1 : value>=0.6 ? 2 : 3 : 0;
+    r[28]=r[27]==3 ? max(0.3,value) : value;
+    r[29]=prop ? name ? min(0.2,r[4]) : r[4] : 0;
+    r[30]=r[6]==1 ? 1 : !primary && r[6]==-1 ? -1 : 0;
+    r[31]=r[8];
+    const bool storage=r[8]!=-1 && index_ok(r[16],9007199254740992.0) && r[16]>0 && r[16]<=width;
+    r[32]=!storage ? 0 : !p[1] ? 1 : type==1 || type==2 ? 0 : 2;
+    r[33]=r[9]; r[34]=r[10] ? r[11] : 0;
+    r[35]=r[12]>=2 ? min(1,r[12]/4) : 0;
+    r[36]=min(1,r[13]/3); r[37]=min(1,r[14]/3);
+    r[38]=!r[15] ? 0 : r[56] ? 2 : 1;
+    r[39]=r[17] && r[18] ? 1 : r[17] || r[18] ? 0.7 : 0;
+    select_proof(r);
+    const bool eligible=intent && !r[19] && !r[20];
+    r[42]=!eligible ? 0 : p[2] ? (r[25] ? 2 : 0) : r[55]!=0;
+    r[43]=prop && (!name || r[0]==2);
+  }
+  return true;
+}
+// Downgrade confirmations when a still-unverified candidate can overtake.
+// Address IDs belong to a dense, batch-local dictionary. ID zero means
+// unknown and must never collapse unrelated, addressless candidates.
+bool finish_functions(double* p, unsigned n) {
+  unsigned count=0, ties=0;
+  bool threat=false;
+  for (unsigned i=0;i<n;++i) {
+    double* r=p+H+7*i;
+    if (!index_ok(r[0],n+1)) return false;
+    if (i && !r[1] && !r[6] && r[2]+log(4000)>=p[1]-log(20)) threat=true;
+    if (r[0]) {
+      double& seen=p[H+(unsigned(r[0])-1)*7+5];
+      if (seen) continue;
+      seen=1;
+    }
+    p[H+7*(count++)+6]=i;
+    if (r[3]>0 && r[4]>=0.99) ++ties;
+  }
+  if (p[0]==3 && p[4] && threat) {
+    p[0]=p[2]>=0.85 && p[3]>=log(4) ? 2 : 1;
+    p[6]=1; p[7]=p[5];
+  }
+  p[8]=count; p[9]=ties;
+  return true;
+}
+#include "auto_location.hpp"
+} // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_fusion")
+HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, uint32_t m) {
+  if (!valid(p, bytes)) return HEX_ERR_INVALID_ARG;
+  if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {
+    return preset_fields(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  }
+  if (cmd == 8 && n <= 140000 && bytes == 8*(H+n*7)) {
+    return finish_functions(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  }
+  if (cmd == 0 && n <= 1024 && m <= 8192 && bytes == 8*(H + n*W + 2*m)) {
+    return fuse(p, n, m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  }
+  if ((cmd == 2 || cmd == 3) && n <= 116502 && m <= 1048576 && bytes == 8*(H + 9*n + m)) {
+    return rank(p, n, m, cmd == 3) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  }
+  if (cmd == 4 && n <= 200000 && bytes == 8*(H + 4*n)) {
+    // The initial shortlist needs only four flag columns.
+    unsigned exact=0,primary=0,literal=0,anonymous=0;
+    for (unsigned i=0;i<n;++i) {
+      auto* r=p+H+4*i;
+      if (r[Exact]) ++exact;
+      if (!r[Recall]) {
+        ++primary;
+        if (r[Literal]) ++literal;
+        if (r[Anonymous]) ++anonymous;
+      }
+    }
+    const double base=p[0] ? p[0] : n;
+    p[0]=exact ? exact : primary && literal==primary ? primary :
+        max(1,base-(anonymous<primary ? anonymous : 0));
+    return HEX_OK;
+  }
+  if (cmd == 5 && n && n <= 4096 && bytes == 8*(H+n*FieldWidth)) {
+    field(p,n);
+    return HEX_OK;
+  }
+  if ((cmd == 1 || cmd == 6) && bytes == H*8 && index_ok(p[6], 256) && (p[9] == -1 || index_ok(p[9], 4))) {
+    if (p[16]) {
+      p[0]=0; p[1]=0; p[2]=1; p[3]=0; p[4]=2048; // no candidate
+    } else if (cmd == 6) field_decision(p); else decide(p);
+    return HEX_OK;
+  }
+  return HEX_ERR_INVALID_ARG;
+}

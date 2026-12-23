@@ -1,0 +1,193 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { linkWasmStructuralHints, extractCallGraphFromProgram } from '../js/analysis/wasm-suite.js';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+
+test('ADRP survives a batch boundary, uses innermost matching interval and is killed by a branch', () => {
+  const textVa = 0x10000n, chunk = 131072;
+  const words = new Uint32Array(chunk + 16);
+  const page = (textVa + BigInt((chunk - 1) * 4)) & ~4095n;
+  words.set([0x90000008, 0x91048100, 0x14000000, 0x91040100], chunk - 1);
+  const opts = {
+    codeBytes: new Uint8Array(words.buffer), textVa,
+    functions: [{ start: textVa, end: textVa + BigInt(words.byteLength) }],
+    constTables: [{ va: page, byteLen: 512, kind: 1 }, { va: page + 0x120n, byteLen: 8, kind: 2 }],
+  };
+  const before = getWasmCallCount('auto_const_refs');
+  const ref = linkWasmStructuralHints({ ...opts, engine: 'js' });
+  assert.equal(getWasmCallCount('auto_const_refs'), before);
+  const result = linkWasmStructuralHints(opts);
+  assert.deepEqual(result, ref);
+  assert.equal(getWasmCallCount('auto_const_refs'), before + 2);
+  assert.equal(result.stats.constTableLinks, 1);
+  assert.equal(result.byFunction['0x10000'].constTableRefs[0].tableVa, page + 0x120n);
+  assert.equal(linkWasmStructuralHints({ ...opts, maxInsns: chunk }).stats.constTableLinks, 0);
+});
+
+function compare(funcs, from, to, kinds, ends, batches = 1) {
+  let resolutions = 0;
+  const symbols = {
+    funcs, functionCount: funcs.length, funcEnds: ends,
+    _functionEnd(i) { resolutions++; return ends[i]; },
+  };
+  const program = {
+    symbols, calleesOf: () => [], _regionBounds: [{ vmAddr: funcs[0], vmEnd: funcs.at(-1) + 64n }],
+    callFrom: from, callTo: to, callKind: kinds,
+  };
+  const before = getWasmCallCount('auto_merge_calls');
+  const ref = extractCallGraphFromProgram(program, symbols, { engine: 'js' });
+  assert.equal(getWasmCallCount('auto_merge_calls'), before);
+  resolutions = 0;
+  const actual = extractCallGraphFromProgram(program, symbols);
+  assert.deepEqual(actual, ref);
+  assert.equal(getWasmCallCount('auto_merge_calls'), before + batches);
+  if (ends) assert.equal(resolutions, funcs.length);
+  return actual;
+}
+
+test('REG-AUTO-CALL-MERGE overlapping ranges keep full-width addresses and stable proven targets', () => {
+  const a = 0xfedcba9876540000n, b = a + 16n, c = b + 16n;
+  const graph = compare(BigUint64Array.of(a, b, c), BigUint64Array.of(a, b, b, b, c),
+    BigUint64Array.of(b, b, a, c, c), Uint8Array.of(0, 1, 2, 7, 0), [c, c, c + 16n]);
+  assert.deepEqual([...graph.edgeSrc], [0, 0, 1, 1, 2]);
+  assert.deepEqual([...graph.edgeDst], [1, 0, 1, 0, 2]);
+});
+
+test('only distinct proven calls count toward 200, including off-index targets', () => {
+  const funcs = BigUint64Array.of(4096n, 4128n, 4160n);
+  const to = BigUint64Array.from({ length: 203 }, (_, i) => BigInt(i));
+  to.set([0n, 888n, funcs[1], funcs[2]], 199);
+  const kinds = new Uint8Array(to.length);
+  kinds[200] = 7;
+  const result = compare(funcs, new BigUint64Array(to.length).fill(funcs[0]), to, kinds);
+  assert.deepEqual([...result.edgeDst], [1]);
+});
+
+test('cross-batch destinations use global node indices', () => {
+  const funcs = BigUint64Array.from({ length: 16385 }, (_, i) => 4096n + BigInt(i * 8));
+  const graph = compare(funcs, funcs, funcs.slice().reverse(), null, null, 2);
+  assert.equal(graph.edgeDst[0], funcs.length - 1);
+  assert.equal(graph.edgeDst.at(-1), 0);
+});
+
+test('oversized single caller reuses resolved ends on JS fallback', () => {
+  const funcs = BigUint64Array.of(64n, 128n);
+  const from = new BigUint64Array(65537).fill(64n);
+  const graph = compare(funcs, from, from.slice().fill(128n), null, [128n, 132n], 0);
+  assert.deepEqual([...graph.edgeDst], [1]);
+});
+
+test('link exports reject invalid block addresses', () => {
+  const ex = getHexEngineExports();
+  assert.equal(ex.hex_auto_const_refs(0, 36, 1, 1, 0, 0n), -1);
+  assert.equal(ex.hex_auto_merge_calls(0, 40, 1, 0, 1, 1, 1, 0), -1);
+});
+
+test('REG-AUTO-XREF addresses above 2^53, C++ bases, slot tags, overlap and scan policy stay native',async()=>{
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const textVa=0xfedcba9876540000n;
+  const opts={textVa,codeBytes:new Uint8Array(Uint32Array.of(0x90000008,0x91048100,0x14000000,0x91040100).buffer),
+    functions:[textVa+8n,{start:textVa,name:'outer'},{start:textVa,size:8}],
+    constTables:[{va:textVa,byteLen:512,kind:1},{va:textVa+0x120n,byteLen:8,kind:2}],
+    vtables:[{firstFnVa:textVa},{firstFnVa:textVa+2n}],
+    cxxRtti:{byFunction:new Map([[textVa,{primaryOwner:'Child',isVtableRef:true,primaryRttiVa:99n}]]),
+      classes:[{className:'Child',baseClassNames:['Other']}],byRttiVa:new Map([[99n,{baseClassNames:['Parent']}]])}};
+  for (const changes of [{},{arch:'x86_64'},{maxInsns:1},{maxInsns:NaN},{functions:[]}]) {
+    const before=getWasmCallCount('auto_xref');
+    const expected=linkWasmStructuralHints({...opts,...changes,engine:'js'});
+    assert.deepEqual(linkWasmStructuralHints({...opts,...changes,autoWasm:true,autoXref}),expected);
+    assert.ok(getWasmCallCount('auto_xref')>before);
+  }
+  assert.throws(()=>linkWasmStructuralHints({...opts,autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+  assert.notEqual(getHexEngineExports().hex_auto_xref(0,32,4,0,0),0);
+});
+
+test('REG-AUTO-XREF duplicate starts and repeated constant references spanning native batches retain first evidence',async()=>{
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const funcs=Array.from({length:16384},(_,i)=>BigInt(i*4));
+  funcs.push({start:funcs.at(-1),size:8,name:'last'});
+  const ranges=autoXref.normalize(funcs,null);
+  assert.equal(ranges.length,16384);
+  assert.deepEqual(ranges.at(-1),{start:65532n,end:65540n,name:'last'});
+  const textVa=0x10000n,words=new Uint32Array(16390).fill(0x10000001);
+  const opts={textVa,codeBytes:new Uint8Array(words.buffer),functions:[textVa],
+    constTables:[{va:textVa,byteLen:words.byteLength,kind:1}]};
+  const native=linkWasmStructuralHints({...opts,autoWasm:true,autoXref});
+  assert.deepEqual(native,linkWasmStructuralHints({...opts,engine:'js'}));
+  assert.equal(native.stats.constTableLinks,1);
+});
+
+test('REG-AUTO-SCAN native overlap handling and stable quality ties apply to all four scan types',async()=>{
+  const {autoMerge,VTABLE,CONSTANT,JUMP,RMW}=await import('../js/analysis/auto-scan-merge.js');
+  const {mergeVtableRuns,scanArm64RmwFields,scanConstTables}=await import('../js/analysis/wasm-suite.js');
+  const vt=(vtableOff,entryCount,flags)=>({vtableOff,entryCount,flags,hasRtti:!!(flags&1),pacStripped:!!(flags&2)});
+  const vtables=[vt(32,3,2),vt(16,3,1),vt(16,3,8),vt(28,3,8),vt(56,2,1)];
+  assert.deepEqual(autoMerge(structuredClone(vtables),VTABLE,8),mergeVtableRuns(vtables,8));
+  const ct=(startOff,byteLen)=>({startOff,byteLen,kind:3,stride:12,elemSize:4,elementCount:byteLen/12});
+  assert.deepEqual(autoMerge([ct(4,36),ct(24,48),ct(0,36),ct(72,36)],CONSTANT),
+    [ct(0,72),ct(4,36),ct(72,36)]);
+  const jumps=[{brOff:8,flags:3},{brOff:0,flags:3},{brOff:8,flags:7},{brOff:8,flags:11}];
+  assert.deepEqual(autoMerge(jumps,JUMP),[jumps[1],jumps[2]]);
+  const pairs=[{loadOff:4,storeOff:16,flags:6},{loadOff:4,storeOff:16,flags:1},{loadOff:4,storeOff:20,flags:2}];
+  assert.deepEqual(autoMerge(pairs,RMW),[pairs[1],pairs[2]]);
+  const words=new Uint32Array(512);
+  for(let i=0;i<500;i+=4) words.set([0xb9400408,0x11000508,0xb9000408,0xd65f03c0],i);
+  const constants=Float32Array.from({length:512},(_,i)=>i+1);
+  for (const [scan,source] of [[scanArm64RmwFields,words],[scanConstTables,constants]]) {
+    const bytes=new Uint8Array(source.buffer);
+    const before=getWasmCallCount('auto_scan_merge');
+    const actual=scan(bytes,{autoWasm:true,chunkSize:512});
+    assert.deepEqual(actual,scan(bytes,{chunkSize:512}));
+    assert.ok(getWasmCallCount('auto_scan_merge')>before);
+  }
+});
+
+test('REG-AUTO-SCAN sparse, invalid and empty edges retain original SCC identities and native role counts',async()=>{
+  const {analyzeCallGraphMetrics}=await import('../js/analysis/wasm-callgraph-metrics.js');
+  const {autoRoleCounts}=await import('../js/analysis/auto-scan-merge.js');
+  for (const src of [[],[5,7,8,24,7,9],[2.25,4294967296,-1]]) {
+    const dst=[7,5,9,13,8,5];
+    const before=getWasmCallCount('callgraph');
+    const native=analyzeCallGraphMetrics(20,src,dst,{autoWasm:true});
+    const manual=analyzeCallGraphMetrics(20,src,dst,{engine:'js'});
+    assert.equal(getWasmCallCount('callgraph'),before+1);
+    assert.deepEqual(native,{...manual,engine:'wasm'});
+    assert.equal(autoRoleCounts(native.role).recursiveCount,manual.role.filter(v=>v===4).length);
+  }
+});
+
+test('REG-AUTO-SCAN dense constant runs exceed a single 8 MiB lease, without truncation or reordering',async()=>{
+  const {autoMerge,CONSTANT}=await import('../js/analysis/auto-scan-merge.js');
+  const n=350000;
+  const input=Array.from({length:n},(_,i)=>({
+    startOff:(n-1-i)*20,byteLen:16,kind:1,elemSize:4,stride:0,
+  }));
+  const result=autoMerge(input,CONSTANT);
+  assert.equal(result.length,n);
+  assert.ok(result.every((r,i)=>r===input[n-1-i] && r.startOff===20*i && r.elementCount===4));
+});
+
+test('REG-AUTO-SCAN carries unfinished intervals and stable duplicate winners across scratch windows',async()=>{
+  const {autoMerge,VTABLE,CONSTANT,JUMP,RMW}=await import('../js/analysis/auto-scan-merge.js');
+  const n=16384;
+  const ct=(startOff,byteLen)=>({startOff,byteLen,kind:3,stride:12,elemSize:4});
+  const runs=Array.from({length:n*2+1},(_,i)=>ct(i*12,36));
+  const merged=autoMerge([ct(4,36),...runs.reverse()],CONSTANT);
+  assert.equal(merged.length,2);
+  assert.equal(merged[0].elementCount,2*n+3);
+  assert.equal(merged[0].byteLen,(2*n+3)*12);
+  assert.equal(merged[1].startOff,4);
+  const vt=(vtableOff,entryCount,flags)=>({vtableOff,entryCount,flags});
+  // The second page starts at 16. The first page's true end is 17 even
+  // though its two whole entries would suggest an end of 16.
+  const tables=[vt(0,2,1),...Array(n-1).fill(vt(1,2,0)),vt(16,3,2)];
+  assert.deepEqual(autoMerge(tables,VTABLE,8),[{...vt(0,5,3),pacStripped:true}]);
+  const jumps=[{brOff:8,flags:7},...Array(n-1).fill({brOff:8,flags:1}),{brOff:8,flags:11}];
+  assert.equal(autoMerge(jumps,JUMP)[0],jumps[0]);
+  const pair=flags=>({loadOff:4,storeOff:16,flags});
+  // This preference is not associative. Reducing the second page first
+  // would discard the flag-1 hit and incorrectly retain the first page.
+  const pairs=[...Array(n).fill(pair(14)),pair(1),pair(6)];
+  assert.deepEqual(autoMerge(pairs,RMW),[pairs.at(-1)]);
+});

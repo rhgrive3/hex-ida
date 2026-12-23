@@ -12,7 +12,7 @@ import {
   findValueUpdates as legacyFindValueUpdates,
   constantComparisons as legacyConstantComparisons,
   amountOf as legacyAmountOf,
-  selfRegisters,
+  selfRegisters as legacySelfRegisters,
 } from './dataflow-legacy.js';
 import { findIrValueUpdates } from './dataflow-ir.js';
 import { findIrSemanticUpdates } from './dataflow-semantic.js';
@@ -85,6 +85,7 @@ function selfFromIr(update) {
 
 /** Which engine produced the semantic answer. Useful for diagnostics/tests. */
 export function dataflowEngine(model, opts) {
+  if (model?._precomputedEngine === 'wasm-arm64') return model._precomputedEngine;
   if (opts?.ir == null && !opts?.requireSemanticIr && typeof model?._precomputedEngine === 'string') {
     return model._precomputedEngine;
   }
@@ -97,6 +98,9 @@ export function dataflowEngine(model, opts) {
 
 export function findValueUpdates(model, opts) {
   const includeGlobals = opts?.includeGlobals === true;
+  if (model?._precomputedEngine === 'wasm-arm64') {
+    return (includeGlobals ? model._precomputedUpdates : model._autoVisible).slice();
+  }
   const canUseCache = !!(
     model &&
     typeof model === 'object' &&
@@ -194,6 +198,9 @@ function comparisonContextUpdates(model, opts) {
 }
 
 export function constantComparisons(model, opts) {
+  if (model?._precomputedEngine === 'wasm-arm64') {
+    return (opts?.allowUnscopedPropagated ? model._precomputedConstants : model._autoScoped).slice();
+  }
   const canUseCache = !!(
     model &&
     typeof model === 'object' &&
@@ -248,6 +255,7 @@ const SCALE_OPS = new Set(['mul', 'madd', 'msub', 'smull', 'umull', 'sdiv', 'udi
 const DIRECT_ORIGIN = new Set(['field', 'stack', 'global', 'imm', 'call', 'arg']);
 
 export function amountOf(model, update) {
+  if (update?._autoAmount) return update._autoAmount;
   if (!update || (update.engine !== 'ir-ssa' && update.engine !== 'ir-semantic')) {
     return legacyAmountOf(model, update);
   }
@@ -279,4 +287,14 @@ export function amountOf(model, update) {
 }
 
 /* Low-level compatibility utility. It is not a semantic producer. */
-export { selfRegisters };
+export function selfRegisters(model) {
+  if (model?._precomputedEngine !== 'wasm-arm64') return legacySelfRegisters(model);
+  const set = new Set(model._autoSelf);
+  const masks = model._autoMasks;
+  const isSelf = (key, row) => {
+    if (!set.has(key)) return false;
+    if (row == null) return true;
+    return !!(masks[row-model.startRow] & (1 << Number(key.slice(1))));
+  };
+  return { set, isSelf };
+}

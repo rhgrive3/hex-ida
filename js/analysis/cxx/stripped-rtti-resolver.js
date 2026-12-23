@@ -7,6 +7,7 @@
  * cache on 10,000+ class binaries.
  */
 
+import { typeReader, slotReader, indexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
 import { demangleCxx } from '../../rtti.js';
 
 const DEFAULT_MAX_CLASSES = 50000;
@@ -1552,6 +1553,7 @@ function resolveFastHashTable(
  * @param {{ vtables?: Array<unknown> | { vtables?: Array<unknown> }, maxClasses?: number, maxSlotsPerVtable?: number, ptrSize?: number, pointerFormat?: number | string | null, stripPac?: boolean, resolveBindSymbol?: Function | null, symbols?: { nameAt?: Function, addrs?: ArrayLike<unknown>, renames?: Map<string, string> } | null, imageBase?: bigint | number | string | null, image?: { imageBase?: bigint | number | string | null } | null, textLo?: bigint | number | string | null, textHi?: bigint | number | string | null, sections?: Array<unknown> | null, dataBytes?: Uint8Array | null, dataVa?: bigint | number | string | null }} [opts]
  * @returns {object}
  */
+/** @param {any} opts */
 export function resolveStrippedCxxRtti(opts = {}) {
   const t0 = typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
@@ -1708,6 +1710,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
     }
   }
 
+  const readSlots = o.autoWasm ? slotReader(reader.entries,knownVtableHeaders,knownRttiVas,
+    knownVtableHeadersNum,knownRttiVasNum,imageBase,textLo,textHi,pointerFormat,stripPac,maxSlotsPerVtable) : null;
   const localDemangleCache = new Map();
   const typeinfoHeaderCache = new Map();
   const typeinfoHeaderCacheNum = canUseFastChained64 ? new Map() : null;
@@ -1715,6 +1719,10 @@ export function resolveStrippedCxxRtti(opts = {}) {
   const parsedTypeinfoNum = canUseFastChained64 ? new Map() : null;
   const tiById = [];
   let sawCycleOrDepthCap = false;
+  const nativeType = o.autoWasm ? typeReader(reader,tiById,knownRttiVas,knownRttiVasNum,{
+    image:imageBase,lo:textLo,hi:textHi,format:pointerFormat,pac:stripPac,stride:ptrSize,
+    symbols,bind:resolveBindSymbol,fast:canUseFastChained64,maxDepth:MAX_INHERITANCE_DEPTH,
+  },() => { sawCycleOrDepthCap=true; }) : null;
 
   const readCStringAsciiNum = (vaNum, maxLen = MAX_ZTS_LENGTH) => {
     const sec = reader.findSectionNum(vaNum);
@@ -2419,7 +2427,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
     const encoding = v.encoding || (pointerFormat === 6 ? 'chained_offset' : 'absolute');
     let ti;
-    if (parsedTypeinfoNum !== null && encoding === 'chained_offset') {
+    if (nativeType) ti = nativeType(rttiVa,encoding);
+    else if (parsedTypeinfoNum !== null && encoding === 'chained_offset') {
       const rttiVaNum = Number(rttiVa);
       if (rttiVaNum <= MAX_SAFE_BASE_NUM) {
         ti = parsedTypeinfoNum.get(rttiVaNum);
@@ -2485,7 +2494,19 @@ export function resolveStrippedCxxRtti(opts = {}) {
         vtTiIdArr[vtId] = cls._tiId;
         vtOffArr[vtId] = offsetToTop;
         fastState.totalSlots = totalSlots;
-        scanChained64VtableSlots(
+        if (readSlots) {
+          const slots = readSlots(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,true);
+          for (let j=0;j<slots.length;j+=4) {
+            const pos = fastState.slotCount++;
+            slotFnOff[pos] = slots[j+3] ? -1 : slots[j];
+            if (slotPack) slotPack[2*pos+1] = (vtId<<16) | slots[j+2];
+            else {
+              slotVtIdArr[pos]=vtId;
+              slotIdxArr[pos]=slots[j+2];
+            }
+          }
+          fastState.totalSlots += slots.length/4;
+        } else scanChained64VtableSlots(
           dv,
           vtSec.u32,
           baseOff,
@@ -2510,33 +2531,40 @@ export function resolveStrippedCxxRtti(opts = {}) {
           cls.methodCount = (cls.methodCount || 0) + added;
         }
       } else {
+        const decoded = readSlots?.(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,false);
+        const targets = decoded ? new BigUint64Array(decoded.buffer) : null;
         const slotStrideBig = BigInt(slotStride);
-        for (let s = 0; s < maxSlotsPerVtable; s++) {
-          const bytePos = baseOff + (s * slotStride);
-          if (bytePos + slotStride > maxByteEnd) break;
-          const slotVa = vtableVa + (BigInt(s) * slotStrideBig);
+        for (let pos=0;pos<(decoded ? decoded.length/4 : maxSlotsPerVtable);++pos) {
+          const s = decoded ? decoded[pos*4+2] : pos;
+          let dec;
+          if (decoded) dec={isBind:!!decoded[pos*4+3],va:targets[pos*2]};
+          else {
+            const bytePos = baseOff + (s * slotStride);
+            if (bytePos + slotStride > maxByteEnd) break;
+            const slotVa = vtableVa + (BigInt(s) * slotStrideBig);
 
-          if (s >= minSlotCount) {
-            if (
-              knownVtableHeaders.has(slotVa)
-              || knownRttiVas.has(slotVa)
-              || (slotVa <= MAX_SAFE_BASE && (
-                knownVtableHeadersNum?.has(Number(slotVa))
-                || knownRttiVasNum?.has(Number(slotVa))
-              ))
-            ) break;
+            if (s >= minSlotCount) {
+              if (
+                knownVtableHeaders.has(slotVa)
+                || knownRttiVas.has(slotVa)
+                || (slotVa <= MAX_SAFE_BASE && (
+                  knownVtableHeadersNum?.has(Number(slotVa))
+                  || knownRttiVasNum?.has(Number(slotVa))
+                ))
+              ) break;
+            }
+
+            const raw = slotStride === 4
+              ? BigInt(dv.getUint32(bytePos, true))
+              : dv.getBigUint64(bytePos, true);
+
+            if (raw === 0n) {
+              if (s >= minSlotCount) break;
+              continue;
+            }
+
+            dec = decodePtr(raw, slotVa, encoding);
           }
-
-          const raw = slotStride === 4
-            ? BigInt(dv.getUint32(bytePos, true))
-            : dv.getBigUint64(bytePos, true);
-
-          if (raw === 0n) {
-            if (s >= minSlotCount) break;
-            continue;
-          }
-
-          const dec = decodePtr(raw, slotVa, encoding);
           if (dec.isBind) {
             totalSlots++;
             cls.pushEagerMethod({
@@ -2549,7 +2577,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
             continue;
           }
 
-          if (!dec.va || !isCodeVa(dec.va)) {
+          if (!decoded && (!dec.va || !isCodeVa(dec.va))) {
             if (s >= minSlotCount) break;
             continue;
           }
@@ -2592,6 +2620,11 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
   let sharedFunctions = 0;
 
+  if (readSlots && fastState && slotCount) {
+    indexSlots(fastState);
+    htCount = fastState.htCount;
+  }
+
   // Parallel TypedArrays storing resolved primary owner TiId & slotIndex for O(1) zero-GC Map lookup.
   const htPrimaryTi = htCount > 0 ? new Int32Array(htSize) : null;
   const htPrimarySlot = htCount > 0 ? new Int32Array(htSize) : null;
@@ -2599,7 +2632,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
   // 1) Resolve fast chained_offset functions directly into TypedArrays (zero 50k BigInt/FastFuncLink allocs!).
   if (htCount > 0) {
-    sharedFunctions += resolveFastHashTable(
+    sharedFunctions += readSlots ? compactOwners(fastState,tiById,vtTiIdArr,vtOffArr,
+      htPrimaryTi,htPrimarySlot,sharedByHIdx) : resolveFastHashTable(
       htSize,
       htKey,
       htHead,
@@ -2705,7 +2739,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
   sharedCtx.byFunction = byFunction;
 
   // 2) Resolve slow-path (non-chained_offset) functions.
-  for (const [fnVa, rawOwners] of fnCandidates.entries()) {
+  if (readSlots && fnCandidates.size) sharedFunctions += generalOwners(fnCandidates,tiById,byFunction,EMPTY_SHARED_OWNERS);
+  else for (const [fnVa, rawOwners] of fnCandidates.entries()) {
     if (rawOwners.length === 1) {
       const only = rawOwners[0];
       byFunction.set(fnVa, {

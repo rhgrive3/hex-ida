@@ -1732,7 +1732,11 @@ function beginnerEmpty(parent, title, text, { actionLabel, onAction } = {}) {
  * 解析の材料（文字列とプログラム索引）をそろえる。
  * どちらも 1 ファイルにつき 1 回で済み、2 回目からはすぐ返る。
  */
-async function prepare(app, box) {
+async function prepare(app, box, autoWasm = false) {
+  if (autoWasm) {
+    const { assertAutoEngine } = await import('./analysis/auto-control-wasm.js');
+    assertAutoEngine();
+  }
   // クラスとフィールドの名前がいちばん効くので、まずこれを読む
   if (box) box.say(pick('クラスと、その中の値の名前を読んでいます…', 'Reading classes and their fields…'));
   try {
@@ -1756,14 +1760,18 @@ async function prepare(app, box) {
    * 値のふるまい。名前も文字列も残っていないアプリ（ゲーム本体が C++ のもの）では、
    * ここだけが「その値がその目的のものだ」と言える手がかりになる。
    */
-  const shapes = await app.ensureShapes((p) => {
+  const ensureShapes = autoWasm ? app.ensureAutoShapes : app.ensureShapes;
+  const shapes = await ensureShapes.call(app, (p) => {
     if (box) {
       box.set(p);
       box.say(pick('値の増減のしかたを調べています…', 'Watching how values change…'));
     }
   });
   const cryptoScan = typeof app.ensureCryptoScan === 'function'
-    ? await app.ensureCryptoScan().catch(() => null)
+    ? await app.ensureCryptoScan(autoWasm).catch(error => {
+      if (autoWasm) throw error;
+      return null;
+    })
     : null;
   return { strings, program, shapes, cryptoScan };
 }
@@ -1962,22 +1970,28 @@ export function showOverview(app) {
       app.backend.onScanProgress = null;
     };
 
-    prepare(app, box).then(async ({ strings, program, shapes, cryptoScan }) => {
+    prepare(app, box, true).then(async ({ strings, program, shapes, cryptoScan }) => {
       if (isStale()) return;
       let recognition=null;
-      try { recognition=await app.ensureRecognition?.({maxFunctions:350000,knowledgeLimit:512}); } catch { recognition=null; }
+      try {
+        recognition = await app.ensureRecognition?.({autoWasm:true, maxFunctions:350000, knowledgeLimit:512});
+      } catch (error) {
+        if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+        recordFallback('auto:recognition-input', error);
+      }
       if (isStale()) return;
       const cxxFields = cxxMemberIndexForApp(app);
       const cxxRevision = cxxFields?.revision || 0;
       const sliceInfo = app.currentSlice?.()?.info || null;
       const wasmInputs = await buildWasmAnalysisInputs(app, {
+        autoWasm: true,
         region,
         program,
         symbols: app.symbols,
         signal: runController.signal,
       });
       if (isStale()) return;
-      const analyze = makeAnalyzer(app, region, runController.signal);
+      const analyze = makeAnalyzer(app, region, runController.signal, true);
       let report;
       try {
         if (analyze?.prepareWorker) pinpointWorkerStartup.set(analyze, analyze.prepareWorker);
@@ -2002,7 +2016,7 @@ export function showOverview(app) {
           pointerFormat: wasmInputs?.pointerFormat ?? undefined,
           architecture: wasmInputs.architecture || app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
           analyze,
-          scanAccess: makeAccessScanner(app, region, runController.signal),
+          scanAccess: makePinpointAccessScanner(app, region, runController.signal, true),
           isCancelled: () => isStale(),
           onProgress: (p) => {
             box.set({ done: p.done, all: p.all });
@@ -2284,8 +2298,8 @@ async function fillPurpose(app, region, program, strings, rows, signal = null) {
 }
 
 /** 自動解析の深掘り用。関数 1 つを解析してモデルだけ返す。 */
-function makeAnalyzer(app, region, signal = null) {
-  return makePinpointAnalyzer(app, region, signal);
+function makeAnalyzer(app, region, signal = null, autoVerify = false) {
+  return makePinpointAnalyzer(app, region, signal, undefined, { autoVerify });
 }
 
 /* ────────────────────────────────────────────────────────────

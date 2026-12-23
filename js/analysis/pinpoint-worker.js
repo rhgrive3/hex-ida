@@ -11,6 +11,7 @@
  * `worker.terminate()` without blocking the main thread.
  */
 
+import { verifyAutoRows } from './auto-verify-wasm.js';
 import { analyzeFunction } from '../analyze.js';
 import { CHUNK_ROWS } from '../backend.js';
 import { withLightweightIdentity } from '../core/identity/index.js';
@@ -69,7 +70,10 @@ function buildWorkerBackendAndRange(addr, rows) {
       const slice = rows.slice(i, i + CHUNK_ROWS);
       const mn = slice.map((r) => String(r?.mn ?? r?.mnemonic ?? ''));
       const ops = slice.map((r) => String(r?.ops ?? r?.operands ?? ''));
-      const bytes = new Uint8Array(slice.length * 4);
+      // REG-PINPOINT-MISSING-WORD (tests/wasm-identity-stream.test.mjs):
+      // a zero-filled slot decodes as UDF #0 and suppresses text-only
+      // LDR/ADD/STR updates. Keep absent bytes distinct from a real zero.
+      const bytes = new Array(slice.length * 4).fill(null);
       for (let j = 0; j < slice.length; j++) {
         const b = slice[j]?.bytes;
         if (b && b.length >= 4) {
@@ -130,6 +134,7 @@ function buildWorkerBackendAndRange(addr, rows) {
 export async function handlePinpointWorkerMessage(payload) {
   const { id, addr, rows, options } = payload || {};
   try {
+    if (options?.autoVerify === true) return { id, ok: true, result: verifyAutoRows(addr, rows, CHUNK_ROWS) };
     const { backend, region, startRow, endRow, symbols } = buildWorkerBackendAndRange(addr, rows);
     const analyzeOpts = { ...(options && typeof options === 'object' ? options : {}), texts: false };
     const rawResult = await analyzeFunction(backend, region, startRow, endRow, symbols, null, analyzeOpts);
@@ -141,6 +146,8 @@ export async function handlePinpointWorkerMessage(payload) {
     return { id, ok: true, result };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err ?? 'Pinpoint worker analysis failed');
+    if (options?.autoVerify === true) return { id, ok:false, error:message,
+      code:err?.code || 'AUTO_WASM_REQUIRED', domain:err?.domain || 'auto_verify', operation:err?.operation };
     return { id, ok: false, error: message };
   }
 }

@@ -2,6 +2,7 @@
  * Track 3: ARM64 function structural SimHash fingerprinting & fast similarity
  * matching engine (WASM-accelerated with bit-exact BigInt JS fallback).
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { classifyInsn, readU32LE } from './arm64-insn-bits.js';
@@ -355,6 +356,7 @@ export function fingerprintArm64Func(bytes, opts = {}) {
     }
   }
 
+  if (opts?.autoWasm) autoWasmRequired('func_fingerprint', 'hex_fingerprint_arm64_func');
   // When the selected WASM instance failed during execution, preserve its
   // algorithm version rather than returning a different fingerprint.
   return fingerprintArm64FuncJs(slice, truncated, explicitVer ??
@@ -392,6 +394,7 @@ export function simhashHamming64(a, b, opts = {}) {
       recordFallback('func_fingerprint:wasm_exception', err);
     }
   }
+  if (opts?.autoWasm) autoWasmRequired('func_fingerprint', 'hex_simhash_hamming64');
   return popcount32((pa.lo ^ pb.lo) >>> 0) + popcount32((pa.hi ^ pb.hi) >>> 0);
 }
 
@@ -518,6 +521,7 @@ export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
     }
   }
 
+  if (opts?.autoWasm) autoWasmRequired('func_fingerprint', 'hex_match_fingerprints');
   const allMatches = [];
   for (let i = 0; i < dbCount; i++) {
     const pair = splitSimhash64(dbSimhashes[i]);

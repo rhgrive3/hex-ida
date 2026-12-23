@@ -310,7 +310,14 @@ function runCocitationSyncOrStep({
 /**
  * Synchronous entry point (deterministic, fan-in filtered, WorkBudget-aware).
  */
+/** @param {any} [options] */
 export function discoverCocitationHubClusters(options = {}) {
+  if (options?.autoWasm) {
+    if (typeof options.autoStructure?.clusters !== 'function') {
+      throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（co-citation）'), { code: 'AUTO_WASM_REQUIRED' });
+    }
+    return options.autoStructure.clusters(options, spendBudget);
+  }
   return runCocitationSyncOrStep(options);
 }
 

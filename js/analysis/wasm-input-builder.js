@@ -230,7 +230,7 @@ function collectApisByFunc(program, symbols) {
  * Build WASM structural analysis inputs from `app` and optional overrides.
  *
  * @param {object} app
- * @param {{rttiOnly?: boolean, fileBackedOnly?: boolean, signal?: AbortSignal, region?: any, program?: any, symbols?: any, pointerFormat?: any}} [opts]
+ * @param {{autoWasm?: boolean, reader?: RangeReader, rttiOnly?: boolean, fileBackedOnly?: boolean, signal?: AbortSignal, region?: any, program?: any, symbols?: any, pointerFormat?: any}} [opts]
  * @returns {Promise<{
  *   image: object | null,
  *   dataSections: Array<{ name: string, bytes: Uint8Array, va: bigint | null, scanVtables?: boolean }> | null,
@@ -318,7 +318,8 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   }
   const textVa = fileBackedOnly ? primaryVm : (primaryVm ?? textLo ?? null);
 
-  const apisByFunc = rttiOnly ? null : collectApisByFunc(o.program ?? app?.program ?? null, o.symbols ?? app?.symbols ?? null);
+  const readApis = o.autoWasm ? (await import('./auto-control-wasm.js')).apiEdges : collectApisByFunc;
+  const apisByFunc = rttiOnly || (o.autoWasm && fileBackedOnly) ? null : readApis(o.program ?? app?.program ?? null, o.symbols ?? app?.symbols ?? null);
 
   let image = fileBackedOnly ? null : (app?.image ?? app?.backend?.image ?? null);
   if (image && typeof image === 'object' && pointerFormat != null && toPositiveSafeInt(image.pointerFormat) == null) {
@@ -452,7 +453,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       }
     } else {
       // Large slices and RTTI-only requests read only relevant metadata/const/vtable sections.
-      const candidates = [];
+      let candidates = [];
       for (const r of fileBackedRegions) {
         const { seg, sec, displayName } = sectionNamesOf(r);
         const priority = sectionPackPriority(seg, sec);
@@ -473,7 +474,11 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
         });
       }
 
-      candidates.sort((a, b) => a.priority - b.priority || a.absOff - b.absOff);
+      if (o.autoWasm) {
+        const { sortObjects } = await import('./auto-structure-wasm.js');
+        candidates = sortObjects(candidates.map(item => ({ va:BigInt(item.absOff), value:-item.priority, group:0, item })), 2)
+          .map(row => row.item);
+      } else candidates.sort((a, b) => a.priority - b.priority || a.absOff - b.absOff);
 
       const loaded = [];
       let totalBytes = 0;

@@ -1,3 +1,4 @@
+import { autoCallTargets, verifyAutoRows } from '../analysis/auto-verify-wasm.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../analyze.js';
 import { CHUNK_ROWS } from '../backend.js';
@@ -267,7 +268,8 @@ export function createPinpointWorkerClient({
         if (data.result?.model) hydrateModelBlockOfRow(data.result.model);
         entry.resolve(data.result);
       } else {
-        entry.reject(new Error(data.error || 'Pinpoint worker analysis failed.'));
+        entry.reject(Object.assign(new Error(data.error || 'Pinpoint worker analysis failed.'),
+          data.code ? { code:data.code, domain:data.domain, operation:data.operation } : {}));
       }
       drainQueue();
     };
@@ -446,9 +448,9 @@ function cloneableAnalyzeOptions(options) {
   return out;
 }
 
-async function collectWorkerRows(app, owner, startRow, endRow, signal) {
+async function collectWorkerRows(app, owner, startRow, endRow, signal, autoVerify=false) {
   const first = Math.floor(startRow / CHUNK_ROWS);
-  const last = Math.floor(endRow / CHUNK_ROWS);
+  const last = Math.floor((autoVerify ? Math.min(endRow, startRow+5999) : endRow) / CHUNK_ROWS);
   const chunks = [];
   const symbolNameEntries = [];
   const symbolLabelEntries = [];
@@ -509,13 +511,18 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal) {
     const ops = entry?.ops ? Array.from(entry.ops) : [];
     const bytes = entry?.bytes instanceof Uint8Array
       ? entry.bytes
-      : (entry?.bytes ? new Uint8Array(entry.bytes) : null);
+      : (Array.isArray(entry?.bytes) ? entry.bytes : (entry?.bytes ? new Uint8Array(entry.bytes) : null));
     chunks.push([c, { mn, ops, bytes }]);
 
     if (symbols) {
       const base = c * CHUNK_ROWS;
       const from = Math.max(startRow, base);
       const to = Math.min(endRow, base + CHUNK_ROWS - 1);
+      if (autoVerify) {
+        const pc = owner.vmAddr + BigInt(from)*4n;
+        for (const target of autoCallTargets(bytes, from-base, Math.min(to,startRow+5999)-from+1, pc)) recordSymbol(target);
+        continue;
+      }
       for (let row = from; row <= to; row++) {
         const opStr = ops[row - base];
         if (!opStr || !opStr.includes('0x')) continue;
@@ -608,6 +615,7 @@ export function makePinpointAnalyzer(
         }, budgetMs);
       }
 
+      const autoVerify = runtimeOptions?.autoVerify === true || options?.autoVerify === true;
       const shouldUseWorker = !!workerClient && !bootFailed
         && options?.useWorker !== false
         && (options?.rows != null || typeof app?.backend?.fetchChunk === 'function');
@@ -649,12 +657,12 @@ export function makePinpointAnalyzer(
             const target = win ? win.target : BigInt(addr);
             const workerRows = options?.rows != null
               ? options.rows
-              : await collectWorkerRows(app, win.owner, win.startRow, win.endRow, linked.signal);
+              : await collectWorkerRows(app, win.owner, win.startRow, win.endRow, linked.signal, autoVerify);
             if (linked.signal?.aborted) throw abortError(linked.signal);
             const workerRes = await workerClient.run({
               addr: target,
               rows: workerRows,
-              options: cloneableAnalyzeOptions(options),
+              options: cloneableAnalyzeOptions(autoVerify ? { ...options, autoVerify } : options),
               signal: linked.signal,
             });
             return workerRes?.model || null;
@@ -666,6 +674,17 @@ export function makePinpointAnalyzer(
             // instantiation, CSP/blob loading, or structured-clone transport fails.
           }
         }
+      }
+
+      if (autoVerify) {
+        // CSP can prevent a module Worker boot. The same WASM verifier runs
+        // locally in that case. A failed WASM request is never retried.
+        if (!legacyArm64) return null;
+        const win = options?.rows == null ? resolveLegacyArm64Window() : null;
+        if (options?.rows == null && !win) return null;
+        const rows = options?.rows ?? await collectWorkerRows(app, win.owner, win.startRow, win.endRow, linked.signal, autoVerify);
+        if (linked.signal?.aborted) throw abortError(linked.signal);
+        return verifyAutoRows(BigInt(addr), rows, CHUNK_ROWS).model;
       }
 
       const canonical = await canonicalPinpointModel(app, addr, linked.signal, options);
@@ -733,7 +752,7 @@ export function makePinpointAnalyzer(
   return analyzer;
 }
 
-export function makePinpointAccessScanner(app, region, parentSignal = null) {
+export function makePinpointAccessScanner(app, region, parentSignal = null, autoWasm = false) {
   if (!region) return null;
   return (list, options = {}) => {
     const abortedSignal = parentSignal?.aborted
@@ -742,7 +761,7 @@ export function makePinpointAccessScanner(app, region, parentSignal = null) {
     if (abortedSignal) return Promise.reject(abortError(abortedSignal));
     const offsets = (list || []).map((item) => ({ offset: item.offset, size: item.size || 0 }));
     if (!offsets.length) return Promise.resolve(new Map());
-    const request = app.backend.fieldAccessMany(region.id, offsets);
+    const request = app.backend.fieldAccessMany(region.id, offsets, autoWasm);
     return bindCancellation(request, [parentSignal, options?.signal || null]);
   };
 }

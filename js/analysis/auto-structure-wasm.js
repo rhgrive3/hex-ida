@@ -1,0 +1,597 @@
+// @ts-check
+import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+
+function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
+  return requireAutoBatch('auto_structure.' + op, 'hex_auto_structure', input.byteLength, (run, memory, ptr) => {
+    const data = new Uint32Array(memory, ptr, input.length);
+    data.set(input);
+    if (run(ptr, input.byteLength, op, n, m, flags) !== 0) return null;
+    return data.slice(0, length);
+  });
+}
+
+export function address(value, permissive = false) {
+  let a;
+  if (typeof value === 'bigint') a = value;
+  else if (Number.isSafeInteger(value)) a = BigInt(value);
+  else if (typeof value === 'string' && value.trim() && (permissive || /^(?:0[xX][\da-fA-F]+|\d+)$/.test(value.trim()))) {
+    try { a = BigInt(value); } catch { return null; }
+  }
+  return a != null && a >= 0n && a <= 0xffffffffffffffffn ? a : null;
+}
+
+function merge(a, b, flags) {
+  const result = new Uint32Array(a.length + b.length);
+  let i = 0, j = 0;
+  while (i < a.length && j < b.length) {
+    const left = a.subarray(i, i + 65536), right = b.subarray(j, j + 65536);
+    const size = left.length + right.length;
+    const input = new Uint32Array(2 + size * 2);
+    input.set(left, 2);
+    input.set(right, 2 + left.length);
+    const out = call(input, 1, size / 8, left.length / 8, flags | 1);
+    const used = (out[0] + out[1]) * 8;
+    result.set(out.subarray(2 + size, 2 + size + used), i + j);
+    i += out[0] * 8;
+    j += out[1] * 8;
+  }
+  result.set(a.subarray(i), i + j);
+  result.set(b.subarray(j), i + j);
+  return result;
+}
+
+// Wire rows hold an unsigned address, four integer handles and a scalar.
+// Merge runs in scratch windows so the input itself need not fit the arena.
+export function ordered(items, flags = 0) {
+  let runs = [];
+  for (let start = 0; start < items.length; start += 16384) {
+    const n = Math.min(16384, items.length - start);
+    const input = new Uint32Array(2 + n * 16);
+    const va = new BigUint64Array(input.buffer), values = new Float64Array(input.buffer);
+    for (let i = 0; i < n; ++i) {
+      const item = items[start + i], p = 2 + 8 * i;
+      va[p / 2] = item.va;
+      input[p + 2] = item.group;
+      input[p + 3] = item.offset;
+      input[p + 4] = flags === 4 ? item.hint : start + i;
+      input[p + 5] = item.kind;
+      values[p / 2 + 3] = item.value;
+    }
+    runs.push(call(input, 1, n, 0, flags, 2 + n * 8).subarray(2));
+  }
+  while (runs.length > 1) {
+    const next = [];
+    for (let i = 0; i < runs.length; i += 2)
+      next.push(i + 1 < runs.length ? merge(runs[i], runs[i + 1], flags) : runs[i]);
+    runs = next;
+  }
+  return runs[0] || new Uint32Array(0);
+}
+
+export function sortObjects(items, mode = 0) {
+  const rows = ordered(items, mode), result = [];
+  for (let i = 0; i < rows.length; i += 8) result.push(items[rows[i + 4]]);
+  return result;
+}
+
+export function lexical(source) {
+  const names = Array.from(source);
+  if (!names.length) return [];
+  const units = names.reduce((n, s) => n + s.length, 0);
+  const input = new Uint32Array(6 * names.length + Math.ceil(units / 2));
+  const chars = new Uint16Array(input.buffer, names.length * 24);
+  let used = 0;
+  names.forEach((name, i) => {
+    input[i * 3] = used;
+    input[i * 3 + 1] = name.length;
+    for (let k = 0; k < name.length; ++k) chars[used++] = name.charCodeAt(k);
+  });
+  const out = call(input, 2, names.length, units, 0, names.length * 3);
+  return names.map((_, i) => names[out[3 * i + 2]]);
+}
+
+// WASM sorts each window, merges the proven prefix and reports both read
+// cursors. JS owns only the windows and the original strings for each ID.
+function mergeNames(keys, split, unique, result) {
+  let units = 0;
+  for (const key of keys) units += key.length;
+  const n = keys.length, input = new Uint32Array(3 + 3 * n + Math.ceil(units / 2));
+  const chars = new Uint16Array(input.buffer, (3 + 3 * n) * 4);
+  let used = 0;
+  keys.forEach((key, i) => {
+    input[3 + n + 2 * i] = used;
+    input[4 + n + 2 * i] = key.length;
+    for (let j = 0; j < key.length; ++j) chars[used++] = key.charCodeAt(j);
+  });
+  const out = requireAutoBatch('auto_tree.19', 'hex_auto_tree', input.byteLength, (run, memory, ptr) => {
+    const data = new Uint32Array(memory, ptr, input.length);
+    data.set(input);
+    if (run(ptr, input.byteLength, 19, n, split, Number(unique)) !== 0) return null;
+    return data.slice(0, 3 + n);
+  });
+  for (let k = 0; k < out[2]; ++k) result.push(keys[out[k + 3]]);
+  return out;
+}
+
+export function sortedWords(source, unique = false) {
+  const keys = Array.from(source);
+  if (!keys.length) return keys;
+  function endOfBatch(list, start) {
+    let stop = start, units = 0;
+    while (stop < list.length && stop < start + 8192 && units < 240000) units += list[stop++].length;
+    return stop;
+  }
+  function merge(a, b) {
+    let i = 0, j = 0;
+    const result = [];
+    while (i < a.length && j < b.length) {
+      const u = endOfBatch(a, i), v = endOfBatch(b, j);
+      const out = mergeNames(a.slice(i, u).concat(b.slice(j, v)), u - i, unique, result);
+      i += out[0];
+      j += out[1];
+    }
+    return result.concat(a.slice(i), b.slice(j));
+  }
+  let runs = [];
+  for (let i = 0; i < keys.length;) {
+    const end = endOfBatch(keys, i);
+    const run = lexical(keys.slice(i, end));
+    if (unique) {
+      const compact = [];
+      mergeNames(run, run.length, true, compact);
+      if (compact.length) runs.push(compact);
+    } else runs.push(run);
+    i = end;
+  }
+  while (runs.length > 1) {
+    const next = [];
+    for (let i = 0; i < runs.length; i += 2)
+      next.push(i + 1 < runs.length ? merge(runs[i], runs[i + 1]) : runs[i]);
+    runs = next;
+  }
+  return runs[0] ?? [];
+}
+
+function symbolRanges(o) {
+  const src = o.functions;
+  if (!src) return [];
+  // wasm-suite supplies the canonical table, including nested extents.
+  if (Array.isArray(src) && src[Symbol.for('hex.normalizedFunctions')]) return src;
+  const rows = new Map();
+  function add(raw, end, size) {
+    const va = address(raw);
+    if (va == null) return;
+    const row = rows.get(va);
+    if (!row || (row.end == null && row.size == null)) {
+      rows.set(va, { va, end: address(end), size: address(size) });
+    }
+  }
+  function list(entries) {
+    for (const item of entries || []) {
+      if (item && typeof item === 'object') add(item.start ?? item.va ?? item.addr ?? item.address, item.end, item.size);
+      else add(item, null, null);
+    }
+  }
+  function provider(input) {
+    const funcs = input.funcs || [], ends = input.funcEnds?.length === funcs.length ? input.funcEnds : [];
+    for (let i = 0; i < funcs.length; ++i) add(funcs[i], ends[i], null);
+    for (const key of ['functionList', 'functions']) {
+      try {
+        const data = typeof input[key] === 'function' ? input[key](null, Math.max(funcs.length, 500000)) : input[key];
+        if (data?.[Symbol.iterator]) list(data);
+      } catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; }
+    }
+  }
+  if (Array.isArray(src) || src instanceof BigUint64Array) list(src);
+  else {
+    if (src.symbols && typeof src.functionRange === 'function') provider(src.symbols);
+    provider(src);
+  }
+  const ordered = sortObjects(Array.from(rows.values()));
+  const ranges = [];
+  for (let base = 0; base < ordered.length; base += 16384) {
+    const n = Math.min(16384, ordered.length - base);
+    const data = new Uint32Array(2 + 8 * n);
+    const va = new BigUint64Array(data.buffer);
+    va[0] = address(o.textHi) ?? 0n;
+    for (let i = 0; i < n; ++i) {
+      const row = ordered[i + base], p = 1 + 4 * i;
+      let provided;
+      if (typeof src.functionRange === 'function' && row.end == null) {
+        try { provided = src.functionRange(row.va); }
+        catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; }
+      }
+      va[p] = row.va;
+      va[p + 1] = row.end ?? address(provided?.end) ?? 0n;
+      va[p + 2] = row.size ?? address(provided?.size) ?? 0n;
+      va[p + 3] = ordered[i + base + 1]?.va ?? 0n;
+    }
+    const out = new BigUint64Array(call(data, 4, n).buffer);
+    for (let i = 0; i < n; ++i) ranges.push({ start: out[1 + 4 * i], end: out[2 + 4 * i] });
+  }
+  return ranges;
+}
+
+// Resolve PC-relative sites in ordered table windows. Later ranges can
+// supersede earlier enclosing functions, so every window sees the hits.
+export function resolveSites(sites, o, visit) {
+  if (!sites.length) return;
+  const ranges = symbolRanges(o);
+  for (let base = 0; base < sites.length; base += 16384) {
+    const n = Math.min(16384, sites.length - base);
+    let state = new Uint32Array(2 + n * 6);
+    const input = new BigUint64Array(state.buffer);
+    input[0] = address(o.textVa) ?? 0n;
+    for (let i = 0; i < n; ++i) input[1 + i * 3] = sites[base + i].off;
+    for (let start = 0; start < ranges.length; start += 65536) {
+      const count = Math.min(65536, ranges.length - start);
+      const window = new Uint32Array(state.length + count * 4);
+      window.set(state);
+      const va = new BigUint64Array(window.buffer, state.byteLength);
+      for (let j = 0; j < count; ++j) {
+        const r = ranges[start + j];
+        va[j * 2] = r.start;
+        va[j * 2 + 1] = r.end ?? 0n;
+      }
+      state = call(window, 3, n, count, 0, state.length);
+    }
+    const out = new BigUint64Array(state.buffer);
+    for (let i = 0; i < n; ++i) if (state[6 + i * 6]) visit(out[2 + 3 * i], sites[base + i].hit, true);
+  }
+}
+
+function methodsOf(rtti) {
+  const names = new Map(), events = [], links = rtti?.byFunction;
+  const fast = typeof links?._forEachPrimary === 'function';
+  function nameId(raw) {
+    const name = typeof raw === 'string' ? raw.trim() : '';
+    if (!name) return 0;
+    if (!names.has(name)) names.set(name, names.size + 1);
+    return names.get(name);
+  }
+  for (const c of rtti?.classes || []) {
+    const id = nameId(c?.className);
+    if (!id || fast) continue;
+    for (const m of c.methods || []) {
+      const va = address(m?.fnVa ?? m?.va ?? m?.addr);
+      if (va == null) continue;
+      const link = links instanceof Map ? links.get(va) : null;
+      events.push({ va, id, ref: link ? link.primaryOwner ?? '' : null, secondary: m.isPrimaryOwner === false });
+    }
+  }
+  if (fast) {
+    links._forEachPrimary((va, owner) => {
+      const id = nameId(owner);
+      if (id) events.push({ va, id });
+    });
+  } else {
+    for (const [key, link] of links instanceof Map ? links : Object.entries(links || {})) {
+      const va = address(link?.fnVa ?? key);
+      if (va != null) {
+        const id = nameId(link?.primaryOwner);
+        if (id) events.push({ va, id });
+      }
+    }
+  }
+  return { names, events, fast };
+}
+
+function methodLinks(source, count) {
+  const { names, events, fast } = source;
+  const owners = new Map();
+  let counts = new Uint32Array(count);
+  for (let start = 0; start < events.length; start += 32768) {
+    const n = Math.min(events.length - start, 32768);
+    const input = new Uint32Array(count + 5 * n);
+    input.set(counts);
+    const batch = new Map();
+    for (let j = 0; j < n; ++j) {
+      const { va, id, ref, secondary } = events[start + j];
+      const p = count + j * 4;
+      input[p] = id;
+      input[p + 1] = ref == null ? 0 : names.get(ref) ?? 0xffffffff;
+      input[p + 2] = Number(!!secondary);
+      const prior = owners.get(va);
+      const key = fast ? va : id + '/' + va;
+      if (fast ? prior : prior?.includes(id)) input[p + 2] |= 2;
+      if (!batch.has(key)) batch.set(key, j);
+      input[p + 3] = batch.get(key);
+    }
+    const out = call(input, 6, n, count);
+    counts = out.slice(0, count);
+    for (let j = 0; j < n; ++j) if (out[count + j * 4 + 3]) {
+      const { va, id } = events[start + j];
+      if (!owners.has(va)) owners.set(va, []);
+      owners.get(va).push(id);
+    }
+  }
+  return { owners, counts };
+}
+
+function fieldRows(o, owners) {
+  const rows = [], sites = [], dictionary = new Set();
+  function visit(va, rec, rmw) {
+    const ids = owners.get(va);
+    if (!ids || !rec || typeof rec !== 'object') return;
+    const value = rmw ? rec.disp ?? rec.offset : rec.offset ?? rec.disp;
+    const offset = (typeof value === 'bigint' || Number.isInteger(value)) && value >= 0 && value <= 0xffffffff
+      ? Number(value) : 0xffffffff;
+    const valueKind = typeof rec.kind === 'string' ? rec.kind.trim().toLowerCase() : '';
+    const kind = rmw ? 3 : 1 + ['write', 'store', 'rmw', 'readwrite', 'read_write'].indexOf(valueKind);
+    const hint = rmw && rec.isFloat === true ? 'float' : typeof rec.typeHint === 'string' ? rec.typeHint.trim() : '';
+    if (hint) dictionary.add(hint);
+    for (const id of ids) rows.push({ va, group: id, offset, kind, text: hint, value: typeof rec.width === 'number' ? rec.width : 0 });
+  }
+  const data = o.accessesByFunc;
+  for (const [raw, records] of data instanceof Map ? data : Object.entries(data || {})) {
+    const va = address(raw);
+    if (va != null && Array.isArray(records)) for (const rec of records) visit(va, rec, false);
+  }
+  for (const source of [o.rmw, o.x86Rmw]) {
+    const hits = Array.isArray(source) ? source : source?.hits;
+    if (!Array.isArray(hits)) continue;
+    for (const hit of hits) {
+      const va = address(hit?.funcVa ?? hit?.fnVa);
+      if (va != null) visit(va, hit, true);
+      else {
+        const off = address(hit?.loadOff);
+        if (off != null) sites.push({ off, hit });
+      }
+    }
+  }
+  resolveSites(sites, o, visit);
+  const hints = lexical(dictionary);
+  const handles = new Map(hints.map((s, i) => [s, i + 1]));
+  for (const r of rows) r.hint = handles.get(r.text) || 0;
+  return { hints, orderedRows: ordered(rows, 4) };
+}
+
+function aggregate(o) {
+  const source = methodsOf(o.cxxRtti);
+  const input = new Uint32Array(6);
+  new Float64Array(input.buffer)[0] = typeof o.maxClasses === 'number' ? o.maxClasses : NaN;
+  input[2] = (o.cxxRtti?.truncated === true ? 1 : 0) | (o.cxxRtti?.completeness === 'partial' ? 2 : 0) |
+    (o.rmw?.truncated === true ? 4 : 0) | (o.x86Rmw?.truncated === true ? 8 : 0);
+  input[3] = source.names.size;
+  const policy = call(input, 5);
+  const layouts = new Map();
+  const stats = { classesProcessed: policy[4], classesWithFields: 0, totalFields: 0 };
+  const report = { layouts, completeness: policy[2] ? 'partial' : 'complete', truncated: !!policy[5], stats };
+  if (!policy[4]) return report;
+  const names = Array.from(source.names.keys());
+  const { owners, counts } = methodLinks(source, policy[4]);
+  const { hints, orderedRows } = fieldRows(o, owners);
+  let state = new Uint32Array(1056 + (hints.length + 1 & ~1));
+  for (let start = 0; start < orderedRows.length; start += 8192 * 8) {
+    const rows = orderedRows.subarray(start, start + 8192 * 8);
+    const n = rows.length / 8, data = new Uint32Array(state.length + 32 * n + 24);
+    data.set(state);
+    data.set(rows, state.length);
+    const out = call(data, 7, n, hints.length, Number(start + rows.length === orderedRows.length));
+    state = out.slice(0, state.length);
+    const values = new BigUint64Array(out.buffer);
+    for (let j = 0; j < state[1055]; ++j) {
+      const p = state.length + rows.length + j * 24;
+      const id = out[p] - 1, className = names[id];
+      if (!layouts.has(className)) layouts.set(className, { className, methodCount: counts[id], fields: [] });
+      layouts.get(className).fields.push({
+        offset: out[p + 1], width: out[p + 2] || null, reads: out[p + 3], writes: out[p + 4],
+        typeHint: hints[out[p + 5] - 1] ?? null, confidence: ['low', 'medium', 'high'][out[p + 6]],
+        sampleFunctions: Array.from(values.subarray(p / 2 + 4, p / 2 + 4 + out[p + 7])),
+      });
+    }
+  }
+  stats.totalFields = state[27];
+  stats.classesWithFields = state[28];
+  return report;
+}
+
+// The graph is an existing ProgramIndex, not a flat input file. WASM asks
+// for additional lookups in stages. None of the callbacks run under a lease.
+function settings(o) {
+  const data = new Uint32Array(20);
+  const {
+    maxFanInAbsolute = 500, maxFanInRatio = 0.01, maxClusters = 24,
+    maxMembersPerHub = 80, maxSubClusters = 3, minHubBytes = 512,
+  } = o;
+  new Float64Array(data.buffer).set([
+    typeof maxFanInAbsolute === 'number' ? maxFanInAbsolute : NaN,
+    typeof maxFanInRatio === 'number' ? maxFanInRatio : NaN,
+    Number(o.program?.symbols?.functionCount || 0),
+    typeof maxClusters === 'number' ? maxClusters : NaN, maxMembersPerHub, maxSubClusters, minHubBytes,
+  ]);
+  return call(data, 8);
+}
+
+function exact(program, va) {
+  return typeof program.symbols?.isFunctionStart === 'function'
+    ? program.symbols.isFunctionStart(va) === true : program.functionStartOf(va) === va;
+}
+
+function readReferences(ctx, base, n) {
+  const { program, rtti, hubs, excluded, config } = ctx;
+  const input = new Uint32Array(n * 6);
+  const values = new BigUint64Array(input.buffer);
+  for (let i = 0; i < n; ++i) {
+    const raw = program.refTo[base + i];
+    values[3 * i] = raw;
+    input[6 * i + 4] = Number(exact(program, raw));
+  }
+  const targets = call(input, 9, n);
+  const addresses = new BigUint64Array(targets.buffer);
+  const requests = [];
+  for (let i = 0; i < n; ++i) {
+    const lookup = targets[6 * i + 5], target = addresses[3 * i + 1];
+    if (!lookup || (lookup === 2 && !exact(program, target))) continue;
+    const from = program.functionStartOf(program.refFrom[base + i]);
+    const owner = from == null ? null : rtti.get(from)?.primaryOwner;
+    if (owner) requests.push({ va: target, from, owner });
+  }
+  if (!requests.length) return;
+  const table = new Uint32Array(20 + requests.length * 12);
+  table.set(config);
+  const va = new BigUint64Array(table.buffer);
+  requests.forEach((entry, i) => {
+    const range = program.functionRange(entry.va), p = 10 + i * 6;
+    va[p] = entry.va;
+    va[p + 1] = entry.from;
+    va[p + 2] = range?.start ?? 0n;
+    va[p + 3] = range?.end ?? 0n;
+    table[p * 2 + 8] = 1;
+    table[p * 2 + 9] = program.callCountOf(entry.va);
+  });
+  const candidates = call(table, 10, requests.length);
+  const pending = new Map();
+  requests.forEach((entry, i) => {
+    const pos = 20 + i * 12;
+    if (candidates[pos + 11] !== 2) return;
+    const count = hubs.get(entry.va)?.directCalleeCount ?? pending.get(entry.va) ??
+      program.calleesOf(va[pos / 2 + 2], va[pos / 2 + 3], 100)?.length ?? 0;
+    pending.set(entry.va, count);
+    candidates[pos + 10] = count;
+  });
+  const result = call(candidates, 10, requests.length);
+  const sizes = new BigUint64Array(result.buffer);
+  requests.forEach((entry, i) => {
+    const pos = 20 + i * 12;
+    if (result[pos + 11] === 1) excluded.set(entry.va, result[pos + 9]);
+    if (result[pos + 11] !== 3) return;
+    if (!hubs.has(entry.va)) hubs.set(entry.va, {
+      va: entry.va, size: Number(sizes[pos / 2 + 3]), directCalleeCount: result[pos + 10],
+      anchors: new Set(), anchorFns: new Set(),
+    });
+    const hub = hubs.get(entry.va);
+    hub.anchors.add(entry.owner);
+    hub.anchorFns.add(entry.from);
+  });
+}
+
+function readCallees(program, va) {
+  const range = program.functionRange(va);
+  if (!range || range.end == null || range.end <= range.start) return [];
+  return program.calleesOf(range.start, range.end, 40) || [];
+}
+
+function expand(ctx, hub) {
+  const { program, rtti, config, excluded } = ctx;
+  const limit = config[15], header = 10 + limit * 6;
+  let state = new Uint32Array(header);
+  state[4] = limit;
+  state[7] = config[14];
+  new BigUint64Array(state.buffer).set([hub.va, hub.va]);
+  while (limit && !state[8]) {
+    if (!ctx.spend()) return null;
+    const edges = readCallees(program, new BigUint64Array(state.buffer)[1]);
+    const table = new Uint32Array(header + edges.length * 8);
+    table.set(state);
+    const va = new BigUint64Array(table.buffer);
+    for (let i = 0; i < edges.length; ++i) {
+      const target = address(edges[i]?.addr, true);
+      const p = header + i * 8;
+      va[p / 2] = target ?? 0n;
+      table[p + 7] = Number(target == null || rtti.has(target));
+    }
+    const requests = call(table, 11, edges.length);
+    for (let i = 0; i < edges.length; ++i) {
+      const p = header + i * 8;
+      if (requests[p + 7] !== 2) continue;
+      const target = va[p / 2], range = program.functionRange(target);
+      table[p + 6] = program.callCountOf(target);
+      va[p / 2 + 1] = range?.start ?? 0n;
+      va[p / 2 + 2] = range?.end ?? 0n;
+    }
+    const out = call(table, 11, edges.length, 1);
+    for (let i = 0; i < edges.length; ++i) {
+      const p = header + i * 8;
+      if (out[p + 7] === 4) excluded.set(va[p / 2], out[p + 6]);
+    }
+    state = out.slice(0, header);
+  }
+  const members = [], citations = [];
+  const sorted = new BigUint64Array(state.buffer);
+  for (let i = 0; i < state[9]; ++i) {
+    if (!ctx.spend()) break;
+    const va = sorted[5 + i * 3];
+    members.push({ va, hops: state[14 + i * 6], size: Number(sorted[6 + i * 3]) });
+    for (const edge of readCallees(program, va)) {
+      const helper = address(edge?.addr, true);
+      if (helper != null) citations.push({ helper, member: i, callers: program.callCountOf(helper) });
+    }
+  }
+  const n = citations.length;
+  const input = new Uint32Array(10 + n * 15);
+  new Float64Array(input.buffer, 0, 1)[0] = hub.size;
+  input[4] = config[14];
+  input[5] = members.length;
+  input[6] = config[16];
+  const addresses = new BigUint64Array(input.buffer, 0, 5 + 2 * n);
+  citations.forEach((entry, i) => {
+    addresses[5 + i * 2] = entry.helper;
+    input[12 + i * 4] = entry.member;
+    input[13 + i * 4] = entry.callers;
+  });
+  const out = call(input, 12, n);
+  for (let i = 0; i < out[8]; ++i) {
+    const entry = citations[out[10 + 14 * n + i]];
+    excluded.set(entry.helper, entry.callers);
+  }
+  if (members.length !== state[9] || !out[7]) return null;
+  const result = new BigUint64Array(out.buffer, 0, 5 + n * 7), subClusters = [];
+  for (let i = 0; i < out[7]; ++i) {
+    const p = 10 + n * 8 + i * 6, memberVas = [];
+    for (let j = 0; j < out[p + 2]; ++j)
+      memberVas.push(members[out[12 + 4 * (n + out[p + 4] + j)]].va);
+    subClusters.push({ helperVa: result[p / 2], totalCallers: out[p + 3], memberVas, sharedCount: out[p + 2] });
+  }
+  return {
+    hubVa: hub.va, hubSize: hub.size, directCalleeCount: hub.directCalleeCount,
+    anchors: lexical(hub.anchors).slice(0, 4),
+    anchorFns: sortObjects(Array.from(hub.anchorFns, va => ({ va }))).slice(0, 4).map(row => row.va),
+    memberCount: members.length, members, subClusters,
+    score: new Float64Array(out.buffer, 0, 2)[1],
+  };
+}
+
+function clusters(o, spendBudget) {
+  const { program, cxxRtti, budget } = o;
+  const config = settings(o), rtti = cxxRtti?.byFunction;
+  if (!(rtti instanceof Map) || !rtti.size || !program?.refFrom || !program.refTo?.length ||
+      typeof program.functionStartOf !== 'function' || typeof program.functionRange !== 'function' ||
+      typeof program.calleesOf !== 'function' || typeof program.callCountOf !== 'function') {
+    return { clusters: [], stats: { hubsFound: 0, clustersFound: 0 } };
+  }
+  let partial = false;
+  function spend() {
+    if (!spendBudget(budget, 1)) partial = true;
+    return !partial;
+  }
+  const hubs = new Map(), excluded = new Map(), rows = [];
+  const ctx = { program, rtti, config, hubs, excluded, spend };
+  const len = Math.min(program.refFrom.length, program.refTo.length);
+  for (let base = 0; base < len && !partial; base += 8192) {
+    const chunk = Math.min(8192, len - base);
+    let n = 0;
+    if (budget) { while (n < chunk && spend()) ++n; }
+    else n = chunk;
+    if (n) readReferences(ctx, base, n);
+  }
+  for (const hub of sortObjects(Array.from(hubs.values()))) {
+    if (partial) break;
+    const item = expand(ctx, hub);
+    if (item) rows.push({ va: item.hubVa, group: item.memberCount, value: item.score, item });
+  }
+  const sorted = sortObjects(rows, 2);
+  const totals = call(config, 8, rows.length);
+  const excludedHighFanIn = sortObjects(Array.from(excluded, ([va, callCount]) => ({ va, callCount })))
+    .map(({ va, callCount }) => ({ addr: va, callCount }));
+  return {
+    clusters: sorted.slice(0, totals[18]).map(row => row.item),
+    excludedHighFanIn, partial, reason: partial ? 'budget' : null,
+    stats: {
+      hubsFound: hubs.size, clustersFound: rows.length, truncatedClusters: totals[19],
+      excludedHighFanInCount: excludedHighFanIn.length, fanInThreshold: totals[14],
+    },
+  };
+}
+
+export const autoStructure = Object.freeze({ aggregate, clusters });

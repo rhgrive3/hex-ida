@@ -428,6 +428,7 @@ void scan_chunk_impl(
   uint32_t ek_cursor = g_scan.entry_kill_cursor;
   const uint32_t ek_count = g_scan.entry_kill_count;
   const bool parallel = (g_scan.flags & 4u) != 0;
+  const bool full_decode = (g_scan.flags & 8u) != 0;
   uint32_t n_calls = 0u;
   uint32_t n_refs = 0u;
   uint32_t idx = g_scan.cur_index;
@@ -485,7 +486,8 @@ void scan_chunk_impl(
     // register effects and canonical index tags, e.g. SVC #0 is SYS.
     uint8_t kind;
     if (parallel) {
-      kind = hex::value_scan::scan_kind(w);
+      // REG-STAGE1-ST1: use the same classifier as the loop prepass.
+      kind = full_decode ? hex_arm64_classify_word(w) : hex::value_scan::scan_kind(w);
       emitted_kind = kind;
       if ((w & 0x7f20001fU) == 0x6a20001fU) emitted_kind = HEX_ARM64_KIND_LOGIC;
       else if ((w & 0x7f800000U) == 0x13800000U) emitted_kind = HEX_ARM64_KIND_SHIFT;
@@ -897,6 +899,188 @@ HexStatus hex_arm64_program_scan_chunk(
         out_ref_from, out_ref_to, out_ref_kind, max_refs, out_counts, tag_memwrite);
   }
   return HEX_OK;
+}
+
+}  // extern "C"
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
+// Parallel Stage 1. All offsets are byte offsets in the region. The caller
+// owns the live state and loop headers across batches and Worker yields.
+namespace {
+// REG-STAGE1-BATCH: reject a stale or out-of-range descriptor before
+// reading the caller's state. Counts are bounded before multiplication.
+template<class T>
+bool stage1_slice(const T* p, uint32_t count) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if (!p || addr % alignof(T)) return false;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* arena = hex::runtime::shared_scratch_arena();
+  const auto base = reinterpret_cast<uintptr_t>(arena->base());
+  const size_t bytes = sizeof(T) * count;
+  return addr >= base && bytes <= arena->used() && addr - base <= arena->used() - bytes;
+#elif defined(__wasm__)
+  return uint64_t(addr) + sizeof(T) * count <= uint64_t(__builtin_wasm_memory_size(0)) * 65536u;
+#else
+  (void)count;
+  return true;
+#endif
+}
+
+struct LoopValues {
+  uint64_t reg[32];
+  uint32_t valid, carry;
+};
+struct LoopHeader {
+  LoopValues values;
+  uint32_t offset, reserved;
+};
+struct LoopState {
+  LoopValues values;
+  uint32_t written[32]; // byte offset + 1, zero means no write
+  uint32_t active, reserved;
+};
+static_assert(sizeof(LoopHeader) == 68 * sizeof(uint32_t));
+static_assert(sizeof(LoopState) == 100 * sizeof(uint32_t));
+
+void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint32_t offset, bool full_decode) {
+  LoopValues& v = state.values;
+  auto forget = [&](uint32_t r) {
+    v.valid &= ~(1u << r);
+    state.written[r] = offset + 1u;
+  };
+  if (kind == HEX_ARM64_KIND_CALL || kind == HEX_ARM64_KIND_INDCALL) {
+    for (unsigned r = 0; r <= 18; ++r) forget(r);
+    forget(30);
+    return;
+  }
+  HexArm64PcRel rel;
+  if (kind == HEX_ARM64_KIND_ADRP && hex_arm64_pc_rel_target(word, pc, &rel)) {
+    const uint32_t bit = 1u << rel.reg;
+    v.reg[rel.reg] = rel.value;
+    v.valid |= bit;
+    v.carry &= ~bit;
+    state.written[rel.reg] = offset + 1u;
+    return;
+  }
+  HexArm64PairedOffset pair;
+  if (hex_arm64_paired_offset(word, &pair)) {
+    // REG-PRFM-PRFOP: PRFM's low bits are a hint, never a GPR destination.
+    if (pair.load && pair.gp_dest) forget(pair.rd);
+    else if (!pair.load && !pair.store && !pair.prefetch) {
+      const uint32_t src = 1u << pair.rn, dst = 1u << pair.rd;
+      if (v.valid & src) {
+        // REG-STAGE1-CARRY (scan-parallel-equivalence): ADRP wraps to 64
+        // bits whereas subsequent ADDs use unbounded BigInt. Less than
+        // 2^30 words times <2^24 per ADD can cross 2^64 at most once.
+        const uint64_t sum = v.reg[pair.rn] + pair.imm;
+        const bool high = (v.carry & src) || sum < v.reg[pair.rn];
+        v.reg[pair.rd] = sum;
+        v.valid |= dst;
+        v.carry = high ? v.carry | dst : v.carry & ~dst;
+      } else {
+        v.valid &= ~dst;
+      }
+      if (src != dst) state.written[pair.rd] = offset + 1u;
+    }
+    return;
+  }
+  if (kind == HEX_ARM64_KIND_LITERAL) {
+    if (!(word & (1u << 26))) forget(word & 31u);
+    return;
+  }
+  HexArm64MemAccess mem;
+  // REG-STAGE1-ST1 (#10157): in full decode, LD1/ST1 etc. transfer
+  // SIMD registers. Their Rt is not a write to the corresponding GPR.
+  if ((full_decode || !hex::value_scan::structure_transfer(word)) && hex_arm64_memory_access(word, &mem)) {
+    if (mem.load && !mem.vector && !mem.prefetch) {
+      forget(mem.reg);
+      if (mem.pair && mem.has_reg2) forget(mem.reg2);
+    }
+    if (mem.has_status_reg) forget(mem.status_reg);
+    if (!mem.vector && (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST)) {
+      forget(mem.base);
+    }
+    return;
+  }
+  if (((kKillLowRegKinds >> kind) & 1u) && !writes_fp_dest_reg(word, kind)) forget(word & 31u);
+}
+} // namespace
+
+extern "C" {
+
+// Count-returning scan ABI (int32_t): non-negative is the exact number
+// of complete output records, including zero for a successful empty scan.
+// -1 rejects the entire batch (bad span, arguments, or capacity). The caller
+// must discard any partial output. Operations without a count use HexStatus.
+HEX_WASM_EXPORT("hex_arm64_scan_branches")
+int32_t hex_arm64_scan_branches(const uint32_t* words, uint32_t count, uint64_t base,
+    uint32_t offset, uint32_t start, uint32_t end, uint32_t size, uint32_t* edges, uint32_t capacity) {
+  if (count > 65536u || capacity > count || start > offset || offset > end ||
+      end > size || count > (end - offset) / 4u || base > UINT64_MAX - size ||
+      !stage1_slice(words, count) || !stage1_slice(edges, capacity * 2u)) return -1;
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; ++i, offset += 4) {
+    const uint32_t w = words[i];
+    const uint64_t pc = base + offset;
+    uint64_t target;
+    if (!decode_cond_branch_target_inline(w, pc, &target) && !hex_arm64_branch_imm26(w, pc, &target)) continue;
+    // Only non-call backward edges can create a loop. Forward edges are
+    // needed here only when their target belongs to another Worker.
+    if ((target >= base + start && target <= pc && (w & 0xfc000000u) != 0x94000000u) ||
+        (target > pc + 4u && target >= base + end && target < base + size)) {
+      if (n >= capacity) return -1;
+      edges[2 * n] = offset;
+      edges[2 * n + 1] = static_cast<uint32_t>(target - base);
+      ++n;
+    }
+  }
+  return static_cast<int32_t>(n);
+}
+
+HEX_WASM_EXPORT("hex_arm64_scan_loop_kills")
+int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_t base,
+    uint32_t offset, const uint32_t* marks, LoopState* state, LoopHeader* headers,
+    uint32_t slots, uint32_t* masks, uint32_t capacity, uint32_t full_decode) {
+  if (full_decode > 1u || count > 8192u || slots > 16384u || capacity > count ||
+      count > (UINT32_MAX - offset) / 4u || base > UINT64_MAX - offset - count * 4u ||
+      !stage1_slice(words, count) || !stage1_slice(marks, count) || !stage1_slice(state, 1) ||
+      !stage1_slice(headers, slots) || !stage1_slice(masks, capacity)) return -1;
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; ++i, offset += 4) {
+    const uint32_t mark = marks[i];
+    if (mark & 0x80000000u) {
+      *state = {};
+      state->active = 1;
+    }
+    if (!state->active) continue;
+    const uint32_t save = mark & 0x7fffu, check = (mark >> 15) & 0x7fffu;
+    if (save > slots || check > slots) return -1;
+    if (save) headers[save - 1] = {state->values, offset, 0};
+    const uint8_t kind = full_decode ? hex_arm64_classify_word(words[i]) : hex::value_scan::scan_kind(words[i]);
+    step_loop(*state, words[i], kind, base + offset, offset, full_decode != 0);
+
+    // #2117: an unconditional backward B consumes its state before reset.
+    if (check) {
+      if (n >= capacity) return -1;
+      const LoopHeader& before = headers[check - 1];
+      const LoopValues& now = state->values;
+      const uint32_t comparable = before.values.valid & now.valid & ~(before.values.carry ^ now.carry);
+      uint32_t mask = 0;
+      for (unsigned r = 0; r < 32; ++r) {
+        if (state->written[r] <= before.offset) continue;
+        if (!(comparable & (1u << r)) || before.values.reg[r] != now.reg[r]) mask |= 1u << r;
+      }
+      masks[n++] = mask;
+    }
+    if (mark & 0x40000000u) state->active = 0;
+    else if (kind == HEX_ARM64_KIND_RET || kind == HEX_ARM64_KIND_TRAP || kind == HEX_ARM64_KIND_BRANCH) {
+      *state = {};
+      state->active = 1;
+    }
+  }
+  return static_cast<int32_t>(n);
 }
 
 }  // extern "C"

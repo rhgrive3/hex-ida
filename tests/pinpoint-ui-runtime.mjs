@@ -12,9 +12,11 @@ const panels = fs.readFileSync(path.resolve(HERE, '../js/panels-base.js'), 'utf8
 
 // Production wiring must use the cancellable adapters, not recreate the legacy
 // async wrappers that stripped AbortSignal/cancel ownership.
-assert.match(panels, /makePinpointAnalyzer\(app, region, signal\)/);
+assert.match(panels, /makePinpointAnalyzer\(app, region, signal, undefined, \{ autoVerify \}\)/);
+assert.match(panels, /buildWasmAnalysisInputs\(app, \{\s*autoWasm: true,[^}]*signal: runController\.signal/);
+assert.match(panels, /makePinpointAccessScanner\(app, region, runController\.signal, true\)/);
 assert.match(panels, /makePinpointAccessScanner\(app, region, signal\)/);
-assert.match(panels, /makeAnalyzer\(app, region, runController\.signal\)/);
+assert.match(panels, /makeAnalyzer\(app, region, runController\.signal, true\)/);
 assert.match(panels, /signal: controller\.signal/);
 
 const region = { id: 'text', vmAddr: 0x1000n, size: 0x4000n };

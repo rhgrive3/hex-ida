@@ -3,6 +3,7 @@
  * Provides direct exports for every engine plus `runWasmStructuralAnalysis`
  * for whole-binary / call-graph structural scans.
  */
+import { autoRoleCounts } from './auto-scan-merge.js';
 import { scanArm64RmwFields } from './wasm-rmw-scanner.js';
 import { scanVtables, mergeVtableRuns } from './wasm-vtable-scanner.js';
 import {
@@ -22,7 +23,8 @@ import {
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
 } from './wasm-objc-swift-scanner.js';
-import { linkWasmStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
+import { runAutoBatch, requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
 import { resolveVtableRefOwners } from './cxx/vtable-ref-resolver.js';
 import { resolveStrippedObjcMethods } from './apple/objc-method-resolver.js';
@@ -59,7 +61,6 @@ export {
   scanSwift5Rel32List,
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
-  linkWasmStructuralHints,
   normalizeFunctions,
   resolveStrippedCxxRtti,
   resolveVtableRefOwners,
@@ -195,14 +196,14 @@ function mergeVtableRefLinks(byFunction, addedByFunction) {
   });
 }
 
-function isSortedUniqueU32(u32, n) {
+function isSortedU32(u32, n, unique = true) {
   let prevLo = u32[0];
   let prevHi = u32[1];
   for (let i = 1; i < n; i++) {
     const i2 = i << 1;
     const lo = u32[i2];
     const hi = u32[i2 + 1];
-    if (hi < prevHi || (hi === prevHi && lo <= prevLo)) return false;
+    if (hi < prevHi || (hi === prevHi && (unique ? lo <= prevLo : lo < prevLo))) return false;
     prevLo = lo;
     prevHi = hi;
   }
@@ -428,10 +429,139 @@ function mergeCallsSameHiU32(
   };
 }
 
+
+// The linker remains independent of the engine. The suite injects this
+// scanner only for the ordinary ARM64 path, preserving standalone JS use.
+function scanConstRefs(code, base, count, tables, emit, batch = runAutoBatch) {
+  if (!IS_LITTLE_ENDIAN || tables.length > 65536) return false;
+  const bounds = new BigUint64Array(3 * tables.length);
+  for (let i = 0; i < tables.length; i++) {
+    bounds[i * 3] = tables[i].va;
+    bounds[i * 3 + 1] = tables[i].endVa;
+    bounds[i * 3 + 2] = tables[i].prefixMaxEnd;
+  }
+  const chunk = 131072;
+  for (let first = 0; first < count; first += chunk) {
+    const skip = Math.min(first, 8);
+    const start = first - skip;
+    const n = Math.min(count - first, chunk) + skip;
+    const bytes = bounds.byteLength + 12 * n;
+    const input = code.subarray(start * 4, (start + n) * 4);
+    const hits = batch('auto_const_refs', 'hex_auto_const_refs', bytes, (scan, buffer, ptr) => {
+      new BigUint64Array(buffer, ptr, bounds.length).set(bounds);
+      new Uint8Array(buffer, ptr + bounds.byteLength, input.length).set(input);
+      const used = scan(ptr, bytes, tables.length, n, skip, base + BigInt(start * 4));
+      if (used < 0 || used > n - skip) return null;
+      const rows = new Uint32Array(buffer, ptr + bounds.byteLength + n * 4, used * 2);
+      let last = skip - 1;
+      for (let j = 0; j < rows.length; j += 2) {
+        if (rows[j] <= last || rows[j] >= n || rows[j + 1] >= tables.length) return null;
+        last = rows[j];
+      }
+      return rows.slice();
+    });
+    // A rejected later batch replays JS from word zero. The linker's
+    // first-site deduplication leaves already accepted hits untouched.
+    if (!hits) return false;
+    for (let j = 0; j < hits.length; j += 2) emit(start + hits[j], tables[hits[j + 1]]);
+  }
+  return true;
+}
+
+function linksEnabled(opts) {
+  return !opts?.wasmExports && getEngineMode({ _engine: opts?._engine ?? opts?.engine }) !== 'js';
+}
+
+export function linkWasmStructuralHints(opts = {}) {
+  if (opts.autoWasm) return linkStructuralHints(opts, (code, base, count, tables, emit) => {
+    if (!scanConstRefs(code, base, count, tables, emit, requireAutoBatch)) {
+      autoWasmRequired('auto_const_refs', 'hex_auto_const_refs');
+    }
+    return true;
+  });
+  return linkStructuralHints(opts, linksEnabled(opts) ? scanConstRefs : null);
+}
+
+function firstCallAtOrAbove(from, length, address) {
+  let lo = 0, hi = length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (from[mid] < address) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Resolve ends in JS once (SymbolIndex may supply a callback), then give
+// WASM the entire destination index and a bounded range of sorted calls.
+// Do not split a caller across batches: its 200 distinct-target budget
+// includes destinations outside the function index.
+function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch = runAutoBatch) {
+  const blocks = [];
+  let total = 0;
+  const effective = new BigUint64Array(nodes.length);
+  for (let i = 0; i < nodes.length; i++) {
+    const end = ends[i];
+    if (end == null) continue;
+    if (typeof end !== 'bigint' || end < 0n || end > 0xffffffffffffffffn) return null;
+    effective[i] = end;
+  }
+  for (let first = 0; first < nodes.length;) {
+    const start = firstCallAtOrAbove(callFrom, callLen, nodes[first]);
+    if (start === callLen) break;
+    const boundary = start + 65536 < callLen ? callFrom[start + 65536] : null;
+    let hi = nodes[first], n = 0;
+    while (first + n < nodes.length && n < 16384) {
+      const end = effective[first + n];
+      if (boundary !== null && end > boundary) break;
+      if (end > hi) hi = end;
+      n++;
+    }
+    if (!n) return null;
+    const calls = firstCallAtOrAbove(callFrom, callLen, hi) - start;
+    if (calls) {
+      const capacity = Math.min(98304, n * CALLEE_LIMIT);
+      const kinds = callKind == null ? 0 : 1;
+      const bytes = (nodes.length + n + calls * 2 + capacity) * 8 + calls * kinds;
+      const from = callFrom.subarray(start, start + calls), to = callTo.subarray(start, start + calls);
+      const kind = kinds ? callKind.subarray(start, start + calls) : null;
+      const local = effective.subarray(first, first + n);
+      const block = batch('auto_merge_calls', 'hex_auto_merge_calls', bytes, (merge, buffer, ptr) => {
+        const input = new BigUint64Array(buffer, ptr, nodes.length + n + calls * 2);
+        input.set(nodes);
+        input.set(local, nodes.length);
+        input.set(from, nodes.length + n);
+        input.set(to, nodes.length + n + calls);
+        if (kind) new Uint8Array(buffer, ptr + bytes - calls, calls).set(kind);
+        const used = merge(ptr, bytes, nodes.length, first, n, calls, capacity, kinds);
+        if (used < 0 || used > capacity) return null;
+        const src = new Uint32Array(buffer, ptr + input.byteLength, used);
+        const dst = new Uint32Array(buffer, ptr + input.byteLength + capacity * 4, used);
+        for (let j = 0; j < used; j++) {
+          if (src[j] < first || src[j] >= first + n || dst[j] >= nodes.length) return null;
+        }
+        return { src:src.slice(), dst:dst.slice() };
+      });
+      if (!block) return null;
+      blocks.push(block);
+      total += block.src.length;
+    }
+    first += n;
+  }
+  const edgeSrc = new Uint32Array(total), edgeDst = new Uint32Array(total);
+  let offset = 0;
+  for (const {src, dst} of blocks) {
+    edgeSrc.set(src, offset);
+    edgeDst.set(dst, offset);
+    offset += src.length;
+  }
+  return {edgeSrc, edgeDst};
+}
+
+
 function mergeCallsGeneral(
   nodes,
   numNodes,
-  program,
   callFrom,
   callTo,
   callLen,
@@ -442,13 +572,7 @@ function mergeCallsGeneral(
   maxNode,
   minNodeNum,
   addrToIdxMap,
-  progSym,
-  directSymMatch,
-  hasExplicitEnds,
-  regionBounds,
-  regLen,
-  b0,
-  fbRegEnd,
+  resolveEnd,
   callKind,
   calleeLimit,
 ) {
@@ -462,47 +586,7 @@ function mergeCallsGeneral(
 
   for (let u = 0; u < numNodes; u++) {
     const start = nodes[u];
-    let end = null;
-    let regEnd = null;
-
-    if (progSym) {
-      if (directSymMatch) {
-        if (hasExplicitEnds && typeof progSym._functionEnd === 'function') {
-          end = progSym._functionEnd(u);
-        }
-        if (regLen === 1) {
-          regEnd = (start >= b0.vmAddr && start < b0.vmEnd) ? (b0.vmEnd > b0.vmAddr ? b0.vmEnd : null) : fbRegEnd;
-        } else if (regLen > 1) {
-          let matched = false;
-          for (let ri = 0; ri < regLen; ri++) {
-            const b = regionBounds[ri];
-            if (start >= b.vmAddr && start < b.vmEnd) {
-              regEnd = b.vmEnd > b.vmAddr ? b.vmEnd : null;
-              matched = true;
-              break;
-            }
-          }
-          if (!matched) regEnd = fbRegEnd;
-        } else {
-          regEnd = fbRegEnd;
-        }
-      } else if (typeof program.functionRange === 'function') {
-        const range = program.functionRange(start);
-        end = toBigIntOrNull(range?.end);
-        const rs = toBigIntOrNull(range?.region?.vmAddr);
-        const rsz = toBigIntOrNull(range?.region?.size);
-        regEnd = rs != null && rsz != null && rsz > 0n ? rs + rsz : null;
-      }
-    }
-
-    if (end == null || end <= start) {
-      const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
-      if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
-        end = nextStart;
-      } else if (regEnd != null && regEnd > start) {
-        end = regEnd;
-      }
-    }
+    const end = resolveEnd(u);
     if (end == null || end <= start) continue;
 
     if (cIdx > 0 && callFrom[cIdx - 1] >= start) {
@@ -616,7 +700,42 @@ function mergeCallsGeneral(
   };
 }
 
-export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false } = {}) {
+function automaticNodes(addresses) {
+  const input = BigUint64Array.from(addresses);
+  const bytes = input.byteLength;
+  return requireAutoBatch('auto_nodes', 'hex_auto_nodes', bytes, (run, buffer, ptr) => {
+    const values = new BigUint64Array(buffer, ptr, input.length);
+    values.set(input);
+    const size = run(ptr, bytes, input.length);
+    return size > 0 && size <= input.length ? values.slice(0, size) : null;
+  });
+}
+
+function graphTargetWriter(nodes, src, dst) {
+  const sources = [], targets = [];
+  const flush = () => {
+    if (!targets.length) return;
+    const bytes = (nodes.length + targets.length) * 8;
+    const result = requireAutoBatch('auto_graph_targets', 'hex_auto_graph_targets', bytes, (run, buffer, ptr) => {
+      const values = new BigUint64Array(buffer, ptr, nodes.length + targets.length);
+      values.set(nodes);
+      values.set(targets, nodes.length);
+      if (run(ptr, bytes, nodes.length, targets.length) !== 0) return null;
+      return values.slice(nodes.length);
+    });
+    for (const [i, value] of result.entries()) {
+      if (value) { src.push(sources[i]); dst.push(Number(value) - 1); }
+    }
+    sources.length = targets.length = 0;
+  };
+  return { flush, add(u, value) {
+    sources.push(u);
+    targets.push(value);
+    if (targets.length === 65536) flush();
+  } };
+}
+
+export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false, engine = null, wasmExports = null, autoWasm = false } = {}) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   const limit = 262144;
   let nodes = null;
@@ -627,12 +746,17 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
     // Production SymbolIndex stores sorted function addresses in BigUint64Array `symbols.funcs`.
     const funcs = symbols.funcs;
     const n = Math.min(funcs.length, limit);
-    if (funcs instanceof BigUint64Array) {
+    if (autoWasm && n > 0) {
+      const values = funcs instanceof BigUint64Array ? funcs.subarray(0, n)
+        : Array.from(funcs).slice(0,n).map(toBigIntOrNull).filter(a => a != null);
+      if (!values.length) return null;
+      nodes = automaticNodes(values);
+    } else if (funcs instanceof BigUint64Array) {
       if (n === 0) return null;
       let sortedUnique = true;
       if (IS_LITTLE_ENDIAN) {
         const u32 = new Uint32Array(funcs.buffer, funcs.byteOffset, n * 2);
-        sortedUnique = isSortedUniqueU32(u32, n);
+        sortedUnique = isSortedU32(u32, n);
         if (sortedUnique) funcsU32 = u32;
       } else {
         for (let i = 1; i < n; i++) {
@@ -693,9 +817,11 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
     }
     if (!funcAddrs.length) return null;
     // Deduplicate and sort ascending so adjacent function starts bound unknown ends accurately.
-    const uniqueSet = new Set(funcAddrs);
-    nodes = Array.from(uniqueSet);
-    nodes.sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+    if (autoWasm) nodes = automaticNodes(funcAddrs);
+    else {
+      nodes = Array.from(new Set(funcAddrs));
+      nodes.sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+    }
   }
 
   const numNodes = nodes.length;
@@ -735,6 +861,80 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       };
     }
 
+    const regionBounds = Array.isArray(program._regionBounds) ? program._regionBounds : null;
+    const regLen = regionBounds ? regionBounds.length : 0;
+    const b0 = regLen === 1 ? regionBounds[0] : null;
+    const fbStart = toBigIntOrNull(program.region?.vmAddr);
+    const fbSize = toBigIntOrNull(program.region?.size);
+    const fbRegEnd = fbStart != null && fbSize != null && fbSize > 0n ? fbStart + fbSize : null;
+
+    const progSym = program.symbols && program.symbols.functionCount ? program.symbols : null;
+    const directSymMatch = Boolean(progSym && progSym === symbols && nodesMatchSymbolsFuncs);
+    const hasExplicitEnds = Boolean(
+      progSym
+      && ((progSym.funcEnds && progSym.funcEnds.length > 0)
+        || (progSym.functionTopologyEnds && progSym.functionTopologyEnds.size > 0)),
+    );
+
+    const resolveEnd = (u) => {
+      const start = nodes[u];
+      let end = null;
+      let regEnd = null;
+
+      if (progSym) {
+        if (directSymMatch) {
+          if (hasExplicitEnds && typeof progSym._functionEnd === 'function') {
+            end = progSym._functionEnd(u);
+          }
+          if (regLen === 1) {
+            regEnd = (start >= b0.vmAddr && start < b0.vmEnd) ? (b0.vmEnd > b0.vmAddr ? b0.vmEnd : null) : fbRegEnd;
+          } else if (regLen > 1) {
+            let matched = false;
+            for (let ri = 0; ri < regLen; ri++) {
+              const b = regionBounds[ri];
+              if (start >= b.vmAddr && start < b.vmEnd) {
+                regEnd = b.vmEnd > b.vmAddr ? b.vmEnd : null;
+                matched = true;
+                break;
+              }
+            }
+            if (!matched) regEnd = fbRegEnd;
+          } else {
+            regEnd = fbRegEnd;
+          }
+        } else if (typeof program.functionRange === 'function') {
+          const range = program.functionRange(start);
+          end = toBigIntOrNull(range?.end);
+          const rs = toBigIntOrNull(range?.region?.vmAddr);
+          const rsz = toBigIntOrNull(range?.region?.size);
+          regEnd = rs != null && rsz != null && rsz > 0n ? rs + rsz : null;
+        }
+      }
+
+      if (end == null || end <= start) {
+        const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
+        if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
+          end = nextStart;
+        } else if (regEnd != null && regEnd > start) {
+          end = regEnd;
+        }
+      }
+      return end;
+    };
+
+    let cachedEnds = null;
+    if (linksEnabled({engine, wasmExports}) && !allIndexedCallees && IS_LITTLE_ENDIAN &&
+        nodes instanceof BigUint64Array && Number.isSafeInteger(callLen) && callLen > 0 &&
+        (callKind == null || (callKind instanceof Uint8Array && callKind.length >= callLen)) &&
+        isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false)) {
+      cachedEnds = new Array(numNodes);
+      for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
+      const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen, autoWasm ? requireAutoBatch : runAutoBatch);
+      if (merged) return {numNodes, nodes, ...merged};
+    }
+
+    if (autoWasm) autoWasmRequired('auto_merge_calls', 'hex_auto_merge_calls');
+
     // Build cache-friendly interleaved Int32 open-addressing hash table for addr -> nodeIdx
     // when range fits in 31-bit offset within 53-bit safe integers.
     const minNode = nodes[0];
@@ -771,21 +971,6 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       addrToIdxMap = new Map();
       for (let i = 0; i < numNodes; i++) addrToIdxMap.set(nodes[i], i);
     }
-
-    const regionBounds = Array.isArray(program._regionBounds) ? program._regionBounds : null;
-    const regLen = regionBounds ? regionBounds.length : 0;
-    const b0 = regLen === 1 ? regionBounds[0] : null;
-    const fbStart = toBigIntOrNull(program.region?.vmAddr);
-    const fbSize = toBigIntOrNull(program.region?.size);
-    const fbRegEnd = fbStart != null && fbSize != null && fbSize > 0n ? fbStart + fbSize : null;
-
-    const progSym = program.symbols && program.symbols.functionCount ? program.symbols : null;
-    const directSymMatch = Boolean(progSym && progSym === symbols && nodesMatchSymbolsFuncs);
-    const hasExplicitEnds = Boolean(
-      progSym
-      && ((progSym.funcEnds && progSym.funcEnds.length > 0)
-        || (progSym.functionTopologyEnds && progSym.functionTopologyEnds.size > 0)),
-    );
 
     if (
       useInt32Hash
@@ -838,38 +1023,20 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
     }
 
     const { edgeSrc, edgeDst } = mergeCallsGeneral(
-      nodes,
-      numNodes,
-      program,
-      callFrom,
-      callTo,
-      callLen,
-      useInt32Hash,
-      ht,
-      htMask,
-      minNode,
-      maxNode,
-      minNodeNum,
-      addrToIdxMap,
-      progSym,
-      directSymMatch,
-      hasExplicitEnds,
-      regionBounds,
-      regLen,
-      b0,
-      fbRegEnd,
-      callKind,
-      calleeLimit,
+      nodes, numNodes, callFrom, callTo, callLen, useInt32Hash,
+      ht, htMask, minNode, maxNode, minNodeNum, addrToIdxMap,
+      cachedEnds ? i => cachedEnds[i] : resolveEnd, callKind, calleeLimit,
     );
     return { numNodes, nodes, edgeSrc, edgeDst };
   }
 
   // Fallback path for mock programs without BigUint64Array callFrom/callTo.
   const addrToIdx = new Map();
-  for (let i = 0; i < numNodes; i++) addrToIdx.set(nodes[i], i);
+  if (!autoWasm) for (let i = 0; i < numNodes; i++) addrToIdx.set(nodes[i], i);
 
   const srcList = [];
   const dstList = [];
+  const nativeEdges = autoWasm ? graphTargetWriter(nodes, srcList, dstList) : null;
   for (let u = 0; u < numNodes; u++) {
     const range = typeof program.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
     let end = toBigIntOrNull(range?.end);
@@ -892,6 +1059,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       const raw = callees[j];
       const ca = toBigIntOrNull(typeof raw === 'bigint' || typeof raw === 'number' ? raw : (raw?.addr ?? raw?.target ?? raw?.to));
       if (ca == null) continue;
+      if (nativeEdges) { nativeEdges.add(u, ca); continue; }
       const v = addrToIdx.get(ca);
       if (v !== undefined) {
         srcList.push(u);
@@ -899,6 +1067,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
       }
     }
   }
+  nativeEdges?.flush();
   return {
     numNodes,
     nodes,
@@ -920,7 +1089,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   const o = opts || {};
   if (o.budget && typeof o.budget.throwIfAborted === 'function') o.budget.throwIfAborted();
   const arch = o.arch || 'arm64';
-  const common = {};
+  const common = o.autoWasm ? { autoWasm: true } : {};
   if (o.engine) common.engine = o.engine;
   if (o.wasmExports) common.wasmExports = o.wasmExports;
 
@@ -1128,10 +1297,10 @@ export function runWasmStructuralAnalysis(opts = {}) {
       edgeDst: o.callgraph.edgeDst,
     };
   } else if (o.program) {
-    const cg = extractCallGraphFromProgram(o.program, o.symbols);
+    const cg = extractCallGraphFromProgram(o.program, o.symbols, common);
     if (cg && cg.numNodes > 0) {
       const metrics = analyzeCallGraphMetrics(cg.numNodes, cg.edgeSrc, cg.edgeDst, common);
-      const summary = summarizeCallGraphRoles(metrics.role);
+      const summary = o.autoWasm ? autoRoleCounts(metrics.role) : summarizeCallGraphRoles(metrics.role);
       cgEdges = {
         nodes: cg.nodes,
         edgeSrc: cg.edgeSrc,
@@ -1164,6 +1333,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (out.vtables && Array.isArray(out.vtables.vtables) && out.vtables.vtables.length > 0) {
     try {
       const rtti = resolveStrippedCxxRtti({
+        ...common,
         vtables: out.vtables,
         image: objcSwiftImg,
         sections: scannedSections,
@@ -1184,6 +1354,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.cxxRtti = rtti;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.cxxRtti = null;
       if (typeof o.onError === 'function') o.onError('cxxRtti', err);
     }
@@ -1197,7 +1368,12 @@ export function runWasmStructuralAnalysis(opts = {}) {
       ? xrefTextVa + BigInt(o.codeBytes.length)
       : null
   );
-  const normalizedFns = fnSource ? normalizeFunctions(fnSource, derivedTextHi) : [];
+  if (o.autoWasm && fnSource && typeof o.autoXref?.normalize !== 'function') {
+    autoWasmRequired('auto_xref', 'hex_auto_xref');
+  }
+  const normalizedFns = !fnSource ? [] : o.autoWasm
+    ? o.autoXref.normalize(fnSource, derivedTextHi)
+    : normalizeFunctions(fnSource, derivedTextHi);
 
   if (
     out.cxxRtti
@@ -1208,6 +1384,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   ) {
     try {
       const vtRef = resolveVtableRefOwners({
+        ...common,
         cxxRtti: out.cxxRtti,
         codeBytes: o.codeBytes instanceof Uint8Array ? o.codeBytes : null,
         image: objcSwiftImg,
@@ -1226,6 +1403,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         }
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.vtableRefOwners = null;
       if (typeof o.onError === 'function') o.onError('vtableRefOwners', err);
     }
@@ -1235,6 +1413,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (!effectiveObjcModel && objcSwiftImg && Array.isArray(objcSwiftImg.sections) && objcSwiftImg.bytes instanceof Uint8Array) {
     try {
       const objcRes = resolveStrippedObjcMethods({
+        ...common, autoObjc: o.autoObjc,
         image: objcSwiftImg,
         imageBase: imageBase ?? 0n,
         textLo: textLo ?? 0n,
@@ -1248,6 +1427,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         effectiveObjcModel = objcRes;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.objcMethods = null;
       if (typeof o.onError === 'function') o.onError('objcMethods', err);
     }
@@ -1256,6 +1436,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (out.cxxRtti || out.objcSwift || effectiveObjcModel || swiftModel) {
     try {
       const unified = normalizeUnifiedMetadata({
+        ...common, autoTree: o.autoTree,
         cxxRtti: out.cxxRtti,
         objcSwift: out.objcSwift,
         objcModel: effectiveObjcModel,
@@ -1266,6 +1447,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.unifiedMetadata = unified;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.unifiedMetadata = null;
       if (typeof o.onError === 'function') o.onError('unifiedMetadata', err);
     }
@@ -1274,6 +1456,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (fnSource && (out.vtables || out.constTables || out.cxxRtti)) {
     try {
       const links = linkWasmStructuralHints({
+        ...common, autoXref: o.autoXref,
         codeBytes: o.codeBytes instanceof Uint8Array ? o.codeBytes : null,
         textVa: xrefTextVa,
         functions: normalizedFns.length > 0 ? normalizedFns : fnSource,
@@ -1288,6 +1471,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.xrefLinks = links;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.xrefLinks = null;
       if (typeof o.onError === 'function') o.onError('xrefLinks', err);
     }
@@ -1296,6 +1480,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (normalizedFns.length > 0 && o.codeBytes instanceof Uint8Array && xrefTextVa != null) {
     try {
       const tiny = classifyTinyFunctions({
+        autoWasm: o.autoWasm, autoStructure: o.autoStructure,
         functions: normalizedFns,
         codeBytes: o.codeBytes,
         textVa: xrefTextVa,
@@ -1305,6 +1490,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.tinyFunctions = tiny;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.tinyFunctions = null;
       if (typeof o.onError === 'function') o.onError('tinyFunctions', err);
     }
@@ -1312,11 +1498,12 @@ export function runWasmStructuralAnalysis(opts = {}) {
 
   if (o.program && out.cxxRtti) {
     try {
-      const cc = discoverCocitationHubClusters({ program: o.program, cxxRtti: out.cxxRtti });
+      const cc = discoverCocitationHubClusters({ autoWasm: o.autoWasm, autoStructure: o.autoStructure, program: o.program, cxxRtti: out.cxxRtti });
       if (cc && cc.clusters.length > 0) {
         out.cocitationClusters = cc;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.cocitationClusters = null;
       if (typeof o.onError === 'function') o.onError('cocitationClusters', err);
     }
@@ -1333,6 +1520,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (hasTreeInputs) {
     try {
       const tree = buildVirtualFolderTree({
+        autoWasm: o.autoWasm, autoTree: o.autoTree,
         unifiedMetadata: out.unifiedMetadata,
         cxxRtti: out.cxxRtti,
         objcSwift: out.objcSwift,
@@ -1350,6 +1538,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
           : tree;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.virtualTree = null;
       if (typeof o.onError === 'function') o.onError('virtualTree', err);
     }
@@ -1367,6 +1556,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (hasSemanticInputs) {
     try {
       const names = buildSemanticNames({
+        autoWasm: o.autoWasm, autoTree: o.autoTree,
         virtualTree: out.virtualTree,
         unifiedMetadata: out.unifiedMetadata,
         cxxRtti: out.cxxRtti,
@@ -1384,6 +1574,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         out.semanticNames = names;
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       out.semanticNames = null;
       if (typeof o.onError === 'function') o.onError('semanticNames', err);
     }
@@ -1397,6 +1588,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
   if (hasFieldInputs) {
     try {
       const fields = aggregateClassFields({
+        autoWasm: o.autoWasm, autoStructure: o.autoStructure,
         cxxRtti: out.cxxRtti,
         accessesByFunc: o.accessesByFunc ?? null,
         rmw: out.rmw,
@@ -1901,7 +2093,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         const rawMatchVa = outDv.getBigUint64(off + 24, true);
 
         const mode = normTasks[cursor + j].mode;
-        const verified = mode === HEX_FIELD_VERIFY_MODE.GETTER
+        // Automatic callers evaluate the whole mode/slot matrix in hex_auto_accessor.
+        const verified = opts?.deferFieldVerdict ? false : mode === HEX_FIELD_VERIFY_MODE.GETTER
           ? getter
           : mode === HEX_FIELD_VERIFY_MODE.SETTER
             ? setter

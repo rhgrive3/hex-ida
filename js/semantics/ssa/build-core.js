@@ -1,3 +1,4 @@
+import { wasmPhiBlocks } from './phi-wasm.js';
 import { createValueId, deepFreeze, stableDigest, stableStringify } from '../../core/identity/index.js';
 import { appendTransform, createOriginSet, createTransformRecord, mergeOriginSets } from '../../core/identity/origin.js';
 import { analyzeSemanticDominance, createSemanticCfg, deterministicTraversal, dominatesBlock } from '../cfg/index.js';
@@ -44,10 +45,12 @@ function limit(options, key) {
 function makeWorkCounter(options) {
   let used = 0;
   const maximum = limit(options, 'maxWorkItems');
-  return () => {
+  const tick = () => {
     assertNotAborted(options);
     if (++used > maximum) fail('semantic-ssa-budget-exceeded-maxWorkItems');
   };
+  tick.remaining = () => maximum - used;
+  return tick;
 }
 function checkCount(length, options, key) {
   if (length > limit(options, key)) fail(`semantic-ssa-budget-exceeded-${key}`);
@@ -603,7 +606,6 @@ function createLexicalMinPriorityQueue(initialItems = []) {
 }
 
 function computePhiBlocks(model, dominance, reachable, options, tick) {
-  const phiBlocks = new Map(model.variants.map((variant) => [variant.key, new Set()]));
   const definitionBlocks = new Map(model.variants.map((variant) => [variant.key, new Set()]));
   for (const [blockId, events] of model.eventsByBlock) {
     tick();
@@ -613,6 +615,24 @@ function computePhiBlocks(model, dominance, reachable, options, tick) {
       if (event.kind === 'write') definitionBlocks.get(event.variant.key).add(blockId);
     }
   }
+  const batch = wasmPhiBlocks(definitionBlocks, dominance.dominanceFrontier, reachable, tick.remaining());
+  // REG-AUTO-PHI (wasm-auto-phi): preserve every abort check, including
+  // repeated and unreachable frontier visits. Never tick in shared scratch
+  // since signal getters can re-enter the engine. Rejected batches charge
+  // nothing before the JS walk and therefore cannot spend the budget twice.
+  const phiBlocks = batch?.blocks ?? new Map(model.variants.map((variant) => [variant.key, new Set()]));
+  if (batch) {
+    for (let i = 0; i < batch.ticks; i++) tick();
+  } else {
+    placePhiBlocksJs(model, dominance, reachable, definitionBlocks, phiBlocks, tick);
+  }
+  let count = 0;
+  for (const blocks of phiBlocks.values()) count += blocks.size;
+  checkCount(count + model.variants.length, options, 'maxDefinitions');
+  return phiBlocks;
+}
+
+function placePhiBlocksJs(model, dominance, reachable, definitionBlocks, phiBlocks, tick) {
   for (const variant of model.variants) {
     tick();
     const defs = [...definitionBlocks.get(variant.key)].sort();
@@ -634,10 +654,6 @@ function computePhiBlocks(model, dominance, reachable, options, tick) {
       }
     }
   }
-  let count = 0;
-  for (const blocks of phiBlocks.values()) count += blocks.size;
-  checkCount(count + model.variants.length, options, 'maxDefinitions');
-  return phiBlocks;
 }
 
 function seedDefinition(ir, cfg, variant, semanticValue) {

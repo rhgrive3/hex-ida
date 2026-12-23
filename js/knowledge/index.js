@@ -1,8 +1,13 @@
-import { queryScopedKnowledgeIndex, readScopedKnowledgeRecords, invalidateScopedKnowledgeIndex } from './scoped-index.js';
 import { readScopedKnowledgePage, cancelScopedKnowledgePage } from './scoped-pages.js';
 import { compareFingerprints, fingerprintFunction } from '../fingerprint/index.js';
 import { recognizeLibraries } from '../signature/index.js';
-import { FunctionMatchIndex } from '../recognition/matcher.js';
+// Opening a binary doesn't need the scoped index or its matching solver.
+// The module keys its cache by owner and revision, including mutations
+// made while the first dynamic import is pending.
+let scopedIndex;
+function invalidateScopedKnowledgeIndex(owner) {
+  scopedIndex?.invalidateScopedKnowledgeIndex(owner);
+}
 
 export const KNOWLEDGE_SCHEMA_VERSION = 3;
 export const CONFIRMATION_LEVELS = Object.freeze(['user-confirmed','debugger-confirmed','metadata-confirmed','high-confidence-inferred','weak-inferred']);
@@ -135,11 +140,15 @@ export class KnowledgeDB {
     return record;
   }
 
-  async isRejected(input = {}) {
+  async isRejected(input = {}, nativeReject = null) {
     validateAddressSources(input);
     const name = input.candidateName || null, identity = input.candidateIdentity || null;
     const fp = input.fingerprint ? fingerprintFunction(input.fingerprint) : null;
     const matches = (r) => {
+      if (nativeReject) {
+        const address = input.address ?? fp?.address;
+        return nativeReject(input, r, address == null ? null : addrText(address));
+      }
       if (r.candidateName && r.candidateName !== name) return false;
       if (r.candidateIdentity && r.candidateIdentity !== identity) return false;
       if (fp) {
@@ -193,7 +202,22 @@ export class KnowledgeDB {
     };
   }
 
+  /** @param {any} input @param {any} options */
   async propagate(input, options = {}) {
+    if (options.autoWasm) {
+      validateAddressSources(input);
+      const native = await import('./auto-knowledge.js');
+      const fingerprint = native.canonical(input);
+      let records;
+      if (this.memory) {
+        const batch = native.coarse(fingerprint, [...this.memory.values()], this.maxCandidates);
+        records = candidateBatch(batch.records, batch.truncated);
+      } else records = await this.#candidateRecords(fingerprint, this.maxCandidates, native.sizeMatch);
+      return native.propagate(fingerprint, records, options, (record, reject) => this.isRejected({
+        candidateIdentity:record.identityKey, candidateName:record.names[0], fingerprint,
+        sourceBinaryHash:input?.sourceBinaryHash || options.sourceBinaryHash || null,
+      }, reject), clone);
+    }
     const result = await this.reidentify(input, { acceptThreshold:options.threshold ?? 0.84, ambiguityWindow:options.ambiguityWindow ?? 0.035, sourceBinaryHash: options.sourceBinaryHash });
     if (!result.matched) return { propagated:false, ...result };
     const source = result.knowledge;
@@ -228,6 +252,7 @@ export class KnowledgeDB {
     if (options.useKnowledge !== false && fps.length) {
       records = await this.#searchKnowledgeRecords(q, terms, Math.min(100, options.knowledgeLimit || 50));
       if (records.length) {
+        const { FunctionMatchIndex } = await import('../recognition/matcher.js');
         const index = new FunctionMatchIndex(fps);
         for (const record of records) {
           const candidateIds = index.candidates(record.fingerprint, { maxCandidates:Math.min(128, options.maxCandidates || 64) });
@@ -270,6 +295,8 @@ export class KnowledgeDB {
   }
   cancelScopedPage(cursor) { return cancelScopedKnowledgePage(this, cursor); }
   async scopedIndexedCandidates(fingerprint, options = {}) {
+    scopedIndex ??= await import('./scoped-index.js');
+    const { queryScopedKnowledgeIndex, readScopedKnowledgeRecords } = scopedIndex;
     return queryScopedKnowledgeIndex(this, fingerprint, options,
       (ids, context) => readScopedKnowledgeRecords(this, ids, context, () => this.#dbOpen()));
   }
@@ -354,7 +381,7 @@ export class KnowledgeDB {
     const done = transactionPromise(tx);
     await Promise.all([done, requestPromise(tx.objectStore(storeName).put(record))]);
   }
-  async #candidateRecords(fp,limit) {
+  async #candidateRecords(fp,limit,nativeSizeMatch=null) {
     const db=await this.#dbOpen(); const out=new Map();
     let truncated=false;
     for (const [index,value] of [['normalizedBytesHash',fp.normalizedBytesHash],['semanticHash',fp.semanticHash],['instructionSequenceHash',fp.instructionSequenceHash]]) {
@@ -373,7 +400,19 @@ export class KnowledgeDB {
     const cursorStore=db.transaction('functions','readonly').objectStore('functions');
     return new Promise((resolve,reject) => {
       const rows=[]; let scanned=0; const scanCap=Math.max(2000,limit*20); const req=cursorStore.openCursor();
-      req.onsuccess=()=>{ const c=req.result; if (!c || rows.length>limit || scanned>=scanCap) return resolve(candidateBatch(rows.slice(0,limit), rows.length>limit || (!!c && scanned>=scanCap))); scanned++; const r=c.value, sz=r.fingerprint?.size; if (sz && fp.size && Math.min(sz,fp.size)/Math.max(sz,fp.size)>=0.7) rows.push(r); c.continue(); };
+      req.onsuccess=()=>{
+        try {
+          const c=req.result;
+          if (!c || rows.length>limit || scanned>=scanCap) {
+            return resolve(candidateBatch(rows.slice(0,limit), rows.length>limit || (!!c && scanned>=scanCap)));
+          }
+          scanned++;
+          const r=c.value, sz=r.fingerprint?.size;
+          if (nativeSizeMatch ? nativeSizeMatch(sz,fp.size) :
+              sz && fp.size && Math.min(sz,fp.size)/Math.max(sz,fp.size)>=0.7) rows.push(r);
+          c.continue();
+        } catch (err) { reject(err); }
+      };
       req.onerror=()=>reject(req.error);
     });
   }

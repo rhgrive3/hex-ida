@@ -79,11 +79,20 @@ function appendNumericObservations(ranked, code, details, symbols) {
   };
 }
 
-async function numericObservations(input, program, signal, includeSources) {
+async function numericObservations(input, program, signal, includeSources, autoWasm = false) {
   abortIfNeeded(signal);
   if (!program || !/^arm64(?:e)?$/i.test(input.architecture ?? '') ||
       !input.codeBytes || input.textVa == null || !input.dataSections?.length) return null;
   const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(program), signal };
+  if (autoWasm) {
+    const [{findThresholdCoefficientsWasm}, {traceThresholdSourcesWasm}] = await Promise.all([
+      import('./auto-threshold-wasm.js'), import('./auto-threshold-sources.js'),
+    ]);
+    abortIfNeeded(signal);
+    const anchors = await findThresholdCoefficientsWasm(scan);
+    abortIfNeeded(signal);
+    return { anchors, sources:traceThresholdSourcesWasm({ ...scan, anchors }) };
+  }
   const anchors = await findThresholdCoefficients(scan);
   abortIfNeeded(signal);
   const sources = includeSources && anchors.length ? traceThresholdSources({ ...scan, anchors }) : [];
@@ -94,10 +103,10 @@ async function numericObservations(input, program, signal, includeSources) {
 // missed anonymous numeric relationships until a specific preset was run.
 // Scan once and publish independently of all goal rankings and pin evidence.
 async function overviewStructuralLeads(input, program, signal) {
-  const observations = await numericObservations(input, program, signal, true);
+  const observations = await numericObservations(input, program, signal, true, true);
   if (!observations) return [];
-  const rows = appendNumericObservations({candidates:[]}, 'threshold-coefficient', observations.anchors);
-  return appendNumericObservations(rows, 'threshold-input-return', observations.sources).candidates;
+  const { numericLeadRows } = await import('./auto-control-wasm.js');
+  return numericLeadRows(observations);
 }
 
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
@@ -621,11 +630,11 @@ export class InvestigationService {
   // build re-reads up to a whole slice, so keep the most recent projection
   // for the same file, slice, and region table instead of re-reading it on
   // every preset. Only a successful read is kept.
-  async #fileBackedCodeInput(signal, includeData = true) {
+  async #fileBackedCodeInput(signal, includeData = true, autoWasm = false) {
     const key = fileBackedInputKey(this.app);
     const cached = this.fileBackedInput;
     if (cached && sameFileBackedInputKey(cached.key, key) && (!includeData || cached.includeData)) return cached.input;
-    const built = await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true });
+    const built = await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true, autoWasm });
     const input = compactFileBackedProjection(built, includeData);
     if (key.file && input.codeBytes && !signal?.aborted
       && sameFileBackedInputKey(key, fileBackedInputKey(this.app))) {
@@ -928,11 +937,15 @@ export class InvestigationService {
 
   collectShapes(options = {}) {
     const epoch = this.#syncEpoch();
-    if (this.app.shapes) return Promise.resolve(this.app.shapes);
-    const sharedKey = `shapes:${epoch}`;
+    if (!options.autoWasm && this.app.shapes) return Promise.resolve(this.app.shapes);
+    const sharedKey = options.autoWasm ? `autoShapes:${epoch}` : `shapes:${epoch}`;
     const settled = this.shared.get(sharedKey);
     if (settled?.settled && (settled.value == null || settled.value.complete === false)) {
       this.shared.delete(sharedKey);
+    }
+    if (options.autoWasm) {
+      if (!this.app.ensureAutoShapes) return Promise.resolve(null);
+      return this.#shared(sharedKey, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
     }
     return this.#shared(sharedKey, (signal) => {
       const optionsObj = {
@@ -1035,7 +1048,7 @@ export class InvestigationService {
       });
   }
 
-  #addressAwareAnalyzer(signal, sharedModelCache = null) {
+  #addressAwareAnalyzer(signal, sharedModelCache = null, autoVerify = false) {
     const cache = new Map();
     const LRU_LIMIT = 256;
     const isCacheableOptions = (options) => {
@@ -1056,7 +1069,7 @@ export class InvestigationService {
       return `${regionId}:${ta}:${String(address)}:${end == null ? 'null' : `${te}:${String(end)}`}`;
     };
     const analyzerFor = (region) => {
-      if (!cache.has(region.id)) cache.set(region.id, makePinpointAnalyzer(this.app, region, signal));
+      if (!cache.has(region.id)) cache.set(region.id, makePinpointAnalyzer(this.app, region, signal, undefined, { autoVerify }));
       return cache.get(region.id);
     };
     const fn = async (address, end, options = {}) => {
@@ -1104,7 +1117,7 @@ export class InvestigationService {
     return fn;
   }
 
-  #globalAccessScanner(signal) {
+  #globalAccessScanner(signal, autoWasm = false) {
     return async (list, options = {}) => {
       const offsets = (list || []).map((item) => ({ offset:item.offset, size:item.size || 0 }));
       const merged = new Map();
@@ -1125,7 +1138,7 @@ export class InvestigationService {
       try {
         for (const region of execRegions(this.app)) {
           abortIfNeeded(activeSignal);
-          const request = this.app.backend.fieldAccessMany(region.id, offsets);
+          const request = this.app.backend.fieldAccessMany(region.id, offsets, autoWasm);
           const result = await requestWithSignal(request, activeSignal);
           for (const [key, rows] of result || []) {
             const current = merged.get(key) || [];
@@ -1188,7 +1201,10 @@ export class InvestigationService {
     const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve({ fields:this.app.fields });
     const programP = metadataP.then(() => this.buildProgram(options));
     const cryptoScanP = typeof this.app.ensureCryptoScan === 'function'
-      ? this.app.ensureCryptoScan().catch(() => null)
+      ? this.app.ensureCryptoScan(options.autoWasm).catch(error => {
+        if (options.autoWasm) throw error;
+        return null;
+      })
       : Promise.resolve(null);
     const cxxEvidenceP = programP.then(() => this.#ensureClassOwnerEvidence(options));
     const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
@@ -1417,21 +1433,24 @@ export class InvestigationService {
   }
 
   async overview(options = {}) {
+    const { assertAutoEngine } = await import('./auto-control-wasm.js');
+    assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
-    const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false });
+    const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
     let recognition = null;
     try {
       recognition = await this.app.ensureRecognition({
-        signal:options.signal,
+        autoWasm:true, signal:options.signal,
         priority:priorityOf(options),
         budget:options.budget ?? null,
         maxFunctions:350000,
         knowledgeLimit:512,
       });
-    } catch (error) { if (options.signal?.aborted) throw error; }
+    } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
     const wasmInputs = await buildWasmAnalysisInputs(this.app, {
+      autoWasm:true,
       region:context.region,
       program:context.program,
       symbols:context.symbols,
@@ -1439,7 +1458,7 @@ export class InvestigationService {
     });
     abortIfNeeded(options.signal);
     assertAnalysisBinding(this.app, context.binding, wasmInputs);
-    const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, this.functionModelCache);
+    const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, new Map(), true);
     let report;
     try {
       report = await autoAnalyze({
@@ -1469,7 +1488,7 @@ export class InvestigationService {
         pointerFormat:wasmInputs?.pointerFormat ?? undefined,
         architecture:wasmInputs.architecture || storeValue(this.app, 'architecture') || this.app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
         analyze:overviewAnalyzer,
-        scanAccess:this.#globalAccessScanner(options.signal || null),
+        scanAccess:this.#globalAccessScanner(options.signal || null, true),
         isCancelled:() => !!options.signal?.aborted,
         onProgress:(value) => progress(options, value),
       });
@@ -1479,12 +1498,12 @@ export class InvestigationService {
     abortIfNeeded(options.signal);
     if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
       try {
-        const input = await this.#fileBackedCodeInput(options.signal);
+        const input = await this.#fileBackedCodeInput(options.signal, true, true);
         assertAnalysisBinding(this.app, context.binding, input);
         report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
       } catch (error) {
         abortIfNeeded(options.signal);
-        if (error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
+        if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
         recordFallback('investigation:threshold-shape-failed');
         report.notes.push('threshold-shape-failed');

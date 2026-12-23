@@ -1025,3 +1025,8 @@ export function sketchRole(o) {
     verified: false,
   });
 }
+
+// Snapshot the same case-sensitive I/O hints for the automatic WASM path.
+export function roleStoragePatterns() {
+  return [WRITE_IO_RE, WRITE_IO_CS_RE, READ_IO_RE, READ_IO_CS_RE].map(re => new RegExp(re.source, re.flags));
+}

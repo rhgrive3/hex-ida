@@ -1259,8 +1259,12 @@ export function buildVirtualFolderTree(opts = {}) {
    *   functions?: unknown, symbols?: unknown,
    *   callgraph?: {nodes?: ArrayLike<bigint>, edgeSrc?: ArrayLike<number>, edgeDst?: ArrayLike<number>}}} */
   const o = opts && typeof opts === 'object' ? opts : {};
-  const maxNodes = normalizePositiveInt(o.maxNodes, DEFAULT_MAX_NODES, 1);
-  const maxDepth = normalizePositiveInt(o.maxDepth, DEFAULT_MAX_DEPTH, 1);
+  const auto = /** @type {any} */ (o).autoWasm ? /** @type {any} */ (o).autoTree : null;
+  if (/** @type {any} */ (o).autoWasm && !auto?.policy)
+    throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（virtual tree）'), { code: 'AUTO_WASM_REQUIRED' });
+  const limits = auto?.policy(o);
+  const maxNodes = limits?.maxNodes ?? normalizePositiveInt(o.maxNodes, DEFAULT_MAX_NODES, 1);
+  const maxDepth = limits?.maxDepth ?? normalizePositiveInt(o.maxDepth, DEFAULT_MAX_DEPTH, 1);
 
   const nodes = new Map();
   const functionToFolderId = new LazyFolderMap();
@@ -1334,12 +1338,16 @@ export function buildVirtualFolderTree(opts = {}) {
       if (hubVa == null) continue;
       const fallbackLabel = `hub_0x${hubVa.toString(16)}`;
       const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : fallbackLabel;
-      const cleaned = rawAnchor
-        .replace(/^Function::(?:[^:]+::)*LF::/, '')
-        .replace(/::\$_\d+.*$/, '')
-        .replace(/::lambda.*$/, '');
-      const segs = cleaned.split('::').filter(Boolean);
-      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || fallbackLabel);
+      let label;
+      if (auto) label = auto.anchor(rawAnchor) || fallbackLabel;
+      else {
+        const cleaned = rawAnchor
+          .replace(/^Function::(?:[^:]+::)*LF::/, '')
+          .replace(/::\$_\d+.*$/, '')
+          .replace(/::lambda.*$/, '');
+        const segs = cleaned.split('::').filter(Boolean);
+        label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || fallbackLabel);
+      }
       const folderId = ensureFolderPath(['Subsystems', label], 'namespace', 'callgraph', 'medium');
       if (!folderId) continue;
       assignNormalized(hubVa, folderId);
@@ -1380,7 +1388,7 @@ export function buildVirtualFolderTree(opts = {}) {
   const needsTier23 = stringsMap.size > 0 || apisMap.size > 0 || hasCallgraphEdges;
 
   let fastBigIntFunctions = false;
-  if (!needsTier23) {
+  if (!auto && !needsTier23) {
     if (
       (o.functions instanceof BigUint64Array || o.functions instanceof BigInt64Array)
       && o.functions.length > 0
@@ -1509,7 +1517,7 @@ export function buildVirtualFolderTree(opts = {}) {
         node = ensureFolderPathNode(segs, 'class', 'cxx-rtti', 'high');
       }
     } else {
-      const segs = splitCppSegments(className, maxDepth);
+      const segs = auto ? auto.split(className, maxDepth) : splitCppSegments(className, maxDepth);
       node = segs.length > 0
         ? ensureFolderPathNode(segs, 'class', 'cxx-rtti', 'high')
         : null;
@@ -1542,7 +1550,7 @@ export function buildVirtualFolderTree(opts = {}) {
   const resolveSwiftClassFolderNode = (className) => {
     const cached = swiftFolderNodeCache.get(className);
     if (cached !== undefined) return cached;
-    const segs = splitSwiftSegments(className, maxDepth);
+    const segs = auto ? auto.split(className, maxDepth, true) : splitSwiftSegments(className, maxDepth);
     const node = segs.length > 0
       ? ensureFolderPathNode(segs, 'class', 'swift', 'high')
       : null;
@@ -1566,7 +1574,7 @@ export function buildVirtualFolderTree(opts = {}) {
     }
 
     if (isShared && Array.isArray(sharedOwners) && sharedOwners.length > 0) {
-      const prefix = commonNamespacePrefix(sharedOwners, maxDepth - 1);
+      const prefix = (auto ? auto.common : commonNamespacePrefix)(sharedOwners, maxDepth - 1);
       const segs = prefix.length > 0 ? [...prefix, 'Shared'] : ['Shared'];
       const folderId = ensureFolderPath(segs, 'namespace', 'cxx-rtti', 'medium');
       if (assignFunction(fnVa, folderId)) tier1Count++;
@@ -1645,7 +1653,7 @@ export function buildVirtualFolderTree(opts = {}) {
         if (isShared) {
           const owners = sharedOwners !== undefined ? sharedOwners : methodsByFn.get(fnVa)?.sharedOwners;
           if (Array.isArray(owners) && owners.length > 0) {
-            const prefix = commonNamespacePrefix(owners, maxDepth - 1);
+            const prefix = (auto ? auto.common : commonNamespacePrefix)(owners, maxDepth - 1);
             const segs = prefix.length > 0 ? [...prefix, 'Shared'] : ['Shared'];
             const folderId = ensureFolderPath(segs, 'namespace', 'cxx-rtti', 'medium');
             if (assignFunction(fnVa, folderId)) {
@@ -1723,7 +1731,7 @@ export function buildVirtualFolderTree(opts = {}) {
         if (isShared) {
           const owners = sharedOwners !== undefined ? sharedOwners : methodsByFn.get(fnVa)?.sharedOwners;
           if (Array.isArray(owners) && owners.length > 0) {
-            const prefix = commonNamespacePrefix(owners, maxDepth - 1);
+            const prefix = (auto ? auto.common : commonNamespacePrefix)(owners, maxDepth - 1);
             const segs = prefix.length > 0 ? [...prefix, 'Shared'] : ['Shared'];
             const folderId = ensureFolderPath(segs, 'namespace', 'cxx-rtti', 'medium');
             if (assignFunction(fnVa, folderId)) {
@@ -2012,7 +2020,38 @@ export function buildVirtualFolderTree(opts = {}) {
   }
 
   let preSortedUnclassNode = null;
-  if (fastBigIntFunctions) {
+  if (auto) {
+    const ordered = auto.place({
+      addrSet, stringsMap, apisMap, graph: o.callgraph, callers: callersByCallee, hasCallgraphEdges,
+      patterns: ROLE_PATTERNS, directories: SOURCE_PATH_GENERIC_DIRS, read: extractTextList,
+      folders: functionToFolderId, state: treeState, path: ensureFolderPath, child: ensureChildSegmentIdx,
+      generic: VA_LOCALITY_GENERIC_BUCKETS, tier1Count, vaLocalityByAddr, coCitations: assignCocitationClusters,
+      assign(va, id, tier, reason = 0) {
+        if (!assignFunction(va, id)) return false;
+        if (tier === 2) tier2Count++;
+        else tier3Count++;
+        if (reason) {
+          vaLocalityByAddr.set(va, reason === 1 ? 'va-locality-class' : 'va-locality-ns');
+          vaLocalityCount++;
+          if (reason === 1) vaLocalityClassCount++;
+          else vaLocalityNamespaceCount++;
+        }
+        return true;
+      },
+    });
+    for (const va of ordered) {
+      if (functionToFolderId._hasAssigned(va)) continue;
+      if (!preSortedUnclassNode) {
+        preSortedUnclassNode = ensureFolderPathNode([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
+        if (!preSortedUnclassNode) break;
+      }
+      preSortedUnclassNode.functionAddrs.push(va);
+    }
+    if (preSortedUnclassNode) {
+      tier4Count = preSortedUnclassNode.functionAddrs.length;
+      functionToFolderId._attachUnclassified(preSortedUnclassNode.functionAddrs, preSortedUnclassNode.id);
+    }
+  } else if (fastBigIntFunctions) {
     const fnList = /** @type {bigint[] | BigUint64Array | BigInt64Array} */ (o.functions);
     const fnListLen = fnList.length;
 
@@ -2538,7 +2577,8 @@ export function buildVirtualFolderTree(opts = {}) {
   // Because parents are always created before children in allNodes, iterating backwards
   // sorts functionAddrs & childFolderIds (skipping already-sorted arrays) and rolls up
   // recursive functionCount in O(N) with zero auxiliary DFS structures.
-  finalizeTreeNodes(allNodes, allParents, preSortedUnclassNode);
+  if (auto) auto.finish(allNodes, allParents, preSortedUnclassNode);
+  else finalizeTreeNodes(allNodes, allParents, preSortedUnclassNode);
 
   if (tier1Count > 0) {
     rootNode.source = 'cxx-rtti';

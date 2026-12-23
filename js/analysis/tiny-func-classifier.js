@@ -1,10 +1,12 @@
 /**
- * General-purpose, zero-dependency tiny/noise function classifier.
+ * General-purpose tiny/noise function classifier.
  *
  * Detects and categorizes tiny functions (<= 16 bytes by default) such as
  * empty returns, tail-jump thunks, simple getters/setters, and constant-return
  * stubs across ARM64, x86-64/x86, and generic size-based fallback.
  */
+
+import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 export const TINY_FUNC_MAX_BYTES = 16;
 
@@ -483,6 +485,7 @@ function classifyByFamily(u8, offset, size, archFamily) {
  *   size: number | bigint,
  *   arch?: string,
  *   maxBytes?: number,
+ *   autoWasm?: boolean,
  * }} [options]
  * @returns {TinyFuncClassification | null}
  */
@@ -492,6 +495,7 @@ export function classifyTinyFunction({
   size,
   arch = 'arm64',
   maxBytes = TINY_FUNC_MAX_BYTES,
+  autoWasm = false,
 } = {}) {
   if (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes <= 0) {
     return null;
@@ -510,6 +514,10 @@ export function classifyTinyFunction({
 
   const u8 = toU8(bytes);
   const off = typeof offset === 'number' && Number.isInteger(offset) ? offset : -1;
+  if (autoWasm) {
+    const result = classifyTinyFunctions({ functions:[{ addr:off, size:fnSize }], codeBytes:u8, arch, maxBytes, autoWasm });
+    return result.byAddress.get(BigInt(off)) || null;
+  }
   const archFamily = normalizeArch(arch);
 
   return classifyByFamily(u8, off, fnSize, archFamily);
@@ -550,6 +558,71 @@ function extractFunctionBounds(fn, fallbackAddr = null) {
   return { addr, size };
 }
 
+// Descriptors and code may be far apart (e.g. sparse Mach-O ranges). Pass
+// offsets first and copy only the spans selected by the native size check.
+const TINY_KINDS = ['', 'ret-only', 'thunk', 'getter', 'setter', 'const-ret', 'tiny'];
+function batchTinyWasm(functions, code, base, arch, maxBytes, byAddress, counts) {
+  const limit = Math.min(Math.floor(maxBytes), 0x7fffffff);
+  if (!limit || typeof functions[Symbol.iterator] !== 'function') return;
+  const batch = Math.max(1, Math.min(8192, Math.floor(1048576 / limit)));
+  const input = new Uint32Array(16 + 6 * batch);
+  const wide = new BigUint64Array(input.buffer);
+  const name = new TextEncoder().encode(String(arch ?? '').trim().toLowerCase());
+  if (name.length < 32) new Uint8Array(input.buffer, 32, 32).set(name);
+  const src = code?.buffer;
+  const start = code?.byteOffset || 0, length = code?.byteLength || 0;
+  const addresses = [];
+  const flush = () => {
+    const n = addresses.length;
+    if (!n) return;
+    const end = 16 + 6*n, data = 4*(end + 2*n);
+    const bytes = data + 4*Math.ceil(n*limit/4);
+    requireAutoBatch('auto_tiny', 'hex_auto_tiny', bytes, (scan, buffer, ptr) => {
+      const view = new Uint32Array(buffer, ptr, end);
+      view.set(input.subarray(0, end));
+      if (scan(ptr, bytes, n, limit, length, base, 0)) return null;
+      for (let i=0; i<n; ++i) {
+        const p = 16 + i*6, size = view[p+4], off = view[p+2];
+        if (!size || off === 0xffffffff) continue;
+        const dest = view[p+3];
+        if (off+size > length || data+dest+size > bytes) return null;
+        new Uint8Array(buffer, ptr+data+dest, size).set(new Uint8Array(src, start+off, size));
+      }
+      if (scan(ptr, bytes, n, limit, length, base, 1)) return null;
+      input.set(view);
+      return true;
+    });
+    for (let i=0; i<n; ++i) {
+      const p = 16 + i*6;
+      if (input[p+5]) byAddress.set(addresses[i], makeResult(TINY_KINDS[input[p+5]], input[p+4]));
+    }
+    addresses.length = 0;
+  };
+  const push = (fn, key = null) => {
+    if (!fn || typeof fn !== 'object') return;
+    const addr = toBigIntOrNull(fn.addr ?? fn.address ?? fn.start ?? fn.va ?? key);
+    const size = fn.size;
+    const bound = size == null ? toBigIntOrNull(fn.end) :
+      (typeof size === 'number' || typeof size === 'bigint' ? toBigIntOrNull(size) : null);
+    if (addr == null || bound == null) return;
+    const p = 16 + addresses.length * 6;
+    wide[p/2] = addr;
+    wide[p/2+1] = bound;
+    input[p+4] = byAddress.has(addr) || (size != null && (bound < 0n || bound > 0xffffffffffffffffn))
+      ? 2 : Number(size == null);
+    addresses.push(addr);
+    if (addresses.length === batch) flush();
+  };
+  if (functions instanceof Map) {
+    for (const [addr, fn] of functions) push(fn, addr);
+  } else {
+    for (const fn of functions) push(fn);
+  }
+  flush();
+  [counts.total, counts.retOnly, counts.thunk, counts.getter,
+    counts.setter, counts.constRet, counts.otherTiny] = input;
+}
+
 /**
  * Batch-classify all tiny functions in a function collection.
  *
@@ -559,6 +632,7 @@ function extractFunctionBounds(fn, fallbackAddr = null) {
  *   textVa?: bigint | number | string,
  *   arch?: string,
  *   maxBytes?: number,
+ *   autoWasm?: boolean,
  * }} [options]
  * @returns {{
  *   byAddress: Map<bigint, TinyFuncClassification>,
@@ -572,6 +646,7 @@ export function classifyTinyFunctions({
   textVa = 0n,
   arch = 'arm64',
   maxBytes = TINY_FUNC_MAX_BYTES,
+  autoWasm = false,
 } = {}) {
   const t0 = nowMs();
 
@@ -600,6 +675,10 @@ export function classifyTinyFunctions({
   const u8 = toU8(codeBytes);
   const u8LenBig = u8 ? BigInt(u8.length) : 0n;
   const baseVa = toBigIntOrNull(textVa) ?? 0n;
+  if (autoWasm) {
+    batchTinyWasm(functions, u8, baseVa, arch, maxBytes, byAddress, counts);
+    return { byAddress, counts, elapsedMs: nowMs() - t0 };
+  }
   const archFamily = normalizeArch(arch);
 
   const record = (addr, size) => {

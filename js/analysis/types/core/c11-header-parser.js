@@ -652,34 +652,36 @@ function buildPredefinedMacroConfig(options = {}) {
 export function preprocessC11Header(source, options = {}) {
   // C translation phase 2 precedes comment stripping (phase 3).
   // Keep blank physical-line placeholders after each logical line for diagnostics.
-  const physicalLines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
-  const logicalLines = [];
-  for (let i = 0; i < physicalLines.length; i++) {
-    let line = physicalLines[i];
-    let continued = 0;
-    while (line.endsWith('\\') && i + 1 < physicalLines.length) {
-      line = line.slice(0, -1) + physicalLines[++i];
-      continued++;
+  let text = String(source || '').replace(/\r\n?/g, '\n');
+  if (text.includes('\\\n')) {
+    const physicalLines = text.split('\n');
+    const logicalLines = [];
+    for (let i = 0; i < physicalLines.length; i++) {
+      let line = physicalLines[i];
+      let continued = 0;
+      while (line.endsWith('\\') && i + 1 < physicalLines.length) {
+        line = line.slice(0, -1) + physicalLines[++i];
+        continued++;
+      }
+      logicalLines.push(line);
+      while (continued-- > 0) logicalLines.push('');
     }
-    logicalLines.push(line);
-    while (continued-- > 0) logicalLines.push('');
+    text = logicalLines.join('\n');
   }
-  const text = logicalLines.join('\n');
-  let stripped = '';
+  // Copy intact spans. Appending each character separately creates a
+  // chain of short strings even in headers with no comments.
+  let stripped = '', span = 0;
   let i = 0;
   const n = text.length;
   while (i < n) {
     const ch = text[i];
     if (ch === '"' || ch === "'") {
       const quote = ch;
-      stripped += ch;
       i++;
       while (i < n) {
         const c = text[i];
-        stripped += c;
         i++;
         if (c === '\\' && i < n) {
-          stripped += text[i];
           i++;
         } else if (c === quote) {
           break;
@@ -688,11 +690,14 @@ export function preprocessC11Header(source, options = {}) {
       continue;
     }
     if (ch === '/' && text[i + 1] === '/') {
+      stripped += text.slice(span, i);
       i += 2;
       while (i < n && text[i] !== '\n') i++;
+      span = i;
       continue;
     }
     if (ch === '/' && text[i + 1] === '*') {
+      stripped += text.slice(span, i);
       i += 2;
       while (i < n && !(text[i] === '*' && text[i + 1] === '/')) {
         if (text[i] === '\n') stripped += '\n';
@@ -700,12 +705,13 @@ export function preprocessC11Header(source, options = {}) {
       }
       i += 2;
       stripped += ' ';
+      span = i;
       continue;
     }
-    stripped += ch;
     i++;
   }
 
+  stripped += text.slice(span);
   const rawLines = stripped.split('\n');
   const defines = new Map();
   const includes = [];

@@ -1,0 +1,422 @@
+#include "auto_math.hpp"
+
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+
+namespace {
+using U = uint32_t;
+using V = uint64_t;
+
+template <class T, class Before>
+void sort(T* rows, T* temp, U n, Before before) {
+  for (U width = 1; width < n; width *= 2) {
+    for (U offset = 0; offset < n; offset += 2 * width) {
+      U i = offset, mid = i + width < n ? i + width : n;
+      U j = mid, end = i + 2 * width < n ? i + 2 * width : n;
+      for (U k = offset; k < end; ++k)
+        temp[k] = j == end || (i < mid && !before(rows[j],rows[i])) ? rows[i++] : rows[j++];
+    }
+    for (U i = 0; i < n; ++i) rows[i] = temp[i];
+  }
+}
+
+// A stable external sort for layouts and graph results. Terminating each
+// merge window when one input runs dry keeps unread keys in the next window.
+struct Row {
+  V va;
+  U group, offset, index, attributes;
+  double value;
+};
+static_assert(sizeof(Row) == 32);
+bool rank(U* ptr, U words, U n, U split, U flags) {
+  if (words < 2 || n > (words - 2) / 16 || split > n) return false;
+  auto* rows = reinterpret_cast<Row*>(ptr + 2);
+  auto* temp = rows + n;
+  const auto before = [flags](const Row& x, const Row& y) {
+    if (flags & 2) {
+      if (x.value != y.value) return x.value > y.value;
+      if (x.group != y.group) return x.group > y.group;
+    } else if (flags & 4) {
+      if (x.group != y.group) return x.group < y.group;
+      if (x.offset != y.offset) return x.offset < y.offset;
+    }
+    return x.va < y.va;
+  };
+  if (!(flags & 1)) sort(rows,temp,n,before);
+  else {
+    U i = 0, j = split;
+    while (i < split && j < n) {
+      const U out = i + j - split;
+      temp[out] = before(rows[j],rows[i]) ? rows[j++] : rows[i++];
+    }
+    ptr[0] = i; ptr[1] = j - split;
+  }
+  return true;
+}
+
+struct Word { U start, length, index; };
+bool lexical(U* ptr, U words, U n, U length) {
+  if (n > words / 6 || length > (words - 6 * n) * 2) return false;
+  auto* rows = reinterpret_cast<Word*>(ptr);
+  auto* data = reinterpret_cast<const uint16_t*>(ptr + 6 * n);
+  for (U i = 0; i < n; ++i) {
+    auto& r = rows[i];
+    if (r.start > length || r.length > length - r.start) return false;
+    r.index = i;
+  }
+  sort(rows,rows+n,n,[data](const Word& a, const Word& b) {
+    for (U i = 0; i < a.length && i < b.length; ++i) {
+      auto first = data[a.start + i], second = data[b.start + i];
+      if (first != second) return first < second;
+    }
+    return a.length < b.length;
+  });
+  return true;
+}
+
+struct Range { V lo, hi; };
+struct Site { V offset, owner; U found, reserved; };
+bool ownership(U* ptr, U words, U n, U ranges) {
+  if (words < 2 || ranges > (words - 2) / 4 || n > (words - 2 - ranges * 4) / 6) return false;
+  const V base = *reinterpret_cast<V*>(ptr);
+  auto* sites = reinterpret_cast<Site*>(ptr + 2);
+  const auto* table = reinterpret_cast<Range*>(sites + n);
+  for (U i = 0; i < n; ++i) {
+    auto& r = sites[i];
+    const V va = base + r.offset;
+    // REG-AUTO-RANGE: an offset past UINT64_MAX must not wrap into
+    // a low-VA method. Within a gap, the nearest start is insufficient.
+    if (va < base || !ranges || va < table[0].lo) continue;
+    U lo = 0, hi = ranges;
+    while (lo < hi) {
+      const U mid = (lo + hi) >> 1;
+      if (table[mid].lo <= va) lo = mid + 1; else hi = mid;
+    }
+    const auto& f = table[lo - 1];
+    r.found = !f.hi || va < f.hi;
+    r.owner = f.lo;
+  }
+  return true;
+}
+
+struct Bound { V start, end, span, next; };
+bool bounds(U* ptr, U words, U n) {
+  if (words < 2 || n > (words - 2) / 8) return false;
+  const V last = *reinterpret_cast<V*>(ptr);
+  auto* rows = reinterpret_cast<Bound*>(ptr + 2);
+  for (U i = 0; i < n; ++i) {
+    auto& r = rows[i];
+    if (r.end > r.start) continue;
+    if (r.span) r.end = r.start + r.span;
+    else if (r.next > r.start) r.end = r.next;
+    else r.end = last > r.start ? last : r.start + 0x10000;
+    if (r.end <= r.start) r.end = 0;
+  }
+  return true;
+}
+
+struct ClassPolicy {
+  double requested;
+  U partial, total, processed, truncated;
+};
+bool policy(U* ptr, U words) {
+  if (words < 6) return false;
+  auto& p = *reinterpret_cast<ClassPolicy*>(ptr);
+  const auto cap = __builtin_isfinite(p.requested) && p.requested >= 0 ? __builtin_floor(p.requested) : 20000;
+  p.truncated = p.total > cap;
+  p.processed = p.truncated ? U(cap) : p.total;
+  p.partial = p.truncated || p.partial;
+  return true;
+}
+
+// Each row carries a class id and the primary-owner link when the
+// producer knows one. Only accepted rows advance the unique-method count.
+bool methods(U* ptr, U words, U n, U classes) {
+  if (classes > words || n > (words - classes) / 5) return false;
+  for (U i = 0; i < n; ++i) {
+    U* m = ptr + classes + i*4;
+    const auto owner = m[0];
+    if (m[3] >= n) return false;
+    auto& seen = ptr[classes + n * 4 + m[3]];
+    const bool valid = !seen && owner && owner <= classes && !(m[2] & 3) && (!m[1] || m[1] == owner);
+    m[3] = valid;
+    if (valid) { ++ptr[owner - 1]; seen = 1; }
+  }
+  return true;
+}
+
+struct Field {
+  U owner, offset, width, reads, writes, hint, confidence, n;
+  V methods[8];
+};
+static_assert(sizeof(Field) == 96);
+struct Accumulator {
+  Field field;
+  U visits, width_votes, hint_votes, total, owner_count, last_owner;
+  U width[1025], pad;
+};
+static_assert(sizeof(Accumulator) == 1056*4);
+bool fields(U* ptr, U words, U n, U hints, U last) {
+  const U start = 1056 + ((hints + 1) & ~1u);
+  if (hints > words || words < start + 24 || n > (words - start - 24) / 32) return false;
+  auto& s = *reinterpret_cast<Accumulator*>(ptr);
+  auto* votes = ptr + 1056;
+  auto* rows = reinterpret_cast<const Row*>(ptr + start);
+  auto* result = reinterpret_cast<Field*>(ptr + start + n*8);
+  auto& f = s.field;
+  if (f.n > 8) return false;
+  U used = 0;
+  auto flush = [&]() {
+    if (!s.visits) return;
+    f.confidence = f.n >= 2 ? 2 : s.visits >= 2 ? 1 : 0;
+    result[used++] = f;
+    ++s.total;
+    if (s.last_owner != f.owner) { ++s.owner_count; s.last_owner = f.owner; }
+    f = {};
+    s.visits = s.width_votes = s.hint_votes = 0;
+    for (auto& v : s.width) v = 0;
+    for (U i = 0; i < hints; ++i) votes[i] = 0;
+  };
+  for (U i = 0; i < n; ++i) {
+    const auto& r = rows[i];
+    if (!r.group || r.offset > 0x10000000u) continue;
+    if (r.group != f.owner || r.offset != f.offset) flush();
+    f.owner = r.group; f.offset = r.offset;
+    if (f.n < 8 && (!f.n || f.methods[f.n - 1] != r.va)) f.methods[f.n++] = r.va;
+    const U kind = r.attributes;
+    if (kind != 1 && kind != 2) ++f.reads;
+    if (kind >= 1) ++f.writes;
+    ++s.visits;
+    // REG-AUTO-FIELD: repeated observations of a single method raise
+    // confidence only to medium. Width ties prefer larger, hint ties
+    // prefer the smaller UTF-16 ordinal, independent of input order.
+    if (r.value > 0 && r.value <= 1024 && __builtin_floor(r.value) == r.value) {
+      const U w = U(r.value), count = ++s.width[w];
+      if (count > s.width_votes || (count == s.width_votes && w > f.width)) {
+        f.width = w; s.width_votes = count;
+      }
+    }
+    if (r.index) {
+      if (r.index > hints) return false;
+      const U count = ++votes[r.index - 1];
+      if (count > s.hint_votes || (count == s.hint_votes && r.index < f.hint)) {
+        f.hint = r.index; s.hint_votes = count;
+      }
+    }
+  }
+  if (last) flush();
+  s.pad = used;
+  return true;
+}
+
+struct Settings {
+  double absolute, ratio, total, max_clusters, max_members, max_helpers, minimum;
+  U threshold, member_limit, helper_limit, cluster_limit, take, dropped;
+};
+static_assert(sizeof(Settings) == 20*4);
+bool settings(U* ptr, U words, U count) {
+  if (words < 20) return false;
+  auto& s = *reinterpret_cast<Settings*>(ptr);
+  double cap = __builtin_isfinite(s.absolute) && s.absolute > 0 ? __builtin_floor(s.absolute) : 500;
+  const double floor = cap < 21 ? cap : 21;
+  if (s.total > 0 && __builtin_isfinite(s.ratio) && s.ratio > 0) {
+    const double relative = __builtin_floor(s.ratio * s.total);
+    if (relative < cap) cap = relative < floor ? floor : relative;
+  }
+  s.threshold = cap > 0xffffffff ? 0xffffffff : U(cap);
+  s.cluster_limit = s.max_clusters > 0 && s.max_clusters <= 9007199254740991. &&
+      __builtin_floor(s.max_clusters) == s.max_clusters
+      ? (s.max_clusters > 0xffffffff ? 0xffffffff : U(s.max_clusters)) : 24;
+  s.member_limit = !(s.max_members > 0) ? 0 : s.max_members > 1640 ? 1640 : U(__builtin_ceil(s.max_members));
+  s.helper_limit = !(s.max_helpers > 0) ? 0 : s.max_helpers > 65536 ? 65536 : U(s.max_helpers);
+  s.take = s.cluster_limit < count ? s.cluster_limit : count;
+  s.dropped = count - s.take;
+  return true;
+}
+
+struct Target { V raw, clean; U exact, lookup; };
+bool targets(U* ptr, U words, U n) {
+  if (n > words / 6) return false;
+  auto* rows = reinterpret_cast<Target*>(ptr);
+  for (U i = 0; i < n; ++i) {
+    auto& r = rows[i];
+    r.lookup = r.exact ? 1 : r.raw & 1 ? 2 : 0;
+    r.clean = r.lookup == 2 ? r.raw & ~V(1) : r.raw;
+  }
+  return true;
+}
+
+struct Hub {
+  V va, source, start, end;
+  U owner, callers, callees, status;
+};
+bool hubs(U* ptr, U words, U n) {
+  if (words < 20 || n > (words - 20) / 12) return false;
+  auto& s = *reinterpret_cast<Settings*>(ptr);
+  auto* rows = reinterpret_cast<Hub*>(ptr + 20);
+  for (U i = 0; i < n; ++i) {
+    auto& h = rows[i];
+    if (!h.owner || h.source == h.va) h.status = 0;
+    else if (h.callers >= s.threshold) h.status = 1;
+    else if (h.end <= h.start || double(h.end - h.start) < s.minimum) h.status = 0;
+    else if (h.callees >= 5) { h.status = 3; h.end -= h.start; }
+    else h.status = 2;
+  }
+  return true;
+}
+
+struct Member {
+  V va, size;
+  U hops, pad;
+};
+struct Neighbor {
+  V va, start, end;
+  U callers, flags;
+};
+struct Graph {
+  V hub, next;
+  U limit, n, cursor, threshold, done, total;
+};
+static_assert(sizeof(Graph) == 40);
+bool expand(U* ptr, U words, U n, U phase) {
+  if (words < 10) return false;
+  auto& g = *reinterpret_cast<Graph*>(ptr);
+  if (g.limit > 1640 || g.limit > (words - 10) / 6 || g.n > g.limit ||
+      g.cursor > g.n || n > (words - 10 - g.limit * 6) / 8) return false;
+  auto* members = reinterpret_cast<Member*>(ptr + 10);
+  auto* edges = reinterpret_cast<Neighbor*>(members + g.limit);
+  const U hops = g.cursor ? 2 : 1;
+  for (U i = 0; i < n; ++i) {
+    auto& x = edges[i];
+    const V dist = x.va >= g.hub ? x.va - g.hub : g.hub - x.va;
+    const bool skip = g.n >= g.limit || (x.flags & 1) || x.va == g.hub || dist > 256 * 1024;
+    x.flags = 0;
+    if (skip) continue;
+    U j = 0;
+    while (j < g.n && members[j].va != x.va) ++j;
+    if (j < g.n) continue;
+    if (!phase) { x.flags = 2; continue; }
+    if (x.callers >= g.threshold) { x.flags = 4; continue; }
+    if (x.end <= x.start || x.end - x.start < 64) continue;
+    members[g.n++] = {x.va,x.end - x.start,hops,0};
+  }
+  if (!phase) return true;
+  if (g.n < g.limit && g.cursor < g.n && members[g.cursor].hops == 1) {
+    g.next = members[g.cursor++].va;
+    return true;
+  }
+  g.done = 1;
+  g.total = g.n < 3 ? 0 : g.n;
+  for (U i = 1; i < g.n; ++i) {
+    const auto x = members[i];
+    U j = i;
+    while (j && members[j-1].va > x.va) { members[j] = members[j - 1]; --j; }
+    members[j] = x;
+  }
+  return true;
+}
+
+// Reduced log2 via the fdlibm logarithm polynomial and compensated
+// conversion to base 2. The inputs here are positive integer counts.
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+double log2_count(double x) {
+  const auto bits = __builtin_bit_cast(V,x);
+  int exponent = int(bits >> 52) - 1023;
+  double m = __builtin_bit_cast(double,(bits & ((V(1)<<52)-1)) | (V(1023)<<52));
+  if (m > 1.4142135623730951) { m *= 0.5; ++exponent; }
+  const double f = m - 1, s = f / (2 + f), z = s*s, w = z*z;
+  const double t1 = w*(3.999999999940941908e-1 + w*(2.222219843214978396e-1 + w*1.531383769920937332e-1));
+  const double t2 = z*(6.666666666666735130e-1 + w*(2.857142874366239149e-1 +
+                    w*(1.818357216161805012e-1 + w*1.479819860511658591e-1)));
+  const double half = f * f * 0.5;
+  const double hi = __builtin_bit_cast(double,__builtin_bit_cast(V,f-half) & 0xffffffff00000000ULL);
+  const double lo = f - hi - half + s*(half + (t1 + t2));
+  constexpr double inverse_hi = 1.44269504072144627571, inverse_lo = 1.67517131648865118353e-10;
+  const double high = hi * inverse_hi;
+  double low = (lo + hi) * inverse_lo + lo * inverse_hi;
+  const double sum = exponent + high;
+  low += exponent - sum + high;
+  return sum + low;
+}
+
+struct Edge { V helper; U member, callers; };
+struct Shared { V helper; U count, callers, start, reserved; };
+struct Citation {
+  double size, score;
+  U threshold, members, limit, n, excluded, reserved;
+};
+static_assert(sizeof(Citation) == 40);
+bool shared(U* ptr, U words, U n) {
+  if (words < 10 || n > (words - 10) / 15) return false;
+  auto& c = *reinterpret_cast<Citation*>(ptr);
+  auto* edges = reinterpret_cast<Edge*>(ptr + 10);
+  auto* scratch = edges + n;
+  auto* top = reinterpret_cast<Shared*>(scratch + n);
+  auto* high = reinterpret_cast<U*>(top + n);
+  c.excluded = c.n = 0;
+  c.score = 0;
+  for (U i = 0; i < n; ++i) if (edges[i].callers >= c.threshold) high[c.excluded++] = i;
+  sort(edges,scratch,n,[](const Edge& a, const Edge& b) {
+    return a.helper != b.helper ? a.helper < b.helper : a.member < b.member;
+  });
+  U used = 0;
+  for (U i = 0; i < n;) {
+    const auto first = edges[i];
+    const U start = used;
+    do {
+      const auto& e = edges[i++];
+      if (e.callers < c.threshold && e.callers >= 2 && e.callers <= 20 &&
+          (used == start || scratch[used - 1].member != e.member)) scratch[used++] = e;
+    } while (i < n && edges[i].helper == first.helper);
+    // REG-AUTO-SHARED: multiple call sites in one member count once;
+    // a low-fan-in helper still needs three distinct siblings.
+    if (used - start < 3 || !c.limit) continue;
+    const Shared entry{first.helper,used - start,first.callers,start,0};
+    U j = c.n;
+    while (j && (top[j - 1].count < entry.count ||
+          (top[j - 1].count == entry.count && top[j - 1].callers > entry.callers))) {
+      top[j] = top[j - 1]; --j;
+    }
+    top[j] = entry;
+    if (c.n < c.limit) ++c.n;
+  }
+  if (c.n && c.size > 0) c.score = log2_count(c.size) * log2_count(1. + c.members) * (1 + top[0].count * 0.5);
+  return true;
+}
+
+}  // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_structure")
+int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
+  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > 4 * 1024 * 1024) return -1;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* a = hex::runtime::shared_scratch_arena();
+  const auto base = reinterpret_cast<uintptr_t>(a->base());
+  if (addr < base || bytes > a->used() || addr - base > a->used() - bytes) return -1;
+#elif defined(__wasm__)
+  if (uint64_t(addr) + bytes > uint64_t(__builtin_wasm_memory_size(0)) * 65536u) return -1;
+#endif
+  const U words = bytes / 4;
+  bool ok = false;
+  switch (op) {
+    case 1: ok = rank(ptr,words,n,m,flags); break;
+    case 2: ok = lexical(ptr,words,n,m); break;
+    case 3: ok = ownership(ptr,words,n,m); break;
+    case 4: ok = bounds(ptr,words,n); break;
+    case 5: ok = policy(ptr,words); break;
+    case 6: ok = methods(ptr,words,n,m); break;
+    case 7: ok = fields(ptr,words,n,m,flags); break;
+    case 8: ok = settings(ptr,words,n); break;
+    case 9: ok = targets(ptr,words,n); break;
+    case 10: ok = hubs(ptr,words,n); break;
+    case 11: ok = expand(ptr,words,n,m); break;
+    case 12: ok = shared(ptr,words,n); break;
+  }
+  return ok ? 0 : -1;
+}

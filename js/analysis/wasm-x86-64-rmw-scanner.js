@@ -3,6 +3,7 @@
  * WASM-accelerated via `hex_scan_x86_64_rmw_fields` and `hex_classify_x86_64_behavior`
  * with 1:1 JS fallback parity.
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
@@ -1117,6 +1118,7 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
       recordFallback('x86_64_rmw_scanner:wasm_exception', err);
     }
   }
+  if (opts.autoWasm) autoWasmRequired('x86_64_rmw_scanner', 'scan');
 
   const jsResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut, chunkStart) => (
     scanX86_64RmwCoreJs(chunk, chunkStart, chunkMaxOut, true).hits
@@ -1423,6 +1425,7 @@ export function classifyX86_64Behavior(bytes, opts = {}) {
       if (hasScratch) ex.hex_engine_scratch_reset();
     }
   }
+  if (opts.autoWasm) autoWasmRequired('x86_64_behavior_classifier', 'scan');
 
   return classifyX86_64BehaviorJs(u8, truncated);
 }

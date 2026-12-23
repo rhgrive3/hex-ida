@@ -1,6 +1,7 @@
 /**
  * Objective-C / Swift 5 metadata WASM scanner with 100% parity JS fallback.
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -323,6 +324,7 @@ export function scanObjcPtrList(bytes, opts = {}) {
       recordFallback('objc_ptr_scanner:wasm_exception', err);
     }
   }
+  if (opts.autoWasm) autoWasmRequired('objc_ptr_scanner', 'scan');
 
   const { entries, truncated } = runChunks((chunk, chunkStart, chunkMaxOut) => scanObjcPtrChunkJs(
     chunk,
@@ -475,6 +477,7 @@ export function scanSwift5Rel32List(bytes, opts = {}) {
       recordFallback('swift5_rel32_scanner:wasm_exception', err);
     }
   }
+  if (opts.autoWasm) autoWasmRequired('swift5_rel32_scanner', 'scan');
 
   const { entries, truncated } = runChunks((chunk, chunkStart, chunkSecVa, chunkMaxOut) => scanSwift5Rel32ChunkJs(
     chunk,
@@ -697,6 +700,7 @@ export function scanSwift5FieldMd(bytes, opts = {}) {
       recordFallback('swift5_fieldmd_scanner:wasm_exception', err);
     }
   }
+  if (opts.autoWasm) autoWasmRequired('swift5_fieldmd_scanner', 'scan');
 
   const { descriptors, consumedBytes, truncated } = runChunked(
     (chunk, baseOffset, chunkSecVa, chunkMaxOut) => scanSwift5FieldMdChunkJs(

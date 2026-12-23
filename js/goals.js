@@ -568,6 +568,8 @@ export function fieldVocab(goalId) { return Object.hasOwn(FIELD_VOCAB, goalId) ?
  *   sequence?:boolean, words?:boolean, exactTier?:string|null, isPluralMatch?:boolean}|null}
  */
 export function matchField(goal, name) {
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) return lookup.field(name);
   if (!goal || !name) return null;
   const norm = normalizeFieldName(name);
   if (!norm) return null;
@@ -730,6 +732,8 @@ export function matchField(goal, name) {
  * @returns {'fit'|'conflict'|'unknown'}
  */
 export function typeFits(goal, type) {
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) return lookup.type(type);
   if (!goal || !type) return 'unknown';
   const want = (Object.hasOwn(FIELD_VOCAB, goal.id) ? FIELD_VOCAB[goal.id].type : null) || 'any';
   if (want === 'any') return 'unknown';
@@ -989,10 +993,18 @@ export function parseGoal(text) {
 }
 
 /** プリセットを、自由入力と同じ形に整える。 */
-export function goalFromPreset(id) {
+const autoLookups = new WeakMap();
+export function bindAutoGoal(goal, lookup) { autoLookups.set(goal, lookup); }
+export function lookupForAutoGoal(goal) { return autoLookups.get(goal); }
+const autoGoals = new WeakSet();
+export function isAutoGoal(goal) { return autoGoals.has(goal); }
+
+export function goalFromPreset(id, { autoWasm = false } = {}) {
   const g = goalById(id);
   if (!g) return null;
-  return Object.assign({}, g, { text: pick(g.ja, g.en), extraTerms: [], free: false, isPreset: true });
+  const goal = Object.assign({}, g, { text: pick(g.ja, g.en), extraTerms: [], free: false, isPreset: true });
+  if (autoWasm) autoGoals.add(goal);
+  return goal;
 }
 
 /* ── 「同じつづりだが、別の言葉」を外す ──────────────────────
@@ -1500,6 +1512,8 @@ function textQualityMultiplier(s, isNonAscii = undefined) {
 }
 
 export function matchText(goal, text, precomputed = null) {
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) return lookup.text(text);
   if (!goal || typeof text !== 'string') return null;
   const nonAscii = (precomputed && precomputed.nonAscii !== undefined)
     ? precomputed.nonAscii
@@ -1833,6 +1847,8 @@ export function symbolMutationKind(name) {
  * @returns {'value'|'non-value'|'neutral'}
  */
 export function numericSymbolRole(goal, name) {
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) return lookup.symbol(name);
   if (!goal || typeof name !== 'string' || !name) return 'neutral';
   const info = extractCallableLeaf(name);
   if (info.isStdGlue) return 'non-value';
@@ -1891,6 +1907,8 @@ export function isDiagnosticString(text) {
 
 /** 名前（シンボル・Objective-C / Itanium C++ メソッド）との当てはまり。 */
 export function matchName(goal, name, precomputedNorm = undefined) {
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) return lookup.name(name);
   if (!goal || typeof name !== 'string') return null;
   const norm = precomputedNorm !== undefined ? precomputedNorm : normalizeCallableName(name);
   const mNorm = norm && norm !== name ? matchText(goal, norm) : null;
@@ -1939,3 +1957,14 @@ export function dedupeFunctionCandidates(candidates) {
   }
   return out;
 }
+
+// The automatic engine receives the same rule definitions as manual search.
+// Only dictionary data crosses this interface, including expression flags.
+export const presetRankLexicon = {
+  roles: ROLE_RULES,
+  checks: [
+    OBFUSCATED_DOLLAR_RE, CODE_KEYWORD_RE, SYMBOL_ONLY_TEXT_RE, DIALOGUE_PROSE_RE, ASSET_OR_UI_PATH_RE, JA_TEXT_RE,
+    DIAGNOSTIC_PREFIX_RE, DIAG_MATH_SYM_RE, DIAG_INDEX_RE, DIAG_IDENT_RE,
+    ACCESSOR_PREFIX_RE, PREDICATE_HEAD_RE, UI_LOG_TEST_HEAD_RE, NON_VALUE_ROLE_TOKEN_RE, MUTATOR_HEAD_RE,
+  ],
+};
