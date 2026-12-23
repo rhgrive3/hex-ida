@@ -136,8 +136,14 @@ bool sites(double* p,unsigned n,unsigned m) {
 // access is never promoted, even when it uses a known offset variable.
 bool lookup(double* p,unsigned n,unsigned m) {
   constexpr unsigned A=8,F=6;
+  // Each page continues the same derived-to-base traversal. A negative
+  // result marks a superclass cutoff, distinct from a match still pending.
+  if (!index_ok(p[0],4294967296.) || !index_ok(p[1],257.)) return false;
+  const unsigned depth_before=unsigned(p[1]);
+  for (unsigned j=0;j<m;++j) if (p[H+n*A+j*F] && ++p[1]>256) return false;
   for (unsigned i=0;i<n;++i) {
     auto* r=p+H+i*A;
+    if (p[0] && (r[4] || r[5])) continue;
     const bool by_var=r[2]!=0;
     r[4]=r[5]=r[6]=r[7]=0;
     if (r[0]<0) continue;
@@ -148,16 +154,16 @@ bool lookup(double* p,unsigned n,unsigned m) {
     if ((!r[0] && r[1]!=1 && r[1]!=20 && r[1]!=21) ||
         !(r[3]>=-9007199254740991. && r[3]<=9007199254740991.) ||
         __builtin_floor(r[3])!=r[3]) continue;
-    unsigned depth=0;
+    unsigned depth=depth_before;
     for (unsigned j=0;j<m;++j) {
       const auto* f=p+H+n*A+j*F;
       if (f[0]) {
-        if (++depth>256 || (depth>1 && !(r[3]<f[1]))) break;
+        if (++depth>1 && !(r[3]<f[1])) { r[4]=-1; break; }
         continue;
       }
       const bool exact=f[2] && f[3]==r[3];
       if (!exact && !(f[4] && r[3]>f[3] && r[3]<f[3]+f[5])) continue;
-      r[4]=j+1; r[6]=exact; r[7]=r[0]>0;
+      r[4]=p[0]+j+1; r[6]=exact; r[7]=r[0]>0;
       break;
     }
   }

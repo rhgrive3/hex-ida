@@ -215,3 +215,30 @@ test('empty decision, explicit LR and valid caller caps override table values', 
     close(autoEvidence.fuse(items,opts),manualEvidence.fuse(items,opts));
   }
 });
+
+test('field resolution preserves order across access and class-layout transfer limits', () => {
+  const loc=autoEvidence.location, fields=new FieldIndex(null);
+  const variable={offset:4,size:4,name:'_indirect',type:{kind:'int'}};
+  fields.byOffsetVar.set('123',{field:variable,className:'Base'});
+  const many=Array.from({length:6000},(_,i)=>({
+    location:{base:'x0',disp:BigInt(i*4),indexAddr:i%1024===0?123n:null,self:true},
+  }));
+  loc.resolveAccesses(null,null,many);
+  assert.ok(many.every(u=>u.field===null));
+  loc.resolveAccesses(fields,null,many);
+  for (const [i,u] of many.entries()) assert.equal(u.field?.name,i%1024===0?'_indirect':undefined);
+
+  const child={name:'Child',superName:'Base',firstOwnOffset:32,byOffset:new Map(),sizedIvars:[]};
+  const parent={name:'Base',firstOwnOffset:4,byOffset:new Map(),sizedIvars:[]};
+  for (let i=0;i<65534;++i) child.byOffset.set(32+4*i,{name:'field'+i,size:4,offset:32+4*i});
+  parent.byOffset.set(4,variable);
+  parent.byOffset.set(30_000_000,{name:'hidden',offset:30_000_000,size:4});
+  parent.byOffset.set(32,{name:'shadowed',offset:32,size:4});
+  parent.sizedIvars.push(variable);
+  fields.classes.set('Base',parent);
+  fields.classes.set('Child',child);
+  const updates=[4n,5n,32n,30_000_000n,BigInt(32+4*65533)].map(disp=>({location:{base:'x0',disp,self:true}}));
+  loc.resolveAccesses(fields,'Child',updates);
+  assert.deepEqual(updates.map(u=>u.field?.name),['_indirect','_indirect','field0',undefined,'field65533']);
+  assert.equal(updates[1].field.exact,false);
+});

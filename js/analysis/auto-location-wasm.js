@@ -224,20 +224,39 @@ function resolveAccesses(send,fields,className,updates) {
     name=cls.superName;
     prev=cls.firstOwnOffset;
   }
+  // Command 12 handles 1024 independent accesses per request. Stream the
+  // same immutable hierarchy into each request, including the zero-field
+  // case where variable-address resolution is still possible.
+  for (let offset=0;offset<updates.length;offset+=1024) {
+    resolvePage(send,fields,rows,updates.slice(offset,offset+1024));
+  }
+}
+
+function resolvePage(send,fields,rows,updates) {
   const via=updates.map(({location:l})=>l.indexAddr==null ? null : fields?.fieldAtOffsetVar?.(l.indexAddr));
   const tail=H+8*updates.length;
-  const d=new Float64Array(tail+6*rows.length);
+  const state=new Float64Array(tail);
   for (const [i,{location:l}] of updates.entries()) {
-    d.set([l.self===false ? -1 : +(l.self===true),l.base==='x0'?1:l.base==='x19'?20:l.base==='x20'?21:0,
+    state.set([l.self===false ? -1 : +(l.self===true),l.base==='x0'?1:l.base==='x19'?20:l.base==='x20'?21:0,
       +!!via[i],Number(l.disp??NaN)],H+8*i);
   }
-  for (const [j,r] of rows.entries()) {
-    d.set(r.header?[1,r.first]:[0,0,+!!r.exact,Number(r.offset),+!r.exact,r.field.size||r.field.type?.bytes||0],tail+6*j);
+  const pageSize=16384;
+  for (let start=0;start===0 || start<rows.length;start+=pageSize) {
+    const count=Math.min(pageSize,rows.length-start);
+    const page=new Float64Array(tail+6*count);
+    page.set(state);
+    page[0]=start;
+    for (let j=0;j<count;++j) {
+      const r=rows[start+j];
+      page.set(r.header?[1,r.first]:[0,0,+!!r.exact,Number(r.offset),+!r.exact,r.field.size||r.field.type?.bytes||0],tail+6*j);
+    }
+    send(page,12,updates.length,count);
+    state.set(page.subarray(0,tail));
   }
-  send(d,12,updates.length,rows.length);
+  const d=state;
   for (const [i,u] of updates.entries()) {
     const at=H+8*i;
-    const match=d[at+5]?via[i]:rows[d[at+4]-1];
+    const match=d[at+5]?via[i]:d[at+4]>0?rows[d[at+4]-1]:null;
     if (!match) { u.field=null; continue; }
     const f=match.field;
     u.field={className:match.className,name:f.name,plain:String(f.name||'').replace(/^_+/,''),
