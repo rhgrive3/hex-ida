@@ -64,6 +64,15 @@ namespace cfg {
 
 void bind_global_arena(hex::Arena* arena);
 
+// Guarded Cooper-Harvey-Kennedy dominator intersection helper.
+// Returns -1 on invalid indices, unranked nodes, cycles, or non-progress.
+int32_t idom_intersect(
+    uint32_t n,
+    const int32_t* idom,
+    const int32_t* rank,
+    int32_t a,
+    int32_t b);
+
 }  // namespace cfg
 }  // namespace hex
 #endif
