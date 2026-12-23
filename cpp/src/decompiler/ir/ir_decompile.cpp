@@ -1788,6 +1788,15 @@ static SsaBuildOptions::ExplicitRetBank user_explicit_ret_bank(
   return SsaBuildOptions::ExplicitRetBank::NONE;
 }
 
+// The 128-bit result type that this decompiler prints itself.
+static bool user_declares_vec128_return(const hex::decompiler::UserDecompileContext* ctx) {
+  static constexpr char kVec128[] = "hex_vec128_t";
+  if (!ctx || !ctx->has_ret_type() || ctx->ret_type_len != sizeof(kVec128) - 1u) return false;
+  for (uint32_t i = 0u; i < sizeof(kVec128) - 1u; ++i)
+    if (ctx->ret_type[i] != kVec128[i]) return false;
+  return true;
+}
+
 static bool explicit_tail_return_matches(
     const hex::decompiler::UserDecompileContext* ctx, const CType& callee,
     hex::abi::Arm64AbiVariant abi) {
@@ -1995,6 +2004,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       !(in.user_ctx && in.user_ctx->has_ret_type());
   ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;
   ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
+  // An unresolved user spelling gives no evidence for or against Q0.
+  ssa_opts.infer_vec128_return = !in.user_ctx || !in.user_ctx->has_ret_type() ||
+                                 user_declares_vec128_return(in.user_ctx);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
   ssa_opts.call_arg_roots_v2 = resolve_call_arg_roots_v2;
@@ -3203,7 +3215,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
         (declared_fp
           ? (!fn.has_ret_val || !fn.ret_is_fp || declared_fp_bits != fn.ret_width)
-          : (declared_vec || fn.ret_is_fp));
+          : (declared_vec || fn.ret_is_fp) &&
+                !(user_declares_vec128_return(in.user_ctx) && fn.ret_is_fp && fn.ret_width == 128u));
     if (declared_return_bank_mismatch) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;

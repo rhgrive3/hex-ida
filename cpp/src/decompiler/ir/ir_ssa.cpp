@@ -6438,7 +6438,10 @@ HexStatus build_arm64_ssa(
     uint32_t* hfa_sink_live =
         hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
     uint32_t* hfa_live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
-    if (!hfa_sink_live || !hfa_live_work) return HEX_ERR_OOM;
+    // The same trace without the V0-at-RET seed: what X0/V0 candidates are
+    // consumed by, apart from being returned (REG-IV-S1-VEC128-RETURN).
+    uint32_t* effect_live = arena.alloc<uint32_t>(ret_words > 0u ? ret_words : 1u);
+    if (!hfa_sink_live || !hfa_live_work || !effect_live) return HEX_ERR_OOM;
     {
       uint32_t lw_head = 0u, lw_tail = 0u;
       auto push_live = [&](uint32_t id) {
@@ -6461,49 +6464,56 @@ HexStatus build_arm64_ssa(
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b]) continue;
         if (out->terms[b].val != kNoVal) push_live(out->terms[b].val);
-        // The X0 and D0 returns are sinks too (a piece used to compute the
-        // returned D0 is consumed); only V1-V3 at the RET are not.
-        if (out->terms[b].op == TERM_RET) push_live(ret_vec[b]);
       }
-      while (lw_head < lw_tail) {
-        const uint32_t id = hfa_live_work[lw_head++];
-        const IrInst& ins = out->insts[id];
-        if (!out->cfg.reachable_mask[ins.block]) continue;
-        if (ins.op == OP_CALL_CLOBBER) {
-          if (ins.subop == CLOBBER_KEEP_LO64) push_live(ins.src1);
-          continue;
-        }
-        if (ins.op == OP_PHI) {
-          if (out->phi_args && ins.phi_off <= out->num_phi_args &&
-              ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
-            for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
-              push_live(out->phi_args[ins.phi_off + k].val);
+      auto drain_live = [&]() {
+        while (lw_head < lw_tail) {
+          const uint32_t id = hfa_live_work[lw_head++];
+          const IrInst& ins = out->insts[id];
+          if (!out->cfg.reachable_mask[ins.block]) continue;
+          if (ins.op == OP_CALL_CLOBBER) {
+            if (ins.subop == CLOBBER_KEEP_LO64) push_live(ins.src1);
+            continue;
+          }
+          if (ins.op == OP_PHI) {
+            if (out->phi_args && ins.phi_off <= out->num_phi_args &&
+                ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+              for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+                push_live(out->phi_args[ins.phi_off + k].val);
+              }
+            }
+            continue;
+          }
+          push_live(ins.src0);
+          push_live(ins.src1);
+          push_live(ins.src2);
+          if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+            push_live(static_cast<uint32_t>(ins.imm));
+          }
+          if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args &&
+              ins.call_arg_off <= out->num_call_args &&
+              ins.call_arg_cnt <= out->num_call_args - ins.call_arg_off) {
+            for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+              push_live(out->call_args[ins.call_arg_off + k]);
             }
           }
-          continue;
-        }
-        push_live(ins.src0);
-        push_live(ins.src1);
-        push_live(ins.src2);
-        if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
-          push_live(static_cast<uint32_t>(ins.imm));
-        }
-        if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args &&
-            ins.call_arg_off <= out->num_call_args &&
-            ins.call_arg_cnt <= out->num_call_args - ins.call_arg_off) {
-          for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
-            push_live(out->call_args[ins.call_arg_off + k]);
+          // Register snapshots of calls whose prototype is unknown may read
+          // any argument register; keep their values live.
+          if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) &&
+              snap_by_inst && snap_by_inst[id] != 0u) {
+            const SsaCallRegSnapshot& sn = out->call_snaps[snap_by_inst[id] - 1u];
+            for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) push_live(sn.gp[r]);
+            for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) push_live(sn.vec[r]);
           }
         }
-        // Register snapshots of calls whose prototype is unknown may read
-        // any argument register; keep their values live.
-        if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) &&
-            snap_by_inst && snap_by_inst[id] != 0u) {
-          const SsaCallRegSnapshot& sn = out->call_snaps[snap_by_inst[id] - 1u];
-          for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) push_live(sn.gp[r]);
-          for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) push_live(sn.vec[r]);
-        }
+      };
+      drain_live();
+      for (size_t w = 0u; w < ret_words; ++w) effect_live[w] = hfa_sink_live[w];
+      // The X0 and D0 returns are sinks too (a piece used to compute the
+      // returned D0 is consumed); only V1-V3 at the RET are not.
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) push_live(ret_vec[b]);
       }
+      drain_live();
     }
     // BUG-5: detect a locally computed, unused FP/VEC value in v1..v3 reaching
     // TERM_RET alongside a scalar v0 return (e.g. 2/3/4-element HFA).
@@ -9891,16 +9901,39 @@ HexStatus build_arm64_ssa(
     //   add v2.4s,v1.4s,v0.4s; mla v2.4s,v1.4s,v0.4s; mov v0.16b,v2.16b; ret
     // became `void f(uint64_t a1) { return; }` without any loss flag.
     // f_simd_1(v0=0, v1=1) must return v0=1. Accept only when no X0 result
-    // competes and every RET reaches a 128-bit definition of V0 that nothing
-    // else consumes. `ldr q0,[x1]; str q0,[x0]; ret` stays void: Q0 is
-    // the residue of a copy. Unused local Q1..Q3 beside Q0 is an HVA, which
-    // one root cannot express: mark it ambiguous instead of dropping it.
+    // competes and every RET reaches a 128-bit definition of V0 that has no
+    // other effect. `ldr q0,[x1]; str q0,[x0]; ret` stays void: Q0 is
+    // the residue of a copy. So are the induction vector of a store loop
+    // (`str q1,[x0,x2]; add v0.4s,v1.4s,v0.4s`, where only the loop PHI of V0 is
+    // stored) and Q0 of `ld2 {v0.4s,v1.4s},[x0]; str q1,[x1]`: a register that
+    // a structure or pair load fills beside one that is used. A local Q1
+    // beside Q0 is an HVA, which one root cannot express: mark it ambiguous.
+    // A tail branch on another path returns its callee's unknown result.
     // Regressions: test_vec128_return_inference,
     // tools/validation/independent-verify/regressions/f_simd_*.json.
     // The type returned as 128 bits is lane-agnostic; Q0 bits are unchanged.
     if (!out->has_ret_val && !out->ret_is_fp && !out->ret_abi_ambiguous && !out->hfa_count &&
-        eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE) {
-      auto unused_vec128 = [&](uint32_t root, uint32_t entry_reg) -> bool {
+        eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE && eff_opts.infer_vec128_return) {
+      auto bit = [](const uint32_t* set, uint32_t id) { return ((set[id >> 5u] >> (id & 31u)) & 1u) != 0u; };
+      auto is_vec_load = [](const IrInst& v) {
+        return v.op == OP_MEM_LOAD || (v.op == OP_NEON_INTRINSIC &&
+            (v.subop == 0xFDu || v.subop == IR_NEON_LD1R || v.subop == IR_NEON_LD_LANE ||
+             v.subop == IR_NEON_LD_STRUCT_LANE));
+      };
+      auto load_sibling_used = [&](uint32_t id) -> bool {
+        if (!is_vec_load(out->insts[id])) return false;
+        const uint64_t pc = out->insts[id].pc;
+        auto used = [&](uint32_t s) {
+          const IrInst& v = out->insts[s];
+          return v.reg_class == REG_CLASS_VEC && !v.dead && is_vec_load(v) && bit(non_ret_used, s);
+        };
+        for (uint32_t s = id; s-- > 0u && out->insts[s].pc == pc;)
+          if (used(s)) return true;
+        for (uint32_t s = id + 1u; s < out->num_insts && out->insts[s].pc == pc; ++s)
+          if (used(s)) return true;
+        return false;
+      };
+      auto unused_vec128 = [&](uint32_t root, uint32_t entry_reg, const uint32_t* consumed) -> bool {
         uint32_t defs[64] = {root};
         uint32_t count = 1u;
         bool any_def = false;
@@ -9910,7 +9943,7 @@ HexStatus build_arm64_ssa(
           const IrInst& v = out->insts[id];
           if (v.dead || v.reg_class != REG_CLASS_VEC) return false;
           if (v.op == OP_PARAM && v.imm == entry_reg) continue;
-          if (((non_ret_used[id >> 5u] >> (id & 31u)) & 1u) != 0u) return false;
+          if (bit(consumed, id) || bit(flag_used, id)) return false;
           if (v.op == OP_PHI || v.op == OP_COPY) {
             const uint32_t n = v.op == OP_PHI ? v.phi_cnt : 1u;
             for (uint32_t k = 0u; k < n; ++k) {
@@ -9926,20 +9959,23 @@ HexStatus build_arm64_ssa(
           // `movi v0.2d,#0; ret` also materializes 0.0 and 0.0f, so a zero
           // alone does not establish a vector return (P1-2 regression 4 in
           // test_arm64_ir_ssa_native). It is compatible with one.
-          if (v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI && v.imm == 0ULL) continue;
+          if (v.width == 128u && v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI && v.imm == 0ULL) continue;
           if (v.width != 128u || v.op == OP_PARAM || v.op == OP_CALL_CLOBBER ||
               v.op == OP_CALLEE_SAVED || v.op == OP_CALL || v.op == OP_ICALL) return false;
+          if (load_sibling_used(id)) return false;
           any_def = true;
         }
         return any_def;
       };
       bool any_ret = false, all_vec = true, hva = false;
       for (uint32_t b = 0u; b < nb && all_vec; ++b) {
-        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        if (!out->cfg.reachable_mask[b]) continue;
+        if (out->terms[b].op == TERM_TAILCALL) all_vec = false;
+        if (out->terms[b].op != TERM_RET) continue;
         any_ret = true;
-        all_vec = unused_vec128(ret_vec[b], 0u);
-        for (uint32_t k = 0u; k < 3u && all_vec; ++k)
-          hva = hva || unused_vec128(ret_vec_hi[b * 3u + k], k + 1u);
+        all_vec = unused_vec128(ret_vec[b], 0u, effect_live);
+        // The pieces of an HVA are contiguous: without Q1, Q2 and Q3 are scratch.
+        hva = hva || (all_vec && unused_vec128(ret_vec_hi[b * 3u], 1u, hfa_sink_live));
       }
       if (any_ret && all_vec) {
         if (hva) out->ret_abi_ambiguous = true;

@@ -181,6 +181,8 @@ struct SsaBuildOptions {
     FP = 3,
   };
   ExplicitRetBank explicit_ret_bank = ExplicitRetBank::NONE;
+  // False when the user declared a result that is not a known 128-bit vector.
+  bool infer_vec128_return = true;
   bool preserve_display_returns = false;
   // Width restoration must not silently drop an ABI return piece in executable C.
   bool check_executable_return_abi = false;

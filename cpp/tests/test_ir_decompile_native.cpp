@@ -5,6 +5,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
@@ -9781,6 +9783,84 @@ static void test_vec128_return_inference() {
     IrV2Result shown{};
     CHECK(run(words, 4u, IrV2OutputIntent::Display, &shown) != HEX_OK || shown.loss_flags != 0u);
   }
+  // Q0 at RET that is not the result. Each was once returned or rejected.
+  const std::vector<std::vector<uint32_t>> residue = {
+        // gcc -O3 iota loop: only the loop PHI of V0 is stored.
+        {0x4f000482u, 0x90000001u, 0x3dc00020u, 0x91400401u, 0xd503201fu, 0x4ea01c01u, 0x4ea28400u, 0x3c810401u, 0xeb00003fu, 0x54ffff81u, 0xd65f03c0u},
+        // The minimal form of it.
+        {0x4f000481u, 0x4f0004e0u, 0xd2800002u, 0x3ca26800u, 0x4ea18400u, 0x91004042u, 0xf104005fu, 0x54ffff81u, 0xd65f03c0u},
+        // Copy loop that preloads the next Q0.
+        {0x3dc00020u, 0xd2800002u, 0x3ca26800u, 0x91004042u, 0x3ce26820u, 0xf104005fu, 0x54ffff81u, 0xd65f03c0u},
+        // Store loop behind a zero-trip guard.
+        {0xb4000101u, 0x4f000481u, 0x4f0004e0u, 0x3ca26800u, 0x4ea18400u, 0x91004042u, 0xeb01005fu, 0x54ffff81u, 0xd65f03c0u},
+        // ld2 {v0,v1}; str q1: V0 is filled beside a used V1.
+        {0x4c408800u, 0x3d800021u, 0xd65f03c0u},
+        // ld1 {v0,v1}; str q1.
+        {0x4c40a000u, 0x3d800021u, 0xd65f03c0u},
+        // ld3; str q1.
+        {0x4c404000u, 0x3d800021u, 0xd65f03c0u},
+        // ld3; str q2.
+        {0x4c404000u, 0x3d800022u, 0xd65f03c0u},
+        // ld4; str q3.
+        {0x4c400000u, 0x3d800023u, 0xd65f03c0u},
+        // ld2 with post-index; str q1.
+        {0x4cdf8800u, 0x3d800021u, 0xd65f03c0u},
+        // ldp q0,q1; str q1.
+        {0xad400400u, 0x3d800021u, 0xd65f03c0u},
+        // Guarded ld2; str q1.
+        {0xb4000060u, 0x4c408800u, 0x3d800021u, 0xd65f03c0u},
+        // A tail branch returns an unknown result on the other path.
+        {0x34000060u, 0x4ea18400u, 0xd65f03c0u, 0x14100000u},
+        // The same through BR.
+        {0x34000060u, 0x4ea18400u, 0xd65f03c0u, 0xd61f0020u},
+        // movi v0.2s,#0 defines a 64-bit value on one path.
+        {0x34000060u, 0x0f000400u, 0x14000002u, 0x4ea18400u, 0xd65f03c0u},
+  };
+  for (const auto& words : residue) {
+    IrV2Result res{};
+    CHECK(run(words.data(), static_cast<uint32_t>(words.size()), IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "void vec_ret("));
+  }
+  // Scratch in Q1 (consumed) or Q2 (not contiguous) does not make an HVA.
+  const std::vector<std::vector<uint32_t>> plain = {
+        {0x4ea18400u, 0xd65f03c0u},
+        {0x4c408801u, 0x4ea18400u, 0xd65f03c0u},
+        {0x3dc00001u, 0x4ea11c22u, 0x4ea18400u, 0xd65f03c0u},
+        {0x3dc00000u, 0xd65f03c0u},
+  };
+  for (const auto& words : plain) {
+    IrV2Result res{};
+    CHECK(run(words.data(), static_cast<uint32_t>(words.size()), IrV2OutputIntent::Recompile, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "hex_vec128_t vec_ret("));
+  }
+  {
+    // ld2 {v0.4s,v1.4s},[x0]; ret returns both registers.
+    const uint32_t words[] = {0x4c408800u, enc_ret()};
+    IrV2Result res{};
+    CHECK(run(words, 2u, IrV2OutputIntent::Recompile, &res) == HEX_ERR_UNSUPPORTED);
+  }
+  // A declared result: only the vector type we print is evidence for Q0.
+  auto declared = [](const char* type, std::string* text) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, type, static_cast<uint32_t>(std::strlen(type))) == HEX_OK);
+    const uint32_t words[] = {0x4ea18400u, enc_ret()};  // add v0.4s,v0.4s,v1.4s; ret
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.user_ctx = uctx.get();
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (st == HEX_OK) text->assign(res.text, res.text_len);
+    return st;
+  };
+  std::string text;
+  CHECK(declared("hex_vec128_t", &text) == HEX_OK && text.find("__hex_a64_neon_bin(") != std::string::npos);
+  CHECK(declared("MyVec", &text) == HEX_OK);  // unresolved spelling: as before the inference
+  CHECK(declared("long double", &text) == HEX_ERR_UNSUPPORTED);
 }
 
 // independent-verify FINDINGS S2 (REG-IV-S2-PHI-WIDTH), f_loop_phi_2 at -O1:
