@@ -68,3 +68,24 @@ test('automatic ARM64 pseudo-C actually runs the batch and the native style core
   assert.ok(getWasmCallCount('ida_style_full')>core);
   assert.ok(result.sourceMap.length>0);
 });
+
+test('REG-WASM-OPTIONAL-STYLE: a guarded vector bitcast keeps native C and its full entry mapping',()=>{
+  const words=[
+    0xd10103ff,0xa9024ff4,0xa9037bfd,0x9100c3fd,0xaa0003f3,0x3dc007a0,
+    0xf94013a8,0xa900fc1f,0xf0019ee9,0x91164129,0xf8018409,0xf9000be8,
+    0x3d8003e0,0x9400001b,0xaa1303e0,0xa9437bfd,0xa9424ff4,0x910103ff,
+    0xd65f03c0,0xaa0003f4,0xaa1303e0,0x94986ac2,0xaa1403e0,0x9498692e,
+  ];
+  const addr=0x100007fa8n;
+  const model={architecture:'arm64',instructions:words.map((word,row)=>({word,row,address:addr+4n*BigInt(row)}))};
+  const opts={name:'sub_100007fa8',addr,autoWasm:true};
+  const raw=decompile(model,{...opts,preserveRegisterLevel:true});
+  const actual=decompile(model,opts);
+  assert.equal(actual.engine,'wasm');
+  assert.match(raw.pseudocode,/union \{ unsigned __int128 from;/);
+  assert.equal(actual.pseudocode,raw.pseudocode);
+  assert.deepEqual(actual.sourceMap,raw.sourceMap);
+  assert.deepEqual(actual.lines,raw.lines);
+  assert.ok(actual.warnings.includes('wasm-style-skipped:guarded-scope'));
+  assert.throws(()=>decompile(model,{...opts,_engine:'js'}),{code:'AUTO_WASM_REQUIRED'});
+});

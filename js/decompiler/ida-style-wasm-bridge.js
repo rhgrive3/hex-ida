@@ -5,6 +5,11 @@ import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObj
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
+// REG-WASM-OPTIONAL-STYLE: the ARM64 emitter has already produced a
+// complete result and source map. Only the optional formatting transaction
+// may decline. Missing exports, traps and ABI failures are still errors.
+export class NativeStyleDeclined extends Error {}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
 
@@ -808,6 +813,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   if (res1.status === 'failed') return undefined;
   if (res1.status === 'fallback') {
+    if (options?.autoWasm && res1.reason === 'ida_style_full:rc_-2') {
+      throw new NativeStyleDeclined('arena-limit');
+    }
     recordFallback(res1.reason);
     return undefined;
   }
@@ -964,6 +972,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   if (res2.status === 'failed') return undefined;
   if (res2.status === 'fallback') {
+    if (options?.autoWasm && res2.reason === 'ida_style_full:rc_-2') {
+      throw new NativeStyleDeclined('arena-limit');
+    }
     recordFallback(res2.reason);
     return undefined;
   }

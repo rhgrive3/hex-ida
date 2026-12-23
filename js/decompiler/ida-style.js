@@ -77,7 +77,7 @@ const { rewritePointers } = idaPointersMod;
 import { structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout, looksLikeDeclarationStmt } from './ida-layout.js';
-import { idaStyleCoreWasm } from './ida-style-wasm-bridge.js';
+import { idaStyleCoreWasm, NativeStyleDeclined } from './ida-style-wasm-bridge.js';
 import { rewriteTypedPointersOnLines } from './ida-ptr-array-wasm-bridge.js';
 import { eliminateDeadPreCallStores } from './ida-precall-dce.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
@@ -4309,6 +4309,12 @@ function idaStyleCore(lines, options) {
       const demoted = demoteAliasedStackSlots(preBody, preRecs[pSig].indent + 1);
       if (demoted !== preBody) wasmInputLines = [...preRecs.slice(0, pOpen + 1), ...demoted, ...preRecs.slice(pClose)].map((r) => recToLine(r, preObj));
     }
+  }
+  // REG-WASM-OPTIONAL-STYLE (wasm-pseudoc-batch): an inline vector
+  // bitcast has nested field declarations. Preserve the original unit
+  // and mapping instead of routing this scope through either rewriter.
+  if (options?.autoWasm && (hasAllmanStateMachine || hasNestedBodyDecl)) {
+    throw new NativeStyleDeclined('guarded-scope');
   }
   const wasmRes = (hasAllmanStateMachine || hasNestedBodyDecl) ? undefined : idaStyleCoreWasm(wasmInputLines, wasmOpts, {
     applyStringAt: (body, opts) => {
@@ -17304,11 +17310,11 @@ function pruneDisplaySiblingBreaks(lines) {
 
 export function idaStyleLines(lines, options = {}) {
   if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
+  const inputLines = lines;
   try {
     // A translation unit may hold helper functions before the one asked for:
     // each function is rewritten on its own, never as one body.
     // standard POSIX calls get their real argument count first (`fork(x0, x1)` -> `fork()`)
-    const inputLines = lines;
     if (options.reexecutable !== true) lines = hideRepeatedCompareComments(lines);
     const usesObj = lines.some((x) => x !== null && typeof x === 'object');
     const indentUnitAll = usesObj ? 4 : detectIndentUnit(lines);
@@ -17479,6 +17485,9 @@ export function idaStyleLines(lines, options = {}) {
     const finalOut = applyPtrArrayPass(pruneBreaks(out));
     return { lines: finalOut, applied };
   } catch (error) {
+    if (error instanceof NativeStyleDeclined) {
+      return { lines:inputLines.slice(), applied:false, styleSkipped:error.message };
+    }
     if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
     return { lines: lines.slice(), applied: false };
   }
@@ -17502,7 +17511,7 @@ export function liftReexecutableLines(lines, options = {}) {
     hideCompilePrelude: false,
     hideHelpers: false,
   });
-  if (!res || !Array.isArray(res.lines)) return res;
+  if (!res || !Array.isArray(res.lines) || res.styleSkipped) return res;
   const withStrHdr = cleanupReexecutableLines(res.lines, options);
   const rawText = withStrHdr.map((l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''))).join('\n');
   const ugRes = rewriteUniformGlobalBuffers(rawText, { fileBytes: options.fileBytes ?? null, sections: options.sections ?? null });

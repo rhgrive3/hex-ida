@@ -583,6 +583,7 @@ function tryWasmDecompile(model, opts) {
       fallbackReason: null,
     };
   }
+  let skippedStyle = null;
   let finalPseudocode = wasmRes.pseudocode;
   let finalLines = wasmRes.lines;
   let finalSourceMap = wasmRes.sourceMap;
@@ -604,8 +605,12 @@ function tryWasmDecompile(model, opts) {
         baseAddr,
         funcName,
       });
-      const normalizedLines = normalizeStackSlotAliases(inputLines);
+      // Both alias rules require a local_ token. Avoid scanning every
+      // character of native lines twice when no such token can occur.
+      const normalizedLines = inputLines.some(line => (typeof line==='string' ? line : line?.text)?.includes('local_'))
+        ? normalizeStackSlotAliases(inputLines) : inputLines;
       const lifted = liftReexecutableLines(normalizedLines, liftOpts);
+      skippedStyle = lifted?.styleSkipped;
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
         try {
           const extracted = extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
@@ -645,6 +650,7 @@ function tryWasmDecompile(model, opts) {
   const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
   const warnings = lossReasons.length > 0 ? lossReasons.slice() : [];
+  if (skippedStyle) warnings.push('wasm-style-skipped:' + skippedStyle);
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
   }
