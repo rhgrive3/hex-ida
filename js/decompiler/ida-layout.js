@@ -29,6 +29,7 @@
  *     declaration block, and remove redundant standalone empty `;` statements.
  */
 
+import { hasMessageSend } from './ida-style-lex.js';
 import { polishLayoutWasm } from './ida-layout-wasm-bridge.js';
 
 const KEYWORDS = new Set([
@@ -69,6 +70,8 @@ const LHS_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/
 const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]&])&(?!&)[\s(]*([A-Za-z_][A-Za-z0-9_]*)/g;
 const GOTO_RE = /\bgoto\b/;
 const CALL_RE = /[A-Za-z_][A-Za-z0-9_]*\s*\(/;
+/** `name(` or an Objective-C message send (REG-IDA-MESSAGE-SEND-IS-CALL). */
+const hasCallText = (s) => CALL_RE.test(s) || hasMessageSend(s);
 const CAST_PREFIX_RE = /\(\s*(?:(?:const|volatile|unsigned|signed|short|long|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)?\s*\)/g;
 const SIDE_EFFECT_OR_DEREF_RE = /\+\+|--|->|\[|\*/;
 const MUTATING_OP_RE = /\+\+|--/;
@@ -601,7 +604,7 @@ function isSimpleShortInitDecl(rec, declInfo) {
     if (d.init.length > 36) return false;
     if (BAD_SHORT_INIT_RE.test(d.init)) return false;
     if (MUTATING_OP_RE.test(d.init)) return false;
-    if (CALL_RE.test(d.init) || FN_PTR_CALL_INIT_RE.test(d.init)) return false;
+    if (hasCallText(d.init) || FN_PTR_CALL_INIT_RE.test(d.init)) return false;
   }
   return true;
 }
@@ -1043,7 +1046,7 @@ function stripRedundantDeclInitCasts(decls, sigRec) {
 
 function isPureConstOrParamExpr(rhs, allowedIdents, forbiddenIdents = null) {
   if (PURE_LITERAL_RE.test(rhs)) return true;
-  if (CALL_RE.test(rhs)) return false;
+  if (hasCallText(rhs)) return false;
   const stripped = rhs.replace(CAST_PREFIX_RE, ' ');
   if (SIDE_EFFECT_OR_DEREF_RE.test(stripped)) return false;
   if (splitTop(rhs, '=').length > 1) return false;
@@ -1213,7 +1216,7 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
     // Never fold top-level comma expressions (`v = a, b;` would declare `b`)
     if (splitTop(rhs, ',').length !== 1) break;
     // Never fold function calls into the declaration block (keeps side effects in body)
-    if (CALL_RE.test(rhs) || FN_PTR_CALL_INIT_RE.test(rhs)) break;
+    if (hasCallText(rhs) || FN_PTR_CALL_INIT_RE.test(rhs)) break;
 
     const entry = foldableByName.get(lhs);
     if (!entry) break;
@@ -1320,7 +1323,7 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
           rhs &&
           !BAD_FOLD_RHS_RE.test(rhs) &&
           splitTop(rhs, ',').length === 1 &&
-          !CALL_RE.test(rhs) &&
+          !hasCallText(rhs) &&
           !FN_PTR_CALL_INIT_RE.test(rhs)
         ) {
           let dependsOnUninit = false;
@@ -1713,7 +1716,7 @@ function isSimpleMergeableDecl(rec, info) {
       if (d.init.length > 36) return false;
       if (BAD_SHORT_INIT_RE.test(d.init)) return false;
       if (MUTATING_OP_RE.test(d.init)) return false;
-      if (CALL_RE.test(d.init) || FN_PTR_CALL_INIT_RE.test(d.init)) return false;
+      if (hasCallText(d.init) || FN_PTR_CALL_INIT_RE.test(d.init)) return false;
     }
   }
   return true;

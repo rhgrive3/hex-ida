@@ -42,6 +42,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/chained-imports-unwind-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/objc-data-slots.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/reg-named-global-storage.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",
@@ -5693,6 +5703,16 @@
     },
     {
       "path": "tests/issue-bainary-L5-canonical-counts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-call-conservation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-bainary-call-conservation.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

@@ -29,6 +29,7 @@ import { decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
+import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
@@ -298,6 +299,12 @@ function functionName(app, addr) {
   const sym = app.symbols;
   const raw = sym && (sym.nameAt?.(addr) || sym.label?.(addr));
   return raw || ('sub_' + BigInt(addr).toString(16).toUpperCase());
+}
+
+/** functionName with C++/Swift names demangled, for lists that only display it. */
+function readableFunctionName(app, addr) {
+  const name = functionName(app, addr);
+  try { return prettyName(name) || name; } catch { return name; }
 }
 
 function toBigIntStrict(value) {
@@ -4037,6 +4044,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     let notesOn = false;
     let notesTouched = false;
     let activeStringAt = null;
+    let activeDataSlots = null;
 
     const buildActiveLines = (stringAt) => {
       if (!structuredRawLines) {
@@ -4064,7 +4072,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             stringAt,
             symbolFor,
           });
-          active = Array.isArray(styled?.lines) ? styled.lines : baseClean;
+          active = nameDataSlots(Array.isArray(styled?.lines) ? styled.lines : baseClean, activeDataSlots).lines;
         } catch {
           active = structuredRawLines;
         }
@@ -4317,12 +4325,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
-      void import('../decompiler/string-literals.js')
-        .then(async (strings) => {
-          const mapRes = await strings.loadStringLiteralsForApp(app, structuredRawLines, { signal: fallbackSignal });
-          if (!mapRes || mapRes.size === 0) return;
+      void loadDisplayDataForApp(app, structuredRawLines, { signal: fallbackSignal })
+        .then(({ stringAt, slots }) => {
+          if (!stringAt && slots.size === 0) return;
           if (!viewCurrent() || fallbackSignal?.aborted || routeSignal.aborted) return;
-          activeStringAt = strings.stringLookup(mapRes);
+          activeStringAt = stringAt;
+          activeDataSlots = slots;
           renderFallbackLines(false);
         })
         .catch(() => { /* string literal hydration is optional */ });
@@ -4530,15 +4538,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const assemblyStrip = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-asm-strip', ariaLabel: text('アセンブリを横に表示', 'Assembly beside the code'), onClick: () => setAssemblyShown(true) });
         assemblyStrip.title = assemblyStrip.getAttribute('aria-label');
         const assemblySide = () => assemblyPane?.root || assemblyStrip;
+        // `class NSString` for an instruction that loads that class reference.
+        let slotComments = new Map();
         const makeAssemblyPane = () => createAssemblyPane({
           text,
           load: async () => {
-            const known = res.value?.model?.instructions;
-            if (known?.length) return known;
-            return (await app.analyzeFunctionAt?.(addr))?.model?.instructions ?? null;
+            let model = res.value?.model;
+            if (!model?.instructions?.length) model = (await app.analyzeFunctionAt?.(addr))?.model;
+            slotComments = await loadSlotCommentsForApp(app, model, { signal: localSignal });
+            return model?.instructions ?? null;
           },
           nameAt: (a) => { try { return prettyName(app.symbols?.nameAt?.(a)) || null; } catch { return null; } },
-          commentAt: (a) => app.notes?.comment?.(a) || '',
+          commentAt: (a) => [slotComments.get(String(a)), app.notes?.comment?.(a)].filter(Boolean).join(' · '),
           onSelect: (a) => {
             askedFromAssembly = a;
             setSyncAddress(app, addr, a);
@@ -4579,24 +4590,25 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const extraToolbarActions = [copyBtn, findBtn, xrefsBtn];
 
         // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
+        // The same pass reads what Objective-C class, selector and CFString slots hold.
         let stringAt = null;
+        let dataSlots = null;
         let pendingStringLoad = null;
-        let stringsMod = null;
         try {
-          stringsMod = await import('../decompiler/string-literals.js');
           let timerId = null;
-          pendingStringLoad = stringsMod.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal })
+          pendingStringLoad = loadDisplayDataForApp(app, res.value?.lines, { signal: localSignal })
             .catch(() => null);
-          const fastMap = await Promise.race([
+          const loaded = await Promise.race([
             pendingStringLoad,
             new Promise((resolve) => { timerId = setTimeout(() => resolve(null), 20); }),
           ]);
           if (timerId != null) clearTimeout(timerId);
-          if (fastMap) {
-            stringAt = stringsMod.stringLookup(fastMap);
+          if (loaded) {
+            stringAt = loaded.stringAt;
+            dataSlots = loaded.slots;
             pendingStringLoad = null;
           }
-        } catch { stringAt = null; pendingStringLoad = null; }
+        } catch { stringAt = null; dataSlots = null; pendingStringLoad = null; }
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const goalCtx = resolveMatchingGoalContext();
         let goalBanner = null;
@@ -4637,7 +4649,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const provenanceView = createDecompilerProvenanceView(res, {
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
-          text, signal:routeSignal, stringAt,
+          text, signal:routeSignal, stringAt, dataSlots,
           symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
           userVarNames:() => functionVarNames(app, addr),
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
@@ -4664,6 +4676,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           functionComment,
           initialAddr,
           onSelectAddress:onLineSelected,
+          // Nothing in the pseudo-C stands for this instruction: show it in the
+          // assembly beside it instead of lighting up an unrelated line.
+          onUnmappedAddress:(a) => {
+            const fromPane = askedFromAssembly != null;
+            askedFromAssembly = null;
+            setSyncAddress(app, addr, a);
+            assemblyPane?.mark([a], { reveal: !fromPane });
+            // The pane lists this function only; code behind its last `ret` is in the full listing.
+            toast(text(`${addressText(a)} の命令は、この疑似Cには出ていません。`, `The instruction at ${addressText(a)} does not appear in this pseudocode.`), fromPane ? {} : {
+              action: { label: text('命令を見る', 'Show it'), onClick: () => router.navigate('/code/' + BigInt(a).toString()) },
+              duration: 8000,
+            });
+          },
           onBookmarkAddress:(targetAddr) => {
             if (targetAddr == null) return;
             const big = BigInt(targetAddr);
@@ -4680,12 +4705,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         provenanceViewRef = provenanceView;
         for (const type of ['pointerdown', 'keydown']) provenanceView.root.addEventListener?.(type, () => { askedFromAssembly = null; }, true);
         activeProvenanceView = provenanceView;
-        if (pendingStringLoad && stringsMod && typeof provenanceView?.setStringAt === 'function') {
+        if (pendingStringLoad && typeof provenanceView?.setStringAt === 'function') {
           const loadRef = pendingStringLoad;
           pendingStringLoad = null;
-          loadRef.then((lateMap) => {
-            if (!lateMap || activeProvenanceView !== provenanceView || !viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-            provenanceView.setStringAt(stringsMod.stringLookup(lateMap));
+          loadRef.then((late) => {
+            if (!late || activeProvenanceView !== provenanceView || !viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+            provenanceView.setStringAt(late.stringAt, late.slots);
           }).catch(() => {});
         }
         markMission(app, 'read-pseudo');
@@ -5073,6 +5098,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const callersCard = card(text(`呼び出し元 (${callers.length}${callersTruncated ? '+' : ''})`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
+        // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
+        // read as dead code; a message send never appears as a direct call.
+        if (/^[-+]\[/.test(functionName(app, fnInfo?.start ?? addr))) {
+          callersCard.body.append(h('p', 'ui-hint', text('Objective-C のメソッドは objc_msgSend から名前で呼ばれるため、呼び出し元としてここには出ません。使われていないという意味ではありません。', 'Objective-C methods are called by name through objc_msgSend, so those callers are not listed here. This does not mean the method is unused.')));
+        }
       } else {
         if (callersTruncated) {
           callersCard.body.append(h('p', 'ui-hint', text(`先頭 ${callersLimit} 件を表示しています（さらに呼び出し元があります）。`, `Showing first ${callersLimit} callers; more exist.`)));
@@ -5082,7 +5112,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const target = safeBigInt(item.addr) ?? safeBigInt(item.site);
           if (target == null) continue;
           list.append(listRow({
-            title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
+            title: item.addr != null ? readableFunctionName(app, target) : bookmarkLabel(app, target),
             subtitle: addressText(target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
@@ -5108,7 +5138,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const target = safeBigInt(item.addr);
           if (target == null) continue;
           list.append(listRow({
-            title: functionName(app, target),
+            title: readableFunctionName(app, target),
             subtitle: addressText(target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
@@ -5807,6 +5837,14 @@ const DECOMPILE_WARNING_TEXT = [
   [/^Semantic IR has (\d+) unsupported instruction\(s\)/, (m) => [`未対応命令が ${m[1]} 個あったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR encountered ${m[1]} unsupported instruction(s), so the entire function used the fallback decompiler.`]],
   [/^Semantic IR decompiler fallback:\s*(.+)/, (m) => [`意味解析の途中でエラー（${m[1]}）が出たため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR failed (${m[1]}), so the entire function used the fallback decompiler.`]],
   [/^Semantic IR is unavailable/, () => ['この関数は意味解析が利用できないため、関数全体を簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the entire function used the fallback decompiler.']],
+  // The C++ engine reports codes; they reached the reader untranslated.
+  [/^unknown-call-arguments$/, () => ['引数が分からない呼び出しがあります（「arguments unknown」と出ている所）。', 'Some calls have unknown arguments (marked "arguments unknown").']],
+  [/^unsupported-instruction$/, () => ['エンジンが対応していない命令があり、その動作は疑似Cに出ていません。アセンブリも確認してください。', 'Some instructions are not supported by the engine and their effect is missing here. Check the assembly too.']],
+  [/^unresolved-indirect-branch$/, () => ['行き先が分からない間接分岐があり、その先の処理は出ていません。', 'An indirect branch could not be resolved; the code behind it is missing.']],
+  [/^unresolved-indirect-call$/, () => ['呼び出し先が分からない間接呼び出しがあります。', 'Some indirect calls have an unknown target.']],
+  [/^dropped-tail-call$/, () => ['関数の最後で別の関数へ移る呼び出しが省かれています。', 'A tail call at the end of the function is missing.']],
+  [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
+  [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
 
 function decompileNotice(res) {

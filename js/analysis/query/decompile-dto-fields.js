@@ -13,6 +13,7 @@ export const DECOMPILE_PUBLIC_FIELDS = Object.freeze([
   'lines', 'evidence', 'warnings', 'labels', 'coverage',
   'renderProvenance', 'unknownInstructions',
   'completeness', 'partial', 'lossFlags', 'lossReasons', 'wasmAccelerated',
+  'codeBreaks',
 ]);
 
 // Producer-owned analysis state that is never published. A field is listed here

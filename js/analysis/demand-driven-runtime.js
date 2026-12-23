@@ -668,6 +668,10 @@ function installCancellableFunctionDiscovery(app) {
           symbols.functionStartsComplete = complete;
           symbols.functionStartsCapped = symbols.functionDiscovery.capped || reasons.some((reason) => reason.includes('budget'));
           app.viewer?.setSymbols?.(symbols);
+          // REG-SIDEBAR-STALE: without this the function list kept the count
+          // from before discovery (153,492 of 194,912 in bainary-test) until
+          // something else, such as a rename, happened to refresh it.
+          if (app.symbols === symbols) app.syncSymbolsStore?.();
           return symbols;
         })().then((value) => {
           entry.settled = true;

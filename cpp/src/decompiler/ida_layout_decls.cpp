@@ -1,4 +1,5 @@
 #include "ida_layout_common.hpp"
+#include "ida_message_send.hpp"
 
 namespace hex_layout {
 
@@ -424,6 +425,8 @@ static bool is_simple_scalar_const_init(Str init) {
 
 // CALL_RE: /[A-Za-z_][A-Za-z0-9_]*\s*\(/
 bool has_call_in_code(Str code) {
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (hex_ida_msg::has_message_send(code.p, code.n)) return true;
   uint32_t i = 0;
   while (i < code.n) {
     if (is_ident_start(code.p[i])) {

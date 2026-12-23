@@ -661,6 +661,7 @@ export function showXrefs(app, target) {
       try { app.goToAddress?.(BigInt(target), { announce:true, preferPseudocode:false }); } catch { recordFallback('navigation:catch_L618'); }
     },
   );
+  openTargetBtn.classList?.add?.('xref-open');
   sheet.body.append(el('div', 'hint', `${addrHex(target)}\n${t('xref.hint')}`), openTargetBtn, status, retryBtn, results);
 
   const isIndexingInProgress = () => Boolean(
@@ -718,10 +719,13 @@ export function showXrefs(app, target) {
       }
       // Name the place as "function+offset" so a beginner can see where in
       // the function the reference sits without opening it first.
+      // An unnamed caller is "sub_…" here as in every other list
+      // (REG-XREF-UNNAMED-CALLER): "0x10000761C" above "0x100007728" did not
+      // say which of the two was the function.
       const ownerName = callerStart != null
-        ? (app.symbols?.nameAt?.(callerStart) || addrHex(callerStart))
+        ? (app.symbols?.nameAt?.(callerStart) || `sub_${callerStart.toString(16).toUpperCase()}`)
         : addrHex(site);
-      const owner = callerStart != null && site > callerStart && app.symbols?.nameAt?.(callerStart)
+      const owner = callerStart != null && site > callerStart
         ? `${ownerName}+0x${(site - callerStart).toString(16).toUpperCase()}`
         : ownerName;
       frag.append(tapRow(owner, {
@@ -729,10 +733,14 @@ export function showXrefs(app, target) {
         onTap:() => {
           sheet.close();
           const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;
-          if (router && router.current?.route?.id !== 'code' && typeof router.navigate === 'function') {
+          // REG-XREF-BACK: goToAddress picks the screen itself. Opening the
+          // listing first left an extra stop, so Back from the caller went to
+          // a listing the reader had never seen.
+          const routeBefore = router?.current;
+          const navigated = app.goToAddress(site, { announce:true, preferPseudocode:true, functionStart:callerStart });
+          if (router && router.current === routeBefore && routeBefore?.route?.id !== 'code' && typeof router.navigate === 'function') {
             router.navigate('/code/' + site.toString());
           }
-          const navigated = app.goToAddress(site, { announce:true, preferPseudocode:true, functionStart:callerStart });
           if (navigated !== false) {
             const row = app.viewer?.rowOfAddress?.(site);
             if (row != null) {

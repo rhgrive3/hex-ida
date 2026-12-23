@@ -151,6 +151,7 @@ struct WebsCtx {
   AVec<LabelEntry> labels;
   StrIdMap         label_map{};
   AVec<GotoEdge>   gotos;
+  AVec<uint32_t>   orphans;  // first node of each run after a jump or return
 
   uint32_t body_indent = 0u;
   uint32_t decl_end = 0u;

@@ -255,6 +255,13 @@ function matchRank(nameLower, hexLower, q, hexQuery) {
   if (nameLower === q || (hexQuery != null && hexLower === hexQuery) || hexLower === q) return 0;
   if (nameLower.startsWith(q) || (hexQuery != null && hexLower.startsWith(hexQuery)) || hexLower.startsWith(q)) return 1;
   if (nameLower.includes(q) || hexLower.includes(hexQuery ?? q)) return 2;
+  // REG-FILTER-WORDS: "AppController did" found nothing although
+  // -[AppController application:didFinish…] holds both words. Whole-query
+  // matches above keep their rank; words in any order come after them.
+  if (/\s/.test(q)) {
+    const words = q.split(/\s+/);
+    if (words.every((word) => nameLower.includes(word))) return 3;
+  }
   return -1;
 }
 

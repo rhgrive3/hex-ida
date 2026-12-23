@@ -657,6 +657,7 @@ function tryWasmDecompile(model, opts) {
     partial,
     lossFlags,
     lossReasons,
+    codeBreaks: arm64CodeBreaks(words, baseAddr),
     ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
   if (overlayActive && !wasmRes.userContextApplied) {
@@ -669,6 +670,31 @@ function tryWasmDecompile(model, opts) {
     result: wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut,
     fallbackReason: null,
   };
+}
+
+/**
+ * Addresses of the ARM64 instructions control never continues past (ret, eret,
+ * br, b, brk, udf). The viewer uses them so an instruction the engine left out,
+ * such as a landing pad behind `ret`, is not taken for part of the line before
+ * it (REG-UNMAPPED-INSN, bainary-test 0x100007728 → 0x100007718).
+ * @param {ArrayLike<number>} words @param {bigint} baseAddr @returns {bigint[]}
+ */
+export function arm64CodeBreaks(words, baseAddr) {
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] >>> 0;
+    const ends = (w & 0xfc000000) >>> 0 === 0x14000000 // b
+      || (w & 0xfffffc1f) >>> 0 === 0xd61f0000 // br
+      || (w & 0xfffff800) >>> 0 === 0xd61f0800 // braaz, brabz
+      || (w & 0xfffff800) >>> 0 === 0xd71f0800 // braa, brab
+      || (w & 0xfffffc1f) >>> 0 === 0xd65f0000 // ret
+      || w === 0xd65f0bff || w === 0xd65f0fff // retaa, retab
+      || w === 0xd69f03e0 || w === 0xd69f0bff || w === 0xd69f0fff // eret, eretaa, eretab
+      || (w & 0xffe0001f) >>> 0 === 0xd4200000 // brk
+      || (w & 0xffff0000) >>> 0 === 0; // udf
+    if (ends) out.push(baseAddr + BigInt(i * 4));
+  }
+  return out;
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {

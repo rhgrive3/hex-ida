@@ -1,4 +1,5 @@
 #include "hex_ida_passes.hpp"
+#include "ida_message_send.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -302,7 +303,8 @@ __attribute__((noinline)) static bool is_pure_expr(Str e) {
     has_prev = true;
     ++i;
   }
-  if (has_indirect_call(e)) return false;
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (has_indirect_call(e) || hex_ida_msg::has_message_send(e.p, e.n)) return false;
   for (uint32_t i = 0; i < e.n; ) {
     if (!is_ident_start(e.p[i])) { ++i; continue; }
     uint32_t s = i;
@@ -365,6 +367,7 @@ __attribute__((noinline)) static bool is_atom(Str raw) {
 
 __attribute__((noinline)) static bool is_postfix_expr(Str raw) {
   Str s = str_trim(raw);
+  if (s.n > 0 && s.p[0] == '[') return hex_ida_msg::is_whole_message_send(s.p, s.n);
   if (s.n == 0 || !is_ident_start(s.p[0])) return false;
   uint32_t i = 1;
   while (i < s.n && is_word(s.p[i])) ++i;
@@ -1565,6 +1568,13 @@ __attribute__((noinline)) static bool bare_call_impl(Str e, Str* out) {
     s = str_trim({s.p + close + 1u, s.n - static_cast<uint32_t>(close) - 1u});
   }
   if (s.n == 0) return false;
+
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (s.p[0] == '[') {
+    if (!hex_ida_msg::is_whole_message_send(s.p, s.n)) return false;
+    *out = s;
+    return true;
+  }
 
   if (is_ident_start(s.p[0])) {
     uint32_t p = 1u;

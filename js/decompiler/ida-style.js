@@ -21,8 +21,9 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
-import { countCodeBraces, countIdent, isIdentCharCode, matchParen, splitTop } from './ida-style-lex.js';
+import { countCodeBraces, countIdent, hasMessageSend, isIdentCharCode, isWholeMessageSend, matchParen, splitTop } from './ida-style-lex.js';
 import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
+import { hideRepeatedCompareComments } from './ida-compare-comments.js';
 import { cleanupReexecutableLines } from './ida-reexecutable.js';
 import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
@@ -330,6 +331,7 @@ function paren(e) {
 /** `f(x)`, `a[i]`, `(e)` — expressions that bind tighter than any operator. */
 function isPostfixExpr(e) {
   const s = e.trim();
+  if (s[0] === '[') return isWholeMessageSend(s);
   const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s);
   if (!m || KEYWORDS.has(m[0]) || TYPE_WORDS.has(m[0])) return false;
   let rest = s.slice(m[0].length);
@@ -642,7 +644,7 @@ function isPureExpr(e) {
   if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_IS_PURE) !== 0;
   if (/\+\+|--|\bvolatile\b/.test(e)) return false;
   if (/[^=!<>]=(?!=)/.test(e.replace(/[<>!=]=|==/g, '  '))) return false;
-  if (hasIndirectCall(e)) return false;
+  if (hasIndirectCall(e) || hasMessageSend(e)) return false; // REG-IDA-MESSAGE-SEND-IS-CALL
   const callRe = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   let m;
   while ((m = callRe.exec(e)) !== null) {
@@ -663,6 +665,7 @@ function bareCall(e) {
     if (close < 0 || !isTypeName(s.slice(1, close))) break;
     s = s.slice(close + 1).trim();
   }
+  if (s[0] === '[') return isWholeMessageSend(s) ? s : null; // REG-IDA-MESSAGE-SEND-IS-CALL
   const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(s);
   if (m && !KEYWORDS.has(m[1]) && !TYPE_WORDS.has(m[1])) {
     const open = s.indexOf('(');
@@ -2342,7 +2345,6 @@ function isSafeNopStmt(r) {
   return false;
 }
 
-/** Removes self-assignments (`v = v;`), safe NOPs, and unreachable statements after terminators. */
 function isStrictPureDceRhs(rhs) {
   const t = String(rhs ?? '').trim();
   if (!t || !isPureExpr(t) || /__atomic_|__sync_/.test(t)) return false;
@@ -2369,6 +2371,7 @@ function isStraightLineDceStmt(r) {
 
 function hasNonSizeofCallExpr(s) {
   const str = String(s ?? '');
+  if (hasMessageSend(str)) return true;
   const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   let m;
   while ((m = re.exec(str)) !== null) {
@@ -2510,6 +2513,7 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
   }
   if (localScalars.size === 0) return false;
 
+  const hidden = hasHiddenEntry(src);
   const isDeadAfterStraightLine = (fromIdx, varName, ind) => {
     for (let k = fromIdx + 1; k < rs.length; k++) {
       const n = rs[k];
@@ -2517,6 +2521,7 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
       if (n.indent !== ind) return false;
       if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code) || BRACELESS_HEAD_RE.test(n.code)) return false;
       if (n.code.includes('{') || n.code.includes('}')) return false;
+      if (hidden && mayReachHiddenEntry(n)) return false;
       if (/^return\b/.test(n.code)) return countIdent(n.code, varName) === 0;
       if (!isStraightLineDceStmt(n)) return false;
       const na = parseAssign(n.code);
@@ -2634,8 +2639,115 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
   return changed;
 }
 
+/**
+ * True when control can enter the body where the text shows no edge: at an
+ * unresolved indirect branch (`__asm("br x9");`) or an exception landing pad.
+ *
+ * REG-IDA-HIDDEN-ENTRY-CALLS: 0x1012c42e8 of bainary-test reads
+ *   `__asm("br x9"); goto L; ... x0 = sub_1012C4418(a1, x19, a2, a3); goto M;`
+ * where the switch cases carry no label because only `br x9` enters them.
+ * "Unreachable after a jump" removed every case, calls included; they must stay.
+ * The same happened to landing pads (0x100444f74: `sub_1000916C8(x0_1)`).
+ * Test: tests/decompiler/ida-call-conservation.test.mjs.
+ */
+export function hasHiddenEntry(recs) {
+  for (const r of recs) {
+    if (!r || r.removed) continue;
+    if (/^__asm\b/.test(r.code)) {
+      const text = Array.isArray(r.lits) ? unmask(r.code, r.lits) : r.code;
+      if (/^__asm\s*\(\s*"(?:br|braa|brab|braaz|brabz)\b/.test(text)) return true;
+    }
+    if (r.cmt && /Exception landing pads/.test(r.cmt)) return true;
+    if (r.lits?.length && r.lits.some((l) => /^\/\* Exception landing pads/.test(l))) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a dead-value scan must stop at `n` with "maybe read": control can
+ * leave here for a hidden entry, whose reads the scan does not see.
+ *
+ * REG-IDA-HIDDEN-ENTRY-CALLS: in `v = f(a1); return a1; <landing pad> g(v);`
+ * the scan met `return a1;`, called v dead and dropped the assignment, so the
+ * pad passed a v that nothing sets.
+ */
+function mayReachHiddenEntry(n) {
+  return /^(?:return|__asm)\b/.test(n.code) || stmtHasCall(n.code);
+}
+
+/** A call of any form, by the statement's text. */
+function stmtHasCall(code) {
+  if (hasMessageSend(code) || hasIndirectCall(code)) return true;
+  const callRe = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let m;
+  while ((m = callRe.exec(code)) !== null) {
+    if (!KEYWORDS.has(m[1]) && !PURE_HELPERS.has(m[1]) && !TYPE_WORDS.has(m[1])) return true;
+  }
+  return false;
+}
+
+// Value helpers whose bodies the decompiler emits itself (c-output-closure.js).
+const DISCARD_PURE_HELPERS = new Set(['bit_extract', 'bit_insert', 'sext', 'zext', '__arm64_ubfiz', '__arm64_sbfiz', '__arm64_sbfx', '__hex_u32_to_f32', '__hex_u64_to_f64', '__hex_f32_to_u32', '__hex_f64_to_u64']);
+
+/**
+ * A statement that computes a value and throws it away, with no side effect.
+ *
+ * REG-IDA-DISCARDED-PURE-VALUE: 0x1007e011c of bainary-test showed
+ *   `bit_extract(~(sext(t17) ^ 0xFFFFFFFF) & (sext(t17) ^ (sext(t17) - 0)), 31, 1);`
+ * (dead NZCV bits). Only integer operators, literals, plain names and the
+ * emitted value helpers are admitted: a cast, any other call, a message send, a
+ * write, a division, or a memory read (it may fault or be volatile) keeps it.
+ * Test: tests/decompiler/ida-call-conservation.test.mjs.
+ */
+function isDiscardedPureStmt(r) {
+  if (!r || r.blank || r.removed || r.cmt || r.lits?.length || r.kind === 'decl') return false;
+  const code = r.code;
+  if (code.length < 4 || !code.endsWith(');')) return false;
+  const e = code.slice(0, -1);
+  let calls = 0;
+  let operand = false; // the previous token was an operand
+  for (let i = 0; i < e.length;) {
+    const ch = e[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (isIdentCharCode(e.charCodeAt(i))) {
+      if (operand) return false;
+      const s = i;
+      while (i < e.length && isIdentCharCode(e.charCodeAt(i))) i++;
+      operand = true;
+      if (ch >= '0' && ch <= '9') continue;
+      const w = e.slice(s, i);
+      const call = /^\s*\(/.test(e.slice(i));
+      if (KEYWORDS.has(w) || TYPE_WORDS.has(w) || w === '__asm' || (call && !DISCARD_PURE_HELPERS.has(w))) return false;
+      if (call) { calls++; operand = false; }
+      continue;
+    }
+    const nx = e[i + 1] ?? '';
+    if (ch === '(') { if (operand) return false; i++; continue; }
+    if (ch === ')') { if (!operand) return false; i++; continue; }
+    if (ch === '~' || (ch === '!' && nx !== '=')) { if (operand) return false; i++; continue; }
+    if (ch === '-' || ch === '+') {
+      if (nx === ch || nx === '=' || nx === '>') return false;
+      operand = false; i++; continue;
+    }
+    // binary only: a `*` or `&` with no operand on its left reads memory or takes an address
+    if (!operand) return false;
+    let len = 0;
+    if (ch === ',') len = 1;
+    else if (ch === '=' || ch === '!') len = nx === '=' ? 2 : 0;
+    else if (ch === '<' || ch === '>') len = nx === ch || nx === '=' ? 2 : 1;
+    else if (ch === '&' || ch === '|') len = nx === ch ? 2 : 1;
+    else if (ch === '*' || ch === '^') len = 1;
+    if (!len || (ch !== ',' && e[i + len] === '=')) return false;
+    operand = false;
+    i += len;
+  }
+  return operand && calls > 0;
+}
+
+/** Removes self-assignments (`v = v;`), safe NOPs, and unreachable statements after terminators. */
 function eliminateDeadAndNops(rs, { stripVoid = false, body = null, bodyIndent = null } = {}) {
   let changed = false;
+  let hiddenEntry = null;
   const isTerm = (code) => /^(?:return\b|break\s*;|continue\s*;|goto\b)/.test(code);
   for (let i = 0; i < rs.length; i++) {
     const r = rs[i];
@@ -2653,6 +2765,12 @@ function eliminateDeadAndNops(rs, { stripVoid = false, body = null, bodyIndent =
     }
     // Safe NOP statement (`(void)0;`, `(void)(pure);`, ARM64 NOP/HINT/BTI/PAC)
     if (isSafeNopStmt(r) && !afterBraceless && !(afterLabel && (!next || next.code === '}'))) {
+      r.removed = true;
+      changed = true;
+      continue;
+    }
+    // REG-IDA-DISCARDED-PURE-VALUE (display view only)
+    if (stripVoid && isDiscardedPureStmt(r) && !afterBraceless && !(afterLabel && (!next || next.code === '}'))) {
       r.removed = true;
       changed = true;
       continue;
@@ -2735,8 +2853,13 @@ function eliminateDeadAndNops(rs, { stripVoid = false, body = null, bodyIndent =
         j++;
       }
       if (lastBalancedLen > 0 && !hasJumpTarget) {
-        for (let k = 0; k < lastBalancedLen; k++) dead[k].removed = true;
-        changed = true;
+        // REG-IDA-HIDDEN-ENTRY-CALLS: see hasHiddenEntry. Even without a known
+        // hidden entry, a run that calls something is shown, never dropped.
+        if (hiddenEntry === null) hiddenEntry = hasHiddenEntry(body ?? rs);
+        if (!hiddenEntry && !dead.slice(0, lastBalancedLen).some((n) => stmtHasCall(n.code))) {
+          for (let k = 0; k < lastBalancedLen; k++) dead[k].removed = true;
+          changed = true;
+        }
       }
     }
   }
@@ -4763,6 +4886,8 @@ function idaStyleCore(lines, options) {
     }
     return false;
   };
+  let hiddenEntryCache = null;
+  const hiddenEntry = () => (hiddenEntryCache ??= hasHiddenEntry(body));
   /** Local straight-line deadness within the same basic block (sound even with labels/gotos/switches elsewhere). */
   const deadInStraightLine = (rs, idx, name) => {
     const ind = rs[idx].indent;
@@ -4771,6 +4896,7 @@ function idaStyleCore(lines, options) {
       if (n.removed || n.blank) continue;
       if (n.indent !== ind) return false;
       if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) return false;
+      if (hiddenEntry() && mayReachHiddenEntry(n)) return false;
       if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
       if (!isSimpleStmt(n)) return false;
       const a = parseAssign(n.code);
@@ -4806,12 +4932,12 @@ function idaStyleCore(lines, options) {
       }
     }
     if (!anyOther) return true;
-    if (hasControlFlow(rs)) return false;
+    if (hasControlFlow(rs) || hiddenEntry()) return false;
     return scanDead(rs, idx + 1, curRec.indent, name, depth, new Set());
   };
   /** Is `name` overwritten or never read on every path from `rs[j]` (at nesting `ind`)? */
   const scanDead = (rs, j, ind, name, depth, visiting) => {
-    if (depth > 12) return false;
+    if (depth > 12 || hiddenEntry()) return false;
     while (j < rs.length) {
       const n = rs[j];
       if (n.indent < ind) {
@@ -5279,9 +5405,14 @@ function idaStyleCore(lines, options) {
       if (readsMemory(a.rhs) && (!isPureExpr(target) || (ustore && !isPureExpr(ustore[1])))) {
         // Allow pure memory read `v = *p; ... call(pure_args, v);` when all call arguments are pure
         let memIntoCallOk = false;
-        if (pure && !ustore) {
+        if ((pure || target[0] === '[') && !ustore) {
           const bc = bareCall(target);
-          if (bc) {
+          if (bc && bc[0] === '[') {
+            // `[recv sel:v]`: the receiver and every argument must be pure; a call
+            // moved here (next line only, see below) must also not cross a load
+            const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+            if (isPureExpr(inner) && (pure || !readsMemory(inner))) memIntoCallOk = true;
+          } else if (bc) {
             const openP = bc.indexOf('(');
             const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
             if (args.every((x) => isPureExpr(x))) memIntoCallOk = true;
@@ -5300,7 +5431,11 @@ function idaStyleCore(lines, options) {
           const rhsCallee = rhsCall ? /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhsCall)?.[1] : null;
           const isIoCall = rhsCallee && /^(?:printf|fprintf|sprintf|snprintf|puts|putchar|fputs|fwrite|write|perror|__printf_chk)$/.test(rhsCallee);
           const bc = !isIoCall ? bareCall(target) : null;
-          if (bc && n === 1) {
+          if (bc && n === 1 && bc[0] === '[') {
+            // `v = f(a); [v sel:b];` -> `[f(a) sel:b];` when nothing else in the send can observe the move
+            const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+            if (isPureExpr(inner) && !readsMemory(inner) && target.length + a.rhs.length <= 120) callIntoCallOk = true;
+          } else if (bc && n === 1) {
             const openP = bc.indexOf('(');
             const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
             const vArgs = args.filter((x) => countIdent(x, v) > 0);
@@ -6165,6 +6300,7 @@ function idaStyleCore(lines, options) {
           if (n.removed || n.blank) continue;
           if (n.indent !== ind) return false;
           if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) return false;
+          if (hiddenEntry() && mayReachHiddenEntry(n)) return false;
           if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
           if (!isSimpleStmt(n)) return false;
           const a = parseAssign(n.code);
@@ -6602,9 +6738,14 @@ function idaStyleCore(lines, options) {
                     let memOk = true;
                     if (readsMemory(a.rhs) && (!isPureExpr(target) || (ustore && !isPureExpr(ustore[1])))) {
                       memOk = false;
-                      if (pure && !ustore) {
+                      if ((pure || target[0] === '[') && !ustore) {
                         const bc = bareCall(target);
-                        if (bc) {
+                        if (bc && bc[0] === '[') {
+                          // `[recv sel:v]`: the receiver and every argument must be pure; a call
+                          // moved here (next line only, see below) must also not cross a load
+                          const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+                          if (isPureExpr(inner) && (pure || !readsMemory(inner))) memOk = true;
+                        } else if (bc) {
                           const openP = bc.indexOf('(');
                           const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
                           if (args.every((x) => isPureExpr(x))) memOk = true;
@@ -6623,7 +6764,11 @@ function idaStyleCore(lines, options) {
                           const rhsCallee = rhsCall ? /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhsCall)?.[1] : null;
                           const isIoCall = rhsCallee && /^(?:printf|fprintf|sprintf|snprintf|puts|putchar|fputs|fwrite|write|perror|__printf_chk)$/.test(rhsCallee);
                           const bc = !isIoCall ? bareCall(target) : null;
-                          if (bc && n === 1) {
+                          if (bc && n === 1 && bc[0] === '[') {
+                            // `v = f(a); [v sel:b];` -> `[f(a) sel:b];` when nothing else in the send can observe the move
+                            const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+                            if (isPureExpr(inner) && !readsMemory(inner) && target.length + a.rhs.length <= 120) callOk = true;
+                          } else if (bc && n === 1) {
                             const openP = bc.indexOf('(');
                             const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
                             const vArgs = args.filter((x) => countIdent(x, v) > 0);
@@ -9855,6 +10000,7 @@ function idaStyleCore(lines, options) {
         if (n.indent !== ind) return false;
         if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) return false;
         if (n.code.includes('{') || n.code.includes('}')) return false;
+        if (hiddenEntry() && mayReachHiddenEntry(n)) return false;
         if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
         if (!isSimpleStmt(n)) return false;
         const ap = parseAssign(n.code);
@@ -17153,6 +17299,8 @@ function idaStyleLinesOnCalls(lines, options) {
     // A translation unit may hold helper functions before the one asked for:
     // each function is rewritten on its own, never as one body.
     // standard POSIX calls get their real argument count first (`fork(x0, x1)` -> `fork()`)
+    const inputLines = lines;
+    if (options.reexecutable !== true) lines = hideRepeatedCompareComments(lines);
     const usesObj = lines.some((x) => x !== null && typeof x === 'object');
     const indentUnitAll = usesObj ? 4 : detectIndentUnit(lines);
     const recsAll = lines.map((l) => recFromLine(l, indentUnitAll));
@@ -17176,7 +17324,7 @@ function idaStyleLinesOnCalls(lines, options) {
       }
       if (globalTypes.size) options = { ...options, globalTypes };
     }
-    let applied = false;
+    let applied = lines !== inputLines;
     // Helper functions emitted before the one being read (`static` bodies kept
     // for recompilation) are folded into one line, as IDA shows one function.
     // They are rewritten first, so the unit-wide pass still sees their types.
