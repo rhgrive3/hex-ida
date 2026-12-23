@@ -2599,7 +2599,8 @@ uint32_t joined_copy_cursor(const SsaFunction& fn) {
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
-                                     bool plan_guard_copy, const ErrorTransfer* transfer) {
+                                     bool plan_guard_copy, const ErrorTransfer* transfer,
+                                     const Arm64CalleeReads* callee_reads, uint32_t callee_reads_count) {
   if (!out) return HEX_ERR_INVALID_ARG;
   if (work) *work = SsaCallAbiWorkStats{};
   // #10016, test_reuse_call_table_for_leaf. Clear all per-function
@@ -3096,13 +3097,26 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       // G9: do not invent an argument count or return shape.
       s.partial = true;
+      // REG-CALLEE-READS (test_callee_reads_resolve_unknown_arguments):
+      // `mov x2,x0; bl T` leaves X1 undefined after an earlier call. When the
+      // code of T proves that it never reads X1, X8, V0-V7 or its caller's
+      // stack, there is nothing unknown to report. Without that proof every
+      // gap stays reported. A tail branch also hands over the caller's stack.
+      if (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) {
+        if (const Arm64CalleeReads* r = find_callee_reads(callee_reads, callee_reads_count, ins.imm)) {
+          s.callee_unread_gp = static_cast<uint8_t>(~r->reads & 0xFFu);
+          s.callee_unread_x8 = r->never_reads_gp(8u);
+          s.callee_unread_vec = r->never_reads_vec_args();
+          s.callee_unread_stack = !r->stack;
+        }
+      }
       // GP and FP/SIMD banks overflow independently. Aggregates can spill
       // before a bank is full: a two-register GP aggregate with only x7
       // left, or a four-member HFA/HVA with only v5..v7 left.
       // Guessed arguments are emitted as a GP prefix and then an FP prefix.
       const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
       if (snap && !(resolved && proto.has_return && !proto.caller_inferred))
-        s.indirect_result_unknown = reads_indirect_result(fn, scratch, *snap, i);
+        s.indirect_result_unknown = !s.callee_unread_x8 && reads_indirect_result(fn, scratch, *snap, i);
       const bool valid_args = snap &&
           (ins.call_arg_cnt == 0u ||
            (fn.call_args && ins.call_arg_off <= fn.num_call_args &&
@@ -3480,7 +3494,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // For a direct self-recursive call where fn provably never reads or escapes
       // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
       const bool proven_zero_stack_self_call =
-          self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr;
+          s.callee_unread_stack ||
+          (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr);
       uint32_t frame_bytes = 0u;
       bool mirror_guard = false;
       bool used_d1 = false;
@@ -3631,7 +3646,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       auto& site = sites[j];
       const auto& ins = fn.insts[site.call_inst_id];
       if (site.has_proto || site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes ||
-          (ins.op != OP_CALL && ins.op != OP_ICALL) ||
+          (ins.op != OP_CALL && ins.op != OP_ICALL) || site.callee_unread_stack ||
           (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr)) continue;
       const auto id = site.call_inst_id;
       const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);

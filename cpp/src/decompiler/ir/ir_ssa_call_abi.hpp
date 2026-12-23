@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "decompiler/ir/arm64_callee_reads.hpp"
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/ir/ir_core.hpp"
@@ -186,6 +187,11 @@ struct SsaCallSite {
   uint32_t resume_vec_vals[8];     // SSA inst ids for bits set in resume_vec_mask.
   uint8_t resume_extra_gp_mask;    // Generalized resumable frame: reloaded entry X0..X7 lanes past gp_cnt.
   uint32_t resume_extra_gp_vals[8];// SSA inst ids for bits set in resume_extra_gp_mask.
+  // Proven from the machine code of a direct callee (analyze_arm64_callee_reads).
+  uint8_t callee_unread_gp;     // X0..X7 that the callee never reads.
+  bool callee_unread_x8;        // No indirect result pointer.
+  bool callee_unread_vec;       // V0..V7 are never read.
+  bool callee_unread_stack;     // No stack arguments.
 };
 
 struct SsaCallBridgeOverrides {
@@ -272,7 +278,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                      SsaCallAbiTable* out,
                                      SsaCallAbiWorkStats* work = nullptr,
                                      bool plan_guard_copy = true,
-                                     const ErrorTransfer* transfer = nullptr);
+                                     const ErrorTransfer* transfer = nullptr,
+                                     const Arm64CalleeReads* callee_reads = nullptr,
+                                     uint32_t callee_reads_count = 0u);
 
 // Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
 // with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, resolved

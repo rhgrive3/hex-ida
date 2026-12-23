@@ -279,6 +279,7 @@ static hex::decompiler::AbiProfile g_default_abi_profile{};
 
 void reset_shared_scratch_arena() {
   g_default_decomp_session.rodata = {};
+  g_default_decomp_session.callee_code.count = 0u;
   g_scratch_arena.reset();
 }
 
@@ -294,6 +295,7 @@ void clear_last_output() {
 
 void bind_all_subsystems() {
   g_default_decomp_session.rodata = {};
+  g_default_decomp_session.callee_code.count = 0u;
   hex::identity::bind_global_arena_ptr(&g_scratch_arena);
   hex::identity::set_scratch_reset_hook(&reset_shared_scratch_arena);
   hex::binary::bind_global_arenas(&g_image_arena, &g_scratch_arena);
@@ -672,6 +674,43 @@ void hex_engine_decompile_set_rodata_slice(
 HEX_WASM_EXPORT("hex_engine_decompile_clear_rodata_slice")
 void hex_engine_decompile_clear_rodata_slice(void) {
   g_default_decomp_session.rodata = {};
+}
+
+HEX_WASM_EXPORT("hex_engine_callee_code_map")
+HexStatus hex_engine_callee_code_map(uint32_t va_lo, uint32_t va_hi, const uint32_t* words, uint32_t count) {
+  ensure_initialized();
+  auto& code = g_default_decomp_session.callee_code;
+  const uint64_t va = va_lo | (static_cast<uint64_t>(va_hi) << 32u);
+  const uintptr_t start = reinterpret_cast<uintptr_t>(g_scratch_arena.base());
+  const uintptr_t p = reinterpret_cast<uintptr_t>(words);
+  if (!words || !count || (va & 3u) || (p & 3u) || count > g_scratch_arena.used() / 4u ||
+      va > UINT64_MAX - (4ULL * count - 1ULL) || p < start ||
+      p - start > g_scratch_arena.used() - 4u * static_cast<size_t>(count)) return HEX_ERR_INVALID_ARG;
+  if (code.count == hex::decompiler::CalleeCode::kMaxRegions) return HEX_ERR_RESOURCE_LIMIT;
+  code.regions[code.count++] = {va, words, count};
+  return HEX_OK;
+}
+
+HEX_WASM_EXPORT("hex_engine_callee_code_clear")
+void hex_engine_callee_code_clear(void) { g_default_decomp_session.callee_code.count = 0u; }
+
+HEX_WASM_EXPORT("hex_engine_callee_code_missing")
+uint32_t hex_engine_callee_code_missing(
+    const uint32_t* words, uint32_t word_count, uint32_t base_lo, uint32_t base_hi, uint64_t* out, uint32_t cap) {
+  ensure_initialized();
+  if (!words || !word_count || word_count > HEX_ENGINE_MAX_DECOMP_WORDS || !out || !cap) return 0u;
+  hex::ArenaScope scope(g_scratch_arena);
+  constexpr uint32_t kMaxTargets = 1024u;
+  auto* targets = g_scratch_arena.alloc<uint64_t>(kMaxTargets);
+  auto* reads = g_scratch_arena.alloc<hex::decompiler::ir::Arm64CalleeReads>(kMaxTargets);
+  if (!targets || !reads) return 0u;
+  const uint64_t base = base_lo | (static_cast<uint64_t>(base_hi) << 32u);
+  const uint32_t n = hex::decompiler::ir::collect_arm64_direct_targets(words, word_count, base, targets, kMaxTargets);
+  const auto& code = g_default_decomp_session.callee_code;
+  uint32_t missing = 0u;
+  if (hex::decompiler::ir::analyze_arm64_callee_reads(
+          g_scratch_arena, code.regions, code.count, targets, n, reads, out, cap, &missing) != HEX_OK) return 0u;
+  return missing;
 }
 
 HEX_WASM_EXPORT("hex_engine_rewrite_typed_pointers_c")

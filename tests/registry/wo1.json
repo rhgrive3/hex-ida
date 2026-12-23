@@ -546,6 +546,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_callee_reads_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_decompile_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

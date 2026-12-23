@@ -379,6 +379,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     const hex::decompiler::AbiProfile* session_abi,
     hex::decompiler::WorkBudget* session_budget,
     hex::decompiler::RodataSlice* rodata,
+    const hex::decompiler::CalleeCode* callee_code,
     hex::Arena& emit_arena,
     hex::Arena* scratch_arena,
     const char** out_text,
@@ -468,8 +469,37 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
 
   if (scratch_arena && scratch_arena != &emit_arena) {
     hex::ArenaScope scratch_scope(*scratch_arena);
+    if (callee_code && callee_code->count) {
+      constexpr uint32_t kMaxTargets = 1024u;
+      auto* targets = scratch_arena->alloc<uint64_t>(kMaxTargets);
+      auto* reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(kMaxTargets);
+      if (targets && reads) {
+        const uint32_t n = hex::decompiler::ir::collect_arm64_direct_targets(
+            words, word_count, base_addr, targets, kMaxTargets);
+        if (hex::decompiler::ir::analyze_arm64_callee_reads(
+                *scratch_arena, callee_code->regions, callee_code->count, targets, n, reads,
+                nullptr, 0u, nullptr) == HEX_OK) {
+          v2_in.callee_reads = reads;
+          v2_in.callee_reads_count = n;
+        }
+      }
+    }
+    const hex::decompiler::WorkBudget budget_before = session_budget ? *session_budget : hex::decompiler::WorkBudget{};
     v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
         emit_arena, *scratch_arena, v2_in, &v2_res);
+    // REG-CALLEE-READS: some Recompile transfer plans (resumable frames,
+    // register-bank bridges) forward every register and start from a call that
+    // is still marked unknown. They do not need the proof, so a function they
+    // accept must not be lost by supplying it.
+    if (v2_st == HEX_ERR_UNSUPPORTED && v2_in.callee_reads) {
+      emit_arena.restore(emit_mark);
+      if (session_budget) *session_budget = budget_before;
+      v2_in.callee_reads = nullptr;
+      v2_in.callee_reads_count = 0u;
+      v2_res = {};
+      v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+          emit_arena, *scratch_arena, v2_in, &v2_res);
+    }
   } else {
     // Disjoint sub-arena fallback when caller did not supply a separate scratch arena:
     // decompile_arm64_ir_v2 uses ArenaScope on scratch_arena while persisting results in out_arena.
@@ -677,6 +707,7 @@ HexStatus try_emit_arm64_ir_pipeline_session(
   const HexStatus st = try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
       session.emit_flags, session.uctx, session.til, session.abi, &session.budget, &session.rodata,
+      &session.callee_code,
       *session.emit, session.scratch,
       &txt, &txt_len, &lm, &lm_cnt, &uctx_applied, &loss_flags);
   if (st == HEX_OK && txt && txt_len > 0u) {
@@ -705,7 +736,7 @@ HexStatus try_emit_arm64_ir_pipeline(
     uint32_t* out_linemap_count) {
   return try_emit_arm64_ir_pipeline_impl(
       words, word_count, base_addr, func_name_utf8, func_name_len,
-      emit_flags, nullptr, nullptr, nullptr, nullptr, nullptr,
+      emit_flags, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
       emit_arena, g_ir_scratch_arena,
       out_text, out_text_len, out_linemap, out_linemap_count, nullptr, nullptr);
 }

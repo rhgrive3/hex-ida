@@ -55,6 +55,9 @@ struct IrV2Inputs {
   void* read_mem_user = nullptr;
   IrV2OutputIntent output_intent = IrV2OutputIntent::Display;
   const ErrorTransfer* error_transfer = nullptr;
+  // Proven register/stack uses of direct callees, or null when unavailable.
+  const Arm64CalleeReads* callee_reads = nullptr;
+  uint32_t callee_reads_count = 0u;
 };
 
 struct IrV2Result {

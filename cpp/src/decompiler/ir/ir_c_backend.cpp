@@ -2641,7 +2641,9 @@ struct LoweringCtx {
     if (stack_unknown) record_gap(kCExprFlagUnknownStackArgs);
     // #10016 (test_display_narrowed_unprototyped_wide_simd_arg): also annotate
     // unprototyped calls whose 128-bit vector arg narrowed during C lowering.
-    if (simd_unknown || narrowed_wide_simd) record_gap(kCExprFlagUnknownSimdArg);
+    // REG-CALLEE-READS: V0-V7 that the callee provably ignores are not arguments.
+    if ((simd_unknown || narrowed_wide_simd) && !(site && site->callee_unread_vec))
+      record_gap(kCExprFlagUnknownSimdArg);
     return call;
   }
 
@@ -3049,6 +3051,14 @@ struct LoweringCtx {
             // a literal zero. Preserve its bank and position for Display.
             // See test_unprototyped_args_preserve_aligned_register_hole.
             arg_src[argc] = kNoVal;
+            // REG-CALLEE-READS: only a register the callee provably never
+            // reads may take an arbitrary value. It keeps the later
+            // arguments in their registers.
+            if ((self_gp_slot || has_later_gp) && k < 8u && site &&
+                ((site->callee_unread_gp >> k) & 1u) != 0u) {
+              arg_buf[argc++] = builder->make_const_int(0u, CType::u(64u), false, false, ins.pc, ins.block);
+              continue;
+            }
             const CType hole_type = (self_gp_slot || has_later_gp) ? CType::u(64u) : CType::f(later_fp_width);
             // #10016: keep each unknown input explicit and typed. The
             // two FP views can occur at different calls in one function.

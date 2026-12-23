@@ -1,0 +1,928 @@
+#include "decompiler/ir/arm64_callee_reads.hpp"
+
+namespace hex::decompiler::ir {
+
+namespace {
+
+constexpr uint64_t kAllVec = 0xFFFFFFFF00000000ULL;
+constexpr uint64_t kAllGp = 0x7FFFFFFFULL;
+constexpr uint64_t kAll = kAllVec | kAllGp;
+// X19-X29 and D8-D15 (bits 40..47).
+constexpr uint64_t kCalleeSaved = 0x3FF80000ULL | 0x0000FF0000000000ULL;
+// Entry registers a C prototype can supply, and the return address.
+constexpr uint64_t kPassed = 0x1FFULL | (1ULL << 30u) | (0xFFULL << 32u);
+
+constexpr uint32_t kMaxNodes = 1024u;
+constexpr uint32_t kMaxEdges = 8192u;
+constexpr uint32_t kMaxLeaders = 2048u;
+constexpr uint32_t kMaxInsnsPerNode = 16384u;
+constexpr uint32_t kMaxTotalSteps = 2000000u;
+
+constexpr int32_t kNotStack = INT32_MIN;         // not derived from the entry SP
+constexpr int32_t kUnknownStack = INT32_MIN + 1; // derived, offset unknown
+
+constexpr int32_t kNoExit = INT32_MIN + 2;        // no return seen yet
+constexpr int32_t kUnbounded = INT32_MAX;        // stack_hi: extent not established
+
+inline uint64_t gp(uint32_t r) { return r < 31u ? 1ULL << r : 0ULL; }
+inline uint64_t vec(uint32_t r) { return 1ULL << (32u + (r & 31u)); }
+
+struct Node {
+  uint64_t target;
+  uint64_t reads;    // grows
+  uint64_t written;  // registers defined on every path to a return; shrinks
+  uint64_t clobbers; // callee-saved registers not restored at a return; grows
+  int32_t sp_exit;   // SP change at the returns; kUnknownStack is the top
+  int32_t stack_hi;  // bytes read above the entry SP; 0 = none; grows
+  bool queued;
+};
+
+struct Edge {
+  uint32_t callee;
+  uint32_t caller;
+};
+
+struct State {
+  uint64_t written;
+  uint64_t clobbers;
+  int32_t sp;
+  int32_t off[31];
+};
+
+struct Leader {
+  uint64_t pc;
+  State in;
+  bool reached;
+  bool queued;
+  bool returns;       // Some path from here ends in a conforming return.
+  uint32_t succ[2];
+  uint64_t unpassed;  // Entry registers outside kPassed read in this block.
+};
+
+struct Ctx {
+  hex::Arena* scratch;
+  const Arm64CodeRegion* regions;
+  uint32_t region_count;
+  Node* nodes;
+  uint32_t node_count;
+  uint32_t* node_hash;  // 2 * kMaxNodes, index + 1
+  Edge* edges;
+  uint32_t edge_count;
+  uint32_t* queue;
+  uint32_t head, tail;
+  uint64_t* missing;
+  uint32_t missing_cap;
+  uint32_t missing_count;
+  uint32_t steps;
+  mutable uint32_t last_region;
+};
+
+bool fetch(const Ctx& c, uint64_t pc, uint32_t* w) {
+  if ((pc & 3u) != 0u) return false;
+  for (uint32_t k = 0u; k < c.region_count; ++k) {
+    // Start at the region of the previous fetch; code is mostly sequential.
+    const uint32_t i = (c.last_region + k) % c.region_count;
+    const Arm64CodeRegion& r = c.regions[i];
+    if (pc < r.va || ((r.va & 3u) != 0u)) continue;
+    const uint64_t idx = (pc - r.va) >> 2u;
+    if (idx < r.count) {
+      *w = r.words[idx];
+      c.last_region = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+void note_missing(Ctx& c, uint64_t pc) {
+  for (uint32_t i = 0u; i < c.missing_count; ++i)
+    if (c.missing[i] == pc) return;
+  if (c.missing_count < c.missing_cap) c.missing[c.missing_count++] = pc;
+}
+
+void enqueue(Ctx& c, uint32_t n) {
+  if (c.nodes[n].queued) return;
+  c.nodes[n].queued = true;
+  c.queue[c.tail] = n;
+  c.tail = (c.tail + 1u) % (kMaxNodes + 1u);
+}
+
+uint32_t node_for(Ctx& c, uint64_t target) {
+  uint32_t h = static_cast<uint32_t>((target >> 2u) * 0x9E3779B1u) % (2u * kMaxNodes);
+  while (c.node_hash[h] != 0u) {
+    const uint32_t i = c.node_hash[h] - 1u;
+    if (c.nodes[i].target == target) return i;
+    h = (h + 1u) % (2u * kMaxNodes);
+  }
+  if (c.node_count == kMaxNodes) return UINT32_MAX;
+  const uint32_t i = c.node_count++;
+  c.nodes[i] = Node{target, 0u, kAll, 0u, kNoExit, 0, false};
+  c.node_hash[h] = i + 1u;
+  enqueue(c, i);
+  return i;
+}
+
+inline int32_t shifted(int32_t base, int64_t delta) {
+  if (base == kNotStack || base == kUnknownStack) return base;
+  const int64_t v = static_cast<int64_t>(base) + delta;
+  return v > 0x3FFFFFFF || v < -0x3FFFFFFF ? kUnknownStack : static_cast<int32_t>(v);
+}
+
+inline bool is_cond_branch(DecKind k) {
+  return k == DEC_B_COND || k == DEC_CBZ || k == DEC_CBNZ || k == DEC_TBZ || k == DEC_TBNZ;
+}
+
+inline bool is_authenticated(const DecInsn& d, uint8_t a, uint8_t b, uint8_t c, uint8_t e) {
+  return d.kind == DEC_PAC && (d.subop == a || d.subop == b || d.subop == c || d.subop == e);
+}
+
+inline bool is_indirect_call(const DecInsn& d) {
+  return d.kind == DEC_BLR || is_authenticated(d, PAC_BLRAA, PAC_BLRAB, PAC_BLRAAZ, PAC_BLRABZ);
+}
+inline bool is_indirect_jump(const DecInsn& d) {
+  return d.kind == DEC_BR || is_authenticated(d, PAC_BRAA, PAC_BRAB, PAC_BRAAZ, PAC_BRABZ);
+}
+inline bool is_return(const DecInsn& d) {
+  return d.kind == DEC_RET || is_authenticated(d, PAC_RETAA, PAC_RETAB, PAC_RETAA, PAC_RETAB);
+}
+
+// Number of bytes a load/store accesses, or 0 when not established.
+uint32_t access_bytes(uint32_t w, const DecInsn& d) {
+  switch (d.kind) {
+    case DEC_LDP:
+    case DEC_STP: {
+      const uint32_t opc = w >> 30u;
+      if (((w >> 26u) & 1u) != 0u) return opc < 3u ? 8u << opc : 0u;
+      return opc == 2u ? 16u : 8u;
+    }
+    case DEC_MEM_LOAD:
+    case DEC_MEM_STORE:
+      return ((w >> 26u) & 1u) != 0u && ((w >> 23u) & 1u) != 0u ? 16u : 1u << (w >> 30u);
+    default:
+      return 0u;
+  }
+}
+
+// One pass over a callee body with the current callee summaries.
+struct BodyWalk {
+  Ctx& c;
+  Leader* leaders;
+  uint32_t leader_count = 0u;
+  uint32_t* hash;  // 2 * kMaxLeaders
+  uint32_t* work;
+  uint32_t work_head = 0u, work_tail = 0u;
+  uint64_t reads = 0u;
+  uint32_t current = 0u;  // Leader being walked.
+  uint64_t exit_written = kAll;
+  uint64_t exit_clobbers = 0u;
+  int32_t exit_sp = kNoExit;
+  bool exit_conforms = false;
+  int32_t save_off[64];  // entry-SP offset of a saved callee-saved register
+  int32_t stack_hi = 0;
+  bool failed = false;
+
+  uint32_t find(uint64_t pc, bool add) {
+    uint32_t h = static_cast<uint32_t>((pc >> 2u) * 0x9E3779B1u) % (2u * kMaxLeaders);
+    while (hash[h] != 0u) {
+      if (leaders[hash[h] - 1u].pc == pc) return hash[h] - 1u;
+      h = (h + 1u) % (2u * kMaxLeaders);
+    }
+    if (!add || leader_count == kMaxLeaders) return UINT32_MAX;
+    leaders[leader_count].pc = pc;
+    leaders[leader_count].reached = false;
+    leaders[leader_count].queued = false;
+    leaders[leader_count].returns = false;
+    leaders[leader_count].succ[0] = leaders[leader_count].succ[1] = UINT32_MAX;
+    leaders[leader_count].unpassed = 0u;
+    hash[h] = leader_count + 1u;
+    return leader_count++;
+  }
+
+  void push(uint32_t l) {
+    if (leaders[l].queued) return;
+    leaders[l].queued = true;
+    work[work_tail] = l;
+    work_tail = (work_tail + 1u) % (kMaxLeaders + 1u);
+  }
+
+  void flow(uint64_t pc, const State& s) {
+    const uint32_t l = find(pc, false);
+    if (l == UINT32_MAX) {
+      failed = true;
+      return;
+    }
+    Leader& from = leaders[current];
+    if (from.succ[0] == UINT32_MAX || from.succ[0] == l) from.succ[0] = l;
+    else from.succ[1] = l;
+    Leader& t = leaders[l];
+    if (!t.reached) {
+      t.in = s;
+      t.reached = true;
+      push(l);
+      return;
+    }
+    bool changed = false;
+    const uint64_t w = t.in.written & s.written;
+    if (w != t.in.written) {
+      t.in.written = w;
+      changed = true;
+    }
+    if ((s.clobbers & ~t.in.clobbers) != 0u) {
+      t.in.clobbers |= s.clobbers;
+      changed = true;
+    }
+    auto join = [&](int32_t& a, int32_t b) {
+      if (a == b || a == kUnknownStack) return;
+      a = kUnknownStack;
+      changed = true;
+    };
+    join(t.in.sp, s.sp);
+    for (uint32_t r = 0u; r < 31u; ++r) join(t.in.off[r], s.off[r]);
+    if (changed) push(l);
+  }
+
+  void stack_unbounded() { stack_hi = kUnbounded; }
+
+  // Entry-stack bytes reached by an access of `bytes` at base + disp.
+  void touch(int32_t base, int64_t disp, uint32_t bytes) {
+    if (base == kNotStack) return;
+    if (base == kUnknownStack || bytes == 0u) return stack_unbounded();
+    const int64_t hi = static_cast<int64_t>(base) + disp + bytes;
+    if (hi <= stack_hi) return;
+    stack_hi = hi >= kUnbounded ? kUnbounded : static_cast<int32_t>(hi);
+  }
+
+  // `s.sp` is the callee's entry SP. A callee with a bounded extent reads our
+  // incoming stack only if that extent passes our own frame; an outlined
+  // `ldr x0,[sp,#0x100]; ret` can. An unbounded one follows AAPCS64 and
+  // reads the arguments its caller stored, which lie in our frame if we have one.
+  void apply_callee(State& s, const Node& n) {
+    reads |= n.reads & ~s.written;
+    // An outlined `ldr x0,[x29,#16]; ret` reaches our incoming stack.
+    for (uint32_t r = 19u; r < 30u; ++r)
+      if (((n.reads >> r) & 1ULL) && s.off[r] != kNotStack) stack_unbounded();
+    s.written |= n.written;
+    s.clobbers |= n.clobbers;
+    if (n.stack_hi == kUnbounded) {
+      if (s.sp == kUnknownStack || s.sp >= 0) stack_unbounded();
+    } else if (n.stack_hi > 0) {
+      touch(s.sp, 0, static_cast<uint32_t>(n.stack_hi));
+    }
+    if (n.sp_exit == kUnknownStack) s.sp = kUnknownStack;
+    else if (n.sp_exit != kNoExit) s.sp = shifted(s.sp, n.sp_exit);
+    for (uint32_t r = 0u; r < 31u; ++r) {
+      const uint64_t b = 1ULL << r;
+      if (((b & kCalleeSaved) ? n.clobbers : n.written) & b) s.off[r] = kNotStack;
+    }
+  }
+
+  // Registers that no prototype passes mark a fragment. After a call that
+  // does not return, a landing pad (`mov x0,x20; bl _Unwind_Resume`) seems to read
+  // them too, so with a proper return only blocks leading to it are asked.
+  uint64_t unpassed_reads() {
+    if (exit_conforms) {
+      for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t l = leader_count; l-- > 0u;) {
+          Leader& t = leaders[l];
+          if (t.returns) continue;
+          for (uint32_t n : t.succ)
+            if (n != UINT32_MAX && leaders[n].returns) t.returns = changed = true;
+        }
+      }
+    }
+    uint64_t out = 0u;
+    for (uint32_t l = 0u; l < leader_count; ++l)
+      if (!exit_conforms || leaders[l].returns) out |= leaders[l].unpassed;
+    return out;
+  }
+
+  // Code after a call that never returns runs on into the next function, whose
+  // epilogue does not match our frame. Where another path returns properly,
+  // such an unbalanced return is not one of ours. Its reads still count.
+  void leave(const State& s) {
+    const bool conforms = s.sp == 0 && s.clobbers == 0u;
+    if (conforms) leaders[current].returns = true;
+    if (exit_conforms && !conforms) return;
+    if (conforms && !exit_conforms) {
+      exit_conforms = true;
+      exit_written = kAll;
+      exit_clobbers = 0u;
+      exit_sp = kNoExit;
+    }
+    exit_written &= s.written;
+    exit_clobbers |= s.clobbers;
+    if (exit_sp == kNoExit) exit_sp = s.sp;
+    else if (exit_sp != s.sp) exit_sp = kUnknownStack;
+  }
+
+  // Moves callee-saved registers between their entry value and its spill slot.
+  // A spill is no use of the caller's value, and only a reload from the same
+  // slot undoes a clobber.
+  uint64_t spill_or_reload(State& s, uint32_t reg, int32_t at, bool load) {
+    const uint64_t b = 1ULL << reg;
+    if (at == kNotStack || at == kUnknownStack || at >= 0) return load ? b & kCalleeSaved : 0u;
+    if (load) {
+      for (uint32_t r = 19u; r < 48u; ++r)
+        if (r != reg && ((kCalleeSaved >> r) & 1ULL) && save_off[r] == at) reads |= 1ULL << r;
+      return save_off[reg] == at ? 0u : b & kCalleeSaved;
+    }
+    if ((b & kCalleeSaved) && !(s.written & b)) {
+      if (save_off[reg] == kNotStack) save_off[reg] = at;
+      return save_off[reg] == at ? b : 0u;
+    }
+    return 0u;
+  }
+};
+
+// A pointer below the entry SP refers to a local object of this callee. Code
+// compiled from C cannot reach another object from it, so passing or storing
+// one does not expose the incoming arguments. A frame address that only an
+// address computation splits (ADD X8,SP,#0x2000; LDR X0,[X8,#0x100]) is
+// followed through State::off.
+void step(BodyWalk& bw, State& s, uint32_t w, const DecInsn& d) {
+  const uint32_t rd = w & 31u, rn = (w >> 5u) & 31u, rm = (w >> 16u) & 31u;
+  const Arm64RegEffects e = arm64_reg_effects(w, d);
+  uint64_t entry_reads = e.reads & ~s.written;
+  uint64_t clobbers = e.may_write & kCalleeSaved;
+  const bool pair = d.kind == DEC_LDP || d.kind == DEC_STP;
+  if ((pair || d.kind == DEC_MEM_LOAD || d.kind == DEC_MEM_STORE) && d.addr_mode != ADDR_REG_OFFSET) {
+    const bool load = d.kind == DEC_LDP || d.kind == DEC_MEM_LOAD;
+    const bool fp = ((w >> 26u) & 1u) != 0u;
+    const uint32_t bytes = access_bytes(w, d) / (pair ? 2u : 1u);
+    const bool post = d.addr_mode == ADDR_POST_INDEX;
+    const uint32_t regs[2] = {rd, (w >> 10u) & 31u};
+    uint64_t saved = 0u, restored = 0u;
+    for (uint32_t k = 0u; k < (pair ? 2u : 1u); ++k) {
+      if (!fp && regs[k] == 31u) continue;
+      const uint32_t reg = regs[k] + (fp ? 32u : 0u);
+      // AAPCS64 preserves only D8-D15, so an 8-byte slot is complete.
+      const int32_t at = bytes == 8u
+          ? shifted(rn == 31u ? s.sp : s.off[rn], (post ? 0 : d.imm_s) + 8 * static_cast<int64_t>(k)) : kNotStack;
+      const uint64_t bit = bw.spill_or_reload(s, reg, at, load);
+      if (load) restored |= bit ? 0u : 1ULL << reg;
+      else saved |= bit;
+    }
+    // A stored address register is also a use.
+    entry_reads &= ~saved | gp(rn);
+    clobbers &= ~restored;
+    if (load) s.clobbers &= ~(restored & kCalleeSaved);
+  }
+  bw.reads |= entry_reads;
+  s.clobbers |= clobbers;
+
+  auto base_of = [&](uint32_t r) { return r == 31u ? s.sp : s.off[r]; };
+  auto set_reg = [&](uint32_t r, int32_t v, bool sp_form) {
+    if (r == 31u) {
+      if (sp_form) s.sp = v;
+      return;
+    }
+    s.off[r] = v;
+    // A new address at or above the entry SP can be used by anything.
+    if (v == kUnknownStack || (v != kNotStack && v >= 0)) {
+      if (r != 29u) bw.stack_unbounded();
+    }
+  };
+
+  switch (d.kind) {
+    case DEC_ADD_IMM:
+    case DEC_SUB_IMM:
+    case DEC_SP_ADD_IMM:
+    case DEC_FP_FROM_SP:
+    case DEC_SP_FROM_FP: {
+      const int64_t imm = static_cast<int64_t>((w >> 10u) & 0xFFFu) << (((w >> 22u) & 1u) ? 12u : 0u);
+      const bool sub = ((w >> 30u) & 1u) != 0u;
+      const bool is64 = (w >> 31u) != 0u;
+      const bool sets_flags = ((w >> 29u) & 1u) != 0u;
+      int32_t v = shifted(base_of(rn), sub ? -imm : imm);
+      if (!is64 && v != kNotStack) v = kUnknownStack;
+      set_reg(rd, v, !sets_flags);
+      break;
+    }
+    case DEC_LOGIC_REG: {
+      // MOV Xd,Xm keeps the offset. Any other use of a frame address (for
+      // example alignment by AND) loses it.
+      const bool mov = (w & 0xFFE0FFE0u) == 0xAA0003E0u;
+      const int32_t m = rm == 31u ? kNotStack : s.off[rm];
+      const int32_t n = rn == 31u ? kNotStack : s.off[rn];
+      set_reg(rd, mov ? m : (m != kNotStack || n != kNotStack) ? kUnknownStack : kNotStack, false);
+      break;
+    }
+    case DEC_LOGIC_IMM: {
+      // AND SP,X9,#-16 aligns down. The result is unknown but not above X9.
+      const bool to_sp = ((w >> 29u) & 3u) != 3u;
+      const int32_t n = rn == 31u ? kNotStack : s.off[rn];
+      set_reg(rd, n != kNotStack ? kUnknownStack : to_sp && rd == 31u ? kUnknownStack : kNotStack, to_sp);
+      break;
+    }
+    case DEC_ADD_REG:
+    case DEC_SUB_REG:
+    case DEC_ADD_EXT:
+    case DEC_SUB_EXT: {
+      const bool ext = d.kind == DEC_ADD_EXT || d.kind == DEC_SUB_EXT;
+      const int32_t n = rn == 31u ? (ext ? s.sp : kNotStack) : s.off[rn];
+      const int32_t m = rm == 31u ? kNotStack : s.off[rm];
+      const bool sets_flags = ((w >> 29u) & 1u) != 0u;
+      set_reg(rd, n != kNotStack || m != kNotStack ? kUnknownStack : kNotStack, ext && !sets_flags);
+      break;
+    }
+    case DEC_MEM_LOAD:
+    case DEC_MEM_STORE:
+    case DEC_LDP:
+    case DEC_STP: {
+      const uint32_t bytes = access_bytes(w, d);
+      const int32_t base = base_of(rn);
+      const bool post = d.addr_mode == ADDR_POST_INDEX;
+      const bool pre = d.addr_mode == ADDR_PRE_INDEX;
+      if (d.addr_mode == ADDR_REG_OFFSET) {
+        if (base != kNotStack) bw.stack_unbounded();
+        if (rm != 31u && s.off[rm] != kNotStack) bw.stack_unbounded();
+      } else {
+        bw.touch(base, post ? 0 : d.imm_s, bytes);
+      }
+      for (uint32_t r = 0u; r < 31u; ++r)
+        if ((e.writes >> r) & 1ULL) s.off[r] = kNotStack;
+      if (post || pre) {
+        const int32_t v = shifted(base, d.imm_s);
+        if (rn == 31u) s.sp = v;
+        else set_reg(rn, v, false);
+      }
+      break;
+    }
+    default: {
+      // No other instruction is modelled as moving a frame address.
+      const uint64_t addressed = e.reads & kAllGp;
+      bool derived = false;
+      for (uint32_t r = 0u; r < 31u; ++r)
+        if (((addressed >> r) & 1ULL) != 0ULL && s.off[r] != kNotStack) derived = true;
+      const bool harmless = is_cond_branch(d.kind) || d.kind == DEC_NOP || d.kind == DEC_BARRIER ||
+                            d.kind == DEC_CCMP_REG || d.kind == DEC_CCMP_IMM || d.kind == DEC_PAC ||
+                            is_return(d) || d.kind == DEC_ADR || d.kind == DEC_ADRP ||
+                            d.kind == DEC_MOVZ || d.kind == DEC_MOVN || d.kind == DEC_TRAP;
+      const bool simd_struct = (w & 0xBE000000u) == 0x0C000000u;
+      const bool atomic = (w & 0x3F000000u) == 0x08000000u || (w & 0x3B200C00u) == 0x38200000u;
+      if (simd_struct) {
+        // LD1..LD4/ST1..ST4 access at most 64 bytes from the base.
+        bw.touch(base_of(rn), 0, 64u);
+        if (((w >> 23u) & 1u) != 0u && base_of(rn) != kNotStack) {
+          if (rn == 31u) s.sp = kUnknownStack;
+          else set_reg(rn, kUnknownStack, false);
+        }
+        break;
+      }
+      if (atomic) {
+        bw.touch(base_of(rn), 0, 16u);
+      } else if (derived && !harmless) {
+        bw.stack_unbounded();
+      }
+      // The destination is not a known frame address any more. Writers that
+      // arm64_reg_effects does not claim are covered through the Rd field.
+      if (rd != 31u && !harmless) s.off[rd] = kNotStack;
+      for (uint32_t r = 0u; r < 31u; ++r)
+        if ((e.writes >> r) & 1ULL) s.off[r] = kNotStack;
+      break;
+    }
+  }
+  s.written |= e.writes;
+}
+
+bool analyze_body(Ctx& c, uint32_t self, Node* result) {
+  const uint64_t entry = c.nodes[self].target;
+  hex::ArenaScope scope(*c.scratch);
+  BodyWalk bw{c, nullptr, 0u, nullptr, nullptr};
+  bw.leaders = c.scratch->alloc<Leader>(kMaxLeaders);
+  bw.hash = hex::arena_alloc_zeroed<uint32_t>(*c.scratch, 2u * kMaxLeaders);
+  bw.work = c.scratch->alloc<uint32_t>(kMaxLeaders + 1u);
+  if (!bw.leaders || !bw.hash || !bw.work) return false;
+
+  for (auto& o : bw.save_off) o = kNotStack;
+
+  // Leaders first: each target of a branch, and the fall-through after one.
+  bool complete = true;
+  uint32_t insns = 0u;
+  bw.find(entry, true);
+  for (uint32_t l = 0u; l < bw.leader_count; ++l) {
+    for (uint64_t pc = bw.leaders[l].pc;; pc += 4u) {
+      if (pc != bw.leaders[l].pc && bw.find(pc, false) != UINT32_MAX) break;
+      uint32_t w = 0u;
+      if (!fetch(c, pc, &w)) {
+        note_missing(c, pc);
+        complete = false;
+        break;
+      }
+      DecInsn d{};
+      if (++insns > kMaxInsnsPerNode || ++c.steps > kMaxTotalSteps || !decode_arm64_word(w, pc, pc, 1u, &d)) return false;
+      if (is_return(d) || is_indirect_jump(d) || d.kind == DEC_TRAP) break;
+      const bool jump = d.kind == DEC_B || d.kind == DEC_B_TAIL;
+      if (!jump && !is_cond_branch(d.kind)) continue;
+      if (bw.find(d.target_addr, true) == UINT32_MAX) return false;
+      if (!jump && bw.find(pc + 4u, true) == UINT32_MAX) return false;
+      break;
+    }
+  }
+  if (!complete) return false;
+
+  State init{};
+  init.written = 0u;
+  init.sp = 0;
+  for (auto& o : init.off) o = kNotStack;
+  bw.leaders[0].in = init;
+  bw.leaders[0].reached = true;
+  bw.push(0u);
+  while (bw.work_head != bw.work_tail && !bw.failed) {
+    const uint32_t l = bw.work[bw.work_head];
+    bw.work_head = (bw.work_head + 1u) % (kMaxLeaders + 1u);
+    bw.leaders[l].queued = false;
+    State s = bw.leaders[l].in;
+    bw.current = l;
+    const uint64_t reads_before = bw.reads;
+    bw.reads = 0u;
+    for (uint64_t pc = bw.leaders[l].pc;; pc += 4u) {
+      if (pc != bw.leaders[l].pc && bw.find(pc, false) != UINT32_MAX) {
+        bw.flow(pc, s);
+        break;
+      }
+      uint32_t w = 0u;
+      DecInsn d{};
+      if (++c.steps > kMaxTotalSteps || !fetch(c, pc, &w) || !decode_arm64_word(w, pc, pc, 1u, &d)) return false;
+      if (d.kind == DEC_TRAP) break;
+      if (is_return(d)) {
+        bw.reads |= arm64_reg_effects(w, d).reads & ~s.written;
+        bw.leave(s);
+        break;
+      }
+      if (is_indirect_jump(d)) {
+        // An import stub or an unresolved table: unknown code that follows
+        // AAPCS64 can use every argument register and the stack.
+        bw.reads |= kPassed & ~s.written;
+        bw.stack_unbounded();
+        bw.leave(s);
+        break;
+      }
+      if (is_indirect_call(d) || d.kind == DEC_SVC) {
+        // Do not assume that the callee clobbers X0-X17. Darwin TLV
+        // accessors and __chkstk_darwin preserve the argument registers, and
+        // the caller goes on reading its own arguments from them.
+        bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
+        if (s.sp == kUnknownStack || s.sp >= 0) bw.stack_unbounded();
+        continue;
+      }
+      if (d.kind == DEC_BL) {
+        const uint32_t n = node_for(c, d.target_addr);
+        if (n == UINT32_MAX || c.edge_count == kMaxEdges) return false;
+        c.edges[c.edge_count++] = Edge{n, self};
+        bw.apply_callee(s, c.nodes[n]);
+        continue;
+      }
+      if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
+        bw.flow(d.target_addr, s);
+        break;
+      }
+      step(bw, s, w, d);
+      if (is_cond_branch(d.kind)) {
+        bw.flow(d.target_addr, s);
+        bw.flow(pc + 4u, s);
+        break;
+      }
+    }
+    bw.leaders[l].unpassed |= bw.reads & ~kPassed;
+    bw.reads = reads_before | (bw.reads & kPassed);
+  }
+  if (bw.failed) return false;
+  result->reads = bw.reads | bw.unpassed_reads();
+  result->written = bw.exit_written;
+  result->clobbers = bw.exit_clobbers;
+  result->sp_exit = bw.exit_sp;
+  result->stack_hi = bw.stack_hi;
+  return true;
+}
+
+}  // namespace
+
+static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
+  const uint32_t rd = w & 31u, rn = (w >> 5u) & 31u, rm = (w >> 16u) & 31u, ra = (w >> 10u) & 31u;
+  const bool fp_bank = ((w >> 26u) & 1u) != 0u;
+  Arm64RegEffects e{};
+  switch (d.kind) {
+    case DEC_ADD_IMM:
+    case DEC_SUB_IMM:
+    case DEC_SP_ADD_IMM:
+    case DEC_FP_FROM_SP:
+    case DEC_SP_FROM_FP:
+    case DEC_LOGIC_IMM:
+    case DEC_UBFM:
+    case DEC_SBFM:
+    case DEC_BITOP:
+      e.reads = gp(rn);
+      e.writes = gp(rd);
+      return e;
+    case DEC_BFM:
+      e.reads = gp(rn) | gp(rd);
+      e.writes = gp(rd);
+      return e;
+    case DEC_ADD_REG:
+    case DEC_SUB_REG:
+    case DEC_ADD_EXT:
+    case DEC_SUB_EXT:
+    case DEC_LOGIC_REG:
+    case DEC_SHIFTV:
+    case DEC_EXTR:
+    case DEC_UDIV:
+    case DEC_SDIV:
+    case DEC_COND_SEL:
+    case DEC_ADD_CARRY:
+    case DEC_SMULH:
+    case DEC_UMULH:
+      e.reads = gp(rn) | gp(rm);
+      e.writes = gp(rd);
+      return e;
+    case DEC_MADD:
+    case DEC_MSUB:
+    case DEC_SMADDL:
+    case DEC_SMSUBL:
+    case DEC_UMADDL:
+    case DEC_UMSUBL:
+      e.reads = gp(rn) | gp(rm) | gp(ra);
+      e.writes = gp(rd);
+      return e;
+    case DEC_MOVZ:
+    case DEC_MOVN:
+    case DEC_ADR:
+    case DEC_ADRP:
+    case DEC_MRS:
+      e.writes = gp(rd);
+      return e;
+    case DEC_MOVK:
+      e.reads = gp(rd);
+      e.writes = gp(rd);
+      return e;
+    case DEC_CCMP_IMM:
+      e.reads = gp(rn);
+      return e;
+    case DEC_CCMP_REG:
+      e.reads = gp(rn) | gp(rm);
+      return e;
+    case DEC_CBZ:
+    case DEC_CBNZ:
+    case DEC_TBZ:
+    case DEC_TBNZ:
+    case DEC_MSR:
+      e.reads = gp(rd);
+      return e;
+    case DEC_B:
+    case DEC_B_TAIL:
+    case DEC_B_COND:
+    case DEC_BL:
+    case DEC_TRAP:
+    case DEC_BARRIER:
+    case DEC_CLREX:
+      return e;
+    case DEC_BLR:
+    case DEC_BR:
+    case DEC_RET:
+      e.reads = gp(rn);
+      return e;
+    case DEC_NOP:
+      // PRFM shares this kind. Its address registers count as read.
+      if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B000000u) == 0x38000000u) {
+        e.reads = gp(rn);
+        if ((w & 0x3B200C00u) == 0x38200800u) e.reads |= gp(rm);
+      }
+      return e;
+    case DEC_PAC:
+      if ((w & 0xFFFFF01Fu) == 0xD503201Fu) {
+        // Hint forms work on X30 or X17 with SP, XZR or X16.
+        e.reads = gp(16u) | gp(17u) | gp(30u);
+        e.may_write = gp(17u) | gp(30u);
+        return e;
+      }
+      e.reads = gp(rd) | gp(rn) | gp(rm);
+      e.may_write = gp(rd);
+      return e;
+    case DEC_LDR_LIT:
+      e.writes = fp_bank ? vec(rd) : gp(rd);
+      return e;
+    case DEC_MEM_LOAD:
+    case DEC_MEM_STORE: {
+      e.reads = gp(rn);
+      if (d.addr_mode == ADDR_REG_OFFSET) e.reads |= gp(rm);
+      const uint64_t t = fp_bank ? vec(rd) : gp(rd);
+      if (d.kind == DEC_MEM_LOAD) e.writes = t;
+      else e.reads |= t;
+      return e;
+    }
+    case DEC_LDP:
+    case DEC_STP: {
+      e.reads = gp(rn);
+      const uint64_t t = fp_bank ? vec(rd) | vec(ra) : gp(rd) | gp(ra);
+      if (d.kind == DEC_LDP) e.writes = t;
+      else e.reads |= t;
+      return e;
+    }
+    case DEC_ATOMIC_LDXR:
+    case DEC_ATOMIC_STXR:
+    case DEC_ATOMIC_RMW:
+    case DEC_ATOMIC_SWP:
+    case DEC_ATOMIC_CAS:
+      // Not worth separating per form: every named register counts as read.
+      e.reads = gp(rd) | gp(rn) | gp(rm) | gp(ra);
+      e.may_write = e.reads | gp(rm + 1u);  // CASP writes Rs and Rs+1.
+      return e;
+    case DEC_FP_BINOP:
+    case DEC_FP_CSEL:
+      e.reads = vec(rn) | vec(rm);
+      e.writes = vec(rd);
+      return e;
+    case DEC_FP_MADD:
+      e.reads = vec(rn) | vec(rm) | vec(ra);
+      e.writes = vec(rd);
+      return e;
+    case DEC_FP_UNOP:
+    case DEC_FP_CVT:
+      e.reads = vec(rn);
+      e.writes = vec(rd);
+      return e;
+    case DEC_FP_CMP:
+      e.reads = vec(rn);
+      if (((w >> 3u) & 1u) == 0u) e.reads |= vec(rm);
+      return e;
+    case DEC_FP_CCMP:
+      e.reads = vec(rn) | vec(rm);
+      return e;
+    case DEC_FP_MOV:
+      if (d.subop == FP_MOV_TO_GP) {
+        e.reads = vec(rn);
+        e.writes = gp(rd);
+      } else if (d.subop == FP_MOV_FROM_GP) {
+        e.reads = gp(rn);
+        e.writes = vec(rd);
+      } else {
+        if (d.subop != FP_MOV_IMM) e.reads = vec(rn);
+        e.writes = vec(rd);
+      }
+      return e;
+    case DEC_FP_CVT_INT:
+      if (d.subop == FP_SCVTF || d.subop == FP_UCVTF) {
+        e.reads = gp(rn);
+        e.writes = vec(rd);
+      } else if (d.subop == FP_FCVTZS || d.subop == FP_FCVTZU) {
+        e.reads = vec(rn);
+        e.writes = gp(rd);
+      } else {
+        e.reads = vec(rn) | vec(rd);
+        e.writes = vec(rd);
+      }
+      return e;
+    case DEC_SIMD_BINOP: {
+      const bool merges = d.subop == SIMD_BSL || d.subop == SIMD_BIT || d.subop == SIMD_BIF ||
+                          d.subop == SIMD_FMLA || d.subop == SIMD_FMLS;
+      e.reads = vec(rn) | vec(rm) | (merges ? vec(rd) : 0ULL);
+      e.writes = vec(rd);
+      return e;
+    }
+    case DEC_SIMD_MOVI:
+      e.writes = vec(rd);
+      return e;
+    case DEC_SIMD_DUP:
+      e.reads = d.subop == SIMD_DUP_GEN ? gp(rn) : vec(rn);
+      e.writes = vec(rd);
+      return e;
+    case DEC_SIMD_UMOV:
+    case DEC_SIMD_SMOV:
+      e.reads = vec(rn);
+      e.writes = gp(rd);
+      return e;
+    case DEC_SIMD_INS_GP:
+      e.reads = gp(rn) | vec(rd);
+      e.may_write = vec(rd);
+      return e;
+    case DEC_SIMD_INS_ELEM:
+      e.reads = vec(rn) | vec(rd);
+      e.may_write = vec(rd);
+      return e;
+    case DEC_SIMD_FP_UNOP:
+    case DEC_SIMD_UNOP:
+      e.reads = vec(rn) | vec(rd);
+      e.may_write = vec(rd);
+      return e;
+    default:
+      // Structure loads/stores, table lookups, by-element forms and anything
+      // added later: every register that an encoding field can name, as the
+      // first of a list of four where lists exist. Halfword by-element forms
+      // have a 4-bit Vm: bit 20 of `sqdmulh v16.8h,v6.8h,v0.h[1]` is index.
+      e.reads = gp(rd) | gp(rn) | gp(rm) | gp(ra) | vec(rm) | vec(rm & 15u) | vec(ra);
+      for (uint32_t k = 0u; k < 4u; ++k) e.reads |= vec(rd + k) | vec(rn + k);
+      e.may_write = gp(rd) | gp(rn) | vec(rd) | vec(rd + 1u) | vec(rd + 2u) | vec(rd + 3u);
+      return e;
+  }
+}
+
+Arm64RegEffects arm64_reg_effects(uint32_t w, const DecInsn& d) {
+  Arm64RegEffects e = named_effects(w, d);
+  e.may_write |= e.writes;
+  if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) e.may_write |= gp((w >> 5u) & 31u);
+  return e;
+}
+
+HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
+                                     const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
+                                     uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count) {
+  if (missing_count) *missing_count = 0u;
+  if ((target_count && (!targets || !out)) || (region_count && !regions)) return HEX_ERR_INVALID_ARG;
+  for (uint32_t i = 0u; i < target_count; ++i) out[i] = Arm64CalleeReads{targets[i], ~0ULL, true};
+  if (!target_count) return HEX_OK;
+  hex::ArenaScope scope(scratch);
+  Ctx c{};
+  c.scratch = &scratch;
+  c.regions = regions;
+  c.region_count = region_count;
+  c.nodes = scratch.alloc<Node>(kMaxNodes);
+  c.node_hash = hex::arena_alloc_zeroed<uint32_t>(scratch, 2u * kMaxNodes);
+  c.edges = scratch.alloc<Edge>(kMaxEdges);
+  c.queue = scratch.alloc<uint32_t>(kMaxNodes + 1u);
+  if (!c.nodes || !c.node_hash || !c.edges || !c.queue) return HEX_ERR_OOM;
+  c.missing = missing;
+  c.missing_cap = missing ? missing_cap : 0u;
+  for (uint32_t i = 0u; i < target_count; ++i)
+    if (node_for(c, targets[i]) == UINT32_MAX) break;
+
+  // reads/stack_hi only grow and written only shrinks, so this terminates. Until
+  // it does, the values are optimistic: stopping early must discard them all.
+  bool converged = true;
+  while (c.head != c.tail) {
+    const uint32_t n = c.queue[c.head];
+    c.head = (c.head + 1u) % (kMaxNodes + 1u);
+    c.nodes[n].queued = false;
+    uint32_t kept = 0u;
+    for (uint32_t k = 0u; k < c.edge_count; ++k)
+      if (c.edges[k].caller != n) c.edges[kept++] = c.edges[k];
+    c.edge_count = kept;
+    Node next{};
+    if (!analyze_body(c, n, &next)) {
+      next.reads = kAll;
+      next.written = 0u;
+      next.clobbers = 0u;
+      next.sp_exit = 0;
+      next.stack_hi = kUnbounded;
+    }
+    if (c.steps > kMaxTotalSteps) {
+      converged = false;
+      break;
+    }
+    Node& cur = c.nodes[n];
+    next.reads |= cur.reads;
+    next.written &= cur.written;
+    next.clobbers |= cur.clobbers;
+    if (cur.sp_exit != kNoExit && next.sp_exit != cur.sp_exit) next.sp_exit = kUnknownStack;
+    if (cur.stack_hi > next.stack_hi) next.stack_hi = cur.stack_hi;
+    if (next.reads == cur.reads && next.written == cur.written && next.clobbers == cur.clobbers &&
+        next.sp_exit == cur.sp_exit && next.stack_hi == cur.stack_hi) continue;
+    cur.reads = next.reads;
+    cur.written = next.written;
+    cur.clobbers = next.clobbers;
+    cur.sp_exit = next.sp_exit;
+    cur.stack_hi = next.stack_hi;
+    for (uint32_t k = 0u; k < c.edge_count; ++k)
+      if (c.edges[k].callee == n) enqueue(c, c.edges[k].caller);
+  }
+  if (missing_count) *missing_count = c.missing_count;
+  if (!converged) return HEX_OK;
+  for (uint32_t i = 0u; i < target_count; ++i) {
+    const uint32_t n = node_for(c, targets[i]);
+    if (n == UINT32_MAX || c.nodes[n].queued) continue;
+    // Outlined fragments use their caller's locals in X9-X29, change X19-X29 or
+    // move SP. A C call expresses none of that, so nothing may be concluded
+    // from the argument registers of such a callee.
+    const Node& f = c.nodes[n];
+    if ((f.reads & ~kPassed) != 0u || f.clobbers != 0u || (f.sp_exit != 0 && f.sp_exit != kNoExit)) continue;
+    out[i].reads = c.nodes[n].reads;
+    out[i].stack = c.nodes[n].stack_hi != 0;
+  }
+  return HEX_OK;
+}
+
+uint32_t collect_arm64_direct_targets(const uint32_t* words, uint32_t word_count, uint64_t base,
+                                      uint64_t* out, uint32_t cap) {
+  uint32_t n = 0u;
+  const uint64_t bytes = static_cast<uint64_t>(word_count) * 4u;
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    const uint32_t op = words[i] >> 26u;
+    if (op != 0x25u && op != 0x05u) continue;
+    int64_t imm = static_cast<int64_t>(words[i] & 0x3FFFFFFu);
+    if (imm & 0x2000000) imm -= 0x4000000;
+    const uint64_t t = base + 4u * static_cast<uint64_t>(i) + static_cast<uint64_t>(imm * 4);
+    if (op == 0x05u && t - base < bytes) continue;
+    uint32_t k = 0u;
+    while (k < n && out[k] != t) ++k;
+    if (k == n && n < cap) out[n++] = t;
+  }
+  return n;
+}
+
+const Arm64CalleeReads* find_callee_reads(const Arm64CalleeReads* table, uint32_t count, uint64_t target) {
+  for (uint32_t i = 0u; i < count; ++i)
+    if (table[i].target == target) return &table[i];
+  return nullptr;
+}
+
+}  // namespace hex::decompiler::ir

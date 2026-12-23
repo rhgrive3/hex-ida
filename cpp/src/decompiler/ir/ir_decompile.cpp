@@ -2219,7 +2219,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   SsaCallAbiTable table{};
   const HexStatus abi_st =
       materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table, nullptr,
-                                 in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer);
+                                 in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer,
+                                 in.callee_reads, in.callee_reads_count);
   if (abi_st != HEX_OK) {
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;

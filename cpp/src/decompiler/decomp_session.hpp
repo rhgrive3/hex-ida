@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "decompiler/ir/arm64_callee_reads.hpp"
 #include "hex_abi.hpp"
 #include "hex_core/arena.hpp"
 #include "abi/arm64_abi_classifier.hpp"
@@ -105,6 +106,13 @@ struct RodataSlice {
   }
 };
 
+// Caller-mapped machine code of the surrounding program (borrowed spans).
+struct CalleeCode {
+  static constexpr uint32_t kMaxRegions = 512u;
+  ir::Arm64CodeRegion regions[kMaxRegions]{};
+  uint32_t count = 0u;
+};
+
 struct DecompSession {
   hex::Arena* emit = nullptr;
   hex::Arena* scratch = nullptr;
@@ -115,6 +123,7 @@ struct DecompSession {
   WorkBudget budget{};
   DecompResult result{};
   RodataSlice rodata{};
+  CalleeCode callee_code{};
 
   void reset_result() {
     result.clear();

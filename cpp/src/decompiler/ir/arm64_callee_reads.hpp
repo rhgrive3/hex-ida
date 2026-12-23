@@ -1,0 +1,56 @@
+#pragma once
+
+#include <stdint.h>
+
+#include "decompiler/ir/arm64_decode.hpp"
+#include "hex_abi.hpp"
+#include "hex_core/arena.hpp"
+
+namespace hex::decompiler::ir {
+
+// Machine code of the analyzed program, mapped at its virtual address.
+struct Arm64CodeRegion {
+  uint64_t va = 0u;
+  const uint32_t* words = nullptr;
+  uint32_t count = 0u;
+};
+
+// What one direct callee may observe of its caller's state at entry.
+// `reads` over-approximates: a clear bit proves that no path of the callee, or
+// of anything it calls, reads that entry register. X0..X30 are bits 0..30 and
+// V0..V31 are bits 32..63. `stack` clear proves that no path forms an address
+// at or above the entry SP.
+struct Arm64CalleeReads {
+  uint64_t target = 0u;
+  uint64_t reads = ~0ULL;
+  bool stack = true;
+
+  bool never_reads_gp(uint32_t r) const { return r < 31u && ((reads >> r) & 1ULL) == 0ULL; }
+  bool never_reads_vec_args() const { return (reads & (0xFFULL << 32u)) == 0ULL; }
+};
+
+// Architectural register effects of one decoded instruction. `reads` is a
+// superset and `writes` a subset (full-register definitions only) of the real
+// sets; `may_write` is a superset. SP is reported by none of them.
+struct Arm64RegEffects {
+  uint64_t reads = 0u;
+  uint64_t writes = 0u;
+  uint64_t may_write = 0u;
+};
+Arm64RegEffects arm64_reg_effects(uint32_t word, const DecInsn& d);
+
+// Resolves `targets` interprocedurally over `regions`. Unmapped code, an
+// undecodable instruction or an exhausted limit yields "may read everything".
+// The addresses of unmapped code that a proof still needs are stored in
+// `missing` (at most `missing_cap`), so a caller can map them and retry.
+HexStatus analyze_arm64_callee_reads(hex::Arena& scratch, const Arm64CodeRegion* regions, uint32_t region_count,
+                                     const uint64_t* targets, uint32_t target_count, Arm64CalleeReads* out,
+                                     uint64_t* missing, uint32_t missing_cap, uint32_t* missing_count);
+
+// Collects the distinct direct BL / external B targets of one function.
+uint32_t collect_arm64_direct_targets(const uint32_t* words, uint32_t word_count, uint64_t base,
+                                      uint64_t* out, uint32_t cap);
+
+const Arm64CalleeReads* find_callee_reads(const Arm64CalleeReads* table, uint32_t count, uint64_t target);
+
+}  // namespace hex::decompiler::ir
