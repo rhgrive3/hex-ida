@@ -450,9 +450,16 @@ enum DecPacOp : uint8_t {
   PAC_GA = 19,
 };
 
+// DEC_BLR subop, also stored in OP_ICALL::subop. The decoder produces BLR_REG.
+enum DecBlrOp : uint8_t {
+  BLR_REG = 0,
+  BLR_SVC = 1,  // SVC #imm_u rewritten by SsaBuildOptions::mark_unmodeled_insns
+};
+
 enum DecTrapOp : uint8_t {
   TRAP_BRK = 0,
   TRAP_UDF = 1,
+  TRAP_UNDECODED = 2,  // SSA marking only; imm_u is the raw word (mark_unmodeled_insns)
 };
 
 struct DecInsn {

@@ -2,6 +2,14 @@
   "owner": "WO-1",
   "tests": [
     {
+      "path": "cpp/tests/test_display_unmodeled_effects_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

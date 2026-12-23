@@ -2769,6 +2769,33 @@ HexStatus build_arm64_ssa(
   for (uint32_t i = 0u; i < word_count; ++i) {
     const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
     (void)decode_arm64_word(words[i], pc, base_addr, word_count, &out->dec[i]);
+    if (opts.mark_unmodeled_insns) {
+      DecInsn& m = out->dec[i];
+      // REG-DISPLAY-UNDECODED-WORD (corpus 4278, 4285, 4872): obfuscated code
+      // puts junk words such as 0x252DE7F7 on the static fallthrough of an
+      // opaque B.NE. Nothing is known about the state after such a word, so
+      // end the path there instead of skipping it or losing the whole
+      // function. See test_display_unmodeled_effects_native.
+      if (m.kind == DEC_INVALID || (m.kind == DEC_NEON_OPAQUE && m.subop == 0u)) {
+        m = DecInsn{};
+        m.kind = DEC_TRAP;
+        m.subop = TRAP_UNDECODED;
+        m.imm_u = words[i];
+        m.pc = pc;
+        m.target_idx = kInvalidTargetIdx;
+      } else if (m.kind == DEC_SVC) {
+        // REG-DISPLAY-SVC-OPAQUE-CALL (corpus 4920, 4921): MOV W16,#39;
+        // SVC #0x80; CMP W0,#1 must not compare the X0 from before the
+        // kernel call. The syscall convention is OS-specific, so reuse the
+        // conservative BLR effects: X0 is a new value, and flags, memory and
+        // every other caller-saved register are unknown. Darwin (#0x80)
+        // passes the number in X16, Linux in X8.
+        m.kind = DEC_BLR;
+        m.width = 64u;
+        m.rn = m.imm_u == 0x80u ? 16u : 8u;
+        m.subop = BLR_SVC;
+      }
+    }
     const DecInsn& d = out->dec[i];
     if (d.kind == DEC_CLREX ||
         (d.kind == DEC_ATOMIC_LDXR && d.subop != ATOMIC_LDAR) ||
@@ -4723,6 +4750,10 @@ HexStatus build_arm64_ssa(
               IrInst call = make_base_inst(OP_ICALL, 64u, b, d.pc);
               call.reg_class = REG_CLASS_GP;
               call.src0 = tgt;
+              if (d.subop == BLR_SVC) {
+                call.subop = BLR_SVC;
+                call.imm = d.imm_u;
+              }
               call.src1 = cur_val[reg_slot_gp(0u)];
               call.src2 = cur_val[reg_slot_gp(1u)];
               call.mem_token = cur_val[kSlotMemToken];
@@ -4731,7 +4762,10 @@ HexStatus build_arm64_ssa(
               if (!set_slot(reg_slot_gp(0u), cid)) return HEX_ERR_OOM;
               if (!set_slot(kSlotMemToken, cid)) return HEX_ERR_OOM;
               any_x0_written = true;
+              const uint32_t link = cur_val[reg_slot_gp(30u)];
               if (!emit_call_clobbers(b, cid, d.pc)) return HEX_ERR_OOM;
+              // Unlike BLR, SVC does not write the link register (corpus 4921).
+              if (d.subop == BLR_SVC && !set_slot(reg_slot_gp(30u), link)) return HEX_ERR_OOM;
               break;
             }
 

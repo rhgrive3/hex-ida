@@ -22,6 +22,13 @@ void check_partial(std::initializer_list<uint32_t> words, const char* encoding) 
   input.words = words.begin();
   input.word_count = static_cast<uint32_t>(words.size());
   input.base_addr = 0x1000u;
+  IrV2Result shown{};
+  assert(decompile_arm64_ir_v2(emit, scratch, input, &shown) == HEX_OK);  // Display: marked loss
+  assert((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  assert(std::string(shown.text, shown.text_len).find("/* unresolved: __hex_pac") != std::string::npos);
+  emit.init_fixed(emit_buffer, sizeof(emit_buffer));
+  scratch.init_fixed(scratch_buffer, sizeof(scratch_buffer));
+  input.output_intent = IrV2OutputIntent::Recompile;
   IrV2Result result{};
   assert(decompile_arm64_ir_v2(emit, scratch, input, &result) == HEX_ERR_UNSUPPORTED);
   assert(result.failed_stage == IRV2_VALIDATE);
@@ -32,7 +39,7 @@ void check_partial(std::initializer_list<uint32_t> words, const char* encoding) 
   if (rejected.find(encoding) == std::string::npos) std::fprintf(stderr, "missing %s in %s\n", encoding, rejected.c_str());
   assert(rejected.find(encoding) != std::string::npos);
   assert(hex_engine_decompile_arm64(input.words, input.word_count, input.base_addr,
-                                    nullptr, 0u, HEX_EMIT_FLAG_NONE) == HEX_ERR_UNSUPPORTED);
+                                    nullptr, 0u, HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
   assert(hex_engine_decompile_get_text_len() == 0u);
 }
 }  // namespace

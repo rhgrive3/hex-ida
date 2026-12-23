@@ -45,6 +45,7 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
                                             IrV2OutputIntent intent) {
   IrCValidateResult res{};
   res.unhandled_op_count = backend.unhandled_op_count;
+  res.annotated_op_count = backend.annotated_op_count;
   res.undeclared_ref_count = backend.undeclared_ref_count;
   res.unknown_arg_count = backend.unknown_arg_count;
   res.annotated_arg_count = backend.annotated_arg_count;
@@ -60,6 +61,10 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
   // must still fail a second, strict validation of the very same AST.
   // Unannotated defects remain fatal for either intent. See
   // test_ir_indirect_call_native and test_outgoing_stack_at_equal_or_distinct_sp_join.
+  // REG-DISPLAY-ANNOTATED-OP (corpus 1858, DMB ISHLD): an operation printed in
+  // place as a named unresolved helper is a visible loss, not a wrong value.
+  // Any other unhandled operation still rejects both intents. See
+  // test_display_unmodeled_effects_native.
   const bool display = intent == IrV2OutputIntent::Display;
   res.unresolved_jump_table = backend.func_ast.arm64_jumpout_helper;
   res.unresolved_post_call_gp = backend.func_ast.arm64_post_call_gp_helper;
@@ -67,7 +72,7 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
                                 backend.func_ast.arm64_post_call_q_helper;
   res.ok = ((display || (!res.ambiguous_return && !res.unresolved_jump_table &&
                           !res.unresolved_post_call_gp && !res.unresolved_post_call_fp)) &&
-            res.unhandled_op_count == 0u &&
+            res.unhandled_op_count == (display ? res.annotated_op_count : 0u) &&
             res.undeclared_ref_count == 0u &&
             res.unknown_arg_count == (display ? res.annotated_arg_count : 0u) &&
             res.void_return_value_count == 0u &&

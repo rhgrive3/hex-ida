@@ -1312,6 +1312,15 @@ static void test_post_callargs_dce_dead_vs_live_x8_loop() {
     in.word_count = sizeof(words) / sizeof(words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
+    // Display returns the unknown snapshot, never the 1 from before the call.
+    IrV2Result shown{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &shown) == HEX_OK);
+    CHECK(shown.validate.unresolved_post_call_gp && (shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+    CHECK(str_contains(shown.text, shown.text_len, "__hex_unknown_post_call_x("));
+    CHECK(!str_contains(shown.text, shown.text_len, "return 1;"));
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(st == HEX_ERR_UNSUPPORTED);
@@ -1410,6 +1419,16 @@ static void test_svc_without_syscall_contract_is_rejected() {
     in.word_count = 3u;
     in.base_addr = kBase;
     in.abi_variant = abi;
+    // Display shows an opaque call whose result replaces x0, with the loss flag.
+    IrV2Result shown{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &shown) == HEX_OK);
+    CHECK((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(shown.text, shown.text_len, "v1 = __hex_svc(0x0, in_x8, 7);"));
+    CHECK(str_contains(shown.text, shown.text_len, "return v1;"));
+    CHECK(!str_contains(shown.text, shown.text_len, "return 7;"));
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);

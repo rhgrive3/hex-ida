@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "decompiler/ir/ir_decompile.hpp"
 
@@ -36,6 +37,17 @@ void check(const uint32_t (&words)[N], const char* name, IrV2Stage expected_stag
   in.base_addr = 0x2000u;
   in.name = name;
   in.name_len = std::strlen(name);
+  if (expected_stage == IRV2_VALIDATE) {
+    // Display keeps the access as a named helper with the loss flag.
+    IrV2Result shown{};
+    assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &shown) == HEX_OK);
+    assert((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    assert(std::string(shown.text, shown.text_len).find("/* unresolved: __hex_read/write_fpcr/fpsr") !=
+           std::string::npos);
+    out_arena.init_fixed(g_out, sizeof(g_out));
+    scratch_arena.init_fixed(g_scratch, sizeof(g_scratch));
+    in.output_intent = IrV2OutputIntent::Recompile;
+  }
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &out);
   const HexStatus expected = expected_stage == IRV2_OK ? HEX_OK : HEX_ERR_UNSUPPORTED;

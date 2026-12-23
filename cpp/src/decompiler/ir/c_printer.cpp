@@ -1431,6 +1431,20 @@ class CPrinter {
       if (func.arm64_entry_register_helper) {
         emit_c("extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry\n");
       }
+      if (func.arm64_unmodeled_notes) {
+        // Block comments: hex-engine-bridge.js reads a leading // line as the signature
+        // and the IDA style pass then skips the function (REG-DISPLAY-NOTE-FORM).
+        static constexpr const char* kNotes[] = {
+            "/* unresolved: __hex_ldxr/stxr/clrex... are exclusive (LL/SC) memory accesses with no C equivalent; a store returns 0 on success */\n",
+            "/* unresolved: __hex_dmb_..., dsb_... and isb_... are CPU memory barriers with no exact C equivalent */\n",
+            "/* unresolved: __hex_pac..., aut..., xpac... and ret..._check(pointer[, modifier]) sign, check or strip a pointer authentication code */\n",
+            "/* unresolved: __hex_read/write_fpcr/fpsr access the CPU floating-point mode and status; effects between them and other FP operations are not shown */\n",
+            "/* unresolved: __hex_svc(imm, number, ...) is a system call; its arguments and result are guessed from the registers */\n",
+            "extern __attribute__((noreturn)) void __hex_undecoded(uint64_t address, uint32_t word); // unresolved: not a known instruction, the code after it on that path is omitted\n",
+            "/* unresolved: __hex_sys_op(1, register, value) writes a CPU system register */\n"};
+        for (uint32_t k = 0u; k < sizeof(kNotes) / sizeof(kNotes[0]); ++k)
+          if (func.arm64_unmodeled_notes & (1u << k)) emit_c(kNotes[k]);
+      }
       if (func.arm64_svc_helper) {
         emit_c(
             "#ifndef HEX_A64_SVC_DECL\n"

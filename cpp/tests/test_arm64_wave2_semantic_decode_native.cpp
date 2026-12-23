@@ -59,6 +59,31 @@ void decompile_unsupported(const uint32_t (&words)[N], const char* name) {
   assert(st == HEX_ERR_UNSUPPORTED);
 }
 
+// Recompile rejects the operation; Display names it and reports the loss.
+template <size_t N>
+void decompile_marked(const uint32_t (&words)[N], const char* name) {
+  hex::Arena out_arena, scr_arena;
+  out_arena.init_fixed(g_out, sizeof(g_out));
+  scr_arena.init_fixed(g_scratch, sizeof(g_scratch));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = static_cast<uint32_t>(N);
+  in.base_addr = 0x1000ULL;
+  in.name = name;
+  in.name_len = static_cast<uint32_t>(std::strlen(name));
+  in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+  IrV2Result shown{};
+  assert(decompile_arm64_ir_v2(out_arena, scr_arena, in, &shown) == HEX_OK);
+  assert((shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  assert(std::string(shown.text, shown.text_len).find("/* unresolved: ") != std::string::npos);
+  out_arena.init_fixed(g_out, sizeof(g_out));
+  scr_arena.init_fixed(g_scratch, sizeof(g_scratch));
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result out{};
+  const HexStatus st = decompile_arm64_ir_v2(out_arena, scr_arena, in, &out);
+  assert(st == HEX_ERR_UNSUPPORTED);
+}
+
 }  // namespace
 
 int main() {
@@ -117,22 +142,22 @@ int main() {
   // equivalent (DMB ISHLD is not a C11 acquire fence), so they fail closed.
   {
     const uint32_t dmb_fn[] = {0xD50339BFu, kRet};  // dmb ishld; ret
-    decompile_unsupported(dmb_fn, "test_dmb_ishld");
+    decompile_marked(dmb_fn, "test_dmb_ishld");
 
     const uint32_t dmb_sy[] = {0xD5033FBFu, kRet};  // dmb sy; ret
-    decompile_unsupported(dmb_sy, "test_dmb_sy");
+    decompile_marked(dmb_sy, "test_dmb_sy");
   }
 
   // Cluster 7: SVC, PAC and FPCR remain fail-closed (SVC register ABI is OS-specific)
   {
     const uint32_t pac_fn[] = {0xD503233Fu, 0xD2800020u, 0xD50323BFu, kRet};
-    decompile_unsupported(pac_fn, "test_pac_fail_closed");
+    decompile_marked(pac_fn, "test_pac_fail_closed");
 
     const uint32_t mrs_fn[] = {0xD53B4400u, 0xD51B4400u, kRet};  // mrs x0, fpcr; msr fpcr, x0; ret
-    decompile_unsupported(mrs_fn, "test_mrs_fpcr_fail_closed");
+    decompile_marked(mrs_fn, "test_mrs_fpcr_fail_closed");
 
     const uint32_t svc_fn[] = {0xD4001001u, 0xD2800020u, kRet};  // svc #0x80; mov x0, #1; ret
-    decompile_unsupported(svc_fn, "test_svc_fail_closed");
+    decompile_marked(svc_fn, "test_svc_fail_closed");
   }
 
   // Cluster 7b (PR #10016 / HeyDeer 4888750080): an opaque callee can

@@ -359,6 +359,18 @@ struct CResumeSite {
   const CExpr* extra_gp_exprs[8]{};    // Expressions for bits set in extra_gp_mask.
 };
 
+// Operations that C cannot express. Display prints each one in place as a
+// named helper; the function header explains every kind that was used.
+enum UnmodeledNote : uint8_t {
+  kNoteExclusive = 1u << 0u,
+  kNoteBarrier = 1u << 1u,
+  kNotePac = 1u << 2u,
+  kNoteFpEnv = 1u << 3u,
+  kNoteSvc = 1u << 4u,
+  kNoteUndecoded = 1u << 5u,
+  kNoteSysReg = 1u << 6u,
+};
+
 struct CFuncAst {
   hex::StringView name{};
   CType ret_type{};
@@ -433,6 +445,7 @@ struct CFuncAst {
   bool arm64_post_call_gp_helper = false; // Display-only unknown register after a call.
   bool arm64_jumpout_helper = false; // Display only, table destinations unavailable.
   bool arm64_entry_register_helper = false; // Display only; snapshot of implicit entry state.
+  uint8_t arm64_unmodeled_notes = 0u; // Display only; UnmodeledNote bits for the header.
   bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
   CResumeSite* resume_sites = nullptr;
   uint32_t resume_count = 0u;

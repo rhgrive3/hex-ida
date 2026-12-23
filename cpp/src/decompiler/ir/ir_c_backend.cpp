@@ -753,6 +753,8 @@ struct LoweringCtx {
   bool swift_abi = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
+  uint32_t* annotated_op_count = nullptr;     // Display subset printed as a named helper
+  mutable uint8_t unmodeled_notes = 0u;
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
   uint32_t* unknown_arg_count = nullptr;
   mutable uint32_t deferred_display_self_unk = 0u;
@@ -1990,6 +1992,32 @@ struct LoweringCtx {
     return builder->make_call(hex::StringView("__hex_atomic_cas", 16u), args, 7u, ty, pc, blk);
   }
 
+  // Count an operation without C semantics whose complete effect is printed in
+  // place under its own helper name. Display may publish it together with the
+  // loss flag; Recompile and direct backend callers still reject it.
+  void count_named_unmodeled(UnmodeledNote note) const {
+    if (unhandled_op_count) ++*unhandled_op_count;
+    if (!display_abi_gaps || !annotated_op_count) return;
+    ++*annotated_op_count;
+    unmodeled_notes |= note;
+  }
+
+  // "__hex_dmb_ishld" for the encoding of DSB/DMB/ISB, or empty.
+  hex::StringView barrier_name(uint64_t encoding) const {
+    static constexpr const char* kOptions[16] = {
+        nullptr, "_oshld", "_oshst", "_osh", nullptr, "_nshld", "_nshst", "_nsh",
+        nullptr, "_ishld", "_ishst", "_ish", nullptr, "_ld", "_st", "_sy"};
+    const uint32_t kind = static_cast<uint32_t>(encoding >> 5u) & 7u;
+    const char* base = kind == 4u ? "__hex_dsb" : kind == 5u ? "__hex_dmb" : kind == 6u ? "__hex_isb" : nullptr;
+    const char* option = kOptions[(encoding >> 8u) & 15u];
+    if (!base || !option) return {};
+    char name[24];
+    uint32_t n = 0u;
+    for (const char* p = base; *p; ++p) name[n++] = *p;
+    for (const char* p = option; *p; ++p) name[n++] = *p;
+    return builder->clone_str(hex::StringView(name, n));
+  }
+
   CExpr* build_atomic_access(uint32_t idx, uint32_t depth) const {
     const IrInst& ins = insts[idx];
     const uint64_t pc = ins.pc;
@@ -2061,9 +2089,15 @@ struct LoweringCtx {
     // transaction, not another load; its address names the second byte lane.
     // Keep the decoder sub-op (including acquire/release), access size and
     // both store values. The validation gate rejects this as executable C.
-    if (unhandled_op_count) ++*unhandled_op_count;
+    // Display may show it, but never with a missing operand printed as 0.
     const bool pair_load = ins.subop == ATOMIC_LDXP || ins.subop == ATOMIC_LDAXP;
     const bool pair_store = ins.subop == ATOMIC_STXP || ins.subop == ATOMIC_STLXP;
+    if (ins.src0 < inst_count && (load || ins.src1 < inst_count) &&
+        (!pair_store || ins.src2 < inst_count)) {
+      count_named_unmodeled(kNoteExclusive);
+    } else if (unhandled_op_count) {
+      ++*unhandled_op_count;
+    }
     // IDs denote static SSA provenance, not synthetic reservations. A load
     // establishes a candidate; it does not guarantee success even if the next
     // store uses the same address and width (external invalidation is possible).
@@ -2077,6 +2111,28 @@ struct LoweringCtx {
     // Known-cleared operations cannot succeed, but keep the store as an
     // explicit diagnostic effect (fault/status and monitor handling are ISA
     // semantics, not an ordinary assignment or a removable C expression).
+    if (display_abi_gaps) {
+      static constexpr const char* kMnemonics[8] = {
+          "__hex_ldxr", "__hex_ldaxr", "__hex_stxr", "__hex_stlxr",
+          "__hex_ldxp", "__hex_ldaxp", "__hex_stxp", "__hex_stlxp"};
+      if (ins.subop < 8u) {
+        char nb[40];
+        uint32_t n = 0u;
+        auto append = [&](const char* s) { while (*s) nb[n++] = *s++; };
+        append(kMnemonics[ins.subop]);
+        // The second register of a pair comes from the same access.
+        if (load && ins.imm != 0ULL) append("_second");
+        if (cleared) append("_monitor_cleared");
+        CExpr* args[3] = {ptr, nullptr, nullptr};
+        uint32_t argc = 1u;
+        if (!load) {
+          args[argc++] = builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk);
+          if (pair_store) args[argc++] = builder->make_cast(elem_ty, build_val_expr(ins.src2, depth + 1u), pc, blk);
+        }
+        return builder->make_call(builder->clone_str(hex::StringView(nb, n)), args, argc,
+                                  load ? elem_ty : CType::u(32u), pc, blk);
+      }
+    }
     const char* name = load ? (pair_load ? (ins.imm != 0ULL ? "__hex_exclusive_pair_second"
                                                           : "__hex_exclusive_pair_load")
                                         : "__hex_exclusive_load")
@@ -3385,6 +3441,16 @@ struct LoweringCtx {
 
     if ((ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) && ins.src0 != kNoVal && ins.src0 < inst_count) {
       auto* target = build_val_expr(ins.src0, depth + 1u);
+      // REG-DISPLAY-SVC-OPAQUE-CALL: a kernel call, not a call through X16.
+      if (ins.op == OP_ICALL && ins.subop == BLR_SVC) {
+        CExpr* svc_args[kMaxCArgBuf + 2u];
+        svc_args[0] = builder->make_const_int(ins.imm, CType::u(32u), false, true, ins.pc, ins.block);
+        svc_args[1] = target;
+        for (uint32_t k = 0u; k < argc; ++k) svc_args[k + 2u] = arg_buf[k];
+        count_named_unmodeled(kNoteSvc);
+        return builder->make_call(hex::StringView("__hex_svc"), svc_args, argc + 2u, ret_ty,
+                                  ins.pc, ins.block);
+      }
       // A captured BLR consumes only the address, not a C prototype.
       // Trim trailing vector arguments that are emitted via bridge_vec_mask overrides.
       if (site && site->capture_call_outputs && !display_abi_gaps) {
@@ -4742,6 +4808,22 @@ struct LoweringCtx {
         args[argc++] = builder->make_const_int(ins.imm, CType::u(32u), false, true, pc, blk);
         if (ins.src0 != kNoVal) args[argc++] = build_val_expr(ins.src0, depth + 1u);
         if (ins.src1 != kNoVal) args[argc++] = build_val_expr(ins.src1, depth + 1u);
+        if (display_abi_gaps) {
+          hex::StringView name{};
+          switch (ins.subop) {
+            case PAC_PACIASP: name = hex::StringView("__hex_paciasp"); break;
+            case PAC_AUTIASP: name = hex::StringView("__hex_autiasp"); break;
+            case PAC_PACIBSP: name = hex::StringView("__hex_pacibsp"); break;
+            case PAC_AUTIBSP: name = hex::StringView("__hex_autibsp"); break;
+            case PAC_XPACLRI: name = hex::StringView("__hex_xpaclri"); break;
+            case PAC_XPACI: name = hex::StringView("__hex_xpaci"); break;
+            case PAC_XPACD: name = hex::StringView("__hex_xpacd"); break;
+            case PAC_RETAA: name = hex::StringView("__hex_retaa_check"); break;
+            case PAC_RETAB: name = hex::StringView("__hex_retab_check"); break;
+            default: break;  // The encoding identifies the key and operation.
+          }
+          if (!name.empty()) return builder->make_call(name, args + 1u, argc - 1u, ty, pc, blk);
+        }
         return builder->make_call(hex::StringView("__hex_pac_op", 12u), args, argc, ty, pc, blk);
       }
 
@@ -5164,6 +5246,24 @@ struct LoweringCtx {
         if (ins.op == OP_NEON_INTRINSIC && unhandled_op_count) ++*unhandled_op_count;
         // No portable C operator: emit a named intrinsic. The first argument is the
         // decoder sub-op so the exact instruction stays recoverable from the text.
+        if (display_abi_gaps && ins.op == OP_SYS_INTRINSIC) {
+          if (ins.subop == IR_SYS_BARRIER) {
+            const auto name = barrier_name(ins.imm);
+            if (!name.empty())
+              return builder->make_call(name, nullptr, 0u, CType::void_t(), pc, blk);
+          }
+          if ((ins.subop == IR_SYS_MRS || ins.subop == IR_SYS_MSR) &&
+              (ins.imm == kSysRegFpcr || ins.imm == kSysRegFpsr)) {
+            const bool fpcr = ins.imm == kSysRegFpcr;
+            if (ins.subop == IR_SYS_MRS) {
+              return builder->make_call(fpcr ? hex::StringView("__hex_read_fpcr") : hex::StringView("__hex_read_fpsr"),
+                                        nullptr, 0u, ty, pc, blk);
+            }
+            CExpr* value[] = {build_val_expr(ins.src0, depth + 1u)};
+            return builder->make_call(fpcr ? hex::StringView("__hex_write_fpcr") : hex::StringView("__hex_write_fpsr"),
+                                      value, 1u, CType::void_t(), pc, blk);
+          }
+        }
         const char* fn = (ins.op == OP_NEON_INTRINSIC) ? "__hex_neon_op"
                        : "__hex_sys_op";
         CExpr* args[4];
@@ -6691,6 +6791,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         return false;
     }
   };
+  // REG-DISPLAY-FP-ENVIRONMENT: `fadd d0,d0,d1; msr fpcr,x0` must not print the
+  // sum after the write of the rounding mode. Give FP values their own
+  // statement so that they stay in instruction order around the access.
+  bool fp_env_order = false;
+  for (uint32_t i = 0u; config.display_abi_gaps && i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    fp_env_order = fp_env_order || (!ins.dead && ins.op == OP_SYS_INTRINSIC &&
+        (ins.subop == IR_SYS_MRS || ins.subop == IR_SYS_MSR) &&
+        (ins.imm == kSysRegFpcr || ins.imm == kSysRegFpsr));
+  }
+  auto is_fp_arith = [](const IrInst& ins) {
+    return (ins.op >= OP_FP_ADD && ins.op <= OP_FP_FCVTZU) ||
+           (ins.op >= OP_FP_MAX && ins.op <= OP_FP_RINT) ||
+           (ins.op == OP_NEON_INTRINSIC && is_lowered_neon_fp_subop(ins.subop));
+  };
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     const bool flags_val = is_flags_value_op(ins);
@@ -6718,7 +6833,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           name_table.vars[ins.var_idx].named_by_til != 0u));
     // Naming is not a prerequisite for a real SSA definition. In particular,
     // an inlined load/call with several users must not be evaluated repeatedly.
-    if (ins.op != OP_CALL_CLOBBER && (multi_use || (side_eff && (ins.var_idx >= 0 || use_counts[i] > 0u)) || is_user_renamed)) {
+    if (ins.op != OP_CALL_CLOBBER && (multi_use || (side_eff && (ins.var_idx >= 0 || use_counts[i] > 0u)) || is_user_renamed ||
+                                      (fp_env_order && use_counts[i] > 0u && is_fp_arith(ins)))) {
       materialized[i] = 1u;
     }
   }
@@ -9076,9 +9192,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u) continue;
-    // DSB/DMB/ISB are not interchangeable with a portable C fence.
-    // Count the ordered effect even when no C expression consumes its token.
-    if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_BARRIER) ++res.unhandled_op_count;
     if (ins.op == OP_NEON_INTRINSIC) {
       if (is_lowered_neon_tail_subop(ins.subop)) neon_tail_helpers = true;
       if (is_lowered_neon_fp_subop(ins.subop)) {
@@ -10314,6 +10427,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         materialized[i] = 1u;
         continue;
       }
+      // REG-DISPLAY-POST-CALL-GP-SNAPSHOT (corpus 3462, 4230, 4452, 4563, 4686):
+      // BL f; CMP X26,X12; CCMP; CSEL X27,X12,X27 reads X12 from operations the
+      // local scan above does not list. X4..X17 never carry a C result, so one
+      // named unknown taken right after the call is valid for every use.
+      if (v.reg_class == REG_CLASS_GP && v.width == 64u && v.imm >= 4u && v.imm <= 17u &&
+          !annotate_clobber[i]) {
+        annotate_clobber[i] = kScalarSnapshot;
+        materialized[i] = 1u;
+        continue;
+      }
       if (v.reg_class != REG_CLASS_VEC || v.width != 128u ||
           (!unresolved_keep_lo64 && v.imm >= 8u)) continue;
       // #10016, test_arm64_vec128_neon_movi_native (v8_keep_lo64_phi_clobbered_d0):
@@ -10528,6 +10651,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.annotate_clobber = annotate_clobber;
   lctx.annotated_arg_count = &res.annotated_arg_count;
   lctx.unhandled_op_count = &res.unhandled_op_count;
+  lctx.annotated_op_count = &res.annotated_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;
   uint32_t self_arity = kNoVal;
@@ -10862,12 +10986,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (ins.op == OP_EXCLUSIVE_CLEAR) {
       // CLREX is an observable monitor effect, not a NOP or a portable C
       // fence. Keep it explicit in diagnostic text and reject executable C.
-      ++res.unhandled_op_count;
+      lctx.count_named_unmodeled(kNoteExclusive);
       CExpr* args[2] = {
           builder.make_const_int(ins.imm, CType::u(32u), false, false, ins.pc, b),
           builder.make_const_int(i, CType::u(32u), false, false, ins.pc, b)};
       CExpr* expr = builder.make_call(hex::StringView("__hex_clrex", 11u),
-                                     args, 2u, CType::void_t(), ins.pc, b);
+                                     args, config.display_abi_gaps ? 0u : 2u, CType::void_t(), ins.pc, b);
       stmt = builder.make_expr_stmt(expr, ins.pc, b);
     } else if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_LOAD) {
       // Emit the transaction exactly once even when its result is discarded.
@@ -11285,7 +11409,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       // Opaque operations must not disappear when their result is unused.
       // Reject the complete C result even for an otherwise dead output,
       // such as a standalone authenticate+return or an LR signing hint.
-      ++res.unhandled_op_count;
+      lctx.count_named_unmodeled(kNotePac);
       CExpr* effect = lctx.build_inst_rhs(i, 0u);
       if (materialized[i] != 0u && use_counts[i] != 0u) {
         stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), effect, CASSIGN_EQ, ins.pc, b);
@@ -11293,10 +11417,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         stmt = builder.make_expr_stmt(effect, ins.pc, b);
       }
     } else if (ins.op == OP_SYS_INTRINSIC &&
-               (ins.subop == IR_SYS_BARRIER || ins.subop == IR_SYS_SVC)) {
+               (ins.subop == IR_SYS_BARRIER || ins.subop == IR_SYS_SVC || ins.subop == IR_SYS_MSR)) {
       // SVC reads x0..x8/x16 and writes x0 (and NZCV on Darwin) under an
       // OS-specific ABI that the IR does not model. Fail closed.
+      // DSB/DMB/ISB are not interchangeable with a portable C fence.
+      // REG-MSR-SILENTLY-DROPPED: `msr tpidr_el0, x0; ret` published an empty
+      // body with no loss, because the write has no value to materialize.
+      // See test_display_unmodeled_effects_native.
+      const bool fp_env = ins.imm == kSysRegFpcr || ins.imm == kSysRegFpsr;
       if (ins.subop == IR_SYS_SVC) ++res.unhandled_op_count;
+      else lctx.count_named_unmodeled(ins.subop == IR_SYS_BARRIER ? kNoteBarrier
+                                      : fp_env ? kNoteFpEnv : kNoteSysReg);
       CExpr* effect = lctx.build_inst_rhs(i, 0u);
       if (materialized[i] != 0u && use_counts[i] != 0u) {
         stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), effect, CASSIGN_EQ, ins.pc, b);
@@ -11305,12 +11436,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     } else if (ins.op == OP_NEON_INTRINSIC && is_lowered_neon_store_subop(ins.subop)) {
       stmt = builder.make_expr_stmt(lctx.build_inst_rhs(i, 0u), ins.pc, b);
+    } else if (ins.op == OP_TRAP && ins.subop == TRAP_UNDECODED) {
+      // REG-DISPLAY-UNDECODED-WORD: not a BRK. Keep the address and raw word.
+      lctx.count_named_unmodeled(kNoteUndecoded);
+      CExpr* args[] = {builder.make_const_int(ins.pc, CType::u(64u), false, true, ins.pc, b),
+                       builder.make_const_int(ins.imm, CType::u(32u), false, true, ins.pc, b)};
+      stmt = builder.make_expr_stmt(builder.make_call(hex::StringView("__hex_undecoded"), args, 2u,
+                                                      CType::void_t(), ins.pc, b), ins.pc, b);
     } else if (ins.op == OP_TRAP) {
       CExpr* trap_call = builder.make_call(hex::StringView("__builtin_trap", 14u),
                                            nullptr, 0u, CType::void_t(), ins.pc, b);
       stmt = builder.make_expr_stmt(trap_call, ins.pc, b);
     } else if (materialized[i] != 0u && ins.op != OP_PARAM && ins.op != OP_CALLEE_SAVED && ins.op != OP_PHI &&
                (ins.op != OP_CALL_CLOBBER || (annotate_clobber && annotate_clobber[i] == kScalarSnapshot))) {
+      if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_MRS &&
+          (ins.imm == kSysRegFpcr || ins.imm == kSysRegFpsr)) lctx.count_named_unmodeled(kNoteFpEnv);
       CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
       CExpr* rhs = lctx.build_inst_rhs(i, 0u);
       if (lhs) rhs = lctx.coerce_assign_rhs(lhs->type, rhs, ins.pc, b, i);
@@ -12889,6 +13029,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (helper_conflict("__hex_unknown_post_call_q")) ++res.unhandled_op_count;
     func_ast.arm64_post_call_q_helper = true;
   }
+  if (lctx.unmodeled_notes) {
+    // A program symbol must not be readable as one of the unresolved helpers.
+    const auto reserved = [](const char* p, uint32_t n) {
+      static constexpr char kPrefix[] = "__hex_";
+      if (!p || n < sizeof(kPrefix) - 1u) return false;
+      for (uint32_t i = 0u; i < sizeof(kPrefix) - 1u; ++i) if (p[i] != kPrefix[i]) return false;
+      return true;
+    };
+    bool clash = reserved(name_table.func_name, name_table.func_name_len);
+    for (uint32_t i = 0u; i < name_table.call_count; ++i)
+      clash = clash || reserved(name_table.calls[i].name, name_table.calls[i].name_len);
+    if (clash) ++res.unhandled_op_count;
+  }
   if (jumpout_used) {
     if (helper_conflict("__hex_jumpout") ||
         hex::StringView(name_table.func_name, name_table.func_name_len) == hex::StringView("__hex_jumpout"))
@@ -13281,7 +13434,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.entry_block = input.entry_block;
   func_ast.degraded_to_goto = res.structurer.degraded_to_goto ? 1u : 0u;
   func_ast.degrade_reason = static_cast<uint8_t>(res.structurer.degrade_reason);
-  func_ast.diagnostic_unsupported_calls = res.unhandled_op_count != 0u;
+  // The named helpers have no C declaration, so an annotated operation alone
+  // must not change how the remaining calls are declared.
+  func_ast.diagnostic_unsupported_calls = res.unhandled_op_count != res.annotated_op_count;
+  func_ast.arm64_unmodeled_notes = lctx.unmodeled_notes;
 
   if (builder.oom()) {
     res.arena_oom = true;

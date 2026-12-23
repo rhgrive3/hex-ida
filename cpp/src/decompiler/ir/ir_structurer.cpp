@@ -736,7 +736,9 @@ class CfgStructurer {
     } else if (blk.term_op == TERM_TRAP) {
       const CStmt* last = blk.stmt_count && blk.stmts ? blk.stmts[blk.stmt_count - 1u] : nullptr;
       if (last && last->kind == CSTMT_EXPR && last->expr && last->expr->kind == CEXPR_CALL &&
-          last->expr->text == "__builtin_trap") return true;
+          // REG-DISPLAY-UNDECODED-WORD: the marker is declared noreturn. A
+          // __builtin_trap() after it would claim a BRK that is not there.
+          (last->expr->text == "__builtin_trap" || last->expr->text == "__hex_undecoded")) return true;
       const uint64_t pc = effective_term_addr(blk);
       // A nonempty block is not proof of a noreturn callee. A real trap
       // must remain observable after preceding side effects; unreachable

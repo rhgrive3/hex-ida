@@ -538,9 +538,9 @@ int main() {
   const uint32_t dmb[] = {0xd50339bfu, 0xf9400020u, 0xd65f03c0u};
   const uint32_t dsb[] = {0xd5033f9fu, 0xd65f03c0u};
   const uint32_t isb[] = {0xd5033fdfu, 0xd65f03c0u};
-  decompile(dmb, "dmb_ordered_effect", false);
-  decompile(dsb, "dsb_ordered_effect", false);
-  decompile(isb, "isb_ordered_effect", false);
+  decompile(dmb, "dmb_ordered_effect", false, nullptr, nullptr, IrV2OutputIntent::Recompile);
+  decompile(dsb, "dsb_ordered_effect", false, nullptr, nullptr, IrV2OutputIntent::Recompile);
+  decompile(isb, "isb_ordered_effect", false, nullptr, nullptr, IrV2OutputIntent::Recompile);
   // HEX-SDIV32-PRODUCT-SIGN: Clang 19 -O2 for signed x/10 and x%3.
   const uint32_t sdiv10[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
       0xd37ffd09u, 0x9362fd08u, 0x0b090100u, 0xd65f03c0u};

@@ -958,10 +958,15 @@ static void test_display_post_call_gp() {
   CHECK(snap && !std::strstr(snap + 1, "__hex_unknown_post_call_x("));
   CHECK(std::strstr(body, "42;") && std::strstr(body, "*in_x19 = "));
   decompile_words(merged, 6u, "phi_gp", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
-  // A second use in a successor block is outside the local proof.
+  // A second use in a successor block reads the same snapshot, once named.
   const uint32_t split[] = {enc_bl(16), 0xf9000268u, 0xb4000040u, 0xf9000668u,
                             enc_movz_x(0u, 1u), enc_ret()};
-  decompile_words(split, 6u, "nonlocal_snapshot", HEX_ERR_UNSUPPORTED);
+  const auto across = decompile_words(split, 6u, "nonlocal_snapshot");
+  CHECK(across.validate.unresolved_post_call_gp && (across.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  const auto* once = std::strstr(across.text, "v2 = __hex_unknown_post_call_x(0x100000, 8);");
+  CHECK(once && !std::strstr(once + 6, "__hex_unknown_post_call_x("));
+  CHECK(std::strstr(once, "*in_x19 = v2;") && std::strstr(once, "in_x19[1] = v2;"));
+  decompile_words(split, 6u, "nonlocal_snapshot", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
 }
 
 // 13. A register hole can be AAPCS64 128-bit alignment. Retain the
