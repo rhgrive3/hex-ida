@@ -318,6 +318,16 @@ class IrStore {
   Slot slots_[kMaxSlots];
 };
 
+// Bounded dominator intersection helper used by compute_idom_chk.
+// Returns -1 (fail-closed) on malformed state (out-of-range ids, negative
+// ranks, self-loops, equal-rank non-convergence, or exhausted step guard).
+int32_t intersect_idom_guarded(
+    int32_t a,
+    int32_t b,
+    uint32_t n,
+    const int32_t* idom,
+    const int32_t* rank);
+
 // Access the default global store used by the C ABI.
 IrStore& default_store();
 

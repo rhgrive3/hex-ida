@@ -3,6 +3,56 @@
 namespace hex {
 namespace ir {
 
+int32_t intersect_idom_guarded(
+    int32_t a,
+    int32_t b,
+    uint32_t n,
+    const int32_t* idom,
+    const int32_t* rank) {
+  if (!idom || !rank || n == 0u) return -1;
+  if (a < 0 || b < 0 || static_cast<uint32_t>(a) >= n ||
+      static_cast<uint32_t>(b) >= n || rank[a] < 0 || rank[b] < 0) {
+    return -1;
+  }
+  // Stop condition (resident_ir.compute_idom_chk.intersect_guard):
+  // Bound inner rank-walk steps and bail out on self-loops, out-of-range ids,
+  // negative ranks, or equal-rank non-convergence so malformed dominator state
+  // returns -1 (fail-closed) instead of hanging. Overflow-safe cap: 2*n+4.
+  // Regression test: cpp/tests/test_resident_ir_native.cpp
+  // (test_intersect_idom_guarded_catches_malformed_chains).
+  const uint32_t max_guard =
+      (n <= (UINT32_MAX - 4u) / 2u) ? (n * 2u + 4u) : UINT32_MAX;
+  uint32_t guard = max_guard;
+  while (a != b && guard > 0u) {
+    while (rank[a] > rank[b]) {
+      if (guard == 0u) return -1;
+      --guard;
+      const int32_t next_a = idom[a];
+      if (next_a == a || next_a < 0 || static_cast<uint32_t>(next_a) >= n ||
+          rank[next_a] < 0) {
+        return -1;
+      }
+      a = next_a;
+    }
+    while (rank[b] > rank[a]) {
+      if (guard == 0u) return -1;
+      --guard;
+      const int32_t next_b = idom[b];
+      if (next_b == b || next_b < 0 || static_cast<uint32_t>(next_b) >= n ||
+          rank[next_b] < 0) {
+        return -1;
+      }
+      b = next_b;
+    }
+    if (a != b) {
+      if (guard == 0u) return -1;
+      --guard;
+      if (rank[a] == rank[b]) return -1;
+    }
+  }
+  return (a == b) ? a : -1;
+}
+
 namespace {
 
 constexpr uint64_t kFnvOffsetLo = 0xcbf29ce484222325ULL;
@@ -215,15 +265,10 @@ bool compute_idom_chk(
   }
 
   idom[entry] = static_cast<int32_t>(entry);
-  const uint32_t max_guard = n * 2u + 4u;
+  const uint32_t max_guard =
+      (n <= (UINT32_MAX - 4u) / 2u) ? (n * 2u + 4u) : UINT32_MAX;
   auto intersect = [&](int32_t a, int32_t b) -> int32_t {
-    uint32_t guard = max_guard;
-    while (a != b && guard-- > 0u) {
-      while (a >= 0 && b >= 0 && rank[a] > rank[b]) a = idom[a];
-      while (a >= 0 && b >= 0 && rank[b] > rank[a]) b = idom[b];
-      if (a < 0 || b < 0) return -1;
-    }
-    return (a == b) ? a : -1;
+    return intersect_idom_guarded(a, b, n, idom, rank);
   };
 
   bool changed = true;
