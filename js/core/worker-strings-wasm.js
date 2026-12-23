@@ -56,7 +56,7 @@ export async function scanWorkerStrings(getEngine, {
   const rows = [], threshold = cap + Number(platform);
   const external = value => value > BigInt(Number.MAX_SAFE_INTEGER) ? value : Number(value);
   const add = (offset, byteLength, text, extra) => rows.push({
-    addr: vmAddr + offset, offset: external(offset), byteLength, text: escapeControls(text), ...extra,
+    addr: vmAddr + offset, offset: external(offset), text: escapeControls(text), byteLength, ...extra,
   });
   let pos = 0n, pending = null, carry = new Uint8Array();
   const stopped = () => ({ results:rows.slice(0, cap), cancelled:true, capped:false, scannedBytes:external(pos), complete:false });
@@ -74,7 +74,6 @@ export async function scanWorkerStrings(getEngine, {
     const result = scanBlock(ex, input, flags | (pos >= total ? 2 : 0), min, threshold - rows.length, pending);
     if (!result) { recordFallback(domain + ':rejected'); return null; }
     const { spans, wide, end, start, saved, chars, dropped } = result;
-    const before = rows.length;
     const run = (s, e, length) => {
       const prev = s === 0 ? pending : null;
       const offset = prev?.offset ?? base + BigInt(s);
@@ -86,18 +85,24 @@ export async function scanWorkerStrings(getEngine, {
       return { offset, byteLength, prefix, truncated:byteLength > length };
     };
     const emit = r => add(r.offset, r.byteLength, utf8.decode(r.prefix), r.truncated ? {truncated:true} : {});
-    for (let i=0; i<spans.length; i+=3) emit(run(spans[i], spans[i+1], spans[i+2]));
-    pending = saved ? { ...run(start,end,saved), chars, truncated:!!dropped } : null;
-    if (pending) pending.prefix = pending.prefix.slice();
+    // Both native span streams are sorted and disjoint. Merge during
+    // decoding without sorting or copying the objects a second time.
+    let j=0;
+    const emitBefore = stop => {
+      while (j<spans.length && spans[j]<stop) {
+        emit(run(spans[j],spans[j+1],spans[j+2]));
+        j+=3;
+      }
+    };
     for (let i=0; i<wide.length; i+=2) {
       const s=wide[i], len=wide[i+1]>>>2, be=wide[i+1]&1;
       if (!len || s+len>end) throw new Error('invalid UTF-16 span');
+      emitBefore(s);
       add(base+BigInt(s), len, decoders[be].decode(input.subarray(s,s+len)), {encoding:encodings[be]});
     }
-    if (wide.length) {
-      const ordered = rows.splice(before).sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
-      for (const row of ordered) rows.push(row);
-    }
+    emitBefore(end+1);
+    pending = saved ? { ...run(start,end,saved), chars:Math.min(chars,min), truncated:!!dropped } : null;
+    if (pending) pending.prefix = pending.prefix.slice();
     carry = rows.length < threshold ? input.slice(end) : new Uint8Array();
     progress(external(pos), rows.length);
     await yieldTask();

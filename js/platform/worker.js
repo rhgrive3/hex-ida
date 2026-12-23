@@ -686,8 +686,9 @@ async function scanStrings(msg, signal) {
     yieldTask:() => Promise.resolve(),
   });
   if (native) return native.cancelled ? native : {
-    ...native, complete:BigInt(native.scannedBytes) >= regionBytes && !native.capped,
+    results:native.results, cancelled:false, capped:native.capped,
     truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    scannedBytes:native.scannedBytes, complete:BigInt(native.scannedBytes) >= regionBytes && !native.capped,
   };
   if (msg.autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
   const out = [];

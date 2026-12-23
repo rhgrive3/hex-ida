@@ -3284,8 +3284,9 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
     yieldTask:yieldToQueue,
   });
   if (native) return native.cancelled ? native : {
-    ...native, complete:native.scannedBytes >= regionBytes && !native.capped,
+    results:native.results, cancelled:false, capped:native.capped,
     truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    scannedBytes:native.scannedBytes, complete:native.scannedBytes >= regionBytes && !native.capped,
   };
   if (autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
   const out = [];

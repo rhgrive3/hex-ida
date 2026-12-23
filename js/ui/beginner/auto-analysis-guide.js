@@ -607,7 +607,7 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
   }
 
   if (batch) return batch.finish().map(({ vaHex, displayName, score, category, hasTrueDemangle, stlRecognized }) => ({
-    vaHex, displayName, score, category, reason:buildStarterReason(category, { hasTrueDemangle, stlRecognized }),
+    vaHex, displayName, score, reason:buildStarterReason(category, { hasTrueDemangle, stlRecognized }), category,
   }));
   const sorted = [...rankedByVa.values()].sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
