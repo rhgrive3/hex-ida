@@ -505,6 +505,7 @@ export function resolveVtableRefOwners(opts = {}) {
   if (vtableNumToClassIds.size === 0) return empty();
   if (opts.autoWasm) {
     const result = automaticReferences(opts,classRecords,vtableNumToClassIds,codeBytes,textVa,toBigIntSafe);
+    // clock-ok: elapsed time for the inspector only, after WASM has returned all results.
     const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     result.stats.elapsedMs = Number((t1-t0).toFixed(2));
     return result;

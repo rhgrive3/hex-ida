@@ -7,12 +7,15 @@ bool gather(double* p,unsigned n) {
   auto row=[&](unsigned i){ return p+H+Update*i; };
   for (unsigned i=0;i<n;++i) {
     double* r=row(i);
-    if (r[1] || !r[0]) continue;
-    if (!index_ok(r[0]-1,n) || !index_ok(r[2],9)) return false;
+    // Shape rows share the same key slot but carry amount, decrement and
+    // increment counts in place of the stack/function/update fields.
+    if ((!r[5] && r[1]) || !r[0]) continue;
+    if (!index_ok(r[0]-1,n) || (!r[5] && !index_ok(r[2],9))) return false;
     double* slot=row(unsigned(r[0])-1);
     if (slot[9]==0) slot[9]=i+1;
     else if (r[5]) continue;
     r[6]=slot[9];
+    if (r[5]) { r[7]=r[1] ? r[1] : r[2]+r[3]; continue; }
     const unsigned bit=1u<<unsigned(r[2]);
     if (!(unsigned(slot[10]) & bit)) { slot[10]+=bit; r[7]=1; }
     if (!r[3]) continue;
@@ -33,6 +36,7 @@ bool merge(double* p,unsigned n,unsigned m) {
   for (unsigned i=0;i<n;++i) {
     double* r=row(i);
     if (!index_ok(r[0],n)) return false;
+    for (unsigned k=25;k<28;++k) r[8]+=r[k];
     double& head=row(unsigned(r[0]))[12];
     unsigned hit=n,unknown=n;
     for (unsigned j=unsigned(head);j;j=unsigned(row(j-1)[13])) {
@@ -175,12 +179,28 @@ bool dispatch(double* p,unsigned bytes,unsigned cmd,unsigned n,unsigned m) {
     p[0]=p[0]==0 ? 0 : p[0]==1 ? 1 : 2;
     return true;
   }
+  // Wire IDs identify exact bigint displacements, including negative ones.
+  // The second array carries the cache membership for each ID. Return the
+  // first unseen input index for each displacement, preserving request order.
+  if (cmd==15 && m<=n && bytes==8*(H+n+m)) {
+    unsigned kept=0;
+    for (unsigned i=0;i<n;++i) {
+      if (!index_ok(p[H+i],m)) return false;
+      double& scanned=p[H+n+unsigned(p[H+i])];
+      if (scanned) continue;
+      scanned=1;
+      p[H+kept++]=i;
+    }
+    p[0]=kept;
+    return true;
+  }
   // Never trust scratch columns from a caller. In particular all linked-list
   // heads, parent links and bit masks start empty before their first read.
   const unsigned width=cmd==9 ? Update : cmd==10 ? Place : Site;
   const unsigned first=cmd==9 ? 6 : cmd==10 ? 11 : 5;
   if (bytes<8*(H+n*width)) return false;
-  for (unsigned i=0;i<n;++i) __builtin_memset(p+H+i*width+first,0,8*(width-first));
+  const unsigned end=cmd==10 ? 25 : width; // columns 25..27 carry input step counts
+  for (unsigned i=0;i<n;++i) __builtin_memset(p+H+i*width+first,0,8*(end-first));
   if (cmd==10 && bytes==8*(H+n*Place+m*Fn)) {
     for (unsigned i=0;i<m;++i) __builtin_memset(p+H+n*Place+i*Fn+3,0,16);
   }

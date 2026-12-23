@@ -113,3 +113,21 @@ test('automatic section reads and file header labels are native even on small fi
   assert.deepEqual(result.highEntropy.map(w=>w.kind),['compressed:xz','compressed:gzip']);
   assert.deepEqual(result,await scanBinaryRegionsCrypto(file,regions,{ threshold:0 }));
 });
+
+test('overview keeps separate reason limits and matches exact 64-bit addresses', async () => {
+  const { numericLeadRows } = await import('../js/analysis/auto-control-wasm.js');
+  const a = 0x20000000000000n;
+  const anchors = [a,a,a+1n,a+2n].map(addr=>({addr}));
+  const sources = [a,a,a+3n,a+4n,a+5n].map(addr=>({addr}));
+  const rows = numericLeadRows({anchors,sources});
+  assert.deepEqual(rows.map(row=>row.addr),[a,a+1n,a+3n,a+4n]);
+  assert.deepEqual(rows[0].reasons.map(r=>r.code),['threshold-input-return','threshold-coefficient']);
+  assert.ok(rows.every(row=>row.structuralOnly && !row.score));
+});
+
+test('WASM selects unseen offsets across transfer boundaries without rounding', async () => {
+  const { autoEvidence } = await import('../js/analysis/auto-fusion-wasm.js');
+  const keys = Array(32768).fill('-8').concat(['-8','0','9007199254740993','9007199254740992']);
+  const scan = autoEvidence.location.missingOffsets(keys,new Set(['0']));
+  assert.deepEqual(scan.map(item=>item.offset),[-8n,9007199254740993n,9007199254740992n]);
+});

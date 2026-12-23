@@ -633,6 +633,21 @@ function mergeScannedGroups(state, scannedList, groups) {
 }
 
 function missingOffsets(state, opts, requested) {
+  if (opts.autoWasm) {
+    const keys = [];
+    const append = item => {
+      const key = safeOffsetKey(item?.offset);
+      if (key !== null) keys.push(key);
+    };
+    for (const item of requested || []) append(item);
+    if (state.groups == null) {
+      for (const entry of opts.shapes?.values?.() || []) append(entry);
+      for (const cls of opts.fields?.classes?.values?.() || []) {
+        for (const field of cls?.ivars || []) append(field);
+      }
+    }
+    return opts.autoEvidence.location.missingOffsets(keys, state.scannedOffsets);
+  }
   const candidates = state.groups == null
     ? automaticOffsets(opts, requested)
     : (() => {

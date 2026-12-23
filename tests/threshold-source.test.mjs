@@ -92,3 +92,36 @@ test('real ProgramIndex edges and addr-only adapters preserve the same register-
   assert.deepEqual(traceThresholdSources({...input,program:{functionRange:input.program.functionRange,callersOf:()=>[{from:base,site:va(8)}]}}),expected);
   assert.deepEqual(traceThresholdSources({...input,program:{functionRange:input.program.functionRange,callersOf:()=>[{addr:base,from:va(other),site:va(8)}]}}),[]);
 });
+
+test('automatic threshold sources preserve conservative CFG joins, widths and caller evidence in WASM', async () => {
+  const {traceThresholdSourcesWasm} = await import('../js/analysis/auto-threshold-sources.js');
+  const {getWasmCallCount} = await import('../js/core/wasm-telemetry.js');
+  const before = getWasmCallCount('auto_threshold_sources');
+  const input = fixture([call(0,producer),mov(22,0),cbz(8,16,5),blr,mov(1,22),call(20,consumer),ret],20);
+  const repeated = {...input,anchors:[...input.anchors,...input.anchors],program:{...input.program,
+    callersOf:() => [{addr:base,site:va(20)},{from:base,site:va(20)}]}};
+  const tailBody = [call(0,producer),mov(22,0,true),mov(1,22,true),tail(12,consumer)];
+  const cases = [
+    input, repeated, {...input,signal:AbortSignal.abort()},
+    {...input,program:{...input.program,callersOf:()=>[{addr:base,from:va(other),site:va(20)}]}},
+    fixture([cbz(0,12,5),call(4,producer),mov(22,0),mov(1,22),call(16,consumer),ret],16),
+    fixture([call(0,producer),mov(22,0),cbz(8,16,5),mov(22,31,true),mov(1,22),call(20,consumer),ret],20),
+    fixture([call(0,producer),mov(10,0),blr,mov(1,10),call(16,consumer),ret],16),
+    fixture([call(0,producer),mov(22,0),0xffffffff,mov(1,22),call(16,consumer),ret],16),
+    fixture([call(0,producer),mov(1,0),cbz(8,4,5),call(12,consumer),ret],12),
+    fixture([call(0,producer),mov(1,0),call(8,consumer),ret],8,{producerStart:producer-4}),
+    fixture([call(0,producer),mov(1,0),call(8,consumer),ret],8,{callerEnd:12}),
+    fixture(tailBody,12),fixture(tailBody,12,{keyBits:32}),
+  ];
+  for (const c of cases) assert.deepEqual(traceThresholdSourcesWasm(c),traceThresholdSources(c));
+  assert.equal(traceThresholdSourcesWasm(repeated).length,1);
+  assert.ok(getWasmCallCount('auto_threshold_sources')>before);
+  const previous=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(() => traceThresholdSourcesWasm(input),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (previous===undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=previous;
+  }
+});

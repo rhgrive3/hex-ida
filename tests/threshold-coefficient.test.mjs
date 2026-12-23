@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { findThresholdCoefficients } from '../js/analysis/threshold-coefficient.js';
+import { findThresholdCoefficientsWasm } from '../js/analysis/auto-threshold-wasm.js';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { findThresholdCoefficients as reference } from '../js/analysis/threshold-coefficient.js';
+
+async function findThresholdCoefficients(input) {
+  const before=getWasmCallCount('auto_threshold');
+  const native=await findThresholdCoefficientsWasm(input);
+  assert.ok(getWasmCallCount('auto_threshold')>before);
+  assert.deepEqual(native,await reference(input));
+  return native;
+}
 
 const base = 0x109004000n;
 const table = base + 0x1000n;
@@ -130,4 +140,59 @@ test('REG-AUTO-STRUCTURE: anonymous evidence is available without a preset or do
   assert.deepEqual(await service.overviewStructuralLeads({...options,architecture:'x86_64'},program),[]);
   assert.deepEqual(await service.overviewStructuralLeads({...options,dataSections:[]},program),[]);
   await assert.rejects(service.overviewStructuralLeads(options,program,AbortSignal.abort()),{name:'AbortError'});
+});
+
+test('REG-THRESHOLD-BATCH: loop across a window boundary, cancellation and a predecessor on a remote page', async () => {
+  const input = setup({area:'__TEXT.__const', binary(w) {
+    w[3] = branch(2100 - 3, 0);
+    while (w.length < 2100) w.push(NOP);
+    w.push(jump(4 - 2100));
+  }});
+  const shift = 1024 * 1024 - 40;
+  const codeBytes = new Uint8Array(shift + input.codeBytes.length);
+  codeBytes.set(input.codeBytes, shift);
+  input.codeBytes = codeBytes;
+  input.textLo -= BigInt(shift);
+  assert.equal((await findThresholdCoefficients(input))[0]?.site, base + 28n);
+
+  const controller = new AbortController();
+  const pending = findThresholdCoefficientsWasm({...input, signal:controller.signal});
+  controller.abort();
+  await assert.rejects(pending, {name:'AbortError'});
+});
+
+test('REG-THRESHOLD-BATCH: entry and trial budgets are independent', async () => {
+  for (const accepted of [false, true]) {
+    const input = setup({area:accepted ? '.rdata' : '.data'});
+    const copies = new Uint8Array(64 * 140);
+    for (let i = 0; i < copies.length; i += 64) copies.set(input.codeBytes, i);
+    input.codeBytes = copies;
+    let ranges = 0;
+    input.program.functionRange = site => {
+      ranges++;
+      return {start:site - 28n, end:site + 32n};
+    };
+    const result = await findThresholdCoefficients(input);
+    assert.equal(result.length, accepted ? 32 : 0);
+    assert.equal(ranges, 2 * (accepted ? 32 : 129)); // Native and manual.
+  }
+});
+
+test('REG-THRESHOLD-BATCH: a wrapped ADRP cannot alias a constant section', async () => {
+  const input = setup();
+  input.textLo = 0xfffffffffffff000n;
+  input.dataSections[0].va = 0n;
+  input.program.functionRange = () => ({start:input.textLo, end:input.textLo + 60n});
+  assert.deepEqual(await findThresholdCoefficients(input), []);
+});
+
+test('REG-THRESHOLD-BATCH: automatic discovery never retries in JS', async () => {
+  const saved = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    await assert.rejects(findThresholdCoefficientsWasm(setup()), {code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (saved === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = saved;
+  }
 });

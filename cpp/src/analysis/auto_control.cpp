@@ -210,3 +210,28 @@ uint32_t hex_auto_file_kind(uint32_t prefix,uint32_t tail,uint32_t bytes) {
     default: return 0;
   }
 }
+
+// Per category retain two new addresses in scan order. A source at an
+// existing anchor contributes another reason without consuming a new slot.
+extern "C" HEX_WASM_EXPORT("hex_auto_numeric_leads")
+int32_t hex_auto_numeric_leads(uint64_t* rows, uint32_t bytes, uint32_t anchors) {
+  if (!valid(rows, bytes, 16) || bytes % 16 || anchors > bytes/16) return -1;
+  uint64_t kept[4]{};
+  unsigned count = 0;
+  for (unsigned group = 0; group < 2; ++group) {
+    unsigned seen = 0, added = 0;
+    const unsigned end = group ? bytes/16 : anchors;
+    for (unsigned i = group ? anchors : 0; i < end; ++i) {
+      uint64_t* row = rows + 2*i;
+      row[1] = 0;
+      if (added == 2) continue;
+      unsigned j = 0;
+      while (j < count && kept[j] != row[0]) ++j;
+      if (seen & (1u << j)) continue;
+      seen |= 1u << j;
+      if (j == count) { kept[count++] = row[0]; ++added; }
+      row[1] = j + 1;
+    }
+  }
+  return 0;
+}

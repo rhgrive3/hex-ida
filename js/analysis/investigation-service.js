@@ -79,11 +79,20 @@ function appendNumericObservations(ranked, code, details, symbols) {
   };
 }
 
-async function numericObservations(input, program, signal, includeSources) {
+async function numericObservations(input, program, signal, includeSources, autoWasm = false) {
   abortIfNeeded(signal);
   if (!program || !/^arm64(?:e)?$/i.test(input.architecture ?? '') ||
       !input.codeBytes || input.textVa == null || !input.dataSections?.length) return null;
   const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(program), signal };
+  if (autoWasm) {
+    const [{findThresholdCoefficientsWasm}, {traceThresholdSourcesWasm}] = await Promise.all([
+      import('./auto-threshold-wasm.js'), import('./auto-threshold-sources.js'),
+    ]);
+    abortIfNeeded(signal);
+    const anchors = await findThresholdCoefficientsWasm(scan);
+    abortIfNeeded(signal);
+    return { anchors, sources:traceThresholdSourcesWasm({ ...scan, anchors }) };
+  }
   const anchors = await findThresholdCoefficients(scan);
   abortIfNeeded(signal);
   const sources = includeSources && anchors.length ? traceThresholdSources({ ...scan, anchors }) : [];
@@ -94,10 +103,10 @@ async function numericObservations(input, program, signal, includeSources) {
 // missed anonymous numeric relationships until a specific preset was run.
 // Scan once and publish independently of all goal rankings and pin evidence.
 async function overviewStructuralLeads(input, program, signal) {
-  const observations = await numericObservations(input, program, signal, true);
+  const observations = await numericObservations(input, program, signal, true, true);
   if (!observations) return [];
-  const rows = appendNumericObservations({candidates:[]}, 'threshold-coefficient', observations.anchors);
-  return appendNumericObservations(rows, 'threshold-input-return', observations.sources).candidates;
+  const { numericLeadRows } = await import('./auto-control-wasm.js');
+  return numericLeadRows(observations);
 }
 
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
@@ -907,7 +916,8 @@ export class InvestigationService {
 
   collectShapes(options = {}) {
     const epoch = this.#syncEpoch();
-    if (options.autoWasm && this.app.ensureAutoShapes) {
+    if (options.autoWasm) {
+      if (!this.app.ensureAutoShapes) return Promise.resolve(null);
       return this.#shared(`autoShapes:${epoch}`, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
     }
     if (this.app.shapes) return Promise.resolve(this.app.shapes);
@@ -1447,7 +1457,7 @@ export class InvestigationService {
         report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
       } catch (error) {
         abortIfNeeded(options.signal);
-        if (error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
+        if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
         recordFallback('investigation:threshold-shape-failed');
         report.notes.push('threshold-shape-failed');

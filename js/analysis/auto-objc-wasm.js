@@ -30,7 +30,8 @@ function wireSections(input,len) {
 }
 
 export function autoObjc(o) {
-  const start=performance.now(), image=o.image;
+  const image=o.image;
+  const start=performance.now(); // clock-ok: report ObjC parsing duration only
   const raw=o.bytes instanceof Uint8Array ? o.bytes : image?.bytes;
   const bytes=raw instanceof Uint8Array ? new Uint8Array(raw.buffer,raw.byteOffset,raw.byteLength) : new Uint8Array();
   const sections=wireSections(image?.sections ?? o.sections ?? [],bytes.length);
@@ -100,5 +101,5 @@ export function autoObjc(o) {
   return {classes:[...classes.values()],methodsByIMP,classSymbols,ivarSymbols,
     completeness:stats[2]?'partial':'complete',truncated:!!stats[2],
     stats:{classListCount:stats[0],catListCount:stats[1],classesRecovered:classes.size,
-      methodsRecovered:methodsByIMP.size,elapsedMs:Number((performance.now()-start).toFixed(2))}};
+      methodsRecovered:methodsByIMP.size,elapsedMs:Number((performance.now()-start).toFixed(2))}}; // clock-ok: telemetry only, after parsing
 }

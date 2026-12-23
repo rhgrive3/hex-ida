@@ -133,3 +133,28 @@ export function createAutoControl(o, goalCount) {
 export function assertAutoEngine() {
   createAutoControl({}, 0);
 }
+
+// Decode the selected addresses and their reason lists in native order.
+export function numericLeadRows({anchors, sources}) {
+  const entries = [...anchors, ...sources];
+  if (!entries.length) return [];
+  const data = new BigUint64Array(entries.length * 2);
+  for (const [i, detail] of entries.entries()) data[i * 2] = detail.addr;
+  requireAutoBatch('auto_numeric_leads', 'hex_auto_numeric_leads', data.byteLength, (run, buffer, ptr) => {
+    const view = new BigUint64Array(buffer, ptr, data.length);
+    view.set(data);
+    if (run(ptr, data.byteLength, anchors.length) !== 0) return null;
+    data.set(view);
+    return true;
+  });
+  const rows = [];
+  for (const [i, detail] of entries.entries()) {
+    const slot = Number(data[i * 2 + 1]) - 1;
+    if (slot < 0) continue;
+    const code = i < anchors.length ? 'threshold-coefficient' : 'threshold-input-return';
+    const row = rows[slot] ??= { addr:detail.addr, site:detail.site, name:null,
+      score:0, stars:0, confidence:0, reasons:[], structuralOnly:true };
+    row.reasons.unshift({code, detail, points:0});
+  }
+  return rows;
+}
