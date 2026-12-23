@@ -5,7 +5,10 @@ import {
   isFactoryIssuedDiscoveryRebuildBinding,
   verifyDiscoveryReparse,
 } from '../analysis/discovery/artifact.js';
+import { RangeReader } from '../bytesource/range-reader.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
+export const DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES = 128 * 1024 * 1024;
 export const REBUILD_TRANSACTION_SCHEMA = 'hex-rebuild-transaction-v2';
 export const REBUILD_VALIDATION_SCHEMA = 'hex-rebuild-validation-v2';
 export const INDEPENDENT_ORACLE_RESULT_SCHEMA = 'hex-rebuild-independent-oracle-result-v1';
@@ -778,18 +781,74 @@ const impact = {
   return issued;
 }
 
-async function sourceBytes(source) {
-  if (typeof Blob !== 'undefined' && source instanceof Blob) return new Uint8Array(await source.arrayBuffer());
+async function readBoundedWithRangeReader(reader, maxBytes, signal) {
+  const total = reader.size;
+  if (total > maxBytes) {
+    recordFallback('rebuild_v2:source_size_limit');
+    const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${total} > ${maxBytes}`);
+    err.code = 'SOURCE_SIZE_LIMIT';
+    throw err;
+  }
+  if (total === 0) return new Uint8Array(0);
+  const out = new Uint8Array(total);
+  const step = Math.max(64 * 1024, Math.min(reader.maxPageSize || 2 * 1024 * 1024, total));
+  for (let offset = 0; offset < total; offset += step) {
+    if (signal?.aborted) {
+      const err = new Error('rebuild-v2-cancelled-during-read');
+      err.name = 'AbortError';
+      throw err;
+    }
+    const len = Math.min(step, total - offset);
+    const chunk = await reader.read(offset, len, { signal });
+    if (!(chunk instanceof Uint8Array) || chunk.byteLength !== len) {
+      const err = new Error(`rebuild-v2-source-truncated-at-offset: offset=${offset} expected=${len} got=${chunk?.byteLength ?? 0}`);
+      err.code = 'SOURCE_TRUNCATED';
+      throw err;
+    }
+    out.set(chunk, offset);
+  }
+  return out;
+}
+
+async function sourceBytes(source, { maxBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, signal = null } = {}) {
+  if (signal?.aborted) {
+    const err = new Error('rebuild-v2-cancelled-before-read');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const declared = declaredSourceLength(source);
+  if (declared != null && declared > maxBytes) {
+    recordFallback('rebuild_v2:source_size_limit');
+    const err = new RangeError(`rebuild-v2-source-size-limit-exceeded: ${declared} > ${maxBytes}`);
+    err.code = 'SOURCE_SIZE_LIMIT';
+    throw err;
+  }
+  if (source instanceof RangeReader) {
+    return readBoundedWithRangeReader(source, maxBytes, signal);
+  }
+  if ((typeof Blob !== 'undefined' && source instanceof Blob)
+    || (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0)) {
+    const ownedReader = RangeReader.fromBlob(source);
+    try {
+      return await readBoundedWithRangeReader(ownedReader, maxBytes, signal);
+    } finally {
+      ownedReader.clear();
+    }
+  }
   return toBytes(source).slice();
 }
 
 // #8796: an admissible length is available from primitive source metadata
-// (typed views, ArrayBuffers, arrays, and a Blob's declared size) before any
-// whole-binary read, so an explicit output budget can be admitted before the
-// source is materialized and hashed.
+// (typed views, ArrayBuffers, arrays, RangeReader, and a Blob's declared size)
+// before any whole-binary read, so an explicit or default output budget can be
+// admitted before the source is materialized and hashed.
 function declaredSourceLength(source) {
+  if (source instanceof RangeReader) return source.size;
   if (typeof Blob !== 'undefined' && source instanceof Blob) {
     return Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
+  }
+  if (source && typeof source === 'object' && typeof source.slice === 'function' && Number.isSafeInteger(source.size) && source.size >= 0) {
+    return source.size;
   }
   if (source instanceof Uint8Array || source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return source.byteLength;
   if (Array.isArray(source)) return source.length;
@@ -929,6 +988,27 @@ function relocationBindingsMatchMaterialization(transaction, materialized) {
   return true;
 }
 
+function resolveMaxSourceBytes(transaction, options, invalidStatus) {
+  let sourceCeiling = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
+  if (options.maxSourceBytes != null) {
+    try { sourceCeiling = positiveSafe(options.maxSourceBytes, DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, 2_147_483_647, 'rebuild-v2-max-source-budget-invalid'); }
+    catch { return { ok: false, result: { status: invalidStatus, reason: 'rebuild-v2-max-source-budget-invalid', transactionId: transaction.transactionId } }; }
+  }
+  if (options.maxOutputBytes == null) {
+    return { ok: true, maxSourceBytes: sourceCeiling, declaredLimit: null };
+  }
+  let declaredLimit;
+  try { declaredLimit = positiveSafe(options.maxOutputBytes, 2_147_483_647, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
+  catch { return { ok: false, result: { status: invalidStatus, reason: 'rebuild-v2-max-output-budget-invalid', transactionId: transaction.transactionId } }; }
+  const sizeDelta = transaction.sizeDelta;
+  if (!Number.isSafeInteger(sizeDelta)) {
+    return { ok: false, result: { status: invalidStatus, reason: 'rebuild-v2-size-delta-invalid', transactionId: transaction.transactionId } };
+  }
+  const shrinkAllowance = sizeDelta < 0 ? Math.min(sourceCeiling, -sizeDelta) : 0;
+  const maxSourceBytes = Math.min(sourceCeiling, Math.max(declaredLimit, declaredLimit + shrinkAllowance));
+  return { ok: true, maxSourceBytes, declaredLimit };
+}
+
 export async function materializeRebuildTransaction(transaction, source, options = {}) {
   if (!transaction || transaction.schemaVersion !== REBUILD_TRANSACTION_SCHEMA) return { status: 'rejected', reason: 'rebuild-v2-transaction-schema-invalid' };
   if (!transactionIdentityValid(transaction)) return { status: 'rejected', reason: 'rebuild-v2-transaction-identity-invalid', transactionId: transaction.transactionId || null };
@@ -937,10 +1017,10 @@ export async function materializeRebuildTransaction(transaction, source, options
   // is read, hashed, and copied; otherwise the advertised resource budget
   // cannot protect materialization admission. The implicit budget is derived
   // from the source length itself, so only an explicit limit is evaluable here.
-  if (options.maxOutputBytes != null) {
-    let declaredLimit;
-    try { declaredLimit = positiveSafe(options.maxOutputBytes, 2_147_483_647, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
-    catch { return { status: 'rejected', reason: 'rebuild-v2-max-output-budget-invalid' }; }
+  const sourceBudget = resolveMaxSourceBytes(transaction, options, 'rejected');
+  if (!sourceBudget.ok) return sourceBudget.result;
+  const { maxSourceBytes, declaredLimit } = sourceBudget;
+  if (declaredLimit != null) {
     const declaredLength = declaredSourceLength(source);
     if (declaredLength != null) {
       const declaredFinal = declaredLength + transaction.sizeDelta;
@@ -950,8 +1030,17 @@ export async function materializeRebuildTransaction(transaction, source, options
     }
   }
   let original;
-  try { original = await sourceBytes(source); }
-  catch (error) { return { status: 'rejected', reason: 'rebuild-v2-source-unavailable', detail: String(error?.message || error), transactionId: transaction.transactionId }; }
+  try { original = await sourceBytes(source, { maxBytes: maxSourceBytes, signal: options.signal }); }
+  catch (error) {
+    if (options.signal?.aborted || error?.name === 'AbortError') {
+      return { status: 'cancelled', reason: 'rebuild-v2-cancelled-during-materialization', transactionId: transaction.transactionId };
+    }
+    if (error?.code === 'SOURCE_SIZE_LIMIT') {
+      return { status: 'rejected', reason: 'rebuild-v2-source-size-limit-exceeded', maxBytes: maxSourceBytes, transactionId: transaction.transactionId };
+    }
+    return { status: 'rejected', reason: 'rebuild-v2-source-unavailable', detail: String(error?.message || error), transactionId: transaction.transactionId };
+  }
+  if (options.signal?.aborted) return { status: 'cancelled', reason: 'rebuild-v2-cancelled-during-materialization', transactionId: transaction.transactionId };
   const observedHash = hashBytes(original);
   if (observedHash !== transaction.sourceHash) return { status: 'rejected', reason: 'rebuild-v2-source-identity-mismatch', expected: transaction.sourceHash, observed: observedHash, transactionId: transaction.transactionId };
 
@@ -1091,8 +1180,19 @@ export async function validateRebuildTransaction(transaction, materialized, opti
   if (!materialized || materialized.status !== 'materialized' || materialized.transactionId !== transaction.transactionId) return { status: 'invalid', reason: 'rebuild-v2-materialization-invalid' };
   let original;
   if (options.original == null) return { status: 'invalid', reason: 'rebuild-v2-original-source-required', transactionId: transaction.transactionId };
-  try { original = await sourceBytes(options.original); }
-  catch (error) { return { status: 'invalid', reason: 'rebuild-v2-original-source-unavailable', detail: String(error?.message || error), transactionId: transaction.transactionId }; }
+  const sourceBudget = resolveMaxSourceBytes(transaction, options, 'invalid');
+  if (!sourceBudget.ok) return sourceBudget.result;
+  const { maxSourceBytes } = sourceBudget;
+  try { original = await sourceBytes(options.original, { maxBytes: maxSourceBytes, signal: options.signal }); }
+  catch (error) {
+    if (options.signal?.aborted || error?.name === 'AbortError') {
+      return { status: 'cancelled', reason: 'rebuild-v2-cancelled-during-validation', transactionId: transaction.transactionId };
+    }
+    if (error?.code === 'SOURCE_SIZE_LIMIT') {
+      return { status: 'invalid', reason: 'rebuild-v2-source-size-limit-exceeded', maxBytes: maxSourceBytes, transactionId: transaction.transactionId };
+    }
+    return { status: 'invalid', reason: 'rebuild-v2-original-source-unavailable', detail: String(error?.message || error), transactionId: transaction.transactionId };
+  }
   if (!materializationIdentityValid(transaction, materialized, original)) return { status: 'invalid', reason: 'rebuild-v2-materialization-identity-invalid', transactionId: transaction.transactionId };
   if (transaction.requireIndependentOracle === true && options.loaderReparse === options.independentOracle) {
     return { status: 'invalid', reason: 'rebuild-v2-independent-oracle-reuses-loader', transactionId: transaction.transactionId };
