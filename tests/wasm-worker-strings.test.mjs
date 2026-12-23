@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import * as engine from '../js/core/scan-worker-bridge.js';
 import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { machoBytes, workerClient } from './helpers/performance-worker.mjs';
+import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
 import { rankStarterFunctions } from '../js/ui/beginner/auto-analysis-guide.js';
 
 function worker(bridge) {
@@ -143,7 +144,6 @@ test('REG-DISCOVERY-TAIL: alternate exact seeds, conditional targets and bounded
 });
 
 test('REG-AUTO-CACHE: automatic scans cannot reuse pending or completed manual scans',async()=>{
-  const {installSharedAppArtifacts}=await import('../js/analysis/shared-app-artifacts.js');
   const regions=[{id:'r',section:'__cstring',size:64n,vmAddr:0x1000n}];
   for (const pending of [true,false]) {
     const calls=[];
