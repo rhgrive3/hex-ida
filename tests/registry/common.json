@@ -1088,6 +1088,11 @@
       "lane": "pr-full"
     },
     {
+      "path": "tests/audit-t08-cache-complexity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/deep-audit-track-09.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
