@@ -12,6 +12,7 @@ import {
 } from '../../tools/validation/scpa-integration-ownership.mjs';
 import { loadManifest as load7, validateFiles as validate7 } from '../../tools/validation/phase7-ownership.mjs';
 import { loadManifest as load8, validateFiles as validate8 } from '../../tools/validation/phase8-ownership.mjs';
+import { BASE, HEAD, LANE, githubWorkflow, ownershipLaneTrace, runOwnershipLane } from './support/ownership-lane.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const manifest = loadScpaManifest();
@@ -138,46 +139,39 @@ test('CLI uses exact Git inventory, including deleted foreign files, before emit
   }
 });
 
-test('both CI providers route through whole-inventory validation and preserve the old negative controls', () => {
-  const circle = fs.readFileSync(path.join(ROOT, '.circleci/config.yml'), 'utf8');
+test('the shared lane and its GitHub fallback route through whole-inventory validation and preserve the old negative controls', () => {
   for (const phase of [7, 8]) {
     const github = fs.readFileSync(path.join(ROOT, `.github/workflows/phase${phase}-ownership.yml`), 'utf8');
-    const start = circle.indexOf(`  phase${phase}-ownership:`);
-    const tail = circle.slice(start);
-    const end = tail.slice(1).search(/^  [a-z][a-z0-9-]*:/m);
-    const circleJob = end < 0 ? tail : tail.slice(0, end + 1);
-    for (const workflow of [circleJob, github]) {
-      assert.ok(workflow.includes(branch));
-      assert.ok(workflow.includes('node --test tests/ci/scpa-integration-ownership.test.mjs'));
-      const helper = workflow.indexOf('FILES_JSON="$(node tools/validation/scpa-integration-ownership.mjs');
-      assert.ok(helper >= 0);
-      const remaining = workflow.slice(helper);
-      assert.match(remaining, new RegExp(`--phase ${phase}`));
-      assert.ok(remaining.indexOf(`node tools/validation/phase${phase}-ownership.mjs --files-json "$FILES_JSON"`) > 0);
-      assert.ok(workflow.includes(phase === 7 ? 'js/semantics/ir/nodes.js' : 'js/semantics/ssa/build.js'));
+    for (const via of [LANE, githubWorkflow(phase)]) {
+      const trace = ownershipLaneTrace(phase, branch, via);
+      const contract = trace.indexOf('node --test tests/ci/scpa-integration-ownership.test.mjs');
+      assert.ok(contract >= 0);
+      const helper = trace.indexOf(`node tools/validation/scpa-integration-ownership.mjs --branch "${branch}" --phase "${phase}" --base-sha "${BASE}" --head-sha "${HEAD}"`);
+      assert.ok(helper > contract);
+      const validator = trace.indexOf(`node tools/validation/phase${phase}-ownership.mjs --files-json "PROJECTED"`);
+      assert.ok(validator > helper);
+      const control = phase === 7 ? 'js/semantics/ir/nodes.js' : 'js/semantics/ssa/build.js';
+      assert.ok(trace.indexOf(`node tools/validation/phase${phase}-ownership.mjs --files-json "["${control}"]"`) > validator);
+      for (const fail of ['node --test', 'node tools/validation/scpa-integration-ownership.mjs', '"PROJECTED"']) {
+        assert.equal(runOwnershipLane(phase, branch, { via, fail }).status, 1, `${fail} must stop the lane`);
+      }
     }
-    for (const file of ['tools/validation/phase5-ownership.mjs', 'tools/validation/scpa-integration-ownership.mjs', 'tools/validation/phase-ownership/scpa-integration.json', 'tests/ci/scpa-integration-ownership.test.mjs']) {
+    for (const file of ['tools/validation/phase5-ownership.mjs', 'tools/validation/scpa-integration-ownership.mjs', 'tools/validation/phase-ownership/scpa-integration.json', 'tests/ci/scpa-integration-ownership.test.mjs', LANE]) {
       assert.ok(github.includes(`- '${file}'`), `${file} must trigger the manual fallback definition's PR path contract`);
-      assert.ok(circleJob.includes(file.replaceAll('.', '\\.')), `${file} must trigger CircleCI impact detection`);
     }
   }
 });
 
-test('CircleCI always checks the registered integration branch, including changes outside phase trigger paths', () => {
-  const circle = fs.readFileSync(path.join(ROOT, '.circleci/config.yml'), 'utf8');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scpa-impact-'));
-  try {
-    for (const phase of [7, 8]) {
-      const start = circle.indexOf(`          name: Detect Phase ${phase} ownership impact`);
-      const body = circle.slice(start).split('          command: |\n')[1].split('\n      - run:')[0];
-      const script = body.split('\n').map((line) => line.replace(/^ {12}/, '')).join('\n');
-      const bashEnv = path.join(root, `phase${phase}.env`);
-      // Run in an empty directory: the generic impact helper is unavailable.
-      // This must nevertheless run the whole-inventory integration gate.
-      const result = spawnSync('bash', ['-c', script], { cwd: root, encoding: 'utf8',
-        env: { ...process.env, CIRCLE_BRANCH: branch, BASH_ENV: bashEnv } });
-      assert.equal(result.status, 0, result.stderr);
-      assert.match(fs.readFileSync(bashEnv, 'utf8'), new RegExp(`^export RUN_PHASE${phase}_OWNERSHIP=true$`, 'm'));
-    }
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+test('the ownership lane has no impact shortcut that could skip the registered integration branch', () => {
+  // The retired CircleCI jobs could exit 0 on an unmatched path set. A lane run
+  // always reaches the whole-inventory gate, even for an empty change.
+  for (const phase of [7, 8]) {
+    const result = runOwnershipLane(phase, branch, { changed: [] });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.trace, /scpa-integration-ownership\.mjs --branch/);
+    assert.match(result.trace, new RegExp(`phase${phase}-ownership\\.mjs --check-manifest`));
+    const similar = runOwnershipLane(phase, `${branch}-similar`);
+    assert.equal(similar.status, 0, similar.stderr);
+    assert.doesNotMatch(similar.trace, /scpa-integration-ownership/, 'a similar branch must not inherit the integration route');
+  }
 });

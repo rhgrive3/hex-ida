@@ -1612,6 +1612,41 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     }
   }
 
+  // REG-DWARF-STRUCT-ARG (wasm-user-overlay.test.mjs): the native
+  // parameter a1 can acquire its struct layout but lose its source name.
+  // Reuse the scoped overlay's token handling only when both DWARF views
+  // agree with the function and GP position. Never rename an existing
+  // user symbol, a member, or a helper's identically named argument.
+  /** @type {{ functionPrototype?: {name?: string, params?: {name: string, type: string}[]},
+   *  functionDwarfTypes?: {params?: Record<string, {name: string, isPointer: boolean,
+   *    byValIndirect?: boolean, paramIndex: number, regIdx: number, structName: string}>} }} */
+  const metadata = opts;
+  const prototype = metadata.functionPrototype;
+  const bindings = metadata.functionDwarfTypes?.params;
+  if (bindings && Array.isArray(prototype?.params) && !cxxInfo.active && sigIdx >= 0) {
+    const sig = matchSignatureLine(rawLines[sigIdx]);
+    const params = sig && sig[3] === prototype.name ? splitTopLevelCommas(sig[4]).map(parseParamEntry) : [];
+    if (params.length === prototype.params.length && params.length <= 8) {
+      const prelude = collectCodeIdentifiers(rawLines.slice(0, sigIdx));
+      for (let i = 0; i < params.length; ++i) {
+        const slot = params[i].name;
+        if (slot !== `a${i + 1}`) break;
+        const source = prototype.params[i];
+        const name = sanitizeIdentifier(source?.name);
+        if (!name || !/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || codeIdents.has(name) ||
+            prelude.has(slot) || varRenameMap.has(slot) || reverseVarMap.has(name) ||
+            lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, slot)) continue;
+        const binding = bindings[name];
+        if (binding?.name !== name || binding.isPointer !== true || binding.byValIndirect ||
+            binding.paramIndex !== i || binding.regIdx !== i ||
+            !/^[A-Za-z_]\w*$/.test(binding.structName) ||
+            ![binding.structName + ' *', 'struct ' + binding.structName + ' *'].includes(source.type)) continue;
+        varRenameMap.set(slot, name);
+        reverseVarMap.set(name, slot);
+      }
+    }
+  }
+
   const combinedRenameMap = new Map([...calleeRenameMap, ...varRenameMap]);
 
   const funcNameOverride = lookupName(notesIndex, funcAddrBig, rawFuncAddr);

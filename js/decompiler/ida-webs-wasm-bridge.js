@@ -1,6 +1,7 @@
 // Phase 11: 1-shot WASM bridge for full `ida-webs.js` (`splitWebs`).
 // INV-005 compliant: ZERO imports from `js/targets/architecture/`.
 
+import { recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { getWasmExports as sharedGetWasmExports } from './ida-stages-wasm-bridge.js';
 import { recordFallback, recordWasmCall } from '../core/hex-engine-bridge.js';
 
@@ -286,10 +287,10 @@ export function splitWebsWasm(recs, opts = null) {
     }
 
     return { added, noEntry };
-  } catch (_err) {
-    recordFallback('ida_webs_full:wasm_throw');
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_webs_full:wasm_throw', err);
     return undefined;
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_webs_full');
   }
 }

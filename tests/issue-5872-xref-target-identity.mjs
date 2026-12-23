@@ -27,7 +27,7 @@ async function xrefsRaw(targetLiteral) {
   context.importScripts = () => {};
   for (const file of [
     'js/macho.js', 'js/words.js', 'js/worker-budget.js', 'js/address-provenance.js',
-    'js/worker-legacy.js', 'js/worker-fixes.js', 'js/worker-xref-target-identity-fix.js',
+    'js/worker-legacy.js', 'js/worker-fixes.js',
     'js/worker-xref-memory-fix.js', 'js/worker-loop-provenance-fix.js',
     'js/worker-loop-unconditional-fix.js',
   ]) {
@@ -56,7 +56,7 @@ async function xrefsRaw(targetLiteral) {
     slices = [{ regions: [region], functionStarts: [] }];
     currentEpoch = 0;
   `, context);
-  return vm.runInContext(`findXrefs({ regionId:'code', target: (${targetLiteral}), limit:100, requestId:null, epoch:0 })`, context);
+  return vm.runInContext(`findXrefsLoopSafe({ regionId:'code', target: (${targetLiteral}), limit:100, requestId:null, epoch:0 })`, context);
 }
 
 // Canonical primitive identities keep returning the existing xref evidence.

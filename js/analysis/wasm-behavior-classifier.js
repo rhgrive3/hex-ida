@@ -299,8 +299,8 @@ export function classifyArm64Behavior(bytes, opts = {}) {
       const wasmRes = runWasmClassifier(ex, u8, truncated);
       if (wasmRes) return wasmRes;
       recordFallback('behavior_classifier:wasm_returned_zero');
-    } catch {
-      recordFallback('behavior_classifier:wasm_exception');
+    } catch (err) {
+      recordFallback('behavior_classifier:wasm_exception', err);
     }
   }
 

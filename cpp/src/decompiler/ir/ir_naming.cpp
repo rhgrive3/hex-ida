@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_naming.hpp"
+#include "decompiler/ir/c_ast.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -658,6 +659,25 @@ void assign_ir_names(
       out_table->calls[out_table->call_count++] = cent;
     }
   }
+}
+
+const char* resolve_ir_til_field_name(const hex::til::TilView& til, const IrType& base,
+                                      const CType& emitted_base, uint32_t offset,
+                                      const CType& element, uint64_t stride) {
+  if (emitted_base.ptr_depth != 1u || element.ptr_depth != 0u ||
+      (emitted_base.kind != CTYPE_CUSTOM && emitted_base.kind != CTYPE_STRUCT) ||
+      base.name_len >= sizeof(base.name) ||
+      emitted_base.custom_name != hex::StringView(base.name, base.name_len)) return nullptr;
+  hex::til::TilField field{};
+  const IrType ty = resolve_til_struct_field(til, base, offset, &field);
+  if (ty.is_unknown() || ty.bit_width != element.width_bits ||
+      (stride && field.struct_size != stride) ||
+      field.name_len >= kIrNameCap || !is_valid_c_ident(field.name, field.name_len)) return nullptr;
+  if ((ty.kind == TypeKind::INT_N && element.kind == CTYPE_INT) ||
+      (ty.kind == TypeKind::UINT_N && element.kind == CTYPE_UINT) ||
+      ((ty.kind == TypeKind::FLOAT || ty.kind == TypeKind::DOUBLE) && element.kind == CTYPE_FLOAT))
+    return field.name;
+  return nullptr;
 }
 
 const char* resolve_ir_struct_field_name(

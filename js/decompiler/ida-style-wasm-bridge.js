@@ -1,6 +1,7 @@
 // WASM bridge for ida-style.js idaStyleCore (Phase 15 full-body migration).
-// Strictly INV-005 compliant: imports only from ../core/.
 
+import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
+import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -111,25 +112,6 @@ function hasCustomStageHook(options) {
     if (typeof options[name] === 'function') return true;
   }
   return false;
-}
-
-function rawLineText(item) {
-  return typeof item === 'string' ? item : String(item?.text ?? '');
-}
-
-function computeIndentFromLine(item, text) {
-  if (item && typeof item === 'object' && Number.isInteger(item.indent)) {
-    return item.indent | 0;
-  }
-  let spaces = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    if (ch === 32) spaces += 1;
-    else if (ch === 9) spaces += 4;
-    else if (ch === 13 || ch === 10 || ch === 12 || ch === 11) spaces += 1;
-    else break;
-  }
-  return Math.floor(spaces / 4) | 0;
 }
 
 function encodeGlobalTypes(globalTypes) {
@@ -250,55 +232,6 @@ function buildBaseOptFlags(options) {
   return { flags, bodyIndent, workBudget, maxVarsPerLine, reexecutable };
 }
 
-/** @param {any} base @param {any[] | null} extraSrcs */
-function mergeFinalSources(base, extraSrcs) {
-  if (!Array.isArray(extraSrcs) || extraSrcs.length === 0) return base;
-  const addrList = [];
-  const addrSeen = new Set();
-  const rowList = [];
-  const rowSeen = new Set();
-  const addAddr = (a) => {
-    if (a === null || a === undefined || a === '') return;
-    const k = String(a);
-    if (!addrSeen.has(k)) { addrSeen.add(k); addrList.push(a); }
-  };
-  const addRow = (r) => {
-    if (r === null || r === undefined) return;
-    const k = String(r);
-    if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
-  };
-  const collect = (it) => {
-    if (!it || typeof it !== 'object') return;
-    if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
-    addAddr(it.addr);
-    if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
-    addRow(it.row);
-  };
-  collect(base);
-  for (const s of extraSrcs) collect(s);
-  if (addrList.length === 0 && rowList.length === 0) return base;
-  const prevSrc = (base.source && typeof base.source === 'object') ? base.source : {};
-  return { ...base, source: { ...prevSrc, addresses: addrList, rows: rowList } };
-}
-
-/** @param {any} src @param {number} indent @param {string} code @param {string} cmt @param {string} kind @param {boolean} blank @param {boolean} usesObjects @param {any[] | null} [extraSrcs] */
-function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects, extraSrcs = null) {
-  const text = blank ? '' : code + (cmt ? (code ? ' ' : '') + cmt : '');
-  if (!usesObjects) {
-    return blank ? '' : '    '.repeat(Math.max(0, indent)) + text;
-  }
-  const rawBase = src && typeof src === 'object'
-    ? src
-    : { row: null, addr: null, note: null, _origIdx: -1 };
-  const base = extraSrcs ? mergeFinalSources(rawBase, extraSrcs) : rawBase;
-  return {
-    ...base,
-    kind: blank ? 'blank' : (base.kind ?? kind ?? 'stmt'),
-    indent,
-    text,
-  };
-}
-
 function invokeStyleCoreOnce(ex, params) {
   const {
     inRecs,
@@ -388,8 +321,8 @@ function invokeStyleCoreOnce(ex, params) {
     return { status: 'fallback', reason: 'ida_style_full:scratch_budget' };
   }
 
-  ex.hex_engine_scratch_reset();
   try {
+    ex.hex_engine_scratch_reset();
     const pText = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
     const pRecs = ex.hex_engine_scratch_alloc(recCount * IN_REC_SIZE) >>> 0;
     const pLitsBuf = litsBufLen > 0 ? (ex.hex_engine_scratch_alloc(litsBufLen) >>> 0) : 0;
@@ -749,10 +682,11 @@ function invokeStyleCoreOnce(ex, params) {
         outTypedefsText,
       },
     };
-  } catch {
-    return { status: 'fallback', reason: 'ida_style_full:exception' };
+  } catch (err) {
+    recordBridgeFailure(ex, 'ida_style_full:exception', err);
+    return { status: 'failed' };
   } finally {
-    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    resetScratchSafe(ex, 'ida_style_full');
   }
 }
 
@@ -800,11 +734,12 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     }
   }
   const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
+  const indentUnit = usesObjects ? 4 : detectIndentUnit(lines);
   const inRecs1 = new Array(lines.length);
   for (let i = 0; i < lines.length; i++) {
     const item = lines[i];
-    const text = rawLineText(item);
-    const indent = computeIndentFromLine(item, text);
+    const text = lineText(item);
+    const indent = lineIndent(item, text, indentUnit);
     const kindStr = (item && typeof item === 'object' && typeof item.kind === 'string') ? item.kind : null;
     const blank = (kindStr === 'blank') || text.trim() === '';
     inRecs1[i] = {
@@ -837,8 +772,8 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     let insertAt = 0;
     const CTRL_HEAD_RE = /^(?:if|else\s+if|while|for|switch)\s*\(/;
     for (let i = 1; i < finalLines.length; i++) {
-      const rawCur = rawLineText(finalLines[i]);
-      const rawPrev = rawLineText(finalLines[i - 1]);
+      const rawCur = lineText(finalLines[i]);
+      const rawPrev = lineText(finalLines[i - 1]);
       const t = rawCur.trim();
       const prev = rawPrev.trim();
       if (t === '{' && !/^\s/.test(rawCur) && !/^\s/.test(rawPrev) && /\)\s*$/.test(prev) && !CTRL_HEAD_RE.test(prev)) {
@@ -871,6 +806,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     premasked: false,
   });
 
+  if (res1.status === 'failed') return undefined;
   if (res1.status === 'fallback') {
     recordFallback(res1.reason);
     return undefined;
@@ -934,7 +870,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     const phase1Extras = collectExtraSrcsPerRec(recs1, inRecs1);
     for (let i = 0; i < recs1.length; i++) {
       if (phase1Extras[i] && recs1[i].src && typeof recs1[i].src === 'object') {
-        recs1[i] = { ...recs1[i], src: mergeFinalSources(recs1[i].src, phase1Extras[i]) };
+        recs1[i] = { ...recs1[i], src: mergeSourceObjects(recs1[i].src, phase1Extras[i]) };
       }
     }
   }
@@ -1007,6 +943,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   }
 
   const call2Flags = (baseFlags | HEX_STYLE_OPT_INPUT_PREMASKED | HEX_STYLE_OPT_HAS_BODY_INDENT) >>> 0;
+  if (isRetiredEngine(ex)) return undefined;
   const res2 = invokeStyleCoreOnce(ex, {
     inRecs: inRecs2,
     phaseMask: HEX_STYLE_PHASE_POST_NAMES,
@@ -1025,6 +962,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     premasked: true,
   });
 
+  if (res2.status === 'failed') return undefined;
   if (res2.status === 'fallback') {
     recordFallback(res2.reason);
     return undefined;

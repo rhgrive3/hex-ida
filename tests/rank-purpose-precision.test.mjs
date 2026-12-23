@@ -533,3 +533,38 @@ test('restore exclusions require an affirmative main clause and preserve resourc
     if (prefix !== null) assert.equal(affirmativeRestorePhrase(phrase), prefix, phrase);
   }
 });
+
+test('REG-OWNER-TIE: bounded observations distinguish tied class members without affecting pins', async () => {
+  const {KIND,ProgramIndex} = await import('../js/program.js');
+  const {SymbolIndex} = await import('../js/symbols.js');
+  for (const [id,owner,base] of [['item','InventoryLedger',0x4000n],['speed','MovementSpeed',0x100000000n]]) {
+    const region = {id:'code',vmAddr:base,size:0x80n,exec:true};
+    const second = base + 32n, last = second + 32n;
+    const symbols = new SymbolIndex({funcs:BigUint64Array.of(base,second,last),regions:[region]});
+    const kinds = new Uint8Array(32);
+    kinds.set([KIND.LOAD,KIND.STORE,KIND.RET]);
+    kinds.set([KIND.LOAD,KIND.MUL,KIND.STORE,KIND.RET],8);
+    const run = (covered=32) => {
+      const program = new ProgramIndex({regions:[region],vmAddr:base,kinds,words:kinds.length,kindsCovered:covered},symbols,region);
+      const args = {goal:goalFromPreset(id),classOwners:new Map([[base,owner],[second,owner]]),region,symbols,program,strings:[],limit:1};
+      const result = rankCandidates(args);
+      assert.deepEqual(rankCandidates({...args,sharedContext:prepareRankContext(args)}),result);
+      return result;
+    };
+    const {candidates:[first],semanticCandidates:[pin]} = run();
+    assert.equal(first.addr,second,id);
+    assert.equal(first.score,pin.score);
+    assert.equal(first.confidence,pin.confidence);
+    assert.equal(first.range,undefined);
+    assert.equal(first.stats,null);
+    assert.equal(first.bodyHint,'numeric-store');
+    assert.equal(pin.addr,base);
+    assert.equal(pin.bodyHint,undefined);
+    assert.equal(run(11).candidates[0].addr,base, 'partial instruction index');
+    kinds[11]=KIND.LOAD;
+    assert.equal(run().candidates[0].addr,base, 'no observed return');
+    kinds[11]=KIND.RET;
+    kinds[10]=KIND.CMP;
+    assert.equal(run().candidates[0].addr,base, 'arithmetic alone');
+  }
+});

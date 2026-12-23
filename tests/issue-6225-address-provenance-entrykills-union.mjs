@@ -158,13 +158,15 @@ const AddressProvenance = loadProvenance();
     return bytes.slice(start, start + length);
   };
   context.WRITES_LOW_REG = Object.create(null);
-  context.findXrefs = async () => ({ results: [], cancelled: false, capped: false });
+  context.__programStringRanges = () => [];
 
-  context.scanProgram = () => {
+  context.scanProgram = async (_args, span, entryKills) => {
+    assert.equal(span, region);
+    await Promise.resolve(); // request-local prepass survives an async boundary
     const p = context.AddressProvenance.create({
       rangeStart: 0n,
       rangeEnd: 0x10000n,
-      entryKills: [[0n, [0]]],
+      entryKills: [[0n, [0]], ...entryKills],
     });
     p.note(0, 0x1000n, 0);
     p.note(1, 0x2000n, 0);
@@ -184,7 +186,12 @@ const AddressProvenance = loadProvenance();
     { filename: 'js/worker-loop-provenance-fix.js' },
   );
 
-  const result = await context.scanProgram({ regionId: region.id, requestId: 'issue-6225' });
+  vm.runInContext(
+    fs.readFileSync(path.join(root, 'js/worker-loop-unconditional-fix.js'), 'utf8'),
+    context,
+    { filename: 'js/worker-loop-unconditional-fix.js' },
+  );
+  const result = await context.scanProgramWithLoopProvenance({ regionId: region.id, requestId: 'issue-6225' });
   assert.equal(result.pendingEntries, 0, 'same-target inherited/prepass kills must collapse to one consumed entry');
   assert.equal(result.r0, null, 'inherited x0 kill must survive worker composition');
   assert.equal(result.r1, null, 'prepass x1 kill must survive same-target worker composition');

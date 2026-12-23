@@ -193,3 +193,28 @@ jobs:
           gh pr create --base main --head "$branch" --label generated-train \
             --title "chore(generated): sync ${GITHUB_SHA:0:12}" \
             --body "Bot-built projection of exact main $GITHUB_SHA. Generated-only; normal protected-main checks remain required. Never rebase or hand-edit; regenerate from newer main instead."
+      # CI-TRAIN-SUPERSEDE: runs only after this source's own PR is open and main
+      # has not moved, so a live train always remains. Closing triggers
+      # cancel-stale-pr-runs.yml, which stops the obsolete head's CI. A failure
+      # here leaves an extra open PR, never a missing publication.
+      - name: Close generated PRs superseded by this publication
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GENERATED_TRAIN_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$GITHUB_SHA" ]] || exit 0
+          current="$(gh pr list --state open --base main --head "automation/generated-$GITHUB_SHA" --json number --jq '.[].number')"
+          [[ -n "$current" ]] || exit 0
+          obsolete="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" \
+            | node tools/validation/generated-train.mjs superseded "$GITHUB_SHA" "$GITHUB_REPOSITORY")"
+          while read -r number sha; do
+            [[ -n "$number" ]] || continue
+            relation="$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" --jq .status)"
+            if [[ "$relation" != ahead ]]; then
+              echo "Keeping #$number: its source $sha is not an ancestor of $GITHUB_SHA ($relation)."
+              continue
+            fi
+            gh pr close "$number" --comment "Superseded by #$current, built from newer main $GITHUB_SHA."
+          done <<< "$obsolete"
