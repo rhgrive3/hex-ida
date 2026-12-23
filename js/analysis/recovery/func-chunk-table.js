@@ -57,13 +57,26 @@ function resolveChunkKindNum(spec, isPrimary) {
   return FUNC_CHUNK_KIND.COLD_BLOCK;
 }
 
+/**
+ * @typedef {object} FuncChunkEntry
+ * @property {bigint} ownerFuncVa
+ * @property {bigint} startVa
+ * @property {bigint} endVa
+ * @property {number} rawOffset
+ * @property {number} chunkOrd
+ * @property {number} chunkKind
+ * @property {number} chunkFlags
+ * @property {boolean} isPrimary
+ * @property {string} kind
+ */
+
 export class FuncChunkTable {
   constructor(options = {}) {
     this.maxChunksCap = options.maxChunksCap ?? DEFAULT_MAX_CHUNKS_DESKTOP;
     this.archAdapter = options.archAdapter || null;
-    /** @type {Map<bigint, Array<object>>} ownerFuncVa -> chunks */
+    /** @type {Map<bigint, Array<FuncChunkEntry>>} ownerFuncVa -> chunks */
     this.byOwner = new Map();
-    /** @type {Array<object>} globally sorted ascending by startVa */
+    /** @type {Array<FuncChunkEntry>} globally sorted ascending by startVa */
     this.globalIndex = [];
     /** @type {Set<string>} detached chunk range keys blocked from auto-reattach */
     this.detachedBlocklist = new Set();

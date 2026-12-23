@@ -158,6 +158,10 @@ export function hexTypeBaseTil(hexTypeId) {
   return (hexTypeId >>> 0) & 0xFFFF;
 }
 
+/**
+ * @param {number} baseTilId
+ * @param {{isConst?: boolean, depth?: number, kindTag?: number, auxMeta?: number}} [options]
+ */
 export function hexPtr(baseTilId, { isConst = false, depth = 1, kindTag = HEX_KIND.SCALAR, auxMeta = 0 } = {}) {
   return makeHexTypeId({ baseTilId, ptrDepth: depth, isConst, kindTag, auxMeta });
 }

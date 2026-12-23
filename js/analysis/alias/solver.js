@@ -78,6 +78,8 @@ function baseStatus(options) {
  *
  * The A2 fixed point runs once per function and is reused for every alias
  * question about it — demand-driven per P7-INV-009, not a whole-program solve.
+ *
+ * @param {{ ir?: unknown, cfg?: unknown, ssa?: unknown, options?: { snapshotId?: string, enableA2?: boolean, enableEscape?: boolean, memorySsa?: unknown, memorySsaBinding?: { memorySsa?: unknown, snapshotId?: string } | null, nonEscapingRoots?: Set<string> | null, signal?: AbortSignal | null, budgetClass?: string | null } }} [params]
  */
 export function createPhase7AliasSolver({ ir, cfg, ssa, options = {} } = {}) {
   let pointsToRun = null;
@@ -91,6 +93,7 @@ export function createPhase7AliasSolver({ ir, cfg, ssa, options = {} } = {}) {
   // MemorySSA is built from this solver's baseline answers. It can therefore
   // only be attached after that build has completed; the refinement below is a
   // one-way consumer pass and never feeds a new answer back into MemorySSA.
+  /** @type {{ memorySsa?: unknown, snapshotId?: string } | null} */
   let memoryBinding = null;
   if (options.memorySsaBinding?.memorySsa != null || options.memorySsa != null) {
     memoryBinding = {
@@ -103,6 +106,7 @@ export function createPhase7AliasSolver({ ir, cfg, ssa, options = {} } = {}) {
   }
 
   function baselineOptions() {
+    /** @type {Record<string, unknown>} */
     const result = { ...options, snapshotId: effectiveSnapshotId };
     delete result.memorySsa;
     delete result.memorySsaBinding;
@@ -135,9 +139,10 @@ export function createPhase7AliasSolver({ ir, cfg, ssa, options = {} } = {}) {
     }
     const candidate = analyzeLocalPointsTo(ir, cfg, ssa, refinementOptions());
     refinedRun = candidate;
+    const candidateRecovery = 'recovery' in candidate ? candidate.recovery : null;
     const publishable = isCompleteStatus(candidate.status)
-      && candidate.recovery?.bindingState === 'current'
-      && candidate.recovery?.publicationAllowed === true;
+      && candidateRecovery?.bindingState === 'current'
+      && candidateRecovery?.publicationAllowed === true;
     if (publishable) {
       // The replacement is one immutable result boundary. Escape evidence is
       // tied to the old map and must be recomputed after a successful swap.
@@ -148,9 +153,9 @@ export function createPhase7AliasSolver({ ir, cfg, ssa, options = {} } = {}) {
     // Keep the complete baseline authoritative when the staged pass is stale,
     // cancelled, truncated, malformed, or otherwise incomplete. Preserve the
     // candidate diagnostics as audit evidence without exposing its map.
-    pointsToRun = candidate.recovery == null
+    pointsToRun = candidateRecovery == null
       ? baseline
-      : { ...baseline, recovery: { ...candidate.recovery, publicationAllowed: false } };
+      : { ...baseline, recovery: { ...candidateRecovery, publicationAllowed: false } };
     // Escape facts belong to the points-to map that is actually published. A
     // rejected refinement restores the baseline map, so proofs cached against
     // the rejected candidate must not survive into baseline alias answers

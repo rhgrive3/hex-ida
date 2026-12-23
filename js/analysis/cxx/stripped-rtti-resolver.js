@@ -959,6 +959,7 @@ class LazyRttiFunctionMap extends Map {
       }
     }
   }
+  /** @returns {MapIterator<[any, any]>} */
   *entries() {
     yield* super.entries();
     const ctx = this.#ctx;
@@ -975,6 +976,7 @@ class LazyRttiFunctionMap extends Map {
       }
     }
   }
+  /** @returns {MapIterator<[any, any]>} */
   [Symbol.iterator]() {
     return this.entries();
   }
@@ -1547,7 +1549,7 @@ function resolveFastHashTable(
  * Resolve stripped C++ Itanium ABI RTTI, inheritance graph, all vtable slots,
  * and `primaryOwner` / `sharedOwners` links for all virtual methods.
  *
- * @param {object} [opts]
+ * @param {{ vtables?: Array<unknown> | { vtables?: Array<unknown> }, maxClasses?: number, maxSlotsPerVtable?: number, ptrSize?: number, pointerFormat?: string | null, stripPac?: boolean, resolveBindSymbol?: Function | null, symbols?: { nameAt?: Function, addrs?: ArrayLike<unknown>, renames?: Map<string, string> } | null, imageBase?: bigint | number | string | null, image?: { imageBase?: bigint | number | string | null } | null, textLo?: bigint | number | string | null, textHi?: bigint | number | string | null, sections?: Array<unknown> | null, dataBytes?: Uint8Array | null, dataVa?: bigint | number | string | null }} [opts]
  * @returns {object}
  */
 export function resolveStrippedCxxRtti(opts = {}) {
