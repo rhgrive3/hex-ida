@@ -1138,7 +1138,17 @@
       }
     },
     {
+      "path": "tests/wasm-auto-control.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-auto-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-fusion.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -1164,6 +1174,31 @@
     },
     {
       "path": "tests/wasm-auto-recognition.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-role.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-shapes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-structure.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-summary.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-auto-verify.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

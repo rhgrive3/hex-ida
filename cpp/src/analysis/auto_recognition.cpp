@@ -145,3 +145,38 @@ HexStatus hex_auto_recognition(uint8_t* block, uint32_t bytes, uint32_t count) {
   }
   return remaining == 0 ? HEX_OK : HEX_ERR_INVALID_ARG;
 }
+
+// Input: symbol and window end addresses followed by UTF-16 symbol names.
+// Output: nonnegative byte extent and optional Swift descriptor length.
+extern "C" HEX_WASM_EXPORT("hex_auto_symbol_windows")
+HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
+  const auto addr = reinterpret_cast<uintptr_t>(data);
+  if (!addr || (addr & 7u) || !n || n > 8192 || bytes > 2097152u ||
+      (bytes & 1u) || n*24 > bytes) return HEX_ERR_INVALID_ARG;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* arena = hex::runtime::shared_scratch_arena();
+  const auto base = reinterpret_cast<uintptr_t>(arena->base());
+  if (addr < base || bytes > arena->used() || addr - base > arena->used() - bytes) return HEX_ERR_INVALID_ARG;
+#elif defined(__wasm__)
+  if (uint64_t(addr) + bytes > uint64_t(__builtin_wasm_memory_size(0)) * 65536u) return HEX_ERR_INVALID_ARG;
+#endif
+  const auto* p = reinterpret_cast<const uint16_t*>(data + 3*n);
+  unsigned remaining = (bytes - n*24)/2;
+  for (unsigned i=0; i<n; ++i) {
+    auto* r = data+3*i;
+    if (r[2] > remaining) return HEX_ERR_INVALID_ARG;
+    const unsigned len = unsigned(r[2]);
+    unsigned j = len;
+    while (j && p[j-1] >= '0' && p[j-1] <= '9') --j;
+    bool method = j < len && j > 9 && Name{p,len}.at(j-9,"::method_",false);
+    for (unsigned k=0; method && k<j-9; ++k) {
+      const auto c = p[k];
+      if (c == 10 || c == 13 || c == 0x2028 || c == 0x2029) method = false;
+    }
+    r[0] = r[1] > r[0] ? r[1]-r[0] : 0;
+    r[1] = method ? j-9 : 0;
+    remaining -= len;
+    p += len;
+  }
+  return remaining == 0 ? HEX_OK : HEX_ERR_INVALID_ARG;
+}

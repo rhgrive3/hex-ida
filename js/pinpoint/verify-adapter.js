@@ -29,6 +29,8 @@ import {
   verifyFieldAccessBatch,
 } from '../analysis/wasm-suite.js';
 
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { autoMetadataTable, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
 import { resolveHelperNames } from '../analysis/auto-evidence-wasm.js';
 
 export {
@@ -65,7 +67,7 @@ const OBJC_ID_TO_WASM_HELPER_ID = Object.freeze(Object.fromEntries([
   [OBJC_HELPER_ID.ARC_RELEASE, HEX_FIELD_HELPER_ID.ARC_RELEASE],
 ]));
 
-const helperDictionary = Object.keys(OBJC_RUNTIME_HELPERS).map(name => [name, resolveWasmHelperId(name)]);
+const helperDictionary = Object.entries(OBJC_RUNTIME_HELPERS).map(([name, entry]) => [name, entry.helperId]);
 
 function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value;
@@ -116,13 +118,15 @@ export function resolveWasmHelperId(symbolName) {
  * from `symbols` (production `SymbolIndex`, array of `{ addr, name }`, or Map)
  * using `objc-runtime-helpers.js`.
  */
-export function buildHelperTable(symbols, extraHelpers = null) {
+export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false) {
   const table = new Map();
+  const input = [];
 
   const addEntry = (rawVa, rawId) => {
     const va = toBigIntOrNull(rawVa);
     const id = Number(rawId) >>> 0;
-    if (va != null && id > 0) {
+    if (autoWasm && va != null) input.push([va, id]);
+    else if (va != null && id > 0) {
       table.set(va, id);
     }
   };
@@ -131,12 +135,30 @@ export function buildHelperTable(symbols, extraHelpers = null) {
     // Production SymbolIndex layout: parallel addrs (BigUint64Array) & names (string[])
     if (symbols.addrs && Array.isArray(symbols.names)) {
       const len = Math.min(symbols.addrs.length, symbols.names.length);
-      const ids = resolveHelperNames(symbols.names, len, helperDictionary, resolveWasmHelperId);
+      const ids = resolveHelperNames(symbols.names, len, helperDictionary, resolveWasmHelperId, autoWasm);
       for (let i = 0; i < len; i++) {
-        const helperId = ids ? ids[i] : resolveWasmHelperId(symbols.names[i]);
+        const helperId = ids ? ids[i] : autoWasm ? autoWasmRequired('auto_helper_ids', 'hex_auto_helper_ids') : resolveWasmHelperId(symbols.names[i]);
         if (helperId !== HEX_FIELD_HELPER_ID.NONE) {
           addEntry(symbols.addrs[i], helperId);
         }
+      }
+    } else if (autoWasm && (symbols instanceof Map || Array.isArray(symbols))) {
+      const records = [];
+      if (symbols instanceof Map) {
+        for (const [va, value] of symbols) {
+          records.push({ va, id: typeof value === 'number' ? value : null, name: value });
+        }
+      } else {
+        for (const item of symbols) if (item) {
+          records.push({ va: item.stubVa ?? item.va ?? item.addr ?? item.address,
+            id: item.helperId, name: item.name ?? item.symbol });
+        }
+      }
+      const names = records.map(r => r.name);
+      const ids = resolveHelperNames(names, names.length, helperDictionary, resolveWasmHelperId, true);
+      for (let i = 0; i < records.length; ++i) {
+        const id = records[i].id ?? ids[i];
+        if (id !== HEX_FIELD_HELPER_ID.NONE) addEntry(records[i].va, id);
       }
     } else if (symbols instanceof Map) {
       for (const [k, v] of symbols.entries()) {
@@ -174,7 +196,7 @@ export function buildHelperTable(symbols, extraHelpers = null) {
     }
   }
 
-  return table;
+  return autoWasm ? autoMetadataTable(input, true) : table;
 }
 
 /**
@@ -183,12 +205,15 @@ export function buildHelperTable(symbols, extraHelpers = null) {
  */
 export function buildIvarOffsetTable(ctx = {}) {
   const table = new Map();
+  const input = [];
+  const autoWasm = !!ctx?.autoWasm;
 
   const addEntry = (rawVa, rawOffset) => {
     const va = toBigIntOrNull(rawVa);
     const offset = toBigIntOrNull(rawOffset);
     if (va != null && offset != null) {
-      table.set(va, offset);
+      if (autoWasm) input.push([va, offset]);
+      else table.set(va, offset);
     }
   };
 
@@ -242,7 +267,7 @@ export function buildIvarOffsetTable(ctx = {}) {
     for (const [k, v] of Object.entries(explicit)) addEntry(k, v);
   }
 
-  return table;
+  return autoWasm ? autoMetadataTable(input, false) : table;
 }
 
 /**
@@ -406,10 +431,15 @@ async function resolveFunctionBytes(fn, va, ctx, maxFuncBytes, byteCache, helper
         : null;
       const endVa = toBigIntOrNull(range?.end);
       analyzed = await ctx.analyze(va, endVa ?? undefined);
-    } catch {
+    } catch (err) {
+      if (ctx.autoWasm || err?.code === 'AUTO_WASM_REQUIRED') throw err;
       analyzed = null;
     }
-    if (analyzed && Array.isArray(analyzed.instructions) && analyzed.instructions.length > 0) {
+    if (ctx.autoWasm && analyzed?.rawBytes instanceof Uint8Array && analyzed.rawBytes.length) {
+      bytes = analyzed.rawBytes.subarray(0, maxFuncBytes);
+      startVa = toBigIntOrNull(analyzed.startAddress ?? analyzed.instructions?.[0]?.address) ?? va;
+      inferredArch = resolveArch(analyzed, ctx);
+    } else if (analyzed && Array.isArray(analyzed.instructions) && analyzed.instructions.length > 0) {
       const extracted = extractBytesFromInstructions(analyzed.instructions, maxFuncBytes);
       if (extracted.bytes && extracted.bytes.length > 0) {
         bytes = extracted.bytes;
@@ -463,11 +493,23 @@ async function fetchArm64ThunkWords(targetVa, ctx, thunkCache) {
         : null;
       const endVa = toBigIntOrNull(range?.end);
       analyzed = await ctx.analyze(targetVa, endVa ?? undefined);
-    } catch {
+    } catch (err) {
+      if (ctx.autoWasm || err?.code === 'AUTO_WASM_REQUIRED') throw err;
       analyzed = null;
     }
     const insns = analyzed?.instructions;
-    if (Array.isArray(insns) && insns.length > 0) {
+    if (ctx.autoWasm && Array.isArray(insns) && insns.length > 0) {
+      // Include one lookahead word. The verifier determines the endpoint
+      // and rejects overlong or incomplete thunks before relocating.
+      const words = [];
+      let mask = 0;
+      for (let i = 0; i < Math.min(insns.length, MAX_OUTLINER_THUNK_INSNS + 1); ++i) {
+        const word = insns[i]?.word;
+        if (typeof word === 'number') mask |= 1 << i;
+        words.push(word >>> 0);
+      }
+      result = { words, mask, startVa: toBigIntOrNull(analyzed.startAddress ?? insns[0]?.address) ?? targetVa };
+    } else if (Array.isArray(insns) && insns.length > 0) {
       const words = [];
       let terminated = false;
       const limit = Math.min(insns.length, MAX_OUTLINER_THUNK_INSNS);
@@ -509,6 +551,13 @@ async function inlineArm64TailThunk(bytes, startVa, helperTable, ctx, maxFuncByt
   const lastIdx = wordCount - 1;
   const srcDv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const lastWord = srcDv.getUint32(lastIdx * 4, true);
+
+  if (ctx.autoWasm) {
+    const target = autoTailTarget(startVa, lastIdx, lastWord);
+    if (target == null || helperTable?.has(target)) return bytes;
+    const thunk = await fetchArm64ThunkWords(target, ctx, thunkCache);
+    return thunk ? autoRelocateThunk(bytes, startVa, lastIdx, maxFuncBytes, thunk) : bytes;
+  }
 
   // Only unconditional direct branch: B <imm26> (top 6 bits === 0b000101 === 0x05)
   if ((lastWord >>> 26) !== 0x05) return bytes;
@@ -616,7 +665,7 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
     ? Math.floor(context.maxInsns)
     : DEFAULT_MAX_INSNS;
 
-  const helperTable = buildHelperTable(context.symbols, context.helperTable ?? context.helperStubs);
+  const helperTable = buildHelperTable(context.symbols, context.helperTable ?? context.helperStubs, context.autoWasm);
   const ivarOffsetTable = buildIvarOffsetTable(context);
 
   const tasks = [];
@@ -689,8 +738,12 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
   const batch = verifyFieldAccessBatch(tasks, helperTable, ivarOffsetTable, {
     engine: context.engine,
     wasmExports: context.wasmExports,
+    deferFieldVerdict: !!context.autoWasm,
   });
 
+  if (context.autoWasm && (!batch?.ok || batch.detail)) {
+    autoWasmRequired('field_access_verifier', 'hex_verify_field_access_batch');
+  }
   if (!batch || !batch.ok) {
     const reason = 'wasm-unavailable';
     const failResults = tasks.map(() => makeFailClosedResult(reason));
@@ -733,6 +786,13 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
   let verifiedCount = 0;
   let unverifiedCount = 0;
   const results = batch.results;
+  if (context.autoWasm) {
+    return {
+      ...autoAccessorSummary(tasks, taskMeta, results, byCandidate),
+      engine: 'wasm', failClosed: false, reason: null,
+      helperCount: helperTable.size, ivarOffsetCount: ivarOffsetTable.size, results, byCandidate,
+    };
+  }
 
   for (let i = 0; i < taskMeta.length; i++) {
     const meta = taskMeta[i];

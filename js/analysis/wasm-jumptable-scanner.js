@@ -6,6 +6,7 @@
  * bounds checks (`cmp` + `b.hi`/`b.hs`), indexed table loads, relative target
  * additions, and PC-relative table virtual addresses (`adrp`+`add` / `adr`).
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
@@ -640,6 +641,7 @@ export function scanArm64JumpTables(bytes, opts = {}) {
       recordFallback('jumptable_scanner:wasm_exception', err);
     }
   }
+  if (opts.autoWasm) autoWasmRequired('jumptable_scanner', 'scan');
 
   const { tables, truncated } = runChunkedScan(
     u8,

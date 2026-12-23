@@ -1,3 +1,5 @@
+import { prepareAutoRank, rankAutoGoal } from './analysis/auto-rank-run.js';
+import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
 import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
@@ -435,6 +437,21 @@ function useOperationEvidence(goal) {
 
 const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$/i;
 
+export function rankDictionary() {
+  return presetDictionary([
+    ASSERT_OR_SOURCE_RE, SHORT_CMP_EXCL_RE, SHORT_CMP_TAG_RE, SHORT_CMP_ASSERT_RE,
+    STUB_LIBC_RE, STUB_RUNTIME_RE, STUB_SWIFT_META_RE, ASSET_FILENAME_RE, /^(?:unhandled|ignoring)\b|\bis invalid\.?$/i,
+  ]);
+}
+
+export function autoPresetFieldMatches(texts) {
+  return matchPresets(rankDictionary(), texts, 11);
+}
+
+export function autoPresetTextMatches(texts) {
+  return matchPresets(rankDictionary(), texts, 2);
+}
+
 function computeDiagFactor(text) {
   const trimmedText = text.trim();
   const isAssertOrSource = ASSERT_OR_SOURCE_RE.test(text);
@@ -506,10 +523,15 @@ function fairPrefix(values, max) {
  * Precompute shared ranking structures once before running the preset goals.
  * Callers should drop the returned reference after the goal loop completes.
  */
-export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null } = {}) {
+export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, autoWasm = false } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
   const normalizedClassOwners = normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
+
+  if (autoWasm) return prepareAutoRank({
+    dictionary:rankDictionary(), safeAddress:safeBigInt, strings, symbols, program, regionLo, regionHi, normalizedClassOwners,
+    normalizedRenames, vendors,
+  });
 
   // Scan each owner once. Allocate entry lists only for owners that hit.
   let presetOwnerBuckets = null;
@@ -699,7 +721,13 @@ export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = B
   };
 }
 
-export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null }) {
+export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null, autoWasm = false }) {
+  if (autoWasm || sharedContext?.autoWasm) {
+    const ctx = sharedContext?.autoWasm ? sharedContext : prepareRankContext({
+      strings, symbols, program, region, vendors, classOwners, autoWasm:true,
+    });
+    return rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind);
+  }
   const notes = [], byAddr = new Map();
   if (!goal) return { candidates: [], matchedStrings: [], notes: ['no-goal'] };
   const resultLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;

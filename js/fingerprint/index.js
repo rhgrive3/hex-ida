@@ -1,4 +1,4 @@
-import { runAutoBatch } from '../core/wasm-auto-batch.js';
+import { runAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { parseOperands } from '../arm64.js';
 import { fnv64ByteView, fnv64Hex } from '../core/identity/fnv64.js';
@@ -509,7 +509,7 @@ function stackShape(input = {}) {
 // REG-RECOGNITION-BATCH (wasm-auto-evidence.test.mjs). Component digests
 // feed the outer hash, so keep two passes and preserve lexical field order.
 // Each transfer is bounded even if a symbol carries an enormous identifier.
-function hashTexts(texts) {
+function hashTexts(texts, strict) {
   const result = new Array(texts.length);
   for (let base = 0; base < texts.length;) {
     let count = 0, capacity = 0;
@@ -536,6 +536,7 @@ function hashTexts(texts) {
         return true;
       });
     if (!ok) {
+      if (strict) autoWasmRequired('auto_fingerprints', 'hex_auto_fingerprint_texts');
       if (!count) count = 1;
       for (let i = 0; i < count; ++i) result[base + i] = hashText(texts[base + i]);
     }
@@ -544,7 +545,8 @@ function hashTexts(texts) {
   return result;
 }
 
-export function fingerprintFunctions(functions) {
+export function fingerprintFunctions(functions, strict = false) {
+  if (strict && getEngineMode() === 'js') autoWasmRequired('auto_fingerprints', 'hex_auto_fingerprint_texts');
   if (getEngineMode() === 'js') return functions.map(fn => fingerprintFunction(fn));
   const result = new Array(functions.length);
   for (let start = 0; start < functions.length; start += 2048) {
@@ -553,7 +555,7 @@ export function fingerprintFunctions(functions) {
     for (let i = start; i < end; ++i) {
       result[i] = makeFingerprint(functions[i], {}, { pending, texts });
     }
-    const components = hashTexts(texts);
+    const components = hashTexts(texts, strict);
     const outer = [];
     for (const entry of pending) {
       const { record, fields } = entry;
@@ -561,7 +563,7 @@ export function fingerprintFunctions(functions) {
       if (entry.swiftIndex >= 0) fields.swift = components[entry.swiftIndex];
       outer.push(stable({architecture:record.architecture, size:record.size, components:fields}));
     }
-    const hashes = hashTexts(outer);
+    const hashes = hashTexts(outer, strict);
     for (let i = 0; i < pending.length; ++i) {
       pending[i].record.hash = hashes[i];
       Object.freeze(pending[i].record);

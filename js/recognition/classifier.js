@@ -1,5 +1,5 @@
 import { getEngineMode, recordFallback } from '../core/hex-engine-bridge.js';
-import { runAutoBatch } from '../core/wasm-auto-batch.js';
+import { runAutoBatch, autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { rankCandidateBatch } from '../analysis/rank-wasm.js';
 import { fingerprintFunction } from '../fingerprint/index.js';
 export const FUNCTION_CLASSES = Object.freeze(['APPLICATION','SYSTEM','RUNTIME','SDK','LIBRARY','GENERATED','UNKNOWN']);
@@ -174,7 +174,7 @@ function rankIndividual(row, context) {
   return row;
 }
 
-function rankFingerprintBatch(batch, bytes) {
+function rankFingerprintBatch(batch, bytes, strict) {
   const result = runAutoBatch('auto_recognition', 'hex_auto_recognition', bytes, (recognize, buffer, ptr) => {
     const data = new DataView(buffer, ptr, bytes);
     let cursor = batch.length * RECOGNITION_ROW_BYTES;
@@ -213,6 +213,7 @@ function rankFingerprintBatch(batch, bytes) {
     return true;
   });
   if (!result) {
+    if (strict) autoWasmRequired('auto_recognition', 'hex_auto_recognition');
     for (const { row, flags } of batch) {
       rankIndividual(row, { calledFromApplication:!!(flags & 16), notKnownVendor:!!(flags & 32) });
     }
@@ -223,7 +224,7 @@ function rankFingerprintBatch(batch, bytes) {
  * @param {object[]} [functions]
  * @param {(fn: object, index: number) => { calledFromApplication?: boolean, notKnownVendor?: boolean, [key: string]: unknown }} [contextFor]
  */
-export function rankApplicationFunctions(functions = [], contextFor = () => ({})) {
+export function rankApplicationFunctions(functions = [], contextFor = () => ({}), strict = false) {
   const native = getEngineMode() !== 'js';
   const batch = [];
   let bytes = 0;
@@ -238,11 +239,13 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
         'vendor' in context || 'signature' in context || 'owningLibrary' in context || 'appStrings' in context ||
         Object.getOwnPropertyDescriptor(context, 'notKnownVendor')?.get ||
         Object.getOwnPropertyDescriptor(context, 'calledFromApplication')?.get) {
+      if (strict) autoWasmRequired('auto_recognition', 'hex_auto_recognition');
       return rankIndividual(row, context);
     }
     const name = fp.name || '';
     if (typeof name !== 'string' || name.length > (MAX_RECOGNITION_BYTES - RECOGNITION_ROW_BYTES) / 2) {
       recordFallback('auto_recognition:name_domain');
+      if (strict) autoWasmRequired('auto_recognition', 'hex_auto_recognition');
       return rankIndividual(row, context);
     }
     const size = RECOGNITION_ROW_BYTES + name.length * 2;
@@ -251,7 +254,7 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
       (context.calledFromApplication ? 16 : 0) | (context.notKnownVendor ? 32 : 0);
     const runtimeImport = fp.imports.length && fp.imports.some(x => RUNTIME_IMPORTS.some(rx => rx.test(String(x))));
     if (batch.length === 8192 || bytes + size > MAX_RECOGNITION_BYTES) {
-      rankFingerprintBatch(batch, bytes);
+      rankFingerprintBatch(batch, bytes, strict);
       batch.length = 0;
       bytes = 0;
     }
@@ -259,7 +262,7 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
     bytes += size;
     return row;
   });
-  if (batch.length) rankFingerprintBatch(batch, bytes);
+  if (batch.length) rankFingerprintBatch(batch, bytes, strict);
 
   // A 500k-function image exceeds scratch if sorted as individual rows.
   // The default signals yield only a handful of distinct scores. Rank
@@ -267,10 +270,14 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
   if (native && rows.length > 1) {
     const groups = new Map();
     for (const row of rows) {
+      if (strict && !row) autoWasmRequired('auto_recognition', 'hex_auto_recognition');
       if (!row) return rows.sort((a,b) => b.score - a.score);
       let group = groups.get(row.score);
       if (!group) {
-        if ((groups.size + 1) * 24 > MAX_RECOGNITION_BYTES) return rows.sort((a,b) => b.score - a.score);
+        if ((groups.size + 1) * 24 > MAX_RECOGNITION_BYTES) {
+          if (strict) autoWasmRequired('auto_recognition', 'hex_auto_recognition');
+          return rows.sort((a,b) => b.score - a.score);
+        }
         groups.set(row.score, group = { score:row.score, addr:BigInt(row.index), rows:[] });
       }
       group.rows.push(row);
@@ -282,6 +289,10 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
       return rows;
     }
   }
+  if (strict) {
+    if (rows.length <= 1) return rows;
+    autoWasmRequired('auto_recognition', 'hex_auto_rank_candidates');
+  }
   return rows.sort((a,b) => b.score - a.score);
 }
 
@@ -291,4 +302,42 @@ export function classificationMetrics(results = []) {
   for (const item of results) { const c = item.classification?.classification || item.classification || 'UNKNOWN'; if (Object.hasOwn(counts, c)) counts[c]++; }
   const suppressed = counts.SYSTEM + counts.RUNTIME + counts.SDK + counts.LIBRARY + counts.GENERATED;
   return { total: results.length, counts, librarySuppressionRate: suppressed / total, applicationCodeReduction: suppressed / total, applicationVisibleRate: counts.APPLICATION / total };
+}
+
+
+// Only transport caller-owned metadata. Slice names after native validation,
+// once the arena has been released.
+export function autoSymbolWindows(rows) {
+  for (let start = 0; start < rows.length;) {
+    let end = start, bytes = 0;
+    while (end < rows.length && end-start < 8192) {
+      const width = 24 + 2*(rows[end].name?.length || 0);
+      if (bytes + width > 2097152) break;
+      bytes += width;
+      ++end;
+    }
+    const n = end-start;
+    const data = new ArrayBuffer(bytes);
+    const header = new BigUint64Array(data,0,3*n);
+    const text = new Uint16Array(data,24*n);
+    let pos = 0;
+    for (let i=0; i<n; ++i) {
+      const { address, windowEnd, name } = rows[start+i];
+      header.set([BigInt(address), BigInt(windowEnd ?? 0), BigInt(name?.length ?? 0)],3*i);
+      if (name) for (let j=0; j<name.length; ++j) text[pos++] = name.charCodeAt(j);
+    }
+    requireAutoBatch('auto_symbol_windows','hex_auto_symbol_windows',bytes,(run,buffer,ptr) => {
+      new Uint8Array(buffer,ptr,bytes).set(new Uint8Array(data));
+      if (run(ptr,bytes,n) !== 0) return null;
+      header.set(new BigUint64Array(buffer,ptr,3*n));
+      return true;
+    });
+    for (let i=0; i<n; ++i) {
+      const row = rows[start+i];
+      row.size = Number(header[3*i]);
+      if (header[3*i+1]) row.swift = { typeDescriptor:row.name.slice(0,Number(header[3*i+1])) };
+      delete row.windowEnd;
+    }
+    start = end;
+  }
 }

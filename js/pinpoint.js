@@ -656,7 +656,10 @@ async function waitWithSignal(promise, signal) {
   });
   try {
     const result = await Promise.race([
-      promise.then(() => false, () => false),
+      promise.then(() => false, (error) => {
+        if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+        return false;
+      }),
       aborted,
     ]);
     return result === true;
@@ -762,7 +765,8 @@ function batchedScanAccess(scanAccess, opts) {
           mergeScannedGroups(state, toScan, groups);
           return state.groups;
         })
-        .catch(() => {
+        .catch((error) => {
+          if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
           if (timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted())) {
             state.failed = true;
           }
@@ -842,7 +846,8 @@ function guardedScanAccess(scanAccess, opts) {
       const groups = await Promise.race([opPromise, timeout]);
       if (isAborted()) return emptyGroups();
       return groups;
-    } catch {
+    } catch (error) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
       return emptyGroups();
     } finally {
       if (timer != null) clearTimeout(timer);

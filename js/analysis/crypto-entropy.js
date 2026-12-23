@@ -3,6 +3,7 @@
  * Shannon entropy + compression-magic classification (WASM-accelerated with JS
  * fallback), and ARM64/x86-64 bitwise / 1-XOR loop / HW-crypto density scoring.
  */
+import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -99,6 +100,14 @@ function shannonEntropyJs(u8) {
 /**
  * Distinguish well-known compressed stream headers from generic encrypted/packed data.
  */
+const fileKinds = ['encrypted-or-packed','compressed:gzip','compressed:zstd','compressed:lz4','compressed:zip','compressed:xz','compressed:zlib'];
+function nativeKind(ex, bytes, offset) {
+  const left = bytes.length - offset;
+  const data = new DataView(bytes.buffer,bytes.byteOffset+offset,left);
+  const id = ex.hex_auto_file_kind(left >= 4 ? data.getUint32(0,true) : 0, left >= 6 ? data.getUint16(4,true) : 0, left);
+  if (!fileKinds[id]) autoWasmRequired('file_kind','hex_auto_file_kind');
+  return fileKinds[id];
+}
 export function classifyHighEntropyKind(bytes, offset = 0) {
   const u8 = toU8(bytes);
   if (!u8 || offset < 0 || offset + 4 > u8.length) return 'encrypted-or-packed';
@@ -141,7 +150,7 @@ export function scanHighEntropyWindows(bytes, {
   step = 4096,
   threshold = 7.2,
   maxHits = 64,
-  engine = null,
+  engine = null, autoWasm = false,
 } = {}) {
   const u8 = toU8(bytes);
   if (!u8 || u8.length < windowSize || windowSize <= 0 || maxHits <= 0) return [];
@@ -175,7 +184,7 @@ export function scanHighEntropyWindows(bytes, {
             address: base + BigInt(offset),
             size: windowSize,
             entropy: pairs[i * 2 + 1] / 1000,
-            kind: classifyHighEntropyKind(u8, offset),
+            kind: autoWasm ? nativeKind(ex,u8,offset) : classifyHighEntropyKind(u8, offset),
           });
         }
         const windowsInChunk = Math.floor((chunkLen - windowSize) / stepSize) + 1;
@@ -188,6 +197,7 @@ export function scanHighEntropyWindows(bytes, {
     }
   }
 
+  if (autoWasm) autoWasmRequired('file_entropy', 'hex_scan_high_entropy_windows');
   const out = [];
   for (let pos = 0; pos + windowSize <= u8.length && out.length < maxHits; pos += stepSize) {
     const ent = shannonEntropyJs(u8.subarray(pos, pos + windowSize));
@@ -207,7 +217,7 @@ export function scanHighEntropyWindows(bytes, {
 export function scanCryptoConstants(bytes, {
   baseAddress = 0n,
   maxHits = 64,
-  engine = null,
+  engine = null, autoWasm = false,
 } = {}) {
   const u8 = toU8(bytes);
   if (!u8 || u8.length < 16 || maxHits <= 0) return [];
@@ -252,6 +262,7 @@ export function scanCryptoConstants(bytes, {
     }
   }
 
+  if (autoWasm) autoWasmRequired('file_constants', 'hex_crypto_scan_buffer');
   const out = [];
   const limit = u8.length - 16;
   for (let i = 0; i <= limit && out.length < maxHits; i++) {
@@ -381,6 +392,30 @@ export function analyzeCryptoInsnDensity(insns) {
  * Scan binary file regions (prioritizing rodata/const/data then executable code)
  * for cryptographic constants and high-entropy encrypted/packed windows.
  */
+function fileRegionOrder(regions) {
+  const names = regions.map(r => String(r?.section || r?.name || ''));
+  const n = names.length;
+  const size = Math.max(8, Math.ceil((n*16+names.reduce((v,x) => v+2*x.length,0))/8)*8);
+  const input = new ArrayBuffer(size);
+  const rows = new Uint32Array(input,0,n*4), text = new Uint16Array(input,n*16);
+  let offset = 0;
+  for (let i=0;i<n;++i) {
+    const r=regions[i], name=names[i];
+    rows[4*i] = name.length;
+    rows[4*i+1] = Number(!!r && !r.zerofill && r.size != null && BigInt(r.size)>=16n &&
+      r.fileOffset != null && BigInt(r.fileOffset)>=0n) | (r?.exec ? 2 : 0);
+    for (let j=0;j<name.length;++j) text[offset++] = name.charCodeAt(j);
+  }
+  const order = requireAutoBatch('file_regions','hex_auto_regions',size,(run,buffer,ptr) => {
+    new Uint8Array(buffer,ptr,size).set(new Uint8Array(input));
+    const count = run(ptr,size,n);
+    if (count<0 || count>n) return null;
+    const out = new Uint32Array(buffer,ptr,4*count);
+    return Array.from({length:count},(_,i)=>out[4*i+3]);
+  });
+  return order.map(i => regions[i]);
+}
+
 export async function scanBinaryRegionsCrypto(file, regions, {
   maxBytes = 16 * 1024 * 1024,
   maxConstHits = 64,
@@ -388,7 +423,7 @@ export async function scanBinaryRegionsCrypto(file, regions, {
   windowSize = 4096,
   step = 4096,
   threshold = 7.2,
-  engine = null,
+  engine = null, autoWasm = false,
 } = {}) {
   const empty = { constants: [], highEntropy: [], scannedBytes: 0, complete: true };
   if (!file || typeof file.slice !== 'function' || !Array.isArray(regions) || regions.length === 0) {
@@ -401,7 +436,7 @@ export async function scanBinaryRegionsCrypto(file, regions, {
     if (r?.exec || /text/.test(s)) return 2;
     return 3;
   };
-  const live = regions
+  const live = autoWasm ? fileRegionOrder(regions) : regions
     .filter((r) => r && !r.zerofill && r.size != null && BigInt(r.size) >= 16n && r.fileOffset != null && BigInt(r.fileOffset) >= 0n)
     .sort((a, b) => priority(a) - priority(b));
 
@@ -432,12 +467,12 @@ export async function scanBinaryRegionsCrypto(file, regions, {
     const section = String(r.section || r.name || '');
 
     if (constants.length < maxConstHits) {
-      const hits = scanCryptoConstants(buf, { baseAddress, maxHits: maxConstHits - constants.length, engine });
+      const hits = scanCryptoConstants(buf, { baseAddress, maxHits: maxConstHits - constants.length, engine, autoWasm });
       for (const h of hits) constants.push({ ...h, section });
     }
     if (highEntropy.length < maxEntropyHits && buf.length >= windowSize) {
       const wins = scanHighEntropyWindows(buf, {
-        baseAddress, windowSize, step, threshold, maxHits: maxEntropyHits - highEntropy.length, engine,
+        baseAddress, windowSize, step, threshold, maxHits: maxEntropyHits - highEntropy.length, engine, autoWasm,
       });
       for (const w of wins) highEntropy.push({ ...w, section });
     }

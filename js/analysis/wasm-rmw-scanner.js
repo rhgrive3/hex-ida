@@ -2,6 +2,7 @@
  * ARM64 Read-Modify-Write (+ Clamp) field scanner.
  * WASM-accelerated via `hex_scan_arm64_rmw_fields` with 1:1 JS fallback parity.
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { scanArm64RmwCore } from './arm64-insn-bits.js';
@@ -296,6 +297,7 @@ export function scanArm64RmwFields(bytes, opts = {}) {
     }
   }
 
+  if (opts?.autoWasm) autoWasmRequired('rmw_scanner', 'hex_scan_arm64_rmw_fields');
   const jsResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut, start, dedupLeft, dedupRight, target, seen, canBisect) => {
     const chunkHits = scanArm64RmwCore(chunk, chunkMaxOut, true).hits;
     if (!(canBisect && chunkHits.length >= CHUNK_MAX_OUT)) {

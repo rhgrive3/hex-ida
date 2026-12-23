@@ -7,6 +7,7 @@
  * field のランキング核（pinpointField / narrowedPriorCount / byRecallLane / bestVerdict）は
  * js/pinpoint/rank-core.js へ単一化済みのため、ここには含めない。
  */
+import { wasmVerifyCandidate } from '../analysis/auto-verify-wasm.js';
 import { analyzeCryptoInsnDensity } from '../analysis/crypto-entropy.js';
 import { scanArm64RmwFields, classifyArm64Behavior, inferArm64Abi, fingerprintArm64Func } from '../analysis/wasm-suite.js';
 import {
@@ -14,12 +15,13 @@ import {
   extractCallableLeaf, numericSymbolRole, dedupeFunctionCandidates,
 } from '../goals.js';
 import { extractCandidateReasons, recordPinpointEvidence } from '../analysis/pinpoint-evidence-store.js';
-import { evidence, exclusiveLR, rarityLR, EXCLUSIVE_MAX_STRINGS, fuse, decide, explain, starsOf, VERDICT } from '../evidence.js';
+import { evidence, exclusiveLR, rarityLR, EXCLUSIVE_MAX_STRINGS, manualEvidence, VERDICT } from '../evidence.js';
 import { verifyFunctionHandlesField, selfRegisters } from '../verify.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from '../dataflow.js';
 import { composePinpointFields } from '../pinpoint-fields.js';
 import { vendorsOf, vendorOf, vendorConflicts } from '../vendors.js';
 import { evidenceFor as shapeEvidenceFor, byGoal as shapesByGoal } from '../shapes.js';
+import { autoChangeAt, autoProofTally, autoShapeTargets } from '../analysis/auto-purpose-wasm.js';
 import { describePurpose, changeAt } from '../purpose.js';
 import { collectCxxRttiGoalSeeds } from '../analysis/cxx/rtti-goal-seeder.js';
 import { expandVaLocalityCoreFunctions } from '../analysis/va-locality-expander.js';
@@ -221,6 +223,7 @@ function isRelated(fields, a, b) {
  */
 export async function pinpointLocation(opts) {
   const o = opts || {};
+  const { fuse, decide, explain, stars, order } = o.autoWasm ? o.autoEvidence : manualEvidence;
   const goal = o.goal;
   const ranked = o.ranked || [];
   const program = o.program;
@@ -246,7 +249,7 @@ export async function pinpointLocation(opts) {
     charge(o);
     const range = program ? program.functionRange(cand.addr) : null;
     let model = null;
-    try { model = await o.analyze(cand.addr, range ? range.end : null); } catch { model = null; }
+    try { model = await o.analyze(cand.addr, range ? range.end : null); } catch (err) { if (err?.code === 'AUTO_WASM_REQUIRED') throw err; model = null; }
     if (!model) continue;
     checked++;
 
@@ -298,7 +301,7 @@ export async function pinpointLocation(opts) {
    * 直接候補を立てる。名前も文言も要らない、この 1 本だけが通る道になる。
    */
   if (o.shapes && o.shapes.size) {
-    for (const sh of shapesByGoal(o.shapes, goal.id, 8)) {
+    for (const sh of (o.autoWasm ? o.shapeIndex.byGoal(goal.id, 8) : shapesByGoal(o.shapes, goal.id, 8))) {
       const shIdentity = sh.identityKnown && sh.identity != null ? String(sh.identity) : null;
       const key = shIdentity != null ? ('shape@' + shIdentity + '@' + sh.offset) : ('shape@' + sh.offset);
       if (byKey.has(key)) continue;
@@ -337,6 +340,7 @@ export async function pinpointLocation(opts) {
         e.sites = groupSites(sites, program, o.fields, null);
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       if (isCancellationError(err)) {
         diagnostics.push({ phase: 'scan-access', cancelled: true, message: String(err?.message || err) });
         return {
@@ -418,7 +422,7 @@ export async function pinpointLocation(opts) {
      * これが「その値がその目的のものだ」と言える唯一の手がかりになる。
      */
     if (o.shapes) {
-      const sh = shapeEvidenceFor(o.shapes, Number(e.offset), goal.id);
+      const sh = o.autoWasm ? o.shapeIndex.evidence(Number(e.offset), goal.id) : shapeEvidenceFor(o.shapes, Number(e.offset), goal.id);
       if (sh) {
         e.shape = sh.shape;
         /*
@@ -433,7 +437,7 @@ export async function pinpointLocation(opts) {
         for (const c of sh.codes) {
           let lr = null;
           if (SHAPE_CODES.has(c.code)) {
-            const matched = shapeMatchCount(o.shapes, goal.id);
+            const matched = o.autoWasm ? o.shapeIndex.byGoal(goal.id, 64).length : shapeMatchCount(o.shapes, goal.id);
             if (matched <= 0) continue;
             lr = rarityLR(o.shapes.size, matched);
             if (!(lr > 0)) continue;
@@ -446,7 +450,10 @@ export async function pinpointLocation(opts) {
     /*
      * 命令まで降りて確かめられたこと。ここだけが「開いて見せられる」証拠になる。
      */
-    if (e.fromShape) {
+    if (e.fromShape && o.autoWasm) {
+      const tally = autoProofTally(e);
+      for (const [code, strength, detail] of tally.items) e.evidence.push(evidence(code, strength, detail));
+    } else if (e.fromShape) {
       const proof = e.proof || [];
       const drains = proof.filter((p) => p.change &&
         (p.change.work === 'drain' || p.change.work === 'feed'));
@@ -517,7 +524,7 @@ export async function pinpointLocation(opts) {
    * ただし「この中に無い」ぶんの重みは残しておく。
    */
   for (const e of list) e.fusion = fuse(e.evidence, { candidates: list.length, absent: 12 });
-  list.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
+  order(list);
 
   /*
    * 名前が読めない以上、「確定」とは呼ばない。
@@ -526,7 +533,7 @@ export async function pinpointLocation(opts) {
   const result = decide(list, { maxVerdict: VERDICT.LIKELY });
   for (const e of list) {
     e.probability = e.fusion.probability;
-    e.stars = starsOf(e.fusion.probability, e === result.top ? result.verdict : null);
+    e.stars = stars(e.fusion, e === result.top ? result.verdict : null);
     e.why = explain(e.fusion);
   }
 
@@ -559,6 +566,7 @@ export async function pinpointLocation(opts) {
  *   field   決まった値（あれば、それを触っているかで決め手にする）
  */
 function goalShapesFor(o, goal) {
+  if (o.autoWasm) return o.shapeIndex.byGoal(goal.id, 8);
   if (!o || !goal) return [];
   if (Array.isArray(o.shapesByGoal)) return o.shapesByGoal;
   if (o.shapesByGoal instanceof Map) return o.shapesByGoal.get(goal.id) || [];
@@ -603,6 +611,7 @@ function collectShapeSeedFunctions(o, goal) {
 
 export async function pinpointFunction(opts) {
   const o = opts || {};
+  const { fuse, decide, explain, stars, order, score } = o.autoWasm ? o.autoEvidence : manualEvidence;
   const goal = o.goal;
   const ranked = o.ranked || [];
   const progress = o.onProgress || (() => {});
@@ -742,7 +751,7 @@ export async function pinpointFunction(opts) {
   }
 
   for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
-  candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
+  order(candidates);
   let result = decide(candidates);
 
   // Multi-hop BFS caller expansion (direct + indirect) up to 4 hops with deterministic work budget.
@@ -948,7 +957,7 @@ export async function pinpointFunction(opts) {
 
     if (expandedCallers.length) {
       expandedCallers.sort((a, b) => Number(!!b.hasWriteStats) - Number(!!a.hasWriteStats));
-      candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
+      order(candidates);
       result = decide(candidates);
     }
   }
@@ -973,6 +982,7 @@ export async function pinpointFunction(opts) {
         charge(o);
         const beforeLen = c.evidence.length;
         try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
           if (isCancellationError(err)) {
             aborted = true;
             diagnostics.push({ phase: 'verify-fn', key: c.key, cancelled: true, message: String(err?.message || err) });
@@ -985,7 +995,7 @@ export async function pinpointFunction(opts) {
       }
       if (dirty.length) {
         for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
-        candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
+        order(candidates);
         result = decide(candidates);
       }
     }
@@ -999,6 +1009,7 @@ export async function pinpointFunction(opts) {
         charge(o);
         const beforeLen = c.evidence.length;
         try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+          if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
           if (isCancellationError(err)) {
             aborted = true;
             diagnostics.push({ phase: 'verify-fn-caller', key: c.key, cancelled: true, message: String(err?.message || err) });
@@ -1011,7 +1022,7 @@ export async function pinpointFunction(opts) {
       }
       if (dirty.length) {
         for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
-        candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
+        order(candidates);
         result = decide(candidates);
       }
     }
@@ -1054,11 +1065,14 @@ export async function pinpointFunction(opts) {
   }
   if (structuralDirty) {
     for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
-    candidates.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds);
+    order(candidates);
     result = decide(candidates);
   }
 
-  if (o.analyze && result.verdict === VERDICT.CONFIRMED && candidates.length >= 2) {
+  const finished = o.autoWasm
+    ? o.autoEvidence.finishFunctions(candidates, result, o.analyze, spent(o) || aborted) : null;
+  if (finished) result = finished.result;
+  else if (o.analyze && result.verdict === VERDICT.CONFIRMED && candidates.length >= 2) {
     const topLo = candidates[0]?.fusion?.logOdds ?? -Infinity;
     const unverifiedKeys = new Set();
     for (let i = 1; i < candidates.length; i++) {
@@ -1083,11 +1097,11 @@ export async function pinpointFunction(opts) {
     }
   }
 
-  const dedupedCandidates = dedupeFunctionCandidates(candidates);
+  const dedupedCandidates = finished ? finished.candidates : dedupeFunctionCandidates(candidates);
   for (const c of dedupedCandidates) {
-    c.score = Math.round(c.fusion.logOdds * 100) / 100;
+    c.score = score(c.fusion);
     c.probability = c.fusion.probability;
-    c.stars = starsOf(c.fusion.probability, c === result.top ? result.verdict : null);
+    c.stars = stars(c.fusion, c === result.top ? result.verdict : null);
     c.why = explain(c.fusion);
     c.pinpointReasons = extractCandidateReasons(c);
   }
@@ -1111,7 +1125,7 @@ export async function pinpointFunction(opts) {
    * 分かれているのは、絞り込みの失敗ではなく、そういう作りだという答え。
    * 数えておいて、画面で言い分けられるようにする。
    */
-  const tiedVerified = dedupedCandidates.filter(
+  const tiedVerified = finished ? finished.tiedVerified : dedupedCandidates.filter(
     (c) => c.fusion && c.fusion.verified > 0 && c.fusion.probability >= CONFIRM_P).length;
   const uniqueBfsReasons = [...new Set(callerBfsReasons.filter(Boolean))];
 
@@ -1146,7 +1160,7 @@ const VERIFY_FUNCTIONS = 3;
  */
 async function verifyShapes(list, o, progress, cancelled) {
   if (!o.analyze) return;
-  const targets = list.filter((e) => e.fromShape && (e.shapeSites || []).length)
+  const targets = o.autoWasm ? autoShapeTargets(list, VERIFY_CANDIDATES) : list.filter((e) => e.fromShape && (e.shapeSites || []).length)
     .slice(0, VERIFY_CANDIDATES);
   if (!targets.length) return;
   const program = o.program || null;
@@ -1167,13 +1181,14 @@ async function verifyShapes(list, o, progress, cancelled) {
       e.verifyTried++;
       let model = null;
       try { model = await o.analyze(start, range.end != null ? range.end : null); }
-      catch { model = null; }
+      catch (err) { if (err?.code === 'AUTO_WASM_REQUIRED') throw err; model = null; }
       if (!model) continue;
-      const purpose = describePurpose({
+      const native = o.autoWasm ? autoChangeAt(model, start, e.offset, o.textAt) : null;
+      const purpose = native ? native.purpose : describePurpose({
         model, addr: start, fields: o.fields, textAt: o.textAt || null,
       });
       if (!purpose) continue;
-      const change = changeAt(purpose, e.offset);
+      const change = native ? native.change : changeAt(purpose, e.offset);
       /*
        * その場所を触っていなければ、証拠にはしない。
        * 走査の側の取り違え（分岐をまたいだ追跡）はここで落ちる。
@@ -1191,6 +1206,11 @@ async function verifyShapes(list, o, progress, cancelled) {
      * 「4 バイトを減らす」と言っている、という食い違いがここで消える。
      * 走査や別の候補が見た大きさより、開いて数えたほうが確か。
      */
+    if (o.autoWasm) {
+      const { size } = autoProofTally(e);
+      if (size) { e.size = size; e.sizeVerified = true; }
+      continue;
+    }
     const tally = new Map();
     for (const p of e.proof) {
       const s = p.change.size;
@@ -1767,12 +1787,14 @@ async function verifyFunctionCandidate(c, goal, o) {
   c.instructions = (model.instructions || []).length;
 
   const field = o.field || null;
-  const ownerMismatch = !!(
+  const auto = o.autoWasm || model._precomputedEngine === 'wasm-arm64'
+    ? wasmVerifyCandidate(model, c, goal, o) : null;
+  const ownerMismatch = !auto && !!(
     field && c.owner && c.owner.className && field.className &&
     c.owner.className !== field.className &&
     !isRelated(o.fields, c.owner.className, field.className)
   );
-  if (field && field.source !== 'cxx' && field.offset != null && !ownerMismatch) {
+  if (auto ? auto.field : field && field.source !== 'cxx' && field.offset != null && !ownerMismatch) {
     const use = verifyFunctionHandlesField(model, BigInt(field.offset));
     if (use.touches) {
       c.evidence.push(evidence(use.writes ? 'fn-writes-field' : 'fn-touches-field', 1, {
@@ -1782,6 +1804,18 @@ async function verifyFunctionCandidate(c, goal, o) {
       c.updates = use.use.rmw.slice(0, 3).map(stripHeavyIrRefs);
       c.verified = true;
     }
+  }
+
+  if (auto) {
+    for (const [code, strength, detail] of auto.items) c.evidence.push(evidence(code, strength, detail));
+    c.verifications.push(...auto.proofs, { what:'instructions', instructions:c.instructions });
+    if (auto.verified) c.verified = true;
+    if (!model.rawBytes.length) return;
+    const opts = { arch:'arm64', autoWasm:true };
+    c.wasmBehavior = classifyArm64Behavior(model.rawBytes, opts);
+    c.wasmAbi = inferArm64Abi(model.rawBytes, opts);
+    c.wasmFingerprint = fingerprintArm64Func(model.rawBytes, opts);
+    return;
   }
 
   /* 目的が期待している命令の形が、本当にあるか（統計ではなく実物で） */

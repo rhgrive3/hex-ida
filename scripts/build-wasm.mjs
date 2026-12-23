@@ -139,6 +139,19 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/analysis/vtable_ref_scanner.cpp',
   'cpp/src/analysis/arm64_program_scan.cpp',
   'cpp/src/analysis/function_discovery.cpp',
+  'cpp/src/analysis/auto_control.cpp',
+  'cpp/src/analysis/auto_fusion.cpp',
+  'cpp/src/analysis/auto_function.cpp',
+  'cpp/src/analysis/auto_shapes.cpp',
+  'cpp/src/analysis/auto_role.cpp',
+  'cpp/src/analysis/auto_tiny.cpp',
+  'cpp/src/analysis/auto_structure.cpp',
+  'cpp/src/analysis/auto_tree.cpp',
+  'cpp/src/analysis/auto_purpose.cpp',
+  'cpp/src/analysis/auto_summary.cpp',
+  'cpp/src/analysis/auto_verify.cpp',
+  'cpp/src/analysis/auto_rank_text.cpp',
+  'cpp/src/analysis/auto_rank_score.cpp',
   'cpp/src/analysis/auto_rank.cpp',
   'cpp/src/analysis/auto_evidence.cpp',
   'cpp/src/analysis/auto_phi.cpp',
@@ -197,6 +210,7 @@ const HEX_ENGINE_OZ_SRC = /^cpp\/src\/(?:decompiler\/|abi\/|targets\/x86_64_(?:d
 
 export function hexEngineUnitOptLevel(rel) {
   if (HEX_ENGINE_OS_SRCS.has(rel)) return '-Os';
+  if (/^cpp\/src\/analysis\/auto_(control|fusion|function|tree|shapes|role|tiny|structure|purpose|verify|rank_score)\.cpp$/.test(rel)) return '-Oz';
   return HEX_ENGINE_OZ_SRC.test(rel) ? '-Oz' : '-O3';
 }
 

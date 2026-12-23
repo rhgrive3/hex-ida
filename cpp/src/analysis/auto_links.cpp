@@ -176,3 +176,48 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
   }
   return static_cast<int32_t>(used);
 }
+
+// Normalize symbol lists without depending on host sort order. A sorted
+// typed index is the usual case. Unsorted and duplicate inputs use the
+// same bounded scratch space (in-place heap sort).
+extern "C" HEX_WASM_EXPORT("hex_auto_nodes")
+int32_t hex_auto_nodes(uint64_t* nodes,uint32_t bytes,uint32_t n) {
+  if (!n || n > 262144 || bytes != 8*n || !valid(reinterpret_cast<uint8_t*>(nodes),bytes)) return -1;
+  bool sorted = true;
+  for (uint32_t i = 1; i < n; ++i) if (nodes[i-1] > nodes[i]) { sorted = false; break; }
+  if (!sorted) {
+    auto sift = [nodes](uint32_t at,uint32_t count) {
+      const uint64_t v = nodes[at];
+      while (at*2+1 < count) {
+        uint32_t child = at*2+1;
+        if (child+1 < count && nodes[child+1] > nodes[child]) ++child;
+        if (nodes[child] <= v) break;
+        nodes[at] = nodes[child];
+        at = child;
+      }
+      nodes[at] = v;
+    };
+    for (uint32_t i=n/2; i; --i) sift(i-1,n);
+    for (uint32_t i=n-1; i; --i) {
+      const auto t = nodes[0]; nodes[0] = nodes[i]; nodes[i] = t;
+      sift(0,i);
+    }
+  }
+  uint32_t m = 1;
+  for (uint32_t i=1; i<n; ++i) if (nodes[i] != nodes[m-1]) nodes[m++] = nodes[i];
+  return static_cast<int32_t>(m);
+}
+
+// Host function queries (including resolved indirect callees) provide
+// address rows. Map only addresses present in the normalized node list.
+extern "C" HEX_WASM_EXPORT("hex_auto_graph_targets")
+int32_t hex_auto_graph_targets(uint64_t* nodes,uint32_t bytes,uint32_t n,uint32_t m) {
+  if (!n || n > 262144 || m > 65536 || bytes != (n+m)*8 ||
+      !valid(reinterpret_cast<uint8_t*>(nodes),bytes)) return -1;
+  for (uint32_t i = 0; i < m; ++i) {
+    const auto value = nodes[n+i];
+    const auto k = lower_bound(nodes,n,value);
+    nodes[n+i] = k<n && nodes[k]==value ? k+1 : 0;
+  }
+  return 0;
+}

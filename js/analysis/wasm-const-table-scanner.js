@@ -2,6 +2,7 @@
  * Constant array / IEEE-754 float (f32/f64) table / strided struct ID table
  * scanner (WASM-accelerated with exact-parity JS fallback).
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
@@ -461,6 +462,7 @@ export function scanConstTables(bytes, opts = {}) {
       recordFallback('const_table_scanner:wasm_exception', err);
     }
   }
+  if (opts.autoWasm) autoWasmRequired('const_table_scanner', 'scan');
 
   const res = runChunkedScan(u8, maxOut, effChunkSize, effOverlap, scanChunkJs);
   return { tables: res.tables, engine: 'js', truncated: res.truncated };

@@ -1,8 +1,13 @@
-import { queryScopedKnowledgeIndex, readScopedKnowledgeRecords, invalidateScopedKnowledgeIndex } from './scoped-index.js';
 import { readScopedKnowledgePage, cancelScopedKnowledgePage } from './scoped-pages.js';
 import { compareFingerprints, fingerprintFunction } from '../fingerprint/index.js';
 import { recognizeLibraries } from '../signature/index.js';
-import { FunctionMatchIndex } from '../recognition/matcher.js';
+// Opening a binary doesn't need the scoped index or its matching solver.
+// The module keys its cache by owner and revision, including mutations
+// made while the first dynamic import is pending.
+let scopedIndex;
+function invalidateScopedKnowledgeIndex(owner) {
+  scopedIndex?.invalidateScopedKnowledgeIndex(owner);
+}
 
 export const KNOWLEDGE_SCHEMA_VERSION = 3;
 export const CONFIRMATION_LEVELS = Object.freeze(['user-confirmed','debugger-confirmed','metadata-confirmed','high-confidence-inferred','weak-inferred']);
@@ -228,6 +233,7 @@ export class KnowledgeDB {
     if (options.useKnowledge !== false && fps.length) {
       records = await this.#searchKnowledgeRecords(q, terms, Math.min(100, options.knowledgeLimit || 50));
       if (records.length) {
+        const { FunctionMatchIndex } = await import('../recognition/matcher.js');
         const index = new FunctionMatchIndex(fps);
         for (const record of records) {
           const candidateIds = index.candidates(record.fingerprint, { maxCandidates:Math.min(128, options.maxCandidates || 64) });
@@ -270,6 +276,8 @@ export class KnowledgeDB {
   }
   cancelScopedPage(cursor) { return cancelScopedKnowledgePage(this, cursor); }
   async scopedIndexedCandidates(fingerprint, options = {}) {
+    scopedIndex ??= await import('./scoped-index.js');
+    const { queryScopedKnowledgeIndex, readScopedKnowledgeRecords } = scopedIndex;
     return queryScopedKnowledgeIndex(this, fingerprint, options,
       (ids, context) => readScopedKnowledgeRecords(this, ids, context, () => this.#dbOpen()));
   }

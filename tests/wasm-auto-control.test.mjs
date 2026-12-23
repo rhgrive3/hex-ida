@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createAutoControl } from '../js/analysis/auto-control-wasm.js';
+import { requireAutoBatch } from '../js/core/wasm-auto-batch.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+import { autoAnalyze } from '../js/auto.js';
+
+const report = () => ({ goals: [], pinned: [], confirmed: [], settled: [], unsettled: [], stats: {} });
+const pin = (kind, verdict, probability, verified = 1) => ({
+  kind, verdict, top: { fusion: { identifying: 1, verified, probability } },
+});
+const inputs = { fields: { classCount: 1 }, analyze() {} };
+
+test('no JS retry for a disabled, absent, rejected, or trapping automatic engine', async () => {
+  const previous = globalThis.HEX_ENGINE;
+  let touched = false;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    await assert.rejects(autoAnalyze({ onProgress() { touched = true; } }),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'auto_control' });
+    assert.equal(touched, false);
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+  for (const [name, callback] of [
+    ['absent', () => true], ['hex_auto_control', () => null],
+    ['hex_auto_control', () => { throw new WebAssembly.RuntimeError('unreachable'); }],
+  ]) {
+    assert.throws(() => requireAutoBatch('control_test', name, 8, callback),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'control_test' });
+  }
+  assert.ok(createAutoControl({}, 1).hasBudget);
+});
+
+test('interleaved reports keep purses separate, including fractional limits and disabled modes', () => {
+  const a = createAutoControl({ ...inputs, pinpointBudget: 5.5, pinpointLocationBudget: 0 }, 20);
+  const b = createAutoControl({ ...inputs, pinpointBudget: ['0'], pinpointPerGoal: 1 }, 20);
+  const x = report(), y = report();
+  a.order([], x); b.order([], y);
+  const left = a.begin([1]), right = b.begin([2]);
+  assert.equal(left().budget.left, 5.5);
+  assert.equal(right().budget.left, 1);
+  assert.equal(left(null, 2).mode, 'function');
+  assert.equal(right(null, 0).mode, '');
+  assert.equal(left(null, 0).mode, '');
+  a.finish(x); b.finish(y);
+  assert.equal(x.stats.pinpointUsed, 5.5);
+  assert.equal(y.stats.pinpointUsed, 1);
+  assert.equal(y.stats.pinpointBudget, 480);
+  assert.deepEqual(x.stats.pinpointModes, { field: 1, location: 0, function: 1 });
+});
+
+test('confirmed fields short-circuit, ties need independent verification, unusable alternatives stay out', () => {
+  const c = createAutoControl(inputs, 20), r = report();
+  c.order([], r);
+  const field = pin('field', 'confirmed', 0.99);
+  let next = c.begin([1]);
+  assert.equal(next().mode, 'field');
+  assert.equal(next(field, 7).best, field);
+  const multiple = { ...pin('function', 'ambiguous', 0.995), tiedVerified: 2 };
+  const alternative = pin('location', 'ambiguous', 0.98);
+  next = c.begin([1]);
+  next();
+  assert.equal(next(null, 7).mode, 'location');
+  assert.equal(next(alternative, 7).mode, 'function');
+  assert.equal(next(multiple, 12).best, multiple);
+  assert.deepEqual(multiple.alternatives, [alternative]);
+  assert.equal(multiple.value, alternative);
+  const weak = { ...pin('function', 'ambiguous', 1, 0), tiedVerified: 2 };
+  r.pinned.push(multiple, weak, field);
+  c.finish(r);
+  assert.deepEqual(r.multiple, [multiple]);
+  assert.deepEqual(r.settled, [field, multiple]);
+  assert.deepEqual(r.unsettled, [weak]);
+});
+
+test('stable semantic ordering, per-goal deep cap and distinct 64-bit target addresses', () => {
+  const c = createAutoControl({ ...inputs, deepLimit: Infinity }, 3), r = report();
+  const entries = [2, 3, 3].map((score, id) => ({ goal: { id }, ranked: {
+    candidates: [{ score }], matchedStrings: [],
+    semanticCandidates: [{ addr: 1n << 63n }, { addr: (1n << 63n) + BigInt(id) }, { addr: 42n }],
+  } }));
+  c.order(entries, r);
+  assert.deepEqual(r.goals.map(g => g.goal.id), [1, 2, 0]);
+  r.notable = [{ addr: 1n << 63n }, { addr: 7n }];
+  assert.deepEqual(c.targets(r, new Map(entries.entries())).map(t => t.addr),
+    [(1n << 63n), (1n << 63n) + 1n, (1n << 63n) + 2n, 7n]);
+});
+
+test('control ABI rejects malformed headers, lengths, commands and counts', () => {
+  const ex = getHexEngineExports();
+  const ptr = ex.hex_engine_scratch_alloc(376);
+  try {
+    for (const args of [[0,376,0,1],[ptr+1,376,0,1],[ptr,368,0,1],[ptr,376,6,0],
+      [ptr,376,0,257],[ptr,376,1,1],[ptr,376,2,4],[ptr,376,4,0xffffffff]]) {
+      assert.notEqual(ex.hex_auto_control(...args), 0);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('automatic section reads and file header labels are native even on small files', async () => {
+  const { scanBinaryRegionsCrypto } = await import('../js/analysis/crypto-entropy.js');
+  const data = new Uint8Array(8192);
+  data.set([0x1f,0x8b,8]); data.set([0xfd,0x37,0x7a,0x58,0x5a,0],4096);
+  const file = new Blob([data]);
+  const regions = [
+    { section:'__text',size:4096n,vmAddr:0n,fileOffset:0n,exec:true },
+    { section:'__CONST',size:4096n,vmAddr:4096n,fileOffset:4096n },
+  ];
+  const options = { threshold:0, autoWasm:true };
+  const result = await scanBinaryRegionsCrypto(file,regions,options);
+  assert.deepEqual(result.highEntropy.map(w=>w.kind),['compressed:xz','compressed:gzip']);
+  assert.deepEqual(result,await scanBinaryRegionsCrypto(file,regions,{ threshold:0 }));
+});

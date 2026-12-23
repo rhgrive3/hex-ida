@@ -16,6 +16,7 @@
  *    the candidate budget.
  */
 
+import { prepareAutoRtti, collectAutoRtti } from '../auto-rank-rtti.js';
 import { scoreRttiNames } from '../auto-evidence-wasm.js';
 
 const ASSET_PATH_RE = /(?:^|[\s"'(\[])(?:[\w.%/-]+\/)?[\w.%-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|astc|ktx|mp3|wav|ogg|m4a|aac|mp4|mov|json|xml|plist|yaml|yml|ini|cfg|csv|tsv|txt|bin|dat|ttf|otf|woff2?|fnt|shader|glsl|metal|hlsl|html?|css)(?:$|\b|[\s"')\]:])/i;
@@ -216,7 +217,9 @@ export function isDisplayOrLogLeaf(strings) {
 // every class. Bind each score to the original name and term list. A rename
 // or new query falls through to the ordinary scorer (REG-RTTI-REUSE).
 const preparedScores = new WeakMap();
-export function prepareRttiGoals(cxxRtti, goals, textMasks, goalBit, matchText) {
+export function prepareRttiGoals(cxxRtti, goals, textMasks, goalBit, matchText, {autoWasm = false} = {}) {
+  if (autoWasm) return prepareAutoRtti(cxxRtti, [STL_CONTROL_BLOCK_RE, LAMBDA_CLOSURE_RE,
+    CXX_OPERATOR_TOKEN_RE, ASSET_PATH_RE, LOG_OR_FMT_RE]);
   const classes = cxxRtti?.classes;
   if (!Array.isArray(classes) || !classes.length || classes.length > 100000 ||
       !goals.length || goals.length > 32) return null;
@@ -253,6 +256,7 @@ export function collectCxxRttiGoalSeeds(goal, opts = {}) {
     return [];
   }
 
+  if (opts.rttiGoals?.autoWasm) return collectAutoRtti(opts.rttiGoals, goal, cxxRtti, opts, toBigIntAddr);
   const queryTerms = extractGoalTerms(goal);
   const matchText = typeof opts.matchText === 'function' ? opts.matchText : null;
   if (queryTerms.all.length === 0 && !matchText) return [];

@@ -907,6 +907,9 @@ export class InvestigationService {
 
   collectShapes(options = {}) {
     const epoch = this.#syncEpoch();
+    if (options.autoWasm && this.app.ensureAutoShapes) {
+      return this.#shared(`autoShapes:${epoch}`, () => this.app.ensureAutoShapes(p => progress(options, p)), options);
+    }
     if (this.app.shapes) return Promise.resolve(this.app.shapes);
     return this.#shared(`shapes:${epoch}`, (signal) => {
       const optionsObj = {
@@ -990,7 +993,7 @@ export class InvestigationService {
       });
   }
 
-  #addressAwareAnalyzer(signal, sharedModelCache = null) {
+  #addressAwareAnalyzer(signal, sharedModelCache = null, autoVerify = false) {
     const cache = new Map();
     const LRU_LIMIT = 256;
     const isCacheableOptions = (options) => {
@@ -1011,7 +1014,7 @@ export class InvestigationService {
       return `${regionId}:${ta}:${String(address)}:${end == null ? 'null' : `${te}:${String(end)}`}`;
     };
     const analyzerFor = (region) => {
-      if (!cache.has(region.id)) cache.set(region.id, makePinpointAnalyzer(this.app, region, signal));
+      if (!cache.has(region.id)) cache.set(region.id, makePinpointAnalyzer(this.app, region, signal, undefined, { autoVerify }));
       return cache.get(region.id);
     };
     const fn = async (address, end, options = {}) => {
@@ -1059,7 +1062,7 @@ export class InvestigationService {
     return fn;
   }
 
-  #globalAccessScanner(signal) {
+  #globalAccessScanner(signal, autoWasm = false) {
     return async (list, options = {}) => {
       const offsets = (list || []).map((item) => ({ offset:item.offset, size:item.size || 0 }));
       const merged = new Map();
@@ -1080,7 +1083,7 @@ export class InvestigationService {
       try {
         for (const region of execRegions(this.app)) {
           abortIfNeeded(activeSignal);
-          const request = this.app.backend.fieldAccessMany(region.id, offsets);
+          const request = this.app.backend.fieldAccessMany(region.id, offsets, autoWasm);
           const result = await requestWithSignal(request, activeSignal);
           for (const [key, rows] of result || []) {
             const current = merged.get(key) || [];
@@ -1143,7 +1146,10 @@ export class InvestigationService {
     const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve({ fields:this.app.fields });
     const programP = metadataP.then(() => this.buildProgram(options));
     const cryptoScanP = typeof this.app.ensureCryptoScan === 'function'
-      ? this.app.ensureCryptoScan().catch(() => null)
+      ? this.app.ensureCryptoScan(options.autoWasm).catch(error => {
+        if (options.autoWasm) throw error;
+        return null;
+      })
       : Promise.resolve(null);
     const cxxEvidenceP = programP.then(() => this.#ensureClassOwnerEvidence(options));
     const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
@@ -1372,18 +1378,20 @@ export class InvestigationService {
   }
 
   async overview(options = {}) {
+    const { assertAutoEngine } = await import('./auto-control-wasm.js');
+    assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
-    const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false });
+    const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
     let recognition = null;
     try {
       recognition = await this.app.ensureRecognition({
-        signal:options.signal,
+        autoWasm:true, signal:options.signal,
         priority:priorityOf(options),
         budget:options.budget ?? null,
         maxFunctions:350000,
         knowledgeLimit:512,
       });
-    } catch (error) { if (options.signal?.aborted) throw error; }
+    } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
     const wasmInputs = await buildWasmAnalysisInputs(this.app, {
@@ -1394,7 +1402,7 @@ export class InvestigationService {
     });
     abortIfNeeded(options.signal);
     assertAnalysisBinding(this.app, context.binding, wasmInputs);
-    const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, this.functionModelCache);
+    const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, new Map(), true);
     let report;
     try {
       report = await autoAnalyze({
@@ -1424,7 +1432,7 @@ export class InvestigationService {
         pointerFormat:wasmInputs?.pointerFormat ?? undefined,
         architecture:wasmInputs.architecture || storeValue(this.app, 'architecture') || this.app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
         analyze:overviewAnalyzer,
-        scanAccess:this.#globalAccessScanner(options.signal || null),
+        scanAccess:this.#globalAccessScanner(options.signal || null, true),
         isCancelled:() => !!options.signal?.aborted,
         onProgress:(value) => progress(options, value),
       });

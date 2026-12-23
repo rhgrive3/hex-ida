@@ -23,7 +23,7 @@ import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
 import { fingerprintFunctions } from './fingerprint/index.js';
-import { rankApplicationFunctions } from './recognition/classifier.js';
+import { autoSymbolWindows, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
@@ -119,7 +119,9 @@ function coverageBudgetNumber(value, fallback) {
  * therefore share the exact same population, naming, window, completeness,
  * and knowledge-count logic.
  */
+const nativeRecognition = new WeakSet();
 export async function buildRecognitionState({
+  autoWasm = false,
   sym,
   maxFunctions = 350_000,
   knowledgeLimit = 512,
@@ -146,16 +148,17 @@ export async function buildRecognitionState({
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
     const windowEnd = sym.functionWindowBound?.(address) || null;
     const owner = fields?.ownerOf?.(address) || null;
-    const swiftName = name && /^(.*)::method_(\d+)$/.exec(name);
+    const swiftName = !autoWasm && name && /^(.*)::method_(\d+)$/.exec(name);
     functions[i] = {
-      address, name, size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0,
+      address, name, ...(autoWasm ? { windowEnd } : { size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0 }),
       objc: owner?.className ? { class: owner.className } : emptyMetadata,
       swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
       strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
     };
     if ((i & 8191) === 8191) await Promise.resolve();
   }
-  const ranked = rankApplicationFunctions(fingerprintFunctions(functions), () => ({ notKnownVendor: true }));
+  if (autoWasm) autoSymbolWindows(functions);
+  const ranked = rankApplicationFunctions(fingerprintFunctions(functions, autoWasm), () => ({ notKnownVendor: true }), autoWasm);
   const knowledgeCount = Math.min(limit, ranked.length);
   let knowledgeMatches = 0, knowledgeAmbiguous = 0;
   for (let i = 0; i < knowledgeCount; i++) {
@@ -198,16 +201,17 @@ export async function ensureRecognitionState(app, options = {}) {
   // knowledge mutation must invalidate cached and in-flight recognition (#5723).
   const knowledgeRev = Number(app.knowledge?.revision ?? 0);
   const knowledgeIsCurrent = () => Number(app.knowledge?.revision ?? 0) === knowledgeRev;
-  if (app.recognition && app.recognition.gen === sym.gen && app.recognitionKnowledgeRev === knowledgeRev) return app.recognition;
+  const strict = options.autoWasm === true;
+  if ((!strict || nativeRecognition.has(app.recognition)) && app.recognition && app.recognition.gen === sym.gen && app.recognitionKnowledgeRev === knowledgeRev) return app.recognition;
   const busy = app.recognitionBusy;
-  if (busy && busy.controller && app.recognitionBusyKnowledgeRev === knowledgeRev && !busy.controller.signal.aborted) {
+  if (busy && (!strict || busy.autoWasm) && busy.controller && app.recognitionBusyKnowledgeRev === knowledgeRev && !busy.controller.signal.aborted) {
     return waitForAppProducer(busy, options.signal ?? null);
   }
   const epoch = app.backend.gen;
   const max = Math.min(500000, Math.max(1000, coverageBudgetNumber(options.maxFunctions, 350000)));
   const knowledgeLimit = Math.min(2048, Math.max(0, coverageBudgetNumber(options.knowledgeLimit, 512)));
   const producerController = new AbortController();
-  const producerState = { controller: producerController, waiters: 0, settled: false, promise: null };
+  const producerState = { autoWasm: strict, controller: producerController, waiters: 0, settled: false, promise: null };
   const pending = (async () => {
     try { await app.ensureSwift(); } catch { recordFallback('app:catch_L204'); /* Swift metadata is optional */ }
     if (producerController.signal.aborted || epoch !== app.backend.gen || sym !== app.symbols || !knowledgeIsCurrent()) return null;
@@ -217,11 +221,12 @@ export async function ensureRecognitionState(app, options = {}) {
     const symbolGen = sym.gen;
     const isCurrent = () => !producerController.signal.aborted && epoch === app.backend.gen && sym === app.symbols && sym.gen === symbolGen && knowledgeIsCurrent();
     const state = await buildRecognitionState({
-      sym, maxFunctions:max, knowledgeLimit, fields:app.fields, knowledge:app.knowledge,
+      sym, autoWasm: strict, maxFunctions:max, knowledgeLimit, fields:app.fields, knowledge:app.knowledge,
       binaryHash:app.backend.contentHash || null,
       isCurrent,
     });
     if (state == null || !isCurrent()) return null;
+    if (strict) nativeRecognition.add(state);
     app.recognition = state;
     app.recognitionKnowledgeRev = knowledgeRev;
     return state;
@@ -1716,6 +1721,20 @@ export class App {
    * ための土台。セクションを 1 回舐めるだけなので、18 MB でも 1 秒かからない。
    * ファイル単位でキャッシュする。
    */
+  async ensureAutoShapes(onProgress) {
+    const region = this.codeRegion();
+    if (!region) return null;
+    const epoch = this.backend.gen;
+    const { foldAutoShapes, isAutoShapes } = await import('./analysis/auto-shapes-wasm.js');
+    if (epoch !== this.backend.gen) return null;
+    if (isAutoShapes(this.shapes)) return this.shapes;
+    const scan = await this.backend.valueShapes(region.id,
+      p => onProgress?.({ phase: 'shapes', done: p.done, all: p.all }), true);
+    if (epoch !== this.backend.gen || scan?.cancelled) return null;
+    this.shapes = foldAutoShapes(scan);
+    return this.shapes;
+  }
+
   async ensureShapes(onProgress) {
     if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1635'); /* best effort */ } }
     const progressFn = typeof onProgress === 'function'
@@ -1812,7 +1831,14 @@ export class App {
   /**
    * 暗号定数（AES/SHA/ChaCha20等）と高エントロピー領域をファイル単位で走査・キャッシュする。
    */
-  async ensureCryptoScan() {
+  async ensureCryptoScan(autoWasm = false) {
+    if (autoWasm === true) {
+      const epoch = this.backend?.gen ?? 0;
+      const { scanBinaryRegionsCrypto } = await import('./analysis/crypto-entropy.js');
+      if (epoch !== (this.backend?.gen ?? 0)) return null;
+      const result = await scanBinaryRegionsCrypto(this.backend?.file, this.store.get('regions') || [], { autoWasm:true });
+      return epoch === (this.backend?.gen ?? 0) ? result : null;
+    }
     if (this.cryptoScan) return this.cryptoScan;
     const epoch = this.backend?.gen ?? 0;
     if (this.cryptoScanBusy && this.cryptoScanBusyEpoch === epoch) return this.cryptoScanBusy;

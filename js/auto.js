@@ -8,12 +8,9 @@ import { GOALS, goalFromPreset, matchText } from './goals.js';
 import { prepareRttiGoals } from './analysis/cxx/rtti-goal-seeder.js';
 import { rankCandidates, prepareRankContext, presetTextGoalMasks, presetGoalBit } from './rank.js';
 import { vendorsOf } from './vendors.js';
-import { groupByFeature, detectEngine } from './features.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from './dataflow.js';
-import { buildAppMap, buildStringMap } from './appmap.js';
 import { pinpointField, pinpointFunction, pinpointLocation, pinpointWorkerStartup } from './pinpoint.js';
-import { VERDICT, verdictRank } from './evidence.js';
-import { inferRole } from './role.js';
+import { VERDICT } from './evidence.js';
 import { runWasmStructuralAnalysis } from './analysis/wasm-suite.js';
 
 const SIGNALS = [
@@ -395,12 +392,14 @@ export async function autoAnalyze(opts) {
   // mid-analysis (#3308).
   const progress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
   const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
-  // deepLimit is an analysis-coverage authority like the pinpoint budgets:
-  // only a primitive non-negative safe integer may define it. Malformed
-  // values fall back to the default instead of coercing through relational
-  // comparisons, where Infinity would uncap and strings/booleans would set
-  // arbitrary counts (#5285, #5288). Explicit 0 disables deep analysis.
-  const deepLimit = typeof o.deepLimit === 'number' && Number.isSafeInteger(o.deepLimit) && o.deepLimit >= 0 ? o.deepLimit : 12;
+  const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
+  const control = createAutoControl(o, GOALS.length);
+  const [{ autoStringSummary, autoNotable }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure }, { autoTree }] = await Promise.all([
+    import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-map-wasm.js'),
+    import('./analysis/auto-fusion-wasm.js'), import('./analysis/auto-shapes-wasm.js'),
+    import('./analysis/auto-verify-wasm.js'), import('./analysis/auto-role-wasm.js'),
+    import('./analysis/auto-structure-wasm.js'), import('./analysis/auto-tree-wasm.js'),
+  ]);
 
   const report = {
     map: null, engine: null, features: [], goals: [], pinned: [], confirmed: [],
@@ -419,6 +418,7 @@ export async function autoAnalyze(opts) {
   };
 
   const diagnose = (phase, error, detail = null) => {
+    if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
     const type = String(error?.type || error?.code || error?.name || 'analysis_error');
     const message = String(error?.message || error || 'analysis failed').slice(0, 1000);
     const retryable = !['cancelled', 'AbortError', 'scope_violation', 'invalid_tool_call'].includes(type);
@@ -426,65 +426,12 @@ export async function autoAnalyze(opts) {
   };
 
   progress({ phase: 'features', done: 0, all: 1 });
-  report.engine = detectEngine(strings);
-  report.features = groupByFeature(strings);
-  report.findings = findings(strings, program, symbols);
-  const cryptoConstants = Array.isArray(o.cryptoConstants)
-    ? o.cryptoConstants
-    : (Array.isArray(o.cryptoScan?.constants) ? o.cryptoScan.constants : []);
-  const highEntropyWindows = Array.isArray(o.highEntropyWindows)
-    ? o.highEntropyWindows
-    : (Array.isArray(o.cryptoScan?.highEntropy) ? o.cryptoScan.highEntropy : []);
-  report.crypto = { constants: cryptoConstants, highEntropy: highEntropyWindows };
-  if (cryptoConstants.length) {
-    for (const hit of cryptoConstants.slice(0, 16)) {
-      const addr = toBigIntAddress(hit.address);
-      const span = Math.max(16, Math.min(Number(hit.length) || 16, 256));
-      const users = (program && addr != null)
-        ? program.functionsReferencing(addr, BigInt(span), 8)
-        : { length: 0, complete: false, map: () => [] };
-      const actionable = users.length > 0;
-      report.findings.push({
-        id: 'crypto', level: 'high',
-        text: `${hit.name} (${hit.id})${hit.section ? ` [${hit.section}]` : ''}`,
-        addr: addr ?? hit.address,
-        actionable,
-        status: actionable ? 'referenced' : 'unreferenced',
-        xrefsComplete: users.complete !== false,
-        users: users.map((u) => ({
-          addr: u.addr, site: u.site,
-          name: u.addr != null && symbols ? symbols.nameAt(u.addr) : null,
-        })),
-      });
-    }
-  }
-  const packedWindows = highEntropyWindows.filter((w) => w && w.kind === 'encrypted-or-packed');
-  if (packedWindows.length) {
-    const top = packedWindows.slice().sort((a, b) => (b.entropy || 0) - (a.entropy || 0))[0];
-    report.findings.push({
-      id: 'crypto', level: 'medium',
-      text: `High-entropy region (${Number(top.entropy || 0).toFixed(2)} bits/byte, ${packedWindows.length} window${packedWindows.length > 1 ? 's' : ''})${top.section ? ` [${top.section}]` : ''}`,
-      addr: toBigIntAddress(top.address) ?? top.address,
-      actionable: false,
-      status: 'unreferenced',
-      xrefsComplete: true,
-      users: [],
-    });
-  }
-  const FINDING_LEVEL_RANK = { high: 0, medium: 1, normal: 1, low: 2 };
-  report.findings.sort((a, b) => {
-    const actionableDiff = (b?.actionable === true ? 1 : 0) - (a?.actionable === true ? 1 : 0);
-    if (actionableDiff !== 0) return actionableDiff;
-    const rankA = Object.hasOwn(FINDING_LEVEL_RANK, a?.level) ? FINDING_LEVEL_RANK[a.level] : 3;
-    const rankB = Object.hasOwn(FINDING_LEVEL_RANK, b?.level) ? FINDING_LEVEL_RANK[b.level] : 3;
-    return rankA - rankB;
-  });
+  Object.assign(report, autoStringSummary(strings, program, symbols, o));
+  const cryptoConstants = report.crypto.constants;
 
   progress({ phase: 'map', done: 0, all: 1 });
   const fields = o.fields || null;
-  report.map = (fields && fields.classCount)
-    ? buildAppMap({ fields, program, symbols, strings, region })
-    : buildStringMap({ program, symbols, strings });
+  report.map = autoMap({ fields, program, symbols, strings, region });
   report.stats.classes = fields ? fields.classCount : 0;
   report.stats.fields = fields ? fields.fieldCount : 0;
   await tick();
@@ -537,7 +484,7 @@ export async function autoAnalyze(opts) {
         ? BigInt(o.region.vmAddr) + BigInt(o.region.size)
         : imgTextHi);
       const wa = runWasmStructuralAnalysis({
-        codeBytes,
+        autoWasm: true, autoStructure, autoTree, codeBytes,
         dataBytes,
         dataSections,
         image: o.image,
@@ -608,52 +555,33 @@ export async function autoAnalyze(opts) {
 
   const all = GOALS.length;
   const rankedByGoal = new Map();
-  const vendors = vendorsOf(fields);
+  const vendors = vendorsOf(fields, { autoWasm: true });
   const classOwners = report.wasmAnalysis?.cxxRtti?.byFunction ?? null;
   if (cancelled()) { report.notes.push('cancelled'); return report; }
   progress({ phase: 'goals', done: 0, all });
   let sharedRankCtx = prepareRankContext({
-    strings, symbols, region, vendors, classOwners, program,
+    strings, symbols, region, vendors, classOwners, program, fields, cxxFields: o.cxxFields, autoWasm: true,
   });
   for (let i = 0; i < GOALS.length; i++) {
     if (i > 0 && cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
     if (i > 0) progress({ phase: 'goals', done: i, all });
-    const goal = goalFromPreset(GOALS[i].id);
+    const goal = goalFromPreset(GOALS[i].id, { autoWasm: true });
     const ranked = rankCandidates({
       goal, strings, program, symbols, region, limit: 12, vendors, cryptoConstants, classOwners,
-      sharedContext: sharedRankCtx,
+      sharedContext: sharedRankCtx, autoWasm: true,
     });
     rankedByGoal.set(goal.id, { goal, ranked });
-    if (ranked.candidates.length) {
-      report.goals.push({
-        goal, candidates: ranked.candidates, best: ranked.candidates[0],
-        matchedStrings: ranked.matchedStrings.length, notes: ranked.notes,
-      });
-    }
+
     if ((i + 1) % 4 === 0) {
       await tick();
     }
   }
   sharedRankCtx = null;
-  report.goals.sort((a, b) => b.best.score - a.best.score);
+  const { ordered, enabled } = control.order(Array.from(rankedByGoal.values()), report);
 
-  // Pinpoint budgets are analysis-coverage authorities. Only primitive finite
-  // numbers may define one; structured values fall back to the defaults
-  // instead of coercing through Math.min/comparisons (#3286).
-  const budgetOption = (value, fallback) =>
-    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
-  // REG-AUTO-GOAL-COVERAGE (tests/issue-5109-pinpoint-cancel-unexamined.mjs):
-  // 360 checks left 4 of 20 presets unexamined on dense inputs. Allow every
-  // preset its default share without letting a per-goal override lift the total.
-  const defaultPerGoal = 24;
-  const startBudget = budgetOption(o.pinpointBudget, all * defaultPerGoal);
-  const perGoal = budgetOption(o.pinpointPerGoal, defaultPerGoal);
-  const fieldBudget = budgetOption(o.pinpointFieldBudget, 7);
-  const locationBudget = budgetOption(o.pinpointLocationBudget, 7);
-  const functionBudget = budgetOption(o.pinpointFunctionBudget, 12);
-  const budget = { left: startBudget };
   const budgetExceeded = new Set();
-  const baseMemo = o.analyze ? memoize(o.analyze) : null;
+  const baseMemo = o.analyze ? memoize(async (addr, end, options) =>
+    ensureAutoModel(await o.analyze(addr, end, options), addr)) : null;
   const isStandardAnalyzeOptions = (opts) => {
     if (opts === undefined) return true;
     if (!opts || typeof opts !== 'object') return false;
@@ -683,224 +611,65 @@ export async function autoAnalyze(opts) {
       return startup(addr, end, options);
     });
   }
-  const hasClasses = !!(fields?.classCount || o.cxxFields?.fieldCount);
-
-  const pinProbability = (p) => p?.top?.fusion ? p.top.fusion.probability : 0;
-  const pinIdentifying = (p) => p?.top?.fusion ? (p.top.fusion.identifying || 0) : 0;
-  const pinVerified = (p) => p?.top?.fusion ? (p.top.fusion.verified || 0) : 0;
-  const usablePin = (p) => !!(p && p.top && pinIdentifying(p) > 0);
-  const multipleVerifiedPin = (p) => usablePin(p) && p.kind === 'function' && p.verdict === VERDICT.AMBIGUOUS &&
-    (p.tiedVerified || 0) >= 2 && pinVerified(p) > 0 && pinProbability(p) >= 0.99;
-  const settledPin = (p) => usablePin(p) && (verdictRank(p.verdict) >= verdictRank(VERDICT.LIKELY) || multipleVerifiedPin(p));
-  const beatsPin = (next, cur) => {
-    if (!usablePin(next)) return false;
-    if (!usablePin(cur)) return true;
-    const vr = verdictRank(next.verdict) - verdictRank(cur.verdict);
-    if (vr) return vr > 0;
-    const pp = pinProbability(next) - pinProbability(cur);
-    if (Math.abs(pp) > 1e-12) return pp > 0;
-    const vv = pinVerified(next) - pinVerified(cur);
-    if (vv) return vv > 0;
-    return pinIdentifying(next) > pinIdentifying(cur);
-  };
-  const runWithBudget = async (goalBudget, max, fn, phase) => {
-    if (budget.left <= 0 || goalBudget.left <= 0 || max <= 0) return null;
-    const purse = { left: Math.max(0, Math.min(max, goalBudget.left, budget.left)) };
-    const before = purse.left;
-    try {
-      return await fn(purse);
-    } catch (error) {
-      diagnose(phase || 'pinpoint', error);
-      return null;
-    } finally {
-      const spent = Math.max(0, before - purse.left);
-      budget.left = Math.max(0, budget.left - spent);
-      goalBudget.left = Math.max(0, goalBudget.left - spent);
-    }
-  };
-
-  const goalOrder = GOALS.map((g) => g.id).sort((a, b) => {
-    const ea = rankedByGoal.get(a), eb = rankedByGoal.get(b);
-    const sa = ea?.ranked?.candidates?.[0]?.score || 0;
-    const sb = eb?.ranked?.candidates?.[0]?.score || 0;
-    return sb - sa;
-  });
-  report.stats.pinpointModes = { field: 0, location: 0, function: 0 };
-
-  if (memo || hasClasses) {
+  if (enabled) {
+    const shapeIndex = autoShapeIndex(o.shapes);
     let rttiGoals;
-    for (let i = 0; i < goalOrder.length; i++) {
-      if (cancelled()) {
-        report.notes.push('pin-cancelled');
-        report.unexamined.push(...goalOrder.slice(i).map((id) => goalFromPreset(id)));
+    for (const [i, { goal, ranked: entry, row }] of ordered.entries()) {
+      const stop = cancelled();
+      if (stop) report.notes.push('pin-cancelled');
+      else progress({ phase: 'pinpoint', done: i, all });
+      if (stop || !control.hasBudget) {
+        report.unexamined.push(...ordered.slice(i).map(item => item.goal));
         break;
       }
-      progress({ phase: 'pinpoint', done: i, all });
-      if (budget.left <= 0) {
-        report.unexamined.push(...goalOrder.slice(i).map((id) => goalFromPreset(id)));
-        break;
-      }
-      const entry = rankedByGoal.get(goalOrder[i]);
-      const goal = entry ? entry.goal : goalFromPreset(goalOrder[i]);
-      // REG-OWNER-TIE: display-only hints cannot change pinpoint seeds
-      // (tests/rank-purpose-precision.test.mjs).
-      const ranked = entry?.ranked.semanticCandidates ?? [];
+      // REG-OWNER-TIE: display-only hints cannot change pinpoint seeds.
+      const ranked = entry.semanticCandidates ?? [];
       const common = {
         goal, fields, program, symbols, strings, region, map: report.map,
-        matchedStrings: entry ? entry.ranked.matchedStrings : null,
-        cxxFields: o.cxxFields || null,
-        wasmAnalysis: report.wasmAnalysis || null,
+        matchedStrings: entry.matchedStrings, autoWasm: true, autoEvidence, shapeIndex,
+        cxxFields: o.cxxFields || null, wasmAnalysis: report.wasmAnalysis || null,
         cxxRtti: report.wasmAnalysis?.cxxRtti || null,
         binaryContextPreference: true,
         shapes: o.shapes || null, analyze: memo, scanAccess: o.scanAccess || null,
         isCancelled: cancelled, limit: 12,
       };
-      const goalBudget = { left: perGoal };
-      const alternatives = [];
-      let best = null;
-
-      if (hasClasses) {
-        const fieldPin = await runWithBudget(goalBudget, fieldBudget,
-          (purse) => {
-            report.stats.pinpointModes.field++;
-            return pinpointField({ ...common, budget: purse });
-          }, `pinpoint-field:${goal.id}`);
-        if (fieldPin) alternatives.push(fieldPin);
-        if (beatsPin(fieldPin, best)) best = fieldPin;
-      }
-
-      const canLocate = memo && ((common.shapes && common.shapes.size) || ranked.length);
-      if (canLocate && !((best && best.verdict === VERDICT.CONFIRMED) && best.kind === 'field')) {
-        const locPin = await runWithBudget(goalBudget, locationBudget,
-          (purse) => {
-            report.stats.pinpointModes.location++;
-            return pinpointLocation({ ...common, ranked, budget: purse });
-          }, `pinpoint-location:${goal.id}`);
-        if (locPin) alternatives.push(locPin);
-        if (beatsPin(locPin, best)) best = locPin;
-      }
-
-      const canFindFunction = memo && (ranked.length || (common.shapes && common.shapes.size) || Boolean(common.cxxRtti?.classes?.length));
-      if (canFindFunction && !(best && best.verdict === VERDICT.CONFIRMED && best.kind === 'field')) {
-        let fieldHint = null;
-        const named = alternatives.find((p) => p && p.kind === 'field' && p.top && p.top.source !== 'cxx' && settledPin(p));
-        if (named) fieldHint = { offset: named.top.offset, className: named.top.className, plain: named.top.plain, name: named.top.field?.name };
-        const fnPin = await runWithBudget(goalBudget, functionBudget,
-          (purse) => {
-            report.stats.pinpointModes.function++;
+      const next = control.begin(ranked);
+      let task = next();
+      while (task.mode) {
+        const { mode, budget, field } = task;
+        let pin = null;
+        try {
+          if (mode === 'field') pin = await pinpointField({ ...common, budget });
+          if (mode === 'location') pin = await pinpointLocation({ ...common, ranked, budget });
+          if (mode === 'function') {
             if (rttiGoals === undefined) {
               rttiGoals = prepareRttiGoals(common.cxxRtti, Array.from(rankedByGoal.values(), e => e.goal),
-                presetTextGoalMasks, presetGoalBit, matchText);
+                presetTextGoalMasks, presetGoalBit, matchText, { autoWasm: true });
             }
-            return pinpointFunction({ ...common, rttiGoals, ranked, budget: purse, functionCount: symbols ? symbols.functionCount : 0, field: fieldHint });
-          },
-          `pinpoint-function:${goal.id}`);
-        if (fnPin) alternatives.push(fnPin);
-        if (beatsPin(fnPin, best)) best = fnPin;
+            pin = await pinpointFunction({ ...common, rttiGoals, ranked, budget,
+              functionCount: symbols ? symbols.functionCount : 0, field });
+          }
+        } catch (error) {
+          diagnose(`pinpoint-${mode}:${goal.id}`, error);
+        }
+        task = next(pin, budget.left);
       }
-
-      if (!usablePin(best) || best.verdict === VERDICT.NONE) continue;
-      best.alternatives = alternatives.filter((p) => p && p !== best && usablePin(p));
-      if (best.kind !== 'function') {
-        const fn = alternatives.find((p) => p && p.kind === 'function' && usablePin(p));
-        if (fn) best.function = fn;
-      } else {
-        const value = alternatives.filter((p) => p && p.kind !== 'function' && usablePin(p))
-          .sort((a, b) => (beatsPin(a, b) ? -1 : beatsPin(b, a) ? 1 : 0))[0];
-        if (value) best.value = value;
+      if (task.best) {
+        report.pinned.push(task.best);
+        if (row) row.pinned = task.best;
+        await tick();
       }
-      report.pinned.push(best);
-      const g = report.goals.find((x) => x.goal.id === goal.id);
-      if (g) g.pinned = best;
-      await tick();
     }
-
-    report.pinned.sort((a, b) => (verdictRank(b.verdict) - verdictRank(a.verdict)) || (pinProbability(b) - pinProbability(a)));
-    report.confirmed = report.pinned.filter((p) => p.verdict === VERDICT.CONFIRMED);
-    report.multiple = report.pinned.filter(multipleVerifiedPin);
-    for (const p of report.multiple) p.resolution = 'multiple';
-    report.settled = report.pinned.filter(settledPin);
-    report.unsettled = report.pinned.filter((p) => !settledPin(p));
-    report.stats.pinpointUsed = startBudget - budget.left;
-    report.stats.pinpointBudget = startBudget;
-    report.stats.goalsExamined = goalOrder.length - report.unexamined.length;
+    control.finish(report);
   }
 
   progress({ phase: 'notable', done: 0, all: 1 });
-  const recognized = Array.isArray(o.recognition?.records) ? o.recognition.records : [];
-  const regionLo = region && typeof region.vmAddr === 'bigint' ? region.vmAddr : null;
-  const regionHi = regionLo != null && typeof region.size === 'bigint' ? regionLo + region.size : null;
-  const inRegion = (addr) => {
-    const a = toBigIntAddress(addr);
-    if (a == null) return false;
-    if (regionLo == null || regionHi == null) return true;
-    return a >= regionLo && a < regionHi;
-  };
-  const compareNotable = (a, b) => {
-    const scoreDiff = (b.score || 0) - (a.score || 0);
-    if (scoreDiff) return scoreDiff;
-    if (a.addr === b.addr) return 0;
-    if (typeof a.addr === 'bigint' && typeof b.addr === 'bigint') return a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0;
-    const sa = String(a.addr ?? ''), sb = String(b.addr ?? '');
-    return sa < sb ? -1 : sa > sb ? 1 : 0;
-  };
-  const recognizedNotable = recognized
-    .filter((item) => item && item.classification === 'APPLICATION' && inRegion(item.address))
-    .map((item) => {
-      const addr = toBigIntAddress(item.address);
-      const score = Number.isFinite(item.score) ? Math.round(item.score * 100) : 0;
-      return {
-        addr,
-        name: item.name || null,
-        score,
-        reasons: [{ code: 'recognition', points: score, detail: { classification: item.classification, confidence: item.confidence, knowledge: !!item.knowledge } }],
-        recognition: item,
-      };
-    })
-    .sort(compareNotable)
-    .slice(0, 24);
-  const structuralNotable = notableFunctions(program, symbols, region);
-  const seen = new Set();
-  report.notable = [...recognizedNotable, ...structuralNotable]
-    .map((item) => {
-      if (!item) return null;
-      const norm = toBigIntAddress(item.addr);
-      if (norm == null) return null;
-      return item.addr === norm ? item : Object.assign({}, item, { addr: norm });
-    })
-    .filter(Boolean)
-    .sort(compareNotable)
-    .filter((item) => {
-      const key = item.addr.toString();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 24);
-  Object.defineProperties(report.notable, {
-    complete:{value:o.recognition ? o.recognition.complete===true && structuralNotable.complete!==false : structuralNotable.complete!==false,enumerable:false},
-    sampled:{value:o.recognition?.complete===false || structuralNotable.sampled===true,enumerable:false},
-  });
+  report.notable = autoNotable(program, symbols, region, o.recognition);
   report.stats.recognition = o.recognition ? { scanned:o.recognition.scannedCount||0,total:o.recognition.total||0,complete:o.recognition.complete===true,knowledgeMatches:o.recognition.knowledgeMatches||0 } : null;
   if (report.notable.sampled) report.notes.push('notable-functions-sampled');
 
-  if (o.analyze && deepLimit > 0) {
-    const targets = [];
-    const seen = new Set();
-    const push = (addr, why, goal) => {
-      if (addr == null) return;
-      const key = addr.toString();
-      if (seen.has(key) || targets.length >= deepLimit) return;
-      seen.add(key); targets.push({ addr, why, goal: goal || null });
-    };
-    for (const g of report.goals) {
-      // REG-OWNER-TIE (tests/wave2-auto-goals-rank.test.mjs): a weak
-      // preview of C must not evict B from the deep-analysis budget for A,B.
-      const ranked = rankedByGoal.get(g.goal.id)?.ranked;
-      const inputs = ranked?.semanticCandidates ?? [];
-      for (const candidate of inputs.slice(0, 2)) push(candidate.addr, 'goal', g.goal);
-    }
-    for (const n of report.notable) push(n.addr, 'notable', null);
+  {
+    const targets = control.targets(report, rankedByGoal);
     for (let i = 0; i < targets.length; i++) {
       if (cancelled()) { report.notes.push('deep-cancelled'); break; }
       progress({ phase: 'deep', done: i, all: targets.length });
@@ -926,7 +695,7 @@ export async function autoAnalyze(opts) {
       const f = model.facts || {};
       const selectors = (model.calls || []).map((c) => c.selector).filter(Boolean);
       const stringFacts = f.strings || [];
-      const role = inferRole({
+      const role = inferRoleWasm({
         name: symbols ? symbols.nameAt(t.addr) : null, owner, updates,
         apis: f.apis || [], selectors,
         strings: stringFacts.map((text) => ({ text })), callees: f.calledNames || [], callers: typeof program?.callersOf === 'function' ? program.callersOf(t.addr).slice(0, 12).map((a) => (a && a.addr != null ? symbols?.nameAt?.(a.addr) : null)).filter(Boolean) : [],
@@ -941,7 +710,7 @@ export async function autoAnalyze(opts) {
       });
       await tick();
     }
-    report.deep.sort((a, b) => b.updates.length - a.updates.length || (b.goal ? 1 : 0) - (a.goal ? 1 : 0));
+    report.deep = control.deepOrder(report.deep);
   }
 
   progress({ phase: 'done', done: 1, all: 1 });

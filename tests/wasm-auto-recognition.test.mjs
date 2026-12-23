@@ -99,3 +99,26 @@ test('REG-RECOGNITION-BATCH: reject malformed spans and reserved flags', () => {
     ex.hex_engine_scratch_reset();
   }
 });
+
+test('automatic symbol windows and fingerprints retain UTF-16 names and reject disabled engines', async () => {
+  const { buildRecognitionState } = await import('../js/app.js');
+  const names = ['Thing::method_17','日本語::method_4','a::method_', 'Foo::method_9x',
+    '::method_1', 'x\ny::method_2','_swift_retain',null];
+  const base = 0x20000000000001n;
+  const sym = {
+    gen:1, functionStartsComplete:true, functionCount:names.length,
+    funcs:names.map((_,i) => base+BigInt(i)*16n),
+    nameAt:addr => names[Number((addr-base)/16n)],
+    functionWindowBound:addr => addr === base ? null : addr+16n,
+  };
+  const options = { sym, knowledgeLimit:0 };
+  assert.deepEqual(await buildRecognitionState({ ...options, autoWasm:true }),await buildRecognitionState(options));
+  const old = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    await assert.rejects(buildRecognitionState({ ...options, autoWasm:true }),{ code:'AUTO_WASM_REQUIRED' });
+  } finally {
+    if (old === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = old;
+  }
+});

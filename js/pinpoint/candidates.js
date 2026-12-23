@@ -15,7 +15,10 @@
  *   - 証拠配列の組み立て・LR 計算（L2: js/pinpoint/evidence-build.js）
  *   - prior / fuse / 検証ループ / decide（L3: js/pinpoint/rank-core.js）
  */
+import { referenceSpans } from '../analysis/auto-rank-bounds.js';
+import { autoFieldCandidates, autoClassLabels } from '../analysis/auto-rank-fields.js';
 import {
+  lookupForAutoGoal,
   matchField,
   typeFits,
   accessorKind,
@@ -567,8 +570,13 @@ export function classesReferencingGoalStrings(goal, opts) {
   const { program, fields, strings } = o;
   if (!program || !fields) return out;
 
+  const auto = lookupForAutoGoal(goal);
   const matched = [];
-  if (Array.isArray(o.matchedStrings)) {
+  if (auto) {
+    const list = Array.isArray(o.matchedStrings) ? o.matchedStrings
+      : (strings || []).map(s => ({...s,score:auto.text(s.text)?.score || 0}));
+    matched.push(...autoClassLabels(list));
+  } else if (Array.isArray(o.matchedStrings)) {
     for (let i = 0; i < o.matchedStrings.length; i++) {
       const ms = o.matchedStrings[i];
       if (ms && ms.score >= 0.5) matched.push({ s: ms, m: ms });
@@ -619,13 +627,15 @@ export function classesReferencingGoalStrings(goal, opts) {
       }
     }
   }
-  matched.sort((a, b) => b.m.score - a.m.score);
+  if (!auto) matched.sort((a, b) => b.m.score - a.m.score);
 
-  for (const { s } of matched.slice(0, 120)) {
-    const bytes = Number.isSafeInteger(s.byteLength) && s.byteLength > 0
+  const selected = auto ? matched : matched.slice(0, 120);
+  const spans = auto ? referenceSpans(selected.map(item => item.s)) : null;
+  for (const [i,{s}] of selected.entries()) {
+    const bytes = spans ? spans[i] : Number.isSafeInteger(s.byteLength) && s.byteLength > 0
       ? s.byteLength
       : utf8ByteLength(s.text);
-    const span = BigInt(Math.max(1, Math.min(bytes, 256)));
+    const span = BigInt(spans ? bytes : Math.max(1, Math.min(bytes, 256)));
     for (const u of program.functionsReferencing(s.addr, span, 20)) {
       if (u.addr == null) continue;
       const owner = fields.ownerOf(u.addr);
@@ -872,6 +882,12 @@ export function collectFieldCandidates(goal, opts) {
     strings: o.strings,
     matchedStrings: o.matchedStrings,
   });
+  const lookup = lookupForAutoGoal(goal);
+  if (lookup) {
+    const categories = GOAL_TO_CATEGORY[goal.id] || [];
+    return autoFieldCandidates(goal, fields, lookup, categoryOf, categories, classStringHits,
+      isCxxMemberField, adaptedCxxMembers);
+  }
   const vendors = vendorsOf(fields);
   const isPeripheralOwner = createPeripheralOwnerCheck(goal);
 
@@ -960,7 +976,7 @@ export function collectFieldCandidates(goal, opts) {
  *
  * @param {any[]} candidates
  * @param {number} universe
- * @param {{ maxLexicalRescue?: number }} [opts]
+ * @param {{ maxLexicalRescue?: number, autoWasm?: boolean }} [opts]
  * @returns {{
  *   candidates: Array<any>,
  *   byNameCount: number,
@@ -974,6 +990,12 @@ export function collectFieldCandidates(goal, opts) {
  */
 export function narrowFieldCandidates(candidates, universe, opts = {}) {
   const list = Array.isArray(candidates) ? candidates : [];
+  // Automatic presets contain vocabulary hits only. Typed-spelling and
+  // free-query rescue lanes do not apply to a preset's native selection.
+  if (opts.autoWasm) return {
+    candidates:list.slice(), byNameCount:0, bySpellingCount:0, askedCount:0,
+    lexicalRescueCount:0, structuralCount:0, narrowed:false, priorCount:universe,
+  };
   const maxLexicalRescue = Number.isSafeInteger(opts.maxLexicalRescue) && opts.maxLexicalRescue >= 0
     ? opts.maxLexicalRescue
     : MAX_LEXICAL_RESCUE;

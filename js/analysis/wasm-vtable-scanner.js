@@ -2,6 +2,7 @@
  * Architecture-independent C++ Vtable / RTTI scanner (WASM-accelerated with
  * identical chunked JS fallback and strict-overlap interval merge).
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -732,6 +733,7 @@ export function scanVtables(bytes, opts = {}) {
       recordFallback('vtable_scanner:wasm_exception', err);
     }
   }
+  if (opts.autoWasm) autoWasmRequired('vtable_scanner', 'scan');
 
   const { vtables, truncated } = runChunkedScan(
     u8,

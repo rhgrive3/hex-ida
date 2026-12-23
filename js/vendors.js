@@ -29,6 +29,12 @@
  * 見ればそれと分かる名前。ここに挙げたものは、ゲーム本体のクラス名としては
  * まず使われない（"vungle" という名前の自作クラスを書く人はいない）。
  */
+import { vendorBatch, trainVendors } from './analysis/auto-rank-vendors.js';
+
+const TWO_CHAR_CORROBORATION_PATTERNS = [
+    { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:[A-Z]|$|View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter|Error)/ },
+    { vendor: 'Helpshift', re: /^_?HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaigns?|Api|Config|User)/ },
+  ];
 const VENDOR_PATTERNS = [
   { vendor: 'IronSource LevelPlay', kind: 'ads', re: /levelplay|LPM_AD_FORMAT_|\bLPM[A-Z]/i },
   { vendor: 'IronSource', kind: 'ads', re: /ironsource|supersonic|IS_AD_UNIT_|\bIS(?:Prog|Banner|Rewarded|Interstitial|Adapter|Mediation|DemandOnly|Expired)[A-Z]/i },
@@ -564,10 +570,6 @@ export function learnVendors(classNames) {
     const hit = matchPattern(n);
     if (hit && hit.vendor) corroboratedVendors.add(hit.vendor);
   }
-  const TWO_CHAR_CORROBORATION_PATTERNS = [
-    { vendor: 'AppLovin MAX', re: /^_?MA(?:Banner|Rewarded|Interstitial|Native|AppOpen|Ad(?:[A-Z]|$|View|Format|Info|Error|Load)?|Sdk|Mediation|Adapter|Error)/ },
-    { vendor: 'Helpshift', re: /^_?HS(?:Chat|SDK|Session|Support|Core|FAQ|Conversation|Campaigns?|Api|Config|User)/ },
-  ];
   for (const rule of TWO_CHAR_CORROBORATION_PATTERNS) {
     if (corroboratedVendors.has(rule.vendor)) continue;
     let matches = 0;
@@ -632,17 +634,22 @@ export function learnVendors(classNames) {
 const LEARNED = new WeakMap();
 
 /** クラス表（FieldIndex）から、学習済みの見分け方を取る。表が無ければ null。 */
-export function vendorsOf(fields) {
+const AUTO_LEARNED = new WeakMap();
+export function autoVendorBatch(names, learned, mode = 5) {
+  return vendorBatch(names, learned, mode, VENDOR_PATTERNS, VENDOR_PREFIXES);
+}
+export function vendorsOf(fields, { autoWasm = false } = {}) {
   if (!fields || !fields.classes) return null;
-  let learned = LEARNED.get(fields);
+  const cache = autoWasm ? AUTO_LEARNED : LEARNED;
+  let learned = cache.get(fields);
   if (!learned) {
     const names = [];
     for (const [k, v] of fields.classes.entries()) {
       const name = typeof v?.name === 'string' ? v.name : (typeof k === 'string' ? k : null);
       if (name) names.push(name);
     }
-    learned = learnVendors(names);
-    LEARNED.set(fields, learned);
+    learned = autoWasm ? trainVendors(names, VENDOR_PATTERNS, VENDOR_PREFIXES, TWO_CHAR_CORROBORATION_PATTERNS) : learnVendors(names);
+    cache.set(fields, learned);
   }
   return learned;
 }

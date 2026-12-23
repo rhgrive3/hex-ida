@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GOALS, goalFromPreset, matchText, normalizeIdentifierBoundaries } from '../js/goals.js';
-import { presetGoalBit, presetTextGoalMasks, prepareRankContext, rankCandidates } from '../js/rank.js';
+import { GOALS, goalFromPreset, matchText, matchField, normalizeIdentifierBoundaries } from '../js/goals.js';
+import { autoVendorBatch, vendorsOf, vendorOf, vendorConflicts } from '../js/vendors.js';
+import { prepareRttiGoals, collectCxxRttiGoalSeeds } from '../js/analysis/cxx/rtti-goal-seeder.js';
+import { autoPresetTextMatches, autoPresetFieldMatches, presetGoalBit, presetTextGoalMasks, prepareRankContext, rankCandidates } from '../js/rank.js';
 import { compilePresetRules, rankNameBatch, rankCandidateBatch } from '../js/analysis/rank-wasm.js';
 import { getHexEngineExports, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
 import { getFallbackCount, getWasmCallCount } from '../js/core/wasm-telemetry.js';
@@ -101,6 +103,7 @@ test('REG-RANK-MASK: batch selection preserves names, evidence, aliases, Unicode
   assert.deepEqual(domains.map(getWasmCallCount), calls);
   const actual = mode('auto', () => rankAll(input));
   assert.deepEqual(actual, reference);
+  assert.deepEqual(mode('auto', () => rankAll({...input, autoWasm:true})), reference);
   assert.ok(actual.some(r => r.candidates.some(c => c.addr === base)));
   domains.forEach((d, i) => assert.ok(getWasmCallCount(d) > calls[i], d));
 });
@@ -207,3 +210,142 @@ test('a rejected scratch request never runs user code, a trapped batch retires t
   assert.ok(replacement && replacement !== ex);
   assert.ok(presetTextGoalMasks(['Score'])[0]);
 }));
+
+test('automatic vocabulary uses ordered, unblocked UTF-16 matches across all presets', () => mode('auto', () => {
+  const texts = words.concat([
+    'healthCheck health', 'HP_bar_HP', 'lifeCycleHolder', 'marketing ad draw', '画面・メダル',
+    'ダメージ', '広告を非表示', 'ログイン認証', 'Item_Count', 'CD_AUDIO', 'Coins_増加',
+    'XP_Exp', 'PlayerHPCount', 'record.png', 'checkPoint', 'drawRect', 'lowEnergy', 'レベル',
+    'aAbBcCdDeFgGhp', 'HP{~$&}', '\ud800\ud900HP', 'HP_×÷', 'ÉCoin', 'ΔCoin', 'ログ_HP_アイテム',
+    'Score > 30', 'healthcheck and health', 'error HP', 'Player::setHP', 'currency_locale',
+    'HealthCheck'.repeat(8) + ' health', 'lastTokenResponse', 'JSONToken', 'level\nAPI',
+    'a'.repeat(5000) + ' Coin', 'speed up', 'defence', 'move_speed', 'isGacha',
+  ]);
+  const before = getWasmCallCount('auto_rank_text');
+  const labels = autoPresetTextMatches(texts), fields = autoPresetFieldMatches(texts);
+  for (const {id} of GOALS) {
+    const goal = goalFromPreset(id);
+    for (const [i,text] of texts.entries()) {
+      const wanted = matchText(goal, text);
+      const actual = labels.get(id).get(i);
+      assert.deepEqual(actual && { score:actual.score, term:actual.term }, wanted || undefined, id + ' text ' + i);
+      const m = matchField(goal, text);
+      assert.deepEqual(fields.get(id).get(i), m ? {score:m.score, term:m.term, exact:m.exact, role:m.role} : undefined, id + ' field ' + i);
+    }
+  }
+  assert.ok(getWasmCallCount('auto_rank_text') >= before + 2);
+}));
+
+test('automatic ranking preserves duplicate string decay, graph propagation, vendor selection and full-width ties', () => {
+  const base = 0xfedcba9876540000n;
+  const names = ['getCoin', 'addCoins', 'CoinView', 'HealthCheck', 'setHP', 'updateHP', 'GADBannerAd',
+    '__ZN6Player7addCoinEi', '-[Player setScore:]', 'drawRect', 'Score'];
+  const addrs = names.map((_,i) => base + BigInt(48 * i));
+  const strings = ['Coin', 'Coin', 'Coin', 'Coin balance', 'Money', 'Gold', 'HP', '体力', 'Coin.png',
+    'healthCheck health', 'score', 'score'].map((text,i) => ({text,addr:base + BigInt(i+512)}));
+  const symbols = {addrs, names, symbolCount:names.length, nameAt:a => names[addrs.indexOf(a)]};
+  const classOwners = new Map([
+    [base,{sharedOwners:['PlayerWallet','EnemyCoin']}],
+    [addrs[2],{primaryOwner:'CoinView',sharedOwners:['CoinKeeper']}],
+    [addrs[3],{primaryOwner:'GADBannerAd',sharedOwners:['CoinKeeper']}],
+  ]);
+  const program = {
+    functionsReferencing(a) {return [{addr:base,site:a,sites:[a],count:1}, {addr:addrs[1],site:a}];},
+    functionRange:a => ({start:a,end:a+32n}),
+    calleesOf:a => [{addr:addrs[5],site:a+4n},{addr:addrs[6],site:a+8n}],
+    callersOf:a => [{addr:addrs[7],site:a+12n},{addr:addrs[8],site:a+16n}],
+    callCountOf:() => 4, statsOf:() => ({total:33,numeric:3,cmp:2,store:1,covered:true}),
+  };
+  const opts = {strings,symbols,program,classOwners};
+  const domains = ['auto_rank_text','auto_rank_pick','auto_rank_score','auto_rank_reasons'];
+  const before = domains.map(getWasmCallCount);
+  const result = mode('auto', () => rankAll({...opts,autoWasm:true}));
+  assert.deepEqual(result, mode('js', () => rankAll(opts)));
+  domains.forEach((d,i) => assert.ok(getWasmCallCount(d)>before[i], d));
+});
+
+test('automatic vendor prefixes and RTTI method scores use native decisions', () => mode('auto', () => {
+  const names = ['MABanner','MARewarded','MAThird','_TtC12VungleAdsSDK14FirstPartyData','Coin','ns::Medal',
+    'std::__shared_ptr_emplace<Coin>', 'GADBannerAd','Coin::lambda','Damage','Box<Score>','Attack',
+    ...Array.from({length:10},(_,i) => 'YZComponent' + i)];
+  const fields = {classes:new Map(names.map(n => [n,{}]))};
+  const learned = vendorsOf(fields, {autoWasm:true});
+  assert.deepEqual(learned, vendorsOf(fields));
+  assert.deepEqual(autoVendorBatch(names, learned), names.map(n => vendorOf(n, learned)));
+  const cxxRtti = {classes:names.map((className,i) => ({className,methods:
+    Array.from({length:5},(_,k) => ({fnVa:BigInt(1000*i+100*k+1000)}))})),
+    byFunction:new Map([[5000n,{primaryOwner:'Other'}],[5100n,{primaryOwner:'Coin'}]])};
+  const program = {functionRange:a => ({start:a,end:a+(a%1000n===200n?4n:256n)}),calleesOf:() => [1,2,3]};
+  const batch = prepareRttiGoals(cxxRtti, GOALS, null, null, null, {autoWasm:true});
+  for (const goal of GOALS) {
+    const opts = {program,cxxRtti,matchText,vendorOf,vendorConflicts,stringsByFunc:new Map([[5100n,['icon.png']]])};
+    assert.deepEqual(collectCxxRttiGoalSeeds(goal,{...opts,rttiGoals:batch}), collectCxxRttiGoalSeeds(goal,opts));
+  }
+}));
+
+test('automatic rank rejects unavailable engines and invalid ABI blocks explicitly', () => {
+  mode('js', () => assert.throws(() => rankAll({strings:[{addr:32n,text:'coin'}],autoWasm:true}), {code:'AUTO_WASM_REQUIRED'}));
+  const ex = getHexEngineExports();
+  for (const name of ['hex_auto_rank_text','hex_auto_rank_score','hex_auto_rank_pick','hex_auto_rank_vendors',
+    'hex_auto_rank_reasons','hex_auto_rank_classes','hex_auto_rank_methods']) {
+    assert.equal(ex[name](0, 0, 0, 0, 0, 0, 0), -1, name);
+  }
+});
+
+test('automatic field rows preserve type conflicts, class context, setter metadata and normalized names', async () => {
+  const {collectFieldCandidates} = await import('../js/pinpoint/candidates.js');
+  const names = ['PlayerCoin','ScoreStore','HPView','GADBannerAd','Inventory','CurrencyLedger','SaveData'];
+  const keys = ['_hp','m_Gold','_armour','_level','saveData','_balance','setScore','coinCount','itemId','maximumHP'];
+  const classes = new Map(names.map((name,index) => [name,{
+    name, ivars:keys.map((field,i) => ({
+      name:field, type:{kind:['int','float','object','bool'][i%4],bytes:4}, offset:4*i,
+      property:i%3 ? null : { name:i%2?'currentHP':'coin',getter:'value',setter:'setCoin:' },
+    })),
+    methods:['setCoin:','value','isHP','setHP:','getScore','inventory'].map((sel,i) => ({sel,addr:BigInt(512*index+8*i)})),
+  }]));
+  const fields = {classes,classCount:classes.size};
+  const opts = {fields,map:{classes:[{name:'CurrencyLedger',category:'battle'}]}};
+  const sharedContext = prepareRankContext({autoWasm:true});
+  const before = getWasmCallCount('auto_rank_fields');
+  for (const {id} of GOALS) {
+    const goal = goalFromPreset(id, {autoWasm:true});
+    rankCandidates({goal,sharedContext});
+    assert.deepEqual(collectFieldCandidates(goal,opts), collectFieldCandidates(goalFromPreset(id),opts),id);
+  }
+  assert.equal(getWasmCallCount('auto_rank_fields'), before+GOALS.length);
+});
+
+test('automatic owner ties reorder the display only inside an executable non-overlapping window', () => mode('auto', () => {
+  const start = 0x120000000n, second = start+32n, last = second+32n;
+  const region = {vmAddr:start,size:128n,exec:true};
+  const funcs = BigUint64Array.of(start,second,last);
+  const symbols = {funcs,functionCount:3,funcEnds:new BigUint64Array(3),
+    functionRegions:[{start,end:start+128n}],
+    nextFunctionStart:a => funcs[funcs.indexOf(a)+1], isFunctionStart:a => funcs.includes(a)};
+  const program = {symbols,regions:[region],functionRange:a => ({start:a,end:null}),
+    callersOf:() => [],callCountOf:() => 0,
+    statsOf:a => ({covered:true,ret:1,numeric:a===second?1:0,load:1,store:1})};
+  const opts = {symbols,program,region,classOwners:new Map([[start,'InventoryLedger'],[second,'InventoryLedger']]),
+    strings:[],goal:goalFromPreset('item'),limit:1};
+  for (const overlap of [false,true]) {
+    symbols.funcEnds[0] = overlap ? last : 0n;
+    const result = rankCandidates({...opts,autoWasm:true});
+    assert.deepEqual(result, mode('js', () => rankCandidates(opts)));
+    assert.equal(result.candidates[0].addr,overlap?start:second);
+    assert.equal(result.semanticCandidates[0].addr,start);
+  }
+}));
+
+test('large automatic labels retain exact native ordering and sample the same 1200 references', () => {
+  const strings = Array.from({length:1401},(_,i) => ({text:'coin '+i,addr:BigInt(i)}));
+  const run = autoWasm => {
+    const refs = [];
+    const program = {functionsReferencing:(addr,span) => { refs.push([addr,span]); return []; }};
+    const result = rankCandidates({strings,program,goal:goalFromPreset('money'),autoWasm});
+    return {result,refs};
+  };
+  const actual = mode('auto', () => run(true));
+  assert.deepEqual(actual,mode('js', () => run(false)));
+  assert.equal(actual.refs.length,1200);
+  assert.equal(actual.result.matchedStringsComplete,false);
+});

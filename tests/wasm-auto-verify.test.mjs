@@ -1,0 +1,280 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { handlePinpointWorkerMessage } from '../js/analysis/pinpoint-worker.js';
+import { ensureAutoModel, verifyAutoRows, wasmVerifyCandidate } from '../js/analysis/auto-verify-wasm.js';
+import { makePinpointAnalyzer } from '../js/ui/pinpoint-runtime.js';
+import { getWasmCallCount } from '../js/core/hex-engine-bridge.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+import { findValueUpdates, constantComparisons, amountOf, selfRegisters } from '../js/dataflow.js';
+import { fieldUse, verifyAccessor } from '../js/verify.js';
+import { classifyArm64Behavior, fingerprintArm64Func, inferArm64Abi, scanArm64RmwFields } from '../js/analysis/wasm-suite.js';
+
+const base=0x100001000n;
+const fixture={
+  load:['ldr','w8, [x0, #4]',0xb9400408], add:['add','w8, w8, #1',0x11000508],
+  store:['str','w8, [x0, #4]',0xb9000408], other:['str','w8, [x0, #8]',0xb9000808],
+  cmp:['cmp','w8, #50',0x7100c91f], ret:['ret','',0xd65f03c0], nop:['nop','',0xd503201f],
+  cmpReg:['cmp','w8, w9',0x6b09011f], mov:['mov','w9, #100',0x52800c89],
+  movk:['movk','w9, #1, lsl #16',0x72a00029], arg:['str','w2, [x0, #4]',0xb9000402],
+  getter:['ldr','w0, [x0, #8]',0xb9400800], cbz:['cbz','w8, #0x10000100c',0x34000048],
+  subs:['subs','w8, w8, w1',0x6b010108], subImm:['subs','w8, w8, #50',0x7100c908],
+  csel:['csel','w8, w8, wzr, gt',0x1a9fc108], argAdd:['add','w8, w2, #1',0x11000448],
+  mul:['mul','w8, w8, w2',0x1b027d08], shift:['lsl','w8, w8, #2',0x531e7508],
+  add100:['add','w8, w8, #100',0x11019108], call:['bl','#0x100002000',0x940003fe],
+  page:['adrp','x8, #0x100001000',0x90000008], pageOff:['add','x8, x8, #0x80',0x91020108],
+  gl:['ldr','w9, [x8]',0xb9400109], ga:['add','w9, w9, #1',0x11000529], gs:['str','w9, [x8]',0xb9000109],
+};
+const rows=s=>s.split(' ').map(k=>{ const [mn,ops,word]=fixture[k]; return { mn,ops,word }; });
+const pack=words=>new Uint8Array(new Uint32Array(words).buffer);
+const run=(s,autoVerify=true)=>handlePinpointWorkerMessage({ id:17, addr:base, options:{ autoVerify }, rows:rows(s) });
+const project=m=>({
+  updates:findValueUpdates(m,{ includeGlobals:true }).map(u=>[u.kind, u.operationKind, u.location.key, u.location.size,
+    u.store.row,u.confidence,u.steps.map(t=>[t.op,t.imm,t.otherOrigin?.reg])]),
+  comparisons:constantComparisons(m,{ allowUnscopedPropagated:true }).map(c=>[c.row,c.register,c.value,c.propagated]),
+});
+
+test('REG-AUTO-VERIFY native SSA matches independent manual queries for direct writes, joins, transfers and clamped stores',async()=>{
+  for (const seq of ['load add store cmp ret','load cbz add store ret','load subs csel store cmp ret',
+    'load subImm store ret','load mul store ret','load shift store ret','load other ret','load add other ret',
+    'arg getter ret','argAdd store ret','load call add store ret','page pageOff gl ga gs ret']) {
+    const manual=await run(seq,false);
+    const before=getWasmCallCount('auto_verify');
+    const ssaBefore=getWasmCallCount('auto_phi');
+    const auto=await run(seq);
+    assert.equal(auto.ok,true,seq);
+    assert.equal(getWasmCallCount('auto_verify'),before+1);
+    assert.equal(getWasmCallCount('auto_phi'),ssaBefore);
+    assert.equal(auto.result.model._autoMode,'wasm-ssa');
+    assert.deepEqual(project(structuredClone(auto.result.model)),project(manual.result.model),seq);
+  }
+  const global=(await run('page pageOff gl ga gs ret')).result.model;
+  assert.equal(findValueUpdates(global).length,0);
+  assert.equal(findValueUpdates(global,{ includeGlobals:true })[0].location.key,'global@100001080');
+});
+
+test('REG-AUTO-VERIFY field queries and return/copy proofs survive structured cloning',async()=>{
+  const m=structuredClone((await run('load add store cmp ret')).result.model);
+  const count=getWasmCallCount('auto_field_use');
+  const use=fieldUse(m,4n,{ skipHeavyIr:true });
+  assert.equal(getWasmCallCount('auto_field_use'),count+1);
+  assert.deepEqual([use.loads,use.stores,use.self,use.rmw.length],[1,1,true,1]);
+  assert.equal(use.compares[0].value,50n);
+  assert.equal(use.compares[0].address,base+12n);
+  assert.equal(amountOf(m,use.rmw[0]).amount.value,1n);
+  const plain=(await run('arg getter ret')).result.model;
+  assert.equal(verifyAccessor(plain,{ offset:4n }).fromArgument,true);
+  assert.equal(verifyAccessor(plain,{ offset:8n }).getter,true);
+  assert.equal(verifyAccessor(plain,{ offset:8n }).otherOffsets,1);
+  assert.equal(verifyAccessor(plain,{ offset:8n },{ maxInstructions:2 }).getter,false);
+  assert.equal(fieldUse(plain,(1n<<64n)+4n).stores,0);
+  assert.equal(fieldUse((await run('load cbz add store ret')).result.model,4n).compares[0].value,0n);
+  assert.equal(fieldUse((await run('load call cmp ret')).result.model,4n).compares.length,0);
+});
+
+test('REG-AUTO-VERIFY propagated constants obey field scope and MOVK bit width',async()=>{
+  const one=(await run('mov movk load add store cmpReg ret')).result.model;
+  const [fact]=constantComparisons(one);
+  assert.deepEqual([fact.register,fact.value,fact.propagated],['x8',65636n,true]);
+  const multi=(await run('mov load add store other cmpReg cmp ret')).result.model;
+  assert.deepEqual(constantComparisons(multi).map(c=>c.value),[50n]);
+  assert.deepEqual(constantComparisons(multi,{allowUnscopedPropagated:true}).map(c=>c.value),[100n,50n]);
+});
+
+test('REG-AUTO-VERIFY bounded native scan starts above 160 instructions and caps the model at 6000',()=>{
+  for (const n of [160,161,6001]) {
+    const input=[...rows('load add store cmp'), ...Array(n-5).fill(rows('nop')[0]), ...rows('ret')];
+    const m=verifyAutoRows(base,input,1024).model;
+    assert.equal(m._autoMode,n>160 ? 'wasm-scan' : 'wasm-ssa');
+    assert.equal(m.instructions.length,Math.min(n,6000));
+    assert.equal(m.truncated,n>6000);
+    assert.equal(findValueUpdates(m)[0].kind,'read-modify-write');
+    assert.equal(constantComparisons(m)[0].value,50n);
+    assert.equal(fieldUse(m,4n,{ maxHeavyIrInsns:120 }).rmw.length,1);
+  }
+});
+
+test('REG-AUTO-VERIFY formula extraction, noise exclusion, owner ancestry and RMW strengths use a candidate batch',async()=>{
+  const m=(await run('load add100 store cmp ret')).result.model;
+  const goal={ expects:{ store:true,numeric:true } };
+  const runWith=(strings,o={})=>wasmVerifyCandidate(m,{ evidence:[], strings, owner:{className:'Child'} },goal,o);
+  for (const text of ['[debug] 100 + x','ERROR: 100 + x','x.cpp:100 + a','a/b.png + 100','v100 + 2','1.100 + x','A::show() + 100']) {
+    assert.equal(runWith([{text,users:1}]).verified,false,text);
+  }
+  const text='合計 = (100 + %d) × 2';
+  assert.equal(runWith([{text,users:3}]).verified,false);
+  const hit=runWith([{text,users:1}]);
+  assert.equal(hit.verified,true);
+  assert.deepEqual(hit.items.map(([code,strength])=>[code,strength]),[
+    ['fn-store-observed',0.55],['fn-numeric',1/3],['fn-field-rmw-clamped',0.85],['fn-formula-verified',0.6],
+  ]);
+  assert.equal(hit.proofs[1].value,100);
+  const field={className:'Parent',offset:4n};
+  assert.equal(runWith([],{field}).field,false);
+  const fields={classInfo:name=>({name,superName:name==='Child'?'Parent':null})};
+  assert.equal(runWith([],{field,fields}).field,true);
+});
+
+test('REG-AUTO-VERIFY byte-derived helper targets, cross-chunk row ownership and worker-free execution',async()=>{
+  const region={id:'code',vmAddr:base,size:8192n};
+  const entries=new Map();
+  const bytes=new Uint8Array(4096);
+  bytes.set(pack([0xd2800082]),4092);
+  entries.set(0,{mn:[],ops:[],bytes});
+  entries.set(1,{mn:['bl','ret'],ops:['misleading #0xdead',''],bytes:pack([0x94000400,0xd65f03c0])});
+  const queried=[];
+  const app={store:{get:key=>({canDisassemble:true,architecture:'arm64'})[key]},
+    symbols:{nameAt:pc=>{ queried.push(pc); return pc===base+8192n ? '_objc_getProperty' : null; }},
+    backend:{fetchChunk:async(_,c)=>entries.get(c)}};
+  const analyze=makePinpointAnalyzer(app,region,null,()=>assert.fail('manual analysis'),{autoVerify:true,useWorker:false});
+  try {
+    const m=await analyze(base+4092n,base+4104n);
+    assert.equal(m.startRow,1023);
+    assert.equal(m.calls[0].target,base+8192n);
+    assert.equal(queried.includes(0xdeadn),false);
+    const [u]=findValueUpdates(m);
+    assert.deepEqual([u.kind,u.location.disp,u.helper],['read',4n,'_objc_getProperty']);
+    assert.equal(selfRegisters(m).isSelf('x0',1025),false);
+    const controller=new AbortController();
+    controller.abort();
+    await assert.rejects(analyze(base,base+4n,{signal:controller.signal}),{name:'AbortError'});
+  } finally { analyze.dispose(); }
+});
+
+test('REG-AUTO-VERIFY invalid bytes, empty external facts, disabled WASM and undersized ABI never enter JS verification',async()=>{
+  const facts={calls:4,stores:2};
+  const empty=ensureAutoModel({facts},base);
+  assert.equal(empty.facts,facts);
+  assert.deepEqual(findValueUpdates(empty),[]);
+  assert.equal(ensureAutoModel({rawBytes:pack([0xb9000402,0xd65f03c0])},base)._autoMode,'wasm-ssa');
+  for (const row of [{mn:'ret'},{mn:'ret',word:1,bytes:[2,0,0,0]},{mn:'ret',bytes:[null,0,0,0]}]) {
+    const bad=await handlePinpointWorkerMessage({id:1,addr:base,rows:[row],options:{autoVerify:true}});
+    assert.equal(bad.code,'AUTO_WASM_REQUIRED');
+  }
+  const ex=getHexEngineExports();
+  ex.hex_engine_scratch_reset();
+  try {
+    const ptr=ex.hex_engine_scratch_alloc(64);
+    assert.notEqual(ex.hex_auto_verify(ptr,64,1,base,0),0);
+    assert.notEqual(ex.hex_auto_verify(ptr,64,6001,base,0),0);
+    assert.notEqual(ex.hex_auto_field_use(ptr,64,10,2,4n,1,40),0);
+    assert.notEqual(ex.hex_auto_verify_candidate(ptr,64,1,1,0,0),0);
+  } finally { ex.hex_engine_scratch_reset(); }
+  const old=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    const bad=await run('load add store ret');
+    assert.equal(bad.code,'AUTO_WASM_REQUIRED');
+    assert.equal(bad.domain,'auto_verify');
+    for (const scan of [classifyArm64Behavior,fingerprintArm64Func,inferArm64Abi,scanArm64RmwFields]) {
+      assert.throws(()=>scan(pack([0xd65f03c0]),{autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+      assert.equal(scan(pack([0xd65f03c0]),{}).engine,'js');
+    }
+  } finally {
+    if (old===undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=old;
+  }
+});
+
+test('REG-AUTO-PURPOSE native changes, duplicated inline updates, formats, proof sizes and counters',async()=>{
+  const { autoChangeAt, autoProofTally, autoShapeTargets }=await import('../js/analysis/auto-purpose-wasm.js');
+  const { describePurpose, changeAt }=await import('../js/purpose.js');
+  const texts=['%d × 20','%%','50% off','%5.3f','http://x/%2F','%d × 20'];
+  for (const seq of ['load add store load add store cmp ret','load subs csel store ret',
+    'load shift store ret','load add other ret','arg getter ret','nop ret']) {
+    const model=(await run(seq)).result.model;
+    model.facts.stringRefs=texts.map((text,row)=>({addr:base+BigInt(row),row,text}));
+    const old=describePurpose({model,addr:base});
+    const actual=autoChangeAt(model,base,4n);
+    assert.deepEqual(actual.purpose,old,seq);
+    assert.deepEqual(actual.change,changeAt(old,4n),seq);
+  }
+  const { change }=autoChangeAt((await run('load add store ret')).result.model,base,4n);
+  const counter={proof:[{change},{change:{...change,size:8}}]};
+  assert.equal(autoProofTally(counter).size,4);
+  assert.deepEqual(autoProofTally(counter).items.map(([key])=>key),['loc-rmw','loc-counter-verified']);
+  counter.proof.push({change:{...change,size:8,work:'drain',amount:{kind:'field',disp:10n}}});
+  assert.equal(autoProofTally(counter).size,8);
+  assert.deepEqual(autoProofTally(counter).items.map(([key])=>key),['loc-drain-verified']);
+  const valid={fromShape:true,shapeSites:[base]};
+  assert.deepEqual(autoShapeTargets([{},valid,valid,{},valid],2),[valid,valid]);
+});
+
+test('REG-AUTO-VERIFY an induction pointer does not name a fixed field and an external tail branch can call a property helper',()=>{
+  const words=[0x9100200b,0xb940016c,0x1100058c,0xb900016c,0x9100416b,0x54ffff81,0xd65f03c0];
+  const loop=verifyAutoRows(base,words.map(word=>({word})),1024).model;
+  assert.deepEqual(findValueUpdates(loop),[]);
+  const data=pack([0xaa0203e1,0x91012000,0x140003fe]);
+  const model=verifyAutoRows(base,{region:{vmAddr:base},startRow:0,endRow:2,
+    chunks:[[0,{bytes:data}]],symbols:{names:[[base+4096n,'_objc_storeStrong']]}},1024).model;
+  const [hit]=findValueUpdates(model);
+  assert.equal(hit.helper,'_objc_storeStrong');
+  assert.equal(hit.location.disp,72n);
+});
+
+test('REG-AUTO-ACCESSOR helper and ivar precedence, dirty metadata and overlong names stay native',async()=>{
+  const {buildHelperTable,buildIvarOffsetTable}=await import('../js/pinpoint/verify-adapter.js');
+  const names=['imp._objc_storeStrong$stub','_objc_release','unrelated','x'.repeat(144),'_objc_getProperty'];
+  const addrs=BigUint64Array.of(base,base+4n,base,base+8n,base+4n);
+  const count=getWasmCallCount('auto_helper_ids');
+  for (const symbols of [{addrs,names},new Map(names.map((s,i)=>[addrs[i],s])),
+    names.map((name,i)=>({name,addr:addrs[i]}))]) {
+    const extra=[{addr:base+4n,id:3},{addr:base,id:0},{addr:base+12n,id:5}];
+    assert.deepEqual([...buildHelperTable(symbols,extra,true)],[...buildHelperTable(symbols,extra)]);
+  }
+  assert.ok(getWasmCallCount('auto_helper_ids')>=count+3);
+  names[0]='__objc_storeStrong';
+  assert.equal(buildHelperTable({addrs,names},null,true).has(base),false);
+  const ctx={ fields:{ byOffsetVar:new Map([[0n,{field:{offset:48n}}],[base,{offset:-8n}]]) },
+    objcModel:{classes:[{ivars:[{offsetVar:base,offset:12n}]}]}, ivarOffsets:[{va:base,offset:0n}] };
+  assert.deepEqual([...buildIvarOffsetTable({...ctx,autoWasm:true})],[[0n,48n],[base,0n]]);
+});
+
+test('REG-AUTO-ACCESSOR native field verification, tail relocation, exclusive strengths and measured width',async()=>{
+  const {verifyFieldAccessesBatch}=await import('../js/pinpoint/verify-adapter.js');
+  const {autoSlotProof,autoRelocateThunk}=await import('../js/analysis/auto-accessors-wasm.js');
+  const candidate={ offset:4n,field:{size:4,type:{kind:'int'}},evidence:[{code:'storage-consistent'}],
+    accessors:{getter:{addr:base},setter:{addr:base+4n,bytes:pack([0xb9000402,0xd65f03c0])}} };
+  const candidates=[candidate,{ offset:4n,bytes:pack([0xd65f03c0]) }];
+  const ctx={ readBytes:async()=>pack([0x14000004]), analyze:async addr=>{
+    assert.equal(addr,base+16n);
+    return { instructions:[0xb9400400,0xd65f03c0,...Array(24).fill(0)].map(word=>({word})) };
+  }};
+  const count=getWasmCallCount('auto_accessor');
+  const native=await verifyFieldAccessesBatch(candidates,{...ctx,autoWasm:true});
+  assert.ok(getWasmCallCount('auto_accessor')>=count+5);
+  assert.deepEqual(native,await verifyFieldAccessesBatch(candidates,ctx));
+  assert.equal(native.verifiedCount,2);
+  assert.equal(native.unverifiedCount,1);
+  const slot=native.byCandidate[0];
+  assert.deepEqual(autoSlotProof(slot,null,{}),{getter:1,setter:1,storage:'storage-consistent',index:0,pointerBytes:8,changed:true});
+  assert.equal(autoSlotProof(slot,null,{pointerBytes:2}).storage,'');
+  candidate.field.type.kind='object';
+  assert.equal(autoSlotProof(slot,null,{legacySizeFits:true}).storage,'');
+  const bytes=pack([0x14000004]);
+  const relocate=(words,startVa=base+16n)=>autoRelocateThunk(bytes,base,0,128,{startVa,mask:0xffff,words});
+  assert.deepEqual(relocate([0x97ffffff,0x14000001]),pack([0x94000003,0x14000005]));
+  assert.equal(relocate([0x94000000],base+0x8000000n),bytes);
+  assert.equal(relocate(Array(13).fill(0xd503201f)),bytes);
+  await assert.rejects(verifyFieldAccessesBatch(candidates,{...ctx,engine:'js',autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+  await assert.rejects(verifyFieldAccessesBatch(candidates,{...ctx,autoWasm:true,analyze:async()=>{
+    throw Object.assign(new Error('abort'),{name:'AbortError'});
+  }}),{name:'AbortError'});
+});
+
+test('REG-AUTO-ACCESSOR stable native method ordering skips accessors and preserves guarded update proof',async()=>{
+  const {autoDeepProof,autoPickMethods}=await import('../js/analysis/auto-accessors-wasm.js');
+  const {bindAutoGoal}=await import('../js/goals.js');
+  const methods=['initWith:', 'setValue:', 'description','gainPoints:', 'spend:', 'inspectPoints', 'take:', 'earn:']
+    .map((sel,i)=>({addr:base+BigInt(i)*4n,sel}));
+  const goal={};
+  bindAutoGoal(goal,{name:sel=>sel.includes('Points')});
+  const selected=autoPickMethods(methods,{getter:methods[1],setter:methods[4]},goal);
+  assert.deepEqual(selected,[methods[3],methods[5],methods[6]]);
+  const proof=autoDeepProof((await run('load add store cmp ret')).result.model,base,4n);
+  assert.deepEqual([proof.touches,proof.rmw,proof.guard],[1,1,0.8]);
+  const ex=getHexEngineExports();
+  const ptr=ex.hex_engine_scratch_alloc(32);
+  try {
+    for (const cmd of [1,3,4,6,7,8]) assert.notEqual(ex.hex_auto_accessor(ptr,32,cmd,0xffffffff,1),0);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

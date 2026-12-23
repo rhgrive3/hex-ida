@@ -1,5 +1,5 @@
 // @ts-check
-import { runAutoBatch } from '../core/wasm-auto-batch.js';
+import { requireAutoBatch, runAutoBatch } from '../core/wasm-auto-batch.js';
 import { getEngineMode, recordFallback } from '../core/hex-engine-bridge.js';
 
 // Compute all goal columns together. Occurrences count towards the segment
@@ -65,10 +65,10 @@ export function scoreRttiNames(infos, queries) {
 // Cache only normalized helper IDs, never the addresses. A SymbolIndex can
 // change names and addresses in place during an import.
 const helperNames = new WeakMap();
-export function resolveHelperNames(names, length, dictionary, resolve) {
-  if (length < 64 || length > 1000000 || getEngineMode() === 'js') return null;
+export function resolveHelperNames(names, length, dictionary, resolve, autoWasm = false) {
+  if (!autoWasm && (length < 64 || length > 1000000 || getEngineMode() === 'js')) return null;
   const cached = helperNames.get(names);
-  let snapshot = cached && cached.names.length === length && cached.dictionary === dictionary
+  let snapshot = cached && cached.names.length === length && cached.dictionary === dictionary && cached.autoWasm === autoWasm
     ? null : new Array(length);
   for (let i = 0; i < length; ++i) {
     const name = names[i];
@@ -101,23 +101,24 @@ export function resolveHelperNames(names, length, dictionary, resolve) {
       const name = typeof raw === 'string' ? raw.trim() : '';
       offsets[i] = pos + 1;
       if (name.length > 128) {
-        ids[start + i] = resolve(raw);
+        if (!autoWasm) ids[start + i] = resolve(raw);
         write('', 0);
       } else write(name, 0);
     }
-    const ok = runAutoBatch('auto_helper_ids', 'hex_auto_helper_ids', 4 * pos, (scan, buffer, ptr) => {
+    const invoke = autoWasm ? requireAutoBatch : runAutoBatch;
+    const ok = invoke('auto_helper_ids', 'hex_auto_helper_ids', 4 * pos, (scan, buffer, ptr) => {
       const view = new Uint32Array(buffer, ptr, pos);
       view.set(words.subarray(0, pos));
       if (scan(ptr, 4 * pos, dictionary.length, count) !== 0) return null;
       for (let i = 0; i < count; ++i) ids[start + i] ||= view[offsets[i]];
       return true;
     });
-    if (!ok) {
+    if (!ok && !autoWasm) {
       // A lookup can invoke a getter, so use the same snapshot on fallback.
       for (let i = start; i < length; ++i) ids[i] = resolve(snapshot[i]);
       return ids;
     }
   }
-  helperNames.set(names, { names:snapshot, ids, dictionary });
+  helperNames.set(names, { names:snapshot, ids, dictionary, autoWasm });
   return ids;
 }

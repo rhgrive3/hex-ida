@@ -1126,6 +1126,7 @@
 
     const bridge = ctx.bridge;
     const state = bridge?.wasmScanArm64Values && bridge.VALUE_SCAN_WORDS > 0 ? new Uint32Array(384) : null;
+    if (ctx.autoWasm && !state) throw new Error('AUTO_WASM_REQUIRED: valueShapes');
     let pos = chunkStart;
     while (pos < chunkEnd && n < limit) {
       if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
@@ -1141,6 +1142,7 @@
           const events = bridge.wasmScanArm64Values(block.subarray(off, off + bridge.VALUE_SCAN_WORDS), state, limit - n);
           // REG-SCAN-BATCH: a trap after a load must not lose its later store
           // or duplicate any prefix. Recompute this chunk with fresh JS state.
+          if (!events && ctx.autoWasm) throw new Error('AUTO_WASM_REQUIRED: valueShapes');
           if (!events) return scanValueShapesChunk({ ...ctx, bridge:null,
             onProgress:(done, all, hits) => {
               if (done >= pos - chunkStart) onProgress?.(done, all, hits);

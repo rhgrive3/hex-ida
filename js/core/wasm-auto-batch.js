@@ -12,7 +12,7 @@ export function runAutoBatch(domain, name, size, call) {
     recordFallback(domain + ':invalid_size');
     return null;
   }
-  let ex, ptr;
+  let ex, ptr, result;
   try {
     ex = getHexEngineExports();
     if (!ex || isRetiredEngine(ex) || typeof ex[name] !== 'function' ||
@@ -25,15 +25,29 @@ export function runAutoBatch(domain, name, size, call) {
       recordFallback(domain + ':scratch_limit');
       return null;
     }
-    const result = call(ex[name], ex.memory.buffer, ptr);
+    result = call(ex[name], ex.memory.buffer, ptr);
     if (result == null) recordFallback(domain + ':invalid_result');
-    else recordWasmCall(domain);
-    return result;
   } catch (error) {
     if (!ex) recordFallback(domain + ':init_exception', error);
     else recordBridgeFailure(ex, domain + ':exception', error);
     return null;
   } finally {
-    if (ptr) resetScratchSafe(ex, domain);
+    if (ptr && !resetScratchSafe(ex, domain)) result = null;
   }
+  if (result != null) recordWasmCall(domain);
+  return result;
+}
+
+// Automatic analysis must never switch engines partway through a report.
+export function requireAutoBatch(domain, name, size, call) {
+  const result = runAutoBatch(domain, name, size, call);
+  if (result != null) return result;
+  return autoWasmRequired(domain, name);
+}
+
+/** @returns {never} */
+export function autoWasmRequired(domain, operation) {
+  throw Object.assign(new Error(`自動解析に必要な WASM 処理を実行できません（${domain}）`), {
+    code: 'AUTO_WASM_REQUIRED', domain, operation,
+  });
 }

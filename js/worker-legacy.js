@@ -2648,11 +2648,20 @@ const AMT_NONE = 0, AMT_FIELD = 1, AMT_IMM = 2, AMT_CALL = 3;
 
 const MAX_SHAPE_EVENTS = 200_000;
 
-async function scanValueShapes({ regionId, requestId, epoch }) {
+async function scanValueShapes({ regionId, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const total = Number(region.size);
 
+  if (autoWasm) {
+    const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
+    return globalThis.HexScanCore.scanValueShapesChunk({
+      region, chunkStart: 0, chunkEnd: total, autoWasm: true, bridge,
+      readBlock: (pos, length) => readRange(region.fileOffset + BigInt(pos), length),
+      isCancelled: () => cancelled(requestId, epoch),
+      onProgress: (done, all, count) => scanProgress(requestId, epoch, done, all, count),
+    });
+  }
   const evAddr = new BigUint64Array(MAX_SHAPE_EVENTS);
   const evDisp = new Int32Array(MAX_SHAPE_EVENTS);
   const evAmtDisp = new Int32Array(MAX_SHAPE_EVENTS);
@@ -2944,7 +2953,7 @@ if (n >= MAX_SHAPE_EVENTS) capped = true;
  * ベースレジスタが本当に self かどうかまでは、ここでは判定しない
  * （それは呼び出し側が、その関数がどのクラスのメソッドかで絞る）。
  */
-async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch }) {
+async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = Math.min(Number(limit) || 2000, 4000);
@@ -3019,6 +3028,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
     for (let off = 0; off < words; off += step) {
       const part = block.subarray(off, off + step);
       const events = bridge?.wasmScanArm64Values?.(part);
+      if (autoWasm && !events) throw new Error('AUTO_WASM_REQUIRED: fieldAccess');
       if (events) {
         for (let j = 0; j < events.length; j += 4) {
           const disp = events[j+1], sizes = events[j+2], flags = events[j+3];

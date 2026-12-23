@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EVIDENCE, evidence, adapterEvidence, manualEvidence } from '../js/evidence.js';
+import { autoEvidence } from '../js/analysis/auto-fusion-wasm.js';
+import { byRecallLane } from '../js/pinpoint/rank-core.js';
+
+function close(actual, expected, path = '') {
+  if (Object.is(actual, expected)) return;
+  if (typeof expected === 'number') {
+    assert.ok(Number.isFinite(expected) && Number.isFinite(actual) &&
+      Math.abs(actual-expected) <= 1e-12 * Math.max(1, Math.abs(expected)), path+' '+actual+' vs '+expected);
+    return;
+  }
+  if (!expected || typeof expected !== 'object') return assert.equal(actual, expected, path);
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), path);
+  for (const key of Object.keys(expected)) close(actual[key], expected[key], path+'.'+key);
+}
+
+test('all registered codes, source pooling, negative evidence, calibration and verdicts', () => {
+  const codes = Object.keys(EVIDENCE);
+  let seed = 57;
+  const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+  const row = (i) => evidence(codes[i%codes.length], (random()%11)/10,
+    { sourceKey: random()%2 ? '' : 'key'+random()%5 }, random()%4 ? undefined : 0.2);
+  for (let i = 0; i < 1000; ++i) {
+    const opts = { candidates: random()%30000, absent: random()%80,
+      allowTrustedTwoGroup: true, hasUnverifiedNameRival: i%8 === 1,
+      maxVerdict: i%3 ? undefined : 'likely',
+      calibration: i%5 ? undefined : [{score:0,observed:0.02},{score:0.7,observed:0.6},{score:1,observed:0.9}] };
+    const items = [row(i),...Array.from({length:random()%25}, () => row(random()))];
+    if (i%3 === 0) items.push(adapterEvidence('semantic-ir-proof', 1, null, 999));
+    const input = [items, items.slice(0, 4)];
+    const evaluate = (engine) => {
+      const list = input.map(x => ({ fusion: engine.fuse(x, opts) }));
+      const decision = engine.decide(list, opts);
+      return { decision, why: engine.explain(list[0].fusion), stars: engine.stars(list[0].fusion,decision.verdict) };
+    };
+    close(evaluate(autoEvidence),evaluate(manualEvidence),String(i));
+  }
+});
+
+test('field order uses recall lane, raw odds, spelling, C++ and UTF-16 keys', () => {
+  const items = Array.from({length:12000}, (_,i) => ({
+    key: ['a','aa','対象','\u{1F350}'][i%4], source: i%7 ? 'cxx' : 'objc',
+    askedBySpelling: i%3===0, askedByIvarSpelling: i%5===0, recallLane:i%9===0,
+    fusion:{logOdds: i%2, rawLogOdds:i%3}, id:i,
+  }));
+  assert.deepEqual(autoEvidence.order(items.slice(),true), items.slice().sort(byRecallLane));
+});
+
+test('a caller cannot override the evidence registry or serialize a forged observation', () => {
+  assert.throws(() => autoEvidence.fuse([{code:'access-verified'}]), /raw-evidence-item-rejected/);
+  const item = evidence('field-name-asked', 1);
+  item.kind = 'verified'; item.lr = 1e10;
+  assert.equal(autoEvidence.fuse([item]).verified, 0);
+  item.code = 'access-verified';
+  assert.throws(() => autoEvidence.fuse([item]), /evidence-code-mutated/);
+});
+
+import { buildFieldEvidence } from '../js/pinpoint/evidence-build.js';
+import { goalFromPreset, bindAutoGoal, typeFits } from '../js/goals.js';
+import { rankAndDecideFieldCandidates } from '../js/pinpoint/rank-core.js';
+
+test('preset field evidence survives batch boundaries and rejects incomplete access proofs', () => {
+  const goal=goalFromPreset('money'), manual=goalFromPreset('money');
+  const hits=[null,{term:'coins',score:0.2},{term:'coins',score:0.7},{term:'coins',score:1,exact:true}];
+  const types=['int','object','bool','class','array','pointer','unknown','double','union'];
+  const rows=Array.from({length:4200},(_,i)=>{
+    const type={kind:types[i%types.length],bytes:4};
+    const proof={accessProven:true,proofId:'p',offset:i%17,stores:i%2,loads:0,
+      provenance:{producer:i%13?'index':'',language:'objc'}};
+    return {cls:{name:'Wallet'},iv:{name:'_coins',type,size:i%10,anonymous:i%11===0,
+      conflict:i%13===0,property:{name:'coins',type}},ctx:{categoryHit:i%3===0,category:'store',
+      siblings:i%7,selectors:i%4,strings:i%3,vendorConflict:i%5===0,nameHit:hits[i%4]},
+      accessors:{getter:i%2?{sel:'coins'}:null,setter:i%5?null:{sel:'setCoins:'}},
+      proof,nameHit:hits[i%4],propHit:hits[(i>>2)%4],fit:typeFits(manual,type)};
+  });
+  assert.throws(()=>autoEvidence.fieldEvidence(rows,goal,{}),{code:'AUTO_WASM_REQUIRED'});
+  bindAutoGoal(goal,{type:t=>typeFits(manual,t)});
+  for (const opts of [{pointerBytes:4},{legacySizeFits:true}]) {
+    const actual=autoEvidence.fieldEvidence(rows,goal,opts);
+    for (const [i,r] of rows.entries()) {
+      const {verified,...details}=actual[i];
+      assert.deepEqual(details,buildFieldEvidence(r,manual,opts));
+      assert.equal(verified,details.evidence.some(e=>e.code==='access-proven'));
+    }
+  }
+});
+
+test('field prior, rival margin, budget, and unresolved candidates match the independent ranking oracle', () => {
+  for (let k=0;k<128;k++) {
+    const candidates=Array.from({length:1+k%11},(_,i)=>({
+      key:String(i),recallLane:i%3===1,askedByName:k%4===0,source:'objc',offset:i,
+      physicalOffsetKnown:k%8!==3,context:{peripheralPurposeScope:k%9===4},
+      evidence:[evidence('field-name-exact',1-i/20),evidence('type-numeric',1),
+        ...((i+k)%3 ? [evidence('access-proven',1)] : [])],
+    }));
+    const opts={budgetExhausted:k%2===0,unverifiedContenderCount:k%3};
+    const evaluate=autoWasm=>rankAndDecideFieldCandidates(candidates.map(c=>({...c})),100,{...opts,autoWasm,autoEvidence});
+    close(evaluate(true),evaluate(false),String(k));
+  }
+});
+
+test('unverified rivals limit confidence, exact 64-bit addresses collapse once',()=>{
+  const candidates=[0x20000000000001n,0x20000000000000n,0x20000000000001n,null,null].map((addr,i)=>({
+    addr,verified:!i,fusion:{logOdds:6,rawLogOdds:6,verified:+!i,probability:0.999},
+  }));
+  const result={top:candidates[0],verdict:'confirmed',missing:[],margin:2};
+  const out=autoEvidence.finishFunctions(candidates,result,true,true);
+  assert.deepEqual(out.candidates,[candidates[0],candidates[1],candidates[3],candidates[4]]);
+  assert.equal(out.tiedVerified,1);
+  assert.equal(out.result.verdict,'likely');
+  assert.deepEqual(out.result.missing,['unverified-contender','verification-budget']);
+});

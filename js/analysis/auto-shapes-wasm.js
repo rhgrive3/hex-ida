@@ -1,0 +1,165 @@
+// @ts-check
+import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+
+const native = new WeakSet();
+const W = 36;
+const roleName = [null, 'resource', 'damage-source', 'ambiguous'];
+const goalMasks = new Map([['hp',1],['stamina',1],['cooldown',2],['money',4],['score',4],
+  ['item',8],['level',8],['attack',16],['damage',16]]);
+const fields = ['size','decreases','increases','clamped','crossObject','scaled',
+  'decreaseCrossObject','decreaseAmountFromCall','amountFromCall','amountFromImm',
+  'usedAsAmount','usedScaled','usedCross','objectSpan','events','inBigObject'];
+function send(data, cmd, n, m) {
+  const size = data.byteLength;
+  requireAutoBatch('auto_shapes','hex_auto_shapes',size,(run,buffer,ptr) => {
+    const bytes = new Uint8Array(buffer,ptr,size);
+    const source = new Uint8Array(data.buffer,data.byteOffset,size);
+    bytes.set(source);
+    if (run(ptr,size,cmd,n,m) !== 0) return null;
+    source.set(bytes);
+    return true;
+  });
+}
+function identity(v) {
+  if (typeof v === 'string') return v || null;
+  return typeof v === 'bigint' && v !== 0xffffffffn ? String(v) : null;
+}
+export function isAutoShapes(map) { return native.has(map); }
+
+// Group variable-length identifiers for transport. Every event is sent to
+// both reducers. The native side selects which events constitute a transfer.
+function reduce(scan, out, amount) {
+  const base = scan.baseIdentity || scan.baseFamily || scan.objectIdentity;
+  const source = scan.amtBaseIdentity || scan.amtBaseFamily || scan.amountBaseIdentity;
+  const keys = new Map(), addresses = new Map();
+  const rows = [];
+  for (let i = 0; i < scan.count; ++i) {
+    const targetId = identity(base?.[i]), sourceId = identity(source?.[i]);
+    const id = amount ? sourceId : targetId;
+    const offset = amount ? scan.amtDisp[i] : scan.disp[i];
+    const key = (id ?? 'unknown') + ':' + offset;
+    if (!keys.has(key)) keys.set(key, { key, identity: id, offset, rows: [] });
+    const edge = amount ? (targetId ?? 'unknown') + ':' + scan.disp[i] : (sourceId ?? 'unknown') + ':' + scan.amtDisp[i];
+    if (!addresses.has(scan.addr[i])) addresses.set(scan.addr[i], addresses.size);
+    keys.get(key).rows.push({ i, edge });
+  }
+  const groups = Array.from(keys.values());
+  for (let start = 0; start < groups.length; start += 4096) {
+    const chunk = groups.slice(start,start+4096);
+    const m = chunk.reduce((total,g) => total + g.rows.length,0);
+    const first = chunk.length*W;
+    const data = new Uint32Array(first + 8*m);
+    let j = 0;
+    for (const [k,g] of chunk.entries()) {
+      const edges = new Map();
+      for (const {i,edge} of g.rows) {
+        if (!edges.has(edge)) edges.set(edge,j);
+        data.set([scan.flags[i],scan.amtKind[i],amount ? scan.amtSize?.[i] : scan.size[i],
+          amount ? scan.amtSpan?.[i] ?? scan.span?.[i] : scan.span?.[i],
+          addresses.get(scan.addr[i]),edges.get(edge),0,i],first+j*8);
+        ++j;
+      }
+      data[k*W] = j;
+    }
+    send(data,Number(amount),chunk.length,m);
+    j = 0;
+    for (const [k,g] of chunk.entries()) {
+      const at = k*W;
+      const entry = {
+        key: (amount ? 'amount:' : 'target:') + g.key, offset:g.offset, identity:g.identity,
+        identityKnown:g.identity != null, amountFrom:new Map(), usedAgainst:new Map(), sites:[],
+      };
+      for (const [i,name] of fields.entries()) entry[name] = data[at+1+i];
+      for (const {edge} of g.rows) {
+        const hits = data[first+8*(j++)+6];
+        if (hits) (amount ? entry.usedAgainst : entry.amountFrom).set(edge,hits);
+      }
+      if (!entry.events) continue;
+      for (const i of data.subarray(at+17,at+17+Math.min(entry.events,8))) {
+        entry.sites.push({addr:scan.addr[i],flags:scan.flags[i]});
+      }
+      if (data[at+33]) entry.increaseSites = Array.from(data.subarray(at+25,at+25+data[at+33]),i => ({addr:scan.addr[i]}));
+      if (data[at+34]) entry.increaseSitesCapped = true;
+      rows[data[at+35]] = entry;
+    }
+  }
+  for (const e of rows) if (e) out.set(e.key,e);
+}
+export function foldAutoShapes(scan) {
+  const out = new Map();
+  Object.defineProperties(out,{
+    complete:{value:!scan?.capped && !scan?.unsupported && scan?.complete !== false && scan?.completeness?.complete !== false, configurable:true},
+    capped:{value:!!scan?.capped, configurable:true}, unsupported:{value:scan?.unsupported === true, configurable:true},
+    incompleteReason:{value:scan?.incompleteReason || (scan?.unsupported ? 'unsupported-architecture' : scan?.capped ? 'capped' : null), configurable:true},
+  });
+  if (scan?.count && !scan.unsupported) {
+    reduce(scan,out,false);
+    reduce(scan,out,true);
+  }
+  native.add(out);
+  return out;
+}
+
+export function autoShapeIndex(map) {
+  const rows = Array.from(map?.values() || []);
+  const indices = new Map(), buckets = new Map(), answers = new Map();
+  const byMask = new Map([[1,[]],[2,[]],[4,[]],[8,[]],[16,[]]]);
+  const n = rows.length;
+  const api = {
+    byGoal: (id, limit) => (byMask.get(goalMasks.get(id)) || []).slice(0,limit),
+    evidence: (offset,id) => answers.get(offset)?.(goalMasks.get(id)) ?? null,
+  };
+  if (!n) return api;
+  let m = 0;
+  for (const [i,e] of rows.entries()) {
+    indices.set(e.key,i+1);
+    if (!buckets.has(e.offset)) buckets.set(e.offset,i);
+    m += e.usedAgainst?.size || 0;
+  }
+  const d = new Float64Array(n*W+2*m);
+  let j = 0;
+  for (const [i,e] of rows.entries()) {
+    for (const [key,hits] of e.usedAgainst || []) {
+      d.set([indices.get('target:'+key) || 0,hits],n*W+2*j++);
+    }
+    const peer = e.key.startsWith('target:') ? 'amount:' : 'target:';
+    const other = indices.get(peer+(e.identity ?? 'unknown')+':'+e.offset);
+    d.set([Number(e.offset),e.size,Number(!!e.identityKnown),e.decreases,e.increases,e.clamped,e.crossObject,
+      e.decreaseCrossObject ?? e.crossObject,e.decreaseAmountFromCall ?? e.amountFromCall,
+      e.usedAsAmount,e.usedScaled,e.usedCross,e.inBigObject,e.events,other || 0,j,buckets.get(e.offset)],i*W);
+  }
+  send(d,2,n,m);
+  const resources = [];
+  for (const [i,e] of rows.entries()) {
+    const at = i*W;
+    const roles = {role:roleName[d[at+19]],resource:d[at+20],damage:d[at+21]};
+    const complete = map.complete !== false;
+    if (d[at+27]) resources[d[at+27]-1] = { mask:d[at+34], entry:{...e,score:roles.resource,role:roles.role,roles,complete} };
+    if (d[at+35]) byMask.get(16)[d[at+35]-1] = {...e,score:d[at+23],role:roles.role,roles,complete};
+    if (!d[at+25]) continue;
+    const offset = e.offset;
+    answers.set(offset, mask => {
+      const codes = [];
+      const add = (code,detail,strength = 1) => codes.push({code,detail:{offset,...detail},strength});
+      if (map.capped) add('loc-scan-capped',{complete:false});
+      if (!e.identityKnown) add('loc-object-identity-unknown',{});
+      const b = d[at+16]*W;
+      if (d[at+24]) add('loc-container-head',{events:e.events,objectSpan:e.objectSpan});
+      else if (d[at+26]) add('loc-role-conflict',{resource:d[b+30],damage:d[b+31],...(d[at+2]?{multipleObjects:true}:{})});
+      else if (mask === 16 && d[at+7]) {
+        const k = d[at+15], v = rows[k];
+        add('loc-damage-source',{usedAsAmount:v.usedAsAmount,crossObject:v.usedCross,scaled:v.usedScaled,
+          against:Array.from(v.usedAgainst.keys()).slice(0,3),identityKnown:v.identityKnown},d[W*k+23]);
+      } else if (d[at+8] & (mask === 8 ? 4 : mask)) {
+        const k = d[at+22], v = rows[k];
+        add(mask === 1 ? 'loc-resource-drain':'loc-self-resource',{decreases:v.decreases,increases:v.increases,
+          clamped:v.clamped,identityKnown:v.identityKnown,...(mask===1?{crossObject:v.decreaseCrossObject ?? v.crossObject}:{})},d[W*k+17]);
+      }
+      return {codes,shape:e,complete};
+    });
+  }
+  for (const {mask,entry} of resources) {
+    for (const [flag,list] of byMask) if (mask & flag) list.push(entry);
+  }
+  return api;
+}

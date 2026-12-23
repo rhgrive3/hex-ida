@@ -1599,3 +1599,33 @@ export function poolCorrelatedEvidence(items = [], { groupOfCode = (code) => COD
   }
   return preserved.concat([...bestByKey.values()].map((x) => x.item));
 }
+
+// Preserve the factory boundary when serializing for the automatic engine.
+// Caller-owned family, kind, identifying flags and likelihoods are untrusted.
+export function automaticEvidenceInputs(items, opts) {
+  const table = resolveEvidenceTableV2(opts.evidenceTable);
+  const rows = [];
+  for (const x of items || []) {
+    if (!x?.code) continue;
+    const provenance = FACTORY_PROVENANCE.get(x);
+    if (!provenance) throw new TypeError(`raw-evidence-item-rejected:${x.code}`);
+    if (!Object.is(provenance.code, x.code)) throw new TypeError('evidence-code-mutated');
+    const { code, explicitLr, producer } = provenance;
+    const registry = producer === ADAPTER_EVIDENCE_FACTORY ? ADAPTER_EVIDENCE : EVIDENCE;
+    const info = Object.hasOwn(registry, code) ? registry[code] : null;
+    const lr = !explicitLr && producer === STATIC_EVIDENCE_FACTORY && table && Object.hasOwn(table.lrTable, code)
+      ? table.lrTable[code].lr : provenance.lr;
+    const family = info?.family ?? FAMILY.CONTEXT;
+    rows.push({ code, lr, family, kind: info?.kind ?? 'inference', id: !!info?.id, detail: x.detail || null,
+      strength: x.strength ?? 1, group: canonicalRegisteredGroup(code), correlated: CODE_TO_CORRELATED_GROUP.get(code),
+      cap: table?.familyCaps?.[family] ?? FAMILY_CAP[family] });
+  }
+  return { rows, curve: opts.calibration === undefined ? table?.calibrationCurve : opts.calibration };
+}
+
+export const manualEvidence = Object.freeze({
+  fuse, decide, explain,
+  stars: (fusion, verdict) => starsOf(fusion.probability, verdict),
+  score: fusion => Math.round(fusion.logOdds * 100) / 100,
+  order: (rows) => rows.sort((a, b) => b.fusion.logOdds - a.fusion.logOdds),
+});

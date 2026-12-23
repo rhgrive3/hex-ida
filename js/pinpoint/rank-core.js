@@ -27,10 +27,7 @@ import {
   VERDICT,
   UNVERIFIED_CEIL,
   evidence,
-  fuse,
-  decide,
-  explain,
-  starsOf,
+  manualEvidence,
   verdictRank,
   loadEvidenceTableV2,
 } from '../evidence.js';
@@ -45,6 +42,7 @@ import {
 import {
   verifyFieldAccessesBatch,
 } from './verify-adapter.js';
+import { autoSlotProof, autoPickMethods, autoDeepProof } from '../analysis/auto-accessors-wasm.js';
 import {
   verifyFunctionHandlesField,
 } from '../verify.js';
@@ -327,6 +325,7 @@ function buildFuseOpts(priorCandidates, opts = {}) {
  */
 export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
   const o = opts || {};
+  const { fuse, decide, explain, stars } = o.autoWasm ? o.autoEvidence : manualEvidence;
   const maxCandidates = Number.isSafeInteger(o.maxCandidates) && o.maxCandidates > 0
     ? o.maxCandidates
     : MAX_CANDIDATES;
@@ -348,15 +347,17 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
 
   const priorCandidates = Number.isSafeInteger(o.priorCandidates) && o.priorCandidates > 0
     ? o.priorCandidates
-    : narrowedPriorCount(list, universe);
+    : o.autoWasm ? o.autoEvidence.fieldPrior(list, universe) : narrowedPriorCount(list, universe);
   const fuseOpts = buildFuseOpts(priorCandidates, o);
 
   for (const c of list) {
     c.fusion = fuse(c.evidence || [], fuseOpts);
   }
-  list.sort(byRecallLane);
+  if (o.autoWasm) o.autoEvidence.order(list, true);
+  else list.sort(byRecallLane);
   const ranked = list.length > maxCandidates ? list.slice(0, maxCandidates) : list;
 
+  if (o.autoWasm) return o.autoEvidence.fieldResult(ranked, priorCandidates, o);
   const unverifiedRival = o.hasUnverifiedNameRival !== undefined
     ? Boolean(o.hasUnverifiedNameRival)
     : hasUnverifiedNameRival(ranked);
@@ -443,7 +444,7 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
 
   for (const c of ranked) {
     c.probability = c.fusion.probability;
-    c.stars = starsOf(c.fusion.probability, c === top ? verdict : null);
+    c.stars = stars(c.fusion, c === top ? verdict : null);
     c.why = explain(c.fusion);
   }
 
@@ -470,13 +471,14 @@ function applyAccessorBatchSlot(slot, goal, opts) {
   if (!Array.isArray(c.verifications)) c.verifications = [];
   let changed = false;
 
+  const proof = opts.autoWasm ? autoSlotProof(slot, goal, opts) : null;
   const g = slot.getter;
-  if (g && g.verified && g.getter) {
+  if (proof ? proof.getter : g && g.verified && g.getter) {
     const sel = c.accessors?.getter?.sel ?? null;
     const addr = c.accessors?.getter?.addr ?? null;
     c.verifications.push({ what: 'getter', sel, addr, result: g });
     c.verified = true;
-    c.evidence.push(evidence('getter-verified', g.exclusive ? 1 : 0.75, {
+    c.evidence.push(evidence('getter-verified', proof ? proof.getter : g.exclusive ? 1 : 0.75, {
       sel,
       addr,
       className: c.className,
@@ -485,7 +487,13 @@ function applyAccessorBatchSlot(slot, goal, opts) {
       exclusive: !!g.exclusive,
       via: g.via || 'direct',
     }));
-    if (g.measuredSize && c.field) {
+    if (proof) {
+      if (proof.storage) {
+        const detail = { size: g.measuredSize, measured: true,
+          ...(proof.storage === 'storage-consistent' ? { pointerBytes: proof.pointerBytes } : {}) };
+        c.evidence[proof.index] = evidence(proof.storage, 1, detail);
+      }
+    } else if (g.measuredSize && c.field) {
       upgradeMeasuredStorageEvidence(c.evidence, c.field, g.measuredSize, goal, {
         pointerBytes: opts.pointerBytes,
         legacySizeFits: opts.legacySizeFits === true,
@@ -495,12 +503,12 @@ function applyAccessorBatchSlot(slot, goal, opts) {
   }
 
   const s = slot.setter;
-  if (s && s.verified && s.setter) {
+  if (proof ? proof.setter : s && s.verified && s.setter) {
     const sel = c.accessors?.setter?.sel ?? null;
     const addr = c.accessors?.setter?.addr ?? null;
     c.verifications.push({ what: 'setter', sel, addr, result: s });
     c.verified = true;
-    c.evidence.push(evidence('setter-verified', s.fromArgument ? 1 : 0.7, {
+    c.evidence.push(evidence('setter-verified', proof ? proof.setter : s.fromArgument ? 1 : 0.7, {
       sel,
       addr,
       className: c.className,
@@ -511,7 +519,7 @@ function applyAccessorBatchSlot(slot, goal, opts) {
     changed = true;
   }
 
-  return changed;
+  return proof ? proof.changed : changed;
 }
 
 function methodsOfClass(fields, cls, className) {
@@ -534,20 +542,25 @@ function makeDefaultDeepVerifier(o, fields) {
   return async (c, { goal }) => {
     if (!c || c.offset == null) return;
     const offset = BigInt(c.offset);
-    const analyzedAccessors = new Set();
-    if (c.accessors?.getter?.addr != null) analyzedAccessors.add(c.accessors.getter.addr.toString());
-    if (c.accessors?.setter?.addr != null) analyzedAccessors.add(c.accessors.setter.addr.toString());
-
-    const rawMethods = (c.context?.info?.info?.methods) || methodsOfClass(fields, c.cls, c.className);
-    const methods = (rawMethods || []).filter((m) => m && m.addr != null && !analyzedAccessors.has(m.addr.toString()));
-    const pick = pickMethodsToRead(methods, goal, 3);
+    const rawMethods = c.context?.info?.info?.methods || methodsOfClass(fields, c.cls, c.className);
+    let pick;
+    if (o.autoWasm) {
+      pick = autoPickMethods(rawMethods || [], c.accessors, goal);
+    } else {
+      const analyzedAccessors = new Set();
+      if (c.accessors?.getter?.addr != null) analyzedAccessors.add(c.accessors.getter.addr.toString());
+      if (c.accessors?.setter?.addr != null) analyzedAccessors.add(c.accessors.setter.addr.toString());
+      const methods = (rawMethods || []).filter((m) => m && m.addr != null && !analyzedAccessors.has(m.addr.toString()));
+      pick = pickMethodsToRead(methods, goal, 3);
+    }
     for (const m of pick) {
       if (m.addr == null || isBudgetExhausted(o.budget)) continue;
       if (typeof o.isCancelled === 'function' && o.isCancelled()) break;
       chargeBudget(o.budget, 1);
       const model = await o.analyze(m.addr, endOf(m.addr));
       if (!model) continue;
-      const use = verifyFunctionHandlesField(model, offset, { maxHeavyIrInsns: 120 });
+      const use = o.autoWasm ? autoDeepProof(model, m.addr, offset)
+        : verifyFunctionHandlesField(model, offset, { maxHeavyIrInsns: 120 });
       if (!use || !use.touches) continue;
       c.verified = true;
       if (!Array.isArray(c.sites)) c.sites = [];
@@ -560,7 +573,7 @@ function makeDefaultDeepVerifier(o, fields) {
         rmw: (use.use.rmw || []).slice(0, 2).map(stripHeavyIrRefs),
         compares: (use.use.compares || []).slice(0, 3),
       });
-      c.evidence.push(evidence('access-verified', 1, {
+      c.evidence.push(evidence('access-verified', o.autoWasm ? Number(use.touches) : 1, {
         sel: m.sel,
         addr: m.addr,
         className: c.className,
@@ -569,14 +582,14 @@ function makeDefaultDeepVerifier(o, fields) {
       }));
       if (use.rmw) {
         c.rmwFound = true;
-        c.evidence.push(evidence('rmw-verified', 1, {
+        c.evidence.push(evidence('rmw-verified', o.autoWasm ? Number(use.rmw) : 1, {
           sel: m.sel,
           addr: m.addr,
           address: use.use.rmw[0] ? use.use.rmw[0].store.address : null,
         }));
       }
       if (use.guard) {
-        c.evidence.push(evidence('guard-verified', 0.8, {
+        c.evidence.push(evidence('guard-verified', o.autoWasm ? Number(use.guard) : 0.8, {
           sel: m.sel,
           addr: m.addr,
           value: use.use.compares[0] ? use.use.compares[0].value : null,
@@ -635,10 +648,11 @@ function selectDeepContenders(ranked, deepChecked, opts) {
  */
 export async function runStoppingRuleVerification(candidates, opts = {}) {
   const o = opts || {};
+  const { fuse } = o.autoWasm ? o.autoEvidence : manualEvidence;
   const ranked = Array.isArray(candidates) ? candidates.slice(0, MAX_CANDIDATES) : [];
   const priorCandidates = Number.isSafeInteger(o.priorCandidates) && o.priorCandidates > 0
     ? o.priorCandidates
-    : narrowedPriorCount(ranked, o.universe);
+    : o.autoWasm ? o.autoEvidence.fieldPrior(ranked, o.universe) : narrowedPriorCount(ranked, o.universe);
   const fuseOpts = buildFuseOpts(priorCandidates, o);
   const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
   const onProgress = typeof o.onProgress === 'function' ? o.onProgress : () => {};
@@ -656,7 +670,8 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   for (const c of ranked) {
     if (!c.fusion) c.fusion = fuse(c.evidence || [], fuseOpts);
   }
-  ranked.sort(byRecallLane);
+  if (o.autoWasm) o.autoEvidence.order(ranked, true);
+  else ranked.sort(byRecallLane);
 
   // ── フェーズ A: 全候補（recallLane / C++ 含む）の安いアクセサ証明を WASM バッチ 1 回で実行 ──
   const hasAccessorInput = ranked.some((c) => c && (c.accessors?.getter || c.accessors?.setter));
@@ -665,7 +680,7 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
       ? o.verifyAccessorsBatch
       : verifyFieldAccessesBatch;
     try {
-      const baseCtx = o.verifyCtx || o;
+      const baseCtx = o.autoWasm && o.verifyCtx ? { ...o.verifyCtx, autoWasm: true } : o.verifyCtx || o;
       const rawAnalyze = typeof baseCtx?.analyze === 'function' ? baseCtx.analyze : null;
       const batchCtx = (rawAnalyze && budget && budget.left != null)
         ? {
@@ -691,10 +706,12 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
         }
         if (dirty.length) {
           for (const c of dirty) c.fusion = fuse(c.evidence || [], fuseOpts);
-          ranked.sort(byRecallLane);
+          if (o.autoWasm) o.autoEvidence.order(ranked, true);
+          else ranked.sort(byRecallLane);
         }
       }
     } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       if (isCancellationError(err)) {
         aborted = true;
         diagnostics.push({ phase: 'verify-accessor-batch', cancelled: true, message: String(err?.message || err) });
@@ -712,12 +729,13 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
     : (typeof o.verifyCandidate === 'function'
       ? o.verifyCandidate
       : makeDefaultDeepVerifier(o, o.fields));
+  const plan = o.autoWasm ? o.autoEvidence.contenders : selectDeepContenders;
   const deepChecked = new Set();
   let deepChecks = 0;
 
   if (deepFn && !aborted) {
     while (!aborted) {
-      const contenders = selectDeepContenders(ranked, deepChecked, o);
+      const contenders = plan(ranked, deepChecked, o);
       if (!contenders.length) break;
 
       if (isCancelled()) {
@@ -739,6 +757,7 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
       try {
         await deepFn(next, { deep: true, goal: o.goal, rank: ranked.indexOf(next) });
       } catch (err) {
+        if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
         if (isCancellationError(err)) {
           aborted = true;
           diagnostics.push({ phase: 'verify-field-deep', key: next.key, cancelled: true, message: String(err?.message || err) });
@@ -751,12 +770,13 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
       const afterLen = Array.isArray(next.evidence) ? next.evidence.length : 0;
       if (afterLen !== beforeLen || next.verified) {
         next.fusion = fuse(next.evidence || [], fuseOpts);
-        ranked.sort(byRecallLane);
+        if (o.autoWasm) o.autoEvidence.order(ranked, true);
+        else ranked.sort(byRecallLane);
       }
     }
   }
 
-  const remainingContenders = selectDeepContenders(ranked, deepChecked, o);
+  const remainingContenders = plan(ranked, deepChecked, o);
   const unverifiedContenderCount = remainingContenders.length;
   if (budgetExhausted && unverifiedContenderCount === 0) {
     budgetExhausted = false;
@@ -819,13 +839,15 @@ export async function runFieldPinpointCore(opts = {}) {
   const useMapExactTierToAsked = o.mapExactTierToAsked !== undefined ? o.mapExactTierToAsked === true : !effectiveTable;
 
   // L2: 型クラス中立・言語中立の証拠構築
-  const built = collected.raw.map((r) => {
-    const builtEv = buildFieldEvidence(r, goal, {
+  const evidenceOptions = {
       pointerBytes: o.pointerBytes,
       legacySizeFits: useLegacySizeFits,
       legacyAccessVerified: o.legacyAccessVerified === true,
       mapExactTierToAsked: useMapExactTierToAsked,
-    });
+  };
+  const nativeRows = o.autoWasm ? o.autoEvidence.fieldEvidence(collected.raw, goal, evidenceOptions) : null;
+  const built = collected.raw.map((r, index) => {
+    const builtEv = o.autoWasm ? nativeRows[index] : buildFieldEvidence(r, goal, evidenceOptions);
     return {
       kind: 'field',
       key: r.key,
@@ -857,7 +879,7 @@ export async function runFieldPinpointCore(opts = {}) {
       typeClass: builtEv.typeClass,
       anonymous: !!r.iv.anonymous,
       recallLane: false,
-      verified: builtEv.evidence.some((/** @type {any} */ e) => e && (e.code === 'access-proven' || e.code === 'access-verified')),
+      verified: o.autoWasm ? builtEv.verified : builtEv.evidence.some((/** @type {any} */ e) => e && (e.code === 'access-proven' || e.code === 'access-verified')),
       evidence: builtEv.evidence,
       verifications: [],
       sites: Array.isArray(r.iv.sites) ? r.iv.sites.slice() : [],
@@ -866,11 +888,13 @@ export async function runFieldPinpointCore(opts = {}) {
 
   // L1: 候補絞り込み・recallLane マーキング
   const narrowed = narrowFieldCandidates(built, collected.universe, {
+    autoWasm: o.autoWasm,
     maxLexicalRescue: o.maxLexicalRescue,
   });
 
   // 初期ランク付け（単一 prior を確定）
   const initial = rankAndDecideFieldCandidates(narrowed.candidates, collected.universe, {
+    autoWasm: o.autoWasm, autoEvidence: o.autoEvidence,
     allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
     calibration: o.calibration,
     evidenceTable: o.evidenceTable,
@@ -891,6 +915,7 @@ export async function runFieldPinpointCore(opts = {}) {
 
   // 最終判定（同一 prior、D12 未検証ライバル抑止 + 予算切れメタデータ）
   const finalDecision = rankAndDecideFieldCandidates(verification.ranked, collected.universe, {
+    autoWasm: o.autoWasm, autoEvidence: o.autoEvidence,
     allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
     priorCandidates: initial.priorCandidates,
     calibration: o.calibration,
@@ -906,7 +931,8 @@ export async function runFieldPinpointCore(opts = {}) {
   if (top && top.source !== 'cxx' && top.offset != null && typeof o.scanAccess === 'function' && !isCancelled()) {
     try {
       changeSites = await collectChangeSites(top, o, collected.fields);
-    } catch {
+    } catch (err) {
+      if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
       changeSites = [];
     }
   } else if (top) {

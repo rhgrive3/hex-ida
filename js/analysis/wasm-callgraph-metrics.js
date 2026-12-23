@@ -3,6 +3,7 @@
  * (Recursive SCC / Dispatcher / Utility Hub / Leaf Compute / Normal), and
  * importance scoring (0..1000) with WASM acceleration and exact-parity JS fallback.
  */
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
@@ -457,6 +458,7 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
       recordFallback('callgraph:wasm_exception', err);
     }
   }
+  if (opts.autoWasm && engine !== 'wasm') autoWasmRequired('callgraph', 'scan');
 
   if (engine !== 'wasm') {
     const jsRes = analyzeActiveJs(activeN, compSrc, compDst, activeE);

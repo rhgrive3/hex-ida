@@ -1,0 +1,380 @@
+// @ts-check
+import { GOALS, bindAutoGoal, isAutoGoal } from '../goals.js';
+import { automaticWindows, referenceSpans } from './auto-rank-bounds.js';
+import { automaticLookups } from './auto-rank-lookup.js';
+import { autoVendorBatch } from '../vendors.js';
+import { presetScopeLexicon } from '../purpose-scope.js';
+import { scanLexicon } from './auto-rank-text.js';
+import { matchPresets } from './auto-rank-presets.js';
+import { goalFlags, identitySlots, makePick, pick, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
+
+const VENDOR_KIND = new Map([
+  ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
+  ['analytics', 5], ['marketing', 5], ['support', 5], ['media', 5], ['ui', 5], ['test', 5],
+]);
+export function encodeVendor(value) {
+  return value ? (VENDOR_KIND.get(value.kind) ?? 6) | (value.confidence === 'low' ? 8 : 0) : 0;
+}
+function memo(fn) {
+  const cache = new Map();
+  return (key, ...args) => {
+    if (!cache.has(key)) cache.set(key, fn(...args));
+    return cache.get(key);
+  };
+}
+function vendorLookup(learned, mode) {
+  const cache = new Map([[null, null], [undefined, null], ['', null]]);
+  function load(values) {
+    const names = [...new Set(values)].filter(v => !cache.has(v));
+    if (!names.length) return;
+    const hits = autoVendorBatch(names, learned, mode);
+    names.forEach((name,i) => cache.set(name, hits[i]));
+  }
+  return Object.assign(name => cache.get(name), { load });
+}
+
+// These lookups supply immutable input columns. Callers may mutate or retire
+// the ProgramIndex after an investigation, so caches never cross a run.
+export function prepareAutoRank(opts) {
+  const {dictionary, strings, symbols, vendors, normalizedClassOwners, normalizedRenames,
+    regionLo, regionHi, program} = opts;
+  const labels = Array.from(strings || []).filter(s => typeof s?.text === 'string');
+  const labelHits = matchPresets(dictionary, labels.map(s => s.text));
+  const inRegion = a => regionLo == null || (a >= regionLo && a < regionHi);
+  const names = [];
+  const seen = new Set();
+  function append(addr, name) {
+    if (typeof name === 'string' && name && inRegion(addr)) names.push({addr, name});
+  }
+  if (symbols?.symbolCount > 0 || symbols?.renames?.size > 0) {
+    const addrs = symbols.addrs || [];
+    for (let i = 0; i < addrs.length; ++i) {
+      const addr = addrs[i], renamed = normalizedRenames?.get(addr);
+      if (renamed) seen.add(addr);
+      append(addr, renamed ? renamed.name : symbols.names?.[i]);
+    }
+    for (const [addr, row] of normalizedRenames || []) if (!seen.has(addr)) append(addr, row.name);
+  }
+  const nameHits = matchPresets(dictionary, names.map(s => s.name), 1);
+  const owners = new Map();
+  function ownerEntry(name, entry, shared) {
+    if (!owners.has(name)) owners.set(name, []);
+    owners.get(name).push({entry, shared});
+  }
+  for (const entry of normalizedClassOwners?.values() || []) {
+    if (!inRegion(entry.addr)) continue;
+    if (entry.primaryOwner) ownerEntry(entry.primaryOwner, entry, false);
+    for (const name of entry.sharedOwners) ownerEntry(name, entry, true);
+  }
+  const ownerNames = Array.from(owners.keys());
+  const ownerHits = matchPresets(dictionary, ownerNames, 10);
+  const vendor = vendorLookup(vendors, 7), textVendor = vendorLookup(null, 6);
+  const matchedNames = [];
+  for (const hits of nameHits.values()) for (const i of hits.keys()) matchedNames.push(names[i].name);
+  for (const hits of ownerHits.values()) for (const i of hits.keys()) {
+    const name = ownerNames[i];
+    matchedNames.push(name);
+    for (const {entry} of owners.get(name)) matchedNames.push(entry.primaryOwner);
+  }
+  vendor.load(matchedNames);
+  return {
+    ...opts, windows:automaticWindows(program, symbols), lookups:automaticLookups(dictionary), autoWasm:true, labels, labelHits, names, nameHits, owners, ownerNames, ownerHits, vendor, textVendor,
+    nameAt:memo(a => normalizedRenames?.get(a)?.name || symbols?.nameAt?.(a) || null),
+    functionAt:memo(a => symbols?.functionCount ? symbols.functionStartAt?.(a) ?? a : a),
+    range:memo(a => program.functionRange(a) || null),
+    calls:memo(a => program.callCountOf(a)),
+    stats:memo((start, end) => program.statsOf(start, end)),
+    refs:memo((addr, span) => program.functionsReferencing(addr, span, 60, true)),
+    callers:memo(a => program.callersOf(a, 40)), callees:memo((start, end) => program.calleesOf(start, end, 40)),
+  };
+}
+
+const role = ['non-value','neutral','value'];
+
+function addReason(c, code, points, detail, kind, extra = null) {
+  c.reasons.push({ reason:{code, points, detail, kind:kind(code)}, extra });
+}
+function readLabel(ms, u, users) {
+  const sites = Array.isArray(u.sites) ? u.sites.slice() : null;
+  return { addr:ms.addr, text:ms.text, site:u.site, kind:u.kind, users:users.length,
+    score:ms.score, complete:users.complete !== false,
+    ...(sites ? { sites, siteCount:u.count, sitesComplete:users.complete === true && sites.length === u.count } : {}) };
+}
+
+function materializeLabels(ctx, id, flags) {
+  const slot = identitySlots(), rows = [];
+  for (const [i, m] of ctx.labelHits.get(id)) {
+    const s = ctx.labels[i];
+    const item = {addr:s.addr, text:s.text, score:m.score, diagFactor:m.diagFactor,
+      effectiveScore:m.effectiveScore, byteLength:s.byteLength, term:m.term, region:s.region};
+    rows.push({...makePick(s.addr, s.addr, s.text, m, slot(s.addr + ':' + s.text)), item});
+  }
+  return pick(rows, 0, flags);
+}
+
+function materializeNames(ctx, id, flags, machine) {
+  const slot = identitySlots(), rows = [];
+  for (const [i,m] of ctx.nameHits.get(id)) {
+    const {addr, name} = ctx.names[i], dest = ctx.functionAt(addr, addr);
+    rows.push({...makePick(addr, dest, name, m, slot(dest), +machine.byAddr.has(dest),
+      encodeVendor(ctx.vendor(name))), site:addr, dest});
+  }
+  return pick(rows, 1, flags);
+}
+
+function materializeOwners(ctx, id, flags, machine) {
+  const slot = identitySlots(), rows = [];
+  for (const [i, m] of ctx.ownerHits.get(id)) {
+    const name = ctx.ownerNames[i];
+    for (const {entry, shared} of ctx.owners.get(name)) {
+      const a = entry.addr;
+      const bits = +machine.byAddr.has(a) | +shared << 1 | +!!entry.primaryOwner << 2;
+      rows.push({...makePick(a, a, name, m, slot(a), bits, encodeVendor(ctx.vendor(name)),
+        encodeVendor(ctx.vendor(entry.primaryOwner))), entry, shared});
+    }
+  }
+  return pick(rows, 2, flags);
+}
+
+function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind) {
+  const {program} = ctx;
+  const keys = identitySlots(), events = [];
+  if (Array.isArray(cryptoConstants) && cryptoConstants.length) {
+    const spans = referenceSpans(cryptoConstants,true,flags);
+    for (const [i,span] of spans.entries()) {
+      const hit = cryptoConstants[i];
+      if (hit?.address == null) continue;
+      const addr = ctx.safeAddress(hit.address);
+      if (addr == null) continue;
+      const users = program.functionsReferencing(addr, BigInt(span));
+      const key = keys(hit.id != null ? String(hit.id) : addr + ':' + (hit.name ?? ''));
+      for (const u of users || []) {
+        if (u.addr == null && u.site == null) continue;
+        const c = machine.candidate(u.addr ?? u.site, u.site);
+        events.push({c, input:[c.id, 0, key + 1], code:'crypto-const',
+          detail:{algo:hit.id, name:hit.name, addr, site:u.site}});
+      }
+    }
+  }
+
+  const labels = materializeLabels(ctx, goal.id, flags);
+  if (labels.capped) notes.push('string-matches-sampled:' + labels.selected.length + '/' + labels.all.length);
+  let referenced = false;
+  const spans = referenceSpans(labels.selected.map(r => r.item));
+  for (const [i,{item:ms}] of labels.selected.entries()) {
+    const span = BigInt(spans[i]);
+    const users = ctx.refs(ms.addr + ':' + span, ms.addr, span);
+    if (users.length) referenced = true;
+    for (const u of users) {
+      if (u.addr == null && u.site == null) continue;
+      const c = machine.candidate(u.addr ?? u.site, u.site);
+      c.value.strings.push(readLabel(ms, u, users));
+      events.push({c, input:[c.id, 1, keys(ms.text) + 1, ms.score, ms.effectiveScore], code:'string-ref',
+        detail:{text:ms.text, addr:ms.addr, site:u.site, term:ms.term, refKind:u.kind,
+          users:users.length, complete:users.complete !== false}});
+    }
+  }
+  if (program && labels.all.length && !referenced) notes.push('strings-unreferenced');
+
+  const names = materializeNames(ctx, goal.id, flags, machine);
+  if (names.capped) notes.push('name-matches-capped');
+  for (const row of names.selected) {
+    const c = machine.candidate(row.dest, row.site);
+    c.alias = row.name;
+    events.push({c, input:[c.id, 2, row.match.flags, row.match.score, row.weight], code:'name-match',
+      detail:{name:row.name, term:row.match.term, role:role[row.match.flags & 3]}});
+  }
+  const owner = materializeOwners(ctx, goal.id, flags, machine);
+  if (owner.capped) notes.push('class-owner-matches-capped');
+  for (const {name, entry, shared, weight, match} of owner.selected) {
+    const c = machine.candidate(entry.addr, entry.addr);
+    events.push({c,input:[c.id, 3, match.flags, match.score, weight], code:'class-owner',
+      detail:{owner:name, name, primaryOwner:entry.primaryOwner, sharedOwners:entry.sharedOwners,
+        slotIndex:entry.slotIndex, isShared:entry.isShared, term:match.term, matchKind:shared?'shared':'primary'}});
+  }
+  machine.execute(stage.evidence, events);
+  for (const e of events) {
+    if (e.out[0] || e.out[2]) addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
+  }
+  return labels;
+}
+
+function resolver(ctx, id, machine, kind) {
+  const index = GOALS.findIndex(g => g.id === id);
+  const features = new Map([[null, {flags:4,score:0}], ['', {flags:4,score:0}]]);
+  const owners = new Map([[null, {flags:0}]]);
+  const attribution = [null];
+  function load(cache, values, mode) {
+    const names = Array.from(new Set(values)).filter(v => !cache.has(v));
+    if (!names.length) return;
+    const rows = scanLexicon(ctx.dictionary, names, mode, index);
+    for (const row of rows) cache.set(names[row.index], row);
+  }
+  function nameAt(addr) { return ctx.nameAt(addr, addr); }
+  function classify(selected, extra = [], deferred = false) {
+    const names = [], ownerNames = [], texts = [];
+    for (const c of selected) {
+      const v = c.value, entry = ctx.normalizedClassOwners?.get(c.addr);
+      v.name = nameAt(c.addr) || c.alias || null;
+      names.push(v.name);
+      if (entry?.primaryOwner) { v.classOwner = entry.primaryOwner; ownerNames.push(v.classOwner); }
+      if (entry?.sharedOwners?.length) v.sharedOwners = entry.sharedOwners;
+      if (v.sharedOwners && !v.classOwner) names.push(...v.sharedOwners);
+      for (const s of v.strings) texts.push(s.text);
+    }
+    load(features, names.concat(extra), 3);
+    load(owners, ownerNames, 4);
+    ctx.vendor.load(names.concat(ownerNames));
+    ctx.textVendor.load(texts);
+    const events = [];
+    for (const c of selected) {
+      const v = c.value;
+      c.symbol = features.get(v.name);
+      const flags = c.symbol.flags, owner = owners.get(v.classOwner || null).flags;
+      const emit = (type, hit, detail) => {
+        const ref = hit ? attribution.push({...hit, ...detail}) - 1 : 0;
+        events.push({c, input:[c.id,flags,owner,encodeVendor(hit),ref,type]});
+      };
+      emit(0, ctx.vendor(v.name), {where:'name',name:v.name});
+      if (v.classOwner) emit(1, ctx.vendor(v.classOwner), {where:'class-owner',name:v.classOwner});
+      else for (const name of v.sharedOwners || []) emit(2, ctx.vendor(name), {where:'class-owner',name});
+      for (const s of v.strings) emit(3, ctx.textVendor(s.text), {where:'string',text:s.text});
+    }
+    if (events.length) machine.execute(stage.classify, events);
+    if (!deferred) finish(selected);
+  }
+  function finish(selected) {
+    if (!selected.length) return;
+    const final = selected.map(c => ({c, input:[c.id,c.symbol.flags,0,0,0,4]}));
+    machine.execute(stage.classify, final);
+    for (const {c,out} of final) {
+      const vendor = attribution[out[2]];
+      if (!vendor) continue;
+      c.value.vendor = vendor;
+      if (out[1]) addReason(c, 'vendor', out[1], {vendor:vendor.vendor,kind:vendor.kind,
+        where:vendor.where,name:vendor.name || null,text:vendor.text || null}, kind);
+    }
+  }
+  function graph(notes) {
+    const {ids} = machine.execute(stage.seeds);
+    const base = machine.rows.length;
+    const edges = [];
+    function append(src, list, outgoing) {
+      for (const edge of list) {
+        if (edge.addr == null) continue;
+        const dst = machine.candidate(edge.addr, edge.site);
+        edges.push({src,dst,edge,outgoing,name:nameAt(dst.addr)});
+      }
+    }
+    for (const id of ids) {
+      const c = machine.rows[id], a = c.value.addr;
+      const range = ctx.range(a, a);
+      if (range?.start === a && range.end != null) {
+        append(c, ctx.callees(range.start + ':' + range.end, range.start, range.end), true);
+      } else notes.push('callee-range-unknown:' + a);
+      append(c, ctx.callers(a, a), false);
+    }
+    if (!edges.length) return;
+    const added = machine.rows.slice(base);
+    classify(added, edges.map(e => e.name), true);
+    const events = edges.map(e => ({input:[e.src.id,e.dst.id,+e.outgoing,features.get(e.name).score], e, out:null}));
+    machine.execute(stage.expand, events);
+    for (const {e,out} of events) {
+      const {src,dst,edge,outgoing,name} = e;
+      if (out[1]) addReason(src, outgoing?'callee-name':'caller-name', out[3], {name,addr:edge.addr,site:edge.site}, kind);
+      if (out[0]) addReason(dst, outgoing?'called-by-match':'calls-match', out[0], outgoing
+        ? {from:src.value.addr,fromName:src.value.name,site:edge.site}
+        : {to:src.value.addr,toName:src.value.name,site:edge.site}, kind);
+    }
+    finish(added);
+  }
+  return {classify, graph};
+}
+
+function body(ctx, machine, kind) {
+  const {ids} = machine.execute(stage.scan);
+  const events = [];
+  for (const id of ids) {
+    const c = machine.rows[id], v = c.value, a = v.addr;
+    v.calledCount = ctx.calls(a, a);
+    const range = ctx.range(a, a);
+    if (range?.start === a && range.end != null) {
+      v.stats = ctx.stats(a + ':' + range.end, a, range.end);
+      v.range = range;
+    }
+    const st = v.stats;
+    events.push({c,input:[id,v.calledCount || 0,st?.total || 0,st?.numeric || 0,st?.store || 0,st?.cmp || 0]});
+  }
+  machine.execute(stage.body, events);
+  for (const {c,out} of events) {
+    const st = c.value.stats;
+    if (out[1]) addReason(c, 'popular', out[1], {n:c.value.calledCount,complete:!ctx.program.callsCapped}, kind);
+    if (!st) continue;
+    const complete = st.covered !== false;
+    if (out[2]) addReason(c, 'numeric', out[2], {mul:st.mul,div:st.div,fmul:st.fmul,farith:st.farith,complete}, kind);
+    if (out[3]) addReason(c, 'store', out[3], {n:st.store,complete}, kind);
+    if (out[4]) addReason(c, 'compare', out[4], {n:st.cmp,complete}, kind);
+    if (out[5]) addReason(c, 'size-penalty', out[5], {n:st.total,complete}, kind);
+  }
+}
+
+function finalize(ctx, machine, limit) {
+  const {ids, slots} = machine.execute(stage.final);
+  const values = [];
+  for (const id of ids) {
+    const c = machine.rows[id], v = c.value;
+    const stats = machine.read(c);
+    v.score = stats.score;
+    v.confidence = stats.confidence;
+    v.stars = stats.stars;
+    for (const {reason,extra} of c.reasons) {
+      if ((stats.flags & 128) && reason.code === 'string-ref') reason.points = extra;
+      v.reasons.push(reason);
+    }
+    values.push(v);
+  }
+  const semanticCandidates = values.slice(0, limit);
+  const events = [];
+  if (typeof ctx.program?.statsOf === 'function' && slots.length) {
+    const entries = Array.from(slots, slot => {
+      const addr = values[slot].addr;
+      return {addr,range:ctx.range(addr,addr)};
+    });
+    const ends = ctx.windows(entries);
+    for (const [i,slot] of slots.entries()) {
+      const c = values[slot], a=c.addr, end=ends[i];
+      const stats = end ? ctx.stats(a + ':' + end, a, end) : null;
+      events.push({slot,c,input:[ids[slot],+(stats?.covered === true),stats?.ret || 0,stats?.numeric || 0,stats?.load || 0,stats?.store || 0]});
+    }
+  }
+  if (events.length) {
+    machine.execute(stage.ties, events);
+    for (const {slot,out} of events) {
+      if (!out[2]) continue;
+      const source = events[out[2] - 1];
+      values[slot] = source.out[1] === 2 ? {...source.c,bodyHint:'numeric-store'} : source.c;
+    }
+  }
+  const candidates = values.slice(0, limit);
+  sortReasons(Array.from(new Set([...semanticCandidates,...candidates].map(c => c.reasons)), reasons => ({reasons})));
+  return {candidates, semanticCandidates, total:ids.length};
+}
+
+export function rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind) {
+  if (isAutoGoal(goal)) bindAutoGoal(goal, ctx.lookups.forGoal(goal));
+  const notes = [];
+  if (!ctx.program) notes.push('no-program-index');
+  const flags = goalFlags(goal, ctx.program, presetScopeLexicon.values.has(goal.id));
+  const machine = scoreMachine(flags, limit);
+  const labels = collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, reasonKind);
+  const resolve = resolver(ctx, goal.id, machine, reasonKind);
+  resolve.classify(machine.rows);
+  if (ctx.program) {
+    resolve.graph(notes);
+    body(ctx, machine, reasonKind);
+  }
+  return {
+    ...finalize(ctx, machine, limit), matchedStrings:labels.all.map(r => r.item),
+    matchedStringsComplete:!labels.capped, notes, leadSampling:null,
+  };
+}
