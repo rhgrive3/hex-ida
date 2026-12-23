@@ -419,6 +419,11 @@
       }
     },
     {
+      "path": "tests/audit-track-01-data-loss.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-track-1.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
