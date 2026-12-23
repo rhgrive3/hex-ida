@@ -130,9 +130,9 @@ static void test_nonstandard_callees() {
   // The same with X19 and X20 exchanged at the reload.
   CHECK(nothing_proven(prove({0xA9BF4FF4u, 0xAA0103F3u, 0xAA1303E0u, 0xA8C153F3u, 0xD65F03C0u})));
   // REG-CALLEE-READS-TRAP: cbz w0,+8; ret; str w1,[x20]; brk #0 needs X20 on
-  // its own path. Behind a call that does not return the read is not ours.
+  // its own path. So does the same read behind a call to `ret`, which returns.
   CHECK(nothing_proven(prove({0x34000040u, 0xD65F03C0u, 0xB9000281u, 0xD4200000u})));
-  CHECK(prove({0x34000040u, 0xD65F03C0u, bl(2u, 5u), 0xB9000281u, 0xD4200000u, 0xD65F03C0u}).never_reads_gp(2u));
+  CHECK(nothing_proven(prove({0x34000040u, 0xD65F03C0u, bl(2u, 5u), 0xB9000281u, 0xD4200000u, 0xD65F03C0u})));
   // An outlined `ldr x0,[x29,#16]; ret` reads the stack arguments of its caller.
   CHECK(prove({0xA9BF7BFDu, 0x910003FDu, bl(2u, 5u), 0xA8C17BFDu, 0xD65F03C0u, 0xF9400BA0u, 0xD65F03C0u}).stack);
 }

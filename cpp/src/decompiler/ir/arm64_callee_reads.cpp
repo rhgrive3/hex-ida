@@ -286,7 +286,8 @@ struct BodyWalk {
 
   // Registers that no prototype passes mark a fragment. After a call that
   // does not return, a landing pad (`mov x0,x20; bl _Unwind_Resume`) seems to read
-  // them too, so with a proper return only blocks leading to it are asked.
+  // them too, so with a proper return only blocks leading to it or to a trap
+  // are asked.
   uint64_t unpassed_reads() {
     if (exit_conforms) {
       for (bool changed = true; changed;) {
@@ -558,7 +559,6 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
     bw.current = l;
     const uint64_t reads_before = bw.reads;
     bw.reads = 0u;
-    bool called = false;
     for (uint64_t pc = bw.leaders[l].pc;; pc += 4u) {
       if (pc != bw.leaders[l].pc && bw.find(pc, false) != UINT32_MAX) {
         bw.flow(pc, s);
@@ -569,9 +569,9 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
       if (++c.steps > kMaxTotalSteps || !fetch(c, pc, &w) || !decode_arm64_word(w, pc, pc, 1u, &d)) return false;
       if (d.kind == DEC_TRAP) {
         // REG-CALLEE-READS-TRAP: `cbz w0,L; ret; L: str w1,[x20]; brk` needs
-        // X20 from its caller. Only a trap behind a call that does not return
-        // is outside the function's own paths.
-        if (!called) bw.leaders[l].returns = true;
+        // X20 from its caller. So does `bl g; str w1,[x20]; brk`: an earlier
+        // call in the block is no proof that the trap is not reached.
+        bw.leaders[l].returns = true;
         break;
       }
       if (is_return(d)) {
@@ -594,7 +594,6 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         // the caller goes on reading its own arguments from them.
         bw.reads |= (kPassed | arm64_reg_effects(w, d).reads) & ~s.written;
         bw.unknown_callee(s);
-        called = true;
         continue;
       }
       if (d.kind == DEC_BL) {
@@ -602,7 +601,6 @@ bool analyze_body(Ctx& c, uint32_t self, Node* result) {
         if (n == UINT32_MAX || c.edge_count == kMaxEdges) return false;
         c.edges[c.edge_count++] = Edge{n, self};
         bw.apply_callee(s, c.nodes[n]);
-        called = true;
         continue;
       }
       if (d.kind == DEC_B || d.kind == DEC_B_TAIL) {
