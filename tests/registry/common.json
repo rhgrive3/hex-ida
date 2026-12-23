@@ -19748,6 +19748,11 @@
       "path": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-t05-loaders.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }
