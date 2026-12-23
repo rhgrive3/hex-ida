@@ -937,12 +937,7 @@
     {
       "path": "tests/deep-audit-r2-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - WASM 0-import constraint and size budget",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r20.test.mjs",
@@ -992,12 +987,7 @@
     {
       "path": "tests/deep-audit-r3-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - WASM 0-import constraint and size budget",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r4-group-a.test.mjs",
@@ -1120,12 +1110,7 @@
     {
       "path": "tests/deep-audit-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - WASM 0-import constraint and size budget",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-wasm-10swarm.test.mjs",

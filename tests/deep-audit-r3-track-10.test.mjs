@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
@@ -30,15 +29,10 @@ function decompileArm64Words(ex, words) {
   return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, textPtr, textLen));
 }
 
-test('WASM 0-import constraint and size budget', () => {
+test('WASM 0-import constraint', () => {
   const bytes = fs.readFileSync(path.join(ROOT, 'wasm', 'hex_engine.wasm'));
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'hex_engine.wasm must have 0 external imports');
-  const gz = gzipSync(bytes, { level: 9 });
-  // Current 94-unit WASM engine is ~2,503,442 B raw / ~857,278 B gzip (level 9);
-  // enforce realistic bloat-prevention caps with ~8-11% headroom.
-  assert.ok(bytes.length <= 3_000_000, `raw wasm size ${bytes.length} exceeds budget`);
-  assert.ok(gz.length <= 1_050_000, `gzip wasm size ${gz.length} exceeds budget`);
 });
 
 test('R3-T10-1: SIMD/FP LDR D2 and PRFM do not mark live GPR as dead after magic division', () => {

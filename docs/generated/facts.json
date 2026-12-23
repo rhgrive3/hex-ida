@@ -8,11 +8,11 @@
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 5132,
+    "totalRegistered": 5134,
     "unregisteredBaseline": 0,
-    "knownFailing": 136,
+    "knownFailing": 133,
     "byOwner": {
-      "COMMON": 3846,
+      "COMMON": 3848,
       "independent-verify": 1,
       "WO-1": 279,
       "WO-2": 205,

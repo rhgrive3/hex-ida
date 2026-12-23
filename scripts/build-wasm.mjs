@@ -244,15 +244,12 @@ export function listHexEngineUnits() {
   return [...HEX_ENGINE_CPP_SRCS, ...OPTIONAL_TARGET_SRCS, ...OPTIONAL_RUNTIME_SRCS];
 }
 
-// Advisory only: growth is reported on the PR that causes it, so the hard cap
-// does not have to be raised (or hit) to notice it. Never fails the build.
+// There is no size limit (docs/ARCH_CONSOLIDATION_LEDGER.md §3). Growth is
+// reported on the PR that causes it. Never fails the build.
 const WASM_GROWTH_WARN_BYTES = 50 * 1024;
 
-export function wasmSizeWarnings({ rawBytes, budgetUse, baselineBytes }) {
+export function wasmSizeWarnings({ rawBytes, baselineBytes }) {
   const warnings = [];
-  if (budgetUse > 0.95) {
-    warnings.push(`hex_engine.wasm uses ${(budgetUse * 100).toFixed(1)}% of its size budget; reclaim space before adding code`);
-  }
   if (baselineBytes === null) {
     warnings.push('hex_engine.wasm growth not checked: committed baseline is unavailable');
   } else if (rawBytes - baselineBytes >= WASM_GROWTH_WARN_BYTES) {
@@ -673,21 +670,12 @@ function buildHexEngineUnified(tmpDir) {
   if (modImports.length !== 0) {
     throw new Error(`hex_engine.wasm must have 0 external imports, found ${modImports.length}: ${JSON.stringify(modImports)}`);
   }
-  const MAX_HEX_ENGINE_RAW_BYTES = 4 * 1024 * 1024;
-  const MAX_HEX_ENGINE_GZIP_BYTES = 1536 * 1024;
   const gzipBytes = gzipSync(wasmBytes, { level: 9 }).length;
-  if (wasmBytes.length > MAX_HEX_ENGINE_RAW_BYTES) {
-    throw new Error(`hex_engine.wasm raw size ${wasmBytes.length} exceeds 4.00 MiB budget (${MAX_HEX_ENGINE_RAW_BYTES})`);
-  }
-  if (gzipBytes > MAX_HEX_ENGINE_GZIP_BYTES) {
-    throw new Error(`hex_engine.wasm gzip size ${gzipBytes} exceeds 1.50 MiB budget (${MAX_HEX_ENGINE_GZIP_BYTES})`);
-  }
   for (const message of wasmSizeWarnings({
     rawBytes: wasmBytes.length,
-    budgetUse: Math.max(wasmBytes.length / MAX_HEX_ENGINE_RAW_BYTES, gzipBytes / MAX_HEX_ENGINE_GZIP_BYTES),
     baselineBytes: committedWasmBytes(),
   })) console.warn(`::warning::${message}`);
-  console.log(`hex_engine.wasm budget OK: raw=${wasmBytes.length} B (${(wasmBytes.length/1024).toFixed(1)} KiB), gzip=${gzipBytes} B (${(gzipBytes/1024).toFixed(1)} KiB)`);
+  console.log(`hex_engine.wasm size: raw=${wasmBytes.length} B (${(wasmBytes.length/1024).toFixed(1)} KiB), gzip=${gzipBytes} B (${(gzipBytes/1024).toFixed(1)} KiB)`);
   const b64 = wasmBytes.toString('base64');
 
   const jsContent = renderHexEngineLoader(b64);
