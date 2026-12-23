@@ -1,0 +1,1909 @@
+diff -ru cpp/src/decompiler/ir/ir_c_backend.cpp cpp/src/decompiler/ir/ir_c_backend.cpp
+--- cpp/src/decompiler/ir/ir_c_backend.cpp	2026-12-23 03:46:09.538898270 +0000
++++ cpp/src/decompiler/ir/ir_c_backend.cpp	2026-12-23 03:59:38.115331656 +0000
+@@ -1,3 +1,5 @@
++#include "hextr.hpp"
++#line 1 "cpp/src/decompiler/ir/ir_c_backend.cpp"
+ #include "decompiler/ir/ir_subscript.hpp"
+ #include "decompiler/ir/ir_c_backend.hpp"
+ #include "decompiler/ir/ir_ctype_bridge.hpp"
+@@ -948,7 +950,7 @@
+                       insts[idx].reg_class != REG_CLASS_MEM &&
+                       !(insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP && has_sp_off && has_sp_off[idx] != 0u));
+         }
+-        if (!declared && undeclared_ref_count) ++*undeclared_ref_count;
++        if (!declared && undeclared_ref_count) (hextr("be.undeclared_ref_count",951),++*undeclared_ref_count);
+         return builder->make_var(hex::StringView(ve->final_name, ve->final_name_len), ty, addr, blk);
+       }
+     }
+@@ -986,7 +988,7 @@
+     }
+     if ((insts[idx].reg_class == REG_CLASS_FLAGS && (!materialized || materialized[idx] == 0u)) ||
+         insts[idx].reg_class == REG_CLASS_MEM) {
+-      if (undeclared_ref_count) ++*undeclared_ref_count;
++      if (undeclared_ref_count) (hextr("be.undeclared_ref_count",989),++*undeclared_ref_count);
+     } else if (referenced_unnamed && materialized && materialized[idx] != 0u &&
+                insts[idx].dead == 0u && insts[idx].op != OP_PARAM &&
+                insts[idx].op != OP_CALLEE_SAVED &&
+@@ -994,7 +996,7 @@
+       // Only declare a temporary when Stage 4 has a definition for it.
+       referenced_unnamed[idx] = 1u;
+     } else if (undeclared_ref_count) {
+-      ++*undeclared_ref_count;
++      (hextr("be.undeclared_ref_count",997),++*undeclared_ref_count);
+     }
+     char buf[32];
+     const uint32_t n = format_unique_temp_name(name_table, idx, buf, sizeof(buf));
+@@ -1163,7 +1165,7 @@
+     if (e->type.kind == CTYPE_FLOAT) {
+       const uint8_t bits = e->type.width_bits;
+       if (bits != 32u && bits != 64u) {
+-        if (unhandled_op_count) ++*unhandled_op_count;
++        if (unhandled_op_count) (hextr("be.unhandled_op_count",1166),++*unhandled_op_count);
+         return e;
+       }
+       // Use the existing same-width, single-evaluation representation cast.
+@@ -1971,7 +1973,7 @@
+     const uint64_t pc = ins.pc;
+     const uint32_t blk = ins.block;
+     const CType ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
+-    if (unhandled_op_count) ++*unhandled_op_count;
++    if (unhandled_op_count) (hextr("be.unhandled_op_count",1974),++*unhandled_op_count);
+     auto diag_operand = [&](uint32_t raw_id) -> CExpr* {
+       if (depth + 1u >= kMaxExprBuildDepth ||
+           !atomic_cas_operand_valid(insts, inst_count, idx, raw_id, /*require_gp_or_sp=*/false)) {
+@@ -2061,7 +2063,7 @@
+     // transaction, not another load; its address names the second byte lane.
+     // Keep the decoder sub-op (including acquire/release), access size and
+     // both store values. The validation gate rejects this as executable C.
+-    if (unhandled_op_count) ++*unhandled_op_count;
++    if (unhandled_op_count) (hextr("be.unhandled_op_count",2064),++*unhandled_op_count);
+     const bool pair_load = ins.subop == ATOMIC_LDXP || ins.subop == ATOMIC_LDAXP;
+     const bool pair_store = ins.subop == ATOMIC_STXP || ins.subop == ATOMIC_STLXP;
+     // IDs denote static SSA provenance, not synthetic reservations. A load
+@@ -2352,7 +2354,7 @@
+     CExpr* call = lower_call(idx, depth, site, stack_unknown || simd_unknown || result_unknown,
+                              &narrowed_wide_simd);
+     auto record_gap = [&](uint8_t flag) {
+-      if (unknown_arg_count) ++*unknown_arg_count;
++      if (unknown_arg_count) (hextr("be.unknown_arg_count",2355),++*unknown_arg_count);
+       if (call && call->kind == CEXPR_CALL) {
+         call->flags |= flag;
+         if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+@@ -2636,12 +2638,12 @@
+         }
+       }
+     }
+-    if (capture && unhandled_op_count) ++*unhandled_op_count;
+-    if (result_unknown) record_gap(kCExprFlagUnknownIndirectResult);
++    if (capture && unhandled_op_count) (hextr("be.unhandled_op_count",2639),++*unhandled_op_count);
++    {auto T=insts[idx].op==OP_ICALL||insts[idx].subop==1u?0ull:(unsigned long long)insts[idx].imm; if(result_unknown)hexgap("x8",T,insts[idx].pc,8); if(stack_unknown)hexgap(site->outgoing_frame_bytes&&!site->unprototyped_stack_args_unknown?"frame":"stack",T,insts[idx].pc,-1); if(simd_unknown||narrowed_wide_simd)hexgap("simd",T,insts[idx].pc,-1);}    if (result_unknown) record_gap(kCExprFlagUnknownIndirectResult);
+     if (stack_unknown) record_gap(kCExprFlagUnknownStackArgs);
+     // #10016 (test_display_narrowed_unprototyped_wide_simd_arg): also annotate
+     // unprototyped calls whose 128-bit vector arg narrowed during C lowering.
+-    if (simd_unknown || narrowed_wide_simd) record_gap(kCExprFlagUnknownSimdArg);
++    if ((simd_unknown || narrowed_wide_simd) && !((insts[idx].op==OP_CALL||(insts[idx].op==OP_TAILCALL&&insts[idx].subop!=1u))&&hexnot(insts[idx].imm,0x1fe00u))) record_gap(kCExprFlagUnknownSimdArg);
+     return call;
+   }
+ 
+@@ -2666,7 +2668,7 @@
+          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
+         !objc_args_unknown) {
+       auto unknown_objc_call = [&]() {
+-        if (unknown_arg_count) ++*unknown_arg_count;
++        if (unknown_arg_count) (hextr("be.unknown_arg_count",2669),++*unknown_arg_count);
+         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
+       };
+       // The selector proves a name and arity, not missing operand values,
+@@ -2802,12 +2804,12 @@
+       if (((site->abi.uses_x8_sret || site->abi.ret.kind == RetKind::SRET_X8) && !sret_lowered) ||
+           (!ret_handled_by_plan &&
+            (site->abi.ret.kind == RetKind::HFA_HVA || site->abi.ret.is_aggregate))) {
+-        if (unhandled_op_count) ++*unhandled_op_count;
++        if (unhandled_op_count) (hextr("be.unhandled_op_count",2805),++*unhandled_op_count);
+       }
+     }
+     if (site && site->has_arg_proto()) {
+       bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
+-      if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
++      if (saw_partial && unknown_arg_count) (hextr("be.unknown_arg_count",2810),++*unknown_arg_count);
+       uint32_t bound_pieces = 0u;
+       if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
+         ++bound_pieces;
+@@ -2821,7 +2823,7 @@
+         if (b.is_hfa || b.is_hva || b.is_aggregate) {
+           // Passing a scalar/pointer or an undefined pack helper in place of
+           // a by-value aggregate does not preserve the callee's ABI.
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",2824),++*unhandled_op_count);
+         }
+         const bool is_stack = (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK);
+         if (is_stack) {
+@@ -2838,7 +2840,7 @@
+           const uint32_t val_id = site->arg_value_ids[a];
+           if (val_id == kNoVal || val_id >= inst_count) {
+             arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
+-            if (unknown_arg_count) ++*unknown_arg_count;
++            if (unknown_arg_count) (hextr("be.unknown_arg_count",2841),++*unknown_arg_count);
+             saw_partial = true;
+           } else if (b.reg_count == 1u && b.regs[0].bank == hex::abi::RegBank::FP &&
+                      vec128_wide && follow_copies(insts, inst_count, val_id) < inst_count &&
+@@ -2852,7 +2854,7 @@
+               arg_buf[argc++] = builder->make_bit_cast(
+                   vector_ty, vec_u128_operand(val_id, ins.pc, ins.block, depth + 1u), ins.pc, ins.block);
+             } else {
+-              if (unknown_arg_count) ++*unknown_arg_count;
++              if (unknown_arg_count) (hextr("be.unknown_arg_count",2855),++*unknown_arg_count);
+               arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
+             }
+           } else {
+@@ -2879,7 +2881,7 @@
+           const uint32_t hi_id = site->arg_piece_value_ids[a][1];
+           if (lo_id == kNoVal || lo_id >= inst_count || hi_id == kNoVal || hi_id >= inst_count) {
+             arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
+-            if (unknown_arg_count) ++*unknown_arg_count;
++            if (unknown_arg_count) (hextr("be.unknown_arg_count",2882),++*unknown_arg_count);
+             saw_partial = true;
+           } else {
+             CExpr* lo_u64 = builder->make_cast(CType::u(64u), build_val_expr(lo_id, depth + 1u), ins.pc, ins.block);
+@@ -2903,7 +2905,7 @@
+             const uint32_t pid = site->arg_piece_value_ids[a][p];
+             if (pid == kNoVal || pid >= inst_count) {
+               p_exprs[p] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
+-              if (unknown_arg_count) ++*unknown_arg_count;
++              if (unknown_arg_count) (hextr("be.unknown_arg_count",2906),++*unknown_arg_count);
+               saw_partial = true;
+             } else {
+               p_exprs[p] = build_val_expr(pid, depth + 1u);
+@@ -2922,7 +2924,7 @@
+           // A multi-piece aggregate is still one source-language argument.
+           // Until reconstruction is proven, do not flatten it into separate C arguments.
+           arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
+-          if (unknown_arg_count) ++*unknown_arg_count;
++          if (unknown_arg_count) (hextr("be.unknown_arg_count",2925),++*unknown_arg_count);
+           saw_partial = true;
+         }
+       }
+@@ -3061,8 +3063,9 @@
+                 label = unknown_fp_label(later_fp_width);
+               }
+             }
+-            arg_buf[argc++] = builder->make_var(label, hole_type, ins.pc, ins.block);
+-            if (unknown_arg_count) ++*unknown_arg_count;
++            if((self_gp_slot||has_later_gp)&&k<8u&&(ins.op==OP_CALL||(ins.op==OP_TAILCALL&&ins.subop!=1u))&&hexnot(ins.imm,1u<<k)){arg_buf[argc++]=builder->make_const_int(0u,CType::u(64u),false,false,ins.pc,ins.block);continue;}
++            hexgap((self_gp_slot||has_later_gp)?"hole":"fphole",ins.op==OP_ICALL?0ull:(unsigned long long)ins.imm,ins.pc,(int)k);            arg_buf[argc++] = builder->make_var(label, hole_type, ins.pc, ins.block);
++            if (unknown_arg_count) (hextr("be.unknown_arg_count",3065),++*unknown_arg_count);
+             if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+             if (!counted_guessed && guessed_call_count) {
+               ++(*guessed_call_count);
+@@ -3209,7 +3212,7 @@
+             value = required_cast(CType::u(32u), value, ins.pc, ins.block);
+             if (!value) {
+               variadic_fixed_invalid = true;
+-              if (unknown_arg_count) ++*unknown_arg_count;
++              if (unknown_arg_count) (hextr("be.unknown_arg_count",3212),++*unknown_arg_count);
+               continue;
+             }
+           }
+@@ -3247,7 +3250,7 @@
+         }
+         if (!target.is_known() || !value) {
+           variadic_fixed_invalid = true;
+-          if (unknown_arg_count) ++*unknown_arg_count;
++          if (unknown_arg_count) (hextr("be.unknown_arg_count",3250),++*unknown_arg_count);
+           continue;
+         }
+         if (!target.equals(value->type)) {
+@@ -3256,7 +3259,7 @@
+         arg_buf[i] = value;
+         if (!value) {
+           variadic_fixed_invalid = true;
+-          if (unknown_arg_count) ++*unknown_arg_count;
++          if (unknown_arg_count) (hextr("be.unknown_arg_count",3259),++*unknown_arg_count);
+         }
+       }
+     }
+@@ -3333,12 +3336,12 @@
+             if (display_abi_gaps && !has_unknown_arg_type && out_narrowed_wide_simd) {
+               *out_narrowed_wide_simd = true;
+             } else if (unknown_arg_count) {
+-              ++*unknown_arg_count;
++              (hextr("be.unknown_arg_count",3336),++*unknown_arg_count);
+             }
+           }
+         }
+         if ((has_f32_arg || has_wide128_arg) && unknown_arg_count && has_unknown_arg_type) {
+-          ++*unknown_arg_count;
++          (hextr("be.unknown_arg_count",3341),++*unknown_arg_count);
+         }
+       }
+       if (known_variadic || known_scalar_proto) {
+@@ -3358,7 +3361,7 @@
+           // cannot be constructed (short fixed args, 0 fixed params, unknown
+           // fixed arg type, or OOM).
+           fail_closed_unproto_decl = true;
+-          if (unknown_arg_count) ++*unknown_arg_count;
++          if (unknown_arg_count) (hextr("be.unknown_arg_count",3361),++*unknown_arg_count);
+         }
+       } else if ((has_f32_arg || has_scalar128_arg ||
+                   ((!site || !site->has_arg_proto()) && has_wide128_arg)) &&
+@@ -3369,7 +3372,7 @@
+         need_typed_unproto_cast = true;
+       } else if (site && site->has_arg_proto() && (has_f32_arg || has_scalar128_arg) && has_unknown_arg_type) {
+         fail_closed_unproto_decl = true;
+-        if (unknown_arg_count) ++*unknown_arg_count;
++        if (unknown_arg_count) (hextr("be.unknown_arg_count",3372),++*unknown_arg_count);
+       }
+     }
+ 
+@@ -3399,7 +3402,7 @@
+ 
+     if (self_call && name_table && name_table->func_name_len > 0u) {
+       if (self_arity) {
+-        if (*self_arity != kNoVal && *self_arity != argc && unknown_arg_count) ++*unknown_arg_count;
++        if (*self_arity != kNoVal && *self_arity != argc && unknown_arg_count) (hextr("be.unknown_arg_count",3402),++*unknown_arg_count);
+         *self_arity = argc;
+       }
+       if (self_fp_widths) {
+@@ -3423,7 +3426,7 @@
+           if (display_abi_gaps && (!site || !site->has_arg_proto())) {
+             ++deferred_display_self_unk;
+           } else if (unknown_arg_count) {
+-            ++*unknown_arg_count;
++            (hextr("be.unknown_arg_count",3426),++*unknown_arg_count);
+           }
+         } else {
+           for (uint32_t k = 0u; k < self_fp; ++k) {
+@@ -3509,7 +3512,7 @@
+             if (arg_buf[i]) continue;
+           }
+           fail_closed_unproto_decl = true;
+-          if (unknown_arg_count) ++*unknown_arg_count;
++          if (unknown_arg_count) (hextr("be.unknown_arg_count",3512),++*unknown_arg_count);
+         }
+       }
+     }
+@@ -3692,7 +3695,7 @@
+     if (id == kNoVal || !is_flags_value(id) || depth >= kMaxExprBuildDepth ||
+         insts[id].op == OP_PARAM || insts[id].op == OP_CALLEE_SAVED ||
+         insts[id].op == OP_CALL_CLOBBER) {
+-      if (unhandled_op_count) ++*unhandled_op_count;
++      if (unhandled_op_count) (hextr("be.unhandled_op_count",3695),++*unhandled_op_count);
+       return constant(0u);
+     }
+     // REG-ADDS-W-GE (#10101): search uses ADDS W; CINC LT; ASR.
+@@ -3752,7 +3755,7 @@
+     if (ins.src0 == kNoVal || ins.src0 >= inst_count ||
+         ins.src1 == kNoVal || ins.src1 >= inst_count ||
+         (ins.width != 32u && ins.width != 64u)) {
+-      if (unhandled_op_count) ++*unhandled_op_count;
++      if (unhandled_op_count) (hextr("be.unhandled_op_count",3755),++*unhandled_op_count);
+       return constant(0u);
+     }
+     CExpr* a = (ins.op == OP_FP_CMP) ? fp_scalar_operand(ins.src0, ins.width, pc, blk, depth)
+@@ -4339,7 +4342,7 @@
+         const uint8_t gp_bits = static_cast<uint8_t>(ins.imm);
+         if ((gp_bits != 32u && gp_bits != 64u) ||
+             (ins.width != 32u && ins.width != 64u) || ins.subop > gp_bits) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",4342),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         CExpr* src = build_gp_input_for_fp(ins.src0, gp_bits, pc, blk, depth + 1u);
+@@ -4370,14 +4373,14 @@
+               builder->make_cast(CType::f(static_cast<uint8_t>(ins.imm)),
+                                  fp_scalar_operand(ins.src0, static_cast<uint8_t>(ins.imm), pc, blk, depth), pc, blk), pc, blk);
+         }
+-        if (unhandled_op_count) ++*unhandled_op_count;
++        if (unhandled_op_count) (hextr("be.unhandled_op_count",4373),++*unhandled_op_count);
+         return make_var_for_inst(idx, pc, blk);
+ 
+       case OP_FP_FCVTZS:
+       case OP_FP_FCVTZU: {
+         if ((ins.imm != 32u && ins.imm != 64u) ||
+             (ins.width != 32u && ins.width != 64u) || ins.subop > 4u) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",4380),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         if (uses_arm64_fp_to_int) *uses_arm64_fp_to_int = true;
+@@ -4415,7 +4418,7 @@
+           if (ins.width == 32u || ins.width == 64u) {
+             return builder->make_const_float_bits(ins.imm, ins.width == 32u, pc, blk);
+           }
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",4418),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         if (ins.subop == FP_MOV_REG) {
+@@ -4425,7 +4428,7 @@
+         const bool to_fp = (ins.subop == FP_MOV_FROM_GP);
+         const uint8_t fp_bits = to_fp ? ins.width : static_cast<uint8_t>(ins.imm);
+         if ((fp_bits != 32u && fp_bits != 64u) || fp_bits != ins.width) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",4428),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         CExpr* src = to_fp ? build_gp_input_for_fp(ins.src0, fp_bits, pc, blk, depth + 1u)
+@@ -4463,7 +4466,7 @@
+         const uint32_t imm = follow_copies(insts, inst_count, ins.src2);
+         if (cmp == kNoVal || cmp >= inst_count || !is_flags_value(cmp) ||
+             imm == kNoVal || imm >= inst_count || insts[imm].op != OP_CONST) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",4466),++*unhandled_op_count);
+           return builder->make_const_int(0ULL, u32, false, false, pc, blk);
+         }
+         CExpr* cond = build_nzcv_condition(ins.src0, ins.subop, pc, blk, depth + 1u);
+@@ -4474,7 +4477,7 @@
+ 
+       case OP_MULH: {
+         if (ins.width != 64u || (ins.subop != 1u && ins.subop != 2u)) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",4477),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         const bool is_signed = ins.subop == 2u;
+@@ -4748,7 +4751,7 @@
+               shift % element != 0u || shift + element > raw_width ||
+               raw >= inst_count || insts[raw].dead || insts[raw].reg_class != REG_CLASS_GP ||
+               (insts[raw].op != OP_PARAM && insts[raw].op != OP_CONST)) {
+-            if (unhandled_op_count) ++*unhandled_op_count;
++            if (unhandled_op_count) (hextr("be.unhandled_op_count",4751),++*unhandled_op_count);
+             return make_var_for_inst(idx, pc, blk);
+           }
+           const CType u64 = CType::u(64u);
+@@ -5143,7 +5146,7 @@
+           CExpr* args[6] = {ku32(top), ku32(sz_log2), ku32(q), as_u128(ins.src0), as_u128(ins.src1), as_u128(ins.src2)};
+           return builder->make_call(hex::StringView("__hex_neon_tail_binop", 21u), args, 6u, u128, pc, blk);
+         }
+-        if (ins.op == OP_NEON_INTRINSIC && unhandled_op_count) ++*unhandled_op_count;
++        if (ins.op == OP_NEON_INTRINSIC && unhandled_op_count) (hextr("be.unhandled_op_count",5146),++*unhandled_op_count);
+         // No portable C operator: emit a named intrinsic. The first argument is the
+         // decoder sub-op so the exact instruction stays recoverable from the text.
+         const char* fn = (ins.op == OP_NEON_INTRINSIC) ? "__hex_neon_op"
+@@ -5167,7 +5170,7 @@
+         const uint32_t sid = follow_copies(insts, inst_count, ins.src1);
+         if (ins.reg_class != REG_CLASS_GP || (w != 32u && w != 64u) ||
+             follow_copies(insts, inst_count, ins.src0) >= inst_count || sid >= inst_count) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",5170),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         const CType uty = CType::u(w);
+@@ -5189,7 +5192,7 @@
+                     insts[id].op == OP_CONST || insts[id].op == OP_ADDR_GLOBAL);
+           };
+           if (!stable(value_id) || !stable(sid)) {
+-            if (unhandled_op_count) ++*unhandled_op_count;
++            if (unhandled_op_count) (hextr("be.unhandled_op_count",5192),++*unhandled_op_count);
+             return make_var_for_inst(idx, pc, blk);
+           }
+           const auto k = [&](uint64_t n) {
+@@ -5240,7 +5243,7 @@
+               (rev32 && w != 64u) || src >= inst_count || insts[src].dead != 0u ||
+               (repeated && (!materialized || materialized[src] == 0u) &&
+                insts[src].op != OP_CONST && insts[src].op != OP_ADDR_GLOBAL)) {
+-            if (unhandled_op_count) ++*unhandled_op_count;
++            if (unhandled_op_count) (hextr("be.unhandled_op_count",5243),++*unhandled_op_count);
+             return make_var_for_inst(idx, pc, blk);
+           }
+           const CType word = CType::u(w);
+@@ -5322,7 +5325,7 @@
+           return required_cast(u64, bin(CBIN_BIT_OR, swap(v), top, u64), pc, blk);
+         }
+         if (ins.op != OP_REV) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",5325),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         {
+@@ -5330,7 +5333,7 @@
+           const uint32_t src = follow_copies(insts, inst_count, ins.src0);
+           if (ins.op != OP_REV || ins.subop != BITOP_REV || ins.reg_class != REG_CLASS_GP ||
+               (w != 32u && w != 64u) || src >= inst_count || insts[src].dead != 0u) {
+-            if (unhandled_op_count) ++*unhandled_op_count;
++            if (unhandled_op_count) (hextr("be.unhandled_op_count",5333),++*unhandled_op_count);
+             return make_var_for_inst(idx, pc, blk);
+           }
+           const CType word = CType::u(w);
+@@ -5364,7 +5367,7 @@
+         if (ins.reg_class != REG_CLASS_GP || (w != 32u && w != 64u) ||
+             ins.imm > 0xFFFFu || r >= w || s >= w ||
+             ins.src0 >= inst_count || ins.src1 >= inst_count) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",5367),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         const bool wrap = r > s;
+@@ -5414,7 +5417,7 @@
+           case FP_RINTN:
+           case FP_RINTI: fn = f32 ? "nearbyintf" : "nearbyint"; break;
+           default:
+-            if (unhandled_op_count) ++*unhandled_op_count;
++            if (unhandled_op_count) (hextr("be.unhandled_op_count",5417),++*unhandled_op_count);
+             return make_var_for_inst(idx, pc, blk);
+         }
+         if (uses_math_header) *uses_math_header = true;
+@@ -5527,12 +5530,13 @@
+         const auto* site = direct_wide_return(ins.src0);
+         if (!site || site->ret_value_ids[1] != idx || ins.subop != CLOBBER_FULL ||
+             ins.reg_class != REG_CLASS_GP || ins.imm != 1u || ins.width != 64u) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          hexgap(ins.reg_class==REG_CLASS_GP?"clobGP":ins.reg_class==REG_CLASS_VEC?"clobV":"clobF",ins.src0<inst_count&&insts[ins.src0].op==OP_CALL?(unsigned long long)insts[ins.src0].imm:0ull,ins.src0<inst_count?insts[ins.src0].pc:0,(int)ins.imm);
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",5530),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         CExpr* whole = make_var_for_inst(ins.src0, pc, blk);
+         if (!is_wide_integer(whole)) {
+-          if (unhandled_op_count) ++*unhandled_op_count;
++          if (unhandled_op_count) (hextr("be.unhandled_op_count",5535),++*unhandled_op_count);
+           return make_var_for_inst(idx, pc, blk);
+         }
+         const CType u128 = CType::u(128u);
+@@ -5543,7 +5547,7 @@
+       }
+ 
+       default:
+-        if (unhandled_op_count) ++*unhandled_op_count;
++        if (unhandled_op_count) (hextr("be.unhandled_op_count",5546),++*unhandled_op_count);
+         return make_var_for_inst(idx, pc, blk);
+     }
+   }
+@@ -9060,7 +9064,7 @@
+     if (ins.dead != 0u) continue;
+     // DSB/DMB/ISB are not interchangeable with a portable C fence.
+     // Count the ordered effect even when no C expression consumes its token.
+-    if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_BARRIER) ++res.unhandled_op_count;
++    if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_BARRIER) (hextr("be.unhandled_op_count",9063),++res.unhandled_op_count);
+     if (ins.op == OP_NEON_INTRINSIC) {
+       if (is_lowered_neon_tail_subop(ins.subop)) neon_tail_helpers = true;
+       if (is_lowered_neon_fp_subop(ins.subop)) {
+@@ -9267,7 +9271,7 @@
+     auto check_use = [&](uint32_t raw_id) {
+       if (raw_id >= inst_count) return;
+       const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
+-      if (id < inst_count && vec128_wide[id]) ++res.unhandled_op_count;
++      if (id < inst_count && vec128_wide[id]) (hextr("be.unhandled_op_count",9270),++res.unhandled_op_count);
+     };
+     if (u.op == OP_MEM_STORE &&
+         (mem_bytes_of(u) == 16u || mem_bytes_of(u) == 8u || mem_bytes_of(u) == 4u)) {
+@@ -9297,7 +9301,7 @@
+       if (!(elem == 8u || elem == 16u || elem == 32u || elem == 64u) ||
+           (lane + 1u) * elem > 128u || id >= inst_count ||
+           ((lane + 1u) * elem > 64u && !vec128_wide[id] && !is_lowered_neon_val(id))) {
+-        ++res.unhandled_op_count;
++        (hextr("be.unhandled_op_count",9300),++res.unhandled_op_count);
+       }
+     }
+     if (u.op == OP_NEON_INTRINSIC &&
+@@ -9551,7 +9555,7 @@
+               // With a narrow NEON arm the existing check_use path already
+               // diagnoses the rejected PHI. A purely ordinary PHI needs its
+               // own diagnostic rather than silently truncating the edge.
+-              if (!has_narrow_arm) ++res.unhandled_op_count;
++              if (!has_narrow_arm) (hextr("be.unhandled_op_count",9554),++res.unhandled_op_count);
+             }
+           }
+         }
+@@ -9648,7 +9652,7 @@
+     auto check_term_use = [&](uint32_t raw_id) {
+       if (raw_id >= inst_count) return;
+       const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
+-      if (id < inst_count && vec128_wide[id]) ++res.unhandled_op_count;
++      if (id < inst_count && vec128_wide[id]) (hextr("be.unhandled_op_count",9651),++res.unhandled_op_count);
+     };
+     if (input.block_terms[b].op == TERM_RET) {
+       const uint32_t ret_id = follow_copies(input.insts, inst_count, input.block_terms[b].val);
+@@ -9660,7 +9664,7 @@
+                                rt.custom_name == hex::StringView("hex_vec128_t", 12u)));
+         const bool ret_fp_scalar = !ret_void_chk && rt.ptr_depth == 0u && rt.kind == CTYPE_FLOAT &&
+                                    (rt.width_bits == 32u || rt.width_bits == 64u);
+-        if (!ret_128 && !ret_fp_scalar) ++res.unhandled_op_count;
++        if (!ret_128 && !ret_fp_scalar) (hextr("be.unhandled_op_count",9663),++res.unhandled_op_count);
+       }
+     } else {
+       check_term_use(input.block_terms[b].val);
+@@ -9882,7 +9886,7 @@
+                                 input.hfa_count, &ret_typedef_mask);
+     if (!ret_typedef_mask || !input.fp_returns || config.ret_type.kind != CTYPE_FLOAT ||
+         (width != 32u && width != 64u) || (input.user_ctx && input.user_ctx->has_ret_type())) {
+-      ++res.unhandled_op_count;
++      (hextr("be.unhandled_op_count",9885),++res.unhandled_op_count);
+       return res;
+     }
+     ++extra_call_ret_cap;
+@@ -10023,7 +10027,7 @@
+         if (config.printer.joined_d_count == 4u && x0_live && !gp_mask && fp_mask == 15u &&
+             site && !site->has_proto && !site->ret_only_bound &&
+             input.call_abi->resume_x8_general && config.printer.forward_joined_result) {
+-          if (d4_site != kNoVal) { ++res.unhandled_op_count; return res; }
++          if (d4_site != kNoVal) { (hextr("be.unhandled_op_count",10026),++res.unhandled_op_count); return res; }
+           d4_site = static_cast<uint32_t>(site - input.call_abi->sites);
+           for (uint32_t j = 0; j < 4u; ++j) {
+             const auto id = fp_ids[j];
+@@ -10034,7 +10038,7 @@
+                   save.op == OP_FP_MOV && save.subop == FP_MOV_REG && save.width == 64u &&
+                   save.src0 == id) { saved = true; break; }
+             }
+-            if (!saved || use_counts[id] != 1u) { ++res.unhandled_op_count; return res; }
++            if (!saved || use_counts[id] != 1u) { (hextr("be.unhandled_op_count",10037),++res.unhandled_op_count); return res; }
+             d4_ids[j] = id;
+             materialized[id] = 1u;
+             if (!upgraded_var_types_map.set(scratch_arena, id, CType::f(64u), &upgraded_oom))
+@@ -10243,7 +10247,7 @@
+         if (!orig_q_phi[i]) continue;
+         if (!call_q_phi[i] || !has_res[i]) {
+           call_q_phi[i] = 0u;
+-          if (orig_q_phi[i] == 1u) ++res.unhandled_op_count;
++          if (orig_q_phi[i] == 1u) (hextr("be.unhandled_op_count",10246),++res.unhandled_op_count);
+         } else {
+           call_q_phi[i] = 1u;
+         }
+@@ -10262,7 +10266,7 @@
+         }
+         if (!has_result || !call_q_phi[i]) {
+           call_q_phi[i] = 0u;
+-          ++res.unhandled_op_count;
++          (hextr("be.unhandled_op_count",10265),++res.unhandled_op_count);
+         }
+       }
+     }
+@@ -10469,7 +10473,7 @@
+         input.insts[v].op == OP_CALL_CLOBBER && input.insts[v].reg_class == REG_CLASS_VEC;
+     if (v >= inst_count || (!vec128_wide[v] && !is_lowered_neon_val(v) && !is_u128_ret &&
+                             !is_display_vec128_var && !full_q_join && !is_post_call_q &&
+-                            scalar_load_zero_ext_bits(v) == 0u)) ++res.unhandled_op_count;
++                            scalar_load_zero_ext_bits(v) == 0u)) (hextr("be.unhandled_op_count",10472),++res.unhandled_op_count);
+     q_helpers = true;
+   }
+   // The only consumer has an exact 0/1 comparison plan. Do not emit its
+@@ -10560,7 +10564,7 @@
+       input.call_abi->resume_bytes == frame_size && !private_stack_bytes &&
+       (!recursive_entry || (input.call_abi->resume_x8_general && input.call_abi->resume_no_caller_stack));
+   if (config.printer.joined_d_count == 4u && (!resume_frame || d4_site == kNoVal)) {
+-    ++res.unhandled_op_count;
++    (hextr("be.unhandled_op_count",10563),++res.unhandled_op_count);
+     return res;
+   }
+   if (resume_frame) {
+@@ -10844,7 +10848,7 @@
+     } else if (ins.op == OP_EXCLUSIVE_CLEAR) {
+       // CLREX is an observable monitor effect, not a NOP or a portable C
+       // fence. Keep it explicit in diagnostic text and reject executable C.
+-      ++res.unhandled_op_count;
++      (hextr("be.unhandled_op_count",10847),++res.unhandled_op_count);
+       CExpr* args[2] = {
+           builder.make_const_int(ins.imm, CType::u(32u), false, false, ins.pc, b),
+           builder.make_const_int(i, CType::u(32u), false, false, ins.pc, b)};
+@@ -10861,7 +10865,7 @@
+       } else {
+         // If a value-producing atom could not be materialized, its use
+         // would inline and re-execute the access. Reject that output.
+-        if (ir_op_produces_value(ins) && use_counts[i] != 0u) ++res.unhandled_op_count;
++        if (ir_op_produces_value(ins) && use_counts[i] != 0u) (hextr("be.unhandled_op_count",10864),++res.unhandled_op_count);
+         stmt = builder.make_expr_stmt(expr, ins.pc, b);
+       }
+     } else if (ins.op == OP_ATOMIC_RMW) {
+@@ -10943,7 +10947,7 @@
+         if (materialized[i] != 0u && use_counts[i] != 0u) {
+           stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), expr, CASSIGN_EQ, ins.pc, b);
+         } else {
+-          if (use_counts[i] != 0u) ++res.unhandled_op_count;
++          if (use_counts[i] != 0u) (hextr("be.unhandled_op_count",10946),++res.unhandled_op_count);
+           stmt = builder.make_expr_stmt(expr, ins.pc, b);
+         }
+       }
+@@ -11028,13 +11032,13 @@
+         // Preserve the object representation (including signed zero and NaN
+         // payloads), rather than numerically converting float to integer.
+         if (!value || value->type.ptr_depth != 0u || value->type.width_bits != bits) {
+-          ++res.unhandled_op_count;
++          (hextr("be.unhandled_op_count",11031),++res.unhandled_op_count);
+         } else if (value->type.kind == CTYPE_FLOAT) {
+           value = builder.make_bit_cast(CType::u(bits), value, ins.pc, b);
+         } else if (value->type.kind == CTYPE_UINT || value->type.kind == CTYPE_INT) {
+           value = lctx.required_cast(CType::u(bits), value, ins.pc, b);
+         } else {
+-          ++res.unhandled_op_count;
++          (hextr("be.unhandled_op_count",11037),++res.unhandled_op_count);
+         }
+       }
+       CExpr* args[2] = {
+@@ -11127,11 +11131,11 @@
+         stmt = builder.make_expr_stmt(jump, ins.pc, b);
+         jumpout_used = true;
+       } else {
+-        if (local) ++res.unhandled_op_count;
++        if (local) (hextr("be.unhandled_op_count",11130),++res.unhandled_op_count);
+         CExpr* call_e = lctx.build_call_expr(i, 0u);
+         if (multi_step_frame && frame_tail_step) {
+           if (!call_e || call_e->kind != CEXPR_CALL || !(call_e->flags & kCExprFlagFrameStep))
+-            ++res.unhandled_op_count;
++            (hextr("be.unhandled_op_count",11134),++res.unhandled_op_count);
+           stmt = builder.make_expr_stmt(call_e, ins.pc, b);
+         } else if (function_returns_void(input, config)) {
+           // A void tail call needs a separate return statement.
+@@ -11150,12 +11154,12 @@
+         // executes only after this private C activation has returned.
+         if (!call_e || call_e->kind != CEXPR_CALL ||
+             !call_e->call_sig || call_e->outgoing_stack_bytes != frame_size ||
+-            rp.kind != kRetPlanNone) ++res.unhandled_op_count;
++            rp.kind != kRetPlanNone) (hextr("be.unhandled_op_count",11153),++res.unhandled_op_count);
+         stmt = builder.make_expr_stmt(call_e, ins.pc, b);
+       } else if (epilogue_frame) {
+         if (i != last_frame_transfer || !call_e || call_e->kind != CEXPR_CALL ||
+             !call_e->call_sig || call_e->outgoing_stack_bytes != frame_size ||
+-            rp.kind != kRetPlanNone) ++res.unhandled_op_count;
++            rp.kind != kRetPlanNone) (hextr("be.unhandled_op_count",11158),++res.unhandled_op_count);
+         if (use_counts[i] != 0u)
+           stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), call_e, CASSIGN_EQ, ins.pc, b);
+         else
+@@ -11168,7 +11172,7 @@
+             (rp.kind == kRetPlanNone || is_gp_multi) &&
+             raw_call->outgoing_stack_bytes == frame_size &&
+             (is_first ? (raw_call->call_sig != nullptr) : ((raw_call->flags & kCExprFlagFrameStep) != 0u));
+-        if (!valid_call) ++res.unhandled_op_count;
++        if (!valid_call) (hextr("be.unhandled_op_count",11171),++res.unhandled_op_count);
+         const bool is_last = (input.call_abi && input.call_abi->count &&
+                               i == input.call_abi->sites[input.call_abi->count - 1u].call_inst_id);
+         if (!is_last && is_gp_multi) {
+@@ -11267,7 +11271,7 @@
+       // Opaque operations must not disappear when their result is unused.
+       // Reject the complete C result even for an otherwise dead output,
+       // such as a standalone authenticate+return or an LR signing hint.
+-      ++res.unhandled_op_count;
++      (hextr("be.unhandled_op_count",11270),++res.unhandled_op_count);
+       CExpr* effect = lctx.build_inst_rhs(i, 0u);
+       if (materialized[i] != 0u && use_counts[i] != 0u) {
+         stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), effect, CASSIGN_EQ, ins.pc, b);
+@@ -11278,7 +11282,7 @@
+                (ins.subop == IR_SYS_BARRIER || ins.subop == IR_SYS_SVC)) {
+       // SVC reads x0..x8/x16 and writes x0 (and NZCV on Darwin) under an
+       // OS-specific ABI that the IR does not model. Fail closed.
+-      if (ins.subop == IR_SYS_SVC) ++res.unhandled_op_count;
++      if (ins.subop == IR_SYS_SVC) (hextr("be.unhandled_op_count",11281),++res.unhandled_op_count);
+       CExpr* effect = lctx.build_inst_rhs(i, 0u);
+       if (materialized[i] != 0u && use_counts[i] != 0u) {
+         stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), effect, CASSIGN_EQ, ins.pc, b);
+@@ -11350,7 +11354,7 @@
+       if (input.hfa_count) {
+         if (pieces.count != input.hfa_count || pieces.width != config.ret_type.width_bits ||
+             term.op != TERM_RET || term.val != kNoVal) {
+-          ++res.unhandled_op_count;
++          (hextr("be.unhandled_op_count",11353),++res.unhandled_op_count);
+         } else {
+           for (uint32_t i = 0u; i < pieces.count; ++i) {
+             const char field[] = {'f', static_cast<char>('0' + i)};
+@@ -11365,7 +11369,7 @@
+       } else if (!config.display_abi_gaps || !res.ambiguous_return || term.op != TERM_RET ||
+           pieces.count > 4u ||
+           (pieces.width != 32u && pieces.width != 64u)) {
+-        ++res.unhandled_op_count;
++        (hextr("be.unhandled_op_count",11368),++res.unhandled_op_count);
+       } else {
+         CExpr* args[4]{};
+         for (uint32_t i = 0u; i < pieces.count; ++i) {
+@@ -11528,7 +11532,7 @@
+             const uint32_t arg = phi.phi_off + k;
+             if (!input.phi_args || arg >= input.phi_arg_count ||
+                 input.phi_args[arg].val >= inst_count) {
+-              ++res.unassigned_phi_count;
++              (hextr("be.unassigned_phi_count",11531),++res.unassigned_phi_count);
+             }
+           }
+         }
+@@ -11595,7 +11599,7 @@
+       if (!input.phi_args || ph.phi_cnt == 0u ||
+           ph.phi_off > input.phi_arg_count ||
+           ph.phi_cnt > input.phi_arg_count - ph.phi_off) {
+-        ++res.unassigned_phi_count;
++        (hextr("be.unassigned_phi_count",11598),++res.unassigned_phi_count);
+         continue;
+       }
+       bool has_definition = false;
+@@ -11606,7 +11610,7 @@
+         const uint32_t v = follow_copies(input.insts, inst_count, arg.val);
+         if (ph.block == input.entry_block && arg.pred_blk == kNoVal) {
+           if (seen_virtual_entry || v == kNoVal || v >= inst_count || input.insts[v].dead != 0u) {
+-            ++res.unassigned_phi_count;
++            (hextr("be.unassigned_phi_count",11609),++res.unassigned_phi_count);
+           } else {
+             seen_virtual_entry = true;
+             if (v != i) has_definition = true;
+@@ -11614,11 +11618,11 @@
+           continue;
+         }
+         if (arg.pred_blk >= bc || v == kNoVal || v >= inst_count || input.insts[v].dead != 0u) {
+-          ++res.unassigned_phi_count;
++          (hextr("be.unassigned_phi_count",11617),++res.unassigned_phi_count);
+           continue;
+         }
+         if (seen[arg.pred_blk] == i) {
+-          ++res.unassigned_phi_count;
++          (hextr("be.unassigned_phi_count",11621),++res.unassigned_phi_count);
+           continue;
+         }
+         seen[arg.pred_blk] = i;
+@@ -11640,13 +11644,13 @@
+           // Only ignore the exact edge actually removed by this simplification.
+           if (pred.term_op == TERM_BR &&
+               pruned_conditional_targets[arg.pred_blk] == static_cast<int32_t>(ph.block)) continue;
+-          ++res.unassigned_phi_count;
++          (hextr("be.unassigned_phi_count",11643),++res.unassigned_phi_count);
+         } else {
+           ++valid_pred_count;
+           if (v != i) has_definition = true;
+         }
+       }
+-      if (!has_definition || valid_pred_count != pred_count[ph.block]) ++res.unassigned_phi_count;
++      if (!has_definition || valid_pred_count != pred_count[ph.block]) (hextr("be.unassigned_phi_count",11649),++res.unassigned_phi_count);
+     }
+ 
+     // Count copies on edge p -> s.
+@@ -11787,7 +11791,7 @@
+               if (ph.slot == kSlotFlags &&
+                   (source.op == OP_PARAM || source.op == OP_CALLEE_SAVED ||
+                    source.op == OP_CALL_CLOBBER)) {
+-                ++res.unhandled_op_count;
++                (hextr("be.unhandled_op_count",11790),++res.unhandled_op_count);
+               }
+               batch_dst[n] = i;
+               batch_val[n] = v;
+@@ -11918,7 +11922,7 @@
+             if (ti == kNoVal) {
+               if (res.phi_temp_count >= phi_temp_cap) {
+                 batch_tmp[k] = kNoVal;
+-                ++res.unassigned_phi_count;
++                (hextr("be.unassigned_phi_count",11921),++res.unassigned_phi_count);
+                 continue;
+               }
+               ti = res.phi_temp_count++;
+@@ -12000,7 +12004,7 @@
+         } else if (pre >= 0) {
+           effective_entry_block = static_cast<uint32_t>(pre);
+         } else {
+-          ++res.unassigned_phi_count;
++          (hextr("be.unassigned_phi_count",12003),++res.unassigned_phi_count);
+         }
+       }
+       for (uint32_t p = 0u; p < bc && !oom; ++p) {
+@@ -12037,7 +12041,7 @@
+                 edge_copy_count(p, static_cast<uint32_t>(tg)) > 0u) {
+               const int32_t e = split_edge(p, static_cast<uint32_t>(tg));
+               if (e == -2) { oom = true; break; }
+-              if (e >= 0) nt[t].target_block = e; else ++res.unassigned_phi_count;
++              if (e >= 0) nt[t].target_block = e; else (hextr("be.unassigned_phi_count",12040),++res.unassigned_phi_count);
+             }
+           }
+           if (oom) break;
+@@ -12045,7 +12049,7 @@
+               blk_has_phi[sb.switch_default] && edge_copy_count(p, static_cast<uint32_t>(sb.switch_default)) > 0u) {
+             const int32_t e = split_edge(p, static_cast<uint32_t>(sb.switch_default));
+             if (e == -2) { oom = true; break; }
+-            if (e >= 0) sblocks[p].switch_default = e; else ++res.unassigned_phi_count;
++            if (e >= 0) sblocks[p].switch_default = e; else (hextr("be.unassigned_phi_count",12048),++res.unassigned_phi_count);
+           }
+           sblocks[p].switch_targets = nt;
+         } else if (is_multi_succ(sb)) {
+@@ -12057,14 +12061,14 @@
+               edge_copy_count(p, static_cast<uint32_t>(st)) > 0u) {
+             const int32_t e = split_edge(p, static_cast<uint32_t>(st));
+             if (e == -2) { oom = true; break; }
+-            if (e >= 0) new_t = e; else ++res.unassigned_phi_count;
++            if (e >= 0) new_t = e; else (hextr("be.unassigned_phi_count",12060),++res.unassigned_phi_count);
+             if (sf == st) new_f = new_t;
+           }
+           if (sf >= 0 && sf != st && static_cast<uint32_t>(sf) < bc && blk_has_phi[sf] &&
+               edge_copy_count(p, static_cast<uint32_t>(sf)) > 0u) {
+             const int32_t e = split_edge(p, static_cast<uint32_t>(sf));
+             if (e == -2) { oom = true; break; }
+-            if (e >= 0) new_f = e; else ++res.unassigned_phi_count;
++            if (e >= 0) new_f = e; else (hextr("be.unassigned_phi_count",12067),++res.unassigned_phi_count);
+           }
+           sblocks[p].succ_true = new_t;
+           sblocks[p].succ_false = new_f;
+@@ -12078,7 +12082,7 @@
+               const uint32_t a = ph.phi_off + k;
+               if (a < input.phi_arg_count && input.phi_args[a].pred_blk == p &&
+                   input.phi_args[a].val != kNoVal) {
+-                ++res.unassigned_phi_count;
++                (hextr("be.unassigned_phi_count",12081),++res.unassigned_phi_count);
+               }
+             }
+           }
+@@ -12168,7 +12172,7 @@
+             // A recursive invocation may lack a snapshot of an incoming
+             // saved GP register. Keep its argument position explicit in
+             // Display without claiming it still contains the entry value.
+-            ++res.unknown_arg_count;
++            (hextr("be.unknown_arg_count",12171),++res.unknown_arg_count);
+             if (config.display_abi_gaps && sl >= kSlotX0 + 19u && sl <= kSlotX0 + 28u) {
+               lctx.unknown_gp_arg = true;
+               ++res.annotated_arg_count;
+@@ -12196,7 +12200,7 @@
+                        arg_e->type.width_bits == 64u) {
+               arg_e = builder.make_bit_cast(CType::f(64u), arg_e, pc, blk);
+             } else {
+-              ++res.unknown_arg_count;
++              (hextr("be.unknown_arg_count",12199),++res.unknown_arg_count);
+               arg_e = builder.make_var(hex::StringView("?", 1u), CType::unknown(), pc, blk);
+             }
+           }
+@@ -12376,13 +12380,13 @@
+       const bool fp = ve.slot >= kSlotV0 && ve.slot <= kSlotV0 + 7u && !ty.ptr_depth &&
+           (ty.kind == CTYPE_FLOAT || (is_vec128_param(idx) && ty.kind == CTYPE_UINT && ty.width_bits == 128u));
+       if (ve.kind != IR_VAR_PARAM || idx == entry_sp_id || ve.slot < next_hfa_slot ||
+-          (!gp && !fp)) ++res.unhandled_op_count;
++          (!gp && !fp)) (hextr("be.unhandled_op_count",12379),++res.unhandled_op_count);
+       next_hfa_slot = ve.slot + 1u;
+     }
+     if (entry_x8_view(ve)) {
+       if (!ty.ptr_depth && ty.kind != CTYPE_PTR &&
+           !((ty.kind == CTYPE_INT || ty.kind == CTYPE_UINT) && ty.width_bits == 64u)) {
+-        ++res.unhandled_op_count;
++        (hextr("be.unhandled_op_count",12385),++res.unhandled_op_count);
+         continue;
+       }
+       auto* raw = builder.make_var(hex::StringView("hex_entry_x8"), CType::ptr_to(CType::void_t()), pc, blk);
+@@ -12392,7 +12396,7 @@
+       locals[li++] = builder.make_decl(nm, ty, lctx.required_cast(ty, raw, pc, blk), {}, pc, blk, false);
+     } else if (bank_view(ve)) {
+       if (ty.ptr_depth || (ty.width_bits != 32u && ty.width_bits != 64u && ty.width_bits != 128u)) {
+-        ++res.unhandled_op_count;
++        (hextr("be.unhandled_op_count",12395),++res.unhandled_op_count);
+         continue;
+       }
+       uint16_t bit = 0u;
+@@ -12414,7 +12418,7 @@
+       for (; qn < nm.size() && qn + 3u < sizeof(qb); ++qn) qb[qn] = nm.data()[qn];
+       qb[qn++] = '_'; qb[qn++] = 'q';
+       if (name_table_has_name(&name_table, qb, qn)) {
+-        ++res.unhandled_op_count;
++        (hextr("be.unhandled_op_count",12417),++res.unhandled_op_count);
+         params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
+         continue;
+       }
+@@ -12428,7 +12432,7 @@
+       for (; gn < nm.size() && gn + 4u < sizeof(gb); ++gn) gb[gn] = nm.data()[gn];
+       gb[gn++] = '_'; gb[gn++] = 'g'; gb[gn++] = 'p';
+       if (name_table_has_name(&name_table, gb, gn)) {
+-        ++res.unhandled_op_count;
++        (hextr("be.unhandled_op_count",12431),++res.unhandled_op_count);
+         params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
+         continue;
+       }
+@@ -12448,7 +12452,7 @@
+     const CType group = ret_struct_ctype(kRetPlanHvaV128, 4u, &bit);
+     ret_typedef_mask |= bit;
+     for (const auto& name : LoweringCtx::entry_vectors) {
+-      if (name_table_has_name(&name_table, name.data(), name.size())) ++res.unhandled_op_count;
++      if (name_table_has_name(&name_table, name.data(), name.size())) (hextr("be.unhandled_op_count",12451),++res.unhandled_op_count);
+       params[pi++] = builder.make_decl(name, group, nullptr, {}, 0u, input.entry_block, true);
+     }
+   }
+@@ -12512,7 +12516,7 @@
+     const auto helper = hex::StringView("__hex_entry_register");
+     if (name_table_has_name(&name_table, helper.data(), helper.size()) ||
+         name_table_has_name(&name_table, local.data(), local.size())) {
+-      ++res.unhandled_op_count; // Never rebind an existing identifier to an implicit input.
++      (hextr("be.unhandled_op_count",12515),++res.unhandled_op_count); // Never rebind an existing identifier to an implicit input.
+     }
+     CExpr* entry = builder.make_call(helper, &reg, 1u, CType::u(64u), 0ULL, input.entry_block);
+     if (!ty.equals(CType::u(64u))) entry = lctx.required_cast(ty, entry, 0ULL, input.entry_block);
+@@ -12618,7 +12622,7 @@
+       for (uint32_t r = 0u; r < fp_count; ++r) {
+         if ((fp_mask & (1u << r)) != 0u) {
+           if (existing < pi) np[w++] = params[existing++];
+-          else ++res.unknown_arg_count;
++          else (hextr("be.unknown_arg_count",12621),++res.unknown_arg_count);
+         } else {
+           const uint8_t width = self_fp_widths[r];
+           CType pty = CType::f(64u);
+@@ -12629,7 +12633,7 @@
+           } else if (width == 164u) {
+             pty = CType::custom(hex::StringView("hex_vec64_t", 11u), 64u);
+           } else if (self_arity != kNoVal) {
+-            ++res.unknown_arg_count;
++            (hextr("be.unknown_arg_count",12632),++res.unknown_arg_count);
+           }
+           char nb[32];
+           nb[0] = 'f'; nb[1] = 'a'; nb[2] = static_cast<char>('1' + r);
+@@ -12649,7 +12653,7 @@
+     // bits. Check occupied positions as well as the inferred placeholders.
+     if (self_arity != kNoVal) {
+       for (uint32_t r = 0u; r < fp_count; ++r) {
+-        if (gp_count + r >= pi) { ++res.unknown_arg_count; continue; }
++        if (gp_count + r >= pi) { (hextr("be.unknown_arg_count",12652),++res.unknown_arg_count); continue; }
+         const CType& ty = params[gp_count + r].type;
+         const uint8_t sw = self_fp_widths[r];
+         const bool fp_ok =
+@@ -12666,7 +12670,7 @@
+           if (config.display_abi_gaps && sw == 0u) {
+             ++deferred_display_fp_unk;
+           } else {
+-            ++res.unknown_arg_count;
++            (hextr("be.unknown_arg_count",12669),++res.unknown_arg_count);
+           }
+         }
+       }
+@@ -12781,7 +12785,7 @@
+             for (uint32_t a = 0u; a < prefix; ++a) new_args[a] = ce->args[a];
+             for (uint32_t j = 0u; j < missing; ++j) {
+               const CType& pty = params[prefix + j].type;
+-              ++res.unknown_arg_count;
++              (hextr("be.unknown_arg_count",12784),++res.unknown_arg_count);
+               ++res.annotated_arg_count;
+               if (pty.ptr_depth == 0u && pty.kind == CTYPE_FLOAT &&
+                   (pty.width_bits == 32u || pty.width_bits == 64u)) {
+@@ -12858,27 +12862,27 @@
+   };
+   if ((lctx.unknown_gp_arg && helper_conflict("__unknown_gp")) ||
+       (lctx.unknown_fp_arg_bits && helper_conflict("__unknown_fp")) ||
+-      (lctx.mixed_fp_arg_holes && helper_conflict("__unknown_fp_alt"))) ++res.unhandled_op_count;
++      (lctx.mixed_fp_arg_holes && helper_conflict("__unknown_fp_alt"))) (hextr("be.unhandled_op_count",12861),++res.unhandled_op_count);
+   if (lctx.post_call_s_used) {
+-    if (helper_conflict("__hex_unknown_post_call_s")) ++res.unhandled_op_count;
++    if (helper_conflict("__hex_unknown_post_call_s")) (hextr("be.unhandled_op_count",12863),++res.unhandled_op_count);
+     func_ast.arm64_post_call_s_helper = true;
+   }
+   if (lctx.post_call_d_used) {
+-    if (helper_conflict("__hex_unknown_post_call_d")) ++res.unhandled_op_count;
++    if (helper_conflict("__hex_unknown_post_call_d")) (hextr("be.unhandled_op_count",12867),++res.unhandled_op_count);
+     func_ast.arm64_post_call_d_helper = true;
+   }
+   if (lctx.post_call_q_used) {
+-    if (helper_conflict("__hex_unknown_post_call_q")) ++res.unhandled_op_count;
++    if (helper_conflict("__hex_unknown_post_call_q")) (hextr("be.unhandled_op_count",12871),++res.unhandled_op_count);
+     func_ast.arm64_post_call_q_helper = true;
+   }
+   if (jumpout_used) {
+     if (helper_conflict("__hex_jumpout") ||
+         hex::StringView(name_table.func_name, name_table.func_name_len) == hex::StringView("__hex_jumpout"))
+-      ++res.unhandled_op_count;
++      (hextr("be.unhandled_op_count",12877),++res.unhandled_op_count);
+     func_ast.arm64_jumpout_helper = true;
+   }
+   if (lctx.post_call_gp_used) {
+-    if (helper_conflict("__hex_unknown_post_call_x")) ++res.unhandled_op_count;
++    if (helper_conflict("__hex_unknown_post_call_x")) (hextr("be.unhandled_op_count",12881),++res.unhandled_op_count);
+     func_ast.arm64_post_call_gp_helper = true;
+   }
+   // #10016 / 4928663950, test_x8_restored_argument_and_symbol.
+@@ -12897,11 +12901,11 @@
+       if (lctx.captured_gp) lctx.captured_gp->text = func_ast.arm64_x8_gp_name;
+       if (lctx.private_stack_bytes &&
+           (helper_conflict("hex_capture_stack_gp8") || helper_conflict("hex_capture_stack_call")))
+-        ++res.unhandled_op_count;
++        (hextr("be.unhandled_op_count",12900),++res.unhandled_op_count);
+       char helper[] = "hex_capture_x8_gp0";
+       for (uint32_t r = 0u; r <= 8u; ++r) {
+         helper[sizeof(helper) - 2u] = static_cast<char>('0' + r);
+-        if (helper_conflict(hex::StringView(helper, sizeof(helper) - 1u))) ++res.unhandled_op_count;
++        if (helper_conflict(hex::StringView(helper, sizeof(helper) - 1u))) (hextr("be.unhandled_op_count",12904),++res.unhandled_op_count);
+       }
+     }
+     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
+@@ -12909,7 +12913,7 @@
+   func_ast.arm64_bridge_overrides = lctx.bridge_overrides;
+   if (lctx.private_stack_bytes && frame_gp_mask) {
+     if (func_ast.arm64_capture_x8 || helper_conflict("hex_frame_call"))
+-      ++res.unhandled_op_count;
++      (hextr("be.unhandled_op_count",12912),++res.unhandled_op_count);
+     func_ast.arm64_frame_bytes = lctx.private_stack_bytes;
+     func_ast.arm64_frame_vecs = lctx.frame_vecs;
+     func_ast.arm64_frame_vec_count = lctx.frame_vec_count;
+@@ -12956,7 +12960,7 @@
+             func_ast.arm64_frame_carry_slot_offs[s] = frame_carry_slot_offs[s];
+           }
+         } else {
+-          ++res.unhandled_op_count;
++          (hextr("be.unhandled_op_count",12959),++res.unhandled_op_count);
+         }
+       }
+       func_ast.arm64_frame_skip_begin = frame_skip_begin;
+@@ -12982,7 +12986,7 @@
+         if (other.target_addr != addr && hex::StringView(other.name, other.name_len) == symbol)
+           conflict = true;
+       }
+-      if (conflict) ++res.unhandled_op_count;
++      if (conflict) (hextr("be.unhandled_op_count",12985),++res.unhandled_op_count);
+       else func_ast.arm64_frame_tail = builder.clone_str(symbol);
+     }
+     if (frame_result_load != kNoVal)
+@@ -12994,7 +12998,7 @@
+           (config.ret_type.ptr_depth > 0u || config.ret_type.kind == CTYPE_PTR ||
+            ((config.ret_type.kind == CTYPE_INT || config.ret_type.kind == CTYPE_UINT) &&
+             config.ret_type.width_bits <= 64u));
+-      if (!scalar_gp_ret && !epilogue_gp2_ret) ++res.unhandled_op_count;
++      if (!scalar_gp_ret && !epilogue_gp2_ret) (hextr("be.unhandled_op_count",12997),++res.unhandled_op_count);
+       else func_ast.arm64_frame_epilogue = true;
+     }
+   } else if (lctx.private_stack_bytes && guard_prefix) {
+@@ -13002,7 +13006,7 @@
+     // #10016 / 4939453155. No gap or substitute frame record at
+     // SP+48. Both lanes must come from the original entry registers.
+     if (lctx.private_stack_bytes != frame_size || !callee_in_used[kSlotX0 + 29u] ||
+-        !callee_in_used[kSlotX0 + 30u]) ++res.unhandled_op_count;
++        !callee_in_used[kSlotX0 + 30u]) (hextr("be.unhandled_op_count",13005),++res.unhandled_op_count);
+   } else if (lctx.private_stack_bytes) {
+     func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
+     if (lctx.caller_stack_in_sp) {
+@@ -13015,11 +13019,11 @@
+           break;
+         }
+       }
+-      if (in_sp_conflict) ++res.unhandled_op_count;
++      if (in_sp_conflict) (hextr("be.unhandled_op_count",13018),++res.unhandled_op_count);
+       else func_ast.arm64_caller_stack_in_sp = true;
+     }
+   } else if (lctx.caller_stack_in_sp) {
+-    ++res.unhandled_op_count;
++    (hextr("be.unhandled_op_count",13022),++res.unhandled_op_count);
+   }
+   // #10016 / 4936074143, test_vector_entry_x8_execution. A vector
+   // entry stub must also pass the original X29/X30 for a frame record
+@@ -13085,13 +13089,13 @@
+     // restriction here too, including direct users of the C backend.
+     for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
+       if (!callee_in_used[sl]) continue;
+-      if (sl < kSlotV0 + 8u || sl > kSlotV0 + 15u) ++res.unhandled_op_count;
++      if (sl < kSlotV0 + 8u || sl > kSlotV0 + 15u) (hextr("be.unhandled_op_count",13088),++res.unhandled_op_count);
+       else func_ast.arm64_hfa_saved_fp |= 1u << (sl - kSlotV0 - 8u);
+     }
+     // #10016 / 4934370197. A full HFA has no suffix to restore,
+     // but the private body still needs its saved FP inputs.
+     if (input.hfa_count < 4u || func_ast.arm64_hfa_saved_fp) {
+-      if (self_call_count || recursive_entry) ++res.unhandled_op_count;
++      if (self_call_count || recursive_entry) (hextr("be.unhandled_op_count",13094),++res.unhandled_op_count);
+       func_ast.arm64_hfa_prefix = input.hfa_count;
+     }
+   }
+@@ -13109,7 +13113,7 @@
+       if (t.kind == TypeKind::VEC && t.bit_width == 64u)
+         func_ast.arm64_vec64_typedef = true;
+       if (t.kind == TypeKind::VEC && t.bit_width == 128u &&
+-          input.insts[i].op == OP_PARAM && !vec128_wide[i]) ++res.unhandled_op_count;
++          input.insts[i].op == OP_PARAM && !vec128_wide[i]) (hextr("be.unhandled_op_count",13112),++res.unhandled_op_count);
+     }
+   }
+   {
+@@ -13212,7 +13216,7 @@
+   // registers actually captured by that shim are private parameters.
+   const uint32_t hidden = resume_frame ? __builtin_popcount(func_ast.arm64_stack_saved_gp) +
+                                         __builtin_popcount(func_ast.arm64_stack_saved_fp) : 0u;
+-  if (self_arity != kNoVal && (pi < hidden || self_arity != pi - hidden)) ++res.unknown_arg_count;
++  if (self_arity != kNoVal && (pi < hidden || self_arity != pi - hidden)) (hextr("be.unknown_arg_count",13215),++res.unknown_arg_count);
+   // Coerce self-recursive call pointer arguments when a parameter received a
+   // refined pointer type (e.g. uint32_t*) that differs from the call-site arg.
+   if (self_call_count > 0u && self_calls && params) {
+diff -ru cpp/src/decompiler/ir/ir_c_validate.cpp cpp/src/decompiler/ir/ir_c_validate.cpp
+--- cpp/src/decompiler/ir/ir_c_validate.cpp	2026-12-22 06:36:53.243039824 +0000
++++ cpp/src/decompiler/ir/ir_c_validate.cpp	2026-12-23 03:52:02.299675317 +0000
+@@ -1,3 +1,4 @@
++#include "hextr.hpp"
+ #include "decompiler/ir/ir_c_validate.hpp"
+ 
+ namespace hex::decompiler::ir {
+@@ -60,6 +61,7 @@
+   // must still fail a second, strict validation of the very same AST.
+   // Unannotated defects remain fatal for either intent. See
+   // test_ir_indirect_call_native and test_outgoing_stack_at_equal_or_distinct_sp_join.
++  if(res.ambiguous_return)hextr("v.ambiguous_return",0);if(backend.func_ast.arm64_jumpout_helper)hextr("v.jumptable",0);if(backend.func_ast.arm64_post_call_gp_helper)hextr("v.postcall_gp",0);if(backend.func_ast.arm64_post_call_s_helper||backend.func_ast.arm64_post_call_d_helper||backend.func_ast.arm64_post_call_q_helper)hextr("v.postcall_fp",0);if(res.void_return_value_count)hextr("v.voidret",0);if(res.truncated_count)hextr("v.trunc",0);
+   const bool display = intent == IrV2OutputIntent::Display;
+   res.unresolved_jump_table = backend.func_ast.arm64_jumpout_helper;
+   res.unresolved_post_call_gp = backend.func_ast.arm64_post_call_gp_helper;
+diff -ru cpp/src/decompiler/ir/ir_decompile.cpp cpp/src/decompiler/ir/ir_decompile.cpp
+--- cpp/src/decompiler/ir/ir_decompile.cpp	2026-12-23 03:46:09.538898270 +0000
++++ cpp/src/decompiler/ir/ir_decompile.cpp	2026-12-23 03:52:02.289720127 +0000
+@@ -1,3 +1,5 @@
++#include "hextr.hpp"
++#line 1 "cpp/src/decompiler/ir/ir_decompile.cpp"
+ #include "decompiler/ir/ir_decompile.hpp"
+ #include "decompiler/ir/arm64_dispatch.hpp"
+ 
+@@ -2090,7 +2092,7 @@
+   const HexStatus ssa_st = build_and_optimize_arm64_ssa(
+       scratch_arena, in.words, in.word_count, in.base_addr, &ssa_opts, &fn);
+   if (ssa_st != HEX_OK) {
+-    out->status = ssa_st;
++    hextr("ssa_st",ssa_st);out->status = ssa_st;
+     out->failed_stage = (ssa_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_SSA;
+     return ssa_st;
+   }
+@@ -2104,7 +2106,7 @@
+     const IrInst& ins = fn.insts[i];
+     if (ins.op != OP_SYS_INTRINSIC || ins.subop != IR_SYS_SVC ||
+         ins.block >= fn.num_blocks || !fn.cfg.reachable_mask[ins.block]) continue;
+-    out->status = HEX_ERR_UNSUPPORTED;
++    hextr("dec",2107);out->status = HEX_ERR_UNSUPPORTED;
+     out->failed_stage = IRV2_VALIDATE;
+     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+     out->validate.ok = false;
+@@ -2131,7 +2133,7 @@
+            tail[2].kind == DEC_SP_ADD_IMM && tail[3].kind == DEC_RET && tail[3].rn == 30u;
+   };
+   auto reject_opaque = [&] {
+-    out->status = HEX_ERR_UNSUPPORTED;
++    hextr("dec",2134);out->status = HEX_ERR_UNSUPPORTED;
+     out->failed_stage = IRV2_VALIDATE;
+     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+     out->validate.ok = false;
+@@ -2162,7 +2164,7 @@
+       (saved || keep_s0 || gp_literals || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
+                                       &joined_reaches_entry, &joined_has_early_ret,
+                                       &joined_has_bare_x0_load, &joined_writes, s_pair));
+-  if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
++  if (opaque_result && !joined_result && !single_fwd) return (hextr("opaque",2165),reject_opaque());
+ 
+   // Scalar FP rounding is lowered to libm calls, but return inference does not
+   // yet pick an FP return when x0 also holds a constant used as an FP operand.
+@@ -2176,7 +2178,7 @@
+         fn.ret_abi_ambiguous = true;
+         break;
+       }
+-      out->status = HEX_ERR_UNSUPPORTED;
++      hextr("dec",2179);out->status = HEX_ERR_UNSUPPORTED;
+       out->failed_stage = IRV2_VALIDATE;
+       out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+       out->validate.ok = false;
+@@ -2191,7 +2193,7 @@
+   // Reject an explicit reachable access rather than publish a disconnected
+   // __hex_sys_op next to FP expressions or equate the host fenv to ARM FPSR.
+   if (accesses_fp_environment(fn)) {
+-    out->status = HEX_ERR_UNSUPPORTED;
++    hextr("dec",2194);out->status = HEX_ERR_UNSUPPORTED;
+     out->failed_stage = IRV2_VALIDATE;
+     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+     out->validate.ok = false;
+@@ -2209,29 +2211,29 @@
+       materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table, nullptr,
+                                  in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer);
+   if (abi_st != HEX_OK) {
+-    out->status = abi_st;
++    hextr("abi_st",abi_st);out->status = abi_st;
+     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
+     return abi_st;
+   }
+ 
+   // #10016, test_resume_swift_error_carrier. A failed X21 capture proof
+   // cannot fall through to an ordinary AAPCS64 call and lose a thrown error.
+-  if (table.unverified_error_carrier) return reject_opaque();
++  if (table.unverified_error_carrier) return (hextr("opaque",2219),reject_opaque());
+   if (joined_result) {
+     if (gp_literals) {
+       if (!table.resume_general || table.resume_bytes != 16u || table.resume_saved_gp ||
+           table.resume_stack_receiver || !table.sites || table.count != fn.num_call_snaps)
+-        return reject_opaque();
++        return (hextr("opaque",2224),reject_opaque());
+       for (uint32_t r = 0u; r < 2u; ++r)
+         gp_tags.literals[r] = gp_literals[r].imm_u << (16u * gp_literals[r].aux);
+       for (uint32_t i = 0u; i < table.count; ++i) {
+         const auto& site = table.sites[i];
+         if (site.has_proto || site.ret_only_bound || site.call_inst_id >= fn.num_insts)
+-          return reject_opaque();
++          return (hextr("opaque",2230),reject_opaque());
+         const auto& call = fn.insts[site.call_inst_id];
+         const uint64_t off = call.pc - fn.base_addr;
+         if (call.dead || call.op != OP_CALL || off % 4u || off / 4u + 1u >= fn.word_count ||
+-            fn.dec[off / 4u].kind != DEC_BL) return reject_opaque();
++            fn.dec[off / 4u].kind != DEC_BL) return (hextr("opaque",2234),reject_opaque());
+         const auto& tag = fn.dec[off / 4u + 1u];
+         gp_tags.masks[i] = tag.imm_u;
+         if (tag.subop == 1u) gp_tags.or_mask |= static_cast<uint8_t>(1u << i);
+@@ -2243,15 +2245,15 @@
+       if (!table.resume_x8_general || table.resume_stack_receiver ||
+           !table.resume_fp_pair_count || table.resume_result_x1_offset ||
+           !table.sites || table.count < 2u)
+-        return reject_opaque();
++        return (hextr("opaque",2246),reject_opaque());
+       for (uint32_t i = 0u; i < table.count; ++i) {
+         const auto& site = table.sites[i];
+         if (site.has_proto || site.ret_only_bound || site.call_inst_id >= fn.num_insts ||
+-            fn.insts[site.call_inst_id].op != OP_CALL) return reject_opaque();
++            fn.insts[site.call_inst_id].op != OP_CALL) return (hextr("opaque",2250),reject_opaque());
+       }
+     } else if (keep_s0 && (!table.resume_general || table.resume_bytes != 16u ||
+                            table.count != 1u || !table.sites || table.sites[0].has_proto ||
+-                           table.sites[0].ret_only_bound)) return reject_opaque();
++                           table.sites[0].ret_only_bound)) return (hextr("opaque",2254),reject_opaque());
+     bool has_icall_site = joined_has_blr;
+     bool all_direct = !joined_has_blr && table.sites;
+     if (!has_icall_site && table.sites) {
+@@ -2270,12 +2272,12 @@
+     // and after every call. Never use the stack-receiver or tail path.
+     if (joined_writes.restore_x1_call != kNoVal) {
+       if (!all_direct || !table.resume_x8_general || table.resume_result_x1_offset ||
+-          table.count > 65535u || joined_has_early_ret) return reject_opaque();
++          table.count > 65535u || joined_has_early_ret) return (hextr("opaque",2273),reject_opaque());
+       for (uint32_t i = 0u; i < table.count; ++i) {
+         if (table.sites[i].call_inst_id == joined_writes.restore_x1_call)
+           restore_entry_x1 = static_cast<uint16_t>(i + 1u);
+       }
+-      if (!restore_entry_x1) return reject_opaque();
++      if (!restore_entry_x1) return (hextr("opaque",2278),reject_opaque());
+     }
+     const bool direct_entry = joined_reaches_entry && !joined_has_blr && !restore_entry_x1;
+     // #10016, test_joined_scratch_comparisons. This secondary path
+@@ -2287,7 +2289,7 @@
+     // uses the entry bank, all other returns use the most recent BL.
+     if (joined_writes.nullable_global && (!all_direct || !table.resume_x8_general ||
+         !direct_entry || joined_has_early_ret || joined_has_bare_x0_load))
+-      return reject_opaque();
++      return (hextr("opaque",2290),reject_opaque());
+     const bool can_keep_x0 = (direct_entry && !tagged_x0 && !joined_writes.nullable_global)
+         ? all_direct && table.resume_general && !table.resume_x8_general &&
+           !joined_has_bare_x0_load && !joined_has_early_ret
+@@ -2304,15 +2306,15 @@
+                                 !can_keep_x0 ||
+                                 table.resume_stack_receiver || fn.ret_width != 64u)) ||
+         !table.resume_bytes || table.count < 1u || !table.sites || !fn.has_ret_val)
+-      return reject_opaque();
++      return (hextr("opaque",2307),reject_opaque());
+     if (s_pair) {
+       const uint32_t slot_end = s_pair + 8u;
+       if (!table.resume_x8_general || table.resume_stack_receiver ||
+           table.resume_fp_pair_count || table.resume_bytes < slot_end + 16u ||
+           table.resume_bytes != static_cast<uint32_t>(-fn.dec[0].imm_s))
+-        return reject_opaque();
++        return (hextr("opaque",2313),reject_opaque());
+       for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+-        if (table.resume_pair_offs[p] < slot_end) return reject_opaque();
++        if (table.resume_pair_offs[p] < slot_end) return (hextr("opaque",2315),reject_opaque());
+     }
+     if (joined_writes.saved_error_call) {
+       bool bound = false;
+@@ -2326,7 +2328,7 @@
+       for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+         if (table.resume_pairs[p][0] == reg || table.resume_pairs[p][1] == reg) saved = true;
+       if (!bound || !saved || !table.resume_x8_general || !table.error_carrier_slot)
+-        return reject_opaque();
++        return (hextr("opaque",2329),reject_opaque());
+     }
+     if (joined_writes.physical_error_test) {
+       if (!table.resume_x8_general || !table.resume_no_caller_stack || table.count != 2u ||
+@@ -2334,7 +2336,7 @@
+           !table.receiver_slot || !table.sites[0].has_resume_x20_val ||
+           !table.sites[1].resume_has_x20_offset || !joined_has_blr ||
+           fn.insts[table.sites[0].call_inst_id].pc + 8u != joined_writes.physical_error_test ||
+-          fn.insts[table.sites[1].call_inst_id].op != OP_CALL) return reject_opaque();
++          fn.insts[table.sites[1].call_inst_id].op != OP_CALL) return (hextr("opaque",2337),reject_opaque());
+       table.error_test_pc = joined_writes.physical_error_test;
+     }
+     // #10016, test_saved_double_results. Tag each actual definition in
+@@ -2344,7 +2346,7 @@
+       if (!all_direct || !table.resume_x8_general || table.resume_stack_receiver ||
+           table.resume_result_x1_offset || table.error_slot || !table.resume_fp_pair_count ||
+           !table.resume_writes || table.resume_inst_count != fn.num_insts ||
+-          saved->count != saved_count || saved->width != 64u) return reject_opaque();
++          saved->count != saved_count || saved->width != 64u) return (hextr("opaque",2347),reject_opaque());
+       auto* writes = scratch_arena.alloc<uint8_t>(fn.num_insts);
+       if (!writes) {
+         out->status = HEX_ERR_OOM;
+@@ -2356,23 +2358,23 @@
+       // saved_double_result_block verified the separate ADD SP before RET.
+       uint32_t end = fn.blk_end[saved_block] - (guarded ? 2u : 1u);
+       while (end && fn.dec[end - 1u].kind == DEC_LDP) --end;
+-      if (end < saved_count) return reject_opaque();
++      if (end < saved_count) return (hextr("opaque",2359),reject_opaque());
+       for (uint32_t j = 0u; j < saved_count; ++j) {
+         const uint32_t id = saved->ids[j];
+-        if (id >= fn.num_insts || writes[id]) return reject_opaque();
++        if (id >= fn.num_insts || writes[id]) return (hextr("opaque",2362),reject_opaque());
+         const auto& v = fn.insts[id];
+         if (v.dead || v.block != saved_block || v.width != 64u || v.reg_class != REG_CLASS_VEC ||
+             v.pc != fn.dec[end - saved_count + j].pc ||
+-            v.op != (j || guarded ? OP_FP_MOV : OP_FP_ADD)) return reject_opaque();
++            v.op != (j || guarded ? OP_FP_MOV : OP_FP_ADD)) return (hextr("opaque",2366),reject_opaque());
+         writes[id] = static_cast<uint8_t>(0x50u | j);
+       }
+       table.resume_writes = writes;
+       for (uint32_t i = 0u; i < table.count; ++i) {
+         auto& site = table.sites[i];
+-        if (site.has_proto || site.ret_only_bound) return reject_opaque();
++        if (site.has_proto || site.ret_only_bound) return (hextr("opaque",2372),reject_opaque());
+         if (saved_count != 2u || !(site.resume_extra_gp_mask & 1u)) continue;
+         const uint32_t src = site.resume_extra_gp_vals[0];
+-        if (src >= fn.num_insts) return reject_opaque();
++        if (src >= fn.num_insts) return (hextr("opaque",2375),reject_opaque());
+         const auto& def = fn.insts[src];
+         if (def.op != OP_CALL) continue;
+         // #10016 (3654). BL; FMOV; FADD; BL passes the first BL's
+@@ -2382,12 +2384,12 @@
+         if (def.dead || def.block != call.block || call.pc <= def.pc ||
+             call.pc < fn.base_addr || def.pc < fn.base_addr || ((call.pc - fn.base_addr) % 4u) ||
+             ((def.pc - fn.base_addr) % 4u) || (call.pc - fn.base_addr) / 4u >= fn.word_count)
+-          return reject_opaque();
++          return (hextr("opaque",2385),reject_opaque());
+         for (uint64_t pc = def.pc + 4u; pc < call.pc; pc += 4u) {
+           const auto& d = fn.dec[(pc - fn.base_addr) / 4u];
+           if (d.width != 64u || d.rd < 8u || d.rd > 15u ||
+               !((d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+-                (d.kind == DEC_FP_BINOP && d.subop == FP_ADD))) return reject_opaque();
++                (d.kind == DEC_FP_BINOP && d.subop == FP_ADD))) return (hextr("opaque",2390),reject_opaque());
+         }
+         site.resume_extra_gp_mask &= 0xfeu;
+       }
+@@ -2395,18 +2397,18 @@
+     if (joined_writes.scalar_bank &&
+         (!joined_has_blr || joined_reaches_entry || joined_has_early_ret || joined_replaces_x0 ||
+          joined_writes.count || joined_writes.paired_x1 != kNoVal ||
+-         !verified_scalar_bank(scratch_arena, fn, table))) return reject_opaque();
++         !verified_scalar_bank(scratch_arena, fn, table))) return (hextr("opaque",2398),reject_opaque());
+     if (joined_writes.byte_loop &&
+         (!table.resume_byte_loop || !joined_writes.lane_count || joined_writes.count ||
+          joined_writes.paired_x1 != kNoVal || joined_writes.updated_x0 != kNoVal ||
+-         joined_replaces_x0 || joined_has_early_ret)) return reject_opaque();
++         joined_replaces_x0 || joined_has_early_ret)) return (hextr("opaque",2402),reject_opaque());
+     if (joined_writes.byte_loop || joined_writes.count || joined_writes.paired_x1 != kNoVal ||
+         joined_writes.updated_x0 != kNoVal) {
+       // Only the general X8 wrapper snapshots/restores the entire result bank
+       // on entry, after calls and on return. Retain all existing write tags.
+       if (!table.resume_x8_general || table.resume_stack_receiver ||
+           !table.resume_writes || table.resume_inst_count != fn.num_insts)
+-        return reject_opaque();
++        return (hextr("opaque",2409),reject_opaque());
+       auto* writes = scratch_arena.alloc<uint8_t>(fn.num_insts);
+       if (!writes) {
+         out->status = HEX_ERR_OOM;
+@@ -2431,27 +2433,27 @@
+           // PHIs at the block entry may share the first instruction's PC.
+           if (v.pc != d.pc || v.reg_class != REG_CLASS_VEC || v.op == OP_PHI) continue;
+           if (id != kNoVal || v.op != expected || v.dead || v.width != width ||
+-              (writes[j] && writes[j] != tag)) return reject_opaque();
++              (writes[j] && writes[j] != tag)) return (hextr("opaque",2434),reject_opaque());
+           id = j;
+         }
+-        if (id == kNoVal) return reject_opaque();
++        if (id == kNoVal) return (hextr("opaque",2437),reject_opaque());
+         writes[id] = tag;
+       }
+       for (uint32_t i = 0u; i < joined_writes.count; ++i) {
+         const uint32_t id = joined_writes.writes[i].id;
+         const auto& load = fn.insts[id];
+         const uint64_t offset = load.pc - fn.base_addr;
+-        if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return reject_opaque();
++        if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return (hextr("opaque",2444),reject_opaque());
+         const auto tag = joined_writes.writes[i].tag;
+-        if (writes[id] && writes[id] != tag) return reject_opaque();
++        if (writes[id] && writes[id] != tag) return (hextr("opaque",2446),reject_opaque());
+         writes[id] = tag;
+       }
+       if (joined_writes.scalar_selection && (!table.resume_fp_pair_count ||
+-          table.resume_result_x1_offset || !has_icall_site)) return reject_opaque();
++          table.resume_result_x1_offset || !has_icall_site)) return (hextr("opaque",2450),reject_opaque());
+       if (joined_writes.copy_cursor != kNoVal) {
+         const auto id = joined_writes.copy_cursor;
+         if (!all_direct || writes[id] || fn.insts[id].dead || table.resume_result_x1_offset)
+-          return reject_opaque();
++          return (hextr("opaque",2454),reject_opaque());
+         writes[id] = 0x70u;
+       }
+       if (joined_writes.nullable_x0 != kNoVal) {
+@@ -2464,11 +2466,11 @@
+         if (load.dead || writes[id] || index == 0u || index + 1u >= fn.word_count ||
+             !fn.cfg.dom_tin || !fn.cfg.dom_tout || !fn.dominates(load.block, vec.block) ||
+             fn.dec[index + 1u].target_idx != (vec.pc - fn.base_addr) / 4u ||
+-            frame_off != 0u - static_cast<uint64_t>(table.resume_bytes)) return reject_opaque();
++            frame_off != 0u - static_cast<uint64_t>(table.resume_bytes)) return (hextr("opaque",2467),reject_opaque());
+         for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+-          if (table.resume_pair_offs[p] < 16u) return reject_opaque();
++          if (table.resume_pair_offs[p] < 16u) return (hextr("opaque",2469),reject_opaque());
+         for (uint32_t p = 0u; p < table.resume_fp_pair_count; ++p)
+-          if (table.resume_fp_pair_offs[p] < 16u) return reject_opaque();
++          if (table.resume_fp_pair_offs[p] < 16u) return (hextr("opaque",2471),reject_opaque());
+         bool result_slot = false;
+         for (uint32_t j = 0u; j < table.count; ++j) {
+           const auto& site = table.sites[j];
+@@ -2477,19 +2479,19 @@
+               site.resume_has_x8_offset && static_cast<uint64_t>(site.resume_x8_offset) == frame_off)
+             result_slot = true;
+         }
+-        if (!result_slot) return reject_opaque();
++        if (!result_slot) return (hextr("opaque",2480),reject_opaque());
+         writes[id] = 0x70u;
+       }
+       if (joined_writes.paired_x1 != kNoVal) {
+         const uint32_t id = joined_writes.paired_x1;
+         if (!joined_reaches_entry || table.resume_result_x1_offset || writes[id] ||
+-            fn.insts[id].dead) return reject_opaque();
++            fn.insts[id].dead) return (hextr("opaque",2486),reject_opaque());
+         writes[id] = 0x71u;  // X1; tag 1 is reserved for the legacy X8 write.
+       }
+       if (joined_writes.updated_x0 != kNoVal) {
+         const uint32_t id = joined_writes.updated_x0;
+         if (joined_writes.paired_x1 == kNoVal || joined_replaces_x0 || writes[id] ||
+-            fn.insts[id].dead) return reject_opaque();
++            fn.insts[id].dead) return (hextr("opaque",2492),reject_opaque());
+         writes[id] = 0x70u;  // X0; zero means no write.
+       }
+       table.resume_writes = writes;
+@@ -2500,9 +2502,9 @@
+         if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+         any_ret = true;
+         const uint32_t rv = fn.terms[b].val;
+-        if (rv >= fn.num_insts || fn.insts[rv].dead) return reject_opaque();
++        if (rv >= fn.num_insts || fn.insts[rv].dead) return (hextr("opaque",2503),reject_opaque());
+       }
+-      if (!any_ret) return reject_opaque();
++      if (!any_ret) return (hextr("opaque",2505),reject_opaque());
+     }
+     fn.ret_abi_ambiguous = false;
+   } else if (opaque_result) {
+@@ -2511,11 +2513,11 @@
+     // Only the private C argument builder has a void return type.
+     if (!table.resume_general || !table.resume_bytes || table.resume_saved_gp ||
+         table.count != 1u || !table.sites || table.sites[0].has_proto ||
+-        table.sites[0].ret_only_bound) return reject_opaque();
++        table.sites[0].ret_only_bound) return (hextr("opaque",2514),reject_opaque());
+     const auto id = table.sites[0].call_inst_id;
+     if (id >= fn.num_insts || fn.insts[id].op != OP_CALL ||
+         fn.insts[id].pc != fn.dec[fn.word_count - 4u].pc ||
+-        fn.terms[0].val != id) return reject_opaque();
++        fn.terms[0].val != id) return (hextr("opaque",2518),reject_opaque());
+     fn.terms[0].val = kNoVal;
+     if (fn.insts[id].use_count) --fn.insts[id].use_count;
+     fn.has_ret_val = false;
+@@ -2652,7 +2654,7 @@
+   if (joined_result && table.count == 1u && table.sites[0].has_resume_x20_val &&
+       table.sites[0].resume_icall_target_is_x8) {
+     const auto receiver = table.sites[0].resume_x20_val;
+-    if (receiver >= fn.num_insts || fn.insts[receiver].dead) return reject_opaque();
++    if (receiver >= fn.num_insts || fn.insts[receiver].dead) return (hextr("opaque",2655),reject_opaque());
+   }
+ 
+   // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.
+@@ -3003,7 +3005,7 @@
+       if (scalar_width(types.type_of(root)) != width && !all_poly_zero(root)) consistent = false;
+     }
+     if (!consistent || !independent) {
+-      out->status = HEX_ERR_UNSUPPORTED;
++      hextr("dec",3006);out->status = HEX_ERR_UNSUPPORTED;
+       out->failed_stage = IRV2_VALIDATE;
+       out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+       out->validate.ok = false;
+@@ -3201,7 +3203,7 @@
+           ? (!fn.has_ret_val || !fn.ret_is_fp || declared_fp_bits != fn.ret_width)
+           : (declared_vec || fn.ret_is_fp));
+     if (declared_return_bank_mismatch) {
+-      out->status = HEX_ERR_UNSUPPORTED;
++      hextr("dec",3204);out->status = HEX_ERR_UNSUPPORTED;
+       out->failed_stage = IRV2_VALIDATE;
+       out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+       out->validate.ok = false;
+@@ -3213,7 +3215,7 @@
+       // A local RET only records one SSA value. Lowering a declared wide
+       // result here would silently lose the independently reaching x1.
+       // A proven tail branch can forward both registers without that edge.
+-      out->status = HEX_ERR_UNSUPPORTED;
++      hextr("dec",3216);out->status = HEX_ERR_UNSUPPORTED;
+       out->failed_stage = IRV2_VALIDATE;
+       out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+       out->validate.ok = false;
+@@ -3280,14 +3282,14 @@
+   if (opaque_result &&
+       (!(res.func_ast.resume_general || (joined_result && res.func_ast.resume_x8_general)) ||
+        !res.func_ast.resume_sites || res.func_ast.resume_count != table.count))
+-    return reject_opaque();
++    return (hextr("opaque",3283),reject_opaque());
+   if (!res.structurer.ok) {
+     out->status = HEX_ERR_INTERNAL;
+     out->failed_stage = IRV2_STRUCTURE;
+     return HEX_ERR_INTERNAL;
+   }
+   if (res.printed.declaration_conflict) {
+-    out->status = HEX_ERR_UNSUPPORTED;
++    hextr("dec",3290);out->status = HEX_ERR_UNSUPPORTED;
+     out->failed_stage = IRV2_VALIDATE;
+     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+     out->validate.ok = false;
+@@ -3325,7 +3327,7 @@
+     // The rejected text stays available for diagnostics only.
+     out->text = res.printed.text;
+     out->text_len = res.printed.text_len;
+-    out->status = HEX_ERR_UNSUPPORTED;
++    hextr("dec",3328);out->status = HEX_ERR_UNSUPPORTED;
+     out->failed_stage = IRV2_VALIDATE;
+     return HEX_ERR_UNSUPPORTED;
+   }
+diff -ru cpp/src/decompiler/ir/ir_ssa.cpp cpp/src/decompiler/ir/ir_ssa.cpp
+--- cpp/src/decompiler/ir/ir_ssa.cpp	2026-12-23 03:46:09.542898270 +0000
++++ cpp/src/decompiler/ir/ir_ssa.cpp	2026-12-23 04:02:25.834933185 +0000
+@@ -1,3 +1,7 @@
++#include <cstdlib>
++#include <cstring>
++#include "hextr.hpp"
++#line 1 "cpp/src/decompiler/ir/ir_ssa.cpp"
+ #include "decompiler/ir/ir_ssa.hpp"
+ 
+ #include <stddef.h>
+@@ -411,7 +415,7 @@
+                                        uint32_t br_idx,
+                                        SsaSwitchHint* out_hint) {
+   const DecInsn& br = dec[br_idx];
+-  if (br.kind != DEC_BR || br.rn >= 31u) return false;
++  if (br.kind != DEC_BR || br.rn >= 31u) return (hextr("jt",414),false);
+ 
+   uint32_t run_start = br_idx;
+   while (run_start > 0u) {
+@@ -433,7 +437,7 @@
+     }
+     break;
+   }
+-  if (cursor < run_start || !insn_writes_gp_reg(dec[cursor], cur_reg)) return false;
++  if (cursor < run_start || !insn_writes_gp_reg(dec[cursor], cur_reg)) return (hextr("jt",436),false);
+ 
+   bool has_base = false;
+   uint64_t base_pc = 0ULL;
+@@ -465,7 +469,7 @@
+       entry_reg = def.rm;
+       entry_shift = def.aux;
+     }
+-    if (entry_reg >= 31u || entry_shift > 4u) return false;
++    if (entry_reg >= 31u || entry_shift > 4u) return (hextr("jt",468),false);
+     for (uint32_t k = cursor; k > run_start; --k) {
+       const DecInsn& dk = dec[k - 1u];
+       if (!insn_writes_gp_reg(dk, entry_reg)) continue;
+@@ -476,21 +480,24 @@
+       break;
+     }
+   } else {
+-    return false;
++    return (hextr("jt",479),false);
+   }
+ 
+-  if (ld_idx == UINT32_MAX) return false;
++  if (ld_idx == UINT32_MAX) return (hextr("jt",482),false);
+   const DecInsn& ld = dec[ld_idx];
+   // REG-IR-RODATA (test_arm64_general_emit_native): ldr x8,[x8,w1,sxtw]
+   // advances one byte. Reading consecutive u64 entries would invent cases.
+-  if (ld.rm >= 31u || ld.subop > 3u || (1u << ld.subop) != ld.aux) return false;
++  if (ld.rm >= 31u || ld.subop > 3u || (1u << ld.subop) != ld.aux) return (hextr("jt",486),false);
+ 
+   uint64_t table_addr = 0ULL;
+   if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, ld_idx, ld.rn, 0u, &table_addr)) {
+-    return false;
++    return (hextr("jt",490),false);
+   }
+ 
+-  const uint8_t idx_reg = ld.rm;
++  uint8_t idx_reg = ld.rm;
++  const char* jx = getenv("HEX_JT"); auto on=[&](char c){return jx&&strchr(jx,c)!=nullptr;};
++  bool zext_proved = false; uint32_t idx_def = UINT32_MAX;
++  for (uint32_t q = run_start; q < ld_idx; ++q) if (insn_writes_gp_reg(dec[q], idx_reg)) idx_def = q;
+   bool found_bounds = false;
+   uint32_t case_count = 0u;
+   uint8_t sel_reg = idx_reg;
+@@ -498,25 +505,39 @@
+   int64_t min_case_val = 0;
+ 
+   auto check_cmp_before = [&](uint32_t bcond_idx, uint8_t reg_to_match) -> bool {
+-    if (bcond_idx == 0u || dec[bcond_idx].kind != DEC_B_COND) return false;
++    if (bcond_idx == 0u || dec[bcond_idx].kind != DEC_B_COND) return (hextr("jt",501),false);
+     const uint8_t cc = dec[bcond_idx].subop;
+-    if (cc != 8u && cc != 2u && cc != 9u) return false;
++    if (cc != 8u && cc != 2u && cc != 9u) return (hextr("jt",503),false);
+     const uint32_t lim = (bcond_idx > 8u) ? (bcond_idx - 8u) : 0u;
+     for (uint32_t k = bcond_idx; k > lim; --k) {
+       // REG-IR-SWITCH-GUARD: no entry may bypass CMP and supply other flags.
+-      if (is_branch_target[k]) return false;
++      if (is_branch_target[k]) return (hextr("jt",507),false);
+       const DecInsn& dk = dec[k - 1u];
+       if (dk.kind == DEC_SUB_IMM && (dk.flags & DEC_FLAG_SETS_FLAGS) != 0u &&
+           dk.rd == 31u && dk.rn == reg_to_match) {
+         const uint64_t imm = dk.imm_u;
+         const uint64_t cnt64 = (cc == 2u) ? imm : (imm + 1ULL);
+-        if (cnt64 == 0ULL || cnt64 > 4096ULL) return false;
++        if (cnt64 == 0ULL || cnt64 > 4096ULL) return (hextr("jt",513),false);
+         // The unsigned guard proves 0..4095, so UXTW and SXTW agree on
+         // both W and X comparisons. CMP Wn proves nothing about Xn[63:32]
+         // consumed by LSL/SXTX (REG-IR-SWITCH-WIDTH).
+-        if (dk.width != 32u && dk.width != 64u) return false;
+-        if (ld.aux2 != 2u && ld.aux2 != 6u &&
+-            !(dk.width == 64u && (ld.aux2 == 3u || ld.aux2 == 7u))) return false;
++        if (dk.width != 32u && dk.width != 64u) return (hextr("jt",517),false);
++        bool wz = zext_proved;
++        if (on('C') && dk.width == 32u) {
++          for (uint32_t m = k - 1u; m > 0u; --m) {
++            const DecInsn& dm = dec[m - 1u];
++            if (is_branch_target[m] || is_block_terminator(dm) || dm.kind == DEC_BL || dm.kind == DEC_BLR) break;
++            if (!insn_writes_gp_reg(dm, reg_to_match)) continue;
++            switch (dm.kind) {
++              case DEC_ADD_IMM: case DEC_SUB_IMM: case DEC_ADD_REG: case DEC_SUB_REG:
++              case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_UBFM: wz |= dm.width == 32u; break;
++              default: break;
++            }
++            break;
++          }
++        }
++        if (!wz && ld.aux2 != 2u && ld.aux2 != 6u &&
++            !(dk.width == 64u && (ld.aux2 == 3u || ld.aux2 == 7u))) return (hextr("jt",519),false);
+         case_count = static_cast<uint32_t>(cnt64);
+         sel_width = dk.width;
+         const uint32_t sub_lim = (k - 1u > 6u) ? (k - 7u) : 0u;
+@@ -549,18 +570,29 @@
+           dk.kind == DEC_BL || dk.kind == DEC_BLR || is_pac_call(dk) || dk.kind == DEC_SVC ||
+           dk.kind == DEC_MSR || insn_writes_gp_reg(dk, reg_to_match)) break;
+     }
+-    return false;
++    return (hextr("jt",552),false);
+   };
+ 
+   // REG-IR-SWITCH-GUARD (test_arm64_ir_ssa_native): the checked value
+   // must reach the load unchanged, even when BR uses the pre-SUB selector.
+-  for (uint32_t q = run_start; q < ld_idx; ++q) {
+-    if (insn_writes_gp_reg(dec[q], idx_reg)) return false;
++  uint8_t bound_reg = idx_reg;
++  if (idx_def != UINT32_MAX && (ld.aux2 == 3u || ld.aux2 == 7u)) {
++    const DecInsn& df = dec[idx_def];
++    if (on('B') && df.kind == DEC_LOGIC_REG && df.width == 32u && (df.subop >> 2u) == 1u && df.rn == 31u && df.rm < 31u &&
++        df.aux == 0u && (df.flags & DEC_FLAG_INVERT_RM) == 0u) {
++      bool clean = true;
++      for (uint32_t q = run_start; q < idx_def; ++q) if (insn_writes_gp_reg(dec[q], df.rm)) clean = false;
++      if (clean) { bound_reg = df.rm; zext_proved = true; idx_def = UINT32_MAX; }
++    } else if (on('A') && df.kind == DEC_UBFM && df.aux2 == df.width - 1u && df.aux != 0u && df.width - df.aux <= 8u) {
++      found_bounds = true; case_count = 1u << (df.width - df.aux); sel_width = df.width; idx_def = UINT32_MAX;
++    }
+   }
+-  if (run_start > 0u && !is_branch_target[run_start] && dec[run_start - 1u].kind == DEC_B_COND &&
++  if (idx_def != UINT32_MAX) return (hextr("jt",558),false);
++  if (!found_bounds && run_start > 0u && !is_branch_target[run_start] && dec[run_start - 1u].kind == DEC_B_COND &&
+       (dec[run_start - 1u].subop == 8u || dec[run_start - 1u].subop == 2u) &&
+-      dec[run_start - 1u].target_idx > br_idx) {
+-    found_bounds = check_cmp_before(run_start - 1u, idx_reg);
++      (dec[run_start - 1u].target_idx > br_idx || (on('D') && dec[run_start - 1u].target_idx < run_start))) {
++    found_bounds = check_cmp_before(run_start - 1u, bound_reg);
++    if (found_bounds && bound_reg != idx_reg) { sel_reg = idx_reg; min_case_val = 0; }
+   }
+   if (!found_bounds && run_start > 0u && is_branch_target[run_start] == kOnlyLsTarget &&
+       is_block_terminator(dec[run_start - 1u]) && !is_cond_branch_kind(dec[run_start - 1u].kind)) {
+@@ -568,23 +600,24 @@
+     for (uint32_t k = run_start; k > scan_lo; --k) {
+       const DecInsn& dk = dec[k - 1u];
+       if (dk.kind == DEC_B_COND && dk.subop == 9u && dk.target_idx == run_start) {
+-        if (check_cmp_before(k - 1u, idx_reg)) {
++        if (check_cmp_before(k - 1u, bound_reg)) {
++          if (bound_reg != idx_reg) { sel_reg = idx_reg; min_case_val = 0; }
+           found_bounds = true;
+           break;
+         }
+       }
+     }
+   }
+-  if (!found_bounds || case_count == 0u) return false;
+-  if (table_addr > UINT64_MAX - (static_cast<uint64_t>(case_count) * ld.aux - 1u)) return false;
++  if (!found_bounds || case_count == 0u) return (hextr("jt",578),false);
++  if (table_addr > UINT64_MAX - (static_cast<uint64_t>(case_count) * ld.aux - 1u)) return (hextr("jt",579),false);
+   // A recovered selector must still contain the checked index at BR.
+   for (uint32_t q = ld_idx; q < br_idx; ++q) {
+-    if (insn_writes_gp_reg(dec[q], sel_reg)) return false;
++    if (insn_writes_gp_reg(dec[q], sel_reg)) return (hextr("jt",582),false);
+   }
+ 
+   uint32_t* target_idxs = arena.alloc<uint32_t>(case_count);
+   int64_t* case_vals = arena.alloc<int64_t>(case_count);
+-  if (!target_idxs || !case_vals) return false;
++  if (!target_idxs || !case_vals) return (hextr("jt",587),false);
+ 
+   const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
+   const uint64_t code_end = (base_addr <= UINT64_MAX - code_bytes) ? (base_addr + code_bytes) : UINT64_MAX;
+@@ -601,7 +634,7 @@
+     uint8_t raw[8] = {};
+     const uint64_t entry_addr = table_addr + static_cast<uint64_t>(k) * ld.aux;
+     if (!read_target_bytes(words, base_addr, word_count, opts, entry_addr, ld.aux, raw)) {
+-      return false;
++      return (hextr("jt",604),false);
+     }
+     uint64_t uval = 0ULL;
+     for (uint32_t b = 0u; b < ld.aux; ++b) {
+@@ -620,7 +653,7 @@
+     }
+ 
+     if (target_pc < base_addr || target_pc >= code_end || ((target_pc - base_addr) & 3ULL) != 0ULL) {
+-      return false;
++      return (hextr("jt",623),false);
+     }
+     target_idxs[k] = static_cast<uint32_t>((target_pc - base_addr) / 4ULL);
+     case_vals[k] = min_case_val + static_cast<int64_t>(k);
+@@ -3122,7 +3155,7 @@
+     for (uint32_t i = out->blk_start[b]; i < out->blk_end[b]; ++i) {
+       const DecInsn& d = out->dec[i];
+       if (d.kind == DEC_INVALID || (d.kind == DEC_NEON_OPAQUE && d.subop == 0u)) {
+-        return HEX_ERR_UNSUPPORTED;
++        return (hextr("ssa",3125),HEX_ERR_UNSUPPORTED);
+       }
+     }
+   }
+@@ -5018,11 +5051,11 @@
+                   // contract. Power-of-two scaling is exact until overflow,
+                   // which saturates to the same integer endpoint.
+                   if (d.imm_u > d.width || (d.aux != 32u && d.aux != 64u))
+-                    return HEX_ERR_UNSUPPORTED;
++                    return (hextr("ssa",5021),HEX_ERR_UNSUPPORTED);
+                   const IrInst& source = out->insts[ins.src0];
+                   // Mixed-width scalar reads need an explicit bit bridge.
+                   if ((source.width == 32u || source.width == 64u) &&
+-                      source.width != d.aux) return HEX_ERR_UNSUPPORTED;
++                      source.width != d.aux) return (hextr("ssa",5025),HEX_ERR_UNSUPPORTED);
+                   IrInst factor = make_base_inst(OP_FP_MOV, d.aux, b, d.pc);
+                   factor.reg_class = REG_CLASS_VEC;
+                   factor.vec_subview = d.vec_subview;
+@@ -5056,7 +5089,7 @@
+               const bool gp = d.kind == DEC_SIMD_INS_GP;
+               const uint32_t esize = d.aux;
+               if (esize == 0u || (d.aux2 % esize) != 0u || (!gp && (d.imm_u % esize) != 0u))
+-                return HEX_ERR_UNSUPPORTED;
++                return (hextr("ssa",5059),HEX_ERR_UNSUPPORTED);
+               IrInst lane = make_base_inst(OP_NEON_INTRINSIC, 128u, b, d.pc);
+               lane.reg_class = REG_CLASS_VEC;
+               lane.vec_subview = VEC_SUB_Q;
+@@ -5114,7 +5147,7 @@
+               if (d.rd >= kNumGpRegs) break;
+               if (!prove(prove, vector, d.aux2, d.aux, 0u, &proof)) {
+                 // No scalar origin: read the lane from the vector value itself.
+-                if (d.aux == 0u || (d.aux2 % d.aux) != 0u || vector >= out->num_insts) return HEX_ERR_UNSUPPORTED;
++                if (d.aux == 0u || (d.aux2 % d.aux) != 0u || vector >= out->num_insts) return (hextr("ssa",5117),HEX_ERR_UNSUPPORTED);
+                 IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                 lane.reg_class = REG_CLASS_GP;
+                 lane.subop = IR_NEON_LANE_UMOV;
+@@ -5146,7 +5179,7 @@
+               const uint32_t end = static_cast<uint32_t>(d.aux2) + d.aux;
+               // Only D8–D15's low half can be proved live across an AAPCS64 call.
+               const uint32_t vector = read_vec(d.rn, end <= 64u ? 64u : 128u);
+-              if (vector >= out->num_insts) return HEX_ERR_UNSUPPORTED;
++              if (vector >= out->num_insts) return (hextr("ssa",5149),HEX_ERR_UNSUPPORTED);
+               const IrInst& def = out->insts[vector];
+               const uint8_t raw_width = def.width;
+               const bool gp_backed =
+@@ -5168,7 +5201,7 @@
+                     def.width == 128u;
+                 if (def.dead || d.aux == 0u || (d.aux2 % d.aux) != 0u || end > 128u ||
+                     (def.op != OP_NEON_INTRINSIC && !q_load && !q_param)) {
+-                  return HEX_ERR_UNSUPPORTED;
++                  return (hextr("ssa",5171),HEX_ERR_UNSUPPORTED);
+                 }
+                 if (d.rd >= kNumGpRegs) break;
+                 IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+@@ -5266,7 +5299,7 @@
+             }
+ 
+             case DEC_FP_CCMP: {
+-              if (d.aux2 != 0u) return HEX_ERR_UNSUPPORTED;  // signaling FCCMPE
++              if (d.aux2 != 0u) return (hextr("ssa",5269),HEX_ERR_UNSUPPORTED);  // signaling FCCMPE
+               const uint32_t incoming = cur_val[kSlotFlags];
+               const uint32_t imm_nzcv = make_const(b, 32u, d.aux, d.pc);
+               if (incoming == kNoVal || imm_nzcv == kNoVal) return HEX_ERR_OOM;
+@@ -5823,7 +5856,7 @@
+                 if (!set_slot(reg_slot_vec(d.rd), lid)) return HEX_ERR_OOM;
+                 break;
+               }
+-              return HEX_ERR_UNSUPPORTED;
++              return (hextr("ssa",5826),HEX_ERR_UNSUPPORTED);
+             }
+ 
+             case DEC_BARRIER: {
+@@ -5982,7 +6015,7 @@
+             }
+ 
+             default:
+-              return HEX_ERR_UNSUPPORTED;
++              return (hextr("ssa",5985),HEX_ERR_UNSUPPORTED);
+           }
+           if (oom_hit) return HEX_ERR_OOM;
+           // W2a: commit the snapshot only if this word actually produced a call.
+@@ -6227,15 +6260,15 @@
+         for (uint32_t k = blk_phi_off[0]; k < blk_phi_off[1]; ++k) {
+           const uint32_t id = blk_phi_ids[k];
+           if (entry_redef[out->insts[id].slot] && (entry_read[id] & 1u) != 0u)
+-            return HEX_ERR_UNSUPPORTED;
++            return (hextr("ssa",6230),HEX_ERR_UNSUPPORTED);
+         }
+       }
+       for (uint32_t sl = 0u; sl < nslots; ++sl) {
+         if (!entry_redef[sl]) continue;
+         // A promoted stack slot has no entry definition to compare reads with.
+-        if (sl >= kNumArchSlots) return HEX_ERR_UNSUPPORTED;
++        if (sl >= kNumArchSlots) return (hextr("ssa",6236),HEX_ERR_UNSUPPORTED);
+         const uint32_t ev = entry_val[sl];
+-        if (ev < out->num_insts && (entry_read[ev] & 1u) != 0u) return HEX_ERR_UNSUPPORTED;
++        if (ev < out->num_insts && (entry_read[ev] & 1u) != 0u) return (hextr("ssa",6238),HEX_ERR_UNSUPPORTED);
+       }
+     }
+ 
+diff -ru cpp/src/decompiler/ir/ir_ssa_call_abi.cpp cpp/src/decompiler/ir/ir_ssa_call_abi.cpp
+--- cpp/src/decompiler/ir/ir_ssa_call_abi.cpp	2026-12-23 03:46:09.542898270 +0000
++++ cpp/src/decompiler/ir/ir_ssa_call_abi.cpp	2026-12-23 03:57:22.302742338 +0000
+@@ -1,3 +1,4 @@
++#include "hextr.hpp"
+ #include "decompiler/ir/ir_ssa_call_abi.hpp"
+ 
+ namespace hex::decompiler::ir {
+@@ -3102,7 +3103,7 @@
+       // Guessed arguments are emitted as a GP prefix and then an FP prefix.
+       const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+       if (snap && !(resolved && proto.has_return && !proto.caller_inferred))
+-        s.indirect_result_unknown = reads_indirect_result(fn, scratch, *snap, i);
++        s.indirect_result_unknown = !((ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) && hexnot(ins.imm, 1u<<8)) && reads_indirect_result(fn, scratch, *snap, i);
+       const bool valid_args = snap &&
+           (ins.call_arg_cnt == 0u ||
+            (fn.call_args && ins.call_arg_off <= fn.num_call_args &&
+@@ -3480,7 +3481,7 @@
+       // For a direct self-recursive call where fn provably never reads or escapes
+       // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
+       const bool proven_zero_stack_self_call =
+-          self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr;
++          (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr) || ((ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) && hexnot(ins.imm, 1u<<20));
+       uint32_t frame_bytes = 0u;
+       bool mirror_guard = false;
+       bool used_d1 = false;
+@@ -3632,7 +3633,7 @@
+       const auto& ins = fn.insts[site.call_inst_id];
+       if (site.has_proto || site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes ||
+           (ins.op != OP_CALL && ins.op != OP_ICALL) ||
+-          (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr)) continue;
++          (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr) || ((ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop != 1u)) && hexnot(ins.imm, 1u<<20))) continue;
+       const auto id = site.call_inst_id;
+       const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
+       uint32_t frame_bytes = 0u;
+diff -ru cpp/src/engine_runtime.cpp cpp/src/engine_runtime.cpp
+--- cpp/src/engine_runtime.cpp	2026-12-23 03:46:09.546898270 +0000
++++ cpp/src/engine_runtime.cpp	2026-12-23 03:59:38.113801180 +0000
+@@ -720,3 +720,5 @@
+ }
+ 
+ }  // extern "C"
++
++void hextr_set_rodata(unsigned long long va,const uint8_t*p,uint32_t n){g_default_decomp_session.rodata.va=va;g_default_decomp_session.rodata.bytes=p;g_default_decomp_session.rodata.len=n;}
+Only in cpp/src: hextr.hpp
+--- tools/decompiler/quality/native-decompile-runner.cpp	2026-12-22 06:36:53.768659727 +0000
++++ tools/decompiler/quality/native-decompile-runner.cpp	2026-12-23 03:59:38.114003179 +0000
+@@ -19,7 +19,20 @@
+ #include <vector>
+ 
+ #include "../../../cpp/src/engine_runtime.hpp"
++#include "hextr.hpp"
+ 
++#include <fstream>
++#include <iterator>
++#include <cstring>
++#include <map>
++void hextr_set_rodata(unsigned long long,const uint8_t*,uint32_t);
++static void hexrod(long idx){
++  static bool init=false;static std::map<long,int> src;static std::vector<uint8_t> f[3];static uint32_t tl[3];
++  if(!getenv("HEX_ROD"))return;
++  if(!init){init=true;std::ifstream s(std::string(getenv("HEX_ROD"))+"/src.txt");long i;int k;while(s>>i>>k)src[i]=k;const char*n[]={"battlecats","bainary-test","YWP"};
++   for(int j=0;j<3;j++){std::ifstream b(std::string("/home/user/hex-ida/tests/.real-fixtures/")+n[j],std::ios::binary);f[j].assign(std::istreambuf_iterator<char>(b),{});uint32_t nc;memcpy(&nc,&f[j][16],4);size_t o=32;while(nc--){uint32_t c,z;memcpy(&c,&f[j][o],4);memcpy(&z,&f[j][o+4],4);if(c==0x19&&!strcmp((char*)&f[j][o+8],"__TEXT")){uint64_t fs,fo;memcpy(&fo,&f[j][o+40],8);memcpy(&fs,&f[j][o+48],8);if(fo)abort();tl[j]=(uint32_t)fs;}o+=z;}}}
++  auto it=src.find(idx);if(it==src.end())hextr_set_rodata(0,nullptr,0);else hextr_set_rodata(0x100000000ull,f[it->second].data(),tl[it->second]);
++}
+ namespace {
+ 
+ bool parse_abi_target_kind(const std::string& raw, uint32_t* out_kind) {
+@@ -170,25 +183,26 @@
+       return 1;
+     }
+ 
+-    hex_engine_scratch_reset();
++    hex_engine_scratch_reset(); g_hextr.clear(); g_hexgap.clear(); g_hexidx=idx; hexrod(idx);
+     const HexStatus st = hex_engine_decompile_arm64(
+         words.data(),
+         static_cast<uint32_t>(words.size()),
+         base,
+         name.c_str(),
+         static_cast<uint32_t>(name.size()),
+-        HEX_EMIT_FLAG_RECOMPILE_C);
++        getenv("HEX_DISPLAY")?0u:HEX_EMIT_FLAG_RECOMPILE_C);
+ 
+     const char* text_ptr = (st == HEX_OK) ? hex_engine_decompile_get_text_ptr() : nullptr;
+     const uint32_t text_len = (st == HEX_OK) ? hex_engine_decompile_get_text_len() : 0u;
+     const int32_t tier = hex_engine_decompile_last_tier();
+ 
+     std::printf(
+-        "{\"idx\":%lld,\"status\":%d,\"tier\":%d,\"abi\":\"%s\",\"text\":",
++        "{\"idx\":%lld,\"status\":%d,\"tier\":%d,\"abi\":\"%s\",\"tr\":{",
+         idx,
+         static_cast<int>(st),
+         static_cast<int>(tier),
+         abi_target_kind_name(target_kind));
++    {bool c=false;for(auto&k:g_hextr){std::printf("%s\"%s\":%d",c?",":"",k.first.c_str(),k.second);c=true;}} std::fputs("},\"gaps\":[",stdout);{bool c=false;for(auto&g:g_hexgap){std::printf("%s[\"%s\",%llu,%llu,%d]",c?",":"",g.k,g.target,g.pc,g.reg);c=true;}}std::fputs("],\"text\":",stdout);
+     write_json_escaped(text_ptr ? text_ptr : "", text_len);
+     std::fputs("}\n", stdout);
+   }
