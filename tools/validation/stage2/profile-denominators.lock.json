@@ -413,8 +413,8 @@
         "tools/validation/rebuild-independent-oracle.mjs",
         "tools/validation/stage2/build-profile-denominator-inventory.mjs"
       ],
-      "inventoryHash": "stage2-denominator-inventory:00af49dbcdd3e124d9aca9a3ee5d3bed",
-      "lockHash": "stage2-denominator-item:68df215a35609917d0284d97961529ca"
+      "inventoryHash": "stage2-denominator-inventory:25f54f181bfb38bea446c89004a87db7",
+      "lockHash": "stage2-denominator-item:65a75f531df4c277efb81b3d2c80e60e"
     },
     "S2-F6-ELF": {
       "id": "stage2-denominator:S2-F6-ELF:v1",
@@ -445,8 +445,8 @@
         "tools/validation/rebuild-independent-oracle.mjs",
         "tools/validation/stage2/build-profile-denominator-inventory.mjs"
       ],
-      "inventoryHash": "stage2-denominator-inventory:00af49dbcdd3e124d9aca9a3ee5d3bed",
-      "lockHash": "stage2-denominator-item:926dbf14ed7d75eb5a491e7878ee57ce"
+      "inventoryHash": "stage2-denominator-inventory:25f54f181bfb38bea446c89004a87db7",
+      "lockHash": "stage2-denominator-item:89d2697f24c49ce7e69e71f97bef8ffe"
     },
     "S2-F6-PE": {
       "id": "stage2-denominator:S2-F6-PE:v1",
@@ -490,8 +490,8 @@
         "tools/validation/rebuild-independent-oracle.mjs",
         "tools/validation/stage2/build-profile-denominator-inventory.mjs"
       ],
-      "inventoryHash": "stage2-denominator-inventory:00af49dbcdd3e124d9aca9a3ee5d3bed",
-      "lockHash": "stage2-denominator-item:5b529e3961377dfaf484a231add8c06b"
+      "inventoryHash": "stage2-denominator-inventory:25f54f181bfb38bea446c89004a87db7",
+      "lockHash": "stage2-denominator-item:f40877b346208296abbfea992a80e9bb"
     },
     "S2-P12-KNOWLEDGE": {
       "id": "stage2-denominator:S2-P12-KNOWLEDGE:v1",
@@ -626,5 +626,5 @@
       "lockHash": "stage2-denominator-item:ce99df2bf56d59d53ab8a7c7cdc9ee80"
     }
   },
-  "lockHash": "stage2-denominator-lock:90aa80cb221c2bc973fc1f02b45d5052"
+  "lockHash": "stage2-denominator-lock:1ae85090ed86e7a52fc028528598396e"
 }
