@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "decompiler/ir/ir_core.hpp"
+#include "decompiler/ir/ir_type_env.hpp"
 #include "decompiler/user_context.hpp"
 
 namespace hex::decompiler::ir {
@@ -125,6 +126,12 @@ void assign_ir_names(
     const TilSymbolTable* til_syms,
     const IrNamingConfig* config,
     IrNameTable* out_table);
+
+struct CType;
+// Call after user field lookup. The result borrows the mounted TIL name.
+const char* resolve_ir_til_field_name(const hex::til::TilView& til, const IrType& base,
+                                      const CType& emitted_base, uint32_t offset,
+                                      const CType& element, uint64_t stride);
 
 // Resolves a user-defined struct field name for an IR base pointer at `offset`, checking both
 // the base IDA name (e.g. `a1`) and the renamed final name (e.g. `ctx`).

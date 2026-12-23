@@ -21,8 +21,11 @@ const LIBC_TEXT_FIRST = new Set(['printf', 'puts']); // exact imported names, no
 const LOOKUP_BY_IMAGE = new WeakMap();
 const MAX_ADDRESS_CHECKS = 64;
 const ELF64_ADDRESS_END = 1n << 64n;
-const COPY_IMPORT = /^extern uint64_t memcpy\(\);$/;
-const COPY_CALL = /^(\s*(?:(?:return\s+|[A-Za-z_]\w*\s*=\s*))?memcpy\(\s*[A-Za-z_]\w*\s*,\s*)([A-Za-z_]\w*|\(void\s*\*\)\s*\(\(uint64_t\)unk_[0-9a-fA-F]{1,16}\s*\+\s*(?:0x[0-9a-fA-F]{1,16}|(?:0|[1-9][0-9]{0,19}))\))(\s*,\s*(0|[1-9][0-9]?)\s*\);\s*)$/;
+// REG-MCP-ELF-READONLY-COPY-DISPLAY (tests/hex-ida-mcp.test.mjs):
+// the library table emits a typed memcpy; retain the earlier spelling for
+// existing output without accepting arbitrary user prototypes.
+const COPY_IMPORT = /^extern (?:uint64_t memcpy\(\)|void\* memcpy\(void\*, const void\*, __SIZE_TYPE__\));$/;
+const COPY_CALL = /^(\s*(?:(?:return\s+|[A-Za-z_]\w*\s*=\s*))?(\(\(u?int64_t\))?memcpy\(\s*(?:\(void\s*\*\)\s*)?[A-Za-z_]\w*\s*,\s*)([A-Za-z_]\w*|\(void\s*\*\)\s*\(\(uint64_t\)unk_[0-9a-fA-F]{1,16}\s*\+\s*(?:0x[0-9a-fA-F]{1,16}|(?:0|[1-9][0-9]{0,19}))\))(\s*,\s*(0|[1-9][0-9]?)\s*\)(\))?;\s*)$/;
 const COPY_STATIC_SOURCE = /^\(void\s*\*\)\s*\(\(uint64_t\)(unk_([0-9a-fA-F]{1,16}))\s*\+\s*(0x[0-9a-fA-F]{1,16}|(?:0|[1-9][0-9]{0,19}))\)$/;
 
 function spanOverlaps(r, lo, hi) {
@@ -297,7 +300,10 @@ function findReadonlyCopy(lines, declarationRows, image) {
     }
     const exact = COPY_CALL.exec(line);
     if (externRow < 0 || call || !exact || !COPY_CALL.test(mask)) return null;
-    const [, head, expr, tail, length] = exact;
+    // REG-MCP-ELF-READONLY-COPY-DISPLAY: pointer results assigned to
+    // X-register temporaries are printed as ((uint64_t)memcpy(...)).
+    const [, head, cast, expr, tail, length, closeCast] = exact;
+    if (Boolean(cast) !== Boolean(closeCast)) return null;
     const staticSource = COPY_STATIC_SOURCE.exec(expr);
     if (staticSource) {
       const [, base, va, offset] = staticSource;
@@ -538,7 +544,7 @@ export function projectElfStringDisplay(code, { image, bytes, strings, textConsu
     }
     if (notes.length) lines[i] += ` // ${notes.join('; ')}`;
   }
-  const copyRead = code.includes('extern uint64_t memcpy();') ? findReadonlyCopy(lines, declarationRows, image) : null;
+  const copyRead = code.includes(' memcpy(') ? findReadonlyCopy(lines, declarationRows, image) : null;
   if (!touched.size && !tableReads.length && !copyRead) return code;
 
   // Check uses after all rewrites, including constructor references and

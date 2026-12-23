@@ -4,7 +4,7 @@ import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../progra
 import { prepareBoundedIndexedBodyWindows, rankCandidates } from '../rank.js';
 import { findConditionedStateChecks } from './conditioned-state-check.js';
 import { vendorsOf } from '../vendors.js';
-import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
+import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointWorkerStartup, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
 import { VERDICT, verdictRank } from '../evidence.js';
 import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
@@ -44,6 +44,10 @@ function numericLeadProgram(program) {
 function withNumericLeads(ranked, goal, details, limit, symbols) {
   if (limit <= 0 || (goal?.id !== 'level' && goal?.id !== 'score')) return ranked;
   const code = goal.id === 'level' ? 'threshold-coefficient' : 'threshold-input-return';
+  return appendNumericObservations(ranked, code, details, symbols);
+}
+
+function appendNumericObservations(ranked, code, details, symbols) {
   const rows = Array.from(ranked.candidates || []);
   const originalSemantic = ranked.semanticCandidates ?? rows.filter((row) => !row.structuralOnly);
   const newLeads = [];
@@ -65,12 +69,37 @@ function withNumericLeads(ranked, goal, details, limit, symbols) {
     if (newLeads.length >= THRESHOLD_LEAD_LIMIT) break;
   }
   if (!used.size) return ranked;
+  // REG-AUTO-STRUCTURE (tests/investigation-numeric-leads.test.mjs):
+  // total is the pre-cutoff ranking pool. Anonymous observations may also
+  // occur below that cutoff, so count them separately, never twice.
   const candidates = [...rows, ...newLeads];
   return {
     ...ranked, candidates, semanticCandidates:originalSemantic,
     numericLeadCount:newLeads.length,
   };
 }
+
+async function numericObservations(input, program, signal, includeSources) {
+  abortIfNeeded(signal);
+  if (!program || !/^arm64(?:e)?$/i.test(input.architecture ?? '') ||
+      !input.codeBytes || input.textVa == null || !input.dataSections?.length) return null;
+  const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(program), signal };
+  const anchors = await findThresholdCoefficients(scan);
+  abortIfNeeded(signal);
+  const sources = includeSources && anchors.length ? traceThresholdSources({ ...scan, anchors }) : [];
+  return { anchors, sources };
+}
+
+// REG-AUTO-STRUCTURE (tests/threshold-coefficient.test.mjs): the overview
+// missed anonymous numeric relationships until a specific preset was run.
+// Scan once and publish independently of all goal rankings and pin evidence.
+async function overviewStructuralLeads(input, program, signal) {
+  const observations = await numericObservations(input, program, signal, true);
+  if (!observations) return [];
+  const rows = appendNumericObservations({candidates:[]}, 'threshold-coefficient', observations.anchors);
+  return appendNumericObservations(rows, 'threshold-input-return', observations.sources).candidates;
+}
+
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
 
 function abortError(signal, message = 'Investigation cancelled') {
@@ -365,6 +394,12 @@ function classOwnerInputsMatch(left, right) {
   return left && left.sliceIndex === right.sliceIndex && left.symbols === right.symbols
     && left.symbolsGen === right.symbolsGen && left.regions === right.regions;
 }
+// Keep the same precedence as buildWasmAnalysisInputs, including an empty
+// store value when the selected slice supplies the actual architecture.
+function analysisArchitecture(app, slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null) {
+  return storeValue(app, 'architecture') || slice?.capability?.architecture || slice?.info?.architecture || null;
+}
+
 // Everything that decides which file bytes a file-backed operation input
 // holds. Identity, not contents: a new file, slice, or region table is a miss.
 function fileBackedInputKey(app) {
@@ -376,7 +411,7 @@ function fileBackedInputKey(app) {
     sliceOffset:slice?.offset ?? slice?.info?.sliceOffset ?? null,
     sliceSize:slice?.size ?? slice?.info?.sliceSize ?? null,
     regions:storeValue(app, 'regions'),
-    architecture:storeValue(app, 'architecture') ?? slice?.capability?.architecture ?? slice?.info?.architecture ?? null,
+    architecture:analysisArchitecture(app, slice),
   };
 }
 function sameFileBackedInputKey(left, right) {
@@ -443,6 +478,7 @@ function captureAnalysisBinding(app, resolved = {}) {
   return Object.freeze({
     epoch,
     sliceIndex,
+    architecture:analysisArchitecture(app),
     symbols,
     symbolsGen,
     fields:resolved.fields ?? app?.fields ?? null,
@@ -464,6 +500,10 @@ function analysisBindingCurrent(app, binding) {
   if (binding.cxxRttiInput && !classOwnerInputsMatch(binding.cxxRttiInput, classOwnerInputs(app))) return false;
   const currentSlice = strictInteger(storeValue(app, 'sliceIndex'), -1);
   if (currentSlice == null || currentSlice !== binding.sliceIndex) return false;
+  // REG-STRUCTURAL-BINDING (tests/investigation-numeric-leads.test.mjs):
+  // ARM64 -> x86_64 can retain the slice index and epoch during an await.
+  // Never publish observations from a different instruction set.
+  if (analysisArchitecture(app) !== binding.architecture) return false;
   if (app?.symbols !== binding.symbols) return false;
   const currentSymbolsGen = strictInteger(app?.symbols?.gen, 0);
   if (currentSymbolsGen == null || currentSymbolsGen !== binding.symbolsGen) return false;
@@ -486,8 +526,8 @@ function analysisBindingCurrent(app, binding) {
   const region = app?.codeRegion?.() || execRegions(app)[0] || null;
   return (region?.id ?? null) === binding.regionId;
 }
-function assertAnalysisBinding(app, binding) {
-  if (analysisBindingCurrent(app, binding)) return;
+function assertAnalysisBinding(app, binding, input = null) {
+  if (analysisBindingCurrent(app, binding) && (!input || input.architecture === binding.architecture)) return;
   const error = new Error('investigation-analysis-binding-changed');
   error.code = 'ANALYSIS_SNAPSHOT_STALE';
   error.stale = true;
@@ -998,6 +1038,10 @@ export class InvestigationService {
       if (end != null && te !== 'bigint' && te !== 'number' && te !== 'string') return null;
       return `${regionId}:${ta}:${String(address)}:${end == null ? 'null' : `${te}:${String(end)}`}`;
     };
+    const analyzerFor = (region) => {
+      if (!cache.has(region.id)) cache.set(region.id, makePinpointAnalyzer(this.app, region, signal));
+      return cache.get(region.id);
+    };
     const fn = async (address, end, options = {}) => {
       abortIfNeeded(signal);
       abortIfNeeded(options?.signal);
@@ -1012,8 +1056,7 @@ export class InvestigationService {
         sharedModelCache.set(key, hit);
         return hit;
       }
-      let analyzer = cache.get(region.id);
-      if (!analyzer) { analyzer = makePinpointAnalyzer(this.app, region, signal); cache.set(region.id, analyzer); }
+      const analyzer = analyzerFor(region);
       const model = analyzer ? await analyzer(address, end, options) : null;
       if (key != null && model != null) {
         if (sharedModelCache.size >= LRU_LIMIT) {
@@ -1024,6 +1067,17 @@ export class InvestigationService {
       }
       return model;
     };
+    // #10138: use the requested address's region. A cached model, including
+    // one from a previous goal, needs neither a worker nor a startup wait.
+    pinpointWorkerStartup.set(fn, (address, end, options) => {
+      abortIfNeeded(signal);
+      const region = regionForAddress(this.app, address) || this.app.codeRegion?.();
+      if (!region) return;
+      const key = sharedModelCache && isCacheableOptions(options)
+        ? modelCacheKey(region.id, address, end) : null;
+      if (key != null && sharedModelCache.has(key)) return;
+      return analyzerFor(region)?.prepareWorker?.(address, end, options);
+    });
     fn.dispose = () => {
       for (const analyzer of cache.values()) {
         try { analyzer?.dispose?.(); } catch { recordFallback('investigation-service:catch_L752'); /* best-effort cleanup */ }
@@ -1195,11 +1249,9 @@ export class InvestigationService {
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
         const input = await this.#fileBackedCodeInput(options.signal);
-        if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
-          const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(context.program), signal:options.signal };
-          const anchors = await findThresholdCoefficients(scan);
-          abortIfNeeded(options.signal);
-          const details = goal.id === 'level' ? anchors : traceThresholdSources({ ...scan, anchors });
+        const observations = await numericObservations(input, context.program, options.signal, goal.id === 'score');
+        if (observations) {
+          const details = goal.id === 'level' ? observations.anchors : observations.sources;
           ranked = withNumericLeads(ranked, goal, details, rankingLimit, context.symbols);
         }
       } catch (error) {
@@ -1369,6 +1421,7 @@ export class InvestigationService {
       signal:options.signal || null,
     });
     abortIfNeeded(options.signal);
+    assertAnalysisBinding(this.app, context.binding, wasmInputs);
     const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, this.functionModelCache);
     let report;
     try {
@@ -1405,6 +1458,20 @@ export class InvestigationService {
       });
     } finally {
       overviewAnalyzer.dispose?.();
+    }
+    abortIfNeeded(options.signal);
+    if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
+      try {
+        const input = await this.#fileBackedCodeInput(options.signal);
+        assertAnalysisBinding(this.app, context.binding, input);
+        report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
+      } catch (error) {
+        abortIfNeeded(options.signal);
+        if (error?.code === 'ANALYSIS_SNAPSHOT_STALE') throw error;
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        recordFallback('investigation:threshold-shape-failed');
+        report.notes.push('threshold-shape-failed');
+      }
     }
     await this.app.analysisQueries.binaryInfo(context.snapshot, {
       signal:options.signal,
@@ -1452,4 +1519,4 @@ export function investigationServiceFor(app) {
   return service;
 }
 
-export const __investigationInternalsForTests = Object.freeze({ compactFileBackedProjection, needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches, withNumericLeads, numericLeadProgram });
+export const __investigationInternalsForTests = Object.freeze({ compactFileBackedProjection, needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches, withNumericLeads, numericLeadProgram, overviewStructuralLeads });

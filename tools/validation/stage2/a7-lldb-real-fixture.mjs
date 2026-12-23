@@ -160,15 +160,27 @@ def fail(code):
 def state_name(state):
     return lldb.SBDebugger.StateAsCString(state) or str(state)
 
-def wait_for(predicate, timeout=3.0):
-    deadline = time.time() + timeout
-    last = lldb.eStateInvalid
-    while time.time() < deadline:
-        last = process.GetState()
-        if predicate(last):
-            return last
-        time.sleep(0.01)
-    return last
+# REG-A7-ASYNC-STOP (#10135): CPU ticks can advance while LLDB still
+# reports the attach stop. Consume the run and interrupt notifications in
+# order, ignoring internal restarts. A cached state cannot settle cancel.
+def wait_for_transition(expected, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    listener = debugger.GetListener()
+    while time.monotonic() < deadline:
+        event = lldb.SBEvent()
+        if not listener.WaitForEvent(1, event):
+            continue
+        if not lldb.SBProcess.EventIsProcessEvent(event):
+            continue
+        owner = lldb.SBProcess.GetProcessFromEvent(event)
+        if not owner.IsValid() or owner.GetUniqueID() != process.GetUniqueID():
+            continue
+        state = lldb.SBProcess.GetStateFromEvent(event)
+        if state in (lldb.eStateExited, lldb.eStateDetached, lldb.eStateCrashed):
+            fail(OPERATION + '-process-terminated:' + state_name(state))
+        if state == expected and not lldb.SBProcess.GetRestartedFromEvent(event):
+            return state_name(state)
+    fail(OPERATION + '-missing-transition:' + state_name(expected))
 
 def wait_for_fixture_exec(child, timeout=3.0):
     deadline = time.time() + timeout
@@ -274,10 +286,11 @@ try:
     debugger.SetAsync(True)
     continue_error = process.Continue()
     if not continue_error.Success(): fail(OPERATION + '-continue-failed:' + str(continue_error))
+    running_event = wait_for_transition(lldb.eStateRunning)
     stat_after = wait_for_progress(stat_before)
     process.SendAsyncInterrupt()
-    stopped_state = wait_for(lldb.SBDebugger.StateIsStoppedState, timeout=3.0)
-    if not lldb.SBDebugger.StateIsStoppedState(stopped_state): fail(OPERATION + '-target-not-stopped:' + state_name(stopped_state))
+    stop_event = wait_for_transition(lldb.eStateStopped)
+    if process.GetState() != lldb.eStateStopped: fail(OPERATION + '-target-not-stopped')
     if process.GetProcessID() != attached_pid: fail(OPERATION + '-process-id-changed')
     stopped_stat = proc_stat(attached_pid)
     if stopped_stat['startTimeTicks'] != stat_before['startTimeTicks']: fail(OPERATION + '-process-identity-changed-after-stop')
@@ -291,6 +304,7 @@ try:
             'executionEvidence':'exact-host-process-cpu-ticks-during-provider-running-window',
             'executionWindow':'after-continue-before-interrupt', 'progressTransport':'linux-proc-stat+lldb-stop-id',
             'stoppedObserved':True, 'executionAdvanced':True, 'interruptIssued':True,
+            'runningEvent':running_event, 'interruptEvent':stop_event,
             'stopIdBefore':stop_id_before, 'stopIdAfter':stop_id_after, 'stopIdAdvanced':True,
             'processId':attached_pid, 'cpuTicksBefore':stat_before['cpuTicks'], 'cpuTicksAfter':stat_after['cpuTicks'],
             'processStartTimeTicks':stat_before['startTimeTicks'], 'state':state_name(process.GetState()),
@@ -306,6 +320,7 @@ try:
         if late_stat['startTimeTicks'] != first_stat['startTimeTicks']: fail('cancel-late-process-identity-changed')
         if first_state != late_state or first_stop_id != late_stop_id: fail('cancel-late-success-observed')
         result['cancel'] = {
+            'runningEvent':running_event, 'interruptEvent':stop_event,
             'observed':True, 'inFlightObserved':True, 'continueAccepted':True,
             'inFlightEvidence':'async-continue+exact-host-process-cpu-progress-before-cancel',
             'executionEvidence':'exact-host-process-cpu-ticks-during-provider-running-window',
@@ -386,6 +401,7 @@ export function parseLldbActiveOpsOutput(output, { fixturePath = null, probeWord
   if (pause.processId !== attach.attachedPid || pause.processStartTimeTicks !== attach.processStartTimeTicks) throw new Error('a7-lldb-pause-session-identity-mismatch');
   if (!safeProgress(pause.cpuTicksBefore, pause.cpuTicksAfter)) throw new Error('a7-lldb-pause-process-progress-evidence-missing');
   if (pause.stopIdAdvanced !== true || !safeStopProgress(pause.stopIdBefore, pause.stopIdAfter)) throw new Error('a7-lldb-pause-stop-id-evidence-missing');
+  if (pause.runningEvent !== 'running' || pause.interruptEvent !== 'stopped') throw new Error('a7-lldb-pause-transition-missing');
   validateAttach(cancelAttach, { fixturePath, probeWord }, 'cancel');
   if (cancel.observed !== true || cancel.inFlightObserved !== true || cancel.continueAccepted !== true || cancel.interruptAccepted !== true || cancel.executionAdvanced !== true) throw new Error('a7-lldb-cancel-not-observed');
   if (cancel.inFlightEvidence !== 'async-continue+exact-host-process-cpu-progress-before-cancel' || cancel.executionEvidence !== 'exact-host-process-cpu-ticks-during-provider-running-window') throw new Error('a7-lldb-cancel-inflight-evidence-missing');
@@ -393,6 +409,7 @@ export function parseLldbActiveOpsOutput(output, { fixturePath = null, probeWord
   if (cancel.processId !== cancelAttach.attachedPid || cancel.processStartTimeTicks !== cancelAttach.processStartTimeTicks) throw new Error('a7-lldb-cancel-session-identity-mismatch');
   if (!safeProgress(cancel.cpuTicksBefore, cancel.cpuTicksAfter)) throw new Error('a7-lldb-cancel-process-progress-evidence-missing');
   if (cancel.stopIdAdvanced !== true || !safeStopProgress(cancel.stopIdBefore, cancel.stopIdAfter)) throw new Error('a7-lldb-cancel-stop-id-evidence-missing');
+  if (cancel.runningEvent !== 'running' || cancel.interruptEvent !== 'stopped') throw new Error('a7-lldb-cancel-transition-missing');
   if (path.resolve(cancelAttach.modulePath) !== path.resolve(attach.modulePath) || cancelAttach.targetTriple !== attach.targetTriple) throw new Error('a7-lldb-operation-set-target-mismatch');
   if (cancelAttach.attachedPid === attach.attachedPid && cancelAttach.processStartTimeTicks === attach.processStartTimeTicks) throw new Error('a7-lldb-operation-set-runtime-not-independent');
   return Object.freeze({ ...proof, operationResults:Object.freeze({ attach:true, pause:true, cancel:true }), capabilityResults:capabilityMap(A7_X86_ACTIVE_OPERATION_CAPABILITIES) });

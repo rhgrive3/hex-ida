@@ -63,7 +63,7 @@ import { autoAnalyze, autoNextSteps } from './auto.js';
 import { buildWasmAnalysisInputs } from './analysis/wasm-input-builder.js';
 import { plainFieldName, ivarDisplayName } from './fields.js';
 import { findCxxClasses, shortName, readableName, demangleSwiftObjcBridgeName, cxxAbiFunctionIdentity } from './rtti.js';
-import { pinpointField, pinpointLocation, pinpointFunction } from './pinpoint.js';
+import { pinpointField, pinpointLocation, pinpointFunction, pinpointWorkerStartup } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
 import { VERDICT, verdictRank } from './evidence.js';
 import { roleFromReport, sketchRole, changesValue, stringLookup } from './role.js';
@@ -1964,6 +1964,7 @@ export function showOverview(app) {
       const analyze = makeAnalyzer(app, region, runController.signal);
       let report;
       try {
+        if (analyze?.prepareWorker) pinpointWorkerStartup.set(analyze, analyze.prepareWorker);
         report = await autoAnalyze({
           cxxFields,
           strings, program, symbols: app.symbols, region, fields: app.fields,

@@ -551,6 +551,7 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
     rangeCache: new Map(),
     callCountCache: new Map(),
     statsCache: new Map(),
+    boundedWindow: prepareBoundedIndexedBodyWindows(program, symbols),
     calleesCache: new Map(),
     callersCache: new Map(),
   };
@@ -879,6 +880,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     ? fairPrefix(matchedStrings, STRING_EXPANSION_BUDGET)
     : { values: [], complete: true };
   if (!selectedStrings.complete) notes.push(`string-matches-sampled:${selectedStrings.values.length}/${matchedStrings.length}`);
+  const votedTexts = new Map();
   let referenced = 0;
   for (const ms of selectedStrings.values) {
     if (!hasProgram) break;
@@ -891,19 +893,30 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const refKey = `${ms.addr}:${span}`;
       users = strRefsCache.get(refKey);
       if (users === undefined) {
-        users = program.functionsReferencing(ms.addr, span, 60);
+        users = program.functionsReferencing(ms.addr, span, 60, true);
         strRefsCache.set(refKey, users);
       }
     } else {
-      users = program.functionsReferencing(ms.addr, span, 60);
+      users = program.functionsReferencing(ms.addr, span, 60, true);
     }
     if (users.length) referenced++;
     for (const u of users) {
       const c = candidate(u.addr != null ? u.addr : u.site, u.site);
       if (!c) continue;
-      const nth = c.strings.length;
-      const factor = nth === 0 ? 1 : nth === 1 ? 0.6 : nth === 2 ? 0.35 : 0;
-      c.strings.push({ addr: ms.addr, text: ms.text, site: u.site, kind: u.kind, users: users.length, score: ms.score, complete: users.complete !== false });
+      // REG-DISTINCT-LABELS (tests/rank-hygiene-comprehensive.test.mjs):
+      // Three copies of one label used all three slots. Keep every site,
+      // but apply decay to distinct texts per function, in relevance order.
+      let labels = votedTexts.get(c);
+      if (!labels) { labels = new Set(); votedTexts.set(c, labels); }
+      const factor = labels.size >= 3 || labels.has(ms.text) ? 0
+        : labels.size === 0 ? 1 : labels.size === 1 ? 0.6 : 0.35;
+      if (factor > 0) labels.add(ms.text);
+      const sites = Array.isArray(u.sites) ? u.sites.slice() : null;
+      c.strings.push({
+        addr: ms.addr, text: ms.text, site: u.site, kind: u.kind, users: users.length,
+        score: ms.score, complete: users.complete !== false,
+        ...(sites ? { sites, siteCount:u.count, sitesComplete:users.complete === true && sites.length === u.count } : {}),
+      });
       if (factor > 0) addReason(c, REASON.STRING_REF, POINTS[REASON.STRING_REF] * ms.effectiveScore * factor, {
         text: ms.text, addr: ms.addr, site: u.site, term: ms.term, refKind: u.kind,
         users: users.length, complete: users.complete !== false,
@@ -1615,6 +1628,40 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   out.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
   semantic.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
   const semanticCandidates = semantic.slice(0, resultLimit);
+
+  // REG-OWNER-TIE (tests/rank-purpose-precision.test.mjs): an earlier
+  // class sibling with only a store used to win even over a numeric body.
+  // Break ties only in the displayed list. A bounded window establishes
+  // neither a function extent nor a data flow, so keep the pin inputs intact.
+  if (expects.numeric && expects.store && !operationEvidence && typeof program?.statsOf === 'function' && resultLimit > 0) {
+    const sharedWindow = ctx?.program === program && ctx.symbols === symbols ? ctx.boundedWindow : null;
+    const windowFor = sharedWindow ?? prepareBoundedIndexedBodyWindows(program, symbols);
+    let remaining = 512;
+    for (let i = 0, end; i < out.length && i < resultLimit; i = end) {
+      end = i + 1;
+      while (end < out.length && out[end].score === out[i].score) end++;
+      if (end === i + 1) continue;
+      // Sample whole ties or none, so the scan budget cannot favor low addresses.
+      if (end - i > remaining) break;
+      remaining -= end - i;
+      const slots = [], preferred = [], ordinary = [];
+      for (let j = i; j < end; j++) {
+        const c = out[j];
+        if (c.reasons.length !== 1 || c.reasons[0].code !== REASON.CLASS_OWNER ||
+            c.score < POINTS[REASON.CLASS_OWNER] || peripheral(c) || c.range) continue;
+        const window = windowFor(c.addr, getFunctionRange(c.addr));
+        if (!window) continue;
+        const stats = getStats(window.start, window.windowEnd);
+        if (stats.covered !== true || !(stats.ret > 0)) continue;
+        slots.push(j);
+        if (stats.numeric > 0 && stats.load > 0 && stats.store > 0) {
+          preferred.push({ ...c, bodyHint:'numeric-store' });
+        } else ordinary.push(c);
+      }
+      const ordered = preferred.concat(ordinary);
+      for (let j = 0; j < slots.length; j++) out[slots[j]] = ordered[j];
+    }
+  }
   return {
     candidates: out.slice(0, resultLimit), matchedStrings, notes, total: out.length,
     semanticCandidates, leadSampling,
