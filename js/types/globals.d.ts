@@ -82,7 +82,7 @@ interface HexWordsGlobal {
     reg2?: number;
     [key: string]: unknown;
   } | null;
-  compareImmediate(w: number): { rn: number; imm: number; bits: number } | null;
+  compareImmediate(w: number): bigint | null;
   isPrefetchImmediate(w: number): boolean;
   isPrefetchUnscaled(w: number): boolean;
   isPrefetchRegister(w: number): boolean;
@@ -113,7 +113,7 @@ interface HexWordsGlobal {
   classifyWordsBatch(words: Uint32Array | ArrayLike<number>, out?: Uint8Array): Uint8Array;
   decodeWordsBatch(words: Uint32Array | ArrayLike<number>, basePc?: bigint): Array<Record<string, unknown>>;
   setWasmBridge(bridge: unknown): void;
-  initWasmBridge(options?: Record<string, unknown>): Promise<boolean>;
+  initWasmBridge(): Promise<Record<string, any> | null>;
 }
 declare var Words: HexWordsGlobal;
 
@@ -126,15 +126,14 @@ interface MachOTruncatableList<T = Record<string, unknown>> extends Array<T> {
 interface HexMachOGlobal {
   readonly CPU_TYPE_ARM64: number;
   readonly CPU_TYPE_ARM64_32: number;
-  detect(bytes: Uint8Array): { kind: string; is64?: boolean; bigEndian?: boolean } | null;
-  parseFat(bytes: Uint8Array, fileSize?: bigint | number): MachOTruncatableList<Record<string, unknown>>;
-  parseFatDetailed(bytes: Uint8Array, fileSize?: bigint | number): {
-    slices?: Array<Record<string, unknown>>;
-    truncated?: boolean;
-    truncationReason?: string;
-    [key: string]: unknown;
+  detect(buf: ArrayBuffer): { kind: string; is64?: boolean; bigEndian?: boolean } | null;
+  parseFat(buf: ArrayBuffer, fileSize?: bigint | number): MachOTruncatableList<Record<string, unknown>>;
+  parseFatDetailed(buf: ArrayBuffer, fileSize?: bigint | number): {
+    arches: Array<Record<string, any>> | null;
+    truncated: boolean;
+    warnings: string[];
   };
-  parseSlice(bytes: Uint8Array, sliceOff?: bigint | number, sliceSize?: bigint | number): Record<string, unknown>;
+  parseSlice(buf: ArrayBuffer, sliceOff?: bigint | number, sliceSize?: bigint | number): Record<string, unknown>;
   regionsFrom(info: Record<string, unknown>, sliceOff?: bigint | number, sliceSize?: bigint | number, fileSize?: bigint | number): MachOTruncatableList<Record<string, unknown>>;
   cpuName(cpuType: number, cpuSubtype?: number): { cpu: string; sub: string; arm64: boolean; ilp32?: boolean };
   parseSymbols(symBuf: Uint8Array, strBuf: Uint8Array, is64: boolean, options?: Record<string, unknown>): {

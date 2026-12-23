@@ -1,8 +1,14 @@
 name: Generated userscript main sync
 
 on:
+  # CI-TRAIN-DAILY: a push only proves that main still builds (the `sync` check
+  # that G-RED-FREEZE reads from push runs). It opens no PR: 11 of the 32 trains
+  # opened 2026-12-17..23 were superseded unmerged, and every merged one put all
+  # open PRs behind main again. Publish daily, or by hand before a deploy.
   push:
     branches: [main]
+  schedule:
+    - cron: '23 18 * * *' # 03:23 JST
   pull_request:
     paths:
       - '.github/workflows/generated-userscript-main-sync.yml'
@@ -21,8 +27,9 @@ permissions:
 
 concurrency:
   # PRs and eligible main runs retain their existing groups. An ineligible
-  # dispatch cannot replace any eligible run (#10028).
-  group: generated-userscript-main-sync-${{ (github.event_name == 'pull_request' && github.event.pull_request.number) || (github.ref == 'refs/heads/main' && github.ref) || format('ineligible-{0}', github.run_id) }}
+  # dispatch cannot replace any eligible run (#10028). A publishing run has its
+  # own group, so a later main push cannot cancel the day's only publication.
+  group: generated-userscript-main-sync-${{ (github.event_name == 'pull_request' && github.event.pull_request.number) || (github.ref == 'refs/heads/main' && github.event_name != 'push' && format('{0}-publish', github.ref)) || (github.ref == 'refs/heads/main' && github.ref) || format('ineligible-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
@@ -111,11 +118,11 @@ jobs:
           [[ "$changed" == true || "$changed" == false ]]
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
       - name: Export validated projection
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.projection.outputs.changed == 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'push' && steps.projection.outputs.changed == 'true'
         shell: bash
         run: git diff --cached --binary --full-index HEAD > "$RUNNER_TEMP/generated-projection.patch"
       - name: Upload validated projection
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.projection.outputs.changed == 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'push' && steps.projection.outputs.changed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: generated-projection-${{ github.sha }}
@@ -127,7 +134,7 @@ jobs:
   # G-RED-FREEZE watches the sync job, not publishing credentials or API health.
   publish:
     needs: sync
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.sync.outputs.changed == 'true'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'push' && needs.sync.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -169,7 +176,7 @@ jobs:
           gh auth setup-git
           remote_main="$(git ls-remote origin refs/heads/main | cut -f1)"
           if [[ "$remote_main" != "$GITHUB_SHA" ]]; then
-            echo 'Main advanced; the newer main push owns regeneration.'
+            echo '::warning::Main advanced during the build; nothing was published. Dispatch this workflow again or wait for the next daily run.'
             exit 0
           fi
           branch="automation/generated-$GITHUB_SHA"

@@ -68,7 +68,7 @@ export async function analyzeModelAt(app, address, end = null, options = {}) {
   const vmAddr = BigInt(region.vmAddr);
   const regionSize = BigInt(region.size);
   const step = BigInt(instructionBytes(app));
-  if (step !== 4n || (addr - vmAddr) % step !== 0n || (start - vmAddr) % step !== 0n) return null;
+  if (step !== 4n || (start - vmAddr) % step !== 0n) return null;
   const startRow = Number((start - vmAddr) / step);
   const totalRows = Number(regionSize / step);
   const regionEnd = vmAddr + regionSize;
