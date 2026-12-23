@@ -33,6 +33,7 @@ export const HEX_OK = 0;
 const HEX_ERR_OOM = 2;
 export const HEX_EMIT_FLAG_JS_PARITY = 1;
 export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
+export const HEX_EMIT_FLAG_FOLD_GLOBALS = 1 << 10;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -4832,17 +4833,25 @@ const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$
 // name the symbol instead of materializing the page. Any other slot, or a
 // slot whose relocation is not an addend-0 GLOB_DAT of that symbol, is left
 // for the caller to reject.
-const IR_V2_GOT_SLOT_LOAD_RE = /\*\(void\*\*\)\(\(uint8_t\*\)(unk_[0-9a-fA-F]+) \+ (0x[0-9a-fA-F]+|\d+)\)/g;
+// The second form is the same load printed with HEX_EMIT_FLAG_FOLD_GLOBALS.
+const IR_V2_GOT_SLOT_LOAD_RE = /\*\(void\*\*\)(?:\(\(uint8_t\*\)(unk_[0-9a-fA-F]+) \+ (0x[0-9a-fA-F]+|\d+)\)|(unk_[0-9a-fA-F]+)\b)/g;
 const IR_V2_STACK_GUARD_SYMBOL = '__stack_chk_guard';
 const R_AARCH64_GLOB_DAT = 1025;
+
+// ET_REL: section addresses and ADRP pages are not assigned yet.
+function isElfRelocatableObject(bytes) {
+  return bytes instanceof Uint8Array && bytes.length >= 18 && bytes[0] === 0x7f && bytes[1] === 0x45
+    && bytes[2] === 0x4c && bytes[3] === 0x46 && (bytes[5] === 2 ? bytes[17] : bytes[16]) === 1
+    && (bytes[5] === 2 ? bytes[16] : bytes[17]) === 0;
+}
 
 function rewriteIrV2StackGuardGotLoads(inputText, fileBytes) {
   if (!fileBytes || !inputText.includes('unk_')) return null;
   const relocs = parseElf64SectionsAndSyms(fileBytes)?.symbolRelocs;
   if (!(relocs instanceof Map) || relocs.size === 0) return null;
   let replaced = 0;
-  const rewritten = inputText.replace(IR_V2_GOT_SLOT_LOAD_RE, (whole, ident, off) => {
-    const slot = BigInt('0x' + ident.slice(4)) + BigInt(off);
+  const rewritten = inputText.replace(IR_V2_GOT_SLOT_LOAD_RE, (whole, page, off, folded) => {
+    const slot = BigInt('0x' + (page ?? folded).slice(4)) + BigInt(off ?? 0);
     const rel = relocs.get(slot);
     if (!rel || rel.name !== IR_V2_STACK_GUARD_SYMBOL || rel.type !== R_AARCH64_GLOB_DAT || rel.addend !== 0n) return whole;
     replaced += 1;
@@ -5859,7 +5868,10 @@ function maskCCodeForUnkScan(text) {
   return out.join('');
 }
 
-export function nameIrV2UnkGlobals(text, symbolFor) {
+// `display` (globalDataDisplay): the text is only read and declares every global
+// as `extern unsigned char name[]`, so a name always means the address. Scalars
+// and reserved `_X`/`__x` names are shown too, and `$` or `.` prints as `_`.
+export function nameIrV2UnkGlobals(text, symbolFor, { display = false } = {}) {
   if (typeof text !== 'string' || typeof symbolFor !== 'function' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) return text;
   const masked = maskCCodeForUnkScan(text);
   const present = new Set(masked.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
@@ -5874,8 +5886,10 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
     addrByToken.set(token, addr);
     let name = null;
     try { name = symbolFor(addr); } catch { name = null; }
+    if (display && typeof name === 'string') name = name.replace(/[$.]/g, '_');
     if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
-    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__|_[A-Z])/.test(name) || present.has(name)) continue;
+    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || present.has(name)
+      || (display ? /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__builtin_)/ : /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__|_[A-Z])/).test(name)) continue;
     byToken.set(token, name);
     if (!addrsByName.has(name)) addrsByName.set(name, new Set());
     addrsByName.get(name).add(addr);
@@ -5924,7 +5938,7 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
     const addr = addrByToken.get(token);
     const uses = usesByAddr.get(addr) || 0;
     const scalar = scalarByAddr.get(addr) || 0;
-    if (addrsByName.get(name).size > 1 || uses === 0 || scalar >= uses) byToken.delete(token);
+    if (addrsByName.get(name).size > 1 || uses === 0 || (!display && scalar >= uses)) byToken.delete(token);
   }
   if (!byToken.size) return text;
   // Replace only code-span occurrences (preserving exact string literals and comments).
@@ -5939,9 +5953,9 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
   return result + text.slice(lastIdx);
 }
 
-export function applyIrV2UnkSymbolNames(post, symbolFor) {
+export function applyIrV2UnkSymbolNames(post, symbolFor, options = {}) {
   if (!post || typeof post.text !== 'string') return post;
-  const named = nameIrV2UnkGlobals(post.text, symbolFor);
+  const named = nameIrV2UnkGlobals(post.text, symbolFor, options);
   if (named === post.text) return post;
   post.text = named;
   post.lines = named.split('\n');
@@ -8110,7 +8124,7 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -8247,7 +8261,12 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       }
     }
 
-    const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0);
+    // REG-GLOBAL-DISPLAY-ADDRESS: the reader needs the address of a global, not
+    // the bytes that make the C link. A relocatable object has no address yet
+    // (its ADRP holds 0), so it keeps the materializer's checks.
+    const displayGlobals = globalDataDisplay === true && !isElfRelocatableObject(fileBytes);
+    const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0)
+      | (displayGlobals ? HEX_EMIT_FLAG_FOLD_GLOBALS : 0);
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;
@@ -8507,13 +8526,16 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
     if (post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
     let linkedStorageTypeUnproven = false;
-    if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
+    if (displayGlobals && post.bypassedForIrV2) {
+      const guard = rewriteIrV2StackGuardGotLoads(post.text, fileBytes);
+      if (guard) applyIrV2UnkMaterialization(post, guard);
+    } else if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
       const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes, allowLinkedStorageDisplay, dwarfGlobals });
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       linkedStorageTypeUnproven = mat.linkedStorageTypeUnproven === true;
       applyIrV2UnkMaterialization(post, mat);
     }
-    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor);
+    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor, { display: displayGlobals });
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');

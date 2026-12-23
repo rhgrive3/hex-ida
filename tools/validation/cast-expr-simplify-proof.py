@@ -53,7 +53,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 PROBE_CPP = r'''
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include <string>
 
 #include <hex_core/hex_core.hpp>
 
@@ -61,6 +64,7 @@ PROBE_CPP = r'''
 #include "decompiler/ir/c_printer.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_global_display.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -532,7 +536,42 @@ static void probe_narrow_not() {
   }
 }
 
+// REG-GLOBAL-DISPLAY-SCALE: run the production matcher on `(base)unk_P op k`.
+static void probe_global_fold() {
+  static uint8_t ast[32768], out[262144];
+  const CType bases[] = {CType::u(64), CType::i(64), CType::u(32), CType::ptr_to(CType::u(8)),
+                         CType::ptr_to(CType::i(8)), CType::ptr_to(CType::u(16)), CType::ptr_to(CType::u(64)),
+                         CType::ptr_to(CType::void_t())};
+  const uint64_t pages[] = {0ull, 0x1025D0000ull, 0xFFFFFFFFFFFFF000ull};
+  const uint64_t ks[] = {0ull, 8ull, 2280ull, 4095ull, 0x7fffffffull, 0x80000000ull, 0xfffffff8ull,
+                         0xffffffffffffffe0ull};
+  const char* names[] = {"unk_0", "unk_1025D0000", "unk_FFFFFFFFFFFFF000"};
+  for (unsigned t = 0; t < 8; ++t)
+  for (unsigned p = 0; p < 3; ++p)
+  for (unsigned k = 0; k < 8; ++k)
+  for (unsigned width = 32; width <= 64; width *= 2)
+  for (unsigned form = 0; form < 3; ++form) {  // base + k, k + base, base - k
+    hex::Arena aa, oa;
+    aa.init_fixed(ast, sizeof(ast)); oa.init_fixed(out, sizeof(out));
+    CAstBuilder b(&aa);
+    CExpr* base = b.make_cast(bases[t], b.make_var(names[p], CType::ptr_to(CType::void_t())));
+    CExpr* c = b.make_const_int(ks[k], CType::u(width), false);
+    CExpr* e = form == 1 ? b.make_binary(CBIN_ADD, c, base, bases[t])
+                         : b.make_binary(form == 2 ? CBIN_SUB : CBIN_ADD, base, c, bases[t]);
+    CStmt* ret = b.make_return(e);
+    CFuncAst fn{};
+    fn.name = "f"; fn.ret_type = bases[t]; fn.body = b.make_block(&ret, 1);
+    fold_global_addresses(aa, &fn, nullptr, 0u, nullptr);
+    uint64_t shown = 0;
+    const bool folded = ret->expr->kind == CEXPR_CAST;
+    if (folded) shown = strtoull(std::string(ret->expr->lhs->text.data(), ret->expr->lhs->text.size()).c_str() + 4, nullptr, 16);
+    printf("GLOBAL %u %llu %llu %u %u %d %llu\n", t, (unsigned long long)pages[p], (unsigned long long)ks[k], width,
+           form, folded ? 1 : 0, (unsigned long long)shown);
+  }
+}
+
 int main() {
+  probe_global_fold();
   probe_narrow_not();
   probe_zero_tests();
   probe_select_shift();
@@ -600,6 +639,8 @@ def run_production_probe() -> tuple[
         ROOT / "cpp/src/decompiler/ir/c_printer.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_expr_simplify.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_c_backend.cpp",
+        ROOT / "cpp/src/decompiler/ir/ir_frame_display.cpp",
+        ROOT / "cpp/src/decompiler/ir/ir_global_display.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_ctype_bridge.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_naming.cpp",
         ROOT / "cpp/src/decompiler/ir/ir_structurer.cpp",
@@ -637,6 +678,7 @@ def run_production_probe() -> tuple[
     sext_obs: list[tuple[int, int, int, bool, int]] = []
     negoff_obs: list[tuple[int, str, int, str]] = []
 
+    prove_global_fold([line for line in run.stdout.splitlines() if line.startswith("GLOBAL ")])
     prove_zero_tests([line for line in run.stdout.splitlines() if line.startswith("ZERO ")])
     prove_narrow_not_extension([line for line in run.stdout.splitlines() if line.startswith("NOTEXT ")])
     prove_word_flags([line for line in run.stdout.splitlines() if line.startswith("WORD ")])
@@ -660,6 +702,45 @@ def run_production_probe() -> tuple[
             negoff_obs.append((int(parts[1]), parts[2], int(parts[3]), expr.strip()))
 
     return cast_obs, sext_obs, negoff_obs, ccmp_obs
+
+
+def prove_global_fold(lines):
+    """REG-GLOBAL-DISPLAY-SCALE: page + k is shown as one address."""
+    # Pointee bytes of each probed base; 0: integer base narrower than an address.
+    scale = (1, 1, 0, 1, 1, 2, 8, 1)
+    seen, folded_count, checks = set(), 0, []
+    for line in lines:
+        t, page, k, width, form, folded, shown = map(int, line.split()[1:])
+        seen.add((t, page, k, width, form))
+        expected = t in (0, 3, 4) and form != 2 and k <= 0x7fffffff and page + k < 1 << 64
+        if bool(folded) != expected:
+            raise AssertionError(f"Global fold admission: {line}")
+        if not folded:
+            continue
+        folded_count += 1
+        const = f"((_ zero_extend {64 - width}) ((_ extract {width - 1} 0) (_ bv{k} 64)))"
+        checks.append((line, f"(assert (distinct (bvadd (_ bv{page} 64) (bvmul (_ bv{scale[t]} 64) {const}))"
+                             f" (_ bv{shown} 64)))"))
+    if len(seen) != 8 * 3 * 8 * 2 * 3:
+        raise AssertionError(f"Missing global fold witnesses: {len(seen)}")
+    # Whole admitted domain: for every page and 0 <= k < 2^31 without a carry,
+    # the C sum is the mathematical address, whether the literal is an int or
+    # an unsigned 64-bit constant.
+    domain = ("(declare-const p (_ BitVec 64))\n(declare-const k (_ BitVec 64))\n"
+              "(assert (bvule k #x000000007fffffff))\n(assert (bvule p (bvsub #xffffffffffffffff k)))\n")
+    low = "((_ extract 31 0) k)"
+    exact = "(bvadd ((_ zero_extend 1) p) ((_ zero_extend 1) k))"
+    for ext in ("zero_extend", "sign_extend"):
+        checks.append((f"global {ext}", domain + f"(assert (distinct {exact}"
+                       f" ((_ zero_extend 1) (bvadd p ((_ {ext} 32) {low})))))"))
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"{label}: {verdict}")
+    # Negative control: a uint32_t* base would scale the constant.
+    control = domain + "(assert (distinct (bvadd p k) (bvadd p (bvmul #x0000000000000004 k))))"
+    if run_z3_batch([("global scaled", control)]) != ["sat"]:
+        raise AssertionError("Global fold negative control")
+    print(f"Global addresses: {len(lines)} production witnesses, {folded_count} folded, {len(checks)} UNSAT")
 
 
 def prove_zero_tests(lines):

@@ -729,11 +729,11 @@ export function createDecompilerNavigation(query, opts = {}) {
 let provenanceViewSeq = 0;
 
 // The address text that idaStyleLines hands to stringAt (0x…, global_…,
-// &global_…, with an optional integer suffix) as a BigInt, or null.
+// &global_…, unk_…, with an optional integer suffix) as a BigInt, or null.
 export function literalAddressFromRaw(raw) {
   if (typeof raw === 'bigint') return raw;
   if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
-  const cleaned = String(raw ?? '').trim().replace(/^&\s*/, '').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+  const cleaned = String(raw ?? '').trim().replace(/^&\s*/, '').replace(/^(?:global|unk)_/, '0x').replace(/[uUlL]+$/, '');
   if (!/^0[xX][0-9A-Fa-f]+$/.test(cleaned)) return null;
   try { return BigInt(cleaned); } catch { return null; }
 }

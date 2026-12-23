@@ -180,3 +180,16 @@ AAPCS64. A pointer to a local object is not used to reach another object.
 Regression: `test_arm64_callee_reads_native`. Without mapped code the output is
 unchanged. `native-decompile-runner --code-map` measures the effect separately;
 the context-free G-RECOMPILE number does not include it.
+
+### Addresses of global data in the interactive view
+
+ID: REG-GLOBAL-DISPLAY-ADDRESS (`ir_global_display.cpp`, `HEX_EMIT_FLAG_FOLD_GLOBALS`).
+The pass prints `(uint64_t)unk_PAGE + k` as `(uint64_t)unk_<PAGE + k>`. It accepts
+only a 64-bit integer or byte pointer base, addition, `0 <= k < 2^31` and a sum
+without a carry. `cast-expr-simplify-proof.py` runs the production matcher over
+base types, widths, operand orders and limits, and Z3 checks each folded address
+and the whole admitted domain. Regression: `test_ir_global_display_native`.
+
+Only `globalDataDisplay` sets the flag. That option also replaces the embedded
+bytes with extern declarations, so its text is for reading: it does not link, and
+translation units, recompilation and MCP never request or reuse it.

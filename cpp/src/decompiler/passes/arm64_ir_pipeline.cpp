@@ -456,6 +456,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.emit_unk_extern_decls = true;
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
       ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
+  v2_in.fold_global_addresses = (emit_flags & HEX_EMIT_FLAG_FOLD_GLOBALS) != 0u;
 
   hex::decompiler::ir::ErrorTransfer transfer{};
   if (v2_in.output_intent == hex::decompiler::ir::IrV2OutputIntent::Recompile &&

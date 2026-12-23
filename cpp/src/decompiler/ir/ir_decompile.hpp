@@ -54,6 +54,7 @@ struct IrV2Inputs {
   bool (*read_mem)(void* user, uint64_t addr, uint32_t size, uint8_t* out) = nullptr;
   void* read_mem_user = nullptr;
   IrV2OutputIntent output_intent = IrV2OutputIntent::Display;
+  bool fold_global_addresses = false;  // see IrCBackendConfig::fold_global_addresses
   const ErrorTransfer* error_transfer = nullptr;
   // Proven register/stack uses of direct callees, or null when unavailable.
   const Arm64CalleeReads* callee_reads = nullptr;

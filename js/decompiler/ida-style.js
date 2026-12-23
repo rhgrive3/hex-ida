@@ -2953,7 +2953,7 @@ function safeStringAt(stringAt, raw) {
     const direct = stringAt(raw);
     if (direct != null) return direct;
   } catch { /* retry normalized */ }
-  const cleaned = String(raw).trim().replace(/^&\s*global_/, '0x').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+  const cleaned = String(raw).trim().replace(/^&\s*global_/, '0x').replace(/^(?:global|unk)_/, '0x').replace(/[uUlL]+$/, '');
   if (cleaned === raw) return null;
   try {
     return stringAt(cleaned);
@@ -2965,7 +2965,64 @@ function safeStringAt(stringAt, raw) {
 const STYLE_CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|intptr_t|unsigned\s+__int64|__int64|uint64_t|uint64)\)\s*)?(?:(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\b|\(\s*(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\s*\))/g;
 const STYLE_CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}(?:(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)|\(\s*(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*\))\s*$/;
 
+const STYLE_UNK_VALUE_RE = /^\s*(?:\([\w\s]+\**\)\s*)*(unk_[0-9A-Fa-f]+)\s*$/;
+const STYLE_BYTE_COPY_RE = /^(?:__hex_\w*|(?:__builtin_|_+)?(?:mem|bcopy|bcmp|bzero)\w*)$/;
+
+// REG-GLOBAL-DISPLAY-STRING: `log((void *)unk_1000A2F0)` passes the text at that
+// address. Only a complete value is the address of the text: `unk_X + i`,
+// `*(uint32_t *)unk_X` and `(uint64_t)unk_X | flag` keep the name without a
+// note. Data that is also read through a pointer, a short text and the operand
+// of a byte copy could be something other than a C string; they keep the name
+// and get the text as a comment.
+function applyUnkStrings(out, options) {
+  const read = new Set();
+  for (const r of out) {
+    if (r.blank || !r.code.includes('unk_')) continue;
+    for (const m of r.code.matchAll(/\*\s*\([^()]*\*\s*\)\s*(unk_[0-9A-Fa-f]+)|\b(unk_[0-9A-Fa-f]+)\s*(?:\)\s*)?\[/g)) read.add(m[1] ?? m[2]);
+  }
+  for (const r of out) {
+    if (r.blank || !r.code.includes('unk_')) continue;
+    let note = null;
+    const textOf = (value) => {
+      const ident = STYLE_UNK_VALUE_RE.exec(value)?.[1];
+      const text = ident ? safeStringAt(options.stringAt, ident) : null;
+      return text == null ? null : { ident, text };
+    };
+    const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    let cm;
+    while ((cm = callRe.exec(r.code)) !== null) {
+      const name = cm[1];
+      if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
+      const open = cm.index + cm[0].length - 1;
+      const close = matchParen(r.code, open);
+      if (close < 0) continue;
+      const paramTypes = knownCallSignature(name)?.paramTypes;
+      let touched = false;
+      const next = splitTop(r.code.slice(open + 1, close), ',').map((arg, k) => {
+        const hit = textOf(arg);
+        if (!hit) return arg;
+        const type = Array.isArray(paramTypes) ? paramTypes[k] : null;
+        if ((type && type !== 'ptr') || STYLE_BYTE_COPY_RE.test(name) || read.has(hit.ident) || hit.text.length < 4) {
+          note ??= hit.text;
+          return arg;
+        }
+        touched = true;
+        r.lits = [...r.lits, cStringLiteral(hit.text)];
+        return `${/^\s/.test(arg) ? ' ' : ''}__hexlit${r.lits.length - 1}__`;
+      });
+      if (touched) {
+        r.code = r.code.slice(0, open + 1) + next.join(',') + r.code.slice(close);
+        callRe.lastIndex = open + 1;
+      }
+    }
+    const value = /^(?:return\b|[^=]*[^=!<>+\-*\/%&|^]=(?!=))([^=]*);$/.exec(r.code);
+    if (value) note ??= textOf(value[1])?.text ?? null;
+    if (note != null && !r.cmt) r.cmt = `// ${cStringLiteral(note)}`;
+  }
+}
+
 function applyStringAtToBody(out, options) {
+  applyUnkStrings(out, options);
   for (const r of out) {
     if (r.blank) continue;
     const notText = new Set();

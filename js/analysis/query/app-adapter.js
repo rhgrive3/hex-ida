@@ -2581,6 +2581,11 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(functionCompleteness?.provenance != null ? { provenance:functionCompleteness.provenance } : {}),
       };
       const storageDisplay = options.allowLinkedStorageDisplay === true;
+      // REG-GLOBAL-DISPLAY-CACHE: text for the interactive view, with externs in
+      // place of the bytes that a translation unit needs. It is deliberately not
+      // a DECOMPILER_QUERY_OPTION_KEYS entry: translationUnit() forwards those,
+      // and its cache key must never match a display result.
+      const globalDisplay = options.globalDataDisplay === true;
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
@@ -2599,7 +2604,10 @@ export function createAppAnalysisQueryAdapter(app) {
         // producer. Give it its own cache key alongside the default C result.
         const wantsStorageDisplay = storageDisplay
           && result.value.model && cachedDecompiler.lossReasons?.includes('unknown-call-arguments');
-        if (!wantsStorageDisplay && !shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
+        const wantsGlobalDisplay = globalDisplay && result.value.model
+          && result?.status?.producer !== 'canonical-semantic-function'
+          && (cachedDecompiler.engine === 'js' || /\bunk_|__hex_unk_/.test(String(cachedDecompiler.pseudocode ?? '')));
+        if (!wantsStorageDisplay && !wantsGlobalDisplay && !shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
           return publish(cachedDecompiler, result.status?.completeness, functionStatus);
         }
         const liveEpoch = app?._livePropagationEpoch ?? 0;
@@ -2607,7 +2615,8 @@ export function createAppAnalysisQueryAdapter(app) {
         const projRev = app?.projectRevision ?? 0;
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
-        const queryOptsKey = storageDisplay ? 'linked-storage-display|' + decompilerQueryOptionsKey(options) : decompilerQueryOptionsKey(options);
+        const queryOptsKey = (storageDisplay ? 'linked-storage-display|' : '') + (globalDisplay ? 'global-data-display|' : '')
+          + decompilerQueryOptionsKey(options);
         const cxxKey = cxxIndexCacheKey(app, options);
         const notesKey = notesOverlayCacheKey(app?.notes);
         const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
@@ -2652,7 +2661,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${postCxxKey}`
         : null;
       const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
@@ -2672,6 +2681,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ...archOptions,
         ...decompilerOptionsFromQuery(options),
         ...(storageDisplay ? { allowLinkedStorageDisplay:true } : {}),
+        ...(globalDisplay ? { globalDataDisplay:true } : {}),
         ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
         name:address == null ? null : app?.symbols?.nameAt?.(address),

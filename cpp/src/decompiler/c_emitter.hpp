@@ -20,6 +20,9 @@ static const uint32_t HEX_EMIT_FLAG_SWIFT_ABI = 16u;
 static const uint32_t HEX_EMIT_FLAG_IR_SHADOW = 1u << 8u;
 // Explicit output intent: reject unproven conversions for recompilation, not display.
 static const uint32_t HEX_EMIT_FLAG_RECOMPILE_C = 1u << 9u;
+// Interactive display only: print the address of a global as one name instead
+// of a page plus an offset. No effect together with HEX_EMIT_FLAG_RECOMPILE_C.
+static const uint32_t HEX_EMIT_FLAG_FOLD_GLOBALS = 1u << 10u;
 
 // C-Emitter POD IR opcodes (namespaced to avoid collision with resident_ir.hpp).
 typedef enum CEmitIrOp {

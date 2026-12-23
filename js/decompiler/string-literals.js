@@ -20,7 +20,7 @@ const MAX_LOOKUP_PARSE_CACHE = 512;
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const HAS_LETTER_DIGIT_PCT_RE = /[\p{L}\p{N}%]/u;
-const LITERAL_ADDR_RE = /\b(?:0[xX]|global_)([0-9A-Fa-f]{3,16})[uUlL]*\b/g;
+const LITERAL_ADDR_RE = /\b(?:0[xX]|global_|unk_)([0-9A-Fa-f]{3,16})[uUlL]*\b/g;
 const C_ESCAPE_NEEDED_RE = /[\\"\x00-\x1f\x7f]/;
 const C_ESCAPE_GLOBAL_RE = /[\\"\x00-\x1f\x7f]/g;
 const HEX_DIGIT_RE = /[0-9a-fA-F]/;
@@ -35,7 +35,7 @@ const C_ESCAPE_MAP = {
   '\f': '\\f',
   '\v': '\\v',
 };
-const GLOBAL_PREFIX_RE = /^&?\s*global_/;
+const GLOBAL_PREFIX_RE = /^&?\s*(?:global|unk)_/;
 const INT_SUFFIX_RE = /[uUlL]+$/;
 
 /** WeakMap cache from regions array -> pre-parsed read-only region index (GC-safe, zero leak). */
@@ -104,7 +104,7 @@ export function literalAddresses(lines) {
     const line = lines[i];
     const text = typeof line === 'string' ? line : String(line?.text ?? '');
     if (text.length < 5) continue;
-    if (!text.includes('0x') && !text.includes('0X') && !text.includes('global_')) continue;
+    if (!text.includes('0x') && !text.includes('0X') && !text.includes('global_') && !text.includes('unk_')) continue;
     LITERAL_ADDR_RE.lastIndex = 0;
     let m;
     while ((m = LITERAL_ADDR_RE.exec(text)) !== null) {

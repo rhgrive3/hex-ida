@@ -93,6 +93,9 @@ struct IrCBackendConfig {
   // #10016. Only Display can publish explicitly marked ABI gaps in
   // pseudo-C. Direct backend callers use the strict contract by default.
   bool display_abi_gaps = false;
+  // Interactive display: print page + offset as one address
+  // (ir_global_display.hpp). Ignored without display_abi_gaps.
+  bool fold_global_addresses = false;
 };
 
 struct IrCBackendResult {
