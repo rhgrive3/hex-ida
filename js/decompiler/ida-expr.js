@@ -395,6 +395,12 @@ function parseExpr(text, isVar) {
     const l = ternary();
     const tk = peek();
     if (tk?.t === 'op' && ASSIGN_OPS.has(tk.v)) {
+      // Guard (REG-TYPED-DECL-AS-PRODUCT): a nested declaration
+      // `hex_s_1 *s = (hex_s_1 *)v;` read as the product `hex_s_1 * s` being
+      // assigned, and came out as `(hex_s_1 * s) = ...`. No operator result is
+      // an lvalue, so such text is not an expression: leave it as written.
+      // Regression: tests/decompiler/ida-nested-typed-decl.test.mjs
+      if (l.k === 'bin' || l.k === 'tern') fail();
       i++;
       return { k: 'asg', op: tk.v, l, r: guard(assign) };
     }

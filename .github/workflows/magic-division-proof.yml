@@ -10,6 +10,8 @@ on:
       - 'tools/validation/magic-division-proof.py'
       - 'tools/validation/cast-expr-simplify-proof.py'
       - 'tools/validation/ir-subscript-proof.py'
+      - 'tools/validation/uac-cast-drop-proof.py'
+      - 'js/decompiler/ida-expr.js'
       - '.github/workflows/magic-division-proof.yml'
   push:
     branches: [main]
@@ -22,6 +24,8 @@ on:
       - 'tools/validation/magic-division-proof.py'
       - 'tools/validation/cast-expr-simplify-proof.py'
       - 'tools/validation/ir-subscript-proof.py'
+      - 'tools/validation/uac-cast-drop-proof.py'
+      - 'js/decompiler/ida-expr.js'
       - '.github/workflows/magic-division-proof.yml'
   workflow_dispatch:
 permissions:
@@ -40,3 +44,4 @@ jobs:
       - run: python3 tools/validation/magic-division-proof.py
       - run: python3 tools/validation/cast-expr-simplify-proof.py
       - run: python3 tools/validation/ir-subscript-proof.py
+      - run: python3 tools/validation/uac-cast-drop-proof.py

@@ -25,7 +25,7 @@
 
 import { typeFromAccess, inferTypes, signatureOf } from './types.js';
 import { shortName } from './rtti.js';
-import { buildValues, render as renderExpr, sizeOf as exprSize, constOf as exprConst } from './expr.js';
+import { buildValues, render as renderExpr, sizeOf as exprSize, blocksWithoutDirectEntry, isUnresolvedIndirectBranch, constOf as exprConst } from './expr.js';
 import { findAccumulators } from './comprehend.js';
 import { analyzeGraph } from './controlflow.js';
 import { knownCallPrototype, knownCallSignature } from './decompiler/call-prototypes.js';
@@ -435,6 +435,7 @@ function buildContext(model, o) {
     frame,
     escapedStackRanges,
     liveOut,
+    model,
     scalarFpKinds,
     vecRegs,
     values,
@@ -1241,6 +1242,15 @@ function liveOutSets(model, blocks, blockOf) {
     use.push(u); def.push(d); succ.push(Array.from(s));
   }
 
+  // An unresolved `br xN` may enter any block that has no direct entry
+  // (REG-INDIRECT-BRANCH-ORPHANS, see blocksWithoutDirectEntry).
+  const orphans = blocksWithoutDirectEntry(model).map((row) => blockOf.get(row)).filter((i) => i != null);
+  if (orphans.length) {
+    for (let i = 0; i < n; i++) {
+      if (isUnresolvedIndirectBranch(byRow.get(blocks[i].endRow))) succ[i].push(...orphans);
+    }
+  }
+
   const out = blocks.map(() => new Set());
   const inSet = blocks.map(() => new Set());
   let converged = false;
@@ -1663,17 +1673,17 @@ function memNodeName(m, ctx) {
   if (!m.stack && !m.index && m.base && m.base.k === 'mem' && m.base.addr != null && !m.base.stack) {
     const baseNamed = memNodeName(m.base, ctx);
     if (baseNamed && /^global_[0-9A-F]+$/.test(baseNamed)) {
-      const type = typeFromAccess(m.size || 8, { float: isFpMemNode(m, ctx) });
+      const type = memAccessType(m.size || 8, isFpMemNode(m, ctx));
       const addrExpr = m.disp != null && m.disp !== 0n ? baseNamed + ' + ' + hexImm(m.disp) : baseNamed;
       return '*(' + type + ' *)(uintptr_t)(' + addrExpr + ')';
     }
   }
-  if (m.stack) {
+  if (m.stack && !m.index) { // REG-INDEXED-STACK-SLOT
     const b = m.baseReg === 'x29' ? 'x29' : 'sp';
     const disp = m.disp != null ? m.disp : 0n;
     const spDisp = toSpDisp(b, disp, ctx);
     if (spDisp != null && isEscapedStackDisp(spDisp, ctx)) {
-      const type = typeFromAccess(m.size || 8, { float: isFpMemNode(m, ctx) });
+      const type = memAccessType(m.size || 8, isFpMemNode(m, ctx));
       return '*(' + type + ' *)(uintptr_t)' + stackAddrExpr(spDisp, ctx);
     }
     return slotName(b, disp, ctx);
@@ -1688,7 +1698,7 @@ function memNodeName(m, ctx) {
       const at = d + (m.disp != null ? m.disp : 0n);
       if (inFrame(at, ctx)) {
         if (isEscapedStackDisp(at, ctx)) {
-          const type = typeFromAccess(m.size || 8, { float: isFpMemNode(m, ctx) });
+          const type = memAccessType(m.size || 8, isFpMemNode(m, ctx));
           return '*(' + type + ' *)(uintptr_t)' + stackAddrExpr(at, ctx);
         }
         return slotName('sp', at, ctx);
@@ -2720,6 +2730,18 @@ function operandText(op, ctx, insn, opts = null) {
   return op.text ? sanitizeFallbackOperand(op.text) : '0 /* unknown */';
 }
 
+/**
+ * C type of a memory access, from its size.
+ *
+ * Guard (REG-QREG-STORE-WIDTH): `ldr q0,[x0]; str q0,[sp,#0x70]` was written
+ * `*(uint64 *)(sp - 0x80) = v0`, dropping the upper 64 bits: typeFromAccess has
+ * no 16-byte integer and answers uint64. Expected `*(uint128 *)(...) = v0`.
+ * Regression: tests/decompiler/legacy-memory-access-fidelity.test.mjs
+ */
+function memAccessType(size, float) {
+  return !float && size === 16 ? 'uint128' : typeFromAccess(size, { float });
+}
+
 /** [x0, #0x20] を *(型 *)(x0 + 0x20) に。名前が分かっていれば x0->hp に。 */
 function memText(op, ctx, insn, extraDisp = 0n, baseOverride = null) {
   const base = regOf(op.base);
@@ -2731,10 +2753,12 @@ function memText(op, ctx, insn, extraDisp = 0n, baseOverride = null) {
     ctx && ctx.vecRegs && ctx.vecRegs.has('v' + op0.num));
   const float = !op0Vec && !!(op0 && op0.k === 'reg' && (op0.cls === 'fp' || op0.cls === 'vec'));
 
-  if (base === 'sp' || base === 'x29') {
+  // REG-INDEXED-STACK-SLOT: `[sp, x9]` is not the slot at sp+0, see
+  // collectEscapedStackRanges.
+  if ((base === 'sp' || base === 'x29') && !op.index) {
     const spDisp = toSpDisp(base, disp, ctx);
     if (spDisp != null && isEscapedStackDisp(spDisp, ctx)) {
-      return '*(' + typeFromAccess(size, { float }) + ' *)(uintptr_t)' + stackAddrExpr(spDisp, ctx);
+      return '*(' + memAccessType(size, float) + ' *)(uintptr_t)' + stackAddrExpr(spDisp, ctx);
     }
     return slotName(base, disp, ctx);
   }
@@ -2761,10 +2785,12 @@ function memText(op, ctx, insn, extraDisp = 0n, baseOverride = null) {
         if (intLit != null) return intLit;
       }
     }
-    if (!float && (size === 8 || size === 16)) {
+    // `global_X` is a 64-bit object: a q-register store through it would write
+    // half of the value (REG-QREG-STORE-WIDTH, see memAccessType).
+    if (!float && size === 8) {
       return 'global_' + refAddr.toString(16).toUpperCase();
     }
-    return '*(' + typeFromAccess(size, { float }) + ' *)0x' + refAddr.toString(16).toUpperCase();
+    return '*(' + memAccessType(size, float) + ' *)0x' + refAddr.toString(16).toUpperCase();
   }
   if (!ref && !op.index && baseOverride == null && insn && ctx.values && base && !float && (size === 1 || size === 2 || size === 4 || size === 8)) {
     const bv = ctx.values.at(insn.row, base);
@@ -2781,14 +2807,15 @@ function memText(op, ctx, insn, extraDisp = 0n, baseOverride = null) {
     }
   }
 
-  const baseText = baseOverride != null ? baseOverride : (op.base ? operandText(op.base, ctx, insn) : varOf(base, ctx));
+  const stackBase = op.index && baseOverride == null && (base === 'sp' || base === 'x29') ? toSpDisp(base, 0n, ctx) : null;
+  const baseText = stackBase != null ? stackAddrExpr(stackBase, ctx) : baseOverride != null ? baseOverride : (op.base ? operandText(op.base, ctx, insn) : varOf(base, ctx));
   const named = ctx.fieldFor ? ctx.fieldFor(base, Number(disp), insn ? insn.row : null) : null;
   if (named && named.name) {
     const fieldName = named.name.includes('$') ? sanitizeLegacyCallLabel(named.name) : named.name;
     return (needsParens(baseText) ? '(' + baseText + ')' : baseText) + '->' + fieldName;
   }
 
-  const type = (!float && size === 16) ? 'uint128' : typeFromAccess(size, { float });
+  const type = memAccessType(size, float);
   const indexText = op.index ? operandText(op.index, ctx, insn) : null;
   let indexScaled = indexText;
   if (op.index && op.shift && op.shift.amount) {
@@ -2867,6 +2894,13 @@ function frameOf(model) {
 
 function collectEscapedStackRanges(model, frame, savedSlots) {
   if (!frame || !model || !Array.isArray(model.instructions)) return [];
+  // Guard (REG-INDEXED-STACK-SLOT): `str x1, [sp, x9]` was written `var_0 = a2`,
+  // a fixed slot, whatever x9 is. Expected `*(uint64 *)(sp - 0x60 + x9) = a2`.
+  // Such an access can reach every slot, so none may be a separate variable.
+  // Regression: tests/decompiler/legacy-memory-access-fidelity.test.mjs
+  if (model.instructions.some((insn) => insn.memory?.stack && insn.memory.indexed)) {
+    return [{ start: 0n, end: frame.adjust }];
+  }
   const escapedBases = new Set();
   for (const insn of model.instructions) {
     const base = (insn.mnemonic || '').toLowerCase();
@@ -3093,6 +3127,7 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
     const lIndent = st.kind === 'label' ? Math.max(0, indent - 1) : indent;
     const l = line(st.kind || 'stmt', lIndent, st.text, st.row, st.addr);
     l.note = st.note || null;
+    if (st.indirectEntry) l.indirectEntry = true;
     out.push(l);
   }
 }
@@ -3484,12 +3519,33 @@ function statementFor(insn, ctx, node, state) {
     }
   }
 
+  // REG-INDIRECT-BRANCH-ORPHANS: `br xN` goes to the address in xN, so
+  // `if (xN == A) goto loc_A;` is exact for any A. Written for every block that
+  // nothing else enters; the asm stays for destinations that are not listed.
+  // `braa` and friends hold a signed pointer, for which the test is not exact.
+  const indirectEntries = [];
+  if (base === 'br' && isUnresolvedIndirectBranch(insn) && insn.ops?.[0]?.k === 'reg' && state?.labels &&
+      insn.reads.some((r) => ctx.model.instructions.some((x) => x.writes.includes(r)))) {
+    ctx.indirectEntryRows ??= blocksWithoutDirectEntry(ctx.model);
+    const target = operandText(insn.ops[0], ctx, insn);
+    for (const row of ctx.indirectEntryRows) {
+      const addr = addrOf(ctx, row);
+      if (addr == null) continue;
+      const label = 'loc_' + addr.toString(16).toUpperCase();
+      state.labels.add(label);
+      state.gotos++;
+      indirectEntries.push(mk('if ((uint64)(' + target + ') == 0x' + addr.toString(16).toUpperCase() + ') goto ' + label + ';',
+        { kind: 'ctrl', reads: insn.reads.slice(), indirectEntry: true }));
+    }
+  }
+
   /* 訳せなかったもの。嘘を書かず、そのまま残す */
   ctx.unknown.add(base);
   void node;
   const asmText = (insn.mnemonic || '') + (insn.operands ? ' ' + insn.operands : '');
-  return mk('__asm(' + JSON.stringify(asmText) + ');',
+  const asm = mk('__asm(' + JSON.stringify(asmText) + ');',
     { dst, note: 'この命令は逆コンパイルできませんでした。アセンブリのまま置いています。' });
+  return indirectEntries.length ? [...indirectEntries, asm] : asm;
 }
 
 function bitfieldExpr(base, dst, insn, ctx, bits = 64) {

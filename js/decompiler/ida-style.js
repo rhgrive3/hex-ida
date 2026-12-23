@@ -77,6 +77,7 @@ import { polishLayout, looksLikeDeclarationStmt } from './ida-layout.js';
 import { idaStyleCoreWasm } from './ida-style-wasm-bridge.js';
 import { rewriteTypedPointersOnLines } from './ida-ptr-array-wasm-bridge.js';
 import { eliminateDeadPreCallStores } from './ida-precall-dce.js';
+import { noteUnshownCalls } from './unshown-call-note.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
 const DEFAULT_STAGE_HOOKS = Object.freeze({
   structureLoops: (state) => structureLoops(state.recs, {
@@ -17143,6 +17144,10 @@ function pruneDisplaySiblingBreaks(lines) {
 }
 
 export function idaStyleLines(lines, options = {}) {
+  return noteUnshownCalls(lines, idaStyleLinesOnCalls(lines, options));
+}
+
+function idaStyleLinesOnCalls(lines, options) {
   if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
   try {
     // A translation unit may hold helper functions before the one asked for:
@@ -17332,6 +17337,10 @@ export function idaStyleText(pseudoC, options = {}) {
  * exact ABI signatures, standard C types, and `(uintptr_t)` pointer safety.
  */
 export function liftReexecutableLines(lines, options = {}) {
+  return noteUnshownCalls(lines, liftReexecutableLinesOnCalls(lines, options));
+}
+
+function liftReexecutableLinesOnCalls(lines, options) {
   const res = idaStyleLines(lines, {
     ...options,
     reexecutable: true,

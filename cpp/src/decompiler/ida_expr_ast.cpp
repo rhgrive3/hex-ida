@@ -586,6 +586,15 @@ struct Parser {
     if (err || depth > kMaxDepth) { err = true; return kNoNode; }
     uint32_t l = ternary(depth);
     if (!err && !at_end() && toks[i].kind == HEX_EXPR_TOK_OP && is_assign_op(tok_str(i))) {
+      // Guard (REG-TYPED-DECL-AS-PRODUCT): `hex_s_1 *s = (hex_s_1 *)v;` nested in
+      // a block read as the product `hex_s_1 * s` being assigned, and came out
+      // as `(hex_s_1 * s) = ...`. No operator result is an lvalue, so such text
+      // is not an expression. Mirrors ida-expr.js; regression:
+      // tests/decompiler/ida-nested-typed-decl.test.mjs
+      if (l == kNoNode || pool.nodes[l].kind == NK_BIN || pool.nodes[l].kind == NK_TERN) {
+        err = true;
+        return kNoNode;
+      }
       Str op = tok_str(i++);
       uint32_t r = parse_assign(depth + 1u);
       if (err) return kNoNode;
