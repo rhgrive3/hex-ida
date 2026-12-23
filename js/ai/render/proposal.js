@@ -58,8 +58,21 @@ export function formatProposalValue(value, kind) {
 }
 
 /**
- * @param {object} proposal core proposal record {id, kind, target, before, after, reason, evidenceIds, status}
- * @param {{onApply: function, onReject: function}} handlers
+ * @typedef {object} ProposalRecord
+ * @property {string} id
+ * @property {string} [kind]
+ * @property {any} [target]
+ * @property {any} [before]
+ * @property {any} [after]
+ * @property {string} [reason]
+ * @property {string[]} [evidenceIds]
+ * @property {string} [status]
+ * @property {boolean} [permanentFailure]
+ */
+
+/**
+ * @param {ProposalRecord} proposal core proposal record
+ * @param {{ onApply?: (id: string) => any, onReject?: (id: string) => any }} [handlers]
  */
 export function renderProposal(proposal, { onApply, onReject } = {}) {
   const root = h('article', 'ai-proposal');

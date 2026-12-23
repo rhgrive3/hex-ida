@@ -85,6 +85,10 @@ async function explainNativeMemoryTransforms(capture, view, { world, assumptions
     remaining: [...new Set([...(capture.remaining ?? []), ...chain.remaining, 'C-rendered-memory-event-preservation-unproved'])] });
 }
 
+/**
+ * @param {any} relation
+ * @param {Record<string, any>} [options]
+ */
 export function checkNativeTransformRelation(relation, { finalStatements, memoryFrame, worldId, snapshotId, functionId, work } = {}) {
   const r = snapshotContractData(relation, { allowBigInt: true, maxNodes: 16384, maxBytes: 1048576 });
   recordFields(r, ['before', 'after', 'beforeStatement', 'afterStatement', 'statementId', 'statementIndex', 'mapping'], 'native-transform-relation-fields');
@@ -108,6 +112,10 @@ export function checkNativeTransformRelation(relation, { finalStatements, memory
   return { ...relationCheck, statementMapping: 'bound-to-final-index-source-and-text', memoryFrame: frame.status };
 }
 
+/**
+ * @param {any} view
+ * @param {Record<string, any>} [options]
+ */
 export async function explainNativeTransformProjection(view, { world, assumptions, snapshotId, functionId,
   producerArtifactId, isCurrent, work, includePremises = false } = {}) {
   assertWorldScope(world); assertAssumptionSet(assumptions, world); assertScopedAnalysisWork(work);

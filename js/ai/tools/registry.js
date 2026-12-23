@@ -93,7 +93,7 @@ function installVerificationBoundary(registry) {
     };
   });
 
-  replace(registry, 'verify_edge_feasibility', async ({ functionAddress, fromBlock, toBlock, edgeCondition, preconditions } = {}, callOptions = {}) => {
+  replace(registry, 'verify_edge_feasibility', async (/** @type {Record<string, any>} */ { functionAddress, fromBlock, toBlock, edgeCondition, preconditions } = {}, callOptions = {}) => {
     const ir = await canonicalVerificationIr(registry, functionAddress);
     if (!ir) {
       throw new AIError('invalid_tool_call', 'verify_edge_feasibility requires functionAddress to resolve to canonical Semantic IR.');
@@ -110,7 +110,7 @@ function installVerificationBoundary(registry) {
     });
   });
 
-  replace(registry, 'verify_bounded_equivalence', async ({ beforeFunctionAddress, afterFunctionAddress, beforeTarget, afterTarget, preconditions } = {}, callOptions = {}) => {
+  replace(registry, 'verify_bounded_equivalence', async (/** @type {Record<string, any>} */ { beforeFunctionAddress, afterFunctionAddress, beforeTarget, afterTarget, preconditions } = {}, callOptions = {}) => {
     const beforeIr = await canonicalVerificationIr(registry, beforeFunctionAddress);
     const afterIr = await canonicalVerificationIr(registry, afterFunctionAddress);
     if (!beforeIr || !afterIr) {
@@ -133,7 +133,7 @@ function installVerificationBoundary(registry) {
   // would make either the Expr fast path or a forged Semantic-IR instruction
   // proof authority. Until the tool can bind both sides to a trusted producer,
   // it must fail closed rather than mint PROVED/REFUTED authority (#4132).
-  replace(registry, 'verify_patch_equivalence', async ({ originalTarget, patchedTarget } = {}) => {
+  replace(registry, 'verify_patch_equivalence', async (/** @type {Record<string, any>} */ { originalTarget, patchedTarget } = {}) => {
     rejectUntrustedExpr(originalTarget, 'originalTarget');
     rejectUntrustedExpr(patchedTarget, 'patchedTarget');
     throw new AIError(
@@ -188,7 +188,7 @@ export function createHexToolRegistry(context = {}, options = {}) {
   if (context?.analysisAuthority !== 'AnalysisQueryAPI') return registry;
 
   if (typeof context.getDecompile === 'function') {
-    replace(registry, 'decompile_function', async ({ functionAddress } = {}, execution = {}) => {
+    replace(registry, 'decompile_function', async (/** @type {Record<string, any>} */ { functionAddress } = {}, execution = {}) => {
       const value = await context.getDecompile(functionAddress, { signal:execution.signal ?? null });
       const text = typeof value === 'string'
         ? value

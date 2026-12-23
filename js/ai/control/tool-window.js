@@ -8,6 +8,10 @@ const WINDOWS = Object.freeze({
 const AUTO_ESCAPE_TOOLS = Object.freeze(['search_functions']);
 const KNOWN_WINDOW_TOOLS = new Set(Object.values(WINDOWS).flat());
 
+/**
+ * @param {any} registry
+ * @param {Record<string, any>} [options]
+ */
 export function selectToolWindow(registry, options = {}) {
   const {
     requestedScope = 'auto',
@@ -94,6 +98,7 @@ export function selectToolWindow(registry, options = {}) {
   return { phase, tools: selected.slice(0, limit) };
 }
 
+/** @param {Record<string, any>} [options] */
 export function choosePhase(options = {}) {
   const { intent, observations = [], hypotheses = [], effectiveScope } = options && typeof options === 'object' ? options : {};
   const obs = Array.isArray(observations) ? observations : [];
