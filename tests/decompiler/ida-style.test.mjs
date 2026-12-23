@@ -1322,3 +1322,14 @@ test('REG-IDA-DECL-INIT-READ: a local read by a declaration keeps its assignment
 }`;
   for (const _engine of ['wasm', 'js']) assert.match(idaStyleText(frame, { _engine }).code, /v1 = x0, v2 = x1;/);
 });
+
+test('REG-IDA-FNPTR-CAST-PARENS: a function pointer cast to an unknown return type keeps its parentheses', () => {
+  for (const _engine of ['wasm', 'js']) {
+    for (const type of ['hex_ret_gp2_t (*)(uint64_t)', 'name_t (*)(void*, uint64_t*)']) {
+      const text = `uint64_t f(uint64_t a1)\n{\n    hex_ret_gp2_t __ret_1;\n    void* v22;\n    v22 = *(void**)a1;\n    __ret_1 = ((${type})v22)(a1);\n    return __ret_1.r0;\n}`;
+      const { code } = liftReexecutableText(text, { _engine });
+      const call = code.split('\n').find((line) => line.includes('__ret_1 ='));
+      assert.ok(call.replaceAll(' ', '').includes(`((${type})`.replaceAll(' ', '')), `${_engine}: ${call}`);
+    }
+  }
+});

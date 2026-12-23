@@ -1024,6 +1024,18 @@ static bool is_cast_before(Str before) {
          match_paren(before, static_cast<uint32_t>(open)) == static_cast<int32_t>(before.n - 1);
 }
 
+// REG-IDA-FNPTR-CAST-PARENS: `(hex_ret_gp2_t (*)(uint64_t))v22` names a type that
+// is_type_name does not know, and its text looks like two calls. An abstract
+// declarator `(*)` cannot occur in an expression, so the group is a cast:
+// dropping it printed `__ret_1 = (hex_ret_gp2_t (*)(uint64_t)v22)(a1);`.
+static bool is_function_pointer_type(Str s) {
+  uint32_t i = 0u;
+  while (i < s.n && s.p[i] != '(') ++i;
+  if (i == 0u || ++i >= s.n || s.p[i] != '*') return false;
+  while (i < s.n && s.p[i] == '*') ++i;
+  return i < s.n && s.p[i] == ')';
+}
+
 static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_cap, uint32_t* out_len) {
   if (str_find(code, "(", 1) < 0) return 0;
   if (code.n > out_cap) return -static_cast<int32_t>(HEX_ERR_OOM);
@@ -1054,7 +1066,7 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
       int32_t close = match_paren(s, i, true);
       if (close < 0) break;
       Str inner = str_trim({s.p + i + 1, static_cast<uint32_t>(close) - (i + 1)});
-      if (inner.n == 0 || is_type_name(inner)) continue;
+      if (inner.n == 0 || is_type_name(inner) || is_function_pointer_type(inner)) continue;
 
       bool wraps_group = (inner.p[0] == '(' && match_paren(inner, 0, true) == static_cast<int32_t>(inner.n - 1));
       Str before = str_trim_end({s.p, i});

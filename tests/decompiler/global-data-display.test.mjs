@@ -49,6 +49,13 @@ const bytesAt = (address, length) => new Uint8Array(Number(length)).fill(0xA5);
 const unmapped = { ...options, readBytes: () => null, sections: [] };
 const sections = [{ name: '.rodata', address: 0x1025D0000n, size: 0x1000n, perms: { read: true }, type: 1 }];
 
+function relocatableHeader() {
+  const fileBytes = new Uint8Array(64);
+  fileBytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  fileBytes[16] = 1;
+  return fileBytes;
+}
+
 test('unmapped global data keeps the engine text only for the display option', () => {
   const strict = decompile(arm64Model(loadGlobal), unmapped);
   assert.equal(strict.engine, 'js');
@@ -70,16 +77,16 @@ test('known bytes are embedded for other callers and never for the display optio
 });
 
 test('a relocatable object keeps the fail-closed path', () => {
-  const fileBytes = new Uint8Array(64);
-  fileBytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
-  fileBytes[16] = 1;
-  const out = decompile(arm64Model(loadGlobal), { ...options, fileBytes, globalDataDisplay: true });
+  const out = decompile(arm64Model(loadGlobal), { ...options, fileBytes: relocatableHeader(), globalDataDisplay: true });
   assert.equal(out.engine, 'js');
 });
 
-test('the callee-saved check still declines under the display option', () => {
-  const out = decompile(arm64Model(calleeSavedInput), { ...options, globalDataDisplay: true });
-  assert.equal(out.engine, 'js');
+test('REG-GLOBAL-DISPLAY-REGISTER-INPUT: a register input is shown to the reader and declined elsewhere', () => {
+  const strict = decompile(arm64Model(calleeSavedInput), options);
+  assert.equal(strict.engine, 'js');
+  const shown = decompile(arm64Model(calleeSavedInput), { ...options, globalDataDisplay: true });
+  assert.equal(shown.engine, 'wasm');
+  assert.match(shown.pseudocode, /f\([^)]*in_x19\)/);
 });
 
 test('display names cover scalar and reserved symbols without changing the default', () => {
@@ -128,8 +135,8 @@ test('the slow fallback of a display request still runs in the worker', async ()
   });
   try {
     const { arch, ...query } = options;
-    const out = await decompileOffThread(arm64Model(calleeSavedInput),
-      { architectureId: arch, ...query, fileBytes: new Uint8Array(4), globalDataDisplay: true },
+    const out = await decompileOffThread(arm64Model(loadGlobal),
+      { architectureId: arch, ...query, fileBytes: relocatableHeader(), globalDataDisplay: true },
       { offThreadFallback: { symbols: null } });
     assert.equal(out.pseudocode, 'int w;');
     assert.equal(sent[0].globalDataDisplay, true);

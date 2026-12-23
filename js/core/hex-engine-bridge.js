@@ -8524,7 +8524,12 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
-    if (post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
+    // REG-GLOBAL-DISPLAY-REGISTER-INPUT: Swift passes self in X20 and outlined
+    // code reads its caller's registers. `f(uint64_t a1, uint64_t* in_x20)` says
+    // so to a reader; the JS text for the same code (corpus v1 #774) was only
+    // `__hex_unresolved_external_branch();`. Other callers still need a signature
+    // that the function's callers match.
+    if (globalDataDisplay !== true && post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
     let linkedStorageTypeUnproven = false;
     if (displayGlobals && post.bypassedForIrV2) {
       const guard = rewriteIrV2StackGuardGotLoads(post.text, fileBytes);

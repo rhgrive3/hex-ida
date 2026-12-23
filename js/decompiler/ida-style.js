@@ -368,7 +368,8 @@ function dropRedundantParens(code) {
       const close = matchParen(s, i);
       if (close < 0) break;
       const inner = s.slice(i + 1, close).trim();
-      if (!inner || isTypeName(inner)) continue;
+      // REG-IDA-FNPTR-CAST-PARENS: `(name_t (*)(args))v` is a cast (is_function_pointer_type).
+      if (!inner || isTypeName(inner) || /^[^(]+\(\*+\)/.test(inner)) continue;
       // Parity with ida_passes_wasm.cpp:1061-1069: never unwrap when raw adjacent
       // characters would merge into a different lexical token (e.g. `a/(*b)` -> `a/*b`,
       // `a/(/b)` -> `a//b`, `a+(+b)` -> `a++b`, `a-(-b)` -> `a--b`).
