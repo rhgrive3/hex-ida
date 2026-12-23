@@ -435,7 +435,6 @@ function buildContext(model, o) {
     frame,
     escapedStackRanges,
     liveOut,
-    model,
     scalarFpKinds,
     vecRegs,
     values,
@@ -3158,8 +3157,8 @@ export function vectorByteStatement(base, word, ctx, mk) {
 }
 
 /**
- * 命令 1 つを文にする。
- * @returns {{text, row, addr, dst, reads, note, kind, pure}|null}
+ * 命令 1 つを文にする。未解決の `br` だけは、行き先ごとの分岐と合わせて配列で返す。
+ * @returns {any}
  */
 function statementFor(insn, ctx, node, state) {
   const base = (insn.mnemonic || '').toLowerCase();

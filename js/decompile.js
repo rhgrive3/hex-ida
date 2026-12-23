@@ -19,6 +19,7 @@ import { buildRenderProvenance } from './decompiler/phase8/render-provenance.js'
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
+import { blocksWithoutDirectEntry } from './expr.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
@@ -645,6 +646,8 @@ function tryWasmDecompile(model, opts) {
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
   }
+  const unshown = unshownEntryBlocks(model, wasmRes.sourceMap);
+  if (unshown) warnings.push(`unshown-exception-code:${unshown}`);
   const baseOut = {
     pseudocode: finalPseudocode,
     lines: finalLines,
@@ -695,6 +698,35 @@ export function arm64CodeBreaks(words, baseAddr) {
     if (ends) out.push(baseAddr + BigInt(i * 4));
   }
   return out;
+}
+
+/**
+ * Places with calls that no branch in the function enters and that have no line
+ * in the output.
+ *
+ * REG-UNSHOWN-LANDING-PAD: the engine leaves exception clean-up code out.
+ * 0x10043f2b4 (bainary-test) was published as complete although the calls of
+ * its landing pad are nowhere in the text; the reader has to be told.
+ * Regression: tests/issue-bainary-call-conservation.test.mjs.
+ */
+export function unshownEntryBlocks(model, sourceMap) {
+  if (!Array.isArray(sourceMap) || !Array.isArray(model?.basicBlocks)) return 0;
+  const starts = new Set(blocksWithoutDirectEntry(model));
+  if (!starts.size) return 0;
+  const shown = new Set();
+  for (const entry of sourceMap) for (const address of entry?.source?.addresses ?? []) shown.add(String(BigInt(address)));
+  const isShown = (insn) => insn?.address != null && shown.has(String(BigInt(insn.address)));
+  const code = (model.instructions || []).filter((insn) => insn?.address != null && !insn.data);
+  let places = 0;
+  for (let i = 0; i < code.length; i++) {
+    if (!starts.has(code[i].row)) continue;
+    // The clean-up runs on through its own blocks until shown code or the next pad.
+    let end = i;
+    while (end < code.length && !isShown(code[end]) && (end === i || !starts.has(code[end].row))) end++;
+    // A last call only hands the exception on (`_Unwind_Resume`).
+    if (code.slice(i, end - 1).some((insn) => insn.isCall)) places++;
+  }
+  return places;
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {

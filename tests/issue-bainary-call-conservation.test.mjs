@@ -40,3 +40,21 @@ test('only the documented folds are excused', () => {
   assert.equal(r.folded, 1);
   assert.equal(r.lostInDisplay.length, 1);
 });
+
+// REG-UNSHOWN-LANDING-PAD: sub_100495F90 of bainary-test. The engine ends its
+// text at `ret`; the pad behind it releases a shared_ptr and resumes.
+test('clean-up code with calls that the output leaves out is counted', async () => {
+  const { unshownEntryBlocks } = await import('../js/decompile.js');
+  const insn = (row, extra = {}) => ({ row, address: 0x1000n + BigInt(row * 4), ...extra });
+  const instructions = [
+    insn(0), insn(1, { isReturn: true }),
+    insn(2), insn(3, { isBranch: true, isConditional: true, branchTarget: 0x1014n }),
+    insn(4, { isCall: true }), insn(5), insn(6, { isCall: true }),
+  ];
+  const basicBlocks = [[0, 1], [2, 3], [4], [5, 6]].map((rows) => ({ rows, startRow: rows[0] }));
+  const shown = (...rows) => rows.map((row) => ({ source: { addresses: [0x1000n + BigInt(row * 4)] } }));
+  assert.equal(unshownEntryBlocks({ instructions, basicBlocks }, shown(0, 1)), 1);
+  assert.equal(unshownEntryBlocks({ instructions, basicBlocks }, shown(0, 1, 2, 4, 6)), 0, 'shown code is not reported');
+  const resumeOnly = instructions.map((item) => (item.row === 4 ? insn(4) : item));
+  assert.equal(unshownEntryBlocks({ instructions: resumeOnly, basicBlocks }, shown(0, 1)), 0, 'a pad that only resumes is not reported');
+});
