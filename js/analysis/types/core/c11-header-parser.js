@@ -649,19 +649,22 @@ function buildPredefinedMacroConfig(options = {}) {
 export function preprocessC11Header(source, options = {}) {
   // C translation phase 2 precedes comment stripping (phase 3).
   // Keep blank physical-line placeholders after each logical line for diagnostics.
-  const physicalLines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
-  const logicalLines = [];
-  for (let i = 0; i < physicalLines.length; i++) {
-    let line = physicalLines[i];
-    let continued = 0;
-    while (line.endsWith('\\') && i + 1 < physicalLines.length) {
-      line = line.slice(0, -1) + physicalLines[++i];
-      continued++;
+  let text = String(source || '').replace(/\r\n?/g, '\n');
+  if (text.includes('\\\n')) {
+    const physicalLines = text.split('\n');
+    const logicalLines = [];
+    for (let i = 0; i < physicalLines.length; i++) {
+      let line = physicalLines[i];
+      let continued = 0;
+      while (line.endsWith('\\') && i + 1 < physicalLines.length) {
+        line = line.slice(0, -1) + physicalLines[++i];
+        continued++;
+      }
+      logicalLines.push(line);
+      while (continued-- > 0) logicalLines.push('');
     }
-    logicalLines.push(line);
-    while (continued-- > 0) logicalLines.push('');
+    text = logicalLines.join('\n');
   }
-  const text = logicalLines.join('\n');
   // Copy intact spans. Appending each character separately creates a
   // chain of short strings even in headers with no comments.
   let stripped = '', span = 0;
