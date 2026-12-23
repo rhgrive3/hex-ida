@@ -385,7 +385,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         else if (defFrame.kind !== 'function') defFrame.pendingBranches.push({ effect: defHolder, field: 'targetOffset' });
         ce.caseKinds = caseFrames.map((frame) => (frame.kind === 'function' ? 'function-exit' : 'offset'));
         ce.defaultKind = defFrame.kind === 'function' ? 'function-exit' : 'offset';
-        switchResolutions.push({ effect: ce, cases: caseHolders, defaultHolder: defHolder });
+        switchResolutions.push({ effect: ce, cases: caseHolders, defaultHolder: defHolder, draftIndex: drafts.length });
         controlEffects.push(ce);
         markUnreachable();
         break;
@@ -535,6 +535,29 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         const boundary = unsupportedInstructionBoundary(bytecode, pos, opcode);
         pos = boundary.nextOffset;
         mnemonic = opcode === 0x43 ? 'f32.const' : opcode === 0x44 ? 'f64.const' : `wasm_op_0x${opcode.toString(16)}`;
+        if (boundary.complete && opcode === 0x43) {
+          const dv = new DataView(bytecode.buffer, bytecode.byteOffset + opOffset + 1, 4);
+          const rawBits = dv.getUint32(0, true);
+          const floatValue = dv.getFloat32(0, true);
+          producedValues.push({
+            bits: 32,
+            type: { kind: 'float', widthBits: 32, format: 'binary32' },
+            constantBits: `0x${rawBits.toString(16).padStart(8, '0')}`,
+            constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
+          });
+          produce(1);
+        } else if (boundary.complete && opcode === 0x44) {
+          const dv = new DataView(bytecode.buffer, bytecode.byteOffset + opOffset + 1, 8);
+          const rawBits = dv.getBigUint64(0, true);
+          const floatValue = dv.getFloat64(0, true);
+          producedValues.push({
+            bits: 64,
+            type: { kind: 'float', widthBits: 64, format: 'binary64' },
+            constantBits: `0x${rawBits.toString(16).padStart(16, '0')}`,
+            constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
+          });
+          produce(1);
+        }
         completeness = 'partial';
         unknownEffects.push({ category:'other', reason:`unsupported-opcode-0x${opcode.toString(16)}` });
         unknownEffects.push({
@@ -548,7 +571,6 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
       }
     }
 
-    if (stoppedOnUnsupported) drafts.length = 0;
     budget.chargeValues(consumedValues.length + producedValues.length - preChargedValues);
     const origin = createOriginSet({ operationIds: [opId], byteRanges: [{ start: instructionBase + opOffset, end: instructionBase + pos }] });
     drafts.push({ frontendId:'wasm', frontendSemanticVersion:'1.0.0', profileId:wasmModule.vmSpecEdition, methodId, operationId:opId, bytecodeOffset:opOffset, opcode, mnemonic, consumedValues, producedValues, locationReads, locationWrites, memoryEffects, callEffects, controlEffects, possibleExceptions, origin, completeness, unknownEffects, compare });
@@ -556,9 +578,19 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
   }
 
   if (!stoppedOnUnsupported && controlStack.length !== 0) fail('wasm-missing-function-end');
-  for (const { effect: c, cases, defaultHolder } of switchResolutions) {
+  for (const { effect: c, cases, defaultHolder, draftIndex } of switchResolutions) {
     for (const { holder, index } of cases) c.targetOffsets[index] = holder.targetOffset;
     c.defaultTargetOffset = defaultHolder.targetOffset;
+    if (
+      stoppedOnUnsupported &&
+      (c.defaultTargetOffset === null || c.targetOffsets.some((t) => t === null))
+    ) {
+      const draft = drafts[draftIndex];
+      if (draft) {
+        draft.completeness = 'partial';
+        draft.unknownEffects.push({ category: 'other', reason: 'unresolved-branch-target-after-early-stop' });
+      }
+    }
   }
   if (!stoppedOnUnsupported && syntheticDrafts.length) drafts.push(...syntheticDrafts);
   const bundles = drafts.map((d) => createVMEffectBundle(d, options));

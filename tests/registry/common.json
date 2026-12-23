@@ -19763,6 +19763,11 @@
       "path": "tests/audit-t05-loaders.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-track-07-managed-sandbox.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }
