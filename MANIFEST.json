@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T21:15:41.000Z",
-  "baseCommit": "ada283c91612",
+  "generatedAt": "2026-12-23T08:30:46.000Z",
+  "baseCommit": "15fc94d61f52",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "d65999b958cfc79dc35daef6f1accf1f7efb9d42b9320b8345ff8024f4951c31",
+    "sourceFingerprint": "049d1a025ba3c169b4e8581e6cae864e33aa5321504427bd8090cbfd98c27298",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "2181c12189236e9889271545327b69ad685a0cad",
-      "js/core/hex-engine-wasm.js": "e4da62bfb62bb72f38867223062c3737ee267f90",
-      "userscript/hex.user.template.js": "06e873a190fc5c103b920b4ad0bc3525d5184951",
-      "userscript/release-version.json": "090dcb8bbc812aeb5b0bf5cc543c42cf1e2f7048"
+      "wasm/hex_engine.wasm": "1fb265468d3f1db35b98dd849c4489bf91c8552e",
+      "js/core/hex-engine-wasm.js": "919823ea798e6ba46eaececd1668ad7c50ee56c7",
+      "userscript/hex.user.template.js": "2f6dd743f4411cd45c9cd2e22fb79a2b8fb441d6",
+      "userscript/release-version.json": "212905762248e71bdaef11791e9d7fb42f49060e"
     }
   },
   "summary": {
     "totalFiles": 1227,
-    "totalLines": 601384,
-    "totalFunctions": 15948,
+    "totalLines": 602320,
+    "totalFunctions": 15963,
     "totalClasses": 319,
-    "totalConstants": 7532,
-    "totalExports": 7344,
-    "totalGlobals": 234,
+    "totalConstants": 7542,
+    "totalExports": 7352,
+    "totalGlobals": 237,
     "parseErrors": 0,
     "byGroup": {
       "abi": {
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 219,
-        "lines": 108518,
-        "functions": 2477,
+        "lines": 108694,
+        "functions": 2482,
         "classes": 60
       },
       "apple": {
@@ -78,8 +78,8 @@
       },
       "binary": {
         "files": 50,
-        "lines": 21609,
-        "functions": 631,
+        "lines": 21965,
+        "functions": 633,
         "classes": 14
       },
       "bytesource": {
@@ -90,8 +90,8 @@
       },
       "cache": {
         "files": 13,
-        "lines": 8977,
-        "functions": 136,
+        "lines": 9097,
+        "functions": 137,
         "classes": 15
       },
       "collaboration": {
@@ -174,8 +174,8 @@
       },
       "platform": {
         "files": 26,
-        "lines": 8273,
-        "functions": 288,
+        "lines": 8336,
+        "functions": 291,
         "classes": 7
       },
       "project": {
@@ -192,8 +192,8 @@
       },
       "rebuild": {
         "files": 3,
-        "lines": 2620,
-        "functions": 112,
+        "lines": 2841,
+        "functions": 116,
         "classes": 0
       },
       "recognition": {
@@ -9549,7 +9549,7 @@
       "path": "js/analysis/query/app-adapter.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2963,
+      "lines": 3097,
       "dependencies": [
         "js/analysis/cxx/project.js",
         "js/analysis/cxx/query-recovery.js",
@@ -9595,6 +9595,11 @@
         "normalizeGlobalEvidenceAddress",
         "normalizeGlobalEvidenceEntries",
         "mergeGlobalEvidence",
+        "sweepDeadFileBytesEntries",
+        "getFileBytesCacheEntry",
+        "touchFileBytesCache",
+        "storeFileBytesCache",
+        "releaseFileBytesCache",
         "overlayFilePatchesCached",
         "recoverCxxMembersForQuery",
         "recoverCxxMemberWithJev",
@@ -9675,7 +9680,11 @@
         "GLOBAL_EVIDENCE_ADDR_RE",
         "SLICE_CXX_PROVIDERS",
         "CXX_QUERY_PLANNERS",
+        "MAX_FULL_FILE_BYTES_CACHE_BYTES",
         "FILE_BYTES_CACHE",
+        "FILE_BYTES_LRU",
+        "FILE_BYTES_INFLIGHT",
+        "FILE_BYTES_FINALIZER",
         "PATCHED_FILE_BYTES_CACHE",
         "ELF_RELATIVE_RELOCATIONS_CACHE",
         "MAX_ELF_RELOCATIONS",
@@ -9690,6 +9699,8 @@
       "exports": [
         "hasUserFunctionPrototype",
         "resolveUserFunctionPrototype",
+        "MAX_FULL_FILE_BYTES_CACHE_BYTES",
+        "releaseFileBytesCache",
         "recoverCxxMembersForQuery",
         "recoverCxxMemberWithJev",
         "recoverCxxMembersForSemanticQuery",
@@ -9703,7 +9714,10 @@
         "DECOMPILE_INTERNAL_FIELDS",
         "createAppAnalysisQueryAdapter"
       ],
-      "globals": [],
+      "globals": [
+        "fileBytesCacheTotalBytes",
+        "fileBytesCacheEpoch"
+      ],
       "migrationStatus": "pending",
       "testStatus": "untested"
     },
@@ -14580,7 +14594,7 @@
       "path": "js/analysis/wasm-input-builder.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 538,
+      "lines": 580,
       "dependencies": [
         "js/bytesource/range-reader.js",
         "js/core/wasm-telemetry.js",
@@ -17925,7 +17939,7 @@
       "path": "js/binary/macho-core.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 2719,
+      "lines": 2842,
       "dependencies": [
         "js/apple/code-signature.js",
         "js/apple/dyld-cache.js",
@@ -18089,15 +18103,18 @@
       "path": "js/binary/macho-dyld.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 2064,
+      "lines": 2214,
       "dependencies": [
         "js/apple/dyld-cache.js",
         "js/binary/macho-budget.js",
         "js/binary/macho-chained-pointer.js",
         "js/binary/macho-instruction-unit.js",
-        "js/binary/model.js"
+        "js/binary/model.js",
+        "js/vendor/fflate.js"
       ],
       "functions": [
+        "isValidZlibHeader",
+        "decompressChainedSymbolPool",
         "advancePointerMetadata",
         "machOPointerMetadataRevision",
         "createSiteStore",
@@ -18143,6 +18160,8 @@
       ],
       "classes": [],
       "constants": [
+        "MAX_COMPRESSED_SYMBOL_POOL_BYTES",
+        "COMPRESSED_SYMBOL_CHUNK_BYTES",
         "CHAINED_POINTER_SITES",
         "CHAINED_POINTER_COVERAGE",
         "CHAINED_POINTER_REVISIONS",
@@ -18375,7 +18394,7 @@
       "path": "js/binary/macho.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 250,
+      "lines": 280,
       "dependencies": [
         "js/binary/macho-budget.js",
         "js/binary/macho-core.js",
@@ -18762,7 +18781,7 @@
       "path": "js/binary/pe.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 484,
+      "lines": 537,
       "dependencies": [
         "js/binary/model.js",
         "js/binary/pe-loader.js",
@@ -19767,7 +19786,7 @@
       "path": "js/cache/hexdb/hexdb-idb.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 804,
+      "lines": 860,
       "dependencies": [
         "js/cache/hexdb/hexdb-memory.js",
         "js/cache/hexdb/hexdb-wal.js"
@@ -19777,6 +19796,7 @@
         "idbRequestToPromise",
         "txDone",
         "isQuotaError",
+        "makeQuotaExceededError",
         "computeSerializedShardBytes"
       ],
       "classes": [
@@ -19788,6 +19808,7 @@
         "IDB_STORE_SHARDS",
         "IDB_STORE_WAL",
         "IDB_STORE_META",
+        "IDB_PROTECTED_SHARDS",
         "TEXT_ENCODER"
       ],
       "exports": [
@@ -19796,6 +19817,7 @@
         "IDB_STORE_SHARDS",
         "IDB_STORE_WAL",
         "IDB_STORE_META",
+        "IDB_PROTECTED_SHARDS",
         "isIdbAvailable",
         "HexDbIdbBackend"
       ],
@@ -19994,7 +20016,7 @@
       "path": "js/cache/hexdb/session-persistence.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 1001,
+      "lines": 1065,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/names.js"
@@ -38625,8 +38647,9 @@
       "path": "js/platform/engine-worker.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 356,
+      "lines": 419,
       "dependencies": [
+        "js/core/wasm-telemetry.js",
         "js/platform/engine-worker-abort.js",
         "js/platform/work-budget.js"
       ],
@@ -38636,6 +38659,9 @@
         "registerHandler",
         "getRegisteredHandlers",
         "getStoredBinary",
+        "getBinaryStoreStats",
+        "clearBinaryStore",
+        "storeBinaryBounded",
         "getCompiledWasmModule",
         "rpcCauseCode",
         "createWorkerMessageDispatcher",
@@ -38643,18 +38669,23 @@
       ],
       "classes": [],
       "constants": [
+        "MAX_BINARY_STORE_BYTES",
         "handlers",
         "binaryStore",
         "RPC_CAUSE_CODE"
       ],
       "exports": [
+        "MAX_BINARY_STORE_BYTES",
         "registerHandler",
         "getRegisteredHandlers",
         "getStoredBinary",
+        "getBinaryStoreStats",
+        "clearBinaryStore",
         "getCompiledWasmModule",
         "createWorkerMessageDispatcher"
       ],
       "globals": [
+        "binaryStoreBytes",
         "compiledWasmModule",
         "engineWorkerRefCount",
         "engineWorkerHostActive"
@@ -40233,9 +40264,11 @@
       "path": "js/rebuild/index.js",
       "group": "rebuild",
       "sourceType": "module",
-      "lines": 297,
+      "lines": 418,
       "dependencies": [
+        "js/bytesource/range-reader.js",
         "js/core/identity/index.js",
+        "js/core/wasm-telemetry.js",
         "js/patch.js"
       ],
       "functions": [
@@ -40252,6 +40285,8 @@
         "assertRebuildPlanIntegrity",
         "createRebuildPlan",
         "adaptPatchSetToRebuildPlan",
+        "declaredSourceLength",
+        "readBoundedWithRangeReader",
         "sourceBytes",
         "applyRebuildOperations",
         "materializeRebuildPlan",
@@ -40266,6 +40301,7 @@
       ],
       "classes": [],
       "constants": [
+        "DEFAULT_MAX_REBUILD_BYTES",
         "REBUILD_PLAN_VERSION",
         "REBUILD_LEVELS",
         "CANONICAL_REBUILD_VALIDATIONS",
@@ -40274,6 +40310,7 @@
         "VALIDATOR_FAILURE_STATUSES"
       ],
       "exports": [
+        "DEFAULT_MAX_REBUILD_BYTES",
         "REBUILD_PLAN_VERSION",
         "REBUILD_LEVELS",
         "createRebuildPlan",
@@ -40292,10 +40329,12 @@
       "path": "js/rebuild/transaction-v2.js",
       "group": "rebuild",
       "sourceType": "module",
-      "lines": 1310,
+      "lines": 1410,
       "dependencies": [
         "js/analysis/discovery/artifact.js",
+        "js/bytesource/range-reader.js",
         "js/core/identity/index.js",
+        "js/core/wasm-telemetry.js",
         "js/platform/stage2-profile-evidence.js"
       ],
       "functions": [
@@ -40337,6 +40376,7 @@
         "hasFormatSafeImpactProof",
         "requiredValidators",
         "createRebuildTransaction",
+        "readBoundedWithRangeReader",
         "sourceBytes",
         "declaredSourceLength",
         "transactionIdentityValid",
@@ -40344,6 +40384,7 @@
         "mappingsMatchTransaction",
         "mappedOutputOffset",
         "relocationBindingsMatchMaterialization",
+        "resolveMaxSourceBytes",
         "materializeRebuildTransaction",
         "verifyUnchangedMappings",
         "operationRegionsMatchTransaction",
@@ -40356,6 +40397,7 @@
       ],
       "classes": [],
       "constants": [
+        "DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES",
         "REBUILD_TRANSACTION_SCHEMA",
         "REBUILD_VALIDATION_SCHEMA",
         "INDEPENDENT_ORACLE_RESULT_SCHEMA",
@@ -40380,6 +40422,7 @@
         "FORMAT_SAFE_IMPACT_SCHEMA"
       ],
       "exports": [
+        "DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES",
         "REBUILD_TRANSACTION_SCHEMA",
         "REBUILD_VALIDATION_SCHEMA",
         "INDEPENDENT_ORACLE_RESULT_SCHEMA",
