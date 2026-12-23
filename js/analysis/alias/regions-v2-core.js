@@ -359,12 +359,12 @@ function sameVariableIdentity(left, right) {
 /**
  * Verifies that a candidate renamed-use scalar SSA row matches the semantic IR and access node.
  *
- * @param {object} ir - The semantic IR function
- * @param {object} use - The candidate scalar SSA use row
- * @param {object} addressRead - The semantic address read node
+ * @param {{ functionId?: string|number, [key: string]: unknown }} ir - The semantic IR function
+ * @param {{ proof?: { kind?: string, sourceSemanticValueId?: string|number|null, sourceSemanticEntityId?: string|number|null, transform?: { ruleId?: string, proofKind?: string }, variableIdentity?: unknown }, sourceEntityId?: string|number, blockId?: string|number, [key: string]: unknown }} use - The candidate scalar SSA use row
+ * @param {{ id?: string|number, variable?: unknown, outputs?: unknown[], [key: string]: unknown }} addressRead - The semantic address read node
  * @param {string|number} addressReadValueId - The value ID of the address read
  * @param {Map<string, string>} blockIdByNode - Mapping from node ID to containing block ID
- * @param {object} [options={}] - Additional options containing SSA and binding context
+ * @param {{ ssa?: { uses?: unknown[], definitions?: unknown[], [key: string]: unknown }, binding?: { snapshotId?: unknown, functionId?: unknown, semanticIrDigest?: unknown, [key: string]: unknown }, [key: string]: unknown }} [options={}] - Additional options containing SSA and binding context
  * @returns {boolean} True if the renamed use row is genuine and matches the IR
  */
 export function genuineRenamedUseRow(ir, use, addressRead, addressReadValueId, blockIdByNode, options = {}) {
@@ -396,13 +396,13 @@ export function genuineRenamedUseRow(ir, use, addressRead, addressReadValueId, b
 /**
  * Verifies that a candidate renamed-definition scalar SSA row matches the semantic IR and reaching state use.
  *
- * @param {object} ir - The semantic IR function
- * @param {object} definition - The candidate scalar SSA definition row
- * @param {object} stateUse - The reaching state use row
- * @param {object} addressRead - The semantic address read node
+ * @param {{ functionId?: string|number, [key: string]: unknown }} ir - The semantic IR function
+ * @param {{ proof?: { kind?: string, sourceSemanticValueId?: string|number|null, sourceSemanticEntityId?: string|number|null, transform?: { ruleId?: string, proofKind?: string }, variableIdentity?: { key?: unknown } }, valueId?: string|number, sourceEntityId?: string|number, variableKey?: string|number, definitionId?: string, [key: string]: unknown }} definition - The candidate scalar SSA definition row
+ * @param {{ valueId?: string|number, [key: string]: unknown }} stateUse - The reaching state use row
+ * @param {{ variable?: unknown, [key: string]: unknown }} addressRead - The semantic address read node
  * @param {string|number|null} loadedSemanticValueId - The semantic value ID loaded by the memory operation
- * @param {Map<string, object>} nodesById - Map of nodes by ID
- * @param {object} [options={}] - Additional options containing SSA and binding context
+ * @param {Map<string, { kind?: string, inputs?: unknown[], [key: string]: unknown }>} nodesById - Map of nodes by ID
+ * @param {{ ssa?: { uses?: unknown[], definitions?: unknown[], [key: string]: unknown }, binding?: { snapshotId?: unknown, functionId?: unknown, semanticIrDigest?: unknown, [key: string]: unknown }, [key: string]: unknown }} [options={}] - Additional options containing SSA and binding context
  * @returns {boolean} True if the renamed definition row is genuine and matches the IR
  */
 export function genuineRenamedDefinitionRow(ir, definition, stateUse, addressRead, loadedSemanticValueId, nodesById, options = {}) {
@@ -447,10 +447,10 @@ export function genuineRenamedDefinitionRow(ir, definition, stateUse, addressRea
 /**
  * Derives canonical memory pointer region evidence for a node from trusted MemorySSA artifacts.
  *
- * @param {object} ir - The semantic IR function
- * @param {object} node - The memory access node
- * @param {object} [options={}] - Options containing canonical MemorySSA and scalar SSA artifacts
- * @returns {object|null} The canonical region evidence, or null if unverified
+ * @param {{ functionId?: string|number, [key: string]: unknown }} ir - The semantic IR function
+ * @param {{ id?: string|number, memory?: { addressExpr?: { valueId?: unknown }, [key: string]: unknown }, [key: string]: unknown }} node - The memory access node
+ * @param {{ canonicalMemorySsa?: { functionId?: unknown, snapshotId?: unknown, identity?: { functionId?: unknown, semanticIrDigest?: unknown, scalarSsaDigest?: unknown, snapshotId?: unknown }, uses?: unknown[], definitions?: unknown[], accessMetadata?: unknown[], [key: string]: unknown }, ssa?: { uses?: unknown[], definitions?: unknown[], [key: string]: unknown }, [key: string]: unknown }} [options={}] - Options containing canonical MemorySSA and scalar SSA artifacts
+ * @returns {Record<string, unknown>|null} The canonical region evidence, or null if unverified
  */
 export function canonicalMemoryPointerRegionEvidence(ir, node, options = {}) {
   const debug = typeof process !== 'undefined'

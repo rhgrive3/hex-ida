@@ -50,7 +50,7 @@ function writtenGpr(w) {
   const mw = moveWide(w);
   if (mw) return mw.d;
   const kind = W.classifyWord(w);
-  if ([W.KIND.MOVREG, W.KIND.ARITH, W.KIND.MUL, W.KIND.DIV, W.KIND.LOGIC, W.KIND.SHIFT, W.KIND.CSEL].includes(kind)) return rd(w);
+  if (/** @type {number[]} */ ([W.KIND.MOVREG, W.KIND.ARITH, W.KIND.MUL, W.KIND.DIV, W.KIND.LOGIC, W.KIND.SHIFT, W.KIND.CSEL]).includes(kind)) return rd(w);
   if ((kind === W.KIND.LOAD || kind === W.KIND.LITERAL) && ((w >>> 26) & 1) === 0) return rd(w);
   return null;
 }
@@ -72,10 +72,10 @@ function writesRegister(w, reg) {
   // Stores, branches, compares, calls and returns do not write Rd as a normal
   // destination. Everything else that decodes with Rd==reg conservatively
   // invalidates prior value provenance.
-  const noDest = new Set([
+  const noDest = new Set(/** @type {number[]} */ ([
     W.KIND?.STORE, W.KIND?.CMP, W.KIND?.CONDBR, W.KIND?.BRANCH,
     W.KIND?.CALL, W.KIND?.INDCALL, W.KIND?.RET, W.KIND?.TRAP,
-  ]);
+  ]));
   if (kind != null && noDest.has(kind)) return false;
   const mem = W.memoryAccess(w);
   if (mem?.load && (mem.reg === reg || (mem.pair && mem.reg2 === reg))) return true;

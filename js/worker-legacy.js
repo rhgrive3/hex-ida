@@ -5,6 +5,7 @@
  * Classic worker (not a module) because capstone.js is a UMD bundle that has
  * to come in through importScripts(). It loads on the first disassembly.
  */
+/// <reference path="./types/globals.d.ts" />
 'use strict';
 
 importScripts('./macho.js', './words.js', './worker-budget.js', './objc-stub-recovery.js', './address-provenance.js');
