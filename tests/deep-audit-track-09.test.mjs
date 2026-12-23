@@ -167,7 +167,7 @@ test('N9-4: handleGemini cleans up quota lease when exception occurs before Read
   try {
     const req = new Request('https://example.com/api/gemini', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
       body: JSON.stringify({
         question: 'Explain this function',
         currentFunction: { address: '0x1000', name: 'sub_1000', assembly: 'ret' },

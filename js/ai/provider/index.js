@@ -53,10 +53,18 @@ export function canSendCapabilityToEndpoint(endpoint, trustedOrigins = null) {
   return false;
 }
 
-async function currentAICapability() {
+async function currentAIAuthHeaders() {
   try {
-    const grant = await getAuthContext()?.auth?.aiCapability?.();
-    return typeof grant?.capability === 'string' ? grant.capability : null;
+    const auth = getAuthContext()?.auth;
+    const grant = await auth?.aiCapability?.();
+    if (typeof grant?.capability !== 'string' || !grant.capability) return null;
+    const token = typeof grant?.bearer === 'string' && grant.bearer
+      ? grant.bearer
+      : (typeof grant?.token === 'string' && grant.token
+        ? grant.token
+        : (typeof auth?.getBearerToken === 'function' ? await auth.getBearerToken() : null));
+    if (typeof token !== 'string' || token.length === 0) return null;
+    return { 'x-hex-ai-capability': grant.capability, authorization: `Bearer ${token}` };
   } catch { return null; }
 }
 
@@ -243,8 +251,8 @@ export class WorkerAIProvider extends AIProvider {
     this.controllers.add(controller);
     try {
       if (controller.signal.aborted) throw interruptionError(options.signal || controller.signal);
-      const aiCapability = canSendCapabilityToEndpoint(this.endpoint, this.trustedOrigins)
-        ? await currentAICapability()
+      const aiAuthHeaders = canSendCapabilityToEndpoint(this.endpoint, this.trustedOrigins)
+        ? await currentAIAuthHeaders()
         : null;
       const response = await requestJSON(this.endpoint, {
         sessionId: request.sessionId || null,
@@ -263,7 +271,7 @@ export class WorkerAIProvider extends AIProvider {
         signal: controller.signal,
         timeoutMs: options.timeoutMs || this.timeoutMs,
         fetchImpl: this.fetchImpl,
-        headers: aiCapability ? { 'x-hex-ai-capability': aiCapability } : null,
+        headers: aiAuthHeaders,
       });
       if (response.capabilities && typeof response.capabilities === 'object') this.providerCapabilities = { ...this.providerCapabilities, ...response.capabilities };
       return validateModelDecision(response.decision, (request.tools || []).map((tool) => tool.name));

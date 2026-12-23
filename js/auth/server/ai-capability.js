@@ -1,4 +1,5 @@
 import { AuthError } from './primitives.js';
+import { HMAC_PURPOSES, derivePurposeHmacKey, hmacSha256 } from '../../userscript/hmac-key-derivation.js';
 
 export const AI_CAPABILITY_HEADER = 'x-hex-ai-capability';
 export const AI_CAPABILITY_AUDIENCE = 'hex-ai-provider';
@@ -20,7 +21,12 @@ export async function mintAICapability({ signingKey, buildId, subject, now = Dat
   const maxExpiresAt = issuedAt + Math.floor(AI_CAPABILITY_TTL_MS / 1000);
   const expiresAt = Math.min(maxExpiresAt, Math.max(issuedAt + 1, Math.floor(expiryMs / 1000)));
   const nonce = new Uint8Array(16); crypto.getRandomValues(nonce);
-  const sessionBinding = encodeBase64URL((await hmac(`session:${subject}`, key)).slice(0, 16));
+  // T03-3: separate HKDF keys for signing vs subject binding.
+  const [signKey, subjectKey] = await Promise.all([
+    derivePurposeHmacKey(key, HMAC_PURPOSES.AI_CAPABILITY_SIGN),
+    derivePurposeHmacKey(key, HMAC_PURPOSES.AI_CAPABILITY_SUBJECT),
+  ]);
+  const sessionBinding = encodeBase64URL((await hmacSha256(`session:${subject}`, subjectKey)).slice(0, 16));
   const payload = {
     v: 1,
     aud: AI_CAPABILITY_AUDIENCE,
@@ -31,21 +37,31 @@ export async function mintAICapability({ signingKey, buildId, subject, now = Dat
     jti: encodeBase64URL(nonce),
   };
   const encoded = encodeBase64URL(new TextEncoder().encode(JSON.stringify(payload)));
-  const signature = await hmac(encoded, key);
+  const signature = await hmacSha256(encoded, signKey);
   return { capability: `${encoded}.${encodeBase64URL(signature)}`, expiresAt: Math.min(expiresAt * 1000, sessionExpiryMs) };
 }
 
 export async function verifyAICapability(value, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const { signingKey, buildId, now = Date.now(), subject, requireSubject = false } = opts;
+  // T03-2a: fail closed by requiring bound subject verification by default.
+  const { signingKey, buildId, now = Date.now(), subject, requireSubject = true, allowLegacyKey = false } = opts;
   const key = normalizeKey(signingKey);
   if (!key || !BUILD_ID.test(String(buildId || '')) || typeof value !== 'string' || value.length > 2048) return null;
   const parts = value.split('.');
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
   let actual;
   try { actual = decodeBase64URL(parts[1]); } catch { return null; }
-  const expected = await hmac(parts[0], key);
-  if (!constantTimeBytes(expected, actual)) return null;
+  const [signKey, subjectKey] = await Promise.all([
+    derivePurposeHmacKey(key, HMAC_PURPOSES.AI_CAPABILITY_SIGN),
+    derivePurposeHmacKey(key, HMAC_PURPOSES.AI_CAPABILITY_SUBJECT),
+  ]);
+  let usedLegacy = false;
+  let sigValid = constantTimeBytes(await hmacSha256(parts[0], signKey), actual);
+  if (!sigValid && allowLegacyKey) {
+    sigValid = constantTimeBytes(await hmacSha256(parts[0], key), actual);
+    if (sigValid) usedLegacy = true;
+  }
+  if (!sigValid) return null;
   try {
     const payload = JSON.parse(new TextDecoder().decode(decodeBase64URL(parts[0])));
     const nowSeconds = Math.floor(Number(now) / 1000);
@@ -54,7 +70,9 @@ export async function verifyAICapability(value, options = {}) {
     if (!Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp) || payload.exp <= nowSeconds || payload.iat > nowSeconds + 5 || payload.exp - payload.iat > Math.ceil(AI_CAPABILITY_TTL_MS / 1000)) return null;
     if (requireSubject || Object.hasOwn(opts, 'subject')) {
       if (typeof subject !== 'string' || !SUBJECT.test(subject)) return null;
-      const expectedBinding = encodeBase64URL((await hmac(`session:${subject}`, key)).slice(0, 16));
+      // Never mix legacy signature with derived subject binding or vice versa.
+      const bindingKey = usedLegacy ? key : subjectKey;
+      const expectedBinding = encodeBase64URL((await hmacSha256(`session:${subject}`, bindingKey)).slice(0, 16));
       let diff = 0;
       if (payload.sid.length !== expectedBinding.length) return null;
       for (let i = 0; i < payload.sid.length; i++) diff |= payload.sid.charCodeAt(i) ^ expectedBinding.charCodeAt(i);
@@ -67,10 +85,6 @@ export async function verifyAICapability(value, options = {}) {
 function normalizeKey(value) {
   if (!(value instanceof Uint8Array) || value.byteLength < 32) return null;
   return value;
-}
-async function hmac(value, rawKey) {
-  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(value))));
 }
 function constantTimeBytes(a, b) {
   if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;

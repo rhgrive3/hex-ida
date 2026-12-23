@@ -71,8 +71,19 @@ export async function streamGemini(payload, handlers, signal) {
 async function streamGeminiAttempt(payload, handlers, signal) {
   const headers = { 'content-type': 'application/json' };
   try {
-    const grant = await getAuthContext()?.auth?.aiCapability?.();
-    if (typeof grant?.capability === 'string') headers['x-hex-ai-capability'] = grant.capability;
+    const auth = getAuthContext()?.auth;
+    const grant = await auth?.aiCapability?.();
+    if (typeof grant?.capability === 'string' && grant.capability) {
+      const token = typeof grant?.bearer === 'string' && grant.bearer
+        ? grant.bearer
+        : (typeof grant?.token === 'string' && grant.token
+          ? grant.token
+          : (typeof auth?.getBearerToken === 'function' ? await auth.getBearerToken() : null));
+      if (typeof token === 'string' && token.length > 0) {
+        headers['x-hex-ai-capability'] = grant.capability;
+        headers.authorization = `Bearer ${token}`;
+      }
+    }
   } catch { recordFallback('gemini:catch_L75'); }
   const response = await fetch('/api/gemini', {
     method: 'POST',

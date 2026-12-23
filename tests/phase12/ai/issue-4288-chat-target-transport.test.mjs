@@ -22,7 +22,9 @@ const originalFetch = globalThis.fetch;
 globalThis.fetch = async (url, options) => {
   if (url === '/api/gemini') {
     browserRequests.push(JSON.parse(options.body));
-    return worker.fetch(new Request('https://example.test/api/gemini', options), env);
+    const req = new Request('https://example.test/api/gemini', options);
+    req.headers.set('cf-connecting-ip', '203.0.113.10');
+    return worker.fetch(req, env);
   }
   assert.equal(url, 'https://generativelanguage.googleapis.com/v1/interactions');
   providerRequests.push(JSON.parse(options.body));

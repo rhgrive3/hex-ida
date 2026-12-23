@@ -6,9 +6,10 @@ import { createAuthRpcServer, createAuthRpcClient } from '../js/auth/rpc.js';
 import { streamGemini } from '../js/gemini.js';
 
 const capability = 'capability.fixture.token';
+const bearer = 'bearer.fixture.token';
 const context = {
   auth: {
-    aiCapability: async () => ({ capability, expiresAt: Date.now() + 60_000 }),
+    aiCapability: async () => ({ capability, bearer, expiresAt: Date.now() + 60_000 }),
   },
   close() {},
 };
@@ -19,7 +20,9 @@ try {
     fetchImpl: async (url, options = {}) => {
       workerCalls++;
       assert.equal(url, '/api/ai/turn');
-      assert.equal(new Headers(options.headers).get('x-hex-ai-capability'), capability);
+      const headers = new Headers(options.headers);
+      assert.equal(headers.get('x-hex-ai-capability'), capability);
+      assert.equal(headers.get('authorization'), `Bearer ${bearer}`);
       return new Response(JSON.stringify({ decision: { type: 'final', answer: 'ok' } }), { status: 200, headers: { 'content-type': 'application/json' } });
     },
   });
@@ -32,7 +35,9 @@ try {
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, options = {}) => {
-    assert.equal(new Headers(options.headers).get('x-hex-ai-capability'), capability);
+    const headers = new Headers(options.headers);
+    assert.equal(headers.get('x-hex-ai-capability'), capability);
+    assert.equal(headers.get('authorization'), `Bearer ${bearer}`);
     return new Response('event: interaction.completed\ndata: {"event_type":"interaction.completed"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
   try {

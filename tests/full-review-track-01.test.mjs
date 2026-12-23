@@ -399,7 +399,7 @@ test('T1-H2, T1-M1, T1-M2, T1-M3: worker-entry CORS, bootstrap error CORS, OpenJ
       const quotaEnv = {
         AI_QUOTA: {
           getByName(name) {
-            assert.equal(name, 'openjev:203.0.113.10');
+            assert.equal(name, 'openjev:ip:203.0.113.10');
             return {
               async acquire() {
                 if (!allowNext) return { allowed: false, retryAfterSec: 7 };
@@ -447,10 +447,14 @@ test('T1-H2, T1-M1, T1-M2, T1-M3: worker-entry CORS, bootstrap error CORS, OpenJ
       assert.equal((await limitedRes.json()).error.code, 'rate_limited');
     }
 
-    // T1-M3: protectedRuntime cancels unconsumed ASSETS response body when consume() rejects
+    // T1-M3: protectedRuntime checks consume() before ASSETS.fetch (no unconsumed fetch on replay)
+    // and cancels non-ok ASSETS response bodies while releasing the consumed session.
     {
+      let assetsFetched = 0;
       let bodyCancelled = false;
-      const stream = new ReadableStream({
+      let releasedCount = 0;
+      let assetStatus = 200;
+      const makeStream = () => new ReadableStream({
         pull(controller) { controller.enqueue(new Uint8Array(16)); },
         cancel() { bodyCancelled = true; },
       });
@@ -461,7 +465,8 @@ test('T1-H2, T1-M1, T1-M2, T1-M3: worker-entry CORS, bootstrap error CORS, OpenJ
       const env = {
         ASSETS: {
           async fetch() {
-            return new Response(stream, { status: 200 });
+            assetsFetched += 1;
+            return new Response(makeStream(), { status: assetStatus });
           },
         },
         RUNTIME_BOOTSTRAP: {
@@ -469,6 +474,10 @@ test('T1-H2, T1-M1, T1-M2, T1-M3: worker-entry CORS, bootstrap error CORS, OpenJ
           get: () => ({
             async consume() {
               return { ok: false, reason: 'replayed-session' };
+            },
+            async releaseConsume() {
+              releasedCount += 1;
+              return { released: true };
             },
           }),
         },
@@ -479,7 +488,22 @@ test('T1-H2, T1-M1, T1-M2, T1-M3: worker-entry CORS, bootstrap error CORS, OpenJ
       }), env, {});
       assert.equal(res.status, 403);
       assert.equal((await res.json()).error, 'replayed-session');
-      assert.equal(bodyCancelled, true, 'ASSETS response body must be cancelled when consume() fails');
+      assert.equal(assetsFetched, 0, 'ASSETS.fetch must not be called when consume() rejects');
+
+      // When consume() succeeds and ASSETS returns non-ok, cancel body and release session
+      assetStatus = 503;
+      env.RUNTIME_BOOTSTRAP.get = () => ({
+        async consume() { return { ok: true }; },
+        async releaseConsume() { releasedCount += 1; return { released: true }; },
+      });
+      const unavailable = await worker.fetch(new Request(WORKER_ORIGIN + '/_runtime/' + runtimeBuildId, {
+        method: 'GET',
+        headers: { origin: CHATGPT, authorization: 'Bearer ' + session },
+      }), env, {});
+      assert.equal(unavailable.status, 503);
+      assert.equal(assetsFetched, 1);
+      assert.equal(bodyCancelled, true, 'non-ok ASSETS response body must be cancelled');
+      assert.equal(releasedCount, 1, 'consumed session must be released on non-ok ASSETS response');
     }
   `);
 });

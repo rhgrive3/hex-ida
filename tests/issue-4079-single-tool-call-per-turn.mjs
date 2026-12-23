@@ -83,17 +83,17 @@ const call = (name, args) => ({ type: 'function_call', name, arguments: args });
 {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({
-    steps: [call('read_memory', '{"address":"0x1000"}'), call('get_xrefs', '{"address":"0x2000"}')],
+    steps: [call('search_functions', '{"query":"foo"}'), call('get_xrefs', '{"address":"0x2000"}')],
   }), { headers: { 'content-type': 'application/json' } });
   try {
     const response = await worker.fetch(new Request('https://example.test/api/ai/turn', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
       body: JSON.stringify({
         mode: 'agent',
         context: { request: { goal: 'resolve a multi tool call turn' } },
         messages: [],
-        tools: [{ name: 'read_memory', description: 'read', inputSchema: { type: 'object', properties: {} } }, { name: 'get_xrefs', description: 'xrefs', inputSchema: { type: 'object', properties: {} } }],
+        tools: [{ name: 'search_functions', description: 'search', inputSchema: { type: 'object', properties: {} } }, { name: 'get_xrefs', description: 'xrefs', inputSchema: { type: 'object', properties: {} } }],
       }),
     }), {
       GEMINI_API_KEY: 'test-key',

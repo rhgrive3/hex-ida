@@ -85,7 +85,8 @@ test('Bug 3: /api/auth/ai-capability returns 200 (not 503) when session has <1s 
     const body = await res.json();
     assert.ok(typeof body.capability === 'string');
     assert.ok(body.expiresAt <= currentNow + 500);
-    assert.ok(await verifyAICapability(body.capability, { signingKey: key, buildId, now: currentNow }));
+    const tokenSubject = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    assert.ok(await verifyAICapability(body.capability, { signingKey: key, buildId, now: currentNow, subject: tokenSubject }));
 
     // Once expired, route returns 401 (never 503)
     currentNow += 500;

@@ -1,3 +1,5 @@
+import { HMAC_PURPOSES, derivePurposeHmacKey, hmacSha256 } from './hmac-key-derivation.js';
+
 export function validateRuntimeBootstrap(input, { buildId } = {}) {
   if (!input || typeof input !== 'object') return 'invalid-bootstrap-request';
   if (!tokenString(input.nonce, 16, 128) || !tokenString(input.requestId, 12, 128) || !tokenString(input.sessionIdentity, 12, 128)) return 'invalid-identity';
@@ -10,11 +12,12 @@ export function validateRuntimeBootstrap(input, { buildId } = {}) {
 
 export async function signRuntimeSession(payload, signingKey) {
   const encoded = encodeBase64URL(utf8(JSON.stringify(payload)));
-  const signature = await hmac(encoded, signingKey, 'sign');
+  const derivedKey = await derivePurposeHmacKey(signingKey, HMAC_PURPOSES.RUNTIME_SESSION);
+  const signature = await hmacSha256(encoded, derivedKey);
   return `${encoded}.${encodeBase64URL(signature)}`;
 }
 
-export async function verifyRuntimeSession(value, signingKey, { now = Date.now(), requireUnexpired = true } = {}) {
+export async function verifyRuntimeSession(value, signingKey, { now = Date.now(), requireUnexpired = true, allowLegacyKey = false } = {}) {
   const parts = String(value).split('.'); if (parts.length !== 2) return null;
   // #5206: a malformed Base64URL signature part throws InvalidCharacterError
   // from atob(); authentication failure must be reported as null (403 path),
@@ -25,8 +28,15 @@ export async function verifyRuntimeSession(value, signingKey, { now = Date.now()
   // One signed session has exactly one accepted spelling: reject signatures
   // whose unused trailing Base64URL bits are non-zero.
   if (encodeBase64URL(actual) !== parts[1]) return null;
-  const expected = await hmac(parts[0], signingKey, 'sign');
-  if (!constantTimeBytes(expected, actual)) return null;
+  // T03-3: verify against the HKDF purpose-separated key first; only allow the
+  // legacy raw master key during rollover when explicitly permitted.
+  let derivedKey;
+  try { derivedKey = await derivePurposeHmacKey(signingKey, HMAC_PURPOSES.RUNTIME_SESSION); } catch { return null; }
+  let verified = constantTimeBytes(await hmacSha256(parts[0], derivedKey), actual);
+  if (!verified && allowLegacyKey) {
+    verified = constantTimeBytes(await hmacSha256(parts[0], signingKey), actual);
+  }
+  if (!verified) return null;
   try {
     if (!parts[0]) return null;
     const payloadBytes = decodeBase64URL(parts[0]);
@@ -51,9 +61,5 @@ export function decodeBase64URL(value) {
 }
 export function constantTimeBytes(a, b) { if (a.length !== b.length) return false; let diff = 0; for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i]; return diff === 0; }
 
-async function hmac(value, rawKey) {
-  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return new Uint8Array(await crypto.subtle.sign('HMAC', key, utf8(value)));
-}
 function tokenString(value, min, max) { return typeof value === 'string' && value.length >= min && value.length <= max && /^[A-Za-z0-9._~-]+$/.test(value); }
 function utf8(value) { return new TextEncoder().encode(String(value)); }
