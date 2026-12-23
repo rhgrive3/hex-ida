@@ -98,8 +98,10 @@ export class IframeWorkerPool {
     });
   }
 
+  /** @param {{ leaseId?: unknown }} [opts] */
   async createChat({ leaseId } = {}) { const slot = this.requireLease(leaseId); return slot.client.createChat(this.identity(slot)); }
 
+  /** @param {{ leaseId?: unknown, instruction?: unknown }} [opts] */
   async start({ leaseId, instruction } = {}) {
     const slot = this.requireLease(leaseId);
     if (slot.pending) throw poolError('worker-busy', 'Worker slot already has an active task.');
@@ -112,11 +114,17 @@ export class IframeWorkerPool {
     return { started: true, ...this.publicSlot(slot) };
   }
 
+  /** @param {{ leaseId?: unknown, instruction?: unknown }} [opts] */
   async send({ leaseId, instruction } = {}) { const slot = this.requireLease(leaseId); return slot.client.send({ ...this.identity(slot), instruction: String(instruction || '') }); }
+  /** @param {{ leaseId?: unknown, text?: unknown }} [opts] */
   async followup({ leaseId, text } = {}) { const slot = this.requireLease(leaseId); return slot.client.followup({ ...this.identity(slot), text: String(text || '') }); }
+  /** @param {{ leaseId?: unknown }} [opts] */
   async nudge({ leaseId } = {}) { const slot = this.requireLease(leaseId); return slot.client.nudge(this.identity(slot)); }
+  /** @param {{ leaseId?: unknown }} [opts] */
   async stop({ leaseId } = {}) { const slot = this.requireLease(leaseId); return slot.client.stop(this.identity(slot)); }
+  /** @param {{ leaseId?: unknown }} [opts] */
   async observe({ leaseId } = {}) { const slot = this.requireLease(leaseId); return slot.client.observe(this.identity(slot)); }
+  /** @param {{ leaseId?: unknown }} [opts] */
   async result({ leaseId } = {}) { const slot = this.requireLease(leaseId); if (slot.pending) return { status: 'working', ...this.publicSlot(slot) }; return slot.lastResult || slot.client.result(this.identity(slot)); }
 
   /* Awaits the turn the Pool already owns instead of re-reading it on a timer.
@@ -125,6 +133,10 @@ export class IframeWorkerPool {
      release/reclaim/discard can never hand this wait the next owner's result.
      Aborting cancels the wait alone: stop/release/discard stay with the caller
      that owns the lease. Internal to the host; not a public Worker tool. */
+  /**
+   * @param {{ leaseId?: unknown }} [opts]
+   * @param {{ signal?: AbortSignal }} [waitOpts]
+   */
   async waitResult({ leaseId } = {}, { signal } = {}) {
     const slot = this.requireLease(leaseId);
     const expectedLeaseId = slot.leaseId;

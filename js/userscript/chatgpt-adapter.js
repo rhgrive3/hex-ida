@@ -388,6 +388,10 @@ export class ChatGPTConversationRouter {
     this.bindings.set(String(sessionKey), value); this.persist(); return value;
   }
 
+  /**
+   * @param {unknown} sessionKey
+   * @param {{ signal?: AbortSignal, timeoutMs?: number }} [opts]
+   */
   async route(sessionKey, { signal, timeoutMs = this.navigationTimeoutMs } = {}) {
     const key = String(sessionKey || '').trim();
     if (!key) throw bridgeError('conversation-router', 'session-required', 'A Hex/AIRuntime session key is required.');
@@ -437,6 +441,7 @@ export class ChatGPTConversationRouter {
     return { conversation: null, isNew: true };
   }
 
+  /** @param {{ signal?: AbortSignal, timeoutMs?: number }} [opts] */
   async revealNewChatControl({ signal, timeoutMs } = {}) {
     let control = this.adapter.newChatButton?.();
     if (control) return control;
@@ -447,6 +452,10 @@ export class ChatGPTConversationRouter {
     return control || null;
   }
 
+  /**
+   * @param {unknown} conversation
+   * @param {{ signal?: AbortSignal, timeoutMs?: number }} [opts]
+   */
   async revealConversationLink(conversation, { signal, timeoutMs } = {}) {
     let link = this.findConversationLink(conversation);
     if (link) return link;

@@ -37,6 +37,7 @@ const DEFAULT_RETRY_BASE_DELAY_MS = 1000;
 const MAX_RETRY_DELAY_MS = 30000;
 
 export class DynamicTaskGraphHost {
+  /** @param {Record<string, any>} opts */
   constructor({
     workerPool,
     cryptoRef = globalThis.crypto,
@@ -80,6 +81,7 @@ export class DynamicTaskGraphHost {
     }
   }
 
+  /** @param {{ graphId?: unknown, tasks?: unknown, maxConcurrency?: number, runId?: unknown }} [opts] */
   async start({ graphId = null, tasks, maxConcurrency = DEV_WORKER_POOL_MAX, runId = null } = {}) {
     const id = graphId == null ? randomGraphId(this.cryptoRef) : normalizeGraphId(graphId);
     if (this.graphs.has(id)) throw graphError('graph-exists', `Task graph already exists: ${id}`);
@@ -103,14 +105,17 @@ export class DynamicTaskGraphHost {
     return graph.status();
   }
 
+  /** @param {{ graphId?: unknown }} [opts] */
   status({ graphId } = {}) {
     return this.requireGraph(graphId).status();
   }
 
+  /** @param {{ graphId?: unknown, taskId?: unknown }} [opts] */
   taskResult({ graphId, taskId } = {}) {
     return this.requireGraph(graphId).taskResult(taskId);
   }
 
+  /** @param {{ graphId?: unknown, reason?: string }} [opts] */
   cancel({ graphId, reason = 'cancelled-by-supervisor' } = {}) {
     const graph = this.requireGraph(graphId);
     graph.cancel(reason);
@@ -130,6 +135,7 @@ export class DynamicTaskGraphHost {
 }
 
 export class DynamicTaskGraph {
+  /** @param {Record<string, any>} opts */
   constructor({
     graphId,
     tasks,
