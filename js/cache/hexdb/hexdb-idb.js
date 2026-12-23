@@ -28,7 +28,7 @@ export const IDB_STORE_SHARDS = 'shards';
 export const IDB_STORE_WAL = 'wal';
 export const IDB_STORE_META = 'meta';
 
-export const IDB_PROTECTED_SHARDS = Object.freeze(new Set([
+export const IDB_PROTECTED_SHARDS = Object.freeze([
   'session_state',
   'delta_wal',
   'wal',
@@ -37,7 +37,7 @@ export const IDB_PROTECTED_SHARDS = Object.freeze(new Set([
   'notes',
   'bookmarks',
   'annotations',
-]));
+]);
 
 const TEXT_ENCODER = new TextEncoder();
 

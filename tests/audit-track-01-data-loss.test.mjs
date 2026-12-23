@@ -428,7 +428,14 @@ test('T01-SP-5: scheduled debounced flush failure notifies UI instead of silentl
   const notes = new NoteStore('t01-sp-5', [], { storage: null, enableSync: false });
   const bus = createEventBus();
   const events = [];
-  bus.addEventListener('hex:session-save-error', (ev) => events.push(ev.detail));
+  const errorEventPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timed out waiting for hex:session-save-error')), 2000);
+    bus.addEventListener('hex:session-save-error', (ev) => {
+      events.push(ev.detail);
+      clearTimeout(timer);
+      resolve(ev.detail);
+    });
+  });
 
   const sp = new HexDbSessionPersistence({
     app: { notes },
@@ -439,7 +446,7 @@ test('T01-SP-5: scheduled debounced flush failure notifies UI instead of silentl
   sp.attachBinary('sp5|0|arm64');
   notes.setName(0x1000n, 'fn_sched_err', { save: false });
 
-  await new Promise((r) => setTimeout(r, 40));
+  await errorEventPromise;
   assert.equal(sp.hasPendingSave(), true, 'dirty state must stay true after scheduled flush failure');
   assert.equal(events.length, 1, 'scheduled flush failure must emit hex:session-save-error');
   assert.equal(events[0].reason, 'write_failed');
