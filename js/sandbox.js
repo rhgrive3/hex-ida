@@ -193,6 +193,7 @@ const WORKER_PRELUDE = String.raw`
         catch { return OUTPUT_MAX_BYTES + 1; }
         if (proto !== NativeObjectPrototype && proto !== null) return OUTPUT_MAX_BYTES + 1;
       }
+      if (nativeArrayIsArray(x) && x.length > 2048) return OUTPUT_MAX_BYTES + 1;
       let keys;
       try { keys = nativeKeys(x); }
       catch { return OUTPUT_MAX_BYTES + 1; }

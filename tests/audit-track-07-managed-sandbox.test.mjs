@@ -203,6 +203,36 @@ test('WASM lifter preserves known prefix and marks partial on unsupported instru
   assert.equal(lifted.bundles[2].producedValues[0].constantBits, '0x80000000');
 });
 
+test('WASM lifter downgrades br_table with unresolved target to partial on early stop', () => {
+  // block (void)
+  //   i32.const 0
+  //   br_table [0] default=0   (targets outer block whose end is after f32.const)
+  //   f32.const 1.0            (unsupported semantic -> stops lifting before block end)
+  // end
+  // end
+  const lifted = liftWasmFunctionCore(0, wasmModuleWith([
+    0x02, 0x40,                         // block empty
+    0x41, 0x00,                         // i32.const 0
+    0x0e, 0x01, 0x00, 0x00,             // br_table len=1, case0=0, default=0
+    0x43, 0x00, 0x00, 0x80, 0x3f,       // f32.const 1.0
+    0x0b,                               // end block
+    0x0b,                               // end func
+  ]));
+  assert.equal(lifted.aggregateCompleteness, 'partial');
+  const brTableBundle = lifted.bundles.find((b) => b.mnemonic === 'br_table');
+  assert.ok(brTableBundle, 'br_table bundle must be retained in prefix');
+  assert.equal(brTableBundle.completeness, 'partial', 'br_table with unresolved target after early stop must be partial');
+  assert.ok(
+    brTableBundle.unknownEffects.some((u) => u.reason === 'unresolved-branch-target-after-early-stop'),
+    'br_table must record unresolved-branch-target-after-early-stop',
+  );
+  const f32Bundle = lifted.bundles.find((b) => b.mnemonic === 'f32.const');
+  assert.ok(f32Bundle, 'f32.const bundle must be retained');
+  assert.equal(f32Bundle.completeness, 'partial');
+  assert.equal(f32Bundle.producedValues.length, 1);
+  assert.equal(f32Bundle.producedValues[0].constantBits, '0x3f800000');
+});
+
 function encodeUleb(n) {
   const out = [];
   let v = n >>> 0;

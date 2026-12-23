@@ -385,7 +385,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         else if (defFrame.kind !== 'function') defFrame.pendingBranches.push({ effect: defHolder, field: 'targetOffset' });
         ce.caseKinds = caseFrames.map((frame) => (frame.kind === 'function' ? 'function-exit' : 'offset'));
         ce.defaultKind = defFrame.kind === 'function' ? 'function-exit' : 'offset';
-        switchResolutions.push({ effect: ce, cases: caseHolders, defaultHolder: defHolder });
+        switchResolutions.push({ effect: ce, cases: caseHolders, defaultHolder: defHolder, draftIndex: drafts.length });
         controlEffects.push(ce);
         markUnreachable();
         break;
@@ -545,6 +545,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
             constantBits: `0x${rawBits.toString(16).padStart(8, '0')}`,
             constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
           });
+          produce(1);
         } else if (boundary.complete && opcode === 0x44) {
           const dv = new DataView(bytecode.buffer, bytecode.byteOffset + opOffset + 1, 8);
           const rawBits = dv.getBigUint64(0, true);
@@ -555,6 +556,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
             constantBits: `0x${rawBits.toString(16).padStart(16, '0')}`,
             constantValue: Number.isNaN(floatValue) ? 'NaN' : Object.is(floatValue, -0) ? '-0' : floatValue,
           });
+          produce(1);
         }
         completeness = 'partial';
         unknownEffects.push({ category:'other', reason:`unsupported-opcode-0x${opcode.toString(16)}` });
@@ -576,9 +578,19 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
   }
 
   if (!stoppedOnUnsupported && controlStack.length !== 0) fail('wasm-missing-function-end');
-  for (const { effect: c, cases, defaultHolder } of switchResolutions) {
+  for (const { effect: c, cases, defaultHolder, draftIndex } of switchResolutions) {
     for (const { holder, index } of cases) c.targetOffsets[index] = holder.targetOffset;
     c.defaultTargetOffset = defaultHolder.targetOffset;
+    if (
+      stoppedOnUnsupported &&
+      (c.defaultTargetOffset === null || c.targetOffsets.some((t) => t === null))
+    ) {
+      const draft = drafts[draftIndex];
+      if (draft) {
+        draft.completeness = 'partial';
+        draft.unknownEffects.push({ category: 'other', reason: 'unresolved-branch-target-after-early-stop' });
+      }
+    }
   }
   if (!stoppedOnUnsupported && syntheticDrafts.length) drafts.push(...syntheticDrafts);
   const bundles = drafts.map((d) => createVMEffectBundle(d, options));
