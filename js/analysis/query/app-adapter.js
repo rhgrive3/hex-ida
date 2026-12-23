@@ -547,7 +547,6 @@ function sweepDeadFileBytesEntries() {
 }
 
 function getFileBytesCacheEntry(file) {
-  sweepDeadFileBytesEntries();
   const entry = FILE_BYTES_CACHE.get(file);
   if (!entry || entry.epoch !== fileBytesCacheEpoch) return null;
   const lruEntry = FILE_BYTES_LRU.get(entry.token);

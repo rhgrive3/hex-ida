@@ -800,6 +800,11 @@ async function readBoundedWithRangeReader(reader, maxBytes, signal) {
     }
     const len = Math.min(step, total - offset);
     const chunk = await reader.read(offset, len, { signal });
+    if (!(chunk instanceof Uint8Array) || chunk.byteLength !== len) {
+      const err = new Error(`rebuild-v2-source-truncated-at-offset: offset=${offset} expected=${len} got=${chunk?.byteLength ?? 0}`);
+      err.code = 'SOURCE_TRUNCATED';
+      throw err;
+    }
     out.set(chunk, offset);
   }
   return out;
@@ -996,7 +1001,7 @@ export async function materializeRebuildTransaction(transaction, source, options
     let declaredLimit;
     try { declaredLimit = positiveSafe(options.maxOutputBytes, 2_147_483_647, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
     catch { return { status: 'rejected', reason: 'rebuild-v2-max-output-budget-invalid' }; }
-    maxSourceBytes = declaredLimit;
+    maxSourceBytes = Math.max(declaredLimit, declaredLimit - Math.min(0, transaction.sizeDelta || 0));
     const declaredLength = declaredSourceLength(source);
     if (declaredLength != null) {
       const declaredFinal = declaredLength + transaction.sizeDelta;
@@ -1158,8 +1163,10 @@ export async function validateRebuildTransaction(transaction, materialized, opti
   if (options.original == null) return { status: 'invalid', reason: 'rebuild-v2-original-source-required', transactionId: transaction.transactionId };
   let maxSourceBytes = DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES;
   if (options.maxOutputBytes != null) {
-    try { maxSourceBytes = positiveSafe(options.maxOutputBytes, DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
+    let declaredLimit;
+    try { declaredLimit = positiveSafe(options.maxOutputBytes, DEFAULT_MAX_REBUILD_V2_SOURCE_BYTES, 2_147_483_647, 'rebuild-v2-max-output-budget-invalid'); }
     catch { return { status: 'invalid', reason: 'rebuild-v2-max-output-budget-invalid', transactionId: transaction.transactionId }; }
+    maxSourceBytes = Math.max(declaredLimit, declaredLimit - Math.min(0, transaction.sizeDelta || 0));
   }
   try { original = await sourceBytes(options.original, { maxBytes: maxSourceBytes, signal: options.signal }); }
   catch (error) {

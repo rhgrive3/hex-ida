@@ -122,6 +122,11 @@ async function readBoundedWithRangeReader(reader, maxBytes, signal) {
     }
     const len = Math.min(step, total - offset);
     const chunk = await reader.read(offset, len, { signal });
+    if (!(chunk instanceof Uint8Array) || chunk.byteLength !== len) {
+      const err = new Error(`source-truncated-at-offset: offset=${offset} expected=${len} got=${chunk?.byteLength ?? 0}`);
+      err.code = 'SOURCE_TRUNCATED';
+      throw err;
+    }
     out.set(chunk, offset);
   }
   return out;

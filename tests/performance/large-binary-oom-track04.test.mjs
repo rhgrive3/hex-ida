@@ -427,3 +427,59 @@ test('Track4 R1 #4: validateRebuildOutput returns cancelled on aborted signal an
   const unchanged = oversized.validators.find((v) => v.validator === 'unchanged-regions');
   assert.equal(unchanged?.reason, 'source-size-limit-exceeded');
 });
+
+test('Track4 R1 #6: RangeReader short read fails closed with SOURCE_TRUNCATED in rebuild/index.js and transaction-v2.js', async () => {
+  const shortReader = Object.create(RangeReader.prototype);
+  Object.defineProperty(shortReader, 'size', { value: 8 });
+  Object.defineProperty(shortReader, 'maxPageSize', { value: 64 * 1024 });
+  shortReader.read = async () => new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+
+  const plan = createRebuildPlan({
+    binaryId: 'bin-short-read',
+    sourceHash: `bytes:${stableDigestBytes(new Uint8Array(8))}`,
+    operations: [{ offset: 0, before: [0], after: [1] }],
+  });
+  await assert.rejects(
+    () => materializeRebuildPlan(plan, shortReader),
+    (err) => err?.code === 'SOURCE_TRUNCATED',
+  );
+
+  const tx = createRebuildTransaction({
+    binaryId: 'bin-short-read-v2',
+    format: 'elf',
+    architecture: 'arm64',
+    loaderVersion: 'v1',
+    sourceHash: `bytes:${stableDigestBytes(new Uint8Array(8))}`,
+    operations: [{ id: 'op1', offset: 0, before: [0], after: [1], provenance: { source: 'test' } }],
+  });
+  const txRes = await materializeRebuildTransaction(tx, shortReader);
+  assert.equal(txRes.status, 'rejected');
+  assert.match(String(txRes.detail || txRes.reason || ''), /source-truncated/i);
+});
+
+test('Track4 R1 #7: shrinking rebuild transaction succeeds when maxOutputBytes equals shrunk final size', async () => {
+  const original = new Uint8Array([0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]);
+  const tx = createRebuildTransaction({
+    binaryId: 'bin-shrink-budget',
+    format: 'elf',
+    architecture: 'arm64',
+    loaderVersion: 'v1',
+    sourceHash: `bytes:${stableDigestBytes(original)}`,
+    operations: [{ id: 'op1', offset: 2, before: [0x30, 0x40, 0x50], after: [], provenance: { source: 'test' } }],
+  });
+  assert.equal(tx.sizeDelta, -3);
+  const finalSize = original.length + tx.sizeDelta; // 5 bytes < original 8 bytes
+
+  const mat = await materializeRebuildTransaction(tx, original, { maxOutputBytes: finalSize });
+  assert.equal(mat.status, 'materialized', `expected materialized, got ${JSON.stringify(mat)}`);
+  assert.equal(mat.bytes.byteLength, finalSize);
+
+  const val = await validateRebuildTransaction(tx, mat, {
+    original,
+    maxOutputBytes: finalSize,
+    loaderReparse: () => ({ ok: true }),
+    independentOracle: () => ({ ok: true }),
+  });
+  assert.notEqual(val.reason, 'rebuild-v2-source-size-limit-exceeded');
+});
+
