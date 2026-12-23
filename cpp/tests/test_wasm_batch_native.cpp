@@ -1,0 +1,58 @@
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+
+extern "C" int32_t hex_worker_strings(uint32_t*, uint32_t, uint32_t);
+extern "C" int32_t hex_ida_mask_lines(uint32_t*, uint32_t, uint32_t, uint32_t);
+extern "C" int32_t hex_ida_references(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int32_t hex_auto_structure(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+int main() {
+  alignas(8) uint32_t data[2048]{};
+  auto* bytes = reinterpret_cast<char*>(data);
+  data[0]=14; data[1]=3; data[2]=14; data[3]=10;
+  std::memcpy(bytes+64, "abc\0X\0Y\0Z\0A\0\0\0", 14);
+  assert(hex_worker_strings(data, 63, 0)<0);
+  assert(hex_worker_strings(data, 96, 0)<0);
+  assert(hex_worker_strings(data, sizeof(data), 0)==1);
+  assert(data[24]==0 && data[25]==3 && data[26]==3);
+  assert(hex_worker_strings(data, sizeof(data), 1)==1);
+  assert(data[24]==4 && (data[25]>>2)==8 && !(data[25]&1));
+  data[7]=15;
+  assert(hex_worker_strings(data, sizeof(data), 1)<0);
+
+  std::memset(data, 0, sizeof(data));
+  std::memcpy(bytes+48, "x\0f(\"ab\")\0", 10);
+  assert(hex_ida_mask_lines(data, sizeof(data), 2, 9)<0);
+  assert(hex_ida_mask_lines(data, sizeof(data), 2, 10)==0);
+  assert(data[1]==1 && data[3]==0 && data[9]==1);
+  assert(data[data[8]/4]==52 && data[data[8]/4+1]==4);
+  assert(hex_ida_mask_lines(data, 64, 65537, 0)<0);
+
+  std::memset(data, 0, sizeof(data));
+  data[3]=8;
+  std::memcpy(bytes+40,"__hex_fn__hex_fn\0/* __hex_fn */\0",32);
+  assert(hex_ida_references(data, sizeof(data), 1, 8, 24, 1)==0);
+  assert(data[7]==1);
+  data[2]=9;
+  assert(hex_ida_references(data, sizeof(data), 1, 8, 24, 1)<0);
+
+  std::memset(data, 0, sizeof(data));
+  assert(hex_auto_structure(data, 8, 13, 1, 1, 0)<0);
+  assert(hex_auto_structure(data, 8, 14, 1, 1, 0)<0);
+  data[8]=42; data[11]=512; data[12]=1;
+  assert(hex_auto_structure(data, 56, 13, 1, 1, 0)==0);
+  assert(data[0]==1 && data[2]==42 && data[7]==115);
+  // REG-DISCOVERY-TAIL: 0..8 is exact. Its branch at 4 proves 32.
+  // The following terminal at 48 has an incoming edge from outside.
+  std::memset(data,0,sizeof(data));
+  data[2]=4; data[3]=32; data[4]=8; data[5]=48|2;
+  data[6]=8; data[7]=1;
+  assert(hex_auto_structure(data,47,15,2,2,64)<0);
+  assert(hex_auto_structure(data,48,15,2,2,64)==0);
+  assert(data[0]==4 && data[2]==0 && data[3]==8 && data[4]==32 && data[5]==48);
+  assert(hex_auto_structure(data,8,15,0,200001,64)<0);
+  assert(hex_auto_structure(data,8,16,3,0,0)<0);
+  std::puts("WASM batch boundaries passed");
+}

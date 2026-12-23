@@ -357,6 +357,9 @@
           decoded += part.length;
         }
       }
+      // REG-AUTO-SCAN-STRICT: a declined batch must not commit a native
+      // prefix and then classify the rest with the JS oracle.
+      if (ctx.autoWasm && decoded !== count) throw new Error('AUTO_WASM_REQUIRED: branches');
       const dv = new DataView(blk.buffer, blk.byteOffset, count * 4);
       const tags = decoded || blk.byteOffset % 4 ? null : ctx.bridge?.wasmClassifyArm64Batch?.(
         new Uint32Array(blk.buffer, blk.byteOffset, count));
@@ -426,6 +429,7 @@
 
       const scanLoops = useNative && ctx.bridge?.wasmScanArm64LoopKills
         ? createLoopScan(ctx.bridge, regionVm, activeRanges, lastEdge, edgeTargets, entries, Words.isExplicitWasmMode?.()) : null;
+      if (ctx.autoWasm && !scanLoops) throw new Error('AUTO_WASM_REQUIRED: loop_kills');
       const K = Words.KIND;
       const values = new Array(32).fill(null);
       const lastWrite = new Float64Array(32);
@@ -459,6 +463,7 @@
           const bytes = blk.byteOffset % 4 ? new Uint8Array(blk) : blk;
           if (!scanLoops(new Uint32Array(bytes.buffer, bytes.byteOffset, count), pos, isCancelled)) {
             if (isCancelled?.()) return { cancelled:true, __transfer:[] };
+            if (ctx.autoWasm) throw new Error('AUTO_WASM_REQUIRED: loop_kills');
             // A failed batch cannot be resumed from the middle of a loop.
             // Replay with normalized starts (the input may be a generator).
             return scanStage1Chunk({ ...ctx, bridge:null, functionStarts:fnStarts,
@@ -783,6 +788,7 @@
     // #5084: the planner supplies BigUint64Array boundaries. Let the JS
     // validator handle other iterables (including malformed elements) before
     // any BigInt coercion can turn them into a different boundary.
+    if (isCancelled?.()) return { cancelled:true, __transfer:[] };
     const session = chunkWords > 0 && chunkWords <= MAX_KIND_WORDS
       && (ctx.incomingForwardTargets == null || ctx.incomingForwardTargets instanceof BigUint64Array)
       && (loopKillAddrs == null || loopKillAddrs instanceof BigUint64Array)
@@ -794,6 +800,7 @@
           ? [...fnStarts, ...ctx.incomingForwardTargets] : fnStarts,
         entryKills,
       });
+    if (ctx.autoWasm && chunkWords && !session) throw new Error('AUTO_WASM_REQUIRED: program_scan');
     if (session) {
       try {
         for (let pos = chunkStart; pos < chunkEnd && !budgetCapped;) {
@@ -831,6 +838,7 @@
                 localIndex += tags.length;
               });
           } catch (error) {
+            if (ctx.autoWasm) throw new Error('AUTO_WASM_REQUIRED: program_scan', { cause:error });
             // A failed session may have committed a prefix. Restart from the
             // original chunk so no stale calls or register state survive.
             bridge.recordFallback?.('program_scan:parallel_retry', error);
@@ -1126,6 +1134,7 @@
 
     const bridge = ctx.bridge;
     const state = bridge?.wasmScanArm64Values && bridge.VALUE_SCAN_WORDS > 0 ? new Uint32Array(384) : null;
+    if (isCancelled?.()) return { cancelled:true, __transfer:[] };
     if (ctx.autoWasm && !state) throw new Error('AUTO_WASM_REQUIRED: valueShapes');
     let pos = chunkStart;
     while (pos < chunkEnd && n < limit) {

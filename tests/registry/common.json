@@ -1238,6 +1238,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/wasm-pseudoc-batch.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-size-opt-levels.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -19492,6 +19497,11 @@
       "path": "tests/wasm-vtable-scanner.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
+    },
+    {
+      "path": "tests/wasm-worker-strings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-x86-64-rmw-scanner.test.mjs",

@@ -308,13 +308,14 @@ async function main() {
       }
       // PR #9993 B7/43 exercises the real stage export in the recovery
       // contract test. Keep WASM entrypoint units out of the generic archive.
-      if (name === 'test_pr9993_recovery_contracts_native') {
-        const unit = 'ida_stages_wasm.cpp';
+      // REG-IDA-MASK-BATCH also links its actual entrypoint unit only here.
+      if (name === 'test_pr9993_recovery_contracts_native' || name === 'test_wasm_batch_native') {
+        const unit = name === 'test_wasm_batch_native' ? 'ida_passes_wasm.cpp' : 'ida_stages_wasm.cpp';
         const source = path.join(CPP_SRC_DIR, 'decompiler', unit);
         const object = path.join(objDir, name + '_' + unit + '.o');
         const result = await execAsync(cxx, [...commonFlags, '-c', source, '-o', object]);
         if (result.code !== 0) return {
-          name, status:'COMPILE_FAIL', detail:'extra recovery unit ' + unit,
+          name, status:'COMPILE_FAIL', detail:'extra IDA unit ' + unit,
           durationMs:result.durationMs, output:result.stderr || result.stdout,
         };
         extraObjects.push(object);

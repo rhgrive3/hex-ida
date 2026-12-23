@@ -16,6 +16,7 @@ import {
 } from './core/hex-engine-bridge.js';
 import { recordWasmCall } from './core/wasm-telemetry.js';
 import { buildRenderProvenance } from './decompiler/phase8/render-provenance.js';
+import { autoWasmRequired } from './core/wasm-auto-batch.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
@@ -634,7 +635,8 @@ function tryWasmDecompile(model, opts) {
           finalSourceMap = rebuildLiftedSourceMap(lifted.lines, wasmRes.sourceMap);
         }
       }
-    } catch {
+    } catch (error) {
+      if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
       // Fail-closed: keep original WASM result untouched.
     }
   }
@@ -730,7 +732,7 @@ export function unshownEntryBlocks(model, sourceMap) {
 }
 
 function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr = null, funcName = '' } = {}) {
-  const liftOpts = { reexecutable: true };
+  const liftOpts = { reexecutable: true, autoWasm:opts?.autoWasm === true, _engine:opts?._engine };
   if (isArm64Ilp32) liftOpts.pointerSizeBytes = 4;
   if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
   if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
@@ -965,6 +967,7 @@ export function tryDecompileFastPath(model, opts = {}) {
     recordWasmCall('decompile_result_wasm');
     return { result: { ...wasmRes, engine: 'wasm' }, fallbackReason: null };
   }
+  if (opts?.autoWasm) autoWasmRequired('decompile', fallbackReason);
   return { result: null, fallbackReason };
 }
 

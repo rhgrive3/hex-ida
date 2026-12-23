@@ -16,6 +16,7 @@ import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { resolveMachOPointer } from '../binary/macho-dyld.js';
+import { wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
 import { scanUtf16Buffer } from '../binary/strings.js';
 
 const ROW_BYTES = 4;
@@ -677,6 +678,18 @@ async function scanStrings(msg, signal) {
   const cap = Math.min(Math.max(1, Number(msg.limit) || STRINGS_LIMIT), STRINGS_LIMIT);
   const regionBytes = regionSize(region.size);
   const total = msg.maxBytes == null ? regionBytes : boundedOffset(msg.maxBytes, regionBytes, 'maxBytes');
+  const native = typeof wasmScanWorkerStrings === 'function' && await wasmScanWorkerStrings({
+    platform:true, vmAddr:BigInt(region.vmAddr), total, blockSize:SCAN_BLOCK, min:minLength, cap, utf16:msg.utf16 ?? 'both',
+    read:(off, size) => readFileRange(BigInt(region.fileOffset) + off, size, signal),
+    cancelled:() => signal.aborted,
+    progress:(done, hits) => self.postMessage({ t:'scanProgress', requestId:msg.id, epoch:msg.epoch, done, all:exactExternalInteger(total), hits }),
+    yieldTask:() => Promise.resolve(),
+  });
+  if (native) return native.cancelled ? native : {
+    ...native, complete:BigInt(native.scannedBytes) >= regionBytes && !native.capped,
+    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+  };
+  if (msg.autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
   const out = [];
   const runBuf = new Uint8Array(MAX_STRING_CHARS * 4);
   let pos = 0n, runStart = null, runLen = 0, runChars = 0, runDropped = 0;

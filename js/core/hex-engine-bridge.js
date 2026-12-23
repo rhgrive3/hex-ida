@@ -9,6 +9,7 @@
  * - Records `recordFallback(domain + ':' + reason)` on every fallback path (no
  *   silent fallbacks).
  */
+import { scanWorkerStrings } from './worker-strings-wasm.js';
 import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
@@ -9718,6 +9719,13 @@ function runChunkedWasmStringScan(ex, bytes, ranges, {
   }
 }
 
+export function wasmScanWorkerStrings(options) {
+  if (getEngineMode() === 'js' || !isWasmBulkMemorySupported() || !getHexEngineExportsSafe()?.hex_worker_strings) {
+    return noteFallback('worker_strings', 'unavailable');
+  }
+  return scanWorkerStrings(getHexEngineExportsSafe, options);
+}
+
 export function wasmScanStringsFlat(bytes, ranges, opts = {}) {
   if (getEngineMode(opts) === 'js') return noteFallback('strings', 'wasm_disabled');
   const ex = getHexEngineExportsSafe(opts);
@@ -10338,6 +10346,34 @@ let nextProgramScanGeneration = 1;
 // Sparse function-boundary records. Always detach the output from scratch
 // before returning to the worker, which may call other engine APIs or yield.
 export const DISCOVERY_SCAN_WORDS = 65536;
+export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0) {
+  const domain = 'function_decisions';
+  if (getEngineMode()==='js' || (op!==15 && op!==16) || !(data instanceof Uint32Array) ||
+      !data.length || data.byteLength>8388608) return noteFallback(domain,'invalid_input');
+  const ex = getHexEngineExportsSafe();
+  if (!ex?.hex_auto_structure || isRetiredEngine(ex) || data.buffer===ex.memory.buffer)
+    return noteFallback(domain,'unavailable');
+  let result = null;
+  try {
+    resetEngineScratch(ex);
+    const ptr = allocEngineScratch(ex,data.byteLength);
+    if (!ptr) return noteFallback(domain,'oom');
+    const rows = new Uint32Array(ex.memory.buffer,ptr,data.length);
+    rows.set(data);
+    if (ex.hex_auto_structure(ptr,data.byteLength,op,n,m,size)!==0) return noteFallback(domain,'rejected');
+    if (op===15) {
+      if (rows[0]>n+m || rows[0]+2>rows.length) return noteFallback(domain,'invalid_count');
+      result=rows.slice(2,2+rows[0]);
+    } else result=rows.slice();
+  } catch (error) {
+    return noteFallback(domain,'exception',error,ex);
+  } finally {
+    if (!resetScratchSafe(ex,domain)) result=null;
+  }
+  if (result) recordWasmCall(domain);
+  return result;
+}
+
 export function wasmArm64FunctionDiscovery(bytes, evidence = false) {
   const domain = evidence ? 'function_evidence' : 'function_discovery';
   const flags = (evidence ? 1 : 0) | (getEngineMode() === 'wasm' ? 2 : 0);

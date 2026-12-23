@@ -403,6 +403,7 @@ export async function scanStringBatch({
   onProgress = null,
   validateRow = null,
   analysisPriority = null,
+  autoWasm = false,
   awaitRequest = null,
   isStale = null,
 } = {}) {
@@ -460,6 +461,7 @@ export async function scanStringBatch({
       limit: requestLimit,
     };
     if (cursor.byteOffset > 0) params.startOffset = cursor.byteOffset;
+    if (autoWasm) params.autoWasm = true;
     if (analysisPriority) params.analysisPriority = analysisPriority;
 
     const progressCb = typeof onProgress === 'function'

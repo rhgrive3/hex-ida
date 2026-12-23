@@ -168,6 +168,7 @@ function isFatalScanError(error) {
 
 function isPoolNonFallbackError(error) {
   if (!error) return false;
+  if (String(error.message || error).includes('AUTO_WASM_REQUIRED')) return true;
   return error.code === 'BACKEND_DISPOSED'
     || error.stale === true
     || error.name === 'StaleRequestError'
@@ -1208,7 +1209,9 @@ export class Backend {
     if (this.formatId === 'macho' && architecture && !isLegacyMachArchitecture(architecture)) {
       return this._callTo('platform', 'guessFunctions', { regionId, limit, architecture }, null, onProgress);
     }
-    return this.call('guessFunctions', { regionId, limit }, null, onProgress);
+    const params = options.autoWasm ? { regionId, limit, autoWasm:true } : { regionId, limit };
+    const request = this.call('guessFunctions', params, null, onProgress);
+    return options.autoWasm ? restoreAutoWasmError(request, request, 'function_discovery', '関数検出の WASM を実行できません') : request;
   }
   _ensureScanPool() {
     if (!this._scanPool) {
@@ -1354,6 +1357,13 @@ export class Backend {
   }
 
   scanProgram(regionId, onProgress, limits = {}) {
+    const request = this._scanProgram(regionId, onProgress, limits);
+    return limits?.autoWasm
+      ? restoreAutoWasmError(request, request, 'program_scan', 'プログラム索引の WASM を実行できません')
+      : request;
+  }
+
+  _scanProgram(regionId, onProgress, limits) {
     if (this.disposed) return rejectedDisposedRequest();
     const effectiveArch = this._resolveScanEffectiveArch(limits);
     const payload = { regionId, ...limits };
@@ -1468,6 +1478,7 @@ export class Backend {
         const job = pool.runTask({
           t: 'scanStage1',
           payload: {
+            ...(limits.autoWasm ? { autoWasm:true } : {}),
             file: sourceFile,
             region,
             chunkIndex: chunk.chunkIndex,
@@ -1581,6 +1592,7 @@ export class Backend {
           const job = pool.runTask({
             t: 'scanProgramChunk',
             payload: {
+              ...(limits.autoWasm ? { autoWasm:true } : {}),
               file: sourceFile,
               region,
               chunkIndex: chunk.chunkIndex,
@@ -1896,7 +1908,10 @@ export class Backend {
     if (autoWasm) return restoreAutoWasmError(mapped, request, 'fieldAccess', 'フィールド参照を解析する WASM を実行できません');
     return carryCancellation(mapped, request);
   }
-  strings(params, onProgress) { return this.call('strings', params, null, onProgress); }
+  strings(params, onProgress) {
+    const request = this.call('strings', params, null, onProgress);
+    return params?.autoWasm ? restoreAutoWasmError(request, request, 'strings', '文字列抽出の WASM を実行できません') : request;
+  }
   xrefs(params, onProgress) { return this.call('xrefs', params, null, onProgress); }
   readAt(addr, len, text, options = {}) {
     const priority = options?.priority === 'background' ? 'background' : 'current';

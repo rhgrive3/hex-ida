@@ -23,6 +23,8 @@
 
 import { countCodeBraces, countIdent, hasMessageSend, isIdentCharCode, isWholeMessageSend, matchParen, splitTop } from './ida-style-lex.js';
 import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { maskLinesWasm } from './ida-batch-wasm.js';
 import { hideRepeatedCompareComments } from './ida-compare-comments.js';
 import { cleanupReexecutableLines } from './ida-reexecutable.js';
 import { cStringLiteral } from './string-literals.js';
@@ -693,10 +695,21 @@ function makeRec(src, indent, code, lits, cmt, extra = {}) {
 }
 
 function recFromLine(item, indentUnit = 4) {
-  const text = lineText(item);
+  return recFromMaskedLine(item, indentUnit, null);
+}
+
+function recordsFromLines(lines, indentUnit, options) {
+  const texts = lines.map(lineText);
+  const masked = maskLinesWasm(texts.map(text => text.trim()), options);
+  if (!masked && lines.length && options?.autoWasm) autoWasmRequired('ida_mask_lines','hex_ida_mask_lines');
+  // Some legacy map(recFromLine) sites used the index as their unit argument.
+  return lines.map((line, i) => recFromMaskedLine(line, indentUnit ?? i, masked?.[i], texts[i]));
+}
+
+function recFromMaskedLine(item, indentUnit, masked, text = lineText(item)) {
   const indent = lineIndent(item, text, indentUnit);
   const blank = (typeof item === 'object' && item?.kind === 'blank') || text.trim() === '';
-  const { code, lits, cmt } = mask(text.trim());
+  const { code, lits, cmt } = masked ?? mask(text.trim());
   return { src: item, indent, code, lits, cmt, kind: typeof item === 'object' ? item?.kind ?? null : null, blank };
 }
 
@@ -4286,7 +4299,7 @@ function idaStyleCore(lines, options) {
   let wasmInputLines = lines;
   if (!hasAllmanStateMachine && !hasNestedBodyDecl && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
     const preObj = lines.some((x) => x !== null && typeof x === 'object'), preIndent = preObj ? 4 : detectIndentUnit(lines);
-    const preRecs = lines.map((l) => recFromLine(l, preIndent));
+    const preRecs = recordsFromLines(lines, preIndent, options);
     const pSig = findSignature(preRecs);
     let pOpen = pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1;
     while (pOpen >= 0 && pOpen < preRecs.length && preRecs[pOpen].blank) pOpen++;
@@ -4332,11 +4345,12 @@ function idaStyleCore(lines, options) {
     }
     if (Array.isArray(outWasm) && options?.structure !== false && outWasm.some((l) => /^\s*do(?:\s*\{)?\s*$/.test(lineText(l)))) {
       const postObj = outWasm.some((x) => x !== null && typeof x === 'object'), postIndent = postObj ? 4 : detectIndentUnit(outWasm);
-      const postRecs = outWasm.map((l) => recFromLine(l, postIndent)), structuredPost = structureGuardedCountdownLoops(postRecs);
+      const postRecs = recordsFromLines(outWasm, postIndent, options), structuredPost = structureGuardedCountdownLoops(postRecs);
       if (structuredPost.length !== postRecs.length || structuredPost.some((r, idx) => r !== postRecs[idx])) outWasm = structuredPost.map((r) => recToLine(r, postObj));
     }
     return outWasm;
   }
+  if (options?.autoWasm) autoWasmRequired('ida_style_full','hex_ida_style_core');
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
   // leaves a huge function less folded; it keeps the iPad UI responsive.
@@ -16967,7 +16981,7 @@ function fixPosixArity(recs) {
 }
 
 function finishTranslationUnit(lines, options) {
-  const recs = lines.map(recFromLine);
+  const recs = recordsFromLines(lines, null, options);
   const used = new Set();
   for (const r of recs) for (const id of identsOf(r.code)) used.add(id);
   const rename = new Map();
@@ -17298,7 +17312,7 @@ export function idaStyleLines(lines, options = {}) {
     if (options.reexecutable !== true) lines = hideRepeatedCompareComments(lines);
     const usesObj = lines.some((x) => x !== null && typeof x === 'object');
     const indentUnitAll = usesObj ? 4 : detectIndentUnit(lines);
-    const recsAll = lines.map((l) => recFromLine(l, indentUnitAll));
+    const recsAll = recordsFromLines(lines, indentUnitAll, options);
     if (options.reexecutable !== true && fixPosixArity(recsAll)) {
       lines = recsAll.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
     }
@@ -17336,7 +17350,7 @@ export function idaStyleLines(lines, options = {}) {
     const repaired = repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target);
     if (repaired) {
       lines = repaired;
-      const recsRep = lines.map(recFromLine);
+      const recsRep = recordsFromLines(lines, null, options);
       for (let c = 0; c < chunks.length; c++) {
         const [from, to] = chunks[c];
         const rel = findSignature(recsRep.slice(from, to));
@@ -17365,7 +17379,7 @@ export function idaStyleLines(lines, options = {}) {
             return [...originalNotes].some(([note, count]) => (notes.get(note) ?? 0) < count);
           };
           if (losesNotes(done)) {
-            done = chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
+            done = chunkOpts.autoWasm || chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
             if (done && losesNotes(done)) done = null;
           }
         }
@@ -17451,7 +17465,7 @@ export function idaStyleLines(lines, options = {}) {
         out.push(...segLines);
         continue;
       }
-      const recs = segLines.map(recFromLine);
+      const recs = recordsFromLines(segLines, null, options);
       const sigAt = findSignature(recs);
       const sig = sigAt >= 0 ? parseSignature(recs[sigAt].code) : null;
       if (sig && sig.name !== targetName && !helperNames.includes(sig.name)) helperNames.push(sig.name);
@@ -17464,7 +17478,8 @@ export function idaStyleLines(lines, options = {}) {
     }
     const finalOut = applyPtrArrayPass(pruneBreaks(out));
     return { lines: finalOut, applied };
-  } catch {
+  } catch (error) {
+    if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
     return { lines: lines.slice(), applied: false };
   }
 }
@@ -17488,7 +17503,7 @@ export function liftReexecutableLines(lines, options = {}) {
     hideHelpers: false,
   });
   if (!res || !Array.isArray(res.lines)) return res;
-  const withStrHdr = cleanupReexecutableLines(res.lines);
+  const withStrHdr = cleanupReexecutableLines(res.lines, options);
   const rawText = withStrHdr.map((l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''))).join('\n');
   const ugRes = rewriteUniformGlobalBuffers(rawText, { fileBytes: options.fileBytes ?? null, sections: options.sections ?? null });
   if (ugRes.changed) {

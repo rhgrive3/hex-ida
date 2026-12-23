@@ -1638,12 +1638,13 @@ const DISCOVERY_RESTORED_FRAME = 1 << 28, DISCOVERY_RESTORED_SP = 1 << 29;
 // record has a packed index/kind/flags word followed by a signed branch
 // displacement. Retry just the current batch on engine failure. All sets,
 // budgets and open instruction windows stay with this request.
-function* functionDiscoveryBatches(bridge, block, count, evidence) {
+function* functionDiscoveryBatches(bridge, block, count, evidence, autoWasm = false) {
   const limit = bridge?.wasmArm64FunctionDiscovery && bridge.DISCOVERY_SCAN_WORDS > 0
     ? bridge.DISCOVERY_SCAN_WORDS : 0;
   for (let base = 0; base < count;) {
     const end = limit ? Math.min(count, base + limit) : count;
     const events = limit ? bridge.wasmArm64FunctionDiscovery(block.subarray(base * 4, end * 4), evidence) : null;
+    if (!events && autoWasm) throw new Error('AUTO_WASM_REQUIRED: function_discovery');
     yield { base, events, length: events ? events.length / 2 : end - base };
     base = end;
   }
@@ -1651,7 +1652,7 @@ function* functionDiscoveryBatches(bridge, block, count, evidence) {
 
 // Keep source positions, not just addresses. A gap terminates a vtable
 // or adjacent image-offset run, even when it crosses a WASM batch.
-function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, format = 0) {
+function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, format = 0, autoWasm = false) {
   const stride = kind === 0 ? 8 : 4;
   const size = bytes.byteLength - bytes.byteLength % stride;
   const chunk = bridge?.wasmArm64FunctionMetadata && bridge.DISCOVERY_SCAN_WORDS >= 2
@@ -1660,6 +1661,7 @@ function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, forma
     const end = chunk ? Math.min(size, base + chunk) : size;
     const offsets = chunk ? bridge.wasmArm64FunctionMetadata(bytes.subarray(base, end),
       field + BigInt(base), image, lo, hi, kind, Number(format)) : null;
+    if (!offsets && autoWasm) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_metadata'), { code:'AUTO_WASM_REQUIRED' });
     if (offsets) {
       for (const offset of offsets) yield base + offset;
     } else {
@@ -1669,7 +1671,7 @@ function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, forma
   }
 }
 
-async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope) {
+async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = false }, windowScope) {
   const region = windowScope?.region ?? regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = Math.min(Number(limit) || 400_000, 400_000);
@@ -1777,12 +1779,12 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
         try {
           const buf = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch);
           const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0, slice.info?.pointerFormat)) {
+          for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0, slice.info?.pointerFormat, autoWasm)) {
             const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase, slice.info?.pointerFormat ?? null);
             if (t == null || t < lo || t >= hi || (t & 3n)) continue;
             if (dataCandidates.size < cap) addAux(dataCandidates, t);
           }
-        } catch { /* 読めない区画は飛ばす */ }
+        } catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; /* 読めない区画は飛ばす */ }
         if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
       }
     }
@@ -1834,7 +1836,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
     const dv = new DataView(blk.buffer, blk.byteOffset, words * 4);
-    for (const { base, events, length } of functionDiscoveryBatches(bridge, blk, words, false)) {
+    for (const { base, events, length } of functionDiscoveryBatches(bridge, blk, words, false, autoWasm)) {
       if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
       for (let row = 0; row < length; row++) {
         const header = events ? events[row * 2] : 0;
@@ -2210,7 +2212,7 @@ function functionStartsForRegion(region) {
  *
  * Capstone は通さない。逆アセンブルより桁違いに速いので、数十 MB でも一気に走る。
  */
-async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }, region = regions.get(regionId), entryKills = null, programRanges = null) {
+async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit, autoWasm = false }, region = regions.get(regionId), entryKills = null, programRanges = null) {
   if (!region) throw new Error('Unknown region.');
   const total = Number(region.size);
   const words = Math.floor(total / 4);
@@ -2289,6 +2291,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
 
   let index = 0;
   let pos = 0;
+  if (autoWasm && words && !wasmSession) throw new Error('AUTO_WASM_REQUIRED: program_scan');
   let wasmFailed = false;
   let wasmFallbackReason = null;
 
@@ -2382,6 +2385,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
             },
           );
         } catch (err) {
+          if (autoWasm) throw new Error('AUTO_WASM_REQUIRED: program_scan', { cause:err });
           wasmFailed = true;
           wasmFallbackReason = errText(err);
           try {
@@ -3263,7 +3267,7 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
   return out;
 }
 
-async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch }) {
+async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch, autoWasm = false }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const minLen = Math.max(2, Number(min) || STRINGS_MIN);
@@ -3271,6 +3275,19 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
   const regionBytes = Number(region.size);
   const rawMaxBytes = maxBytes == null ? regionBytes : Number(maxBytes);
   const total = Math.min(regionBytes, Math.max(0, Number.isFinite(rawMaxBytes) ? rawMaxBytes : regionBytes));
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
+  const native = Number.isSafeInteger(total) && await bridge?.wasmScanWorkerStrings?.({
+    vmAddr:region.vmAddr, total:BigInt(total), blockSize:SCAN_BLOCK, min:minLen, cap, utf16,
+    read:(off, size) => readRange(region.fileOffset + off, size),
+    cancelled:() => cancelled(requestId, epoch),
+    progress:(done, hits) => scanProgress(requestId, epoch, done, total, hits),
+    yieldTask:yieldToQueue,
+  });
+  if (native) return native.cancelled ? native : {
+    ...native, complete:native.scannedBytes >= regionBytes && !native.capped,
+    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+  };
+  if (autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
   const out = [];
   let pos = 0;                 // 次に読むファイル内の位置（region 先頭から）
   let runStart = -1;           // いま伸びている文字列の先頭

@@ -4050,7 +4050,7 @@ export class V6Workbench {
     }
   }
 
-  getBeginnerAutoGuide({ limit = 5, functions = null } = {}) {
+  getBeginnerAutoGuide({ limit = 5, functions = null, autoWasm = false } = {}) {
     const progress = buildAutoAnalysisProgressModel(this.getAutoAnalysisState());
     let fnList = Array.isArray(functions) ? functions : null;
     if (!fnList) {
@@ -4078,7 +4078,7 @@ export class V6Workbench {
       for (const k of this._wasmIndex.xrefByFunc.keys()) addCandidate(k);
     }
     if (candidateVas.size < maxCandidates && fnList.length > 0) {
-      const preRanked = rankStarterFunctions(fnList, { limit: maxCandidates });
+      const preRanked = rankStarterFunctions(fnList, { limit: maxCandidates, autoWasm });
       for (const item of preRanked) {
         if (candidateVas.size >= maxCandidates) break;
         addCandidate(item?.vaHex);
@@ -4092,7 +4092,7 @@ export class V6Workbench {
       enrichmentsByVa.set(vaHex, this.getFunctionEnrichment(vaHex));
     }
 
-    const starterFunctions = rankStarterFunctions(fnList, { limit, enrichmentsByVa });
+    const starterFunctions = rankStarterFunctions(fnList, { limit, enrichmentsByVa, autoWasm });
     return { progress, starterFunctions };
   }
 

@@ -1,5 +1,5 @@
 // @ts-check
-import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return requireAutoBatch('auto_structure.' + op, 'hex_auto_structure', input.byteLength, (run, memory, ptr) => {
@@ -595,3 +595,72 @@ function clusters(o, spendBudget) {
 }
 
 export const autoStructure = Object.freeze({ aggregate, clusters });
+
+// Staged analysis requests at most 64 starters. Keep only those rows and
+// their display strings while streaming the function list into the engine.
+export function starterBatch(limit) {
+  if (!Number.isInteger(limit) || limit<1 || limit>64) autoWasmRequired('auto_structure.13', 'limit');
+  const capacity = 8192;
+  const rows = new Uint32Array(2 + 6*(limit+capacity));
+  const va = new BigUint64Array(rows.buffer);
+  let pending = [], retained = [];
+  function flush() {
+    if (!pending.length) return;
+    const data = call(rows.subarray(0,2+6*(limit+pending.length)),13,pending.length,limit);
+    const next=[];
+    for (let i=0; i<data[0]; ++i) {
+      const p=2+i*6, source=data[p+2];
+      const item=source<limit ? retained[source] : pending[source-limit];
+      next.push({ ...item, score:data[p+5] });
+      data[p+2]=i;
+    }
+    rows.set(data.subarray(0,2+6*limit));
+    retained=next;
+    pending=[];
+  }
+  return {
+    add(item, size, evidence) {
+      const addr=address(item.vaHex);
+      if (addr===null) autoWasmRequired('auto_structure.13', 'address');
+      const index=limit+pending.length, p=2+6*index;
+      va[p/2]=addr;
+      rows[p+2]=index;
+      rows[p+3]=Math.min(512,size);
+      rows[p+4]=evidence;
+      pending.push(item);
+      if (pending.length===capacity) flush();
+    },
+    finish() { flush(); return retained; },
+  };
+}
+
+export function globalReferenceBatches(ranges) {
+  if (ranges.length>196607) autoWasmRequired('auto_structure.14', 'range_count');
+  const base=2+4*ranges.length;
+  const input=new Uint32Array(base+4*32768);
+  const values=new BigUint64Array(input.buffer);
+  for (const [i,r] of ranges.entries()) {
+    if (typeof r.lo!=='bigint' || address(r.lo)===null || typeof r.hi!=='bigint' || r.lo>=r.hi || r.hi>0x10000000000000000n) autoWasmRequired('auto_structure.14', 'range');
+    values[1+2*i]=r.lo;
+    values[2+2*i]=r.hi-1n;
+  }
+  return refs => {
+    if (!(refs instanceof BigUint64Array) || refs.length>32768) autoWasmRequired('auto_structure.14', 'references');
+    values.set(refs,base/2);
+    const result=call(input.subarray(0,base+4*refs.length),14,refs.length,ranges.length);
+    input[0]=result[0];
+    const start=base+2*refs.length;
+    return result.subarray(start,start+2*result[1]);
+  };
+}
+
+export function referenceWindow(values, start, end) {
+  if (values instanceof BigUint64Array) return values.subarray(start, end);
+  const batch = new BigUint64Array(end-start);
+  for (let i=start; i<end; ++i) {
+    const va = address(values[i]);
+    if (va===null) autoWasmRequired('auto_structure.14', 'address');
+    batch[i-start] = va;
+  }
+  return batch;
+}

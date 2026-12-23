@@ -345,6 +345,7 @@ function __addressBitmap(region) {
 }
 
 async function __functionEvidence(region, slice, requestId, unwindLimit = 200_000) {
+  const autoWasm = arguments[5] === true;
   const explicitEpoch = arguments.length > 4 && arguments[4] !== undefined;
   const epoch = explicitEpoch
     ? arguments[4]
@@ -471,11 +472,11 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       try {
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-        for (const p of functionMetadataSlots(discoveryBridge, buf, 0n, imageBase, lo, hi, 3)) {
+        for (const p of functionMetadataSlots(discoveryBridge, buf, 0n, imageBase, lo, hi, 3, 0, autoWasm)) {
           const target = imageBase + BigInt(dv.getUint32(p, true));
           if (target >= lo && target < hi && !(target & 3n)) { structured.add(target); exactMetadata.add(target); }
         }
-      } catch { /* malformed initializer metadata is ignored */ }
+      } catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; /* malformed initializer metadata is ignored */ }
     }
 
     for (const r of slice.regions || []) {
@@ -511,7 +512,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         const buf = await readMeta(r.fileOffset, Number(r.size));
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
         let previous = null, next = 0;
-        for (const p of functionMetadataSlots(discoveryBridge, buf, r.vmAddr, imageBase, lo, hi, imageOffsets ? 2 : 1)) {
+        for (const p of functionMetadataSlots(discoveryBridge, buf, r.vmAddr, imageBase, lo, hi, imageOffsets ? 2 : 1, 0, autoWasm)) {
           if (p !== next) previous = null;
           next = p + 4;
           const delta = dv.getInt32(p, true);
@@ -527,7 +528,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
           imageRelativeCodeCandidates.set(address, previous !== null || imageRelativeCodeCandidates.has(address));
           previous = address;
         }
-      } catch { /* malformed metadata is not evidence */ }
+      } catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; /* malformed metadata is not evidence */ }
       if (cancelled(requestId, epoch)) break;
     }
 
@@ -541,7 +542,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         // run. A section of 32 MiB used to allocate two arrays of four
         // million boxed pointers even if no method was present.
         let nextMethod = -1;
-        for (const p of functionMetadataSlots(discoveryBridge, buf, 0n, imageBase, lo, hi, 0)) {
+        for (const p of functionMetadataSlots(discoveryBridge, buf, 0n, imageBase, lo, hi, 0, 0, autoWasm)) {
           const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase);
           if (t == null || t < lo || t >= hi || (t & 3n)) continue;
           data.add(t);
@@ -557,7 +558,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
           structured.add(t);
           nextMethod = p + 8;
         }
-      } catch { /* unreadable metadata is ignored */ }
+      } catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; /* unreadable metadata is ignored */ }
       if (cancelled(requestId, epoch)) break;
     }
   }
@@ -662,7 +663,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
     if (blk.length < 4) break;
     const n = Math.floor(blk.length / 4);
     const dv = new DataView(blk.buffer, blk.byteOffset, n * 4);
-    for (const { base, events, length } of functionDiscoveryBatches(discoveryBridge, blk, n, true)) {
+    for (const { base, events, length } of functionDiscoveryBatches(discoveryBridge, blk, n, true, autoWasm)) {
       if (cancelled(requestId, epoch)) return { cancelled: true, incomplete: true, truncationReason: 'cancelled' };
       let nextIndex = base;
       for (let row = 0; row < length; row++) {
@@ -1049,7 +1050,7 @@ function __strictlyInsideFunctionRange(ranges, addr) {
  * independent signal confirms them. A terminal boundary remains independent
  * evidence even when another branch also targets the same entry; branch-target
  * status must not negate stronger evidence. */
-async function __precollectDataPointers(region, slice, requestId, epoch) {
+async function __precollectDataPointers(region, slice, requestId, epoch, autoWasm = false) {
   const imageBase = slice?.info?.textVM;
   if (!region || !slice || imageBase == null) return null;
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
@@ -1065,7 +1066,7 @@ async function __precollectDataPointers(region, slice, requestId, epoch) {
     try {
       const buf = await readMeta(r.fileOffset, Number(r.size));
       const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-      for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0)) {
+      for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0, 0, autoWasm)) {
         const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase);
         if (t == null || t < lo || t >= hi || (t & 3n)) continue;
         if (!seen.has(t)) {
@@ -1073,13 +1074,67 @@ async function __precollectDataPointers(region, slice, requestId, epoch) {
           seen.add(t);
         }
       }
-    } catch { /* unreadable section skipped */ }
+    } catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; /* unreadable section skipped */ }
     if (cancelled(requestId, epoch)) return null;
   }
   const out = new BigUint64Array(seen.size);
   let i = 0;
   for (const t of seen) out[i++] = t;
   return out;
+}
+
+// REG-DISCOVERY-TAIL. Pack evidence before borrowing engine memory. The
+// worker owns BigInt addresses, the engine owns selection and propagation.
+function __selectNativeStarts(bridge, candidates, ev, kept) {
+  let filtered = 0;
+  for (let base=0; base<candidates.length; base+=32768) {
+    const flags = new Uint32Array(Math.min(32768,candidates.length-base));
+    for (let i=0; i<flags.length; ++i) {
+      const a = candidates[base+i];
+      flags[i] = +ev.unwind.has(a) | (+ev.directCalls.has(a)<<1) | (+ev.exactMetadata.has(a)<<2)
+        | (+ev.structured.has(a)<<3) | (+ev.tailCalls.has(a)<<4)
+        | (+ev.interiorFrameSetups.has(a)<<5) | (+ev.denseAddressLeafStarts.has(a)<<6)
+        | (+ev.conditionalTargets.has(a)<<7) | (+(ev.prologues.has(a) && ev.prologues.has(a-4n))<<8)
+        | (+(ev.exceptionLandingPads.has(a) || __strictlyInsideFunctionRange(ev.ehFrameRanges,a))<<9)
+        | (+ev.data.has(a)<<10) | (+ev.prologues.has(a)<<11) | (+ev.terminalStarts.has(a)<<12);
+    }
+    const selected=bridge?.wasmDiscoveryDecisions?.(flags,16,flags.length);
+    if (!selected) throw new Error('AUTO_WASM_REQUIRED: function_selection');
+    for (let i=0; i<flags.length; ++i) {
+      if (selected[i]===1) kept.add(candidates[base+i]);
+      else if (selected[i]===2) ++filtered;
+    }
+  }
+  return filtered;
+}
+
+function __propagateNativeTails(bridge, region, ev, kept) {
+  const edges=ev.directBranches;
+  if (!edges.length) return;
+  const n=kept.size, m=edges.length/2, words=2+2*n+4*m;
+  if (words>2097152 || region.size>0xffffffffn || m>200000 || !Number.isInteger(m))
+    throw new Error('AUTO_WASM_REQUIRED: tail_budget');
+  const data=new Uint32Array(words);
+  const exact=a=>+(ev.unwind.has(a) || ev.directCalls.has(a) || ev.exactMetadata.has(a));
+  for (let i=0; i<edges.length; i+=2) {
+    const src=edges[i], dest=edges[i+1];
+    if ((src&3) || (dest&3) || src<0 || dest<0 || src>=region.size || dest>=region.size)
+      throw new Error('AUTO_WASM_REQUIRED: tail_edge');
+    const a=region.vmAddr+BigInt(dest);
+    data[2+i]=src;
+    data[3+i]=dest | exact(a) | ((ev.terminalStarts.has(a) && !ev.exceptionLandingPads.has(a)
+      && !__strictlyInsideFunctionRange(ev.ehFrameRanges,a)) ? 2:0);
+  }
+  let j=2+edges.length;
+  for (const a of kept) {
+    const off=a-region.vmAddr;
+    if ((off&3n) || off<0n || off>=region.size) throw new Error('AUTO_WASM_REQUIRED: tail_address');
+    data[j++]=Number(off) | exact(a);
+  }
+  const out=bridge?.wasmDiscoveryDecisions?.(data,15,n,m,Number(region.size));
+  if (!out) throw new Error('AUTO_WASM_REQUIRED: tail_propagation');
+  kept.clear();
+  for (const off of out) kept.add(region.vmAddr+BigInt(off));
 }
 
 async function guessFunctionsHardened(args) {
@@ -1120,7 +1175,7 @@ async function guessFunctionsHardened(args) {
   }
   try {
     if (cacheKey != null && region && region.size > __FUNCTION_DIRECT_BYTES && slice && slice.info?.textVM != null) {
-      const ptrs = await __precollectDataPointers(region, slice, args.requestId, reqEpoch);
+      const ptrs = await __precollectDataPointers(region, slice, args.requestId, reqEpoch, args.autoWasm);
       if (cancelled(args.requestId, reqEpoch)) return { starts: new BigUint64Array(0), cancelled: true };
       const entry = __metaReadCacheByReq.get(cacheKey);
       if (entry && entry.file === file && entry.epoch === currentEpoch && ptrs != null) {
@@ -1130,12 +1185,14 @@ async function guessFunctionsHardened(args) {
     const result = await __budgetedLegacyGuessFunctions(args);
     if (!result || result.cancelled || !result.starts || !result.starts.length) return result;
     if (!region) return result;
-    const ev = await __functionEvidence(region, slice, args.requestId, result.cap, reqEpoch);
+    const ev = await __functionEvidence(region, slice, args.requestId, result.cap, reqEpoch, args.autoWasm);
     if (!ev || ev.cancelled || cancelled(args.requestId, reqEpoch)) return { starts: new BigUint64Array(0), cancelled: true };
 
   const kept = new Set();
   let filteredDataCandidates = 0;
-  for (const a of result.starts) {
+  const decisionBridge = args.autoWasm && (globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.());
+  if (args.autoWasm) filteredDataCandidates = __selectNativeStarts(decisionBridge, result.starts, ev, kept);
+  else for (const a of result.starts) {
     const exact = ev.unwind.has(a) || ev.directCalls.has(a) || ev.exactMetadata.has(a);
     const strong = exact || ev.structured.has(a) || ev.tailCalls.has(a);
     if (!strong && (ev.interiorFrameSetups.has(a) || ev.denseAddressLeafStarts.has(a))) {
@@ -1178,63 +1235,8 @@ async function guessFunctionsHardened(args) {
   for (const bm of [ev.tailCalls, ev.indirectThunkStarts, ev.repeatedThunkStarts, ev.repeatedDirectTailStarts]) {
     bm.forEach((a) => kept.add(a));
   }
-  // Propagate function identity through short, independently proven tail
-  // wrappers.  If an exact function is <=32 bytes and its final instruction
-  // is an unconditional B immediately before the next known boundary, its
-  // branch target is a function entry.  This is ABI/control-flow evidence,
-  // not a target-address or binary-specific signature.
-  let tailChanged = true, tailPasses = 0;
-  while (tailChanged && tailPasses++ < 8) {
-    tailChanged = false;
-    const passStarts = Array.from(kept).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    let si = 0;
-    for (let e = 0; e + 1 < ev.directBranches.length; e += 2) {
-      const src = region.vmAddr + BigInt(ev.directBranches[e]);
-      const target = region.vmAddr + BigInt(ev.directBranches[e + 1]);
-      const next = src + 4n;
-      if (kept.has(target) || !kept.has(next)) continue;
-      while (si + 1 < passStarts.length && passStarts[si + 1] < next) si++;
-      if (si + 1 >= passStarts.length || passStarts[si + 1] !== next) continue;
-      const start = passStarts[si];
-      if (src < start || src - start + 4n > 32n) continue;
-      if (!(ev.unwind.has(start) || ev.directCalls.has(start) || ev.exactMetadata.has(start))) continue;
-      kept.add(target); tailChanged = true;
-    }
-  }
-
-  // Recover terminal-separated entries reached by an unconditional branch
-  // from outside the currently inferred function interval.  This is the
-  // layout form produced by tail-called helpers that intentionally omit a
-  // conventional prologue.  Requiring both a terminal predecessor and an
-  // incoming edge from outside the interval avoids promoting ordinary local
-  // basic-block labels.
-  let externalTailChanged = true, externalTailPasses = 0;
-  while (externalTailChanged && externalTailPasses++ < 4) {
-    externalTailChanged = false;
-    const passStarts = Array.from(kept).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const bounds = (target) => {
-      let lo = 0, hi = passStarts.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (passStarts[mid] < target) lo = mid + 1;
-        else hi = mid;
-      }
-      return {
-        prev: lo > 0 ? passStarts[lo - 1] : region.vmAddr,
-        next: lo < passStarts.length ? passStarts[lo] : region.vmAddr + region.size,
-      };
-    };
-    for (let e = 0; e + 1 < ev.directBranches.length; e += 2) {
-      const src = region.vmAddr + BigInt(ev.directBranches[e]);
-      const target = region.vmAddr + BigInt(ev.directBranches[e + 1]);
-      if (kept.has(target) || !ev.terminalStarts.has(target)) continue;
-      if (ev.exceptionLandingPads.has(target) || __strictlyInsideFunctionRange(ev.ehFrameRanges, target)) continue;
-      const { prev, next } = bounds(target);
-      if (src >= prev && src < next) continue;
-      kept.add(target);
-      externalTailChanged = true;
-    }
-  }
+  if (args.autoWasm) __propagateNativeTails(decisionBridge, region, ev, kept);
+  else __propagateLegacyTails(region, ev, kept);
 
   // A run of tiny `adrp; add; ret` address getters is ambiguous without
   // entry metadata: the same three instructions also occur at case labels
@@ -1310,6 +1312,66 @@ async function guessFunctionsHardened(args) {
         if (cacheKey != null && typeof __metaReadCacheByReq !== 'undefined') __metaReadCacheByReq.delete(cacheKey);
         if (guessKey != null) __activeGuessEpochByReq.delete(guessKey);
       }
+    }
+  }
+}
+
+function __propagateLegacyTails(region, ev, kept) {
+  // Propagate function identity through short, independently proven tail
+  // wrappers.  If an exact function is <=32 bytes and its final instruction
+  // is an unconditional B immediately before the next known boundary, its
+  // branch target is a function entry.  This is ABI/control-flow evidence,
+  // not a target-address or binary-specific signature.
+  let tailChanged = true, tailPasses = 0;
+  while (tailChanged && tailPasses++ < 8) {
+    tailChanged = false;
+    const passStarts = Array.from(kept).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    let si = 0;
+    for (let e = 0; e + 1 < ev.directBranches.length; e += 2) {
+      const src = region.vmAddr + BigInt(ev.directBranches[e]);
+      const target = region.vmAddr + BigInt(ev.directBranches[e + 1]);
+      const next = src + 4n;
+      if (kept.has(target) || !kept.has(next)) continue;
+      while (si + 1 < passStarts.length && passStarts[si + 1] < next) si++;
+      if (si + 1 >= passStarts.length || passStarts[si + 1] !== next) continue;
+      const start = passStarts[si];
+      if (src < start || src - start + 4n > 32n) continue;
+      if (!(ev.unwind.has(start) || ev.directCalls.has(start) || ev.exactMetadata.has(start))) continue;
+      kept.add(target); tailChanged = true;
+    }
+  }
+
+  // Recover terminal-separated entries reached by an unconditional branch
+  // from outside the currently inferred function interval.  This is the
+  // layout form produced by tail-called helpers that intentionally omit a
+  // conventional prologue.  Requiring both a terminal predecessor and an
+  // incoming edge from outside the interval avoids promoting ordinary local
+  // basic-block labels.
+  let externalTailChanged = true, externalTailPasses = 0;
+  while (externalTailChanged && externalTailPasses++ < 4) {
+    externalTailChanged = false;
+    const passStarts = Array.from(kept).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const bounds = (target) => {
+      let lo = 0, hi = passStarts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (passStarts[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return {
+        prev: lo > 0 ? passStarts[lo - 1] : region.vmAddr,
+        next: lo < passStarts.length ? passStarts[lo] : region.vmAddr + region.size,
+      };
+    };
+    for (let e = 0; e + 1 < ev.directBranches.length; e += 2) {
+      const src = region.vmAddr + BigInt(ev.directBranches[e]);
+      const target = region.vmAddr + BigInt(ev.directBranches[e + 1]);
+      if (kept.has(target) || !ev.terminalStarts.has(target)) continue;
+      if (ev.exceptionLandingPads.has(target) || __strictlyInsideFunctionRange(ev.ehFrameRanges, target)) continue;
+      const { prev, next } = bounds(target);
+      if (src >= prev && src < next) continue;
+      kept.add(target);
+      externalTailChanged = true;
     }
   }
 }

@@ -223,3 +223,159 @@ HexStatus hex_string_scan_ranges(
 }
 
 }  // extern "C"
+
+// Worker block contract (REG-STREAM-STRINGS, tests/wasm-worker-strings.test.mjs).
+// Mapped-image scanning has a different character policy. Reuse the RFC 3629
+// and surrogate decoders, but keep the two worker length and cap conventions.
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+namespace {
+struct StreamSpan { uint32_t start, end, display; };
+struct Candidate {
+  uint32_t start, packed;
+  uint32_t size() const { return packed >> 2; }
+  bool better(Candidate b) const {
+    if ((packed & 2) != (b.packed & 2)) return (packed & 2) != 0;
+    if (size() != b.size()) return size() > b.size();
+    if ((start & 1) != (b.start & 1)) return !(start & 1);
+    if (start != b.start) return start < b.start;
+    return (packed & 1) < (b.packed & 1);
+  }
+};
+
+void sift(Candidate* heap, uint32_t i, uint32_t n) {
+  const auto item = heap[i];
+  while (2*i+1 < n) {
+    uint32_t child = 2*i+1;
+    if (child+1 < n && heap[child+1].better(heap[child])) ++child;
+    if (!heap[child].better(item)) break;
+    heap[i] = heap[child];
+    i = child;
+  }
+  heap[i] = item;
+}
+}
+
+// One scratch allocation. Header, input, byte claims, aligned work array.
+// The host copies UTF-8 spans before phase 2 reuses their storage. The open
+// UTF-8 prefix is owned by the caller, never by global or borrowed memory.
+extern "C" HEX_WASM_EXPORT("hex_worker_strings")
+int32_t hex_worker_strings(uint32_t* h, uint32_t bytes, uint32_t phase) {
+  constexpr uint32_t header = 64, maxBlock = 1048576 + 3;
+  if (!h || (reinterpret_cast<uintptr_t>(h) & 7) || bytes < header || bytes > 8*1024*1024 || phase > 1) return -1;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* arena = hex::runtime::shared_scratch_arena();
+  const auto addr = reinterpret_cast<uintptr_t>(h), base = reinterpret_cast<uintptr_t>(arena->base());
+  if (addr < base || bytes > arena->used() || addr-base > arena->used()-bytes) return -1;
+#endif
+  const uint32_t n = h[0], min = h[1], flags = h[2], limit = h[3];
+  if (n > maxBlock || min < 2 || flags > 15 || limit > 500001 || h[4] > 1600 || h[5] > 0x7fffffff) return -1;
+  const uint32_t offset = (header + 2*n + 7) & ~7u;
+  if (offset > bytes) return -1;
+  auto* data = reinterpret_cast<uint8_t*>(h) + header;
+  auto* claims = data + n;
+  auto* work = reinterpret_cast<uint8_t*>(h) + offset;
+  const uint32_t available = bytes-offset;
+  uint32_t count = 0;
+  if (phase == 0) {
+    const bool platform = flags & 1, last = flags & 2;
+    auto* spans = reinterpret_cast<StreamSpan*>(work);
+    for (uint32_t j=0; j<n; ++j) claims[j]=0;
+    uint32_t p=0, start=0, saved=h[4], chars=h[5];
+    bool dropped = h[6]!=0;
+    auto finish = [&](bool pending) {
+      // #5698: exclude by stored bytes in the classic worker, code points
+      // in the platform worker. Neither is the escaped JS string length.
+      if ((platform ? chars : saved) >= min)
+        for (uint32_t j=start; j<p; ++j) claims[j]=1;
+      if (!pending && chars >= min && saved) {
+        if (count >= available/sizeof(StreamSpan)) return false;
+        spans[count++] = {start,p,saved};
+      }
+      return true;
+    };
+    while (p<n && count<limit) {
+      const uint32_t b=data[p];
+      const uint32_t code = b<128
+        ? ((b>=32 && b<127) || b==9 || b==10 || (!platform && b==13) ? (b<<3)|1 : 0)
+        : utf8_at_packed(data,p,n);
+      if (!code) {
+        // A legal lead byte at the block boundary belongs to the next
+        // invocation even if a continuation already looks malformed (#5376).
+        if (!last && b>=194 && b<=244 && n-p < (b<224 ? 2u : b<240 ? 3u : 4u)) break;
+        if (!finish(false)) return -2;
+        start=++p; saved=chars=0; dropped=false;
+        continue;
+      }
+      const uint32_t width=code&7, cp=code>>3;
+      if (platform) ++chars;
+      if (!dropped && saved+width<=1600) {
+        if (!platform && !(saved==0 && cp==0xfeff))
+          chars += cp>65535 || cp==9 || cp==10 || cp==13 ? 2 : 1;
+        saved+=width;
+      } else dropped=true;
+      p+=width;
+    }
+    if (!finish(true)) return -2;
+    h[7]=p; h[8]=start; h[9]=saved; h[10]=chars; h[11]=dropped;
+  } else {
+    const uint32_t end=h[7];
+    if (end>n) return -1;
+    auto* heap=reinterpret_cast<Candidate*>(work);
+    uint32_t used=0;
+    for (uint32_t be=0; be<2; ++be) {
+      if (!(flags & (4u<<be))) continue;
+      for (uint32_t parity=0; parity<2; ++parity) {
+        for (uint32_t p=parity; p+1<end;) {
+          if (claims[p] || claims[p+1]) { p+=2; continue; }
+          uint32_t q=p, chars=0, ascii=0, wrong=0;
+          while (q+1<end && chars<400) {
+            const auto x=utf16_at_packed(data,q,end,be!=0);
+            const auto cp=x>>3;
+            if (!x || !printable_code_point(cp)) break;
+            if (cp<256) ++ascii;
+            else if (!(cp&255) && (cp>>8)>=32 && (cp>>8)<=126) ++wrong;
+            q+=x&7; ++chars;
+          }
+          const bool term=q+1<end && !data[q] && !data[q+1];
+          if (chars>=min && wrong<=ascii && (ascii>=2 || (term && chars>=3))) {
+            uint32_t j=p;
+            while (j<q && !claims[j]) ++j;
+            if (j==q) {
+              if (used>=available/sizeof(Candidate)) return -2;
+              heap[used++]={p, ((q-p)<<2) | (2*ascii>=chars ? 2u : 0u) | be};
+            }
+          }
+          p=q+(chars==400 ? 0 : 2);
+        }
+      }
+    }
+    // Best-first arbitration prevents quadratic sorted-array insertions.
+    for (uint32_t i=used/2; i; --i) sift(heap,i-1,used);
+    while (used && count<limit) {
+      const auto c=heap[0];
+      heap[0]=heap[--used];
+      if (used) sift(heap,0,used);
+      const uint32_t endPos=c.start+c.size();
+      uint32_t j=c.start;
+      while (j<endPos && !claims[j]) ++j;
+      if (j!=endPos) continue;
+      for (j=c.start; j<endPos; ++j) claims[j]=1;
+      claims[c.start]=static_cast<uint8_t>(2+(c.packed&1));
+      claims[endPos-1]=4;
+      ++count;
+    }
+    uint32_t index=0;
+    for (uint32_t p=0; p<end && index<count; ++p) {
+      if (claims[p]!=2 && claims[p]!=3) continue;
+      uint32_t q=p+1;
+      while (q<end && claims[q]!=4) ++q;
+      if (q==end || index>=available/sizeof(Candidate)) return -2;
+      heap[index++]={p, ((q+1-p)<<2) | (claims[p]-2u)};
+      p=q;
+    }
+    if (index!=count) return -2;
+  }
+  return static_cast<int32_t>(count);
+}

@@ -1,5 +1,7 @@
 // @ts-check
 
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { unusedDefinitionsWasm } from './ida-batch-wasm.js';
 import { countCodeBraces, countIdent, matchParen, splitTop } from './ida-style-lex.js';
 
 function inlineRoStringGlobalDefines(lines) {
@@ -1274,7 +1276,7 @@ function cleanupReexecutableCasts(lines) {
 }
 
 
-function pruneUnusedStaticInlineHelpers(lines) {
+function pruneUnusedStaticInlineHelpers(lines, options) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
   const texts = lines.map((x) => (typeof x === 'string' ? x : String(x?.text ?? '')));
   // Locate all `static inline ... __hex_<name>(...) { ... }` helper spans (single or multi-line)
@@ -1318,6 +1320,38 @@ function pruneUnusedStaticInlineHelpers(lines) {
   }
   if (helpers.length === 0) return lines;
 
+  const native = unusedDefinitionsWasm(texts, helpers, true, options);
+  if (!native && options?.autoWasm) autoWasmRequired('ida_references','hex_ida_references');
+  const dropped = native ?? unusedHelpersJs(texts, helpers);
+  if (dropped.size === 0) return lines;
+
+  // Also drop now-empty `#ifndef __HEX_FP_BITCAST_HELPERS ... #endif` guard block (only if a helper inside was dropped)
+  for (let i = 0; i < texts.length; i++) {
+    if (dropped.has(i)) continue;
+    const gm = /^\s*#\s*ifndef\s+(__HEX_[A-Z0-9_]+)\s*$/.exec(texts[i]);
+    if (!gm) continue;
+    const macro = gm[1];
+    if (i + 1 < texts.length && new RegExp(`^\\s*#\\s*define\\s+${macro}\\s*$`).test(texts[i + 1])) {
+      let endGuard = -1;
+      let hasLiveContent = false;
+      let hadDroppedHelper = false;
+      for (let j = i + 2; j < texts.length; j++) {
+        if (dropped.has(j)) { hadDroppedHelper = true; continue; }
+        if (/^\s*#\s*endif\b/.test(texts[j])) { endGuard = j; break; }
+        if (/^\s*#\s*if/.test(texts[j])) { hasLiveContent = true; break; }
+        if (texts[j].trim()) { hasLiveContent = true; break; }
+      }
+      if (endGuard >= 0 && !hasLiveContent && hadDroppedHelper) {
+        dropped.add(i);
+        dropped.add(i + 1);
+        dropped.add(endGuard);
+      }
+    }
+  }
+  return lines.filter((_, idx) => !dropped.has(idx));
+}
+
+function unusedHelpersJs(texts, helpers) {
   // Pre-strip comments (// and /* ... */) while preserving string/char literals
   const strippedTexts = [];
   {
@@ -1369,35 +1403,10 @@ function pruneUnusedStaticInlineHelpers(lines) {
       }
     }
   }
-  if (dropped.size === 0) return lines;
-
-  // Also drop now-empty `#ifndef __HEX_FP_BITCAST_HELPERS ... #endif` guard block (only if a helper inside was dropped)
-  for (let i = 0; i < texts.length; i++) {
-    if (dropped.has(i)) continue;
-    const gm = /^\s*#\s*ifndef\s+(__HEX_[A-Z0-9_]+)\s*$/.exec(texts[i]);
-    if (!gm) continue;
-    const macro = gm[1];
-    if (i + 1 < texts.length && new RegExp(`^\\s*#\\s*define\\s+${macro}\\s*$`).test(texts[i + 1])) {
-      let endGuard = -1;
-      let hasLiveContent = false;
-      let hadDroppedHelper = false;
-      for (let j = i + 2; j < texts.length; j++) {
-        if (dropped.has(j)) { hadDroppedHelper = true; continue; }
-        if (/^\s*#\s*endif\b/.test(texts[j])) { endGuard = j; break; }
-        if (/^\s*#\s*if/.test(texts[j])) { hasLiveContent = true; break; }
-        if (texts[j].trim()) { hasLiveContent = true; break; }
-      }
-      if (endGuard >= 0 && !hasLiveContent && hadDroppedHelper) {
-        dropped.add(i);
-        dropped.add(i + 1);
-        dropped.add(endGuard);
-      }
-    }
-  }
-  return lines.filter((_, idx) => !dropped.has(idx));
+  return dropped;
 }
 
-function pruneUnusedGlobalDefines(lines) {
+function pruneUnusedGlobalDefines(lines, options) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
   const texts = lines.map((x) => (typeof x === 'string' ? x : String(x?.text ?? '')));
   const defineIdx = [];
@@ -1406,6 +1415,9 @@ function pruneUnusedGlobalDefines(lines) {
     if (dm) defineIdx.push({ idx: i, name: dm[1] });
   }
   if (defineIdx.length === 0) return lines;
+  const unused = unusedDefinitionsWasm(texts, defineIdx.map(({ idx, name }) => ({ start:idx, end:idx, name })), false, options);
+  if (!unused && options?.autoWasm) autoWasmRequired('ida_references','hex_ida_references');
+  if (unused) return unused.size ? lines.filter((_, i) => !unused.has(i)) : lines;
   const drop = new Set();
   for (const { idx, name } of defineIdx) {
     const re = new RegExp(`\\b${name}\\b`);
@@ -1592,11 +1604,11 @@ function ensureStringHeaderForMemset(lines) {
 }
 
 /** Clean up lifted C before the engine checks the complete translation unit. */
-export function cleanupReexecutableLines(lines) {
+export function cleanupReexecutableLines(lines, options = {}) {
   const finalLines = pruneUnusedGlobalDefines(
     pruneUnusedStaticInlineHelpers(
-      cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(lines)))),
-    ),
+      cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(lines)))), options,
+    ), options,
   );
   return ensureStringHeaderForMemset(castOwnIntegerCallsIntoPointerLocals(finalLines));
 }
