@@ -709,6 +709,14 @@ function parseThin(bytes, opts) {
         image.metadata.chainedFixups.importsComplete = false;
         image.metadata.chainedFixups.bindingSitesComplete = false;
         image.metadata.chainedFixups.partialReason ||= 'source-cache-budget';
+      } else {
+        image.metadata.chainedFixups = {
+          complete: false,
+          symbolsComplete: false,
+          importsComplete: false,
+          bindingSitesComplete: false,
+          partialReason: 'source-cache-budget',
+        };
       }
     }
     runOptionalCacheBounded(

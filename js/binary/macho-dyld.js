@@ -6,7 +6,7 @@ import { authoritativeDyldSharedCacheBase } from '../apple/dyld-cache.js';
 import { Unzlib } from '../vendor/fflate.js';
 
 const MAX_COMPRESSED_SYMBOL_POOL_BYTES = 16 * 1024 * 1024;
-const COMPRESSED_SYMBOL_CHUNK_BYTES = 4096;
+const COMPRESSED_SYMBOL_CHUNK_BYTES = 1024;
 
 function isValidZlibHeader(bytes) {
   if (!bytes || bytes.length < 2) return false;
@@ -60,10 +60,14 @@ function decompressChainedSymbolPool(compressed, maxBytes) {
   }
   const out = new Uint8Array(total);
   let pos = 0;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    chunks[i] = null;
+    if (!chunk) continue;
     out.set(chunk, pos);
     pos += chunk.length;
   }
+  chunks.length = 0;
   return { bytes: out, reason: null };
 }
 
@@ -729,6 +733,13 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
       budget.warn('chained-fixups compressed symbol pool exceeded metadata input budget; results are partial');
       return null;
     }
+    const maxDecompressedBytes = Math.min(MAX_COMPRESSED_SYMBOL_POOL_BYTES, budget.remaining('estimatedHeapBytes'));
+    if (!Number.isSafeInteger(maxDecompressedBytes) || maxDecompressedBytes <= 0) {
+      status.complete = false; status.symbolsComplete = false; status.importsComplete = false; status.bindingSitesComplete = false;
+      status.partialReason = 'compressed-symbol-pool';
+      budget.warn('chained-fixups compressed symbol pool exceeded metadata heap budget before decompression; results are partial');
+      return null;
+    }
     const compressed = typeof r.slice === 'function'
       ? r.slice(stringsBase, compressedLen)
       : (r.bytes instanceof Uint8Array
@@ -738,7 +749,6 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
             for (let j = 0; j < compressedLen; j++) tmp[j] = r.u8(stringsBase + j);
             return tmp;
           })());
-    const maxDecompressedBytes = Math.min(MAX_COMPRESSED_SYMBOL_POOL_BYTES, budget.remaining('estimatedHeapBytes'));
     const decompressed = decompressChainedSymbolPool(compressed, maxDecompressedBytes);
     if (!decompressed.bytes) {
       status.complete = false; status.symbolsComplete = false; status.importsComplete = false; status.bindingSitesComplete = false;
