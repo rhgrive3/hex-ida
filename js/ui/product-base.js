@@ -1448,11 +1448,11 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   const s = screen(text('調べる', 'Investigate'), {
     id: 'investigate',
   });
-  const hero = card(text('調査対象', 'Search target'), { className: 'ui-investigate-hero' });
+  const hero = card(null, { className: 'ui-investigate-hero' });
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('例：経験値が増える場所', 'e.g. where XP increases');
+  input.placeholder = text('例：経験値が増える場所', 'e.g. XP gain');
   input.setAttribute('aria-label', text('調査対象', 'Search target'));
   plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
@@ -1587,13 +1587,10 @@ if (app.store?.get?.('fileInfo')) {
 }
 
   if (app.store?.get?.('fileInfo')) {
-    const overview = h('div', 'ui-list');
-    overview.append(listRow({
-      icon: 'results',
-      title: text('ファイル全体を自動解析', 'Analyse the whole file'),
-      subtitle: text('候補をまとめて探す', 'Find likely places in one pass'),
+    const overview = uiButton(text('ファイル全体を自動解析', 'Analyse the whole file'), {
+      cls: 'ui-secondary-action ui-investigate-all', icon: 'results',
       onClick: () => requireFile(app, () => app.openOverview()),
-    }));
+    });
     s.body.append(overview);
   }
 
@@ -1995,8 +1992,8 @@ function getClassEntities(app) {
         ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)')
         : text('Objective-C クラス', 'Objective-C Class')];
       if (swiftBridge && swiftBridge !== strName) metaParts.push(swiftBridge);
-      if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} methods`));
-      if (ivars) metaParts.push(text(`${ivars} フィールド`, `${ivars} fields`));
+      if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} method${methods === 1 ? '' : 's'}`));
+      if (ivars) metaParts.push(text(`${ivars} フィールド`, `${ivars} field${ivars === 1 ? '' : 's'}`));
       if (superName) metaParts.push(text(`${superName} を継承`, `extends ${superName}`));
       items.push({
         name: strName,
@@ -2025,8 +2022,8 @@ function getClassEntities(app) {
       const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
       const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
       const metaParts = [kindLabel];
-      if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} methods`));
-      if (fields) metaParts.push(text(`${fields} フィールド`, `${fields} fields`));
+      if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} method${methods === 1 ? '' : 's'}`));
+      if (fields) metaParts.push(text(`${fields} フィールド`, `${fields} field${fields === 1 ? '' : 's'}`));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
@@ -2083,7 +2080,7 @@ function getClassEntities(app) {
     seen.add('cxx:' + name);
     const metaParts = [text('C++ クラス (RTTI)', 'C++ Class (RTTI)')];
     const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
-    if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} methods`));
+    if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} method${mCount === 1 ? '' : 's'}`));
     const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
     if (vtableAddr != null) metaParts.push('vtable ' + addressText(vtableAddr));
     items.push({
@@ -2126,8 +2123,8 @@ function getClassEntities(app) {
               ? text('IL2CPP 型', 'IL2CPP Type')
               : text('C++ クラス', 'C++ Class');
         const metaParts = [label];
-        if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} methods`));
-        if (fCount) metaParts.push(text(`${fCount} フィールド`, `${fCount} fields`));
+        if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} method${mCount === 1 ? '' : 's'}`));
+        if (fCount) metaParts.push(text(`${fCount} フィールド`, `${fCount} field${fCount === 1 ? '' : 's'}`));
         items.push({
           name: String(name),
           normalizedName: String(name).toLowerCase(),
@@ -5083,7 +5080,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const row = h('div', 'ui-entry-path');
           row.append(h('span', 'ui-entry-kind', ja() ? path.ja : path.en));
           path.nodes.forEach((node, index) => {
-
             const isSelf = node === addr;
             const step = uiButton(functionName(app, node), { cls: 'ui-secondary-action ui-entry-step' + (isSelf ? ' is-self' : '') });
             if (!isSelf) step.addEventListener('click', () => openAddressTarget(app, router, node));
@@ -5776,9 +5772,12 @@ function renderDiff(app,router,routeContext = {}) {
       catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     if (!state) {
-      host.append(emptyState(text('比較するファイル', 'Comparison file'),
-        text('同じ CPU 向けのファイルを選んでください。', 'Choose a file for the same CPU.'),
-        controls, { icon: 'diff' }));
+      const file = app.store.get('fileInfo');
+      const arch = app.store.get('architecture');
+      const cpu = arch && arch !== 'unknown' ? arch : text('同じ CPU', 'the same CPU');
+      host.append(emptyState(file.name || text('比較するファイル', 'Comparison file'),
+        text(`${cpu} 向けのファイルを選んでください。`, `Choose a file for ${cpu}.`),
+        controls, { icon: 'exchange' }));
       return;
     }
     host.append(controls);
@@ -5912,7 +5911,7 @@ function decompileNotice(res) {
   summary.append(h('span', 'ui-decompile-notice-text', summaryText));
   if (partial || warnings.length || fallback) {
     const compact = h('span', 'ui-notice-compact', warnings.length
-      ? text(`注意 ${warnings.length}`, `! ${warnings.length}`)
+      ? text(`注意 ${warnings.length}`, `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`)
       : partial ? text('一部', 'Partial') : text('簡易', 'Basic'));
     compact.setAttribute('aria-hidden', 'true');
     summary.append(compact);
@@ -6615,7 +6614,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const narrow = globalThis.matchMedia?.('(max-width: 599px)');
   const setPlaceholder = () => {
     input.placeholder = narrow?.matches
-      ? text('検索・アドレス（? で AI）', 'Search, address, ? AI')
+      ? text('検索', 'Search')
       : text('検索・アドレス・> コマンド・? AIに質問', 'Search, address, > command, ? ask AI');
   };
   setPlaceholder();

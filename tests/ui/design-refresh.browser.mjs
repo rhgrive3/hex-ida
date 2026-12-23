@@ -126,6 +126,30 @@ if (!pw) {
         assert.equal(lines, 1);
       });
 
+      if (name === 'phone') {
+        await check('REG-UI-QUICK-WRAP: long lines can be wrapped directly on a phone', async () => {
+          const button = page.locator('.ui-code-toolbar .ui-quick-wrap');
+          const code = page.locator('.ui-pseudocode').first();
+          await button.click();
+          assert.equal(await button.getAttribute('aria-pressed'), 'true');
+          assert.ok(await code.evaluate(n => n.classList.contains('wrap') && n.scrollWidth <= n.clientWidth + 1));
+          await button.click();
+          assert.equal(await button.getAttribute('aria-pressed'), 'false');
+        });
+        await check('REG-UI-RESULT-SIZE: the run button fits above the phone navigation', async () => {
+          await page.setViewportSize({ width: 320, height: 667 });
+          try {
+            await go('/results');
+            const run = page.locator('[data-screen="results"] .ui-primary-action');
+            await run.waitFor();
+            assert.ok(await run.evaluate(n => {
+              const r = n.getBoundingClientRect();
+              return n.contains(document.elementFromPoint(r.left + r.width / 2, r.bottom - 4));
+            }));
+          } finally { await page.setViewportSize({ width, height }); }
+        });
+      }
+
       await check(`${name}: REG-UI-DESIGN-CODE-CONTRAST: explanations and addresses are readable (WCAG AA)`, async () => {
         await go(`/code/${fn}`);
         await page.locator('#rows .row .c-note').nth(3).waitFor();
@@ -154,7 +178,18 @@ if (!pw) {
           return { cut: title.scrollWidth - title.clientWidth, right: close.right, limit: n.getBoundingClientRect().right };
         });
         assert.ok(fit.cut <= 1 && fit.right <= fit.limit + 1 && fit.right <= width, JSON.stringify(fit));
+        // REG-UI-COMPOSER: a late update used to cover the phone input.
+        const reachable = await page.locator('.ai-panel .ai-input').evaluate(input => {
+          const strip = window.__app._ensureAutoAnalysisStatusDom();
+          const hidden = strip.hidden;
+          try {
+            strip.hidden = false;
+            const box = input.getBoundingClientRect();
+            return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === input;
+          } finally { strip.hidden = hidden; }
+        });
         await head.locator(':scope > :last-child').click();
+        assert.ok(reachable, 'the index status must not intercept the composer');
       });
 
       await check(`${name}: REG-UI-LIST-SCROLL: scrolling retains overlapping rows and focus`, async () => {

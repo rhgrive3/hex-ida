@@ -198,11 +198,13 @@ async function main() {
       const page = await context.newPage();
       await page.goto(baseUrl, { waitUntil: 'load', timeout: 60000 });
       await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 10000 });
-      // A fresh profile opens the guide after load. Finish that interaction
-      // before the guide can take focus from the separate keyboard audit.
+      await audit(page, `${label}/start`);
+      await page.locator('#btn-guide').click();
       await page.locator('#overlays .sheet:not(.parked) .guide').waitFor({ state: 'visible' });
-      await audit(page, `${label}/investigate`);
+      await audit(page, `${label}/guide`);
       await page.evaluate(async () => (await import('/js/ui.js')).closeAllSheets());
+      await page.evaluate(() => window.__hexUi.router.navigate('/investigate'));
+      await audit(page, `${label}/investigate`);
       await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
       await page.waitForTimeout(80);
       await audit(page, `${label}/explorer`);

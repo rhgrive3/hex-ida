@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { ProductRouter } from '../js/ui/router.js';
 import { ROUTES } from '../js/ui/registry.js';
 import { VirtualList, listRow, uiButton } from '../js/ui/primitives.js';
-import { safeNonNegativeBigInt, syncRouteNavigation } from '../js/ui/product-base.js';
+import { openDataOrXrefTarget, safeNonNegativeBigInt, syncRouteNavigation } from '../js/ui/product-base.js';
 import { renderProductResultsRoute } from '../js/ui/product-results.js';
 import { installCanonicalProductEvidence } from '../js/ui/product-evidence-hardened.js';
 import { createAnalysisSnapshot } from '../js/analysis/query/snapshot.js';
@@ -550,17 +550,38 @@ test('[T3-04, T3-07, T3-08, T3-11, T3-15, T3-16, T3-17] targeted source invarian
 
   // T3-07 & T3-08 & T3-11: product-hardened uses safeNonNegativeBigInt and checks overviewDisposed
   assert.ok(hardenedSrc.includes('const target = safeNonNegativeBigInt(claim.address);'));
-  assert.ok(hardenedSrc.includes('onClick:bigAddr != null ? () => router.navigate(`/code/${bigAddr.toString()}`) : null'));
+  // Strings now share the data/xref resolver. Keep the address guard at
+  // the row boundary and check the actual fallback destination below.
+  assert.ok(hardenedSrc.includes('const bigAddr = safeNonNegativeBigInt(item.addr);'));
+  assert.ok(hardenedSrc.includes('onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null'));
   assert.ok(hardenedSrc.includes('if (overviewDisposed || signal?.aborted) return;'));
-  assert.ok(hardenedSrc.includes('if (!overviewDisposed && !signal?.aborted)'));
+  assert.ok(hardenedSrc.includes('if (!overviewDisposed && !localController.signal.aborted && !signal?.aborted)'));
 
-  // T3-15: omnibox input clears stale DOM and aria-activedescendant
-  assert.ok(baseSrc.includes("input.removeAttribute('aria-activedescendant');\n    refreshHint();"));
+  // T3-15: stale suggestions stay visible while the replacement is loading.
+  // The old selection must be cleared immediately, before the debounce.
+  assert.ok(baseSrc.includes('if (!results.hidden && dropdownItems.length) markResultsStale();'));
+  const stale = baseSrc.slice(baseSrc.indexOf('const markResultsStale ='), baseSrc.indexOf('const clearResultsStale ='));
+  assert.ok(stale.includes('activeIndex = -1;'));
+  assert.ok(stale.includes("results.dataset.stale = 'true';"));
+  assert.ok(stale.includes("row.setAttribute('aria-selected', 'false')"));
+  assert.ok(stale.includes("input.removeAttribute('aria-activedescendant');"));
 
   // T3-16: onLanguageChanged re-renders unbound /code/:address deep link
   assert.ok(baseSrc.includes('const isUnboundCodeDeepLink ='));
 
   // T3-17: renderExplorer disposes virtual list before loadingState/errorState
   assert.ok(baseSrc.includes("virtual?.dispose(); virtual = null;\n      content.replaceChildren(loadingState(text('索引を検索しています…'"));
-  assert.ok(baseSrc.includes("virtual?.dispose(); virtual = null;\n      content.replaceChildren(loadingState(text('文字列を集めています…'"));
+  assert.ok(baseSrc.includes("virtual?.dispose(); virtual = null;\n      const loadingEl = loadingState(text('文字列を集めています…', 'Collecting strings…'));\n      content.replaceChildren(loadingEl);"));
+});
+
+test('[T3-08] an unreferenced mapped string opens its exact address, including zero', async () => {
+  for (const vmAddr of [0n, 0x20000000000001n]) {
+    const paths = [];
+    const router = { navigate(path) { paths.push(path); return true; } };
+    const region = { vmAddr, size: 16n };
+    await openDataOrXrefTarget({}, router, vmAddr, { region, label: 'sample' });
+    assert.deepEqual(paths, ['/code/' + vmAddr.toString()]);
+    await openDataOrXrefTarget({}, router, safeNonNegativeBigInt('-1'), { region });
+    assert.equal(paths.length, 1);
+  }
 });

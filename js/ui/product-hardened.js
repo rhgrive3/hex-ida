@@ -508,10 +508,14 @@ function indexSummary(app) {
       }
       rows.push({ title, meta });
     }
-    const signature = JSON.stringify(rows);
+    const file = app.store?.get?.('fileInfo');
+    const architecture = app.store?.get?.('architecture');
+    const signature = JSON.stringify([file?.name, file?.format, architecture, rows]);
     if (signature === last) return;
     last = signature;
-    const c = card(text('ファイルの索引', 'File index'));
+    const c = card(file?.name || text('ファイルの索引', 'File index'), {
+      subtitle: file?.name ? [file.format, architecture].filter(Boolean).join(' · ') : '',
+    });
     for (const row of rows) c.body.append(listRow(row));
     root.replaceChildren(c.root);
   };
@@ -566,7 +570,10 @@ function openClaimCode(app, router, site) {
 }
 
 function claimPlace(app, claim, site) {
-  if (site) return `${currentFunctionName(app, site.functionStart)} · ${addressText(site.address)}`;
+  if (site) {
+    const at = site.address === site.functionStart ? text('関数', 'Function') : text('命令', 'Instruction');
+    return `${currentFunctionName(app, site.functionStart)} · ${at} ${addressText(site.address)}`;
+  }
   return claim.address != null ? addressText(claim.address) : '';
 }
 
@@ -610,7 +617,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }
         const site = claimCodeSite(app, claim);
         const c = card(claimTitle(claim), { subtitle:claimPlace(app, claim, site) });
-        c.body.append(listRow({ title:text('判定', 'Verdict'), badge:evidenceBadge(verdictBadge(claim.verdict)) }));
+        c.root.classList.add('ui-finding-detail');
+        const verdict = evidenceBadge(verdictBadge(claim.verdict));
+        c.root.prepend(verdict);
         const actions = h('div', 'ui-actions');
         // A claim about data (a string, a table) has no function to open;
         // show its bytes instead of a made-up sub_<address> function.
@@ -654,11 +663,12 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           });
           actions.append(investigate);
         }
-        actions.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
+        s.head.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
         c.body.append(actions);
         if (claim.summary) c.body.append(h('p', 'ui-lead', String(claim.summary)));
         const reasons = claimReasons(claim);
         if (reasons.length) {
+          c.body.append(h('h3', 'ui-section-heading', text('判定の根拠', 'Evidence')));
           const why = h('ul', 'ui-reason-list');
           for (const reason of reasons) why.append(h('li', 'ui-lead', reason));
           c.body.append(why);
@@ -687,8 +697,8 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           disposables.push(index);
           host.replaceChildren(index.root, emptyState(
             text('目的別の解析', 'Goal analysis'),
-            text('HPや攻撃力などの手がかりを探します。', 'Look for goals such as HP and attack.'),
-            run, { icon:'results' },
+            text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
+            run, { icon:'investigate' },
           ));
         }
         return;

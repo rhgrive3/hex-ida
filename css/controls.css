@@ -52,7 +52,7 @@
 
 @media (hover: hover) {
   .product-ui-ready :is(.ui-secondary-action, .ui-icon-action):hover:not(:disabled, [aria-pressed="true"], [aria-checked="true"]),
-  .empty .btn-secondary:hover { border-color: var(--ui-text); background-color: var(--ui-surface); }
+  .product-ui-ready .ui-secondary-action:focus-visible { border-color: var(--ui-text); background-color: var(--ui-surface); }
   .product-ui-ready .ui-primary-action:hover:not(:disabled) { background-color: color-mix(in srgb, var(--hex-solid) 89%, var(--hex-solid-text)); }
 }
 /* Chosen: a line under it, as on a tab. */
@@ -200,9 +200,9 @@
 }
 
 /* ── lists and headings ────────────────────────────────────────────────── */
-.product-ui-ready .ui-list-row-icon { color: var(--ui-text-muted); }
+.product-ui-ready .ui-list-row-icon { color: var(--ui-accent); }
 .product-ui-ready .ui-list-row-subtitle { font-variant-numeric: tabular-nums; }
-.product-ui-ready .ui-explorer-content .ui-list-row-subtitle { font-family: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace; }
+.product-ui-ready .ui-screen:not([data-scope="classes"]) .ui-explorer-content .ui-list-row-subtitle { font-family: var(--ui-mono); }
 .product-ui-ready .ui-section-heading { align-items: center; }
 .product-ui-ready .ui-section-heading::after { content: ""; flex: 1 1 24px; order: 1; height: 1px; background: var(--ui-border); }
 .product-ui-ready .ui-section-heading > span { order: 2; }
@@ -247,13 +247,12 @@
 
 /* Investigation search and presets */
 .product-ui-ready .ui-investigate-hero { border: 0; padding: 0; background: transparent; }
-.product-ui-ready .ui-investigate-hero > .ui-card-title { display: none; }
 .product-ui-ready .ui-investigate-hero .ui-goal-form {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 6px 6px 6px 16px;
-  border: 1px solid var(--control-line);
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 46%, var(--ui-border));
   border-radius: var(--ui-radius-lg);
   background: var(--ui-surface);
   color: var(--ui-text-muted);
@@ -440,7 +439,6 @@
 .product-ui-ready .ui-investigate-hero .ui-purpose-chip { justify-content: flex-start; min-height: 54px; gap: 12px; }
 .product-ui-ready .ui-purpose-chip > svg { flex: none; color: var(--ui-accent); }
 .product-ui-ready .ui-purpose-chip::after { margin-left: auto; }
-.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip)::after { opacity: 1; transform: none; }
 .product-ui-ready .ui-investigate-hero .ui-suggestion:hover { background: var(--ui-accent-soft); }
 .product-ui-ready .ui-explorer-filter-chip[aria-pressed="true"],
 .product-ui-ready .ui-segment-option[aria-checked="true"] {
@@ -456,5 +454,50 @@
   border: 1px solid var(--control-line);
 }
 .product-ui-ready .ui-function-list-head .ui-function-filter { font-size: .8125rem; }
-.product-ui-ready .ui-explorer-content .ui-list-row-subtitle { font-family: var(--ui-mono); }
-.product-ui-ready .ui-list-row-icon { color: var(--ui-accent); }
+
+/* Keep the file and its measured counts together, including partial results. */
+.product-ui-ready .auto-index > .ui-card {
+  border-color: var(--hex-ink-line);
+  background: var(--hex-ink-2);
+  color: var(--hex-ink-text);
+}
+.product-ui-ready .auto-index .ui-card-title { font-family: var(--ui-mono); overflow-wrap: anywhere; }
+.product-ui-ready .auto-index .ui-card-subtitle { margin-top: 4px; font-size: var(--ui-font-sm); color: var(--hex-ink-muted); }
+.product-ui-ready .auto-index .ui-card-body { border: 0; border-radius: 0; background: var(--hex-ink-line); }
+.product-ui-ready .auto-index .ui-card-body > .ui-list-row { padding: 12px; background: var(--hex-ink-2); }
+.product-ui-ready .auto-index .ui-list-row-meta { color: var(--hex-ink-text); font-family: var(--ui-mono); max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.product-ui-ready .auto-index .ui-list-row-title { color: var(--hex-ink-muted); }
+.product-ui-ready .ui-screen[data-screen="diff"] .ui-state-title { font-family: var(--ui-mono); max-width: 100%; overflow-wrap: anywhere; }
+
+/* Example queries are shortcuts, while the icon grid is the full set. */
+.product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions {
+  margin-top: 6px;
+  border: 0;
+  background: transparent;
+  gap: 8px;
+}
+.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip) {
+  padding-inline: 6px;
+  background: transparent;
+  color: var(--ui-accent-strong);
+  justify-content: flex-start;
+}
+.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip)::after { opacity: 1; background: currentColor; width: 13px; transform: rotate(-45deg); }
+.product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip):hover { text-decoration: underline; text-underline-offset: 4px; }
+.product-ui-ready .ui-mission-card { padding-inline: 0; border: 0; border-block: 1px solid var(--ui-border); border-radius: 0; background: transparent; }
+.product-ui-ready .ui-mission-card .ui-mission-steps { gap: 4px; border: 0; background: transparent; }
+.product-ui-ready .ui-mission-card .ui-mission-step { background: transparent; padding: 4px; box-shadow: none; }
+.product-ui-ready .ui-mission-card .ui-mission-mark { width: 22px; height: 22px; background: var(--ui-surface-3); color: var(--ui-text-muted); }
+.product-ui-ready .ui-mission-card .is-next .ui-mission-mark { color: var(--hex-solid-text); background: var(--hex-solid); }
+.product-ui-ready .ui-mission-card .is-done .ui-mission-mark { background: color-mix(in srgb, var(--ui-confirmed) 10%, var(--ui-bg)); color: var(--ui-confirmed); }
+.product-ui-ready .ui-investigate-all { color: var(--ui-accent-strong); }
+.product-ui-ready .ui-screen[data-screen="investigate"] .ui-section-heading { margin-top: 18px; }
+.product-ui-ready .ui-screen[data-screen="investigate"] .ui-mission-card { margin-top: 24px; }
+
+.product-ui-ready .ui-code-toolbar > .ui-quick-wrap { display: none; }
+.product-ui-ready .ui-finding-detail > .evidence-badge { float: right; margin-left: 8px; }
+.product-ui-ready .ui-finding-detail > .ui-card-subtitle { clear: both; font: 14px/1.6 var(--ui-mono); overflow-wrap: anywhere; }
+.product-ui-ready .ui-finding-detail .ui-actions { margin-block: 16px 24px; }
+.product-ui-ready .ui-finding-detail .ui-reason-list { gap: 12px; }
+.product-ui-ready .ui-finding-detail .ui-reason-list > li::before { width: 5px; height: 5px; border-radius: 50%; }
+.product-ui-ready .ui-screen[data-screen="finding"] .ui-screen-head > button { flex: none; }

@@ -61,6 +61,10 @@ async function pseudocode(page, name) {
   await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
 }
 
+// The sample now prints a temporary and a separate store. Verify the
+// calculation and the store, then the exact selected instruction, in both views.
+const store = /a1\[8\]\s*=\s*v2;/;
+const calculation = /v2\s*=\s*a1\[8\]\s*-\s*a2\s*\*\s*a1\[9\];/;
 async function findings() {
   for (const [name, width, height] of [['phone', 393, 852], ['desktop', 1440, 900]]) {
     const { page, errors, close } = await open(width, height);
@@ -84,7 +88,8 @@ async function findings() {
     const verified = () => page.evaluate(() => window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
     const atUpdate = async () => {
       await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
-      await page.locator('.ui-pseudocode-line.selected').filter({ hasText: '-=' }).waitFor();
+      await line(page, calculation).waitFor();
+      await page.locator('.ui-pseudocode-line.selected').filter({ hasText: store }).waitFor();
     };
     await check(`${name}: REG-FINDING-TO-CODE: a field result opens the instruction that changes it`, async () => {
       await run();
@@ -144,23 +149,29 @@ async function columns() {
     assert.equal(await list.locator('[aria-current="true"]').innerText(), '_apply_damage');
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: a pseudo-C line marks its instructions', async () => {
-    await line(page, '-=').click();
+    await line(page, calculation).waitFor();
+    await line(page, store).click();
     await page.locator('.ui-asm-row.selected').first().waitFor();
     assert.ok((await selectedInstructions(page)).includes('1000004ac'));
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: an instruction marks its pseudo-C line and keeps the keyboard', async () => {
     const top = () => page.locator('.ui-route-host').evaluate((n) => n.scrollTop);
     const before = await top();
-    const row = pane.locator('.ui-asm-row').filter({ hasText: '1000004B0' });
-    await row.locator('.asm-addr').click();
-    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: 'if' }).waitFor();
+    // The source map now assigns the condition to b.gt, after cmp.
+    const branch = pane.locator('.ui-asm-row').filter({ hasText: '1000004B4' });
+    await branch.locator('.asm-addr').click();
+    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: /if\s*\(\s*v2 > 0/ }).waitFor();
+    assert.ok((await selectedInstructions(page)).includes('1000004b4'));
+    await page.keyboard.press('ArrowUp');
+    assert.match(await page.evaluate(() => document.activeElement.textContent), /^1000004B0/);
+    await page.keyboard.press('Enter');
     assert.ok((await selectedInstructions(page)).includes('1000004b0'));
     assert.equal(await top(), before, 'a line that is already visible does not move the screen');
     await page.waitForFunction(() => document.activeElement?.classList.contains('ui-asm-row'));
     await page.keyboard.press('ArrowUp');
     assert.match(await page.evaluate(() => document.activeElement.textContent), /^1000004AC/);
     await page.keyboard.press('Enter');
-    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: '-=' }).waitFor();
+    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: store }).waitFor();
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: a branch target stays in the pane, a call opens its function', async () => {
     await pane.locator('.asm-target').filter({ hasText: '1000004C4' }).click();

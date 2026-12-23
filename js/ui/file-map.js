@@ -13,7 +13,7 @@
 import { h } from './primitives.js';
 
 const REDRAW_DELAY = 250;
-const COLORS = { named: ['#5263ba', '#435093'], unnamed: ['#303956', '#252c45'], gap: '#141927', current: '#aabeff', mark: '#f5b942' };
+const COLORS = { named: ['#5263ba', '#435093'], unnamed: ['#303956', '#252c45'], gap: '#141927', current: '#5cf2c0', mark: '#f5b942' };
 
 /** @param {ArrayLike<bigint>} starts sorted @param {bigint} address */
 export function floorIndex(starts, address) {

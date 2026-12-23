@@ -553,7 +553,8 @@ export class App {
           if (this._lifecycleController?.signal?.aborted) return;
           startupRestore.then((restored) => {
             if (this._lifecycleController?.signal?.aborted) return;
-            if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')) showWelcome(this);
+            if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')
+                && !uiRoot()?.querySelector?.('.welcome-sheet')) showWelcome(this);
           }).catch(() => {});
         }, 300);
       };
@@ -1135,6 +1136,7 @@ export class App {
     if (!info) {
       this.dom.name.textContent = t('app.noFile');
       this.dom.sub.textContent = t('app.noFileSub');
+      this.dom.name.title = '';
       this.dom.stLeft.textContent = '';
       this.dom.stRight.textContent = '';
       this.dom.addrCur.textContent = '—';
@@ -1150,7 +1152,9 @@ export class App {
     // names for a file that is not an executable; show them in plain words.
     const formatText = info.format === 'Raw binary' ? pick('生バイナリ（形式不明）', 'Raw binary') : info.format;
     const archText = arch === 'unknown' && info.format === 'Raw binary' ? '' : arch;
-    this.dom.sub.textContent = [formatText, archText, sizeText(info.size)].filter(Boolean).join(' · ');
+    const detail = [formatText, archText, sizeText(info.size)].filter(Boolean).join(' · ');
+    this.dom.name.title = [info.name, detail].join(' · ');
+    this.dom.sub.textContent = detail;
 
     if (region) {
       this.dom.addrRegion.textContent = region.id === 'raw' && region.name === 'Whole file (raw)'
@@ -2222,7 +2226,7 @@ export class App {
 
     const kicker = document.createElement('span');
     kicker.className = 'auto-hud-kicker';
-    kicker.textContent = pick('索引', 'Index');
+    kicker.textContent = pick('バックグラウンド', 'Background');
 
     const textEl = document.createElement('span');
     textEl.id = 'st-auto-text';

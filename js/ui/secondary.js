@@ -395,6 +395,7 @@ function renderLearn(app, router, route) {
 
   const s = screen(pick('学ぶ', 'Learn'), {
     id: 'learn',
+    subtitle: pick('', 'Lessons in Japanese'),
   });
   const progress = loadProgress();
   const done = CHAPTERS.filter((c) => progress[c.id]).length;

@@ -36,6 +36,11 @@ The persistent navigation has four entries only (`PRIMARY_NAV` in
 3. **索引 / Explorer** (`/explorer/functions`) — entity browsing/search.
 4. **結果 / Results** (`/results`) — revisit conclusions and evidence.
 
+The empty Code screen offers Open and Sample immediately. The guide opens
+from the link below them or on an explicit replay request in Settings.
+When moving through the index, rows shared by successive viewports keep their
+DOM nodes and focus. Search waits for IME composition to finish.
+
 The four entries live in the chrome row as compact tabs from 900px up, and are
 pinned to the bottom of the viewport below that. There is no left navigation
 rail: the width it would reserve belongs to the code (see Desktop for the
@@ -342,8 +347,9 @@ themes; whatever is inside reads the ordinary tokens.
 
 - Flat surfaces divided by hairlines. Neighbours that belong together (an
   address's actions, a pane's toolbar, the goals, the steps) share one outline.
-- Solid is the main action of the screen and nothing else. The one a screen is
-  about carries an arrow in a cell of its own.
+- A solid fill identifies the primary action. File and sample buttons pair a
+  leading icon with the verb. Example queries appear as text links above
+  the grid of investigation goals.
 - What is current, open or chosen has a line of the signal colour under it.
 - No shadows, glows or gradients on controls. Icons stand only where they are
   read faster than the word.

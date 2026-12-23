@@ -32,7 +32,7 @@ const C_TOKEN_CLASS = ['tok-cmt', 'tok-str', 'tok-pp', 'tok-num', 'tok-kw', 'tok
 const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$/;
 
 // The legend stays outside <pre> so Copy and line navigation still use C.
-export function createReadingControls(text, code, redraw) {
+export function createReadingControls(text, code, redraw, { quickWrap = false } = {}) {
   const hint = h('div', 'ui-hint ui-reading-hint');
   for (const [word, label] of [
     ['let', text('変数を用意', 'declare a variable')],
@@ -55,6 +55,7 @@ export function createReadingControls(text, code, redraw) {
     const enabled = hint.hidden ? wraps.c : wraps.reading;
     code.classList.toggle('wrap', enabled);
     wrap.setAttribute('aria-pressed', String(enabled));
+    shortcut?.setAttribute('aria-pressed', String(enabled));
   };
   const wrap = uiButton(text('折り返し', 'Wrap'), {
     cls: 'ui-secondary-action', pressed: false,
@@ -64,6 +65,11 @@ export function createReadingControls(text, code, redraw) {
       updateWrap();
     },
   });
+  // The compact toolbar and the display menu share the same wrap preference.
+  const shortcut = quickWrap ? uiButton('', {
+    cls: 'ui-secondary-action ui-quick-wrap', icon: 'wrap', iconOnly: true,
+    ariaLabel: text('折り返し', 'Wrap'), pressed: false, onClick: () => wrap.click(),
+  }) : null;
   const button = uiButton(text('JS風に読む', 'JS-style view'), {
     cls: 'ui-secondary-action', pressed: false,
     onClick: () => {
@@ -73,7 +79,7 @@ export function createReadingControls(text, code, redraw) {
       redraw();
     },
   });
-  return { hint, button, wrap, get enabled() { return !hint.hidden; } };
+  return { hint, button, wrap, shortcut, get enabled() { return !hint.hidden; } };
 }
 
 /** @param {any} row @param {any} content @param {any} [opts] */
@@ -1411,7 +1417,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         return typeof c === 'string' ? c : decompiledText(c);
       })()), userVarNames);
 
-  const reading = createReadingControls(text, code, () => renderReading?.());
+  const reading = createReadingControls(text, code, () => renderReading?.(), { quickWrap: options.hostViewMenu });
+  if (reading.shortcut) controls.append(reading.shortcut);
   let renderReading = null;
   addViewToggle(reading.wrap);
   if (normalizedRawLines) {

@@ -25,7 +25,7 @@ function functionLabel(app, address) {
 }
 function verdictLabel(verdict) {
   if (verdict === VERDICT.CONFIRMED) return pick('確認済み', 'Confirmed');
-  if (verdict === VERDICT.LIKELY) return pick('ほぼ確実', 'Likely');
+  if (verdict === VERDICT.LIKELY) return pick('可能性が高い', 'Likely');
   if (verdict === VERDICT.AMBIGUOUS) return pick('候補あり', 'Ambiguous');
   return pick('未確認', 'Unverified');
 }
@@ -810,7 +810,7 @@ export function showOverview(app) {
           continue;
         }
         rows.append(tapRow(label, {
-          sub:address != null ? `${functionLabel(app, address)} · ${safeAddrHex(address)} · ${verdictLabel(verdict)}` : verdictLabel(verdict),
+          sub:address != null ? `${functionLabel(app, address)} · ${pick('関数', 'Function')} ${safeAddrHex(address)} · ${verdictLabel(verdict)}` : verdictLabel(verdict),
           right:address != null ? '›' : '',
           disabled:address == null,
           onTap:address != null ? () => openFunction(app, sheet, address, 'pseudocode') : null,

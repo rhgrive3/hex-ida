@@ -659,6 +659,8 @@
     border-bottom: 0;
   }
   .product-ui-ready .app:has(#empty:not([hidden])) .tb-sub { display: none; }
+  .product-ui-ready .titlebar .tb-title { flex-direction: column; align-items: flex-start; gap: 1px; }
+  .product-ui-ready .titlebar .tb-sub { max-width: 100%; font-size: 11px; }
   .product-ui-ready .titlebar .brand-lockup { order: -1; margin-right: 6px; }
   .product-ui-ready .app > .ui-product-chrome {
     grid-area: 1 / 1 / 2 / -1 !important;
