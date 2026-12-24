@@ -518,7 +518,7 @@ function indexSummary(app) {
     if (root.hidden) { last = ''; return; }
     if (staged.status === 'error' || Object.values(stages).some(stage => stage?.status === 'error')) {
       if (last !== 'error') root.replaceChildren(
-        h('p', 'ui-partial-note', text('索引の作成を完了できませんでした。', 'Indexing did not finish.')),
+        h('p', 'ui-partial-note', text('索引を作成できませんでした。コードと関数は閲覧できます。', 'Indexing failed. Code and functions are still available.')),
         uiButton(text('索引を再作成', 'Retry indexing'), {
           cls:'ui-secondary-action',
           onClick:() => app.retryIndexing(),

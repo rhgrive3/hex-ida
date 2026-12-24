@@ -83,7 +83,7 @@ function reasonText(result) {
 function confidenceMark(confidence) {
   const value = Number(confidence ?? 0);
   const count = value >= 0.85 ? 3 : value >= 0.6 ? 2 : value > 0 ? 1 : 0;
-  return count ? `${'★'.repeat(count)}${'☆'.repeat(3 - count)}` : '';
+  return ['', pick('確度 低', 'Low'), pick('確度 中', 'Medium'), pick('確度 高', 'High')][count];
 }
 
 export function currentFunctionAddr(app) {

@@ -53,7 +53,20 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
   openBtn.title = openLabel;
   const closeBtn = uiButton('×', { cls: 'ui-icon-action', ariaLabel: closeLabel, onClick: onClose });
   closeBtn.title = closeLabel;
-  head.append(h('strong', null, text('アセンブリ', 'Assembly')), openBtn, closeBtn);
+  // Short tablet viewports start at the adjacent code pane's line height.
+  // Readers can still choose full-size touch targets.
+  const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  let compact = touch && matchMedia('(max-height: 900px)').matches;
+  const spacing = uiButton(text('行間', 'Spacing'), { cls: 'ui-icon-action', onClick: () => {
+    compact = !compact;
+    spacing.setAttribute('aria-pressed', String(compact));
+    if (list) mountList();
+  } });
+  spacing.setAttribute('aria-label', text('行間を詰める', 'Compact rows'));
+  spacing.setAttribute('aria-pressed', String(compact));
+  head.append(h('strong', null, text('アセンブリ', 'Assembly')));
+  if (touch) head.append(spacing);
+  head.append(openBtn, closeBtn);
   const body = h('div', 'ui-asm-body');
   body.append(h('p', 'ui-hint', text('読み込み中…', 'Loading…')));
   root.append(head, body);
@@ -142,10 +155,28 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
       return;
     }
     indexByAddress = new Map(instructions.map((instruction, index) => [BigInt(instruction.address).toString(), index]));
-    list = new VirtualList({ items: instructions, rowHeight: rowHeightFor(-2), dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('命令', 'Instructions') });
-    body.replaceChildren(list.root);
-    mark([...marked], { reveal: true });
+    mountList();
   };
+
+  function mountList() {
+    const first = list ? Math.floor(list.root.scrollTop / list.rowHeight) : null;
+    list?.dispose();
+    const code = root.parentElement?.querySelector('.ui-pseudocode');
+    const line = code?.querySelector('.ui-pseudocode-line');
+    const rowHeight = compact && line ? Math.max(24, parseFloat(getComputedStyle(line).lineHeight) || 24) : rowHeightFor(-2);
+    if (compact && code) {
+      const inset = code.getBoundingClientRect().top - root.getBoundingClientRect().top;
+      if (inset >= 44 && inset <= 120) head.style.minHeight = inset + 'px';
+      body.style.paddingTop = getComputedStyle(code).paddingTop;
+    } else {
+      head.style.removeProperty('min-height');
+      body.style.removeProperty('padding-top');
+    }
+    list = new VirtualList({ items: instructions, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('命令', 'Instructions') });
+    body.replaceChildren(list.root);
+    mark([...marked], { reveal: first == null });
+    if (first != null) list.scrollToIndex(first, { align: 'nearest' });
+  }
 
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
     if (destroyed || started || root.offsetWidth <= 0) return;

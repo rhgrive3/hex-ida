@@ -205,6 +205,31 @@ if (!pw) {
         await page.emulateMedia({ colorScheme: 'light' });
       });
 
+      // #10172 N2/N3: nested sheets inherited browser buttons and the note
+      // forced both address values outside the narrow sheet.
+      await check(`${name}: REG-UI-10172-SHEETS: address values fit and the trail returns to its parent`, async () => {
+        const active = page.locator('.sheet:not(.parked)');
+        await page.evaluate(async fn => {
+          const { showAddressInfo } = await import('/js/panels-base.js');
+          showAddressInfo(window.__app, BigInt(fn));
+        }, fn);
+        await active.locator('.kv-row.with-note').first().waitFor();
+        const values = await active.locator('.kv-row.with-note .v').evaluateAll(nodes => nodes.map(v => {
+          const r = v.getBoundingClientRect(), body = v.closest('.sheet-body').getBoundingClientRect();
+          return /^0x/.test(v.textContent) && r.left >= body.left && r.right <= body.right && v.scrollWidth <= v.clientWidth + 1;
+        }));
+        assert.ok(values.length >= 2 && values.every(Boolean));
+        await active.locator('.sheet-done').click();
+        await page.evaluate(async () => (await import('/js/tools.js')).showPlugins(window.__app));
+        await active.getByText('URL から読み込む', { exact:true }).click();
+        const back = active.locator('.sheet-trail-link').first();
+        await back.waitFor();
+        assert.equal(await back.evaluate(button => getComputedStyle(button).borderTopWidth), '0px');
+        await back.click();
+        await active.getByText('URL から読み込む', { exact:true }).waitFor();
+        await active.locator('.sheet-done').click();
+      });
+
       await check(`${name}: REG-UI-10172-PATCH: a change has a single preview`, async () => {
         await page.evaluate(async fn => {
           const { showPatchEditor } = await import('/js/tools.js');
@@ -213,6 +238,9 @@ if (!pw) {
         const editor = page.locator('.sheet').filter({ has:page.locator('.patch-src') });
         try {
           await editor.locator('.patch-row:not(.patch-row-head)').first().waitFor();
+          const gutter = await editor.locator('.patch-src').evaluate(input =>
+            input.getBoundingClientRect().left - input.closest('.sheet-body').getBoundingClientRect().left);
+          assert.ok(gutter >= 12 && gutter <= 21, `#10172 N8: patch input inset ${gutter}`);
           assert.equal(await editor.locator('.patch-row-head').count(), 1);
           assert.equal(await editor.locator('.patch-row:not(.patch-row-head)').count(), 1);
         } finally { await editor.locator('.sheet-done').click(); }
@@ -245,8 +273,12 @@ if (!pw) {
               const root = document.querySelector('.hex-popover, .hex-modal, .hex-drawer');
               const active = root.querySelector('button[aria-pressed="true"]');
               const other = root.querySelector('button[aria-pressed="false"]');
+              const picker = root.querySelector('select.hex-format-picker,select.hex-recovery-picker');
+              const tabs = root.querySelector('.hex-export-tabs,.hex-recovery-tabs');
               return [
-                root.scrollWidth <= root.clientWidth + 1,
+                root.scrollWidth <= root.clientWidth + 1 && (!picker || (
+                  Boolean(picker.offsetWidth) !== Boolean(tabs.offsetWidth)
+                  && picker.value === (active.dataset.format || active.dataset.tab))),
                 getComputedStyle(active).backgroundColor !== getComputedStyle(other).backgroundColor,
                 !document.activeElement.className.includes('-close'),
                 [...root.querySelectorAll('.hex-recovery-segment-form > *')].every(n => n.offsetHeight >= 40),
@@ -306,6 +338,15 @@ if (!pw) {
         await go('/explorer/functions');
         await page.locator('.ui-explorer-content .ui-virtual-row').first().waitFor();
         assert.equal(await page.locator('.ui-route-host').evaluate(n => n.scrollTop), 0);
+      });
+
+      // #10172 N4: entry may map to the first expression far below the signature.
+      await check(`${name}: REG-UI-10172-ENTRY: a link from the prologue keeps the signature and tabs`, async () => {
+        await go(`/code/${fn}`);
+        await go(`/function/${fn}/pseudocode?addr=${fn}`);
+        await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+        await afterPaint();
+        assert.deepEqual(await page.evaluate(() => ['.ui-route-host', '.ui-pseudocode'].map(s => document.querySelector(s).scrollTop)), [0, 0]);
       });
 
       await check(`${name}: REG-UI-DESIGN-EVIDENCE-HEAD: every function tab keeps ☆ and •••`, async () => {
@@ -395,6 +436,12 @@ if (!pw) {
           await page.locator('#rows .row:visible').filter({ hasText: '100000490' }).locator('.c-mn').click();
           await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-mn')?.textContent === 'stp');
           assert.equal(await read(), first);
+          // #10172 N11: a repeated tap used to leave the hint covering the inspector.
+          await page.locator('#rows .row.sel .c-mn').first().tap();
+          const detailSheet = page.locator('.sheet:not(.parked)').filter({ has: page.locator('.detail') });
+          await detailSheet.waitFor();
+          assert.equal(await page.locator('.toast:visible').count(), 0);
+          await detailSheet.locator('.sheet-done').click();
           await go('/settings');
           assert.equal(await page.locator('#instruction-detail').isVisible(), false);
         });
@@ -698,6 +745,40 @@ if (!pw) {
         await go('/diff');
         await page.locator('[data-screen="diff"] .ui-empty-state').waitFor();
         assert.equal(await page.locator('[data-screen="diff"] .ui-empty-state .ui-primary-action').count(), 1);
+      });
+
+      // #10172 N6: a unique pair can be displayed together without turning
+      // unverified rows into matches. Duplicate names must remain separate.
+      await check(`${name}: REG-UI-10172-DIFF: comparison keeps ambiguous symbols separate`, async () => {
+        await page.evaluate(() => {
+          const a = window.__app;
+          a.savedDiff = a.getBinaryDiff;
+          const side = (address, name) => ({ address, name });
+          a.getBinaryDiff = () => ({ completeness:{ complete:false }, changes:[
+            { changeType:'unresolved', before:side(10, 'add3') }, { changeType:'unresolved', after:side(20, 'add3') },
+            { changeType:'unresolved', before:side(30, 'same') }, { changeType:'unresolved', after:side(40, 'same') },
+            { changeType:'unresolved', after:side(50, 'same') },
+            { changeType:'moved', before:side(60, 'sum'), after:side(70, 'sum'), confidence:1 },
+          ] });
+        });
+        try {
+          await go('/diff?test=compare');
+          const rows = page.locator('.ui-diff-line');
+          await rows.first().waitFor();
+          assert.equal(await rows.count(), 1);
+          assert.match(await rows.first().innerText(), /sum/);
+          await page.locator('.ui-diff-unresolved summary').click();
+          await rows.nth(4).waitFor();
+          assert.equal(await rows.count(), 5);
+          const pair = rows.filter({ hasText:'add3' });
+          assert.match(await pair.innerText(), /0x0*A → 0x0*14/i);
+          await pair.click();
+          await page.locator('.ui-diff-pair').waitFor();
+          assert.equal(await page.locator('.ui-diff-pair > div').count(), 2);
+          await page.locator('.sheet:not(.parked) .sheet-done').click();
+        } finally {
+          await page.evaluate(() => { const a = window.__app; a.getBinaryDiff = a.savedDiff; delete a.savedDiff; });
+        }
       });
 
       await check(`${name}: no horizontal page scroll and no page errors`, async () => {

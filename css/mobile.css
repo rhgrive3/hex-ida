@@ -229,6 +229,8 @@
   .product-ui-ready .ui-nav-item { min-height: var(--ui-touch); font-size: 10px; padding-inline: 2px; }
   .product-ui-ready .ui-nav-label { letter-spacing: -.01em; font-size: 9.5px; }
   .product-ui-ready .integrity-banner { padding-right: calc(72px + var(--ui-safe-right, 0px)); }
+  .product-ui-ready .integrity-banner-body { white-space: normal; }
+  .product-ui-ready .integrity-banner-close { border: none; border-radius: 50%; }
   .product-ui-ready .ui-delta-strip { padding-right: calc(72px + var(--ui-safe-right, 0px)); }
   .product-ui-ready .ui-route-host { padding-top: var(--ui-space-2); padding-right: calc(72px + var(--ui-safe-right)); padding-bottom: var(--ui-space-2); }
   .product-ui-ready .ui-code-route .statusbar { padding-bottom: 0; padding-right: 70px; }
@@ -502,7 +504,7 @@
 
 /* Keep the full command row for editing and the function workspace. */
 @media (max-width: 599px) and (orientation: portrait) {
-  .product-ui-ready .app:not(:has([data-screen="function"], .ui-chrome-undo:enabled, .ui-chrome-redo:enabled, .integrity-banner:not([hidden]))) {
+  .product-ui-ready .app:not(:has([data-screen="function"], .ui-chrome-undo:enabled, .ui-chrome-redo:enabled)) {
     --file-width: clamp(96px, 100vw - 212px, min(37vw, 196px));
     --phone-bar-height: 53px;
 
@@ -615,7 +617,7 @@
 /* REG-UI-LANDSCAPE-ROWS: Open alone cost a full row, leaving just
    2.4 instructions at 844×390 while the index was running. */
 @media (min-width: 500px) and (max-width: 899px) and (orientation: landscape) and (min-height: 321px) and (max-height: 480px) {
-  .product-ui-ready .app:not(:has([data-screen="function"], .integrity-banner:not([hidden]))) {
+  .product-ui-ready .app:not(:has([data-screen="function"])) {
     --landscape-file: calc(106px + var(--ui-safe-left));
     --landscape-bar: calc(50px + var(--ui-safe-top));
     & > .titlebar {
@@ -692,4 +694,36 @@
 @media (max-width: 359px) {
   .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-secondary-action { padding-inline: 3px; }
   .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar { padding-inline: 3px; }
+}
+
+@media (max-width: 699px) {
+  .product-ui-ready .sheet-body .kv-row.with-note { grid-template-columns: minmax(0, 1fr); }
+  .product-ui-ready .sheet-body .kv-row.with-note > .v { margin: 0; justify-self: start; text-align: start; color: var(--ui-text); font-size: 15px; font-weight: 600; }
+  .product-ui-ready .ui-delta-strip .ui-delta-btn:not(.ui-delta-dismiss) { display: none; }
+  .product-ui-ready .ui-delta-strip { flex-wrap: nowrap; padding-block: 0; }
+  .product-ui-ready .ui-delta-strip .ui-delta-dismiss { min-width: 44px; min-height: 44px; }
+  .product-ui-ready .ui-workspace-content .ui-decompiler-provenance .ui-pseudocode { max-height: max(180px, calc(var(--ui-visual-height, 100dvh) - 278px)); }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-head { height: auto; flex-shrink: 0; }
+}
+@media (max-width: 759px) {
+  .product-ui-ready .ui-data-global .ui-row-xrefs > :is(svg,.ui-xrefs-count) { display: block; }
+  .product-ui-ready .ui-data-global .ui-xrefs-text { display: none; }
+  .product-ui-ready .ui-explorer-content .ui-virtual-row .ui-data-global .ui-list-row-main { grid-template-columns: auto minmax(0, 1fr); }
+  .product-ui-ready .ui-data-global .ui-list-row-title { grid-column: 1 / -1; }
+  .product-ui-ready .ui-data-global .ui-data-region { grid-column: 2; }
+  .product-ui-ready .ui-data-global .ui-list-row-subtitle { grid-column: 1; }
+  .product-ui-ready .ui-explorer-content > .ui-explorer-more { margin-block: 8px; width: 100%; }
+}
+@media (max-width: 880px) {
+  .product-ui-ready .hex-popover .hex-recovery-tabs { display: none; }
+  .product-ui-ready .hex-popover .hex-recovery-picker { display: block; }
+}
+@media (min-width: 900px) and (max-width: 1279px) {
+  .product-ui-ready .addrbar .addr-search { display: none; }
+  .product-ui-ready .addrbar .addr-range { display: none; }
+  .product-ui-ready .app > .titlebar { width: 31cqi; }
+  .product-ui-ready .app > .ui-product-chrome { margin-left: 31cqi; }
+}
+@media (max-width: 500px) {
+  .product-ui-ready .sheet-body .kv-row:not(.with-note) { grid-template-columns: minmax(0, 1.15fr) minmax(0, 2fr); }
 }

@@ -5,6 +5,7 @@
  */
 
 import { recordFallback } from './core/wasm-telemetry.js';
+import { icon } from './ui/icons.js';
 import { t } from './i18n.js';
 import { uiRoot } from './ui-root.js';
 
@@ -58,6 +59,13 @@ export class Sheet {
    */
   constructor(title, { onClose, anchor, dim, size } = {}) {
     closeMenu();
+    // A row hint has served its purpose when its inspector opens. Keep
+    // actionable notifications (for example Undo) alive.
+    if (toastEl && !toastEl.classList?.contains?.('has-action')) {
+      clearTimeout(toastTimer);
+      toastEl.remove();
+      toastEl = null;
+    }
     this.title = title;
     this.returnFocus = document.activeElement;
     this.forward = null;
@@ -93,6 +101,10 @@ export class Sheet {
     this.backBtn.setAttribute('aria-label', pickUi('戻る', 'Back'));
     this.forwardBtn = button('→', 'tb-btn sheet-nav-btn forward', () => this.goForward());
     this.forwardBtn.setAttribute('aria-label', pickUi('進む', 'Forward'));
+    for (const [button, name] of [[this.backBtn, 'back'], [this.forwardBtn, 'forward']]) {
+      const arrow = icon(name);
+      if (arrow) button.replaceChildren(arrow);
+    }
     nav.append(this.backBtn, this.forwardBtn);
     this.titleEl = el('div', 'sheet-title', title);
     this.titleEl.id = 'sheet-title-' + (++sheetSerial);
@@ -114,7 +126,8 @@ export class Sheet {
     uiRoot()?.classList.add('sheet-open');
     requestAnimationFrame(() => {
       if (!this.root.isConnected || openSheet !== this) return;
-      const first = this.root.querySelector('input:not([disabled]), textarea:not([disabled])');
+      const first = this.body.dataset.focus === 'start' ? null
+        : this.root.querySelector('input:not([disabled]), textarea:not([disabled])');
       try { (first || this.root).focus({ preventScroll: true }); } catch { recordFallback('ui:catch_L113'); }
     });
   }
@@ -357,11 +370,11 @@ export function groupRow(label) {
 }
 
 export function kvRow(k, v, sub) {
-  const li = el('li');
+  const li = el('li', sub ? 'kv-row with-note' : 'kv-row');
   li.append(el('span', 'k', k));
   const val = el('span', 'v', v == null ? '—' : String(v));
-  if (sub) val.append(el('span', 'sub', sub));
   li.append(val);
+  if (sub) li.append(el('span', 'sub', sub));
   return li;
 }
 
@@ -374,7 +387,11 @@ export function tapRow(label, { sub, right, tag, tagClass, disabled, indent, mon
   const main = el('div');
   main.style.minWidth = '0';
   // 式や命令を並べる行は等幅で。桁がそろわないと、式は式として読めない。
-  main.append(el('span', mono ? 'mono' : null, label));
+  const caption = stripKeyHint(label);
+  main.append(el('span', mono ? 'mono' : null, caption));
+  if (caption !== label && !touchOnly()) {
+    main.append(el('kbd', 'menu-key', label.slice(caption.length).trim().slice(1, -1)));
+  }
   if (sub) main.append(el('span', /^0x[0-9a-f]+/i.test(sub) ? 'sub mono' : 'sub', sub));
   li.append(main);
   if (indent) li.classList.add('indent');
@@ -574,7 +591,7 @@ export function menu(items, x, y) {
     const label = stripKeyHint(it.label);
     const b = button(label, null, () => { closeMenu(); it.action(); });
     if (!noKeys && label !== it.label) {
-      b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim()));
+      b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim().replace(/^\((.*)\)$/, '$1')));
     }
     /* 表示の切り替え（オン/オフ）は、見た目の ✓ だけでなく支援技術にも状態を伝える。 */
     if (typeof it.checked === 'boolean') {

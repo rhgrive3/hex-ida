@@ -410,7 +410,7 @@ export function showFunctions(app) {
     const count = total != null && total >= loaded
       ? pick(`${total.toLocaleString()} 個中 ${loaded.toLocaleString()} 個を表示`, `Showing ${loaded.toLocaleString()} of ${total.toLocaleString()}`)
       : pick(`${loaded.toLocaleString()} 個`, `${loaded.toLocaleString()} functions`);
-    status.textContent = `${count} · ${completenessLabel(completeness)}`;
+    status.textContent = completeness === 'complete' ? count : `${count} · ${completenessLabel(completeness)}`;
   };
 
   const appendRows = (items) => {

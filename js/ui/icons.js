@@ -10,6 +10,7 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const ICONS = Object.freeze({
+  network: [['circle', { cx: 12, cy: 12, r: 9 }], ['path', { d: 'M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18' }]],
   wrap: [['path', { d: 'M3 5h18M3 11h14a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h5' }]],
   'goal-hp': [['path', { d: 'M12 21 4 13C-2 6 7 1 12 7c5-6 14-1 8 6z' }]],
   'goal-attack': [['path', { d: 'm8 13 9-9 4-1-1 4-9 9M5 11l8 8M4 20l5-5m-6 4 2 2' }]],

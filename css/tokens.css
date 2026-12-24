@@ -46,7 +46,7 @@
   --ui-font-xs: max(12px, .8rem);
   --ui-font-sm: max(13px, .86667rem);
   --ui-font-md: 1rem;
-  --ui-font-lg: 1.25rem;
+  --ui-font-lg: round(nearest, 1.25rem, 1px);
   --ui-font-xl: 1.33333rem;
   --ui-line: 1.55;
   --ui-radius-sm: 4px;

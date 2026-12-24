@@ -3,6 +3,10 @@ import { t, lang } from "../../i18n.js";
 import { showWelcome } from "../../panels-base.js";
 
 export function showSettings(app) {
+  if (globalThis.window?.__app === app && globalThis.window?.__hexUi?.router) {
+    window.__hexUi.router.navigate('/settings');
+    return;
+  }
   const sheet = new Sheet(t("settings.title"));
 
   const render = () => {
