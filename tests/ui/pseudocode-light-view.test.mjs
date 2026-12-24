@@ -405,6 +405,43 @@ test('JS-style reading is reversible, keeps source rows and never links a synthe
   } finally { restore(); }
 });
 
+// REG-OBJC-SLOT-NAMES: a class name on screen still leads to its slot.
+test('a class reference reads as the class and opens its slot', () => {
+  const restore = installFakeDom();
+  try {
+    const slot = 0x10291F5D0n;
+    const string = 0x1027620F0n;
+    const raw = ['void f(void)', '{', '    v1 = [global_10291F5D0 defaultManager];', '    NSLog(&global_1027620F0);', '}'].join('\n');
+    const lines = [
+      { kind: 'sig', indent: 0, text: 'void f(void)' }, { kind: 'stmt', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: 'v1 = [global_10291F5D0 defaultManager];' },
+      { kind: 'stmt', indent: 1, text: 'NSLog(&global_1027620F0);' }, { kind: 'stmt', indent: 0, text: '}' },
+    ];
+    const opened = [];
+    const asked = [];
+    const view = createDecompilerProvenanceView({ value: { pseudocode: raw, lines } }, {
+      text: (ja) => ja, lineNotes: false,
+      tokenActions: (token) => { asked.push(token); return null; },
+      onOpenString: (address, literal) => opened.push([address, literal]),
+    });
+    assert.match(view.code.textContent, /\[global_10291F5D0 defaultManager\]/);
+    view.setStringAt(null, new Map([
+      [slot, { kind: 'class', name: 'NSFileManager', address: slot }],
+      [string, { kind: 'cfstring', name: 'hi there', address: string }],
+    ]));
+    assert.match(view.code.textContent, /\[NSFileManager defaultManager\]/);
+    assert.match(view.code.textContent, /NSLog\(@"hi there"\)/);
+    assert.equal(view.getCompilableText(), raw);
+    const token = view.code.querySelectorAll('[data-tok]').find((node) => node.textContent === 'NSFileManager');
+    view.code.dispatchEvent({ type: 'click', target: token });
+    assert.deepEqual(asked, ['global_10291F5D0']);
+    const link = view.code.querySelector('.tok-str-link');
+    link.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+    assert.deepEqual(opened, [[string, '"hi there"']]);
+    view.destroy();
+  } finally { restore(); }
+});
+
 test('reading syntax keeps width, signedness, evaluation order and ambiguous C expressions', async () => {
   const { readingLine } = await import('../../js/decompiler/reading-view.js');
   assert.equal(readingLine('void reset(void)', true), 'function reset(): void');

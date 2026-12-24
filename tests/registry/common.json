@@ -42,6 +42,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/chained-imports-unwind-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/objc-data-slots.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/reg-named-global-storage.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",
@@ -907,12 +917,7 @@
     {
       "path": "tests/deep-audit-r2-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - WASM 0-import constraint and size budget",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r20.test.mjs",
@@ -962,12 +967,7 @@
     {
       "path": "tests/deep-audit-r3-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - WASM 0-import constraint and size budget",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-r4-group-a.test.mjs",
@@ -1090,12 +1090,7 @@
     {
       "path": "tests/deep-audit-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - WASM 0-import constraint and size budget",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/deep-audit-wasm-10swarm.test.mjs",
@@ -1214,6 +1209,11 @@
     },
     {
       "path": "tests/wasm-parallel-stage1.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-pseudoc-batch.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -5653,6 +5653,16 @@
     },
     {
       "path": "tests/issue-bainary-L5-canonical-counts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/decompiler/ida-call-conservation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-bainary-call-conservation.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -19422,6 +19432,11 @@
       "path": "tests/wasm-vtable-scanner.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
+    },
+    {
+      "path": "tests/wasm-worker-strings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-x86-64-rmw-scanner.test.mjs",

@@ -1,6 +1,7 @@
+import { isWasmEngineAvailable } from '../core/hex-engine-bridge.js';
 import { autoCallTargets, verifyAutoRows } from '../analysis/auto-verify-wasm.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../analyze.js';
+import { analyzeFunctionCached, resolvePointerBytes, supportsArm64SemanticAnalysis } from '../analyze.js';
 import { CHUNK_ROWS } from '../backend.js';
 
 const DEFAULT_PER_FUNCTION_BUDGET_MS = 1500;
@@ -102,8 +103,7 @@ function fixedInstructionSize(app) {
   return explicit != null && Number.isFinite(Number(explicit)) ? Number(explicit) : null;
 }
 
-function isLegacyArm64Candidate(app) {
-  const arch = activeArchitecture(app);
+function isLegacyArm64Candidate(app, arch = activeArchitecture(app)) {
   const fixed = fixedInstructionSize(app);
   // Positive proof only: the row-based fallback is valid for proven 4-byte
   // ARM64/AArch64 streams, so an absent/unknown architecture is not ARM64
@@ -111,6 +111,41 @@ function isLegacyArm64Candidate(app) {
   if (!supportsArm64SemanticAnalysis(arch)) return false;
   if (fixed != null && fixed !== 4) return false;
   return true;
+}
+
+// REG-PINPOINT-VERIFY: EM_AARCH64 in ELFCLASS32 still has four-byte
+// instructions and the name "arm64". Never feed its addresses into a
+// verifier built for LP64, even if a second metadata source claims LP64.
+function supportsPinpointVerifier(app) {
+  const arch = activeArchitecture(app);
+  if (!isLegacyArm64Candidate(app, arch) || resolvePointerBytes(arch) !== 8) return false;
+  const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
+  // A legacy fallback capability can omit bits. The original slice still
+  // carries info.is64 and, for platform images, the format descriptor.
+  const info = slice?.info;
+  for (const source of [storeValue(app, 'capability'), slice?.capability, info?.capability,
+    info?.descriptor?.formatMetadata, info, slice]) {
+    for (const meta of [source, source?.metadata]) {
+      if (!meta) continue;
+      if ((meta.is64 != null && meta.is64 !== true) || (meta.bits != null && meta.bits !== 64) ||
+          (meta.pointerSize != null && meta.pointerSize !== 8) ||
+          (meta.fixedInstructionSize != null && meta.fixedInstructionSize !== 4) ||
+          meta.ilp32 === true || /ilp32/i.test(meta.abi ?? '') || /ilp32/i.test(meta.dataModel ?? '')) return false;
+      for (const name of [meta.architecture, meta.arch, meta.cpu]) {
+        if (name != null && resolvePointerBytes(name) !== 8) return false;
+      }
+      if (resolvePointerBytes({
+        architecture: arch, pointerWidth: meta.pointerWidth,
+        pointerBytes: meta.pointerBytes, pointerBits: meta.pointerBits,
+      }) !== 8) return false;
+    }
+  }
+  return true;
+}
+
+export function canVerifyPinpointWithWasm(app) {
+  return supportsPinpointVerifier(app) && typeof app?.backend?.fetchChunk === 'function'
+    && isWasmEngineAvailable();
 }
 
 function analysisRegionFor(app, addr, fallbackRegion) {
@@ -616,6 +651,7 @@ export function makePinpointAnalyzer(
       }
 
       const autoVerify = runtimeOptions?.autoVerify === true || options?.autoVerify === true;
+      if (autoVerify && !supportsPinpointVerifier(app)) return null;
       const shouldUseWorker = !!workerClient && !bootFailed
         && options?.useWorker !== false
         && (options?.rows != null || typeof app?.backend?.fetchChunk === 'function');

@@ -10053,7 +10053,23 @@ static void test_rotating_phi_keeps_64_bit_params() {
         str_contains(res.text, res.text_len, "int32_t a3"));
 }
 
+// REG-SUB-NAME-CASE: the unnamed function 0x101AA6418 printed itself as
+// `sub_101aa6418` while its callers print `sub_101AA6418`.
+static void test_default_name_is_upper_case() {
+  const uint32_t words[] = {0x52800020u, 0xd65f03c0u};  // mov w0, #1; ret
+  hex::Arena out;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  const char* text = nullptr;
+  uint32_t text_len = 0u, linemap_count = 0u;
+  const HexLineMapEntry* linemap = nullptr;
+  CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline(
+            words, 2u, 0x101aa6418ULL, nullptr, 0u, 0u, out, &text, &text_len,
+            &linemap, &linemap_count) == HEX_OK);
+  CHECK(str_contains(text, text_len, "sub_101AA6418("));
+}
+
 int main() {
+  test_default_name_is_upper_case();
   test_vec128_return_inference();
   test_x0_writeback_return_inference();
   test_rotating_phi_keeps_64_bit_params();

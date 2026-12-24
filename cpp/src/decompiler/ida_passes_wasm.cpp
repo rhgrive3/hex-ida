@@ -1,4 +1,5 @@
 #include "hex_ida_passes.hpp"
+#include "ida_message_send.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -302,7 +303,8 @@ __attribute__((noinline)) static bool is_pure_expr(Str e) {
     has_prev = true;
     ++i;
   }
-  if (has_indirect_call(e)) return false;
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (has_indirect_call(e) || hex_ida_msg::has_message_send(e.p, e.n)) return false;
   for (uint32_t i = 0; i < e.n; ) {
     if (!is_ident_start(e.p[i])) { ++i; continue; }
     uint32_t s = i;
@@ -365,6 +367,7 @@ __attribute__((noinline)) static bool is_atom(Str raw) {
 
 __attribute__((noinline)) static bool is_postfix_expr(Str raw) {
   Str s = str_trim(raw);
+  if (s.n > 0 && s.p[0] == '[') return hex_ida_msg::is_whole_message_send(s.p, s.n);
   if (s.n == 0 || !is_ident_start(s.p[0])) return false;
   uint32_t i = 1;
   while (i < s.n && is_word(s.p[i])) ++i;
@@ -1566,6 +1569,13 @@ __attribute__((noinline)) static bool bare_call_impl(Str e, Str* out) {
   }
   if (s.n == 0) return false;
 
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (s.p[0] == '[') {
+    if (!hex_ida_msg::is_whole_message_send(s.p, s.n)) return false;
+    *out = s;
+    return true;
+  }
+
   if (is_ident_start(s.p[0])) {
     uint32_t p = 1u;
     while (p < s.n && is_word(s.p[p])) ++p;
@@ -2555,3 +2565,171 @@ int32_t hex_ida_simplify_statement(
 }
 
 }  // extern "C"
+
+// REG-IDA-REFERENCE-BATCH (tests/wasm-pseudoc-batch.test.mjs). Repeatedly
+// testing every helper against every line makes a chain of unused helpers
+// quadratic or worse. Count incoming references once, then remove only nodes
+// with zero external uses. A cycle stays live, just as in the original pass.
+#if defined(HEX_UNIFIED_WASM)
+namespace hex::runtime { Arena* shared_scratch_arena(); }
+#endif
+namespace {
+struct Definition {
+  uint32_t first, last, name, length, uses, edges, queue, drop;
+};
+struct Reference { uint32_t target, next; };
+static_assert(sizeof(Definition)==32 && sizeof(Reference)==8);
+
+uint32_t hash_name(const char* s, uint32_t n) {
+  uint32_t h=2166136261u;
+  for (uint32_t i=0; i<n; ++i) h=(h^static_cast<uint8_t>(s[i]))*16777619u;
+  return h;
+}
+
+// Match the old helper occurrence test: preserve quoted text, including
+// escaped quotes. Block comments can span lines. Defines count all text.
+uint32_t strip_comments(char* s, uint32_t n, bool& block) {
+  uint32_t out=0;
+  char quote=0;
+  for (uint32_t i=0; i<n; ++i) {
+    const char c=s[i], next=i+1<n ? s[i+1] : 0;
+    if (block) {
+      if (c=='*' && next=='/') { block=false; ++i; }
+    } else if (quote) {
+      s[out++]=c;
+      if (c=='\\' && i+1<n) s[out++]=s[++i];
+      else if (c==quote) quote=0;
+    } else if (c=='/' && next=='/') break;
+    else if (c=='/' && next=='*') { block=true; ++i; }
+    else {
+      if (c=='"' || c=='\'') quote=c;
+      s[out++]=c;
+    }
+  }
+  return out;
+}
+}
+
+extern "C" HEX_WASM_EXPORT("hex_ida_references")
+int32_t hex_ida_references(uint32_t* buffer, uint32_t bytes, uint32_t count,
+                           uint32_t name_bytes, uint32_t text_bytes, uint32_t helpers) {
+  if (!buffer || (reinterpret_cast<uintptr_t>(buffer)&7) || !count || count>32768 ||
+      helpers>1 || bytes>8*1024*1024 || name_bytes>bytes || text_bytes>bytes) return -1;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* a=hex::runtime::shared_scratch_arena();
+  const auto addr=reinterpret_cast<uintptr_t>(buffer), base=reinterpret_cast<uintptr_t>(a->base());
+  if (addr<base || bytes>a->used() || addr-base>a->used()-bytes) return -1;
+#endif
+  uint32_t slots=2;
+  while (slots<2*count) slots*=2;
+  const uint32_t offset=32*count+4*slots, end=(offset+name_bytes+text_bytes+7)&~7u;
+  if (end>bytes) return -1;
+  auto* defs=reinterpret_cast<Definition*>(buffer);
+  auto* table=buffer+8*count;
+  auto* names=reinterpret_cast<char*>(buffer)+offset;
+  auto* text=names+name_bytes;
+  auto* edges=reinterpret_cast<Reference*>(reinterpret_cast<char*>(buffer)+end);
+  for (uint32_t i=0; i<slots; ++i) table[i]=0;
+  auto lookup=[&](const char* s, uint32_t n) -> uint32_t* {
+    uint32_t pos=hash_name(s,n)&(slots-1);
+    for (uint32_t j=0; j<128; ++j, pos=(pos+1)&(slots-1)) {
+      if (!table[pos]) return table+pos;
+      const auto& d=defs[table[pos]-1];
+      if (hex_ida::str_eq({names+d.name,d.length},s,n)) return table+pos;
+    }
+    return nullptr;
+  };
+  for (uint32_t i=0; i<count; ++i) {
+    auto& d=defs[i];
+    if (d.last<d.first || (i && d.first<=defs[i-1].last) ||
+        d.name>name_bytes || d.length<7 || d.length>name_bytes-d.name) return -1;
+    auto* slot=lookup(names+d.name,d.length);
+    if (!slot || *slot) return -1; // duplicate definitions need the compatibility oracle
+    *slot=i+1;
+    d.uses=d.edges=d.queue=d.drop=0;
+  }
+  uint32_t used=0, curr=0, line=0;
+  bool block=false;
+  for (uint32_t start=0; start<text_bytes; ++line) {
+    uint32_t stop=start;
+    while (stop<text_bytes && text[stop]) ++stop;
+    if (stop==text_bytes) return -1;
+    while (curr<count && line>defs[curr].last) ++curr;
+    const bool owned=curr<count && line>=defs[curr].first;
+    const uint32_t len=helpers ? strip_comments(text+start,stop-start,block) : stop-start;
+    for (uint32_t p=start; p<start+len;) {
+      if (!hex_ida::is_word(text[p])) { ++p; continue; }
+      const uint32_t from=p++;
+      while (p<start+len && hex_ida::is_word(text[p])) ++p;
+      if (p-from<7 || text[from]!=(helpers ? '_' : 'g')) continue;
+      const auto* slot=lookup(text+from,p-from);
+      if (!slot) return -2;
+      if (!*slot || (owned && *slot==curr+1)) continue;
+      ++defs[*slot-1].uses;
+      if (helpers && owned) {
+        if (used>=(bytes-end)/sizeof(Reference)) return -2;
+        edges[used]={*slot-1,defs[curr].edges};
+        defs[curr].edges=++used;
+      }
+    }
+    start=stop+1;
+  }
+  if (line<=defs[count-1].last) return -1;
+  uint32_t head=0;
+  auto enqueue=[&](uint32_t i) { defs[i].queue=head; head=i+1; };
+  for (uint32_t i=0; i<count; ++i) if (!defs[i].uses) enqueue(i);
+  while (head) {
+    auto& d=defs[head-1];
+    head=d.queue;
+    d.drop=1;
+    for (uint32_t e=d.edges; e; e=edges[e-1].next) {
+      const uint32_t i=edges[e-1].target;
+      if (!--defs[i].uses) enqueue(i);
+    }
+  }
+  return 0;
+}
+
+// REG-IDA-MASK-BATCH: all rows share one scratch lease, each literal table
+// is still local to its row. A rejected row invalidates the whole batch.
+extern "C" HEX_WASM_EXPORT("hex_ida_mask_lines")
+int32_t hex_ida_mask_lines(uint32_t* buffer, uint32_t bytes, uint32_t rows, uint32_t length) {
+  if (!buffer || (reinterpret_cast<uintptr_t>(buffer)&7) || !rows || rows>65536 ||
+      bytes>8*1024*1024 || length>bytes || 24*rows+length>bytes) return -1;
+#if defined(HEX_UNIFIED_WASM)
+  const auto* a=hex::runtime::shared_scratch_arena();
+  const auto addr=reinterpret_cast<uintptr_t>(buffer), base=reinterpret_cast<uintptr_t>(a->base());
+  if (addr<base || bytes>a->used() || addr-base>a->used()-bytes) return -1;
+#endif
+  auto* data=reinterpret_cast<char*>(buffer);
+  const uint32_t end=24*rows+length;
+  uint32_t start=24*rows, cursor=(end+7)&~7u;
+  for (uint32_t i=0; i<rows; ++i) {
+    uint32_t stop=start;
+    while (stop<end && data[stop]) ++stop;
+    if (stop==end || cursor>bytes) return -1;
+    uint32_t* row=buffer+6*i;
+    row[0]=start; row[1]=stop-start;
+    row[2]=row[3]=row[4]=row[5]=0;
+    const uint32_t remaining=bytes-cursor;
+    const uint32_t cap=remaining/16<256 ? remaining/16 : 256;
+    const uint32_t code=cursor+8*cap;
+    auto* spans=reinterpret_cast<HexIdaSpan*>(data+cursor);
+    HexIdaMaskOut meta{};
+    const auto status=hex_ida_mask(data+start,stop-start,data+code,bytes-code,spans,cap,&meta);
+    if (status<0) return status;
+    if (status>0) {
+      row[0]=code; row[1]=meta.code_len;
+      row[2]=cursor; row[3]=meta.lit_count;
+      row[4]=start+meta.cmt_off; row[5]=meta.cmt_len;
+      for (uint32_t k=0; k<meta.lit_count; ++k) spans[k].off+=start;
+      // Pack the output immediately after its actual literal spans.
+      row[0]=cursor+8*meta.lit_count;
+      __builtin_memmove(data+row[0],data+code,meta.code_len);
+      cursor=(row[0]+meta.code_len+7)&~7u;
+    }
+    start=stop+1;
+  }
+  return start==end ? 0 : -1;
+}
+#include "ida_cleanup.hpp"

@@ -1,0 +1,206 @@
+// The display stage must show every call of the decompiler text.
+//   REG-IDA-MESSAGE-SEND-IS-CALL   (js/decompiler/ida-style-lex.js, cpp/src/decompiler/ida_message_send.hpp)
+//   REG-IDA-HIDDEN-ENTRY-CALLS     (ida-style.js hasHiddenEntry, ida-webs.js linkHiddenEntries, ida-structure.js)
+//   REG-IDA-DISCARDED-PURE-VALUE   (ida-style.js isDiscardedPureStmt)
+//   REG-IDA-REPEATED-COMPARE-COMMENT (ida-compare-comments.js)
+//   REG-CLEAN-ARC-PROTOTYPE        (apple-arc-swift-pass.js, clean_view_wasm.cpp)
+// Inputs are cut from real functions of bainary-test; every case runs on the
+// JS passes and on the WASM core.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { hasMessageSend, isWholeMessageSend } from '../../js/decompiler/ida-style-lex.js';
+import { hideRepeatedCompareComments } from '../../js/decompiler/ida-compare-comments.js';
+import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
+import { idaStyleLines, idaStyleText } from '../../js/decompiler/ida-style.js';
+
+function show(engine, body, { sig = 'uint64 f(uint64 a1, uint64 a2, uint64 a3)' } = {}) {
+  const before = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE = engine;
+  try {
+    const src = [sig, '{', ...body.trim().split('\n').map((l) => `    ${l}`), '}'].join('\n');
+    const out = idaStyleText(src, { hideCompilePrelude: true });
+    return typeof out === 'string' ? out : out.code ?? out.text;
+  } finally {
+    if (before === undefined) delete globalThis.HEX_ENGINE; else globalThis.HEX_ENGINE = before;
+  }
+}
+const count = (text, needle) => text.split(needle).length - 1;
+
+test('a message send is told apart from a subscript', () => {
+  for (const s of ['[x init]', '[x setA:y]', '[[a b] c:d e:f]', '[objc_alloc(g) init]', 'v + (id)[x y]', 'return [x y]', '["a b" length]']) {
+    assert.equal(hasMessageSend(s), true, s);
+  }
+  for (const s of ['a[i]', 'a[i + n]', 'f(x)[i]', 'a[i][j + k]', '((_QWORD *)a1)[c ? x : y]', '"[x init]"', 'a[b * c]', '']) {
+    assert.equal(hasMessageSend(s), false, s);
+  }
+  assert.equal(isWholeMessageSend('[a b]'), true);
+  assert.equal(isWholeMessageSend('[a b] + 1'), false);
+});
+
+for (const engine of ['js', 'wasm']) {
+  // 0x1016f94f0
+  test(`${engine}: a message whose result is unused stays`, () => {
+    const out = show(engine, `
+uint64 x0_8;
+uint64 x0_9;
+uint64 x20;
+x20 = [a1 init];
+x0_8 = [x20 setSdkPackage:a2];
+x0_9 = [x20 setActivityKind:a3];
+return x20;`);
+    assert.equal(count(out, 'setSdkPackage:a2]'), 1, out);
+    assert.equal(count(out, 'setActivityKind:a3]'), 1, out);
+    assert.equal(count(out, 'init]'), 1, out);
+  });
+
+  test(`${engine}: a message is not moved across another one, and nests into the next`, () => {
+    const crossed = show(engine, `
+uint64 x20;
+uint64 x21;
+x20 = [a1 count];
+x21 = [a1 removeAll];
+return x20 + x21;`);
+    assert.ok(crossed.indexOf('count]') < crossed.indexOf('removeAll]'), crossed);
+    const nested = show(engine, `
+uint64 x20;
+uint64 x21;
+x20 = [a1 parameters];
+x21 = [x20 objectForKey:a2];
+return x21;`);
+    assert.match(nested, /return \[\[a1 parameters\] objectForKey:a2\];/);
+  });
+
+  // 0x1012c42e8
+  test(`${engine}: the cases of an unresolved indirect branch stay`, () => {
+    const out = show(engine, `
+uint64 x0;
+uint64 x19;
+uint64 x8;
+x19 = a1 + 16;
+x8 = a2 - 1;
+if (x8 > 7) goto loc_10;
+__asm("br x9");
+goto loc_20;
+x0 = sub_1012C4418(x19, a2);
+if (x0 == 0) goto loc_10;
+goto loc_20;
+*(uint64_t *)(uintptr_t)(x19) = 5;
+goto loc_20;
+loc_10:
+x0 = sub_10137ACE8(a2, a3);
+loc_20:
+return a3;`);
+    assert.equal(count(out, 'sub_1012C4418('), 1, out);
+    assert.equal(count(out, 'sub_10137ACE8('), 1, out);
+    assert.match(out, /= 5;/); // a store is a side effect too
+    // the register read behind the branch is the one written before it
+    const arg = /sub_1012C4418\((\w+), a2\)/.exec(out)?.[1];
+    if (arg) assert.match(out, new RegExp(`\\b${arg} = a1 \\+ 16;`), out);
+    else assert.match(out, /sub_1012C4418\(a1 \+ 16, a2\)/);
+  });
+
+  // 0x100444f74
+  test(`${engine}: exception landing pads stay`, () => {
+    const out = show(engine, `
+uint64 x0_1;
+uint64 var_28;
+var_28 = sub_100A131F8(a1);
+return a1;
+/* Exception landing pads — entered only by runtime unwinding. */
+x0_1 = var_28;
+sub_1000916C8(x0_1);
+Unwind_Resume(a1);`);
+    assert.equal(count(out, 'sub_1000916C8('), 1, out);
+    assert.match(out, /Exception landing pads/);
+    const arg = /sub_1000916C8\((\w+)\)/.exec(out)[1];
+    assert.match(out, new RegExp(`\\b${arg} = sub_100A131F8\\(a1\\);`), out);
+  });
+
+  test(`${engine}: dead code without a call or hidden entry is still removed`, () => {
+    const out = show(engine, `
+uint64 x8;
+return a1;
+x8 = a2 + 1;
+return x8;`);
+    assert.equal(count(out, 'return'), 1, out);
+  });
+
+  // 0x1007e011c
+  test(`${engine}: a discarded pure value goes, a load or a call stays`, () => {
+    const out = show(engine, `
+bit_extract(~(sext(a1) ^ 0xFFFFFFFF) & (sext(a1) ^ (sext(a1) - 0)), 31, 1);
+sext(a2);
+bit_extract(*(uint64_t *)(uintptr_t)(a2), 31, 1);
+bit_extract(sub_1234(a3), 31, 1);
+return a1;`);
+    assert.doesNotMatch(out, /0xFFFFFFFF/);
+    assert.doesNotMatch(out, /^\s*sext\(a2\);/m);
+    assert.match(out, /bit_extract\(\*.*a2.*, 31, 1\);/);
+    assert.match(out, /sub_1234\(a3\)/);
+  });
+}
+
+for (const engine of ['js', 'wasm']) {
+  test(`${engine}: an ARC prototype is not folded as a call`, () => {
+    const texts = ['uint64 objc_retain (__HEX_ANY_ARGS);', 'uint64 f(uint64 a1)', '{', '    uint64 x0 = objc_retain(a1);', '    return x0;', '}'];
+    const lines = texts.map((text, i) => ({ kind: 'stmt', indent: 0, text, row: i, addr: null, note: null }));
+    const out = formatCleanViewLines(lines, { hideTypedefPrelude: false, refineAppleSwift: true, _engine: engine }).lines.map((l) => l.text).join('\n');
+    assert.doesNotMatch(out, /uint64 __HEX_ANY_ARGS;/);
+    assert.doesNotMatch(out, /objc_retain\(a1\)/); // the real call is still folded
+  });
+}
+
+const CMP = (t) => `/* ${t} — 次の分岐のための比較 */`;
+const L = (text, addr) => ({ kind: 'stmt', indent: 1, text, row: null, addr, note: null });
+
+test('a compare comment is hidden only when the next statement repeats it', () => {
+  const gone = (...texts) => assert.deepEqual(hideRepeatedCompareComments(texts).filter((t) => t.includes('/*')), [], texts.join(' | '));
+  const kept = (...texts) => assert.deepEqual(hideRepeatedCompareComments(texts), texts);
+  gone(CMP('cmp x8, 7'), '', 'if ((uint64)(x8) > (uint64)(7)) goto loc_1;');
+  gone(CMP('cmp (int32)(x21), 0xD'), 'if ((int32)(x21) != 0xD) goto loc_1;');
+  gone(CMP('cmn (int32)(x20), 1'), 'if (((int32)(x20) + 1) == 0) goto loc_1;');
+  gone(CMP('cmp x1, x2'), 'x0 = x1 < x2 ? x3 : x4;');
+  kept(CMP('cmp x8, 7'), 'if (x9 > 7) goto loc_1;'); // another register
+  kept(CMP('cmp x8, 7'), 'x3 = 4;', 'if (x8 > 7) goto loc_1;'); // not adjacent
+  kept(CMP('cmp x8, 7'), CMP('ccmp x9, 1, 8, ge'), 'if (x8 > 7 && x9 != 1) goto loc_1;');
+  kept(CMP('cmp x8, 7'), '__asm("br x9");');
+  kept('/* cmp x8, 7 */', 'if (x8 > 7) goto loc_1;'); // any other comment
+});
+
+test('a renamed operand needs the branch right after the compare', () => {
+  const near = hideRepeatedCompareComments([L(CMP('cmp x0, 1'), 0x100n), L('if ( v1 == 1 )', 0x104n)]);
+  assert.equal(near.length, 1);
+  assert.deepEqual(near[0].source.addresses, [0x104n, 0x100n]); // a click still reaches the cmp
+  assert.equal(hideRepeatedCompareComments([L(CMP('cmp x0, 1'), 0x100n), L('if ( v1 == 1 )', 0x108n)]).length, 2);
+  assert.equal(hideRepeatedCompareComments([L(CMP('cmp x0, 1'), 0x100n), L('if ( v1 == 2 )', 0x104n)]).length, 2);
+});
+
+test('the shown lines keep their source index and address', () => {
+  const src = [['sig', 0, 'uint64 f(uint64 a1)'], ['ctrl', 0, '{'], ['comment', 1, CMP('cmp a1, 7')], ['ctrl', 1, 'if (a1 > 7) {'],
+    ['stmt', 2, 'sub_1000(a1);'], ['ctrl', 1, '}'], ['stmt', 1, 'return a1;'], ['ctrl', 0, '}']]
+    .map(([kind, indent, text], i) => ({ kind, indent, text, row: i, addr: 0x1000n + BigInt(i) * 4n, note: null, _origIdx: i }));
+  const { lines } = idaStyleLines(src, { hideCompilePrelude: true });
+  assert.ok(!lines.some((l) => l.text.includes('次の分岐')));
+  const branch = lines.find((l) => /^\s*if\b/.test(l.text));
+  assert.equal(branch._origIdx, 3);
+  assert.ok(branch.source.addresses.some((a) => BigInt(a) === 0x1008n));
+});
+
+for (const engine of ['js', 'wasm']) {
+  test(`#10170 ${engine}: unconditional call stays outside conditional arguments`, () => {
+    for (const arg of ['a2 ? x20 : a3', 'a2 && x20', 'a2 || x20']) {
+      for (const use of [`[a1 setValue:${arg}]`, `sub_4567(${arg})`, arg]) {
+        const out = show(engine, `uint64 x20;\nx20 = sub_1234(a1);\nreturn ${use};`);
+        assert.equal(count(out, 'sub_1234('), 1, out);
+        assert.match(out, /sub_1234\([^;]*\);[\s\S]*return /, out);
+      }
+    }
+  });
+}
+
+test('#10170: a neighboring CBZ can test a different register without consuming CMP flags', () => {
+  for (const branch of ['x9 == 0', 'x9 != 0', 'v1 == 0', 'x8 == 1']) {
+    const lines = [L(CMP('cmp x8, 0'), 0x1000n), L(`if (${branch}) goto loc_1;`, 0x1004n)];
+    assert.equal(hideRepeatedCompareComments(lines).length, 2, branch);
+  }
+});

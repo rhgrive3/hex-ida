@@ -30,7 +30,7 @@ import { decompileOffThread } from './platform/decompile-rpc.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
 import { idaStyleLines } from './decompiler/ida-style.js';
-import { loadStringLiteralsForApp, stringLookup } from './decompiler/string-literals.js';
+import { loadDisplayDataForApp, nameDataSlots } from './decompiler/data-slots.js';
 import { decompilerSourceRows, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
@@ -441,7 +441,7 @@ export async function showDecompiler(app, addr) {
   });
 
   /* 文字列の場所を、ファイルの中の本物の文字列に置き換えて見せるため、必要な分だけ読む。 */
-  const stringAt = stringLookup(await loadStringLiteralsForApp(app, out.lines));
+  const { stringAt, slots: dataSlots } = await loadDisplayDataForApp(app, out.lines);
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
   status.remove();
@@ -534,11 +534,11 @@ export async function showDecompiler(app, addr) {
         refineAppleSwift: true,
       });
       const base = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
-      cleanLinesCache = idaStyleLines(base, {
+      cleanLinesCache = nameDataSlots(idaStyleLines(base, {
         hideCompilePrelude: true,
         stringAt,
         symbolFor: (a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
-      }).lines;
+      }).lines, dataSlots).lines;
     }
     return cleanLinesCache;
   }

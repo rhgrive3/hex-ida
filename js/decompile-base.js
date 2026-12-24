@@ -665,7 +665,7 @@ function graftDetachedExceptionRegions(model, semanticModel, opts, semantic, cla
         text: `${labelAddress(semantic, semanticModel, opts, block.index)}:`,
         row: block.startRow, addr: blockAddress(semantic, semanticModel, opts, block.index), note: null,
       });
-      for (const l of rendered) regionLines.push({ ...l, indent: Math.max(2, l.indent || 1) });
+      for (const l of rendered) regionLines.push({ ...l, indent: Math.max(2, l.indent || 1), unwindOnly: true });
       if (rendered.every((l) => l.kind === 'comment' || !String(l.text || '').trim())) {
         regionLines.push({ kind: 'stmt', indent: 2, text: ';', row: block.startRow, addr: blockAddress(semantic, semanticModel, opts, block.index), note: null });
       }

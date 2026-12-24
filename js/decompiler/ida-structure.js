@@ -27,6 +27,7 @@
  * cmt, kind, blank }); `code` has string literals and block comments masked.
  */
 
+import { hasMessageSend } from './ida-style-lex.js';
 import { findTopComparisonWasm, negateConditionWasm, analyseCfgWasm, structureStateMachineWasm, structureLoopsWasm } from './ida-structure-wasm-bridge.js';
 
 const CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:(?:\s*__hexlit\d+__)*$/;
@@ -314,6 +315,7 @@ function isBalancedSingleLineBlock(code) {
 }
 
 function hasSideEffectCond(cond) {
+  if (hasMessageSend(cond)) return true; // REG-IDA-MESSAGE-SEND-IS-CALL
   return cond.includes('(') && /[A-Za-z_]\w*\s*\(/.test(cond.replace(CAST_STRIP_RE, ''));
 }
 
@@ -888,7 +890,17 @@ function lowerAll(cases, exitNodes, exitState) {
   };
   const lower = (nodes, cur) => {
     for (let i = 0; i < nodes.length; i++) {
-      if (!cur) break; // unreachable statements after a jump
+      if (!cur) {
+        // REG-IDA-HIDDEN-ENTRY-CALLS: code after a jump may still be entered in
+        // a way the text does not show, so a call there is never dropped.
+        // `if (`, `while (` ... are not calls; the test of an `if` node is n.cond.
+        const callIn = (code) => hasSideEffectCond(code.replace(/\b(?:if|while|for|switch|return)\s*\(/g, '('));
+        const keepsCall = (n) => (n.t === 'if' ? callIn(n.cond) : n.t === 'stmt' && callIn(n.rec.code))
+          || (n.recs ?? []).some((r) => !r.blank && callIn(r.code))
+          || (n.then ?? []).some(keepsCall) || (n.else ?? []).some(keepsCall);
+        if (nodes.slice(i).some(keepsCall)) bail();
+        break; // unreachable statements after a jump
+      }
       const n = nodes[i];
       if (n.t === 'xfer') { cur.term = { t: 'goto', to: target(n.to).id }; cur = null; continue; }
       if (n.t === 'stmt') {

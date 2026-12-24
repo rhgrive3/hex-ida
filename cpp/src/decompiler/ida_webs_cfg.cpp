@@ -1,4 +1,5 @@
 #include "ida_webs_common.hpp"
+#include "ida_message_send.hpp"
 
 namespace hex_webs {
 
@@ -659,6 +660,8 @@ bool is_pure_simd_call(Str name) {
 }
 
 bool has_general_call(Str rhs) {
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (hex_ida_msg::has_message_send(rhs.p, rhs.n)) return true;
   if (rhs.empty() || rhs.find_char('(') < 0) return false;
   for (uint32_t i = 0u; i < rhs.n; ++i) {
     if (!is_ident_start(rhs.p[i])) continue;
@@ -2286,6 +2289,7 @@ static BuildRes build_region(WebsCtx& ctx, uint32_t from, uint32_t to, uint32_t 
 
   auto link = [&](uint32_t nid) {
     if (res.entry == kNoId) res.entry = nid;
+    else if (res.open.len == 0u) ctx.orphans.push(ctx.arena, nid);
     for (uint32_t i = 0u; i < res.open.len; ++i) {
       ctx.nodes[res.open[i]].succ.push(ctx.arena, nid);
     }
@@ -2553,6 +2557,61 @@ static BuildRes build_region(WebsCtx& ctx, uint32_t from, uint32_t to, uint32_t 
   return res;
 }
 
+constexpr uint32_t kMaxHiddenEntryEdges = 200000u;
+
+// Edges into code that no visible jump reaches: the cases of an unresolved
+// `br xN` and exception landing pads.
+//
+// REG-IDA-HIDDEN-ENTRY-CALLS: in `x19 = a1; ... __asm("br x9"); goto L;
+// x0 = x19; goto M;` the read of x19 is entered from `br x9`. Without an edge
+// it had no reaching definition, so the write was renamed and the read was
+// left on a name that nothing sets. With no `br`, any statement may be the
+// entry (the unwinder enters at a call), so every reached node gets the edge.
+// Mirror: linkHiddenEntries in js/decompiler/ida-webs.js.
+bool link_hidden_entries(WebsCtx& ctx) {
+  if (ctx.orphans.len == 0u) return true;
+  const uint32_t n = ctx.nodes.len;
+  uint8_t* seen = ctx.arena.alloc_zero<uint8_t>(n);
+  uint32_t* work = ctx.arena.alloc_n<uint32_t>(n);
+  if (!seen || !work) return false;
+  auto reach = [&](uint32_t from) {
+    uint32_t sp = 0u;
+    seen[from] = 1u;
+    work[sp++] = from;
+    while (sp > 0u) {
+      const CfgNode& u = ctx.nodes[work[--sp]];
+      for (uint32_t i = 0u; i < u.succ.len; ++i) {
+        const uint32_t s = u.succ[i];
+        if (!seen[s]) { seen[s] = 1u; work[sp++] = s; }
+      }
+    }
+  };
+  reach(1u);
+  AVec<uint32_t> sources;
+  auto collect = [&](bool only_asm) {
+    for (uint32_t i = 0u; i < n; ++i) {
+      if (!seen[i] || ctx.nodes[i].live_idx < 0) continue;
+      Str code = ctx.live[static_cast<uint32_t>(ctx.nodes[i].live_idx)].code;
+      const bool is_asm = code.starts_with_c("__asm") && (code.n == 5u || !is_ident_char(code.p[5]));
+      if (!only_asm || is_asm) sources.push(ctx.arena, i);
+    }
+  };
+  collect(true);
+  if (sources.len == 0u) collect(false);
+  for (uint32_t k = 0u; k < ctx.orphans.len; ++k) {
+    const uint32_t o = ctx.orphans[k];
+    if (seen[o]) continue;
+    if (static_cast<uint64_t>(sources.len) * ctx.orphans.len > kMaxHiddenEntryEdges) {
+      ctx.bailed = true;
+      return false;
+    }
+    for (uint32_t i = 0u; i < sources.len; ++i) ctx.nodes[sources[i]].succ.push(ctx.arena, o);
+    if (ctx.arena.oom) return false;
+    reach(o);
+  }
+  return !ctx.arena.oom;
+}
+
 }  // namespace
 
 bool build_webs_cfg(WebsCtx& ctx) {
@@ -2667,6 +2726,8 @@ bool build_webs_cfg(WebsCtx& ctx) {
   for (uint32_t i = 0u; i < top.open.len; ++i) {
     ctx.nodes[top.open[i]].succ.push(ctx.arena, 0u);
   }
+
+  if (!link_hidden_entries(ctx)) return false;
 
   // Step 7: check tracked non-empty & filter dropped vars from all nodes
   any_tracked = false;

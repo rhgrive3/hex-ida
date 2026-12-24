@@ -395,6 +395,12 @@ function parseExpr(text, isVar) {
     const l = ternary();
     const tk = peek();
     if (tk?.t === 'op' && ASSIGN_OPS.has(tk.v)) {
+      // Guard (REG-TYPED-DECL-AS-PRODUCT): a nested declaration
+      // `hex_s_1 *s = (hex_s_1 *)v;` read as the product `hex_s_1 * s` being
+      // assigned, and came out as `(hex_s_1 * s) = ...`. No operator result is
+      // an lvalue, so such text is not an expression: leave it as written.
+      // Regression: tests/decompiler/ida-nested-typed-decl.test.mjs
+      if (l.k === 'bin' || l.k === 'tern') fail();
       i++;
       return { k: 'asg', op: tk.v, l, r: guard(assign) };
     }
@@ -3507,6 +3513,13 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       default: return node;
     }
   };
+  // Guard REG-UAC-SIGN-CHANGE-CAST: below 32 bits a sign change survives the
+  // promotion to int: `(uint8_t)i8 == other_i8` with i8 = other_i8 = -1 is
+  // 255 == -1, false, while the bare compare is true. The cast must stay.
+  // Mirrors can_drop_same_width_eq_cast in ida_expr_tidy.cpp.
+  // Regression: tests/decompiler/uac-sign-cast.test.mjs
+  const canDropSameWidthEqCast = (ct, it, other) => ct.w === it.w &&
+    (ct.s === it.s || (ct.w >= 32 && isInt(other) && other.w <= ct.w));
   const stripSameWidthEqCasts = (node) => {
     if (!node || typeof node !== 'object') return node;
     if (node.k === 'bin') {
@@ -3516,11 +3529,11 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       if (node.op === '==' || node.op === '!=') {
         if (nl.k === 'cast' && !(reexecutable && isPtrIntType(nl.type))) {
           const ct = parseType(nl.type), it = typeOf(nl.e, env), rt = typeOf(nr, env);
-          if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(rt) || rt.w <= ct.w)) nl = nl.e;
+          if (isInt(ct) && isInt(it) && canDropSameWidthEqCast(ct, it, rt)) nl = nl.e;
         }
         if (nr.k === 'cast' && !(reexecutable && isPtrIntType(nr.type))) {
           const ct = parseType(nr.type), it = typeOf(nr.e, env), lt = typeOf(nl, env);
-          if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(lt) || lt.w <= ct.w)) nr = nr.e;
+          if (isInt(ct) && isInt(it) && canDropSameWidthEqCast(ct, it, lt)) nr = nr.e;
         }
       }
       return (nl === node.l && nr === node.r) ? node : { ...node, l: nl, r: nr };

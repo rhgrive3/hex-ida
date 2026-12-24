@@ -3219,6 +3219,13 @@ function resolveStoreForLine(line, insts, initialStore) {
 
 function knownStatementForLine(line, state, lineIndex, initialStore = null, initialStatement = null) {
   if (line?.row == null || line.kind !== 'stmt' || isPhiCopyLine(line)) return null;
+  // Guard (REG-LANDING-PAD-ENTRY-REGS): no edge enters a landing pad in the
+  // Semantic IR, so its register reads resolve to the function's arguments. In
+  // sub_1007E011C the pad's `str w8, [x0, #8]` (x0 loaded in the pad) came out
+  // as `*(uint32_t *)(a1 + 8) = load_734 - 1`. Expected: the pad's own text,
+  // `*(uint32 *)(x0 + 8) = ...`.
+  // Regression: tests/decompiler/landing-pad-registers.test.mjs
+  if (line.unwindOnly === true) return null;
   const insts = getIrQueryIndex(state.ir)?.instsByRow.get(line.row) || EMPTY_LIST;
   const store = resolveStoreForLine(line, insts, initialStore);
   if (store) {

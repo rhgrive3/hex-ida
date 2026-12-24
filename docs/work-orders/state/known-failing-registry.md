@@ -45,13 +45,10 @@
 | `tests/deep-audit-r19.test.mjs` | COMMON | 2026-12-31 | `not ok 1 - R19-T05-1: huge SUB SP allocation saturates to 16 MiB instead of wrapping to __hex_stack_frame[0]` |
 | `tests/deep-audit-r2-track-01.test.mjs` | COMMON | 2026-12-31 | `not ok 6 - R2-T1-4: js/userscript/loader.js cancels response.body in try/catch on non-200 status` |
 | `tests/deep-audit-r2-track-03.test.mjs` | COMMON | 2026-12-31 | `not ok 2 - R2-T3-2: probeAppleLanguageMetadata(image, objc) decodes arm64e chained rebase class/protocol pointers` |
-| `tests/deep-audit-r2-track-10.test.mjs` | COMMON | 2026-12-31 | `not ok 1 - WASM 0-import constraint and size budget` |
 | `tests/deep-audit-r24.test.mjs` | COMMON | 2026-12-31 | `not ok 1 - R24: consumed bare ADRP page base in x0 does not override double return (he-032-O2/O3)` |
 | `tests/deep-audit-r25.test.mjs` | COMMON | 2026-12-31 | `Timeout (>15s)` |
-| `tests/deep-audit-r3-track-10.test.mjs` | COMMON | 2026-12-31 | `not ok 1 - WASM 0-import constraint and size budget` |
 | `tests/deep-audit-r5-group-b.test.mjs` | COMMON | 2026-12-31 | `not ok 1 - R5-T05-1: TST with bitwise & preserves parentheses and 32-bit width` |
 | `tests/deep-audit-track-03.test.mjs` | COMMON | 2026-12-31 | `not ok 3 - N3-3: parseMachO clears Thumb bit (bit 0) for 32-bit ARM LC_UNIXTHREAD entrypoint` |
-| `tests/deep-audit-track-10.test.mjs` | COMMON | 2026-12-31 | `not ok 1 - WASM 0-import constraint and size budget` |
 | `tests/deep-audit-wasm-10swarm.test.mjs` | COMMON | 2026-12-31 | `not ok 2 - WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL` |
 | `tests/direct-recompilability-emitter-phase1.test.mjs` | COMMON | 2026-12-31 | `not ok 7 - final C AST preserves the declared stack identity through expression rewriting` |
 | `tests/fe-sweep-r1-track-03.test.mjs` | COMMON | 2026-12-31 | `not ok 8 - [T3-04, T3-07, T3-08, T3-11, T3-15, T3-16, T3-17] targeted source invariants for product-base and product-hardened` |

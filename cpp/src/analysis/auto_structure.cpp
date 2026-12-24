@@ -1,4 +1,5 @@
 #include "auto_math.hpp"
+#include "../targets/arm64_decode.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -389,12 +390,236 @@ bool shared(U* ptr, U words, U n) {
   return true;
 }
 
+// REG-STARTER-BATCH. Retain the best distinct addresses across batches;
+// equal scores keep the first occurrence, including across a batch boundary.
+struct Starter { V va; U index, size, evidence, score; };
+static_assert(sizeof(Starter)==24);
+bool starters(U* ptr, U words, U n, U limit) {
+  if (words<2 || !limit || limit>64 || ptr[0]>limit || (words-2)/6<limit || n>(words-2)/6-limit) return false;
+  auto* top=reinterpret_cast<Starter*>(ptr+2);
+  U used=ptr[0];
+  for (U i=0; i<n; ++i) {
+    Starter row=top[limit+i];
+    const U e=row.evidence;
+    int score=(e&1 ? 100:0)+(e&2 ? 65:0)+(e&4 ? 55:0)+(e&8 ? 45:0)
+      +(e&16 ? -20:0)+((e&31)==0 ? 10:0)+(e&32 ? 20:0)+(e&64 ? 15:0)
+      +(e&128 ? 15:0)+(e&256 ? 10:0)+(e&512 ? 10:0)
+      +(row.size>=64 ? 10:0)+(row.size>=512 ? 5:0)-(row.size && row.size<16 ? 15:0);
+    row.score=score>0 ? static_cast<U>(score) : 0;
+    auto before=[](const Starter& a,const Starter& b) {
+      return a.score!=b.score ? a.score>b.score : a.va<b.va;
+    };
+    if (used==limit && !before(row,top[used-1])) continue;
+    U j=0;
+    while (j<used && top[j].va!=row.va) ++j;
+    if (j<used && row.score<=top[j].score) continue;
+    if (j==used && used<limit) ++used;
+    if (j==limit) --j;
+    while (j && before(row,top[j-1])) { top[j]=top[j-1]; --j; }
+    top[j]=row;
+  }
+  ptr[0]=used;
+  return true;
+}
+
+// REG-GLOBAL-REF-BATCH. The preceding successful range has priority on
+// overlapping mappings, even across a miss or a worker batch boundary.
+bool global_refs(U* ptr, U words, U n, U m) {
+  if (words<2 || ptr[0]>m || m>(words-2)/4 || n>(words-2-4*m)/4) return false;
+  const auto* limits=reinterpret_cast<const V*>(ptr+2);
+  const auto* refs=limits+2*m;
+  auto* out=ptr+2+4*m+2*n;
+  U cached=ptr[0], used=0;
+  for (U i=0; i<n; ++i) {
+    const V va=refs[i];
+    U hit=0;
+    if (cached && va>=limits[2*cached-2] && va<=limits[2*cached-1]) hit=cached;
+    else {
+      U lo=0, hi=m;
+      while (lo<hi) {
+        const U mid=(lo+hi-1)/2;
+        if (va<limits[2*mid]) hi=mid;
+        else if (va>limits[2*mid+1]) lo=mid+1;
+        else { hit=mid+1; break; }
+      }
+    }
+    if (hit) { cached=hit; out[2*used]=i; out[2*used+1]=hit-1; ++used; }
+  }
+  ptr[0]=cached;
+  ptr[1]=used;
+  return true;
+}
+
+// REG-DISCOVERY-TAIL (tests/wasm-worker-strings.test.mjs). Each pass must
+// query the boundaries at pass *entry*. A newly found wrapper can prove a
+// second edge only on the next pass. Offsets are relative to the region.
+// Low bits mark independently exact (1) and eligible terminal (2) starts.
+bool propagate_tails(U* ptr, U words, U n, U m, U size) {
+  if (words<2 || !size || m>200000 || m>(words-2)/4 || n>(words-2-4*m)/2) return false;
+  U* edges=ptr+2;
+  U* starts=edges+2*m;
+  U* temp=starts+n+m;
+  const auto offset=[](U x) { return x&~3u; };
+  for (U i=0; i<n; ++i) if (offset(starts[i])>=size) return false;
+  for (U i=0; i<m; ++i) {
+    if ((edges[2*i]&3) || edges[2*i]>=size || offset(edges[2*i+1])>=size ||
+        (i && edges[2*i]<edges[2*i-2])) return false;
+  }
+  U used=n;
+  const auto order=[&]() {
+    sort(starts,temp,used,[](U a,U b) { return a<b; });
+    U k=0;
+    for (U i=0; i<used; ++i) {
+      if (k && offset(starts[k-1])==offset(starts[i])) starts[k-1]|=starts[i];
+      else starts[k++]=starts[i];
+    }
+    used=k;
+  };
+  order();
+  for (U phase=0; phase<2; ++phase) {
+    for (U pass=0; pass<(phase ? 4u:8u); ++pass) {
+      const U count=used;
+      U next=0;
+      for (U i=0; i<m; ++i) {
+        const U src=edges[2*i], dest=edges[2*i+1], target=offset(dest);
+        if (phase && !(dest&2)) continue;
+        if (!phase) {
+          if (src>0xfffffffbu) continue;
+          while (next<count && offset(starts[next])<src+4) ++next;
+          if (!next || next==count || offset(starts[next])!=src+4 ||
+              !(starts[next-1]&1) || src+4-offset(starts[next-1])>32) continue;
+        }
+        U lo=0, hi=count;
+        while (lo<hi) {
+          const U mid=(lo+hi)/2;
+          if (offset(starts[mid])<target) lo=mid+1;
+          else hi=mid;
+        }
+        if (lo<count && offset(starts[lo])==target) continue;
+        if (phase && src>=(lo ? offset(starts[lo-1]):0) &&
+            src<(lo<count ? offset(starts[lo]):size)) continue;
+        if (used>=n+m) return false;
+        starts[used++]=dest;
+      }
+      if (count==used) break;
+      order();
+    }
+  }
+  ptr[0]=used;
+  for (U i=0; i<used; ++i) ptr[i+2]=offset(starts[i]);
+  return true;
+}
+
+// Preserve exact metadata even inside a landing pad. A data pointer alone
+// is never proof of an entry, even when the conditional-target bit is clear.
+bool select_starts(U* ptr, U words, U n) {
+  if (n>words) return false;
+  for (U i=0; i<n; ++i) {
+    const U f=ptr[i];
+    const bool exact=f&7, strong=f&31;
+    const bool reject=(!strong && (f&(32|64|128|256))) || (!exact && (f&512));
+    const bool data=f&1024;
+    ptr[i]=!reject && (!data || strong || (f&(2048|4096))) ? 1u : data ? 2u : 0u;
+  }
+  return true;
+}
+
+// REG-DISCOVERY-TAIL (wasm-worker-strings.test.mjs): one restored SP
+// alone is ambiguous. Each lane contains independent evidence, including
+// the raw multiplicity (saturated by the caller only at the wire limit).
+bool promote(U* ptr,U words,U n,U type) {
+  if (n>words/2 || type>6) return false;
+  for (U i=0;i<n;++i) {
+    const U bits=ptr[2*i], count=ptr[2*i+1];
+    bool accept=false;
+    switch (type) {
+      case 0: accept=count>=2 || (bits&3); break;
+      case 1: accept=bits&3; break;
+      case 2: accept=(bits&1) || count>=2; break;
+      case 3: accept=bits!=0; break;
+      case 4: accept=(bits&1)?(bits&~3u)!=0:(bits&2)!=0; break;
+      case 5: accept=(bits&1) && ((bits&2) || !(bits&12)); break;
+      case 6: accept=(bits&1) || count>=6; break;
+    }
+    ptr[i]=accept;
+  }
+  return true;
+}
+
+// Equal target vectors must compare in full (including carry above bit
+// 63). A hash collision must never suppress a function.
+bool address_groups(U* p,U words,U n,U m) {
+  if (n>words/4 || m>(words-4*n)/4) return false;
+  auto* rows=p+4*n;
+  auto* order=p+2*n;
+  U next=0;
+  for (U i=0;i<n;++i) {
+    if (p[2*i]!=next || p[2*i+1]>m-next) return false;
+    next+=p[2*i+1];
+    order[i]=i;
+  }
+  if (next!=m) return false;
+  auto compare=[&](U i,U j) {
+    U a=p[i*2], b=p[j*2], len=p[i*2+1];
+    if (len!=p[j*2+1]) return len<p[j*2+1]?-1:1;
+    for (U k=0;k<len;++k) for (U h=0;h<3;++h) {
+      U x=rows[(a+k)*4+h],y=rows[(b+k)*4+h];
+      if (x!=y) return x<y?-1:1;
+    }
+    return 0;
+  };
+  sort(order,order+n,n,[&](U i,U j){return compare(i,j)<0;});
+  for (U i=0;i<n;++i) {
+    const U idx=order[i], pos=2*idx, len=p[pos+1];
+    bool keep=len<10 && !(i && !compare(idx,order[i-1])) &&
+                       !(i+1<n && !compare(idx,order[i+1]));
+    for (U k=0;k<len;++k) if (rows[(p[pos]+k)*4+3]) keep=true;
+    order[n+idx]=keep;
+  }
+  for (U i=0;i<n;++i) p[i]=order[n+i];
+  return true;
+}
+
+bool breaks(U* p,U words,U n) {
+  if (n>words) return false;
+  for (U i=0;i<n;++i) {
+    const U w=p[i];
+    // #10170: RETAASPPC (0x5500201f) must stop nearest-line navigation.
+    // Use the decoder for all PAC returns; retain UDF and conservative BR
+    // boundaries. See decompiler-provenance-initial-jump.test.mjs.
+    p[i]=hex_arm64_looks_like_end(w) || (w&0xfffff800)==0xd61f0800 || !(w>>16);
+  }
+  return true;
+}
+
+// #5950 (wasm-worker-strings): confidence from a merged source does
+// not establish exactness. Check all records before deduplicating VAs.
+bool seeds(U* p,U words,U n) {
+  if (words<2 || n>(words-2)/6) return false;
+  auto* values=reinterpret_cast<V*>(p+2);
+  bool exact=n!=0;
+  for (U i=0;i<n;++i) {
+    auto* row=p+2+6*i;
+    double confidence;
+    __builtin_memcpy(&confidence,row+2,8);
+    const U flags=row[4],source=row[5];
+    if (!(confidence>=0.9 && confidence<=1.0) ||
+        (!(flags&3) && ((flags&4) || source>=7))) exact=false;
+    values[i]=V(row[0])|(V(row[1])<<32);
+  }
+  sort(values,values+n,n,[](V a,V b){return a<b;});
+  U k=0;
+  for (U i=0;i<n;++i) if (!k || values[i]!=values[k-1]) values[k++]=values[i];
+  p[0]=k; p[1]=exact;
+  return true;
+}
+
 }  // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > 4 * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());
@@ -417,6 +642,21 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 10: ok = hubs(ptr,words,n); break;
     case 11: ok = expand(ptr,words,n,m); break;
     case 12: ok = shared(ptr,words,n); break;
+    case 13: ok = starters(ptr,words,n,m); break;
+    case 14: ok = global_refs(ptr,words,n,m); break;
+    case 15: ok = propagate_tails(ptr,words,n,m,flags); break;
+    case 16: ok = select_starts(ptr,words,n); break;
+    case 17: ok = promote(ptr,words,n,m); break;
+    case 18: ok = address_groups(ptr,words,n,m); break;
+    case 19: ok = breaks(ptr,words,n); break;
+    case 21: ok=seeds(ptr,words,n); break;
+    case 20:
+      if (n<=words/4) {
+        auto* addresses=reinterpret_cast<V*>(ptr);
+        sort(addresses,addresses+n,n,[](V a,V b){return a<b;});
+        ok=true;
+      }
+      break;
   }
   return ok ? 0 : -1;
 }

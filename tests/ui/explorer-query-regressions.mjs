@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { queryFunctions, queryStrings } from '../../js/ui/explorer-index.js';
+import { queryFunctions, queryFunctionsFast, queryStrings } from '../../js/ui/explorer-index.js';
 
 const functions = Array.from({ length:601 }, (_, i) => ({ address:BigInt(0x1000 + i * 4), name:`function_${i}`, size:4n }));
 let snapshots = 0;
@@ -53,3 +53,13 @@ do {
 assert.deepEqual(collected, strings.filter(row => row.text.includes('needle')), 'every filtered string remains reachable');
 assert.equal(await queryStrings(strings, ''), strings, 'the unfiltered list retains its lazy bounded DOM source');
 console.log('ok — explorer paging, bounded stale recovery and source completeness');
+
+// REG-FILTER-WORDS: "AppController did" found nothing in bainary-test. Words in
+// any order match after every whole-query match; one missing word is no match.
+{
+  const names = ['-[AppController application:didFinishLaunchingWithOptions:]', '-[AppController applicationDidBecomeActive:]', 'AppController did it', '-[RootViewController didReceiveMemoryWarning]', '-[AppController window]'];
+  const wordApp = { symbols:{ funcs:names.map((_, i) => BigInt(0x1000 + i * 4)), addrs:names.map((_, i) => BigInt(0x1000 + i * 4)), names } };
+  const found = (await queryFunctionsFast(wordApp, 'AppController did', { sort:'address' })).items.map((row) => row.name);
+  assert.deepEqual(found, [names[2], names[0], names[1]]);
+  assert.equal((await queryFunctionsFast(wordApp, 'AppController nothing')).items.length, 0);
+}

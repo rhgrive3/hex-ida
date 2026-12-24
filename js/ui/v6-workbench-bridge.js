@@ -358,7 +358,15 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
   } else if (failed) {
     text = choose('索引の作成に失敗した項目があります', 'Some indexing steps failed');
   } else if (partial) {
-    text = choose('索引は一部のみです', 'Partial index');
+    // Say which part is unfinished: "一部のみ" alone left the reader guessing
+    // whether functions, names or callers were missing (REG-HUD-PARTIAL).
+    const labels = { names: ['名前', 'names'], strings: ['文字列の参照', 'string references'], callgraph: ['呼び出し', 'calls'], goals: ['候補', 'suggestions'] };
+    const unfinished = Object.entries(staged.stages)
+      .filter(([id, stage]) => labels[id] && (stage?.partial || stage?.status === AUTO_ANALYSIS_STATUS.SKIPPED))
+      .map(([id]) => labels[id]);
+    text = unfinished.length
+      ? choose(`索引は一部のみです（途中まで: ${unfinished.map((pair) => pair[0]).join('・')}）`, `Partial index (unfinished: ${unfinished.map((pair) => pair[1]).join(', ')})`)
+      : choose('索引は一部のみです', 'Partial index');
   } else if (done) {
     const named = Number(staged.recoveredNamesSummary?.named ?? names.completed ?? 0);
     const total = Number(staged.recoveredNamesSummary?.total ?? names.total ?? 0);
@@ -4043,7 +4051,7 @@ export class V6Workbench {
     }
   }
 
-  getBeginnerAutoGuide({ limit = 5, functions = null } = {}) {
+  getBeginnerAutoGuide({ limit = 5, functions = null, autoWasm = false } = {}) {
     const progress = buildAutoAnalysisProgressModel(this.getAutoAnalysisState());
     let fnList = Array.isArray(functions) ? functions : null;
     if (!fnList) {
@@ -4071,7 +4079,7 @@ export class V6Workbench {
       for (const k of this._wasmIndex.xrefByFunc.keys()) addCandidate(k);
     }
     if (candidateVas.size < maxCandidates && fnList.length > 0) {
-      const preRanked = rankStarterFunctions(fnList, { limit: maxCandidates });
+      const preRanked = rankStarterFunctions(fnList, { limit: maxCandidates, autoWasm });
       for (const item of preRanked) {
         if (candidateVas.size >= maxCandidates) break;
         addCandidate(item?.vaHex);
@@ -4085,7 +4093,7 @@ export class V6Workbench {
       enrichmentsByVa.set(vaHex, this.getFunctionEnrichment(vaHex));
     }
 
-    const starterFunctions = rankStarterFunctions(fnList, { limit, enrichmentsByVa });
+    const starterFunctions = rankStarterFunctions(fnList, { limit, enrichmentsByVa, autoWasm });
     return { progress, starterFunctions };
   }
 

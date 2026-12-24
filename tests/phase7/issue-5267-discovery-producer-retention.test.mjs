@@ -67,6 +67,18 @@ const keyOf = (epoch) => `${epoch}:|slice:-1:text`;
 assert.equal(producers.has(keyOf(1)), false, 'oldest settled epoch must be evicted');
 assert.equal(producers.has(keyOf(RUNS)), true, 'newest settled epoch must remain cached');
 
+// REG-SIDEBAR-STALE: finished discovery tells the views. bainary-test kept
+// listing 153,492 functions after discovery had found 194,912.
+{
+  app.backend.gen = RUNS + 1;
+  app.symbols = freshSymbols(RUNS + 1);
+  const published = [];
+  app.syncSymbolsStore = () => published.push([app.symbols.gen, app.symbols.functionCount, app.symbols.functionDiscovery?.complete]);
+  await app.ensureFunctions(activeRegions[0]);
+  delete app.syncSymbolsStore;
+  assert.deepEqual(published, [[RUNS + 1, 1, true]]);
+}
+
 // Completed-symbol fast path must stay ahead of the producer map: same epoch,
 // same symbols, and same region must not re-run discovery after cache pruning.
 {

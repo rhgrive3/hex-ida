@@ -159,6 +159,7 @@ struct StyleCtx {
   int32_t        body_indent;
   bool           oom;
   StrMap         global_types;
+  int8_t         hidden_entry = -1;  // -1: not looked up yet; see style_hidden_entry
   const char*    dwarf_str_buf;
   uint32_t       dwarf_str_len;
   const HexFrameDwarfVar* dwarf_vars;
@@ -292,6 +293,11 @@ struct StyleCtx {
     return true;
   }
 };
+
+// REG-IDA-HIDDEN-ENTRY-CALLS: control can enter where the text shows no edge
+// (ida_style_opt.cpp).
+bool style_hidden_entry(StyleCtx& ctx, const AVec<StyleRec>& body);
+bool may_reach_hidden_entry(Str code);
 
 // ============================================================================
 // Constant Tables (exact 1:1 parity with js/decompiler/ida-style.js)

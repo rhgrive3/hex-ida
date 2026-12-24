@@ -1,4 +1,5 @@
 #include "decompiler/ida_style_common.hpp"
+#include "ida_message_send.hpp"
 
 namespace hex_style {
 
@@ -611,6 +612,8 @@ static bool is_straight_line_dce_stmt(const StyleRec& r) {
 }
 
 static bool has_non_sizeof_call_expr(Str s) {
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (hex_ida_msg::has_message_send(s.p, s.n)) return true;
   for (uint32_t i = 0u; i < s.n; ++i) {
     if (s.p[i] == '(' && i > 0u) {
       int32_t j = static_cast<int32_t>(i) - 1;
@@ -726,7 +729,7 @@ static bool parse_u128_store_stmt(Str code, Str& out_lhs_deref, Str& out_dst_ptr
   return true;
 }
 
-static bool is_dead_in_straight_line_after(const StyleCtx& ctx, const AVec<StyleRec>& body,
+static bool is_dead_in_straight_line_after(StyleCtx& ctx, const AVec<StyleRec>& body,
                                            const AVec<uint32_t>& idxs, uint32_t start_idx,
                                            int32_t indent, Str v) {
   bool dead = false;
@@ -740,6 +743,10 @@ static bool is_dead_in_straight_line_after(const StyleCtx& ctx, const AVec<Style
       break;
     }
     if (n.code.find_char('{') >= 0 || n.code.find_char('}') >= 0) {
+      stopped = true;
+      break;
+    }
+    if (style_hidden_entry(ctx, body) && may_reach_hidden_entry(n.code)) {
       stopped = true;
       break;
     }
@@ -975,7 +982,143 @@ static bool eliminate_straight_line_dead_local_assigns(StyleCtx& ctx, AVec<Style
   return changed;
 }
 
+// True when control can enter the body where the text shows no edge: at an
+// unresolved indirect branch (`__asm("br x9");`) or an exception landing pad.
+//
+// REG-IDA-HIDDEN-ENTRY-CALLS: 0x1012c42e8 of bainary-test reads
+//   `__asm("br x9"); goto L; ... x0 = sub_1012C4418(a1, x19, a2, a3); goto M;`
+// where the switch cases carry no label because only `br x9` enters them.
+// "Unreachable after a jump" removed every case, calls included; they must stay.
+// The same happened to landing pads (0x100444f74: `sub_1000916C8(x0_1)`).
+// Test: tests/decompiler/ida-call-conservation.test.mjs.
+static bool is_indirect_branch_lit(Str lit) {
+  Str t = lit.trim();
+  if (t.n > 0u && t.p[0] == '"') t = t.slice(1u, t.n);
+  static const char* const kBr[] = {"br", "braa", "brab", "braaz", "brabz"};
+  for (uint32_t i = 0u; i < sizeof(kBr) / sizeof(kBr[0]); ++i) {
+    if (starts_with_word_c(t, kBr[i])) return true;
+  }
+  return false;
+}
+
+static bool has_hidden_entry(const StyleCtx& ctx, const AVec<StyleRec>& body) {
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const StyleRec& r = body[i];
+    if (r.removed()) continue;
+    if (r.cmt.n > 0u && r.cmt.find_c("Exception landing pads") >= 0) return true;
+    const bool is_asm = starts_with_word_c(r.code, "__asm");
+    for (uint32_t k = 0u; k < r.lit_count; ++k) {
+      Str lit = ctx.lits_pool[r.lit_start + k];
+      if (is_asm && is_indirect_branch_lit(lit)) return true;
+      if (lit.starts_with_c("/* Exception landing pads")) return true;
+    }
+  }
+  return false;
+}
+
+// A call of any form, by the statement's text.
+static bool stmt_has_call(Str s) {
+  if (hex_ida_msg::has_message_send(s.p, s.n) || c_has_indirect_call(s)) return true;
+  for (uint32_t i = 0u; i < s.n; ++i) {
+    if (!is_ident_start(s.p[i]) || (i > 0u && is_word(s.p[i - 1u]))) continue;
+    uint32_t e = i;
+    while (e < s.n && is_word(s.p[e])) ++e;
+    uint32_t q = e;
+    while (q < s.n && is_ws(s.p[q])) ++q;
+    Str w = s.slice(i, e);
+    if (q < s.n && s.p[q] == '(' && !is_keyword(w) && !is_pure_helper(w) && !is_type_word(w)) return true;
+    i = e - 1u;
+  }
+  return false;
+}
+
+// Value helpers whose bodies the decompiler emits itself (c-output-closure.js).
+static bool is_discard_pure_helper(Str s) {
+  static const char* const kHelpers[] = {
+    "bit_extract", "bit_insert", "sext", "zext", "__arm64_ubfiz", "__arm64_sbfiz", "__arm64_sbfx",
+    "__hex_u32_to_f32", "__hex_u64_to_f64", "__hex_f32_to_u32", "__hex_f64_to_u64",
+  };
+  for (uint32_t i = 0u; i < sizeof(kHelpers) / sizeof(kHelpers[0]); ++i) {
+    if (s.eq_c(kHelpers[i])) return true;
+  }
+  return false;
+}
+
+// A statement that computes a value and throws it away, with no side effect.
+//
+// REG-IDA-DISCARDED-PURE-VALUE: 0x1007e011c of bainary-test showed
+//   `bit_extract(~(sext(t17) ^ 0xFFFFFFFF) & (sext(t17) ^ (sext(t17) - 0)), 31, 1);`
+// (dead NZCV bits). Only integer operators, literals, plain names and the emitted
+// value helpers are admitted: a cast, any other call, a message send, a write, a
+// division, or a memory read (it may fault or be volatile) keeps the statement.
+// Test: tests/decompiler/ida-call-conservation.test.mjs.
+static bool is_discarded_pure_stmt(const StyleRec& r) {
+  if (r.removed() || r.blank() || r.cmt.n > 0u || r.lit_count > 0u || is_decl_rec(r)) return false;
+  Str c = r.code;
+  if (c.n < 4u || c.p[c.n - 1u] != ';' || c.p[c.n - 2u] != ')') return false;
+  Str e = c.slice(0u, c.n - 1u);
+  uint32_t calls = 0u;
+  bool operand = false;  // the previous token was an operand
+  for (uint32_t i = 0u; i < e.n;) {
+    const char ch = e.p[i];
+    if (is_ws(ch)) { ++i; continue; }
+    if (is_word(ch)) {
+      if (operand) return false;
+      uint32_t s = i;
+      while (i < e.n && is_word(e.p[i])) ++i;
+      Str w = e.slice(s, i);
+      operand = true;
+      if (!is_ident_start(ch)) continue;
+      uint32_t q = i;
+      while (q < e.n && is_ws(e.p[q])) ++q;
+      const bool call = q < e.n && e.p[q] == '(';
+      if (is_keyword(w) || is_type_word(w) || w.eq_c("__asm") || (call && !is_discard_pure_helper(w))) return false;
+      if (call) { ++calls; operand = false; }
+      continue;
+    }
+    if (ch == '(') { if (operand) return false; ++i; continue; }
+    if (ch == ')') { if (!operand) return false; ++i; continue; }
+    if (ch == '~' || ch == '!') {
+      if (ch == '!' && i + 1u < e.n && e.p[i + 1u] == '=') {
+        if (!operand) return false;
+        operand = false; i += 2u; continue;
+      }
+      if (operand) return false;
+      ++i; continue;
+    }
+    if (ch == '-' || ch == '+') {
+      if (i + 1u < e.n && (e.p[i + 1u] == ch || e.p[i + 1u] == '=' || e.p[i + 1u] == '>')) return false;
+      operand = false; ++i; continue;
+    }
+    if (ch == ',' ) { if (!operand) return false; operand = false; ++i; continue; }
+    // binary only: a `*` or `&` with no operand on its left reads memory or takes an address
+    if (!operand) return false;
+    const char nx = i + 1u < e.n ? e.p[i + 1u] : '\0';
+    uint32_t len = 0u;
+    if (ch == '=' && nx == '=') len = 2u;
+    else if (ch == '<' || ch == '>') len = (nx == ch || nx == '=') ? 2u : 1u;
+    else if (ch == '&' || ch == '|') len = nx == ch ? 2u : 1u;
+    else if (ch == '*' || ch == '^') len = 1u;
+    if (len == 0u) return false;
+    if (i + len < e.n && e.p[i + len] == '=') return false;
+    operand = false;
+    i += len;
+  }
+  return operand && calls > 0u;
+}
+
 }  // namespace
+
+bool style_hidden_entry(StyleCtx& ctx, const AVec<StyleRec>& body) {
+  if (ctx.hidden_entry < 0) ctx.hidden_entry = has_hidden_entry(ctx, body) ? 1 : 0;
+  return ctx.hidden_entry == 1;
+}
+
+// A dead-value scan must stop here with "maybe read": control can leave for a
+// hidden entry, whose reads the scan does not see. Mirrors mayReachHiddenEntry.
+bool may_reach_hidden_entry(Str code) {
+  return starts_with_word_c(code, "return") || starts_with_word_c(code, "__asm") || stmt_has_call(code);
+}
 
 bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
                                      const AVec<uint32_t>& idxs, bool strip_void) {
@@ -1000,6 +1143,12 @@ bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
     }
     // Safe NOP statement
     if (is_safe_nop_stmt(ctx, r) && !after_braceless && !label_before_end) {
+      r.set_removed(true);
+      changed = true;
+      continue;
+    }
+    // REG-IDA-DISCARDED-PURE-VALUE (display view only)
+    if (strip_void && !after_braceless && !label_before_end && is_discarded_pure_stmt(r)) {
       r.set_removed(true);
       changed = true;
       continue;
@@ -1095,10 +1244,16 @@ bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
         ++j;
       }
       if (last_balanced_len > 0u && !has_jump_target) {
-        for (uint32_t k = 0u; k < last_balanced_len; ++k) {
-          body[dead[k]].set_removed(true);
+        // REG-IDA-HIDDEN-ENTRY-CALLS: see has_hidden_entry. Even without a known
+        // hidden entry, a run that calls something is shown, never dropped.
+        bool keep = style_hidden_entry(ctx, body);
+        for (uint32_t k = 0u; k < last_balanced_len && !keep; ++k) keep = stmt_has_call(body[dead[k]].code);
+        if (!keep) {
+          for (uint32_t k = 0u; k < last_balanced_len; ++k) {
+            body[dead[k]].set_removed(true);
+          }
+          changed = true;
         }
-        changed = true;
       }
     }
   }
@@ -1800,6 +1955,7 @@ struct OptState {
       if (n.removed() || n.blank()) continue;
       if (n.indent != ind) return false;
       if (is_label_code(n.code) || is_case_or_default(n.code)) return false;
+      if (style_hidden_entry(ctx, body) && may_reach_hidden_entry(n.code)) return false;
       if (starts_with_word_c(n.code, "return")) return c_count_ident(n.code, name) == 0u;
       if (!is_simple_stmt(n)) return false;
       AssignPair a = c_parse_assign(n.code);
@@ -1871,7 +2027,7 @@ struct OptState {
 
   bool scan_dead(const AVec<uint32_t>& rs, uint32_t j, int32_t ind,
                  Str name, uint32_t depth, const VisSet& visiting) const {
-    if (depth > 12u) return false;
+    if (depth > 12u || style_hidden_entry(ctx, body)) return false;
     while (j < rs.len) {
       const StyleRec& n = body[rs[j]];
       if (n.indent < ind) {
@@ -1960,7 +2116,7 @@ struct OptState {
     }
     if (!any_other) return true;
     bool cf = (cached_cf >= 0) ? (cached_cf != 0) : has_control_flow(rs);
-    if (cf) return false;
+    if (cf || style_hidden_entry(ctx, body)) return false;
     VisSet empty{};
     return scan_dead(rs, idx + 1u, body[rs[idx]].indent, name, depth, empty);
   }
@@ -2605,9 +2761,14 @@ struct OptState {
 
       if (c_reads_memory(a.rhs) && (!c_is_pure_expr(target) || (has_ustore && !c_is_pure_expr(ustore_lhs)))) {
         bool mem_into_call_ok = false;
-        if (pure && !has_ustore) {
+        if ((pure || (target.n > 0u && target.p[0] == '[')) && !has_ustore) {
           Str bc = c_bare_call(target);
-          if (bc.n > 0u) {
+          if (bc.n > 0u && bc.p[0] == '[') {
+            // `[recv sel:v]`: the receiver and every argument must be pure; a call
+            // moved here (next line only, see below) must also not cross a load
+            Str inner = c_replace_ident_one(ctx.a, bc.slice(1u, bc.n - 1u), v, str_c("0"), false);
+            if (c_is_pure_expr(inner) && (pure || !c_reads_memory(inner))) mem_into_call_ok = true;
+          } else if (bc.n > 0u) {
             int32_t open_p = bc.find_char('(');
             if (open_p >= 0 && static_cast<uint32_t>(open_p) + 1u < bc.n) {
               AVec<Str> cargs{};
@@ -2625,7 +2786,10 @@ struct OptState {
       }
 
       if (!pure) {
-        if (j != i + 1u) continue;
+        // #10170: never sink an unconditional f() into [a set:b ? v : c].
+        // See ida-call-conservation.test.mjs for short-circuit arguments too.
+        if (j != i + 1u || target.find_char('?') >= 0 ||
+            target.find_c("&&") >= 0 || target.find_c("||") >= 0) continue;
         Str target_no_v = c_replace_ident_one(ctx.a, target, v, str_c("0"), false);
         bool call_into_call_ok = false;
         if (!c_is_pure_expr(target_no_v)) {
@@ -2636,7 +2800,13 @@ struct OptState {
           }
           bool is_io = callee.n > 0u && is_io_call_name(callee);
           Str bc = !is_io ? c_bare_call(target) : Str{nullptr, 0u};
-          if (bc.n > 0u && ncnt == 1u) {
+          if (bc.n > 0u && ncnt == 1u && bc.p[0] == '[') {
+            // `v = f(a); [v sel:b];` -> `[f(a) sel:b];` when nothing else in the send can observe the move
+            Str inner = c_replace_ident_one(ctx.a, bc.slice(1u, bc.n - 1u), v, str_c("0"), false);
+            if (c_is_pure_expr(inner) && !c_reads_memory(inner) && target.n + a.rhs.n <= 120u) {
+              call_into_call_ok = true;
+            }
+          } else if (bc.n > 0u && ncnt == 1u) {
             int32_t open_p = bc.find_char('(');
             if (open_p >= 0 && static_cast<uint32_t>(open_p) + 1u < bc.n) {
               AVec<Str> cargs{};

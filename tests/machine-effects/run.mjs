@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { scheduleMachineEffectFiles } from '../support/machine-effects-scheduling.mjs';
+import { runMachineEffectFiles } from '../support/machine-effects-scheduling.mjs';
 import { assertMachineEffectsPrerequisites } from '../../tools/validation/machine-effects/prerequisites.mjs';
 
 assertMachineEffectsPrerequisites();
@@ -24,18 +24,6 @@ if (files.length === 0) throw new Error('machine-effects: no Phase 2 tests disco
 // to avoid a late critical-path tail, while results are still published in the
 // original canonical filename order after every worker settles.
 const concurrency = Math.max(1, Math.min(4, os.availableParallelism()));
-const results = new Array(files.length);
-const workItems = scheduleMachineEffectFiles(files);
-let nextWorkIndex = 0;
-
-async function worker() {
-  while (true) {
-    const item = workItems[nextWorkIndex++];
-    if (!item) return;
-    results[item.index] = await runFile(item.file);
-  }
-}
-
 function runFile(file) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [path.join(directory, file)], {
@@ -59,7 +47,7 @@ function runFile(file) {
   });
 }
 
-await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, () => worker()));
+const results = await runMachineEffectFiles(files, concurrency, runFile);
 
 const failures = [];
 for (const result of results) {

@@ -226,3 +226,12 @@ test('whole-app analysis progressView never moves steps, label, or bar backwards
     pv.done();
   });
 });
+
+// REG-HUD-PARTIAL: after bainary-test the indicator only said 「索引は一部のみです」.
+test('a partial index names the parts that are unfinished', async () => {
+  const { formatStagedAutoAnalysisStatus } = await import('../js/ui/v6-workbench-bridge.js');
+  const done = { status: 'done', partial: false };
+  const state = { staged: { status: 'done', stages: { names: { ...done }, strings: { ...done, partial: true }, callgraph: { status: 'skipped' }, goals: { ...done } } } };
+  assert.equal(formatStagedAutoAnalysisStatus(state, { lang: 'ja' }).text, '索引は一部のみです（途中まで: 文字列の参照・呼び出し）');
+  assert.equal(formatStagedAutoAnalysisStatus(state, { lang: 'en' }).text, 'Partial index (unfinished: string references, calls)');
+});

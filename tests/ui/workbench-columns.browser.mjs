@@ -445,8 +445,67 @@ async function controls() {
   }
 }
 
+/* The list of a large file (bainary-test: 153,492 functions, 194,912 after
+   discovery), on the real sidebar with a stand-in for the analysis. */
+async function largeList() {
+  const { page, close } = await open(1440, 900);
+  await page.evaluate(async () => {
+    const { createFunctionSidebar } = await import('/js/ui/function-sidebar.js');
+    const all = (count, step) => Array.from({ length: count }, (_, i) => ({ addr: BigInt(0x100000000 + i * step), name: `sub_${(0x100000000 + i * step).toString(16).toUpperCase()}` }));
+    const t = window.__big = { rows: all(150_000, 16), all, current: null };
+    const app = { prefs: {}, symbols: { get funcs() { return t.rows; } } };
+    t.sidebar = createFunctionSidebar({
+      app, text: (ja) => ja, labelOf: (item) => item.name, currentFunction: () => t.current, open: () => {}, isBusy: () => false,
+      mount: (root) => { root.id = 'big-list'; root.style.cssText = 'position:fixed;inset:0 auto 0 0;width:232px;height:900px;z-index:9999;display:flex;flex-direction:column'; document.body.append(root); },
+      query: async (q) => t.rows.filter((row) => row.name.includes(q)),
+    });
+    t.sidebar.setVisible(true);
+  });
+  const list = page.locator('#big-list');
+  await check('desktop: REG-SIDEBAR-TYPING: a filter over 150,000 functions answers at once', async () => {
+    await list.locator('.ui-function-list-row').first().waitFor();
+    const ms = await page.evaluate(async () => {
+      const root = document.querySelector('#big-list'); const input = root.querySelector('input'); const body = root.querySelector('.ui-function-list-body');
+      const from = performance.now(); input.value = 'sub_1000F0000'; input.dispatchEvent(new Event('input', { bubbles: true }));
+      while (body.dataset.query !== input.value && performance.now() - from < 5000) await new Promise((r) => setTimeout(r, 10));
+      return performance.now() - from;
+    });
+    assert.ok(ms < 1200, `${ms} ms`); // the old pause alone was 1,500 ms
+  });
+  await check('desktop: REG-SIDEBAR-ANCHOR: functions found above the reader do not move the list', async () => {
+    const seen = await page.evaluate(async () => {
+      const t = window.__big; const root = document.querySelector('#big-list'); const input = root.querySelector('input'); const body = root.querySelector('.ui-function-list-body');
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true }));
+      while (body.dataset.query !== '') await pause(20);
+      const scroller = root.querySelector('.ui-virtual-list');
+      scroller.scrollTop = 20_000; await pause(100);
+      const top = () => { const box = scroller.getBoundingClientRect(); return [...root.querySelectorAll('.ui-function-list-row')].find((row) => row.getBoundingClientRect().bottom > box.top + 1).textContent; };
+      const before = top();
+      t.rows = [...Array.from({ length: 40_000 }, (_, i) => ({ addr: BigInt(0x1000 + i * 16), name: `new_${i}` })), ...t.rows];
+      t.sidebar.invalidate();
+      const foot = root.querySelector('.ui-function-list-foot');
+      for (let i = 0; i < 400 && !/190,000/.test(foot.textContent); i++) await pause(20);
+      return { before, after: top(), foot: foot.textContent };
+    });
+    assert.match(seen.foot, /190,000/);
+    assert.equal(seen.after, seen.before);
+  });
+  await check('desktop: REG-SIDEBAR-OBJC-NAMES: methods of one class can be told apart', async () => {
+    const shown = await page.evaluate(async () => {
+      const t = window.__big; const root = document.querySelector('#big-list'); const input = root.querySelector('input');
+      t.rows = ['applicationDidBecomeActive:', 'applicationWillTerminate:'].map((s, i) => ({ addr: BigInt(4096 + i * 4), name: `-[AppController ${s}]` }));
+      input.value = 'App'; input.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 900));
+      return [...root.querySelectorAll('.ui-function-list-row')].map((row) => { const part = row.querySelector('.ui-fn-selector'); return { text: row.textContent, readable: !!part && part.clientWidth / part.scrollWidth > 0.7 }; });
+    });
+    assert.deepEqual(shown, [{ text: '-[AppController applicationDidBecomeActive:]', readable: true }, { text: '-[AppController applicationWillTerminate:]', readable: true }]);
+  });
+  await close();
+}
+
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await findings(); await Promise.all([columns(), narrower(), frame()]); await Promise.all([narrowFrame(), controls()]); }
+try { await findings(); await Promise.all([columns(), narrower(), frame()]); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;

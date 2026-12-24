@@ -7,6 +7,7 @@ import {
   normalizeVaHex,
   toSafeByteSize,
 } from '../../analysis/common/v6-auto-contracts.js';
+import { starterBatch } from '../../analysis/auto-structure-wasm.js';
 import { pick } from '../../i18n.js';
 
 const ALL_STATUS_VALUES = new Set(/** @type {string[]} */ (Object.values(AUTO_ANALYSIS_STATUS)));
@@ -462,10 +463,10 @@ function buildStarterReason(category, { hasTrueDemangle, stlRecognized }) {
  * Rank starter functions for beginners using exclusive category priority and additive scoring.
  * Category priority: entrypoint > crypto > obfuscated > rmw > library > app_logic.
  * @param {Array<Record<string, unknown>>} [functions]
- * @param {{ limit?: number, enrichmentsByVa?: Map<unknown, Record<string, unknown>>|Record<string, Record<string, unknown>>|null }} [opts]
+ * @param {{ limit?: number, autoWasm?: boolean, enrichmentsByVa?: Map<unknown, Record<string, unknown>>|Record<string, Record<string, unknown>>|null }} [opts]
  * @returns {Array<{ vaHex: string, displayName: string, score: number, reason: string, category: 'entrypoint'|'crypto'|'obfuscated'|'rmw'|'app_logic'|'library' }>}
  */
-export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByVa = null } = {}) {
+export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByVa = null, autoWasm = false } = {}) {
   if (!Array.isArray(functions) || functions.length === 0) return [];
 
   const parsedLimit = limit == null ? 5 : Number(limit);
@@ -474,6 +475,7 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
 
   const enrichmentMap = buildNormalizedEnrichmentMap(enrichmentsByVa);
   const rankedByVa = new Map();
+  const batch = autoWasm ? starterBatch(safeLimit) : null;
 
   for (const fn of functions) {
     if (!fn || typeof fn !== 'object') continue;
@@ -562,6 +564,13 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
     const vtableCount = Array.isArray(wasmHints?.vtableRefs) ? wasmHints.vtableRefs.length : 0;
     const hasMeaningfulName = !isStrippedFunctionName(displayName);
 
+    if (batch) {
+      const flags = +isEntrypoint | (+isCrypto << 1) | (+isObfuscated << 2) | (+isRmw << 3)
+        | (+isLibrary << 4) | (+hasMeaningfulName << 5) | (+hasTrueDemangle << 6)
+        | (+stlRecognized << 7) | (+(jumpTableCount > 0) << 8) | (+(vtableCount > 0) << 9);
+      batch.add({ vaHex, displayName, category, hasTrueDemangle, stlRecognized }, size, flags);
+      continue;
+    }
     // Additive score across all independent signals; floor at 0.
     let rawScore = 0;
     if (isEntrypoint) rawScore += 100;
@@ -597,6 +606,9 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
     }
   }
 
+  if (batch) return batch.finish().map(({ vaHex, displayName, score, category, hasTrueDemangle, stlRecognized }) => ({
+    vaHex, displayName, score, reason:buildStarterReason(category, { hasTrueDemangle, stlRecognized }), category,
+  }));
   const sorted = [...rankedByVa.values()].sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
     if (a.vaBig < b.vaBig) return -1;

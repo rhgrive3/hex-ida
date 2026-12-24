@@ -1,3 +1,4 @@
+import { globalReferenceBatches, referenceWindow } from './auto-structure-wasm.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { investigationServiceFor } from './investigation-service.js';
@@ -30,6 +31,7 @@ function normalizeOptions(value) {
   if (typeof value === 'function') return { onProgress:value, signal:null, priority:'user-visible', budget:null };
   const options = value && typeof value === 'object' ? value : {};
   return {
+    autoWasm:options.autoWasm === true,
     signal:options.signal ?? null,
     onProgress:typeof options.onProgress === 'function' ? options.onProgress : null,
     priority:options.priority ?? 'user-visible',
@@ -207,8 +209,10 @@ function programArchitecture(app) {
 function programArtifactIdentity(app, architecture = programArchitecture(app)) {
   return `${artifactIdentityOf(app)}|arch:${architecture}`;
 }
-function programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration) {
-  return `${epoch}:${artifact}:${symbolsGeneration}:${key}:${sourceGeneration}`;
+// REG-AUTO-CACHE: never attach an automatic consumer to an in-flight
+// manual scan. A manual producer can restart in JS after a rejected block.
+function programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration, strict) {
+  return `${epoch}:${artifact}:${symbolsGeneration}:${key}:${sourceGeneration}:${+!!strict}`;
 }
 async function ensureCurrentProgramForInvestigation(app, options = {}) {
   // A shared ProgramIndex is intentionally generation-bound: if another
@@ -321,10 +325,30 @@ function boundedRefCount(scan) {
   const requested = Number.isSafeInteger(scan?.refCount) ? scan.refCount : (scan?.refTo?.length || 0);
   return Math.max(0, Math.min(requested, scan?.refFrom?.length || 0, scan?.refTo?.length || 0, scan?.refKind?.length || 0));
 }
-async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yieldEvery = null } = {}) {
+async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yieldEvery = null, autoWasm = false } = {}) {
   const count = boundedRefCount(scan);
   if (!ranges?.length) {
     if (count > 0) throwIfAborted(signal);
+    return count;
+  }
+  if (autoWasm && count) {
+    const classify = globalReferenceBatches(ranges);
+    // REG-AUTO-REF-YIELD (tests/wasm-worker-strings.test.mjs): even with a
+    // frozen clock, a 32,769th reference must wait for pending cancellation.
+    const batchSize = 32_768;
+    for (let base = 0; base < count; base += batchSize) {
+      throwIfAborted(signal);
+      const end = Math.min(base + batchSize, count);
+      const refs = referenceWindow(scan.refTo, base, end);
+      const hits = classify(refs);
+      for (let j=0; j<hits.length; j+=2) {
+        const addr = refs[hits[j]], region = ranges[hits[j+1]].region;
+        const key = addr.toString(), previous = counts.get(key);
+        if (previous) ++previous.refs;
+        else counts.set(key, { addr, refs:1, region:region.name || region.section || region.id || '' });
+      }
+      if (end < count) await yieldMainRealm(signal);
+    }
     return count;
   }
   const explicitCadence = yieldEvery != null ? Math.max(1, Number(yieldEvery) || REF_YIELD_EVERY) : null;
@@ -426,6 +450,7 @@ function createStringEntry(app, key, initialOptions = {}) {
         batchConfig,
         signal: controller.signal,
         epoch,
+        autoWasm:initialOptions.autoWasm,
         validateRow: canonicalStringResultRow,
         analysisPriority: String(entry.producerOptions.priority || 'user-visible'),
         awaitRequest: requestWithSignal,
@@ -463,6 +488,7 @@ function createStringEntry(app, key, initialOptions = {}) {
     // Backend-partial regions are also listed in skipped, so only the local
     // budget verdict decides terminality here.
     Object.defineProperties(rows, {
+      __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false },
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
       __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
@@ -507,12 +533,13 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     progressIsCurrent: () => isCurrent() && (boundSymbolsGeneration === null || boundSymbolsGeneration === symbolsGenerationOf(app)),
   };
   const requestedSymbolsGeneration = symbolsGenerationOf(app);
-  const initialCacheKey = programCacheKey(epoch, artifact, requestedSymbolsGeneration, key, sourceGeneration);
+  const initialCacheKey = programCacheKey(epoch, artifact, requestedSymbolsGeneration, key, sourceGeneration, initialOptions.autoWasm);
   let cacheKey = initialCacheKey;
   entry.promise = (async () => {
     const primary = regions.find((region) => region.section === '__text') || regions[0];
     let discoveryProgressOpen = true;
     const discoveryRequest = app.ensureFunctions?.(primary, {
+      autoWasm:initialOptions.autoWasm,
       signal:controller.signal,
       onProgress:(progress) => { if (discoveryProgressOpen) publishProgress(entry, progress); },
       priority:entry.producerOptions.priority,
@@ -542,7 +569,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
     const symbolsGeneration = symbolsGenerationOf(app);
     boundSymbolsGeneration = symbolsGeneration;
-    const nextCacheKey = programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration);
+    const nextCacheKey = programCacheKey(epoch, artifact, symbolsGeneration, key, sourceGeneration, initialOptions.autoWasm);
     if (nextCacheKey !== initialCacheKey) {
       const live = mapFor(PROGRAM_ENTRIES, app);
       const existing = live.get(nextCacheKey);
@@ -598,6 +625,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
         publishProgress(entry, { phase:'program', region:region.id, done:index + fraction, all:regions.length });
       }, {
         architecture,
+        ...(initialOptions.autoWasm ? { autoWasm:true } : {}),
         callLimit:splitLimit(calls, size, remainingBytes),
         refLimit:splitLimit(refs, size, remainingBytes),
         kindLimit:splitLimit(kinds, size, remainingBytes),
@@ -608,13 +636,13 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
         scanProgressOpen = false;
         if (scan && !scan.cancelled) {
           scans.push(scan);
-          scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal });
+          scannedRefs += await accumulateGlobalRefs(counts, scan, ranges, { signal:controller.signal, autoWasm:initialOptions.autoWasm });
           calls = Math.max(0, calls - Number(scan.callCount ?? scan.callFrom?.length ?? 0));
           refs = Math.max(0, refs - Number(scan.refCount ?? scan.refFrom?.length ?? 0));
           kinds = Math.max(0, kinds - Number(scan.kindsCovered ?? scan.kinds?.length ?? 0));
         } else failures.push(`${region.id}:program-scan-cancelled`);
       } catch (error) {
-        if (controller.signal.aborted) throw error;
+        if (controller.signal.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error;
         failures.push(`${region.id}:program-scan-failed`);
       } finally {
         scanProgressOpen = false;
@@ -632,6 +660,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     const stats = statsFor(program, counts, scannedRefs, entry.producerOptions, dataRangeUniverse.complete);
     Object.defineProperty(program, 'globalReferenceStats', { value:stats, enumerable:false, configurable:true });
     Object.defineProperties(program, {
+      __hexAutoWasm: { value: initialOptions.autoWasm === true, enumerable:false },
       __hexEpoch: { value: epoch, enumerable: false, configurable: true },
       __hexArtifact: { value: artifact, enumerable: false, configurable: true },
       __hexSourceGeneration: { value: sourceGeneration, enumerable: false, configurable: true },
@@ -772,7 +801,7 @@ export function installSharedAppArtifacts(app) {
     const epoch = epochOf(app);
     const artifact = artifactIdentityOf(app);
     const sourceGeneration = artifactSourceGeneration(app);
-    const key = `${epoch}:${artifact}:${sourceGeneration}`;
+    const key = `${epoch}:${artifact}:${sourceGeneration}:${+!!options.autoWasm}`;
     const map = pruneStaleEntries(STRING_ENTRIES, app, epoch, artifact, sourceGeneration);
     // Only a complete artifact short-circuits: a pinned partial would make a
     // transient backend gap permanent (#5337). External preset caches without
@@ -782,7 +811,7 @@ export function installSharedAppArtifacts(app) {
       || (cachedStrings?.__hexEpoch === epoch && cachedStrings?.__hexArtifact === artifact);
     const stringsSourceMatches = cachedStrings?.__hexSourceGeneration === sourceGeneration
       || (cachedStrings?.__hexSourceGeneration === undefined && sourceGeneration === 1);
-    if (cachedStrings?.complete === true && stringsStampMatches && stringsSourceMatches) return Promise.resolve(cachedStrings);
+    if ((!options.autoWasm || cachedStrings?.__hexAutoWasm === true) && cachedStrings?.complete === true && stringsStampMatches && stringsSourceMatches) return Promise.resolve(cachedStrings);
     let entry = liveEntry(map, key, map.get(key));
     if (!entry) {
       entry = createStringEntry(app, key, options);
@@ -810,14 +839,14 @@ export function installSharedAppArtifacts(app) {
     const artifact = programArtifactIdentity(app, architecture);
     const key = regions.map((region) => region.id).join('|');
     const sourceGeneration = artifactSourceGeneration(app);
-    const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key, sourceGeneration);
+    const mapKey = programCacheKey(epoch, artifact, symbolsGenerationOf(app), key, sourceGeneration, options.autoWasm);
     const map = pruneStaleEntries(PROGRAM_ENTRIES, app, epoch, artifact, sourceGeneration);
     const cachedProgram = app.program;
     const programStampMatches = (cachedProgram?.__hexEpoch === undefined && cachedProgram?.__hexArtifact === undefined)
       || (cachedProgram?.__hexEpoch === epoch && cachedProgram?.__hexArtifact === artifact);
     const programSourceMatches = cachedProgram?.__hexSourceGeneration === sourceGeneration
       || (cachedProgram?.__hexSourceGeneration === undefined && sourceGeneration === 1);
-    if (cachedProgram && app.programKey === key && cachedProgram.gen === app.symbols?.gen && cachedProgram.globalReferenceStats
+    if (cachedProgram && (!options.autoWasm || cachedProgram.__hexAutoWasm === true) && app.programKey === key && cachedProgram.gen === app.symbols?.gen && cachedProgram.globalReferenceStats
       && cachedProgram.completeness?.complete === true && programStampMatches && programSourceMatches) return Promise.resolve(cachedProgram);
     let entry = liveEntry(map, mapKey, map.get(mapKey));
     if (!entry) {

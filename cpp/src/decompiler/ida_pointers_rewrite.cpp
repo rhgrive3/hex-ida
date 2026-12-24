@@ -1,4 +1,5 @@
 #include "decompiler/ida_pointers_common.hpp"
+#include "ida_message_send.hpp"
 
 namespace hex_pointers {
 
@@ -1120,6 +1121,8 @@ static bool is_u128_elem_rw(Str ty) {
 }
 
 static bool has_side_effect_rw(Str s) {
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (hex_ida_msg::has_message_send(s.p, s.n)) return true;
   for (uint32_t i = 0; i < s.n; ++i) {
     char c = s.p[i];
     if (c == '+' && i + 1 < s.n && s.p[i + 1] == '+') return true;

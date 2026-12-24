@@ -403,3 +403,58 @@ test('delayed rows follow the latest keyboard selection, not the first group sho
     dom.restore();
   }
 });
+
+// REG-UNMAPPED-INSN: 0x100007728 of sub_10000761C (bainary-test) is a landing
+// pad behind the `ret` at 0x100007718. Opening a reference to it selected
+// `return 1;`, which has nothing to do with it.
+test('an instruction behind a ret is reported as missing, not shown as the return before it', async () => {
+  const dom = installMockDom();
+  const controller = new AbortController();
+  try {
+    const lines = [
+      { kind: 'sig', indent: 0, text: 'unsigned int sub_10000761c(void)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: 'work();', source: { addresses: [0x100007700n] } },
+      { kind: 'stmt', indent: 1, text: 'return 1;', source: { addresses: [0x100007718n] } },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ];
+    const open = (initialAddr, codeBreaks) => {
+      const missing = [];
+      const view = createDecompilerProvenanceView({ snapshotId: 's', value: { lines, codeBreaks } },
+        { signal: controller.signal, initialAddr, isCurrent: () => true, onUnmappedAddress: (a) => missing.push(a) });
+      return { view, missing };
+    };
+    const gone = open(0x100007728n, [0x100007718n]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(gone.view.selectedAddress(), null);
+    assert.equal(gone.view.code.querySelectorAll('.selected').length, 0);
+    assert.deepEqual(gone.missing, [0x100007728n]);
+    // Control still reaches these from the line before: the nearest line stands.
+    const near = open(0x100007708n, [0x100007718n]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(near.view.selectedAddress(), 0x100007700n);
+    const ret = open(0x100007718n, [0x100007718n]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ret.view.selectedAddress(), 0x100007718n);
+    assert.deepEqual([...near.missing, ...ret.missing], []);
+  } finally {
+    controller.abort();
+    dom.restore();
+  }
+});
+
+test('arm64CodeBreaks lists the instructions control does not continue past', async () => {
+  const { arm64CodeBreaks } = await import('../../js/decompile.js');
+  const ends = [0x14000002, 0xd61f0100, 0xd71f0910, 0xd61f081f, 0xd65f03c0, 0xd65f0bff, 0xd65f0fff, 0xd69f03e0, 0xd4200020, 0x00000000];
+  const continues = [0xd503201f, 0x94000002, 0xd63f0100, 0x54000040, 0xb4000040, 0x36000040, 0xd4000001, 0xf9400000];
+  assert.deepEqual(arm64CodeBreaks(ends, 0x1000n), ends.map((_, i) => 0x1000n + BigInt(i * 4)));
+  assert.deepEqual(arm64CodeBreaks(continues, 0x1000n), []);
+});
+
+test('#10170: authenticated returns break nearest-line navigation in both engines', async () => {
+  const {arm64CodeBreaks} = await import('../../js/decompile.js');
+  const words = [0x5500201f, 0x553fffff, 0xd65f0be1, 0xd65f0ffe, 0x5500201e, 0xd65f0bc1];
+  for (const options of [{_engine:'js'}, {autoWasm:true}]) {
+    assert.deepEqual(arm64CodeBreaks(words, 0x1000n, options), [0x1000n, 0x1004n, 0x1008n, 0x100cn]);
+  }
+});

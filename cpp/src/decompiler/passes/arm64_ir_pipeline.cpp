@@ -103,8 +103,12 @@ static inline bool is_swift_abi_symbol_name(const char* name, uint32_t len) {
   return false;
 }
 
+// REG-SUB-NAME-CASE: function 0x101AA6418 printed itself as `sub_101aa6418`
+// while its callers and every list in the UI say `sub_101AA6418`, so a copied
+// name found nothing.
+// Regression: test_default_name_is_upper_case in cpp/tests/test_ir_decompile_native.cpp.
 static bool format_default_sub_name(uint64_t base_addr, char* out, uint32_t cap, uint32_t* out_len) {
-  static constexpr char kHex[] = "0123456789abcdef";
+  static constexpr char kHex[] = "0123456789ABCDEF";
   char digits[16];
   uint32_t n = 0u;
   uint64_t v = base_addr;

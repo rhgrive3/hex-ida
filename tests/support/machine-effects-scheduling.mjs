@@ -33,3 +33,31 @@ export function scheduleMachineEffectFiles(files) {
     .map((file, index) => ({ file, index, priority: machineEffectSchedulingPriority(file) }))
     .sort((left, right) => right.priority - left.priority || left.index - right.index);
 }
+
+export async function runMachineEffectFiles(files, concurrency, runFile) {
+  const results = new Array(files.length);
+  const workItems = [];
+  // REG-RV64-ORACLE-ISOLATION: the single-instruction ADD replay can return
+  // "inconclusive" instead of "not-mismatch" under concurrent denominator
+  // scans. Run this file alone with the original budgets and result index.
+  // See semantic-v2/machine-effects-scheduling-contract.test.mjs.
+  for (const item of scheduleMachineEffectFiles(files)) {
+    if (path.basename(item.file) === 'sequence-mismatch-minimization.test.mjs') {
+      results[item.index] = await runFile(item.file);
+    } else {
+      workItems.push(item);
+    }
+  }
+  let nextWorkIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const item = workItems[nextWorkIndex++];
+      if (!item) return;
+      results[item.index] = await runFile(item.file);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, workItems.length) }, () => worker()));
+  return results;
+}

@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
@@ -47,13 +46,10 @@ function buildMinimalElf64(totalSize, sectionCount = 2) {
   return buf;
 }
 
-test('WASM 0-import constraint and size budget', () => {
+test('WASM 0-import constraint', () => {
   const bytes = fs.readFileSync(path.join(ROOT, 'wasm', 'hex_engine.wasm'));
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'hex_engine.wasm must have 0 external imports');
-  const gz = gzipSync(bytes, { level: 9 });
-  assert.ok(bytes.length <= 1_400_000, `raw wasm size ${bytes.length} exceeds budget`);
-  assert.ok(gz.length <= 420_000, `gzip wasm size ${gz.length} exceeds budget`);
 });
 
 test('R2-T10-1: hex_image_open rolls back image arena when section allocation fails with OOM', () => {

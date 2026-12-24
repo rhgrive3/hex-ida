@@ -2538,6 +2538,10 @@ test('PINPOINT: プロパティ表から、潰された ivar 名を補える', a
   ok(codes.includes('getter-verified'), '別名のアクセサを追えていない');
 });
 
+// REG-PINPOINT-RUNNER: synchronous work from unrelated tests blocked the
+// analysis promise for 3.5 s, exhausting its real 1.5 s deadline. Drain the
+// queue around this test so the original deadline measures its own analysis.
+await Promise.all(pending);
 test('PINPOINT: クラス表がなくても、形から場所を特定できる', async () => {
   const addr = 0x100003000n;
   const analyze = reader({
@@ -2567,6 +2571,8 @@ test('PINPOINT: クラス表がなくても、形から場所を特定できる'
   ok(codes.includes('loc-rmw'), '読んで計算して書き戻す形を根拠にできていない');
   ok(res.top.why.every((x) => proofText(x).length > 0), '文にできない証拠がある');
 });
+
+await Promise.all(pending);
 
 test('PINPOINT: スタックの一時置き場を「アプリが持っている値」と言わない', async () => {
   const addr = 0x100003100n;
