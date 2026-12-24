@@ -1,6 +1,5 @@
 /* Format-neutral backend facade. Legacy ARM64/Mach-O worker remains a compatibility engine. */
 import { LRU } from './lru.js';
-import { augmentAnalysisResultWithChainedImports } from './chained.js';
 import { markMachOSymbolTruthIncomplete, mergeMachOAnalysisResults } from './macho-analysis-merge.js';
 import { AnalysisCache } from './cache/analysis-cache.js';
 import { sha256BlobHex } from './cache/content-identity.js';
@@ -932,6 +931,12 @@ export class Backend {
     try {
       const legacy = await legacyPromise;
       assertCurrent();
+      // #8712 / #2622 startup graph tests: eager dyld decoding reaches 206
+      // modules (limit <200). A file switch or abort may
+      // occur while the module loads, before the first supplemental read.
+      const { augmentAnalysisResultWithChainedImports } = await import('./chained.js');
+      assertCurrent();
+      if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
       enriched = await augmentAnalysisResultWithChainedImports(file, sliceIndex, legacy);
       assertCurrent();
       if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
