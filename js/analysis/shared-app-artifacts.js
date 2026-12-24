@@ -333,10 +333,13 @@ async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yield
   }
   if (autoWasm && count) {
     const classify = globalReferenceBatches(ranges);
-    let lastYield = Date.now();
-    for (let base=0; base<count; base+=32768) {
+    // REG-AUTO-REF-YIELD (tests/wasm-worker-strings.test.mjs): even with a
+    // frozen clock, a 32,769th reference must wait for pending cancellation.
+    const batchSize = 32_768;
+    for (let base = 0; base < count; base += batchSize) {
       throwIfAborted(signal);
-      const refs = referenceWindow(scan.refTo, base, Math.min(base+32768,count));
+      const end = Math.min(base + batchSize, count);
+      const refs = referenceWindow(scan.refTo, base, end);
       const hits = classify(refs);
       for (let j=0; j<hits.length; j+=2) {
         const addr = refs[hits[j]], region = ranges[hits[j+1]].region;
@@ -344,7 +347,7 @@ async function accumulateGlobalRefs(counts, scan, ranges, { signal = null, yield
         if (previous) ++previous.refs;
         else counts.set(key, { addr, refs:1, region:region.name || region.section || region.id || '' });
       }
-      if (Date.now()-lastYield >= 16) { await yieldMainRealm(signal); lastYield=Date.now(); }
+      if (end < count) await yieldMainRealm(signal);
     }
     return count;
   }

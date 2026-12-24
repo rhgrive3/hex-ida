@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import * as engine from '../js/core/scan-worker-bridge.js';
 import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { machoBytes, workerClient } from './helpers/performance-worker.mjs';
-import { installSharedAppArtifacts } from '../js/analysis/shared-app-artifacts.js';
+import { installSharedAppArtifacts, __sharedAppArtifactInternalsForTests } from '../js/analysis/shared-app-artifacts.js';
 import { rankStarterFunctions } from '../js/ui/beginner/auto-analysis-guide.js';
 import { App } from '../js/app.js';
 
@@ -119,6 +119,23 @@ test('REG-GLOBAL-REF-BATCH: preserve preceding range on overlaps and misses acro
   const batch=globalReferenceBatches([{lo:1n,hi:20n},{lo:10n,hi:30n},{lo:32n,hi:1n<<64n}]);
   assert.deepEqual([...batch(BigUint64Array.of(1n,11n,30n))],[0,0,1,0]);
   assert.deepEqual([...batch(BigUint64Array.of(11n,25n,11n,0xffffffffffffffffn))],[0,0,1,1,2,1,3,2]);
+});
+
+test('REG-AUTO-REF-YIELD: pending cancellation stops the next Wasm batch even with a frozen clock',async t=>{
+  t.mock.method(Date,'now',()=>0);
+  const {accumulateGlobalRefs}=__sharedAppArtifactInternalsForTests;
+  const refs=new BigUint64Array(32769).fill(1n);
+  refs[32768]=2n;
+  const scan={refFrom:refs,refTo:refs,refKind:new Uint8Array(refs.length)};
+  const ranges=[{lo:1n,hi:3n,region:{name:'data'}}];
+  const counts=new Map(), controller=new AbortController();
+  queueMicrotask(()=>controller.abort());
+  await assert.rejects(accumulateGlobalRefs(counts,scan,ranges,{autoWasm:true,signal:controller.signal}),{name:'AbortError'});
+  assert.equal(counts.get('1').refs,32768);
+  assert.equal(counts.has('2'),false);
+  counts.clear();
+  assert.equal(await accumulateGlobalRefs(counts,scan,ranges,{autoWasm:true}),refs.length);
+  assert.equal(counts.get('2').refs,1);
 });
 
 test('REG-DISCOVERY-TAIL: alternate exact seeds, conditional targets and bounded propagation',()=>{
