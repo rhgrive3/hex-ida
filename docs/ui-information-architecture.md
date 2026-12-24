@@ -36,6 +36,11 @@ The persistent navigation has four entries only (`PRIMARY_NAV` in
 3. **索引 / Explorer** (`/explorer/functions`) — entity browsing/search.
 4. **結果 / Results** (`/results`) — revisit conclusions and evidence.
 
+The empty Code screen offers Open and Sample immediately. The guide opens
+from the link below them or on an explicit replay request in Settings.
+When moving through the index, rows shared by successive viewports keep their
+DOM nodes and focus. Search waits for IME composition to finish.
+
 The four entries live in the chrome row as compact tabs from 900px up, and are
 pinned to the bottom of the viewport below that. There is no left navigation
 rail: the width it would reserve belongs to the code (see Desktop for the
@@ -201,9 +206,11 @@ A function is one route (`/function/:address/:tab?`) with progressive tabs
   plus text representation. GraphView UI chrome, node aria-labels, overflow
   line counts, zoom/fit controls, legends, loop-header markers, and branch
   labels are fully localized in Japanese and English via `js/i18n.js`
-  (`pick()`).
+  (`pick()`). Single-column forward graphs use closer row spacing so
+  instructions are readable at 100%. Fit remains available in the toolbar.
 - **Calls** (`calls`) — callers/callees, entry paths
-  (`js/analysis/entry-paths.js`), and deduplicated call graph.
+  (`js/analysis/entry-paths.js`), and deduplicated call graph. Entry paths
+  expand on demand. Wide screens place the lists beside the graph.
 - **Evidence** (`evidence`) — observed facts vs inference.
 - **Runtime** (`runtime`) — runtime verification/debugger entry.
 
@@ -279,7 +286,9 @@ JavaScript avoids breakpoint-dependent behavior whenever CSS can express it.
 
 - persistent 4-item bottom navigation;
 - 44px minimum touch target;
-- address + assembly prioritized in ASM viewer;
+- address + assembly prioritized in ASM viewer, with the selected instruction
+  and explanation repeated in a wrapping pane below fixed-height rows,
+- paging arrows for overflowing tab lists, outside the tablist focus group,
 - bytes de-emphasized on narrow ASM layouts, available through Hex mode;
 - code and pseudocode own their horizontal scrolling;
 - Function Workspace is full route content, not nested sheets;
@@ -342,8 +351,9 @@ themes; whatever is inside reads the ordinary tokens.
 
 - Flat surfaces divided by hairlines. Neighbours that belong together (an
   address's actions, a pane's toolbar, the goals, the steps) share one outline.
-- Solid is the main action of the screen and nothing else. The one a screen is
-  about carries an arrow in a cell of its own.
+- A solid fill identifies the primary action. File and sample buttons pair a
+  leading icon with the verb. Example queries appear as text links above
+  the grid of investigation goals.
 - What is current, open or chosen has a line of the signal colour under it.
 - No shadows, glows or gradients on controls. Icons stand only where they are
   read faster than the word.
@@ -421,3 +431,17 @@ graph transforms, and measured viewport values.
   (`tests/decompiler/run.mjs`, `tests/issue-5936-msgsend-symbol-boundary.mjs`,
   `tests/issue-5676-text-target-primitive-string.mjs`).
 - `npm run browser` — real-analysis browser suite (`tests/browser.mjs`).
+
+## Shared labels
+
+Use the same labels in the explorer, command search, menus and sheets.
+
+| 日本語 | English | Meaning |
+| --- | --- | --- |
+| 外部API | External APIs | Functions imported from other libraries |
+| 公開シンボル | Exports | Symbols provided to other programs |
+| 参照元 | Cross-references | Locations that use the selected address |
+| デバッガ | Debugger | Step through instructions |
+| 実行記録 | Execution trace | Inspect an existing recording |
+| 手動で復元 | Manual recovery | Review and override recovered data |
+| サンプル | Sample | A bundled example |

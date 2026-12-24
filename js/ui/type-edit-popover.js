@@ -1,3 +1,4 @@
+import { prettyName } from '../rtti.js';
 import { bindPopoverDialogFocus } from './dialog-focus.js';
 /*
  * Track 10 (§9): Contextual Y-key / click Type-Edit Popover.
@@ -1077,7 +1078,18 @@ export function renderTypeEditPopover(controller, options = {}) {
     lastHistoryKey = historyKey;
     root.setAttribute('data-open', snap.open ? 'true' : 'false');
     if (snap.target) {
-      targetBadge.textContent = `${snap.target.kind}: ${snap.target.name} @ ${snap.target.va}`;
+      // #10172 (v6-track10-ui-gate-e): a function and its shadowing
+      // locals can share both name and VA. Show the kind and variable key.
+      const { kind, name, varKey, va } = snap.target;
+      const label = {
+        function: pick('関数', 'Function'), local: pick('ローカル変数', 'Local'),
+        param: pick('引数', 'Parameter'), field: pick('フィールド', 'Field'),
+        global: pick('グローバル変数', 'Global'), struct: pick('構造体', 'Struct'),
+      }[kind];
+      const variable = kind === 'local' || kind === 'param';
+      const display = prettyName(name);
+      targetBadge.textContent = [label, display, variable && varKey !== display && varKey, va].filter(Boolean).join(' · ');
+      targetBadge.title = snap.target.name || "";
     } else {
       targetBadge.textContent = '';
     }

@@ -218,7 +218,7 @@ assert.equal(emu.steps, 500);
 assert.equal(emu.stopped, null);
 
 // #2555: unresolved chained/authenticated slots remain visible but non-navigable.
-const vtable = between(toolBase, 'async function showVtable', '外とのつながり');
+const vtable = between(toolBase, 'async function showVtable', '外部API');
 assert.match(vtable, /pointerResolutionContextFor/);
 assert.match(vtable, /if \(s\.addr == null\)/);
 assert.match(vtable, /解決できないポインタ/);

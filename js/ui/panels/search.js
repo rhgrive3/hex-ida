@@ -533,7 +533,7 @@ export function showSearch(app, opts = {}) {
   // regions. Show that selection instead of an empty region caption.
   const validScope = value => !region || value === 'all' ? 'all' : 'current';
   let searchScope = validScope(app.store?.get?.('searchScope'));
-  const chips = el('div', 'chips');
+  const chips = el('div', 'search-kind-controls');
   const defs = [
     ['unified', pick('すべて', 'All')],
     ['asm', t('search.kind.asm')],
@@ -542,8 +542,10 @@ export function showSearch(app, opts = {}) {
     ['num', t('search.kind.num')],
     ['addr', t('search.kind.addr')],
   ];
+  const kinds = el('div', 'chips');
+  chips.append(kinds);
   const chipEls = new Map();
-  for (const [key,label] of defs) { const chip = button(label, 'chip', () => setKind(key)); chip.setAttribute('aria-pressed', String(key === kind)); chipEls.set(key, chip); chips.append(chip); }
+  for (const [key,label] of defs) { const chip = button(label, 'chip', () => setKind(key)); chip.setAttribute('aria-pressed', String(key === kind)); chipEls.set(key, chip); kinds.append(chip); }
   if (virtualTree) {
     const classTreeBtn = button(pick('クラスツリー', 'Class Tree'), 'chip', () => {
       sheet.close();
@@ -595,7 +597,7 @@ export function showSearch(app, opts = {}) {
     scopeRow.append(chip);
   }
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=(typeof opts?.query === 'string' && opts.query.trim()) ? opts.query.trim() : (app.store?.get?.('searchQuery') || '');
-  const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
+  const goBtn = button(t('btn.find'), 'chip strong', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
   const resultArea = el('div', 'search-results-area');
   resultArea.append(results);

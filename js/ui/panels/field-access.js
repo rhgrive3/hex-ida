@@ -95,7 +95,7 @@ function renderResults(app, sheet, host, className, field, aggregate, program, p
   const grouped = groupSites(app, className, sites, program);
   const totalWrites = grouped.reduce((sum, row) => sum + row.stores, 0);
   host.append(el('div', 'hint', pick(
-    `${sites.length} か所を検出。書き込み ${totalWrites} か所。${complete ? '対象 executable region の走査は完了しています。' : '残り region を続けて確認しています。'}`,
+    `${sites.length} か所を検出。書き込み ${totalWrites} か所。${complete ? '確認が完了しました。' : '残りのコードを確認しています。'}`,
     `${sites.length} accesses found, including ${totalWrites} writes. ${complete ? 'Relevant executable regions are complete.' : 'Remaining regions are still being checked.'}`)));
 
   const rows = list();
@@ -116,7 +116,7 @@ function renderResults(app, sheet, host, className, field, aggregate, program, p
           sub:`${parts.join('  ·  ')}  ·  ${addrHex(row.first)}`,
           tag:row.sameClass ? pick('このクラス', 'this class') : (row.owner ? pick('別のクラス', 'another class') : pick('クラス不明', 'unknown class')),
           tagClass:row.sameClass ? 'tag-fact' : 'tag-infer',
-          right:row.stores ? '✎' : '',
+          right:row.stores ? pick('書き込み', 'Write') : '',
           onTap:() => {
             sheet.close();
             if (row.addr != null && typeof app.openFunctionReport === 'function') app.openFunctionReport(row.addr);
@@ -144,7 +144,7 @@ function renderResults(app, sheet, host, className, field, aggregate, program, p
   host.append(rows);
   if (grouped.length > FIELD_ACCESS_PAGE_SIZE) host.append(paging);
   host.append(el('div', 'sub', pick(
-    `同じ offset（${offsetHex(field.offset)}）を触る命令を全 executable region から集めています。別クラスの同一offsetは区別して表示します。`,
+    `位置 ${offsetHex(field.offset)} を使う命令をクラス別に表示します。`,
     `Instructions touching offset ${offsetHex(field.offset)} are collected across executable regions; same-offset accesses from other classes are labelled separately.`)));
 }
 
@@ -165,8 +165,8 @@ export function showField(app, className, field) {
   body.append(facts);
 
   body.append(el('div', 'hint', pick(
-    '現在のregionを先に確認し、その後ほかの executable region を最大2本ずつ確認します。未走査範囲は明示します。',
-    'The current region is checked first, then other executable regions are scanned with bounded concurrency. Unscanned scope remains explicit.')));
+    'コード全体から、この項目を使う場所を探しています。',
+    'Looking for uses of this field across the code.')));
   const status = el('div', 'hint', pick('アクセスを探しています…', 'Searching for accesses…'));
   const results = el('div');
   body.append(status, results);

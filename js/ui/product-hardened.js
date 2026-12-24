@@ -1,3 +1,4 @@
+import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
@@ -5,7 +6,7 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget, openAddressInPseudocode } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
+import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu, toast } from '../ui.js';
 
@@ -32,7 +33,7 @@ function addressText(value) {
 }
 
 function currentFunctionName(app, address) {
-  return app.symbols?.nameAt?.(address) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
+  return prettyName(app.symbols?.nameAt?.(address)) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
 }
 
 function noFileActions(app) {
@@ -309,6 +310,7 @@ function prepareRouteShell(appRoot, routeHost, route) {
   }
   routeHost.hidden = false;
   routeHost.replaceChildren();
+  routeHost.scrollTop = 0;
 }
 
 function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
@@ -338,6 +340,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     },
   }));
   const s = screen(currentFunctionName(app, address), { id:'function', subtitle:addressText(address), actions });
+  s.heading.title = app.symbols?.nameAt?.(address) || s.heading.textContent;
   markMission(app, 'open-function', address);
   const libInfo = libraryInfoAt(app, address);
   if (isFoldable(libInfo)) {
@@ -351,7 +354,10 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   const syncLiveName = () => {
     if (overviewDisposed) return;
     const liveName = currentFunctionName(app, address);
-    if (s.heading) s.heading.textContent = liveName;
+    if (s.heading) {
+      s.heading.textContent = liveName;
+      s.heading.title = app.symbols?.nameAt?.(address) || liveName;
+    }
     updateScreenTitle(s.root);
     router.setCurrentLabel?.(liveName);
   };
@@ -400,6 +406,12 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
       facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      const raw = app.symbols?.nameAt?.(address);
+      if (raw && raw !== prettyName(raw)) {
+        const symbol = h('details', 'ui-raw-symbol');
+        symbol.append(h('summary', null, text('元のシンボル名', 'Original symbol')), h('code', 'mono', raw));
+        facts.body.append(symbol);
+      }
       const roleClass = value.classification || 'UNKNOWN';
       const unifiedStatus = formatAnalysisStatus(result.completeness, roleClass);
       facts.body.append(listRow({
@@ -409,12 +421,14 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       grid.append(facts.root);
 
       const identity = card(text('役割の分類', 'Role classification'));
-      identity.body.append(listRow({
-        title:classificationLabel(value.classification),
-        // Confidence rides in the subtitle: the narrow meta column cut it to "確からしさ 3…" on phones.
-        subtitle:[evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'), text('確からしさ ', 'confidence ') + confidenceText(value.confidence)].join(' · '),
-        badge:evidenceBadge(value.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
-      }));
+      const role = listRow({
+        title: classificationLabel(value.classification),
+        badge: evidenceBadge(value.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
+      });
+      role.classList.add('ui-role-summary');
+      const reasons = h('div', 'ui-role-reasons', evidenceList(value.evidence) || text('十分な分類根拠がありません', 'Not enough classification evidence'));
+      reasons.append(h('span', null, text('確からしさ ', 'Confidence ') + confidenceText(value.confidence)));
+      identity.body.append(role, reasons);
       if (value.base || value.refinement) {
         const diagnostics = h('details', 'ui-diagnostics-disclosure');
         diagnostics.append(h('summary', null, text('分類の内訳', 'Classification details')));
@@ -451,7 +465,22 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       // Nothing inferred is not a card of its own.
       if (rows.length) grid.append(subsystems.root);
 
-      // No "related views" card: it repeated the tab bar above under other names.
+      // Read only the relationships already indexed for this binary.
+      const range = app.program?.functionRange?.(address);
+      if (range) {
+        const callers = app.program.callersOf?.(address, 4) || [];
+        const callees = app.program.calleesOf?.(range.start, range.end, 4) || [];
+        for (const [label, entries] of [[text('呼び出し元', 'Callers'), callers], [text('呼び出し先', 'Callees'), callees]]) {
+          const linked = entries.filter(entry => entry.addr != null);
+          if (!linked.length) continue;
+          const related = card(label);
+          for (const entry of linked) related.body.append(listRow({
+            title:currentFunctionName(app, entry.addr), subtitle:addressText(entry.addr), mono:true,
+            onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),
+          }));
+          grid.append(related.root);
+        }
+      }
       content.replaceChildren(grid);
     } catch (error) {
       if (!overviewDisposed && !localController.signal.aborted && !signal?.aborted) {
@@ -486,7 +515,18 @@ function indexSummary(app) {
     const staged = state?.staged;
     const stages = staged?.stages;
     root.hidden = !stages || staged.status === 'idle';
-    if (root.hidden) return;
+    if (root.hidden) { last = ''; return; }
+    if (staged.status === 'error' || Object.values(stages).some(stage => stage?.status === 'error')) {
+      if (last !== 'error') root.replaceChildren(
+        h('p', 'ui-partial-note', text('索引を作成できませんでした。コードと関数は閲覧できます。', 'Indexing failed. Code and functions are still available.')),
+        uiButton(text('索引を再作成', 'Retry indexing'), {
+          cls:'ui-secondary-action',
+          onClick:() => app.retryIndexing(),
+        }),
+      );
+      last = 'error';
+      return;
+    }
     const rows = [];
     const labels = {
       names:text('名前のある関数', 'Named functions'), strings:text('文字列', 'Strings'),
@@ -508,10 +548,14 @@ function indexSummary(app) {
       }
       rows.push({ title, meta });
     }
-    const signature = JSON.stringify(rows);
+    const file = app.store?.get?.('fileInfo');
+    const architecture = app.store?.get?.('architecture');
+    const signature = JSON.stringify([file?.name, file?.format, architecture, rows]);
     if (signature === last) return;
     last = signature;
-    const c = card(text('ファイルの索引', 'File index'));
+    const c = card(file?.name || text('ファイルの索引', 'File index'), {
+      subtitle: file?.name ? [file.format, architecture].filter(Boolean).join(' · ') : '',
+    });
     for (const row of rows) c.body.append(listRow(row));
     root.replaceChildren(c.root);
   };
@@ -566,7 +610,10 @@ function openClaimCode(app, router, site) {
 }
 
 function claimPlace(app, claim, site) {
-  if (site) return `${currentFunctionName(app, site.functionStart)} · ${addressText(site.address)}`;
+  if (site) {
+    const at = site.address === site.functionStart ? text('関数', 'Function') : text('命令', 'Instruction');
+    return `${currentFunctionName(app, site.functionStart)} · ${at} ${addressText(site.address)}`;
+  }
   return claim.address != null ? addressText(claim.address) : '';
 }
 
@@ -605,12 +652,14 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (detailId) {
         const claim = claims[0];
         if (!claim) {
-          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('現在の解析結果の中に、この結果はありません。', 'This claim is not present in the current snapshot.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
+          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('一覧から選び直してください。', 'Choose a finding from the list.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
           return;
         }
         const site = claimCodeSite(app, claim);
         const c = card(claimTitle(claim), { subtitle:claimPlace(app, claim, site) });
-        c.body.append(listRow({ title:text('判定', 'Verdict'), badge:evidenceBadge(verdictBadge(claim.verdict)) }));
+        c.root.classList.add('ui-finding-detail');
+        const verdict = evidenceBadge(verdictBadge(claim.verdict));
+        c.root.prepend(verdict);
         const actions = h('div', 'ui-actions');
         // A claim about data (a string, a table) has no function to open;
         // show its bytes instead of a made-up sub_<address> function.
@@ -654,11 +703,12 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           });
           actions.append(investigate);
         }
-        actions.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
+        s.head.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
         c.body.append(actions);
         if (claim.summary) c.body.append(h('p', 'ui-lead', String(claim.summary)));
         const reasons = claimReasons(claim);
         if (reasons.length) {
+          c.body.append(h('h3', 'ui-section-heading', text('判定の根拠', 'Evidence')));
           const why = h('ul', 'ui-reason-list');
           for (const reason of reasons) why.append(h('li', 'ui-lead', reason));
           c.body.append(why);
@@ -676,19 +726,19 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (!claims.length) {
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('自動解析を実行する', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
+        const index = indexSummary(app);
+        disposables.push(index);
         if (result.completeness !== 'complete') {
-          host.replaceChildren(emptyState(text('結果を確認できませんでした', 'No results available'),
+          host.replaceChildren(index.root, emptyState(text('結果を確認できませんでした', 'No results available'),
             partialNote, run));
         } else if (result.hasReport) {
-          host.replaceChildren(emptyState(text('該当する結果はありません', 'No matches'),
+          host.replaceChildren(index.root, emptyState(text('該当する結果はありません', 'No matches'),
             text('目的別の解析が終わりました。', 'Goal analysis finished.'), run));
         } else {
-          const index = indexSummary(app);
-          disposables.push(index);
           host.replaceChildren(index.root, emptyState(
-            text('目的別の解析はまだです', 'Goal analysis has not run'),
-            text('HPや攻撃力などの手がかりを探します。', 'Look for goals such as HP and attack.'),
-            run, { icon:'results' },
+            text('目的別の解析', 'Goal analysis'),
+            text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
+            run, { icon:'investigate' },
           ));
         }
         return;
@@ -724,7 +774,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }
       };
       const groups = groupReportRows(claims, claim => claim.source);
-      host.replaceChildren();
+      const index = indexSummary(app);
+      disposables.push(index);
+      host.replaceChildren(index.root);
       if (result.completeness !== 'complete') host.append(h('p', 'ui-partial-note', partialNote));
       if (groups.main.length) appendRows(host, groups.main);
       else host.append(h('p', 'ui-lead', text('見つかった候補はすべて未確認です。', 'Only unverified leads were found.')));
@@ -793,16 +845,16 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   for (const button of scopes.querySelectorAll('button')) button.classList.add('ui-scope');
   const search = h('input', 'ui-search-field');
   search.type = 'search';
+  plainTextInput(search, { enterKeyHint: 'search' });
   search.placeholder = text('文字列を検索', 'Search strings');
   search.setAttribute('aria-label', text('文字列を検索', 'Search strings'));
   search.value = meta?.restoredState?.query ?? route.query.get('q') ?? '';
   let pendingVirtualState = meta?.restoredState?.virtual ?? null;
-  controls.append(scopes, search);
+  controls.append(tabRail(scopes), search);
   s.body.append(controls);
   const host = tabPanel(scopes, 'ui-explorer-content');
   s.body.append(host);
   let disposed = false;
-  let timer = 0;
   let queryController = null;
   let virtual = null;
 
@@ -922,7 +974,10 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     }
   };
 
-  search.addEventListener('input', () => { pendingVirtualState = null; clearTimeout(timer); timer = setTimeout(run, 120); });
+  const { cancel: cancelSearch } = bindIndexSearch(search, () => {
+    pendingVirtualState = null;
+    void run();
+  }, 120);
   run();
   return {
     root:s.root,
@@ -931,7 +986,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       if (virtual) virtual.restoreState(state?.virtual);
       else pendingVirtualState = state?.virtual ?? null;
     },
-    dispose:() => { disposed = true; clearTimeout(timer); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
+    dispose:() => { disposed = true; cancelSearch(); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
   };
 }
 
@@ -976,7 +1031,7 @@ export function wrapHardenedRoutes(app, installed) {
     const safeMeta = meta && typeof meta === 'object' ? meta : {};
     const targetOverview = route.route.id === 'function' && (!route.params.tab || route.params.tab === 'overview');
     const targetClaims = route.route.id === 'results' || route.route.id === 'finding';
-    const targetStrings = route.route.id === 'explorer' && route.params.scope === 'strings';
+    const targetStrings = route.route.id === 'explorer' && route.params.scope === 'strings' && !!app.store?.get?.('fileInfo');
     if (!targetOverview && !targetClaims && !targetStrings) return originalOnRoute(route, safeMeta);
     prepareRouteShell(appRoot, routeHost, route);
     const view = targetOverview

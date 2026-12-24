@@ -10,10 +10,11 @@
  * The cost depends on the width of the band, not on the size of the file: one
  * lookup per device pixel.
  */
+import { pick } from '../i18n.js';
 import { h } from './primitives.js';
 
 const REDRAW_DELAY = 250;
-const COLORS = { named: ['#2f8f73', '#25745d'], unnamed: ['#2b3f39', '#233430'], gap: '#111c19', current: '#5cf2c0', mark: '#f5b942' };
+const COLORS = { named: ['#5263ba', '#435093'], unnamed: ['#303956', '#252c45'], gap: '#141927', current: '#5cf2c0', mark: '#f5b942' };
 
 /** @param {ArrayLike<bigint>} starts sorted @param {bigint} address */
 export function floorIndex(starts, address) {
@@ -58,6 +59,14 @@ export function mapColumns({ starts, from, size, width }) {
 export function createFileMap({ starts, region, nameAt, currentFunction, bookmarks, open }) {
   const root = h('div', 'ui-file-map');
   root.setAttribute('aria-hidden', 'true');
+  let locationTitle = '';
+  const updateTitle = () => {
+    const description = pick('ファイル内の関数の位置。押すとその位置へ移動します。', 'Function positions in the file. Click to jump.');
+    const hint = locationTitle ? locationTitle + '\n' + description : description;
+    if (root.title !== hint) root.title = hint;
+  };
+  updateTitle();
+  document.addEventListener('hex:language-changed', updateTitle);
   const canvas = document.createElement('canvas');
   root.append(canvas);
   root.hidden = true;
@@ -138,8 +147,8 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
 
   root.addEventListener('pointermove', (event) => {
     const start = functionAtPointer(event);
-    const title = start == null ? '' : `${nameAt(start) || ''}\n0x${start.toString(16).toUpperCase()}`.trim();
-    if (root.title !== title) root.title = title;
+    locationTitle = start == null ? '' : `${nameAt(start) || ''}\n0x${start.toString(16).toUpperCase()}`.trim();
+    updateTitle();
   });
   root.addEventListener('click', (event) => {
     const start = functionAtPointer(event);
@@ -162,6 +171,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       destroyed = true;
       clearTimeout(timer);
       observer?.disconnect();
+      document.removeEventListener('hex:language-changed', updateTitle);
       root.remove();
     },
   };

@@ -6,6 +6,7 @@
  * decode index: rows are only a local projection of proven instruction
  * boundaries and never become semantic addresses.
  */
+import { prettyName } from './rtti.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { CHUNK_ROWS } from './backend.js';
 import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
@@ -83,6 +84,7 @@ export class CodeViewer {
   constructor(opts) {
     this.vp = opts.viewport;
     this.rowsEl = opts.rows;
+    this.instructionDetail = opts.instructionDetail;
     this.backend = opts.backend;
     this.onTopChange = opts.onTopChange || (() => {});
     this.onSelect = opts.onSelect || (() => {});
@@ -212,7 +214,8 @@ export class CodeViewer {
     root?.classList?.toggle?.('with-notes', this._notesLayout);
     const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
     const line = parseFloat(cs?.getPropertyValue('--line-h')) || 24;
-    const note = parseFloat(cs?.getPropertyValue('--note-h')) || 18;
+    const noteHeight = parseFloat(cs?.getPropertyValue('--note-h'));
+    const note = Number.isFinite(noteHeight) ? noteHeight : 18;
     const h = (this._notesLayout && this.mode === 'asm') ? line + note : line;
     root?.style?.setProperty?.('--row-h', h + 'px');
     const changed = this.rowH !== h;
@@ -1166,6 +1169,23 @@ export class CodeViewer {
     this.invalidate();
   }
 
+  // REG-UI-READ-SELECTION (tests/ui/design-refresh.browser.mjs): on a
+  // 320px phone the stp operand and note run past the fixed row. Reuse
+  // the painted strings without measuring rows or changing scroll offsets.
+  _showInstruction(row) {
+    const detail = this.instructionDetail;
+    if (!detail) return;
+    if (!row || !row._mn || row._mn === '…') {
+      if (!detail.hidden) detail.hidden = true;
+      return;
+    }
+    const code = row._mn + (row._ops ? ' ' + row._ops : '');
+    const note = row._note || '';
+    if (detail.firstElementChild.textContent !== code) detail.firstElementChild.textContent = code;
+    if (detail.lastElementChild.textContent !== note) detail.lastElementChild.textContent = note;
+    if (detail.hidden) detail.hidden = false;
+  }
+
   _render() {
     this.frame=0;
     // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
@@ -1178,6 +1198,7 @@ export class CodeViewer {
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
     if(!this.region||!this.totalRows){
+      this._showInstruction(null);
       if(this.region&&this.isVariableAsm()&&this.variablePending){
         const skeletonCount=Math.max(1,Math.min(24,visible));
         this._selLo=-1; this._selHi=-1;
@@ -1217,6 +1238,11 @@ export class CodeViewer {
     } finally {
       this._frameArch = null;
       this._frameIsVarAsm = null;
+    }
+    if (this.instructionDetail) {
+      const selected = this.selectedRow;
+      const inWindow = this.mode === 'asm' && selected >= startRow && selected < endRow;
+      this._showInstruction(inWindow ? this.pool[Number(toRowBig(selected) - toRowBig(startRow))] : null);
     }
     for(let i=rowCount;i<this.pool.length;i++) if(this.pool[i].style.display!=='none')this.pool[i].style.display='none';
     const localTop=Math.max(0,this.baseRow+Math.floor(scrollTop/rowH));
@@ -1295,13 +1321,13 @@ export class CodeViewer {
     const isFnStart=address!=null&&this.symbols.functionCount>0&&this.symbols.isFunctionStart(address);const blk=this.mode==='asm'&&row>=0?this.blockAt(row):null;
     const rawComment=address!=null&&this.commentFor?this.commentFor(address):null;
     const userComment=(typeof rawComment==='string'&&rawComment.trim()?'// '+rawComment.trim():'')+(patchWas?(rawComment&&String(rawComment).trim()?'  ':'')+patchWas:'');
-    const inlineFn=this.showNotes&&!this._notesLayout&&this.mode==='asm'&&isFnStart?(this.symbols.nameAt(address)||''):'';
+    const inlineFn=this.showNotes&&!this._notesLayout&&this.mode==='asm'&&isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';
     if(this._notesLayout&&this.mode==='asm'){
-      const fnName=isFnStart?(this.symbols.nameAt(address)||''):'';if(el._fn!==fnName){el._f.textContent=fnName?'▼ '+fnName:'';el._fn=fnName;}
-      const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?'▼ '+blkName:'';el._sblkName=blkName;}
+      const fnName=isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';if(el._fn!==fnName){el._f.textContent=fnName?fnName:'';el._fn=fnName;}
+      const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?blkName:'';el._sblkName=blkName;}
       let note=userComment;if(!note&&mn&&mn!=='…'&&mn!=='???'&&fixedCtx)note=this._cachedNoteFor(row,arch,address,mn,ops,fixedCtx);if(el._note!==note){el._nt.nodeValue=note;el._note=note;}
     }else if((userComment||inlineFn)&&this.mode==='asm'){
-      if(el._fn!==inlineFn){el._f.textContent=inlineFn?'▼ '+inlineFn:'';el._fn=inlineFn;}
+      if(el._fn!==inlineFn){el._f.textContent=inlineFn?inlineFn:'';el._fn=inlineFn;}
       if(el._sblkName!==''){el._bt.textContent='';el._sblkName='';}
       if(el._note!==userComment){el._nt.nodeValue=userComment;el._note=userComment;}
     }else if(el._note!==''||el._fn!==''||el._sblkName!==''){el._nt.nodeValue='';el._note='';el._f.textContent='';el._fn='';el._bt.textContent='';el._sblkName='';}
@@ -1426,6 +1452,14 @@ export class CodeViewer {
         }
       }
     };
+    const toggleRegister = (row, reg) => {
+      lastRegToggle = Date.now();
+      // #10172: tapping mov's register after stp used to leave patch and
+      // bookmark actions on stp. Publish the selection without reopening
+      // the detail sheet on the second tap (REG-UI-READ-SELECTION).
+      if (row >= 0) this.select(row);
+      this.setHighlightedReg(this.highlightedReg === reg ? null : reg);
+    };
     const openContext = (row, x, y) => {
       focus(row);
       this.onLongPress(row, x, y);
@@ -1519,9 +1553,7 @@ export class CodeViewer {
         }
         const regEl = e.target?.closest ? e.target.closest('.tok-reg') : null;
         if (!this.rangeMode && regEl?.dataset?.reg) {
-          lastRegToggle = Date.now();
-          const reg = regEl.dataset.reg;
-          this.setHighlightedReg(this.highlightedReg === reg ? null : reg);
+          toggleRegister(row, regEl.dataset.reg);
           return;
         }
         const targetEl = e.target?.closest ? e.target.closest('.tok-target') : null;
@@ -1556,9 +1588,7 @@ export class CodeViewer {
       const regEl = e.target?.closest ? e.target.closest('.tok-reg') : null;
       if (regEl?.dataset?.reg) {
         if (now - lastRegToggle < 300) return;
-        lastRegToggle = now;
-        const reg = regEl.dataset.reg;
-        this.setHighlightedReg(this.highlightedReg === reg ? null : reg);
+        toggleRegister(rowFrom(regEl), regEl.dataset.reg);
         return;
       }
       if (typeof this.onJumpTarget !== 'function' || now - lastTargetJump < 300) return;

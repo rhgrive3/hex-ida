@@ -305,7 +305,7 @@ const GOAL_SYNONYMS = [
 
 const VERDICT_LABELS = Object.freeze({
   confirmed: ['確認済み', 'Confirmed'],
-  likely: ['ほぼ確実', 'Likely'],
+  likely: ['可能性が高い', 'Likely'],
   ambiguous: ['候補あり', 'Ambiguous'],
   none: ['未確認', 'Unverified'],
 });
@@ -531,7 +531,8 @@ function extractGoalKeywords(goal) {
   return [...terms];
 }
 
-function verdictDisplayLabel(verdict) {
+// REG-UI-VERDICT: opening the same candidate must not strengthen Likely.
+export function verdictDisplayLabel(verdict) {
   if (!verdict) return null;
   const key = String(verdict).toLowerCase();
   const entry = Object.hasOwn(VERDICT_LABELS, key) ? VERDICT_LABELS[key] : null;
@@ -580,7 +581,7 @@ function formatFieldLocation(base, offsetHex, fieldName) {
 
 function formatFieldOperationText(entry) {
   const loc = formatFieldLocation(entry.base, entry.offsetHex, entry.fieldName);
-  const bytesJa = entry.size ? `${entry.size} バイト` : '値';
+  const bytesJa = entry.size ? `${entry.size} バイト` : '値を';
   const bytesEn = entry.size ? `${entry.size} byte${entry.size === 1 ? '' : 's'}` : 'a value';
 
   if (entry.access === 'modify') {
@@ -829,7 +830,11 @@ function collectExplicitFieldDescriptors(fields, pinpoint, candidate) {
     const size = Number.isFinite(Number(raw.size ?? raw.bytes ?? nested?.size ?? nested?.bytes ?? nested?.type?.bytes))
       ? Number(raw.size ?? raw.bytes ?? nested?.size ?? nested?.bytes ?? nested?.type?.bytes)
       : null;
-    const rawName = nested?.name || raw.fieldName || raw.name || null;
+    // REG-UI-FIELD-WORDING (tests/ux-review-54-candidate-summary.test.mjs):
+    // A pinpoint result named _apply_damage identifies a function. Its name
+    // alone provides no evidence that the function reads a field.
+    const isTarget = raw === pinpoint?.top || raw === pinpoint || raw === candidate;
+    const rawName = nested?.name || raw.fieldName || (!isTarget && raw.name) || null;
     const cls = raw.className || fallbackClass || null;
     const cleanName = rawName ? String(rawName).replace(/^_+/, '') : null;
     const fieldName = cleanName ? (cls ? `${cls}.${cleanName}` : cleanName) : null;
@@ -1073,6 +1078,8 @@ export function buildGoalCandidateSummary({
       `Matching symbols: ${syms}`,
     ));
   }
+  // Banners already show the verdict in a badge. Keep it in standalone summaries.
+  const evidence = bullets.slice();
   if (verdictLabel) {
     const targetName = scopedPinpoint?.top?.name
       ? ` (${shortName(String(scopedPinpoint.top.name))})`
@@ -1114,6 +1121,7 @@ export function buildGoalCandidateSummary({
     hasContext: true,
     goalLabel: goalText,
     headline,
+    evidence,
     bullets,
     fieldOperations,
     matchedStrings,

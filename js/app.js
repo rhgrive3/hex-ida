@@ -385,6 +385,7 @@ export class App {
          canonical UI bootstrap, so this one keeps its own id. */
       open2: $btn('btn-open-welcome'),
       sample: $btn('btn-sample'),
+      guide: $btn('btn-guide'),
       learn: $btn('btn-learn-2'),
       help: $btn('btn-help'),
       more: $btn('btn-more'),
@@ -449,6 +450,7 @@ export class App {
     this.viewer = new CodeViewer({
       viewport: this.dom.viewport,
       rows: this.dom.rows,
+      instructionDetail: $('instruction-detail'),
       backend: this.backend,
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),
@@ -542,7 +544,9 @@ export class App {
     this.updateChrome();
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
-    if (!this.prefs.guideSeen) {
+    // REG-UI-GUIDE-ON-DEMAND (tests/ui/design-refresh.browser.mjs): on a fresh
+    // profile the delayed sheet covered Open. Only Settings requests a replay.
+    if (this.prefs.guideSeen === false) {
       const scheduleWelcome = () => {
         if (this._lifecycleController?.signal?.aborted) return;
         this._welcomeTimer = setTimeout(() => {
@@ -550,7 +554,8 @@ export class App {
           if (this._lifecycleController?.signal?.aborted) return;
           startupRestore.then((restored) => {
             if (this._lifecycleController?.signal?.aborted) return;
-            if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')) showWelcome(this);
+            if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')
+                && !uiRoot()?.querySelector?.('.welcome-sheet')) showWelcome(this);
           }).catch(() => {});
         }, 300);
       };
@@ -660,6 +665,7 @@ export class App {
     this.dom.open.addEventListener('click', pick2, listenerOpts);
     if (this.dom.open2) this.dom.open2.addEventListener('click', pick2, listenerOpts);
     this.dom.sample.addEventListener('click', () => this.openSample(), listenerOpts);
+    this.dom.guide?.addEventListener('click', () => showWelcome(this, true), listenerOpts);
     this.dom.learn.addEventListener('click', () => showLearn(this), listenerOpts);
     this.dom.fileInput.addEventListener('change', (e) => {
       const input = /** @type {HTMLInputElement | null} */ (e.target);
@@ -1131,6 +1137,7 @@ export class App {
     if (!info) {
       this.dom.name.textContent = t('app.noFile');
       this.dom.sub.textContent = t('app.noFileSub');
+      this.dom.name.title = '';
       this.dom.stLeft.textContent = '';
       this.dom.stRight.textContent = '';
       this.dom.addrCur.textContent = '—';
@@ -1146,7 +1153,9 @@ export class App {
     // names for a file that is not an executable; show them in plain words.
     const formatText = info.format === 'Raw binary' ? pick('生バイナリ（形式不明）', 'Raw binary') : info.format;
     const archText = arch === 'unknown' && info.format === 'Raw binary' ? '' : arch;
-    this.dom.sub.textContent = [formatText, archText, sizeText(info.size)].filter(Boolean).join(' · ');
+    const detail = [formatText, archText, sizeText(info.size)].filter(Boolean).join(' · ');
+    this.dom.name.title = [info.name, detail].join(' · ');
+    this.dom.sub.textContent = detail;
 
     if (region) {
       this.dom.addrRegion.textContent = region.id === 'raw' && region.name === 'Whole file (raw)'
@@ -1224,8 +1233,8 @@ export class App {
     if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.(); }
     const touch = this.viewer?.lastPointerType && this.viewer.lastPointerType !== 'mouse';
     toast(touch
-      ? pick('もう一度タップすると「この 1 行の意味」を開きます', 'Tap the line again to see what it does')
-      : pick('もう一度クリック（または Enter）で「この 1 行の意味」を開きます', 'Click the line again (or press Enter) to see what it does'));
+      ? pick('もう一度タップで命令の詳細を表示', 'Tap the line again to see what it does')
+      : pick('もう一度クリックで命令の詳細を表示', 'Click the line again (or press Enter) to see what it does'));
   }
 
   /* ── 範囲選択 ─────────────────────────────────────────────── */
@@ -2252,7 +2261,7 @@ export class App {
 
     const kicker = document.createElement('span');
     kicker.className = 'auto-hud-kicker';
-    kicker.textContent = pick('自動解析', 'Auto-analysis');
+    kicker.textContent = pick('バックグラウンド', 'Background');
 
     const textEl = document.createElement('span');
     textEl.id = 'st-auto-text';
@@ -3072,6 +3081,11 @@ export class App {
     } catch { recordFallback('app:catch_L2820');
       /* non-fatal */
     }
+  }
+
+  retryIndexing() {
+    if (!this.store.get('fileInfo') || this.store.get('fileLoading')) return;
+    this._startV6AutoAnalysis(this.backend.gen, this.store.get('sliceIndex'));
   }
 
   getAutoAnalysisState() {

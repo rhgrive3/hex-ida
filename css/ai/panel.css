@@ -152,14 +152,21 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
   scrollbar-width: none;
 }
 .ai-context-bar::-webkit-scrollbar { display: none; }
-/* The bar scrolls sideways; a hard cut through the last chip read as a layout
-   bug. Fade the trailing edge so the overflow reads as "more this way". */
-.ai-context-bar {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-  padding-right: 28px;
+/* Keep the target readable even in the narrow desktop dock. */
+@media (min-height: 530px) {
+  .ai-context-bar { flex-wrap: wrap; }
+  .ai-context-bar .ai-context-chip {
+    flex: 1 1 220px;
+    min-width: 0;
+    font-family: var(--ui-mono);
+    font-size: var(--ui-font-xs);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
 }
-.ai-context-chip { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-height: 529px) {
+  .ai-context-chip { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
 
 .ai-chip {
   flex: 0 0 auto;
@@ -298,4 +305,11 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
 
 @media (prefers-reduced-motion: reduce) {
   .ai-panel { animation: none; }
+}
+.ai-panel .ai-composer-bar { flex-wrap: wrap; }
+.ai-panel .ai-composer-bar .ai-account {
+  max-width: 100%;
+  flex-wrap: wrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

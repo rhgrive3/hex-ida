@@ -1,7 +1,7 @@
 /* Graph rendering and CFG/Call Graph adapters. Routing lives in graph-routing.js. */
 
 import {
-  LINE_H, PAD_X, PAD_Y, MAX_LINES, MAX_CHARS,
+  MAX_LINES, MAX_CHARS,
   layoutNodes, routeEdges, roundedOrthogonalPath, graphRoutingDiagnostics,
 } from './graph-routing.js';
 import { pick } from './i18n.js';
@@ -27,6 +27,7 @@ export function renderGraph(nodes, edges, opts) {
   const o = opts || {};
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const layout = layoutNodes(nodes, edges, byId);
+  const { padX, padY, lineHeight } = layout;
   const routes = routeEdges(edges, layout);
 
   const wrap = document.createElement('div');
@@ -51,6 +52,10 @@ export function renderGraph(nodes, edges, opts) {
   }
   svg.append(defs);
 
+  const callGraphView = edges.some(edge => edge.kind === 'call' || edge.kind === 'candidate-call');
+  const center = callGraphView ? nodes.find(node => node.kind === 'entry')?.id : null;
+  const ranks = callGraphView ? [...new Set(Array.from(layout.pos.values(), box => box.y))].sort((a, b) => a - b) : [];
+  const nextRank = new Map(ranks.map((y, i) => [y, ranks[i + 1]]));
   const edgeMeta = new WeakMap();
   const nodeAction = new WeakMap();
 
@@ -59,8 +64,20 @@ export function renderGraph(nodes, edges, opts) {
     const e = route.edge;
     const cls = 'g-edge ' + (e.kind || 'jump');
     const markerId = e.kind === 'true' ? 'gt' : e.kind === 'false' ? 'gf' : e.kind === 'back' ? 'gb' : 'ga';
-    const d = roundedOrthogonalPath(route.points);
-    const group = svgEl('g', { class: 'g-edge-group' });
+    // #10172 N9: immediate calls between adjacent ranks share a single
+    // branch line. Leave recursive, candidate and multi-rank routes intact.
+    const from = layout.pos.get(e.from), to = layout.pos.get(e.to);
+    const direct = callGraphView && e.kind === 'call' && (e.from === center || e.to === center);
+    const branch = direct && from && to && to.y > from.y + from.h
+      && nextRank.get(from.y) === to.y;
+    let d = roundedOrthogonalPath(route.points);
+    if (branch) {
+      const x = from.x + from.w / 2, end = to.x + to.w / 2;
+      const y = from.y + from.h, mid = (y + to.y) / 2;
+      d = 'M ' + x + ' ' + y + ' V ' + mid + ' H ' + end + ' V ' + to.y;
+    }
+    const indirect = center != null && e.from !== center && e.to !== center;
+    const group = svgEl('g', { class: indirect ? 'g-edge-group is-indirect' : 'g-edge-group' });
 
     const haloBase = e.kind === 'back' ? 7 : 5.5;
     const hit = svgEl('path', {
@@ -79,7 +96,8 @@ export function renderGraph(nodes, edges, opts) {
     });
     edgeMeta.set(hit, { path, halo, baseWidth: e.kind === 'back' ? 2.5 : 1.6, haloBase });
 
-    group.append(hit, halo, path);
+    if (branch) group.append(hit, path);
+    else group.append(hit, halo, path);
 
     if (e.label && route.label) {
       const w = e.label.length * 12 + 10;
@@ -105,13 +123,17 @@ export function renderGraph(nodes, edges, opts) {
     });
     g.append(svgEl('rect', { x: p.x, y: p.y, width: p.w, height: p.h, rx: 8, class: 'g-box' }));
     if (n.title) {
-      const t = svgEl('text', { x: p.x + PAD_X, y: p.y + PAD_Y + 12, class: 'g-title' });
+      const t = svgEl('text', { x: p.x + padX, y: p.y + padY + 12, class: 'g-title' });
       t.textContent = n.title;
       g.append(t);
     }
-    const start = p.y + PAD_Y + (n.title ? LINE_H + 12 : 12);
+    const start = p.y + padY + (n.title ? lineHeight + 12 : 12);
     (n.lines || []).slice(0, MAX_LINES).forEach((text, i) => {
-      const t = svgEl('text', { x: p.x + PAD_X, y: start + i * LINE_H, class: 'g-line' });
+      const t = svgEl('text', {
+        x: callGraphView ? p.x + p.w / 2 : p.x + padX,
+        'text-anchor': callGraphView ? 'middle' : 'start',
+        y: start + i * lineHeight, class: 'g-line',
+      });
       const s = String(text ?? '');
       if (s.length > MAX_CHARS) {
         let end = MAX_CHARS - 1;
@@ -123,7 +145,7 @@ export function renderGraph(nodes, edges, opts) {
       g.append(t);
     });
     if ((n.lines || []).length > MAX_LINES) {
-      const t = svgEl('text', { x: p.x + PAD_X, y: start + MAX_LINES * LINE_H, class: 'g-line dim' });
+      const t = svgEl('text', { x: p.x + padX, y: start + MAX_LINES * lineHeight, class: 'g-line dim' });
       const extra = n.lines.length - MAX_LINES;
       t.textContent = pick('… ほか ' + extra + ' 行', '… ' + extra + ' more line' + (extra === 1 ? '' : 's'));
       g.append(t);
@@ -200,7 +222,8 @@ function saveGraphView(key, view) {
  * portrait iPad made block text 2.6–7.5px tall (21% / 60%); below this the
  * graph opens at this zoom on its entry block instead, and 全体 still fits all.
  */
-export const GRAPH_READABLE_SCALE = 0.75;
+// REG-UI-FLOW-READ: 75% reduced 12.5px instructions to 9.4px.
+export const GRAPH_READABLE_SCALE = 1;
 
 function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}) {
   const MIN = 0.2, MAX = 3;
@@ -225,6 +248,8 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
         if (maxH - frame > viewH) viewH = maxH - frame;
       }
     }
+    // The function workspace reserves a separate grid row for zoom controls.
+    if (wrap.closest?.('.ui-graph-shell')) viewH = Math.max(0, viewH - bar.offsetHeight);
   };
   /* A graph that fits vertically lets vertical swipes and wheel scroll the
      page (touch-action: pan-y via .graph-fits-y) instead of trapping them. */
@@ -435,7 +460,12 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
   };
   wrap.addEventListener('pointerup', release, sigOpts);
   wrap.addEventListener('pointercancel', release, sigOpts);
-  wrap.addEventListener('lostpointercapture', release, sigOpts);
+  // REG-UI-FLOW-SWIPE (tests/ui/design-refresh.browser.mjs): a touch
+  // begins with implicit capture on the SVG child. Its loss event bubbles
+  // when capture moves to the wrapper, 10px into a 260px drag.
+  wrap.addEventListener('lostpointercapture', (event) => {
+    if (event.target === wrap) release(event);
+  }, sigOpts);
   wrap.addEventListener('click', (e) => {
     if (e.target?.closest?.('.graph-tools')) {
       suppressClick = false;

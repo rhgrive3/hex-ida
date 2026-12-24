@@ -9,6 +9,7 @@
  *
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
+import { icon } from './ui/icons.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { lruGet, lruSet } from './cache/lru.js';
 import { attachTouchLongPress } from './ui/primitives.js';
@@ -947,7 +948,6 @@ function pickCodeRegion(app) {
 export function showDetail(app, row) {
   let refreshHandler = null;
   const sheet = new Sheet(t('detail.title'), {
-    anchor: 'bottom', dim: 'light',
     onClose: () => { if (app.detailRefresh === refreshHandler) app.detailRefresh = null; },
   });
   const body = sheet.body;
@@ -1057,7 +1057,7 @@ function renderDetail(app, sheet, root, d, row, region) {
   /* 見出し: アドレスと、関数の中の位置 */
   const head = el('div', 'det-head');
   head.append(el('div', 'det-addr mono', addrHex(d.address)));
-  const label = sym.functionCount ? sym.label(d.address) : null;
+  const label = sym.functionCount ? prettyName(sym.label(d.address)) : null;
   if (label) head.append(el('div', 'det-fn', label));
   root.append(head);
 
@@ -1094,22 +1094,26 @@ function renderDetail(app, sheet, root, d, row, region) {
       const mnLow = String(mn || '').toLowerCase();
       const isCond = /^b\.\w+$/.test(mnLow) || mnLow === 'cbz' || mnLow === 'cbnz' || mnLow === 'tbz' || mnLow === 'tbnz';
       if (isCond) {
-        l.append(tapRow(pick('分岐条件を反対にする (Shift+I)', 'Branch: invert (Shift+I)'), {
+        l.append(tapRow(pick('分岐条件を反対にする', 'Branch: invert'), {
+          shortcut: 'Shift+I',
           onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'invert', insnObj); },
         }));
       }
-      l.append(tapRow(pick('この命令を無効化（nop） (Shift+N)', 'Convert to nop (Shift+N)'), {
+      l.append(tapRow(pick('この命令を無効化（nop）', 'Convert to nop'), {
+        shortcut: 'Shift+N',
         onTap: () => { sheet.close(); quickPatchAt(app, d.address, 'nop', insnObj); },
       }));
     }
-    l.append(tapRow(pick('関数に名前を付ける (N)', 'Rename function (N)'), {
+    l.append(tapRow(pick('関数に名前を付ける', 'Rename function'), {
+      shortcut: 'N',
       onTap: () => { sheet.close(); showRename(app, functionStartOf(app, d.address)); },
     }));
     if (app.bookmarks) {
       const hasBm = !!app.bookmarks.has?.(d.address);
       l.append(tapRow(
-        hasBm ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)') : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
+        hasBm ? pick('ブックマークを解除', 'Remove bookmark') : pick('このアドレスをブックマーク', 'Bookmark this address'),
         {
+          shortcut: 'B',
           onTap: () => {
             const bmName = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
             const added = app.bookmarks.toggle?.(d.address, { name: bmName });
@@ -1455,22 +1459,14 @@ export function instructionMenu(app, row, x, y) {
   const fnStart = hasAddr ? functionStartOf(app, d.address) : null;
   /* Everything that is not an everyday action lives one tap away under
      「その他…」, so the first menu fits a phone screen without scrolling. */
-  const moreItems = [
+  const viewItems = [
     ...header,
     { label: pick('関数の概要を開く', 'Open function overview'), disabled: !hasAddr,
       action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'report'); } },
-    { label: pick('メモを書く (;)', 'Comment (;)'), disabled: !hasAddr,
-      action: () => { if (hasAddr) showComment(app, d.address); } },
-    ...(hasBookmark ? [{
-      label: pick('ブックマークメモを編集', 'Edit bookmark note'),
-      action: () => editInstructionBookmarkNote(app, d.address),
-    }] : []),
     ...(sb ? [{
       label: pick('この処理を見る', 'Show this step') + '（' + blockTitle(sb) + '）',
       action: () => showBlockDetail(app, app.semantic.model, sb, app.store.get('currentRegion')),
     }] : []),
-    { label: pick('この関数を調べる', 'Investigate this function'), disabled: !hasAddr,
-      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'report'); } },
     ...(sb ? [{
       label: pick('この値の行き先を追う', 'Follow this value'),
       action: () => showValueFlow(app, app.semantic.model, row, app.store.get('currentRegion')),
@@ -1486,12 +1482,28 @@ export function instructionMenu(app, row, x, y) {
     { label: pick('引数と戻り値を調べる', 'Show arguments and return value'), disabled: !hasAddr,
       action: () => { if (hasAddr) showTypes(app, fnStart); } },
     { label: pick('アドレスの対応を見る', 'Show address mapping'), disabled: !hasAddr, action: () => { if (hasAddr) showAddressInfo(app, d.address); } },
+  ];
+  const editItems = [
+    ...header,
+    { label: pick('メモを書く (;)', 'Comment (;)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showComment(app, d.address); } },
+    ...(hasBookmark ? [{
+      label: pick('ブックマークメモを編集', 'Edit bookmark note'),
+      action: () => editInstructionBookmarkNote(app, d.address),
+    }] : []),
+    '-',
     ...(v6 && hasAddr ? [{
       label: pick('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'),
       action: () => v6.openManualRecoveryPopover({ va: fnStart }),
     }] : []),
+    '-',
     ...patchMenuItems(app, d, hasAddr, row),
-    { label: pick('ここから実行してみる', 'Run from here'), disabled: !hasAddr,
+  ];
+  const moreItems = [
+    ...header,
+    { label: pick('コードを見る…', 'Inspect code…'), action: () => menu(viewItems, x, y) },
+    { label: pick('編集…', 'Edit…'), action: () => menu(editItems, x, y) },
+    { label: pick('ここから実行', 'Run from here'), disabled: !hasAddr,
       action: () => { if (hasAddr) showDebugger(app, fnStart); } },
     '-',
     { label: t('detail.selectRows'), action: () => app.startSelection(row) },
@@ -1517,8 +1529,8 @@ export function instructionMenu(app, row, x, y) {
       action: () => { if (hasAddr) showRename(app, fnStart); } },
     ...(hasAddr && app.bookmarks ? [{
       label: hasBookmark
-        ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)')
-        : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
+        ? pick('ブックマークを解除 (B)', 'Remove bookmark (B)')
+        : pick('このアドレスをブックマーク (B)', 'Bookmark this address (B)'),
       action: () => {
         const name = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
         const added = app.bookmarks.toggle?.(d.address, { name });
@@ -2319,11 +2331,16 @@ function subsystemRow(app, sub, onTap) {
   if (sub.fields) parts.push(pick(sub.fields + ' 個の値', sub.fields + ' fields'));
   const sample = (sub.classes || []).slice(0, 3).map((c) => c.name).join('、') ||
     (sub.functions || []).slice(0, 2).map((f) => f.name || fnLabel(app, f.addr)).join('、');
-  return tapRow(sub.icon + ' ' + sub.label, {
+  const row = tapRow(sub.label, {
     sub: parts.join('  ·  ') + (sample ? '\n' + trimText(sample, 60) : ''),
     right: '›',
     onTap,
   });
+  const glyph = icon(({ battle: 'goal-attack', network: 'network', settings: 'settings', item: 'goal-item',
+    purchase: 'goal-purchase', ads: 'goal-ads', ranking: 'goal-medal', tutorial: 'learn', save: 'export',
+    system: 'tools', anticheat: 'results' })[sub.id] || 'structure');
+  if (glyph) row.prepend(glyph);
+  return row;
 }
 
 export function showAppMap(app, map) {
@@ -2375,7 +2392,7 @@ export function showAppMap(app, map) {
 
 /** 部品 1 つの中身（クラスの一覧）。 */
 export function showSubsystem(app, sub) {
-  const sheet = new Sheet(sub.icon + ' ' + sub.label);
+  const sheet = new Sheet(sub.label);
   const body = sheet.body;
   const classes = sub.classes || [];
 
@@ -3063,7 +3080,7 @@ function showFieldLegacy(app, className, field) {
           tag: e.sameClass ? pick('このクラス', 'this class')
             : (e.owner ? pick('別のクラス', 'another class') : pick('クラス不明', 'unknown class')),
           tagClass: e.sameClass ? 'tag-fact' : 'tag-infer',
-          right: e.stores ? '✎' : '',
+          right: e.stores ? pick('書き込み', 'Write') : '',
           onTap: () => {
             sheet.close();
             if (e.addr != null) showFunctionReport(app, e.addr);
@@ -3775,7 +3792,7 @@ export function showAccuracyNotes(app, report) {
   body.append(el('div', 'sec-title', pick('機能ごとの段階と、測った精度',
     'Level and measured accuracy, feature by feature')));
   body.append(para(pick(
-    '数字は、正解の分かっている実物のアプリ 1 本で測った結果です（tests/accuracy.mjs）。' +
+    '数字は、正解の分かっている実物のアプリ 1 本で測った結果です。' +
     'ほかのアプリで同じ数字が出るとは限りません。',
     'Measured against one real app with known answers. Other apps will differ.'), 'sub'));
 
@@ -4239,6 +4256,7 @@ export function showDataTable(app, schema) {
   const b = schema.best;
   const sheet = new Sheet(schema.files[0] || pick('データの表', 'Data table'));
   const body = sheet.body;
+  body.dataset.focus = 'start';
 
   if (schema.files.length > 1) {
     body.append(para(pick(
@@ -4304,11 +4322,12 @@ export function showDataTable(app, schema) {
     ' and count which column holds the number you want.'), 'sub'));
 
   const answer = el('div', 'hint');
-  const field = el('div', 'field');
+  const field = el('div', 'field table-lookup');
   const input = el('input');
   input.type = 'number';
   input.min = '1';
-  input.placeholder = pick('例: 4（左から 4 番目）', 'e.g. 4 (the 4th column)');
+  input.setAttribute('aria-label', pick('列番号', 'Column number'));
+  input.placeholder = pick('例: 4', 'e.g. 4');
   const go = () => {
     const nth = Number(input.value);
     if (!Number.isSafeInteger(nth) || nth < 1) {
@@ -4776,7 +4795,14 @@ function roleTagline(app, addr) {
  */
 function roleHeadline(app, role, sheet, region) {
   const wrap = el('div', 'rolebox verdict-' + role.verdict);
-  wrap.append(el('div', 'role-title', fnRoleTitle(role)));
+  if (role.verdict === VERDICT.NONE) {
+    wrap.append(el('div', 'role-title', pick('何の処理かは分かりませんでした', 'Function purpose unknown')));
+    if (role.subject?.kind === 'computed') {
+      wrap.append(el('div', 'role-lead', pick('考えられる処理　', 'Possible interpretation · ') + fnRoleTitle(role, { icon: false })));
+    }
+    return wrap;
+  }
+  wrap.append(el('div', 'role-title', fnRoleTitle(role, { icon: false })));
 
   const badge = el('div', 'role-verdict');
   badge.append(el('span', 'role-word', verdictText(role.verdict)));
@@ -4876,8 +4902,7 @@ function roleSection(app, role, sheet, region) {
   const wrap = el('div');
   if (!role) return wrap;
   wrap.append(roleHeadline(app, role, sheet, region));
-  wrap.append(disclosure(pick('この名前の根拠を見る（証拠と、言い切れない理由）',
-    'Show why it is named this'), { build: (into) => into.append(roleWhySection(role)) }));
+  wrap.append(disclosure(pick('判断の根拠と不明点', 'Evidence and limitations'), { build: (into) => into.append(roleWhySection(role)) }));
   return wrap;
 }
 
@@ -4915,19 +4940,32 @@ function comprehensionSection(app, c, sheet, region) {
   /* 工程 */
   if (c.steps.length) {
     const ul = list();
-    for (const s of c.steps) {
-      const note = stepNote(s);
-      const sub = [s.label ? '「' + s.label.text + '」' : null, note].filter(Boolean).join('\n');
-      ul.append(tapRow(stepText(s, opts), {
-        sub: sub || null,
-        right: addrHex(s.address),
-        mono: true,
-        onTap: () => {
-          sheet.close();
-          const row = Number((BigInt(s.address) - BigInt(region.vmAddr)) / 4n);
-          jumpToRegionRow(app, region, row);
-        },
-      }));
+    // Fold consecutive duplicates without dropping their jump targets.
+    const groups = [];
+    for (const step of c.steps) {
+      const line = stepText(step, opts);
+      const sub = [step.label ? '「' + step.label.text + '」' : null, stepNote(step)].filter(Boolean).join('\n');
+      const last = groups[groups.length - 1];
+      if (last && last.line === line && last.sub === sub) last.steps.push(step);
+      else groups.push({ line, sub, steps: [step] });
+    }
+    for (const { line, sub, steps } of groups) {
+      const jump = (step) => {
+        sheet.close();
+        jumpToRegionRow(app, region, Number((BigInt(step.address) - BigInt(region.vmAddr)) / 4n));
+      };
+      if (steps.length === 1) {
+        ul.append(tapRow(line, { sub, right: addrHex(steps[0].address), mono: true, onTap: () => jump(steps[0]) }));
+      } else {
+        const row = el('li', 'repeated-calculation');
+        row.append(disclosure(line + ' ×' + steps.length, { build: (into) => {
+          const locations = list();
+          for (const step of steps) locations.append(tapRow(addrHex(step.address), { mono: true, onTap: () => jump(step) }));
+          into.append(locations);
+        } }));
+        if (sub) row.append(el('span', 'sub', sub));
+        ul.append(row);
+      }
     }
     wrap.append(ul);
   }
@@ -5117,7 +5155,7 @@ function renderFunctionReport(app, sheet, body, reportOrGetter, res, region, goa
   const id = report.identity;
 
   const head = el('div', 'fn-head');
-  head.append(el('div', 'fn-name', id.name || fnLabel(app, id.startAddr)));
+  head.append(el('div', 'fn-name', prettyName(id.name) || fnLabel(app, id.startAddr)));
   head.append(el('div', 'fn-range mono', addrHex(id.startAddr) + ' – ' + addrHex(id.endAddr)));
   body.append(head);
 
@@ -5149,7 +5187,7 @@ function renderFunctionReport(app, sheet, body, reportOrGetter, res, region, goa
    * 事実・推測より **先に** 出す。
    */
   /* 1 段目 — まずは C やアセンブリを知らなくても読める 1 文要約と箇条書き */
-  body.append(el('div', 'lead', oneLiner(report, id.name)));
+  if (report.role?.verdict !== VERDICT.NONE) body.append(el('div', 'lead', oneLiner(report, prettyName(id.name))));
   const what = whatItDoes(report);
   if (what.length) {
     const ul0 = el('ul', 'story-steps');
@@ -5969,6 +6007,8 @@ const GUIDE_PAGES = [
   {
     title: ['足し算の関数を開く', 'Open the addition function'],
     example: ['練習ガイド → _add', 'Practice → _add'],
+    // REG-UI-SAMPLE-NAME: the narrow header uses a book in place of Practice.
+    narrow: ['サンプルを開き、画面上部の本のアイコンを押します。', 'Open the sample and tap the book icon at the top.'],
     body: [
       'サンプルを開くと、画面上部に「練習ガイド」があります。',
       'Open the sample to find Practice at the top of the screen.',
@@ -6017,12 +6057,13 @@ export function showWelcome(app, force) {
   const render = (index) => {
     page = index;
     const p = GUIDE_PAGES[page];
+    const body = p.narrow && globalThis.matchMedia?.('(max-width: 359px)').matches ? p.narrow : p.body;
     const example = Array.isArray(p.example) ? pick(p.example[0], p.example[1]) : p.example;
     holder.replaceChildren(
       el('div', 'guide-step', (page + 1) + ' / ' + GUIDE_PAGES.length),
       el('h3', 'guide-title', pick(p.title[0], p.title[1])),
       el('code', 'guide-example', example),
-      para(pick(p.body[0], p.body[1])),
+      para(pick(body[0], body[1])),
     );
     sheet.body.scrollTop = 0;
     if (page === 0 && document.activeElement === prev) next.focus();

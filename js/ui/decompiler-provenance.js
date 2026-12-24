@@ -32,7 +32,7 @@ const C_TOKEN_CLASS = ['tok-cmt', 'tok-str', 'tok-pp', 'tok-num', 'tok-kw', 'tok
 const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$/;
 
 // The legend stays outside <pre> so Copy and line navigation still use C.
-export function createReadingControls(text, code, redraw) {
+export function createReadingControls(text, code, redraw, { quickWrap = false } = {}) {
   const hint = h('div', 'ui-hint ui-reading-hint');
   for (const [word, label] of [
     ['let', text('変数を用意', 'declare a variable')],
@@ -55,6 +55,7 @@ export function createReadingControls(text, code, redraw) {
     const enabled = hint.hidden ? wraps.c : wraps.reading;
     code.classList.toggle('wrap', enabled);
     wrap.setAttribute('aria-pressed', String(enabled));
+    shortcut?.setAttribute('aria-pressed', String(enabled));
   };
   const wrap = uiButton(text('折り返し', 'Wrap'), {
     cls: 'ui-secondary-action', pressed: false,
@@ -64,6 +65,11 @@ export function createReadingControls(text, code, redraw) {
       updateWrap();
     },
   });
+  // The compact toolbar and the display menu share the same wrap preference.
+  const shortcut = quickWrap ? uiButton('', {
+    cls: 'ui-secondary-action ui-quick-wrap', icon: 'wrap', iconOnly: true,
+    ariaLabel: text('折り返し', 'Wrap'), pressed: false, onClick: () => wrap.click(),
+  }) : null;
   const button = uiButton(text('JS風に読む', 'JS-style view'), {
     cls: 'ui-secondary-action', pressed: false,
     onClick: () => {
@@ -73,7 +79,7 @@ export function createReadingControls(text, code, redraw) {
       redraw();
     },
   });
-  return { hint, button, wrap, get enabled() { return !hint.hidden; } };
+  return { hint, button, wrap, shortcut, get enabled() { return !hint.hidden; } };
 }
 
 /** @param {any} row @param {any} content @param {any} [opts] */
@@ -890,7 +896,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (!row || typeof row.scrollIntoView !== 'function') return;
     const doScroll = () => {
       if (options.signal?.aborted || options.isCurrent?.() === false) return;
-      row.scrollIntoView({ block });
+      // #10172 N4. The legacy sheet scrolls its body. A workspace must
+      // never scroll an ancestor, even when its code pane is short.
+      if (!code.clientHeight || !code.contains?.(row)) {
+        row.scrollIntoView({ block });
+        return;
+      }
+      const scroller = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
+      if (scroller.scrollHeight <= scroller.clientHeight) return;
+      const pane = scroller.getBoundingClientRect();
+      const line = row.getBoundingClientRect();
+      if (block === 'nearest' && line.top >= pane.top && line.bottom <= pane.bottom) return;
+      scroller.scrollTop += block === 'nearest'
+        ? (line.top < pane.top ? line.top - pane.top : line.bottom - pane.bottom)
+        : line.top - pane.top - (pane.height - line.height) / 2;
     };
     if (row.isConnected === false) {
       const schedule = typeof requestAnimationFrame === 'function'
@@ -1415,7 +1434,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
         return typeof c === 'string' ? c : decompiledText(c);
       })()), userVarNames);
 
-  const reading = createReadingControls(text, code, () => renderReading?.());
+  const reading = createReadingControls(text, code, () => renderReading?.(), { quickWrap: options.hostViewMenu });
+  if (reading.shortcut) controls.append(reading.shortcut);
   let renderReading = null;
   addViewToggle(reading.wrap);
   if (normalizedRawLines) {
@@ -1501,13 +1521,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
         // 「関数前の」 is dropped on narrow phones by CSS so the button fits the row.
         // The visible words are the accessible name (no aria-label that says
         // something else); the arrow is decoration.
-        const arrow = h('span', null, preludeShown ? '▾' : '▸');
+        const arrow = h('span', 'ui-fold-arrow');
         arrow.setAttribute('aria-hidden', 'true');
         foldBar.replaceChildren(
           arrow,
           ' ',
           h('span', 'ui-fold-long', text('関数前の', '')),
-          text(`定義 ${count}行`, `Preamble ${count}`),
+          text(`定義 ${count}行`, `Defs ${count}`),
         );
         foldBar.removeAttribute('aria-label');
         foldBar.title = (preludeShown ? hideLabel : showLabel) + '\n' + hint;

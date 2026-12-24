@@ -551,12 +551,10 @@ export function showClassTree(app, opts = {}) {
   });
   clearBtn.style.display = 'none';
 
-  const searchBtn = button(pick('検索', 'Search'), 'chip class-tree-search-btn', () => {
+  const searchBtn = button(pick('検索', 'Search'), 'chip strong class-tree-search-btn', () => {
     runSearch();
   });
   setStyles(searchBtn, {
-    minHeight: '40px',
-    borderRadius: '0px',
     touchAction: 'manipulation',
   });
 
@@ -612,7 +610,7 @@ export function showClassTree(app, opts = {}) {
   syncToggleBtn(hideSdkBtn, hideSdk);
 
   const hideTinyBtn = button(
-    pick('極小ノイズ非表示', 'Hide tiny stubs (<=16B)'),
+    pick('16バイト以下のスタブを隠す', 'Hide tiny stubs (<=16B)'),
     'chip class-tree-filter-btn class-tree-filter-tiny',
     () => {
       hideTiny = !hideTiny;
@@ -754,7 +752,7 @@ export function showClassTree(app, opts = {}) {
       borderRadius: '0px',
     });
 
-    const chevron = el('span', 'class-tree-chevron', '▸');
+    const chevron = el('span', 'class-tree-chevron');
     setStyles(chevron, {
       display: 'inline-block',
       width: '16px',
@@ -806,14 +804,12 @@ export function showClassTree(app, opts = {}) {
           }
         }
         li.setAttribute('aria-expanded', 'false');
-        chevron.textContent = '▸';
         childList.style.display = 'none';
         childList.replaceChildren();
         updateTreeStatusLine();
       } else {
         expandedFolders.add(folderId);
         li.setAttribute('aria-expanded', 'true');
-        chevron.textContent = '▾';
         childList.style.display = '';
         renderFolderPage(folderId, childList, depth + 1, false, folder.label, folder.fullPath || null);
       }

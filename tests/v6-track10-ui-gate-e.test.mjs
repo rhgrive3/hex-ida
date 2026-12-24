@@ -947,7 +947,7 @@ test('#9993 recovery form submits to the live controller and validates before re
     ctrl.open('segment');
     const byRole = (role) => view.element.findAll((n) => n.getAttribute('data-role') === role)[0];
     const form = byRole('segment-form');
-    const [start, len, kind] = form.children;
+    const [start, len, kind] = form.children.slice(0, 3).map(field => field.children[0]);
     let submits = 0;
     const submit = () => form.dispatchEvent('submit', { preventDefault() { submits++; } });
     const defaultVa = start.value;
@@ -1117,4 +1117,19 @@ test('Gate E Scorecard: default local probe reports UNMEASURED (exit 1), NaN/mis
   } finally {
     fs.unlinkSync(tmpPass);
   }
+});
+
+test('#10172: same-name type targets at the same function address stay distinct', t => {
+  const ctrl = createTypeEditPopoverController();
+  const view = renderTypeEditPopover(ctrl, { document: createStrictMockDocument() });
+  t.after(() => view.destroy());
+  const badge = view.element.findAll(n => n.className === 'hex-popover-target-badge')[0];
+  const labels = [['function'], ['param', 'v1'], ['local', 'v1'], ['local', 'v2']].map(([kind, varKey]) => {
+    ctrl.openForTarget({ kind, name: 'count', va: 0x1000n, varKey });
+    assert.match(badge.textContent, /count/);
+    assert.match(badge.textContent, /0x1000/);
+    assert.equal(badge.title, 'count');
+    return badge.textContent;
+  });
+  assert.equal(new Set(labels).size, labels.length);
 });

@@ -27,6 +27,7 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
   }
   routeHost.hidden = false;
   routeHost.replaceChildren();
+  routeHost.scrollTop = 0;
   const view = renderProductResultsRoute(app, router, route, routeContext);
   routeHost.append(view.root);
   updateScreenTitle(view.root);

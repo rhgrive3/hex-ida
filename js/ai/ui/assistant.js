@@ -102,7 +102,8 @@ export function suggestionsFor(app) {
 
 export function installAssistant(app, ui) {
   if (!app || typeof document === 'undefined') return null;
-  if (document.getElementById('ai-launcher')) return window.__hexAi || null;
+  const existing = document.getElementById('ai-launcher');
+  if (existing && existing !== ui?.launcher?.root) return window.__hexAi || null;
 
   const engine = createAiEngine(app);
   app.aiRuntime = engine;
@@ -190,12 +191,15 @@ export function installAssistant(app, ui) {
   const panel = createPanel({ session, handlers });
   const accountControl = installAccountControl(panel);
   extensionHost.mount(panel, session);
-  const launcher = createLauncher({ onToggle: () => (open ? close() : openPanel()) });
+  const launcher = ui?.launcher || createLauncher({ onToggle: () => (open ? close() : openPanel()) });
   panel.setSuggestions(suggestionsFor(app));
 
   const root = uiRoot();
   const host = root === document.documentElement ? document.body : root;
-  host.append(panel.root, launcher.root);
+  host.append(panel.root);
+  // The launcher can be mounted before the lazy panel exists (#10172).
+  launcher.root.setAttribute('aria-controls', panel.root.id);
+  if (!ui?.launcher) host.append(launcher.root);
 
   /* ── proposals ────────────────────────────────────────── */
   async function applyProposal(proposal) {

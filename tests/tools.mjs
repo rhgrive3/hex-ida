@@ -5,7 +5,7 @@
  * ここは Playwright で本当にボタンを押し、出てきた文字を読んで判定する。
  *
  * 使い方:
- *   node tests/tools.mjs                    # tests/battlecats で通す
+ *   node tests/tools.mjs                    # .real-fixtures または tests 直下の battlecats
  *   node tests/tools.mjs path/to/binary
  *   KEEP=1 node tests/tools.mjs             # 画面の写しを残す
  *
@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const BINARY = path.resolve(ROOT, process.argv[2] || 'tests/battlecats');
+const BINARY = path.resolve(ROOT, process.argv[2] || (fs.existsSync(path.join(HERE, '.real-fixtures/battlecats')) ? 'tests/.real-fixtures/battlecats' : 'tests/battlecats'));
 const SHOTS = process.env.KEEP ? path.join(HERE, '.shots') : null;
 
 const MIME = {
@@ -61,13 +61,14 @@ function serve() {
 
 const sheetOf = (page) => page.locator('#overlays .sheet:not(.parked)').last();
 
-/** ux.jsでまとめられた操作も、実際に見えているhubから押す。 */
-async function clickShellAction(page, sourceId, hubId, label) {
-  const source = page.locator(sourceId);
-  if (await source.isVisible()) { await source.click(); return; }
-  await page.click(hubId);
-  const item = page.locator('#overlays .menu button').filter({ hasText: new RegExp('^' + label + '$') }).first();
-  await item.click();
+// #10172: ux.js retires the legacy toolbar. Exercise the actual compatibility
+// sheets here. tests/ui/analysis-navigation.mjs covers the canonical routes.
+async function openSheet(page, action) {
+  await page.evaluate(async action => {
+    const panels = action === 'showTools' ? await import('/js/tools-base.js') : await import('/js/panels.js');
+    await panels[action](window.__app);
+  }, action);
+  await sheetOf(page).waitFor();
 }
 
 /**
@@ -102,10 +103,10 @@ async function waitForSearch(page, max = 90000) {
   return await sheetOf(page).innerText().catch(() => '');
 }
 
-/** ツールバーの「解析ツール」から、名前で 1 つ開く。 */
+/** 互換画面の「解析ツール」から、名前で 1 つ開く。 */
 async function openTool(page, label) {
   await closeSheets(page);
-  await clickShellAction(page, '#btn-tools', '#btn-analyze-hub', '解析');
+  await openSheet(page, 'showTools');
   await page.waitForTimeout(400);
   const row = page.locator('#overlays .sheet li', { hasText: label }).first();
   if (!(await row.count())) return false;
@@ -160,13 +161,29 @@ async function main() {
 
     console.log(`\n${path.basename(BINARY)} を開く…`);
     await page.setInputFiles('#file-input', BINARY);
-    await page.waitForTimeout(4000);
+    await page.waitForFunction(() => window.__app?.store.get('fileInfo') && !window.__app.store.get('fileLoading'));
+    await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); });
     await closeSheets(page);
 
     /* 関数を 1 つ選んでおく（ツールは「いま見ている関数」に効く） */
-    await clickShellAction(page, '#btn-functions', '#btn-find-hub', '関数');
-    await page.waitForTimeout(2500);
-    const fnRow = page.locator('#overlays .sheet li.tappable').first();
+    await openSheet(page, 'showFunctions');
+    // #10172: the first BattleCats entry is an empty thunk. Use a function
+    // with a body so that both the assignment and call-graph probes are real.
+    const rows = page.locator('#overlays .sheet li.tappable');
+    await rows.first().waitFor();
+    const index = await rows.evaluateAll(items => {
+      const addresses = items.map(item => {
+        const value = item.innerText.match(/0x[0-9a-f]+/i)?.[0];
+        return value ? BigInt(value) : null;
+      });
+      return addresses.findIndex((addr, i) => {
+        if (addr == null || addresses[i + 1] == null) return false;
+        const size = addresses[i + 1] - addr;
+        return size >= 128n && size <= 512n;
+      });
+    });
+    if (index < 0) throw new Error('関数一覧に逆コンパイル検査用の関数（128〜512 バイト）がありません。');
+    const fnRow = rows.nth(index);
     const haveFn = await fnRow.count();
     if (haveFn) { await fnRow.click(); await page.waitForTimeout(1500); }
     await closeSheets(page);
@@ -175,27 +192,30 @@ async function main() {
     /* ── 逆コンパイル ── */
     console.log('\n逆コンパイル');
     let ok = await openTool(page, '逆コンパイル');
+    const heading = sheetOf(page).locator('.code-sig');
+    await heading.waitFor();
     let text = ok ? await sheetOf(page).innerText() : '';
     check('逆コンパイルの画面が開く', ok);
     check('C 風の行が出ている', /[;{}]/.test(text) && /\w+\s*=/.test(text),
       (text.match(/^\s*\S.*=.*;$/m) || [''])[0].trim());
-    check('関数の見出し（型つき）が出ている', /\w+\s+\w+\(/.test(text),
-      (text.match(/^\w[\w *]*\s+\w+\(.*\)$/m) || [''])[0]);
+    const signature = await heading.innerText();
+    check('関数の見出し（型つき）が出ている', /\w+\s+\w+\(/.test(signature), signature);
     check('「訳であって元のソースではない」と断っている', /元のソースコードではありません/.test(text));
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'decompile.png') });
 
     /* アセンブリの併記に切り替えられる */
-    const asmChip = page.locator('#overlays .sheet button').filter({ hasText: /アセンブリ.*(併記|表示)/ }).first();
+    const asmChip = sheetOf(page).getByRole('button', { name: 'アセンブリを併記', exact: true });
     if (await asmChip.count()) {
       await asmChip.click();
       await page.waitForTimeout(400);
-      const withAsm = await sheetOf(page).innerText();
+      const withAsm = (await sheetOf(page).locator('.cl.asm .cl-text').allTextContents()).join('\n');
       check('アセンブリを併記できる', /;\s*(ldr|str|mov|add|sub|bl|ret|stp|ldp|b)\b/.test(withAsm));
     } else check('アセンブリを併記できる', false, 'ボタンが無い');
 
     /* ── 制御フロー図 ── */
     console.log('\n制御フロー図');
     ok = await openTool(page, '制御フロー図');
+    await sheetOf(page).locator('svg.graph .g-box').first().waitFor();
     const boxes = await page.locator('#overlays .sheet svg.graph .g-box').count();
     check('CFG が図として描かれる', ok && boxes > 0, boxes + ' 個の箱');
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'cfg.png') });
@@ -203,20 +223,21 @@ async function main() {
     /* ── 呼び出し図 ── */
     console.log('\n呼び出し図');
     ok = await openTool(page, '呼び出し図');
-    await page.waitForTimeout(2000);
+    await page.locator('#overlays .sheet svg.graph .g-box').first().waitFor({ timeout: 15000 });
     const callBoxes = await page.locator('#overlays .sheet svg.graph .g-box').count();
     check('呼び出し図が描かれる', ok && callBoxes > 0, callBoxes + ' 個の箱');
 
     /* ── 型 ── */
     console.log('\n引数と戻り値');
     ok = await openTool(page, '引数・戻り値・変数の型');
+    await sheetOf(page).getByText(/確度 (低|中|高)/).first().waitFor();
     text = ok ? await sheetOf(page).innerText() : '';
     check('引数・戻り値の推定が出る', ok && /(引数|戻り値)/.test(text));
-    check('確からしさを星で見せる', /★/.test(text));
+    check('確からしさを段階で見せる', /確度 (低|中|高)/.test(text));
 
     /* ── デバッガ ── */
-    console.log('\n実行してみる');
-    ok = await openTool(page, '実行してみる');
+    console.log('\nデバッガ');
+    ok = await openTool(page, 'デバッガ');
     text = ok ? await sheetOf(page).innerText() : '';
     check('デバッガの画面が開く', ok && /レジスタ/.test(text));
     const runBtn = page.locator('#overlays .sheet button', { hasText: '最後まで走らせる' }).first();
@@ -239,13 +260,13 @@ async function main() {
     } else check('ブレークポイントを置ける', false, '入力欄が無い');
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'debugger.png') });
 
-    /* ── 外とのつながり ── */
-    console.log('\n外とのつながり');
-    ok = await openTool(page, '外とのつながり');
+    /* ── 外部API ── */
+    console.log('\n外部API');
+    ok = await openTool(page, '外部API');
     await page.waitForTimeout(1500);
     text = ok ? await sheetOf(page).innerText() : '';
-    check('借りている関数が並ぶ', ok && /借りている関数 \d+ 個/.test(text),
-      (text.match(/借りている関数 \d+ 個/) || [''])[0]);
+    check('外部APIが並ぶ', ok && /外部API \d+ 個/.test(text),
+      (text.match(/外部API \d+ 個/) || [''])[0]);
     const dylibTab = page.locator('#overlays .sheet button', { hasText: 'ライブラリ' }).first();
     if (await dylibTab.count()) {
       await dylibTab.click();
@@ -268,7 +289,7 @@ async function main() {
     const runScript = page.locator('#overlays .sheet button', { hasText: '実行' }).first();
     if (ok && await runScript.count()) {
       await runScript.click();
-      await page.waitForTimeout(3000);
+      await sheetOf(page).locator('.codeview .cl').filter({ hasText: /— おわり —|⚠/ }).last().waitFor();
       text = await sheetOf(page).innerText();
       check('スクリプトが動いて結果が出る', /— おわり —/.test(text) && !/⚠/.test(text),
         (text.match(/0x[0-9A-F]+[^\n]*/) || [''])[0]);
@@ -294,7 +315,7 @@ print('sandbox-check', typeof app, typeof parent, typeof window, typeof document
       await sheetOf(page).locator('button', { hasText: '決定' }).first().click();
       await page.waitForTimeout(800);
       await closeSheets(page);
-      await clickShellAction(page, '#btn-tools', '#btn-analyze-hub', '解析');
+      await openSheet(page, 'showTools');
       await page.waitForTimeout(500);
       const hub = await sheetOf(page).innerText();
       check('付けた名前がすぐ反映される', /テスト用の名前/.test(hub),
@@ -304,7 +325,7 @@ print('sandbox-check', typeof app, typeof parent, typeof window, typeof document
     /* ── 数値の検索 ── */
     console.log('\n数値で探す');
     await closeSheets(page);
-    await clickShellAction(page, '#btn-search', '#btn-find-hub', '検索');
+    await openSheet(page, 'showSearch');
     await page.waitForTimeout(500);
     const numChip = page.locator('#overlays .sheet button', { hasText: '数値' }).first();
     if (await numChip.count()) {

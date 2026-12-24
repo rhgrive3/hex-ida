@@ -19,6 +19,25 @@ export function plainTextInput(input, { enterKeyHint = 'done' } = {}) {
   return input;
 }
 
+// REG-UI-IME: rebuilding a virtual list on each conversion candidate lost
+// the user's place (tests/ui/design-refresh.browser.mjs). Some keyboards
+// send a final input after compositionend, others send only compositionend.
+export function bindIndexSearch(field, run, delay) {
+  let timer;
+  let composing = false;
+  const cancel = () => clearTimeout(timer);
+  const schedule = () => {
+    cancel();
+    timer = setTimeout(run, delay); // clock-ok: debounce typing in the index
+  };
+  field.addEventListener('compositionstart', () => { composing = true; cancel(); });
+  field.addEventListener('compositionend', () => { composing = false; schedule(); });
+  field.addEventListener('input', event => {
+    if (!composing && !event.isComposing) schedule();
+  });
+  return { cancel, get composing() { return composing; } };
+}
+
 const isJa = () => {
   const rootLang = uiRoot()?.lang;
   if (rootLang) return String(rootLang).toLowerCase().startsWith('ja');
@@ -56,8 +75,8 @@ const REASONS = {
     'This address is outside any executable region.',
   ],
   'evidence-store-unavailable': [
-    'この関数には、まだ表示できる根拠がありません。「調べる」で目的を入力すると、根拠が集まります。',
-    'There is no evidence for this function yet. Enter a goal in Investigate to collect evidence.',
+    '「調べる」で目的を入力してください。',
+    'Enter a goal in Investigate.',
   ],
   'evidence-target-invalid': [
     '根拠を探す対象が正しくありません。',
@@ -309,16 +328,31 @@ export function screen(title, { subtitle, actions, id } = {}) {
    actions) so the code starts near the top of the screen. Falls back to the
    body when the host cannot place it (minimal DOMs in tests). */
 export function placeWorkspaceTabs(s, tabbar) {
+  const rail = tabRail(tabbar);
   try {
     const actions = typeof s.head.querySelector === 'function' ? s.head.querySelector('.ui-screen-actions') : null;
     s.head.classList?.add?.('ui-workspace-head');
-    if (actions && typeof s.head.insertBefore === 'function') s.head.insertBefore(tabbar, actions);
-    else if (typeof s.head.append === 'function') s.head.append(tabbar);
-    else s.body.append(tabbar);
+    if (actions && typeof s.head.insertBefore === 'function') s.head.insertBefore(rail, actions);
+    else if (typeof s.head.append === 'function') s.head.append(rail);
+    else s.body.append(rail);
   } catch {
-    s.body.append(tabbar);
+    s.body.append(rail);
   }
   return tabbar;
+}
+
+// REG-UI-RAIL: a fade after “Calls” gave no indication of the hidden
+// Evidence and Runtime tabs. Keep paging controls outside the ARIA tablist.
+export function tabRail(tabs) {
+  const rail = h('div', 'ui-tab-rail');
+  const arrow = (forward) => uiButton(forward ? '›' : '‹', {
+    cls: forward ? 'ui-tab-forward' : 'ui-tab-back',
+    ariaLabel: forward ? (isJa() ? '右のタブを表示' : 'Show tabs to the right')
+      : (isJa() ? '左のタブを表示' : 'Show tabs to the left'),
+    onClick: () => { tabs.scrollLeft += (forward ? 1 : -1) * Math.max(44, tabs.clientWidth - 92); },
+  });
+  rail.append(arrow(false), tabs, arrow(true));
+  return rail;
 }
 
 export function updateScreenTitle(root) {
@@ -351,14 +385,8 @@ export function card(title, { subtitle, className = '' } = {}) {
   return { root, body };
 }
 
-export function emptyState(title, text, action, { icon = null } = {}) {
+export function emptyState(title, text, action) {
   const root = h('div', 'ui-state ui-empty-state');
-  const glyph = icon ? lineIcon(icon, { size: 28 }) : null;
-  if (glyph) {
-    const mark = h('span', 'ui-state-icon');
-    mark.append(glyph);
-    root.append(mark);
-  }
   root.append(h('strong', 'ui-state-title', title));
   appendStateText(root, text);
   if (action) root.append(action);
@@ -498,8 +526,9 @@ export function scrollStrip(root, activeSelector = '.active, [aria-selected="tru
       const item = active.getBoundingClientRect();
       const left = item.left - box.left + root.scrollLeft;
       const right = left + item.width;
-      if (left < root.scrollLeft) root.scrollLeft = Math.max(0, left - 24);
-      else if (right > root.scrollLeft + root.clientWidth) root.scrollLeft = right - root.clientWidth + 24;
+      const inset = root.parentElement?.classList.contains('ui-tab-rail') ? 44 : 24;
+      if (left < root.scrollLeft + inset) root.scrollLeft = Math.max(0, left - inset);
+      else if (right > root.scrollLeft + root.clientWidth - inset) root.scrollLeft = right - root.clientWidth + inset;
     }
     update();
   };
@@ -742,25 +771,26 @@ export class VirtualList {
       }
       return;
     }
-    this.first = first; this.last = last;
-    this._lastTranslateY = translateY;
-    const frag = document.createDocumentFragment();
-    for (let index = first; index < last; index++) {
-      const row = this.renderRow(sourceItem(this.items, index), index);
-      const item = h('div', 'ui-virtual-row');
-      item.setAttribute('role', 'listitem');
-      item.dataset.virtualIndex = String(index);
-      // G-04: index 0 may be visible in multiple panes at once.
-      if (!item.id) item.id = this.rowIdPrefix + index;
-      item.style.height = this.rowHeight + 'px'; // virtualization geometry
-      if (row.style) row.style.height = '100%';
-      item.append(row);
-      frag.append(item);
+    // REG-UI-LIST-SCROLL (tests/ui/design-refresh.browser.mjs): a one-row
+    // scroll rebuilt the entire window and moved keyboard focus. Keep only
+    // the overlap of two windows on the same source. setItems invalidates it.
+    const start = Math.max(first, this.first ?? last);
+    const end = Math.min(last, this.last ?? first);
+    const overlap = start < end && this.window.childElementCount === this.last - this.first;
+    if (overlap) {
+      for (let i = this.first; i < start; i++) this.window.firstElementChild.remove();
+      for (let i = this.last; i > end; i--) this.window.lastElementChild.remove();
+      if (first < start) this.window.prepend(this._rows(first, start));
+      if (last > end) this.window.append(this._rows(end, last));
+    } else {
+      this.window.replaceChildren(this._rows(first, last));
     }
-    this.window.replaceChildren(frag);
+    this.first = first;
+    this.last = last;
+    this._lastTranslateY = translateY;
     this.window.style.transform = `translateY(${translateY}px)`; // virtualization geometry
 
-    if (Number.isInteger(focusedIndex)) {
+    if (Number.isInteger(focusedIndex) && document.activeElement !== active) {
       const replacement = this.window.querySelector?.(`[data-virtual-index="${focusedIndex}"]`);
       if (replacement) {
         let target = null;
@@ -781,6 +811,22 @@ export class VirtualList {
         this.root.focus({ preventScroll: true });
       }
     }
+  }
+
+  _rows(first, last) {
+    const frag = document.createDocumentFragment();
+    for (let index = first; index < last; index++) {
+      const row = this.renderRow(sourceItem(this.items, index), index);
+      const item = h('div', 'ui-virtual-row');
+      item.setAttribute('role', 'listitem');
+      item.dataset.virtualIndex = String(index);
+      item.id = this.rowIdPrefix + index;
+      item.style.height = this.rowHeight + 'px'; // virtualization geometry
+      if (row.style) row.style.height = '100%';
+      item.append(row);
+      frag.append(item);
+    }
+    return frag;
   }
 
   /** Bring a row into view; 'auto' leaves the list alone when the row is already visible. */

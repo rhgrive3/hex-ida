@@ -1,3 +1,4 @@
+import { prettyName } from '../../rtti.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, alertDialog, userError } from "../../ui.js";
 import { addrHex, addrText, parseAddress, parseAddressExpr, parseHexPattern } from "../../format.js";
@@ -23,7 +24,7 @@ export function showJump(app) {
   input.autocomplete = "off";
   input.spellcheck = false;
   input.placeholder = "0x" + addrText(region.vmAddr);
-  field.append(input, button(t("btn.go"), "chip", go));
+  field.append(input, button(t("btn.go"), 'chip strong', go));
   sheet.body.append(field);
 
   sheet.body.append(el("div", "hint", t("jump.hint", {
@@ -221,7 +222,7 @@ export function showSearch(app) {
   input.autocomplete = "off";
   input.spellcheck = false;
   input.value = app.store.get("searchQuery") || "";
-  const goBtn = button(t("btn.find"), "chip", () => (running ? stop() : run()));
+  const goBtn = button(t("btn.find"), 'chip strong', () => (running ? stop() : run()));
   field.append(input, goBtn);
 
   const bar = el("div", "progress");
@@ -533,8 +534,13 @@ export function showStrings(app) {
   const syncChipPressed = () => {
     for (const child of chips.children) child.setAttribute('aria-pressed', String(child._region === active));
   };
+  const sectionCounts = new Map();
+  for (const region of targets) sectionCounts.set(region.section, (sectionCounts.get(region.section) || 0) + 1);
   const addRegionChip = (region) => {
-    const chip = button(region.section || region.name, 'chip', () => {
+    const label = sectionCounts.get(region.section) > 1
+      ? (region.name && region.name !== region.section ? region.name : `${region.section} · ${addrHex(region.vmAddr)}`)
+      : region.section || region.name;
+    const chip = button(label, 'chip mono', () => {
       active = region;
       syncChipPressed();
       void renderRows();
@@ -634,7 +640,7 @@ export function showXrefs(app, target) {
   // Name what the list is for: "参照元: my_puts", not a bare address.
   let targetName = '';
   try { targetName = app.symbols?.label?.(BigInt(target)) || app.symbols?.nameAt?.(BigInt(target)) || ''; } catch { targetName = ''; }
-  const sheet = new Sheet(`${t('xref.title')}: ${targetName || addrHex(target)}`, { onClose:() => controller.abort('xrefs-sheet-closed') });
+  const sheet = new Sheet(`${t('xref.title')}: ${prettyName(targetName) || addrHex(target)}`, { onClose:() => controller.abort('xrefs-sheet-closed') });
   const status = el('div', 'hint', t('xref.scanning'));
   const results = list();
   const pageSize = 400;
@@ -734,7 +740,8 @@ export function showXrefs(app, target) {
       const owner = callerStart != null && site > callerStart
         ? `${ownerName}+0x${(site - callerStart).toString(16).toUpperCase()}`
         : ownerName;
-      frag.append(tapRow(owner, {
+      frag.append(tapRow(prettyName(owner), {
+        mono:true,
         sub:`${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}`,
         onTap:() => {
           sheet.close();

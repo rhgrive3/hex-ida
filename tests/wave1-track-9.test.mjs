@@ -219,10 +219,18 @@ function withMiniDom(fn) {
 // ============================================================================
 // 1-2. [W1-T9] js/app.js: objcBusyState abort on reset & sampleOpen epoch guard
 // ============================================================================
-test('[W1-T9-1][app.js] reset aborts objcBusyState and sampleOpen guide timer checks openEpoch', () => {
+test('[W1-T9-1][app.js] reset aborts objcBusyState and the on-demand sample guide rechecks its owner', () => {
   const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'js/app.js'), 'utf8');
   assert.match(appSrc, /this\.objcBusyState\?\.controller\?\.abort\('objc-reset'\);\s*this\.objcBusyState = null;/);
-  assert.match(appSrc, /if \(this\.sampleOpen\) setTimeout\(\(\) => \{ if \(openEpoch === this\.backend\.gen && this\.sampleOpen\) showSampleGuide\(this\); \}, 250\);/);
+  // #10172: there is no timer. The lazy guide must recheck both the file
+  // and the original action bar after import, in case the user navigated.
+  // Only the explicit action owns the guide. No reference belongs to app.js,
+  // including indirect timer callbacks with preceding statements.
+  const guideReference = /\bshowSampleGuide\b/;
+  assert.match('setTimeout(() => { const open = this.sampleOpen; if (open) showSampleGuide(this); }, 250)', guideReference);
+  assert.doesNotMatch(appSrc, guideReference);
+  const product = fs.readFileSync(path.join(REPO_ROOT, 'js/ui/product-base.js'), 'utf8');
+  assert.match(product, /app\.sampleOpen && actions\.isConnected && m\.showSampleGuide\(app\)/);
 });
 
 // ============================================================================
@@ -387,10 +395,12 @@ test('[W1-T9-7][product-base.js & product-hardened.js] external entities cache k
   const productSrc = fs.readFileSync(path.join(REPO_ROOT, 'js/ui/product-base.js'), 'utf8');
   assert.match(productSrc, /cachedExternalDescriptor\.program === program/);
   assert.match(productSrc, /cachedExternalDescriptor\.isJapanese === isJapanese/);
-  assert.match(productSrc, /if \(state\.regionId && app\.store\?\.get\?\.\('currentRegion'\)\?\.id !== state\.regionId\)/);
+  assert.match(productSrc, /if \(state\.regionId && app\?\.store\?\.get\?\.\('currentRegion'\)\?\.id !== state\.regionId\)/);
   assert.match(productSrc, /const disposeVirtual = \(\) => \{ virtual\?\.dispose\(\); virtual = null; \};|const disposeVirtual=\(\)=>\{virtual\?\.dispose\(\);virtual=null;\};/);
   assert.match(productSrc, /dispose:\(\)=>\{disposeVirtual\(\);compareScope\.abort\('diff-route-disposed'\)/);
 
   const hardenedSrc = fs.readFileSync(path.join(REPO_ROOT, 'js/ui/product-hardened.js'), 'utf8');
-  assert.match(hardenedSrc, /Automatic analysis findings appear here\. Run automatic analysis to scan the binary for goals such as HP and attack\./);
+  // #10172: the scan command is now a button beside the goal explanation.
+  assert.match(hardenedSrc, /Look for goals such as HP and attack\./);
+  assert.match(hardenedSrc, /'Run automatic analysis'/);
 });

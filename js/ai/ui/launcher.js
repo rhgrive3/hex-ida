@@ -18,7 +18,6 @@ export function createLauncher({ onToggle }) {
   root.type = 'button';
   root.id = 'ai-launcher';
   root.setAttribute('aria-expanded', 'false');
-  root.setAttribute('aria-controls', 'ai-panel');
   root.setAttribute('aria-label', pick('AI アシスタントを開く', 'Open AI assistant'));
   root.title = pick('AI アシスタント', 'AI assistant');
 

@@ -99,7 +99,12 @@ await run(async ({ browser }) => {
       if (!node) return null;
       const style = getComputedStyle(node);
       const rect = node.getBoundingClientRect();
-      return { left: parseFloat(style.paddingLeft), size: parseFloat(style.fontSize), width: rect.width };
+      // #10172: the sheet now provides the inset for all children.
+      // Measure the text edge so flush paragraphs still fail the check.
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const left = range.getBoundingClientRect().left - body.getBoundingClientRect().left;
+      return { left, size: parseFloat(style.fontSize), width: rect.width };
     };
     return {
       note: read(body.querySelector(':scope > .doc-p.sub')),
@@ -217,6 +222,10 @@ await run(async ({ browser }) => {
     const more = menu.locator('button').filter({ hasText: /^(その他|More)…$/ });
     check('the compact shortcut menu offers more actions', await more.isVisible(), held.text.slice(0, 120));
     await more.click();
+    const inspect = menu.locator('button').filter({ hasText: /^(コードを見る|Inspect code)…$/ });
+    await inspect.waitFor();
+    check('the grouped code menu is available from More', await inspect.isVisible());
+    await inspect.click();
     const overview = menu.locator('button').filter({ hasText: /^(関数の概要を開く|Open function overview)$/ });
     check('the long-press menu exposes the canonical function overview route', await overview.isVisible());
     await overview.click();

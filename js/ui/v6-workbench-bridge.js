@@ -17,6 +17,7 @@ import {
   normalizeStagedAutoAnalysis,
 } from '../cache/delta-session.js';
 import { pick } from '../i18n.js';
+import { visibleDialogTabStops } from './dialog-focus.js';
 import { TilLiteResolver } from '../analysis/types/core/til-lite-resolver.js';
 import {
   TilPackManager,
@@ -1840,8 +1841,11 @@ export class V6Workbench {
     prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus)
       ? previousFocus
       : null;
-    const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
-      || mounted?.element;
+    const stops = mounted?.element ? visibleDialogTabStops(mounted.element) : [];
+    const focusTarget = stops.find(node => node.matches?.('input:not([type=checkbox]), textarea, select'))
+      || stops.find(node => node.matches?.('button[aria-pressed="true"]'))
+      || stops.find(node => node.matches?.('button'))
+      || stops[0] || mounted?.element;
     if (focusTarget && typeof focusTarget.focus === 'function') {
       try { focusTarget.focus(); } catch { recordFallback('v6-workbench-bridge:catch_L1743'); }
     }

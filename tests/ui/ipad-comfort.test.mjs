@@ -155,7 +155,7 @@ function installFakeDom({ hoverNone = false } = {}) {
 }
 
 const { applyUserVarNames, createDecompilerProvenanceView } = await import('../../js/ui/decompiler-provenance.js');
-const { stripKeyHint, closeMenu } = await import('../../js/ui.js');
+const { stripKeyHint, closeMenu, tapRow, menu } = await import('../../js/ui.js');
 const { plainTextInput } = await import('../../js/ui/primitives.js');
 const { COMMANDS } = await import('../../js/ai/interaction/omnibox.js');
 const { CodeViewer } = await import('../../js/viewer.js');
@@ -233,7 +233,8 @@ test('display toggles move into the host menu as 「整形表示」 etc., withou
     assert.equal(view.foldBar.parentNode, viewMenu.parentNode);
     assert.equal(view.foldBar.classList.contains('in-toolbar'), true);
     assert.equal(view.root.children.includes(view.foldBar), false);
-    assert.equal(view.foldBar.textContent, '▸ 関数前の定義 1行');
+    assert.equal(view.foldBar.textContent.trim(), '関数前の定義 1行');
+    assert.equal(view.foldBar.querySelector('.ui-fold-arrow').getAttribute('aria-hidden'), 'true');
     // The accessible name is the visible label (no aria-label that differs);
     // the long wording stays in the tooltip.
     assert.equal(view.foldBar.getAttribute('aria-label'), null);
@@ -280,7 +281,7 @@ function fakeAsmApp() {
   return { app, calls };
 }
 
-test('asm row menu: everyday actions first, the rest one tap away under 「その他…」', () => {
+test('asm row menu: everyday actions first, grouped actions under 「その他…」', () => {
   const dom = installFakeDom();
   try {
     const { app, calls } = fakeAsmApp();
@@ -296,6 +297,13 @@ test('asm row menu: everyday actions first, the rest one tap away under 「そ�
     assert.ok(!topText.some((t) => /制御フロー図|フローを見る/.test(t)));
     top.at(-1).click();
     const more = menuLabels(dom.overlays).map((b) => b.textContent);
+    assert.ok(more.length <= 4);
+    menuLabels(dom.overlays).find(b => /編集…/.test(b.textContent)).click();
+    more.push(...menuLabels(dom.overlays).map(b => b.textContent));
+    instructionMenu(app, 3, 10, 10);
+    menuLabels(dom.overlays).at(-1).click();
+    menuLabels(dom.overlays).find(b => /コードを見る…/.test(b.textContent)).click();
+    more.push(...menuLabels(dom.overlays).map(b => b.textContent));
     for (const want of [/制御フロー図|フローを見る/, /呼び出し図|呼び出しを見る/, /メモを書く/, /ここから実行/, /範囲選択/, /データの流れをたどる/, /手動で復元する/]) {
       assert.ok(more.some((t) => want.test(t)), `${want} is reachable: ${more.join(' / ')}`);
     }
@@ -311,6 +319,39 @@ test('asm row menu: everyday actions first, the rest one tap away under 「そ�
   }
 });
 
+test('#10172: data rows preserve apparent key suffixes and only action rows show shortcuts', () => {
+  for (const hoverNone of [true, false]) {
+    const dom = installFakeDom({ hoverNone });
+    try {
+      for (const label of ['Stage (1)', 'Stage (2)', 'Note (A)']) {
+        const row = tapRow(label, { onTap() {} });
+        assert.equal(row.textContent, label);
+        assert.equal(row.querySelector('.menu-key'), null);
+      }
+      const rename = tapRow('Rename', { shortcut: 'N', onTap() {} });
+      assert.equal(rename.querySelector('.menu-key')?.textContent, hoverNone ? undefined : 'N');
+    } finally {
+      dom.restore();
+    }
+  }
+});
+
+test('#10172: section and history menu labels keep literal parenthesized suffixes', () => {
+  for (const hoverNone of [true, false]) {
+    const dom = installFakeDom({ hoverNone });
+    try {
+      const names = ['Section (1)', 'Section (2)', 'History (A)'];
+      menu(names.map(label => ({ label, literalLabel: true, action() {} })), 10, 10);
+      const rows = menuLabels(dom.overlays);
+      assert.deepEqual(rows.map(row => row.textContent), names);
+      assert.ok(rows.every(row => !row.querySelector('.menu-key')));
+    } finally {
+      closeMenu();
+      dom.restore();
+    }
+  }
+});
+
 test('menus drop keyboard hints on screens without hover', () => {
   assert.equal(stripKeyHint('疑似Cを開く (Space)'), '疑似Cを開く');
   assert.equal(stripKeyHint('分岐: 決して飛ばない (Shift+N)'), '分岐: 決して飛ばない');
@@ -322,6 +363,7 @@ test('menus drop keyboard hints on screens without hover', () => {
     instructionMenu(app, 3, 10, 10);
     const labels = menuLabels(touch.overlays).map((b) => b.textContent);
     assert.ok(labels.every((t) => !/\((?:Space|X|N|B)\)/.test(t)), labels.join(' / '));
+    assert.ok(menuLabels(touch.overlays).every(b => !b.querySelector('.menu-key')));
     closeMenu();
   } finally {
     touch.restore();
@@ -331,7 +373,8 @@ test('menus drop keyboard hints on screens without hover', () => {
     const { app } = fakeAsmApp();
     instructionMenu(app, 3, 10, 10);
     const labels = menuLabels(desk.overlays).map((b) => b.textContent);
-    assert.ok(labels.some((t) => /\(Space\)/.test(t)), 'mouse users keep the shortcut hints');
+    assert.ok(labels.every((t) => !t.includes('(Space)')));
+    assert.ok(menuLabels(desk.overlays).some(b => b.querySelector('.menu-key')?.textContent === 'Space'), 'mouse users keep the shortcut hints');
     closeMenu();
   } finally {
     desk.restore();

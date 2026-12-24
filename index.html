@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#0b1412" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0b1412" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#101420" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101420" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: 'sha256-AVkUf1iADNx3ZpVKmKbV1p5FWzEz/DCcbZR2OjohydE='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data: https:; object-src 'none'; base-uri 'self'; form-action 'self';">
@@ -104,35 +104,77 @@
     </div>
     <div class="scrubber" id="scrubber" aria-hidden="true"><div class="thumb" id="scrub-thumb"></div></div>
 
-    <!--
-      ファイル未選択のときだけ出る、小さな入口。
-      解析中の主役はコードなので、ここに大きな見出しや図を置かない。
-    -->
     <div class="empty" id="empty">
       <div class="empty-inner">
         <div class="empty-lead">
-          <svg class="empty-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path class="empty-mark-frame" d="M32 4 56.2 18v28L32 60 7.8 46V18z"/><path class="empty-mark-letter" d="M23 21v22M41 21v22M23 32h18"/></svg>
-          <div class="empty-title" data-i18n="empty.title">プログラムの中身を読む</div>
+          <h1 class="empty-title"><span>Hex</span><span data-i18n="empty.title">バイナリ解析</span></h1>
           <ul class="empty-formats">
             <li>Mach-O</li><li>ELF</li><li data-i18n="empty.raw">生バイナリ</li><li data-i18n="empty.pseudo">疑似C（ARM64）</li>
           </ul>
           <div class="empty-actions">
-            <button class="btn-primary" id="btn-open-welcome" type="button" data-i18n="btn.openFile">ファイルを開く…</button>
-            <button class="btn-secondary" id="btn-sample" type="button" data-i18n="btn.sample">サンプルを開く</button>
+            <button class="btn-primary" id="btn-open-welcome" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v1M3 18l3-7h16l-3 8H4z"/></svg>
+              <span data-i18n="btn.openFile">ファイルを開く…</span>
+            </button>
+            <button class="btn-secondary" id="btn-sample" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16"/></svg>
+              <span data-i18n="btn.sample">サンプルを開く</span>
+            </button>
           </div>
           <p class="empty-text" data-i18n-html="empty.text"></p>
           <p class="empty-drop" data-i18n="empty.drop">ドロップでも開けます</p>
-          <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
+          <div class="empty-links">
+            <button class="linkbtn" id="btn-guide" type="button" data-i18n="guide.title">Hex の使い方</button>
+            <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
+          </div>
         </div>
-        <!-- _sum_to of the bundled sample, as the app itself shows it. -->
-        <figure class="empty-specimen" aria-hidden="true">
-          <div><span><i>02 00 80 52</i>  <s>mov </s>  w2, #0</span><span><i>21 00 80 52</i>  <s>mov </s>  w1, #1</span><span><i>3F 00 00 6B</i>  <s>cmp </s>  w1, w0</span><span><i>8C 00 00 54</i>  <s>b.gt</s>  0x10000046c</span><span><i>42 00 01 0B</i>  <s>add </s>  w2, w2, w1</span><span class="is-same"><i>21 04 00 11</i>  <s>add </s>  w1, w1, #1</span><span><i>FC FF FF 17</i>  <s>b   </s>  0x100000458</span></div>
-          <div><span><s>while</s> ( v1 &lt;= a1 )</span><span>{</span><span>    t1 = (<s>unsigned int</s>)res + v1;</span><span class="is-same">    v1 += 1u;</span><span>    res = t1;</span><span>}</span></div>
-        </figure>
+        <!-- Five instructions from the built-in ARM64 sample, _apply_damage. -->
+        <svg class="empty-mark" viewBox="0 0 600 380" fill="none" aria-hidden="true" focusable="false">
+          <rect x="1" y="1" width="598" height="378" rx="14" fill="#151d30" stroke="#35425f"/>
+          <path d="M1 60H599M1 274H599" stroke="#35425f"/>
+          <rect x="1" y="191" width="598" height="36" fill="#273661"/>
+          <path d="M2 191v36" stroke="#98abff" stroke-width="4"/>
+          <g font-family="var(--ui-mono)" font-size="17" fill="#e1e8fc">
+            <text x="25" y="38" font-size="20" font-weight="600">_apply_damage</text>
+            <text x="573" y="38" text-anchor="end" fill="#a9b7d2">ARM64</text>
+            <g fill="#95a6c8">
+              <text x="24" y="107">10000049C</text>
+              <text x="24" y="143">1000004A0</text>
+              <text x="24" y="179">1000004A4</text>
+              <text x="24" y="215" fill="#d9e3ff">1000004A8</text>
+              <text x="24" y="251">1000004AC</text>
+            </g>
+            <g fill="#b4c2df">
+              <text x="146" y="107">08 20 40 B9</text>
+              <text x="146" y="143">09 24 40 B9</text>
+              <text x="146" y="179">29 7C 09 1B</text>
+              <text x="146" y="215" fill="#fff">08 01 09 4B</text>
+              <text x="146" y="251">08 20 00 B9</text>
+            </g>
+            <g fill="#ffc39e" font-weight="600">
+              <text x="301" y="107">ldr</text>
+              <text x="301" y="143">ldr</text>
+              <text x="301" y="179" fill="#f1adf0">mul</text>
+              <text x="301" y="215" fill="#f1adf0">sub</text>
+              <text x="301" y="251">str</text>
+            </g>
+            <text x="353" y="107">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
+            <text x="353" y="143">w9, [x0, <tspan fill="#96bcff">#0x24</tspan>]</text>
+            <text x="353" y="179">w9, w1, w9</text>
+            <text x="353" y="215">w8, w8, w9</text>
+            <text x="353" y="251">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
+            <path fill="none" d="M482 209H559V311H420m8-7-8 7 8 7" stroke="#9cafff" stroke-linejoin="round" stroke-width="2"/>
+            <text x="25" y="317" fill="#9cafff">C</text>
+            <text x="80" y="317" font-size="20">v2 = a1[<tspan fill="#ffc39e">8</tspan>] - a2 * a1[<tspan fill="#ffc39e">9</tspan>];</text>
+            <text x="80" y="350" font-size="20">a1[<tspan fill="#ffc39e">8</tspan>] = v2;</text>
+          </g>
+        </svg>
       </div>
     </div>
 
   </main>
+
+  <div id="instruction-detail" hidden><code></code><div></div></div>
 
   <!-- ── 範囲選択バー ──────────────────────────────────────── -->
   <div class="selbar" id="selbar" hidden>

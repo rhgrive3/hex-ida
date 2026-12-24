@@ -57,7 +57,7 @@ const line = (page, pattern) => page.locator('.ui-pseudocode-line:not(.prelude)'
 // The store at 0x1000004AC. The engine names the new HP once and stores that
 // name (`int v2 = a1[8] - a2 * a1[9]; a1[8] = v2;`), as the machine code does.
 // `a1[8] = 0`, the other store to the field, must not match.
-const HP_STORE = /\ba1\[8\] = v\d+;/;
+const store = /\ba1\[8\]\s*=\s*v2;/
 const selectedInstructions = (page) => page.locator('.ui-asm-row.selected').evaluateAll((rows) => rows.map((row) => BigInt(row.dataset.address).toString(16)));
 async function pseudocode(page, name) {
   await go(page, `/function/${await address(page, name)}/pseudocode`);
@@ -65,6 +65,9 @@ async function pseudocode(page, name) {
   await page.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
 }
 
+// The sample now prints a temporary and a separate store. Verify the
+// calculation and the store, then the exact selected instruction, in both views.
+const calculation = /v2\s*=\s*a1\[8\]\s*-\s*a2\s*\*\s*a1\[9\];/;
 async function findings() {
   for (const [name, width, height] of [['phone', 393, 852], ['desktop', 1440, 900]]) {
     const { page, errors, close } = await open(width, height);
@@ -88,7 +91,8 @@ async function findings() {
     const verified = () => page.evaluate(() => window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
     const atUpdate = async () => {
       await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
-      await page.locator('.ui-pseudocode-line.selected').filter({ hasText: HP_STORE }).waitFor();
+      await line(page, calculation).waitFor();
+      await page.locator('.ui-pseudocode-line.selected').filter({ hasText: store }).waitFor();
     };
     await check(`${name}: REG-FINDING-TO-CODE: a field result opens the instruction that changes it`, async () => {
       await run();
@@ -148,23 +152,30 @@ async function columns() {
     assert.equal(await list.locator('[aria-current="true"]').innerText(), '_apply_damage');
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: a pseudo-C line marks its instructions', async () => {
-    await line(page, HP_STORE).click();
+    await line(page, calculation).waitFor();
+    await line(page, store).click();
     await page.locator('.ui-asm-row.selected').first().waitFor();
     assert.ok((await selectedInstructions(page)).includes('1000004ac'));
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: an instruction marks its pseudo-C line and keeps the keyboard', async () => {
     const top = () => page.locator('.ui-route-host').evaluate((n) => n.scrollTop);
     const before = await top();
-    const row = pane.locator('.ui-asm-row').filter({ hasText: '1000004B0' });
-    await row.locator('.asm-addr').click();
-    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: 'if' }).waitFor();
+    // The source map now assigns the condition to b.gt, after cmp.
+    const branch = pane.locator('.ui-asm-row').filter({ hasText: '1000004B4' });
+    await branch.locator('.asm-addr').click();
+    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: /if\s*\(\s*v2 > 0/ }).waitFor();
+    assert.ok((await selectedInstructions(page)).includes('1000004b4'));
+    await page.keyboard.press('ArrowUp');
+    assert.match(await page.evaluate(() => document.activeElement.textContent), /^1000004B0/);
+    await page.keyboard.press('Enter');
+    await pane.locator(`.ui-asm-row.selected[data-address="${0x1000004b0n}"]`).waitFor();
     assert.ok((await selectedInstructions(page)).includes('1000004b0'));
     assert.equal(await top(), before, 'a line that is already visible does not move the screen');
     await page.waitForFunction(() => document.activeElement?.classList.contains('ui-asm-row'));
     await page.keyboard.press('ArrowUp');
     assert.match(await page.evaluate(() => document.activeElement.textContent), /^1000004AC/);
     await page.keyboard.press('Enter');
-    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: HP_STORE }).waitFor();
+    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: store }).waitFor();
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: a branch target stays in the pane, a call opens its function', async () => {
     await pane.locator('.asm-target').filter({ hasText: '1000004C4' }).click();
@@ -292,6 +303,35 @@ async function narrower() {
       if (wants.row) for (const row of ['.ui-asm-row', '.ui-function-list-row']) assert.ok((await page.locator(row).first().boundingBox()).height >= wants.row, row);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
+    });
+    if (wants.row) await check('#10172: compact spacing keeps the current instruction in a capped list', async () => {
+      const position = await page.evaluate(async () => {
+        const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');
+        const pane = createAssemblyPane({
+          text: (_, en) => en,
+          load: async () => Array.from({ length: 50_000 }, (_, i) => ({ address: BigInt(i * 4), mnemonic: 'nop', operands: '' })),
+          nameAt: () => '', commentAt: () => '', onSelect() {}, onOpenTarget() {}, onOpenCode() {}, onClose() {},
+        });
+        const existing = document.querySelector('.ui-asm-pane');
+        existing.replaceWith(pane.root);
+        try {
+          const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+          await paint();
+          const list = () => pane.root.querySelector('.ui-virtual-list');
+          const topRow = () => {
+            const top = list().getBoundingClientRect().top;
+            const first = [...list().querySelectorAll('[data-virtual-index]')].find(row => row.getBoundingClientRect().bottom > top + 1);
+            return Number(first.dataset.virtualIndex);
+          };
+          list().scrollTop = (list().scrollHeight - list().clientHeight) / 2;
+          await paint();
+          const before = topRow();
+          pane.root.querySelector('button[aria-pressed]').click();
+          await paint();
+          return [before, topRow()];
+        } finally { pane.root.replaceWith(existing); pane.destroy(); }
+      });
+      assert.ok(position[0] > 24_900 && Math.abs(position[0] - position[1]) <= 1, JSON.stringify(position));
     });
     await close();
   }

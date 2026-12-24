@@ -20,6 +20,7 @@ import { canonicalRecoveryCollection } from '../cache/hexdb/session-persistence.
  */
 
 import { pick } from '../i18n.js';
+import { prettyName } from '../rtti.js';
 import {
   encodeBinExport2,
   decodeBinExport2,
@@ -425,9 +426,11 @@ export function exportCHeader(model = {}, options = {}) {
     lines.push('/* Function Prototypes */');
     for (const fn of functions) {
       const va = formatHexVa(fn?.va);
+      const label = typeof fn?.name === 'string' ? prettyName(fn.name) : null;
+      const readable = label && label !== fn.name ? ' - ' + sanitizeCComment(label) : '';
       const comment = fn?.comment ? ` - ${sanitizeCComment(fn.comment)}` : '';
       const safeSig = sanitizeCFunctionSigStrict(fn?.sig, fn?.name, va);
-      lines.push(`/* VA: ${va}${comment} */`);
+      lines.push(`/* VA: ${va}${readable}${comment} */`);
       lines.push(`${safeSig};`);
     }
     lines.push('');
@@ -1609,12 +1612,15 @@ export function renderExportInteropModal(controller, options = {}) {
   header.appendChild(closeBtn);
 
   const tabs = el('div', 'hex-export-tabs');
+  const formats = el('select', 'hex-format-picker');
+  formats.setAttribute('aria-label', pick('出力形式', 'Export format'));
+  formats.addEventListener('change', () => controller.setFormat(formats.value), { signal });
   const tabButtons = new Map();
   const labels = {
     'c-header': pick('C ヘッダ (.h)', 'C Header (.h)'),
     'interop-json': 'IDA/Ghidra JSON',
     'dwarf-json': pick('DWARF 要約 JSON', 'DWARF Summary JSON'),
-    'hexdb-delta-v2': 'HEX-DB Delta v2',
+    'hexdb-delta-v2': pick('変更差分', 'Session changes'),
     binexport2: 'BinExport v2 (.BinExport)',
     'frida-script': pick('Frida フック (.js)', 'Frida Hook (.js)'),
     'html-report': pick('HTML 調査レポート (.html)', 'HTML Report (.html)'),
@@ -1624,6 +1630,9 @@ export function renderExportInteropModal(controller, options = {}) {
     btn.type = 'button';
     btn.setAttribute('data-format', fmt);
     btn.addEventListener('click', () => controller.setFormat(fmt), { signal });
+    const option = el('option', '', labels[fmt]);
+    option.value = fmt;
+    formats.appendChild(option);
     tabs.appendChild(btn);
     tabButtons.set(fmt, btn);
   }
@@ -1708,6 +1717,7 @@ export function renderExportInteropModal(controller, options = {}) {
   importStatusEl.setAttribute('data-role', 'import-status');
 
   root.appendChild(header);
+  root.appendChild(formats);
   root.appendChild(tabs);
   root.appendChild(actions);
   root.appendChild(previewPre);
@@ -1716,6 +1726,7 @@ export function renderExportInteropModal(controller, options = {}) {
   function sync(snap) {
     root.setAttribute('data-open', snap.open ? 'true' : 'false');
     root.setAttribute('data-format', snap.format);
+    formats.value = snap.format;
     for (const [fmt, btn] of tabButtons.entries()) {
       btn.setAttribute('aria-pressed', String(fmt === snap.format));
     }

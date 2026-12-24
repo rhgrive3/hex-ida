@@ -270,16 +270,46 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
   });
   try {
     await page.waitForFunction(() => !!document.querySelector('.ui-explorer-pagination'));
+    if (page.viewportSize().width < 600) {
+      // #10172: scroll after the click, before the continuation settles.
+      await page.evaluate(() => {
+        const app = window.__app;
+        const query = app.analysisQueries.functions;
+        app.analysisQueries.functions = async (...args) => {
+          if (!(args[2]?.limit > 200)) return query(...args);
+          app.analysisQueries.functions = query;
+          await new Promise(resolve => { app.__releasePage = resolve; });
+          return query(...args);
+        };
+      });
+      await page.locator('.ui-explorer-more').click();
+      await page.waitForFunction(() => !!window.__app.__releasePage);
+      const top = await page.locator('.ui-virtual-list').evaluate(node => {
+        node.scrollTop = 640;
+        window.__app.__releasePage();
+        delete window.__app.__releasePage;
+        return node.scrollTop;
+      });
+      await page.waitForFunction(() => document.querySelector('.ui-explorer-content [role="status"]')?.textContent.includes('400'));
+      const list = page.locator('.ui-virtual-list');
+      check(`${prefix}: Load more preserves pending scroll`, top > 0 && await list.evaluate(node => node.scrollTop) === top);
+      await list.evaluate(node => { node.scrollTop = 0; });
+      await page.waitForFunction(() => document.querySelector('.ui-virtual-list')?.innerText.includes('needle-0'));
+      check(`${prefix}: loading more keeps the first 200 functions`, await page.locator('.ui-virtual-list').innerText().then(value => value.includes('needle-0')));
+      await page.locator('.ui-filter-toggle').click();
+    }
     await page.getByRole('button', {name:'次のページ', exact:true}).click();
     await page.waitForFunction(() => document.querySelector('.ui-explorer-page')?.value === '2');
     check(`${prefix}: functions after the first 200 are reachable`, await page.locator('.ui-explorer-content').innerText().then(value => value.includes('needle-200')));
     await page.locator('.ui-virtual-list').evaluate(node => { node.scrollTop = 640; });
-    await page.waitForTimeout(30);
+    // Wait for the scroll handler to recycle rows, including on busy WebKit.
+    await page.waitForFunction(() => Number(document.querySelector('.ui-virtual-list [data-virtual-index]')?.dataset.virtualIndex) > 0);
     const before = await page.locator('.ui-virtual-list').innerText();
     const scroll = await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop);
     await page.evaluate(() => window.__hexUi.router.navigate('/code'));
     await page.goBack();
     await page.waitForFunction(() => document.querySelector('.ui-explorer-page')?.value === '2' && document.querySelector('.ui-search-field')?.value === 'needle');
+    await page.waitForFunction(() => Number(document.querySelector('.ui-virtual-list [data-virtual-index]')?.dataset.virtualIndex) > 0);
     check(`${prefix}: query, page and virtual scroll survive browser back`, before === await page.locator('.ui-virtual-list').innerText() && Math.abs(scroll - await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop)) <= 1);
     await page.getByRole('spinbutton', {name:'ページ番号', exact:true}).fill('4');
     await page.locator('.ui-explorer-pagination').getByRole('button', {name:'移動', exact:true}).click();
@@ -292,6 +322,8 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
       const app = window.__app;
       app.analysisQueries = app.__explorerOriginalQueries;
       if (app.symbols) app.symbols.funcs = app.__explorerOriginalFuncs;
+      app.__releasePage?.();
+      delete app.__releasePage;
       delete app.__explorerOriginalQueries;
       delete app.__explorerOriginalFuncs;
       window.__hexUi.router.navigate('/code');
@@ -365,6 +397,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     const guide = page.locator('#overlays .sheet:not(.parked)');
     const next = guide.getByRole('button', { name: ja ? '次へ' : 'Next', exact: true });
     const start = guide.getByRole('button', { name: ja ? 'サンプルを開く' : 'Open sample', exact: true });
+    await page.locator('#btn-guide').tap();
     await next.waitFor();
     const first = await next.boundingBox();
     // REG-SAMPLE-COPY: keep the instructions for each step in one short
@@ -404,6 +437,31 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     await page.locator('.ui-product-chrome').getByRole('button', { name: ja ? '前の画面へ戻る' : 'Go back', exact: true }).tap();
     await title.filter({ hasText: /^_main$/ }).waitFor();
     await page.setViewportSize({ width: 320, height: 568 });
+    // REG-UI-SMALL-EN: the first link lost its last letters and the
+    // warning moved to a second toolbar row when the phone was 320px wide.
+    await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+    const labels = page.locator('.ui-bottom-nav .ui-nav-label');
+    check(label + ': small phone navigation labels are complete',
+      await labels.evaluateAll(nodes => nodes.length === 4 && nodes.every(n => n.clientWidth > 0 && n.scrollWidth <= n.clientWidth + 1)));
+    // #10172: the declared font stack looked correct even when WebKit
+    // rendered proportional C. Measure the glyph advances in an actual line.
+    const widths = await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().evaluate(line => {
+      const probe = document.createElement('span');
+      probe.style.position = 'absolute';
+      line.append(probe);
+      try {
+        const range = document.createRange();
+        return ['IIII', 'WWWW', '0000', '    '].map(text => {
+          probe.textContent = text;
+          range.selectNodeContents(probe);
+          return range.getBoundingClientRect().width;
+        });
+      } finally { probe.remove(); }
+    });
+    check(label + ': pseudo-C letters, digits and indentation use equal columns',
+      Math.min(...widths) > 0 && Math.max(...widths) - Math.min(...widths) <= 1, widths.join(', '));
+    check(label + ': small phone code controls share one row',
+      await workspace.locator('.ui-code-toolbar').first().evaluate(n => n.clientHeight > 0 && n.clientHeight < 60 && n.scrollWidth <= n.clientWidth + 1));
     await practice.tap();
     await rows.filter({ hasText: /^_apply_damage/ }).tap();
     await title.filter({ hasText: /^_apply_damage$/ }).waitFor();

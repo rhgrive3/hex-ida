@@ -110,21 +110,23 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
   host.replaceChildren();
   host.append(el('div', 'hint', pending
     ? pick(
-      '名前付きの共有データを先に表示しています。参照頻度は共有Program artifactから集計中です。',
-      'Showing named globals first. Reference counts are being aggregated from the shared Program artifact.',
+      '参照数を集計しています。',
+      'Counting references…',
     )
     : complete
       ? pick('参照頻度まで確認済みです。', 'Reference counts are complete.')
-      : pick(
-        `参照頻度は一部のみ確認済みです${reason ? `（${reason}）` : ''}。`,
-        `Reference counts are partially available${reason ? ` (${reason})` : ''}.`,
-      )));
+      : pick('参照数は確認できた範囲のみ表示しています。', 'Reference counts are partial.')));
+  if (!pending && !complete && reason) {
+    const info = el('details', 'ui-status-details');
+    info.append(el('summary', null, pick('コピー用の情報', 'Technical details')), el('pre', 'mono', reason));
+    host.append(info);
+  }
 
   if (!rows.length) {
     host.append(noteBox(pending
       ? pick('名前付きグローバルはまだ見つかっていません。', 'No named globals found yet.')
       : pick(
-        '見つかりませんでした（未解析範囲がある場合は absence を確定しません）。',
+        '解析済みの範囲にグローバル変数はありません。',
         'No globals found (absence is not guaranteed when unanalysed ranges remain).',
       )));
     return;
@@ -133,13 +135,13 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
   const rowsList = list();
   for (const global of rows.slice(0, 300)) {
     rowsList.append(tapRow(global.readable || global.name || ('off_' + global.addr.toString(16).toUpperCase()), {
+      mono:true,
       sub:addrHex(global.addr) + '  ·  ' + (global.region || '')
         + (pending
           ? pick('  ·  参照数を集計中', '  ·  counting references')
           : (global.refs != null
             ? pick('  ·  ' + global.refs + ' か所から参照', '  ·  ' + global.refs + ' refs')
-            : pick('  ·  参照数未集計', '  ·  refs unavailable')))
-        + (global.named ? '' : pick('\n（名前は残っていません。参照の多さから見つけました）', '\n(Unnamed; found by reference count)')),
+            : pick('  ·  参照数未集計', '  ·  refs unavailable'))),
       onTap:() => { sheet.close(); app.goToAddress(global.addr, { announce:true }); },
     }));
   }

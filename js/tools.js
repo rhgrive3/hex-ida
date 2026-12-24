@@ -1,7 +1,8 @@
+import { prettyName } from './rtti.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, noteBox } from './ui.js';
 import { addrHex } from './format.js';
-import { isMangled, shortName, readableName } from './rtti.js';
+import { isMangled, readableName } from './rtti.js';
 import { pick } from './i18n.js';
 
 let _toolsBasePromise = null;
@@ -82,7 +83,7 @@ function reasonText(result) {
 function confidenceMark(confidence) {
   const value = Number(confidence ?? 0);
   const count = value >= 0.85 ? 3 : value >= 0.6 ? 2 : value > 0 ? 1 : 0;
-  return count ? `${'★'.repeat(count)}${'☆'.repeat(3 - count)}` : '';
+  return ['', pick('確度 低', 'Low'), pick('確度 中', 'Medium'), pick('確度 高', 'High')][count];
 }
 
 export function currentFunctionAddr(app) {
@@ -116,10 +117,7 @@ export function parseDebuggerArgument(value) {
   catch { return { ok: false, value: null, error: pick('整数として読み取れません。', 'Could not parse as an integer.') }; }
 }
 
-export function prettyName(name) {
-  if (!name) return name;
-  return isMangled(name) ? shortName(name) : name;
-}
+export { prettyName };
 
 export function fullName(name) {
   if (!name) return name;
@@ -169,7 +167,10 @@ export function showTools(app) {
   const address = currentFunctionAddr(app);
   if (address != null) {
     const head = el('div', 'block');
-    head.append(el('div', 'bigval mono', labelFor(app, BigInt(address))));
+    const symbol = labelFor(app, BigInt(address));
+    const title = el('div', 'bigval mono', prettyName(symbol));
+    if (title.textContent !== symbol) title.title = symbol;
+    head.append(title);
     head.append(el('div', 'hint', addrHex(address)));
     sheet.body.append(head);
   }

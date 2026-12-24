@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setSyncAddress, syncAddressFor, nodeIndexForAddress } from '../js/ui/view-sync.js';
-import { decompilerSourceAddresses, decompilerSourceRows } from '../js/decompiler/provenance.js';
+import { decompilerSourceAddresses, decompilerSourceRows, indexDecompilerInstructions } from '../js/decompiler/provenance.js';
 import { recoverHighVariables } from '../js/decompiler/types/high-variables.js';
 import { buildPatchInput } from '../js/ui/patch-studio-model.js';
 
@@ -80,4 +80,16 @@ test('audit batch 4: incompatible concrete types on a reused slot remain distinc
   const { groups, valueToGroup } = recoverHighVariables({ values }, types);
   assert.equal(groups.length, 2);
   assert.notEqual(valueToGroup.get(1), valueToGroup.get(2));
+});
+
+test('#10172: the classic assembly view matches exact addresses before relative rows', () => {
+  const a = { address: 0x1000042d0n, row: 180 };
+  const b = { address: 0x1000042d4n, row: 181 };
+  const lookup = indexDecompilerInstructions([a, b]);
+  assert.deepEqual(lookup({ source: { addresses: [b.address, a.address], rows: [1, 0] } }), [a, b]);
+  assert.deepEqual(lookup({ addr: String(b.address), row: a.row }), [b]);
+  assert.deepEqual(lookup({ addr: 0x200n, row: a.row }), []);
+  assert.deepEqual(lookup({ addr: 2 ** 53, row: a.row }), []);
+  assert.deepEqual(lookup({ row: a.row }), [a]);
+  assert.deepEqual(indexDecompilerInstructions([a, { ...a }])({ addr: a.address }), []);
 });

@@ -232,6 +232,31 @@ test('buildGoalCandidateSummary: summarizes string refs, symbols, and pinpoint v
   assert.equal(summary.fieldOperations[0].op, 'sub');
 });
 
+test('REG-UI-FIELD-WORDING: a function match alone is not a field read', () => {
+  setLang('ja');
+  const summary = buildGoalCandidateSummary({
+    goal: { text: 'ダメージ計算', free: true },
+    candidate: { name: '_apply_damage', strings: ['damage dealt'] },
+    pinpoint: { verdict: 'likely', top: { name: '_apply_damage', addr: 0x4000n } },
+  });
+  assert.deepEqual(summary.fieldOperations, []);
+  assert.match(summary.headline, /damage dealt/);
+  assert.ok(summary.evidence.some(line => line.includes('damage dealt')));
+  assert.ok(summary.evidence.every(line => !line.includes(summary.verdictLabel)));
+});
+
+test('REG-UI-FIELD-WORDING: field actions with unknown widths still have an object', () => {
+  setLang('ja');
+  const summary = buildGoalCandidateSummary({ fields: [
+    { name: 'health', access: 'read' },
+    { name: 'score', access: 'write' },
+    { name: 'level', access: 'modify', op: 'add' },
+  ] });
+  assert.deepEqual(summary.fieldOperations.map(op => op.text), [
+    'health から 値を読む', 'score へ 値を書き込む', 'level から 値を読み、加算して書き戻す',
+  ]);
+});
+
 test('buildGoalCandidateSummary: returns null when no context is provided', () => {
   assert.equal(buildGoalCandidateSummary(), null);
   assert.equal(buildGoalCandidateSummary({}), null);
@@ -357,6 +382,8 @@ test('showFunctionSummary renders goal summary banner, highlights matching lines
 
   const banner = body.querySelector('.goal-candidate-summary');
   assert.ok(banner, 'goal summary banner should be rendered');
+  assert.equal(banner.textContent.split('確認済み').length - 1, 1, 'show the verdict once');
+  assert.equal(banner.textContent.split('[x19+0x48] から').length - 1, 1, 'show the field action once');
   assert.match(banner.textContent, /\[x19\+0x48\] から 8 バイト読み、減算して書き戻す/);
   assert.match(banner.textContent, /確認済み/);
 
@@ -718,6 +745,8 @@ test('end-to-end: clicking a candidate in showCandidates sets app.lastGoalContex
   const routeHost = doc.getElementById('ui-route-host');
   const productBanner = routeHost.querySelector('.goal-candidate-summary');
   assert.ok(productBanner, 'product pseudocode view should render 5.4 goal summary banner');
+  assert.equal(productBanner.textContent.split('確認済み').length - 1, 1, 'show the verdict once');
+  assert.equal(productBanner.textContent.split('[x19+0x48] から').length - 1, 1, 'show the field action once');
   assert.match(productBanner.textContent, /HP・体力/);
   const productHighlights = routeHost.querySelectorAll('.hex-goal-highlight');
   assert.ok(productHighlights.length >= 3, 'product pseudocode view should highlight matching lines');
