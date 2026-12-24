@@ -1,3 +1,4 @@
+import { isWasmEngineAvailable } from '../core/hex-engine-bridge.js';
 import { autoCallTargets, verifyAutoRows } from '../analysis/auto-verify-wasm.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../analyze.js';
@@ -102,8 +103,7 @@ function fixedInstructionSize(app) {
   return explicit != null && Number.isFinite(Number(explicit)) ? Number(explicit) : null;
 }
 
-function isLegacyArm64Candidate(app) {
-  const arch = activeArchitecture(app);
+function isLegacyArm64Candidate(app, arch = activeArchitecture(app)) {
   const fixed = fixedInstructionSize(app);
   // Positive proof only: the row-based fallback is valid for proven 4-byte
   // ARM64/AArch64 streams, so an absent/unknown architecture is not ARM64
@@ -111,6 +111,15 @@ function isLegacyArm64Candidate(app) {
   if (!supportsArm64SemanticAnalysis(arch)) return false;
   if (fixed != null && fixed !== 4) return false;
   return true;
+}
+
+// REG-PINPOINT-VERIFY: the candidate sheet repeated full JS analysis for
+// every ranked routine. Only use the byte verifier for supported LP64 rows,
+// never for a different architecture, ILP32, or explicit manual JS mode.
+export function canVerifyPinpointWithWasm(app) {
+  const arch = activeArchitecture(app);
+  return (arch === 'arm64' || arch === 'arm64e') && isLegacyArm64Candidate(app, arch)
+    && typeof app?.backend?.fetchChunk === 'function' && isWasmEngineAvailable();
 }
 
 function analysisRegionFor(app, addr, fallbackRegion) {

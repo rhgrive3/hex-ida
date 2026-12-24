@@ -26,7 +26,7 @@ import { supportsBeginnerInstructionNotes } from './viewer/architecture-presenta
 import { GLOSSARY, searchGlossary } from './glossary.js';
 import { CHAPTERS, loadProgress, saveProgress } from './learn.js';
 import { analyzeFunctionCached, describeFunction, supportsArm64SemanticAnalysis } from './analyze.js';
-import { makePinpointAnalyzer, makePinpointAccessScanner } from './ui/pinpoint-runtime.js';
+import { canVerifyPinpointWithWasm, makePinpointAnalyzer, makePinpointAccessScanner } from './ui/pinpoint-runtime.js';
 import { cxxMemberIndexForApp, recoverCxxMembersForQuery } from './analysis/query/app-adapter.js';
 import { cxxRecoveryMadeProgress } from './analysis/cxx/query-recovery.js';
 import { appendJevAlternativeAction } from './ui/jev-advisory.js';
@@ -2096,15 +2096,16 @@ async function pinnedFor(app, goal, ctx) {
 
   if (!app.pinnedCache) app.pinnedCache = new Map();
   const region = ctx.region;
+  const autoVerify = canVerifyPinpointWithWasm(app);
   const key = JSON.stringify([
-    goal.id, goal.text, app.backend?.gen ?? 0, app.sliceIndex ?? 0, region?.id ?? null,
+    goal.id, goal.text, autoVerify, app.backend?.gen ?? 0, app.sliceIndex ?? 0, region?.id ?? null,
     app.symbols.gen, cxxFields?.snapshotId, cxxFields?.revision,
   ]);
   let entry = lruGet(app.pinnedCache, key);
   if (!entry) {
     if (ctx.box) ctx.box.say(pick('値を 1 つに絞り込んでいます…', 'Narrowing down to one value…'));
     const sharedController = new AbortController();
-    const analyze = makeAnalyzer(app, region, sharedController.signal);
+    const analyze = makeAnalyzer(app, region, sharedController.signal, autoVerify);
     const common = {
       goal,
       fields: app.fields,
