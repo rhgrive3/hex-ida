@@ -105,7 +105,6 @@
     "tests/wasm-refine-metrics.test.mjs",
     "tests/wave1-track-3.test.mjs",
     "tests/wave1-track-5.test.mjs",
-    "tests/wave1-track-9.test.mjs",
     "tests/wave2-area-e.test.mjs",
     "tests/wave2-full-c.test.mjs",
     "tests/wave2-full-h.test.mjs"

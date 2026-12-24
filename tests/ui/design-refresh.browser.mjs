@@ -42,6 +42,87 @@ if (!pw) {
 } else {
   const browser = await pw.chromium.launch({ args: ['--no-sandbox'] });
   try {
+    // #10172: exercise the scroll owner and initial focus in a real layout.
+    const review = await browser.newPage({ viewport: { width: 1200, height: 800 }, colorScheme: 'dark', locale: 'en-US' });
+    try {
+      await review.goto(`http://127.0.0.1:${server.address().port}/`);
+      await review.waitForFunction(() => !!window.__hexUi);
+      await check('#10172: welcome focus contrasts with its dark fill', async () => {
+        await review.keyboard.press('Tab');
+        const button = review.locator('#btn-open-welcome');
+        await button.focus();
+        const ring = await button.evaluate(el => {
+          const s = getComputedStyle(el);
+          return [el.matches(':focus-visible'), s.outlineStyle, s.outlineColor, s.backgroundColor];
+        });
+        assert.equal(ring[0], true);
+        assert.notEqual(ring[1], 'none');
+        assert.notEqual(ring[2], ring[3]);
+      });
+      await check('#10172: the map follows Hex language while the host stays English', async () => {
+        const titles = await review.evaluate(async () => {
+          const { createFileMap } = await import('/js/ui/file-map.js');
+          const { setLang, lang } = await import('/js/i18n.js');
+          const previous = window.__HEX_UI_ROOT__, original = lang();
+          const privateRoot = document.createElement('div');
+          window.__HEX_UI_ROOT__ = privateRoot;
+          setLang('ja');
+          const map = createFileMap({ starts: () => null });
+          try {
+            const first = map.root.title;
+            setLang('en');
+            document.dispatchEvent(new CustomEvent('hex:language-changed'));
+            return [document.documentElement.lang, first, map.root.title];
+          } finally {
+            map.destroy();
+            window.__HEX_UI_ROOT__ = previous;
+            setLang(original);
+          }
+        });
+        assert.equal(titles[0], 'en');
+        assert.match(titles[1], /関数/);
+        assert.match(titles[2], /Function/);
+      });
+      await check('#10172: legacy code scrolls the sheet and short workspace code leaves it still', async () => {
+        const positions = await review.evaluate(async () => {
+          const { createDecompilerProvenanceView } = await import('/js/ui/decompiler-provenance.js');
+          const lines = Array.from({ length: 70 }, (_, i) => ({ kind:'stmt', indent:1, text:'x = ' + i + ';', source:{ addresses:[BigInt(1000 + i)] } }));
+          const sheet = document.createElement('div');
+          sheet.className = 'sheet-body';
+          sheet.style.cssText = 'position:fixed;inset:0;height:150px;overflow:auto';
+          document.body.append(sheet);
+          const abort = new AbortController();
+          try {
+            const view = createDecompilerProvenanceView({ snapshotId:'sheet', value:{ lines } }, { signal:abort.signal });
+            sheet.append(view.root);
+            view.code.style.cssText = 'height:auto;max-height:none;overflow:hidden';
+            const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+            rows[60].click();
+            const legacy = sheet.scrollTop;
+            sheet.classList.add('ui-workspace-content');
+            sheet.scrollTop = 0;
+            rows[55].click();
+            return [legacy, sheet.scrollTop];
+          } finally { abort.abort(); sheet.remove(); }
+        });
+        assert.ok(positions[0] > 0);
+        assert.equal(positions[1], 0);
+      });
+      await review.evaluate(() => window.__app.openSample());
+      await check('#10172: desktop recovery focuses a visible control inside the dialog', async () => {
+        assert.equal(await review.evaluate(() => {
+          const bridge = window.__app.v6;
+          const { view } = bridge.openManualRecoveryPopover();
+          try { return view.element.contains(document.activeElement) && document.activeElement.getClientRects().length > 0; }
+          finally { bridge.closeActivePopover(); }
+        }), true);
+      });
+      await check('#10172: settings reopens the guide immediately with a file open', async () => {
+        await review.evaluate(() => window.__hexUi.router.navigate('/settings'));
+        await review.getByRole('button', { name:'Show onboarding again' }).click();
+        await review.locator('.welcome-sheet .guide').waitFor({ timeout: 4000 });
+      });
+    } finally { await review.close(); }
     await check('REG-UI-SEARCH-WIDTH: both search hints fit in English at 320px', async () => {
       const page = await browser.newPage({ viewport: { width: 320, height: 667 }, locale: 'en-US', hasTouch: true });
       try {

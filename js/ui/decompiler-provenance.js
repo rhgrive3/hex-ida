@@ -896,16 +896,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (!row || typeof row.scrollIntoView !== 'function') return;
     const doScroll = () => {
       if (options.signal?.aborted || options.isCurrent?.() === false) return;
-      // #10172 N4. Only scroll the code pane; scrolling its ancestors
-      // hides the function name and tabs when entering from assembly.
-      if (code.contains?.(row) && code.clientHeight && code.scrollHeight > code.clientHeight) {
-        const pane = code.getBoundingClientRect();
-        const line = row.getBoundingClientRect();
-        if (block === 'nearest' && line.top >= pane.top && line.bottom <= pane.bottom) return;
-        code.scrollTop += block === 'nearest'
-          ? (line.top < pane.top ? line.top - pane.top : line.bottom - pane.bottom)
-          : line.top - pane.top - (pane.height - line.height) / 2;
-      } else if (!code.clientHeight || !code.contains?.(row)) row.scrollIntoView({ block });
+      // #10172 N4. The legacy sheet scrolls its body. A workspace must
+      // never scroll an ancestor, even when its code pane is short.
+      if (!code.clientHeight || !code.contains?.(row)) {
+        row.scrollIntoView({ block });
+        return;
+      }
+      const scroller = code.closest?.('.ui-workspace-content') ? code : (code.closest?.('.sheet-body') ?? code);
+      if (scroller.scrollHeight <= scroller.clientHeight) return;
+      const pane = scroller.getBoundingClientRect();
+      const line = row.getBoundingClientRect();
+      if (block === 'nearest' && line.top >= pane.top && line.bottom <= pane.bottom) return;
+      scroller.scrollTop += block === 'nearest'
+        ? (line.top < pane.top ? line.top - pane.top : line.bottom - pane.bottom)
+        : line.top - pane.top - (pane.height - line.height) / 2;
     };
     if (row.isConnected === false) {
       const schedule = typeof requestAnimationFrame === 'function'

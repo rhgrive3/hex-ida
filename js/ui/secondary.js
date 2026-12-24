@@ -130,10 +130,13 @@ function renderSettings(app, router) {
     const aboutActions = h('div', 'ui-actions');
     aboutActions.append(uiButton(pick('初回ガイドをもう一度表示', 'Show onboarding again'), {
       cls: 'ui-secondary-action',
-      onClick: () => {
-        app.prefs.guideSeen = false;
-        app.saveSettings?.();
-        toast(pick('次にアプリを開いたとき、初回ガイドを表示します。', 'The onboarding guide will appear next time the app is opened.'));
+      onClick: async () => {
+        try {
+          const { showWelcome } = await import('../panels.js');
+          if (s.root.isConnected) showWelcome(app, true);
+        } catch {
+          toast(pick('ガイドを開けませんでした。', 'Could not open the guide.'));
+        }
       },
     }));
     about.body.append(aboutActions);

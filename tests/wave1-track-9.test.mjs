@@ -224,7 +224,11 @@ test('[W1-T9-1][app.js] reset aborts objcBusyState and the on-demand sample guid
   assert.match(appSrc, /this\.objcBusyState\?\.controller\?\.abort\('objc-reset'\);\s*this\.objcBusyState = null;/);
   // #10172: there is no timer. The lazy guide must recheck both the file
   // and the original action bar after import, in case the user navigated.
-  assert.doesNotMatch(appSrc, /setTimeout\([^;]*showSampleGuide\(/);
+  // Only the explicit action owns the guide. No reference belongs to app.js,
+  // including indirect timer callbacks with preceding statements.
+  const guideReference = /\bshowSampleGuide\b/;
+  assert.match('setTimeout(() => { const open = this.sampleOpen; if (open) showSampleGuide(this); }, 250)', guideReference);
+  assert.doesNotMatch(appSrc, guideReference);
   const product = fs.readFileSync(path.join(REPO_ROOT, 'js/ui/product-base.js'), 'utf8');
   assert.match(product, /app\.sampleOpen && actions\.isConnected && m\.showSampleGuide\(app\)/);
 });

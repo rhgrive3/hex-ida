@@ -38,6 +38,7 @@
   --hex-solid: var(--hex-signal);
   --hex-solid-text: var(--hex-ink);
 }
+.empty .btn-primary:focus-visible { outline-color: var(--hex-solid-text); }
 .product-ui-ready .ui-primary-action,
 .empty .btn-primary {
   border-color: var(--hex-solid);

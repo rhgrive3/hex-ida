@@ -19511,12 +19511,7 @@
     {
       "path": "tests/wave1-track-9.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - [W1-T9-1][app.js] reset aborts objcBusyState and sampleOpen guide timer checks openEpoch",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wave2-area-a.test.mjs",

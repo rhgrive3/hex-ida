@@ -2703,6 +2703,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const queryScope = createChildTaskScope(routeSignal);
 
   const showRows = (items, renderRow, emptyText, emptyAction = null) => {
+    // The reader may keep scrolling the old page while Load more is pending.
+    if (pendingVirtualState && virtual) pendingVirtualState = virtual.getState();
     virtual?.dispose(); virtual = null;
     content.replaceChildren();
     const page = items?.queryPage;

@@ -271,8 +271,30 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
   try {
     await page.waitForFunction(() => !!document.querySelector('.ui-explorer-pagination'));
     if (page.viewportSize().width < 600) {
+      // #10172: scroll after the click, before the continuation settles.
+      await page.evaluate(() => {
+        const app = window.__app;
+        const query = app.analysisQueries.functions;
+        app.analysisQueries.functions = async (...args) => {
+          if (!(args[2]?.limit > 200)) return query(...args);
+          app.analysisQueries.functions = query;
+          await new Promise(resolve => { app.__releasePage = resolve; });
+          return query(...args);
+        };
+      });
       await page.locator('.ui-explorer-more').click();
+      await page.waitForFunction(() => !!window.__app.__releasePage);
+      const top = await page.locator('.ui-virtual-list').evaluate(node => {
+        node.scrollTop = 640;
+        window.__app.__releasePage();
+        delete window.__app.__releasePage;
+        return node.scrollTop;
+      });
       await page.waitForFunction(() => document.querySelector('.ui-explorer-content [role="status"]')?.textContent.includes('400'));
+      const list = page.locator('.ui-virtual-list');
+      check(`${prefix}: Load more preserves pending scroll`, top > 0 && await list.evaluate(node => node.scrollTop) === top);
+      await list.evaluate(node => { node.scrollTop = 0; });
+      await page.waitForFunction(() => document.querySelector('.ui-virtual-list')?.innerText.includes('needle-0'));
       check(`${prefix}: loading more keeps the first 200 functions`, await page.locator('.ui-virtual-list').innerText().then(value => value.includes('needle-0')));
       await page.locator('.ui-filter-toggle').click();
     }
@@ -300,6 +322,8 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
       const app = window.__app;
       app.analysisQueries = app.__explorerOriginalQueries;
       if (app.symbols) app.symbols.funcs = app.__explorerOriginalFuncs;
+      app.__releasePage?.();
+      delete app.__releasePage;
       delete app.__explorerOriginalQueries;
       delete app.__explorerOriginalFuncs;
       window.__hexUi.router.navigate('/code');
