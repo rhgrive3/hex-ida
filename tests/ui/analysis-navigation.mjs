@@ -222,6 +222,10 @@ await run(async ({ browser }) => {
     const more = menu.locator('button').filter({ hasText: /^(その他|More)…$/ });
     check('the compact shortcut menu offers more actions', await more.isVisible(), held.text.slice(0, 120));
     await more.click();
+    const inspect = menu.locator('button').filter({ hasText: /^(コードを見る|Inspect code)…$/ });
+    await inspect.waitFor();
+    check('the grouped code menu is available from More', await inspect.isVisible());
+    await inspect.click();
     const overview = menu.locator('button').filter({ hasText: /^(関数の概要を開く|Open function overview)$/ });
     check('the long-press menu exposes the canonical function overview route', await overview.isVisible());
     await overview.click();
