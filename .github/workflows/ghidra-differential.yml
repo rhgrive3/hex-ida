@@ -11,6 +11,12 @@ on:
       - 'js/binary/model.js'
       - 'js/binary/reader.js'
       - 'js/binary/region-lookup.js'
+      # #10178 / tests/issue-458-ghidra-trigger.mjs: the automatic
+      # overlay reads NoteStore and its transitive dependencies.
+      - 'js/names.js'
+      - 'js/binary/source.js'
+      - 'js/platform/hash.js'
+      - 'js/project/limits.js'
       - 'js/arm64.js'
       - 'js/types.js'
       - 'js/controlflow.js'

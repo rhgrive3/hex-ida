@@ -206,3 +206,22 @@ test('summary projection caps span transfers and filters unresolved owners',()=>
   assert.deepEqual(autoDeepUpdates([{kind:'compute-store'},{kind:'read'}]),[{kind:'read'}]);
   assert.deepEqual(Array.from(autoNotable(null,{functionCount:1},{vmAddr:1n,size:4n},null)),[]);
 });
+
+test('REG-AUTO-SECTION-WINDOWS: const views require exact names and a complete file range',async()=>{
+  const {autoStructure}=await import('../js/analysis/auto-structure-wasm.js');
+  const bytes=new Uint8Array(96);
+  const sections=[
+    {segment:'__DATA_CONST',name:'__const',fileOffset:'0x40',fileSize:32n,address:0xffffffffffffffffn},
+    {name:'.data.rel.ro',fileOffset:0,size:16},
+    {name:'.rodata',fileOffset:80,size:17},
+    {name:'.rdata',fileOffset:0x100000000n,size:16},
+    {name:'.rdata',fileOffset:-1,size:17},
+    {name:'.rodata\0extra',fileOffset:0,size:16},
+    {name:'__DATA_CONST.__const-extra',fileOffset:0,size:16},
+    {name:'.rdata',fileOffset:16,fileSize:15,size:128},
+  ];
+  const out=autoStructure.constSections({sections,bytes});
+  assert.deepEqual(out.map(x=>[x.name,x.bytes.byteOffset,x.bytes.length,x.va]),
+    [['__DATA_CONST.__const',64,32,0xffffffffffffffffn],['.data.rel.ro',0,16,null]]);
+  assert.equal(out[0].bytes.buffer,bytes.buffer);
+});

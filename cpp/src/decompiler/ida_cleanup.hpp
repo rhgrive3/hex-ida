@@ -944,6 +944,234 @@ bool stack(Arena& a,Row* rows,U n) {
 #include "ida_debug_layouts.hpp"
 #include "ida_unit_plan.hpp"
 namespace ida_cleanup {
+// REG-IDA-NATIVE-DEFINITIONS (tests/wasm-pseudoc-batch.test.mjs).
+// Discover compiler-emitted definitions before building their reference graph.
+// A prototype, a quoted brace or a second statement on the closing line
+// must never turn an unrelated row into part of a removable definition.
+struct Span { U first, last; Str name; };
+
+Str helperName(Str t) {
+  Cursor c{t}; c.space();
+  if (!c.take("static") || !c.space() || !c.take("inline") || is_word(c.at())) return {};
+  while (c.i<t.n && c.at()!=';' && c.at()!='{') {
+    if (c.at()=='/' || c.at()=='"' || c.at()=='\'') return {};
+    // REG-IDA-ONE-LEASE: ordinary(int __hex_callback(void)) is not a helper.
+    if (c.at()=='(' || c.at()=='=') return {};
+    if (!is_word(c.at())) { ++c.i; continue; }
+    U from=c.i;
+    while (is_word(c.at())) ++c.i;
+    Str name=sub(t,from,c.i);
+    c.space();
+    if (c.at()=='(' && name.n>6 && str_eq(sub(name,0,6),"__hex_",6)) return name;
+  }
+  return {};
+}
+
+Str globalName(Str t) {
+  Cursor c{t}; c.space();
+  if (!c.take("#define") || !c.space()) return {};
+  U from=c.i;
+  if (!c.take("global_") || !is_hex(c.at())) return {};
+  while (is_hex(c.at())) ++c.i;
+  return is_word(c.at()) ? Str{} : sub(t,from,c.i);
+}
+
+Str guardName(Str t, const char* directive) {
+  Cursor c{t}; c.space();
+  if (!c.take('#')) return {};
+  c.space();
+  if (!c.take(directive) || !c.space()) return {};
+  U from=c.i;
+  if (!c.take("__HEX_")) return {};
+  while ((c.at()>='A' && c.at()<='Z') || is_digit(c.at()) || c.at()=='_') ++c.i;
+  Str name=sub(t,from,c.i);
+  c.space();
+  return name.n>6 && c.i==t.n ? name : Str{};
+}
+
+void emptyGuards(Row* rows, U n) {
+  for (U i=0;i+2<n;++i) {
+    if (rows[i].drop || rows[i+1].drop) continue;
+    Str guard=guardName(rows[i].text,"ifndef");
+    if (!guard.n || !eq(guard,guardName(rows[i+1].text,"define"))) continue;
+    bool removed=false;
+    for (U j=i+2;j<n;++j) {
+      if (rows[j].drop) { removed=true; continue; }
+      Cursor c{rows[j].text}; c.space();
+      if (c.i==c.t.n) continue;
+      if (removed && c.take('#')) {
+        c.space();
+        if (c.take("endif") && !is_word(c.at()) && c.end())
+          rows[i].drop=rows[i+1].drop=rows[j].drop=true;
+      }
+      break;
+    }
+  }
+}
+
+bool pruneDefinitions(Arena& a,Row* rows,U n,bool helpers) {
+  Span* spans=a.alloc<Span>(n);
+  if (!spans) return false;
+  U count=0,names=0,length=0,depth=0,first=0;
+  bool block=false;
+  Str name{};
+  for (U i=0;i<n;++i) {
+    const Str t=rows[i].text;
+    length+=t.n+1;
+    // Backslash splices can turn a directive or definition into literal
+    // text. Preserve the entire input if row boundaries are ambiguous.
+    if (ends(t,'\\')) return true;
+    if (!block && !name.n) {
+      name=helpers ? helperName(t) : globalName(t);
+      first=i;
+    }
+    bool complete=!helpers && name.n;
+    Cursor c{t};
+    while (c.i<t.n) {
+      if (block) {
+        if (c.take("*/")) block=false;
+        else ++c.i;
+      } else if (c.take("//")) break;
+      else if (c.take("/*")) block=true;
+      else if (c.at()=='"' || c.at()=='\'') {
+        const char quote=c.at(); ++c.i;
+        while (c.i<t.n && c.at()!=quote) {
+          c.take('\\');
+          if (c.i<t.n) ++c.i;
+        }
+        if (!c.take(quote)) return true;
+      } else if (helpers && name.n && c.take('{')) ++depth;
+      else if (helpers && name.n && c.take('}')) {
+        if (!depth) return true;
+        if (!--depth) {
+          if (!c.end()) return true;
+          complete=true;
+          break;
+        }
+      } else {
+        if (!depth && helpers && c.at()==';') name={};
+        ++c.i;
+      }
+    }
+    if (complete) {
+      if (block || count>=32768) return true;
+      spans[count++]={first,i,name};
+      names+=name.n;
+      name={};
+    }
+  }
+  if (block || name.n || !count) return true;
+  U slots=2;
+  while (slots<count*2) slots*=2;
+  const U offset=32*count+4*slots;
+  const U start=(a.pos+7)&~7u;
+  if (start>a.cap || offset+names+length>a.cap-start) return false;
+  auto* wire=reinterpret_cast<U*>(a.data+start);
+  char* dst=a.data+start+offset;
+  U pos=0;
+  for (U i=0;i<count;++i) {
+    const auto& s=spans[i];
+    wire[8*i]=s.first; wire[8*i+1]=s.last;
+    wire[8*i+2]=pos; wire[8*i+3]=s.name.n;
+    __builtin_memcpy(dst+pos,s.name.p,s.name.n);
+    pos+=s.name.n;
+  }
+  for (U i=0;i<n;++i) {
+    const auto& t=rows[i].text;
+    if (t.n) __builtin_memcpy(dst+pos,t.p,t.n);
+    pos+=t.n;
+    dst[pos++]=0;
+  }
+  // Graph scratch lives only through this call. No outputs alias it.
+  const int status=hex_ida_references(wire,a.cap-start,count,names,length,helpers);
+  if (status<0) return false;
+  for (U i=0;i<count;++i) if (wire[8*i+7])
+    for (U j=spans[i].first;j<=spans[i].last;++j) rows[j].drop=true;
+  if (helpers) emptyGuards(rows,n);
+  return true;
+}
+
+// REG-IDA-LIFT-DECISION: scan the original spelling, including comments,
+// just as the historical lift admission test did. Never interpret a match
+// as evidence of a type or mutate the input here.
+bool liftHint(Str text,bool stackOnly) {
+  Cursor c{text};
+  while (c.i<text.n) {
+    if (!is_word(c.at())) { ++c.i; continue; }
+    U start=c.i;
+    while (is_word(c.at())) ++c.i;
+    Str id=sub(text,start,c.i);
+    if (stackOnly) {
+      if (eq(id,"__hex_stack_frame")) return true;
+      continue;
+    }
+    if (eq(id,"stack_buf") || eq(id,"local_sp_")) return true;
+    if (eq(id,"goto") && c.space() && is_word(c.at())) return true;
+    if (id.n>4) {
+      Str prefix=sub(id,0,4);
+      if (eq(prefix,"var_")) return true;
+      if (eq(prefix,"tmp_") || eq(prefix,"phi_")) {
+        U j=4;
+        while (j<id.n && is_digit(id.p[j])) ++j;
+        if (j==id.n) return true;
+      }
+    }
+  }
+  if (stackOnly) return false;
+  for (U start=0;start<text.n;) {
+    U end=start;
+    while (end<text.n && text.p[end]!='\n' && text.p[end]!='\r') ++end;
+    Cursor row{sub(text,start,end)};
+    start=end+1;
+    row.space();
+    if (row.take("uint64 x") || row.take("double d") || row.take("uint128 q")) {
+      U pos=row.i;
+      while (is_digit(row.at())) ++row.i;
+      if (row.i>pos && row.take(" = ")) return true;
+    }
+  }
+  // A signature may span lines, including Allman braces. A first closing
+  // parenthesis settles every pending candidate, so scan the text once.
+  bool prefix=false,afterSpace=false,function=false,inArgs=false;
+  for (U i=0;i<text.n;++i) {
+    const char ch=text.p[i];
+    if (inArgs && ch==')') {
+      Cursor tail{text,i+1};
+      tail.space();
+      if (tail.take('{')) {
+        if (!tail.at() || tail.at()=='\n' || tail.at()=='\r') return true;
+        tail.space();
+        if (tail.take("//")) return true;
+      }
+      inArgs=false;
+    }
+    if (!prefix && (!i || text.p[i-1]=='\n' || text.p[i-1]=='\r') && is_ident_start(ch)) {
+      prefix=true;
+      function=afterSpace=false;
+    }
+    if (!prefix) continue;
+    if (is_ws(ch)) { afterSpace=true; function=false; continue; }
+    if (afterSpace) function=is_ident_start(ch);
+    afterSpace=false;
+    if (is_word(ch)) continue;
+    if (ch=='*') { function=false; continue; }
+    if (ch=='(' && function) inArgs=true;
+    prefix=false;
+  }
+  return false;
+}
+
+// REG-IDA-COUNTDOWN-HINT: test the final layout, before records are
+// rematerialized. Avoid copying an entire function just to look for "do".
+inline bool loopHeader(Str t) {
+  Cursor c{t};
+  c.space();
+  if (!c.take("do")) return false;
+  c.space();
+  if (c.take('{')) c.space();
+  return c.i==t.n;
+}
+
 // Preserve original row indices between passes without another JS copy.
 template<class Pass>
 bool retained(Arena& a,Row* rows,U n,Pass pass) {
@@ -982,13 +1210,35 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
   }
   if (pos!=end) return -1;
   if (op==14) return unitPlan(a,rows,n);
+  if (op==22) {
+    // REG-IDA-NATIVE-STRUCT-ARG: typedefs follow the prelude but must
+    // precede the outer Allman signature. Never insert at a control block.
+    for (U i=1;i<n;++i) {
+      Str cur=rows[i].text,prev=rows[i-1].text;
+      if (!cur.n || !prev.n || is_ws(cur.p[0]) || is_ws(prev.p[0])) continue;
+      if (!eq(str_trim(cur),"{") || !ends(str_trim(prev),')')) continue;
+      Cursor p{prev};
+      if (p.one("else")) p.space();
+      if (p.one("if while for switch")) {p.space();if (p.at()=='(') continue;}
+      return int32_t(i-1);
+    }
+    return 0;
+  }
+  if (op==19) {
+    for (U i=0;i<n;++i) if (loopHeader(rows[i].text)) return 1;
+    return 0;
+  }
+  if (op==17 || op==18) {
+    for (U i=0;i<n;++i) if (liftHint(rows[i].text,op==18)) return 1;
+    return 0;
+  }
   U head=0;
   Layouts layouts{a,&head};
   bool ok=false;
   // REG-IDA-LEXICAL-SCOPE: a comment spanning rows can contain complete
   // C statements. Only the alias lexer carries block state across lines.
   bool block=false,opaque=false;
-  if (op!=11) {
+  if (op!=11 && op!=15 && op!=16) {
     U start=0;
     if (op==10) {
       Cursor header{rows[0].text};
@@ -1016,6 +1266,21 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
     case 10: ok=debugLayouts(a,rows,n); break;
     case 11: ok=mergeLayouts(layouts,rows,n); break;
     case 12: ok=strings(a,rows,n) && retained(a,rows,n,types) && retained(a,rows,n,casts); break;
+    case 15: case 16: ok=pruneDefinitions(a,rows,n,op==15); break;
+    // REG-IDA-ONE-LEASE: an automatic unit keeps its row IDs through
+    // all passes. Only omission bits survive the temporary graph arenas.
+    case 20: case 21: {
+      ok=opaque || (strings(a,rows,n) && retained(a,rows,n,types) && retained(a,rows,n,casts));
+      for (U pass=0;ok && pass<2;++pass) {
+        Arena graph=a;
+        ok=retained(graph,rows,n,[&](Arena& tmp,Row* r,U count) {
+          return pruneDefinitions(tmp,r,count,pass==0);
+        }) && !graph.failed;
+      }
+      if (ok && !opaque) ok=retained(a,rows,n,finishLines) &&
+        (op==20 || retained(a,rows,n,uniform));
+      break;
+    }
     case 13: ok=finishLines(a,rows,n) && retained(a,rows,n,uniform); break;
   }
   if (!ok || a.failed) return -1;
@@ -1023,6 +1288,7 @@ int32_t hex_ida_cleanup(uint32_t* buffer,uint32_t bytes,uint32_t n,uint32_t leng
     buffer[i*3]=U(rows[i].text.p-a.data);
     buffer[i*3+1]=rows[i].text.n;
     buffer[i*3+2]=rows[i].drop | ((rows[i].flags&24)>>2);
+    if (op==7 && !rows[i].drop && loopHeader(rows[i].text)) buffer[i*3+2]|=8;
   }
   return int32_t(head);
 }

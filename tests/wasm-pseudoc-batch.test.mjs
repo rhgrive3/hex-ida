@@ -281,3 +281,181 @@ test('REG-IDA-DWARF-ELEMENT: SmallStruct display uses pointee width without chan
   const code='int\u00a0f(void)';
   assert.equal(unitPlanWasm([{code,indent:0}],[code],{}),null);
 });
+
+test('REG-IDA-NATIVE-DEFINITIONS: span discovery, guard cleanup and adjacent statements',()=>{
+  const strict={autoWasm:true};
+  const source={kind:'stmt',row:99,text:'int f(void) { return 7; }'};
+  const input=['#ifndef __HEX_TEMP','#define __HEX_TEMP',
+    'static inline int __hex_dead(void)', '{', '  /* } */ puts("{");', '  return 1;', '}', '#endif',
+    'static inline int __hex_prototype(void);','#define global_FA 0',source];
+  const before=getWasmCallCount('ida_references');
+  const result=cleanupReexecutableLines(input,strict);
+  assert.deepEqual(result,[input[8],source]);
+  assert.equal(result.at(-1),source);
+  assert.equal(getWasmCallCount('ida_references'),before);
+  for (const rows of [
+    ['static inline int __hex_dead(void) { return 0; } int kept=1;',source],
+    ['/*','static inline int __hex_comment() {return 0;}','#define global_1 4','*/',source],
+    ['#ifndef __HEX_TEMP','#define __HEX_TEMP','#endif',source],
+    ['static inline int __hex_x(void) {', '  return 0;',source],
+  ]) assert.deepEqual(cleanupReexecutableLines(rows,strict),rows);
+});
+
+test('REG-IDA-LIFT-DECISION: automatic and compatibility admission run in wasm',async()=>{
+  const {liftHintWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  const before=getWasmCallCount('ida_lift');
+  for (const text of ['uint32_t increment(uint64_t a1)\n{\n return 1;\n}', '   uint64 x0 = a;', 'uint64_t f(int a) { // ok','void * get(void) {',
+    'int f() {\r\n}', 'goto exit;', 'tmp_42;', 'int var_x;', 'phi_9']) assert.equal(liftHintWasm([text],false,{}),true,text);
+  for (const text of ['  return foo();','phi_4a','xvar_x','goto;', 'void *f(void);','__hex_stack_frame'])
+    assert.equal(liftHintWasm([text],false,{}),false,text);
+  assert.equal(liftHintWasm([{text:'__hex_stack_frame + 2;'}],true,{}),true);
+  assert.equal(liftHintWasm(['__hex_stack_frame_x'],true,{}),false);
+  assert.equal(getWasmCallCount('ida_lift'),before+17);
+});
+
+test('REG-UNSHOWN-LANDING-PAD: preserve full-width addresses, fallthrough, terminal calls and coverage',async()=>{
+  const {unshownEntryBlocks}=await import('../js/decompile.js');
+  const base=0xfffffff000000000n;
+  const basicBlocks=[{startRow:7,rows:[7]},{startRow:20,rows:[20,21,22]}];
+  const run=(first,body,addresses=[])=>{
+    const model={basicBlocks,instructions:[{row:7,address:base,...first},
+      ...body.map((entry,i)=>({row:20+i,address:base+4n*BigInt(i+1),...entry}))]};
+    const map=[{source:{addresses}}];
+    const count=unshownEntryBlocks(model,map,{autoWasm:true});
+    assert.equal(count,unshownEntryBlocks(model,map,{_engine:'js'}));
+    return count;
+  };
+  const before=getWasmCallCount('unshown_entries');
+  const pad=[{isCall:true},{},{isCall:true}];
+  assert.equal(run({isReturn:true},pad),1);
+  assert.equal(run({isReturn:true},pad,[base+4n]),0);
+  assert.equal(run({isReturn:true},pad,[base+8n]),0);
+  assert.equal(run({isReturn:true},[{}, {}, {isCall:true}]),0);
+  assert.equal(run({isBranch:true,branchTarget:base+4n},pad),0);
+  assert.equal(run({isBranch:true,isConditional:true},pad),0);
+  assert.equal(run({isReturn:true},[{isCall:true},{data:true}]),0);
+  assert.equal(getWasmCallCount('unshown_entries'),before+7);
+});
+
+test('REG-IDA-COUNTDOWN-HINT: native layouts also report loop headers without a second pass',async()=>{
+  const {cleanupBatchWasm,loopHintWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  for (const text of ['do',' do { ','\tdo{','done','do {}','// do','do { // ...','x.do']) {
+    const rows=[{text,indent:1}], hints={};
+    const expected=/^\s*do(?:\s*\{)?\s*$/.test(text);
+    const calls=getWasmCallCount('ida_loops');
+    assert.deepEqual(cleanupBatchWasm(rows,7,{},hints),rows);
+    assert.equal(hints.loop,expected,text);
+    assert.equal(getWasmCallCount('ida_loops'),calls);
+    assert.equal(loopHintWasm(rows,{}),expected,text);
+  }
+});
+
+test('REG-AUTO-USER-CONTEXT: scoped and serialized types and aliases stay in Wasm',()=>{
+  const instructions=[0x11000400,0xd65f03c0].map((word,i)=>({word,address:0x1000n+4n*BigInt(i),row:i}));
+  const model={architecture:'arm64',instructions};
+  const opts={name:'increment',addr:0x1000n,autoWasm:true};
+  for (const notes of [
+    {vars:{a1:'other','4096:a1':'count'},types:{ret:'int'}},
+    {vars:new Map([['0x1000:a1','count']]),types:new Map([['0x1000:ret','int']])},
+  ]) {
+    const value=decompile(model,{...opts,notes});
+    assert.equal(value.nativeWasmUserContext,true);
+    assert.match(value.pseudocode,/int increment\([^)]*count\)/);
+    assert.match(value.pseudocode,/return count \+ 1/);
+  }
+  const value=decompile(model,{...opts,functionPrototype:{name:'increment',returnType:'int'}});
+  assert.equal(value.nativeWasmUserContext,true);
+  assert.match(value.pseudocode,/int increment\(/);
+  const provider={varName:()=> 'custom'};
+  assert.throws(()=>decompile(model,{...opts,notes:provider}),{code:'AUTO_WASM_REQUIRED'});
+  assert.doesNotMatch(decompile(model,opts).pseudocode,/count|custom/);
+});
+
+test('REG-IDA-ONE-LEASE: one automatic cleanup call preserves row provenance and token boundaries',()=>{
+  const before=getWasmCallCount('ida_types'),refs=getWasmCallCount('ida_references');
+  const live='static inline int __hex_live(void) { return 1; }';
+  const fn='static inline int ordinary(int __hex_callback(void)) { return 0; }';
+  const use={kind:'stmt',text:'    return/**/__hex_live();',row:9};
+  const input=[live,fn,'#define global_DEAD 0','int run(void)','{',use,'}'];
+  const result=cleanupReexecutableLines(input,{autoWasm:true});
+  assert.deepEqual(result,[live,fn,...input.slice(3)]);
+  assert.deepEqual(cleanupReexecutableLines(input,{_engine:'js'}),result);
+  assert.equal(result.at(-2),use);
+  assert.equal(getWasmCallCount('ida_types'),before+1);
+  assert.equal(getWasmCallCount('ida_references'),refs);
+});
+
+test('REG-IDA-NATIVE-STRUCT-ARG: verified DWARF aliases exclude captures and member access',async()=>{
+  const {debugLayoutsWasm,typedefIndexWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  const options=(name,regIdx=0)=>({autoWasm:true,reexecutable:true,
+    functionPrototype:{name:'read',returnType:'int',params:[{name,type:'struct Node *'}]},
+    functionDwarfTypes:{params:{[name]:{name,paramIndex:0,regIdx,structName:'Node',isPointer:true}}}});
+  const input=['#include <stdint.h>','int read(struct Node *a1)','{',
+    '    int saved = a1->a1; // keep a1','    return saved + a1->n;','}'];
+  const name=options('node');
+  assert.deepEqual(debugLayoutsWasm(input,name),[input[0],'int read(struct Node *node)','{',
+    '    int saved = node->a1; // keep a1','    return saved + node->n;','}']);
+  for (const opt of [options('saved'),options('for'),options('node',1),options('a1'),options('x); f('),
+    {...name,functionPrototype:{...name.functionPrototype,name:'other'}}])
+    assert.deepEqual(debugLayoutsWasm(input,opt),input);
+  assert.equal(typedefIndexWasm(input,name),1);
+  assert.equal(typedefIndexWasm(['#define A','if (ok)','{','}',...input],name),5);
+  assert.equal(typedefIndexWasm(['#define A',' int f(void)','{'],name),0);
+});
+
+test('REG-AUTO-EMPTY-CONTEXT: empty or stale note entries do not require an overlay',()=>{
+  const instructions=[0x11000400,0xd65f03c0].map((word,i)=>({word,address:0x1000n+4n*BigInt(i),row:i}));
+  const model={architecture:'arm64',instructions}, opts={name:'increment',addr:0x1000n,autoWasm:true};
+  const original=decompile(model,opts);
+  for (const notes of [
+    {comments:new Map([[opts.addr,'']])}, {comments:{4096:'  \0\r\n'}},
+    {names:{4096:'bad;name'}}, {names:new Map([[-1n,'negative']])},
+    {comments:{'not an address':'stale'}}, {vars:{'8192:a1':'other'}},
+  ]) assert.deepEqual(decompile(model,{...opts,notes}),original);
+  const changed=decompile(model,{...opts,notes:{names:{4096:'renamed'},comments:{4096:''}}});
+  assert.equal(changed.nativeWasmUserContext,true);
+  assert.match(changed.pseudocode,/\brenamed\(/);
+});
+
+test('REG-AUTO-MIXED-NOTES: only the real NoteStore is represented by its backing maps',async()=>{
+  const {EMPTY_NOTES,NoteStore}=await import('../js/names.js');
+  const instructions=[0x11000400,0xd65f03c0].map((word,i)=>({word,address:0x1000n+4n*BigInt(i),row:i}));
+  const model={architecture:'arm64',instructions},opts={name:'increment',addr:0x1000n,autoWasm:true};
+  const original=decompile(model,opts);
+  assert.deepEqual(decompile(model,{...opts,notes:EMPTY_NOTES}),original);
+  const store=new NoteStore(null);
+  store.names.set('4096','knownName');
+  assert.match(decompile(model,{...opts,notes:store}).pseudocode,/knownName\(/);
+  for (const notes of [
+    {names:{},nameOf:()=> 'renamed'},
+    {vars:new Map(),varName:()=> 'renamed'},
+    {comments:new Map([[0x1000n,'value']]),comment:()=> 'other'},
+    Object.assign(new NoteStore(null),{typeOf:()=> 'int'}),
+  ]) assert.throws(()=>decompile(model,{...opts,notes}),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-10178-SCOPED-DWARF: unrelated notes cannot mask a proven name',async()=>{
+  const {EMPTY_NOTES}=await import('../js/names.js');
+  const instructions=[0xb9400000,0xd65f03c0].map((word,i)=>({word,address:0x1000n+4n*BigInt(i),row:i}));
+  const read=notes=>decompile({architecture:'arm64',instructions},{name:'read',addr:0x1000n,autoWasm:true,notes,
+    functionPrototype:{name:'read',returnType:'int',params:[{name:'node',type:'struct Node *'}]},
+    functionDwarfTypes:{params:{node:{name:'node',paramIndex:0,regIdx:0,structName:'Node',isPointer:true}}}}).pseudocode;
+  const original=read(undefined);
+  assert.match(original,/return \*node;/);
+  assert.equal(read(EMPTY_NOTES),original);
+  assert.equal(read({vars:{'8192:a1':'elsewhere'}}),original);
+  assert.equal(read({vars:{'4096:a2':'otherSlot'}}),original);
+  assert.match(read({vars:{'4096:a1':'chosen'}}),/return \*chosen;/);
+  assert.match(read({vars:{'4096:a1':'a1'}}),/return \*a1;/);
+});
+
+test('REG-10178-DWARF-MACROS: a standard macro cannot replace an argument',async()=>{
+  const {debugLayoutsWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  const lines=['#include <stdbool.h>','#include <stddef.h>','int read(struct Node *a1)','{','    return a1->value;','}'];
+  for (const name of ['bool','true','false','NULL','nil','nullptr','class','namespace','template','_Bool']) {
+    const options={autoWasm:true,reexecutable:true,
+      functionPrototype:{name:'read',params:[{name,type:'Node *'}]},
+      functionDwarfTypes:{params:{[name]:{name,paramIndex:0,regIdx:0,structName:'Node',isPointer:true}}}};
+    assert.deepEqual(debugLayoutsWasm(lines,options),lines,name);
+  }
+});

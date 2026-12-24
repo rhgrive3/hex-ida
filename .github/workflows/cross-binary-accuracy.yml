@@ -643,7 +643,12 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Core tests for standalone manual validation
         if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
-        run: npm test
+        run: |
+          npm test
+          # Older exact revisions include these files directly in npm test.
+          if node -e "process.exit(require('./package.json').scripts['semantic-v2:check'] ? 0 : 1)"; then
+            npm run phase-regressions:test
+          fi
       - name: Download cached and measured raw partition results
         if: needs.reuse.outputs.run-id == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

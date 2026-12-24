@@ -27,45 +27,6 @@ const ALL_SIGNALS_RE = new RegExp(
   'i',
 );
 
-function toSafeNonNegInt(v) {
-  let bi = null;
-  if (typeof v === 'bigint') bi = v;
-  else if (typeof v === 'number') bi = Number.isSafeInteger(v) ? BigInt(v) : null;
-  else if (typeof v === 'string' && v.trim()) {
-    try { bi = BigInt(v.trim()); } catch { bi = null; }
-  }
-  if (bi == null || bi < 0n || bi > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-  return Number(bi);
-}
-
-function extractConstDataSectionsFromImage(image) {
-  if (!image || !Array.isArray(image.sections) || !(image.bytes instanceof Uint8Array)) return [];
-  const out = [];
-  for (let i = 0; i < image.sections.length; i++) {
-    const sec = image.sections[i];
-    if (!sec) continue;
-    const seg = typeof sec.segment === 'string' ? sec.segment : '';
-    const name = typeof sec.name === 'string' ? sec.name : '';
-    const isMachOConst = ((seg === '__DATA_CONST' || seg === '__TEXT' || seg === '__DATA') && name === '__const')
-      || name === '__DATA_CONST.__const'
-      || name === '__TEXT.__const'
-      || name === '__DATA.__const';
-    const isElfPeConst = name === '.rodata' || name === '.data.rel.ro' || name === '.rdata';
-    if (!isMachOConst && !isElfPeConst) continue;
-    const off = toSafeNonNegInt(sec.fileOffset);
-    const sz = toSafeNonNegInt(sec.fileSize ?? sec.size);
-    if (off == null || sz == null) continue;
-    if (off < 0 || sz < 16 || off + sz > image.bytes.length) continue;
-    const displayName = seg && !name.startsWith(`${seg}.`) ? `${seg}.${name}` : name;
-    out.push({
-      name: displayName,
-      bytes: image.bytes.subarray(off, off + sz),
-      va: sec.address ?? sec.va ?? null,
-    });
-  }
-  return out;
-}
-
 function lowerBoundBig(values, target) {
   let lo = 0, hi = values.length;
   while (lo < hi) {
@@ -445,7 +406,7 @@ export async function autoAnalyze(opts) {
       || (program && typeof program.dataBytes === 'function' ? program.dataBytes() : null);
     const dataSections = Array.isArray(o.dataSections) && o.dataSections.length
       ? o.dataSections
-      : extractConstDataSectionsFromImage(o.image);
+      : autoStructure.constSections(o.image);
     const imageBase = o.imageBase ?? o.image?.imageBase ?? null;
     const hasWasmBinaryInputs = Boolean(
       codeBytes

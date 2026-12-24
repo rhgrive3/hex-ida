@@ -81,6 +81,71 @@ bool element(Cursor& c,Str name,U width,Field& result) {
   return true;
 }
 
+// REG-IDA-NATIVE-STRUCT-ARG (wasm-pseudoc-batch). Accept a source
+// spelling only for an exact GP slot with corroborating pointer metadata.
+// Do not rename through shadows, comments, literals or member selectors.
+bool restoreDebugName(Arena& a,Row* rows,U n,U sig,U open,U close,Cursor c) {
+  U index,count,pi,reg,flags;
+  if (!decimal(c,index) || !c.space() || !decimal(c,count) || !c.space() ||
+      !decimal(c,pi) || !c.space() || !decimal(c,reg) || !c.space() ||
+      !decimal(c,flags) || !c.take(' ') || count>8 || index>=count ||
+      index!=pi || index!=reg || flags!=1) return true;
+  Str fn=c.id(); if (!debugId(fn) || !c.take('\x1f')) return true;
+  Str name=c.id();
+  // #10178 REG-10178-DWARF-MACROS: stdbool.h can expand a DWARF
+  // name such as true to 1 even if the spelling never occurs in the unit.
+  if (!debugId(name) || name.p[0]=='_' ||
+      any(name,"bool true false NULL nil nullptr class namespace template") ||
+      !c.take('\x1f') ||
+      !eq(name,c.id()) || !c.take('\x1f')) return true;
+  Str type=c.id();
+  if (!debugId(type) || !c.take('\x1f')) return true;
+  c.take("struct ");
+  if (!eq(type,c.id()) || !c.take(" *") || c.at()) return true;
+  const Str header=rows[sig].text;
+  const U lp=findChar(header,'(');
+  if (lp==header.n) return true;
+  const U rp=matching(header,lp);
+  if (rp==header.n || !eq(previousWord(header,lp),fn)) return true;
+  U argc=0; Str target{};
+  split(sub(header,lp+1,rp),[&](Str part){
+    if (argc++==index) target=previousWord(part,part.n);
+  });
+  if (argc!=count || target.n!=2 || target.p[0]!='a' || target.p[1]!='1'+index) return true;
+  bool block=false,unsafe=false;
+  for (U i=0;i<n;++i) {
+    Str t=rows[i].text;
+    // A selector or declarator can be split by a comment or newline.
+    if (i>=open && i<close) {
+      const Str line=str_trim(t);
+      if (ends(line,'.') || ends(line,'>') || ends(line,'*')) return true;
+      for (U j=1;j<t.n;++j) if (t.p[j-1]=='/' && t.p[j]=='*') return true;
+    }
+    if (i>open && i<close && (findChar(t,'{')<t.n || findChar(t,'}')<t.n ||
+        eq(declaration(t),target) || begins(str_trim(t),"#"))) return true;
+    tokens(t,block,[&](Str word,U pos) {
+      if (eq(word,name) || (eq(word,target) && (i<sig || i>=close ||
+          (i==sig && t.p+pos!=target.p)))) unsafe=true;
+    });
+    if (block || unsafe) return true;
+  }
+  for (U i=sig;i<close;++i) {
+    const Str t=rows[i].text;
+    U start=a.pos,from=0;
+    tokens(t,block,[&](Str word,U pos) {
+      if (!eq(word,target)) return;
+      U prev=pos;
+      while (prev && is_ws(t.p[prev-1])) --prev;
+      if ((prev && t.p[prev-1]=='.') ||
+          (prev>=2 && t.p[prev-2]=='-' && t.p[prev-1]=='>')) return;
+      a.put(sub(t,from,pos));a.put(name);from=pos+word.n;
+    });
+    if (a.failed) return false;
+    if (from) {a.put(sub(t,from,t.n)); rows[i].text=a.since(start);}
+  }
+  return !a.failed;
+}
+
 bool debugLayouts(Arena& a,Row* rows,U n) {
   Cursor controlRow{rows[0].text};
   U count,reexec;
@@ -90,7 +155,8 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
   auto* fields=a.alloc<Member>(count);
   auto* bindings=a.alloc<DebugBinding>(count);
   if (!defs || !fields || !bindings) return false;
-  U nd=0,nf=0,nb=0;
+  U nd=0,nf=0,nb=0,nr=0;
+  Cursor renames[8]{};
   Table names(a,count+1);
   rows[0].drop=true;
   for (U i=1;i<=count;++i) {
@@ -122,6 +188,8 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
       f.type=safeFieldType(sub(c.t,c.i,c.t.n));
       if (!safeMember(f.type,f.size)) {def.valid=false;continue;}
       fields[nf++]=f; ++def.count;
+    } else if (c.take("N ") && nr<8) {
+      renames[nr++]=c;
     } else if (c.take("P ")) {
       U index;
       if (!decimal(c,index) || !c.space()) continue;
@@ -130,7 +198,7 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
       if (!c.at() && name.n && type.n && nb<128) bindings[nb++]={name,type,index,constant};
     }
   }
-  if (!nd) return true;
+  if (!nd && !nr) return true;
   U sig=n,open=n,close=n;
   for (U i=count+1;i<n;++i) {
     Str text=str_trim(rows[i].text);
@@ -143,6 +211,9 @@ bool debugLayouts(Arena& a,Row* rows,U n) {
   if (open==n) return true;
   for (U i=open+1;i<n;++i) if (top(rows[i]) && eq(str_trim(rows[i].text),"}")) {close=i;break;}
   if (close==n) return true;
+  for (U i=0;i<nr;++i) if (!restoreDebugName(a,rows+count+1,n-count-1,
+        sig-count-1,open-count-1,close-count-1,renames[i])) return false;
+  if (!nd) return true;
   Str header=rows[sig].text;
   U lp=findChar(header,'('),rp=matching(header,lp);
   if (rp==header.n) return true;

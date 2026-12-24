@@ -49,9 +49,13 @@ jobs:
             .filter(Boolean);
           if (parts.length < 2) throw new Error('npm check must contain at least two independent top-level commands');
 
+          // workflow_dispatch can target a revision preceding semantic-v2:check.
+          const semantic = parts.filter(command => ['npm run semantic-v2:check', 'npm run semantic-v2:test'].includes(command));
+          if (semantic.length !== 1) throw new Error('npm check must have exactly one semantic-v2 runner');
+          const [semanticCommand] = semantic;
           const required = [
             'npm run invariants:test',
-            'npm run semantic-v2:test',
+            semanticCommand,
             'npm run phase4:test',
             'npm run phase5:test',
             'npm run phase6:test',
@@ -93,8 +97,8 @@ jobs:
             },
             {
               name: 'analysis-proof',
-              coverageCommands: ['npm run invariants:test', 'npm run semantic-v2:test', 'npm run benchmark:baseline'],
-              runCommands: ['npm run semantic-v2:test', 'npm run benchmark:baseline'],
+              coverageCommands: ['npm run invariants:test', semanticCommand, 'npm run benchmark:baseline'],
+              runCommands: [semanticCommand, 'npm run benchmark:baseline'],
               frozenToolchain: 'true',
               machineEffectsPrereqs: 'true',
               runsInvariant: 'true',

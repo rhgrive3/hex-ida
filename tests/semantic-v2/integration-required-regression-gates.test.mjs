@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { validateCheckPlan, validateInvariantProofs } from '../../tools/validation/check-plan.mjs';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -108,7 +110,14 @@ assert.equal(heavyPoolEnvironment({ GITHUB_ACTIONS:'true', HEX_PHASE3_HEAVY_CONC
 assert.equal(heavyPoolEnvironment({ HEX_PHASE3_HEAVY_CONCURRENCY:'3' }).HEX_PHASE3_HEAVY_CONCURRENCY, '3',
   'local callers retain explicit heavy-pool overrides');
 
-if (!shouldRun) {
+const scripts = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).scripts;
+validateInvariantProofs(scripts);
+if (process.argv[2] === '--within-check' && process.env.npm_lifecycle_event === 'semantic-v2:check') {
+  // REG-CHECK-ONCE: top-level && (or the CI shard aggregator) owns success.
+  // This checks wiring only. Never manufacture successful child results.
+  validateCheckPlan(scripts);
+  console.log('Phase 3 mandatory regressions: verified owners in the combined check plan');
+} else if (!shouldRun) {
   console.log(`Phase 3 mandatory existing regression commands: delegated to Semantic IR v2 contracts workflow (current=${process.env.GITHUB_WORKFLOW ?? 'unknown'})`);
 } else {
   // These suites do not recursively contain the other mandatory heavy proofs and
@@ -121,21 +130,20 @@ if (!shouldRun) {
     'runtime:test',
     'ui:test',
   ];
-  // Preserve every historical command. On local >=8-core machines run two heavy
+  // Preserve every proof. On local >=8-core machines run two heavy
   // families at a time; each family's own nested concurrency is capped below.
   // Hosted CI and smaller hosts remain serial to avoid timing/CPU contention.
   const heavyScripts = [
-    'effects:test',
+    // Both effects and compiler-truth are executed by the invariant runner.
     'invariants:test',
     'decompiler:test',
-    'compiler-truth',
   ];
   const childEnv = {
     ...process.env,
     NODE_OPTIONS: '',
     HEX_SEMANTIC_TEST_CONCURRENCY: process.env.HEX_SEMANTIC_TEST_CONCURRENCY ?? '2',
     HEX_DECOMPILER_TEST_CONCURRENCY: process.env.HEX_DECOMPILER_TEST_CONCURRENCY ?? '2',
-    // compiler-truth is itself one heavy family in this outer pool. Keep its
+    // compiler-truth runs inside the invariant proof. Keep its
     // component-level local fanout disabled here; standalone runs may parallelize.
     HEX_COMPILER_TRUTH_CONCURRENCY: '1',
   };

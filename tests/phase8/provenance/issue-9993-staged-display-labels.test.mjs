@@ -10,7 +10,11 @@ const hooks = registerHooks({
     if (ctx.parentURL !== url.href) return next(spec, ctx);
     // #9993: exercise the shared line formatter and engine retirement check.
     if (spec === '../core/wasm-scratch.js' || spec === './ida-style-lines.js') return next(spec, ctx);
+    // #10178: captions have no inferred typedefs. Import the real error
+    // helper and fail if a caption unexpectedly asks for native placement.
+    if (spec === '../core/wasm-auto-batch.js') return next(spec, ctx);
     const stub = {
+      './ida-batch-wasm.js': 'export function typedefIndexWasm(){throw Error("Unexpected typedef lookup in caption fixture")}',
       '../core/hex-engine-bridge.js': 'export const getEngineMode=()=>"wasm", recordWasmCall=()=>{}, recordFallback=s=>{throw Error(s)};',
       '../core/hex-engine-wasm.js': 'export const getHexEngineExports=o=>o.fixture, isWasmBulkMemorySupported=()=>true;',
     }[spec];

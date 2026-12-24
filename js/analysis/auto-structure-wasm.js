@@ -594,7 +594,52 @@ function clusters(o, spendBudget) {
   };
 }
 
-export const autoStructure = Object.freeze({ aggregate, clusters });
+// REG-AUTO-SECTION-WINDOWS. The engine receives untruncated 64-bit
+// extents and length-prefixed ASCII names. A long or non-ASCII name
+// cannot match a prefix. Only accepted views borrow the source bytes.
+function constSections(image) {
+  if (!Array.isArray(image?.sections) || !(image.bytes instanceof Uint8Array)) return [];
+  const { sections, bytes }=image, out=[];
+  for (let start=0;start<sections.length;start+=4096) {
+    const chunk=sections.slice(start,start+4096);
+    const packet=new Uint32Array(2+chunk.length*14);
+    const wide=new BigUint64Array(packet.buffer);
+    const ascii=new Uint8Array(packet.buffer);
+    const field=(pos,cap,value)=>{
+      if (value.length>=cap) return;
+      for (let i=0;i<value.length;++i) {
+        const c=value.charCodeAt(i);
+        if (c>127) return;
+        ascii[pos+1+i]=c;
+      }
+      ascii[pos]=value.length;
+    };
+    wide[0]=BigInt(bytes.length);
+    const records=[];
+    for (let i=0;i<chunk.length;++i) {
+      const sec=chunk[i];
+      const seg=typeof sec?.segment==='string'?sec.segment:'';
+      const name=typeof sec?.name==='string'?sec.name:'';
+      const off=address(sec?.fileOffset,true), size=address(sec?.fileSize??sec?.size,true);
+      wide[1+i*7]=off??0xffffffffffffffffn;
+      wide[2+i*7]=size??0n;
+      field(24+i*56,16,seg);
+      field(40+i*56,24,name);
+      records.push({seg,name,off,size,sec});
+    }
+    const selected=call(packet,22,chunk.length,0,0,chunk.length);
+    for (let i=0;i<chunk.length;++i) if (selected[i]) {
+      const {seg,name,off,size,sec}=records[i];
+      if (selected[i]!==1 || off==null || size==null || size<16n || off+size>wide[0])
+        autoWasmRequired('auto_structure.22','range');
+      out.push({name:seg && !name.startsWith(seg+'.')?seg+'.'+name:name,
+        bytes:bytes.subarray(Number(off),Number(off+size)),va:sec.address??sec.va??null});
+    }
+  }
+  return out;
+}
+
+export const autoStructure = Object.freeze({ aggregate, clusters, constSections });
 
 // Staged analysis requests at most 64 starters. Keep only those rows and
 // their display strings while streaming the function list into the engine.

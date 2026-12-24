@@ -89,7 +89,7 @@ export function unusedDefinitionsWasm(texts, definitions, helpers, options) {
 
 // Materialize user-owned lines before the lease. Only offsets, lengths and
 // omission bits cross back. Preserve the exact identity of unchanged rows.
-export function cleanupBatchWasm(lines, op, options) {
+export function cleanupBatchWasm(lines, op, options, hints = null) {
   const n=lines.length;
   if (!n || n>65536 || getEngineMode(options)==='js') return null;
   const texts=lines.map(line=>typeof line==='string'?line:String(line?.text??''));
@@ -98,7 +98,8 @@ export function cleanupBatchWasm(lines, op, options) {
   if (!input || 12*n+input.length>MAX_BYTES) return null;
   const flags=Uint32Array.from(lines,line=>op===8?(line.indent<<5):op===6?(line.stackSlot?4:0):typeof line==='string'?3:(line?.indent??0)===0?1:0);
   const size=Math.min(MAX_BYTES,65536+160*n+20*input.length);
-  const batch=runAutoBatch(op===7?'ida_layouts':op===1?'ida_aliases':'ida_types','hex_ida_cleanup',size,(run,buffer,ptr)=>{
+  const domain=op===15 || op===16 ? 'ida_references' : op===7?'ida_layouts':op===1?'ida_aliases':'ida_types';
+  const batch=runAutoBatch(domain,'hex_ida_cleanup',size,(run,buffer,ptr)=>{
     const words=new Uint32Array(buffer,ptr,3*n);
     const bytes=new Uint8Array(buffer,ptr,size);
     for (let i=0;i<n;++i) words[i*3]=flags[i];
@@ -107,17 +108,20 @@ export function cleanupBatchWasm(lines, op, options) {
     if (head<0 || (op!==7 && op!==11 && head)) return null;
     const layouts=head?readLayouts(bytes,head,n,12*n+input.length):[];
     const changes=[];
+    let loop=false;
     for (let i=0;i<n;++i) {
       const off=words[3*i],len=words[3*i+1],drop=words[3*i+2];
-      if (drop>7 || off<12*n || off+len>size) return null;
+      if (drop>(op===7?15:7) || off<12*n || off+len>size) return null;
+      if (drop&8) loop=true;
       if (drop&2) changes.push([i,undefined]);
       if (drop&1) changes.push([i,null]);
       else if (off>=12*n+input.length) changes.push([i,decoder.decode(bytes.subarray(off,off+len))]);
       if (drop&4) changes.push([i+1,undefined]);
     }
-    return {changes,layouts};
+    return {changes,layouts,loop};
   });
   if (!batch) return null;
+  if (hints && op===7) hints.loop=batch.loop;
   const {changes,layouts}=batch;
   if (op===11) return layouts.map(item=>item.layout);
   if (!changes.length && !layouts.length) return lines;
@@ -237,6 +241,23 @@ export function debugLayoutsWasm(lines,options) {
     add(def.structName,def,true);
     meta.push('P '+idx+' _ '+def.structName);
   }
+  // Lengths and indices travel as data. The engine validates the two
+  // DWARF views, scope and the actual emitted signature before renaming.
+  const proto=options.functionPrototype, bindings=options.functionDwarfTypes?.params;
+  if (options.autoWasm && !options._preserveUserNames && bindings &&
+      Array.isArray(proto?.params) && proto.params.length<=8) {
+    const field=s=>typeof s==='string' && !s.includes('\x1f')?s:'';
+    const index=v=>Number.isInteger(v) && v>=0 && v<8?v:8;
+    for (const [i,p] of proto.params.entries()) {
+      const binding=bindings instanceof Map?bindings.get(p?.name):bindings[p?.name];
+      if (!binding) continue;
+      const vars=options._userVars,scope=options._userScope;
+      const edited=vars instanceof Map && (vars.has(scope+'a'+(i+1)) || vars.has(scope+'x'+i));
+      const flags=(binding.isPointer===true?1:0)|(binding.byValIndirect?2:0)|(edited?4:0);
+      meta.push('N '+[i,proto.params.length,index(binding.paramIndex),index(binding.regIdx),flags].join(' ')+
+        ' '+[proto.name,p?.name,binding.name,binding.structName,p?.type].map(field).join('\x1f'));
+    }
+  }
   const header=meta.length+' '+(+!!options.reexecutable);
   const input=[header,...meta,...lines];
   const native=cleanupBatchWasm(input,10,options);
@@ -312,4 +333,84 @@ export function unitPlanWasm(records,lines,options) {
     updated[i]=typeof lines[i]==='string'?(data.text??lines[i]):{...lines[i],...data};
   }
   return {...result,lines:updated};
+}
+
+// REG-IDA-LIFT-DECISION. Keep the original spelling in JS. Only a boolean
+// crosses back, so a rejected or obsolete engine cannot silently say "no".
+export function liftHintWasm(lines,stackOnly,options) {
+  return textHint(lines,stackOnly?18:17,options);
+}
+
+export function loopHintWasm(lines,options) {
+  return lines.length ? textHint(lines,19,options) : false;
+}
+
+export function typedefIndexWasm(lines,options) {
+  return lines.length ? textHint(lines,22,options) : 0;
+}
+
+function textHint(lines,op,options) {
+  if (!lines.length || lines.length>65536 || getEngineMode(options)==='js') return null;
+  const texts=lines.map(line=>typeof line==='string'?line:String(line?.text??''));
+  if (texts.some(text=>/[\uD800-\uDFFF]|[^\S\x00-\x7f]/u.test(text))) return null;
+  const input=pack(texts);
+  if (!input) return null;
+  const n=lines.length, size=32*n+input.length+8;
+  if (size>MAX_BYTES) return null;
+  return runAutoBatch(op===22?'ida_typedefs':op===19?'ida_loops':'ida_lift','hex_ida_cleanup',size,(run,buffer,ptr)=>{
+    const data=new Uint8Array(buffer,ptr,size);
+    data.fill(0,0,12*n);
+    data.set(input,12*n);
+    const decision=run(ptr,size,n,input.length,op);
+    if (op===22) return Number.isInteger(decision) && decision>=0 && decision<n ? decision : null;
+    return decision===0?false:decision===1?true:null;
+  });
+}
+
+// REG-UNSHOWN-LANDING-PAD. Intern arbitrary row keys and address spellings
+// losslessly. The engine decides reachability and excludes terminal calls.
+export function unshownWasm(model,map,options) {
+  if (getEngineMode(options)==='js') return null;
+  const code=model.instructions||[], blocks=model.basicBlocks;
+  const n=code.length,m=blocks.length,limit=1024*1024;
+  if (!Number.isSafeInteger(n) || n<0 || 2+5*n+2*m>limit) return null;
+  const ids=new Map();
+  const intern=value=>{
+    if (!ids.has(value)) ids.set(value,ids.size+1);
+    return ids.get(value);
+  };
+  const wire=[0,0];
+  for (const insn of code) {
+    if (!insn || insn.row==null) return null;
+    const addr=insn.address, target=insn.branchTarget;
+    wire.push(intern(insn.row),addr==null?0:intern(addr.toString()),target==null?0:intern(target.toString()),
+      addr==null?0:intern(String(BigInt(addr))),
+      (insn.data?1:0)|(insn.isCall?2:0)|(insn.isBranch?4:0)|(insn.isConditional?8:0)|
+      (insn.isReturn?16:0)|(insn.isTailCall?32:0));
+  }
+  const members=[];
+  for (const block of blocks) {
+    if (!block || block.startRow==null) return null;
+    const start=members.length;
+    for (const row of block.rows??[]) {
+      if (members.length>=limit-wire.length) return null;
+      members.push(intern(row));
+    }
+    wire.push(intern(block.startRow),members.length-start);
+  }
+  wire[0]=members.length;
+  for (const entry of map) for (const addr of entry?.source?.addresses??[]) {
+    if (members.length>=limit-wire.length) return null;
+    members.push(intern(String(BigInt(addr))));
+    ++wire[1];
+  }
+  const slots=ids.size+1, words=wire.length+members.length+4*slots;
+  if (words>limit) return null;
+  return runAutoBatch('unshown_entries','hex_auto_structure',4*words,(run,buffer,ptr)=>{
+    const data=new Uint32Array(buffer,ptr,words);
+    data.set(wire);
+    data.set(members,wire.length);
+    if (run(ptr,4*words,23,n,m,slots)!==0 || data[0]>n) return null;
+    return data[0];
+  });
 }
