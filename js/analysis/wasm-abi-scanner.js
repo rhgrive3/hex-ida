@@ -5,6 +5,7 @@
  */
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -144,7 +145,7 @@ function normalizeEngineOpts(opts) {
 }
 
 function hasAbiWasmExport(ex) {
-  if (!ex || typeof ex !== 'object') return false;
+  if (!ex || typeof ex !== 'object' || isRetiredEngine(ex)) return false;
   return typeof ex.hex_infer_arm64_abi_v2 === 'function' || typeof ex.hex_infer_arm64_abi === 'function';
 }
 
@@ -152,6 +153,10 @@ function getWasmExports(opts) {
   const modeOpts = normalizeEngineOpts(opts);
   if (getEngineMode(modeOpts) === 'js') {
     recordFallback('abi_scanner:wasm_disabled');
+    return null;
+  }
+  if (isRetiredEngine(opts?.wasmExports)) {
+    recordFallback('abi_scanner:engine_retired');
     return null;
   }
   if (opts && hasAbiWasmExport(opts.wasmExports)) {
@@ -176,7 +181,6 @@ function getWasmExports(opts) {
 
 function allocWasmBuffers(ex, codeLen, outBytes = OUT_STRUCT_BYTES) {
   if (typeof ex.hex_engine_scratch_alloc === 'function' && typeof ex.hex_engine_scratch_reset === 'function') {
-    ex.hex_engine_scratch_reset();
     const inPtr = ex.hex_engine_scratch_alloc(codeLen) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(outBytes) >>> 0;
     if (!inPtr || !outPtr) return null;
@@ -568,82 +572,88 @@ export function inferArm64Abi(bytes, opts = {}) {
   if (ex && ex.memory && ex.memory.buffer) {
     if (typeof ex.hex_infer_arm64_abi_v2 === 'function') {
       try {
-        const bufs = allocWasmBuffers(ex, u8.length, ABI_V2_OUT_BUFFER_BYTES);
-        if (bufs) {
-          new Uint8Array(ex.memory.buffer, bufs.inPtr, u8.length).set(u8);
-          const ok = ex.hex_infer_arm64_abi_v2(
-            bufs.inPtr,
-            u8.length,
-            bufs.outPtr,
-            ABI_V2_OUT_BUFFER_BYTES,
-          ) >>> 0;
-          if (ok !== 0) {
-            const decoded = decodeArm64AbiV2Buffer(ex.memory.buffer, bufs.outPtr, {
-              truncated,
-              maxBytes: ABI_V2_OUT_BUFFER_BYTES,
-            });
-            if (decoded) {
-              recordWasmCall('abi_scanner_v2');
-              return decoded;
+        const decoded = withScannerScratch(ex, 'abi_scanner', () => {
+          const bufs = allocWasmBuffers(ex, u8.length, ABI_V2_OUT_BUFFER_BYTES);
+          if (bufs) {
+            new Uint8Array(ex.memory.buffer, bufs.inPtr, u8.length).set(u8);
+            const ok = ex.hex_infer_arm64_abi_v2(
+              bufs.inPtr,
+              u8.length,
+              bufs.outPtr,
+              ABI_V2_OUT_BUFFER_BYTES,
+            ) >>> 0;
+            if (ok !== 0) {
+              const decoded = decodeArm64AbiV2Buffer(ex.memory.buffer, bufs.outPtr, {
+                truncated,
+                maxBytes: ABI_V2_OUT_BUFFER_BYTES,
+              });
+              if (decoded) return decoded;
+              recordFallback('abi_scanner:v2_invalid_header');
+            } else {
+              recordFallback('abi_scanner:v2_returned_zero');
             }
-            recordFallback('abi_scanner:v2_invalid_header');
           } else {
-            recordFallback('abi_scanner:v2_returned_zero');
+            recordFallback('abi_scanner:v2_scratch_alloc_failed');
           }
-        } else {
-          recordFallback('abi_scanner:v2_scratch_alloc_failed');
+          return null;
+        }, 'abi_scanner:v2_wasm_exception');
+        if (decoded) {
+          recordWasmCall('abi_scanner_v2');
+          return decoded;
         }
-      } catch (err) {
-        recordFallback('abi_scanner:v2_wasm_exception', err);
-      } finally {
-        if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
+      } catch {
+        recordFallback('abi_scanner:v2_scan_failed');
       }
     }
 
-    if (typeof ex.hex_infer_arm64_abi === 'function') {
+    if (!isRetiredEngine(ex) && typeof ex.hex_infer_arm64_abi === 'function') {
       try {
-        const bufs = allocWasmBuffers(ex, u8.length, OUT_STRUCT_BYTES);
-        if (bufs) {
-          new Uint8Array(ex.memory.buffer, bufs.inPtr, u8.length).set(u8);
-          const ok = ex.hex_infer_arm64_abi(bufs.inPtr, u8.length, bufs.outPtr) >>> 0;
-          if (ok === 1) {
-            const dv = new DataView(ex.memory.buffer, bufs.outPtr, OUT_STRUCT_BYTES);
-            const gpArgMask = dv.getUint32(0, true);
-            const fpArgMask = dv.getUint32(4, true);
-            const gpPtrMask = dv.getUint32(8, true);
-            const retKind = dv.getUint8(12);
-            const flags = dv.getUint8(13);
-            const gpArgCount = dv.getUint8(14);
-            const fpArgCount = dv.getUint8(15);
-            const stackFrameBytes = dv.getUint32(16, true);
-            const insnScanned = dv.getUint32(20, true);
-            recordWasmCall('abi_scanner');
-            return {
-              valid: true,
-              gpArgMask,
-              fpArgMask,
-              gpPtrMask,
-              gpArgCount,
-              fpArgCount,
-              retKind,
-              hasFrame: (flags & 1) !== 0,
-              hasThis: (flags & 2) !== 0,
-              hasX8Sret: (flags & 4) !== 0,
-              stackFrameBytes,
-              insnScanned,
-              engine: 'wasm',
-              truncated,
-              unsupportedArch: false,
-            };
+        const decoded = withScannerScratch(ex, 'abi_scanner', () => {
+          const bufs = allocWasmBuffers(ex, u8.length, OUT_STRUCT_BYTES);
+          if (bufs) {
+            new Uint8Array(ex.memory.buffer, bufs.inPtr, u8.length).set(u8);
+            const ok = ex.hex_infer_arm64_abi(bufs.inPtr, u8.length, bufs.outPtr) >>> 0;
+            if (ok === 1) {
+              const dv = new DataView(ex.memory.buffer, bufs.outPtr, OUT_STRUCT_BYTES);
+              const gpArgMask = dv.getUint32(0, true);
+              const fpArgMask = dv.getUint32(4, true);
+              const gpPtrMask = dv.getUint32(8, true);
+              const retKind = dv.getUint8(12);
+              const flags = dv.getUint8(13);
+              const gpArgCount = dv.getUint8(14);
+              const fpArgCount = dv.getUint8(15);
+              const stackFrameBytes = dv.getUint32(16, true);
+              const insnScanned = dv.getUint32(20, true);
+              return {
+                valid: true,
+                gpArgMask,
+                fpArgMask,
+                gpPtrMask,
+                gpArgCount,
+                fpArgCount,
+                retKind,
+                hasFrame: (flags & 1) !== 0,
+                hasThis: (flags & 2) !== 0,
+                hasX8Sret: (flags & 4) !== 0,
+                stackFrameBytes,
+                insnScanned,
+                engine: 'wasm',
+                truncated,
+                unsupportedArch: false,
+              };
+            }
+            recordFallback('abi_scanner:wasm_returned_zero');
+          } else {
+            recordFallback('abi_scanner:scratch_alloc_failed');
           }
-          recordFallback('abi_scanner:wasm_returned_zero');
-        } else {
-          recordFallback('abi_scanner:scratch_alloc_failed');
+          return null;
+        });
+        if (decoded) {
+          recordWasmCall('abi_scanner');
+          return decoded;
         }
-      } catch (err) {
-        recordFallback('abi_scanner:wasm_exception', err);
-      } finally {
-        if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
+      } catch {
+        recordFallback('abi_scanner:scan_failed');
       }
     }
   }

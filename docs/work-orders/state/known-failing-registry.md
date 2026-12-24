@@ -3,6 +3,7 @@
 - **Triaged on**: 2026-12-03 (Node v22.14.0)
 - **Total discovered & registered**: 4889 (unregistered: **0**)
 - **Unwired standalone tests executed**: 777 (passed: 626, env-needs: 2, known-failing: 149)
+- **Live exception set**: `tools/validation/known-failing-baseline.json`; the run totals above are a historical snapshot.
 - **Policy**: Every `known-failing` entry has an explicit owner and deadline (`2026-12-31`). Expired entries fail `G-REGISTERED` and `run-registry.mjs` automatically.
 
 | Test Path | Owner | Expires | First Observed Error |
@@ -108,7 +109,6 @@
 | `tests/review-923-shard-08.test.mjs` | COMMON | 2026-12-31 | `not ok 12 - P1-S10-009: routeIntent matches Japanese SOV prompts` |
 | `tests/review-fix-track-1.test.mjs` | COMMON | 2026-12-31 | `not ok 3 - P1-S11-001: stale in-flight refresh() cannot revive Admin after call() timeout` |
 | `tests/review-fix-track-5.test.mjs` | COMMON | 2026-12-31 | `not ok 6 - P1-S03-002: plain OP.SEL (sel/csel/fcsel/undefined) still folds to min/max when pattern matches` |
-| `tests/sandbox-opaque-output-budget-5493.test.mjs` | WO-2 | 2026-12-31 | `# SyntaxError: Unexpected token 'export'` |
 | `tests/swift-abi-ir.test.mjs` | WO-5 | 2026-12-31 | `Timeout (>15s)` |
 | `tests/tempo-startup-cache.test.mjs` | COMMON | 2026-12-31 | `not ok 4 - Goal 3: AnalysisResumeStore.updateLastFileMeta avoids rewriting the multi-MB Blob and app.js skips saveLastFile on restore` |
 | `tests/test-diff-features-auto-perf.mjs` | COMMON | 2026-12-31 | `AssertionError [ERR_ASSERTION]: groupByFeature on 60k strings took 633ms (expected < 500ms)` |

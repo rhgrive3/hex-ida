@@ -7,6 +7,7 @@ import { VirtualList, listRow, uiButton } from '../js/ui/primitives.js';
 import { openDataOrXrefTarget, safeNonNegativeBigInt, syncRouteNavigation } from '../js/ui/product-base.js';
 import { renderProductResultsRoute } from '../js/ui/product-results.js';
 import { installCanonicalProductEvidence } from '../js/ui/product-evidence-hardened.js';
+import { wrapHardenedRoutes } from '../js/ui/product-hardened.js';
 import { createAnalysisSnapshot } from '../js/analysis/query/snapshot.js';
 
 class MiniClassList {
@@ -374,6 +375,27 @@ test('[T3-03] safeNonNegativeBigInt rejects negative and blank/whitespace addres
   assert.equal(safeNonNegativeBigInt('not-an-addr'), null);
 });
 
+test('[T3-08] A string address with one reference opens the real referencing instruction', async () => {
+  const requests = [];
+  const routes = [];
+  const app = {
+    store: { get() { return null; } },
+    analysisQueries: {
+      async snapshot() { return { snapshotId: 'fixture' }; },
+      async xrefs(snapshot, address, page) {
+        requests.push([snapshot.snapshotId, address, page]);
+        return { value: [{ site: 0x1004n, caller: 0x1000n }], page: { next: null, total: 1 } };
+      },
+    },
+  };
+  const router = { navigate(path) { routes.push(path); return true; } };
+  assert.equal(await openDataOrXrefTarget(app, router, 'not an address'), false);
+  assert.deepEqual(requests, []);
+  assert.equal(await openDataOrXrefTarget(app, router, 0x2000n), true);
+  assert.deepEqual(requests, [['fixture', 0x2000n, { offset: 0, limit: 2 }]]);
+  assert.deepEqual(routes, ['/function/4096/pseudocode?addr=4100']);
+});
+
 test('[T3-05 & T3-06] VirtualList preserves button semantics via listitem wrapper and restores child button focus', () => {
   withFakeEnv(({ doc }) => {
     const items = Array.from({ length: 100 }, (_, i) => ({ id: i, title: `fn_${i}` }));
@@ -524,6 +546,74 @@ test('[T3-11, T3-12, T3-13] product-evidence-hardened guards unbound binary, inv
   });
 });
 
+test('[T3-17] Canonical strings disposes detached results before loading and after failure', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    const appEl = doc.createElement('div');
+    appEl.id = 'app';
+    const host = doc.createElement('main');
+    host.id = 'ui-route-host';
+    appEl.append(host);
+    doc.body.append(appEl);
+
+    const snapshot = createAnalysisSnapshot({ binaryId: 'strings-fixture', analysisEpoch: 1 });
+    const fixture = { fileInfo: { name: 'fixture' }, sliceIndex: 0, regions: [{ id: 'text', section: '__cstring', vmAddr: 0x1000n, size: 64n }] };
+    let deferSnapshot = false;
+    let failSnapshot;
+    const app = {
+      store: { get(key) { return fixture[key] ?? null; } },
+      backend: {
+        gen: 1,
+        strings() {
+          const reply = Promise.resolve({ complete: true, scannedBytes: 64, results: [{ addr: 0x1000n, text: 'alpha' }] });
+          reply.cancel = () => {};
+          return reply;
+        },
+      },
+      analysisQueries: {
+        async snapshot() {
+          if (deferSnapshot) return new Promise((_, reject) => { failSnapshot = reject; });
+          return snapshot;
+        },
+      },
+    };
+    const router = { current: null, onRoute() {}, navigate() { return true; } };
+    wrapHardenedRoutes(app, { router });
+    const view = router.onRoute({ route: { id: 'explorer' }, params: { scope: 'strings' }, query: new URLSearchParams() });
+    const waitFor = async (get, message) => {
+      for (let i = 0; i < 100; i++) {
+        const value = get();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail(message);
+    };
+    try {
+      const previous = await waitFor(() => host.querySelector('.ui-virtual-list'), 'initial string results are missing');
+      assert.equal(previous.listeners.get('scroll')?.length, 1);
+      const search = host.querySelector('.ui-search-field');
+      deferSnapshot = true;
+      search.value = 'alpha';
+      search.dispatchEvent({ type: 'input' });
+      await waitFor(() => failSnapshot, 'replacement query did not start');
+      assert.equal(previous.isConnected, false);
+      assert.equal(previous.listeners.get('scroll')?.length ?? 0, 0, 'the replaced list must dispose immediately, even while the query is pending');
+      failSnapshot(new Error('fixture search failure'));
+      await waitFor(() => host.querySelector('.ui-error-state'), 'search failure not shown');
+      assert.equal(previous.listeners.get('scroll')?.length ?? 0, 0);
+      assert.equal(host.querySelector('.ui-virtual-list'), null);
+
+      deferSnapshot = false;
+      search.dispatchEvent({ type: 'input' });
+      const current = await waitFor(() => host.querySelector('.ui-virtual-list'), 'rescanning did not recover');
+      assert.notEqual(current, previous);
+      assert.equal(current.listeners.get('scroll')?.length, 1);
+    } finally {
+      if (deferSnapshot) failSnapshot?.(new Error('fixture cleanup'));
+      view.dispose();
+    }
+  });
+});
+
 test('[T3-14] syncRouteNavigation marks user navigation for all hardened routes', () => {
   let marked = 0;
   const router = {
@@ -550,6 +640,11 @@ test('[T3-04, T3-07, T3-08, T3-11, T3-15, T3-16, T3-17] targeted source invarian
 
   // T3-07 & T3-08 & T3-11: product-hardened uses safeNonNegativeBigInt and checks overviewDisposed
   assert.ok(hardenedSrc.includes('const target = safeNonNegativeBigInt(claim.address);'));
+  // T3-15: rows may stay visible during debounce to avoid layout flashes,
+  // but old selection and activation must be invalidated on the new input.
+  assert.match(baseSrc, /input\.addEventListener\('input', \(\) => \{[\s\S]{0,700}markResultsStale\(\);/);
+  assert.match(baseSrc, /const markResultsStale = \(\) => \{[\s\S]{0,600}input\.removeAttribute\('aria-activedescendant'\);/);
+  assert.match(baseSrc, /if \(resultsAreStale\(\)\) \{\s*clearTimeout\(dropdownTimer\);\s*void refreshDropdown\(\);\s*return;/);
   // Strings now share the data/xref resolver. Keep the address guard at
   // the row boundary and check the actual fallback destination below.
   assert.ok(hardenedSrc.includes('const bigAddr = safeNonNegativeBigInt(item.addr);'));

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { moduleBoundaryPolicy, MODULE_BOUNDARY_POLICY_VERSION } from "./module-boundaries-policy.mjs";
 
 const REPOSITORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -110,7 +110,7 @@ export function validateModuleBoundaries(options = {}) {
   };
 }
 
-if (process.argv[1] && process.argv[1].endsWith("module-boundaries.mjs")) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   const isJson = process.argv.includes("--json");
   const noBaseline = process.argv.includes("--no-baseline");
   let root = "js";

@@ -71,6 +71,13 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
 
   HexArm64MemAccess mem;
   if (!structure_transfer(w) && hex_arm64_memory_access(w, &mem) && !mem.indexed && mem.has_disp) {
+    if (mem.atomic && mem.load && mem.mode == HEX_ARM64_MEM_MODE_POST) {
+      // HEX-AUDIT-R2-B-01: value shapes do not model an old base register and
+      // its updated version separately. Do not mistake writeback for a field offset.
+      forget(s, mem.reg);
+      forget(s, mem.base);
+      return false;
+    }
     const uint32_t base = mem.base, disp = static_cast<uint32_t>(mem.disp);
     if (mem.disp > s.span[base]) s.span[base] = disp;
     if (mem.pair && !mem.rmw) return false;

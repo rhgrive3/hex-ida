@@ -41,7 +41,7 @@ function createStrictMockOpfsRoot() {
           throw new TypeError(`Invalid OPFS file segment: ${name}`);
         }
         if (!files.has(name)) {
-          if (!create) throw new Error(`NotFoundError: ${name}`);
+          if (!create) throw new DOMException(name, 'NotFoundError');
           files.set(name, { data: new Uint8Array(0) });
         }
         const entry = files.get(name);

@@ -707,24 +707,26 @@ const FRAME = `<!doctype html><meta charset="utf-8">
     };
     worker.postMessage({ t: 'start' }, [control.port2]);
   };
-  const frameNonce = (() => {
-    try {
-      const b = new Uint8Array(16);
-      crypto.getRandomValues(b);
-      return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-    } catch {
-      return String(Math.random()).slice(2) + String(Date.now());
-    }
-  })();
   const parentOriginMeta = typeof document !== 'undefined' && document.querySelector
     ? document.querySelector('meta[name="hex-parent-origin"]')
     : null;
   const parentOriginAttr = parentOriginMeta ? parentOriginMeta.getAttribute('content') : '';
   const parentTargetOrigin = parentOriginAttr && parentOriginAttr !== 'null' ? parentOriginAttr : '*';
+  // R1-J-04: no handshake without secure random bytes; report only the
+  // fixed startup error, never open a control port on that path.
+  let frameNonce;
+  try {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    frameNonce = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  } catch {
+    parent.postMessage({ t: 'hexSandboxFrameError' }, parentTargetOrigin);
+    return;
+  }
   const onInit = (event) => {
     if (event.source !== undefined && event.source !== parent) return;
     if (parentTargetOrigin !== '*' && event.origin !== parentTargetOrigin) return;
-    if (event.data !== undefined && (!event.data || event.data.t !== 'init' || event.data.nonce !== frameNonce)) return;
+    if (event.data?.t !== 'init' || event.data.nonce !== frameNonce) return;
     const p = event.ports && event.ports[0];
     if (!p || port) return;
     if (typeof removeEventListener === 'function') removeEventListener('message', onInit);
@@ -1022,15 +1024,21 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
     }
 
     function onFrameReady(event) {
-      if (event.source !== frame.contentWindow || !event.data || event.data.t !== 'hexSandboxFrameReady') return;
+      if (event.source !== frame.contentWindow || !event.data) return;
       if (event.origin !== undefined && event.origin !== 'null') return;
-      const frameNonce = typeof event.data.nonce === 'string' && event.data.nonce.length >= 16 ? event.data.nonce : '';
+      if (event.data.t === 'hexSandboxFrameError') {
+        finish({ error: '安全な実行に必要な乱数を利用できませんでした。' });
+        return;
+      }
+      if (event.data.t !== 'hexSandboxFrameReady') return;
+      const frameNonce = event.data.nonce;
+      if (typeof frameNonce !== 'string' || !/^[0-9a-f]{32}$/.test(frameNonce)) return;
       window.removeEventListener('message', onFrameReady);
       // Security boundary: sandbox="allow-scripts" iframe has an opaque 'null' origin,
       // so '*' is required by the HTML spec for initial MessageChannel port2 handoff.
       // Authenticated via event.source === frame.contentWindow, opaque origin check,
       // and one-time frameNonce verified by the iframe before accepting port2.
-      const initPayload = frameNonce ? { t: 'init', nonce: frameNonce } : { t: 'init' };
+      const initPayload = { t: 'init', nonce: frameNonce };
       frame.contentWindow.postMessage(initPayload, '*', [channel.port2]);
     }
     window.addEventListener('message', onFrameReady);

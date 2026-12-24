@@ -1,3 +1,4 @@
+import { bindPopoverDialogFocus } from './dialog-focus.js';
 import { prettyName } from './symbol-label.js';
 /*
  * Track 10 (§9): Contextual Y-key / click Type-Edit Popover.
@@ -924,6 +925,11 @@ export function renderTypeEditPopover(controller, options = {}) {
 
   const root = el('div', 'hex-popover hex-type-edit-popover');
   root.setAttribute('role', 'dialog');
+  // R2-G-05: keep focus inside the dialog and restore its actual opener.
+  // Regression: tests/ui/accessibility.mjs.
+  const dialogFocus = bindPopoverDialogFocus(root, doc, {
+    signal, managedFocus: options.managedFocus, restoreFocus: options.restoreFocus,
+  });
   root.setAttribute('data-popover', 'type-edit');
   root.setAttribute('aria-label', pick('Cの型を編集', 'Edit C Type'));
 
@@ -1108,7 +1114,9 @@ export function renderTypeEditPopover(controller, options = {}) {
       wasOpen = false;
       notifyClosed();
     } else {
+      const shouldFocus = !wasOpen && snap.open;
       wasOpen = Boolean(snap.open);
+      if (shouldFocus) dialogFocus.open();
     }
   }
 
@@ -1132,8 +1140,9 @@ export function renderTypeEditPopover(controller, options = {}) {
     pendingDraft = null;
     unsubscribe();
     ac.abort();
-    root.remove?.();
+    dialogFocus.close();
   };
+  dialogFocus.open();
 
   return {
     element: root,

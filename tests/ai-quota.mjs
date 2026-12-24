@@ -171,9 +171,11 @@ try {
   assert.deepEqual(cfg.durable_objects?.bindings, [
     { name: 'AI_QUOTA', class_name: 'AIQuota' },
     { name: 'RUNTIME_BOOTSTRAP', class_name: 'RuntimeBootstrap' },
+    { name: 'OAUTH_START_RATE_LIMIT', class_name: 'OAuthStartRateLimit' },
   ]);
   assert.deepEqual(cfg.exports?.AIQuota, { type: 'durable-object', storage: 'sqlite' });
   assert.deepEqual(cfg.exports?.RuntimeBootstrap, { type: 'durable-object', storage: 'sqlite' });
+  assert.deepEqual(cfg.exports?.OAuthStartRateLimit, { type: 'durable-object', storage: 'sqlite' });
   const entry = fs.readFileSync(new URL('../worker-entry.js', import.meta.url), 'utf8');
   assert.match(entry, /extends DurableObject/);
   assert.match(entry, /storage\.get\(QUOTA_STATE_KEY\)/);

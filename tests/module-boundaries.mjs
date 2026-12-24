@@ -2,12 +2,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { scanModuleBoundaries, validateModuleBoundaries, extractLiteralImports } from "../tools/validation/module-boundaries.mjs";
 import { moduleBoundaryPolicy } from "../tools/validation/module-boundaries-policy.mjs";
 
 console.log("Testing Module Boundaries validator...");
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hex-mod-boundaries-test-"));
+
+const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+const fixtureRoot = path.relative(repoRoot, tempDir);
+// The validator uses logical repository paths for repo-local temp trees and
+// absolute paths for external ones; exercise both as the environment permits.
+const fixtureIsLocal = fixtureRoot !== ".." && !fixtureRoot.startsWith(".." + path.sep);
+const fixturePath = (file) => (fixtureIsLocal ? path.relative(repoRoot, file) : file).replace(/\\/g, "/");
 
 try {
   // Setup virtual js tree
@@ -80,8 +88,8 @@ try {
     baselineCommit: "test",
     violations: [
       {
-        importer: path.join(semDir, "bad-legacy.js").replace(/\\/g, "/"),
-        target: path.join(jsDir, "ir.js").replace(/\\/g, "/"),
+        importer: fixturePath(path.join(semDir, "bad-legacy.js")),
+        target: fixturePath(path.join(jsDir, "ir.js")),
         importerGroup: "canonical-semantics",
         targetGroup: "legacy-semantic-facade",
         rule: "canonical-semantics->legacy-semantic-facade",

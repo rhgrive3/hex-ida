@@ -643,7 +643,10 @@ export const MICROSOFT_VECTORCALL_ABI = new ABIPlugin({
     // Register identity is schema data: never stringify arrays/objects into
     // an argument-register token (#5718).
     const id = typeof reg === 'string' ? reg.toLowerCase() : '';
-    const vectorIndex = VECTOR_ARGUMENT_REGISTERS.indexOf(id);
+    // MS x64 __vectorcall accepts the same six argument lanes through either
+    // the XMM or YMM register view. Preserve the requested view for consumers.
+    const vectorLane = id.startsWith('ymm') ? 'xmm' + id.slice(3) : id;
+    const vectorIndex = VECTOR_ARGUMENT_REGISTERS.indexOf(vectorLane);
     if (vectorIndex >= 0) return { kind:'argument', reg:id, index:vectorIndex, abiClass:'fp-or-vector' };
     if (typeof reg !== 'string') return { kind:'incoming-register-state', reg:id };
     return MICROSOFT_X64_ABI.classifyEntryRegister(reg);

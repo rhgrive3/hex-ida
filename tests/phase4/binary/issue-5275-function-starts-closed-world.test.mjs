@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseMachO } from '../../../js/binary/macho.js';
+import { SparseByteBuffer } from '../../../js/binary/source-reader.js';
 
 // Issue #5275: an LC_FUNCTION_STARTS load command flips export-derived
 // function seeds into closed-world filtering even when the stream itself was
@@ -17,7 +18,7 @@ function uleb(value) {
 /* stream: uleb deltas (or raw bytes via rawBytes); fsSize forces the data
    command's declared size (0 = zero-size command). The image exports one
    executable function `foo` at 0x1008 that the stream does not recover. */
-function fixture(stream, { terminator = true, fsSize = null, rawBytes = false, limits = null, symbols = [] } = {}) {
+function fixture(stream, { terminator = true, fsSize = null, rawBytes = false, limits = null, symbols = [], split = null } = {}) {
   const bytes = new Uint8Array(0x400);
   const v = new DataView(bytes.buffer);
   const u32 = (o, x) => v.setUint32(o, x, true), i32 = (o, x) => v.setInt32(o, x, true);
@@ -63,7 +64,12 @@ function fixture(stream, { terminator = true, fsSize = null, rawBytes = false, l
       bytes[stroff + i * 12 + name.length] = 0;
     });
   }
-  return parseMachO(bytes, limits ? { metadataLimits: limits } : {});
+  const input = split == null ? bytes : new SparseByteBuffer(bytes.length);
+  if (input instanceof SparseByteBuffer) {
+    input.add(0, bytes.subarray(0, split));
+    input.add(split, bytes.subarray(split));
+  }
+  return parseMachO(input, limits ? { metadataLimits: limits } : {});
 }
 
 test('#5275 a complete stream keeps its authoritative closed-world contract', () => {
@@ -116,3 +122,21 @@ test('#5275 a partial stream does not double-seed a recovered address from symbo
 });
 
 console.log('issue #5275 function-starts closed-world gate regression: ok');
+
+
+// Normal width-boundary metadata: 64-bit deltas are distinguished from
+// larger encodings in resident, cached-span and crossing-span readers.
+for (const [mode, split] of [['resident', null], ['cached span', 0x300], ['crossing span', 0x306]]) {
+  test(`LC_FUNCTION_STARTS validates the unsigned 64-bit ULEB width (${mode})`, () => {
+    const u64Max = 0xffffffffffffffffn;
+    const normal = fixture([4n, u64Max], { split });
+    assert.equal(normal.metadata.functionStarts.partialReason, 'address-overflow',
+      'the encoding is valid, but adding it to the positive base exceeds address width');
+    const wide = fixture([4n, u64Max + 1n], { split });
+    assert.equal(wide.metadata.functionStarts.complete, false);
+    assert.equal(wide.metadata.functionStarts.partialReason, 'uleb-overflow');
+    assert.ok(wide.warnings.some((message) => /ULEB128 exceeds 64 bits @ 0x301/.test(message)));
+    assert.deepEqual(wide.functions.filter((f) => f.source === 'function_starts').map((f) => f.address), [0x1004n]);
+    assert.ok(wide.functions.some((f) => f.source === 'export'), 'valid prefix and independent evidence remain');
+  });
+}

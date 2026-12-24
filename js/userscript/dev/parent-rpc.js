@@ -128,8 +128,14 @@ export function createDevWorkerParentRpcClient({ port, timeoutMs = 60000 } = {})
     pending.delete(message.id);
     if (current.timer) clearTimeout(current.timer);
     current.detach?.();
-    if (message.kind === 'result') current.resolve(sanitize(message.result));
-    else current.reject(remoteError(message.error));
+    // Audit F-01: a rejected measurement (for example NaN) must settle the
+    // caller once its timer/abort handler are removed. Regression: tests/issue-5039-request-post-transport-failure.mjs.
+    try {
+      if (message.kind === 'result') current.resolve(sanitize(message.result));
+      else current.reject(remoteError(message.error));
+    } catch (error) {
+      current.reject(error);
+    }
   };
 
   const detachMessage = listen(port, onMessage);

@@ -288,7 +288,9 @@
    * LSE の opCode>=9 で非メモリ扱い＝KIND.OTHER を返し後続分類へ渡す）と
    * ビット単位で完全に一致する。
    */
-  function isLdapr(w) { return masked(w, 0x3fe0fc00) === 0x38a0c000; }
+  // HEX-AUDIT-R2-B-01: classic-worker mirror of arm64-insn-bits.js.
+  function isLdaprPostIndex(w) { return masked(w, 0xbffffc00) === 0x99c00800; }
+  function isLdapr(w) { return masked(w, 0x3ffffc00) === 0x38bfc000 || isLdaprPostIndex(w); }
   function isLdapurStlur(w) {
     if (masked(w, 0x3f200c00) !== 0x19000000) return false;
     const size = (w >>> 30) & 3;
@@ -340,13 +342,15 @@
   function memoryAccess(w) {
     if (isLdapr(w)) {
       const size = 1 << ((w >>> 30) & 3);
+      const post = isLdaprPostIndex(w);
+      const acquire = !post || rd(w) !== 31;
       return {
         load: true, store: false, atomic: true,
-        acquire: true, release: false, gpDest: true,
-        ordering: 'acquire', atomicOp: 'acquire-load',
+        acquire, release: false, gpDest: true,
+        ordering: acquire ? 'acquire' : 'relaxed', atomicOp: acquire ? 'acquire-load' : null,
         size, elementSize: size,
         signed: false, signExtendTo: null,
-        base: rn(w), reg: rd(w), disp: 0n, mode: 'offset',
+        base: rn(w), reg: rd(w), disp: post ? BigInt(size) : 0n, mode: post ? 'post' : 'offset',
       };
     }
     if (isLdapurStlur(w)) {

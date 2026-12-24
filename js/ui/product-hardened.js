@@ -873,12 +873,14 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     queryController = linkedController(signalOf(meta));
     const signal = queryController.signal;
     const filter = { text:search.value.trim() };
+    // T3-17: a failed/slow replacement must not leave a detached results list
+    // observing the old DOM. See tests/fe-sweep-r1-track-03.test.mjs.
+    virtual?.dispose(); virtual = null;
     host.replaceChildren(loadingState(text('文字列を検索しています…', 'Searching string artifact…')));
     try {
       const loadOpts = continueScan ? { signal, continueScan:true } : { signal };
       const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts));
       if (disposed || signal.aborted) return;
-      virtual?.dispose(); virtual = null;
       const items = result.value || [];
       const scanned = Number(result.status?.scannedRegions || 0);
       const total = Number(result.status?.totalRegions || 0);

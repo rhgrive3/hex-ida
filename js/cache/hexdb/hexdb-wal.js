@@ -266,9 +266,11 @@ export function buildWalOverlayIndex(entries) {
  *   }
  */
 export class HexDbWal {
-  constructor({ maxBytes = WAL_DEFAULT_MAX_BYTES, sink = null, initialLsn = 0 } = {}) {
+  constructor({ maxBytes = WAL_DEFAULT_MAX_BYTES, sink = null, initialLsn = 0, coalesceConsecutivePuts = false } = {}) {
     this.maxBytes = maxBytes;
     this._sink = sink;
+    this._coalesceConsecutivePuts = coalesceConsecutivePuts && !sink;
+    this._putTail = null;
     this._chunks = [];
     this._byteLength = 0;
     this._frameCount = 0;
@@ -306,6 +308,7 @@ export class HexDbWal {
   snapshotState() {
     return {
       chunkCount: this._chunks.length,
+      putTail: this._putTail,
       byteLength: this._byteLength,
       frameCount: this._frameCount,
       lastLsn: this._lastLsn,
@@ -322,7 +325,9 @@ export class HexDbWal {
       this._sink.truncate(snap.byteLength);
     } else {
       this._chunks.length = snap.chunkCount;
+      if (snap.putTail) this._chunks[snap.chunkCount - 1] = snap.putTail.frame;
     }
+    this._putTail = snap.putTail ?? null;
     this._byteLength = snap.byteLength;
     this._frameCount = snap.frameCount;
     this._lastLsn = snap.lastLsn;
@@ -332,14 +337,25 @@ export class HexDbWal {
   _appendFrame(op, shard, key, value, flags = 0) {
     const lsn = this._lastLsn + 1;
     const frame = encodeWalFrame({ lsn, op, shard, key, value, flags });
+    const tail = this._putTail;
+    const canCoalesce = this._coalesceConsecutivePuts && op === WAL_OP_PUT && flags === 0
+      && typeof shard === 'string' && typeof key === 'string';
+    // R1-H-001: one adjacent overwrite has no intermediate replay observer.
+    // Keep the new LSN and unchanged HDB1/WAL format; never merge across a
+    // different key, tombstone or checkpoint marker.
+    const replaced = canCoalesce && tail && tail.shard === shard && tail.key === key;
     if (this._sink?.append) {
       this._sink.append(frame);
+    } else if (replaced) {
+      this._chunks[this._chunks.length - 1] = frame;
+      this._byteLength -= tail.frame.byteLength;
     } else {
       this._chunks.push(frame);
     }
+    this._putTail = canCoalesce ? { shard, key, frame } : null;
     this._lastLsn = lsn;
     this._byteLength += frame.byteLength;
-    this._frameCount += 1;
+    if (!replaced) this._frameCount += 1;
     if (op === WAL_OP_CHECKPOINT) {
       this._lastCheckpointLsn = lsn;
     }
@@ -359,6 +375,18 @@ export class HexDbWal {
   }
 
   /**
+   * IndexedDB can write complete frames by record instead of flattening an
+   * unchanged prefix. A snapshot lives until the next successful transaction.
+   * Appends can only replace its final chunk (adjacent same-key PUT coalescing).
+   */
+  chunksChangedSince(previous) {
+    if (this._sink) throw new Error('HEXDB_WAL_CHUNKS_REQUIRE_MEMORY');
+    let start = previous?.chunkCount ?? 0;
+    if (previous?.putTail && this._chunks[start - 1] !== previous.putTail.frame) start -= 1;
+    return { start, chunks: this._chunks.slice(start) };
+  }
+
+  /**
    * Return the complete raw WAL bytes currently buffered or stored in the sink.
    */
   exportBytes() {
@@ -375,23 +403,30 @@ export class HexDbWal {
   replay(rawBytes = null, opts = null) {
     const source = rawBytes != null ? toUint8Array(rawBytes) : this.exportBytes();
     const result = decodeWalStream(source);
-    const totalValidFrames = result.entries.length;
-
-    if (result.lastValidLsn > this._lastLsn) {
-      this._lastLsn = result.lastValidLsn;
-    }
-    for (let i = 0; i < totalValidFrames; i++) {
-      if (result.entries[i].op === WAL_OP_CHECKPOINT) {
-        this._lastCheckpointLsn = result.entries[i].lsn;
-      }
-    }
-
+    const allEntries = result.entries;
+    const totalValidFrames = allEntries.length;
     const rawMin = opts?.minLsnExclusive;
     if (typeof rawMin === 'number' && !Number.isNaN(rawMin) && rawMin >= 0) {
       result.entries = result.entries.filter((e) => e.lsn > rawMin);
     }
 
+    // R1-H-006: caller-supplied bytes are an inspection when a persistent sink
+    // is attached. Do not truncate its unrelated tail or seed its live LSN.
+    if (rawBytes != null && this._sink) return result;
+    if (rawBytes != null) this._putTail = null;
+
+
+    if (result.lastValidLsn > this._lastLsn) {
+      this._lastLsn = result.lastValidLsn;
+    }
+    for (let i = 0; i < totalValidFrames; i++) {
+      if (allEntries[i].op === WAL_OP_CHECKPOINT) {
+        this._lastCheckpointLsn = allEntries[i].lsn;
+      }
+    }
+
     if (result.corruptFrames > 0) {
+      this._putTail = null;
       const validSlice = source.slice(0, result.validBytes);
       if (this._sink?.truncate) {
         this._sink.truncate(result.validBytes);
@@ -508,6 +543,7 @@ export class HexDbWal {
       this._chunks = buf.byteLength > 0 ? [buf] : [];
     }
 
+    this._putTail = null;
     this._byteLength = buf.byteLength;
     this._frameCount = built.frameCount;
     this._lastLsn = built.lastLsn;

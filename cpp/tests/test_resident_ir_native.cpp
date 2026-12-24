@@ -399,6 +399,18 @@ static void test_intersect_idom_guarded_catches_malformed_chains() {
     assert(intersect_idom_guarded(0, 0, 1, idom, nullptr) == -1);
   }
 
+  // R1-C-004: an increasing (or equal) rank on an idom edge is malformed
+  // even if following the rest of the chain would converge to the root.
+  {
+    const int32_t increasing_rank[] = {0, 1, 2};
+    const int32_t same_rank[] = {0, 1, 1};
+    const int32_t idom[] = {0, 2, 0};  // node 1 climbs to a non-decreasing rank
+    assert(intersect_idom_guarded(1, 0, 3, idom, increasing_rank) == -1);
+    assert(intersect_idom_guarded(0, 1, 3, idom, increasing_rank) == -1);
+    assert(intersect_idom_guarded(1, 0, 3, idom, same_rank) == -1);
+    assert(intersect_idom_guarded(0, 1, 3, idom, same_rank) == -1);
+  }
+
   // 7. Valid converging dominator tree returns exact LCA.
   {
     // Tree: 0 -> 1 -> 2, 1 -> 3

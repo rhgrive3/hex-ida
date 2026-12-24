@@ -27,7 +27,7 @@ import {
   OPFS_WAL_FILENAME,
 } from '../js/cache/hexdb/hexdb-opfs.js';
 
-import { HexDbIdbBackend } from '../js/cache/hexdb/hexdb-idb.js';
+import { HexDbIdbBackend, IDB_STORE_WAL } from '../js/cache/hexdb/hexdb-idb.js';
 
 import {
   HexDbConverger,
@@ -99,7 +99,7 @@ function createMockOpfsRoot({ onOp = null, failQuotaOnWrite = false } = {}) {
       },
       async getFileHandle(name, { create = false } = {}) {
         if (!files.has(name)) {
-          if (!create) throw new Error(`NotFoundError: ${name}`);
+          if (!create) throw new DOMException(name, 'NotFoundError');
           files.set(name, { data: new Uint8Array(0) });
         }
         const entry = files.get(name);
@@ -175,7 +175,7 @@ function createMockOpfsRoot({ onOp = null, failQuotaOnWrite = false } = {}) {
   return makeDir('');
 }
 
-function createMockIndexedDB({ failQuotaCount = 0, failOnStore = null } = {}) {
+function createMockIndexedDB({ failQuotaCount = 0, failOnStore = null, onWalPut = null } = {}) {
   const databases = new Map();
   let quotaRemainingFailures = failQuotaCount;
   let activeFailStore = failOnStore;
@@ -257,6 +257,7 @@ function createMockIndexedDB({ failQuotaCount = 0, failOnStore = null } = {}) {
                     failTx(err);
                     return { onsuccess: null, onerror: null };
                   }
+                  if (storeName === IDB_STORE_WAL) onWalPut?.(record);
                   const key = record[st.keyPath];
                   const cloned = structuredClone(record);
                   pendingWrites.push(() => st.data.set(key, cloned));
@@ -361,6 +362,7 @@ function createMockWorkerPair(host, { delayMs = 0 } = {}) {
 
 // ---------------------------------------------------------------------------
 // Test Runner
+
 // ---------------------------------------------------------------------------
 
 const tests = [];
@@ -438,6 +440,27 @@ test('WAL: corrupt-frame CRC32 mismatch and torn-tail crash recovery', () => {
   assert.equal(resB.truncatedTail, true);
   assert.equal(resB.corruptFrames, 1);
   assert.equal(walRecoverB.byteLength, validBytes.byteLength);
+});
+
+test('R1-H-006: inspecting other WAL bytes cannot truncate or reseed the live sink', () => {
+  let storage = new Uint8Array(0);
+  const wal = new HexDbWal({ sink: {
+    append(frame) { const next = new Uint8Array(storage.length + frame.length); next.set(storage); next.set(frame, storage.length); storage = next; },
+    readAll() { return storage; },
+    truncate(size) { storage = storage.slice(0, size); },
+  } });
+  wal.appendPut('shard', 'persisted', ENC.encode('one'));
+  const before = storage.slice();
+  const external = encodeWalFrame({ lsn: 77, op: WAL_OP_PUT, shard: 'other', key: 'inspect', value: 'two' });
+  const torn = new Uint8Array(external.length + 2);
+  torn.set(external);
+  const result = wal.replay(torn);
+  assert.equal(result.entries[0].key, 'inspect');
+  assert.equal(result.corruptFrames, 1);
+  assert.deepEqual(storage, before);
+  assert.equal(wal.lastLsn, 1);
+  assert.equal(wal.appendPut('shard', 'later', ENC.encode('continues')).lsn, 2);
+  assert.equal(wal.replay().entries.length, 2);
 });
 
 test('WAL: checkpoint compaction builds single buffer before writing and preserves monotonic LSN', () => {
@@ -602,6 +625,66 @@ test('IdbBackend: CRUD, WAL crash recovery, checkpoint, and QuotaExceededError p
   await qStore.close();
 });
 
+test('R1-H-001: IDB replaces only the adjacent same-key PUT tail and preserves recovery', async () => {
+  const lengths = [];
+  const factory = createMockIndexedDB({ onWalPut: (record) => lengths.push(record.bytes.byteLength) });
+  const opts = { indexedDB: factory, binaryKey: 'same-key-idb' };
+  let db = new HexDbIdbBackend(opts);
+  await db.open();
+  for (let i = 1; i <= 50; i++) {
+    assert.equal((await db.put('session_state', 'sample', new Uint8Array(100).fill(i))).lsn, i);
+  }
+  assert.equal(lengths.length, 50);
+  console.log('IDB repeated overwrite WAL record payload bytes:', lengths.reduce((a, b) => a + b, 0));
+  assert.equal(lengths.reduce((a, b) => a + b, 0), 7350);
+  factory.setFailOnStore(IDB_STORE_WAL);
+  await assert.rejects(() => db.batch([
+    { op: 'put', shard: 'session_state', key: 'sample', value: 'discard this' },
+    { op: 'put', shard: 'session_state', key: 'sample', value: 'discard this too' },
+  ]), /Simulated tx failure/);
+  factory.setFailOnStore(null);
+  assert.equal((await db.get('session_state', 'sample'))[0], 50);
+  assert.equal((await db.stats()).walLsn, 50);
+  assert.equal((await db.put('session_state', 'sample', 'kept')).lsn, 51);
+  await db.close();
+  db = new HexDbIdbBackend(opts);
+  const open = await db.open();
+  assert.equal(open.lastLsn, 51);
+  assert.equal(DEC.decode(await db.get('session_state', 'sample')), 'kept');
+  await db.batch([
+    { op: 'put', shard: 'session_state', key: 'other!', value: 'stay' },
+    { op: 'del', shard: 'session_state', key: 'sample' },
+    { op: 'put', shard: 'session_state', key: 'sample', value: 'restored' },
+  ]);
+  assert.deepEqual(await db.listKeys('session_state'), ['other!', 'sample']);
+  await db.close();
+  db = new HexDbIdbBackend(opts);
+  await db.open();
+  assert.deepEqual(await db.listKeys('session_state'), ['other!', 'sample']);
+  assert.equal(DEC.decode(await db.get('session_state', 'sample')), 'restored');
+  await db.del('session_state', 'sample');
+  await db.checkpoint();
+  await db.close();
+  db = new HexDbIdbBackend(opts);
+  await db.open();
+  assert.equal(await db.get('session_state', 'sample'), null);
+  assert.equal(DEC.decode(await db.get('session_state', 'other!')), 'stay');
+  await db.close();
+});
+
+test('R1-H-001: unique keys retain the previous WAL stream byte count', async () => {
+  const lengths = [];
+  const factory = createMockIndexedDB({ onWalPut: (record) => lengths.push(record.bytes.byteLength) });
+  const db = new HexDbIdbBackend({ indexedDB: factory });
+  await db.open();
+  for (let i = 0; i < 50; i++) {
+    await db.put('session_state', `f${String(i).padStart(5, '0')}`, new Uint8Array(100));
+  }
+  assert.equal(lengths.reduce((a, b) => a + b, 0), 187425);
+  assert.equal((await db.stats()).entryCount, 50);
+  await db.close();
+});
+
 test('IdbBackend Regression: tx failure preserves WAL/dirtyKeys, 4MiB pre-check, and unrecoverable quota rollback', async () => {
   const mockIdb = createMockIndexedDB();
   const store = new HexDbIdbBackend({ indexedDB: mockIdb, binaryKey: 'idb_reg', shardMaxBytes: 128 });
@@ -643,6 +726,89 @@ test('IdbBackend Regression: tx failure preserves WAL/dirtyKeys, 4MiB pre-check,
   assert.equal((await store.stats()).walLsn, beforeRollbackLsn);
   mockIdb.setQuotaFailures(0);
   await store.close();
+});
+
+test('R1-H-002: IDB puts no longer re-encode every existing shard key', async () => {
+  const db = new HexDbIdbBackend({ indexedDB: createMockIndexedDB() });
+  await db.open();
+  const encode = TextEncoder.prototype.encode;
+  let calls = 0;
+  TextEncoder.prototype.encode = function (input) {
+    if (input === 's' || /^r4-\d+$/.test(String(input))) calls += 1;
+    return encode.call(this, input);
+  };
+  try {
+    const value = new Uint8Array([0, 1, 2]);
+    for (let i = 0; i < 100; i++) await db.put('s', 'r4-' + i, value);
+    // Each write encodes its own key for admission and its key/shard for WAL.
+    assert.equal(calls, 300);
+    assert.equal((await db.stats()).totalBytes, 300);
+  } finally {
+    TextEncoder.prototype.encode = encode;
+    await db.close();
+  }
+});
+
+test('R1-H-002: IDB admission stays byte-exact for UTF-8, mixed batches, rollback, and replay', async () => {
+  const factory = createMockIndexedDB();
+  const opts = { indexedDB: factory, shardMaxBytes: 110, binaryKey: 'idb-size' };
+  let db = new HexDbIdbBackend(opts);
+  await db.open();
+  const isOverflow = err => err.code === 'HEXDB_SHARD_OVERFLOW';
+  await db.put('s', '旧☃', new Uint8Array(20)); // 68 + 8 + 6 + 20 = 102.
+  await assert.rejects(() => db.put('s', 'x', new Uint8Array(0)), isOverflow);
+  await db.batch([
+    { op: 'put', shard: 's', key: 'x', value: new Uint8Array(15) },
+    { op: 'del', shard: 's', key: '旧☃' },
+    { op: 'put', shard: 's', key: 'x', value: new Uint8Array(0) },
+  ]);
+  assert.equal((await db.stats()).totalBytes, 0);
+  assert.notEqual(await db.get('s', 'x'), null, 'a zero-byte value still contributes its key overhead');
+  await db.put('s', '🍎', new Uint8Array(21)); // 68 + 9 + 12 + 21 = 110.
+  await assert.rejects(() => db.put('s', '🍎', new Uint8Array(22)), isOverflow);
+  factory.setFailOnStore(IDB_STORE_WAL);
+  await assert.rejects(() => db.del('s', 'x'), /Simulated tx failure/);
+  factory.setFailOnStore(null);
+  assert.equal((await db.stats()).totalBytes, 21);
+  await assert.rejects(() => db.put('s', '🍎', new Uint8Array(22)), isOverflow);
+  await db.close();
+  db = new HexDbIdbBackend(opts);
+  await db.open();
+  await assert.rejects(() => db.put('s', '🍎', new Uint8Array(22)), isOverflow);
+  await db.del('s', 'x');
+  await db.put('s', '🍎', new Uint8Array(30)); // 68 + 12 + 30 = 110.
+  await db.checkpoint();
+  await db.close();
+  db = new HexDbIdbBackend(opts);
+  await db.open();
+  await assert.rejects(() => db.put('s', '🍎', new Uint8Array(31)), isOverflow);
+  assert.equal((await db.stats()).totalBytes, 30);
+  await db.del('s', '🍎');
+  await db.put('s', '', new Uint8Array(34)); // 68 + 8 + 0 + 34 = 110.
+  assert.equal((await db.stats()).totalBytes, 34);
+  await db.close();
+});
+
+test('R1-H-002: IDB admission and value bytes track a durable eviction even when quota retry fails', async () => {
+  const factory = createMockIndexedDB();
+  const opts = { indexedDB: factory, shardMaxBytes: 110, binaryKey: 'idb-size-eviction' };
+  const db = new HexDbIdbBackend(opts);
+  await db.open();
+  await db.put('cache', 'evict', new Uint8Array(29)); // fills cache shard.
+  await db.put('session_state', 'keep', new Uint8Array(20));
+  factory.setQuotaFailures(2);
+  await assert.rejects(() => db.put('session_state', 'n', new Uint8Array(0)), e => e.code === 'HEXDB_QUOTA_EXCEEDED');
+  assert.equal(await db.get('cache', 'evict'), null);
+  assert.equal(await db.get('session_state', 'n'), null);
+  assert.equal((await db.stats()).totalBytes, 20);
+  await db.put('cache', 'a', new Uint8Array(33));
+  assert.equal((await db.stats()).totalBytes, 53);
+  await db.close();
+  await db.open();
+  assert.equal(await db.get('cache', 'evict'), null);
+  assert.equal((await db.get('cache', 'a')).byteLength, 33);
+  assert.equal((await db.stats()).totalBytes, 53);
+  await db.close();
 });
 
 // ===========================================================================
@@ -748,6 +914,189 @@ test('OpfsBackend Regression: A/B fallback, 4MiB pre-check before WAL append, an
     (err) => err.code === 'HEXDB_QUOTA_EXCEEDED'
   );
   await opfsQuota.close();
+});
+
+test('R1-H-004: OPFS reopen probes only existing shard files', async () => {
+  const rootDir = createMockOpfsRoot();
+  const opfs = new HexDbOpfsBackend({ rootDir });
+  await opfs.open();
+  await opfs.put('first', 'keep', ENC.encode('data'));
+  await opfs.checkpoint();
+  const dir = opfs._storeDir;
+  const before = [...dir.files.keys()].sort();
+  await opfs.close();
+  const handlesOpened = rootDir.syncOpenCount;
+  await opfs.open();
+  assert.equal(DEC.decode(await opfs.get('first', 'keep')), 'data');
+  assert.deepEqual([...dir.files.keys()].sort(), before);
+  assert.equal(rootDir.syncOpenCount - handlesOpened, before.length);
+  await opfs.close();
+});
+
+test('R1-H-005: a checkpoint interrupted after an unchanged generation keeps the last published shard', async () => {
+  let fail = false;
+  const error = Error('checkpoint slot temporarily unavailable');
+  const rootDir = createMockOpfsRoot({ onOp: (e) => {
+    if (fail && e.op === 'write' && e.file === OPFS_CHECKPOINT_FILENAME) throw error;
+  } });
+  const db = new HexDbOpfsBackend({ rootDir });
+  await db.open();
+  await db.put('first', 'keep', ENC.encode('older durable value'));
+  await db.checkpoint();
+  await db.put('second', 'keep', ENC.encode('other shard'));
+  await db.checkpoint();
+  await db.put('first', 'after', ENC.encode('still in the WAL'));
+  fail = true;
+  await assert.rejects(() => db.checkpoint(), (err) => err === error);
+  await db.close();
+  fail = false;
+  await db.open();
+  assert.equal(DEC.decode(await db.get('first', 'keep')), 'older durable value');
+  assert.equal(DEC.decode(await db.get('first', 'after')), 'still in the WAL');
+  assert.equal(DEC.decode(await db.get('second', 'keep')), 'other shard');
+  await db.close();
+});
+
+test('R1-H-005: partially replaced WAL must finish compaction before accepting further writes', async () => {
+  let fail = false;
+  const error = Error('WAL truncate temporarily unavailable');
+  const rootDir = createMockOpfsRoot({ onOp: (e) => {
+    if (fail && e.op === 'truncate' && e.file === OPFS_WAL_FILENAME) throw error;
+  } });
+  const db = new HexDbOpfsBackend({ rootDir });
+  await db.open();
+  await db.put('s', 'keep', ENC.encode('durable'));
+  fail = true;
+  await assert.rejects(() => db.checkpoint(), (err) => err === error);
+  assert.equal((await db.stats()).checkpointLsn, 1);
+  await assert.rejects(() => db.put('s', 'blocked', ENC.encode('no')), (err) => err === error);
+  assert.equal(await db.get('s', 'blocked'), null);
+  fail = false;
+  const next = await db.put('s', 'after', ENC.encode('new'));
+  assert.equal(next.lsn, 3, 'retry must complete the existing checkpoint marker, then append');
+  await db.close();
+  const info = await db.open();
+  assert.equal(info.corruptWalFrames, 0);
+  assert.equal(DEC.decode(await db.get('s', 'keep')), 'durable');
+  assert.equal(DEC.decode(await db.get('s', 'after')), 'new');
+  assert.equal(await db.get('s', 'blocked'), null);
+  await db.close();
+});
+
+test('R1-H-005: failed checkpoint-slot flush retries the same snapshot without rewriting shards', async () => {
+  let fail = false;
+  const writes = [];
+  const error = Error('checkpoint flush temporarily unavailable');
+  const rootDir = createMockOpfsRoot({ onOp: (e) => {
+    if (e.op === 'write') writes.push(e.file);
+    if (fail && e.op === 'flush' && e.file === OPFS_CHECKPOINT_FILENAME) throw error;
+  } });
+  const db = new HexDbOpfsBackend({ rootDir });
+  await db.open();
+  await db.put('s', 'keep', ENC.encode('durable'));
+  fail = true;
+  await assert.rejects(() => db.checkpoint(), (err) => err === error);
+  // The new slot bytes were already written. Reuse the identical candidate,
+  // not a new WAL/shard snapshot, until its flush is confirmed.
+  writes.length = 0;
+  await assert.rejects(() => db.del('s', 'keep'), (err) => err === error);
+  assert.deepEqual(writes, [OPFS_CHECKPOINT_FILENAME]);
+  assert.equal(DEC.decode(await db.get('s', 'keep')), 'durable');
+  fail = false;
+  assert.equal((await db.del('s', 'keep')).lsn, 3);
+  await db.close();
+  const info = await db.open();
+  assert.equal(info.corruptWalFrames, 0);
+  assert.equal(await db.get('s', 'keep'), null);
+  await db.close();
+});
+
+for (const method of ['put', 'del', 'batch']) {
+  test(`R1-H-005: RPC ${method} marks a postcommit failure and fences further writes`, async () => {
+    let fail = false;
+    const error = Error('injected checkpoint shard write failure');
+    const rootDir = createMockOpfsRoot({ onOp: (op) => {
+      if (fail && op.op === 'write' && op.file !== OPFS_WAL_FILENAME
+          && op.file !== OPFS_CHECKPOINT_FILENAME) throw error;
+    } });
+    const host = new HexDbWorkerHost({ opfsRoot: rootDir });
+    const client = new HexDbClient({ host });
+    try {
+      const options = { preferredTier: 'opfs', strictTier: true, binaryKey: `audit-postcommit-${method}`, walMaxBytes: 1024 };
+      assert.equal((await client.open(options)).tier, 'opfs');
+      const seed = await client.batch([
+        { op: 'put', shard: 's', key: 'seed', value: ENC.encode('before') },
+        { op: 'put', shard: 's', key: 'keep', value: ENC.encode('always') },
+      ]);
+      host.backend._wal.maxBytes = 1;
+      fail = true;
+      const mutate = method === 'put' ? () => client.put('s', 'first', ENC.encode('one'))
+        : method === 'del' ? () => client.del('s', 'seed')
+          : () => client.batch([{ op: 'put', shard: 's', key: 'first', value: ENC.encode('one') },
+            { op: 'del', shard: 's', key: 'seed' }]);
+      const committedLsn = seed.lsn + (method === 'batch' ? 2 : 1);
+      await assert.rejects(mutate, err => err.message === error.message && err.code === 'HEXDB_ERROR'
+        && err.committed === true && err.committedLsn === committedLsn);
+      if (method !== 'del') assert.equal(DEC.decode(await client.get('s', 'first')), 'one');
+      if (method !== 'put') assert.equal(await client.get('s', 'seed'), null);
+      const before = await client.stats();
+      await assert.rejects(() => client.put('s', 'later', ENC.encode('two')),
+        err => err.message === error.message && err.committed === undefined);
+      assert.equal(await client.get('s', 'later'), null);
+      assert.equal((await client.stats()).walLsn, before.walLsn);
+      assert.equal((await client.stats()).walBytes, before.walBytes);
+
+      // Reopen the real WAL path while checkpoint writes still fail. Recovery
+      // must retain the prior commit and avoid appending another mutation.
+      await client.close();
+      await client.open({ ...options, walMaxBytes: 1 });
+      await assert.rejects(() => client.put('s', 'later', ENC.encode('two')),
+        err => err.message === error.message && err.committed === undefined);
+      assert.equal(await client.get('s', 'later'), null);
+      fail = false;
+      const after = await client.put('s', 'later', ENC.encode('two'));
+      assert.equal(after.lsn, committedLsn + 2, 'retry creates one checkpoint marker before accepting the next write');
+      await client.close();
+      await client.open(options);
+      assert.equal(DEC.decode(await client.get('s', 'later')), 'two');
+      if (method !== 'del') assert.equal(DEC.decode(await client.get('s', 'first')), 'one');
+      if (method !== 'put') assert.equal(await client.get('s', 'seed'), null);
+    } finally { await client.dispose(); }
+  });
+}
+
+test('R1-H-002: OPFS admission reuses shard size without re-encoding existing UTF-8 keys', async () => {
+  const rootDir = createMockOpfsRoot();
+  const db = new HexDbOpfsBackend({ rootDir, shardMaxBytes: 128 });
+  await db.open();
+  await db.put('s', 'keep☃', new Uint8Array(20));
+  await db.checkpoint();
+  await db.close();
+  await db.open();
+  let reencoded = 0;
+  const originalEncode = TextEncoder.prototype.encode;
+  TextEncoder.prototype.encode = function (input) {
+    if (input === 'keep☃') reencoded += 1;
+    return originalEncode.call(this, input);
+  };
+  try {
+    // 68B header/count + (8+7+20) + (8+5+20) = 136B exceeds 128B.
+    await assert.rejects(
+      () => db.put('s', 'other', new Uint8Array(20)),
+      (error) => error.code === 'HEXDB_SHARD_OVERFLOW',
+    );
+  } finally {
+    TextEncoder.prototype.encode = originalEncode;
+  }
+  assert.equal(reencoded, 0);
+  assert.equal(await db.get('s', 'other'), null);
+  await db.batch([
+    { op: 'put', shard: 's', key: 'other', value: new Uint8Array(20) },
+    { op: 'del', shard: 's', key: 'keep☃' },
+  ]);
+  assert.equal(await db.get('s', 'keep☃'), null);
+  assert.equal((await db.get('s', 'other')).byteLength, 20);
+  await db.close();
 });
 
 // ===========================================================================
@@ -1128,6 +1477,46 @@ test('Characterization: emergency zero-byte eviction clears zero-length entries'
   assert.equal(db.evictToBytes(0),2);
   assert.equal(await db.get('func_table','nonempty'),null);
   assert.equal(await db.get('func_table','empty'),null);
+  const stats = await db.stats();
+  assert.equal(stats.walBytes, 0, 'R1-H-008: zero-target eviction also drops retained WAL payloads');
+  assert.ok((await db.put('func_table', 'next', new Uint8Array([3]))).lsn > stats.walLsn);
+  await db.close();
+});
+
+test('R1-H-008: host memory pressure accounts for freed WAL bytes immediately', async () => {
+  const budget = new MemoryBudget({ profile: 'mobile', softCapBytes: 300, hardCapBytes: 400, emergencyCapBytes: 500 });
+  const host = new HexDbWorkerHost({ env: {}, memoryBudget: budget });
+  await host.dispatch('open', { binaryKey: 'pressure-test' });
+  await host.dispatch('put', { shard: 's', key: 'item', value: new Uint8Array(20) });
+  assert.ok(budget.getCategoryBytes(MEMORY_CATEGORY_HEXDB) > 20);
+  budget.setUsage(MEMORY_CATEGORY_WASM, 501);
+  assert.equal(budget.getCategoryBytes(MEMORY_CATEGORY_HEXDB), 0);
+  assert.equal((await host.backend.stats()).walBytes, 0);
+  await host.dispose();
+});
+
+test('#10174: reject an uncheckpointable shard list before WAL commit and permit legacy recovery', async () => {
+  const rootDir = createMockOpfsRoot();
+  const db = new HexDbOpfsBackend({ rootDir, binaryKey: 'recover', walMaxBytes: 1 << 20 });
+  await db.open();
+  const names = Array.from({ length: 66 }, (_, i) => 's' + String(i).padStart(63, '0'));
+  const ops = names.map(shard => ({ op: 'put', shard, key: 'k', value: ENC.encode('v') }));
+  await assert.rejects(db.batch(ops), { code: 'HEXDB_CHECKPOINT_META_OVERFLOW' });
+  assert.equal((await db.stats()).walLsn, 0);
+  // Simulate old writers which accepted too many shard names before compaction.
+  for (const item of ops) db._wal.appendPut(item.shard, item.key, item.value);
+  await db.close();
+  const legacy = new HexDbOpfsBackend({ rootDir, binaryKey: 'recover', walMaxBytes: 1 });
+  await legacy.open();
+  assert.equal(DEC.decode(await legacy.get(names[0], 'k')), 'v');
+  await assert.rejects(legacy.put('new', 'k', ENC.encode('x')), { code: 'HEXDB_CHECKPOINT_META_OVERFLOW' });
+  assert.equal((await legacy.del(names[0], 'k')).deleted, true);
+  await legacy.batch(names.slice(1, 16).map(shard => ({ op: 'del', shard, key: 'k' })));
+  await legacy.checkpoint();
+  await legacy.close();
+  await db.open();
+  assert.equal(await db.get(names[0], 'k'), null);
+  assert.equal(DEC.decode(await db.get(names[16], 'k')), 'v');
   await db.close();
 });
 

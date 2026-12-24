@@ -4,6 +4,7 @@ import { AuthRepository } from './repository.js';
 import { mintAICapability } from './ai-capability.js';
 import { ADMIN_HTML, ADMIN_CSS } from './admin-site.js';
 import { authorizationUrl, completionPage, fetchDiscordIdentity, oauthConfig } from './oauth.js';
+import { checkDistributedOAuthStartRateLimit, OAUTH_START_MAX_REQUESTS, OAUTH_START_WINDOW_MS } from './oauth-start-rate-limit.js';
 import { AuthError, SESSION_COOKIE, OAUTH_COOKIE, SESSION_TTL_MS, TRANSACTION_TTL_MS, PROOF_TTL_MS, SECRET_RE, cookie, cookieValue, deriveSecret, discordId, equalHash, hash, headers, json, objectShape, randomSecret, readJson, requireMethod, requireSameOrigin, secret } from './primitives.js';
 
 const RETURN_PATHS = new Set(['/', '/admin/']);
@@ -11,15 +12,17 @@ const ADMIN_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; conn
 export function isAuthRoute(path) {
   return path === '/auth' || path.startsWith('/auth/') || path === '/admin' || path.startsWith('/admin/') || path === '/api/auth' || path.startsWith('/api/auth/') || path === '/api/admin' || path.startsWith('/api/admin/') || path === '/_privileged' || path.startsWith('/_privileged/');
 }
-const DEFAULT_OAUTH_START_RATE_LIMIT = Object.freeze({ windowMs: 60_000, maxRequests: 30, maxEntries: 2048 });
-export function createAuthHandler({ privileged = null, aiCapability = null, fetchRef = (...args) => fetch(...args), now = Date.now, discordTimeoutMs = 8000, oauthStartRateLimit = null } = {}) {
+const LOCAL_OAUTH_START_RATE_LIMIT = Object.freeze({ windowMs: OAUTH_START_WINDOW_MS, maxRequests: OAUTH_START_MAX_REQUESTS, maxEntries: 2048 });
+export function createAuthHandler({ privileged = null, aiCapability = null, fetchRef = (...args) => fetch(...args), now = Date.now, discordTimeoutMs = 8000, oauthStartRateLimit = null, requireDistributedOAuthStartLimit = false } = {}) {
   const rateLimit = {
-    windowMs: Math.max(1, Math.floor(Number(oauthStartRateLimit?.windowMs) || DEFAULT_OAUTH_START_RATE_LIMIT.windowMs)),
-    maxRequests: Math.max(1, Math.floor(Number(oauthStartRateLimit?.maxRequests) || DEFAULT_OAUTH_START_RATE_LIMIT.maxRequests)),
-    maxEntries: Math.max(1, Math.floor(Number(oauthStartRateLimit?.maxEntries) || DEFAULT_OAUTH_START_RATE_LIMIT.maxEntries)),
+    windowMs: Math.max(1, Math.floor(Number(oauthStartRateLimit?.windowMs) || LOCAL_OAUTH_START_RATE_LIMIT.windowMs)),
+    maxRequests: Math.max(1, Math.floor(Number(oauthStartRateLimit?.maxRequests) || LOCAL_OAUTH_START_RATE_LIMIT.maxRequests)),
+    maxEntries: Math.max(1, Math.floor(Number(oauthStartRateLimit?.maxEntries) || LOCAL_OAUTH_START_RATE_LIMIT.maxEntries)),
   };
   const oauthStartBuckets = new Map();
-  const checkOAuthStartRateLimit = (request) => {
+  // Direct non-Cloudflare harnesses can use the deterministic local limiter.
+  // The deployed Worker always requires the shared Durable Object.
+  const checkLocalOAuthStartRateLimit = (request) => {
     const ip = request.headers.get('cf-connecting-ip')?.trim();
     if (!ip) return null;
     const current = now();
@@ -48,6 +51,9 @@ export function createAuthHandler({ privileged = null, aiCapability = null, fetc
     entry.count += 1;
     return null;
   };
+  const checkOAuthStartRateLimit = (request, env) => requireDistributedOAuthStartLimit || env.OAUTH_START_RATE_LIMIT
+    ? checkDistributedOAuthStartRateLimit(request, env.OAUTH_START_RATE_LIMIT)
+    : checkLocalOAuthStartRateLimit(request);
   return async function handleAuthRequest(request, env) {
     const url = new URL(request.url), path = url.pathname;
     if (!isAuthRoute(path)) return null;
@@ -73,7 +79,7 @@ export function createAuthHandler({ privileged = null, aiCapability = null, fetc
 
       if (path === '/auth/discord/start') {
         requireMethod(request, ['GET']);
-        const retryAfterSec = checkOAuthStartRateLimit(request);
+        const retryAfterSec = await checkOAuthStartRateLimit(request, env);
         if (retryAfterSec !== null) {
           response = json({ error: 'rate-limited' }, 429, { 'retry-after': String(retryAfterSec) });
         } else {
@@ -115,7 +121,7 @@ export function createAuthHandler({ privileged = null, aiCapability = null, fetc
         }
       } else if (path === '/api/auth/userscript/start') {
         requireMethod(request, ['POST']);
-        const retryAfterSec = checkOAuthStartRateLimit(request);
+        const retryAfterSec = await checkOAuthStartRateLimit(request, env);
         if (retryAfterSec !== null) {
           response = json({ error: 'rate-limited' }, 429, { 'retry-after': String(retryAfterSec) });
         } else {

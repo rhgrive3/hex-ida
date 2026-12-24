@@ -203,5 +203,33 @@ for (const profile of [AAPCS64_ABI, DARWIN_ARM64_ABI]) {
   }
  }
 }
+
+// AUDIT-R2-D-01: use the same aggregate calling convention in the JS ABI
+// models as on the native path, independent of pointer-like tag spelling.
+for (const [profile, argsFor] of [
+  [AAPCS64_ABI, classifyAAPCS64Arguments],
+  [DARWIN_ARM64_ABI, classifyDarwinArm64Arguments],
+]) {
+  for (const type of ["struct Chunk", "struct Block", "struct Object"]) {
+    for (const pointerFlags of [{pointer:false}, {isPointer:false}, {}]) {
+      const layout = {aggregate:true, bits:192, bytes:24, alignment:8,
+        members:[m("uint64_t",0),m("uint64_t",1),m("uint64_t",2)], ...pointerFlags};
+      const a = argsFor({callPrototype:{args:[{type,...layout}]}}).arguments[0];
+      assert.equal(a.abiClass, "aggregate-indirect-copy", profile.id+" "+type);
+      assert.equal(a.pointeeBits, 192);
+      const proto = {returnType:type,returnBits:192,returnsValue:true,...layout};
+      for (const r of [profile.classifyCallReturn({callPrototype:proto}), profile.classifyFunctionReturn({functionPrototype:proto})]) {
+        assert.equal(r.indirect, true, profile.id+" "+type);
+        assert.equal(r.hiddenResultPointer, "x8");
+      }
+    }
+  }
+  for (const pointerFlags of [{pointer:true}, {}]) {
+    const a = argsFor({callPrototype:{args:[{type:"struct Block *",bits:64,bytes:8,...pointerFlags}]}}).arguments[0];
+    assert.equal(a.abiClass, "pointer");
+    assert.equal(a.aggregate, undefined);
+  }
+}
+
 console.log("JS ABI "+passed+"/"+total+" PASS");
 process.exitCode=passed===total?0:1;

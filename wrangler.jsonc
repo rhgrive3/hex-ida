@@ -23,6 +23,10 @@
       {
         "name": "RUNTIME_BOOTSTRAP",
         "class_name": "RuntimeBootstrap"
+      },
+      {
+        "name": "OAUTH_START_RATE_LIMIT",
+        "class_name": "OAuthStartRateLimit"
       }
     ]
   },
@@ -32,6 +36,10 @@
       "storage": "sqlite"
     },
     "RuntimeBootstrap": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "OAuthStartRateLimit": {
       "type": "durable-object",
       "storage": "sqlite"
     }

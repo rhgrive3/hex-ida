@@ -21,6 +21,8 @@ import { expr, structuralKey } from '../../js/decompiler/ast/nodes.js';
 import { RewriteEngine } from '../../js/decompiler/rewrite/engine.js';
 import { DEFAULT_RULES } from '../../js/decompiler/rewrite/rules.js';
 import { buildNZCVConditionExpression, invertBooleanCondition } from '../../js/decompiler/flag-semantics.js';
+import { printExpression } from '../../js/decompiler/pretty/c.js';
+import { buildExpressionForTesting } from '../../js/decompiler/pipeline-core.js';
 import { evaluateExpression } from '../../js/decompiler/verify/equivalence.js';
 
 const engine = new RewriteEngine(DEFAULT_RULES, {
@@ -149,5 +151,46 @@ test('#9993 [285]: a scalar comparison narrows only operands wider than its valu
       }
     }
     assert.equal(evaluateExpression(root, { a: c.a, b: c.b }), 1n);
+  }
+});
+
+test('AUDIT-R1-D-001: a wide NZCV comparison extends narrow operands before choosing the sign bit', () => {
+  const x = expr.variable('x', 8, false);
+  const y = expr.variable('y', 16, false);
+  for (const width of [32, 64]) {
+    const lt = buildNZCVConditionExpression('sub', 'lt', x, y, width);
+    // At 16 bits 0x8000 is negative; at the actual CMP width it is +32768.
+    assert.equal(lt.bits, 1);
+    assert.equal(evaluateExpression(lt, { x: 1n, y: 0x8000n }), 1n);
+    assert.equal(evaluateExpression(invertBooleanCondition(lt), { x: 1n, y: 0x8000n }), 0n);
+    assert.match(printExpression(lt), new RegExp(`int${width}_t.*<.*int${width}_t`));
+    const signedY = expr.variable('y', 16, true);
+    const slt = buildNZCVConditionExpression('sub', 'lt', x, signedY, width);
+    assert.equal(evaluateExpression(slt, { x: 1n, y: -32768n }), 0n);
+    const eq = buildNZCVConditionExpression('sub', 'eq', x, y, width);
+    assert.equal(evaluateExpression(eq, { x: 1n, y: 257n }), 0n);
+  }
+});
+
+test('AUDIT-R1-D-001: actual flag lowering keeps the full CMP immediate with a narrow inferred register type', () => {
+  const constant = (id, bits, value) => ({ id, kind:'temp', bits, const:BigInt(value) });
+  const arg = (value, bits = value.bits) => ({ t:'val', value, bits });
+  for (const width of [32, 64]) {
+    for (const immediate of [1, 255, 256, 4095]) {
+      const x = { id:1, kind:'arg', reg:width === 32 ? 'w0' : 'x0', bits:8, signed:false };
+      const flags = { id:3, kind:'temp', bits:4 };
+      flags.def = { id:11, op:'cmp', sub:'sub', bits:width, dst:flags,
+        args:[arg(x, width), arg(constant(2, width, immediate))] };
+      const result = { id:6, kind:'temp', bits:32 };
+      result.def = { id:12, op:'sel', cond:'lt', bits:32, dst:result,
+        args:[arg(constant(4, 32, 1)), arg(constant(5, 32, 0)), arg(flags)] };
+      const tree = buildExpressionForTesting(result);
+      const lhs = tree.condition.left;
+      const name = lhs.arg?.name ?? lhs.name;
+      for (const value of [0n, 1n, 255n]) {
+        assert.equal(evaluateExpression(tree, { [name]:value }), BigInt(value < BigInt(immediate)),
+          `CMP ${width}, #${immediate}, x=${value}`);
+      }
+    }
   }
 });

@@ -11,6 +11,7 @@ await requestSendFailureLeavesNoTimer();
 await waitEventSendFailureRejectsImmediately();
 await requestSendFailureDetachesAbortListener();
 await unsafeParamsLeaveNoPendingState();
+await resultValidationFailureRejectsAndCleansUp();
 await healthyRoundTripStillResolves();
 await bestEffortCancelPostStaysSwallowed();
 
@@ -153,6 +154,43 @@ async function unsafeParamsLeaveNoPendingState() {
     );
   });
   client.close();
+}
+
+// F-01: a synthetic telemetry response with a missing numeric reading must
+// fail the matched public request, not throw from the event listener.
+async function resultValidationFailureRejectsAndCleansUp() {
+  const posts = [];
+  const port = { onmessage: null, postMessage: (value) => posts.push(value) };
+  const client = createDevWorkerParentRpcClient({ port, timeoutMs: 3000 });
+  const reply = (request, result) => {
+    const { protocol, id, method } = request;
+    port.onmessage({ data: { protocol, id, method, kind: 'result', result } });
+  };
+  try {
+    await instrumentTimers(async (created, cleared) => {
+      const { controller, counts, signal } = trackingSignal();
+      const outcome = settleWithin(client.observe({}, { signal }));
+      assert.doesNotThrow(() => reply(posts[0], { measurement: NaN }));
+      const settled = await outcome;
+      assert.equal(settled.status, 'rejected');
+      assert.equal(settled.error?.code, 'transport-failure');
+      assert.doesNotMatch(settled.error.message, /timed out/i);
+      assert.equal(created.size, 1);
+      assert.ok([...created].every((timer) => cleared.has(timer)));
+      assert.deepEqual(counts, { added: 1, removed: 1 });
+      controller.abort('late');
+      assert.equal(posts.length, 1, 'late cancellation must not affect a settled request');
+    });
+    const eventOutcome = settleWithin(client.waitEvent({ events: ['worker.completed'] }));
+    assert.doesNotThrow(() => reply(posts[1], { measurement: NaN }));
+    assert.equal((await eventOutcome).error?.code, 'transport-failure', 'event RPCs also settle without a timer');
+
+    const next = client.observe();
+    reply(posts[2], { measurement: 3 });
+    assert.deepEqual(await next, { measurement: 3 });
+  } finally {
+    client.close();
+  }
 }
 
 async function healthyRoundTripStillResolves() {

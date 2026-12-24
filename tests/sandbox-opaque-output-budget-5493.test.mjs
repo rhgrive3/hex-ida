@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 import test from 'node:test';
 import vm from 'node:vm';
 
 const LIMIT = 256 * 1024;
 const source = readFileSync(new URL('../js/sandbox.js', import.meta.url), 'utf8');
-const transformed = source.replace('export function runInSandbox', 'function runInSandbox');
-assert.notEqual(transformed, source, 'sandbox source export marker changed');
+// R1-J-01: strip both top-level ESM export forms for this VM-only fixture;
+// the worker/iframe program bodies below stay exactly as shipped.
+const transformed = source
+  .replace(/^export (?=function runInSandbox\()/m, '')
+  .replace(/^export \{ MAX_PLUGIN_DEFINITIONS[^\r\n]*\};\r?$/m, '');
+assert.equal((source.match(/^export /gm) || []).length, 2, 'sandbox module export markers changed');
+assert.doesNotMatch(transformed, /^export /m);
 const sourceScope = vm.createContext({});
 new vm.Script(`${transformed}\n;globalThis.__workerProgram = workerProgram; globalThis.__FRAME = FRAME; globalThis.__sandboxOutputSize = sandboxOutputSize;`).runInContext(sourceScope);
 
@@ -67,7 +73,7 @@ async function executeWorker(userSource) {
   return { rawMessages, controlMessages, closed };
 }
 
-function frameMeter() {
+function frameMeter(nonceProvider = webcrypto) {
   const frame = sourceScope.__FRAME;
   const start = frame.indexOf('<script>') + '<script>'.length;
   const end = frame.lastIndexOf('</script>');
@@ -75,10 +81,16 @@ function frameMeter() {
   const close = script.lastIndexOf('})();');
   assert.ok(close >= 0, 'frame closure not found');
   script = `${script.slice(0, close)}globalThis.__publicOutputSize = publicOutputSize;\n${script.slice(close)}`;
+  const listeners = new Map();
+  const parentMessages = [];
   const scope = vm.createContext({
     Blob: FakeBlob,
-    addEventListener() {},
-    parent: { postMessage() {} },
+    crypto: nonceProvider,
+    addEventListener(name, listener) { listeners.set(name, listener); },
+    removeEventListener(name) { listeners.delete(name); },
+    parent: { postMessage(message) { parentMessages.push(message); } },
+    listeners,
+    parentMessages,
   });
   new vm.Script(script).runInContext(scope);
   return scope;
@@ -132,4 +144,23 @@ test('host output meter fails closed for opaque cloneables', () => {
   `, sourceScope);
   assert.ok(sourceScope.__hostOpaque > LIMIT);
   assert.ok(sourceScope.__hostPlain <= LIMIT);
+});
+
+
+test('iframe startup uses a cryptographic nonce for the ordinary parent handshake', () => {
+  const frame = frameMeter();
+  const [notice] = frame.parentMessages;
+  assert.equal(notice.t, 'hexSandboxFrameReady');
+  assert.match(notice.nonce, /^[0-9a-f]{32}$/);
+  const portMessages = [];
+  const port = { start() {}, postMessage(message) { portMessages.push(message.t); } };
+  frame.listeners.get('message')({ source: frame.parent, data: { t: 'init', nonce: notice.nonce }, ports: [port] });
+  assert.deepEqual(portMessages, ['ready']);
+  assert.equal(frame.listeners.has('message'), false, 'successful initialization remains one-time');
+});
+
+test('iframe startup reports unavailable secure randomness without installing an init listener', () => {
+  const frame = frameMeter({ getRandomValues() { throw new Error('not available in this fixture'); } });
+  assert.deepEqual(frame.parentMessages.map((message) => message.t), ['hexSandboxFrameError']);
+  assert.equal(frame.listeners.has('message'), false);
 });

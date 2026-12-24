@@ -515,7 +515,9 @@ export function showSearch(app, opts = {}) {
   if (!region && !app.symbols && !app.fields && !app.stringIndex && !virtualTree) return;
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
+  // R2-G-07: a matching filename cannot authorize a late result for
+  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
+  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   const runs = createSearchRunLifecycle();
   // #9993: stopping a later page must report the results already retained.
   let currentMatchCount = 0;

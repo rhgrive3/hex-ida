@@ -451,6 +451,8 @@ test('arm64CodeBreaks lists the instructions control does not continue past', as
   assert.deepEqual(arm64CodeBreaks(continues, 0x1000n), []);
 });
 
+// #10174: run this file in pr-fast with the exact-head Wasm. The train
+// binary used by pr-full predates hex_auto_structure and fails AUTO_WASM_REQUIRED.
 test('#10170: authenticated returns break nearest-line navigation in both engines', async () => {
   const {arm64CodeBreaks} = await import('../../js/decompile.js');
   const words = [0x5500201f, 0x553fffff, 0xd65f0be1, 0xd65f0ffe, 0x5500201e, 0xd65f0bc1];

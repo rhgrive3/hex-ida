@@ -304,6 +304,16 @@ test('MBA: inspectMbaDag classifies arithmetic nested inside bitwise ops as non-
   const proof = verifyMbaEquiv(nl2, { op: 'xor', width: 64, a: { op: 'add', width: 64, a: x, b: { op: 'const', value: 1n, width: 64 } }, b: y });
   assert.equal(proof.proved, true);
   assert.equal(proof.layer1LinearTheorem, false);
+
+  // R2-C-03: strictProof: false must NOT claim proved: true for non-identical non-linear DAGs
+  const xp1 = { op: 'add', width: 64, a: x, b: { op: 'const', value: 1n, width: 64 } };
+  const nl2Alt = { op: 'sub', width: 64, a: { op: 'or', width: 64, a: xp1, b: y }, b: { op: 'and', width: 64, a: xp1, b: y } };
+  const empiricalOnly = verifyMbaEquiv(nl2, nl2Alt, { strictProof: false });
+  assert.equal(empiricalOnly.proved, false);
+  assert.equal(empiricalOnly.empiricalChecksPassed, true);
+  assert.equal(empiricalOnly.reason, 'empirical_only_not_proved');
+  assert.equal(empiricalOnly.layer1LinearTheorem, false);
+  assert.equal(empiricalOnly.structurallyEqual, false);
 });
 
 test('MBA: evalMbaDag handles prototype keys safely and validates evalWidth', () => {
@@ -465,4 +475,18 @@ test('MBA: WASM bridge guards outCount > MBA_MAX_NODES, cyclic/OOB/null-child no
   assert.equal(rOk.engine, 'wasm');
   assert.equal(rOk.simplified, true);
   assert.equal(evalMbaDag(rOk.expr, { x: 13n, y: 29n }, 64), 42n);
+});
+
+test('#10174: matching samples do not prove a rejected nonuniform mask in Wasm', () => {
+  const x = { op: 'var', width: 64, name: 'x' };
+  const mask = { op: 'const', width: 64, value: 255n };
+  const expr = { op: 'or', width: 64, a: x, b: { op: 'and', width: 64, a: x, b: mask } };
+  const result = simplifyMbaDag(expr, { preferWasm: true });
+  assert.equal(result.engine, 'wasm');
+  assert.equal(result.simplified, false);
+  assert.equal(result.expr, expr);
+  assert.equal(result.reason, 'proof_rejected');
+  assert.equal(result.proof.proved, false);
+  assert.equal(result.proof.layer1LinearTheorem, false);
+  assert.equal(result.stats.proofRejected, 1);
 });

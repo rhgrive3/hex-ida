@@ -367,7 +367,12 @@ export class DebuggerProvider extends DebugAdapterRuntimeProvider {
             } catch {}
           }
           if (!rolledBack) {
-            Promise.resolve(session.close()).catch(() => {});
+            // R2-F-03: keep the failed epoch transition authoritative, but
+            // report any asynchronous adapter teardown failure.
+            // Regression: tests/phase10/debugger/debugger-provider.test.mjs.
+            session.close().catch((error) => {
+              console.warn('[debugger-provider] epoch handoff cleanup failed:', error);
+            });
           }
           throw new DebugAdapterError('runtime-epoch-handoff-overflow',
             'next-generation events exceeded the handoff buffer; the epoch transition fails closed');

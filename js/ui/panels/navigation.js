@@ -180,7 +180,9 @@ export function showSearch(app) {
   if (!region) return;
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.("fileInfo");
-  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
+  // R2-G-07: a matching filename cannot authorize a late result for
+  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
+  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   let runSeq = 0;
   let closed = false;
   let focusTimer = null;
@@ -416,7 +418,9 @@ export function showStrings(app) {
   if (!info) { toast(t('err.openFirst')); return; }
   const initialGen = app?.backend?.gen;
   const initialFile = info;
-  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
+  // R2-G-07: a matching filename cannot authorize a late result for
+  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
+  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   const controller = new AbortController();
   let queryController = null;
   const sheet = new Sheet(t('strings.title'), {
@@ -625,7 +629,9 @@ export function showXrefs(app, target) {
   if (!api) return;
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
-  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
+  // R2-G-07: a matching filename cannot authorize a late result for
+  // another binary. Regression: tests/audit-track-r2-05-ui-panels.test.mjs.
+  const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   const controller = new AbortController();
   let autoRefreshCleanup = null;
   controller.signal.addEventListener('abort', () => {

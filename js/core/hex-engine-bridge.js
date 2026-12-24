@@ -58,19 +58,22 @@ const textDecoder = new TextDecoder();
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
-function noteFallback(domain, reason, err = undefined, ex = null) {
-  if (reason === 'wasm_exception') {
-    const isTrap = err === undefined ? true : isWasmTrapError(err);
-    if (isTrap && ex && err !== undefined) {
-      recordBridgeFailure(ex, `${domain}:${reason}`, err);
-    } else if (isTrap) {
-      recordFallback(`${domain}:${reason}`, { isWasmTrap: true });
-    } else {
-      recordFallback(`${domain}:js_exception`, { isWasmTrap: false });
-    }
-    return null;
-  }
+function noteFallback(domain, reason) {
   recordFallback(`${domain}:${reason}`);
+  return null;
+}
+
+// REG-WASM-BRIDGE-RETIREMENT: loader invalidation alone left an ARM64
+// decode's trapped exports usable by held cleanup references. Require the
+// actual exports in every exception path and retire them before observers run.
+// Ordinary host-side errors still leave healthy exports installed.
+// Test: tests/wasm-loader-dedup-and-async.test.mjs.
+function noteWasmFailure(domain, ex, error) {
+  if (isWasmTrapError(error)) {
+    recordBridgeFailure(ex, `${domain}:wasm_exception`, error);
+  } else {
+    recordFallback(`${domain}:js_exception`, { isWasmTrap: false });
+  }
   return null;
 }
 
@@ -79,7 +82,8 @@ function getHexEngineExportsSafe(opts = null) {
     return null;
   }
   try {
-    return wasmModuleApi.getHexEngineExports(opts) || null;
+    const ex = wasmModuleApi.getHexEngineExports(opts);
+    return ex && !isRetiredEngine(ex) ? ex : null;
   } catch {
     return null;
   }
@@ -261,7 +265,7 @@ export function wasmFnv64Bytes(bytes) {
     recordWasmCall('identity');
     return hash;
   } catch (err) {
-    return noteFallback('identity', 'wasm_exception', err);
+    return noteWasmFailure('identity', ex, err);
   }
 }
 
@@ -298,7 +302,7 @@ export function wasmStableStringify(value) {
     recordWasmCall('identity');
     return result;
   } catch (err) {
-    return noteFallback('identity', 'wasm_exception', err);
+    return noteWasmFailure('identity', ex, err);
   }
 }
 
@@ -325,7 +329,7 @@ export function wasmFeedIdentityJson(tokens, count, state) {
     recordWasmCall(domain);
     return true;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error, ex);
+    return noteWasmFailure(domain, ex, error);
   } finally {
     resetScratchSafe(ex, domain);
   }
@@ -368,7 +372,7 @@ export function wasmDigestByteRange(bytes, start, end, maskStart, maskEnd) {
     recordWasmCall(domain);
     return result;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error, ex);
+    return noteWasmFailure(domain, ex, error);
   } finally {
     resetScratchSafe(ex, domain);
   }
@@ -401,7 +405,7 @@ export function wasmStableDigest(value) {
     recordWasmCall('identity');
     return digest;
   } catch (err) {
-    return noteFallback('identity', 'wasm_exception', err);
+    return noteWasmFailure('identity', ex, err);
   }
 }
 
@@ -458,7 +462,7 @@ export function wasmInspectBinary(bytes) {
     recordWasmCall('binary');
     return info;
   } catch (err) {
-    return noteFallback('binary', 'wasm_exception', err, ex);
+    return noteWasmFailure('binary', ex, err);
   } finally {
     if (handle && !isRetiredEngine(ex)) {
       try { ex.hex_image_close(handle); } catch (error) { recordBridgeFailure(ex, 'binary:image_close', error); }
@@ -508,7 +512,7 @@ export function wasmDecodeArm64Word(word, pc = 0n) {
     recordWasmCall('arm64_decode');
     return decoded;
   } catch (err) {
-    return noteFallback('arm64_decode', 'wasm_exception', err);
+    return noteWasmFailure('arm64_decode', ex, err);
   }
 }
 
@@ -545,7 +549,7 @@ export function wasmDecodeArm64Batch(words, basePc = 0n) {
     recordWasmCall('arm64_decode');
     return out;
   } catch (err) {
-    return noteFallback('arm64_decode', 'wasm_exception', err);
+    return noteWasmFailure('arm64_decode', ex, err);
   }
 }
 
@@ -582,7 +586,7 @@ export function wasmClassifyArm64Batch(words) {
     recordWasmCall('arm64_decode');
     return out;
   } catch (err) {
-    return noteFallback('arm64_decode', 'wasm_exception', err);
+    return noteWasmFailure('arm64_decode', ex, err);
   }
 }
 
@@ -662,7 +666,7 @@ export function wasmDecodeX86_64Batch(bytes, basePc = 0n) {
     recordWasmCall('x86_64_decode');
     return out;
   } catch (err) {
-    return noteFallback('x86_64_decode', 'wasm_exception', err);
+    return noteWasmFailure('x86_64_decode', ex, err);
   }
 }
 
@@ -1918,7 +1922,7 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
           return cls;
         }
       } catch (err) {
-        noteFallback('analysis', 'wasm_exception', err);
+        noteWasmFailure('analysis', ex, err);
         // Fall through to JS fallback
       }
     }
@@ -2226,7 +2230,7 @@ export function lookupCallAbiWasm(rawName) {
           }
         }
       } catch (err) {
-        noteFallback('analysis', 'wasm_exception', err);
+        noteWasmFailure('analysis', ex, err);
         // Fall through to JS fallback
       }
     }
@@ -2587,7 +2591,7 @@ export function parseFormatSpecifiers(fmt, kind, fmtRegIndex) {
           }
         }
       } catch (err) {
-        noteFallback('analysis', 'wasm_exception', err);
+        noteWasmFailure('analysis', ex, err);
         // Fall through to JS fallback
       }
     }
@@ -2814,7 +2818,7 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
           }
         }
       } catch (err) {
-        noteFallback('analysis', 'wasm_exception', err);
+        noteWasmFailure('analysis', ex, err);
         // Fall through to JS fallback
       }
     }
@@ -2964,7 +2968,7 @@ export function scanArm64EntryArgRegs(bytes) {
           };
         }
       } catch (err) {
-        noteFallback('analysis', 'wasm_exception', err);
+        noteWasmFailure('analysis', ex, err);
         // Fall through to JS fallback
       }
     }
@@ -4233,7 +4237,7 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
           noteFallback('analysis', 'void_tail_budget');
         }
       } catch (err) {
-        noteFallback('analysis', 'wasm_exception', err);
+        noteWasmFailure('analysis', ex, err);
       }
     }
   }
@@ -7756,7 +7760,24 @@ function writeUtf8ToScratch(ex, str) {
   return { ptr, len: bytes.length };
 }
 
-function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
+// REG-WASM-DECOMPILE-CLEANUP: a decompile trap used to run user-context
+// reset / rodata clear before the trap handler; a second exception then hid
+// the first. Skip retired exports, report cleanup separately, and do not
+// consume output when the live engine could not clear its temporary state.
+// Test: tests/wasm-loader-dedup-and-async.test.mjs.
+function tryDecompileCleanup(ex, domain, method, reason) {
+  if (isRetiredEngine(ex)) return false;
+  try {
+    const cleanup = ex[method];
+    if (typeof cleanup === 'function') cleanup.call(ex);
+    return true;
+  } catch (error) {
+    recordBridgeFailure(ex, `${domain}:${reason}`, error);
+    return false;
+  }
+}
+
+function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   if (!userOverlayOpts || typeof userOverlayOpts !== 'object') {
     return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
   }
@@ -8126,7 +8147,10 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   }
   return { active: anySet, synced: true, dirty: anySet, funcRenamed: Boolean(funcNameOverride), namedAddrs };
   } catch (err) {
-    ex.hex_engine_user_ctx_reset();
+    // The caller records and retires a setup trap before its own teardown.
+    if (!isWasmTrapError(err)) {
+      tryDecompileCleanup(ex, domain, 'hex_engine_user_ctx_reset', 'user_ctx_reset');
+    }
     throw err;
   }
 }
@@ -8343,6 +8367,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;
+    let cleanupOk = true;
     try {
       const isGeneralObjcMethod = allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[' ));
       const hasObjcVarOrCxxOverlay = Boolean(
@@ -8365,7 +8390,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       const deferUserOverlayToJs = Boolean(userOverlayOpts && (functionPrototype || hasObjcVarOrCxxOverlay));
       userCtxState = deferUserOverlayToJs
         ? { active: false, synced: false, dirty: false, namedAddrs: new Set() }
-        : syncUserContextToWasm(ex, userOverlayOpts, baseAddr);
+        : syncUserContextToWasm(ex, userOverlayOpts, baseAddr, 'decompile');
       if ((typeof symbolFor === 'function' || leafBodies.size) && typeof ex.hex_engine_user_ctx_add_name === 'function') {
         let bodyPtr = 0;
         // One inference attempt per target, independent of name-registration
@@ -8545,17 +8570,20 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           ? ex.hex_engine_decompile_was_user_ctx_applied() === 1
           : false;
       }
+    } catch (err) {
+      return noteWasmFailure('decompile', ex, err);
     } finally {
-      if ((userCtxState.active || userCtxState.dirty) && typeof ex.hex_engine_user_ctx_reset === 'function') {
-        ex.hex_engine_user_ctx_reset();
+      if (userCtxState.active || userCtxState.dirty) {
+        cleanupOk = tryDecompileCleanup(ex, 'decompile', 'hex_engine_user_ctx_reset', 'user_ctx_reset');
       }
-      if (rodataSet && typeof ex.hex_engine_decompile_clear_rodata_slice === 'function') {
-        ex.hex_engine_decompile_clear_rodata_slice();
+      if (rodataSet) {
+        cleanupOk = tryDecompileCleanup(ex, 'decompile', 'hex_engine_decompile_clear_rodata_slice', 'clear_rodata_slice') && cleanupOk;
       }
     }
     if (status !== HEX_OK) {
       return noteFallback('decompile', `wasm_status_${status}`);
     }
+    if (!cleanupOk) return null; // The cleanup failure is recorded above.
     const rawLossFlags = typeof ex.hex_engine_decompile_get_loss_flags === 'function'
       ? ((ex.hex_engine_decompile_get_loss_flags() ?? 0) >>> 0)
       : 0;
@@ -8912,7 +8940,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId }
       : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId };
   } catch (err) {
-    return noteFallback('decompile', 'wasm_exception', err);
+    return noteWasmFailure('decompile', ex, err);
   }
 }
 
@@ -9135,8 +9163,9 @@ export function wasmDecompileX86_64Function({
     let userCtxState = { active: false, synced: true, dirty: false };
     let status;
     let userContextApplied = false;
+    let cleanupOk = true;
     try {
-      userCtxState = syncUserContextToWasm(ex, userOverlayOpts, baseAddrBig);
+      userCtxState = syncUserContextToWasm(ex, userOverlayOpts, baseAddrBig, 'x86_64_decompile');
       status = ex.hex_engine_decompile_x86_64(
         bytesPtr,
         bytes.length,
@@ -9151,14 +9180,17 @@ export function wasmDecompileX86_64Function({
           ? ex.hex_x86_64_decomp_was_user_ctx_applied() === 1
           : false;
       }
+    } catch (err) {
+      return noteWasmFailure('x86_64_decompile', ex, err);
     } finally {
-      if ((userCtxState.active || userCtxState.dirty) && typeof ex.hex_engine_user_ctx_reset === 'function') {
-        ex.hex_engine_user_ctx_reset();
+      if (userCtxState.active || userCtxState.dirty) {
+        cleanupOk = tryDecompileCleanup(ex, 'x86_64_decompile', 'hex_engine_user_ctx_reset', 'user_ctx_reset');
       }
     }
     if (status !== HEX_OK) {
       return noteFallback('x86_64_decompile', `wasm_status_${status}`);
     }
+    if (!cleanupOk) return null; // The cleanup failure is recorded above.
 
     const textPtr = ex.hex_x86_64_decomp_get_text_ptr();
     const textLen = ex.hex_x86_64_decomp_get_text_len();
@@ -9197,7 +9229,7 @@ export function wasmDecompileX86_64Function({
     recordWasmCall('x86_64_decompile');
     return { pseudocode, lines, sourceMap, userContextApplied };
   } catch (err) {
-    return noteFallback('x86_64_decompile', 'wasm_exception', err);
+    return noteWasmFailure('x86_64_decompile', ex, err);
   }
 }
 
@@ -9292,7 +9324,7 @@ export function wasmDecompileX86_64SemanticFunction({
     recordWasmCall('x86_64_decompile');
     return { pseudocode, lines, sourceMap };
   } catch (err) {
-    return noteFallback('x86_64_decompile', 'wasm_exception', err);
+    return noteWasmFailure('x86_64_decompile', ex, err);
   }
 }
 
@@ -9415,7 +9447,7 @@ export function wasmRunResidentIrAndOptimize({
     recordWasmCall('ir_optimizer');
     return { stats, changedCount };
   } catch (err) {
-    return noteFallback('resident_ir', 'wasm_exception', err, ex);
+    return noteWasmFailure('resident_ir', ex, err);
   } finally {
     if (handle && !isRetiredEngine(ex)) {
       try {
@@ -9480,7 +9512,7 @@ export function wasmDecodeRiscv64Batch(bytes, basePc = 0n) {
     recordWasmCall('riscv64_decode');
     return out;
   } catch (err) {
-    return noteFallback('riscv64_decode', 'wasm_exception', err);
+    return noteWasmFailure('riscv64_decode', ex, err);
   }
 }
 
@@ -9715,7 +9747,7 @@ function runChunkedWasmStringScan(ex, bytes, ranges, {
     recordWasmCall('strings');
     return combined;
   } catch (err) {
-    return noteFallback('strings', 'wasm_exception', err);
+    return noteWasmFailure('strings', ex, err);
   }
 }
 
@@ -9870,7 +9902,7 @@ export function wasmScanStringsFlat(bytes, ranges, opts = {}) {
     recordWasmCall('strings');
     return flat;
   } catch (err) {
-    return noteFallback('strings', 'wasm_exception', err);
+    return noteWasmFailure('strings', ex, err);
   }
 }
 
@@ -9969,7 +10001,7 @@ export function wasmByteSearchFind(haystack, fromOffset, pattern, masks, foldAsc
     recordWasmCall('byte_search');
     return -1;
   } catch (err) {
-    return noteFallback('byte_search', 'wasm_exception', err);
+    return noteWasmFailure('byte_search', ex, err);
   }
 }
 
@@ -10055,7 +10087,7 @@ export function wasmSha256CompressBlocks(stateU32, bytes, offset, blockCount, op
     recordWasmCall('sha256');
     return true;
   } catch (err) {
-    noteFallback('sha256', 'wasm_exception', err);
+    noteWasmFailure('sha256', ex, err);
     return false;
   }
 }
@@ -10151,7 +10183,7 @@ export function wasmSha256Hash(bytes, opts = {}) {
       recordWasmCall('sha256');
       return out;
     } catch (err) {
-      return noteFallback('sha256', 'wasm_exception', err);
+      return noteWasmFailure('sha256', ex, err);
     }
   }
 
@@ -10177,7 +10209,7 @@ export function wasmSha256Hash(bytes, opts = {}) {
     recordWasmCall('sha256');
     return out;
   } catch (err) {
-    return noteFallback('sha256', 'wasm_exception', err);
+    return noteWasmFailure('sha256', ex, err);
   }
 }
 
@@ -10273,7 +10305,7 @@ export function wasmExtractElfSymbols(
       recordWasmCall('elf_symbols');
       return { count, buffer: outCopy.buffer, view: new DataView(outCopy.buffer) };
     } catch (err) {
-      return noteFallback('elf_symbols', 'wasm_exception', err);
+      return noteWasmFailure('elf_symbols', ex, err);
     }
   }
 
@@ -10333,7 +10365,7 @@ export function wasmExtractElfSymbols(
       view: new DataView(outCopy.buffer),
     };
   } catch (err) {
-    return noteFallback('elf_symbols', 'wasm_exception', err);
+    return noteWasmFailure('elf_symbols', ex, err);
   }
 }
 
@@ -10455,7 +10487,7 @@ function scanFunctionBlock(domain, bytes, params, metadata) {
     recordWasmCall(domain);
     return events;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error, ex);
+    return noteWasmFailure(domain, ex, error);
   } finally {
     resetScratchSafe(ex, domain);
   }
@@ -10494,7 +10526,7 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
     recordWasmCall(domain);
     return events;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error, ex);
+    return noteWasmFailure(domain, ex, error);
   } finally {
     // PR #10139: a failed value scan must still allow the Worker to retry in JS.
     resetScratchSafe(ex, domain);
@@ -10529,7 +10561,7 @@ export function wasmScanArm64FieldMatches(words, state) {
     recordWasmCall(domain);
     return hits;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error, ex);
+    return noteWasmFailure(domain, ex, error);
   } finally {
     resetScratchSafe(ex, domain);
   }
@@ -10559,7 +10591,7 @@ export function wasmScanArm64Branches(words, base, offset, start, end, size) {
     recordWasmCall(domain);
     return edges;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error, ex);
+    return noteWasmFailure(domain, ex, error);
   } finally {
     resetScratchSafe(ex, domain);
   }
@@ -10596,7 +10628,7 @@ export function wasmScanArm64LoopKills(words, base, offset, marks, state, header
     recordWasmCall(domain);
     return masks;
   } catch (error) {
-    return noteFallback(domain, 'wasm_exception', error, ex);
+    return noteWasmFailure(domain, ex, error);
   } finally {
     resetScratchSafe(ex, domain);
   }
@@ -10655,7 +10687,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
         } catch (err) {
           // PR #10134 (scan setup batches): retire before finally. The
           // outer handler must not report the same batch trap again.
-          return noteFallback('program_scan', 'wasm_exception', err, ex);
+          return noteWasmFailure('program_scan', ex, err);
         } finally {
           if (!isRetiredEngine(ex)) ex.hex_engine_scratch_reset();
         }
@@ -10711,7 +10743,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           } catch (err) {
             // PR #10134 (scan setup batches): retire before finally. The
             // outer handler must not report the same batch trap again.
-            return noteFallback('program_scan', 'wasm_exception', err, ex);
+            return noteWasmFailure('program_scan', ex, err);
           } finally {
             if (!isRetiredEngine(ex)) ex.hex_engine_scratch_reset();
           }
@@ -10817,7 +10849,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
               refKindCopy = nRefs > 0 ? new Uint8Array(outBuf, refKindPtr, nRefs).slice() : null;
             } catch (err) {
               dispose();
-              noteFallback('program_scan', 'wasm_exception', err, ex);
+              noteWasmFailure('program_scan', ex, err);
               throw err;
             } finally {
               resetScratchSafe(ex, 'program_scan');
@@ -10840,7 +10872,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
       },
     };
   } catch (err) {
-    return noteFallback('program_scan', 'wasm_exception', err, ex);
+    return noteWasmFailure('program_scan', ex, err);
   }
 }
 
@@ -10950,7 +10982,7 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
 
     return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));
   } catch (err) {
-    return noteFallback('decompile', 'wasm_exception', err, ex);
+    return noteWasmFailure('decompile', ex, err);
   } finally {
     resetScratchSafe(ex, 'ida_ptr_array');
   }

@@ -1395,11 +1395,14 @@ function compareFromFlagsRaw(flagValue, cond, state, producerSub = null) {
   const rhsArg = d.extra?.conditional ? resolveConditionalArg(d.extra.innerRhs, d.args?.[1], state) : d.args?.[1];
   const a = buildArg(lhsArg, state);
   let b = buildArg(rhsArg, state);
-  // ARM compare immediates inherit the register operand width. The IR wrapper
-  // does not need to duplicate that width on the immediate itself, so canonicalize
-  // the constant here before structural min/max matching (#356).
-  if (b?.kind === 'const' && a?.bits && b.bits !== a.bits) b = expr.constant(BigInt.asUintN(Number(a.bits), b.value), Number(a.bits), false, b.source);
-  const cmpBits = Number(d.bits || a.bits || b.bits || 64);
+  const cmpBits = Number(d.bits || a?.bits || b?.bits || 64);
+  // AUDIT-R1-D-001: CMP W0,#256 still compares against 256 when W0's
+  // recovered value is u8. Canonicalize to the producer width, not the
+  // narrower source type, before structural min/max matching (#356).
+  // Regression: tests/phase8/issue-8898-fp-compare-domain-preservation.test.mjs.
+  if (b?.kind === 'const' && b.bits !== cmpBits && Number.isSafeInteger(cmpBits) && cmpBits > 0 && cmpBits <= 64) {
+    b = expr.constant(BigInt.asUintN(cmpBits, b.value), cmpBits, false, b.source);
+  }
   const effectiveSub = sub === 'bic' ? 'and' : sub;
   const effectiveB = sub === 'bic' ? expr.unary('not', b, cmpBits, false, origin(d)) : b;
   let normal;

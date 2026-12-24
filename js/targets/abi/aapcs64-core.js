@@ -114,11 +114,25 @@ function complexLayoutMatches(type,layout,longDoubleBits) {
       !memberTreeExplicitNonFp(m) && (normalized===null || spellings.includes(normalized));
   });
 }
+// AUDIT-R2-D-01: mirror the native TypeDesc boundary. A pointer-like
+// aggregate tag (e.g. struct Block) cannot override explicit ABI metadata.
+// Regression: tests/abi/issue-9993-complex-type-names.test.mjs.
+export function hasAAPCS64PointerEvidence(desc, type, cls, returnPosition = false) {
+  const metadata = desc ?? {};
+  if (Object.hasOwn(metadata, 'pointer')) return metadata.pointer === true;
+  if (Object.hasOwn(metadata, 'isPointer')) return metadata.isPointer === true;
+  const aggregate = Object.hasOwn(metadata, 'aggregate') ? metadata.aggregate : metadata.isAggregate;
+  // A structured return alias is explicit layout evidence even without
+  // a duplicate aggregate flag. The actual layout must still validate.
+  if (returnPosition && nestedRecord(metadata.returnAggregate)) return false;
+  return aggregate !== true && /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(type + ' ' + cls);
+}
+
 function parameterAbiClass(param, options = {}) {
   const type = String(param?.type || param?.name || '').toLowerCase();
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
   const scalableClass = scalableAAPCS64Class(type, cls);
-  const pointer = param?.pointer === true || param?.isPointer === true || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(type + ' ' + cls);
+  const pointer = hasAAPCS64PointerEvidence(param, type, cls);
   // C complex values are homogeneous two-element FP aggregates, not scalars.
   // Without a canonical member layout, admit only standard spellings with
   // non-contradictory explicit size and no competing aggregate evidence.
@@ -390,9 +404,12 @@ export function classifyAAPCS64Arguments(insn, opts = {}) {
           pieces:[{pieceIndex:0,order:0,stackOffset,bits:pointerBits,bytes:pointerBytes,byteOffset:0,abiClass:'aggregate-indirect-copy'}],
           possible:false,mustUse:true};
       if (reg) srcs.push({t:'reg',reg,bits:64,purpose:'aggregate-indirect-copy',possible:false,mustUse:true});
-      else { stackArguments.push(entry); stackOffset += Math.max(8, pointerBytes); }
+      else {
+        stackArguments.push(entry);
+        stackOffset += Math.max(8, pointerBytes);
+        stackArgsMayContainPointers = true;
+      }
       arguments_.push(entry);
-      stackArgsMayContainPointers = true;
       return;
     }
 
@@ -670,6 +687,16 @@ function indirectReturnResult(pointerBits = 64) {
   };
 }
 
+// A structured return alias is not evidence for either x0 or x8 when
+// its explicit kind tag is malformed. Match the native ABI bridge.
+function invalidStructuredReturnKind(proto) {
+  if (!nestedRecord(proto?.returnAggregate)) return null;
+  const invalid = ['aggregate', 'isAggregate', 'pointer', 'isPointer']
+    .some((key) => proto[key] != null && typeof proto[key] !== 'boolean');
+  if (!invalid) return null;
+  return {reg:null,partial:true,exact:false,certainty:'unknown',reason:'abi-prototype-metadata-invalid'};
+}
+
 export function classifyAAPCS64CallReturn(insn, opts = {}) {
   const convention = opts?.callingConvention || insn?.callingConvention
     || (opts?.abiMetadata?.aarch64VariantPcs || insn?.abiMetadata?.aarch64VariantPcs ? 'aarch64-variant-pcs' : null);
@@ -678,6 +705,8 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   }
   const proto = callPrototypeOf(insn, opts);
   if (!proto) return null;
+  const invalidKind = invalidStructuredReturnKind(proto);
+  if (invalidKind) return invalidKind;
   const protoConvention = proto?.callingConvention;
   if (isUnsupportedAAPCS64VariantPCS(protoConvention)) {
     return { reg: null, regs: [], partial: true, unsupported: true, callingConvention: protoConvention, reason: 'aapcs64-variant-pcs-unsupported' };
@@ -685,8 +714,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   const pointerBits = Number(opts?.pointerBits) || (opts?.dataModel === 'ilp32' ? 32 : 64);
   const type = String(proto.returnType || proto.ret || proto.result || '').toLowerCase();
   const cls = String(proto.returnClass || proto.abiClass || proto.resultClass || '').toLowerCase();
-  const isPointer = proto.pointer === true || proto.isPointer === true || opts?.pointer === true || opts?.isPointer === true
-    || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(type + ' ' + cls);
+  const isPointer = opts?.pointer === true || opts?.isPointer === true || hasAAPCS64PointerEvidence(proto, type, cls, true);
   if (proto.void === true || type === 'void' || cls === 'void') return null;
   const returnAggregate = proto.returnAggregate && typeof proto.returnAggregate === 'object'
     && !Array.isArray(proto.returnAggregate) ? proto.returnAggregate : null;
@@ -777,6 +805,8 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
 
 export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence = false) {
   const proto = opts?.functionPrototype || opts?.prototype || null;
+  const invalidKind = invalidStructuredReturnKind(proto);
+  if (invalidKind) return invalidKind;
   const convention = opts?.callingConvention || proto?.callingConvention
     || (opts?.abiMetadata?.aarch64VariantPcs ? 'aarch64-variant-pcs' : null);
   if (isUnsupportedAAPCS64VariantPCS(convention)) {
@@ -785,8 +815,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence 
   const pointerBits = Number(opts?.pointerBits) || (opts?.dataModel === 'ilp32' ? 32 : 64);
   const type = String(opts?.returnType || proto?.returnType || proto?.ret || proto?.result || '').toLowerCase();
   const cls = String(opts?.returnClass || proto?.returnClass || proto?.abiClass || proto?.resultClass || '').toLowerCase();
-  const isPointer = proto?.pointer === true || proto?.isPointer === true || opts?.pointer === true || opts?.isPointer === true
-    || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(type + ' ' + cls);
+  const isPointer = opts?.pointer === true || opts?.isPointer === true || hasAAPCS64PointerEvidence(proto, type, cls, true);
   if (opts?.returnsValue === false || proto?.returnsValue === false || proto?.void === true || type === 'void' || cls === 'void') return null;
   const returnAggregate = proto?.returnAggregate && typeof proto.returnAggregate === 'object'
     && !Array.isArray(proto.returnAggregate) ? proto.returnAggregate : null;

@@ -209,6 +209,12 @@ function executeWasmClassifier(exportsObj, classifierExport, targetName, vector)
     input: vector.input,
     opts: vector.opts ?? {},
   });
+  const text = executeWasmClassifierText(exportsObj, classifierExport, payload, `${targetName}:${vector.id}`);
+  assert.notEqual(text, null, `WASM classifier rejected ${targetName}:${vector.id}`);
+  return JSON.parse(text);
+}
+
+function executeWasmClassifierText(exportsObj, classifierExport, payload, label) {
   const encoded = new TextEncoder().encode(payload);
 
   if (
@@ -220,13 +226,13 @@ function executeWasmClassifier(exportsObj, classifierExport, targetName, vector)
     const outCap = 64 * 1024;
     const inPtr = exportsObj.hex_engine_scratch_alloc(encoded.length);
     const outPtr = exportsObj.hex_engine_scratch_alloc(outCap);
-    assert.ok(inPtr && outPtr, `WASM scratch allocation failed for ${targetName}:${vector.id}`);
+    assert.ok(inPtr && outPtr, `WASM scratch allocation failed for ${label}`);
     new Uint8Array(exportsObj.memory.buffer, inPtr, encoded.length).set(encoded);
     const written = classifierExport.fn(inPtr, encoded.length, outPtr, outCap) >>> 0;
-    assert.ok(written > 0 && written <= outCap, `WASM classifier returned invalid length ${written} for ${targetName}:${vector.id}`);
-    const outText = new TextDecoder().decode(new Uint8Array(exportsObj.memory.buffer, outPtr, written));
+    assert.ok(written <= outCap, `WASM classifier returned invalid length ${written} for ${label}`);
+    const outText = written === 0 ? null : new TextDecoder().decode(new Uint8Array(exportsObj.memory.buffer, outPtr, written));
     exportsObj.hex_engine_scratch_reset();
-    return JSON.parse(outText);
+    return outText;
   }
 
   throw new Error(`WASM export ${classifierExport.name} present without scratch allocator/memory`);
@@ -458,6 +464,90 @@ test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier
 test('source-built ARM64 ABI bridge preserves mixed register banks and structured aggregate returns', () => {
   const { exports: wasmExports } = compileStandaloneAbiWasmExports();
   const swiftClassifier = findWasmClassifierExport(wasmExports);
+  // AUDIT-R2-D-01: pointer-like tags cannot overrule explicit by-value
+  // metadata at the real source-built WASM bridge boundary.
+  for (const { target, plugin } of SUITES) {
+    const aggregate = { type:'struct Block', aggregate:true, pointer:false, bits:192, bytes:24, alignment:8,
+      members:Array.from({length:3}, (_, i) => ({type:'uint64_t',bits:64,bytes:8,alignment:8,byteOffset:8*i})) };
+    const proto = { args:[aggregate], ...aggregate, returnType:aggregate.type, returnBits:192, returnsValue:true };
+    for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+      const vector = { id:'R2-D-01-named-by-value-aggregate', operation,
+        input:operation === 'classifyFunctionReturn' ? {functionPrototype:proto} : {callPrototype:proto} };
+      const expected = executeJsClassifier(plugin, vector);
+      const actual = executeWasmClassifier(wasmExports, swiftClassifier, target, vector);
+      if (operation === 'classifyArguments') {
+        assert.equal(expected.arguments[0].abiClass, 'aggregate-indirect-copy');
+        assert.equal(actual.arguments[0].abiClass, expected.arguments[0].abiClass);
+        assert.equal(actual.arguments[0].pointeeBits, expected.arguments[0].pointeeBits);
+      } else {
+        assert.equal(expected.hiddenResultPointer, 'x8');
+        assert.equal(actual.hiddenResultPointer, expected.hiddenResultPointer);
+        assert.equal(actual.indirect, true);
+      }
+    }
+  }
+  // AUDIT-R2-D-03: the bounded JSON bridge never treats a shortened label
+  // or unsupported Unicode escape as a normal ABI request.
+  const raw = (name) => `{"target":"arm64-aapcs64","operation":"classifyArguments","note":"${name}","input":{"callPrototype":{"args":[]}}}`;
+  const runRaw = (name) => executeWasmClassifierText(wasmExports, swiftClassifier, raw(name), 'bounded JSON note');
+  assert.notEqual(runRaw('a'.repeat(1023)), null);
+  assert.notEqual(runRaw(String.raw`line\tquote\"さん`), null);
+  assert.equal(runRaw('a'.repeat(1024)), null);
+  assert.equal(runRaw(String.raw`K\u00E4se`), null);
+
+  // A named aggregate's structured return alias is sufficient without
+  // duplicate top-level aggregate:true or pointer:false markers.
+  const fields = Array.from({length:3}, (_, i) => ({type:'uint64_t',bits:64,bytes:8,alignment:8,byteOffset:8*i}));
+  const layout = {bits:192,bytes:24,alignment:8,members:fields};
+  for (const { target, plugin } of SUITES) {
+    for (const operation of ['classifyCallReturn','classifyFunctionReturn']) {
+      const proto = { returnType:'struct Block', returnAggregate:layout, returnsValue:true };
+      const key = operation === 'classifyFunctionReturn' ? 'functionPrototype' : 'callPrototype';
+      const vector = { id:'structured-return-pointer-name', operation, input:{ [key]:proto } };
+      const expected = executeJsClassifier(plugin, vector);
+      const actual = executeWasmClassifier(wasmExports, swiftClassifier, target, vector);
+      assert.equal(expected.hiddenResultPointer, 'x8');
+      assert.equal(actual.hiddenResultPointer, 'x8');
+      assert.equal(actual.indirect, true);
+      for (const flags of [{aggregate:'unknown'}, {isAggregate:'unknown'},
+        {pointer:'unknown'}, {isPointer:'unknown'}]) {
+        const invalid = {...vector,input:{[key]:{...proto,...flags}}};
+        const refused = executeJsClassifier(plugin, invalid);
+        assert.equal(refused.reg, null);
+        assert.equal(refused.partial, true);
+        assert.equal(refused.reason, 'abi-prototype-metadata-invalid');
+        assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, invalid), refused);
+      }
+      const mirroredNull = {...vector,input:{[key]:{...proto,aggregate:null}}};
+      assert.equal(executeJsClassifier(plugin, mirroredNull).hiddenResultPointer, 'x8');
+      assert.equal(executeWasmClassifier(wasmExports, swiftClassifier, target, mirroredNull).hiddenResultPointer, 'x8');
+    }
+    // AUDIT-R2-D-02: count the indirect argument only when its address
+    // spills to the stack, not when it fits in a general-purpose register.
+    const aggregate = {type:'struct Chunk',aggregate:true,...layout};
+    for (const prefixCount of [0, 8]) {
+      const args = [...Array.from({length:prefixCount}, () => ({type:'uint64_t',bits:64})), aggregate];
+      const vector = { id:'indirect-copy-stack-pointer', operation:'classifyArguments', input:{callPrototype:{args}} };
+      const expected = executeJsClassifier(plugin, vector);
+      const actual = executeWasmClassifier(wasmExports, swiftClassifier, target, vector);
+      assert.equal(expected.arguments.at(-1).location, prefixCount ? 'stack' : 'register');
+      assert.equal(actual.arguments.at(-1).location, expected.arguments.at(-1).location);
+      assert.equal(expected.stackArgsMayContainPointers, prefixCount > 0);
+      assert.equal(actual.stackArgsMayContainPointers, prefixCount > 0);
+    }
+  }
+  // Keep Darwin's explicit non-binary64 long-double return guard even
+  // when the descriptor also contains a contradictory pointer flag.
+  const conflicting = { returnType:'long double', returnBits:128, pointer:true };
+  for (const operation of ['classifyCallReturn','classifyFunctionReturn']) {
+    const vector = { id:'R2-D-01-conflicting-Darwin-pointer-long-double', operation,
+      input:operation === 'classifyCallReturn' ? {callPrototype:conflicting} : {functionPrototype:conflicting} };
+    const jsResult = executeJsClassifier(DARWIN_ARM64_ABI, vector);
+    const wasmResult = executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin', vector);
+    assert.equal(jsResult.partial, true);
+    assert.equal(jsResult.unsupported, true);
+    assert.deepEqual(wasmResult, jsResult);
+  }
   const complexReturn = { returnType:'double _Complex', returnBits:128 };
   for (const hint of [{elementBits:64}, {memberBits:64}, {members:[]},
     {fields:[]}, {elements:[]}, {layout:{bits:64,bytes:8,members:[]}}]) {

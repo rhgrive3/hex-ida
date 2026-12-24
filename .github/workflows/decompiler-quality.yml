@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -76,7 +76,7 @@ jobs:
           echo "HEAD_SHA=$HEAD_SHA"
           test "$HEAD_SHA" = "$TARGET_SHA"
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -347,7 +347,7 @@ jobs:
       # a canonical PASS receipt. Keep the failing job's conclusion unchanged.
       - name: Upload failed comparison diagnostics
         if: ${{ failure() && github.event_name == 'pull_request' && hashFiles('reports/wo1-quality/decompiler-quality-report.json', 'reports/wo1-quality/baseline/decompiler-quality-report.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: decompiler-quality-failure-diagnostics
           path: |
@@ -365,7 +365,7 @@ jobs:
       # EP-015: never publish the canonical artifact on measurement/validation failure.
       - name: Upload G-RECOMPILE quality report artifact
         if: success()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: decompiler-quality-report
           path: |
@@ -379,7 +379,7 @@ jobs:
 
       - name: Upload verified source-CFG proof artifact
         if: ${{ success() && hashFiles('reports/wo1-quality/source-cfg-audit.json', 'reports/wo1-quality/source-cfg-reference.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: decompiler-quality-source-cfg-proof
           path: |

@@ -108,11 +108,15 @@ describe('Phase 9b/9c ESM Web Bundle (scripts/build-web.mjs)', () => {
     assert.doesNotMatch(distHtml, /src=["']\.\/js\/app\.js["']/);
     assert.doesNotMatch(distHtml, /src=["']\.\/js\/ux\.js["']/);
 
-    // Essential head metadata, CSP, CSS, and WASM preload must be preserved.
-    assert.match(distHtml, /http-equiv="Content-Security-Policy"/);
+    // Keep the source's CSP and asset loading policy. The current entrypoint
+    // does not request a standalone WASM preload; do not introduce one.
+    const cspTag = /<meta\b[^>]*http-equiv="Content-Security-Policy"[^>]*>/;
+    assert.ok(sourceHtml.match(cspTag));
+    assert.equal(distHtml.match(cspTag)?.[0], sourceHtml.match(cspTag)?.[0]);
     assert.match(distHtml, /<link rel="stylesheet" href="\.\/css\/app\.css">/);
     assert.match(distHtml, /<link rel="stylesheet" href="\.\/css\/ux\.css">/);
-    assert.match(distHtml, /<link rel="preload" as="fetch" href="\.\/wasm\/hex_engine\.wasm" crossorigin>/);
+    const preloadTags = /<link\b[^>]*\brel="(?:module)?preload"[^>]*>/g;
+    assert.deepEqual(distHtml.match(preloadTags), sourceHtml.match(preloadTags));
   });
 
   it('produces byte-identical output and manifest across two independent builds (determinism)', () => {
@@ -147,6 +151,7 @@ describe('Phase 9b/9c ESM Web Bundle (scripts/build-web.mjs)', () => {
       { cwd: REPO_ROOT, encoding: 'utf8' },
     );
     assert.match(unitOut, /All module boundaries unit tests PASS!/);
+    assert.doesNotMatch(unitOut, /Module boundaries check: PASS/, "library import must not start the standalone check");
 
     const repoOut = execFileSync(
       process.execPath,
@@ -154,6 +159,19 @@ describe('Phase 9b/9c ESM Web Bundle (scripts/build-web.mjs)', () => {
       { cwd: REPO_ROOT, encoding: 'utf8' },
     );
     assert.match(repoOut, /Module boundaries check: PASS/);
+  });
+
+  it('preserves an explicit asset preload in an HTML rewrite', () => {
+    const preload = '<link rel="preload" as="fetch" href="./wasm/hex_engine.wasm" crossorigin>';
+    const source = [
+      preload,
+      '<script type="module" src="./js/app.js"></script>',
+      '<script type="module" src="./js/ux.js"></script>',
+    ].join('\n');
+    const output = rewriteIndexHtml(source);
+    assert.equal(output.split('\n')[0], preload);
+    assert.match(output, /src="\.\/app\.js"/);
+    assert.match(output, /src="\.\/ux\.js"/);
   });
 
   it('fails closed when index.html is missing expected module script tags', () => {

@@ -30,6 +30,19 @@ function withEngineMode(mode, fn) {
   }
 }
 
+// #10175: a chained style call records ida_style_full and makes no
+// individual bridge calls. Check both paths explicitly, including the
+// micro-pass counters required by the original tests (see Phase 15).
+function runStyleBoth(fn) {
+  const legacy = runBoth(() => fn({ stages: { annotateNames: ({ recs }) => recs } }));
+  const native = runBoth(() => fn({}));
+  assert.ok(getWasmCallCount('ida_style_full') >= 1);
+  assert.equal(getFallbackCount('ida_style_full'), 0);
+  assert.deepEqual(native.wasmRes, native.jsRes);
+  assert.deepEqual(native.jsRes, legacy.jsRes);
+  return legacy;
+}
+
 function runBoth(fn) {
   resetAllTelemetry();
   const jsRes = withEngineMode('js', fn);
@@ -147,17 +160,17 @@ test('Phase 5 parity: end-to-end idaStyleText, idaStyleLines & liftReexecutableT
     '}',
   ].join('\n');
 
-  const r1 = runBoth(() => idaStyleText(sample));
+  const r1 = runStyleBoth(options => idaStyleText(sample, options));
   assert.deepEqual(r1.wasmRes, r1.jsRes);
   assert.ok(r1.calls >= 1);
   assert.equal(r1.fallbacks, 0);
 
-  const r2 = runBoth(() => idaStyleLines(sample.split('\n')));
+  const r2 = runStyleBoth(options => idaStyleLines(sample.split('\n'), options));
   assert.deepEqual(r2.wasmRes, r2.jsRes);
   assert.ok(r2.calls >= 1);
   assert.equal(r2.fallbacks, 0);
 
-  const r3 = runBoth(() => liftReexecutableText(sample));
+  const r3 = runStyleBoth(options => liftReexecutableText(sample, options));
   assert.deepEqual(r3.wasmRes, r3.jsRes);
   assert.ok(r3.calls >= 1);
   assert.equal(r3.fallbacks, 0);

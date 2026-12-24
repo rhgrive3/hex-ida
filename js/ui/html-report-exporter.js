@@ -9,7 +9,11 @@
 export const DEFAULT_MAX_HTML_BYTES = 16 * 1024 * 1024; // 16 MiB
 const MINIMAL_REPORT = '<!DOCTYPE html><html lang="en"><head><title>Truncated</title></head><body>Truncated</body></html>';
 export const MIN_HTML_REPORT_BYTES = MINIMAL_REPORT.length;
-export const HTML_REPORT_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';";
+// G-05: only the exact emitted stylesheet and search script are authorized.
+// Tests hash the UTF-8 bytes of both emitted blocks to detect hash drift.
+export const HTML_REPORT_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; "
+  + "style-src 'sha256-g+yk5oUXI2YdkMvbfMBSP9nxYgtl6zhwB25RmvQ31F0='; "
+  + "script-src 'sha256-xVKR3zYlKPXcb2E56JkxYZ6RjPnXBXJuSZotrmGNJuw=';";
 
 const HTML_ESCAPE_MAP = Object.freeze({
   '&': '&amp;',

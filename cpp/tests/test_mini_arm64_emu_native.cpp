@@ -726,6 +726,95 @@ static void test_widening_high_mul_and_lse_atomics() {
   std::puts("  [OK] widening/high mul and LSE atomic unit tests PASS");
 }
 
+static void test_b004_bfm_and_cff_unflatten_fixes() {
+  // B-004: BFM (opc=1, e.g. BFI x3, x0, #0, #16 -> 0xB3403C03) preserves upper bits of Rd,
+  // so indirect-branch resolution must fail-closed when Rd (x3) was not initialized.
+  {
+    const uint32_t bfm_uninit_rd[] = {
+        0xB3403C03u,  // bfm x3, x0, #0, #15 (bfxil x3, x0, #0, #16) with x3 uninitialized
+        0xD61F0060u,  // br x3
+    };
+    uint8_t code[sizeof(bfm_uninit_rd)];
+    for (size_t i = 0; i < 2; ++i) encode_le32(code + i * 4u, bfm_uninit_rd[i]);
+    HexIndirectTargetResult res{};
+    assert(hex_deobf_resolve_indirect_target(code, sizeof(code), 0xB000u, 0xB000u, 0x1234u, 32u,
+                                             &res) == HEX_OK);
+    assert(res.resolved == 0u);
+  }
+  // B-004: UBFM (opc=2, e.g. ubfx x3, x0, #0, #16 -> 0xD3403C03) overwrites all bits of Rd,
+  // so indirect-branch resolution succeeds even when x3 was not previously initialized.
+  {
+    const uint32_t ubfm_uninit_rd[] = {
+        0xD3403C03u,  // ubfm x3, x0, #0, #15 (ubfx x3, x0, #0, #16)
+        0xD61F0060u,  // br x3
+    };
+    uint8_t code[sizeof(ubfm_uninit_rd)];
+    for (size_t i = 0; i < 2; ++i) encode_le32(code + i * 4u, ubfm_uninit_rd[i]);
+    HexIndirectTargetResult res{};
+    assert(hex_deobf_resolve_indirect_target(code, sizeof(code), 0xB100u, 0xB100u, 0x2000u, 32u,
+                                             &res) == HEX_OK);
+    assert(res.resolved == 1u);
+    assert(res.target_va == 0x2000ULL);
+    assert(res.reg_index == 3u);
+  }
+
+  // R1-C-003 & R1-C-002: entry block with wildcard state_var_id == 0u matches non-zero
+  // dispatcher state_var_id, and hex_cff_unflatten runs cleanly with stack-local CffWorkBuf.
+  {
+    HexCffBlock blks[6]{};
+    // 0: entry (wildcard state_var_id = 0, updates state to 0x10)
+    blks[0].block_id = 0u;
+    blks[0].flags = HEX_CFF_BLK_ENTRY | HEX_CFF_BLK_UPDATES_STATE;
+    blks[0].state_var_id = 0u;
+    blks[0].next_state_true = 0x10ULL;
+    // 1: dispatcher (state_var_id = 7)
+    blks[1].block_id = 1u;
+    blks[1].flags = HEX_CFF_BLK_HAS_SWITCH;
+    blks[1].state_var_id = 7u;
+    // 2..5: 4 real blocks matching 0x10..0x40
+    const uint64_t states[4] = {0x10ULL, 0x20ULL, 0x30ULL, 0x40ULL};
+    for (uint32_t k = 0u; k < 4u; ++k) {
+      blks[2u + k].block_id = 2u + k;
+      blks[2u + k].has_match_state = 1u;
+      blks[2u + k].match_state = states[k];
+      blks[2u + k].state_var_id = 7u;
+      if (k < 3u) {
+        blks[2u + k].flags = HEX_CFF_BLK_UPDATES_STATE;
+        blks[2u + k].next_state_true = states[k + 1u];
+      } else {
+        blks[2u + k].flags = HEX_CFF_BLK_HAS_EXIT;
+      }
+    }
+    const HexCffEdge in_edges[] = {
+        {0u, 1u, HEX_CFF_EDGE_UNCOND, 0u},
+        {1u, 2u, HEX_CFF_EDGE_UNCOND, 0u},
+        {1u, 3u, HEX_CFF_EDGE_UNCOND, 0u},
+        {1u, 4u, HEX_CFF_EDGE_UNCOND, 0u},
+        {1u, 5u, HEX_CFF_EDGE_UNCOND, 0u},
+        {2u, 1u, HEX_CFF_EDGE_UNCOND, 0u},
+        {3u, 1u, HEX_CFF_EDGE_UNCOND, 0u},
+        {4u, 1u, HEX_CFF_EDGE_UNCOND, 0u},
+    };
+    HexCffEdge out_edges[16]{};
+    HexCffUnflattenResult cff_res{};
+    assert(hex_cff_unflatten(blks, 6u, in_edges, 8u, out_edges, 16u, &cff_res) == HEX_OK);
+    assert(cff_res.status == HEX_CFF_STATUS_RECOVERED);
+    assert(cff_res.recovered_edge_count == 4u);
+    assert(out_edges[0].src_block == 0u && out_edges[0].dst_block == 2u);
+    assert(out_edges[1].src_block == 2u && out_edges[1].dst_block == 3u);
+    assert(out_edges[2].src_block == 3u && out_edges[2].dst_block == 4u);
+    assert(out_edges[3].src_block == 4u && out_edges[3].dst_block == 5u);
+
+    // Negative check: mismatched non-zero entry state_var_id (8 != 7) must still fail closed.
+    blks[0].state_var_id = 8u;
+    HexCffUnflattenResult bad_res{};
+    assert(hex_cff_unflatten(blks, 6u, in_edges, 8u, out_edges, 16u, &bad_res) == HEX_OK);
+    assert(bad_res.status == HEX_CFF_STATUS_ABORT_GUARD);
+    assert(bad_res.guard_fail_reason == HEX_CFF_GUARD_UNRESOLVED_EDGE);
+  }
+  std::puts("  [OK] B-004 BFM & R1-C-002/R1-C-003 CFF unit tests PASS");
+}
+
 int main() {
   test_basic_integer_and_determinism();
   test_stack_store_load_and_branch();
@@ -734,6 +823,7 @@ int main() {
   test_softfloat_comprehensive();
   test_v2_fp_simd_instructions();
   test_widening_high_mul_and_lse_atomics();
+  test_b004_bfm_and_cff_unflatten_fixes();
   std::puts("test_mini_arm64_emu_native: PASS");
   return 0;
 }

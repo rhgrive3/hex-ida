@@ -14,6 +14,7 @@ const TOTAL_DEFAULTS = Object.freeze({ workUnits: 1000000, bytesRead: 64 * 1024 
   artifactsMaterialized: 1024, pagesFetched: 4096, queueOperations: 1000000, nodes: 131072, edges: 524288,
   results: 1024, calls: 4096, deadlineMs: 1000, yieldEvery: 256 });
 const SESSIONS = new WeakSet();
+let nextBudgetScope = 0;
 
 class QueryFrontier {
   #rows = new Map(); #overflow = 0;
@@ -45,7 +46,7 @@ export class SemanticQueryExecution {
   #scan = 0; #sources = []; #sourceIndex = 0; #search = null; #phase = 'load';
   #busy = false; #closed = false; #steps = 0; #totalResults = 0; #totalPaths = 0;
   #maximumSteps; #seenFunctions = []; #terminalReason = null; #retainedBytes = 0;
-  #scopeBuilder; #sinkMatches = new Map(); #onResult; #parentBudget;
+  #scopeBuilder; #sinkMatches = new Map(); #onResult;
   #flowScopes = []; #flowSearches = []; #flowCuts = new Set(); #ownerCurrents = [];
 
   constructor({ plan, world, assumptions, loadProjection, isCurrent, totalLimits = {}, maximumSteps = 128, scopeBuilder = null, parentBudget = null, onResult = null } = {}) {
@@ -53,16 +54,16 @@ export class SemanticQueryExecution {
     if (typeof loadProjection !== 'function' || typeof isCurrent !== 'function') contractFail('semantic-execution-host-capabilities');
     if (scopeBuilder !== null && !(scopeBuilder instanceof ScopedInterproceduralProjectionBuilder)) contractFail('semantic-query-scope-builder');
     if (parentBudget !== null && !(parentBudget instanceof ResourceBudget) || onResult !== null && typeof onResult !== 'function') contractFail('semantic-query-parent-or-result-hook');
-    this.#onResult = onResult; this.#parentBudget = parentBudget;
+    this.#onResult = onResult;
     this.#scopeBuilder = scopeBuilder;
     this.#maximumSteps = exactInteger(maximumSteps, 'semantic-execution-step-cap', { min: 1, max: 512 });
     this.#world = world; this.#assumptions = assumptions; this.#plan = plan; this.#load = loadProjection; this.#current = isCurrent;
     const limits = normalizeQueryLimits({ ...TOTAL_DEFAULTS, ...snapshotContractData(totalLimits) });
     const resources = Object.fromEntries(Object.entries(limits).filter(([key]) => !['deadlineMs', 'yieldEvery'].includes(key)));
-    this.#ledger = new ResourceBudget(resources, { name: `semantic-query-session.${parentBudget?.children.size ?? 0}`, parent: parentBudget, signal: this.#controller.signal });
     if (!globalThis.crypto?.getRandomValues) contractFail('semantic-query-session-random-required');
     const nonce = [...globalThis.crypto.getRandomValues(new Uint32Array(4))].map((n) => n.toString(16).padStart(8, '0')).join('');
     this.#id = createEntityId({ binaryId: world.binarySet[0].binaryId, kind: 'semantic-query-execution', identity: { planId: plan.id, nonce } });
+    this.#ledger = new ResourceBudget(resources, { name: `semantic-query-session.${++nextBudgetScope}`, parent: parentBudget, signal: this.#controller.signal });
     for (const requirement of plan.requirements) {
       if (requirement === 'bound-interprocedural-flow-summaries' && !scopeBuilder) {
         this.#frontier.add('interprocedural-flow-owner-not-bound'); this.#flowCuts.add('interprocedural-flow-owner-not-bound');
@@ -321,7 +322,7 @@ export class SemanticQueryExecution {
         this.#frontier.add(stopped, { functionId: this.#plan.query.scope.functionIds[this.#functionIndex] ?? null });
         // Exhausting the total ledger cannot be fixed by resuming with a fresh
         // child deadline. Retain no unbounded zombie execution after that point.
-        if (Object.keys(this.#ledger.limits).some((name) => this.#ledger.remaining(name) === 0)) this.#finishLimited('session-resource-limit');
+        if (!this.#ledger.disposed && Object.keys(this.#ledger.limits).some((name) => this.#ledger.remaining(name) === 0)) this.#finishLimited('session-resource-limit');
       }
     } finally { this.#busy = false; work.dispose(); }
     const resumable = !this.done && executionStatus !== 'stale' && executionStatus !== 'cancelled';
@@ -346,9 +347,13 @@ export class SemanticQueryExecution {
       cost: { step: work.cost(), total: this.#ledger.snapshot(), steps: this.#steps } });
   }
   close(reason = 'closed') {
-    this.#closed = true; this.#terminalReason ??= reason; this.#releaseProjection(); this.#scopeBuilder?.close();
-    if (this.#parentBudget) for (const [key, child] of this.#parentBudget.children) if (child === this.#ledger) this.#parentBudget.children.delete(key);
-    if (!this.#controller.signal.aborted) this.#controller.abort(new Error(`semantic-query-${reason}`));
+    if (this.#closed) return;
+    this.#closed = true; this.#terminalReason ??= reason;
+    try { this.#releaseProjection(); this.#scopeBuilder?.close(); }
+    finally {
+      if (!this.#controller.signal.aborted) this.#controller.abort(new Error(`semantic-query-${reason}`));
+      this.#ledger.dispose();
+    }
   }
 }
 export function isSemanticQueryExecution(value) { return SESSIONS.has(value); }

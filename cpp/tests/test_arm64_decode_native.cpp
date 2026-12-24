@@ -317,6 +317,23 @@ static void test_issue_regressions_and_formatting() {
     assert(hex_arm64_classify_word(0x1e02fc00U) == HEX_ARM64_KIND_FCONV);
     assert(hex_arm64_classify_word(0x9e42c020U) == HEX_ARM64_KIND_FCONV);
   }
+  // NEON structure examples independently decoded by the Capstone test oracle.
+  const struct { uint32_t word; const char* mn; const char* ops; } neon[] = {
+    {0x4d40c020u, "ld1r", "{v0.16b}, [x1]"},
+    {0x0dffc482u, "ld2r", "{v2.4h, v3.4h}, [x4], #0x4"},
+    // LLVM MC Disassembler/AArch64/neon-instructions.txt: arrangement counts
+    // survive both immediate post-index and wrapped register lists.
+    {0x0ddfe000u, "ld3r", "{v0.8b, v1.8b, v2.8b}, [x0], #0x3"},
+    {0x0dfeebffu, "ld4r", "{v31.2s, v0.2s, v1.2s, v2.2s}, [sp], x30"},
+    {0x4d401ca4u, "ld1", "{v4.b}[15], [x5]"},
+    {0x4cc64bffu, "ld3", "{v31.4s, v0.4s, v1.4s}, [sp], x6"},
+  };
+  for (const auto& ex : neon) {
+    HexArm64Decoded d{};
+    assert(hex_arm64_decode_word(ex.word, 0x1000u, &d) == HEX_OK);
+    assert(d.has_memory && d.memory.vector);
+    assert(std::strcmp(d.mn, ex.mn) == 0 && std::strcmp(d.ops, ex.ops) == 0);
+  }
   // Formatting: post-index disp==0 keeps ", #0x0"; unformatted valid insn is "" not "udf"
   {
     HexArm64Decoded d{};
@@ -426,9 +443,74 @@ static void test_arm64e_pac_recognition_and_gate() {
 
 }  // namespace
 
+static void test_rcpc_register_load_fixed_encoding() {
+  for (uint32_t size = 0u; size < 4u; ++size) {
+    const uint32_t word = 0x38bfc020u | (size << 30u);
+    HexArm64Decoded decoded{};
+    assert(hex::arm64::is_ldapr_insn(word));
+    assert(hex_arm64_decode_word(word, 0x1000u, &decoded) == HEX_OK);
+    assert(decoded.has_memory && decoded.memory.load && decoded.memory.size == (1u << size));
+    assert(decoded.memory.atomic_op == HEX_ARM64_ATOMIC_ACQ_LOAD);
+    for (uint32_t rs = 0u; rs < 31u; ++rs) {
+      const uint32_t other = (word & ~(31u << 16u)) | (rs << 16u);
+      assert(!hex::arm64::is_ldapr_insn(other));
+      assert(hex_arm64_decode_word(other, 0x1000u, &decoded) == HEX_OK);
+      assert(!decoded.has_memory || decoded.memory.atomic_op != HEX_ARM64_ATOMIC_ACQ_LOAD);
+    }
+  }
+}
+
+static void test_rcpc3_post_index_register_load() {
+  // LLVM MC AArch64/armv8.9a-lrcpc3.s, plus the destination-ZR control.
+  const struct {
+    uint32_t word;
+    uint8_t base, rt, size;
+    const char* ops;
+  } cases[] = {
+    {0x99c00be3U, 31U, 3U, 4U, "w3, [sp], #0x4"},
+    {0x99c009e3U, 15U, 3U, 4U, "w3, [x15], #0x4"},
+    {0xd9c009e3U, 15U, 3U, 8U, "x3, [x15], #0x8"},
+    {0xd9c009ffU, 15U, 31U, 8U, "xzr, [x15], #0x8"},
+  };
+  for (const auto& ex : cases) {
+    HexArm64Decoded d{};
+    assert(hex_arm64_decode_word(ex.word, 0x1000U, &d) == HEX_OK);
+    assert(d.kind == HEX_ARM64_KIND_ATOMIC && d.cap == HEX_ARM64_CAP_FALLBACK);
+    assert(d.has_memory && d.memory.load && d.memory.atomic && !d.memory.store);
+    assert(d.memory.mode == HEX_ARM64_MEM_MODE_POST && d.memory.has_disp && d.memory.disp == ex.size);
+    assert(d.memory.base == ex.base && d.memory.reg == ex.rt && d.memory.size == ex.size);
+    assert(bool(d.memory.acquire) == (ex.rt != 31U));
+    assert(d.memory.ordering == (ex.rt != 31U ? HEX_ARM64_ORDER_ACQUIRE : HEX_ARM64_ORDER_RELAXED));
+    assert(std::strcmp(d.mn, "ldapr") == 0 && std::strcmp(d.ops, ex.ops) == 0);
+    assert(hex::arm64::is_ldapr_insn(ex.word) && hex::arm64::is_ldapr_post_index(ex.word));
+    assert(hex::arm64::classify_insn(ex.word) == hex::arm64::InsnClass::LOAD);
+    const auto ru = hex::arm64::decode_reg_usage(ex.word);
+    const uint32_t base_mask = ex.base < 31U ? 1U << ex.base : 0U;
+    const uint32_t dest_mask = ex.rt < 31U ? 1U << ex.rt : 0U;
+    assert(ru.gp_read == base_mask && ru.gp_base_read == base_mask);
+    assert(ru.gp_write == (base_mask | dest_mask));
+    assert(hex::arm64::gp_write_reg_mask(ex.word) == ru.gp_write);
+  }
+  // Raw overlapping encoding may write X0, but cannot establish an ABI return width.
+  for (const uint32_t word : {0x99c00800U, 0xd9c00800U}) {
+    const auto ru = hex::arm64::decode_reg_usage(word);
+    assert(ru.gp_write == 1U && ru.ret_write_kind == 0U);
+  }
+  assert(hex::arm64::decode_reg_usage(0x99c00820U).ret_write_kind == 1U);
+  assert(hex::arm64::decode_reg_usage(0xd9c00820U).ret_write_kind == 2U);
+  // No fabricated post-index byte/halfword forms, and no neighboring group aliases.
+  for (const uint32_t word : {0x19c009e3U, 0x59c009e3U, 0x99c005e3U,
+                              0x99c109e3U, 0xd98009e3U, 0x99440a9cU}) {
+    assert(!hex::arm64::is_ldapr_insn(word));
+    HexArm64Decoded d{};
+    assert(hex_arm64_decode_word(word, 0x1000U, &d) == HEX_OK);
+    assert(std::strcmp(d.mn, "ldapr") != 0);
+  }
+}
+
 static void test_audit_isa_decoder_and_reg_usage_fixes() {
   // 1. New instruction classifications in arm64_decode.cpp & arm64_insn_bits.hpp
-  assert(hex_arm64_classify_word(0xf8a0c020U) == HEX_ARM64_KIND_ATOMIC);  // ldapr x0, [x1]
+  assert(hex_arm64_classify_word(0xf8bfc020U) == HEX_ARM64_KIND_ATOMIC);  // ldapr x0, [x1]
   assert(hex_arm64_classify_word(0xd9408020U) == HEX_ARM64_KIND_ATOMIC);  // ldapur x0, [x1, #8]
   assert(hex_arm64_classify_word(0xd9008020U) == HEX_ARM64_KIND_ATOMIC);  // stlur x0, [x1, #8]
   assert(hex_arm64_classify_word(0xf8200420U) == HEX_ARM64_KIND_LOAD);    // ldraa x0, [x1]
@@ -440,7 +522,7 @@ static void test_audit_isa_decoder_and_reg_usage_fixes() {
   assert(hex_arm64_classify_word(0x4c407020U) == HEX_ARM64_KIND_LOAD);    // ld1 {v0.16b}, [x1]
   assert(hex_arm64_classify_word(0x4c007020U) == HEX_ARM64_KIND_STORE);   // st1 {v0.16b}, [x1]
 
-  assert(hex::arm64::classify_insn(0xf8a0c020U) == hex::arm64::InsnClass::LOAD);
+  assert(hex::arm64::classify_insn(0xf8bfc020U) == hex::arm64::InsnClass::LOAD);
   assert(hex::arm64::classify_insn(0xd9408020U) == hex::arm64::InsnClass::LOAD);
   assert(hex::arm64::classify_insn(0xd9008020U) == hex::arm64::InsnClass::STORE);
   assert(hex::arm64::classify_insn(0xf8200420U) == hex::arm64::InsnClass::LOAD);
@@ -523,6 +605,8 @@ int main() {
   test_issue_regressions_and_formatting();
   test_arm64e_pac_recognition_and_gate();
   test_audit_isa_decoder_and_reg_usage_fixes();
+  test_rcpc_register_load_fixed_encoding();
+  test_rcpc3_post_index_register_load();
   std::printf("test_arm64_decode_native (86 real ELF words + capability gate + regressions + arm64e PAC + audit fixes, ASan+UBSan): ALL PASS\n");
   return 0;
 }

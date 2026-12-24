@@ -77,6 +77,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/auth/oauth-start-rate-limit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/auth/server.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -120,12 +125,7 @@
     {
       "path": "tests/ci/circleci-impact.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ci/final-head-admission-6570.test.mjs",
@@ -245,12 +245,7 @@
     {
       "path": "tests/issue-9257-build-userscript-comments.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "exit=1",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9278-freebuff-ancestor-symlink.test.mjs",
@@ -270,12 +265,7 @@
     {
       "path": "tests/issue-9298-build-userscript-member-importscripts.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9298-build-userscript-member-importscripts.test.mjs",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9304-freebuff-version-order.test.mjs",
@@ -290,12 +280,7 @@
     {
       "path": "tests/issue-9308-build-userscript-template-interpolation.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9308-build-userscript-template-interpolation.test.mjs",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9309-freebuff-repo-home-migration.test.mjs",
@@ -320,12 +305,7 @@
     {
       "path": "tests/issue-9342-build-userscript-regex-importscripts.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9342-build-userscript-regex-importscripts.test.mjs",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9347-userscript-directory-swap.test.mjs",
@@ -400,12 +380,7 @@
     {
       "path": "tests/issue-9569-userscript-build-bound-provenance.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/issue-9569-userscript-build-bound-provenance.test.mjs",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issue-9587-freebuff-source-byte-stability.test.mjs",
@@ -576,6 +551,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/phase4/migration/chunk-hydration-resident-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase4/migration/issue-8738-artifact-payload-materialization-budget.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -689,12 +669,7 @@
     {
       "path": "tests/plugin-sandbox-cancellation-20260830.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /controller\\.signal\\.aborted \\|\\| !sheet\\.root\\.isConnected/.",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/project-migration-contract.mjs",
@@ -719,12 +694,7 @@
     {
       "path": "tests/sandbox-opaque-output-budget-5493.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "# SyntaxError: Unexpected token 'export'",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/sandbox-output-budget.test.mjs",
@@ -1043,12 +1013,7 @@
     {
       "path": "tests/userscript-version.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "AssertionError [ERR_ASSERTION]: userscript must contain a numeric 1.0.<source epoch> version",
-        "owner": "WO-2",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/userscript-worker-arraybuffer.mjs",
