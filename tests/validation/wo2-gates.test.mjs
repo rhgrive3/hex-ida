@@ -1079,7 +1079,7 @@ test('#10079: WO-3 self-test arguments reach the two real merge scripts', () => 
   }
 });
 
-test('REG-UI-ENGINE-PATHS: a push that only replaces the engine runs the UI regression', () => {
+test('REG-UI-ENGINE-PATHS (#10171): a push that only replaces the engine runs the UI regression', () => {
   const workflow = fs.readFileSync(new URL('../../.github/workflows/ui-regression.yml', import.meta.url), 'utf8');
   const push = workflow.slice(workflow.indexOf('  push:'), workflow.indexOf('  workflow_dispatch:'));
   for (const path of ['wasm/**', 'js/core/hex-engine-wasm.js']) assert.ok(push.includes(`- '${path}'`), path);
