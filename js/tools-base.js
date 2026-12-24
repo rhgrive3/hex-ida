@@ -86,7 +86,7 @@ function input(placeholder, value) {
 function field(node, label, onGo) {
   const f = el('div', 'field');
   f.append(node);
-  if (label) f.append(button(label, 'chip', onGo));
+  if (label) f.append(button(label, 'chip strong', onGo));
   return f;
 }
 
@@ -119,7 +119,7 @@ export function currentFunctionAddr(app) {
 function fnName(app, addr) {
   if (addr == null) return '—';
   const n = app.symbols ? (app.symbols.nameAt(addr) || app.symbols.label(addr)) : null;
-  return n ? shortName(n) : 'sub_' + addr.toString(16).toUpperCase();
+  return n ? prettyName(n) : 'sub_' + addr.toString(16).toUpperCase();
 }
 
 function needFunction(app) {
@@ -916,7 +916,7 @@ export async function showTypes(app, addr) {
     }
     body.append(locals);
 
-    body.append(noteBox('★ の数は「どれくらい確からしいか」です。タップすると自分で型を決められます。'));
+    body.append(noteBox(pick('型を選ぶと変更できます。', 'Select a type to change it.')));
   };
 
   const body = el('div');
@@ -926,7 +926,7 @@ export async function showTypes(app, addr) {
 
 function confidenceMark(conf) {
   const n = conf >= 0.85 ? 3 : conf >= 0.6 ? 2 : 1;
-  return '★'.repeat(n) + '☆'.repeat(3 - n);
+  return ['', pick('確度 低', 'Low'), pick('確度 中', 'Medium'), pick('確度 高', 'High')][n];
 }
 
 function pickType(app, funcAddr, key, current, onDone) {
@@ -2804,16 +2804,19 @@ export function showPlugins(app) {
     l.append(groupRow('入っているプラグイン（' + app.plugins.plugins.length + '）'));
     if (!app.plugins.plugins.length) l.append(tapRow('まだありません', { disabled: true }));
     for (const p of app.plugins.plugins) {
-      l.append(tapRow(p.name, {
+      const pluginRow = tapRow(p.name, {
         sub: (p.description || '') + '\n出どころ: ' + p.origin,
         onTap: () => {
+          const rect = pluginRow.getBoundingClientRect();
           menu([
             { label: '実行する', action: () => runPlugin(p) },
             { label: '中身を見る', action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
             { label: '外す', action: () => { app.plugins.remove(p.id); render(); toast('外しました'); } },
-          ], window.innerWidth / 2, 200);
+          ], rect.left + 12, rect.bottom);
         },
-      }));
+      });
+      pluginRow.classList.add('plugin-row');
+      l.append(pluginRow);
     }
     body.append(l);
 

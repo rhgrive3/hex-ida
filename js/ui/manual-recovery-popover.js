@@ -798,12 +798,18 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     stack: pick('スタックスロット', 'Stack Slots'),
     shifted: pick('シフトポインタ', 'Shifted Ptrs'),
   };
+  const categories = el('select', 'hex-recovery-picker');
+  categories.setAttribute('aria-label', pick('復元する項目', 'Recovery category'));
+  categories.addEventListener('change', () => controller.setTab(categories.value), { signal });
   const tabBtns = new Map();
   for (const tab of RECOVERY_TABS) {
     const btn = el('button', 'hex-recovery-tab', tabLabels[tab]);
     btn.type = 'button';
     btn.setAttribute('data-tab', tab);
     btn.addEventListener('click', () => controller.setTab(tab), { signal });
+    const option = el('option', '', tabLabels[tab]);
+    option.value = tab;
+    categories.appendChild(option);
     tabBar.appendChild(btn);
     tabBtns.set(tab, btn);
   }
@@ -866,6 +872,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   footer.appendChild(redoBtn);
 
   root.appendChild(header);
+  root.appendChild(categories);
   root.appendChild(tabBar);
   root.appendChild(errorBanner);
   root.appendChild(segmentForm);
@@ -879,6 +886,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   function sync(snap) {
     root.setAttribute('data-open', snap.open ? 'true' : 'false');
     root.setAttribute('data-active-tab', snap.activeTab);
+    categories.value = snap.activeTab;
     for (const [tab, btn] of tabBtns.entries()) {
       btn.setAttribute('aria-pressed', String(tab === snap.activeTab));
     }

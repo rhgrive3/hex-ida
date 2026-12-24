@@ -426,6 +426,7 @@ export function renderSlicePanel(controller, options = {}) {
       targetMeta.textContent = '';
     }
 
+    summaryBadge.hidden = !snap.deobfSummary.total;
     summaryBadge.textContent = snap.deobfSummary.total > 0
       ? t('slice.deobfOverlays', { n: snap.deobfSummary.total })
       : t('slice.noDeobfOverlays');
@@ -452,7 +453,8 @@ export function renderSlicePanel(controller, options = {}) {
       }
 
       const rowHead = el('div', 'hex-slice-step-head');
-      const roleSpan = el('span', 'hex-slice-step-role', step.role);
+      const role = { source: '入力', transform: '計算', 'call-arg': '引数', 'call-ret': '戻り値', 'mem-load': '読み込み', 'mem-store': '書き込み', sink: '出力' };
+      const roleSpan = el('span', 'hex-slice-step-role', pick(role[step.role] || step.role, step.role));
       const vaBtn = el('button', 'hex-slice-va-link', step.va);
       vaBtn.type = 'button';
       vaBtn.setAttribute('data-va', step.va);
@@ -463,7 +465,7 @@ export function renderSlicePanel(controller, options = {}) {
       rowHead.appendChild(vaBtn);
       rowHead.appendChild(fnSpan);
 
-      const exprCode = el('code', 'hex-slice-expr', step.expr);
+      const exprCode = el('code', 'hex-slice-expr', /^use @ 0x[0-9a-f]+$/i.test(step.expr) ? pick('この位置で使用', 'Used here') : step.expr);
       li.appendChild(rowHead);
       li.appendChild(exprCode);
 

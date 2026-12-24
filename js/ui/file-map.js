@@ -58,6 +58,10 @@ export function mapColumns({ starts, from, size, width }) {
 export function createFileMap({ starts, region, nameAt, currentFunction, bookmarks, open }) {
   const root = h('div', 'ui-file-map');
   root.setAttribute('aria-hidden', 'true');
+  const description = document.documentElement?.lang === 'ja'
+    ? 'ファイル内の関数の位置。押すとその位置へ移動します。'
+    : 'Function positions in the file. Click to jump.';
+  root.title = description;
   const canvas = document.createElement('canvas');
   root.append(canvas);
   root.hidden = true;
@@ -139,7 +143,8 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
   root.addEventListener('pointermove', (event) => {
     const start = functionAtPointer(event);
     const title = start == null ? '' : `${nameAt(start) || ''}\n0x${start.toString(16).toUpperCase()}`.trim();
-    if (root.title !== title) root.title = title;
+    const hint = title ? title + '\n' + description : description;
+    if (root.title !== hint) root.title = hint;
   });
   root.addEventListener('click', (event) => {
     const start = functionAtPointer(event);

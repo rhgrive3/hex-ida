@@ -54,6 +54,8 @@ export function renderGraph(nodes, edges, opts) {
 
   const callGraphView = edges.some(edge => edge.kind === 'call' || edge.kind === 'candidate-call');
   const center = callGraphView ? nodes.find(node => node.kind === 'entry')?.id : null;
+  const ranks = callGraphView ? [...new Set(Array.from(layout.pos.values(), box => box.y))].sort((a, b) => a - b) : [];
+  const nextRank = new Map(ranks.map((y, i) => [y, ranks[i + 1]]));
   const edgeMeta = new WeakMap();
   const nodeAction = new WeakMap();
 
@@ -62,7 +64,18 @@ export function renderGraph(nodes, edges, opts) {
     const e = route.edge;
     const cls = 'g-edge ' + (e.kind || 'jump');
     const markerId = e.kind === 'true' ? 'gt' : e.kind === 'false' ? 'gf' : e.kind === 'back' ? 'gb' : 'ga';
-    const d = roundedOrthogonalPath(route.points);
+    // #10172 N9: immediate calls between adjacent ranks share a single
+    // branch line. Leave recursive, candidate and multi-rank routes intact.
+    const from = layout.pos.get(e.from), to = layout.pos.get(e.to);
+    const direct = callGraphView && e.kind === 'call' && (e.from === center || e.to === center);
+    const branch = direct && from && to && to.y > from.y + from.h
+      && nextRank.get(from.y) === to.y;
+    let d = roundedOrthogonalPath(route.points);
+    if (branch) {
+      const x = from.x + from.w / 2, end = to.x + to.w / 2;
+      const y = from.y + from.h, mid = (y + to.y) / 2;
+      d = 'M ' + x + ' ' + y + ' V ' + mid + ' H ' + end + ' V ' + to.y;
+    }
     const indirect = center != null && e.from !== center && e.to !== center;
     const group = svgEl('g', { class: indirect ? 'g-edge-group is-indirect' : 'g-edge-group' });
 
@@ -83,7 +96,8 @@ export function renderGraph(nodes, edges, opts) {
     });
     edgeMeta.set(hit, { path, halo, baseWidth: e.kind === 'back' ? 2.5 : 1.6, haloBase });
 
-    group.append(hit, halo, path);
+    if (branch) group.append(hit, path);
+    else group.append(hit, halo, path);
 
     if (e.label && route.label) {
       const w = e.label.length * 12 + 10;

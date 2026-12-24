@@ -58,6 +58,7 @@ import { probeFunction, summarize as summarizeProbe, arityFromPseudocode, format
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
 import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenanceStatus } from './evidence-model.js';
 import { uiRoot } from '../ui-root.js';
+import { createLauncher } from '../ai/ui/launcher.js';
 import {
   createDecompilerProvenanceView, createReadingControls, appendHighlighted, attachTokenHighlight,
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
@@ -763,7 +764,7 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
       ? text(`変数を「${nextName}」に変更しました。`, `Renamed variable to "${nextName}".`)
       : text(`変数名を「${varKey}」に戻しました。`, `Restored variable name "${varKey}".`));
   };
-  fieldWrap.append(nameIn, button(text('決定', 'Save'), 'chip', apply));
+  fieldWrap.append(nameIn, button(text('決定', 'Save'), 'chip strong', apply));
   sheet.body.append(fieldWrap);
   if (initialCustom) {
     sheet.body.append(button(text('元の変数名に戻す', 'Restore original name'), 'tb-btn danger', () => {
@@ -1078,30 +1079,26 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
     const steps = missionSteps(app);
     const doneCount = steps.filter((x) => x.done).length;
     const heading = h('h3', 'ui-quickstart-heading', text(`進捗 ${doneCount} / ${steps.length}`, `Progress ${doneCount} / ${steps.length}`));
-    const list = h('ol', 'ui-mission-steps');
-    const next = steps.find((x) => !x.done) || null;
+    const list = h('ul', 'ui-mission-steps');
+    // Opening a function directly skips the optional goal picker.
+    const hasFunction = steps.some((s) => s.id === 'open' && s.done);
+    const next = steps.find((x) => !x.done && (x.id !== 'goal' || !hasFunction)) || null;
     const fn = missionFunction(app);
+    const actions = {
+      open: () => router?.navigate?.(fn != null ? '/function/' + fn.toString() + '/overview' : '/explorer/functions'),
+      pseudo: fn == null ? null : () => router?.navigate?.('/function/' + fn.toString() + '/pseudocode'),
+      name: fn == null ? null : () => showRename(app, fn),
+      note: fn == null ? null : () => showComment(app, fn),
+      report: () => exportReportFromProduct(app, 'html'),
+    };
     for (const step of steps) {
       const li = h('li', 'ui-mission-step' + (step.done ? ' is-done' : '') + (step === next ? ' is-next' : ''));
       if (step === next) li.setAttribute('aria-current', 'step');
-      li.append(h('span', 'ui-mission-mark', step.done ? '✓' : ''), h('span', 'ui-mission-label', text(step.ja, step.en)));
-      if (step === next) {
-        let action = null;
-        if (step.id === 'open') {
-          action = fn != null
-            ? uiButton(text('開く', 'Open'), { cls: 'ui-secondary-action', onClick: () => router?.navigate?.('/function/' + fn.toString() + '/overview') })
-            : uiButton(text('索引', 'Explorer'), { cls: 'ui-secondary-action', onClick: () => router?.navigate?.('/explorer/functions') });
-        } else if (step.id === 'pseudo' && fn != null) {
-          action = uiButton(text('読む', 'Read'), { cls: 'ui-secondary-action', onClick: () => router?.navigate?.('/function/' + fn.toString() + '/pseudocode') });
-        } else if (step.id === 'name' && fn != null) {
-          action = uiButton(text('名前を付ける', 'Rename'), { cls: 'ui-secondary-action', onClick: () => showRename(app, fn) });
-        } else if (step.id === 'note' && fn != null) {
-          action = uiButton(text('書く', 'Write'), { cls: 'ui-secondary-action', onClick: () => showComment(app, fn) });
-        } else if (step.id === 'report') {
-          action = uiButton(text('書き出す', 'Export'), { cls: 'ui-secondary-action', onClick: () => exportReportFromProduct(app, 'html') });
-        }
-        if (action) li.append(action);
-      }
+      const label = text(step.ja, step.en);
+      const action = step === next && actions[step.id];
+      li.append(h('span', 'ui-mission-mark', step.done ? '✓' : ''), action
+        ? uiButton(label, { cls: 'ui-secondary-action', onClick: action })
+        : h('span', 'ui-mission-label', label));
       list.append(li);
     }
     wrap.replaceChildren(heading, list);
@@ -2278,8 +2275,8 @@ function getDataEntities(app) {
           kind: 'global',
           named: g.named !== false,
           region: g.region || '',
-          refLabel: g.refs != null && (g.refsComplete !== false || g.refs > 0)
-            ? text('参照 ', 'Refs ') + g.refs + (g.refsComplete === false ? '+' : '') : '',
+          refCount: g.refs != null && (g.refsComplete !== false || g.refs > 0)
+            ? String(g.refs) + (g.refsComplete === false ? '+' : '') : '',
           addr: g.addr,
           meta: metaParts.join(' · '),
         });
@@ -2816,6 +2813,8 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     content.append(virtual.root);
+    const more = content.querySelector('.ui-explorer-more');
+    if (more) content.append(more);
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
   };
 
@@ -3142,7 +3141,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'data') {
       const items = dataItems(app, q);
       showRows(items, (item) => {
-        const ref = item.refLabel;
+        const ref = item.refCount ? text('参照 ', 'Refs ') + item.refCount : '';
         const row = listRow({
           title: item.name, mono: true,
           subtitle: item.addr != null ? addressText(item.addr) : '',
@@ -3158,6 +3157,11 @@ function renderExplorer(app, router, route, routeContext = {}) {
             refs.setAttribute('aria-label', text('参照元を見る', 'Show cross-references') + ' · ' + item.meta);
           }
           const region = h('span', 'ui-data-region', item.region || '—');
+          if (refs) {
+            const caption = h('span', 'ui-xrefs-text', refs.textContent);
+            const short = item.refCount ? h('span', 'ui-xrefs-count', item.refCount) : uiIcon('callers', { size: 18 });
+            if (short) refs.replaceChildren(caption, short);
+          }
           region.title = item.region || '';
           row.querySelector('.ui-list-row-main').append(region);
         }
@@ -4573,6 +4577,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           try { initialAddr = BigInt(rawInitial); } catch { initialAddr = null; }
         }
         if (initialAddr == null) initialAddr = syncAddressFor(app, addr);
+        // #10172 N4: the prologue can first map to line 22. At function
+        // entry show the signature, not the first mapped expression.
+        if (initialAddr != null && BigInt(initialAddr) === BigInt(addr)) initialAddr = null;
         const functionComment = app.notes?.comment?.(addr) || '';
         let codeRef = null;
         let provenanceViewRef = null;
@@ -5160,6 +5167,21 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         : [];
       const calleesTruncated = rawCallees.length > calleesLimit;
       const callees = calleesTruncated ? rawCallees.slice(0, calleesLimit) : rawCallees;
+      const appendCalls = (body, list) => {
+        body.append(list);
+        const remaining = list.children.length - 4;
+        if (remaining <= 0) return;
+        const expand = uiButton(text(`あと${remaining}件`, `Show ${remaining} more`), {
+          cls: 'ui-secondary-action ui-expand-calls',
+          onClick: () => {
+            const open = list.classList.toggle('is-expanded');
+            expand.setAttribute('aria-expanded', String(open));
+            expand.textContent = open ? text('折りたたむ', 'Show fewer') : text(`あと${remaining}件`, `Show ${remaining} more`);
+          },
+        });
+        expand.setAttribute('aria-expanded', 'false');
+        body.append(expand);
+      };
       const callersCard = card(text(`呼び出し元 (${callers.length}${callersTruncated ? '+' : ''})`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
@@ -5183,7 +5205,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
           }));
         }
-        callersCard.body.append(list);
+        appendCalls(callersCard.body, list);
         if (callersTruncated) {
           callersCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
@@ -5209,7 +5231,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             onClick: () => openAddressTarget(app, router, target),
           }));
         }
-        calleesCard.body.append(list);
+        appendCalls(calleesCard.body, list);
         if (calleesTruncated) {
           calleesCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
@@ -5803,8 +5825,8 @@ function renderDiff(app,router,routeContext = {}) {
   const fallbackRouteController=routeContext.signal?null:new AbortController();
   const routeSignal=routeContext.signal||fallbackRouteController.signal;
   const compareScope=createChildTaskScope(routeSignal);
-  let virtual=null;
-  const disposeVirtual=()=>{virtual?.dispose();virtual=null;};
+  let virtual = null;
+  const disposeVirtual = () => { virtual?.dispose(); virtual = null; };
   const renderContent=()=>{
     disposeVirtual();
     host.replaceChildren();
@@ -5839,10 +5861,20 @@ function renderDiff(app,router,routeContext = {}) {
       return;
     }
     host.append(controls);
-    const counts={same:0,moved:0,changed:0,rewritten:0,new:0,deleted:0,unresolved:0};
-    for(const c of state.changes||[])counts[c.changeType]=(counts[c.changeType]||0)+1;
-    const summary=card(text('比較結果','Diff summary'));
-    summary.body.append(h('p','ui-body',text(`変更 ${counts.changed||0} · 書き直し ${counts.rewritten||0} · 移動 ${counts.moved||0} · 新規 ${counts.new||0} · 削除 ${counts.deleted||0} · 未確定 ${counts.unresolved||0}`,`${counts.changed||0} changed · ${counts.rewritten||0} rewritten · ${counts.moved||0} moved · ${counts.new||0} new · ${counts.deleted||0} deleted · ${counts.unresolved||0} unresolved`)));
+    const labels = {
+      changed: text('変更', 'Changed'), rewritten: text('書き直し', 'Rewritten'),
+      moved: text('移動', 'Moved'), new: text('新規', 'Added'), deleted: text('削除', 'Deleted'),
+      unresolved: text('未確定', 'Unresolved'),
+    };
+    const groups = new Map(Object.keys(labels).map((key) => [key, []]));
+    for (const change of state.changes || []) groups.get(change.changeType)?.push(change);
+    const unresolved = groups.get('unresolved');
+    const summary = card(text('比較結果', 'Diff summary'));
+    const totals = [...groups].filter(([, entries]) => entries.length)
+      .map(([key, entries]) => labels[key] + ' ' + entries.length);
+    const empty = state.completeness?.complete ? text('差分なし', 'No differences')
+      : text('確認した範囲では差分はありません。', 'No differences found in the compared functions.');
+    summary.body.append(h('p', 'ui-body', totals.join(' · ') || empty));
     if (state.completeness?.complete) {
       summary.body.append(h('p', 'ui-sub', text('すべての関数を比較しました。', 'Function sets and matching are complete.')));
     } else {
@@ -5862,9 +5894,93 @@ function renderDiff(app,router,routeContext = {}) {
       }
     }
     host.append(summary.root);
-    const interesting=(state.changes||[]).filter((c)=>c.changeType!=='same').slice(0,5000);
-    const render=(c)=>{const current=c.after?.address??null;const previous=c.before?.address??null;const title=c.after?.name||c.before?.name||(current!=null?functionName(app,current):text('削除された関数','Deleted function'));const tags=c.semanticChange?.tags?.join(', ')||'';return listRow({title,subtitle:[c.changeType,current!=null?addressText(current):previous!=null?'old '+addressText(previous):'',tags].filter(Boolean).join(' · '),badge:evidenceBadge(c.changeType==='unresolved'?'unverified':c.confidence>=0.82?'confirmed':'likely'),onClick:current!=null?()=>router.navigate('/function/'+BigInt(current).toString()+'/overview'):null});};
-    if(interesting.length>100){virtual=new VirtualList({items:interesting,rowHeight:64,ariaLabel:text('変更関数','Changed functions'),renderRow:render});host.append(virtual.root);}else{const list=h('div','ui-list');for(const c of interesting)list.append(render(c));host.append(list);}
+    const address = (side) => side?.address != null ? addressText(side.address) : '—';
+    const renderChange = (c) => {
+      const line = h('button', 'ui-diff-line');
+      line.type = 'button';
+      const name = c.after?.name || c.before?.name;
+      line.title = name || address(c.after || c.before);
+      line.append(h('strong', 'ui-diff-name', prettyName(name) || name || address(c.after || c.before)),
+        h('span', 'ui-diff-kind', c.changeType === 'unresolved'
+          ? c.before && c.after ? text('同名', 'Same name') : c.before ? text('旧版', 'Previous') : text('新版', 'Current')
+          : labels[c.changeType]),
+        h('span', 'ui-diff-address', address(c.before) + ' → ' + address(c.after)));
+      line.addEventListener('click', () => {
+        const sheet = new Sheet(labels[c.changeType]);
+        const row = sheet.body;
+        const pair = h('div', 'ui-diff-pair');
+        for (const [label, side] of [[text('旧版', 'Previous'), c.before], [text('新版', 'Current'), c.after]]) {
+          const column = h('div');
+          column.append(h('strong', '', label), h('code', '', address(side)));
+          if (side?.name) column.append(h('code', '', side.name));
+          if (side?.size != null) column.append(h('span', '', side.size + ' B'));
+          pair.append(column);
+        }
+        row.append(pair);
+        if (c.before && c.after && c.changeType !== 'unresolved' && Number.isFinite(c.confidence)) {
+          row.append(h('p', 'ui-sub', text('対応の確度 ', 'Match confidence ') + Math.round(c.confidence * 100) + '%'));
+        }
+        const tags = c.semanticChange?.tags;
+        if (tags?.length) row.append(h('p', 'ui-sub', tags.join(' · ')));
+        if (c.after?.address != null) row.append(uiButton(text('新版の関数を開く', 'Open current function'), {
+          cls: 'ui-secondary-action', onClick: () => { sheet.close(); router.navigate('/function/' + BigInt(c.after.address) + '/overview'); },
+        }));
+      });
+      return line;
+    };
+    const addList = (parent, entries) => {
+      if (!entries.length) return;
+      if (entries.length > 100 && !virtual) {
+        virtual = new VirtualList({ items: entries, rowHeight: 68, ariaLabel: text('比較した関数', 'Compared functions'), renderRow: renderChange });
+        virtual.root.classList.add('ui-diff-list');
+        parent.append(virtual.root);
+        return;
+      }
+      // A second, collapsed group only grows when explicitly requested.
+      const list = h('div', 'ui-list ui-diff-list');
+      let offset = 0;
+      const more = uiButton(text('続きを読み込む', 'Load more'), {
+        cls: 'ui-secondary-action', onClick: () => appendPage(true),
+      });
+      function appendPage(focus) {
+        const nodes = entries.slice(offset, offset + 50).map(renderChange);
+        offset += nodes.length;
+        list.append(...nodes);
+        more.hidden = offset >= entries.length;
+        if (focus) nodes[0]?.firstElementChild?.focus();
+      }
+      parent.append(list, more);
+      appendPage(false);
+    };
+    groups.delete('unresolved');
+    addList(host, [...groups.values()].flat());
+    if (unresolved.length) {
+      const section = h('details', 'ui-diff-unresolved');
+      section.append(h('summary', '', text(`対応を確認できない関数（${unresolved.length}件）`, `Unmatched functions (${unresolved.length})`)));
+      section.addEventListener('toggle', () => {
+        if (!section.open || section.childElementCount > 1) return;
+        // Presentation only. Do not match by demangled name, generated label or position.
+        const byName = new Map();
+        for (const c of unresolved) {
+          const name = (c.before || c.after)?.name;
+          if (!name || /^(?:sub_|fun_|loc_|0x)[0-9a-f]+$/i.test(name)) continue;
+          if (!byName.has(name)) byName.set(name, []);
+          byName.get(name).push(c);
+        }
+        const entries = [];
+        for (const c of unresolved) {
+          const pair = byName.get((c.before || c.after)?.name);
+          if (pair?.length === 2 && pair.every((v) => Boolean(v.before) !== Boolean(v.after)) &&
+              Boolean(pair[0].before) !== Boolean(pair[1].before)) {
+            if (c.before) entries.push({ ...c, after: pair.find((v) => v.after).after });
+          } else entries.push(c);
+        }
+        if (entries.length < unresolved.length) section.append(h('p', 'ui-sub', text(
+          '同名の関数を並べています。同じ処理かどうかは未確認です。', 'Functions with the same name are shown together. Their identity is unverified.')));
+        addList(section, entries);
+      });
+      host.append(section);
+    }
   };
   renderContent();
   return {root:s.root,dispose:()=>{disposeVirtual();compareScope.abort('diff-route-disposed');fallbackRouteController?.abort('diff-route-disposed');}};
@@ -7673,7 +7789,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (deltaDismissed) { deltaStrip.hidden = true; return; }
     const count = deltaCountOf(info);
     if (count <= 0) { deltaStrip.hidden = true; return; }
-    deltaText.textContent = text(`前回の続きを復元（変更 ${count}件）`, `Restored previous session (${count} changes)`);
+    deltaText.textContent = text(`復元しました（変更${count}件）`, `Restored previous session (${count} changes)`);
     deltaStrip.hidden = false;
   };
 
@@ -7870,6 +7986,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       ...(hasFile ? [
         ...(globalThis.matchMedia?.('(min-width: 900px) and (max-width: 1279px)')?.matches ? [
           { header: text('編集', 'Edit'), section: true },
+          { label: text('バイト検索', 'Find bytes'), action: () => showSearchPanel(app, { kind: 'hex' }) },
           { label: undoBtn.title, disabled: undoBtn.disabled, action: () => undoBtn.click() },
           { label: redoBtn.title, disabled: redoBtn.disabled, action: () => redoBtn.click() },
         ] : []),
@@ -8289,19 +8406,36 @@ export function installProductUI(app, { beforeStart } = {}) {
   // show yet. 'ai.open' / 'ai.ask' wait for it when used early.
   // app.aiRuntimeReady lets the project restore wait for app.aiRuntime.
   let destroyed = false;
-  let undockLauncher = () => {};
+  // #10172: reserve the final navigation slot immediately. WebKit can
+  // still be loading the assistant when the first tap arrives.
+  const launcher = !document.getElementById('ai-launcher') && typeof document.createElementNS === 'function'
+    ? createLauncher({ onToggle() {
+      if (assistant) { assistant.toggle(); return; }
+      launcher.setState('running');
+      void assistantReady.then((ai) => {
+        if (destroyed) return;
+        launcher.setState('idle');
+        if (ai) ai.open();
+        else toast(text('アシスタントを読み込めませんでした。', 'Could not load the assistant.'));
+      });
+    } }) : null;
+  if (launcher) {
+    const root = uiRoot();
+    (root === document.documentElement ? document.body : root).append(launcher.root);
+  }
+  let undockLauncher = dockLauncherOnTouch(nav);
   // Never rejects: a failed import or install (installAssistant,
   // dockLauncherOnTouch) resolves to null, so the project restore and the
   // ai.* actions that wait for it go on without the assistant.
   const assistantReady = import('../ai/ui/assistant.js').then((module) => {
     if (destroyed) return null;
-    assistant = module.installAssistant(app, { router, actions });
-    // The launcher exists once the assistant is installed; on touch screens
-    // it joins the navigation instead of floating over the code.
-    undockLauncher = dockLauncherOnTouch(nav);
+    assistant = module.installAssistant(app, { router, actions, launcher });
+    if (!launcher) undockLauncher = dockLauncherOnTouch(nav);
     return assistant;
   }).catch((error) => {
     recordFallback('product-base:assistant-import');
+    undockLauncher();
+    launcher?.destroy();
     console.error(error);
     return null;
   });
@@ -8330,7 +8464,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:language-changed', onLanguageChanged);
     window.removeEventListener('pagehide', onPageHide);
     destroyed = true;
-    assistant?.destroy();
+    if (assistant) assistant.destroy();
+    else launcher?.destroy();
     if (typeof unsubDeltaStore === 'function') unsubDeltaStore();
     if (typeof unsubLandingStore === 'function') unsubLandingStore();
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;

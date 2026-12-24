@@ -88,15 +88,10 @@ export function showDataTables(app) {
   const sheet = new Sheet(pick('データの表', 'Data tables'), {
     onClose:() => controller.abort('schema-sheet-closed'),
   });
-  const status = el('div', 'hint', pick('文字列・呼び出し関係・loader命令を確認しています…', 'Checking strings, call relationships, and loader instructions…'));
+  sheet.body.dataset.focus = 'start';
+  const status = el('div', 'hint', pick('データファイルを読み込む処理を探しています。', 'Looking for code that loads data files.'));
   const host = el('div');
-  sheet.body.append(
-    el('div', 'hint', pick(
-      '文字列とProgramIndexは独立に準備し、両方が揃った時点でloader recoveryへ進みます。画面を閉じるとこのconsumerは即離脱します。',
-      'Strings and ProgramIndex are prepared independently; loader recovery begins when both are ready. Closing this view detaches its consumer immediately.')),
-    status,
-    host,
-  );
+  sheet.body.append(status, host);
 
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
@@ -112,7 +107,7 @@ export function showDataTables(app) {
         : phase === 'program'
           ? pick('呼び出し・参照関係を確認しています…', 'Building call/reference relationships…')
           : phase === 'recover'
-            ? pick('loader命令から表の形を復元しています…', 'Recovering table shapes from loader instructions…')
+            ? pick('データの並びを確認しています…', 'Recovering table shapes from loader instructions…')
             : status.textContent;
     },
   }).then((schemas) => {

@@ -1,3 +1,4 @@
+import { prettyName } from '../symbol-label.js';
 import { groupReportRows, reportPreset, reportSections, structuralReason } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
@@ -18,9 +19,9 @@ function functionLabel(app, address) {
   if (address == null) return pick('不明な関数', 'Unknown function');
   try {
     const big = typeof address === 'bigint' ? address : BigInt(address);
-    return app.symbols?.nameAt?.(big) || `sub_${big.toString(16).toUpperCase()}`;
+    return prettyName(app.symbols?.nameAt?.(big)) || `sub_${big.toString(16).toUpperCase()}`;
   } catch {
-    return app.symbols?.nameAt?.(address) || String(address);
+    return prettyName(app.symbols?.nameAt?.(address)) || String(address);
   }
 }
 function verdictLabel(verdict) {
@@ -66,10 +67,10 @@ export function formatCandidateReason(reason) {
   const code = String(reason.code || '');
   const d = (reason.detail && typeof reason.detail === 'object') ? reason.detail : {};
   const strText = clipDetail(d.text ?? d.string ?? reason.text ?? reason.string ?? '');
-  const symName = clipDetail(d.name ?? reason.name ?? '');
+  const symName = clipDetail(prettyName(d.name ?? reason.name ?? ''));
   const fieldName = clipDetail(d.field ?? reason.field ?? '');
-  const callerName = clipDetail(d.fromName ?? d.caller ?? reason.caller ?? (code === 'caller-name' && symName ? symName : null) ?? safeAddrHex(d.from));
-  const calleeName = clipDetail(d.toName ?? d.callee ?? reason.callee ?? (code === 'callee-name' && symName ? symName : null) ?? safeAddrHex(d.to));
+  const callerName = clipDetail(prettyName(d.fromName ?? d.caller ?? reason.caller ?? (code === 'caller-name' && symName ? symName : null) ?? safeAddrHex(d.from)));
+  const calleeName = clipDetail(prettyName(d.toName ?? d.callee ?? reason.callee ?? (code === 'callee-name' && symName ? symName : null) ?? safeAddrHex(d.to)));
   const algoName = clipDetail(d.name ?? d.algo ?? reason.algo ?? '');
 
   switch (code) {
@@ -218,7 +219,7 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
       : (pin?.reasons?.length ? pin.reasons : []);
     const strongestReason = formatCandidateReasons(reasonsSource, 1)[0]
       || (topField ? pick(`${fieldLabel(topField)} のフィールド参照`, `Field access on ${fieldLabel(topField)}`) : '');
-    return { address: null, title: String(title), addrText: '', strongestReason, answerField: topField };
+    return { address: null, title: prettyName(String(title)), addrText: '', strongestReason, answerField: topField };
   }
   let matchedCandidate = null;
   if (rawAddr != null && Array.isArray(rankedCandidates)) {
@@ -245,7 +246,7 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
     : (pin?.reasons?.length ? pin.reasons : (matchedCandidate?.reasons || []));
   const strongestReason = formatCandidateReasons(reasonsSource, 1)[0]
     || (answerField ? pick(`${fieldLabel(answerField)} のフィールド参照`, `Field access on ${fieldLabel(answerField)}`) : '');
-  return { address, title: String(title), addrText, strongestReason, answerField };
+  return { address, title: prettyName(String(title)), addrText, strongestReason, answerField };
 }
 // 全体解析の段階。worker から届く phase 名を、利用者に見せる 6 つの段階へまとめる。
 const ANALYSIS_STEPS = Object.freeze([
@@ -487,15 +488,18 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
     const rank = groups.main.length + 1;
     const tag = candidate.structuralOnly ? pick('構造候補', 'Structural lead')
       : group !== 'main' ? pick('未確認', 'Unverified') : rank <= 3 ? `#${rank}` : '';
-    const name = functionLabel(app, candidate.addr);
+    const address = navigableAddress(candidate.addr);
+    const symbol = address == null ? null : app.symbols?.nameAt?.(address);
+    const name = prettyName(symbol) || functionLabel(app, candidate.addr);
     const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
     const hint = candidate.bodyHint === 'numeric-store'
       ? pick('計算と書き込みを観測（範囲は推定）', 'Arithmetic and writes in an estimated range') : '';
     const sub = [safeAddrHex(candidate.addr), reasons, hint].filter(Boolean).join(' · ');
     const entry = {
       preview: !!hint || (candidate.structuralOnly && !!reasons),
-      text: [name, sub].join(' ').normalize('NFC').toLowerCase(),
+      text: [name, symbol, sub].join(' ').normalize('NFC').toLowerCase(),
       row: () => tapRow(tag ? `${tag} ${name}` : name, {
+        mono: true,
         sub, right:'›', onTap:() => open(candidate.addr, candidate, 'pseudocode'),
       }),
     };
@@ -708,7 +712,7 @@ export function showCandidates(app, goal) {
     retryBtn.type = 'button';
     retryBtn.addEventListener('click', () => { sheet.destroy(); showCandidates(app, goal); });
     const rawMsg = String(error?.message || error);
-    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('解析に失敗しました。', 'Analysis failed.')), retryBtn);
+    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
   });
   run();
   return sheet;
@@ -866,7 +870,7 @@ export function showOverview(app) {
     sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
     retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app); });
     const rawMsg = String(error?.message || error);
-    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('解析に失敗しました。', 'Analysis failed.')), retryBtn);
+    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
   });
   return sheet;
 }

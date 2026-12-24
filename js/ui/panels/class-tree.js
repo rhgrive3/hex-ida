@@ -750,7 +750,7 @@ export function showClassTree(app, opts = {}) {
       borderRadius: '0px',
     });
 
-    const chevron = el('span', 'class-tree-chevron', '▸');
+    const chevron = el('span', 'class-tree-chevron');
     setStyles(chevron, {
       display: 'inline-block',
       width: '16px',
@@ -802,14 +802,12 @@ export function showClassTree(app, opts = {}) {
           }
         }
         li.setAttribute('aria-expanded', 'false');
-        chevron.textContent = '▸';
         childList.style.display = 'none';
         childList.replaceChildren();
         updateTreeStatusLine();
       } else {
         expandedFolders.add(folderId);
         li.setAttribute('aria-expanded', 'true');
-        chevron.textContent = '▾';
         childList.style.display = '';
         renderFolderPage(folderId, childList, depth + 1, false, folder.label, folder.fullPath || null);
       }

@@ -60,7 +60,7 @@ export function createPanel({ session, handlers }) {
   sessionButton.setAttribute('aria-haspopup', 'menu');
   sessionButton.setAttribute('aria-expanded', 'false');
   const sessionTitle = h('span', 'ai-session-title', '');
-  sessionButton.replaceChildren(sessionTitle, h('span', 'ai-caret', '▾'));
+  sessionButton.replaceChildren(sessionTitle, h('span', 'ai-caret'));
   sessionButton.addEventListener('click', () => {
     openSessionMenu({ button: sessionButton, session, ja: isJa(), onChange: () => refresh() });
   });
@@ -90,7 +90,7 @@ export function createPanel({ session, handlers }) {
   scopeChip.addEventListener('click', (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
     menu(SCOPE_ITEMS.map((item) => ({
-      label: (isJa() ? item.ja : item.en) + (item.id === session.scope ? ' ✓' : ''),
+      label: isJa() ? item.ja : item.en, checked: item.id === session.scope,
       action: () => handlers.onScope(item.id),
     })), rect.left + rect.width / 2, rect.bottom + 4);
     trackExpanded(scopeChip);
