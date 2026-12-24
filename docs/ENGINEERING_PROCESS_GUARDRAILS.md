@@ -65,6 +65,23 @@ If this document conflicts with an ad-hoc prompt, temporary workflow, or branch 
 | EP-034 | Result caches keyed on a hand-maintained input list | Cache keys for measured results MUST cover the static dependency closure of the measured code plus runtime inputs (engine bundles, lockfile, runtime version); exclusions may only drop files outside that closure; shared caches MUST only be saved from trusted refs. Regression: `tests/issue-3123-cross-binary-partitions.mjs`. |
 | EP-035 | Non-execution reported as a failed review | Only for `rhgrive3/hex-ida#9993`, the optional Devin provider's authenticated, unambiguous `Review skipped: diff exceeds the size limit` status MAY be reported separately as **NOT RUN**; it MUST NOT count as a passed review or required CI evidence. The evaluator MUST bind the numeric bot identity, context, PR, exact head and status URLs, retain the status ID in evidence, and confirm the same refusal and sole open PR on a second read. Real failures, competing evidence, formal review blockers, unresolved threads, and all required checks remain blocking under EP-032. Regression: `tests/ci/final-head-admission-controller.test.mjs` (#9993). |
 
+### Running regression suites once (EP-005, EP-014)
+
+`npm run check` and its CI shards use `semantic-v2:check` for the Phase 3
+contracts. The combined plan runs the required regression suites through
+their existing top-level commands and `npm test`. The invariant runner owns
+MachineEffects and compiler truth. The shell chain or shard aggregator
+must succeed in full. No previous result is cached or accepted as proof.
+
+The Phase 4, 7 and 12 runners discover the ten phase regressions previously
+listed in the npm test chain. Run `npm run phase-regressions:test` for that
+subset alone. Manual cross-binary validation runs it alongside `npm test`.
+
+For a standalone local Phase 3 run, use `npm run semantic-v2:test`. It also
+runs the mandatory regression suites. Keep the ownership checks in
+`tools/validation/check-plan.mjs` and `tests/phase-runner-contract.mjs`
+in sync when changing either plan.
+
 ## 3. Workflow requirements
 
 ### 3.1 Preflight & component lanes

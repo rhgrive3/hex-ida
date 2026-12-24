@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { runQuietCommand } from '../../scripts/run-quiet-command.mjs';
 import { runBoundedNodeSuite } from '../support/bounded-node-suite.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -26,7 +27,7 @@ export function discoverSemanticV2Tests(rootDirectory = directory) {
     .sort((left, right) => Buffer.from(left).compare(Buffer.from(right)));
 }
 
-export async function runSemanticV2Tests({ env = process.env, rootDirectory = directory } = {}) {
+export async function runSemanticV2Tests({ env = process.env, rootDirectory = directory, withinCheck = false } = {}) {
   const files = discoverSemanticV2Tests(rootDirectory);
   if (!files.length) throw new Error('semantic-v2: no Phase 3 contract tests discovered');
 
@@ -101,6 +102,9 @@ export async function runSemanticV2Tests({ env = process.env, rootDirectory = di
     recursiveResult = await runBoundedNodeSuite({
       label: 'semantic-v2-required-regressions',
       files: [recursive],
+      // Pass the mode only to this child. Standalone invocations and nested
+      // tests cannot accidentally inherit a skip flag or a previous success.
+      ...(withinCheck ? { runCommand: job => runQuietCommand({ ...job, args: [...job.args, '--within-check'] }) } : {}),
       cwd: root,
       env,
       envName: 'HEX_SEMANTIC_V2_TEST_CONCURRENCY',
@@ -145,7 +149,8 @@ export async function runSemanticV2Tests({ env = process.env, rootDirectory = di
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  runSemanticV2Tests().catch((error) => {
+  const withinCheck = process.argv[2] === '--within-check' && process.env.npm_lifecycle_event === 'semantic-v2:check';
+  runSemanticV2Tests({ withinCheck }).catch((error) => {
     console.error(error?.stack || error);
     process.exitCode = 1;
   });

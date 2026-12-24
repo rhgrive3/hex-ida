@@ -463,4 +463,71 @@ withTempDir((temp) => {
   console.log("  ok 24 root-level regression discovery");
 }
 
+// REG-CHECK-ONCE: one canonical check used to launch the 248-file
+// MachineEffects proof four times, and the compiler proof three times.
+{
+  const commands = (script) => packageScripts[script].split(" && ");
+  assert.equal(commands("check").filter(cmd => cmd === "npm run effects:test").length, 0,
+    "invariants:test already runs the raw MachineEffects proof");
+  const { validateCheckPlan, sharedProofs } = await import("../tools/validation/check-plan.mjs");
+  validateCheckPlan(packageScripts);
+  // Removing a direct duplicate must leave its original suite responsible.
+  for (const [owner, files] of Object.entries({
+    "ui:test": ["arm64-presentation-compat", "ux", "ui/routes", "ui/integration-hardening"],
+    "platform:test": ["issue-6223-platform-regions-uncovered-segments"],
+    "pinpoint:test": ["evidence-verdict", "pinpoint-false-likely-confidence",
+      "pinpoint-p4-field-2group-likely", "pinpoint-cxx-query-recovery-browser"],
+  })) {
+    for (const file of files) assert.ok(commands(owner).includes("node tests/" + file + ".mjs"), owner + " lost " + file);
+  }
+  const expectRejected = (name, change) => {
+    const scripts = { ...packageScripts, [name]: change(packageScripts[name]) };
+    assert.throws(() => validateCheckPlan(scripts), /check-plan/);
+  };
+  for (const [owner, command] of [
+    ["check", "npm run invariants:test"], ["check", "npm run semantic-v2:check"],
+    ["check", "npm run migration:test"], ["check", "npm test"], ["check", "npm run benchmark:baseline"],
+    ["test", "npm run core:test"], ["test", "npm run ui:test"], ["test", "npm run integration:core"],
+    ["integration:core", "npm run decompiler:test"], ["integration:core", "npm run platform:test"],
+    ["integration:core", "npm run semantic:test"], ["integration:core", "npm run runtime:test"],
+  ]) {
+    expectRejected(owner, s => s.replace(command, "echo missing"));
+    expectRejected(owner, s => s + " && " + command);
+  }
+  expectRejected("check", s => s + " && npm run effects:test");
+  expectRejected("test", s => s + " && node tests/ux.mjs");
+  expectRejected("check", s => s + " || echo masked");
+  expectRejected("runtime:test", s => s + " && npm run check");
+  expectRejected("test", s => s + " && node tests/phase7/issue-5816-zero-waiter-producer-race.test.mjs");
+  expectRejected("core:test", s => s + " && npm run nonexistent");
+  expectRejected("decompiler:test", s => s + " && npm run compiler-truth");
+  expectRejected("semantic:test", () => "echo success");
+  expectRejected("invariants:test", () => "echo success");
+  for (const proof of sharedProofs) {
+    expectRejected(proof.script, () => "echo success");
+  }
+  const ui = packageScripts["ui:test"].split(" ");
+  const supplemental = commands("bainary-remediation:test");
+  assert.deepEqual(supplemental.slice(0, 1), ["npm run bainary-remediation:core"]);
+  assert.ok(commands("test").includes(supplemental[0]));
+  for (const file of supplemental[1].split(" ").slice(2)) assert.ok(ui.includes(file), file);
+  expectRejected("test", s => s + " && node tests/pinpoint-jev-eligibility.mjs");
+  const phaseFiles = new Set();
+  for (const [phase, discover] of [
+    [4, (await import("./phase4/run.mjs")).discoverPhase4Tests],
+    [7, (await import("./phase7/run.mjs")).discoverPhase7Tests],
+    [12, (await import("./phase12/run.mjs")).findTests],
+  ]) {
+    assert.equal(packageScripts["phase" + phase + ":test"], "node tests/phase" + phase + "/run.mjs");
+    for (const file of discover()) phaseFiles.add(file);
+  }
+  const focused = commands("phase-regressions:test");
+  assert.equal(new Set(focused).size, 10);
+  for (const command of focused) {
+    const file = fileURLToPath(new URL("../" + command.split(" ").at(-1), import.meta.url));
+    assert.ok(phaseFiles.has(file), command + " must be covered by the full phase suite");
+  }
+  console.log("  ok 25 check has exactly one owner for each required regression");
+}
+
 console.log("All Phase test runner contract tests PASS!");
