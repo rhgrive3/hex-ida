@@ -56,6 +56,19 @@ export function phaseTestConcurrency(env = process.env, availableParallelism = o
 const DEADLINE_PROOFS = new Set([
   "phase8/substrate/generator-audit.test.mjs",
   "phase8/substrate/proof-target-decisions.test.mjs",
+  // Phase 9 calls verifyDeobfuscationCandidate both directly and through
+  // browser fixtures. Its default proof budget is only 120 ms.
+  "phase9/browser/hardening-cases.test.mjs",
+  "phase9/browser/review-cases.test.mjs",
+  "phase9/egraph/c4-05-acceptance.test.mjs",
+  "phase9/egraph/family-width-matrix.test.mjs",
+  "phase9/memory/expression-input-hardening.test.mjs",
+  "phase9/taint/performance.test.mjs",
+  "phase9/taint/proof-async-review.test.mjs",
+  "phase9/taint/proof-binding.test.mjs",
+  "phase9/taint/proof-consumer.test.mjs",
+  "phase9/taint/proof-context.test.mjs",
+  "phase9/taint/v8-query-lifecycle.test.mjs",
   "phase9/verify/local-closure-review.test.mjs",
 ]);
 

@@ -91,7 +91,14 @@ test('an ordinary-lane failure does not prevent the exclusive proof lane from ru
 test('REG-PHASE-PROOF-DEADLINE: deadline-bound proof files run once, serially, and propagate failure', () => {
   for (const [phase, proofs] of [
     ['phase8', ['substrate/generator-audit.test.mjs', 'substrate/proof-target-decisions.test.mjs']],
-    ['phase9', ['verify/local-closure-review.test.mjs']],
+    ['phase9', [
+      'browser/hardening-cases.test.mjs', 'browser/review-cases.test.mjs',
+      'egraph/c4-05-acceptance.test.mjs', 'egraph/family-width-matrix.test.mjs',
+      'memory/expression-input-hardening.test.mjs', 'taint/performance.test.mjs',
+      'taint/proof-async-review.test.mjs', 'taint/proof-binding.test.mjs',
+      'taint/proof-consumer.test.mjs', 'taint/proof-context.test.mjs',
+      'taint/v8-query-lifecycle.test.mjs', 'verify/local-closure-review.test.mjs',
+    ]],
   ]) {
     const root = path.resolve(import.meta.dirname, '../..', phase);
     const calls = [];
