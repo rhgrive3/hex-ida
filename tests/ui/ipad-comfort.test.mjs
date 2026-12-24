@@ -155,7 +155,7 @@ function installFakeDom({ hoverNone = false } = {}) {
 }
 
 const { applyUserVarNames, createDecompilerProvenanceView } = await import('../../js/ui/decompiler-provenance.js');
-const { stripKeyHint, closeMenu, tapRow } = await import('../../js/ui.js');
+const { stripKeyHint, closeMenu, tapRow, menu } = await import('../../js/ui.js');
 const { plainTextInput } = await import('../../js/ui/primitives.js');
 const { COMMANDS } = await import('../../js/ai/interaction/omnibox.js');
 const { CodeViewer } = await import('../../js/viewer.js');
@@ -331,6 +331,22 @@ test('#10172: data rows preserve apparent key suffixes and only action rows show
       const rename = tapRow('Rename', { shortcut: 'N', onTap() {} });
       assert.equal(rename.querySelector('.menu-key')?.textContent, hoverNone ? undefined : 'N');
     } finally {
+      dom.restore();
+    }
+  }
+});
+
+test('#10172: section and history menu labels keep literal parenthesized suffixes', () => {
+  for (const hoverNone of [true, false]) {
+    const dom = installFakeDom({ hoverNone });
+    try {
+      const names = ['Section (1)', 'Section (2)', 'History (A)'];
+      menu(names.map(label => ({ label, literalLabel: true, action() {} })), 10, 10);
+      const rows = menuLabels(dom.overlays);
+      assert.deepEqual(rows.map(row => row.textContent), names);
+      assert.ok(rows.every(row => !row.querySelector('.menu-key')));
+    } finally {
+      closeMenu();
       dom.restore();
     }
   }

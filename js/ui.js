@@ -577,7 +577,8 @@ export function menu(items, x, y) {
       m.append(head);
       continue;
     }
-    const label = stripKeyHint(it.label);
+    // Section names and history entries are data, even when they end in "(A)".
+    const label = it.literalLabel ? it.label : stripKeyHint(it.label);
     const b = button(label, null, () => { closeMenu(); it.action(); });
     if (!noKeys && label !== it.label) {
       b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim().replace(/^\((.*)\)$/, '$1')));

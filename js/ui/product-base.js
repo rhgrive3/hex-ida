@@ -6234,6 +6234,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     const current = app.store.get('currentRegion');
     const r = event.currentTarget.getBoundingClientRect();
     const items = [...regions].sort((a, b) => Number(!!b.exec) - Number(!!a.exec)).slice(0, 40).map((region) => ({
+      literalLabel: true,
       label: (current?.id === region.id ? '✓ ' : '') + region.name + (region.exec ? '' : text('（データ）', ' (data)')),
       action: () => {
         app.selectRegion(region, { silent: true });
@@ -7479,7 +7480,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     normalized.sort((a, b) => (direction < 0 ? b.delta - a.delta : a.delta - b.delta));
     const r = event.currentTarget.getBoundingClientRect();
     menu(normalized.slice(0, 15).map((e) => ({
-      label: e.label,
+      label: e.label, literalLabel: true,
       action: () => { router.capture?.(); history.go(e.delta); },
     })), r.left + r.width / 2, r.bottom + 4);
     return true;
