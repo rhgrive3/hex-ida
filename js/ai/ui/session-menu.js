@@ -104,6 +104,7 @@ export function openSessionMenu({ button, session, ja = true, onChange = () => {
   for (const conversation of conversations) {
     const isCurrent = conversation === session.current;
     const item = {
+      literalLabel: true,
       label: (isCurrent ? '✓ ' : '') + conversationTitle(conversation, ja),
       disabled: busy && !isCurrent,
       action: () => { if (session.switchTo(conversation.id)) onChange(); },
@@ -145,6 +146,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
     if (isCurrent) currentIndex = items.length;
     const note = entry.available === false ? (ja ? '（利用不可）' : ' (unavailable)') : '';
     items.push({
+      literalLabel: true,
       label: (isCurrent ? '✓ ' : '') + entry.label + note,
       action: () => { if (session.busy) return; session.setSelection(selectionForProvider(capabilities, entry.id, selection)); onChange(); },
     });
@@ -155,6 +157,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
       const isCurrent = model.id === selection.model;
       const note = model.available === false ? (ja ? '（利用不可）' : ' (unavailable)') : '';
       items.push({
+        literalLabel: true,
         label: (isCurrent ? '✓ ' : '') + model.label + note,
         action: () => { if (session.busy) return; session.setSelection(selectionForModel(capabilities, provider.id, model.id, selection)); onChange(); },
       });
@@ -168,6 +171,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
     for (const level of levels) {
       const isCurrent = level.id === selection.reasoning;
       items.push({
+        literalLabel: true,
         label: (isCurrent ? '✓ ' : '') + level.label,
         action: () => { if (session.busy) return; session.setSelection({ reasoning: level.id }); onChange(); },
       });

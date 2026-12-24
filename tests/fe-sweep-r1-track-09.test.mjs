@@ -409,6 +409,30 @@ test('T9-04: openModelMenu marks active provider even when stored as alias (chat
   });
 });
 
+test('#10172: session names retain literal suffixes on touch and desktop', async () => {
+  await withFakeGlobals(async ({ doc, win }) => {
+    const { openSessionMenu } = await import('../js/ai/ui/session-menu.js');
+    const { closeMenu } = await import('../js/ui.js');
+    const button = doc.createElement('button');
+    doc.body.append(button);
+    const conversations = [{ id: 'a', title: '調査 (1)' }, { id: 'b', title: '調査 (2)' }];
+    const session = { current: conversations[1], list: () => conversations };
+    for (const touch of [true, false]) {
+      win.matchMedia = query => ({ matches: touch && query === '(hover: none)' });
+      try {
+        openSessionMenu({ button, session });
+        const items = doc.querySelectorAll('#overlays .menu [role="menuitem"]');
+        assert.equal(items[1].textContent, '調査 (1)');
+        assert.equal(items[2].textContent, '✓ 調査 (2)');
+        assert.equal(items[2].getAttribute('aria-current'), 'true');
+        assert.equal(doc.querySelector('#overlays .menu .menu-key'), null);
+      } finally {
+        closeMenu();
+      }
+    }
+  });
+});
+
 test('T9-05: switching from session menu to scope menu resets previous aria-expanded', async () => {
   await withFakeGlobals(async ({ doc }) => {
     const { AiSession } = await import('../js/ai/ui/session.js');
