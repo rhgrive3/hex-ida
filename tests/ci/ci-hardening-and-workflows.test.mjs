@@ -745,7 +745,8 @@ test('R2-I-02: generated userscript checks out event SHA before dependency/build
   assert.doesNotMatch(workflow, /^\s+ref:\s*\$\{\{ github\.event\.pull_request\.head\.ref \}\}/m);
   const exactSourceCheck = workflow.indexOf('run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"');
   assert.ok(exactSourceCheck > 0 && exactSourceCheck < workflow.indexOf('- run: npm ci'));
-  assert.match(workflow, /push-exact-pr-head\.sh "\$HEAD_SHA" "\$HEAD_REF"/);
+  const publisher = fs.readFileSync(new URL('../../.github/workflows/generated-userscript-publish.yml', import.meta.url), 'utf8');
+  assert.match(publisher, /push-exact-pr-head\.sh "\$HEAD_SHA" "\$HEAD_REF"/);
 });
 
 test('R2-I-02: exact userscript push advances only its own existing advertised branch', () => {
@@ -842,4 +843,28 @@ test('R1-J-02 / I-02: sandbox trigger covers its sources and WO-2 shell takes ev
   assert.match(env, /PR_BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \|\| '' \}\}/);
   assert.doesNotMatch(commands, /\$\{\{/);
   assert.match(commands, /--base "\$PR_BASE_SHA"/);
+});
+
+test('#10174: PR code cannot run with the autofix push credential', () => {
+  const build = fs.readFileSync(new URL('../../.github/workflows/generated-userscript-autofix.yml', import.meta.url), 'utf8');
+  const publish = fs.readFileSync(new URL('../../.github/workflows/generated-userscript-publish.yml', import.meta.url), 'utf8');
+  assert.match(build, /^permissions:\n  contents: read$/m);
+  assert.doesNotMatch(build, /contents: write|GH_TOKEN:/);
+  assert.match(build, /actions\/upload-artifact@[a-f0-9]{40}/);
+  assert.match(publish, /workflow_run:\n    workflows: \['Generated userscript autofix'\]/);
+  assert.match(publish, /permissions:\n      contents: write/);
+  assert.match(publish, /workflow_run\.head_repository\.id == github\.event\.repository\.id/);
+  assert.match(publish, /workflow_run\.path == '\.github\/workflows\/generated-userscript-autofix\.yml'/);
+  assert.match(publish, /actions\/download-artifact@[a-f0-9]{40}/);
+  assert.match(publish, /run-id: \$\{\{ github\.event\.workflow_run\.id \}\}/);
+  assert.match(publish, /ref: \$\{\{ github\.sha \}\}/);
+  assert.doesNotMatch(publish, /\b(?:npm|npx)\s|git (?:checkout|switch|reset)|ref: .*workflow_run/);
+  assert.match(publish, /\.head\.sha == env\.HEAD_SHA/);
+  assert.match(publish, /test "\$mode" = enforce/);
+  assert.match(publish, /git read-tree "\$HEAD_SHA"/);
+  assert.match(publish, /git commit-tree .* -p "\$HEAD_SHA"/);
+  assert.match(publish, /git hash-object -w --no-filters/);
+  assert.match(publish, /git update-index --add --cacheinfo/);
+  assert.match(publish, /git diff --cached --quiet/);
+  assert.match(publish, /github\.event\.workflow_run\.head_branch != 'main'/);
 });

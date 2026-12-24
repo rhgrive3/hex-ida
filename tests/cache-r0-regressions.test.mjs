@@ -234,3 +234,22 @@ test('R1-H-009: an unavailable persistent deletion cannot resurrect an older ent
   assert.equal(await cache.get('retained'), null);
   assert.equal(attempts, 1, 'do not revive an earlier persistent copy after a deletion without durable receipt');
 });
+
+test('#10174: eviction or refusal of an undurable update never revives an older IDB value', async () => {
+  for (const size of [2000, 850]) {
+    let now = 0;
+    const cache = new AnalysisCache({ indexedDB: { open() { throw Error('offline'); } }, now: () => now, memoryMaxBytes: 1800 });
+    const old = { key: cache.key('hash'), binaryHash: 'hash', analysisIdentity: cache.analysisIdentity,
+      schemaVersion: cache.schemaVersion, data: { imports: ['stale'] } };
+    await cache.put('hash', { imports: new Uint8Array(size) });
+    await cache.put('other', { imports: new Uint8Array(850) });
+    assert.equal(cache.memory.has(old.key), false);
+    now = 10000;
+    cache._db = { transaction() { return { objectStore() { return { get() {
+      const req = { result: old };
+      queueMicrotask(() => req.onsuccess());
+      return req;
+    } }; } }; } };
+    assert.equal(await cache.get('hash'), null);
+  }
+});

@@ -24,7 +24,7 @@ bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
   bool plain_char = false;
   bool explicit_signed = false;
   bool signed_alias = false;
-  bool microsoft_alias = false;
+  bool accepts_signed_prefix = false;
   uint32_t tokens = 0u;
   while (*p != '\0') {
     if (type_space(*p)) { ++p; continue; }
@@ -50,10 +50,12 @@ bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
       primitive_signed = true;
     } else if (eq("char")) {
       plain_char = true;
-    } else if (eq("__int8") || eq("__int16") || eq("__int32") || eq("__int64")) {
+    } else if (eq("__int8") || eq("__int16") || eq("__int32") || eq("__int64") || eq("__int128")) {
+      // #10174: signed __int128 is a signed builtin even without is_signed.
+      // Do not extend that grammar to typedefs (test_arm64_abi_classifier_native).
       signed_alias = true;
-      microsoft_alias = true;
-    } else if (eq("__int128") || eq("__int128_t") || eq("int8_t") || eq("int16_t") ||
+      accepts_signed_prefix = true;
+    } else if (eq("__int128_t") || eq("int8_t") || eq("int16_t") ||
                eq("int32_t") || eq("int64_t") || eq("int128_t") || eq("intptr_t") ||
                eq("int_least8_t") || eq("int_least16_t") || eq("int_least32_t") || eq("int_least64_t") ||
                eq("int_fast8_t") || eq("int_fast16_t") || eq("int_fast32_t") || eq("int_fast64_t") ||
@@ -63,7 +65,7 @@ bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
       return false;  // unsigned, pointers, aggregates, FP, or an unknown name
     }
   }
-  if (signed_alias) return tokens == 1u || (microsoft_alias && explicit_signed && tokens == 2u);
+  if (signed_alias) return tokens == 1u || (accepts_signed_prefix && explicit_signed && tokens == 2u);
   return primitive_signed && (!plain_char || (explicit_signed && tokens == 2u));
 }
 

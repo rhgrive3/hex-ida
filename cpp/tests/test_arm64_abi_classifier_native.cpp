@@ -1494,6 +1494,10 @@ void test_arg_signed_metadata() {
       {"long long", TriBool::UNSET, true},
       {"signed char", TriBool::UNSET, true},
       {"signed __int64", TriBool::UNSET, true},
+      {"signed __int128", TriBool::UNSET, true},
+      {"const signed __int128", TriBool::UNSET, true},
+      {"unsigned __int128", TriBool::UNSET, false},
+      {"signed __int128", TriBool::FALSE_VAL, false},
       {"const int_least32_t", TriBool::UNSET, true},
       {"int_fast64_t", TriBool::UNSET, true},
       {"unsigned long int", TriBool::UNSET, false},
@@ -1514,7 +1518,7 @@ void test_arg_signed_metadata() {
   proto.args = &param;
   for (const auto& c : signed_cases) {
     param.type_name = c.name;
-    param.bits = 64u;
+    param.bits = std::strstr(c.name, "__int128") ? 128u : 64u;
     param.is_signed = c.explicit_signed;
     hex::decomp::ir::IrCallSiteMaterialization ir_call{};
     hex::decomp::ir::materialize_call_abi(Arm64AbiVariant::DARWIN_ARM64, 0, proto, ir_call);

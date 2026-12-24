@@ -1043,7 +1043,8 @@ export class DeltaSessionStore {
       this.lastError = { code: 'STORAGE_READ_FAILED', message: 'Cannot capture the session before replacement' };
       return false;
     }
-    const recents = this._readLsRecents().filter((r) => r.deltaKey !== deltaKey);
+    const originalRecents = this._readLsRecents();
+    const recents = originalRecents.filter((r) => r.deltaKey !== deltaKey);
     const recentsByKey = new Map(recents.map((r) => [r.deltaKey, r]));
     const { totalBytes, entries, complete } = this._measureLsUsage(targetKey);
     if (!complete) {
@@ -1088,8 +1089,9 @@ export class DeltaSessionStore {
     };
 
     const failBeforeTarget = (error) => {
-      // Retain the existing quota policy for failed target writes.
-      if (evicted.size) this._writeLsRecents(recents.filter((r) => !evicted.has(r.deltaKey)));
+      // #10174: updating A can evict B and still fail. A's old body
+      // survives, so preserve its original index entry (tests/delta-session).
+      if (evicted.size) this._writeLsRecents(originalRecents.filter((r) => !evicted.has(r.deltaKey)));
       this.lastError = error;
       return false;
     };

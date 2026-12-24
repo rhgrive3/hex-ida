@@ -785,3 +785,21 @@ async function serializedQuotaBytes(fixtures) {
 }
 
 console.log('delta-session tests: PASS');
+
+// #10174: a failed replacement must keep its previous recents entry even
+// when the quota retry evicted a different session before giving up.
+{
+  const ls = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({ indexedDB: null, localStorage: ls });
+  for (const name of ['A', 'B']) assert.ok(await store.save(name, quotaPayload(name, 10)));
+  const previous = await store.load('A');
+  const set = ls.setItem.bind(ls);
+  ls.setItem = (key, value) => {
+    if (key === store._lsKey('A')) throw Error('quota');
+    set(key, value);
+  };
+  assert.equal(await store.save('A', quotaPayload('A', 20)), false);
+  assert.deepEqual(await store.load('A'), previous);
+  assert.equal(await store.load('B'), null);
+  assert.deepEqual((await store.listRecent()).map(row => row.deltaKey), ['A']);
+}

@@ -383,7 +383,14 @@ test('hexdb-opfs: _checkpointUnlocked fails closed on meta overflow before flush
     walMaxBytes: 1024 * 1024,
   });
   await backend.open();
-  await backend.put('s1', 'k1', new Uint8Array([1, 2, 3]));
+  // #10174: reject before appending. Seed the legacy WAL separately to
+  // exercise the original dirty-shard rejection on replay as well.
+  await assert.rejects(backend.put('s1', 'k1', new Uint8Array([1, 2, 3])), { code: 'HEXDB_CHECKPOINT_META_OVERFLOW' });
+  assert.equal((await backend.stats()).walLsn, 0);
+  backend._wal.appendPut('s1', 'k1', new Uint8Array([1, 2, 3]));
+  await backend.close();
+  await backend.open();
+  assert.deepEqual(await backend.get('s1', 'k1'), new Uint8Array([1, 2, 3]));
   assert.equal(opfs.files.has('hexdb/b'.slice(0, 1)), false);
   await assert.rejects(
     () => backend.checkpoint(),

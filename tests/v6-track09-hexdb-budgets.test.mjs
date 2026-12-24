@@ -1495,6 +1495,31 @@ test('R1-H-008: host memory pressure accounts for freed WAL bytes immediately', 
   await host.dispose();
 });
 
+test('#10174: reject an uncheckpointable shard list before WAL commit and permit legacy recovery', async () => {
+  const rootDir = createMockOpfsRoot();
+  const db = new HexDbOpfsBackend({ rootDir, binaryKey: 'recover', walMaxBytes: 1 << 20 });
+  await db.open();
+  const names = Array.from({ length: 66 }, (_, i) => 's' + String(i).padStart(63, '0'));
+  const ops = names.map(shard => ({ op: 'put', shard, key: 'k', value: ENC.encode('v') }));
+  await assert.rejects(db.batch(ops), { code: 'HEXDB_CHECKPOINT_META_OVERFLOW' });
+  assert.equal((await db.stats()).walLsn, 0);
+  // Simulate old writers which accepted too many shard names before compaction.
+  for (const item of ops) db._wal.appendPut(item.shard, item.key, item.value);
+  await db.close();
+  const legacy = new HexDbOpfsBackend({ rootDir, binaryKey: 'recover', walMaxBytes: 1 });
+  await legacy.open();
+  assert.equal(DEC.decode(await legacy.get(names[0], 'k')), 'v');
+  await assert.rejects(legacy.put('new', 'k', ENC.encode('x')), { code: 'HEXDB_CHECKPOINT_META_OVERFLOW' });
+  assert.equal((await legacy.del(names[0], 'k')).deleted, true);
+  await legacy.batch(names.slice(1, 16).map(shard => ({ op: 'del', shard, key: 'k' })));
+  await legacy.checkpoint();
+  await legacy.close();
+  await db.open();
+  assert.equal(await db.get(names[0], 'k'), null);
+  assert.equal(DEC.decode(await db.get(names[16], 'k')), 'v');
+  await db.close();
+});
+
 let passed = 0;
 let failed = 0;
 

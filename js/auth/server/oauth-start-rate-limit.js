@@ -29,8 +29,13 @@ export async function checkDistributedOAuthStartRateLimit(request, namespace) {
   // No raw client address in object names, stored values, or diagnostic output.
   const key = await hash('hex-oauth-start-v1:' + client);
   let result;
-  try { result = await namespace.getByName(key).consume(); }
-  catch { throw new AuthError(NOT_AVAILABLE, 503); }
+  try {
+    // #10174: older namespaces expose only idFromName/get. Consult the
+    // same bucket once, never retry failed RPCs (oauth-start-rate-limit.test).
+    const stub = typeof namespace.getByName === 'function'
+      ? namespace.getByName(key) : namespace.get(namespace.idFromName(key));
+    result = await stub.consume();
+  } catch { throw new AuthError(NOT_AVAILABLE, 503); }
   if (result === null) return null;
   if (!Number.isSafeInteger(result) || result < 1 || result > OAUTH_START_WINDOW_MS / 1000) {
     throw new AuthError(NOT_AVAILABLE, 503);
@@ -47,7 +52,7 @@ function readBucket(value) {
   return value;
 }
 
-export function consumeOAuthStartWindow(storage, clock = Date.now) {
+export function consumeOAuthStartWindow(storage, clock = Date.now) { // clock-ok: Durable Object alarms require Unix epoch milliseconds.
   return storage.transaction(async (txn) => {
     const previous = readBucket(await txn.get(BUCKET));
     const now = clock();
@@ -65,7 +70,7 @@ export function consumeOAuthStartWindow(storage, clock = Date.now) {
   });
 }
 
-export function pruneOAuthStartWindow(storage, clock = Date.now) {
+export function pruneOAuthStartWindow(storage, clock = Date.now) { // clock-ok: compare persisted alarm deadlines across restarts.
   return storage.transaction(async (txn) => {
     const previous = readBucket(await txn.get(BUCKET));
     if (!previous) return;

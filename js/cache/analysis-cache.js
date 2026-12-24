@@ -134,6 +134,7 @@ export class AnalysisCache {
     this.memory = options.memory || (!this.indexedDB && this.fallbackMode === ANALYSIS_CACHE_FALLBACK.MEMORY ? new Map() : null);
     this._db = null;
     this._dbPromise = null;
+    this._undurableKeys = new Set();
     this._idbFailed = false;
     this._fixedMemory = !!this.memory;
     this._idbRetryAt = 0;
@@ -270,6 +271,10 @@ export class AnalysisCache {
         this.#fallback(error);
       }
     }
+    // #10174: the new value may exceed the memory budget or be evicted.
+    // A successful read cannot make its old IDB copy current again. See
+    // cache-r0-regressions.test.mjs (oversize and LRU fallback writes).
+    if (this._undurableKeys.has(key) || this._fixedMemory) record = null;
     const cached = this.memory && this.#memoryGet(this.memory, key);
     const fromMemory = !!cached && (!record || Number(cached.updatedAt) >= Number(record.updatedAt));
     if (fromMemory) {
@@ -350,12 +355,21 @@ export class AnalysisCache {
     if (this.#canTryIdb()) {
       try {
         await this.#idbPut(record);
+        this._undurableKeys.delete(record.key);
         this.memory?.delete(record.key);
         this.#idbSucceeded();
         return snapshot;
       } catch (error) { this.#fallback(error); }
     }
     if (!this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+    if (!this._fixedMemory) {
+      // Bound key bookkeeping as well as records. If the outage exhausts
+      // that budget, keep the same memory-only policy as a failed delete.
+      if (record.key.length > 4096 || this._undurableKeys.size >= MAX_MEMORY_CACHE_ENTRIES) {
+        this._fixedMemory = true;
+        this._undurableKeys.clear();
+      } else this._undurableKeys.add(record.key);
+    }
     this.#memoryPut(this.memory, record.key, record);
     return cloneWithoutSharedCheck(snapshot);
   }
@@ -370,6 +384,7 @@ export class AnalysisCache {
         const tx = db.transaction('entries', 'readwrite');
         await transactionMutationPromise(tx, tx.objectStore('entries').delete(key));
         this.memory?.delete(key);
+        this._undurableKeys.delete(key);
         this.#idbSucceeded();
         return;
       } catch (error) { this.#fallback(error); }
@@ -429,6 +444,7 @@ export class AnalysisCache {
         const tx = db.transaction('entries', 'readwrite');
         await transactionMutationPromise(tx, tx.objectStore('entries').clear());
         this.memory?.clear();
+        this._undurableKeys.clear();
         this.#idbSucceeded();
         return;
       } catch (error) { this.#fallback(error); }

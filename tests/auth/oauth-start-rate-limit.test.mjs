@@ -155,3 +155,20 @@ test('canonical deployment validates a single local SQLite class binding', async
   external.durable_objects.bindings.find((item) => item.name === 'OAUTH_START_RATE_LIMIT').script_name = 'other-worker';
   assert.throws(() => validateOAuthStartRateLimitConfig(external), /same-Worker/);
 });
+
+test('#10174: a legacy namespace uses the same distributed quota under idFromName/get', async t => {
+  const { env, handler, count } = authFixture(t);
+  const id = {};
+  let key;
+  env.OAUTH_START_RATE_LIMIT = {
+    idFromName(name) { key = name; return id; },
+    get(value) { assert.equal(value, id); return { consume: async () => 7 }; },
+  };
+  const denied = await handler(request(WEB, CLIENT), env);
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get('retry-after'), '7');
+  assert.match(key, /^[a-f0-9]{64}$/);
+  env.OAUTH_START_RATE_LIMIT.getByName = () => { throw Error('unavailable'); };
+  assert.equal((await handler(request(USER, CLIENT), env)).status, 503);
+  assert.equal(count(), 0);
+});

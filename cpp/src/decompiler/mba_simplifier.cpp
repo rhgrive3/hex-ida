@@ -646,14 +646,19 @@ HexStatus hex_mba_simplify(
   run_3layer_proof(in_nodes, in_count, root_idx, cand_buf, builder.len, cand_root, num_vars,
                    out_proof);
 
-  // Commit ONLY if all 3 layers pass AND simplified AST strictly reduces cost.
-  if (out_proof->layer1_tt_ok == 1u && out_proof->layer2_basis_ok == 1u &&
-      out_proof->layer3_rand64_ok == 1u && builder.len < orig_cost) {
+  // #10174: matching samples for x | (x & 255) do not establish the
+  // linear theorem. Do not report a rejected domain as a successful proof,
+  // even if the candidate costs as much (wave3-cff-mba-deobf.test.mjs).
+  if (out_proof->layer1_tt_ok == 1u) {
     uint8_t state[kMaxMbaNodes]{};
     bool unsupported = false;
     has_unmodelled_bitwise_operand(in_nodes, root_idx,
                                   has_w32 ? 0xFFFFFFFFULL : ~0ULL, state, unsupported);
-    if (unsupported) return HEX_OK;
+    if (unsupported) out_proof->layer1_tt_ok = 0u;
+  }
+  // Commit ONLY if all 3 layers pass AND simplified AST strictly reduces cost.
+  if (out_proof->layer1_tt_ok == 1u && out_proof->layer2_basis_ok == 1u &&
+      out_proof->layer3_rand64_ok == 1u && builder.len < orig_cost) {
     if (builder.len > max_out_nodes) {
       return HEX_ERR_RESOURCE_LIMIT;
     }

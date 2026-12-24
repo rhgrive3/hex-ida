@@ -476,3 +476,17 @@ test('MBA: WASM bridge guards outCount > MBA_MAX_NODES, cyclic/OOB/null-child no
   assert.equal(rOk.simplified, true);
   assert.equal(evalMbaDag(rOk.expr, { x: 13n, y: 29n }, 64), 42n);
 });
+
+test('#10174: matching samples do not prove a rejected nonuniform mask in Wasm', () => {
+  const x = { op: 'var', width: 64, name: 'x' };
+  const mask = { op: 'const', width: 64, value: 255n };
+  const expr = { op: 'or', width: 64, a: x, b: { op: 'and', width: 64, a: x, b: mask } };
+  const result = simplifyMbaDag(expr, { preferWasm: true });
+  assert.equal(result.engine, 'wasm');
+  assert.equal(result.simplified, false);
+  assert.equal(result.expr, expr);
+  assert.equal(result.reason, 'proof_rejected');
+  assert.equal(result.proof.proved, false);
+  assert.equal(result.proof.layer1LinearTheorem, false);
+  assert.equal(result.stats.proofRejected, 1);
+});

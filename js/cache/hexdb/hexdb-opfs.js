@@ -202,12 +202,7 @@ function decodeShardPayload(payloadBytes) {
   return map;
 }
 
-/**
- * Encode an A/B checkpoint record (128-byte logical header inside 4 KiB slot, CRC32C protected).
- */
-export function encodeCheckpointSlot({ generation, checkpointLsn, shardNames = [], binaryKey = '' }) {
-  const slot = new Uint8Array(OPFS_CHECKPOINT_SLOT_SIZE);
-  const view = new DataView(slot.buffer, slot.byteOffset, slot.byteLength);
+function checkpointMetadata(shardNames, binaryKey) {
   const metaJson = TEXT_ENCODER.encode(JSON.stringify({ shardNames, binaryKey }));
   const maxMeta = OPFS_CHECKPOINT_META_MAX_BYTES;
   if (metaJson.byteLength > maxMeta) {
@@ -217,6 +212,16 @@ export function encodeCheckpointSlot({ generation, checkpointLsn, shardNames = [
     err.code = 'HEXDB_CHECKPOINT_META_OVERFLOW';
     throw err;
   }
+  return metaJson;
+}
+
+/**
+ * Encode an A/B checkpoint record (128-byte logical header inside 4 KiB slot, CRC32C protected).
+ */
+export function encodeCheckpointSlot({ generation, checkpointLsn, shardNames = [], binaryKey = '' }) {
+  const slot = new Uint8Array(OPFS_CHECKPOINT_SLOT_SIZE);
+  const view = new DataView(slot.buffer, slot.byteOffset, slot.byteLength);
+  const metaJson = checkpointMetadata(shardNames, binaryKey);
   const metaLen = metaJson.byteLength;
 
   view.setUint32(0x00, OPFS_CHECKPOINT_MAGIC, true);
@@ -493,7 +498,7 @@ export class HexDbOpfsBackend {
     for (const item of normalizedOps) {
       let state = simulated.get(item.shard);
       if (!state) {
-        state = { size: this._shardSize(item.shard), edits: new Map() };
+        state = { size: this._shardSize(item.shard), entries: this._shards.get(item.shard)?.size ?? 0, edits: new Map() };
         simulated.set(item.shard, state);
       }
       const { edits } = state;
@@ -504,9 +509,16 @@ export class HexDbOpfsBackend {
       const overhead = 8 + item.keyByteLen;
       state.size += (next === undefined ? 0 : overhead + next)
         - (previous === undefined ? 0 : overhead + previous);
+      state.entries += Number(next !== undefined) - Number(previous !== undefined);
       edits.set(item.key, next);
     }
-    for (const [shard, { size }] of simulated) this._assertShardSize(shard, size);
+    const names = new Set(this._shards.keys());
+    for (const [shard, { size, entries }] of simulated) {
+      this._assertShardSize(shard, size);
+      if (entries) names.add(shard);
+      else names.delete(shard);
+    }
+    if (normalizedOps.some(item => item.bytes)) checkpointMetadata([...names], this._binaryKey);
   }
 
   _applyMutation({ shard, key, keyByteLen, bytes }) {
@@ -725,13 +737,32 @@ export class HexDbOpfsBackend {
     };
   }
 
-  async _checkpointAfterMutation(result) {
+  // #10174 (v6-track09-hexdb-budgets.test): old WALs can name more shards
+  // than fit in a slot. Let deletions shrink that set. Only a metadata
+  // failure *before* any shard I/O is recoverable this way. Always respect
+  // a pending publication or compaction fence.
+  async _prepareDeletion() {
+    if (this._pendingCheckpoint) return this._checkpointUnlocked();
+    if (!this._autoCheckpointFailure) return;
+    try { checkpointMetadata([...this._shards.keys()], this._binaryKey); }
+    catch (err) {
+      if (err?.code === 'HEXDB_CHECKPOINT_META_OVERFLOW') return;
+      throw err;
+    }
+    await this._checkpointUnlocked();
+  }
+
+  async _checkpointAfterMutation(result, deletionOnly = false) {
     if (!this._wal.needsCompaction()) return result;
     try {
       await this._checkpointUnlocked();
       return result;
     } catch (cause) {
       this._autoCheckpointFailure = true;
+      if (deletionOnly && !this._pendingCheckpoint && cause?.code === 'HEXDB_CHECKPOINT_META_OVERFLOW') {
+        // The delete is durable in the WAL. Further deletes can finish recovery.
+        return result;
+      }
       // Keep the public rejection contract, but tell callers not to reapply a
       // durable mutation. Do not attach this flag to the underlying error:
       // a subsequent pre-write retry can reject with the same error instance.
@@ -792,6 +823,8 @@ export class HexDbOpfsBackend {
       const previous = this._shards.get(s)?.get(k)?.byteLength;
       const sizeDelta = previous === undefined ? 8 + keyByteLen + bytes.byteLength : bytes.byteLength - previous;
       this._assertShardSize(s, this._shardSize(s) + sizeDelta);
+      // #10174: reject an uncheckpointable new shard before the WAL append.
+      if (!this._shards.has(s)) checkpointMetadata([...this._shards.keys(), s], this._binaryKey);
       if (this._pendingCheckpoint || this._autoCheckpointFailure) await this._checkpointUnlocked();
 
       const snap = this._snapshotMutation([s]);
@@ -814,7 +847,7 @@ export class HexDbOpfsBackend {
       const s = String(shard);
       const k = String(key);
       const keyByteLen = TEXT_ENCODER.encode(k).byteLength;
-      if (this._pendingCheckpoint || this._autoCheckpointFailure) await this._checkpointUnlocked();
+      await this._prepareDeletion();
 
       const snap = this._snapshotMutation([s]);
       let lsn;
@@ -827,7 +860,7 @@ export class HexDbOpfsBackend {
         throw err;
       }
 
-      return this._checkpointAfterMutation({ lsn, deleted });
+      return this._checkpointAfterMutation({ lsn, deleted }, true);
     });
   }
 
@@ -855,7 +888,9 @@ export class HexDbOpfsBackend {
       }
 
       this._assertBatchFitsShards(normalized);
-      if (this._pendingCheckpoint || this._autoCheckpointFailure) await this._checkpointUnlocked();
+      const deletionOnly = normalized.every(item => !item.bytes);
+      if (deletionOnly) await this._prepareDeletion();
+      else if (this._pendingCheckpoint || this._autoCheckpointFailure) await this._checkpointUnlocked();
 
       const snap = this._snapshotMutation(normalized.map((item) => item.shard));
       try {
@@ -869,7 +904,7 @@ export class HexDbOpfsBackend {
         throw err;
       }
 
-      const result = await this._checkpointAfterMutation({ applied: normalized.length, lsn: this._wal.lastLsn });
+      const result = await this._checkpointAfterMutation({ applied: normalized.length, lsn: this._wal.lastLsn }, deletionOnly);
       return { ...result, lsn: this._wal.lastLsn };
     });
   }
