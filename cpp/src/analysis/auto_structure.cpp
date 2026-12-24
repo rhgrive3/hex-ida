@@ -1,4 +1,5 @@
 #include "auto_math.hpp"
+#include "../targets/arm64_decode.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -583,11 +584,10 @@ bool breaks(U* p,U words,U n) {
   if (n>words) return false;
   for (U i=0;i<n;++i) {
     const U w=p[i];
-    p[i]=(w&0xfc000000)==0x14000000 || (w&0xfffffc1f)==0xd61f0000 ||
-         (w&0xfffff800)==0xd61f0800 || (w&0xfffff800)==0xd71f0800 ||
-         (w&0xfffffc1f)==0xd65f0000 || w==0xd65f0bff || w==0xd65f0fff ||
-         w==0xd69f03e0 || w==0xd69f0bff || w==0xd69f0fff ||
-         (w&0xffe0001f)==0xd4200000 || !(w>>16);
+    // #10170: RETAASPPC (0x5500201f) must stop nearest-line navigation.
+    // Use the decoder for all PAC returns; retain UDF and conservative BR
+    // boundaries. See decompiler-provenance-initial-jump.test.mjs.
+    p[i]=hex_arm64_looks_like_end(w) || (w&0xfffff800)==0xd61f0800 || !(w>>16);
   }
   return true;
 }

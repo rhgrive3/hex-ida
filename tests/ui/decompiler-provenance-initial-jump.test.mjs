@@ -450,3 +450,11 @@ test('arm64CodeBreaks lists the instructions control does not continue past', as
   assert.deepEqual(arm64CodeBreaks(ends, 0x1000n), ends.map((_, i) => 0x1000n + BigInt(i * 4)));
   assert.deepEqual(arm64CodeBreaks(continues, 0x1000n), []);
 });
+
+test('#10170: authenticated returns break nearest-line navigation in both engines', async () => {
+  const {arm64CodeBreaks} = await import('../../js/decompile.js');
+  const words = [0x5500201f, 0x553fffff, 0xd65f0be1, 0xd65f0ffe, 0x5500201e, 0xd65f0bc1];
+  for (const options of [{_engine:'js'}, {autoWasm:true}]) {
+    assert.deepEqual(arm64CodeBreaks(words, 0x1000n, options), [0x1000n, 0x1004n, 0x1008n, 0x100cn]);
+  }
+});

@@ -2786,7 +2786,10 @@ struct OptState {
       }
 
       if (!pure) {
-        if (j != i + 1u) continue;
+        // #10170: never sink an unconditional f() into [a set:b ? v : c].
+        // See ida-call-conservation.test.mjs for short-circuit arguments too.
+        if (j != i + 1u || target.find_char('?') >= 0 ||
+            target.find_c("&&") >= 0 || target.find_c("||") >= 0) continue;
         Str target_no_v = c_replace_ident_one(ctx.a, target, v, str_c("0"), false);
         bool call_into_call_ok = false;
         if (!c_is_pure_expr(target_no_v)) {

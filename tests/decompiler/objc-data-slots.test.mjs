@@ -142,3 +142,15 @@ test('instructions that load a slot say what it holds', async () => {
     ['4100', 'class NSString'], ['4104', '@"URL \\"%@\\"\\n"'],
   ]);
 });
+
+test('#10170: duplicate class and super references cannot redirect clicks to a different slot', () => {
+  const slots = new Map([[N, SLOTS.get(N)], [F, { ...SLOTS.get(N), address: F }]]);
+  for (const form of ['[SLOT init]', 'objc_alloc(SLOT)']) {
+    const lines = [N, F, N].map(addr => form.replace('SLOT', 'global_' + hex(addr)));
+    const out = nameDataSlots(lines, slots);
+    assert.equal(out.lines[1], lines[1]);
+    assert.equal(out.lines[0], out.lines[2]);
+    assert.notEqual(out.lines[0], lines[0]);
+    assert.deepEqual([...out.tokens.values()], [N]);
+  }
+});

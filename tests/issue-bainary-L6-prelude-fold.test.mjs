@@ -138,3 +138,11 @@ test('DECOMPILE_WARNING_TEXT in product-base.js formats reason and scope for fal
   assert.match(src, /関数全体を簡易版の逆コンパイラ/);
   assert.match(src, /部分フォールバック/);
 });
+
+test('#10170: the unproven arguments warning also covers calls printed with inferred registers', () => {
+  const src = fs.readFileSync(path.resolve('js/ui/product-base.js'), 'utf8');
+  const warning = src.split('\n').find(line => line.includes('/^unknown-call-arguments$/'));
+  assert.match(warning, /推定/);
+  assert.match(warning, /inferred/);
+  assert.doesNotMatch(warning, /arguments unknown/);
+});

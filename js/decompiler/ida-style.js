@@ -5455,7 +5455,9 @@ function idaStyleCore(lines, options, plan = null) {
         if (!memIntoCallOk) continue;
       }
       if (!pure) {
-        if (j !== i + 1) continue;
+        // #10170: moving f() into [a set:b ? v : c] can remove the call.
+        // See ida-call-conservation.test.mjs for both propagation passes.
+        if (j !== i + 1 || /\?|&&|\|\|/.test(target)) continue;
         const targetNoV = target.replace(new RegExp(String.raw`\b${v}\b`), '0');
         let callIntoCallOk = false;
         if (!isPureExpr(targetNoV)) {
@@ -6788,7 +6790,8 @@ function idaStyleCore(lines, options, plan = null) {
                     }
                     let callOk = true;
                     if (!pure) {
-                      if (j !== i + 1) {
+                      // #10170: the same evaluation guard applies after renaming.
+                      if (j !== i + 1 || /\?|&&|\|\|/.test(target)) {
                         callOk = false;
                       } else {
                         const targetNoV = target.replace(new RegExp(String.raw`\b${v}\b`), '0');

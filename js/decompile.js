@@ -718,7 +718,10 @@ export function arm64CodeBreaks(words, baseAddr, options = {}) {
       || (w & 0xfffff800) >>> 0 === 0xd61f0800 // braaz, brabz
       || (w & 0xfffff800) >>> 0 === 0xd71f0800 // braa, brab
       || (w & 0xfffffc1f) >>> 0 === 0xd65f0000 // ret
-      || w === 0xd65f0bff || w === 0xd65f0fff // retaa, retab
+      // #10170: mirror ARM64 PAC return bounds for manual JS mode.
+      // decompiler-provenance-initial-jump.test.mjs covers immediate and register forms.
+      || (w & 0xfffffbe0) >>> 0 === 0xd65f0be0 // retaa, retab, retaasppcr, retabsppcr
+      || (w & 0xffc0001f) >>> 0 === 0x5500001f // retaasppc, retabsppc
       || w === 0xd69f03e0 || w === 0xd69f0bff || w === 0xd69f0fff // eret, eretaa, eretab
       || (w & 0xffe0001f) >>> 0 === 0xd4200000 // brk
       || (w & 0xffff0000) >>> 0 === 0; // udf

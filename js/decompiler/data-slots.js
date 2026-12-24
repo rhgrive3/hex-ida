@@ -326,7 +326,11 @@ export function nameDataSlots(lines, slots) {
       const named = slot && spelling(slot, amp === '&', code.slice(0, at), code.slice(at + whole.length));
       if (!named) return whole;
       if (named.token) {
-        if (!tokens.has(named.token)) tokens.set(named.token, slot.address);
+        // #10170: a second class/super reference can spell the same
+        // token. Keep its global_<address> clickable at the correct slot.
+        // See objc-data-slots.test.mjs (duplicate class references).
+        if (tokens.has(named.token) && tokens.get(named.token) !== slot.address) return whole;
+        tokens.set(named.token, slot.address);
       } else if (slot.kind === 'cfstring') {
         const literal = named.text.slice(1);
         literals.set(literal, literals.has(literal) && literals.get(literal) !== slot.address ? null : slot.address);
