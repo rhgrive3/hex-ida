@@ -243,8 +243,13 @@ if (!pw) {
             wb[method]({ va: 0x2000n });
             try {
               const root = document.querySelector('.hex-popover, .hex-modal, .hex-drawer');
-              const active = root.querySelector('button[aria-pressed="true"]');
-              const other = root.querySelector('button[aria-pressed="false"]');
+              // #10174 uses real tabs for manual recovery. Check their
+              // selection separately from toggle buttons in other inspectors.
+              const choice = root.querySelector('.hex-recovery-tabs[role="tablist"]')
+                ? '.hex-recovery-tabs button[role="tab"][aria-selected'
+                : 'button[aria-pressed';
+              const active = root.querySelector(choice + '="true"]');
+              const other = root.querySelector(choice + '="false"]');
               return [
                 root.scrollWidth <= root.clientWidth + 1,
                 getComputedStyle(active).backgroundColor !== getComputedStyle(other).backgroundColor,
