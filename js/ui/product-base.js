@@ -1077,12 +1077,18 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
   const wrap = h('div', 'ui-quickstart-section ui-mission');
   const render = () => {
     const steps = missionSteps(app);
+    // A direct visit starts from the file. Don't ask for a goal retroactively
+    // or record a goal the user never chose.
+    const goal = steps.find(step => step.id === 'goal');
+    const open = steps.find(step => step.id === 'open');
+    if (goal && !goal.done && open?.done) {
+      Object.assign(goal, { ja: 'ファイルを開く', en: 'Open a file', done: true });
+      Object.assign(open, { ja: '関数を開く', en: 'Open a function' });
+    }
     const doneCount = steps.filter((x) => x.done).length;
     const heading = h('h3', 'ui-quickstart-heading', text(`進捗 ${doneCount} / ${steps.length}`, `Progress ${doneCount} / ${steps.length}`));
     const list = h('ul', 'ui-mission-steps');
-    // Opening a function directly skips the optional goal picker.
-    const hasFunction = steps.some((s) => s.id === 'open' && s.done);
-    const next = steps.find((x) => !x.done && (x.id !== 'goal' || !hasFunction)) || null;
+    const next = steps.find((x) => !x.done) || null;
     const fn = missionFunction(app);
     const actions = {
       open: () => router?.navigate?.(fn != null ? '/function/' + fn.toString() + '/overview' : '/explorer/functions'),
@@ -5976,7 +5982,8 @@ function renderDiff(app,router,routeContext = {}) {
           } else entries.push(c);
         }
         if (entries.length < unresolved.length) section.append(h('p', 'ui-sub', text(
-          '同名の関数を並べています。同じ処理かどうかは未確認です。', 'Functions with the same name are shown together. Their identity is unverified.')));
+          `同名の関数をまとめ、${unresolved.length}件を${entries.length}行で表示しています。処理の一致は未確認です。`,
+          `${unresolved.length} functions in ${entries.length} rows. A shared name does not confirm a match.`)));
         addList(section, entries);
       });
       host.append(section);

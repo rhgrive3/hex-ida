@@ -1478,6 +1478,10 @@
 .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-height: 40px; min-width: 40px; }
 @media (max-width: 899px) {
   .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { max-width: none; flex: 1 1 0; min-width: 0; }
+  /* REG-UI-10172-HEAD: an unverified function has no toolbar actions. */
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-head > .ui-screen-head-copy {
+    min-height: var(--ui-touch); align-content: center;
+  }
   /* flex-shrink 0: the tabs always take their own row. When they could shrink,
      a head without actions placed them on top of the title (REG-UI-DESIGN-EVIDENCE-HEAD). */
   .product-ui-ready .ui-workspace-head > .ui-tab-rail { order: 4; flex: 1 0 100%; }

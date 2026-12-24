@@ -1,5 +1,5 @@
+import { prettyName } from '../rtti.js';
 import { bindPopoverDialogFocus } from './dialog-focus.js';
-import { prettyName } from './symbol-label.js';
 /*
  * Track 10 (§9): Contextual Y-key / click Type-Edit Popover.
  *

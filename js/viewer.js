@@ -6,7 +6,7 @@
  * decode index: rows are only a local projection of proven instruction
  * boundaries and never become semantic addresses.
  */
-import { prettyName } from './ui/symbol-label.js';
+import { prettyName } from './rtti.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { CHUNK_ROWS } from './backend.js';
 import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';

@@ -1,4 +1,4 @@
-import { prettyName } from './symbol-label.js';
+import { prettyName } from '../rtti.js';
 /*
  * Track 10 (§13 / §19): Contextual Backward/Forward Value-Slice Drawer Panel.
  *

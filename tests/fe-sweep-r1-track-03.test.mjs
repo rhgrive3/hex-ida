@@ -640,11 +640,6 @@ test('[T3-04, T3-07, T3-08, T3-11, T3-15, T3-16, T3-17] targeted source invarian
 
   // T3-07 & T3-08 & T3-11: product-hardened uses safeNonNegativeBigInt and checks overviewDisposed
   assert.ok(hardenedSrc.includes('const target = safeNonNegativeBigInt(claim.address);'));
-  // T3-15: rows may stay visible during debounce to avoid layout flashes,
-  // but old selection and activation must be invalidated on the new input.
-  assert.match(baseSrc, /input\.addEventListener\('input', \(\) => \{[\s\S]{0,700}markResultsStale\(\);/);
-  assert.match(baseSrc, /const markResultsStale = \(\) => \{[\s\S]{0,600}input\.removeAttribute\('aria-activedescendant'\);/);
-  assert.match(baseSrc, /if \(resultsAreStale\(\)\) \{\s*clearTimeout\(dropdownTimer\);\s*void refreshDropdown\(\);\s*return;/);
   // Strings now share the data/xref resolver. Keep the address guard at
   // the row boundary and check the actual fallback destination below.
   assert.ok(hardenedSrc.includes('const bigAddr = safeNonNegativeBigInt(item.addr);'));
@@ -660,6 +655,9 @@ test('[T3-04, T3-07, T3-08, T3-11, T3-15, T3-16, T3-17] targeted source invarian
   assert.ok(stale.includes("results.dataset.stale = 'true';"));
   assert.ok(stale.includes("row.setAttribute('aria-selected', 'false')"));
   assert.ok(stale.includes("input.removeAttribute('aria-activedescendant');"));
+  assert.match(baseSrc, /input\.addEventListener\('input', \(\) => \{[\s\S]{0,700}markResultsStale\(\);/);
+  assert.match(baseSrc, /const markResultsStale = \(\) => \{[\s\S]{0,600}input\.removeAttribute\('aria-activedescendant'\);/);
+  assert.match(baseSrc, /if \(resultsAreStale\(\)\) \{\s*clearTimeout\(dropdownTimer\);\s*void refreshDropdown\(\);\s*return;/);
 
   // T3-16: onLanguageChanged re-renders unbound /code/:address deep link
   assert.ok(baseSrc.includes('const isUnboundCodeDeepLink ='));

@@ -820,8 +820,7 @@ export class VirtualList {
       const item = h('div', 'ui-virtual-row');
       item.setAttribute('role', 'listitem');
       item.dataset.virtualIndex = String(index);
-      // G-04: index 0 may be visible in multiple panes at once.
-      if (!item.id) item.id = this.rowIdPrefix + index;
+      item.id = this.rowIdPrefix + index;
       item.style.height = this.rowHeight + 'px'; // virtualization geometry
       if (row.style) row.style.height = '100%';
       item.append(row);

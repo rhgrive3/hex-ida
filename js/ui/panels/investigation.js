@@ -1,4 +1,4 @@
-import { prettyName } from '../symbol-label.js';
+import { prettyName } from '../../rtti.js';
 import { groupReportRows, reportPreset, reportSections, structuralReason } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
