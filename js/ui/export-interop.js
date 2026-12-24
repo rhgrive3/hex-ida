@@ -20,7 +20,7 @@ import { canonicalRecoveryCollection } from '../cache/hexdb/session-persistence.
  */
 
 import { pick } from '../i18n.js';
-import { prettyName } from './symbol-label.js';
+import { prettyName } from '../rtti.js';
 import {
   encodeBinExport2,
   decodeBinExport2,

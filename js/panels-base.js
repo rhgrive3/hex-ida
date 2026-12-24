@@ -4252,6 +4252,7 @@ export function showDataTable(app, schema) {
   const b = schema.best;
   const sheet = new Sheet(schema.files[0] || pick('データの表', 'Data table'));
   const body = sheet.body;
+  body.dataset.focus = 'start';
 
   if (schema.files.length > 1) {
     body.append(para(pick(
@@ -4317,11 +4318,12 @@ export function showDataTable(app, schema) {
     ' and count which column holds the number you want.'), 'sub'));
 
   const answer = el('div', 'hint');
-  const field = el('div', 'field');
+  const field = el('div', 'field table-lookup');
   const input = el('input');
   input.type = 'number';
   input.min = '1';
-  input.placeholder = pick('例: 4（左から 4 番目）', 'e.g. 4 (the 4th column)');
+  input.setAttribute('aria-label', pick('列番号', 'Column number'));
+  input.placeholder = pick('例: 4', 'e.g. 4');
   const go = () => {
     const nth = Number(input.value);
     if (!Number.isSafeInteger(nth) || nth < 1) {

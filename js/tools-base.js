@@ -1,4 +1,3 @@
-import { prettyName } from './ui/symbol-label.js';
 /*
  * 解析ツール一式の画面。
  *
@@ -36,7 +35,7 @@ import { decompilerSourceRows, formatDecompilerSource, fullDecompilerSourceText,
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
 import { inferTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
-import { readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
+import { prettyName, readableName, shortName, isMangled, findCxxClasses, readVtable, rttiPointerContextForSlice } from './rtti.js';
 import { importList, importsByFramework, exportList, findGlobals } from './linkage.js';
 import { assemble, parseHexBytes, isHexBytes, hexOf, validatePatchRange, validateMultiInstructionPatchRange, instructionPatchArchitectureSupported } from './patch.js';
 import { ARM64_PATCH_MNEMONICS, arm64SyntaxHelp } from './patch-arm64-asm.js';
@@ -85,7 +84,7 @@ function input(placeholder, value) {
 
 function field(node, label, onGo) {
   const f = el('div', 'field');
-  f.append(node);
+  if (node) f.append(node);
   if (label) f.append(button(label, 'chip strong', onGo));
   return f;
 }
@@ -1383,7 +1382,7 @@ export function showRename(app, addr) {
 
   const memo = textArea(initialComment, 4);
   sheet.body.append(heading(pick('メモ（覚えておきたいこと）', 'Comment')), memo);
-  sheet.body.append(field(el('span'), pick('メモを保存', 'Save comment'), () => {
+  sheet.body.append(field(null, pick('メモを保存', 'Save comment'), () => {
     const nextComment = memo.value.trim();
     if (!app.notes.setComment(addr, memo.value)) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     if (nextComment !== initialComment) {
@@ -1465,7 +1464,7 @@ export function showComment(app, addr) {
     }
   });
   sheet.body.append(memo);
-  const actions = field(el('span'), pick('保存', 'Save'), save);
+  const actions = field(null, pick('保存', 'Save'), save);
   if (before) {
     actions.append(button(pick('削除', 'Delete'), 'chip danger', () => {
       if (!app.notes.setComment(addr, '')) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
@@ -1554,7 +1553,7 @@ export function showNotes(app) {
       const sh = new Sheet(pick('読み込む', 'Import notes'));
       sh.body.append(para(pick('書き出した内容を貼り付けてください。いまの内容と合わさります。', 'Paste exported JSON. Entries will be merged with your current notes.')));
       const ta = textArea('', 8);
-      sh.body.append(ta, field(el('span'), pick('取り込む', 'Import'), () => {
+      sh.body.append(ta, field(null, pick('取り込む', 'Import'), () => {
         try {
           const n = app.notes.fromJSON(ta.value);
           if (typeof app._applySymbolRenames === 'function') {
@@ -2702,7 +2701,7 @@ export function showScript(app) {
   chips.append(button('使える命令', 'chip', showScriptHelp));
   sheet.body.append(chips);
 
-  const out = el('div', 'codeview small');
+  const out = el('div', 'codeview small script-result');
   sheet.body.append(heading('結果'), out);
 
   async function run() {

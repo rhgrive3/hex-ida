@@ -1,4 +1,4 @@
-import { prettyName } from './ui/symbol-label.js';
+import { prettyName } from './rtti.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, noteBox } from './ui.js';
 import { addrHex } from './format.js';
@@ -167,7 +167,10 @@ export function showTools(app) {
   const address = currentFunctionAddr(app);
   if (address != null) {
     const head = el('div', 'block');
-    head.append(el('div', 'bigval mono', labelFor(app, BigInt(address))));
+    const symbol = labelFor(app, BigInt(address));
+    const title = el('div', 'bigval mono', prettyName(symbol));
+    if (title.textContent !== symbol) title.title = symbol;
+    head.append(title);
     head.append(el('div', 'hint', addrHex(address)));
     sheet.body.append(head);
   }

@@ -1,4 +1,4 @@
-import { prettyName } from './symbol-label.js';
+import { prettyName } from '../rtti.js';
 import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';

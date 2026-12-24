@@ -247,6 +247,57 @@ if (!pw) {
         await active.locator('.sheet-done').click();
       });
 
+      // #10172, third review. A tall table must open on the facts, not on
+      // the lookup keyboard. The button still fits beside a narrow input.
+      await check(`${name}: REG-UI-10172-TABLE: table starts at the first row`, async () => {
+        const sheet = page.locator('.sheet:not(.parked)');
+        await page.evaluate(async () => {
+          const { showDataTable } = await import('/js/panels-base.js');
+          showDataTable(window.__app, {
+            files: ['items.csv'], loader: 1n,
+            best: { columns: 16, columnStride: 4, recordStride: 64, records: 400, offsetOf: i => i * 4 },
+          });
+        });
+        try {
+          await afterPaint();
+          assert.equal(await sheet.evaluate(n => document.activeElement === n), true);
+          assert.equal(await sheet.locator('.sheet-body').evaluate(n => n.scrollTop), 0);
+          const lookup = sheet.locator('.table-lookup');
+          assert.ok(await lookup.evaluate(n => n.scrollWidth <= n.clientWidth));
+          const button = lookup.locator('button');
+          assert.equal(await button.evaluate(n => {
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            return range.getClientRects().length;
+          }), 1);
+          await lookup.locator('input').fill('4');
+          await button.click();
+          assert.match(await sheet.innerText(), /0x0*C\b/i);
+        } finally { await sheet.locator('.sheet-done').click(); }
+      });
+
+      if (name === 'phone') await check('REG-UI-10172-HEAD: the title stays centered without toolbar actions', async () => {
+        const title = page.locator('.ui-workspace-head .ui-screen-title');
+        await go(`/function/${fn}/overview`);
+        await title.waitFor();
+        await afterPaint();
+        const y = (await title.boundingBox()).y;
+        await page.evaluate(() => {
+          const app = window.__app;
+          const validate = app.validatedFunctionRange;
+          window.restoreValidation = () => { app.validatedFunctionRange = validate; };
+          app.validatedFunctionRange = () => ({ ok:false, reason:'unverified-function-range' });
+        });
+        try {
+          await go(`/function/${fn}/pseudocode`);
+          await page.getByText('関数境界を検証できません', { exact:true }).waitFor();
+          await afterPaint();
+          assert.ok(Math.abs((await title.boundingBox()).y - y) <= 1);
+        } finally {
+          await page.evaluate(() => { window.restoreValidation(); delete window.restoreValidation; });
+        }
+      });
+
       if (name === 'phone') await check('REG-UI-10172-WARNING: unsupported format remains readable in portrait', async () => {
         await go('/results');
         await page.locator('[data-screen="results"]').waitFor();
@@ -301,8 +352,9 @@ if (!pw) {
             wb[method]({ va: 0x2000n });
             try {
               const root = document.querySelector('.hex-popover, .hex-modal, .hex-drawer');
-              const active = root.querySelector('button[aria-pressed="true"]');
-              const other = root.querySelector('button[aria-pressed="false"]');
+              const stateAttr = method === 'openManualRecoveryPopover' ? 'aria-selected' : 'aria-pressed';
+              const active = root.querySelector(`button[${stateAttr}="true"]`);
+              const other = root.querySelector(`button[${stateAttr}="false"]`);
               const picker = root.querySelector('select.hex-format-picker,select.hex-recovery-picker');
               const tabs = root.querySelector('.hex-export-tabs,.hex-recovery-tabs');
               return [
@@ -325,10 +377,11 @@ if (!pw) {
           const sheet = document.querySelector('.sheet:not(.parked)');
           const font = getComputedStyle(sheet.querySelector('.code-input')).fontFamily;
           const padding = getComputedStyle(sheet.querySelector('.sheet-body')).paddingLeft;
+          const empty = getComputedStyle(sheet.querySelector('.script-result')).display;
           sheet.querySelector('.sheet-done').click();
-          return [font.includes('monospace'), padding];
+          return [font.includes('monospace'), padding, empty];
         });
-        assert.deepEqual(metrics, [true, '16px']);
+        assert.deepEqual(metrics, [true, '16px', 'none']);
       });
       await check(`${name}: REG-UI-10172-ALIGN: navigation aligns headings and the progress steps stay round`, async () => {
         const left = [];
@@ -357,6 +410,14 @@ if (!pw) {
           const title = page.locator('.ui-workspace-head .ui-screen-title');
           assert.equal(await title.innerText(), 'getIgnorePaths');
           assert.equal(await title.getAttribute('title'), raw);
+          await go('/code/' + fn);
+          await page.evaluate(async () => (await import('/js/tools.js')).showTools(window.__app));
+          const sheet = page.locator('.sheet:not(.parked)');
+          try {
+            const label = sheet.locator('.bigval');
+            assert.equal(await label.innerText(), 'getIgnorePaths');
+            assert.equal(await label.getAttribute('title'), raw);
+          } finally { await sheet.locator('.sheet-done').click(); }
         } finally {
           await page.evaluate(() => { window.restoreName(); delete window.restoreName; });
         }
@@ -797,8 +858,11 @@ if (!pw) {
           await rows.first().waitFor();
           assert.equal(await rows.count(), 1);
           assert.match(await rows.first().innerText(), /sum/);
-          await page.locator('.ui-diff-unresolved summary').click();
+          const summary = page.locator('.ui-diff-unresolved summary');
+          assert.equal(await summary.evaluate(n => getComputedStyle(n).listStyleType), 'none');
+          await summary.click();
           await rows.nth(4).waitFor();
+          assert.match(await page.locator('.ui-diff-unresolved .ui-sub').first().innerText(), /5件を4行/);
           assert.equal(await rows.count(), 5);
           const pair = rows.filter({ hasText:'add3' });
           assert.match(await pair.innerText(), /0x0*A → 0x0*14/i);

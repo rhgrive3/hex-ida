@@ -478,6 +478,7 @@
   .product-ui-ready .ui-explorer-filter-bar .ui-library-filter-chip {
     justify-content: flex-start;
     padding-inline: 6px;
+    box-shadow: none;
     border-color: transparent;
     background: transparent;
     color: var(--ui-text-muted);
