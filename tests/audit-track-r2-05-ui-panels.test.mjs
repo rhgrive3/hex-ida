@@ -412,7 +412,8 @@ test('Bug 2 [P2]: showFunctions updates status text when loading the final page'
 
   const status = body.querySelector('.hint');
   assert.ok(status, 'status element should exist');
-  assert.equal(status.textContent, '5 個中 3 個を表示 · 完全');
+  assert.equal(status.textContent, '5 個中 3 個を表示',
+    '#10172: complete pages show only the loaded and total counts, partial pages must retain the warning');
 
   const rows = body.querySelectorAll('.tappable');
   const moreBtn = rows[rows.length - 1];

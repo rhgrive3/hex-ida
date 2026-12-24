@@ -18,11 +18,11 @@ describe('fe-sweep-r2-track-01: Core App Shell, CSS & Navigation regressions', (
     const appCss = readText('css/app.css');
     assert.match(
       appCss,
-      /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)\s+\.graph\s+\.g-node\.caller\s+\.g-box\s*\{[^}]*fill:\s*#22312e/,
+      /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)\s+\.graph\s+\.g-node\.caller\s+\.g-box\s*\{[^}]*fill:\s*#262f47;\s*stroke:\s*#7583a2/,
     );
     assert.match(
       appCss,
-      /:root\[data-theme="dark"\]\s+\.graph\s+\.g-node\.caller\s+\.g-box\s*\{[^}]*fill:\s*#22312e/,
+      /:root\[data-theme="dark"\]\s+\.graph\s+\.g-node\.caller\s+\.g-box\s*\{[^}]*fill:\s*#262f47;\s*stroke:\s*#7583a2/,
     );
   });
 
