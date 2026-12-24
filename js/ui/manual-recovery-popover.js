@@ -1,3 +1,4 @@
+import { bindPopoverDialogFocus } from './dialog-focus.js';
 /*
  * Track 10 (§15): Contextual Manual Recovery Popover.
  *
@@ -740,6 +741,8 @@ export function createManualRecoveryPopoverController(options = {}) {
 
 /* ── Safe DOM View Renderer ──────────────────────────────────── */
 
+let nextRecoveryPanelId = 0;
+
 export function renderManualRecoveryPopover(controller, options = {}) {
   const doc = options.document ?? globalThis.document;
   if (!doc || typeof doc.createElement !== 'function') {
@@ -758,6 +761,11 @@ export function renderManualRecoveryPopover(controller, options = {}) {
 
   const root = el('div', 'hex-popover hex-manual-recovery-popover');
   root.setAttribute('role', 'dialog');
+  // R2-G-05: keep focus inside the dialog and restore its actual opener.
+  // Regression: tests/ui/accessibility.mjs.
+  const dialogFocus = bindPopoverDialogFocus(root, doc, {
+    signal, managedFocus: options.managedFocus, restoreFocus: options.restoreFocus,
+  });
   root.setAttribute('data-popover', 'manual-recovery');
   root.setAttribute('aria-label', pick('手動復元の上書き設定', 'Manual Recovery Overrides'));
 
@@ -791,6 +799,11 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   header.appendChild(closeBtn);
 
   const tabBar = el('div', 'hex-recovery-tabs');
+  tabBar.setAttribute('role', 'tablist');
+  tabBar.setAttribute('aria-label', pick('復元の種類', 'Recovery category'));
+  const panel = el('div', 'hex-recovery-panel');
+  panel.id = `hex-recovery-panel-${++nextRecoveryPanelId}`;
+  panel.setAttribute('role', 'tabpanel');
   const tabLabels = {
     segment: pick('セグメント', 'Segments (C/D/U)'),
     chunk: pick('関数チャンク', 'Func Chunks'),
@@ -806,6 +819,22 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     const btn = el('button', 'hex-recovery-tab', tabLabels[tab]);
     btn.type = 'button';
     btn.setAttribute('data-tab', tab);
+    btn.id = panel.id + '-tab-' + tab;
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-controls', panel.id);
+    btn.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      const index = RECOVERY_TABS.indexOf(tab);
+      let next = index;
+      if (event.key === 'ArrowRight') next = (index + 1) % RECOVERY_TABS.length;
+      else if (event.key === 'ArrowLeft') next = (index + RECOVERY_TABS.length - 1) % RECOVERY_TABS.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = RECOVERY_TABS.length - 1;
+      else return;
+      event.preventDefault();
+      controller.setTab(RECOVERY_TABS[next]);
+      tabBtns.get(RECOVERY_TABS[next])?.focus?.();
+    }, { signal });
     btn.addEventListener('click', () => controller.setTab(tab), { signal });
     const option = el('option', '', tabLabels[tab]);
     option.value = tab;
@@ -875,8 +904,9 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   root.appendChild(categories);
   root.appendChild(tabBar);
   root.appendChild(errorBanner);
-  root.appendChild(segmentForm);
-  root.appendChild(listEl);
+  panel.appendChild(segmentForm);
+  panel.appendChild(listEl);
+  root.appendChild(panel);
   root.appendChild(footer);
 
   function clearChildren(node) {
@@ -888,7 +918,10 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     root.setAttribute('data-active-tab', snap.activeTab);
     categories.value = snap.activeTab;
     for (const [tab, btn] of tabBtns.entries()) {
-      btn.setAttribute('aria-pressed', String(tab === snap.activeTab));
+      const selected = tab === snap.activeTab;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+      if (selected) panel.setAttribute('aria-labelledby', btn.id);
     }
     errorBanner.textContent = snap.lastError ?? '';
     undoBtn.disabled = !snap.canUndo;
@@ -923,7 +956,9 @@ export function renderManualRecoveryPopover(controller, options = {}) {
       wasOpen = false;
       notifyClosed();
     } else {
+      const shouldFocus = !wasOpen && snap.open;
       wasOpen = Boolean(snap.open);
+      if (shouldFocus) dialogFocus.open();
     }
   }
 
@@ -942,8 +977,9 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     destroyed = true;
     unsubscribe();
     ac.abort();
-    root.remove?.();
+    dialogFocus.close();
   };
+  dialogFocus.open();
   return {
     element: root,
     destroy,

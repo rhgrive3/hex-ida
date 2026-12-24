@@ -37,6 +37,25 @@ try {
   const authPreflight = await worker.fetch(new Request('https://hex.test/api/auth/userscript/start', { method: 'OPTIONS', headers: { origin: 'https://chatgpt.com', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' } }), env, {});
   assert.equal(authPreflight.status, 403, 'auth preflight must not fall through to generic /api CORS');
   assert.equal(authPreflight.headers.get('access-control-allow-origin'), null);
+  // Exercise the production entrypoint wiring without following the OAuth redirect.
+  const start = () => worker.fetch(new Request('https://hex.test/auth/discord/start', {
+    headers: { 'cf-connecting-ip': '192.0.2.12' },
+  }), env, {});
+  Object.assign(env, {
+    DISCORD_CLIENT_ID: '999999999999999999',
+    DISCORD_CLIENT_SECRET: 'local-test-placeholder',
+    DISCORD_REDIRECT_URI: 'https://hex.test/auth/discord/callback',
+  });
+  assert.equal((await start()).status, 503, 'Worker must not use local fallback when the binding is unavailable');
+  let startAdmissions = 0;
+  env.OAUTH_START_RATE_LIMIT = {
+    getByName(key) {
+      assert.match(key, /^[a-f0-9]{64}$/);
+      return { consume: async () => { startAdmissions++; return null; } };
+    },
+  };
+  assert.equal((await start()).status, 302);
+  assert.equal(startAdmissions, 1, 'actual Worker auth route invokes shared limiter');
   const genericPreflight = await worker.fetch(new Request('https://hex.test/api/ai/test', { method: 'OPTIONS', headers: { origin: 'https://chatgpt.com', 'access-control-request-method': 'POST' } }), env, {});
   assert.equal(genericPreflight.status, 204, 'existing generic API CORS remains unchanged');
   assert.equal(genericPreflight.headers.get('access-control-allow-origin'), 'https://chatgpt.com');

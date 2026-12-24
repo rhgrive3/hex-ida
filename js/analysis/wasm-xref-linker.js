@@ -14,6 +14,8 @@ import {
   decodeAddImm,
   decodeImmMem,
   decodeRegUsage,
+  isLdaprInsn,
+  isLdaprPostIndex,
 } from './arm64-insn-bits.js';
 
 export const DEFAULT_MAX_INSNS = 16_000_000;
@@ -835,9 +837,10 @@ function gpWriteMaskArm64(w) {
   }
 
   // LDAPR / LDAPUR / LDRAA / LDRAB / NEON struct post-index
-  if (((w & 0x3FE0FC00) >>> 0) === 0x38A0C000) {
+  if (isLdaprInsn(w)) {
     const rt = w & 31;
-    return rt < 31 ? (1 << rt) : 0;
+    const rn = (w >>> 5) & 31;
+    return ((rt < 31 ? 1 << rt : 0) | (isLdaprPostIndex(w) && rn < 31 ? 1 << rn : 0)) >>> 0;
   }
   if (((w & 0x3F200C00) >>> 0) === 0x19000000) {
     const size = (w >>> 30) & 3;

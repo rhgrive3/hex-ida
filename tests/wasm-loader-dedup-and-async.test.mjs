@@ -283,3 +283,313 @@ it('PR #10139: Swift and HexSig never reset or reuse a trapped engine', async ()
   }
   resetHexEngineForTest();
 });
+
+function withMockEngineExports(wrap) {
+  resetHexEngineForTest();
+  const Native = WebAssembly.Instance;
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      return { exports: wrap(new Native(module, imports).exports) };
+    };
+    const ex = getHexEngineExports();
+    assert.ok(ex);
+    return ex;
+  } finally {
+    WebAssembly.Instance = Native;
+  }
+}
+
+it('REG-WASM-BRIDGE-RETIREMENT: a failed decode retires the same exports only after a WASM trap', async () => {
+  const { wasmDecodeArm64Word } = await import('../js/core/hex-engine-bridge.js');
+  const { isRetiredEngine, resetScratchSafe } = await import('../js/core/wasm-scratch.js');
+  for (const trap of [true, false]) {
+    let resets = 0;
+    const ex = withMockEngineExports(native => ({
+      ...native,
+      hex_engine_scratch_reset() { ++resets; native.hex_engine_scratch_reset(); },
+      hex_arm64_decode_word() {
+        throw trap ? new WebAssembly.RuntimeError('mock decode failure') : new TypeError('mock host failure');
+      },
+    }));
+    assert.equal(wasmDecodeArm64Word(0xd65f03c0), null);
+    assert.equal(isRetiredEngine(ex), trap, 'cleanup must see the same retired exports');
+    assert.equal(resetScratchSafe(ex, 'test'), !trap);
+    assert.equal(resets, trap ? 0 : 1);
+    assert.equal(getHexEngineExports() === ex, !trap);
+  }
+});
+
+it('REG-WASM-DECOMPILE-CLEANUP: never re-enter trapped exports or mask the primary failure', async () => {
+  const { wasmDecompileArm64Function, wasmDecompileX86_64Function } = await import('../js/core/hex-engine-bridge.js');
+  const { isRetiredEngine } = await import('../js/core/wasm-scratch.js');
+  const { getFallbackCount } = await import('../js/core/wasm-telemetry.js');
+  const userOverlayOpts = { beginner: true };
+  for (const [isArm64, domain, run, entry, output] of [
+    [true, 'decompile',
+      () => wasmDecompileArm64Function({
+        words: new Uint32Array([0xd61f0000]), baseAddr: 0x1000n, userOverlayOpts,
+        fileBytes: new Uint8Array(16),
+        sections: [{ name: '.rodata', address: 0x2000n, size: 16, fileOffset: 0, readOnly: true }],
+      }),
+      'hex_engine_decompile_arm64', 'hex_engine_decompile_get_text_ptr'],
+    [false, 'x86_64_decompile',
+      () => wasmDecompileX86_64Function({ bytes: new Uint8Array([0xc3]), userOverlayOpts }),
+      'hex_engine_decompile_x86_64', 'hex_x86_64_decomp_get_text_ptr'],
+  ]) {
+    for (const phase of ['call', 'setup', 'js', 'js-and-cleanup', 'cleanup', 'status', ...(isArm64 ? ['rodata'] : [])]) {
+      const name = domain + ' ' + phase;
+      const causes = ['wasm_exception', 'js_exception', 'user_ctx_reset', 'clear_rodata_slice', 'wasm_status_3'];
+      const before = causes.map(cause => getFallbackCount(domain + ':' + cause));
+      let resets = 0, sawBody = 0, sawSet = 0, sawClear = 0, reads = 0;
+      const ex = withMockEngineExports(native => ({
+        ...native,
+        hex_engine_user_ctx_reset() {
+          if (++resets === 2 && ['cleanup', 'js-and-cleanup'].includes(phase)) {
+            throw new WebAssembly.RuntimeError('mock reset failure');
+          }
+        },
+        hex_engine_user_ctx_set_flags() {
+          if (phase === 'setup') throw new WebAssembly.RuntimeError('mock context setup failure');
+          return 0;
+        },
+        hex_engine_decompile_set_rodata_slice() { ++sawSet; },
+        hex_engine_decompile_clear_rodata_slice() {
+          ++sawClear;
+          if (phase === 'rodata') throw new WebAssembly.RuntimeError('mock rodata reset failure');
+        },
+        [entry]() {
+          ++sawBody;
+          if (phase === 'call') throw new WebAssembly.RuntimeError('mock decompile failure');
+          if (phase === 'js' || phase === 'js-and-cleanup') throw new TypeError('mock host copy failure');
+          return phase === 'status' ? 3 : 0;
+        },
+        [output]() { ++reads; return 0; },
+      }));
+      const cleanupTrap = phase === 'cleanup' || phase === 'js-and-cleanup';
+      const callTrap = phase === 'call' || phase === 'setup';
+      assert.equal(run(), null, name);
+      assert.equal(sawBody, Number(phase !== 'setup'), name);
+      assert.equal(sawSet, Number(isArm64), name);
+      assert.equal(resets, callTrap ? 1 : 2, name);
+      assert.equal(sawClear, Number(isArm64 && !callTrap && !cleanupTrap), name);
+      assert.equal(reads, 0, name);
+      const retired = callTrap || cleanupTrap || phase === 'rodata';
+      assert.equal(isRetiredEngine(ex), retired, name);
+      assert.equal(getHexEngineExports() === ex, !retired, name);
+      assert.deepEqual(causes.map((cause, i) => getFallbackCount(domain + ':' + cause) - before[i]), [
+        Number(callTrap), Number(phase === 'js' || phase === 'js-and-cleanup'),
+        Number(cleanupTrap), Number(phase === 'rodata'), Number(phase === 'status'),
+      ], name);
+    }
+  }
+});
+
+const scannerCases = [
+  ['abi_scanner', '../js/analysis/wasm-abi-scanner.js', 'inferArm64Abi', 'hex_infer_arm64_abi_v2'],
+  ['behavior_classifier', '../js/analysis/wasm-behavior-classifier.js', 'classifyArm64Behavior', 'hex_classify_arm64_behavior'],
+  ['const_table_scanner', '../js/analysis/wasm-const-table-scanner.js', 'scanConstTables', 'hex_scan_const_tables'],
+  ['jumptable_scanner', '../js/analysis/wasm-jumptable-scanner.js', 'scanArm64JumpTables', 'hex_scan_arm64_jumptables'],
+  ['objc_ptr_scanner', '../js/analysis/wasm-objc-swift-scanner.js', 'scanObjcPtrList', 'hex_scan_objc_ptr_list'],
+  ['swift5_rel32_scanner', '../js/analysis/wasm-objc-swift-scanner.js', 'scanSwift5Rel32List', 'hex_scan_swift5_rel32_list'],
+  ['swift5_fieldmd_scanner', '../js/analysis/wasm-objc-swift-scanner.js', 'scanSwift5FieldMd', 'hex_scan_swift5_fieldmd'],
+  ['rmw_scanner', '../js/analysis/wasm-rmw-scanner.js', 'scanArm64RmwFields', 'hex_scan_arm64_rmw_fields'],
+  ['vtable_scanner', '../js/analysis/wasm-vtable-scanner.js', 'scanVtables', 'hex_scan_vtables'],
+  ['x86_64_rmw_scanner', '../js/analysis/wasm-x86-64-rmw-scanner.js', 'scanX86_64RmwFields', 'hex_scan_x86_64_rmw_fields'],
+  ['x86_64_behavior_classifier', '../js/analysis/wasm-x86-64-rmw-scanner.js', 'classifyX86_64Behavior', 'hex_classify_x86_64_behavior'],
+];
+
+for (const [domain, path, scanName, exportName] of scannerCases) {
+  it(`REG-SCANNER-SCRATCH-LIFECYCLE: ${domain} retires before cleanup and keeps ordinary failure separate`, async () => {
+    const scan = (await import(path))[scanName];
+    const { getFallbackCount, resetAllTelemetry } = await import('../js/core/wasm-telemetry.js');
+    const data = new Uint8Array(16);
+    for (const phase of ['call-trap', 'host-and-cleanup', 'entry-trap']) {
+      resetHexEngineForTest();
+      resetAllTelemetry();
+      const events = [];
+      let next = 64;
+      let resets = 0;
+      let v1Calls = 0;
+      const ex = {
+        memory: new WebAssembly.Memory({ initial: 16 }),
+        hex_engine_scratch_alloc(n) {
+          const p = next;
+          next += Math.ceil(n / 8) * 8;
+          return p;
+        },
+        hex_engine_scratch_reset() {
+          resets++;
+          events.push('reset');
+          next = 64;
+          if (phase === 'entry-trap' || (phase === 'host-and-cleanup' && resets === 2)) {
+            throw new WebAssembly.RuntimeError('mocked reset failure');
+          }
+          // If cleanup runs after the primary trap, simulate a second exception.
+          if (phase === 'call-trap' && resets > 1) throw new TypeError('unexpected post-trap reset');
+        },
+        [exportName]() {
+          events.push('call');
+          if (phase === 'call-trap') throw new WebAssembly.RuntimeError('mocked engine failure');
+          throw new TypeError('mocked JS copy failure');
+        },
+        hex_infer_arm64_abi() {
+          v1Calls++;
+          return 0;
+        },
+      };
+      const opt = { engine: 'wasm', wasmExports: ex, maxOut: 32, textHi: 0x100000n };
+      assert.equal(scan(data, opt).engine, 'js', phase);
+      assert.deepEqual(events, phase === 'entry-trap' ? ['reset']
+        : phase === 'call-trap' ? ['reset', 'call'] : ['reset', 'call', 'reset'], phase);
+      assert.equal(v1Calls, 0, 'never retry ABI v1 using the retired v2 exports');
+      const primary = domain === 'abi_scanner' ? 'v2_wasm_exception' : 'wasm_exception';
+      assert.equal(getFallbackCount(`${domain}:${primary}`), 1, phase);
+      assert.equal(getFallbackCount(`${domain}:scratch_reset`), Number(phase === 'host-and-cleanup'));
+      const eventCount = events.length;
+      assert.throws(() => scan(data, { ...opt, autoWasm: true }), { code: 'AUTO_WASM_REQUIRED' });
+      assert.equal(events.length, eventCount, 'an injected retired engine cannot be used again');
+    }
+  });
+}
+
+it('REG-EMU-SCRATCH-BOUNDS: auditable no-copy admission and aligned length boundary', async () => {
+  const { runMiniArm64EmuWasm, EMU_STATE_V1_SIZE } = await import('../js/targets/architecture/arm64/mini-arm64-emu.js');
+  const { getFallbackCount, resetAllTelemetry } = await import('../js/core/wasm-telemetry.js');
+  resetAllTelemetry();
+  const backing = new WebAssembly.Memory({ initial: 1 });
+  let memoryReads = 0;
+  let runs = 0;
+  let capacity = 9;
+  const ex = {
+    get memory() { memoryReads++; return backing; },
+    hex_deobf_scratch_ptr: () => 64,
+    hex_deobf_scratch_size: () => EMU_STATE_V1_SIZE + 16 + capacity,
+    hex_arm64_emu_init: () => 0,
+    hex_arm64_emu_run(statePtr) {
+      runs++;
+      new DataView(backing.buffer).setUint32(statePtr + 0x114, 1, true);
+    },
+  };
+  // This is only an array-like length fixture, not a large allocation.
+  assert.equal(runMiniArm64EmuWasm({ length: 0x7ffffff9 }, { wasmExports: ex }), null);
+  assert.equal(runMiniArm64EmuWasm(new Uint8Array(9), { wasmExports: ex }), null, 'alignment consumes the final seven bytes');
+  assert.equal(memoryReads, 0, 'oversize input rejected before looking up memory or copying');
+  assert.equal(getFallbackCount('EMU_SCRATCH_OOM'), 2);
+  capacity = 8;
+  assert.ok(runMiniArm64EmuWasm(new Uint8Array(8), { wasmExports: ex }));
+  assert.equal(runs, 1, 'an exact aligned fit must still run');
+});
+
+it('REG-EMU-SCRATCH-BOUNDS: wasm32 signed pointer round-trips at 2 GiB', async () => {
+  const { runMiniArm64EmuWasm, EMU_STATE_V1_SIZE } = await import('../js/targets/architecture/arm64/mini-arm64-emu.js');
+  // Only touch one page above 2 GiB; the remaining linear memory is virtually reserved.
+  const memory = new WebAssembly.Memory({ initial: 32769, maximum: 32769 });
+  const base = 0x80000000;
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const ex = {
+    memory,
+    hex_deobf_scratch_ptr: () => base | 0,
+    hex_deobf_scratch_size: () => EMU_STATE_V1_SIZE + 24,
+    hex_arm64_emu_init(statePtr) {
+      assert.equal(statePtr, base);
+      return 0;
+    },
+    hex_arm64_emu_run(statePtr, codePtr) {
+      assert.equal(statePtr, base);
+      assert.equal(codePtr, base + EMU_STATE_V1_SIZE);
+      assert.deepEqual(new Uint8Array(memory.buffer, codePtr, 4), bytes);
+      const dv = new DataView(memory.buffer);
+      dv.setBigUint64(statePtr, 19n, true);
+      dv.setUint32(statePtr + 0x114, 1, true);
+    },
+  };
+  assert.equal(runMiniArm64EmuWasm(bytes, { wasmExports: ex })?.x0, 19n);
+});
+
+it('REG-SCANNER-SCRATCH-LIFECYCLE: Swift never publishes rows or success telemetry after a reset failure', async () => {
+  const bridge = await import('../js/core/bridge-swift.js');
+  const { getFallbackCount, getWasmCallCount, resetAllTelemetry } = await import('../js/core/wasm-telemetry.js');
+  const native = WebAssembly.Instance;
+  const code = new Uint8Array(4);
+  for (const [exportName, scan] of [
+    ['hex_swift_unwrap_arm64_thunk_batch', () => bridge.swiftUnwrapArm64ThunkBatch(code, [
+      {thunkVa: 0x1000n, codeLen: 4, codeOff: 0, mode: 0},
+    ])],
+    ['hex_swift_resolve_vtable_labels_batch', () => bridge.swiftResolveVtableLabelsBatch([{flags: 0}])],
+    ['hex_swift_inspect_metadata_accessor_batch', () => bridge.swiftInspectMetadataAccessorBatch(code, [
+      {accessorVa: 0x1000n, codeLen: 4, codeOff: 0},
+    ])],
+  ]) {
+    for (const phase of ['cleanup-host', 'cleanup-trap', 'call-trap']) {
+      resetHexEngineForTest();
+      resetAllTelemetry();
+      let resets = 0;
+      let calls = 0;
+      try {
+        WebAssembly.Instance = function(module, imports) {
+          const { exports } = new native(module, imports);
+          return { exports: { ...exports,
+            hex_engine_scratch_reset() {
+              resets++;
+              if (resets === 2 && phase === 'cleanup-host') throw new TypeError('mocked reset wrapper error');
+              if (resets === 2 && phase === 'cleanup-trap') throw new WebAssembly.RuntimeError('mocked reset trap');
+              exports.hex_engine_scratch_reset();
+            },
+            [exportName]() {
+              calls++;
+              if (phase === 'call-trap') throw new WebAssembly.RuntimeError('mocked call trap');
+              return 0;
+            },
+          } };
+        };
+        assert.ok(getHexEngineExports());
+      } finally {
+        WebAssembly.Instance = native;
+      }
+      assert.equal(await scan(), null, exportName + ' ' + phase);
+      assert.equal(calls, 1);
+      assert.equal(resets, phase === 'call-trap' ? 1 : 2);
+      assert.equal(getWasmCallCount('swift_metadata'), 0);
+      assert.equal(getFallbackCount('swift_metadata:wasm_exception'), Number(phase === 'call-trap'));
+      assert.equal(getFallbackCount('swift_metadata:scratch_reset'), Number(phase !== 'call-trap'));
+      assert.equal(getHexEngineStatus().ready, phase === 'cleanup-host');
+    }
+  }
+});
+
+it('REG-SCANNER-SCRATCH-LIFECYCLE: scoped scanner bindings must not call raw scratch reset', async () => {
+  const sources = new Set([...scannerCases.map(([, path]) => path), '../js/core/bridge-swift.js']);
+  for (const path of sources) {
+    const source = await readFile(new URL(path, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /\bhex_engine_scratch_reset\s*(?:\?\.\s*)?\(/, path);
+  }
+});
+
+it('REG-EMU-SCRATCH-BOUNDS: never release a trapped emulator and do not publish after a release failure', async () => {
+  const { runMiniArm64EmuWasm, EMU_STATE_V1_SIZE } = await import('../js/targets/architecture/arm64/mini-arm64-emu.js');
+  const { getFallbackCount, getWasmCallCount, resetAllTelemetry } = await import('../js/core/wasm-telemetry.js');
+  for (const phase of ['run', 'release']) {
+    resetAllTelemetry();
+    let releases = 0;
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const ex = {
+      memory,
+      hex_deobf_scratch_ptr: () => 64,
+      hex_deobf_scratch_size: () => EMU_STATE_V1_SIZE + 24,
+      hex_arm64_emu_init: () => 0,
+      hex_arm64_emu_run(statePtr) {
+        if (phase === 'run') throw new WebAssembly.RuntimeError('mocked emulator failure');
+        new DataView(memory.buffer).setUint32(statePtr + 0x114, 1, true);
+      },
+      hex_arm64_emu_release() {
+        releases++;
+        throw new WebAssembly.RuntimeError('mocked emulator release failure');
+      },
+    };
+    assert.equal(runMiniArm64EmuWasm(new Uint8Array(4), { wasmExports: ex }), null);
+    assert.equal(releases, Number(phase === 'release'));
+    assert.equal(getFallbackCount('EMU_WASM_EXCEPTION'), Number(phase === 'run'));
+    assert.equal(getFallbackCount('EMU_WASM_RELEASE'), Number(phase === 'release'));
+    assert.equal(getWasmCallCount('mini_arm64_emu'), 0);
+  }
+});

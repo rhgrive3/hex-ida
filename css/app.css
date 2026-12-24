@@ -340,6 +340,8 @@ button { font: inherit; color: inherit; }
   scrollbar-width: none;
   contain: layout paint;
 }
+/* R2-G-04: keyboard focus stays visible before the product theme mounts. */
+.viewport:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .viewport::-webkit-scrollbar { display: none; }
 
 /* The scroll content: a window of `windowRows` rows, never taller than the

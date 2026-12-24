@@ -1,4 +1,5 @@
 #include "arm64_decode.hpp"
+#include "../../include/arm64_insn_bits.hpp"
 
 namespace {
 
@@ -237,8 +238,6 @@ constexpr bool is_extr(uint32_t w) {
   return sf != 0U || ((w >> 10) & 0x3fU) < 32U;
 }
 
-constexpr bool is_ldapr(uint32_t w) { return masked(w, 0x3fe0fc00U) == 0x38a0c000U; }
-
 constexpr bool is_ldapur_stlur(uint32_t w) {
   if (masked(w, 0x3f200c00U) != 0x19000000U) return false;
   const uint32_t size = (w >> 30) & 3U;
@@ -335,7 +334,7 @@ constexpr NeonStructInfo decode_neon_struct(uint32_t w) {
 }
 
 constexpr uint8_t classify_memory_kind(uint32_t w) {
-  if (is_ldapr(w) || is_ldapur_stlur(w)) return HEX_ARM64_KIND_ATOMIC;
+  if (hex::arm64::is_ldapr_insn(w) || is_ldapur_stlur(w)) return HEX_ARM64_KIND_ATOMIC;
   if (is_ldraa_ldrab(w)) return HEX_ARM64_KIND_LOAD;
   if (is_neon_struct_ldst(w)) {
     const NeonStructInfo ni = decode_neon_struct(w);
@@ -931,124 +930,23 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     return;
   }
 
+  // HEX-AUDIT-R2-B-01: the recognized post-index LDAPR has its own atomic
+  // memory class. Its transfer uses the old base; render the update after "]".
+  if (d.has_memory && hex::arm64::is_ldapr_post_index(w)) {
+    const HexArm64MemAccess& m = d.memory;
+    mn.append("ldapr");
+    ops.append_gp_reg(m.reg, m.size == 8U, false);
+    ops.append(", ");
+    format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
+    return;
+  }
+
   // Memory load/store (pair & scalar/SIMD immediate)
   if (d.has_memory && !d.memory.atomic) {
     const HexArm64MemAccess& m = d.memory;
     if (is_ldraa_ldrab(w)) {
       const bool key_b = ((w >> 23) & 1U) != 0U;
       mn.append(key_b ? "ldrab" : "ldraa");
-      ops.append_gp_reg(m.reg, true, false);
-      ops.append(", ");
-      format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
-      return;
-    }
-    if (is_neon_struct_ldst(w)) {
-      const bool is_load = ((w >> 22) & 1U) != 0U;
-      const bool is_post = ((w >> 23) & 1U) != 0U;
-      const bool is_q = ((w >> 30) & 1U) != 0U;
-      const bool is_single = ((w >> 24) & 1U) != 0U;
-      uint32_t struct_n = 1U;
-      uint32_t reg_count = 1U;
-      bool is_rep = false;
-      static constexpr const char* kArr64[4] = {"8b", "4h", "2s", "1d"};
-      static constexpr const char* kArr128[4] = {"16b", "8h", "4s", "2d"};
-      const uint32_t sz_code = (w >> 10) & 3U;
-      const char* single_elem = nullptr;
-      uint32_t single_lane = 0U;
-      if (is_single) {
-        const uint32_t r_bit = (w >> 21) & 1U;
-        const uint32_t op3 = (w >> 13) & 7U;
-        const uint32_t scale_grp = op3 >> 1U;
-        struct_n = (((op3 & 1U) << 1U) | r_bit) + 1U;
-        reg_count = struct_n;
-        is_rep = (scale_grp == 3U);
-        if (!is_rep) {
-          const uint32_t q_bit = is_q ? 1U : 0U;
-          const uint32_t s_bit = (w >> 12) & 1U;
-          if (scale_grp == 0U) {
-            single_elem = "b";
-            single_lane = (q_bit << 3U) | (s_bit << 2U) | sz_code;
-          } else if (scale_grp == 1U) {
-            single_elem = "h";
-            single_lane = (q_bit << 2U) | (s_bit << 1U) | (sz_code >> 1U);
-          } else if ((sz_code & 1U) == 0U) {
-            single_elem = "s";
-            single_lane = (q_bit << 1U) | s_bit;
-          } else {
-            single_elem = "d";
-            single_lane = q_bit;
-          }
-        }
-      } else {
-        const uint32_t op4 = (w >> 12) & 0xfU;
-        switch (op4) {
-          case 0x0U: struct_n = 4U; reg_count = 4U; break;
-          case 0x2U: struct_n = 1U; reg_count = 4U; break;
-          case 0x4U: struct_n = 3U; reg_count = 3U; break;
-          case 0x6U: struct_n = 1U; reg_count = 3U; break;
-          case 0x7U: struct_n = 1U; reg_count = 1U; break;
-          case 0x8U: struct_n = 2U; reg_count = 2U; break;
-          case 0xAU: struct_n = 1U; reg_count = 2U; break;
-          default: struct_n = 1U; reg_count = 1U; break;
-        }
-      }
-      mn.append(is_load ? "ld" : "st");
-      mn.append_u64_dec(struct_n);
-      if (is_rep) mn.append("r");
-      ops.append("{");
-      for (uint32_t i = 0; i < reg_count; ++i) {
-        if (i > 0) ops.append(", ");
-        ops.append("v");
-        ops.append_u64_dec((m.reg + i) & 31U);
-        ops.append(".");
-        ops.append(single_elem != nullptr ? single_elem : (is_q ? kArr128[sz_code] : kArr64[sz_code]));
-      }
-      ops.append("}");
-      if (single_elem != nullptr) {
-        ops.append("[");
-        ops.append_u64_dec(single_lane);
-        ops.append("]");
-      }
-      ops.append(", [");
-      ops.append_gp_reg(m.base, true, true);
-      ops.append("]");
-      if (is_post) {
-        ops.append(", ");
-        if (m.indexed) {
-          ops.append_gp_reg(m.reg2, true, false);
-        } else {
-          ops.append_imm_hex(m.size);
-        }
-      }
-      return;
-    }
-    if (m.pair) {
-      const bool non_temporal = ((w >> 23) & 3U) == 0U;
-      if (m.tag) {
-        mn.append("stgp");
-      } else if (m.signed_ext) {
-        mn.append("ldpsw");
-      } else if (non_temporal) {
-        mn.append(m.load ? "ldnp" : "stnp");
-      } else {
-        mn.append(m.load ? "ldp" : "stp");
-      }
-      if (m.vector) {
-        ops.append_fp_reg(m.reg, m.element_size);
-        ops.append(", ");
-        ops.append_fp_reg(m.reg2, m.element_size);
-      } else {
-        const bool is64 = m.element_size == 8U || m.signed_ext != 0U;
-        ops.append_gp_reg(m.reg, is64, false);
-        ops.append(", ");
-        ops.append_gp_reg(m.reg2, is64, false);
-      }
-      ops.append(", ");
-      format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
-      return;
-    }
-    if (is_ldraa_ldrab(w)) {
-      mn.append(((w >> 23) & 1U) != 0U ? "ldrab" : "ldraa");
       ops.append_gp_reg(m.reg, true, false);
       ops.append(", ");
       format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
@@ -1092,6 +990,31 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
         }
         return;
       }
+    }
+    if (m.pair) {
+      const bool non_temporal = ((w >> 23) & 3U) == 0U;
+      if (m.tag) {
+        mn.append("stgp");
+      } else if (m.signed_ext) {
+        mn.append("ldpsw");
+      } else if (non_temporal) {
+        mn.append(m.load ? "ldnp" : "stnp");
+      } else {
+        mn.append(m.load ? "ldp" : "stp");
+      }
+      if (m.vector) {
+        ops.append_fp_reg(m.reg, m.element_size);
+        ops.append(", ");
+        ops.append_fp_reg(m.reg2, m.element_size);
+      } else {
+        const bool is64 = m.element_size == 8U || m.signed_ext != 0U;
+        ops.append_gp_reg(m.reg, is64, false);
+        ops.append(", ");
+        ops.append_gp_reg(m.reg2, is64, false);
+      }
+      ops.append(", ");
+      format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
+      return;
     }
     if (!m.prefetch && !m.indexed) {
       const bool is_unscaled_group = masked(w, 0x3b200000U) == 0x38000000U && m.mode == HEX_ARM64_MEM_MODE_OFFSET;
@@ -1494,23 +1417,25 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   hex::mem_set(out, 0, sizeof(*out));
   const uint32_t atomic_class = masked(w, 0x3f000000U);
 
-  // LDAPR (FEAT_LRCPC)
-  if (is_ldapr(w)) {
+  // LDAPR (FEAT_LRCPC, or FEAT_LRCPC3 for post-index).
+  if (hex::arm64::is_ldapr_insn(w)) {
+    const bool post = hex::arm64::is_ldapr_post_index(w);
     const uint8_t size = static_cast<uint8_t>(1U << ((w >> 30) & 3U));
+    const bool acquire = !post || reg_rd(w) != 31U;
     out->valid = 1U;
     out->load = 1U;
     out->atomic = 1U;
-    out->acquire = 1U;
+    out->acquire = acquire;
     out->gp_dest = 1U;
-    out->ordering = HEX_ARM64_ORDER_ACQUIRE;
-    out->atomic_op = HEX_ARM64_ATOMIC_ACQ_LOAD;
+    out->ordering = acquire ? HEX_ARM64_ORDER_ACQUIRE : HEX_ARM64_ORDER_RELAXED;
+    out->atomic_op = acquire ? HEX_ARM64_ATOMIC_ACQ_LOAD : HEX_ARM64_ATOMIC_NONE;
     out->size = size;
     out->element_size = size;
     out->base = reg_rn(w);
     out->reg = reg_rd(w);
     out->has_disp = 1U;
-    out->disp = 0;
-    out->mode = HEX_ARM64_MEM_MODE_OFFSET;
+    out->disp = post ? size : 0;
+    out->mode = post ? HEX_ARM64_MEM_MODE_POST : HEX_ARM64_MEM_MODE_OFFSET;
     return 1;
   }
 

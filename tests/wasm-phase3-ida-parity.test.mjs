@@ -25,7 +25,20 @@ import {
   simplifyNegationsWasm,
 } from '../js/decompiler/ida-passes-wasm-bridge.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
-import { getWasmCallCount, resetAllTelemetry } from '../js/core/hex-engine-bridge.js';
+import { getWasmCallCount, getFallbackCount, resetAllTelemetry } from '../js/core/hex-engine-bridge.js';
+
+// #10175: a chained style call records ida_style_full and makes no
+// individual bridge calls. Check both paths explicitly, including the
+// micro-pass counters required by the original tests (see Phase 15).
+function runStyleBoth(fn) {
+  const legacy = runBoth(() => fn({ stages: { annotateNames: ({ recs }) => recs } }));
+  const native = runBoth(() => fn({}));
+  assert.ok(getWasmCallCount('ida_style_full') >= 1);
+  assert.equal(getFallbackCount('ida_style_full'), 0);
+  assert.deepEqual(native.wasmRes, native.jsRes);
+  assert.deepEqual(native.jsRes, legacy.jsRes);
+  return legacy;
+}
 
 function runBoth(fn) {
   const prev = globalThis.HEX_ENGINE;
@@ -124,7 +137,7 @@ test('Phase 3 Guard 1 parity: isFuncPtrType, hasIndirectCall, isPureExpr preserv
     '  return 1;',
     '}',
   ].join('\n');
-  const { jsRes, wasmRes, calls } = runBoth(() => idaStyleText(fnCode));
+  const { jsRes, wasmRes, calls } = runStyleBoth(options => idaStyleText(fnCode, options));
   assert.deepEqual(wasmRes, jsRes);
   assert.ok(wasmRes.code.includes('(a1);'), 'indirect call must be preserved');
   assert.ok(calls >= 1);
@@ -139,7 +152,7 @@ test('Phase 3 Guard 2 parity: tryNarrow vacuous-truth guard preserves unused 64-
     '  return x0;',
     '}',
   ];
-  const { jsRes, wasmRes, calls } = runBoth(() => idaStyleLines(lines));
+  const { jsRes, wasmRes, calls } = runStyleBoth(options => idaStyleLines(lines, options));
   assert.deepEqual(wasmRes, jsRes);
   const sig = wasmRes.lines.map((l) => (typeof l === 'string' ? l : l.text)).join('\n');
   assert.ok(!/unsigned int a2\b|uint32_t a2\b/.test(sig), 'unused 64-bit param a2 must not narrow');
@@ -167,7 +180,7 @@ test('Phase 3 Guard 3 parity: 64-bit pointer local narrowing guard preserves &gl
     '  return (uint32_t)v7;',
     '}',
   ].join('\n');
-  const { jsRes, wasmRes, calls } = runBoth(() => idaStyleText(code));
+  const { jsRes, wasmRes, calls } = runStyleBoth(options => idaStyleText(code, options));
   assert.deepEqual(wasmRes, jsRes);
   assert.ok(!/uint32_t v7\b|unsigned int v7\b/.test(wasmRes.code), '64-bit pointer local v7 must not narrow');
   assert.ok(calls >= 1);
@@ -209,11 +222,11 @@ test('Phase 3 parity: idaStyleText & liftReexecutableText end-to-end match JS 1:
     '}',
   ].join('\n');
 
-  const r1 = runBoth(() => idaStyleText(sample));
+  const r1 = runStyleBoth(options => idaStyleText(sample, options));
   assert.deepEqual(r1.wasmRes, r1.jsRes);
   assert.ok(r1.calls >= 1);
 
-  const r2 = runBoth(() => liftReexecutableText(sample));
+  const r2 = runStyleBoth(options => liftReexecutableText(sample, options));
   assert.deepEqual(r2.wasmRes, r2.jsRes);
   assert.ok(r2.calls >= 1);
 });

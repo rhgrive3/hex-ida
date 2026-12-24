@@ -1,0 +1,87 @@
+name: Publish generated userscript autofix
+
+# #10174: a PR can replace both a push script and its workflow. Only the
+# default branch supplies this job and its helper. Never check out the PR or
+# execute its artifacts here. See ci-hardening-and-workflows.test.mjs.
+on:
+  workflow_run:
+    workflows: ['Generated userscript autofix']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/generated-userscript-autofix.yml' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.pull_requests[0].head.repo.id == github.event.repository.id &&
+      github.event.workflow_run.pull_requests[0].head.sha == github.event.workflow_run.head_sha &&
+      github.event.workflow_run.head_branch != 'main' &&
+      (github.event.workflow_run.pull_requests[0].base.ref == 'release' ||
+       startsWith(github.event.workflow_run.head_branch, 'dev-agent-hardening/integration/'))
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate live PR against event and trusted ownership policy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          BASE_REF: ${{ github.event.workflow_run.pull_requests[0].base.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git check-ref-format "refs/heads/$HEAD_REF"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e '
+            .state == "open" and .head.repo.full_name == env.GITHUB_REPOSITORY and
+            .head.ref == env.HEAD_REF and .head.sha == env.HEAD_SHA and
+            .base.ref == env.BASE_REF and .head.ref != .base.ref and .head.ref != "main"'
+          mode=$(GITHUB_EVENT_NAME=pull_request GITHUB_HEAD_REF="$HEAD_REF" GITHUB_BASE_REF="$BASE_REF" node tools/validation/generated-output-policy.mjs)
+          test "$mode" = enforce
+          gh auth setup-git
+          git fetch --no-tags --depth=1 origin "refs/heads/$HEAD_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: autofix-outputs
+          path: ${{ runner.temp }}/autofix-outputs
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Push canonical outputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          git read-tree "$HEAD_SHA"
+          for file in hex.user.template.js release-version.json; do
+            input="$RUNNER_TEMP/autofix-outputs/$file"
+            test -f "$input" && test ! -L "$input" && test -s "$input" || exit 1
+            blob=$(git hash-object -w --no-filters -- "$input")
+            git update-index --add --cacheinfo "100644,$blob,userscript/$file"
+          done
+          if git diff --cached --quiet "$HEAD_SHA" --; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$(git write-tree)" -p "$HEAD_SHA" -m 'chore: sync generated userscript')
+          git update-ref --no-deref HEAD "$commit" "$GITHUB_SHA"
+          bash scripts/ci/push-exact-pr-head.sh "$HEAD_SHA" "$HEAD_REF"

@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "decompiler/ir/ir_core.hpp"
+#include "hex_deobf.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
 #include "decompiler/ir/ir_naming.hpp"
 #include "decompiler/ir/ir_objc_swift.hpp"
@@ -408,6 +409,49 @@ static void test_magic_division_and_modulo() {
 // =============================================================================
 // 4. MBA Simplifier Integration Tests (mba_simplifier.cpp)
 // =============================================================================
+
+static void test_unproven_zero_test_is_unchanged() {
+  // AUDIT-R2-C-01: high-bit projection of a zero test over the low halfword.
+  // At an input of 0xab00, t=0 and the original reports the high bit set.
+  // Equality on sampled inputs must not authorize replacing this by zero.
+  IrBuilder b;
+  const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+  const uint32_t low = b.add(OP_AND, 64u, x, b.konst(0xffffu, 64u));
+  const uint32_t t = b.add(OP_XOR, 64u, low, b.konst(0xab00u, 64u));
+  const uint32_t negative = b.add(OP_NEG, 64u, t);
+  const uint32_t any = b.add(OP_OR, 64u, t, negative);
+  const uint32_t inverted = b.add(OP_NOT, 64u, any);
+  const uint32_t root = b.add(OP_AND, 64u, inverted, b.konst(0x8000000000000000ULL, 64u));
+  const uint32_t count = b.count;
+  uint32_t new_root = kNoVal;
+  CHECK(!try_simplify_ir_mba(b.insts, &b.count, 128u, root, &new_root));
+  CHECK(b.count == count && new_root == kNoVal);
+  CHECK(b.insts[root].op == OP_AND && b.insts[root].src0 == inverted);
+}
+
+static void test_mba_verifier_bounds() {
+  // AUDIT-R1-C-001: compare like-sized expressions and enumerate their
+  // declared variables, not a smaller unrelated input domain.
+  const HexMbaNode word[] = {{HEX_MBA_VAR, 0u, 0u, HEX_MBA_FLAG_WIDTH32, 0}};
+  const HexMbaNode wide[] = {{HEX_MBA_VAR, 0u, 0u, HEX_MBA_FLAG_WIDTH64, 0}};
+  const HexMbaNode high_var[] = {{HEX_MBA_VAR, 2u, 0u, HEX_MBA_FLAG_WIDTH64, 0}};
+  const HexMbaNode mixed[] = {
+    {HEX_MBA_VAR, 0u, 0u, HEX_MBA_FLAG_WIDTH32, 0},
+    {HEX_MBA_CONST, 0u, 0u, HEX_MBA_FLAG_WIDTH64, 0},
+    {HEX_MBA_ADD, 0u, 1u, HEX_MBA_FLAG_WIDTH64, 0},
+  };
+  HexMbaProofResult proof{};
+  CHECK(hex_mba_verify_equiv(wide, 1, 0, wide, 1, 0, 1, &proof) == HEX_OK);
+  CHECK(proof.layer1_tt_ok && proof.layer2_basis_ok && proof.layer3_rand64_ok);
+  CHECK(hex_mba_verify_equiv(word, 1, 0, wide, 1, 0, 1, &proof) == HEX_ERR_INVALID_ARG);
+  CHECK(!proof.layer1_tt_ok && !proof.layer2_basis_ok && !proof.layer3_rand64_ok && !proof.committed);
+  CHECK(hex_mba_verify_equiv(mixed, 3, 2, mixed, 3, 2, 1, &proof) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_mba_verify_equiv(mixed, 3, 2, wide, 1, 0, 1, &proof) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_mba_verify_equiv(wide, 1, 0, mixed, 3, 2, 1, &proof) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_mba_verify_equiv(high_var, 1, 0, high_var, 1, 0, 2, &proof) == HEX_ERR_INVALID_ARG);
+  CHECK(hex_mba_verify_equiv(high_var, 1, 0, high_var, 1, 0, 3, &proof) == HEX_OK);
+  CHECK(hex_mba_verify_equiv(wide, 1, 0, wide, 1, 0, 0xffffffffu, &proof) == HEX_ERR_INVALID_ARG);
+}
 
 static void test_mba_simplifier_integration() {
   // (x ^ y) + ((x & y) << 1)  ==>  x + y
@@ -1162,6 +1206,8 @@ int main() {
   test_nzcv_comparison_folding();
   test_pointer_and_array_recognition();
   test_magic_division_and_modulo();
+  test_unproven_zero_test_is_unchanged();
+  test_mba_verifier_bounds();
   test_mba_simplifier_integration();
   test_declaration_and_selector_names();
   test_empty_and_long_label_display();

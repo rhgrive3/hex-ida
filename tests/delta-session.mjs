@@ -751,4 +751,55 @@ async function serializedQuotaBytes(fixtures) {
   }
 }
 
+// R2-H-03 / R2-H-04: a failed recents write cannot orphan a fresh session or
+// discard an already indexed session. The failure remains observable.
+{
+  const ls = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({ indexedDB: null, localStorage: ls });
+  const old = { fingerprint: { name: 'before' }, delta: {}, updatedAt: 10 };
+  const next = { fingerprint: { name: 'after' }, delta: {}, updatedAt: 20 };
+  assert.equal(await store.save('stable', old), true);
+  const recentsKey = [...ls._map].find(([, value]) => Array.isArray(JSON.parse(value)))?.[0];
+  assert.ok(recentsKey);
+  const set = ls.setItem.bind(ls);
+  ls.setItem = (key, value) => {
+    if (key === recentsKey) throw Error('fixture index write failed');
+    return set(key, value);
+  };
+  const prior = new Map(ls._map);
+  assert.equal(await store.save('new', next), false);
+  assert.deepEqual(ls._map, prior);
+  assert.equal(await store.save('stable', next), false);
+  assert.equal((await store.load('stable')).fingerprint.name, 'before');
+  assert.ok(store.storageFailureCount >= 2);
+  assert.equal(store.lastStorageFailure.code, 'RECENTS_WRITE_FAILED');
+}
+
+// R2-H-05: over-depth JSON is rejected even with entirely benign names.
+{
+  const base = { format: DELTA_SESSION_FORMAT, version: DELTA_SESSION_VERSION, delta: {} };
+  let nested = {};
+  for (let i = 0; i < 36; i++) nested = { child: nested };
+  assert.equal(parseDeltaJson(JSON.stringify(base)).ok, true);
+  assert.equal(parseDeltaJson(JSON.stringify({ ...base, extra: nested })).ok, false);
+}
+
 console.log('delta-session tests: PASS');
+
+// #10174: a failed replacement must keep its previous recents entry even
+// when the quota retry evicted a different session before giving up.
+{
+  const ls = createMemoryLocalStorage();
+  const store = new DeltaSessionStore({ indexedDB: null, localStorage: ls });
+  for (const name of ['A', 'B']) assert.ok(await store.save(name, quotaPayload(name, 10)));
+  const previous = await store.load('A');
+  const set = ls.setItem.bind(ls);
+  ls.setItem = (key, value) => {
+    if (key === store._lsKey('A')) throw Error('quota');
+    set(key, value);
+  };
+  assert.equal(await store.save('A', quotaPayload('A', 20)), false);
+  assert.deepEqual(await store.load('A'), previous);
+  assert.equal(await store.load('B'), null);
+  assert.deepEqual((await store.listRecent()).map(row => row.deltaKey), ['A']);
+}

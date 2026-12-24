@@ -94,6 +94,42 @@ unallocatedPair(0xe9000440, 'integer opc=11 pair store');
 unallocatedPair(0xed400440, 'SIMD/FP opc=11 pair load');
 unallocatedPair(0xed000440, 'SIMD/FP opc=11 pair store');
 
+// HEX-AUDIT-R2-B-01: LLVM MC AArch64/armv8.9a-lrcpc3.s words, plus XZR.
+const { decodeRegUsage, classifyInsn, INSN_CLASS } = await import('../js/analysis/arm64-insn-bits.js');
+for (const [word, base, reg, size] of [
+  [0x99c00be3, 31, 3, 4], [0x99c009e3, 15, 3, 4],
+  [0xd9c009e3, 15, 3, 8], [0xd9c009ff, 15, 31, 8],
+]) {
+  eq(word, KIND.ATOMIC, 'LDAPR post-index uses an acquire-load encoding');
+  const mem = memoryAccess(word);
+  if (mem?.mode !== 'post' || !mem.load || !mem.atomic || mem.base !== base || mem.reg !== reg ||
+      mem.size !== size || mem.disp !== BigInt(size) || mem.acquire !== (reg !== 31)) {
+    throw new Error('LDAPR post-index memory decode must preserve size, update mode and acquire/ZR semantics');
+  }
+  const baseMask = base < 31 ? 1 << base : 0;
+  const destMask = reg < 31 ? 1 << reg : 0;
+  const use = decodeRegUsage(word);
+  if (classifyInsn(word) !== INSN_CLASS.LOAD || use.gpRead !== baseMask ||
+      use.gpBaseRead !== baseMask || use.gpWrite !== (baseMask | destMask)) {
+    throw new Error('LDAPR post-index must invalidate the tracked base as well as the loaded register');
+  }
+}
+for (const word of [0x99c00800, 0xd9c00800]) {
+  const { gpWrite, retWriteKind } = decodeRegUsage(word);
+  if (gpWrite !== 1 || retWriteKind !== 0) throw new Error('Overlapping LDAPR cannot prove return width');
+  passed++;
+}
+if (decodeRegUsage(0x99c00820).retWriteKind !== 1 || decodeRegUsage(0xd9c00820).retWriteKind !== 2) {
+  throw new Error('Nonoverlapping LDAPR must keep its resolved destination width');
+}
+passed += 2;
+for (const word of [0x19c009e3, 0x59c009e3, 0x99c005e3, 0x99c109e3, 0xd98009e3, 0x99440a9c]) {
+  if (memoryAccess(word)?.mode === 'post' && memoryAccess(word)?.atomicOp === 'acquire-load') {
+    throw new Error('Neighboring encoding misidentified as post-index LDAPR');
+  }
+  passed++;
+}
+
 // The patch assembler must accept disassembler condition aliases and preserve their canonical encoding.
 const { assemble, suggestPatches } = await import('../js/patch.js');
 const patchAt = 0x1000n;

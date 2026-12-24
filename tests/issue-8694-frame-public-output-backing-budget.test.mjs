@@ -7,6 +7,7 @@
  * store there, exactly as the Worker and host estimators do.
  */
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -36,6 +37,7 @@ const SCRIPT = frameScript();
 
 function openFrame() {
   const hostMessages = [];
+  let frameReady;
   const listeners = new Map();
   const workers = [];
   let now = 0;
@@ -64,12 +66,14 @@ function openFrame() {
     MessageChannel: FakeMessageChannel,
     URL: { createObjectURL() { return 'blob:frame-worker'; }, revokeObjectURL() {} },
     Date: { now() { return now; } },
-    parent: { postMessage() {} },
+    crypto: webcrypto,
+    parent: { postMessage(message) { frameReady = message; } },
     addEventListener(type, listener) { listeners.set(type, listener); },
   });
   vm.runInContext(SCRIPT, context);
   const hostPort = new FakePort();
-  listeners.get('message')({ ports: [hostPort] });
+  assert.equal(frameReady.t, 'hexSandboxFrameReady');
+  listeners.get('message')({ source: context.parent, data: { t: 'init', nonce: frameReady.nonce }, ports: [hostPort] });
   hostPort.onmessage({ data: { t: 'start', source: '', mode: 'script', index: 0 } });
   const worker = workers.at(-1);
   assert.ok(worker, 'frame must create a Worker');

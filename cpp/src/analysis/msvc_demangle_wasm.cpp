@@ -19,12 +19,25 @@ constexpr uint32_t kMaxMsvcInputLen   = 2048u;
 constexpr size_t   kOutBufCap         = 16384u;
 
 alignas(16) static uint8_t g_heap_arena[kMsvcTotalArenaCap];
-alignas(16) static uint8_t g_oom_fallback_slot[4096u];
 alignas(8)  static char    g_out_buf[kOutBufCap];
 static size_t      g_heap_cursor     = 0u;
-static size_t      g_soft_arena_cap  = kMsvcHeapArenaCap;
 static bool        g_arena_oom       = false;
 static bool        g_out_overflow    = false;
+
+// Soft and hard limits belong to one arena configuration. Only native
+// tests can lower them, and the hard limit is configurable only when
+// native exceptions can report its exhaustion as a typed error.
+struct ArenaLimits {
+  size_t soft = kMsvcHeapArenaCap;
+#if !defined(__wasm__) && defined(__cpp_exceptions)
+  size_t hard = kMsvcTotalArenaCap;
+#endif
+};
+static ArenaLimits g_arena_limits = {};
+
+#if !defined(__wasm__) && defined(__cpp_exceptions)
+struct ArenaExhausted {};
+#endif
 
 inline void reset_arena() {
   g_heap_cursor = 0u;
@@ -42,7 +55,7 @@ inline void* arena_alloc(size_t sz, size_t align = 8u) {
     return nullptr;
   }
   const size_t aligned = (g_heap_cursor + mask) & ~mask;
-  const size_t soft_cap = (g_soft_arena_cap <= kMsvcHeapArenaCap) ? g_soft_arena_cap : kMsvcHeapArenaCap;
+  const size_t soft_cap = (g_arena_limits.soft <= kMsvcHeapArenaCap) ? g_arena_limits.soft : kMsvcHeapArenaCap;
   if (aligned > soft_cap || sz > soft_cap - aligned) {
     g_arena_oom = true;
     return nullptr;
@@ -52,31 +65,42 @@ inline void* arena_alloc(size_t sz, size_t align = 8u) {
   return p;
 }
 
-// Never returns nullptr: on soft-cap OOM sets g_arena_oom (which immediately
-// aborts MangledName reads as EOF) and satisfies unwind allocations from the
-// dedicated OOM drain reserve so unchecked MicrosoftDemangle.cpp callers never
-// dereference nullptr or corrupt WASM address 0.
+// Some LLVM AST construction routines dereference allocation results without
+// a check. A soft-limit failure permits a bounded drain in distinct arena slots
+// and is reported as HEX_ERR_OOM by the entry point. If even the reserve cannot
+// fulfill the full request, stop before exposing a short or aliased buffer.
+// The native ABI catches this private exhaustion sentinel when C++ exceptions
+// are enabled. WASM and exception-disabled native builds retain the hard trap.
 inline void* arena_alloc_nonnull(size_t sz, size_t align = 8u) {
   if (sz == 0u) sz = 1u;
   if (align < 8u) align = 8u;
   const size_t mask = align - 1u;
-  const size_t soft_cap = (g_soft_arena_cap <= kMsvcHeapArenaCap) ? g_soft_arena_cap : kMsvcHeapArenaCap;
+  const size_t soft_cap = (g_arena_limits.soft <= kMsvcHeapArenaCap) ? g_arena_limits.soft : kMsvcHeapArenaCap;
+#if !defined(__wasm__) && defined(__cpp_exceptions)
+  // Tests can drive the actual hard-stop path with a small arena and an
+  // ordinary compiler-emitted symbol. Production keeps the full reserve.
+  const size_t hard_cap = g_arena_limits.hard;
+  if (mask <= hard_cap && g_heap_cursor <= hard_cap - mask) {
+#else
+  constexpr size_t hard_cap = kMsvcTotalArenaCap;
   if (g_heap_cursor <= kMsvcTotalArenaCap - mask) {
+#endif
     const size_t aligned = (g_heap_cursor + mask) & ~mask;
     if (aligned > soft_cap || sz > soft_cap - aligned) {
       g_arena_oom = true;
     }
-    if (aligned <= kMsvcTotalArenaCap && sz <= kMsvcTotalArenaCap - aligned) {
+    if (aligned <= hard_cap && sz <= hard_cap - aligned) {
       void* p = g_heap_arena + aligned;
       g_heap_cursor = aligned + sz;
       return p;
     }
   }
   g_arena_oom = true;
-  if (sz <= sizeof(g_oom_fallback_slot)) {
-    hex::mem_set(g_oom_fallback_slot, 0u, sz);
-  }
-  return g_oom_fallback_slot;
+#if !defined(__wasm__) && defined(__cpp_exceptions)
+  throw ArenaExhausted{};
+#else
+  __builtin_trap();
+#endif
 }
 
 inline size_t c_strlen(const char* s) {
@@ -292,15 +316,22 @@ class string {
   size_t size_ = 0u;
   size_t cap_ = 0u;
   static char* empty_c() noexcept { static char z = '\0'; return &z; }
-  void ensure(size_t need) {
-    if (need + 1u <= cap_) return;
-    size_t nc = cap_ ? cap_ * 2u : 32u;
-    while (nc < need + 1u) nc *= 2u;
+  static constexpr size_t kMaxLen = hex_msvc_demangle_detail::kOutBufCap - 1u;
+  bool ensureAdditional(size_t more) {
+    if (more > kMaxLen - size_) {
+      hex_msvc_demangle_detail::g_arena_oom = true;
+      return false;
+    }
+    const size_t need = size_ + more + 1u;  // Size bound above includes the terminator.
+    if (need <= cap_) return true;
+    size_t nc = cap_ ? cap_ : 32u;
+    while (nc < need) nc = std::min(nc * 2u, kMaxLen + 1u);
     char* nb = static_cast<char*>(hex_msvc_demangle_detail::arena_alloc(nc, 8u));
-    if (!nb) return;
+    if (!nb) return false;
     if (data_ && size_) hex::mem_copy(nb, data_, size_);
     nb[size_] = '\0';
     data_ = nb; cap_ = nc;
+    return true;
   }
  public:
   string() noexcept = default;
@@ -312,11 +343,16 @@ class string {
   const char* c_str() const noexcept { return data(); }
   size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0u; }
-  void push_back(char c) { ensure(size_ + 1u); if (data_ && size_ + 1u < cap_) { data_[size_++] = c; data_[size_] = '\0'; } }
+  void push_back(char c) {
+    if (!ensureAdditional(1u)) return;
+    data_[size_++] = c;
+    data_[size_] = '\0';
+  }
   string& append(const char* s, size_t n) {
-    if (!s || !n) return *this;
-    ensure(size_ + n);
-    if (data_ && size_ + n < cap_) { hex::mem_copy(data_ + size_, s, n); size_ += n; data_[size_] = '\0'; }
+    if (!s || !n || !ensureAdditional(n)) return *this;
+    hex::mem_move(data_ + size_, s, n);
+    size_ += n;
+    data_[size_] = '\0';
     return *this;
   }
   operator string_view() const noexcept { return string_view(data(), size()); }
@@ -526,26 +562,24 @@ public:
   }
 
   template <typename T, typename... Args> T *allocArray(size_t Count) {
+    static_assert(alignof(T) <= 16u);
     if (Count == 0u) {
       return reinterpret_cast<T *>(hex_msvc_demangle_detail::arena_alloc_nonnull(sizeof(T), alignof(T)));
     }
     if (Count > hex_msvc_demangle_detail::kMsvcTotalArenaCap / sizeof(T)) {
       hex_msvc_demangle_detail::g_arena_oom = true;
-      Count = 1u;
+#if !defined(__wasm__) && defined(__cpp_exceptions)
+      throw hex_msvc_demangle_detail::ArenaExhausted{};
+#else
+      __builtin_trap();
+#endif
     }
-    const size_t Size = Count * sizeof(T);
-    void *Mem = hex_msvc_demangle_detail::arena_alloc_nonnull(Size, alignof(T));
-    if (Mem == hex_msvc_demangle_detail::g_oom_fallback_slot &&
-        Size > sizeof(hex_msvc_demangle_detail::g_oom_fallback_slot)) {
-      hex_msvc_demangle_detail::g_arena_oom = true;
-      const size_t SafeCount = sizeof(hex_msvc_demangle_detail::g_oom_fallback_slot) / sizeof(T);
-      return new (Mem) T[SafeCount > 0u ? SafeCount : 1u]();
-    }
+    void *Mem = hex_msvc_demangle_detail::arena_alloc_nonnull(Count * sizeof(T), alignof(T));
     return new (Mem) T[Count]();
   }
 
   template <typename T, typename... Args> T *alloc(Args &&... ConstructorArgs) {
-    static_assert(sizeof(T) <= sizeof(hex_msvc_demangle_detail::g_oom_fallback_slot));
+    static_assert(alignof(T) <= 16u);
     void *Mem = hex_msvc_demangle_detail::arena_alloc_nonnull(sizeof(T), alignof(T));
     return new (Mem) T(std::forward<Args>(ConstructorArgs)...);
   }
@@ -760,11 +794,25 @@ extern "C" int32_t hex_demangle_msvc_impl(
   }
 
   int status = 0;
+#if !defined(__wasm__) && defined(__cpp_exceptions)
+  char* res = nullptr;
+  try {
+    res = llvm::microsoftDemangle(
+        std::string_view(reinterpret_cast<const char*>(in_ptr), in_len),
+        nullptr,
+        &status,
+        llvm::MSDF_None);
+  } catch (const hex_msvc_demangle_detail::ArenaExhausted&) {
+    // Only the arena sentinel is caught; the common OOM epilogue below
+    // leaves no partial output and returns the existing C ABI error code.
+  }
+#else
   char* res = llvm::microsoftDemangle(
       std::string_view(reinterpret_cast<const char*>(in_ptr), in_len),
       nullptr,
       &status,
       llvm::MSDF_None);
+#endif
   if (hex_msvc_demangle_detail::g_arena_oom ||
       (hex_demangle_swift_arena_oom && hex_demangle_swift_arena_oom())) {
     *out_len = 0u;
@@ -785,10 +833,43 @@ extern "C" int32_t hex_demangle_msvc_impl(
 }
 
 #if !defined(__wasm__)
+extern "C" bool hex_msvc_demangle_check_string_bound_for_test() {
+  using namespace hex_msvc_demangle_detail;
+  reset_arena();
+  static const char content[kOutBufCap - 1u] = {'a'};
+  std::string str;
+  str.append(content, sizeof(content) - 1u);
+  str.push_back('b');  // Exact fit including the terminator.
+  if (g_arena_oom || str.size() != kOutBufCap - 1u ||
+      str.data()[0] != 'a' || str.data()[str.size() - 1u] != 'b' ||
+      str.data()[str.size()] != '\0') return false;
+  str.append("c", 1u);  // On exhaustion keep storage and content unchanged.
+  const bool append_ok = g_arena_oom && str.size() == kOutBufCap - 1u &&
+      str.data()[str.size() - 1u] == 'b' && str.data()[str.size()] == '\0';
+  g_arena_oom = false;
+  str.push_back('c');
+  const bool push_ok = g_arena_oom && str.size() == kOutBufCap - 1u &&
+      str.data()[str.size() - 1u] == 'b' && str.data()[str.size()] == '\0';
+  reset_arena();
+  return append_ok && push_ok;
+}
+
 extern "C" void hex_msvc_demangle_set_arena_cap_for_test(size_t cap) {
-  hex_msvc_demangle_detail::g_soft_arena_cap =
+  hex_msvc_demangle_detail::g_arena_limits.soft =
       (cap == 0u || cap > hex_msvc_demangle_detail::kMsvcHeapArenaCap)
           ? hex_msvc_demangle_detail::kMsvcHeapArenaCap
           : cap;
 }
+#if defined(__cpp_exceptions)
+extern "C" void hex_msvc_demangle_set_hard_arena_cap_for_test(size_t cap) {
+  hex_msvc_demangle_detail::g_arena_limits.hard =
+      (cap == 0u || cap > hex_msvc_demangle_detail::kMsvcTotalArenaCap)
+          ? hex_msvc_demangle_detail::kMsvcTotalArenaCap
+          : cap;
+}
+
+extern "C" size_t hex_msvc_demangle_arena_used_for_test() {
+  return hex_msvc_demangle_detail::g_heap_cursor;
+}
+#endif
 #endif

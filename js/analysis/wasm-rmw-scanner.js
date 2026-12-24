@@ -4,6 +4,7 @@
  */
 import { autoMerge, RMW } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { scanArm64RmwCore } from './arm64-insn-bits.js';
@@ -52,6 +53,7 @@ function resolveWasmExports(opts, engineOpts) {
     const ex = opts && opts.wasmExports ? opts.wasmExports : getHexEngineExports(engineOpts);
     if (
       !ex
+      || isRetiredEngine(ex)
       || !ex.memory
       || !(ex.memory.buffer instanceof ArrayBuffer)
       || typeof ex.hex_scan_arm64_rmw_fields !== 'function'
@@ -266,8 +268,7 @@ export function scanArm64RmwFields(bytes, opts = {}) {
   if (ex) {
     try {
       const wasmResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut, start, dedupLeft, dedupRight, target, seen, canBisect) => {
-        try {
-          ex.hex_engine_scratch_reset();
+        return withScannerScratch(ex, 'rmw_scanner', () => {
           const inPtr = ex.hex_engine_scratch_alloc(chunk.length) >>> 0;
           const outPtr = ex.hex_engine_scratch_alloc(chunkMaxOut * RMW_HIT_BYTES) >>> 0;
           if (inPtr === 0 || outPtr === 0) {
@@ -280,9 +281,7 @@ export function scanArm64RmwFields(bytes, opts = {}) {
             decodeAndMergeWasmHits(ex.memory.buffer, outPtr, count, start, dedupLeft, dedupRight, target, seen);
           }
           return count;
-        } finally {
-          ex.hex_engine_scratch_reset();
-        }
+        });
       }, opts.autoWasm);
 
       if (wasmResult !== null) {
@@ -294,8 +293,8 @@ export function scanArm64RmwFields(bytes, opts = {}) {
           unsupportedArch: false,
         };
       }
-    } catch (err) {
-      recordFallback('rmw_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('rmw_scanner:scan_failed');
     }
   }
 

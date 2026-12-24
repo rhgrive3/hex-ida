@@ -164,3 +164,31 @@ test('P10.7 provider epoch commits only after adapter epoch update succeeds', as
   assert.ok(session.facets.debugger.events.ingest({ type: 'paused', epoch: 2, streamId: 'debugger', sequence: 1 }));
   await session.close();
 });
+test('R2-F-03: debugger reports a failed disconnect after an epoch handoff cannot roll back', async (t) => {
+  const listeners = new Set();
+  let attempted = false;
+  const adapter = {
+    id: 'debugger-epoch-close', kind: 'mock', capabilities: {},
+    async connect() {},
+    async disconnect() { throw new Error('fixture disconnect failure'); },
+    onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    setEpoch(epoch) {
+      if (epoch === 1 && attempted) throw new Error('fixture rollback failure');
+      if (epoch === 2) {
+        attempted = true;
+        for (let i = 0; i < 4; i += 1) {
+          for (const listener of listeners) listener({ kind: 'trace-marker', epoch, timestamp: i });
+        }
+      }
+    },
+  };
+  const provider = new DebuggerProvider(adapter, { events: { maxEvents: 2 } });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const session = await provider.openSession({ binaryId, targetIdentity: 'fixture-close', sessionNonce: 'fixture-close-1' });
+  assert.throws(() => session.newProviderEpoch(), { code: 'runtime-epoch-handoff-overflow' });
+  assert.throws(() => session.assertAdmissible());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(listeners.size, 0);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments.map(String).join(' '), /fixture disconnect failure/);
+});

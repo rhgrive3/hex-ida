@@ -62,12 +62,14 @@ test('incomplete region prevents global completeness', async () => {
 
 test('one consumer abort does not cancel a shared region request still used by another consumer', async () => {
   const deferred = cancellableDeferred();
-  const backend = { fieldAccess:() => deferred.promise };
+  let calls = 0;
+  const backend = { analysisEpoch:0, fieldAccess() { calls++; return deferred.promise; } };
   const region = { id:'A', exec:true, size:1n };
   const first = new AbortController();
   const second = new AbortController();
   const p1 = fieldAccessRegion(backend, region, 0x20, 4, { signal:first.signal });
   const p2 = fieldAccessRegion(backend, region, 0x20, 4, { signal:second.signal });
+  assert.equal(calls, 1, 'the two versioned consumers share exactly one backend request');
   first.abort('first-left');
   await assert.rejects(p1, (error) => error?.name === 'AbortError');
   assert.equal(deferred.cancelCount, 0);
@@ -86,5 +88,22 @@ test('last waiter abort cancels the underlying backend request', async () => {
   controller.abort('sheet-closed');
   await assert.rejects(pending, (error) => error?.name === 'AbortError');
   assert.equal(deferred.cancelCount, 1);
+  clearFieldAccessArtifacts(backend);
+});
+
+test('unknown analysis epochs do not share results or cancel another backend request', async () => {
+  const calls = [];
+  const backend = { fieldAccess() { const item = cancellableDeferred(); calls.push(item); return item.promise; } };
+  const region = { id:'A', exec:true, size:1n };
+  const controller = new AbortController();
+  const first = fieldAccessRegion(backend, region, 0x20, 4, { signal:controller.signal });
+  const second = fieldAccessRegion(backend, region, 0x20, 4);
+  assert.equal(calls.length, 2);
+  controller.abort('first-left');
+  await assert.rejects(first, (error) => error?.name === 'AbortError');
+  assert.equal(calls[0].cancelCount, 1);
+  assert.equal(calls[1].cancelCount, 0);
+  calls[1].resolve({ results:[], complete:true });
+  assert.equal((await second).complete, true);
   clearFieldAccessArtifacts(backend);
 });

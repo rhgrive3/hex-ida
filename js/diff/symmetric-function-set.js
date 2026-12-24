@@ -152,6 +152,7 @@ export async function createSymmetricCodeFunctionSet({
   const output = new Array(count);
   const byRegion = new Map();
   let missing = 0;
+  let readFailureCount = 0;
   for (const descriptor of descriptors) {
     if (!descriptor.region || descriptor.size <= 0) {
       descriptor.missing = true;
@@ -176,10 +177,13 @@ export async function createSymmetricCodeFunctionSet({
       throwIfAborted(signal);
       const remaining = lastEnd - cursor;
       const length = Number(remaining > BigInt(normalizedChunk) ? BigInt(normalizedChunk) : remaining);
-      const request = backend.readAt(cursor, length);
       let response = null;
-      try { response = await requestWithSignal(request, signal); }
-      catch (error) { if (signal?.aborted || error?.name === 'AbortError') throw error; }
+      try { response = await requestWithSignal(backend.readAt(cursor, length), signal); }
+      catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error;
+        // R1-H-007: distinguish an I/O failure from an ordinary unmapped read.
+        readFailureCount += 1;
+      }
       const chunkEnd = cursor + BigInt(length);
       const rawBytes = response?.found && response?.bytes ? response.bytes : null;
       const bytes = rawBytes && (rawBytes.subarray ? rawBytes : new Uint8Array(rawBytes));
@@ -200,7 +204,10 @@ export async function createSymmetricCodeFunctionSet({
           const observedOverlapEnd = overlapEnd < observedEnd ? overlapEnd : observedEnd;
           if (observedOverlapEnd > overlapStart) {
             const from = Number(overlapStart - cursor), to = Number(observedOverlapEnd - cursor);
-            row.parts.push(bytes.subarray(from, to));
+            const part = bytes.subarray(from, to);
+            // Complete functions consume the view immediately. Cross-chunk
+            // parts must own their bytes so the source may drop/reuse its chunk.
+            row.parts.push(row.end > stepEnd ? new Uint8Array(part) : part);
           }
           if (observedOverlapEnd < overlapEnd) row.missing = true;
         }
@@ -229,6 +236,7 @@ export async function createSymmetricCodeFunctionSet({
     total,
     scanned:count,
     missingEvidence:missing,
+    readFailureCount,
     truncationReason:count < total ? 'function-budget' : symbols?.functionStartsComplete !== true ? 'function-discovery-incomplete' : missing ? 'function-bytes-unavailable' : null,
   });
   return output;

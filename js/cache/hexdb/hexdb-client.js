@@ -99,6 +99,9 @@ export class HexDbClient {
       const code = msg.error?.code || 'HEXDB_RPC_ERROR';
       const err = new HexDbRpcError(msg.error?.message || 'HEX-DB RPC failed', code);
       if (code === 'HEXDB_CANCELLED') err.name = 'AbortError';
+      if (msg.error?.committed === true && Number.isSafeInteger(msg.error?.committedLsn)) {
+        Object.assign(err, { committed: true, committedLsn: msg.error.committedLsn });
+      }
       entry.reject(err);
     }
   }

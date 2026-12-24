@@ -10,6 +10,9 @@
 
 extern "C" int32_t hex_arm64_scan_loop_kills(const uint32_t*, uint32_t, uint64_t, uint32_t, const uint32_t*, void*,
                                              void*, uint32_t, uint32_t*, uint32_t, uint32_t);
+extern "C" HexStatus hex_arm64_program_scan_init(uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" HexStatus hex_arm64_program_scan_chunk(const uint32_t*, uint32_t, uint8_t*, uint64_t*, uint64_t*,
+                                                  uint32_t, uint64_t*, uint64_t*, uint8_t*, uint32_t, uint32_t*);
 extern "C" int32_t hex_auto_function_window(uint8_t*, uint32_t, uint32_t, uint64_t);
 
 extern "C" int32_t hex_auto_xref(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -31,6 +34,33 @@ static uint32_t kills(uint32_t word) {
   uint32_t mask[2]{};
   CHECK(hex_arm64_scan_loop_kills(words, 2u, 0x1000u, 0u, marks, state, header, 1u, mask, 2u, 1u) == 1);
   return mask[0];
+}
+
+static void test_pc_relative_zero_register_does_not_write_sp() {
+  const uint32_t words[] = {
+    0x9000001fu,  // adrp xzr, 0x1000
+    0x910043e1u,  // add x1, sp, #16 (SP still unknown)
+    0x1000001fu,  // adr xzr, . (discarded value, no reference)
+    0x90000002u,  // adrp x2, 0x1000
+    0x9100405fu,  // add sp, x2, #16 (legitimate SP materialization)
+    0x9000001fu,  // adrp xzr, 0x1000 (must not overwrite that SP value)
+    0x910023e1u,  // add x1, sp, #8 => 0x1018
+    0xd65f03c0u,  // ret
+  };
+  for (const uint32_t flags : {0u, 1u}) {
+    uint8_t kinds[8]{}, ref_kind[8]{};
+    uint64_t call_from[8]{}, call_to[8]{}, ref_from[8]{}, ref_to[8]{};
+    uint32_t counts[2]{};
+    CHECK(hex_arm64_program_scan_init(0x1000u, 0u, 8u, flags) == HEX_OK);
+    CHECK(hex_arm64_program_scan_chunk(words, 8u, kinds, call_from, call_to, 8u,
+                                       ref_from, ref_to, ref_kind, 8u, counts) == HEX_OK);
+    CHECK(counts[0] == 0u && counts[1] == 2u);
+    CHECK(ref_from[0] == 0x1010u && ref_to[0] == 0x1010u);
+    CHECK(ref_from[1] == 0x1018u && ref_to[1] == 0x1018u);
+  }
+  CHECK(kills(0x9000001fu) == 0u);  // ADRP to XZR does not kill SP at a loop header
+  CHECK(kills(0x1000001fu) == 0u);  // ADR to XZR does not kill SP either
+  CHECK(kills(0x90000002u) == (1u << 2u));
 }
 
 // REG-FUNCTION-WINDOW-ABSENT
@@ -61,6 +91,7 @@ static int32_t merge(uint32_t start, uint32_t len) {
 }
 
 int main() {
+  test_pc_relative_zero_register_does_not_write_sp();
   CHECK(merge(0x10u, 0x20u) == 0);
   CHECK(merge(0x80000000u, 0xC0000000u) != 0);
 

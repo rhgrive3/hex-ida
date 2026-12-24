@@ -123,6 +123,10 @@ test('[T6-P1-4] vendors.js: vendorInText avoids generic game string false positi
   assert.equal(vendorInText('admob_rewarded')?.vendor, 'Google Mobile Ads');
 
   assert.equal(vendorOf('Adjust')?.vendor, 'Adjust');
+  assert.equal(vendorOf('_Adjust')?.vendor, 'Adjust');
+  assert.equal(vendorOf('ADJMatrix'), null);
+  assert.equal(vendorOf('AdjustVolume'), null);
+  assert.equal(vendorInText('Adjust'), null);
   assert.equal(vendorOf('Amplitude')?.vendor, 'Amplitude');
   assert.equal(vendorOf('Flurry')?.vendor, 'Flurry');
   assert.equal(vendorOf('InterstitialAd')?.vendor, 'Google Mobile Ads');

@@ -75,12 +75,7 @@
     {
       "path": "tests/ai-lossless-data-plane.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ai-performance.mjs",
@@ -218,12 +213,7 @@
     {
       "path": "tests/audit-track-r2-09-app-report-gemini.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - Bug 1a: ensureObjc guards EMPTY_INDEX and never mutates the shared singleton",
-        "owner": "WO-4",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/chatgpt-conversation-storage-security.mjs",

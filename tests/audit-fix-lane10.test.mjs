@@ -286,3 +286,27 @@ test('A10-25, A10-26, A10-27, A10-30: run-ida jobs guard, phase verify fail-clos
   const gateESrc = fs.readFileSync(path.join(ROOT, 'tools/validation/public-benchmark/gate-e-corpora.mjs'), 'utf8');
   assert.match(gateESrc, /wNode !== undefined && jNode !== undefined/);
 });
+
+test('I-05: both directive types fail the TypeScript ratchet even without TSC errors', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ts-directives-'));
+  try {
+    const pathA = 'old.js';
+    const pathB = 'new.js';
+    const args = { repoRoot: tmp, targetFiles: [pathA, pathB], baseline: { files: { [pathA]: 0 } }, errorCounts: new Map() };
+    fs.writeFileSync(path.join(tmp, pathA), 'export const a = 1;\n/// @ts-ignore\nvoid a;\n');
+    fs.writeFileSync(path.join(tmp, pathB), '// @ts-check\n/* descriptive text\n * @ts-expect-error */\nexport const b = 2;\n');
+    const result = evaluateTypecheckRatchet(args);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.globalErrors.map((error) => error.match(/@ts-(ignore|expect-error)$/)?.[1]).sort(), ['expect-error', 'ignore']);
+    for (const lastLine of ['@ts-ignore', '  / @ts-ignore', '    @ts-ignore']) {
+      fs.writeFileSync(path.join(tmp, pathB), `// @ts-check\n/* description\n${lastLine} */\nexport const b = 2;\n`);
+      assert.ok(evaluateTypecheckRatchet(args).globalErrors.some((error) => /^new\.js: .*@ts-ignore$/.test(error)),
+        `TypeScript recognizes ${JSON.stringify(lastLine)} on the final comment line`);
+    }
+    fs.writeFileSync(path.join(tmp, pathA), 'export const a = "@ts-ignore is forbidden";\n');
+    fs.writeFileSync(path.join(tmp, pathB), '// @ts-check\nexport const b = 2;\n');
+    assert.equal(evaluateTypecheckRatchet(args).ok, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

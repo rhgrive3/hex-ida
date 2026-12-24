@@ -499,27 +499,33 @@ void scan_chunk_impl(
     }
     out_kinds[i] = emitted_kind;
 
+    // pcRelTarget (ADRP / ADR)
+    if (kind == HEX_ARM64_KIND_ADRP) {
+      const uint32_t rd = w & 31u;
+      // ADR/ADRP discard writes to XZR; encoding 31 is not SP here.
+      if (rd == 31u) continue;
+      const uint32_t rd_bit = 1u << rd;
+      const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
+      const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
+      if ((w & 0x80000000u) != 0u) {
+        page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
+        page_at[rd] = idx;
+        active_page_mask |= rd_bit;
+        active_fallback_mask &= ~rd_bit;
+      } else {
+        const uint64_t val = pc + static_cast<uint64_t>(imm);
+        page_of[rd] = val;
+        page_at[rd] = idx;
+        active_page_mask |= rd_bit;
+        active_fallback_mask &= ~rd_bit;
+        emit_ref(pc, val, 0u);
+      }
+      continue;
+    }
+
     // Fast path when no register holds a tracked ADRP/ADR page or entryFallback:
     // skip kill, pairedOffset, and memoryAccess checks for all ordinary instructions.
     if ((active_page_mask | active_fallback_mask) == 0u) {
-      if (kind == HEX_ARM64_KIND_ADRP) {
-        const uint32_t rd = w & 31u;
-        const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
-        const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
-        if ((w & 0x80000000u) != 0u) {
-          page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
-          page_at[rd] = idx;
-          active_page_mask = 1u << rd;
-        } else {
-          const uint64_t val = pc + static_cast<uint64_t>(imm);
-          page_of[rd] = val;
-          page_at[rd] = idx;
-          active_page_mask = 1u << rd;
-          emit_ref(pc, val, 0u);
-        }
-        continue;
-      }
-
       if (((kZeroMaskInterestingKinds >> kind) & 1u) == 0u) {
         continue;
       }
@@ -598,28 +604,6 @@ void scan_chunk_impl(
     if (kind == HEX_ARM64_KIND_RET || kind == HEX_ARM64_KIND_TRAP) {
       active_page_mask = 0u;
       active_fallback_mask = 0u;
-      continue;
-    }
-
-    // pcRelTarget (ADRP / ADR)
-    if (kind == HEX_ARM64_KIND_ADRP) {
-      const uint32_t rd = w & 31u;
-      const uint32_t rd_bit = 1u << rd;
-      const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
-      const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
-      if ((w & 0x80000000u) != 0u) {
-        page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
-        page_at[rd] = idx;
-        active_page_mask |= rd_bit;
-        active_fallback_mask &= ~rd_bit;
-      } else {
-        const uint64_t val = pc + static_cast<uint64_t>(imm);
-        page_of[rd] = val;
-        page_at[rd] = idx;
-        active_page_mask |= rd_bit;
-        active_fallback_mask &= ~rd_bit;
-        emit_ref(pc, val, 0u);
-      }
       continue;
     }
 
@@ -957,6 +941,7 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
   }
   HexArm64PcRel rel;
   if (kind == HEX_ARM64_KIND_ADRP && hex_arm64_pc_rel_target(word, pc, &rel)) {
+    if (rel.reg == 31u) return;
     const uint32_t bit = 1u << rel.reg;
     v.reg[rel.reg] = rel.value;
     v.valid |= bit;

@@ -45,7 +45,7 @@ export function normalizeQueryLimits(input = {}) {
  */
 export class ScopedAnalysisWork {
   #budget; #limits; #controller; #externalSignal; #abortListener; #started;
-  #disposed = false; #sinceYield = 0; #parent; #name; #timer; #parentAbortListener;
+  #disposed = false; #sinceYield = 0; #parent; #timer; #parentAbortListener;
   constructor({ limits = {}, parentBudget = null, signal = null, name = 'semantic-query' } = {}) {
     exactString(name, 'query-work-name', 128);
     if (!/^[a-zA-Z0-9_.-]+$/.test(name)) contractFail('query-work-name');
@@ -54,9 +54,9 @@ export class ScopedAnalysisWork {
     this.#controller = new AbortController();
     this.#externalSignal = signal;
     const resourceLimits = Object.fromEntries(Object.entries(this.#limits).filter(([key]) => !['deadlineMs', 'yieldEvery'].includes(key)));
-    this.#name = `${name}.${++nextScope}`;
+    const scopeName = `${name}.${++nextScope}`;
     this.#parent = parentBudget;
-    this.#budget = new ResourceBudget(resourceLimits, { parent: parentBudget, name: this.#name, signal: this.#controller.signal });
+    this.#budget = new ResourceBudget(resourceLimits, { parent: parentBudget, name: scopeName, signal: this.#controller.signal });
     this.#started = now();
     this.#abortListener = () => {
       const reason = signal.reason instanceof AnalysisWorkStopped
@@ -92,7 +92,7 @@ export class ScopedAnalysisWork {
   get signal() { return this.#controller.signal; }
   get limits() { return this.#limits; }
   checkpoint() {
-    if (this.#disposed) throw new AnalysisWorkStopped('cancelled', 'query-work-disposed', this.cost());
+    if (this.#disposed || this.#budget.disposed) throw new AnalysisWorkStopped('cancelled', 'query-work-disposed', this.cost());
     if (this.signal.aborted) {
       if (this.signal.reason instanceof AnalysisWorkStopped) {
         if (!this.signal.reason.cost) throw new AnalysisWorkStopped(this.signal.reason.status, this.signal.reason.message, this.cost());
@@ -108,6 +108,7 @@ export class ScopedAnalysisWork {
   }
   charge(resource = 'workUnits', amount = 1, { allowStopped = false } = {}) {
     if (!allowStopped) this.checkpoint();
+    else if (this.#disposed || this.#budget.disposed) throw new AnalysisWorkStopped('cancelled', 'query-work-disposed', this.cost());
     if (!Object.hasOwn(MAXIMUM_QUERY_LIMITS, resource) || ['deadlineMs', 'yieldEvery'].includes(resource)) contractFail('query-budget-resource');
     exactInteger(amount, 'query-budget-charge');
     try { this.#budget.consume(resource, amount); }
@@ -178,8 +179,8 @@ export class ScopedAnalysisWork {
       this.#parentAbortListener.length = 0;
     }
     if (!this.signal.aborted) this.#controller.abort(new AnalysisWorkStopped('cancelled', 'query-work-disposed', this.cost()));
-    // Parent totals remain charged; only the finished child registry entry is released.
-    if (this.#parent?.children.get(this.#name) === this.#budget) this.#parent.children.delete(this.#name);
+    this.#budget.dispose();
+    this.#parent = null;
   }
 }
 export function assertScopedAnalysisWork(work) {

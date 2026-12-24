@@ -14,17 +14,13 @@ using namespace hex::decompiler::ir;
 alignas(64) uint8_t scratch[8u * 1024u * 1024u];
 alignas(64) uint8_t output[4u * 1024u * 1024u];
 
-void emit(std::ostream& generated, const char* name, uint32_t extend) {
-  // cbz x1, +8; str x2, [x0]; sxtb/sxth/sxtw; ret.
-  // The store establishes that x0 is a pointer, but the not-taken store
-  // permits exercising low-bit patterns without dereferencing that pointer.
-  const uint32_t words[] = {0xb4000041u, 0xf9000002u, extend, 0xd65f03c0u};
+void emit_words(std::ostream& generated, const char* name, const uint32_t* words, uint32_t count) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
   IrV2Inputs in{};
   in.words = words;
-  in.word_count = 4u;
+  in.word_count = count;
   in.base_addr = 0x1000u;
   in.name = name;
   in.name_len = std::strlen(name);
@@ -38,6 +34,39 @@ void emit(std::ostream& generated, const char* name, uint32_t extend) {
   }
   generated.write(res.text, res.text_len) << '\n';
 }
+void emit(std::ostream& generated, const char* name, uint32_t extend) {
+  // cbz x1, +8; str x2, [x0]; sxtb/sxth/sxtw; ret.
+  // The store establishes that x0 is a pointer, but the not-taken store
+  // permits exercising low-bit patterns without dereferencing that pointer.
+  const uint32_t words[] = {0xb4000041u, 0xf9000002u, extend, 0xd65f03c0u};
+  emit_words(generated, name, words, 4u);
+}
+
+// AUDIT-R1-D-004: run the emitted C while intercepting CAS to inspect the
+// proposed address without dereferencing it. W and X inputs share the
+// low byte, but differ for a negative byte. An ADD/SUB writing W wraps
+// at 32 bits, while one writing X operates on the full 64 register bits.
+void emit_atomic_cases(std::ostream& generated) {
+  generated << "#include <stdint.h>\nstatic uintptr_t observed_atomic_address;\n"
+               "#define __atomic_compare_exchange_n(p, ...) (observed_atomic_address = (uintptr_t)(p), 0)\n";
+  constexpr uint32_t load_w = 0x39c0000au, load_x = 0x3980000au; // ldrsb w/x10,[x0]
+  constexpr uint32_t add_w = 0x1100054au, sub_w = 0x5100054au, add_x = 0x9100054au;
+  constexpr uint32_t casal = 0xc8e4fd43u, ret = 0xd65f03c0u; // casal x4,x3,[x10]
+  const uint32_t direct_w[] = {load_w, casal, ret};
+  const uint32_t direct_x[] = {load_x, casal, ret};
+  const uint32_t word_add[] = {load_w, add_w, casal, ret};
+  const uint32_t word_sub[] = {load_w, sub_w, casal, ret};
+  const uint32_t wide_add_word[] = {load_w, add_x, casal, ret};
+  const uint32_t wide_add_wide[] = {load_x, add_x, casal, ret};
+  emit_words(generated, "atomic_word_address", direct_w, 3u);
+  emit_words(generated, "atomic_wide_address", direct_x, 3u);
+  emit_words(generated, "atomic_word_add", word_add, 4u);
+  emit_words(generated, "atomic_word_sub", word_sub, 4u);
+  emit_words(generated, "atomic_wide_add_word", wide_add_word, 4u);
+  emit_words(generated, "atomic_wide_add_wide", wide_add_wide, 4u);
+  generated << "#undef __atomic_compare_exchange_n\n";
+}
+
 // Review 4854692717: execute both incoming edges of the Q-store PHI.
 // A D1 load followed by FMOV S0,S1 must truncate to the low word, then
 // zero the remaining 96 bits; the independent MOVI edge must keep all 128.
@@ -154,6 +183,7 @@ int main() {
   emit(generated, "signed_byte_w", 0x13001c00u);
   emit(generated, "signed_half_w", 0x13003c00u);
   emit_cross_width_fmov(generated);
+  emit_atomic_cases(generated);
   generated << R"C(
 #include <stdio.h>
 #include <string.h>
@@ -201,6 +231,24 @@ int main(void) {
       if (dst[0] != want0 || dst[1] != want1) return 4;
     }
   }
+  for (int i = INT8_MIN; i <= INT8_MAX; ++i) {
+    int8_t value = (int8_t)i;
+    const uint32_t word = (uint32_t)i;
+    const uint64_t wide = (uint64_t)(int64_t)i;
+    atomic_word_address(&value, 0, 0, 0, 0);
+    if (observed_atomic_address != (uint64_t)word) return 5;
+    atomic_wide_address(&value, 0, 0, 0, 0);
+    if (observed_atomic_address != wide) return 6;
+    atomic_word_add(&value, 0, 0, 0, 0);
+    if (observed_atomic_address != (uint32_t)(word + 1u)) return 7;
+    atomic_word_sub(&value, 0, 0, 0, 0);
+    if (observed_atomic_address != (uint32_t)(word - 1u)) return 8;
+    atomic_wide_add_word(&value, 0, 0, 0, 0);
+    if (observed_atomic_address != (uint64_t)word + 1u) return 9;
+    atomic_wide_add_wide(&value, 0, 0, 0, 0);
+    if (observed_atomic_address != wide + 1u) return 10;
+  }
+  puts("atomic addresses: 1536 direct/add/sub results match ARM64 register widths");
   puts("pointer SEXT: 25 signed low-bit boundaries and aligned store pass");
   puts("cross-width FMOV: both Q-store PHI edges preserve exact bits");
   return 0;
@@ -208,7 +256,7 @@ int main(void) {
 )C";
   generated.close();
   if (!generated) return 1;
-  const std::string build = "cc -std=c11 -O2 -Werror=pointer-to-int-cast -Werror=int-conversion "
+  const std::string build = "cc -std=c11 -O2 -Werror=pointer-to-int-cast -Werror=int-to-pointer-cast -Werror=int-conversion "
                             "-fsanitize=undefined -fno-sanitize-recover=undefined " + source +
                             " -o " + binary;
   if (std::system(build.c_str()) != 0 || std::system(binary.c_str()) != 0) return 1;

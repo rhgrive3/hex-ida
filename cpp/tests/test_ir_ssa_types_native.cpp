@@ -17,6 +17,7 @@
 #include "../src/decompiler/ir/ir_ssa_types.hpp"
 #include "../src/decompiler/ir/ir_type_env.hpp"
 #include "../src/decompiler/ir/ir_types.hpp"
+#include "../src/decompiler/decomp_session.hpp"
 #include "../src/decompiler/user_context.hpp"
 
 namespace {
@@ -1460,6 +1461,154 @@ void test_til_mixed_abi_frexp_and_returns() {
   }
 }
 
+void test_til_fallback_honors_arm64_target_abi() {
+  using hex::abi::Arm64AbiVariant;
+  assert(hex_type_arena_init() == HEX_OK);
+  static uint8_t blob[1024];
+  const HexTypeId u64 = hex_type_make(TIL_TYPE_U64, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId u128 = hex_type_make(TIL_TYPE_U128, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId i32_ptr = hex_type_make(TIL_TYPE_I32, 1u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId params[]{u64, u128, i32_ptr};
+  const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "take_wide", i32_ptr, 3u, params);
+  assert(hex_til_load(blob, len) == HEX_OK);
+
+  const uint32_t words[]{enc_bl(16), enc_ret()};
+  enum class Meta { TIL_FALLBACK, CLASSIFIED, EMPTY };
+  auto check = [&](Arm64AbiVariant variant, bool use_default, Meta site) {
+    SsaHarness h;
+    sir::SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    opts.darwin_abi = variant != Arm64AbiVariant::AAPCS64;
+    opts.is_swift_abi = variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    assert(sir::build_and_optimize_arm64_ssa(h.ssa_arena, words, 2u, kBase, &opts, &h.fn) == HEX_OK);
+    assert(h.fn.num_call_snaps == 1u);
+    const auto& snapshot = h.fn.call_snaps[0];
+    const uint32_t call = h.nth(sir::OP_CALL);
+    assert(snapshot.call_inst == call);
+    for (uint32_t r = 0u; r <= 4u; ++r) assert(snapshot.gp[r] == h.gp_param(r));
+
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = "take_wide";
+    meta.callee_name_len = 9u;
+    if (site == Meta::EMPTY) {
+      meta.has_abi_args = 1u;
+      meta.has_abi_ret = 1u;
+      meta.ret_kind = static_cast<uint8_t>(sir::IrCallRetKind::VOID);
+    } else if (site == Meta::CLASSIFIED) {
+      // Independent ABI metadata is authoritative even on a different host
+      // ABI: this site explicitly supplies the registers of an AAPCS callee.
+      meta.has_abi_args = 1u;
+      meta.arg_count = 3u;
+      meta.arg_ssa_ids[0] = snapshot.gp[0];
+      meta.arg_ssa_ids[1] = snapshot.gp[2];
+      meta.arg_ssa_ids[2] = snapshot.gp[4];
+      meta.arg_piece_counts[1] = 2u;
+      meta.arg_piece_ssa_ids[1][0] = snapshot.gp[2];
+      meta.arg_piece_ssa_ids[1][1] = snapshot.gp[3];
+      meta.has_abi_ret = 1u;
+      meta.ret_kind = static_cast<uint8_t>(sir::IrCallRetKind::GPR1);
+      meta.ret_value_count = 1u;
+      meta.ret_value_ids[0] = call;
+    }
+
+    TypePropConfig cfg{};
+    cfg.call_sites = &meta;
+    cfg.call_site_count = 1u;
+    if (!use_default) cfg.abi_variant = variant;
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    IrTypeMap map{};
+    TypePropStats stats{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+    assert(stats.til_calls_resolved == 1u);
+    if (site == Meta::EMPTY) {
+      // A known absence of arguments/return is not missing classification.
+      for (uint32_t r = 0u; r <= 4u; ++r) assert(map.source_of(snapshot.gp[r]) != TypeSource::TIL);
+      assert(map.source_of(call) != TypeSource::TIL);
+      ++g_checks;
+      return;
+    }
+    const bool darwin = site == Meta::TIL_FALLBACK && variant != Arm64AbiVariant::AAPCS64;
+    const uint32_t first_wide = darwin ? 1u : 2u;
+    const uint32_t pointer = darwin ? 3u : 4u;
+    const uint32_t unused = darwin ? 4u : 1u;
+    assert(is_kind(map, snapshot.gp[0], TypeKind::UINT_N, 64u));
+    for (uint32_t r = first_wide; r < first_wide + 2u; ++r) {
+      assert(is_kind(map, snapshot.gp[r], TypeKind::UINT_N, 64u));
+      assert(map.source_of(snapshot.gp[r]) == TypeSource::TIL);
+    }
+    assert(is_kind(map, snapshot.gp[pointer], TypeKind::PTR));
+    assert(map.source_of(snapshot.gp[pointer]) == TypeSource::TIL);
+    assert(map.source_of(snapshot.gp[unused]) != TypeSource::TIL);
+    assert(is_kind(map, call, TypeKind::PTR) && map.source_of(call) == TypeSource::TIL);
+    ++g_checks;
+  };
+  check(Arm64AbiVariant::AAPCS64, true, Meta::TIL_FALLBACK);
+  check(Arm64AbiVariant::AAPCS64, false, Meta::TIL_FALLBACK);
+  hex::decompiler::AbiProfile unknown_target{};
+  unknown_target.target_kind = 99u;
+  const auto unknown_abi = hex::decompiler::abi_variant_of(&unknown_target);
+  assert(unknown_abi == Arm64AbiVariant::AAPCS64);
+  check(unknown_abi, false, Meta::TIL_FALLBACK);
+  check(Arm64AbiVariant::DARWIN_ARM64, false, Meta::TIL_FALLBACK);
+  check(Arm64AbiVariant::DARWIN_SWIFT_ARM64, false, Meta::TIL_FALLBACK);
+  check(Arm64AbiVariant::DARWIN_ARM64, false, Meta::CLASSIFIED);
+  check(Arm64AbiVariant::DARWIN_ARM64, false, Meta::EMPTY);
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+
+  // A TIL size alone does not prove the aggregate's ABI layout. No fallback
+  // may manufacture an X8 result here; an explicit site's X8 remains authority.
+  const auto triple = hex_type_make(TIL_CORE_MIN, 0u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u);
+  const uint32_t triple_len = build_single_sig_til_blob(
+      blob, sizeof(blob), "produce_triple", triple, 0u, nullptr);
+  blob[HEX_TIL1_HASH_INDEX_OFFSET + 12u + 2u] = 192u;  // Type records encode bits.
+  write_u32_le(blob + 32u, fnv1a_32_til_blob(blob, triple_len));
+  assert(hex_til_load(blob, triple_len) == HEX_OK);
+  HexTypeRecord aggregate_record{};
+  assert(hex::til::lookup_type(TIL_CORE_MIN, &aggregate_record));
+  assert(aggregate_record.byte_size == 24u && aggregate_record.member_count == 0u);
+  auto check_return = [&](Arm64AbiVariant variant, bool explicit_indirect) {
+    SsaHarness h;
+    sir::SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    opts.darwin_abi = variant != Arm64AbiVariant::AAPCS64;
+    opts.is_swift_abi = variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    assert(sir::build_and_optimize_arm64_ssa(h.ssa_arena, words, 2u, kBase, &opts, &h.fn) == HEX_OK);
+    const uint32_t x8 = h.gp_param(8u);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = "produce_triple";
+    meta.callee_name_len = 14u;
+    if (explicit_indirect) {
+      meta.has_abi_ret = 1u;
+      meta.ret_kind = static_cast<uint8_t>(sir::IrCallRetKind::SRET_X8);
+      meta.sret_value_id = x8;
+    }
+    TypePropConfig cfg{};
+    cfg.call_sites = &meta;
+    cfg.call_site_count = 1u;
+    cfg.abi_variant = variant;
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    IrTypeMap map{};
+    TypePropStats stats{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+    assert(stats.til_calls_resolved == 1u);
+    assert((map.source_of(x8) == TypeSource::TIL) == explicit_indirect);
+    if (explicit_indirect) assert(is_kind(map, x8, TypeKind::PTR));
+    ++g_checks;
+  };
+  check_return(Arm64AbiVariant::AAPCS64, false);
+  check_return(Arm64AbiVariant::DARWIN_ARM64, false);
+  check_return(Arm64AbiVariant::DARWIN_SWIFT_ARM64, false);
+  check_return(Arm64AbiVariant::DARWIN_SWIFT_ARM64, true);
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+}
+
 void test_neon_vec128_param_and_negative_guards() {
   TypeEnv env;
   env.reset();
@@ -1997,6 +2146,7 @@ int main(void) {
   test_call_clobber_stays_unknown();
   test_two_run_determinism();
   test_til_mixed_abi_frexp_and_returns();
+  test_til_fallback_honors_arm64_target_abi();
   test_neon_vec128_param_and_negative_guards();
   test_interned_types_grow_beyond_value_count();
   test_aliased_result_and_scratch_arena_compaction();

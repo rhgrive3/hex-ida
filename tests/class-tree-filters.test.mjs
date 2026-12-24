@@ -642,7 +642,7 @@ describe('ui/panels/class-tree filters and badges', () => {
 
   it('does not falsely flag common app/game names, nested leaf names, or cluster-only app prefixes as SDKs', () => {
     const appNames = [
-      'ALPlayer', 'ADJMatrix',
+      'ALPlayer', 'ADJMatrix', 'ADJRenderer', 'ADJConfigurableWidget',
       'GAME', 'GAMEPLAY', 'GAME_CORE',
       'FIRE', 'FIREBALL',
       'PAGE', 'PAGER',
@@ -662,6 +662,8 @@ describe('ui/panels/class-tree filters and badges', () => {
           'ns:boost',
           'cls:FIRApp',
           'cls:GADBannerView',
+          'cls:ADJActivityHandler',
+          'cls:ADJConfig',
           'ns:cocos2d',
         ],
         functionAddrs: [],
@@ -697,6 +699,10 @@ describe('ui/panels/class-tree filters and badges', () => {
         source: 'cxx-rtti', confidence: 'high', functionCount: 1,
         childFolderIds: [], functionAddrs: [0x100600200n],
       }],
+      ...['ADJActivityHandler', 'ADJConfig'].map((n) => ['cls:' + n, {
+        id:'cls:' + n, parentId:'root', kind:'class', label:n, fullPath:n,
+        source:'objc', confidence:'high', functionCount:1, childFolderIds:[], functionAddrs:[0x100600220n],
+      }]),
       ['cls:GADBannerView', {
         id: 'cls:GADBannerView', parentId: 'root', kind: 'class', label: 'GADBannerView', fullPath: 'GADBannerView',
         source: 'objc', confidence: 'high', functionCount: 1,
@@ -748,6 +754,9 @@ describe('ui/panels/class-tree filters and badges', () => {
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:FIRApp"]'), null);
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:FBSDKCoreKit"]'), null);
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:GADBannerView"]'), null);
+
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:ADJActivityHandler"]'), null, 'real Adjust handler stays hidden');
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:ADJConfig"]'), null, 'real Adjust config stays hidden');
 
     // Expanding Game must keep leaf classes Game::Boost and Game::Character::Spine visible
     handle.treeContainer.querySelector('[data-folder-id="ns:Game"]').querySelector('.class-tree-folder-btn').click();

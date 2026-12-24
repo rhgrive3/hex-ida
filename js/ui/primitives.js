@@ -646,6 +646,8 @@ function cappedMetrics(length, rowHeight, height, spacerHeight = MAX_SPACER_HEIG
   };
 }
 
+let nextVirtualListId = 0;
+
 export class VirtualList {
   /** @param {{ items?: any, rowHeight?: number, overscan?: number, dense?: boolean, renderRow?: (item: any, index: number) => any, ariaLabel?: string }} [options] */
   constructor({ items = [], rowHeight = 60, overscan = 6, dense = false, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
@@ -657,6 +659,7 @@ export class VirtualList {
     const rawOverscan = Number(overscan);
     this.overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.min(100, Math.floor(rawOverscan))) : 6;
     this.renderRow = renderRow;
+    this.rowIdPrefix = `ui-virtual-${++nextVirtualListId}-row-`;
     this.root = h('div', 'ui-virtual-list');
     this.root.setAttribute('role', 'list');
     this.root.setAttribute('aria-label', ariaLabel);
@@ -817,7 +820,7 @@ export class VirtualList {
       const item = h('div', 'ui-virtual-row');
       item.setAttribute('role', 'listitem');
       item.dataset.virtualIndex = String(index);
-      item.id = `ui-virtual-row-${index}`;
+      item.id = this.rowIdPrefix + index;
       item.style.height = this.rowHeight + 'px'; // virtualization geometry
       if (row.style) row.style.height = '100%';
       item.append(row);

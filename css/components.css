@@ -1118,6 +1118,11 @@
   transform: translate(-50%, -50%);
   width: min(680px, calc(100vw - 24px));
 }
+.hex-recovery-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-3, 12px);
+}
 .hex-popover-header,
 .hex-drawer-header,
 .hex-modal-header {

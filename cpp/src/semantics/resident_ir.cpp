@@ -16,8 +16,9 @@ int32_t intersect_idom_guarded(
   }
   // Stop condition (resident_ir.compute_idom_chk.intersect_guard):
   // Bound inner rank-walk steps and bail out on self-loops, out-of-range ids,
-  // negative ranks, or equal-rank non-convergence so malformed dominator state
-  // returns -1 (fail-closed) instead of hanging. Overflow-safe cap: 2*n+4.
+  // negative or non-decreasing parent ranks, or equal-rank non-convergence.
+  // Malformed state returns -1 instead of a false ancestor or an infinite walk.
+  // Overflow-safe cap: 2*n+4.
   // Regression test: cpp/tests/test_resident_ir_native.cpp
   // (test_intersect_idom_guarded_catches_malformed_chains).
   const uint32_t max_guard =
@@ -29,7 +30,7 @@ int32_t intersect_idom_guarded(
       --guard;
       const int32_t next_a = idom[a];
       if (next_a == a || next_a < 0 || static_cast<uint32_t>(next_a) >= n ||
-          rank[next_a] < 0) {
+          rank[next_a] < 0 || rank[next_a] >= rank[a]) {
         return -1;
       }
       a = next_a;
@@ -39,7 +40,7 @@ int32_t intersect_idom_guarded(
       --guard;
       const int32_t next_b = idom[b];
       if (next_b == b || next_b < 0 || static_cast<uint32_t>(next_b) >= n ||
-          rank[next_b] < 0) {
+          rank[next_b] < 0 || rank[next_b] >= rank[b]) {
         return -1;
       }
       b = next_b;

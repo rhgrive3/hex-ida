@@ -9,9 +9,19 @@ assert.match(plugins, /async run\(id, out, options = \{\}\)/);
 assert.match(plugins, /createApi\(this\.app, out, options\)/);
 assert.match(plugins, /mode: 'plugin'[\s\S]*signal \}/);
 assert.match(tools, /new Sheet\('プラグイン', \{[\s\S]*plugin-sheet-closed/);
-assert.match(tools, /plugin-run-replaced/);
-assert.match(tools, /app\.plugins\.run\(p\.id, write, \{ signal:controller\.signal \}\)/);
-assert.match(tools, /controller\.signal\.aborted \|\| !sheet\.root\.isConnected/);
+const runStart = tools.indexOf('  function runPlugin(p) {');
+const runEnd = tools.indexOf('\n  const body = el(\'div\');', runStart);
+assert.ok(runStart >= 0 && runEnd > runStart, 'plugin runner scope must be present');
+const pluginRun = tools.slice(runStart, runEnd);
+assert.match(pluginRun, /plugin-run-replaced/);
+assert.match(pluginRun, /app\.plugins\.run\(p\.id, write, \{ signal:controller\.signal \}\)/);
+// Both parent and output sheets must still be present; a resolved or rejected
+// callback from a superseded run may not change output or the status line.
+assert.match(pluginRun, /const isCurrent = \(\) => \(\s*!controller\.signal\.aborted\s*&& runController === controller\s*&& s\.root\.isConnected\s*&& sheet\.root\.isConnected\s*\);/);
+assert.match(pluginRun, /const write = \(line\) => \{\s*if \(!isCurrent\(\)\) return;/);
+assert.match(pluginRun, /app\.plugins\.run\(p\.id, write, \{ signal:controller\.signal \}\)\.then\(\(res\) => \{\s*if \(!isCurrent\(\)\) return;/);
+assert.match(pluginRun, /\}\)\.catch\(\(err\) => \{\s*if \(!isCurrent\(\)\) return;/);
+assert.match(pluginRun, /if \(!controller\.signal\.aborted\) controller\.abort\('plugin-output-sheet-closed'\);/);
 assert.match(sandbox, /export function runInSandbox\(\{[\s\S]*signal/);
 assert.match(sandbox, /function onAbort\(\)[\s\S]*aborted: true/);
 assert.match(sandbox, /signal\.addEventListener\('abort', onAbort, \{ once: true \}\)/);

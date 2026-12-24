@@ -6,6 +6,57 @@ const CANONICAL_ARTIFACT_ID = /^artifact_[0-9a-f]{32}$/i;
 const MAX_STABLE_VALUE_DEPTH = 32;
 const MAX_MEMORY_CACHE_ENTRIES = 512;
 
+const MAX_MEMORY_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_IDB_RETRY_DELAY_MS = 8000;
+const INITIAL_IDB_RETRY_DELAY_MS = 250;
+
+// Estimate retained cache payload, not process RSS. A view retains its entire
+// backing buffer; sharing within a record is charged once.
+function memoryRecordBytes(record, limit) {
+  const seen = new WeakSet();
+  let total = 0;
+  const visit = (value, depth = 0) => {
+    if (total > limit) return;
+    if (depth > 64) { total = Infinity; return; }
+    if (typeof value === 'string') { total += 16 + 2 * value.length; return; }
+    if (typeof value === 'bigint') { total += 16 + value.toString(16).length; return; }
+    if (value == null || typeof value !== 'object') { total += 8; return; }
+    if (seen.has(value)) { total += 8; return; }
+    seen.add(value);
+    total += 64;
+    if (value instanceof ArrayBuffer || isSharedArrayBuffer(value)) total += value.byteLength;
+    else if (ArrayBuffer.isView(value)) visit(value.buffer, depth + 1);
+    else if (typeof Blob === 'function' && value instanceof Blob) total += value.size;
+    else if (value instanceof Date) total += 8;
+    else if (value instanceof RegExp) visit(value.source, depth + 1);
+    else if (value instanceof Map) {
+      for (const [key, item] of value) {
+        visit(key, depth + 1);
+        visit(item, depth + 1);
+        if (total > limit) break;
+      }
+    } else if (value instanceof Set) {
+      for (const item of value) {
+        visit(item, depth + 1);
+        if (total > limit) break;
+      }
+    } else {
+      const proto = Object.getPrototypeOf(value);
+      if (Array.isArray(value)) total += value.length * 8;
+      else if (proto !== null && proto !== Object.prototype) { total = Infinity; return; }
+      if (total <= limit) {
+        for (const key of Object.keys(value)) {
+          visit(key, depth + 1);
+          visit(value[key], depth + 1);
+          if (total > limit) break;
+        }
+      }
+    }
+  };
+  visit(record);
+  return total;
+}
+
 function stableValue(value, depth = 0, seen = new Set()) {
   if (value == null) return value;
   if (typeof value === 'boolean' || typeof value === 'string') return value;
@@ -83,7 +134,17 @@ export class AnalysisCache {
     this.memory = options.memory || (!this.indexedDB && this.fallbackMode === ANALYSIS_CACHE_FALLBACK.MEMORY ? new Map() : null);
     this._db = null;
     this._dbPromise = null;
+    this._undurableKeys = new Set();
     this._idbFailed = false;
+    this._fixedMemory = !!this.memory;
+    this._idbRetryAt = 0;
+    this._idbRetryDelay = INITIAL_IDB_RETRY_DELAY_MS;
+    // Storage retry delays need the monotonic clock provided by our browsers and Node.
+    this._now = options.now ?? (() => globalThis.performance.now());
+    this._memoryMaxBytes = Number.isSafeInteger(options.memoryMaxBytes) && options.memoryMaxBytes > 0
+      ? Math.min(options.memoryMaxBytes, MAX_MEMORY_CACHE_BYTES) : MAX_MEMORY_CACHE_BYTES;
+    this._memoryRecordCharges = new WeakMap();
+    if (this.memory) this.#trimMemory(this.memory);
   }
 
   legacyKey(hash) { return `${this.schemaVersion}:${this.analysisIdentity}:${canonicalBinaryHash(hash, { required:true })}`; }
@@ -99,16 +160,29 @@ export class AnalysisCache {
   }
 
   capabilities() {
+    const useMemory = this._fixedMemory || this._idbFailed;
     return Object.freeze({
-      backend:this.memory ? 'memory' : 'indexeddb',
-      persistent:!this.memory && !!this.indexedDB?.open,
+      backend:useMemory ? 'memory' : 'indexeddb',
+      persistent:!useMemory && !!this.indexedDB?.open,
       fallbackMode:this.fallbackMode,
       canonicalCompatibility:true,
     });
   }
 
+  #canTryIdb() { return !this._fixedMemory && this._now() >= this._idbRetryAt; }
+
+  #idbSucceeded() {
+    this._idbFailed = false;
+    this._idbRetryAt = 0;
+    this._idbRetryDelay = INITIAL_IDB_RETRY_DELAY_MS;
+    this.lastIndexedDBError = null;
+  }
+
   #fallback(error) {
     this._idbFailed = true;
+    // Fallback-only calls never extend the retry deadline.
+    this._idbRetryAt = this._now() + this._idbRetryDelay;
+    this._idbRetryDelay = Math.min(MAX_IDB_RETRY_DELAY_MS, this._idbRetryDelay * 2);
     try { this._db?.close?.(); } catch { /* best effort */ }
     this._db = null;
     this.lastIndexedDBError = error || null;
@@ -125,14 +199,35 @@ export class AnalysisCache {
     return record || null;
   }
 
-  #memoryPut(memory, key, record) {
-    if (memory.has(key)) memory.delete(key);
-    memory.set(key, record);
-    while (memory.size > MAX_MEMORY_CACHE_ENTRIES) {
-      const oldestKey = memory.keys().next().value;
-      if (oldestKey === undefined) break;
+  #recordCharge(record) {
+    if (record == null || typeof record !== 'object') return this._memoryMaxBytes + 1;
+    let charge = this._memoryRecordCharges.get(record);
+    if (charge === undefined) {
+      charge = memoryRecordBytes(record, this._memoryMaxBytes);
+      this._memoryRecordCharges.set(record, charge);
+    }
+    return charge;
+  }
+
+  #trimMemory(memory) {
+    let total = 0;
+    for (const [key, record] of memory) {
+      const charge = this.#recordCharge(record);
+      if (charge > this._memoryMaxBytes) memory.delete(key);
+      else total += charge;
+    }
+    while (memory.size > MAX_MEMORY_CACHE_ENTRIES || total > this._memoryMaxBytes) {
+      const { value: oldestKey, done } = memory.keys().next();
+      if (done) break;
+      total -= this.#recordCharge(memory.get(oldestKey));
       memory.delete(oldestKey);
     }
+  }
+
+  #memoryPut(memory, key, record) {
+    memory.delete(key);
+    if (this.#recordCharge(record) <= this._memoryMaxBytes) memory.set(key, record);
+    this.#trimMemory(memory);
   }
 
   #validRecord(record, hash, artifactId) {
@@ -164,21 +259,31 @@ export class AnalysisCache {
     const binaryHash = canonicalBinaryHash(hash, { required:false });
     if (!binaryHash && !artifactId) return null;
     const key = this.key(binaryHash, { artifactId });
-    let record;
+    if (!this.#canTryIdb() && !this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+    let record = null;
     let fromNativeIdb = false;
-    if (this.memory) record = this.#memoryGet(this.memory, key);
-    else {
+    if (this.#canTryIdb()) {
       try {
         record = await this.#idbGet(key);
         fromNativeIdb = typeof IDBFactory === 'function' && this.indexedDB instanceof IDBFactory;
+        this.#idbSucceeded();
       } catch (error) {
-        const memory = this.#fallback(error);
-        record = this.#memoryGet(memory, key);
+        this.#fallback(error);
       }
+    }
+    // #10174: the new value may exceed the memory budget or be evicted.
+    // A successful read cannot make its old IDB copy current again. See
+    // cache-r0-regressions.test.mjs (oversize and LRU fallback writes).
+    if (this._undurableKeys.has(key) || this._fixedMemory) record = null;
+    const cached = this.memory && this.#memoryGet(this.memory, key);
+    const fromMemory = !!cached && (!record || Number(cached.updatedAt) >= Number(record.updatedAt));
+    if (fromMemory) {
+      record = cached;
+      fromNativeIdb = false;
     }
     if (!record) return null;
     if (this.#isCorruptOrStale(record, artifactId)) {
-      await this.#deleteObservedCorruptRecord(key, record);
+      await this.#deleteObservedCorruptRecord(key, record, fromMemory);
       return null;
     }
     if (!this.#validRecord(record, binaryHash, artifactId)) return null;
@@ -186,8 +291,8 @@ export class AnalysisCache {
     return structuredCloneSafe(record.data);
   }
 
-  async #deleteObservedCorruptRecord(key, observed) {
-    if (this.memory) {
+  async #deleteObservedCorruptRecord(key, observed, fromMemory) {
+    if (fromMemory && this.memory) {
       if (this.memory.get(key) === observed) this.memory.delete(key);
       return;
     }
@@ -228,7 +333,7 @@ export class AnalysisCache {
         tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
         tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
       });
-    } catch (error) { this.#fallback(error).delete(key); }
+    } catch (error) { this.#fallback(error); }
   }
 
   async put(hash, data = {}, options = {}) {
@@ -247,29 +352,48 @@ export class AnalysisCache {
       updatedAt:Date.now(),
       data:snapshot,
     };
-    if (this.memory) {
-      this.#memoryPut(this.memory, record.key, record);
-      return cloneWithoutSharedCheck(snapshot);
+    if (this.#canTryIdb()) {
+      try {
+        await this.#idbPut(record);
+        this._undurableKeys.delete(record.key);
+        this.memory?.delete(record.key);
+        this.#idbSucceeded();
+        return snapshot;
+      } catch (error) { this.#fallback(error); }
     }
-    try {
-      await this.#idbPut(record);
-      return snapshot;
-    } catch (error) {
-      this.#memoryPut(this.#fallback(error), record.key, record);
-      return cloneWithoutSharedCheck(snapshot);
+    if (!this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+    if (!this._fixedMemory) {
+      // Bound key bookkeeping as well as records. If the outage exhausts
+      // that budget, keep the same memory-only policy as a failed delete.
+      if (record.key.length > 4096 || this._undurableKeys.size >= MAX_MEMORY_CACHE_ENTRIES) {
+        this._fixedMemory = true;
+        this._undurableKeys.clear();
+      } else this._undurableKeys.add(record.key);
     }
+    this.#memoryPut(this.memory, record.key, record);
+    return cloneWithoutSharedCheck(snapshot);
   }
 
   async delete(hash, options = {}) {
     const artifactId = canonicalArtifactId(options);
     const binaryHash = canonicalBinaryHash(hash, { required:!artifactId });
     const key = this.key(binaryHash, { artifactId });
-    if (this.memory) { this.memory.delete(key); return; }
-    try {
-      const db = await this.#db();
-      const tx = db.transaction('entries', 'readwrite');
-      await transactionMutationPromise(tx, tx.objectStore('entries').delete(key));
-    } catch (error) { this.#fallback(error).delete(key); }
+    if (this.#canTryIdb()) {
+      try {
+        const db = await this.#db();
+        const tx = db.transaction('entries', 'readwrite');
+        await transactionMutationPromise(tx, tx.objectStore('entries').delete(key));
+        this.memory?.delete(key);
+        this._undurableKeys.delete(key);
+        this.#idbSucceeded();
+        return;
+      } catch (error) { this.#fallback(error); }
+    }
+    if (!this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+    // Without a durable deletion receipt, reviving IDB could revive a
+    // deleted cache record. Keep the existing fail-closed memory lane.
+    this._fixedMemory = true;
+    this.memory.delete(key);
   }
 
   async invalidateStale() {
@@ -283,16 +407,17 @@ export class AnalysisCache {
       }
       return record.schemaVersion !== this.schemaVersion || record.analysisIdentity !== this.analysisIdentity || !key.startsWith(`${this.schemaVersion}:${this.analysisIdentity}:`);
     };
-    if (this.memory) {
-      let removed = 0;
-      for (const [key, record] of this.memory) {
-        if (stale(key, record)) { this.memory.delete(key); removed++; }
-      }
-      return removed;
+    let removedInMemory = 0;
+    for (const [key, record] of this.memory || []) {
+      if (stale(key, record)) { this.memory.delete(key); removedInMemory++; }
+    }
+    if (!this.#canTryIdb()) {
+      if (!this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+      return removedInMemory;
     }
     try {
       const db = await this.#db();
-      return await new Promise((resolve, reject) => {
+      const removedFromIdb = await new Promise((resolve, reject) => {
         let removed = 0;
         const tx = db.transaction('entries', 'readwrite');
         const req = tx.objectStore('entries').openCursor();
@@ -307,20 +432,30 @@ export class AnalysisCache {
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
       });
-    } catch (error) { this.#fallback(error); return 0; }
+      this.#idbSucceeded();
+      return removedInMemory + Number(removedFromIdb);
+    } catch (error) { this.#fallback(error); return removedInMemory; }
   }
 
   async clear() {
-    if (this.memory) { this.memory.clear(); return; }
-    try {
-      const db = await this.#db();
-      const tx = db.transaction('entries', 'readwrite');
-      await transactionMutationPromise(tx, tx.objectStore('entries').clear());
-    } catch (error) { this.#fallback(error).clear(); }
+    if (this.#canTryIdb()) {
+      try {
+        const db = await this.#db();
+        const tx = db.transaction('entries', 'readwrite');
+        await transactionMutationPromise(tx, tx.objectStore('entries').clear());
+        this.memory?.clear();
+        this._undurableKeys.clear();
+        this.#idbSucceeded();
+        return;
+      } catch (error) { this.#fallback(error); }
+    }
+    if (!this.memory) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+    this._fixedMemory = true;
+    this.memory.clear();
   }
 
   async #db() {
-    if (this._idbFailed || !this.indexedDB?.open) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
+    if (!this.indexedDB?.open) throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
     if (this._db) return this._db;
     if (this._dbPromise) return this._dbPromise;
 
@@ -356,10 +491,6 @@ export class AnalysisCache {
     this._dbPromise = opening;
     try {
       const db = await opening;
-      if (this._idbFailed) {
-        try { db?.close?.(); } catch { /* best effort */ }
-        throw this.lastIndexedDBError || new Error('IndexedDB unavailable');
-      }
       this._db = db;
       return db;
     } finally {

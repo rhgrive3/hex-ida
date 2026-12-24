@@ -108,6 +108,16 @@ inline bool has_pointer_spelling(const char* type, const char* cls) {
   return has_pointer_spelling_one(type) || has_pointer_spelling_one(cls);
 }
 
+// AUDIT-R2-D-01: a 24-byte struct Block is passed by indirect copy and
+// returned through x8, just like struct Chunk. Generic name hints are a
+// fallback, not a reason to reinterpret an explicit by-value aggregate.
+// Regression: cpp/tests/test_arm64_abi_classifier_native.cpp.
+inline bool is_pointer_type(const TypeDesc& desc, const char* type, const char* cls) {
+  if (desc.is_pointer != TriBool::UNSET) return desc.is_pointer == TriBool::TRUE_VAL;
+  if (desc.is_aggregate == TriBool::TRUE_VAL) return false;
+  return has_pointer_spelling(type, cls);
+}
+
 inline bool has_long_double_spelling(const char* s) {
   if (!s) return false;
   for (size_t i = 0u; s[i] != '\0'; ++i) {
@@ -1070,7 +1080,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
     const char* cls = param.abi_class_hint ? param.abi_class_hint : "";
 
     const AbiClass scalable = check_scalable_class(type, cls);
-    const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+    const bool pointer = is_pointer_type(param, type, cls);
     const bool is_complex = !pointer && has_complex_spelling(type, cls, param.has_layout || param.members != nullptr || param.is_aggregate == TriBool::TRUE_VAL);
     const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
     const uint32_t complex_elem = is_complex ? parse_complex_fp_elem_bits(type, false) : 0u;
@@ -1351,8 +1361,10 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
                                ptr_bits, ptr_bytes, 0u, AbiClass::AGGREGATE_INDIRECT_COPY};
         push_arg(out, a, true);
         stack_offset += u32_max(8u, ptr_bytes);
+        // AUDIT-R2-D-02: an indirect copy in a GP register is not a
+        // stack pointer; mark only the stack spill (native ABI regression).
+        stack_may_contain_ptrs = true;
       }
-      stack_may_contain_ptrs = true;
       continue;
     }
 
@@ -1657,7 +1669,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       continue;
     }
 
-    const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+    const bool pointer = is_pointer_type(param, type, cls);
     const bool is_complex = !pointer && has_complex_spelling(type, cls, param.has_layout || param.members != nullptr || param.is_aggregate == TriBool::TRUE_VAL);
     const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
     const uint32_t complex_elem = is_complex ? parse_complex_fp_elem_bits(type, true) : 0u;
@@ -1928,8 +1940,10 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
                                64u, 8u, 0u, AbiClass::AGGREGATE_INDIRECT_COPY};
         push_arg(out, a, true);
         stack_offset = ptr_off + 8u;
+        // AUDIT-R2-D-02: an indirect copy in a GP register is not a
+        // stack pointer; mark only the stack spill (native ABI regression).
+        stack_may_contain_ptrs = true;
       }
-      stack_may_contain_ptrs = true;
       continue;
     }
 
@@ -2366,7 +2380,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
-  const bool is_ptr = (ret.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+  const bool is_ptr = is_pointer_type(ret, type, cls);
   const bool is_complex = !is_ptr && has_complex_spelling(type, cls, ret.has_layout || ret.members != nullptr || ret.is_aggregate == TriBool::TRUE_VAL);
   if (is_complex && !ret.has_layout && ret.members == nullptr) {
     if (ret.indirect_result || str_eq_ci(cls, "indirect")) {
@@ -2672,8 +2686,8 @@ void classify_darwin_swift_return_impl(
   const char* type = ret.type_name ? ret.type_name : "";
   const char* cls = ret.abi_class_hint ? ret.abi_class_hint : "";
   const bool aggregate_evidence = ret.has_layout || ret.members != nullptr || ret.is_aggregate == TriBool::TRUE_VAL;
-  if (!has_selected_prototype && ret.is_pointer != TriBool::TRUE_VAL &&
-      !has_pointer_spelling(type, cls) && has_complex_spelling(type, cls, aggregate_evidence)) {
+  if (!has_selected_prototype && !is_pointer_type(ret, type, cls) &&
+      has_complex_spelling(type, cls, aggregate_evidence)) {
     // #10047: top-level elementBits or members must not turn a Swift
     // double _Complex function return from v0/v1 into an unproven or GP
     // return. Only a selected prototype supplies the C ABI member layout.

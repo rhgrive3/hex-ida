@@ -1,6 +1,6 @@
-// Regression for #5718: __vectorcall uses a six-slot vector argument bank
-// (xmm0..xmm5). Entry-register classification must recognise xmm4/xmm5 as
-// argument registers instead of delegating to the 4-slot Microsoft x64 bank.
+// Regression for #5718: __vectorcall uses six vector argument slots, with
+// XMM and YMM views. The last two slots must not delegate to the four-slot
+// Microsoft x64 convention.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
@@ -39,19 +39,22 @@ test('#5718 registers outside the vectorcall banks stay incoming state', () => {
 });
 
 
-test('#5718 entry classification matches all six call-side vector slots', () => {
-  const call = classifyMicrosoftVectorcallArguments({
-    callPrototype: {
-      callingConvention: '__vectorcall',
-      args: Array.from({ length: 6 }, (_value, index) => ({ type:'__m128', vector:true, bits:128, index })),
-    },
-  });
-  assert.deepEqual(call.arguments.map((entry) => entry.reg), ['xmm0','xmm1','xmm2','xmm3','xmm4','xmm5']);
-  for (let index = 0; index < 6; index += 1) {
-    assert.deepEqual(
-      MICROSOFT_VECTORCALL_ABI.classifyEntryRegister(call.arguments[index].reg),
-      { kind:'argument', reg:`xmm${index}`, index, abiClass:'fp-or-vector' },
-    );
+test('#5718 entry classification matches all six XMM and YMM call-side slots', () => {
+  for (const [bits, bank] of [[128, 'xmm'], [256, 'ymm']]) {
+    const call = classifyMicrosoftVectorcallArguments({
+      callPrototype: {
+        callingConvention: '__vectorcall',
+        args: Array.from({ length: 6 }, (_value, index) => ({ type:`__m${bits}`, vector:true, bits, index })),
+      },
+    });
+    const expected = Array.from({ length: 6 }, (_value, index) => `${bank}${index}`);
+    assert.deepEqual(call.arguments.map((entry) => entry.reg), expected);
+    for (const [index, reg] of expected.entries()) {
+      assert.deepEqual(
+        MICROSOFT_VECTORCALL_ABI.classifyEntryRegister(reg),
+        { kind:'argument', reg, index, abiClass:'fp-or-vector' },
+      );
+    }
   }
 });
 
@@ -76,8 +79,8 @@ test('#5718 HVA pieces may occupy xmm4 and xmm5', () => {
     { kind:'argument', reg:'xmm5', index:5, abiClass:'fp-or-vector' });
 });
 
-test('#5718 wide physical aliases never mint xmm argument authority', () => {
-  for (const reg of ['ymm4','zmm5']) {
+test('#5718 unsupported wide register views stay incoming state', () => {
+  for (const reg of ['ymm6','ymm7','zmm4','zmm5']) {
     assert.equal(MICROSOFT_VECTORCALL_ABI.classifyEntryRegister(reg).kind, 'incoming-register-state');
   }
 });

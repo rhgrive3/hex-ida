@@ -77,6 +77,8 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
   let indexByAddress = new Map();
   let marked = new Set();
   let primary = null;
+  let keyboardAddress = null;
+  let keyboardRow = null;
   let started = false;
   let destroyed = false;
 
@@ -85,14 +87,22 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
     row.classList.toggle('selected', on);
     row.setAttribute('aria-current', on ? 'true' : 'false');
   };
-  const rowFor = (instruction) => {
+  const rowFor = (instruction, index) => {
     const address = BigInt(instruction.address);
     const row = h('div', 'ui-asm-row mono');
     const mnemonic = String(instruction.mnemonic || '');
     const operands = String(instruction.operands || '');
     row.dataset.address = address.toString();
-    row.setAttribute('role', 'button');
-    row.tabIndex = 0;
+    // G-02: the target button must remain an independent action, not a
+    // focusable descendant of a second button role. See tests/ui/accessibility.mjs.
+    row.setAttribute('role', 'group');
+    row.tabIndex = keyboardAddress === address || (keyboardAddress === null && index === 0) ? 0 : -1;
+    row.addEventListener('focusin', () => {
+      if (keyboardRow && keyboardRow !== row) keyboardRow.tabIndex = -1;
+      keyboardRow = row;
+      keyboardAddress = address;
+      row.tabIndex = 0;
+    });
     const kind = mnemonicClass(mnemonic);
     row.append(h('span', 'asm-addr', hex(address)), h('span', 'asm-mn' + (kind ? ' ' + kind : ''), mnemonic));
     const target = toBig(instruction.callTarget) ?? toBig(instruction.branchTarget);
@@ -121,23 +131,32 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
     row.addEventListener('click', select);
     row.addEventListener('dblclick', () => onOpenCode(address));
     row.addEventListener('keydown', (event) => {
-      if (event.target !== row) return;
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(); return; }
+      if (event.target === row && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        select();
+        return;
+      }
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       event.preventDefault();
-      const index = indexByAddress.get(row.dataset.address) + (event.key === 'ArrowDown' ? 1 : -1);
-      if (index < 0 || index >= instructions.length) return;
-      list.scrollToIndex(index, { align: 'nearest' });
-      list.window.querySelector(`[data-virtual-index="${index}"] .ui-asm-row`)?.focus({ preventScroll: true });
+      focusIndex(index + (event.key === 'ArrowDown' ? 1 : -1));
     });
     paint(row);
     return row;
   };
 
+  function focusIndex(index) {
+    if (!list || index < 0 || index >= instructions.length) return;
+    list.scrollToIndex(index, { align: 'nearest' });
+    list.window.querySelector(`[data-virtual-index="${index}"] .ui-asm-row`)?.focus({ preventScroll: true });
+  }
+
   /** Mark the instructions of the selected line; `reveal` brings the first one into view. */
   function mark(addresses, { reveal = false } = {}) {
-    marked = new Set(addresses.map(String));
-    primary = addresses.length ? BigInt(addresses[0]) : null;
+    // G-03: hexadecimal and BigInt inputs refer to the same rendered address;
+    // skip unparseable entries rather than throwing. See tests/ui/accessibility.mjs.
+    const parsed = addresses.map(toBig).filter(address => address != null);
+    marked = new Set(parsed.map(String));
+    primary = parsed[0] ?? null;
     if (!list) return;
     for (const row of list.window.querySelectorAll('.ui-asm-row')) paint(row);
     const index = primary == null ? undefined : indexByAddress.get(primary.toString());
@@ -173,6 +192,13 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
       body.style.removeProperty('padding-top');
     }
     list = new VirtualList({ items: instructions, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('命令', 'Instructions') });
+    list.root.addEventListener('keydown', (event) => {
+      if (event.target !== list.root || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return;
+      event.preventDefault();
+      // The list itself is an entry point even when scrolling unmounted the
+      // previously focused row. Start from its current virtual window.
+      focusIndex(list.first);
+    });
     body.replaceChildren(list.root);
     mark([...marked], { reveal: first == null });
     if (first != null) list.scrollToIndex(first, { align: 'nearest' });

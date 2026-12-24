@@ -2,6 +2,7 @@
  * Objective-C / Swift 5 metadata WASM scanner with 100% parity JS fallback.
  */
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -56,6 +57,7 @@ function resolveWasmExports(opts, requiredFnName, metricTag) {
   }
   const hasRequired = (ex) => Boolean(
     ex
+    && !isRetiredEngine(ex)
     && ex.memory
     && typeof ex[requiredFnName] === 'function'
     && typeof ex.hex_engine_scratch_alloc === 'function'
@@ -210,8 +212,7 @@ function scanObjcPtrChunkJs(chunk, chunkStart, imageBase, inFlags, maxOut) {
 function scanObjcPtrChunkWasm(ex, chunk, chunkStart, imageBaseLo, imageBaseHi, inFlags, maxOut) {
   const len = chunk.length;
   if (len < 8 || maxOut <= 0) return [];
-  ex.hex_engine_scratch_reset();
-  try {
+  return withScannerScratch(ex, 'objc_ptr_scanner', () => {
     const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(maxOut * PTR_RECORD_BYTES) >>> 0;
     if (!inPtr || !outPtr) {
@@ -245,9 +246,7 @@ function scanObjcPtrChunkWasm(ex, chunk, chunkStart, imageBaseLo, imageBaseHi, i
       };
     }
     return out;
-  } finally {
-    ex.hex_engine_scratch_reset();
-  }
+  });
 }
 
 export function scanObjcPtrList(bytes, opts = {}) {
@@ -320,8 +319,8 @@ export function scanObjcPtrList(bytes, opts = {}) {
       ));
       recordWasmCall('objc_ptr_scanner');
       return { entries, engine: 'wasm', truncated };
-    } catch (err) {
-      recordFallback('objc_ptr_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('objc_ptr_scanner:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('objc_ptr_scanner', 'scan');
@@ -371,8 +370,7 @@ function scanSwift5Rel32ChunkJs(chunk, chunkStart, chunkSecVa, inFlags, maxOut) 
 function scanSwift5Rel32ChunkWasm(ex, chunk, chunkStart, chunkSecVa, inFlags, maxOut) {
   const len = chunk.length;
   if (len < 4 || maxOut <= 0) return [];
-  ex.hex_engine_scratch_reset();
-  try {
+  return withScannerScratch(ex, 'swift5_rel32_scanner', () => {
     const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(maxOut * REL32_RECORD_BYTES) >>> 0;
     if (!inPtr || !outPtr) {
@@ -407,9 +405,7 @@ function scanSwift5Rel32ChunkWasm(ex, chunk, chunkStart, chunkSecVa, inFlags, ma
       };
     }
     return out;
-  } finally {
-    ex.hex_engine_scratch_reset();
-  }
+  });
 }
 
 export function scanSwift5Rel32List(bytes, opts = {}) {
@@ -473,8 +469,8 @@ export function scanSwift5Rel32List(bytes, opts = {}) {
       ));
       recordWasmCall('swift5_rel32_scanner');
       return { entries, engine: 'wasm', truncated };
-    } catch (err) {
-      recordFallback('swift5_rel32_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('swift5_rel32_scanner:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('swift5_rel32_scanner', 'scan');
@@ -559,8 +555,7 @@ function scanSwift5FieldMdChunkJs(chunk, baseOffset, chunkSecVa, maxOut) {
 function scanSwift5FieldMdChunkWasm(ex, chunk, baseOffset, chunkSecVa, maxOut) {
   const len = chunk.length;
   if (len < 16 || maxOut <= 0) return { descriptors: [], consumed: 0 };
-  ex.hex_engine_scratch_reset();
-  try {
+  return withScannerScratch(ex, 'swift5_fieldmd_scanner', () => {
     const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(maxOut * FIELDMD_RECORD_BYTES) >>> 0;
     const consumedPtr = ex.hex_engine_scratch_alloc(4) >>> 0;
@@ -607,9 +602,7 @@ function scanSwift5FieldMdChunkWasm(ex, chunk, baseOffset, chunkSecVa, maxOut) {
       };
     }
     return { descriptors, consumed };
-  } finally {
-    ex.hex_engine_scratch_reset();
-  }
+  });
 }
 
 export function scanSwift5FieldMd(bytes, opts = {}) {
@@ -696,8 +689,8 @@ export function scanSwift5FieldMd(bytes, opts = {}) {
       );
       recordWasmCall('swift5_fieldmd_scanner');
       return { descriptors, consumedBytes, engine: 'wasm', truncated };
-    } catch (err) {
-      recordFallback('swift5_fieldmd_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('swift5_fieldmd_scanner:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('swift5_fieldmd_scanner', 'scan');

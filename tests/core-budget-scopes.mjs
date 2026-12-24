@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { ResourceBudget, BudgetExceededError, RESOURCE_BUDGET_CONTRACT_VERSION } from "../js/core/budgets/index.js";
+import { createSchedulerBudget } from "../js/core/budgets/scheduler-budget.js";
+import { ScopedAnalysisWork } from "../js/core/budgets/scoped-work.js";
 
 console.log("Testing ResourceBudget composable scopes...");
 
@@ -221,6 +223,57 @@ console.log("Testing ResourceBudget composable scopes...");
   assert.equal(child.used.workUnits || 0, 0);
   assert.equal(root.used.workUnits || 0, 0);
   console.log("  ok #4603 consume preflight checks ancestor cancellation");
+}
+
+// R2-H-01: finished scopes detach without refunding work or leaving a
+// writable stale handle. Reusing the name must not alias the old scope.
+{
+  const root = new ResourceBudget({ residentBytes: 64 });
+  const ended = root.scope("request", { residentBytes: 64 });
+  const nested = ended.scope("decode");
+  nested.consume("residentBytes", 32);
+  assert.equal(ended.dispose(), true);
+  assert.equal(ended.dispose(), false);
+  assert.equal(root.children.size, 0);
+  assert.equal(ended.parent, null);
+  assert.equal(nested.parent, null);
+  assert.equal(ended.snapshot().used.residentBytes, 32);
+  assert.equal(root.remaining("residentBytes"), 32);
+  assert.equal(ended.remaining("residentBytes"), 0);
+  assert.throws(() => nested.consume("residentBytes", 1), /budget-scope-disposed/);
+  assert.throws(() => nested.scope("late"), /budget-scope-disposed/);
+  const next = root.scope("request");
+  ended.dispose();
+  assert.equal(root.children.get("request"), next);
+  assert.throws(() => next.consume("residentBytes", 33), BudgetExceededError);
+  assert.equal(root.snapshot().used.residentBytes, 32);
+  console.log("  ok R2-H-01 closed subtree cannot spend or refund ancestor usage");
+}
+
+{
+  const root = new ResourceBudget({ workUnits: 8 });
+  const scheduler = createSchedulerBudget(root, {}, new AbortController().signal);
+  const scope = scheduler.scope("worker");
+  const directChild = new ResourceBudget({}, { parent: scope, name: "nested" });
+  directChild.consume("workUnits", 1);
+  assert.equal(scope.dispose(), true);
+  assert.equal(root.children.size, 0);
+  assert.equal(root.snapshot().used.workUnits, 1);
+  assert.throws(() => scope.consume("workUnits", 1), /budget-scope-disposed/);
+  assert.throws(() => directChild.consume("workUnits", 1), /budget-scope-disposed/);
+  console.log("  ok R2-H-01 scheduler proxy releases scope without disposing borrowed root");
+}
+
+{
+  const root = new ResourceBudget({ workUnits: 8 });
+  const work = new ScopedAnalysisWork({ parentBudget: root });
+  try { work.charge("workUnits", 2); }
+  finally { work.dispose(); }
+  assert.equal(root.children.size, 0);
+  assert.equal(root.used.workUnits, 2);
+  assert.throws(() => work.charge("workUnits", 1, { allowStopped: true }), /query-work-disposed/);
+  assert.equal(root.used.workUnits, 2);
+  console.log("  ok R2-H-01 stopped receipt cannot charge a disposed operation");
 }
 
 console.log("All core budget scope tests PASS!");

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { ProposalStore } from '../js/ai/proposals.js';
 import { AIRuntime } from '../js/ai/runtime.js';
 
 function stubEvidence() {
@@ -58,4 +59,27 @@ test('#8923 canonical string IDs still reach applied', async () => {
     approvalToken, currentState: null, apply: async () => {},
   });
   assert.equal(result.status, 'applied');
+});
+
+
+test('R1-J-07: proposal persistence round-trips admitted regexps and refuses oversized patterns', () => {
+  const evidenceStore = stubEvidence();
+  const ordinaryPattern = /Sample[0-9]+/giy;
+  ordinaryPattern.lastIndex = 4;
+  const create = (store, pattern, id) => store.create({
+    id, kind: 'comment', target: { address: '0x1000', pattern },
+    before: null, after: 'sample', evidenceIds: ['ev-1'],
+  });
+  const original = new ProposalStore({ evidenceStore });
+  create(original, ordinaryPattern, 'regex-ordinary');
+  create(original, new RegExp('a'.repeat(4096)), 'regex-boundary');
+  const archived = JSON.parse(JSON.stringify(original.persistedActions()));
+  const resumed = new ProposalStore({ evidenceStore }).restorePersistedPending(archived);
+  assert.equal(resumed.records.size, 2);
+  assert.deepEqual(resumed.persistedActions().map((p) => p.executionPayload), archived.map((p) => p.executionPayload));
+  assert.match(archived[0].executionPayload, /"regexp",\d+,"Sample\[0-9\]\+","giy",4/);
+
+  // A benign long literal search pattern, not an expensive match expression.
+  assert.throws(() => create(original, new RegExp('a'.repeat(4097)), 'regex-too-long'),
+    (error) => error.type === 'tool_failed' && /pattern length/.test(error.message));
 });
