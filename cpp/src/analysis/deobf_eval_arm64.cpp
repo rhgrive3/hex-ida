@@ -131,14 +131,25 @@ void propagate_written_regs(uint32_t insn, uint32_t& written_mask) {
     }
     return;
   }
-  // ADD/SUB immediate, Logical immediate, SBFM/UBFM, Data Processing 1-src (RBIT/REV/CLZ)
+  // ADD/SUB immediate, Logical immediate, SBFM/BFM/UBFM, Data Processing 1-src (RBIT/REV/CLZ)
   if ((insn & 0x1F800000u) == 0x11000000u ||
       (insn & 0x1F800000u) == 0x12000000u ||
       (insn & 0x1F800000u) == 0x13000000u ||
       (insn & 0x7FFF0000u) == 0x5AC00000u) {
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
-    set_reg_init(written_mask, rd, is_src_init(written_mask, rn));
+    const bool rn_ok = is_src_init(written_mask, rn);
+    if ((insn & 0x1F800000u) == 0x13000000u) {
+      const uint32_t opc = (insn >> 29) & 3u;
+      if (opc == 3u) {  // Unallocated bitfield encoding: fail closed.
+        set_reg_init(written_mask, rd, false);
+        return;
+      }
+      // BFM (opc == 1) preserves unmodified bits of Rd, so Rd must also be initialized.
+      set_reg_init(written_mask, rd, opc == 1u ? (rn_ok && is_src_init(written_mask, rd)) : rn_ok);
+      return;
+    }
+    set_reg_init(written_mask, rd, rn_ok);
     return;
   }
   // ADD/SUB shifted reg, Logical shifted reg, CSEL, Data Processing 2-src (UDIV/SDIV/LSLV..), EXTR
@@ -838,7 +849,7 @@ HexStatus hex_deobf_eval_opaque_branch(
   uint32_t taken = 0u;
   uint32_t last_fault = HEX_ARM64_FAULT_NONE;
 
-  static HexArm64EmuState emu;
+  HexArm64EmuState emu{};
   struct EmuReleaseGuard {
     const HexArm64EmuState* s;
     ~EmuReleaseGuard() { (void)hex_arm64_emu_release(s); }
@@ -938,7 +949,7 @@ HexStatus hex_deobf_resolve_indirect_target(
   out_result->branch_va = 0ULL;
   out_result->target_va = 0ULL;
 
-  static HexArm64EmuState emu;
+  HexArm64EmuState emu{};
   struct EmuReleaseGuard {
     const HexArm64EmuState* s;
     ~EmuReleaseGuard() { (void)hex_arm64_emu_release(s); }

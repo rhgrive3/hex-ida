@@ -304,6 +304,16 @@ test('MBA: inspectMbaDag classifies arithmetic nested inside bitwise ops as non-
   const proof = verifyMbaEquiv(nl2, { op: 'xor', width: 64, a: { op: 'add', width: 64, a: x, b: { op: 'const', value: 1n, width: 64 } }, b: y });
   assert.equal(proof.proved, true);
   assert.equal(proof.layer1LinearTheorem, false);
+
+  // R2-C-03: strictProof: false must NOT claim proved: true for non-identical non-linear DAGs
+  const xp1 = { op: 'add', width: 64, a: x, b: { op: 'const', value: 1n, width: 64 } };
+  const nl2Alt = { op: 'sub', width: 64, a: { op: 'or', width: 64, a: xp1, b: y }, b: { op: 'and', width: 64, a: xp1, b: y } };
+  const empiricalOnly = verifyMbaEquiv(nl2, nl2Alt, { strictProof: false });
+  assert.equal(empiricalOnly.proved, false);
+  assert.equal(empiricalOnly.empiricalChecksPassed, true);
+  assert.equal(empiricalOnly.reason, 'empirical_only_not_proved');
+  assert.equal(empiricalOnly.layer1LinearTheorem, false);
+  assert.equal(empiricalOnly.structurallyEqual, false);
 });
 
 test('MBA: evalMbaDag handles prototype keys safely and validates evalWidth', () => {
