@@ -125,6 +125,15 @@ test('REG-PINPOINT-VERIFY: only compatible ARM64 candidate queries use the byte 
     assert.equal(canVerifyPinpointWithWasm(app(arch)),false);
   }
   assert.equal(canVerifyPinpointWithWasm(app('arm64',2)),false);
+  // ELF EM_AARCH64 has architecture arm64 even for ELFCLASS32.
+  for (const evidence of [{bits:32},{abi:'aapcs64-ilp32'},{dataModel:'ilp32'},
+    {pointerBits:32},{pointerBytes:4},{pointerWidth:4},{pointerSize:4},
+    {metadata:{pointerBits:32}},{architecture:'arm64_32'}]) {
+    const capability={fixedInstructionSize:4,...evidence};
+    const elf={...app('arm64'),store:{get:key=>({architecture:'arm64',capability})[key]}};
+    assert.equal(canVerifyPinpointWithWasm(elf),false,JSON.stringify(evidence));
+  }
+  assert.equal(canVerifyPinpointWithWasm({...app('arm64'),currentSlice:()=>({info:{bits:32}})}),false);
   assert.equal(canVerifyPinpointWithWasm({...app('arm64'),backend:{}}),false);
   const old=globalThis.HEX_ENGINE;
   try {
@@ -134,6 +143,16 @@ test('REG-PINPOINT-VERIFY: only compatible ARM64 candidate queries use the byte 
     if (old===undefined) delete globalThis.HEX_ENGINE;
     else globalThis.HEX_ENGINE=old;
   }
+});
+
+test('REG-PINPOINT-VERIFY: an ILP32 automatic request never reads through the LP64 verifier',async()=>{
+  const app={store:{get:key=>({canDisassemble:true,architecture:'arm64',
+    capability:{architecture:'arm64',fixedInstructionSize:4,bits:32}})[key]},
+    backend:{fetchChunk:()=>assert.fail('must reject before fetching')}};
+  const analyze=makePinpointAnalyzer(app,{id:'code',vmAddr:base,size:4n},null,
+    ()=>assert.fail('must not retry in JS'),{autoVerify:true,useWorker:false});
+  try { assert.equal(await analyze(base,base+4n),null); }
+  finally { analyze.dispose(); }
 });
 
 test('REG-AUTO-VERIFY byte-derived helper targets, cross-chunk row ownership and worker-free execution',async()=>{

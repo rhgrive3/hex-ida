@@ -1,7 +1,7 @@
 import { isWasmEngineAvailable } from '../core/hex-engine-bridge.js';
 import { autoCallTargets, verifyAutoRows } from '../analysis/auto-verify-wasm.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../analyze.js';
+import { analyzeFunctionCached, resolvePointerBytes, supportsArm64SemanticAnalysis } from '../analyze.js';
 import { CHUNK_ROWS } from '../backend.js';
 
 const DEFAULT_PER_FUNCTION_BUDGET_MS = 1500;
@@ -113,13 +113,32 @@ function isLegacyArm64Candidate(app, arch = activeArchitecture(app)) {
   return true;
 }
 
-// REG-PINPOINT-VERIFY: the candidate sheet repeated full JS analysis for
-// every ranked routine. Only use the byte verifier for supported LP64 rows,
-// never for a different architecture, ILP32, or explicit manual JS mode.
-export function canVerifyPinpointWithWasm(app) {
+// REG-PINPOINT-VERIFY: EM_AARCH64 in ELFCLASS32 still has four-byte
+// instructions and the name "arm64". Never feed its addresses into a
+// verifier built for LP64, even if a second metadata source claims LP64.
+function supportsPinpointVerifier(app) {
   const arch = activeArchitecture(app);
-  return (arch === 'arm64' || arch === 'arm64e') && isLegacyArm64Candidate(app, arch)
-    && typeof app?.backend?.fetchChunk === 'function' && isWasmEngineAvailable();
+  if (!isLegacyArm64Candidate(app, arch) || resolvePointerBytes(arch) !== 8) return false;
+  const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
+  for (const source of [storeValue(app, 'capability'), slice?.capability, slice?.info, slice]) {
+    for (const meta of [source, source?.metadata]) {
+      if (!meta) continue;
+      if ((meta.bits != null && meta.bits !== 64) ||
+          (meta.pointerSize != null && meta.pointerSize !== 8) ||
+          (meta.fixedInstructionSize != null && meta.fixedInstructionSize !== 4) ||
+          meta.ilp32 === true || /ilp32/i.test(meta.abi ?? '') || /ilp32/i.test(meta.dataModel ?? '')) return false;
+      if (resolvePointerBytes({
+        architecture: meta.architecture ?? meta.arch ?? arch, pointerWidth: meta.pointerWidth,
+        pointerBytes: meta.pointerBytes, pointerBits: meta.pointerBits,
+      }) !== 8) return false;
+    }
+  }
+  return true;
+}
+
+export function canVerifyPinpointWithWasm(app) {
+  return supportsPinpointVerifier(app) && typeof app?.backend?.fetchChunk === 'function'
+    && isWasmEngineAvailable();
 }
 
 function analysisRegionFor(app, addr, fallbackRegion) {
@@ -625,6 +644,7 @@ export function makePinpointAnalyzer(
       }
 
       const autoVerify = runtimeOptions?.autoVerify === true || options?.autoVerify === true;
+      if (autoVerify && !supportsPinpointVerifier(app)) return null;
       const shouldUseWorker = !!workerClient && !bootFailed
         && options?.useWorker !== false
         && (options?.rows != null || typeof app?.backend?.fetchChunk === 'function');
