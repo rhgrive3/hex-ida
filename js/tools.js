@@ -1,7 +1,8 @@
+import { prettyName } from './ui/symbol-label.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, noteBox } from './ui.js';
 import { addrHex } from './format.js';
-import { isMangled, shortName, readableName } from './rtti.js';
+import { isMangled, readableName } from './rtti.js';
 import { pick } from './i18n.js';
 
 let _toolsBasePromise = null;
@@ -116,10 +117,7 @@ export function parseDebuggerArgument(value) {
   catch { return { ok: false, value: null, error: pick('整数として読み取れません。', 'Could not parse as an integer.') }; }
 }
 
-export function prettyName(name) {
-  if (!name) return name;
-  return isMangled(name) ? shortName(name) : name;
-}
+export { prettyName };
 
 export function fullName(name) {
   if (!name) return name;

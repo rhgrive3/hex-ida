@@ -55,6 +55,7 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
   closeBtn.title = closeLabel;
   head.append(h('strong', null, text('アセンブリ', 'Assembly')), openBtn, closeBtn);
   const body = h('div', 'ui-asm-body');
+  body.append(h('p', 'ui-hint', text('読み込み中…', 'Loading…')));
   root.append(head, body);
 
   let list = null;
@@ -147,7 +148,11 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
   };
 
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
-    if (!started && root.offsetWidth > 0) void start();
+    if (destroyed || started || root.offsetWidth <= 0) return;
+    // This observer only gates the first load. Stop before replacing the
+    // placeholder so the new list cannot trigger another size notification.
+    observer.disconnect();
+    void start();
   }) : null;
   observer?.observe(root);
 

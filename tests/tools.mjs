@@ -215,8 +215,8 @@ async function main() {
     check('確からしさを星で見せる', /★/.test(text));
 
     /* ── デバッガ ── */
-    console.log('\n実行してみる');
-    ok = await openTool(page, '実行してみる');
+    console.log('\nデバッガ');
+    ok = await openTool(page, 'デバッガ');
     text = ok ? await sheetOf(page).innerText() : '';
     check('デバッガの画面が開く', ok && /レジスタ/.test(text));
     const runBtn = page.locator('#overlays .sheet button', { hasText: '最後まで走らせる' }).first();
@@ -239,13 +239,13 @@ async function main() {
     } else check('ブレークポイントを置ける', false, '入力欄が無い');
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'debugger.png') });
 
-    /* ── 外とのつながり ── */
-    console.log('\n外とのつながり');
-    ok = await openTool(page, '外とのつながり');
+    /* ── 外部API ── */
+    console.log('\n外部API');
+    ok = await openTool(page, '外部API');
     await page.waitForTimeout(1500);
     text = ok ? await sheetOf(page).innerText() : '';
-    check('借りている関数が並ぶ', ok && /借りている関数 \d+ 個/.test(text),
-      (text.match(/借りている関数 \d+ 個/) || [''])[0]);
+    check('外部APIが並ぶ', ok && /外部API \d+ 個/.test(text),
+      (text.match(/外部API \d+ 個/) || [''])[0]);
     const dylibTab = page.locator('#overlays .sheet button', { hasText: 'ライブラリ' }).first();
     if (await dylibTab.count()) {
       await dylibTab.click();

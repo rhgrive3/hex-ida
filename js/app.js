@@ -3083,6 +3083,11 @@ export class App {
     }
   }
 
+  retryIndexing() {
+    if (!this.store.get('fileInfo') || this.store.get('fileLoading')) return;
+    this._startV6AutoAnalysis(this.backend.gen, this.store.get('sliceIndex'));
+  }
+
   getAutoAnalysisState() {
     return this.v6Workbench?.getAutoAnalysisState?.() ?? null;
   }

@@ -1,3 +1,4 @@
+import { prettyName } from './ui/symbol-label.js';
 /*
  * 解析ツール一式の画面。
  *
@@ -11,10 +12,10 @@
  *   構造体          … オブジェクトの中身の並びを組み立てる
  *   C++ クラス      … vtable と RTTI からクラスを取り出す
  *   名前とメモ      … 自分で名前を付けて覚えておく
- *   外とのつながり  … インポート・エクスポート・ライブラリ
+ *   外部API  … インポート・エクスポート・ライブラリ
  *   グローバル変数  … どこからでも触れる置き場
  *   パッチ          … 命令を書き換えて試す
- *   実行してみる    … 1 命令ずつ動かす（エミュレータ）
+ *   デバッガ    … 1 命令ずつ動かす（エミュレータ）
  *   スクリプト      … 同じ作業をまとめて自動化する
  *   プラグイン      … 自分で機能を足す
  *   Unity           … global-metadata.dat から C# の名前を戻す
@@ -319,7 +320,7 @@ export function showTools(app) {
     pick('[x0, #0x20] のような使い方から、オブジェクトの中身の並びを起こします。触られていない場所は空きのままです。',
       'Reconstruct object fields from offset accesses such as [x0, #0x20]. Unaccessed gaps stay unknown.'),
     withFn((a) => showStructRecover(app, a)));
-  item(FACT, pick('実行してみる（1 命令ずつ・デバッガ）', 'Emulate / Debugger (step by step)'),
+  item(FACT, pick('デバッガ（1命令ずつ実行）', 'Emulate / Debugger (step by step)'),
     pick('命令のとおりに動かして、レジスタとメモリの変化を見ます。実機は使いません。',
       'Step through instructions in the browser emulator to inspect registers and memory.'),
     withFn((a) => showDebugger(app, a)));
@@ -333,8 +334,8 @@ export function showTools(app) {
   const whole = list();
   whole.append(groupRow(pick('ファイル全体を調べる', 'Inspect whole binary')));
   const item2 = rowIn(whole);
-  item2(FACT, pick('外とのつながり（インポート / ライブラリ）', 'External linkage (imports / libraries)'),
-    pick('リンカの表をそのまま読んだものです。借りている関数から、アプリの性格が見えます。',
+  item2(FACT, pick('外部API（インポート / ライブラリ）', 'External linkage (imports / libraries)'),
+    pick('外部API、公開シンボル、ライブラリを表示します。',
       'Read linker tables directly to see imported APIs and linked libraries.'),
     () => showLinkage(app));
   item2(FACT, pick('グローバル変数', 'Global variables'),
@@ -879,6 +880,7 @@ export async function showTypes(app, addr) {
     for (const a of types.args) {
       const custom = app.notes.typeOf(addr, 'a' + a.index);
       args.append(tapRow((custom || a.type) + '  a' + (a.index + 1), {
+        mono: true,
         sub: 'レジスタ ' + a.reg + '  ·  ' + typeJa(custom || a.type) +
           (a.why.length ? '\n根拠: ' + a.why.map((w) => w.why).join(' / ') : '') +
           (custom ? '\n（自分で決めた型）' : ''),
@@ -892,6 +894,7 @@ export async function showTypes(app, addr) {
     ret.append(groupRow('返しているもの（戻り値）'));
     const rt = app.notes.typeOf(addr, 'ret') || types.ret.type;
     ret.append(tapRow(rt, {
+        mono: true,
       sub: typeJa(rt) + (types.ret.why.length ? '\n根拠: ' + types.ret.why.map((w) => w.why).join(' / ') : ''),
       right: confidenceMark(types.ret.conf),
       onTap: () => pickType(app, addr, 'ret', rt, render),
@@ -904,6 +907,7 @@ export async function showTypes(app, addr) {
     for (const l of types.locals.slice(0, 60)) {
       const custom = app.notes.typeOf(addr, l.slot);
       locals.append(tapRow((custom || l.type) + '  var_' + Math.abs(l.offset).toString(16).toUpperCase(), {
+        mono: true,
         sub: l.slot + '  ·  ' + typeJa(custom || l.type) +
           (l.why.length ? '\n' + l.why.map((w) => w.why).join(' / ') : ''),
         right: confidenceMark(l.conf),
@@ -1193,13 +1197,13 @@ async function showVtable(app, cls) {
 }
 
 /* ══════════════════════════════════════════════════════════
-   外とのつながり
+   外部API
    ══════════════════════════════════════════════════════════ */
 
 export async function showLinkage(app) {
   const snap = captureAppEpoch(app);
   const controller = new AbortController();
-  const sheet = new Sheet(pick('外とのつながり', 'External Linkage'), { onClose:() => controller.abort('linkage-sheet-closed') });
+  const sheet = new Sheet(pick('外部API', 'External Linkage'), { onClose:() => controller.abort('linkage-sheet-closed') });
   sheet.body.append(el('div', 'hint',
     'アプリ単体では画面も出せません。iOS が用意したライブラリを借りて動いています。\n' +
     '何を借りているかを見るだけで、アプリが何をするものかが半分わかります。'));
@@ -1216,8 +1220,8 @@ export async function showLinkage(app) {
     imports: () => {
       body.replaceChildren();
       body.append(el('div', 'hint', usageComplete
-        ? `借りている関数 ${imports.length} 個。呼ばれている回数の多い順です。`
-        : `借りている関数 ${imports.length} 個。呼び出し回数は解析中です。`));
+        ? `外部API ${imports.length} 個。呼ばれている回数の多い順です。`
+        : `外部API ${imports.length} 個。呼び出し回数は解析中です。`));
       for (const g of groups) {
         body.append(disclosure(g.name + '（' + g.items.length + '）', {
           build: (into) => {
@@ -1239,7 +1243,7 @@ export async function showLinkage(app) {
       body.replaceChildren();
       const ex = exportList(app.symbols);
       body.append(el('div', 'hint',
-        '外へ公開している名前 ' + ex.length + ' 個。\n' +
+        '外へ公開シンボル ' + ex.length + ' 個。\n' +
         'アプリ本体では少なめですが、.framework を開いたときは「使える API の一覧」になります。'));
       const l = list();
       for (const e of ex.slice(0, 400)) {
@@ -1266,13 +1270,14 @@ export async function showLinkage(app) {
   };
 
   let current = 'imports';
-  for (const [key, label] of [['imports', '借りている関数'], ['exports', '公開している名前'], ['dylibs', 'ライブラリ']]) {
-    tabs.append(button(label, 'chip' + (key === current ? ' on' : ''), (e) => {
+  for (const [key, label] of [['imports', '外部API'], ['exports', '公開シンボル'], ['dylibs', 'ライブラリ']]) {
+    const tab = button(label, 'chip', (e) => {
       current = key;
-      for (const c of tabs.children) c.classList.remove('on');
-      e.currentTarget.classList.add('on');
+      for (const c of tabs.children) c.setAttribute('aria-pressed', String(c === e.currentTarget));
       views[key]();
-    }));
+    });
+    tab.setAttribute('aria-pressed', String(key === current));
+    tabs.append(tab);
   }
   sheet.body.append(tabs, body);
   views.imports();
@@ -1888,7 +1893,7 @@ async function instructionAt(app, addr) {
   try {
     const e = await app.backend.fetchChunk(region.id, chunk, true);
     const k = row - chunk * 1024;
-    return { mnemonic: e.mn ? e.mn[k] : '', operands: e.ops ? e.ops[k] : '', address: addr };
+    return { mnemonic: e.mn ? e.mn[k] : '', operands: e.ops ? e.ops[k] : '', address: addr, bytes: e.bytes?.slice(k * 4, k * 4 + 4) };
   } catch { return null; }
 }
 
@@ -1931,12 +1936,13 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   // The viewer shows patched text on patched rows; the editor always starts
   // from the original instruction so "before" stays truthful.
   const safeInstructionAt = (at) => instructionAt(app, at).catch(() => null);
-  const insn = (activePatch ? await safeInstructionAt(addr) : null) || insnArg || await safeInstructionAt(addr);
+  const original = activePatch || !insnArg?.bytes ? await safeInstructionAt(addr) : null;
+  const insn = activePatch ? original || insnArg : insnArg || original;
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
   const fnRange = app.symbols?.functionAt?.(addr);
-  const fnLabel = app.symbols?.label?.(addr) || null;
-  sheet.body.append(el('div', 'hint patch-where', addrHex(addr) + (fnLabel ? '  ·  ' + fnLabel : '') + pick('  ·  ファイルの中では +0x', '  ·  file +0x') + fileOffset.toString(16)));
+  const fnLabel = prettyName(app.symbols?.label?.(addr)) || null;
+  sheet.body.append(el('div', 'hint mono patch-where', addrHex(addr) + (fnLabel ? '  ·  ' + fnLabel : '') + pick('  ·  ファイル +0x', '  ·  file +0x') + fileOffset.toString(16)));
   if (insn) {
     const b = block(pick('いまの命令', 'Current instruction'));
     b.append(el('div', 'bigval mono', (insn.mnemonic + ' ' + insn.operands).trim()));
@@ -1980,7 +1986,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   }
 
   /* 自分で書く — 打つそばから組み立てて、前 → 後 を見せる */
-  sheet.body.append(heading(pick('自分で書く（その場で組み立て）', 'Assemble (live)')));
+  sheet.body.append(heading(pick('命令を入力', 'Assemble (live)')));
   const preferHex = !asmSupported || options?.mode === 'hex' || (!options?.mode && app?.viewer?.mode === 'hex');
   let mode = activePatch && typeof activePatch.text === 'string' && isHexBytes(activePatch.text) && !activePatch.source ? 'hex' : (preferHex ? 'hex' : 'asm');
   const modeBar = el('div', 'chips patch-mode');
@@ -2004,7 +2010,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   sheet.body.append(syntaxBox, status, preview, warnBox);
 
   const actions = el('div', 'chips patch-actions');
-  const applyBtn = button(pick('適用する（Enter）', 'Apply (Enter)'), 'chip strong', () => applyEditor());
+  const applyBtn = button(pick('適用する', 'Apply'), 'chip strong', () => applyEditor());
   const resetBtn = button(pick('元の命令に戻す', 'Reset to original'), 'chip', () => {
     src.value = mode === 'hex' ? '' : editorSeedText(insn, null);
     refresh();
@@ -2016,12 +2022,13 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   // One-tap list sits right under the editor: the live preview stays in view
   // for typing, and the common edits are one scroll away for beginners.
   sheet.body.append(l);
-  sheet.body.append(el('div', 'hint', pick(
-    'Enter で登録、Shift+Enter で改行。「;」で区切っても複数命令を書けます。// から後ろはメモとして無視します。\n' +
-    '飛び先は 0x… のアドレスか、関数名（例: bl _strlen）で書けます。大きな値の mov は自動で movz + movk に分けます。',
-    'Enter stages the patch, Shift+Enter adds a line. Separate instructions with ";" or new lines; text after // is ignored.\n' +
-    'Branch targets may be 0x… addresses or symbol names (e.g. bl _strlen). Large mov constants expand to movz + movk automatically.',
+  const patchHelp = el('div', 'hint');
+  patchHelp.append(el('span', 'inline-patch-keys', pick('Enter で適用、Shift+Enter で改行。', 'Enter applies the patch. Shift+Enter adds a line. ')));
+  patchHelp.append(el('span', null, pick(
+    '命令は改行か「;」で区切ります。// 以降はコメントです。飛び先にはアドレスか関数名を指定できます。',
+    'Separate instructions with new lines or a semicolon. // starts a comment. Use an address or symbol name for a branch target.',
   )));
+  sheet.body.append(patchHelp);
   if (asmSupported) sheet.body.append(disclosure(pick('書ける命令の一覧', 'Supported instructions'), /** @type {any} */ ({
     build: (body) => {
       body.append(para(ARM64_PATCH_MNEMONICS.join('  '), 'mono'));
@@ -2035,18 +2042,19 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
 
   const resolveSymbol = symbolResolver(app);
 
-  const originals = [];
+  // Seed before rendering. An async loader with nothing to await used to
+  // re-enter refresh() and append the same preview twice (REG-UI-10172-PATCH).
+  const originals = insn ? [original || insn] : [];
   let originalsFetching = false;
   const ensureOriginals = async (count) => {
-    if (originalsFetching || originals.length >= count) return;
+    if (originalsFetching || originals.length >= Math.min(64, count)) return;
     originalsFetching = true;
     try {
-      if (!originals.length && insn) originals.push({ mnemonic: insn.mnemonic, operands: insn.operands });
       while (originals.length < count && originals.length < 64) {
         const at = addr + BigInt(originals.length * 4);
         const next = await safeInstructionAt(at);
         if (!isAppEpochCurrent(app, snap, sheet)) return;
-        originals.push(next ? { mnemonic: next.mnemonic, operands: next.operands } : null);
+        originals.push(next);
       }
     } finally {
       originalsFetching = false;
@@ -2085,6 +2093,14 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
       : pick(`${candidate.bytes.length} バイト`, `${candidate.bytes.length} byte${candidate.bytes.length === 1 ? '' : 's'}`);
     if (originals.length < n) ensureOriginals(n);
     const plan = planPatchPreview({ addr, bytes: candidate.bytes, lines: candidate.lines, originals, availableBytes, functionEnd: fnRange?.end ?? null });
+    if (!activePatch && plan.rows.length && plan.rows.every(row => row.unchanged)) {
+      applyBtn.disabled = true;
+      status.textContent = pick('変更はありません。', 'No changes.');
+      for (const w of plan.warnings) {
+        if (w.level !== 'info') warnBox.append(el('div', 'patch-warn ' + w.level, w.text));
+      }
+      return;
+    }
     const head = el('div', 'patch-row patch-row-head');
     head.append(el('span', 'patch-addr', pick('アドレス', 'Address')), el('span', 'patch-before', pick('前', 'Before')), el('span', 'patch-after', pick('後', 'After')), el('span', 'patch-hex', pick('バイト', 'Bytes')));
     preview.append(head);
@@ -2130,7 +2146,10 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   src.addEventListener('click', () => renderSyntax());
   src.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); applyEditor(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !globalThis.matchMedia?.('(pointer: coarse)')?.matches) {
+      e.preventDefault();
+      if (!applyBtn.disabled) applyEditor();
+    }
   });
   refresh();
 
@@ -2337,7 +2356,7 @@ async function savePatched(app) {
 }
 
 /* ══════════════════════════════════════════════════════════
-   実行してみる（デバッガ）
+   デバッガ
    ══════════════════════════════════════════════════════════ */
 
 export function showDebugger(app, addr) {
@@ -2351,7 +2370,7 @@ export function showDebugger(app, addr) {
     if (activeRun && !activeRun.signal.aborted) activeRun.abort(reason);
     activeRun = null;
   };
-  const sheet = new Sheet(pick('実行してみる', 'Emulate / Debugger'), { onClose:() => abortRun('debugger-sheet-closed') });
+  const sheet = new Sheet(pick('デバッガ', 'Emulate / Debugger'), { onClose:() => abortRun('debugger-sheet-closed') });
   const stagedPatchCount = () => (app?.patches?.size || 0);
   let applyPatches = stagedPatchCount() > 0;
   let emu = makeEmulator(app, { applyPatches });
@@ -2674,7 +2693,7 @@ export function showScript(app) {
   const chips = el('div', 'chips');
   chips.append(button('実行', 'chip strong', run));
   chips.append(button('消す', 'chip', () => { ta.value = ''; }));
-  chips.append(button('お手本', 'chip', () => {
+  chips.append(button('サンプル', 'chip', () => {
     menu(SAMPLES.map((s) => ({
       label: s.title,
       action: () => { ta.value = s.code; toast(s.why); },
@@ -2841,15 +2860,15 @@ export function showPlugins(app) {
         }
       }));
     }));
-    chips.append(button('お手本を見る', 'chip', () => {
+    chips.append(button('サンプルを見る', 'chip', () => {
       const s = new Sheet('プラグインの書き方');
       s.body.append(para('この形で書いて、.js として保存し、上の「ファイルから読み込む」で入れてください。'));
       s.body.append(codeBlock(EXAMPLE_PLUGIN));
-      const installExampleBtn = button('このお手本を入れる', 'tb-btn strong', async () => {
+      const installExampleBtn = button('このサンプルを入れる', 'tb-btn strong', async () => {
         if (installExampleBtn.disabled) return;
         installExampleBtn.disabled = true;
         try {
-          const res = await app.plugins.install(EXAMPLE_PLUGIN, 'お手本');
+          const res = await app.plugins.install(EXAMPLE_PLUGIN, 'サンプル');
           if (!s.root.isConnected) return;
           if (res?.error) { alertDialog('入れられません', res.error); return; }
           closeChildSheet(s);
@@ -3089,16 +3108,7 @@ export function showIl2cpp(app) {
    ══════════════════════════════════════════════════════════ */
 
 /** 名前が読み直せるものなら、読める形にして返す。 */
-export function prettyName(name) {
-  if (!name) return name;
-  /*
-   * 一覧や図の中では、短い形で出す。
-   * 完全に戻した形は 150 字を超えることがあり、行からあふれて
-   * 「どのクラスの何か」がかえって読めなくなる。
-   * 完全な形は、関数の詳細（名前を付ける画面）に出している。
-   */
-  return isMangled(name) ? shortName(name) : name;
-}
+export { prettyName };
 
 /** 完全に戻した形。詳細画面で「本当の名前」を見せるときだけ使う。 */
 export function fullName(name) {

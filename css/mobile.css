@@ -473,7 +473,6 @@
 }
 
 @media (max-width: 599px) {
-  .product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions { gap: 0; }
   .product-ui-ready .ui-mission-card.ui-card { padding-inline: 0; border-radius: 0; }
   .product-ui-ready .ui-investigate-all { width: 100%; }
   .product-ui-ready .ui-explorer-filter-bar .ui-library-filter-chip {
@@ -633,4 +632,64 @@
     }
     & .ui-bottom-nav { top: var(--landscape-bar); }
   }
+}
+
+@media (max-width: 759px) {
+  .product-ui-ready .ui-explorer-content .ui-virtual-row .ui-data-global .ui-list-row-main {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 6px;
+  }
+  .product-ui-ready .ui-data-global .ui-data-region { grid-column: 1 / -1; }
+  .product-ui-ready .ui-data-global :is(.ui-list-row-subtitle, .ui-data-region) { font-size: 12px; }
+  .product-ui-ready .ui-data-global .ui-row-xrefs { min-width: 0; padding-inline: 6px; }
+  .product-ui-ready .ui-data-global .ui-chevron { display: none; }
+}
+@media (max-width: 599px) {
+  .product-ui-ready .ui-explorer-controls:not(.is-expanded) .ui-explorer-filter-bar:not(.ui-explorer-class-tree-bar),
+  .product-ui-ready .ui-explorer-controls:not(.is-expanded) + .ui-explorer-content .ui-function-pages,
+  .product-ui-ready .ui-explorer-controls.is-expanded + .ui-explorer-content .ui-explorer-more { display: none; }
+  .product-ui-ready .ui-explorer-search-row .ui-search-field { min-width: 0; width: 0; }
+  .product-ui-ready .ui-explorer-content > .ui-hint[role="status"] {
+    display: flex; align-items: center; justify-content: space-between; margin-block: 0 6px;
+  }
+  .product-ui-ready .ui-explorer-controls .ui-filter-toggle,
+  .product-ui-ready .ui-explorer-content .ui-explorer-more { display: inline-flex; flex: none; }
+  .product-ui-ready .ui-filter-toggle[aria-expanded="true"] { background: var(--ui-accent-soft); color: var(--ui-accent-strong); }
+  .product-ui-ready .ui-explorer-pagination { display: grid; grid-template-columns: 1fr 1fr minmax(48px, .7fr) auto; gap: 4px; }
+  .product-ui-ready .ui-explorer-pagination > :is(button, input) { width: 100%; min-width: 0; padding-inline: 6px; font-size: 13px; }
+  .product-ui-ready .addrbar[data-overflow-end="true"] {
+    mask-image: linear-gradient(to right, black calc(100% - 4px), transparent);
+  }
+  .product-ui-ready .addrbar[data-overflow-end="true"]::after {
+    content: ""; flex: none; width: 28px; height: 44px; position: sticky; right: -10px; align-self: center;
+    background: var(--surface-2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237280cb' stroke-width='2.5'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / 20px no-repeat;
+    box-shadow: -6px 0 8px var(--surface-2);
+    pointer-events: none;
+  }
+}
+@media (max-width: 599px) and (min-height: 481px) {
+  /* The selected instruction already has a full-width explanation below. */
+  :root.with-notes { --note-h: 0px; }
+  :root.with-notes .mode-asm .rows > .row .c-note { display: none; }
+}
+@media (pointer: coarse) {
+  :is(.rows, .sheet) .inline-patch-keys { display: none; }
+}
+@media (min-width: 900px) and (max-width: 1279px) {
+  .product-ui-ready .ui-product-chrome :is(.ui-chrome-undo, .ui-chrome-redo) { display: none; }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-head .ui-tab { padding-inline: 8px; }
+}
+@container hex-shell (min-width: 920px) {
+  .product-ui-ready .app > .ui-product-chrome:has(.ai-launcher.is-docked) {
+    position: relative; padding-right: calc(62px + var(--ui-safe-right));
+  }
+  .product-ui-ready .ui-product-chrome .ui-bottom-nav:has(.ai-launcher.is-docked) { position: static; }
+  .product-ui-ready .ui-product-chrome .ai-launcher.is-docked {
+    position: absolute; inset: 2px calc(8px + var(--ui-safe-right)) auto auto;
+    border-color: transparent; box-shadow: none;
+  }
+}
+@media (max-width: 359px) {
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-secondary-action { padding-inline: 3px; }
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar { padding-inline: 3px; }
 }

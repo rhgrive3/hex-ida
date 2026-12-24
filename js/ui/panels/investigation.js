@@ -704,12 +704,11 @@ export function showCandidates(app, goal) {
   }).catch((error) => {
     progress.done();
     if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-    const retryBtn = el('button', 'btn sm', pick('再試行', 'Retry'));
+    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
     retryBtn.type = 'button';
     retryBtn.addEventListener('click', () => { sheet.destroy(); showCandidates(app, goal); });
     const rawMsg = String(error?.message || error);
-    const friendly = reasonText(rawMsg);
-    host.replaceChildren(friendly ? statusNotice(rawMsg) : para(pick('解析に失敗しました: ', 'Analysis failed: ') + rawMsg), retryBtn);
+    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('解析に失敗しました。', 'Analysis failed.')), retryBtn);
   });
   run();
   return sheet;
@@ -862,12 +861,12 @@ export function showOverview(app) {
   }).catch((error) => {
     progress.done();
     if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
-    const retryBtn = el('button', 'btn sm', pick('再試行', 'Retry'));
+    const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
     retryBtn.type = 'button';
+    sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
     retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app); });
     const rawMsg = String(error?.message || error);
-    const friendly = reasonText(rawMsg);
-    host.replaceChildren(friendly ? statusNotice(rawMsg) : para(pick('解析に失敗しました: ', 'Analysis failed: ') + rawMsg), retryBtn);
+    host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('解析に失敗しました。', 'Analysis failed.')), retryBtn);
   });
   return sheet;
 }

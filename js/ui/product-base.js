@@ -8,7 +8,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, statusCodeDetails, tabRail, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { indexRowHeight } from './dense-rows.js';
 import { renderSecondaryRoute } from './secondary.js';
@@ -298,13 +298,7 @@ function functionName(app, addr) {
   if (addr == null) return text('関数', 'Function');
   const sym = app.symbols;
   const raw = sym && (sym.nameAt?.(addr) || sym.label?.(addr));
-  return raw || ('sub_' + BigInt(addr).toString(16).toUpperCase());
-}
-
-/** functionName with C++/Swift names demangled, for lists that only display it. */
-function readableFunctionName(app, addr) {
-  const name = functionName(app, addr);
-  try { return prettyName(name) || name; } catch { return name; }
+  return prettyName(raw) || ('sub_' + BigInt(addr).toString(16).toUpperCase());
 }
 
 function toBigIntStrict(value) {
@@ -650,7 +644,7 @@ export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
   if (tokEl.classList.contains('tok-id') || tokEl.classList.contains('tok-internal')) {
     if (funcAddr == null) return null;
     const fnName = functionName(app, funcAddr);
-    if (fnName && tokName === fnName) {
+    if (fnName && (tokName === fnName || tokName === app.symbols?.nameAt?.(funcAddr))) {
       return { kind: 'function', va: funcAddr, name: tokName };
     }
     const isParam = Boolean(tokEl.closest?.('.ui-pseudocode-line.is-sig'));
@@ -831,7 +825,7 @@ export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-
   const starTitle = (saved) => saved
     ? text('ブックマークを解除 (B)', 'Remove bookmark (B)')
     : text('ブックマークに追加 (B)', 'Bookmark function (B)');
-  const btn = uiButton(isSaved() ? '★' : '☆', {
+  const btn = uiButton('', {
     cls,
     ariaLabel: isSaved() ? text('ブックマークを解除', 'Remove bookmark') : text('ブックマークに追加', 'Bookmark function'),
     pressed: isSaved(),
@@ -845,7 +839,6 @@ export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-
   btn.title = starTitle(isSaved());
   const sync = () => {
     const saved = isSaved();
-    btn.textContent = saved ? '★' : '☆';
     btn.setAttribute('aria-pressed', String(saved));
     btn.setAttribute('aria-label', saved ? text('ブックマークを解除', 'Remove bookmark') : text('ブックマークに追加', 'Bookmark function'));
     btn.title = starTitle(saved);
@@ -2285,6 +2278,8 @@ function getDataEntities(app) {
           kind: 'global',
           named: g.named !== false,
           region: g.region || '',
+          refLabel: g.refs != null && (g.refsComplete !== false || g.refs > 0)
+            ? text('参照 ', 'Refs ') + g.refs + (g.refsComplete === false ? '+' : '') : '',
           addr: g.addr,
           meta: metaParts.join(' · '),
         });
@@ -2553,12 +2548,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
   scopes.setAttribute('aria-label', text('索引の種類', 'Explorer categories'));
   for (const button of scopes.querySelectorAll('button')) button.classList.add('ui-scope');
   const search = h('input', 'ui-search-field');
-  search.type = 'search'; search.placeholder = text('名前・文字列・アドレスで検索', 'Name, string or address');
+  search.type = 'search'; search.placeholder = scope === 'functions' ? text('関数を検索', 'Find function') : text('名前・文字列・アドレス', 'Name or address');
   search.setAttribute('aria-label', text('索引を検索', 'Search explorer'));
   plainTextInput(search, { enterKeyHint: 'search' });
   const restored = routeContext.restoredState;
   search.value = restored?.query ?? route.query.get('q') ?? '';
   const pageSize = 200;
+  let pageLimit = Number.isSafeInteger(restored?.limit) && restored.limit >= pageSize ? restored.limit : pageSize;
   let queryOffset = Number.isSafeInteger(restored?.offset) && restored.offset >= 0 ? restored.offset : 0;
   let pendingVirtualState = restored?.virtual ?? null;
   const resumedFilter = app.uiResume?.explorerFilter;
@@ -2584,12 +2580,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (savedChip) {
       const count = bookmarkListOf(app).length;
-      savedChip.textContent = text(`保存済み (★ ${count})`, `Saved (★ ${count})`);
+      savedChip.textContent = text(`保存済み (${count})`, `Saved (${count})`);
       savedChip.setAttribute('aria-pressed', String(filterMode === 'saved'));
     }
     if (editedChip) {
       const count = collectEditedFunctions(app).size;
-      editedChip.textContent = text(`編集済み (✎ ${count})`, `Edited (✎ ${count})`);
+      editedChip.textContent = text(`編集済み (${count})`, `Edited (${count})`);
       editedChip.setAttribute('aria-pressed', String(filterMode === 'edited'));
     }
     if (libraryChip) {
@@ -2603,7 +2599,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const setHideLibrary = (next) => {
     if (filterMode !== 'all') return;
     hideLibrary = Boolean(next);
-    queryOffset = 0;
+    queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
     app.setUiResume?.({ explorerHideLibrary: hideLibrary });
     syncFilterChips();
@@ -2612,7 +2608,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const setFilterMode = (next) => {
     if (!VALID_EXPLORER_FILTERS.has(next) || filterMode === next) return;
     filterMode = next;
-    queryOffset = 0;
+    queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
     app.setUiResume?.({ explorerFilter: filterMode });
     syncFilterChips();
@@ -2638,6 +2634,15 @@ function renderExplorer(app, router, route, routeContext = {}) {
   }
   if (scope === 'functions') {
     const filterBar = h('div', 'ui-explorer-filter-bar');
+    filterBar.id = 'ui-function-filters';
+    const toggle = uiButton(text('絞り込み', 'Filters'), {
+      cls: 'ui-secondary-action ui-filter-toggle',
+      onClick: () => toggle.setAttribute('aria-expanded', String(controls.classList.toggle('is-expanded'))),
+    });
+    toggle.setAttribute('aria-controls', filterBar.id);
+    toggle.setAttribute('aria-expanded', String(!!restored?.expanded));
+    controls.classList.toggle('is-expanded', !!restored?.expanded);
+    searchRow.append(toggle);
     allChip = uiButton('', {
       cls: 'ui-secondary-action ui-explorer-filter-chip',
       pressed: filterMode === 'all',
@@ -2675,7 +2680,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const next = sortSelect.value;
       if (!VALID_EXPLORER_SORTS.has(next)) return;
       sortMode = next;
-      queryOffset = 0;
+      queryOffset = 0; pageLimit = pageSize;
       pendingVirtualState = null;
       app.setUiResume?.({ explorerSort: sortMode });
       void update();
@@ -2716,10 +2721,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (continuation || page.offset > 0) {
         const pager = h('form', 'ui-explorer-pagination');
         pager.setAttribute('aria-label', text('索引のページ移動', 'Explorer pagination'));
-        const go = (offset) => { queryOffset = offset; pendingVirtualState = null; void update(); };
+        const go = (offset) => { queryOffset = offset; pageLimit = pageSize; pendingVirtualState = null; void update(); };
         const previous = uiButton(text('前のページ', 'Previous page'), { cls:'ui-secondary-action', onClick:() => go(Math.max(0, page.offset - pageSize)) });
         previous.disabled = page.offset === 0;
-        const next = uiButton(text('次のページ', 'Next page'), { cls:'ui-secondary-action', onClick:() => go(page.next) });
+        const next = uiButton(text('次のページ', 'Next page'), { cls:'ui-secondary-action', onClick:() => go(Math.min(page.next, page.offset + pageSize)) });
         next.disabled = !continuation;
         const number = h('input', 'ui-explorer-page');
         number.type = 'number'; number.min = '1'; number.step = '1';
@@ -2735,6 +2740,21 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const offset = (Number(number.value) - 1) * pageSize;
           if (Number.isSafeInteger(offset) && offset >= 0) go(offset);
         });
+        if (scope === 'functions') {
+          pager.classList.add('ui-function-pages');
+          if (continuation) {
+            const more = uiButton(text('続きを読み込む', 'Load more'), {
+              cls:'ui-secondary-action ui-explorer-more',
+              onClick:() => {
+                pendingVirtualState = virtual?.getState();
+                pageLimit = items.length + pageSize;
+                more.disabled = true;
+                void update();
+              },
+            });
+            status.append(more);
+          }
+        }
         content.append(pager);
       }
     }
@@ -2799,8 +2819,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
   };
 
+  const showSearching = () => {
+    if (!pendingVirtualState || !virtual) {
+      virtual?.dispose(); virtual = null;
+      content.replaceChildren(loadingState(text('索引を検索しています…', 'Searching index…')));
+    }
+  };
   const indexSearch = bindIndexSearch(search, () => {
-    queryOffset = 0;
+    queryOffset = 0; pageLimit = pageSize;
     pendingVirtualState = null;
     void update();
   }, 25);
@@ -2838,7 +2864,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       };
       const makeEditedBadge = (keyStr) => {
         if (!editedMap.has(keyStr)) return null;
-        const badge = h('span', 'ui-edited-badge', '✎');
+        const badge = h('span', 'ui-edited-badge');
         badge.title = text('編集済み', 'Edited');
         badge.setAttribute('aria-label', text('編集済み', 'Edited'));
         return badge;
@@ -2849,7 +2875,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const bmNote = previewClip(bmEntry?.note);
         const editEntry = editedMap.get(keyStr);
         const cmt = previewClip(editEntry?.comment || app.notes?.comment?.(addrBig));
-        const preview = bmNote ? ('★ ' + bmNote) : (cmt ? ('✎ ' + cmt) : '');
+        const preview = bmNote || cmt;
         return [addressText(addrBig), preview].filter(Boolean).join(' · ');
       };
       const fnSizeOf = (addrBig) => {
@@ -2916,7 +2942,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
             action,
             onClick: () => openAddressTarget(app, router, bAddr),
           });
-        }, text('保存済みの関数はありません。関数の ☆ を押すとここに追加されます。', 'No saved functions yet. Tap ☆ on any function to bookmark it.'));
+        }, text('ブックマークした関数はありません。', 'No bookmarked functions.'));
         return;
       }
 
@@ -2951,14 +2977,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
         return;
       }
 
-      virtual?.dispose(); virtual = null;
-      content.replaceChildren(loadingState(text('索引を検索しています…', 'Searching index…')));
+      showSearching();
       try {
         let library = null;
         try { library = await libraryIndexFor(app, { signal }); } catch (err) { if (err?.name === 'AbortError') throw err; library = null; }
         if (!current()) return;
         const excludeSet = hideLibrary && library?.folded?.size ? library.folded : null;
-        const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageSize, sort: sortMode, excludeSet });
+        const items = await matchingFunctionItems(app, q, { signal, offset: queryOffset, limit: pageLimit, sort: sortMode, excludeSet });
         if (!current()) return;
         let hiddenCount = Number(items?.hiddenCount || 0);
         const libraryLabel = (addrBig) => {
@@ -3013,14 +3038,14 @@ function renderExplorer(app, router, route, routeContext = {}) {
       showRows(items, (item) => listRow({ title: item.name, subtitle: addressText(item.addr), meta: String(item.size) + ' bytes', onClick: () => { app.selectRegion(item.region, { silent: true }); router.navigate('/code/' + BigInt(item.addr).toString()); } }), text('表示できるセクションがありません。', 'No sections are available.'));
       return;
     }
-    const makeAddrRowAction = (rawAddr, label) => {
+    const makeAddrRowAction = (rawAddr, label, refLabel = '') => {
       if (rawAddr == null) return null;
       let big;
       try { big = BigInt(rawAddr); } catch { return null; }
       const wrap = h('span', 'ui-row-actions');
-      const xrefBtn = uiButton(text('参照元', 'Xrefs'), {
+      const xrefBtn = uiButton(refLabel || text('参照元', 'Xrefs'), {
         cls: 'ui-secondary-action ui-row-xrefs',
-        ariaLabel: text('参照元を見る', 'Show cross-references'),
+        ariaLabel: [text('参照元を見る', 'Show cross-references'), refLabel].filter(Boolean).join(' '),
         onClick: (event) => {
           event.stopPropagation();
           requireFile(app, () => showXrefs(app, big));
@@ -3116,13 +3141,28 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (scope === 'data') {
       const items = dataItems(app, q);
-      showRows(items, (item) => listRow({
-        title: item.name,
-        subtitle: item.addr != null ? addressText(item.addr) + (item.region ? ' · ' + item.region : '') : '',
-        meta: item.meta || '',
-        action: item.addr != null ? makeAddrRowAction(item.addr, item.name || bookmarkLabel(app, item.addr)) : null,
-        onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : () => requireFile(app, () => showGlobals(app)),
-      }), text('データ構造・グローバル変数情報がありません。', 'No data structures or global variables found.'));
+      showRows(items, (item) => {
+        const ref = item.refLabel;
+        const row = listRow({
+          title: item.name, mono: true,
+          subtitle: item.addr != null ? addressText(item.addr) : '',
+          meta: item.kind === 'global' ? '' : item.meta,
+          action: item.addr != null ? makeAddrRowAction(item.addr, item.name || bookmarkLabel(app, item.addr), ref) : null,
+          onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : () => requireFile(app, () => showGlobals(app)),
+        });
+        if (item.kind === 'global') {
+          row.classList.add('ui-data-global');
+          const refs = row.querySelector('.ui-row-xrefs');
+          if (refs) {
+            refs.title = item.meta;
+            refs.setAttribute('aria-label', text('参照元を見る', 'Show cross-references') + ' · ' + item.meta);
+          }
+          const region = h('span', 'ui-data-region', item.region || '—');
+          region.title = item.region || '';
+          row.querySelector('.ui-list-row-main').append(region);
+        }
+        return row;
+      }, text('データ構造・グローバル変数情報がありません。', 'No data structures or global variables found.'));
       return;
     }
   };
@@ -3172,7 +3212,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   update();
   return {
     root: s.root,
-    getState: () => ({ query: search.value, offset: queryOffset, savedOnly: filterMode === 'saved', filterMode, sortMode, virtual: virtual?.getState() || null }),
+    getState: () => ({ query: search.value, offset: queryOffset, limit: pageLimit, expanded: controls.classList.contains('is-expanded'), savedOnly: filterMode === 'saved', filterMode, sortMode, virtual: virtual?.getState() || null }),
     restoreState: (state) => {
       if (!state) return;
       if (virtual) virtual.restoreState(state.virtual);
@@ -3443,6 +3483,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
+  s.heading.title = app.symbols?.nameAt?.(addr) || s.heading.textContent;
   markMission(app, 'open-function', addr);
   const libInfo = libraryInfoAt(app, addr);
   if (isFoldable(libInfo)) {
@@ -3500,7 +3541,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const liveName = functionName(app, addr);
     const nameChanged = liveName !== lastSyncedName;
     lastSyncedName = liveName;
-    if (s.heading) s.heading.textContent = liveName;
+    if (s.heading) {
+      s.heading.textContent = liveName;
+      s.heading.title = app.symbols?.nameAt?.(addr) || liveName;
+    }
     updateScreenTitle(s.root);
     router.setCurrentLabel?.(liveName);
     if ((forceRefresh || nameChanged) && !skipTabRefresh) {
@@ -4713,8 +4757,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             app.bookmarks?.toggle?.(big, { name });
             const saved = !!app.bookmarks?.has?.(big);
             toast(saved
-              ? text(`★「${name}」をブックマークしました。`, `★ Bookmarked "${name}".`)
-              : text(`☆「${name}」のブックマークを解除しました。`, `☆ Removed bookmark "${name}".`));
+              ? text(`「${name}」をブックマークしました。`, `Bookmarked "${name}".`)
+              : text(`「${name}」のブックマークを解除しました。`, `Removed bookmark "${name}".`));
           },
         });
         activeFallbackTokHl?.destroy?.();
@@ -5000,7 +5044,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     renderFlow(res);
   };
 
-  let callDepth = 2;
+  let callDepth = 1;
   let callersLimit = 50;
   let calleesLimit = 50;
   const renderCalls = async () => {
@@ -5023,7 +5067,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         siteLabel: (a) => {
           const near = app.symbols?.label?.(a);
           return typeof near === 'string' && /\+0x[0-9a-f]+$/i.test(near)
-            ? near
+            ? prettyName(near)
             : text(`呼び出し位置 ${addressText(a)}`, `Call site ${addressText(a)}`);
         },
         onNode: (a) => openAddressTarget(app, router, a),
@@ -5133,7 +5177,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const target = safeBigInt(item.addr) ?? safeBigInt(item.site);
           if (target == null) continue;
           list.append(listRow({
-            title: item.addr != null ? readableFunctionName(app, target) : bookmarkLabel(app, target),
+            title: item.addr != null ? functionName(app, target) : bookmarkLabel(app, target),
             subtitle: addressText(target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => (item.addr != null ? openAddressTarget(app, router, target) : openAddressInPseudocode(app, router, target)),
@@ -5159,7 +5203,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const target = safeBigInt(item.addr);
           if (target == null) continue;
           list.append(listRow({
-            title: readableFunctionName(app, target),
+            title: functionName(app, target),
             subtitle: addressText(target),
             meta: item.count > 1 ? `×${item.count}` : '',
             onClick: () => openAddressTarget(app, router, target),
@@ -5331,7 +5375,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const stop = obs.stop?.kind || 'unknown';
         const direct = stop === 'return' ? 'confirmed' : 'unverified';
         const list = h('div', 'ui-list');
-        list.append(listRow({ title: text('停止理由', 'Stop reason'), meta: stop, badge: evidenceBadge(direct) }));
+        const stopLabel = new Map([
+          ['return', text('関数から復帰', 'Returned')], ['unsupported', text('未対応の命令', 'Unsupported instruction')],
+          ['timeout', text('時間切れ', 'Timed out')], ['error', text('実行エラー', 'Execution error')],
+          ['limit', text('命令数の上限', 'Instruction limit')],
+        ]).get(stop);
+        list.append(listRow({ title: text('停止理由', 'Stop reason'), subtitle: stopLabel || text('途中で停止しました。', 'Execution stopped.'), badge: evidenceBadge(direct) }));
+        if (!stopLabel) list.append(statusCodeDetails(stop));
         list.append(listRow({ title: text('実行命令数', 'Executed instructions'), meta: String(obs.steps ?? '—') }));
         list.append(listRow({ title: text('戻り値', 'Return value'), meta: obs.returnValue != null ? addressText(obs.returnValue) : '—', mono: true }));
         list.append(listRow({ title: text('分岐観測', 'Observed branches'), meta: String(obs.branches?.length || 0) }));
@@ -5895,16 +5945,9 @@ function decompileNotice(res) {
   const root = h('div', 'ui-decompile-notice');
   root.setAttribute('role', 'note');
   const lines = [];
-  lines.push(fallback
-    ? text('簡易版の逆コンパイラの結果です（意味解析の結果ではありません）。', 'Produced by the fallback decompiler, not the Semantic IR pipeline.')
-    : nativeEngine
-      ? text('C++ エンジン（WASM）の結果です。', 'Produced by the C++ (WASM) decompiler engine.')
-      : text('意味解析（Semantic IR）の結果です。', 'Produced by the Semantic IR pipeline.'));
-  if (partial) {
-    const reason = res?.status?.reason;
-    const mappedReason = reason ? reasonText(reason) : null;
-    lines.push(mappedReason || text('一部だけの結果です。', 'Partial result.'));
-  }
+  if (fallback) lines.push(text('簡易版の逆コンパイラを使用しました。', 'The fallback decompiler was used.'));
+  const reason = res?.status?.reason;
+  if (partial && reasonText(reason)) lines.push(reasonText(reason));
   for (const warning of warnings.slice(0, 6)) {
     const hit = DECOMPILE_WARNING_TEXT.find(([pattern]) => pattern.test(warning));
     if (hit) {
@@ -5913,6 +5956,7 @@ function decompileNotice(res) {
     }
   }
   // One compact line above the code; the full explanation stays one tap away.
+  if (!lines.length) lines.push(text('解析できなかった部分があります。', 'Some code could not be analysed.'));
   const unique = [...new Set(lines)];
   const summaryText = [
     fallback ? text('簡易版の逆コンパイラ', 'Fallback decompiler') : nativeEngine ? text('C++ エンジン', 'C++ engine') : text('意味解析', 'Semantic IR'),
@@ -5936,7 +5980,11 @@ function decompileNotice(res) {
   disclosure.append(summary);
   for (const line of unique) disclosure.append(h('p', null, line));
   if (warnings.length || res?.status?.reason) {
-    disclosure.append(h('pre', 'mono', [res?.status?.reason ? `reason: ${res.status.reason}` : null, `completeness: ${res?.completeness ?? '—'}`, ...warnings].filter(Boolean).join('\n')));
+    const info = h('details', 'ui-status-details');
+    info.append(h('summary', null, text('コピー用の情報', 'Technical details')));
+    const codes = [...new Set([reason, ...warnings].filter(Boolean))];
+    info.append(h('pre', 'mono', [`completeness: ${res.completeness ?? '—'}`, ...codes].join('\n')));
+    disclosure.append(info);
   }
   root.append(disclosure);
   return root;
@@ -6075,7 +6123,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   const fn = uiButton('', { cls: 'addr-fn addr-action', ariaLabel: text('この関数を開く', 'Open this function') });
   fn.hidden = true;
   cur?.after(fn);
-  const star = uiButton('☆', { cls: 'addr-star addr-action ui-star-btn', ariaLabel: text('ブックマークに追加', 'Bookmark address'), pressed: false });
+  const star = uiButton('', { cls: 'addr-star addr-action ui-star-btn', ariaLabel: text('ブックマークに追加', 'Bookmark address'), pressed: false });
   star.hidden = true;
   fn.after(star);
   let fnStart = null;
@@ -6084,10 +6132,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     if (curAddr == null) { star.hidden = true; return; }
     const saved = !!app.bookmarks?.has?.(curAddr);
     const lbl = bookmarkLabel(app, curAddr);
-    // Called on every listing scroll frame: write only what changed, so an
-    // unchanged star does not dirty layout (textContent always replaces the node).
-    const glyph = saved ? '★' : '☆';
-    if (star.textContent !== glyph) star.textContent = glyph;
+    // The icon is drawn from aria-pressed. Avoid rewriting the DOM on scroll.
     setAttrIfChanged(star, 'aria-pressed', String(saved));
     setAttrIfChanged(star, 'aria-label', saved
       ? text(`${lbl} のブックマークを解除`, `Remove bookmark: ${lbl}`)
@@ -6584,7 +6629,7 @@ export function resolveGlobalTokenAddress(app, name) {
  * Keep applying the saved position while the content grows, for a short
  * time, and stop as soon as the user scrolls or touches the page themselves.
  */
-function restoreRouteScroll(host, target) {
+function restoreRouteScroll(host, target, signal) {
   if (!host) return;
   host.scrollTop = target;
   if (!(target > 0) || Math.abs(host.scrollTop - target) <= 1 || typeof MutationObserver !== 'function') return;
@@ -6594,6 +6639,7 @@ function restoreRouteScroll(host, target) {
     if (done) return;
     done = true;
     observer.disconnect();
+    signal?.removeEventListener('abort', stop);
     clearTimeout(timer);
     if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
     for (const type of USER_SCROLL_EVENTS) host.removeEventListener(type, stop, true);
@@ -6610,6 +6656,7 @@ function restoreRouteScroll(host, target) {
   });
   observer.observe(host, { childList: true, subtree: true });
   const timer = setTimeout(stop, 5000); // clock-ok: stops re-applying the saved scroll after the view settles (UI only)
+  signal?.addEventListener('abort', stop, { once:true });
   for (const type of USER_SCROLL_EVENTS) host.addEventListener(type, stop, { capture: true, passive: true });
 }
 const USER_SCROLL_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
@@ -6628,7 +6675,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const input = h('input', 'ui-global-command');
   input.type = 'search';
   // The full hint is cut off mid-word on a phone; use a shorter one there.
-  const narrow = globalThis.matchMedia?.('(max-width: 599px)');
+  const narrow = globalThis.matchMedia?.('(max-width: 1279px)');
   const setPlaceholder = () => {
     input.placeholder = narrow?.matches
       ? text('検索', 'Search')
@@ -6890,7 +6937,10 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       li.setAttribute('aria-selected', 'false');
       const left = h('span', 'ui-command-result-main');
       if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
-      left.append(h('span', 'ui-command-result-title', item.title));
+      const symbol = ['function', 'external', 'data'].includes(item.kind);
+      const title = h('span', 'ui-command-result-title' + (symbol ? ' mono' : ''), symbol ? prettyName(item.title) : item.title);
+      if (symbol) title.title = item.title;
+      left.append(title);
       if (item.note) left.append(h('span', 'ui-command-result-note', item.note));
       const rightText = (
         item.kind === 'command'
@@ -7712,6 +7762,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       clearLandingHost();
       routeHost.hidden = false;
       routeHost.replaceChildren();
+      routeHost.scrollTop = 0;
       let view;
       if (route.route.id === 'investigate') view = renderInvestigate(app, router, route, routeContext);
       else if (route.route.id === 'explorer') view = renderExplorer(app, router, route, routeContext);
@@ -7728,7 +7779,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       return {
         ...view,
         getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll: routeHost.scrollTop }),
-        restoreState: (state) => { view.restoreState?.(state); restoreRouteScroll(routeHost, Number(state?.routeScroll) || 0); },
+        restoreState: (state) => { view.restoreState?.(state); restoreRouteScroll(routeHost, Number(state?.routeScroll) || 0, routeContext?.signal); },
       };
     },
   });
@@ -7817,6 +7868,11 @@ export function installProductUI(app, { beforeStart } = {}) {
     const hasFile = !!app.store.get('fileInfo');
     menu([
       ...(hasFile ? [
+        ...(globalThis.matchMedia?.('(min-width: 900px) and (max-width: 1279px)')?.matches ? [
+          { header: text('編集', 'Edit'), section: true },
+          { label: undoBtn.title, disabled: undoBtn.disabled, action: () => undoBtn.click() },
+          { label: redoBtn.title, disabled: redoBtn.disabled, action: () => redoBtn.click() },
+        ] : []),
         { header: text('解析', 'Analysis'), section: true },
         ...(hasVirtualTree ? [{ icon: menuIcon('tree'), label: text('クラスツリー', 'Class tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
         ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
@@ -7826,7 +7882,7 @@ export function installProductUI(app, { beforeStart } = {}) {
         { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
         { icon: menuIcon('report'), label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
         { icon: menuIcon('report'), label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
-        ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('他ツールとの連携 (Interop)', 'Other tools (Interop)'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
+        ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('エクスポート / インポート', 'Export / Import'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
         { header: text('アプリ', 'App'), section: true },
       ] : []),
       { icon: menuIcon('settings'), label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
@@ -8120,8 +8176,8 @@ export function installProductUI(app, { beforeStart } = {}) {
         app.bookmarks?.toggle?.(targetAddr, { name });
         const saved = !!app.bookmarks?.has?.(targetAddr);
         toast(saved
-          ? text(`★「${name}」をブックマークしました。`, `★ Bookmarked "${name}".`)
-          : text(`☆「${name}」のブックマークを解除しました。`, `☆ Removed bookmark "${name}".`));
+          ? text(`「${name}」をブックマークしました。`, `Bookmarked "${name}".`)
+          : text(`「${name}」のブックマークを解除しました。`, `Removed bookmark "${name}".`));
       });
     }
   };

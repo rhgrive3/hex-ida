@@ -205,12 +205,119 @@ if (!pw) {
         await page.emulateMedia({ colorScheme: 'light' });
       });
 
+      await check(`${name}: REG-UI-10172-PATCH: a change has a single preview`, async () => {
+        await page.evaluate(async fn => {
+          const { showPatchEditor } = await import('/js/tools.js');
+          await showPatchEditor(window.__app, BigInt(fn), null, { seedText:'mov w0, #7' });
+        }, fn);
+        const editor = page.locator('.sheet').filter({ has:page.locator('.patch-src') });
+        try {
+          await editor.locator('.patch-row').first().waitFor();
+          assert.equal(await editor.locator('.patch-row-head').count(), 1);
+          assert.equal(await editor.locator('.patch-row:not(.patch-row-head)').count(), 1);
+        } finally { await editor.locator('.sheet-done').click(); }
+      });
+
+      await check(`${name}: REG-UI-10172-DIALOG: the editor opens on its field and keeps long names inside`, async () => {
+        const result = await page.evaluate(() => {
+          const wb = window.__app.v6;
+          wb.openTypeEditPopover({ va: 0x2000n, name: '__Z14getIgnorePathsN4Napi3EnvENS_5ValueE', kind: 'local' });
+          try {
+            const root = document.querySelector('.hex-popover');
+            const style = sel => getComputedStyle(root.querySelector(sel));
+            return {
+              field: document.activeElement.matches('.hex-type-edit-input'),
+              fits: root.scrollWidth <= root.clientWidth + 1,
+              mono: style('.hex-type-edit-input').fontFamily.includes('monospace'),
+              empty: style('.hex-diff-preview').display === 'none',
+              primary: style('.hex-btn-apply').backgroundColor !== style('.hex-btn-undo').backgroundColor,
+            };
+          } finally { wb.closeActivePopover(); }
+        });
+        assert.deepEqual(result, { field:true, fits:true, mono:true, empty:true, primary:true });
+      });
+      await check(`${name}: REG-UI-10172-OPTIONS: all inspector options identify the current choice`, async () => {
+        for (const method of ['openManualRecoveryPopover', 'openExportInteropModal', 'openSlicePanel']) {
+          const state = await page.evaluate(method => {
+            const wb = window.__app.v6;
+            wb[method]({ va: 0x2000n });
+            try {
+              const root = document.querySelector('.hex-popover, .hex-modal, .hex-drawer');
+              const active = root.querySelector('button[aria-pressed="true"]');
+              const other = root.querySelector('button[aria-pressed="false"]');
+              return [
+                root.scrollWidth <= root.clientWidth + 1,
+                getComputedStyle(active).backgroundColor !== getComputedStyle(other).backgroundColor,
+                !document.activeElement.className.includes('-close'),
+                [...root.querySelectorAll('.hex-recovery-segment-form > *')].every(n => n.offsetHeight >= 40),
+              ];
+            } finally { wb.closeActivePopover(); }
+          }, method);
+          assert.deepEqual(state, [true, true, true, true], method + JSON.stringify(state));
+        }
+      });
+      await check(`${name}: REG-UI-10172-SHEET: script editor and sheet gutters use the workbench styles`, async () => {
+        const metrics = await page.evaluate(async () => {
+          const { showScript } = await import('/js/tools-base.js');
+          showScript(window.__app);
+          const sheet = document.querySelector('.sheet:not(.parked)');
+          const font = getComputedStyle(sheet.querySelector('.code-input')).fontFamily;
+          const padding = getComputedStyle(sheet.querySelector('.sheet-body')).paddingLeft;
+          sheet.querySelector('.sheet-done').click();
+          return [font.includes('monospace'), padding];
+        });
+        assert.deepEqual(metrics, [true, '16px']);
+      });
+      await check(`${name}: REG-UI-10172-ALIGN: navigation aligns headings and the progress steps stay round`, async () => {
+        const left = [];
+        for (const route of ['/settings', '/explorer/functions', '/investigate']) {
+          await go(route);
+          const title = page.locator('.ui-screen-title');
+          await title.waitFor();
+          left.push((await title.boundingBox()).x);
+          assert.equal(await title.locator('svg').count(), 0);
+        }
+        assert.ok(Math.max(...left) - Math.min(...left) <= 1, JSON.stringify(left));
+        const marks = await page.locator('.ui-mission-mark').evaluateAll(nodes => nodes.map(n => [n.offsetWidth, n.offsetHeight]));
+        assert.ok(marks.length && marks.every(([w,h]) => w === 22 && h === w), JSON.stringify(marks));
+      });
+
+      await check(`${name}: REG-UI-10172-NAME: C++ label is readable and preserves the symbol`, async () => {
+        const raw = '__Z14getIgnorePathsN4Napi3EnvENS_5ValueE';
+        await page.evaluate(([fn, raw]) => {
+          const symbols = window.__app.symbols;
+          const nameAt = symbols.nameAt;
+          window.restoreName = () => { symbols.nameAt = nameAt; };
+          symbols.nameAt = function(addr) { return String(addr) === fn ? raw : nameAt.call(this, addr); };
+        }, [fn, raw]);
+        try {
+          await go(`/function/${fn}/overview`);
+          const title = page.locator('.ui-workspace-head .ui-screen-title');
+          assert.equal(await title.innerText(), 'getIgnorePaths');
+          assert.equal(await title.getAttribute('title'), raw);
+        } finally {
+          await page.evaluate(() => { window.restoreName(); delete window.restoreName; });
+        }
+      });
+
+      await check(`${name}: REG-UI-10172-SCROLL: a different destination starts at the top`, async () => {
+        await go('/investigate');
+        await page.evaluate(() => { const host = document.querySelector('.ui-route-host'); host.scrollTop = host.scrollHeight; });
+        await go('/explorer/functions');
+        await page.locator('.ui-explorer-content .ui-virtual-row').first().waitFor();
+        assert.equal(await page.locator('.ui-route-host').evaluate(n => n.scrollTop), 0);
+      });
+
       await check(`${name}: REG-UI-DESIGN-EVIDENCE-HEAD: every function tab keeps ☆ and •••`, async () => {
         for (const tab of ['overview', 'evidence']) {
           await go(`/function/${fn}/${tab}`);
           const head = page.locator('.ui-screen[data-screen="function"] .ui-workspace-head');
           await head.getByRole('button', { name: '関数の操作' }).waitFor();
-          assert.ok(await head.getByRole('button').filter({ hasText: /[☆★]/ }).count() >= 1, tab);
+          const star = head.locator('button.ui-star-btn[aria-pressed]');
+          assert.equal(await star.count(), 1, tab);
+          assert.ok(await star.isVisible() && await star.getAttribute('aria-label'), tab);
+          assert.equal(await star.textContent(), '', 'the line icon must not be duplicated by a text star');
+          assert.notEqual(await star.evaluate(n => getComputedStyle(n, '::before').maskImage), 'none', tab);
         }
       });
 
@@ -395,13 +502,18 @@ if (!pw) {
 
       await check(`${name}: REG-UI-DESIGN-CODE-CONTRAST: explanations and addresses are readable (WCAG AA)`, async () => {
         await go(`/code/${fn}`);
-        await page.locator('#rows .row .c-note').nth(3).waitFor();
+        await page.locator('#rows .row .c-addr').nth(3).waitFor();
+        const note = page.locator('#rows .row .c-note').nth(3);
+        if (name === 'phone') {
+          assert.equal(await note.isVisible(), false);
+          await page.locator('#instruction-detail').waitFor();
+        } else await note.waitFor();
         const poor = await page.evaluate(() => {
           const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
           const rgb = (color) => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
           const lum = (c) => { const f = c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
           const surface = lum(rgb(getComputedStyle(document.documentElement).getPropertyValue('--ui-surface').trim()));
-          return [...document.querySelectorAll('#rows .row .c-note, #rows .row .c-addr')].filter((n) => n.textContent.trim())
+          return [...document.querySelectorAll('#rows .row .c-note, #rows .row .c-addr, #instruction-detail div')].filter((n) => n.textContent.trim())
             .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
             .filter(([, ratio]) => ratio < 4.5);
         });
@@ -486,6 +598,12 @@ if (!pw) {
       await check(`${name}: REG-UI-EXPLORER-FILTERS: all filters and sorting fit without sideways scrolling`, async () => {
         await go('/explorer/functions');
         const bar = page.locator('.ui-explorer-filter-bar');
+        const toggle = page.locator('.ui-filter-toggle');
+        if (await toggle.isVisible()) {
+          assert.equal(await bar.isVisible(), false);
+          await toggle.click();
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+        }
         await bar.locator('select').waitFor();
         assert.ok(await bar.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
         await bar.locator('.ui-saved-filter-chip').click();

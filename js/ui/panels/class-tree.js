@@ -549,12 +549,10 @@ export function showClassTree(app, opts = {}) {
   });
   clearBtn.style.display = 'none';
 
-  const searchBtn = button(pick('検索', 'Search'), 'chip class-tree-search-btn', () => {
+  const searchBtn = button(pick('検索', 'Search'), 'chip strong class-tree-search-btn', () => {
     runSearch();
   });
   setStyles(searchBtn, {
-    minHeight: '40px',
-    borderRadius: '0px',
     touchAction: 'manipulation',
   });
 
@@ -610,7 +608,7 @@ export function showClassTree(app, opts = {}) {
   syncToggleBtn(hideSdkBtn, hideSdk);
 
   const hideTinyBtn = button(
-    pick('極小ノイズ非表示', 'Hide tiny stubs (<=16B)'),
+    pick('16バイト以下のスタブを隠す', 'Hide tiny stubs (<=16B)'),
     'chip class-tree-filter-btn class-tree-filter-tiny',
     () => {
       hideTiny = !hideTiny;

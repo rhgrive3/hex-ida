@@ -52,6 +52,8 @@ export function renderGraph(nodes, edges, opts) {
   }
   svg.append(defs);
 
+  const callGraphView = edges.some(edge => edge.kind === 'call' || edge.kind === 'candidate-call');
+  const center = callGraphView ? nodes.find(node => node.kind === 'entry')?.id : null;
   const edgeMeta = new WeakMap();
   const nodeAction = new WeakMap();
 
@@ -61,7 +63,8 @@ export function renderGraph(nodes, edges, opts) {
     const cls = 'g-edge ' + (e.kind || 'jump');
     const markerId = e.kind === 'true' ? 'gt' : e.kind === 'false' ? 'gf' : e.kind === 'back' ? 'gb' : 'ga';
     const d = roundedOrthogonalPath(route.points);
-    const group = svgEl('g', { class: 'g-edge-group' });
+    const indirect = center != null && e.from !== center && e.to !== center;
+    const group = svgEl('g', { class: indirect ? 'g-edge-group is-indirect' : 'g-edge-group' });
 
     const haloBase = e.kind === 'back' ? 7 : 5.5;
     const hit = svgEl('path', {
@@ -112,7 +115,11 @@ export function renderGraph(nodes, edges, opts) {
     }
     const start = p.y + padY + (n.title ? lineHeight + 12 : 12);
     (n.lines || []).slice(0, MAX_LINES).forEach((text, i) => {
-      const t = svgEl('text', { x: p.x + padX, y: start + i * lineHeight, class: 'g-line' });
+      const t = svgEl('text', {
+        x: callGraphView ? p.x + p.w / 2 : p.x + padX,
+        'text-anchor': callGraphView ? 'middle' : 'start',
+        y: start + i * lineHeight, class: 'g-line',
+      });
       const s = String(text ?? '');
       if (s.length > MAX_CHARS) {
         let end = MAX_CHARS - 1;

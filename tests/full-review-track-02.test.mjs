@@ -236,7 +236,7 @@ test('T2-1: V6Workbench mounts all 4 popovers into container, closeBtn cleans up
     setLang('en');
     const res2 = wb.openManualRecoveryPopover({ va: 0x2000n }, { document: doc, container: doc.body });
     assert.equal(doc.body.children.includes(res2.view.element), true, 'manual-recovery popover must be mounted');
-    assert.equal(res2.view.element.querySelector('.hex-popover-title').textContent, 'Manual Recovery (Authority L0)');
+    assert.equal(res2.view.element.querySelector('.hex-popover-title').textContent, 'Manual Recovery');
     res2.view.element.querySelector('.hex-popover-close').click();
     assert.equal(wb.getActivePopoverKind(), null);
     assert.equal(doc.body.children.includes(res2.view.element), false);

@@ -1614,7 +1614,7 @@ export function renderExportInteropModal(controller, options = {}) {
     'c-header': pick('C ヘッダ (.h)', 'C Header (.h)'),
     'interop-json': 'IDA/Ghidra JSON',
     'dwarf-json': pick('DWARF 要約 JSON', 'DWARF Summary JSON'),
-    'hexdb-delta-v2': 'HEX-DB Delta v2',
+    'hexdb-delta-v2': pick('変更差分', 'Session changes'),
     binexport2: 'BinExport v2 (.BinExport)',
     'frida-script': pick('Frida フック (.js)', 'Frida Hook (.js)'),
     'html-report': pick('HTML 調査レポート (.html)', 'HTML Report (.html)'),

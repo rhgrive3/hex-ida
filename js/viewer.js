@@ -6,6 +6,7 @@
  * decode index: rows are only a local projection of proven instruction
  * boundaries and never become semantic addresses.
  */
+import { prettyName } from './ui/symbol-label.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 import { CHUNK_ROWS } from './backend.js';
 import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
@@ -213,7 +214,8 @@ export class CodeViewer {
     root?.classList?.toggle?.('with-notes', this._notesLayout);
     const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
     const line = parseFloat(cs?.getPropertyValue('--line-h')) || 24;
-    const note = parseFloat(cs?.getPropertyValue('--note-h')) || 18;
+    const noteHeight = parseFloat(cs?.getPropertyValue('--note-h'));
+    const note = Number.isFinite(noteHeight) ? noteHeight : 18;
     const h = (this._notesLayout && this.mode === 'asm') ? line + note : line;
     root?.style?.setProperty?.('--row-h', h + 'px');
     const changed = this.rowH !== h;
@@ -1319,13 +1321,13 @@ export class CodeViewer {
     const isFnStart=address!=null&&this.symbols.functionCount>0&&this.symbols.isFunctionStart(address);const blk=this.mode==='asm'&&row>=0?this.blockAt(row):null;
     const rawComment=address!=null&&this.commentFor?this.commentFor(address):null;
     const userComment=(typeof rawComment==='string'&&rawComment.trim()?'// '+rawComment.trim():'')+(patchWas?(rawComment&&String(rawComment).trim()?'  ':'')+patchWas:'');
-    const inlineFn=this.showNotes&&!this._notesLayout&&this.mode==='asm'&&isFnStart?(this.symbols.nameAt(address)||''):'';
+    const inlineFn=this.showNotes&&!this._notesLayout&&this.mode==='asm'&&isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';
     if(this._notesLayout&&this.mode==='asm'){
-      const fnName=isFnStart?(this.symbols.nameAt(address)||''):'';if(el._fn!==fnName){el._f.textContent=fnName?'▼ '+fnName:'';el._fn=fnName;}
-      const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?'▼ '+blkName:'';el._sblkName=blkName;}
+      const fnName=isFnStart?(prettyName(this.symbols.nameAt(address))||''):'';if(el._fn!==fnName){el._f.textContent=fnName?fnName:'';el._fn=fnName;}
+      const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?blkName:'';el._sblkName=blkName;}
       let note=userComment;if(!note&&mn&&mn!=='…'&&mn!=='???'&&fixedCtx)note=this._cachedNoteFor(row,arch,address,mn,ops,fixedCtx);if(el._note!==note){el._nt.nodeValue=note;el._note=note;}
     }else if((userComment||inlineFn)&&this.mode==='asm'){
-      if(el._fn!==inlineFn){el._f.textContent=inlineFn?'▼ '+inlineFn:'';el._fn=inlineFn;}
+      if(el._fn!==inlineFn){el._f.textContent=inlineFn?inlineFn:'';el._fn=inlineFn;}
       if(el._sblkName!==''){el._bt.textContent='';el._sblkName='';}
       if(el._note!==userComment){el._nt.nodeValue=userComment;el._note=userComment;}
     }else if(el._note!==''||el._fn!==''||el._sblkName!==''){el._nt.nodeValue='';el._note='';el._f.textContent='';el._fn='';el._bt.textContent='';el._sblkName='';}
@@ -1545,6 +1547,9 @@ export class CodeViewer {
         if (!this.rangeMode && regEl?.dataset?.reg) {
           lastRegToggle = Date.now();
           const reg = regEl.dataset.reg;
+          // A register can occupy the middle of a narrow row. Update the
+          // instruction detail as well as highlighting the register.
+          if (this.instructionDetail && !this.instructionDetail.hidden) this.select(row, false);
           this.setHighlightedReg(this.highlightedReg === reg ? null : reg);
           return;
         }

@@ -431,3 +431,17 @@ graph transforms, and measured viewport values.
   (`tests/decompiler/run.mjs`, `tests/issue-5936-msgsend-symbol-boundary.mjs`,
   `tests/issue-5676-text-target-primitive-string.mjs`).
 - `npm run browser` — real-analysis browser suite (`tests/browser.mjs`).
+
+## Shared labels
+
+Use the same labels in the explorer, command search, menus and sheets.
+
+| 日本語 | English | Meaning |
+| --- | --- | --- |
+| 外部API | External APIs | Functions imported from other libraries |
+| 公開シンボル | Exports | Symbols provided to other programs |
+| 参照元 | Cross-references | Locations that use the selected address |
+| デバッガ | Debugger | Step through instructions |
+| 実行記録 | Execution trace | Inspect an existing recording |
+| 手動で復元 | Manual recovery | Review and override recovered data |
+| サンプル | Sample | A bundled example |

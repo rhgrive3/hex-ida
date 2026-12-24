@@ -1,3 +1,4 @@
+import { prettyName } from './symbol-label.js';
 import { findingCodeSite } from './finding-site.js';
 import { groupReportRows, reportPreset, reportSections, structuralReason } from './auto-report-view.js';
 import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
@@ -32,7 +33,7 @@ function addressText(value) {
 }
 
 function currentFunctionName(app, address) {
-  return app.symbols?.nameAt?.(address) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
+  return prettyName(app.symbols?.nameAt?.(address)) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
 }
 
 function noFileActions(app) {
@@ -309,6 +310,7 @@ function prepareRouteShell(appRoot, routeHost, route) {
   }
   routeHost.hidden = false;
   routeHost.replaceChildren();
+  routeHost.scrollTop = 0;
 }
 
 function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
@@ -338,6 +340,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     },
   }));
   const s = screen(currentFunctionName(app, address), { id:'function', subtitle:addressText(address), actions });
+  s.heading.title = app.symbols?.nameAt?.(address) || s.heading.textContent;
   markMission(app, 'open-function', address);
   const libInfo = libraryInfoAt(app, address);
   if (isFoldable(libInfo)) {
@@ -351,7 +354,10 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   const syncLiveName = () => {
     if (overviewDisposed) return;
     const liveName = currentFunctionName(app, address);
-    if (s.heading) s.heading.textContent = liveName;
+    if (s.heading) {
+      s.heading.textContent = liveName;
+      s.heading.title = app.symbols?.nameAt?.(address) || liveName;
+    }
     updateScreenTitle(s.root);
     router.setCurrentLabel?.(liveName);
   };
@@ -400,6 +406,12 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
       facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      const raw = app.symbols?.nameAt?.(address);
+      if (raw && raw !== prettyName(raw)) {
+        const symbol = h('details', 'ui-raw-symbol');
+        symbol.append(h('summary', null, text('元のシンボル名', 'Original symbol')), h('code', 'mono', raw));
+        facts.body.append(symbol);
+      }
       const roleClass = value.classification || 'UNKNOWN';
       const unifiedStatus = formatAnalysisStatus(result.completeness, roleClass);
       facts.body.append(listRow({
@@ -453,7 +465,22 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       // Nothing inferred is not a card of its own.
       if (rows.length) grid.append(subsystems.root);
 
-      // No "related views" card: it repeated the tab bar above under other names.
+      // Read only the relationships already indexed for this binary.
+      const range = app.program?.functionRange?.(address);
+      if (range) {
+        const callers = app.program.callersOf?.(address, 4) || [];
+        const callees = app.program.calleesOf?.(range.start, range.end, 4) || [];
+        for (const [label, entries] of [[text('呼び出し元', 'Callers'), callers], [text('呼び出し先', 'Callees'), callees]]) {
+          const linked = entries.filter(entry => entry.addr != null);
+          if (!linked.length) continue;
+          const related = card(label);
+          for (const entry of linked) related.body.append(listRow({
+            title:currentFunctionName(app, entry.addr), subtitle:addressText(entry.addr), mono:true,
+            onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),
+          }));
+          grid.append(related.root);
+        }
+      }
       content.replaceChildren(grid);
     } catch (error) {
       if (!overviewDisposed && !localController.signal.aborted && !signal?.aborted) {
@@ -488,7 +515,18 @@ function indexSummary(app) {
     const staged = state?.staged;
     const stages = staged?.stages;
     root.hidden = !stages || staged.status === 'idle';
-    if (root.hidden) return;
+    if (root.hidden) { last = ''; return; }
+    if (staged.status === 'error' || Object.values(stages).some(stage => stage?.status === 'error')) {
+      if (last !== 'error') root.replaceChildren(
+        h('p', 'ui-partial-note', text('索引の作成を完了できませんでした。', 'Indexing did not finish.')),
+        uiButton(text('索引を再作成', 'Retry indexing'), {
+          cls:'ui-secondary-action',
+          onClick:() => app.retryIndexing(),
+        }),
+      );
+      last = 'error';
+      return;
+    }
     const rows = [];
     const labels = {
       names:text('名前のある関数', 'Named functions'), strings:text('文字列', 'Strings'),
@@ -688,15 +726,15 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (!claims.length) {
         const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('自動解析を実行する', 'Run automatic analysis'),
           { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
+        const index = indexSummary(app);
+        disposables.push(index);
         if (result.completeness !== 'complete') {
-          host.replaceChildren(emptyState(text('結果を確認できませんでした', 'No results available'),
+          host.replaceChildren(index.root, emptyState(text('結果を確認できませんでした', 'No results available'),
             partialNote, run));
         } else if (result.hasReport) {
-          host.replaceChildren(emptyState(text('該当する結果はありません', 'No matches'),
+          host.replaceChildren(index.root, emptyState(text('該当する結果はありません', 'No matches'),
             text('目的別の解析が終わりました。', 'Goal analysis finished.'), run));
         } else {
-          const index = indexSummary(app);
-          disposables.push(index);
           host.replaceChildren(index.root, emptyState(
             text('目的別の解析', 'Goal analysis'),
             text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
@@ -736,7 +774,9 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }
       };
       const groups = groupReportRows(claims, claim => claim.source);
-      host.replaceChildren();
+      const index = indexSummary(app);
+      disposables.push(index);
+      host.replaceChildren(index.root);
       if (result.completeness !== 'complete') host.append(h('p', 'ui-partial-note', partialNote));
       if (groups.main.length) appendRows(host, groups.main);
       else host.append(h('p', 'ui-lead', text('見つかった候補はすべて未確認です。', 'Only unverified leads were found.')));

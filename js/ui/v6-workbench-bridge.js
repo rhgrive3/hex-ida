@@ -1839,7 +1839,9 @@ export class V6Workbench {
     prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus)
       ? previousFocus
       : null;
-    const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
+    const focusTarget = mounted?.element?.querySelector?.('input:not([disabled], [type=checkbox], [hidden], [hidden] *), textarea:not([disabled]), select:not([disabled], [hidden] *)')
+      || mounted?.element?.querySelector?.('button[aria-pressed="true"]')
+      || mounted?.element?.querySelector?.('button:not([disabled])')
       || mounted?.element;
     if (focusTarget && typeof focusTarget.focus === 'function') {
       try { focusTarget.focus(); } catch { recordFallback('v6-workbench-bridge:catch_L1743'); }

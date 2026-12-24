@@ -270,16 +270,24 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
   });
   try {
     await page.waitForFunction(() => !!document.querySelector('.ui-explorer-pagination'));
+    if (page.viewportSize().width < 600) {
+      await page.locator('.ui-explorer-more').click();
+      await page.waitForFunction(() => document.querySelector('.ui-explorer-content [role="status"]')?.textContent.includes('400'));
+      check(`${prefix}: loading more keeps the first 200 functions`, await page.locator('.ui-virtual-list').innerText().then(value => value.includes('needle-0')));
+      await page.locator('.ui-filter-toggle').click();
+    }
     await page.getByRole('button', {name:'次のページ', exact:true}).click();
     await page.waitForFunction(() => document.querySelector('.ui-explorer-page')?.value === '2');
     check(`${prefix}: functions after the first 200 are reachable`, await page.locator('.ui-explorer-content').innerText().then(value => value.includes('needle-200')));
     await page.locator('.ui-virtual-list').evaluate(node => { node.scrollTop = 640; });
-    await page.waitForTimeout(30);
+    // Wait for the scroll handler to recycle rows, including on busy WebKit.
+    await page.waitForFunction(() => Number(document.querySelector('.ui-virtual-list [data-virtual-index]')?.dataset.virtualIndex) > 0);
     const before = await page.locator('.ui-virtual-list').innerText();
     const scroll = await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop);
     await page.evaluate(() => window.__hexUi.router.navigate('/code'));
     await page.goBack();
     await page.waitForFunction(() => document.querySelector('.ui-explorer-page')?.value === '2' && document.querySelector('.ui-search-field')?.value === 'needle');
+    await page.waitForFunction(() => Number(document.querySelector('.ui-virtual-list [data-virtual-index]')?.dataset.virtualIndex) > 0);
     check(`${prefix}: query, page and virtual scroll survive browser back`, before === await page.locator('.ui-virtual-list').innerText() && Math.abs(scroll - await page.locator('.ui-virtual-list').evaluate(node => node.scrollTop)) <= 1);
     await page.getByRole('spinbutton', {name:'ページ番号', exact:true}).fill('4');
     await page.locator('.ui-explorer-pagination').getByRole('button', {name:'移動', exact:true}).click();

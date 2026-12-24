@@ -138,15 +138,10 @@
   font-weight: 700;
   white-space: nowrap;
 }
-.product-ui-ready .evidence-badge::before { font-size: .9em; }
 .product-ui-ready .evidence-confirmed { color: var(--ui-confirmed); }
-.product-ui-ready .evidence-confirmed::before { content: "✓"; }
 .product-ui-ready .evidence-likely { color: var(--ui-likely); }
-.product-ui-ready .evidence-likely::before { content: "≈"; }
 .product-ui-ready .evidence-unverified { color: var(--ui-unverified); }
-.product-ui-ready .evidence-unverified::before { content: "?"; }
 .product-ui-ready .evidence-contradicted { color: var(--ui-contradicted); }
-.product-ui-ready .evidence-contradicted::before { content: "!"; }
 .product-ui-ready .ui-evidence-stack { display: grid; gap: 1px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); overflow: hidden; background: var(--ui-border); }
 
 .product-ui-ready .ui-tabs,
@@ -306,7 +301,8 @@
   padding-right: 6px;
   border-left: 2px solid transparent;
   border-radius: 2px;
-  min-height: 1.55em;
+  min-height: max(24px, 1.55em);
+  line-height: max(24px, 1.55em);
 }
 .product-ui-ready .ui-pseudocode-line:not(.prelude) {
   counter-increment: hex-line;
@@ -417,7 +413,7 @@
 /* Learning chapters: readable measure, clear rhythm. */
 .product-ui-ready .ui-learning-doc {
   max-width: 72ch;
-  margin-inline: auto;
+  margin-inline: 0;
   padding: var(--ui-space-5);
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-lg);
@@ -556,6 +552,16 @@
   text-align: left;
   cursor: pointer;
 }
+.product-ui-ready .ui-fold-arrow {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+.product-ui-ready [aria-expanded="true"] > .ui-fold-arrow { transform: rotate(135deg); }
 .product-ui-ready .ui-prelude-fold-bar[hidden] { display: none; }
 .product-ui-ready .ui-prelude-fold-bar:hover {
   background: #1f272e;
@@ -635,6 +641,7 @@
 .product-ui-ready .ui-decompile-notice-raw > summary::-webkit-details-marker { display: none; }
 .product-ui-ready .ui-decompile-notice-raw > summary::before { content: "ⓘ"; color: var(--ui-text-muted); }
 .product-ui-ready .ui-decompile-notice-raw[open] { padding-bottom: 8px; }
+.product-ui-ready .ui-decompile-notice-raw > :is(p, .ui-status-details) { padding-inline: 12px; white-space: normal; overflow-wrap: anywhere; }
 .product-ui-ready .ui-decompile-notice-raw pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--ui-font-xs); }
 
 /* Track D: Bookmarks, Instant Jump, Back/Forward, Clickable Callees & Delta Resume UI */
@@ -775,7 +782,7 @@
 .product-ui-ready .ui-pseudocode .tok-str-link:focus-visible { text-decoration-style: solid; }
 .product-ui-ready .ui-pseudocode-line.is-sig { font-weight: 700; }
 .product-ui-ready .ui-pseudocode-line.is-decl { opacity: 0.92; }
-.product-ui-ready .ui-pseudocode-line.is-decl-last { padding-bottom: 4px; }
+
 .product-ui-ready .ui-pseudocode-line.is-case { color: #f0c674; }
 
 .rows .row .tok-target {
@@ -933,6 +940,12 @@
   font: inherit;
   font-size: var(--ui-font-sm);
   cursor: pointer;
+}
+.product-ui-ready .ui-edited-badge::before {
+  content: "";
+  width: 14px; height: 14px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M3 21l1-5L17 3l4 4L8 20zM14 6l4 4'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 .product-ui-ready .ui-edited-badge {
   display: inline-flex;

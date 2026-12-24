@@ -315,9 +315,6 @@ export function screen(title, { subtitle, actions, id } = {}) {
   const head = h('header', 'ui-screen-head');
   const copy = h('div', 'ui-screen-head-copy');
   const heading = h('h1', 'ui-screen-title', title);
-  // The same glyph identifies a destination in navigation and on its page.
-  const glyph = lineIcon(id === 'finding' ? 'results' : id, { size: 23, cls: 'ui-screen-icon' });
-  if (glyph) heading.prepend(glyph);
   copy.append(heading);
   if (subtitle) copy.append(h('p', 'ui-screen-subtitle', subtitle));
   head.append(copy);
@@ -388,14 +385,8 @@ export function card(title, { subtitle, className = '' } = {}) {
   return { root, body };
 }
 
-export function emptyState(title, text, action, { icon = null } = {}) {
+export function emptyState(title, text, action) {
   const root = h('div', 'ui-state ui-empty-state');
-  const glyph = icon ? lineIcon(icon, { size: 28 }) : null;
-  if (glyph) {
-    const mark = h('span', 'ui-state-icon');
-    mark.append(glyph);
-    root.append(mark);
-  }
   root.append(h('strong', 'ui-state-title', title));
   appendStateText(root, text);
   if (action) root.append(action);

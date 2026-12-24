@@ -1108,7 +1108,7 @@ function renderDetail(app, sheet, root, d, row, region) {
     if (app.bookmarks) {
       const hasBm = !!app.bookmarks.has?.(d.address);
       l.append(tapRow(
-        hasBm ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)') : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
+        hasBm ? pick('ブックマークを解除 (B)', 'Remove bookmark (B)') : pick('このアドレスをブックマーク (B)', 'Bookmark this address (B)'),
         {
           onTap: () => {
             const bmName = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
@@ -1465,12 +1465,11 @@ export function instructionMenu(app, row, x, y) {
       label: pick('ブックマークメモを編集', 'Edit bookmark note'),
       action: () => editInstructionBookmarkNote(app, d.address),
     }] : []),
+    '-',
     ...(sb ? [{
       label: pick('この処理を見る', 'Show this step') + '（' + blockTitle(sb) + '）',
       action: () => showBlockDetail(app, app.semantic.model, sb, app.store.get('currentRegion')),
     }] : []),
-    { label: pick('この関数を調べる', 'Investigate this function'), disabled: !hasAddr,
-      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'report'); } },
     ...(sb ? [{
       label: pick('この値の行き先を追う', 'Follow this value'),
       action: () => showValueFlow(app, app.semantic.model, row, app.store.get('currentRegion')),
@@ -1490,8 +1489,9 @@ export function instructionMenu(app, row, x, y) {
       label: pick('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'),
       action: () => v6.openManualRecoveryPopover({ va: fnStart }),
     }] : []),
+    '-',
     ...patchMenuItems(app, d, hasAddr, row),
-    { label: pick('ここから実行してみる', 'Run from here'), disabled: !hasAddr,
+    { label: pick('ここから実行', 'Run from here'), disabled: !hasAddr,
       action: () => { if (hasAddr) showDebugger(app, fnStart); } },
     '-',
     { label: t('detail.selectRows'), action: () => app.startSelection(row) },
@@ -1517,8 +1517,8 @@ export function instructionMenu(app, row, x, y) {
       action: () => { if (hasAddr) showRename(app, fnStart); } },
     ...(hasAddr && app.bookmarks ? [{
       label: hasBookmark
-        ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)')
-        : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
+        ? pick('ブックマークを解除 (B)', 'Remove bookmark (B)')
+        : pick('このアドレスをブックマーク (B)', 'Bookmark this address (B)'),
       action: () => {
         const name = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
         const added = app.bookmarks.toggle?.(d.address, { name });

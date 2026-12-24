@@ -207,6 +207,7 @@ function prepareRouteShell(appRoot, routeHost, route) {
   }
   routeHost.hidden = false;
   routeHost.replaceChildren();
+  routeHost.scrollTop = 0;
 }
 
 function wrapRouteView(view, routeHost) {

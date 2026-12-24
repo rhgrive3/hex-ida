@@ -762,7 +762,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   root.setAttribute('aria-label', pick('手動復元の上書き設定', 'Manual Recovery Overrides'));
 
   const header = el('div', 'hex-popover-header');
-  header.appendChild(el('span', 'hex-popover-title', pick('手動復元 (Authority L0)', 'Manual Recovery (Authority L0)')));
+  header.appendChild(el('span', 'hex-popover-title', pick('手動で復元', 'Manual Recovery')));
   const closeBtn = el('button', 'hex-popover-close', '×');
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
@@ -792,7 +792,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
 
   const tabBar = el('div', 'hex-recovery-tabs');
   const tabLabels = {
-    segment: pick('セグメント (C/D/U)', 'Segments (C/D/U)'),
+    segment: pick('セグメント', 'Segments (C/D/U)'),
     chunk: pick('関数チャンク', 'Func Chunks'),
     abi: pick('カスタム ABI', 'Custom ABI'),
     stack: pick('スタックスロット', 'Stack Slots'),
@@ -833,9 +833,15 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   });
   const addSegBtn = el('button', 'hex-recovery-add', pick('追加', 'Add'));
   addSegBtn.type = 'submit';
-  segmentForm.appendChild(startVaInput);
-  segmentForm.appendChild(byteLenInput);
-  segmentForm.appendChild(kindSelect);
+  for (const [control, label] of [
+    [startVaInput, pick('開始アドレス', 'Address')],
+    [byteLenInput, pick('バイト数', 'Bytes')],
+    [kindSelect, pick('種別', 'Kind')],
+  ]) {
+    const field = el('label', 'hex-recovery-field', label);
+    field.appendChild(control);
+    segmentForm.appendChild(field);
+  }
   segmentForm.appendChild(addSegBtn);
   segmentForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
@@ -897,8 +903,8 @@ export function renderManualRecoveryPopover(controller, options = {}) {
 
     if (items.length === 0) {
       const emptyMsg = snap.activeTab === 'segment'
-        ? pick('手動セグメントの上書きはまだありません。上のフォームから追加できます。', 'No manual segment overrides yet. Add one using the form above.')
-        : pick('このタブの対話的編集は未実装です（インポート済みの上書きのみ表示します）。', 'Interactive editing for this tab is not yet available (only imported overrides are shown).');
+        ? pick('追加したセグメントはありません。', 'No manual segment overrides yet. Add one using the form above.')
+        : pick('読み込んだ設定はありません。ここでは閲覧のみ可能です。', 'Interactive editing for this tab is not yet available (only imported overrides are shown).');
       listEl.appendChild(el('li', 'hex-recovery-empty', emptyMsg));
     } else {
       for (const line of items) {

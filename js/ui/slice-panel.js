@@ -1,3 +1,4 @@
+import { prettyName } from './symbol-label.js';
 /*
  * Track 10 (§13 / §19): Contextual Backward/Forward Value-Slice Drawer Panel.
  *
@@ -368,8 +369,10 @@ export function renderSlicePanel(controller, options = {}) {
   deobfOnlyLabel.appendChild(el('span', '', pick('難読化解除のみ', 'Deobfuscated only')));
 
   const summaryBadge = el('span', 'hex-slice-deobf-summary', '');
-  controls.appendChild(backBtn);
-  controls.appendChild(fwdBtn);
+  const directions = el('div', 'ui-segmented');
+  directions.appendChild(backBtn);
+  directions.appendChild(fwdBtn);
+  controls.appendChild(directions);
   controls.appendChild(deobfOnlyLabel);
   controls.appendChild(summaryBadge);
 
@@ -418,10 +421,7 @@ export function renderSlicePanel(controller, options = {}) {
 
     if (snap.rootTarget) {
       const targetName = snap.rootTarget.varName || snap.rootTarget.expr;
-      targetMeta.textContent = pick(
-        `${targetName}（${snap.rootTarget.funcName} / ${snap.rootTarget.va}）`,
-        `${targetName} in ${snap.rootTarget.funcName} (${snap.rootTarget.va})`,
-      );
+      targetMeta.textContent = [targetName, prettyName(snap.rootTarget.funcName), snap.rootTarget.va].filter(Boolean).join(' · ');
     } else {
       targetMeta.textContent = '';
     }
@@ -458,7 +458,7 @@ export function renderSlicePanel(controller, options = {}) {
       vaBtn.setAttribute('data-va', step.va);
       vaBtn.setAttribute('data-step-index', String(step.index));
 
-      const fnSpan = el('span', 'hex-slice-func-name', step.funcName);
+      const fnSpan = el('span', 'hex-slice-func-name', prettyName(step.funcName));
       rowHead.appendChild(roleSpan);
       rowHead.appendChild(vaBtn);
       rowHead.appendChild(fnSpan);

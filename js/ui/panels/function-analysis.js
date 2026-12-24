@@ -1,6 +1,7 @@
 import { Sheet, el, button, list, tapRow, toast, alertDialog, userError, noteBox, codeBlock } from '../../ui.js';
+import { statusNotice } from '../primitives.js';
 import { addrHex, sizeText } from '../../format.js';
-import { showDecompiler, showCfg, showCallGraphPanel } from '../../tools.js';
+import { showDecompiler, showCfg, showCallGraphPanel, prettyName } from '../../tools.js';
 import { functionViews, openFunctionView } from '../next-views.js';
 import { decompile as decompileModel } from '../../decompile.js';
 import { t, pick, isJa } from '../../i18n.js';
@@ -24,7 +25,7 @@ function completenessLabel(value) {
 }
 
 function functionName(value, address) {
-  return value?.name ?? `sub_${BigInt(address).toString(16).toUpperCase()}`;
+  return prettyName(value?.name) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
 }
 
 function stale(error) {
@@ -426,7 +427,8 @@ export function showFunctions(app) {
         try { size = typeof item.size === 'bigint' ? item.size : BigInt(item.size); } catch { size = null; }
       }
       if (size != null && size > 0n) details.push(sizeText(size));
-      fragment.append(tapRow(item.name || pick('名前のない関数', 'Unnamed function'), {
+      fragment.append(tapRow(functionName(item, addr), {
+        mono:true,
         sub:details.join('  ·  '),
         onTap:() => { sheet.close(); app.goToFunction(addr); },
       }));
@@ -486,8 +488,8 @@ export function showFunctions(app) {
       const page = await pager.next({ signal });
       if (current !== sequence || signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
       if (page.unsupported) {
-        const reason = page.status?.reason ? `（${page.status.reason}）` : '';
-        status.textContent = pick(`関数一覧は現在の解析経路では利用できません${reason}。`, `Function list is unavailable in this analysis path${reason}.`);
+        status.textContent = pick('関数一覧を表示できません。', 'Function list unavailable.');
+        if (page.status?.reason) results.append(statusNotice(page.status.reason));
         results.append(tapRow(pick('関数一覧を作れませんでした', 'Could not build function list'), { disabled:true }));
         return;
       }
@@ -537,7 +539,8 @@ export function showFunctionSummary(app, row, options = {}) {
 
       const fn = bundle.fn;
       if (!fn || fn.value == null || fn.completeness === 'unsupported') {
-        sheet.body.append(noteBox(pick(`この関数は現在の解析経路では扱えません${fn?.status?.reason ? `（${fn.status.reason}）` : ''}。`, `This function is unavailable in the current analysis path${fn?.status?.reason ? ` (${fn.status.reason})` : ''}.`)));
+        sheet.body.append(fn?.status?.reason ? statusNotice(fn.status.reason)
+          : noteBox(pick('この関数は解析できません。', 'Cannot analyse this function.')));
         return;
       }
 
@@ -614,7 +617,7 @@ export function showFunctionSummary(app, row, options = {}) {
           disabled:true,
         }));
       }
-      if (fn.status?.reason) facts.append(tapRow(pick('解析上の注意', 'Analysis note'), { sub:String(fn.status.reason), disabled:true }));
+      if (fn.status?.reason) sheet.body.append(statusNotice(fn.status.reason));
       sheet.body.append(facts);
 
       if (decompiled) {

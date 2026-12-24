@@ -9,7 +9,7 @@ html.product-ui-ready body {
 }
 
 html.product-ui-ready body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", "Noto Sans CJK JP", sans-serif;
+  font-family: var(--ui-sans);
   min-height: 100svh;
   min-height: 100dvh;
   overscroll-behavior-x: none;
@@ -25,7 +25,7 @@ html.product-ui-ready body {
 .product-ui-ready select { font: inherit; }
 
 .product-ui-ready button { touch-action: manipulation; }
-.product-ui-ready :focus-visible { outline: 3px solid color-mix(in srgb, var(--ui-accent) 70%, transparent); outline-offset: 2px; }
+.product-ui-ready :focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
 .product-ui-ready [hidden] { display: none !important; }
 
 .product-ui-ready .mono { font-family: var(--ui-mono); }

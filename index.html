@@ -128,66 +128,46 @@
             <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
           </div>
         </div>
-        <!-- Exploded view of the Hex mark. Kept inline for the offline viewer. -->
-        <svg class="empty-mark" viewBox="0 0 600 460" fill="none" aria-hidden="true" focusable="false">
-          <defs>
-            <linearGradient id="hx-face" x2=".86" y2="1">
-              <stop stop-color="#bbccff"/><stop offset=".28" stop-color="#879bff"/><stop offset=".73" stop-color="#5365ed"/><stop offset="1" stop-color="#7764eb"/>
-            </linearGradient>
-            <linearGradient id="hx-edge">
-              <stop stop-color="#596aee"/><stop offset=".49" stop-color="#a2bcff"/><stop offset=".51" stop-color="#4852d8"/><stop offset="1" stop-color="#282992"/>
-            </linearGradient>
-            <linearGradient id="hx-board" x2=".25" y2="1">
-              <stop stop-color="#172246"/><stop offset="1" stop-color="#303e78"/>
-            </linearGradient>
-            <radialGradient id="hx-light">
-              <stop stop-color="#5768ff" stop-opacity=".38"/><stop offset="1" stop-color="#4153fd" stop-opacity="0"/>
-            </radialGradient>
-            <pattern id="hx-grid" width="64" height="36" patternUnits="userSpaceOnUse">
-              <path d="M0 0 64 36M64 0 0 36" stroke="#7086e4" stroke-opacity=".16"/>
-              <circle cx="32" cy="18" r="1.3" fill="#879ffc" opacity=".5"/>
-            </pattern>
-            <path id="hx-plate" d="M290 65 Q300 59 310 65L440 138Q450 144 440 150L310 223Q300 229 290 223L160 150Q150 144 160 138Z"/>
-            <path id="hx-wall" d="M155 144V162Q155 165 160 168L290 241Q300 247 310 241L440 168Q445 165 445 162V144L300 222Z"/>
-            <g id="hx-pin" stroke="#99c0ff" stroke-width="2">
-              <path d="M0 0v16l8 5"/><circle cx="8" cy="21" r="2" fill="#99c0ff"/>
+        <!-- Five instructions from the built-in ARM64 sample, _apply_damage. -->
+        <svg class="empty-mark" viewBox="0 0 600 380" fill="none" aria-hidden="true" focusable="false">
+          <rect x="1" y="1" width="598" height="378" rx="14" fill="#151d30" stroke="#35425f"/>
+          <path d="M1 60H599M1 274H599" stroke="#35425f"/>
+          <rect x="1" y="191" width="598" height="36" fill="#273661"/>
+          <path d="M2 191v36" stroke="#98abff" stroke-width="4"/>
+          <g font-family="var(--ui-mono)" font-size="17" fill="#e1e8fc">
+            <text x="25" y="38" font-size="20" font-weight="600">_apply_damage</text>
+            <text x="573" y="38" text-anchor="end" fill="#a9b7d2">ARM64</text>
+            <g fill="#95a6c8">
+              <text x="24" y="107">10000049C</text>
+              <text x="24" y="143">1000004A0</text>
+              <text x="24" y="179">1000004A4</text>
+              <text x="24" y="215" fill="#d9e3ff">1000004A8</text>
+              <text x="24" y="251">1000004AC</text>
             </g>
-            <g id="hx-pins">
-              <use href="#hx-pin" x="177" y="169"/><use href="#hx-pin" x="193" y="178"/>
-              <use href="#hx-pin" x="209" y="187"/><use href="#hx-pin" x="225" y="196"/>
-              <use href="#hx-pin" x="241" y="205"/><use href="#hx-pin" x="257" y="214"/>
-              <use href="#hx-pin" x="273" y="223"/>
+            <g fill="#b4c2df">
+              <text x="146" y="107">08 20 40 B9</text>
+              <text x="146" y="143">09 24 40 B9</text>
+              <text x="146" y="179">29 7C 09 1B</text>
+              <text x="146" y="215" fill="#fff">08 01 09 4B</text>
+              <text x="146" y="251">08 20 00 B9</text>
             </g>
-            <g id="hx-traces" stroke-linejoin="round">
-              <path d="M196 300H104l-37-21H30M210 308l-64 36H76l-35 20M227 318l-82 46v22l-48 27M243 327l-80 45v22l-34 19M261 335l-64 36v36l-32 18M277 344l-48 27v35M203 258l-83-46H65M200 269l-70-39H88l-45-25M193 274l-43-24H57M185 285h-66l-36-20H17"/>
-              <g fill="currentColor" stroke="none">
-                <circle cx="30" cy="279" r="3"/><circle cx="76" cy="344" r="3"/><circle cx="145" cy="386" r="3"/><circle cx="163" cy="372" r="3"/><circle cx="197" cy="407" r="3"/><circle cx="229" cy="406" r="3"/><circle cx="65" cy="212" r="3"/><circle cx="88" cy="230" r="3"/><circle cx="57" cy="250" r="3"/><circle cx="119" cy="285" r="3"/>
-              </g>
+            <g fill="#ffc39e" font-weight="600">
+              <text x="301" y="107">ldr</text>
+              <text x="301" y="143">ldr</text>
+              <text x="301" y="179" fill="#f1adf0">mul</text>
+              <text x="301" y="215" fill="#f1adf0">sub</text>
+              <text x="301" y="251">str</text>
             </g>
-          </defs>
-          <ellipse cx="300" cy="235" rx="300" ry="222" fill="url(#hx-light)"/>
-          <path d="M300 12 584 172V312L300 454 16 312V172Z" fill="url(#hx-grid)"/>
-          <g color="#607cca" stroke="currentColor" stroke-width="1.2" opacity=".65">
-            <use href="#hx-traces"/><use href="#hx-traces" transform="translate(600) scale(-1 1)"/>
+            <text x="353" y="107">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
+            <text x="353" y="143">w9, [x0, <tspan fill="#96bcff">#0x24</tspan>]</text>
+            <text x="353" y="179">w9, w1, w9</text>
+            <text x="353" y="215">w8, w8, w9</text>
+            <text x="353" y="251">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
+            <path fill="none" d="M482 209H559V311H420m8-7-8 7 8 7" stroke="#9cafff" stroke-linejoin="round" stroke-width="2"/>
+            <text x="25" y="317" fill="#9cafff">C</text>
+            <text x="80" y="317" font-size="20">v2 = a1[<tspan fill="#ffc39e">8</tspan>] - a2 * a1[<tspan fill="#ffc39e">9</tspan>];</text>
+            <text x="80" y="350" font-size="20">a1[<tspan fill="#ffc39e">8</tspan>] = v2;</text>
           </g>
-          <g transform="translate(0 140)">
-            <use href="#hx-wall" fill="#191d42" stroke="#6075c5"/>
-            <use href="#hx-plate" fill="url(#hx-board)" stroke="#9db7ff" stroke-width="1.5"/>
-            <use href="#hx-plate" transform="translate(60 29) scale(.8)" fill="#1d2955" stroke="#6987ff" stroke-dasharray="5 4"/>
-            <use href="#hx-pins"/><use href="#hx-pins" transform="translate(600) scale(-1 1)"/>
-          </g>
-          <path d="M155 144v140m290-140v140M300 226v140M300 63V21" stroke="#acbaff" stroke-dasharray="3 5"/>
-          <g transform="translate(0 74)">
-            <use href="#hx-wall" fill="url(#hx-edge)" opacity=".7"/>
-            <use href="#hx-plate" fill="url(#hx-board)" stroke="#a7c4ff" stroke-width="1.5"/>
-            <use href="#hx-plate" transform="translate(39 19) scale(.87)" fill="url(#hx-grid)" stroke="#6d94ff"/>
-            <path d="m187 158 48 27h34l31 18 50-28h30l34-19M187 185l98 55m30 0 98-55" stroke="#92dfff" stroke-width="2"/>
-          </g>
-          <use href="#hx-wall" fill="url(#hx-edge)" stroke="#98a8ff"/>
-          <use href="#hx-plate" fill="url(#hx-face)" stroke="#d0deff" stroke-width="2"/>
-          <use href="#hx-plate" transform="translate(18 8.64) scale(.94)" stroke="#eef6ff" opacity=".45"/>
-          <path d="m231 140 21-12 37 21 37-21-37-21 21-12 83 47-21 12-29-16-37 21 29 16-21 12Z" fill="#212c91" opacity=".48" transform="translate(-11 6)"/>
-          <path d="m231 140 21-12 37 21 37-21-37-21 21-12 83 47-21 12-29-16-37 21 29 16-21 12Z" fill="white" transform="translate(-11 3)"/>
         </svg>
       </div>
     </div>

@@ -947,7 +947,7 @@ test('#9993 recovery form submits to the live controller and validates before re
     ctrl.open('segment');
     const byRole = (role) => view.element.findAll((n) => n.getAttribute('data-role') === role)[0];
     const form = byRole('segment-form');
-    const [start, len, kind] = form.children;
+    const [start, len, kind] = form.children.slice(0, 3).map(field => field.children[0]);
     let submits = 0;
     const submit = () => form.dispatchEvent('submit', { preventDefault() { submits++; } });
     const defaultVa = start.value;

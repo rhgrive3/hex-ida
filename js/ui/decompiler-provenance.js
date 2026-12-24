@@ -1508,13 +1508,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
         // 「関数前の」 is dropped on narrow phones by CSS so the button fits the row.
         // The visible words are the accessible name (no aria-label that says
         // something else); the arrow is decoration.
-        const arrow = h('span', null, preludeShown ? '▾' : '▸');
+        const arrow = h('span', 'ui-fold-arrow');
         arrow.setAttribute('aria-hidden', 'true');
         foldBar.replaceChildren(
           arrow,
           ' ',
           h('span', 'ui-fold-long', text('関数前の', '')),
-          text(`定義 ${count}行`, `Preamble ${count}`),
+          text(`定義 ${count}行`, `Defs ${count}`),
         );
         foldBar.removeAttribute('aria-label');
         foldBar.title = (preludeShown ? hideLabel : showLabel) + '\n' + hint;

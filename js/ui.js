@@ -375,7 +375,7 @@ export function tapRow(label, { sub, right, tag, tagClass, disabled, indent, mon
   main.style.minWidth = '0';
   // 式や命令を並べる行は等幅で。桁がそろわないと、式は式として読めない。
   main.append(el('span', mono ? 'mono' : null, label));
-  if (sub) main.append(el('span', 'sub', sub));
+  if (sub) main.append(el('span', /^0x[0-9a-f]+/i.test(sub) ? 'sub mono' : 'sub', sub));
   li.append(main);
   if (indent) li.classList.add('indent');
   if (tag) li.append(el('span', 'tag' + (tagClass ? ' ' + tagClass : ''), tag));
@@ -571,7 +571,11 @@ export function menu(items, x, y) {
       m.append(head);
       continue;
     }
-    const b = button(noKeys ? stripKeyHint(it.label) : it.label, null, () => { closeMenu(); it.action(); });
+    const label = stripKeyHint(it.label);
+    const b = button(label, null, () => { closeMenu(); it.action(); });
+    if (!noKeys && label !== it.label) {
+      b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim()));
+    }
     /* 表示の切り替え（オン/オフ）は、見た目の ✓ だけでなく支援技術にも状態を伝える。 */
     if (typeof it.checked === 'boolean') {
       b.setAttribute('role', 'menuitemcheckbox');

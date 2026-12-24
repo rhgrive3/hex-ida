@@ -294,10 +294,11 @@ function chapterBlock(app, router, block) {
 
 function renderChapter(app, router, chapter) {
   const index = CHAPTERS.indexOf(chapter);
-  const s = screen(pick(`第${index + 1}章`, `Chapter ${index + 1}`) + ' — ' + chapter.title, {
+  const s = screen(chapter.title, {
     id: 'learn', subtitle: chapter.subtitle,
   });
   const progress = loadProgress();
+  s.heading.prepend(h('span', 'ui-chapter-number', pick(`第${index + 1}章`, `Chapter ${index + 1}`)));
   const navTop = h('div', 'ui-learning-nav');
   navTop.append(uiButton(pick('← 一覧', '← Chapters'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn') }));
   navTop.append(uiButton(progress[chapter.id] ? pick('未読に戻す', 'Mark unread') : pick('読了にする', 'Mark complete'), {

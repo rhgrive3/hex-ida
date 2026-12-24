@@ -1,3 +1,4 @@
+import { prettyName } from './symbol-label.js';
 /*
  * Track 10 (§9): Contextual Y-key / click Type-Edit Popover.
  *
@@ -1071,7 +1072,8 @@ export function renderTypeEditPopover(controller, options = {}) {
     lastHistoryKey = historyKey;
     root.setAttribute('data-open', snap.open ? 'true' : 'false');
     if (snap.target) {
-      targetBadge.textContent = `${snap.target.kind}: ${snap.target.name} @ ${snap.target.va}`;
+      targetBadge.textContent = [prettyName(snap.target.name), snap.target.va].filter(Boolean).join(" · ");
+      targetBadge.title = snap.target.name || "";
     } else {
       targetBadge.textContent = '';
     }
