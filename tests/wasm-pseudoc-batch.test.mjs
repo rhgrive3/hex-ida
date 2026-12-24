@@ -416,3 +416,20 @@ test('REG-AUTO-EMPTY-CONTEXT: empty or stale note entries do not require an over
   assert.equal(changed.nativeWasmUserContext,true);
   assert.match(changed.pseudocode,/\brenamed\(/);
 });
+
+test('REG-AUTO-MIXED-NOTES: only the real NoteStore is represented by its backing maps',async()=>{
+  const {EMPTY_NOTES,NoteStore}=await import('../js/names.js');
+  const instructions=[0x11000400,0xd65f03c0].map((word,i)=>({word,address:0x1000n+4n*BigInt(i),row:i}));
+  const model={architecture:'arm64',instructions},opts={name:'increment',addr:0x1000n,autoWasm:true};
+  const original=decompile(model,opts);
+  assert.deepEqual(decompile(model,{...opts,notes:EMPTY_NOTES}),original);
+  const store=new NoteStore(null);
+  store.names.set('4096','knownName');
+  assert.match(decompile(model,{...opts,notes:store}).pseudocode,/knownName\(/);
+  for (const notes of [
+    {names:{},nameOf:()=> 'renamed'},
+    {vars:new Map(),varName:()=> 'renamed'},
+    {comments:new Map([[0x1000n,'value']]),comment:()=> 'other'},
+    Object.assign(new NoteStore(null),{typeOf:()=> 'int'}),
+  ]) assert.throws(()=>decompile(model,{...opts,notes}),{code:'AUTO_WASM_REQUIRED'});
+});

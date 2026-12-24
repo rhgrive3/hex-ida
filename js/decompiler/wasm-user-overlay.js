@@ -20,6 +20,9 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
+import { NoteStore } from '../names.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+
 const IDENT_START_RE = /[A-Za-z_$]/;
 const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
 const VALID_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -238,6 +241,13 @@ function iterateKeyValue(collection) {
 export function nativeOverlayOptions(options, addr) {
   const notes=options?.notes;
   if (!options?.autoWasm || !notes || typeof notes!=='object') return options;
+  // REG-AUTO-MIXED-NOTES: a custom nameOf() can resolve an address
+  // missing even from a nonempty map. Never discard it during packing.
+  for (const [method,key] of [['nameOf','names'],['comment','comments'],['typeOf','types'],['varName','vars']]) {
+    if (typeof notes[method]==='function' &&
+        (!(notes instanceof NoteStore) || notes[method]!==NoteStore.prototype[method] || !(notes[key] instanceof Map)))
+      autoWasmRequired('user_context','non_enumerable_provider');
+  }
   // REG-AUTO-EMPTY-CONTEXT: an empty comment left by a deletion must
   // not activate the native overlay. Keep the bridge's plain hex keys.
   const address=key=>{
@@ -272,11 +282,6 @@ export function nativeOverlayOptions(options, addr) {
     structs:notes.structs,
     types:scoped(notes.types,sanitizeTypeString),vars:scoped(notes.vars,sanitizeIdentifier),
   };
-  // A method-only provider is not enumerable. Leave it intact so the
-  // bridge can decline instead of silently dropping a requested edit.
-  for (const [method,key] of [['nameOf','names'],['comment','comments'],['typeOf','types'],['varName','vars']]) {
-    if (typeof notes[method]==='function' && notes[key]==null) return options;
-  }
   return {...options,notes:wire};
 }
 
