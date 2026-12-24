@@ -614,6 +614,97 @@ bool seeds(U* p,U words,U n) {
   return true;
 }
 
+// REG-AUTO-SECTION-WINDOWS: fixed ASCII fields never accept a truncated
+// section name. Subtraction is guarded so a wrapped file range cannot pass.
+bool constSections(U* p,U words,U n) {
+  if (words<2 || n>(words-2)/14) return false;
+  auto read=[](const U* x) { return V(x[0]) | (V(x[1])<<32); };
+  const V limit=read(p);
+  auto same=[](const unsigned char* field,const char* name) {
+    U j=0;
+    while (name[j] && field[1+j]==static_cast<unsigned char>(name[j])) ++j;
+    return !name[j] && j==field[0];
+  };
+  for (U i=0;i<n;++i) {
+    U* r=p+2+i*14;
+    const V off=read(r),size=read(r+2);
+    const auto* seg=reinterpret_cast<unsigned char*>(r+4);
+    const auto* name=seg+16;
+    // Longest supported section name fits the 24-byte field.
+    const bool match=(same(name,"__const") &&
+        (same(seg,"__DATA_CONST") || same(seg,"__TEXT") || same(seg,"__DATA"))) ||
+      same(name,"__DATA_CONST.__const") || same(name,"__TEXT.__const") ||
+      same(name,"__DATA.__const") || same(name,".rodata") ||
+      same(name,".data.rel.ro") || same(name,".rdata");
+    p[i]=match && size>=16 && off<=limit && size<=limit-off;
+  }
+  return true;
+}
+
+// REG-UNSHOWN-LANDING-PAD: identifiers are interned without converting
+// addresses to Number. Resolve incoming edges, fall-through and omission
+// in a single lease. A call at the very end can just resume unwinding.
+bool unshown(U* p,U words,U n,U m,U ids) {
+  if (words<2 || n>words/5 || m>words/2 || !ids || ids>words/4) return false;
+  const U members=p[0],shown=p[1];
+  if (members>words || shown>words || 2+5*n+2*m+members+shown+4*ids>words) return false;
+  const U* code=p+2;
+  const U* blocks=code+5*n;
+  const U* rows=blocks+2*m;
+  const U* visible=rows+members;
+  U* index=p+2+5*n+2*m+members+shown;
+  U* address=index+ids;
+  U* state=address+ids;
+  U* seen=state+ids;
+  __builtin_memset(index,0,4*ids*sizeof(U));
+  constexpr U data=1,call=2,branch=4,conditional=8,ret=16,tail=32;
+  for (U i=0;i<n;++i) {
+    auto* r=code+5*i;
+    if (!r[0] || r[0]>=ids || r[1]>=ids || r[2]>=ids || r[3]>=ids || r[4]>63) return false;
+    index[r[0]]=i+1;
+    if (r[1]) address[r[1]]=r[0];
+  }
+  for (U i=0;i<n;++i) {
+    auto* r=code+5*i;
+    if (index[r[0]]==i+1 && (r[4]&branch) && !(r[4]&call) && r[2])
+      state[address[r[2]]]|=1;
+  }
+  U pos=0;
+  bool falls=true;
+  for (U i=0;i<m;++i) {
+    U start=blocks[2*i],count=blocks[2*i+1];
+    if (!start || start>=ids || count>members-pos) return false;
+    state[start]|=falls ? 3u : 2u;
+    U last=0;
+    for (U k=0;k<count;++k) {
+      U row=rows[pos++];
+      if (!row || row>=ids) return false;
+      if (index[row]) {
+        U f=code[5*(index[row]-1)+4];
+        if (!(f&data)) last=f;
+      }
+    }
+    falls=!(last&(ret|tail)) && (!(last&branch) || (last&(call|conditional)));
+  }
+  if (pos!=members) return false;
+  for (U i=0;i<shown;++i) {
+    if (!visible[i] || visible[i]>=ids) return false;
+    seen[visible[i]]=1;
+  }
+  U total=0;
+  bool pad=false,previousCall=false;
+  for (U i=0;i<n;++i) {
+    auto* r=code+5*i;
+    if (!r[3] || (r[4]&data)) continue;
+    if (seen[r[3]]) pad=false;
+    else if (state[r[0]]==2) pad=true;
+    else if (pad && previousCall) { ++total; pad=false; }
+    previousCall=(r[4]&call)!=0;
+  }
+  p[0]=total;
+  return true;
+}
+
 }  // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
@@ -649,6 +740,8 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 17: ok = promote(ptr,words,n,m); break;
     case 18: ok = address_groups(ptr,words,n,m); break;
     case 19: ok = breaks(ptr,words,n); break;
+    case 22: ok=constSections(ptr,words,n); break;
+    case 23: ok=unshown(ptr,words,n,m,flags); break;
     case 21: ok=seeds(ptr,words,n); break;
     case 20:
       if (n<=words/4) {

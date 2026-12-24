@@ -44,6 +44,33 @@ int main() {
       for (uint32_t i=0;i<n;++i) wire[3*i]=3; // pre-indented strings
       return hex_ida_cleanup(wire,sizeof(wire),n,bytes,op);
     };
+    // REG-IDA-NATIVE-DEFINITIONS: all spans are validated before any removal.
+    const char dead[]="static inline int __hex_dead(void) { return 1; }\0int keep;";
+    assert(records(15,dead,2,sizeof(dead))==0 && wire[2]==1 && wire[5]==0);
+    const char global[]="#define global_DEAD 0\0int keep;";
+    assert(records(16,global,2,sizeof(global))==0 && wire[2]==1 && wire[5]==0);
+    const char hint[]="uint64 x0 = 9;";
+    assert(records(17,hint,1,sizeof(hint))==1);
+    assert(records(18,hint,1,sizeof(hint))==0);
+    const char loop[]="  do {";
+    assert(records(19,loop,1,sizeof(loop))==1);
+    assert(records(7,loop,1,sizeof(loop))==0 && wire[2]==8);
+    const char live[]="static inline int __hex_live(void) {return 1;}\0"
+                      "#define global_B 0\0return/**/__hex_live();";
+    for (uint32_t op=20;op<=21;++op) {
+      assert(records(op,live,3,sizeof(live))==0);
+      assert(wire[2]==0 && wire[5]==1 && wire[8]==0);
+    }
+    const char frame[]="__hex_stack_frame";
+    assert(records(18,frame,1,sizeof(frame))==1);
+    // REG-IDA-NATIVE-STRUCT-ARG: a valid slot preserves the member token.
+    const char binding[]="1 1\0N 0 1 0 0 1 read\037node\037node\037Node\037struct Node *\0"
+                         "int read(struct Node *a1)\0{\0    return a1->a1;\0}";
+    assert(records(10,binding,6,sizeof(binding))==0);
+    assert(wire[13]==std::strlen("    return node->a1;"));
+    assert(!std::memcmp(reinterpret_cast<char*>(wire)+wire[12],"    return node->a1;",wire[13]));
+    const char prelude[]="#include <stdint.h>\0int f(void)\0{";
+    assert(records(22,prelude,3,sizeof(prelude))==1);
     const char facts[]="0 8 u\0" "8 8 u";
     const int32_t joined=records(11,facts,2,sizeof(facts));
     assert(joined>0 && wire[joined/4+10]==0xf2e2c3fdu);
@@ -112,6 +139,25 @@ int main() {
   assert(hex_ida_references(data, sizeof(data), 1, 8, 24, 1)<0);
 
   std::memset(data, 0, sizeof(data));
+  // REG-AUTO-SECTION-WINDOWS and REG-UNSHOWN-LANDING-PAD: reject
+  // short buffers, oversized counts and out-of-domain interned references.
+  assert(hex_auto_structure(data, 8,22,1,0,0)<0);
+  assert(hex_auto_structure(data,sizeof(data),22,UINT32_MAX,0,0)<0);
+  data[0]=64; data[2]=48; data[4]=16;
+  std::memcpy(bytes+40,"\x07.rodata",8);
+  assert(hex_auto_structure(data,64,22,1,0,0)==0 && data[0]==1);
+  data[0]=64; data[3]=1;
+  assert(hex_auto_structure(data,64,22,1,0,0)==0 && data[0]==0);
+  std::memset(data,0,sizeof(data));
+  assert(hex_auto_structure(data,8,23,1,1,1)<0);
+  assert(hex_auto_structure(data,sizeof(data),23,1,1,UINT32_MAX)<0);
+  data[2]=2;
+  assert(hex_auto_structure(data,sizeof(data),23,1,1,2)<0);
+  data[2]=1; data[7]=1; data[8]=1;
+  assert(hex_auto_structure(data,sizeof(data),23,1,1,2)<0);
+  data[8]=0;
+  assert(hex_auto_structure(data,sizeof(data),23,1,1,2)==0 && !data[0]);
+  std::memset(data,0,sizeof(data));
   assert(hex_auto_structure(data, 8, 13, 1, 1, 0)<0);
   assert(hex_auto_structure(data, 8, 14, 1, 1, 0)<0);
   data[8]=42; data[11]=512; data[12]=1;

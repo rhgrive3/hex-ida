@@ -1,5 +1,7 @@
 // WASM bridge for ida-style.js idaStyleCore (Phase 15 full-body migration).
 
+import { typedefIndexWasm } from './ida-batch-wasm.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
 import { detectIndentUnit, foldedDeclSource, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
@@ -775,9 +777,11 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     const tdLines = typedefsText.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n')
       .map((ln) => formatFinalLine(null, 0, ln, '', 'decl', ln.trim() === '', usesObjects));
     // Insert right before the function signature (after #include/typedef compile prelude) so stdint types are in scope.
-    let insertAt = 0;
+    const native=typedefIndexWasm(finalLines,options);
+    if (native==null && options?.autoWasm) autoWasmRequired('ida_typedefs','hex_ida_cleanup');
+    let insertAt = native ?? 0;
     const CTRL_HEAD_RE = /^(?:if|else\s+if|while|for|switch)\s*\(/;
-    for (let i = 1; i < finalLines.length; i++) {
+    if (native==null) for (let i = 1; i < finalLines.length; i++) {
       const rawCur = lineText(finalLines[i]);
       const rawPrev = lineText(finalLines[i - 1]);
       const t = rawCur.trim();

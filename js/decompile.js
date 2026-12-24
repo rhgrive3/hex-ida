@@ -18,10 +18,10 @@ import {
 import { recordWasmCall } from './core/wasm-telemetry.js';
 import { buildRenderProvenance } from './decompiler/phase8/render-provenance.js';
 import { autoWasmRequired } from './core/wasm-auto-batch.js';
-import { cleanupBatchWasm, mergeLayoutsWasm } from './decompiler/ida-batch-wasm.js';
+import { cleanupBatchWasm, mergeLayoutsWasm, liftHintWasm, unshownWasm } from './decompiler/ida-batch-wasm.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
-import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
+import { applyWasmUserOverlay, hasOverlayWork, nativeOverlayOptions } from './decompiler/wasm-user-overlay.js';
 import { blocksWithoutDirectEntry } from './expr.js';
 import { knownCallSignature } from './decompiler/call-prototypes.js';
 import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
@@ -410,6 +410,19 @@ export function normalizeStackSlotAliases(inputLines, options = {}) {
   return out;
 }
 
+// REG-IDA-LIFT-DECISION: use the same bounded scanner for automatic output
+// and the stack-frame compatibility route. Forced JS remains a parity oracle.
+function shouldLift(text,options) {
+  const native=liftHintWasm([text],false,options);
+  if (native!=null) return native;
+  if (options?.autoWasm) autoWasmRequired('ida_lift','hex_ida_cleanup');
+  return (
+      /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(text)
+      || /^[A-Za-z_][A-Za-z0-9_\s*]*?\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)\s*\{(?:\s*\/\/.*)?$/m.test(text)
+      || /\b(?:goto\s+\w+|stack_buf|local_sp_|phi_\d+|tmp_\d+|var_\w+)\b/.test(text)
+    );
+}
+
 function tryWasmDecompile(model, opts) {
   const effectiveMode = getEngineMode(opts);
   if (effectiveMode === 'js') {
@@ -495,7 +508,8 @@ function tryWasmDecompile(model, opts) {
     const abiHint = String(
       abiHintCandidates.find((v) => typeof v === 'string' && v.trim().length > 0) ?? '',
     ).trim().toLowerCase();
-    const overlayActive = hasOverlayWork(opts);
+    const overlay = nativeOverlayOptions(opts,baseAddr);
+    const overlayActive = hasOverlayWork(overlay);
     const wasmRes = wasmDecompileX86_64Function({
       bytes,
       baseAddr,
@@ -503,7 +517,7 @@ function tryWasmDecompile(model, opts) {
       abiId: rawAbiId,
       abi: abiHint,
       insns,
-      userOverlayOpts: overlayActive ? opts : null,
+      userOverlayOpts: overlayActive ? overlay : null,
       _engine: opts?._engine ?? null,
     });
     if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
@@ -532,6 +546,7 @@ function tryWasmDecompile(model, opts) {
       wasmAccelerated: true,
     };
     if (overlayActive && !wasmRes.userContextApplied) {
+      if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
       return {
         result: applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName }),
         fallbackReason: null,
@@ -548,7 +563,8 @@ function tryWasmDecompile(model, opts) {
     recordFallback('decompile:missing_arm64_words');
     return { result: null, fallbackReason: 'missing_arm64_words' };
   }
-  const overlayActive = hasOverlayWork(opts);
+  const overlay = nativeOverlayOptions(opts,baseAddr);
+  const overlayActive = hasOverlayWork(overlay);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmArgs = {
     words,
@@ -568,7 +584,7 @@ function tryWasmDecompile(model, opts) {
     globalDataDisplay: opts?.globalDataDisplay === true,
     dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
     dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
-    userOverlayOpts: overlayActive ? opts : null,
+    userOverlayOpts: overlayActive ? overlay : null,
     allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true || opts?.objcSyntax === 'c',
   };
   const identityOverlay = witnessedArm64RetX0Overlay(
@@ -602,11 +618,7 @@ function tryWasmDecompile(model, opts) {
   if (
     opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
-    && (
-      /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(wasmRes.pseudocode)
-      || /^[A-Za-z_][A-Za-z0-9_\s*]*?\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)\s*\{(?:\s*\/\/.*)?$/m.test(wasmRes.pseudocode)
-      || /\b(?:goto\s+\w+|stack_buf|local_sp_|phi_\d+|tmp_\d+|var_\w+)\b/.test(wasmRes.pseudocode)
-    )
+    && shouldLift(wasmRes.pseudocode,opts)
   ) {
     try {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
@@ -664,7 +676,7 @@ function tryWasmDecompile(model, opts) {
   if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
     warnings.push('arm64_32_ilp32_pointer_width:4');
   }
-  const unshown = unshownEntryBlocks(model, wasmRes.sourceMap);
+  const unshown = unshownEntryBlocks(model, wasmRes.sourceMap, opts);
   if (unshown) warnings.push(`unshown-exception-code:${unshown}`);
   const baseOut = {
     pseudocode: finalPseudocode,
@@ -682,6 +694,7 @@ function tryWasmDecompile(model, opts) {
     ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
   if (overlayActive && !wasmRes.userContextApplied) {
+    if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
     return {
       result: applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName }),
       fallbackReason: null,
@@ -739,8 +752,12 @@ export function arm64CodeBreaks(words, baseAddr, options = {}) {
  * its landing pad are nowhere in the text; the reader has to be told.
  * Regression: tests/issue-bainary-call-conservation.test.mjs.
  */
-export function unshownEntryBlocks(model, sourceMap) {
+export function unshownEntryBlocks(model, sourceMap, options = {}) {
   if (!Array.isArray(sourceMap) || !Array.isArray(model?.basicBlocks)) return 0;
+  if (model.basicBlocks.length<2) return 0;
+  const native=unshownWasm(model,sourceMap,options);
+  if (native!=null) return native;
+  if (options.autoWasm) autoWasmRequired('unshown_entries','hex_auto_structure');
   const starts = new Set(blocksWithoutDirectEntry(model));
   if (!starts.size) return 0;
   const shown = new Set();
@@ -765,6 +782,7 @@ function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr
   if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
   if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
   if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
+  if (opts?.cxxEvidence || opts?.notes) liftOpts._preserveUserNames=true;
   const dwarfGlobals = opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null;
   if (dwarfGlobals) liftOpts.dwarfGlobals = dwarfGlobals;
   const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;
@@ -833,7 +851,7 @@ function applyFallbackStackFrameLift(res, model, opts) {
   const isX86_64 = arch === 'x86_64' || arch === 'amd64';
   if (!isArm64 && !isX86_64) return res;
   if (!Array.isArray(res.lines) || res.lines.length === 0) return res;
-  const hasPseudoStackFrame = res.lines.some((line) => {
+  const hasPseudoStackFrame = liftHintWasm(res.lines,true,opts) ?? res.lines.some((line) => {
     const text = typeof line === 'string' ? line : (line && typeof line === 'object' ? String(line.text ?? '') : '');
     return /\b__hex_stack_frame\b/.test(text);
   });

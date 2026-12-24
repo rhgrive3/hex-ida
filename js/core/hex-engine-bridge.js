@@ -7782,7 +7782,8 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
   }
   const hasAnyOpts = Boolean(
-    userOverlayOpts.objcSyntax === 'c'
+    (userOverlayOpts.autoWasm && userOverlayOpts.functionPrototype?.returnType)
+    || userOverlayOpts.objcSyntax === 'c'
     || userOverlayOpts.beginner === true
     || (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object')
     || (userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object'),
@@ -7892,7 +7893,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
 
   const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
   let funcNameOverride = '';
-  let retTypeOverride = '';
+  let retTypeOverride = userOverlayOpts.autoWasm ? sanitizeType(userOverlayOpts.functionPrototype?.returnType) : '';
   const syncedTypePairs = [];
   const explicitlyBoundVars = new Set();
   const renamedVars = new Set();
@@ -8387,7 +8388,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           ))
         )
       );
-      const deferUserOverlayToJs = Boolean(userOverlayOpts && (functionPrototype || hasObjcVarOrCxxOverlay));
+      const deferUserOverlayToJs = Boolean(userOverlayOpts && !userOverlayOpts.autoWasm && (functionPrototype || hasObjcVarOrCxxOverlay));
       userCtxState = deferUserOverlayToJs
         ? { active: false, synced: false, dirty: false, namedAddrs: new Set() }
         : syncUserContextToWasm(ex, userOverlayOpts, baseAddr, 'decompile');

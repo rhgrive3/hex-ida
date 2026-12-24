@@ -2600,7 +2600,9 @@ uint32_t strip_comments(char* s, uint32_t n, bool& block) {
       if (c=='\\' && i+1<n) s[out++]=s[++i];
       else if (c==quote) quote=0;
     } else if (c=='/' && next=='/') break;
-    else if (c=='/' && next=='*') { block=true; ++i; }
+    // REG-IDA-ONE-LEASE: return/**/__hex_live() references the helper.
+    // C translation replaces a comment with a space, never token pasting.
+    else if (c=='/' && next=='*') { s[out++]=' '; block=true; ++i; }
     else {
       if (c=='"' || c=='\'') quote=c;
       s[out++]=c;

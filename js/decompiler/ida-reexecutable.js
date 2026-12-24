@@ -1,7 +1,7 @@
 // @ts-check
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { cleanupBatchWasm, unusedDefinitionsWasm } from './ida-batch-wasm.js';
+import { cleanupBatchWasm } from './ida-batch-wasm.js';
 import { countCodeBraces, countIdent, matchParen, splitTop } from './ida-style-lex.js';
 
 function inlineRoStringGlobalDefines(lines) {
@@ -1278,12 +1278,16 @@ function cleanupReexecutableCasts(lines) {
 
 function pruneUnusedStaticInlineHelpers(lines, options) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
+  const pruned=cleanupBatchWasm(lines,15,options);
+  if (pruned) return pruned;
+  if (options?.autoWasm) autoWasmRequired('ida_references','hex_ida_cleanup');
+  // Explicit JS mode and legacy engines retain the reference implementation.
   const texts = lines.map((x) => (typeof x === 'string' ? x : String(x?.text ?? '')));
   // Locate all `static inline ... __hex_<name>(...) { ... }` helper spans (single or multi-line)
   const helpers = [];
   for (let i = 0; i < texts.length; i++) {
     const t = texts[i];
-    const m = /^\s*static\s+inline\b[^;{]*\b(__hex_[A-Za-z0-9_]+)\s*\(/.exec(t);
+    const m = /^\s*static\s+inline\b[^;{(=]*\b(__hex_[A-Za-z0-9_]+)\s*\(/.exec(t);
     if (!m) continue;
     let depth = 0;
     let sawOpen = false;
@@ -1320,9 +1324,7 @@ function pruneUnusedStaticInlineHelpers(lines, options) {
   }
   if (helpers.length === 0) return lines;
 
-  const native = unusedDefinitionsWasm(texts, helpers, true, options);
-  if (!native && options?.autoWasm) autoWasmRequired('ida_references','hex_ida_references');
-  const dropped = native ?? unusedHelpersJs(texts, helpers);
+  const dropped = unusedHelpersJs(texts, helpers);
   if (dropped.size === 0) return lines;
 
   // Also drop now-empty `#ifndef __HEX_FP_BITCAST_HELPERS ... #endif` guard block (only if a helper inside was dropped)
@@ -1377,7 +1379,7 @@ function unusedHelpersJs(texts, helpers) {
           continue;
         }
         if (s[k] === '/' && k + 1 < s.length && s[k + 1] === '/') break;
-        if (s[k] === '/' && k + 1 < s.length && s[k + 1] === '*') { inBC = true; k++; continue; }
+        if (s[k] === '/' && k + 1 < s.length && s[k + 1] === '*') { out += ' '; inBC = true; k++; continue; }
         out += s[k];
       }
       strippedTexts.push(out);
@@ -1408,6 +1410,10 @@ function unusedHelpersJs(texts, helpers) {
 
 function pruneUnusedGlobalDefines(lines, options) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
+  const pruned=cleanupBatchWasm(lines,16,options);
+  if (pruned) return pruned;
+  if (options?.autoWasm) autoWasmRequired('ida_references','hex_ida_cleanup');
+  // Explicit JS mode and legacy engines retain the reference implementation.
   const texts = lines.map((x) => (typeof x === 'string' ? x : String(x?.text ?? '')));
   const defineIdx = [];
   for (let i = 0; i < texts.length; i++) {
@@ -1415,9 +1421,6 @@ function pruneUnusedGlobalDefines(lines, options) {
     if (dm) defineIdx.push({ idx: i, name: dm[1] });
   }
   if (defineIdx.length === 0) return lines;
-  const unused = unusedDefinitionsWasm(texts, defineIdx.map(({ idx, name }) => ({ start:idx, end:idx, name })), false, options);
-  if (!unused && options?.autoWasm) autoWasmRequired('ida_references','hex_ida_references');
-  if (unused) return unused.size ? lines.filter((_, i) => !unused.has(i)) : lines;
   const drop = new Set();
   for (const { idx, name } of defineIdx) {
     const re = new RegExp(`\\b${name}\\b`);
@@ -1606,6 +1609,15 @@ function ensureStringHeaderForMemset(lines) {
 /** Clean up lifted C before the engine checks the complete translation unit. */
 export function cleanupReexecutableLines(lines, options = {}, bufferPass = null) {
   if (!lines.length) return lines;
+  if (options?.autoWasm) {
+    const batch=cleanupBatchWasm(lines,bufferPass?21:20,options);
+    if (batch) {
+      if (bufferPass) bufferPass.applied=true;
+      return batch;
+    }
+    // A very large unit can fit as individual Wasm passes but exceed
+    // the combined arena. The split path still requires every native pass.
+  }
   const native=cleanupBatchWasm(lines,12,options);
   if (!native && options?.autoWasm) autoWasmRequired('ida_types','hex_ida_cleanup');
   const cleaned=native ?? cleanupReexecutableCasts(

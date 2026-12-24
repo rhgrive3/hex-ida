@@ -232,6 +232,54 @@ function iterateKeyValue(collection) {
   return [];
 }
 
+// REG-AUTO-USER-CONTEXT. Serialize object stores into the same ABI as live
+// Maps. Register defaults first, then scoped overrides. Native context
+// owns substitution, including register aliases and declaration types.
+export function nativeOverlayOptions(options, addr) {
+  const notes=options?.notes;
+  if (!options?.autoWasm || !notes || typeof notes!=='object') return options;
+  // REG-AUTO-EMPTY-CONTEXT: an empty comment left by a deletion must
+  // not activate the native overlay. Keep the bridge's plain hex keys.
+  const address=key=>{
+    const v=typeof key==='string' && /^[0-9a-f]*[a-f][0-9a-f]*$/i.test(key.trim())
+      ? BigInt('0x'+key.trim()) : toBigIntSafe(key);
+    return v!=null && v>=0n && v<=0xffffffffffffffffn?v:null;
+  };
+  const addressed=(values,clean)=>{
+    if (values==null) return values;
+    const result=new Map();
+    for (const [key,value] of iterateKeyValue(values)) {
+      const va=address(key), text=clean(value);
+      if (va!=null && text) result.set(va,text);
+    }
+    return result;
+  };
+  const scoped=(values,clean)=>{
+    if (values==null) return values;
+    const all=[],specific=[];
+    for (const [key,value] of iterateKeyValue(values)) {
+      const name=String(key).trim(), sep=name.indexOf(':');
+      const sanitized=clean(value);
+      if (!sanitized || !name) continue;
+      if (sep<0) all.push([String(addr)+':'+name,sanitized]);
+      else if (address(name.slice(0,sep))===addr && name.slice(sep+1).trim())
+        specific.push([String(addr)+':'+name.slice(sep+1).trim(),sanitized]);
+    }
+    return new Map([...all,...specific]);
+  };
+  const wire={
+    names:addressed(notes.names,sanitizeSymbolName),comments:addressed(notes.comments,sanitizeCommentText),
+    structs:notes.structs,
+    types:scoped(notes.types,sanitizeTypeString),vars:scoped(notes.vars,sanitizeIdentifier),
+  };
+  // A method-only provider is not enumerable. Leave it intact so the
+  // bridge can decline instead of silently dropping a requested edit.
+  for (const [method,key] of [['nameOf','names'],['comment','comments'],['typeOf','types'],['varName','vars']]) {
+    if (typeof notes[method]==='function' && notes[key]==null) return options;
+  }
+  return {...options,notes:wire};
+}
+
 function buildNotesIndex(notes) {
   const namesByAddr = new Map();
   const commentsByAddr = new Map();

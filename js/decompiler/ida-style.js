@@ -24,7 +24,7 @@
 import { countCodeBraces, countIdent, hasMessageSend, isIdentCharCode, isWholeMessageSend, matchParen, splitTop } from './ida-style-lex.js';
 import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { cleanupBatchWasm, debugLayoutsWasm, maskLinesWasm, unitPlanWasm } from './ida-batch-wasm.js';
+import { cleanupBatchWasm, debugLayoutsWasm, loopHintWasm, maskLinesWasm, unitPlanWasm } from './ida-batch-wasm.js';
 import { hideRepeatedCompareComments } from './ida-compare-comments.js';
 import { cleanupReexecutableLines } from './ida-reexecutable.js';
 import { cStringLiteral } from './string-literals.js';
@@ -4337,6 +4337,7 @@ function idaStyleCore(lines, options, plan = null) {
   });
   if (wasmRes !== undefined) {
     let outWasm = wasmRes;
+    const hints={loop:null};
     if (
       outWasm !== null
       && typeof idaPointersMod.rewriteDwarfStructsOnLines === 'function'
@@ -4353,13 +4354,16 @@ function idaStyleCore(lines, options, plan = null) {
       && options?.inferStructs !== false
       && typeof idaPointersMod.inferParamStructsOnLines === 'function'
     ) {
-      const native=outWasm.length?cleanupBatchWasm(outWasm,7,wasmOpts):outWasm;
+      const native=outWasm.length?cleanupBatchWasm(outWasm,7,wasmOpts,hints):outWasm;
       if (!native && options?.autoWasm) autoWasmRequired('ida_layouts','hex_ida_cleanup');
       if (native && wasmOpts._nativeLayouts) wasmOpts._nativeLayouts.native=true;
       const infOut=native ?? idaPointersMod.inferParamStructsOnLines(outWasm,wasmOpts);
       if (Array.isArray(infOut)) outWasm = infOut;
     }
-    if (Array.isArray(outWasm) && options?.structure !== false && outWasm.some((l) => /^\s*do(?:\s*\{)?\s*$/.test(lineText(l)))) {
+    if (Array.isArray(outWasm) && options?.structure !== false) {
+      const loop=hints.loop ?? loopHintWasm(outWasm,wasmOpts);
+      if (loop==null && options?.autoWasm) autoWasmRequired('ida_loops','hex_ida_cleanup');
+      if (!(loop ?? outWasm.some(l=>/^\s*do(?:\s*\{)?\s*$/.test(lineText(l))))) return outWasm;
       const postObj = outWasm.some((x) => x !== null && typeof x === 'object'), postIndent = postObj ? 4 : detectIndentUnit(outWasm);
       const postRecs=recordsFromLines(outWasm,postIndent,options);
       const input=postRecs.map((r,index)=>({text:r.code,index,indent:r.indent}));
