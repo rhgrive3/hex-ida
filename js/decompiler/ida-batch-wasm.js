@@ -251,7 +251,9 @@ export function debugLayoutsWasm(lines,options) {
     for (const [i,p] of proto.params.entries()) {
       const binding=bindings instanceof Map?bindings.get(p?.name):bindings[p?.name];
       if (!binding) continue;
-      const flags=(binding.isPointer===true?1:0)|(binding.byValIndirect?2:0);
+      const vars=options._userVars,scope=options._userScope;
+      const edited=vars instanceof Map && (vars.has(scope+'a'+(i+1)) || vars.has(scope+'x'+i));
+      const flags=(binding.isPointer===true?1:0)|(binding.byValIndirect?2:0)|(edited?4:0);
       meta.push('N '+[i,proto.params.length,index(binding.paramIndex),index(binding.regIdx),flags].join(' ')+
         ' '+[proto.name,p?.name,binding.name,binding.structName,p?.type].map(field).join('\x1f'));
     }

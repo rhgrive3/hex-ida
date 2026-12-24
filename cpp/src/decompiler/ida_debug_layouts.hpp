@@ -92,7 +92,11 @@ bool restoreDebugName(Arena& a,Row* rows,U n,U sig,U open,U close,Cursor c) {
       index!=pi || index!=reg || flags!=1) return true;
   Str fn=c.id(); if (!debugId(fn) || !c.take('\x1f')) return true;
   Str name=c.id();
-  if (!debugId(name) || name.p[0]=='_' || !c.take('\x1f') ||
+  // #10178 REG-10178-DWARF-MACROS: stdbool.h can expand a DWARF
+  // name such as true to 1 even if the spelling never occurs in the unit.
+  if (!debugId(name) || name.p[0]=='_' ||
+      any(name,"bool true false NULL nil nullptr class namespace template") ||
+      !c.take('\x1f') ||
       !eq(name,c.id()) || !c.take('\x1f')) return true;
   Str type=c.id();
   if (!debugId(type) || !c.take('\x1f')) return true;

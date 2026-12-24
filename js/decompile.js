@@ -624,7 +624,7 @@ function tryWasmDecompile(model, opts) {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
         ? wasmRes.lines
         : wasmRes.pseudocode.split('\n');
-      const { liftOpts, structRegistry, addrHex } = buildReexecutableLiftOpts(model, opts, {
+      const { liftOpts, structRegistry, addrHex } = buildReexecutableLiftOpts(model, overlay, {
         isArm64Ilp32,
         baseAddr,
         funcName,
@@ -782,7 +782,14 @@ function buildReexecutableLiftOpts(model, opts, { isArm64Ilp32 = false, baseAddr
   if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
   if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
   if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
-  if (opts?.cxxEvidence || opts?.notes) liftOpts._preserveUserNames=true;
+  // #10178 REG-10178-SCOPED-DWARF: EMPTY_NOTES and another
+  // function's edits do not own this parameter. The automatic adapter
+  // already normalized the slots to the current function's decimal key.
+  if (opts?.autoWasm && opts.functionDwarfTypes) {
+    liftOpts._preserveUserNames=hasOverlayWork({cxxEvidence:opts.cxxEvidence});
+    liftOpts._userVars=opts.notes?.vars;
+    liftOpts._userScope=String(baseAddr)+':';
+  }
   const dwarfGlobals = opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null;
   if (dwarfGlobals) liftOpts.dwarfGlobals = dwarfGlobals;
   const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;

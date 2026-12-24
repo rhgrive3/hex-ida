@@ -433,3 +433,29 @@ test('REG-AUTO-MIXED-NOTES: only the real NoteStore is represented by its backin
     Object.assign(new NoteStore(null),{typeOf:()=> 'int'}),
   ]) assert.throws(()=>decompile(model,{...opts,notes}),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-10178-SCOPED-DWARF: unrelated notes cannot mask a proven name',async()=>{
+  const {EMPTY_NOTES}=await import('../js/names.js');
+  const instructions=[0xb9400000,0xd65f03c0].map((word,i)=>({word,address:0x1000n+4n*BigInt(i),row:i}));
+  const read=notes=>decompile({architecture:'arm64',instructions},{name:'read',addr:0x1000n,autoWasm:true,notes,
+    functionPrototype:{name:'read',returnType:'int',params:[{name:'node',type:'struct Node *'}]},
+    functionDwarfTypes:{params:{node:{name:'node',paramIndex:0,regIdx:0,structName:'Node',isPointer:true}}}}).pseudocode;
+  const original=read(undefined);
+  assert.match(original,/return \*node;/);
+  assert.equal(read(EMPTY_NOTES),original);
+  assert.equal(read({vars:{'8192:a1':'elsewhere'}}),original);
+  assert.equal(read({vars:{'4096:a2':'otherSlot'}}),original);
+  assert.match(read({vars:{'4096:a1':'chosen'}}),/return \*chosen;/);
+  assert.match(read({vars:{'4096:a1':'a1'}}),/return \*a1;/);
+});
+
+test('REG-10178-DWARF-MACROS: a standard macro cannot replace an argument',async()=>{
+  const {debugLayoutsWasm}=await import('../js/decompiler/ida-batch-wasm.js');
+  const lines=['#include <stdbool.h>','#include <stddef.h>','int read(struct Node *a1)','{','    return a1->value;','}'];
+  for (const name of ['bool','true','false','NULL','nil','nullptr','class','namespace','template','_Bool']) {
+    const options={autoWasm:true,reexecutable:true,
+      functionPrototype:{name:'read',params:[{name,type:'Node *'}]},
+      functionDwarfTypes:{params:{[name]:{name,paramIndex:0,regIdx:0,structName:'Node',isPointer:true}}}};
+    assert.deepEqual(debugLayoutsWasm(lines,options),lines,name);
+  }
+});
