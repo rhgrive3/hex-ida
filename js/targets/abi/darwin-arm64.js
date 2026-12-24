@@ -1,4 +1,5 @@
 import { ABIPlugin } from './registry.js';
+import { hasAAPCS64PointerEvidence } from './aapcs64-core.js';
 import {
   aggregateLayoutDescriptorPresent,
   aggregateRequiresIndirectCopy,
@@ -141,7 +142,7 @@ function complexLayoutMatches(type,layout,longDoubleBits) {
 function parameterClass(param) {
   const type = String(param?.type || param?.name || '').toLowerCase();
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
-  const pointer = param?.pointer === true || param?.isPointer === true || pointerSpelling(`${type} ${cls}`);
+  const pointer = hasAAPCS64PointerEvidence(param, type, cls);
   const complex = !pointer && complexTypeSpelling(type, cls, aggregateLayoutDescriptorPresent(param) || param?.aggregate === true || param?.isAggregate === true);
   const appleLongDouble = !pointer && isAppleLongDoubleScalar(type, cls);
   const hfaMeta = descriptorBoolean(param, 'hfa');
@@ -438,9 +439,12 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
           ...(forceStack ? { variadicAnonymous:true } : {}),
         };
       if (reg) srcs.push(registerSource(reg, 64));
-      else { stackArguments.push(entry); stackOffset = stackPointerOffset + 8; }
+      else {
+        stackArguments.push(entry);
+        stackOffset = stackPointerOffset + 8;
+        stackArgsMayContainPointers = true;
+      }
       arguments_.push(entry);
-      stackArgsMayContainPointers = true;
       continue;
     }
     if (c.aggregate && !c.aggregateAlignmentProven) {

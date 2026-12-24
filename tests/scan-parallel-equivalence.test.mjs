@@ -744,6 +744,36 @@ async function setupWorkerWithRegions(worker, { file, regions, functionStarts = 
 
 /* ── 1. Multi-chunk scanProgram bit-exactness vs single-worker baseline ── */
 
+test('B-005: PC-relative writes to XZR do not emit references or change known SP', async () => {
+  const words = new Uint32Array([
+    0x9000001f, 0x910043e1, 0x1000001f, 0x90000002,
+    0x9100405f, 0x9000001f, 0x910023e1, RET,
+  ]);
+  const bytes = wordsToBytes(words);
+  const file = makeFileFromBytes('zero-register.bin', bytes);
+  const region = {
+    id:'text', section:'__text', segment:'__TEXT', fileOffset:0n,
+    vmAddr:0x1000n, size:BigInt(bytes.length), exec:true, zerofill:false,
+  };
+  const worker = createClassicLegacyWorker({ standalone:true });
+  await setupWorkerWithRegions(worker, { file, regions:[region] });
+  const legacy = await worker.call('scanProgram', { regionId:region.id });
+  const { HexScanCore:core } = createVmScanWorker();
+  const current = await core.scanProgramChunk({ file, region, chunkStart:0, chunkEnd:bytes.length });
+  for (const scan of [legacy, current]) {
+    assert.deepEqual(Array.from(scan.refFrom), [0x1010n, 0x1018n]);
+    assert.deepEqual(Array.from(scan.refTo), [0x1010n, 0x1018n]);
+  }
+  const loopWords = [0x9000001f, 0x17ffffff]; // ADRP XZR; B to first instruction
+  const loopBytes = wordsToBytes(loopWords);
+  const loopFile = makeFileFromBytes('zero-register-loop.bin', loopBytes);
+  const loop = await core.scanStage1Chunk({
+    file:loopFile, region:{ ...region, size:BigInt(loopBytes.length) },
+    chunkStart:0, chunkEnd:loopBytes.length,
+  });
+  assert.deepEqual(Array.from(loop.loopKillMasks), []);
+});
+
 test('1.1 multi-chunk scanProgram bit-exactness vs single-worker baseline (planProgramChunks + 4-chunk j->j+2 routing + all §3.1 fixtures)', async () => {
   const fx = buildComprehensiveArm64Fixture();
   const worker = createClassicLegacyWorker({ standalone: false });

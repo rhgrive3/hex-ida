@@ -1774,6 +1774,19 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       ulebVal = x.value;
       ulebBytes = x.bytes;
     }
+    // Deltas have the same unsigned 64-bit domain in the resident fast
+    // path, cached spans and cross-span BinaryReader fallback. A 10-byte
+    // encoding with high payload bits is not a valid address delta.
+    if (ulebBytes === 10 && ulebVal > 0xffffffffffffffffn) {
+      if (inBatch) {
+        flushBatch();
+        if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+      }
+      status.complete = false;
+      status.partialReason = 'uleb-overflow';
+      image.warnings.push(`LC_FUNCTION_STARTS: ULEB128 exceeds 64 bits @ 0x${(r.base + BigInt(p - ulebBytes)).toString(16)}`);
+      break;
+    }
     if (ulebSmall === 0 || (ulebSmall < 0 && ulebVal === 0n)) {
       if (inBatch) {
         flushBatch();

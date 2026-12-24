@@ -15,18 +15,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Adversarial policy and checkout tests
         run: node --test tests/ci/ci-cache-contract.test.mjs tests/ci/ci-input-manifest.test.mjs tests/ci/ci-signed-receipt.test.mjs tests/ci/ci-protected-run.test.mjs tests/ci/ci-exact-memo.test.mjs tests/ci/ci-shadow-integrity.test.mjs tests/ci/ci-local-quality-cache.test.mjs tests/ci/ci-authenticated-result.test.mjs
       - name: Generate advisory shard plan (not admission evidence)
         run: node tools/ci/shadow-plan.mjs > "$RUNNER_TEMP/hex-ci-plan.json"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-advisory-plan
           path: ${{ runner.temp }}/hex-ci-plan.json
@@ -36,11 +36,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install and identify isolated toolchain
@@ -80,11 +80,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install and identify isolated toolchain
@@ -116,11 +116,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install and identify isolated toolchain
@@ -149,7 +149,7 @@ jobs:
           time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-warm.json" > /dev/null
           ccache --show-stats
           node --input-type=module -e 'import fs from "node:fs"; import assert from "node:assert/strict"; const [a,b,c]=process.argv.slice(1).map(p=>JSON.parse(fs.readFileSync(p,"utf8"))); assert.equal(a.totalFunctions,5000); assert.equal(a.functionEvidence.length,5000); assert.equal(new Set(a.functionEvidence.map(f=>f.idx)).size,5000); assert.deepEqual(b,a); assert.deepEqual(c,a);' "$RUNNER_TEMP/quality-reference.json" "$RUNNER_TEMP/quality-cold.json" "$RUNNER_TEMP/quality-warm.json"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: quality-shadow-comparison
@@ -160,7 +160,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -170,7 +170,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/hex-toolchain-lock"
           snapshot="$(date -u -d '2 days ago' +%Y%m%dT000000Z)"
           time bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-lock" "$snapshot"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: hex-toolchain-lock-shadow

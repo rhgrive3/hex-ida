@@ -15,6 +15,47 @@ async function preAbortedFreeSlotNeverClaims() {
   harness.close();
 }
 
+/* AUDIT-F-05: claim accepts task IDs by string coercion. Cancellation
+   during that synchronous caller callback must happen before a Worker request
+   or waiter registration; use a real AbortSignal on both allocation paths. */
+async function taskIdNormalizationCanCancelBeforeAllocation() {
+  const results = [];
+  for (const occupied of [false, true]) {
+    const harness = await createHarness();
+    if (occupied) await harness.pool.claim({ taskId: 'occupy-slot' });
+    const controller = new AbortController();
+    let normalizations = 0;
+    const taskId = {
+      toString() {
+        normalizations += 1;
+        controller.abort('cancel-while-normalizing-task-id');
+        return 'cancelled-task';
+      },
+    };
+    const settled = harness.pool.claim({ taskId, signal: controller.signal }).then(
+      () => 'claimed',
+      (error) => isCancelled(error) ? 'cancelled' : String(error),
+    );
+    try {
+      results.push({
+        occupied,
+        outcome: await Promise.race([settled, tick().then(() => 'pending')]),
+        remoteClaims: harness.coordinator.claimCount,
+        claimed: harness.pool.status().claimedCount,
+        waiting: harness.pool.status().waiting,
+        normalizations,
+      });
+    } finally {
+      harness.close();
+      await settled;
+    }
+  }
+  assert.deepEqual(results, [
+    { occupied: false, outcome: 'cancelled', remoteClaims: 0, claimed: 0, waiting: 0, normalizations: 1 },
+    { occupied: true, outcome: 'cancelled', remoteClaims: 1, claimed: 1, waiting: 0, normalizations: 1 },
+  ]);
+}
+
 async function queuedCancellationRollsBackEstablishedClaim() {
   const harness = await createHarness({ holdSecondClaim: true });
   const first = await harness.pool.claim({ taskId: 'first' });
@@ -379,6 +420,7 @@ async function waitUntil(predicate, message) {
 }
 
 await preAbortedFreeSlotNeverClaims();
+await taskIdNormalizationCanCancelBeforeAllocation();
 await queuedCancellationRollsBackEstablishedClaim();
 await failedRollbackQuarantinesFrame();
 await closeRemovesQueuedClaimAbortListener();

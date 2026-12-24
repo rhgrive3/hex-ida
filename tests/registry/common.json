@@ -113,12 +113,7 @@
     {
       "path": "tests/analysis-resume-persistence.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 8 - app waits for resume completion before starting Swift metadata warmup",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/analysis-services-consolidated-regressions.test.mjs",
@@ -632,12 +627,7 @@
     {
       "path": "tests/blind200-aggregate.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 7 - CLI end-to-end produces valid JSON summary and Markdown report",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/blind200-prepare.test.mjs",
@@ -647,12 +637,7 @@
     {
       "path": "tests/build-web-bundle.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - tests/build-web-bundle.test.mjs",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/c2-c3-c5-c6-regressions.test.mjs",
@@ -707,12 +692,7 @@
     {
       "path": "tests/class-tree-filters.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 8 - does not falsely flag common app/game names, nested leaf names, or cluster-only app prefixes as SDKs",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/codefuse-stack-guard-and-posix-proto.test.mjs",
@@ -1150,12 +1130,7 @@
     {
       "path": "tests/direct-recompilability-emitter-phase1.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 7 - final C AST preserves the declared stack identity through expression rewriting",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-auto-control.test.mjs",
@@ -1396,12 +1371,7 @@
     {
       "path": "tests/fe-sweep-r1-track-03.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 8 - [T3-04, T3-07, T3-08, T3-11, T3-15, T3-16, T3-17] targeted source invariants for product-base and product-hardened",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/fe-sweep-r1-track-04.test.mjs",
@@ -1571,12 +1541,7 @@
     {
       "path": "tests/field-access-artifact.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - one consumer abort does not cancel a shared region request still used by another consumer",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/format-mnemonic-class.test.mjs",
@@ -1704,12 +1669,7 @@
     {
       "path": "tests/global-ref-stats.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 1 - global reference aggregation counts data targets once and reuses the completed artifact",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/goals-hygiene-comprehensive.test.mjs",
@@ -5719,12 +5679,7 @@
     {
       "path": "tests/issue-indirect-call-and-toolbar-addr.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/issues-101-112.mjs",
@@ -7423,12 +7378,7 @@
     {
       "path": "tests/pass3-track-d-targets-abi.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 3 - P3-S08-001: MICROSOFT_VECTORCALL_ABI.classifyEntryRegister recognizes ymm0-ymm5 and xmm0-xmm5",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/pass3-track-e-worker-discovery.test.mjs",
@@ -18935,12 +18885,7 @@
     {
       "path": "tests/tempo-startup-cache.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - Goal 3: AnalysisResumeStore.updateLastFileMeta avoids rewriting the multi-MB Blob and app.js skips saveLastFile on restore",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/test-diff-features-auto-perf.mjs",
@@ -19141,12 +19086,7 @@
     {
       "path": "tests/v6-oss-ghidra-til.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-oss-llvm-demangle.test.mjs",
@@ -19246,12 +19186,7 @@
     {
       "path": "tests/v6-track09-hexdb-budgets.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "FAIL  OpfsBackend: crash-safe checkpoint ordering (shard -> checkpoint -> WAL replace) & replay LSN skip",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-wiring-integration.test.mjs",
@@ -19476,12 +19411,7 @@
     {
       "path": "tests/wasm-trap-recovery-and-engine-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/wasm-trap-recovery.test.mjs",

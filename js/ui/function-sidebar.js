@@ -163,7 +163,19 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   search.addEventListener('compositionend', invalidate);
   search.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'ArrowDown') { event.preventDefault(); list?.window.querySelector('button')?.focus(); }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (list && rows.length > 0) {
+        // A virtual window contains overscan rows above the visible list. Do
+        // not jump backward or change the reader's scroll position to focus one.
+        const viewport = list.root.getBoundingClientRect();
+        const visible = [...list.window.querySelectorAll('button.ui-function-list-row')].find((row) => {
+          const bounds = row.getBoundingClientRect();
+          return bounds.bottom > viewport.top && bounds.top < viewport.bottom;
+        });
+        visible?.focus({ preventScroll: true });
+      }
+    }
     if (event.key === 'Escape' && search.value) { event.preventDefault(); event.stopPropagation(); search.value = ''; invalidate(); }
     if (event.key === 'Enter') {
       event.preventDefault();

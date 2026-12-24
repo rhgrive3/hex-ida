@@ -5,6 +5,7 @@
  */
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -90,7 +91,7 @@ function getWasmExports(opts) {
   }
   const injected = opts?.wasmExports || testStandaloneExports;
   if (injected) {
-    if (typeof injected.hex_classify_arm64_behavior === 'function' && injected.memory) {
+    if (!isRetiredEngine(injected) && typeof injected.hex_classify_arm64_behavior === 'function' && injected.memory) {
       return injected;
     }
     recordFallback('behavior_classifier:injected_exports_missing');
@@ -98,7 +99,7 @@ function getWasmExports(opts) {
   }
   try {
     const ex = getHexEngineExports(mode !== 'auto' ? { _engine: mode } : opts);
-    if (!ex || typeof ex.hex_classify_arm64_behavior !== 'function' || !ex.memory) {
+    if (!ex || isRetiredEngine(ex) || typeof ex.hex_classify_arm64_behavior !== 'function' || !ex.memory) {
       recordFallback('behavior_classifier:exports_missing');
       return null;
     }
@@ -131,43 +132,39 @@ function runWasmClassifier(ex, u8, truncated) {
   const hasScratch = typeof ex.hex_engine_scratch_reset === 'function' &&
       typeof ex.hex_engine_scratch_alloc === 'function';
 
-  try {
-  if (hasScratch) {
-    ex.hex_engine_scratch_reset();
-    inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
-    outPtr = ex.hex_engine_scratch_alloc(OUT_STRUCT_BYTES) >>> 0;
-    if (!inPtr || !outPtr) return null;
-  } else {
-    const base = getStandaloneHeapBase(ex);
-    inPtr = base;
-    outPtr = ((inPtr + len + 7) & ~7) >>> 0;
-    if (!ensureWasmMemory(ex.memory, outPtr + OUT_STRUCT_BYTES)) return null;
-  }
+  return withScannerScratch(ex, 'behavior_classifier', () => {
+    if (hasScratch) {
+      inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
+      outPtr = ex.hex_engine_scratch_alloc(OUT_STRUCT_BYTES) >>> 0;
+      if (!inPtr || !outPtr) return null;
+    } else {
+      const base = getStandaloneHeapBase(ex);
+      inPtr = base;
+      outPtr = ((inPtr + len + 7) & ~7) >>> 0;
+      if (!ensureWasmMemory(ex.memory, outPtr + OUT_STRUCT_BYTES)) return null;
+    }
 
-  new Uint8Array(ex.memory.buffer, inPtr, len).set(u8);
-  const ok = ex.hex_classify_arm64_behavior(inPtr, len, outPtr) >>> 0;
-  if (ok !== 1) return null;
+    new Uint8Array(ex.memory.buffer, inPtr, len).set(u8);
+    const ok = ex.hex_classify_arm64_behavior(inPtr, len, outPtr) >>> 0;
+    if (ok !== 1) return null;
 
-  const dv = new DataView(ex.memory.buffer, outPtr, OUT_STRUCT_BYTES);
-  const result = {
-    valid: true,
-    drainScore: dv.getUint32(0, true),
-    accumScore: dv.getUint32(4, true),
-    ratioScore: dv.getUint32(8, true),
-    cryptoScore: dv.getUint32(12, true),
-    accessorScore: dv.getUint32(16, true),
-    topCategory: dv.getUint32(20, true),
-    insnCount: dv.getUint32(24, true),
-    flags: dv.getUint32(28, true),
-    engine: 'wasm',
-    truncated,
-    unsupportedArch: false,
-  };
-  recordWasmCall('behavior_classifier');
-  return result;
-  } finally {
-    if (hasScratch) ex.hex_engine_scratch_reset();
-  }
+    const dv = new DataView(ex.memory.buffer, outPtr, OUT_STRUCT_BYTES);
+    const result = {
+      valid: true,
+      drainScore: dv.getUint32(0, true),
+      accumScore: dv.getUint32(4, true),
+      ratioScore: dv.getUint32(8, true),
+      cryptoScore: dv.getUint32(12, true),
+      accessorScore: dv.getUint32(16, true),
+      topCategory: dv.getUint32(20, true),
+      insnCount: dv.getUint32(24, true),
+      flags: dv.getUint32(28, true),
+      engine: 'wasm',
+      truncated,
+      unsupportedArch: false,
+    };
+    return result;
+  });
 }
 
 function satMul1000(count, weight) {
@@ -298,10 +295,13 @@ export function classifyArm64Behavior(bytes, opts = {}) {
   if (ex) {
     try {
       const wasmRes = runWasmClassifier(ex, u8, truncated);
-      if (wasmRes) return wasmRes;
+      if (wasmRes) {
+        recordWasmCall('behavior_classifier');
+        return wasmRes;
+      }
       recordFallback('behavior_classifier:wasm_returned_zero');
-    } catch (err) {
-      recordFallback('behavior_classifier:wasm_exception', err);
+    } catch {
+      recordFallback('behavior_classifier:scan_failed');
     }
   }
 

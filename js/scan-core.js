@@ -181,7 +181,7 @@
     }
 
     const rel = Words.pcRelTarget(word, pc);
-    if (rel) { write(rel.reg, rel.value); return; }
+    if (rel) { if (rel.reg !== 31) write(rel.reg, rel.value); return; }
 
     const pair = Words.pairedOffset(word);
     if (pair) {
@@ -490,7 +490,7 @@
               const rel = Words.pcRelTarget(word, regionVm + BigInt(byteOff));
               if (rel) {
                 const r = rel.reg;
-                if (r >= 0 && r < 32) { values[r] = rel.value; lastWrite[r] = byteOff; }
+                if (r >= 0 && r < 31) { values[r] = rel.value; lastWrite[r] = byteOff; }
               }
             } else {
               const pair = Words.pairedOffset(word);
@@ -887,6 +887,8 @@
 
           const rel = Words.pcRelTarget(w, pc);
           if (rel) {
+            // ADR/ADRP XZR discard the write and leave SP untouched.
+            if (rel.reg === 31) continue;
             provenance.note(rel.reg, rel.value, index);
             if (!rel.page) addRef(pc, rel.value, 0);
             if (budgetCapped) break;
@@ -1188,6 +1190,12 @@
 
         const mem = Words.memoryAccess(w);
         if (mem && !mem.indexed && mem.disp != null) {
+          if (mem.atomic && mem.load && mem.mode === 'post') {
+            // HEX-AUDIT-R2-B-01: keep the native conservative writeback projection.
+            forget(mem.reg);
+            forget(mem.base);
+            continue;
+          }
           const d = Number(mem.disp);
           noteSpan(mem.base, d);
 

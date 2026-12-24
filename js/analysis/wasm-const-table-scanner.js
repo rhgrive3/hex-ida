@@ -4,6 +4,7 @@
  */
 import { autoMerge, CONSTANT } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
@@ -37,7 +38,7 @@ function resolveWasmExports(opts) {
   }
   if (opts && opts.wasmExports) {
     const ex = opts.wasmExports;
-    if (typeof ex.hex_scan_const_tables === 'function' && ex.memory && ex.memory.buffer) {
+    if (!isRetiredEngine(ex) && typeof ex.hex_scan_const_tables === 'function' && ex.memory && ex.memory.buffer) {
       return ex;
     }
     recordFallback('const_table_scanner:custom_exports_invalid');
@@ -49,7 +50,7 @@ function resolveWasmExports(opts) {
   }
   try {
     const ex = getHexEngineExports(opts);
-    if (!ex || typeof ex.hex_scan_const_tables !== 'function' || !ex.memory || !ex.memory.buffer) {
+    if (!ex || isRetiredEngine(ex) || typeof ex.hex_scan_const_tables !== 'function' || !ex.memory || !ex.memory.buffer) {
       recordFallback('const_table_scanner:exports_missing');
       return null;
     }
@@ -206,7 +207,6 @@ function scanChunkJs(u8, chunkStart, chunkLen, maxOut) {
 
 function allocWasmBuffers(ex, chunkLen, outBytes) {
   if (typeof ex.hex_engine_scratch_reset === 'function' && typeof ex.hex_engine_scratch_alloc === 'function') {
-    ex.hex_engine_scratch_reset();
     const inPtr = ex.hex_engine_scratch_alloc(chunkLen) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(outBytes) >>> 0;
     if (!inPtr || !outPtr) throw new Error('scratch_alloc_failed');
@@ -261,14 +261,12 @@ function decodeWasmTables(memBuf, outPtr, count, chunkStart) {
 function scanChunkWasm(ex, u8, chunkStart, chunkLen, maxOut) {
   if (chunkLen < MIN_SCAN_BYTES || maxOut <= 0) return [];
   const outBytes = maxOut * RECORD_BYTES;
-  try {
+  return withScannerScratch(ex, 'const_table_scanner', () => {
     const { inPtr, outPtr } = allocWasmBuffers(ex, chunkLen, outBytes);
     new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(u8.subarray(chunkStart, chunkStart + chunkLen));
     const count = ex.hex_scan_const_tables(inPtr, chunkLen, outPtr, maxOut) >>> 0;
     return decodeWasmTables(ex.memory.buffer, outPtr, count, chunkStart);
-  } finally {
-    if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
-  }
+  });
 }
 
 function mergeChunkTables(rawTables) {
@@ -459,8 +457,8 @@ export function scanConstTables(bytes, opts = {}) {
         scanChunkWasm(ex, buf, start, len, limit), opts.autoWasm);
       recordWasmCall('const_table_scanner');
       return { tables: res.tables, engine: 'wasm', truncated: res.truncated };
-    } catch (err) {
-      recordFallback('const_table_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('const_table_scanner:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('const_table_scanner', 'scan');

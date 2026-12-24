@@ -413,8 +413,10 @@ test('T5-06: showDataTables displays partial warning and status even when 0 sche
 // T5-07: showStrings clears scanning status when targets empty or ensureStrings returns null
 test('T5-07: showStrings clears scanning status when no target region or non-array collection', async () => {
   closeAllSheets();
+  // Store.get returns the same object until the binary is actually replaced.
+  const fileInfo = { name: 'bin' };
   const app1 = {
-    store: { get: (k) => (k === 'fileInfo' ? { name: 'bin' } : k === 'regions' ? [] : null) },
+    store: { get: (k) => (k === 'fileInfo' ? fileInfo : k === 'regions' ? [] : null) },
     ensureStrings: async () => [],
   };
   showStrings(app1);
@@ -424,7 +426,7 @@ test('T5-07: showStrings clears scanning status when no target region or non-arr
   closeAllSheets();
 
   const app2 = {
-    store: { get: (k) => (k === 'fileInfo' ? { name: 'bin' } : k === 'regions' ? [{ id: 'r1', size: 16n, cstrings: true, section: '__cstring' }] : null) },
+    store: { get: (k) => (k === 'fileInfo' ? fileInfo : k === 'regions' ? [{ id: 'r1', size: 16n, cstrings: true, section: '__cstring' }] : null) },
     ensureStrings: async () => null,
   };
   showStrings(app2);

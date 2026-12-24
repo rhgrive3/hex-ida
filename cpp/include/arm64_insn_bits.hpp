@@ -72,9 +72,20 @@ inline uint32_t read_u32_le(const uint8_t* p, uint32_t off) {
   return v;
 }
 
+// HEX-AUDIT-R2-B-01: Arm LDAPR post-index is 32/64-bit only; e.g. llvm-mc
+// 0xd9c009e3 loads x3 and writes back +8 to x15. The no-offset encodings use a
+// different major group. Covered by test_arm64_decode_native.cpp.
+inline constexpr bool is_ldapr_post_index(uint32_t w) {
+  return (w & 0xBFFFFC00u) == 0x99C00800u;
+}
+
 // Lightweight GP write register mask matching decode_reg_usage(w).gp_write
 // for instructions that reach step 4 of scan_arm64_rmw_core.
 inline uint32_t gp_write_reg_mask(uint32_t w) {
+  if (is_ldapr_post_index(w)) {
+    const uint32_t rt = w & 31u, rn = (w >> 5) & 31u;
+    return (rt < 31u ? 1u << rt : 0u) | (rn < 31u ? 1u << rn : 0u);
+  }
   // Register-offset Load
   if ((w & 0x3B200C00u) == 0x38200800u && ((w >> 14) & 1u) != 0u && (w & 0x04000000u) == 0u) {
     const uint32_t size = (w >> 30) & 3u;
@@ -193,8 +204,8 @@ inline bool is_neon_struct_ldst(uint32_t w) {
          (w & 0xBF800000u) == 0x0D800000u;    // LD1..4 / ST1..4 single (post-index)
 }
 
-inline bool is_ldapr_insn(uint32_t w) {
-  return (w & 0x3FE0FC00u) == 0x38A0C000u;
+inline constexpr bool is_ldapr_insn(uint32_t w) {
+  return (w & 0x3FFFFC00u) == 0x38BFC000u || is_ldapr_post_index(w);
 }
 
 inline bool is_ldapur_stlur_insn(uint32_t w) {
@@ -624,8 +635,16 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   if (is_ldapr_insn(w)) {
     const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
     const uint8_t rt = static_cast<uint8_t>(w & 31u);
-    if (rn < 31u) { u.gp_read |= (1u << rn); u.gp_base_read |= (1u << rn); }
+    const bool post = is_ldapr_post_index(w);
+    if (rn < 31u) {
+      u.gp_read |= (1u << rn);
+      u.gp_base_read |= (1u << rn);
+      if (post) add_gp_w(rn, true);
+    }
     add_gp_w(rt, ((w >> 30) & 3u) == 3u);
+    // HEX-AUDIT-R2-B-01: 0x99c00800 has Rt==Rn==0. Arm constrains
+    // overlapping writeback; invalidate X0, but do not infer a return width.
+    if (post && rn == 0u && rt == 0u) u.ret_write_kind = 0u;
     return u;
   }
   if (is_ldapur_stlur_insn(w)) {

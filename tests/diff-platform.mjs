@@ -286,3 +286,34 @@ assert.equal(diffFunctions([emptyA], [emptyB]).matches.length, 0);
 }
 
 console.log('diff-platform: PASS');
+
+// R1-H-007: a part carried across reads must not retain a mutable source chunk.
+{
+  const boundary = 64 * 1024;
+  const source = new Uint8Array(boundary).fill(7);
+  const start = 0x1000n;
+  const options = {
+    symbols: { funcs: [start], functionStartsComplete: true },
+    regions: [{ id: 'text', exec: true, vmAddr: start, size: BigInt(boundary + 4) }],
+    chunkBytes: boundary,
+  };
+  const expected = await createSymmetricCodeFunctionSet({
+    ...options,
+    backend: { readAt: (address) => ({ found: true, bytes: address === start ? source.slice() : new Uint8Array([1, 2, 3, 4]) }) },
+  });
+  const observed = await createSymmetricCodeFunctionSet({
+    ...options,
+    backend: { readAt(address) {
+      if (address === start) return { found: true, bytes: source };
+      source.fill(8);
+      return { found: true, bytes: new Uint8Array([1, 2, 3, 4]) };
+    } },
+  });
+  assert.equal(observed[0].exactBytesHash, expected[0].exactBytesHash);
+  const failed = await createSymmetricCodeFunctionSet({
+    ...options,
+    backend: { readAt() { return Promise.reject(Error('fixture read unavailable')); } },
+  });
+  assert.equal(failed.complete, false);
+  assert.equal(failed.readFailureCount, 2);
+}

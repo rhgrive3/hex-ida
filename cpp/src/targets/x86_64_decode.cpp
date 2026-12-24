@@ -751,7 +751,8 @@ HexStatus hex_x86_64_decode_one(
     return HEX_OK;
   }
 
-  // 0x63: MOVSXD r, r/m32
+  // 0x63: MOVSXD r64,r/m32 with REX.W. Without REX.W this remains
+  // a valid same-width MOVSXD (16 with 66h, otherwise 32).
   if (b == 0x63u) {
     if (!decode_modrm(r, rex_r, rex_x, rex_b, *out)) {
       fail_decode(r, *out);
@@ -988,6 +989,7 @@ HexStatus hex_x86_64_decode_one(
     out->kind = HEX_X86_KIND_ALU;
     out->op_size = (b == 0xd0u || b == 0xd2u) ? 8u : def_size;
     if (b == 0xd0u || b == 0xd1u) {
+      // The count is implied, so HAS_IMM and imm_size stay clear.
       out->imm = 1;
     }
     copy_mn(out->mn, kShiftMn[grp]);

@@ -7,7 +7,7 @@ import { EvidenceStore } from '../js/ai/evidence.js';
 import { evidenceDetail } from '../js/ai/tools/registry-base.js';
 
 function registryWithTool() {
-  const registry = new ToolRegistry({ context: { binaryId: 'b1' } });
+  const registry = new ToolRegistry({ context: { binaryId: 'b1' }, evidenceStore: new EvidenceStore() });
   registry.register({
     name: 'search_strings', description: 'wide scan', inputSchema: { type: 'object', properties: {} },
     scopeSupport: ['auto', 'binary', 'project', 'selection', 'function'], category: 'discovery', resultKind: 'search',
@@ -72,8 +72,17 @@ test('#5641 records acquired under a narrow scope carry the origin on the record
   assert.equal(record.effectiveScope, 'selection');
   assert.equal(record.scopeBoundary, 'selection:selection-A');
   // EvidenceStore provenance threads the acquisition scope too.
-  const evidence = registry.evidenceStore?.records?.get(null);
-  assert.ok(true);
+  assert.equal(own.evidenceIds.length, 2);
+  for (const [index, id] of own.evidenceIds.entries()) {
+    const evidence = registry.evidenceStore.records.get(id);
+    assert.ok(evidence, `missing evidence record ${id}`);
+    assert.equal(evidence.sourceTool, 'search_strings');
+    assert.equal(evidence.effectiveScope, 'selection');
+    assert.equal(evidence.scopeBoundary, 'selection:selection-A');
+    assert.equal(evidence.sourceRef.detailRef, own.detailRef);
+    assert.equal(evidence.sourceRef.path, `$.results[${index}]`);
+    assert.equal(evidence.sourceRef.bindingKey, record.binding.key);
+  }
 });
 
 test('#5641 function and selection identities cannot cross-read within the same width', async () => {

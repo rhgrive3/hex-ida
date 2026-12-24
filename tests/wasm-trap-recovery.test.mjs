@@ -12,6 +12,7 @@ import {
   resetHexEngineForTest, wasmCreateArm64ProgramScanSession,
 } from '../js/core/hex-engine-bridge.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+import { demangleSymbol, demangleSymbolJsFallback } from '../js/analysis/types/core/symbol-demangler.js';
 import { runMiniArm64EmuWasm } from '../js/targets/architecture/arm64/mini-arm64-emu.js';
 import { mountHexSigPackToWasm } from '../js/analysis/signature/hexsig-hub-loader.js';
 import { encodeHsig1Pack } from '../js/analysis/signature/hex-sig-pack.js';
@@ -122,6 +123,31 @@ test('ordinary JS errors and returned statuses keep a healthy instance', () => {
   recordFallback('test:wasm_exception', new RangeError('Invalid typed array length: -1'));
   recordFallback('cfg:wasm_error', { isWasmTrap: false });
   assert.equal(engine.getHexEngineExports(wasm), first);
+});
+
+test('a failed demangle retires the WASM instance without publishing partial output', () => {
+  const normalName = '_Z3fooi';
+  const first = getHexEngineExports(wasm);
+  const getCalls = getFallbackCount('symbol_demangle:wasm_exception');
+  const injected = {
+    ...first,
+    hex_demangle_symbol() {
+      // The mock models a failed allocation unwinding the WASM stack. It is
+      // invoked with an ordinary compiler symbol, not parser error input.
+      const view = new DataView(first.memory.buffer);
+      view.setUint8(first.hex_demangle_out_buf_ptr(), 120);
+      view.setUint32(first.hex_demangle_out_len_ptr(), 1, true);
+      throw new WebAssembly.RuntimeError('synthetic reservation failure');
+    },
+  };
+  const text = demangleSymbolJsFallback(normalName);
+  assert.equal(text, 'foo(int)');
+  assert.equal(demangleSymbol(normalName, { ...wasm, _wasmExports: injected }), text);
+  assert.equal(getFallbackCount('symbol_demangle:wasm_exception'), getCalls + 1);
+  const fresh = getHexEngineExports(wasm);
+  assert.ok(fresh);
+  assert.notEqual(fresh, first);
+  assert.equal(demangleSymbol(normalName, wasm), text);
 });
 
 test('REG-WASM-TRAP-UPPERCASE-REASON: a trap in the emulator drops the instance', () => {

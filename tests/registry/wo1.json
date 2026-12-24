@@ -410,6 +410,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_demangler_engine_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_demangler_dos_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -1714,12 +1722,7 @@
     {
       "path": "tests/ui/decompiler-provenance-initial-jump.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "WO-1",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-clean-view-ui.test.mjs",

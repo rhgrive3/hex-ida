@@ -71,7 +71,9 @@ const VENDOR_PATTERNS = [
   { vendor: 'FiveAd', kind: 'ads', re: /fivead/i },
   { vendor: 'FiveAd', kind: 'ads', re: /\bFAD(?:Ad|Beacon|Global|Http|Loaded|FullScreen|PartialCache|Timer|Video|Custom|Interstitial|Config)(?:[A-Z]|\b)/ },
 
-  { vendor: 'Adjust', kind: 'analytics', re: /\badjust(?:sdk|attribution|event|config|tracker)\b|^_?ADJ[A-Z]/i, textRe: /\badjust(?:sdk|attribution|event|config|tracker)\b|adjust\.com|com\.adjust\./i },
+  { vendor: 'Adjust', kind: 'analytics', re: /\badjust(?:sdk|attribution|event|config|tracker)\b/i, textRe: /\badjust(?:sdk|attribution|event|config|tracker)\b|adjust\.com|com\.adjust\./i },
+  // A bare ADJ prefix also occurs in ordinary app classes (e.g. ADJMatrix).
+  { vendor: 'Adjust', kind: 'analytics', re: /^_*ADJ(?:ActivityHandler|AdRevenue|Attribution|Config|Deeplink|Event|LinkResolution|PackageBuilder|PackageHandler|PurchaseVerification|Session|Subscription|Tracker)(?=[^A-Za-z0-9]|$)/, textRe: /\badjust(?:sdk|attribution|event|config|tracker)\b|adjust\.com|com\.adjust\./i },
   { vendor: 'AppsFlyer', kind: 'analytics', re: /appsflyer/i },
   { vendor: 'Branch', kind: 'analytics', re: /branchsdk|branchuniversal/i },
   { vendor: 'Singular', kind: 'analytics', re: /singularsdk/i },

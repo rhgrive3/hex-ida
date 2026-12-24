@@ -159,7 +159,7 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
           const rel = Words.pcRelTarget(word, vmAddr + BigInt(byteOff));
           if (rel) {
             const r = rel.reg;
-            if (r >= 0 && r < 32) { values[r] = rel.value; lastWrite[r] = byteOff; }
+            if (r >= 0 && r < 31) { values[r] = rel.value; lastWrite[r] = byteOff; }
           }
         } else {
           const pair = Words.pairedOffset(word);

@@ -306,6 +306,41 @@ async function main() {
           extraObjects.push(object);
         }
       }
+      // Exercise the actual freestanding demangler entrypoint without adding
+      // its WASM-specific translation units to the shared native archive.
+      if (name === 'test_demangler_engine_native') {
+        const demangleHeaders = path.join(work.dir, 'native-demangle-inc');
+        const llvmHeaders = path.join(demangleHeaders, 'llvm-native');
+        const msvcHeaders = path.join(demangleHeaders, 'msvc-freestanding');
+        for (const dir of [llvmHeaders, msvcHeaders]) {
+          fs.mkdirSync(path.join(dir, 'llvm', 'Demangle'), { recursive: true });
+          for (const stub of ['Demangle.h', 'DemangleConfig.h', 'StringViewExtras.h', 'Utility.h']) {
+            fs.writeFileSync(path.join(dir, 'llvm', 'Demangle', stub), '#pragma once\n');
+          }
+        }
+        for (const stub of [
+          'array', 'cassert', 'cctype', 'cstdint', 'cstdio', 'cstdlib',
+          'cstring', 'optional', 'string', 'string_view', 'tuple', 'utility', 'DemangleConfig.h',
+        ]) fs.writeFileSync(path.join(msvcHeaders, stub), '#pragma once\n');
+        for (const header of ['MicrosoftDemangle.h', 'MicrosoftDemangleNodes.h']) {
+          const vendoredHeader = path.join(ROOT, 'third_party', 'llvm-demangle', header);
+          fs.writeFileSync(path.join(msvcHeaders, 'llvm', 'Demangle', header),
+            `#include "${vendoredHeader}"\n`);
+        }
+        for (const [unit, flags] of [
+          ['llvm_demangle_wasm.cpp', [`-I${llvmHeaders}`, '-DHEX_HAS_MSVC_DEMANGLE=1']],
+          ['msvc_demangle_wasm.cpp', [`-I${msvcHeaders}`, '-fno-builtin']],
+        ]) {
+          const source = path.join(CPP_SRC_DIR, 'analysis', unit);
+          const object = path.join(objDir, name + '_' + unit + '.o');
+          const result = await execAsync(cxx, [...commonFlags, ...flags, '-c', source, '-o', object]);
+          if (result.code !== 0) return {
+            name, status:'COMPILE_FAIL', detail:'extra freestanding demangler unit ' + unit,
+            durationMs:result.durationMs, output:result.stderr || result.stdout,
+          };
+          extraObjects.push(object);
+        }
+      }
       // PR #9993 B7/43 exercises the real stage export in the recovery
       // contract test. Keep WASM entrypoint units out of the generic archive.
       if (name === 'test_pr9993_recovery_contracts_native') {

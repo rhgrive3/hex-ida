@@ -93,6 +93,19 @@ export function validateAuthConfig(config, { local = false } = {}) {
   return true;
 }
 
+export function validateOAuthStartRateLimitConfig(config) {
+  const all = Array.isArray(config?.durable_objects?.bindings) ? config.durable_objects.bindings : [];
+  const matches = all.filter((binding) => binding?.name === 'OAUTH_START_RATE_LIMIT');
+  const declaration = config?.exports?.OAuthStartRateLimit;
+  if (matches.length !== 1 || matches[0].class_name !== 'OAuthStartRateLimit'
+      || matches[0].script_name != null || matches[0].environment != null
+      || declaration?.type !== 'durable-object' || declaration?.storage !== 'sqlite'
+      || (declaration.state != null && declaration.state !== 'created')) {
+    throw new Error('OAUTH_START_RATE_LIMIT requires exactly one same-Worker OAuthStartRateLimit SQLite binding.');
+  }
+  return true;
+}
+
 export function parseCliArgs(argv = process.argv.slice(2)) {
   let file = 'wrangler.jsonc';
   let local = false;
@@ -123,6 +136,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const { file, local } = parseCliArgs(process.argv.slice(2));
     const config = parseJsonc(await readFile(file, 'utf8'));
     validateAuthConfig(config, { local });
+    validateOAuthStartRateLimitConfig(config);
     console.log('Auth deployment configuration validated.');
   } catch (error) {
     console.error(error.message);

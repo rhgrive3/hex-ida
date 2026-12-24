@@ -190,7 +190,7 @@ function withDiscoverySandbox(discoveryPayload, run) {
       append(frame) {
         queueMicrotask(() => emit('message', {
           source: frame.contentWindow,
-          data: { t: 'hexSandboxFrameReady' },
+          data: { t: 'hexSandboxFrameReady', nonce: '0123456789abcdef0123456789abcdef' },
         }));
       },
     },

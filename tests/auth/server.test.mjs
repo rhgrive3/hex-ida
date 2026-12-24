@@ -99,7 +99,13 @@ test('OAuth preserves preregistered roles and enabled flag, updates username, re
   assert.equal((await f.repo.user(FREE)).role, 'vip');
   f.state.profile.username = 'renamed'; await f.callback(await f.startWeb()); assert.equal((await f.repo.user(FREE)).username, 'renamed');
   await f.repo.statement('UPDATE users SET enabled = 0 WHERE discord_id = ?', FREE).run();
-  assert.equal((await f.callback(await f.startWeb())).status, 403); assert.equal((await f.repo.user(FREE)).enabled, 0);
+  const disabled = await f.repo.user(FREE);
+  f.state.profile.username = 'disabled-does-not-write';
+  f.advance(1000);
+  const rejectedLogin = await f.callback(await f.startWeb());
+  assert.equal(rejectedLogin.status, 403);
+  assert.equal(rejectedLogin.headers.has('set-cookie'), false);
+  assert.deepEqual(await f.repo.user(FREE), disabled, 'disabled ordinary login cannot write the profile or bump its version');
   await f.user(OWNER, 'free', 0); f.state.profile = { id: OWNER, username: 'owner' };
   assert.equal((await f.callback(await f.startWeb())).status, 303);
   assert.equal((await f.repo.user(OWNER)).role, 'admin'); assert.equal((await f.repo.user(OWNER)).enabled, 1);

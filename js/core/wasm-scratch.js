@@ -24,3 +24,40 @@ export function resetScratchSafe(ex, domain) {
     return false;
   }
 }
+
+// REG-SCANNER-SCRATCH-LIFECYCLE (wasm-loader-dedup-and-async.test.mjs):
+// a scan trap previously ran a second reset on the trapped exports, and
+// that reset's error hid the original. Retire before finally, preserve the
+// primary error, and never publish a nominal result if teardown failed.
+// Standalone implementations with no shared arena still need retirement
+// for any trap, but have nothing to reset.
+/**
+ * @template T
+ * @param {any} ex
+ * @param {string} domain
+ * @param {() => T} run
+ * @param {string} [failureReason]
+ * @returns {T}
+ */
+export function withScannerScratch(ex, domain, run, failureReason = domain + ':wasm_exception') {
+  if (isRetiredEngine(ex)) throw new Error(domain + ':engine_retired');
+  const hasScratch = typeof ex.hex_engine_scratch_alloc === 'function' &&
+    typeof ex.hex_engine_scratch_reset === 'function';
+  let prepared = false;
+  let cleanupOk = true;
+  let result;
+  try {
+    if (hasScratch) {
+      ex.hex_engine_scratch_reset();
+      prepared = true;
+    }
+    result = run();
+  } catch (error) {
+    recordBridgeFailure(ex, failureReason, error);
+    throw error;
+  } finally {
+    if (prepared) cleanupOk = resetScratchSafe(ex, domain);
+  }
+  if (!cleanupOk) throw new Error(domain + ':scratch_reset_failed');
+  return result;
+}

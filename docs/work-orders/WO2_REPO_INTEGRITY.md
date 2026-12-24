@@ -158,6 +158,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 ### 4.2 G-REGISTERED（L5）
 
 - `tools/validation/test-registry-check.mjs`: リポジトリの `**/*.test.mjs`、`cpp/tests/*_native.cpp`、`tests/**/*.mjs` のうちテストのもの（`node:test` を import するか、`assert` を使うもの）が、どれかの登録表に**ちょうど 1 回**あること。登録表にあってファイルが無いものも失敗。
+- I-03: 新規の `knownFailing` は原則禁止。検証済みの修正ごとに registry の例外と `tools/validation/known-failing-baseline.json` の同じパスを一緒に削除し、例外は減らすだけとする。PR ではベースコミットとも照合するため、基準ファイルの書き換えで例外を追加できない。既存の期限・所有者要件は変更しない。
 - 段 B では「新しく増えた未登録」だけを失敗にする（基準値 568 から増えない）。段 C の終わりに基準値を 0 にする。
 
 ### 4.3 G-STRENGTH（L5）

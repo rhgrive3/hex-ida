@@ -97,7 +97,9 @@ function byteLengthUtf8(text) {
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function hasForbiddenJsonKeys(value, depth = 0, seen = new Set()) {
-  if (depth > 32 || !value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object') return false;
+  // R2-H-05: exceeding the maximum inspection depth is not a successful scan.
+  if (depth > 32) return true;
   if (seen.has(value)) return false;
   seen.add(value);
   if (Array.isArray(value)) {
@@ -908,6 +910,13 @@ export class DeltaSessionStore {
     this.dbPromise = null;
     this._writeChain = Promise.resolve();
     this.lastError = null;
+    this.storageFailureCount = 0;
+    this.lastStorageFailure = null;
+  }
+
+  _noteStorageFailure(code) {
+    this.storageFailureCount += 1;
+    this.lastStorageFailure = { code };
   }
 
   async _openDb() {
@@ -956,6 +965,7 @@ export class DeltaSessionStore {
         reject(new Error('delta-session-db-open-blocked'));
       };
     }).catch(() => {
+      this._noteStorageFailure('IDB_OPEN_FAILED');
       this.dbPromise = null;
       return null;
     });
@@ -978,6 +988,7 @@ export class DeltaSessionStore {
         .map((r) => sanitizeJsonValue(r))
         .filter((r) => r && typeof r.deltaKey === 'string');
     } catch {
+      this._noteStorageFailure('RECENTS_READ_FAILED');
       return [];
     }
   }
@@ -988,26 +999,29 @@ export class DeltaSessionStore {
       this.localStorage.setItem(LS_RECENTS_KEY, JSON.stringify(recents.slice(0, this.maxRecents)));
       return true;
     } catch {
+      this._noteStorageFailure('RECENTS_WRITE_FAILED');
       return false;
     }
   }
 
   _measureLsUsage(excludeKey = null) {
-    if (!this.localStorage) return { totalBytes: 0, entries: [] };
+    if (!this.localStorage) return { totalBytes: 0, entries: [], complete: true };
     let totalBytes = 0;
     const entries = [];
     try {
       for (let i = 0; i < this.localStorage.length; i++) {
         const k = this.localStorage.key(i);
-        if (typeof k !== 'string' || !k.startsWith(LS_PREFIX) || k === LS_RECENTS_KEY) continue;
-        if (k === excludeKey) continue;
+        if (typeof k !== 'string' || !k.startsWith(LS_PREFIX) || k === LS_RECENTS_KEY || k === excludeKey) continue;
         const val = this.localStorage.getItem(k);
         const bytes = val != null ? byteLengthUtf8(val) : 0;
         totalBytes += bytes;
         entries.push({ storageKey: k, deltaKey: k.slice(LS_PREFIX.length), bytes });
       }
-    } catch { recordFallback('delta-session:catch_L996'); /* ignore */ }
-    return { totalBytes, entries };
+    } catch {
+      this._noteStorageFailure('STORAGE_SCAN_FAILED');
+      return { totalBytes, entries, complete: false };
+    }
+    return { totalBytes, entries, complete: true };
   }
 
   _saveLocalStorage(deltaKey, storageRecord, json, bytes, recentEntry) {
@@ -1015,96 +1029,103 @@ export class DeltaSessionStore {
       this.lastError = { code: 'STORAGE_UNAVAILABLE', message: 'localStorage unavailable' };
       return false;
     }
+    const quotaError = { code: 'TOTAL_QUOTA_EXCEEDED', bytes, maxTotalBytes: this.maxTotalBytes };
     if (bytes > this.maxTotalBytes) {
-      this.lastError = {
-        code: 'TOTAL_QUOTA_EXCEEDED',
-        bytes,
-        maxTotalBytes: this.maxTotalBytes,
-      };
+      this.lastError = quotaError;
       return false;
     }
+    const ls = this.localStorage;
     const targetKey = this._lsKey(deltaKey);
-    const rawRecents = this._readLsRecents();
-    const recents = rawRecents.filter((r) => r.deltaKey !== deltaKey);
+    let previous;
+    try { previous = ls.getItem(targetKey); }
+    catch {
+      this._noteStorageFailure('STORAGE_READ_FAILED');
+      this.lastError = { code: 'STORAGE_READ_FAILED', message: 'Cannot capture the session before replacement' };
+      return false;
+    }
+    const recents = this._readLsRecents().filter((r) => r.deltaKey !== deltaKey);
     const recentsByKey = new Map(recents.map((r) => [r.deltaKey, r]));
-
-    // Enforce total budget via LRU eviction of oldest entries.
-    const { totalBytes, entries } = this._measureLsUsage(targetKey);
+    const { totalBytes, entries, complete } = this._measureLsUsage(targetKey);
+    if (!complete) {
+      this.lastError = { code: 'STORAGE_SCAN_FAILED', message: 'Cannot determine session storage usage' };
+      return false;
+    }
     let currentTotal = totalBytes;
-    const evictable = entries.sort((a, b) => {
-      const ta = Number(recentsByKey.get(a.deltaKey)?.lastOpenedAt || 0);
-      const tb = Number(recentsByKey.get(b.deltaKey)?.lastOpenedAt || 0);
-      return ta - tb; // oldest first
-    });
-
-    const evictedKeys = new Set();
-    const syncEvictedRecents = () => {
-      if (evictedKeys.size === 0) return;
-      const surviving = rawRecents.filter((r) => !evictedKeys.has(r.deltaKey));
-      this._writeLsRecents(surviving);
+    entries.sort((a, b) => Number(recentsByKey.get(a.deltaKey)?.lastOpenedAt || 0)
+      - Number(recentsByKey.get(b.deltaKey)?.lastOpenedAt || 0));
+    let victimIndex = 0;
+    const evicted = new Map(); // index is not committed; retain victims until it is
+    const evictNext = () => {
+      while (victimIndex < entries.length) {
+        const victim = entries[victimIndex++];
+        try {
+          const old = ls.getItem(victim.storageKey);
+          ls.removeItem(victim.storageKey);
+          evicted.set(victim.deltaKey, { key: victim.storageKey, old });
+          currentTotal -= victim.bytes;
+          return true;
+        } catch { this._noteStorageFailure('EVICT_FAILED'); }
+      }
+      return false;
+    };
+    const rollback = (error) => {
+      let completeRollback = true;
+      const restore = (key, value) => {
+        try {
+          if (value == null) ls.removeItem(key);
+          else ls.setItem(key, value);
+        } catch {
+          completeRollback = false;
+          this._noteStorageFailure('STORAGE_ROLLBACK_FAILED');
+        }
+      };
+      restore(targetKey, previous);
+      for (const { key, old } of evicted.values()) if (old != null) restore(key, old);
+      this.lastError = completeRollback ? error : {
+        code: 'STORAGE_ROLLBACK_FAILED', message: 'Could not restore all local sessions', previousCode: error.code,
+      };
+      return false;
     };
 
-    while (currentTotal + bytes > this.maxTotalBytes && evictable.length > 0) {
-      const victim = evictable.shift();
-      try { this.localStorage.removeItem(victim.storageKey); } catch { recordFallback('delta-session:catch_L1036'); /* ignore */ }
-      currentTotal -= victim.bytes;
-      evictedKeys.add(victim.deltaKey);
-    }
-
-    if (currentTotal + bytes > this.maxTotalBytes) {
-      syncEvictedRecents();
-      this.lastError = {
-        code: 'TOTAL_QUOTA_EXCEEDED',
-        bytes,
-        maxTotalBytes: this.maxTotalBytes,
-      };
+    const failBeforeTarget = (error) => {
+      // Retain the existing quota policy for failed target writes.
+      if (evicted.size) this._writeLsRecents(recents.filter((r) => !evicted.has(r.deltaKey)));
+      this.lastError = error;
       return false;
+    };
+    while (currentTotal + bytes > this.maxTotalBytes) {
+      if (!evictNext()) return failBeforeTarget(quotaError);
     }
 
-    // Attempt write; on QuotaExceededError evict oldest remaining entries and retry.
-    let wrote = false;
-    while (!wrote) {
-      try {
-        this.localStorage.setItem(targetKey, json);
-        wrote = true;
-      } catch (err) {
-        if (evictable.length === 0) {
-          syncEvictedRecents();
-          this.lastError = { code: err?.name || 'QUOTA_EXCEEDED', message: err?.message || String(err) };
-          return false;
-        }
-        const victim = evictable.shift();
-        try { this.localStorage.removeItem(victim.storageKey); } catch { recordFallback('delta-session:catch_L1064'); /* ignore */ }
-        evictedKeys.add(victim.deltaKey);
+    for (;;) {
+      try { ls.setItem(targetKey, json); break; }
+      catch (error) {
+        this._noteStorageFailure('SESSION_WRITE_FAILED');
+        if (!evictNext()) return failBeforeTarget({ code: error?.name || 'QUOTA_EXCEEDED', message: String(error?.message || error) });
       }
     }
 
-    const nextRecents = [
-      recentEntry,
-      ...recents.filter((r) => !evictedKeys.has(r.deltaKey)),
-    ].sort((a, b) => Number(b.lastOpenedAt || 0) - Number(a.lastOpenedAt || 0));
-
-    if (nextRecents.length > this.maxRecents) {
-      const overflow = nextRecents.splice(this.maxRecents);
-      for (const old of overflow) {
-        try { this.localStorage.removeItem(this._lsKey(old.deltaKey)); } catch { recordFallback('delta-session:catch_L1077'); /* ignore */ }
+    // Keep the newly saved session indexed. Do not delete entries excluded by
+    // the recents cap until the replacement index is successfully written.
+    let indexed;
+    for (;;) {
+      indexed = [recentEntry, ...recents.filter((r) => !evicted.has(r.deltaKey)).slice(0, this.maxRecents - 1)]
+        .sort((a, b) => Number(b.lastOpenedAt || 0) - Number(a.lastOpenedAt || 0));
+      if (this._writeLsRecents(indexed)) break;
+      if (evictNext()) continue;
+      if (indexed.length > 1 && this._writeLsRecents([recentEntry])) {
+        indexed = [recentEntry];
+        break;
       }
+      // R2-H-03: restore a replaced record, or remove a newly created one.
+      return rollback({ code: 'RECENTS_QUOTA_EXCEEDED', message: 'Failed to persist recents index' });
     }
 
-    let recentsWritten = this._writeLsRecents(nextRecents);
-    while (!recentsWritten && evictable.length > 0) {
-      const victim = evictable.shift();
-      try { this.localStorage.removeItem(victim.storageKey); } catch (evictErr) { this.lastError = { code: 'EVICT_FAILED', message: String(evictErr?.message || evictErr) }; }
-      evictedKeys.add(victim.deltaKey);
-      const trimmed = nextRecents.filter((r) => !evictedKeys.has(r.deltaKey));
-      recentsWritten = this._writeLsRecents(trimmed);
-    }
-    if (!recentsWritten) {
-      recentsWritten = this._writeLsRecents([recentEntry]);
-    }
-    if (!recentsWritten) {
-      this.lastError = { code: 'RECENTS_QUOTA_EXCEEDED', message: 'Failed to persist recents index' };
-      return false;
+    const retained = new Set(indexed.map((r) => r.deltaKey));
+    for (const old of recents) {
+      if (retained.has(old.deltaKey) || evicted.has(old.deltaKey)) continue;
+      try { ls.removeItem(this._lsKey(old.deltaKey)); }
+      catch { this._noteStorageFailure('RECENTS_PRUNE_FAILED'); }
     }
     this.lastError = null;
     return true;
@@ -1130,7 +1151,7 @@ export class DeltaSessionStore {
         if (filtered.length !== lsRecents.length) {
           this._writeLsRecents(filtered);
         }
-      } catch { recordFallback('delta-session:catch_L1120'); /* best-effort localStorage sync */ }
+      } catch { this._noteStorageFailure('LOCAL_CLEANUP_FAILED'); }
     };
     dropLocalStorageKeys([deltaKey]);
 
@@ -1159,7 +1180,7 @@ export class DeltaSessionStore {
         await txDone(pruneTx);
         dropLocalStorageKeys(prunedKeys);
       }
-    } catch { recordFallback('delta-session:catch_L1149'); /* best-effort pruning */ }
+    } catch { this._noteStorageFailure('IDB_PRUNE_FAILED'); }
 
     this.lastError = null;
     return true;
@@ -1204,7 +1225,8 @@ export class DeltaSessionStore {
       if (db) {
         try {
           return await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
-        } catch { recordFallback('delta-session:catch_L1194');
+        } catch {
+          this._noteStorageFailure('IDB_WRITE_FAILED');
           // Fall back to localStorage if IDB transaction fails.
         }
       }

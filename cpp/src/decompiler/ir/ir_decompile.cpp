@@ -2872,6 +2872,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   TypePropConfig type_cfg{};
   type_cfg.call_sites = metas;
   type_cfg.call_site_count = meta_count;
+  type_cfg.abi_variant = in.abi_variant;
   if (in.budget && in.budget->max_steps > 0u) {
     const uint32_t rem = budget_remaining_steps(in.budget);
     if (rem > 0u && rem < type_cfg.work_budget) {

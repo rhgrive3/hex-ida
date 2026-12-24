@@ -26,6 +26,9 @@ import {
 
 export const OPFS_PAGE_SIZE = 4096;
 export const OPFS_CHECKPOINT_SLOT_SIZE = 4096;
+// R1-H-003: format v1 has a fixed UTF-8 metadata budget, not a fixed shard
+// count. Oversized lists fail before any shard slot is changed.
+const OPFS_CHECKPOINT_META_MAX_BYTES = OPFS_CHECKPOINT_SLOT_SIZE - 32 - 4;
 export const OPFS_CHECKPOINT_MAGIC = 0x504b4348; // 'HCKP' in LE
 export const OPFS_WAL_FILENAME = 'delta_wal.hdb';
 export const OPFS_CHECKPOINT_FILENAME = 'checkpoint.bin';
@@ -151,15 +154,7 @@ function sanitizeSegment(name) {
   return `${ENCODED_SEGMENT_PREFIX}h_${safePrefix}_${sha256HexSync(utf8)}`;
 }
 
-function computeSerializedShardBytes(shardMap) {
-  let total = HEXDB_SHARD_HEADER_SIZE + 4; // 64B header + uint32 entryCount
-  if (shardMap) {
-    for (const [k, v] of shardMap) {
-      total += 8 + TEXT_ENCODER.encode(k).byteLength + v.byteLength;
-    }
-  }
-  return total;
-}
+const EMPTY_SHARD_BYTES = HEXDB_SHARD_HEADER_SIZE + 4; // uint32 entryCount
 
 function encodeShardPayload(shardMap) {
   const encodedEntries = [];
@@ -214,7 +209,7 @@ export function encodeCheckpointSlot({ generation, checkpointLsn, shardNames = [
   const slot = new Uint8Array(OPFS_CHECKPOINT_SLOT_SIZE);
   const view = new DataView(slot.buffer, slot.byteOffset, slot.byteLength);
   const metaJson = TEXT_ENCODER.encode(JSON.stringify({ shardNames, binaryKey }));
-  const maxMeta = OPFS_CHECKPOINT_SLOT_SIZE - 32 - 4;
+  const maxMeta = OPFS_CHECKPOINT_META_MAX_BYTES;
   if (metaJson.byteLength > maxMeta) {
     const err = new Error(
       `HEXDB_CHECKPOINT_META_OVERFLOW: checkpoint metadata (${metaJson.byteLength} bytes) exceeds slot limit (${maxMeta} bytes)`,
@@ -252,7 +247,7 @@ export function decodeCheckpointSlot(slot) {
   const generation = view.getUint32(0x08, true);
   const checkpointLsn = view.getUint32(0x10, true) * 0x100000000 + view.getUint32(0x0c, true);
   const metaLen = view.getUint32(0x14, true);
-  const maxMetaLen = OPFS_CHECKPOINT_SLOT_SIZE - 0x20 - 4;
+  const maxMetaLen = OPFS_CHECKPOINT_META_MAX_BYTES;
   if (metaLen > maxMetaLen) return null;
   let meta = { shardNames: [], binaryKey: '' };
   if (metaLen > 0) {
@@ -285,6 +280,10 @@ export class HexDbOpfsBackend {
     this._handlePromises = new Map(); // filename -> Promise<FileSystemSyncAccessHandle>
     this._shards = new Map();         // shardName -> Map<key, Uint8Array>
     this._dirtyShards = new Set();
+    this._shardBytes = new Map();     // shardName -> exact HDB1 bytes
+    this._shardSlots = new Map();     // shardName -> slot selected by the durable checkpoint
+    this._pendingCheckpoint = null;
+    this._autoCheckpointFailure = false;
     this._totalBytes = 0;
     this._checkpointGeneration = 0;
     this._checkpointCount = 0;
@@ -307,7 +306,7 @@ export class HexDbOpfsBackend {
     return next;
   }
 
-  async _getSyncHandle(filename) {
+  async _getSyncHandle(filename, { create = true } = {}) {
     if (this._handles.has(filename)) {
       return this._handles.get(filename);
     }
@@ -315,7 +314,7 @@ export class HexDbOpfsBackend {
       return this._handlePromises.get(filename);
     }
     const promise = (async () => {
-      const fileHandle = await this._storeDir.getFileHandle(filename, { create: true });
+      const fileHandle = await this._storeDir.getFileHandle(filename, { create });
       if (typeof fileHandle.createSyncAccessHandle !== 'function') {
         throw new Error('HEXDB_OPFS_UNAVAILABLE: createSyncAccessHandle is not supported');
       }
@@ -341,7 +340,9 @@ export class HexDbOpfsBackend {
 
   _safeSyncWrite(handle, bytes, at) {
     try {
-      handle.write(bytes, { at });
+      if (handle.write(bytes, { at }) !== bytes.byteLength) {
+        throw new Error('HEXDB_OPFS_SHORT_WRITE: OPFS did not write the complete buffer');
+      }
     } catch (err) {
       if (isQuotaError(err)) throw makeQuotaError(err);
       throw err;
@@ -424,30 +425,36 @@ export class HexDbOpfsBackend {
 
   async _loadShardFile(shardName, maxLsn = Infinity) {
     const seg = sanitizeSegment(shardName);
-    const candidates = [`${seg}.a.hdb`, `${seg}.b.hdb`, `${seg}.hdb`];
+    const candidates = [[`${seg}.a.hdb`, 'a'], [`${seg}.b.hdb`, 'b'], [`${seg}.hdb`, null]];
     let best = null;
-    for (const filename of candidates) {
+    for (const [filename, slot] of candidates) {
       let handle;
       try {
-        handle = await this._getSyncHandle(filename);
-      } catch {
-        continue;
+        // R1-H-004: probing an absent sibling/legacy slot on recovery must not create it.
+        // Regression: tests/v6-track09-hexdb-budgets.test.mjs.
+        handle = await this._getSyncHandle(filename, { create: false });
+      } catch (error) {
+        if (error?.name === 'NotFoundError') continue;
+        throw error;
       }
       const raw = this._readAllFromHandle(handle);
       const decoded = this._decodeValidShardBuffer(raw);
       if (decoded && decoded.lsn <= maxLsn && (!best || decoded.lsn >= best.lsn)) {
-        best = decoded;
+        best = { ...decoded, slot };
       }
     }
-    return best ? best.map : new Map();
+    return best;
   }
 
-  async _flushShardFile(shardName) {
+  async _flushShardFile(shardName, map) {
     const seg = sanitizeSegment(shardName);
-    const slotSuffix = ((this._checkpointGeneration + 1) & 1) === 0 ? 'a' : 'b';
-    const filename = `${seg}.${slotSuffix}.hdb`;
+    // R1-H-005: checkpoints of other shards must not make us overwrite this
+    // shard's last durable copy (tests/v6-track09-hexdb-budgets.test.mjs).
+    const durableSlot = this._shardSlots.get(shardName);
+    const slot = durableSlot ? (durableSlot === 'a' ? 'b' : 'a')
+      : (((this._checkpointGeneration + 1) & 1) === 0 ? 'a' : 'b');
+    const filename = `${seg}.${slot}.hdb`;
     const handle = await this._getSyncHandle(filename);
-    const map = this._shards.get(shardName) || new Map();
     const payload = encodeShardPayload(map);
     const totalSize = HEXDB_SHARD_HEADER_SIZE + payload.byteLength;
     if (totalSize > this._shardMaxBytes) {
@@ -466,16 +473,14 @@ export class HexDbOpfsBackend {
     combined.set(header, 0);
     combined.set(payload, HEXDB_SHARD_HEADER_SIZE);
     this._writeFullHandle(handle, combined);
+    return slot;
   }
 
-  _assertShardFitsPut(shard, key, valueBytes) {
-    const existingMap = this._shards.get(shard);
-    const baseSize = computeSerializedShardBytes(existingMap);
-    const prev = existingMap?.get(key);
-    const keyByteLen = TEXT_ENCODER.encode(key).byteLength;
-    const projectedSize = prev
-      ? baseSize - prev.byteLength + valueBytes.byteLength
-      : baseSize + 8 + keyByteLen + valueBytes.byteLength;
+  _shardSize(shard) {
+    return this._shardBytes.get(shard) ?? EMPTY_SHARD_BYTES;
+  }
+
+  _assertShardSize(shard, projectedSize) {
     if (projectedSize > this._shardMaxBytes) {
       const err = new Error(`HEXDB_SHARD_OVERFLOW: shard '${shard}' would exceed ${this._shardMaxBytes} bytes (${projectedSize})`);
       err.code = 'HEXDB_SHARD_OVERFLOW';
@@ -484,54 +489,75 @@ export class HexDbOpfsBackend {
   }
 
   _assertBatchFitsShards(normalizedOps) {
-    const simulated = new Map(); // shard -> Map<key, Uint8Array>
-    for (let i = 0; i < normalizedOps.length; i++) {
-      const item = normalizedOps[i];
-      let map = simulated.get(item.shard);
+    const simulated = new Map();
+    for (const item of normalizedOps) {
+      let state = simulated.get(item.shard);
+      if (!state) {
+        state = { size: this._shardSize(item.shard), edits: new Map() };
+        simulated.set(item.shard, state);
+      }
+      const { edits } = state;
+      const previous = edits.has(item.key)
+        ? edits.get(item.key)
+        : this._shards.get(item.shard)?.get(item.key)?.byteLength;
+      const next = item.bytes?.byteLength;
+      const overhead = 8 + item.keyByteLen;
+      state.size += (next === undefined ? 0 : overhead + next)
+        - (previous === undefined ? 0 : overhead + previous);
+      edits.set(item.key, next);
+    }
+    for (const [shard, { size }] of simulated) this._assertShardSize(shard, size);
+  }
+
+  _applyMutation({ shard, key, keyByteLen, bytes }) {
+    let map = this._shards.get(shard);
+    const previous = map?.get(key)?.byteLength;
+    if (bytes) {
       if (!map) {
-        const existing = this._shards.get(item.shard);
-        map = existing ? new Map(existing) : new Map();
-        simulated.set(item.shard, map);
+        map = new Map();
+        this._shards.set(shard, map);
       }
-      if (item.op === 'put') {
-        map.set(item.key, item.bytes);
-      } else {
-        map.delete(item.key);
-      }
+      map.set(key, bytes);
+    } else if (previous !== undefined) {
+      map.delete(key);
+      if (!map.size) this._shards.delete(shard);
     }
-    for (const [shard, map] of simulated) {
-      const projectedSize = computeSerializedShardBytes(map);
-      if (projectedSize > this._shardMaxBytes) {
-        const err = new Error(`HEXDB_SHARD_OVERFLOW: shard '${shard}' would exceed ${this._shardMaxBytes} bytes (${projectedSize})`);
-        err.code = 'HEXDB_SHARD_OVERFLOW';
-        throw err;
-      }
+    const next = bytes?.byteLength;
+    this._totalBytes += (next ?? 0) - (previous ?? 0);
+    if (this._shards.has(shard)) {
+      const overhead = 8 + keyByteLen;
+      const size = this._shardSize(shard) + (next === undefined ? 0 : overhead + next)
+        - (previous === undefined ? 0 : overhead + previous);
+      this._shardBytes.set(shard, size);
+    } else {
+      this._shardBytes.delete(shard);
     }
+    this._dirtyShards.add(shard);
+    return previous !== undefined;
   }
 
   _recomputeTotalBytes() {
+    // R1-H-002: encode persisted key sizes once on open; do not rescan every
+    // old key to admit one write (tests/v6-track09-hexdb-budgets.test.mjs).
+    this._shardBytes.clear();
     let total = 0;
-    for (const map of this._shards.values()) {
-      for (const v of map.values()) total += v.byteLength;
+    for (const [name, map] of this._shards) {
+      let size = EMPTY_SHARD_BYTES;
+      for (const [key, value] of map) {
+        total += value.byteLength;
+        size += 8 + TEXT_ENCODER.encode(key).byteLength + value.byteLength;
+      }
+      this._shardBytes.set(name, size);
     }
     this._totalBytes = total;
   }
 
   async open(options = {}) {
     return this._enqueueWrite(async () => {
-      // Close any previously cached handles before switching directories/binaryKey
-      for (const handle of this._handles.values()) {
-        try {
-          handle.flush();
-          handle.close();
-        } catch {
-          // Best-effort close
-        }
-      }
-      this._handles.clear();
-      this._handlePromises.clear();
-      this._walHandle = null;
-      this._checkpointHandle = null;
+      // Close any previously cached handles before switching directories/binaryKey.
+      this._releaseAllHandles();
+      this._pendingCheckpoint = null;
+      this._autoCheckpointFailure = false;
       this._open = false;
 
       if (options.rootDir != null) this._rootDir = options.rootDir;
@@ -560,14 +586,17 @@ export class HexDbOpfsBackend {
       this._lastCheckpointLsn = checkpointLsn;
       this._shards.clear();
       this._dirtyShards.clear();
+      this._shardBytes.clear();
+      this._shardSlots.clear();
       this._checkpointGeneration = 0;
       this._checkpointCount = 0;
       if (latestCkpt) {
         this._checkpointGeneration = latestCkpt.generation;
         for (const shardName of latestCkpt.shardNames) {
-          const map = await this._loadShardFile(shardName, checkpointLsn);
-          if (map.size > 0) {
-            this._shards.set(shardName, map);
+          const loaded = await this._loadShardFile(shardName, checkpointLsn);
+          if (loaded?.map.size > 0) {
+            this._shards.set(shardName, loaded.map);
+            if (loaded.slot !== null) this._shardSlots.set(shardName, loaded.slot);
           }
         }
       }
@@ -619,6 +648,7 @@ export class HexDbOpfsBackend {
         }
       }
 
+      this._autoCheckpointFailure = replayedMutations > 0 && this._wal.needsCompaction();
       this._recomputeTotalBytes();
       this._open = true;
 
@@ -648,37 +678,71 @@ export class HexDbOpfsBackend {
   }
 
   async _checkpointUnlocked() {
-    // Pre-build & validate checkpoint slot metadata BEFORE touching any shard file on disk.
-    const durableLsn = this._wal.lastLsn;
-    const prebuiltSlotBytes = encodeCheckpointSlot({
-      generation: this._checkpointGeneration + 1,
-      checkpointLsn: durableLsn,
-      shardNames: [...this._shards.keys()],
-      binaryKey: this._binaryKey,
-    });
+    if (!this._pendingCheckpoint) {
+      const durableLsn = this._wal.lastLsn;
+      // Validate metadata before touching any shard file.
+      const shardNames = [...this._shards.keys()];
+      const slotBytes = encodeCheckpointSlot({
+        generation: this._checkpointGeneration + 1,
+        checkpointLsn: durableLsn,
+        shardNames,
+        binaryKey: this._binaryKey,
+      });
 
-    // Crash-safe 3-step order:
-    // (1) Flush all dirty shard files
-    for (const shardName of this._dirtyShards) {
-      await this._flushShardFile(shardName);
+      // Flush dirty shards without replacing any of the published slots.
+      const slots = new Map(this._shardSlots);
+      for (const shardName of this._dirtyShards) {
+        const map = this._shards.get(shardName);
+        if (map) slots.set(shardName, await this._flushShardFile(shardName, map));
+        else slots.delete(shardName);
+      }
+      // If publication/compaction fails after changing bytes, retry the same
+      // checkpoint before allowing any new mutation to touch its WAL.
+      this._pendingCheckpoint = { durableLsn, slotBytes, slots, published: false };
+    }
+    const pending = this._pendingCheckpoint;
+    if (!pending.published) {
+      this._writeCheckpointSlot(pending.durableLsn, pending.slotBytes);
+      this._shardSlots = pending.slots;
+      this._dirtyShards.clear();
+      pending.published = true;
     }
 
-    // (2) Write & flush alternating A/B checkpoint slot BEFORE compacting WAL
-    this._writeCheckpointSlot(durableLsn, prebuiltSlotBytes);
-    this._dirtyShards.clear();
-
-    // (3) Compact WAL atomically via single-buffer write-before-truncate
+    // Only compact after the alternating checkpoint slot is durable. If
+    // replacement fails, retain the fence and retry the same marker.
     const compactRes = this._wal.compact({ writeCheckpointMarker: true });
+    this._pendingCheckpoint = null;
+    this._autoCheckpointFailure = false;
     this._checkpointCount += 1;
 
     return {
       checkpointCount: this._checkpointCount,
       checkpointGeneration: this._checkpointGeneration,
-      checkpointLsn: durableLsn,
+      checkpointLsn: pending.durableLsn,
       walMarkerLsn: compactRes.checkpointLsn,
       compactedFromBytes: compactRes.compactedFromBytes,
       walBytes: compactRes.newBytes,
     };
+  }
+
+  async _checkpointAfterMutation(result) {
+    if (!this._wal.needsCompaction()) return result;
+    try {
+      await this._checkpointUnlocked();
+      return result;
+    } catch (cause) {
+      this._autoCheckpointFailure = true;
+      // Keep the public rejection contract, but tell callers not to reapply a
+      // durable mutation. Do not attach this flag to the underlying error:
+      // a subsequent pre-write retry can reject with the same error instance.
+      const err = new Error(cause?.message ?? String(cause), { cause });
+      err.name = cause?.name ?? 'Error';
+      throw Object.assign(err, {
+        ...(cause?.code ? { code: cause.code } : {}),
+        committed: true,
+        committedLsn: result.lsn,
+      });
+    }
   }
 
   _snapshotMutation(shardNames) {
@@ -686,7 +750,7 @@ export class HexDbOpfsBackend {
     for (const name of shardNames) {
       if (savedShards.has(name)) continue;
       const existing = this._shards.get(name);
-      savedShards.set(name, existing ? new Map(existing) : null);
+      savedShards.set(name, existing ? { map: new Map(existing), bytes: this._shardSize(name) } : null);
     }
     return {
       walSnap: this._wal.snapshotState(),
@@ -697,21 +761,25 @@ export class HexDbOpfsBackend {
   }
 
   _rollbackMutation(snap) {
-    for (const [name, prevMap] of snap.savedShards.entries()) {
-      if (prevMap === null) {
+    for (const [name, previous] of snap.savedShards) {
+      if (previous === null) {
         this._shards.delete(name);
+        this._shardBytes.delete(name);
       } else {
-        this._shards.set(name, prevMap);
+        this._shards.set(name, previous.map);
+        this._shardBytes.set(name, previous.bytes);
       }
     }
     this._totalBytes = snap.prevTotalBytes;
     this._dirtyShards = snap.prevDirty;
     try {
       this._wal.restoreState(snap.walSnap);
-    } catch { /* best-effort WAL rollback; preserve original write error */ }
-    try {
-      this._walHandle?.flush?.();
-    } catch { /* best-effort WAL flush after rollback */ }
+    } catch {
+      // An uncertain WAL tail must not accept further writes in this session.
+      // Preserve the initial error; reopening validates the WAL on disk.
+      this._open = false;
+      this._releaseAllHandles();
+    }
   }
 
   async put(shard, key, value) {
@@ -720,33 +788,23 @@ export class HexDbOpfsBackend {
       const s = String(shard);
       const k = String(key);
       const bytes = normalizeValueBytes(value);
-
-      // Pre-check 4 MiB shard boundary BEFORE appending to WAL
-      this._assertShardFitsPut(s, k, bytes);
+      const keyByteLen = TEXT_ENCODER.encode(k).byteLength;
+      const previous = this._shards.get(s)?.get(k)?.byteLength;
+      const sizeDelta = previous === undefined ? 8 + keyByteLen + bytes.byteLength : bytes.byteLength - previous;
+      this._assertShardSize(s, this._shardSize(s) + sizeDelta);
+      if (this._pendingCheckpoint || this._autoCheckpointFailure) await this._checkpointUnlocked();
 
       const snap = this._snapshotMutation([s]);
       let lsn;
       try {
         ({ lsn } = this._wal.appendPut(s, k, bytes));
-        let map = this._shards.get(s);
-        if (!map) {
-          map = new Map();
-          this._shards.set(s, map);
-        }
-        const prev = map.get(k);
-        if (prev) this._totalBytes -= prev.byteLength;
-        map.set(k, bytes);
-        this._totalBytes += bytes.byteLength;
-        this._dirtyShards.add(s);
+        this._applyMutation({ shard: s, key: k, keyByteLen, bytes });
       } catch (err) {
         this._rollbackMutation(snap);
         throw err;
       }
 
-      if (this._wal.needsCompaction()) {
-        await this._checkpointUnlocked();
-      }
-      return { lsn, bytes: bytes.byteLength };
+      return this._checkpointAfterMutation({ lsn, bytes: bytes.byteLength });
     });
   }
 
@@ -755,29 +813,21 @@ export class HexDbOpfsBackend {
       this._assertOpen();
       const s = String(shard);
       const k = String(key);
+      const keyByteLen = TEXT_ENCODER.encode(k).byteLength;
+      if (this._pendingCheckpoint || this._autoCheckpointFailure) await this._checkpointUnlocked();
+
       const snap = this._snapshotMutation([s]);
       let lsn;
-      let deleted = false;
+      let deleted;
       try {
         ({ lsn } = this._wal.appendDel(s, k));
-        const map = this._shards.get(s);
-        if (map && map.has(k)) {
-          const prev = map.get(k);
-          this._totalBytes -= prev.byteLength;
-          map.delete(k);
-          if (map.size === 0) this._shards.delete(s);
-          deleted = true;
-        }
-        this._dirtyShards.add(s);
+        deleted = this._applyMutation({ shard: s, key: k, keyByteLen, bytes: undefined });
       } catch (err) {
         this._rollbackMutation(snap);
         throw err;
       }
 
-      if (this._wal.needsCompaction()) {
-        await this._checkpointUnlocked();
-      }
-      return { lsn, deleted };
+      return this._checkpointAfterMutation({ lsn, deleted });
     });
   }
 
@@ -787,67 +837,40 @@ export class HexDbOpfsBackend {
       if (!Array.isArray(ops)) {
         throw new TypeError('HEXDB_BATCH_INVALID: ops must be an array');
       }
-      // Validate & normalize all ops first
       const normalized = [];
-      for (let i = 0; i < ops.length; i++) {
-        const item = ops[i];
+      for (const item of ops) {
         if (!item || typeof item !== 'object') {
           throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item}`);
         }
-        const s = String(item.shard);
-        const k = String(item.key);
+        const shard = String(item.shard);
+        const key = String(item.key);
+        const keyByteLen = TEXT_ENCODER.encode(key).byteLength;
+        let bytes;
         if (item.op === 'put' || item.op === WAL_OP_PUT) {
-          normalized.push({ op: 'put', shard: s, key: k, bytes: normalizeValueBytes(item.value) });
-        } else if (item.op === 'del' || item.op === WAL_OP_DEL) {
-          normalized.push({ op: 'del', shard: s, key: k });
-        } else {
+          bytes = normalizeValueBytes(item.value);
+        } else if (item.op !== 'del' && item.op !== WAL_OP_DEL) {
           throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item.op}`);
         }
+        normalized.push({ shard, key, keyByteLen, bytes });
       }
 
-      // Pre-check 4 MiB shard cap across all affected shards BEFORE any WAL append
       this._assertBatchFitsShards(normalized);
+      if (this._pendingCheckpoint || this._autoCheckpointFailure) await this._checkpointUnlocked();
 
       const snap = this._snapshotMutation(normalized.map((item) => item.shard));
-      let applied = 0;
       try {
-        for (let i = 0; i < normalized.length; i++) {
-          const item = normalized[i];
-          if (item.op === 'put') {
-            this._wal.appendPut(item.shard, item.key, item.bytes);
-            let map = this._shards.get(item.shard);
-            if (!map) {
-              map = new Map();
-              this._shards.set(item.shard, map);
-            }
-            const prev = map.get(item.key);
-            if (prev) this._totalBytes -= prev.byteLength;
-            map.set(item.key, item.bytes);
-            this._totalBytes += item.bytes.byteLength;
-            this._dirtyShards.add(item.shard);
-            applied += 1;
-          } else {
-            this._wal.appendDel(item.shard, item.key);
-            const map = this._shards.get(item.shard);
-            if (map && map.has(item.key)) {
-              const prev = map.get(item.key);
-              this._totalBytes -= prev.byteLength;
-              map.delete(item.key);
-              if (map.size === 0) this._shards.delete(item.shard);
-            }
-            this._dirtyShards.add(item.shard);
-            applied += 1;
-          }
+        for (const item of normalized) {
+          if (item.bytes) this._wal.appendPut(item.shard, item.key, item.bytes);
+          else this._wal.appendDel(item.shard, item.key);
+          this._applyMutation(item);
         }
       } catch (err) {
         this._rollbackMutation(snap);
         throw err;
       }
 
-      if (this._wal.needsCompaction()) {
-        await this._checkpointUnlocked();
-      }
-      return { applied, lsn: this._wal.lastLsn };
+      const result = await this._checkpointAfterMutation({ applied: normalized.length, lsn: this._wal.lastLsn });
+      return { ...result, lsn: this._wal.lastLsn };
     });
   }
 
@@ -895,12 +918,8 @@ export class HexDbOpfsBackend {
 
   _releaseAllHandles() {
     for (const handle of this._handles.values()) {
-      try {
-        handle.flush();
-        handle.close();
-      } catch {
-        // Best-effort close
-      }
+      try { handle.flush(); } catch { /* best effort; handle must still close */ }
+      try { handle.close(); } catch { /* best effort on worker shutdown */ }
     }
     this._handles.clear();
     this._handlePromises.clear();

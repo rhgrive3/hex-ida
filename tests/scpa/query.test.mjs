@@ -5,6 +5,7 @@ import { pipelineResult } from './pipeline-fixture.mjs';
 import { compileSemanticQuery, restoreSemanticQueryPlan, evaluateSemanticSelector, evaluateSemanticQueryPlan, assertSemanticQueryPlan, normalizeSemanticQuery } from '../../js/analysis/query/semantic/plan.js';
 import { buildCanonicalQueryProjection, assertCanonicalQueryProjection, composeCanonicalQueryProjections } from '../../js/analysis/query/semantic/projection.js';
 import { SemanticQueryExecution } from '../../js/analysis/query/semantic/execute.js';
+import { ResourceBudget } from '../../js/core/budgets/index.js';
 import { projectScopedLocalOwners } from '../../js/analysis/scoped-local-projection.js';
 const basic = (extra = {}) => ({ scope: { functionIds: ['f'] }, resultLimit: 1024, ...extra });
 const project = (t, f, pipeline = pipelineResult().pipeline) => buildCanonicalQueryProjection(pipeline, { ...f, snapshotId: 'snap', work: workFor(t), sourceStatus: 'complete' });
@@ -54,6 +55,26 @@ test('missing SSA and MemorySSA remain visible frontier; released references fai
 async function execution(t,f,query=basic(),extra={}){
   const e=new SemanticQueryExecution({...f,plan:compileSemanticQuery(query,f),isCurrent:()=>true,loadProjection:async()=>({projection:await project(t,f)}),...extra});t.after(()=>e.close());return e;
 }
+test('R2-H-01 closing an older query does not orphan its ledger or collide with a live sibling', async t => {
+  const f = fixture();
+  const root = new ResourceBudget({ workUnits: 100_000 });
+  const first = await execution(t, f, basic(), { parentBudget: root });
+  const sibling = await execution(t, f, basic(), { parentBudget: root });
+  assert.equal(root.children.size, 2);
+  const closedLedger = root.children.values().next().value;
+  closedLedger.consume('workUnits', 1);
+  first.close();
+  assert.equal(root.children.size, 1);
+  const third = await execution(t, f, basic(), { parentBudget: root });
+  assert.ok(third);
+  assert.equal(root.children.size, 2);
+  assert.equal(closedLedger.parent, null);
+  assert.throws(() => closedLedger.consume('workUnits', 1), /semantic-query-closed/);
+  sibling.close();
+  third.close();
+  assert.equal(root.children.size, 0);
+  assert.equal(root.snapshot().used.workUnits, 1);
+});
 test('paged execution equals one-shot enumeration without duplicate results or exact promotion',async t=>{
   const f=fixture(),a=await execution(t,f),full=await a.step({limits:{deadlineMs:10000}});assert.equal(full.executionStatus,'completed');assert.equal(full.exact,false);assert.equal(full.existence,'POSSIBLE');assert.equal(full.semanticClosure,'unknown');
   const b=await execution(t,f),all=[];let page;for(let i=0;i<100;i++){page=await b.step({limits:{results:3,deadlineMs:10000}});all.push(...page.results);if(!page.resumable)break;}

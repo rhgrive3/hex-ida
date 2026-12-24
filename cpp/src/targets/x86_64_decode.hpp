@@ -38,7 +38,7 @@ typedef enum HexX86DecodeFlags {
   HEX_X86_FLAG_HAS_SIB = 1u << 3,
   HEX_X86_FLAG_RIP_REL = 1u << 4,
   HEX_X86_FLAG_HAS_DISP = 1u << 5,
-  HEX_X86_FLAG_HAS_IMM = 1u << 6,
+  HEX_X86_FLAG_HAS_IMM = 1u << 6,  // encoded immediate bytes are present
   HEX_X86_FLAG_HAS_TARGET = 1u << 7,
   HEX_X86_FLAG_TRUNCATED = 1u << 8,
   HEX_X86_FLAG_INVALID = 1u << 9,

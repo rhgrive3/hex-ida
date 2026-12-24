@@ -40,6 +40,8 @@ function validateLimit(value, name) {
 }
 
 export class ResourceBudget {
+  #disposed = false;
+
   constructor(limits = {}, { signal = null, parent = null, name = 'root' } = {}) {
     if (typeof name !== 'string' || !name || !SCOPE_NAME_RE.test(name)) {
       throw new TypeError('budget-scope-name-invalid');
@@ -50,6 +52,7 @@ export class ResourceBudget {
     this.signal = signal || parent?.signal || null;
     this.children = new Map();
 
+    if (parent?.disposed) throw new DOMException('budget-scope-disposed', 'AbortError');
     if (parent?.children.has(name)) {
       throw new Error(`budget-duplicate-sibling-scope:${name}`);
     }
@@ -72,12 +75,34 @@ export class ResourceBudget {
     if (parent) parent.children.set(name, this);
   }
 
+  get disposed() { return this.#disposed; }
+
+  // R2-H-01: a finished scope is detached, not refunded. core-budget-scopes
+  // covers a 32 B child, reopening its name, and a stale handle that may not
+  // consume the ancestor's remaining 32 B after its subtree has been closed.
+  dispose() {
+    if (this.#disposed) return false;
+    const pending = [this];
+    while (pending.length) {
+      const scope = pending.pop();
+      if (scope.#disposed) continue;
+      scope.#disposed = true;
+      for (const child of scope.children.values()) pending.push(child);
+      scope.children.clear();
+      const parent = scope.parent;
+      scope.parent = null;
+      if (parent?.children.get(scope.name) === scope) parent.children.delete(scope.name);
+    }
+    return true;
+  }
+
   checkCancelled() {
     let curr = this;
     while (curr) {
       if (curr.signal?.aborted) {
         throw curr.signal.reason ?? new DOMException('Aborted', 'AbortError');
       }
+      if (curr.disposed) throw new DOMException('budget-scope-disposed', 'AbortError');
       curr = curr.parent;
     }
   }
@@ -112,6 +137,7 @@ export class ResourceBudget {
   }
 
   remaining(resource) {
+    if (this.#disposed) return 0;
     let rem = Infinity;
     let curr = this;
     let anyLimited = false;

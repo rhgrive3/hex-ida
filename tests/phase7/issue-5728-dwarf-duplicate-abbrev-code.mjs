@@ -103,3 +103,35 @@ test('#5728 a table terminator isolates following abbreviation tables', () => {
   assert.equal(die.attributes.has(0x11), true);
   assert.equal(die.attributes.has(0x12), false);
 });
+
+
+function encodeAbbrevCode(value) {
+  const bytes = [];
+  do {
+    const payload = Number(value & 0x7fn);
+    value >>= 7n;
+    bytes.push(payload | (value ? 0x80 : 0));
+  } while (value);
+  return bytes;
+}
+
+test('adjacent ULEB64 abbreviations keep their identity above JS safe integers', () => {
+  for (const rootCode of [1n << 53n, 0xfffffffffffffffen]) {
+    const root = encodeAbbrevCode(rootCode);
+    const child = encodeAbbrevCode(rootCode + 1n);
+    const debug_abbrev = Uint8Array.from([
+      ...root, 0x11, 1, 0, 0,    // DW_TAG_compile_unit, with children
+      ...child, 0x34, 0, 0, 0,  // DW_TAG_variable, without children
+      0,
+    ]);
+    const debug_info = Uint8Array.from([
+      7 + root.length + child.length + 1, 0, 0, 0,
+      4, 0, 0, 0, 0, 0, 8,
+      ...root, ...child, 0,
+    ]);
+    const result = parseDebugInfo({ debug_abbrev, debug_info });
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.diagnostics, []);
+    assert.deepEqual([...result.dies.values()].map((die) => die.tag), [0x11, 0x34]);
+  }
+});

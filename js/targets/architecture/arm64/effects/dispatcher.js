@@ -800,7 +800,7 @@ function matchesLoadStoreWord(word, mnemonic) {
     return isLoad ? ARM64_SIMD_STRUCT_LOAD.has(mnemonic) : ARM64_SIMD_STRUCT_STORE.has(mnemonic);
   }
   // LDAPR
-  if (((word & 0x3ffffc00) >>> 0) === 0x38a0c000) {
+  if (((word & 0x3ffffc00) >>> 0) === 0x38bfc000) {
     return mnemonic === 'ldapr' || mnemonic === 'ldaprb' || mnemonic === 'ldaprh';
   }
   // LDAPUR / STLUR

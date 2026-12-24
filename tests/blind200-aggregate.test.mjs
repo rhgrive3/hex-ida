@@ -257,39 +257,43 @@ test('CLI end-to-end produces valid JSON summary and Markdown report', () => {
     fs.writeFileSync(key1Path, JSON.stringify(key1Raw));
     fs.writeFileSync(key2Path, JSON.stringify(key2Raw));
 
-    const p1Lines = Object.keys(key1Raw.keys).map((pid) =>
-      JSON.stringify({ pairId: pid, passId: 'pass-1-ab', judgeId: 'cli-test', winner: 'A', reasons: ['casts'] })
-    );
-    const p2Lines = Object.keys(key2Raw.keys).map((pid) =>
-      JSON.stringify({ pairId: pid, passId: 'pass-2-ba', judgeId: 'cli-test', winner: 'B', reasons: ['casts'] })
-    );
-    fs.writeFileSync(j1Path, `${p1Lines.join('\n')}\n`);
-    fs.writeFileSync(j2Path, `${p2Lines.join('\n')}\n`);
+    // Decide each judgment from that pass's answer key: blindly using A/B
+    // across both passes gives 3/6 correct and must trip the strict 60% gate.
+    const writePass = (file, key, engine) => {
+      const lines = Object.entries(key.keys).map(([pairId, row]) => JSON.stringify({
+        pairId, passId:key.passId, judgeId:'cli-test',
+        winner:row.A === engine ? 'A' : 'B', reasons:['casts'],
+      }));
+      fs.writeFileSync(file, lines.join('\n') + '\n');
+    };
+    const runStrict = () => spawnSync(process.execPath, [
+      path.resolve('tools/validation/ida-supremacy/blind200-aggregate.mjs'),
+      '--key', key1Path, '--key', key2Path, '--judgments', j1Path, '--judgments', j2Path,
+      '--json-out', jsonOut, '--md-out', mdOut, '--strict',
+    ], { encoding:'utf8' });
 
-    const scriptPath = path.resolve('tools/validation/ida-supremacy/blind200-aggregate.mjs');
-    const res = spawnSync(
-      process.execPath,
-      [
-        scriptPath,
-        '--key', key1Path,
-        '--key', key2Path,
-        '--judgments', j1Path,
-        '--judgments', j2Path,
-        '--json-out', jsonOut,
-        '--md-out', mdOut,
-        '--strict',
-      ],
-      { encoding: 'utf8' }
-    );
-
-    assert.equal(res.status, 0, `CLI failed: ${res.stderr}`);
+    writePass(j1Path, key1Raw, 'hex');
+    writePass(j2Path, key2Raw, 'hex');
+    const res = runStrict();
+    assert.equal(res.status, 0, 'CLI failed: ' + res.stderr);
     const outSummary = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
     const outMd = fs.readFileSync(mdOut, 'utf8');
     assert.equal(outSummary.schema, SUMMARY_SCHEMA);
     assert.equal(outSummary.totals.judgedPairs, 6);
+    assert.equal(outSummary.totals.hexWin, 6);
+    assert.equal(outSummary.totals.gatePass, true);
     assert.match(outMd, /# Blind 200 Readability Report/);
     assert.match(outMd, /Wilson 95% CI/);
     assert.match(outMd, /Loss Reasons/);
+
+    writePass(j1Path, key1Raw, 'ida');
+    writePass(j2Path, key2Raw, 'ida');
+    const failedGate = runStrict();
+    assert.equal(failedGate.status, 1, 'strict scoring must reject a losing fixture');
+    const rejectedSummary = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
+    assert.equal(rejectedSummary.totals.idaWin, 6);
+    assert.equal(rejectedSummary.totals.gatePass, false);
+    assert.match(fs.readFileSync(mdOut, 'utf8'), /Gate.*FAIL/);
 
     // Verify parseJudgmentsText also handles JSON array
     const arrParsed = parseJudgmentsText(JSON.stringify([{ pairId: 'P001', winner: 'A' }]));

@@ -15,7 +15,7 @@
  *   rolls back both in-memory state and WAL if recovery fails.
  */
 
-import { HexDbWal, WAL_DEFAULT_MAX_BYTES, WAL_OP_PUT, WAL_OP_DEL } from './hexdb-wal.js';
+import { HexDbWal, WAL_DEFAULT_MAX_BYTES, WAL_FRAME_OVERHEAD, WAL_OP_PUT, WAL_OP_DEL } from './hexdb-wal.js';
 import {
   HEXDB_SHARD_HEADER_SIZE,
   HEXDB_DEFAULT_SHARD_MAX_BYTES,
@@ -23,7 +23,9 @@ import {
 } from './hexdb-memory.js';
 
 export const IDB_DEFAULT_DB_NAME = 'hex-db-v1';
-export const IDB_DB_VERSION = 2;
+// v2 readers cannot read segmented WAL records. An explicit version bump
+// makes them fail closed rather than silently reopening an incomplete log.
+export const IDB_DB_VERSION = 3;
 export const IDB_STORE_SHARDS = 'shards';
 export const IDB_STORE_WAL = 'wal';
 export const IDB_STORE_META = 'meta';
@@ -40,6 +42,8 @@ export const IDB_PROTECTED_SHARDS = Object.freeze([
 ]);
 
 const TEXT_ENCODER = new TextEncoder();
+const WAL_SEGMENT_FORMAT = 'hexdb-idb-wal-segments-v1';
+
 
 export function isIdbAvailable(env = globalThis) {
   try {
@@ -80,22 +84,14 @@ function makeQuotaExceededError(err, reason) {
   return Object.assign(quotaErr, { code: 'HEXDB_QUOTA_EXCEEDED' });
 }
 
-function computeSerializedShardBytes(shardMap) {
-  let total = HEXDB_SHARD_HEADER_SIZE + 4;
-  if (shardMap) {
-    for (const [k, v] of shardMap) {
-      total += 8 + TEXT_ENCODER.encode(k).byteLength + v.byteLength;
-    }
-  }
-  return total;
-}
+const EMPTY_SHARD_BYTES = HEXDB_SHARD_HEADER_SIZE + 4;
 
 export class HexDbIdbBackend {
   constructor(options = {}) {
     this.tier = 'idb';
     this._idbFactory = options.indexedDB ?? null;
     this._dbName = options.dbName ?? IDB_DEFAULT_DB_NAME;
-    this._binaryKey = options.binaryKey ?? 'default';
+    this._binaryKey = options.binaryKey == null ? 'default' : String(options.binaryKey);
     this._shardMaxBytes = options.shardMaxBytes ?? HEXDB_DEFAULT_SHARD_MAX_BYTES;
     this._walMaxBytes = options.walMaxBytes ?? WAL_DEFAULT_MAX_BYTES;
     this._quotaRetryLimit = Number.isSafeInteger(options.quotaRetryLimit) && options.quotaRetryLimit >= 0
@@ -110,6 +106,7 @@ export class HexDbIdbBackend {
     this._db = null;
     this._open = false;
     this._shards = new Map();
+    this._shardSerializedBytes = new Map();
     this._lru = new Map();
     this._dirtyKeys = new Map();
     this._legacyRecordIds = new Map();
@@ -119,6 +116,10 @@ export class HexDbIdbBackend {
     this._checkpointCount = 0;
     this._lastCheckpointLsn = 0;
     this._wal = null;
+    this._durableWal = null;
+    this._walRevision = 0;
+    this._walSegments = 0;
+    this._walKeyRange = null;
     this._writeQueue = Promise.resolve();
   }
 
@@ -163,6 +164,7 @@ export class HexDbIdbBackend {
     }
     return {
       shards: shardsCopy,
+      shardSerializedBytes: new Map(this._shardSerializedBytes),
       lru: new Map(this._lru),
       dirtyKeys: new Map(this._dirtyKeys),
       legacyRecordIds: new Map(this._legacyRecordIds),
@@ -176,6 +178,7 @@ export class HexDbIdbBackend {
 
   _restoreMemoryState(snap) {
     this._shards = snap.shards;
+    this._shardSerializedBytes = snap.shardSerializedBytes;
     this._lru = snap.lru;
     this._dirtyKeys = snap.dirtyKeys;
     this._legacyRecordIds = snap.legacyRecordIds;
@@ -190,45 +193,68 @@ export class HexDbIdbBackend {
     }
   }
 
-  _assertShardFitsPut(shard, key, valueBytes) {
-    const existingMap = this._shards.get(shard);
-    const baseSize = computeSerializedShardBytes(existingMap);
-    const prev = existingMap?.get(key);
-    const keyByteLen = TEXT_ENCODER.encode(key).byteLength;
-    const projectedSize = prev
-      ? baseSize - prev.byteLength + valueBytes.byteLength
-      : baseSize + 8 + keyByteLen + valueBytes.byteLength;
+  _adjustShardSerializedBytes(shard, delta, sizes = this._shardSerializedBytes) {
+    const bytes = (sizes.get(shard) ?? EMPTY_SHARD_BYTES) + delta;
+    if (bytes === EMPTY_SHARD_BYTES) sizes.delete(shard);
+    else sizes.set(shard, bytes);
+  }
+
+  _storeMemoryValue(shard, key, bytes, keyByteLen) {
+    let map = this._shards.get(shard);
+    if (!map) {
+      map = new Map();
+      this._shards.set(shard, map);
+    }
+    const previous = map.get(key)?.byteLength;
+    const valueDelta = bytes.byteLength - (previous ?? 0);
+    map.set(key, bytes);
+    this._totalBytes += valueDelta;
+    this._adjustShardSerializedBytes(shard, valueDelta + (previous === undefined ? 8 + keyByteLen : 0));
+  }
+
+  _deleteMemoryValue(shard, key, keyByteLen) {
+    const map = this._shards.get(shard);
+    const previous = map?.get(key)?.byteLength;
+    if (previous === undefined) return false;
+    this._totalBytes -= previous;
+    this._adjustShardSerializedBytes(shard, -(8 + keyByteLen + previous));
+    map.delete(key);
+    if (map.size === 0) this._shards.delete(shard);
+    return true;
+  }
+
+  _assertShardSize(shard, projectedSize) {
     if (projectedSize > this._shardMaxBytes) {
       const err = new Error(`HEXDB_SHARD_OVERFLOW: shard '${shard}' would exceed ${this._shardMaxBytes} bytes (${projectedSize})`);
-      err.code = 'HEXDB_SHARD_OVERFLOW';
-      throw err;
+      throw Object.assign(err, { code: 'HEXDB_SHARD_OVERFLOW' });
     }
+  }
+
+  _assertShardFitsPut(shard, key, valueBytes, keyByteLen) {
+    const baseSize = this._shardSerializedBytes.get(shard) ?? EMPTY_SHARD_BYTES;
+    const previous = this._shards.get(shard)?.get(key)?.byteLength;
+    this._assertShardSize(shard, baseSize + valueBytes.byteLength - (previous ?? 0)
+      + (previous === undefined ? 8 + keyByteLen : 0));
   }
 
   _assertBatchFitsShards(normalizedOps) {
     const simulated = new Map();
-    for (let i = 0; i < normalizedOps.length; i++) {
-      const item = normalizedOps[i];
-      let map = simulated.get(item.shard);
-      if (!map) {
-        const existing = this._shards.get(item.shard);
-        map = existing ? new Map(existing) : new Map();
-        simulated.set(item.shard, map);
+    for (const item of normalizedOps) {
+      let state = simulated.get(item.shard);
+      if (!state) {
+        state = { bytes: this._shardSerializedBytes.get(item.shard) ?? EMPTY_SHARD_BYTES, updated: new Map() };
+        simulated.set(item.shard, state);
       }
-      if (item.op === 'put') {
-        map.set(item.key, item.bytes);
-      } else {
-        map.delete(item.key);
-      }
+      const previous = state.updated.has(item.key)
+        ? state.updated.get(item.key) : this._shards.get(item.shard)?.get(item.key)?.byteLength;
+      const next = item.bytes?.byteLength;
+      if (previous !== undefined) state.bytes -= 8 + item.keyByteLen + previous;
+      if (next !== undefined) state.bytes += 8 + item.keyByteLen + next;
+      state.updated.set(item.key, next);
     }
-    for (const [shard, map] of simulated) {
-      const projectedSize = computeSerializedShardBytes(map);
-      if (projectedSize > this._shardMaxBytes) {
-        const err = new Error(`HEXDB_SHARD_OVERFLOW: shard '${shard}' would exceed ${this._shardMaxBytes} bytes (${projectedSize})`);
-        err.code = 'HEXDB_SHARD_OVERFLOW';
-        throw err;
-      }
-    }
+    // Check final sizes only, preserving existing atomic batch admission even
+    // when an intermediate put exceeds the cap and a later delete brings it back.
+    for (const [shard, state] of simulated) this._assertShardSize(shard, state.bytes);
   }
 
   _openDatabase(factory) {
@@ -236,6 +262,10 @@ export class HexDbIdbBackend {
       let settled = false;
       const req = factory.open(this._dbName, IDB_DB_VERSION);
       req.onupgradeneeded = () => {
+        if (settled) {
+          req.transaction?.abort();
+          return;
+        }
         const db = req.result;
         let shardStore;
         if (!db.objectStoreNames.contains(IDB_STORE_SHARDS)) {
@@ -286,16 +316,130 @@ export class HexDbIdbBackend {
     });
   }
 
-  async _persistWalBytes() {
-    const walBytes = this._wal.exportBytes();
-    const tx = this._db.transaction([IDB_STORE_WAL], 'readwrite');
-    tx.objectStore(IDB_STORE_WAL).put({
-      binaryKey: this._binaryKey,
-      bytes: walBytes,
-      lastLsn: this._wal.lastLsn,
-      updatedAt: Date.now(),
+  _walSegmentId(index) {
+    return [WAL_SEGMENT_FORMAT, this._binaryKey, index];
+  }
+
+  _walSegmentRange() {
+    return this._walKeyRange.bound(this._walSegmentId(0), this._walSegmentId(Number.MAX_SAFE_INTEGER));
+  }
+
+  _readWalRecords(store) {
+    const req = store.get(this._binaryKey);
+    return new Promise((resolve, reject) => {
+      req.onerror = () => reject(req.error || new Error('HEXDB_IDB_WAL_READ_FAILED'));
+      req.onsuccess = () => {
+        const header = req.result;
+        if (header?.format !== WAL_SEGMENT_FORMAT) {
+          resolve({ header, bytes: header?.bytes });
+          return;
+        }
+        // Read the header and segments in the same database snapshot. Keep the
+        // follow-up requests in the callback so Safari keeps the tx active.
+        try {
+          const { segmentCount, byteLength } = header;
+          if (!this._walKeyRange || !Number.isSafeInteger(byteLength) || byteLength < WAL_FRAME_OVERHEAD
+              || !Number.isInteger(segmentCount) || segmentCount < 1 || segmentCount >= 0xffffffff
+              || segmentCount > Math.floor(byteLength / WAL_FRAME_OVERHEAD)) {
+            throw new Error('HEXDB_IDB_WAL_SEGMENTS_INVALID');
+          }
+          // Ask for at most one extra record to detect an inconsistent
+          // prefix without cloning unrelated spill records.
+          const segments = store.getAll(this._walSegmentRange(), segmentCount + 1);
+          segments.onerror = () => reject(segments.error || new Error('HEXDB_IDB_WAL_READ_FAILED'));
+          segments.onsuccess = () => {
+            try {
+              const records = segments.result;
+              if (records.length !== segmentCount) throw new Error('HEXDB_IDB_WAL_SEGMENTS_INVALID');
+              let actual = 0;
+              for (let i = 0; i < records.length; i++) {
+                const { binaryKey, bytes } = records[i] ?? {};
+                if (!Array.isArray(binaryKey) || binaryKey[2] !== i || !(bytes instanceof Uint8Array)
+                    || bytes.byteLength < WAL_FRAME_OVERHEAD) {
+                  throw new Error('HEXDB_IDB_WAL_SEGMENTS_INVALID');
+                }
+                actual += bytes.byteLength;
+              }
+              if (actual !== byteLength) throw new Error('HEXDB_IDB_WAL_SEGMENTS_INVALID');
+              const bytes = new Uint8Array(actual);
+              let cursor = 0;
+              for (const record of records) {
+                bytes.set(record.bytes, cursor);
+                cursor += record.bytes.byteLength;
+              }
+              resolve({ header, bytes });
+            } catch (err) { reject(err); }
+          };
+        } catch (err) { reject(err); }
+      };
     });
-    await txDone(tx);
+  }
+
+  async _writeIfWalCurrent(tx, write) {
+    const done = txDone(tx);
+    // The legacy path is kept for limited adapters without IDBKeyRange.
+    if (!this._walKeyRange) {
+      try { write(); }
+      catch (err) { tx.abort?.(); await done.catch(() => {}); throw err; }
+      await done;
+      return;
+    }
+    let failure;
+    const read = tx.objectStore(IDB_STORE_WAL).get(this._binaryKey);
+    read.onsuccess = () => {
+      try {
+        if ((read.result?.revision ?? 0) !== this._walRevision) {
+          throw Object.assign(new Error('HEXDB_IDB_WAL_STALE: reopen before writing'), { code: 'HEXDB_IDB_WAL_STALE' });
+        }
+        write();
+      } catch (err) {
+        failure = err;
+        tx.abort();
+      }
+    };
+    try { await done; }
+    catch (err) { throw failure ?? err; }
+  }
+
+  async _persistWalBytes() {
+    const revision = this._walRevision + 1;
+    const now = Date.now();
+    const segmented = !!this._walKeyRange && this._wal.byteLength > 0;
+    let segmentCount = 0;
+    let start = 0;
+    let chunks = [];
+    if (segmented) {
+      const prev = this._walSegments > 0 ? this._durableWal : null;
+      const delta = this._wal.chunksChangedSince(prev);
+      // On reopen valid persisted segments are one in-memory prefix; derive
+      // the IDB index from the last committed state, not that in-memory index.
+      start = this._walSegments - ((prev?.chunkCount ?? 0) - delta.start);
+      chunks = delta.chunks;
+      segmentCount = start + chunks.length;
+    }
+    const tx = this._db.transaction([IDB_STORE_WAL], 'readwrite');
+    const store = tx.objectStore(IDB_STORE_WAL);
+    await this._writeIfWalCurrent(tx, () => {
+      if (segmented) {
+        for (let i = 0; i < chunks.length; i++) {
+          store.put({ binaryKey: this._walSegmentId(start + i), bytes: chunks[i] });
+        }
+        for (let i = segmentCount; i < this._walSegments; i++) store.delete(this._walSegmentId(i));
+        store.put({
+          binaryKey: this._binaryKey, format: WAL_SEGMENT_FORMAT, segmentCount,
+          byteLength: this._wal.byteLength, lastLsn: this._wal.lastLsn, revision, updatedAt: now,
+        });
+      } else {
+        if (this._walSegments > 0) store.delete(this._walSegmentRange());
+        store.put({
+          binaryKey: this._binaryKey, bytes: this._wal.exportBytes(),
+          lastLsn: this._wal.lastLsn, revision, updatedAt: now,
+        });
+      }
+    });
+    this._walRevision = revision;
+    this._walSegments = segmentCount;
+    this._durableWal = this._wal.snapshotState();
   }
 
   _isProtectedEntry(ck, entry, protectedCompositeKeys = null) {
@@ -319,13 +463,8 @@ export class HexDbIdbBackend {
     for (const [ck, entry] of this._lru) {
       if (evicted >= count) break;
       if (this._isProtectedEntry(ck, entry, protectedCompositeKeys)) continue;
-      const map = this._shards.get(entry.shard);
-      if (map && map.has(entry.key)) {
-        const val = map.get(entry.key);
-        this._totalBytes -= val.byteLength;
-        map.delete(entry.key);
-        if (map.size === 0) this._shards.delete(entry.shard);
-      }
+      const keyByteLen = TEXT_ENCODER.encode(entry.key).byteLength;
+      this._deleteMemoryValue(entry.shard, entry.key, keyByteLen);
       const wasDirty = this._dirtyKeys.has(ck);
       this._lru.delete(ck);
       this._dirtyKeys.delete(ck);
@@ -335,18 +474,19 @@ export class HexDbIdbBackend {
       if (legacyId != null && legacyId !== canonicalId) {
         toDelete.push(legacyId);
       }
-      evictedEntries.push({ ck, shard: entry.shard, key: entry.key, wasDirty });
+      evictedEntries.push({ ck, shard: entry.shard, key: entry.key, keyByteLen, wasDirty });
       this._evictedCount += 1;
       this._degraded = true;
       evicted += 1;
     }
     if (toDelete.length > 0 && this._db) {
-      const tx = this._db.transaction([IDB_STORE_SHARDS], 'readwrite');
+      const tx = this._db.transaction(
+        this._walKeyRange ? [IDB_STORE_SHARDS, IDB_STORE_WAL] : [IDB_STORE_SHARDS], 'readwrite',
+      );
       const store = tx.objectStore(IDB_STORE_SHARDS);
-      for (const id of toDelete) {
-        store.delete(id);
-      }
-      await txDone(tx);
+      await this._writeIfWalCurrent(tx, () => {
+        for (const id of toDelete) store.delete(id);
+      });
     }
     for (const item of evictedEntries) {
       if (item.wasDirty && this._wal) {
@@ -358,6 +498,7 @@ export class HexDbIdbBackend {
         if (snapMap && snapMap.has(item.key)) {
           const prev = snapMap.get(item.key);
           rollbackSnap.totalBytes -= prev.byteLength;
+          this._adjustShardSerializedBytes(item.shard, -(8 + item.keyByteLen + prev.byteLength), rollbackSnap.shardSerializedBytes);
           snapMap.delete(item.key);
           if (snapMap.size === 0) rollbackSnap.shards.delete(item.shard);
         }
@@ -424,6 +565,7 @@ export class HexDbIdbBackend {
       this._open = false;
       this._db = await this._openDatabase(factory);
       this._shards.clear();
+      this._shardSerializedBytes.clear();
       this._lru.clear();
       this._dirtyKeys.clear();
       this._legacyRecordIds.clear();
@@ -434,11 +576,18 @@ export class HexDbIdbBackend {
       const readTx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readonly');
       const shardStore = readTx.objectStore(IDB_STORE_SHARDS);
       const useBinaryKeyIndex = typeof shardStore.index === 'function' && Boolean(shardStore.indexNames?.contains?.('binaryKey'));
-      const allShards = await idbRequestToPromise(
-        useBinaryKeyIndex ? shardStore.index('binaryKey').getAll(this._binaryKey) : shardStore.getAll(),
-      );
-      const walRec = await idbRequestToPromise(readTx.objectStore(IDB_STORE_WAL).get(this._binaryKey));
-      const metaRec = await idbRequestToPromise(readTx.objectStore(IDB_STORE_META).get(this._binaryKey));
+      this._walKeyRange = typeof globalThis.IDBKeyRange?.bound === 'function' ? globalThis.IDBKeyRange : null;
+      const [allShards, { header: walRec, bytes: walBytes }, metaRec] = await Promise.all([
+        idbRequestToPromise(useBinaryKeyIndex ? shardStore.index('binaryKey').getAll(this._binaryKey) : shardStore.getAll()),
+        this._readWalRecords(readTx.objectStore(IDB_STORE_WAL)),
+        idbRequestToPromise(readTx.objectStore(IDB_STORE_META).get(this._binaryKey)),
+      ]).catch(err => {
+        this._db?.close();
+        this._db = null;
+        throw err;
+      });
+      this._walRevision = walRec?.revision ?? 0;
+      this._walSegments = walRec?.format === WAL_SEGMENT_FORMAT ? walRec.segmentCount : 0;
 
       for (let i = 0; i < allShards.length; i++) {
         const rec = allShards[i];
@@ -450,21 +599,13 @@ export class HexDbIdbBackend {
         } catch {
           continue;
         }
-        let map = this._shards.get(rec.shard);
-        if (!map) {
-          map = new Map();
-          this._shards.set(rec.shard, map);
-        }
         const canonicalId = this._recordKey(rec.shard, rec.key);
         const ck = this._compositeKey(rec.shard, rec.key);
         if (rec.id !== canonicalId) {
           this._legacyRecordIds.set(ck, rec.id);
-          if (map.has(rec.key)) continue;
+          if (this._shards.get(rec.shard)?.has(rec.key)) continue;
         }
-        const prev = map.get(rec.key);
-        if (prev) this._totalBytes -= prev.byteLength;
-        map.set(rec.key, bytes);
-        this._totalBytes += bytes.byteLength;
+        this._storeMemoryValue(rec.shard, rec.key, bytes, TEXT_ENCODER.encode(rec.key).byteLength);
         this._touchLru(rec.shard, rec.key, bytes.byteLength);
       }
 
@@ -473,26 +614,25 @@ export class HexDbIdbBackend {
       this._lastCheckpointLsn = checkpointLsn;
       const rawCheckpointCount = metaRec?.checkpointCount;
       this._checkpointCount = Number.isSafeInteger(rawCheckpointCount) && rawCheckpointCount >= 0 ? rawCheckpointCount : 0;
-      this._wal = new HexDbWal({ maxBytes: this._walMaxBytes, initialLsn: checkpointLsn });
+      this._wal = new HexDbWal({ maxBytes: this._walMaxBytes, initialLsn: checkpointLsn, coalesceConsecutivePuts: true });
 
       let replayedMutations = 0;
       let corruptWalFrames = 0;
-      if (walRec?.bytes && walRec.bytes.byteLength > 0) {
-        const replay = this._wal.replay(walRec.bytes);
+      if (walBytes && walBytes.byteLength > 0) {
+        const replay = this._wal.replay(walBytes);
         corruptWalFrames = replay.corruptFrames;
+        // Segment transactions never leave a torn log. Refuse to overwrite a
+        // corrupt segmented log rather than accepting a prefix as complete.
+        if (this._walSegments > 0 && (corruptWalFrames > 0 || replay.lastValidLsn !== walRec.lastLsn)) {
+          this._db.close();
+          this._db = null;
+          throw new Error('HEXDB_IDB_WAL_SEGMENTS_INVALID');
+        }
         for (let i = 0; i < replay.entries.length; i++) {
           const entry = replay.entries[i];
           if (entry.lsn <= checkpointLsn) continue;
           if (entry.op === WAL_OP_PUT) {
-            let map = this._shards.get(entry.shard);
-            if (!map) {
-              map = new Map();
-              this._shards.set(entry.shard, map);
-            }
-            const prev = map.get(entry.key);
-            if (prev) this._totalBytes -= prev.byteLength;
-            map.set(entry.key, entry.value);
-            this._totalBytes += entry.value.byteLength;
+            this._storeMemoryValue(entry.shard, entry.key, entry.value, TEXT_ENCODER.encode(entry.key).byteLength);
             this._touchLru(entry.shard, entry.key, entry.value.byteLength);
             this._dirtyKeys.set(this._compositeKey(entry.shard, entry.key), {
               op: 'put',
@@ -502,13 +642,7 @@ export class HexDbIdbBackend {
             });
             replayedMutations += 1;
           } else if (entry.op === WAL_OP_DEL) {
-            const map = this._shards.get(entry.shard);
-            if (map && map.has(entry.key)) {
-              const prev = map.get(entry.key);
-              this._totalBytes -= prev.byteLength;
-              map.delete(entry.key);
-              if (map.size === 0) this._shards.delete(entry.shard);
-            }
+            this._deleteMemoryValue(entry.shard, entry.key, TEXT_ENCODER.encode(entry.key).byteLength);
             this._removeLru(entry.shard, entry.key);
             this._dirtyKeys.set(this._compositeKey(entry.shard, entry.key), {
               op: 'del',
@@ -520,6 +654,7 @@ export class HexDbIdbBackend {
         }
       }
 
+      this._durableWal = this._wal.snapshotState();
       this._open = true;
       return {
         tier: this.tier,
@@ -560,40 +695,43 @@ export class HexDbIdbBackend {
         const dirtySnapshot = [...this._dirtyKeys.values()];
         const tx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readwrite');
         const shardStore = tx.objectStore(IDB_STORE_SHARDS);
-        for (let i = 0; i < dirtySnapshot.length; i++) {
-          const entry = dirtySnapshot[i];
-          const ck = this._compositeKey(entry.shard, entry.key);
-          const id = this._recordKey(entry.shard, entry.key);
-          const legacyId = this._legacyRecordIds.get(ck);
-          if (entry.op === 'put') {
-            shardStore.put({
-              id,
-              binaryKey: this._binaryKey,
-              shard: entry.shard,
-              key: entry.key,
-              value: entry.value,
-            });
-          } else {
-            shardStore.delete(id);
+        await this._writeIfWalCurrent(tx, () => {
+          for (let i = 0; i < dirtySnapshot.length; i++) {
+            const entry = dirtySnapshot[i];
+            const ck = this._compositeKey(entry.shard, entry.key);
+            const id = this._recordKey(entry.shard, entry.key);
+            const legacyId = this._legacyRecordIds.get(ck);
+            if (entry.op === 'put') {
+              shardStore.put({
+                id,
+                binaryKey: this._binaryKey,
+                shard: entry.shard,
+                key: entry.key,
+                value: entry.value,
+              });
+            } else {
+              shardStore.delete(id);
+            }
+            if (legacyId != null && legacyId !== id) {
+              shardStore.delete(legacyId);
+              txClearedLegacy.push(ck);
+            }
           }
-          if (legacyId != null && legacyId !== id) {
-            shardStore.delete(legacyId);
-            txClearedLegacy.push(ck);
-          }
-        }
-        tx.objectStore(IDB_STORE_WAL).put({
-          binaryKey: this._binaryKey,
-          bytes: attemptWal.buffer,
-          lastLsn: attemptWal.lastLsn,
-          updatedAt: Date.now(),
+          if (this._walSegments > 0) tx.objectStore(IDB_STORE_WAL).delete(this._walSegmentRange());
+          tx.objectStore(IDB_STORE_WAL).put({
+            binaryKey: this._binaryKey,
+            bytes: attemptWal.buffer,
+            lastLsn: attemptWal.lastLsn,
+            revision: this._walRevision + 1,
+            updatedAt: Date.now(),
+          });
+          tx.objectStore(IDB_STORE_META).put({
+            binaryKey: this._binaryKey,
+            checkpointLsn: durableLsn,
+            checkpointCount: nextCheckpointCount,
+            updatedAt: Date.now(),
+          });
         });
-        tx.objectStore(IDB_STORE_META).put({
-          binaryKey: this._binaryKey,
-          checkpointLsn: durableLsn,
-          checkpointCount: nextCheckpointCount,
-          updatedAt: Date.now(),
-        });
-        await txDone(tx);
         builtWal = attemptWal;
         clearedLegacyKeys = txClearedLegacy;
       }, protectedCompositeKeys, snap);
@@ -604,6 +742,9 @@ export class HexDbIdbBackend {
 
     // Commit in-memory WAL compaction, checkpoint counter, and dirtyKeys ONLY AFTER txDone succeeds!
     const compactRes = this._wal.applyCompactedBuffer(builtWal);
+    this._walRevision += 1;
+    this._walSegments = 0;
+    this._durableWal = this._wal.snapshotState();
     this._checkpointCount = nextCheckpointCount;
     this._lastCheckpointLsn = durableLsn;
     this._dirtyKeys.clear();
@@ -626,9 +767,10 @@ export class HexDbIdbBackend {
       const s = String(shard);
       const k = String(key);
       const bytes = normalizeValueBytes(value);
+      const keyByteLen = TEXT_ENCODER.encode(k).byteLength;
 
       // Pre-check 4 MiB shard boundary BEFORE WAL append
-      this._assertShardFitsPut(s, k, bytes);
+      this._assertShardFitsPut(s, k, bytes, keyByteLen);
 
       const snap = this._snapshotMemoryState();
       const protectedKeys = new Set([this._compositeKey(s, k)]);
@@ -636,15 +778,7 @@ export class HexDbIdbBackend {
       let lsn;
       try {
         ({ lsn } = this._wal.appendPut(s, k, bytes));
-        let map = this._shards.get(s);
-        if (!map) {
-          map = new Map();
-          this._shards.set(s, map);
-        }
-        const prev = map.get(k);
-        if (prev) this._totalBytes -= prev.byteLength;
-        map.set(k, bytes);
-        this._totalBytes += bytes.byteLength;
+        this._storeMemoryValue(s, k, bytes, keyByteLen);
         this._touchLru(s, k, bytes.byteLength);
         this._dirtyKeys.set(this._compositeKey(s, k), { op: 'put', shard: s, key: k, value: bytes });
 
@@ -680,14 +814,7 @@ export class HexDbIdbBackend {
       let deleted = false;
       try {
         ({ lsn } = this._wal.appendDel(s, k));
-        const map = this._shards.get(s);
-        if (map && map.has(k)) {
-          const prev = map.get(k);
-          this._totalBytes -= prev.byteLength;
-          map.delete(k);
-          if (map.size === 0) this._shards.delete(s);
-          deleted = true;
-        }
+        deleted = this._deleteMemoryValue(s, k, TEXT_ENCODER.encode(k).byteLength);
         this._removeLru(s, k);
         this._dirtyKeys.set(this._compositeKey(s, k), { op: 'del', shard: s, key: k });
 
@@ -728,10 +855,10 @@ export class HexDbIdbBackend {
         const s = String(item.shard);
         const k = String(item.key);
         if (item.op === 'put' || item.op === WAL_OP_PUT) {
-          normalized.push({ op: 'put', shard: s, key: k, bytes: normalizeValueBytes(item.value) });
+          normalized.push({ op: 'put', shard: s, key: k, keyByteLen: TEXT_ENCODER.encode(k).byteLength, bytes: normalizeValueBytes(item.value) });
           protectedKeys.add(this._compositeKey(s, k));
         } else if (item.op === 'del' || item.op === WAL_OP_DEL) {
-          normalized.push({ op: 'del', shard: s, key: k });
+          normalized.push({ op: 'del', shard: s, key: k, keyByteLen: TEXT_ENCODER.encode(k).byteLength, bytes: undefined });
         } else {
           throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item.op}`);
         }
@@ -747,15 +874,7 @@ export class HexDbIdbBackend {
           const item = normalized[i];
           if (item.op === 'put') {
             this._wal.appendPut(item.shard, item.key, item.bytes);
-            let map = this._shards.get(item.shard);
-            if (!map) {
-              map = new Map();
-              this._shards.set(item.shard, map);
-            }
-            const prev = map.get(item.key);
-            if (prev) this._totalBytes -= prev.byteLength;
-            map.set(item.key, item.bytes);
-            this._totalBytes += item.bytes.byteLength;
+            this._storeMemoryValue(item.shard, item.key, item.bytes, item.keyByteLen);
             this._touchLru(item.shard, item.key, item.bytes.byteLength);
             this._dirtyKeys.set(this._compositeKey(item.shard, item.key), {
               op: 'put',
@@ -766,13 +885,7 @@ export class HexDbIdbBackend {
             applied += 1;
           } else {
             this._wal.appendDel(item.shard, item.key);
-            const map = this._shards.get(item.shard);
-            if (map && map.has(item.key)) {
-              const prev = map.get(item.key);
-              this._totalBytes -= prev.byteLength;
-              map.delete(item.key);
-              if (map.size === 0) this._shards.delete(item.shard);
-            }
+            this._deleteMemoryValue(item.shard, item.key, item.keyByteLen);
             this._removeLru(item.shard, item.key);
             this._dirtyKeys.set(this._compositeKey(item.shard, item.key), {
               op: 'del',

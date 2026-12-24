@@ -1,3 +1,4 @@
+import { trapDialogFocus } from './ui/dialog-focus.js';
 /*
  * UI primitives: sheets, menus, dialogs, toasts.
  * Everything is built with createElement + textContent — no innerHTML anywhere,
@@ -192,17 +193,7 @@ export class Sheet {
 
   trapFocus(e) {
     if (e.key !== 'Tab' || openSheet !== this) return;
-    const focusable = [...this.root.querySelectorAll(
-      'a[href], summary, button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')]
-      .filter((n) => n.offsetParent !== null);
-    if (!focusable.length) { e.preventDefault(); this.root.focus(); return; }
-    const first = focusable[0], last = focusable[focusable.length - 1];
-    const active = document.activeElement;
-    if (active === this.root || !this.root.contains(active)) {
-      e.preventDefault();
-      (e.shiftKey ? last : first).focus();
-    } else if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
+    trapDialogFocus(this.root, document, e);
   }
 
   /** 表示から外すだけ。中身も onClose も生かしたまま。 */

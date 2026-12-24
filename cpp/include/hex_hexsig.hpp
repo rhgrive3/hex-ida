@@ -190,7 +190,7 @@ enum {
 typedef struct alignas(8) HexLsdaCallSite {
   uint64_t try_start_va;     // +0x00: func_va + start_offset
   uint64_t try_end_va;       // +0x08: try_start_va + length
-  uint64_t landing_pad_va;   // +0x10: 0 if no LP, else lp_start_va + lp_offset
+  uint64_t landing_pad_va;   // +0x10: resolved VA; HAS_LP distinguishes absence from VA 0
   uint32_t action_offset;    // +0x18: 0 = cleanup only, >0 = 1-based offset in action table
   uint16_t action_index;     // +0x1C: 0xFFFF if none, else index in HexLsdaAction[]
   uint16_t flags;            // +0x1E: HEX_LSDA_CS_*

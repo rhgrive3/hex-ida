@@ -925,8 +925,11 @@ HexStatus hex_lsda_parse(
     if (!add_dwarf_offset(func_va, cs_start, cs_signed, try_start)) return HEX_ERR_INVALID_ARG;
     if (cs_len > ~0ULL - try_start) return HEX_ERR_INVALID_ARG;
     const uint64_t try_end = try_start + cs_len;
+    // The encoded zero offset means "no landing pad". A permitted signed
+    // offset can also resolve exactly to VA zero without overflow.
+    const bool has_lp = cs_lp != 0ULL;
     uint64_t lp_va = 0ULL;
-    if (cs_lp != 0ULL) {
+    if (has_lp) {
       if (!add_dwarf_offset(out_header->lp_start_va, cs_lp, cs_signed, lp_va)) {
         return HEX_ERR_INVALID_ARG;
       }
@@ -940,8 +943,8 @@ HexStatus hex_lsda_parse(
       cs.landing_pad_va = lp_va;
       cs.action_offset = static_cast<uint32_t>(cs_action);
       cs.action_index = 0xFFFFu;
-      cs.flags = (lp_va != 0ULL ? HEX_LSDA_CS_HAS_LP : 0u) |
-                 ((lp_va != 0ULL && cs_action == 0ULL) ? HEX_LSDA_CS_IS_CLEANUP : 0u);
+      cs.flags = (has_lp ? HEX_LSDA_CS_HAS_LP : 0u) |
+                 ((has_lp && cs_action == 0ULL) ? HEX_LSDA_CS_IS_CLEANUP : 0u);
       out_sites[site_count] = cs;
       site_ptr = &out_sites[site_count++];
     } else {

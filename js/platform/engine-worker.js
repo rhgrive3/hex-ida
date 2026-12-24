@@ -263,6 +263,10 @@ registerHandler('wasm.call', async (args, { budget, signal, reasons }) => {
     throw new TypeError('wasm.call requires fnName');
   }
   const suite = await import('../analysis/wasm-suite.js');
+  // Audit F-07: cancel may arrive while the dynamic import is in flight.
+  // Do not enter a scanner after that wait. The generic RPC preserves each
+  // scanner's argument contract. Regression: tests/platform/engine-worker.test.mjs.
+  budget.throwIfAborted();
   const fn = suite[fnName];
   if (typeof fn !== 'function') {
     throw new Error(`Unknown wasm-suite export: ${fnName}`);
@@ -305,70 +309,74 @@ export function createWorkerMessageDispatcher(postMessageFn) {
     const method = msg.method;
     const budgetUnits = msg.budgetUnits ?? Infinity;
     const signal = abortRegistry.register(id);
-    const budget = new WorkBudget({ units: budgetUnits, signal });
+    let budget;
     const reasons = [];
 
+    const errorReply = (err) => {
+      const isAbort = err instanceof AbortError || err?.name === 'AbortError' || signal.aborted;
+      return {
+        type: 'result',
+        id,
+        ok: false,
+        error: {
+          code: isAbort ? 'aborted' : budget ? 'internal' : 'invalid_argument',
+          message: err instanceof Error ? err.message : String(err),
+          reason: isAbort ? (err?.reason ?? signal.reason ?? 'aborted') : undefined,
+          // The handler's own typed cause is separate from the stable
+          // dispatcher-level category above.
+          causeCode: !isAbort ? rpcCauseCode(err) : undefined,
+        },
+        budget: budget?.toJSON() ?? null,
+        reasons,
+      };
+    };
+
+    let reply;
     try {
+      budget = new WorkBudget({ units: budgetUnits, signal });
       const handler = handlers.get(method);
       if (!handler) {
-        postMessageFn({
+        reply = {
           type: 'result',
           id,
           ok: false,
           error: { code: 'unknown_method', message: `Unknown RPC method: ${String(method)}` },
           budget: budget.toJSON(),
           reasons,
+        };
+      } else {
+        const value = await handler(msg.args ?? {}, {
+          budget,
+          signal,
+          reasons,
+          port: { postMessage: postMessageFn },
+          binaryStore,
         });
-        return;
+        budget.throwIfAborted();
+
+        const partial = Boolean(
+          budget.exhausted
+          || (value && typeof value === 'object' && value.partial === true)
+        );
+        if (budget.exhausted && !reasons.some((r) => r?.reason === 'budget_exhausted')) {
+          reasons.push({ feature: method, reason: 'budget_exhausted' });
+        }
+        reply = { type: 'result', id, ok: true, value, partial, budget: budget.toJSON(), reasons };
       }
-
-      const value = await handler(msg.args ?? {}, {
-        budget,
-        signal,
-        reasons,
-        port: { postMessage: postMessageFn },
-        binaryStore,
-      });
-
-      budget.throwIfAborted();
-
-      const partial = Boolean(
-        budget.exhausted
-        || (value && typeof value === 'object' && value.partial === true)
-      );
-      if (budget.exhausted && !reasons.some((r) => r?.reason === 'budget_exhausted')) {
-        reasons.push({ feature: method, reason: 'budget_exhausted' });
-      }
-
-      postMessageFn({
-        type: 'result',
-        id,
-        ok: true,
-        value,
-        partial,
-        budget: budget.toJSON(),
-        reasons,
-      });
-    } catch (err) {
-      const isAbort = err instanceof AbortError || err?.name === 'AbortError' || signal.aborted;
-      postMessageFn({
-        type: 'result',
-        id,
-        ok: false,
-        error: {
-          code: isAbort ? 'aborted' : 'internal',
-          message: err instanceof Error ? err.message : String(err),
-          reason: isAbort ? (err?.reason ?? signal.reason ?? 'aborted') : undefined,
-          // A handler's own error code (err.code), so callers decide on a
-          // stable code instead of matching message text. `code` stays the
-          // RPC-level category above, unchanged for existing callers.
-          causeCode: !isAbort ? rpcCauseCode(err) : undefined,
-        },
-        budget: budget.toJSON(),
-        reasons,
-      });
+    } catch (error) {
+      reply = errorReply(error);
     } finally {
       abortRegistry.release(id);
+    }
+    try {
+      postMessageFn(reply);
+    } catch (error) {
+      // Audit F-04: if a success cannot be cloned, still send a simple
+      // failure reply. Never replace a primary failure envelope after a
+      // closed transport; let the Worker host surface the delivery error.
+      // Regression: tests/platform/engine-worker.test.mjs.
+      if (!reply.ok) throw error;
+      postMessageFn(errorReply(error));
     }
   }
 
@@ -376,6 +384,14 @@ export function createWorkerMessageDispatcher(postMessageFn) {
     handleMessage,
     abortRegistry,
   };
+}
+
+function dispatchWorkerMessage(dispatcher, message) {
+  dispatcher.handleMessage(message).catch(error => {
+    // The result channel may be closed. Use the host's Worker error event
+    // to let its client reject outstanding work, not an unhandled Promise.
+    queueMicrotask(() => { throw error; });
+  });
 }
 
 // Auto-bind when executed inside a Browser Web Worker or Node worker_threads
@@ -387,7 +403,7 @@ async function autoBindWorkerHost() {
       globalThis.postMessage(payload, transfer || []);
     });
     globalThis.addEventListener('message', (event) => {
-      dispatcher.handleMessage(event.data);
+      dispatchWorkerMessage(dispatcher, event.data);
     });
     return;
   }
@@ -404,7 +420,7 @@ async function autoBindWorkerHost() {
           wt.parentPort.postMessage(payload, transfer || []);
         });
         wt.parentPort.on('message', (data) => {
-          dispatcher.handleMessage(data);
+          dispatchWorkerMessage(dispatcher, data);
         });
       }
     } catch (err) {

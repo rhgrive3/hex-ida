@@ -7,6 +7,7 @@ on:
       - 'js/userscript/**'
       - 'scripts/build-userscript.mjs'
       - 'scripts/userscript-release-version.mjs'
+      - 'scripts/ci/push-exact-pr-head.sh'
       - 'scripts/sync-generated-userscript.mjs'
       - 'tools/validation/generated-output-policy.mjs'
       - 'tests/dev-agent/sync-generated-userscript.mjs'
@@ -44,10 +45,14 @@ jobs:
       - name: Checkout exact PR head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ github.event.pull_request.head.sha }}
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Assert exact event source SHA
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -101,7 +106,7 @@ jobs:
             echo 'push=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git fetch origin "$HEAD_REF"
+          git fetch origin "refs/heads/$HEAD_REF"
           if [[ "$(git rev-parse FETCH_HEAD)" != "$HEAD_SHA" ]]; then
             echo 'PR head moved during autofix; refusing stale push.' >&2
             exit 1
@@ -118,8 +123,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
           gh auth setup-git
-          git -c core.hooksPath=/dev/null push origin "HEAD:${HEAD_REF}"
+          bash scripts/ci/push-exact-pr-head.sh "$HEAD_SHA" "$HEAD_REF"

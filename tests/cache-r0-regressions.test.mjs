@@ -183,3 +183,54 @@ test('#4482 transaction abort activates memory fallback before put resolves', as
   assert.ok(cache.memory instanceof Map);
   assert.equal((await cache.get('hash')).analysisSummaries.fallback, true);
 });
+
+test('R1-H-009: fallback LRU budgets typed-array backing stores and refuses an oversized entry', async () => {
+  const cache = memoryCache({ memoryMaxBytes: 1800 });
+  const bytes = (size) => ({ imports: new Uint8Array(size) });
+  await cache.put('first', bytes(850));
+  await cache.put('second', bytes(850));
+  assert.equal(await cache.get('first'), null);
+  assert.equal((await cache.get('second')).imports.byteLength, 850);
+  await cache.put('too-wide-view', { imports: new Uint8Array(new ArrayBuffer(2000), 0, 1) });
+  assert.equal(await cache.get('too-wide-view'), null);
+  assert.equal((await cache.get('second')).imports.byteLength, 850);
+});
+
+test('R1-H-009: transient IndexedDB error has bounded backoff and successful retry', async () => {
+  const fake = controlledIndexedDB();
+  const open = fake.indexedDB.open.bind(fake.indexedDB);
+  let now = 0;
+  let attempts = 0;
+  fake.indexedDB.open = () => {
+    attempts += 1;
+    if (attempts === 1) throw Error('fixture transient open error');
+    return open();
+  };
+  const cache = new AnalysisCache({ indexedDB: fake.indexedDB, now: () => now });
+  await cache.put('fallback', { imports: [1] });
+  await cache.put('still-in-backoff', { imports: [2] });
+  assert.equal(attempts, 1);
+  assert.equal(cache.capabilities().persistent, false);
+  now = 10000;
+  const recovered = cache.put('persistent', { imports: [3] });
+  await nextTurn();
+  assert.equal(attempts, 2);
+  assert.equal(fake.transactions.length, 1);
+  fake.complete();
+  await recovered;
+  assert.equal(cache.capabilities().persistent, true);
+});
+
+test('R1-H-009: an unavailable persistent deletion cannot resurrect an older entry on retry', async () => {
+  let attempts = 0;
+  let now = 0;
+  const cache = new AnalysisCache({
+    indexedDB: { open() { attempts += 1; throw Error('fixture storage temporarily unavailable'); } },
+    now: () => now,
+  });
+  await cache.put('retained', { imports: [1] });
+  await cache.delete('retained');
+  now = 20000;
+  assert.equal(await cache.get('retained'), null);
+  assert.equal(attempts, 1, 'do not revive an earlier persistent copy after a deletion without durable receipt');
+});

@@ -155,11 +155,22 @@ function directCompare(op, left, right, signed, bits, source, comparisonDomain =
   if (!left || !right) return null;
   if (comparisonDomain === 'integer' && bits != null) {
     const w = widthOf(bits);
-    const lBits = Number(left.bits || 64);
-    const rBits = Number(right.bits || 64);
-    const narrowedLeft = lBits > w ? withUnsignedWidth(left, w, source) : left;
-    const narrowedRight = rBits > w ? withUnsignedWidth(right, w, source) : right;
-    return expr.compare(op, narrowedLeft, narrowedRight, signed, source, { comparisonDomain, bits: w });
+    // AUDIT-R1-D-001: u8(1) < u16(0x8000) is true at CMP W width.
+    // The compare node's own width is its Boolean result; carry the machine
+    // width in the operands so the printer, evaluator and rewrites agree.
+    // An already typed narrow integer extends according to its own type,
+    // independent of the condition's signed/unsigned view of the result.
+    // Regression: tests/phase8/issue-8898-fp-compare-domain-preservation.test.mjs.
+    const word = (node) => {
+      const fromBits = Number(node.bits || 64);
+      if (fromBits > w) return withUnsignedWidth(node, w, source);
+      if (!(fromBits < w)) return node;
+      const floating = isFloatingNode(node);
+      const arg = floating ? withUnsignedWidth(node, fromBits, source) : node;
+      const signExtend = !floating && node.signed === true;
+      return expr.unary(signExtend ? 'sext' : 'zext', arg, w, signExtend, source, { fromBits });
+    };
+    return expr.compare(op, word(left), word(right), signed, source, { comparisonDomain });
   }
   return expr.compare(op, left, right, signed, source, { comparisonDomain });
 }

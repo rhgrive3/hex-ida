@@ -4,6 +4,7 @@
  */
 import { autoMerge, VTABLE } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
@@ -34,6 +35,7 @@ function encodingFromFlags(flags) {
 function hasRequiredVtableExports(ex) {
   return Boolean(
     ex
+    && !isRetiredEngine(ex)
     && ex.memory
     && typeof ex.hex_scan_vtables === 'function'
     && typeof ex.hex_engine_scratch_alloc === 'function'
@@ -426,8 +428,7 @@ function scanChunkWasm(
 ) {
   const len = chunk.length;
   if (len < minLen || chunkMaxOut <= 0) return [];
-  ex.hex_engine_scratch_reset();
-  try {
+  return withScannerScratch(ex, 'vtable_scanner', () => {
     const inPtr = ex.hex_engine_scratch_alloc(len) >>> 0;
     const outPtr = ex.hex_engine_scratch_alloc(chunkMaxOut * RECORD_BYTES) >>> 0;
     if (!inPtr || !outPtr) {
@@ -471,9 +472,7 @@ function scanChunkWasm(
     }
 
     return decodeWasmRecords(ex.memory.buffer, outPtr, count, chunkStart);
-  } finally {
-    ex.hex_engine_scratch_reset();
-  }
+  });
 }
 
 /**
@@ -731,8 +730,8 @@ export function scanVtables(bytes, opts = {}) {
       );
       recordWasmCall('vtable_scanner');
       return { vtables, engine: 'wasm', truncated };
-    } catch (err) {
-      recordFallback('vtable_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('vtable_scanner:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('vtable_scanner', 'scan');

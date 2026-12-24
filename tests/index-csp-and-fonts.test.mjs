@@ -97,10 +97,13 @@ test('index.html includes #integrity-banner and css/app.css defines loading lock
 
   // #loading must live outside .viewwrap (direct child of <body>, sibling of #overlays)
   // so .ui-screen-route > .viewwrap { display: none !important } never hides the loading lock.
-  const viewwrapStart = indexHtml.indexOf('<div class="viewwrap">');
+  // The accessibility fix makes the workbench the main landmark.
+  const viewwrapStart = indexHtml.indexOf('<main class="viewwrap">');
+  const viewwrapEnd = indexHtml.indexOf('</main>', viewwrapStart + 1);
   const overlaysIdx = indexHtml.indexOf('<div id="overlays"></div>');
   const loadingIdx = indexHtml.indexOf('<div class="loading" id="loading" hidden>');
-  assert.ok(viewwrapStart >= 0 && overlaysIdx > viewwrapStart, 'index.html must contain .viewwrap before #overlays');
+  assert.ok(viewwrapStart >= 0 && viewwrapEnd > viewwrapStart && overlaysIdx > viewwrapEnd,
+    'index.html must close the .viewwrap main landmark before #overlays');
   assert.ok(loadingIdx > overlaysIdx, '#loading must be placed outside .viewwrap as a sibling of #overlays under <body>');
 });
 

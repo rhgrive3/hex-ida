@@ -112,6 +112,255 @@ test('EngineWorker respawns on non-interruptible abort, rehydrates binary, and s
   }
 });
 
+test('F-02: a successful non-retained overwrite is not rehydrated on real Worker respawn', async () => {
+  const client = createEngineClient();
+  try {
+    assert.equal((await client.loadBinary('changing', Uint8Array.of(0x11), { retainForRespawn: true })).ok, true);
+    const replacement = Uint8Array.of(0x22);
+    assert.equal((await client.loadBinary('changing', replacement)).ok, true);
+    assert.equal(replacement.byteLength, 0, 'the non-retained load still transfers the original buffer');
+    assert.equal((await client.loadBinary('sticky', Uint8Array.of(0x33), { retainForRespawn: true })).ok, true);
+    await client.respawn('non-retained-overwrite');
+    assert.equal((await client.releaseBinary('changing')).value.released, false);
+    assert.equal((await client.releaseBinary('sticky')).value.released, true, 'unrelated retained binaries still rehydrate');
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('F-02: failed replacements preserve the last acknowledged retained bytes', async () => {
+  const received = [];
+  const client = createEngineClient({
+    workerFactory(gen) {
+      let handle;
+      return {
+        onMessage(fn) { handle = fn; },
+        onError() {},
+        terminate() {},
+        postMessage(msg, transfer) {
+          const wire = structuredClone(msg, { transfer });
+          const bytes = [...wire.args.bytes];
+          received.push({ gen, bytes });
+          const accept = bytes[0] === 0x11 || bytes[0] === 0x44;
+          queueMicrotask(() => handle({
+            type: 'result',
+            id: wire.id,
+            ok: accept,
+            ...(accept ? { value: { byteLength: bytes.length } }
+              : { error: { code: 'internal', message: 'fixture load failed' } }),
+          }));
+        },
+      };
+    },
+  });
+  try {
+    const oldInput = Uint8Array.of(0x11);
+    assert.equal((await client.loadBinary('changing', oldInput, { retainForRespawn: true })).ok, true);
+    assert.deepEqual([...oldInput], [0x11], 'retained loads do not detach the caller buffer');
+    oldInput[0] = 0x22;
+    assert.equal((await client.loadBinary('changing', oldInput)).ok, false);
+    await client.respawn('after-rejected-non-retained-load');
+    assert.deepEqual(received, [
+      { gen: 1, bytes: [0x11] }, { gen: 1, bytes: [0x22] }, { gen: 2, bytes: [0x11] },
+    ]);
+
+    assert.equal((await client.loadBinary('changing', Uint8Array.of(0x33), { retainForRespawn: true })).ok, false);
+    await client.respawn('after-rejected-retained-load');
+    assert.deepEqual(received.slice(-2), [{ gen: 2, bytes: [0x33] }, { gen: 3, bytes: [0x11] }]);
+
+    assert.equal((await client.loadBinary('changing', Uint8Array.of(0x44), { retainForRespawn: true })).ok, true);
+    await client.respawn('after-acknowledged-load');
+    assert.deepEqual(received.at(-1), { gen: 4, bytes: [0x44] });
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('F-02: releasing an in-flight retained load does not replay it on respawn', async () => {
+  const client = createEngineClient();
+  try {
+    const load = client.loadBinary('released', Uint8Array.of(0x11), { retainForRespawn: true });
+    const release = client.releaseBinary('released');
+    assert.equal((await load).ok, true);
+    assert.equal((await release).value.released, true);
+    await client.respawn('after-release');
+    assert.equal((await client.releaseBinary('released')).value.released, false);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('F-02: delayed replies respect successful dispatch order for each binary', { timeout: 3000 }, async () => {
+  for (const [scenario, older, newer, expected] of [
+    ['newer retained load wins', { bytes: [1], retain: true }, { bytes: [2], retain: true }, [[2]]],
+    ['newer non-retained load clears old retention', { bytes: [1], retain: true }, { bytes: [2] }, []],
+    ['late release must not remove newer bytes', {}, { bytes: [2], retain: true }, [[2]]],
+    ['late load must not revive released bytes', { bytes: [1], retain: true }, {}, []],
+    ['earlier success survives later rejected load', { bytes: [1], retain: true }, { bytes: [2], retain: true, fail: true }, [[1]]],
+  ]) {
+    const acknowledgements = [];
+    const replayed = [];
+    let sent;
+    const dispatched = new Promise(resolve => { sent = resolve; });
+    const client = createEngineClient({
+      workerFactory(gen) {
+        let handle;
+        return {
+          onMessage(fn) { handle = fn; },
+          onError() {},
+          terminate() {},
+          postMessage(message, transfer) {
+            const { id, args, method } = structuredClone(message, { transfer });
+            if (gen > 1 && method === 'binary.load') replayed.push([...args.bytes]);
+            const respond = ok => handle({ type: 'result', id, ok, value: {} });
+            if (gen === 1) {
+              acknowledgements.push(respond);
+              if (acknowledgements.length === 2) sent();
+            } else queueMicrotask(() => respond(true));
+          },
+        };
+      },
+    });
+    try {
+      const run = ({ bytes, retain }) => bytes
+        ? client.loadBinary('reordered', Uint8Array.from(bytes), { retainForRespawn: retain })
+        : client.releaseBinary('reordered');
+      const first = run(older);
+      const second = run(newer);
+      await dispatched;
+      acknowledgements[1](!newer.fail);
+      assert.equal((await second).ok, !newer.fail);
+      acknowledgements[0](true);
+      assert.equal((await first).ok, true);
+      await client.respawn('delayed-acknowledgements');
+      assert.deepEqual(replayed, expected, scenario);
+    } finally {
+      await client.dispose();
+    }
+  }
+});
+
+test('F-02: immediate release invalidates an older load when a real Worker respawns before the release ACK', async () => {
+  const client = createEngineClient();
+  try {
+    assert.equal((await client.call('ping')).ok, true);
+    const load = client.loadBinary('released', Uint8Array.of(0x11), { retainForRespawn: true });
+    const release = client.releaseBinary('released');
+    assert.equal((await load).ok, true);
+    await client.respawn('release-ack-in-flight');
+    const outcome = await release;
+    assert.equal(outcome.error?.code, 'aborted', 'the fixture must exercise the release ACK race');
+    assert.equal((await client.releaseBinary('released')).value.released, false);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('F-03: rejected rehydration sends leave no pending requests', async () => {
+  for (const failure of ['wasm.init', 'binary.load']) {
+    const client = createEngineClient({
+      workerFactory(gen) {
+        let deliver;
+        return {
+          onMessage(fn) { deliver = fn; },
+          onError() {},
+          terminate() {},
+          postMessage(message) {
+            if (gen === 2 && message.method === failure) throw new Error('fixture adapter closed');
+            queueMicrotask(() => deliver({ type: 'result', id: message.id, ok: true, value: {} }));
+          },
+        };
+      },
+    });
+    try {
+      if (failure === 'wasm.init') {
+        const module = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+        assert.equal((await client.initWasm({ module })).ok, true);
+      } else {
+        assert.equal((await client.loadBinary('resume', Uint8Array.of(1), { retainForRespawn: true })).ok, true);
+      }
+      await assert.rejects(client.respawn('fixture rehydration'), /fixture adapter closed/);
+      assert.equal(client.pendingCount, 0, failure);
+      assert.equal((await client.call('ping')).ok, true);
+    } finally {
+      await client.dispose();
+    }
+  }
+});
+
+test('F-04: a closed result transport does not attempt to replace a primary error response', async () => {
+  const posts = [];
+  const dispatcher = createWorkerMessageDispatcher((payload) => {
+    posts.push(payload);
+    throw new Error('fixture reply adapter closed');
+  });
+  await assert.rejects(
+    dispatcher.handleMessage({ type: 'call', id: 7, method: 'fixture.unknown' }),
+    /fixture reply adapter closed/,
+  );
+  assert.equal(posts.length, 1, 'an error envelope is attempted only once');
+  assert.equal(posts[0].error.code, 'unknown_method');
+  assert.equal(dispatcher.abortRegistry.activeCount, 0);
+
+  const recovered = [];
+  const replyDispatcher = createWorkerMessageDispatcher((payload) => {
+    if (payload.ok) throw new Error('fixture refused successful reply');
+    recovered.push(payload);
+  });
+  await replyDispatcher.handleMessage({ type: 'call', id: 8, method: 'ping' });
+  assert.equal(replyDispatcher.abortRegistry.activeCount, 0);
+  assert.equal(recovered[0].ok, false);
+  assert.match(recovered[0].error.message, /fixture refused successful reply/);
+});
+
+test('F-04: invalid budget replies and releases registration without killing the worker', async () => {
+  const replies = [];
+  const dispatcher = createWorkerMessageDispatcher((payload) => replies.push(payload));
+  await dispatcher.handleMessage({ type: 'call', id: 9, method: 'ping', budgetUnits: -1 });
+  assert.equal(replies[0].error.code, 'invalid_argument');
+  assert.equal(dispatcher.abortRegistry.activeCount, 0);
+
+  const client = createEngineClient({ maxWorkers: 1 });
+  try {
+    const first = await client.call('ping', { echo: 'before' });
+    assert.equal(first.ok, true);
+    const generation = client.generation;
+    const bad = await client.call('ping', {}, { budgetUnits: -1 });
+    assert.equal(bad.error.code, 'invalid_argument');
+    assert.equal((await client.call('ping', { echo: 'after' })).value.echo, 'after');
+    assert.equal(client.generation, generation);
+    assert.equal(client.pendingCount, 0);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test('F-07: a wasm.call cancelled while loading its implementation never enters the scanner', async () => {
+  const replies = [];
+  let reads = 0;
+  const records = [{
+    get encoding() { reads += 1; return 'absolute'; },
+    vtableOff: 0,
+    entryCount: 1,
+  }];
+  const dispatcher = createWorkerMessageDispatcher((response) => replies.push(response));
+  const run = dispatcher.handleMessage({
+    type: 'call', id: 10, method: 'wasm.call',
+    args: { fnName: 'mergeVtableRuns', fnArgs: [records, 8] },
+  });
+  await dispatcher.handleMessage({ type: 'abort', id: 10, reason: 'switch-file' });
+  await run;
+  assert.equal(replies[0].error.code, 'aborted');
+  assert.equal(reads, 0, 'a cancelled call must not read scanner inputs');
+
+  await dispatcher.handleMessage({
+    type: 'call', id: 11, method: 'wasm.call',
+    args: { fnName: 'mergeVtableRuns', fnArgs: [records, 8] },
+  });
+  assert.equal(replies[1].ok, true);
+  assert.ok(reads > 0, 'the control must reach the scanner');
+});
+
 test('Main-thread WASM guard blocks direct main-thread runWasmStructuralAnalysis while worker RPC succeeds', async () => {
   const client = createEngineClient({ maxWorkers: 1 });
   setMainThreadWasmGuard(true);

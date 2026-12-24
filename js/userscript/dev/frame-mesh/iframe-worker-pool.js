@@ -87,11 +87,18 @@ export class IframeWorkerPool {
   async claim({ taskId = null, wait = true, signal = null } = {}) {
     if (this.closed) throw poolError('transport-failure', 'Worker pool is closed.');
     if (signal?.aborted) throw abortError(signal.reason);
+    if (wait === false && !this.availableSlot()) throw poolError('worker-pool-full', 'All ready Worker slots are claimed.');
+    // AUDIT-F-05: a string-coercible task ID can synchronously cancel its
+    // native AbortSignal. Normalize before reserving a slot or queuing a waiter.
+    // See tests/dev-agent/iframe-worker-pool-cancellation.mjs.
+    const taskKey = taskId == null ? null : String(taskId);
+    if (signal?.aborted) throw abortError(signal.reason);
+    if (this.closed) throw poolError('transport-failure', 'Worker pool is closed.');
     const slot = this.availableSlot();
-    if (slot) return this.claimSlot(slot, taskId, signal);
+    if (slot) return this.claimSlot(slot, taskKey, signal);
     if (wait === false) throw poolError('worker-pool-full', 'All ready Worker slots are claimed.');
     return new Promise((resolve, reject) => {
-      const waiter = { taskId: taskId == null ? null : String(taskId), resolve, reject, signal, onAbort: null };
+      const waiter = { taskId: taskKey, resolve, reject, signal, onAbort: null };
       waiter.onAbort = () => { this.waiters = this.waiters.filter((item) => item !== waiter); reject(abortError(signal?.reason)); };
       signal?.addEventListener?.('abort', waiter.onAbort, { once: true });
       this.waiters.push(waiter);
@@ -490,7 +497,7 @@ export class IframeWorkerPool {
         throw abortError(signal.reason);
       }
       slot.claimed = true; slot.leaseId = leaseId; slot.runId = runId; slot.workerId = workerId;
-      slot.taskId = taskId == null ? null : String(taskId);
+      slot.taskId = taskId;
       this.leases.set(leaseId, slot.index);
       return { leaseId, ...this.publicSlot(slot) };
     } catch (error) {

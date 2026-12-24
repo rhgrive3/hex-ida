@@ -6,70 +6,65 @@ namespace ir {
 
 namespace {
 
-bool str_starts_with_ci(const char* s, const char* prefix) {
-  if (!s || !prefix) return false;
-  for (uint32_t i = 0u; prefix[i] != '\0'; ++i) {
-    char a = s[i];
-    char b = prefix[i];
-    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
-    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
-    if (a != b) return false;
-  }
-  return true;
+bool type_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-bool str_contains_ci(const char* s, const char* needle) {
-  if (!s || !needle || needle[0] == '\0') return false;
-  for (uint32_t i = 0u; s[i] != '\0'; ++i) {
-    if (str_starts_with_ci(s + i, needle)) return true;
-  }
-  return false;
-}
-
-bool is_ident_boundary(char c) {
-  return c == '\0' || c == ' ' || c == '\t' || c == '*' || c == '&';
-}
-
-const char* strip_cv_qualifiers(const char* name) {
-  while (name) {
-    while (*name == ' ' || *name == '\t') ++name;
-    static const char* const kQuals[] = {"const", "volatile", "restrict", "__restrict__", "__restrict"};
-    bool stripped = false;
-    for (uint32_t q = 0u; q < 5u; ++q) {
-      const char* kw = kQuals[q];
-      uint32_t len = 0u;
-      while (kw[len] != '\0') ++len;
-      if (str_starts_with_ci(name, kw) && is_ident_boundary(name[len])) {
-        name += len;
-        stripped = true;
-        break;
-      }
-    }
-    if (!stripped) break;
-  }
-  return name;
-}
-
+// AUDIT-R1-D-006: CGPoint/NSPoint are not signed types merely because
+// their name ends in "int". Recognize complete primitive specifiers and
+// whole standard aliases only; leave unknown named types unspecified.
+// Regression: cpp/tests/test_arm64_abi_classifier_native.cpp.
 bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
-  if (td.is_signed == hex::abi::TriBool::TRUE_VAL) return true;
-  if (td.is_signed == hex::abi::TriBool::FALSE_VAL) return false;
-  const char* name = strip_cv_qualifiers(td.type_name);
-  if (!name) return false;
-  if (str_contains_ci(name, "unsigned") ||
-      str_starts_with_ci(name, "uint") ||
-      str_starts_with_ci(name, "uchar") || str_starts_with_ci(name, "ushort") ||
-      str_starts_with_ci(name, "ulong") || str_starts_with_ci(name, "size_t") ||
-      str_starts_with_ci(name, "bool") || str_starts_with_ci(name, "_bool") ||
-      str_starts_with_ci(name, "__uint")) {
-    return false;
+  if (td.is_signed != hex::abi::TriBool::UNSET) {
+    return td.is_signed == hex::abi::TriBool::TRUE_VAL;
   }
-  if (str_contains_ci(name, "__int128") || str_contains_ci(name, "int128_t") ||
-      str_contains_ci(name, "int") || str_contains_ci(name, "signed") ||
-      str_contains_ci(name, "long") || str_contains_ci(name, "short") ||
-      str_contains_ci(name, "ssize_t") || str_contains_ci(name, "ptrdiff_t")) {
-    return true;
+  const char* p = td.type_name;
+  if (!p) return false;
+  bool primitive_signed = false;
+  bool plain_char = false;
+  bool explicit_signed = false;
+  bool signed_alias = false;
+  bool microsoft_alias = false;
+  uint32_t tokens = 0u;
+  while (*p != '\0') {
+    if (type_space(*p)) { ++p; continue; }
+    const char* begin = p++;
+    while (*p != '\0' && !type_space(*p)) ++p;
+    const auto eq = [&](const char* keyword) {
+      const char* t = begin;
+      for (; t != p && *keyword; ++t, ++keyword) {
+        char c = *t;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (c != *keyword) return false;
+      }
+      return t == p && *keyword == '\0';
+    };
+
+    if (eq("const") || eq("volatile") || eq("restrict") ||
+        eq("__restrict") || eq("__restrict__")) continue;
+    ++tokens;
+    if (eq("signed")) {
+      explicit_signed = true;
+      primitive_signed = true;
+    } else if (eq("int") || eq("short") || eq("long")) {
+      primitive_signed = true;
+    } else if (eq("char")) {
+      plain_char = true;
+    } else if (eq("__int8") || eq("__int16") || eq("__int32") || eq("__int64")) {
+      signed_alias = true;
+      microsoft_alias = true;
+    } else if (eq("__int128") || eq("__int128_t") || eq("int8_t") || eq("int16_t") ||
+               eq("int32_t") || eq("int64_t") || eq("int128_t") || eq("intptr_t") ||
+               eq("int_least8_t") || eq("int_least16_t") || eq("int_least32_t") || eq("int_least64_t") ||
+               eq("int_fast8_t") || eq("int_fast16_t") || eq("int_fast32_t") || eq("int_fast64_t") ||
+               eq("intmax_t") || eq("ssize_t") || eq("ptrdiff_t")) {
+      signed_alias = true;
+    } else {
+      return false;  // unsigned, pointers, aggregates, FP, or an unknown name
+    }
   }
-  return false;
+  if (signed_alias) return tokens == 1u || (microsoft_alias && explicit_signed && tokens == 2u);
+  return primitive_signed && (!plain_char || (explicit_signed && tokens == 2u));
 }
 
 ScalarPointeeKind scalar_pointee_from_desc(const hex::abi::TypeDesc& td) {

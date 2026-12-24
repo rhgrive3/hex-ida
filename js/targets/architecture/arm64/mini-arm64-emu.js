@@ -4,6 +4,7 @@
 
 import { getHexEngineExports } from '../../../core/hex-engine-wasm.js';
 import { recordWasmCall, recordFallback } from '../../../core/wasm-telemetry.js';
+import { isRetiredEngine, recordBridgeFailure } from '../../../core/wasm-scratch.js';
 
 export const HEX_EMU_PAGE_SIZE = 4096;
 export const HEX_EMU_PAGE_MASK = 0xfffn;
@@ -2784,38 +2785,51 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
   const ex = cfg.wasmExports ?? getHexEngineExports(cfg);
   if (
     !ex
+    || isRetiredEngine(ex)
     || typeof ex.hex_arm64_emu_init !== 'function'
     || typeof ex.hex_arm64_emu_run !== 'function'
     || typeof ex.hex_deobf_scratch_ptr !== 'function'
+    || typeof ex.hex_deobf_scratch_size !== 'function'
   ) {
     recordFallback('EMU_JS_FALLBACK');
     return null;
   }
   try {
-    const base = ex.hex_deobf_scratch_ptr();
-    const scratchSize = ex.hex_deobf_scratch_size();
-    // Uses v1 state because this fast path calls the v1 WASM exports (hex_arm64_emu_init/run) and only reads GPR/NZCV state, falling back to JS on unsupported instructions.
+    // REG-EMU-SCRATCH-BOUNDS (wasm-loader-dedup-and-async.test.mjs):
+    // signed bitwise alignment made a large declared input appear to fit.
+    // Check the raw length first, then the aligned length, before touching
+    // linear memory. WASM i32 pointers are unsigned JS byte offsets.
+    // This path uses the v1 state layout (GPR/NZCV only).
+    const scratchSize = ex.hex_deobf_scratch_size() >>> 0;
     const stateSize = EMU_STATE_V1_SIZE;
-    const codeAligned = (codeBytes.length + 7) & ~7;
-    if (scratchSize < stateSize + codeAligned + 16) {
+    const codeLen = codeBytes.length;
+    const codeCapacity = scratchSize - stateSize - 16;
+    if (!Number.isSafeInteger(codeLen) || codeLen < 0 || codeLen > codeCapacity ||
+        Math.ceil(codeLen / 8) * 8 > codeCapacity) {
       recordFallback('EMU_SCRATCH_OOM');
       return null;
     }
-    const statePtr = base;
-    const codePtr = (base + stateSize + 7) & ~7;
-    const mem = new Uint8Array(ex.memory.buffer);
-    mem.set(codeBytes, codePtr);
+    const statePtr = ex.hex_deobf_scratch_ptr() >>> 0;
+    const codePtr = Math.ceil((statePtr + stateSize) / 8) * 8;
+    const memory = ex.memory.buffer;
+    if (codePtr > 0xffffffff || codePtr + codeLen > memory.byteLength) {
+      recordFallback('EMU_SCRATCH_OOM');
+      return null;
+    }
+    new Uint8Array(memory, codePtr, codeLen).set(codeBytes);
 
     const entryVa = BigInt(cfg.entryVa ?? cfg.entry_va ?? 0x10000n);
     const codeVa = BigInt(cfg.codeVa ?? entryVa);
     const stepLimit = cfg.maxSteps ?? cfg.max_steps ?? HEX_EMU_PROFILES.mobile.maxSteps;
 
-    const initStatus = ex.hex_arm64_emu_init(statePtr, entryVa, codeVa, codeBytes.length >>> 0, stepLimit >>> 0);
+    const initStatus = ex.hex_arm64_emu_init(statePtr, entryVa, codeVa, codeLen, stepLimit >>> 0);
     if (initStatus !== 0) {
       recordFallback('EMU_WASM_INIT_ERR');
       return null;
     }
 
+    let result;
+    let releaseOk = true;
     try {
       const dv = new DataView(ex.memory.buffer);
       let seededMask = 0;
@@ -2849,8 +2863,7 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
         }
       }
 
-      ex.hex_arm64_emu_run(statePtr, codePtr, codeBytes.length >>> 0);
-      recordWasmCall('mini_arm64_emu');
+      ex.hex_arm64_emu_run(statePtr, codePtr, codeLen);
 
       const dvOut = new DataView(ex.memory.buffer);
       const x0 = dvOut.getBigUint64(statePtr + 0, true);
@@ -2859,8 +2872,8 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
       const stepCount = dvOut.getUint32(statePtr + 0x10c, true);
       const faultCode = dvOut.getUint32(statePtr + 0x114, true);
 
-      return {
-        engine: 'wasm',
+      result = {
+        engine: /** @type {const} */ ('wasm'),
         stopReason: faultCode === 1
           ? HEX_EMU_STOP_REASON.RETURN_OK
           : faultCode === 2
@@ -2882,13 +2895,24 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
           V: (nzcv >>> 28) & 1,
         },
       };
+    } catch (err) {
+      recordBridgeFailure(ex, 'EMU_WASM_EXCEPTION', err);
+      return null;
     } finally {
-      if (typeof ex.hex_arm64_emu_release === 'function') {
-        ex.hex_arm64_emu_release(statePtr);
+      if (!isRetiredEngine(ex) && typeof ex.hex_arm64_emu_release === 'function') {
+        try {
+          ex.hex_arm64_emu_release(statePtr);
+        } catch (err) {
+          releaseOk = false;
+          recordBridgeFailure(ex, 'EMU_WASM_RELEASE', err);
+        }
       }
     }
+    if (!releaseOk) return null;
+    recordWasmCall('mini_arm64_emu');
+    return result;
   } catch (err) {
-    recordFallback('EMU_WASM_EXCEPTION', err);
+    recordBridgeFailure(ex, 'EMU_WASM_EXCEPTION', err);
     return null;
   }
 }

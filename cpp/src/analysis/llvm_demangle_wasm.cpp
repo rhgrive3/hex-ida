@@ -942,10 +942,11 @@ bool is_rust_v0_nesting_safe(const char* s, uint32_t len) {
       bool overflow = false;
       while (i < len && s[i] >= '0' && s[i] <= '9') {
         if (!overflow) {
-          if (num > (len - static_cast<uint32_t>(s[i] - '0')) / 10u) {
+          const uint32_t digit = static_cast<uint32_t>(s[i] - '0');
+          if (digit > len || num > (len - digit) / 10u) {
             overflow = true;
           } else {
-            num = num * 10u + static_cast<uint32_t>(s[i] - '0');
+            num = num * 10u + digit;
           }
         }
         ++i;
