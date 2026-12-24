@@ -105,6 +105,13 @@ function createFakeDom() {
         this.childNodes.push(n);
       }
     }
+    prepend(...nodes) {
+      for (const node of nodes.reverse()) {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        this.childNodes.unshift(node);
+      }
+    }
     replaceChildren(...nodes) {
       for (const c of this.childNodes) c.parentNode = null;
       this.childNodes = [];
@@ -428,6 +435,9 @@ test('T9-05: switching from session menu to scope menu resets previous aria-expa
     assert.equal(scopeChip.getAttribute('aria-expanded'), 'true');
 
     const menuEl = doc.querySelector('#overlays .menu');
+    const check = menuEl.querySelector('.menu-check');
+    assert.equal(check.getAttribute('aria-hidden'), 'true');
+    assert.equal(check.parentNode.childNodes[0], check);
     menuEl.remove();
     await new Promise((r) => setTimeout(r, 180));
     assert.equal(scopeChip.getAttribute('aria-expanded'), 'false');

@@ -182,7 +182,8 @@ async function main() {
         return size >= 128n && size <= 512n;
       });
     });
-    const fnRow = rows.nth(Math.max(0, index));
+    if (index < 0) throw new Error('関数一覧に逆コンパイル検査用の関数（128〜512 バイト）がありません。');
+    const fnRow = rows.nth(index);
     const haveFn = await fnRow.count();
     if (haveFn) { await fnRow.click(); await page.waitForTimeout(1500); }
     await closeSheets(page);
