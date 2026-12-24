@@ -1118,3 +1118,18 @@ test('Gate E Scorecard: default local probe reports UNMEASURED (exit 1), NaN/mis
     fs.unlinkSync(tmpPass);
   }
 });
+
+test('#10172: same-name type targets at the same function address stay distinct', t => {
+  const ctrl = createTypeEditPopoverController();
+  const view = renderTypeEditPopover(ctrl, { document: createStrictMockDocument() });
+  t.after(() => view.destroy());
+  const badge = view.element.findAll(n => n.className === 'hex-popover-target-badge')[0];
+  const labels = [['function'], ['param', 'v1'], ['local', 'v1'], ['local', 'v2']].map(([kind, varKey]) => {
+    ctrl.openForTarget({ kind, name: 'count', va: 0x1000n, varKey });
+    assert.match(badge.textContent, /count/);
+    assert.match(badge.textContent, /0x1000/);
+    assert.equal(badge.title, 'count');
+    return badge.textContent;
+  });
+  assert.equal(new Set(labels).size, labels.length);
+});
