@@ -4,9 +4,9 @@
 
 ## WASM Engine (`wasm/hex_engine.wasm`)
 
-- Raw bytes: **4,048,500 B**
-- Gzip-9 bytes (Node): **1,568,713 B** (±0.5% across zlib versions)
-- Exports: **388** / Imports: **0**
+- Raw bytes: **4,163,774 B**
+- Gzip-9 bytes (Node): **1,620,760 B** (±0.5% across zlib versions)
+- Exports: **395** / Imports: **0**
 
 ## Test Registry (`G-REGISTERED`)
 
