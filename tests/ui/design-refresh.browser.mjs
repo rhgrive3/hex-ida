@@ -247,6 +247,19 @@ if (!pw) {
         await active.locator('.sheet-done').click();
       });
 
+      if (name === 'phone') await check('REG-UI-10172-WARNING: unsupported format remains readable in portrait', async () => {
+        await go('/results');
+        await page.locator('[data-screen="results"]').waitFor();
+        const warning = page.locator('#integrity-banner');
+        await page.evaluate(() => window.__app._renderIntegrityBanner({ warnings:['対応していない実行ファイル形式です。'] }));
+        try {
+          const text = warning.locator('.integrity-banner-body');
+          await text.waitFor();
+          assert.ok(await text.evaluate(n => n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1));
+          assert.equal(await warning.locator('button').evaluate(n => getComputedStyle(n).borderTopWidth), '0px');
+        } finally { await warning.locator('button').click(); }
+      });
+
       await check(`${name}: REG-UI-10172-PATCH: a change has a single preview`, async () => {
         await page.evaluate(async fn => {
           const { showPatchEditor } = await import('/js/tools.js');
