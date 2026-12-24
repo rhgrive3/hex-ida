@@ -99,7 +99,12 @@ await run(async ({ browser }) => {
       if (!node) return null;
       const style = getComputedStyle(node);
       const rect = node.getBoundingClientRect();
-      return { left: parseFloat(style.paddingLeft), size: parseFloat(style.fontSize), width: rect.width };
+      // #10172: the sheet now provides the inset for all children.
+      // Measure the text edge so flush paragraphs still fail the check.
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const left = range.getBoundingClientRect().left - body.getBoundingClientRect().left;
+      return { left, size: parseFloat(style.fontSize), width: rect.width };
     };
     return {
       note: read(body.querySelector(':scope > .doc-p.sub')),

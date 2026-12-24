@@ -212,7 +212,7 @@ if (!pw) {
         }, fn);
         const editor = page.locator('.sheet').filter({ has:page.locator('.patch-src') });
         try {
-          await editor.locator('.patch-row').first().waitFor();
+          await editor.locator('.patch-row:not(.patch-row-head)').first().waitFor();
           assert.equal(await editor.locator('.patch-row-head').count(), 1);
           assert.equal(await editor.locator('.patch-row:not(.patch-row-head)').count(), 1);
         } finally { await editor.locator('.sheet-done').click(); }
@@ -373,9 +373,19 @@ if (!pw) {
             return body;
           };
           const first = await read();
-          await page.locator('#rows .row:visible').filter({ hasText: '100000494' }).click();
+          // #10172: a tap on a register must move the address-bar actions
+          // as well as the highlighted row and the instruction detail.
+          const target = page.locator('#rows .row:visible').filter({ hasText: '100000494' });
+          await target.locator('.tok-reg').first().tap();
+          assert.ok(await target.evaluate(node => {
+            const a = window.__app;
+            return a.viewer.highlightedReg && node._row === a.viewer.selectedRow && node._row === a.store.get('selectedRow');
+          }), 'the selection and the patch target should both move to mov');
           await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-mn')?.textContent === 'mov');
           assert.notEqual(await read(), first);
+          await page.locator('#rows .row:visible').filter({ hasText: '100000490' }).locator('.c-mn').click();
+          await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-mn')?.textContent === 'stp');
+          assert.equal(await read(), first);
           await go('/settings');
           assert.equal(await page.locator('#instruction-detail').isVisible(), false);
         });

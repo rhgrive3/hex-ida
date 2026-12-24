@@ -1452,6 +1452,14 @@ export class CodeViewer {
         }
       }
     };
+    const toggleRegister = (row, reg) => {
+      lastRegToggle = Date.now();
+      // #10172: tapping mov's register after stp used to leave patch and
+      // bookmark actions on stp. Publish the selection without reopening
+      // the detail sheet on the second tap (REG-UI-READ-SELECTION).
+      if (row >= 0) this.select(row);
+      this.setHighlightedReg(this.highlightedReg === reg ? null : reg);
+    };
     const openContext = (row, x, y) => {
       focus(row);
       this.onLongPress(row, x, y);
@@ -1545,12 +1553,7 @@ export class CodeViewer {
         }
         const regEl = e.target?.closest ? e.target.closest('.tok-reg') : null;
         if (!this.rangeMode && regEl?.dataset?.reg) {
-          lastRegToggle = Date.now();
-          const reg = regEl.dataset.reg;
-          // A register can occupy the middle of a narrow row. Update the
-          // instruction detail as well as highlighting the register.
-          if (this.instructionDetail && !this.instructionDetail.hidden) this.select(row, false);
-          this.setHighlightedReg(this.highlightedReg === reg ? null : reg);
+          toggleRegister(row, regEl.dataset.reg);
           return;
         }
         const targetEl = e.target?.closest ? e.target.closest('.tok-target') : null;
@@ -1585,9 +1588,7 @@ export class CodeViewer {
       const regEl = e.target?.closest ? e.target.closest('.tok-reg') : null;
       if (regEl?.dataset?.reg) {
         if (now - lastRegToggle < 300) return;
-        lastRegToggle = now;
-        const reg = regEl.dataset.reg;
-        this.setHighlightedReg(this.highlightedReg === reg ? null : reg);
+        toggleRegister(rowFrom(regEl), regEl.dataset.reg);
         return;
       }
       if (typeof this.onJumpTarget !== 'function' || now - lastTargetJump < 300) return;
