@@ -13847,7 +13847,10 @@ void run_post_tidy_polish(
               }
               bool call_ok = true;
               if (!pure) {
-                if (j != i + 1u) {
+                // #10170: preserve unconditional evaluation after renaming too
+                // (conditional arguments in ida-call-conservation.test.mjs).
+                if (j != i + 1u || target.find_char('?') >= 0 ||
+                    target.find_c("&&") >= 0 || target.find_c("||") >= 0) {
                   call_ok = false;
                 } else {
                   Str target_no_v = c_replace_ident_one(a, target, v, str_c("0"));

@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  discoverPhaseTests,
   isExclusivePhaseTest,
   phaseTestConcurrency,
   runPhaseNodeTests,
@@ -84,5 +85,37 @@ test('an ordinary-lane failure does not prevent the exclusive proof lane from ru
     assert.equal(calls, 2, 'exclusive proof lane must still execute after an ordinary-lane failure');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('REG-PHASE-PROOF-DEADLINE: deadline-bound proof files run once, serially, and propagate failure', () => {
+  for (const [phase, proofs] of [
+    ['phase8', ['substrate/generator-audit.test.mjs', 'substrate/proof-target-decisions.test.mjs']],
+    ['phase9', [
+      'browser/hardening-cases.test.mjs', 'browser/review-cases.test.mjs',
+      'egraph/c4-05-acceptance.test.mjs', 'egraph/family-width-matrix.test.mjs',
+      'memory/expression-input-hardening.test.mjs', 'taint/performance.test.mjs',
+      'taint/proof-async-review.test.mjs', 'taint/proof-binding.test.mjs',
+      'taint/proof-consumer.test.mjs', 'taint/proof-context.test.mjs',
+      'taint/v8-query-lifecycle.test.mjs', 'verify/local-closure-review.test.mjs',
+    ]],
+  ]) {
+    const root = path.resolve(import.meta.dirname, '../..', phase);
+    const calls = [];
+    assert.throws(() => runPhaseNodeTests({
+      phase, root, argv: [], parallel: true,
+      spawn: (_, args) => {
+        calls.push(args);
+        return { status: args.includes('--test-concurrency=1') ? 7 : 0 };
+      },
+      env: { HEX_PHASE_TEST_CONCURRENCY: '3' },
+      stdout: { write() {} }, stderr: { write() {} },
+    }), /status 7/);
+    const files = calls.flat().filter(arg => arg.endsWith('.test.mjs'));
+    assert.deepEqual(files.sort(), discoverPhaseTests(root).sort());
+    for (const proof of proofs) {
+      const file = path.join(root, proof);
+      assert.ok(calls.some(args => args.includes(file) && args.includes('--test-concurrency=1')), file);
+    }
   }
 });

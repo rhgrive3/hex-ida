@@ -12695,7 +12695,10 @@ static void test_stack_arg_and_x8_cooccurrence_boundaries() {
     CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, nullptr, site_arena, out_table,
                                      nullptr, true) == HEX_OK);
     hex::Arena dec_out, dec_scratch;
-    dec_out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    // out_table lives in g_site_buf and is checked after this call, so the
+    // decompiler must not write its output over it.
+    static uint8_t dec_buf[sizeof(g_site_buf)];
+    dec_out.init_fixed(dec_buf, sizeof(dec_buf));
     dec_scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
     IrV2Inputs in{};
     in.words = words;

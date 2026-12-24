@@ -1794,3 +1794,16 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
   }).verified, false);
 });
 
+
+test('REG-RUNNER-REJECT-EPIPE: a runner that rejects its input without reading it has rejected it', async () => {
+  const { nativeRunnerRejected } = await import('../../tools/decompiler/quality/measure.mjs');
+  const { spawnSync } = await import('node:child_process');
+  const run = (code) => spawnSync(process.execPath, ['-e', code], { input: 'x'.repeat(1 << 20), encoding: 'utf8' });
+  const rejected = run('process.exit(2)');
+  assert.equal(rejected.error?.code, 'EPIPE');
+  assert.equal(nativeRunnerRejected(rejected), true);
+  assert.equal(nativeRunnerRejected(run('process.exit(0)')), false);
+  assert.equal(nativeRunnerRejected(run('console.log("{}"); process.exitCode = 2')), false);
+  assert.equal(nativeRunnerRejected({ status: 2, stdout: '', error: { code: 'ETIMEDOUT' } }), false);
+  assert.equal(nativeRunnerRejected({ status: null, stdout: '' }), false);
+});

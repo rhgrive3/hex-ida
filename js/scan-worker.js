@@ -124,7 +124,7 @@ async function handleTask(msg) {
   let result;
   if (t === 'scanStage1') {
     result = await globalThis.HexScanCore.scanStage1Chunk({
-      bridge,
+      bridge, autoWasm:msg.autoWasm,
       file: msg.file,
       region: msg.region,
       chunkStart: msg.chunkStart,
@@ -136,7 +136,7 @@ async function handleTask(msg) {
     });
   } else if (t === 'scanProgramChunk') {
     result = await globalThis.HexScanCore.scanProgramChunk({
-      bridge,
+      bridge, autoWasm:msg.autoWasm,
       file: msg.file,
       region: msg.region,
       chunkStart: msg.chunkStart,

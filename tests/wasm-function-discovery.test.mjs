@@ -28,7 +28,7 @@ const STP = 0xa9bf7bfd, LDP = 0xa8c17bfd, FRAME = 0x910003fd;
 const ADRP = 0x90000000, ADD = 0x91002000, LOAD = 0xf9400000;
 const base = 0x100000000n;
 
-async function discover(bridge, limit = 400000, cancel = false) {
+async function discover(bridge, limit = 400000, cancel = false, autoWasm = false) {
   const w = loadWorker(bridge);
   const words = new Uint32Array(768).fill(NOP);
   words.set([0x94000008, 0x94000000, 0x54000060, 0x14000003, LOAD, RET, STP, FRAME, RET]);
@@ -50,6 +50,7 @@ async function discover(bridge, limit = 400000, cancel = false) {
   w.codeSize = BigInt(words.byteLength);
   w.limit = limit;
   w.cancel = cancel;
+  w.autoWasm = autoWasm;
   const result = await vm.runInContext(`(async () => {
     file = binary;
     fileSize = BigInt(file.size);
@@ -65,9 +66,9 @@ async function discover(bridge, limit = 400000, cancel = false) {
     regions.set(code.id, code);
     slices = [slice];
     if (cancel) cancelledRequests.add('0:1');
-    const result = await handle({t:'guessFunctions', regionId:'code', limit, requestId:1, epoch:0});
+    const result = await handle({t:'guessFunctions', regionId:'code', autoWasm, limit, requestId:1, epoch:0});
     if (cancel) return {cancelled:result.cancelled, cacheSize:__metaReadCacheByReq.size};
-    const ev = await __functionEvidence(code, slice, 2, limit, 0);
+    const ev = await __functionEvidence(code, slice, 2, limit, 0, autoWasm);
     for (const [key, value] of Object.entries(ev)) {
       if (value?.forEach && !Array.isArray(value)) {
         const addrs = [];
@@ -98,6 +99,12 @@ test('REG-DISCOVERY-WINDOW: classic worker sparse scans preserve open windows, r
   const before = domains.map(d => getWasmCallCount(d));
   const batch = { ...engine, DISCOVERY_SCAN_WORDS:64 };
   assert.deepEqual(await discover(batch), expected);
+  const streams = getWasmCallCount("function_stream");
+  const decisions = getWasmCallCount('function_decisions');
+  assert.deepEqual(await discover(batch, 400000, false, true), expected);
+  assert.ok(getWasmCallCount('function_decisions') >= decisions+2);
+  assert.ok(getWasmCallCount("function_stream") > streams);
+  await assert.rejects(discover({...batch, wasmFunctionStream:null},400000,false,true), /AUTO_WASM_REQUIRED/);
   domains.forEach((d, i) => assert.ok(getWasmCallCount(d) > before[i], d));
   assert.deepEqual(await discover(batch, 2), await discover({}, 2));
   assert.deepEqual(await discover(batch, 100, true), {cancelled:true, cacheSize:0});
@@ -111,6 +118,7 @@ test('REG-DISCOVERY-WINDOW: classic worker sparse scans preserve open windows, r
   const disabled = getFallbackCount('function_discovery:wasm_disabled');
   assert.deepEqual(await discover(batch), expected);
   assert.ok(getFallbackCount('function_discovery:wasm_disabled') > disabled);
+  await assert.rejects(discover(batch, 400000, false, true), /AUTO_WASM_REQUIRED/);
 });
 
 test('REG-DISCOVERY-POINTERS: pointer formats, signed deltas, no wraparound or partial records', (t) => {
@@ -209,5 +217,178 @@ test('REG-DISCOVERY-BITMAP: direct evidence preserves mixed windows and high add
     for (const size of [63, 64, 512]) {
       assert.deepEqual(await collect({ ...engine, DISCOVERY_SCAN_WORDS:size }, origin), reference);
     }
+  }
+});
+
+test('REG-DISCOVERY-RECORDS: compact pages, common encoding bounds, LSDA truncation and aliases',()=>{
+  const ctx=loadWorker(engine);
+  const buf=new Uint8Array(256), view=new DataView(buf.buffer);
+  const set=(p,x)=>view.setUint32(p,x,true);
+  set(0,1);set(4,28);set(8,1);set(20,32);set(24,4);
+  set(28,0x80000000);
+  for (let i=0; i<4; ++i) {
+    set(32+12*i,32*i); set(36+12*i,[80,112,112,0][i]);set(40+12*i,160+16*i);
+  }
+  set(80,2);set(84,8|(2<<16));set(88,8);set(96,16);set(100,0x80000000);
+  set(112,3);set(116,12|(2<<16));set(120,20|(1<<16));set(124,0x01000004);set(128,8);
+  for (let i=0; i<6; ++i) {set(160+8*i,i*4);set(164+8*i,i%2===0?16+i:0);}
+  const records=(...args)=>ctx.discoveryRecords(engine,...args);
+  for (const fn of ['parseUnwindStarts','parseUnwindLsdaEntries']) {
+    for (const cap of [0,1,2,4,8,100]) {
+      const opts={maxWork:cap,maxResults:cap};
+      const expected=ctx.MachO[fn](buf,base,opts);
+      const actual=ctx.MachO[fn](buf,base,{...opts,records});
+      assert.deepEqual(actual,expected);
+      assert.equal(actual.truncationReason,expected.truncationReason);
+    }
+  }
+  assert.throws(()=>ctx.discoveryRecords({},buf,0,0,0),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-DISCOVERY-RECORDS: atomic ObjC lists across windows, Swift slots and initializer filtering',async()=>{
+  const ctx=loadWorker(engine), data=new Uint8Array(262144+64);
+  const view=new DataView(data.buffer), set=(p,x)=>view.setUint32(p,x,true);
+  const start=262144-4;
+  set(start,0x8000000c);set(start+4,2);
+  set(start+16,32-start-16);set(start+28,40-start-28);
+  set(start+32,24);set(start+36,1);
+  view.setBigUint64(start+56,base+48n,true);
+  const slice={info:{textVM:base},regions:[{section:'__objc_methlist',size:BigInt(data.length),fileOffset:0n,vmAddr:base}]};
+  ctx.readMetadataRange=async()=>data;
+  const call=native=>ctx.objcMethodImplementationStarts(slice,base,base+64n,base,1,0,native);
+  const oracle=await call(null);
+  assert.deepEqual([...oracle],[base+32n,base+40n,base+48n]);
+  assert.deepEqual(await call(engine),oracle);
+  set(start+28,3);
+  assert.deepEqual([...(await call(engine))],[base+48n]);
+  slice.regions[0].section='__init_offsets';
+  data.fill(0);set(0,4);set(4,8);set(8,15);set(12,64);
+  const init=native=>ctx.initializerFunctionStarts(slice,base,base+64n,base,1,0,native);
+  assert.deepEqual(await init(engine),await init(null));
+  const records=engine.wasmDiscoveryRecords(data.subarray(0,24),1,8,4,base,0n,base,base+64n);
+  assert.deepEqual([...records.values],[base+12n]);
+});
+
+test('REG-DISCOVERY-EH: cross-window CIEs, pointer widths, negative PC offsets, aliases and short fields',()=>{
+  const ctx=loadWorker(engine);
+  const records=(...args)=>ctx.discoveryRecords(engine,...args);
+  const buf=new Uint8Array(262144+48), dv=new DataView(buf.buffer);
+  const put=(i,x)=>dv.setUint32(i,x,true);
+  put(0,16);
+  buf.set([1,122,82,0,1,120,30,1,0x1b],8);
+  for (const i of [20,262140,262156]) {
+    put(i,12);put(i+4,i+4);put(i+8,4-i-8);put(i+12,8);
+  }
+  const opts={pointerSize:8,textBase:base,align:4n,execRanges:[{start:base,end:base+64n}]};
+  const read=(data,extra={})=>ctx.MachO.parseEhFrameRanges(data,base,{...opts,...extra});
+  const expected=read(buf);
+  assert.equal(expected.length,3);
+  assert.equal(expected[2].start,base+4n);
+  assert.deepEqual(read(buf,{records}),expected);
+  for (const pointerSize of [4,8]) {
+    for (const enc of [0,1,2,3,4,9,10,11,12,16,27,32,80,128,255]) {
+      buf[16]=enc;
+      for (const n of [30,36,48]) {
+        const data=buf.subarray(0,n);
+        assert.deepEqual(read(data,{pointerSize,records}),read(data,{pointerSize}));
+      }
+    }
+  }
+  const entries=[{lsda:base,functionStart:base+16n},{lsda:base,functionStart:base+32n}];
+  const table=Uint8Array.of(255,255,1,8,0,1,4,0,1,2,0,0);
+  const pads=(b,extra={})=>ctx.MachO.parseLsdaLandingPads(b,base,entries,{...opts,...extra});
+  assert.deepEqual([...pads(table,{records})],[base+20n,base+36n]);
+  let seed=123;
+  for (let k=0;k<256;k++) {
+    const data=new Uint8Array(48);
+    for (let i=0;i<48;i++) data[i]=(seed=(seed*1664525+1013904223)>>>0)>>>24;
+    data.set([255,255,k&15,44]);
+    assert.deepEqual(pads(data,{records}),pads(data));
+  }
+});
+
+test('REG-DISCOVERY-OBJC: require selector, type and executable membership before accepting the entire list',()=>{
+  const ctx=loadWorker(engine);
+  const records=(...args)=>ctx.discoveryRecords(engine,...args);
+  const buf=new Uint8Array(262144+64),dv=new DataView(buf.buffer);
+  const regions=['__objc_methname','__objc_methtype','__text'].map((section,i)=>({
+    section,vmAddr:base+BigInt(i*64),size:64n,exec:i===2,
+  }));
+  const p=262140;
+  dv.setUint32(p,0xc000000c,true);
+  dv.setUint32(p+4,2,true);
+  for (let j=0;j<6;j++) {
+    const q=p+8+j*4;
+    dv.setInt32(q,64*(j%3)+(j>=3?4:0)-q,true);
+  }
+  const read=(extra={})=>ctx.MachO.parseObjcMethodStarts(buf,base,{regions,imageBase:base,...extra});
+  assert.deepEqual([...read({records})],[base+128n,base+132n]);
+  for (const maxWork of [0,32,65536,65537,65538,200000]) {
+    const expected=read({maxWork}), actual=read({records,maxWork});
+    assert.deepEqual(actual,expected);
+    assert.equal(actual.truncationReason,expected.truncationReason);
+  }
+  dv.setInt32(p+24,8,true);
+  assert.deepEqual([...read({records})],[]);
+  assert.deepEqual(read({records}),read());
+});
+
+test('REG-DISCOVERY-SWIFT: descriptor aliases, metadata initialization, vtables and override targets',async()=>{
+  const ctx=loadWorker(engine);
+  const bytes=new Uint8Array(256),dv=new DataView(bytes.buffer);
+  const put=(p,x)=>dv.setUint32(p,x,true);
+  put(0,32);put(4,28);put(32,0xe0010010);put(44,128-44);put(88,132-88);
+  put(96,1);put(104,136-104);put(108,1);put(120,140-120);
+  ctx.readMetadataRange=async()=>bytes.subarray(0,8);
+  ctx.readMappedVM=async(_,addr,len)=>bytes.subarray(Number(addr-base),Number(addr-base)+len);
+  const slice={regions:[{section:'__swift5_types',fileOffset:0n,vmAddr:base,size:8n}]};
+  const read=native=>ctx.swiftReflectionFunctionStarts(slice,base+128n,base+192n,1,0,native);
+  const oracle=await read(null);
+  assert.deepEqual([...oracle],[128n,132n,136n,140n].map(x=>base+x));
+  assert.deepEqual(await read(engine),oracle);
+  put(32,0xe0010090);
+  assert.deepEqual([...(await read(engine))],[base+128n]);
+});
+
+test('REG-DISCOVERY-OFFSET: oversized windows fail before reading or wrapping offsets',async()=>{
+  const w=loadWorker(engine);
+  await assert.rejects(w.guessFunctions({autoWasm:true},{
+    region:{vmAddr:base,size:0x100000001n},
+  }),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-DISCOVERY-LOAD-ABORT: cancellation settles before the delayed dyld decoder loads', async () => {
+  const { registerHooks } = await import('node:module');
+  const { Backend } = await import('../js/backend.js');
+  const controller = new AbortController();
+  const reason = new Error('cancel analysis');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const key = Symbol.for('REG-DISCOVERY-LOAD-ABORT');
+  globalThis[key] = () => { controller.abort(reason); return gate; };
+  const source = `await globalThis[Symbol.for('REG-DISCOVERY-LOAD-ABORT')]();
+    export function augmentAnalysisResultWithChainedImports() { throw Error('unexpected read'); }`;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === './chained.js' && context.parentURL?.endsWith('/js/backend.js')) {
+        return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    const backend = Object.create(Backend.prototype);
+    backend._callTo = () => Promise.resolve({});
+    const started = new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+    const pending = backend._analyzeCurrentMachO(0, { signal: controller.signal });
+    const outcome = pending.then(() => null, error => error);
+    await Promise.race([started, outcome]);
+    assert.equal(controller.signal.aborted, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await Promise.race([outcome, Promise.resolve('still pending')]), reason);
+  } finally {
+    release();
+    hook.deregister();
+    delete globalThis[key];
   }
 });

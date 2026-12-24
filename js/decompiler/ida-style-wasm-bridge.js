@@ -1,9 +1,14 @@
 // WASM bridge for ida-style.js idaStyleCore (Phase 15 full-body migration).
 
 import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from '../core/wasm-scratch.js';
-import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
+import { detectIndentUnit, foldedDeclSource, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+
+// REG-WASM-OPTIONAL-STYLE: the ARM64 emitter has already produced a
+// complete result and source map. Only the optional formatting transaction
+// may decline. Missing exports, traps and ABI failures are still errors.
+export class NativeStyleDeclined extends Error {}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
@@ -642,7 +647,8 @@ function invokeStyleCoreOnce(ex, params) {
       }
 
       decodedRecs[i] = {
-        src: srcRec ? srcRec.src : null,
+        src: srcRec ? (decodeKind(kindCode) === 'decl' && srcRec.kind !== 'decl'
+          ? foldedDeclSource(null, srcRec.src) : srcRec.src) : null,
         _srcIdx: srcIdx,
         indent,
         code,
@@ -808,6 +814,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   if (res1.status === 'failed') return undefined;
   if (res1.status === 'fallback') {
+    if (options?.autoWasm && res1.reason === 'ida_style_full:rc_-2') {
+      throw new NativeStyleDeclined('arena-limit');
+    }
     recordFallback(res1.reason);
     return undefined;
   }
@@ -823,6 +832,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   const collectExtraSrcsPerRec = (recs, baseRecs) => {
     const extras = new Array(recs.length).fill(null);
     if (!usesObjects) return extras;
+    // REG-LINE-MAP-OPERANDS: `int v2 = a1[8];` has the source of an assignment
+    // from further down. A line that is still shown was not merged into another.
+    const shown = new Set(recs.map((r) => r._srcIdx));
     let prevIdx = -1;
     for (let i = 0; i < recs.length; i++) {
       const r = recs[i];
@@ -830,8 +842,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       let extra = null;
       if (curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < baseRecs.length) {
         const origRec = baseRecs[curIdx];
-        if (origRec && r.code !== origRec.code) {
+        if (origRec && r.kind !== 'decl' && r.code !== origRec.code) {
           for (let k = prevIdx + 1; k < curIdx; k++) {
+            if (shown.has(k)) continue;
             const skipped = baseRecs[k];
             const isBlank = Boolean(skipped && (skipped.blank || (skipped.recFlags & HEX_STYLE_REC_BLANK)));
             if (skipped && !isBlank && skipped.kind !== 'decl' && skipped.src && typeof skipped.src === 'object') {
@@ -964,6 +977,9 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   if (res2.status === 'failed') return undefined;
   if (res2.status === 'fallback') {
+    if (options?.autoWasm && res2.reason === 'ida_style_full:rc_-2') {
+      throw new NativeStyleDeclined('arena-limit');
+    }
     recordFallback(res2.reason);
     return undefined;
   }

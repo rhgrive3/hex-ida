@@ -86,6 +86,20 @@ function encodeMockArm64Word(s) {
     const rd = Number(m[1]), rm = Number(m[2]);
     if (rd < 32 && rm < 32) return (0xaa0003e0 | ((rm & 0x1f) << 16) | (rd & 0x1f)) >>> 0;
   }
+  // REG-AUTO-FIXTURE-WORDS: automatic analysis reads the encoded instruction in
+  // the engine, so a fixture with only the text of MUL, SUB or CMP is rejected.
+  m = /^(mul|sub)\s+w(\d+),\s*w(\d+),\s*w(\d+)$/.exec(s);
+  if (m) {
+    const [rd, rn, rm] = [Number(m[2]), Number(m[3]), Number(m[4])];
+    if (rd < 31 && rn < 31 && rm < 31) {
+      return ((m[1] === 'mul' ? 0x1b007c00 : 0x4b000000) | (rm << 16) | (rn << 5) | rd) >>> 0;
+    }
+  }
+  m = /^cmp\s+w(\d+),\s*#(0x[0-9a-fA-F]+|\d+)$/.exec(s);
+  if (m) {
+    const rn = Number(m[1]), imm = Number(m[2]);
+    if (rn < 31 && imm < 4096) return (0x7100001f | (imm << 10) | (rn << 5)) >>> 0;
+  }
   return undefined;
 }
 
@@ -2524,6 +2538,10 @@ test('PINPOINT: プロパティ表から、潰された ivar 名を補える', a
   ok(codes.includes('getter-verified'), '別名のアクセサを追えていない');
 });
 
+// REG-PINPOINT-RUNNER: synchronous work from unrelated tests blocked the
+// analysis promise for 3.5 s, exhausting its real 1.5 s deadline. Drain the
+// queue around this test so the original deadline measures its own analysis.
+await Promise.all(pending);
 test('PINPOINT: クラス表がなくても、形から場所を特定できる', async () => {
   const addr = 0x100003000n;
   const analyze = reader({
@@ -2553,6 +2571,8 @@ test('PINPOINT: クラス表がなくても、形から場所を特定できる'
   ok(codes.includes('loc-rmw'), '読んで計算して書き戻す形を根拠にできていない');
   ok(res.top.why.every((x) => proofText(x).length > 0), '文にできない証拠がある');
 });
+
+await Promise.all(pending);
 
 test('PINPOINT: スタックの一時置き場を「アプリが持っている値」と言わない', async () => {
   const addr = 0x100003100n;

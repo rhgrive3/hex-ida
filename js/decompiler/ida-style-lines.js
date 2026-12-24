@@ -61,6 +61,18 @@ export function mergeSourceObjects(base, extraSrcs) {
   return { ...base, source: { ...prevSrc, addresses: addrList, rows: rowList } };
 }
 
+/**
+ * REG-LINE-MAP-OPERANDS: `int v2;` and `v2 = a1[8] - a2 * a1[9];` become one
+ * line. It is a declaration, and the assignment has the instructions that
+ * computed the value. Regression:
+ * tests/phase8/provenance/folded-declaration-source.test.mjs.
+ * @param {any} declSrc @param {any} assignSrc
+ */
+export function foldedDeclSource(declSrc, assignSrc) {
+  if (!assignSrc || typeof assignSrc !== 'object') return declSrc;
+  return { ...assignSrc, kind: declSrc?.kind ?? 'decl' };
+}
+
 /** @param {any} src @param {number} indent @param {string} code @param {string} cmt @param {string} kind @param {boolean} blank @param {boolean} usesObjects @param {any[] | null} [extraSrcs] */
 export function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects, extraSrcs = null) {
   const text = blank ? '' : code + (cmt ? (code ? ' ' : '') + cmt : '');

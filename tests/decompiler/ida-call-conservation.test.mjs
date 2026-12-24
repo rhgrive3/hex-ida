@@ -185,3 +185,22 @@ test('the shown lines keep their source index and address', () => {
   assert.equal(branch._origIdx, 3);
   assert.ok(branch.source.addresses.some((a) => BigInt(a) === 0x1008n));
 });
+
+for (const engine of ['js', 'wasm']) {
+  test(`#10170 ${engine}: unconditional call stays outside conditional arguments`, () => {
+    for (const arg of ['a2 ? x20 : a3', 'a2 && x20', 'a2 || x20']) {
+      for (const use of [`[a1 setValue:${arg}]`, `sub_4567(${arg})`, arg]) {
+        const out = show(engine, `uint64 x20;\nx20 = sub_1234(a1);\nreturn ${use};`);
+        assert.equal(count(out, 'sub_1234('), 1, out);
+        assert.match(out, /sub_1234\([^;]*\);[\s\S]*return /, out);
+      }
+    }
+  });
+}
+
+test('#10170: a neighboring CBZ can test a different register without consuming CMP flags', () => {
+  for (const branch of ['x9 == 0', 'x9 != 0', 'v1 == 0', 'x8 == 1']) {
+    const lines = [L(CMP('cmp x8, 0'), 0x1000n), L(`if (${branch}) goto loc_1;`, 0x1004n)];
+    assert.equal(hideRepeatedCompareComments(lines).length, 2, branch);
+  }
+});

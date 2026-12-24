@@ -39,17 +39,20 @@ function isNextInstruction(prev, next) {
 /**
  * True when the condition is the comparison the comment states. The raw stage
  * may already have renamed one operand (`cmp x0, 1` / `if ( v1 == 1 )`); then
- * the branch must be the instruction right after the compare, so it can only
- * test those flags, and the other operand must still agree.
+ * a renamed temporary can stand for a register only in the adjacent
+ * nonzero immediate comparison. Adjacency alone does not imply flag use.
  */
 function restates(m, cond, adjacent) {
   const c = normalized(cond);
   const [a, b] = m[1] ? [normalized(m[2]), normalized(m[3])] : [normalized(m[4]), `~${normalized(m[5])}`];
   const rel = ['==', '!=', '<=', '>=', '<', '>'];
   if (m[1] === 'cmp' || m[1] === 'fcmp' || m[1] === 'fcmpe') {
-    return rel.some((op) => c === `${a}${op}${b}`
-      || (adjacent && !/&&|\|\||\?/.test(c) && ((c.endsWith(op + b) && !/[<>=!]/.test(c.slice(0, -(op + b).length)))
-        || (c.startsWith(a + op) && !/[<>=!]/.test(c.slice((a + op).length))))));
+    // #10170: CMP x8,0 followed by CBZ x9 (or renamed v1) uses
+    // independent inputs. Keep CMP visible. ida-call-conservation.test.mjs
+    // also covers the pre-existing v1 == 1 nonzero rename case.
+    if (rel.some(op => c === a + op + b)) return true;
+    return adjacent && m[1] === 'cmp' && /^[wx]\d+$/.test(a) && /^[1-9]\d*$/.test(b)
+      && rel.some(op => /^v\d+$/.test(c.slice(0, -(op + b).length)) && c.endsWith(op + b));
   }
   const joined = m[1] === 'cmn' ? `${a}+${b}` : `${a}&${b}`;
   return rel.some((op) => c === `${joined}${op}0`);

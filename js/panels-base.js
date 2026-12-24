@@ -26,7 +26,7 @@ import { supportsBeginnerInstructionNotes } from './viewer/architecture-presenta
 import { GLOSSARY, searchGlossary } from './glossary.js';
 import { CHAPTERS, loadProgress, saveProgress } from './learn.js';
 import { analyzeFunctionCached, describeFunction, supportsArm64SemanticAnalysis } from './analyze.js';
-import { makePinpointAnalyzer, makePinpointAccessScanner } from './ui/pinpoint-runtime.js';
+import { canVerifyPinpointWithWasm, makePinpointAnalyzer, makePinpointAccessScanner } from './ui/pinpoint-runtime.js';
 import { cxxMemberIndexForApp, recoverCxxMembersForQuery } from './analysis/query/app-adapter.js';
 import { cxxRecoveryMadeProgress } from './analysis/cxx/query-recovery.js';
 import { appendJevAlternativeAction } from './ui/jev-advisory.js';
@@ -1732,7 +1732,7 @@ function beginnerEmpty(parent, title, text, { actionLabel, onAction } = {}) {
  * 解析の材料（文字列とプログラム索引）をそろえる。
  * どちらも 1 ファイルにつき 1 回で済み、2 回目からはすぐ返る。
  */
-async function prepare(app, box, autoWasm = false) {
+async function prepare(app, box, autoWasm = false, signal = null) {
   if (autoWasm) {
     const { assertAutoEngine } = await import('./analysis/auto-control-wasm.js');
     assertAutoEngine();
@@ -1745,17 +1745,18 @@ async function prepare(app, box, autoWasm = false) {
   try {
     await app.ensureSwift?.();
   } catch { recordFallback('panels-base:catch_L1619'); }
-  const strings = await app.ensureStrings((p) => {
+  const scanOptions = onProgress => autoWasm ? { autoWasm, signal, onProgress } : onProgress;
+  const strings = await app.ensureStrings(scanOptions((p) => {
     if (box) { box.set(p); box.say(pick('アプリの中の言葉を集めています…', 'Collecting text…')); }
-  });
-  const program = await app.ensureProgram((p) => {
+  }));
+  const program = await app.ensureProgram(scanOptions((p) => {
     if (box) {
       box.set(p);
       box.say(p.phase === 'functions'
         ? pick('関数の切れ目を調べています…', 'Finding function boundaries…')
         : pick('呼び出し関係とデータ参照を調べています…', 'Mapping calls and data references…'));
     }
-  });
+  }));
   /*
    * 値のふるまい。名前も文字列も残っていないアプリ（ゲーム本体が C++ のもの）では、
    * ここだけが「その値がその目的のものだ」と言える手がかりになる。
@@ -1970,7 +1971,7 @@ export function showOverview(app) {
       app.backend.onScanProgress = null;
     };
 
-    prepare(app, box, true).then(async ({ strings, program, shapes, cryptoScan }) => {
+    prepare(app, box, true, runController.signal).then(async ({ strings, program, shapes, cryptoScan }) => {
       if (isStale()) return;
       let recognition=null;
       try {
@@ -2095,15 +2096,16 @@ async function pinnedFor(app, goal, ctx) {
 
   if (!app.pinnedCache) app.pinnedCache = new Map();
   const region = ctx.region;
+  const autoVerify = canVerifyPinpointWithWasm(app);
   const key = JSON.stringify([
-    goal.id, goal.text, app.backend?.gen ?? 0, app.sliceIndex ?? 0, region?.id ?? null,
+    goal.id, goal.text, autoVerify, app.backend?.gen ?? 0, app.sliceIndex ?? 0, region?.id ?? null,
     app.symbols.gen, cxxFields?.snapshotId, cxxFields?.revision,
   ]);
   let entry = lruGet(app.pinnedCache, key);
   if (!entry) {
     if (ctx.box) ctx.box.say(pick('値を 1 つに絞り込んでいます…', 'Narrowing down to one value…'));
     const sharedController = new AbortController();
-    const analyze = makeAnalyzer(app, region, sharedController.signal);
+    const analyze = makeAnalyzer(app, region, sharedController.signal, autoVerify);
     const common = {
       goal,
       fields: app.fields,

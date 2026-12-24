@@ -5872,7 +5872,7 @@ const DECOMPILE_WARNING_TEXT = [
   [/^Semantic IR decompiler fallback:\s*(.+)/, (m) => [`意味解析の途中でエラー（${m[1]}）が出たため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR failed (${m[1]}), so the entire function used the fallback decompiler.`]],
   [/^Semantic IR is unavailable/, () => ['この関数は意味解析が利用できないため、関数全体を簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the entire function used the fallback decompiler.']],
   // The C++ engine reports codes; they reached the reader untranslated.
-  [/^unknown-call-arguments$/, () => ['引数が分からない呼び出しがあります（「arguments unknown」と出ている所）。', 'Some calls have unknown arguments (marked "arguments unknown").']],
+  [/^unknown-call-arguments$/, () => ['一部の呼び出しで引数が不明か、レジスタから推定されています。', 'Some call arguments are unknown or inferred from registers.']],
   [/^unsupported-instruction$/, () => ['エンジンが対応していない命令があり、その動作は疑似Cに出ていません。アセンブリも確認してください。', 'Some instructions are not supported by the engine and their effect is missing here. Check the assembly too.']],
   [/^unshown-exception-code:(\d+)$/, (m) => [`例外が起きたときの後片付けのコード（${m[1]} か所、関数の呼び出しを含む）は、疑似Cに出ていません。アセンブリで確認してください。`, `Exception clean-up code (${m[1]} place${m[1] === '1' ? '' : 's'}, with function calls) is not in this pseudocode. See the assembly.`]],
   [/^unresolved-indirect-branch$/, () => ['行き先が分からない間接分岐があり、その先の処理は出ていません。', 'An indirect branch could not be resolved; the code behind it is missing.']],

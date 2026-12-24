@@ -50,9 +50,32 @@ export function phaseTestConcurrency(env = process.env, availableParallelism = o
   return Math.max(1, Math.min(4, available - 1));
 }
 
+// REG-PHASE-PROOF-DEADLINE: under parallel CPU load these proof queries
+// returned "deadline" instead of a verdict. Keep their real production
+// deadlines, and run them serially with the other timing-sensitive files.
+const DEADLINE_PROOFS = new Set([
+  "phase8/substrate/generator-audit.test.mjs",
+  "phase8/substrate/proof-target-decisions.test.mjs",
+  // Phase 9 calls verifyDeobfuscationCandidate both directly and through
+  // browser fixtures. Its default proof budget is only 120 ms.
+  "phase9/browser/hardening-cases.test.mjs",
+  "phase9/browser/review-cases.test.mjs",
+  "phase9/egraph/c4-05-acceptance.test.mjs",
+  "phase9/egraph/family-width-matrix.test.mjs",
+  "phase9/memory/expression-input-hardening.test.mjs",
+  "phase9/taint/performance.test.mjs",
+  "phase9/taint/proof-async-review.test.mjs",
+  "phase9/taint/proof-binding.test.mjs",
+  "phase9/taint/proof-consumer.test.mjs",
+  "phase9/taint/proof-context.test.mjs",
+  "phase9/taint/v8-query-lifecycle.test.mjs",
+  "phase9/verify/local-closure-review.test.mjs",
+]);
+
 export function isExclusivePhaseTest(file, { root }) {
   const relative = path.relative(root, file).replaceAll("\\", "/");
-  return relative.startsWith("performance/")
+  return DEADLINE_PROOFS.has(`${path.basename(root)}/${relative}`)
+    || relative.startsWith("performance/")
     || relative.includes("/performance/")
     || relative.startsWith("verifier/")
     || relative.includes("/verifier/")

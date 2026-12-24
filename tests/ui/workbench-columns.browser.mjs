@@ -54,6 +54,10 @@ async function load(page) {
 const go = (page, route) => page.evaluate((r) => window.__hexUi.router.navigate(r), route);
 const address = (page, name) => page.evaluate((n) => { const a = window.__app; return a.symbols.functionList(a.codeRegion(), 50).find((f) => f.name === n).addr.toString(); }, name);
 const line = (page, pattern) => page.locator('.ui-pseudocode-line:not(.prelude)').filter({ hasText: pattern }).first();
+// The store at 0x1000004AC. The engine names the new HP once and stores that
+// name (`int v2 = a1[8] - a2 * a1[9]; a1[8] = v2;`), as the machine code does.
+// `a1[8] = 0`, the other store to the field, must not match.
+const store = /\ba1\[8\]\s*=\s*v2;/
 const selectedInstructions = (page) => page.locator('.ui-asm-row.selected').evaluateAll((rows) => rows.map((row) => BigInt(row.dataset.address).toString(16)));
 async function pseudocode(page, name) {
   await go(page, `/function/${await address(page, name)}/pseudocode`);
@@ -63,7 +67,6 @@ async function pseudocode(page, name) {
 
 // The sample now prints a temporary and a separate store. Verify the
 // calculation and the store, then the exact selected instruction, in both views.
-const store = /a1\[8\]\s*=\s*v2;/;
 const calculation = /v2\s*=\s*a1\[8\]\s*-\s*a2\s*\*\s*a1\[9\];/;
 async function findings() {
   for (const [name, width, height] of [['phone', 393, 852], ['desktop', 1440, 900]]) {

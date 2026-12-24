@@ -406,6 +406,56 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
   std::printf("  [PASS] Unified IR Swift ABI (bl + swift_self, throw patterns, swift_async)\n");
 }
 
+// REG-LINE-MAP-OPERANDS: the browser marks the line of a clicked instruction.
+// `cmp w8,#0; b.gt` prints as one `if (...)`, and the value of a1[8] - a2 * a1[9]
+// needs two loads, a MUL and a SUB. Each of them has to lead to its line.
+void test_linemap_has_operand_instructions() {
+  assert(hex_engine_init() == HEX_OK);
+  const uint32_t words[] = {
+      0xb9402008u,  // 00: ldr w8, [x0, #0x20]
+      0xb9402409u,  // 04: ldr w9, [x0, #0x24]
+      0x1b097c29u,  // 08: mul w9, w1, w9
+      0x4b090108u,  // 0c: sub w8, w8, w9
+      0xb9002008u,  // 10: str w8, [x0, #0x20]
+      0x7100011fu,  // 14: cmp w8, #0
+      0x5400004cu,  // 18: b.gt 20
+      0xb900201fu,  // 1c: str wzr, [x0, #0x20]
+      0xd65f03c0u,  // 20: ret
+  };
+  assert(hex_engine_decompile_arm64(words, 9u, 0x4000ULL, "f", 1u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+  const std::string text(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  const HexLineMapEntry* lm = hex_engine_decompile_get_linemap_ptr();
+  const uint32_t count = hex_engine_decompile_get_linemap_count();
+  auto maps = [&](const char* needle, uint64_t addr) {
+    const size_t at = text.find(needle);
+    if (at == std::string::npos) return false;
+    uint32_t line = 1u;
+    for (size_t i = 0u; i < at; ++i) line += text[i] == '\n';
+    for (uint32_t i = 0u; i < count; ++i)
+      if (lm[i].line_no == line && lm[i].addr == addr) return true;
+    return false;
+  };
+  for (const uint64_t addr : {0x4000ULL, 0x4004ULL, 0x4008ULL, 0x400cULL}) assert(maps("a1[9]", addr));
+  assert(maps("if (", 0x4014ULL) && maps("if (", 0x4018ULL));
+  // cmp w0, w1; csel w0, w0, w1, gt; ret prints as one `return a > b ? a : b;`.
+  const uint32_t select[] = {0x6b01001fu, 0x1a81c000u, 0xd65f03c0u};
+  assert(hex_engine_decompile_arm64(select, 3u, 0x4000ULL, "g", 1u, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+  const std::string choice(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  const size_t ret = choice.find(" ? ");
+  assert(ret != std::string::npos);
+  uint32_t line = 1u;
+  for (size_t i = 0u; i < ret; ++i) line += choice[i] == '\n';
+  const HexLineMapEntry* sm = hex_engine_decompile_get_linemap_ptr();
+  bool cmp = false, csel = false;
+  for (uint32_t i = 0u; i < hex_engine_decompile_get_linemap_count(); ++i) {
+    if (sm[i].line_no != line) continue;
+    cmp |= sm[i].addr == 0x4000ULL;
+    csel |= sm[i].addr == 0x4004ULL;
+  }
+  assert(cmp && csel);
+  std::printf("  [PASS] line map has the instructions of operands and conditions\n");
+}
+
 void test_engine_runtime_e2e_swift_abi() {
   assert(hex_engine_init() == HEX_OK);
   const uint32_t kSwiftFlags = HEX_EMIT_FLAG_JS_PARITY | HEX_EMIT_FLAG_SWIFT_ABI;
@@ -517,6 +567,7 @@ int main() {
   test_ir_pipeline_swift_registers_and_mangled_names();
   test_non_swift_zero_false_positives();
   test_ir_pipeline_swift_bl_and_frame_vectors();
+  test_linemap_has_operand_instructions();
   test_engine_runtime_e2e_swift_abi();
   std::printf("test_arm64_swift_abi_native: ALL PASS\n");
   return 0;

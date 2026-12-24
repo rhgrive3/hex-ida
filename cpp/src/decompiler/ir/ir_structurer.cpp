@@ -308,6 +308,9 @@ class CfgStructurer {
   }
 
   CExpr* negate_branch(CExpr* cond, uint64_t pc, uint32_t block) {
+    // REG-LINE-MAP-OPERANDS: the opposite comparison is still the CMP's.
+    // Regression: test_linemap_has_operand_instructions.
+    if (cond && cond->kind == CEXPR_COMPARE && cond->source_addr) pc = cond->source_addr;
     if (cond && cond->kind == CEXPR_COMPARE && cond->op != CCMP_EQ && cond->op != CCMP_NE &&
         ((cond->lhs && cond->lhs->type.kind == CTYPE_FLOAT && !cond->lhs->type.ptr_depth) ||
          (cond->rhs && cond->rhs->type.kind == CTYPE_FLOAT && !cond->rhs->type.ptr_depth))) {

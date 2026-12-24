@@ -1274,7 +1274,15 @@ async function swiftMetadataSymbolNames(slice, info, requestId = null, epoch = c
  * entry before accepting a list.  A malformed/unknown list is skipped rather
  * than guessed.
  */
-async function objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch) {
+// REG-DISCOVERY-RECORDS: malformed or unavailable native results must
+// escape the best-effort file-read catches in both discovery passes.
+function discoveryRecords(bridge, ...args) {
+  const result = bridge?.wasmDiscoveryRecords?.(...args);
+  if (!result) throw Object.assign(new Error('AUTO_WASM_REQUIRED: discovery_records'), {code:'AUTO_WASM_REQUIRED'});
+  return result;
+}
+
+async function objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch, native = null) {
   const out = new Set();
   if (!slice) return out;
   let truncationReason = null;
@@ -1292,6 +1300,22 @@ async function objcMethodImplementationStarts(slice, lo, hi, imageBase, requestI
     let buf;
     try { buf = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch); }
     catch { continue; }
+    if (native) {
+      // #8811: look ahead one maximum-sized method list. Always restart
+      // at the first header beyond its validated payload.
+      for (let base=0; base+8<=buf.length;) {
+        if (cancelled(requestId,epoch)) { truncationReason='cancelled'; break; }
+        const size=Math.min(buf.length-base,262144);
+        const window=buf.subarray(base,base+size+8+8192*24);
+        const {values,status}=discoveryRecords(native,window,0,size,Number(slice.info?.pointerFormat ?? 0),
+          r.vmAddr+BigInt(base),imageBase ?? 0n,lo,hi);
+        if (!status || status>window.length) throw Object.assign(new Error('AUTO_WASM_REQUIRED: method_list'),{code:'AUTO_WASM_REQUIRED'});
+        for (const a of values) out.add(a);
+        base+=status;
+      }
+      if (truncationReason) break;
+      continue;
+    }
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     for (let p = 0; p + 8 <= buf.byteLength; p += 4) {
       const raw = dv.getUint32(p, true);
@@ -1363,7 +1387,7 @@ async function readMappedVM(slice, vm, len) {
  * This metadata remains valid when the symbol table and LC_FUNCTION_STARTS are
  * absent, so every validated entry is exact function-boundary evidence.
  */
-async function initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch) {
+async function initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch = currentEpoch, native = null) {
   const out = new Set();
   if (!slice || imageBase == null) return out;
   let truncationReason = null;
@@ -1384,6 +1408,13 @@ async function initializerFunctionStarts(slice, lo, hi, imageBase, requestId, ep
     let b;
     try { b = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch); } catch { continue; }
     const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    if (native) {
+      for (const p of functionMetadataSlots(native,b,0n,imageBase,lo,hi,3,0,true)) {
+        out.add(imageBase+BigInt(dv.getUint32(p,true)));
+      }
+      if (cancelled(requestId,epoch)) { truncationReason='cancelled'; break; }
+      continue;
+    }
     for (let p = 0; p + 4 <= b.byteLength; p += 4) {
       const target = BigInt(imageBase) + BigInt(dv.getUint32(p, true));
       if (target >= lo && target < hi && !(target & 3n)) out.add(target);
@@ -1422,7 +1453,22 @@ const SWIFT_REFLECTION_WORK_MAX = 200_000;
  * span cannot multiply total byte/entry work proportionally to their count. */
 const LEGACY_METADATA_WORK_MAX = 2_000_000;
 
-async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = currentEpoch) {
+function* swiftDescriptors(records,vm,native) {
+  if (native) {
+    for (let p=0;p<records.length;p+=262144) {
+      const block=records.subarray(p,p+262144);
+      yield* discoveryRecords(native,block,10,0,0,vm+BigInt(p)).values;
+    }
+    return;
+  }
+  const rv=new DataView(records.buffer,records.byteOffset,records.byteLength);
+  for (let p=0;p+4<=records.length;p+=4) {
+    const rel=rv.getInt32(p,true);
+    if (rel) yield vm+BigInt(p)+BigInt(rel);
+  }
+}
+
+async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = currentEpoch, native = null) {
   const out = new Set();
   if (!slice) return out;
   let truncationReason = null;
@@ -1439,43 +1485,47 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
     if (sec.size > 16n * 1024n * 1024n) continue;
     let records;
     try { records = await readMetadataRange(sec.fileOffset, Number(sec.size), requestId, epoch); } catch { continue; }
-    const rv = new DataView(records.buffer, records.byteOffset, records.byteLength);
-    for (let p = 0; p + 4 <= records.byteLength; p += 4) {
-      const rel = rv.getInt32(p, true);
-      if (!rel) continue;
-      const field = sec.vmAddr + BigInt(p);
-      const desc = field + BigInt(rel);
+    for (const desc of swiftDescriptors(records,sec.vmAddr,native)) {
       let targets = descriptorTargets.get(desc);
       if (targets === undefined) {
         if (++work > SWIFT_REFLECTION_WORK_MAX) { markTruncated('work-limit'); return finish(); }
         targets = [];
         const head = await readMappedVM(slice, desc, 20);
         if (head) {
-          const hv = new DataView(head.buffer, head.byteOffset, head.byteLength);
-          const flags = hv.getUint32(0, true);
-          const kind = flags & 0x1f; // class=16, struct=17, enum=18
-          if (kind === 16 || kind === 17 || kind === 18) {
-            // TargetTypeContextDescriptor::AccessFunction (metadata accessor).
-            const accessor = addRelative(desc + 12n, hv.getInt32(12, true));
-            if (accessor != null) targets.push(accessor);
-
-            const generic = !!(flags & 0x80);
-            const specific = (flags >>> 16) & 0xffff;
-            const metadataInit = specific & 0x3;
-            const resilientSuperclass = kind === 16 && !!(specific & (1 << 13));
-            const hasVTable = kind === 16 && !!(specific & (1 << 15));
-            const hasOverrideTable = kind === 16 && !!(specific & (1 << 14));
-            const fixedSize = kind === 16 ? 44 : 28;
-
-            if (!generic && metadataInit <= 2) {
-              let cursor = desc + BigInt(fixedSize);
-              if (resilientSuperclass) cursor += 4n;
-
+          // REG-DISCOVERY-SWIFT: the descriptor owns the layout and
+          // accessor. Only the mapped reads are scheduled by the worker.
+          let cursor=null, metadataInit=0, hasVTable=false, hasOverrideTable=false;
+          if (native) {
+            const plan=discoveryRecords(native,head,9,0,0,desc,0n,lo,hi);
+            for (const value of plan.values) targets.push(value);
+            if (plan.status) cursor=desc+BigInt(plan.status);
+            metadataInit=plan.charged&3;
+            hasVTable=!!(plan.charged&8);
+            hasOverrideTable=!!(plan.charged&4);
+          } else {
+            const hv=new DataView(head.buffer,head.byteOffset,head.byteLength);
+            const flags=hv.getUint32(0,true),kind=flags&31;
+            if (kind>=16 && kind<=18) {
+              const accessor=addRelative(desc+12n,hv.getInt32(12,true));
+              if (accessor!=null) targets.push(accessor);
+              const specific=flags>>>16;
+              metadataInit=specific&3;
+              if (!(flags&0x80) && metadataInit<=2) {
+                cursor=desc+(kind===16 ? 44n:28n);
+                if (kind===16 && specific&0x2000) cursor+=4n;
+                hasVTable=kind===16 && !!(specific&0x8000);
+                hasOverrideTable=kind===16 && !!(specific&0x4000);
+              }
+            }
+          }
+          if (cursor!=null) {
               // Trailing initialization record: SingletonMetadataInitialization (12B)
               // or ForeignMetadataInitialization (4B).
               if (metadataInit === 1) {
                 const init = await readMappedVM(slice, cursor, 12);
-                if (init) {
+                if (init && native) {
+                  for (const t of discoveryRecords(native,init,1,12,8,cursor,0n,lo,hi).values) targets.push(t);
+                } else if (init) {
                   const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
                   const t = addRelative(cursor + 8n, iv.getInt32(8, true));
                   if (t != null) targets.push(t);
@@ -1483,7 +1533,9 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                 cursor += 12n;
               } else if (metadataInit === 2) {
                 const init = await readMappedVM(slice, cursor, 4);
-                if (init) {
+                if (init && native) {
+                  for (const t of discoveryRecords(native,init,1,4,0,cursor,0n,lo,hi).values) targets.push(t);
+                } else if (init) {
                   const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
                   const t = addRelative(cursor, iv.getInt32(0, true));
                   if (t != null) targets.push(t);
@@ -1508,7 +1560,10 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                     work += count;
                     if (count > 0) {
                       const methods = await readMappedVM(slice, cursor + 8n, count * 8);
-                      if (methods) {
+                      if (methods && native) {
+                        const batch=discoveryRecords(native,methods,1,8,4,cursor+8n,0n,lo,hi);
+                        for (const target of batch.values) targets.push(target);
+                      } else if (methods) {
                         const mv = new DataView(methods.buffer, methods.byteOffset, methods.byteLength);
                         for (let i = 0; i < count; i++) {
                           const fieldAddr = cursor + 8n + BigInt(i * 8 + 4);
@@ -1542,7 +1597,10 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                     }
                     work += ovCount;
                     const overrides = await readMappedVM(slice, cursor + 4n, ovCount * 12);
-                    if (overrides) {
+                    if (overrides && native) {
+                        const batch=discoveryRecords(native,overrides,1,12,8,cursor+4n,0n,lo,hi);
+                        for (const target of batch.values) targets.push(target);
+                      } else if (overrides) {
                       const mv = new DataView(overrides.buffer, overrides.byteOffset, overrides.byteLength);
                       for (let i = 0; i < ovCount; i++) {
                         const fieldAddr = cursor + 4n + BigInt(i * 12 + 8);
@@ -1553,7 +1611,6 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
                   }
                 }
               }
-            }
           }
         }
         descriptorTargets.set(desc, targets);   // negatives cached too: repeated bad aliases stay bounded
@@ -1569,11 +1626,15 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
     try {
       const eb = await readMetadataRange(esec.fileOffset, 4, requestId, epoch);
       if (eb && eb.byteLength >= 4) {
+        if (native) {
+          for (const t of discoveryRecords(native,eb,1,4,0,esec.vmAddr,0n,lo,hi).values) out.add(t);
+          continue;
+        }
         const ev = new DataView(eb.buffer, eb.byteOffset, eb.byteLength);
         const target = addRelative(esec.vmAddr, ev.getInt32(0, true));
         if (target != null) out.add(target);
       }
-    } catch { /* ignore */ }
+    } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; /* malformed entry */ }
   }
   function finish() {
     if (truncationReason) { out.truncated = true; out.truncationReason = truncationReason; }
@@ -1638,12 +1699,13 @@ const DISCOVERY_RESTORED_FRAME = 1 << 28, DISCOVERY_RESTORED_SP = 1 << 29;
 // record has a packed index/kind/flags word followed by a signed branch
 // displacement. Retry just the current batch on engine failure. All sets,
 // budgets and open instruction windows stay with this request.
-function* functionDiscoveryBatches(bridge, block, count, evidence) {
+function* functionDiscoveryBatches(bridge, block, count, evidence, autoWasm = false) {
   const limit = bridge?.wasmArm64FunctionDiscovery && bridge.DISCOVERY_SCAN_WORDS > 0
     ? bridge.DISCOVERY_SCAN_WORDS : 0;
   for (let base = 0; base < count;) {
     const end = limit ? Math.min(count, base + limit) : count;
     const events = limit ? bridge.wasmArm64FunctionDiscovery(block.subarray(base * 4, end * 4), evidence) : null;
+    if (!events && autoWasm) throw new Error('AUTO_WASM_REQUIRED: function_discovery');
     yield { base, events, length: events ? events.length / 2 : end - base };
     base = end;
   }
@@ -1651,7 +1713,7 @@ function* functionDiscoveryBatches(bridge, block, count, evidence) {
 
 // Keep source positions, not just addresses. A gap terminates a vtable
 // or adjacent image-offset run, even when it crosses a WASM batch.
-function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, format = 0) {
+function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, format = 0, autoWasm = false) {
   const stride = kind === 0 ? 8 : 4;
   const size = bytes.byteLength - bytes.byteLength % stride;
   const chunk = bridge?.wasmArm64FunctionMetadata && bridge.DISCOVERY_SCAN_WORDS >= 2
@@ -1660,6 +1722,7 @@ function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, forma
     const end = chunk ? Math.min(size, base + chunk) : size;
     const offsets = chunk ? bridge.wasmArm64FunctionMetadata(bytes.subarray(base, end),
       field + BigInt(base), image, lo, hi, kind, Number(format)) : null;
+    if (!offsets && autoWasm) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_metadata'), { code:'AUTO_WASM_REQUIRED' });
     if (offsets) {
       for (const offset of offsets) yield base + offset;
     } else {
@@ -1669,11 +1732,16 @@ function* functionMetadataSlots(bridge, bytes, field, image, lo, hi, kind, forma
   }
 }
 
-async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope) {
+async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = false }, windowScope) {
   const region = windowScope?.region ?? regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = Math.min(Number(limit) || 400_000, 400_000);
   const total = Number(region.size);
+  // REG-DISCOVERY-OFFSET: the window ABI reserves UINT32_MAX for no
+  // target. Absolute addresses remain 64-bit, including above 4 GiB.
+  if (autoWasm && (region.size < 0n || region.size > 0xffffffffn)) {
+    throw Object.assign(new RangeError('AUTO_WASM_REQUIRED: function_window_extent'), {code:'AUTO_WASM_REQUIRED'});
+  }
   const found = new Set();
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const auxLimit = Math.min(FUNCTION_CANDIDATE_BUDGET, WORKER_BUDGET.functionAuxLimit(cap));
@@ -1701,6 +1769,9 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
   let legacyMetadataReason = null;
   const reqCache = requestId != null ? __metaReadCacheByReq.get(requestKey(epoch ?? currentEpoch, requestId)) : null;
   const validCache = reqCache && reqCache.file === file && reqCache.epoch === currentEpoch ? reqCache : null;
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
+  if (autoWasm && !bridge?.wasmDiscoveryRecords) throw new Error('AUTO_WASM_REQUIRED: discovery_records');
+  const native = autoWasm ? bridge : null;
   if (unwind && imageBase != null && unwind.size < BigInt(16 * 1024 * 1024)) {
     try {
       const buf = await readMetadataRange(unwind.fileOffset, Number(unwind.size), requestId, epoch);
@@ -1709,7 +1780,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
         const unwindKey = `${unwind.fileOffset}:${unwind.size}:${imageBase}:${remaining}`;
         let unwindStarts = validCache?.unwind?.get(unwindKey);
         if (!unwindStarts) {
-          unwindStarts = MachO.parseUnwindStarts(buf, imageBase, { maxResults: remaining, maxWork: remaining, shouldCancel: () => cancelled(requestId, epoch) });
+          unwindStarts = MachO.parseUnwindStarts(buf, imageBase, { records:native && ((...args)=>discoveryRecords(native,...args)), maxResults: remaining, maxWork: remaining, shouldCancel: () => cancelled(requestId, epoch) });
           if (validCache && unwindStarts.truncationReason !== 'cancelled') {
             validCache.unwind.set(unwindKey, unwindStarts);
           }
@@ -1719,27 +1790,27 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
       }
       await yieldToQueue();
       if (cancelled(requestId, epoch)) return { starts: new BigUint64Array(0), cancelled: true };
-    } catch { /* 読めなければ推測だけで進む */ }
+    } catch (error) { if (error?.code==='AUTO_WASM_REQUIRED') throw error; /* 読めなければ推測だけで進む */ }
   }
 
 
   /* Objective-C method-list IMPs are exact metadata evidence independent of
      LC_FUNCTION_STARTS. They are especially important for tiny accessors that
      are never reached by a direct BL. */
-  const methodStarts = await objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch);
+  const methodStarts = await objcMethodImplementationStarts(slice, lo, hi, imageBase, requestId, epoch, native);
   for (const a of methodStarts) {
     if (found.size >= cap) break;
     found.add(a);
   }
   if (methodStarts.truncated) { legacyMetadataTruncated = true; legacyMetadataReason = 'objc-methodlist-' + (methodStarts.truncationReason || 'truncated'); }
 
-  const initStarts = await initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch);
+  const initStarts = await initializerFunctionStarts(slice, lo, hi, imageBase, requestId, epoch, native);
   for (const a of initStarts) {
     if (found.size >= cap) break;
     found.add(a);
   }
   if (initStarts.truncated) { legacyMetadataTruncated = true; legacyMetadataReason ||= 'legacy-init-' + (initStarts.truncationReason || 'truncated'); }
-  const swiftStarts = await swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch);
+  const swiftStarts = await swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch, native);
   for (const a of swiftStarts) {
     if (found.size >= cap) break;
     found.add(a);
@@ -1760,7 +1831,6 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
    * internal labels.  Keep them separate until instruction-level evidence has
    * had a chance to confirm them.
    */
-  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
   const dataCandidates = new Set();
   if (slice && imageBase != null) {
     if (validCache && validCache.dataPointers != null) {
@@ -1777,12 +1847,12 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
         try {
           const buf = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch);
           const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0, slice.info?.pointerFormat)) {
+          for (const p of functionMetadataSlots(bridge, buf, 0n, imageBase, lo, hi, 0, slice.info?.pointerFormat, autoWasm)) {
             const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase, slice.info?.pointerFormat ?? null);
             if (t == null || t < lo || t >= hi || (t & 3n)) continue;
             if (dataCandidates.size < cap) addAux(dataCandidates, t);
           }
-        } catch { /* 読めない区画は飛ばす */ }
+        } catch (error) { if (error?.code === 'AUTO_WASM_REQUIRED') throw error; /* 読めない区画は飛ばす */ }
         if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
       }
     }
@@ -1793,6 +1863,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
   let prevWasRet = false;
   let prevKind = null;
   let prevWord = null;
+  let prevDirect=false,prevIndirect=false;
   let prevWasNoreturnCall = false;
 
   /*
@@ -1834,7 +1905,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
     if (blk.length < 4) break;
     const words = Math.floor(blk.length / 4);
     const dv = new DataView(blk.buffer, blk.byteOffset, words * 4);
-    for (const { base, events, length } of functionDiscoveryBatches(bridge, blk, words, false)) {
+    for (const { base, events, length } of functionDiscoveryBatches(bridge, blk, words, false, autoWasm)) {
       if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
       for (let row = 0; row < length; row++) {
         const header = events ? events[row * 2] : 0;
@@ -1844,8 +1915,11 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
         const currentKind = events ? (header >>> 16) & 255 : Words.classifyWord(w);
         const prologue = events ? !!(header & DISCOVERY_PROLOGUE) : looksLikePrologue(w);
 
-        if (prevWord != null && Words.isBr(prevWord) && dataCandidates.has(pc) &&
-            !prologue && !Words.isBranchImm(w) && !Words.isRet(w)) {
+        const isDirect=autoWasm?!!(header&(1<<26)):Words.isBranchImm(w);
+        const isIndirect=autoWasm?!!(header&(1<<27)):Words.isBr(w);
+        const isReturn=autoWasm?!!(header&(1<<28)):Words.isRet(w);
+        const delta=autoWasm && isDirect?events[row*2+1]:null;
+        if (prevIndirect && dataCandidates.has(pc) && !prologue && !isDirect && !isReturn) {
           addAux(indirectFallthroughData, pc);
         }
 
@@ -1853,16 +1927,16 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
         for (let q = pendingWindows.length - 1; q >= 0; q--) {
           const c = pendingWindows[q];
           const d = pc - c.addr;
-          if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; }
-          else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; pendingWindows.splice(q, 1); }
+          if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; c.nextDelta=delta; }
+          else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; c.thirdDelta=delta; pendingWindows.splice(q, 1); }
           else if (d > 8n) pendingWindows.splice(q, 1);
         }
 
         if (prevWasEnd && prologue && found.size < cap) found.add(pc);
         if (prevWasRet) beginWindow(postRet, pc, w, currentKind);
-        else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBranchImm(prevWord)) {
+        else if (prevKind === Words.KIND.BRANCH && prevDirect) {
           beginWindow(postBranch, pc, w, currentKind);
-        } else if (prevKind === Words.KIND.BRANCH && prevWord != null && Words.isBr(prevWord)) {
+        } else if (prevKind === Words.KIND.BRANCH && prevIndirect) {
           beginWindow(postIndirectBranch, pc, w, currentKind);
         } else if (prevKind === Words.KIND.TRAP) {
           beginWindow(postTrap, pc, w, currentKind);
@@ -1871,24 +1945,24 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
           if (reserveAux()) postNoreturn.push(pc);
         }
 
-        if (Words.isCondBranch(w)) {
+        if (autoWasm?currentKind===Words.KIND.CONDBR:Words.isCondBranch(w)) {
           const t = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.condBranchTarget(w, pc);
           if (t != null && t >= lo && t < hi) addAux(conditionalTargets, t);
         }
 
-        if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
+        if (isDirect && !relocatedBranchSites?.has(pc)) {
           const t = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.branchImm26(w, pc);
           if (t != null && t >= lo && t < hi) addAux(directBranchTargets, t);
         }
 
         // bl の飛び先
         let callTarget = null;
-        if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
+        if ((autoWasm?currentKind===Words.KIND.CALL:Words.isCallImm(w)) && !relocatedBranchSites?.has(pc)) {
           callTarget = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.branchImm26(w, pc);
           if (callTarget != null && callTarget >= lo && callTarget < hi && found.size < cap) found.add(callTarget);
         }
 
-        prevWasRet = Words.isRet(w);
+        prevWasRet=isReturn; prevDirect=isDirect; prevIndirect=isIndirect;
         prevWasEnd = events ? !!(header & DISCOVERY_TERMINAL) : Words.looksLikeEnd(w) || Words.isBr(w) || currentKind === Words.KIND.TRAP;
         prevWasNoreturnCall = callTarget != null && noreturnTargets.has(callTarget);
         prevKind = currentKind;
@@ -1901,6 +1975,57 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
     await maybeYield();
   }
 
+  let starts;
+  if (autoWasm) {
+    const addWindows=(source,mode)=>{
+      const cohort=dataCandidates.size, falls=indirectFallthroughData.size;
+      const rows=new Uint32Array(8*Math.min(source.length,32768));
+      for (let base=0;base<source.length && found.size<cap;base+=32768) {
+        const n=Math.min(source.length-base,32768);
+        for (let i=0;i<n;++i) {
+          const c=source[base+i],a=c.addr??c,j=i*8;
+          rows[j]=+conditionalTargets.has(a) | (+directBranchTargets.has(a)<<1) |
+            (+indirectFallthroughData.has(a)<<4) | (+found.has(a)<<5);
+          rows[j+1]=c.word; rows[j+2]=c.nextWord; rows[j+3]=c.thirdWord;
+          rows[j+4]=(c.kind??255) | ((c.nextKind??255)<<8) | ((c.thirdKind??255)<<16);
+          rows[j+5]=Number(a-lo);
+          rows[j+6]=rows[j+7]=0xffffffff;
+          if (mode===3) {
+            for (let s=0;s<2;++s) {
+              const delta=s?c.thirdDelta:c.nextDelta;
+              if (delta==null) continue;
+              const pc=a+BigInt(4+s*4);
+              if (relocatedBranchSites?.has(pc)) continue;
+              const target=BigInt.asUintN(64,pc+BigInt(delta));
+              rows[j]|=(+found.has(target) | +dataCandidates.has(target))<<(2+s);
+              if (target>=lo && target<hi) rows[j+6+s]=Number(target-lo);
+            }
+          } else if (mode===5) rows[j]|=(+found.has(a+4n) | +dataCandidates.has(a+4n))<<6;
+        }
+        const result=bridge.wasmDiscoveryDecisions?.(rows.subarray(0,n*8),22,n,mode,cohort,falls);
+        if (!result) throw new Error('AUTO_WASM_REQUIRED: function_windows');
+        for (let i=0;i<n && found.size<cap;++i) if (result[i]) {
+          const c=source[base+i];
+          found.add(c.addr??c);
+        }
+      }
+    };
+    addWindows(postRet,0);
+    addWindows(postIndirectBranch,1);
+    addWindows(postTrap,2);
+    addWindows(postBranch,3);
+    addWindows(postNoreturn,4);
+    let previous;
+    do { previous=found.size; addWindows(postBranch,5); } while (previous!==found.size && found.size<cap);
+    addWindows(Array.from(dataCandidates),6);
+    if (found.size) {
+      const data=new Uint32Array(4*found.size);
+      new BigUint64Array(data.buffer).set(Array.from(found));
+      const sorted=bridge.wasmDiscoveryDecisions?.(data,20,found.size);
+      if (!sorted) throw new Error('AUTO_WASM_REQUIRED: function_order');
+      starts=new BigUint64Array(sorted.buffer,sorted.byteOffset,found.size).slice();
+    } else starts=new BigUint64Array();
+  } else {
   const isBlocked = (c) => conditionalTargets.has(c.addr) || directBranchTargets.has(c.addr);
   const rdOf = (w) => w == null ? -1 : (w & 0x1f);
   const rnOf = (w) => w == null ? -1 : ((w >>> 5) & 0x1f);
@@ -2170,8 +2295,9 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
   }
 
   const list = Array.from(found).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const starts = new BigUint64Array(list.length);
+  starts = new BigUint64Array(list.length);
   for (let i = 0; i < list.length; i++) starts[i] = list[i];
+  }
   const startCapHit = found.size >= cap;
   const capped = startCapHit || candidateBudgetHit || unwindMetadataTruncated || swiftMetadataTruncated || legacyMetadataTruncated;
   const truncationReason = candidateBudgetHit ? 'candidate-memory-budget' : startCapHit ? 'function-start-cap-reached' : unwindMetadataReason || swiftMetadataReason || legacyMetadataReason;
@@ -2180,7 +2306,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }, windowScope
     completeness: {
       complete: !capped,
       reason: truncationReason,
-      discovered: list.length,
+      discovered: starts.length,
       cap,
       addressRange: { regionId, vmAddr: region.vmAddr, size: region.size, complete: !capped },
     },
@@ -2210,7 +2336,7 @@ function functionStartsForRegion(region) {
  *
  * Capstone は通さない。逆アセンブルより桁違いに速いので、数十 MB でも一気に走る。
  */
-async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit }, region = regions.get(regionId), entryKills = null, programRanges = null) {
+async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, kindLimit, autoWasm = false }, region = regions.get(regionId), entryKills = null, programRanges = null) {
   if (!region) throw new Error('Unknown region.');
   const total = Number(region.size);
   const words = Math.floor(total / 4);
@@ -2289,6 +2415,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
 
   let index = 0;
   let pos = 0;
+  if (autoWasm && words && !wasmSession) throw new Error('AUTO_WASM_REQUIRED: program_scan');
   let wasmFailed = false;
   let wasmFallbackReason = null;
 
@@ -2382,6 +2509,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
             },
           );
         } catch (err) {
+          if (autoWasm) throw new Error('AUTO_WASM_REQUIRED: program_scan', { cause:err });
           wasmFailed = true;
           wasmFallbackReason = errText(err);
           try {
@@ -3263,7 +3391,7 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
   return out;
 }
 
-async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch }) {
+async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch, autoWasm = false }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const minLen = Math.max(2, Number(min) || STRINGS_MIN);
@@ -3271,6 +3399,20 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
   const regionBytes = Number(region.size);
   const rawMaxBytes = maxBytes == null ? regionBytes : Number(maxBytes);
   const total = Math.min(regionBytes, Math.max(0, Number.isFinite(rawMaxBytes) ? rawMaxBytes : regionBytes));
+  const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
+  const native = Number.isSafeInteger(total) && await bridge?.wasmScanWorkerStrings?.({
+    vmAddr:region.vmAddr, total:BigInt(total), blockSize:SCAN_BLOCK, min:minLen, cap, utf16,
+    read:(off, size) => readRange(region.fileOffset + off, size),
+    cancelled:() => cancelled(requestId, epoch),
+    progress:(done, hits) => scanProgress(requestId, epoch, done, total, hits),
+    yieldTask:yieldToQueue,
+  });
+  if (native) return native.cancelled ? native : {
+    results:native.results, cancelled:false, capped:native.capped,
+    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    scannedBytes:native.scannedBytes, complete:native.scannedBytes >= regionBytes && !native.capped,
+  };
+  if (autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
   const out = [];
   let pos = 0;                 // 次に読むファイル内の位置（region 先頭から）
   let runStart = -1;           // いま伸びている文字列の先頭
