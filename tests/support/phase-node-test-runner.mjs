@@ -50,9 +50,19 @@ export function phaseTestConcurrency(env = process.env, availableParallelism = o
   return Math.max(1, Math.min(4, available - 1));
 }
 
+// REG-PHASE-PROOF-DEADLINE: under parallel CPU load these proof queries
+// returned "deadline" instead of a verdict. Keep their real production
+// deadlines, and run them serially with the other timing-sensitive files.
+const DEADLINE_PROOFS = new Set([
+  "phase8/substrate/generator-audit.test.mjs",
+  "phase8/substrate/proof-target-decisions.test.mjs",
+  "phase9/verify/local-closure-review.test.mjs",
+]);
+
 export function isExclusivePhaseTest(file, { root }) {
   const relative = path.relative(root, file).replaceAll("\\", "/");
-  return relative.startsWith("performance/")
+  return DEADLINE_PROOFS.has(`${path.basename(root)}/${relative}`)
+    || relative.startsWith("performance/")
     || relative.includes("/performance/")
     || relative.startsWith("verifier/")
     || relative.includes("/verifier/")
