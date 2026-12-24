@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-24T19:11:43.000Z",
-  "baseCommit": "e25eb374b65c",
+  "generatedAt": "2026-12-24T23:24:18.000Z",
+  "baseCommit": "33483f263435",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "4a6cd3d9894e89afa7374458f776f71d90d2eca441525f14d20259255828ecb4",
+    "sourceFingerprint": "f8a7f5de51ab70264a3df6cd8849c23457ad2134c671b13eabed4c3716e1f85c",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "3d0dc044c6100fa04579b5c80ba8368965a8227d",
-      "js/core/hex-engine-wasm.js": "bb3201d13dff7486bc2897ad3773098e9f691032",
-      "userscript/hex.user.template.js": "76aabf15c6283ef0fe71dc7ac85af4aed753ea62",
-      "userscript/release-version.json": "8d0a519254c208b30e49d7012f2bafa51bba920f"
+      "wasm/hex_engine.wasm": "28de801947ef9a4f6491100c527fee890068eaf4",
+      "js/core/hex-engine-wasm.js": "8cfc08dc4a238af07472c3df11c806b9b1990755",
+      "userscript/hex.user.template.js": "738601e4738b29aecc476c9bfa06ea649d202a70",
+      "userscript/release-version.json": "c88c50b9fd8b5087c88502ab318db8cd044ebacf"
     }
   },
   "summary": {
     "totalFiles": 1271,
-    "totalLines": 619431,
-    "totalFunctions": 16414,
+    "totalLines": 619637,
+    "totalFunctions": 16420,
     "totalClasses": 320,
     "totalConstants": 7797,
-    "totalExports": 7557,
+    "totalExports": 7562,
     "totalGlobals": 244,
     "parseErrors": 0,
     "byGroup": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 116,
-        "lines": 100322,
-        "functions": 2289,
+        "lines": 100308,
+        "functions": 2288,
         "classes": 25
       },
       "agent": {
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 250,
-        "lines": 118189,
-        "functions": 2769,
+        "lines": 118234,
+        "functions": 2770,
         "classes": 60
       },
       "apple": {
@@ -102,7 +102,7 @@
       },
       "core": {
         "files": 61,
-        "lines": 24887,
+        "lines": 24888,
         "functions": 590,
         "classes": 26
       },
@@ -114,8 +114,8 @@
       },
       "decompiler": {
         "files": 109,
-        "lines": 110016,
-        "functions": 2380,
+        "lines": 110190,
+        "functions": 2386,
         "classes": 11
       },
       "diff": {
@@ -6966,7 +6966,7 @@
       "path": "js/analysis/auto-structure-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 667,
+      "lines": 712,
       "dependencies": [
         "js/core/wasm-auto-batch.js"
       ],
@@ -6991,6 +6991,7 @@
         "readCallees",
         "expand",
         "clusters",
+        "constSections",
         "starterBatch",
         "globalReferenceBatches",
         "referenceWindow"
@@ -17964,7 +17965,7 @@
       "path": "js/auto.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 760,
+      "lines": 721,
       "dependencies": [
         "js/analysis/cxx/rtti-goal-seeder.js",
         "js/analysis/resumable-analysis.js",
@@ -17978,8 +17979,6 @@
         "js/vendors.js"
       ],
       "functions": [
-        "toSafeNonNegInt",
-        "extractConstDataSectionsFromImage",
         "lowerBoundBig",
         "fairFunctionList",
         "fallbackFunctionEnd",
@@ -23694,7 +23693,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 11022,
+      "lines": 11023,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -25437,7 +25436,7 @@
       "path": "js/decompile.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1056,
+      "lines": 1081,
       "dependencies": [
         "js/analysis/arm64-simd-conversion-publication.js",
         "js/analysis/arm64-wide-return-publication.js",
@@ -25467,6 +25466,7 @@
         "extractArm64Words",
         "extractX86_64Bytes",
         "normalizeStackSlotAliases",
+        "shouldLift",
         "tryWasmDecompile",
         "arm64CodeBreaks",
         "unshownEntryBlocks",
@@ -26470,7 +26470,7 @@
       "path": "js/decompiler/ida-batch-wasm.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 316,
+      "lines": 417,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/wasm-auto-batch.js"
@@ -26484,7 +26484,12 @@
         "readLayouts",
         "insertLayouts",
         "debugLayoutsWasm",
-        "unitPlanWasm"
+        "unitPlanWasm",
+        "liftHintWasm",
+        "loopHintWasm",
+        "typedefIndexWasm",
+        "textHint",
+        "unshownWasm"
       ],
       "classes": [],
       "constants": [
@@ -26498,7 +26503,11 @@
         "cleanupBatchWasm",
         "mergeLayoutsWasm",
         "debugLayoutsWasm",
-        "unitPlanWasm"
+        "unitPlanWasm",
+        "liftHintWasm",
+        "loopHintWasm",
+        "typedefIndexWasm",
+        "unshownWasm"
       ],
       "globals": [],
       "migrationStatus": "pending",
@@ -27551,7 +27560,7 @@
       "path": "js/decompiler/ida-reexecutable.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1629,
+      "lines": 1641,
       "dependencies": [
         "js/core/wasm-auto-batch.js",
         "js/decompiler/ida-batch-wasm.js",
@@ -27987,11 +27996,13 @@
       "path": "js/decompiler/ida-style-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 995,
+      "lines": 999,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js",
+        "js/core/wasm-auto-batch.js",
         "js/core/wasm-scratch.js",
+        "js/decompiler/ida-batch-wasm.js",
         "js/decompiler/ida-style-lines.js"
       ],
       "functions": [
@@ -28077,7 +28088,7 @@
       "path": "js/decompiler/ida-style.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 17558,
+      "lines": 17562,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/wasm-auto-batch.js",
@@ -32431,8 +32442,11 @@
       "path": "js/decompiler/wasm-user-overlay.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1814,
-      "dependencies": [],
+      "lines": 1867,
+      "dependencies": [
+        "js/core/wasm-auto-batch.js",
+        "js/names.js"
+      ],
       "functions": [
         "matchSignatureLine",
         "toBigIntSafe",
@@ -32448,6 +32462,7 @@
         "hasActiveCxxEvidence",
         "hasOverlayWork",
         "iterateKeyValue",
+        "nativeOverlayOptions",
         "buildNotesIndex",
         "callStoreMethod",
         "lookupName",
@@ -32504,6 +32519,7 @@
       ],
       "exports": [
         "hasOverlayWork",
+        "nativeOverlayOptions",
         "scanLineCodeState",
         "applyWasmUserOverlay"
       ],
