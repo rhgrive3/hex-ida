@@ -8,6 +8,7 @@ on:
       - 'js/ai/**'
       - 'js/core/identity/**'
       - 'js/core/hex-engine-bridge.js'
+      - 'js/core/worker-strings-wasm.js'
       - 'js/core/standard-c-headers.js'
       - 'js/core/bridge-hexsig.js'
       - 'js/core/bridge-swift.js'
