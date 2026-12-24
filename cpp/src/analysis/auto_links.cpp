@@ -49,6 +49,7 @@ uint32_t writes(uint32_t w, const hex::arm64::MemOp& mem) {
     const bool writeback = mem.idx_mode == 1 || mem.idx_mode == 3;
     return (writeback ? 1u << rn : 0u) | (!mem.is_float && !mem.is_store ? 1u << rd : 0u);
   }
+  if (hex::arm64::is_ldapr_post_index(w)) return hex::arm64::gp_write_reg_mask(w);
   if (hex::arm64::is_ldapr_insn(w) ||
       (hex::arm64::is_ldapur_stlur_insn(w) && ((w >> 22) & 3u)) ||
       ((w & 0x7fa00000u) == 0x13800000u && (w >> 31) == ((w >> 22) & 1u))) return 1u << rd;

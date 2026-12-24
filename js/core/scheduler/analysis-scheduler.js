@@ -413,7 +413,9 @@ export class AnalysisScheduler {
       }
       let verdict;
       try {
-        verdict=await request.validate(validationPayload,validationRecord,{signal:controller.signal});
+        // Coalesced consumers also validate fresh publications. A validation
+        // callback cannot infer cache reuse merely from being a consumer.
+        verdict=await request.validate(validationPayload,validationRecord,{signal:controller.signal,reused:result.reused===true});
       } catch (error) {
         if (controller.signal.aborted) {
           this.metrics.cancelledConsumers++;

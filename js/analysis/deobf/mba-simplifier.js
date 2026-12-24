@@ -410,7 +410,9 @@ export function verifyMbaEquiv(origDag, candDag, opts = {}) {
     }
   }
 
-  if (opts.strictProof !== false && !layer1TheoremProved && !sameExpr(origDag, candDag)) {
+  const structurallyEqual = sameExpr(origDag, candDag);
+  const formallyProved = layer1TheoremProved || structurallyEqual;
+  if (opts.strictProof !== false && !formallyProved) {
     return { proved: false, failedLayer: 2, reason: 'nonlinear_unprovable_rejected' };
   }
 
@@ -425,9 +427,12 @@ export function verifyMbaEquiv(origDag, candDag, opts = {}) {
   }
 
   return {
-    proved: true,
+    proved: formallyProved,
+    ...(formallyProved ? {} : { reason: 'empirical_only_not_proved' }),
+    empiricalChecksPassed: true,
     failedLayer: 0,
     layer1LinearTheorem: layer1TheoremProved,
+    structurallyEqual,
     layer2BasisTuples: l2Tested,
     layer3SplitMixTuples: 256,
   };

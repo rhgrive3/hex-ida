@@ -28,6 +28,11 @@ async function loadPlaywright() {
 
 function serve() {
   const server = http.createServer((req, res) => {
+    if (req.url === '/audit-a11y-components') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><link rel="stylesheet" href="/css/app.css"><link rel="stylesheet" href="/css/ux.css"></head><body><div id="overlays"></div></body></html>');
+      return;
+    }
     const rel = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html';
     const file = path.resolve(ROOT, rel);
     if ((!file.startsWith(ROOT + path.sep) && file !== path.join(ROOT, 'index.html')) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
@@ -156,14 +161,16 @@ async function focusTrapAudit(page) {
   await page.evaluate(async () => {
     const { Sheet } = await import('/js/ui.js');
     const sheet = new Sheet('Focus audit');
+    sheet.root.style.transform = 'none'; // Fixed descendants use the viewport as their containing block.
     const a = document.createElement('button'); a.type = 'button'; a.textContent = 'First body action';
-    const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Last body action';
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Last fixed body action';
+    b.style.position = 'fixed';
     sheet.body.append(a, b);
     const focusable = [...sheet.root.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')]
       .filter((node) => node.offsetParent !== null);
     window.__a11ySheet = sheet;
     window.__a11yFirst = focusable[0];
-    window.__a11yLast = focusable[focusable.length - 1];
+    window.__a11yLast = b;
   });
   /*
    * A new Sheet moves focus itself on the next frame. Take focus after that
@@ -182,6 +189,157 @@ async function focusTrapAudit(page) {
   });
 }
 
+async function auditCodeComponents(page, origin) {
+  await page.goto(origin + '/audit-a11y-components');
+  const checks = await page.evaluate(async () => {
+    const { VirtualList } = await import('/js/ui/primitives.js');
+    const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');
+    const createList = () => new VirtualList({
+      items: [1, 2], renderRow(item) { const row = document.createElement('p'); row.textContent = String(item); return row; },
+    });
+    const [first, second] = [createList(), createList()];
+    document.body.append(first.root, second.root);
+    const ids = [...document.querySelectorAll('.ui-virtual-row')].map(node => node.id);
+    const unique = ids.length === 4 && new Set(ids).size === ids.length;
+    for (const list of [first, second]) { list.dispose(); list.root.remove(); }
+
+    const servedIndex = await (await fetch('/index.html')).text();
+    const mainLandmark = !!new DOMParser().parseFromString(servedIndex, 'text/html').querySelector('main.viewwrap');
+    const viewport = document.createElement('div');
+    viewport.className = 'viewport';
+    viewport.tabIndex = 0;
+    document.body.append(viewport);
+    viewport.focus();
+    const focusRing = getComputedStyle(viewport).outlineStyle !== 'none';
+    viewport.remove();
+
+    const pane = createAssemblyPane({
+      text: (_ja, en) => en,
+      load: async () => [
+        { address: 0x1000n, mnemonic: 'b', operands: '0x1004', branchTarget: 0x1004n },
+        { address: 0x1004n, mnemonic: 'ret' },
+      ],
+      nameAt: () => null, onSelect() {}, onOpenCode() {}, onOpenTarget() {}, onClose() {},
+    });
+    pane.root.style.display = 'block';
+    pane.root.style.width = '300px';
+    document.body.append(pane.root);
+    window.__auditAssembly = pane;
+    return { unique, mainLandmark, focusRing };
+  });
+  check('Virtual list row IDs are unique across two simultaneous lists', checks.unique);
+  check('Legacy viewport belongs to the main landmark', checks.mainLandmark);
+  check('Legacy viewport shows a keyboard focus ring', checks.focusRing);
+  await page.locator('.ui-asm-row').first().waitFor();
+  const assembly = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll('.ui-asm-row')];
+    let markHandled = true;
+    try { window.__auditAssembly.mark(['invalid-address', '0x1000']); } catch { markHandled = false; }
+    const jump = rows[0].querySelector('button.asm-target');
+    jump.focus();
+    jump.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    return {
+      focusMoved: document.activeElement === rows[1],
+      separateRole: jump.tagName === 'BUTTON' && !jump.parentElement.closest('[role="button"]'),
+      parsed: markHandled && rows[0].classList.contains('selected'),
+    };
+  });
+  check('Assembly nested jump preserves separate native button semantics', assembly.separateRole);
+  check('Assembly Down from jump moves focus to next instruction', assembly.focusMoved);
+  check('Assembly accepts hexadecimal marking and skips malformed addresses', assembly.parsed);
+
+  await page.evaluate(async () => {
+    const { createFunctionSidebar } = await import('/js/ui/function-sidebar.js');
+    document.documentElement.classList.add('product-ui-ready');
+    const sidebar = createFunctionSidebar({
+      app: { prefs: {} }, text: (_ja, en) => en, labelOf: (item) => item.name,
+      currentFunction: () => null, open() {}, isBusy: () => false,
+      mount(root) { root.style.cssText = 'position:fixed;display:flex;flex-direction:column;width:240px;height:250px'; document.body.append(root); },
+      query: async () => Array.from({ length: 140 }, (_, i) => ({ addr: BigInt(0x1000 + i * 4), name: 'function-' + i })),
+    });
+    window.__auditSidebar = sidebar;
+    sidebar.setVisible(true);
+  });
+  await page.locator('.ui-function-list-row').first().waitFor();
+  // G-04: both production callers use index 0 in the same document.
+  const realCallersUnique = await page.evaluate(() => {
+    const zeroRow = '[data-virtual-index="0"]';
+    const assemblyZero = window.__auditAssembly.root.querySelector(zeroRow);
+    const sidebarZero = window.__auditSidebar.root.querySelector(zeroRow);
+    return !!assemblyZero?.id && !!sidebarZero?.id && assemblyZero.id !== sidebarZero.id
+      && document.getElementById(assemblyZero.id) === assemblyZero
+      && document.getElementById(sidebarZero.id) === sidebarZero;
+  });
+  check('Assembly and Functions can both own VirtualList index zero', realCallersUnique);
+  await page.evaluate(() => { window.__auditAssembly.destroy(); window.__auditAssembly.root.remove(); delete window.__auditAssembly; });
+  await page.evaluate(() => {
+    const scroller = window.__auditSidebar.root.querySelector('.ui-virtual-list');
+    scroller.style.height = '120px';
+    scroller.scrollTop = 1500;
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+  await page.waitForFunction(() => document.querySelector('.ui-function-list-row')?.textContent !== 'function-0', null, { timeout: 5000 });
+  const sidebarFocus = await page.evaluate(() => {
+    const { root } = window.__auditSidebar;
+    const input = root.querySelector('input');
+    const scroller = root.querySelector('.ui-virtual-list');
+    const viewport = scroller.getBoundingClientRect();
+    const visible = [...root.querySelectorAll('.ui-function-list-row')]
+      .find((row) => row.getBoundingClientRect().bottom > viewport.top);
+    const hasOverscan = visible && visible !== root.querySelector('.ui-function-list-row');
+    const top = scroller.scrollTop;
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    const passed = hasOverscan && document.activeElement === visible && top === scroller.scrollTop;
+    window.__auditSidebar.destroy();
+    delete window.__auditSidebar;
+    document.documentElement.classList.remove('product-ui-ready');
+    return passed;
+  });
+  check('Function filter Down focuses its first visible row without scrolling to overscan', sidebarFocus);
+
+  await page.evaluate(async () => {
+    const { createManualRecoveryPopoverController, renderManualRecoveryPopover } = await import('/js/ui/manual-recovery-popover.js');
+    const { createTypeEditPopoverController, renderTypeEditPopover } = await import('/js/ui/type-edit-popover.js');
+    const opener = document.createElement('button');
+    opener.id = 'audit-popover-opener';
+    opener.textContent = 'Open audit dialog';
+    document.body.append(opener);
+    opener.focus();
+    const recovery = createManualRecoveryPopoverController({ arch: 'arm64' });
+    recovery.open('segment');
+    const view = renderManualRecoveryPopover(recovery, { document, container: document.body });
+    const activeAtOpen = view.element.contains(document.activeElement);
+    const first = view.element.querySelector('[data-tab="segment"]');
+    first.focus();
+    first.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    const next = view.element.querySelector('[data-tab="chunk"]');
+    const panel = document.getElementById(next.getAttribute('aria-controls'));
+    const recoveryModal = view.element.getAttribute('aria-modal') === 'true';
+    const recoveryTabs = view.element.querySelector('[role="tablist"]')?.contains(next)
+      && next.getAttribute('role') === 'tab' && next.getAttribute('aria-selected') === 'true'
+      && next.tabIndex === 0 && first.tabIndex === -1 && document.activeElement === next
+      && panel?.getAttribute('role') === 'tabpanel' && panel.getAttribute('aria-labelledby') === next.id;
+    view.element.querySelector('.hex-popover-close').click();
+    const recoveryRestored = document.activeElement === opener;
+    opener.focus();
+    const type = createTypeEditPopoverController();
+    type.openForTarget({ kind: 'local', va: '0x1000', name: 'value', varKey: 'a', currentType: 'int64_t' });
+    const editor = renderTypeEditPopover(type, { document, container: document.body });
+    const typeModal = editor.element.getAttribute('aria-modal') === 'true' && editor.element.contains(document.activeElement);
+    editor.element.querySelector('.hex-popover-close').click();
+    const typeRestored = document.activeElement === opener;
+    opener.remove();
+    window.__auditPopovers = { activeAtOpen, recoveryModal, recoveryTabs, recoveryRestored, typeModal, typeRestored };
+  });
+  const popovers = await page.evaluate(() => { const value = window.__auditPopovers; delete window.__auditPopovers; return value; });
+  check('Manual recovery opens modally and moves focus inside', popovers.recoveryModal && popovers.activeAtOpen);
+  check('Manual recovery arrow key changes the single selected tab and controls its panel', popovers.recoveryTabs);
+  check('Manual recovery closing restores its opener', popovers.recoveryRestored);
+  check('Type editor opens modally and returns focus to its opener', popovers.typeModal && popovers.typeRestored);
+  await focusTrapAudit(page);
+}
+
 async function main() {
   const pw = await loadPlaywright();
   if (!pw) {
@@ -191,9 +349,12 @@ async function main() {
   }
   const server = await serve();
   const baseUrl = `http://127.0.0.1:${server.address().port}/index.html`;
-  const browser = await pw.chromium.launch({ args: ['--no-sandbox'] });
+  const browser = await pw.chromium.launch({
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    ...(process.env.HEX_A11Y_CHROMIUM ? { executablePath: process.env.HEX_A11Y_CHROMIUM } : {}),
+  });
   try {
-    for (const [label, viewport] of [['phone', { width: 393, height: 852 }], ['desktop', { width: 1440, height: 900 }]]) {
+    if (!process.env.HEX_A11Y_COMPONENTS_ONLY) for (const [label, viewport] of [['phone', { width: 393, height: 852 }], ['desktop', { width: 1440, height: 900 }]]) {
       const context = await browser.newContext({ viewport, locale: 'ja-JP', hasTouch: label === 'phone', isMobile: label === 'phone' });
       const page = await context.newPage();
       await page.goto(baseUrl, { waitUntil: 'load', timeout: 60000 });
@@ -215,6 +376,9 @@ async function main() {
       }
       await context.close();
     }
+    const context = await browser.newContext({ viewport: { width: 1200, height: 800 }, locale: 'en-US' });
+    try { await auditCodeComponents(await context.newPage(), new URL(baseUrl).origin); }
+    finally { await context.close(); }
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));

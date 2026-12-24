@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -44,7 +44,7 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -74,6 +74,8 @@ jobs:
 
       - name: WO-2 quality gates (G-REGISTERED, G-STRENGTH, G-ORDER, G-EVIDENCE, G-SILENT)
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PR_TITLE: ${{ github.event.pull_request.title || '' }}
           PR_BODY: ${{ github.event.pull_request.body || '' }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
@@ -82,10 +84,10 @@ jobs:
         run: |
           node tools/validation/test-registry-check.mjs
           node tools/validation/runtime-size-gate.mjs
-          if [ "${{ github.event_name }}" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "${{ github.event.pull_request.base.sha || '' }}"; fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then node tools/validation/generated-output-policy.mjs --check-pr --base "$PR_BASE_SHA"; fi
           node --test tests/validation/runtime-size-gate.test.mjs
-          node tools/validation/assert-strength.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
-          node tools/validation/phase-order.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
+          node tools/validation/assert-strength.mjs --base "$PR_BASE_SHA"
+          node tools/validation/phase-order.mjs --base "$PR_BASE_SHA"
           node tools/validation/prove-wo2-gates-fail-closed.mjs
           if [ -n "${GH_TOKEN:-}" ]; then
             node tools/validation/ledger-evidence.mjs
@@ -98,8 +100,8 @@ jobs:
             node tools/validation/ledger-evidence.mjs --offline
           fi
           node tools/validation/silent-catch-owners.mjs
-          node tools/validation/golden-rebaseline-gate.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
-          if [ -f docs/generated/facts.json ] && { [ "${{ github.event_name }}" != "pull_request" ] || echo ",$PR_LABELS," | grep -q ",generated-train,"; }; then node tools/docs/gen-facts.mjs --check; fi
+          node tools/validation/golden-rebaseline-gate.mjs --base "$PR_BASE_SHA"
+          if [ -f docs/generated/facts.json ] && { [ "$EVENT_NAME" != "pull_request" ] || echo ",$PR_LABELS," | grep -q ",generated-train,"; }; then node tools/docs/gen-facts.mjs --check; fi
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
 
       # Kept as the last step of the ruleset-required `fast` job so a red main
@@ -124,7 +126,7 @@ jobs:
     outputs:
       rebuilt: ${{ steps.detect.outputs.rebuild }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -158,7 +160,7 @@ jobs:
           else
             echo 'rebuild=false' >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.detect.outputs.rebuild == 'true'
         with:
           node-version: '22'
@@ -210,7 +212,7 @@ jobs:
           node tools/docs/gen-facts.mjs
       - name: Upload exact-head registry projection
         if: steps.detect.outputs.rebuild == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: registry-current-source-wasm
           path: |
@@ -240,7 +242,7 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -250,7 +252,7 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -318,7 +320,7 @@ jobs:
           echo "HEX_REGISTRY_SOURCE_ROOT=$source_root" >> "$GITHUB_ENV"
       - name: Restore exact-head ephemeral registry projection
         if: needs.registry-wasm.outputs.rebuilt == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: registry-current-source-wasm
           path: .
@@ -357,7 +359,7 @@ jobs:
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
       - name: Upload registry summary
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: registry-pr-fast-${{ matrix.shard }}
           path: |
@@ -387,7 +389,7 @@ jobs:
       group: cross-binary-accuracy-pr-dispatch-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0

@@ -322,6 +322,14 @@ class Cursor {
     return result;
   }
 
+  abbrevCode() {
+    // DWARF abbreviation codes are ULEB128. Keep the declaration and DIE
+    // lookup keys exact, including adjacent values above Number.MAX_SAFE_INTEGER.
+    const code = this.uleb();
+    if (code > 0xffffffffffffffffn) throw new RangeError('dwarf-uleb-too-long');
+    return code;
+  }
+
   sleb() {
     let result = 0n;
     let shift = 0n;
@@ -449,8 +457,8 @@ function parseAbbrev(bytes, tableOffset, state = null) {
   try {
     while (!cursor.eof) {
       if (state?.isCancelled?.()) return { table: null, stopReason: 'cancelled' };
-      const code = Number(cursor.uleb());
-      if (code === 0) break;
+      const code = cursor.abbrevCode();
+      if (code === 0n) break;
       if (state) {
         state.declarations += 1;
         if (state.declarations > state.maxDeclarations) return { table: null, stopReason: 'declaration-budget' };
@@ -1121,7 +1129,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       const dieOffset = cursor.offset;
       let code;
       try {
-        code = Number(cursor.uleb());
+        code = cursor.abbrevCode();
       } catch (error) {
         if (isByteBudgetError(error)) {
           diagnostics.push(BYTE_BUDGET_DIAGNOSTIC);
@@ -1131,12 +1139,15 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
         }
         // A DIE header that overruns the unit is the same truncation as an
         // attribute read past the boundary (#1860): fail closed, do not resync.
-        diagnostics.push(`read past unit boundary at 0x${dieOffset.toString(16)}`);
+        const why = error instanceof RangeError && error.message === 'dwarf-uleb-too-long'
+          ? 'malformed DIE abbreviation code'
+          : 'read past unit boundary';
+        diagnostics.push(`${why} at 0x${dieOffset.toString(16)}`);
         complete = false;
         unitComplete = false;
         break;
       }
-      if (code === 0) {
+      if (code === 0n) {
         // DWARF4 §2.3 / v5 §2.3: sibling chains terminate with a null entry.
         // A null entry with no open sibling chain is structure nobody declared,
         // not a no-op (#5244).

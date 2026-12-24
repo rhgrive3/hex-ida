@@ -13,6 +13,12 @@ import { classifyMicrosoftX64Arguments } from '../../../js/targets/abi/microsoft
  * allocation of a fully-described by-value aggregate (x0+x1 became x0). The
  * heuristic now requires token boundaries, so only real pointer spellings
  * match. */
+const AGGREGATE_TYPE_NAMES = [
+  'classification_t','descriptor_t','blocksize_t','object_count_t',
+  // Whole pointer-like tokens are still just tags in explicit aggregates.
+  'struct Block','struct Object',
+];
+
 const AGGREGATE = {
   aggregate:true,
   bits:128,
@@ -37,7 +43,7 @@ test('#6012: identifier substrings must not turn an explicit aggregate into a po
   assert.deepEqual(reference.regs, ['x0','x1']);
   assert.equal(reference.aggregate, true);
   assert.equal(reference.pointer, false);
-  for (const type of ['classification_t','descriptor_t','blocksize_t','object_count_t']) {
+  for (const type of AGGREGATE_TYPE_NAMES) {
     const arg = aapcs64(type);
     assert.deepEqual(
       { location:arg.location, regs:arg.regs, aggregate:arg.aggregate, pointer:arg.pointer },
@@ -51,7 +57,7 @@ test('#6012: same substring discipline holds for the Darwin arm64 classifier', (
   const reference = darwin('value_t');
   assert.deepEqual(reference.regs, ['x0','x1']);
   assert.equal(reference.aggregate, true);
-  for (const type of ['classification_t','descriptor_t','blocksize_t','object_count_t']) {
+  for (const type of AGGREGATE_TYPE_NAMES) {
     const arg = darwin(type);
     assert.deepEqual(arg.regs, reference.regs, `${type} must classify identically to value_t`);
     assert.equal(arg.aggregate, true);
@@ -60,12 +66,15 @@ test('#6012: same substring discipline holds for the Darwin arm64 classifier', (
 });
 
 test('#6012: real pointer spellings still classify as pointers', () => {
-  for (const classify of [aapcs64, darwin]) {
-    const starred = classify('Foo *', { bits:64, bytes:8 });
-    assert.equal(starred.pointer, true);
-    assert.ok(!starred.aggregate, 'pointer declarator wins over the aggregate path');
-    const token = classify('class', { bits:64, bytes:8 });
-    assert.equal(token.pointer, true);
+  for (const classify of [classifyAAPCS64Arguments, classifyDarwinArm64Arguments]) {
+    // Without explicit aggregate metadata, the declaration supplies the pointer evidence.
+    for (const type of ['Foo *','class']) {
+      const arg = classify({ callPrototype:{ args:[{ type, bits:64, bytes:8 }] } }).arguments[0];
+      assert.equal(arg.pointer, true, type);
+      assert.equal(arg.abiClass, 'pointer', type);
+      assert.equal(arg.reg, 'x0', type);
+      assert.equal(arg.aggregate ?? false, false, type);
+    }
   }
 });
 

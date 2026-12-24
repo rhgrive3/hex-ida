@@ -43,10 +43,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -54,7 +54,7 @@ jobs:
       - name: Verify playwright@1.66.0 dependency
         run: node -e "const v=require('./node_modules/playwright/package.json').version; if(v!=='1.66.0'){console.error('unexpected Playwright '+v);process.exit(1)}"
       - name: Restore pinned Playwright Chromium cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-1.66.0-chromium-v1
@@ -130,7 +130,7 @@ jobs:
           NODE
       - name: Upload Chromium screenshot audit
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-screenshot-audit-chromium
           path: tests/ui-shots/chromium
@@ -147,10 +147,10 @@ jobs:
       image: mcr.microsoft.com/playwright:v1.66.0-noble
       options: --ipc=host
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -199,7 +199,7 @@ jobs:
           NODE
       - name: Upload WebKit screenshot audit
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-screenshot-audit-webkit
           path: tests/ui-shots/webkit
@@ -216,7 +216,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download screenshot audit shards
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ui-screenshot-audit-*
           path: tests/ui-shots-shards
@@ -227,7 +227,7 @@ jobs:
           test "$(find tests/ui-shots-shards -type f -name '*.png' | wc -l)" -ge 30
       - name: Upload combined screenshot audit
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-screenshot-audit
           path: tests/ui-shots-shards

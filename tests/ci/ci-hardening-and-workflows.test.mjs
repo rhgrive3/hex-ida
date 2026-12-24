@@ -118,6 +118,24 @@ test('observeProtectedRun enforces optional jobName success and attempt time win
   assert.equal(await observeProtectedRun({ api: makeApi({ artCreated: '2026-12-07T09:50:00Z' }), policy, receipt, nowMs }), null);
 });
 
+test('HEX-CI-WRITE-ACTION-PINS: audited write jobs use immutable action commits', () => {
+  for (const [file, job] of [
+    ['phase8-release-validation', 'capture-expanded-baseline'],
+    ['pr-fast-gate', 'cross-binary-dispatch'],
+    ['red-main-freeze-release', 'release'],
+  ]) {
+    const workflow = fs.readFileSync(new URL(`../../.github/workflows/${file}.yml`, import.meta.url), 'utf8');
+    const block = workflow.split(new RegExp(`^  ${job}: *$`, 'm'))[1]?.split(/^  \S/m)[0];
+    assert.ok(block, `${file}: ${job} must exist`);
+    const refs = [...block.matchAll(/^ +(?:- +)?uses: +["']?([^"'\s#]+)/gm)].map((match) => match[1]);
+    assert.ok(refs.length, `${file}: no action references found in ${job}`);
+    for (const ref of refs) {
+      if (ref.startsWith('./')) continue;
+      assert.match(ref, /@[a-f0-9]{40}$/, `${file}: ${job} must pin ${ref}`);
+    }
+  }
+});
+
 test('consolidated CI workflows preserve required checks, shadow separation, and CircleCI main deduplication', () => {
   const read = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
   const prFast = read('.github/workflows/pr-fast-gate.yml');
@@ -705,4 +723,148 @@ test('#10080: workflow images, install checks and Chromium cache use the locked 
     const first = root.findIndex((n, i) => n !== required[i]);
     assert.ok(first < 0 || root[first] > required[first], name);
   }
+});
+
+test('I-01: every remote workflow uses reference is pinned to a full commit SHA', () => {
+  const directory = new URL('../../.github/workflows/', import.meta.url);
+  const actions = [];
+  for (const file of fs.readdirSync(directory).filter((entry) => /\.ya?ml$/.test(entry))) {
+    const source = fs.readFileSync(new URL(file, directory), 'utf8');
+    for (const [, ref] of source.matchAll(/^\s*(?:-\s+)?uses:\s*['"]?([^'"#\s]+)['"]?/gm)) {
+      if (ref.startsWith('./') || ref.startsWith('docker://')) continue;
+      actions.push({ file, ref });
+    }
+  }
+  assert.ok(actions.length > 0, 'must inspect real workflow actions');
+  assert.deepEqual(actions.filter(({ ref }) => !/@[0-9a-f]{40}$/.test(ref)), []);
+});
+
+test('R2-I-02: generated userscript checks out event SHA before dependency/build work', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/generated-userscript-autofix.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /ref:\s*\$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.doesNotMatch(workflow, /^\s+ref:\s*\$\{\{ github\.event\.pull_request\.head\.ref \}\}/m);
+  const exactSourceCheck = workflow.indexOf('run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"');
+  assert.ok(exactSourceCheck > 0 && exactSourceCheck < workflow.indexOf('- run: npm ci'));
+  const publisher = fs.readFileSync(new URL('../../.github/workflows/generated-userscript-publish.yml', import.meta.url), 'utf8');
+  assert.match(publisher, /push-exact-pr-head\.sh "\$HEAD_SHA" "\$HEAD_REF"/);
+});
+
+test('R2-I-02: exact userscript push advances only its own existing advertised branch', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-autofix-local-'));
+  const local = path.join(tmp, 'local');
+  const remote = path.join(tmp, 'bare');
+  const script = new URL('../../scripts/ci/push-exact-pr-head.sh', import.meta.url);
+  const branch = 'auto/feature';
+  function git(...args) {
+    const result = spawnSync('git', args, { cwd: local, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  const push = (sha) => spawnSync('bash', [script.pathname, sha, branch], { cwd: local, encoding: 'utf8' });
+  try {
+    fs.mkdirSync(local);
+    git('init', '--quiet');
+    git('config', 'user.name', 'Local fixture');
+    git('config', 'user.email', 'fixture@example.invalid');
+    git('init', '--quiet', '--bare', remote);
+    git('remote', 'add', 'origin', remote);
+    git('commit', '--allow-empty', '--quiet', '-m', 'parent before snapshot');
+    const older = git('rev-parse', 'HEAD');
+    git('commit', '--allow-empty', '--quiet', '-m', 'exact event snapshot');
+    const expected = git('rev-parse', 'HEAD');
+    git('push', 'origin', `HEAD:refs/heads/${branch}`);
+    git('commit', '--allow-empty', '--quiet', '-m', 'generated outputs');
+    const generated = git('rev-parse', 'HEAD');
+    assert.equal(push(expected).status, 0);
+    assert.equal(git('--git-dir', remote, 'rev-parse', `refs/heads/${branch}`), generated);
+    for (const target of [older, generated]) {
+      git('--git-dir', remote, 'update-ref', `refs/heads/${branch}`, target);
+      assert.notEqual(push(expected).status, 0, 'ref change must not be overwritten or repurposed');
+      assert.equal(git('--git-dir', remote, 'rev-parse', `refs/heads/${branch}`), target);
+    }
+    git('--git-dir', remote, 'update-ref', '-d', `refs/heads/${branch}`);
+    assert.notEqual(push(expected).status, 0, 'deleted branches must not be recreated');
+    assert.equal(git('ls-remote', 'origin', `refs/heads/${branch}`), '');
+    assert.notEqual(push(older).status, 0, 'non-parent expected commit must not be published');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('I-03: known-failing baselines may shed old paths but may not add waivers', async () => {
+  const { checkKnownFailingRatchet } = await import('../../tools/validation/test-registry-check.mjs');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-waiver-ratchet-'));
+  const registryPath = 'tests/registry/stub.json';
+  const baselinePath = 'tools/validation/known-failing-baseline.json';
+  const list = (file, paths) => fs.writeFileSync(path.join(temp, file), JSON.stringify(file === baselinePath
+    ? { schemaVersion: 1, remaining: paths }
+    : { tests: paths.map((path) => ({ path, knownFailing: { owner: 'test', reason: 'test' } })) }));
+  function git(...args) {
+    const result = spawnSync('git', args, { cwd: temp, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  try {
+    for (const file of [registryPath, baselinePath]) fs.mkdirSync(path.dirname(path.join(temp, file)), { recursive: true });
+    git('init', '--quiet');
+    git('config', 'user.name', 'Local fixture');
+    git('config', 'user.email', 'fixture@example.invalid');
+    const a = 'tests/a.mjs';
+    const b = 'tests/b.mjs';
+    list(registryPath, [a]);
+    git('add', registryPath);
+    git('commit', '--quiet', '-m', 'existing exception on the base');
+    const baseSha = git('rev-parse', 'HEAD');
+    const check = () => checkKnownFailingRatchet({ repoRoot: temp, baseSha });
+    list(baselinePath, [a]);
+    assert.deepEqual(check(), { added: [], stale: [], count: 1 });
+    list(registryPath, []);
+    assert.deepEqual(check(), { added: [], stale: [a], count: 0 });
+    list(baselinePath, []);
+    assert.deepEqual(check(), { added: [], stale: [], count: 0 });
+    list(registryPath, [b]);
+    list(baselinePath, [b]);
+    assert.deepEqual(check(), { added: [b], stale: [], count: 1 }, 'editing both files does not escape the base comparison');
+    assert.throws(() => checkKnownFailingRatchet({ repoRoot: temp, baseSha: 'not-a-sha' }), /full commit SHA/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('R1-J-02 / I-02: sandbox trigger covers its sources and WO-2 shell takes event inputs by env', () => {
+  const sandbox = fs.readFileSync(new URL('../../.github/workflows/sandbox-security.yml', import.meta.url), 'utf8');
+  for (const target of ['tests/sandbox-*.test.mjs', 'index.html', 'wrangler.jsonc', 'worker-entry.js', 'js/auth/**', 'js/userscript/**', 'js/ai/**', 'package-lock.json']) {
+    assert.ok(sandbox.includes(`- '${target}'`), `missing sandbox workflow path: ${target}`);
+  }
+  const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const scope = fast.split('- name: WO-2 quality gates')[1].split('- name: G-RED-FREEZE')[0];
+  const [env, commands] = scope.split('run: |');
+  assert.match(env, /EVENT_NAME: \$\{\{ github\.event_name \}\}/);
+  assert.match(env, /PR_BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \|\| '' \}\}/);
+  assert.doesNotMatch(commands, /\$\{\{/);
+  assert.match(commands, /--base "\$PR_BASE_SHA"/);
+});
+
+test('#10174: PR code cannot run with the autofix push credential', () => {
+  const build = fs.readFileSync(new URL('../../.github/workflows/generated-userscript-autofix.yml', import.meta.url), 'utf8');
+  const publish = fs.readFileSync(new URL('../../.github/workflows/generated-userscript-publish.yml', import.meta.url), 'utf8');
+  assert.match(build, /^permissions:\n  contents: read$/m);
+  assert.doesNotMatch(build, /contents: write|GH_TOKEN:/);
+  assert.match(build, /actions\/upload-artifact@[a-f0-9]{40}/);
+  assert.match(publish, /workflow_run:\n    workflows: \['Generated userscript autofix'\]/);
+  assert.match(publish, /permissions:\n      contents: write/);
+  assert.match(publish, /workflow_run\.head_repository\.id == github\.event\.repository\.id/);
+  assert.match(publish, /workflow_run\.path == '\.github\/workflows\/generated-userscript-autofix\.yml'/);
+  assert.match(publish, /actions\/download-artifact@[a-f0-9]{40}/);
+  assert.match(publish, /run-id: \$\{\{ github\.event\.workflow_run\.id \}\}/);
+  assert.match(publish, /ref: \$\{\{ github\.sha \}\}/);
+  assert.doesNotMatch(publish, /\b(?:npm|npx)\s|git (?:checkout|switch|reset)|ref: .*workflow_run/);
+  assert.match(publish, /\.head\.sha == env\.HEAD_SHA/);
+  assert.match(publish, /test "\$mode" = enforce/);
+  assert.match(publish, /git read-tree "\$HEAD_SHA"/);
+  assert.match(publish, /git commit-tree .* -p "\$HEAD_SHA"/);
+  assert.match(publish, /git hash-object -w --no-filters/);
+  assert.match(publish, /git update-index --add --cacheinfo/);
+  assert.match(publish, /git diff --cached --quiet/);
+  assert.match(publish, /github\.event\.workflow_run\.head_branch != 'main'/);
 });

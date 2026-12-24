@@ -6,6 +6,7 @@
 
 #include "../../../include/hex_abi.hpp"
 #include "../../../include/hex_core/hex_core.hpp"
+#include "../../abi/arm64_abi_classifier.hpp"
 #include "../../semantics/resident_ir.hpp"
 #include "ir_type_env.hpp"
 
@@ -121,6 +122,9 @@ struct TypePropConfig {
   uint32_t value_name_count;
   const IrCallSiteMeta* call_sites;
   uint32_t call_site_count;
+  // Used by the live SSA solver only when a TIL call has no classified site
+  // arguments or return. Callers without a target retain the AAPCS64 default.
+  hex::abi::Arm64AbiVariant abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
 };
 
 // Deterministic telemetry returned by `propagate_ir_types`.

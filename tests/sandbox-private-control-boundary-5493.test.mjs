@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -41,6 +42,7 @@ const frameScript = loadFrameScript();
 
 function executeFramePublicMessages(messages, { advanceClock = false } = {}) {
   const hostMessages = [];
+  let frameReady;
   const listeners = new Map();
   const workers = [];
   let now = 0;
@@ -108,7 +110,8 @@ function executeFramePublicMessages(messages, { advanceClock = false } = {}) {
         return now;
       },
     },
-    parent: { postMessage() {} },
+    crypto: webcrypto,
+    parent: { postMessage(message) { frameReady = message; } },
     addEventListener(type, listener) {
       listeners.set(type, listener);
     },
@@ -117,7 +120,8 @@ function executeFramePublicMessages(messages, { advanceClock = false } = {}) {
   vm.runInNewContext(frameScript, sandbox);
   const onInit = listeners.get('message');
   assert.equal(typeof onInit, 'function');
-  onInit({ ports: [hostPort] });
+  assert.equal(frameReady.t, 'hexSandboxFrameReady');
+  onInit({ source: sandbox.parent, data: { t: 'init', nonce: frameReady.nonce }, ports: [hostPort] });
   hostPort.onmessage({ data: { t: 'start', source: '', mode: 'script', index: 0 } });
 
   const worker = workers.at(-1);

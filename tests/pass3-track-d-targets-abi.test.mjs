@@ -140,9 +140,16 @@ test('P3-S08-001: MICROSOFT_VECTORCALL_ABI.classifyEntryRegister recognizes ymm0
       MICROSOFT_VECTORCALL_ABI.classifyEntryRegister(`xmm${i}`),
       { kind: 'argument', reg: `xmm${i}`, index: i, abiClass: 'fp-or-vector' },
     );
+    assert.deepEqual(
+      MICROSOFT_VECTORCALL_ABI.classifyEntryRegister('XMM' + i),
+      { kind:'argument', reg:'xmm' + i, index:i, abiClass:'fp-or-vector' },
+    );
   }
   assert.equal(MICROSOFT_VECTORCALL_ABI.classifyEntryRegister('ymm6').kind, 'incoming-register-state');
   assert.equal(MICROSOFT_VECTORCALL_ABI.classifyEntryRegister('xmm6').kind, 'incoming-register-state');
+  for (const value of ['ymm00', 'ymm0tail', 'zmm0', ['ymm0']]) {
+    assert.equal(MICROSOFT_VECTORCALL_ABI.classifyEntryRegister(value).kind, 'incoming-register-state');
+  }
 });
 
 test('P3-S08-002: Darwin ARM64 does not mark 1-byte/2-byte register aggregates as callerExtended', () => {
@@ -205,16 +212,21 @@ test('P3-S09-002: SysV AMD64 parameterClass classifies __m128/__m256/__m512 as v
     ['xmm0', 'xmm1', 'xmm2'],
   );
 
-  const resWide = classifySysVAMD64Arguments(
-    { callPrototype: { args: [{ type: '__m256' }, { type: '__m512i' }, { type: '__m256d' }] } },
-    { targetProfile: { avx: true, avx512: true } },
-  );
+  const widePrototype = { callPrototype:{ args:[{ type:'__m256' }, { type:'__m512i' }, { type:'__m256d' }] } };
+  const resWide = classifySysVAMD64Arguments(widePrototype, { architectureProfile:{ maxVectorBits:512 } });
   assert.equal(resWide.arguments[0].reg, 'ymm0');
   assert.equal(resWide.arguments[0].bits, 256);
   assert.equal(resWide.arguments[1].reg, 'zmm1');
   assert.equal(resWide.arguments[1].bits, 512);
   assert.equal(resWide.arguments[2].reg, 'ymm2');
   assert.equal(resWide.arguments[2].bits, 256);
+
+  // A target flag by itself is not ABI evidence authorizing an exact wide
+  // register view or placement for following arguments.
+  const unproven = classifySysVAMD64Arguments(widePrototype, { targetProfile:{ avx:true, avx512:true } });
+  assert.equal(unproven.arguments[0].reason, 'sysv-amd64-wide-vector-profile-not-proven');
+  assert.equal(unproven.arguments[0].exact, false);
+  assert.notEqual(unproven.arguments[1].reg, 'zmm1');
 });
 
 test('P3-S09-003: SysV AMD64 and Microsoft x64 typeBits resolve stdint _t fixed-width integer types', () => {

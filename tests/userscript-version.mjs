@@ -1,18 +1,32 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { resolveUserscriptReleaseVersion } from '../scripts/userscript-release-version.mjs';
 
-const paths=[
-  'index.html','css','js','capstone.js','capstone.wasm','package.json','package-lock.json','scripts/build-userscript.mjs',
-];
-const expected=execFileSync('git',['log','--no-merges','-1','--format=%ct','--',...paths],{encoding:'utf8'}).trim();
-assert.match(expected,/^\d+$/);
-const source=fs.readFileSync(new URL('../userscript/hex.user.template.js',import.meta.url),'utf8');
-const match=/^\/\/ @version\s+1\.0\.(\d+)$/m.exec(source);
-assert.ok(match,'userscript must contain a numeric 1.0.<source epoch> version');
-assert.equal(match[1],expected,'userscript version must follow the latest non-merge source commit');
+const state = JSON.parse(fs.readFileSync(new URL('../userscript/release-version.json', import.meta.url), 'utf8'));
+const expected = resolveUserscriptReleaseVersion(state, state);
+const template = fs.readFileSync(new URL('../userscript/hex.user.template.js', import.meta.url), 'utf8');
+const version = /^\/\/ @version\s+(2\.0\.[1-9]\d*)$/m.exec(template)?.[1];
+assert.equal(version, expected.version, 'tracked userscript metadata must agree with the persisted release state');
+assert.equal(expected.state.serial, state.serial);
+assert.equal(expected.changed, false);
 
-const build=fs.readFileSync(new URL('../scripts/build-userscript.mjs',import.meta.url),'utf8');
-assert.match(build,/'log', '--no-merges', '-1', '--format=%ct'/,
-  'merge commits must not invalidate an otherwise current userscript bundle');
-console.log('userscript merge-stable version regression: PASS');
+// Commit topology and dates are not release authority. The canonical
+// published identity and runtime ID match even after a later merge.
+const beforeMerge = { ...state, sourceEpoch:123, mergeCommit:'old' };
+const afterMerge = { ...state, sourceEpoch:456, mergeCommit:'new' };
+assert.deepEqual(resolveUserscriptReleaseVersion(beforeMerge, afterMerge), expected);
+
+// Exercise both independent version authorities outside the tracked terminal
+// serial limit. This never writes the release state or generated loader.
+const fixture = { ...state, serial:41 };
+const changedHash = state.releaseIdentity === 'a'.repeat(64) ? 'b'.repeat(64) : 'a'.repeat(64);
+const changedBuild = state.buildId === '1'.repeat(24) ? '2'.repeat(24) : '1'.repeat(24);
+for (const next of [{ ...fixture, releaseIdentity:changedHash }, { ...fixture, buildId:changedBuild }]) {
+  const updated = resolveUserscriptReleaseVersion(fixture, next);
+  assert.equal(updated.changed, true);
+  assert.equal(updated.version, '2.0.42');
+  assert.equal(updated.state.releaseIdentity, next.releaseIdentity);
+  assert.equal(updated.state.buildId, next.buildId);
+  assert.equal(resolveUserscriptReleaseVersion(updated.state, next).version, updated.version);
+}
+console.log('userscript merge-stable release-version regression: PASS');

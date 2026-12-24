@@ -8,12 +8,14 @@
  * never increases above tools/validation/unregistered-tests-baseline.json.
  */
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isKnownFailingExpired, loadRegistries, validateNodeFlags, validateScriptArgs } from './run-registry.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const WAIVER_BASELINE_REL = 'tools/validation/known-failing-baseline.json';
 const BASELINE_REL = 'tools/validation/unregistered-tests-baseline.json';
 const VALID_LANES = new Set(['pr-fast', 'pr-full', 'cpp-native', 'browser', 'nightly']);
 const VALID_RUNNERS = new Set(['node-test', 'node-script', 'cpp-native']);
@@ -50,6 +52,36 @@ export function discoverTestFiles(repoRoot = DEFAULT_ROOT) {
   walk('tests');
   walk('cpp/tests');
   return [...new Set(found)].sort(cmp);
+}
+
+// I-03: the current exception list is exact and can only shrink relative
+// to the PR base, even if a proposed change also edits the baseline JSON.
+function knownFailingPaths(registries) {
+  return new Set(registries.flatMap(({ tests }) => tests.filter((entry) => entry.knownFailing).map(({ path }) => path)));
+}
+
+export function checkKnownFailingRatchet({ repoRoot = DEFAULT_ROOT, baseSha = "" } = {}) {
+  const current = knownFailingPaths(loadRegistries(repoRoot));
+  const baseline = JSON.parse(fs.readFileSync(path.join(repoRoot, WAIVER_BASELINE_REL), 'utf8'));
+  if (baseline.schemaVersion !== 1 || !Array.isArray(baseline.remaining) ||
+      baseline.remaining.some((file, index, files) => typeof file !== 'string' || !file || (index > 0 && file <= files[index - 1]))) {
+    throw new Error('Known-failing baseline must be a strictly sorted list of unique test paths.');
+  }
+  const recorded = new Set(baseline.remaining);
+  let base = recorded;
+  if (baseSha) {
+    if (!/^[0-9a-f]{40}$/.test(baseSha)) throw new Error('Known-failing PR base must be a full commit SHA.');
+    const git = (...args) => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+    git('rev-parse', '--verify', `${baseSha}^{commit}`);
+    const registryFiles = git('ls-tree', '-z', '--name-only', '-r', baseSha, '--', 'tests/registry').split('\0').filter((file) => file.endsWith('.json'));
+    if (!registryFiles.length) throw new Error('Known-failing PR base has no test registries.');
+    base = knownFailingPaths(registryFiles.map((file) => JSON.parse(git('show', `${baseSha}:${file}`))));
+  }
+  return {
+    added: [...current].filter((file) => !recorded.has(file) || !base.has(file)).sort(cmp),
+    stale: [...recorded].filter((file) => !current.has(file)).sort(cmp),
+    count: current.size,
+  };
 }
 
 export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null, now = new Date() } = {}) {
@@ -226,8 +258,22 @@ if (isMain) {
     process.exit(0);
   }
 
+  let waivers;
+  try {
+    waivers = checkKnownFailingRatchet({ baseSha: process.env.PR_BASE_SHA || '' });
+  } catch (error) {
+    console.error(`[G-REGISTERED] Known-failing ratchet failed: ${error.message}`);
+    process.exit(1);
+  }
+  if (waivers.added.length || waivers.stale.length) {
+    console.error(`[G-REGISTERED] Known-failing ratchet failed (active=${waivers.count}):`);
+    for (const file of waivers.added) console.error(`  New waiver not permitted: ${file}`);
+    for (const file of waivers.stale) console.error(`  Remove resolved waiver from the baseline: ${file}`);
+    process.exit(1);
+  }
+
   if (res.ok) {
-    console.log(`[G-REGISTERED] PASS: discovered=${res.discoveredCount}, registered=${res.registeredCount}, unregistered=${res.unregisteredCount} (baseline=${res.baselineCount})`);
+    console.log(`[G-REGISTERED] PASS: discovered=${res.discoveredCount}, registered=${res.registeredCount}, unregistered=${res.unregisteredCount} (baseline=${res.baselineCount}), known-failing=${waivers.count}`);
   } else {
     console.error(`[G-REGISTERED] FAIL: discovered=${res.discoveredCount}, registered=${res.registeredCount}, unregistered=${res.unregisteredCount} (baseline=${res.baselineCount})`);
     if (res.duplicates.length) console.error('  Duplicates:\n    ' + res.duplicates.join('\n    '));

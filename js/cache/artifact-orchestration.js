@@ -3,6 +3,7 @@ import { assertWorldScope } from '../core/identity/world.js';
 import { createEntityId, createSliceId } from '../core/identity/index.js';
 import { AnalysisScheduler } from '../core/scheduler/index.js';
 import { BudgetExceededError } from '../core/budgets/index.js';
+import { createSchedulerBudget } from '../core/budgets/scheduler-budget.js';
 
 export const ANALYSIS_ORCHESTRATION_ROUTE = Object.freeze({
   CURRENT: 'current',
@@ -31,6 +32,7 @@ const INTERNED_PROVENANCE_MAX_UNIQUE = 4096;
 const WORKER_ANALYSIS_CHUNK_MANIFEST_CODEC = 'hex-worker-analysis-chunk-manifest-v1';
 const SINGLE_ARTIFACT_MAX_RAW_BYTES = 10 * 1024 * 1024;
 const CHUNK_TARGET_RAW_BYTES = 3 * 1024 * 1024;
+const ARRAY_SLOT_RESIDENT_BYTES = 8;
 
 function bytePayloadField(buffer, byteOffset, byteLength) {
   const bytes = new Uint8Array(buffer, byteOffset, byteLength);
@@ -1078,10 +1080,74 @@ async function publishChunkedAnalysisManifest({ store, descriptor, raw, plan, co
   return manifestEnvelope;
 }
 
-async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest, { signal = null } = {}) {
+// R2-H-02: a cached result with two 32 B destinations and 48 B remaining
+// must fail before either join allocation (chunk-hydration-resident-budget).
+// Count the joined destinations plus owned decoded values. The chunk's wire
+// envelope and temporary slices need only one slot in the running peak.
+function prepareChunkHydrationFields(manifest) {
+  let bytes = 0;
+  const fields = [];
+  for (const field of manifest.fields) {
+    if (!field || typeof field.name !== 'string' || !Array.isArray(field.chunks)) {
+      throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+    }
+    const length = canonicalNonNegativeSafeInteger(field.length);
+    let ctor;
+    let elementBytes = ARRAY_SLOT_RESIDENT_BYTES;
+    if (field.kind === 'typed-array') {
+      ctor = TYPED_ARRAYS.get(field.ctor);
+      if (!ctor) throw new TypeError(`analysis-artifact-typed-array-unsupported:${String(field.ctor)}`);
+      elementBytes = ctor.BYTES_PER_ELEMENT;
+    } else {
+      if (field.kind !== 'array' || length > 0xffffffff) throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+      ctor = Array;
+    }
+    bytes += length * elementBytes;
+    if (!Number.isSafeInteger(bytes)) throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+    fields.push({ field, length, ctor, elementBytes });
+  }
+  return { fields, bytes };
+}
+
+function estimateArrayChunkHydration(envelope, count, recordBytes) {
+  const entries = envelope?.root?.t === 'object' ? envelope.root.v : null;
+  const node = Array.isArray(entries) ? entries.find(pair => Array.isArray(pair) && pair[0] === 'chunk')?.[1] : null;
+  // ArtifactStore has parsed the canonical JSON, so packed byte fields are
+  // ordinary number arrays here, not the views that the publisher measures.
+  // Price the expanded strings/copies instead of mistaking each encoded byte
+  // for a separately retained object. The decoder still validates the codec.
+  if (node?.t === 'packed-strings' && Array.isArray(node.d) && Array.isArray(node.o)) {
+    if (node.n !== count) throw new TypeError('analysis-artifact-chunk-length-mismatch');
+    // UTF-8 lead bytes C4+ start a code point that doesn't fit in Latin-1.
+    const wide = node.d.some(byte => byte >= 0xc4);
+    return { retained:count * 16 + node.d.length * (wide ? 2 : 1), scratch:node.d.length + node.o.length };
+  }
+  if (node?.t === 'interned-provenance' && Array.isArray(node.p)) {
+    if (node.n !== count) throw new TypeError('analysis-artifact-chunk-length-mismatch');
+    const slots = node.p.reduce((max, item) => item?.t === 'object' && Array.isArray(item.v) ? Math.max(max, item.v.length) : max, 0);
+    const table = measureWorkerEnvelopeMaterialization(node.p);
+    if (table.stopped) throw new TypeError('analysis-artifact-payload-charge-aborted');
+    return { retained:count * Math.max(32, slots * ARRAY_SLOT_RESIDENT_BYTES) + table.estimatedBytes,
+      scratch:node.x?.length ?? recordBytes };
+  }
+  const measured = measureWorkerEnvelopeMaterialization(envelope);
+  if (measured.stopped) throw new TypeError('analysis-artifact-payload-charge-aborted');
+  return { retained:measured.estimatedBytes, scratch:recordBytes };
+}
+
+async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest, { signal, reserve }) {
   if (signal?.aborted) throw abortError(signal);
   if (!isChunkedManifestEnvelope(manifest) || !Array.isArray(manifest.fields) || !manifest.base) {
     throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+  }
+  const { fields, bytes } = prepareChunkHydrationFields(manifest);
+  let retainedBytes = bytes;
+  if (reserve) {
+    reserve(bytes);
+    const baseCost = measureWorkerEnvelopeMaterialization(manifest.base);
+    if (baseCost.stopped) throw new TypeError('analysis-artifact-payload-charge-aborted');
+    retainedBytes += baseCost.estimatedBytes;
+    reserve(retainedBytes);
   }
   const baseObj = decodeWorkerAnalysisPayload(manifest.base, { rejectSparseArrays:true });
   if (baseObj === null || typeof baseObj !== 'object' || Array.isArray(baseObj)) {
@@ -1089,21 +1155,8 @@ async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest,
   }
   const out = manifest.nullProto ? Object.assign(Object.create(null), baseObj) : { ...baseObj };
 
-  for (const field of manifest.fields) {
-    if (!field || typeof field.name !== 'string' || !Array.isArray(field.chunks)) {
-      throw new TypeError('analysis-artifact-chunk-manifest-invalid');
-    }
-    const length = canonicalNonNegativeSafeInteger(field.length);
-    let target;
-    if (field.kind === 'typed-array') {
-      const ctor = TYPED_ARRAYS.get(field.ctor);
-      if (!ctor) throw new TypeError(`analysis-artifact-typed-array-unsupported:${String(field.ctor)}`);
-      target = new ctor(length);
-    } else if (field.kind === 'array') {
-      target = new Array(length);
-    } else {
-      throw new TypeError('analysis-artifact-chunk-manifest-invalid');
-    }
+  for (const { field, length, ctor, elementBytes } of fields) {
+    const target = new ctor(length);
 
     let expectedStart = 0;
     for (const chunk of field.chunks) {
@@ -1130,14 +1183,27 @@ async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest,
       if (childDescriptor.artifactId !== chunk.artifactId) {
         throw new TypeError('analysis-artifact-chunk-id-mismatch');
       }
+      const expectedLen = end - start;
+      const sliceBytes = expectedLen * elementBytes;
+      reserve?.(retainedBytes + sliceBytes);
       const hit = await store.get(childDescriptor, signal ? { signal } : undefined);
       if (signal?.aborted) throw abortError(signal);
+      // An owner cancelled during the read must not turn a transient
+      // miss into a cache invalidation or regeneration.
+      reserve?.(retainedBytes + sliceBytes);
       if (hit?.status !== 'hit') {
         throw new TypeError('analysis-artifact-chunk-missing');
       }
+      // The store already parsed decimal JSON. Count the transient unpacking
+      // representation, not another serialized copy. ArtifactStore retains
+      // and evicts its wire cache independently.
+      if (reserve && field.kind === 'array') {
+        const estimate = estimateArrayChunkHydration(hit.payload, expectedLen, hit.record?.payloadSize ?? 0);
+        retainedBytes += estimate.retained;
+        reserve(retainedBytes + sliceBytes + estimate.scratch);
+      }
       const decodedChunk = decodeWorkerAnalysisPayload(hit.payload, { rejectSparseArrays:true });
       const slice = decodedChunk?.chunk;
-      const expectedLen = end - start;
       if (!slice || slice.length !== expectedLen) {
         throw new TypeError('analysis-artifact-chunk-length-mismatch');
       }
@@ -1322,6 +1388,25 @@ export class ArtifactAnalysisOrchestrator {
     let validatedRecordId = null;
     let validatedCreatedAt;
     let producedByThisRequest = false;
+    let hydrationBudget;
+    let hydrationPeak = 0;
+    // Use the scheduler's ResourceBudget defaults and ancestor limits.
+    // A plain limit belongs to each consumer, not the shared producer task;
+    // a supplied ResourceBudget remains the caller's common owner.
+    const getHydrationBudget = () => hydrationBudget ??= createSchedulerBudget(budget, this.scheduler.defaultBudget);
+    const hydrate = (payload, hydrationSignal, owner) => hydrateChunkedAnalysisManifest(this.store, descriptor, payload, {
+      signal:hydrationSignal,
+      // Only the consumer of a cache hit pays for hydration. Cold publishing
+      // is already producer-budgeted and must not fail a coalesced producer
+      // on the first consumer's warm-cache limits.
+      reserve:owner === null ? null : (bytes) => {
+        owner.checkCancelled();
+        if (bytes > hydrationPeak) {
+          owner.consume('residentBytes', bytes - hydrationPeak);
+          hydrationPeak = bytes;
+        }
+      },
+    });
 
     const request = this.scheduler.request({
       descriptor,
@@ -1336,16 +1421,20 @@ export class ArtifactAnalysisOrchestrator {
           validatedRecordId = null;
           validatedCreatedAt = undefined;
           let decoded;
+          let owner = null;
           if (isChunkedManifestEnvelope(encodedPayload)) {
-            try { decoded = await hydrateChunkedAnalysisManifest(this.store, descriptor, encodedPayload, { signal: context?.signal ?? signal }); }
+            if (context?.reused === true) owner = getHydrationBudget();
+            try { decoded = await hydrate(encodedPayload, context?.signal ?? signal, owner); }
             catch (err) {
-              if (err?.name === 'AbortError' || (context?.signal ?? signal)?.aborted) throw err;
+              if (err instanceof BudgetExceededError || err?.name === 'AbortError' || (context?.signal ?? signal)?.aborted) throw err;
+              owner?.checkCancelled();
               return false;
             }
           } else {
             decoded = decodeWorkerAnalysisPayload(encodedPayload, { rejectSparseArrays:true });
           }
           const verdict = await validate(decoded, record, context);
+          owner?.checkCancelled();
           if (verdict === true) {
             validatedPayload = decoded;
             validatedRecordId = record?.artifactId ?? null;
@@ -1390,19 +1479,37 @@ export class ArtifactAnalysisOrchestrator {
     });
 
     return request.then(async (result) => {
+      const chunked = isChunkedManifestEnvelope(result.payload);
       const useValidated = result.reused === true
         && hasValidated
+        && (!chunked || hydrationBudget !== undefined)
         && validatedRecordId !== null
         && result.record?.artifactId === validatedRecordId
         && (validatedCreatedAt === undefined || result.record?.createdAt === validatedCreatedAt);
       let payload;
       if (useValidated) {
+        if (chunked) {
+          if (signal?.aborted) throw abortError(signal);
+          hydrationBudget.checkCancelled();
+        }
         payload = validatedPayload;
-      } else if (isChunkedManifestEnvelope(result.payload)) {
+      } else if (chunked) {
+        // A cold validation copy is no longer needed. Drop our reference so
+        // the two sequential hydrations do not retain two joins.
+        validatedPayload = undefined;
+        const owner = result.reused ? getHydrationBudget() : null;
         try {
-          payload = await hydrateChunkedAnalysisManifest(this.store, descriptor, result.payload, { signal });
+          payload = await hydrate(result.payload, signal, owner);
+          // A cancel queued by the last child read can happen after the last
+          // reservation but before the hydrated result reaches the caller.
+          if (owner !== null) {
+            if (signal?.aborted) throw abortError(signal);
+            owner.checkCancelled();
+          }
         } catch (chunkErr) {
           if (result.reused && !_chunkRegenerateRetry && chunkErr instanceof TypeError && String(chunkErr.message).includes('analysis-artifact-chunk-missing')) {
+            if (signal?.aborted) throw abortError(signal);
+            owner?.checkCancelled();
             try { await this.store.delete(descriptor.artifactId); } catch {}
             try { this.store.evictHot?.(descriptor.artifactId); } catch (evictErr) { console.warn?.('[artifact-orchestration] evictHot failed:', evictErr); }
             return this.request(/** @type {any} */ ({
@@ -1428,7 +1535,7 @@ export class ArtifactAnalysisOrchestrator {
       validatedPayload = undefined;
       validatedRecordId = null;
       validatedCreatedAt = undefined;
-      return { ...result, payload };
+      return { ...result, payload, ...(result.reused && hydrationBudget ? { budget:hydrationBudget.snapshot() } : {}) };
     }).catch((error) => {
       this.metrics.failures++;
       if (error?.name === 'AbortError') this.metrics.cancellations++;

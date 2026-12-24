@@ -49,6 +49,18 @@ let proposalSequence = 1;
 const PROPOSAL_STATE_MAX_BINARY_BYTES = 256 * 1024;
 const PROPOSAL_STATE_MAX_NODES = 250_000;
 const PROPOSAL_STATE_MAX_DEPTH = 128;
+const PROPOSAL_STATE_MAX_REGEXP_CODE_UNITS = 4096;
+// Standard canonical .flags order; Unicode u and v modes are mutually exclusive.
+const PROPOSAL_STATE_REGEXP_FLAGS = /^d?g?i?m?s?[uv]?y?$/;
+
+function validateProposalRegExpSource(source, flags) {
+  if (source.length > PROPOSAL_STATE_MAX_REGEXP_CODE_UNITS) {
+    throw new AIError('tool_failed', 'Proposal regular expression exceeds the admitted pattern length.');
+  }
+  if (flags.length > 8 || !PROPOSAL_STATE_REGEXP_FLAGS.test(flags)) {
+    throw new AIError('tool_failed', 'Proposal regular expression flags are invalid.');
+  }
+}
 
 export class ProposalStore {
   /** @param {Record<string, any>} [options] */
@@ -681,6 +693,15 @@ function admitBoundedProposalState(values) {
       }
       return;
     }
+    if (value instanceof RegExp) {
+      // Native source getter neither runs a matching operation nor reads a
+      // user-defined own property; the snapshot validator below still checks
+      // all own enumerable keys, including accessors.
+      const getSource = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get;
+      if (getSource.call(value).length > PROPOSAL_STATE_MAX_REGEXP_CODE_UNITS) {
+        throw new AIError('tool_failed', 'Proposal regular expression exceeds the admitted pattern length.');
+      }
+    }
     if (value instanceof Map) {
       const entryNodes = value.size * 2;
       if (value.size > PROPOSAL_STATE_MAX_NODES || entryNodes > PROPOSAL_STATE_MAX_NODES || nodes + entryNodes > PROPOSAL_STATE_MAX_NODES) rejectNodeBudget();
@@ -1026,7 +1047,12 @@ function encodePersistedValue(root) {
       }
       return ['view', id, binary.kind, binary.byteOffset, binary.byteLength, encode(binary.buffer)];
     }
-    if (value instanceof RegExp) return ['regexp', id, value.source, value.flags, value.lastIndex];
+    if (value instanceof RegExp) {
+      // R1-J-07: portable snapshots must satisfy the same bounded format the
+      // decoder admits; never persist a value the product cannot restore.
+      validateProposalRegExpSource(value.source, value.flags);
+      return ['regexp', id, value.source, value.flags, value.lastIndex];
+    }
     if (value instanceof Map) return ['map', id, Array.from(value.entries(), ([key, item]) => [encode(key), encode(item)])];
     if (value instanceof Set) return ['set', id, Array.from(value.values(), encode)];
     if (Array.isArray(value)) {
@@ -1106,7 +1132,14 @@ function decodePersistedValue(root, budget = null) {
     }
     if (tag === 'regexp' && node.length === 5 && typeof node[2] === 'string' && typeof node[3] === 'string'
       && Number.isSafeInteger(node[4]) && node[4] >= 0) {
-      const value = new RegExp(node[2], node[3]);
+      validateProposalRegExpSource(node[2], node[3]);
+      let value;
+      try {
+        value = new RegExp(node[2], node[3]);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        throw new AIError('tool_failed', 'Persisted proposal regular expression syntax is invalid.');
+      }
       value.lastIndex = node[4];
       refs.set(id, value);
       return value;

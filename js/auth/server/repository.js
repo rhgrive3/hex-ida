@@ -20,11 +20,15 @@ export class AuthRepository {
   user(id) { return this.statement('SELECT * FROM users WHERE discord_id = ?', id).first(); }
   async loginUser(profile) {
     const now = this.now(), owner = profile.id === this.ownerId;
+    // R1-J-05: the disabled row must stay intact on a rejected login. Check
+    // inside the upsert so moderation concurrent with OAuth is not a race;
+    // current-owner restoration remains the explicit existing exception.
     await this.statement(`INSERT INTO users (discord_id, username, role, enabled, verified_at, created_at, updated_at, last_login_at)
       VALUES (?, ?, ?, 1, ?, ?, ?, ?) ON CONFLICT(discord_id) DO UPDATE SET username = excluded.username,
       role = CASE WHEN ? THEN 'admin' ELSE users.role END, enabled = CASE WHEN ? THEN 1 ELSE users.enabled END,
-      verified_at = ?, updated_at = ?, last_login_at = ?, version = users.version + 1`,
-    profile.id, profile.username, owner ? 'admin' : 'free', now, now, now, now, owner ? 1 : 0, owner ? 1 : 0, now, now, now).run();
+      verified_at = ?, updated_at = ?, last_login_at = ?, version = users.version + 1
+      WHERE users.enabled = 1 OR ?`,
+    profile.id, profile.username, owner ? 'admin' : 'free', now, now, now, now, owner ? 1 : 0, owner ? 1 : 0, now, now, now, owner ? 1 : 0).run();
     const user = await this.user(profile.id);
     if (!identityForUser(user, this.ownerId).authenticated) throw new AuthError('user-disabled', 403);
     return user;

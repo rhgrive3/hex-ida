@@ -142,6 +142,15 @@ export function inspectTsCheckDirective(sourceText) {
   return { hasTsCheck, hasTsNoCheck };
 }
 
+// I-05: this source-policy ratchet has zero allowance for directive-shaped
+// comment text, independent of whether tsc emits a diagnostic on that line.
+// A literal that needs to show the comment syntax can concatenate the marker.
+// Match the compiler's accepted //, /// and final block-comment line forms.
+const TS_SUPPRESSION_DIRECTIVE_RE = /(?:\/{2,3}|\/\*+|^[^\S\r\n\u2028\u2029]*[/*]*)[^\S\r\n\u2028\u2029]*@ts-(ignore|expect-error)/gm;
+export function collectTsSuppressionDirectives(sourceText) {
+  return [...sourceText.matchAll(TS_SUPPRESSION_DIRECTIVE_RE)].map((match) => `@ts-${match[1]}`);
+}
+
 export function parseTscOutput(rawText, repoRoot, excludeMatchers = []) {
   const counts = new Map();
   const globalErrors = [];
@@ -255,15 +264,16 @@ export function evaluateTypecheckRatchet({
   for (const file of [...targetFiles].sort(cmpCodePoint)) {
     const actual = errorCounts.get(file) || 0;
     currentTotalErrors += actual;
+    const absPath = path.resolve(repoRoot, file);
+    const sourceText = fs.existsSync(absPath) ? fs.readFileSync(absPath, "utf8") : "";
+    const { hasTsCheck, hasTsNoCheck } = inspectTsCheckDirective(sourceText);
+    const suppressions = collectTsSuppressionDirectives(sourceText);
+    if (suppressions.length) {
+      globalErrors.push(`${file}: ${suppressions.length} non-admitted TypeScript suppression(s): ${suppressions.join(', ')}`);
+    }
 
     if (Object.prototype.hasOwnProperty.call(baselineFiles, file)) {
-      const absPath = path.resolve(repoRoot, file);
-      if (fs.existsSync(absPath)) {
-        const { hasTsNoCheck } = inspectTsCheckDirective(fs.readFileSync(absPath, "utf8"));
-        if (hasTsNoCheck) {
-          globalErrors.push(`${file}: contains '// @ts-nocheck'`);
-        }
-      }
+      if (hasTsNoCheck) globalErrors.push(`${file}: contains '// @ts-nocheck'`);
       const expected = baselineFiles[file];
       if (actual > expected) {
         regressions.push({
@@ -283,9 +293,6 @@ export function evaluateTypecheckRatchet({
         totalImprovedErrors += delta;
       }
     } else {
-      const absPath = path.resolve(repoRoot, file);
-      const sourceText = fs.existsSync(absPath) ? fs.readFileSync(absPath, "utf8") : "";
-      const { hasTsCheck, hasTsNoCheck } = inspectTsCheckDirective(sourceText);
       const reasons = [];
       if (!hasTsCheck) reasons.push("missing '// @ts-check'");
       if (hasTsNoCheck) reasons.push("contains '// @ts-nocheck'");

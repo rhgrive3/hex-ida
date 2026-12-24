@@ -1791,6 +1791,7 @@ export class V6Workbench {
         document: doc,
         container,
         ...options,
+        managedFocus: true,
         onClose: () => {
           const activeBeforeClose = doc.activeElement;
           const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement

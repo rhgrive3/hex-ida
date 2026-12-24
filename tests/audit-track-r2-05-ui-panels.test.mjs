@@ -295,6 +295,7 @@ const panelsBase = await import('../js/panels-base.js');
 const { showFunctions } = await import('../js/ui/panels/function-analysis.js');
 const { showSearch: showCanonicalSearch } = await import('../js/ui/panels/search.js');
 const { showSearch: showLegacySearch } = await import('../js/ui/panels/navigation.js');
+const { showSearch: showModernSearch } = await import('../js/ui/panels/search.js');
 
 // ── Bug 1 [P1]: panels-base.js showStructure / showSections / showTools ReferenceError ──
 test('Bug 1 [P1]: panels-base.js resolves showTools, showSections, and showStructure without ReferenceError', () => {
@@ -670,4 +671,50 @@ test('Bug 6 [P2]: navigation.js showSearch ignores stale search progress/results
   requests[2].reject(new Error('late network error'));
   await flushMicrotasks(8);
   assert.equal(status.textContent, stoppedStatus, 'late error after stop must not overwrite stopped status');
+});
+
+test('R2-G-07: search rejects late results from a different binary with the same name', async () => {
+  for (const [name, show] of [['legacy', showLegacySearch], ['modern', showModernSearch]]) {
+    const { body } = installFakeDom();
+    const state = new Map([
+      ['currentRegion', { id: 'text', name: '__text', vmAddr: 0x1000n, size: 0x200n, exec: true }],
+      ['fileInfo', { name: 'same.bin' }],
+      ['searchKind', 'asm'],
+    ]);
+    const requests = [];
+    const waitResponse = () => new Promise(resolve => { requests.push(resolve); });
+    const app = {
+      store: {
+        get: key => state.get(key),
+        set: values => { for (const [key, value] of Object.entries(values)) state.set(key, value); },
+      },
+      backend: { search: waitResponse, cancelSearch() {} },
+      analysisQueries: { snapshot: async () => ({}), search: waitResponse },
+      viewer: { goToRow() {}, mark() {}, select() {} },
+      goToAddress() { return true; },
+    };
+    show(app, { kind: 'asm' });
+    const input = body.querySelector('input');
+    const request = async () => {
+      input.value = 'mov';
+      input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+      await flushMicrotasks(8);
+    };
+    const result = text => {
+      const rows = [{ addr: 0x1234n, row: 1, text }];
+      return { results: rows, value: rows, completeness: 'complete', page: { next: null } };
+    };
+    await request();
+    assert.equal(requests.length, 1, name);
+    requests[0](result('CURRENT_BINARY_RESULT'));
+    await flushMicrotasks(8);
+    assert.ok(body.textContent.includes('CURRENT_BINARY_RESULT'), name);
+
+    await request();
+    assert.equal(requests.length, 2, name);
+    state.set('fileInfo', { name: 'same.bin' });
+    requests[1](result('PREVIOUS_SAME_NAME_BINARY_RESULT'));
+    await flushMicrotasks(8);
+    assert.equal(body.textContent.includes('PREVIOUS_SAME_NAME_BINARY_RESULT'), false, name);
+  }
 });

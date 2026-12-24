@@ -48,6 +48,8 @@ function collectLearnedVendors(tree, opts) {
 function isConfidentVendorHit(hit, candidate) {
   if (!hit || hit.via === 'cluster' || hit.confidence === 'low') return false;
   if (hit.via === 'prefix' && typeof hit.prefix === 'string' && typeof candidate === 'string') {
+    // Shared ADJ letters alone are not enough to hide an app class.
+    if (hit.vendor === 'Adjust' && hit.prefix === 'ADJ') return false;
     const stripped = candidate.replace(/^_+/, '');
     if (stripped.startsWith(hit.prefix)) {
       const rest = stripped.slice(hit.prefix.length);

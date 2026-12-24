@@ -1803,6 +1803,14 @@ struct LoweringCtx {
   CExpr* build_atomic_ptr_expr(uint32_t idx, uint32_t addr_val, const CType& elem_ty,
                                uint64_t pc, uint32_t blk, uint32_t depth) const {
     const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+    // AUDIT-R1-D-003: negating the signed minimum is not defined. Use
+    // unsigned subtraction for both negative atomic field-offset paths.
+    const auto magnitude = [](int64_t offset) constexpr -> uint64_t {
+      const uint64_t bits = static_cast<uint64_t>(offset);
+      return offset < 0 ? 0ULL - bits : bits;
+    };
+    static_assert(magnitude(INT64_MIN) == 0x8000000000000000ULL);
+    static_assert(magnitude(-8) == 8 && magnitude(8) == 8);
     if (ptr_accesses && idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses->get(idx);
       if ((pa.kind == PTR_EXPR_ARRAY_INDEX || pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) &&
@@ -1836,9 +1844,7 @@ struct LoweringCtx {
         CExpr* addr_expr = builder->make_binary(CBIN_ADD, base_uptr, off, uptr_ty, pc, blk);
         if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.field_offset != 0LL) {
           const CBinaryOp op = (pa.field_offset < 0LL) ? CBIN_SUB : CBIN_ADD;
-          const uint64_t abs_off = (pa.field_offset < 0LL)
-                                       ? static_cast<uint64_t>(-pa.field_offset)
-                                       : static_cast<uint64_t>(pa.field_offset);
+          const uint64_t abs_off = magnitude(pa.field_offset);
           addr_expr = builder->make_binary(
               op, addr_expr,
               builder->make_const_int(abs_off, uptr_ty, false, abs_off >= 0x10ULL, pc, blk),
@@ -1847,12 +1853,12 @@ struct LoweringCtx {
         return builder->make_cast(CType::ptr_to(elem_ty), addr_expr, pc, blk);
       }
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal) {
-        CExpr* addr_expr = builder->make_cast(uptr_ty, build_val_expr(pa.base_val, depth + 1u), pc, blk);
+        CExpr* addr_expr = builder->make_cast(
+            uptr_ty, widen_int_for_ptr_cast(build_val_expr(pa.base_val, depth + 1u), pc, blk, pa.base_val),
+            pc, blk);
         if (pa.field_offset != 0LL) {
           const CBinaryOp op = (pa.field_offset < 0LL) ? CBIN_SUB : CBIN_ADD;
-          const uint64_t abs_off = (pa.field_offset < 0LL)
-                                       ? static_cast<uint64_t>(-pa.field_offset)
-                                       : static_cast<uint64_t>(pa.field_offset);
+          const uint64_t abs_off = magnitude(pa.field_offset);
           addr_expr = builder->make_binary(
               op, addr_expr,
               builder->make_const_int(abs_off, uptr_ty, false, abs_off >= 0x10ULL, pc, blk),
@@ -1863,13 +1869,26 @@ struct LoweringCtx {
     }
     const uint32_t av = follow_copies(insts, inst_count, addr_val);
     if (av != kNoVal && av < inst_count && (insts[av].op == OP_ADD || insts[av].op == OP_SUB)) {
-      CExpr* lhs_uptr = builder->make_cast(uptr_ty, build_val_expr(insts[av].src0, depth + 1u), pc, blk);
-      CExpr* rhs_uptr = builder->make_cast(uptr_ty, build_val_expr(insts[av].src1, depth + 1u), pc, blk);
+      const auto operand = [&](uint32_t id) {
+        return builder->make_cast(
+            uptr_ty, widen_int_for_ptr_cast(build_val_expr(id, depth + 1u), pc, blk, id), pc, blk);
+      };
+      CExpr* lhs_uptr = operand(insts[av].src0);
+      CExpr* rhs_uptr = operand(insts[av].src1);
       CExpr* addr_expr = builder->make_binary(
           insts[av].op == OP_ADD ? CBIN_ADD : CBIN_SUB, lhs_uptr, rhs_uptr, uptr_ty, pc, blk);
+      // AUDIT-R1-D-004: ldrsb w10 leaves a zero-extended word, and
+      // add/sub w10 wraps before its use as a 64-bit CAS address.
+      // The native pointer-width regression verifies the rendered bits.
+      if (insts[av].width == 32u) {
+        addr_expr = required_cast(CType::u(32u), addr_expr, pc, blk);
+        addr_expr = required_cast(uptr_ty, addr_expr, pc, blk);
+      }
       return builder->make_cast(CType::ptr_to(elem_ty), addr_expr, pc, blk);
     }
-    return builder->make_cast(CType::ptr_to(elem_ty), build_val_expr(addr_val, depth + 1u), pc, blk);
+    return builder->make_cast(
+        CType::ptr_to(elem_ty), widen_int_for_ptr_cast(build_val_expr(addr_val, depth + 1u), pc, blk, addr_val),
+        pc, blk);
   }
 
   CExpr* build_atomic_rmw_expr(uint32_t idx, uint32_t depth) const {

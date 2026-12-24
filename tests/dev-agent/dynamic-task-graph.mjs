@@ -100,6 +100,93 @@ async function testCleanupFallsBackToFrameDiscard() {
   pool.close();
 }
 
+async function testCompletedTaskGraphRetention() {
+  // Keep one real start in the provisioning phase while 63 others reach a
+  // terminal state through their public host. The full cache must evict in
+  // insertion order without dropping the in-progress graph.
+  let unblock;
+  const gate = new Promise((resolve) => { unblock = resolve; });
+  let provisions = 0;
+  const host = graphHost({
+    provision() {
+      if (++provisions === 1) return gate;
+      return { readyCount: 0 };
+    },
+    claim() { assert.fail('a graph without ready Workers must not claim'); },
+    release() { assert.fail('a graph without ready Workers must not release'); },
+    waitResult() { assert.fail('a graph without ready Workers must not wait'); },
+  });
+  const start = (id) => host.start({ graphId: id, tasks: [task('retention')] });
+  const active = start('starting');
+  try {
+    for (let i = 0; i < 63; i += 1) {
+      assert.equal((await start(`failed-${i}`)).state, 'FAILED');
+    }
+    assert.equal(host.status({ graphId: 'failed-0' }).state, 'FAILED', 'the boundary still retains 64 graphs');
+    assert.equal((await start('new')).state, 'FAILED');
+    assert.equal(host.status({ graphId: 'starting' }).state, 'STARTING');
+    assert.equal(host.status({ graphId: 'failed-1' }).state, 'FAILED');
+    assert.throws(() => host.status({ graphId: 'failed-0' }), { code: 'graph-missing' });
+    assert.equal(host.graphs.size, 64);
+  } finally {
+    host.close();
+    unblock({ readyCount: 0 });
+    await active;
+  }
+
+  const harness = new WorkerHarness({ complete: {}, hanging: { hang: true } });
+  const pool = harness.pool();
+  const completedHost = graphHost(pool);
+  completedHost.maxRetainedGraphs = 1;
+  try {
+    await completedHost.start({ graphId: 'passed', tasks: [task('complete')] });
+    assert.equal((await waitTerminal(completedHost, 'passed')).state, 'SUCCEEDED');
+    await completedHost.start({ graphId: 'cancelled', tasks: [task('hanging')] });
+    assert.throws(() => completedHost.status({ graphId: 'passed' }), { code: 'graph-missing' });
+    await waitFor(() => harness.pending.has('hanging'));
+    completedHost.cancel({ graphId: 'cancelled' });
+    assert.equal((await waitTerminal(completedHost, 'cancelled')).state, 'CANCELLED');
+    await completedHost.start({ graphId: 'next', tasks: [task('another-complete')] });
+    assert.throws(() => completedHost.status({ graphId: 'cancelled' }), { code: 'graph-missing' });
+    assert.equal((await waitTerminal(completedHost, 'next')).state, 'SUCCEEDED');
+  } finally {
+    completedHost.close();
+    pool.close();
+  }
+}
+
+async function testSchedulerFailureAbortsActiveGraph() {
+  const harness = new WorkerHarness({ retry: { failTimes: 1 }, hanging: { hang: true } });
+  const pool = harness.pool();
+  const host = new DynamicTaskGraphHost({
+    workerPool: pool, cryptoRef: webcrypto, pollMs: 1, cleanupTimeoutMs: 50,
+    retryBaseDelayMs: 100,
+    sleep(ms) {
+      if (ms >= 40) throw new Error('fixture scheduler wait failed');
+      return new Promise(resolve => setTimeout(resolve, ms));
+    },
+  });
+  try {
+    await host.start({
+      graphId: 'failed-scheduler', runId: 'fixture-run',
+      tasks: [{ ...task('retry'), maxAttempts: 2 }, { ...task('hanging'), timeoutMs: null }, task('dependent', ['hanging'])],
+      maxConcurrency: 2,
+    });
+    await waitFor(() => host.status({ graphId: 'failed-scheduler' }).error?.message === 'fixture scheduler wait failed');
+    const status = host.status({ graphId: 'failed-scheduler' });
+    assert.equal(status.state, 'FAILED');
+    assert.ok(status.finishedAt);
+    assert.equal(status.tasks.find(t => t.id === 'dependent').state, 'BLOCKED');
+    await waitFor(() => host.status({ graphId: 'failed-scheduler' }).activeCount === 0);
+    assert.equal(host.status({ graphId: 'failed-scheduler' }).state, 'FAILED');
+    assert.equal(host.status({ graphId: 'failed-scheduler' }).tasks.find(t => t.id === 'hanging').state, 'CANCELLED');
+    assert.equal(pool.status().claimedCount, 0);
+  } finally {
+    host.close();
+    pool.close();
+  }
+}
+
 async function testGraphValidationAndSupervisorRouting() {
   const harness = new WorkerHarness({ a: {} });
   const pool = harness.pool();
@@ -673,6 +760,8 @@ await testRetryAndDependencyFailurePropagation();
 await testTimeoutCancellationAndLeaseCleanup();
 await testCleanupFallsBackToFrameDiscard();
 await testGraphValidationAndSupervisorRouting();
+await testCompletedTaskGraphRetention();
+await testSchedulerFailureAbortsActiveGraph();
 await testOneStartPerLeaseAttemptAndExecutionOnlySuccess();
 await testLongTurnIsAwaitedNotPolled();
 await testDeadlineIsExplicitOrAbsent();

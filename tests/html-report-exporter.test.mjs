@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { collectReport, reportMarkdown } from '../js/ui/investigation-report.js';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -156,7 +157,14 @@ test('exportHtmlReport: extended §3.1 model, analysisFunctions precedence, Map 
 
   // Hardened offline CSP & no external network references
   assert.ok(res.html.includes(`content="${HTML_REPORT_CSP}"`));
-  assert.ok(res.html.includes("default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';"));
+  assert.match(HTML_REPORT_CSP, /^default-src 'none'; base-uri 'none'; form-action 'none'; /);
+  assert.doesNotMatch(HTML_REPORT_CSP, /unsafe-inline/);
+  for (const [tag, directive] of [['style', 'style-src'], ['script', 'script-src']]) {
+    const blocks = [...res.html.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))];
+    assert.equal(blocks.length, 1);
+    const digest = createHash('sha256').update(blocks[0][1], 'utf8').digest('base64');
+    assert.ok(HTML_REPORT_CSP.includes(`${directive} 'sha256-${digest}';`), `CSP hash does not match emitted ${tag} bytes`);
+  }
   assert.ok(res.html.includes('name="referrer" content="no-referrer"'));
   assert.equal(/https?:\/\//i.test(res.html), false, 'must not contain external http(s) URLs');
   assert.equal(/<link\b/i.test(res.html), false, 'must not contain external link tags');

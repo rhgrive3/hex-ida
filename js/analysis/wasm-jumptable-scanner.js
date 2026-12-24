@@ -9,6 +9,7 @@
 import { autoMerge, JUMP } from './auto-scan-merge.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { ensureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import {
@@ -73,10 +74,15 @@ function resolveWasmExports(opts) {
   }
   if (
     opts?.wasmExports
+    && !isRetiredEngine(opts.wasmExports)
     && typeof opts.wasmExports.hex_scan_arm64_jumptables === 'function'
     && opts.wasmExports.memory
   ) {
     return opts.wasmExports;
+  }
+  if (isRetiredEngine(opts?.wasmExports)) {
+    recordFallback('jumptable_scanner:engine_retired');
+    return null;
   }
   if (reqEngine !== 'wasm' && getEngineMode(opts) === 'js') {
     recordFallback('jumptable_scanner:wasm_disabled');
@@ -88,7 +94,7 @@ function resolveWasmExports(opts) {
   }
   try {
     const ex = getHexEngineExports(reqEngine ? { _engine: reqEngine } : null);
-    if (!ex || typeof ex.hex_scan_arm64_jumptables !== 'function' || !ex.memory) {
+    if (!ex || isRetiredEngine(ex) || typeof ex.hex_scan_arm64_jumptables !== 'function' || !ex.memory) {
       recordFallback('jumptable_scanner:exports_missing');
       return null;
     }
@@ -106,62 +112,59 @@ function scanChunkWasm(ex, chunkBytes, chunkTextVa, chunkMaxOut) {
   let outPtr = 0;
   const hasScratch = typeof ex.hex_engine_scratch_reset === 'function' && typeof ex.hex_engine_scratch_alloc === 'function';
 
-  try {
-  if (hasScratch) {
-    ex.hex_engine_scratch_reset();
-    inPtr = ex.hex_engine_scratch_alloc(chunkLen) >>> 0;
-    outPtr = ex.hex_engine_scratch_alloc(outBytes) >>> 0;
-    if (!inPtr || !outPtr) {
-      throw new Error('scratch_alloc_failed');
+  return withScannerScratch(ex, 'jumptable_scanner', () => {
+    if (hasScratch) {
+      inPtr = ex.hex_engine_scratch_alloc(chunkLen) >>> 0;
+      outPtr = ex.hex_engine_scratch_alloc(outBytes) >>> 0;
+      if (!inPtr || !outPtr) {
+        throw new Error('scratch_alloc_failed');
+      }
+    } else {
+      const rawBase = (typeof ex.__heap_base === 'object' && ex.__heap_base !== null)
+        ? Number(ex.__heap_base.value)
+        : Number(ex.__heap_base ?? 65536);
+      inPtr = ((rawBase + 7) & ~7) >>> 0;
+      outPtr = ((inPtr + chunkLen + 7) & ~7) >>> 0;
+      const needed = outPtr + outBytes;
+      if (needed > ex.memory.buffer.byteLength) {
+        ensureWasmMemoryCapacity(ex.memory, needed, 'wasm-jumptable-scanner');
+      }
     }
-  } else {
-    const rawBase = (typeof ex.__heap_base === 'object' && ex.__heap_base !== null)
-      ? Number(ex.__heap_base.value)
-      : Number(ex.__heap_base ?? 65536);
-    inPtr = ((rawBase + 7) & ~7) >>> 0;
-    outPtr = ((inPtr + chunkLen + 7) & ~7) >>> 0;
-    const needed = outPtr + outBytes;
-    if (needed > ex.memory.buffer.byteLength) {
-      ensureWasmMemoryCapacity(ex.memory, needed, 'wasm-jumptable-scanner');
+
+    new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(chunkBytes);
+    const vaLo = Number(chunkTextVa & 0xFFFFFFFFn) >>> 0;
+    const vaHi = Number((chunkTextVa >> 32n) & 0xFFFFFFFFn) >>> 0;
+    const count = ex.hex_scan_arm64_jumptables(inPtr, chunkLen, vaLo, vaHi, outPtr, chunkMaxOut) >>> 0;
+
+    const dv = new DataView(ex.memory.buffer, outPtr, count * RECORD_BYTES);
+    const results = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const base = i * RECORD_BYTES;
+      const brOff = dv.getUint32(base + 0, true);
+      const cmpOff = dv.getUint32(base + 4, true);
+      const entryCount = dv.getUint32(base + 8, true);
+      const tableVaLo = dv.getUint32(base + 12, true);
+      const tableVaHi = dv.getUint32(base + 16, true);
+      const elemWidth = dv.getUint8(base + 20);
+      const indexReg = dv.getUint8(base + 21);
+      const targetReg = dv.getUint8(base + 22);
+      const flags = dv.getUint8(base + 23);
+      results[i] = {
+        brOff,
+        cmpOff,
+        entryCount,
+        tableVa: BigInt(tableVaLo) | (BigInt(tableVaHi) << 32n),
+        elemWidth,
+        indexReg,
+        targetReg,
+        hasBounds: (flags & FLAG_HAS_BOUNDS) !== 0,
+        relativeAdd: (flags & FLAG_RELATIVE_ADD) !== 0,
+        hasTableVa: (flags & FLAG_HAS_TABLE_VA) !== 0,
+        flags,
+      };
     }
-  }
-
-  new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(chunkBytes);
-  const vaLo = Number(chunkTextVa & 0xFFFFFFFFn) >>> 0;
-  const vaHi = Number((chunkTextVa >> 32n) & 0xFFFFFFFFn) >>> 0;
-  const count = ex.hex_scan_arm64_jumptables(inPtr, chunkLen, vaLo, vaHi, outPtr, chunkMaxOut) >>> 0;
-
-  const dv = new DataView(ex.memory.buffer, outPtr, count * RECORD_BYTES);
-  const results = new Array(count);
-  for (let i = 0; i < count; i++) {
-    const base = i * RECORD_BYTES;
-    const brOff = dv.getUint32(base + 0, true);
-    const cmpOff = dv.getUint32(base + 4, true);
-    const entryCount = dv.getUint32(base + 8, true);
-    const tableVaLo = dv.getUint32(base + 12, true);
-    const tableVaHi = dv.getUint32(base + 16, true);
-    const elemWidth = dv.getUint8(base + 20);
-    const indexReg = dv.getUint8(base + 21);
-    const targetReg = dv.getUint8(base + 22);
-    const flags = dv.getUint8(base + 23);
-    results[i] = {
-      brOff,
-      cmpOff,
-      entryCount,
-      tableVa: BigInt(tableVaLo) | (BigInt(tableVaHi) << 32n),
-      elemWidth,
-      indexReg,
-      targetReg,
-      hasBounds: (flags & FLAG_HAS_BOUNDS) !== 0,
-      relativeAdd: (flags & FLAG_RELATIVE_ADD) !== 0,
-      hasTableVa: (flags & FLAG_HAS_TABLE_VA) !== 0,
-      flags,
-    };
-  }
-  return results;
-  } finally {
-    if (hasScratch) ex.hex_engine_scratch_reset();
-  }
+    return results;
+  });
 }
 
 function extractAddShift(w) {
@@ -641,8 +644,8 @@ export function scanArm64JumpTables(bytes, opts = {}) {
       );
       recordWasmCall('jumptable_scanner');
       return { tables, engine: 'wasm', truncated, unsupportedArch: false };
-    } catch (err) {
-      recordFallback('jumptable_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('jumptable_scanner:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('jumptable_scanner', 'scan');

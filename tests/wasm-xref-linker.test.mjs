@@ -428,6 +428,8 @@ test('203/204. writeback expires the page hint; FP lanes never alias GP lanes', 
     const page = textVa+0x10000n;
     for (const [name,word,expected] of [
       ['post load',0xf8408500,0],['pre store',0xf8008d00,0],
+      ['LDAPR post-index kills x8',0xd9c00903,0],
+      ['LDAPR offset preserves x8',0xf8bfc103,1],
       ['float pair post',0x6cc10500,0],['GP pair pre',0xa9810500,0],
       ['offset store',0xf9000500,1],['same-number FP destination',0xfd400028,1],
       ['GP destination',0xf9400028,0],['unconditional branch',0xd61f0000,0],

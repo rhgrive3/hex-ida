@@ -82,6 +82,50 @@ bool validate_and_analyze_dag(
                       has_width64);
 }
 
+// AUDIT-R2-C-01: ordinary masked zero tests can pass every sampled
+// check while changing the result (see test_ir_expr_naming_native.cpp).
+// The Boolean-cube rewrite models bitwise terms with the same Boolean
+// function at each bit. Decline it when any bitwise operand mixes bit
+// positions (arithmetic) or uses a non-uniform constant mask. This only
+// narrows the existing commit domain; it computes no new rewrite.
+bool has_unmodelled_bitwise_operand(
+    const HexMbaNode* nodes, uint32_t root, uint64_t full_mask,
+    uint8_t state[kMaxMbaNodes], bool& unsupported) {
+  enum : uint8_t { UNVISITED, UNIFORM_BITS, OTHER };
+  if (state[root] != UNVISITED) return state[root] == OTHER;
+  const auto& n = nodes[root];
+  bool other = false;
+  switch (n.op) {
+    case HEX_MBA_VAR:
+      break;
+    case HEX_MBA_CONST: {
+      const uint64_t v = static_cast<uint64_t>(n.imm) & full_mask;
+      other = v != 0u && v != full_mask;
+      break;
+    }
+    case HEX_MBA_NOT:
+    case HEX_MBA_AND:
+    case HEX_MBA_OR:
+    case HEX_MBA_XOR: {
+      const bool bad_left = has_unmodelled_bitwise_operand(nodes, n.lhs, full_mask, state, unsupported);
+      const bool bad_right = n.op != HEX_MBA_NOT &&
+          has_unmodelled_bitwise_operand(nodes, n.rhs, full_mask, state, unsupported);
+      other = bad_left || bad_right;
+      unsupported = unsupported || other;
+      break;
+    }
+    default: // Arithmetic operands are not bitwise Boolean terms.
+      has_unmodelled_bitwise_operand(nodes, n.lhs, full_mask, state, unsupported);
+      if (n.op == HEX_MBA_ADD || n.op == HEX_MBA_SUB) {
+        has_unmodelled_bitwise_operand(nodes, n.rhs, full_mask, state, unsupported);
+      }
+      other = true;
+      break;
+  }
+  state[root] = other ? OTHER : UNIFORM_BITS;
+  return other;
+}
+
 // O(N) memoized DAG evaluation to prevent exponential blowup on shared DAGs.
 uint64_t eval_memo_rec(
     const HexMbaNode* nodes, uint32_t count, uint32_t idx,
@@ -484,6 +528,7 @@ HexStatus hex_mba_verify_equiv(
   if (out_proof == nullptr) {
     return HEX_ERR_INVALID_ARG;
   }
+  *out_proof = {};
   uint32_t orig_unique = 0u;
   uint32_t cand_unique = 0u;
   uint32_t orig_vars = 0u;
@@ -496,13 +541,16 @@ HexStatus hex_mba_verify_equiv(
                                 cand_w32, cand_w64)) {
     return HEX_ERR_INVALID_ARG;
   }
-
-  for (uint32_t i = 0u; i < 8u; ++i) out_proof->coeff[i] = 0;
-  out_proof->simplified_kind = HEX_MBA_SIMP_NONE;
-  out_proof->committed = 0u;
+  // AUDIT-R1-C-001: fail closed on a mixed or mismatched width or a
+  // variable domain that omits a reachable variable. Native regression:
+  // test_ir_expr_naming_native.cpp (32 vs 64 bits, z with 2 slots).
+  if ((orig_w32 && orig_w64) || (cand_w32 && cand_w64) ||
+      orig_w32 != cand_w32 || num_vars > kMaxVars ||
+      ((orig_vars | cand_vars) >> num_vars) != 0u) {
+    return HEX_ERR_INVALID_ARG;
+  }
   out_proof->orig_cost = orig_unique;
   out_proof->simp_cost = cand_unique;
-  out_proof->out_node_count = 0u;
 
   run_3layer_proof(orig_nodes, orig_count, orig_root, cand_nodes, cand_count, cand_root, num_vars,
                    out_proof);
@@ -598,6 +646,16 @@ HexStatus hex_mba_simplify(
   run_3layer_proof(in_nodes, in_count, root_idx, cand_buf, builder.len, cand_root, num_vars,
                    out_proof);
 
+  // #10174: matching samples for x | (x & 255) do not establish the
+  // linear theorem. Do not report a rejected domain as a successful proof,
+  // even if the candidate costs as much (wave3-cff-mba-deobf.test.mjs).
+  if (out_proof->layer1_tt_ok == 1u) {
+    uint8_t state[kMaxMbaNodes]{};
+    bool unsupported = false;
+    has_unmodelled_bitwise_operand(in_nodes, root_idx,
+                                  has_w32 ? 0xFFFFFFFFULL : ~0ULL, state, unsupported);
+    if (unsupported) out_proof->layer1_tt_ok = 0u;
+  }
   // Commit ONLY if all 3 layers pass AND simplified AST strictly reduces cost.
   if (out_proof->layer1_tt_ok == 1u && out_proof->layer2_basis_ok == 1u &&
       out_proof->layer3_rand64_ok == 1u && builder.len < orig_cost) {

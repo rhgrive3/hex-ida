@@ -1738,6 +1738,10 @@ HexStatus propagate_ssa_types(
   }
 
   // 1c. Calls from mounted TIL prototypes (safe degradation if unmounted).
+  // R1-D-005: use the target's ABI when classified call-site data is absent.
+  // E.g. (uint64_t, __int128, int*) uses x1/x2 and x3 on Apple ARM64,
+  // not x2/x3 and x4 as under AAPCS64 (test_ir_ssa_types_native.cpp).
+  const auto fallback_abi = config != nullptr ? config->abi_variant : hex::abi::Arm64AbiVariant::AAPCS64;
   for (uint32_t i = 0u; i < value_count; ++i) {
     const IrInst& ins = fn.insts[i];
     if (ins.dead != 0u) continue;
@@ -1848,7 +1852,7 @@ HexStatus propagate_ssa_types(
         ret_proto.has_return = true;
         ret_proto.ret = til_type_to_abi_desc(sig.ret_hex_type, ret_ty);
         hex::abi::ClassifiedReturn cls_ret{};
-        hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::AAPCS64, ret_proto, cls_ret);
+        hex::abi::classify_call_return(fallback_abi, ret_proto, cls_ret);
         if (cls_ret.indirect || cls_ret.hidden_result_ptr_reg == 8u) {
           const SsaCallRegSnapshot* snap = find_call_snap(fn, i);
           const uint32_t x8_val =
@@ -1956,7 +1960,7 @@ HexStatus propagate_ssa_types(
       arg_proto.args = arg_descs;
 
       hex::abi::ClassifiedCallArgs cls_args{};
-      hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::AAPCS64, arg_proto, cls_args);
+      hex::abi::classify_arguments(fallback_abi, arg_proto, cls_args);
 
       const SsaCallRegSnapshot* snap = find_call_snap(fn, i);
       for (uint32_t a = 0u; a < cls_args.arg_count; ++a) {

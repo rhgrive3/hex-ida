@@ -74,10 +74,10 @@ export class DynamicTaskGraphHost {
     if (this.graphs.size < this.maxRetainedGraphs) return;
     for (const [id, graph] of this.graphs) {
       if (this.graphs.size < this.maxRetainedGraphs) break;
-      const st = graph?.status?.()?.status;
-      if (st === 'completed' || st === 'failed' || st === 'cancelled') {
-        this.graphs.delete(id);
-      }
+      // Audit R2-F-01: the 65th start must evict a terminal graph, not an
+      // active one. Use the graph's canonical state without a status snapshot.
+      // Regression: tests/dev-agent/dynamic-task-graph.mjs.
+      if (isGraphTerminal(graph.state) && graph.active.size === 0) this.graphs.delete(id);
     }
   }
 
@@ -637,10 +637,13 @@ export class DynamicTaskGraph {
         task.finishedAt = this.now();
       }
     }
-    if (this.active.size === 0) {
-      this.state = DEV_TASK_GRAPH_STATE.FAILED;
-      this.finishedAt = this.now();
-    }
+    // Audit R2-F-02: a rejected scheduler wait must stop every active task
+    // and preserve the failure outcome while its leases are being cleaned up.
+    // Regression: tests/dev-agent/dynamic-task-graph.mjs.
+    this.state = DEV_TASK_GRAPH_STATE.FAILED;
+    this.finishedAt = this.now();
+    this.cancelReason = 'graph-failed';
+    this.abortController.abort(this.cancelReason);
   }
 }
 

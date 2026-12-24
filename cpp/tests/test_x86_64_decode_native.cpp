@@ -247,6 +247,30 @@ static void test_additional_instructions() {
   CHECK(hex_x86_64_decode_one(movsxd, sizeof(movsxd), 0, &d) == HEX_OK);
   CHECK(d.valid == 1 && d.length == 3 && d.kind == HEX_X86_KIND_MOVSX && std::strcmp(d.mn, "movsxd") == 0);
 
+  // Same-width MOVSXD without REX.W is valid in 64-bit mode.
+  const uint8_t movsxd32[] = {0x63, 0xc1};
+  const uint8_t movsxd16[] = {0x66, 0x63, 0xc1};
+  CHECK(d.op_size == 64);
+  CHECK(hex_x86_64_decode_one(movsxd32, sizeof(movsxd32), 0, &d) == HEX_OK);
+  CHECK(d.valid && d.kind == HEX_X86_KIND_MOVSX && d.op_size == 32 && d.length == 2);
+  CHECK(hex_x86_64_decode_one(movsxd16, sizeof(movsxd16), 0, &d) == HEX_OK);
+  CHECK(d.valid && d.kind == HEX_X86_KIND_MOVSX && d.op_size == 16 && d.length == 3);
+
+  // The decoded value of an implicit-one shift is one, but the byte
+  // presence flag is reserved for encodings with a literal immediate.
+  const uint8_t shiftOpcodes[] = {0xd0, 0xd1, 0xd2, 0xd3, 0xc0, 0xc1};
+  for (const uint8_t opcode : shiftOpcodes) {
+    const uint8_t code[] = {opcode, 0xe0, 1};  // SHL AL/EAX by 1 or CL
+    const bool explicit_count = opcode == 0xc0 || opcode == 0xc1;
+    const bool by_cl = opcode == 0xd2 || opcode == 0xd3;
+    CHECK(hex_x86_64_decode_one(code, explicit_count ? 3u : 2u, 0, &d) == HEX_OK);
+    CHECK(d.valid && d.kind == HEX_X86_KIND_ALU && std::strcmp(d.mn, "shl") == 0);
+    CHECK(d.length == (explicit_count ? 3u : 2u));
+    CHECK(d.imm_size == (explicit_count ? 1u : 0u));
+    CHECK(((d.flags & HEX_X86_FLAG_HAS_IMM) != 0) == explicit_count);
+    CHECK(d.imm == (by_cl ? 0 : 1));
+  }
+
   // call rel32: e8 10 00 00 00
   const uint8_t call_rel[] = {0xe8, 0x10, 0x00, 0x00, 0x00};
   CHECK(hex_x86_64_decode_one(call_rel, sizeof(call_rel), 0x4000, &d) == HEX_OK);

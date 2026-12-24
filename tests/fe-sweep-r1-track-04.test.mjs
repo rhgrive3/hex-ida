@@ -58,13 +58,20 @@ class FakeElement extends FakeNode {
     this.hidden = false;
     this.open = false;
     this.value = '';
-    this.tabIndex = -1;
     this.id = '';
     this.offsetParent = {};
     this._scrolled = 0;
   }
   get className() { return this.classList.toString(); }
   set className(v) { this.classList._sync(v); }
+  // Reflect explicit tabindex without hiding the native default tab stops.
+  get tabIndex() {
+    const value = this.getAttribute('tabindex');
+    if (value != null && /^[+-]?\d+$/.test(value.trim())) return Number(value);
+    if (this.tagName === 'A') return this.attributes.has('href') ? 0 : -1;
+    return /^(BUTTON|INPUT|SELECT|TEXTAREA|SUMMARY)$/.test(this.tagName) ? 0 : -1;
+  }
+  set tabIndex(v) { this.setAttribute('tabindex', v); }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
   get childElementCount() { return this.children.length; }
   get nextSibling() {
@@ -186,7 +193,7 @@ function matchesSimple(el, sel) {
   if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
   if (sel.startsWith('#')) return el.id === sel.slice(1);
   if (sel === 'a[href]') return el.tagName === 'A' && el.attributes.has('href');
-  if (sel === '[tabindex="0"]') return el.tabIndex === 0 || el.getAttribute('tabindex') === '0';
+  if (sel === '[tabindex="0"]') return el.getAttribute('tabindex') === '0';
   const notDisabled = sel.endsWith(':not([disabled])');
   const tag = (notDisabled ? sel.slice(0, -':not([disabled])'.length) : sel).toUpperCase();
   if (el.tagName !== tag) return false;
@@ -310,11 +317,16 @@ test('T4-02: Sheet.trapFocus traps Shift+Tab on sheet root and includes <summary
   sheet.body.append(disc);
   const summary = disc.querySelector('summary');
   assert.ok(summary, 'disclosure summary exists');
+  const excluded = ui.el('button', '', 'Programmatic focus only');
+  excluded.tabIndex = -1;
+  sheet.body.append(excluded);
+  const done = sheet.root.querySelector('.sheet-done');
+  assert.ok(done, 'Done button exists');
 
   // Focus starts on sheet.root when there are no inputs.
   assert.equal(document.activeElement, sheet.root);
 
-  // Shift+Tab from sheet.root must wrap to last focusable (<summary>), not escape.
+  // Shift+Tab from the root wraps to the summary, not the explicit tabindex=-1 button.
   const ev1 = makeEvent('keydown', { key: 'Tab', shiftKey: true });
   sheet.root.dispatchEvent(ev1);
   assert.equal(ev1.defaultPrevented, true);
@@ -324,8 +336,7 @@ test('T4-02: Sheet.trapFocus traps Shift+Tab on sheet root and includes <summary
   const ev2 = makeEvent('keydown', { key: 'Tab', shiftKey: false });
   sheet.root.dispatchEvent(ev2);
   assert.equal(ev2.defaultPrevented, true);
-  assert.notEqual(document.activeElement, summary);
-  assert.ok(sheet.root.contains(document.activeElement));
+  assert.equal(document.activeElement, done);
 
   resetOverlays();
 });

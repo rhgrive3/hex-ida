@@ -95,6 +95,7 @@ export function createEngineClient({
   let nextId = 1;
   const pending = new Map();
   const retainedBinaries = new Map(); // binaryId -> Uint8Array (for re-hydration after respawn)
+  const binaryMutations = new Map(); // binaryId -> ordering state while requests remain outstanding
   let retainedWasmModule = null;
   const adapterCleanups = new WeakMap(); // WeakMap<adapter, () => void>
 
@@ -104,6 +105,7 @@ export function createEngineClient({
     if (expectedGen !== null && entry.gen !== expectedGen) return;
     pending.delete(id);
     if (entry.cleanupAbort) entry.cleanupAbort();
+    if (response.ok) entry.onAcknowledged?.(id);
     entry.resolve(response);
   }
 
@@ -179,33 +181,30 @@ export function createEngineClient({
   }
 
   async function rehydrateWorker(adapter, gen) {
-    if (retainedWasmModule) {
+    function sendRehydration(method, args, transfer) {
       const id = nextId++;
-      const res = await new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: null, gen });
-        adapter.postMessage({
-          type: 'call',
-          id,
-          method: 'wasm.init',
-          args: { module: retainedWasmModule },
-          budgetUnits: Infinity,
-        });
+        try {
+          adapter.postMessage({ type: 'call', id, method, args, budgetUnits: Infinity }, transfer);
+        } catch (error) {
+          // Audit F-03: a synchronous send refusal cannot leave an orphaned
+          // pending receipt. Regression: tests/platform/engine-worker.test.mjs.
+          pending.delete(id);
+          reject(error);
+        }
       });
+    }
+    if (retainedWasmModule) {
+      const res = await sendRehydration('wasm.init', { module: retainedWasmModule });
       if (!res || !res.ok) {
         throw new Error(`Worker rehydration failed during wasm.init: ${res?.error?.message || 'unknown error'}`);
       }
     }
     for (const [binaryId, bytes] of retainedBinaries.entries()) {
-      const id = nextId++;
       // Copy slice on respawn so main thread keeps authoritative copy if another respawn occurs
       const copy = bytes.slice();
-      const res = await new Promise((resolve) => {
-        pending.set(id, { resolve, budgetUnits: Infinity, cleanupAbort: null, gen });
-        adapter.postMessage(
-          { type: 'call', id, method: 'binary.load', args: { binaryId, bytes: copy }, budgetUnits: Infinity },
-          [copy.buffer],
-        );
-      });
+      const res = await sendRehydration('binary.load', { binaryId, bytes: copy }, [copy.buffer]);
       if (!res || !res.ok) {
         throw new Error(`Worker rehydration failed during binary.load(${binaryId}): ${res?.error?.message || 'unknown error'}`);
       }
@@ -220,7 +219,11 @@ export function createEngineClient({
     },
   });
 
-  async function call(method, args = {}, options = {}) {
+  function call(method, args = {}, options = {}) {
+    return callInternal(method, args, options);
+  }
+
+  async function callInternal(method, args = {}, options = {}, onAcknowledged = null) {
     const {
       signal = null,
       budgetUnits = Infinity,
@@ -297,7 +300,7 @@ export function createEngineClient({
         cleanupAbort = () => signal.removeEventListener('abort', onAbort);
       }
 
-      pending.set(id, { resolve, budgetUnits, cleanupAbort, gen: callGen });
+      pending.set(id, { resolve, budgetUnits, cleanupAbort, gen: callGen, onAcknowledged });
 
       if (lifecycle.isDisposed || lifecycle.currentWorker !== worker || lifecycle.generation !== callGen) {
         settlePending(id, {
@@ -329,24 +332,51 @@ export function createEngineClient({
     });
   }
 
+  async function runBinaryMutation(id, method, args, transfer, snapshot) {
+    let state = binaryMutations.get(id);
+    if (!state) {
+      state = { active: 0, issued: 0, releaseBarrier: 0, lastAck: 0 };
+      binaryMutations.set(id, state);
+    }
+    const issue = ++state.issued;
+    state.active += 1;
+    if (method === 'binary.release') {
+      // A release is an immediate instruction not to restore earlier bytes,
+      // even when a respawn aborts the release RPC before its ACK arrives.
+      state.releaseBarrier = issue;
+      retainedBinaries.delete(id);
+    }
+    try {
+      return await callInternal(method, args, { transfer }, dispatchId => {
+        // Audit F-02: only genuine successes publish. A delayed older ACK
+        // cannot replace newer bytes or revive a released binary. Failed
+        // loads leave the last confirmed state intact.
+        // Regression: tests/platform/engine-worker.test.mjs.
+        if (issue < state.releaseBarrier || dispatchId <= state.lastAck) return;
+        state.lastAck = dispatchId;
+        if (snapshot) retainedBinaries.set(id, snapshot);
+        else retainedBinaries.delete(id);
+      });
+    } finally {
+      if (--state.active === 0) binaryMutations.delete(id);
+    }
+  }
+
   async function loadBinary(binaryId, bytes, { retainForRespawn = false } = {}) {
     const id = String(binaryId || 'default');
     const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    if (retainForRespawn) {
-      retainedBinaries.set(id, view);
-      const copy = view.slice();
-      return call('binary.load', { binaryId: id, bytes: copy }, { transfer: [copy.buffer] });
-    }
-    const transfer = view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
+    // Snapshot retained bytes; the caller may later mutate or transfer its view.
+    // Only the non-retained path transfers the caller's buffer to the Worker.
+    const snapshot = retainForRespawn ? new Uint8Array(view) : null;
+    const transfer = !snapshot && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
       ? [view.buffer]
       : [];
-    return call('binary.load', { binaryId: id, bytes: view }, { transfer });
+    return runBinaryMutation(id, 'binary.load', { binaryId: id, bytes: snapshot ?? view }, transfer, snapshot);
   }
 
   async function releaseBinary(binaryId) {
     const id = String(binaryId || 'default');
-    retainedBinaries.delete(id);
-    return call('binary.release', { binaryId: id });
+    return runBinaryMutation(id, 'binary.release', { binaryId: id }, [], null);
   }
 
   async function initWasm({ module = null, bytes = null } = {}) {

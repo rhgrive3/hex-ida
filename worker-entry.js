@@ -5,6 +5,7 @@ import { RUNTIME_BUILD } from './.runtime-build/runtime-secrets.js';
 import { PRIVILEGED_BUILD } from './.runtime-build/privileged-assets.js';
 import { createAuthHandler } from './js/auth/server/router.js';
 import { AuthRepository } from './js/auth/server/repository.js';
+import { consumeOAuthStartWindow, pruneOAuthStartWindow } from './js/auth/server/oauth-start-rate-limit.js';
 import { AI_CAPABILITY_HEADER, verifyAICapability } from './js/auth/server/ai-capability.js';
 import { DEPLOYMENT_COMMIT } from './js/userscript/deployment-identity.generated.js';
 import { CHATGPT_ORIGINS, isAllowedRequestOrigin, isAllowedOpenJevOrigin } from './js/userscript/request-origin-policy.js';
@@ -25,6 +26,7 @@ import {
 const AI_CAPABILITY_SIGNING_KEY = runtimeAICapabilitySigningKey();
 const handleAuth = createAuthHandler({
   privileged: PRIVILEGED_BUILD,
+  requireDistributedOAuthStartLimit: true,
   aiCapability: AI_CAPABILITY_SIGNING_KEY ? { signingKey: AI_CAPABILITY_SIGNING_KEY, buildId: RUNTIME_BUILD.manifest.buildId } : null,
 });
 const QUOTA_STATE_KEY = 'quota';
@@ -48,6 +50,11 @@ export class AIQuota extends DurableObject {
     const { state, released } = releaseQuotaState(previous, token, Date.now(), AI_QUOTA);
     await this.ctx.storage.put(QUOTA_STATE_KEY, state); return { released };
   }
+}
+
+export class OAuthStartRateLimit extends DurableObject {
+  consume() { return consumeOAuthStartWindow(this.ctx.storage); }
+  alarm() { return pruneOAuthStartWindow(this.ctx.storage); }
 }
 
 export class RuntimeBootstrap extends DurableObject {

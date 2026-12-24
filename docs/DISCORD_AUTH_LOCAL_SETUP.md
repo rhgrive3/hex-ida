@@ -52,7 +52,8 @@ HEX_OWNER_DISCORD_ID="<owner Discord user ID>"
   (required so Admin, auth, and private paths never fall through to public
   static assets)
 - Durable Objects (SQLite-backed): `AI_QUOTA` (`AIQuota`) and
-  `RUNTIME_BOOTSTRAP` (`RuntimeBootstrap`)
+  `RUNTIME_BOOTSTRAP` (`RuntimeBootstrap`); OAuth starts additionally use
+  `OAUTH_START_RATE_LIMIT` (`OAuthStartRateLimit`)
 - D1 database binding: `AUTH_DB` (`database_name: "hex-auth"`,
   `migrations_dir: "migrations/auth"`, production UUID configured in
   `wrangler.jsonc`)
@@ -62,6 +63,14 @@ exactly: same Worker origin and `/auth/discord/callback`, with no query or
 fragment. Production requires HTTPS. Loopback HTTP is accepted only for local
 development, though Secure `__Host-` cookies mean HTTPS is preferred for full
 browser acceptance.
+
+Both OAuth start endpoints share one per-client quota (30 starts per 60
+seconds) through the SQLite Durable Object. An exhausted quota returns 429 and
+Retry-After. Missing Cloudflare client identity or an unavailable limiter
+returns 503 before creating a login transaction; the deployed Worker has no
+process-local fallback. Callback, polling, and existing sessions are unchanged.
+Custom local HTTP harnesses for the deployed entrypoint must supply their
+fixture client identity and the DO binding rather than using forwarding headers.
 
 ## D1 migrations
 

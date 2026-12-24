@@ -2589,6 +2589,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
 
         const rel = Words.pcRelTarget(w, pc);
         if (rel) {
+          if (rel.reg === 31) continue; // ADR/ADRP XZR do not write SP.
           provenance.note(rel.reg, rel.value, index);
           if (!rel.page) addRef(pc, rel.value, 0);
           continue;

@@ -1380,9 +1380,167 @@ void test_r4_abi_classifier_regressions() {
   }
 }
 
+// AUDIT-R2-D-01: the by-value ABI of a proven aggregate must not
+// depend on whether its tag happens to be a generic pointer keyword.
+void test_pointer_spelling_cannot_override_aggregate() {
+  using namespace hex::abi;
+  MemberDesc fields[3]{};
+  for (uint32_t i = 0; i < 3u; ++i) {
+    fields[i].type_name = "uint64_t";
+    fields[i].bits = 64u;
+    fields[i].bytes = 8u;
+    fields[i].alignment = 8u;
+    fields[i].byte_offset = 8u * i;
+  }
+  TypeDesc type{};
+  type.bits = 192u;
+  type.bytes = 24u;
+  type.alignment = 8u;
+  type.has_layout = true;
+  type.has_explicit_bytes = true;
+  type.members = fields;
+  type.member_count = 3u;
+  type.is_aggregate = TriBool::TRUE_VAL;
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.arg_count = 1u;
+  proto.args = &type;
+  proto.has_return = true;
+  for (const auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    for (const auto* spelling : {"struct Chunk", "struct Block", "struct Object"}) {
+      for (const auto metadata : {TriBool::FALSE_VAL, TriBool::UNSET}) {
+        type.type_name = spelling;
+        type.is_pointer = metadata;
+        proto.ret = type;
+        ClassifiedCallArgs args{};
+        ClassifiedReturn ret{};
+        classify_arguments(abi, proto, args);
+        classify_call_return(abi, proto, ret);
+        assert(args.arg_count == 1u && !args.partial);
+        assert(args.args[0].abi_class == AbiClass::AGGREGATE_INDIRECT_COPY);
+        assert(args.args[0].aggregate && args.args[0].pointee_bits == 192u);
+        assert(!ret.partial && ret.indirect && ret.aggregate);
+        assert(ret.hidden_result_ptr_reg == 8u);
+      }
+    }
+  }
+  type = {};
+  type.type_name = "struct Block *";
+  type.bits = 64u;
+  for (const auto metadata : {TriBool::TRUE_VAL, TriBool::UNSET}) {
+    type.is_pointer = metadata;
+    proto.ret = type;
+    ClassifiedCallArgs args{};
+    ClassifiedReturn ret{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, args);
+    classify_call_return(Arm64AbiVariant::AAPCS64, proto, ret);
+    assert(args.arg_count == 1u && args.args[0].pointer && !args.args[0].aggregate);
+    assert(ret.abi_class == AbiClass::POINTER && !ret.indirect && !ret.aggregate);
+  }
+}
+
+// AUDIT-R2-D-02 and AUDIT-R1-D-006: use stack placement and exact signed tokens.
+void test_arg_signed_metadata() {
+  using namespace hex::abi;
+  MemberDesc members[3]{};
+  for (uint32_t i = 0; i < 3u; ++i) {
+    members[i].type_name = "uint64_t";
+    members[i].bits = 64u;
+    members[i].bytes = 8u;
+    members[i].alignment = 8u;
+    members[i].byte_offset = i * 8u;
+  }
+  TypeDesc wide{};
+  wide.type_name = "struct Chunk";
+  wide.bits = 192u;
+  wide.bytes = 24u;
+  wide.alignment = 8u;
+  wide.is_aggregate = TriBool::TRUE_VAL;
+  wide.has_layout = true;
+  wide.has_explicit_bytes = true;
+  wide.members = members;
+  wide.member_count = 3u;
+  for (const auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    TypeDesc params[9]{};
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = params;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      params[i].type_name = "uint64_t";
+      params[i].bits = 64u;
+    }
+    params[8] = wide;
+    proto.arg_count = 9u;
+    ClassifiedCallArgs args{};
+    classify_arguments(abi, proto, args);
+    assert(args.arg_count == 9u && !args.partial);
+    assert(args.args[8].abi_class == AbiClass::AGGREGATE_INDIRECT_COPY);
+    assert(args.args[8].location == ArgLocation::STACK && args.total_stack_bytes == 8u);
+    assert(args.stack_args_may_contain_pointers);
+
+    params[0] = wide;
+    proto.arg_count = 1u;
+    classify_arguments(abi, proto, args);
+    assert(args.arg_count == 1u && !args.partial);
+    assert(args.args[0].abi_class == AbiClass::AGGREGATE_INDIRECT_COPY);
+    assert(args.args[0].location == ArgLocation::REGISTER && args.total_stack_bytes == 0u);
+    assert(!args.stack_args_may_contain_pointers);
+  }
+
+  struct SignedCase { const char* name; TriBool explicit_signed; bool expected; };
+  const SignedCase signed_cases[] = {
+      {"const int32_t", TriBool::UNSET, true},
+      {"long int const", TriBool::UNSET, true},
+      {"long long", TriBool::UNSET, true},
+      {"signed char", TriBool::UNSET, true},
+      {"signed __int64", TriBool::UNSET, true},
+      {"signed __int128", TriBool::UNSET, true},
+      {"const signed __int128", TriBool::UNSET, true},
+      {"unsigned __int128", TriBool::UNSET, false},
+      {"signed __int128", TriBool::FALSE_VAL, false},
+      {"const int_least32_t", TriBool::UNSET, true},
+      {"int_fast64_t", TriBool::UNSET, true},
+      {"unsigned long int", TriBool::UNSET, false},
+      {"ssize_t", TriBool::UNSET, true},
+      {"const ptrdiff_t", TriBool::UNSET, true},
+      {"CGPoint", TriBool::UNSET, false},
+      {"NSPoint", TriBool::UNSET, false},
+      {"ui::Point", TriBool::UNSET, false},
+      {"MyInteger", TriBool::UNSET, false},
+      {"long double", TriBool::UNSET, false},
+      {"NamedInteger", TriBool::TRUE_VAL, true},
+      {"int32_t", TriBool::FALSE_VAL, false},
+  };
+  TypeDesc param{};
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.arg_count = 1u;
+  proto.args = &param;
+  for (const auto& c : signed_cases) {
+    param.type_name = c.name;
+    param.bits = std::strstr(c.name, "__int128") ? 128u : 64u;
+    param.is_signed = c.explicit_signed;
+    hex::decomp::ir::IrCallSiteMaterialization ir_call{};
+    hex::decomp::ir::materialize_call_abi(Arm64AbiVariant::DARWIN_ARM64, 0, proto, ir_call);
+    assert(ir_call.arg_count == 1u && ir_call.args[0].kind != hex::decomp::ir::CallArgBindingKind::UNKNOWN);
+    assert(ir_call.args[0].is_signed == c.expected);
+  }
+
+  for (const char* name : {"struct StatePoint", "struct uint_pair", "struct signed_result"}) {
+    wide.type_name = name;
+    proto.args = &wide;
+    hex::decomp::ir::IrCallSiteMaterialization ir_call{};
+    hex::decomp::ir::materialize_call_abi(Arm64AbiVariant::DARWIN_ARM64, 0, proto, ir_call);
+    assert(ir_call.arg_count == 1u && ir_call.args[0].is_aggregate && ir_call.args[0].kind != hex::decomp::ir::CallArgBindingKind::UNKNOWN);
+    assert(!ir_call.args[0].is_signed);
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_arg_signed_metadata();
+  test_pointer_spelling_cannot_override_aggregate();
   test_darwin_variadic_stack_overalignment();
   test_r2_abi_boundary_regressions();
   test_r4_abi_classifier_regressions();

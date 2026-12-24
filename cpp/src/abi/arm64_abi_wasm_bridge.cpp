@@ -161,10 +161,16 @@ class JsonReader {
           case 't': c = '\t'; break;
           case 'b': c = '\b'; break;
           case 'f': c = '\f'; break;
-          default: c = esc; break;
+          // AUDIT-R2-D-03: no Unicode escape decoder in this bounded
+          // reader. Refuse unsupported escapes instead of changing them.
+          // Source-built ABI conformance covers the 1023-byte boundary.
+          default: return nullptr;
         }
+      } else if (static_cast<unsigned char>(c) < 0x20u) {
+        return nullptr;
       }
-      if (tlen + 1u < sizeof(tmp)) tmp[tlen++] = c;
+      if (tlen + 1u >= sizeof(tmp)) return nullptr;
+      tmp[tlen++] = c;
     }
     if (pos_ >= len_ || buf_[pos_] != '"') return nullptr;
     ++pos_;
@@ -1139,6 +1145,10 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   if (is_return) d.non_trivial_for_calls = has_nontrivial_return_hint(obj_id) || has_nontrivial_return_hint(aggregate);
   if (aggregate >= 0 && g_ws.nodes[aggregate].kind != JsonNode::BOOL &&
       g_ws.nodes[aggregate].kind != JsonNode::NUL) {
+    // A structured result layout takes precedence over generic pointer
+    // keywords in its name, even without a separate aggregate flag.
+    // Explicit pointer metadata still takes precedence in the classifier.
+    if (g_ws.nodes[aggregate].kind == JsonNode::OBJ) d.is_aggregate = TriBool::TRUE_VAL;
     read_structured_return_layout(obj_id, aggregate, d);
     return d;
   }
@@ -1869,6 +1879,16 @@ bool valid_return_metadata(int32_t record, int32_t defaults = -1, uint32_t depth
   return true;
 }
 
+bool valid_structured_return_kind(int32_t prototype) {
+  const int32_t layout = obj_get(prototype, "returnAggregate");
+  if (layout < 0 || g_ws.nodes[layout].kind != JsonNode::OBJ) return true;
+  // A non-boolean tag must not let a structured result claim either an
+  // indirect register or a pointer via its name. Match the JS ABI boundary.
+  constexpr const char* kFlags[] = {"aggregate", "isAggregate", "pointer", "isPointer"};
+  const auto get = [prototype](const char* key) { return obj_get(prototype, key); };
+  return valid_metadata_kind(get, kFlags, JsonNode::BOOL);
+}
+
 bool valid_call_return_metadata(int32_t inp, int32_t opts, int32_t prototype) {
   constexpr const char* kCallingConvention[] = {"callingConvention", "convention", "cc"};
   const auto get = [inp](const char* key) { return obj_get(inp, key); };
@@ -1954,7 +1974,8 @@ uint32_t hex_classify_arm64_abi_vector(
     write_call_args_json(writer, g_ws.call_args, variant);
   } else if (cstr_eq(op_str, "classifyCallReturn")) {
     const int32_t cp = (inp >= 0) ? obj_get(inp, "callPrototype") : -1;
-    if (strict_darwin && !valid_call_return_metadata(inp, opts, cp)) {
+    if (!valid_structured_return_kind(cp) ||
+        (strict_darwin && !valid_call_return_metadata(inp, opts, cp))) {
       write_invalid_return_metadata(writer);
       return writer.ok() ? writer.size() : 0u;
     }
@@ -2010,6 +2031,10 @@ uint32_t hex_classify_arm64_abi_vector(
     if (fp < 0 || g_ws.nodes[fp].kind == JsonNode::NUL ||
         (g_ws.nodes[fp].kind == JsonNode::BOOL && !g_ws.nodes[fp].bool_val)) fp = merged_obj("prototype");
     if (fp >= 0 && g_ws.nodes[fp].kind != JsonNode::OBJ) fp = -1;
+    if (!valid_structured_return_kind(fp)) {
+      write_invalid_return_metadata(writer);
+      return writer.ok() ? writer.size() : 0u;
+    }
     g_ws.proto.has_return = true;
     if (fp >= 0) {
       g_ws.proto.ret = parse_type_desc(fp, true);

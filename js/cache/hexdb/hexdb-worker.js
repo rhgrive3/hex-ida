@@ -177,7 +177,7 @@ export class HexDbWorkerHost {
             evict: (needed) => {
               const cur = backend._totalBytes;
               const target = Math.max(0, cur - needed);
-              return backend.evictToBytes(target);
+              return backend.evictToBytes(target, { includeWalBytes: true });
             },
           });
           return res;
@@ -394,6 +394,9 @@ export class HexDbWorkerHost {
       }
       try {
         return await this._executeMethod(method, params, reqId);
+      } catch (err) {
+        if (err?.committed === true) await this._syncMemoryAccounting();
+        throw err;
       } finally {
         if (isForeground) {
           this._converger.notifyForegroundEnd();
@@ -451,6 +454,7 @@ export class HexDbWorkerHost {
         error: {
           code: err?.code || 'HEXDB_ERROR',
           message: err?.message || String(err),
+          ...(err?.committed === true ? { committed: true, committedLsn: err.committedLsn } : {}),
         },
       });
     } finally {

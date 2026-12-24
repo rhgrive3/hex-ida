@@ -10,6 +10,10 @@ import { runProductionDeploy } from '../scripts/deploy-production.mjs';
 const validA = Buffer.from(JSON.stringify({
   main: './worker-entry.js',
   assets: { directory: './dist', run_worker_first: true },
+  durable_objects: {
+    bindings: [{ name: 'OAUTH_START_RATE_LIMIT', class_name: 'OAuthStartRateLimit' }],
+  },
+  exports: { OAuthStartRateLimit: { type: 'durable-object', storage: 'sqlite' } },
   d1_databases: [{
     binding: 'AUTH_DB',
     database_name: 'hex-auth',
@@ -116,11 +120,13 @@ test('#9356 the real validator can parse the inherited stable jsonc path', () =>
       run(file, args, options) {
         calls++;
         if (calls === 1) {
-          return spawnSync(file, args, {
+          const validation = spawnSync(file, args, {
             ...options,
             stdio: ['ignore', 'pipe', 'pipe', options.stdio[3]],
             encoding: 'utf8',
           });
+          assert.equal(validation.status, 0, validation.stderr || validation.error?.message);
+          return validation;
         }
         return ok;
       },

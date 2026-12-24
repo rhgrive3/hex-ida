@@ -121,16 +121,38 @@ HexStatus hex_cff_unflatten(
     }
   }
 
-  static uint32_t in_deg[kMaxCffBlocks];
-  static uint32_t out_deg[kMaxCffBlocks];
-  static uint32_t edge_src[kMaxCffEdges];
-  static uint32_t edge_dst[kMaxCffEdges];
+  // Stack-local work buffer (44,800 B, ~4.3% of 1 MiB WASM stack) keeps
+  // hex_cff_unflatten reentrant and thread-safe without heap allocation.
+  struct CffWorkBuf {
+    HexCffEdge draft[kMaxCffEdges];
+    BitSet256 seen_edge[kMaxCffBlocks];
+    BitSet256 dom[kMaxCffBlocks];
+    uint32_t edge_src[kMaxCffEdges];
+    uint32_t edge_dst[kMaxCffEdges];
+    uint32_t in_deg[kMaxCffBlocks];
+    uint32_t out_deg[kMaxCffBlocks];
+    uint32_t queue[kMaxCffBlocks];
+    uint8_t reachable[kMaxCffBlocks];
+    uint8_t is_real[kMaxCffBlocks];
+    uint8_t is_spine[kMaxCffBlocks];
+  };
+  CffWorkBuf work;
+  auto& in_deg = work.in_deg;
+  auto& out_deg = work.out_deg;
+  auto& edge_src = work.edge_src;
+  auto& edge_dst = work.edge_dst;
+  auto& seen_edge = work.seen_edge;
+  auto& reachable = work.reachable;
+  auto& queue = work.queue;
+  auto& dom = work.dom;
+  auto& is_real = work.is_real;
+  auto& is_spine = work.is_spine;
+  auto& draft = work.draft;
+
   for (uint32_t i = 0u; i < block_count; ++i) {
     in_deg[i] = 0u;
     out_deg[i] = 0u;
   }
-
-  static BitSet256 seen_edge[kMaxCffBlocks];
   for (uint32_t i = 0u; i < block_count; ++i) seen_edge[i].clear();
 
   uint32_t valid_edge_count = 0u;
@@ -146,8 +168,6 @@ HexStatus hex_cff_unflatten(
   }
 
   // Compute reachability from entry_idx via BFS.
-  static uint8_t reachable[kMaxCffBlocks];
-  static uint32_t queue[kMaxCffBlocks];
   for (uint32_t i = 0u; i < block_count; ++i) reachable[i] = 0u;
   uint32_t qh = 0u;
   uint32_t qt = 0u;
@@ -172,7 +192,6 @@ HexStatus hex_cff_unflatten(
   }
 
   // Compute iterative dominator sets over reachable nodes.
-  static BitSet256 dom[kMaxCffBlocks];
   for (uint32_t i = 0u; i < block_count; ++i) {
     if (i == entry_idx) {
       dom[i].clear();
@@ -263,8 +282,6 @@ HexStatus hex_cff_unflatten(
   }
 
   // Classify real blocks vs spine blocks.
-  static uint8_t is_real[kMaxCffBlocks];
-  static uint8_t is_spine[kMaxCffBlocks];
   for (uint32_t i = 0u; i < block_count; ++i) {
     is_real[i] = 0u;
     is_spine[i] = 0u;
@@ -337,7 +354,8 @@ HexStatus hex_cff_unflatten(
   const bool entry_inits_state =
       ((blocks[entry_idx].flags & HEX_CFF_BLK_UPDATES_STATE) != 0u) &&
       ((blocks[entry_idx].flags & HEX_CFF_BLK_COND_UPDATE) == 0u) &&
-      (state_var == 0u || blocks[entry_idx].state_var_id == state_var);
+      (state_var == 0u || blocks[entry_idx].state_var_id == 0u ||
+       blocks[entry_idx].state_var_id == state_var);
   if (!entry_inits_state) {
     out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
     out_result->guard_fail_reason = HEX_CFF_GUARD_UNRESOLVED_EDGE;
@@ -364,7 +382,6 @@ HexStatus hex_cff_unflatten(
   }
 
   // Stage 2 & 3: Dry-run state-transition edge recovery into local draft buffer.
-  static HexCffEdge draft[kMaxCffEdges];
   uint32_t draft_count = 0u;
   uint32_t uncond_count = 0u;
   uint32_t cond_count = 0u;

@@ -110,6 +110,16 @@ test('A01-26: arm64-insn-bits.js parity with cpp/include/arm64_insn_bits.hpp', (
   assert.equal(braa.gpRead, (1 << 1) | (1 << 2));
 });
 
+test('R2-B-01 RCpc register-load encoding requires every fixed Rs bit', () => {
+  for (let size = 0; size < 4; size++) {
+    const word = (0x38bfc020 | (size << 30)) >>> 0;
+    assert.equal(isLdaprInsn(word), true);
+    for (let rs = 0; rs < 31; rs++) {
+      assert.equal(isLdaprInsn((word & ~(31 << 16)) | (rs << 16)), false);
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // A01-33 & A07-25: Slicing abort cache safety & no dangling edges
 // ---------------------------------------------------------------------------

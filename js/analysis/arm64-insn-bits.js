@@ -96,9 +96,14 @@ export function isNeonStructLdst(w) {
     ((w & 0xBF800000) >>> 0) === 0x0D800000;
 }
 
+// HEX-AUDIT-R2-B-01: only the word/dword LDAPR forms have post-index.
+export function isLdaprPostIndex(w) {
+  return ((w & 0xBFFFFC00) >>> 0) === 0x99C00800;
+}
+
 export function isLdaprInsn(w) {
   w = w >>> 0;
-  return ((w & 0x3FE0FC00) >>> 0) === 0x38A0C000;
+  return ((w & 0x3FFFFC00) >>> 0) === 0x38BFC000 || isLdaprPostIndex(w);
 }
 
 export function isLdapurStlurInsn(w) {
@@ -509,11 +514,15 @@ export function decodeRegUsage(w) {
   if (isLdaprInsn(w)) {
     const rn = (w >>> 5) & 31;
     const rt = w & 31;
+    const post = isLdaprPostIndex(w);
     if (rn < 31) {
       u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
       u.gpBaseRead = (u.gpBaseRead | (1 << rn)) >>> 0;
+      if (post) addGpW(rn, true);
     }
     addGpW(rt, ((w >>> 30) & 3) === 3);
+    // HEX-AUDIT-R2-B-01: constrained overlapping writeback does not prove X0's width.
+    if (post && rn === 0 && rt === 0) u.retWriteKind = 0;
     return u;
   }
   if (isLdapurStlurInsn(w)) {

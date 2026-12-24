@@ -261,7 +261,7 @@ export class HexDbMemoryBackend {
   /**
    * Explicitly evict LRU entries down to targetBytes (called by MemoryBudget under pressure).
    */
-  evictToBytes(targetBytes) {
+  evictToBytes(targetBytes, { includeWalBytes = false } = {}) {
     this._assertOpen();
     const target = Number.isFinite(Number(targetBytes)) ? Math.max(0, Number(targetBytes)) : 0;
     let freed = 0;
@@ -280,7 +280,11 @@ export class HexDbMemoryBackend {
       this._evictedCount += 1;
       this._degraded = true;
     }
-    return freed;
+    // R1-H-008: emergency eviction must also free references in this
+    // in-memory-only WAL. An empty compaction preserves the monotonic LSN.
+    const walFreed = target === 0 ? this._wal.byteLength : 0;
+    if (walFreed) this._wal.compact({ writeCheckpointMarker: false });
+    return freed + (includeWalBytes ? walFreed : 0);
   }
 
   async put(shard, key, value) {

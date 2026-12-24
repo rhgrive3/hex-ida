@@ -661,6 +661,54 @@ static void test_long_ssa_chain_defined_before_use() {
   }
 }
 
+// AUDIT-R1-D-002 negative control: at this revision atomic CAS does not
+// use the regular load/store pointer summaries. The real backend preserves
+// a full-width index and only emits a narrow cast when the IR asks for one.
+// Probe the emitted pointer expression without dereferencing an address.
+static void test_atomic_signed_index_width() {
+  constexpr uint8_t source_widths[] = {64u, 32u};
+  for (const uint8_t src_bits : source_widths) {
+    hex::Arena arena;
+    arena.init_fixed(g_val_arena, sizeof(g_val_arena));
+    IrInst insts[12]{};
+    const auto set = [&](uint32_t i, IrOp op, uint32_t a = kNoVal, uint32_t b = kNoVal) {
+      insts[i] = mk_inst(op, 64u, 0u, 0x9200u + 4u * i);
+      insts[i].reg_class = REG_CLASS_GP;
+      insts[i].src0 = a;
+      insts[i].src1 = b;
+    };
+    for (uint32_t i = 0; i < 4u; ++i) {
+      set(i, OP_PARAM);
+      insts[i].slot = reg_slot_gp(i);
+      insts[i].imm = i;
+    }
+    set(4, OP_SEXT, 1);
+    insts[4].imm = src_bits;
+    set(5, OP_CONST);
+    insts[5].imm = 3;
+    set(6, OP_SHL, 4, 5);
+    set(7, OP_ADD, 0, 6);
+    set(8, OP_ATOMIC_CAS, 7, 2);
+    insts[8].src2 = 3u;
+    insts[8].subop = ATOMIC_CAS;
+    insts[8].mem_bytes = 8u;
+    uint32_t count = 9u;
+    BlockTerm term{TERM_RET, 64, 0, 0, 8, -1, -1, 0x9224};
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 12u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::u(64u);
+    const auto res = run_ir_c_backend(arena, in, cfg);
+    assert(res.ok && validate_ir_v2_c_output(res).ok);
+    assert(contains(res.printed, "__atomic_compare_exchange_n("));
+    assert(contains(res.printed, "(int32_t)") == (src_bits == 32u));
+  }
+}
+
 static void test_atomic_cas_fail_closed_and_diag() {
   auto make_cas_base = [](IrInst* insts) {
     insts[0] = mk_inst(OP_PARAM, 64, 0, 0x9000);
@@ -944,6 +992,7 @@ int main() {
   test_missing_phi_predecessor_rejected();
   test_long_ssa_chain_defined_before_use();
   test_e3_explicit_ops_zero_unhandled();
+  test_atomic_signed_index_width();
   test_atomic_cas_fail_closed_and_diag();
   test_validator_fail_closed_and_void_return();
   std::printf("test_ir_c_validate_native: ALL PASS\n");

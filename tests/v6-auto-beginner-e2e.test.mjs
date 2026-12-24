@@ -783,8 +783,10 @@ test('mountBeginnerWorkflowPanel refreshes activeCard with latest v6Enrichment (
   h2.update(); // safe no-op after dispose
 });
 
-test('openFile & selectSlice start _startV6AutoAnalysis on ensureBinaryId/restoreAnalysisSession/restoreDeltaSession failures and sampleOpen', async () => {
+test('openFile & selectSlice start _startV6AutoAnalysis on ensureBinaryId/restoreAnalysisSession/restoreDeltaSession failures and sampleOpen', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const startedCalls = [];
+  const restoreErrors = [];
   const makeFakeApp = ({ ensureFails = false, restoreAnalysisFails = false, restoreDeltaFails = false, sampleOpen = false, staleEpoch = false } = {}) => {
     const state = { sliceIndex: 0, file: { name: 'a.bin' }, fileInfo: { name: 'a.bin', slices: [{ info: { isArm64: true } }] } };
     const app = Object.create(App.prototype);
@@ -816,6 +818,8 @@ test('openFile & selectSlice start _startV6AutoAnalysis on ensureBinaryId/restor
     app._resetDeltaReadiness = () => {};
     app._createPatchSet = () => ({});
     app.setBusy = () => {};
+    app.updateChrome = () => {};
+    app._reportRestoreError = (error) => restoreErrors.push(error.message);
     app.applySlice = (idx) => { state.sliceIndex = idx; };
     app.attachNotes = async () => {};
     app.workspace = { bind: async () => null, autosave() {}, invalidate() {} };
@@ -851,31 +855,44 @@ test('openFile & selectSlice start _startV6AutoAnalysis on ensureBinaryId/restor
     // 1. openFile: ensureBinaryId fails (matching epoch) -> still triggers _startV6AutoAnalysis
     startedCalls.length = 0;
     const a1 = makeFakeApp({ ensureFails: true });
-    await a1.openFile({ name: 'a.bin' });
+    await a1.openFile({ name: 'a.bin', size: 4 });
     await a1.analysisResumeReady;
-    assert.equal(startedCalls.length, 1, 'openFile must fallback-start v6 auto analysis when ensureBinaryId fails');
+    assert.equal(startedCalls.length, 0, 'openFile defers the current fallback during the five-second grace period');
+    t.mock.timers.tick(4999);
+    assert.equal(startedCalls.length, 0);
+    t.mock.timers.tick(1);
+    assert.equal(startedCalls.length, 1, 'current epoch still fallback-starts once at the deadline');
 
     // 2. openFile: ensureBinaryId fails (stale epoch) -> must NOT trigger
     startedCalls.length = 0;
     const a2 = makeFakeApp({ ensureFails: true, staleEpoch: true });
-    await a2.openFile({ name: 'a.bin' });
+    await a2.openFile({ name: 'a.bin', size: 4 });
     await a2.analysisResumeReady;
+    t.mock.timers.tick(5000);
     assert.equal(startedCalls.length, 0, 'openFile must not start v6 auto analysis when epoch is stale');
+
+    // 2b. An already scheduled fallback must also lose when its epoch changes.
+    const a2late = makeFakeApp({ ensureFails: true });
+    await a2late.openFile({ name: 'a.bin', size: 4 });
+    await a2late.analysisResumeReady;
+    a2late.backend.gen++;
+    t.mock.timers.tick(5000);
+    assert.equal(startedCalls.length, 0, 'a queued fallback must recheck its epoch at the deadline');
 
     // 3. openFile: restoreAnalysisSession + restoreDeltaSession both throw -> still triggers
     startedCalls.length = 0;
     const a3 = makeFakeApp({ restoreAnalysisFails: true, restoreDeltaFails: true });
-    await a3.openFile({ name: 'a.bin' });
+    await a3.openFile({ name: 'a.bin', size: 4 });
     await a3.analysisResumeReady;
     assert.equal(startedCalls.length, 1, 'openFile must start v6 auto analysis even when session/delta restore fail');
+    assert.deepEqual(restoreErrors, ['restore_analysis_fail', 'restore_delta_fail']);
 
     // 4. openFile: sampleOpen === true -> still triggers
     startedCalls.length = 0;
     const a4 = makeFakeApp({ sampleOpen: true });
-    await a4.openFile({ name: 'sample.bin' }, { sample: true });
+    await a4.openFile({ name: 'sample.bin', size: 4 }, { sample: true });
     await a4.analysisResumeReady;
     assert.equal(startedCalls.length, 1, 'openFile must start v6 auto analysis for sampleOpen');
-    a4.backend.gen++; // cancel 250ms sample guide timer
 
     // 5. selectSlice: ensureBinaryId fails -> triggers; restoreAnalysisSession fails -> triggers
     startedCalls.length = 0;

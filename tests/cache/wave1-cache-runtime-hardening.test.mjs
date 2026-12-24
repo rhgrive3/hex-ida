@@ -8,6 +8,7 @@ import {
   HexDbOpfsBackend,
   OPFS_CHECKPOINT_SLOT_SIZE,
   encodeCheckpointSlot,
+  decodeCheckpointSlot,
 } from '../../js/cache/hexdb/hexdb-opfs.js';
 import {
   HexDbIdbBackend,
@@ -363,6 +364,17 @@ test('hexdb-opfs: encodeCheckpointSlot throws HEXDB_CHECKPOINT_META_OVERFLOW ins
   assert.ok(OPFS_CHECKPOINT_SLOT_SIZE === 4096);
 });
 
+test('R1-H-003: checkpoint v1 admits 4,060 metadata bytes, not a character/shard count', () => {
+  const record = { generation: 1, checkpointLsn: 1, shardNames: [], binaryKey: '' };
+  const base = JSON.stringify({ shardNames: record.shardNames, binaryKey: '' }).length;
+  record.binaryKey = 'é' + 'x'.repeat(4060 - base - 2);
+  const exact = encodeCheckpointSlot(record);
+  assert.equal(new DataView(exact.buffer).getUint32(0x14, true), 4060);
+  assert.deepEqual(decodeCheckpointSlot(exact), record);
+  record.binaryKey += 'x';
+  assert.throws(() => encodeCheckpointSlot(record), /HEXDB_CHECKPOINT_META_OVERFLOW/);
+});
+
 test('hexdb-opfs: _checkpointUnlocked fails closed on meta overflow before flushing shards', async () => {
   const opfs = createMockOpfsDir();
   const backend = new HexDbOpfsBackend({
@@ -371,7 +383,14 @@ test('hexdb-opfs: _checkpointUnlocked fails closed on meta overflow before flush
     walMaxBytes: 1024 * 1024,
   });
   await backend.open();
-  await backend.put('s1', 'k1', new Uint8Array([1, 2, 3]));
+  // #10174: reject before appending. Seed the legacy WAL separately to
+  // exercise the original dirty-shard rejection on replay as well.
+  await assert.rejects(backend.put('s1', 'k1', new Uint8Array([1, 2, 3])), { code: 'HEXDB_CHECKPOINT_META_OVERFLOW' });
+  assert.equal((await backend.stats()).walLsn, 0);
+  backend._wal.appendPut('s1', 'k1', new Uint8Array([1, 2, 3]));
+  await backend.close();
+  await backend.open();
+  assert.deepEqual(await backend.get('s1', 'k1'), new Uint8Array([1, 2, 3]));
   assert.equal(opfs.files.has('hexdb/b'.slice(0, 1)), false);
   await assert.rejects(
     () => backend.checkpoint(),
@@ -455,11 +474,11 @@ test('hexdb-opfs: checkpoint failure after put does NOT roll back committed WAL/
 });
 
 // ---------------------------------------------------------------------------
-// 5. js/cache/hexdb/hexdb-idb.js — v1->v2 migration, index query, fallback, onblocked/onversionchange
+// 5. js/cache/hexdb/hexdb-idb.js — v1->v3 migration, index query, fallback, onblocked/onversionchange
 // ---------------------------------------------------------------------------
 
-test('hexdb-idb: v1->v2 migration creates binaryKey index, uses it on open, and handles onversionchange', async () => {
-  assert.equal(IDB_DB_VERSION, 2);
+test('hexdb-idb: v1->v3 migration creates binaryKey index, uses it on open, and handles onversionchange', async () => {
+  assert.equal(IDB_DB_VERSION, 3);
   const mock = createMockIndexedDB({
     supportIndex: true,
     initialVersion: 1,
@@ -471,7 +490,7 @@ test('hexdb-idb: v1->v2 migration creates binaryKey index, uses it on open, and 
 
   const backend = new HexDbIdbBackend({ indexedDB: mock.factory, binaryKey: 'binA' });
   await backend.open();
-  assert.ok(mock.indexes.get(IDB_STORE_SHARDS).has('binaryKey'), 'v2 upgrade must create binaryKey index');
+  assert.ok(mock.indexes.get(IDB_STORE_SHARDS).has('binaryKey'), 'legacy upgrade must create binaryKey index');
   assert.equal(mock.stats().indexGetAllCalls, 1, 'open() must query via binaryKey index when available');
   assert.deepEqual(await backend.get('s1', 'k1'), new Uint8Array([1, 2]));
   assert.equal(typeof mock.openDbs[0].onversionchange, 'function');

@@ -4,6 +4,7 @@
  * with 1:1 JS fallback parity.
  */
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { isRetiredEngine, withScannerScratch } from '../core/wasm-scratch.js';
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { tryEnsureWasmMemoryCapacity } from '../core/wasm-page-broker.js';
@@ -77,6 +78,7 @@ function resolveWasmExports(opts, engineOpts, requiredFn, tag) {
     const ex = opts && opts.wasmExports ? opts.wasmExports : getHexEngineExports(engineOpts);
     if (
       !ex
+      || isRetiredEngine(ex)
       || !ex.memory
       || !(ex.memory.buffer instanceof ArrayBuffer)
       || typeof ex[requiredFn] !== 'function'
@@ -1070,12 +1072,11 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
       && typeof ex.hex_engine_scratch_alloc === 'function';
     try {
       const wasmResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut, chunkStart) => {
-        try {
+        return withScannerScratch(ex, 'x86_64_rmw_scanner', () => {
           let inPtr = 0;
           let outPtr = 0;
           const outBytes = chunkMaxOut * RMW_HIT_BYTES;
           if (hasScratch) {
-            ex.hex_engine_scratch_reset();
             inPtr = ex.hex_engine_scratch_alloc(chunk.length) >>> 0;
             outPtr = ex.hex_engine_scratch_alloc(outBytes) >>> 0;
             if (inPtr === 0 || outPtr === 0) {
@@ -1100,9 +1101,7 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
             chunkMaxOut,
           ) >>> 0;
           return decodeWasmHits(ex.memory.buffer, outPtr, count);
-        } finally {
-          if (hasScratch) ex.hex_engine_scratch_reset();
-        }
+        });
       });
 
       if (wasmResult !== null) {
@@ -1114,8 +1113,8 @@ export function scanX86_64RmwFields(bytes, opts = {}) {
           unsupportedArch: false,
         };
       }
-    } catch (err) {
-      recordFallback('x86_64_rmw_scanner:wasm_exception', err);
+    } catch {
+      recordFallback('x86_64_rmw_scanner:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('x86_64_rmw_scanner', 'scan');
@@ -1378,51 +1377,54 @@ export function classifyX86_64Behavior(bytes, opts = {}) {
     const hasScratch = typeof ex.hex_engine_scratch_reset === 'function'
       && typeof ex.hex_engine_scratch_alloc === 'function';
     try {
-      let inPtr = 0;
-      let outPtr = 0;
-      if (hasScratch) {
-        ex.hex_engine_scratch_reset();
-        inPtr = ex.hex_engine_scratch_alloc(u8.length) >>> 0;
-        outPtr = ex.hex_engine_scratch_alloc(BEHAVIOR_OUT_BYTES) >>> 0;
-        if (inPtr === 0 || outPtr === 0) {
-          recordFallback('x86_64_behavior_classifier:oom');
-          return classifyX86_64BehaviorJs(u8, truncated);
+      const decoded = withScannerScratch(ex, 'x86_64_behavior_classifier', () => {
+        let inPtr = 0;
+        let outPtr = 0;
+        if (hasScratch) {
+          inPtr = ex.hex_engine_scratch_alloc(u8.length) >>> 0;
+          outPtr = ex.hex_engine_scratch_alloc(BEHAVIOR_OUT_BYTES) >>> 0;
+          if (inPtr === 0 || outPtr === 0) {
+            recordFallback('x86_64_behavior_classifier:oom');
+            return null;
+          }
+        } else {
+          const base = getStandaloneHeapBase(ex);
+          inPtr = base;
+          outPtr = ((inPtr + u8.length + 7) & ~7) >>> 0;
+          if (!ensureWasmMemory(ex.memory, outPtr + BEHAVIOR_OUT_BYTES)) {
+            recordFallback('x86_64_behavior_classifier:oom');
+            return null;
+          }
         }
-      } else {
-        const base = getStandaloneHeapBase(ex);
-        inPtr = base;
-        outPtr = ((inPtr + u8.length + 7) & ~7) >>> 0;
-        if (!ensureWasmMemory(ex.memory, outPtr + BEHAVIOR_OUT_BYTES)) {
-          recordFallback('x86_64_behavior_classifier:oom');
-          return classifyX86_64BehaviorJs(u8, truncated);
-        }
-      }
 
-      new Uint8Array(ex.memory.buffer, inPtr, u8.length).set(u8);
-      const ok = ex.hex_classify_x86_64_behavior(inPtr, u8.length, outPtr) >>> 0;
-      if (ok === 1) {
-        const dv = new DataView(ex.memory.buffer, outPtr, BEHAVIOR_OUT_BYTES);
+        new Uint8Array(ex.memory.buffer, inPtr, u8.length).set(u8);
+        const ok = ex.hex_classify_x86_64_behavior(inPtr, u8.length, outPtr) >>> 0;
+        if (ok === 1) {
+          const dv = new DataView(ex.memory.buffer, outPtr, BEHAVIOR_OUT_BYTES);
+          return {
+            valid: true,
+            drainScore: dv.getUint32(0, true),
+            accumScore: dv.getUint32(4, true),
+            ratioScore: dv.getUint32(8, true),
+            cryptoScore: dv.getUint32(12, true),
+            accessorScore: dv.getUint32(16, true),
+            topCategory: dv.getUint32(20, true),
+            insnCount: dv.getUint32(24, true),
+            flags: dv.getUint32(28, true),
+            engine: 'wasm',
+            truncated,
+            unsupportedArch: false,
+          };
+        }
+        recordFallback('x86_64_behavior_classifier:wasm_returned_zero');
+        return null;
+      });
+      if (decoded) {
         recordWasmCall('x86_64_behavior_classifier');
-        return {
-          valid: true,
-          drainScore: dv.getUint32(0, true),
-          accumScore: dv.getUint32(4, true),
-          ratioScore: dv.getUint32(8, true),
-          cryptoScore: dv.getUint32(12, true),
-          accessorScore: dv.getUint32(16, true),
-          topCategory: dv.getUint32(20, true),
-          insnCount: dv.getUint32(24, true),
-          flags: dv.getUint32(28, true),
-          engine: 'wasm',
-          truncated,
-          unsupportedArch: false,
-        };
+        return decoded;
       }
-      recordFallback('x86_64_behavior_classifier:wasm_returned_zero');
-    } catch (err) {
-      recordFallback('x86_64_behavior_classifier:wasm_exception', err);
-    } finally {
-      if (hasScratch) ex.hex_engine_scratch_reset();
+    } catch {
+      recordFallback('x86_64_behavior_classifier:scan_failed');
     }
   }
   if (opts.autoWasm) autoWasmRequired('x86_64_behavior_classifier', 'scan');
