@@ -197,6 +197,8 @@ export function installAssistant(app, ui) {
   const root = uiRoot();
   const host = root === document.documentElement ? document.body : root;
   host.append(panel.root);
+  // The launcher can be mounted before the lazy panel exists (#10172).
+  launcher.root.setAttribute('aria-controls', panel.root.id);
   if (!ui?.launcher) host.append(launcher.root);
 
   /* ── proposals ────────────────────────────────────────── */

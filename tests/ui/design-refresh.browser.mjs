@@ -93,11 +93,14 @@ if (!pw) {
       if (name === 'phone') await check('REG-UI-10172-EARLY-TAP: assistant is available during startup', async () => {
         const launcher = page.locator('#ai-launcher');
         try {
+          assert.equal(await launcher.getAttribute('aria-controls'), null);
           await launcher.tap();
           assert.equal(await launcher.getAttribute('aria-busy'), 'true');
         } finally { releaseAssistant(); }
         await page.locator('.ai-panel-head').waitFor();
         assert.equal(await launcher.count(), 1);
+        assert.equal(await launcher.getAttribute('aria-controls'), 'ai-panel');
+        assert.equal(await page.locator('#ai-panel').count(), 1);
         await page.locator('.ai-panel-head > :last-child').click();
       });
       const done = page.locator('#overlays .sheet:not(.parked) .sheet-done');
