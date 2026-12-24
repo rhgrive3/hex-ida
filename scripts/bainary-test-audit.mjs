@@ -15,6 +15,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { auditCallConservation } from './call-conservation.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(__filename), '..');
@@ -228,6 +229,23 @@ function checkInvariants(addrHex, model, res, idaText, rawText, world) {
     }
   }
 
+  // 10. Call conservation per target (REG-AUDIT-CALL-CONSERVATION). A loss in the
+  // display stage and a loss before it have different owners, so they are separate.
+  const calls = insns
+    .filter((ins) => ins.isCall || ins.isTailCall)
+    .map((ins) => ({
+      target: ins.callTarget ?? null,
+      symbol: ins.callTarget == null ? null : world.symbols?.nameAt?.(BigInt(ins.callTarget)) || null,
+    }));
+  const conservation = auditCallConservation({ calls, rawText, finalText: idaText });
+  const describe = (rows) => rows.slice(0, 6).map((r) => `${r.key} asm=${r.asm} raw=${r.raw} shown=${r.final}`).join(', ');
+  if (conservation.lostInDisplay.length) {
+    findings.push({ kind: 'call-lost-in-display', detail: describe(conservation.lostInDisplay) });
+  }
+  if (conservation.lostBeforeDisplay.length) {
+    findings.push({ kind: 'call-lost-before-display', detail: describe(conservation.lostBeforeDisplay) });
+  }
+
   return findings;
 }
 
@@ -239,7 +257,8 @@ async function runAuditList(binaryPath, addrs) {
 
   const t0 = performance.now();
   const fileBytes = new Uint8Array(fs.readFileSync(binaryPath));
-  const world = await openBinary(binaryPath, { objc: false, strings: false, texts: false });
+  // Selector names are needed to see (and count) `[recv sel]` as the reader does.
+  const world = await openBinary(binaryPath, { objc: true, strings: false, texts: false });
   const sections = world.regions || [world.region];
 
   const results = [];

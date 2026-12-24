@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
 import { getHexEngineExports, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -94,15 +93,10 @@ function buildValidHsig1Pack(patternBytes, symName = 'test_fn') {
   return buf;
 }
 
-test('Track 10 WASM artifact invariants: 0 imports and within raw/gzip budgets', () => {
+test('Track 10 WASM artifact invariants: 0 imports', () => {
   const wasmBytes = fs.readFileSync(path.join(ROOT, 'wasm/hex_engine.wasm'));
   const mod = new WebAssembly.Module(wasmBytes);
   assert.deepEqual(WebAssembly.Module.imports(mod), []);
-  const maxRaw = 4 * 1024 * 1024;
-  const maxGzip = 1536 * 1024;
-  const gzipLen = gzipSync(wasmBytes, { level: 9 }).length;
-  assert.ok(wasmBytes.length <= maxRaw, `raw ${wasmBytes.length} > ${maxRaw}`);
-  assert.ok(gzipLen <= maxGzip, `gzip ${gzipLen} > ${maxGzip}`);
 });
 
 test('T10-1: cfg_engine, loop_engine, and type_arena use disjoint memory regions without aliasing __heap_base', () => {

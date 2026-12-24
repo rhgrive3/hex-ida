@@ -1712,7 +1712,7 @@
       "weakenings": 0
     },
     "tests/deep-audit-r2-track-10.test.mjs": {
-      "assertions": 14,
+      "assertions": 12,
       "weakenings": 0
     },
     "tests/deep-audit-r20.test.mjs": {
@@ -1744,7 +1744,7 @@
       "weakenings": 0
     },
     "tests/deep-audit-r3-track-10.test.mjs": {
-      "assertions": 9,
+      "assertions": 7,
       "weakenings": 0
     },
     "tests/deep-audit-r4-group-a.test.mjs": {
@@ -1828,11 +1828,11 @@
       "weakenings": 0
     },
     "tests/deep-audit-track-10.test.mjs": {
-      "assertions": 35,
+      "assertions": 33,
       "weakenings": 0
     },
     "tests/deep-audit-wasm-10swarm.test.mjs": {
-      "assertions": 45,
+      "assertions": 44,
       "weakenings": 0
     },
     "tests/delta-session.mjs": {
@@ -2288,7 +2288,7 @@
       "weakenings": 0
     },
     "tests/full-review-track-10.test.mjs": {
-      "assertions": 50,
+      "assertions": 48,
       "weakenings": 0
     },
     "tests/function-timeout-semantics-documented.test.mjs": {

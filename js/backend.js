@@ -1,6 +1,5 @@
 /* Format-neutral backend facade. Legacy ARM64/Mach-O worker remains a compatibility engine. */
 import { LRU } from './lru.js';
-import { augmentAnalysisResultWithChainedImports } from './chained.js';
 import { markMachOSymbolTruthIncomplete, mergeMachOAnalysisResults } from './macho-analysis-merge.js';
 import { AnalysisCache } from './cache/analysis-cache.js';
 import { sha256BlobHex } from './cache/content-identity.js';
@@ -168,6 +167,7 @@ function isFatalScanError(error) {
 
 function isPoolNonFallbackError(error) {
   if (!error) return false;
+  if (String(error.message || error).includes('AUTO_WASM_REQUIRED')) return true;
   return error.code === 'BACKEND_DISPOSED'
     || error.stale === true
     || error.name === 'StaleRequestError'
@@ -931,6 +931,15 @@ export class Backend {
     try {
       const legacy = await legacyPromise;
       assertCurrent();
+      // #8712 / #2622 startup graph tests: eager dyld decoding reaches 206
+      // modules (limit <200). REG-DISCOVERY-LOAD-ABORT: release the scheduler
+      // slot on abort even when a module fetch is stalled. Recheck ownership
+      // before the first supplemental read if the file changed during import.
+      const { augmentAnalysisResultWithChainedImports } = await awaitCancellableProducer(
+        import('./chained.js'), options.signal,
+      );
+      assertCurrent();
+      if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
       enriched = await augmentAnalysisResultWithChainedImports(file, sliceIndex, legacy);
       assertCurrent();
       if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -1206,9 +1215,13 @@ export class Backend {
   guessFunctions(regionId, limit, onProgress, options = {}) {
     const architecture = String(options.architecture || this._activeMachArchitecture || this.platformInfo?.capability?.architecture || '').toLowerCase();
     if (this.formatId === 'macho' && architecture && !isLegacyMachArchitecture(architecture)) {
-      return this._callTo('platform', 'guessFunctions', { regionId, limit, architecture }, null, onProgress);
+      const params={regionId,limit,architecture,...(options.autoWasm?{autoWasm:true}:{})};
+      const request=this._callTo('platform','guessFunctions',params,null,onProgress);
+      return options.autoWasm ? restoreAutoWasmError(request,request,'function_seeds','関数候補の WASM を実行できません') : request;
     }
-    return this.call('guessFunctions', { regionId, limit }, null, onProgress);
+    const params = options.autoWasm ? { regionId, limit, autoWasm:true } : { regionId, limit };
+    const request = this.call('guessFunctions', params, null, onProgress);
+    return options.autoWasm ? restoreAutoWasmError(request, request, 'function_discovery', '関数検出の WASM を実行できません') : request;
   }
   _ensureScanPool() {
     if (!this._scanPool) {
@@ -1354,6 +1367,13 @@ export class Backend {
   }
 
   scanProgram(regionId, onProgress, limits = {}) {
+    const request = this._scanProgram(regionId, onProgress, limits);
+    return limits?.autoWasm
+      ? restoreAutoWasmError(request, request, 'program_scan', 'プログラム索引の WASM を実行できません')
+      : request;
+  }
+
+  _scanProgram(regionId, onProgress, limits) {
     if (this.disposed) return rejectedDisposedRequest();
     const effectiveArch = this._resolveScanEffectiveArch(limits);
     const payload = { regionId, ...limits };
@@ -1468,6 +1488,7 @@ export class Backend {
         const job = pool.runTask({
           t: 'scanStage1',
           payload: {
+            ...(limits.autoWasm ? { autoWasm:true } : {}),
             file: sourceFile,
             region,
             chunkIndex: chunk.chunkIndex,
@@ -1581,6 +1602,7 @@ export class Backend {
           const job = pool.runTask({
             t: 'scanProgramChunk',
             payload: {
+              ...(limits.autoWasm ? { autoWasm:true } : {}),
               file: sourceFile,
               region,
               chunkIndex: chunk.chunkIndex,
@@ -1696,10 +1718,10 @@ export class Backend {
     if (this.disposed) return rejectedDisposedRequest();
     const effectiveArch = this._resolveScanEffectiveArch(null);
     if (this.formatId === 'macho' && effectiveArch && !isLegacyMachArchitecture(effectiveArch)) {
-      return this._callTo('platform', 'valueShapes', { regionId }, null, onProgress);
+      return this._callTo('platform', 'valueShapes', autoWasm ? { regionId,autoWasm } : { regionId }, null, onProgress);
     }
     if (this._engineWorker('valueShapes') !== 'legacy') {
-      return this._callTo('platform', 'valueShapes', { regionId }, null, onProgress);
+      return this._callTo('platform', 'valueShapes', autoWasm ? { regionId,autoWasm } : { regionId }, null, onProgress);
     }
 
     // The automatic path uses one continuous native state, even below
@@ -1896,7 +1918,10 @@ export class Backend {
     if (autoWasm) return restoreAutoWasmError(mapped, request, 'fieldAccess', 'フィールド参照を解析する WASM を実行できません');
     return carryCancellation(mapped, request);
   }
-  strings(params, onProgress) { return this.call('strings', params, null, onProgress); }
+  strings(params, onProgress) {
+    const request = this.call('strings', params, null, onProgress);
+    return params?.autoWasm ? restoreAutoWasmError(request, request, 'strings', '文字列抽出の WASM を実行できません') : request;
+  }
   xrefs(params, onProgress) { return this.call('xrefs', params, null, onProgress); }
   readAt(addr, len, text, options = {}) {
     const priority = options?.priority === 'background' ? 'background' : 'current';

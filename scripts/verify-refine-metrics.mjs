@@ -26,8 +26,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
-const MAX_WASM_RAW_BYTES = 4 * 1024 * 1024;       // 4.0 MiB
-const MAX_WASM_GZIP_BYTES = 1536 * 1024;          // 1.5 MiB
 
 export const METRIC_TARGETS = Object.freeze({
   castRatioMax: 1.75,
@@ -108,12 +106,6 @@ export function auditWasmBinary(wasmPath = path.join(REPO_ROOT, 'wasm', 'hex_eng
   const failures = [];
   if (imports.length !== 0) {
     failures.push(`external imports (${imports.length}) != 0: ${JSON.stringify(imports)}`);
-  }
-  if (rawBytes.length >= MAX_WASM_RAW_BYTES) {
-    failures.push(`raw size ${rawBytes.length} B >= ${MAX_WASM_RAW_BYTES} B (4.0 MiB)`);
-  }
-  if (gzipBytes >= MAX_WASM_GZIP_BYTES) {
-    failures.push(`gzip size ${gzipBytes} B >= ${MAX_WASM_GZIP_BYTES} B (1.5 MiB)`);
   }
 
   console.log(

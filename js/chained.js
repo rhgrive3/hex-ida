@@ -8,6 +8,7 @@
  */
 
 import { chainedPointerReservedBitsReason } from './binary/macho-chained-pointer.js';
+import { decodeChainedPointer } from './binary/macho-dyld.js';
 
 const MH_MAGIC_64 = 0xfeedfacf;
 const FAT_MAGIC = 0xcafebabe;
@@ -168,6 +169,8 @@ async function parseImage(file, sliceIndex) {
   dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const segments = [];
   const stubs = [];
+  const sections = [];
+  const filetype = dv.getUint32(12, true);
   let fixups = null;
   let p = 32;
   const end = Math.min(raw.length, 32 + sizeofcmds);
@@ -197,6 +200,7 @@ async function parseImage(file, sliceIndex) {
         const reserved2 = dv.getUint32(q + 72, true);
         const stubSize = BigInt(reserved2);
         const segment = segments[segIndex];
+        sections.push({ segment: name, section, addr, size: secSize, segIndex });
         if ((flags & 0xff) === S_SYMBOL_STUBS && secSize > 0n &&
             reserved2 >= 8 && reserved2 % 4 === 0 &&
             stubSize <= secSize && secSize % stubSize === 0n &&
@@ -209,7 +213,7 @@ async function parseImage(file, sliceIndex) {
     }
     p += size;
   }
-  return { base, sliceSize, segments, stubs, fixups };
+  return { base, sliceSize, filetype, segments, sections, stubs, fixups };
 }
 
 function parseImportNames(raw) {
@@ -293,7 +297,13 @@ function parseImportNames(raw) {
       }
     }
   }
-  return { names: createImportNameResolver(raw, symbolsOffset, nameOffsets), formats, starts };
+  /* Formats 2 and 3 carry an addend beside the name; a nonzero one means the
+     slot does not hold the symbol's own address. */
+  const importAddend = (ordinal) => {
+    const at = importsOffset + ordinal * stride;
+    return format === 2 ? BigInt(dv.getInt32(at + 4, true)) : format === 3 ? dv.getBigUint64(at + 8, true) : 0n;
+  };
+  return { names: createImportNameResolver(raw, symbolsOffset, nameOffsets), importAddend, formats, starts };
 }
 
 /* `next` field position/stride per pointer format, mirroring dyld's
@@ -518,6 +528,148 @@ async function chainMembers(st, page, chainStart, seg, read64, base, pageMemo = 
 }
 
 /**
+ * Read the raw chained pointer stored at `slot`, or null when the slot is not
+ * proven to be a fixup. `exhausted()` reports a spent read/work budget; the
+ * caller must then discard its batch.
+ */
+function createSlotPointerReader(image, imports, read64, workBudget, exhausted) {
+  /* Page-scoped membership memo: many slots converge on the same page,
+     so cache per (segment, page, chainStart) — a validated member Set (chain
+     walked clean) or null (malformed chain). Malformed stays scoped to its
+     own chainStart, never collapsed into a page-wide invalid flag (#5388
+     review). */
+  const chainMembersCache = new Map();
+  const pageChainMemo = new Map();
+  return async (slot) => {
+    const hit = segmentFor(image.segments, slot);
+    if (!hit || hit.s.validFileRange === false) return null;
+    const delta = slot - hit.s.vmaddr;
+    if (delta < 0n || delta + 8n > hit.s.filesize) return null;
+    const format = imports.formats.get(hit.i);
+    if (format == null) return null;
+    /* A slot carries a chained fixup only when the segment's starts
+       structure declares fixups on its page AND the slot lies on one of
+       that page's chains (#5388).  START_NONE pages, off-chain slots and
+       malformed chains must never launder raw bytes into an import name. */
+    const segStarts = segmentStarts(imports.starts, hit.i, slot, hit.s);
+    if (segStarts == null) return null;
+    const pageKey = `${hit.i}:${segStarts.page}`;
+    let pageMemo = pageChainMemo.get(pageKey);
+    if (!pageMemo) {
+      pageMemo = { valid: new Set(), invalid: new Set() };
+      pageChainMemo.set(pageKey, pageMemo);
+    }
+    let member = pageMemo.valid.has(slot);
+    if (!member) {
+      for (const chainStart of segStarts.chainStarts) {
+        const cacheKey = `${pageKey}:${chainStart}`;
+        let members = chainMembersCache.get(cacheKey);
+        if (members === undefined) {
+          members = await chainMembers(segStarts.st, segStarts.page, chainStart, hit.s, read64, image.base, pageMemo, workBudget);
+          if (exhausted()) return null;
+          chainMembersCache.set(cacheKey, members);
+        }
+        /* A malformed chain proves no membership for its own start only; a
+           later independent multi-start chain may still cover the slot. */
+        if (members !== null && members.has(slot)) { member = true; break; }
+      }
+    }
+    if (!member) return null;
+    const ptr = await read64(image.base + hit.s.fileoff + (slot - hit.s.vmaddr));
+    return ptr == null || exhausted() ? null : { ptr, format };
+  };
+}
+
+/** Read the bounded LC_DYLD_CHAINED_FIXUPS payload, or null when it is absent or unusable. */
+async function readFixupPayload(file, image) {
+  if (!image.fixups || image.fixups.datasize > MAX_FIXUP_BYTES) return null;
+  const size = BigInt(image.fixups.datasize);
+  if (image.fixups.dataoff > image.sliceSize || size > image.sliceSize - image.fixups.dataoff) return null;
+  return bytes(file, image.base + image.fixups.dataoff, image.fixups.datasize);
+}
+
+const MH_OBJECT = 1;
+const SLOT_READS_PER_BATCH = 16 * 1024 * 1024;
+const SLOT_CHAIN_STEPS_PER_BATCH = 250_000;
+
+/**
+ * Exact pointer reads from one Mach-O image: what dyld stores at a data slot,
+ * and the sections that say what the slot is for. Shares the chain-membership
+ * proof with the stub recovery above. Returns null when nothing can be proven:
+ * not a 64-bit Mach-O, or an unlinked object whose slots are relocations.
+ *
+ * `beginBatch()` renews the read and chain-walk limits, so a long session never
+ * runs dry while one request stays bounded.
+ */
+export async function openMachOSlots(file, sliceIndex = 0) {
+  if (!file || typeof file.slice !== 'function') return null;
+  const image = await parseImage(file, sliceIndex);
+  if (!image || image.filetype === MH_OBJECT) return null;
+  const header = image.segments.find((s) => s.fileoff === 0n && s.filesize > 0n);
+  const work = { steps: 0, limit: SLOT_CHAIN_STEPS_PER_BATCH, exhausted: false };
+  let readLeft = SLOT_READS_PER_BATCH;
+  const take = (amount) => {
+    if (amount > readLeft) return false;
+    readLeft -= amount;
+    return true;
+  };
+  const read64 = makeBlockReader(file, take);
+  const payload = await readFixupPayload(file, image);
+  const imports = payload ? parseImportNames(payload) : null;
+  // A walk cut short by the batch limit must not be remembered as malformed.
+  const freshPointerReader = () => (imports
+    ? createSlotPointerReader(image, imports, read64, work, () => work.exhausted || readLeft < 64 * 1024) : null);
+  let slotPointer = freshPointerReader();
+  /** @param {bigint} addr @param {number} length */
+  const inFile = (addr, length) => {
+    const hit = segmentFor(image.segments, addr);
+    if (!hit || hit.s.validFileRange === false) return null;
+    /** @type {bigint} */
+    const delta = addr - hit.s.vmaddr;
+    return delta + BigInt(length) <= hit.s.filesize ? hit.s : null;
+  };
+  const rebase = (target) => (target != null && inFile(target, 1) ? { kind: 'rebase', target } : null);
+  return Object.freeze({
+    beginBatch() {
+      if (work.exhausted || readLeft < 64 * 1024) slotPointer = freshPointerReader();
+      work.steps = 0;
+      work.exhausted = false;
+      readLeft = SLOT_READS_PER_BATCH;
+    },
+    sectionAt(addr) {
+      return image.sections.find((s) => addr >= s.addr && addr - s.addr < s.size) ?? null;
+    },
+    async readBytes(addr, length) {
+      const seg = inFile(addr, length);
+      if (!seg || !take(length)) return null;
+      const out = await bytes(file, image.base + seg.fileoff + (addr - seg.vmaddr), length);
+      return out.length === length ? out : null;
+    },
+    /** `{kind:'import',name}`, `{kind:'rebase',target}` or null when unproven. */
+    async readSlot(addr) {
+      if (!image.fixups) {
+        /* Without chained fixups a rebased slot holds the plain address. A bind
+           slot holds 0 (its name is in the dyld bind opcodes), so it stays
+           unresolved rather than guessed. */
+        const seg = inFile(addr, 8);
+        const raw = seg ? await read64(image.base + seg.fileoff + (addr - seg.vmaddr)) : null;
+        return raw ? rebase(raw) : null;
+      }
+      const found = slotPointer ? await slotPointer(addr) : null;
+      if (!found) return null;
+      const decoded = decodeChainedPointer(found.ptr, found.format, header?.vmaddr ?? null);
+      if (!decoded || decoded.invalidReason) return null;
+      if (!decoded.bind) return rebase(decoded.target);
+      const ordinal = bindOrdinal(found.ptr, found.format);
+      if (ordinal == null || ordinal >= imports.names.count) return null;
+      if (BigInt(decoded.addend ?? 0) !== 0n || imports.importAddend(ordinal) !== 0n) return null;
+      const name = imports.names.resolve(ordinal);
+      return name ? { kind: 'import', name } : null;
+    },
+  });
+}
+
+/**
  * Recover external symbol names for __stubs from LC_DYLD_CHAINED_FIXUPS.
  * Returns entries in the same shape worker.js uses: {addr,name,kind}.
  */
@@ -547,14 +699,9 @@ export async function chainedImportSymbols(file, sliceIndex = 0) {
     return true;
   };
   const read64 = makeBlockReader(file, takeSupplementalRead);
-  /* Page-scoped membership memo: many stubs converge on the same GOT page,
-     so cache per (segment, page, chainStart) — a validated member Set (chain
-     walked clean) or null (malformed chain). Malformed stays scoped to its
-     own chainStart, never collapsed into a page-wide invalid flag (#5388
-     review). */
-  const chainMembersCache = new Map();
-  const pageChainMemo = new Map();
   const chainWorkBudget = { steps: 0, limit: 250_000, exhausted: false };
+  const slotPointer = createSlotPointerReader(image, imports, read64, chainWorkBudget,
+    () => supplementalReadBudgetExhausted || chainWorkBudget.exhausted);
   const out = [];
   let decodedStubs = 0;
   for (const sec of image.stubs) {
@@ -569,44 +716,10 @@ export async function chainedImportSymbols(file, sliceIndex = 0) {
       const stubAddr = sec.addr + BigInt(i * sec.stubSize);
       const slot = stubSlot(code, i * sec.stubSize, stubAddr, sec.stubSize, codeView);
       if (slot == null) continue;
-      const hit = segmentFor(image.segments, slot);
-      if (!hit || hit.s.validFileRange === false) continue;
-      const delta = slot - hit.s.vmaddr;
-      if (delta < 0n || delta + 8n > hit.s.filesize) continue;
-      const format = imports.formats.get(hit.i);
-      if (format == null) continue;
-      /* A GOT slot carries a chained fixup only when the segment's starts
-         structure declares fixups on its page AND the slot lies on one of
-         that page's chains (#5388).  START_NONE pages, off-chain slots and
-         malformed chains must never launder raw bytes into an import name. */
-      const segStarts = segmentStarts(imports.starts, hit.i, slot, hit.s);
-      if (segStarts == null) continue;
-      const pageKey = `${hit.i}:${segStarts.page}`;
-      let pageMemo = pageChainMemo.get(pageKey);
-      if (!pageMemo) {
-        pageMemo = { valid: new Set(), invalid: new Set() };
-        pageChainMemo.set(pageKey, pageMemo);
-      }
-      let member = pageMemo.valid.has(slot);
-      if (!member) {
-        for (const chainStart of segStarts.chainStarts) {
-          const cacheKey = `${pageKey}:${chainStart}`;
-          let members = chainMembersCache.get(cacheKey);
-          if (members === undefined) {
-            members = await chainMembers(segStarts.st, segStarts.page, chainStart, hit.s, read64, image.base, pageMemo, chainWorkBudget);
-            if (supplementalReadBudgetExhausted || chainWorkBudget.exhausted) return [];
-            chainMembersCache.set(cacheKey, members);
-          }
-          /* A malformed chain proves no membership for its own start only; a
-             later independent multi-start chain may still cover the slot. */
-          if (members !== null && members.has(slot)) { member = true; break; }
-        }
-      }
-      if (!member) continue;
-      const fileOff = image.base + hit.s.fileoff + (slot - hit.s.vmaddr);
-      const ptr = await read64(fileOff);
-      if (supplementalReadBudgetExhausted) return [];
-      if (ptr == null) continue;
+      const found = await slotPointer(slot);
+      if (supplementalReadBudgetExhausted || chainWorkBudget.exhausted) return [];
+      if (!found) continue;
+      const { ptr, format } = found;
       const ordinal = bindOrdinal(ptr, format);
       if (ordinal == null || ordinal < 0 || ordinal >= imports.names.count) continue;
       const name = imports.names.resolve(ordinal);

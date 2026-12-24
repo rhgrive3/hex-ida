@@ -16,6 +16,8 @@ import { analysisFromBinaryImage, emptyAnalysis } from './analysis-result.js';
 import { analyzeDecodedSemanticFunction, releaseDecoderRevalidationWorker } from '../targets/architecture/x86_64/semantic-function.js';
 import { analyzeSemanticFunction } from '../analysis/semantic-function.js';
 import { resolveMachOPointer } from '../binary/macho-dyld.js';
+import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { wasmScanWorkerStrings } from '../core/hex-engine-bridge.js';
 import { scanUtf16Buffer } from '../binary/strings.js';
 
 const ROW_BYTES = 4;
@@ -330,11 +332,13 @@ async function handle(msg, signal) {
     case 'readAt': return readAtAddress(msg, signal);
     case 'resolvePointer': return resolvePointer(msg, signal);
     case 'scopedApplePointer': return scopedApplePointer(msg, signal);
-    case 'guessFunctions': return genericFunctionSeeds();
+    case 'guessFunctions': return genericFunctionSeeds(msg.autoWasm);
     case 'xrefs': return { results: [], cancelled: false, capped: false, unsupported: true };
     case 'scanProgram': return emptyProgramScan(msg.regionId);
     case 'fieldAccess': return msg.offsets ? { groups: Object.fromEntries((msg.offsets || []).map((x) => [String(x), []])), unsupported: true } : { results: [], unsupported: true };
-    case 'valueShapes': return { groups: [], unsupported: true };
+    case 'valueShapes': return msg.autoWasm
+      ? {groups:[],unsupported:true,complete:false,completeness:{complete:false,reasons:['unsupported-value-shapes']}}
+      : { groups: [], unsupported: true };
     case 'metadata': return metadataPage(msg, signal);
     case 'hash': return { hash: await hashByteSource(source?.__rawSource || source, { signal, onProgress: ({ done, total }) => self.postMessage({ t: 'analysisProgress', requestId: msg.id, epoch: msg.epoch, phase: 'hash', done, total }) }) };
     case 'sha256':
@@ -650,10 +654,36 @@ async function analyzeImage(msg, signal) {
   return analysisFromBinaryImage(selected, { dwarfSections });
 }
 
-function genericFunctionSeeds() {
+function genericFunctionSeeds(autoWasm=false) {
+  let starts,allSeedsExact;
+  if (autoWasm) {
+    const sources=['entrypoint','export','exception','unwind','function_starts','tls-callback','guard-cf'];
+    const seeds=image?.functions || [], n=seeds.length;
+    const size=8+24*n;
+    if (size>8388608) throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_seeds'),{code:'AUTO_WASM_REQUIRED'});
+    const input=new DataView(new ArrayBuffer(size));
+    for (let i=0;i<n;++i) {
+      const row=seeds[i], pos=8+24*i;
+      const value=row.exactFunctionStartConfidence??row.confidence;
+      input.setBigUint64(pos,BigInt(row.address),true);
+      input.setFloat64(pos+8,typeof value==='number'?value:NaN,true);
+      input.setUint32(pos+16,+(row.exactFunctionStartConfidence!=null) |
+        (+(row.exactFunctionStart===true)<<1) | (+(row.sources!=null)<<2),true);
+      input.setInt32(pos+20,sources.indexOf(row.source),true);
+    }
+    ({starts,allSeedsExact}=requireAutoBatch('function_seeds','hex_auto_structure',size,(run,buffer,ptr)=>{
+      const bytes=new Uint8Array(buffer,ptr,size);
+      bytes.set(new Uint8Array(input.buffer));
+      if (run(ptr,size,21,n,0,0)!==0) return null;
+      const [count,exact]=new Uint32Array(buffer,ptr,2);
+      if (count>n || exact>1) return null;
+      return {starts:new BigUint64Array(buffer,ptr+8,count).slice(),allSeedsExact:!!exact};
+    }));
+  } else {
   const values = [...new Set((image?.functions || []).map((f) => BigInt(f.address).toString()))].map(BigInt).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-  const starts = new BigUint64Array(values);
-  const allSeedsExact = values.length > 0 && (image?.functions || []).every(isExactFunctionSeed);
+  starts = new BigUint64Array(values);
+  allSeedsExact = values.length > 0 && (image?.functions || []).every(isExactFunctionSeed);
+  }
   return { starts, cancelled: false, exact: allSeedsExact, allSeedsExact,
     complete: false, discoveryComplete: false,
     completeness: { complete:false, capped:false, reasons:['platform-function-discovery-not-exhaustive'] },
@@ -677,6 +707,19 @@ async function scanStrings(msg, signal) {
   const cap = Math.min(Math.max(1, Number(msg.limit) || STRINGS_LIMIT), STRINGS_LIMIT);
   const regionBytes = regionSize(region.size);
   const total = msg.maxBytes == null ? regionBytes : boundedOffset(msg.maxBytes, regionBytes, 'maxBytes');
+  const native = typeof wasmScanWorkerStrings === 'function' && await wasmScanWorkerStrings({
+    platform:true, vmAddr:BigInt(region.vmAddr), total, blockSize:SCAN_BLOCK, min:minLength, cap, utf16:msg.utf16 ?? 'both',
+    read:(off, size) => readFileRange(BigInt(region.fileOffset) + off, size, signal),
+    cancelled:() => signal.aborted,
+    progress:(done, hits) => self.postMessage({ t:'scanProgress', requestId:msg.id, epoch:msg.epoch, done, all:exactExternalInteger(total), hits }),
+    yieldTask:() => Promise.resolve(),
+  });
+  if (native) return native.cancelled ? native : {
+    results:native.results, cancelled:false, capped:native.capped,
+    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    scannedBytes:native.scannedBytes, complete:BigInt(native.scannedBytes) >= regionBytes && !native.capped,
+  };
+  if (msg.autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
   const out = [];
   const runBuf = new Uint8Array(MAX_STRING_CHARS * 4);
   let pos = 0n, runStart = null, runLen = 0, runChars = 0, runDropped = 0;

@@ -1,4 +1,5 @@
 #include "ida_style_common.hpp"
+#include "ida_message_send.hpp"
 
 namespace hex_style {
 
@@ -224,6 +225,8 @@ static Str strip_leading_int_cast(Str s) {
 }
 
 static bool has_call_pattern(Str s) {
+  // REG-IDA-MESSAGE-SEND-IS-CALL
+  if (hex_ida_msg::has_message_send(s.p, s.n)) return true;
   uint32_t i = 0u;
   while (i < s.n) {
     if (is_ident_start(s.p[i])) {

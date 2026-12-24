@@ -547,20 +547,22 @@ function installCancellableFunctionDiscovery(app) {
       if (!unique.length) return symbols;
       const regionSetKey = unique.map((item) => item.id).join('|');
       const discoveryKey = `${epoch}:${artifact}:${regionSetKey}`;
-      const key = discoveryKey;
+      const autoWasm = options.autoWasm === true;
+      const key = autoWasm ? 'auto:' + discoveryKey : discoveryKey;
+      const compatible = !autoWasm || symbols.functionDiscovery?.autoWasm === true;
       // A completed symbol set is reusable only when it was produced for this
       // exact binary/slice/region identity. Slice switches can keep the same
       // epoch and region ids, so checking completion before this key would
       // publish the previous slice's starts (#4243).
       if ((symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true)
-        && symbols.functionDiscovery?.discoveryKey === discoveryKey) return symbols;
+        && compatible && symbols.functionDiscovery?.discoveryKey === discoveryKey) return symbols;
       if (symbols.functionStartsComplete === true || symbols.functionDiscovery?.complete === true) {
         symbols.functionStartsComplete = false;
         if (symbols.functionDiscovery) {
           symbols.functionDiscovery = { ...symbols.functionDiscovery, complete:false, attempted:false };
         }
       }
-      if (symbols.functionDiscovery?.attempted === true && symbols.functionDiscovery?.discoveryKey === discoveryKey) return symbols;
+      if (symbols.functionDiscovery?.attempted === true && compatible && symbols.functionDiscovery?.discoveryKey === discoveryKey) return symbols;
       let entry = producers.get(key);
       if (entry?.cancelled || entry?.symbols !== symbols) entry = null;
       if (!entry) {
@@ -605,7 +607,7 @@ function installCancellableFunctionDiscovery(app) {
               const { done, all } = progress ?? {};
               if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
               emitProgress(index, item, fraction);
-            });
+            }, { autoWasm });
             const onAbort = () => request.cancel?.();
             producerController.signal.addEventListener('abort', onAbort, { once:true });
             try {
@@ -662,12 +664,16 @@ function installCancellableFunctionDiscovery(app) {
           abortIfNeeded(producerController.signal);
           if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
           symbols.functionDiscovery = {
-            complete, attempted:true, regionSetKey, discoveryKey, regions:results,
+            complete, attempted:true, regionSetKey, discoveryKey, autoWasm, regions:results,
             reasons:[...new Set(reasons)], capped:results.some((item) => item.capped), coverage,
           };
           symbols.functionStartsComplete = complete;
           symbols.functionStartsCapped = symbols.functionDiscovery.capped || reasons.some((reason) => reason.includes('budget'));
           app.viewer?.setSymbols?.(symbols);
+          // REG-SIDEBAR-STALE: without this the function list kept the count
+          // from before discovery (153,492 of 194,912 in bainary-test) until
+          // something else, such as a rename, happened to refresh it.
+          if (app.symbols === symbols) app.syncSymbolsStore?.();
           return symbols;
         })().then((value) => {
           entry.settled = true;

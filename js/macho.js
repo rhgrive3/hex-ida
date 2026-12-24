@@ -984,12 +984,32 @@
      * expansion across distinct pages, and function starts are deduplicated as
      * they are emitted so aliases do not grow the result.
      */
+    // REG-DISCOVERY-RECORDS: an encoding index is eight bits. Copy
+    // only complete common entries, preserving the zero for a short table.
+    const records = typeof options.records === 'function' ? options.records : null;
+    const common = new Uint8Array(records ? 4*Math.min(256,commonCount) : 0);
+    if (records && commonOff<buf.length) {
+      const len=Math.min(common.length,Math.floor((buf.length-commonOff)/4)*4);
+      common.set(buf.subarray(commonOff,commonOff+len));
+    }
     const pageCache = new Map();
     const decodePage = (pageOff) => {
       const cached = pageCache.get(pageOff);
       if (cached) return cached;
       const rec = { kind: dv.getUint32(pageOff, true), rel: [] };
       const pageEnd = Math.min(buf.length, pageOff + 0x1000);
+      if (records) {
+        const page=buf.subarray(pageOff,pageEnd);
+        const bytes=new Uint8Array(page.length+common.length);
+        bytes.set(page);
+        bytes.set(common,page.length);
+        const batch=records(bytes,2,page.length,common.length/4);
+        for (let k=0; k<batch.charged; ++k) if (!chargeWork()) return rec;
+        rec.kind=batch.status;
+        rec.rel=batch.values;
+        pageCache.set(pageOff,rec);
+        return rec;
+      }
       let pageComplete = true;
       if (rec.kind === 2) {                                    // そのまま並んでいる形
         const entryOff = dv.getUint16(pageOff + 4, true);
@@ -1106,6 +1126,27 @@
         if (!chargeWork()) break;
         continue;
       }
+      if (typeof options.records==='function' && options.bits!==32) {
+        // #8816: every pair consumes work, even if its table is null.
+        for (let x=lsdaOff; x+8<=nextLsdaOff; x+=65536) {
+          const block=buf.subarray(x,Math.min(x+65536,nextLsdaOff));
+          const batch=options.records(block,3,resultLimit-out.length,workLimit-work,0n,base);
+          const before=work;
+          for (let k=0; k<batch.charged; ++k) if (!chargeWork()) break;
+          if (out.truncated) {
+            // A cancellation can stop within a decoded window. Replay the
+            // accepted prefix through the same native operation.
+            const count=Math.max(0,work-before-1);
+            const prefix=options.records(block.subarray(0,count*8),3,resultLimit-out.length,count,0n,base);
+            for (const pair of prefix.values) out.push({functionStart:base+(pair&0xffffffffn),lsda:base+(pair>>32n)});
+            break;
+          }
+          for (const pair of batch.values) out.push({functionStart:base+(pair&0xffffffffn),lsda:base+(pair>>32n)});
+          if (batch.status) { markTruncated(out,batch.status===1 ? 'result-limit':'work-limit'); break; }
+        }
+        if (out.truncated) break;
+        continue;
+      }
       for (let x = lsdaOff; x + 8 <= nextLsdaOff; x += 8) {
         if (out.length >= resultLimit) { markTruncated(out, 'result-limit'); break; }
         if (!chargeWork()) break;
@@ -1165,7 +1206,31 @@
       let parsed = lsdaCache.get(e.lsda);
       if (parsed === undefined) {
         parsed = null;
-        try {
+        if (typeof options.records==='function') {
+          const width=options.pointerSize===4 ? 4:8;
+          const header=options.records(buf.subarray(pStart,Math.min(pStart+64,end)),
+            7,0,width,e.lsda,options.textBase,0n,BigInt(pStart));
+          if (header.values.length===2) {
+            let p=pStart+header.status;
+            const limit=p+Number(header.values[1]);
+            if (limit<=end) {
+              const offsets=[];
+              while (p<limit) {
+                // Four LEB fields take at most 40 bytes. Leave the last
+                // partial record for the following window.
+                const block=buf.subarray(p,Math.min(limit,p+65536));
+                const size=p+block.length===limit ? block.length:block.length-40;
+                const batch=options.records(block,8,header.charged&15,width,0n,0n,
+                  BigInt(Math.max(0,maxWork-workUnits)),BigInt(size));
+                workUnits+=batch.charged;
+                for (const value of batch.values) offsets.push(value || -1n);
+                if (batch.status===0xffffffff || !batch.status) break;
+                p+=batch.status;
+              }
+              parsed={explicitLpBase:header.charged&16 ? header.values[0]:null,offsets};
+            }
+          }
+        } else try {
           let p = pStart;
           const lpEncoding = u8[p++];
           let explicitLpBase = null;
@@ -1370,6 +1435,51 @@
    * extent are not guesses.  Malformed/unsupported CIEs are skipped locally so
    * one vendor-specific record cannot poison the rest of the section.
    */
+  // REG-DISCOVERY-EH (tests/wasm-function-discovery.test.mjs): record
+  // offsets belong to the whole section. CIE identities must survive a
+  // window change. A full FDE can be arbitrarily long, but its two encoded
+  // address fields occupy at most 27 bytes including pointer alignment.
+  function frameRangesFromRecords(buf, vm, options, execIndex) {
+    const records=options.records, width=options.pointerSize===4 ? 4:8;
+    const cies=new Map(), out=[];
+    const input=new Uint8Array(40*4096), view=new DataView(input.buffer);
+    let count=0;
+    function flush() {
+      if (!count) return;
+      const {values}=records(input.subarray(0,count*40),6,0,width,vm,options.textBase);
+      for (let i=0;i<values.length;i+=2) {
+        const start=values[i], end=values[i+1];
+        if (fdeInExecutableMapping(start,end,options,execIndex)) out.push({start,end});
+      }
+      count=0;
+    }
+    for (let pos=0;pos+4<=buf.length;) {
+      const size=Math.min(262144,buf.length-pos);
+      const block=buf.subarray(pos,pos+size+2048);
+      const {values,status}=records(block,5,size,width,vm+BigInt(pos),options.textBase,
+        BigInt(buf.length-pos),BigInt(pos));
+      for (let i=0;i<values.length;i+=2) {
+        const descriptor=values[i+1];
+        const offset=pos+Number(values[i]>>32n);
+        if (descriptor<=255n) { cies.set(offset,Number(descriptor)); continue; }
+        const cie=pos+Number(descriptor>>32n)-Number(descriptor&0xffffffffn);
+        const enc=cies.get(cie);
+        if (enc==null) continue;
+        const len=Math.min(32,Number(values[i]&0xffffffffn)), k=count*40;
+        view.setUint32(k,offset,true);
+        input[k+4]=enc;
+        input[k+5]=len;
+        input.set(buf.subarray(offset,offset+len),k+8);
+        if (++count===4096) flush();
+      }
+      if (!status) throw Object.assign(new Error('AUTO_WASM_REQUIRED: frame cursor'),{code:'AUTO_WASM_REQUIRED'});
+      pos+=status;
+    }
+    flush();
+    out.sort((a,b)=>a.start<b.start ? -1:a.start>b.start ? 1:a.end<b.end ? -1:a.end>b.end ? 1:0);
+    return out;
+  }
+
   function parseEhFrameRanges(buf, sectionVM, options = {}) {
     const out = [];
     if (!buf || buf.length < 8 || sectionVM == null) return out;
@@ -1378,6 +1488,7 @@
     const cies = new Map();
     const vm = BigInt(sectionVM);
     const execIndex = buildEhExecRangeIndex(options && options.execRanges);
+    if (typeof options.records==='function') return frameRangesFromRecords(buf,vm,options,execIndex);
     let p = 0;
 
     while (p + 4 <= buf.length) {
@@ -1606,6 +1717,44 @@
      const u64 = (p) => dv.getBigUint64(p, true);
      const vm = BigInt(sectionVM);
 
+     if (typeof options.records==='function') {
+       // #8798, #8811: keep typed regions distinct from the looser exact
+       // list collector. A header may consume 20,000 entries of 256 bytes.
+       const lists=[index.selectorText,index.selrefs,index.typeText,index.exec];
+       const total=lists.reduce((sum,list)=>sum+list.length,0);
+       if (total>150000) throw Object.assign(new Error('AUTO_WASM_REQUIRED: objc regions'),{code:'AUTO_WASM_REQUIRED'});
+       const table=new Uint8Array(24+16*total), view=new DataView(table.buffer);
+       view.setUint32(0,(is32?1:0)|(align===4n?2:0)|(isArm32?4:0)|(arch==='arm64e'?8:0),true);
+       let k=24;
+       for (const [i,list] of lists.entries()) {
+         view.setUint32(8+4*i,list.length,true);
+         for (const [lo,hi] of list) {
+           if (lo<0n || hi>1n<<64n || lo>=hi) throw Object.assign(new Error('AUTO_WASM_REQUIRED: objc span'),{code:'AUTO_WASM_REQUIRED'});
+           view.setBigUint64(k,lo,true);
+           view.setBigUint64(k+8,hi-1n,true);
+           k+=16;
+         }
+       }
+       for (let p=0;p+8<=buf.length;) {
+         if (shouldCancel && shouldCancel()) return finish('cancelled');
+         const size=Math.min(262144,buf.length-p);
+         const block=buf.subarray(p,p+size+8+20000*256);
+         const bytes=new Uint8Array(block.length+table.length);
+         view.setUint32(4,size,true);
+         bytes.set(block);
+         bytes.set(table,block.length);
+         const batch=options.records(bytes,4,block.length,workLimit-work,vm+BigInt(p),imageBase);
+         for (const address of batch.values) {
+           if (out.size>=resultLimit) return finish('result-limit');
+           out.add(address);
+         }
+         if (batch.status===0xffffffff) return finish('work-limit');
+         if (!batch.status) throw Object.assign(new Error('AUTO_WASM_REQUIRED: objc cursor'),{code:'AUTO_WASM_REQUIRED'});
+         work+=batch.charged;
+         p+=batch.status;
+       }
+       return finish(null);
+     }
      for (let p = 0; p + 8 <= buf.length; p += 4) {
        if (shouldCancel && shouldCancel()) return finish('cancelled');
        if (++work > workLimit) return finish('work-limit');

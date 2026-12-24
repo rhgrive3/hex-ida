@@ -913,7 +913,12 @@ export function buildValues(model, opts) {
           }
           if (!v) {
             const baseVal = baseValBefore;
-            const absolute = baseVal && (baseVal.k === 'addr' || baseVal.k === 'str') && baseVal.addr != null
+            // Guard (REG-INDEXED-LOAD-ADDR): `adrp x8; add x8; ldr x26,[x8,x25]`
+            // with x25 = 0,8,16 in a loop was one fixed address, `*(uint64 *)
+            // 0x102475A70`, so every turn read element 0. An indexed access has
+            // no single address; expected `*(uint64 *)(&table + x25)`.
+            // Regression: tests/decompiler/legacy-memory-access-fidelity.test.mjs
+            const absolute = !m.index && baseVal && (baseVal.k === 'addr' || baseVal.k === 'str') && baseVal.addr != null
               ? baseVal.addr + effectiveDisp : null;
             v = node('mem', {
               baseReg: m.base,
@@ -926,7 +931,7 @@ export function buildValues(model, opts) {
                * ÷100 の段が式として出なくなり、文言との一致が 93% → 78% に落ちた。
                * 置き場は baseReg と disp だけで 1 つに決まるので、木は要らない。
                */
-              base: (m.stack || baseVal == null || (baseVal.k === 'reg' && !baseVal.prevDef)) ? null : baseVal,
+              base: ((m.stack && !m.index) || baseVal == null || (baseVal.k === 'reg' && !baseVal.prevDef)) ? null : baseVal,
               disp: effectiveDisp === 0n ? null : effectiveDisp,
               index: m.index ? applyShift(indexValBefore || regNode(m.index, row), memOp && memOp.shift, 64) : null,
               indexShift: memOp && memOp.shift ? { ...memOp.shift } : null,
@@ -953,6 +958,11 @@ export function buildValues(model, opts) {
         const pair = base === 'stp' || base === 'stnp';
         const list = pair ? srcs.slice(0, 2) : srcs.slice(0, 1);
         const elemSize = pair ? m.size / 2 : m.size;
+        // REG-INDEXED-STACK-SLOT: `str x1,[sp,#8]; str x2,[sp,x0]; ldr x0,[sp,#8]`
+        // returned x1. A store to an unknown slot may overwrite any of them, and
+        // so may one through a pointer into the frame.
+        // Regression: tests/decompiler/legacy-memory-access-fidelity.test.mjs
+        if (!slot && (m.stack || escapesStack(baseValBefore))) stack.clear();
         list.forEach((sop, k) => {
           const v = valueOf(sop, row, regBits(sop));
           const step = pair ? BigInt(k * elemSize) : 0n;
@@ -1296,6 +1306,51 @@ export function buildValues(model, opts) {
   };
 }
 
+/**
+ * Start rows of the blocks that no direct branch or fall-through enters (the
+ * function entry excluded): targets of an unresolved `br xN`, landing pads.
+ *
+ * Guard (REG-INDIRECT-BRANCH-ORPHANS): after `br x9` of a jump table that was
+ * not recovered, the case blocks had no incoming edge. Registers they read were
+ * dead before the branch, and the clean-up passes deleted the blocks, calls
+ * included. Example: 0x1012c43a4 `br x9` with cases 0x1012c43a8.. calling
+ * sub_1012C4418; expected: every case block stays and is reached by a goto.
+ * Regression: tests/decompiler/legacy-indirect-branch-targets.test.mjs
+ */
+export function blocksWithoutDirectEntry(model) {
+  const blocks = (model && model.basicBlocks) || [];
+  if (blocks.length < 2) return [];
+  const byRow = new Map();
+  const rowAt = new Map();
+  for (const insn of model.instructions || []) {
+    byRow.set(insn.row, insn);
+    if (insn.address != null) rowAt.set(insn.address.toString(), insn.row);
+  }
+  const entered = new Set([blocks[0].startRow]);
+  for (const insn of byRow.values()) {
+    if (!insn.isBranch || insn.isCall || insn.branchTarget == null) continue;
+    const row = rowAt.get(insn.branchTarget.toString());
+    if (row != null) entered.add(row);
+  }
+  for (let i = 0; i + 1 < blocks.length; i++) {
+    let last = null;
+    for (const row of blocks[i].rows) {
+      const insn = byRow.get(row);
+      if (insn && !insn.data) last = insn;
+    }
+    const leaves = last && (last.isReturn || last.isTailCall ||
+      (last.isBranch && !last.isCall && !last.isConditional));
+    if (!leaves) entered.add(blocks[i + 1].startRow);
+  }
+  return blocks.map((b) => b.startRow).filter((row) => !entered.has(row));
+}
+
+/** `br xN` whose destination is not known and that is not a proven tail call. */
+export function isUnresolvedIndirectBranch(insn) {
+  return !!insn && insn.isBranch === true && !insn.isCall && !insn.isTailCall && !insn.isReturn &&
+    insn.branchTarget == null && /^br(?:a[ab]z?)?$/i.test(insn.mnemonic || '');
+}
+
 /*
  * 合流点で、何を忘れなければいけないか。
  *
@@ -1320,6 +1375,9 @@ function joinInfo(model, insns) {
   const out = new Map();
   const blocks = (model && model.basicBlocks) || [];
   const joinRows = blocks.filter((b) => b.isJoin).map((b) => b.startRow);
+  // Such a block is entered from somewhere unknown, never from the block printed
+  // above it, so no register value may be carried into it.
+  for (const row of blocksWithoutDirectEntry(model)) out.set(row, { all: true });
   if (!joinRows.length) return out;
 
   const rowOf = new Map();          // 行番号 → insns の添字

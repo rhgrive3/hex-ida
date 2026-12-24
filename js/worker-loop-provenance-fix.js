@@ -18,7 +18,7 @@
 
 async function scanProgramWithLoopProvenance(args, region = regions.get(args.regionId)) {
   if (!region) throw new Error('Unknown region.');
-  const prepass = await __backwardLoopEntryKills(region, args.requestId, args.epoch);
+  const prepass = await __backwardLoopEntryKills(region, args.requestId, args.epoch, args.autoWasm);
   if (prepass.cancelled) return { cancelled:true, __transfer:[] };
   return scanProgram(args, region, prepass.entries, __programStringRanges());
 }

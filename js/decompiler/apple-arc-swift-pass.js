@@ -332,6 +332,10 @@ function rewriteDirectObjcMsgSendInLine(line, stats, depth = 0, initialInBlockCo
 
 function foldArcPassthroughInLine(line, stats, initialInBlockComment = false) {
   if (/^\s*extern\b/.test(line)) return line;
+  // REG-CLEAN-ARC-PROTOTYPE: `uint64 objc_retain (__HEX_ANY_ARGS);` (0x1016f94f0)
+  // declares the function; folding it as a call left `uint64 __HEX_ANY_ARGS;`.
+  // Test: tests/decompiler/ida-call-conservation.test.mjs.
+  if (line.includes('(__HEX_ANY_ARGS)')) return line;
   let cur = line;
   let changed = true;
   let guard = 0;

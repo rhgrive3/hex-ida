@@ -140,7 +140,15 @@ function normalizedCase(c, result, opts, index) {
 
 function insertionIndex(lines, row) {
   let i = lines.findIndex((l) => l?.row === row && /__asm\(["']br\s/i.test(l.text || ''));
-  if (i >= 0) return { start: i, end: i + 1, indent: lines[i].indent || 1 };
+  // The `if (xN == A) goto loc_A;` lines written for the unresolved branch
+  // (REG-INDIRECT-BRANCH-ORPHANS) belong to it: a recovered switch replaces both.
+  if (i >= 0) {
+    let start = i;
+    for (let n = i - 1; n >= 0 && (lines[n]?.kind === 'blank' || (lines[n]?.indirectEntry && lines[n].row === row)); n--) {
+      if (lines[n].indirectEntry) start = n;
+    }
+    return { start, end: i + 1, indent: lines[i].indent || 1 };
+  }
   let last = -1;
   for (let n = 0; n < lines.length; n++) {
     const r = lines[n]?.row;

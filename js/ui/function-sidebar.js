@@ -12,7 +12,11 @@ import { h, uiButton, plainTextInput, VirtualList } from './primitives.js';
 import { rowHeightFor } from './dense-rows.js';
 
 const REFRESH_DELAY = 200;
+/** A pause after a key press: short enough to feel immediate, long enough to
+ * skip the letters in between while typing. */
+const TYPING_DELAY = 120;
 const PAGE = 1_000_000;
+const OBJC_METHOD = /^([-+]\[\S+ )(.+\])$/;
 
 /**
  * @param {{
@@ -63,9 +67,18 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
 
   const rowFor = (item) => {
     const address = BigInt(item.addr);
-    const row = h('button', 'ui-function-list-row mono', labelOf(item));
+    const label = labelOf(item);
+    const row = h('button', 'ui-function-list-row mono');
+    // REG-SIDEBAR-OBJC-NAMES: thirteen methods of AppController all read
+    // "-[AppController applicatio…". The class gives way first, so what is cut
+    // off is the part the neighbours share.
+    const method = OBJC_METHOD.exec(label);
+    if (method) {
+      row.classList.add('is-method');
+      row.append(h('span', 'ui-fn-class', method[1]), h('span', 'ui-fn-selector', method[2]));
+    } else row.textContent = label;
     row.type = 'button';
-    row.title = `${row.textContent}\n0x${address.toString(16).toUpperCase()}`;
+    row.title = `${label}\n0x${address.toString(16).toUpperCase()}`;
     row.dataset.address = address.toString();
     if (address === current) row.setAttribute('aria-current', 'true');
     row.addEventListener('click', () => open(address));
@@ -100,6 +113,27 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     }
   };
 
+  /** The address and offset to hold still: the open function when it is in
+   * view, otherwise the first visible row. Null at the untouched top. */
+  const visibleAnchor = () => {
+    if (!list || !rows.length || !list.root.scrollTop) return null;
+    const height = list.root.clientHeight;
+    const shown = [...list.window.querySelectorAll('[data-virtual-index]')].map((node) => {
+      const index = Number(node.dataset.virtualIndex);
+      return { index, top: node.getBoundingClientRect().top - list.root.getBoundingClientRect().top };
+    }).filter(({ index, top }) => rows[index] && top > -list.rowHeight && top < height);
+    if (!shown.length) return null;
+    const row = shown.find(({ index }) => BigInt(rows[index].addr) === current) || shown[0];
+    return { addr: BigInt(rows[row.index].addr), top: row.top };
+  };
+  const restoreAnchor = ({ addr, top }) => {
+    // Rows are in address order for an empty filter; a filter ranks them.
+    let index = rows.findIndex((item) => BigInt(item.addr) === addr);
+    if (index < 0) index = rows.findIndex((item) => BigInt(item.addr) > addr);
+    if (index < 0) return;
+    list.placeRow(index, top);
+  };
+
   async function refresh() {
     clearTimeout(timer);
     timer = 0;
@@ -111,8 +145,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     try {
       const found = await query(search.value.trim(), { signal: own.signal, limit: PAGE, showLibraries });
       if (own.signal.aborted || destroyed) return;
-      const previous = list?.root.scrollTop || 0;
       const sameQuery = body.dataset.query === search.value;
+      // REG-SIDEBAR-ANCHOR: discovery inserts functions above the reader's
+      // place. Keep the row they are looking at, not the pixel offset: with
+      // 40,000 new rows the same offset is a different part of the file.
+      const anchor = sameQuery ? visibleAnchor() : null;
       rows = found || [];
       body.dataset.query = search.value;
       const rowHeight = rowHeightFor(4);
@@ -128,9 +165,9 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
           body.replaceChildren(list.root);
         }
         // Names arriving in the background must not throw the reader back to the top.
-        if (sameQuery) { list.root.scrollTop = previous; list.render(); }
+        if (anchor) restoreAnchor(anchor);
         current = null;
-        markCurrent({ reveal: !sameQuery || !previous });
+        markCurrent({ reveal: !anchor });
       }
       showFoot(Number(found?.queryPage?.total ?? rows.length), Number(found?.hiddenCount || 0));
     } catch (error) {
@@ -151,6 +188,14 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     timer = setTimeout(() => void refresh(), pause); // clock-ok: paces redraws of the list (UI only)
   };
 
+  // REG-SIDEBAR-TYPING: the pause above is for names arriving in the
+  // background. A key press waited it out too: 1.5 s for 154,000 functions.
+  const onTyped = () => {
+    clearTimeout(timer);
+    stale = true;
+    timer = setTimeout(() => void refresh(), TYPING_DELAY); // clock-ok: debounces the filter field (UI only)
+  };
+
   function setCollapsed(next) {
     collapsed = !!next;
     root.classList.toggle('is-collapsed', collapsed);
@@ -159,12 +204,12 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     if (!collapsed && stale) void refresh();
   }
 
-  search.addEventListener('input', (event) => { if (!event.isComposing) invalidate(); });
-  search.addEventListener('compositionend', invalidate);
+  search.addEventListener('input', (event) => { if (!event.isComposing) onTyped(); });
+  search.addEventListener('compositionend', onTyped);
   search.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); list?.window.querySelector('button')?.focus(); }
-    if (event.key === 'Escape' && search.value) { event.preventDefault(); event.stopPropagation(); search.value = ''; invalidate(); }
+    if (event.key === 'Escape' && search.value) { event.preventDefault(); event.stopPropagation(); search.value = ''; onTyped(); }
     if (event.key === 'Enter') {
       event.preventDefault();
       // Enter means the first match of what is typed now, not of the list

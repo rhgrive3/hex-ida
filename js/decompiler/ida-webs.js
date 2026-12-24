@@ -1,4 +1,5 @@
 import { websRunRdWasm, websRunLivenessAdjWasm } from './ida-stages-wasm-bridge.js';
+import { hasMessageSend } from './ida-style-lex.js';
 import { splitWebsWasm } from './ida-webs-wasm-bridge.js';
 /**
  * IDA-style view: one variable per value.
@@ -39,6 +40,8 @@ const DEFAULT_RET_RE = /^default\s*:\s*return\b/;
 const DEFAULT_BREAK_RE = /^default\s*:\s*break;$/;
 const STACK_LOCAL_RE = /^local_(?:sp|frame)_([0-9A-Fa-f]+)_*$/;
 const PURE_SIMD_CALL_RE = /^v(?:add|sub|mul|mla|mls|and|orr|eor|bic|orn|neg|abs|min|max|ceq|cgt|cge|clt|cle|tst|shl|shr|ext|dup|zip|uzp|trn|rev|cnt|clz|cls|rbit|bsl|bit|bif|mov|get|set|combine|copy|cvt|recpe|rsqrte|sqrt|div|fma|fms|ld|st)[a-z0-9_]*$/i;
+const ASM_STMT_RE = /^__asm\b/;
+const MAX_HIDDEN_ENTRY_EDGES = 200000;
 const CALL_NAME_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
 const CALL_KEYWORDS = new Set(['if', 'while', 'for', 'switch', 'return', 'sizeof']);
 const U32_OR_NARROW_U_RE = /^(?:uint32_t|uint32|unsigned int|_DWORD|uint16_t|uint16|unsigned short|_WORD|uint8_t|uint8|unsigned char|_BYTE)$/;
@@ -117,6 +120,7 @@ function canonType(t) {
 }
 
 function hasGeneralCall(rhs) {
+  if (hasMessageSend(rhs)) return true; // REG-IDA-MESSAGE-SEND-IS-CALL
   CALL_NAME_RE.lastIndex = 0;
   let m;
   while ((m = CALL_NAME_RE.exec(rhs)) !== null) {
@@ -380,6 +384,37 @@ function isPureDeadDef(n) {
   if (/(?:<<|>>|[-+*/%&|^])?=(?!=)|\+\+|--/.test(rhs)) return false;
   if (/\b(?:volatile|asm)\b/.test(rhs)) return false;
   return true;
+}
+
+/**
+ * Edges into code that no visible jump reaches: the cases of an unresolved
+ * `br xN` and exception landing pads.
+ *
+ * REG-IDA-HIDDEN-ENTRY-CALLS: in `x19 = a1; ... __asm("br x9"); goto L;
+ * x0 = x19; goto M;` the read of x19 is entered from `br x9`. Without an edge
+ * it had no reaching definition, so the write was renamed and the read was
+ * left on a name that nothing sets. With no `br`, any statement may be the
+ * entry (the unwinder enters at a call), so every reached node gets the edge.
+ */
+function linkHiddenEntries(nodes, orphans, entry) {
+  if (!orphans.length) return;
+  const seen = new Uint8Array(nodes.length);
+  const reach = (from) => {
+    const work = [from];
+    seen[from.id] = 1;
+    while (work.length) {
+      for (const s of work.pop().succ) if (!seen[s.id]) { seen[s.id] = 1; work.push(s); }
+    }
+  };
+  reach(entry);
+  const sources = nodes.filter((n) => seen[n.id] && n.r && ASM_STMT_RE.test(n.r.code));
+  if (!sources.length) for (const n of nodes) if (seen[n.id] && n.r) sources.push(n);
+  for (const o of orphans) {
+    if (seen[o.id]) continue;
+    if (sources.length * orphans.length > MAX_HIDDEN_ENTRY_EDGES) bail();
+    for (const s of sources) s.succ.push(o);
+    reach(o);
+  }
 }
 
 function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
@@ -650,6 +685,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const loops = [];
   const labelNode = new Map();
   const gotos = [];
+  const orphans = []; // first node of each run after a jump or return
   const nRs = rs.length;
   const isLabel = new Uint8Array(nRs);
   const blockEnd = new Int32Array(nRs);
@@ -671,6 +707,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     let open = [];
     const link = (n) => {
       if (!entry) entry = n;
+      else if (!open.length) orphans.push(n);
       for (const o of open) o.succ.push(n);
       open = [];
     };
@@ -858,6 +895,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   }
   ENTRY.succ.push(top.entry ?? EXIT);
   for (const o of top.open) o.succ.push(EXIT);
+  linkHiddenEntries(nodes, orphans, ENTRY);
   if (!tracked.size) return null;
 
   // Strip defs/uses of any variable removed from `tracked` after earlier statements were classified.

@@ -805,6 +805,20 @@ export class VirtualList {
     this.render();
   }
 
+  /** Scroll so that row `index` starts `offset` px below the top of the view. */
+  placeRow(index, offset = 0) {
+    const length = sourceLength(this.items);
+    if (!Number.isInteger(index) || index < 0 || index >= length) return;
+    const total = length * this.rowHeight;
+    let top = index * this.rowHeight - offset;
+    if (!(Number.isFinite(total) && total <= MAX_SPACER_HEIGHT)) {
+      const { maxScroll, maxVirtualRow } = cappedMetrics(length, this.rowHeight, this.root.clientHeight || this._renderedHeight || 480);
+      top = maxVirtualRow > 0 ? (Math.max(0, Math.min(maxVirtualRow, top / this.rowHeight)) / maxVirtualRow) * maxScroll : 0;
+    }
+    this.root.scrollTop = Math.max(0, top);
+    this.render();
+  }
+
   getState() { return { scrollTop: this.root.scrollTop, activeIndex: this.root.dataset.activeVirtualIndex || null }; }
   restoreState(state) {
     if (!state) return;

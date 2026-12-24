@@ -774,7 +774,16 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r, bool under_
           !can_drop_same_width_eq_cast(t, et, ot)) return side;
       Type bc = arith_type(t, ot);
       Type ac = arith_type(et, ot);
-      if (is_int(bc) && same_type(c.arena, bc, ac) && (same_type(c.arena, t, bc) || !et.s || t.s)) {
+      // Guard REG-UAC-SIGN-CHANGE-CAST: both forms reaching the same common
+      // type is not enough, the cast must also not change the value on the way:
+      // `(int8_t)*(uint8_t *)p < 0` (ldrsb; tbz #31) became `*(uint8_t *)p < 0`,
+      // which is never true. Drop it only when it already yields the common
+      // type, changes nothing, or widens without losing a sign.
+      // Proof: tools/validation/uac-cast-drop-proof.py; regression:
+      // tests/decompiler/uac-sign-cast.test.mjs. Mirrors stripUac in ida-expr.js.
+      if (is_int(bc) && same_type(c.arena, bc, ac) &&
+          (same_type(c.arena, t, bc) || same_type(c.arena, t, et) ||
+           (t.w > et.w && (!et.s || t.s)))) {
         return c.pool.nodes[side].a;
       }
       return side;

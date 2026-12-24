@@ -1501,8 +1501,14 @@ export class App {
     if(epoch!==this.backend.gen)return null;
     if(this.symbols===EMPTY_INDEX){this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });this.viewer.setSymbols(this.symbols);this.syncSymbolsStore();}
     const sym=this.symbols;
-    if(!sym || sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)return sym;
+    const strict = onProgress?.autoWasm === true;
+    if(!sym || ((!strict || sym.functionDiscovery?.autoWasm !== false) &&
+      (sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)))return sym;
     if(this.functionsBusy && this.functionsBusyEpoch===epoch){
+      if (strict && !this._functionsBusyControl?.autoWasm) {
+        await waitForAppDependency(this.functionsBusy, signal);
+        return this.ensureFunctions(region, onProgress);
+      }
       if(this._functionsBusyControl && !this._functionsBusyControl.controller.signal.aborted){
         return waitForAppProducer(this._functionsBusyControl, signal);
       }
@@ -1519,7 +1525,7 @@ export class App {
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
     const fnController = new AbortController();
-    const fnControl = { controller: fnController, waiters: 0, settled: false, promise: null };
+    const fnControl = { autoWasm:strict, controller: fnController, waiters: 0, settled: false, promise: null };
     const onFnProducerAbort = () => {
       if (this._functionsBusyControl === fnControl) this._functionsBusyControl = null;
       if (this.functionsBusyEpoch === epoch && this.functionsBusy === fnControl.promise) {
@@ -1542,7 +1548,7 @@ export class App {
         if(share<=0){reasons.push(`function-global-budget:${r.id}`);results.push({regionId:r.id,complete:false,skipped:true});remainingBytes-=size;continue;}
         try{
           let regionProgress=0;
-          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(fnController.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id}); }));
+          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(fnController.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id}); }), { autoWasm:onProgress?.autoWasm === true });
           const res = await new Promise((resolve, reject) => {
             if (fnController.signal.aborted) { try { /** @type {any} */ (guessReq)?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); } reject(appProducerAbortError(fnController.signal)); return; }
             let settled = false;
@@ -1565,7 +1571,7 @@ export class App {
           results.push({regionId:r.id,complete,capped:!!res?.capped,discovered:res?.starts?.length||0});
           if(!complete)reasons.push(`${r.id}:${res?.completeness?.reason||res?.truncationReason||'function-discovery-incomplete'}`);
         }catch(err){
-          if(fnController.signal.aborted || err?.name==='AbortError') throw err;
+          if(fnController.signal.aborted || err?.name==='AbortError' || err?.code==='AUTO_WASM_REQUIRED') throw err;
           results.push({regionId:r.id,complete:false,error:true});reasons.push(`${r.id}:function-discovery-failed`);
         }
         remainingBytes-=size;
@@ -1573,7 +1579,7 @@ export class App {
       if(fnController.signal.aborted) throw appProducerAbortError(fnController.signal);
       if(epoch!==this.backend.gen)return null;
       const complete=results.length===targets.length && results.every((x)=>x.complete===true);
-      sym.functionDiscovery={complete,attempted:true,regionSetKey,regions:results,reasons:[...new Set(reasons)],capped:results.some((x)=>x.capped)};
+      sym.functionDiscovery={complete,autoWasm:strict,attempted:true,regionSetKey,regions:results,reasons:[...new Set(reasons)],capped:results.some((x)=>x.capped)};
       sym.functionStartsComplete=complete;
       sym.functionStartsCapped=sym.functionDiscovery.capped || reasons.some((x)=>x.includes('budget'));
       this.viewer.setSymbols(sym);
@@ -1613,16 +1619,20 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
-    if(this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if((!options.autoWasm || this.program?.__hexAutoWasm !== false) && this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
+    if(!options.autoWasm && this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
     if (this.programBusy && this.programBusyEpoch === epoch) {
+      if (options.autoWasm && !this._programBusyControl?.autoWasm) {
+        await waitForAppDependency(this.programBusy, signal);
+        return this.ensureProgram(onProgress);
+      }
       if (this._programBusyControl && !this._programBusyControl.controller.signal.aborted) {
         return waitForAppProducer(this._programBusyControl, signal);
       }
       return waitForAppDependency(this.programBusy, signal);
     }
     const controller = new AbortController();
-    const control = { controller, waiters: 0, settled: false, promise: null };
+    const control = { autoWasm:options.autoWasm, controller, waiters: 0, settled: false, promise: null };
     const onProducerAbort = () => {
       if (this._programBusyControl === control) this._programBusyControl = null;
       if (this.programBusyEpoch === epoch && this.programBusy === control.promise) {
@@ -1664,7 +1674,7 @@ export class App {
     this._programBusyControl=control;
     control.promise=(async()=>{
       throwIfAborted();
-      await this.ensureFunctions(primary,{ signal: controller.signal, onProgress: progressFn });
+      await this.ensureFunctions(primary,{ autoWasm:options.autoWasm, signal: controller.signal, onProgress: progressFn });
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
       const scans=[], failures=[];
@@ -1679,6 +1689,7 @@ export class App {
           let regionProgress=0;
           const scanReq=this.backend.scanProgram(r.id,progressFn&&((p)=>{ if(controller.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'scan',done:i+regionProgress,all:regions.length,region:r.id}); }),{
             architecture:this.store.get('architecture') || this.currentSlice?.()?.capability?.architecture || 'unknown',
+            ...(options.autoWasm ? { autoWasm:true } : {}),
             callLimit:share(calls,size,remainingBytes),refLimit:share(refs,size,remainingBytes),kindLimit:share(kinds,size,remainingBytes),
           });
           const scan=await awaitScanWithSignal(scanReq);
@@ -1686,7 +1697,7 @@ export class App {
           if(scan&&!scan.cancelled){scans.push(scan);calls=Math.max(0,calls-(scan.callCount??scan.callFrom?.length??0));refs=Math.max(0,refs-(scan.refCount??scan.refFrom?.length??0));kinds=Math.max(0,kinds-(scan.kindsCovered??scan.kinds?.length??0));}
           else failures.push(`${r.id}:program-scan-cancelled`);
         }catch(err){
-          if(controller.signal.aborted || err?.name==='AbortError') throw err;
+          if(controller.signal.aborted || err?.name==='AbortError' || err?.code==='AUTO_WASM_REQUIRED') throw err;
           failures.push(`${r.id}:program-scan-failed`);
         }
         remainingBytes-=size;
@@ -1704,11 +1715,14 @@ export class App {
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);this.viewer?.setProgram?.(this.program);
+      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+      Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
+      this.viewer?.setProgram?.(this.program);
       await this.recoverRangeAppleMetadata({ signal: controller.signal });
       throwIfAborted();
       if (epoch !== this.backend.gen) return null;
       this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+      Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
       this.viewer?.setProgram?.(this.program);
       if(this.symbols?.funcs?.length>0 && !controller.signal.aborted){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
@@ -1931,9 +1945,15 @@ export class App {
     const progressFn = typeof onProgress === 'function'
       ? onProgress
       : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
-    if (this.stringIndex) return this.stringIndex;
+    const strict = onProgress?.autoWasm === true;
+    if (this.stringIndex && (!strict || this.stringIndex.__hexAutoWasm !== false)) return this.stringIndex;
     const epoch = this.backend.gen;
-    if (this.stringsBusy && this.stringsBusyEpoch === epoch) return this.stringsBusy;
+    if (this.stringsBusy && this.stringsBusyEpoch === epoch) {
+      if (!strict || this._stringsAutoWasm) return this.stringsBusy;
+      await waitForAppDependency(this.stringsBusy, onProgress?.signal);
+      return this.ensureStrings(onProgress);
+    }
+    this._stringsAutoWasm = strict;
     this.stringsBusyEpoch = epoch;
     this.stringsBusy = (async () => {
       const targets = this._stringTargets();
@@ -1946,6 +1966,7 @@ export class App {
       try {
         res = await scanStringBatch({
           backend: this.backend,
+          autoWasm:onProgress?.autoWasm === true,
           targets,
           table,
           cursor,
@@ -1965,6 +1986,7 @@ export class App {
       }
       if (epoch !== this.backend.gen) return null;
       const out = /** @type {any} */ (table.toArray());
+      Object.defineProperty(out,'__hexAutoWasm',{value:strict, configurable:true});
       out.complete = res.complete;
       out.truncated = res.truncated;
       out.truncationReason = res.truncationReason;
@@ -1977,6 +1999,7 @@ export class App {
       out.estimatedHeapBytes = res.estimatedHeapBytes;
       out.epochReset = false;
       this._stringScanState = {
+        autoWasm: strict,
         table,
         cursor,
         targets,
@@ -2001,16 +2024,25 @@ export class App {
     const epoch = this.backend.gen;
     const sliceIndex = Number(this.store.get('sliceIndex') ?? -1);
     const state = this._stringScanState;
-    if (!state || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
+    // REG-AUTO-CONTINUE (wasm-worker-strings): resuming a 4 MiB manual
+    // prefix in automatic mode must restart at zero. An automatic prefix
+    // stays automatic even when the next button supplies just a callback.
+    const strict = onProgress?.autoWasm === true || state?.autoWasm === true;
+    if (!state || (strict && !state.autoWasm) || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
       const hadPrevious = Boolean(state || this.stringIndex);
       this.stringIndex = null;
       this._stringScanState = null;
-      const fresh = await this.ensureStrings(progressFn);
+      const fresh = await this.ensureStrings(strict ? { autoWasm:true, onProgress:progressFn, signal:onProgress?.signal } : progressFn);
       if (fresh && hadPrevious) fresh.epochReset = true;
       return fresh;
     }
     if (this.stringIndex?.complete) return this.stringIndex;
-    if (this.stringsBusy && this.stringsBusyEpoch === epoch) return this.stringsBusy;
+    if (this.stringsBusy && this.stringsBusyEpoch === epoch) {
+      if (!strict || this._stringsAutoWasm) return this.stringsBusy;
+      await waitForAppDependency(this.stringsBusy, onProgress?.signal);
+      return this.ensureStrings(onProgress);
+    }
+    this._stringsAutoWasm = strict;
     this.stringsBusyEpoch = epoch;
     this.stringsBusy = (async () => {
       const prevLen = state.table.length;
@@ -2020,6 +2052,7 @@ export class App {
         while (state.cursor.regionIndex < state.targets.length) {
           res = await scanStringBatch({
             backend: this.backend,
+            autoWasm: strict,
             targets: state.targets,
             table: state.table,
             cursor: state.cursor,
@@ -2043,6 +2076,7 @@ export class App {
       }
       if (epoch !== this.backend.gen) return null;
       const out = Array.isArray(this.stringIndex) ? this.stringIndex : state.table.toArray();
+      if (!Array.isArray(this.stringIndex)) Object.defineProperty(out,'__hexAutoWasm',{value:strict, configurable:true});
       if (Array.isArray(this.stringIndex) && state.table.length > prevLen) {
         out.push(...state.table.sliceRows(prevLen));
       }
@@ -2939,13 +2973,13 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomStrings = Object.prototype.hasOwnProperty.call(this, 'ensureStrings');
-        let strings = this.stringIndex || null;
+        let strings = this.stringIndex?.__hexAutoWasm === false ? null : this.stringIndex || null;
         if (!strings && (regions.length > 0 || hasCustomStrings) && typeof this.ensureStrings === 'function') {
           try {
-            strings = await this.ensureStrings((p) => {
+            strings = await this.ensureStrings({ autoWasm:true, signal, onProgress:(p) => {
               if (signal?.aborted || !isCurrent()) return;
               onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
-            });
+            }});
           } catch (error) {
             if (signal?.aborted || !isCurrent()) return null;
             throw error;
@@ -2964,11 +2998,11 @@ export class App {
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
         // The installed browser producer returns a retryable placeholder
         // for failed reads. Go back through the producer on the next attempt.
-        let program = noProgramRegionsRead(this.program) ? null : this.program || null;
+        let program = this.program?.__hexAutoWasm === false || noProgramRegionsRead(this.program) ? null : this.program || null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             program = await this.ensureProgram({
-              signal,
+              autoWasm:true, signal,
               onProgress: (p) => {
                 if (signal?.aborted || !isCurrent()) return;
                 onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
@@ -2995,7 +3029,7 @@ export class App {
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        const guide = this.getBeginnerAutoGuide?.({ limit: 12 });
+        const guide = this.getBeginnerAutoGuide?.({ limit: 12, autoWasm:true });
         if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
         const candidates = guide.starterFunctions.map((item) => ({
           vaHex: normalizeVaHex(item?.vaHex ?? item?.va ?? item?.addr ?? item?.start) || '',
@@ -4950,6 +4984,11 @@ function plainWarningText(message) {
   if (sig) return pick(`コード署名は一部だけ読めました（${sig[1]}）・署名の正しさは未確認`, m);
   if (/^chained-fixups: chained import table is incomplete/.test(m)) {
     return pick('外部関数の結び付け表が一部欠けています（chained-fixups）', m);
+  }
+  // The file is intact here; only the reader's own size limit was reached.
+  if (/^chained-fixups: .*shared metadata budget/.test(m)) {
+    return pick('ファイルが大きいため、データ内のポインタの一覧は途中までです（chained-fixups）',
+      'This file is large, so the list of pointers in its data stops partway (chained-fixups)');
   }
   return translateKnownWarning(m);
 }

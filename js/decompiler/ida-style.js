@@ -21,8 +21,11 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
-import { countCodeBraces, countIdent, isIdentCharCode, matchParen, splitTop } from './ida-style-lex.js';
+import { countCodeBraces, countIdent, hasMessageSend, isIdentCharCode, isWholeMessageSend, matchParen, splitTop } from './ida-style-lex.js';
 import { detectIndentUnit, formatFinalLine, lineIndent, lineText, mergeSourceObjects } from './ida-style-lines.js';
+import { autoWasmRequired } from '../core/wasm-auto-batch.js';
+import { cleanupBatchWasm, debugLayoutsWasm, maskLinesWasm, unitPlanWasm } from './ida-batch-wasm.js';
+import { hideRepeatedCompareComments } from './ida-compare-comments.js';
 import { cleanupReexecutableLines } from './ida-reexecutable.js';
 import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
@@ -74,7 +77,7 @@ const { rewritePointers } = idaPointersMod;
 import { structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout, looksLikeDeclarationStmt } from './ida-layout.js';
-import { idaStyleCoreWasm } from './ida-style-wasm-bridge.js';
+import { idaStyleCoreWasm, NativeStyleDeclined } from './ida-style-wasm-bridge.js';
 import { rewriteTypedPointersOnLines } from './ida-ptr-array-wasm-bridge.js';
 import { eliminateDeadPreCallStores } from './ida-precall-dce.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
@@ -329,6 +332,7 @@ function paren(e) {
 /** `f(x)`, `a[i]`, `(e)` — expressions that bind tighter than any operator. */
 function isPostfixExpr(e) {
   const s = e.trim();
+  if (s[0] === '[') return isWholeMessageSend(s);
   const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s);
   if (!m || KEYWORDS.has(m[0]) || TYPE_WORDS.has(m[0])) return false;
   let rest = s.slice(m[0].length);
@@ -641,7 +645,7 @@ function isPureExpr(e) {
   if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_IS_PURE) !== 0;
   if (/\+\+|--|\bvolatile\b/.test(e)) return false;
   if (/[^=!<>]=(?!=)/.test(e.replace(/[<>!=]=|==/g, '  '))) return false;
-  if (hasIndirectCall(e)) return false;
+  if (hasIndirectCall(e) || hasMessageSend(e)) return false; // REG-IDA-MESSAGE-SEND-IS-CALL
   const callRe = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   let m;
   while ((m = callRe.exec(e)) !== null) {
@@ -662,6 +666,7 @@ function bareCall(e) {
     if (close < 0 || !isTypeName(s.slice(1, close))) break;
     s = s.slice(close + 1).trim();
   }
+  if (s[0] === '[') return isWholeMessageSend(s) ? s : null; // REG-IDA-MESSAGE-SEND-IS-CALL
   const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(s);
   if (m && !KEYWORDS.has(m[1]) && !TYPE_WORDS.has(m[1])) {
     const open = s.indexOf('(');
@@ -690,10 +695,21 @@ function makeRec(src, indent, code, lits, cmt, extra = {}) {
 }
 
 function recFromLine(item, indentUnit = 4) {
-  const text = lineText(item);
+  return recFromMaskedLine(item, indentUnit, null);
+}
+
+function recordsFromLines(lines, indentUnit, options) {
+  const texts = lines.map(lineText);
+  const masked = maskLinesWasm(texts.map(text => text.trim()), options);
+  if (!masked && lines.length && options?.autoWasm) autoWasmRequired('ida_mask_lines','hex_ida_mask_lines');
+  // Some legacy map(recFromLine) sites used the index as their unit argument.
+  return lines.map((line, i) => recFromMaskedLine(line, indentUnit ?? i, masked?.[i], texts[i]));
+}
+
+function recFromMaskedLine(item, indentUnit, masked, text = lineText(item)) {
   const indent = lineIndent(item, text, indentUnit);
   const blank = (typeof item === 'object' && item?.kind === 'blank') || text.trim() === '';
-  const { code, lits, cmt } = mask(text.trim());
+  const { code, lits, cmt } = masked ?? mask(text.trim());
   return { src: item, indent, code, lits, cmt, kind: typeof item === 'object' ? item?.kind ?? null : null, blank };
 }
 
@@ -2341,7 +2357,6 @@ function isSafeNopStmt(r) {
   return false;
 }
 
-/** Removes self-assignments (`v = v;`), safe NOPs, and unreachable statements after terminators. */
 function isStrictPureDceRhs(rhs) {
   const t = String(rhs ?? '').trim();
   if (!t || !isPureExpr(t) || /__atomic_|__sync_/.test(t)) return false;
@@ -2368,6 +2383,7 @@ function isStraightLineDceStmt(r) {
 
 function hasNonSizeofCallExpr(s) {
   const str = String(s ?? '');
+  if (hasMessageSend(str)) return true;
   const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   let m;
   while ((m = re.exec(str)) !== null) {
@@ -2509,6 +2525,7 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
   }
   if (localScalars.size === 0) return false;
 
+  const hidden = hasHiddenEntry(src);
   const isDeadAfterStraightLine = (fromIdx, varName, ind) => {
     for (let k = fromIdx + 1; k < rs.length; k++) {
       const n = rs[k];
@@ -2516,6 +2533,7 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
       if (n.indent !== ind) return false;
       if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code) || BRACELESS_HEAD_RE.test(n.code)) return false;
       if (n.code.includes('{') || n.code.includes('}')) return false;
+      if (hidden && mayReachHiddenEntry(n)) return false;
       if (/^return\b/.test(n.code)) return countIdent(n.code, varName) === 0;
       if (!isStraightLineDceStmt(n)) return false;
       const na = parseAssign(n.code);
@@ -2633,8 +2651,115 @@ function eliminateStraightLineDeadLocalAssigns(rs, declSource, bodyIndent) {
   return changed;
 }
 
+/**
+ * True when control can enter the body where the text shows no edge: at an
+ * unresolved indirect branch (`__asm("br x9");`) or an exception landing pad.
+ *
+ * REG-IDA-HIDDEN-ENTRY-CALLS: 0x1012c42e8 of bainary-test reads
+ *   `__asm("br x9"); goto L; ... x0 = sub_1012C4418(a1, x19, a2, a3); goto M;`
+ * where the switch cases carry no label because only `br x9` enters them.
+ * "Unreachable after a jump" removed every case, calls included; they must stay.
+ * The same happened to landing pads (0x100444f74: `sub_1000916C8(x0_1)`).
+ * Test: tests/decompiler/ida-call-conservation.test.mjs.
+ */
+export function hasHiddenEntry(recs) {
+  for (const r of recs) {
+    if (!r || r.removed) continue;
+    if (/^__asm\b/.test(r.code)) {
+      const text = Array.isArray(r.lits) ? unmask(r.code, r.lits) : r.code;
+      if (/^__asm\s*\(\s*"(?:br|braa|brab|braaz|brabz)\b/.test(text)) return true;
+    }
+    if (r.cmt && /Exception landing pads/.test(r.cmt)) return true;
+    if (r.lits?.length && r.lits.some((l) => /^\/\* Exception landing pads/.test(l))) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a dead-value scan must stop at `n` with "maybe read": control can
+ * leave here for a hidden entry, whose reads the scan does not see.
+ *
+ * REG-IDA-HIDDEN-ENTRY-CALLS: in `v = f(a1); return a1; <landing pad> g(v);`
+ * the scan met `return a1;`, called v dead and dropped the assignment, so the
+ * pad passed a v that nothing sets.
+ */
+function mayReachHiddenEntry(n) {
+  return /^(?:return|__asm)\b/.test(n.code) || stmtHasCall(n.code);
+}
+
+/** A call of any form, by the statement's text. */
+function stmtHasCall(code) {
+  if (hasMessageSend(code) || hasIndirectCall(code)) return true;
+  const callRe = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let m;
+  while ((m = callRe.exec(code)) !== null) {
+    if (!KEYWORDS.has(m[1]) && !PURE_HELPERS.has(m[1]) && !TYPE_WORDS.has(m[1])) return true;
+  }
+  return false;
+}
+
+// Value helpers whose bodies the decompiler emits itself (c-output-closure.js).
+const DISCARD_PURE_HELPERS = new Set(['bit_extract', 'bit_insert', 'sext', 'zext', '__arm64_ubfiz', '__arm64_sbfiz', '__arm64_sbfx', '__hex_u32_to_f32', '__hex_u64_to_f64', '__hex_f32_to_u32', '__hex_f64_to_u64']);
+
+/**
+ * A statement that computes a value and throws it away, with no side effect.
+ *
+ * REG-IDA-DISCARDED-PURE-VALUE: 0x1007e011c of bainary-test showed
+ *   `bit_extract(~(sext(t17) ^ 0xFFFFFFFF) & (sext(t17) ^ (sext(t17) - 0)), 31, 1);`
+ * (dead NZCV bits). Only integer operators, literals, plain names and the
+ * emitted value helpers are admitted: a cast, any other call, a message send, a
+ * write, a division, or a memory read (it may fault or be volatile) keeps it.
+ * Test: tests/decompiler/ida-call-conservation.test.mjs.
+ */
+function isDiscardedPureStmt(r) {
+  if (!r || r.blank || r.removed || r.cmt || r.lits?.length || r.kind === 'decl') return false;
+  const code = r.code;
+  if (code.length < 4 || !code.endsWith(');')) return false;
+  const e = code.slice(0, -1);
+  let calls = 0;
+  let operand = false; // the previous token was an operand
+  for (let i = 0; i < e.length;) {
+    const ch = e[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (isIdentCharCode(e.charCodeAt(i))) {
+      if (operand) return false;
+      const s = i;
+      while (i < e.length && isIdentCharCode(e.charCodeAt(i))) i++;
+      operand = true;
+      if (ch >= '0' && ch <= '9') continue;
+      const w = e.slice(s, i);
+      const call = /^\s*\(/.test(e.slice(i));
+      if (KEYWORDS.has(w) || TYPE_WORDS.has(w) || w === '__asm' || (call && !DISCARD_PURE_HELPERS.has(w))) return false;
+      if (call) { calls++; operand = false; }
+      continue;
+    }
+    const nx = e[i + 1] ?? '';
+    if (ch === '(') { if (operand) return false; i++; continue; }
+    if (ch === ')') { if (!operand) return false; i++; continue; }
+    if (ch === '~' || (ch === '!' && nx !== '=')) { if (operand) return false; i++; continue; }
+    if (ch === '-' || ch === '+') {
+      if (nx === ch || nx === '=' || nx === '>') return false;
+      operand = false; i++; continue;
+    }
+    // binary only: a `*` or `&` with no operand on its left reads memory or takes an address
+    if (!operand) return false;
+    let len = 0;
+    if (ch === ',') len = 1;
+    else if (ch === '=' || ch === '!') len = nx === '=' ? 2 : 0;
+    else if (ch === '<' || ch === '>') len = nx === ch || nx === '=' ? 2 : 1;
+    else if (ch === '&' || ch === '|') len = nx === ch ? 2 : 1;
+    else if (ch === '*' || ch === '^') len = 1;
+    if (!len || (ch !== ',' && e[i + len] === '=')) return false;
+    operand = false;
+    i += len;
+  }
+  return operand && calls > 0;
+}
+
+/** Removes self-assignments (`v = v;`), safe NOPs, and unreachable statements after terminators. */
 function eliminateDeadAndNops(rs, { stripVoid = false, body = null, bodyIndent = null } = {}) {
   let changed = false;
+  let hiddenEntry = null;
   const isTerm = (code) => /^(?:return\b|break\s*;|continue\s*;|goto\b)/.test(code);
   for (let i = 0; i < rs.length; i++) {
     const r = rs[i];
@@ -2652,6 +2777,12 @@ function eliminateDeadAndNops(rs, { stripVoid = false, body = null, bodyIndent =
     }
     // Safe NOP statement (`(void)0;`, `(void)(pure);`, ARM64 NOP/HINT/BTI/PAC)
     if (isSafeNopStmt(r) && !afterBraceless && !(afterLabel && (!next || next.code === '}'))) {
+      r.removed = true;
+      changed = true;
+      continue;
+    }
+    // REG-IDA-DISCARDED-PURE-VALUE (display view only)
+    if (stripVoid && isDiscardedPureStmt(r) && !afterBraceless && !(afterLabel && (!next || next.code === '}'))) {
       r.removed = true;
       changed = true;
       continue;
@@ -2734,8 +2865,13 @@ function eliminateDeadAndNops(rs, { stripVoid = false, body = null, bodyIndent =
         j++;
       }
       if (lastBalancedLen > 0 && !hasJumpTarget) {
-        for (let k = 0; k < lastBalancedLen; k++) dead[k].removed = true;
-        changed = true;
+        // REG-IDA-HIDDEN-ENTRY-CALLS: see hasHiddenEntry. Even without a known
+        // hidden entry, a run that calls something is shown, never dropped.
+        if (hiddenEntry === null) hiddenEntry = hasHiddenEntry(body ?? rs);
+        if (!hiddenEntry && !dead.slice(0, lastBalancedLen).some((n) => stmtHasCall(n.code))) {
+          for (let k = 0; k < lastBalancedLen; k++) dead[k].removed = true;
+          changed = true;
+        }
       }
     }
   }
@@ -4055,7 +4191,7 @@ function coalesceContiguousMemCopiesJs(sig, body) {
   flush();
 }
 
-function idaStyleCore(lines, options) {
+function idaStyleCore(lines, options, plan = null) {
   // Safe bail guard for pathological mega-lines (e.g. 345KB single-line hash expansions)
   let totalChars = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -4065,7 +4201,7 @@ function idaStyleCore(lines, options) {
     if (totalChars > 1048576) return null;
   }
   const rawLinesArr = Array.isArray(lines) ? lines : [];
-  const hasAllmanStateMachine = rawLinesArr.some((l) => /\b__hex_state\b/.test(lineText(l)))
+  const hasAllmanStateMachine = !plan && rawLinesArr.some((l) => /\b__hex_state\b/.test(lineText(l)))
     && rawLinesArr.some((l) => /^[ \t]+\{\s*$/.test(lineText(l)));
   // REG-IDA-NESTED-DECL-KIND / U16 / U17 / A-NEW-6 / A-R2-6: pre-built WASM
   // idaStyleCore does not recognize demoted/stmt-kind block-scoped declarations
@@ -4085,7 +4221,7 @@ function idaStyleCore(lines, options) {
   // (A-NEW-7, braces elided). Single-line inline blocks keep the old rule.
   // Regressions: tests/reg-ida-nested-decl-kind.test.mjs and
   // tests/wasm-phase15-ida-style-full-parity.test.mjs.
-  const hasNestedBodyDecl = (() => {
+  const hasNestedBodyDecl = plan?.guard ?? (() => {
     const lex = { inBlockComment: false, inString: '' };
     let depth = 0;
     let seenSig = false;
@@ -4161,18 +4297,29 @@ function idaStyleCore(lines, options) {
     ? { ...options, dwarfStackVars }
     : options;
   let wasmInputLines = lines;
-  if (!hasAllmanStateMachine && !hasNestedBodyDecl && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
+  if (!hasAllmanStateMachine && !hasNestedBodyDecl && (plan?.stack ?? (rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))))) {
     const preObj = lines.some((x) => x !== null && typeof x === 'object'), preIndent = preObj ? 4 : detectIndentUnit(lines);
-    const preRecs = lines.map((l) => recFromLine(l, preIndent));
-    const pSig = findSignature(preRecs);
-    let pOpen = pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1;
+    const preRecs = recordsFromLines(lines, preIndent, options);
+    const pSig = plan?.sig ?? findSignature(preRecs);
+    let pOpen = plan?.open ?? (pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1);
     while (pOpen >= 0 && pOpen < preRecs.length && preRecs[pOpen].blank) pOpen++;
-    const pClose = pOpen >= 0 && preRecs[pOpen]?.code.trimEnd().endsWith('{') ? preRecs.findLastIndex((r, i) => i > pOpen && !r.blank && r.code === '}' && r.indent === preRecs[pSig].indent) : -1;
+    const pClose = plan?.close ?? (pOpen >= 0 && preRecs[pOpen]?.code.trimEnd().endsWith('{') ? preRecs.findLastIndex((r, i) => i > pOpen && !r.blank && r.code === '}' && r.indent === preRecs[pSig].indent) : -1);
     if (pClose >= 0) {
       const preBody = preRecs.slice(pOpen + 1, pClose);
-      const demoted = demoteAliasedStackSlots(preBody, preRecs[pSig].indent + 1);
+      const indent=preRecs[pSig].indent+1;
+      const slots=preBody.map((r,index)=>({text:r.code,index,stackSlot:r.indent===indent}));
+      const native=slots.length?cleanupBatchWasm(slots,6,options):slots;
+      if (!native && options.autoWasm) autoWasmRequired('ida_stack','hex_ida_cleanup');
+      const demoted=native ? (native===slots ? preBody : native.map(({index,text})=>
+        ({...preBody[index],code:text}))) : demoteAliasedStackSlots(preBody,indent);
       if (demoted !== preBody) wasmInputLines = [...preRecs.slice(0, pOpen + 1), ...demoted, ...preRecs.slice(pClose)].map((r) => recToLine(r, preObj));
     }
+  }
+  // REG-WASM-OPTIONAL-STYLE (wasm-pseudoc-batch): an inline vector
+  // bitcast has nested field declarations. Preserve the original unit
+  // and mapping instead of routing this scope through either rewriter.
+  if (options?.autoWasm && (hasAllmanStateMachine || hasNestedBodyDecl)) {
+    throw new NativeStyleDeclined('guarded-scope');
   }
   const wasmRes = (hasAllmanStateMachine || hasNestedBodyDecl) ? undefined : idaStyleCoreWasm(wasmInputLines, wasmOpts, {
     applyStringAt: (body, opts) => {
@@ -4195,7 +4342,9 @@ function idaStyleCore(lines, options) {
       && typeof idaPointersMod.rewriteDwarfStructsOnLines === 'function'
       && (options?.dwarfTypes || options?.functionDwarfTypes || options?.dwarfGlobals?.size || options?.inferredParamStructs?.size)
     ) {
-      const dwarfOut = idaPointersMod.rewriteDwarfStructsOnLines(outWasm, wasmOpts);
+      const native=debugLayoutsWasm(outWasm,wasmOpts);
+      if (!native && options.autoWasm) autoWasmRequired('ida_dwarf','hex_ida_cleanup');
+      const dwarfOut=native ?? idaPointersMod.rewriteDwarfStructsOnLines(outWasm,wasmOpts);
       if (Array.isArray(dwarfOut)) outWasm = dwarfOut;
     }
     if (
@@ -4204,16 +4353,25 @@ function idaStyleCore(lines, options) {
       && options?.inferStructs !== false
       && typeof idaPointersMod.inferParamStructsOnLines === 'function'
     ) {
-      const infOut = idaPointersMod.inferParamStructsOnLines(outWasm, wasmOpts);
+      const native=outWasm.length?cleanupBatchWasm(outWasm,7,wasmOpts):outWasm;
+      if (!native && options?.autoWasm) autoWasmRequired('ida_layouts','hex_ida_cleanup');
+      if (native && wasmOpts._nativeLayouts) wasmOpts._nativeLayouts.native=true;
+      const infOut=native ?? idaPointersMod.inferParamStructsOnLines(outWasm,wasmOpts);
       if (Array.isArray(infOut)) outWasm = infOut;
     }
     if (Array.isArray(outWasm) && options?.structure !== false && outWasm.some((l) => /^\s*do(?:\s*\{)?\s*$/.test(lineText(l)))) {
       const postObj = outWasm.some((x) => x !== null && typeof x === 'object'), postIndent = postObj ? 4 : detectIndentUnit(outWasm);
-      const postRecs = outWasm.map((l) => recFromLine(l, postIndent)), structuredPost = structureGuardedCountdownLoops(postRecs);
+      const postRecs=recordsFromLines(outWasm,postIndent,options);
+      const input=postRecs.map((r,index)=>({text:r.code,index,indent:r.indent}));
+      const native=cleanupBatchWasm(input,8,options);
+      if (!native && options.autoWasm) autoWasmRequired('ida_loops','hex_ida_cleanup');
+      const structuredPost=native ? (native===input?postRecs:native.map(({index,text})=>
+        ({...postRecs[index],code:text}))) : structureGuardedCountdownLoops(postRecs);
       if (structuredPost.length !== postRecs.length || structuredPost.some((r, idx) => r !== postRecs[idx])) outWasm = structuredPost.map((r) => recToLine(r, postObj));
     }
     return outWasm;
   }
+  if (options?.autoWasm) autoWasmRequired('ida_style_full','hex_ida_style_core');
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
   // leaves a huge function less folded; it keeps the iPad UI responsive.
@@ -4762,6 +4920,8 @@ function idaStyleCore(lines, options) {
     }
     return false;
   };
+  let hiddenEntryCache = null;
+  const hiddenEntry = () => (hiddenEntryCache ??= hasHiddenEntry(body));
   /** Local straight-line deadness within the same basic block (sound even with labels/gotos/switches elsewhere). */
   const deadInStraightLine = (rs, idx, name) => {
     const ind = rs[idx].indent;
@@ -4770,6 +4930,7 @@ function idaStyleCore(lines, options) {
       if (n.removed || n.blank) continue;
       if (n.indent !== ind) return false;
       if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) return false;
+      if (hiddenEntry() && mayReachHiddenEntry(n)) return false;
       if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
       if (!isSimpleStmt(n)) return false;
       const a = parseAssign(n.code);
@@ -4805,12 +4966,12 @@ function idaStyleCore(lines, options) {
       }
     }
     if (!anyOther) return true;
-    if (hasControlFlow(rs)) return false;
+    if (hasControlFlow(rs) || hiddenEntry()) return false;
     return scanDead(rs, idx + 1, curRec.indent, name, depth, new Set());
   };
   /** Is `name` overwritten or never read on every path from `rs[j]` (at nesting `ind`)? */
   const scanDead = (rs, j, ind, name, depth, visiting) => {
-    if (depth > 12) return false;
+    if (depth > 12 || hiddenEntry()) return false;
     while (j < rs.length) {
       const n = rs[j];
       if (n.indent < ind) {
@@ -5278,9 +5439,14 @@ function idaStyleCore(lines, options) {
       if (readsMemory(a.rhs) && (!isPureExpr(target) || (ustore && !isPureExpr(ustore[1])))) {
         // Allow pure memory read `v = *p; ... call(pure_args, v);` when all call arguments are pure
         let memIntoCallOk = false;
-        if (pure && !ustore) {
+        if ((pure || target[0] === '[') && !ustore) {
           const bc = bareCall(target);
-          if (bc) {
+          if (bc && bc[0] === '[') {
+            // `[recv sel:v]`: the receiver and every argument must be pure; a call
+            // moved here (next line only, see below) must also not cross a load
+            const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+            if (isPureExpr(inner) && (pure || !readsMemory(inner))) memIntoCallOk = true;
+          } else if (bc) {
             const openP = bc.indexOf('(');
             const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
             if (args.every((x) => isPureExpr(x))) memIntoCallOk = true;
@@ -5289,7 +5455,9 @@ function idaStyleCore(lines, options) {
         if (!memIntoCallOk) continue;
       }
       if (!pure) {
-        if (j !== i + 1) continue;
+        // #10170: moving f() into [a set:b ? v : c] can remove the call.
+        // See ida-call-conservation.test.mjs for both propagation passes.
+        if (j !== i + 1 || /\?|&&|\|\|/.test(target)) continue;
         const targetNoV = target.replace(new RegExp(String.raw`\b${v}\b`), '0');
         let callIntoCallOk = false;
         if (!isPureExpr(targetNoV)) {
@@ -5299,7 +5467,11 @@ function idaStyleCore(lines, options) {
           const rhsCallee = rhsCall ? /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhsCall)?.[1] : null;
           const isIoCall = rhsCallee && /^(?:printf|fprintf|sprintf|snprintf|puts|putchar|fputs|fwrite|write|perror|__printf_chk)$/.test(rhsCallee);
           const bc = !isIoCall ? bareCall(target) : null;
-          if (bc && n === 1) {
+          if (bc && n === 1 && bc[0] === '[') {
+            // `v = f(a); [v sel:b];` -> `[f(a) sel:b];` when nothing else in the send can observe the move
+            const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+            if (isPureExpr(inner) && !readsMemory(inner) && target.length + a.rhs.length <= 120) callIntoCallOk = true;
+          } else if (bc && n === 1) {
             const openP = bc.indexOf('(');
             const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
             const vArgs = args.filter((x) => countIdent(x, v) > 0);
@@ -6164,6 +6336,7 @@ function idaStyleCore(lines, options) {
           if (n.removed || n.blank) continue;
           if (n.indent !== ind) return false;
           if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) return false;
+          if (hiddenEntry() && mayReachHiddenEntry(n)) return false;
           if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
           if (!isSimpleStmt(n)) return false;
           const a = parseAssign(n.code);
@@ -6601,9 +6774,14 @@ function idaStyleCore(lines, options) {
                     let memOk = true;
                     if (readsMemory(a.rhs) && (!isPureExpr(target) || (ustore && !isPureExpr(ustore[1])))) {
                       memOk = false;
-                      if (pure && !ustore) {
+                      if ((pure || target[0] === '[') && !ustore) {
                         const bc = bareCall(target);
-                        if (bc) {
+                        if (bc && bc[0] === '[') {
+                          // `[recv sel:v]`: the receiver and every argument must be pure; a call
+                          // moved here (next line only, see below) must also not cross a load
+                          const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+                          if (isPureExpr(inner) && (pure || !readsMemory(inner))) memOk = true;
+                        } else if (bc) {
                           const openP = bc.indexOf('(');
                           const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
                           if (args.every((x) => isPureExpr(x))) memOk = true;
@@ -6612,7 +6790,8 @@ function idaStyleCore(lines, options) {
                     }
                     let callOk = true;
                     if (!pure) {
-                      if (j !== i + 1) {
+                      // #10170: the same evaluation guard applies after renaming.
+                      if (j !== i + 1 || /\?|&&|\|\|/.test(target)) {
                         callOk = false;
                       } else {
                         const targetNoV = target.replace(new RegExp(String.raw`\b${v}\b`), '0');
@@ -6622,7 +6801,11 @@ function idaStyleCore(lines, options) {
                           const rhsCallee = rhsCall ? /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhsCall)?.[1] : null;
                           const isIoCall = rhsCallee && /^(?:printf|fprintf|sprintf|snprintf|puts|putchar|fputs|fwrite|write|perror|__printf_chk)$/.test(rhsCallee);
                           const bc = !isIoCall ? bareCall(target) : null;
-                          if (bc && n === 1) {
+                          if (bc && n === 1 && bc[0] === '[') {
+                            // `v = f(a); [v sel:b];` -> `[f(a) sel:b];` when nothing else in the send can observe the move
+                            const inner = replaceIdents(bc.slice(1, -1), new Map([[v, '0']]));
+                            if (isPureExpr(inner) && !readsMemory(inner) && target.length + a.rhs.length <= 120) callOk = true;
+                          } else if (bc && n === 1) {
                             const openP = bc.indexOf('(');
                             const args = splitTop(bc.slice(openP + 1, -1), ',').map((x) => x.trim());
                             const vArgs = args.filter((x) => countIdent(x, v) > 0);
@@ -9854,6 +10037,7 @@ function idaStyleCore(lines, options) {
         if (n.indent !== ind) return false;
         if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) return false;
         if (n.code.includes('{') || n.code.includes('}')) return false;
+        if (hiddenEntry() && mayReachHiddenEntry(n)) return false;
         if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
         if (!isSimpleStmt(n)) return false;
         const ap = parseAssign(n.code);
@@ -16821,7 +17005,7 @@ function fixPosixArity(recs) {
 }
 
 function finishTranslationUnit(lines, options) {
-  const recs = lines.map(recFromLine);
+  const recs = recordsFromLines(lines, null, options);
   const used = new Set();
   for (const r of recs) for (const id of identsOf(r.code)) used.add(id);
   const rename = new Map();
@@ -17144,22 +17328,27 @@ function pruneDisplaySiblingBreaks(lines) {
 
 export function idaStyleLines(lines, options = {}) {
   if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
+  const inputLines = lines;
   try {
     // A translation unit may hold helper functions before the one asked for:
     // each function is rewritten on its own, never as one body.
     // standard POSIX calls get their real argument count first (`fork(x0, x1)` -> `fork()`)
+    if (options.reexecutable !== true) lines = hideRepeatedCompareComments(lines);
     const usesObj = lines.some((x) => x !== null && typeof x === 'object');
     const indentUnitAll = usesObj ? 4 : detectIndentUnit(lines);
-    const recsAll = lines.map((l) => recFromLine(l, indentUnitAll));
+    const recsAll = recordsFromLines(lines, indentUnitAll, options);
     if (options.reexecutable !== true && fixPosixArity(recsAll)) {
       lines = recsAll.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
     }
-    const { chunks, tail } = functionChunks(recsAll);
+    const unit=options.reexecutable || options.autoWasm ? unitPlanWasm(recsAll,lines,options) : null;
+    if (!unit && options.autoWasm) autoWasmRequired('ida_unit','hex_ida_cleanup');
+    const { chunks, tail } = unit ?? functionChunks(recsAll);
+    if (unit) lines=unit.lines;
     if (!chunks.length) return { lines: lines.slice(), applied: false };
     // the unit's globals: `#define global_1A2F (__hex_global_1A2F_buf[0])` is one byte
     if (!options.globalTypes) {
-      const globalTypes = new Map();
-      for (const item of lines) {
+      const globalTypes = unit?.globalTypes ?? new Map();
+      if (!unit) for (const item of lines) {
         const t = lineText(item).trim();
         if (!t.includes('global_')) continue;
         let m = /^#define\s+(global_[0-9A-Fa-f]+)\s+\(__hex_global_\1_buf\[0\]\)$/.exec(t);
@@ -17171,7 +17360,7 @@ export function idaStyleLines(lines, options = {}) {
       }
       if (globalTypes.size) options = { ...options, globalTypes };
     }
-    let applied = false;
+    let applied = lines !== inputLines;
     // Helper functions emitted before the one being read (`static` bodies kept
     // for recompilation) are folded into one line, as IDA shows one function.
     // They are rewritten first, so the unit-wide pass still sees their types.
@@ -17179,16 +17368,16 @@ export function idaStyleLines(lines, options = {}) {
       const sigAt = findSignature(recsAll, from, to);
       return sigAt < 0 ? null : recsAll[sigAt];
     };
-    const sigs = chunks.map(chunkSig);
+    const sigs = unit ? unit.plans.map(({sig},i)=>recsAll[chunks[i][0]+sig]) : chunks.map(chunkSig);
     // the function being read comes last; everything before it is a helper
     let target = -1;
     for (let c = 0; c < sigs.length; c++) if (sigs[c]) target = c;
     const reexecutable = options.reexecutable === true;
     const foldHelpers = !reexecutable && options.hideHelpers !== false && chunks.length > 1 && target > 0;
-    const repaired = repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target);
+    const repaired = !unit && repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target);
     if (repaired) {
       lines = repaired;
-      const recsRep = lines.map(recFromLine);
+      const recsRep = recordsFromLines(lines, null, options);
       for (let c = 0; c < chunks.length; c++) {
         const [from, to] = chunks[c];
         const rel = findSignature(recsRep.slice(from, to));
@@ -17196,15 +17385,15 @@ export function idaStyleLines(lines, options = {}) {
       }
       applied = true;
     }
-    const targetName = target >= 0 ? parseSignature(sigs[target].code)?.name : null;
+    const targetName = foldHelpers && target >= 0 ? parseSignature(sigs[target].code)?.name : null;
     const segments = [];
     for (let c = 0; c < chunks.length; c++) {
       const [from, to] = chunks[c];
-      const part = demoteNestedDeclKinds(lines.slice(from, to), sigs[c]?.indent);
+      const part = unit ? lines.slice(from,to) : demoteNestedDeclKinds(lines.slice(from, to), sigs[c]?.indent);
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
         : (from === 0 ? options : { ...options, hideCompilePrelude: true });
-      let done = idaStyleCore(part, chunkOpts);
+      let done = idaStyleCore(part, chunkOpts, unit?.plans[c]);
       if (done && !reexecutable) {
         // REG-IDA-CALL-ARGUMENT-LOSS: Folding t = f(/* arguments unknown */)
         // into return t can render f() in the native style core. Reuse the
@@ -17217,7 +17406,7 @@ export function idaStyleLines(lines, options = {}) {
             return [...originalNotes].some(([note, count]) => (notes.get(note) ?? 0) < count);
           };
           if (losesNotes(done)) {
-            done = chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
+            done = chunkOpts.autoWasm || chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
             if (done && losesNotes(done)) done = null;
           }
         }
@@ -17303,7 +17492,7 @@ export function idaStyleLines(lines, options = {}) {
         out.push(...segLines);
         continue;
       }
-      const recs = segLines.map(recFromLine);
+      const recs = recordsFromLines(segLines, null, options);
       const sigAt = findSignature(recs);
       const sig = sigAt >= 0 ? parseSignature(recs[sigAt].code) : null;
       if (sig && sig.name !== targetName && !helperNames.includes(sig.name)) helperNames.push(sig.name);
@@ -17316,7 +17505,11 @@ export function idaStyleLines(lines, options = {}) {
     }
     const finalOut = applyPtrArrayPass(pruneBreaks(out));
     return { lines: finalOut, applied };
-  } catch {
+  } catch (error) {
+    if (error instanceof NativeStyleDeclined) {
+      return { lines:inputLines.slice(), applied:false, styleSkipped:error.message };
+    }
+    if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
     return { lines: lines.slice(), applied: false };
   }
 }
@@ -17339,8 +17532,13 @@ export function liftReexecutableLines(lines, options = {}) {
     hideCompilePrelude: false,
     hideHelpers: false,
   });
-  if (!res || !Array.isArray(res.lines)) return res;
-  const withStrHdr = cleanupReexecutableLines(res.lines);
+  if (!res || !Array.isArray(res.lines) || res.styleSkipped) return res;
+  const bufferPass={applied:false};
+  const withStrHdr = cleanupReexecutableLines(res.lines, options, bufferPass);
+  if (bufferPass.applied) return {...res,lines:withStrHdr,applied:res.applied || withStrHdr!==res.lines};
+  const uniform=withStrHdr.length?cleanupBatchWasm(withStrHdr,9,options):withStrHdr;
+  if (uniform) return {...res,lines:uniform,applied:res.applied || uniform!==withStrHdr};
+  if (options.autoWasm) autoWasmRequired('ida_buffers','hex_ida_cleanup');
   const rawText = withStrHdr.map((l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''))).join('\n');
   const ugRes = rewriteUniformGlobalBuffers(rawText, { fileBytes: options.fileBytes ?? null, sections: options.sections ?? null });
   if (ugRes.changed) {

@@ -29,9 +29,13 @@
 | Runtime profile | `HEX_MOBILE_MAX_SIG_NODES` / `HEX_DESKTOP_MAX_SIG_NODES` | `cpp/include/hex_runtime_profile.hpp` | `8192u` / `65536u` | Mobile (8 MiB) vs Desktop (48 MiB) type arena |
 | HEX-SIG caps | `kMaxPackBytes` / `kMaxIndexEntries` / `kMaxBatchReqs` / `kMaxStructInsns` | `cpp/src/analysis/hexsig_engine.cpp` | `224 KiB` / `4096u` / `256u` / `4096u` | Slot 4 / static BSS caps |
 | User context caps | `NAMES`/`VAR_RENAMES`/`VAR_TYPES`/`STRUCT_FIELDS`/`VAR_STRUCTS`/`COMMENTS` | `cpp/src/decompiler/user_context.hpp` | `64/64/64/128/32/64` | Zero-heap fixed storage, applied natively in IR naming/ObjC-Swift |
-| WASM link / budgets | `stack-size` / `max-memory` / `RAW` / `GZIP` | `scripts/build-wasm.mjs` | `1 MiB` / `64 MiB` / `4 MiB` / `1.5 MiB` | Linear memory & delivery budgets (`--max-memory` kept at 64 MiB pending iPadOS Safari real-device proof) |
+| WASM link | `stack-size` / `max-memory` | `scripts/build-wasm.mjs` | `1 MiB` / `64 MiB` | Linear memory budgets; no file-size limit, see §3 (`--max-memory` kept at 64 MiB pending iPadOS Safari real-device proof) |
 
-## 3. Size Budget Ledger (G2: raw <= 4 MiB, gzip <= 1.5 MiB, Phase 6 net <= 0 vs Baseline)
+## 3. Size Ledger
+
+> The G2 file-size limits (raw <= 4 MiB, gzip <= 1.5 MiB) were removed by the repository owner on 2026-12-23: a correct
+> decompiler fix must not be blocked by them (the engine was 469 bytes below the gzip limit). The build prints both
+> sizes and warns when the engine grows by 50 KiB or more. The 64 MiB memory limit is unchanged.
 
 > Note (WO-2 §4.5): Node gzip-9 byte counts vary by `±0.5%` across zlib versions.
 
