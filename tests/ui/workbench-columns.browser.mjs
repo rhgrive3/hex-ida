@@ -168,6 +168,7 @@ async function columns() {
     await page.keyboard.press('ArrowUp');
     assert.match(await page.evaluate(() => document.activeElement.textContent), /^1000004B0/);
     await page.keyboard.press('Enter');
+    await pane.locator(`.ui-asm-row.selected[data-address="${0x1000004b0n}"]`).waitFor();
     assert.ok((await selectedInstructions(page)).includes('1000004b0'));
     assert.equal(await top(), before, 'a line that is already visible does not move the screen');
     await page.waitForFunction(() => document.activeElement?.classList.contains('ui-asm-row'));

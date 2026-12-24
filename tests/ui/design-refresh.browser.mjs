@@ -70,7 +70,14 @@ if (!pw) {
     });
     for (const [name, width, height] of [['phone', 393, 852], ['landscape', 844, 390], ['desktop', 1440, 900]]) {
       const page = await browser.newPage({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 });
+      // #10172: exercise the 25/120 ms search debounces under a controlled
+      // clock. A timeout on the host says nothing about a busy page's timers.
+      await page.clock.install();
       page.setDefaultTimeout(8000);
+      const afterPaint = () => page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      });
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
       const go = (route) => page.evaluate((r) => window.__hexUi.router.navigate(r), route);
@@ -78,7 +85,10 @@ if (!pw) {
       await page.waitForFunction(() => !!window.__hexUi);
       const done = page.locator('#overlays .sheet:not(.parked) .sheet-done');
       await check(`${name}: REG-UI-GUIDE-ON-DEMAND: open stays available until the guide is requested`, async () => {
-        await page.waitForTimeout(550);
+        await page.waitForLoadState('load');
+        await page.locator('#btn-open-welcome').waitFor();
+        assert.equal(await page.evaluate(() => window.__app._welcomeTimer == null), true);
+        await page.clock.runFor(301);
         assert.equal(await done.count(), 0);
         await page.locator('#btn-guide').click();
         await page.locator('#overlays .guide-nav').waitFor();
@@ -152,7 +162,8 @@ if (!pw) {
             input.value = '未確定の入力';
             input.dispatchEvent(new InputEvent('input', { isComposing: true }));
           });
-          await page.waitForTimeout(200);
+          await page.clock.runFor(121);
+          await afterPaint();
           assert.equal(await rows.count(), before);
           await field.evaluate(input => {
             input.value = 'レジスタ';
@@ -168,6 +179,31 @@ if (!pw) {
       await page.evaluate(() => window.__app.openSample());
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });
+
+      if (name === 'desktop') await check('#10172: focused investigation form has a visible ring in both themes', async () => {
+        await go('/investigate');
+        const field = page.locator('.ui-investigate-hero .ui-goal-form .ui-command-input');
+        await field.waitFor();
+        await afterPaint();
+        for (const theme of ['light', 'dark']) {
+          await page.emulateMedia({ colorScheme: theme });
+          await field.focus();
+          await afterPaint();
+          const ratio = await field.evaluate(input => {
+            const form = getComputedStyle(input.closest('form'));
+            if (form.outlineStyle === 'none' || !parseFloat(form.outlineWidth)) return 0;
+            const luminance = color => {
+              const [r, g, b] = color.match(/[\d.]+/g).slice(0, 3).map(n => Number(n) / 255)
+                .map(s => s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4);
+              return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            };
+            const a = luminance(form.outlineColor), b = luminance(form.backgroundColor);
+            return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+          });
+          assert.ok(ratio >= 3, `${theme} focus contrast ${ratio}`);
+        }
+        await page.emulateMedia({ colorScheme: 'light' });
+      });
 
       await check(`${name}: REG-UI-DESIGN-EVIDENCE-HEAD: every function tab keeps ☆ and •••`, async () => {
         for (const tab of ['overview', 'evidence']) {
@@ -287,7 +323,7 @@ if (!pw) {
             await go('/function/' + damage + '/flow');
             const graph = page.locator('.ui-graph-host .graphwrap');
             await graph.locator('.g-line').first().waitFor();
-            await page.waitForTimeout(150);
+            await afterPaint();
             assert.ok(await graph.evaluate(n => {
               const bounds = n.getBoundingClientRect();
               const bottom = n.querySelector('.graph-tools').getBoundingClientRect().top;
@@ -303,7 +339,7 @@ if (!pw) {
           await go('/function/' + damage + '/flow');
           const graph = page.locator('.ui-graph-host .graphwrap');
           await graph.locator('.g-line').first().waitFor();
-          await page.waitForTimeout(150);
+          await afterPaint();
           const pct = graph.locator('.graph-tools button').nth(1);
           assert.equal(await pct.innerText(), '100%');
           await graph.getByRole('button', { name: '全体を画面に収める' }).click();
@@ -483,12 +519,13 @@ if (!pw) {
           input.value = '未確定';
           input.dispatchEvent(new InputEvent('input', { isComposing: true }));
         });
-        await page.waitForTimeout(200);
+        await page.clock.runFor(26);
+        await afterPaint();
         assert.equal(await rows.count(), before);
         // REG-UI-IME-REFRESH: symbol imports can arrive between IME keystrokes.
         const first = await rows.first().elementHandle();
         await page.evaluate(() => document.dispatchEvent(new Event('hex:wasm-analysis-updated')));
-        await page.waitForTimeout(150);
+        await afterPaint();
         assert.ok(await first.evaluate(n => n.isConnected), 'background refresh replaced the index during conversion');
         assert.equal(await rows.count(), before);
         await field.evaluate(input => {
@@ -529,7 +566,7 @@ if (!pw) {
       await check(`${name}: no horizontal page scroll and no page errors`, async () => {
         for (const route of ['/investigate', '/explorer/strings', '/results', '/settings', '/help', '/learn', '/advanced', '/diff', `/function/${fn}/calls`]) {
           await go(route);
-          await page.waitForTimeout(120);
+          await afterPaint();
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth <= 1), route);
         }
         assert.deepEqual(errors, []);

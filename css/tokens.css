@@ -55,6 +55,7 @@
   --ui-inspector: 360px;
 
   --ui-z-base: 0;
+  --ui-z-tab-control: 1;
   --ui-z-sticky: 20;
   --ui-z-inspector: 40;
   --ui-z-backdrop: 60;

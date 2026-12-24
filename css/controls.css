@@ -257,7 +257,7 @@
   background: var(--ui-surface);
   color: var(--ui-text-muted);
 }
-.product-ui-ready .ui-investigate-hero .ui-goal-form:focus-within { border-color: var(--ui-accent); outline: 3px solid var(--ui-accent-soft); }
+.product-ui-ready .ui-investigate-hero .ui-goal-form:focus-within { border-color: var(--ui-accent); outline: 3px solid var(--ui-accent); }
 .product-ui-ready .ui-investigate-hero .ui-command-input { flex: 1; min-width: 0; width: auto; min-height: 44px; padding: 0; border: 0; background: transparent; }
 .product-ui-ready .ui-investigate-hero .ui-command-input:focus-visible { outline: 0; box-shadow: none; }
 .product-ui-ready .ui-investigate-hero .ui-goal-form > .ui-primary-action { flex: none; width: auto; min-height: 44px; padding-inline: 20px; }
