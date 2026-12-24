@@ -583,7 +583,7 @@
     line-height: 1.5;
     font-size: var(--ui-font-sm);
   }
-  #instruction-detail code { display: block; font: 600 var(--code-size)/1.6 ui-monospace, monospace; color: var(--ui-accent-strong); }
+  #instruction-detail code { display: block; font: 600 var(--code-size)/1.6 var(--ui-mono, monospace); color: var(--ui-accent-strong); }
 }
 @media (max-width: 599px) {
   .product-ui-ready .ui-code-route .mode-asm-head,

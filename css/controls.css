@@ -230,7 +230,7 @@
 /* ── numbers and steps: one plate, divided ─────────────────────────────── */
 .product-ui-ready .auto-index .ui-card-body { gap: 1px; overflow: hidden; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-border); }
 .product-ui-ready .auto-index .ui-card-body > .ui-list-row { gap: 4px; border-radius: 0; background: var(--ui-surface); }
-.product-ui-ready .auto-index .ui-list-row-meta { font: 500 1.625rem/1.2 "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: -.04em; }
+.product-ui-ready .auto-index .ui-list-row-meta { font: 500 1.625rem/1.2 var(--ui-mono, monospace); letter-spacing: -.04em; }
 .product-ui-ready .ui-mission-steps { gap: 1px; overflow: hidden; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-border); grid-template-columns: repeat(6, minmax(0, 1fr)); }
 .product-ui-ready :is(.ui-mission-step, .ui-mission-step.is-done, .ui-mission-step.is-next) { border: 0; border-radius: 0; background: var(--ui-surface); }
 .product-ui-ready .ui-mission-step.is-next { box-shadow: inset 0 -2px 0 var(--ui-accent); font-weight: 700; }
@@ -602,7 +602,8 @@
 }
 @media (max-width: 919px) and (min-height: 481px) {
   .product-ui-ready #instruction-detail:not([hidden]) { anchor-name: --detail-top; }
-  .product-ui-ready:has(.selbar:not([hidden])):has(#instruction-detail:not([hidden])) .toast {
+  /* #10172: the first single-row tap shows a hint even without a range. */
+  .product-ui-ready:has(.ui-code-route > #instruction-detail:not([hidden])) .toast {
     bottom: calc(164px + 22dvh + var(--ui-safe-bottom));
     position-anchor: --detail-top;
     bottom: calc(anchor(top, 154px) + 10px);

@@ -419,6 +419,23 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     const labels = page.locator('.ui-bottom-nav .ui-nav-label');
     check(label + ': small phone navigation labels are complete',
       await labels.evaluateAll(nodes => nodes.length === 4 && nodes.every(n => n.clientWidth > 0 && n.scrollWidth <= n.clientWidth + 1)));
+    // #10172: the declared font stack looked correct even when WebKit
+    // rendered proportional C. Measure the glyph advances in an actual line.
+    const widths = await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().evaluate(line => {
+      const probe = document.createElement('span');
+      probe.style.position = 'absolute';
+      line.append(probe);
+      try {
+        const range = document.createRange();
+        return ['IIII', 'WWWW', '0000', '    '].map(text => {
+          probe.textContent = text;
+          range.selectNodeContents(probe);
+          return range.getBoundingClientRect().width;
+        });
+      } finally { probe.remove(); }
+    });
+    check(label + ': pseudo-C letters, digits and indentation use equal columns',
+      Math.min(...widths) > 0 && Math.max(...widths) - Math.min(...widths) <= 1, widths.join(', '));
     check(label + ': small phone code controls share one row',
       await workspace.locator('.ui-code-toolbar').first().evaluate(n => n.clientHeight > 0 && n.clientHeight < 60 && n.scrollWidth <= n.clientWidth + 1));
     await practice.tap();

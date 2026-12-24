@@ -721,7 +721,7 @@
 .product-ui-ready .ui-call-summary .ui-card-body { margin-top: 6px; }
 .product-ui-ready .ui-call-summary .ui-list { border: 0; border-radius: 0; }
 .product-ui-ready .ui-call-summary .ui-list-row { padding: 5px 0; min-height: 56px; gap: 4px; scroll-snap-align: start; }
-.product-ui-ready .ui-call-summary .ui-list-row-title { font-family: ui-monospace, monospace; font-size: var(--ui-font-sm); }
+.product-ui-ready .ui-call-summary .ui-list-row-title { font-family: var(--ui-mono, monospace); font-size: var(--ui-font-sm); }
 .product-ui-ready .ui-call-summary .ui-secondary-action { font-size: var(--ui-font-sm); padding-inline: 8px; }
 .product-ui-ready .ui-call-summary .ui-list:has(> :nth-child(5)) { max-height: 224px; overflow-y: auto; scroll-snap-type: y proximity; }
 .ui-call-paths { padding-inline: 12px; background: var(--ui-surface); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); }

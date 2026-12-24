@@ -383,6 +383,15 @@ if (!pw) {
           }), 'the selection and the patch target should both move to mov');
           await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-mn')?.textContent === 'mov');
           assert.notEqual(await read(), first);
+          await page.waitForFunction(() => document.querySelector('#addr-cur')?.textContent === '0x100000494');
+          // #10172: even without a range toolbar, the toast must clear the explanation.
+          assert.ok(await page.evaluate(async () => {
+            const { toast } = await import('/js/ui.js');
+            toast('もう一度タップで命令の詳細を表示');
+            const message = document.querySelector('.toast').getBoundingClientRect();
+            const detail = document.querySelector('#instruction-detail').getBoundingClientRect();
+            return message.top >= 0 && message.bottom <= detail.top;
+          }), 'the toast stays above the instruction detail');
           await page.locator('#rows .row:visible').filter({ hasText: '100000490' }).locator('.c-mn').click();
           await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-mn')?.textContent === 'stp');
           assert.equal(await read(), first);

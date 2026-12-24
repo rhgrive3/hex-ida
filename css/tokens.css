@@ -18,7 +18,9 @@
   --ui-code-bg: #121827;
   --ui-code-text: #e3e9fb;
   --ui-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", "Noto Sans CJK JP", sans-serif;
-  --ui-mono: "SFMono-Regular", "Cascadia Mono", Menlo, "Liberation Mono", monospace;
+  /* #10172: WebKit on Linux can resolve an absent SFMono-Regular to a
+     proportional substitute before reaching the generic monospace family. */
+  --ui-mono: "Liberation Mono", "SFMono-Regular", "Cascadia Mono", Menlo, monospace;
   /* The instrument frame (file row, navigation, status strip, welcome): the
      same dark ink in both themes, so the code always sits in one frame. */
   --hex-ink: #101420;

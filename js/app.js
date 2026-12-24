@@ -1233,7 +1233,7 @@ export class App {
     if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.(); }
     const touch = this.viewer?.lastPointerType && this.viewer.lastPointerType !== 'mouse';
     toast(touch
-      ? pick('もう一度タップすると「この 1 行の意味」を開きます', 'Tap the line again to see what it does')
+      ? pick('もう一度タップで命令の詳細を表示', 'Tap the line again to see what it does')
       : pick('もう一度クリック（または Enter）で「この 1 行の意味」を開きます', 'Click the line again (or press Enter) to see what it does'));
   }
 

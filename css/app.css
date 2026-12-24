@@ -163,7 +163,7 @@ html, body {
 }
 
 .mono, .viewport, .colhead {
-  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, "Roboto Mono", monospace;
+  font-family: var(--ui-mono, monospace);
   font-variant-ligatures: none;
   font-variant-numeric: tabular-nums;
 }
@@ -798,7 +798,7 @@ button { font: inherit; color: inherit; }
 input[type="text"], input[type="search"] {
   -webkit-appearance: none; appearance: none;
   flex: 1; min-width: 0;
-  font: 16px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 16px/1.2 var(--ui-mono, monospace);
   padding: 10px 12px; min-height: 44px;
   background: var(--fill); color: var(--label);
   border: none; border-radius: var(--ui-radius-sm);
@@ -914,7 +914,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .detail-grid { padding: 6px 14px 4px; }
 .detail-grid .dk { font-size: 11px; letter-spacing: .05em; color: var(--label-3); margin-top: 10px; }
 .detail-grid .dv {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--ui-mono, monospace);
   font-size: 14px; word-break: break-all; -webkit-user-select: text; user-select: text;
 }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px; }
@@ -967,7 +967,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   background: var(--surface-2);
   border: 0.5px solid var(--separator-2);
   border-radius: var(--ui-radius-md);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--ui-mono, monospace);
   font-size: 12.5px; line-height: 1.65;
   overflow-x: auto; -webkit-overflow-scrolling: touch;
   white-space: pre;
@@ -1060,7 +1060,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .blk .doc-p { font-size: 14px; line-height: 1.7; margin-bottom: 10px; }
 .blk .doc-code { font-size: 13.5px; }
 .blk .list li { padding: 8px 0; min-height: 0; border-bottom: none; }
-.blk .list .k { min-width: 6.5ch; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.blk .list .k { min-width: 6.5ch; font-family: var(--ui-mono, monospace); }
 
 /* たたんでおける区切り（日本語 → 処理 → ARM64 の順に開いていく） */
 .disc { border-top: 0.5px solid var(--separator-2); }
@@ -1114,7 +1114,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .det-title { font-size: 18px; font-weight: 600; margin-bottom: 6px; line-height: 1.4; }
 .det-string {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--ui-mono, monospace);
   font-size: 14px; line-height: 1.6;
   padding: 10px 12px; margin-bottom: 10px;
   background: var(--accent-soft); border-radius: var(--ui-radius-md);
@@ -1307,7 +1307,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .pinned-head { padding: 14px 16px 10px; }
 .pinned-name {
   font-size: 24px; font-weight: 700; line-height: 1.25;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--ui-mono, monospace);
   word-break: break-all;
 }
 .pinned-sub { font-size: 12px; color: var(--label-2); margin-top: 6px; }
@@ -1474,10 +1474,10 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .graph .g-node.g-sync .g-box { stroke: var(--ui-warning, #d97706); stroke-width: 3.5; }
 .graph .g-node:hover .g-box { stroke: var(--accent); }
 .graph .g-title {
-  font: 600 12px ui-monospace, monospace;
+  font: 600 12px var(--ui-mono, monospace);
   fill: var(--label-2);
 }
-.graph .g-line { font: 12.5px ui-monospace, monospace; fill: var(--label); }
+.graph .g-line { font: 12.5px var(--ui-mono, monospace); fill: var(--label); }
 .graph .g-line.dim { fill: var(--label-3); }
 .graph .g-label { font: 600 11px -apple-system, sans-serif; fill: var(--label-2); text-anchor: middle; }
 .graph .g-labelbg { fill: var(--surface-2); }
@@ -1548,7 +1548,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   border-radius: var(--ui-radius-sm);
   background: var(--surface);
   color: var(--label);
-  font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 12.5px/1.6 var(--ui-mono, monospace);
   resize: vertical;
 }
 .field.wrap { flex-wrap: wrap; }
@@ -1835,7 +1835,7 @@ html, body {
   border-radius: var(--ui-radius-md);
   background: var(--fill);
   white-space: pre;
-  font: 12px/1.55 ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
+  font: 12px/1.55 var(--ui-mono, monospace);
 }
 .gemini-output .gemini-code code { padding: 0; background: transparent; font-size: inherit; }
 @media (min-width: 700px) {
