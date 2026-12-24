@@ -133,7 +133,15 @@ test('REG-PINPOINT-VERIFY: only compatible ARM64 candidate queries use the byte 
     const elf={...app('arm64'),store:{get:key=>({architecture:'arm64',capability})[key]}};
     assert.equal(canVerifyPinpointWithWasm(elf),false,JSON.stringify(evidence));
   }
-  assert.equal(canVerifyPinpointWithWasm({...app('arm64'),currentSlice:()=>({info:{bits:32}})}),false);
+  for (const info of [{bits:32},{cpu:'arm64',isArm64:true,is64:false},
+    {cpu:'ARM64_32',isArm64:true,is64:true},{capability:{bits:32}},
+    {descriptor:{formatMetadata:{abi:'aapcs64-ilp32'}}}]) {
+    const fallback={...app('arm64'),currentSlice:()=>({info})};
+    assert.equal(canVerifyPinpointWithWasm(fallback),false,JSON.stringify(info));
+  }
+  assert.equal(canVerifyPinpointWithWasm({...app('arm64'),currentSlice:()=>({
+    info:{cpu:'ARM64',isArm64:true,is64:true,ilp32:false,descriptor:{formatMetadata:{bits:64}}},
+  })}),true);
   assert.equal(canVerifyPinpointWithWasm({...app('arm64'),backend:{}}),false);
   const old=globalThis.HEX_ENGINE;
   try {

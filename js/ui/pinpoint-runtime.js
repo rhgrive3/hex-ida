@@ -120,15 +120,22 @@ function supportsPinpointVerifier(app) {
   const arch = activeArchitecture(app);
   if (!isLegacyArm64Candidate(app, arch) || resolvePointerBytes(arch) !== 8) return false;
   const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
-  for (const source of [storeValue(app, 'capability'), slice?.capability, slice?.info, slice]) {
+  // A legacy fallback capability can omit bits. The original slice still
+  // carries info.is64 and, for platform images, the format descriptor.
+  const info = slice?.info;
+  for (const source of [storeValue(app, 'capability'), slice?.capability, info?.capability,
+    info?.descriptor?.formatMetadata, info, slice]) {
     for (const meta of [source, source?.metadata]) {
       if (!meta) continue;
-      if ((meta.bits != null && meta.bits !== 64) ||
+      if ((meta.is64 != null && meta.is64 !== true) || (meta.bits != null && meta.bits !== 64) ||
           (meta.pointerSize != null && meta.pointerSize !== 8) ||
           (meta.fixedInstructionSize != null && meta.fixedInstructionSize !== 4) ||
           meta.ilp32 === true || /ilp32/i.test(meta.abi ?? '') || /ilp32/i.test(meta.dataModel ?? '')) return false;
+      for (const name of [meta.architecture, meta.arch, meta.cpu]) {
+        if (name != null && resolvePointerBytes(name) !== 8) return false;
+      }
       if (resolvePointerBytes({
-        architecture: meta.architecture ?? meta.arch ?? arch, pointerWidth: meta.pointerWidth,
+        architecture: arch, pointerWidth: meta.pointerWidth,
         pointerBytes: meta.pointerBytes, pointerBits: meta.pointerBits,
       }) !== 8) return false;
     }
