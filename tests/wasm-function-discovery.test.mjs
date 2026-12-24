@@ -356,3 +356,39 @@ test('REG-DISCOVERY-OFFSET: oversized windows fail before reading or wrapping of
     region:{vmAddr:base,size:0x100000001n},
   }),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-DISCOVERY-LOAD-ABORT: cancellation settles before the delayed dyld decoder loads', async () => {
+  const { registerHooks } = await import('node:module');
+  const { Backend } = await import('../js/backend.js');
+  const controller = new AbortController();
+  const reason = new Error('cancel analysis');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const key = Symbol.for('REG-DISCOVERY-LOAD-ABORT');
+  globalThis[key] = () => { controller.abort(reason); return gate; };
+  const source = `await globalThis[Symbol.for('REG-DISCOVERY-LOAD-ABORT')]();
+    export function augmentAnalysisResultWithChainedImports() { throw Error('unexpected read'); }`;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === './chained.js' && context.parentURL?.endsWith('/js/backend.js')) {
+        return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    const backend = Object.create(Backend.prototype);
+    backend._callTo = () => Promise.resolve({});
+    const started = new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+    const pending = backend._analyzeCurrentMachO(0, { signal: controller.signal });
+    const outcome = pending.then(() => null, error => error);
+    await Promise.race([started, outcome]);
+    assert.equal(controller.signal.aborted, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await Promise.race([outcome, Promise.resolve('still pending')]), reason);
+  } finally {
+    release();
+    hook.deregister();
+    delete globalThis[key];
+  }
+});

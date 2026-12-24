@@ -932,9 +932,12 @@ export class Backend {
       const legacy = await legacyPromise;
       assertCurrent();
       // #8712 / #2622 startup graph tests: eager dyld decoding reaches 206
-      // modules (limit <200). A file switch or abort may
-      // occur while the module loads, before the first supplemental read.
-      const { augmentAnalysisResultWithChainedImports } = await import('./chained.js');
+      // modules (limit <200). REG-DISCOVERY-LOAD-ABORT: release the scheduler
+      // slot on abort even when a module fetch is stalled. Recheck ownership
+      // before the first supplemental read if the file changed during import.
+      const { augmentAnalysisResultWithChainedImports } = await awaitCancellableProducer(
+        import('./chained.js'), options.signal,
+      );
       assertCurrent();
       if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
       enriched = await augmentAnalysisResultWithChainedImports(file, sliceIndex, legacy);
