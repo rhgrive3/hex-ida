@@ -304,6 +304,35 @@ async function narrower() {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
     });
+    if (wants.row) await check('#10172: compact spacing keeps the current instruction in a capped list', async () => {
+      const position = await page.evaluate(async () => {
+        const { createAssemblyPane } = await import('/js/ui/assembly-pane.js');
+        const pane = createAssemblyPane({
+          text: (_, en) => en,
+          load: async () => Array.from({ length: 50_000 }, (_, i) => ({ address: BigInt(i * 4), mnemonic: 'nop', operands: '' })),
+          nameAt: () => '', commentAt: () => '', onSelect() {}, onOpenTarget() {}, onOpenCode() {}, onClose() {},
+        });
+        const existing = document.querySelector('.ui-asm-pane');
+        existing.replaceWith(pane.root);
+        try {
+          const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+          await paint();
+          const list = () => pane.root.querySelector('.ui-virtual-list');
+          const topRow = () => {
+            const top = list().getBoundingClientRect().top;
+            const first = [...list().querySelectorAll('[data-virtual-index]')].find(row => row.getBoundingClientRect().bottom > top + 1);
+            return Number(first.dataset.virtualIndex);
+          };
+          list().scrollTop = (list().scrollHeight - list().clientHeight) / 2;
+          await paint();
+          const before = topRow();
+          pane.root.querySelector('button[aria-pressed]').click();
+          await paint();
+          return [before, topRow()];
+        } finally { pane.root.replaceWith(existing); pane.destroy(); }
+      });
+      assert.ok(position[0] > 24_900 && Math.abs(position[0] - position[1]) <= 1, JSON.stringify(position));
+    });
     await close();
   }
 }

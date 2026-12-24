@@ -159,7 +159,12 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
   };
 
   function mountList() {
-    const first = list ? Math.floor(list.root.scrollTop / list.rowHeight) : null;
+    // #10172: the 1M px spacer cap maps the middle of a 50k-row list
+    // to row 24991, not 11322. Anchor on the rendered instruction, excluding
+    // overscan, and restore it at the top (workbench-columns.browser.mjs).
+    const top = list?.root.getBoundingClientRect().top;
+    const anchor = list && [...list.window.children].find(row => row.getBoundingClientRect().bottom > top);
+    const first = anchor ? Number(anchor.dataset.virtualIndex) : null;
     list?.dispose();
     const code = root.parentElement?.querySelector('.ui-pseudocode');
     const line = code?.querySelector('.ui-pseudocode-line');
@@ -175,7 +180,7 @@ export function createAssemblyPane({ text, load, nameAt, commentAt, onSelect, on
     list = new VirtualList({ items: instructions, rowHeight, dense: true, overscan: 12, renderRow: rowFor, ariaLabel: text('命令', 'Instructions') });
     body.replaceChildren(list.root);
     mark([...marked], { reveal: first == null });
-    if (first != null) list.scrollToIndex(first, { align: 'nearest' });
+    if (first != null) list.placeRow(first);
   }
 
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
