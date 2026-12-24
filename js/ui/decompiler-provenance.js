@@ -1095,7 +1095,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const sourcePrelude = sourceLines ? preludeLength(sourceLines) : 0;
   const activeLineByOrig = new Map();
   const extractLineAddrs = (line) => {
-    if (!line || typeof line !== 'object' || line.kind === 'sig' || line.kind === 'decl' || line.kind === 'blank') return [];
+    if (!line || typeof line !== 'object' || line.kind === 'sig' || line.kind === 'blank') return [];
+    // REG-SOURCE-LINE-OPERANDS: `int v2 = a1[8] - a2 * a1[9];` is a declaration
+    // and the only line of its four instructions. `int v1;` computes nothing.
+    // Regression: tests/ui/decompiler-provenance-initial-jump.test.mjs.
+    if (line.kind === 'decl' && !/[^=!<>]=[^=]/.test(String(line.text ?? ''))) return [];
     const raw = line?.source?.addresses?.length ? line.source.addresses : (line?.addr != null ? [line.addr] : []);
     const out = [];
     for (const value of raw) {

@@ -334,6 +334,11 @@ export function polishLayoutWasm(recs, options = null) {
 
       const nextRec = {
         ...orig,
+        // REG-LINE-MAP-OPERANDS: the engine names another record only when it
+        // merged that assignment into this declaration (foldedDeclSource in
+        // ida-style-lines.js; this adapter imports from ../core/ only).
+        src: litsSource !== orig && litsSource.src && typeof litsSource.src === 'object'
+          ? { ...litsSource.src, kind: orig.src?.kind ?? 'decl' } : orig.src,
         indent,
         code,
         cmt,

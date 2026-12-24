@@ -67,13 +67,6 @@ const BASE = 0x100000000n;
 
 /** "mov x1, x19" の並びを、逆アセンブル結果の形に変える。 */
 function encodeMockArm64Word(s) {
-  // REG-AUTO-VERIFY: AUTO/PINPOINT need a complete instruction stream.
-  // Exact fixture words checked with llvm-mc -triple aarch64 -show-encoding.
-  if (s === 'mul w8, w8, w1') return 0x1b017d08;
-  if (s === 'sub w8, w8, w1') return 0x4b010108;
-  if (s === 'sub w8, w8, w2') return 0x4b020108;
-  if (s === 'cmp w8, #0') return 0x7100011f;
-  if (s === 'cmp w8, #0x64') return 0x7101911f;
   if (s === 'ret') return 0xd65f03c0;
   let m = /^(ldr|str)\s+([wx])(\d+),\s*\[x(\d+),\s*#(0x[0-9a-fA-F]+|\d+)\]$/.exec(s);
   if (m) {
@@ -92,6 +85,20 @@ function encodeMockArm64Word(s) {
   if (m) {
     const rd = Number(m[1]), rm = Number(m[2]);
     if (rd < 32 && rm < 32) return (0xaa0003e0 | ((rm & 0x1f) << 16) | (rd & 0x1f)) >>> 0;
+  }
+  // REG-AUTO-FIXTURE-WORDS: automatic analysis reads the encoded instruction in
+  // the engine, so a fixture with only the text of MUL, SUB or CMP is rejected.
+  m = /^(mul|sub)\s+w(\d+),\s*w(\d+),\s*w(\d+)$/.exec(s);
+  if (m) {
+    const [rd, rn, rm] = [Number(m[2]), Number(m[3]), Number(m[4])];
+    if (rd < 31 && rn < 31 && rm < 31) {
+      return ((m[1] === 'mul' ? 0x1b007c00 : 0x4b000000) | (rm << 16) | (rn << 5) | rd) >>> 0;
+    }
+  }
+  m = /^cmp\s+w(\d+),\s*#(0x[0-9a-fA-F]+|\d+)$/.exec(s);
+  if (m) {
+    const rn = Number(m[1]), imm = Number(m[2]);
+    if (rn < 31 && imm < 4096) return (0x7100001f | (imm << 10) | (rn << 5)) >>> 0;
   }
   return undefined;
 }

@@ -54,6 +54,10 @@ async function load(page) {
 const go = (page, route) => page.evaluate((r) => window.__hexUi.router.navigate(r), route);
 const address = (page, name) => page.evaluate((n) => { const a = window.__app; return a.symbols.functionList(a.codeRegion(), 50).find((f) => f.name === n).addr.toString(); }, name);
 const line = (page, pattern) => page.locator('.ui-pseudocode-line:not(.prelude)').filter({ hasText: pattern }).first();
+// The store at 0x1000004AC. The engine names the new HP once and stores that
+// name (`int v2 = a1[8] - a2 * a1[9]; a1[8] = v2;`), as the machine code does.
+// `a1[8] = 0`, the other store to the field, must not match.
+const HP_STORE = /\ba1\[8\] = v\d+;/;
 const selectedInstructions = (page) => page.locator('.ui-asm-row.selected').evaluateAll((rows) => rows.map((row) => BigInt(row.dataset.address).toString(16)));
 async function pseudocode(page, name) {
   await go(page, `/function/${await address(page, name)}/pseudocode`);
@@ -84,7 +88,7 @@ async function findings() {
     const verified = () => page.evaluate(() => window.__app.autoReport.report.pinned.some((p) => p.goal?.id === 'hp' && p.top?.sites?.length > 0));
     const atUpdate = async () => {
       await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
-      await page.locator('.ui-pseudocode-line.selected').filter({ hasText: '-=' }).waitFor();
+      await page.locator('.ui-pseudocode-line.selected').filter({ hasText: HP_STORE }).waitFor();
     };
     await check(`${name}: REG-FINDING-TO-CODE: a field result opens the instruction that changes it`, async () => {
       await run();
@@ -144,7 +148,7 @@ async function columns() {
     assert.equal(await list.locator('[aria-current="true"]').innerText(), '_apply_damage');
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: a pseudo-C line marks its instructions', async () => {
-    await line(page, '-=').click();
+    await line(page, HP_STORE).click();
     await page.locator('.ui-asm-row.selected').first().waitFor();
     assert.ok((await selectedInstructions(page)).includes('1000004ac'));
   });
@@ -160,7 +164,7 @@ async function columns() {
     await page.keyboard.press('ArrowUp');
     assert.match(await page.evaluate(() => document.activeElement.textContent), /^1000004AC/);
     await page.keyboard.press('Enter');
-    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: '-=' }).waitFor();
+    await page.locator('.ui-pseudocode-line.selected').filter({ hasText: HP_STORE }).waitFor();
   });
   await check('desktop: REG-WORKBENCH-COLUMNS: a branch target stays in the pane, a call opens its function', async () => {
     await pane.locator('.asm-target').filter({ hasText: '1000004C4' }).click();
