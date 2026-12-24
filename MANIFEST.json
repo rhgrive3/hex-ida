@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-24T13:11:10.000Z",
-  "baseCommit": "34341a111128",
+  "generatedAt": "2026-12-24T19:11:43.000Z",
+  "baseCommit": "e25eb374b65c",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "95869995cd77d9b5e0f602206fc8983f053c11915b0dd0ffe970efbd58d22630",
+    "sourceFingerprint": "4a6cd3d9894e89afa7374458f776f71d90d2eca441525f14d20259255828ecb4",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "3d0dc044c6100fa04579b5c80ba8368965a8227d",
       "js/core/hex-engine-wasm.js": "bb3201d13dff7486bc2897ad3773098e9f691032",
-      "userscript/hex.user.template.js": "883b7c32e36145b9476c78cba12ab1cfcef6ad37",
-      "userscript/release-version.json": "1791c71d4691226294b3fe40c8c810d194f32352"
+      "userscript/hex.user.template.js": "76aabf15c6283ef0fe71dc7ac85af4aed753ea62",
+      "userscript/release-version.json": "8d0a519254c208b30e49d7012f2bafa51bba920f"
     }
   },
   "summary": {
     "totalFiles": 1271,
-    "totalLines": 618726,
-    "totalFunctions": 16413,
+    "totalLines": 619431,
+    "totalFunctions": 16414,
     "totalClasses": 320,
     "totalConstants": 7797,
-    "totalExports": 7552,
+    "totalExports": 7557,
     "totalGlobals": 244,
     "parseErrors": 0,
     "byGroup": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 116,
-        "lines": 100152,
-        "functions": 2290,
+        "lines": 100322,
+        "functions": 2289,
         "classes": 25
       },
       "agent": {
@@ -48,7 +48,7 @@
       },
       "ai": {
         "files": 113,
-        "lines": 24474,
+        "lines": 24481,
         "functions": 1013,
         "classes": 33
       },
@@ -114,8 +114,8 @@
       },
       "decompiler": {
         "files": 109,
-        "lines": 109997,
-        "functions": 2379,
+        "lines": 110016,
+        "functions": 2380,
         "classes": 11
       },
       "diff": {
@@ -246,8 +246,8 @@
       },
       "ui": {
         "files": 63,
-        "lines": 40651,
-        "functions": 775,
+        "lines": 41160,
+        "functions": 776,
         "classes": 5
       },
       "userscript": {
@@ -4382,7 +4382,7 @@
       "path": "js/ai/ui/assistant.js",
       "group": "ai",
       "sourceType": "module",
-      "lines": 402,
+      "lines": 406,
       "dependencies": [
         "js/ai/interaction/actions.js",
         "js/ai/prompts/task.js",
@@ -4687,7 +4687,7 @@
       "path": "js/ai/ui/launcher.js",
       "group": "ai",
       "sourceType": "module",
-      "lines": 82,
+      "lines": 81,
       "dependencies": [
         "js/i18n.js",
         "js/ui/primitives.js"
@@ -4903,7 +4903,7 @@
       "path": "js/ai/ui/session-menu.js",
       "group": "ai",
       "sourceType": "module",
-      "lines": 318,
+      "lines": 322,
       "dependencies": [
         "js/ai/ui/conversations.js",
         "js/ai/ui/model-picker.js",
@@ -16531,7 +16531,7 @@
       "path": "js/app.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 5021,
+      "lines": 5035,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/analysis/function-end-proof.js",
@@ -31377,7 +31377,7 @@
       "path": "js/decompiler/provenance.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 100,
+      "lines": 119,
       "dependencies": [],
       "functions": [
         "asBigInt",
@@ -31385,6 +31385,7 @@
         "uniqueSortedBigInts",
         "decompilerSourceAddresses",
         "decompilerSourceRows",
+        "indexDecompilerInstructions",
         "primaryDecompilerAddress",
         "groupDecompilerAddresses",
         "hex",
@@ -31398,6 +31399,7 @@
       "exports": [
         "decompilerSourceAddresses",
         "decompilerSourceRows",
+        "indexDecompilerInstructions",
         "primaryDecompilerAddress",
         "groupDecompilerAddresses",
         "formatDecompilerSource",
@@ -33636,7 +33638,7 @@
       "path": "js/graph-routing.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 565,
+      "lines": 581,
       "dependencies": [],
       "functions": [
         "textUnits",
@@ -33700,7 +33702,7 @@
       "path": "js/graphview-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 733,
+      "lines": 763,
       "dependencies": [
         "js/graph-routing.js",
         "js/i18n.js"
@@ -38694,7 +38696,7 @@
       "path": "js/panels-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6217,
+      "lines": 6258,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/analysis/cxx/query-recovery.js",
@@ -38737,6 +38739,7 @@
         "js/slice.js",
         "js/tools.js",
         "js/ui.js",
+        "js/ui/icons.js",
         "js/ui/inline-patch-entry.js",
         "js/ui/jev-advisory.js",
         "js/ui/next-views.js",
@@ -42586,7 +42589,7 @@
       "path": "js/rtti.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 395,
+      "lines": 405,
       "dependencies": [],
       "functions": [
         "nullDict",
@@ -42628,7 +42631,8 @@
         "rttiPointerBytesFor",
         "rttiUnreadablePointerAbi",
         "resolveVtablePointer",
-        "readVtable"
+        "readVtable",
+        "prettyName"
       ],
       "classes": [],
       "constants": [
@@ -42670,7 +42674,8 @@
         "isMangled",
         "findCxxClasses",
         "rttiPointerContextForSlice",
-        "readVtable"
+        "readVtable",
+        "prettyName"
       ],
       "globals": [],
       "migrationStatus": "pending",
@@ -54698,7 +54703,7 @@
       "path": "js/tools-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 3108,
+      "lines": 3116,
       "dependencies": [
         "js/arm64.js",
         "js/core/wasm-telemetry.js",
@@ -54790,7 +54795,6 @@
         "showScriptHelp",
         "showPlugins",
         "showIl2cpp",
-        "prettyName",
         "fullName"
       ],
       "classes": [],
@@ -54840,7 +54844,7 @@
       "path": "js/tools.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 541,
+      "lines": 542,
       "dependencies": [
         "js/format.js",
         "js/i18n.js",
@@ -54862,7 +54866,6 @@
         "currentFunctionAddr",
         "modelOf",
         "parseDebuggerArgument",
-        "prettyName",
         "fullName",
         "needFunction",
         "showTools",
@@ -55062,12 +55065,13 @@
       "path": "js/ui.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 865,
+      "lines": 885,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/i18n.js",
         "js/ui-root.js",
-        "js/ui/dialog-focus.js"
+        "js/ui/dialog-focus.js",
+        "js/ui/icons.js"
       ],
       "functions": [
         "overlays",
@@ -55158,7 +55162,7 @@
       "path": "js/ui/assembly-pane.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 186,
+      "lines": 227,
       "dependencies": [
         "js/format.js",
         "js/ui/dense-rows.js",
@@ -55550,7 +55554,7 @@
       "path": "js/ui/decompiler-provenance.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 2047,
+      "lines": 2067,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/decompile.js",
@@ -55857,11 +55861,12 @@
       "path": "js/ui/export-interop.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1770,
+      "lines": 1781,
       "dependencies": [
         "js/cache/hexdb/session-persistence.js",
         "js/core/wasm-telemetry.js",
         "js/i18n.js",
+        "js/rtti.js",
         "js/ui/binexport2-writer.js",
         "js/ui/html-report-exporter.js"
       ],
@@ -55966,8 +55971,9 @@
       "path": "js/ui/file-map.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 169,
+      "lines": 179,
       "dependencies": [
+        "js/i18n.js",
         "js/ui/primitives.js"
       ],
       "functions": [
@@ -56018,7 +56024,7 @@
       "path": "js/ui/function-analysis-presentation.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1448,
+      "lines": 1456,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/i18n.js",
@@ -56081,6 +56087,7 @@
         "installFunctionAnalysisPresentation",
         "validatedLocationSiteAddresses",
         "pinpointMatchesAddress",
+        "verdictDisplayLabel",
         "buildGoalCandidateSummary",
         "findGoalHighlightLines"
       ],
@@ -56163,7 +56170,7 @@
       "path": "js/ui/icons.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 72,
+      "lines": 86,
       "dependencies": [],
       "functions": [
         "hasIcon",
@@ -56347,7 +56354,7 @@
       "path": "js/ui/manual-recovery-popover.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 975,
+      "lines": 989,
       "dependencies": [
         "js/i18n.js",
         "js/ui/dialog-focus.js",
@@ -56526,7 +56533,7 @@
       "path": "js/ui/panels/class-tree.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1303,
+      "lines": 1299,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/format.js",
@@ -56650,7 +56657,7 @@
       "path": "js/ui/panels/function-analysis.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 640,
+      "lines": 644,
       "dependencies": [
         "js/decompile.js",
         "js/format.js",
@@ -56658,7 +56665,8 @@
         "js/tools.js",
         "js/ui.js",
         "js/ui/function-analysis-presentation.js",
-        "js/ui/next-views.js"
+        "js/ui/next-views.js",
+        "js/ui/primitives.js"
       ],
       "functions": [
         "completenessLabel",
@@ -56736,6 +56744,7 @@
         "js/format.js",
         "js/goals.js",
         "js/i18n.js",
+        "js/rtti.js",
         "js/tools.js",
         "js/ui.js",
         "js/ui/auto-report-view.js",
@@ -56796,11 +56805,12 @@
       "path": "js/ui/panels/navigation.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1019,
+      "lines": 1026,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/format.js",
         "js/i18n.js",
+        "js/rtti.js",
         "js/ui.js",
         "js/ui/explorer-index.js",
         "js/ui/numeric-pattern.js"
@@ -56836,7 +56846,7 @@
       "path": "js/ui/panels/schema-recovery.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 133,
+      "lines": 128,
       "dependencies": [
         "js/analysis/schema-recovery-task.js",
         "js/format.js",
@@ -56868,7 +56878,7 @@
       "path": "js/ui/panels/search.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 927,
+      "lines": 929,
       "dependencies": [
         "js/ai/interaction/omnibox.js",
         "js/core/wasm-telemetry.js",
@@ -56926,7 +56936,7 @@
       "path": "js/ui/panels/settings.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 90,
+      "lines": 94,
       "dependencies": [
         "js/i18n.js",
         "js/panels-base.js",
@@ -57041,7 +57051,7 @@
       "path": "js/ui/primitives.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 925,
+      "lines": 971,
       "dependencies": [
         "js/i18n.js",
         "js/ui-root.js",
@@ -57049,6 +57059,7 @@
       ],
       "functions": [
         "plainTextInput",
+        "bindIndexSearch",
         "isJa",
         "normalizeStatusCode",
         "reasonText",
@@ -57060,6 +57071,7 @@
         "uiButton",
         "screen",
         "placeWorkspaceTabs",
+        "tabRail",
         "updateScreenTitle",
         "tabPanel",
         "card",
@@ -57094,6 +57106,7 @@
       ],
       "exports": [
         "plainTextInput",
+        "bindIndexSearch",
         "normalizeStatusCode",
         "reasonText",
         "statusCodeDetails",
@@ -57103,6 +57116,7 @@
         "uiButton",
         "screen",
         "placeWorkspaceTabs",
+        "tabRail",
         "updateScreenTitle",
         "tabPanel",
         "card",
@@ -57130,10 +57144,11 @@
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 8253,
+      "lines": 8497,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
+        "js/ai/ui/launcher.js",
         "js/analysis/entry-paths.js",
         "js/analysis/io-probe.js",
         "js/analysis/library-code.js",
@@ -57204,7 +57219,6 @@
         "safeNonNegativeBigInt",
         "addressText",
         "functionName",
-        "readableFunctionName",
         "toBigIntStrict",
         "isFunctionStart",
         "bookmarkLabel",
@@ -57400,7 +57414,7 @@
       "path": "js/ui/product-evidence-hardened.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 392,
+      "lines": 393,
       "dependencies": [
         "js/format.js",
         "js/ui-root.js",
@@ -57448,7 +57462,7 @@
       "path": "js/ui/product-hardened.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1017,
+      "lines": 1072,
       "dependencies": [
         "js/analysis/library-code.js",
         "js/analysis/query/product-surface.js",
@@ -57456,6 +57470,7 @@
         "js/format.js",
         "js/i18n.js",
         "js/narrate.js",
+        "js/rtti.js",
         "js/ui-root.js",
         "js/ui.js",
         "js/ui/auto-report-view.js",
@@ -57568,7 +57583,7 @@
       "path": "js/ui/product.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 73,
+      "lines": 74,
       "dependencies": [
         "js/ui/primitives.js",
         "js/ui/product-base.js",
@@ -57693,7 +57708,7 @@
       "path": "js/ui/secondary.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 434,
+      "lines": 450,
       "dependencies": [
         "js/glossary.js",
         "js/i18n.js",
@@ -57731,9 +57746,10 @@
       "path": "js/ui/slice-panel.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 508,
+      "lines": 510,
       "dependencies": [
-        "js/i18n.js"
+        "js/i18n.js",
+        "js/rtti.js"
       ],
       "functions": [
         "formatVaHex",
@@ -57765,7 +57781,7 @@
       "path": "js/ui/tools/globals.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 182,
+      "lines": 184,
       "dependencies": [
         "js/analysis/global-ref-stats.js",
         "js/format.js",
@@ -57798,10 +57814,11 @@
       "path": "js/ui/type-edit-popover.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1142,
+      "lines": 1154,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/i18n.js",
+        "js/rtti.js",
         "js/ui/dialog-focus.js"
       ],
       "functions": [
@@ -57853,7 +57870,7 @@
       "path": "js/ui/v6-workbench-bridge.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 4326,
+      "lines": 4330,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/analysis/cxx/stl-pattern-recognizer.js",
@@ -57893,6 +57910,7 @@
         "js/ui/beginner/glossary-translator.js",
         "js/ui/beginner/patch-risk-advisor.js",
         "js/ui/canonical-counts.js",
+        "js/ui/dialog-focus.js",
         "js/ui/export-interop.js",
         "js/ui/function-analysis-presentation.js",
         "js/ui/manual-recovery-popover.js",
@@ -60060,12 +60078,13 @@
       "path": "js/viewer.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1676,
+      "lines": 1706,
       "dependencies": [
         "js/backend.js",
         "js/core/wasm-telemetry.js",
         "js/format.js",
         "js/i18n.js",
+        "js/rtti.js",
         "js/symbols.js",
         "js/ui-root.js",
         "js/viewer/architecture-presentation.js",
