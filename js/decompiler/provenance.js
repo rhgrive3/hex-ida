@@ -44,6 +44,25 @@ export function decompilerSourceRows(line) {
   return [...new Set(values.map(asRowInt).filter((n) => n !== null))].sort((a, b) => a - b);
 }
 
+// #10172: WASM rows can be function-relative, while viewer rows are
+// region-relative. An explicit address must never be rebound by row number.
+export function indexDecompilerInstructions(instructions) {
+  const byAddress = new Map();
+  const byRow = new Map();
+  for (const insn of instructions) {
+    const address = asBigInt(insn.address);
+    const row = asRowInt(insn.row);
+    if (address != null) byAddress.set(address, byAddress.has(address) ? null : insn);
+    if (row != null) byRow.set(row, byRow.has(row) ? null : insn);
+  }
+  return (line) => {
+    if (line?.source?.addresses?.length || line?.addr != null) {
+      return decompilerSourceAddresses(line).map(address => byAddress.get(address)).filter(Boolean);
+    }
+    return decompilerSourceRows(line).map(row => byRow.get(row)).filter(Boolean);
+  };
+}
+
 export function primaryDecompilerAddress(line) {
   return decompilerSourceAddresses(line)[0] ?? null;
 }

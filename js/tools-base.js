@@ -32,7 +32,7 @@ import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
 import { idaStyleLines } from './decompiler/ida-style.js';
 import { loadDisplayDataForApp, nameDataSlots } from './decompiler/data-slots.js';
-import { decompilerSourceRows, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
+import { indexDecompilerInstructions, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
 import { inferTypes, recoverStruct, TypeStore, structToC, BASIC_TYPES, typeJa } from './types.js';
@@ -450,7 +450,9 @@ export async function showDecompiler(app, addr) {
 
   /* 見出し。関数の名前と形は、下までスクロールしても見えるように貼り付ける。 */
   const head = el('div', 'code-head');
-  head.append(el('div', 'code-sig mono', out.signature));
+  // The WASM result carries its signature in the typed line stream (#10172).
+  const signature = out.signature || out.lines.find(line => line.kind === 'sig')?.text;
+  if (signature) head.append(el('div', 'code-sig mono', signature));
   const meta = el('div', 'code-meta');
   meta.append(el('span', null, addrHex(addr)));
   meta.append(el('span', null, res.instructions + ' 命令 → ' +
@@ -499,8 +501,7 @@ export async function showDecompiler(app, addr) {
   const codeWrap = el('div', 'codeview code-full');
   sheet.body.append(codeWrap);
 
-  const byRow = new Map();
-  for (const i of res.model.instructions) byRow.set(i.row, i);
+  const instructionsForLine = indexDecompilerInstructions(res.model.instructions);
 
   /* 関数の見出しより前は、コンパイル用の型定義などの「前置き」。
      命令とは対応しないので押せないようにし、行ごとの訳では 1 行にたたむ。 */
@@ -512,12 +513,7 @@ export async function showDecompiler(app, addr) {
     return lines.map((l, idx) => {
       if (l.kind === 'blank') return { l, blank: true };
       if (idx < sigAt) return { l, blank: false, prelude: true, sourceInsns: [], primary: null, note: null };
-      const sourceRows = decompilerSourceRows(l);
-      const sourceInsns = [];
-      for (let i = 0; i < sourceRows.length; i++) {
-        const insn = byRow.get(sourceRows[i]);
-        if (insn) sourceInsns.push(insn);
-      }
+      const sourceInsns = instructionsForLine(l);
       const auto = l.note ? null : explainDecompiledLine(l.text, { stringAt });
       return { l, blank: false, sourceInsns, primary: primaryDecompilerAddress(l), note: l.note || (auto ? pick(auto.ja, auto.en) : null) };
     });
