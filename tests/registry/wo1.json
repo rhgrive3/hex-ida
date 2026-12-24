@@ -1753,7 +1753,7 @@
     {
       "path": "tests/ui/decompiler-provenance-initial-jump.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full"
+      "lane": "pr-fast"
     },
     {
       "path": "tests/v6-clean-view-ui.test.mjs",
