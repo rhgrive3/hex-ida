@@ -5953,7 +5953,7 @@ function renderDiff(app,router,routeContext = {}) {
         offset += nodes.length;
         list.append(...nodes);
         more.hidden = offset >= entries.length;
-        if (focus) nodes[0]?.firstElementChild?.focus();
+        if (focus) nodes[0]?.focus();
       }
       parent.append(list, more);
       appendPage(false);

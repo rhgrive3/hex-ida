@@ -845,6 +845,31 @@ if (!pw) {
         assert.equal(await page.locator('[data-screen="diff"] .ui-empty-state .ui-primary-action').count(), 1);
       });
 
+      await check(`${name}: #10172: loading more changes focuses the first new diff button`, async () => {
+        await page.evaluate(() => {
+          const a = window.__app;
+          a.savedDiff = a.getBinaryDiff;
+          const changes = Array.from({ length: 60 }, (_, i) => ({
+            changeType: 'moved', before: { address: 100 + i, name: 'old' + i },
+            after: { address: 200 + i, name: 'new' + i }, confidence: 1,
+          }));
+          a.getBinaryDiff = () => ({ completeness: { complete: true }, changes });
+        });
+        try {
+          await go('/diff?test=more');
+          const rows = page.locator('button.ui-diff-line');
+          await rows.first().waitFor();
+          assert.equal(await rows.count(), 50);
+          await page.getByRole('button', { name: '続きを読み込む', exact: true }).press('Enter');
+          await rows.nth(50).waitFor();
+          assert.equal(await rows.count(), 60);
+          assert.equal(await rows.nth(50).evaluate(node => document.activeElement === node), true);
+        } finally {
+          await page.evaluate(() => { const a = window.__app; a.getBinaryDiff = a.savedDiff; delete a.savedDiff; });
+          await go('/results');
+        }
+      });
+
       // #10172 N6: a unique pair can be displayed together without turning
       // unverified rows into matches. Duplicate names must remain separate.
       await check(`${name}: REG-UI-10172-DIFF: comparison keeps ambiguous symbols separate`, async () => {

@@ -155,7 +155,7 @@ function installFakeDom({ hoverNone = false } = {}) {
 }
 
 const { applyUserVarNames, createDecompilerProvenanceView } = await import('../../js/ui/decompiler-provenance.js');
-const { stripKeyHint, closeMenu } = await import('../../js/ui.js');
+const { stripKeyHint, closeMenu, tapRow } = await import('../../js/ui.js');
 const { plainTextInput } = await import('../../js/ui/primitives.js');
 const { COMMANDS } = await import('../../js/ai/interaction/omnibox.js');
 const { CodeViewer } = await import('../../js/viewer.js');
@@ -316,6 +316,23 @@ test('asm row menu: everyday actions first, grouped actions under 「その他�
     closeMenu();
   } finally {
     dom.restore();
+  }
+});
+
+test('#10172: data rows preserve apparent key suffixes and only action rows show shortcuts', () => {
+  for (const hoverNone of [true, false]) {
+    const dom = installFakeDom({ hoverNone });
+    try {
+      for (const label of ['Stage (1)', 'Stage (2)', 'Note (A)']) {
+        const row = tapRow(label, { onTap() {} });
+        assert.equal(row.textContent, label);
+        assert.equal(row.querySelector('.menu-key'), null);
+      }
+      const rename = tapRow('Rename', { shortcut: 'N', onTap() {} });
+      assert.equal(rename.querySelector('.menu-key')?.textContent, hoverNone ? undefined : 'N');
+    } finally {
+      dom.restore();
+    }
   }
 });
 

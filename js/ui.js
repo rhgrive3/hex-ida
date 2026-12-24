@@ -373,16 +373,14 @@ export function kvRow(k, v, sub) {
  * @param {string} label
  * @param {{ sub?: string | null, right?: string | null, tag?: string | null, tagClass?: string | null, disabled?: boolean, indent?: boolean, mono?: boolean, onTap?: (() => void) | null }} [opts]
  */
-export function tapRow(label, { sub, right, tag, tagClass, disabled, indent, mono, onTap } = {}) {
+export function tapRow(label, { sub, right, tag, tagClass, disabled, indent, mono, shortcut, onTap } = {}) {
   const li = el('li', disabled ? 'disabled' : 'tappable');
   const main = el('div');
   main.style.minWidth = '0';
   // 式や命令を並べる行は等幅で。桁がそろわないと、式は式として読めない。
-  const caption = stripKeyHint(label);
-  main.append(el('span', mono ? 'mono' : null, caption));
-  if (caption !== label && !touchOnly()) {
-    main.append(el('kbd', 'menu-key', label.slice(caption.length).trim().slice(1, -1)));
-  }
+  // Data labels can end in "(A)" or "(1)". Only actions declare a shortcut (#10172).
+  main.append(el('span', mono ? 'mono' : null, label));
+  if (shortcut && !touchOnly()) main.append(el('kbd', 'menu-key', shortcut));
   if (sub) main.append(el('span', /^0x[0-9a-f]+/i.test(sub) ? 'sub mono' : 'sub', sub));
   li.append(main);
   if (indent) li.classList.add('indent');
