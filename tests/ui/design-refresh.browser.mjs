@@ -81,8 +81,25 @@ if (!pw) {
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
       const go = (route) => page.evaluate((r) => window.__hexUi.router.navigate(r), route);
-      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      // #10172: delay the optional assistant module until after the shell is usable.
+      // The first tap must work without a second launcher or a navigation shift.
+      let releaseAssistant;
+      if (name === 'phone') {
+        const gate = new Promise(resolve => { releaseAssistant = resolve; });
+        await page.route('**/ai/ui/assistant.js', async route => { await gate; await route.continue(); });
+      }
+      await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil:'domcontentloaded' });
       await page.waitForFunction(() => !!window.__hexUi);
+      if (name === 'phone') await check('REG-UI-10172-EARLY-TAP: assistant is available during startup', async () => {
+        const launcher = page.locator('#ai-launcher');
+        try {
+          await launcher.tap();
+          assert.equal(await launcher.getAttribute('aria-busy'), 'true');
+        } finally { releaseAssistant(); }
+        await page.locator('.ai-panel-head').waitFor();
+        assert.equal(await launcher.count(), 1);
+        await page.locator('.ai-panel-head > :last-child').click();
+      });
       const done = page.locator('#overlays .sheet:not(.parked) .sheet-done');
       await check(`${name}: REG-UI-GUIDE-ON-DEMAND: open stays available until the guide is requested`, async () => {
         await page.waitForLoadState('load');

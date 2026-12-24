@@ -643,7 +643,7 @@
   }
   .product-ui-ready .ui-data-global .ui-data-region { grid-column: 1 / -1; }
   .product-ui-ready .ui-data-global :is(.ui-list-row-subtitle, .ui-data-region) { font-size: 12px; }
-  .product-ui-ready .ui-data-global .ui-row-xrefs { min-width: 0; padding-inline: 6px; }
+  .product-ui-ready .ui-data-global .ui-row-xrefs { min-width: 44px; padding-inline: 6px; }
   .product-ui-ready .ui-data-global .ui-chevron { display: none; }
 }
 @media (max-width: 599px) {

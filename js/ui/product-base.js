@@ -58,6 +58,7 @@ import { probeFunction, summarize as summarizeProbe, arityFromPseudocode, format
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
 import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenanceStatus } from './evidence-model.js';
 import { uiRoot } from '../ui-root.js';
+import { createLauncher } from '../ai/ui/launcher.js';
 import {
   createDecompilerProvenanceView, createReadingControls, appendHighlighted, attachTokenHighlight,
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
@@ -8405,19 +8406,36 @@ export function installProductUI(app, { beforeStart } = {}) {
   // show yet. 'ai.open' / 'ai.ask' wait for it when used early.
   // app.aiRuntimeReady lets the project restore wait for app.aiRuntime.
   let destroyed = false;
-  let undockLauncher = () => {};
+  // #10172: reserve the final navigation slot immediately. WebKit can
+  // still be loading the assistant when the first tap arrives.
+  const launcher = !document.getElementById('ai-launcher') && typeof document.createElementNS === 'function'
+    ? createLauncher({ onToggle() {
+      if (assistant) { assistant.toggle(); return; }
+      launcher.setState('running');
+      void assistantReady.then((ai) => {
+        if (destroyed) return;
+        launcher.setState('idle');
+        if (ai) ai.open();
+        else toast(text('アシスタントを読み込めませんでした。', 'Could not load the assistant.'));
+      });
+    } }) : null;
+  if (launcher) {
+    const root = uiRoot();
+    (root === document.documentElement ? document.body : root).append(launcher.root);
+  }
+  let undockLauncher = dockLauncherOnTouch(nav);
   // Never rejects: a failed import or install (installAssistant,
   // dockLauncherOnTouch) resolves to null, so the project restore and the
   // ai.* actions that wait for it go on without the assistant.
   const assistantReady = import('../ai/ui/assistant.js').then((module) => {
     if (destroyed) return null;
-    assistant = module.installAssistant(app, { router, actions });
-    // The launcher exists once the assistant is installed; on touch screens
-    // it joins the navigation instead of floating over the code.
-    undockLauncher = dockLauncherOnTouch(nav);
+    assistant = module.installAssistant(app, { router, actions, launcher });
+    if (!launcher) undockLauncher = dockLauncherOnTouch(nav);
     return assistant;
   }).catch((error) => {
     recordFallback('product-base:assistant-import');
+    undockLauncher();
+    launcher?.destroy();
     console.error(error);
     return null;
   });
@@ -8446,7 +8464,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:language-changed', onLanguageChanged);
     window.removeEventListener('pagehide', onPageHide);
     destroyed = true;
-    assistant?.destroy();
+    if (assistant) assistant.destroy();
+    else launcher?.destroy();
     if (typeof unsubDeltaStore === 'function') unsubDeltaStore();
     if (typeof unsubLandingStore === 'function') unsubLandingStore();
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;
