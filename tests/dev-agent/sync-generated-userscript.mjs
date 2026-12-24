@@ -159,7 +159,12 @@ const autofixWorkflow = fs.readFileSync(path.join(ROOT, '.github/workflows/gener
 assert.match(autofixWorkflow, /^permissions:\n  contents: write$/m);
 assert.match(autofixWorkflow, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
 assert.match(autofixWorkflow, /HEAD_REF: \$\{\{ github\.event\.pull_request\.head\.ref \}\}/);
-assert.match(autofixWorkflow, /HEAD:\$\{HEAD_REF\}/);
+const autofixPushStep = autofixWorkflow.split('\n      - name: ').find((step) => step.startsWith('Push canonical outputs\n'));
+assert.ok(autofixPushStep, 'autofix must publish via the exact-head push step');
+assert.match(autofixPushStep, /^          HEAD_REF: \$\{\{ github\.event\.pull_request\.head\.ref \}\}$/m);
+assert.match(autofixPushStep, /^          HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}$/m);
+assert.match(autofixPushStep, /^          bash scripts\/ci\/push-exact-pr-head\.sh "\$HEAD_SHA" "\$HEAD_REF"$/m);
+assert.doesNotMatch(autofixPushStep, /\bgit push\b/, 'the workflow must not bypass the exact-head helper');
 assert.doesNotMatch(autofixWorkflow, /HEAD:refs\/heads\/main/);
 assert.match(autofixWorkflow, /tools\/validation\/generated-output-policy\.mjs/);
 assert.match(autofixWorkflow, /\.github\/workflows\/generated-userscript-main-sync\.yml/);

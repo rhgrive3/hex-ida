@@ -138,7 +138,8 @@ export class AnalysisCache {
     this._fixedMemory = !!this.memory;
     this._idbRetryAt = 0;
     this._idbRetryDelay = INITIAL_IDB_RETRY_DELAY_MS;
-    this._now = options.now ?? (() => globalThis.performance?.now?.() ?? Date.now());
+    // Storage retry delays need the monotonic clock provided by our browsers and Node.
+    this._now = options.now ?? (() => globalThis.performance.now());
     this._memoryMaxBytes = Number.isSafeInteger(options.memoryMaxBytes) && options.memoryMaxBytes > 0
       ? Math.min(options.memoryMaxBytes, MAX_MEMORY_CACHE_BYTES) : MAX_MEMORY_CACHE_BYTES;
     this._memoryRecordCharges = new WeakMap();
