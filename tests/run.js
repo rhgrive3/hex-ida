@@ -67,6 +67,13 @@ const BASE = 0x100000000n;
 
 /** "mov x1, x19" の並びを、逆アセンブル結果の形に変える。 */
 function encodeMockArm64Word(s) {
+  // REG-AUTO-VERIFY: AUTO/PINPOINT need a complete instruction stream.
+  // Exact fixture words checked with llvm-mc -triple aarch64 -show-encoding.
+  if (s === 'mul w8, w8, w1') return 0x1b017d08;
+  if (s === 'sub w8, w8, w1') return 0x4b010108;
+  if (s === 'sub w8, w8, w2') return 0x4b020108;
+  if (s === 'cmp w8, #0') return 0x7100011f;
+  if (s === 'cmp w8, #0x64') return 0x7101911f;
   if (s === 'ret') return 0xd65f03c0;
   let m = /^(ldr|str)\s+([wx])(\d+),\s*\[x(\d+),\s*#(0x[0-9a-fA-F]+|\d+)\]$/.exec(s);
   if (m) {
@@ -2524,6 +2531,10 @@ test('PINPOINT: プロパティ表から、潰された ivar 名を補える', a
   ok(codes.includes('getter-verified'), '別名のアクセサを追えていない');
 });
 
+// REG-PINPOINT-RUNNER: synchronous work from unrelated tests blocked the
+// analysis promise for 3.5 s, exhausting its real 1.5 s deadline. Drain the
+// queue around this test so the original deadline measures its own analysis.
+await Promise.all(pending);
 test('PINPOINT: クラス表がなくても、形から場所を特定できる', async () => {
   const addr = 0x100003000n;
   const analyze = reader({
@@ -2553,6 +2564,8 @@ test('PINPOINT: クラス表がなくても、形から場所を特定できる'
   ok(codes.includes('loc-rmw'), '読んで計算して書き戻す形を根拠にできていない');
   ok(res.top.why.every((x) => proofText(x).length > 0), '文にできない証拠がある');
 });
+
+await Promise.all(pending);
 
 test('PINPOINT: スタックの一時置き場を「アプリが持っている値」と言わない', async () => {
   const addr = 0x100003100n;
