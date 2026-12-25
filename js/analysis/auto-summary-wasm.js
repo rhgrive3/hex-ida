@@ -568,28 +568,48 @@ export function autoNotable(program, symbols, region, recognition) {
 export function autoStringsByFunction(program,strings) {
   if (!program || !strings?.length || typeof program.functionsReferencing!=='function') return null;
   const map=new Map();
-  for (let base=0;base<strings.length && base<100000;base+=4096) {
-    const block=strings.slice(base,base+4096);
-    const input=new Uint32Array(1+3*block.length);
+  // REG-REF-PAGES (wasm-auto-summary). Coalesce query IDs from the
+  // 4096-row summary ABI before uploading the reference column. Custom
+  // providers still observe one snapshot followed by its callbacks.
+  const index=program[Symbol.for('hex.autoIndex')];
+  const width=index?.stringUsers && program[Symbol.for('hex.standardRefQueries')] &&
+    program[Symbol.for('hex.standardRanges')] && program.symbols?.[Symbol.for('hex.standardRanges')]
+    ? 32768 : 4096;
+  for (let base=0;base<strings.length && base<100000;base+=width) {
+    const block=strings.slice(base,width===4096 ? base+width : Math.min(base+width,100000));
     const addresses=block.map(s=>summaryAddress(s?.addr));
-    for (const [i,s] of block.entries()) {
-      input[1+i*2]=+(addresses[i]!=null);
-      input[2+i*2]=typeof s?.text==='string'?s.text.length:0;
-    }
-    const queries=summaryBatch(14,input,block.length,base);
-    const bulk=program[Symbol.for('hex.autoIndex')]?.stringUsers?.(program,addresses,queries);
-    const hits=bulk ?? [];
-    if (!bulk) for (let k=1;k<=queries[0];++k) {
-      const i=queries[k];
-      const refs=program.functionsReferencing(addresses[i],1n,16);
-      if (!Array.isArray(refs)) continue;
-      for (const [j,ref] of refs.slice(0,16).entries()) {
-        const addr=ref?.addr??ref;
-        hits.push({addr,j,i});
+    const queries=new Uint32Array(1+block.length);
+    for (let first=0;first<block.length;first+=4096) {
+      const n=Math.min(4096,block.length-first);
+      const input=new Uint32Array(1+3*n);
+      for (let i=0;i<n;++i) {
+        const s=block[first+i];
+        input[1+i*2]=+(addresses[first+i]!=null);
+        input[2+i*2]=typeof s?.text==='string'?s.text.length:0;
       }
+      const ids=summaryBatch(14,input,n,base+first,0,n+1);
+      for (let i=1;i<=ids[0];++i) queries[++queries[0]]=first+ids[i];
     }
-    for (let start=0;start<hits.length;start+=32768) {
-      const page=hits.slice(start,start+32768), n=page.length;
+    const bulk=index?.stringUsers?.(program,addresses,queries);
+    function* providerPages() {
+      let hits=[];
+      for (let k=1;k<=queries[0];++k) {
+        const i=queries[k];
+        const refs=program.functionsReferencing(addresses[i],1n,16);
+        if (!Array.isArray(refs)) continue;
+        for (const [j,ref] of refs.slice(0,16).entries()) {
+          const addr=ref?.addr??ref;
+          hits.push({addr,j,i});
+          if (hits.length===32768) {
+            yield hits;
+            hits=[];
+          }
+        }
+      }
+      if (hits.length) yield hits;
+    }
+    for (const page of bulk ?? providerPages()) {
+      const n=page.length;
       const groups=addressRows(page.map(h=>h.addr));
       const users=new Uint32Array(1+3*n);
       for (let i=0;i<n;++i) {

@@ -1326,29 +1326,44 @@ function stringUsers(program,addresses,queries) {
   const order=program._refToOrder();
   const bounds=targetWindows(order[nativeIndex].keys,targets);
   if (!bounds) return null;
-  let count=0;
   for (let i=0;i<bounds.length;i+=2) {
     if (bounds[i]>bounds[i+1] || bounds[i+1]>order.length)
       autoWasmRequired('auto_structure.41','hex_auto_structure');
-    count+=bounds[i+1]-bounds[i];
-    if (count>32768) return null;
+    if (bounds[i+1]-bounds[i]>32768) return null;
   }
-  if (!count) return [];
-  const rows=new Uint32Array(4*count), sites=new BigUint64Array(rows.buffer);
-  let at=0;
-  for (let q=0;q<targets.length;++q) {
-    for (let k=bounds[2*q];k<bounds[2*q+1];++k,++at) {
-      sites[2*at]=program.refFrom[order[k]];
-      rows[4*at+3]=q+1;
+  return stringUserPages(program,order,table,bounds,queries);
+}
+
+// REG-REF-PAGES. Split only between queries so a user cap and its
+// duplicate history always live in one native packet. Release completed
+// packets before packing the next one even on very dense references.
+function* stringUserPages(program,order,table,bounds,queries) {
+  for (let first=0;first<bounds.length;) {
+    let end=first, count=0;
+    while (end<bounds.length) {
+      const size=bounds[end+1]-bounds[end];
+      if (count+size>32768) break;
+      count+=size;
+      end+=2;
     }
+    if (!count) break;
+    const rows=new Uint32Array(4*count), sites=new BigUint64Array(rows.buffer);
+    let at=0;
+    for (let q=first;q<end;q+=2) {
+      for (let k=bounds[q];k<bounds[q+1];++k,++at) {
+        sites[2*at]=program.refFrom[order[k]];
+        rows[4*at+3]=q/2+1;
+      }
+    }
+    queryOwnerTable(table,rows,true);
+    const hits=[];
+    for (let i=0;i<count;++i) {
+      const admitted=rows[4*i+2];
+      if (admitted) hits.push({addr:sites[2*i],j:admitted-1,i:queries[rows[4*i+3]]});
+    }
+    first=end;
+    if (hits.length) yield hits;
   }
-  queryOwnerTable(table,rows,true);
-  const hits=[];
-  for (let i=0;i<count;++i) {
-    const admitted=rows[4*i+2];
-    if (admitted) hits.push({addr:sites[2*i],j:admitted-1,i:queries[rows[4*i+3]]});
-  }
-  return hits;
 }
 
 // REG-REF-SITES (wasm-auto-structure.test.mjs). Only the output objects

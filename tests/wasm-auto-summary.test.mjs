@@ -382,6 +382,16 @@ test('REG-REF-BLOCK: native string groups keep unknown slots, duplicate sites, h
   assert.equal(actual.size,15);
   assert.deepEqual(actual.get(base),['first','second','third']);
   assert.equal(getWasmCallCount('auto_structure.42')-before,1);
+  // REG-REF-PAGES. Crossing a summary page must not resend the full reference index.
+  const pages=[strings[1],...Array(4095).fill(strings[3]),strings[2]];
+  const uploads=getWasmCallCount('auto_structure.41');
+  assert.deepEqual(autoStringsByFunction(program,pages).get(base),['second','third']);
+  assert.equal(getWasmCallCount('auto_structure.41')-uploads,1);
+  const dense=Array(4097).fill(strings[0]);
+  const groups=getWasmCallCount('auto_structure.42');
+  assert.deepEqual(autoStringsByFunction(program,dense).get(base),
+    Array(16).fill('first'));
+  assert.equal(getWasmCallCount('auto_structure.42')-groups,4);
   const seen=[];
   program.functionsReferencing=(addr)=>{seen.push(addr);return [{addr:0n}];};
   assert.deepEqual(autoStringsByFunction(program,strings).get(0n),strings.map(s=>s.text));
