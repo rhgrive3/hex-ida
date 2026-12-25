@@ -117,8 +117,8 @@ function roles(ctx, addrs, patterns, generic, read) {
       input[3 * j] = ids[j];
       input[3 * j + 1] = handles.get(mod);
     }
-    for (const hit of matches(Object.values(patterns), transform(texts, 4)))
-      input[3 * hit.index + 2] |= 1 << hit.id;
+    const roleMasks = matchMasks(Object.values(patterns), transform(texts, 4));
+    for (let j = 0; j < texts.length; ++j) input[3 * j + 2] = roleMasks[j];
     const result = call(input, 2, texts.length, targets.length);
     const labels = Array.from(handles.keys());
     targets.forEach((va, i) => {
@@ -386,7 +386,8 @@ function metadata(unified, rtti, raw, tags) {
       input[p + 1] = names.id(refs[1]?.primaryOwner);
       input[p + 2] = names.id(refs[2]?.primaryOwner);
       for (let j = 0; j < 3; ++j) {
-        input[p + 3 + j] = Number(Number.isInteger(refs[j]?.slotIndex));
+        input[p + 3 + j] = Number(Number.isInteger(refs[j]?.slotIndex)) |
+          (Number(Array.isArray(refs[j]?.sharedOwners)) << 1);
         input[p + 6 + j] = Number(!!refs[j]?.isShared);
       }
       tagRows.push(Array.isArray(x?.tags) ? x.tags : []);
@@ -400,13 +401,63 @@ function metadata(unified, rtti, raw, tags) {
       const record = {
         owner: names.values[out[p + 12]], slot: refs[out[p + 13] - 1]?.slotIndex ?? null,
         shared: !!out[p + 14], write: !!out[p + 9],
-        sharedOwners: refs.find(ref => Array.isArray(ref?.sharedOwners))?.sharedOwners ?? [],
+        sharedOwners: refs[out[p + 10] - 1]?.sharedOwners ?? [],
       };
       records.set(va, record);
       if (out[p + 15]) xrefs.set(va, record);
     }
   }
   return { records, xrefs };
+}
+
+// The program index is columnar. Encode each node once and feed its edge
+// columns directly to the engine. Aliases use the first index of each VA.
+function csrOwners(graph, records, names, trimmed) {
+  const { nodes, edgeSrc, edgeDst } = graph;
+  const n = nodes.length, m = Math.min(edgeSrc.length, edgeDst.length);
+  const result = new Map();
+  if (!n || !m) return result;
+  const aliases = new Map(), columns = new Uint32Array(2 * n);
+  for (let i = 0; i < n; ++i) {
+    const va = nodes[i];
+    if (!aliases.has(va)) aliases.set(va, i);
+    columns[i] = aliases.get(va);
+    columns[n + i] = names.id(trimmed.get(records.get(va)?.owner));
+  }
+  const state = new Uint32Array(10 * n), accepted = [];
+  // REG-AUTO-CSR-OWNERS: 65536 edges plus both full node columns
+  // and 32768 rows would exceed the 4 MiB scratch limit by one word.
+  const width = Math.min(n, 32768), block = Math.min(m, 65535);
+  for (let base = 0; base < m; base += block) {
+    const count = Math.min(block, m - base);
+    const size = 1 + 2 * n + width * 10 + 3 * count;
+    const src = edgeSrc.subarray(base, base + count), dst = edgeDst.subarray(base, base + count);
+    const order = new Uint32Array(count);
+    for (let first = 0; first < n; first += width) {
+      const span = Math.min(width, n - first), head = 1 + 2 * n, start = head + 10 * span;
+      const rows = state.subarray(first * 10, (first + span) * 10);
+      requireAutoBatch('auto_tree.21', 'hex_auto_tree', size * 4, (run, memory, ptr) => {
+        const data = new Uint32Array(memory, ptr, size);
+        data[0] = first;
+        data.set(columns, 1);
+        data.set(rows, head);
+        data.set(src, start);
+        data.set(dst, start + count);
+        data.set(order, start + 2 * count);
+        if (run(ptr, size * 4, 21, n, count, span)) return null;
+        rows.set(data.subarray(head, start));
+        order.set(data.subarray(start + 2 * count, start + 3 * count));
+        return true;
+      });
+    }
+    for (let i = 0; i < count; ++i) if (order[i]) accepted.push(order[i] - 1);
+  }
+  for (const index of accepted) {
+    const p = index * 10, labels = [];
+    for (let j = 0; j < state[p + 1]; ++j) labels.push(names.values[state[p + 2 + j]]);
+    result.set(nodes[index], labels);
+  }
+  return result;
 }
 
 // Carry the caller cap and collected names across arbitrarily many windows.
@@ -418,6 +469,9 @@ function callerOwners(graph, records) {
   const raw = Array.from(new Set(Array.from(records.values(), record => record.owner || '')));
   const labels = transform(raw, 15);
   const trimmed = new Map(raw.map((name, i) => [name, labels[i]]));
+  if (!(graph instanceof Map) && graph.nodes instanceof BigUint64Array && graph.nodes.length <= 262144 &&
+      graph.edgeSrc instanceof Uint32Array && graph.edgeDst instanceof Uint32Array)
+    return csrOwners(graph, records, names, trimmed);
   const keys = new Map(), links = [];
   function flush() {
     if (!links.length) return;
@@ -493,18 +547,104 @@ function readRmw(o, intervals) {
   return result;
 }
 
-function masks(patterns, values) {
-  const texts = Array.from(new Set(values));
-  const lookup = new Map();
-  for (const hit of matches(patterns, texts)) {
-    const key = texts[hit.index];
-    lookup.set(key, (lookup.get(key) || 0) | (1 << hit.id));
+function matchMasks(patterns, texts) {
+  if (texts.length > 65536) {
+    const result = new Uint32Array(texts.length);
+    for (let i = 0; i < texts.length; i += 65536)
+      result.set(matchMasks(patterns, texts.slice(i, i + 65536)), i);
+    return result;
   }
-  return Uint32Array.from(values, value => lookup.get(value) || 0);
+  const hits = matches(patterns, texts);
+  let result = new Uint32Array(texts.length);
+  for (let first = 0; first < hits.length; first += 65536) {
+    const count = Math.min(hits.length - first, 65536);
+    const data = new Uint32Array(result.length + 2 * count);
+    data.set(result);
+    for (let i = 0; i < count; ++i) {
+      const { index, id } = hits[first + i];
+      data[result.length + 2 * i] = index;
+      data[result.length + 2 * i + 1] = id;
+    }
+    result = call(data, 23, result.length, count, 0, result.length);
+  }
+  return result;
+}
+
+function masks(patterns, values, subject = false) {
+  const indices = new Map();
+  for (const text of values) if (!indices.has(text)) indices.set(text, indices.size);
+  const texts = Array.from(indices.keys());
+  const result = matchMasks(patterns, subject ? transform(texts, 5) : texts);
+  return Uint32Array.from(values, value => result[indices.get(value)]);
 }
 
 function subjectMasks(dict, inputs) {
-  return masks(dict.subjects.map(x => x.re), transform(inputs, 5));
+  return masks(dict.subjects.map(x => x.re), inputs, true);
+}
+
+function enqueueFolders(nodes, enqueue) {
+  const batch = [];
+  function flush() {
+    const input = new Uint32Array(batch.length * 2);
+    for (let i = 0; i < batch.length; ++i) {
+      input[2 * i] = SOURCE.indexOf(batch[i]?.source);
+      input[2 * i + 1] = ['root', 'Unclassified'].indexOf(batch[i]?.id) + 1;
+    }
+    const out = call(input, 24, batch.length, 0, 0, batch.length);
+    for (let i = 0; i < batch.length; ++i)
+      if (out[i] && Array.isArray(batch[i]?.functionAddrs)) enqueue(batch[i].functionAddrs);
+    batch.length = 0;
+  }
+  for (const node of nodes.values()) {
+    batch.push(node);
+    if (batch.length === 16384) flush();
+  }
+  if (batch.length) flush();
+}
+
+// One offset per distinct text. The variable-length dictionary and the
+// function spans share a packet. A full row can reference at most 57
+// texts with 13 marker patterns each, plus 12 hints (under 1024 words).
+function semanticEvidence(rows, markers, namespaces, saves, empty) {
+  const data = [0], keys = new Map(), labels = [], types = dictionary();
+  const header = new Uint32Array(32 * rows.length);
+  function label(text) {
+    if (!text) return 0;
+    const prior = keys.get(text);
+    if (prior) return prior;
+    const id = data.length, group = markers.get(text) ?? empty;
+    keys.set(text, id);
+    labels[id] = text;
+    data.push(group.length, types.id(namespaces.get(text)), Number(saves.has(text)));
+    for (const item of group) data.push(types.id(item));
+    return id;
+  }
+  for (let i = 0; i < rows.length; ++i) {
+    const { owner, own, api, hints, pool } = rows[i], p = 32 * i;
+    header[p + 1] = label(owner);
+    header[p + 2] = hints.length;
+    header[p + 3] = own.length;
+    header[p + 4] = api.length;
+    header[p + 5] = pool.length;
+    let pos = header[p] = data.length;
+    data.length += hints.length + own.length + api.length + pool.length;
+    for (const text of hints) data[pos++] = types.id(text);
+    for (const text of own) data[pos++] = label(text);
+    for (const text of api) data[pos++] = label(text);
+    for (const text of pool) data[pos++] = label(text);
+  }
+  const input = new Uint32Array(header.length + data.length);
+  input.set(header);
+  input.set(data, header.length);
+  const out = call(input, 22, rows.length, data.length, 0, header.length);
+  for (let i = 0; i < rows.length; ++i) {
+    const p = i * 32, row = rows[i];
+    row.save = out[p];
+    row.siblings = out[p + 6] ? [] : empty;
+    row.types = out[p + 7] ? [] : empty;
+    for (let j = 0; j < out[p + 6]; ++j) row.siblings.push(labels[out[p + 8 + j]]);
+    for (let j = 0; j < out[p + 7]; ++j) row.types.push(types.values[out[p + 20 + j]]);
+  }
 }
 
 function semantic(o, env) {
@@ -536,11 +676,7 @@ function semantic(o, env) {
     }
   }
   for (const input of [rmw, strings, apis, hints, xrefs, callers]) enqueue(input.keys());
-  if (nodes) for (const node of nodes.values()) {
-    if (node?.id === 'root' || node?.id === 'Unclassified' ||
-        ['unclassified', 'cxx-rtti', 'objc', 'swift'].includes(node?.source)) continue;
-    if (Array.isArray(node?.functionAddrs)) enqueue(node.functionAddrs);
-  }
+  if (nodes) enqueueFolders(nodes, enqueue);
   enqueue(unified.keys());
   enqueue(rtti.keys());
   if (locality) enqueue(locality.keys());
@@ -614,79 +750,69 @@ function semantic(o, env) {
   totals[0] = lazy.length;
   const medium = new Map();
   const empty = view.empty.ownStrings;
-  for (let base = 0; base < all.length; base += 2048) {
-    const addresses = all.slice(base, base + 2048), n = addresses.length;
-    const siblings = selectLabels(addresses.map(va => [strings.get(va) ?? empty,
-      pools.get(records.get(va)?.owner) ?? empty]), 1);
-    const evidence = addresses.map((va, i) => {
-      const owner = records.get(va)?.owner;
-      const own = strings.get(va) ?? empty, api = apis.get(va) ?? empty;
-      const types = [...(hints.get(va) ?? empty), ...(markers.get(owner) ?? empty)];
-      for (const text of own) for (const hit of markers.get(text) ?? empty) types.push(hit);
-      for (const text of api) for (const hit of markers.get(text) ?? empty) types.push(hit);
-      for (const text of siblings[i]) types.push(namespaces.get(text));
-      return { own, api, types, owner, node: folderNodes[base + i] };
-    });
-    const types = selectLabels(evidence.map(x => [[], x.types]), 2);
-    const text = evidence.map(x => x.own.join(' ') + ' ' + x.api.join(' '));
-    const purposes = masks(dict.purposes, text.concat(siblings.map(row => row.join(' '))));
-    const ownMasks = purposes.subarray(0, n), siblingMasks = purposes.subarray(n);
+  for (let base = 0; base < all.length; base += 1024) {
+    const n = Math.min(all.length - base, 1024), rows = [];
+    for (let i = 0; i < n; ++i) {
+      const va = all[base + i], rec = records.get(va), owner = rec?.owner;
+      rows.push({ va, rec, owner, node: folderNodes[base + i], own: strings.get(va) ?? empty,
+        api: apis.get(va) ?? empty, hints: hints.get(va) ?? empty, pool: pools.get(owner) ?? empty,
+        mutation: rmw.get(va), callers: callers.get(va) ?? empty, subject: subjects.get(owner) });
+    }
+    semanticEvidence(rows, markers, namespaces, saves, empty);
+    const text = rows.map(x => x.own.join(' ') + ' ' + x.api.join(' '));
+    const purposes = masks(dict.purposes, text.concat(rows.map(row => row.siblings.join(' '))));
     const subjectsMask = subjectMasks(dict, text);
-    const saveHits = anyMatch(evidence.map(item => item.api), saves);
     const input = new Uint32Array(4 + n * 24);
     input.set(totals);
-    addresses.forEach((va, i) => {
-      const { own, api, owner, node } = evidence[i], rec = records.get(va);
+    for (let i = 0; i < n; ++i) {
+      const { va, rec, own, api, owner, node, types, siblings, mutation, callers, subject, save } = rows[i];
       const local = locality ? locality.has(va) :
         ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
-      const p = 4 + i * 24, mutation = rmw.get(va);
+      const p = 4 + i * 24;
       input[p] = Number(!!owner);
       input[p + 1] = SOURCE.indexOf(node?.source || '');
       input[p + 2] = KIND.indexOf(node?.kind);
       input[p + 3] = Number(local);
       input[p + 4] = own.length;
       input[p + 5] = api.length;
-      input[p + 6] = types[i].length;
+      input[p + 6] = types.length;
       input[p + 7] = Number(rec?.write);
       input[p + 8] = mutation?.count ?? 0;
       input[p + 9] = Number(mutation?.clamped);
-      input[p + 10] = Number(xrefs.has(va) || callers.has(va));
-      input[p + 11] = siblings[i].length;
-      input[p + 12] = siblingMasks[i];
-      input[p + 13] = ownMasks[i];
-      input[p + 14] = subjects.get(owner)?.mask ?? subjectsMask[i];
+      input[p + 10] = Number(xrefs.has(va)) | (Number(!!callers.length) << 1);
+      input[p + 11] = siblings.length;
+      input[p + 12] = purposes[n + i];
+      input[p + 13] = purposes[i];
+      input[p + 14] = subject?.mask ?? subjectsMask[i];
       input[p + 15] = Number(!!roles.get(node?.fullPath));
-      input[p + 20] = saveHits[i];
+      input[p + 20] = save;
       input[p + 23] = Number(rec?.shared);
-    });
+    }
     const out = call(input, 9, n);
     totals.set(out.subarray(0, 4));
-    addresses.forEach((va, i) => {
+    for (let i = 0; i < n; ++i) {
       const p = 4 + i * 24;
-      const { own, api, owner, node } = evidence[i], rec = records.get(va);
+      const { va, rec, own, api, owner, node, types, siblings, mutation, callers: callerOwners } = rows[i];
       const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][out[p + 16]];
-      const actions = [dict.actions[out[p + 17]], dict.actions[out[p + 18]]].filter(Boolean);
-      let subject = dict.subjects[out[p + 21] - 1] ?? dict.data;
-      if (out[p + 19] === 2) subject = roles.get(path);
-      else if (out[p + 19] === 1 && !out[p + 21]) {
-        const raw = subjects.get(owner)?.raw;
-        if (raw) subject = { ja: raw, en: view.identifier(raw) };
-      }
-      const write = !!out[p + 20], callerOwners = callers.get(va) ?? empty;
-      const noEvidence = !own.length && !api.length && !write && !types[i].length &&
-        !siblings[i].length && !callerOwners.length;
-      const details = noEvidence ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings[i],
-        cryptoTypes: types[i], writesGlobalSingleton: write, callerOwners };
-      const key = noEvidence && owner && confidence === 'medium' ? owner : null;
-      let naming = key && medium.get(key);
+      const write = !!out[p + 20], mode = out[p + 10];
+      const details = mode ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings,
+        cryptoTypes: types, writesGlobalSingleton: write, callerOwners };
+      let naming = mode === 2 && medium.get(owner);
       if (!naming) {
-        naming = view.format(subject, actions, confidence, owner, path, own, siblings[i],
-          api, types[i], write, rmw.get(va), callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
-        if (key) medium.set(key, naming);
+        const actions = [dict.actions[out[p + 17]], dict.actions[out[p + 18]]].filter(Boolean);
+        let subject = dict.subjects[out[p + 21] - 1] ?? dict.data;
+        if (out[p + 19] === 2) subject = roles.get(path);
+        else if (out[p + 19] === 1 && !out[p + 21]) {
+          const raw = rows[i].subject?.raw;
+          if (raw) subject = { ja: raw, en: view.identifier(raw) };
+        }
+        naming = view.format(subject, actions, confidence, owner, path, own, siblings,
+          api, types, write, mutation, callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
+        if (mode === 2) medium.set(owner, naming);
       }
       const slot = out[p + 22] ? null : rec?.slot ?? null;
       byFunction._superSet(va, new view.Card(va, owner ?? null, path, slot, details, naming));
-    });
+    }
   }
   if (lazy.length) byFunction._unclassifiedAddrs = lazy;
   return { byFunction, stats: {

@@ -507,14 +507,18 @@ bool metadata(U* p,U words,U n) {
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     r.keep=r.write || (r.xref && (!r.known || r.shared[2]) &&
-      ((!r.owner[0] && !r.owner[1] && r.owner[2]) || (!r.slot[0] && !r.slot[1] && r.slot[2]) ||
+      ((!r.owner[0] && !r.owner[1] && r.owner[2]) || (!(r.slot[0]&1) && !(r.slot[1]&1) && (r.slot[2]&1)) ||
        (!r.shared[0] && !r.shared[1] && r.shared[2])));
+    // Shared-owner list precedence is independent of slot availability.
+    U list=0;
+    for (U j=0;j<3;++j) if (!list && (r.slot[j]&2)) list=j+1;
     r.name=r.slot_src=r.multi=0;
     for (U j=0;j<(r.keep?3u:2u);++j) {
       if (!r.name) r.name=r.owner[j];
-      if (!r.slot_src && r.slot[j]) r.slot_src=j+1;
+      if (!r.slot_src && (r.slot[j]&1)) r.slot_src=j+1;
       if (r.shared[j]) r.multi=1;
     }
+    r.known=list;
   }
   return true;
 }
@@ -541,6 +545,10 @@ bool decide(U* p,U words,U n) {
       !proof && !r.direct && !r.shared;
     r.subject_source=r.owner ? 1 : r.folder ? 2 : 3;
     r.subject_id=r.subject ? U(__builtin_ctz(r.subject))+1 : 0;
+    // Return a presentation hint in the consumed direct-evidence word.
+    // A caller is evidence even when it cannot raise confidence.
+    const bool empty=!proof && !r.sibling && !(r.direct&2);
+    r.direct=!empty?0:r.owner && r.confidence==1?2:1;
     r.first=r.second=0;
     if (!r.confidence) continue;
     U mask=first && !proof && r.sibling ? r.sibling_mask : r.own_mask;
@@ -610,6 +618,115 @@ bool caller_owners(U* p,U words,U groups,U n) {
     while (j<row[1] && row[j+2]!=name) ++j;
     if (!row[1]) edges[2*i+1]=1;
     if (j==row[1]) row[2+row[1]++]=name;
+  }
+  return true;
+}
+
+// REG-AUTO-CSR-OWNERS (tests/wasm-auto-tree.test.mjs): an unnamed
+// caller still consumes one of the first 32 edges. Preserve the first
+// accepted edge across destination windows, even for aliased node VAs.
+bool csr_owners(U* p,U words,U nodes,U edges,U width) {
+  if (!width || words<1 || nodes>(words-1)/2) return false;
+  const U first=p[0], header=1+2*nodes;
+  if (first>=nodes || width>nodes-first || width>(words-header)/10) return false;
+  const U columns=header+10*width;
+  if (edges>(words-columns)/3) return false;
+  const U* alias=p+1;
+  const U* labels=alias+nodes;
+  auto* src=p+columns;
+  auto* dst=src+edges;
+  auto* order=dst+edges;
+  for (U i=0;i<edges;++i) {
+    if (src[i]>=nodes || dst[i]>=nodes) continue;
+    const U from=alias[src[i]], to=alias[dst[i]];
+    if (from>=nodes || to>=nodes) return false;
+    if (from==to || to<first || to-first>=width) continue;
+    auto* row=p+header+10*(to-first);
+    if (row[0]>32 || row[1]>8 || row[1]>row[0]) return false;
+    if (row[0]==32) continue;
+    ++row[0];
+    const U label=labels[from];
+    if (!label || row[1]==8) continue;
+    U j=0;
+    while (j<row[1] && row[2+j]!=label) ++j;
+    if (!row[1]) order[i]=to+1;
+    if (j==row[1]) row[2+row[1]++]=label;
+  }
+  return true;
+}
+
+// Per function: dictionary offsets for the owner, hints, own strings,
+// APIs and class pool. Only direct labels contribute all matches. A
+// sibling contributes its namespace alone, after own-string exclusion.
+struct Evidence {
+  U start, owner, hints, strings, apis, pool;
+  U siblings, types, sibling[12], type[12];
+};
+static_assert(sizeof(Evidence)==32*sizeof(U));
+bool evidence(U* p,U words,U n,U units) {
+  if (n>words/32 || units>words-32*n) return false;
+  auto* rows=reinterpret_cast<Evidence*>(p);
+  const U* data=p+32*n;
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (r.hints>12 || r.strings>16 || r.apis>16 || r.pool>24 ||
+        r.start>units || r.hints+r.strings+r.apis+r.pool>units-r.start) return false;
+    const auto* hints=data+r.start;
+    const auto* own=hints+r.hints;
+    const auto* pool=own+r.strings+r.apis;
+    r.siblings=r.types=0;
+    auto add=[&](U label) {
+      if (!label || r.types==12) return;
+      for (U k=0;k<r.types;++k) if (r.type[k]==label) return;
+      r.type[r.types++]=label;
+    };
+    for (U j=0;j<r.hints;++j) add(hints[j]);
+    bool save=false;
+    for (U j=0;j<=r.strings+r.apis;++j) {
+      const U id=j?own[j-1]:r.owner;
+      if (!id) continue;
+      if (id>units || units-id<3 || data[id]>13 || data[id]>units-id-3) return false;
+      if (j>r.strings && data[id+2]) save=true;
+      for (U k=0;k<data[id];++k) add(data[id+3+k]);
+    }
+    for (U j=0;j<r.pool && r.siblings<12;++j) {
+      const U id=pool[j];
+      if (!id) continue;
+      if (id>units || units-id<3) return false;
+      U k=0;
+      while (k<r.strings && own[k]!=id) ++k;
+      if (k<r.strings) continue;
+      k=0;
+      while (k<r.siblings && r.sibling[k]!=id) ++k;
+      if (k<r.siblings) continue;
+      r.sibling[r.siblings++]=id;
+      add(data[id+1]);
+    }
+    r.start=save;
+  }
+  return true;
+}
+
+// Sparse lexicon hits can straddle scan windows. Accumulate in the
+// existing output column so repeated matches never cancel one another.
+bool match_masks(U* p,U words,U n,U hits) {
+  if (n>words || hits>(words-n)/2) return false;
+  const U* pairs=p+n;
+  for (U i=0;i<hits;++i) {
+    const U key=pairs[2*i], id=pairs[2*i+1];
+    if (key>=n || id>=32) return false;
+    p[key]|=1u<<id;
+  }
+  return true;
+}
+
+// The first scoring layer admits role, path and helper folders. Class
+// sources and unclassified addresses enter through their own queues.
+bool folder_queue(U* p,U words,U n) {
+  if (n>words/2) return false;
+  for (U i=0;i<n;++i) {
+    const U source=p[2*i], special=p[2*i+1];
+    p[i]=!special && !(source>=1 && source<=3) && source!=7;
   }
   return true;
 }
@@ -806,6 +923,10 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 18: ok=preference(ptr,words,n,m,flags); break;
     case 19: ok=merge_names(ptr,words,n,m,flags); break;
     case 20: ok=csr_vote(ptr,words,n,m,flags); break;
+    case 21: ok=csr_owners(ptr,words,n,m,flags); break;
+    case 22: ok=evidence(ptr,words,n,m); break;
+    case 23: ok=match_masks(ptr,words,n,m); break;
+    case 24: ok=folder_queue(ptr,words,n); break;
   }
   return ok ? 0 : -1;
 }

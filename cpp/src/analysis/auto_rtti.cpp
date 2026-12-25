@@ -44,6 +44,8 @@ int32_t hex_auto_vtable_refs(uint8_t* block,U bytes,A va,U n,U v,U capacity,U le
 extern "C" HEX_WASM_EXPORT("hex_auto_vtable_ranges")
 int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U tables) {
   if(!valid(block,bytes) || n>262144 || bytes!=32*n || !__builtin_isfinite(va)) return -1;
+  const bool plan=tables==2;
+  if(plan) tables=0;
   auto* rows=reinterpret_cast<Range*>(block);
   auto* ids=reinterpret_cast<U*>(rows+n);
   auto* tmp=ids+n;
@@ -82,7 +84,49 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
     }
     ids[used++]=id;
   }
-  return used;
+  if(!plan) return used;
+  // REG-RTTI-RANGE-PLAN (tests/wasm-rtti-xref-pipeline.test.mjs):
+  // two overlapping 160 KiB functions fit a 256 KiB byte window but
+  // require separate hit buffers. Limit both extent and summed lengths.
+  // Gather into the discarded known/id pairs first so a permutation
+  // never overwrites a source interval that has not yet been read.
+  constexpr U limit=256*1024;
+  for(U i=0;i<used;++i) {
+    const auto& source=rows[ids[i]];
+    if(!(source.start>=0 && source.end<=length && source.end>=source.start+4)) return -1;
+    rows[i].known=U(source.start);
+    rows[i].id=U(source.end);
+  }
+  auto* spans=reinterpret_cast<U*>(block);
+  for(U i=0;i<used;++i) {
+    const U pair[]={rows[i].known,rows[i].id};
+    __builtin_memcpy(spans+2*i,pair,sizeof(pair));
+  }
+  auto* batches=spans+2*used;
+  U groups=0;
+  for(U i=0;i<used;) {
+    const U start=spans[2*i];
+    U end=spans[2*i+1], total=end-start, last=i+1;
+    if(total<=limit) while(last<used) {
+      const U a=spans[2*last], b=spans[2*last+1];
+      if(b-start>limit || b-a>limit-total) break;
+      total+=b-a;
+      if(b>end) end=b;
+      ++last;
+    }
+    auto* group=batches+4*groups++;
+    group[0]=last;
+    group[1]=start;
+    group[2]=end;
+    group[3]=total>limit?limit/4:(total+3)/4;
+    for(;i<last;++i) {
+      spans[2*i]-=start;
+      spans[2*i+1]-=start;
+    }
+  }
+  if(n) tmp[0]=groups;
+  // Distinguish a plan from an older engine's plain id list.
+  return 0x40000000|used;
 }
 
 // A constructor belongs to a class derived from every other class it

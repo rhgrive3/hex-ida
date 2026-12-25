@@ -157,15 +157,18 @@ test('WASM semantic cards preserve source precedence, class pools, confidence an
   const data = { functions, textVa: base, cxxRtti: { byFunction }, stringsByFunc, apisByFunc,
     callgraph: { nodes: functions.map(x => x.start), edgeSrc: sources, edgeDst: destinations },
     xrefLinks: { byFunction: xrefs }, rmw: { hits } };
+  const masks = getWasmCallCount('auto_tree.23'), folders = getWasmCallCount('auto_tree.24');
   const virtualTree = checkTree(data);
   for (const maxFunctions of [10, 200, 500, 1000]) checkNames({ ...data, virtualTree, maxFunctions });
   checkNames({ ...data, virtualTree: null, rmw: null });
+  assert.ok(getWasmCallCount('auto_tree.23') > masks);
+  assert.ok(getWasmCallCount('auto_tree.24') > folders);
 });
 
 test('WASM tree rejects malformed records and cannot run automatically in JS mode', () => {
   const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
   try {
-    for (let op = 1; op <= 20; ++op) {
+    for (let op = 1; op <= 24; ++op) {
       assert.equal(ex.hex_auto_tree(ptr, 4, op, 0xffffffff, 0xffffffff, 0), -1);
       assert.equal(ex.hex_auto_tree(ptr + 1, 16, op, 0, 0, 0), -1);
     }
@@ -327,4 +330,75 @@ test('WASM tree merges UTF-16 names across windows and compacts only shared owne
     if (saved == null) delete globalThis.HEX_ENGINE;
     else globalThis.HEX_ENGINE = saved;
   }
+});
+
+test('REG-AUTO-CSR-OWNERS: full index preserves first accepted edge, cap, aliases and order across packets', () => {
+  const nodes = BigUint64Array.from({ length: 262144 }, (_, i) => base + BigInt(i));
+  const edgeSrc = new Uint32Array(65540), edgeDst = new Uint32Array(65540);
+  const byFunction = new Map(Array.from(nodes.slice(0, 10), (va, i) => [va, { primaryOwner: 'Owner' + i }]));
+  const input = { cxxRtti: { byFunction }, callgraph: { nodes, edgeSrc, edgeDst }, maxFunctions: 3 };
+  edgeSrc.fill(11, 0, 32);
+  edgeDst.fill(13, 0, 32); // the next named edge is too late
+  edgeSrc[32] = 0xffffffff;
+  edgeDst[33] = 0xffffffff;
+  edgeDst[34] = 13;
+  edgeDst[35] = 262143;
+  edgeDst[36] = 12;
+  for (let i = 0; i < 10; ++i) {
+    edgeSrc[65530 + i] = i;
+    edgeDst[65530 + i] = 262143;
+  }
+  const before = getWasmCallCount('auto_tree.21');
+  const actual = checkNames(input);
+  assert.ok(getWasmCallCount('auto_tree.21') >= before + 16);
+  assert.deepEqual([...actual.byFunction.keys()], [nodes[262143], nodes[12], nodes[0]]);
+  assert.deepEqual(actual.byFunction.get(nodes[262143]).evidence.callerOwners,
+    Array.from({ length: 8 }, (_, i) => 'Owner' + i));
+  nodes[262143] = nodes[12];
+  const aliased = buildSemanticNames({ ...input, ...wasm });
+  assert.deepEqual([...aliased.byFunction.keys()], [nodes[12], nodes[0], nodes[1]]);
+  assert.deepEqual(aliased.byFunction.get(nodes[12]).evidence.callerOwners,
+    actual.byFunction.get(base + 262143n).evidence.callerOwners);
+});
+
+test('REG-AUTO-TREE-EVIDENCE: direct and namespace-only sibling markers preserve stable type order', () => {
+  const byFunction = new Map([base, base + 1n].map(va => [va, { primaryOwner: 'Game::Box' }]));
+  const stringsByFunc = new Map([[base, ['AES', 'Crypto::Own']], [base + 1n, ['AES', 'Crypto::Other SHA-512']]]);
+  const apisByFunc = new Map([[base, ['fwrite', 'CC_SHA256']]]);
+  const cryptoHints = [{ fnVa: base, type: 'hint' }, { fnVa: base, type: 'AES' }];
+  const before = getWasmCallCount('auto_tree.22');
+  const actual = checkNames({ cxxRtti: { byFunction }, stringsByFunc, apisByFunc, cryptoHints });
+  assert.ok(getWasmCallCount('auto_tree.22') > before);
+  const { evidence } = actual.byFunction.get(base);
+  assert.deepEqual(evidence.siblingStrings, ['Crypto::Other SHA-512']);
+  assert.deepEqual(evidence.cryptoTypes, ['hint', 'AES', 'Crypto::Own', 'SHA-256', 'Crypto::Other']);
+  assert.equal(evidence.writesGlobalSingleton, true);
+});
+
+test('REG-AUTO-TREE-EVIDENCE: reject forged caller counts and marker spans', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 64);
+    data.fill(0);
+    data.set([1, 0, 1, 3, 4, 32, 9], 0);
+    data.set([0, 1], 15);
+    assert.equal(ex.hex_auto_tree(ptr, 72, 21, 2, 1, 1), -1);
+    data[6] = 8;
+    assert.equal(ex.hex_auto_tree(ptr, 68, 21, 2, 1, 1), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 72, 21, 2, 1, 1), 0);
+    data.fill(0);
+    data[1] = 1;
+    data[33] = 2;
+    assert.equal(ex.hex_auto_tree(ptr, 148, 22, 1, 5, 0), -1);
+    data[33] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, 148, 22, 1, 5, 0), 0);
+    data[0] = 0xffffffff;
+    assert.equal(ex.hex_auto_tree(ptr, 148, 22, 1, 5, 0), -1);
+    data.set([1, 0, 31, 0, 31]);
+    assert.equal(ex.hex_auto_tree(ptr, 20, 23, 1, 2, 0), 0);
+    assert.equal(data[0], 0x80000001);
+    data[2] = 32;
+    assert.equal(ex.hex_auto_tree(ptr, 20, 23, 1, 2, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 20, 24, 3, 0, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
 });

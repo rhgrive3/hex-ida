@@ -52,7 +52,7 @@ export function nativeOwners(bases, mode, emit) {
 
 function orderRows(rows,va,len,tables) {
   const n = rows.length;
-  if (!n) return [];
+  if (!n) return tables ? [] : { ids: new Uint32Array(), batches: new Uint32Array() };
   const size = 32*n;
   const input = new Float64Array(3*n);
   rows.forEach((row,i) => {
@@ -64,10 +64,16 @@ function orderRows(rows,va,len,tables) {
   rows.forEach((row,i) => { flags[6*i+4]=+!!row.known; });
   return requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_ranges',size,(run,buffer,ptr) => {
     new Uint32Array(buffer,ptr,6*n).set(flags);
-    const count = run(ptr,size,n,va,len,+tables);
+    const count = run(ptr,size,n,va,len,tables ? 1 : 2) - (tables ? 0 : 0x40000000);
     if (count<0 || count>n) return null;
-    const out = new Float64Array(buffer,ptr,3*n);
     const ids = new Uint32Array(buffer,ptr+24*n,count);
+    if (!tables) {
+      const groups = new Uint32Array(buffer,ptr+28*n,1)[0];
+      if (groups>count || (!groups && count)) return null;
+      const plan = new Uint32Array(buffer,ptr,2*count+4*groups).slice();
+      return { ids:ids.slice(), spans:plan.subarray(0,2*count), batches:plan.subarray(2*count) };
+    }
+    const out = new Float64Array(buffer,ptr,3*n);
     return Array.from(ids,id => ({id,start:out[3*id],end:out[3*id+1]}));
   });
 }
@@ -102,7 +108,7 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
   const limit = 256*1024;
   let state = new BigUint64Array(33);
   const hits = new Map();
-  function scan(first,last,lo,hi,capacity) {
+  function scan(first,last,lo,hi,capacity,split) {
     const n = last-first, v = addresses.length, length = hi-lo;
     const size = (33+n+v+capacity)*8+length;
     const va = textVa+BigInt(lo);
@@ -111,10 +117,8 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
       words.set(state);
       words.set(addresses,33);
       const spans = new Uint32Array(buffer,ptr+8*(33+v),2*n);
-      for (let i=first;i<last;++i) {
-        spans[(i-first)*2]=Math.max(lo,ranges[i].start)-lo;
-        spans[(i-first)*2+1]=Math.min(hi,ranges[i].end)-lo;
-      }
+      if (split) { spans[0]=0; spans[1]=length; }
+      else spans.set(ranges.spans.subarray(first*2,last*2));
       new Uint8Array(buffer,ptr+size-length,length).set(codeBytes.subarray(lo,hi));
       const used = run(ptr,size,va,n,v,capacity,length);
       if (used<0 || used>capacity) return null;
@@ -122,37 +126,26 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
       return new Uint32Array(buffer,ptr+8*(33+v+n),used*2).slice();
     });
     for (let i=0;i<pairs.length;i+=2) {
-      const fn = functions[ranges[first+pairs[i]].id].start;
+      const fn = functions[ranges.ids[first+pairs[i]]].start;
       if (!hits.has(fn)) hits.set(fn,[]);
       const group = tableClasses[pairs[i+1]];
       if (Array.isArray(group)) for (const id of group) hits.get(fn).push(id);
       else hits.get(fn).push(group);
     }
   }
-  for (let i=0;i<ranges.length;) {
-    const lo = ranges[i].start;
-    let hi = ranges[i].end, total = hi-lo;
+  const batches = ranges.batches;
+  for (let p=0,first=0;p<batches.length;p+=4) {
+    const last=batches[p], lo=batches[p+1], hi=batches[p+2], capacity=batches[p+3];
     state.fill(0n);
-    if (total>limit) {
-      for (let offset=lo;offset<hi;offset+=limit) scan(i,i+1,offset,Math.min(hi,offset+limit),limit/4);
-      ++i;
-    } else {
-      let last = i+1;
-      while (last<ranges.length && ranges[last].end-lo<=limit &&
-        total+ranges[last].end-ranges[last].start<=limit) {
-        total+=ranges[last].end-ranges[last].start;
-        hi=Math.max(hi,ranges[last].end);
-        ++last;
-      }
-      scan(i,last,lo,hi,Math.ceil(total/4));
-      i=last;
-    }
+    for (let offset=lo;offset<hi;offset+=limit)
+      scan(first,last,offset,Math.min(hi,offset+limit),capacity,hi-lo>limit);
+    first=last;
   }
   for (const [fn,ids] of hits) owners.add(fn,ids.length,put => {
     for (const id of ids) put(id,0,0);
   });
   owners.flush();
-  return {addedByFunction,stats:{scannedFunctions:ranges.length,resolvedUnique,resolvedShared,elapsedMs:0}};
+  return {addedByFunction,stats:{scannedFunctions:ranges.ids.length,resolvedUnique,resolvedShared,elapsedMs:0}};
 }
 
 export function slotReader(entries,headers,types,numericHeaders,numericTypes,image,lo,hi,format,pac,max) {
