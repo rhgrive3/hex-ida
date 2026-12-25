@@ -612,6 +612,11 @@ struct ClassFacts {
 struct MemberFacts {
   U source,type,name,prop,get,set,hit,prop_hit,output,fit,strength,getter,setter;
 };
+// REG-AUTO-MEMBER-POOL (tests/wasm-auto-rank.test.mjs). One
+// spelling can be reused by both the ivar and the property. Keep a
+// separate row for each link, even if both share a vocabulary mask.
+struct MemberLink { U source,type,name,prop,get,set,reserved; };
+struct MemberMask { U matched,strong,exact; };
 struct MethodFacts { U name,defined,hit; };
 struct Strings {
   const U* offsets;
@@ -689,12 +694,30 @@ int32_t hex_auto_rank_types(uint8_t* block,U bytes) {
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_fields")
 int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U want,U categories) {
   if(!valid(block,bytes) || nc>65536 || ni>140000 || nm>500000 || nt>500000 || !nt || (bytes&1)) return -1;
-  const U fixed=nc*sizeof(ClassFacts)+ni*sizeof(MemberFacts)+nm*sizeof(MethodFacts)+(nt+1)*4;
+  const bool pooled=goal&0x00400000;
+  U fixed=nc*sizeof(ClassFacts)+ni*(pooled?sizeof(MemberLink):sizeof(MemberFacts))
+    +nm*sizeof(MethodFacts)+(nt+1)*4;
   if(fixed>bytes) return -1;
   auto* classes=reinterpret_cast<ClassFacts*>(block);
   auto* fields=reinterpret_cast<MemberFacts*>(classes+nc);
-  auto* methods=reinterpret_cast<MethodFacts*>(fields+ni);
+  auto* links=reinterpret_cast<MemberLink*>(classes+nc);
+  auto* methods=pooled ? reinterpret_cast<MethodFacts*>(links+ni) : reinterpret_cast<MethodFacts*>(fields+ni);
   auto* offsets=reinterpret_cast<U*>(methods+nm);
+  // ID zero denotes the empty spelling. Other member names occupy the
+  // first dictionary entries, followed by method-only spellings.
+  const MemberMask* masks=nullptr;
+  U members=0;
+  if(pooled) {
+    if(!(goal&0x00800000)) return -1;
+    // Both offsets of the empty name are zero. Reuse the first slot
+    // for the mask count so even two distinct names per member fit.
+    members=offsets[0];
+    if(members>=nt || members>(bytes-fixed)/sizeof(MemberMask)) return -1;
+    fixed+=members*sizeof(MemberMask);
+    offsets[0]=0;
+    if(offsets[1]!=0) return -1;
+    masks=reinterpret_cast<MemberMask*>(offsets+nt+1);
+  }
   for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>(bytes-fixed)/2) return -1;
   Strings names{offsets,reinterpret_cast<char16_t*>(block+fixed),nt};
   // REG-AUTO-FIELD-COLUMNS (tests/wasm-auto-rank.test.mjs). Selector
@@ -704,7 +727,7 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
   const bool compact=goal&0x00800000;
   if(column>31 || (compact && !column)) return -1;
   const U mask=column ? 1u<<(column-1) : ~0u;
-  goal&=0x007fffff;
+  goal&=0x003fffff;
   // REG-AUTO-FIELD-MASKS (tests/wasm-auto-rank.test.mjs). Project both
   // vocabulary columns at once, then compact accepted records in place.
   // The output cursor can never overtake the currently consumed member.
@@ -722,8 +745,18 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     cls.category_hit=!cxx && (cls.category&categories);
     for(U j=0;j<cls.methods && j<120;++j) if(methods[method+j].hit&mask) ++cls.selectors;
     for(U j=0;j<cls.members;++j) {
-      auto& v=fields[base+j];
-      if(compact) {
+      MemberFacts local{};
+      auto& v=pooled?local:fields[base+j];
+      if(pooled) {
+        const auto& in=links[base+j];
+        if(in.name>members || in.prop>members || in.get>=nt || in.set>=nt) return -1;
+        const auto hit=[&](U id) -> U {
+          if(!id) return 0;
+          const auto& m=masks[id-1];
+          return project(m.matched,m.strong,m.exact);
+        };
+        local={in.source,in.type,in.name,in.prop,in.get,in.set,hit(in.name),hit(in.prop),0,0,0,0,0};
+      } else if(compact) {
         v.hit=project(v.hit,v.prop_hit,v.output);
         v.prop_hit=project(v.fit,v.strength,v.getter);
       }
@@ -744,7 +777,9 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
       const U strength=v.hit?v.hit:v.prop_hit;
       v.strength=strength?((strength&0x10000)?3:strength>=6000?2:1):0;
       find_accessors(v,methods+method,cls.methods,names);
-      if(compact) {
+      if(pooled) {
+        links[accepted++]={ci,j,v.output,v.fit,v.strength,v.getter,v.setter};
+      } else if(compact) {
         v.source=ci;
         v.type=j;
         fields[accepted++]=v;
@@ -755,7 +790,7 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
   }
   if(base!=ni || method!=nm) return -1;
   // The marker distinguishes an empty result from an older scalar engine.
-  return static_cast<int32_t>(compact ? (accepted<<8)|128|column : column);
+  return static_cast<int32_t>(compact ? (accepted<<8)|(pooled?192:128)|column : column);
 }
 
 namespace {
@@ -811,6 +846,28 @@ int32_t owner_rows(U* data,U bytes,U count) {
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_class_refs")
 int32_t hex_auto_rank_class_refs(uint8_t* block,U bytes,U count) {
   if(!valid(block,bytes)) return -1;
+  // REG-AUTO-RANK-LINKS (tests/wasm-auto-rank.test.mjs). Preserve
+  // first encounter order across transfer boundaries. A carry is either
+  // absent or a one-based link to a later page. Never create a cycle.
+  if((count>>27)==1) {
+    count&=0x07ffffffu;
+    if(!count || bytes<12) return -1;
+    auto* data=reinterpret_cast<U*>(block);
+    const U first=data[0], total=data[1], keys=data[2];
+    if(!keys || first>total || count>total-first || (3ull+count+keys)*4!=bytes) return -1;
+    auto* next=data+3;
+    auto* heads=next+count;
+    for(U k=0;k<keys;++k) {
+      if(heads[k] && (heads[k]<=first+count || heads[k]>total)) return -1;
+    }
+    for(U i=count;i;--i) {
+      const U key=next[i-1];
+      if(key>=keys) return -1;
+      next[i-1]=heads[key];
+      heads[key]=first+i;
+    }
+    return static_cast<int32_t>(count);
+  }
   // Sparse display matches refer to method rows, including repeated
   // slots. The prefix is the cumulative count across transport pages.
   if((count>>28)==1) {
