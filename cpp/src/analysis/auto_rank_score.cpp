@@ -638,6 +638,13 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
   auto* offsets=reinterpret_cast<U*>(methods+nm);
   for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>(bytes-fixed)/2) return -1;
   Strings names{offsets,reinterpret_cast<char16_t*>(block+fixed),nt};
+  // REG-AUTO-FIELD-COLUMNS (tests/wasm-auto-rank.test.mjs). Selector
+  // matches span all preset goals. The high byte is the requested column
+  // plus one. Zero retains the scalar wire format.
+  const U column=goal>>24;
+  if(column>31) return -1;
+  const U mask=column ? 1u<<(column-1) : ~0u;
+  goal&=0x00ffffff;
   U base=0,method=0;
   for(U ci=0;ci<nc;++ci) {
     auto& cls=classes[ci];
@@ -646,7 +653,7 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     cls.siblings=cls.selectors=0;
     cls.conflict=conflicts(goal,cls.vendor);
     cls.category_hit=!cxx && (cls.category&categories);
-    for(U j=0;j<cls.methods && j<120;++j) if(methods[method+j].hit) ++cls.selectors;
+    for(U j=0;j<cls.methods && j<120;++j) if(methods[method+j].hit&mask) ++cls.selectors;
     for(U j=0;j<cls.members;++j) {
       auto& v=fields[base+j];
       if(cxx && (v.source&Anonymous)) v.hit=0;
@@ -670,7 +677,7 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     base+=cls.members;
     method+=cls.methods;
   }
-  return base==ni && method==nm?0:-1;
+  return base==ni && method==nm?static_cast<int32_t>(column):-1;
 }
 
 // Stable top 120 string-to-class lookups, in score order rather than the

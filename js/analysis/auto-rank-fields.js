@@ -1,12 +1,13 @@
 // @ts-check
 import { autoVendorBatch, vendorsOf } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
-import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { fits, typeCode } from './auto-rank-lookup.js';
 import { encodeVendor } from './auto-rank-run.js';
 import { goalFlags } from './auto-rank-score.js';
 
 const vendorCache = new WeakMap();
+const columnCache = new WeakMap();
 const categoryIds = ['battle','character','purchase','item','gacha','login','ads','save','network','ranking','anticheat'];
 function category(value) {
   const i = categoryIds.indexOf(value);
@@ -43,20 +44,112 @@ function nameMatch(iv, nameHit, propHit, strength) {
   };
 }
 
+// REG-AUTO-FIELD-COLUMNS (tests/wasm-auto-rank.test.mjs). Only the UTF-16
+// pool, selector matches, definition bits and string IDs are reusable. A
+// selector can change in place between goals, including losing its address.
+// Compare the actual serialized inputs and read every other fact afresh.
+function sameColumns(batch, classes, begin, end) {
+  if (!batch || batch.end !== end) return false;
+  const {words, texts, methodStart} = batch;
+  let ivAt=(end-begin)*10, methodAt=methodStart;
+  for (let i=begin; i<end; ++i) {
+    const {methods,ivars}=classes[i];
+    const at=(i-begin)*10;
+    if ((ivars?.length || 0)!==words[at] || (methods?.length || 0)!==words[at+1]) return false;
+    for (const m of methods || []) {
+      if ((m.sel || '')!==texts[words[methodAt]] || +(m.addr!=null)!==words[methodAt+1]) return false;
+      methodAt+=3;
+    }
+    for (const iv of ivars || []) {
+      const p=iv.property;
+      if ((iv.name || '')!==texts[words[ivAt+2]] || (p?.name || '')!==texts[words[ivAt+3]] ||
+          (p?.getter || '')!==texts[words[ivAt+4]] || (p?.setter || '')!==texts[words[ivAt+5]]) return false;
+      ivAt+=13;
+    }
+  }
+  return true;
+}
+
+function prepareColumns(classes, begin, end, lookup) {
+  let cache=columnCache.get(lookup.investigation);
+  if (!cache) {
+    cache={batches:new Map(),bytes:0};
+    columnCache.set(lookup.investigation,cache);
+  }
+  const saved=cache.batches.get(begin);
+  if (sameColumns(saved,classes,begin,end)) return saved;
+  const pool=new Map(), offsets=[0], selectors=new Set(), members=new Set();
+  function intern(value) {
+    if (!value) value='';
+    if (pool.has(value)) return;
+    pool.set(value,pool.size);
+    offsets.push(offsets.at(-1)+value.length);
+  }
+  intern('');
+  let ni=0, nm=0;
+  for (let i=begin;i<end;++i) {
+    for (const m of classes[i].methods || []) {
+      ++nm;
+      intern(m.sel);
+      selectors.add(m.sel);
+    }
+    for (const iv of classes[i].ivars || []) {
+      ++ni;
+      const p=iv.property;
+      intern(iv.name); intern(p?.name); intern(p?.getter); intern(p?.setter);
+      members.add(iv.name);
+      if (p) members.add(p.name);
+    }
+  }
+  const methodStart=(end-begin)*10+ni*13, columns=methodStart+nm*3+offsets.length;
+  const bytes=columns*4+offsets.at(-1)*2;
+  if (!Number.isSafeInteger(bytes) || bytes>8*1024*1024) autoWasmRequired('auto_rank_fields','size');
+  lookup.preload([],selectors,members);
+  const wire=new Uint8Array(bytes), words=new Uint32Array(wire.buffer,0,columns);
+  const chars=new Uint16Array(wire.buffer,columns*4);
+  const texts=Array.from(pool.keys());
+  for (const [text,id] of pool) for (let i=0;i<text.length;++i) chars[offsets[id]+i]=text.charCodeAt(i);
+  words.set(offsets,columns-offsets.length);
+  let methodAt=methodStart, ivAt=(end-begin)*10;
+  for (let i=begin;i<end;++i) {
+    const {methods,ivars}=classes[i];
+    words[(i-begin)*10]=ivars?.length || 0;
+    words[(i-begin)*10+1]=methods?.length || 0;
+    for (const m of methods || []) {
+      words[methodAt++]=pool.get(m.sel || '');
+      words[methodAt++]=+(m.addr!=null);
+      words[methodAt++]=lookup.selectorMask(m.sel);
+    }
+    for (const iv of ivars || []) {
+      const p=iv.property;
+      words[ivAt+2]=pool.get(iv.name || '');
+      words[ivAt+3]=pool.get(p?.name || '');
+      words[ivAt+4]=pool.get(p?.getter || '');
+      words[ivAt+5]=pool.get(p?.setter || '');
+      ivAt+=13;
+    }
+  }
+  const batch={wire,words,methodStart,texts,end,ni,nm};
+  if (saved) {
+    cache.bytes-=saved.wire.byteLength;
+    cache.batches.delete(begin);
+  }
+  if (cache.bytes+bytes<=8*1024*1024) {
+    cache.batches.set(begin,batch);
+    cache.bytes+=bytes;
+  }
+  return batch;
+}
+
 // Stream classes in complete groups so explicit property selectors, inferred
 // accessors and sibling counts always see the same owner.
 export function autoFieldCandidates(goal, fields, lookup, categoryOf, categoryList, classHits, canonical, adapted) {
-  const classes = Array.from(fields.classes.values());
-  const members = new Set(), selectors = new Set();
-  for (const cls of classes) {
-    for (const iv of cls.ivars || []) {
-      members.add(iv.name);
-      if (iv.property) members.add(iv.property.name);
-    }
-    for (const m of cls.methods || []) if (m.sel) selectors.add(m.sel);
+  if (!lookup.investigation || !(lookup.column>0 && lookup.column<=31)) {
+    autoWasmRequired('auto_rank_fields','preset');
   }
+  const classes = Array.from(fields.classes.values());
   const names = classes.map(cls => cls.name || '');
-  lookup.preload(names, selectors, members);
+  lookup.preload(names, [], []);
   const vendors = vendorsOf(fields, {autoWasm:true});
   let cache = vendorCache.get(fields);
   if (!cache) {
@@ -76,17 +169,12 @@ export function autoFieldCandidates(goal, fields, lookup, categoryOf, categoryLi
       const cls = classes[end++];
       size += (cls.ivars?.length || 0) + (cls.methods?.length || 0);
     }
-    const pool = new Map(), offsets = [0];
-    function stringId(value) {
-      if (!value) value = '';
-      if (!pool.has(value)) {
-        pool.set(value,pool.size);
-        offsets.push(offsets.at(-1) + value.length);
-      }
-      return pool.get(value);
-    }
-    stringId('');
-    const groups = [], memberRows = [], methods = [], rows = [];
+    const {wire,words:template,methodStart,texts,ni,nm}=prepareColumns(classes,begin,end,lookup);
+    // Keep mutable per-goal values out of the shared template, even when
+    // getters trigger a nested lookup during materialization.
+    const words=template.slice(0,methodStart);
+    const rows=[], groupSize=(end-begin)*10;
+    let at=groupSize;
     for (let ci = begin; ci < end; ++ci) {
       const cls = classes[ci], name = names[ci];
       const info = cls.source === 'cxx' ? null : categoryOf.get(name) || null;
@@ -95,34 +183,32 @@ export function autoFieldCandidates(goal, fields, lookup, categoryOf, categoryLi
       const ctx = {info,category:info?.category || null,categoryHit:false,nameHit,siblings:0,selectors:0,
         strings:cls.source === 'cxx' ? 0 : classHits.get(name) || 0, vendor, vendorConflict:false,
         peripheralPurposeScope:!!(lookup.scope(name) & 32)};
-      const ivars = cls.ivars || [], methodList = cls.methods || [];
-      groups.push(ivars.length, methodList.length, memberSource(cls.source), encodeVendor(vendor),
-        category(ctx.category), +!!nameHit, 0, 0, 0, 0);
-      for (const m of methodList) methods.push(stringId(m.sel), +(m.addr != null), +!!lookup.name(m.sel));
-      for (const [i,iv] of ivars.entries()) {
+      const group=(ci-begin)*10;
+      words[group+2]=memberSource(cls.source);
+      words[group+3]=encodeVendor(vendor);
+      words[group+4]=category(ctx.category);
+      words[group+5]=+!!nameHit;
+      for (const [i,iv] of (cls.ivars || []).entries()) {
         const prop = iv.property, hit = lookup.field(iv.name), ph = prop ? lookup.field(prop.name) : null;
-        const source = memberSource(iv.source) | +canonical(iv,cls) << 2 | +adapted.has(iv) << 3 | +!!iv.anonymous << 5;
-        memberRows.push(source,typeCode(iv.type),stringId(iv.name),stringId(prop?.name),stringId(prop?.getter),stringId(prop?.setter),
-          hitCode(hit),hitCode(ph),0,0,0,0,0);
+        words[at]=memberSource(iv.source) | +canonical(iv,cls) << 2 | +adapted.has(iv) << 3 | +!!iv.anonymous << 5;
+        words[at+1]=typeCode(iv.type);
+        words[at+6]=hitCode(hit);
+        words[at+7]=hitCode(ph);
+        at+=13;
         rows.push({iv,cls,ctx,hit,ph,i,ci:ci-begin});
       }
     }
-    const columns = groups.length + memberRows.length + methods.length + offsets.length;
-    const bytes = columns*4 + offsets.at(-1)*2;
+    const bytes=wire.byteLength, column=lookup.column, want=lookup.want;
     const data = requireAutoBatch('auto_rank_fields','hex_auto_rank_fields',bytes,(run,buffer,ptr) => {
-      const words = new Uint32Array(buffer,ptr,columns);
-      words.set(groups);
-      words.set(memberRows,groups.length);
-      words.set(methods,groups.length+memberRows.length);
-      words.set(offsets,columns-offsets.length);
-      const chars = new Uint16Array(buffer,ptr+columns*4,offsets.at(-1));
-      for (const [text,id] of pool) for (let i=0;i<text.length;++i) chars[offsets[id]+i] = text.charCodeAt(i);
-      if (run(ptr,bytes,groups.length/10,rows.length,methods.length/3,pool.size,flags,lookup.want,categories)) return null;
-      return words.slice(0,groups.length+memberRows.length);
+      new Uint8Array(buffer,ptr+words.byteLength,bytes-words.byteLength).set(wire.subarray(words.byteLength));
+      const io=new Uint32Array(buffer,ptr,methodStart);
+      io.set(words);
+      if (run(ptr,bytes,end-begin,ni,nm,texts.length,flags | column<<24,want,categories)!==column) return null;
+      return io.slice();
     });
     universe += rows.length;
     for (let j = 0; j < rows.length; ++j) {
-      const {iv,cls,ctx,i,ci,hit,ph} = rows[j], pos = groups.length + j*13;
+      const {iv,cls,ctx,i,ci,hit,ph} = rows[j], pos = groupSize + j*13;
       const output = data[pos+8];
       if (!(output & 1)) continue;
       ctx.siblings=data[ci*10+6];

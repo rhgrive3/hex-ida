@@ -189,6 +189,23 @@ bool fuse(double* p, unsigned n, unsigned m) {
   return true;
 }
 
+// REG-AUTO-FUSION-BATCH (tests/wasm-auto-fusion.test.mjs). Each record is
+// one independent scalar block. Read its shape before fuse overwrites the
+// header. A second header claiming a row beyond the packet must fail before
+// touching that row, even if the surrounding scratch allocation is larger.
+bool fuse_batch(double* p, unsigned words, unsigned count) {
+  if (!count || count > 256) return false;
+  for (unsigned i = 0; i < count; ++i) {
+    if (words < H || !index_ok(p[50],1025) || !index_ok(p[51],8193)) return false;
+    const unsigned n = unsigned(p[50]), m = unsigned(p[51]);
+    const unsigned length = H + W*n + 2*m;
+    if (length > words || !fuse(p,n,m)) return false;
+    words -= length;
+    p += length;
+  }
+  return !words;
+}
+
 void decide(double* p) {
   const double margin = p[1] ? p[0] - p[2] : __builtin_inf();
   const double prob = p[3];
@@ -382,6 +399,7 @@ bool finish_functions(double* p, unsigned n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_fusion")
 HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, uint32_t m) {
   if (!valid(p, bytes)) return HEX_ERR_INVALID_ARG;
+  if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {
     return preset_fields(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;

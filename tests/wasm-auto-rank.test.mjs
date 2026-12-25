@@ -506,3 +506,51 @@ test('automatic vtable scanner carries ADRP over a chunk boundary, then clears i
   assert.ok(getWasmCallCount('auto_vtable_refs')>=before+3);
   assert.throws(() => mode('js', () => resolveVtableRefOwners(opts)),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-RANK-FIRST: indexed hits preserve rule priority, exclusion spans, boundaries and spelling', () => {
+  const texts = ['wallet coin', 'loot amount GOLD balance', 'life health', 'defence armor armour',
+    'armor armour', 'HealthCheck health', 'healthCheck '.repeat(7)+'health',
+    'healthCheck '.repeat(8)+'health', 'playerHP', 'hP_', 'メダル', 'cool_down',
+    'tokenizer token', 'rootAccess', 'root guard', 'friday frida', 'coin\0wallet'];
+  const matches = autoPresetTextMatches(texts);
+  assert.equal(matches.get('money').get(0).term, 'coin');
+  for (const {id} of GOALS) {
+    const goal = goalFromPreset(id);
+    for (const [i,text] of texts.entries()) {
+      const r = matches.get(id).get(i);
+      assert.deepEqual(r && {score:r.score,term:r.term},matchText(goal,text) || undefined,id+' '+text);
+    }
+  }
+});
+
+test('REG-AUTO-FIELD-COLUMNS: selector masks stay goal-local and edits invalidate packed metadata', async () => {
+  const { collectFieldCandidates } = await import('../js/pinpoint/candidates.js');
+  const { lookupForAutoGoal } = await import('../js/goals.js');
+  const iv = {name:'_coin', type:{kind:'int',bytes:4}, offset:8, property:{name:'coin', getter:'value'}};
+  const methods = [{sel:'value',addr:1n}, {sel:'getScore',addr:2n}, {sel:'addCoins',addr:3n}];
+  const cls = {name:'Player', ivars:[iv], methods};
+  const fields = {classes:new Map([[cls.name,cls]]), classCount:1};
+  const sharedContext = prepareRankContext({autoWasm:true});
+  function collect(id) {
+    const goal=goalFromPreset(id,{autoWasm:true});
+    rankCandidates({goal,sharedContext});
+    assert.deepEqual(collectFieldCandidates(goal,{fields}),collectFieldCandidates(goalFromPreset(id),{fields}),id);
+    return lookupForAutoGoal(goal);
+  }
+  const first=collect('money');
+  const score=collect('score');
+  assert.equal(score.investigation,first.investigation);
+  assert.ok(score.selectorMask('getScore') & presetGoalBit(goalFromPreset('score')));
+  assert.equal(first.selectorMask('getScore') & presetGoalBit(goalFromPreset('money')),0);
+  methods[0].addr=null;
+  collect('money');
+  methods[2].sel='setScore:';
+  iv.name='_score';
+  iv.property.name='score';
+  iv.property.setter='setScore:';
+  const renamed=collect('score');
+  assert.ok(renamed.selectorMask('setScore:') & presetGoalBit(goalFromPreset('score')));
+  iv.type.kind='object';
+  collect('score');
+  assert.throws(() => mode('js',()=>collect('score')), {code:'AUTO_WASM_REQUIRED'});
+});

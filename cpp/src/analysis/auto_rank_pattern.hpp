@@ -277,10 +277,22 @@ struct Patterns {
         case Boundary: if(word(s[pos])==word(s[pos-1])) return none;break;
         case Jump: pc=x.a;break;
         case Split: {
-          if(ins[x.a].op==Literal && ins[x.a].min && fold(ins[x.a].a)!=fold(s[pos])) { pc=x.b;break; }
-          const U r=run(s,x.a,pos,budget,depth+1);
-          if(r!=none) return r;
-          pc=x.b;
+          // REG-RANK-FIRST (tests/wasm-auto-rank.test.mjs): for a list
+          // like armor|armour, skip only branches with a mismatched
+          // mandatory first unit. Retain order and charge every split.
+          const C initial=fold(s[pos]);
+          const Inst* branch=&x;
+          for(;;) {
+            const Inst& lead=ins[branch->a];
+            if(lead.op!=Literal || !lead.min || fold(lead.a)==initial) {
+              const U r=run(s,branch->a,pos,budget,depth+1);
+              if(r!=none) return r;
+            }
+            pc=branch->b;
+            if(failed || ins[pc].op!=Split || !budget) break;
+            --budget;
+            branch=&ins[pc];
+          }
           break;
         }
         case Ahead: case Negative: case Behind: case NotBehind: {
@@ -293,6 +305,13 @@ struct Patterns {
           pc=x.b;
           break;
         }
+        case Literal:
+          if(x.min==1 && x.max==1) {
+            if(pos==s.n || x.a!=(x.insensitive?fold(s[pos]):s[pos])) return none;
+            ++pos;
+            break;
+          }
+          [[fallthrough]];
         default: {
           const U start=pos;
           while(pos<s.n && pos-start<x.max && accept(x,s[pos])) ++pos;
@@ -318,6 +337,15 @@ struct Patterns {
   }
   Span search(Re re,Text s,U from=0) {
     U budget=2000000;
+    if(re.initial && !re.anchored) {
+      const auto first=fold(re.initial);
+      for(U i=from;i<s.n && !failed;++i) {
+        if(fold(s.p[i])!=first) continue;
+        const U end=run(s,re.start,i,budget);
+        if(end!=none) return {i,end};
+      }
+      return {none,none};
+    }
     for(U i=from;i<=s.n && !failed;++i) {
       if(re.anchored && i) break;
       if(re.leads!=none && (i==s.n || !(re.leads&(1u<<(s[i]&31u))))) continue;

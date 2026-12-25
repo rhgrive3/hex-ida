@@ -242,3 +242,49 @@ test('field resolution preserves order across access and class-layout transfer l
   assert.deepEqual(updates.map(u=>u.field?.name),['_indirect','_indirect','field0',undefined,'field65533']);
   assert.equal(updates[1].field.exact,false);
 });
+
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+
+test('REG-AUTO-FUSION-BATCH: independent candidate priors, source keys, calibration and details survive packet boundaries', () => {
+  const rows = Array.from({length: 615}, (_, i) => ({
+    key: 'field' + i, source:'objc', offset:i, physicalOffsetKnown:true,
+    evidence:Array.from({length:i%7}, (_, k) =>
+      evidence(k%3 ? 'type-numeric' : 'field-name-exact', (i%5+1)/5, {sourceKey:'shared', i, k})),
+  }));
+  const opts = { maxCandidates:615, calibration:[{score:0,observed:0.01},{score:1,observed:0.9}] };
+  const rank = autoWasm => rankAndDecideFieldCandidates(rows.map(r => ({...r})), 900, {...opts,autoWasm,autoEvidence});
+  const before = getWasmCallCount('auto_fusion');
+  const result = rank(true);
+  close(result,rank(false));
+  const calls = getWasmCallCount('auto_fusion')-before;
+  assert.ok(calls>0 && calls<=8, '615 candidates should fit three packets plus prior, order, plan and decision, got '+calls);
+  assert.throws(() => autoEvidence.fuseBatch([{evidence:Array(1025).fill(rows[1].evidence[0])}]), {code:'AUTO_WASM_REQUIRED'});
+  assert.throws(() => autoEvidence.fuseBatch([{evidence:rows[1].evidence},{evidence:[{code:'access-proven'}]}]), /raw-evidence-item-rejected/);
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => rank(true), {code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});
+
+test('REG-AUTO-FUSION-BATCH: reject truncated, fractional, oversized and trailing records', () => {
+  const ex=getHexEngineExports(), size=104*8;
+  const p=ex.hex_engine_scratch_alloc(size);
+  try {
+    const rows=new Float64Array(ex.memory.buffer,p,104);
+    for (const [n,m,count] of [[1,0,2],[0,0.5,2],[0,8193,1],[1025,0,1],[0,0,1],[0,0,3],[NaN,0,2]]) {
+      rows.fill(0);
+      rows.set([n,m],50);
+      assert.notEqual(ex.hex_auto_fusion(p,size,16,count,0),0);
+    }
+    rows.fill(0);
+    assert.equal(ex.hex_auto_fusion(p,size,16,2,0),0);
+    assert.equal(rows[0],rows[52]);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});

@@ -359,9 +359,8 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
     : o.autoWasm ? o.autoEvidence.fieldPrior(list, universe) : narrowedPriorCount(list, universe);
   const fuseOpts = buildFuseOpts(priorCandidates, o);
 
-  for (const c of list) {
-    c.fusion = fuse(c.evidence || [], fuseOpts);
-  }
+  if (o.autoWasm) o.autoEvidence.fuseBatch(list, fuseOpts);
+  else for (const c of list) c.fusion = fuse(c.evidence || [], fuseOpts);
   if (o.autoWasm) o.autoEvidence.order(list, true);
   else list.sort(byRecallLane);
   const ranked = list.length > maxCandidates ? list.slice(0, maxCandidates) : list;
@@ -673,9 +672,8 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   const diagnostics = [];
   let batchResult = null;
 
-  for (const c of ranked) {
-    if (!c.fusion) c.fusion = fuse(c.evidence || [], fuseOpts);
-  }
+  if (o.autoWasm) o.autoEvidence.fuseBatch(ranked.filter(c => !c.fusion), fuseOpts);
+  else for (const c of ranked) if (!c.fusion) c.fusion = fuse(c.evidence || [], fuseOpts);
   if (o.autoWasm) o.autoEvidence.order(ranked, true);
   else ranked.sort(byRecallLane);
 
@@ -711,7 +709,8 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
           if (slot.getter || slot.setter) checked++;
         }
         if (dirty.length) {
-          for (const c of dirty) c.fusion = fuse(c.evidence || [], fuseOpts);
+          if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, fuseOpts);
+          else for (const c of dirty) c.fusion = fuse(c.evidence || [], fuseOpts);
           if (o.autoWasm) o.autoEvidence.order(ranked, true);
           else ranked.sort(byRecallLane);
         }

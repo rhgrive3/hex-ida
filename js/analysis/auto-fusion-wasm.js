@@ -30,11 +30,15 @@ function intern(table, key) {
   if (!table.has(key)) table.set(key, table.size+1);
   return table.get(key);
 }
-function fuse(items, opts = {}) {
+function fusionInput(items, opts) {
   const { rows, curve } = automaticEvidenceInputs(items, opts);
   const points = Array.isArray(curve) ? curve : [];
   const n = rows.length;
-  const d = new Float64Array(H + W*n + 2*points.length);
+  if (n > 1024 || points.length > 8192) autoWasmRequired('auto_fusion','record_size');
+  return { rows, points, length:H + W*n + 2*points.length };
+}
+function writeFusion(d, { rows, points }, opts) {
+  const n = rows.length;
   const sources = new Map(), correlated = new Map(), unknown = new Map();
   d.set([num(opts.candidates), num(opts.absent), num(opts.prior)]);
   for (const [i, r] of rows.entries()) {
@@ -46,7 +50,41 @@ function fuse(items, opts = {}) {
     d[H+W*i+21] = Number(!!r.detail);
   }
   for (const [i, pt] of points.entries()) d.set([num(pt.score), num(pt.observed)], H+W*n+2*i);
-  send(d, 0, n, points.length);
+  d[50] = n;
+  d[51] = points.length;
+}
+function fuse(items, opts = {}) {
+  const input = fusionInput(items, opts);
+  const d = new Float64Array(input.length);
+  writeFusion(d, input, opts);
+  send(d, 0, input.rows.length, input.points.length);
+  return readFusion(d, input);
+}
+
+// Keep authentication and interning local to each candidate. Snapshot
+// caller-owned evidence outside scratch, and publish only copied outputs.
+function fuseBatch(candidates, opts = {}) {
+  let packet = [], words = 0;
+  function flush() {
+    if (!packet.length) return;
+    const data = new Float64Array(words);
+    for (const {input, offset} of packet) writeFusion(data.subarray(offset, offset + input.length), input, opts);
+    send(data, 16, packet.length);
+    for (const {candidate, input, offset} of packet) {
+      candidate.fusion = readFusion(data.subarray(offset, offset + input.length), input);
+    }
+    packet = [];
+    words = 0;
+  }
+  for (const candidate of candidates) {
+    const input = fusionInput(candidate.evidence, opts);
+    if (packet.length === 256 || words + input.length > 131072) flush();
+    packet.push({ candidate, input, offset:words });
+    words += input.length;
+  }
+  flush();
+}
+function readFusion(d, { rows, points }) {
   const out = {
     prior: d[0], rawLogOdds: d[1], logOdds: d[2], rawProbability: d[3], probability: d[4],
     calibrated: !!points.length, verified: d[5], identifying: d[6], corroborationScale: d[7],
@@ -273,6 +311,6 @@ function finishFunctions(candidates, result, analyze, exhausted) {
   return { result:{...result,verdict:verdicts[d[0]],missing}, tiedVerified:d[9],
     candidates:Array.from({length:d[8]},(_,i)=>candidates[d[H+i*7+6]]) };
 }
-export const autoEvidence = Object.freeze({ fuse, decide, order, explain, stars, location:locationOperations(send),
+export const autoEvidence = Object.freeze({ fuse, fuseBatch, decide, order, explain, stars, location:locationOperations(send),
   fieldPrior, fieldResult, contenders, fieldEvidence, finishFunctions,
   score: f => meta.get(f).score, tied: f => meta.get(f).tied });
