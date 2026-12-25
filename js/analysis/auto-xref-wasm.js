@@ -2,7 +2,7 @@
 // Automatic counterpart of the standalone xref linker. The suite injects
 // scanConstRefs so both modes use the same chunked ARM64 scanner.
 import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { address, resolveSites, sortObjects } from './auto-structure-wasm.js';
+import { address, autoIndices, resolveSites, sortObjects } from './auto-structure-wasm.js';
 
 const WIDTH=16384;
 const meta=Symbol.for('hex.normalizedFunctions');
@@ -41,18 +41,33 @@ function snapshot(source) {
   if (sym?.funcs instanceof BigUint64Array && sym.funcs.length && sym.addrs instanceof BigUint64Array &&
       Array.isArray(sym.names) && sym.renames instanceof Map && !Array.isArray(sym.functions) &&
       typeof sym.functions!=='function' && ordered(sym.funcs,true)) {
-    const names=new Map(), sorted=ordered(sym.addrs);
+    const names=new Array(sym.funcs.length);
     if (sym.addrs.length===sym.names.length) {
-      for (let i=0;i<sym.addrs.length;i++) {
-        const key=sym.addrs[i], name=nameOf(sym.names[i]);
-        if ((sorted || name) && !names.has(key)) names.set(key,name);
+      let addresses=sym.addrs, labels=sym.names;
+      if (!ordered(addresses)) {
+        const entries=[];
+        for (let i=0;i<addresses.length;i++) if (nameOf(labels[i])) entries.push({va:addresses[i],name:labels[i]});
+        const sorted=sortObjects(entries);
+        addresses=BigUint64Array.from(sorted,row=>row.va);
+        labels=sorted.map(row=>row.name);
+      }
+      let i=0,j=0;
+      while (i<sym.funcs.length && j<addresses.length) {
+        const n=Math.min(WIDTH,sym.funcs.length-i), m=Math.min(WIDTH,addresses.length-j);
+        const words=new Uint32Array(2+3*n+2*m), values=new BigUint64Array(words.buffer,8,n+m);
+        values.set(sym.funcs.subarray(i,i+n));
+        values.set(addresses.subarray(j,j+m),n);
+        const data=command(17,words,n,m), start=2+2*(n+m);
+        if (!(data[0]+data[1]) || data[0]>n || data[1]>m) autoWasmRequired('auto_xref','hex_auto_xref');
+        for (let k=0;k<data[0];k++) if (data[start+k]) names[i+k]=nameOf(labels[j+data[start+k]-1]);
+        i+=data[0]; j+=data[1];
       }
     }
     const ends=sym.funcEnds?.length===sym.funcs.length ? sym.funcEnds : [];
     for (let i=0;i<sym.funcs.length;i++) {
       const va=sym.funcs[i];
       const end=typeof sym._functionEnd==='function' ? sym._functionEnd(i) : ends[i];
-      rows.push({va,end:vaOf(end),name:nameOf(sym.renames.get(va.toString())) ?? names.get(va) ?? null});
+      rows.push({va,end:vaOf(end),name:(sym.renames.size ? nameOf(sym.renames.get(va.toString())) : null) ?? names[i] ?? null});
     }
     return rows;
   }
@@ -118,6 +133,7 @@ function ranges(items, hi, provider) {
 
 function normalize(src, textHi) {
   const hi=vaOf(textHi);
+  src=typeof src?.functionRange==='function' ? autoIndices(src,src.symbols).program : autoIndices(null,src).symbols;
   let rows=snapshot(src);
   if (typeof src?.functionRange==='function') rows=ranges(rows,hi,src);
   const out=ranges(rows,hi,null);
@@ -149,6 +165,14 @@ function tables(input, base) {
     sorted.push({va,endVa:out[i*4+1],prefixMaxEnd:out[i*4+2],byteLen:Number(span),kind:Number(item.kind ?? 0),
       elementCount:item.elementCount ?? null, elemSize:item.elemSize ?? null, stride:item.stride ?? null});
   }
+  const n=sorted.length, keyData=new Uint32Array(7*n+1);
+  const addresses=new BigUint64Array(keyData.buffer,0,2*n), kinds=new Float64Array(keyData.buffer,0,2*n);
+  for (let i=0;i<n;++i) {
+    addresses[2*i]=sorted[i].va;
+    kinds[2*i+1]=sorted[i].kind===0 ? 0 : sorted[i].kind;
+  }
+  const keys=command(16,keyData,n);
+  for (let i=0;i<n;++i) sorted[i].key=keys[4*n+i];
   return sorted;
 }
 
@@ -177,41 +201,38 @@ function link(opts, scan) {
   policy.set([code?.length || 0,+['arm64','aarch64','arm64e','arm64_32'].includes(String(arch).trim().toLowerCase()),
     +(code instanceof Uint8Array),+(text!=null),intervals.length,funcs.length],2);
   const summary=command(4,policy);
-  const owners=new Map(funcs.map(fn=>[fn.start,fn]));
-  const linked=new Map(), seen=new Set(), sites=[];
+  const linked=new Map(), sites=[];
+  const last=new Uint32Array(intervals.length);
   const stats={functionsInput:funcs.length,functionsLinked:0,vtableLinks:0,constTableLinks:0,
     scannedInsns:summary[0],truncated:!!summary[1]};
   let methodLinks=0;
   function flush() {
     const events=[];
-    resolveSites(sites,{functions:funcs,textVa:0n},(addr,hit)=>events.push({addr,hit}));
+    resolveSites(sites,{functions:funcs,textVa:0n},(addr,hit,found,index)=>events.push({addr,hit,index}));
     sites.length=0;
     const n=events.length;
     if (!n) return;
-    const words=new Uint32Array(4+9*n);
+    const words=new Uint32Array(5+11*n+last.length);
+    words.set(last,5+11*n);
     words.set([stats.vtableLinks,methodLinks,stats.constTableLinks]);
-    const ids=new Map(),keys=new Map();
     for (let i=0;i<n;++i) {
-      const {addr,hit}=events[i];
-      if (!ids.has(addr)) ids.set(addr,ids.size);
-      const key=hit.table ? addr+'@'+hit.table.va+':'+hit.table.kind : '';
-      if (!keys.has(key)) keys.set(key,keys.size);
-      events[i].key=key;
+      const {index,hit}=events[i];
       const sources=hit.bases || [];
-      words.set([ids.get(addr),keys.get(key),linked.get(addr)?.tags || 0,+seen.has(key),hit.type,
+      words.set([index,hit.table?.key || 0,linked.get(index)?.tags || 0,0,hit.type,
         hit.table?.kind || 0,+!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2],4+7*i);
     }
-    const data=command(3,words,n,0,4+7*n);
+    const data=command(15,words,n,last.length);
+    last.set(data.subarray(5+11*n));
     stats.vtableLinks=data[0];
     methodLinks=data[1];
     stats.constTableLinks=data[2];
     for (let i=0;i<n;++i) {
-      const {addr,hit,key}=events[i], p=4+7*i;
+      const {index,hit}=events[i], p=4+7*i;
       if (!data[p+3]) continue;
-      let entry=linked.get(addr);
+      let entry=linked.get(index);
       if (!entry) {
-        entry={...owners.get(addr),vtableRefs:[],constTableRefs:[]};
-        linked.set(addr,entry);
+        entry={...funcs[index],vtableRefs:[],constTableRefs:[]};
+        linked.set(index,entry);
       }
       entry.tags=data[p+2];
       if (hit.vtable) {
@@ -219,7 +240,6 @@ function link(opts, scan) {
         entry.vtableRefs.push({vtableOff:v.vtableOff,vtableVa:v.va ?? null,entryCount:v.entryCount,
           hasRtti:!!v.hasRtti,encoding:v.encoding || 'absolute',section:v.section || null});
       } else if (hit.table) {
-        seen.add(key);
         const {va,byteLen,kind,elementCount,elemSize,stride}=hit.table;
         entry.constTableRefs.push({tableVa:va,byteLen,kind,elementCount,elemSize,stride,insnVa:hit.pc});
       } else {
@@ -261,12 +281,12 @@ function link(opts, scan) {
   }
   if (sites.length) flush();
   const byFunction={};
-  for (const [addr,entry] of linked) {
+  for (const entry of linked.values()) {
     let mask=entry.tags&0x1fffff;
     const names=[];
     while (mask) { names.unshift(tags[mask&7]); mask>>>=3; }
     entry.tags=names;
-    byFunction['0x'+addr.toString(16)]=entry;
+    byFunction['0x'+entry.start.toString(16)]=entry;
   }
   stats.functionsLinked=linked.size;
   if (rtti!=null) stats.cxxMethodLinks=methodLinks;

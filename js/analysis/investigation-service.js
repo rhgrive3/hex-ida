@@ -1438,6 +1438,8 @@ export class InvestigationService {
     assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
     const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
+    const { autoIndices } = await import('./auto-structure-wasm.js');
+    const { program, symbols } = autoIndices(context.program,context.symbols);
     let recognition = null;
     try {
       recognition = await this.app.ensureRecognition({
@@ -1455,8 +1457,8 @@ export class InvestigationService {
       captureFileProjection:true,
       autoWasm:true,
       region:context.region,
-      program:context.program,
-      symbols:context.symbols,
+      program,
+      symbols,
       signal:options.signal || null,
     });
     abortIfNeeded(options.signal);
@@ -1466,8 +1468,8 @@ export class InvestigationService {
     try {
       report = await autoAnalyze({
         strings:context.strings,
-        program:context.program,
-        symbols:context.symbols,
+        program,
+        symbols,
         region:context.region,
         fields:context.fields,
         cxxFields:context.cxxFields,
@@ -1505,7 +1507,7 @@ export class InvestigationService {
           key:fileKey, input:wasmInputs.fileProjection,
         });
         assertAnalysisBinding(this.app, context.binding, input);
-        report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
+        report.structuralLeads = await overviewStructuralLeads(input, program, options.signal);
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;

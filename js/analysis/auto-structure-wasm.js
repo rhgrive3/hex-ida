@@ -1,4 +1,5 @@
 // @ts-check
+import { getEngineMode } from '../core/hex-engine-bridge.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
@@ -75,11 +76,21 @@ export function symbolWindowEnds(sym, first, n) {
   const words = new Uint32Array(input.buffer);
   const hasRegions = sym.functionRegions.length > 0;
   const hasTopology = sym.functionTopologyEnds.size > 0;
-  let region = hasRegions ? sym._functionRegion(sym.funcs[first]) : null;
+  const nRegions=Math.min(n+1,sym.funcs.length-first);
+  let table;
+  if (hasRegions && sym[nativeIndex]) {
+    const data=bands(sym.functionRegions);
+    const query=new Uint32Array(2+10*nRegions+data.length), values=new BigUint64Array(query.buffer);
+    for (let i=0;i<nRegions;++i) values[1+5*i]=sym.funcs[first+i];
+    query.set(data,2+10*nRegions);
+    table=call(query,30,nRegions,sym.functionRegions.length,1,2+10*nRegions);
+  }
+  const regionAt=j=>table ? sym.functionRegions[table[10*(j-first)+10]-1] ?? null : sym._functionRegion(sym.funcs[j]);
+  let region = hasRegions ? regionAt(first) : null;
   for (let i = 0; i < n; ++i) {
     const j = first+i, k = i*8;
     const start = sym.funcs[j], next = sym.funcs[j+1];
-    const nextRegion = hasRegions && next != null ? sym._functionRegion(next) : null;
+    const nextRegion = hasRegions && next != null ? regionAt(j+1) : null;
     const cap = hasTopology ? sym.functionTopologyEnds.get(String(start)) : null;
     let flags = +(j < sym.funcEnds?.length) | (hasRegions ? 2 : 0) | (region ? 4 : 0) |
       (next != null ? 8 : 0) | (region === nextRegion ? 16 : 0) | (cap != null ? 64 : 0);
@@ -168,7 +179,8 @@ export function ordered(items, flags = 0) {
       input[p + 3] = item.offset;
       input[p + 4] = flags === 4 ? item.hint : start + i;
       input[p + 5] = item.kind;
-      values[p / 2 + 3] = item.value;
+      if (flags & 24) va[p / 2 + 3] = item.site ?? 0n;
+      else values[p / 2 + 3] = item.value;
     }
     runs.push(call(input, 1, n, 0, flags, 2 + n * 8).subarray(2));
   }
@@ -346,10 +358,10 @@ export function resolveSites(sites, o, visit) {
         va[j * 2] = r.start;
         va[j * 2 + 1] = r.end ?? 0n;
       }
-      state = call(window, 3, n, count, 0, state.length);
+      state = call(window, 3, n, count, start, state.length);
     }
     const out = new BigUint64Array(state.buffer);
-    for (let i = 0; i < n; ++i) if (state[6 + i * 6]) visit(out[2 + 3 * i], sites[base + i].hit, true);
+    for (let i = 0; i < n; ++i) if (state[6 + i * 6]) visit(out[2 + 3 * i], sites[base + i].hit, true, state[7 + i*6]-1);
   }
 }
 
@@ -821,4 +833,314 @@ export function referenceWindow(values, start, end) {
     batch[i-start] = va;
   }
   return batch;
+}
+
+// Keep native projections local to one overview. Only built-in index types
+// opt in, so a foreign provider retains its identity, private fields and
+// callback semantics. Never install a mode bit on the shared manual index.
+const nativeIndex = Symbol.for('hex.autoIndex');
+export function autoIndices(program, symbols) {
+  function wrap(source) {
+    if (!source?.[Symbol.for('hex.indexType')] || source[nativeIndex]) return source;
+    const index = Object.create(source);
+    const state = { bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
+      directories: new WeakMap(), exact: new WeakMap(), generation: source.gen };
+    Object.defineProperty(index, nativeIndex, { value: state });
+    return index;
+  }
+  const sym = wrap(symbols);
+  const scoped = wrap(program);
+  if (scoped !== program) {
+    Object.defineProperties(scoped, {
+      symbols: { value: program.symbols === symbols ? sym : wrap(program.symbols) },
+      _byCallTo: { value: null, writable: true },
+      _byRefTo: { value: null, writable: true },
+      _objcMsgSendIdx: { value: null, writable: true },
+    });
+  }
+  return { program: scoped, symbols: sym };
+}
+
+// Exact-name and start queries are made for every function and reference.
+// Wasm selects the rightmost row at duplicate keys. Store only the returned
+// row handles, so current provider names and user edits remain observable.
+function exactRows(values) {
+  let index=this.exact.get(values);
+  if (index) return index;
+  index=new Map();
+  for (let first=0;first<values.length;first+=32768) {
+    const n=Math.min(values.length-first,32768), input=new Uint32Array(2+8*n);
+    const keys=new BigUint64Array(input.buffer);
+    keys[0]=values[first+n] ?? 0n;
+    for (let i=0;i<n;++i) keys[1+2*i]=values[first+i];
+    const selected=call(input,28,n,+(first+n===values.length),2,2+4*n);
+    for (let i=0;i<n;++i) if (selected[5+4*i]) index.set(keys[1+2*i],first+i);
+  }
+  this.exact.set(values,index);
+  return index;
+}
+
+function addressOrder(values) {
+  const width = 65536;
+  let runs = [];
+  for (let base = 0; base < values.length; base += width) {
+    const n = Math.min(width, values.length - base);
+    const input = new Uint32Array(2 + 8*n);
+    const va = new BigUint64Array(input.buffer, 8);
+    for (let i = 0; i < n; ++i) {
+      va[2*i] = values[base+i];
+      input[4+4*i] = base+i;
+    }
+    runs.push(call(input,28,n,0,0,2+4*n).subarray(2));
+  }
+  while (runs.length > 1) {
+    const next = [];
+    for (let k = 0; k < runs.length; k+=2) {
+      if (k+1 === runs.length) { next.push(runs[k]); break; }
+      const a = runs[k], b = runs[k+1], result = new Uint32Array(a.length+b.length);
+      let i = 0, j = 0;
+      while (i < a.length && j < b.length) {
+        const left = a.subarray(i,i+2*width), right = b.subarray(j,j+2*width);
+        const n = (left.length + right.length)/4;
+        const input = new Uint32Array(2+8*n);
+        input.set(left,2);
+        input.set(right,2+left.length);
+        const out = call(input,28,n,left.length/4);
+        if (!(out[0]+out[1]) || 4*out[0]>left.length || 4*out[1]>right.length)
+          autoWasmRequired('auto_structure.28','hex_auto_structure');
+        result.set(out.subarray(2+4*n,2+4*(n+out[0]+out[1])),i+j);
+        i += 4*out[0];
+        j += 4*out[1];
+      }
+      result.set(a.subarray(i),i+j);
+      result.set(b.subarray(j),i+j);
+      next.push(result);
+    }
+    runs = next;
+  }
+  const order = new Int32Array(values.length), keys = new BigUint64Array(values.length);
+  const rows = runs[0], va = rows && new BigUint64Array(rows.buffer,rows.byteOffset);
+  for (let i=0; i<values.length; ++i) {
+    order[i] = rows[4*i+2];
+    keys[i] = va[2*i];
+  }
+  Object.defineProperty(order,nativeIndex,{value:{ keys, state:this }});
+  return order;
+}
+
+// Each directory level is a compact page fence array. Even a two-million
+// entry table needs only three page reads for an arbitrary scalar query.
+function bound(values, target, upper = false) {
+  if (target < 0n) return 0;
+  if (target > 0xffffffffffffffffn) return values.length;
+  let levels = this.directories.get(values);
+  const width = 128;
+  if (!levels || levels[0].length !== values.length) {
+    levels = [values instanceof BigUint64Array ? values : BigUint64Array.from(values)];
+    while (levels.at(-1).length > width) {
+      const keys = levels.at(-1), fences = new BigUint64Array(Math.ceil(keys.length/width));
+      for (let i=0; i<fences.length; ++i) fences[i] = keys[Math.min(keys.length,(i+1)*width)-1];
+      levels.push(fences);
+    }
+    this.directories.set(values,levels);
+  }
+  return requireAutoBatch('auto_structure.29','hex_auto_structure',8*(width+1),(run,memory,ptr)=>{
+    const page = new BigUint64Array(memory,ptr,width+1), head = new Uint32Array(memory,ptr,2);
+    let pos = 0;
+    for (let i=levels.length-1; i>=0; --i) {
+      const pageStart = pos*width, keys = levels[i].subarray(pageStart,pageStart+width);
+      page[0] = target;
+      page.set(keys,1);
+      if (run(ptr,8*(keys.length+1),29,keys.length,0,+upper) || head[0]>keys.length) return null;
+      pos = pageStart + head[0];
+      if (pos===levels[i].length) return values.length;
+    }
+    return pos;
+  });
+}
+
+function bands(regions) {
+  if (regions.length>65536) autoWasmRequired('auto_structure.30','hex_auto_structure');
+  const input = new BigUint64Array(3*regions.length);
+  for (let i=0; i<regions.length; ++i) {
+    const r=regions[i];
+    if (r.vmAddr!=null) {
+      // REG-AUTO-EDGE: [0,0) is empty, whereas an end of 2^64
+      // covers UINT64_MAX. Clip the host interval before narrowing.
+      if (r.vmAddr>0xffffffffffffffffn || r.vmEnd<=r.vmAddr || r.vmEnd<=0n) continue;
+      input[i*3]=r.vmAddr<0n ? 0n : r.vmAddr;
+      input[i*3+1]=r.vmEnd;
+      input[i*3+2]=r.vmEnd>0xffffffffffffffffn ? 1n : 0n;
+    } else {
+      input[i*3]=r.start;
+      input[i*3+1]=r.end>0xffffffffffffffffn ? 0n : r.end;
+      input[i*3+2]=r.maxEnd>0xffffffffffffffffn ? 0n : r.maxEnd;
+    }
+  }
+  return new Uint32Array(input.buffer);
+}
+
+function region(regions,addr,ordered=true) {
+  if (!regions.length || addr<0n || addr>0xffffffffffffffffn) return null;
+  if (this.regionSource!==regions) {
+    this.regionData=bands(regions);
+    this.regionSource=regions;
+  }
+  const data = this.regionData;
+  const input = new Uint32Array(12+data.length);
+  new BigUint64Array(input.buffer)[1]=addr;
+  input.set(data,12);
+  return regions[call(input,30,1,regions.length,ordered?1:2,12)[10]-1] ?? null;
+}
+
+function extents(sym) {
+  if (this.table && this.generation===sym.gen && this.starts===sym.funcs && this.ends===sym.funcEnds &&
+      this.regions===sym.functionRegions) return this.table;
+  const data=bands(sym.functionRegions);
+  const rows=new Uint32Array(10*sym.funcs.length);
+  const prefix=new Uint32Array(2);
+  for (let first=0; first<sym.funcs.length; first+=8192) {
+    const n=Math.min(8192,sym.funcs.length-first);
+    const input=new Uint32Array(2+10*n+data.length), values=new BigUint64Array(input.buffer);
+    input.set(prefix);
+    input.set(data,2+10*n);
+    for (let i=0; i<n; ++i) {
+      const j=first+i, k=1+5*i, start=sym.funcs[j];
+      const cap=sym.functionTopologyEnds.size ? sym.functionTopologyEnds.get(String(start)) : null;
+      values[k]=start;
+      values[k+1]=sym.funcEnds?.[j] ?? 0n;
+      values[k+2]=cap ?? 0n;
+      values[k+3]=sym.funcs[j+1] ?? 0n;
+      input[2*k+9]=+(cap!=null) | +(j+1<sym.funcs.length)<<1;
+    }
+    const output=call(input,30,n,sym.functionRegions.length,0,2+10*n);
+    prefix.set(output.subarray(0,2));
+    rows.set(output.subarray(2),first*10);
+  }
+  this.starts=sym.funcs;
+  this.ends=sym.funcEnds;
+  this.regions=sym.functionRegions;
+  this.generation=sym.gen;
+  return this.table={rows,values:new BigUint64Array(rows.buffer),data};
+}
+
+function owner(sym, addr, estimate) {
+  if (addr>0xffffffffffffffffn) return null;
+  if (getEngineMode()==='js') autoWasmRequired('auto_structure.31','hex_auto_structure');
+  const exact=this.exactRows(sym.funcs).get(addr);
+  if (exact!=null) return estimate ? addr : {start:addr,end:sym._functionEnd(exact),index:exact};
+  let stop=this.bound(sym.funcs,addr,true);
+  if (!stop) return null;
+  const {rows,values,data}=this.extents(sym);
+  let flags=+estimate;
+  while (stop) {
+    const n=Math.min(stop,128), first=stop-n;
+    const input=new Uint32Array(4+10*n+data.length);
+    new BigUint64Array(input.buffer)[0]=addr;
+    input.set(rows.subarray(first*10,stop*10),4);
+    input.set(data,4+10*n);
+    const result=call(input,31,n,sym.functionRegions.length,flags,4);
+    if (result[2]) {
+      const index=first+result[2]-1;
+      const start=values[index*5];
+      return estimate ? start : {start,end:values[index*5+1] || null,index};
+    }
+    if (!result[3]) break;
+    flags|=2;
+    stop=first;
+  }
+  return null;
+}
+
+function messages(program,order,stubs,addresses) {
+  const keys=order[nativeIndex].keys;
+  for (let base=0;base<keys.length;base+=32768) {
+    const n=Math.min(keys.length-base,32768);
+    const input=new Uint32Array(2+8*n);
+    const values=new BigUint64Array(input.buffer);
+    values[0]=keys[base-1] ?? 0n;
+    for (let i=0;i<n;++i) values[1+i*2]=keys[base+i];
+    const out=call(input,28,n,+(base===0),1,2+4*n);
+    let names=[],targets=[],units=0;
+    function flush() {
+      if (!names.length) return;
+      const count=names.length, words=new Uint32Array(2*count+Math.ceil(units/2));
+      const chars=new Uint16Array(words.buffer,count*8);
+      let pos=0;
+      for (let i=0;i<count;++i) {
+        words[2*i]=pos;
+        words[2*i+1]=names[i].length;
+        for (let j=0;j<names[i].length;++j) chars[pos++]=names[i].charCodeAt(j);
+      }
+      const found=call(words,32,count,units,0,2*count);
+      for (let i=0;i<count;++i) {
+        const offset=found[2*i];
+        if (offset===1) addresses.add(targets[i]);
+        else if (offset) {
+          const key=names[i].slice(offset);
+          if (!stubs.has(key)) stubs.set(key,[]);
+          stubs.get(key).push(targets[i]);
+        }
+      }
+      names=[]; targets=[]; units=0;
+    }
+    for (let i=0;i<n;++i) {
+      if (!out[5+4*i]) continue;
+      const addr=keys[base+i], name=program.symbols.nameAt(addr);
+      if (!name) continue;
+      const text=String(name);
+      if (text.length>1048576) autoWasmRequired('auto_structure.32','hex_auto_structure');
+      if (units+text.length>1048576) flush();
+      targets.push(addr); names.push(text); units+=text.length;
+    }
+    flush();
+  }
+}
+
+function countKinds(source,first,last,stats) {
+  let counts=new Uint32Array(30);
+  for (let i=first;i<last;i+=262144) {
+    const n=Math.min(last-i,262144);
+    const input=new Uint32Array(30+Math.ceil(n/4));
+    input.set(counts);
+    new Uint8Array(input.buffer,120).set(source.subarray(i,i+n));
+    counts=call(input,33,n,0,0,30);
+  }
+  const names=['other',null,'adrp','movimm',null,'arith','mul','div','logic','shift','farith','fmul','fconv','simd',
+    'load','store','cmp','condbr','branch','call','indcall','ret','csel','atomic',null,'trap',null,'total','numeric','memory'];
+  for (let i=0;i<names.length;++i) if (names[i]) stats[names[i]]=counts[i];
+  return stats;
+}
+
+// A null caller is identified by its site, in a separate namespace.
+// Native grouping chooses the first evidence and minimum displayed site.
+function edges(records, incoming) {
+  const kinds=['address-taken','direct','indirect-resolved','objc-selector-name','tail','vtable-slot'];
+  const keys=records.map(entry=>{
+    const target=incoming ? entry.from : entry.to;
+    return {va:target ?? entry.site ?? 0n, group:target!=null ? 0 : entry.site!=null ? 1 : 2,
+      kind:kinds.indexOf(entry.kind), offset:+(entry.site==null), site:entry.site,entry};
+  });
+  const rows=ordered(keys,8), result=[];
+  let carry;
+  for (let start=0; start<rows.length; start+=8*16384) {
+    const page=rows.subarray(start,start+8*16384);
+    const last=start+page.length===rows.length;
+    const data=new Uint32Array(2+page.length+(carry?8:0));
+    if (carry) data.set(carry,2);
+    data.set(page,carry?10:2);
+    const out=call(data,34,(data.length-2)/8,+!!carry,+last);
+    const values=new BigUint64Array(out.buffer);
+    for (let i=0;i<out[0];++i) {
+      const p=2+8*i, key=keys[out[p+4]], entry=key.entry;
+      entry.count=out[p+3]&0x7fffffff;
+      if (!(out[p+3]>>>31) && entry.site!==values[p/2+3]) {
+        key.site=entry.site=entry.evidence.site=entry.evidence.insnAddr=values[p/2+3];
+        key.offset=0;
+      }
+      result.push(key);
+    }
+    if (!last) carry=out.slice(2+8*out[0],10+8*out[0]);
+  }
+  return sortObjects(result,16).map(key=>key.entry);
 }

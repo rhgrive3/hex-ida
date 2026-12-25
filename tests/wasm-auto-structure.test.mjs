@@ -143,3 +143,74 @@ test('automatic structure analysis cannot silently switch engines or overrun scr
     else globalThis.HEX_ENGINE = saved;
   }
 });
+
+test('REG-AUTO-INDEX: scoped native lookup preserves high bits, nested extents, gap and duplicate policy', async () => {
+  const { autoIndices } = await import('../js/analysis/auto-structure-wasm.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { ProgramIndex } = await import('../js/program.js');
+  const { getWasmCallCount } = await import('../js/core/wasm-telemetry.js');
+  const funcs = BigUint64Array.from({length: 400}, (_,i) => origin + BigInt(i*16));
+  const regions = [{vmAddr:origin,size:8192n,exec:true}, {vmAddr:funcs[10],size:32n,exec:true}];
+  const ends = new BigUint64Array(400);
+  ends[0] = funcs[300];
+  ends[10] = funcs[20];
+  ends[300] = funcs[301];
+  const addrs = BigUint64Array.of(funcs[0],funcs[1],funcs[1],funcs[2],funcs[3],funcs[4]);
+  const sym = new SymbolIndex({funcs,funcEnds:ends,regions,addrs,
+    names:['_objc_msgSendSuper2_stret_debug','ignored','objc_msgSend$日本語:','_objc_msgSend$','objc_msgSendSuper3','objc_msgSend$bad\n']});
+  const to = BigUint64Array.from({length: 66000}, (_,i) => i%3 ? funcs[i%5] : BigInt(i));
+  const from = new BigUint64Array(to.length).fill(funcs[1]);
+  const kinds = Uint8Array.from({length: 128}, (_,i) => i%27);
+  const p = new ProgramIndex({callFrom:from,callTo:to,refFrom:from,refTo:to,refKind:new Uint8Array(to.length),
+    vmAddr:origin,kinds,kindsCovered:kinds.length,words:kinds.length},sym,regions[0]);
+  const before = getWasmCallCount('auto_structure.28');
+  const { program, symbols } = autoIndices(p,sym);
+  assert.equal(program.symbols,symbols);
+  assert.deepEqual(program._callToOrder(),p._callToOrder());
+  assert.ok(getWasmCallCount('auto_structure.28')>before);
+  for (const va of [0n,funcs[0],funcs[1],funcs[4],funcs[10]+4n,funcs[250]+1n,funcs[310]+1n,funcs[399]+1n,0xffffffffffffffffn]) {
+    assert.deepEqual(symbols.functionAt(va),sym.functionAt(va));
+    assert.equal(symbols.functionStartAt(va),sym.functionStartAt(va));
+    assert.equal(program.callCountOf(va),p.callCountOf(va));
+  }
+  assert.deepEqual(program.statsOf(origin,origin+1000n),p.statsOf(origin,origin+1000n));
+  assert.deepEqual(program._objcMsgSendIndex(),p._objcMsgSendIndex());
+  assert.deepEqual([...program._objcMsgSendIndex().stubsBySelector.keys()],['日本語:']);
+  assert.deepEqual(program.functionsReferencing(2n,256n,2,true),p.functionsReferencing(2n,256n,2,true));
+  sym.setFunctionRegions([{vmAddr:origin,size:1024n,exec:true}]);
+  assert.equal(symbols._functionEnd(0),null);
+  const saved=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>program.callCountOf(origin),{code:'AUTO_WASM_REQUIRED'});
+    assert.throws(()=>symbols.functionAt(origin),{code:'AUTO_WASM_REQUIRED'});
+    assert.equal(p.callCountOf(origin),8800);
+  } finally {
+    if (saved==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=saved;
+  }
+});
+
+test('REG-AUTO-EDGE: stable grouping, budget prefixes and exclusive 64-bit region end',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const start=0xfffffffffffff000n;
+  const symbols=new SymbolIndex({funcs:[start,start+128n],funcEnds:[start+128n,start+256n]});
+  const regions=[{vmAddr:0n,size:0n},{vmAddr:start,size:-1n},{vmAddr:start,size:4096n}];
+  const to=BigUint64Array.of(start+128n,start,start+128n,start,start+128n);
+  const from=BigUint64Array.of(start,start+4n,start+8n,start+8n,start+12n);
+  const p=new ProgramIndex({callFrom:from,callTo:to,callKind:Uint8Array.of(1,0,0,2,0),regions},symbols,null);
+  const {program}=autoIndices(p,symbols);
+  assert.equal(program._regionFor(0n),null);
+  assert.equal(program._regionFor(0xffffffffffffffffn),p.regions[2]);
+  for (let i=0;i<=6;++i) {
+    const options=()=>{let left=i;return {limit:3,budget:{spend:()=>--left>=0}};};
+    for (const [fn,addr] of [['callersOf',start+128n],['calleesOf',start]]) {
+      const actual=program[fn](addr,options()),expected=p[fn](addr,options());
+      assert.deepEqual(actual,expected);
+      assert.equal(actual.budgetExhausted,expected.budgetExhausted);
+      assert.equal(actual.queryLimited,expected.queryLimited);
+    }
+  }
+});

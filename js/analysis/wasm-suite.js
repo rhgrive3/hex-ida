@@ -23,6 +23,7 @@ import {
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
 } from './wasm-objc-swift-scanner.js';
+import { autoIndices } from './auto-structure-wasm.js';
 import { runAutoBatch, requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
@@ -795,6 +796,7 @@ function graphTargetWriter(nodes, src, dst) {
 
 export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false, engine = null, wasmExports = null, autoWasm = false } = {}) {
   if (!program || typeof program.calleesOf !== 'function') return null;
+  if (autoWasm) ({ program, symbols } = autoIndices(program,symbols));
   const limit = 262144;
   let nodes = null;
   let nodesMatchSymbolsFuncs = false;
@@ -1150,7 +1152,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
  */
 export function runWasmStructuralAnalysis(opts = {}) {
   assertNotMainThreadWasm('runWasmStructuralAnalysis');
-  const o = opts || {};
+  const o = opts?.autoWasm ? { ...opts, ...autoIndices(opts.program,opts.symbols) } : opts || {};
   if (o.budget && typeof o.budget.throwIfAborted === 'function') o.budget.throwIfAborted();
   const arch = o.arch || 'arm64';
   const common = o.autoWasm ? { autoWasm: true } : {};

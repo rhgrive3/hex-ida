@@ -328,6 +328,81 @@ bool field_access(U* p,U words,U n,U m,bool packet) {
   p[5]=full!=0;
   return true;
 }
+// REG-AUTO-XREF (wasm-auto-links.test.mjs). Assign equal table addresses
+// and kinds the same ID even when a different span separates duplicates.
+bool tableKeys(U* p,U words,U n) {
+  if (n>65536 || words!=7ull*n+1) return false;
+  auto* values=reinterpret_cast<V*>(p);
+  U* keys=p+4*n;
+  auto* slots=keys+n;
+  const U count=2*n+1;
+  __builtin_memset(slots,0,count*sizeof(U));
+  for (U i=0;i<n;++i) {
+    const V va=values[2*i],kind=values[2*i+1];
+    U h=U((va^(va>>32)^kind^(kind>>32))*2654435761u)%count;
+    while (slots[h]) {
+      const U j=slots[h]-1;
+      if (values[2*j]==va && values[2*j+1]==kind) break;
+      h=(h+1)%count;
+    }
+    if (!slots[h]) slots[h]=i+1;
+    keys[i]=slots[h]-1;
+  }
+  return true;
+}
+
+// Constant sites arrive in monotonically increasing PC order, so owner
+// ordinals never decrease. The last owner for each table suffices across
+// batches. The Wasm owner lookup supplies global ordinals directly.
+bool indexedLinks(U* p,U words,U n,U tables) {
+  if (tables>65536 || n>16384 || words!=5ull+11ull*n+tables) return false;
+  auto* rows=reinterpret_cast<Link*>(p+4);
+  auto* slots=p+4+9*n;
+  auto* last=slots+2*n+1;
+  const U count=2*n+1;
+  __builtin_memset(slots,0,count*sizeof(U));
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (r.owner==UINT32_MAX || r.type>3) return false;
+    const U owner=r.owner;
+    U h=(owner*2654435761u)%count;
+    while (slots[h] && rows[slots[h]-1].seen!=owner) h=(h+1)%count;
+    if (!slots[h]) slots[h]=i+1;
+    r.owner=slots[h]-1;
+    r.seen=owner;
+    if (r.type==3) {
+      if (r.key>=tables || last[r.key]>owner+1) return false;
+      r.type=last[r.key]==owner+1 ? 4 : 3;
+      last[r.key]=owner+1;
+    }
+  }
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    r.key=i;
+    r.seen=r.type==4;
+    if (r.seen) r.type=3;
+  }
+  return link(p,4+9*n,n);
+}
+
+// Match sorted starts with sorted names, preserving the first matching
+// source row across duplicate addresses, including at a window boundary.
+bool symbolNames(U* p,U words,U n,U m) {
+  if (words!=2ull+3ull*n+2ull*m || !n || !m) return false;
+  const auto* starts=reinterpret_cast<V*>(p+2);
+  const auto* names=starts+n;
+  auto* output=p+2+2*n+2*m;
+  U i=0,j=0;
+  while (i<n && j<m) {
+    if (names[j]<starts[i]) ++j;
+    else {
+      output[i]=names[j]==starts[i] ? j+1 : 0;
+      ++i;
+    }
+  }
+  p[0]=i; p[1]=j;
+  return true;
+}
 } // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_xref")
@@ -353,6 +428,9 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 11: case 40: ok=field_access(p,words,n,flags,cmd==40); break;
     case 12: case 13: ok=hit_order(p,words,n,flags,cmd==13); break;
     case 14: if (words>=6) ok=merge_hits(p,words,n,flags,p[1],true); break;
+    case 15: ok=indexedLinks(p,words,n,flags); break;
+    case 16: ok=tableKeys(p,words,n); break;
+    case 17: ok=symbolNames(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;
       const auto* roles=reinterpret_cast<const uint8_t*>(p+5);

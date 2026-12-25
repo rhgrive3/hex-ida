@@ -5,6 +5,7 @@
  */
 import './words.js';
 
+const nativeIndex = Symbol.for('hex.autoIndex');
 const Words = globalThis.Words;
 export const KIND = Words.KIND;
 
@@ -91,6 +92,8 @@ function freezeRecordArray(value) {
 
 
 function lowerBound(values, order, addr) {
+  const lookup = order[nativeIndex];
+  if (lookup) return lookup.state.bound(lookup.keys,addr,false);
   let lo = 0, hi = order.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
@@ -100,6 +103,8 @@ function lowerBound(values, order, addr) {
   return lo;
 }
 function upperBound(values, order, addr) {
+  const lookup = order[nativeIndex];
+  if (lookup) return lookup.state.bound(lookup.keys,addr,true);
   let lo = 0, hi = order.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
@@ -108,7 +113,8 @@ function upperBound(values, order, addr) {
   }
   return lo;
 }
-function lowerBoundDirect(values, addr) {
+function lowerBoundDirect(values, addr, state) {
+  if (state) return state.bound(values,addr);
   let lo = 0, hi = values.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
@@ -485,6 +491,7 @@ function transportCount(value, fallback, field) {
 }
 
 export class ProgramIndex {
+  get [Symbol.for('hex.indexType')]() { return this.constructor === ProgramIndex; }
   constructor(scan, symbols, region) {
     const s = scan || {};
     this.region = region || null;
@@ -642,13 +649,13 @@ export class ProgramIndex {
 
   _callToOrder() {
     if (!this._byCallTo) {
-      this._byCallTo = sortBigUint64Order(this.callTo);
+      this._byCallTo = this[nativeIndex] ? this[nativeIndex].order(this.callTo) : sortBigUint64Order(this.callTo);
     }
     return this._byCallTo;
   }
   _refToOrder() {
     if (!this._byRefTo) {
-      this._byRefTo = sortBigUint64Order(this.refTo);
+      this._byRefTo = this[nativeIndex] ? this[nativeIndex].order(this.refTo) : sortBigUint64Order(this.refTo);
     }
     return this._byRefTo;
   }
@@ -785,7 +792,9 @@ export class ProgramIndex {
     const msgSendStubRe = /^_?objc_msgSend(?:Super2?)?\$(.+)$/;
     const msgSendRe = /^_?objc_msgSend(?:Super2?)?(?:_stret|_fpret|_fp2ret|_noarg|_debug|_fixup)*$/;
     const callOrder = this._callToOrder();
-    if (typeof this.symbols?.nameAt === 'function' && callOrder.length > 0) {
+    if (this[nativeIndex] && typeof this.symbols?.nameAt === 'function') {
+      this[nativeIndex].messages(this,callOrder,stubsBySelector,msgSendAddrs);
+    } else if (typeof this.symbols?.nameAt === 'function' && callOrder.length > 0) {
       let prevAddr = null;
       for (let i = 0; i < callOrder.length; i++) {
         const calleeAddr = this.callTo[callOrder[i]];
@@ -838,6 +847,7 @@ export class ProgramIndex {
   }
   _regionFor(addr) {
     const bounds = this._regionBounds;
+    if (this[nativeIndex]) return this[nativeIndex].region(bounds,BigInt(addr),false)?.region ?? null;
     const len = bounds.length;
     if (len === 0) return null;
     const a = typeof addr === 'bigint' ? addr : BigInt(addr);
@@ -916,7 +926,7 @@ export class ProgramIndex {
       return completeness([], sourceCapped, sourceLabel, false, reason, false);
     }
 
-    const seen = new Map();
+    const seen = new Map(), events = this[nativeIndex] ? [] : null;
     let queryLimited = false;
     let budgetExhausted = false;
 
@@ -925,7 +935,7 @@ export class ProgramIndex {
       if (!kind || !includeSet.has(kind)) return;
       if (caller != null && caller === targetAddr && !isProvenEdgeKind(kind)) return;
       const proven = isProvenEdgeKind(kind);
-      const key = `${caller != null ? caller.toString() : 's' + String(site)}:${kind}`;
+      const key = events ? null : `${caller != null ? caller.toString() : 's' + String(site)}:${kind}`;
       const existing = seen.get(key);
       if (existing) {
         existing.count++;
@@ -956,7 +966,8 @@ export class ProgramIndex {
         evidence,
       };
       if (rowExtra) Object.assign(entry, rowExtra);
-      seen.set(key, entry);
+      if (events) events.push(entry);
+      else seen.set(key, entry);
     };
 
     // 1. Direct / tail / pre-resolved call table edges
@@ -1254,7 +1265,7 @@ export class ProgramIndex {
     }
 
     // Deterministic address-ordered output (never rely on Map insertion order)
-    const sorted = Array.from(seen.values()).sort(cmpEdgeDeterministically);
+    const sorted = events ? this[nativeIndex].edges(events,true) : Array.from(seen.values()).sort(cmpEdgeDeterministically);
     let out = sorted;
     if (sorted.length > limit) {
       queryLimited = true;
@@ -1380,13 +1391,13 @@ export class ProgramIndex {
       return owner != null ? owner === startAddr : site === startAddr;
     };
 
-    const outMap = new Map();
+    const outMap = new Map(), events = this[nativeIndex] ? [] : null;
     let budgetExhausted = false;
     const recordOut = (to, site, kind, evidence, extra = null) => {
       if (to == null || !includeSet.has(kind)) return;
       if (to === startAddr && !isProvenEdgeKind(kind)) return;
       const proven = isProvenEdgeKind(kind);
-      const key = `${to.toString()}:${kind}`;
+      const key = events ? null : `${to.toString()}:${kind}`;
       const existing = outMap.get(key);
       if (existing) {
         existing.count++;
@@ -1397,7 +1408,7 @@ export class ProgramIndex {
         }
         return;
       }
-      outMap.set(key, {
+      const entry = {
         from: startAddr,
         to,
         addr: to,
@@ -1410,7 +1421,9 @@ export class ProgramIndex {
         candidate: !proven,
         evidence: { site, insnAddr: site, ...evidence },
         ...(extra || {}),
-      });
+      };
+      if (events) events.push(entry);
+      else outMap.set(key,entry);
     };
 
     // An open-ended query for a known owner ends at the first unowned gap.
@@ -1428,7 +1441,7 @@ export class ProgramIndex {
 
     // 1. Direct / tail / inline indirect-resolved calls
     if (wantsDirect || wantsTail || wantsIndirectResolved) {
-      let i = lowerBoundDirect(this.callFrom, startAddr);
+      let i = lowerBoundDirect(this.callFrom, startAddr, this[nativeIndex]);
       for (; i < this.callFrom.length; i++) {
         const fromSite = this.callFrom[i];
         if (outsideRange(fromSite)) break;
@@ -1560,7 +1573,7 @@ export class ProgramIndex {
 
     // 5. Address-taken references from caller to target function starts (candidate)
     if (!budgetExhausted && wantsAddrTaken && this.refFrom.length > 0) {
-      let i = lowerBoundDirect(this.refFrom, startAddr);
+      let i = lowerBoundDirect(this.refFrom, startAddr, this[nativeIndex]);
       for (; i < this.refFrom.length; i++) {
         const site = this.refFrom[i];
         if (outsideRange(site)) break;
@@ -1573,7 +1586,7 @@ export class ProgramIndex {
       }
     }
 
-    const sorted = Array.from(outMap.values()).sort(cmpEdgeDeterministically);
+    const sorted = events ? this[nativeIndex].edges(events,false) : Array.from(outMap.values()).sort(cmpEdgeDeterministically);
     let queryLimited = false;
     let out = sorted;
     if (limit <= 0) {
@@ -1718,7 +1731,7 @@ export class ProgramIndex {
     if (startAddr == null || (end != null && endAddr == null)) {
       return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason || 'invalid-reference-range');
     }
-    const out = []; let i = lowerBoundDirect(this.refFrom, startAddr), queryLimited = false;
+    const out = []; let i = lowerBoundDirect(this.refFrom, startAddr, this[nativeIndex]), queryLimited = false;
     for (; i < this.refFrom.length; i++) {
       const from = this.refFrom[i]; if (endAddr != null && from >= endAddr) break;
       if (out.length >= limit) { queryLimited = true; break; }
@@ -1758,6 +1771,7 @@ export class ProgramIndex {
     if(!(first>=0)){stats.covered=false;return stats;}
     const maxCovered = Math.min(span.kindsCovered, span.kinds.length);
     if(last>maxCovered){last=maxCovered;stats.covered=false;}
+    if (this[nativeIndex]) return this[nativeIndex].countKinds(span.kinds,first,last,stats);
     for (let i = first; i < last; i++) {
       const k = span.kinds[i]; stats.total++;
       switch (k) {

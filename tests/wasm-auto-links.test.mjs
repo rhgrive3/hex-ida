@@ -216,3 +216,21 @@ test('REG-AUTO-RANGES automatic call windows respect missing ends, overlapping r
   program.callFrom[65536] = base+16n;
   assert.deepEqual([...run().edgeSrc],[0,2]);
 });
+
+test('REG-AUTO-XREF: sorted and unsorted symbol joins preserve duplicate precedence and refresh provider state',async()=>{
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const base=0x9123456700000000n;
+  const funcs=BigUint64Array.of(base,base+8n,base+16n);
+  const provider={funcs,addrs:BigUint64Array.of(base,base,base+8n),names:['','second','third'],renames:new Map()};
+  const before=getWasmCallCount('auto_xref');
+  assert.deepEqual(autoXref.normalize(provider,null).map(f=>f.name),[null,'third',null]);
+  assert.ok(getWasmCallCount('auto_xref')-before>=4);
+  provider.addrs[0]=base+16n;
+  provider.names[2]='changed';
+  provider.renames.set(String(base+16n),'renamed');
+  assert.deepEqual(autoXref.normalize(provider,null).map(f=>f.name),['second','changed','renamed']);
+  const vtables=[{firstFnVa:base+16n},{firstFnVa:base},{firstFnVa:base+16n}];
+  const out=autoXref.link({functions:provider,vtables},()=>assert.fail('no code'));
+  assert.equal(out.stats.vtableLinks,3);
+  assert.equal(out.byFunction['0x'+(base+16n).toString(16)].vtableRefs.length,2);
+});

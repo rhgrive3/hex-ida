@@ -23,7 +23,7 @@ import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
 import { fingerprintFunctions } from './fingerprint/index.js';
-import { symbolWindowEnds } from './analysis/auto-structure-wasm.js';
+import { autoIndices, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
@@ -141,6 +141,7 @@ export async function buildRecognitionState({
   isCurrent = () => true,
 } = {}) {
   if (!sym || sym === EMPTY_INDEX) return null;
+  if (autoWasm) sym = autoIndices(null,sym).symbols;
   // Recognition coverage is analysis authority: only a primitive finite number
   // may set the budgets, everything else falls back to the defaults (#5447).
   const max = Math.min(500_000, Math.max(1_000, coverageBudgetNumber(maxFunctions, 350_000)));
