@@ -45,8 +45,10 @@ export function renderGraph(nodes, edges, opts) {
   for (const [id, cls] of [['ga', 'g-arrow'], ['gt', 'g-arrow true'], ['gf', 'g-arrow false'], ['gb', 'g-arrow back']]) {
     const marker = svgEl('marker', {
       id: markerPrefix + id, viewBox: '0 0 10 10', refX: 8, refY: 5,
-      markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse',
-      markerUnits: 'strokeWidth',
+      // One size for every head: scaling with the line made the head of a
+      // function called four times larger than the box it points at.
+      markerWidth: 10, markerHeight: 10, orient: 'auto-start-reverse',
+      markerUnits: 'userSpaceOnUse',
     });
     marker.append(svgEl('path', { d: 'M 0 0 L 10 5 L 0 10 z', class: cls }));
     defs.append(marker);
@@ -97,7 +99,7 @@ export function renderGraph(nodes, edges, opts) {
       'marker-end': 'url(#' + markerPrefix + markerId + ')',
       'pointer-events': 'none',
     });
-    const baseWidth = e.kind === 'back' ? 2.5 : 1.6 + Math.min(3, Math.log2(e.count || 1) * .8);
+    const baseWidth = e.kind === 'back' ? 2.5 : 1.6 + Math.min(1.6, Math.log2(e.count || 1) * .6);
     if (e.count > 1) path.style.strokeWidth = String(baseWidth);
     edgeMeta.set(hit, { path, halo, baseWidth, haloBase });
     for (const id of [e.from, e.to]) {
@@ -430,28 +432,32 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     mk(pick('全体', 'Fit'), pick('全体を画面に収める', 'Fit graph to view'), fit));
   // REG-UI-FLOW-READ: keep the text at legible scale while showing where
   // the viewport sits in a large graph. The overview lives in the tool row,
-  // so it cannot cover an instruction or intercept a drag across the graph.
+  // so on a small screen it cannot cover an instruction or intercept a drag.
+  // A wide canvas has empty corners: theme.css lifts it there at true scale.
   let drawPosition = () => {};
   if (viewKey && layout.pos.size > 1) {
+    const k = Math.min(180 / layout.width, 150 / layout.height);
+    const miniW = layout.width * k, miniH = layout.height * k;
     const mini = svgEl('svg', {
-      class: 'graph-overview', 'aria-hidden': 'true', viewBox: '0 0 160 36',
+      class: 'graph-overview', 'aria-hidden': 'true', viewBox: '0 0 ' + miniW + ' ' + miniH,
+      preserveAspectRatio: 'none', style: '--mini-w:' + miniW + 'px;--mini-h:' + miniH + 'px',
     });
-    const sx = 160 / layout.width, sy = 36 / layout.height;
+    const sx = k, sy = k;
     const blocks = [];
     for (const box of layout.pos.values()) {
-      const x = Math.round(box.x * sx), y = Math.round(box.y * sy);
-      const w = Math.max(2, Math.round(box.w * sx)), h = Math.max(1, Math.round(box.h * sy));
+      const x = (box.x * sx).toFixed(1), y = (box.y * sy).toFixed(1);
+      const w = Math.max(2, box.w * sx).toFixed(1), h = Math.max(1, box.h * sy).toFixed(1);
       blocks.push(`M${x} ${y}h${w}v${h}h-${w}Z`);
     }
     const windowRect = svgEl('rect', { class: 'graph-window' });
     mini.append(svgEl('path', { d: blocks.join('') }), windowRect);
     bar.append(mini);
     drawPosition = () => {
-      const w = Math.min(160, viewW * sx / scale), h = Math.min(36, viewH * sy / scale);
+      const w = Math.min(miniW, viewW * sx / scale), h = Math.min(miniH, viewH * sy / scale);
       windowRect.setAttribute('width', w);
       windowRect.setAttribute('height', h);
-      windowRect.setAttribute('x', Math.min(160 - w, scrollLeft * sx / scale));
-      windowRect.setAttribute('y', Math.min(36 - h, scrollTop * sy / scale));
+      windowRect.setAttribute('x', Math.min(miniW - w, scrollLeft * sx / scale));
+      windowRect.setAttribute('y', Math.min(miniH - h, scrollTop * sy / scale));
     };
     mini.addEventListener('click', event => {
       const box = mini.getBoundingClientRect();

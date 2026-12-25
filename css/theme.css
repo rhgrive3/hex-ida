@@ -300,6 +300,7 @@
   justify-self: start;
   width: 100cqi;
   justify-content: center;
+  align-items: center;
   left: 0;
   right: auto;
   bottom: 0;
@@ -952,6 +953,18 @@
     background: var(--ui-surface-2); fill: var(--syntax-muted); border-radius: 3px;
   }
 }
+@container (min-width: 760px) {
+  .ui-graph-shell .graph-tools .graph-overview {
+    position: absolute; right: 12px; bottom: calc(100% + 12px); margin: 0;
+    width: var(--mini-w); height: var(--mini-h); padding: 6px; box-sizing: content-box;
+    border: 1px solid var(--ui-border); border-radius: 6px;
+    background: color-mix(in srgb, var(--ui-surface) 88%, transparent);
+  }
+}
+.product-ui-ready .ui-graph-shell .graph-legend { padding: 8px 2px; border: 0; background: none; }
+.product-ui-ready .graph-legend .lg-true i { border-color: var(--syntax-reg); }
+.product-ui-ready .graph-legend .lg-false i { border-color: var(--syntax-flow); }
+.product-ui-ready .graph-legend .lg-back i { border-color: var(--ui-accent); }
 .graph-overview .graph-window { fill: var(--ui-accent-soft); fill-opacity: .45; stroke: var(--ui-accent); stroke-width: 2; }
 @media (min-height: 481px) and (min-width: 900px) {
   @container code-canvas (max-width: 889px) {
