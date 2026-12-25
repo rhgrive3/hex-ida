@@ -256,7 +256,7 @@
   .app > .addrbar { height: 44px; } .addrbar > :is(button, .addr-cur, .addr-region) { height: 44px; }
   .addrbar .addr-star { width: 44px; }
   .ui-product-chrome :is(.ui-chrome-back, .ui-chrome-forward, .ui-more-button), .ui-product-chrome .ai-launcher.is-docked { width: 44px; height: 44px; }
-  .ui-screen[data-screen="explorer"] .ui-tab-rail { top: 232px; } .ui-screen[data-screen="explorer"] .ui-tab { min-height: 40px; height: 40px; font-size: 15px; } .ui-explorer-controls { height: 48px; }
+  :root .ui-screen[data-screen="explorer"] .ui-tab-rail { top: 232px; } :root .ui-screen[data-screen="explorer"] .ui-tab { min-height: 40px; height: 40px; font-size: 15px; } .ui-explorer-controls { height: 48px; }
   .nt-pane-head { height: 44px; } .nt-ins-action { min-height: 48px; }
   .segmented { height: 34px; } .app .segmented .seg { height: 30px; } .addrbar .addr-modes { top: 9px; } .app #btn-explain { height: 34px; }
   .ui-command-center, .ui-command-center .ui-global-command { height: 36px; }
