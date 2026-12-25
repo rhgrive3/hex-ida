@@ -704,3 +704,11 @@ test('REG-TREE-EXCLUSIVE: explicit top bounds and sizes survive duplicate interv
   items.push({va:start,end:start+1n});
   assert.deepEqual(autoTree.intervals(items),[{start,end:0n}]);
 });
+
+test('REG-TREE-EXCLUSIVE: reject invalid addresses and lengths before narrowing', () => {
+  const top=1n<<64n;
+  for (const row of [{va:top},{va:-1n},{va:1n,end:top+1n},{va:1n,end:-1n},
+    {va:0n,size:top+1n},{va:0n,size:-1n},{va:top-2n,size:3n}]) {
+    assert.throws(()=>autoTree.intervals([row]),{code:'AUTO_WASM_REQUIRED'});
+  }
+});

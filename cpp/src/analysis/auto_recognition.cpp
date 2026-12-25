@@ -182,7 +182,10 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
   uint32_t seen = 0;
   for (unsigned i=0; i<n; ++i) {
     auto* r = data+stride*i;
-    const unsigned len = unsigned(r[2]);
+    // REG-SYMBOL-EXCLUSIVE. A carried end must have zero low bits.
+    const bool top=unsigned(r[2])>>31;
+    if (top && r[1]) return HEX_ERR_INVALID_ARG;
+    const unsigned len = unsigned(r[2])&0x7fffffffu;
     // REG-SYMBOL-STREAM (tests/wasm-auto-recognition.test.mjs): merging
     // the two passes must still reject a 524288-unit classifier name.
     if (len > remaining || (classify && len > (1048576 - sizeof(Row))/2))
@@ -195,7 +198,9 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
       const auto c = p[k];
       if (c == 10 || c == 13 || c == 0x2028 || c == 0x2029) method = false;
     }
-    r[0] = r[1] > r[0] ? r[1]-r[0] : 0;
+    // For the entire address space the public Number extent is the
+    // same for UINT64_MAX and 2^64. Avoid producing a wrapped zero.
+    r[0] = top ? (r[0] ? uint64_t(0)-r[0] : ~uint64_t(0)) : r[1]>r[0] ? r[1]-r[0] : 0;
     r[1] = method ? j-9 : 0;
     if (classify) {
       const uint32_t flags = NoVendor | (r[2] ? Objc : 0u) | (method ? Swift : 0u);

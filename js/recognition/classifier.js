@@ -378,7 +378,7 @@ function symbolBatches(rows, classify, isCurrent, scores) {
       // REG-SYMBOL-PALETTE / REG-SYMBOL-STREAM: 2**64+7 must not
       // become end 7, nor may 2**32+1 owners become a unique owner.
       if (address == null || address < 0n || address > 0xffffffffffffffffn ||
-          end < 0n || end > 0xffffffffffffffffn ||
+          end < 0n || end > (1n << 64n) ||
           !Number.isInteger(owners) || owners < 0 || owners > 0xffffffff) autoWasmRequired(domain,operation);
       inputs.push({address,end,name,owners,objc:classify ? row.objc : null});
       bytes += width;
@@ -396,7 +396,9 @@ function symbolBatches(rows, classify, isCurrent, scores) {
         const {address,end,name,owners} = inputs[i];
         header[3*i] = address;
         header[3*i+1] = end;
-        words[6*i+4] = name?.length ?? 0;
+        // REG-SYMBOL-EXCLUSIVE. The bounded UTF-16 length leaves bit
+        // 31 available for the exclusive upper-address carry.
+        words[6*i+4] = (name?.length ?? 0) | (end === 1n<<64n ? 0x80000000 : 0);
         words[6*i+5] = owners;
         if (name) for (let j=0; j<name.length; ++j) text[pos++] = name.charCodeAt(j);
       }

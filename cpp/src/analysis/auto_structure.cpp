@@ -758,8 +758,12 @@ struct Window {
   U flags, reserved;
 };
 static_assert(sizeof(Window) == 64);
-bool symbolBounds(U* p, U words, U n) {
-  if (!n || n > 8192 || words != 16*n) return false;
+bool symbolBounds(U* p, U words, U n,U extended) {
+  if (!n || n > 8192 || words != 16*n || extended>1) return false;
+  // REG-SYMBOL-EXCLUSIVE (wasm-auto-recognition.test.mjs). A 16-byte
+  // function ending at 2^64 has a valid upper bound. Carry it separately
+  // from zero until the full input has been consumed, including runs.
+  U high[256]={};
   enum : U {
     Table = 1, Regions = 2, Inside = 4, Next = 8, Same = 16, Loader = 32, Split = 64,
     Init = 128, Fini = 256, Section = 512, WindowAddresses = 1024, Limit = 2048
@@ -779,6 +783,7 @@ bool symbolBounds(U* p, U words, U n) {
     const auto within = [&](V end) {
       return end > w.start && (!(f & Inside) || !w.regionEnd || end <= w.regionEnd);
     };
+    bool top=false;
     V end = within(w.declared) ? w.declared : 0;
     if ((f & Split) && (!end || w.cap < end)) end = w.cap;
     if (!within(end)) end = 0;
@@ -790,18 +795,20 @@ bool symbolBounds(U* p, U words, U n) {
         // A section may terminate exactly at 2^64. This is a valid
         // ceiling for a nearer start, not a wrapped low address.
         if (!(f & Limit) && within(w.loaderEnd) && (!end || w.loaderEnd < end)) end = w.loaderEnd;
-        if ((f & Limit) && !end && !w.regionEnd) {
-          for (U j=first;j<=i;++j) reinterpret_cast<V*>(p)[j]=0;
-          continue;
-        }
+        top=(f & Limit) && !end && !w.regionEnd;
       }
-      if (!end && !local && !(f & Table) && (f & Inside)) {
-        end = w.regionEnd - w.start < 0x40000 ? w.regionEnd : w.start + 0x40000;
+      if (!top && !end && !local && !(f & Table) && (f & Inside)) {
+        if (!w.regionEnd && w.start>~V(0)-0x40000) top=true;
+        else end = w.regionEnd && w.regionEnd-w.start<0x40000 ? w.regionEnd : w.start+0x40000;
       }
     }
-    if ((f & Regions) && !(f & Inside)) end=0;
-    for (U j=first;j<=i;++j) reinterpret_cast<V*>(p)[j]=end;
+    if ((f & Regions) && !(f & Inside)) { end=0; top=false; }
+    for (U j=first;j<=i;++j) {
+      reinterpret_cast<V*>(p)[j]=end;
+      if (top) high[j/32]|=1u<<(j%32);
+    }
   }
+  if (extended) for (U j=0;j<(n+31)/32;++j) p[2*n+j]=high[j];
   return true;
 }
 
@@ -1319,7 +1326,7 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 34: ok=foldEdges(ptr,words,n,m,flags); break;
     case 27: ok=executableRegions(ptr,words,n,m,flags); break;
     case 25: ok=symbolOrder(ptr,words,n); break;
-    case 26: ok=symbolBounds(ptr,words,n); break;
+    case 26: ok=symbolBounds(ptr,words,n,flags); break;
     case 22: ok=constSections(ptr,words,n); break;
     case 23: ok=unshown(ptr,words,n,m,flags); break;
     case 21: ok=seeds(ptr,words,n); break;

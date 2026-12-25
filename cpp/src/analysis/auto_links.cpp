@@ -177,6 +177,10 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
       // [start, optional first excluded call, ends...] -> high, row count.
       if (calls > 1 || rows > 16384 || bytes != 16 + rows * 9) return -1;
       const auto* top = block + (rows + 2) * 8;
+      // REG-CALL-CARRY (wasm-auto-links.test.mjs). A carry byte of
+      // two, or a carry plus a low word, cannot represent a valid end.
+      for (uint32_t j=0;j<rows;++j)
+        if (top[j]>1 || (top[j] && a[2+j])) return -1;
       bool high_top = false;
       uint32_t i = 0;
       for (; i < rows; ++i) {
@@ -218,6 +222,8 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
     // REG-AUTO-CALL-MERGE (wasm-auto-links.test.mjs): each overlapping
     // function sees the same site. Unindexed proven destinations consume
     // the 200-target budget, duplicate and speculative destinations do not.
+    // REG-CALL-CARRY. Enforce the same wire contract during the join.
+    if (top_bytes && (top[i]>1 || (top[i] && end))) return -1;
     const bool at_top = top_bytes && top[i];
     for (uint32_t k = pos; k < calls && (at_top || from[k] < end) && distinct < kFanout; ++k) {
       if (kind_bytes && kind[k] > 2) continue;

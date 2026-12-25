@@ -133,7 +133,11 @@ export function symbolWindowEnds(sym, first, n) {
     words[16*i+14] = flags;
     region = nextRegion;
   }
-  return new BigUint64Array(call(words,26,n,0,0,2*n).buffer);
+  // REG-SYMBOL-EXCLUSIVE. Only pages with a carry need expanded BigInts.
+  const output=call(words,26,n,0,1,2*n+Math.ceil(n/32));
+  const ends=new BigUint64Array(output.buffer,0,n), high=output.subarray(2*n);
+  if (!high.some(Boolean)) return ends;
+  return Array.from(ends,(end,i)=>high[i>>>5] & (1<<(i&31)) ? 1n<<64n : end);
 }
 
 export function symbolOrder(scores) {

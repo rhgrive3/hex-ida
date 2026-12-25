@@ -295,3 +295,21 @@ test('REG-AUTO-RANGES #10180 typed windows include UINT64_MAX only below an excl
   program.callKind[0] = 7;
   assert.deepEqual([...extractCallGraphFromProgram(program, symbols, {autoWasm: true}).edgeSrc], []);
 });
+
+test('REG-CALL-CARRY: reject invalid top flags and nonzero low words in both call layouts', () => {
+  const ex=getHexEngineExports();
+  const ptr=ex.hex_engine_scratch_alloc(64);
+  try {
+    const block=new Uint8Array(ex.memory.buffer,ptr,64);
+    for (const [low,carry] of [[0,2],[1,1]]) {
+      block.fill(0);
+      block[16]=low;
+      block[24]=carry;
+      assert.equal(ex.hex_auto_merge_calls(ptr,25,0,0,1,0,0,257),-1);
+      block.fill(0);
+      block[8]=low;
+      block[40]=carry;
+      assert.equal(ex.hex_auto_merge_calls(ptr,41,1,0,1,1,1,2),-1);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

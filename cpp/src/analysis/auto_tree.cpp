@@ -1247,7 +1247,11 @@ bool intervals(U* p,U words,U n,U last,U extended) {
     p[0]=1;
     if (bits&1) p[0]=2;
     else if (stop>va) end=stop;
-    else if (extended && ((bits&2) || size>~V(0)-va)) p[0]=2;
+    else if (extended && ((bits&2) || size>~V(0)-va)) {
+      // REG-TREE-EXCLUSIVE. Only exactly 2^64 is a valid carry.
+      if (va+size!=0) return false;
+      p[0]=2;
+    }
     else if (size<=~V(0)-va && size) end=va+size;
   }
   if (last && p[0]) {

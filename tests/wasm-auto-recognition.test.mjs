@@ -354,3 +354,24 @@ test('REG-WINDOW-RUN: duplicate starts use the rightmost evidence even across a 
     assert.deepEqual([...symbolWindowEnds(index,8192,3)],[10n,10n,0n]);
   }
 });
+
+test('REG-SYMBOL-EXCLUSIVE: retain 2^64 through the recognition window and size calculation', async () => {
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {symbolWindowEnds,autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {buildRecognitionState}=await import('../js/app.js');
+  const {autoSymbolWindows}=await import('../js/recognition/classifier.js');
+  const top=1n<<64n, start=top-16n;
+  const sym=new SymbolIndex({funcs:BigUint64Array.of(start),regions:[{exec:true,vmAddr:start,size:16n}]});
+  assert.equal(sym.functionWindowBound(start),top);
+  for (const s of [sym,autoIndices(null,sym).symbols]) {
+    assert.equal(symbolWindowEnds(s,0,1)[0],top);
+    assert.equal((await buildRecognitionState({sym:s,autoWasm:true,knowledgeLimit:0})).records[0].fingerprint.size,16);
+  }
+  const loader=new SymbolIndex({funcs:BigUint64Array.of(start),functionProvenance:[
+    {loaderEntryContracts:['DT_INIT'],analysisWindow:{kind:'elf-loader-entry-section',start,end:top,sectionIndex:0}}]});
+  assert.equal(symbolWindowEnds(loader,0,1)[0],top);
+  const rows=[{address:0n,windowEnd:top},{address:start,windowEnd:top},{address:start,windowEnd:0n}];
+  autoSymbolWindows(rows);
+  assert.deepEqual(rows.map(r=>r.size),[Number(top),16,0]);
+  assert.throws(()=>autoSymbolWindows([{address:start,windowEnd:top+1n}]),{code:'AUTO_WASM_REQUIRED'});
+});

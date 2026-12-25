@@ -997,13 +997,15 @@ function intervals(items) {
     const values = new BigUint64Array(data.buffer, 24, 3*n+2);
     for (let i = 0; i < n; ++i) {
       const row = items[sorted[8 * (base + i) + 4]];
-      values[3 * i] = row.va;
       // REG-TREE-EXCLUSIVE. End and length can reach 2^64. Keep
       // their high bits separate from the zero (unspecified) sentinel.
       const top = 1n << 64n, end = row.end ?? 0n, size = row.size ?? 0n;
-      values[3 * i + 1] = end >= top ? 0n : end;
-      values[3 * i + 2] = size >= top ? 0n : size;
-      const flags = Number(end >= top) | (Number(size >= top) << 1);
+      if (row.va<0n || row.va>=top || end<0n || end>top || size<0n || size>top)
+        autoWasmRequired('auto_tree.32','hex_auto_tree');
+      values[3 * i] = row.va;
+      values[3 * i + 1] = end === top ? 0n : end;
+      values[3 * i + 2] = size === top ? 0n : size;
+      const flags = Number(end === top) | (Number(size === top) << 1);
       data[10 + 6 * n + (i >>> 4)] |= flags << (2 * (i & 15));
     }
     call(data, 32, n, 1, Number(base + n === items.length));
