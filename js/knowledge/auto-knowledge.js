@@ -20,6 +20,18 @@ function run(stage, values, count, extra = [], ids = 0) {
     return code;
   });
 }
+export function recognitionPlan(max, limit, total) {
+  const d = new Float64Array(8);
+  d.set([typeof max==='number' ? max : NaN, typeof limit==='number' ? limit : NaN, total]);
+  run(4,d,0);
+  return {count:d[0],limit:d[1],covered:!!d[3],knowledgeComplete:!!d[4]};
+}
+
+export function recognitionTotals(hits) {
+  const d = new Float64Array(8);
+  run(5,d,hits.length,hits);
+  return [d[0],d[1]];
+}
 function symbols() {
   const ids = new Map();
   const id = v => {
@@ -41,23 +53,24 @@ export function coarse(fp, records, limit) {
   const {token} = symbols();
   const input = f => [f?.size,token(f?.normalizedBytesHash || f?.normalizedByteHash),
     token(f?.semanticHash),token(f?.instructionSequenceHash)];
-  const strong = [], weak = [];
-  let count = 0;
+  const pool = [null,[],[]];
+  let state = new Float64Array(8);
+  state[0]=1;
+  state[6]=limit;
   for (let base=0;base<records.length;base+=8192) {
     const slice=records.slice(base,base+8192);
     const d=new Float64Array(8+4*slice.length);
     d.set(input(fp));
+    d.set(state.subarray(4,7),4);
     slice.forEach((r,i) => d.set(input(r.fingerprint),8+4*i));
-    run(0,d,slice.length);
+    run(6,d,slice.length);
     for (const [i,r] of slice.entries()) {
       const kind=d[8+4*i];
-      if (kind===2) strong.push(r);
-      if (kind===1) weak.push(r);
+      if (kind) pool[kind].push(r);
     }
+    state=d;
   }
-  const pool=strong.length ? strong : weak;
-  count=pool.length;
-  return {records:pool.slice(0,limit),truncated:count>limit};
+  return {records:pool[state[0]],truncated:!!state[2]};
 }
 export function sizeMatch(size, other) {
   const d=new Float64Array(12);

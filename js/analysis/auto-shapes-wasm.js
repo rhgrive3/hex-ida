@@ -138,7 +138,7 @@ export function foldAutoShapes(scan) {
 
 export function autoShapeIndex(map) {
   const rows = Array.from(map?.values() || []);
-  const indices = new Map(), buckets = new Map(), answers = new Map();
+  const answers = new Map();
   const byMask = new Map([[1,[]],[2,[]],[4,[]],[8,[]],[16,[]]]);
   const n = rows.length;
   const api = {
@@ -146,31 +146,45 @@ export function autoShapeIndex(map) {
     evidence: (offset,id) => answers.get(offset)?.(goalMasks.get(id)) ?? null,
   };
   if (!n) return api;
+  const keys = new Map(), offsets = new Map();
+  const token = (dict, key) => {
+    if (!dict.has(key)) dict.set(key,dict.size);
+    return dict.get(key);
+  };
   let m = 0;
-  for (const [i,e] of rows.entries()) {
-    indices.set(e.key,i+1);
-    if (!buckets.has(e.offset)) buckets.set(e.offset,i);
-    m += e.usedAgainst?.size || 0;
-  }
+  for (const e of rows) m += e.usedAgainst?.size || 0;
+  const plan = new Uint32Array(9*n+2*m);
   const d = new Float64Array(n*W+2*m);
   let j = 0;
   for (const [i,e] of rows.entries()) {
     for (const [key,hits] of e.usedAgainst || []) {
-      d.set([indices.get('target:'+key) || 0,hits],n*W+2*j++);
+      plan[5*n+j] = token(keys,'target:'+key);
+      d[n*W+2*j+1] = hits;
+      ++j;
     }
-    const peer = e.key.startsWith('target:') ? 'amount:' : 'target:';
-    const other = indices.get(peer+(e.identity ?? 'unknown')+':'+e.offset);
+    const pair = (e.identity ?? 'unknown')+':'+e.offset;
+    plan.set([token(keys,e.key),token(keys,'target:'+pair),token(keys,'amount:'+pair),
+      +e.key.startsWith('target:'),token(offsets,e.offset)],5*i);
     d.set([Number(e.offset),e.size,Number(!!e.identityKnown),e.decreases,e.increases,e.clamped,e.crossObject,
       e.decreaseCrossObject ?? e.crossObject,e.decreaseAmountFromCall ?? e.amountFromCall,
-      e.usedAsAmount,e.usedScaled,e.usedCross,e.inBigObject,e.events,other || 0,j,buckets.get(e.offset)],i*W);
+      e.usedAsAmount,e.usedScaled,e.usedCross,e.inBigObject,e.events,0,j],i*W);
   }
-  send(d,2,n,m);
-  const resources = [];
+  send(plan,7,n,m);
+  for (let i=0;i<n;++i) {
+    d[i*W+14] = plan[5*i];
+    d[i*W+16] = plan[5*i+1];
+  }
+  for (let i=0;i<m;++i) d[n*W+2*i] = plan[5*n+i];
+  send(d,8,n,m);
   for (const [i,e] of rows.entries()) {
     const at = i*W;
     const roles = {role:roleName[d[at+19]],resource:d[at+20],damage:d[at+21]};
     const complete = map.complete !== false;
-    if (d[at+27]) resources[d[at+27]-1] = { mask:d[at+34], entry:{...e,score:roles.resource,role:roles.role,roles,complete} };
+    if (d[at+27]) {
+      const entry = {...e,score:roles.resource,role:roles.role,roles,complete};
+      byMask.get(8)[d[at+27]-1] = entry;
+      for (let k=0;k<3;++k) if (d[at+6+k]) byMask.get(1<<k)[d[at+6+k]-1] = entry;
+    }
     if (d[at+35]) byMask.get(16)[d[at+35]-1] = {...e,score:d[at+23],role:roles.role,roles,complete};
     if (!d[at+25]) continue;
     const offset = e.offset;
@@ -194,9 +208,6 @@ export function autoShapeIndex(map) {
       }
       return {codes,shape:e,complete};
     });
-  }
-  for (const {mask,entry} of resources) {
-    for (const [flag,list] of byMask) if (mask & flag) list.push(entry);
   }
   return api;
 }

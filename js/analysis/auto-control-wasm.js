@@ -1,5 +1,6 @@
 // @ts-check
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { addressRows } from './auto-summary-wasm.js';
 
 // Wire format of auto_control.cpp. One caller-owned snapshot per report.
 // No shared scratch view crosses a callback, a worker call or an await.
@@ -212,24 +213,26 @@ export function apiEdges(program, symbols) {
       edges.set(entry,2*i);
     }
     send(edges,n,0,0);
-    const groups=new Map(), callers=[];
+    const callers=new Array(n).fill(null);
     for (let i=0;i<n;++i) {
       if (!edges[2*i]) continue;
       const site=from[start+i];
       const fn=typeof site==='bigint' ? program.functionStartOf(site) : null;
-      if (typeof fn!=='bigint') { edges[2*i]=0; continue; }
-      if (!groups.has(fn)) groups.set(fn,groups.size);
       callers[i]=fn;
-      edges[2*i]=groups.get(fn)+1;
     }
-    const page=new Uint32Array(2*n+16*groups.size);
+    const groups=addressRows(callers);
+    const page=new Uint32Array(18*n);
     page.set(edges);
-    for (const [fn,id] of groups) {
-      const prior=snapshots.get(fn);
-      if (prior) page.set(prior,2*n+16*id);
+    for (let i=0;i<n;++i) {
+      page[2*i]=groups[i];
+      if (groups[i]!==i+1) continue;
+      const prior=snapshots.get(callers[i]);
+      if (prior) page.set(prior,2*n+16*i);
     }
-    send(page,n,groups.size,1);
-    for (const [fn,id] of groups) snapshots.set(fn,page.slice(2*n+16*id,2*n+16*(id+1)));
+    send(page,n,n,1);
+    for (let i=0;i<n;++i) if (groups[i]===i+1) {
+      snapshots.set(callers[i],page.slice(2*n+16*i,2*n+16*(i+1)));
+    }
     for (let i=0;i<n;++i) {
       if (!page[2*i]) continue;
       const fn=callers[i];

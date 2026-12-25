@@ -562,13 +562,22 @@ function extractFunctionBounds(fn, fallbackAddr = null) {
 // offsets first and copy only the spans selected by the native size check.
 const TINY_KINDS = ['', 'ret-only', 'thunk', 'getter', 'setter', 'const-ret', 'tiny'];
 function batchTinyWasm(functions, code, base, arch, maxBytes, byAddress, counts) {
-  const limit = Math.min(Math.floor(maxBytes), 0x7fffffff);
-  if (!limit || typeof functions[Symbol.iterator] !== 'function') return;
-  const batch = Math.max(1, Math.min(8192, Math.floor(1048576 / limit)));
+  if (typeof functions[Symbol.iterator] !== 'function') return;
+  const name = String(arch ?? '');
+  const planBytes = 40+4*Math.ceil(name.length/2);
+  const plan = requireAutoBatch('auto_tiny.arch', 'hex_auto_tiny', planBytes,
+    (scan, buffer, ptr) => {
+      new Float64Array(buffer,ptr,1)[0] = maxBytes;
+      const text = new Uint16Array(buffer,ptr+40,name.length);
+      for (let i=0;i<name.length;++i) text[i] = name.charCodeAt(i);
+      if (scan(ptr,planBytes,name.length,0,0,0n,2)) return null;
+      return new Uint32Array(buffer,ptr,10).slice();
+    });
+  const [limit,batch] = plan;
+  if (!limit) return;
   const input = new Uint32Array(16 + 6 * batch);
   const wide = new BigUint64Array(input.buffer);
-  const name = new TextEncoder().encode(String(arch ?? '').trim().toLowerCase());
-  if (name.length < 32) new Uint8Array(input.buffer, 32, 32).set(name);
+  input.set(plan.subarray(2),8);
   const src = code?.buffer;
   const start = code?.byteOffset || 0, length = code?.byteLength || 0;
   const addresses = [];

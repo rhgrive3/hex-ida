@@ -3,7 +3,7 @@ import { CATEGORY_ICON, categoryLabel } from '../appmap.js';
 import { featureIdAt } from '../features.js';
 import { autoApiBatch } from './auto-api-wasm.js';
 import { autoVendorBatch, vendorsOf } from '../vendors.js';
-import { summaryBatch, scanSummaryText, summaryAddress } from './auto-summary-wasm.js';
+import { summaryBatch, scanSummaryText, summaryAddress, addressRows } from './auto-summary-wasm.js';
 
 const CLASS_WORDS = 394, GROUP_WORDS = 422, STRING_GROUP_WORDS = 20 + 18 * 304;
 const API_CATEGORIES = [
@@ -256,11 +256,24 @@ export function autoMap({ fields, program, symbols, strings }) {
   if (!plan[0]) return { subsystems: [], hasClasses: false, classCount: 0, byStrings: true };
   if (plan[0] === 1) return stringMap(source, program, symbols, plan);
   const byAddress = new Map();
+  // Keep the last text at a VA in each page. Later pages overwrite
+  // earlier ones in the provider-facing lookup map.
+  const addresses = [], labels = [];
+  function flush() {
+    const live = addressRows(addresses,true);
+    for (let i=0;i<live.length;++i) if (live[i]) byAddress.set(addresses[i],labels[i]);
+    addresses.length = labels.length = 0;
+  }
   for (const s of source) {
     if (typeof s?.text !== 'string') continue;
     const address = summaryAddress(s.addr);
-    if (address != null) byAddress.set(address, s.text);
+    if (address != null) {
+      addresses.push(address);
+      labels.push(s.text);
+      if (addresses.length===32768) flush();
+    }
   }
+  flush();
   const ctx = { program, symbols, strings: byAddress };
   const classes = Array.from(fields.classes.values()), items = [];
   const learned = vendorsOf(fields, { autoWasm: true });

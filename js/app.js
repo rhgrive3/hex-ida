@@ -26,6 +26,7 @@ import { fingerprintFunctions } from './fingerprint/index.js';
 import { autoIndices, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
+import { recognitionPlan, recognitionTotals } from './knowledge/auto-knowledge.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
@@ -144,10 +145,9 @@ export async function buildRecognitionState({
   if (autoWasm) sym = autoIndices(null,sym).symbols;
   // Recognition coverage is analysis authority: only a primitive finite number
   // may set the budgets, everything else falls back to the defaults (#5447).
-  const max = Math.min(500_000, Math.max(1_000, coverageBudgetNumber(maxFunctions, 350_000)));
-  const limit = Math.min(2_048, Math.max(0, coverageBudgetNumber(knowledgeLimit, 512)));
   const total = sym.functionCount || 0;
-  const count = Math.min(total, max);
+  const plan = autoWasm ? recognitionPlan(maxFunctions, knowledgeLimit, total) : null;
+  const count = plan?.count ?? Math.min(total, 500_000, Math.max(1_000, coverageBudgetNumber(maxFunctions, 350_000)));
   const functions = new Array(count);
   // REG-RECOGNITION-SPARSE: ranking only reads the empty input lists.
   // Reuse them until the fingerprint layer creates the public records.
@@ -188,7 +188,8 @@ export async function buildRecognitionState({
       evidence:x.classification.evidence, fingerprint:x.function, knowledge:null, knowledgeConfidence:0, knowledgeSourceId:null,
     }));
   if (!records) return null;
-  const knowledgeCount = Math.min(limit, records.length);
+  const knowledgeCount = plan?.limit ?? Math.min(records.length, 2_048, Math.max(0, coverageBudgetNumber(knowledgeLimit, 512)));
+  const hits = plan ? new Uint32Array(Math.ceil(knowledgeCount)) : null;
   let knowledgeMatches = 0, knowledgeAmbiguous = 0;
   for (let i = 0; i < knowledgeCount; i++) {
     if (!isCurrent()) return null;
@@ -200,21 +201,25 @@ export async function buildRecognitionState({
         record.name = record.knowledge?.names?.[0] || record.originalName;
         record.knowledgeConfidence = propagated.confidence || 0;
         record.knowledgeSourceId = propagated.sourceId || null;
-        knowledgeMatches++;
-      }
-      else if (propagated?.ambiguous || propagated?.truncated) knowledgeAmbiguous++;
+        if (hits) hits[i] = 1;
+        else knowledgeMatches++;
+      } else if (hits) {
+        hits[i] = propagated?.ambiguous ? 2 : propagated?.truncated ? 4 : 0;
+      } else if (propagated?.ambiguous || propagated?.truncated) knowledgeAmbiguous++;
     } catch (error) {
       if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
       recordFallback('app:knowledge-lookup', error);
     }
     if ((i & 63) === 63) await Promise.resolve();
   }
+  if (hits?.length) [knowledgeMatches, knowledgeAmbiguous] = recognitionTotals(hits);
+  const covered = plan?.covered ?? (count === total);
   return {
     gen: sym.gen, records, total, scannedCount: count,
-    complete: count === total && sym.functionStartsComplete === true,
-    truncationReason: count === total ? (sym.functionStartsComplete === true ? null : 'function-discovery-incomplete') : 'function-budget',
+    complete: covered && sym.functionStartsComplete === true,
+    truncationReason: covered ? (sym.functionStartsComplete === true ? null : 'function-discovery-incomplete') : 'function-budget',
     binaryHash, knowledge, knowledgeScanned: knowledgeCount, knowledgeMatches, knowledgeAmbiguous,
-    knowledgeComplete: knowledgeCount === records.length,
+    knowledgeComplete: plan?.knowledgeComplete ?? (knowledgeCount === records.length),
   };
 }
 

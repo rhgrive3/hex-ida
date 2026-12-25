@@ -23,6 +23,32 @@ export function summaryAddress(value) {
   return /^(?:\d+|0[xX][0-9a-fA-F]+)$/.test(s) ? BigInt(s) : null;
 }
 
+// Preserve provider-defined BigInt keys outside the VA range. When one
+// occurs, the entire page uses opaque wire IDs to avoid numeric aliases.
+export function addressRows(rows, last = false) {
+  const n = rows.length;
+  if (!n) return new Uint32Array();
+  const data = new Uint32Array(5*n);
+  const keys = new BigUint64Array(n);
+  let extended = false;
+  for (let i=0;i<n;++i) {
+    const key=rows[i];
+    if (typeof key!=='bigint') continue;
+    data[i]=1;
+    keys[i]=key;
+    if (keys[i]!==key) extended=true;
+  }
+  if (extended) {
+    const ids=new Map();
+    for (let i=0;i<n;++i) if (data[i]) {
+      if (!ids.has(rows[i])) ids.set(rows[i],ids.size);
+      keys[i]=BigInt(ids.get(rows[i]));
+    }
+  }
+  data.set(new Uint32Array(keys.buffer),n);
+  return summaryBatch(20,data,n,+last,0,n);
+}
+
 const FEATURES = 10838, STATE = 2040, ROW = 8, PROBE = 14;
 const SIGNALS = [
   ['endpoint', 'high'], ['anticheat', 'high'], ['crypto', 'normal'], ['ads', 'normal'],
@@ -438,8 +464,8 @@ export function autoNotable(program, symbols, region, recognition) {
   return out;
 }
 
-// Snapshot addresses before invoking the index. The maps here carry the
-// native dictionary IDs and per-function append positions across batches.
+// Snapshot addresses before invoking the index. The output map carries
+// per-function append positions across independently grouped pages.
 export function autoStringsByFunction(program,strings) {
   if (!program || !strings?.length || typeof program.functionsReferencing!=='function') return null;
   const map=new Map();
@@ -452,27 +478,31 @@ export function autoStringsByFunction(program,strings) {
       input[2+i*2]=typeof s?.text==='string'?s.text.length:0;
     }
     const queries=summaryBatch(14,input,block.length,base);
-    const slots=new Map(), hits=[];
+    const hits=[];
     for (let k=1;k<=queries[0];++k) {
       const i=queries[k];
       const refs=program.functionsReferencing(addresses[i],1n,16);
       if (!Array.isArray(refs)) continue;
       for (const [j,ref] of refs.slice(0,16).entries()) {
         const addr=ref?.addr??ref;
-        if (typeof addr!=='bigint') continue;
-        if (!slots.has(addr)) slots.set(addr,slots.size);
         hits.push({addr,j,i});
       }
     }
-    if (!hits.length) continue;
-    const users=new Uint32Array(1+hits.length*2+slots.size);
-    for (const [i,h] of hits.entries()) users.set([slots.get(h.addr),h.j],1+i*2);
-    for (const [key,id] of slots) users[1+hits.length*2+id]=map.get(key)?.length||0;
-    const selected=summaryBatch(15,users,hits.length,slots.size);
-    for (let k=1;k<=selected[0];++k) {
-      const {addr,i}=hits[selected[k]];
-      if (!map.has(addr)) map.set(addr,[]);
-      map.get(addr).push(block[i].text);
+    for (let start=0;start<hits.length;start+=32768) {
+      const page=hits.slice(start,start+32768), n=page.length;
+      const groups=addressRows(page.map(h=>h.addr));
+      const users=new Uint32Array(1+3*n);
+      for (let i=0;i<n;++i) {
+        users[1+2*i]=groups[i] ? groups[i]-1 : 0;
+        users[2+2*i]=groups[i] ? page[i].j : 16;
+        if (groups[i]===i+1) users[1+2*n+i]=map.get(page[i].addr)?.length||0;
+      }
+      const selected=summaryBatch(15,users,n,n);
+      for (let k=1;k<=selected[0];++k) {
+        const {addr,i}=page[selected[k]];
+        if (!map.has(addr)) map.set(addr,[]);
+        map.get(addr).push(block[i].text);
+      }
     }
   }
   return map.size?map:null;

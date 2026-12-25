@@ -110,3 +110,18 @@ test('REG-SHAPE-GROUPS: largest native grouping page fits scratch and malformed 
     ex.hex_engine_scratch_reset();
   }
 });
+
+test('REG-SHAPE-JOINS: same offsets across objects preserve peer and goal order', () => {
+  const scan = {
+    count:6, addr:[1n,2n,3n,4n,5n,6n], disp:[60,60,60,60,64,64],
+    baseIdentity:['A','B','A','B','B','A'], amtBaseIdentity:['B','A','B','A','A','B'],
+    amtDisp:[60,60,60,60,64,64], flags:[1,1,5,1,1,2], amtKind:[1,1,1,1,1,1],
+    size:Array(6).fill(4), amtSize:Array(6).fill(4),
+  };
+  const expected = foldShapes(scan);
+  const index = autoShapeIndex(foldAutoShapes(scan));
+  for (const goal of ['hp','cooldown','money','item','attack']) {
+    assert.deepEqual(index.byGoal(goal,24),byGoal(expected,goal,24));
+    for (const offset of [60,64]) assert.deepEqual(index.evidence(offset,goal),evidenceFor(expected,offset,goal));
+  }
+});

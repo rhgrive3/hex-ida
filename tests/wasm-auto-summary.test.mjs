@@ -304,3 +304,20 @@ test('REG-INPUT-SECTIONS: file projections preserve packing priority, prefixes a
     assert.equal(getWasmCallCount('auto_structure.24')-before,1);
   }
 });
+
+test('REG-AUTO-VA-ROWS: full-width callers, duplicate labels and cross-page caps', async () => {
+  const {addressRows} = await import('../js/analysis/auto-summary-wasm.js');
+  const high = 0x8000000000000001n;
+  const keys = [high,1n,undefined,high,0n,null,1n,0n];
+  const before = getWasmCallCount('auto.summary.20');
+  assert.deepEqual([...addressRows(keys)],[1,2,0,1,5,0,2,5]);
+  assert.deepEqual([...addressRows(keys,true)],[0,0,0,1,0,0,1,1]);
+  assert.deepEqual([...addressRows([0n,1n<<64n,-1n,0n,-1n])],[1,2,3,1,3]);
+  const strings = Array.from({length:2060},(_,i)=>({addr:BigInt(i),text:'label '+i}));
+  const refs = {functionsReferencing:addr=>[addr>=2040n?high:1n,...Array(15).fill(undefined)]};
+  const map = autoStringsByFunction(refs,strings);
+  assert.deepEqual([...map.keys()],[1n,high]);
+  assert.deepEqual(map.get(high),strings.slice(2040,2056).map(s=>s.text));
+  assert.equal(getWasmCallCount('auto.summary.20')-before,5);
+  assert.throws(()=>summaryBatch(20,new Uint32Array(4),1),{code:'AUTO_WASM_REQUIRED'});
+});

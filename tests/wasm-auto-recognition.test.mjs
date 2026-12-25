@@ -292,3 +292,31 @@ test('REG-SYMBOL-ORDER: largest symbol page keeps stable score ties and rejects 
   assert.equal(order.at(-1),499998);
   assert.throws(()=>symbolOrder(new Float64Array([0,NaN])),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-RECOGNITION-PLAN: sparse ownership, fractional lookups and late strong matches', async () => {
+  const { buildRecognitionState } = await import('../js/app.js');
+  const { coarse, recognitionPlan } = await import('../js/knowledge/auto-knowledge.js');
+  const funcs = [1n,2n,3n,4n];
+  const sym = {funcs,functionCount:4,functionStartsComplete:true,nameAt:()=> 'same'};
+  const fields = {ownerOf:a=>a===2n ? {className:'One'} : null};
+  const knowledge = {propagate:fp=>BigInt(fp.address)===2n
+    ? {propagated:true,candidate:{names:['matched']}}
+    : {truncated:true}};
+  const before = getWasmCallCount('auto_knowledge');
+  const state = await buildRecognitionState({sym,fields,knowledge,autoWasm:true,knowledgeLimit:2.5});
+  assert.equal(state.knowledgeScanned,2.5);
+  assert.equal(state.knowledgeComplete,false);
+  assert.equal(state.knowledgeMatches,1);
+  assert.equal(state.knowledgeAmbiguous,2);
+  for (const r of state.records) assert.equal(!!r.fingerprint.hash, BigInt(r.address)===2n);
+  const invalid = {valueOf(){ assert.fail('non-primitive budget was coerced'); }};
+  assert.deepEqual(recognitionPlan(invalid,invalid,600000),
+    {count:350000,limit:512,covered:false,knowledgeComplete:false});
+  const weak = {fingerprint:{size:10}}, strong = {fingerprint:{size:3,semanticHash:'one'}};
+  const page = Array(8192).fill(weak);
+  const fp = {size:10,semanticHash:'one'};
+  assert.deepEqual(coarse(fp,[...page,strong],1),{records:[strong],truncated:false});
+  assert.deepEqual(coarse(fp,[strong,...page,strong],1),{records:[strong],truncated:true});
+  assert.deepEqual(coarse(fp,page,1.5),{records:[weak],truncated:true});
+  assert.ok(getWasmCallCount('auto_knowledge')>before);
+});

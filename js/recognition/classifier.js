@@ -386,7 +386,7 @@ function symbolBatches(rows, classify, isCurrent, scores) {
     }
     requireAutoBatch(domain,operation,bytes,(run,buffer,ptr) => {
       new Uint8Array(buffer,ptr,bytes).set(new Uint8Array(data));
-      if (run(ptr,bytes,n) !== 0) return null;
+      if (run(ptr,bytes,classify ? n | 0x80000000 : n) !== 0) return null;
       header.set(new BigUint64Array(buffer,ptr,stride*n));
       return true;
     });
@@ -417,7 +417,8 @@ function symbolBatches(rows, classify, isCurrent, scores) {
       const address = canonicalFingerprintAddress(row.address);
       const name = row.name || null;
       const snapshot = {address,name,size,objc:flags & 1 ? row.objc : null,swift,hash:null};
-      if (flags & 3) metadata.push(snapshot);
+      const slot = words[2*at+3];
+      if (slot) metadata[slot-1] = snapshot;
       const record = {address,name,originalName:name,score,classification,confidence,evidence};
       symbolSnapshots.set(record,snapshot);
       Object.defineProperty(record,'fingerprint',fingerprintProperty);
