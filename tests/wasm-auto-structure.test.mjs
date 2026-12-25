@@ -233,3 +233,21 @@ test('REG-REF-SITES native admission preserves first encounter, unknown sites, t
     assert.equal(actual.queryLimited,manual.queryLimited);
   }
 });
+
+test('REG-OWNER-PAGES: older explicit owners, unknown gaps and exact starts survive page splits',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const funcs=BigUint64Array.from({length:49154},(_,i)=>origin+BigInt(i)*16n);
+  const ends=new BigUint64Array(funcs.length);
+  ends[0]=origin+128n;
+  ends[2]=funcs[2]+1n;
+  const sym=new SymbolIndex({funcs,funcEnds:ends});
+  const source=new ProgramIndex({},sym);
+  const {program}=autoIndices(source,sym);
+  const input=[origin-1n,origin,origin+35n,funcs.at(-1),funcs.at(-1)+4n,funcs[1]+4n];
+  const sites=Array.from({length:32769},(_,i)=>input[i%input.length]);
+  const expected=input.map(site=>source.functionStartOf(site));
+  const actual=program[Symbol.for('hex.autoIndex')].ownersFor(program,sites);
+  assert.deepEqual(actual,sites.map((_,i)=>expected[i%expected.length]));
+});

@@ -1041,11 +1041,7 @@ bool extents(U* p,U words,U n,U m,U mode) {
 
 // Search backward only while an enclosing declared extent can still win.
 // Rows carry prefix maxima across pages to keep unowned gaps cheap.
-bool findOwner(U* p,U words,U n,U m,U flags) {
-  if (!n || words!=4ull+10ull*n+6ull*m || flags>3) return false;
-  const V va=*reinterpret_cast<V*>(p);
-  const auto* rows=reinterpret_cast<Extent*>(p+4);
-  const auto* regions=reinterpret_cast<const Band*>(rows+n);
+void ownerWindow(U* p,V va,const Extent* rows,U n,const Band* regions,U m,U flags) {
   const U band=bandAt(regions,m,va);
   const bool estimate=flags&1;
   p[2]=p[3]=0;
@@ -1055,11 +1051,47 @@ bool findOwner(U* p,U words,U n,U m,U flags) {
     const V end=nearest && estimate ? r.next : r.end;
     if ((nearest && r.start==va) || (va<end && (!m || (r.band==band && (band || estimate))))) {
       p[2]=i;
-      return true;
+      return;
     }
-    if (r.cap<=va || (band && r.start<regions[band-1].start)) return true;
+    if (r.cap<=va || (band && r.start<regions[band-1].start)) return;
   }
   p[3]=1;
+}
+
+bool findOwner(U* p,U words,U n,U m,U flags) {
+  if (!n || words!=4ull+10ull*n+6ull*m || flags>3) return false;
+  const V va=*reinterpret_cast<V*>(p);
+  const auto* rows=reinterpret_cast<Extent*>(p+4);
+  const auto* regions=reinterpret_cast<const Band*>(rows+n);
+  ownerWindow(p,va,rows,n,regions,m,flags);
+  return true;
+}
+
+// REG-OWNER-PAGES. Work backwards over disjoint extent windows. Each
+// request advances past its nearest start only once. Older starts must
+// have an explicit enclosing extent, even in another transfer window.
+bool ownerPages(U* p,U words,U n,U count,U m) {
+  if (!n || !count || n>32768 || count>65536 || m>65536 ||
+      words!=4ull*n+10ull*count+6ull*m) return false;
+  const auto* rows=reinterpret_cast<const Extent*>(p+4*n);
+  const auto* regions=reinterpret_cast<const Band*>(rows+count);
+  for (U i=0;i<n;++i,p+=4) {
+    if (p[2]>3) return false;
+    if (p[2]>=2) continue;
+    const V va=*reinterpret_cast<V*>(p);
+    if (rows[0].start>va) continue;
+    U lo=0,hi=count;
+    while (lo<hi) {
+      const U mid=(lo+hi)/2;
+      if (rows[mid].start<=va) lo=mid+1;
+      else hi=mid;
+    }
+    ownerWindow(p,va,rows,lo,regions,m,p[2] ? 3 : 1);
+    if (p[2]) {
+      *reinterpret_cast<V*>(p)=rows[p[2]-1].start;
+      p[2]=2;
+    } else p[2]=p[3] ? 1 : 3;
+  }
   return true;
 }
 
@@ -1147,6 +1179,7 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 28: ok=addressOrder(ptr,words,n,m,flags); break;
     case 29: ok=searchPage(ptr,words,n,flags); break;
     case 30: ok=extents(ptr,words,n,m,flags); break;
+    case 38: ok=ownerPages(ptr,words,n,m,flags); break;
     case 31: ok=findOwner(ptr,words,n,m,flags); break;
     case 32: ok=objcStubs(ptr,words,n,m); break;
     case 33: ok=countKinds(ptr,words,n); break;

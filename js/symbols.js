@@ -69,7 +69,8 @@ function canonicalMetadataAddress(value) {
 const nativeIndex = Symbol.for('hex.autoIndex');
 export class SymbolIndex {
   get [Symbol.for('hex.standardRanges')]() {
-    return this.functionAt === SymbolIndex.prototype.functionAt &&
+    return this.functionStartAt === SymbolIndex.prototype.functionStartAt &&
+      this.functionAt === SymbolIndex.prototype.functionAt &&
       this._functionEnd === SymbolIndex.prototype._functionEnd &&
       this._functionRegion === SymbolIndex.prototype._functionRegion;
   }

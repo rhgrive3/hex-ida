@@ -548,11 +548,17 @@ function readReferences(ctx, base, n) {
   }
   const targets = call(input, 9, n);
   const addresses = new BigUint64Array(targets.buffer);
-  const requests = [];
+  const requests = [], selected = [], sites = [];
   for (let i = 0; i < n; ++i) {
     const lookup = targets[6 * i + 5], target = addresses[3 * i + 1];
     if (!lookup || (lookup === 2 && !exact(program, target))) continue;
-    const from = program.functionStartOf(program.refFrom[base + i]);
+    selected.push(target);
+    sites.push(program.refFrom[base+i]);
+  }
+  const resolved=program[nativeIndex]?.ownersFor(program,sites);
+  for (let i=0; i<sites.length; ++i) {
+    const target=selected[i];
+    const from=resolved ? resolved[i] : program.functionStartOf(sites[i]);
     const owner = from == null ? null : rtti.get(from)?.primaryOwner;
     if (owner) requests.push({ va: target, from, owner });
   }
@@ -847,7 +853,7 @@ export function autoIndices(program, symbols) {
   function wrap(source) {
     if (!source?.[Symbol.for('hex.indexType')] || source[nativeIndex]) return source;
     const index = Object.create(source);
-    const state = { referenceGroups, rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
+    const state = { ownersFor, referenceGroups, rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
       directories: new WeakMap(), exact: new WeakMap(), generation: source.gen };
     Object.defineProperty(index, nativeIndex, { value: state });
     return index;
@@ -1038,7 +1044,7 @@ function owner(sym, addr, estimate) {
   const {rows,values,data}=this.extents(sym);
   let flags=+estimate;
   while (stop) {
-    const n=Math.min(stop,128), first=stop-n;
+    const n=Math.min(stop,flags&2 ? 128 : 8), first=stop-n;
     const input=new Uint32Array(4+10*n+data.length);
     new BigUint64Array(input.buffer)[0]=addr;
     input.set(rows.subarray(first*10,stop*10),4);
@@ -1219,4 +1225,36 @@ function referenceGroups(program, order, first, hi, limit, sites) {
     }
   }
   return {rows,limited:!!state[1]};
+}
+
+// REG-OWNER-PAGES (wasm-auto-structure.test.mjs). A custom provider can
+// observe calls, so only use table snapshots for the standard indices.
+function ownersFor(program, sites) {
+  const sym=program.symbols, standard=Symbol.for('hex.standardRanges');
+  if (!program[standard] || !sym?.[standard] || !sym[nativeIndex] ||
+      sites.length<256 || !sym.funcs.length) return null;
+  const {rows,data}=sym[nativeIndex].extents(sym);
+  const out=new Array(sites.length).fill(null);
+  for (let base=0; base<sites.length; base+=32768) {
+    const n=Math.min(32768,sites.length-base);
+    const state=new Uint32Array(4*n), va=new BigUint64Array(state.buffer);
+    for (let i=0;i<n;++i) {
+      const addr=sites[base+i];
+      if (typeof addr==='bigint' && addr>=0n && addr<=0xffffffffffffffffn) va[i*2]=addr;
+      else state[4*i+2]=3;
+    }
+    // 49152 extents, 32768 requests and 65536 region bands fit 4 MiB.
+    const width=Math.min(49152,sym.funcs.length);
+    const packet=new Uint32Array(state.length+width*10+data.length);
+    for (let end=sym.funcs.length;end>0;end-=width) {
+      const count=Math.min(width,end), start=end-count;
+      packet.set(state);
+      packet.set(rows.subarray(start*10,end*10),state.length);
+      packet.set(data,state.length+count*10);
+      state.set(call(packet.subarray(0,state.length+count*10+data.length),38,
+        n,count,sym.functionRegions.length,state.length));
+    }
+    for (let i=0;i<n;++i) if (state[4*i+2]===2) out[base+i]=va[i*2];
+  }
+  return out;
 }

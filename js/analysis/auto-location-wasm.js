@@ -163,7 +163,8 @@ function siteKeys(send,sites,functions) {
 }
 
 function groupSites(send,sites,program,fields,className) {
-  const functions=sites.map(s=>program?.functionStartOf(s.addr)??null);
+  const functions=program?.[Symbol.for('hex.autoIndex')]?.ownersFor(program,sites.map(s=>s.addr))
+    ?? sites.map(s=>program?.functionStartOf(s.addr)??null);
   const keys=siteKeys(send,sites,functions);
   const names=new Map(), parents=[], owners=[];
   function name(s) {

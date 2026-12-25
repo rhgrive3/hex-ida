@@ -213,13 +213,10 @@ export function apiEdges(program, symbols) {
       edges.set(entry,2*i);
     }
     send(edges,n,0,0);
-    const callers=new Array(n).fill(null);
-    for (let i=0;i<n;++i) {
-      if (!edges[2*i]) continue;
-      const site=from[start+i];
-      const fn=typeof site==='bigint' ? program.functionStartOf(site) : null;
-      callers[i]=fn;
-    }
+    const sites=new Array(n).fill(null);
+    for (let i=0;i<n;++i) if (edges[2*i] && typeof from[start+i]==='bigint') sites[i]=from[start+i];
+    const callers=program[Symbol.for('hex.autoIndex')]?.ownersFor(program,sites)
+      ?? sites.map(site=>site==null ? null : program.functionStartOf(site));
     const groups=addressRows(callers);
     const page=new Uint32Array(18*n);
     page.set(edges);

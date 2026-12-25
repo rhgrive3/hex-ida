@@ -492,7 +492,8 @@ function transportCount(value, fallback, field) {
 
 export class ProgramIndex {
   get [Symbol.for('hex.standardRanges')]() {
-    return this.functionRange === ProgramIndex.prototype.functionRange &&
+    return this.functionStartOf === ProgramIndex.prototype.functionStartOf &&
+      this.functionRange === ProgramIndex.prototype.functionRange &&
       this._regionFor === ProgramIndex.prototype._regionFor;
   }
   get [Symbol.for('hex.indexType')]() { return this.constructor === ProgramIndex; }
