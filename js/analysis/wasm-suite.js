@@ -517,10 +517,11 @@ function automaticEnds(nodes, program) {
   }
   for (let first = 0; first < nodes.length; first += 16384) {
     const count = Math.min(nodes.length - first, 16384);
+    const page = program?.[Symbol.for('hex.autoIndex')]?.rangePage(program, nodes, first, count);
     const input = new BigUint64Array(5 * count);
     for (let i = 0; i < count; ++i) {
       const u = first + i;
-      const r = typeof program?.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
+      const r = page ? page(i) : typeof program?.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
       input[i*5] = nodes[u];
       input[i*5+1] = uint(r?.end);
       const base = toBigIntOrNull(r?.region?.vmAddr);

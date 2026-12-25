@@ -843,7 +843,7 @@ export function autoIndices(program, symbols) {
   function wrap(source) {
     if (!source?.[Symbol.for('hex.indexType')] || source[nativeIndex]) return source;
     const index = Object.create(source);
-    const state = { bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
+    const state = { rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
       directories: new WeakMap(), exact: new WeakMap(), generation: source.gen };
     Object.defineProperty(index, nativeIndex, { value: state });
     return index;
@@ -1143,4 +1143,28 @@ function edges(records, incoming) {
     if (!last) carry=out.slice(2+8*out[0],10+8*out[0]);
   }
   return sortObjects(result,16).map(key=>key.entry);
+}
+
+// REG-AUTO-RANGES (tests/wasm-auto-links.test.mjs). Use existing native
+// extents when a graph page aligns exactly with SymbolIndex. Other starts
+// and custom providers keep their functionRange callback semantics.
+function rangePage(program, nodes, first, count) {
+  const standard = Symbol.for('hex.standardRanges');
+  const sym = program.symbols;
+  const bounds = program._regionBounds;
+  if (!program[standard] || !sym?.[standard] || !sym[nativeIndex] ||
+      !Array.isArray(bounds) || first + count > sym.funcs.length) return null;
+  const { rows, values } = sym[nativeIndex].extents(sym);
+  for (let i=first; i<first+count; ++i) {
+    if (nodes[i] !== values[i*5] || nodes[i] === sym.funcs[i+1]) return null;
+  }
+  const data = bands(bounds);
+  const input = new Uint32Array(2 + 10*count + data.length);
+  input.set(rows.subarray(first*10,(first+count)*10),2);
+  input.set(data,2+10*count);
+  const out = call(input,30,count,bounds.length,2,2+10*count);
+  return i => ({
+    end:values[(first+i)*5+1],
+    region:bounds[out[10+10*i]-1]?.region || program.region,
+  });
 }

@@ -234,3 +234,21 @@ test('REG-AUTO-XREF: sorted and unsorted symbol joins preserve duplicate precede
   assert.equal(out.stats.vtableLinks,3);
   assert.equal(out.byFunction['0x'+(base+16n).toString(16)].vtableRefs.length,2);
 });
+
+test('REG-AUTO-RANGES indexed graph consumes a native page and observes custom range callbacks', async () => {
+  const {SymbolIndex} = await import('../js/symbols.js');
+  const {ProgramIndex} = await import('../js/program.js');
+  const funcs = BigUint64Array.of(8n, 16n, 48n);
+  const regions = [{vmAddr:8n,size:16n,exec:true},{vmAddr:48n,size:8n,exec:true}];
+  const symbols = new SymbolIndex({funcs,regions});
+  const program = new ProgramIndex({regions,callFrom:BigUint64Array.of(8n,20n,24n,48n),
+    callTo:BigUint64Array.of(16n,48n,8n,8n)},symbols,regions[0]);
+  const run = () => extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+  const graph = run();
+  assert.deepEqual([...graph.edgeSrc],[0,1,2]);
+  assert.deepEqual([...graph.edgeDst],[1,2,0]);
+  let reads = 0;
+  program.functionRange = start => { ++reads; return {end:start+1n}; };
+  assert.deepEqual([...run().edgeSrc],[0,2]);
+  assert.equal(reads,3);
+});
