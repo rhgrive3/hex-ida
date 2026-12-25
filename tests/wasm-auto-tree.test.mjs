@@ -468,3 +468,18 @@ test('REG-TREE-STREAM: reject truncated packets, invalid occupancy and cyclic fo
     assert.equal(ex.hex_auto_tree(ptr, 112, 31, 3, 2, 0), -1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-TREE-TAIL: the default last interval includes UINT64_MAX only on overflow', () => {
+  const top = 0xffffffffffffffffn;
+  for (const [start, end, includesTop] of [
+    [top - 4096n, null, false],
+    [top - 4095n, null, true],
+    [top - 8n, null, true],
+    [top - 8n, top, false],
+  ]) {
+    const data = { functions: [{ start, end }], textVa: start, rmw: [{ loadOff: top - start }] };
+    const card = checkNames(data).byFunction.get(start);
+    assert.equal(card.evidence.writesGlobalSingleton, includesTop);
+    assert.equal(autoTree.intervals([{ va: start, end }])[0].end, includesTop ? 0n : top);
+  }
+});

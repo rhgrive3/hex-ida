@@ -904,7 +904,11 @@ bool intervals(U* p,U words,U n,U last) {
   }
   if (last && p[0]) {
     rows[written++]=start;
-    rows[written++]=end?end:start+4096;
+    // REG-TREE-TAIL (tests/wasm-auto-tree.test.mjs): at UINT64_MAX-8,
+    // the implicit 4 KiB interval includes UINT64_MAX. The site resolver
+    // uses zero for an unrepresentable exclusive bound, never a low VA.
+    if (!end && start<=~V(0)-4096) end=start+4096;
+    rows[written++]=end;
   }
   values[0]=start; values[1]=end; p[1]=written/2;
   return true;
