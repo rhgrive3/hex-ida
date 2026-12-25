@@ -610,9 +610,9 @@ export async function pinpointFunction(opts) {
   const candidates = [];
   const candByKey = new Map();
   const build = native ? native.build : c => buildFunctionCandidate(c, goal, o);
-  for (const rawCand of (native ? native.inputs : ranked.slice(0, 60))) {
+  for (const [index,rawCand] of (native ? native.inputs : ranked.slice(0, 60)).entries()) {
     if (!rawCand || rawCand.addr == null) continue;
-    const built = build(rawCand);
+    const built = build(rawCand,index);
     const existing = candByKey.get(built.key);
     if (existing) {
       if (Array.isArray(rawCand.strings) && rawCand.strings.length) {

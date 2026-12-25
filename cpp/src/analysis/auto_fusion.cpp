@@ -176,6 +176,9 @@ bool fuse(double* p, unsigned n, unsigned m) {
   unsigned mask = 0;
   for (unsigned g = 1; g < 8; ++g) if (net[g] > 0) mask |= 1u << g;
   p[10] = mask;
+  // REG-AUTO-FUSION-BATCH. Keep the displayed number of independent
+  // groups tied to precisely the same net-positive mask as the verdict.
+  p[51] = 0x100 + __builtin_popcount(mask) + (m ? 8 : 0);
   p[11] = __builtin_floor(p[2]*100 + 0.5)/100;
   p[12] = p[4] >= 0.85 ? 4 : p[4] >= 0.5 ? 3 : p[4] >= 0.15 ? 2 : 1;
   p[13] = min(3, p[12]);

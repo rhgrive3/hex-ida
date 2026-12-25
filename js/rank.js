@@ -1,4 +1,4 @@
-import { prepareAutoRank, rankAutoGoal } from './analysis/auto-rank-run.js';
+import { prepareAutoRank, rankAutoGoal, autoClassOwners } from './analysis/auto-rank-run.js';
 import { presetDictionary, matchPresets } from './analysis/auto-rank-presets.js';
 import { compilePresetRules, scanPresetRules, rankNameBatch, rankCandidateBatch } from './analysis/rank-wasm.js';
 import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
@@ -525,7 +525,7 @@ function fairPrefix(values, max) {
  */
 export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null, autoWasm = false } = {}) {
   const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
-  const normalizedClassOwners = normalizeClassOwners(classOwners);
+  const normalizedClassOwners = autoWasm ? autoClassOwners(classOwners,parseClassOwnerAddr) : normalizeClassOwners(classOwners);
   const normalizedRenames = buildNormalizedRenames(symbols);
 
   if (autoWasm) return prepareAutoRank({

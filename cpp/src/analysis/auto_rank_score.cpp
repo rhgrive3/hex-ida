@@ -183,6 +183,27 @@ int32_t hex_auto_rank_pick(uint8_t* block,U bytes,U n,U mode,U goal) {
   auto* best=tmp+n;
   auto* text=reinterpret_cast<const uint16_t*>(best+n);
   const U chars=(bytes-16-76*n)/2;
+  // REG-AUTO-ALIAS-SLOTS (tests/wasm-auto-rank.test.mjs). A label's
+  // identity includes its spelling, while two symbols may resolve to
+  // the same function. Stable order keeps the first duplicate label.
+  if(goal&0x80000000u) {
+    goal&=0x7fffffffu;
+    for(U i=0;i<n;++i) order[i]=i;
+    sort_indices(order,tmp,n,[&](U a,U b) {
+      if(rows[a].candidate!=rows[b].candidate) return rows[a].candidate<rows[b].candidate;
+      return mode==Label && rows[a].offset<rows[b].offset;
+    });
+    U slot=0;
+    for(U i=0;i<n;++i) {
+      auto& row=rows[order[i]];
+      if(i) {
+        const auto& prev=rows[order[i-1]];
+        if(row.candidate!=prev.candidate || (mode==Label && row.offset!=prev.offset)) ++slot;
+      }
+      row.slot=slot;
+    }
+    meta[3]=0x414c4953;
+  }
   U count=0;
   __builtin_memset(best,0xff,n*4);
   for(U i=0;i<n;++i) {
@@ -530,6 +551,22 @@ int32_t hex_auto_rank_methods(uint8_t* block,U bytes,U n,U variable,U max_seeds,
   auto* rows=reinterpret_cast<Method*>(block);
   auto* order=reinterpret_cast<U*>(rows+n);
   auto* seen=order+2*n;
+  // Multiple vtable slots may point at one function. Assign aliases
+  // before applying the per-class cap, without narrowing the target VA.
+  if(variable&0x80000000u) {
+    variable&=0x7fffffffu;
+    for(U i=0;i<n;++i) order[i]=i;
+    sort_indices(order,order+n,n,[&](U a,U b){return rows[a].address<rows[b].address;});
+    U key=0;
+    for(U i=0;i<n;++i) {
+      auto& r=rows[order[i]];
+      if(i && rows[order[i-1]].address!=r.address) ++key;
+      r.identity=key;
+      const bool unrelated=(r.flags&2) && !(r.flags&(4|8));
+      r.flags=(r.flags&1) || unrelated;
+      r.pad=0x52545449;
+    }
+  }
   __builtin_memset(seen,0,n*4);
   U count=0;
   for(U i=0;i<n;++i) {
@@ -721,11 +758,91 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
   return static_cast<int32_t>(compact ? (accepted<<8)|128|column : column);
 }
 
+namespace {
+// REG-AUTO-OWNER-ROWS (tests/wasm-auto-rank.test.mjs). Shared names
+// can repeat the primary with different whitespace. Trim UTF-16 before
+// stable deduplication. An owner without a primary is always shared.
+int32_t owner_rows(U* data,U bytes,U count) {
+  if(!count || bytes<4 || bytes%2) return -1;
+  const U names=data[0];
+  const A fixed=4*(1ull+2ull*count+4ull*names);
+  if(fixed>bytes || names<count) return -1;
+  auto* spans=data+1+2*count;
+  auto* order=spans+2*names;
+  auto* tmp=order+names;
+  const auto* chars=reinterpret_cast<const char16_t*>(tmp+names);
+  const U available=(bytes-fixed)/2;
+  auto text=[&](U i){return Text{chars+spans[2*i],spans[2*i+1]};};
+  U base=0,pos=0;
+  for(U i=0;i<count;++i) {
+    const U n=data[1+2*i];
+    if(!n || n>names-base) return -1;
+    for(U j=0;j<n;++j) {
+      const U at=base+j,len=spans[2*at+1];
+      if(len>available-pos) return -1;
+      const auto name=hex::preset::trim(Text{chars+pos,len});
+      spans[2*at]=static_cast<U>(name.p-chars);
+      spans[2*at+1]=name.n;
+      order[j]=at;
+      pos+=len;
+    }
+    sort_indices(order,tmp,n,[&](U a,U b){
+      const auto x=text(a),y=text(b);
+      if(x.n!=y.n) return x.n<y.n;
+      for(U j=0;j<x.n;++j) if(x[j]!=y[j]) return x[j]<y[j];
+      return false;
+    });
+    U used=0,last=none;
+    for(U j=0;j<n;++j) {
+      const U at=order[j];
+      if(!text(at).n) continue;
+      if(last!=none && hex::preset::eq(text(at),text(last))) spans[2*at+1]=0;
+      else { last=at; ++used; }
+    }
+    data[2+2*i]=used ? ((data[2+2*i] || !text(base).n)?2:1) : 0;
+    base+=n;
+  }
+  return base==names && pos==available?static_cast<int32_t>(count):-1;
+}
+} // namespace
+
 // Stable top 120 string-to-class lookups, in score order rather than the
 // display order used for the 1200 string reference expansion budget.
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_class_refs")
 int32_t hex_auto_rank_class_refs(uint8_t* block,U bytes,U count) {
   if(!valid(block,bytes)) return -1;
+  // Sparse display matches refer to method rows, including repeated
+  // slots. The prefix is the cumulative count across transport pages.
+  if((count>>28)==1) {
+    count&=0x0fffffffu;
+    if(!count || bytes%4 || bytes/4<count) return -1;
+    auto* data=reinterpret_cast<U*>(block);
+    for(U i=count;i<bytes/4;++i) {
+      if(data[i]>=count || data[data[i]]==UINT32_MAX) return -1;
+      ++data[data[i]];
+    }
+    return static_cast<int32_t>(count);
+  }
+  if((count>>29)==1) return owner_rows(reinterpret_cast<U*>(block),bytes,count&0x1fffffffu);
+  // REG-AUTO-CLASS-JOIN (tests/wasm-auto-rank.test.mjs). Repeated
+  // entries replace the class category. Zero denotes a missing class,
+  // including when the only match was a prefix of the class name.
+  if((count>>30)==1) {
+    count&=0x3fffffffu;
+    if(bytes<8 || !count) return -1;
+    auto* data=reinterpret_cast<U*>(block);
+    const U entries=data[0],keys=data[1];
+    if(!keys || !entries || (2ull+entries+count+keys)*4!=bytes) return -1;
+    auto* last=data+2+entries+count;
+    __builtin_memset(last,0,keys*sizeof(U));
+    for(U i=0;i<entries+count;++i) {
+      const U id=data[2+i];
+      if(id>=keys) return -1;
+      if(i<entries) last[id]=i+1;
+      else data[i-entries]=last[id];
+    }
+    return static_cast<int32_t>(count);
+  }
   // REG-AUTO-CLASS-REFERENCES (tests/wasm-auto-rank.test.mjs). Each
   // function contributes once per label, even with many sites. Never credit
   // the first named owner of a shared IMP: preserve the null owner bucket.

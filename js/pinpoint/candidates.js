@@ -868,10 +868,6 @@ export function collectFieldCandidates(goal, opts) {
     return { fields: fields || null, universe: 0, raw: [] };
   }
 
-  const categoryOf = new Map();
-  if (o.map && o.map.classes) {
-    for (const c of o.map.classes) categoryOf.set(c.name, c);
-  }
   const classStringHits = classesReferencingGoalStrings(goal, {
     program: o.program,
     fields,
@@ -881,8 +877,12 @@ export function collectFieldCandidates(goal, opts) {
   const lookup = lookupForAutoGoal(goal);
   if (lookup) {
     const categories = GOAL_TO_CATEGORY[goal.id] || [];
-    return autoFieldCandidates(goal, fields, lookup, categoryOf, categories, classStringHits,
+    return autoFieldCandidates(goal, fields, lookup, o.map?.classes || [], categories, classStringHits,
       isCxxMemberField, adaptedCxxMembers);
+  }
+  const categoryOf = new Map();
+  if (o.map && o.map.classes) {
+    for (const c of o.map.classes) categoryOf.set(c.name, c);
   }
   const vendors = vendorsOf(fields);
   const isPeripheralOwner = createPeripheralOwnerCheck(goal);

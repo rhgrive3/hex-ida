@@ -699,6 +699,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
   U possible=detail?(1u<<column):(raw.possible|normalized.possible);
   if(mode==Names || mode==OwnerNames) possible&=raw.direct.mask|normalized.direct.mask;
   double diag=0;
+  U selector_mask=0;
   while(possible && !d.vm.failed && !out.full) {
     U id=__builtin_ctz(possible);
     possible&=possible-1;
@@ -710,6 +711,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     if(!best.score && !detail) continue;
     U flags=0,length=0;
     if(name && mode!=RawName) flags=d.features(id,s,info,mem,length,mode==OwnerDetails || mode==OwnerNames);
+    else if(mode==RawName) flags=(selector_mask|=1u<<id);
     else if(mode==Labels && !diag) diag=d.diagnostic(s);
     out.push(row,id,flags,length,best.term,best.score,diag?diag:1);
   }

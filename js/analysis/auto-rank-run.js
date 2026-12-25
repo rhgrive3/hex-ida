@@ -1,4 +1,5 @@
 // @ts-check
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { GOALS, bindAutoGoal, isAutoGoal } from '../goals.js';
 import { automaticWindows, referenceSpans } from './auto-rank-bounds.js';
 import { automaticLookups } from './auto-rank-lookup.js';
@@ -31,6 +32,71 @@ function vendorLookup(learned, mode) {
     names.forEach((name,i) => cache.set(name, hits[i]));
   }
   return Object.assign(name => cache.get(name), { load });
+}
+
+// Snapshot host keys (including BigInts outside the engine address space)
+// and pass whole owner groups. Do not cache a shallow-frozen container:
+// nested arrays and entries are still caller-owned mutable input.
+export function autoClassOwners(source, parseAddress) {
+  if (!source || typeof source!=='object' || Array.isArray(source) || source instanceof Set) return null;
+  const result=new Map();
+  let rows=[], names=[], chars=0;
+  function flush() {
+    const n=rows.length, base=1+2*n, columns=base+4*names.length;
+    if (!n) return;
+    const bytes=columns*4+chars*2;
+    if (bytes>8388608) autoWasmRequired('auto_rank_owners','size');
+    const output=requireAutoBatch('auto_rank_owners','hex_auto_rank_class_refs',bytes,(run,buffer,ptr)=>{
+      const d=new Uint32Array(buffer,ptr,columns);
+      const text=new Uint16Array(buffer,ptr+columns*4,chars);
+      d[0]=names.length;
+      for(let i=0;i<n;++i) {
+        d[1+2*i]=rows[i].count;
+        d[2+2*i]=rows[i].shared;
+      }
+      let pos=0;
+      for(let i=0;i<names.length;++i) {
+        const s=names[i];
+        d[base+2*i+1]=s.length;
+        for(let j=0;j<s.length;++j) text[pos++]=s.charCodeAt(j);
+      }
+      if(run(ptr,bytes,n|0x20000000)!==n) return null;
+      return d.slice(0,base+2*names.length);
+    });
+    let pos=0, k=0;
+    function take() {
+      const first=output[base+2*k]-pos, length=output[base+2*k+1], s=names[k++];
+      pos+=s.length;
+      return length ? s.slice(first,first+length) : null;
+    }
+    for(let i=0;i<n;++i) {
+      const {addr,count,slotIndex}=rows[i], verdict=output[2+2*i];
+      const primaryOwner=take(), sharedOwners=[];
+      for(let j=1;j<count;++j) {
+        const name=take();
+        if(name!==null) sharedOwners.push(name);
+      }
+      if(verdict) result.set(addr,{addr,primaryOwner,sharedOwners,slotIndex,isShared:verdict===2});
+    }
+    rows=[]; names=[]; chars=0;
+  }
+  for(const [key,raw] of source instanceof Map ? source : Object.entries(source)) {
+    const obj=raw && typeof raw==='object' ? raw : null;
+    const addr=parseAddress(key)??parseAddress(obj?.fnVa);
+    if(addr==null) continue;
+    const primary=typeof raw==='string' ? raw : obj?.primaryOwner;
+    const shared=Array.isArray(obj?.sharedOwners) ? obj.sharedOwners : [];
+    if(rows.length>=8192 || chars>500000 || names.length>65536) flush();
+    const count=1+shared.length;
+    rows.push({addr,count,shared:+!!obj?.isShared,slotIndex:Number.isSafeInteger(obj?.slotIndex)?obj.slotIndex:null});
+    for(let i=0;i<count;++i) {
+      const value=i?shared[i-1]:primary, name=typeof value==='string'?value:'';
+      names.push(name);
+      chars+=name.length;
+    }
+  }
+  flush();
+  return result.size ? result : null;
 }
 
 // These lookups supply immutable input columns. Callers may mutate or retire
@@ -102,34 +168,34 @@ function readLabel(ms, u, users) {
 }
 
 function materializeLabels(ctx, id, flags) {
-  const slot = identitySlots(), rows = [];
+  const rows = [];
   for (const [i, m] of ctx.labelHits.get(id)) {
     const s = ctx.labels[i];
     const item = {addr:s.addr, text:s.text, score:m.score, diagFactor:m.diagFactor,
       effectiveScore:m.effectiveScore, byteLength:s.byteLength, term:m.term, region:s.region};
-    rows.push({...makePick(s.addr, s.addr, s.text, m, slot(s.addr + ':' + s.text)), item});
+    rows.push({...makePick(s.addr, s.addr, s.text, m, 0), item});
   }
   return pick(rows, 0, flags);
 }
 
 function materializeNames(ctx, id, flags, machine) {
-  const slot = identitySlots(), rows = [];
+  const rows = [];
   for (const [i,m] of ctx.nameHits.get(id)) {
     const {addr, name} = ctx.names[i], dest = ctx.functionAt(addr, addr);
-    rows.push({...makePick(addr, dest, name, m, slot(dest), +machine.byAddr.has(dest),
+    rows.push({...makePick(addr, dest, name, m, 0, +machine.byAddr.has(dest),
       encodeVendor(ctx.vendor(name))), site:addr, dest});
   }
   return pick(rows, 1, flags);
 }
 
 function materializeOwners(ctx, id, flags, machine) {
-  const slot = identitySlots(), rows = [];
+  const rows = [];
   for (const [i, m] of ctx.ownerHits.get(id)) {
     const name = ctx.ownerNames[i];
     for (const {entry, shared} of ctx.owners.get(name)) {
       const a = entry.addr;
       const bits = +machine.byAddr.has(a) | +shared << 1 | +!!entry.primaryOwner << 2;
-      rows.push({...makePick(a, a, name, m, slot(a), bits, encodeVendor(ctx.vendor(name)),
+      rows.push({...makePick(a, a, name, m, 0, bits, encodeVendor(ctx.vendor(name)),
         encodeVendor(ctx.vendor(entry.primaryOwner))), entry, shared});
     }
   }

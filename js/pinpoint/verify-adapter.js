@@ -30,7 +30,7 @@ import {
 } from '../analysis/wasm-suite.js';
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { autoMetadataTable, autoPackedIvars, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
+import { autoPackedIvars, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
 import { resolveHelperNames } from '../analysis/auto-evidence-wasm.js';
 
 export {
@@ -120,12 +120,12 @@ export function resolveWasmHelperId(symbolName) {
  */
 export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false) {
   const table = new Map();
-  const input = [];
+  const addresses = [], ids = [];
 
   const addEntry = (rawVa, rawId) => {
     const va = toBigIntOrNull(rawVa);
     const id = Number(rawId) >>> 0;
-    if (autoWasm && va != null) input.push([va, id]);
+    if (autoWasm) { addresses.push(va); ids.push(id); }
     else if (va != null && id > 0) {
       table.set(va, id);
     }
@@ -196,7 +196,7 @@ export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false)
     }
   }
 
-  return autoWasm ? autoMetadataTable(input, true) : table;
+  return autoWasm ? autoPackedIvars(addresses,ids,false,true) : table;
 }
 
 /**
@@ -214,13 +214,13 @@ function ivarTable(ctx, packed) {
 
   const addEntry = (rawVa, rawOffset) => {
     const va = toBigIntOrNull(rawVa);
-    const offset = toBigIntOrNull(rawOffset);
-    if (va != null && offset != null) {
-      if (autoWasm) {
-        addresses.push(va);
-        values.push(offset);
-      } else table.set(va, offset);
+    if (autoWasm) {
+      addresses.push(va);
+      values.push(typeof rawOffset==='number' ? rawOffset : toBigIntOrNull(rawOffset));
+      return;
     }
+    const offset = toBigIntOrNull(rawOffset);
+    if (va != null && offset != null) table.set(va, offset);
   };
 
   if (!ctx || typeof ctx !== 'object') return table;
@@ -241,7 +241,7 @@ function ivarTable(ctx, packed) {
   if (fieldClasses instanceof Map) {
     for (const cls of fieldClasses.values()) {
       for (const iv of cls?.ivars || []) {
-        if (iv && iv.offsetVar != null && iv.offset != null) {
+        if (iv && iv.offsetVar != null) {
           addEntry(iv.offsetVar, iv.offset);
         }
       }
@@ -253,7 +253,7 @@ function ivarTable(ctx, packed) {
   if (Array.isArray(objcClasses)) {
     for (const cls of objcClasses) {
       for (const iv of cls?.ivars || []) {
-        if (iv && iv.offsetVar != null && iv.offset != null) {
+        if (iv && iv.offsetVar != null) {
           addEntry(iv.offsetVar, iv.offset);
         }
       }
@@ -274,8 +274,7 @@ function ivarTable(ctx, packed) {
   }
 
   if (!autoWasm) return table;
-  if (packed) return autoPackedIvars(addresses, values);
-  return autoMetadataTable(addresses.map((addr,i)=>[addr,values[i]]),false);
+  return autoPackedIvars(addresses, values, packed);
 }
 
 /**

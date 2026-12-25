@@ -6,7 +6,7 @@ import { lookupForAutoGoal } from '../goals.js';
 import { typeCode } from './auto-rank-lookup.js';
 import { ensureAutoModel, wasmAutoFieldUse } from './auto-verify-wasm.js';
 
-const TABLE=1, TAIL=2, RELOCATE=3, SUMMARY=4, SLOT=5, PICK=6, DEEP=7, IVARS=8, SLOTS=9;
+const TABLE=1, TAIL=2, RELOCATE=3, SUMMARY=4, SLOT=5, PICK=6, DEEP=7, SLOTS=9, SNAPSHOT=10;
 const encodeVa = va => [Number(va & 0xffffffffn),Number(va >> 32n)];
 function run(cmd, input, n=0, arg=0, output=input.length) {
   const words=Uint32Array.from(input);
@@ -25,7 +25,7 @@ export function autoMetadataTable(entries, helpers) {
     const [addr,value]=entries[i];
     if (!keys.has(addr)) keys.set(addr,keys.size);
     words[1+2*i]=keys.get(addr);
-    words[2+2*i]=helpers ? value : 1;
+    words[2+2*i]=addr==null || value==null ? 0 : helpers ? value : 1;
   }
   const order=run(TABLE,words.subarray(0,1+2*n+keys.size),n,keys.size,1+n);
   const table=new Map();
@@ -36,26 +36,54 @@ export function autoMetadataTable(entries, helpers) {
   return table;
 }
 
-// Transport the exact verifier ABI directly to the next batch. Metadata
-// using arbitrary BigInt keys, or too large for the radix workspace, uses
-// the existing interned-key wire format so distinct keys never alias.
-export function autoPackedIvars(addresses, values) {
+// Preserve exact values for the public Map and return the verifier's
+// compact ABI for automatic calls. Only out-of-width or oversized inputs
+// use the native token-table operation, which accepts arbitrary BigInt keys.
+export function autoPackedIvars(addresses, values, packed=true, helpers=false) {
   const n=addresses.length, bytes=4*(1+6*n);
-  if (bytes>8*1024*1024 || addresses.some(addr=>addr<0n || addr>0xffffffffffffffffn)) {
-    return autoMetadataTable(addresses.map((addr,i)=>[addr,values[i]]),false);
+  function tokenTable() {
+    const entries=[];
+    for(let i=0;i<n;++i) {
+      const addr=addresses[i], value=values[i];
+      entries.push([addr,typeof value==='number' && !helpers
+        ? Number.isSafeInteger(value) ? BigInt(value) : null : value]);
+    }
+    return autoMetadataTable(entries,helpers);
   }
-  const input=new BigUint64Array(2*n);
+  if (bytes>8*1024*1024) return tokenTable();
+  const input=new BigUint64Array(2*n), numbers=new Float64Array(input.buffer);
+  const tags=new Uint32Array(n);
   for (let i=0;i<n;++i) {
-    input[2*i]=addresses[i];
-    input[2*i+1]=values[i];
+    const addr=addresses[i], value=values[i];
+    if (addr==null || value==null) continue;
+    if (addr<0n || addr>0xffffffffffffffffn) return tokenTable();
+    input[2*i]=addr;
+    if (helpers) {
+      tags[i]=3;
+      input[2*i+1]=BigInt(value);
+    } else if (typeof value==='number') {
+      tags[i]=2;
+      numbers[2*i+1]=value;
+    } else {
+      tags[i]=1;
+      input[2*i+1]=value;
+    }
   }
-  return requireAutoBatch('auto_accessor','hex_auto_accessor',bytes,(scan,buffer,ptr)=>{
+  const result=requireAutoBatch('auto_accessor','hex_auto_accessor',bytes,(scan,buffer,ptr)=>{
     const data=new BigUint64Array(buffer,ptr,2*n);
     data.set(input);
-    if (scan(ptr,bytes,IVARS,n,0)) return null;
+    new Uint32Array(buffer,ptr+16*n,n).set(tags);
+    if (scan(ptr,bytes,SNAPSHOT,n,+!packed)) return null;
     const size=new Uint32Array(buffer,ptr+bytes-4,1)[0];
     return size<=n ? {size,packed:data.slice(0,2*size)} : null;
   });
+  if(packed) return result;
+  const table=new Map();
+  for(let i=0;i<result.size;++i) {
+    const index=Number(result.packed[2*i+1]);
+    table.set(result.packed[2*i],helpers?values[index]:BigInt(values[index]));
+  }
+  return table;
 }
 
 export function autoTailTarget(pc, index, word) {

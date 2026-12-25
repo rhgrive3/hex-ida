@@ -66,6 +66,35 @@ static HexStatus ivars(uint32_t* p, uint32_t size, uint32_t n) {
   return HEX_OK;
 }
 
+// REG-AUTO-IVAR-SNAPSHOT (tests/wasm-auto-verify.test.mjs). Offsets are
+// supplied either as integer bits or JS Numbers. Do not let an unsafe,
+// fractional or missing override erase a previous observation. The first
+// radix scratch column transports the tags, then becomes free for sorting.
+static HexStatus snapshot(uint32_t* p,uint32_t size,uint32_t n,bool indices) {
+  if(1ull+6ull*n!=size) return HEX_ERR_INVALID_ARG;
+  uint32_t valid_count=0;
+  for(uint32_t i=0;i<n;++i) {
+    const uint32_t tag=p[4*n+i];
+    if(tag>3) return HEX_ERR_INVALID_ARG;
+    if(!tag) continue;
+    uint64_t offset=wide(p+4*i+2);
+    if(tag==2) {
+      const double value=__builtin_bit_cast(double,offset);
+      if(!(value>=-9007199254740991. && value<=9007199254740991.) ||
+         __builtin_floor(value)!=value) continue;
+      offset=static_cast<uint64_t>(static_cast<int64_t>(value));
+    }
+    if(tag==3 && !offset) continue;
+    if(indices) offset=i;
+    auto* dest=p+4*valid_count++;
+    dest[0]=p[4*i]; dest[1]=p[4*i+1];
+    dest[2]=uint32_t(offset); dest[3]=uint32_t(offset>>32);
+  }
+  if(ivars(p,1+6*valid_count,valid_count)!=HEX_OK) return HEX_ERR_INVALID_ARG;
+  p[6*n]=p[6*valid_count];
+  return HEX_OK;
+}
+
 static HexStatus tail(uint32_t* p, uint32_t size) {
   if (size!=4) return HEX_ERR_INVALID_ARG;
   const uint64_t pc=wide(p), off=4ull*p[2];
@@ -239,6 +268,7 @@ HexStatus hex_auto_accessor(uint32_t* buf, uint32_t bytes, uint32_t cmd, uint32_
       return HEX_OK;
     case 8: return ivars(buf,size,n);
     case 9: return slots(buf,size,n);
+    case 10: return arg<=1?snapshot(buf,size,n,arg!=0):HEX_ERR_INVALID_ARG;
     default: return HEX_ERR_INVALID_ARG;
   }
 }

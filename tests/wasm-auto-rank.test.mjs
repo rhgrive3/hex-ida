@@ -631,3 +631,59 @@ test('REG-AUTO-CLASS-REFERENCES native histogram preserves ambiguous owners and 
     assert.equal(ex.hex_auto_rank_class_refs(ptr,16,0x80000001),-1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-AUTO-OWNER-ROWS normalizes mutable primary and shared owners before ranking', () => {
+  const raw={primaryOwner:'\ufeff Wallet ',sharedOwners:['Wallet',' Coin ','Coin',null,'\u3000','Score'],slotIndex:0};
+  const classOwners=Object.freeze({'0xfffffffffffffff1':raw,other:{fnVa:4,sharedOwners:[' Wallet ']},7:'  '});
+  const read=()=>prepareRankContext({classOwners,autoWasm:true}).normalizedClassOwners;
+  const before=getWasmCallCount('auto_rank_owners');
+  assert.deepEqual(read(),prepareRankContext({classOwners}).normalizedClassOwners);
+  assert.equal(getWasmCallCount('auto_rank_owners'),before+1);
+  raw.primaryOwner=' ';
+  raw.sharedOwners.splice(0,3,'\u3000Gold\t');
+  assert.deepEqual(read().get(0xfffffffffffffff1n),
+    {addr:0xfffffffffffffff1n,primaryOwner:null,sharedOwners:['Gold','Score'],slotIndex:0,isShared:true});
+  assert.throws(()=>mode('js',read),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-AUTO-CLASS-JOIN joins the last category and rebinds same-sized metadata',async()=>{
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const cls={name:'Box',methods:[{sel:'coin',addr:4n},{sel:'score',addr:8n}],
+    ivars:[{name:'_coin',offset:8},{name:'_score',offset:12}]};
+  const map={classes:[{name:'Box',category:'battle'},{name:'Box',category:'item'}]};
+  const fields={classCount:1,classes:new Map([['Box',cls]])};
+  const sharedContext=prepareRankContext({autoWasm:true});
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext});
+  const before=getWasmCallCount('auto_rank_categories');
+  for(let i=0;i<2;++i) {
+    const result=collectFieldCandidates(goal,{map,fields});
+    assert.equal(result.raw[0].ctx.info,map.classes[1]);
+    assert.deepEqual(result,collectFieldCandidates(goalFromPreset('money'),{map,fields}));
+    map.classes.reverse();
+    cls.methods.reverse();
+    cls.ivars.reverse();
+  }
+  assert.equal(getWasmCallCount('auto_rank_categories'),before+2);
+});
+
+test('REG-AUTO-ALIAS-SLOTS derives native identities from the complete VA and exact spelling',()=>{
+  const ex=getHexEngineExports(), n=4, bytes=16+n*76;
+  const p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const d=new DataView(ex.memory.buffer,p,bytes);
+    new Uint8Array(ex.memory.buffer,p,bytes).fill(0);
+    for(let i=0;i<n;++i) {
+      const at=16+i*64, addr=i===2 ? 0xffffffffffffffffn : 0xffffffffn;
+      d.setBigUint64(at,addr,true);
+      d.setBigUint64(at+8,addr,true);
+      d.setUint32(at+48,i===3?1:0,true);
+      d.setUint32(at+56,0xffffffff,true);
+    }
+    assert.equal(ex.hex_auto_rank_pick(p,bytes,n,0,0x80000000),0);
+    assert.equal(d.getUint32(0,true),3);
+    assert.equal(d.getUint32(12,true),0x414c4953);
+    assert.equal(ex.hex_auto_rank_class_refs(p,bytes,0x40000001),-1);
+    assert.equal(ex.hex_auto_rank_class_refs(p,bytes,0x20000001),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});

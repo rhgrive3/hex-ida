@@ -25,11 +25,14 @@ export function pick(rows, mode, flags) {
   let bytes = 16;
   for (const row of rows) bytes += 76 + (mode ? row.name.length*2 : 0);
   if (bytes<=RUN_BYTES*2) return pickBlock(rows,mode,flags);
+  // A transfer run cannot split an alias group. These host buckets
+  // only route oversized packets. Wasm computes the actual alias slots.
   const groups = new Map();
   const cost = row => 76+(mode ? row.name.length*2 : 0);
   for (const row of rows) {
-    if (!groups.has(row.slot)) groups.set(row.slot,[]);
-    groups.get(row.slot).push(row);
+    const key = mode ? row.candidate : row.candidate + ':' + row.name;
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(row);
   }
   function chunk(list, start) {
     let end=start, used=0;
@@ -103,7 +106,7 @@ function pickBlock(rows, mode, flags, runOnly = false, split = 0) {
   return requireAutoBatch('auto_rank_pick', 'hex_auto_rank_pick', bytes, (run, buffer, ptr) => {
     const data = new DataView(buffer, ptr, bytes);
     data.setUint32(12, split, true);
-    const slot = identitySlots();
+    const spelling = identitySlots();
     const units = new Uint16Array(buffer, ptr + 16 + 76 * n, chars);
     for (const [text, offset] of names) for (let i = 0; i < text.length; ++i) units[offset + i] = text.charCodeAt(i);
     for (let i = 0; i < n; ++i) {
@@ -116,12 +119,12 @@ function pickBlock(rows, mode, flags, runOnly = false, split = 0) {
       data.setUint32(pos + 36, a.match.flags, true);
       data.setUint32(pos + 40, a.vendor || 0, true);
       data.setUint32(pos + 44, a.match.length, true);
-      data.setUint32(pos + 48, names.get(a.name) || 0, true);
+      data.setUint32(pos + 48, mode ? names.get(a.name) : spelling(a.name), true);
       data.setUint32(pos + 52, a.name.length, true);
-      data.setUint32(pos + 56, runOnly ? slot(a.slot) : a.slot, true);
+      data.setUint32(pos + 56, 0, true);
       data.setUint32(pos + 60, a.primary || 0, true);
     }
-    if (run(ptr, bytes, n, mode, flags)) return null;
+    if (run(ptr, bytes, n, mode, flags | 0x80000000) || data.getUint32(12,true)!==0x414c4953) return null;
     const count = data.getUint32(0, true), kept = data.getUint32(4, true);
     if (count > n || kept > count) return null;
     const order = new Uint32Array(buffer, ptr + 16 + 64 * n, n * 2);

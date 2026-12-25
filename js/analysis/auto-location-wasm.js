@@ -136,8 +136,36 @@ function merge(send,list,o,goal) {
   return result;
 }
 
+// Full-width VAs are two exact words. Foreign keys can also be supplied
+// by custom indexes. Only those opaque host values need transport tokens.
+function siteKeys(send,sites,functions) {
+  const d=new Float64Array(H+SITE*sites.length);
+  const foreign=ids();
+  const raw=sites.every((site,i)=>typeof site.addr==='bigint' && (functions[i]==null || typeof functions[i]==='bigint'));
+  function put(at,addr,tag) {
+    if(raw && addr>=0n && addr<=0xffffffffffffffffn) {
+      d[at]=tag;
+      d[at+1]=Number(addr>>32n);
+      d[at+2]=Number(addr&0xffffffffn);
+    } else {
+      d[at]=tag+2;
+      d[at+2]=foreign(addr);
+    }
+  }
+  for(let i=0;i<sites.length;++i) {
+    const at=H+i*SITE, fn=functions[i], addr=sites[i].addr;
+    put(at,raw ? fn??addr : fn==null?'s'+addr:String(fn),raw && fn==null ? 1 : 0);
+    put(at+3,addr,0);
+  }
+  send(d,17,sites.length);
+  if(d[0]!==1) autoWasmRequired('auto_location','site_keys');
+  return d;
+}
+
 function groupSites(send,sites,program,fields,className) {
-  const keys=ids(), addresses=ids(), names=new Map(), parents=[], owners=[];
+  const functions=sites.map(s=>program?.functionStartOf(s.addr)??null);
+  const keys=siteKeys(send,sites,functions);
+  const names=new Map(), parents=[], owners=[];
   function name(s) {
     if (!s) return 0;
     if (!names.has(s)) names.set(s,names.size+1);
@@ -153,22 +181,28 @@ function groupSites(send,sites,program,fields,className) {
     return id;
   }
   const target=register(className);
-  const records=sites.map(({addr,kind})=>{
-    const fn=program?.functionStartOf(addr)??null;
-    const key=keys(fn==null?'s'+addr:String(fn));
-    owners[key]??={addr:fn,owner:fn==null?null:ownerOf(send,fields,fn)};
-    const owner=owners[key].owner;
-    return [key,addresses(addr),+(kind!=='load'),register(owner?.className)];
-  });
-  const d=new Float64Array(H+SITE*records.length+names.size);
+  for(let i=0;i<sites.length;++i) {
+    const at=H+i*SITE, fn=functions[i], key=keys[at+6];
+    if(key===i) {
+      const list=ownerList(fields,fn);
+      owners[i]=list;
+      keys[at+3]=register(list[0]?.className);
+      keys[at+4]=list.length;
+    }
+    keys[at]=key;
+    keys[at+1]=keys[at+7];
+    keys[at+2]=+(sites[i].kind!=='load');
+    if(key!==i) keys[at+3]=keys[at+4]=0;
+  }
+  const d=new Float64Array(keys.length+names.size);
+  d.set(keys);
   d[0]=target;
-  for (const [i,row] of records.entries()) d.set(row,H+i*SITE);
-  d.set(parents,H+SITE*records.length);
-  send(d,11,records.length,names.size);
+  d.set(parents,keys.length);
+  send(d,18,sites.length,names.size);
   const out=[], mapping=[];
   for (let i=0;i<d[0];++i) {
     const idx=d[H+i*SITE+13], at=H+idx*SITE;
-    const row={...owners[d[at]],first:sites[idx].addr,addrs:[],
+    const row={addr:functions[idx],owner:readOwner(owners[idx],d[at+4]),first:sites[idx].addr,addrs:[],
       sameClass:!!d[at+6],subclass:!!d[at+7],stores:d[at+8],loads:d[at+9]};
     mapping[idx]=row;
     out.push(row);
@@ -182,7 +216,7 @@ function groupSites(send,sites,program,fields,className) {
 
 export function locationOperations(send) {
   return Object.freeze({missingOffsets:missingOffsets.bind(null,send),gather:gather.bind(null,send),merge:merge.bind(null,send),groupSites:groupSites.bind(null,send),
-    ownerOf:ownerOf.bind(null,send), resolveAccesses:resolveAccesses.bind(null,send), accessWidths:accessWidths.bind(null,send)});
+    ownersFor:ownersFor.bind(null,send),ownerOf:ownerOf.bind(null,send), resolveAccesses:resolveAccesses.bind(null,send), accessWidths:accessWidths.bind(null,send)});
 }
 
 function accessWidths(send,sites,size) {
@@ -198,16 +232,30 @@ function accessWidths(send,sites,size) {
   return out;
 }
 
+function ownerList(fields,addr) {
+  if (!fields || addr==null) return [];
+  if (typeof fields.ownersOf==='function') return fields.ownersOf(addr);
+  const owner=fields.ownerOf?.(addr);
+  return owner==null ? [] : [owner];
+}
+function readOwner(owners,verdict) {
+  if (!verdict) return null;
+  return verdict===1 ? owners[0] : {className:null,sel:null,kind:null,accessorField:null,ambiguous:true,owners};
+}
+function ownersFor(send,fields,inputs) {
+  const lists=inputs.map(c=>ownerList(fields,c.addr));
+  if(!lists.length) return [];
+  const d=new Float64Array(H+lists.length);
+  for(let i=0;i<lists.length;++i) d[H+i]=lists[i].length;
+  send(d,19,lists.length);
+  return lists.map((list,i)=>readOwner(list,d[H+i]));
+}
 function ownerOf(send,fields,addr) {
-  if (!fields) return null;
-  // A custom symbol provider may expose only the resolved owner as input.
-  if (typeof fields.ownersOf!=='function') return fields.ownerOf?.(addr)??null;
-  const owners=fields.ownersOf(addr);
+  const owners=ownerList(fields,addr);
   const d=new Float64Array(H);
   d[0]=owners.length;
   send(d,14);
-  if (!d[0]) return null;
-  return d[0]===1 ? owners[0] : {className:null,sel:null,kind:null,accessorField:null,ambiguous:true,owners};
+  return readOwner(owners,d[0]);
 }
 
 function resolveAccesses(send,fields,className,updates) {

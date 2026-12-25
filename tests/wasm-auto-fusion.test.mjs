@@ -288,3 +288,20 @@ test('REG-AUTO-FUSION-BATCH: reject truncated, fractional, oversized and trailin
     ex.hex_engine_scratch_reset();
   }
 });
+
+test('REG-AUTO-SITE-KEYS batches full-width function identities and ambiguous method owners',()=>{
+  const fields=new FieldIndex(null);
+  const base=0xffffffff00000000n;
+  const sites=Array.from({length:80},(_,i)=>({addr:(i%2?base:0n)+BigInt(i>>1)*4n,kind:i%3?'store':'load'}));
+  for(const {addr} of sites) {
+    fields.methodOwner.set(String(addr),addr%8n?[{className:'Other'},{className:'Box'}]:[{className:'Box'}]);
+  }
+  fields.classes.set('Box',{name:'Box'});
+  sites.push(sites[0],sites[1]);
+  const program={functionStartOf:addr=>addr===4n?null:addr};
+  const before=getWasmCallCount('auto_fusion');
+  const actual=autoEvidence.location.groupSites(sites,program,fields,'Box');
+  assert.deepEqual(actual,groupSites(sites,program,fields,'Box'));
+  assert.equal(getWasmCallCount('auto_fusion'),before+2);
+  assert.deepEqual(autoEvidence.location.ownersFor(fields,sites),sites.map(s=>fields.ownerOf(s.addr)));
+});

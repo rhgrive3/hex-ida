@@ -6,7 +6,7 @@ import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { rankDictionary } from '../rank.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { encodeVendor } from './auto-rank-run.js';
-import { goalFlags, identitySlots } from './auto-rank-score.js';
+import { goalFlags } from './auto-rank-score.js';
 
 // Automatic RTTI rows keep the token and vocabulary pass in one engine.
 // The public free-query scorer still accepts its independent callback API.
@@ -61,7 +61,6 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
   const byFunction = cxx.byFunction instanceof Map ? cxx.byFunction : null;
   const extra = new Set();
   const methods = [];
-  const slots = identitySlots();
   for (const [group,selected] of classes.entries()) {
     const cls = cxx.classes[selected.index];
     for (const [mi,method] of cls.methods.entries()) {
@@ -71,8 +70,8 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
       if (owner && !column.owners.has(owner)) extra.add(owner);
       const slotIndex = Number.isInteger(method?.slotIndex) ? method.slotIndex : mi;
       methods.push({addr, group, className:cls.className, specificity:selected.specificity,
-        slotIndex, owner, identity:slots(addr), tiny:tiny instanceof Map && tiny.has(addr),
-        fnSize:null, calleeCount:0, count:0, display:0});
+        slotIndex, owner, tiny:tiny instanceof Map && tiny.has(addr),
+        fnSize:null, calleeCount:0, count:0});
     }
   }
   const n = methods.length;
@@ -85,7 +84,7 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
     }
   }
   const texts = [], refs = [];
-  for (const m of methods) {
+  for (const [index,m] of methods.entries()) {
     const range = program?.functionRange?.(m.addr);
     if (range?.start != null && range.end != null && range.end > range.start) {
       m.fnSize = Number(range.end - range.start);
@@ -96,10 +95,23 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
     m.count = list.length;
     for (const item of list) {
       texts.push(typeof item === 'string' ? item : typeof item?.text === 'string' ? item.text : '');
-      refs.push(m);
+      refs.push(index);
     }
   }
-  for (const hit of scanLexicon(batch.displayRules, texts, 6)) ++refs[hit.index].display;
+  const hits=scanLexicon(batch.displayRules,texts,6);
+  const display=new Uint32Array(n);
+  for(let start=0;start<hits.length;start+=65536) {
+    const count=Math.min(hits.length-start,65536);
+    const bytes=4*(n+count);
+    requireAutoBatch('auto_rank_display','hex_auto_rank_class_refs',bytes,(run,buffer,ptr)=>{
+      const words=new Uint32Array(buffer,ptr,n+count);
+      words.set(display);
+      for(let j=0;j<count;++j) words[n+j]=refs[hits[start+j].index];
+      if(run(ptr,bytes,n|0x10000000)!==n) return null;
+      display.set(words.subarray(0,n));
+      return true;
+    });
+  }
   const arch = String(program?.architecture || '');
   const variable = scanLexicon(encodeLexicon([[7, 0, /x86|amd64|i386|x64/i]]), [arch], 6).length;
   const bytes = 84*n;
@@ -114,12 +126,14 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
       wire.setFloat64(at + 16, m.fnSize || 0, true);
       wire.setFloat64(at + 24, m.calleeCount, true);
       wire.setFloat64(at + 32, m.count, true);
-      wire.setFloat64(at + 40, m.display, true);
+      wire.setFloat64(at + 40, display[i], true);
       wire.setUint32(at + 56, m.group, true);
-      wire.setUint32(at + 60, m.identity, true);
-      wire.setUint32(at + 64, +m.tiny | +!!(m.owner && m.owner !== m.className && !column.owners.get(m.owner)) << 1, true);
+      wire.setUint32(at + 64, +m.tiny | +!!m.owner << 1 | +(m.owner===m.className) << 2 |
+        +!!column.owners.get(m.owner) << 3, true);
+      wire.setUint32(at + 68, 0, true);
     }
-    const kept = run(ptr, bytes, n, variable, max, per);
+    const kept = run(ptr, bytes, n, variable | 0x80000000, max, per);
+    if (wire.getUint32(68,true)!==0x52545449) return null;
     if (kept < 0 || kept > n) return null;
     const order = new Uint32Array(buffer, ptr + 72*n, kept);
     return Array.from(order, i => {

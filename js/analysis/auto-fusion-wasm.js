@@ -84,11 +84,12 @@ function fuseBatch(candidates, opts = {}) {
   }
   flush();
 }
-function readFusion(d, { rows, points }) {
+function readFusion(d, { rows }) {
+  if (!(d[51]>=256 && d[51]<=271)) autoWasmRequired('auto_fusion','summary');
   const out = {
     prior: d[0], rawLogOdds: d[1], logOdds: d[2], rawProbability: d[3], probability: d[4],
-    calibrated: !!points.length, verified: d[5], identifying: d[6], corroborationScale: d[7],
-    items: [], families: [], groups: [], independentGroups: 0, byFamily: {}, byGroup: {},
+    calibrated: !!(d[51]&8), verified: d[5], identifying: d[6], corroborationScale: d[7],
+    items: [], families: [], groups: [], independentGroups: d[51]&7, byFamily: {}, byGroup: {},
   };
   for (let i = 0; i < 7; ++i) {
     const f = d[16+i]-1, pos = d[30+i]-1, g = d[37+i];
@@ -99,7 +100,6 @@ function readFusion(d, { rows, points }) {
       if (d[10] & (1<<g)) out.groups.push(groups[g]);
     }
   }
-  out.independentGroups = out.groups.length;
   for (let i = 0; i < d[8]; ++i) {
     const id = d[H+W*i+15], at = H + W*id;
     const { code, family, kind, id: identifies, detail } = rows[id];

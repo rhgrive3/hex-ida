@@ -33,7 +33,7 @@ export function automaticLookups(dictionary) {
       for (const row of rows) {
         const hits = table.get(texts[row.index]);
         hits[row.id] = row;
-        if (mode === 15) hits.mask = (hits.mask || 0) | (1 << row.id);
+        if (mode === 15) hits.mask = row.flags;
       }
     }
     return table;

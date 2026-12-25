@@ -370,3 +370,24 @@ test('REG-AUTO-GUARD-PROJECTION distinguishes unresolved, fused and propagated c
     assert.equal(guard.propagated,propagated,seq);
   }
 });
+
+test('REG-AUTO-IVAR-SNAPSHOT ignores invalid overrides without losing signed or zero offsets',async()=>{
+  const {buildIvarOffsetTable}=await import('../js/pinpoint/verify-adapter.js');
+  const {autoPackedIvars}=await import('../js/analysis/auto-accessors-wasm.js');
+  const keys=[base,base+4n,base,base,base+4n,base,base+8n];
+  const offsets=[-8,12n,4.5,NaN,0,2**53,2n**75n];
+  const ctx={ivarOffsets:keys.map((va,i)=>({va,offset:offsets[i]}))};
+  assert.deepEqual(buildIvarOffsetTable({...ctx,autoWasm:true}),buildIvarOffsetTable(ctx));
+  assert.deepEqual([...autoPackedIvars(keys,offsets).packed],
+    [base,BigInt.asUintN(64,-8n),base+4n,0n,base+8n,0n]);
+  const ex=getHexEngineExports(), p=ex.hex_engine_scratch_alloc(28);
+  try {
+    const d=new Uint32Array(ex.memory.buffer,p,7);
+    d.fill(0);
+    d[4]=4;
+    assert.notEqual(ex.hex_auto_accessor(p,28,10,1,0),0);
+    d[4]=1;
+    assert.equal(ex.hex_auto_accessor(p,28,10,1,0),0);
+    assert.equal(d[6],1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
