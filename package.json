@@ -141,8 +141,8 @@
   },
   "devDependencies": {
     "esbuild": "0.28.2",
-    "playwright": "1.66.0",
-    "typescript": "7.0.2",
-    "wrangler": "^4.173.1"
+    "playwright": "1.66.1",
+    "typescript": "7.1.2",
+    "wrangler": "^4.177.0"
   }
 }
