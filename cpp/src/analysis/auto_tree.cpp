@@ -685,10 +685,7 @@ struct Evidence {
   U siblings, types, sibling[12], type[12];
 };
 static_assert(sizeof(Evidence)==32*sizeof(U));
-bool evidence(U* p,U words,U n,U units,U rule_ids) {
-  if (rule_ids>1 || n>words/32 || units>words-32*n) return false;
-  auto* rows=reinterpret_cast<Evidence*>(p);
-  const U* data=p+32*n;
+bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids) {
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     if (r.hints>12 || r.strings>16 || r.apis>16 || r.pool>24 ||
@@ -732,6 +729,13 @@ bool evidence(U* p,U words,U n,U units,U rule_ids) {
     r.start=save;
   }
   return true;
+}
+
+bool evidence(U* p,U words,U n,U units,U rule_ids) {
+  if (rule_ids>1 || n>words/32 || units>words-32*n) return false;
+  auto* rows=reinterpret_cast<Evidence*>(p);
+  const U* data=p+32*n;
+  return evidence_rows(rows,n,data,units,rule_ids);
 }
 
 // REG-TREE-SUBJECT (tests/wasm-auto-tree.test.mjs). "ne" in the
@@ -800,6 +804,87 @@ bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
     if (vm.failed) return false;
   }
   return pos==units;
+}
+
+// REG-TREE-CARDS (tests/wasm-auto-tree.test.mjs). A shared class pool
+// may reference the same text from many rows. Keep the 240k *expanded*
+// UTF-16 limit of op 33 even when all offsets alias one short packet.
+// Header: totals[3], used, n x (six evidence words + ten proof inputs),
+// marker/span table, then the dictionary and length-prefixed labels.
+bool semantic_cards(U* p,U words,U n,U count,U units) {
+  if (!n || n>1024 || words<4+16*n || !count || count>words-4-16*n) return false;
+  const U head=4+16*n+count;
+  if (units>2*(words-head)) return false;
+  const U* data=p+4+16*n;
+  const U dictionary=data[0];
+  if (!dictionary || dictionary>units || dictionary>240000) return false;
+  const auto* text=reinterpret_cast<const C*>(p+head);
+  // Results can extend past a compact input (many identical rows).
+  // Keep live evidence and proof arrays beyond the largest result.
+  U offset=head+(units+1)/2;
+  if (offset<4+34*n) offset=4+34*n;
+  if (offset>words) return false;
+  Memory mem{reinterpret_cast<uint8_t*>(p+offset),4*(words-offset)};
+  auto* rows=mem.take<Evidence>(n);
+  auto* totals=mem.take<U>(4+24*n);
+  auto* masks=mem.take<U>(6*n);
+  if (!rows || !totals || !masks) return false;
+  for (U i=0;i<n;++i) {
+    const U* r=p+4+16*i;
+    rows[i]={r[0],r[1],r[2],r[3],r[4],r[5],0,0,{},{}};
+  }
+  if (!evidence_rows(rows,n,data,count,1)) return false;
+
+  auto* packed=reinterpret_cast<C*>(masks+6*n);
+  const U cap=mem.left/2<240000 ? mem.left/2 : 240000;
+  if (dictionary>cap) return false;
+  for (U i=0;i<dictionary;++i) packed[i]=text[i];
+  U used=dictionary;
+  for (U i=0;i<n;++i) {
+    const auto& e=rows[i];
+    const U* r=p+4+16*i;
+    U* mask=masks+6*i;
+    mask[0]=e.strings; mask[1]=e.apis; mask[2]=e.siblings; mask[3]=r[13];
+    const U direct=e.strings+e.apis;
+    for (U j=0;j<direct+e.siblings;++j) {
+      const U id=j<direct ? data[r[0]+e.hints+j] : e.sibling[j-direct];
+      // evidence_rows validated the marker span. Its extra word points
+      // to a length-prefixed label outside the rule dictionary.
+      if (!id || id+3+data[id]>=count) return false;
+      const U start=data[id+3+data[id]];
+      if (start<dictionary || start>=units) return false;
+      const U len=1+text[start];
+      if (len>units-start || len>cap-used) return false;
+      for (U k=0;k<len;++k) packed[used++]=text[start+k];
+    }
+  }
+  if (!semantic_masks(masks,6*n+mem.left/4,n,dictionary,used)) return false;
+
+  for (U j=0;j<4;++j) totals[j]=p[j];
+  auto* proofs=reinterpret_cast<Proof*>(totals+4);
+  for (U i=0;i<n;++i) {
+    const U* r=p+4+16*i;
+    const auto& e=rows[i];
+    const U* mask=masks+6*i;
+    proofs[i]={e.owner,r[6],r[7],r[8],e.strings,e.apis,e.types,r[9],
+               r[10],r[11],r[12],e.siblings,mask[5],mask[4],mask[3],r[14],
+               0,0,0,0,e.start,0,0,r[15]};
+  }
+  if (!decide(totals,4+24*n,n)) return false;
+  // All inputs are consumed. Return no unused handle slots.
+  for (U j=0;j<3;++j) p[j]=totals[j];
+  U at=4;
+  for (U i=0;i<n;++i) {
+    const auto& r=proofs[i];
+    const auto& e=rows[i];
+    p[at++]=r.direct; p[at++]=r.confidence; p[at++]=r.first; p[at++]=r.second;
+    p[at++]=r.subject_source; p[at++]=r.has_write; p[at++]=r.subject_id; p[at++]=r.empty_slot;
+    p[at++]=e.siblings; p[at++]=e.types;
+    for (U j=0;j<e.siblings;++j) p[at++]=e.sibling[j];
+    for (U j=0;j<e.types;++j) p[at++]=e.type[j];
+  }
+  p[3]=at;
+  return true;
 }
 
 // A shared-owner dictionary is ordered by the native UTF-16 sorter once
@@ -1392,6 +1477,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 38: ok=cluster_claims(ptr,words,n,m); break;
     case 39: ok=tier_counts(ptr,words,n,m); break;
     case 40: ok=scoped_labels(ptr,words,n); break;
+    case 41: ok=semantic_cards(ptr,words,n,m,flags); break;
   }
   return ok ? 0 : -1;
 }

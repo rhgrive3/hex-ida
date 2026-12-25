@@ -366,9 +366,9 @@ test('REG-AUTO-TREE-EVIDENCE: direct and namespace-only sibling markers preserve
   const stringsByFunc = new Map([[base, ['AES', 'Crypto::Own']], [base + 1n, ['AES', 'Crypto::Other SHA-512']]]);
   const apisByFunc = new Map([[base, ['fwrite', 'CC_SHA256']]]);
   const cryptoHints = [{ fnVa: base, type: 'hint' }, { fnVa: base, type: 'AES' }];
-  const before = getWasmCallCount('auto_tree.22');
+  const before = getWasmCallCount('auto_tree.41');
   const actual = checkNames({ cxxRtti: { byFunction }, stringsByFunc, apisByFunc, cryptoHints });
-  assert.ok(getWasmCallCount('auto_tree.22') > before);
+  assert.ok(getWasmCallCount('auto_tree.41') > before);
   const { evidence } = actual.byFunction.get(base);
   assert.deepEqual(evidence.siblingStrings, ['Crypto::Other SHA-512']);
   assert.deepEqual(evidence.cryptoTypes, ['hint', 'AES', 'Crypto::Own', 'SHA-256', 'Crypto::Other']);
@@ -543,9 +543,50 @@ test('REG-TREE-SUBJECT: join evidence with the API separator, retain subject and
   const stringsByFunc = new Map([[base, ['ne']], [base + 1n, ['player_HP', 'save']], [base + 2n, ['coin']]]);
   const apisByFunc = new Map([[base + 2n, ['ne']], [base + 3n, ['saveValue']]]);
   const byFunction = new Map([[base + 1n, { primaryOwner: 'Game::Hero' }], [base + 4n, { primaryOwner: 'Game::Hero' }]]);
-  const before = getWasmCallCount('auto_tree.33');
+  const ops = [41, 22, 33, 9], before = ops.map(id => getWasmCallCount('auto_tree.' + id));
   checkNames({ stringsByFunc, apisByFunc, cxxRtti: { byFunction } });
-  assert.equal(getWasmCallCount('auto_tree.33') - before, 1);
+  assert.deepEqual(ops.map((id, i) => getWasmCallCount('auto_tree.' + id) - before[i]), [1, 0, 0, 0]);
+});
+
+test('REG-TREE-CARDS: unused pool entries do not exhaust the 240k matcher budget', () => {
+  const owner = 'Crypto::Actor', siblings = Array.from({ length: 12 }, (_, i) => 'item' + i);
+  const byFunction = new Map([base, base + 1n, base + 2n].map(va => [va, { primaryOwner: owner }]));
+  const stringsByFunc = new Map([[base, [owner]], [base + 1n, siblings],
+    [base + 2n, Array.from({ length: 4 }, (_, i) => 'x'.repeat(60000) + i)]]);
+  const actual = checkNames({ maxFunctions: 1, cxxRtti: { byFunction }, stringsByFunc });
+  assert.deepEqual(actual.byFunction.get(base).evidence.siblingStrings, siblings);
+});
+
+test('REG-TREE-CARDS: return only decisions and used handles, reject truncated or aliased expansion', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const rules = [0, 0, 0, 1, 97, 1, 0, 0, 1, 97]; // purpose and subject both match "a"
+    words.set([1, 0, 0, 0xffffffff, 0, 0]);
+    new Uint16Array(ex.memory.buffer, ptr + 24, 12).set([...rules, 1, 97]);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 33, 1, 10, 12), 0);
+    assert.deepEqual([...words.slice(3, 6)], [1, 1, 0]);
+
+    function packet(n, len) {
+      words.fill(0, 0, 4 + 16 * n);
+      for (let i = 0; i < n; ++i) {
+        words.set([1, 0, 0, 1], 4 + 16 * i);
+        words[4 + 16 * i + 13] = 0xffffffff;
+      }
+      // All rows share one label with marker handle 17.
+      words.set([10, 2, 1, 0, 0, 17, 10], 4 + 16 * n);
+      const text = new Uint16Array(ex.memory.buffer, ptr + 4 * (11 + 16 * n), 11 + len);
+      text.set([...rules, len]);
+      text.fill(97, 11);
+    }
+    packet(1, 1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 41, 1, 7, 11), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 512, 41, 1, 7, 12), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 41, 1, 7, 12), 0);
+    assert.deepEqual([...words.slice(0, 15)], [0, 1, 0, 15, 0, 1, 3, 0, 3, 0, 1, 0, 0, 1, 17]);
+    packet(4, 60000);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 41, 4, 7, 60011), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
 });
 
 test('REG-TREE-GROUPS: normalize shared owner lists together without leaking labels between rows', () => {

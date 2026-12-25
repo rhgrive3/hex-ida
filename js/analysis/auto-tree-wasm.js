@@ -1104,93 +1104,83 @@ function enqueueFolders(nodes, enqueue) {
   if (batch.length) flush();
 }
 
-// One offset per distinct text. The variable-length dictionary and the
-// function spans share a packet. A full row can reference at most 57
-// texts with 13 marker patterns each, plus 12 hints (under 1024 words).
-function semanticEvidence(rows, markers, saves, empty) {
-  const data = [0], keys = new Map(), labels = [], types = dictionary();
-  const header = new Uint32Array(32 * rows.length);
-  function label(text) {
-    if (!text) return 0;
-    const prior = keys.get(text);
-    if (prior) return prior;
-    const id = data.length, group = markers.get(text) ?? empty;
-    keys.set(text, id);
-    labels[id] = text;
-    data.push(group.length, group[0]?.id ?? 0, Number(saves.has(text)));
-    for (const item of group) data.push(types.id(item.type));
-    return id;
-  }
-  for (let i = 0; i < rows.length; ++i) {
-    const { owner, own, api, hints, pool } = rows[i], p = 32 * i;
-    header[p + 1] = label(owner);
-    header[p + 2] = hints.length;
-    header[p + 3] = own.length;
-    header[p + 4] = api.length;
-    header[p + 5] = pool.length;
-    let pos = header[p] = data.length;
-    data.length += hints.length + own.length + api.length + pool.length;
-    for (const text of hints) data[pos++] = types.id(text);
-    for (const text of own) data[pos++] = label(text);
-    for (const text of api) data[pos++] = label(text);
-    for (const text of pool) data[pos++] = label(text);
-  }
-  const input = new Uint32Array(header.length + data.length);
-  input.set(header);
-  input.set(data, header.length);
-  const out = call(input, 22, rows.length, data.length, 1, header.length);
-  for (let i = 0; i < rows.length; ++i) {
-    const p = i * 32, row = rows[i];
-    row.save = out[p];
-    row.siblings = out[p + 6] ? [] : empty;
-    row.types = out[p + 7] ? [] : empty;
-    for (let j = 0; j < out[p + 6]; ++j) row.siblings.push(labels[out[p + 8 + j]]);
-    for (let j = 0; j < out[p + 7]; ++j) row.types.push(types.values[out[p + 20 + j]]);
-  }
-}
-
-// REG-TREE-SUBJECT. Take a snapshot of primitive strings and their
-// lengths before acquiring scratch. Each native row consumes three lists
-// and yields purpose masks for direct/sibling evidence plus a subject.
-function semanticMasks(rows, dictionary) {
-  const out = new Uint32Array(rows.length * 6);
+// REG-TREE-CARDS. Snapshot each distinct label once per packet. Keep
+// sub-batches within the matcher work limit even if every row references
+// the same pool. Only the selected siblings count on a single large row.
+function semanticCards(rows, header, totals, markers, saves, empty, rules) {
   for (let base = 0; base < rows.length;) {
-    const labels = [];
-    let end = base, units = dictionary.length;
-    while (end < rows.length) {
-      const { own, api, siblings, subject } = rows[end];
-      let size = 0;
-      for (const list of [own, api, siblings]) for (const label of list) size += 1 + label.length;
-      if (end > base && units + size > 240000) break;
-      if (units + size > 240000) return autoWasmRequired('auto_tree.33', 'hex_auto_tree');
-      const p = 6 * end++;
-      out[p] = own.length;
-      out[p + 1] = api.length;
-      out[p + 2] = siblings.length;
-      out[p + 3] = subject?.mask ?? 0xffffffff;
-      for (const list of [own, api, siblings]) for (const label of list) labels.push(label);
-      units += size;
-    }
-    const packet = out.subarray(6 * base, 6 * end);
-    const bytes = 4194304;
-    requireAutoBatch('auto_tree.33', 'hex_auto_tree', bytes, (run, memory, ptr) => {
-      const header = new Uint32Array(memory, ptr, packet.length);
-      header.set(packet);
-      const text = new Uint16Array(memory, ptr + header.byteLength, units);
-      text.set(dictionary);
-      let pos = dictionary.length;
-      for (const label of labels) {
-        if (label.length > 65535) return null;
-        text[pos++] = label.length;
-        for (let i = 0; i < label.length; ++i) text[pos++] = label.charCodeAt(i);
+    const data = [rules.length], keys = new Map(), owners = new Map(), labels = [], types = dictionary();
+    let end = base, units = rules.length, expanded = units;
+    function label(text, table = keys) {
+      if (!text) return 0;
+      const prior = table.get(text);
+      if (prior) return prior;
+      const id = data.length, group = markers.get(text) ?? empty;
+      table.set(text, id);
+      data.push(group.length, group[0]?.id ?? 0, Number(saves.has(text)));
+      for (const item of group) data.push(types.id(item.type));
+      // Owners need only their markers. The same spelling used as a
+      // direct label or sibling gets a separate record with a text offset.
+      if (table === keys) {
+        labels[id] = text;
+        data.push(units);
+        units += 1 + text.length;
       }
-      if (run(ptr, bytes, 33, end - base, dictionary.length, units)) return null;
-      packet.set(header);
-      return true;
+      return id;
+    }
+    // Reserve room for native scratch in the 4 MiB lease. The marker
+    // table can exceed 1 MiB by one row (at most 57 labels and 12 hints).
+    while (end < rows.length && data.length < 262144) {
+      const { owner, own, api, hints, pool } = rows[end];
+      let size = 0;
+      for (const list of [own, api, pool]) for (const text of list) size += 1 + text.length;
+      if (end > base && expanded + size > 240000) break;
+      expanded += size;
+      const p = 16 * end++;
+      header[p + 1] = label(owner, owners);
+      header[p + 2] = hints.length;
+      header[p + 3] = own.length;
+      header[p + 4] = api.length;
+      header[p + 5] = pool.length;
+      let pos = header[p] = data.length;
+      data.length += hints.length + own.length + api.length + pool.length;
+      for (const text of hints) data[pos++] = types.id(text);
+      for (const text of own) data[pos++] = label(text);
+      for (const text of api) data[pos++] = label(text);
+      for (const text of pool) data[pos++] = label(text);
+    }
+    const n = end - base, head = 4 + 16 * n + data.length, bytes = 4194304;
+    const out = requireAutoBatch('auto_tree.41', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+      if (4 * head + 2 * units > bytes) return null;
+      const words = new Uint32Array(memory, ptr, bytes / 4);
+      words.set(totals);
+      words.set(header.subarray(16 * base, 16 * end), 4);
+      words.set(data, 4 + 16 * n);
+      const text = new Uint16Array(memory, ptr + 4 * head, units);
+      text.set(rules);
+      let pos = rules.length;
+      for (const name of keys.keys()) {
+        if (name.length > 65535) return null;
+        text[pos++] = name.length;
+        for (let i = 0; i < name.length; ++i) text[pos++] = name.charCodeAt(i);
+      }
+      if (run(ptr, bytes, 41, n, data.length, units)) return null;
+      if (words[3] < 4 + 10 * n || words[3] > 4 + 34 * n) return null;
+      return words.slice(0, words[3]);
     });
-    base = end;
+    totals.set(out.subarray(0, 3));
+    let pos = 4;
+    for (; base < end; ++base) {
+      const row = rows[base], siblings = out[pos + 8], count = out[pos + 9];
+      row.out = out;
+      row.offset = pos;
+      pos += 10;
+      row.siblings = siblings ? [] : empty;
+      row.types = count ? [] : empty;
+      for (let j = 0; j < siblings; ++j) row.siblings.push(labels[out[pos++]]);
+      for (let j = 0; j < count; ++j) row.types.push(types.values[out[pos++]]);
+    }
   }
-  return out;
 }
 
 function semantic(o, env) {
@@ -1247,49 +1237,39 @@ function semantic(o, env) {
         api: apis.get(va) ?? empty, hints: hints.get(va) ?? empty, pool: pools.get(owner) ?? empty,
         mutation: rmw.get(va), callers: callers.get(va) ?? empty, subject: subjects.get(owner) });
     }
-    semanticEvidence(rows, markers, saves, empty);
-    const masks = semanticMasks(rows, rules);
-    const input = new Uint32Array(4 + n * 24);
-    input.set(totals);
+    // Collect all host callbacks before borrowing scratch, including
+    // locality lookups which may reenter the engine.
+    const input = new Uint32Array(16 * n);
     for (let i = 0; i < n; ++i) {
-      const { va, rec, own, api, owner, node, types, siblings, mutation, callers, save } = rows[i];
+      const { va, rec, node, mutation, callers, subject } = rows[i];
       const local = locality ? locality.has(va) :
         ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
-      const p = 4 + i * 24;
-      input[p] = Number(!!owner);
-      input[p + 1] = SOURCE.indexOf(node?.source || '');
-      input[p + 2] = KIND.indexOf(node?.kind);
-      input[p + 3] = Number(local);
-      input[p + 4] = own.length;
-      input[p + 5] = api.length;
-      input[p + 6] = types.length;
-      input[p + 7] = Number(rec?.write);
-      input[p + 8] = mutation?.count ?? 0;
-      input[p + 9] = Number(mutation?.clamped);
-      input[p + 10] = Number(xrefs.has(va)) | (Number(!!callers.length) << 1);
-      input[p + 11] = siblings.length;
-      input[p + 12] = masks[6 * i + 5];
-      input[p + 13] = masks[6 * i + 4];
-      input[p + 14] = masks[6 * i + 3];
-      input[p + 15] = Number(!!roles.get(node?.fullPath));
-      input[p + 20] = save;
-      input[p + 23] = Number(rec?.shared);
+      const p = i * 16;
+      input[p + 6] = SOURCE.indexOf(node?.source || '');
+      input[p + 7] = KIND.indexOf(node?.kind);
+      input[p + 8] = Number(local);
+      input[p + 9] = Number(rec?.write);
+      input[p + 10] = mutation?.count ?? 0;
+      input[p + 11] = Number(mutation?.clamped);
+      input[p + 12] = Number(xrefs.has(va)) | (Number(!!callers.length) << 1);
+      input[p + 13] = subject?.mask ?? 0xffffffff;
+      input[p + 14] = Number(!!roles.get(node?.fullPath));
+      input[p + 15] = Number(rec?.shared);
     }
-    const out = call(input, 9, n);
-    totals.set(out.subarray(0, 4));
+    semanticCards(rows, input, totals, markers, saves, empty, rules);
     for (let i = 0; i < n; ++i) {
-      const p = 4 + i * 24;
+      const { out, offset: p } = rows[i];
       const { va, rec, own, api, owner, node, types, siblings, mutation, callers: callerOwners } = rows[i];
-      const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][out[p + 16]];
-      const write = !!out[p + 20], mode = out[p + 10];
+      const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][out[p + 1]];
+      const write = !!out[p + 5], mode = out[p];
       const details = mode ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings,
         cryptoTypes: types, writesGlobalSingleton: write, callerOwners };
       let naming = mode === 2 && medium.get(owner);
       if (!naming) {
-        const actions = [dict.actions[out[p + 17]], dict.actions[out[p + 18]]].filter(Boolean);
-        let subject = dict.subjects[out[p + 21] - 1] ?? dict.data;
-        if (out[p + 19] === 2) subject = roles.get(path);
-        else if (out[p + 19] === 1 && !out[p + 21]) {
+        const actions = [dict.actions[out[p + 2]], dict.actions[out[p + 3]]].filter(Boolean);
+        let subject = dict.subjects[out[p + 6] - 1] ?? dict.data;
+        if (out[p + 4] === 2) subject = roles.get(path);
+        else if (out[p + 4] === 1 && !out[p + 6]) {
           const raw = rows[i].subject?.raw;
           if (raw) subject = { ja: raw, en: rows[i].subject.identifier };
         }
@@ -1297,7 +1277,7 @@ function semantic(o, env) {
           api, types, write, mutation, callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
         if (mode === 2) medium.set(owner, naming);
       }
-      const slot = out[p + 22] ? null : rec?.slot ?? null;
+      const slot = out[p + 7] ? null : rec?.slot ?? null;
       byFunction._superSet(va, new view.Card(va, owner ?? null, path, slot, details, naming));
     }
   }
