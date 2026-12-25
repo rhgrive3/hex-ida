@@ -291,6 +291,9 @@ function locality(ctx, addrs, handles) {
   const { state, assign } = ctx;
   const { index, table } = folderIndex(ctx, handles);
   const labels = index.lookup(addrs);
+  // Never feed a newly assigned locality label into a later anchor window.
+  // Keep the publication column separate from the frozen input.
+  const published = labels.slice();
   for (let base = 0; base < addrs.length; base += 4096) {
     const first = Math.max(0, base - 65), stop = Math.min(addrs.length, base + 4096 + 65);
     const n = stop - first, rows = new Uint32Array(8 * n);
@@ -311,9 +314,10 @@ function locality(ctx, addrs, handles) {
     }
     for (let i = base; i < Math.min(stop, base + 4096); ++i) {
       const p = 8 * (i - first), target = out[p + 6];
-      if (target) assign(addrs[i], state.allNodes[target].id, 3, out[p + 7]);
+      if (target && assign(addrs[i], state.allNodes[target].id, 3, out[p + 7])) published[i] = target;
     }
   }
+  return published;
 }
 
 function place(ctx) {
@@ -329,9 +333,9 @@ function place(ctx) {
     roles(ctx, addrs, ctx.patterns, ctx.directories, ctx.read);
   const handles = new Map(ctx.state.allNodes.map((node, i) => [node.id, i]));
   if (ctx.hasCallgraphEdges) propagate(ctx, addrs, handles);
-  if (ctx.tier1Count) locality(ctx, addrs, handles);
+  let assigned = ctx.tier1Count ? locality(ctx, addrs, handles) : null;
   if (ctx.hasClusters) ctx.coCitations(new Set(addrs));
-  const assigned = folderIndex(ctx, handles).index.lookup(addrs);
+  if (!assigned || ctx.hasClusters) assigned = folderIndex(ctx, handles).index.lookup(addrs);
   const unclassified = [];
   for (let i = 0; i < addrs.length; ++i) if (!assigned[i]) unclassified.push(addrs[i]);
   return unclassified;
@@ -451,11 +455,12 @@ function selectLabels(groups, mode) {
 // the proposal on duplicates and on exhaustion of the shared budget.
 function addressStream(limit = 0xffffffff) {
   const tables = [];
-  let size = 0;
+  let size = 0, widest = 0;
   function batch(values, first, n, payload, lookup) {
+    // Snapshot caller data before borrowing scratch. Transfer the compact
+    // query once, leaving its in-place results live across all table pages.
     const end = 4 + 4 * n;
-    const slots = Math.min(262144, 2 ** Math.ceil(Math.log2(Math.max(1024, 4 * n))));
-    const packet = new Uint32Array(end + Math.max(3 * slots, ...tables.map(table => table.data.length)));
+    const packet = new Uint32Array(end);
     const keys = new BigUint64Array(packet.buffer);
     packet[1] = size;
     packet[2] = limit;
@@ -463,33 +468,49 @@ function addressStream(limit = 0xffffffff) {
       keys[2 + 2 * i] = values[first + i];
       packet[6 + 4 * i] = payload ? payload[first + i] : first + i + 1;
     }
-    for (let j = 0; ; ++j) {
-      if (j === tables.length) {
-        if (lookup) break;
-        tables.push({ used: 0, data: new Uint32Array(3 * slots) });
+    const slots = lookup ? 0 : Math.min(262144, 2 ** Math.ceil(Math.log2(Math.max(16, 4 * n))));
+    const words = end + Math.max(3 * slots, widest);
+    return requireAutoBatch('auto_tree.25', 'hex_auto_tree', 4 * words, (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, words);
+      data.set(packet);
+      for (let j = 0; ; ++j) {
+        if (j === tables.length) {
+          if (lookup) break;
+          widest = Math.max(widest, 3 * slots);
+          tables.push({ used: 0, data: new Uint32Array(3 * slots) });
+        }
+        const table = tables[j], frozen = lookup || j + 1 < tables.length;
+        data[0] = table.used;
+        data.set(table.data, end);
+        const length = end + table.data.length;
+        if (run(ptr, 4 * length, 25, n, table.data.length / 3, Number(frozen))) return null;
+        // REG-TREE-PAGES (tests/wasm-auto-tree.test.mjs) verifies one lease
+        // per query across pages. Read-only lookups never require a copy
+        // back. An insertion always increments the occupied slot count.
+        if (frozen) continue;
+        if (table.used !== data[0]) {
+          table.used = data[0];
+          table.data.set(data.subarray(end, length));
+        }
+        size = data[1];
+        if (!data[3]) break;
       }
-      const table = tables[j], frozen = lookup || j + 1 < tables.length;
-      packet[0] = table.used;
-      packet.set(table.data, end);
-      call(packet.subarray(0, end + table.data.length), 25, n, table.data.length / 3, Number(frozen));
-      if (frozen) continue;
-      table.used = packet[0];
-      table.data.set(packet.subarray(end, end + table.data.length));
-      size = packet[1];
-      if (!packet[3]) break;
-    }
-    return packet;
+      packet.set(data.subarray(0, end));
+      return packet;
+    });
   }
-  function add(values, output, payload = null) {
+  function add(values, output, payload = null, canonical = null) {
     for (let first = 0; first < values.length && size < limit; first += 65535) {
       const n = Math.min(65535, values.length - first);
       const packet = batch(values, first, n, payload, false);
+      if (canonical) for (let i = 0; i < n; ++i) canonical[first + i] = packet[7 + 4 * i];
       if (output) for (let i = 0; i < n; ++i)
         if (packet[6 + 4 * i]) output.push(values[first + i]);
     }
   }
   function lookup(values) {
     const result = new Uint32Array(values.length);
+    if (!tables.length) return result;
     for (let first = 0; first < values.length; first += 65535) {
       const n = Math.min(65535, values.length - first), packet = batch(values, first, n, null, true);
       for (let i = 0; i < n; ++i) result[first + i] = packet[7 + 4 * i];
@@ -646,8 +667,10 @@ function csrOwners(graph, records, names, trimmed) {
   const result = new Map();
   if (!n || !m) return result;
   const aliases = addressStream(), columns = new Uint32Array(2 * n);
-  aliases.add(nodes, null);
-  const canonical = aliases.lookup(nodes);
+  // The insert result already carries the first occurrence, including
+  // aliases resolved by earlier pages (REG-AUTO-CSR-OWNERS).
+  const canonical = new Uint32Array(n);
+  aliases.add(nodes, null, null, canonical);
   for (let i = 0; i < n; ++i) {
     const va = nodes[i];
     columns[i] = canonical[i] - 1;

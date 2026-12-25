@@ -483,3 +483,20 @@ test('REG-TREE-TAIL: the default last interval includes UINT64_MAX only on overf
     assert.equal(autoTree.intervals([{ va: start, end }])[0].end, includesTop ? 0n : top);
   }
 });
+
+test('REG-TREE-PAGES: a tiny symbol lookup across two address tables uses one lease', () => {
+  const addrs = BigUint64Array.from({ length: 131082 }, (_, i) => base + BigInt(i));
+  const names = new Array(addrs.length).fill('other');
+  names[3] = 'first';
+  names[131077] = 'duplicate';
+  addrs[131077] = addrs[3];
+  names[131078] = 'tail';
+  const funcs = BigUint64Array.of(addrs[131078], addrs[3], addrs[9]);
+  const before = getWasmCallCount('auto_tree.25');
+  const result = [];
+  autoTree.unified().symbolNames(funcs, addrs, names, new Map(), funcs.length,
+    (va, label) => result.push([va, label]));
+  assert.deepEqual(result, [[funcs[0], 'tail'], [funcs[1], 'first'], [funcs[2], 'other']]);
+  // Three insert batches and one lookup, independent of table page count.
+  assert.equal(getWasmCallCount('auto_tree.25') - before, 4);
+});
