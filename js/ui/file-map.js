@@ -120,7 +120,12 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const current = currentFunction();
     lit = current;
     const css = getComputedStyle(root);
-    const own = (key, fallback) => css.getPropertyValue('--map-' + key).trim() || fallback;
+    // light-dark(a, b) reaches a canvas as text: take the side that is shown.
+    const own = (key, fallback) => {
+      const value = css.getPropertyValue('--map-' + key).trim();
+      const pair = /^light-dark\(([^,]+),([^)]+)\)$/.exec(value);
+      return (pair ? pair[isDark(root) ? 2 : 1].trim() : value) || fallback;
+    };
     const base = isDark(root) ? DARK : LIGHT;
     const COLORS = {
       named: [own('named', base.named[0]), own('named-2', base.named[1])],
