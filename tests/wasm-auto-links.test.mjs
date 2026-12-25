@@ -313,3 +313,39 @@ test('REG-CALL-CARRY: reject invalid top flags and nonzero low words in both cal
     }
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-XREF-COMPACT: only admitted evidence handles cross back, preserving the table carry',()=>{
+  const ex=getHexEngineExports(), size=4*(5+11*4+1), ptr=ex.hex_engine_scratch_alloc(size);
+  try {
+    const words=new Uint32Array(ex.memory.buffer,ptr,size/4);
+    words.fill(0);
+    words.set([7,0,0,0,3,1,0],4);
+    words.set([7,0,0,0,3,1,0],11);
+    words.set([7,0,0,0,2,0,6],18);
+    words.set([8,0,0,0,3,1,0],25);
+    assert.equal(ex.hex_auto_xref(ptr,size,18,4,1),0);
+    assert.deepEqual([...words.slice(0,4)],[0,1,2,3]);
+    assert.deepEqual([words[4],words[7],words[10]],[0,2,3]);
+    assert.equal(words[9],1);
+    assert.equal(words.at(-1),9);
+    words.fill(0);
+    words.set([7,0,0,0,3,1,0],4);
+    words[words.length-1]=9;
+    assert.equal(ex.hex_auto_xref(ptr,size,18,4,1),1);
+    assert.equal(ex.hex_auto_xref(ptr,size-4,18,4,1),1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-XREF-SNAPSHOT: reuse an extent column across link pages and refresh it on the next call',async()=>{
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const functions=autoXref.normalize([{start:4n,end:8n},{start:20n,end:24n}],null);
+  let reads=0, end=24n;
+  Object.defineProperty(functions[1],'end',{enumerable:true,get(){reads++; return end;}});
+  const vtables=Array(16385).fill({firstFnVa:4n});
+  const run=()=>autoXref.link({functions,vtables},()=>assert.fail('no code'));
+  assert.equal(run().stats.vtableLinks,16385);
+  assert.equal(reads,1);
+  end=32n;
+  vtables.splice(0,vtables.length,{firstFnVa:28n});
+  assert.equal(run().byFunction['0x14'].end,32n);
+});

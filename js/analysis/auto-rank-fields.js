@@ -9,7 +9,6 @@ import { encodeVendor } from './auto-rank-run.js';
 import { goalFlags } from './auto-rank-score.js';
 
 const vendorCache = new WeakMap();
-const columnCache = new WeakMap();
 const categoryIds = ['battle','character','purchase','item','gacha','login','ads','save','network','ranking','anticheat'];
 function category(value) {
   const i = categoryIds.indexOf(value);
@@ -111,106 +110,93 @@ function categoryRows(names, entries) {
   return Array.from(order,i=>rows[i-1]);
 }
 
-// REG-AUTO-FIELD-COLUMNS (tests/wasm-auto-rank.test.mjs). Cache only the
-// immutable dictionary and masks by spelling. Always serialize the current
-// class layout, identity, selectors, presence bits and property links in
-// one pass. No comparison against an earlier object graph is required.
-function prepareColumns(classes, begin, end, lookup, ni, nm, canonical, adapted) {
-  let cache=columnCache.get(lookup.investigation);
-  if (!cache) {
-    cache={batches:new Map(),bytes:0};
-    columnCache.set(lookup.investigation,cache);
+// REG-AUTO-SPARSE-METHODS (tests/wasm-auto-rank.test.mjs). Snapshot only
+// member attributes and immutable vocabulary masks. The engine determines
+// which owners need method input. Re-read mutable links for each request.
+function memberColumns(classes,begin,end,ni,lookup,canonical,adapted) {
+  const length=(end-begin)*10+ni*7;
+  if (ni>140000 || length>2097152) autoWasmRequired('auto_rank_fields','size');
+  const words=new Uint32Array(length);
+  const missing=[], slots=[];
+  function put(at,text) {
+    if (!text) return;
+    const masks=lookup.fieldMasks(text);
+    if (masks) putMasks(words,at,masks);
+    else { missing.push(text); slots.push(at); }
   }
-  const saved=cache.batches.get(begin);
-  const methodStart=(end-begin)*10+ni*7;
-  const columns=methodStart+nm*3;
-  if (columns>2097152) autoWasmRequired('auto_rank_fields','size');
-  const words=new Uint32Array(columns);
-  function pack(dict) {
-    let methodAt=methodStart, ivAt=(end-begin)*10;
-    for (let i=begin;i<end;++i) {
-      const {methods,ivars}=classes[i];
-      words[(i-begin)*10]=ivars?.length || 0;
-      words[(i-begin)*10+1]=methods?.length || 0;
-      for (const m of methods || []) {
-        const entry=dict.pool.get(m.sel || '');
-        if (!entry || entry.selector===undefined) return false;
-        words[methodAt++]=entry.id;
-        words[methodAt++]=+(m.addr!=null);
-        words[methodAt++]=entry.selector;
-      }
-      for (const iv of ivars || []) {
-        const p=iv.property;
-        const name=dict.pool.get(iv.name || ''), prop=p ? dict.pool.get(p.name || '') : dict.empty;
-        const get=p?.getter ? dict.pool.get(p.getter) : dict.empty;
-        const set=p?.setter ? dict.pool.get(p.setter) : dict.empty;
-        if (!name?.member || !prop?.member || !get || !set) return false;
-        words[ivAt]=memberSource(iv.source) | +canonical(iv,classes[i]) << 2 | +adapted.has(iv) << 3 | +!!iv.anonymous << 5;
-        words[ivAt+1]=typeCode(iv.type);
-        words[ivAt+2]=name.id;
-        words[ivAt+3]=prop.id;
-        words[ivAt+4]=get.id;
-        words[ivAt+5]=set.id;
-        ivAt+=7;
-      }
-    }
-    return true;
-  }
-  if (saved && words.byteLength+saved.wire.byteLength<=8388608 && pack(saved)) {
-    return {...saved,words};
-  }
-  const pool=new Map(), offsets=[0], selectors=new Set(), members=new Set(['']), accessors=new Set();
-  function intern(value) {
-    if (!value) value='';
-    if (pool.has(value)) return;
-    pool.set(value,{id:pool.size});
-    offsets.push(offsets.at(-1)+value.length);
-  }
-  for (let i=begin;i<end;++i) {
-    for (const m of classes[i].methods || []) {
-      selectors.add(m.sel || '');
-    }
-    for (const iv of classes[i].ivars || []) {
-      const p=iv.property;
-      if (p?.getter) accessors.add(p.getter);
-      if (p?.setter) accessors.add(p.setter);
-      members.add(iv.name || '');
-      if (p) members.add(p.name || '');
+  let at=(end-begin)*10;
+  for(let i=begin;i<end;++i) {
+    const cls=classes[i];
+    words[(i-begin)*10]=cls.ivars?.length || 0;
+    for(const iv of cls.ivars || []) {
+      words[at]=memberSource(iv.source) | +canonical(iv,cls)<<2 | +adapted.has(iv)<<3 |
+        +!!iv.anonymous<<5 | typeCode(iv.type)<<8;
+      put(at+1,iv.name);
+      put(at+4,iv.property?.name);
+      at+=7;
     }
   }
-  // REG-AUTO-MEMBER-POOL. Member IDs are contiguous and start at one,
-  // with zero reserved for the empty string and no associated mask.
-  for (const name of members) intern(name);
-  for (const name of selectors) intern(name);
-  for (const name of accessors) intern(name);
-  const maskCount=members.size-1;
-  const bytes=(offsets.length+3*maskCount)*4+offsets.at(-1)*2;
-  if (!Number.isSafeInteger(bytes) || bytes+words.byteLength>8388608) autoWasmRequired('auto_rank_fields','size');
-  lookup.preload([],selectors,members);
-  const wire=new Uint8Array(bytes);
-  const table=new Uint32Array(wire.buffer,0,offsets.length+3*maskCount);
-  const chars=new Uint16Array(wire.buffer,table.byteLength);
-  table.set(offsets);
-  table[0]=maskCount;
-  for (const [text,entry] of pool) {
-    for (let i=0;i<text.length;++i) chars[offsets[entry.id]+i]=text.charCodeAt(i);
-    if(selectors.has(text)) entry.selector=lookup.selectorMask(text);
-    if(members.has(text)) {
-      entry.member=true;
-      if (entry.id) putMasks(table,offsets.length+3*(entry.id-1),lookup.fieldMasks(text));
+  if (missing.length) {
+    lookup.preload([],[],missing);
+    for(let i=0;i<missing.length;++i) putMasks(words,slots[i],lookup.fieldMasks(missing[i]));
+  }
+  return words;
+}
+
+// Selector names are opaque dictionary tokens, including the explicit
+// property getter/setter spellings. Keep the complete owner together so
+// the 120-selector evidence limit never truncates an accessor search.
+function accessorColumns(classes,begin,links,lookup) {
+  const ni=links.length/7;
+  const counts=[], fields=new Uint32Array(4*ni), methods=[];
+  const pool=new Map([['',0]]), selectors=[], offsets=[0,0];
+  function intern(text) {
+    if (!text) return 0;
+    let id=pool.get(text);
+    if (id===undefined) {
+      id=pool.size;
+      pool.set(text,id);
+      offsets.push(offsets[id]+text.length);
+    }
+    return id;
+  }
+  for(let i=0;i<ni;) {
+    const cls=classes[begin+links[7*i]], group=links[7*i+5];
+    if (!cls || !group || group>ni-i) autoWasmRequired('auto_rank_accessors','group');
+    counts.push(group,cls.methods?.length || 0);
+    for(const m of cls.methods || []) {
+      selectors.push(m.sel || '');
+      methods.push(intern(selectors.at(-1)),+(m.addr!=null),0);
+    }
+    const end=i+group;
+    for(;i<end;++i) {
+      const iv=cls.ivars[links[7*i+1]], p=iv.property;
+      fields[4*i]=intern(iv.name);
+      fields[4*i+1]=intern(p?.name);
+      fields[4*i+2]=intern(p?.getter);
+      fields[4*i+3]=intern(p?.setter);
     }
   }
-  const batch={wire,pool,empty:pool.get('')};
-  if (!pack(batch)) autoWasmRequired('auto_rank_fields','unstable_metadata');
-  if (saved) {
-    cache.bytes-=saved.wire.byteLength;
-    cache.batches.delete(begin);
+  const start=counts.length+fields.length+methods.length+offsets.length;
+  const bytes=4*start+2*offsets.at(-1);
+  if(!Number.isSafeInteger(bytes) || bytes>8388608) autoWasmRequired('auto_rank_accessors','size');
+  lookup.preload([],selectors,[]);
+  for(let i=0;i<selectors.length;++i) methods[3*i+2]=lookup.selectorMask(selectors[i]);
+  const chars=new Uint16Array(offsets.at(-1));
+  for(const [text,id] of pool) {
+    for(let j=0;j<text.length;++j) chars[offsets[id]+j]=text.charCodeAt(j);
   }
-  if (cache.bytes+bytes<=8388608) {
-    cache.batches.set(begin,batch);
-    cache.bytes+=bytes;
-  }
-  return {...batch,words};
+  const column=lookup.column;
+  return requireAutoBatch('auto_rank_accessors','hex_auto_rank_fields',bytes,(run,buffer,ptr)=>{
+    const data=new Uint32Array(buffer,ptr,start);
+    data.set(counts);
+    data.set(fields,counts.length);
+    data.set(methods,counts.length+fields.length);
+    data.set(offsets,start-offsets.length);
+    new Uint16Array(buffer,ptr+start*4,chars.length).set(chars);
+    if(run(ptr,bytes,counts.length/2,ni,selectors.length,pool.size,0x80000000|column<<24,0,0)!==ni) return null;
+    return data.slice(counts.length,counts.length+3*ni);
+  });
 }
 
 // Stream classes in complete groups so explicit property selectors, inferred
@@ -243,7 +229,7 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
       ni+=cls.ivars?.length || 0;
       nm+=cls.methods?.length || 0;
     }
-    const {wire,words,pool}=prepareColumns(classes,begin,end,lookup,ni,nm,canonical,adapted);
+    const words=memberColumns(classes,begin,end,ni,lookup,canonical,adapted);
     const groupSize=(end-begin)*10;
     for (let ci = begin; ci < end; ++ci) {
       const cls = classes[ci], name = names[ci], group=(ci-begin)*10;
@@ -252,34 +238,33 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
       words[group+4]=category(categoriesByClass[ci]?.category);
       words[group+5]=+!!lookup.text(name);
     }
-    const bytes=words.byteLength+wire.byteLength, column=lookup.column, want=lookup.want;
+    const bytes=words.byteLength, column=lookup.column, want=lookup.want;
     const data = requireAutoBatch('auto_rank_fields','hex_auto_rank_fields',bytes,(run,buffer,ptr) => {
-      new Uint8Array(buffer,ptr+words.byteLength,wire.byteLength).set(wire);
       const io=new Uint32Array(buffer,ptr,words.length);
       io.set(words);
-      const result=run(ptr,bytes,end-begin,ni,nm,pool.size,flags | 0xc00000 | column<<24,want,categories);
+      const result=run(ptr,bytes,end-begin,ni,0,0,flags | 0x80c00000 | column<<24,want,categories);
       if (result<0 || (result&255)!==(192|column) || (result>>>8)>ni) return null;
-      return io.slice(0,groupSize+(result>>>8)*7);
+      return io.slice(groupSize,groupSize+(result>>>8)*7);
     });
     universe += ni;
+    const methods=data.length ? accessorColumns(classes,begin,data,lookup) : null;
     let previous=-1, ctx;
-    for (let pos=groupSize;pos<data.length;pos+=7) {
-      const ci=data[pos], i=data[pos+1], group=ci*10, cls=classes[begin+ci], iv=cls.ivars[i];
+    for (let pos=0, mi=0;pos<data.length;pos+=7,mi+=3) {
+      const ci=data[pos], i=data[pos+1], output=data[pos+2], cls=classes[begin+ci], iv=cls.ivars[i];
       if (previous!==ci) {
         const name=names[begin+ci], info=cls.source==='cxx' ? null : categoriesByClass[begin+ci] || null;
-        ctx={info,category:info?.category || null,categoryHit:!!data[group+9],
-          nameHit:data[group+5] ? lookup.text(name) : null,siblings:data[group+6],selectors:data[group+7],
+        ctx={info,category:info?.category || null,categoryHit:!!(output&256),
+          nameHit:output&64 ? lookup.text(name) : null,siblings:data[pos+6],selectors:methods[mi],
           strings:cls.source==='cxx' ? 0 : classHits.get(name) || 0,vendor:cache.get(name),
-          vendorConflict:!!data[group+8],peripheralPurposeScope:!!(lookup.scope(name)&32)};
+          vendorConflict:!!(output&128),peripheralPurposeScope:!!(lookup.scope(name)&32)};
         previous=ci;
       }
-      const output = data[pos+2];
       const cxx = !!(output&2), swift = !!(output&8);
       const source = output&6 ? 'cxx' : swift ? 'swift' : 'objc';
       const nameHit = output&16 ? lookup.field(iv.name) : null, propHit = output&32 ? lookup.field(iv.property.name) : null;
       const key = cxx ? iv.key : source === 'objc' ? cls.name+'#'+iv.offset+'#'+iv.name
         : iv.key || source+':'+cls.name+'#'+(iv.offset ?? i)+'#'+iv.name;
-      const accessors = {getter:cls.methods?.[data[pos+5]-1] || null, setter:cls.methods?.[data[pos+6]-1] || null};
+      const accessors = {getter:cls.methods?.[methods[mi+1]-1] || null, setter:cls.methods?.[methods[mi+2]-1] || null};
       raw.push({key,source,cls,iv,cxx,swift,nameHit,propHit,
         nameMatch:nameMatch(iv,nameHit,propHit,data[pos+4]), fit:fits[data[pos+3]],ctx,accessors,
         ...lookup.describe(iv.name)});

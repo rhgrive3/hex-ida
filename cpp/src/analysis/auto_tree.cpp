@@ -523,26 +523,56 @@ struct Meta {
   U owner[3], slot[3], shared[3], write, known, xref;
   U name, slot_src, multi, keep;
 };
+void select_metadata(Meta& r) {
+  r.keep=r.write || (r.xref && (!r.known || r.shared[2]) &&
+    ((!r.owner[0] && !r.owner[1] && r.owner[2]) || (!(r.slot[0]&1) && !(r.slot[1]&1) && (r.slot[2]&1)) ||
+     (!r.shared[0] && !r.shared[1] && r.shared[2])));
+  // Shared-owner list precedence is independent of slot availability.
+  U list=0;
+  for (U j=0;j<3;++j) if (!list && (r.slot[j]&2)) list=j+1;
+  r.name=r.slot_src=r.multi=0;
+  for (U j=0;j<(r.keep?3u:2u);++j) {
+    if (!r.name) r.name=r.owner[j];
+    if (!r.slot_src && (r.slot[j]&1)) r.slot_src=j+1;
+    if (r.shared[j]) r.multi=1;
+  }
+  r.known=list;
+}
+
 bool metadata(U* p,U words,U n) {
   if (n>words/16) return false;
   auto* rows=reinterpret_cast<Meta*>(p);
-  for (U i=0;i<n;++i) {
-    auto& r=rows[i];
-    r.keep=r.write || (r.xref && (!r.known || r.shared[2]) &&
-      ((!r.owner[0] && !r.owner[1] && r.owner[2]) || (!(r.slot[0]&1) && !(r.slot[1]&1) && (r.slot[2]&1)) ||
-       (!r.shared[0] && !r.shared[1] && r.shared[2])));
-    // Shared-owner list precedence is independent of slot availability.
-    U list=0;
-    for (U j=0;j<3;++j) if (!list && (r.slot[j]&2)) list=j+1;
-    r.name=r.slot_src=r.multi=0;
-    for (U j=0;j<(r.keep?3u:2u);++j) {
-      if (!r.name) r.name=r.owner[j];
-      if (!r.slot_src && (r.slot[j]&1)) r.slot_src=j+1;
-      if (r.shared[j]) r.multi=1;
-    }
-    r.known=list;
-  }
+  for (U i=0;i<n;++i) select_metadata(rows[i]);
   return true;
+}
+
+// REG-TREE-META-PACKET (tests/wasm-auto-tree.test.mjs). A unified owner
+// can lack a slot supplied by RTTI. Keep independent source indices for
+// each field. A write tag anywhere in the xref keeps the entire record.
+// Each row holds three four-bit presence masks, two xref flags and a tag
+// count. Zero in the flat tag column means outside the write vocabulary.
+bool metadata_packet(U* p,U words,U n,U tags) {
+  if (n>words/2 || tags!=words-2*n) return false;
+  const U* ids=p+2*n;
+  U at=0;
+  for (U i=0;i<n;++i) {
+    const U flags=p[2*i], count=p[2*i+1];
+    if (flags>=0x4000 || count>tags-at) return false;
+    Meta row{};
+    for (U j=0;j<3;++j) {
+      const U bits=flags>>(4*j);
+      row.owner[j]=(bits&1)?j+1:0;
+      row.slot[j]=(bits>>1)&3;
+      row.shared[j]=(bits>>3)&1;
+    }
+    row.known=(flags>>12)&1;
+    row.xref=(flags>>13)&1;
+    for (U k=0;k<count;++k) row.write|=ids[at++]!=0;
+    select_metadata(row);
+    p[i]=row.name | (row.slot_src<<2) | (row.known<<4) |
+         (row.multi<<6) | (row.keep<<7) | (row.write<<8);
+  }
+  return at==tags;
 }
 
 struct Proof {
@@ -648,16 +678,22 @@ bool caller_owners(U* p,U words,U groups,U n) {
 // caller still consumes one of the first 32 edges. Preserve the first
 // accepted edge across destination windows, even for aliased node VAs.
 bool csr_owners(U* p,U words,U nodes,U edges,U width) {
+  // REG-AUTO-CSR-OWNERS: the first accepted edge, not the target
+  // window, controls admission. Emit its position and target in the
+  // consumed edge prefix, avoiding an order scan per target window.
+  const bool compact=width>>31;
+  width&=0x7fffffff;
   if (!width || words<1 || nodes>(words-1)/2) return false;
   const U first=p[0], header=1+2*nodes;
   if (first>=nodes || width>nodes-first || width>(words-header)/10) return false;
   const U columns=header+10*width;
-  if (edges>(words-columns)/3) return false;
+  if (edges>(words-columns)/3 || (compact && !edges)) return false;
   const U* alias=p+1;
   const U* labels=alias+nodes;
   auto* src=p+columns;
   auto* dst=src+edges;
   auto* order=dst+edges;
+  U accepted=0;
   for (U i=0;i<edges;++i) {
     if (src[i]>=nodes || dst[i]>=nodes) continue;
     const U from=alias[src[i]], to=alias[dst[i]];
@@ -671,9 +707,13 @@ bool csr_owners(U* p,U words,U nodes,U edges,U width) {
     if (!label || row[1]==8) continue;
     U j=0;
     while (j<row[1] && row[2+j]!=label) ++j;
-    if (!row[1]) order[i]=to+1;
+    if (!row[1]) {
+      if (compact) { src[accepted]=i; dst[accepted++]=to+1; }
+      else order[i]=to+1;
+    }
     if (j==row[1]) row[2+row[1]++]=label;
   }
+  if (compact) order[0]=accepted;
   return true;
 }
 
@@ -812,10 +852,16 @@ bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
 // Header: totals[3], used, n x (six evidence words + ten proof inputs),
 // marker/span table, then the dictionary and length-prefixed labels.
 bool semantic_cards(U* p,U words,U n,U count,U units) {
-  if (!n || n>1024 || words<4+16*n || !count || count>words-4-16*n) return false;
-  const U head=4+16*n+count;
+  // REG-TREE-CARD-WIRE: preserve the wide ABI for existing callers.
+  // The compact header contains offsets, four byte counts, proof flags
+  // and a full subject mask (bit 31 remains a valid dictionary match).
+  const bool compact=units>>31;
+  units&=0x7fffffff;
+  const U width=compact?5:16;
+  if (!n || n>1024 || words<4+width*n || !count || count>words-4-width*n) return false;
+  const U head=4+width*n+count;
   if (units>2*(words-head)) return false;
-  const U* data=p+4+16*n;
+  const U* data=p+4+width*n;
   const U dictionary=data[0];
   if (!dictionary || dictionary>units || dictionary>240000) return false;
   const auto* text=reinterpret_cast<const C*>(p+head);
@@ -830,8 +876,12 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   auto* masks=mem.take<U>(6*n);
   if (!rows || !totals || !masks) return false;
   for (U i=0;i<n;++i) {
-    const U* r=p+4+16*i;
-    rows[i]={r[0],r[1],r[2],r[3],r[4],r[5],0,0,{},{}};
+    const U* r=p+4+width*i;
+    if (compact) {
+      const U sizes=r[2];
+      if (r[3]>>24) return false;
+      rows[i]={r[0],r[1],sizes&255,(sizes>>8)&255,(sizes>>16)&255,sizes>>24,0,0,{},{}};
+    } else rows[i]={r[0],r[1],r[2],r[3],r[4],r[5],0,0,{},{}};
   }
   if (!evidence_rows(rows,n,data,count,1)) return false;
 
@@ -842,9 +892,9 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   U used=dictionary;
   for (U i=0;i<n;++i) {
     const auto& e=rows[i];
-    const U* r=p+4+16*i;
+    const U* r=p+4+width*i;
     U* mask=masks+6*i;
-    mask[0]=e.strings; mask[1]=e.apis; mask[2]=e.siblings; mask[3]=r[13];
+    mask[0]=e.strings; mask[1]=e.apis; mask[2]=e.siblings; mask[3]=r[compact?4:13];
     const U direct=e.strings+e.apis;
     for (U j=0;j<direct+e.siblings;++j) {
       const U id=j<direct ? data[r[0]+e.hints+j] : e.sibling[j-direct];
@@ -863,10 +913,15 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   for (U j=0;j<4;++j) totals[j]=p[j];
   auto* proofs=reinterpret_cast<Proof*>(totals+4);
   for (U i=0;i<n;++i) {
-    const U* r=p+4+16*i;
+    const U* r=p+4+width*i;
     const auto& e=rows[i];
     const U* mask=masks+6*i;
-    proofs[i]={e.owner,r[6],r[7],r[8],e.strings,e.apis,e.types,r[9],
+    if (compact) {
+      const U f=r[3];
+      proofs[i]={e.owner,f&255,(f>>8)&255,(f>>16)&1,e.strings,e.apis,e.types,(f>>17)&1,
+                 (f>>18)&1,(f>>19)&1,(f>>20)&3,e.siblings,mask[5],mask[4],mask[3],(f>>22)&1,
+                 0,0,0,0,e.start,0,0,f>>23};
+    } else proofs[i]={e.owner,r[6],r[7],r[8],e.strings,e.apis,e.types,r[9],
                r[10],r[11],r[12],e.siblings,mask[5],mask[4],mask[3],r[14],
                0,0,0,0,e.start,0,0,r[15]};
   }
@@ -877,9 +932,15 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   for (U i=0;i<n;++i) {
     const auto& r=proofs[i];
     const auto& e=rows[i];
-    p[at++]=r.direct; p[at++]=r.confidence; p[at++]=r.first; p[at++]=r.second;
-    p[at++]=r.subject_source; p[at++]=r.has_write; p[at++]=r.subject_id; p[at++]=r.empty_slot;
-    p[at++]=e.siblings; p[at++]=e.types;
+    if (compact) {
+      p[at++]=r.direct | (r.confidence<<2) | (r.first<<4) | (r.second<<8) |
+              (r.subject_source<<12) | (r.has_write<<14) | (r.subject_id<<15) |
+              (r.empty_slot<<21) | (e.siblings<<22) | (e.types<<26);
+    } else {
+      p[at++]=r.direct; p[at++]=r.confidence; p[at++]=r.first; p[at++]=r.second;
+      p[at++]=r.subject_source; p[at++]=r.has_write; p[at++]=r.subject_id; p[at++]=r.empty_slot;
+      p[at++]=e.siblings; p[at++]=e.types;
+    }
     for (U j=0;j<e.siblings;++j) p[at++]=e.sibling[j];
     for (U j=0;j<e.types;++j) p[at++]=e.type[j];
   }
@@ -951,7 +1012,13 @@ bool folder_queue(U* p,U words,U n) {
 // nonzero payload, so both 0 and UINT64_MAX are valid keys.
 bool address_stream(U* p,U words,U n,U slots,U lookup) {
   if (words<4 || n>(words-4)/4 || slots<2 || (slots&(slots-1)) ||
-      slots>(words-4-4*n)/3 || p[0]>slots/2 || p[1]>p[2] || lookup>3) return false;
+      slots>(words-4-4*n)/3 || p[0]>slots/2 || p[1]>p[2]) return false;
+  // REG-TREE-ORDINAL: a wrapped proposal would equal the empty sentinel.
+  // Flags 6/14 derive one-based payloads from the packet's starting index.
+  // Flag 14 also returns just the new indices, in original input order.
+  const bool ordinal=lookup==6 || lookup==14, compact=lookup==14;
+  const U base=p[3];
+  if (ordinal ? n>none-base : lookup>3) return false;
   // Columnar packets let the bridge transfer native typed arrays directly.
   // The table and collision/overflow rules are identical for both layouts.
   const bool columns=lookup&2;
@@ -963,6 +1030,7 @@ bool address_stream(U* p,U words,U n,U slots,U lookup) {
     U& proposal=columns?p[4+2*n+i]:r[2];
     U& canonical=columns?p[4+3*n+i]:r[3];
     if (canonical) continue;
+    if (ordinal) proposal=base+i+1;
     // Both halves participate; page alignment is common for binary data.
     U h=(r[0]*0x9e3779b9u)^(r[1]*0x85ebca6bu);
     h^=h>>16; h*=0x7feb352du; h^=h>>15;
@@ -974,9 +1042,10 @@ bool address_stream(U* p,U words,U n,U slots,U lookup) {
         if (entry[0]!=r[0] || entry[1]!=r[1]) continue;
         canonical=entry[2]; proposal=0;
       } else if (!lookup && p[1]<p[2]) {
-        if (p[0]==slots/2) { p[3]=1; break; }
+        if (p[0]==slots/2) { if (!compact) p[3]=1; break; }
         if (!proposal) return false;
         entry[0]=r[0]; entry[1]=r[1]; entry[2]=canonical=proposal;
+        if (compact) p[4+2*n+p[3]++]=i;
         ++p[0]; ++p[1];
       } else if (!lookup) proposal=0;
       break;
@@ -1482,6 +1551,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 39: ok=tier_counts(ptr,words,n,m); break;
     case 40: ok=scoped_labels(ptr,words,n); break;
     case 41: ok=semantic_cards(ptr,words,n,m,flags); break;
+    case 42: ok=!flags && metadata_packet(ptr,words,n,m); break;
   }
   return ok ? 0 : -1;
 }

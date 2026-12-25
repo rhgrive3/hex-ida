@@ -391,3 +391,45 @@ test('REG-AUTO-IVAR-SNAPSHOT ignores invalid overrides without losing signed or 
     assert.equal(d[6],1);
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-AUTO-IVAR-COLUMNS validates numeric keys before native override resolution',async()=>{
+  const {autoPackedIvars}=await import('../js/analysis/auto-accessors-wasm.js');
+  const {verifyFieldAccessesBatch}=await import('../js/pinpoint/verify-adapter.js');
+  const keys=[Number(base),4n,4.5,2**53,Number(base),NaN,4];
+  const offsets=[0,32n,7n,2,8,-1,8.5];
+  assert.deepEqual([...autoPackedIvars(keys,offsets).packed],[base,8n,4n,32n]);
+  const fields={byOffsetVar:new Map([[4n,{offset:12}]]),
+    classes:new Map([['Box',{ivars:keys.map((offsetVar,i)=>({offsetVar,offset:offsets[i]}))}]])};
+  const candidates=[{offset:4n,bytes:pack([0xb9400400,0xd65f03c0])}];
+  for(const newValue of [base,base+16n,1n<<64n]) {
+    fields.classes.get('Box').ivars[0].offsetVar=newValue;
+    const actual=await verifyFieldAccessesBatch(candidates,{fields,autoWasm:true});
+    assert.deepEqual(actual,await verifyFieldAccessesBatch(candidates,{fields}));
+    assert.equal(actual.ivarOffsetCount,newValue===base?2:3);
+  }
+});
+
+test('REG-FIELD-PACKET native page projection retains high bits and checks cross-page ordinals',async()=>{
+  const {Backend,takeRegionFieldRows}=await import('../js/backend.js');
+  const backend=Object.create(Backend.prototype);
+  const packet={fieldPacket:1,keys:['4'],vm:0xfffffffffffffffcn,pages:[
+    {first:0,hits:Uint32Array.of(0,0,4<<16)},
+    {first:2**40,hits:Uint32Array.of(65536,1,(4<<16)|256)}]};
+  backend.call=async()=>structuredClone(packet);
+  const before=getWasmCallCount('auto_field_packet');
+  const run=()=>backend.fieldAccessMany(1,[{offset:4n}],true);
+  const sites=(await run()).get('4');
+  assert.deepEqual(sites.map(s=>s.addr),[packet.vm,packet.vm+(1n<<42n)+4n]);
+  assert.equal(getWasmCallCount('auto_field_packet'),before+1);
+  const regional=(await backend.fieldAccessMany(1,[{offset:4n}],true,true)).get('4');
+  assert.deepEqual(regional,sites.map(site=>({...site,regionId:1})));
+  assert.equal(takeRegionFieldRows(regional.slice(),1),false);
+  assert.equal(takeRegionFieldRows(regional,'1'),false);
+  assert.equal(takeRegionFieldRows(regional,1),true);
+  assert.equal(takeRegionFieldRows(regional,1),false);
+  packet.pages[1].hits[0]=0;
+  await assert.rejects(run(),{code:'AUTO_WASM_REQUIRED'});
+  packet.pages[1].hits[0]=65536;
+  packet.pages[1].first=2**51;
+  await assert.rejects(run(),{code:'AUTO_WASM_REQUIRED'});
+});

@@ -33,6 +33,7 @@ import {
   computeWaveConcurrency,
 } from './scan-planner.js';
 import { recordFallback } from './core/wasm-telemetry.js';
+import { requireAutoBatch } from './core/wasm-auto-batch.js';
 
 /*
  * Per-architecture inputs to the shared semantic-function route.
@@ -274,33 +275,82 @@ function restoreAutoWasmError(mapped, source, domain, message) {
   }), source);
 }
 
+// Only packet-built arrays can transfer ownership to a region merge.
+const regionFieldRows = new WeakMap();
+export function takeRegionFieldRows(rows, regionId) {
+  if (regionId === undefined || regionFieldRows.get(rows) !== regionId) return false;
+  return regionFieldRows.delete(rows);
+}
+
 // REG-FIELD-PACKET (tests/scan-parallel-equivalence.test.mjs). Each
 // worker page owns its buffer. Check native ordinals across page boundaries
 // before publishing any results. Preserve legacy Object.keys ordering for
 // integer-like displacements, including negative and full-width keys.
-function fieldAccessPacket(packet) {
+function fieldAccessPacket(packet, regionId) {
   const invalid = () => { throw new Error('AUTO_WASM_REQUIRED: fieldAccess packet'); };
   const { keys, pages, vm } = packet;
   if (!Array.isArray(keys) || keys.length > 65536 || !Array.isArray(pages) || typeof vm !== 'bigint') invalid();
   const groups = Object.create(null);
-  const slots = keys.map(key => {
+  const slots = Array.from(keys, key => {
     if (typeof key !== 'string' || groups[key] !== undefined) invalid();
     return groups[key] = [];
   });
+  // REG-FIELD-PACKET (tests/wasm-auto-verify.test.mjs). Retain the high
+  // limb on the host. Adding a safe byte displacement to the low 63 bits
+  // never wraps, even for an image that straddles the 64-bit boundary.
+  const origin = BigInt.asUintN(63, vm), high = vm - origin;
+  const counts = new Uint32Array(keys.length);
+  const start = 2 + keys.length + (keys.length & 1);
+  let batch = [], rows = 0;
+  function flush() {
+    if (!rows) return;
+    const bytes = 4 * (start + 5 * rows + 3 * batch.length);
+    requireAutoBatch('auto_field_packet', 'hex_auto_accessor', bytes, (run, buffer, ptr) => {
+      const data = new Uint32Array(buffer, ptr, bytes / 4);
+      new BigUint64Array(buffer, ptr, 1)[0] = origin;
+      data.set(counts, 2);
+      const addresses = new BigUint64Array(buffer, ptr + 4 * start, rows);
+      let at = start + rows * 2;
+      for (const {first, hits} of batch) {
+        data[at++] = first;
+        data[at++] = first / 0x100000000;
+        data[at++] = hits.length / 3;
+        data.set(hits, at);
+        at += hits.length;
+      }
+      if (run(ptr, bytes, 11, rows, counts.length)) return null;
+      counts.set(data.subarray(2, 2 + counts.length));
+      // Decode only the validated copy, even for a shared worker buffer.
+      let index = 0;
+      at = start + rows * 2;
+      for (const {first} of batch) {
+        const count = data[at + 2];
+        at += 3;
+        for (let j = 0; j < count; ++j, at += 3) {
+          const flags = data[at + 2], addr = addresses[index++];
+          const site = { row:first + data[at + 1], addr:high ? high + addr : addr,
+            kind:flags & 256 ? 'load' : 'store', base:flags & 31, size:flags >>> 16,
+            atomic:!!(flags & 1024), rmw:!!(flags & 512) };
+          if (regionId !== undefined) site.regionId = regionId;
+          slots[data[at] & 65535][data[at] >>> 16] = site;
+        }
+      }
+      return true;
+    });
+    batch = [];
+    rows = 0;
+  }
   for (const page of pages) {
     const { first, hits } = page || {};
     if (!(hits instanceof Uint32Array) || hits.length % 3 || hits.length > 3 * 4 * 16384 ||
         !Number.isSafeInteger(first) || first < 0) invalid();
-    for (let j = 0; j < hits.length; j += 3) {
-      const slot = slots[hits[j] & 65535], index = hits[j] >>> 16;
-      const row = first + hits[j + 1], flags = hits[j + 2];
-      if (!slot || slot.length !== index || index >= 4000 || hits[j + 1] >= 16384 ||
-          !Number.isSafeInteger(row * 4)) invalid();
-      slot[index] = { row, addr:vm + BigInt(row * 4),
-        kind:flags & 256 ? 'load' : 'store', base:flags & 31, size:flags >>> 16,
-        atomic:!!(flags & 1024), rmw:!!(flags & 512) };
-    }
+    if (!hits.length) continue;
+    if (start + 5 * (rows + hits.length / 3) + 3 * (batch.length + 1) > 2097152) flush();
+    batch.push({first, hits:new Uint32Array(hits.buffer, hits.byteOffset, hits.length)});
+    rows += hits.length / 3;
   }
+  flush();
+  if (regionId !== undefined) for (const slot of slots) regionFieldRows.set(slot, regionId);
   return new Map(Object.entries(groups));
 }
 
@@ -1938,13 +1988,13 @@ export class Backend {
       });
     });
   }
-  fieldAccessMany(regionId, offsets, autoWasm = false) {
+  fieldAccessMany(regionId, offsets, autoWasm = false, includeRegion = false) {
     const request = this.call('fieldAccess', autoWasm ? { regionId, offsets, autoWasm, fieldPacket:1 } : { regionId, offsets });
     const mapped = request.then((res) => {
       const out = new Map();
       if (autoWasm && res?.fieldPacket != null) {
         if (res.fieldPacket !== 1) throw new Error("AUTO_WASM_REQUIRED: fieldAccess packet version");
-        return fieldAccessPacket(res);
+        return fieldAccessPacket(res, includeRegion ? regionId : undefined);
       }
       for (const key of Object.keys(res?.groups || {})) out.set(key, res.groups[key]);
       return out;

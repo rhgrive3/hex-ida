@@ -334,3 +334,58 @@ test('REG-AUTO-FIELD-DECISION uses the strongest rival and all verification gate
     assert.equal(ex.hex_auto_fusion(p,bytes,20,1,0),0);
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-VERIFY-COMPACT: bounds, dirty scratch and packet-local evidence identities',()=>{
+  const ex=getHexEngineExports(), words=2*52+22, bytes=words*8;
+  const p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const block=new Float64Array(ex.memory.buffer,p,words);
+    const run=(input,count=2)=>{
+      block.fill(NaN);
+      block.set(input,words-input.length);
+      return ex.hex_auto_fusion(p,bytes,21,count,input.length);
+    };
+    const empty=[0,0,4,0,0.2], one=[1,0,4,0,0.1, 2,0,1,3,1,0,4,1,50,NaN,NaN,NaN];
+    assert.notEqual(run([...empty,...one.slice(0,-1)]),0);
+    assert.notEqual(run([...empty,...one,0]),0);
+    assert.notEqual(run([...one,...one]),0);
+    for(const [idx,value] of [[0,0.5],[1,8193],[8,32],[9,65536],[10,-1]]) {
+      const corrupt=one.slice(); corrupt[idx]=value;
+      assert.notEqual(run([...empty,...corrupt]),0);
+    }
+    assert.equal(run([...empty,...one]),0);
+    assert.equal(block[0],0.2);
+    assert.equal(block[52],0.1);
+    assert.equal(block[52+5],1);
+    assert.equal(block[52+8],1);
+  } finally { ex.hex_engine_scratch_reset(); }
+  const rows=Array.from({length:256},(_,i)=>({evidence:[
+    evidence('field-name-exact',1,{sourceKey:'unique'+i}),
+    evidence('type-numeric',1,{sourceKey:'unique'+i}),
+    evidence('type-declared',1,{sourceKey:'shared'}),
+  ]}));
+  autoEvidence.fuseBatch(rows);
+  for (const row of rows) close(row.fusion,manualEvidence.fuse(row.evidence));
+});
+
+test('REG-VERIFY-SITES: native grouping publishes only first addresses and rejects corrupt group references',()=>{
+  const sites=[1n,2n,1n,3n,2n,4n].map((addr,i)=>({addr,kind:i%2?'load':'store'}));
+  const program={functionStartOf:addr=>addr%2n};
+  const fields={ownersOf:()=>[],ownerOf:()=>null};
+  assert.deepEqual(autoEvidence.location.groupSites(sites,program,fields,'X'),groupSites(sites,program,fields,'X'));
+  const ex=getHexEngineExports(), words=52+14*2, p=ex.hex_engine_scratch_alloc(words*8);
+  try {
+    const view=new Float64Array(ex.memory.buffer,p,words);
+    const keys=[0,0,1,0,0,2,0, 0,0,1,0,0,3,1];
+    view.fill(NaN);
+    view.set(keys,words-keys.length);
+    assert.equal(ex.hex_auto_fusion(p,words*8,22,2,0),0);
+    assert.equal(view[0],1);
+    assert.deepEqual([...view.slice(52,59)],[0,0,0,0,1,1,0]);
+    for (const id of [0.5,-1,2,NaN,0]) {
+      view.fill(NaN);
+      view.set([0,0,0,0,0,0,id,1,1,0,0],words-11);
+      assert.equal(ex.hex_auto_fusion(p,words*8,23,2,0)===0,id===0);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

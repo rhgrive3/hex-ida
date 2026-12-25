@@ -501,8 +501,12 @@ function dictionary() {
   const values = [null], keys = new Map();
   function id(text) {
     if (typeof text !== 'string' || !text) return 0;
-    if (!keys.has(text)) { keys.set(text, values.length); values.push(text); }
-    return keys.get(text);
+    const known = keys.get(text);
+    if (known) return known;
+    const next = values.length;
+    keys.set(text, next);
+    values.push(text);
+    return next;
   }
   return { id, values };
 }
@@ -594,12 +598,12 @@ function selectLabels(groups, mode) {
 // 65535 rows + 262144 slots + the header fit exactly in 4 MiB.
 function addressJoin(keys, probes = null, payload = null, output = null) {
   // Keep larger external lists on the page-at-a-time streaming path.
-  if (keys.length > 524288 || probes?.length > 524288) {
+  if (keys.length > 524288 || probes?.length > 524288 || (output && payload)) {
     const index = addressStream(), canonical = probes ? null : new Uint32Array(keys.length);
     index.add(keys, output, payload, canonical);
     return probes ? index.lookup(probes) : canonical;
   }
-  const inserted = output && new Uint8Array(keys.length);
+  const inserted = output && [];
   const source = new BigUint64Array(keys), values = payload && new Uint32Array(payload);
   const targets = probes && new BigUint64Array(probes);
   const canonical = new Uint32Array(source.length);
@@ -612,7 +616,7 @@ function addressJoin(keys, probes = null, payload = null, output = null) {
     const data = new Uint32Array(memory, ptr, words);
     const addresses = new BigUint64Array(memory, ptr, table / 2);
     let size = 0;
-    function scan(input, result, lookup) {
+    function scan(input, result, lookup, previous) {
       let used = 0;
       for (let first = 0; first < input.length; first += width) {
         const count = Math.min(width, input.length - first);
@@ -623,17 +627,19 @@ function addressJoin(keys, probes = null, payload = null, output = null) {
         data[start + 2] = 0xffffffff;
         const proposed = start + 4 + 2 * count, resolved = proposed + count;
         addresses.set(input.subarray(first, first + count), start / 2 + 2);
-        if (!lookup) {
-          if (values) data.set(values.subarray(first, first + count), proposed);
-          else for (let i = 0; i < count; ++i) data[proposed + i] = first + i + 1;
-        }
+        data[start + 3] = first;
+        if (!lookup && values) data.set(values.subarray(first, first + count), proposed);
         const destination = result.subarray(first, first + count);
-        data.set(destination, resolved);
-        if (run(ptr + start * 4, (words - start) * 4, 25, count, slots, lookup | 2)) return false;
+        if (previous) data.set(destination, resolved);
+        else data.fill(0, resolved, table);
+        const mode = lookup ? 3 : values ? 2 : inserted ? 14 : 6;
+        if (run(ptr + start * 4, (words - start) * 4, 25, count, slots, mode)) return false;
         used = data[start];
         size = data[start + 1];
-        if (!lookup && inserted) for (let i = 0; i < count; ++i)
-          if (!destination[i] && data[resolved + i] && data[proposed + i]) inserted[first + i] = 1;
+        if (mode === 14) {
+          const stop = proposed + data[start + 3];
+          for (let i = proposed; i < stop; ++i) inserted.push(first + data[i]);
+        }
         destination.set(data.subarray(resolved, table));
       }
       return true;
@@ -641,13 +647,13 @@ function addressJoin(keys, probes = null, payload = null, output = null) {
     for (let first = 0; first < source.length; first += slots / 2) {
       data.fill(0, table);
       const previous = size;
-      if (!scan(source, canonical, 0) || (targets && !scan(targets, hits, 1))) return null;
+      if (!scan(source, canonical, 0, previous) || (targets && !scan(targets, hits, 1, previous))) return null;
       if (size - previous < slots / 2) break;
     }
     return true;
   });
   // Return the original host key, including signed BigInt spellings.
-  if (inserted) for (let i = 0; i < inserted.length; ++i) if (inserted[i]) output.push(keys[i]);
+  if (inserted) for (const i of inserted) output.push(keys[i]);
   return hits ?? canonical;
 }
 
@@ -657,23 +663,25 @@ function addressJoin(keys, probes = null, payload = null, output = null) {
 function addressStream(limit = 0xffffffff) {
   const tables = [];
   let size = 0, widest = 0;
-  function batch(values, first, n, payload, lookup) {
+  function batch(values, first, n, payload, lookup, canonical, output) {
     // Snapshot caller data before borrowing scratch. Transfer the compact
     // query once, leaving its in-place results live across all table pages.
     const end = 4 + 4 * n;
-    const packet = new Uint32Array(end);
-    const keys = new BigUint64Array(packet.buffer);
-    packet[1] = size;
-    packet[2] = limit;
+    const keys = new BigUint64Array(n);
+    const proposals = payload && new Uint32Array(n);
     for (let i = 0; i < n; ++i) {
-      keys[2 + 2 * i] = values[first + i];
-      packet[6 + 4 * i] = payload ? payload[first + i] : first + i + 1;
+      keys[i] = values[first + i];
+      if (proposals) proposals[i] = payload[first + i];
     }
     const slots = lookup ? 0 : Math.min(262144, 2 ** Math.ceil(Math.log2(Math.max(16, 4 * n))));
     const words = end + Math.max(3 * slots, widest);
     return requireAutoBatch('auto_tree.25', 'hex_auto_tree', 4 * words, (run, memory, ptr) => {
       const data = new Uint32Array(memory, ptr, words);
-      data.set(packet);
+      data[1] = size;
+      data[2] = limit;
+      new BigUint64Array(memory, ptr + 16, n).set(keys);
+      if (proposals) data.set(proposals, 4 + 2 * n);
+      data.fill(0, 4 + 3 * n, end);
       for (let j = 0; ; ++j) {
         if (j === tables.length) {
           if (lookup) break;
@@ -685,7 +693,8 @@ function addressStream(limit = 0xffffffff) {
         if (table.used) data.set(table.data, end);
         else data.fill(0, end, end + table.data.length);
         const length = end + table.data.length;
-        if (run(ptr, 4 * length, 25, n, table.data.length / 3, Number(frozen))) return null;
+        data[3] = first;
+        if (run(ptr, 4 * length, 25, n, table.data.length / 3, frozen ? 3 : proposals ? 2 : 6)) return null;
         // REG-TREE-PAGES (tests/wasm-auto-tree.test.mjs) verifies one lease
         // per query across pages. Read-only lookups never require a copy
         // back. An insertion always increments the occupied slot count.
@@ -697,29 +706,23 @@ function addressStream(limit = 0xffffffff) {
         size = data[1];
         if (!data[3]) break;
       }
-      // Keys are unchanged. Only read the handles requested by the caller.
-      for (let i = 0; i < n; ++i) {
-        if (!lookup) packet[6 + 4 * i] = data[6 + 4 * i];
-        packet[7 + 4 * i] = data[7 + 4 * i];
-      }
-      return packet;
+      if (canonical) canonical.set(data.subarray(4 + 3 * n, end), first);
+      return output ? data.slice(4 + 2 * n, 4 + 3 * n) : true;
     });
   }
   function add(values, output, payload = null, canonical = null) {
     for (let first = 0; first < values.length && size < limit; first += 65535) {
       const n = Math.min(65535, values.length - first);
-      const packet = batch(values, first, n, payload, false);
-      if (canonical) for (let i = 0; i < n; ++i) canonical[first + i] = packet[7 + 4 * i];
+      const accepted = batch(values, first, n, payload, false, canonical, output);
       if (output) for (let i = 0; i < n; ++i)
-        if (packet[6 + 4 * i]) output.push(values[first + i]);
+        if (accepted[i]) output.push(values[first + i]);
     }
   }
   function lookup(values) {
     const result = new Uint32Array(values.length);
     if (!tables.length) return result;
     for (let first = 0; first < values.length; first += 65535) {
-      const n = Math.min(65535, values.length - first), packet = batch(values, first, n, null, true);
-      for (let i = 0; i < n; ++i) result[first + i] = packet[7 + 4 * i];
+      batch(values, first, Math.min(65535, values.length - first), null, true, result, null);
     }
     return result;
   }
@@ -839,38 +842,51 @@ function metadata(unified, rtti, raw, tags) {
   for (const va of unifiedKeys) source.push(va);
   for (const va of rtti.keys()) source.push(va);
   addressJoin(source, null, null, addresses);
-  for (let base = 0; base < addresses.length; base += 8192) {
-    const n = Math.min(addresses.length - base, 8192), input = new Uint32Array(n * 16), group = [];
-    const tagRows = [];
-    const names = dictionary();
-    for (let i = 0; i < n; ++i) {
-      const va = addresses[base + i], x = raw.get(va), p = i * 16;
-      const refs = [refsByVa.get(va), rtti.get(va), x?.cxxClass];
-      group.push(refs);
-      input[p] = names.id(refs[0]?.className);
-      input[p + 1] = names.id(refs[1]?.primaryOwner);
-      input[p + 2] = names.id(refs[2]?.primaryOwner);
-      for (let j = 0; j < 3; ++j) {
-        input[p + 3 + j] = Number(Number.isInteger(refs[j]?.slotIndex)) |
-          (Number(Array.isArray(refs[j]?.sharedOwners)) << 1);
-        input[p + 6 + j] = Number(!!refs[j]?.isShared);
+  // REG-TREE-META-PACKET. Keep host objects outside the lease. Only
+  // field-presence bits and dictionary handles for tags cross into WASM.
+  function fields(ref, name) {
+    if (!ref) return 0;
+    return Number(typeof name === 'string' && !!name) | (Number(Number.isInteger(ref.slotIndex)) << 1) |
+      (Number(Array.isArray(ref.sharedOwners)) << 2) | (Number(!!ref.isShared) << 3);
+  }
+  for (let base = 0; base < addresses.length;) {
+    const limit = Math.min(addresses.length - base, 8192);
+    const refs = [], names = [], ids = [], header = new Uint32Array(2 * limit);
+    let n = 0;
+    for (; n < limit; ++n) {
+      const va = addresses[base + n], x = raw.get(va), tags = x?.tags;
+      const count = Array.isArray(tags) ? tags.length : 0;
+      if (2 * (n + 1) + ids.length + count > 1048576) {
+        if (!n) return autoWasmRequired('auto_tree.42', 'hex_auto_tree');
+        break;
       }
-      tagRows.push(Array.isArray(x?.tags) ? x.tags : []);
-      input[p + 10] = Number(!!x && !!unified._hasCompleteOwnerAndSlot?.(va));
-      input[p + 11] = Number(!!refs[2]);
+      const u = refsByVa.get(va), r = rtti.get(va), c = x?.cxxClass;
+      const first = u?.className, second = r?.primaryOwner, third = c?.primaryOwner;
+      refs.push(null, u, r, c);
+      names.push(null, first, second, third);
+      header[2 * n] = fields(u, first) | (fields(r, second) << 4) | (fields(c, third) << 8) |
+        (Number(!!x && !!unified._hasCompleteOwnerAndSlot?.(va)) << 12) | (Number(!!c) << 13);
+      header[2 * n + 1] = count;
+      for (let i = 0; i < count; ++i) ids.push(tagIds.get(tags[i]) ?? 0);
     }
-    anyMatch(tagRows, tagIds).forEach((hit, i) => { input[i * 16 + 9] = hit; });
-    const out = call(input, 8, n);
+    const out = requireAutoBatch('auto_tree.42', 'hex_auto_tree', 4 * (2 * n + ids.length), (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, 2 * n + ids.length);
+      data.set(header.subarray(0, 2 * n));
+      data.set(ids, 2 * n);
+      if (run(ptr, data.byteLength, 42, n, ids.length, 0)) return null;
+      return data.slice(0, n);
+    });
     for (let i = 0; i < n; ++i) {
-      const va = addresses[base + i], p = i * 16, refs = group[i];
+      const va = addresses[base + i], p = 4 * i, choice = out[i];
       const record = {
-        owner: names.values[out[p + 12]], slot: refs[out[p + 13] - 1]?.slotIndex ?? null,
-        shared: !!out[p + 14], write: !!out[p + 9],
-        sharedOwners: refs[out[p + 10] - 1]?.sharedOwners ?? [],
+        owner: names[p + (choice & 3)], slot: refs[p + ((choice >>> 2) & 3)]?.slotIndex ?? null,
+        shared: !!(choice & 64), write: !!(choice & 256),
+        sharedOwners: refs[p + ((choice >>> 4) & 3)]?.sharedOwners,
       };
       records.set(va, record);
-      if (out[p + 15]) xrefs.set(va, record);
+      if (choice & 128) xrefs.set(va, record);
     }
+    base += n;
   }
   return { records, xrefs, unifiedKeys, refsByVa };
 }
@@ -915,10 +931,10 @@ function csrOwners(graph, records, names, trimmed) {
           data.set(src, start);
           data.set(dst, start + count);
           const offset = start + 2 * count;
-          data.fill(0, offset, offset + count);
-          if (!step(n, count, span)) return false;
-          for (let i = 0; i < count; ++i)
-            if (data[offset + i]) order[j * block + i] = data[offset + i];
+          if (!step(n, count, span | 0x80000000)) return false;
+          const used = data[offset];
+          for (let i = 0; i < used; ++i)
+            order[j * block + data[start + i]] = data[start + count + i];
         }
         state.set(data.subarray(head, start), first * 10);
       }
@@ -1138,12 +1154,9 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
       for (const list of [own, api, pool]) for (const text of list) size += 1 + text.length;
       if (end > base && expanded + size > 240000) break;
       expanded += size;
-      const p = 16 * end++;
+      const p = 5 * end++;
       header[p + 1] = label(owner, owners);
-      header[p + 2] = hints.length;
-      header[p + 3] = own.length;
-      header[p + 4] = api.length;
-      header[p + 5] = pool.length;
+      header[p + 2] = hints.length | (own.length << 8) | (api.length << 16) | (pool.length << 24);
       let pos = header[p] = data.length;
       data.length += hints.length + own.length + api.length + pool.length;
       for (const text of hints) data[pos++] = types.id(text);
@@ -1151,13 +1164,13 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
       for (const text of api) data[pos++] = label(text);
       for (const text of pool) data[pos++] = label(text);
     }
-    const n = end - base, head = 4 + 16 * n + data.length, bytes = 4194304;
+    const n = end - base, head = 4 + 5 * n + data.length, bytes = 4194304;
     const out = requireAutoBatch('auto_tree.41', 'hex_auto_tree', bytes, (run, memory, ptr) => {
       if (4 * head + 2 * units > bytes) return null;
       const words = new Uint32Array(memory, ptr, bytes / 4);
       words.set(totals);
-      words.set(header.subarray(16 * base, 16 * end), 4);
-      words.set(data, 4 + 16 * n);
+      words.set(header.subarray(5 * base, 5 * end), 4);
+      words.set(data, 4 + 5 * n);
       const text = new Uint16Array(memory, ptr + 4 * head, units);
       text.set(rules);
       let pos = rules.length;
@@ -1166,17 +1179,18 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
         text[pos++] = name.length;
         for (let i = 0; i < name.length; ++i) text[pos++] = name.charCodeAt(i);
       }
-      if (run(ptr, bytes, 41, n, data.length, units)) return null;
-      if (words[3] < 4 + 10 * n || words[3] > 4 + 34 * n) return null;
+      // REG-TREE-CARD-WIRE. One decision word followed by at most
+      // twelve sibling and twelve type handles per function.
+      if (run(ptr, bytes, 41, n, data.length, units | 0x80000000)) return null;
+      if (words[3] < 4 + n || words[3] > 4 + 25 * n) return null;
       return words.slice(0, words[3]);
     });
     totals.set(out.subarray(0, 3));
     let pos = 4;
     for (; base < end; ++base) {
-      const row = rows[base], siblings = out[pos + 8], count = out[pos + 9];
-      row.out = out;
-      row.offset = pos;
-      pos += 10;
+      const row = rows[base], decision = out[pos++];
+      const siblings = (decision >>> 22) & 15, count = decision >>> 26;
+      row.decision = decision;
       row.siblings = siblings ? [] : empty;
       row.types = count ? [] : empty;
       for (let j = 0; j < siblings; ++j) row.siblings.push(labels[out[pos++]]);
@@ -1194,7 +1208,7 @@ function semantic(o, env) {
   const pools = classPools(strings, records);
   const { all, lazy, functionListFallback } = semanticQueue(o, env, rmw, xrefs, callers, unifiedKeys, maxFunctions);
   const owners = dictionary(), labels = dictionary(), paths = dictionary(), apiNames = dictionary();
-  const folderNodes = [];
+  const folderNodes = [], empty = view.empty.ownStrings;
   const folderIds = folders._readAuto?.(all, references, unified, refsByVa);
   for (const va of all) {
     const node = nodes?.get(folderIds ? folderIds[folderNodes.length] : folders.get(va));
@@ -1202,11 +1216,11 @@ function semantic(o, env) {
     const owner = records.get(va)?.owner, path = node?.fullPath;
     if (owner) { owners.id(owner); labels.id(owner); }
     paths.id(path);
-    for (const s of strings.get(va) || []) labels.id(s);
-    for (const s of apis.get(va) || []) { labels.id(s); apiNames.id(s); }
+    for (const s of strings.get(va) ?? empty) labels.id(s);
+    for (const s of apis.get(va) ?? empty) { labels.id(s); apiNames.id(s); }
   }
   const ownerNames = owners.values.slice(1);
-  for (const owner of ownerNames) for (const s of pools.get(owner) ?? []) labels.id(s);
+  for (const owner of ownerNames) for (const s of pools.get(owner) ?? empty) labels.id(s);
   const segments = transform(ownerNames, 6, Array.from(dict.generic).join('|'));
   const ownerMask = subjectMasks(dict, segments), identifiers = transform(segments, 17);
   const subjects = new Map(ownerNames.map((name, i) => [name, { raw: segments[i], identifier: identifiers[i] || 'Target', mask: ownerMask[i] }]));
@@ -1230,48 +1244,41 @@ function semantic(o, env) {
     ...dict.subjects.map(({ re }, i) => [1, i, re]),
   ]);
   const medium = new Map();
-  const empty = view.empty.ownStrings;
   for (let base = 0; base < all.length; base += 1024) {
-    const n = Math.min(all.length - base, 1024), rows = [];
+    const n = Math.min(all.length - base, 1024), rows = [], input = new Uint32Array(5 * n);
+    // Collect host callbacks before borrowing scratch, including locality
+    // lookups which may reenter the engine. The engine decides confidence,
+    // actions and which of these references appear in the final card.
     for (let i = 0; i < n; ++i) {
       const va = all[base + i], rec = records.get(va), owner = rec?.owner;
-      rows.push({ va, rec, owner, node: folderNodes[base + i], own: strings.get(va) ?? empty,
-        api: apis.get(va) ?? empty, hints: hints.get(va) ?? empty, pool: pools.get(owner) ?? empty,
-        mutation: rmw.get(va), callers: callers.get(va) ?? empty, subject: subjects.get(owner) });
-    }
-    // Collect all host callbacks before borrowing scratch, including
-    // locality lookups which may reenter the engine.
-    const input = new Uint32Array(16 * n);
-    for (let i = 0; i < n; ++i) {
-      const { va, rec, node, mutation, callers, subject } = rows[i];
+      const node = folderNodes[base + i], subject = subjects.get(owner);
+      const mutation = rmw.get(va), callerOwners = callers.get(va) ?? empty;
       const local = locality ? locality.has(va) :
         ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
-      const p = i * 16;
-      input[p + 6] = SOURCE.indexOf(node?.source || '');
-      input[p + 7] = KIND.indexOf(node?.kind);
-      input[p + 8] = Number(local);
-      input[p + 9] = Number(rec?.write);
-      input[p + 10] = mutation?.count ?? 0;
-      input[p + 11] = Number(mutation?.clamped);
-      input[p + 12] = Number(xrefs.has(va)) | (Number(!!callers.length) << 1);
-      input[p + 13] = subject?.mask ?? 0xffffffff;
-      input[p + 14] = Number(!!roles.get(node?.fullPath));
-      input[p + 15] = Number(rec?.shared);
+      rows.push({ va, rec, owner, node, own: strings.get(va) ?? empty,
+        api: apis.get(va) ?? empty, hints: hints.get(va) ?? empty, pool: pools.get(owner) ?? empty,
+        mutation, callers: callerOwners, subject });
+      input[5 * i + 3] = (SOURCE.indexOf(node?.source || '') & 255) | ((KIND.indexOf(node?.kind) & 255) << 8) |
+        (Number(local) << 16) | (Number(rec?.write) << 17) | (Number(!!mutation?.count) << 18) |
+        (Number(mutation?.clamped) << 19) | (Number(xrefs.has(va)) << 20) | (Number(!!callerOwners.length) << 21) |
+        (Number(!!roles.get(node?.fullPath)) << 22) | (Number(rec?.shared) << 23);
+      input[5 * i + 4] = subject?.mask ?? 0xffffffff;
     }
     semanticCards(rows, input, totals, markers, saves, empty, rules);
     for (let i = 0; i < n; ++i) {
-      const { out, offset: p } = rows[i];
+      const { decision } = rows[i];
       const { va, rec, own, api, owner, node, types, siblings, mutation, callers: callerOwners } = rows[i];
-      const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][out[p + 1]];
-      const write = !!out[p + 5], mode = out[p];
+      const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][(decision >>> 2) & 3];
+      const write = !!(decision & (1 << 14)), mode = decision & 3;
       const details = mode ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings,
         cryptoTypes: types, writesGlobalSingleton: write, callerOwners };
       let naming = mode === 2 && medium.get(owner);
       if (!naming) {
-        const actions = [dict.actions[out[p + 2]], dict.actions[out[p + 3]]].filter(Boolean);
-        let subject = dict.subjects[out[p + 6] - 1] ?? dict.data;
-        if (out[p + 4] === 2) subject = roles.get(path);
-        else if (out[p + 4] === 1 && !out[p + 6]) {
+        const actions = [dict.actions[(decision >>> 4) & 15], dict.actions[(decision >>> 8) & 15]].filter(Boolean);
+        const source = (decision >>> 12) & 3, id = (decision >>> 15) & 63;
+        let subject = dict.subjects[id - 1] ?? dict.data;
+        if (source === 2) subject = roles.get(path);
+        else if (source === 1 && !id) {
           const raw = rows[i].subject?.raw;
           if (raw) subject = { ja: raw, en: rows[i].subject.identifier };
         }
@@ -1279,7 +1286,7 @@ function semantic(o, env) {
           api, types, write, mutation, callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
         if (mode === 2) medium.set(owner, naming);
       }
-      const slot = out[p + 7] ? null : rec?.slot ?? null;
+      const slot = decision & (1 << 21) ? null : rec?.slot ?? null;
       byFunction._superSet(va, new view.Card(va, owner ?? null, path, slot, details, naming));
     }
   }
@@ -1772,10 +1779,6 @@ function queryTerms(query, labels, mode) {
   const codes = new Map(keys.values.map((term, i) => [term, i]));
   labels.forEach((text, i) => result.set(text, terms[i].split('\0').map(w => codes.get(w) ?? 0)));
   return result;
-}
-
-function anyMatch(groups, keys) {
-  return tokenHits(groups.map(group => [[], group.map(key => keys.get(key) ?? 0)]), 1);
 }
 
 function tokenHits(rows, membership = 0) {

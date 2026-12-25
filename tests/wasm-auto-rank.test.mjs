@@ -772,3 +772,51 @@ test('REG-REGION-WIDE: a custom region wider than one u64 window admits all of i
   const ctx=prepareRankContext({symbols,autoWasm:true,region:{vmAddr:2n,size:2n*top+2n}});
   assert.deepEqual(ctx.names.map(n=>n.name),['Field2','Field3','Field4','Field5','Field6']);
 });
+
+test('REG-AUTO-SPARSE-METHODS only transfers methods of surviving owners and rebinds changed selectors',async()=>{
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  let reads=0;
+  const rejected={name:'Opaque',ivars:[{name:'_opaque',offset:4}],
+    methods:[{get sel(){ ++reads; return 'score'; },addr:1n}]};
+  const kept={name:'Box',ivars:[{name:'_coin',offset:8,property:{name:'coin',getter:'total'}},
+    {name:'_coins',offset:12}],methods:Array.from({length:122},(_,i)=>({sel:'coin',addr:BigInt(i)}))};
+  kept.methods[120].sel='total';
+  kept.methods[121].sel='setCoins:';
+  const fields={classes:new Map([['Opaque',rejected],['Box',kept]]),classCount:2};
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext:prepareRankContext({autoWasm:true})});
+  const before=getWasmCallCount('auto_rank_accessors');
+  for(const getter of [120,119]) {
+    const result=collectFieldCandidates(goal,{fields});
+    assert.equal(reads,0);
+    assert.equal(result.raw.length,2);
+    assert.equal(result.raw[0].accessors.getter,kept.methods[getter]);
+    assert.equal(result.raw[1].accessors.setter,kept.methods[121]);
+    assert.deepEqual(result,collectFieldCandidates(goalFromPreset('money'),{fields}));
+    reads=0;
+    kept.methods[120].addr=null;
+    kept.methods[119].sel='total';
+  }
+  assert.equal(getWasmCallCount('auto_rank_accessors'),before+2);
+  rejected.ivars[0].name='_coin';
+  assert.equal(collectFieldCandidates(goal,{fields}).raw.length,3);
+  assert.ok(reads>0);
+});
+
+test('REG-AUTO-SPARSE-METHODS rejects malformed counts and selector dictionary IDs',()=>{
+  const ex=getHexEngineExports(), bytes=4*(2+4+3+2);
+  const p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,p,bytes/4);
+    const run=()=>ex.hex_auto_rank_fields(p,bytes,1,1,1,1,0x81000000,0,0);
+    data.set([1,1,0,0,0,0,0,0,0,0,0]);
+    assert.equal(run(),1);
+    data.fill(0);
+    data.set([1,1,0,0,0,0,1,1,0,0,0]);
+    assert.equal(run(),-1);
+    data[6]=0;
+    data[0]=2;
+    assert.equal(run(),-1);
+    assert.equal(ex.hex_auto_rank_fields(p,bytes,1,1,0,0,0x81000000,0,0),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
