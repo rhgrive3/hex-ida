@@ -2821,7 +2821,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
       return;
     }
-    virtual = new VirtualList({ items, rowHeight: indexRowHeight(), ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     if (scope === 'functions') {
       // Column titles sort the table, like any list with columns.
       const columns = h('div', 'nt-columns');
