@@ -492,15 +492,66 @@ function firstCallAtOrAbove(from, length, address) {
   return lo;
 }
 
-// Resolve ends in JS once (SymbolIndex may supply a callback), then give
-// WASM the entire destination index and a bounded range of sorted calls.
+// REG-AUTO-RANGES. Snapshot host callbacks before borrowing scratch. Nodes
+// are sorted, unique uint64s. Zero cannot be a valid successor or end.
+function callPlan(input, rows, mode, bounded = 0) {
+  const bytes = input.byteLength;
+  return requireAutoBatch('auto_merge_calls', 'hex_auto_merge_calls', bytes, (run, buffer, ptr) => {
+    const data = new BigUint64Array(buffer, ptr, input.length);
+    data.set(input);
+    const used = run(ptr, bytes, 0, 0, rows, bounded, 0, mode);
+    if (used <= 0 || used > rows || (mode !== 257 && used !== rows)) return null;
+    if (mode === 256) return data.slice(0, rows);
+    if (mode === 257) return { n:used, hi:data[0] };
+    return true;
+  });
+}
+
+function automaticEnds(nodes, program) {
+  const ends = new BigUint64Array(nodes.length);
+  function uint(value) {
+    const v = toBigIntOrNull(value) ?? 0n;
+    if (v > 0xffffffffffffffffn || v < 0n) autoWasmRequired('auto_merge_calls', 'hex_auto_merge_calls');
+    return v;
+  }
+  for (let first = 0; first < nodes.length; first += 16384) {
+    const count = Math.min(nodes.length - first, 16384);
+    const input = new BigUint64Array(5 * count);
+    for (let i = 0; i < count; ++i) {
+      const u = first + i;
+      const r = typeof program?.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
+      input[i*5] = nodes[u];
+      input[i*5+1] = uint(r?.end);
+      const base = toBigIntOrNull(r?.region?.vmAddr);
+      const size = toBigIntOrNull(r?.region?.size);
+      if (base != null && size != null && size > 0n) {
+        input[i*5+2] = uint(base);
+        input[i*5+3] = uint(size);
+      }
+      input[i*5+4] = nodes[u+1] ?? 0n;
+    }
+    ends.set(callPlan(input, count, 256), first);
+  }
+  return ends;
+}
+
+function checkCallOrder(from, length) {
+  // Overlap one entry so a descending pair cannot straddle a page.
+  for (let first = 0; first < length; first += 262143) {
+    const chunk = from.subarray(first, Math.min(length, first + 262144));
+    callPlan(chunk, chunk.length, 258);
+  }
+  return true;
+}
+
 // Do not split a caller across batches: its 200 distinct-target budget
 // includes destinations outside the function index.
 function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch = runAutoBatch) {
   const blocks = [];
   let total = 0;
-  const effective = new BigUint64Array(nodes.length);
-  for (let i = 0; i < nodes.length; i++) {
+  const automatic = batch === requireAutoBatch;
+  const effective = automatic ? ends : new BigUint64Array(nodes.length);
+  if (!automatic) for (let i = 0; i < nodes.length; i++) {
     const end = ends[i];
     if (end == null) continue;
     if (typeof end !== 'bigint' || end < 0n || end > 0xffffffffffffffffn) return null;
@@ -511,7 +562,14 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
     if (start === callLen) break;
     const boundary = start + 65536 < callLen ? callFrom[start + 65536] : null;
     let hi = nodes[first], n = 0;
-    while (first + n < nodes.length && n < 16384) {
+    if (automatic) {
+      const chunk = effective.subarray(first, first + 16384);
+      const input = new BigUint64Array(2 + chunk.length);
+      input[0] = hi;
+      input[1] = boundary ?? 0n;
+      input.set(chunk, 2);
+      ({ n, hi } = callPlan(input, chunk.length, 257, Number(boundary !== null)));
+    } else while (first + n < nodes.length && n < 16384) {
       const end = effective[first + n];
       if (boundary !== null && end > boundary) break;
       if (end > hi) hi = end;
@@ -926,9 +984,10 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
     if (linksEnabled({engine, wasmExports}) && !allIndexedCallees && IS_LITTLE_ENDIAN &&
         nodes instanceof BigUint64Array && Number.isSafeInteger(callLen) && callLen > 0 &&
         (callKind == null || (callKind instanceof Uint8Array && callKind.length >= callLen)) &&
-        isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false)) {
-      cachedEnds = new Array(numNodes);
-      for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
+        (autoWasm ? checkCallOrder(callFrom, callLen)
+          : isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false))) {
+      cachedEnds = autoWasm ? automaticEnds(nodes, progSym ? program : null) : new Array(numNodes);
+      if (!autoWasm) for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
       const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen, autoWasm ? requireAutoBatch : runAutoBatch);
       if (merged) return {numNodes, nodes, ...merged};
     }
@@ -1037,18 +1096,23 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
   const srcList = [];
   const dstList = [];
   const nativeEdges = autoWasm ? graphTargetWriter(nodes, srcList, dstList) : null;
+  const resolved = autoWasm ? automaticEnds(nodes, program) : null;
   for (let u = 0; u < numNodes; u++) {
-    const range = typeof program.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
-    let end = toBigIntOrNull(range?.end);
-    const regStart = toBigIntOrNull(range?.region?.vmAddr);
-    const regSize = toBigIntOrNull(range?.region?.size);
-    const regEnd = regStart != null && regSize != null && regSize > 0n ? regStart + regSize : null;
-    if (end == null || end <= nodes[u]) {
-      const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
-      if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
-        end = nextStart;
-      } else if (regEnd != null && regEnd > nodes[u]) {
-        end = regEnd;
+    let end;
+    if (resolved) end = resolved[u];
+    else {
+      const range = typeof program.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
+      end = toBigIntOrNull(range?.end);
+      const regStart = toBigIntOrNull(range?.region?.vmAddr);
+      const regSize = toBigIntOrNull(range?.region?.size);
+      const regEnd = regStart != null && regSize != null && regSize > 0n ? regStart + regSize : null;
+      if (end == null || end <= nodes[u]) {
+        const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
+        if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
+          end = nextStart;
+        } else if (regEnd != null && regEnd > nodes[u]) {
+          end = regEnd;
+        }
       }
     }
     // ProgramIndex.calleesOf(start, end) scans to EOF if end == null; skip when end is unknown.

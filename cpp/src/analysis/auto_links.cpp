@@ -146,6 +146,43 @@ extern "C" HEX_WASM_EXPORT("hex_auto_merge_calls")
 int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
                              uint32_t first, uint32_t rows, uint32_t calls,
                              uint32_t capacity, uint32_t kinds) {
+  // REG-AUTO-RANGES (wasm-auto-links.test.mjs). Separate bounded
+  // operations use the existing scratch ABI. No imports or callbacks.
+  if (kinds >= 256) {
+    if (!valid(block, bytes) || nodes || first || capacity || !rows) return -1;
+    auto* a = reinterpret_cast<uint64_t*>(block);
+    if (kinds == 256) {
+      // [start, explicit end, region start, region size, next] -> end.
+      if (calls || rows > 16384 || bytes != rows * 40) return -1;
+      for (uint32_t i = 0; i < rows; ++i) {
+        const auto* r = a + i * 5;
+        const auto start = r[0], end = r[1], next = r[4];
+        if (end > start) { a[i] = end; continue; }
+        const auto limit = r[2] + r[3];
+        const bool overflow = limit < r[2];
+        if (next > start && (!r[3] || overflow || next <= limit)) a[i] = next;
+        else if (overflow) return -1;
+        else a[i] = r[3] && limit > start ? limit : 0;
+      }
+      return rows;
+    }
+    if (kinds == 257) {
+      // [start, optional first excluded call, ends...] -> high, row count.
+      if (calls > 1 || rows > 16384 || bytes != (rows + 2) * 8) return -1;
+      uint32_t i = 0;
+      for (; i < rows; ++i) {
+        const auto end = a[2 + i];
+        if (calls && end > a[1]) break;
+        if (end > a[0]) a[0] = end;
+      }
+      return i;
+    }
+    if (kinds == 258 && !calls && rows <= 262144 && bytes == rows * 8) {
+      for (uint32_t i = 1; i < rows; ++i) if (a[i] < a[i-1]) return -1;
+      return rows;
+    }
+    return -1;
+  }
   if (!valid(block, bytes) || !nodes || nodes > 262144 || !rows || rows > 16384 ||
       first > nodes || rows > nodes - first || !calls || calls > 65536 ||
       capacity > 98304 || kinds > 1 ||

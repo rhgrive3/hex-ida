@@ -191,3 +191,28 @@ test('REG-AUTO-SCAN carries unfinished intervals and stable duplicate winners ac
   const pairs=[...Array(n).fill(pair(14)),pair(1),pair(6)];
   assert.deepEqual(autoMerge(pairs,RMW),[pairs.at(-1)]);
 });
+
+test('REG-AUTO-RANGES automatic call windows respect missing ends, overlapping regions and batch limits', () => {
+  const base = 0xfedcba9800000000n;
+  const funcs = BigUint64Array.of(base,base+4n,base+16n,base+20n);
+  const symbols = {funcs,functionCount:4};
+  const program = {symbols, _regionBounds:[], callFrom:funcs, callTo:funcs.slice().reverse(),
+    functionRange(a) {
+      if (a === base) return {end:base+8n};
+      if (a === base+4n) return {end:a,region:{vmAddr:a,size:4n}};
+      return null;
+    },
+    calleesOf() { throw Error('unexpected fallback'); },
+  };
+  const run = () => extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+  const graph = run();
+  assert.deepEqual([...graph.edgeSrc],[0,0,1,2]);
+  assert.deepEqual([...graph.edgeDst],[3,2,2,1]);
+  program.callFrom = funcs.slice().reverse();
+  assert.throws(run,{code:'AUTO_WASM_REQUIRED'});
+  program.callFrom = new BigUint64Array(65537).fill(base);
+  program.callTo = new BigUint64Array(65537).fill(base+4n);
+  assert.throws(run,{code:'AUTO_WASM_REQUIRED'});
+  program.callFrom[65536] = base+16n;
+  assert.deepEqual([...run().edgeSrc],[0,2]);
+});
