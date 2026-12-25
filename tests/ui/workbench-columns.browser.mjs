@@ -432,7 +432,9 @@ async function frame() {
       const lit = () => page.evaluate(() => {
         const canvas = document.querySelector('.ui-file-map canvas');
         const { data } = canvas.getContext('2d').getImageData(0, canvas.height - 1, canvas.width, 1);
-        for (let x = 0; x < canvas.width; x++) if (data[x * 4] === 0x5c && data[x * 4 + 1] === 0xf2) return x / canvas.width;
+        // The colour of the open function in the dark and in the light palette.
+        const marks = [[0x5c, 0xf2], [0x0b, 0x9d]];
+        for (let x = 0; x < canvas.width; x++) if (marks.some(([r, g]) => data[x * 4] === r && data[x * 4 + 1] === g)) return x / canvas.width;
         return -1;
       });
       await page.waitForTimeout(400);

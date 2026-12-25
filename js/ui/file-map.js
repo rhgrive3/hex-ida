@@ -11,10 +11,12 @@
  * lookup per device pixel.
  */
 import { pick } from '../i18n.js';
+import { uiRoot } from '../ui-root.js';
 import { h } from './primitives.js';
 
 const REDRAW_DELAY = 250;
-const COLORS = { named: ['#879afa', '#6278d4'], unnamed: ['#3a486f', '#283456'], gap: '#141927', current: '#5cf2c0', mark: '#f5b942' };
+const DARK = { named: ['#879afa', '#6278d4'], unnamed: ['#3a486f', '#283456'], gap: '#141927', current: '#5cf2c0', mark: '#f5b942' };
+const LIGHT = { named: ['#6f86ee', '#93a5f5'], unnamed: ['#d3dbec', '#e1e7f3'], gap: '#f2f5fb', current: '#0b9d77', mark: '#d98a00' };
 
 /** @param {ArrayLike<bigint>} starts sorted @param {bigint} address */
 export function floorIndex(starts, address) {
@@ -26,6 +28,13 @@ export function floorIndex(starts, address) {
     if (starts[mid] <= address) { best = mid; lo = mid + 1; } else hi = mid - 1;
   }
   return best;
+}
+
+// The setting of the app wins over the system.
+function isDark(root) {
+  const set = uiRoot()?.dataset?.theme;
+  if (set === 'dark' || set === 'light') return set === 'dark';
+  return root.ownerDocument?.defaultView?.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? true;
 }
 
 /**
@@ -110,6 +119,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     shownStarts = list;
     const current = currentFunction();
     lit = current;
+    const COLORS = isDark(root) ? DARK : LIGHT;
     context.fillStyle = COLORS.gap;
     context.fillRect(0, 0, width, height);
     let currentX = -1;
@@ -133,8 +143,11 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       // Too narrow to see in a large file: at least three points wide.
       const shown = Math.max(currentWidth, Math.round(3 * scale));
       context.fillStyle = COLORS.current;
-      context.fillRect(Math.min(currentX, width - shown), 0, shown, height);
-      context.fillStyle = '#fff';
+      // In a small file one function can be a third of the band: underline it
+      // there instead of flooding the band with the marker colour.
+      const top = shown > 40 * scale ? height - Math.round(5 * scale) : 0;
+      context.fillRect(Math.min(currentX, width - shown), top, shown, height - top);
+      context.fillStyle = COLORS === DARK ? '#fff' : '#14213d';
       context.fillRect(currentX, 0, Math.max(1, Math.round(scale)), height);
     }
     context.fillStyle = COLORS.mark;
@@ -146,6 +159,13 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
 
   // Discovery reports many times a second; the band follows at its own pace.
   const invalidate = () => { if (!timer && !destroyed && !root.hidden) timer = setTimeout(draw, REDRAW_DELAY); }; // clock-ok: paces redraws of the band (UI only)
+
+  // The band is painted, not styled, so it repaints when the theme changes.
+  const scheme = globalThis.matchMedia?.('(prefers-color-scheme: dark)');
+  scheme?.addEventListener?.('change', invalidate);
+  const themed = uiRoot();
+  const theme = themed && typeof MutationObserver === 'function' ? new MutationObserver(invalidate) : null;
+  theme?.observe(themed, { attributes: true, attributeFilter: ['data-theme'] });
 
   root.addEventListener('pointermove', (event) => {
     const start = functionAtPointer(event);
@@ -178,6 +198,8 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       destroyed = true;
       clearTimeout(timer);
       observer?.disconnect();
+      theme?.disconnect();
+      scheme?.removeEventListener?.('change', invalidate);
       document.removeEventListener('hex:language-changed', updateTitle);
       root.remove();
     },
