@@ -500,3 +500,29 @@ test('REG-TREE-PAGES: a tiny symbol lookup across two address tables uses one le
   // Three insert batches and one lookup, independent of table page count.
   assert.equal(getWasmCallCount('auto_tree.25') - before, 4);
 });
+
+test('REG-TREE-RESIDENT: native table pages and their final short probes share one lease per join', () => {
+  const keys = Array.from({ length: 131075 }, (_, i) => base + BigInt(i));
+  keys[131073] = keys[0];
+  const missing = [0n, 0xffffffffffffffffn];
+  const before = getWasmCallCount('auto_tree.25');
+  const unclassified = autoTree.place({
+    addrSet: [...missing, ...keys, ...missing], stringsMap: new Map(), apisMap: new Map(), generic: new Set(),
+    state: { allNodes: [
+      { id: 'root', kind: 'root', functionAddrs: [] },
+      { id: 'a', kind: 'class', functionAddrs: keys },
+    ] },
+  });
+  assert.deepEqual(unclassified, missing);
+  assert.equal(getWasmCallCount('auto_tree.25') - before, 2);
+});
+
+test('REG-TREE-RESIDENT: individually valid text records cannot overrun a combined packet', () => {
+  const labels = ['a'.repeat(160000), 'b'.repeat(600000) + '\ud800'];
+  const before = getWasmCallCount('auto_tree.1');
+  const list = autoTree.evidenceLists(new Map([[base, labels], [base + 1n, new Array(8193).fill(labels[0])]]));
+  assert.deepEqual(list.get(base), labels);
+  assert.deepEqual(list.get(base + 1n), [labels[0]]);
+  assert.equal(getWasmCallCount('auto_tree.1') - before, 2);
+  assert.throws(() => autoTree.split('X'.repeat(700000), 32), { code: 'AUTO_WASM_REQUIRED' });
+});
