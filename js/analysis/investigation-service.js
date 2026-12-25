@@ -630,11 +630,12 @@ export class InvestigationService {
   // build re-reads up to a whole slice, so keep the most recent projection
   // for the same file, slice, and region table instead of re-reading it on
   // every preset. Only a successful read is kept.
-  async #fileBackedCodeInput(signal, includeData = true, autoWasm = false) {
+  async #fileBackedCodeInput(signal, includeData = true, autoWasm = false, overview = null) {
     const key = fileBackedInputKey(this.app);
     const cached = this.fileBackedInput;
     if (cached && sameFileBackedInputKey(cached.key, key) && (!includeData || cached.includeData)) return cached.input;
-    const built = await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true, autoWasm });
+    const projection = overview && sameFileBackedInputKey(overview.key, key) ? overview.input : null;
+    const built = projection ?? await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true, autoWasm });
     const input = compactFileBackedProjection(built, includeData);
     if (key.file && input.codeBytes && !signal?.aborted
       && sameFileBackedInputKey(key, fileBackedInputKey(this.app))) {
@@ -1449,7 +1450,9 @@ export class InvestigationService {
     } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
+    const fileKey = fileBackedInputKey(this.app);
     const wasmInputs = await buildWasmAnalysisInputs(this.app, {
+      captureFileProjection:true,
       autoWasm:true,
       region:context.region,
       program:context.program,
@@ -1498,7 +1501,9 @@ export class InvestigationService {
     abortIfNeeded(options.signal);
     if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
       try {
-        const input = await this.#fileBackedCodeInput(options.signal, true, true);
+        const input = await this.#fileBackedCodeInput(options.signal, true, true, {
+          key:fileKey, input:wasmInputs.fileProjection,
+        });
         assertAnalysisBinding(this.app, context.binding, input);
         report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
       } catch (error) {

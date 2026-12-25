@@ -159,3 +159,59 @@ test('REG-STRUCTURAL-BINDING: an architecture change invalidates an in-flight ov
   await assert.rejects(investigation.overview(),{code:'ANALYSIS_SNAPSHOT_STALE'});
   assert.equal(service.analysisBindingCurrent(app,initial.context.binding),false);
 });
+
+test('REG-OVERVIEW-RAW: overview reads the bound slice once, preserving file-only boundaries', async () => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const { ProgramIndex } = await import('../js/program.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const region = {id:'code',section:'.text',exec:true,fileOffset:0,size:64n,vmAddr:0x1000n};
+  const data = {section:'.rodata',fileOffset:64,size:64n,vmAddr:0x1100n};
+  const state = {architecture:'arm64',regions:[region,data,{...data,write:true,fileOffset:128}],sliceIndex:0};
+  const symbols = new SymbolIndex({funcs:[0x1000n],regions:state.regions});
+  const program = new ProgramIndex({regions:state.regions},symbols,region);
+  const bytes = Uint8Array.from({length:192},(_,i)=>i);
+  const blob = new Blob([bytes]);
+  let reads = 0;
+  const file = {size:blob.size,slice(start,end){ ++reads; return blob.slice(start,end); }};
+  const app = {
+    backend:{gen:1,file},symbols,program,
+    codeRegion:()=>region,store:{get:key=>state[key] ?? null},ensureRecognition:async()=>null,
+    analysisQueries:{binaryInfo:async()=>({})},
+  };
+  const investigation = new InvestigationService(app);
+  investigation.prepareGoal = async goal => ({
+    snapshotId:'s',snapshot:{snapshotId:'s'},strings:[],program,symbols,region,goal,
+    binding:service.captureAnalysisBinding(app,{program}),completeness:{complete:true,reasons:[]},
+  });
+  const result = await investigation.overview();
+  assert.deepEqual(result.report.structuralLeads,[]);
+  assert.equal(reads,1);
+  assert.deepEqual(investigation.fileBackedInput.input.codeBytes,bytes.subarray(0,64));
+  assert.deepEqual(investigation.fileBackedInput.input.dataSections.map(section=>section.bytes),[bytes.subarray(64,128)]);
+});
+
+test('REG-OVERVIEW-RAW: packed file projection excludes unbound code, writable and neighboring slices', async () => {
+  const { buildWasmAnalysisInputs } = await import('../js/analysis/wasm-input-builder.js');
+  const text = {section:'.text',exec:true,fileOffset:0,size:64n,vmAddr:0x1000n};
+  const data = {section:'.rodata',fileOffset:64,size:64n,vmAddr:0x1100n};
+  const size = 34*1024*1024;
+  const regions = [text,data,{...data,write:true,fileOffset:128},{...data,fileOffset:size}];
+  const app = {
+    currentSlice:()=>({offset:0,size}),
+    backend:{file:{size:size+64,slice:(start,end)=>new Blob([new Uint8Array(end-start).fill(9)])}},
+    store:{get:key=>({architecture:'arm64',regions})[key]},
+  };
+  const options = {autoWasm:true,captureFileProjection:true};
+  const expected = await buildWasmAnalysisInputs(app,{autoWasm:true,fileBackedOnly:true});
+  const full = await buildWasmAnalysisInputs(app,options);
+  assert.deepEqual(full.fileProjection,service.compactFileBackedProjection(expected,true));
+  assert.equal(full.fileProjection.dataSections.length,1);
+  assert.equal(full.dataSections.length,3);
+  const wrongRegion = {...text,section:'__stubs',fileOffset:128};
+  assert.equal((await buildWasmAnalysisInputs(app,{...options,region:wrongRegion})).fileProjection,null);
+  app.codeBytes = new Uint8Array(64);
+  assert.equal((await buildWasmAnalysisInputs(app,options)).fileProjection,null);
+  delete app.codeBytes;
+  text.fileOffset = size;
+  assert.equal((await buildWasmAnalysisInputs(app,options)).fileProjection,null);
+});

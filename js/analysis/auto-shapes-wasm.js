@@ -1,5 +1,5 @@
 // @ts-check
-import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 const native = new WeakSet();
 const W = 36;
@@ -28,23 +28,38 @@ function identity(v) {
 }
 export function isAutoShapes(map) { return native.has(map); }
 
-// Group variable-length identifiers for transport. Every event is sent to
-// both reducers. The native side selects which events constitute a transfer.
-function reduce(scan, out, amount) {
+// Capture the two endpoints once. Each reducer receives all the events
+// in its own group order. Only the native fold decides which are transfers.
+function groupEvents(scan, out) {
+  // REG-SHAPE-TRANSPORT (wasm-auto-shapes.test.mjs): 200001 rows exceed
+  // the worker and hex_auto_shapes limit. Reject before allocating columns.
+  const n = scan.count;
+  if (!Number.isSafeInteger(n) || n < 0 || n > 200000) autoWasmRequired('auto_shapes','hex_auto_shapes');
   const base = scan.baseIdentity || scan.baseFamily || scan.objectIdentity;
   const source = scan.amtBaseIdentity || scan.amtBaseFamily || scan.amountBaseIdentity;
-  const keys = new Map(), addresses = new Map();
-  const rows = [];
-  for (let i = 0; i < scan.count; ++i) {
-    const targetId = identity(base?.[i]), sourceId = identity(source?.[i]);
-    const id = amount ? sourceId : targetId;
-    const offset = amount ? scan.amtDisp[i] : scan.disp[i];
+  const targets = new Map(), amounts = new Map(), addresses = new Map();
+  const targetKeys = new Array(n), amountKeys = new Array(n);
+  const sites = new Uint32Array(n);
+  function append(groups, id, offset, i) {
     const key = (id ?? 'unknown') + ':' + offset;
-    if (!keys.has(key)) keys.set(key, { key, identity: id, offset, rows: [] });
-    const edge = amount ? (targetId ?? 'unknown') + ':' + scan.disp[i] : (sourceId ?? 'unknown') + ':' + scan.amtDisp[i];
-    if (!addresses.has(scan.addr[i])) addresses.set(scan.addr[i], addresses.size);
-    keys.get(key).rows.push({ i, edge });
+    let group = groups.get(key);
+    if (!group) groups.set(key,group = {key, identity:id, offset, rows:[]});
+    group.rows.push(i);
+    return group.key;
   }
+  for (let i = 0; i < n; ++i) {
+    targetKeys[i] = append(targets,identity(base?.[i]),scan.disp[i],i);
+    amountKeys[i] = append(amounts,identity(source?.[i]),scan.amtDisp[i],i);
+    const addr = scan.addr[i];
+    let index = addresses.get(addr);
+    if (index === undefined) addresses.set(addr,index = addresses.size);
+    sites[i] = index;
+  }
+  reduce(scan,out,false,targets,amountKeys,sites);
+  reduce(scan,out,true,amounts,targetKeys,sites);
+}
+function reduce(scan, out, amount, keys, peers, sites) {
+  const rows = [];
   const groups = Array.from(keys.values());
   for (let start = 0; start < groups.length; start += 4096) {
     const chunk = groups.slice(start,start+4096);
@@ -54,12 +69,18 @@ function reduce(scan, out, amount) {
     let j = 0;
     for (const [k,g] of chunk.entries()) {
       const edges = new Map();
-      for (const {i,edge} of g.rows) {
-        if (!edges.has(edge)) edges.set(edge,j);
-        data.set([scan.flags[i],scan.amtKind[i],amount ? scan.amtSize?.[i] : scan.size[i],
-          amount ? scan.amtSpan?.[i] ?? scan.span?.[i] : scan.span?.[i],
-          addresses.get(scan.addr[i]),edges.get(edge),0,i],first+j*8);
-        ++j;
+      for (const i of g.rows) {
+        const edge = peers[i];
+        let edgeIndex = edges.get(edge);
+        if (edgeIndex === undefined) edges.set(edge,edgeIndex = j);
+        const at = first + 8*j++;
+        data[at] = scan.flags[i];
+        data[at+1] = scan.amtKind[i];
+        data[at+2] = amount ? scan.amtSize?.[i] : scan.size[i];
+        data[at+3] = amount ? scan.amtSpan?.[i] ?? scan.span?.[i] : scan.span?.[i];
+        data[at+4] = sites[i];
+        data[at+5] = edgeIndex;
+        data[at+7] = i;
       }
       data[k*W] = j;
     }
@@ -67,16 +88,16 @@ function reduce(scan, out, amount) {
     j = 0;
     for (const [k,g] of chunk.entries()) {
       const at = k*W;
+      if (!data[at+15]) { j += g.rows.length; continue; }
       const entry = {
         key: (amount ? 'amount:' : 'target:') + g.key, offset:g.offset, identity:g.identity,
         identityKnown:g.identity != null, amountFrom:new Map(), usedAgainst:new Map(), sites:[],
       };
       for (const [i,name] of fields.entries()) entry[name] = data[at+1+i];
-      for (const {edge} of g.rows) {
+      for (const i of g.rows) {
         const hits = data[first+8*(j++)+6];
-        if (hits) (amount ? entry.usedAgainst : entry.amountFrom).set(edge,hits);
+        if (hits) (amount ? entry.usedAgainst : entry.amountFrom).set(peers[i],hits);
       }
-      if (!entry.events) continue;
       for (const i of data.subarray(at+17,at+17+Math.min(entry.events,8))) {
         entry.sites.push({addr:scan.addr[i],flags:scan.flags[i]});
       }
@@ -99,8 +120,7 @@ export function foldAutoShapes(scan) {
     incompleteReason:{value:scan?.incompleteReason || reasons[flags[7]], configurable:true},
   });
   if (scan?.count && !scan.unsupported) {
-    reduce(scan,out,false);
-    reduce(scan,out,true);
+    groupEvents(scan,out);
   }
   native.add(out);
   return out;

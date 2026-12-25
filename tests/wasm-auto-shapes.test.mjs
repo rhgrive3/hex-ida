@@ -56,3 +56,22 @@ test('automatic shape cache retries cancelled and partial worker scans without u
   assert.equal(await read(),a);
   assert.equal(calls,4);
 });
+
+test('REG-SHAPE-TRANSPORT: capture shared identities and addresses once for both reducers', () => {
+  const count = 8300;
+  const rows = f => Array.from({length:count},(_,i)=>f(i));
+  const scan = {
+    count, addr:rows(i=>BigInt(i%7)), disp:rows(i=>4*(i%4100)), amtDisp:rows(i=>i%3),
+    flags:rows(i=>i%5 ? 1 : 2), amtKind:rows(i=>i%4), size:rows(()=>4),
+    baseIdentity:rows(i=>i%3 ? 1n : 'a'), amtBaseIdentity:rows(i=>i%2 ? 'b' : null),
+  };
+  const expected = foldShapes(scan);
+  let reads = 0;
+  for (const key of ['baseIdentity','amtBaseIdentity']) {
+    scan[key] = new Proxy(scan[key],{get(array,k){ if (k!=='length') ++reads; return array[k]; }});
+  }
+  const actual = foldAutoShapes(scan);
+  assert.deepEqual(Array.from(actual),Array.from(expected));
+  assert.equal(reads,count*2);
+  assert.throws(()=>foldAutoShapes({count:200001}),{code:'AUTO_WASM_REQUIRED'});
+});
