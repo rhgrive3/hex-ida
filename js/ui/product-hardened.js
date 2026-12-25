@@ -621,6 +621,14 @@ function claimPlace(app, claim, site) {
   return claim.address != null ? addressText(claim.address) : '';
 }
 
+function operandSpan(operands) {
+  const root = h('span', 'asm-reg');
+  for (const part of String(operands || '').split(/(#?-?0x[0-9a-f]+|#-?\d+)/i)) {
+    if (part) root.append(/^#|^-?0x/i.test(part) ? h('span', 'asm-num', part) : part);
+  }
+  return root;
+}
+
 // The cached listing can show the actual instructions without launching a
 // decompilation per result. Never attach code from a neighbouring function,
 // an unverified location or a stale edited instruction to a finding.
@@ -638,7 +646,7 @@ function findingExcerpt(app, site, lines) {
     }
     if (i === row && data.address !== site.address) return null;
     const line = h('span', 'ui-finding-insn');
-    line.append(h('span', 'asm-addr', addressText(data.address)), h('span', 'asm-mn', data.mnemonic), h('span', 'asm-reg', data.operands));
+    line.append(h('span', 'asm-addr', addressText(data.address)), h('span', 'asm-mn', data.mnemonic), operandSpan(data.operands));
     excerpt.append(line);
   }
   return excerpt;
@@ -826,8 +834,8 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       disposables.push(index);
       host.replaceChildren();
       const n = groups.main.length;
-      s.heading.textContent = n ? text('解析結果 ' + n + '件', n + (n === 1 ? ' finding' : ' findings'))
-        : text('未確認の候補', 'Unverified leads');
+      if (n) s.heading.replaceChildren(text('解析結果', 'Findings') + ' ', h('span', 'ui-result-count', text(n + '件', String(n))));
+      else s.heading.textContent = text('未確認の候補', 'Unverified leads');
       if (n) appendRows(host, groups.main, n <= 12);
       if (result.completeness !== 'complete') host.append(h('p', 'ui-partial-note', partialNote));
       for (const [key, label] of reportSections(text)) {
