@@ -1736,12 +1736,20 @@ export class App {
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
-      Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
-      this.viewer?.setProgram?.(this.program);
+      // REG-AUTO-METADATA (ux-review-51-staged-auto-analysis.test.mjs).
+      // A failed native metadata read must not publish a provisional index.
+      if (!options.autoWasm) {
+        this.programScan=merged;
+        this.programKey=key;
+        this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+        Object.defineProperty(this.program,'__hexAutoWasm',{value:false});
+        this.viewer?.setProgram?.(this.program);
+      }
       await this.recoverRangeAppleMetadata({ signal: controller.signal, autoWasm:options.autoWasm });
       throwIfAborted();
       if (epoch !== this.backend.gen) return null;
+      this.programScan=merged;
+      this.programKey=key;
       this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
       Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
       this.viewer?.setProgram?.(this.program);

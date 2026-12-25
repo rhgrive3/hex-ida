@@ -936,3 +936,22 @@ for (const complete of [false, true]) {
     assert.deepEqual(reads, ['arm64', 'x86_64']);
   });
 }
+
+test('REG-AUTO-METADATA: unavailable native metadata never publishes a provisional program', async () => {
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  for (const shared of [false, true]) {
+    const app = createHarnessApp();
+    app.symbols.functionStartsComplete = true;
+    app.ensureFunctions = async () => app.symbols;
+    app.backend.scanProgram = async regionId => ({ regionId });
+    app.recoverRangeAppleMetadata = async options => {
+      assert.equal(options.autoWasm,true);
+      throw Object.assign(new Error('native metadata unavailable'),{ code:'AUTO_WASM_REQUIRED' });
+    };
+    if (shared) installSharedAppArtifacts(app);
+    const previous = [app.program,app.programScan,app.programKey];
+    await assert.rejects(app.ensureProgram({autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+    assert.deepEqual([app.program,app.programScan,app.programKey],previous);
+    app.v6.dispose();
+  }
+});
