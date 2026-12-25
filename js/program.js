@@ -491,6 +491,11 @@ function transportCount(value, fallback, field) {
 }
 
 export class ProgramIndex {
+  get [Symbol.for('hex.standardStats')]() {
+    return this.statsOf === ProgramIndex.prototype.statsOf &&
+      this.callCountOf === ProgramIndex.prototype.callCountOf &&
+      this._callToOrder === ProgramIndex.prototype._callToOrder;
+  }
   get [Symbol.for('hex.standardRanges')]() {
     return this.functionStartOf === ProgramIndex.prototype.functionStartOf &&
       this.functionRange === ProgramIndex.prototype.functionRange &&
@@ -1620,6 +1625,7 @@ export class ProgramIndex {
     const targetAddr = toBigIntAddr(target);
     if (targetAddr == null) return 0;
     const order = this._callToOrder();
+    if (order[nativeIndex]) return order[nativeIndex].state.targetCounts(order).get(targetAddr) ?? 0;
     const lo = lowerBound(this.callTo, order, targetAddr);
     if (lo >= order.length || this.callTo[order[lo]] !== targetAddr) return 0;
     return upperBound(this.callTo, order, targetAddr) - lo;
@@ -1647,13 +1653,13 @@ export class ProgramIndex {
       return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason);
     }
     const order = this._refToOrder(), seen = new Map();
-    let i = lowerBound(this.refTo, order, targetAddr), queryLimited = false;
     const spanBig = typeof span === 'bigint' ? span : (Number.isSafeInteger(span) ? BigInt(span) : 1n);
     const hi = targetAddr + (spanBig > 0n ? spanBig : 1n);
     if (this[nativeIndex]) {
-      const { rows, limited } = this[nativeIndex].referenceGroups(this,order,i,hi,limit,includeSites === true);
+      const { rows, limited } = this[nativeIndex].referenceGroups(this,order,targetAddr,hi,limit,includeSites === true);
       return completeness(rows, this.refsCapped, 'refs', limited, this.queryIncompleteReason);
     }
+    let i = lowerBound(this.refTo, order, targetAddr), queryLimited = false;
     for (; i < order.length; i++) {
       const k = order[i];
       if (this.refTo[k] >= hi) break;

@@ -1,3 +1,4 @@
+#include "auto_kind_counts.hpp"
 #include "auto_math.hpp"
 #include "../targets/arm64_decode.hpp"
 
@@ -948,7 +949,68 @@ bool unshown(U* p,U words,U n,U m,U ids) {
 // REG-AUTO-INDEX (wasm-auto-structure.test.mjs). A stable permutation
 // retains input order for equal 64-bit targets across transport windows.
 struct AddressRow { V address; U index, first; };
+// REG-INDEX-TRAFFIC. The input column stays immutable. Only a compact
+// permutation crosses back to the host. LSD passes preserve equal keys.
+bool addressPermutation(U* p,U words,U n,U split,U flags) {
+  if (!n || words!=2ull+4ull*n) return false;
+  const auto* keys=reinterpret_cast<const V*>(p+2);
+  U* order=p+2+2*n;
+  if (flags==4) {
+    if (!split || split>=n) return false;
+    U i=0,j=split;
+    while (i<split && j<n) {
+      const U k=i+j-split;
+      order[k]=keys[j]<keys[i] ? j++ : i++;
+    }
+    p[0]=i; p[1]=j-split;
+    return true;
+  }
+  if (split) return false;
+  U* temp=order+n;
+  V varying=0;
+  for (U i=0;i<n;++i) {
+    order[i]=i;
+    varying|=keys[0]^keys[i];
+  }
+  for (U shift=0;shift<64;shift+=8) {
+    if (!((varying>>shift)&255)) continue;
+    U start[256]={};
+    auto digit=[&](U i){ return U(keys[i]>>shift)&255; };
+    for (U i=0;i<n;++i) ++start[digit(i)];
+    U sum=0;
+    for (U& slot:start) {
+      const U count=slot;
+      slot=sum;
+      sum+=count;
+    }
+    for (U i=0;i<n;++i) temp[start[digit(order[i])]++]=order[i];
+    U* swap=temp; temp=order; order=swap;
+  }
+  if (order!=p+2+2*n) for (U i=0;i<n;++i) temp[i]=order[i];
+  return true;
+}
+
+// Emit only complete runs. 'carry' counts identical keys on preceding
+// pages. One lookahead key disambiguates a split at the page boundary.
+bool addressRuns(U* p,U words,U n,U carry,U last) {
+  if (!n || last>1 || words!=4ull+4ull*n || carry>0xffffffffu-n) return false;
+  const auto* keys=reinterpret_cast<const V*>(p+2);
+  U* out=p+4+2*n;
+  U used=0;
+  for (U i=0;i<n;++i) {
+    ++carry;
+    if ((last && i+1==n) || keys[i]!=keys[i+1]) {
+      out[used++]=i;
+      out[used++]=carry;
+      carry=0;
+    }
+  }
+  p[0]=used; p[1]=carry;
+  return true;
+}
+
 bool addressOrder(U* p,U words,U n,U split,U flags) {
+  if (flags==3 || flags==4) return addressPermutation(p,words,n,split,flags);
   if (!n || words!=2ull+8ull*n || (flags ? split>1 : split>=n) || flags>2) return false;
   auto* rows=reinterpret_cast<AddressRow*>(p+2);
   auto* temp=rows+n;
@@ -1070,10 +1132,11 @@ bool findOwner(U* p,U words,U n,U m,U flags) {
 // REG-OWNER-PAGES. Work backwards over disjoint extent windows. Each
 // request advances past its nearest start only once. Older starts must
 // have an explicit enclosing extent, even in another transfer window.
-bool ownerPages(U* p,U words,U n,U count,U m) {
-  if (!n || !count || n>32768 || count>65536 || m>65536 ||
+bool ownerPages(U* p,U words,U n,U count,U m,bool resident) {
+  if (!n || !count || n>32768 || count>(resident ? 209715u : 65536u) || m>65536 ||
       words!=4ull*n+10ull*count+6ull*m) return false;
-  const auto* rows=reinterpret_cast<const Extent*>(p+4*n);
+  const auto* rows=reinterpret_cast<const Extent*>(resident ? p : p+4*n);
+  if (resident) p+=10*count+6*m;
   const auto* regions=reinterpret_cast<const Band*>(rows+count);
   for (U i=0;i<n;++i,p+=4) {
     if (p[2]>3) return false;
@@ -1132,10 +1195,7 @@ bool objcStubs(U* p,U words,U n,U units) {
 bool countKinds(U* p,U words,U n) {
   if (words!=30+(uint64_t(n)+3)/4) return false;
   const auto* bytes=reinterpret_cast<const uint8_t*>(p+30);
-  for (U i=0;i<n;++i) if (bytes[i]<27) ++p[bytes[i]];
-  p[27]+=n;
-  p[28]=p[6]+p[7]+p[10]+p[11];
-  p[29]=p[14]+p[15];
+  hex::analysis::addKindCounts(p,bytes,n);
   return true;
 }
 
@@ -1144,7 +1204,7 @@ bool countKinds(U* p,U words,U n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || (op==28 && (flags==3 || flags==4)) ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());
@@ -1179,7 +1239,9 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 28: ok=addressOrder(ptr,words,n,m,flags); break;
     case 29: ok=searchPage(ptr,words,n,flags); break;
     case 30: ok=extents(ptr,words,n,m,flags); break;
-    case 38: ok=ownerPages(ptr,words,n,m,flags); break;
+    case 38:
+    case 39: ok=ownerPages(ptr,words,n,m,flags,op==39); break;
+    case 40: ok=addressRuns(ptr,words,n,m,flags); break;
     case 31: ok=findOwner(ptr,words,n,m,flags); break;
     case 32: ok=objcStubs(ptr,words,n,m); break;
     case 33: ok=countKinds(ptr,words,n); break;

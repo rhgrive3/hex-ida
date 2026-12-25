@@ -226,12 +226,17 @@ test('REG-REF-SITES native admission preserves first encounter, unknown sites, t
   const p=new ProgramIndex({refFrom,refTo:new BigUint64Array(n).fill(9n),
     refKind:Uint8Array.from({length:n},(_,i)=>i%3)},sym);
   const {program}=autoIndices(p,sym);
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const before=getWasmCallCount('auto_structure.29');
   for(const limit of [0,2,4]) {
     const actual=program.functionsReferencing(9n,1n,limit,true);
     const manual=p.functionsReferencing(9n,1n,limit,true);
     assert.deepEqual(actual,manual);
     assert.equal(actual.queryLimited,manual.queryLimited);
   }
+  assert.deepEqual(program.functionsReferencing(8n),p.functionsReferencing(8n));
+  assert.equal(getWasmCallCount('auto_structure.29'),before);
+  assert.deepEqual(program.functionsReferencing(8n,2n),p.functionsReferencing(8n,2n));
 });
 
 test('REG-OWNER-PAGES: older explicit owners, unknown gaps and exact starts survive page splits',async()=>{
@@ -250,4 +255,62 @@ test('REG-OWNER-PAGES: older explicit owners, unknown gaps and exact starts surv
   const expected=input.map(site=>source.functionStartOf(site));
   const actual=program[Symbol.for('hex.autoIndex')].ownersFor(program,sites);
   assert.deepEqual(actual,sites.map((_,i)=>expected[i%expected.length]));
+});
+
+test('REG-INDEX-TRAFFIC: stable equal targets across sort and count windows use one native directory', async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const high=0xffffffffffffffffn, to=new BigUint64Array(524292).fill(origin);
+  to[0]=high; to[524287]=0n; to[524288]=high; to[524289]=1n;
+  const sym=new SymbolIndex({funcs:BigUint64Array.of(origin)});
+  const source=new ProgramIndex({callTo:to,callFrom:new BigUint64Array(to.length)},sym,null);
+  const {program}=autoIndices(source,sym), order=program._callToOrder();
+  assert.deepEqual([...order.slice(0,4)],[524287,524289,1,2]);
+  assert.deepEqual([...order.slice(-5)],[524286,524290,524291,0,524288]);
+  const before=getWasmCallCount('auto_structure.29');
+  const targets=[origin,high,0n,1n,2n];
+  assert.deepEqual(targets.map(k=>program.callCountOf(k)),[524288,2,1,1,0]);
+  assert.equal(getWasmCallCount('auto_structure.29'),before);
+  const index=program[Symbol.for('hex.autoIndex')];
+  assert.deepEqual([...index.callCounts(program,targets)],[524288,2,1,1,0]);
+  program.callCountOf=()=>12;
+  assert.equal(index.callCounts(program,targets),null);
+});
+
+test('REG-OWNER-RESIDENT: shared reset, replacing extents and forced JS preserve engine isolation',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const funcs=BigUint64Array.from({length:4096},(_,i)=>origin+16n*BigInt(i));
+  const sym=new SymbolIndex({funcs});
+  const {program,symbols}=autoIndices(new ProgramIndex({},sym,null),sym);
+  const before=getWasmCallCount('auto_structure.39');
+  const site=origin+8n;
+  assert.equal(symbols.functionStartAt(site),origin);
+  const ex=getHexEngineExports(),ptr=ex.hex_engine_scratch_alloc(262144);
+  try {
+    assert.ok(ptr);
+    new Uint8Array(ex.memory.buffer,ptr,262144).fill(255);
+  } finally { ex.hex_engine_scratch_reset(); }
+  assert.deepEqual(program[Symbol.for('hex.autoIndex')].ownersFor(program,Array(256).fill(site)),Array(256).fill(origin));
+  assert.equal(getWasmCallCount('auto_structure.39')-before,2);
+  sym.funcEnds=new BigUint64Array(funcs.length);
+  sym.funcEnds[0]=origin+4n;
+  assert.equal(symbols.functionStartAt(site),null);
+  const saved=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>symbols.functionStartAt(site),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (saved==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=saved;
+  }
+  for (const [op,n,m,flags] of [[28,1,0,4],[39,1,0xffffffff,1],[40,1,0xffffffff,1]]) {
+    const ptr=ex.hex_engine_scratch_alloc(32);
+    try { assert.equal(ex.hex_auto_structure(ptr,op===28 ? 24 : 32,op,n,m,flags),-1); }
+    finally { ex.hex_engine_scratch_reset(); }
+  }
 });

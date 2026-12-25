@@ -1,6 +1,6 @@
 // @ts-check
 import { getEngineMode } from '../core/hex-engine-bridge.js';
-import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { autoWasmRequired, queryOwnerTable, requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return requireAutoBatch('auto_structure.' + op, 'hex_auto_structure', input.byteLength, (run, memory, ptr) => {
@@ -853,7 +853,7 @@ export function autoIndices(program, symbols) {
   function wrap(source) {
     if (!source?.[Symbol.for('hex.indexType')] || source[nativeIndex]) return source;
     const index = Object.create(source);
-    const state = { ownersFor, referenceGroups, rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
+    const state = { callCounts, targetCounts, ownersFor, referenceGroups, rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
       directories: new WeakMap(), exact: new WeakMap(), generation: source.gen };
     Object.defineProperty(index, nativeIndex, { value: state });
     return index;
@@ -871,70 +871,116 @@ export function autoIndices(program, symbols) {
   return { program: scoped, symbols: sym };
 }
 
-// Exact-name and start queries are made for every function and reference.
-// Wasm selects the rightmost row at duplicate keys. Store only the returned
-// row handles, so current provider names and user edits remain observable.
+// REG-INDEX-TRAFFIC. Wasm emits (last row, count) once per distinct
+// target. Keep the ordered handles on this query's scoped index only.
+function visitRuns(values, visit) {
+  const width=262143;
+  let carry=0;
+  for (let base=0;base<values.length;base+=width) {
+    const n=Math.min(width,values.length-base), last=base+n===values.length;
+    const keys=values instanceof BigUint64Array ? values.subarray(base,base+n+Number(!last))
+      : BigUint64Array.from(values.slice(base,base+n+Number(!last)));
+    const size=16+16*n;
+    const runs=requireAutoBatch('auto_structure.40','hex_auto_structure',size,(run,memory,ptr)=>{
+      new BigUint64Array(memory,ptr+8,n+1).set(keys);
+      if (run(ptr,size,40,n,carry,+last)) return null;
+      const header=new Uint32Array(memory,ptr,2);
+      if (header[0]>2*n || (header[0]&1) || header[1]>base+n || (last && header[1])) return null;
+      carry=header[1];
+      return new Uint32Array(memory,ptr+16+8*n,header[0]).slice();
+    });
+    for (let i=0;i<runs.length;i+=2) {
+      const end=runs[i], count=runs[i+1];
+      if (end>=n || !count || count>base+end+1) autoWasmRequired('auto_structure.40','hex_auto_structure');
+      visit(keys[end],base+end,count);
+    }
+  }
+}
+
 function exactRows(values) {
   let index=this.exact.get(values);
   if (index) return index;
   index=new Map();
-  for (let first=0;first<values.length;first+=32768) {
-    const n=Math.min(values.length-first,32768), input=new Uint32Array(2+8*n);
-    const keys=new BigUint64Array(input.buffer);
-    keys[0]=values[first+n] ?? 0n;
-    for (let i=0;i<n;++i) keys[1+2*i]=values[first+i];
-    const selected=call(input,28,n,+(first+n===values.length),2,2+4*n);
-    for (let i=0;i<n;++i) if (selected[5+4*i]) index.set(keys[1+2*i],first+i);
-  }
+  visitRuns(values,(key,end)=>index.set(key,end));
   this.exact.set(values,index);
   return index;
 }
 
+function targetCounts(order) {
+  if (getEngineMode()==='js') autoWasmRequired('auto_structure.40','hex_auto_structure');
+  const lookup=order[nativeIndex];
+  if (!lookup.counts) {
+    const counts=new Map();
+    visitRuns(lookup.keys,(key,end,count)=>counts.set(key,count));
+    lookup.counts=counts;
+  }
+  return lookup.counts;
+}
+
+function callCounts(program,targets) {
+  if (!program[Symbol.for('hex.standardStats')]) return null;
+  const order=program._callToOrder();
+  if (!order[nativeIndex]) return null;
+  const counts=targetCounts(order);
+  return Uint32Array.from(targets,key=>counts.get(key) ?? 0);
+}
+
+// The merge selector indexes the two *current* windows. Resolve it back
+// to the original row before either window advances.
+function permutation(left,right=null) {
+  const n=left.length+(right?.length ?? 0), size=8+16*n;
+  return requireAutoBatch('auto_structure.28','hex_auto_structure',size,(run,memory,ptr)=>{
+    const keys=new BigUint64Array(memory,ptr+8,n);
+    keys.set(left);
+    if (right) keys.set(right,left.length);
+    if (run(ptr,size,28,n,right ? left.length : 0,right ? 4 : 3)) return null;
+    const [a,b]=right ? new Uint32Array(memory,ptr,2) : [n,0];
+    if (!(a+b) || a>left.length || b>(right?.length ?? 0)) return null;
+    return {a,b,ids:new Uint32Array(memory,ptr+8+8*n,a+b).slice()};
+  });
+}
+
 function addressOrder(values) {
-  const width = 65536;
-  let runs = [];
-  for (let base = 0; base < values.length; base += width) {
-    const n = Math.min(width, values.length - base);
-    const input = new Uint32Array(2 + 8*n);
-    const va = new BigUint64Array(input.buffer, 8);
-    for (let i = 0; i < n; ++i) {
-      va[2*i] = values[base+i];
-      input[4+4*i] = base+i;
+  const source=values instanceof BigUint64Array ? values : BigUint64Array.from(values);
+  const width=524287;
+  let runs=[];
+  for (let base=0;base<source.length;base+=width) {
+    const {ids}=permutation(source.subarray(base,base+width));
+    const keys=new BigUint64Array(ids.length), order=new Int32Array(ids.buffer);
+    for (let i=0;i<ids.length;++i) {
+      if (ids[i]>=ids.length) autoWasmRequired('auto_structure.28','hex_auto_structure');
+      order[i]=base+ids[i];
+      keys[i]=source[order[i]];
     }
-    runs.push(call(input,28,n,0,0,2+4*n).subarray(2));
+    runs.push({keys,order});
   }
-  while (runs.length > 1) {
-    const next = [];
-    for (let k = 0; k < runs.length; k+=2) {
-      if (k+1 === runs.length) { next.push(runs[k]); break; }
-      const a = runs[k], b = runs[k+1], result = new Uint32Array(a.length+b.length);
-      let i = 0, j = 0;
-      while (i < a.length && j < b.length) {
-        const left = a.subarray(i,i+2*width), right = b.subarray(j,j+2*width);
-        const n = (left.length + right.length)/4;
-        const input = new Uint32Array(2+8*n);
-        input.set(left,2);
-        input.set(right,2+left.length);
-        const out = call(input,28,n,left.length/4);
-        if (!(out[0]+out[1]) || 4*out[0]>left.length || 4*out[1]>right.length)
-          autoWasmRequired('auto_structure.28','hex_auto_structure');
-        result.set(out.subarray(2+4*n,2+4*(n+out[0]+out[1])),i+j);
-        i += 4*out[0];
-        j += 4*out[1];
+  while (runs.length>1) {
+    const next=[];
+    for (let k=0;k<runs.length;k+=2) {
+      if (k+1===runs.length) { next.push(runs[k]); break; }
+      const l=runs[k],r=runs[k+1],length=l.order.length+r.order.length;
+      const order=new Int32Array(length),keys=new BigUint64Array(length);
+      let i=0,j=0;
+      while (i<l.order.length && j<r.order.length) {
+        const left=l.keys.subarray(i,i+131072),right=r.keys.subarray(j,j+131072);
+        const {a,b,ids}=permutation(left,right);
+        for (let t=0;t<ids.length;++t) {
+          const id=ids[t], pos=i+j+t;
+          if (id>=left.length+right.length) autoWasmRequired('auto_structure.28','hex_auto_structure');
+          order[pos]=id<left.length ? l.order[i+id] : r.order[j+id-left.length];
+          keys[pos]=source[order[pos]];
+        }
+        i+=a; j+=b;
       }
-      result.set(a.subarray(i),i+j);
-      result.set(b.subarray(j),i+j);
-      next.push(result);
+      const tail=i===l.order.length ? r : l, offset=tail===r ? j : i;
+      order.set(tail.order.subarray(offset),i+j);
+      keys.set(tail.keys.subarray(offset),i+j);
+      next.push({keys,order});
     }
-    runs = next;
+    runs=next;
   }
-  const order = new Int32Array(values.length), keys = new BigUint64Array(values.length);
-  const rows = runs[0], va = rows && new BigUint64Array(rows.buffer,rows.byteOffset);
-  for (let i=0; i<values.length; ++i) {
-    order[i] = rows[4*i+2];
-    keys[i] = va[2*i];
-  }
-  Object.defineProperty(order,nativeIndex,{value:{ keys, state:this }});
+  const {order,keys}=runs[0] ?? {order:new Int32Array(),keys:new BigUint64Array()};
+  Object.defineProperty(order,nativeIndex,{value:{keys,state:this}});
   return order;
 }
 
@@ -1042,11 +1088,24 @@ function extents(sym) {
   return this.table={rows,values:new BigUint64Array(rows.buffer),data};
 }
 
+function fitsOwnerTable({rows,data}) {
+  return rows.length>=40960 && rows.byteLength+data.byteLength+32768*16<=8388608;
+}
+
 function owner(sym, addr, estimate) {
   if (addr>0xffffffffffffffffn) return null;
   if (getEngineMode()==='js') autoWasmRequired('auto_structure.31','hex_auto_structure');
   const exact=this.exactRows(sym.funcs).get(addr);
   if (exact!=null) return estimate ? addr : {start:addr,end:sym._functionEnd(exact),index:exact};
+  if (estimate && sym.funcs.length>=4096) {
+    const table=this.extents(sym);
+    if (fitsOwnerTable(table)) {
+      const request=new Uint32Array(4), va=new BigUint64Array(request.buffer);
+      va[0]=addr;
+      queryOwnerTable(table,request);
+      return request[2]===2 ? va[0] : null;
+    }
+  }
   let stop=this.bound(sym.funcs,addr,true);
   if (!stop) return null;
   const {rows,values,data}=this.extents(sym);
@@ -1071,48 +1130,38 @@ function owner(sym, addr, estimate) {
 }
 
 function messages(program,order,stubs,addresses) {
-  const keys=order[nativeIndex].keys;
-  for (let base=0;base<keys.length;base+=32768) {
-    const n=Math.min(keys.length-base,32768);
-    const input=new Uint32Array(2+8*n);
-    const values=new BigUint64Array(input.buffer);
-    values[0]=keys[base-1] ?? 0n;
-    for (let i=0;i<n;++i) values[1+i*2]=keys[base+i];
-    const out=call(input,28,n,+(base===0),1,2+4*n);
-    let names=[],targets=[],units=0;
-    function flush() {
-      if (!names.length) return;
-      const count=names.length, words=new Uint32Array(2*count+Math.ceil(units/2));
-      const chars=new Uint16Array(words.buffer,count*8);
-      let pos=0;
-      for (let i=0;i<count;++i) {
-        words[2*i]=pos;
-        words[2*i+1]=names[i].length;
-        for (let j=0;j<names[i].length;++j) chars[pos++]=names[i].charCodeAt(j);
-      }
-      const found=call(words,32,count,units,0,2*count);
-      for (let i=0;i<count;++i) {
-        const offset=found[2*i];
-        if (offset===1) addresses.add(targets[i]);
-        else if (offset) {
-          const key=names[i].slice(offset);
-          if (!stubs.has(key)) stubs.set(key,[]);
-          stubs.get(key).push(targets[i]);
-        }
-      }
-      names=[]; targets=[]; units=0;
+  let names=[],targets=[],units=0;
+  function flush() {
+    if (!names.length) return;
+    const count=names.length, words=new Uint32Array(2*count+Math.ceil(units/2));
+    const chars=new Uint16Array(words.buffer,count*8);
+    let pos=0;
+    for (let i=0;i<count;++i) {
+      words[2*i]=pos;
+      words[2*i+1]=names[i].length;
+      for (let j=0;j<names[i].length;++j) chars[pos++]=names[i].charCodeAt(j);
     }
-    for (let i=0;i<n;++i) {
-      if (!out[5+4*i]) continue;
-      const addr=keys[base+i], name=program.symbols.nameAt(addr);
-      if (!name) continue;
-      const text=String(name);
-      if (text.length>1048576) autoWasmRequired('auto_structure.32','hex_auto_structure');
-      if (units+text.length>1048576) flush();
-      targets.push(addr); names.push(text); units+=text.length;
+    const found=call(words,32,count,units,0,2*count);
+    for (let i=0;i<count;++i) {
+      const offset=found[2*i];
+      if (offset===1) addresses.add(targets[i]);
+      else if (offset) {
+        const key=names[i].slice(offset);
+        if (!stubs.has(key)) stubs.set(key,[]);
+        stubs.get(key).push(targets[i]);
+      }
     }
-    flush();
+    names=[]; targets=[]; units=0;
   }
+  for (const addr of targetCounts(order).keys()) {
+    const name=program.symbols.nameAt(addr);
+    if (!name) continue;
+    const text=String(name);
+    if (text.length>1048576) autoWasmRequired('auto_structure.32','hex_auto_structure');
+    if (units+text.length>1048576) flush();
+    targets.push(addr); names.push(text); units+=text.length;
+  }
+  flush();
 }
 
 function countKinds(source,first,last,stats) {
@@ -1124,6 +1173,10 @@ function countKinds(source,first,last,stats) {
     new Uint8Array(input.buffer,120).set(source.subarray(i,i+n));
     counts=call(input,33,n,0,0,30);
   }
+  return readKindCounts(counts,stats);
+}
+
+export function readKindCounts(counts,stats) {
   const names=['other',null,'adrp','movimm',null,'arith','mul','div','logic','shift','farith','fmul','fconv','simd',
     'load','store','cmp','condbr','branch','call','indcall','ret','csel','atomic',null,'trap',null,'total','numeric','memory'];
   for (let i=0;i<names.length;++i) if (names[i]) stats[names[i]]=counts[i];
@@ -1195,8 +1248,30 @@ function rangePage(program, nodes, first, count) {
 
 // REG-REF-SITES (wasm-auto-structure.test.mjs). Only the output objects
 // and the provider's address handles survive this query.
-function referenceGroups(program, order, first, hi, limit, sites) {
-  const stop = this.bound(order[nativeIndex].keys, hi);
+function referenceGroups(program, order, target, hi, limit, sites) {
+  const lookup=order[nativeIndex];
+  let first,stop;
+  // REG-INDEX-TRAFFIC. autoStringsByFunction used to send two directory
+  // paths per string. Reuse the native run handles for one-byte ranges.
+  if (hi===target+1n && order.length<=1048576) {
+    if (getEngineMode()==='js') autoWasmRequired('auto_structure.40','hex_auto_structure');
+    if (!lookup.starts) {
+      const starts=new Map(), lengths=new Uint32Array(order.length);
+      visitRuns(lookup.keys,(key,end,count)=>{
+        const start=end+1-count;
+        starts.set(key,start);
+        lengths[start]=count;
+      });
+      lookup.starts=starts;
+      lookup.lengths=lengths;
+    }
+    first=lookup.starts.get(target);
+    if (first==null) return {rows:[],limited:false};
+    stop=first+lookup.lengths[first];
+  } else {
+    first=this.bound(lookup.keys,target);
+    stop=this.bound(lookup.keys,hi);
+  }
   if (stop <= first || !limit) return { rows:[], limited:stop>first };
   const records = [];
   for (let i=first; i<stop; ++i) {
@@ -1247,7 +1322,9 @@ function ownersFor(program, sites) {
   const sym=program.symbols, standard=Symbol.for('hex.standardRanges');
   if (!program[standard] || !sym?.[standard] || !sym[nativeIndex] ||
       sites.length<256 || !sym.funcs.length) return null;
-  const {rows,data}=sym[nativeIndex].extents(sym);
+  const table=sym[nativeIndex].extents(sym);
+  const {rows,data}=table;
+  const resident=fitsOwnerTable(table);
   const out=new Array(sites.length).fill(null);
   for (let base=0; base<sites.length; base+=32768) {
     const n=Math.min(32768,sites.length-base);
@@ -1257,16 +1334,19 @@ function ownersFor(program, sites) {
       if (typeof addr==='bigint' && addr>=0n && addr<=0xffffffffffffffffn) va[i*2]=addr;
       else state[4*i+2]=3;
     }
-    // 49152 extents, 32768 requests and 65536 region bands fit 4 MiB.
-    const width=Math.min(49152,sym.funcs.length);
-    const packet=new Uint32Array(state.length+width*10+data.length);
-    for (let end=sym.funcs.length;end>0;end-=width) {
-      const count=Math.min(width,end), start=end-count;
-      packet.set(state);
-      packet.set(rows.subarray(start*10,end*10),state.length);
-      packet.set(data,state.length+count*10);
-      state.set(call(packet.subarray(0,state.length+count*10+data.length),38,
-        n,count,sym.functionRegions.length,state.length));
+    if (resident) queryOwnerTable(table,state);
+    else {
+      // 49152 extents, 32768 requests and 65536 region bands fit 4 MiB.
+      const width=Math.min(49152,sym.funcs.length);
+      const packet=new Uint32Array(state.length+width*10+data.length);
+      for (let end=sym.funcs.length;end>0;end-=width) {
+        const count=Math.min(width,end), start=end-count;
+        packet.set(state);
+        packet.set(rows.subarray(start*10,end*10),state.length);
+        packet.set(data,state.length+count*10);
+        state.set(call(packet.subarray(0,state.length+count*10+data.length),38,
+          n,count,sym.functionRegions.length,state.length));
+      }
     }
     for (let i=0;i<n;++i) if (state[4*i+2]===2) out[base+i]=va[i*2];
   }

@@ -1,5 +1,5 @@
 // @ts-check
-import { getHexEngineExports } from './hex-engine-wasm.js';
+import { getHexEngineExports, getHexEngineWasmModule } from './hex-engine-wasm.js';
 import { getEngineMode, recordFallback, recordWasmCall } from './hex-engine-bridge.js';
 import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 
@@ -50,4 +50,48 @@ export function autoWasmRequired(domain, operation) {
   throw Object.assign(new Error(`自動解析に必要な WASM 処理を実行できません（${domain}）`), {
     code: 'AUTO_WASM_REQUIRED', domain, operation,
   });
+}
+
+// REG-OWNER-RESIDENT. A single private instance of the validated module
+// holds the last immutable extent table. Other analyses can reset shared
+// scratch between queries. Never retain the table object or a caller view.
+let ownerTables=new WeakMap();
+export function queryOwnerTable(table, requests) {
+  const domain='auto_structure.39', name='hex_auto_structure';
+  if (getEngineMode()==='js') autoWasmRequired(domain,name);
+  const {rows,data}=table;
+  const offset=rows.byteLength+data.byteLength, size=offset+requests.byteLength;
+  if (!requests.length || requests.length%4 || rows.length%10 || data.length%6 ||
+      size>8388608) autoWasmRequired(domain,name);
+  try {
+    const engine=getHexEngineExports(), module=getHexEngineWasmModule();
+    if (!engine || isRetiredEngine(engine) || !module || typeof engine[name]!=='function')
+      autoWasmRequired(domain,name);
+    let resident=ownerTables.get(table);
+    const upload=!resident || resident.engine!==engine || resident.module!==module;
+    if (upload) {
+      const ex=/** @type {any} */ (new WebAssembly.Instance(module).exports);
+      if (ex.hex_engine_init()!==0) autoWasmRequired(domain,name);
+      const ptr=ex.hex_engine_scratch_alloc(8388608)>>>0;
+      if (!ptr || ptr+8388608>ex.memory.buffer.byteLength) autoWasmRequired(domain,name);
+      resident={engine,module,ex,ptr};
+    }
+    const {ex,ptr}=resident;
+    const buffer=ex.memory.buffer;
+    if (upload) {
+      new Uint32Array(buffer,ptr,rows.length).set(rows);
+      new Uint32Array(buffer,ptr+rows.byteLength,data.length).set(data);
+      ownerTables=new WeakMap([[table,resident]]);
+    }
+    const page=new Uint32Array(buffer,ptr+offset,requests.length);
+    page.set(requests);
+    if (ex[name](ptr,size,39,requests.length/4,rows.length/10,data.length/6)!==0)
+      autoWasmRequired(domain,name);
+    requests.set(page);
+    recordWasmCall(domain);
+  } catch (error) {
+    ownerTables.delete(table);
+    recordFallback(domain+':invalid_query',error);
+    autoWasmRequired(domain,name);
+  }
 }
