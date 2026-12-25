@@ -527,12 +527,16 @@
 .product-ui-ready .sheet-body :is(.field, .chips, .blk, .sec-title, .detail-grid, .search-status) { padding-inline: 0; }
 .product-ui-ready .sheet-body > .doc-list { padding-inline-start: 1.25em; }
 .product-ui-ready .sheet-body :is(.doc-note, .doc-code) { margin-inline: 0; }
-.product-ui-ready .sheet-body .list:not(:empty) { border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); }
-.product-ui-ready .sheet-body .list li { padding: 10px 12px; border-color: var(--ui-border); }
+/* The code beside an inspector stays readable. */
+.backdrop:has(+ .sheet-inspector) { opacity: .45; }
+/* A sheet is already a surface: its lists are ruled, not boxed again. */
+.product-ui-ready .sheet-body .list { margin-inline: -8px; border: 0; border-radius: 0; background: none; }
+.product-ui-ready .sheet-body .list li { padding: 10px 8px; border-color: var(--ui-border); }
 .product-ui-ready .sheet-body .list li:last-child { border-bottom: none; }
 .product-ui-ready .sheet-body .list li.tappable { font-weight: 600; }
 .product-ui-ready .sheet-body .list .sub { font-size: var(--ui-font-sm); font-weight: 400; color: var(--ui-text-muted); }
-.product-ui-ready .sheet-body .list .grp { font-size: var(--ui-font-xs); color: var(--ui-text-muted); background: var(--ui-surface-2); }
+.product-ui-ready .sheet-body .list .grp { font-size: var(--ui-font-xs); color: var(--ui-text-muted); background: none; }
+.product-ui-ready .sheet-body .list .grp { padding-top: 22px; font-weight: 600; letter-spacing: .04em; }
 .product-ui-ready :is(.sheet, .hex-popover, .hex-modal, .dialog) :is(input:not([type=checkbox], [type=radio], [type=range], [type=file]), select, textarea) {
   min-width: 0;
   max-width: 100%;
@@ -955,7 +959,7 @@
   min-height: 40px; border-radius: 6px; padding-inline: 10px; font: inherit; max-width: 100%;
 }
 @media (min-width: 900px) {
-  .product-ui-ready .sheet.sheet-inspector { inset: 0 0 0 auto; transform: none; width: clamp(420px,39vw,560px); height: 100dvh; max-height: 100dvh; border-radius: 0; }
+  .product-ui-ready .sheet.sheet-inspector:not(.sheet-form, .sheet-debugger, .full, .wide) { inset: 0 0 0 auto; transform: none; width: clamp(420px,39vw,560px); height: 100dvh; max-height: 100dvh; border-radius: 0; }
   .product-ui-ready .sheet.sheet-form { width: min(480px,92vw); }
   .product-ui-ready .sheet.sheet-debugger { width: min(1120px,95vw); }
   .product-ui-ready .debug-state { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }

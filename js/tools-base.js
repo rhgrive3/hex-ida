@@ -852,7 +852,7 @@ function showGraphHelp(kind) {
 
 export async function showTypes(app, addr) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('引数・戻り値・変数', 'Arguments, Return & Variables'));
+  const sheet = new Sheet(pick('引数・戻り値・変数', 'Arguments, Return & Variables'), { size: 'inspector' });
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
@@ -947,7 +947,7 @@ function pickType(app, funcAddr, key, current, onDone) {
 
 export async function showStructRecover(app, addr) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover Struct'));
+  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover Struct'), { size: 'inspector' });
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
@@ -1010,7 +1010,7 @@ function visitSavedMembers(members, visit) {
 }
 
 export function showStructs(app) {
-  const sheet = new Sheet('構造体');
+  const sheet = new Sheet('構造体', { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
     '自分で作った型の一覧です。関数の画面から「構造体を組み立てる」で作れます。'));
 
@@ -1102,7 +1102,7 @@ function showStructDetail(app, s, onChange) {
    ══════════════════════════════════════════════════════════ */
 
 export function showCxxClasses(app) {
-  const sheet = new Sheet('C++ のクラス');
+  const sheet = new Sheet('C++ のクラス', { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
     'C++ は、クラスごとに「仮想関数の一覧表（vtable）」と「型の名札（RTTI）」を\n' +
     'バイナリの中に残します。ここからクラス名と、その持ちものが分かります。'));
@@ -1198,7 +1198,7 @@ async function showVtable(app, cls) {
 export async function showLinkage(app) {
   const snap = captureAppEpoch(app);
   const controller = new AbortController();
-  const sheet = new Sheet(pick('外部API', 'External Linkage'), { onClose:() => controller.abort('linkage-sheet-closed') });
+  const sheet = new Sheet(pick('外部API', 'External Linkage'), { size: 'inspector', onClose:() => controller.abort('linkage-sheet-closed') });
   sheet.body.append(el('div', 'hint',
     'アプリ単体では画面も出せません。iOS が用意したライブラリを借りて動いています。\n' +
     '何を借りているかを見るだけで、アプリが何をするものかが半分わかります。'));
@@ -1294,7 +1294,7 @@ export async function showLinkage(app) {
 
 export async function showGlobals(app) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'));
+  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'), { size: 'inspector' });
   const status = el('div', 'hint', pick('参照関係を調べています…', 'Scanning references…'));
   sheet.body.append(status);
   await app.ensureProgram().catch(() => null);

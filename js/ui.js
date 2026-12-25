@@ -73,7 +73,7 @@ export class Sheet {
     this.backdrop = el('div', 'backdrop' + (dim === 'light' ? ' light' : ''));
     this.root = el('div', 'sheet' +
       (anchor === 'bottom' ? ' bottom' : '') +
-      (size === 'full' ? ' full' : size === 'wide' ? ' wide' : ''));
+      (size === 'full' ? ' full' : size === 'wide' ? ' wide' : size === 'inspector' ? ' sheet-inspector' : ''));
     this.root.setAttribute('role', 'dialog');
     this.root.setAttribute('aria-modal', 'true');
     this.root.tabIndex = -1;
@@ -89,6 +89,8 @@ export class Sheet {
       openSheet.park();
     }
     if (this.parent && this.parent.forward) this.parent.destroyForward();
+    /* A sheet opened from an inspector stays beside the code as well. */
+    if (!size && !anchor && this.parent?.root?.classList?.contains?.('sheet-inspector')) this.root.classList.add('sheet-inspector');
     /* 深くなりすぎたら、いちばん古いものから捨てる。 */
     let depth = 0;
     for (let p = this.parent; p; p = p.parent) {

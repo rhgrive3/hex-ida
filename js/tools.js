@@ -242,7 +242,7 @@ export async function showTypes(app, addr, ...args) {
   install(app);
   const route = functionAnalysisUiRoute(app);
   if (route.route === 'unsupported') {
-    const sheet = new Sheet(pick('引数・戻り値・変数', 'Types & variables'));
+    const sheet = new Sheet(pick('引数・戻り値・変数', 'Types & variables'), { size: 'inspector' });
     sheet.body.append(noteBox(pick(
       'このアーキテクチャでは、検証できる型projectionがまだありません。' +
       ' ARM64向けの旧推論を流用して型を作ることはしません。',
@@ -258,6 +258,7 @@ export async function showTypes(app, addr, ...args) {
   const controller = new AbortController();
   let closed = false;
   const sheet = new Sheet(pick('引数・戻り値・変数', 'Types & variables'), {
+    size: 'inspector',
     onClose: () => {
       closed = true;
       controller.abort('types-sheet-closed');
@@ -325,7 +326,7 @@ export async function showStructRecover(app, addr, ...args) {
   install(app);
   const route = functionAnalysisUiRoute(app);
   if (route.route === 'unsupported') {
-    const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'));
+    const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'), { size: 'inspector' });
     sheet.body.append(noteBox(pick(
       'このアーキテクチャでは、構造体復元のtyped query projectionがまだ提供されていません。' +
       ' ARM64向けの旧モデルへ変換して構造体を推測することはしません。',
@@ -335,7 +336,7 @@ export async function showStructRecover(app, addr, ...args) {
   }
   const result = route.route === 'canonical' ? { presentationProjection: { canonical: true, analysisAuthority: 'AnalysisQueryAPI' } } : null;
   if (!isCanonicalPresentation(result)) return base.showStructRecover(app, addr, ...args);
-  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'));
+  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'), { size: 'inspector' });
   sheet.body.append(noteBox(pick(
     'この関数はcanonical Semantic-v2経路で解析されていますが、構造体復元のtyped query projectionはまだ提供されていません。' +
     ' ARM64向けの旧モデルへ変換して構造体を推測することはしません。',
