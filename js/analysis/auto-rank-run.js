@@ -104,6 +104,11 @@ export function autoClassOwners(source, parseAddress) {
 // return unsorted, duplicated VAs. Query the engine's global reference
 // index with one inclusive band, preserving the original row ordinals.
 // The exclusive end may equal 2^64. Never wrap a foreign VA to fit.
+/**
+ * @param {bigint | null} lo
+ * @param {bigint | null} hi
+ * @param {(value: unknown) => bigint | null} parse
+ */
 function rankRegion(rows, lo, hi, parse) {
   if (lo==null || !rows.length) return rows;
   const max=0xffffffffffffffffn;
