@@ -782,7 +782,7 @@
 .product-ui-ready .ui-asm-row .asm-target { color: var(--syntax-flow); }
 .product-ui-ready .viewport .row .c-ops { color: var(--syntax-fg); }
 .product-ui-ready .viewport .row .c-addr { text-align: right; font-variant-numeric: tabular-nums; }
-.product-ui-ready .row .c-addr.jump-entry { font-weight: 650; color: var(--ui-accent-strong); }
+.product-ui-ready .mode-asm .row .c-addr.jump-entry { font-weight: 650; color: var(--ui-accent-strong); }
 .product-ui-ready .ui-code-route .mode-asm .rows > .row { border-bottom: 0; }
 .product-ui-ready .ui-code-route .mode-asm .row.fnstart { box-shadow: inset 3px 0 var(--ui-accent); }
 :root.product-ui-ready.with-notes { --note-h: 0px; }
@@ -939,9 +939,9 @@
 }
 .graph-overview .graph-window { fill: var(--ui-accent-soft); fill-opacity: .45; stroke: var(--ui-accent); stroke-width: 2; }
 @media (min-height: 481px) and (min-width: 900px) {
-@container code-canvas (max-width: 889px) {
-  :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row .c-note { display: none; }
-  :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--mn-w) minmax(0,1fr); }
-  :root.product-ui-ready.with-notes .app.ui-code-route.wide .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0,1fr); }
-}
+  @container code-canvas (max-width: 889px) {
+    :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row .c-note { display: none; }
+    :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--mn-w) minmax(0,1fr); }
+    :root.product-ui-ready.with-notes .app.ui-code-route.wide .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0,1fr); }
+  }
 }
