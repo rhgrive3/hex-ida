@@ -94,6 +94,16 @@ async function findings() {
       await page.waitForURL(/\/function\/\d+\/pseudocode\?addr=4294968492/);
       await line(page, calculation).waitFor();
       await page.locator('.ui-pseudocode-line.selected').filter({ hasText: store }).waitFor();
+      if (width < 900) {
+        const targets = page.locator('.ui-provenance-details');
+        await targets.waitFor();
+        assert.equal(await targets.evaluate((el) => {
+          const nav = document.querySelector('.ui-bottom-nav');
+          const box = nav.getBoundingClientRect();
+          const x = box.left + box.width / 2;
+          return getComputedStyle(el).position !== 'sticky' && nav.contains(document.elementFromPoint(x, box.top + 4));
+        }), true, 'source addresses must not cover the bottom navigation');
+      }
     };
     await check(`${name}: REG-FINDING-TO-CODE: a field result opens the instruction that changes it`, async () => {
       await run();

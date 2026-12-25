@@ -1191,13 +1191,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
     });
-    // The toolbar chip already shows "0x… +N"; repeating it here as bare text
-    // left the address buttons below without any explanation. Say what they are.
     status.textContent = addrs.length > 1
-      ? text(`選んだ行は ${addrs.length} 個の命令から作られています。下のアドレスを押すとその命令へ移動します。`,
-        `The selected line comes from ${addrs.length} instructions. Press an address below to jump to it.`)
-      : text(`選んだ行は ${label(addrs[0])} の命令から作られています。下のアドレスを押すとその命令へ移動します。`,
-        `The selected line comes from the instruction at ${label(addrs[0])}. Press the address below to jump to it.`);
+      ? text(`対応する命令（${addrs.length}件）`, `Source instructions (${addrs.length})`)
+      : text('対応する命令', 'Source instruction');
     if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); status.title = navigation.reason; }
     for (const value of addrs.slice(0, 64)) {
       details.append(uiButton(label(value), { cls:'ui-secondary-action', onClick:() => {

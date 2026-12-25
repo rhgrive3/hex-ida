@@ -1455,6 +1455,15 @@
   .product-ui-ready .ui-decompile-notice-raw:not([open]) .ui-notice-compact { display: inline; color: var(--ui-warning); font-size: 12px; font-weight: 700; }
   .product-ui-ready .ui-decompile-notice-raw:not([open]) > summary:has(.ui-notice-compact)::before { content: none; }
 }
+/* The source addresses follow the code. Only the tools above it stay pinned. */
+.product-ui-ready .ui-code-toolbar.ui-provenance-details {
+  position: static;
+  z-index: auto;
+  flex-wrap: wrap;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
 .product-ui-ready .ui-provenance-details:empty,
 .product-ui-ready .ui-provenance-history:empty { display: none; }
 /* Function workspace on small screens: tighter head. */

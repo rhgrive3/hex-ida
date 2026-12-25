@@ -163,6 +163,12 @@
 }
 .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar { gap: 0; }
 .product-ui-ready .ui-code-toolbar > .ui-secondary-action > .ui-icon { width: 16px; height: 16px; color: var(--ui-text-muted); }
+.product-ui-ready .ui-provenance-details > .ui-secondary-action {
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  color: var(--ui-accent-strong);
+}
 .product-ui-ready .ui-code-toolbar > .ui-secondary-action:focus-visible { outline-offset: -3px; }
 @media (hover: hover) {
   .product-ui-ready .ui-code-toolbar > .ui-secondary-action:hover:not(:disabled) { background: var(--ui-surface-2); }
