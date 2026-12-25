@@ -227,6 +227,7 @@ test('REG-REF-SITES native admission preserves first encounter, unknown sites, t
     refKind:Uint8Array.from({length:n},(_,i)=>i%3)},sym);
   const {program}=autoIndices(p,sym);
   const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  for (let i=0;i<48;i++) program.functionsReferencing(8n);
   const before=getWasmCallCount('auto_structure.29');
   for(const limit of [0,2,4]) {
     const actual=program.functionsReferencing(9n,1n,limit,true);
@@ -269,12 +270,12 @@ test('REG-INDEX-TRAFFIC: stable equal targets across sort and count windows use 
   const {program}=autoIndices(source,sym), order=program._callToOrder();
   assert.deepEqual([...order.slice(0,4)],[524287,524289,1,2]);
   assert.deepEqual([...order.slice(-5)],[524286,524290,524291,0,524288]);
-  const before=getWasmCallCount('auto_structure.29');
   const targets=[origin,high,0n,1n,2n];
+  const index=program[Symbol.for('hex.autoIndex')];
+  const before=getWasmCallCount('auto_structure.29');
+  assert.deepEqual([...index.callCounts(program,targets)],[524288,2,1,1,0]);
   assert.deepEqual(targets.map(k=>program.callCountOf(k)),[524288,2,1,1,0]);
   assert.equal(getWasmCallCount('auto_structure.29'),before);
-  const index=program[Symbol.for('hex.autoIndex')];
-  assert.deepEqual([...index.callCounts(program,targets)],[524288,2,1,1,0]);
   program.callCountOf=()=>12;
   assert.equal(index.callCounts(program,targets),null);
 });
@@ -313,4 +314,18 @@ test('REG-OWNER-RESIDENT: shared reset, replacing extents and forced JS preserve
     try { assert.equal(ex.hex_auto_structure(ptr,op===28 ? 24 : 32,op,n,m,flags),-1); }
     finally { ex.hex_engine_scratch_reset(); }
   }
+});
+
+test('REG-INDEX-COLD: a single call or reference query avoids allocating a full run index',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const targets=BigUint64Array.from({length:32768},(_,i)=>origin+BigInt(i));
+  const p=new ProgramIndex({callFrom:targets,callTo:targets,refFrom:targets,refTo:targets,
+    refKind:new Uint8Array(targets.length)},null);
+  const {program}=autoIndices(p,null);
+  const before=getWasmCallCount('auto_structure.40');
+  assert.equal(program.callCountOf(origin),1);
+  assert.deepEqual(program.functionsReferencing(origin-1n),p.functionsReferencing(origin-1n));
+  assert.equal(getWasmCallCount('auto_structure.40'),before);
 });

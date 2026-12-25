@@ -1625,7 +1625,10 @@ export class ProgramIndex {
     const targetAddr = toBigIntAddr(target);
     if (targetAddr == null) return 0;
     const order = this._callToOrder();
-    if (order[nativeIndex]) return order[nativeIndex].state.targetCounts(order).get(targetAddr) ?? 0;
+    if (order[nativeIndex]) {
+      const counts=order[nativeIndex].state.targetCounts(order,false);
+      if (counts) return counts.get(targetAddr) ?? 0;
+    }
     const lo = lowerBound(this.callTo, order, targetAddr);
     if (lo >= order.length || this.callTo[order[lo]] !== targetAddr) return 0;
     return upperBound(this.callTo, order, targetAddr) - lo;

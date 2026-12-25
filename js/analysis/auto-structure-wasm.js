@@ -906,10 +906,21 @@ function exactRows(values) {
   return index;
 }
 
-function targetCounts(order) {
+// REG-INDEX-COLD (wasm-auto-structure.test.mjs): one query into a
+// million distinct keys must not retain a million BigInt Map entries.
+// A directory probe touches up to three pages of 128 keys. Build the
+// full run index only for bulk users or after comparable query volume.
+function frequent(lookup) {
+  if (lookup.keys.length<=4096) return true;
+  lookup.probes=(lookup.probes ?? 0)+1;
+  return lookup.probes*384>=lookup.keys.length;
+}
+
+function targetCounts(order,bulk=true) {
   if (getEngineMode()==='js') autoWasmRequired('auto_structure.40','hex_auto_structure');
   const lookup=order[nativeIndex];
   if (!lookup.counts) {
+    if (!bulk && !frequent(lookup)) return null;
     const counts=new Map();
     visitRuns(lookup.keys,(key,end,count)=>counts.set(key,count));
     lookup.counts=counts;
@@ -1253,7 +1264,7 @@ function referenceGroups(program, order, target, hi, limit, sites) {
   let first,stop;
   // REG-INDEX-TRAFFIC. autoStringsByFunction used to send two directory
   // paths per string. Reuse the native run handles for one-byte ranges.
-  if (hi===target+1n && order.length<=1048576) {
+  if (hi===target+1n && order.length<=1048576 && (lookup.starts || frequent(lookup))) {
     if (getEngineMode()==='js') autoWasmRequired('auto_structure.40','hex_auto_structure');
     if (!lookup.starts) {
       const starts=new Map(), lengths=new Uint32Array(order.length);
