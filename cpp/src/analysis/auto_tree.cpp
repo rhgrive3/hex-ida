@@ -1135,30 +1135,42 @@ bool anchors(U* p,U words,U n) {
 // Carry one unresolved interval across a sorted run. A duplicate can fill
 // an absent end, never replace a valid one. Only the final run may assume
 // the default 4 KiB extent. REG-TREE-STREAM.
-bool intervals(U* p,U words,U n,U last) {
-  if (words<10 || n>(words-10)/6 || last>1 || p[0]>1) return false;
+bool intervals(U* p,U words,U n,U last,U extended) {
+  if (extended>1 || words<10 || n>(words-10)/6 ||
+      (extended && words-10-6*n<(n+15)/16) || last>1 || p[0]>1+extended) return false;
+  // REG-TREE-EXCLUSIVE (wasm-auto-tree.test.mjs). The exclusive top
+  // for [2^64-8192,2^64) cannot be narrowed to an absent end. Carry
+  // the bound across pages and duplicates until ownership consumes it.
+  const U* high=p+10+6*n;
   auto* values=reinterpret_cast<V*>(p+2);
   auto* rows=values+2;
   V start=values[0], end=values[1];
   U written=0;
   for (U i=0;i<n;++i) {
     const V va=rows[3*i], stop=rows[3*i+1], size=rows[3*i+2];
+    const U bits=extended ? (high[i/16]>>(2*(i%16)))&3u : 0;
+    if (((bits&1) && stop) || ((bits&2) && size)) return false;
     if (p[0] && start>va) return false;
     if (p[0] && start!=va) {
       rows[written++]=start;
-      rows[written++]=end?end:va;
+      rows[written++]=p[0]==2 ? 0 : end?end:va;
       end=0;
+      p[0]=0;
     }
     start=va;
+    if (p[0]==2 || end) continue;
     p[0]=1;
-    if (!end) end=stop>va ? stop : size && size<=~V(0)-va ? va+size : 0;
+    if (bits&1) p[0]=2;
+    else if (stop>va) end=stop;
+    else if (extended && ((bits&2) || size>~V(0)-va)) p[0]=2;
+    else if (size<=~V(0)-va && size) end=va+size;
   }
   if (last && p[0]) {
     rows[written++]=start;
     // REG-TREE-TAIL (tests/wasm-auto-tree.test.mjs): at UINT64_MAX-8,
     // the implicit 4 KiB interval includes UINT64_MAX. The site resolver
     // uses zero for an unrepresentable exclusive bound, never a low VA.
-    if (!end && start<=~V(0)-4096) end=start+4096;
+    if (p[0]!=2 && !end && start<=~V(0)-4096) end=start+4096;
     rows[written++]=end;
   }
   values[0]=start; values[1]=end; p[1]=written/2;
@@ -1371,7 +1383,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 29: ok=folders(ptr,words,n); break;
     case 30: ok=anchors(ptr,words,n); break;
     case 31: ok=join_locality(ptr,words,n,m,flags); break;
-    case 32: ok=intervals(ptr,words,n,flags); break;
+    case 32: ok=intervals(ptr,words,n,flags,m); break;
     case 33: ok=semantic_masks(ptr,words,n,m,flags); break;
     case 34: ok=owner_groups(ptr,words,n,m); break;
     case 35: ok=hierarchy(ptr,words,n,m); break;

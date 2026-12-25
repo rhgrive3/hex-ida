@@ -992,16 +992,21 @@ function intervals(items) {
   const sorted = ordered(items), ranges = [];
   const state = new Uint32Array(6);
   for (let base = 0; base < items.length; base += 32768) {
-    const n = Math.min(32768, items.length - base), data = new Uint32Array(10 + n * 6);
+    const n = Math.min(32768, items.length - base), data = new Uint32Array(10 + n * 6 + Math.ceil(n/16));
     data.set(state);
-    const values = new BigUint64Array(data.buffer, 24);
+    const values = new BigUint64Array(data.buffer, 24, 3*n+2);
     for (let i = 0; i < n; ++i) {
       const row = items[sorted[8 * (base + i) + 4]];
       values[3 * i] = row.va;
-      values[3 * i + 1] = row.end ?? 0n;
-      values[3 * i + 2] = row.size ?? 0n;
+      // REG-TREE-EXCLUSIVE. End and length can reach 2^64. Keep
+      // their high bits separate from the zero (unspecified) sentinel.
+      const top = 1n << 64n, end = row.end ?? 0n, size = row.size ?? 0n;
+      values[3 * i + 1] = end >= top ? 0n : end;
+      values[3 * i + 2] = size >= top ? 0n : size;
+      const flags = Number(end >= top) | (Number(size >= top) << 1);
+      data[10 + 6 * n + (i >>> 4)] |= flags << (2 * (i & 15));
     }
-    call(data, 32, n, 0, Number(base + n === items.length));
+    call(data, 32, n, 1, Number(base + n === items.length));
     state.set(data.subarray(0, 6));
     for (let i = 0; i < state[1]; ++i) ranges.push({ start: values[2 * i], end: values[2 * i + 1] });
   }

@@ -651,3 +651,15 @@ test('REG-TREE-CHAIN: an oversized path still honors a small cap and rejects for
     for (let op = 37; op <= 40; ++op) assert.equal(ex.hex_auto_tree(ptr, 4, op, 2, 0, 0), -1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-TREE-EXCLUSIVE: explicit top bounds and sizes survive duplicate intervals and page carry', () => {
+  const top=1n<<64n, start=top-8192n;
+  for (const descriptor of [{end:top},{size:8192n}]) {
+    const data={functions:[{start,...descriptor}],textVa:start,rmw:[{loadOff:6144n}]};
+    assert.equal(checkNames(data).byFunction.get(start).evidence.writesGlobalSingleton,true);
+    assert.deepEqual(autoTree.intervals([{va:start,...descriptor},{va:start,end:start+1n}]),[{start,end:0n}]);
+  }
+  const items=Array(32768).fill({va:start,end:top});
+  items.push({va:start,end:start+1n});
+  assert.deepEqual(autoTree.intervals(items),[{start,end:0n}]);
+});

@@ -85,11 +85,19 @@ export function symbolWindowEnds(sym, first, n) {
     query.set(data,2+10*nRegions);
     table=call(query,30,nRegions,sym.functionRegions.length,1,2+10*nRegions);
   }
-  const regionAt=j=>table ? sym.functionRegions[table[10*(j-first)+10]-1] ?? null : sym._functionRegion(sym.funcs[j]);
+  const regionAt=j=>table && j-first<nRegions ? sym.functionRegions[table[10*(j-first)+10]-1] ?? null : sym._functionRegion(sym.funcs[j]);
   let region = hasRegions ? regionAt(first) : null;
   for (let i = 0; i < n; ++i) {
-    const j = first+i, k = i*8;
-    const start = sym.funcs[j], next = sym.funcs[j+1];
+    let j = first+i;
+    const k = i*8;
+    const start = sym.funcs[j];
+    // REG-WINDOW-RUN. If the last run continues beyond this packet,
+    // attach the true rightmost descriptor, including its provenance.
+    if (i===n-1 && sym.funcs[j+1]===start) {
+      const index=sym[nativeIndex] ?? { bound, directories:new WeakMap() };
+      j=index.bound(sym.funcs,start,true)-1;
+    }
+    const next = sym.funcs[j+1];
     const nextRegion = hasRegions && next != null ? regionAt(j+1) : null;
     const cap = hasTopology ? sym.functionTopologyEnds.get(String(start)) : null;
     let flags = +(j < sym.funcEnds?.length) | (hasRegions ? 2 : 0) | (region ? 4 : 0) |

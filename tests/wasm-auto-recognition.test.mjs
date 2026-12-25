@@ -335,3 +335,22 @@ test('REG-SYMBOL-PALETTE: native decisions retain separate owner metadata and mu
   assert.throws(()=>recognizeSymbols([{address:1n,windowEnd:2n**64n+7n}],()=>true),
     {code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-WINDOW-RUN: duplicate starts use the rightmost evidence even across a symbol page', async () => {
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {symbolWindowEnds,autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const short=new SymbolIndex({funcs:BigUint64Array.of(4n,4n,12n)});
+  assert.deepEqual([...symbolWindowEnds(short,0,3)],[12n,12n,0n]);
+  const funcs=new BigUint64Array(8195).fill(4n);
+  funcs[8194]=12n;
+  const ends=new BigUint64Array(funcs.length);
+  ends[0]=5n;
+  ends[8193]=10n;
+  const sym=new SymbolIndex({funcs,funcEnds:ends,regions:[{exec:true,vmAddr:4n,size:20n}]});
+  const {symbols}=autoIndices(null,sym);
+  assert.equal(sym.functionWindowBound(4n),10n);
+  for (const index of [sym,symbols]) {
+    assert.deepEqual(symbolWindowEnds(index,0,8192),new BigUint64Array(8192).fill(10n));
+    assert.deepEqual([...symbolWindowEnds(index,8192,3)],[10n,10n,0n]);
+  }
+});

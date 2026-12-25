@@ -765,7 +765,15 @@ bool symbolBounds(U* p, U words, U n) {
     Init = 128, Fini = 256, Section = 512, WindowAddresses = 1024, Limit = 2048
   };
   for (U i = 0; i < n; ++i) {
-    auto& w = reinterpret_cast<Window*>(p)[i];
+    // REG-WINDOW-RUN (wasm-auto-recognition.test.mjs). All starts
+    // in [4,4,12] at VA 4 use the second descriptor, just like floor().
+    auto* windows=reinterpret_cast<Window*>(p);
+    const U first=i;
+    while (i+1<n && windows[i+1].start==windows[i].start) {
+      if (windows[i].flags>4095) return false;
+      ++i;
+    }
+    auto& w = windows[i];
     const U f = w.flags;
     if (f > 4095) return false;
     const auto within = [&](V end) {
@@ -783,7 +791,7 @@ bool symbolBounds(U* p, U words, U n) {
         // ceiling for a nearer start, not a wrapped low address.
         if (!(f & Limit) && within(w.loaderEnd) && (!end || w.loaderEnd < end)) end = w.loaderEnd;
         if ((f & Limit) && !end && !w.regionEnd) {
-          reinterpret_cast<V*>(p)[i] = 0;
+          for (U j=first;j<=i;++j) reinterpret_cast<V*>(p)[j]=0;
           continue;
         }
       }
@@ -791,7 +799,8 @@ bool symbolBounds(U* p, U words, U n) {
         end = w.regionEnd - w.start < 0x40000 ? w.regionEnd : w.start + 0x40000;
       }
     }
-    reinterpret_cast<V*>(p)[i] = (f & Regions) && !(f & Inside) ? 0 : end;
+    if ((f & Regions) && !(f & Inside)) end=0;
+    for (U j=first;j<=i;++j) reinterpret_cast<V*>(p)[j]=end;
   }
   return true;
 }
