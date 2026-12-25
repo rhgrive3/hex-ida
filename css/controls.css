@@ -810,10 +810,21 @@
   display: inline-flex; align-items: center; justify-content: center; min-width: 40px; min-height: 40px;
   margin: 0; border: none; background: transparent; color: var(--ui-accent-strong); cursor: pointer;
 }
-.product-ui-ready .addrbar .addr-more { font: 650 20px var(--ui-sans); order: 2; }
+.product-ui-ready .addrbar .addr-more { order: 2; }
 .product-ui-ready .ui-code-route .addrbar .addr-pseudo { margin-inline-start: auto; }
 .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) ~ .addr-modes { margin-left: 0; }
 .product-ui-ready .ui-code-route .addrbar :is(.addr-pseudo,.addr-more,.addr-star):hover { background: var(--ui-surface-3); }
+/* 疑似C・アセンブリ・16進 are three views of the same code: one joined switch. */
+@media (min-width: 900px) {
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) {
+    align-self: stretch; min-height: 0; margin: 0 -10px 0 auto; padding: 0 14px; font-size: var(--ui-font-sm);
+    border: 1px solid var(--control-line); border-right-color: var(--ui-border);
+    border-radius: var(--ui-radius-sm) 0 0 var(--ui-radius-sm); background: var(--ui-surface); color: var(--ui-text-muted);
+  }
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo:hover { color: var(--ui-text); }
+  @media (pointer: fine) { .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) { align-self: center; height: 34px; } }
+  .product-ui-ready .ui-code-route .addrbar .addr-pseudo:not([hidden]) ~ .addr-modes .segmented { border-left: 0; border-radius: 0 var(--ui-radius-sm) var(--ui-radius-sm) 0; }
+}
 :root.product-ui-ready .app.ui-code-route .viewport.mode-asm .rows > .row .c-mn { color: var(--syntax-op); }
 :root.product-ui-ready .app.ui-code-route .viewport.mode-asm .rows > .row.flow .c-mn { color: var(--syntax-flow); }
 .product-ui-ready .ui-code-route .mode-asm .rows > .row .c-note .fnname { display: none; }

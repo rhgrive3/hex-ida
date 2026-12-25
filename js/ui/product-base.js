@@ -6376,8 +6376,8 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   // screens (A1-b), but on a 375px phone it simply cut "Find bytes" to
   // "Find by" with no sign that more controls follow. Mark the bar while
   // content is hidden past its right edge so CSS can fade that edge.
-  const more = uiButton('…', {
-    cls: 'addr-more', ariaLabel: text('コードの操作', 'Code actions'),
+  const more = uiButton('•••', {
+    cls: 'addr-more', icon: 'more', iconOnly: true, ariaLabel: text('コードの操作', 'Code actions'),
     onClick: () => {
       const rect = more.getBoundingClientRect();
       const entries = [addrXrefs, patchHere, patchList, search]
