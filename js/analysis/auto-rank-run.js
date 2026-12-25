@@ -99,6 +99,53 @@ export function autoClassOwners(source, parseAddress) {
   return result.size ? result : null;
 }
 
+// REG-AUTO-RANK-REGION (tests/wasm-auto-rank.test.mjs). Providers can
+// return unsorted, duplicated VAs. Query the engine's global reference
+// index with one inclusive band, preserving the original row ordinals.
+// The exclusive end may equal 2^64. Never wrap a foreign VA to fit.
+function rankRegion(rows, lo, hi, parse) {
+  if (lo==null || !rows.length) return rows;
+  const max=0xffffffffffffffffn;
+  const origin=hi>max+1n ? lo : 0n;
+  const last=hi-origin-1n;
+  const result=[];
+  for (let first=0;first<rows.length;first+=32768) {
+    const count=Math.min(32768,rows.length-first);
+    const ids=new Uint32Array(count), addresses=new BigUint64Array(count);
+    let n=0;
+    for (let i=0;i<count;++i) {
+      const addr=parse(rows[first+i].addr);
+      if (addr==null) continue;
+      const va=addr-origin;
+      if (va<0n || va>max) continue;
+      ids[n]=first+i;
+      addresses[n++]=va;
+    }
+    const bands=hi===lo ? 0 : 1;
+    const bytes=8+16*(bands+n);
+    const order=requireAutoBatch('auto_rank_region','hex_auto_structure',bytes,(run,buffer,ptr)=>{
+      const words=new Uint32Array(buffer,ptr,bytes/4);
+      const values=new BigUint64Array(buffer,ptr,bytes/8);
+      values[0]=0n;
+      if (bands) {
+        values[1]=lo-origin;
+        values[2]=last>max ? max : last;
+      }
+      values.set(addresses.subarray(0,n),1+2*bands);
+      if (run(ptr,bytes,14,n,bands,0)!==0 || words[1]>n) return null;
+      const base=2+4*bands+2*n;
+      for (let i=0;i<words[1];++i) {
+        const id=words[base+2*i];
+        if (id>=n) return null;
+        ids[i]=ids[id];
+      }
+      return ids.subarray(0,words[1]);
+    });
+    for (const i of order) result.push(rows[i]);
+  }
+  return result;
+}
+
 // These lookups supply immutable input columns. Callers may mutate or retire
 // the ProgramIndex after an investigation, so caches never cross a run.
 export function prepareAutoRank(opts) {
@@ -106,11 +153,10 @@ export function prepareAutoRank(opts) {
     regionLo, regionHi, program} = opts;
   const labels = Array.from(strings || []).filter(s => typeof s?.text === 'string');
   const labelHits = matchPresets(dictionary, labels.map(s => s.text));
-  const inRegion = a => regionLo == null || (a >= regionLo && a < regionHi);
-  const names = [];
+  const symbolRows = [];
   const seen = new Set();
   function append(addr, name) {
-    if (typeof name === 'string' && name && inRegion(addr)) names.push({addr, name});
+    if (typeof name === 'string' && name) symbolRows.push({addr,name});
   }
   if (symbols?.symbolCount > 0 || symbols?.renames?.size > 0) {
     const addrs = symbols.addrs || [];
@@ -121,6 +167,7 @@ export function prepareAutoRank(opts) {
     }
     for (const [addr, row] of normalizedRenames || []) if (!seen.has(addr)) append(addr, row.name);
   }
+  const names=rankRegion(symbolRows,regionLo,regionHi,opts.safeAddress);
   const nameHits = matchPresets(dictionary, names.map(s => s.name), 1);
   const ownerIds = new Map(), entries = [], tokens = [], shared = [];
   function ownerEntry(name, entry, isShared) {
@@ -129,8 +176,8 @@ export function prepareAutoRank(opts) {
     entries.push(entry);
     shared.push(isShared);
   }
-  for (const entry of normalizedClassOwners?.values() || []) {
-    if (!inRegion(entry.addr)) continue;
+  const ownerRows=normalizedClassOwners?.values() || [];
+  for (const entry of regionLo==null ? ownerRows : rankRegion(Array.from(ownerRows),regionLo,regionHi,opts.safeAddress)) {
     if (entry.primaryOwner) ownerEntry(entry.primaryOwner, entry, false);
     for (const name of entry.sharedOwners) ownerEntry(name, entry, true);
   }

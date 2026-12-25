@@ -747,3 +747,20 @@ test('REG-AUTO-MEMBER-POOL a single spelling supplies both ivar and property mas
     assert.equal(run(),-1,'mask count includes the empty spelling');
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-AUTO-RANK-REGION unsorted symbols and owners use the same half-open 64-bit region',()=>{
+  const top=1n<<64n, lo=top-16n;
+  const addrs=[top-1n,lo-1n,lo,top,lo,8n];
+  const symbols={symbolCount:addrs.length,addrs,names:addrs.map((_,i)=>'Coin'+i)};
+  const classOwners=new Map(addrs.map((a,i)=>[a,'Wallet'+i]));
+  const read=(vmAddr,size)=>prepareRankContext({autoWasm:true,symbols,classOwners,region:{vmAddr,size}});
+  const before=getWasmCallCount('auto_rank_region');
+  const ctx=read(lo,16n);
+  assert.deepEqual(ctx.names.map(r=>r.name),['Coin0','Coin2','Coin4']);
+  assert.deepEqual(ctx.ownerNames,['Wallet0','Wallet4']);
+  assert.equal(getWasmCallCount('auto_rank_region'),before+2);
+  assert.deepEqual(read(lo,0n).names,[]);
+  assert.deepEqual(read(0n,9n).names.map(r=>r.name),['Coin5']);
+  assert.deepEqual(read(lo,15n).ownerNames,['Wallet4']);
+  assert.throws(()=>mode('js',()=>read(lo,16n)),{code:'AUTO_WASM_REQUIRED'});
+});
