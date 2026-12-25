@@ -140,7 +140,8 @@ int32_t hex_auto_const_refs(uint8_t* block, uint32_t bytes, uint32_t tables_coun
 }
 
 // [all function starts][local effective ends][call sources][call targets]
-// [edge sources][edge targets][optional call-kind bytes]. All columns are
+// [edge sources][edge targets][optional call-kind bytes][optional end carries].
+// All columns are
 // bounded by the input block and outputs are accepted only on full success.
 extern "C" HEX_WASM_EXPORT("hex_auto_merge_calls")
 int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
@@ -153,28 +154,38 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
     auto* a = reinterpret_cast<uint64_t*>(block);
     if (kinds == 256) {
       // [start, explicit end, region start, region size, next] -> end.
-      if (calls || rows > 16384 || bytes != rows * 40) return -1;
+      // #10180 (tests/wasm-auto-links.test.mjs): 0xfffffffffffffff0 + 16
+      // ends at 2^64. A separate carry byte keeps that distinct from
+      // unknown (zero) and from UINT64_MAX, which excludes the last VA.
+      if (calls || rows > 16384 || bytes != rows * 41) return -1;
+      auto* top = block + rows * 40;
       for (uint32_t i = 0; i < rows; ++i) {
         const auto* r = a + i * 5;
         const auto start = r[0], end = r[1], next = r[4];
-        if (end > start) { a[i] = end; continue; }
+        if (top[i] > 1 || (top[i] && end)) return -1;
+        if (top[i] || end > start) { a[i] = end; continue; }
         const auto limit = r[2] + r[3];
         const bool overflow = limit < r[2];
         if (next > start && (!r[3] || overflow || next <= limit)) a[i] = next;
-        else if (overflow) return -1;
+        else if (overflow && limit) return -1;
+        else if (overflow) { a[i] = 0; top[i] = 1; }
         else a[i] = r[3] && limit > start ? limit : 0;
       }
       return rows;
     }
     if (kinds == 257) {
       // [start, optional first excluded call, ends...] -> high, row count.
-      if (calls > 1 || rows > 16384 || bytes != (rows + 2) * 8) return -1;
+      if (calls > 1 || rows > 16384 || bytes != 16 + rows * 9) return -1;
+      const auto* top = block + (rows + 2) * 8;
+      bool high_top = false;
       uint32_t i = 0;
       for (; i < rows; ++i) {
         const auto end = a[2 + i];
-        if (calls && end > a[1]) break;
+        if (calls && (top[i] || end > a[1])) break;
+        high_top |= top[i] != 0;
         if (end > a[0]) a[0] = end;
       }
+      a[1] = high_top;
       return i;
     }
     if (kinds == 258 && !calls && rows <= 262144 && bytes == rows * 8) {
@@ -183,10 +194,12 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
     }
     return -1;
   }
+  const auto kind_bytes = (kinds & 1u) ? calls : 0u;
+  const auto top_bytes = (kinds & 2u) ? rows : 0u;
   if (!valid(block, bytes) || !nodes || nodes > 262144 || !rows || rows > 16384 ||
       first > nodes || rows > nodes - first || !calls || calls > 65536 ||
-      capacity > 98304 || kinds > 1 ||
-      bytes != (nodes + rows + 2 * calls + capacity) * 8 + calls * kinds) return -1;
+      capacity > 98304 || kinds > 3 ||
+      bytes != (nodes + rows + 2 * calls + capacity) * 8 + kind_bytes + top_bytes) return -1;
   const auto* starts = reinterpret_cast<const uint64_t*>(block);
   const auto* ends = starts + nodes;
   const auto* from = ends + rows;
@@ -194,6 +207,7 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
   auto* src = reinterpret_cast<uint32_t*>(block + (nodes + rows + 2 * calls) * 8);
   auto* dst = src + capacity;
   const auto* kind = reinterpret_cast<const uint8_t*>(dst + capacity);
+  const auto* top = kind + kind_bytes;
   uint32_t used = 0, pos = 0;
   uint16_t stamp[512] = {};
   uint64_t seen[512];
@@ -204,8 +218,9 @@ int32_t hex_auto_merge_calls(uint8_t* block, uint32_t bytes, uint32_t nodes,
     // REG-AUTO-CALL-MERGE (wasm-auto-links.test.mjs): each overlapping
     // function sees the same site. Unindexed proven destinations consume
     // the 200-target budget, duplicate and speculative destinations do not.
-    for (uint32_t k = pos; k < calls && from[k] < end && distinct < kFanout; ++k) {
-      if (kinds && kind[k] > 2) continue;
+    const bool at_top = top_bytes && top[i];
+    for (uint32_t k = pos; k < calls && (at_top || from[k] < end) && distinct < kFanout; ++k) {
+      if (kind_bytes && kind[k] > 2) continue;
       const auto target = to[k];
       uint32_t slot = static_cast<uint32_t>(((target >> 2) * 2654435761u) >> 23) & 511u;
       while (stamp[slot] == i + 1 && seen[slot] != target) slot = (slot + 1) & 511u;

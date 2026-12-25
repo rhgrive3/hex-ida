@@ -252,3 +252,46 @@ test('REG-AUTO-RANGES indexed graph consumes a native page and observes custom r
   assert.deepEqual([...run().edgeSrc],[0,2]);
   assert.equal(reads,3);
 });
+
+test('REG-AUTO-RANGES #10180 provider receives an exclusive 2^64 end only for known ranges', () => {
+  const top = 1n << 64n, start = top - 16n;
+  const symbols = {funcs: BigUint64Array.of(start), functionCount: 1};
+  const calls = [];
+  let range;
+  const program = {symbols, functionRange: () => range,
+    calleesOf(a, b) { calls.push([a, b]); return [start]; }};
+  const automatic = () => extractCallGraphFromProgram(program, symbols, {autoWasm: true});
+  for (range of [{end: top}, {region: {vmAddr: start, size: 16n}}, {end: top - 1n}, null]) {
+    const reference = extractCallGraphFromProgram(program, symbols, {engine: 'js'});
+    calls.length = 0;
+    const before = getWasmCallCount('auto_merge_calls');
+    assert.deepEqual(automatic(), reference);
+    assert.deepEqual(calls, range ? [[start, range.end ?? top]] : []);
+    assert.deepEqual([...reference.edgeDst], range ? [0] : []);
+    assert.equal(getWasmCallCount('auto_merge_calls'), before + 1);
+    calls.length = 0;
+  }
+  for (range of [{end: top + 1n}, {region: {vmAddr: start, size: 17n}}]) {
+    assert.throws(automatic, {code: 'AUTO_WASM_REQUIRED'});
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('REG-AUTO-RANGES #10180 typed windows include UINT64_MAX only below an exclusive 2^64 end', () => {
+  const top = 1n << 64n, start = top - 16n;
+  const symbols = {funcs: BigUint64Array.of(0n, start, start + 4n), functionCount: 3};
+  const program = {symbols, _regionBounds: [], callFrom: BigUint64Array.of(top - 1n),
+    callTo: BigUint64Array.of(start), calleesOf() { assert.fail('unexpected provider scan'); },
+    functionRange(a) {
+      if (!a) return {end: top};
+      if (a === start) return {end: top - 1n};
+      return {region: {vmAddr: start, size: 16n}};
+    }};
+  const graph = extractCallGraphFromProgram(program, symbols, {autoWasm: true});
+  assert.deepEqual([...graph.edgeSrc], [0, 2]);
+  assert.deepEqual([...graph.edgeDst], [1, 1]);
+  program.callKind = Uint8Array.of(1);
+  assert.deepEqual(extractCallGraphFromProgram(program, symbols, {autoWasm: true}), graph);
+  program.callKind[0] = 7;
+  assert.deepEqual([...extractCallGraphFromProgram(program, symbols, {autoWasm: true}).edgeSrc], []);
+});

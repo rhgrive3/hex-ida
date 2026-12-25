@@ -495,24 +495,30 @@ function firstCallAtOrAbove(from, length, address) {
 
 // REG-AUTO-RANGES. Snapshot host callbacks before borrowing scratch. Nodes
 // are sorted, unique uint64s. Zero cannot be a valid successor or end.
-function callPlan(input, rows, mode, bounded = 0) {
-  const bytes = input.byteLength;
+const CALL_ADDRESS_LIMIT = 1n << 64n;
+function callPlan(input, rows, mode, bounded = 0, top = null) {
+  const bytes = input.byteLength + (top ? rows : 0);
   return requireAutoBatch('auto_merge_calls', 'hex_auto_merge_calls', bytes, (run, buffer, ptr) => {
     const data = new BigUint64Array(buffer, ptr, input.length);
     data.set(input);
+    const carries = top && new Uint8Array(buffer, ptr + input.byteLength, rows);
+    if (carries) carries.set(top);
     const used = run(ptr, bytes, 0, 0, rows, bounded, 0, mode);
     if (used <= 0 || used > rows || (mode !== 257 && used !== rows)) return null;
-    if (mode === 256) return data.slice(0, rows);
-    if (mode === 257) return { n:used, hi:data[0] };
+    if (mode === 256) {
+      top.set(carries);
+      return data.slice(0, rows);
+    }
+    if (mode === 257) return { n:used, hi:data[1] ? CALL_ADDRESS_LIMIT : data[0] };
     return true;
   });
 }
 
 function automaticEnds(nodes, program) {
   const ends = new BigUint64Array(nodes.length);
-  function uint(value) {
-    const v = toBigIntOrNull(value) ?? 0n;
-    if (v > 0xffffffffffffffffn || v < 0n) autoWasmRequired('auto_merge_calls', 'hex_auto_merge_calls');
+  const top = new Uint8Array(nodes.length);
+  function uint(v) {
+    if (v >= CALL_ADDRESS_LIMIT || v < 0n) autoWasmRequired('auto_merge_calls', 'hex_auto_merge_calls');
     return v;
   }
   for (let first = 0; first < nodes.length; first += 16384) {
@@ -523,7 +529,11 @@ function automaticEnds(nodes, program) {
       const u = first + i;
       const r = page ? page(i) : typeof program?.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
       input[i*5] = nodes[u];
-      input[i*5+1] = uint(r?.end);
+      // #10180 (tests/wasm-auto-links.test.mjs): only an exclusive end
+      // can equal 2^64. Carry it separately so zero still means unknown.
+      const end = toBigIntOrNull(r?.end);
+      if (end === CALL_ADDRESS_LIMIT) top[u] = 1;
+      else input[i*5+1] = uint(end ?? 0n);
       const base = toBigIntOrNull(r?.region?.vmAddr);
       const size = toBigIntOrNull(r?.region?.size);
       if (base != null && size != null && size > 0n) {
@@ -532,9 +542,9 @@ function automaticEnds(nodes, program) {
       }
       input[i*5+4] = nodes[u+1] ?? 0n;
     }
-    ends.set(callPlan(input, count, 256), first);
+    ends.set(callPlan(input, count, 256, 0, top.subarray(first, first + count)), first);
   }
-  return ends;
+  return { values: ends, top };
 }
 
 function checkCallOrder(from, length) {
@@ -552,7 +562,7 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
   const blocks = [];
   let total = 0;
   const automatic = batch === requireAutoBatch;
-  const effective = automatic ? ends : new BigUint64Array(nodes.length);
+  const effective = automatic ? ends.values : new BigUint64Array(nodes.length);
   if (!automatic) for (let i = 0; i < nodes.length; i++) {
     const end = ends[i];
     if (end == null) continue;
@@ -570,7 +580,8 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
       input[0] = hi;
       input[1] = boundary ?? 0n;
       input.set(chunk, 2);
-      ({ n, hi } = callPlan(input, chunk.length, 257, Number(boundary !== null)));
+      ({ n, hi } = callPlan(input, chunk.length, 257, Number(boundary !== null),
+        ends.top.subarray(first, first + chunk.length)));
     } else while (first + n < nodes.length && n < 16384) {
       const end = effective[first + n];
       if (boundary !== null && end > boundary) break;
@@ -582,7 +593,8 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
     if (calls) {
       const capacity = Math.min(98304, n * CALLEE_LIMIT);
       const kinds = callKind == null ? 0 : 1;
-      const bytes = (nodes.length + n + calls * 2 + capacity) * 8 + calls * kinds;
+      const top = automatic ? ends.top.subarray(first, first + n) : null;
+      const bytes = (nodes.length + n + calls * 2 + capacity) * 8 + calls * kinds + (top ? n : 0);
       const from = callFrom.subarray(start, start + calls), to = callTo.subarray(start, start + calls);
       const kind = kinds ? callKind.subarray(start, start + calls) : null;
       const local = effective.subarray(first, first + n);
@@ -592,8 +604,10 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
         input.set(local, nodes.length);
         input.set(from, nodes.length + n);
         input.set(to, nodes.length + n + calls);
-        if (kind) new Uint8Array(buffer, ptr + bytes - calls, calls).set(kind);
-        const used = merge(ptr, bytes, nodes.length, first, n, calls, capacity, kinds);
+        const tail = ptr + input.byteLength + capacity * 8;
+        if (kind) new Uint8Array(buffer, tail, calls).set(kind);
+        if (top) new Uint8Array(buffer, tail + calls * kinds, n).set(top);
+        const used = merge(ptr, bytes, nodes.length, first, n, calls, capacity, kinds | (top ? 2 : 0));
         if (used < 0 || used > capacity) return null;
         const src = new Uint32Array(buffer, ptr + input.byteLength, used);
         const dst = new Uint32Array(buffer, ptr + input.byteLength + capacity * 4, used);
@@ -1102,7 +1116,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
   const resolved = autoWasm ? automaticEnds(nodes, program) : null;
   for (let u = 0; u < numNodes; u++) {
     let end;
-    if (resolved) end = resolved[u];
+    if (resolved) end = resolved.top[u] ? CALL_ADDRESS_LIMIT : resolved.values[u];
     else {
       const range = typeof program.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
       end = toBigIntOrNull(range?.end);
