@@ -843,7 +843,7 @@ export function autoIndices(program, symbols) {
   function wrap(source) {
     if (!source?.[Symbol.for('hex.indexType')] || source[nativeIndex]) return source;
     const index = Object.create(source);
-    const state = { rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
+    const state = { referenceGroups, rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
       directories: new WeakMap(), exact: new WeakMap(), generation: source.gen };
     Object.defineProperty(index, nativeIndex, { value: state });
     return index;
@@ -1167,4 +1167,52 @@ function rangePage(program, nodes, first, count) {
     end:values[(first+i)*5+1],
     region:bounds[out[10+10*i]-1]?.region || program.region,
   });
+}
+
+// REG-REF-SITES (wasm-auto-structure.test.mjs). Only the output objects
+// and the provider's address handles survive this query.
+function referenceGroups(program, order, first, hi, limit, sites) {
+  const stop = this.bound(order[nativeIndex].keys, hi);
+  if (stop <= first || !limit) return { rows:[], limited:stop>first };
+  const records = [];
+  for (let i=first; i<stop; ++i) {
+    const k = order[i], site = program.refFrom[k], addr = program.functionStartOf(site);
+    records.push({va:addr ?? site, group:+(addr == null), addr, site, refKind:program.refKind[k]});
+  }
+  // Sort solely by address and known/unknown status, never by reference kind.
+  const sorted = ordered(records,8);
+  const counts = new Uint32Array(records.length), starts = new Uint32Array(records.length);
+  const lengths = new Uint8Array(records.length), carry = new Uint32Array(6);
+  for (let base=0; base<records.length; base+=16384) {
+    const n = Math.min(16384,records.length-base), data = new Uint32Array(6+8*n);
+    data.set(carry);
+    data.set(sorted.subarray(8*base,8*(base+n)),6);
+    const out = call(data,35,n,base,+sites);
+    carry.set(out.subarray(0,6));
+    for (let p=6; p<out.length; p+=8) {
+      const at = out[p+2];
+      counts[at] = out[p+3];
+      starts[at] = out[p+4];
+      lengths[at] = out[p+5];
+    }
+  }
+  const state = new Uint32Array(2), rows = [];
+  for (let base=0; base<records.length; base+=65536) {
+    const part = counts.subarray(base,base+65536);
+    const data = new Uint32Array(2+part.length);
+    data.set(state);
+    data.set(part,2);
+    const out = call(data,36,part.length,Math.min(limit,records.length));
+    state.set(out.subarray(0,2));
+    for (let i=0;i<part.length;++i) if (out[i+2]) {
+      const at = base+i, {addr,site,refKind:kind} = records[at];
+      const row = {addr,site,kind,count:out[i+2]};
+      if (lengths[at]) {
+        row.sites = [];
+        for (let j=0;j<lengths[at];++j) row.sites.push(records[sorted[8*(starts[at]+j)+4]].site);
+      }
+      rows.push(row);
+    }
+  }
+  return {rows,limited:!!state[1]};
 }

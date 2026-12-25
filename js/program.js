@@ -1649,6 +1649,10 @@ export class ProgramIndex {
     let i = lowerBound(this.refTo, order, targetAddr), queryLimited = false;
     const spanBig = typeof span === 'bigint' ? span : (Number.isSafeInteger(span) ? BigInt(span) : 1n);
     const hi = targetAddr + (spanBig > 0n ? spanBig : 1n);
+    if (this[nativeIndex]) {
+      const { rows, limited } = this[nativeIndex].referenceGroups(this,order,i,hi,limit,includeSites === true);
+      return completeness(rows, this.refsCapped, 'refs', limited, this.queryIncompleteReason);
+    }
     for (; i < order.length; i++) {
       const k = order[i];
       if (this.refTo[k] >= hi) break;

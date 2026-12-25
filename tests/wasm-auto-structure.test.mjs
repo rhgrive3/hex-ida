@@ -214,3 +214,22 @@ test('REG-AUTO-EDGE: stable grouping, budget prefixes and exclusive 64-bit regio
     }
   }
 });
+
+test('REG-REF-SITES native admission preserves first encounter, unknown sites, totals and the first sixteen samples',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const n=16391, refFrom=BigUint64Array.from({length:n},(_,i)=>BigInt(32+(i%24)));
+  refFrom[0]=4n;
+  refFrom[1]=8n;
+  refFrom[2]=12n;
+  const sym={functionCount:1,functionStartAt:x=>x===4n?null:x===8n?4n:x===12n?0n:32n};
+  const p=new ProgramIndex({refFrom,refTo:new BigUint64Array(n).fill(9n),
+    refKind:Uint8Array.from({length:n},(_,i)=>i%3)},sym);
+  const {program}=autoIndices(p,sym);
+  for(const limit of [0,2,4]) {
+    const actual=program.functionsReferencing(9n,1n,limit,true);
+    const manual=p.functionsReferencing(9n,1n,limit,true);
+    assert.deepEqual(actual,manual);
+    assert.equal(actual.queryLimited,manual.queryLimited);
+  }
+});

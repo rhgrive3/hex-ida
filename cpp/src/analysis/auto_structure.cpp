@@ -66,6 +66,41 @@ bool rank(U* ptr, U words, U n, U split, U flags) {
   return true;
 }
 
+// REG-REF-SITES. Stable sort preserves encounter order within each key.
+// Carry the last key across windows. Write the current count and sample
+// length against its first ordinal. A second pass below admits groups
+// in original encounter order, even when a group spans many pages.
+bool referenceGroups(U* p,U words,U n,U first,U samples) {
+  if (!n || n>16384 || words!=6+8*n || samples>1 || first>UINT32_MAX-n ||
+      p[3]>first || (p[3] && p[4]>=first)) return false;
+  auto& key=*reinterpret_cast<V*>(p);
+  auto* rows=reinterpret_cast<Row*>(p+6);
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (!p[3] || key!=r.va || p[2]!=r.group) {
+      key=r.va;
+      p[2]=r.group;
+      p[3]=0;
+      p[4]=r.index;
+      p[5]=first+i;
+    }
+    r.group=p[4];
+    r.offset=++p[3];
+    r.index=p[5];
+    r.attributes=!samples || p[3]<2 ? 0 : p[3]>16 ? 16 : p[3];
+  }
+  return true;
+}
+
+bool admitReferences(U* p,U words,U n,U limit) {
+  if (n>65536 || words!=2+n || p[0]>limit) return false;
+  for (U i=2;i<words;++i) if (p[i]) {
+    if (p[0]<limit) ++p[0];
+    else { p[1]=1; p[i]=0; }
+  }
+  return true;
+}
+
 // REG-AUTO-EDGE (wasm-auto-structure.test.mjs). The first record
 // supplies the evidence. A later record can lower the displayed site
 // without changing that evidence or the order of equal keys.
@@ -1091,6 +1126,8 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 31: ok=findOwner(ptr,words,n,m,flags); break;
     case 32: ok=objcStubs(ptr,words,n,m); break;
     case 33: ok=countKinds(ptr,words,n); break;
+    case 35: ok=referenceGroups(ptr,words,n,m,flags); break;
+    case 36: ok=admitReferences(ptr,words,n,m); break;
     case 34: ok=foldEdges(ptr,words,n,m,flags); break;
     case 27: ok=executableRegions(ptr,words,n,m,flags); break;
     case 25: ok=symbolOrder(ptr,words,n); break;
