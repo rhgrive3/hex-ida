@@ -2193,3 +2193,39 @@ test('REG-AUTO-FIELD native worker selects pair widths, signed offsets and per-s
   await assert.rejects(call(true,10,0), /AUTO_WASM_REQUIRED/);
   assert.equal(batches,3);
 });
+
+test('REG-FIELD-PACKET: automatic field pages carry native group positions across RMW and block boundaries', async () => {
+  const release = await import('../js/core/scan-worker-bridge.js');
+  const { Backend } = await import('../js/backend.js');
+  const worker = createClassicLegacyWorker();
+  const words = new Uint32Array(16387).fill(NOP);
+  words[0] = LDADD_X1_X0_X2;
+  words.set([LDADD_X1_X0_X2, encLdp64(0,1,2,0), 0xf81f8040], 16384);
+  const file = makeFileFromBytes('packets', new Uint8Array(words.buffer));
+  const region = { id:1, vmAddr:0xffff000000000000n, fileOffset:0n, size:BigInt(file.size), section:'__text' };
+  await setupWorkerWithRegions(worker, {file,regions:[region]});
+  const offsets = [{offset:-8n,size:8},{offset:8n,size:8},{offset:0n,size:8},
+    {offset:0n,size:1},{offset:1n<<32n,size:8}];
+  worker.sandbox.Words.setWasmBridge({});
+  const manual = await worker.call('fieldAccess', {regionId:1,offsets});
+  worker.sandbox.Words.setWasmBridge(release);
+  let packet;
+  const backend = Object.create(Backend.prototype);
+  backend.call = async (name, args) => {
+    assert.equal(args.fieldPacket, 1);
+    packet = await worker.call(name,args);
+    assert.equal(packet.groups, undefined);
+    return structuredClone(packet);
+  };
+  if (release.getEngineMode() === 'js') {
+    await assert.rejects(backend.fieldAccessMany(1,offsets,true), {code:'AUTO_WASM_REQUIRED'});
+    return;
+  }
+  const actual = await backend.fieldAccessMany(1,offsets,true);
+  assert.deepEqual([...actual], Object.entries(structuredClone(manual.groups)));
+  assert.equal(packet.pages.length,2);
+  assert.equal(packet.pages[1].hits[0] >>> 16,2);
+  packet.pages[1].hits[0] &= 65535;
+  backend.call = async () => structuredClone(packet);
+  await assert.rejects(backend.fieldAccessMany(1,offsets,true), {code:'AUTO_WASM_REQUIRED'});
+});

@@ -3159,7 +3159,7 @@ if (n >= MAX_SHAPE_EVENTS) capped = true;
  * ベースレジスタが本当に self かどうかまでは、ここでは判定しない
  * （それは呼び出し側が、その関数がどのクラスのメソッドかで絞る）。
  */
-async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm }) {
+async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm, fieldPacket }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = autoWasm ? 0 : Math.min(Number(limit) || 2000, 4000);
@@ -3186,8 +3186,16 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
   const slots = autoWasm ? Array.from(wanted.values()) : null;
   const state = slots ? new Uint32Array(6 + 4 * slots.length) : null;
+  // REG-FIELD-PACKET: keep per-hit records in their native layout across
+  // postMessage. Only the consumer constructs public JS objects. The
+  // opt-in wire leaves direct worker callers and manual mode untouched.
+  const pages = autoWasm && fieldPacket === 1 ? [] : null;
+  function packet(cancelled, capped, complete) {
+    return { fieldPacket:1, keys:Array.from(wanted.keys()), vm:region.vmAddr,
+      pages, cancelled, capped, complete, __transfer:pages.map(page => page.hits.buffer) };
+  }
   function nativeQuery(words) {
-    const rows = bridge?.wasmScanArm64FieldMatches?.(words, state);
+    const rows = bridge?.wasmScanArm64FieldMatches?.(words, state, !!pages);
     if (!rows) throw new Error('AUTO_WASM_REQUIRED: fieldAccess');
     return rows;
   }
@@ -3242,7 +3250,8 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   let pos = 0;
   while (pos < total && !allFull()) {
-    if (cancelled(requestId, epoch)) return { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
+    if (cancelled(requestId, epoch)) return pages ? packet(true, false, false)
+      : { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
     const wantBytes = Math.min(SCAN_BLOCK, total - pos);
     const blk = await readRange(region.fileOffset + BigInt(pos), wantBytes);
     if (blk.length < 4) break;
@@ -3254,7 +3263,9 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
       const part = block.subarray(off, off + step);
       if (state) {
         const rows = nativeQuery(part);
-        for (let j = 0; j < rows.length; j += 3) {
+        if (pages) {
+          if (rows.length) pages.push({ first:pos / 4 + off, hits:rows });
+        } else for (let j = 0; j < rows.length; j += 3) {
           const byteOff = pos + (off + rows[j + 1]) * 4, flags = rows[j + 2];
           slots[rows[j]].out.push({
             row: byteOff / 4, addr: region.vmAddr + BigInt(byteOff),
@@ -3292,6 +3303,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   const capped = state ? !!state[5] : Array.from(wanted.values()).some((s) => s.out.length >= cap);
   const complete = pos >= total && !capped;
+  if (pages) return packet(false, capped, complete);
   return { results: firstOf(), groups: groupsOf(), cancelled: false, capped, complete };
 
   function firstOf() {

@@ -271,7 +271,7 @@ bool merge_hits(U* p,U words,U n,U mode,U width,bool streaming=false) {
 // [limit:f64, found, emitted, full, capped][queries][words][events][hits][hash]
 struct Query { double size; U disp,count; };
 static_assert(sizeof(Query)==16);
-bool field_access(U* p,U words,U n,U m) {
+bool field_access(U* p,U words,U n,U m,bool packet) {
   if (n>16384 || !m || m>65536 || words!=7+6*m+17*n) return false;
   const double limit=*reinterpret_cast<double*>(p);
   const double cap=limit!=limit || !limit ? 2000 : limit>4000 ? 4000 : limit;
@@ -309,7 +309,11 @@ bool field_access(U* p,U words,U n,U m) {
       // RMW contributes a read followed by a write. A limit may split them.
       for (U j=0;j<(rmw ? 2u : 1u) && q.count<cap;++j) {
         const bool load=rmw ? !j : (flags&256)!=0;
-        out[3*used]=slot-1;
+        // REG-FIELD-PACKET (scan-parallel-equivalence.test.mjs). The
+        // ordinal is cumulative for a given request slot, even if an RMW
+        // is split at its cap or there are pages with no matches. Slot
+        // indices fit 16 bits, counts never exceed 4000.
+        out[3*used]=(slot-1) | (packet ? q.count<<16 : 0u);
         out[3*used+1]=e[0];
         out[3*used+2]=(flags&~256u)|(U(load)<<8)|((pair?total:width)<<16);
         ++q.count; ++used;
@@ -346,7 +350,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 4: ok=policy(p,words); break;
     case 6: case 7: case 8: case 9:
       ok=merge_hits(p,words,n,cmd,flags); break;
-    case 11: ok=field_access(p,words,n,flags); break;
+    case 11: case 40: ok=field_access(p,words,n,flags,cmd==40); break;
     case 12: case 13: ok=hit_order(p,words,n,flags,cmd==13); break;
     case 14: if (words>=6) ok=merge_hits(p,words,n,flags,p[1],true); break;
     case 10: {

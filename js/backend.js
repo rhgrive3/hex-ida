@@ -274,6 +274,36 @@ function restoreAutoWasmError(mapped, source, domain, message) {
   }), source);
 }
 
+// REG-FIELD-PACKET (tests/scan-parallel-equivalence.test.mjs). Each
+// worker page owns its buffer. Check native ordinals across page boundaries
+// before publishing any results. Preserve legacy Object.keys ordering for
+// integer-like displacements, including negative and full-width keys.
+function fieldAccessPacket(packet) {
+  const invalid = () => { throw new Error('AUTO_WASM_REQUIRED: fieldAccess packet'); };
+  const { keys, pages, vm } = packet;
+  if (!Array.isArray(keys) || keys.length > 65536 || !Array.isArray(pages) || typeof vm !== 'bigint') invalid();
+  const groups = Object.create(null);
+  const slots = keys.map(key => {
+    if (typeof key !== 'string' || groups[key] !== undefined) invalid();
+    return groups[key] = [];
+  });
+  for (const page of pages) {
+    const { first, hits } = page || {};
+    if (!(hits instanceof Uint32Array) || hits.length % 3 || hits.length > 3 * 4 * 16384 ||
+        !Number.isSafeInteger(first) || first < 0) invalid();
+    for (let j = 0; j < hits.length; j += 3) {
+      const slot = slots[hits[j] & 65535], index = hits[j] >>> 16;
+      const row = first + hits[j + 1], flags = hits[j + 2];
+      if (!slot || slot.length !== index || index >= 4000 || hits[j + 1] >= 16384 ||
+          !Number.isSafeInteger(row * 4)) invalid();
+      slot[index] = { row, addr:vm + BigInt(row * 4),
+        kind:flags & 256 ? 'load' : 'store', base:flags & 31, size:flags >>> 16,
+        atomic:!!(flags & 1024), rmw:!!(flags & 512) };
+    }
+  }
+  return new Map(Object.entries(groups));
+}
+
 function freezeArchitectureProbeResult(value, seen = new WeakSet()) {
   if (!value || typeof value !== 'object' || seen.has(value)) return value;
   seen.add(value);
@@ -1909,9 +1939,13 @@ export class Backend {
     });
   }
   fieldAccessMany(regionId, offsets, autoWasm = false) {
-    const request = this.call('fieldAccess', autoWasm ? { regionId, offsets, autoWasm } : { regionId, offsets });
+    const request = this.call('fieldAccess', autoWasm ? { regionId, offsets, autoWasm, fieldPacket:1 } : { regionId, offsets });
     const mapped = request.then((res) => {
       const out = new Map();
+      if (autoWasm && res?.fieldPacket != null) {
+        if (res.fieldPacket !== 1) throw new Error("AUTO_WASM_REQUIRED: fieldAccess packet version");
+        return fieldAccessPacket(res);
+      }
       for (const key of Object.keys(res?.groups || {})) out.set(key, res.groups[key]);
       return out;
     });

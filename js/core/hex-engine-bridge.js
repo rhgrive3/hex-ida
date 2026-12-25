@@ -10547,7 +10547,7 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
 
 // Full native field query. Each output row is [slot, word index, flags
 // with measured width in the upper half]. The query is private to a job.
-export function wasmScanArm64FieldMatches(words, state) {
+export function wasmScanArm64FieldMatches(words, state, packet = false) {
   const domain = 'field_access_matches';
   if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
@@ -10565,7 +10565,7 @@ export function wasmScanArm64FieldMatches(words, state) {
     const data = new Uint32Array(ex.memory.buffer, ptr, size / 4);
     data.set(state);
     data.set(words, state.length);
-    if (ex.hex_auto_xref(ptr, size, 11, n, m) !== HEX_OK || data[3] > 4 * n)
+    if (ex.hex_auto_xref(ptr, size, packet ? 40 : 11, n, m) !== HEX_OK || data[3] > 4 * n)
       return noteFallback(domain, 'invalid_result');
     const start = state.length + 5 * n;
     const hits = data.slice(start, start + 3 * data[3]);
