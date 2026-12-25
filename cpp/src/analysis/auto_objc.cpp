@@ -22,6 +22,8 @@ struct Parser {
   V len,miss=Missing;
   V base,lo,hi;
   const U* high;
+  U capacity;
+  U replay=Slots;
   V fileOffset(U i) const { return sec[i].off | (high ? V(high[2*i])<<32 : 0); }
   V fileSize(U i) const { return sec[i].len | (high ? V(high[2*i+1])<<32 : 0); }
   V get(U i) const { return V(p[i])|(V(p[i+1])<<32); }
@@ -29,7 +31,17 @@ struct Parser {
   bool fits(V off,U width) const { return off<len && width<=len-off; }
   uint8_t byte(V off) {
     const V id=off/Page;
-    for (U i=0;i<Slots;++i) if (p[64+i]==U(id) && (!high || p[96+i]==U(id>>32))) return pages[i*Page+U(off%Page)];
+    for (U i=0;i<Slots;++i) {
+      if (p[64+i]!=U(id) || (high && p[96+i]!=U(id>>32))) continue;
+      if (!capacity) return pages[i*Page+U(off%Page)];
+      // REG-OBJC-RESIDENT (objc-method-resolver.test.mjs). A restart
+      // after I/O retains logical page IDs but no live scratch addresses.
+      // Restage on demand without advancing the logical eviction cursor.
+      const U slot=p[128+i];
+      if (slot<capacity) return pages[slot*Page+U(off%Page)];
+      if (miss==Missing) replay=i;
+      break;
+    }
     if (miss==Missing) miss=id;
     return 0;
   }
@@ -223,7 +235,7 @@ struct Parser {
     return Emit;
   }
   int load() {
-    const U slot=p[38]++%Slots;
+    const U slot=replay<Slots ? replay : p[38]++%Slots;
     p[36]=U(miss);
     if (high) { p[49]=U(miss>>32); p[96+slot]=p[49]; }
     p[37]=slot;
@@ -287,9 +299,15 @@ int32_t hex_auto_objc(U* p,U bytes,U n,U op,U known) {
   // start above 4 GiB and page IDs above 2^32. Keep their high words
   // separate so the existing in-memory wire layout remains compatible.
   const bool wide=op>=3;
-  const U header=wide ? 128 : Header;
-  if (!addr || (addr&7) || n>16384 || op>5 ||
-      bytes!=4*header+(sizeof(Section)+(wide?8:0))*n+Page*Slots) return -1;
+  // Ops 6..8 append a lease-local slot number per logical page to the
+  // wide header. Keep the original fixed-slot layouts for ops 0..5.
+  const bool resident=op>=6;
+  const U header=resident ? 128+Slots : wide ? 128 : Header;
+  if (!addr || (addr&7) || n>16384 || op>8) return -1;
+  const U prefix=4*header+(sizeof(Section)+(wide?8:0))*n;
+  if (bytes<prefix+Page*Slots || (bytes-prefix)%Page) return -1;
+  const U count=(bytes-prefix)/Page;
+  if (count>(resident ? 448u : Slots)) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a=hex::runtime::shared_scratch_arena();
   const auto base=reinterpret_cast<uintptr_t>(a->base());
@@ -301,8 +319,9 @@ int32_t hex_auto_objc(U* p,U bytes,U n,U op,U known) {
   const U* high=wide ? reinterpret_cast<U*>(sections+n) : nullptr;
   const V length=p[6] | (wide ? V(p[62])<<32 : 0);
   if (wide && length>0x1fffffffffffffull) return -1;
-  Parser reader{p,sections,reinterpret_cast<uint8_t*>(p)+bytes-Page*Slots,n,length,Missing,0,0,0,high};
-  if (wide) op-=3;
+  Parser reader{p,sections,reinterpret_cast<uint8_t*>(p)+prefix,n,length,Missing,0,0,0,
+                high,resident ? count : 0};
+  op%=3;
   reader.base=reader.get(0); reader.lo=reader.get(2); reader.hi=reader.get(4);
   if (!op) return reader.init();
   if (op==1) return reader.next();

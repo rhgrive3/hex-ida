@@ -5,7 +5,10 @@
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { address, sortObjects } from './auto-structure-wasm.js';
 
-const PAGE=16384, SLOTS=32, HEADER=96;
+// Ops 6..8 use wide file offsets, 32 logical page IDs and 32 physical
+// slot numbers. 448 pages leave 1 MiB of the 8 MiB arena for metadata.
+const PAGE=16384, SLOTS=32, HEADER=128+SLOTS, MAX_PAGES=448;
+const INIT=6, NEXT=7, ACCEPT=8;
 const SYMBOL=1, CLASS=2, SUPER=4, METHOD=8, IMP=16, IVAR=32, SELECT=64;
 const sectionTypes=['','__objc_classlist','__objc_catlist','__objc_classrefs','__text'];
 const vaOf=value=>address(value,true);
@@ -37,19 +40,18 @@ function* parseObjc(o,reader) {
   const bytes=raw instanceof Uint8Array ? new Uint8Array(raw.buffer,raw.byteOffset,raw.byteLength) : new Uint8Array();
   const length=reader ? reader.size : bytes.length;
   const sections=wireSections(image?.sections ?? o.sections ?? [],length);
-  const header=reader ? 128 : HEADER, op=reader ? 3 : 0;
   const n=sections.length;
-  const words=new Uint32Array(header+(reader?10:8)*n), va=new BigUint64Array(words.buffer);
+  const words=new Uint32Array(HEADER+10*n), va=new BigUint64Array(words.buffer);
   va[0]=vaOf(o.imageBase ?? image?.imageBase) ?? 0n;
   va[1]=vaOf(o.textLo) ?? 0n;
   va[2]=vaOf(o.textHi) ?? 0n;
-  if (reader) words[62]=Math.floor(length/2**32);
+  words[62]=Math.floor(length/2**32);
   words.set([length,o.pointerFormat ?? 0xffffffff,+(o.stripPac!==false),o.ptrSize===4?4:8,
     quota(o.maxClasses,50000),quota(o.maxTotalMethods,500000),quota(o.maxTotalIvars,250000),
     quota(o.maxTotalListEntries,1000000)],6);
   for (let i=0;i<n;++i) {
-    const s=sections[i], p=header+i*8;
-    if (reader) words.set([Math.floor(s.off/2**32),Math.floor(s.count/2**32)],header+8*n+2*i);
+    const s=sections[i], p=HEADER+i*8;
+    words.set([Math.floor(s.off/2**32),Math.floor(s.count/2**32)],HEADER+8*n+2*i);
     va[p/2]=s.va;
     va[p/2+1]=BigInt(s.size);
     words.set([s.off,s.count,s.type,0],p+4);
@@ -57,7 +59,6 @@ function* parseObjc(o,reader) {
 
   const classes=new Map(),methodsByIMP=new Map(),classSymbols=new Map(),ivarSymbols=new Map();
   const seen=new Map();
-  const size=words.byteLength+PAGE*SLOTS;
   let owner, categoryName, members, started=false, stats;
   // REG-OBJC-RANGE. A parser slot miss often requests an immutable page
   // just evicted by the native round-robin cache. Keep at most 8 MiB of
@@ -65,21 +66,23 @@ function* parseObjc(o,reader) {
   // can stay in the same scratch lease. Never retain a view into Wasm.
   const recent=reader ? new Map() : null, slots=[];
   const pageLimit=reader ? Math.min(512,Math.floor(reader.maxCachedBytes/PAGE)) : 0;
-  // The arena belongs to a single synchronous step. Snapshot the parser
-  // header at a miss and release scratch before consulting the file reader.
+  // REG-OBJC-RESIDENT (objc-method-resolver.test.mjs). Replaying all
+  // 32 slots after every read copied 941 pages for 41 distinct pages.
+  // Keep owned bytes across I/O and stage only pages touched this lease.
   while (true) {
+    const capacity=Math.min(MAX_PAGES,reader ? recent.size+SLOTS : Math.max(SLOTS,Math.ceil(length/PAGE)));
+    const size=words.byteLength+PAGE*capacity;
     const result=requireAutoBatch('auto_objc','hex_auto_objc',size,(parse,buffer,ptr)=>{
       const data=new Uint32Array(buffer,ptr,words.length), values=new BigUint64Array(buffer,ptr,words.length/2);
-      const pages=new Uint8Array(buffer,ptr+words.byteLength,PAGE*SLOTS);
+      const pages=new Uint8Array(buffer,ptr+words.byteLength,PAGE*capacity);
+      const aliases=data.subarray(128,HEADER), staged=new Map();
       const string=i=>{
         if (!data[i+1]) return null;
-        if (!reader) return String.fromCharCode(...bytes.subarray(data[i],data[i]+data[i+1]));
         let offset=data[i]+data[46+(i-40)/2]*2**32, left=data[i+1], value='';
+        if (!reader) return String.fromCharCode(...bytes.subarray(offset,offset+left));
         while (left) {
-          const id=Math.floor(offset/PAGE);
-          let slot=0;
-          while (slot<SLOTS && data[64+slot]+data[96+slot]*2**32!==id) ++slot;
-          if (slot===SLOTS) throw new Error('missing Objective-C string page');
+          const slot=staged.get(offset-offset%PAGE);
+          if (slot===undefined) throw new Error('missing Objective-C string page');
           const start=slot*PAGE+offset%PAGE, count=Math.min(left,PAGE-offset%PAGE);
           value+=String.fromCharCode(...pages.subarray(start,start+count));
           left-=count;
@@ -88,21 +91,34 @@ function* parseObjc(o,reader) {
         return value;
       };
       data.set(words);
-      for (let i=0; i<slots.length; ++i) if (slots[i]) pages.set(slots[i],i*PAGE);
-      let step=parse(ptr,size,n,started ? op+1 : op,0);
+      aliases.fill(0xffffffff);
+      let step=parse(ptr,size,n,started ? NEXT : INIT,0);
       while (step) {
         if (step===1) {
-          const offset=PAGE*(data[36]+(reader ? data[49]*2**32 : 0));
-          if (offset>=length || data[37]>=SLOTS) return null;
+          const offset=PAGE*(data[36]+data[49]*2**32), logical=data[37];
+          if (offset>=length || logical>=SLOTS) return null;
+          let slot=staged.get(offset);
           if (reader) {
-            const hit=recent.get(offset);
+            const hit=slots[logical]?.offset===offset ? slots[logical] : recent.get(offset);
             if (!hit) {
-              words.set(data.subarray(0,header));
-              return {offset,slot:data[37]};
+              words.set(data.subarray(0,128));
+              return {offset,slot:logical};
             }
-            slots[data[37]]=hit;
-            pages.set(hit,data[37]*PAGE);
-          } else pages.set(bytes.subarray(offset,offset+PAGE),data[37]*PAGE);
+            slots[logical]=hit;
+          }
+          if (slot===undefined) {
+            slot=staged.size;
+            if (slot===capacity) {
+              const victim=staged.keys().next().value;
+              slot=staged.get(victim);
+              staged.delete(victim);
+              const old=aliases.indexOf(slot);
+              if (old>=0) aliases[old]=0xffffffff;
+            }
+            pages.set(reader ? slots[logical].bytes : bytes.subarray(offset,offset+PAGE),slot*PAGE);
+            staged.set(offset,slot);
+          }
+          aliases[logical]=slot;
         } else if (step===2) {
           const kind=data[34], addr=values[13], name=string(40);
           let known;
@@ -111,7 +127,7 @@ function* parseObjc(o,reader) {
             known=+classSymbols.has(addr)*SYMBOL | +!!rec*CLASS | +!!rec?.superClass*SUPER;
           } else if (kind===5) known=+ivarSymbols.has(addr)*IVAR;
           else known=+members.has(addr)*METHOD | +methodsByIMP.has(addr)*IMP;
-          if (parse(ptr,size,n,op+2,known)!==3) return null;
+          if (parse(ptr,size,n,ACCEPT,known)!==3) return null;
           const action=data[35];
           if (action&SYMBOL) classSymbols.set(addr,'_OBJC_CLASS_$_'+name);
           if (action&CLASS) {
@@ -132,7 +148,7 @@ function* parseObjc(o,reader) {
           if (action&IMP) methodsByIMP.set(addr,{imp:addr,className:owner.className,selector:name,
             classMethod:kind===6,...(categoryName ? {categoryName} : {})});
         } else return null;
-        step=parse(ptr,size,n,op+1,0);
+        step=parse(ptr,size,n,NEXT,0);
       }
       return {stats:[data[14]+data[50]*2**32,data[15]+data[51]*2**32,data[16]]};
     });
@@ -140,7 +156,7 @@ function* parseObjc(o,reader) {
     started=true;
     const chunk=yield reader.read(result.offset,Math.min(PAGE,length-result.offset),
       {signal:o.signal,budget:o.budget});
-    const owned=new Uint8Array(chunk);
+    const owned={offset:result.offset,bytes:new Uint8Array(chunk)};
     slots[result.slot]=owned;
     if (pageLimit>0) {
       if (recent.size>=pageLimit) recent.delete(recent.keys().next().value);
