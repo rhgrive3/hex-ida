@@ -5,10 +5,17 @@ const encoder = new TextEncoder();
 export function referenceSpans(rows, constants = false, flags = 128) {
   if (!rows.length) return [];
   const items = new Float64Array(rows.length * 2);
+  // Reuse encoding storage across the packet. The engine still owns
+  // validation, byte-length selection and the reference window limit.
+  let utf8=constants ? null : new Uint8Array(512);
   for (let i = 0; i < rows.length; ++i) {
     const length = constants ? rows[i]?.length : rows[i]?.byteLength;
     items[2*i] = typeof length === 'number' ? length : NaN;
-    if (!constants) items[2*i+1] = encoder.encode(rows[i].text || '').length;
+    if (!constants) {
+      const text=String(rows[i].text || '');
+      if (utf8.length<text.length*3) utf8=new Uint8Array(text.length*3);
+      items[2*i+1]=encoder.encodeInto(text,utf8).written;
+    }
   }
   return requireAutoBatch('auto_rank_spans','hex_auto_rank_spans',items.byteLength,(run,buffer,ptr) => {
     const view = new Float64Array(buffer,ptr,items.length);

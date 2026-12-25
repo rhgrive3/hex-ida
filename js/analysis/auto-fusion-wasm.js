@@ -14,12 +14,13 @@ const missing = ['need-name-evidence', 'need-verification', 'need-independent-ev
 const codes = new Map([...Object.keys(EVIDENCE), ...Object.keys(ADAPTER_EVIDENCE)].sort().map((key,i) => [key,i]));
 const H = 52, W = 22;
 const meta = new WeakMap();
-function send(data, cmd, n = 0, m = 0) {
+function send(data, cmd, n = 0, m = 0, read = null) {
   const size = data.byteLength;
-  requireAutoBatch('auto_fusion', 'hex_auto_fusion', size, (run, buffer, ptr) => {
+  return requireAutoBatch('auto_fusion', 'hex_auto_fusion', size, (run, buffer, ptr) => {
     const view = new Float64Array(buffer, ptr, data.length);
     view.set(data);
     if (run(ptr, size, cmd, n, m) !== 0) return null;
+    if (read) return read(view);
     data.set(view);
     return true;
   });
@@ -41,13 +42,24 @@ function writeFusion(d, { rows, points }, opts) {
   const n = rows.length;
   const sources = new Map(), correlated = new Map(), unknown = new Map();
   d.set([num(opts.candidates), num(opts.absent), num(opts.prior)]);
-  for (const [i, r] of rows.entries()) {
-    d.set([codes.get(r.code) ?? codes.size + intern(unknown, r.code), families.indexOf(r.family),
-      groups.indexOf(r.group), Number(r.id), Number(r.kind === 'verified'),
-      intern(sources, r.detail?.sourceKey), intern(correlated, r.correlated),
-      r.lr, num(r.strength), r.cap, Number(!!r.explicitLr), Number(r.staticFactory),
-      num(r.tableLr), num(r.tableCap), num(r.requestedCap)], H+W*i);
-    d[H+W*i+21] = Number(!!r.detail);
+  for (let i=0;i<n;++i) {
+    const r=rows[i], at=H+W*i;
+    d[at]=codes.get(r.code) ?? codes.size+intern(unknown,r.code);
+    d[at+1]=families.indexOf(r.family);
+    d[at+2]=groups.indexOf(r.group);
+    d[at+3]=Number(r.id);
+    d[at+4]=Number(r.kind==='verified');
+    d[at+5]=intern(sources,r.detail?.sourceKey);
+    d[at+6]=intern(correlated,r.correlated);
+    d[at+7]=r.lr;
+    d[at+8]=num(r.strength);
+    d[at+9]=r.cap;
+    d[at+10]=Number(!!r.explicitLr);
+    d[at+11]=Number(r.staticFactory);
+    d[at+12]=num(r.tableLr);
+    d[at+13]=num(r.tableCap);
+    d[at+14]=num(r.requestedCap);
+    d[at+21]=Number(!!r.detail);
   }
   for (const [i, pt] of points.entries()) d.set([num(pt.score), num(pt.observed)], H+W*n+2*i);
   d[50] = n;
@@ -57,8 +69,7 @@ function fuse(items, opts = {}) {
   const input = fusionInput(items, opts);
   const d = new Float64Array(input.length);
   writeFusion(d, input, opts);
-  send(d, 0, input.rows.length, input.points.length);
-  return readFusion(d, input);
+  return send(d, 0, input.rows.length, input.points.length, view => readFusion(view, input));
 }
 
 // Keep authentication and interning local to each candidate. Snapshot
@@ -69,10 +80,11 @@ function fuseBatch(candidates, opts = {}) {
     if (!packet.length) return;
     const data = new Float64Array(words);
     for (const {input, offset} of packet) writeFusion(data.subarray(offset, offset + input.length), input, opts);
-    send(data, 16, packet.length);
-    for (const {candidate, input, offset} of packet) {
-      candidate.fusion = readFusion(data.subarray(offset, offset + input.length), input);
-    }
+    // Read only the private authenticated records while scratch is live.
+    // Candidate setters may reenter the engine, so publish after reset.
+    const results = send(data, 16, packet.length, 0, view => packet.map(({input,offset}) =>
+      readFusion(view.subarray(offset, offset+input.length),input)));
+    for (let i=0;i<packet.length;++i) packet[i].candidate.fusion=results[i];
     packet = [];
     words = 0;
   }
@@ -116,7 +128,7 @@ function readFusion(d, { rows }) {
   meta.set(out, { reasons, score: d[11], stars: [d[12],d[13],d[12],5], mask: d[10], unknown: d[15], tied: d[14] });
   return out;
 }
-function decide(list, opts = {}, fieldInfo = null) {
+function decide(list, opts = {}) {
   const [top = null, runnerUp = null] = list;
   const f = top?.fusion, details = meta.get(f);
   const d = new Float64Array(H);
@@ -124,8 +136,10 @@ function decide(list, opts = {}, fieldInfo = null) {
   if (top) d.set([f.logOdds, Number(!!runnerUp), runnerUp?.fusion.logOdds ?? 0, f.probability, f.identifying,
     f.verified, details.mask, Number(opts.allowTrustedTwoGroup === true), Number(opts.hasUnverifiedNameRival === true),
     verdicts.indexOf(opts.maxVerdict), details.unknown]);
-  if (fieldInfo) d.set(fieldInfo,11);
-  send(d, fieldInfo ? 6 : 1);
+  send(d, 1);
+  return decision(d,top,runnerUp);
+}
+function decision(d,top,runnerUp) {
   return { verdict: verdicts[d[0]], top, runnerUp, margin: d[1], marginRatio: d[2],
     independentGroups: d[3], missing: missing.filter((_, i) => d[4] & (1<<i)) };
 }
@@ -140,9 +154,13 @@ function order(list, field = false) {
       Number(!!c.askedByIvarSpelling), Number(c.source === 'cxx'), pos, key.length], H + 9*i);
     for (let j = 0; j < key.length; ++j) d[H+list.length*9+pos++] = key.charCodeAt(j);
   }
-  send(d, field ? 3 : 2, list.length, m);
   const copy = list.slice();
-  for (let i = 0; i < list.length; ++i) list[i] = copy[d[H+9*i+8]];
+  const sorted = send(d, field ? 3 : 2, copy.length, m, view => {
+    const ids = new Uint32Array((view.length-H-m)/9);
+    for (let i=0;i<ids.length;++i) ids[i]=view[H+9*i+8];
+    return ids;
+  });
+  for (let i = 0; i < list.length; ++i) list[i] = copy[sorted[i]];
   return list;
 }
 function explain(f, limit = 12) { return meta.get(f).reasons.slice(0, limit); }
@@ -152,10 +170,9 @@ function fieldPrior(list, universe) {
   d[0] = universe || 0;
   for (const [i,c] of list.entries()) d.set([Number(!!c.askedByName),Number(!!c.recallLane),
     Number(!!(c.askedBySequence || c.askedByWords)),Number(c.source === 'cxx' && !!c.anonymous)], H+4*i);
-  send(d,4,list.length);
-  return d[0];
+  return send(d,4,list.length,0,view=>view[0]);
 }
-function fieldPlan(list, opts, checked = null) {
+function fieldPlan(list, opts, checked, final = false) {
   const d = new Float64Array(H + 13*list.length);
   d[0] = num(opts.verifiedFamilyCap);
   for (const [i,c] of list.entries()) {
@@ -165,8 +182,15 @@ function fieldPlan(list, opts, checked = null) {
       Number(!!checked?.has(c.key)),Number(c.offset === null),
       Number(c.context?.peripheralPurposeScope === true),f.corroborationScale,f.byFamily.verified || 0], H+13*i+4);
   }
-  send(d,5,list.length);
-  return d;
+  if (final) {
+    const top=list[0].fusion, details=meta.get(top);
+    d.set([details.mask,Number(opts.allowTrustedTwoGroup!==false),
+      opts.hasUnverifiedNameRival==null ? -1 : Number(opts.hasUnverifiedNameRival===true),
+      verdicts.indexOf(opts.maxVerdict),details.unknown,Number(opts.budgetExhausted===true),
+      opts.unverifiedContenderCount || 0],6);
+    d.set([top.probability,top.identifying,top.verified],16);
+  }
+  return send(d,final ? 20 : 5,list.length,0,view=>view.slice(0,final ? 21 : 2));
 }
 function contenders(list, checked, opts) {
   if (!list.length) return [];
@@ -174,13 +198,10 @@ function contenders(list, checked, opts) {
   return { length: d[1], 0: { candidate:list[d[0]] } };
 }
 function fieldResult(list, priorCandidates, opts) {
-  const d = fieldPlan(list,opts);
-  const unverified = opts.hasUnverifiedNameRival ?? !!d[3];
+  const d = fieldPlan(list,opts,null,true);
+  const unverified = opts.hasUnverifiedNameRival ?? !!d[20];
   const count = opts.unverifiedContenderCount || 0;
-  const pair = [list[0], d[2] ? list[d[2]] : null];
-  const result = decide(pair, { allowTrustedTwoGroup:opts.allowTrustedTwoGroup !== false,
-    hasUnverifiedNameRival:unverified, maxVerdict:opts.maxVerdict },
-    [Number(opts.budgetExhausted === true), count, d[4], d[H+9], d[H+10]]);
+  const result = decision(d,list[0],d[19] ? list[d[19]] : null);
   for (const c of list) {
     c.probability = c.fusion.probability;
     c.stars = stars(c.fusion,c === result.top ? result.verdict : null);

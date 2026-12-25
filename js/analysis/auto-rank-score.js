@@ -17,6 +17,51 @@ function address(value) {
   return n;
 }
 
+// REG-AUTO-RANK-LINKS. Group repeated opaque dictionary IDs in encounter
+// order. Later pages supply only a head per key to earlier pages. Each
+// link is a one-based row number and zero ends a chain.
+export function rankLinks(tokens, keys) {
+  const next=new Uint32Array(tokens), heads=new Uint32Array(keys);
+  for (let end=next.length;end>0;) {
+    const first=Math.max(0,end-262144), n=end-first;
+    const page=keys>1048576 ? new Map() : null;
+    if (page) for (let i=first;i<end;++i) {
+      const key=next[i];
+      if (key>=keys) { next[i]=0xffffffff; continue; }
+      if (!page.has(key)) page.set(key,page.size);
+      next[i]=page.get(key);
+    }
+    const count=page ? page.size : keys;
+    const bytes=4*(3+n+count);
+    requireAutoBatch('auto_rank_links','hex_auto_rank_class_refs',bytes,(run,buffer,ptr)=>{
+      const data=new Uint32Array(buffer,ptr,bytes/4);
+      data.set([first,next.length,count]);
+      data.set(next.subarray(first,end),3);
+      if (page) {
+        for (const [key,id] of page) data[3+n+id]=heads[key];
+      } else data.set(heads,3+n);
+      if (run(ptr,bytes,n|0x08000000)!==n) return null;
+      next.set(data.subarray(3,3+n),first);
+      if (page) for (const [key,id] of page) heads[key]=data[3+n+id];
+      else heads.set(data.subarray(3+n));
+      return true;
+    });
+    end=first;
+  }
+  return {next,heads};
+}
+
+function aliasLinks(rows, spelling) {
+  const ids=new Map(), tokens=new Uint32Array(rows.length);
+  for (let i=0;i<rows.length;++i) {
+    const key=spelling ? rows[i].name : rows[i].candidate;
+    let token=ids.get(key);
+    if (token===undefined) { token=ids.size; ids.set(key,token); }
+    tokens[i]=token;
+  }
+  return rankLinks(tokens,ids.size);
+}
+
 // At most two runs occupy scratch at once. Keep an identity together
 // until the native alias winner has been chosen, including aliases whose
 // combined UTF-16 bodies do not fit a single transfer.
@@ -25,15 +70,7 @@ export function pick(rows, mode, flags) {
   let bytes = 16;
   for (const row of rows) bytes += 76 + (mode ? row.name.length*2 : 0);
   if (bytes<=RUN_BYTES*2) return pickBlock(rows,mode,flags);
-  // A transfer run cannot split an alias group. These host buckets
-  // only route oversized packets. Wasm computes the actual alias slots.
-  const groups = new Map();
   const cost = row => 76+(mode ? row.name.length*2 : 0);
-  for (const row of rows) {
-    const key = mode ? row.candidate : row.candidate + ':' + row.name;
-    if (!groups.has(key)) groups.set(key,[]);
-    groups.get(key).push(row);
-  }
   function chunk(list, start) {
     let end=start, used=0;
     while (end<list.length && used+cost(list[end])<=RUN_BYTES) used+=cost(list[end++]);
@@ -57,23 +94,43 @@ export function pick(rows, mode, flags) {
     if (pending.length) runs.push(pickBlock(pending,mode,flags,true).all);
     pending=[];used=0;
   }
-  for (const group of groups.values()) {
-    let total=0;
-    for (const row of group) total+=cost(row);
-    if (used+total>RUN_BYTES) flush();
-    if (total>RUN_BYTES) {
-      let winners=[];
-      for (let j=0;j<group.length;) {
-        const next=chunk(group,j);
-        winners=pickBlock(winners.concat(next),mode,flags,true).all;
-        j+=next.length;
+  function route(list, spelling=false) {
+    const {heads,next}=aliasLinks(list,spelling);
+    for (const head of heads) {
+      if (!next[head-1] && cost(list[head-1])<=RUN_BYTES) {
+        const row=list[head-1], size=cost(row);
+        if (used+size>RUN_BYTES) flush();
+        pending.push(row);
+        used+=size;
+        continue;
       }
-      if (winners.length) runs.push(winners);
-    } else {
-      pending.push(...group);
-      used+=total;
+      let total=0;
+      const group=[];
+      for (let id=head;id;id=next[id-1]) {
+        const row=list[id-1];
+        group.push(row);
+        total+=cost(row);
+      }
+      if (used+total>RUN_BYTES) flush();
+      if (total<=RUN_BYTES) {
+        pending.push(...group);
+        used+=total;
+      } else if (!mode && !spelling) {
+        // Many different labels may share one address. Split only on
+        // exact spelling, preserving the first occurrence of each label.
+        route(group,true);
+      } else {
+        let winners=[];
+        for (let j=0;j<group.length;) {
+          const part=chunk(group,j);
+          winners=pickBlock(winners.concat(part),mode,flags,true).all;
+          j+=part.length;
+        }
+        if (winners.length) runs.push(winners);
+      }
     }
   }
+  route(rows);
   flush();
   while (runs.length>1) {
     const next=[];
@@ -84,10 +141,9 @@ export function pick(rows, mode, flags) {
   const n=all.length;
   if (!n) return {all:[],selected:[],capped:false};
   const size=16+n*8;
-  const owners=Uint32Array.from(all,row => row.owner || 0);
   const result=requireAutoBatch('auto_rank_sample','hex_auto_rank_sample',size,(run,buffer,ptr) => {
     const data=new Uint32Array(buffer,ptr,size/4);
-    data.set(owners,4);
+    for (let i=0;i<n;++i) data[4+i]=all[i].owner || 0;
     if (run(ptr,size,n,mode,flags) || data[1]>n) return null;
     return {ids:data.slice(4+n,4+n+data[1]),capped:!!data[2]};
   });
@@ -131,10 +187,13 @@ function pickBlock(rows, mode, flags, runOnly = false, split = 0) {
     if (runOnly) {
       const right = data.getUint32(8,true);
       if (split && (!count || kept+right!==count)) return null;
-      const all = Array.from(order.subarray(0,count),j => {
-        rows[j].weight = data.getFloat64(16 + j * 64 + (mode === 1 ? 24 : 16), true);
-        return rows[j];
-      });
+      const all = new Array(count);
+      for (let i=0;i<count;++i) {
+        const j=order[i];
+        if (j>=n) return null;
+        rows[j].weight=data.getFloat64(16+j*64+(mode===1?24:16),true);
+        all[i]=rows[j];
+      }
       return {all,left:kept,right,selected:[],capped:false};
     }
     const selected = new Array(kept), all = [];

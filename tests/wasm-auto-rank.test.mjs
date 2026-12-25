@@ -687,3 +687,63 @@ test('REG-AUTO-ALIAS-SLOTS derives native identities from the complete VA and ex
     assert.equal(ex.hex_auto_rank_class_refs(p,bytes,0x20000001),-1);
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-AUTO-RANK-LINKS native grouping preserves repeated owners and labels across packets',async()=>{
+  const {rankLinks,makePick,pick}=await import('../js/analysis/auto-rank-score.js');
+  const before=getWasmCallCount('auto_rank_links');
+  const classOwners=new Map([[4n,'Wallet'],[8n,{primaryOwner:'Coin',sharedOwners:['Wallet']}],[16n,'Wallet']]);
+  const input={classOwners,autoWasm:true};
+  assert.deepEqual(prepareRankContext(input).normalizedClassOwners,prepareRankContext({classOwners}).normalizedClassOwners);
+  assert.equal(getWasmCallCount('auto_rank_links'),before+1);
+  const tokens=new Uint32Array(262149);
+  tokens[0]=tokens[3]=tokens[5]=tokens[tokens.length-1]=1;
+  const {heads,next}=rankLinks(tokens,3);
+  assert.deepEqual([...heads],[2,1,0]);
+  assert.deepEqual([next[0],next[3],next[5],next.at(-1)],[4,6,tokens.length,0]);
+  assert.equal(getWasmCallCount('auto_rank_links'),before+3);
+  assert.throws(()=>mode('js',()=>rankLinks(tokens,3)),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>rankLinks([2],2),{code:'AUTO_WASM_REQUIRED'});
+  const ex=getHexEngineExports(), p=ex.hex_engine_scratch_alloc(20);
+  try {
+    const d=new Uint32Array(ex.memory.buffer,p,5);
+    d.set([0,2,1,0,1]);
+    assert.equal(ex.hex_auto_rank_class_refs(p,20,0x08000001),-1,'self-link');
+    d[4]=3;
+    assert.equal(ex.hex_auto_rank_class_refs(p,20,0x08000001),-1,'past last row');
+  } finally {ex.hex_engine_scratch_reset();}
+  const addr=0xfffffffffffffff0n;
+  const match={effectiveScore:1,diagFactor:1};
+  const rows=Array.from({length:51000},(_,i)=>makePick(addr,addr,String(i%26000).padStart(5,'0'),match,i));
+  const out=pick(rows,0,128);
+  assert.equal(out.all.length,26000);
+  assert.equal(out.selected.length,1200);
+  assert.ok(out.all.every((row,i)=>row===rows[i]));
+  assert.ok(getWasmCallCount('auto_rank_links')>=before+5);
+});
+
+test('REG-AUTO-MEMBER-POOL a single spelling supplies both ivar and property masks without stale links',()=>{
+  const ex=getHexEngineExports(), bytes=4*(10+7*2+3+3+3)+8;
+  const p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,p,bytes/4);
+    const run=()=>ex.hex_auto_rank_fields(p,bytes,1,2,1,2,0x01c00000,1,0);
+    function pack() {
+      data.fill(0);
+      data.set([2,1]);
+      data.set([0,1,1,0,0,0],10);
+      data.set([0,1,0,1,1,0],17);
+      data.set([1,1,1],24);
+      data.set([1,0,4,1,0,1],27);
+      new Uint16Array(ex.memory.buffer,p+bytes-8,4).set([99,111,105,110]);
+    }
+    pack();
+    assert.equal(run(),(2<<8)|193);
+    assert.deepEqual([...data.slice(10,17)],[0,0,17,1,3,1,0]);
+    assert.deepEqual([...data.slice(17,24)],[0,1,33,1,3,1,0]);
+    assert.equal(data[6],2);
+    pack(); data[19]=2;
+    assert.equal(run(),-1,'unmapped member');
+    pack(); data[27]=2;
+    assert.equal(run(),-1,'mask count includes the empty spelling');
+  } finally {ex.hex_engine_scratch_reset();}
+});

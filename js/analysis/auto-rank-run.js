@@ -7,7 +7,7 @@ import { autoVendorBatch } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { scanLexicon } from './auto-rank-text.js';
 import { matchPresets } from './auto-rank-presets.js';
-import { goalFlags, identitySlots, makePick, pick, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
+import { goalFlags, identitySlots, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
 
 const VENDOR_KIND = new Map([
   ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
@@ -122,17 +122,20 @@ export function prepareAutoRank(opts) {
     for (const [addr, row] of normalizedRenames || []) if (!seen.has(addr)) append(addr, row.name);
   }
   const nameHits = matchPresets(dictionary, names.map(s => s.name), 1);
-  const owners = new Map();
-  function ownerEntry(name, entry, shared) {
-    if (!owners.has(name)) owners.set(name, []);
-    owners.get(name).push({entry, shared});
+  const ownerIds = new Map(), entries = [], tokens = [], shared = [];
+  function ownerEntry(name, entry, isShared) {
+    if (!ownerIds.has(name)) ownerIds.set(name,ownerIds.size);
+    tokens.push(ownerIds.get(name));
+    entries.push(entry);
+    shared.push(isShared);
   }
   for (const entry of normalizedClassOwners?.values() || []) {
     if (!inRegion(entry.addr)) continue;
     if (entry.primaryOwner) ownerEntry(entry.primaryOwner, entry, false);
     for (const name of entry.sharedOwners) ownerEntry(name, entry, true);
   }
-  const ownerNames = Array.from(owners.keys());
+  const ownerNames=Array.from(ownerIds.keys());
+  const owners={...rankLinks(tokens,ownerNames.length),entries,shared};
   const ownerHits = matchPresets(dictionary, ownerNames, 10);
   const vendor = vendorLookup(vendors, 7), textVendor = vendorLookup(null, 6);
   const matchedNames = [];
@@ -140,7 +143,7 @@ export function prepareAutoRank(opts) {
   for (const hits of ownerHits.values()) for (const i of hits.keys()) {
     const name = ownerNames[i];
     matchedNames.push(name);
-    for (const {entry} of owners.get(name)) matchedNames.push(entry.primaryOwner);
+    for (let k=owners.heads[i];k;k=owners.next[k-1]) matchedNames.push(entries[k-1].primaryOwner);
   }
   vendor.load(matchedNames);
   return {
@@ -192,8 +195,9 @@ function materializeOwners(ctx, id, flags, machine) {
   const rows = [];
   for (const [i, m] of ctx.ownerHits.get(id)) {
     const name = ctx.ownerNames[i];
-    for (const {entry, shared} of ctx.owners.get(name)) {
-      const a = entry.addr;
+    const {heads,next,entries,shared:flagsByRow}=ctx.owners;
+    for (let k=heads[i];k;k=next[k-1]) {
+      const entry=entries[k-1], shared=flagsByRow[k-1], a=entry.addr;
       const bits = +machine.byAddr.has(a) | +shared << 1 | +!!entry.primaryOwner << 2;
       rows.push({...makePick(a, a, name, m, 0, bits, encodeVendor(ctx.vendor(name)),
         encodeVendor(ctx.vendor(entry.primaryOwner))), entry, shared});
