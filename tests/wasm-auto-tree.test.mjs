@@ -402,3 +402,69 @@ test('REG-AUTO-TREE-EVIDENCE: reject forged caller counts and marker spans', () 
     assert.equal(ex.hex_auto_tree(ptr, 20, 24, 3, 0, 0), -1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-TREE-STREAM: native key tables preserve precedence, duplicates, limits and lazy tail across leases', () => {
+  const before = getWasmCallCount('auto_tree.25');
+  const functions = BigUint64Array.from({ length: 131090 }, (_, i) => base + BigInt(i));
+  functions[65535] = functions[0];
+  functions[131073] = functions[65534];
+  functions[131074] = 0n;
+  functions[131075] = 0xffffffffffffffffn;
+  functions[131076] = 0n;
+  functions[131077] = 0xffffffffffffffffn;
+  const lazy = [0n, base, 0n, base + 3n];
+  const virtualTree = {
+    nodes: new Map([['Unclassified', { id: 'Unclassified', source: 'unclassified', functionAddrs: lazy }]]),
+    functionToFolderId: new Map(lazy.map(va => [va, 'Unclassified'])),
+  };
+  const result = buildSemanticNames({ ...wasm, functions, virtualTree, maxFunctions: 131078,
+    stringsByFunc: new Map([[base, [' a ', 'a', { value: 'b' }]]]) });
+  assert.ok(getWasmCallCount('auto_tree.25') > before);
+  assert.equal(result.byFunction.size, 131078);
+  assert.deepEqual(result.byFunction.get(base).evidence.ownStrings, ['a', 'b']);
+  assert.deepEqual(result.byFunction._unclassifiedAddrs, [0n, base + 3n]);
+  assert.equal(result.byFunction.has(0xffffffffffffffffn), true);
+  assert.equal(result.byFunction.has(functions[131081]), true);
+  assert.equal(result.byFunction.has(functions[131082]), false);
+});
+
+test('REG-TREE-STREAM: use native metadata, alias, locality, evidence and interval joins in automatic builds', () => {
+  const ops = [25, 26, 27, 28, 29, 30, 31, 32];
+  const before = ops.map(id => getWasmCallCount('auto_tree.' + id));
+  const byFunction = new Map([[base, { primaryOwner: 'A::2_word', slotIndex: 0 }],
+    [base + 8n, { primaryOwner: 'A::2_word', slotIndex: 1 }]]);
+  byFunction._forEachPrimaryDetailed = visit => {
+    for (const [va, link] of byFunction)
+      visit(va, link.primaryOwner, 0n, link.slotIndex, false, [], false);
+  };
+  const cxxRtti = { byFunction };
+  const unifiedMetadata = normalizeUnifiedMetadata({ ...wasm, cxxRtti });
+  const functions = [{ start: base + 8n }, { start: base }, { start: base + 4n }, { start: base, size: 4n }];
+  const data = { functions, cxxRtti, unifiedMetadata, textVa: base, rmw: [{ loadOff: 2 }],
+    stringsByFunc: new Map([[base, [' A ', 'A']]]) };
+  const virtualTree = checkTree(data);
+  assert.equal(virtualTree.functionToFolderId.get(base + 4n), 'A/2_word');
+  const names = checkNames({ ...data, virtualTree });
+  assert.equal(names.byFunction.get(base).slotIndex, 0);
+  ops.forEach((id, i) => assert.ok(getWasmCallCount('auto_tree.' + id) > before[i], 'missing op ' + id));
+  const failed = Object.assign(new Error('stopped'), { code: 'AUTO_WASM_REQUIRED' });
+  const provider = { functionList() { throw failed; } };
+  for (const build of [buildSemanticNames, buildVirtualFolderTree])
+    assert.throws(() => build({ ...wasm, functions: provider }), error => error === failed);
+});
+
+test('REG-TREE-STREAM: reject truncated packets, invalid occupancy and cyclic folder parents', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 64);
+    for (let op = 25; op <= 32; ++op)
+      assert.equal(ex.hex_auto_tree(ptr, 4, op, 1, 1, 0), -1);
+    data.fill(0);
+    data.set([2, 0, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 25, 1, 2, 0), -1);
+    data.fill(0);
+    data[3] = data[19] = data[20] = data[21] = 1;
+    data[26] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, 112, 31, 3, 2, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

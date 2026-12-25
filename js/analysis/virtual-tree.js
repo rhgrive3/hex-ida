@@ -44,6 +44,23 @@ class LazyFolderMap extends Map {
       this._isBigIntKeyed = true;
     }
   }
+  _readAuto(keys, normalize) {
+    const values = [];
+    for (let base = 0; base < keys.length; base += 8192) {
+      const group = keys.slice(base, base + 8192);
+      const refs = this._lazySource?._readAuto?.(group, normalize);
+      for (let i = 0; i < group.length; ++i) {
+        const key = group[i];
+        if (!refs || super.has(key) || this._deleted?.has(key)) values.push(this.get(key));
+        else {
+          const id = refs[i] && this._lazyResolver(refs[i]);
+          values.push(id ?? (this._unclassifiedAddrs && binarySearchBigInt(this._unclassifiedAddrs, key)
+            ? this._unclassifiedId : undefined));
+        }
+      }
+    }
+    return values;
+  }
   _resolveLazySourceFolderId(key) {
     if (this._lazySource === null) return undefined;
     const raw = this._lazySource.get(key);
@@ -493,7 +510,7 @@ export function splitSwiftSegments(name, maxDepth = DEFAULT_MAX_DEPTH) {
   return segments;
 }
 
-function collectFunctionAddrs(functions, symbols) {
+function collectFunctionAddrs(functions, symbols, pending = null) {
   const addrSet = new Set();
   let explicitFnNames = null;
 
@@ -502,7 +519,7 @@ function collectFunctionAddrs(functions, symbols) {
       ? (rawAddr >= 0n ? rawAddr : null)
       : toBigIntOrNull(rawAddr);
     if (va == null) return;
-    addrSet.add(va);
+    if (pending) pending.push(va); else addrSet.add(va);
     if (typeof rawName === 'string' && rawName.length > 0) {
       if (explicitFnNames === null) explicitFnNames = new Map();
       if (!explicitFnNames.has(va)) explicitFnNames.set(va, rawName);
@@ -515,7 +532,7 @@ function collectFunctionAddrs(functions, symbols) {
       const item = list[i];
       if (item == null) continue;
       if (typeof item === 'bigint') {
-        if (item >= 0n) addrSet.add(item);
+        if (item >= 0n) { if (pending) pending.push(item); else addrSet.add(item); }
       } else if (typeof item === 'number' || typeof item === 'string') {
         addEntry(item, null);
       } else if (typeof item === 'object') {
@@ -550,7 +567,8 @@ function collectFunctionAddrs(functions, symbols) {
         try {
           const list = functions.functionList(null, 500000);
           if (Array.isArray(list)) ingestArrayLike(list);
-        } catch {
+        } catch (error) {
+          if (pending && error?.code === 'AUTO_WASM_REQUIRED') throw error;
           functionListFailed = true;
         }
         void functionListFailed;
@@ -559,7 +577,7 @@ function collectFunctionAddrs(functions, symbols) {
   }
 
   if (symbols && typeof symbols === 'object') {
-    if (addrSet.size === 0 && symbols.funcs && typeof symbols.funcs.length === 'number') {
+    if ((pending ? pending.length : addrSet.size) === 0 && symbols.funcs && typeof symbols.funcs.length === 'number') {
       ingestArrayLike(symbols.funcs);
     }
   }
@@ -1309,14 +1327,13 @@ export function buildVirtualFolderTree(opts = {}) {
   };
 
   const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
-  const assignCocitationClusters = () => {
+  const assignCocitationClusters = (members = addrSet) => {
     if (!ccList || ccList.length === 0) return;
     // #9993: fast BigInt lists intentionally have no addrSet. Preserve
     // membership without materializing a second index for sorted lists.
     // Regression: virtual-tree.test, typed and unordered cocitation inputs.
     // Only the fast BigInt branch below omits the address set.
     const indexed = /** @type {bigint[] | BigUint64Array | BigInt64Array} */ (addrSet ? null : o.functions);
-    let members = addrSet;
     if (!members) {
       for (let i = 1; i < indexed.length; i++) {
         if (indexed[i] < indexed[i - 1]) {
@@ -1399,9 +1416,10 @@ export function buildVirtualFolderTree(opts = {}) {
     }
   }
 
+  const pending = auto ? [] : null;
   const { addrSet, explicitFnNames } = fastBigIntFunctions
     ? { addrSet: null, explicitFnNames: null }
-    : collectFunctionAddrs(o.functions, o.symbols);
+    : collectFunctionAddrs(o.functions, o.symbols, pending);
 
   // Only remember addresses that a cocitation actually asks about. This
   // keeps the typed fast path from duplicating the whole metadata index.
@@ -1426,7 +1444,8 @@ export function buildVirtualFolderTree(opts = {}) {
     }
   }
   const noteMetadataAddress = (va) => {
-    if (addrSet) addrSet.add(va);
+    if (pending) pending.push(va);
+    else if (addrSet) addrSet.add(va);
     else if (metadataClusterMembership?.has(va)) metadataClusterMembership.set(va, true);
   };
 
@@ -1528,10 +1547,10 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const objcFolderNodeCache = new Map();
   let objcRootIdx = -1;
-  const resolveObjcClassFolderNode = (className) => {
+  const resolveObjcClassFolderNode = (className, clean = null) => {
     const cached = objcFolderNodeCache.get(className);
     if (cached !== undefined) return cached;
-    const trimmed = className.trim();
+    const trimmed = clean ?? className.trim();
     let node = null;
     if (trimmed) {
       if (objcRootIdx < 0) {
@@ -1744,7 +1763,28 @@ export function buildVirtualFolderTree(opts = {}) {
       }
     };
 
-    if (typeof methodsByFn._forEachUnified === 'function') {
+    let autoResolver;
+    if (auto) {
+      autoResolver = auto.bindFolders(methodsByFn,
+        [null, resolveCppClassFolderNode, resolveObjcClassFolderNode, resolveSwiftClassFolderNode],
+        (fnVa, id, shared, owners) => {
+          noteMetadataAddress(fnVa);
+          if (id) {
+            if (useLazyUnified) lazyUnifiedCount++;
+            else functionToFolderId.set(fnVa, id);
+            nodes.get(id).functionAddrs.push(fnVa);
+            tier1Count++;
+          } else if (shared) {
+            const names = owners === undefined ? methodsByFn.get(fnVa)?.sharedOwners : owners;
+            if (!Array.isArray(names) || !names.length) return;
+            const prefix = auto.common(names, maxDepth - 1);
+            if (assignFunction(fnVa, ensureFolderPath([...prefix, 'Shared'], 'namespace', 'cxx-rtti', 'medium'))) {
+              tier1Count++;
+              unifiedSuperCount++;
+            }
+          }
+        });
+    } else if (typeof methodsByFn._forEachUnified === 'function') {
       let lastCppCn = '';
       let lastCppNode = null;
       let lastObjcCn = '';
@@ -1821,7 +1861,7 @@ export function buildVirtualFolderTree(opts = {}) {
     if (useLazyUnified && lazyUnifiedCount > 0) {
       functionToFolderId._attachLazySource(
         methodsByFn,
-        createUnifiedFolderResolver(cppFolderNodeCache, objcFolderNodeCache, swiftFolderNodeCache),
+        autoResolver ?? createUnifiedFolderResolver(cppFolderNodeCache, objcFolderNodeCache, swiftFolderNodeCache),
         lazyUnifiedCount,
         lazyUnifiedCount === methodsByFn.size && !treeState.truncated,
       );
@@ -1912,7 +1952,21 @@ export function buildVirtualFolderTree(opts = {}) {
             }
           }
         };
-        if (useLazyMap) {
+        let autoResolver;
+        if (auto) {
+          autoResolver = auto.bindFolders(byFn, [null, resolveCppClassFolderNode], (fnVa, id, shared, owners) => {
+            noteMetadataAddress(fnVa);
+            if (id) {
+              nodes.get(id).functionAddrs.push(fnVa);
+              lazyRttiCount++;
+              tier1Count++;
+            } else if (shared) {
+              const prev = tier1Count;
+              placeCppClass(fnVa, null, true, owners);
+              if (prev !== tier1Count) rttiSuperCount++;
+            }
+          }, true);
+        } else if (useLazyMap) {
           byFn._forEachPrimary(placeFast);
         } else {
           for (const [fnVa, link] of byFn.entries()) {
@@ -1923,7 +1977,7 @@ export function buildVirtualFolderTree(opts = {}) {
         if (lazyRttiCount > 0) {
           functionToFolderId._attachLazySource(
             byFn,
-            createRttiFolderResolver(cppFolderNodeCache),
+            autoResolver ?? createRttiFolderResolver(cppFolderNodeCache),
             lazyRttiCount,
             lazyRttiCount === byFn.size && !treeState.truncated,
           );
@@ -2022,10 +2076,10 @@ export function buildVirtualFolderTree(opts = {}) {
   let preSortedUnclassNode = null;
   if (auto) {
     const ordered = auto.place({
-      addrSet, stringsMap, apisMap, graph: o.callgraph, callers: callersByCallee, hasCallgraphEdges,
+      addrSet: pending, stringsMap, apisMap, graph: o.callgraph, callers: callersByCallee, hasCallgraphEdges,
       patterns: ROLE_PATTERNS, directories: SOURCE_PATH_GENERIC_DIRS, read: extractTextList,
       folders: functionToFolderId, state: treeState, path: ensureFolderPath, child: ensureChildSegmentIdx,
-      generic: VA_LOCALITY_GENERIC_BUCKETS, tier1Count, vaLocalityByAddr, coCitations: assignCocitationClusters,
+      generic: VA_LOCALITY_GENERIC_BUCKETS, tier1Count, vaLocalityByAddr, coCitations: assignCocitationClusters, hasClusters: !!ccList?.length,
       assign(va, id, tier, reason = 0) {
         if (!assignFunction(va, id)) return false;
         if (tier === 2) tier2Count++;
@@ -2040,7 +2094,6 @@ export function buildVirtualFolderTree(opts = {}) {
       },
     });
     for (const va of ordered) {
-      if (functionToFolderId._hasAssigned(va)) continue;
       if (!preSortedUnclassNode) {
         preSortedUnclassNode = ensureFolderPathNode([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
         if (!preSortedUnclassNode) break;

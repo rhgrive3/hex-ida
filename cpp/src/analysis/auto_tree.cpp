@@ -271,7 +271,18 @@ bool transform(U* p, U words, U n, U mode, U limit) {
     else if (mode==16) {
       if (at(s,0,lit(u"_Z")) || at(s,0,lit(u"__Z"))) out.add(lit(u"1"));
     }
-    else return false;
+    else if (mode==17) {
+      bool first=true;
+      for (U j=0;j<len && out.used<40;++j) {
+        const C c=s[j];
+        if (!lower(c) && !upper(c) && !digit(c)) { first=true; continue; }
+        if (!out.used && digit(c)) out.add(lit(u"Obj"));
+        out.p[out.used++]=first && lower(c) ? c-32 : c;
+        first=false;
+      }
+    } else if (mode==18) {
+      out.p[out.used++]=listed(s,lit(u"objc"))?'2':listed(s,lit(u"swift"))?'3':'1';
+    } else return false;
     p[2*i+1]=out.used;
     left-=3*len+4; base+=3*len+4;
   }
@@ -731,6 +742,174 @@ bool folder_queue(U* p,U words,U n) {
   return true;
 }
 
+// REG-TREE-STREAM (tests/wasm-auto-tree.test.mjs). The first occurrence
+// owns the handle, even when a lazy VA reappears in a later function list.
+// Closed tables may only answer lookups. The last table inserts until
+// half-full, leaving unmatched rows for the next table. Occupancy is the
+// nonzero payload, so both 0 and UINT64_MAX are valid keys.
+bool address_stream(U* p,U words,U n,U slots,U lookup) {
+  if (words<4 || n>(words-4)/4 || slots<2 || (slots&(slots-1)) ||
+      slots>(words-4-4*n)/3 || p[0]>slots/2 || p[1]>p[2] || lookup>1) return false;
+  U* table=p+4+4*n;
+  p[3]=0;
+  for (U i=0;i<n;++i) {
+    auto* r=p+4+4*i;
+    if (r[3]) continue;
+    // Both halves participate; page alignment is common for binary data.
+    U h=(r[0]*0x9e3779b9u)^(r[1]*0x85ebca6bu);
+    h^=h>>16; h*=0x7feb352du; h^=h>>15;
+    const U step=(h>>16)|1;
+    for (U probes=0;;++probes,h+=step) {
+      if (probes>=slots) return false;
+      U* entry=table+3*(h&(slots-1));
+      if (entry[2]) {
+        if (entry[0]!=r[0] || entry[1]!=r[1]) continue;
+        r[3]=entry[2]; r[2]=0;
+      } else if (!lookup && p[1]<p[2]) {
+        if (p[0]==slots/2) { p[3]=1; break; }
+        if (!r[2]) return false;
+        entry[0]=r[0]; entry[1]=r[1]; entry[2]=r[3]=r[2];
+        ++p[0]; ++p[1];
+      } else if (!lookup) r[2]=0;
+      break;
+    }
+  }
+  return true;
+}
+
+// Queue entries name host iterators. Evidence precedes owner and locality
+// maps. Pure unclassified functions consume budget before the final lists.
+bool queue_plan(U* p,U words) {
+  if (words<16) return false;
+  const U sources[]={4,1,2,3,5,6,7,8,9,10,11,12,13};
+  for (U i=0;i<13;++i) p[3+i]=sources[i];
+  p[0]=p[0]<p[1] && p[0]<p[2];
+  return true;
+}
+
+// Each handle carries the class's previously selected prefix. REG-AUTO-POOL:
+// late evidence remains eligible until 24 distinct nonempty labels are seen.
+bool pools(U* p,U words,U groups,U n) {
+  if (groups>words/25 || n>(words-25*groups)/2) return false;
+  const U* data=p+25*groups;
+  for (U i=0;i<n;++i) {
+    U key=data[2*i],id=data[2*i+1];
+    if (!key || !id) continue;
+    if (key>groups) return false;
+    U* row=p+25*(key-1);
+    if (row[0]>24) return false;
+    U j=0;
+    while (j<row[0] && row[j+1]!=id) ++j;
+    if (j==row[0] && j<24) row[++row[0]]=id;
+  }
+  return true;
+}
+
+// Resolve a route once for each distinct language and class spelling.
+// Output 4 requests the shared C++ namespace when no primary is usable.
+bool routes(U* p,U words,U n) {
+  if (n>words/4) return false;
+  for (U i=0;i<n;++i) {
+    auto* r=p+4*i;
+    const U route=r[0]==2 || r[0]==3 ? r[0] : 1;
+    r[3]=r[1]?route:(route==1 && r[2]?4:0);
+  }
+  return true;
+}
+
+// Encode each folder once. A helper votes for its parent and cannot form
+// a second helpers/helpers level. Store the locality flags on the same row.
+bool folders(U* p,U words,U n) {
+  if (n>words/8) return false;
+  for (U i=0;i<n;++i) {
+    U* r=p+8*i;
+    r[6]=r[1]==3 ? r[0] : r[5];
+    const Ancestor node{r[5],r[1],r[2],r[3],r[4]};
+    r[7]=U(node.tier1()) | (U(node.synthetic())<<1) | (U(node.reserved!=0)<<2)
+       | (U(node.kind==1 || node.kind==2)<<3) | (U(node.kind==1)<<4);
+  }
+  return true;
+}
+
+// REG-TREE-STREAM. Snapshot all labels before publishing any gap. A
+// locality result at the end of a block must not anchor the next block.
+// Parent indices decrease strictly. Walk both chains from the larger index
+// until they meet, carrying unfinished pairs down to the next folder page.
+bool join_locality(U* p,U words,U n,U count,U first) {
+  if (n>words/8 || count>(words-8*n)/2 || first>none-count) return false;
+  struct Row { V va; U node,flags,left,right,target,reason; };
+  auto* rows=reinterpret_cast<Row*>(p);
+  const auto* table=p+8*n;
+  U prev=none;
+  for (U i=0;i<n;++i) {
+    auto& row=rows[i];
+    if (!(row.flags&1)) continue;
+    if (prev!=none && i-prev>1 && i-prev<=65 && row.va-rows[prev].va<=262144) {
+      auto& a=row.left;
+      auto& b=row.right;
+      while (a && b && (a>=first || b>=first)) {
+        U& higher=a>b?a:b;
+        if (higher-first>=count) return false;
+        const U* node=table+2*(higher-first);
+        if (node[0]>=higher) return false;
+        if (a!=b) { higher=node[0]; continue; }
+        const bool exact=a==row.node && b==rows[prev].node;
+        if (node[1]&2) { a=b=node[0]; continue; }
+        if (!(node[1]&4) && (node[1]&8)) {
+          for (U j=prev+1;j<i;++j) if (!rows[j].node) {
+            rows[j].target=a;
+            rows[j].reason=exact && (node[1]&16)?1:2;
+          }
+        }
+        a=b=0;
+      }
+    }
+    prev=i;
+  }
+  return true;
+}
+
+bool anchors(U* p,U words,U n) {
+  if (n>words/8) return false;
+  U prior=0;
+  for (U i=0;i<n;++i) {
+    U* row=p+i*8;
+    row[4]=prior;
+    row[5]=row[2];
+    if (row[3]&1) prior=row[2];
+  }
+  return true;
+}
+
+// Carry one unresolved interval across a sorted run. A duplicate can fill
+// an absent end, never replace a valid one. Only the final run may assume
+// the default 4 KiB extent. REG-TREE-STREAM.
+bool intervals(U* p,U words,U n,U last) {
+  if (words<10 || n>(words-10)/6 || last>1 || p[0]>1) return false;
+  auto* values=reinterpret_cast<V*>(p+2);
+  auto* rows=values+2;
+  V start=values[0], end=values[1];
+  U written=0;
+  for (U i=0;i<n;++i) {
+    const V va=rows[3*i], stop=rows[3*i+1], size=rows[3*i+2];
+    if (p[0] && start>va) return false;
+    if (p[0] && start!=va) {
+      rows[written++]=start;
+      rows[written++]=end?end:va;
+      end=0;
+    }
+    start=va;
+    p[0]=1;
+    if (!end) end=stop>va ? stop : size && size<=~V(0)-va ? va+size : 0;
+  }
+  if (last && p[0]) {
+    rows[written++]=start;
+    rows[written++]=end?end:start+4096;
+  }
+  values[0]=start; values[1]=end; p[1]=written/2;
+  return true;
+}
+
 bool rmw(U* p,U words,U groups,U n) {
   if (groups>words/2 || n>(words-groups*2)/2) return false;
   U* hits=p+groups*2;
@@ -792,6 +971,9 @@ bool backing(U* p,U words,U n) {
     if (r.owner || r.owners) ++p[0];
     r.flags=(!valid || !r.owner || r.shared || r.owners>1) ? 1 : 0;
     if (r.owner && (!r.known || r.vtable)) r.flags|=2;
+    if (r.owner || r.owners) r.flags|=4;
+    if (valid) r.flags|=8;
+    if (!r.owner || r.shared || r.owners>1) r.flags|=16;
   }
   return true;
 }
@@ -927,6 +1109,14 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 22: ok=evidence(ptr,words,n,m); break;
     case 23: ok=match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
+    case 25: ok=address_stream(ptr,words,n,m,flags); break;
+    case 26: ok=queue_plan(ptr,words); break;
+    case 27: ok=pools(ptr,words,n,m); break;
+    case 28: ok=routes(ptr,words,n); break;
+    case 29: ok=folders(ptr,words,n); break;
+    case 30: ok=anchors(ptr,words,n); break;
+    case 31: ok=join_locality(ptr,words,n,m,flags); break;
+    case 32: ok=intervals(ptr,words,n,flags); break;
   }
   return ok ? 0 : -1;
 }
