@@ -55,6 +55,27 @@ static void check_branch_runs() {
 int main() {
   check_branch_runs();
   {
+    // REG-STAGE1-OWNERS: the first backedge crosses the boundary at
+    // byte five. The second stays in the aligned [8,20) range.
+    uint32_t page[]={0,UINT32_MAX,5,12,4,0,0,16,8,0,0};
+    assert(hex_function_windows(page,sizeof(page),2,9,1,20)==0);
+    assert(page[0]==1 && page[3]==16 && page[4]==8 && page[5]==8 && page[6]==20);
+  }
+  {
+    // REG-DISCOVERY-EVENTS: preserve RET + two words across a flush.
+    // A relocated BL must not seed a target. A negative displacement
+    // on the final unrelocated BL reaches offset zero.
+    uint32_t events[1+9*3]={12};
+    events[2]=(HEX_ARM64_KIND_RET<<16)|(1u<<28)|(1u<<25);
+    events[10]=4; events[11]=HEX_ARM64_KIND_CALL<<16; events[14]=1;
+    events[19]=8; events[20]=HEX_ARM64_KIND_CALL<<16; events[22]=uint32_t(-8);
+    assert(hex_function_windows(events,sizeof(events)-4,3,8,12,3)<0);
+    assert(hex_function_windows(events,sizeof(events),3,8,12,4)<0);
+    assert(hex_function_windows(events,sizeof(events),3,8,12,3)==0);
+    assert(events[0]==2 && events[1]==1 && events[2]==4 && (events[7]>>16)==255);
+    assert(events[10]==256 && events[11]==8 && events[12]==0);
+  }
+  {
     alignas(8) static uint32_t wire[65536];
     const char input[]="void f(void *p)\0{\0    *(uint64_t *)p = 1;\0    *(uint64_t *)((uint8_t *)p + 8) = 2;\0}";
     for (uint32_t op=1;op<=13;++op) {

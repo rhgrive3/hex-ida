@@ -918,7 +918,7 @@ struct LoopValues {
 };
 struct LoopHeader {
   LoopValues values;
-  uint32_t offset, reserved;
+  uint32_t offset, accumulated;
 };
 struct LoopState {
   LoopValues values;
@@ -1031,6 +1031,11 @@ HEX_WASM_EXPORT("hex_arm64_scan_loop_kills")
 int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_t base,
     uint32_t offset, const uint32_t* marks, LoopState* state, LoopHeader* headers,
     uint32_t slots, uint32_t* masks, uint32_t capacity, uint32_t full_decode) {
+  // REG-STAGE1-OWNERS (tests/wasm-parallel-stage1.test.mjs). A header
+  // may have backedges in several pages. In automatic scans carry the
+  // union with the snapshot, preserving per-edge masks in legacy modes.
+  const bool accumulate = (full_decode & 0x100u) != 0;
+  full_decode &= ~0x100u;
   if (full_decode > 1u || count > 8192u || slots > 16384u || capacity > count ||
       count > (UINT32_MAX - offset) / 4u || base > UINT64_MAX - offset - count * 4u ||
       !stage1_slice(words, count) || !stage1_slice(marks, count) || !stage1_slice(state, 1) ||
@@ -1059,6 +1064,10 @@ int32_t hex_arm64_scan_loop_kills(const uint32_t* words, uint32_t count, uint64_
       for (unsigned r = 0; r < 32; ++r) {
         if (state->written[r] <= before.offset) continue;
         if (!(comparable & (1u << r)) || before.values.reg[r] != now.reg[r]) mask |= 1u << r;
+      }
+      if (accumulate) {
+        headers[check - 1].accumulated |= mask;
+        mask = headers[check - 1].accumulated;
       }
       masks[n++] = mask;
     }

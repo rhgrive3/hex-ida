@@ -215,7 +215,7 @@
   // REG-STAGE1-BATCH (scan-parallel-equivalence): only iterate sparse
   // boundaries and branch events in JS. A header survives a batch boundary
   // only if a later edge still needs it. Never share state between jobs.
-  function createLoopScan(bridge, regionVm, ranges, lastEdge, edgeTargets, entries, fullDecode) {
+  function createLoopScan(bridge, regionVm, ranges, lastEdge, edgeTargets, entries, fullDecode, autoWasm) {
     const state = new Uint32Array(100);
     const headers = new Map();
     const targets = Uint32Array.from(lastEdge.keys()).sort();
@@ -256,7 +256,7 @@
         for (const [target, slot] of slots) {
           if (target < lo) snapshots.set(headers.get(target), (slot - 1) * 68);
         }
-        const masks = bridge.wasmScanArm64LoopKills(part, regionVm, lo, marks, state, snapshots, checks.length, fullDecode);
+        const masks = bridge.wasmScanArm64LoopKills(part, regionVm, lo, marks, state, snapshots, checks.length, fullDecode, autoWasm);
         if (!masks || masks.length !== checks.length) return false;
         for (const [target, slot] of slots) {
           if (lastEdge.get(target) < hi) headers.delete(target);
@@ -265,7 +265,7 @@
         for (let i = 0; i < checks.length; i++) {
           if (!masks[i]) continue;
           const pc = regionVm + BigInt(checks[i]);
-          entries.set(pc, ((entries.get(pc) || 0) | masks[i]) >>> 0);
+          entries.set(pc, autoWasm ? masks[i] : ((entries.get(pc) || 0) | masks[i]) >>> 0);
         }
       }
       return true;
@@ -303,8 +303,12 @@
       : (pos, len) => readFileBlock(ctx.file, regionFileOffset, pos, len);
     const maybeYield = createYielder(16);
 
-    const fnOffsets = new Array(fnStarts.length);
-    for (let i = 0; i < fnStarts.length; i++) fnOffsets[i] = Number(fnStarts[i] - regionVm);
+    const fnOffsets = [];
+    for (let i = 0; i < fnStarts.length; i++) {
+      // Coalesce adjacent duplicate wire keys to bound a 64K-word page
+      // to 262144 byte positions plus its two neighboring boundaries.
+      if (!ctx.autoWasm || !i || fnStarts[i] !== fnStarts[i - 1]) fnOffsets.push(Number(fnStarts[i] - regionVm));
+    }
     const activeFuncs = fnOffsets.length > 0 ? new Uint8Array(fnOffsets.length + 1) : null;
 
     const edgeTargets = new Map();
@@ -325,6 +329,42 @@
       edgeTargets.set(byteOff, targetOff);
       lastEdge.set(targetOff, byteOff);
       if (activeFuncs) activeFuncs[currentFuncBucket] = 1;
+    }
+
+    // REG-STAGE1-OWNERS: send the boundary immediately before and after
+    // each page too. The engine returns only admitted edges and newly
+    // activated ranges. No scratch view survives a yield.
+    const nativeRanges = [];
+    let functionPage = 0;
+    function acceptNativeEdges(edges, lo, hi) {
+      if (!edges.length) return;
+      while (functionPage < fnOffsets.length && fnOffsets[functionPage] < lo) functionPage++;
+      const first = Math.max(0, functionPage - 1);
+      let end = functionPage;
+      while (end < fnOffsets.length && fnOffsets[end] < hi) end++;
+      if (end < fnOffsets.length) end++;
+      const count = edges.length / 2;
+      const data = new Uint32Array(2 + end - first + 4 * count);
+      data[0] = chunkStart;
+      data[1] = nativeRanges.at(-1)?.start ?? 0xffffffff;
+      for (let i = first; i < end; ++i) data[2 + i - first] = fnOffsets[i];
+      for (let i = 0, j = 2 + end - first; i < edges.length; i += 2, j += 4) {
+        data[j] = edges[i];
+        data[j + 1] = edges[i + 1];
+      }
+      const rows = ctx.bridge.wasmDiscoveryDecisions?.(data, 22, count, 9, end - first, chunkEnd);
+      if (!rows || rows.length % 4 || rows.length > count * 4) {
+        throw new Error('AUTO_WASM_REQUIRED: loop_owners');
+      }
+      for (let i = 0; i < rows.length; i += 4) {
+        const source = rows[i], target = rows[i + 1], start = rows[i + 2];
+        if (start === 0xffffffff) crossChunkForwardSet.add(regionVm + BigInt(target));
+        else {
+          edgeTargets.set(source, target);
+          lastEdge.set(target, source);
+          if (rows[i + 3]) nativeRanges.push({start, end:rows[i + 3]});
+        }
+      }
     }
 
     const branchKinds = Words.KIND;
@@ -349,7 +389,10 @@
           const edges = ctx.bridge.wasmScanArm64Branches(part, regionVm, pos + decoded * 4,
             chunkStart, chunkEnd, Number(regionSize));
           if (!edges) { useNative = false; break; }
-          for (let e = 0; e < edges.length; e += 2) {
+          if (ctx.autoWasm) {
+            const offset = pos + decoded * 4;
+            acceptNativeEdges(edges, offset, offset + part.byteLength);
+          } else for (let e = 0; e < edges.length; e += 2) {
             const byteOff = edges[e], targetOff = edges[e + 1];
             if (targetOff >= chunkEnd) crossChunkForwardSet.add(regionVm + BigInt(targetOff));
             else addBackwardEdge(byteOff, targetOff);
@@ -413,8 +456,8 @@
         const rem = rel % 4;
         return rem === 0 ? off : off + (4 - rem);
       };
-      const activeRanges = [];
-      if (activeFuncs) {
+      const activeRanges = nativeRanges;
+      if (!ctx.autoWasm && activeFuncs) {
         for (let b = 0; b < activeFuncs.length; b++) {
           if (!activeFuncs[b]) continue;
           const rawStart = b === 0 ? chunkStart : fnOffsets[b - 1];
@@ -423,12 +466,12 @@
           const end = Math.min(chunkEnd, alignUpInChunk(rawEnd));
           if (start < end) activeRanges.push({ start, end });
         }
-      } else {
+      } else if (!ctx.autoWasm) {
         activeRanges.push({ start: chunkStart, end: chunkEnd });
       }
 
       const scanLoops = useNative && ctx.bridge?.wasmScanArm64LoopKills
-        ? createLoopScan(ctx.bridge, regionVm, activeRanges, lastEdge, edgeTargets, entries, Words.isExplicitWasmMode?.()) : null;
+        ? createLoopScan(ctx.bridge, regionVm, activeRanges, lastEdge, edgeTargets, entries, Words.isExplicitWasmMode?.(), ctx.autoWasm) : null;
       if (ctx.autoWasm && !scanLoops) throw new Error('AUTO_WASM_REQUIRED: loop_kills');
       const K = Words.KIND;
       const values = new Array(32).fill(null);

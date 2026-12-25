@@ -423,6 +423,15 @@ test('REG-DISCOVERY-CHAIN: solve adjacent branch runs once and keep the pass-ord
   }
   assert.equal(calls.filter(m=>m===7).length,5);
   assert.equal(calls.includes(5),false);
+  // REG-DISCOVERY-EVENTS: each retained B must see its successor even
+  // when every single word, including the final RET, arrives separately.
+  const eventCalls=calls.filter(m=>m===8).length;
+  assert.ok(eventCalls>0);
+  assert.equal(await run(words,4,{...batch,DISCOVERY_SCAN_WORDS:1}),await run(words,4));
+  assert.ok(calls.filter(m=>m===8).length>=eventCalls+words.length);
+  await assert.rejects(run(words,6,{...engine,wasmDiscoveryDecisions(data,op,n,mode,...rest) {
+    return op===22 && mode===8 ? null : engine.wasmDiscoveryDecisions(data,op,n,mode,...rest);
+  }}),{code:'AUTO_WASM_REQUIRED'});
   await assert.rejects(run(words,6,{...engine,wasmDiscoveryDecisions(data,op,n,mode,...rest) {
     return op===22 && mode===7 ? null : engine.wasmDiscoveryDecisions(data,op,n,mode,...rest);
   }}),{code:'AUTO_WASM_REQUIRED'});
