@@ -22,8 +22,8 @@ import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-
 import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
-import { fingerprintFunctions, symbolFingerprints } from './fingerprint/index.js';
-import { autoSymbolWindows, rankApplicationFunctions } from './recognition/classifier.js';
+import { fingerprintFunctions } from './fingerprint/index.js';
+import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
@@ -155,29 +155,46 @@ export async function buildRecognitionState({
   for (let i = 0; i < count; i++) {
     if (!isCurrent()) return null;
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
-    const windowEnd = sym.functionWindowBound?.(address) || null;
+    const windowEnd = (sym.functionWindowBound === SymbolIndex.prototype.functionWindowBound
+      ? sym.functionWindowBound(address,i) : sym.functionWindowBound?.(address)) || null;
     const owners = autoWasm ? fields?.ownersOf?.(address) : null;
     const owner = owners ? owners[0] : fields?.ownerOf?.(address) || null;
-    const swiftName = !autoWasm && name && /^(.*)::method_(\d+)$/.exec(name);
-    functions[i] = {
-      address, name, ...(autoWasm ? { windowEnd, ownerCount:owners?.length ?? Number(!!owner) } : { size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0 }),
-      objc: owner?.className ? { class: owner.className } : emptyMetadata,
-      swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
-      strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
-    };
+    if (autoWasm) {
+      const className = owner?.className;
+      functions[i] = { address, name, windowEnd, ownerCount:className ? owners?.length ?? 1 : 0,
+        objc:className ? { class:className } : null };
+    } else {
+      const swiftName = name && /^(.*)::method_(\d+)$/.exec(name);
+      functions[i] = {
+        address, name, size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0,
+        objc: owner?.className ? { class: owner.className } : emptyMetadata,
+        swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
+        strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
+      };
+    }
     if ((i & 8191) === 8191) await Promise.resolve();
   }
-  if (autoWasm) autoSymbolWindows(functions);
-  const fingerprints = autoWasm ? symbolFingerprints(functions) : fingerprintFunctions(functions);
-  /** @type {Array<{ function: Record<string, unknown>, index: number, score: number, classification: { classification: unknown, confidence: number, evidence: unknown, hardSuppress: boolean }, knowledge?: { propagated?: boolean, ambiguous?: boolean, truncated?: boolean, candidate?: { names?: string[] }, confidence?: number, sourceId?: string | null } }>} */
-  const ranked = rankApplicationFunctions(fingerprints, () => ({ notKnownVendor: true }), autoWasm);
-  const knowledgeCount = Math.min(limit, ranked.length);
+  const records = autoWasm ? recognizeSymbols(functions,isCurrent)
+    : rankApplicationFunctions(fingerprintFunctions(functions), () => ({ notKnownVendor:true })).map(x => ({
+      address:x.function.address, name:x.function.name || null, originalName:x.function.name || null,
+      score:x.score, classification:x.classification.classification, confidence:x.classification.confidence,
+      evidence:x.classification.evidence, fingerprint:x.function, knowledge:null, knowledgeConfidence:0, knowledgeSourceId:null,
+    }));
+  if (!records) return null;
+  const knowledgeCount = Math.min(limit, records.length);
   let knowledgeMatches = 0, knowledgeAmbiguous = 0;
   for (let i = 0; i < knowledgeCount; i++) {
     if (!isCurrent()) return null;
     try {
-      const propagated = await knowledge?.propagate?.(ranked[i].function, { threshold: 0.84, ambiguityWindow: 0.035, ...(autoWasm ? {autoWasm:true} : {}) });
-      if (propagated?.propagated) { ranked[i].knowledge = propagated; knowledgeMatches++; }
+      const propagated = await knowledge?.propagate?.(records[i].fingerprint, { threshold: 0.84, ambiguityWindow: 0.035, ...(autoWasm ? {autoWasm:true} : {}) });
+      if (propagated?.propagated) {
+        const record = records[i];
+        record.knowledge = propagated.candidate || null;
+        record.name = record.knowledge?.names?.[0] || record.originalName;
+        record.knowledgeConfidence = propagated.confidence || 0;
+        record.knowledgeSourceId = propagated.sourceId || null;
+        knowledgeMatches++;
+      }
       else if (propagated?.ambiguous || propagated?.truncated) knowledgeAmbiguous++;
     } catch (error) {
       if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
@@ -185,24 +202,12 @@ export async function buildRecognitionState({
     }
     if ((i & 63) === 63) await Promise.resolve();
   }
-  const records = ranked.map((x) => {
-    const known = x.knowledge?.candidate || null;
-    return {
-      address: x.function.address,
-      name: known?.names?.[0] || x.function.name || null,
-      originalName: x.function.name || null,
-      score: x.score, classification: x.classification.classification,
-      confidence: x.classification.confidence, evidence: x.classification.evidence,
-      fingerprint: x.function, knowledge: known, knowledgeConfidence: x.knowledge?.confidence || 0,
-      knowledgeSourceId: x.knowledge?.sourceId || null,
-    };
-  });
   return {
     gen: sym.gen, records, total, scannedCount: count,
     complete: count === total && sym.functionStartsComplete === true,
     truncationReason: count === total ? (sym.functionStartsComplete === true ? null : 'function-discovery-incomplete') : 'function-budget',
     binaryHash, knowledge, knowledgeScanned: knowledgeCount, knowledgeMatches, knowledgeAmbiguous,
-    knowledgeComplete: knowledgeCount === ranked.length,
+    knowledgeComplete: knowledgeCount === records.length,
   };
 }
 

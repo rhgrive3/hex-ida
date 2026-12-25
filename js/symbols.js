@@ -404,14 +404,14 @@ export class SymbolIndex {
     return p ? { ...p } : DEFAULT_BINARY_SYMBOL_PROVENANCE;
   }
 
-  functionEvidence(addr) {
+  functionEvidence(addr, hint = -1) {
     if (!isCanonicalAddress(addr)) return null;
     if (this._functionProvenanceMap !== null) return this._functionProvenanceMap.get(addr.toString()) || null;
     if (this._functionProvenanceOverrides !== null) {
       const ov = this._functionProvenanceOverrides.get(addr.toString());
       if (ov !== undefined) return ov || null;
     }
-    const i = this._floorFuncs(addr);
+    const i = this._indexOrFloor(addr,hint);
     if (i < 0 || this.funcs[i] !== addr) return null;
     const p = this._rawFunctionProvenance ? this._rawFunctionProvenance[i] : null;
     return p ? { ...p } : this._defaultFuncProvenance;
@@ -483,6 +483,16 @@ export class SymbolIndex {
       else hi = mid;
     }
     return lo;
+  }
+
+  // REG-SYMBOL-INDEX (wasm-auto-recognition.test.mjs): a stale hint of
+  // 0 for address 12 in [4,12,28] must yield a bound of 28, never 12.
+  // Accept only the exact rightmost match that _floorFuncs would return.
+  _indexOrFloor(addr, hint) {
+    const funcs = this.funcs;
+    if (Number.isInteger(hint) && hint >= 0 && hint < funcs.length &&
+        funcs[hint] === addr && (hint+1 === funcs.length || funcs[hint+1] > addr)) return hint;
+    return this._floorFuncs(addr);
   }
 
   /** this.funcs (BigUint64Array) 専用のモノモーフィック _floor。 */
@@ -728,12 +738,12 @@ export class SymbolIndex {
    * DT_INIT/DT_FINI の loader contract が許可した section-backed analysis window。
    * exact function extent ではないため、exact start 以外の containment には使わない。
    */
-  functionAnalysisWindow(addr) {
+  functionAnalysisWindow(addr, hint = -1) {
     if (!isCanonicalAddress(addr)) return null;
-    const i = this._floorFuncs(addr);
+    const i = this._indexOrFloor(addr,hint);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (this._functionEnd(i) != null) return null;
-    const provenance = this.functionEvidence(addr);
+    const provenance = this.functionEvidence(addr,i);
     const contracts = Array.isArray(provenance?.loaderEntryContracts)
       ? provenance.loaderEntryContracts.filter((value) => value === 'DT_INIT' || value === 'DT_FINI')
       : [];
@@ -762,12 +772,12 @@ export class SymbolIndex {
   }
 
   /** addr を含む関数の解析窓の右端（先頭でなくても、floor した関数の窓）。締める境界が無ければ null。 */
-  functionWindowBound(addr) {
+  functionWindowBound(addr, hint = -1) {
     if (!isCanonicalAddress(addr)) return null;
-    const i = this._floorFuncs(addr);
+    const i = this._indexOrFloor(addr,hint);
     if (i < 0) return null;
     const start = this.funcs[i];
-    const loaderWindow = addr === start ? this.functionAnalysisWindow(start) : null;
+    const loaderWindow = addr === start ? this.functionAnalysisWindow(start,i) : null;
     const hasExplicitEndTable = !!(this.funcEnds && i < this.funcEnds.length);
     const bound = loaderWindow?.end ?? this._containmentBound(i, { allowRegionEnd: !hasExplicitEndTable });
     if (bound == null || addr >= bound) return null;

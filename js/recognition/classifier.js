@@ -1,7 +1,7 @@
 import { getEngineMode, recordFallback } from '../core/hex-engine-bridge.js';
 import { runAutoBatch, autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { rankCandidateBatch } from '../analysis/rank-wasm.js';
-import { fingerprintFunction } from '../fingerprint/index.js';
+import { canonicalFingerprintAddress, fingerprintFunction, projectSymbolFingerprint, symbolHashes } from '../fingerprint/index.js';
 export const FUNCTION_CLASSES = Object.freeze(['APPLICATION','SYSTEM','RUNTIME','SDK','LIBRARY','GENERATED','UNKNOWN']);
 
 const RUNTIME_IMPORTS = [/^_?objc_/, /^_?swift_/, /^_?dyld_/, /^_?__?cxa_/, /^_?pthread_/, /^_?malloc$/, /^_?free$/, /^il2cpp_/, /^mono_/];
@@ -174,6 +174,21 @@ function rankIndividual(row, context) {
   return row;
 }
 
+function recognitionEvidence(classification, flags, runtimeImport) {
+  const evidence = [];
+  if (classification === 'GENERATED') evidence.push('compiler-generated-name');
+  else if (classification === 'RUNTIME') evidence.push('runtime-symbol-name');
+  else if (classification === 'APPLICATION' || classification === 'UNKNOWN') {
+    if (flags & 1) evidence.push('custom-objc-type');
+    if (flags & 2) evidence.push('custom-swift-type');
+    if (flags & 4) evidence.push('state-writes');
+    if (flags & 16) evidence.push('application-entry-path');
+    if (flags & 32) evidence.push('not-known-vendor');
+    if (runtimeImport) evidence.push('uses-runtime-api');
+  } else return null;
+  return evidence;
+}
+
 function rankFingerprintBatch(batch, bytes, strict) {
   const result = runAutoBatch('auto_recognition', 'hex_auto_recognition', bytes, (recognize, buffer, ptr) => {
     const data = new DataView(buffer, ptr, bytes);
@@ -196,17 +211,8 @@ function rankFingerprintBatch(batch, bytes, strict) {
       const confidence = data.getFloat64(at + 8, true);
       const score = data.getFloat64(at + 16, true);
       if (!(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
-      const evidence = [];
-      if (classification === 'GENERATED') evidence.push('compiler-generated-name');
-      else if (classification === 'RUNTIME') evidence.push('runtime-symbol-name');
-      else if (classification === 'APPLICATION' || classification === 'UNKNOWN') {
-        if (flags & 1) evidence.push('custom-objc-type');
-        if (flags & 2) evidence.push('custom-swift-type');
-        if (flags & 4) evidence.push('state-writes');
-        if (flags & 16) evidence.push('application-entry-path');
-        if (flags & 32) evidence.push('not-known-vendor');
-        if (runtimeImport) evidence.push('uses-runtime-api');
-      } else return null;
+      const evidence = recognitionEvidence(classification, flags, runtimeImport);
+      if (!evidence) return null;
       row.classification = { classification, confidence, evidence, hardSuppress:classification === 'GENERATED' || classification === 'RUNTIME' };
       row.score = score;
     }
@@ -264,12 +270,17 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
   });
   if (batch.length) rankFingerprintBatch(batch, bytes, strict);
 
+  return orderRankings(rows, native, strict);
+}
+
+function orderRankings(rows, native, strict) {
   // A 500k-function image exceeds scratch if sorted as individual rows.
   // The default signals yield only a handful of distinct scores. Rank
   // those scores once and keep input order for ties across all batches.
   if (native && rows.length > 1) {
     const groups = new Map();
-    for (const row of rows) {
+    for (let i = 0; i < rows.length; ++i) {
+      const row = rows[i];
       if (strict && !row) autoWasmRequired('auto_recognition', 'hex_auto_recognition');
       if (!row) return rows.sort((a,b) => b.score - a.score);
       let group = groups.get(row.score);
@@ -278,7 +289,7 @@ export function rankApplicationFunctions(functions = [], contextFor = () => ({})
           if (strict) autoWasmRequired('auto_recognition', 'hex_auto_recognition');
           return rows.sort((a,b) => b.score - a.score);
         }
-        groups.set(row.score, group = { score:row.score, addr:BigInt(row.index), rows:[] });
+        groups.set(row.score, group = { score:row.score, addr:BigInt(i), rows:[] });
       }
       group.rows.push(row);
     }
@@ -305,41 +316,112 @@ export function classificationMetrics(results = []) {
 }
 
 
-// Only transport caller-owned metadata. Slice names after native validation,
-// once the arena has been released.
+// REG-SYMBOL-STREAM (tests/wasm-auto-recognition.test.mjs): 350k functions
+// previously allocated mutable arrays for every unused fingerprint. Keep
+// only captured scalar inputs and the native digest until a consumer asks
+// for the public record. Neither symbol lookups nor analysis run on access.
+const symbolSnapshots = new WeakMap();
+const fingerprintProperty = {
+  enumerable:true, configurable:true,
+  get() {
+    const snapshot = symbolSnapshots.get(this);
+    if (!Object.hasOwn(snapshot, 'value')) snapshot.value = projectSymbolFingerprint(snapshot, snapshot.hash);
+    return snapshot.value;
+  },
+  set(value) {
+    if (Object.isFrozen(this)) throw new TypeError('read-only fingerprint');
+    symbolSnapshots.set(this, { value });
+  },
+};
+
 export function autoSymbolWindows(rows) {
+  symbolBatches(rows, false, () => true);
+}
+
+export function recognizeSymbols(rows, isCurrent) {
+  if (!symbolBatches(rows, true, isCurrent)) return null;
+  return orderRankings(rows, true, true);
+}
+
+function symbolBatches(rows, classify, isCurrent) {
+  const stride = classify ? 5 : 3;
+  const domain = classify ? 'auto_recognize_symbols' : 'auto_symbol_windows';
+  const operation = classify ? 'hex_auto_recognize_symbols' : 'hex_auto_symbol_windows';
   for (let start = 0; start < rows.length;) {
+    if (!isCurrent()) return false;
     let end = start, bytes = 0;
     while (end < rows.length && end-start < 8192) {
-      const width = 24 + 2*(rows[end].name?.length || 0);
+      const name = rows[end].name;
+      if (name && typeof name !== 'string') autoWasmRequired(domain,operation);
+      const width = stride*8 + 2*(name?.length || 0);
       if (bytes + width > 2097152) break;
       bytes += width;
       ++end;
     }
     const n = end-start;
+    if (!n) autoWasmRequired(domain,operation);
     const data = new ArrayBuffer(bytes);
-    const header = new BigUint64Array(data,0,3*n);
-    const text = new Uint16Array(data,24*n);
+    const header = new BigUint64Array(data,0,stride*n);
+    const words = new Uint32Array(data,0,2*stride*n);
+    const text = new Uint16Array(data,stride*8*n);
     let pos = 0;
     for (let i=0; i<n; ++i) {
       const { address, windowEnd, name, ownerCount } = rows[start+i];
-      header.set([BigInt(address), BigInt(windowEnd ?? 0), (BigInt(ownerCount ?? 0)<<32n) | BigInt(name?.length ?? 0)],3*i);
+      const at = stride*i;
+      header[at] = BigInt(address);
+      header[at+1] = BigInt(windowEnd ?? 0);
+      words[2*at+4] = name?.length ?? 0;
+      // REG-SYMBOL-STREAM: 2**32+1 owners must not narrow to one
+      // authoritative IMP owner (wasm-auto-recognition.test.mjs).
+      const owners = ownerCount ?? 0;
+      if (!Number.isInteger(owners) || owners < 0 || owners > 0xffffffff) autoWasmRequired(domain,operation);
+      words[2*at+5] = owners;
       if (name) for (let j=0; j<name.length; ++j) text[pos++] = name.charCodeAt(j);
     }
-    requireAutoBatch('auto_symbol_windows','hex_auto_symbol_windows',bytes,(run,buffer,ptr) => {
+    requireAutoBatch(domain,operation,bytes,(run,buffer,ptr) => {
       new Uint8Array(buffer,ptr,bytes).set(new Uint8Array(data));
       if (run(ptr,bytes,n) !== 0) return null;
-      header.set(new BigUint64Array(buffer,ptr,3*n));
+      header.set(new BigUint64Array(buffer,ptr,stride*n));
       return true;
     });
+    const numbers = new Float64Array(data,0,stride*n);
+    const metadata = [];
     for (let i=0; i<n; ++i) {
+      const at = stride*i;
       const row = rows[start+i];
-      row.size = Number(header[3*i]);
-      if (header[3*i+1]) row.swift = { typeDescriptor:row.name.slice(0,Number(header[3*i+1])) };
-      if (!header[3*i+2] && row.objc?.class) row.objc = {};
-      delete row.windowEnd;
-      delete row.ownerCount;
+      const size = Number(header[at]);
+      const length = words[2*at+2];
+      const swift = length ? {typeDescriptor:row.name.slice(0,length)} : null;
+      if (!classify) {
+        row.size = size;
+        if (swift) row.swift = swift;
+        if (!header[at+2] && row.objc?.class) row.objc = {};
+        delete row.windowEnd;
+        delete row.ownerCount;
+        continue;
+      }
+      const classification = FUNCTION_CLASSES[words[2*at+4]];
+      const flags = words[2*at+5];
+      const confidence = numbers[at+3], score = numbers[at+4];
+      const evidence = recognitionEvidence(classification,flags,false);
+      if (!evidence || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) {
+        autoWasmRequired(domain,operation);
+      }
+      const address = canonicalFingerprintAddress(row.address);
+      const name = row.name || null;
+      const snapshot = {address,name,size,objc:flags & 1 ? row.objc : null,swift,hash:null};
+      if (flags & 3) metadata.push(snapshot);
+      const record = {address,name,originalName:name,score,classification,confidence,evidence};
+      symbolSnapshots.set(record,snapshot);
+      Object.defineProperty(record,'fingerprint',fingerprintProperty);
+      record.knowledge = null;
+      record.knowledgeConfidence = 0;
+      record.knowledgeSourceId = null;
+      rows[start+i] = record;
     }
+    const hashes = symbolHashes(metadata);
+    for (let i=0; i<metadata.length; ++i) metadata[i].hash = hashes[i];
     start = end;
   }
+  return isCurrent();
 }

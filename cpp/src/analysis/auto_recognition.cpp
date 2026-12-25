@@ -150,11 +150,12 @@ HexStatus hex_auto_recognition(uint8_t* block, uint32_t bytes, uint32_t count) {
 // Word 2 stores owner count in the high half and UTF-16 length in the low
 // half. Only a unique IMP owner may identify a class in a fingerprint.
 // Output: nonnegative extent, Swift descriptor length and unique-owner flag.
-extern "C" HEX_WASM_EXPORT("hex_auto_symbol_windows")
-HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
+namespace {
+HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classify) {
+  const unsigned stride = classify ? 5 : 3;
   const auto addr = reinterpret_cast<uintptr_t>(data);
   if (!addr || (addr & 7u) || !n || n > 8192 || bytes > 2097152u ||
-      (bytes & 1u) || n*24 > bytes) return HEX_ERR_INVALID_ARG;
+      (bytes & 1u) || n*stride*8 > bytes) return HEX_ERR_INVALID_ARG;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(arena->base());
@@ -162,12 +163,15 @@ HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
 #elif defined(__wasm__)
   if (uint64_t(addr) + bytes > uint64_t(__builtin_wasm_memory_size(0)) * 65536u) return HEX_ERR_INVALID_ARG;
 #endif
-  const auto* p = reinterpret_cast<const uint16_t*>(data + 3*n);
-  unsigned remaining = (bytes - n*24)/2;
+  const auto* p = reinterpret_cast<const uint16_t*>(data + stride*n);
+  unsigned remaining = (bytes - n*stride*8)/2;
   for (unsigned i=0; i<n; ++i) {
-    auto* r = data+3*i;
+    auto* r = data+stride*i;
     const unsigned len = unsigned(r[2]);
-    if (len > remaining) return HEX_ERR_INVALID_ARG;
+    // REG-SYMBOL-STREAM (tests/wasm-auto-recognition.test.mjs): merging
+    // the two passes must still reject a 524288-unit classifier name.
+    if (len > remaining || (classify && len > (1048576 - sizeof(Row))/2))
+      return HEX_ERR_INVALID_ARG;
     r[2] = (r[2] >> 32) == 1;
     unsigned j = len;
     while (j && p[j-1] >= '0' && p[j-1] <= '9') --j;
@@ -178,10 +182,32 @@ HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
     }
     r[0] = r[1] > r[0] ? r[1]-r[0] : 0;
     r[1] = method ? j-9 : 0;
+    if (classify) {
+      const uint32_t flags = NoVendor | (r[2] ? Objc : 0u) | (method ? Swift : 0u);
+      Row decision{flags,len,0,0};
+      recognize(decision,{p,len});
+      r[2] = (uint64_t(flags)<<32) | decision.flags;
+      __builtin_memcpy(r+3, &decision.confidence, sizeof(double));
+      __builtin_memcpy(r+4, &decision.score, sizeof(double));
+    }
     remaining -= len;
     p += len;
   }
   return remaining == 0 ? HEX_OK : HEX_ERR_INVALID_ARG;
+}
+
+}  // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_symbol_windows")
+HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
+  return symbol_windows(data,bytes,n,false);
+}
+
+// As above, but owner count is zero when there is no class. Words 2..4
+// return the class ID and evidence mask, confidence and score respectively.
+extern "C" HEX_WASM_EXPORT("hex_auto_recognize_symbols")
+HexStatus hex_auto_recognize_symbols(uint64_t* data, uint32_t bytes, uint32_t n) {
+  return symbol_windows(data,bytes,n,true);
 }
 
 namespace {

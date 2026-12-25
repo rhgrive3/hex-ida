@@ -188,3 +188,75 @@ test('native knowledge propagation keeps confidence, ambiguity, rejection and tr
     else globalThis.HEX_ENGINE=old;
   }
 });
+
+test('REG-SYMBOL-STREAM: bounded native recognition preserves stable ranking and delayed evidence', async () => {
+  const { buildRecognitionState } = await import('../js/app.js');
+  const names = [null,'j_thunk','_swift_retain','Game::method_9','A\u2028B::method_7','😺::method_55'];
+  const base = 0xfedcba9876000000n;
+  const funcs = Array.from({length:8200},(_,i)=>base+BigInt(i)*16n);
+  const sym = {
+    gen:3, functionCount:funcs.length, funcs, functionStartsComplete:true,
+    functionWindowBound:addr=>addr+16n,
+    nameAt:addr=>names[Number(addr-base)/16%names.length],
+  };
+  const owner = {className:'Hero'};
+  const options = {sym, fields:{ ownersOf:()=>[owner], ownerOf:()=>owner }, knowledgeLimit:0};
+  const before = getWasmCallCount('auto_recognize_symbols');
+  const state = await buildRecognitionState({...options,autoWasm:true});
+  assert.equal(getWasmCallCount('auto_recognize_symbols')-before,2);
+  const expected = await buildRecognitionState(options);
+  owner.className = 'changed';
+  const row = state.records[0], next = state.records[1];
+  assert.equal(typeof Object.getOwnPropertyDescriptor(row,'fingerprint').get,'function');
+  assert.deepEqual(state,expected);
+  assert.equal(row.fingerprint,row.fingerprint);
+  row.fingerprint.semantic.writes.push(1);
+  assert.deepEqual(next.fingerprint.semantic.writes,[]);
+  assert.equal(row.fingerprint.objc.class,'Hero');
+  assert.equal(Object.isFrozen(row.fingerprint),true);
+  const cancelled = await buildRecognitionState({...options,autoWasm:true,
+    isCurrent:()=>getWasmCallCount('auto_recognize_symbols')===before+2});
+  assert.equal(cancelled,null);
+});
+
+test('REG-SYMBOL-STREAM: reject out-of-range names and malformed batches before reading text', async () => {
+  const { buildRecognitionState } = await import('../js/app.js');
+  const sym = {gen:1, functionCount:1, funcs:[1n], nameAt:()=> 'x'.repeat(524288)};
+  await assert.rejects(buildRecognitionState({sym,autoWasm:true}), {code:'AUTO_WASM_REQUIRED'});
+  const {autoSymbolWindows} = await import('../js/recognition/classifier.js');
+  assert.throws(()=>autoSymbolWindows([{address:4n,ownerCount:2**32+1,objc:{class:'X'}}]),{code:'AUTO_WASM_REQUIRED'});
+  const ex = getHexEngineExports({_engine:'wasm'});
+  try {
+    const p = ex.hex_engine_scratch_alloc(40);
+    const data = new Uint32Array(ex.memory.buffer,p,10);
+    data.fill(0);
+    data[4] = 1;
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,40,1),0);
+    data[4] = 0;
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,39,1),0);
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,40,8193),0);
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,42,1),0);
+    assert.equal(ex.hex_auto_recognize_symbols(p,40,1),0);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});
+
+test('REG-SYMBOL-INDEX: known start positions avoid repeat searches, stale hints never set bounds', async () => {
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { buildRecognitionState } = await import('../js/app.js');
+  const sym = new SymbolIndex({funcs:[4n,12n,28n]});
+  let searches = 0;
+  const floor = sym._floorFuncs;
+  sym._floorFuncs = function (addr) { searches++; return floor.call(this,addr); };
+  assert.equal(sym.functionWindowBound(4n,0),12n);
+  assert.equal(searches,0);
+  assert.equal(sym.functionWindowBound(12n,0),28n);
+  assert.equal(sym.functionWindowBound(8n,1),12n);
+  assert.equal(sym.functionWindowBound(12n,-1),28n);
+  assert.ok(searches>=3);
+  searches = 0;
+  const state = await buildRecognitionState({sym,autoWasm:true,knowledgeLimit:0});
+  assert.deepEqual(state.records.map(r=>r.fingerprint.size),[8,16,0]);
+  assert.equal(searches,0);
+});
