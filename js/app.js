@@ -26,7 +26,6 @@ import { fingerprintFunctions } from './fingerprint/index.js';
 import { autoIndices, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
-import { recognitionPlan, recognitionTotals } from './knowledge/auto-knowledge.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
 import { normalizeSchemaRecoveryLimit, recoverSchemas } from './schema.js';
@@ -142,11 +141,19 @@ export async function buildRecognitionState({
   isCurrent = () => true,
 } = {}) {
   if (!sym || sym === EMPTY_INDEX) return null;
-  if (autoWasm) sym = autoIndices(null,sym).symbols;
+  // #8712: knowledge providers are loaded only for automatic recognition.
+  // Recheck the binding after the async import, before taking a snapshot.
+  const native = autoWasm ? await import('./knowledge/auto-knowledge.js').catch(cause => {
+    throw Object.assign(new Error('認識処理の WASM を読み込めません'), {code:'AUTO_WASM_REQUIRED',cause});
+  }) : null;
+  if (native) {
+    if (!isCurrent()) return null;
+    sym = autoIndices(null,sym).symbols;
+  }
   // Recognition coverage is analysis authority: only a primitive finite number
   // may set the budgets, everything else falls back to the defaults (#5447).
   const total = sym.functionCount || 0;
-  const plan = autoWasm ? recognitionPlan(maxFunctions, knowledgeLimit, total) : null;
+  const plan = native ? native.recognitionPlan(maxFunctions, knowledgeLimit, total) : null;
   const count = plan?.count ?? Math.min(total, 500_000, Math.max(1_000, coverageBudgetNumber(maxFunctions, 350_000)));
   const functions = new Array(count);
   // REG-RECOGNITION-SPARSE: ranking only reads the empty input lists.
@@ -212,7 +219,7 @@ export async function buildRecognitionState({
     }
     if ((i & 63) === 63) await Promise.resolve();
   }
-  if (hits?.length) [knowledgeMatches, knowledgeAmbiguous] = recognitionTotals(hits);
+  if (hits?.length) [knowledgeMatches, knowledgeAmbiguous] = native.recognitionTotals(hits);
   const covered = plan?.covered ?? (count === total);
   return {
     gen: sym.gen, records, total, scannedCount: count,
