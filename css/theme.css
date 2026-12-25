@@ -623,12 +623,12 @@
     container: hex-shell / inline-size;
   }
   .product-ui-ready .app > * { grid-column: 2; }
-  .product-ui-ready .app > .titlebar { grid-area: 1 / 1 / 2 / -1 !important; }
-  .product-ui-ready .app > .ui-product-chrome { grid-area: 2 / 1 / 3 / -1 !important; }
-  .product-ui-ready .app > .ui-file-map { grid-area: 3 / 1 / 4 / -1 !important; }
-  .product-ui-ready .app > .ui-delta-strip { grid-area: 4 / 1 / 5 / -1 !important; }
+  .product-ui-ready .app > .titlebar { grid-area: 1 / 1 / 2 / -1; }
+  .product-ui-ready .app > .ui-product-chrome { grid-area: 2 / 1 / 3 / -1; }
+  .product-ui-ready .app > .ui-file-map { grid-area: 3 / 1 / 4 / -1; }
+  .product-ui-ready .app > .ui-delta-strip { grid-area: 4 / 1 / 5 / -1; }
   .product-ui-ready .app > .ui-quickstart-host { grid-row: 5; }
-  .product-ui-ready .app > .integrity-banner { grid-area: 6 / 1 / 7 / -1 !important; }
+  .product-ui-ready .app > .integrity-banner { grid-area: 6 / 1 / 7 / -1; }
   .product-ui-ready .app > .nav-history { grid-row: 7; }
   .product-ui-ready .app > .toolbar { grid-row: 8; }
   .product-ui-ready .app > .addrbar { grid-row: 9; }
@@ -638,7 +638,7 @@
   .product-ui-ready .app > #instruction-detail { grid-row: 12; }
   .product-ui-ready .app > .selbar { grid-row: 13; }
   .product-ui-ready .app > .statusbar { grid-row: 14; }
-  .product-ui-ready .app > .ui-function-list { grid-area: 7 / 1 / 15 / 2 !important; }
+  .product-ui-ready .app > .ui-function-list { grid-area: 7 / 1 / 15 / 2; }
 }
 @container hex-shell (min-width: 920px) {
   /* The file and the navigation share the first row, so hiding the file saves nothing. */
@@ -654,7 +654,7 @@
   .product-ui-ready .titlebar .tb-sub { max-width: 100%; font-size: 11px; }
   .product-ui-ready .titlebar .brand-lockup { order: -1; margin-right: 6px; }
   .product-ui-ready .app > .ui-product-chrome {
-    grid-area: 1 / 1 / 2 / -1 !important;
+    grid-area: 1 / 1 / 2 / -1;
     margin-left: clamp(210px, 27cqi, 480px);
     min-height: 48px;
     padding: 1px calc(64px + var(--ui-safe-right)) 1px 8px;

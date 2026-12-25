@@ -1259,6 +1259,7 @@ export class CodeViewer {
   // 320px phone the stp operand and note run past the fixed row. Reuse
   // the painted strings without measuring rows or changing scroll offsets.
   _showInstruction(row, noteShown = false) {
+    this.onInstruction?.(row);
     const detail = this.instructionDetail;
     if (!detail) return;
     if (!row || !row._mn || row._mn === '…' || noteShown) {

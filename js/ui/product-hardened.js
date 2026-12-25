@@ -811,12 +811,36 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         if (!site) return row;
         // The row explains the finding; the button beside it goes straight to the code.
         const wrap = h('div', 'ui-finding-row');
+        wrap.nativeDetail = () => findingDetail(claim, site);
         wrap.append(row, uiButton(text('コード', 'Code'), {
           cls:'ui-secondary-action ui-finding-code', icon:'code',
           ariaLabel:text(`${claimTitle(claim)}のコードを開く`, `Open code for ${claimTitle(claim)}`),
           onClick:() => openClaimCode(app, router, site),
         }));
         return wrap;
+      };
+      // Wide windows show the chosen finding beside the list.
+      const findingDetail = (claim, site) => {
+        const pane = h('div', 'nt-detail');
+        const head = h('div', 'nt-detail-head');
+        head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
+        const facts = h('dl', 'nt-ins-facts');
+        facts.append(h('dt', null, text('場所', 'Location')), h('dd', 'mono', claimPlace(app, claim, site)));
+        const reasons = claimReasons(claim);
+        const actions = h('div', 'nt-detail-actions');
+        actions.append(
+          uiButton(text('コードを開く', 'Open code'), { cls:'ui-primary-action', onClick:() => openClaimCode(app, router, site) }),
+          uiButton(text('根拠をすべて見る', 'All evidence'), { cls:'ui-secondary-action', onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`) }),
+        );
+        pane.append(head, facts, actions);
+        const excerpt = findingExcerpt(app, site, 9);
+        if (excerpt) pane.append(h('h3', 'nt-detail-label', text('命令', 'Instructions')), excerpt);
+        if (reasons.length) {
+          const list = h('ul', 'nt-detail-reasons');
+          for (const reason of reasons) list.append(h('li', null, reason));
+          pane.append(h('h3', 'nt-detail-label', text('根拠', 'Evidence')), list);
+        }
+        return pane;
       };
       const appendRows = (parent, items, featured = false) => {
         if (items.length > 80) {
@@ -830,6 +854,25 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             if (featured && i < 4) entry.style.setProperty('--delay', (i * 45) + 'ms');
             rows.append(entry);
           });
+          if (featured && globalThis.matchMedia?.('(min-width: 920px)')?.matches && rows.firstElementChild?.nativeDetail) {
+            const split = h('div', 'nt-split');
+            const pane = h('div', 'nt-split-detail');
+            const choose = (entry) => {
+              for (const other of rows.children) other.classList.toggle('is-chosen', other === entry);
+              for (const button of rows.querySelectorAll('.ui-list-row')) button.setAttribute('aria-pressed', String(button.closest('.ui-finding-row') === entry));
+              pane.replaceChildren(entry.nativeDetail());
+            };
+            rows.addEventListener('click', (event) => {
+              const entry = event.target.closest('.ui-finding-row');
+              if (!entry?.nativeDetail || !event.target.closest('.ui-list-row')) return;
+              event.preventDefault(); event.stopPropagation();
+              choose(entry);
+            }, true);
+            choose(rows.firstElementChild);
+            split.append(rows, pane);
+            parent.append(split);
+            return;
+          }
           parent.append(rows);
         }
       };

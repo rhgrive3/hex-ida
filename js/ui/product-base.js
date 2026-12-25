@@ -2822,6 +2822,16 @@ function renderExplorer(app, router, route, routeContext = {}) {
       return;
     }
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    if (scope === 'functions') {
+      // Column titles sort the table, like any list with columns.
+      const columns = h('div', 'nt-columns');
+      for (const [key, label] of [['name', text('名前', 'Name')], ['address', text('アドレス', 'Address')], ['size', text('大きさ', 'Size')]]) {
+        const column = uiButton(label, { cls: 'nt-column', pressed: sortMode === key, onClick: () => { sortSelect.value = key; sortSelect.dispatchEvent(new Event('change')); } });
+        column.dataset.column = key;
+        columns.append(column);
+      }
+      content.append(columns);
+    }
     content.append(virtual.root);
     const more = content.querySelector('.ui-explorer-more');
     if (more) {
@@ -3046,7 +3056,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
             const bar = h('span', next == null ? 'ui-fn-size' : 'ui-fn-size is-gap');
             bar.title = next == null ? size + ' B' : text('次の関数まで ', 'To next function: ') + span + ' B';
             bar.style.setProperty('--extent', Math.min(100, Math.log2(span + 1) * 6) + '%');
-            row.querySelector('.ui-list-row-main')?.append(bar);
+            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', span.toLocaleString() + ' B'));
           }
           return row;
         }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),

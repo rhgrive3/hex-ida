@@ -119,7 +119,14 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     shownStarts = list;
     const current = currentFunction();
     lit = current;
-    const COLORS = isDark(root) ? DARK : LIGHT;
+    const css = getComputedStyle(root);
+    const own = (key, fallback) => css.getPropertyValue('--map-' + key).trim() || fallback;
+    const base = isDark(root) ? DARK : LIGHT;
+    const COLORS = {
+      named: [own('named', base.named[0]), own('named-2', base.named[1])],
+      unnamed: [own('unnamed', base.unnamed[0]), own('unnamed-2', base.unnamed[1])],
+      gap: own('gap', base.gap), current: own('current', base.current), mark: own('mark', base.mark),
+    };
     context.fillStyle = COLORS.gap;
     context.fillRect(0, 0, width, height);
     let currentX = -1;
@@ -147,7 +154,7 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       // there instead of flooding the band with the marker colour.
       const top = shown > 40 * scale ? height - Math.round(5 * scale) : 0;
       context.fillRect(Math.min(currentX, width - shown), top, shown, height - top);
-      context.fillStyle = COLORS === DARK ? '#fff' : '#14213d';
+      context.fillStyle = base === DARK ? '#fff' : '#14213d';
       context.fillRect(currentX, 0, Math.max(1, Math.round(scale)), height);
     }
     context.fillStyle = COLORS.mark;
