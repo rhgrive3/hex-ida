@@ -260,7 +260,10 @@
         if (!masks || masks.length !== checks.length) return false;
         for (const [target, slot] of slots) {
           if (lastEdge.get(target) < hi) headers.delete(target);
-          else if (target >= lo) headers.set(target, snapshots.slice((slot - 1) * 68, slot * 68));
+          // REG-STAGE1-SNAPSHOT (wasm-parallel-stage1.test.mjs): when
+          // page 2 kills x4 and page 3 kills x5, page 3 needs the mask
+          // from page 2 even though page 1 originally saved the header.
+          else if (autoWasm || target >= lo) headers.set(target, snapshots.slice((slot - 1) * 68, slot * 68));
         }
         for (let i = 0; i < checks.length; i++) {
           if (!masks[i]) continue;
