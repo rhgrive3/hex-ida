@@ -725,7 +725,31 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
 // display order used for the 1200 string reference expansion budget.
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_class_refs")
 int32_t hex_auto_rank_class_refs(uint8_t* block,U bytes,U count) {
-  if(!valid(block,bytes) || count>400000 || bytes!=count*16) return -1;
+  if(!valid(block,bytes)) return -1;
+  // REG-AUTO-CLASS-REFERENCES (tests/wasm-auto-rank.test.mjs). Each
+  // function contributes once per label, even with many sites. Never credit
+  // the first named owner of a shared IMP: preserve the null owner bucket.
+  if(count&0x80000000u) {
+    count&=0x7fffffffu;
+    if(!count || count>400000 || bytes<4+count*8) return -1;
+    auto* data=reinterpret_cast<U*>(block);
+    const U keys=data[0];
+    if(!keys || keys>count+1 || bytes!=4*(1+count*2+keys)) return -1;
+    auto* pairs=data+1;
+    auto* totals=pairs+count*2;
+    __builtin_memset(totals,0,keys*sizeof(U));
+    U used=0;
+    for(U i=0;i<count;++i) {
+      const U owners=pairs[i*2],id=pairs[i*2+1];
+      if(id>=keys) return -1;
+      if(!owners) continue;
+      const U key=owners==1?id:0;
+      if(!totals[key]++) pairs[2*used++]=key;
+    }
+    for(U i=0;i<used;++i) pairs[i*2+1]=totals[pairs[i*2]];
+    return static_cast<int32_t>(used);
+  }
+  if(count>400000 || bytes!=count*16) return -1;
   auto* score=reinterpret_cast<double*>(block);
   auto* order=reinterpret_cast<U*>(score+count);
   U used=0;

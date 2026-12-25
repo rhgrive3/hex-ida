@@ -598,3 +598,36 @@ test('REG-AUTO-RANK-PROJECTION native event selection retains rounded zero and d
   assert.deepEqual([...ids],[b.id]);
   assert.throws(()=>mode('js',()=>machine.execute(stage.evidence,events)),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-AUTO-CLASS-REFERENCES native histogram preserves ambiguous owners and per-label counts', async () => {
+  const {classesReferencingGoalStrings}=await import('../js/pinpoint/candidates.js');
+  const {FieldIndex}=await import('../js/fields.js');
+  const fields=new FieldIndex(null);
+  fields.methodOwner.set('4',[{className:'Box'},{className:'Other'}]);
+  fields.methodOwner.set('8',[{className:'Bag'}]);
+  fields.methodOwner.set('12',[{className:'Box'}]);
+  const matchedStrings=[{addr:3n,text:'a',score:0.4},{addr:1n,text:'体力',score:0.5},
+    {addr:2n,text:'coins',score:0.8,byteLength:30}];
+  const program={functionsReferencing(addr,span,limit){
+    assert.equal(limit,20);
+    assert.equal(span,addr===1n ? 6n : 30n);
+    return addr===2n ? [{addr:4n,count:6},{addr:null},{addr:8n},{addr:100n}]
+      : [{addr:12n},{addr:8n,count:7},{addr:4n}];
+  }};
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext:prepareRankContext({autoWasm:true})});
+  for (const owners of [fields,{ownerOf:addr=>fields.ownerOf(addr)}]) {
+    const opts={fields:owners,program,matchedStrings};
+    const before=getWasmCallCount('auto_rank_class_refs');
+    const out=classesReferencingGoalStrings(goal,opts);
+    assert.equal(getWasmCallCount('auto_rank_class_refs'),before+2);
+    assert.deepEqual([...out],[[null,2],['Bag',2],['Box',1]]);
+    assert.deepEqual([...out],[...classesReferencingGoalStrings(goalFromPreset('money'),opts)]);
+    assert.throws(()=>mode('js',()=>classesReferencingGoalStrings(goal,opts)),{code:'AUTO_WASM_REQUIRED'});
+  }
+  const ex=getHexEngineExports(),ptr=ex.hex_engine_scratch_alloc(16);
+  try {
+    new Uint32Array(ex.memory.buffer,ptr,4).set([1,1,1,0]);
+    assert.equal(ex.hex_auto_rank_class_refs(ptr,16,0x80000001),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

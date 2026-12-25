@@ -1,4 +1,6 @@
 // @ts-check
+import { FieldIndex } from '../fields.js';
+import { referenceSpans } from './auto-rank-bounds.js';
 import { autoVendorBatch, vendorsOf } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
@@ -25,6 +27,39 @@ export function autoClassLabels(strings) {
     return new Uint32Array(buffer,ptr+8*n,used).slice();
   });
   return Array.from(order,i => ({s:strings[i],m:strings[i]}));
+}
+
+// ProgramIndex resolves up to 20 functions per selected label. Its site
+// count and the number of possible FieldIndex owners are separate inputs.
+// Custom providers can expose only a resolved owner, including a null name.
+export function autoClassReferences(selected, program, fields) {
+  const spans=referenceSpans(selected.map(item=>item.s));
+  const keys=new Map([[null,0]]), pairs=[];
+  const raw=fields.ownerOf===FieldIndex.prototype.ownerOf;
+  for (const [i,{s}] of selected.entries()) {
+    for (const ref of program.functionsReferencing(s.addr,BigInt(spans[i]),20)) {
+      if (ref.addr==null) continue;
+      if (pairs.length>=800000) autoWasmRequired('auto_rank_class_refs','size');
+      const owners=raw ? fields.ownersOf(ref.addr) : null;
+      const owner=raw ? owners[0] : fields.ownerOf(ref.addr);
+      const name=owner ? owner.className : null;
+      if (!keys.has(name)) keys.set(name,keys.size);
+      pairs.push(raw ? owners.length : +!!owner,keys.get(name));
+    }
+  }
+  const result=new Map(), n=pairs.length/2;
+  if (!n) return result;
+  const names=Array.from(keys.keys()), bytes=4*(1+pairs.length+names.length);
+  const rows=requireAutoBatch('auto_rank_class_refs','hex_auto_rank_class_refs',bytes,(run,buffer,ptr)=>{
+    const data=new Uint32Array(buffer,ptr,bytes/4);
+    data[0]=names.length;
+    data.set(pairs,1);
+    const used=run(ptr,bytes,n|0x80000000);
+    if (used<0 || used>n || used>names.length) return null;
+    return data.slice(1,1+2*used);
+  });
+  for (let i=0;i<rows.length;i+=2) result.set(names[rows[i]],rows[i+1]);
+  return result;
 }
 
 function memberSource(source) {
