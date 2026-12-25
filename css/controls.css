@@ -470,6 +470,8 @@
 /* These examples populate the search field. */
 .product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions {
   margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
   width: fit-content;
   max-width: 100%;
   border: 0;
@@ -477,6 +479,7 @@
   gap: 8px;
 }
 .product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip) {
+  flex: 1 0 auto;
   padding-inline: 12px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);
@@ -775,6 +778,12 @@
   font-size: clamp(24px, 2.4vw, 34px); line-height: 1.23; font-weight: 650; letter-spacing: -.035em;
 }
 .product-ui-ready .ui-screen :is(.ui-card,.ui-list,.ui-virtual-list,.auto-secondary) { border-color: transparent; box-shadow: none; }
+/* The grey between the rows showed through the transparent border as a frame. */
+.product-ui-ready .ui-screen .ui-list { background-clip: padding-box; }
+.product-ui-ready .ui-screen .ui-empty-state { border-color: transparent; }
+@media (max-width: 599px) {
+  .product-ui-ready .ui-explorer-content .ui-row-xrefs { border-color: transparent; background: none; color: var(--ui-text-muted); }
+}
 .product-ui-ready .ui-screen .ui-card :is(.ui-list, .ui-card) { background: transparent; border: 0; }
 .product-ui-ready .ui-screen .ui-card-title { font-weight: 650; }
 .product-ui-ready .ui-workspace-content .ui-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
