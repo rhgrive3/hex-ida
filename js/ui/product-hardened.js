@@ -403,9 +403,11 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       const value = result.value || {};
       const grid = h('div', 'ui-card-grid ui-overview-grid');
       const facts = card(text('基本情報', 'Basic facts'));
+      facts.root.classList.add('ui-facts');
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
-      facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      // The address is in the heading; the size is what the counts leave open.
+      if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
       const raw = app.symbols?.nameAt?.(address);
       if (raw && raw !== prettyName(raw)) {
         const symbol = h('details', 'ui-raw-symbol');
@@ -478,6 +480,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
           const linked = entries.filter(entry => entry.addr != null);
           if (!linked.length) continue;
           const related = card(label);
+          related.root.classList.add('ui-related');
           for (const entry of linked) related.body.append(listRow({
             title:currentFunctionName(app, entry.addr), subtitle:addressText(entry.addr), mono:true,
             onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),

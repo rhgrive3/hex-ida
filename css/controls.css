@@ -774,8 +774,28 @@
 .product-ui-ready .ui-screen .ui-card :is(.ui-list, .ui-card) { background: transparent; border: 0; }
 .product-ui-ready .ui-screen .ui-card-title { font-weight: 650; }
 .product-ui-ready .ui-workspace-content .ui-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
-.ui-overview-grid > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+.ui-overview-grid:not(:has(> .ui-facts)) > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 .ui-role-disclosure > summary, .ui-reason-more > summary { cursor: pointer; padding-block: 12px; color: var(--ui-accent-strong); }
+/* The counts of a function read as one strip of figures, not as a form. */
+.product-ui-ready .ui-screen .ui-overview-grid > .ui-facts { grid-column: 1 / -1; padding: 12px 4px 4px; background: none; }
+.product-ui-ready .ui-facts > .ui-card-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.product-ui-ready .ui-facts > .ui-card-body { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px clamp(28px, 5vw, 64px); margin: 0; }
+.product-ui-ready .ui-facts > .ui-card-body > .ui-list-row {
+  display: flex; flex-direction: column-reverse; align-items: flex-start; gap: 4px; flex: none; width: auto; min-height: 0; padding: 0; border: 0; background: none;
+}
+.product-ui-ready .ui-facts > .ui-card-body > .ui-list-row .ui-list-row-title { font-size: 12px; font-weight: 500; color: var(--ui-text-muted); }
+.product-ui-ready .ui-facts > .ui-card-body > .ui-list-row .ui-list-row-meta { font: 600 clamp(20px, 2vw, 28px)/1.25 var(--ui-mono); letter-spacing: -.03em; color: var(--ui-text); }
+.product-ui-ready .ui-facts > .ui-card-body > details { flex: none; margin: 0; padding: 0; background: none; }
+.product-ui-ready .ui-facts > .ui-card-body > details[open] { flex: 1 0 100%; }
+.product-ui-ready .ui-facts > .ui-card-body:has(> details)::before { content: ''; order: 1; flex: 1 0 100%; margin-top: -14px; }
+.product-ui-ready .ui-facts > .ui-card-body > details { order: 2; }
+.ui-facts > .ui-card-body > details > summary { display: inline-flex; align-items: center; gap: 8px; list-style: none; padding: 6px 0; min-height: 32px; font-size: var(--ui-font-sm); }
+.ui-facts > .ui-card-body > details > summary::-webkit-details-marker { display: none; }
+.ui-facts > .ui-card-body > details > summary::before { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.ui-facts > .ui-card-body > details[open] > summary::before { transform: rotate(45deg); }
+.product-ui-ready .ui-screen .ui-overview-grid.ui-card-grid:has(> .ui-facts) > .ui-related.ui-card { grid-column: auto; }
+.product-ui-ready .ui-related .ui-list-row-main { display: flex; flex-flow: row wrap; align-items: baseline; gap: 2px 14px; }
+.product-ui-ready .ui-related .ui-list-row { min-height: 44px; padding-block: 8px; }
 @media (max-width: 759px) { .product-ui-ready .ui-workspace-content .ui-overview-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; } }
 .product-ui-ready .ui-screen .ui-partial-note { display: flex; align-items: baseline; gap: 10px; border: 0; padding: 6px 0; color: var(--ui-text-muted); background: none; }
 .ui-partial-note::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--syntax-num); flex: none; }
@@ -938,8 +958,6 @@
   .product-ui-ready .debug-state { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
   .ui-overview-grid:has(.ui-role-disclosure) > :first-child { grid-column: 1 / -1; }
   .ui-overview-grid:has(.ui-role-disclosure) > :last-child { grid-column: auto; }
-  .product-ui-ready .ui-overview-grid:has(.ui-role-disclosure) > :first-child .ui-card-body { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 24px; }
-  .ui-overview-grid .ui-card-body > details { grid-column: 1 / -1; }
 }
 @media (min-width: 760px) {
   .product-ui-ready .ui-explorer-content:has(.ui-function-pages) > .ui-hint[role="status"] { float: left; line-height: 38px; margin: 0; }
