@@ -850,10 +850,48 @@ bool window(U* data,U i,U mode,U cohort,U falls) {
     default: return false;
   }
 }
+
+// REG-DISCOVERY-CHAIN (tests/wasm-function-discovery.test.mjs). The rows
+// are strictly increasing byte offsets paired with kind:8 and evidence:8.
+// Each pass over the old forward scan could only discover a predecessor
+// of a start known before the pass (the successor is to its right). Hence
+// the pass number is 1 for a seed's predecessor, or successor depth + 1.
+// A reverse walk followed by a depth histogram preserves the precise
+// (pass number, address) cutoff even for multiple runs sharing a cap.
+int32_t branch_runs(U* p, U bytes, U n, U remaining) {
+  // Each candidate already cost two of the worker's 800k auxiliary slots.
+  if (!n || n > 400000 || bytes != n * 12 || !valid_span(p, bytes) ||
+      !remaining || remaining > 400000) return -1;
+  U* counts = p + 2*n;
+  for (U i = 0; i < n; ++i) {
+    if ((i && p[2*i-2] >= p[2*i]) || (p[2*i+1] & ~0xff63u)) return -1;
+    counts[i] = 0;
+  }
+  U depth = 0;
+  for (U i = n; i-- > 0;) {
+    const U offset = p[2*i], flags = p[2*i+1];
+    if ((flags >> 8) != branch || (flags & 35u)) depth = 0;
+    else if (flags & 64u) depth = 1;
+    else if (depth && p[2*i+2] - offset == 4) ++depth;
+    else depth = 0;
+    if (depth) ++counts[depth-1];
+    p[2*i+1] = depth;
+  }
+  U cut = 1;
+  while (cut <= n && counts[cut-1] < remaining) remaining -= counts[cut++ - 1];
+  for (U i = 0; i < n; ++i) {
+    const U wave = p[2*i+1];
+    const bool tie = wave == cut && remaining;
+    p[i] = (wave && wave < cut) || tie;
+    if (tie) --remaining;
+  }
+  return 0;
+}
 } // namespace stream
 
 extern "C" HEX_WASM_EXPORT("hex_function_windows")
 int32_t hex_function_windows(uint32_t* p,uint32_t bytes,uint32_t n,uint32_t mode,uint32_t cohort,uint32_t falls) {
+  if (mode==7) return stream::branch_runs(p,bytes,n,cohort);
   if (!n || n>32768 || bytes!=n*32 || !valid_span(p,bytes) || mode>6) return -1;
   for (uint32_t i=0;i<n;++i) {
     if (p[8*i]&~127u) return -1;

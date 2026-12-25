@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include "targets/arm64_decode.hpp"
 
 extern "C" int32_t hex_worker_strings(uint32_t*, uint32_t, uint32_t);
 extern "C" int32_t hex_ida_mask_lines(uint32_t*, uint32_t, uint32_t, uint32_t);
@@ -13,7 +14,44 @@ extern "C" int32_t hex_discovery_records(uint32_t*,uint32_t,uint32_t,uint64_t,ui
 extern "C" int32_t hex_ida_cleanup(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_function_stream(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t);
 
+extern "C" int32_t hex_function_windows(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+// REG-DISCOVERY-CHAIN: independent forward scan, with arbitrary distances,
+// known successors, gaps, exclusions, and ties at the remaining budget.
+static void check_branch_runs() {
+  constexpr uint32_t n = 64, branch = HEX_ARM64_KIND_BRANCH << 8;
+  uint32_t state = 82735;
+  for (uint32_t trial = 0; trial < 1024; ++trial) {
+    uint32_t rows[n*3]{}, expected[n]{}, addr = 0;
+    const uint32_t cap = 1 + trial % n;
+    uint32_t left = cap;
+    for (uint32_t i = 0; i < n; ++i) {
+      state = 1664525u*state + 1013904223u;
+      addr += (state >> 28) ? 4 : 12;
+      rows[i*2] = addr;
+      rows[i*2+1] = ((state & 0x700) ? branch : 0u) |
+          ((state & 0x7000) ? 0u : (state & 35u)) | ((state & 0x30000) ? 0u : 64u);
+    }
+    bool changed;
+    do {
+      changed = false;
+      for (uint32_t i = 0; i < n && left; ++i) {
+        const uint32_t f = rows[i*2+1];
+        if (expected[i] || (f & ~64u) != branch) continue;
+        if ((f & 64u) || (i+1 < n && rows[i*2+2] == rows[i*2]+4 && expected[i+1])) {
+          expected[i] = 1;
+          --left;
+          changed = true;
+        }
+      }
+    } while (left && changed);
+    assert(hex_function_windows(rows, sizeof(rows), n, 7, cap, 0) == 0);
+    for (uint32_t i = 0; i < n; ++i) assert(rows[i] == expected[i]);
+  }
+}
+
 int main() {
+  check_branch_runs();
   {
     alignas(8) static uint32_t wire[65536];
     const char input[]="void f(void *p)\0{\0    *(uint64_t *)p = 1;\0    *(uint64_t *)((uint8_t *)p + 8) = 2;\0}";

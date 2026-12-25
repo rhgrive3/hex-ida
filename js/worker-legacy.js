@@ -2000,7 +2000,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
               rows[j]|=(+found.has(target) | +dataCandidates.has(target))<<(2+s);
               if (target>=lo && target<hi) rows[j+6+s]=Number(target-lo);
             }
-          } else if (mode===5) rows[j]|=(+found.has(a+4n) | +dataCandidates.has(a+4n))<<6;
+          }
         }
         const result=bridge.wasmDiscoveryDecisions?.(rows.subarray(0,n*8),22,n,mode,cohort,falls);
         if (!result) throw new Error('AUTO_WASM_REQUIRED: function_windows');
@@ -2015,8 +2015,25 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
     addWindows(postTrap,2);
     addWindows(postBranch,3);
     addWindows(postNoreturn,4);
-    let previous;
-    do { previous=found.size; addWindows(postBranch,5); } while (previous!==found.size && found.size<cap);
+    // REG-DISCOVERY-CHAIN: one bounded WASM pass for all consecutive
+    // tail branches, including chains spanning two 32k window batches.
+    const count = postBranch.length;
+    if (count && found.size < cap) {
+      const runs = new Uint32Array(count * 3);
+      for (let i = 0; i < count; ++i) {
+        const {addr, kind} = postBranch[i];
+        const next = addr + 4n;
+        runs[i*2] = Number(addr - lo);
+        runs[i*2+1] = (kind << 8) | +conditionalTargets.has(addr) |
+          (+directBranchTargets.has(addr) << 1) | (+found.has(addr) << 5) |
+          (+(found.has(next) || dataCandidates.has(next)) << 6);
+      }
+      const mask = bridge.wasmDiscoveryDecisions?.(runs, 22, count, 7, Math.ceil(cap - found.size));
+      if (mask?.length !== count) {
+        throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_branch_runs'), {code:'AUTO_WASM_REQUIRED'});
+      }
+      for (let i = 0; i < count; ++i) if (mask[i]) found.add(postBranch[i].addr);
+    }
     addWindows(Array.from(dataCandidates),6);
     if (found.size) {
       const data=new Uint32Array(4*found.size);

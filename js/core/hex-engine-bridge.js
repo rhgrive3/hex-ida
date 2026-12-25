@@ -10434,6 +10434,10 @@ export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0, falls = 0) 
     if (op===15) {
       if (rows[0]>n+m || rows[0]+2>rows.length) return noteFallback(domain,'invalid_count');
       result=rows.slice(2,2+rows[0]);
+    } else if (op===22 && m===7) {
+      // Only the membership mask crosses back. Leave the chain depths
+      // and the budget histogram inside scratch.
+      result=rows.slice(0,n);
     } else result=rows.slice();
   } catch (error) {
     return noteFallback(domain,'exception',error,ex);
