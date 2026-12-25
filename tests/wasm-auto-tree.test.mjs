@@ -595,3 +595,59 @@ test('REG-TREE-SNAPSHOT: read a lazy RTTI projection once per build, honoring su
   assert.equal(changed.folderPath, 'B');
   assert.equal(changed.slotIndex, 8);
 });
+
+test('REG-TREE-CLASS-LISTS: choose method sources, classify empty declarations and combine a deep prefix', () => {
+  const before = getWasmCallCount('auto_tree.37');
+  const classes = [{ className: 'X', shortClassName: 'Leaf', namespacePath: ['One', 'Two', 'Three'],
+    methods: [{ fnVa: base }] }, { className: 'Spare', methods: [] }];
+  const tree = checkTree({ cxxRtti: { classes }, maxDepth: 2, objcSwift: {
+    objcClasses: [{ name: 'Ignored', methods: [{ imp: base }] }],
+    swiftClasses: [{ name: 'Swift.Entry', methods: [{ fnVa: base + 1n }] }],
+    classes: [{ className: 'App', classMethods: [{ imp: base + 2n }] }],
+  } });
+  assert.equal(tree.functionToFolderId.get(base), 'One/Two::Three::Leaf');
+  assert.ok(!tree.nodes.has('ObjC/Ignored'));
+  const methodsByFn = new Map(Array.from({ length: 64 }, (_, i) => [base + BigInt(i), { className: 'App' }]));
+  const lazy = { className: 'Unused', _methodCount: 3, get methods() { throw new Error('materialized'); } };
+  checkTree({ unifiedMetadata: { methodsByFn, classes: [lazy, classes[1]] } });
+  assert.ok(getWasmCallCount('auto_tree.37') > before);
+});
+
+test('REG-TREE-CHAIN: co-citation membership, helper precedence and tier counts use native assignments', () => {
+  const ids = [38, 39, 40], before = ids.map(id => getWasmCallCount('auto_tree.' + id));
+  const functions = Array.from({ length: 10 }, (_, i) => base + BigInt(i));
+  const byFunction = new Map([[base, { primaryOwner: 'Thing' }]]);
+  const cocitationClusters = { clusters: [
+    { hubVa: base, members: [base + 30n, base + 1n], subClusters: [{ memberVas: [base + 2n] }] },
+    { hubVa: base + 2n, anchors: ['A::lambda0'], members: [{ va: base + 3n }] },
+  ] };
+  const input = { functions, cxxRtti: { byFunction }, cocitationClusters };
+  const tree = checkTree({ ...input, callgraph: { nodes: BigUint64Array.from(functions),
+    edgeSrc: Uint32Array.of(0), edgeDst: Uint32Array.of(1) } });
+  assert.equal(tree.functionToFolderId.get(base + 1n), 'Thing/helpers');
+  assert.equal(tree.functionToFolderId.get(base + 2n), 'Subsystems/hub_0x' + base.toString(16));
+  assert.equal(tree.functionToFolderId.get(base + 3n), 'Subsystems/A');
+  assert.equal(tree.functionToFolderId.has(base + 30n), false);
+  checkTree({ ...input, callgraph: new Map([[base, [base, base + 1n, base + 1n]]]) });
+  checkTree({ ...input, callgraph: { nodes: functions, edgeSrc: [0, 0, 0], edgeDst: [0, 1, 1] } });
+  ids.forEach((id, i) => assert.ok(getWasmCallCount('auto_tree.' + id) > before[i]));
+});
+
+test('REG-TREE-CHAIN: an oversized path still honors a small cap and rejects forged continuations', () => {
+  const path = Array.from({ length: 65537 }, () => 'A');
+  const cls = { className: 'Long', namespacePath: path, shortClassName: 'B', methods: [{ fnVa: base }] };
+  const tree = checkTree({ cxxRtti: { classes: [cls] }, maxNodes: 4, maxDepth: 65539 });
+  assert.equal(tree.functionToFolderId.get(base), 'A/A/A');
+  assert.equal(tree.nodes.get('A/A/A').kind, 'namespace');
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(128);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 32);
+    data.fill(0);
+    data.set([4, 10, 0, 0, 1, 0, 7, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 48, 35, 1, 2, 0), 0);
+    assert.equal(data[7], 3);
+    data[7] = 5;
+    assert.equal(ex.hex_auto_tree(ptr, 48, 35, 1, 2, 0), -1);
+    for (let op = 37; op <= 40; ++op) assert.equal(ex.hex_auto_tree(ptr, 4, op, 2, 0, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

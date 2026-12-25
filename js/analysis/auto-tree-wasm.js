@@ -110,7 +110,7 @@ function matches(patterns, texts) {
 }
 
 function roles(ctx, addrs, patterns, generic, read) {
-  const { stringsMap, apisMap, folders, path, assign } = ctx;
+  const { stringsMap, apisMap, folders, assign } = ctx;
   const names = Object.keys(patterns);
   for (let base = 0; base < addrs.length; base += 4096) {
     const targets = [], strings = [], texts = [], ids = [];
@@ -137,13 +137,15 @@ function roles(ctx, addrs, patterns, generic, read) {
     const roleMasks = matchMasks(Object.values(patterns), transform(texts, 4));
     for (let j = 0; j < texts.length; ++j) input[3 * j + 2] = roleMasks[j];
     const result = call(input, 2, texts.length, targets.length);
-    const labels = Array.from(handles.keys());
+    const labels = Array.from(handles.keys()), paths = [];
     targets.forEach((va, i) => {
       const p = 3 * texts.length + i * 9;
       const mod = labels[result[p]], role = names[result[p + 8] - 1];
-      if (mod && assign(va, path(['Modules', mod], 'namespace', 'source-path', 'high'), 2)) return;
-      if (role) assign(va, path(['Roles', role], 'role', 'api-role', 'medium'), 2);
+      if (mod) paths.push({ va, parts: ['Modules', mod], kind: 2, route: 6 });
+      if (role) paths.push({ va, parts: ['Roles', role], kind: 4, route: 4, confidence: 'medium', alternative: !!mod });
     });
+    planPaths(ctx.hierarchy, paths);
+    for (const path of paths) if (path.id) assign(path.va, path.id, 2);
   }
 }
 
@@ -199,10 +201,37 @@ function edgeBlocks(src, dst, first, stop, block) {
   return blocks;
 }
 
+function helpers(ctx, handles, rows) {
+  const paths = [], byParent = new Map();
+  for (const [, parent] of rows) {
+    if (byParent.has(parent)) continue;
+    const path = { parent, parts: ['helpers'], kind: 3, route: 5, confidence: 'medium' };
+    paths.push(path);
+    byParent.set(parent, path);
+  }
+  planPaths(ctx.hierarchy, paths);
+  for (const path of paths) if (path.id) handles.set(path.id, path.index);
+  let changed = false;
+  for (const [va, parent] of rows) {
+    const id = byParent.get(parent).id;
+    if (id && ctx.assign(va, id, 3)) changed = true;
+  }
+  return changed;
+}
+
+function scopeLabels(labels, members) {
+  for (let base = 0; base < labels.length; base += 262144) {
+    const page = labels.subarray(base, base + 262144), data = new Uint32Array(page.length * 2);
+    data.set(page);
+    data.set(members.subarray(base, base + page.length), page.length);
+    page.set(call(data, 40, page.length, 0, 0, page.length));
+  }
+}
+
 // REG-AUTO-CSR-WAVE: keep the 17-word state of each target in scratch
 // across edge blocks. Only the final winners leave the lease.
 function csrWaves(ctx, handles) {
-  const { graph, state, child, assign } = ctx;
+  const { graph } = ctx;
   const targets = ctx.targets;
   const src = graph.edgeSrc, dst = graph.edgeDst;
   const n = targets.length, m = Math.min(src.length, dst.length);
@@ -214,8 +243,7 @@ function csrWaves(ctx, handles) {
     // The folder tree already holds the inverse mapping. Reading its
     // address lists avoids materializing lazy RTTI objects per call site.
     const labels = folderIndex(ctx, handles, targets, true).labels;
-    for (let i = 0; i < n; ++i)
-      if (!labels[i] && !members[i]) labels[i] = 0xffffffff;
+    scopeLabels(labels, members);
     const words = 2 + n + 17 * Math.min(n, 32768) + 2 * limit;
     csrBatch(20, words, (data, step) => {
       data.set(labels, 2);
@@ -234,66 +262,60 @@ function csrWaves(ctx, handles) {
       }
       return true;
     });
-    let changed = false;
-    for (let i = 0; i < n; ++i) {
-      if (!winners[i]) continue;
-      const index = child(state, winners[i], 'helpers', true, 'helpers', 'callgraph', 'medium');
-      if (index < 0) continue;
-      handles.set(state.allNodes[index].id, index);
-      if (assign(targets[i], state.allNodes[index].id, 3)) changed = true;
-    }
-    if (!changed) break;
+    const next = [];
+    for (let i = 0; i < n; ++i) if (winners[i]) next.push([targets[i], winners[i]]);
+    if (!helpers(ctx, handles, next)) break;
   }
 }
 
 // CSR nodes retain their original ordering. Map adapters instead enumerate
 // by address. Finish the entire wave before publishing its assignments.
 function propagate(ctx, addrs, handles) {
-  const { graph, callers, addrSet, assign, folders, state, child } = ctx;
-  const { nodes, allNodes } = state;
+  const { graph, callers } = ctx;
   if (ctx.targets) return csrWaves(ctx, handles);
-  const targets = callers ? addrs : graph.nodes;
-  const sourceIds = new Map(), incoming = new Map();
+  const targets = callers ? addrs : Array.from(graph.nodes, x => address(x));
+  const ids = new Map(), incoming = new Map();
+  const id = va => {
+    if (!ids.has(va)) ids.set(va, ids.size);
+    return ids.get(va);
+  };
   if (!callers) {
     const { edgeSrc, edgeDst } = graph;
     for (let i = 0, n = Math.min(edgeSrc.length, edgeDst.length); i < n; ++i) {
       const dst = edgeDst[i], src = edgeSrc[i];
-      if (src === dst || targets[src] == null || targets[dst] == null) continue;
+      if (targets[src] == null || targets[dst] == null) continue;
       if (!incoming.has(dst)) incoming.set(dst, []);
       incoming.get(dst).push(src);
     }
   }
+  const probes = callers ? targets : targets.map(va => va ?? 0n);
+  const members = callers ? null : addressJoin(addrs, probes);
   for (let hop = 0; hop < 2; ++hop) {
+    const labels = folderIndex(ctx, handles, probes, true).labels;
+    const source = callers ? new Map(targets.map((va, i) => [va, labels[i]])) : labels;
+    if (members) scopeLabels(labels, members);
     const next = [];
     for (let base = 0; base < targets.length; base += 4096) {
       const keys = [], rows = [], edges = [];
       for (let i = base; i < Math.min(targets.length, base + 4096); ++i) {
-        const va = address(targets[i]);
+        const va = targets[i];
         const list = callers ? callers.get(va) : incoming.get(i);
         if (!list || va == null) continue;
         keys.push(va);
-        rows.push(edges.length / 2, list.length ?? list.size, Number(!addrSet.has(va) || folders.has(va)), 0);
+        rows.push(edges.length / 2, list.length, callers ? id(va) : i, labels[i]);
         for (const src of list) {
-          const from = callers ? src : address(targets[src]);
-          if (callers && !sourceIds.has(from)) sourceIds.set(from, sourceIds.size);
-          const id = folders.get(from), node = nodes.get(id);
-          edges.push(callers ? sourceIds.get(from) : src, handles.get(node?.kind === 'helpers' ? node.parentId : id) || 0);
+          if (source instanceof Map) edges.push(id(src), source.get(src) ?? 0);
+          else edges.push(src, source[src] === 0xffffffff ? 0 : source[src]);
         }
       }
       if (!keys.length) continue;
       const table = new Uint32Array(rows.length + edges.length);
       table.set(rows);
       table.set(edges, rows.length);
-      const result = call(table, 3, keys.length, edges.length / 2, 0, rows.length);
+      const result = call(table, 3, keys.length, edges.length / 2, 1, rows.length);
       keys.forEach((va, i) => { if (result[4 * i + 3]) next.push([va, result[4 * i + 3]]); });
     }
-    if (!next.length) break;
-    for (const [va, parent] of next) {
-      const index = child(state, parent, 'helpers', true, 'helpers', 'callgraph', 'medium');
-      if (index < 0) continue;
-      handles.set(allNodes[index].id, index);
-      assign(va, allNodes[index].id, 3);
-    }
+    if (!helpers(ctx, handles, next)) break;
   }
 }
 
@@ -380,6 +402,57 @@ function locality(ctx, addrs, handles) {
   return labels;
 }
 
+function clusters(ctx, addrs, assigned) {
+  const paths = [], names = [];
+  for (const cluster of ctx.clusters) {
+    const hub = address(cluster?.hubVa);
+    if (hub == null) continue;
+    const anchor = Array.isArray(cluster.anchors) ? cluster.anchors[0] : null;
+    names.push('hub_0x' + hub.toString(16) + '\0' + String(anchor || ''));
+    paths.push({ cluster, hub, kind: 2, route: 5, confidence: 'medium', parts: [] });
+  }
+  const labels = transform(names, 19);
+  paths.forEach((path, i) => { path.parts = ['Subsystems', labels[i]]; });
+  planPaths(ctx.hierarchy, paths);
+  const keys = [], claims = [];
+  for (const path of paths) {
+    if (!path.id) continue;
+    function add(raw) {
+      const va = address(raw);
+      if (va != null) { keys.push(va); claims.push(path); }
+    }
+    const { cluster } = path;
+    add(path.hub);
+    if (Array.isArray(cluster.subClusters)) for (const sub of cluster.subClusters)
+      if (Array.isArray(sub?.memberVas)) for (const va of sub.memberVas) add(va);
+    if (Array.isArray(cluster.members)) for (const item of cluster.members) add(item?.va ?? item);
+  }
+  if (!keys.length) return;
+  const proposals = addressJoin(keys, addrs), winners = new Uint32Array(keys.length);
+  for (let base = 0; base < addrs.length; base += 262144) {
+    const n = Math.min(262144, addrs.length - base), rows = new Uint32Array(2 * n);
+    rows.set(assigned.subarray(base, base + n));
+    rows.set(proposals.subarray(base, base + n), n);
+    const out = call(rows, 38, n, keys.length, 0, n);
+    for (let i = 0; i < n; ++i) if (out[i]) winners[out[i] - 1] = base + i + 1;
+  }
+  for (let i = 0; i < winners.length; ++i) {
+    if (winners[i] && ctx.assign(keys[i], claims[i].id, 3)) assigned[winners[i] - 1] = claims[i].index;
+  }
+}
+
+function tierCounts(state, events, counts = new Uint32Array(6)) {
+  const rows = events ?? state.allNodes;
+  for (let first = 0; first < rows.length; first += 65536) {
+    const n = Math.min(65536, rows.length - first), packet = new Uint32Array(6 + n);
+    packet.set(counts);
+    for (let i = 0; i < n; ++i)
+      packet[i + 6] = events ? events[first + i] : rows[first + i].functionAddrs.length;
+    counts = call(packet, 39, n, Number(!!events), 0, 6);
+  }
+  return counts;
+}
+
 function place(ctx) {
   const keys = [];
   const csr = ctx.hasCallgraphEdges && !ctx.callers && ctx.graph?.nodes instanceof BigUint64Array &&
@@ -387,15 +460,14 @@ function place(ctx) {
   ctx.targets = csr ? ctx.graph.nodes : null;
   ctx.members = addressJoin(ctx.addrSet, ctx.targets, null, keys);
   const addrs = sortedVas(keys);
-  // Only the non-columnar adapter needs individual Map-style membership.
-  if (ctx.hasCallgraphEdges && !csr) ctx.addrSet = new Set(addrs);
+  const counts = ctx.events && tierCounts(ctx.state, null);
   if (ctx.stringsMap.size || ctx.apisMap.size)
     roles(ctx, addrs, ctx.patterns, ctx.directories, ctx.read);
   const handles = new Map(ctx.state.allNodes.map((node, i) => [node.id, i]));
   if (ctx.hasCallgraphEdges) propagate(ctx, addrs, handles);
-  let assigned = ctx.tier1Count ? locality(ctx, addrs, handles) : null;
-  if (ctx.hasClusters) ctx.coCitations(new Set(addrs));
-  if (!assigned || ctx.hasClusters) assigned = folderIndex(ctx, handles, addrs).labels;
+  const assigned = counts?.[0] ? locality(ctx, addrs, handles) : folderIndex(ctx, handles, addrs).labels;
+  if (ctx.clusters?.length) clusters(ctx, addrs, assigned);
+  if (counts) ctx.counts.set(tierCounts(ctx.state, ctx.events, counts));
   const unclassified = [];
   for (let i = 0; i < addrs.length; ++i) if (!assigned[i]) unclassified.push(addrs[i]);
   return unclassified;
@@ -421,7 +493,7 @@ function finish(nodes, parents, unclassified) {
   nodes.forEach((node, i) => { node.functionCount = out[2 * i + 1]; });
 }
 
-export const autoTree = Object.freeze({ policy, treeSummary, intervals, evidenceLists, bindFolders, split, common, anchor, place, finish, semantic, unified, preferenceGate, preferenceScores });
+export const autoTree = Object.freeze({ policy, treeSummary, bindClasses, folder, intervals, evidenceLists, bindFolders, split, common, anchor, place, finish, semantic, unified, preferenceGate, preferenceScores });
 
 // Host references (metadata objects, string values, BigInt addresses) stay
 // in the caller's table. A zero handle denotes an absent value.
@@ -1030,7 +1102,7 @@ function enqueueFolders(nodes, enqueue) {
 // One offset per distinct text. The variable-length dictionary and the
 // function spans share a packet. A full row can reference at most 57
 // texts with 13 marker patterns each, plus 12 hints (under 1024 words).
-function semanticEvidence(rows, markers, namespaces, saves, empty) {
+function semanticEvidence(rows, markers, saves, empty) {
   const data = [0], keys = new Map(), labels = [], types = dictionary();
   const header = new Uint32Array(32 * rows.length);
   function label(text) {
@@ -1040,8 +1112,8 @@ function semanticEvidence(rows, markers, namespaces, saves, empty) {
     const id = data.length, group = markers.get(text) ?? empty;
     keys.set(text, id);
     labels[id] = text;
-    data.push(group.length, types.id(namespaces.get(text)), Number(saves.has(text)));
-    for (const item of group) data.push(types.id(item));
+    data.push(group.length, group[0]?.id ?? 0, Number(saves.has(text)));
+    for (const item of group) data.push(types.id(item.type));
     return id;
   }
   for (let i = 0; i < rows.length; ++i) {
@@ -1061,7 +1133,7 @@ function semanticEvidence(rows, markers, namespaces, saves, empty) {
   const input = new Uint32Array(header.length + data.length);
   input.set(header);
   input.set(data, header.length);
-  const out = call(input, 22, rows.length, data.length, 0, header.length);
+  const out = call(input, 22, rows.length, data.length, 1, header.length);
   for (let i = 0; i < rows.length; ++i) {
     const p = i * 32, row = rows[i];
     row.save = out[p];
@@ -1146,12 +1218,11 @@ function semantic(o, env) {
   const roles = new Map(pathNames.map((path, i) => [path, dict.folderSubjects.get(roleNames[i])]));
   const saves = new Map(), apiTexts = apiNames.values.slice(1);
   for (const hit of matches([dict.purposes[2]], apiTexts)) saves.set(apiTexts[hit.index], hit.index + 1);
-  const labelsList = labels.values.slice(1), markers = new Map(), namespaces = new Map();
+  const labelsList = labels.values.slice(1), markers = new Map();
   for (const hit of matches(dict.crypto.map(x => x.re), labelsList)) {
     const text = labelsList[hit.index];
     if (!markers.has(text)) markers.set(text, []);
-    markers.get(text).push(dict.crypto[hit.id].label ?? hit.term);
-    if (hit.id === 0) namespaces.set(text, hit.term);
+    markers.get(text).push({ id: hit.id, type: dict.crypto[hit.id].label ?? hit.term });
   }
 
   const byFunction = new view.Map(view.empty, view.low);
@@ -1171,7 +1242,7 @@ function semantic(o, env) {
         api: apis.get(va) ?? empty, hints: hints.get(va) ?? empty, pool: pools.get(owner) ?? empty,
         mutation: rmw.get(va), callers: callers.get(va) ?? empty, subject: subjects.get(owner) });
     }
-    semanticEvidence(rows, markers, namespaces, saves, empty);
+    semanticEvidence(rows, markers, saves, empty);
     const masks = semanticMasks(rows, rules);
     const input = new Uint32Array(4 + n * 24);
     input.set(totals);
@@ -1248,7 +1319,22 @@ function planPaths({ state, append }, paths) {
     let count = 0, end = base;
     while (end < paths.length && count + paths[end].parts.length <= 65536)
       count += paths[end++].parts.length;
-    if (end === base) return autoWasmRequired('auto_tree.35', 'hex_auto_tree');
+    if (end === base) {
+      // REG-TREE-CHAIN. A single path may span several leases. Mark
+      // intermediate chunks as prefixes, even if the cap lands on the
+      // last segment in this chunk.
+      const path = paths[base++];
+      for (let first = 0; first < path.parts.length; first += 65536) {
+        const chunk = { ...path, cache: null, parent: path.index ?? path.parent,
+          parts: path.parts.slice(first, first + 65536), more: first + 65536 < path.parts.length };
+        planPaths({ state, append }, [chunk]);
+        path.index = chunk.index;
+        path.id = chunk.id;
+        if (chunk.capped) break;
+      }
+      path.cache?.set(path.name, path.id);
+      continue;
+    }
     if (!count) { base = end; continue; }
     const names = new Map(), slots = 2 ** Math.ceil(Math.log2(count * 2));
     const input = new Uint32Array(4 + 6 * count);
@@ -1256,10 +1342,11 @@ function planPaths({ state, append }, paths) {
     input[1] = state.maxNodes;
     let at = 4;
     for (let j = base; j < end; ++j) {
-      let parent = 0;
-      const { parts } = paths[j];
+      const { parts, kind = 1, alternative, more } = paths[j];
+      let parent = paths[j].parent ?? 0;
+      input[at + 3] = parent;
       for (let i = 0; i < parts.length; ++i) {
-        const part = parts[i];
+        const part = kind === 5 ? '__reserved:Unclassified' : parts[i];
         if (!names.has(part)) names.set(part, names.size + 1);
         if (parent !== undefined) {
           const map = childMaps[parent];
@@ -1267,7 +1354,8 @@ function planPaths({ state, append }, paths) {
         }
         input[at] = names.get(part);
         input[at + 1] = parent;
-        input[at + 2] = Number(!i) | (Number(i + 1 === parts.length) << 1);
+        input[at + 2] = Number(!i) | (Number(!more && i + 1 === parts.length) << 1)
+          | (kind << 2) | (Number(!!alternative) << 5);
         at += 6;
       }
     }
@@ -1282,25 +1370,76 @@ function planPaths({ state, append }, paths) {
     if (input[2]) state.truncated = true;
     at = 4;
     for (let j = base; j < end; ++j) {
-      const { route, cache, name, parts } = paths[j];
+      const { route, cache, name, parts, confidence = 'high' } = paths[j];
       let index = 0;
       for (const part of parts) {
         index = input[at + 4];
         const action = input[at + 5];
-        if (action === 3) allNodes[index].kind = 'class';
-        else if (action) append(state, input[at + 3], part, KIND[action], SOURCE[route], 'high');
+        if (action === 6) allNodes[index].kind = 'class';
+        else if (action) append(state, input[at + 3], part, KIND[action], SOURCE[route], confidence,
+          action === 5 ? '__reserved:Unclassified' : part);
         at += 6;
       }
-      cache.set(name, index ? allNodes[index].id : undefined);
+      paths[j].index = index;
+      paths[j].id = index ? allNodes[index].id : undefined;
+      paths[j].capped = input[3];
+      cache?.set(name, paths[j].id);
     }
     base = end;
   }
 }
 
+function folder(hierarchy, parts, kind, route, confidence) {
+  const request = { parts, kind, route, confidence };
+  planPaths(hierarchy, [request]);
+  return request.id;
+}
+
+// Read method arrays only when the native plan requests them. Lazy class
+// records expose a count without materializing their methods.
+function bindClasses(classes, source, indexed, hierarchy, publish, language = null) {
+  if (!Array.isArray(classes) || !classes.length) return;
+  const skip = call(new Uint32Array(1), 37, 0, indexed, source)[0];
+  function enumerate(ingest) {
+    for (let start = 0; start < classes.length; start += 8192) {
+      const batch = [], flags = new Uint32Array(1 + Math.min(8192, classes.length - start));
+      for (let i = start; i < Math.min(classes.length, start + 8192); ++i) {
+        const cls = classes[i];
+        if (!cls || typeof cls !== 'object') continue;
+        let methods, extra, count;
+        if (skip && typeof cls._methodCount === 'number') count = cls._methodCount;
+        else if (skip && typeof cls.methodCount === 'number') count = cls.methodCount;
+        else {
+          methods = Array.isArray(cls.methods) ? cls.methods : [];
+          extra = source === 2 && !language && Array.isArray(cls.classMethods) ? cls.classMethods : [];
+          count = methods.length + extra.length;
+        }
+        batch.push({ cls, methods, extra });
+        flags[batch.length] = Number(count !== 0);
+      }
+      call(flags, 37, batch.length, indexed, source);
+      for (let i = 0; i < batch.length; ++i) {
+        const mode = flags[i + 1];
+        if (!mode) continue;
+        const { cls, methods, extra } = batch[i];
+        const lang = language ?? cls.language;
+        const name = language && source === 2 ? cls.name : source === 2 ? cls.className ?? cls.name : cls.className;
+        if (mode === 1) { ingest(null, lang, name); continue; }
+        for (const list of [methods, extra]) for (const m of list) {
+          const raw = (source === 2 && language !== 'swift' ? m?.imp : null) ?? m?.fnVa ?? m?.addr ?? m?.va;
+          const va = address(raw);
+          if (va != null) ingest(va, lang, name, !source && m?.isShared, !source && m?.sharedOwners);
+        }
+      }
+    }
+  }
+  bindFolders(null, hierarchy, publish, false, enumerate, source === 2 && !language);
+}
+
 // Bind the language and class cache before exposing the lazy Map. Its
 // resolver only projects the route already chosen for this spelling.
-function bindFolders(source, hierarchy, publish, rttiOnly = false) {
-  const caches = new Map(), queue = [];
+function bindFolders(source, hierarchy, publish, rttiOnly = false, enumerate = null, apple = false) {
+  const caches = new Map(), queue = [], pending = new Set();
   function flush() {
     if (!queue.length) return;
     const langs = dictionary(), names = dictionary();
@@ -1308,16 +1447,21 @@ function bindFolders(source, hierarchy, publish, rttiOnly = false) {
     const languages = transform(langs.values.slice(1), 18);
     const clean = transform(names.values.slice(1), 15);
     const input = new Uint32Array(4 * queue.length);
-    queue.forEach(({ name, lang, shared }, i) => {
+    const { maxDepth, preSplit } = hierarchy;
+    queue.forEach(({ va, name, lang, shared }, i) => {
       input[4 * i] = Number(languages[langs.id(lang) - 1]);
       input[4 * i + 1] = Number(!!clean[names.id(name) - 1]);
-      input[4 * i + 2] = Number(shared);
+      input[4 * i + 2] = Number(!!shared) | (Number(!!enumerate && va != null && hierarchy.folders.has(va)) << 1)
+        | (Number(apple) << 2) | (Number(!!enumerate) << 3);
+      const pre = preSplit.get(name);
+      input[4 * i + 3] = pre ? pre.namespacePath.length + 1 : 0;
     });
-    const result = call(input, 28, queue.length);
-    const { maxDepth, preSplit } = hierarchy;
+    const result = call(input, 28, queue.length, maxDepth);
     const paths = [], cpp = [], swift = [];
     queue.forEach((row, i) => {
       const { name, lang } = row;
+      row.note = result[4 * i];
+      row.sharedRoute = result[4 * i + 1];
       const route = row.route = result[4 * i + 3];
       if (!caches.has(lang)) caches.set(lang, new Map());
       const cache = row.cache = caches.get(lang);
@@ -1329,7 +1473,8 @@ function bindFolders(source, hierarchy, publish, rttiOnly = false) {
       else if (preSplit.has(name)) {
         const cls = preSplit.get(name);
         const parts = [...cls.namespacePath, cls.shortClassName];
-        if (parts.length > maxDepth) parts.splice(maxDepth - 1, parts.length, parts.slice(maxDepth - 1).join('::'));
+        const merge = result[4 * i + 2];
+        if (merge) parts.splice(merge - 1, parts.length, parts.slice(merge - 1).join('::'));
         request.parts = parts.filter(Boolean);
       } else cpp.push(request);
     });
@@ -1343,21 +1488,40 @@ function bindFolders(source, hierarchy, publish, rttiOnly = false) {
     for (let i = 0; i < queue.length; ++i) {
       const row = queue[i];
       if (row.path) paths.push(row.path);
-      if (i + 1 < queue.length && row.route !== 4 && !(row.route === 1 && row.shared)) continue;
+      if (i + 1 < queue.length && !row.sharedRoute) continue;
       planPaths(hierarchy, paths);
       paths.length = 0;
       for (; first <= i; ++first) {
-        const { va, cache, name, route, shared, owners } = queue[first];
-        publish(va, cache.get(name), route === 4 || (route === 1 && shared), owners);
+        const { va, cache, name, route, sharedRoute, owners, note } = queue[first];
+        if (va == null || !note) continue;
+        const id = route ? cache.get(name) : undefined;
+        if (!id && sharedRoute) {
+          const names = owners === undefined ? source?.get(va)?.sharedOwners : owners;
+          if (Array.isArray(names) && names.length) {
+            const parts = common(names, maxDepth - 1);
+            parts.push('Shared');
+            publish(va, folder(hierarchy, parts, 2, 1, 'medium'), true);
+            continue;
+          }
+        }
+        publish(va, id, false);
       }
     }
     queue.length = 0;
+    pending.clear();
   }
   function ingest(va, lang, name, shared, owners) {
+    // Repeated class-list VAs must see the previous publication. This
+    // only splits the host batch. The native route checks occupancy.
+    if (enumerate && va != null) {
+      if (pending.has(va)) flush();
+      pending.add(va);
+    }
     queue.push({ va, lang, name, shared, owners });
     if (queue.length === 8192) flush();
   }
-  if (rttiOnly && typeof source._forEachPrimary === 'function')
+  if (enumerate) enumerate(ingest);
+  else if (rttiOnly && typeof source._forEachPrimary === 'function')
     source._forEachPrimary((va, name, shared, owners) => ingest(va, 'cpp', name, shared, owners));
   else if (!rttiOnly && source._forEachAuto)
     source._forEachAuto((va, lang, name, _, shared, slot, owners) => ingest(va, lang, name, shared, owners), references);

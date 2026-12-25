@@ -251,6 +251,12 @@ bool transform(U* p, U words, U n, U mode, U limit) {
     else if (mode<=1) split_name(s,out,mode,limit);
     else if (mode==2) out.add(source_dir(s,dictionary));
     else if (mode==3) cluster_label(s,out);
+    else if (mode==19) {
+      const U separator=find(s,lit(u"\0"));
+      if (separator==none) return false;
+      cluster_label(s.slice(separator+1),out);
+      if (!out.used) out.add(s.slice(0,separator));
+    }
     else if (mode==4 || mode==5) {
       tokenize(s,out,mode==5);
     } else if (mode==6) out.add(subject(s,dictionary));
@@ -354,17 +360,19 @@ U majority(const U* folder, U total) {
 }
 
 // Caller ids are opaque table keys. Do not give repeated edges extra votes.
-bool vote(U* p, U words, U n, U edges) {
-  if (n>words/4 || edges>(words-4*n)/2) return false;
+bool vote(U* p, U words, U n, U edges,U scoped) {
+  if (scoped>1 || n>words/4 || edges>(words-4*n)/2) return false;
   U* data=p+4*n;
   for (U i=0;i<n;++i) {
     auto* row=p+i*4;
     if (row[0]>edges || row[1]>edges-row[0]) return false;
+    const U occupied=scoped?row[3]:row[2];
     row[3]=0;
-    if (row[2]) continue;
+    if (occupied) continue;
     U from[16], folder[16], used=0, total=0;
     for (U j=0;j<row[1];++j) {
       auto* edge=data+(row[0]+j)*2;
+      if (scoped && edge[0]==row[2]) continue;
       U pos=0;
       while (pos<used && from[pos]!=edge[0]) ++pos;
       if (pos<used) continue;
@@ -677,8 +685,8 @@ struct Evidence {
   U siblings, types, sibling[12], type[12];
 };
 static_assert(sizeof(Evidence)==32*sizeof(U));
-bool evidence(U* p,U words,U n,U units) {
-  if (n>words/32 || units>words-32*n) return false;
+bool evidence(U* p,U words,U n,U units,U rule_ids) {
+  if (rule_ids>1 || n>words/32 || units>words-32*n) return false;
   auto* rows=reinterpret_cast<Evidence*>(p);
   const U* data=p+32*n;
   for (U i=0;i<n;++i) {
@@ -714,7 +722,12 @@ bool evidence(U* p,U words,U n,U units) {
       while (k<r.siblings && r.sibling[k]!=id) ++k;
       if (k<r.siblings) continue;
       r.sibling[r.siblings++]=id;
-      add(data[id+1]);
+      if (rule_ids) {
+        // The scanner emits in dictionary order. Only its first rule
+        // captures a Crypto:: namespace (REG-AUTO-TREE-EVIDENCE).
+        if (data[id]>13 || data[id]>units-id-3) return false;
+        if (data[id] && !data[id+1]) add(data[id+3]);
+      } else add(data[id+1]);
     }
     r.start=save;
   }
@@ -917,13 +930,69 @@ bool pools(U* p,U words,U groups,U n) {
 
 // Resolve a route once for each distinct language and class spelling.
 // Output 4 requests the shared C++ namespace when no primary is usable.
-bool routes(U* p,U words,U n) {
+bool routes(U* p,U words,U n,U depth) {
   if (n>words/4) return false;
   for (U i=0;i<n;++i) {
     auto* r=p+4*i;
-    const U route=r[0]==2 || r[0]==3 ? r[0] : 1;
-    r[3]=r[1]?route:(route==1 && r[2]?4:0);
+    const U flags=r[2];
+    const U route=r[0]==3?3:(r[0]==2 || (flags&4))?2:1;
+    const bool shared=route==1 && (flags&1) && !(flags&2);
+    // An anonymous C++ method is still a known address. Apple methods
+    // require a named class in the class list, even when the VA is valid.
+    r[0]=route==1 || r[1] || !(flags&8);
+    r[2]=depth && r[3]>depth?depth:0;
+    r[3]=(flags&2)?0:r[1]?route:shared?4:0;
+    r[1]=shared;
   }
+  return true;
+}
+
+// REG-TREE-CLASS-LISTS (tests/wasm-auto-tree.test.mjs). A complete
+// unified method index (64+ entries) must not expand lazy class methods.
+// For RTTI even one indexed method is authoritative. Empty classes are
+// still visible. A zero-row query tells the host which fields to read.
+bool class_lists(U* p,U words,U count,U indexed,U source) {
+  if (source>2 || !words || count>words-1) return false;
+  const bool skip=source==0?indexed>=64:source==1 && indexed;
+  p[0]=skip;
+  for (U i=1;i<=count;++i)
+    p[i]=p[i]?(skip?0:2):(source==2?0:1);
+  return true;
+}
+
+// The address join has already resolved each in-scope VA to its first
+// claim. Higher tiers win, including locality. A zero output is never
+// published. The host restores the original order of winning claims.
+bool cluster_claims(U* p,U words,U count,U claims) {
+  if (count>words/2) return false;
+  for (U i=0;i<count;++i) {
+    if (p[count+i]>claims) return false;
+    p[i]=p[i]?0:p[count+i];
+  }
+  return true;
+}
+
+// Publication events are recorded only after a Map insertion succeeds.
+// Mode 0 rolls up the original per-folder counts before helper placement,
+// mode 1 accounts for each role, helper, locality or cluster assignment.
+bool tier_counts(U* p,U words,U count,U mode) {
+  if (mode>1 || words<6 || count>words-6) return false;
+  for (U i=0;i<count;++i) {
+    const U event=p[6+i];
+    if (!mode) { p[0]+=event; continue; }
+    const U tier=event&255,reason=event>>8;
+    if (tier<2 || tier>3 || reason>2 || (reason && tier!=3)) return false;
+    ++p[tier-1];
+    if (reason) ++p[2+reason];
+  }
+  p[5]=p[3]+p[4];
+  return true;
+}
+
+// Use the same in-scope sentinel for CSR and ordinary graph adapters.
+bool scoped_labels(U* p,U words,U count) {
+  if (count>words/2) return false;
+  for (U i=0;i<count;++i) if (!p[i] && !p[count+i]) p[i]=none;
   return true;
 }
 
@@ -940,12 +1009,22 @@ bool hierarchy(U* p,U words,U n,U slots) {
   for (U k=0;k<slots;++k) table[k]=0;
   p[2]=0;
   U parent=0;
-  bool capped=false;
+  bool capped=false,skip=false;
   for (U i=0;i<n;++i) {
     auto* r=p+4+6*i;
     const U segment=r[0],prior=r[1],flags=r[2];
-    if (!segment || prior>=initial || flags>3) return false;
-    if (flags&1) { parent=0; capped=false; }
+    const U kind=(flags>>2)&7;
+    if (!segment || prior>=initial || flags>63 || kind>5) return false;
+    if (flags&1) {
+      // REG-TREE-CHAIN. A long path resumes at the last published
+      // namespace; a role alternative is eligible only if its module
+      // failed to allocate any prefix (tests/wasm-auto-tree.test.mjs).
+      skip=(flags&32) && parent;
+      if (r[3]>=initial) return false;
+      parent=r[3];
+      capped=false;
+    }
+    if (skip) { r[4]=r[5]=0; continue; }
     r[3]=parent;
     r[4]=prior;
     r[5]=0;
@@ -962,7 +1041,7 @@ bool hierarchy(U* p,U words,U n,U slots) {
         } else if (p[0]<p[1]) {
           key=i+1;
           r[4]=p[0]++;
-          r[5]=flags&2?1:2;
+          r[5]=flags&2?(kind?kind:1):kind==4?4:2;
         } else {
           p[2]=1;
           capped=true;
@@ -970,10 +1049,12 @@ bool hierarchy(U* p,U words,U n,U slots) {
         break;
       }
     }
-    if (capped) r[4]=parent;
-    else if (!r[5] && (flags&2)) r[5]=3;
+    // A failed helper must not be published as its owning class.
+    if (capped) r[4]=kind==3?0:parent;
+    else if (!r[5] && (flags&2) && kind<=1) r[5]=6;
     parent=r[4];
   }
+  p[3]=capped;
   return true;
 }
 
@@ -1261,7 +1342,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
   switch (op) {
     case 1: ok=transform(ptr,words,n,m,flags); break;
     case 2: ok=classify(ptr,words,n,m); break;
-    case 3: ok=vote(ptr,words,n,m); break;
+    case 3: ok=vote(ptr,words,n,m,flags); break;
     case 4: ok=locality(ptr,words,n,m); break;
     case 5: ok=common(ptr,words,n); break;
     case 6: ok=counts(ptr,words,n); break;
@@ -1280,13 +1361,13 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 19: ok=merge_names(ptr,words,n,m,flags); break;
     case 20: ok=csr_vote(ptr,words,n,m,flags); break;
     case 21: ok=csr_owners(ptr,words,n,m,flags); break;
-    case 22: ok=evidence(ptr,words,n,m); break;
+    case 22: ok=evidence(ptr,words,n,m,flags); break;
     case 23: ok=match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
     case 25: ok=address_stream(ptr,words,n,m,flags); break;
     case 26: ok=queue_plan(ptr,words); break;
     case 27: ok=pools(ptr,words,n,m); break;
-    case 28: ok=routes(ptr,words,n); break;
+    case 28: ok=routes(ptr,words,n,m); break;
     case 29: ok=folders(ptr,words,n); break;
     case 30: ok=anchors(ptr,words,n); break;
     case 31: ok=join_locality(ptr,words,n,m,flags); break;
@@ -1295,6 +1376,10 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 34: ok=owner_groups(ptr,words,n,m); break;
     case 35: ok=hierarchy(ptr,words,n,m); break;
     case 36: ok=tree_summary(ptr,words); break;
+    case 37: ok=class_lists(ptr,words,n,m,flags); break;
+    case 38: ok=cluster_claims(ptr,words,n,m); break;
+    case 39: ok=tier_counts(ptr,words,n,m); break;
+    case 40: ok=scoped_labels(ptr,words,n); break;
   }
   return ok ? 0 : -1;
 }
