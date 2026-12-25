@@ -221,6 +221,29 @@ bool methods(U* ptr, U words, U n, U classes) {
   return true;
 }
 
+// REG-AUTO-FIELD. The first eligible method wins for a given identity.
+// A packed primary-owner provider keys by address alone (group=0).
+// General providers permit the same address in distinct classes.
+bool methodStream(U* p,U words,U n,U classes) {
+  if (!n || n>16384 || classes>words || words!=4+((classes+1)&~1u)+8*n || p[3]>1) return false;
+  auto& key=*reinterpret_cast<V*>(p);
+  auto* rows=reinterpret_cast<Row*>(p+4+((classes+1)&~1u));
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (key!=r.va || p[2]!=r.group) {
+      key=r.va; p[2]=r.group; p[3]=0;
+    }
+    const U owner=r.index;
+    r.index=0;
+    if (!p[3] && owner && owner<=classes && !r.offset && (!r.attributes || r.attributes==owner)) {
+      p[3]=1;
+      r.index=owner;
+      ++p[3+owner];
+    }
+  }
+  return true;
+}
+
 struct Field {
   U owner, offset, width, reads, writes, hint, confidence, n;
   V methods[8];
@@ -1105,6 +1128,7 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 3: ok = ownership(ptr,words,n,m,flags); break;
     case 4: ok = bounds(ptr,words,n); break;
     case 5: ok = policy(ptr,words); break;
+    case 37: ok=methodStream(ptr,words,n,m); break;
     case 6: ok = methods(ptr,words,n,m); break;
     case 7: ok = fields(ptr,words,n,m,flags); break;
     case 8: ok = settings(ptr,words,n); break;

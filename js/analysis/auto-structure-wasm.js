@@ -404,32 +404,36 @@ function methodsOf(rtti) {
 function methodLinks(source, count) {
   const { names, events, fast } = source;
   const owners = new Map();
-  let counts = new Uint32Array(count);
-  for (let start = 0; start < events.length; start += 32768) {
-    const n = Math.min(events.length - start, 32768);
-    const input = new Uint32Array(count + 5 * n);
-    input.set(counts);
-    const batch = new Map();
-    for (let j = 0; j < n; ++j) {
-      const { va, id, ref, secondary } = events[start + j];
-      const p = count + j * 4;
-      input[p] = id;
-      input[p + 1] = ref == null ? 0 : names.get(ref) ?? 0xffffffff;
-      input[p + 2] = Number(!!secondary);
-      const prior = owners.get(va);
-      const key = fast ? va : id + '/' + va;
-      if (fast ? prior : prior?.includes(id)) input[p + 2] |= 2;
-      if (!batch.has(key)) batch.set(key, j);
-      input[p + 3] = batch.get(key);
-    }
-    const out = call(input, 6, n, count);
-    counts = out.slice(0, count);
-    for (let j = 0; j < n; ++j) if (out[count + j * 4 + 3]) {
-      const { va, id } = events[start + j];
-      if (!owners.has(va)) owners.set(va, []);
-      owners.get(va).push(id);
-    }
+  // REG-AUTO-FIELD. Sorting gives every identity one contiguous run.
+  // Carry only its last key and acceptance flag between native pages.
+  for (const event of events) {
+    event.group = fast ? 0 : event.id;
+    event.offset = +!!event.secondary;
   }
+  const keys = ordered(events,8);
+  const state = new Uint32Array(4 + ((count+1)&~1));
+  const selected = new Uint32Array(events.length);
+  for (let start=0; start<events.length; start+=16384) {
+    const n = Math.min(16384,events.length-start);
+    const input = new Uint32Array(state.length+8*n);
+    input.set(state);
+    input.set(keys.subarray(start*8,(start+n)*8),state.length);
+    for (let i=0; i<n; ++i) {
+      const p = state.length + i*8;
+      const { id, ref } = events[input[p+4]];
+      input[p+4] = id;
+      input[p+5] = ref == null ? 0 : names.get(ref) ?? 0xffffffff;
+    }
+    const out = call(input,37,n,count);
+    state.set(out.subarray(0,state.length));
+    for (let i=0; i<n; ++i) selected[keys[(start+i)*8+4]] = out[state.length+i*8+4];
+  }
+  for (let i=0; i<events.length; ++i) if (selected[i]) {
+    const { va } = events[i];
+    if (!owners.has(va)) owners.set(va, []);
+    owners.get(va).push(selected[i]);
+  }
+  const counts = state.subarray(4,count+4);
   return { owners, counts };
 }
 
