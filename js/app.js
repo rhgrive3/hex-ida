@@ -1739,7 +1739,7 @@ export class App {
       this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
       Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
       this.viewer?.setProgram?.(this.program);
-      await this.recoverRangeAppleMetadata({ signal: controller.signal });
+      await this.recoverRangeAppleMetadata({ signal: controller.signal, autoWasm:options.autoWasm });
       throwIfAborted();
       if (epoch !== this.backend.gen) return null;
       this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
@@ -4235,7 +4235,7 @@ export class App {
    * 裏で走らせて、できたところで画面を差し替える。失敗しても表示は続く。
    */
   // Shared and legacy program producers use the same bounded Apple metadata path.
-  async recoverRangeAppleMetadata({ signal = null, budget = null, priority = 'user-visible' } = {}) {
+  async recoverRangeAppleMetadata({ autoWasm = false, signal = null, budget = null, priority = 'user-visible' } = {}) {
     const epoch = this.backend.gen;
     const backend = this.backend;
     const capturedFile = this.store.get('file');
@@ -4276,7 +4276,7 @@ export class App {
             const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
             const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
             const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-            const objc = await resolveStrippedObjcMethodsFromReader({ reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
+            const objc = await resolveStrippedObjcMethodsFromReader({ autoWasm, reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
             if (!isCurrent() || this.patches?.size) return;
             const objcNames = [];
             if (objc?.methodsByIMP?.size) {
@@ -4296,6 +4296,7 @@ export class App {
         }
       } catch (err) {
         if (signal?.aborted || !isCurrent()) throw appProducerAbortError(signal, 'stale Objective-C metadata');
+        if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
         recordFallback('objc_method_recovery:error');
       }
     }

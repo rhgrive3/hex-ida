@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { reindexSlots, projectSlots } from '../js/analysis/cxx/auto-rtti-wasm.js';
 
 import {
   resolveStrippedCxxRtti,
@@ -324,7 +326,7 @@ describe('stripped-rtti-resolver (Track T1)', () => {
     // Beta vtable uses absolute encoding for the same fnShared
     dv.setBigUint64(constOff + 0x240, fnShared, true);
 
-    const res = resolveStrippedCxxRtti({
+    const options = {
       vtables: [
         { vtableOff: 0x200, va: constVa + 0x200n, entryCount: 2, offsetToTop: 0, hasRtti: true, rttiVa: tiAlpha, encoding: 'chained_offset' },
         { vtableOff: 0x240, va: constVa + 0x240n, entryCount: 1, offsetToTop: 0, hasRtti: true, rttiVa: tiBeta, encoding: 'absolute' },
@@ -341,7 +343,22 @@ describe('stripped-rtti-resolver (Track T1)', () => {
       textLo,
       textHi,
       pointerFormat: 6,
-    });
+    };
+
+    const before=getWasmCallCount('auto_rtti_projection');
+    const res=resolveStrippedCxxRtti(options);
+    const projected=resolveStrippedCxxRtti({...options,autoWasm:true});
+    assert.ok(getWasmCallCount('auto_rtti_projection')>before);
+    assert.deepEqual([...projected.byFunction.keys()],[...res.byFunction.keys()]);
+    assert.deepEqual([...projected.byFunction],[...res.byFunction]);
+    assert.deepEqual(projected.classes.map(c=>c.methods),res.classes.map(c=>c.methods));
+    const link=projected.byFunction.get(fnOnlyA);
+    assert.equal(projected.byFunction.delete(fnOnlyA),true);
+    assert.equal(projected.byFunction.has(fnOnlyA),false);
+    projected.byFunction.set(fnOnlyA,link);
+    assert.equal(projected.byFunction.get(fnOnlyA),link);
+    projected.byFunction.clear();
+    assert.equal(projected.byFunction.size,0);
 
     // Mixed encoding duplicate fnShared must be merged as ICF-shared across Alpha and Beta
     assert.equal(res.byFunction.size, 2);
@@ -366,4 +383,18 @@ describe('stripped-rtti-resolver (Track T1)', () => {
     assert.equal(res.byFunction.size, 0);
     assert.equal(res.byFunction.has(fnShared), false);
   });
+});
+
+
+it('REG-RTTI-PROJECTION: collision chains survive native rehash and retain original head positions',()=>{
+  const oldKeys=Int32Array.of(0,4,36,0), oldHeads=Int32Array.of(0,83,91,0);
+  const keys=new Int32Array(8), heads=new Int32Array(8);
+  reindexSlots(oldKeys,oldHeads,keys,heads,2);
+  const base=0x8100000000000000n;
+  const slots=projectSlots(keys,base,base,base+64n);
+  assert.equal(slots.size,2);
+  assert.equal(heads[slots.get(base+4n)],83);
+  assert.equal(heads[slots.get(base+36n)],91);
+  assert.throws(()=>projectSlots(keys,base,base,base+36n),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>reindexSlots(oldKeys,oldHeads,keys,heads,3),{code:'AUTO_WASM_REQUIRED'});
 });

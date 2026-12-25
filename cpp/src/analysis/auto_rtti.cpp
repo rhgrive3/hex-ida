@@ -306,16 +306,39 @@ int32_t hex_auto_rtti_slots(uint8_t* block,U bytes,U n,U guaranteed,U stride,U e
 // Each batch resumes from the previous table and global slot position.
 extern "C" HEX_WASM_EXPORT("hex_auto_rtti_index")
 int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
-  if(!valid(block,bytes) || !size || (size&(size-1)) || size>1000000 || n>1000000 ||
-     count>size || first>0x7fffffffu-n || bytes!=8*(n+size)) return -1;
+  if(!valid(block,bytes) || !size || (size&(size-1)) || size>1000000 || n>1000000) return -1;
+  // REG-RTTI-PROJECTION (stripped-rtti-resolver.test.mjs). Emit the
+  // live function keys in final hash order once. In particular a collision
+  // after rehash must point at the new slot, never its former position.
+  if(first==UINT32_MAX) {
+    if(n>65536 || count>size || n>size-count || bytes!=24+16*n) return -1;
+    const auto* bounds=reinterpret_cast<const A*>(block);
+    auto* result=reinterpret_cast<A*>(block+24);
+    const auto* source=reinterpret_cast<const U*>(block+24+8*n);
+    auto* ids=reinterpret_cast<U*>(block+24+12*n);
+    U used=0;
+    for(U i=0;i<n;++i) {
+      const U key=source[i];
+      if(!key || key==UINT32_MAX) continue;
+      const A va=bounds[0]+key;
+      if(va<bounds[0] || va<bounds[1] || va>=bounds[2]) return -1;
+      ids[used]=count+i;
+      result[used++]=va;
+    }
+    return used;
+  }
+  const bool grow=first==UINT32_MAX-1;
+  if(count>size || (grow ? n!=size/2 || count!=0 : first>0x7fffffffu-n) || bytes!=8*(n+size)) return -1;
   auto* keys=reinterpret_cast<U*>(block);
   auto* heads=keys+size;
   auto* target=heads+size;
   auto* next=target+n;
   U budget=20000000;
+  if(grow) __builtin_memset(keys,0,8*size);
   for(U i=0;i<n;++i) {
     const U k=target[i];
-    next[i]=UINT32_MAX;
+    if(grow && !k) continue;
+    if(!grow) next[i]=UINT32_MAX;
     if(k==UINT32_MAX) continue;
     if(!k) return -1;
     U h=((k>>2)*2654435761u)&(size-1);
@@ -324,8 +347,9 @@ int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
       h=(h+1)&(size-1);
     }
     if(!keys[h]) { keys[h]=k;++count; }
+    else if(grow) return -1;
     else next[i]=heads[h];
-    heads[h]=first+i;
+    heads[h]=grow ? next[i] : first+i;
   }
   return count;
 }

@@ -7,7 +7,7 @@
  * cache on 10,000+ class binaries.
  */
 
-import { typeReader, slotReader, indexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
+import { typeReader, slotReader, indexSlots, projectSlots, reindexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
 import { demangleCxx } from '../../rtti.js';
 
 const DEFAULT_MAX_CLASSES = 50000;
@@ -824,7 +824,7 @@ class FastClassRecord {
           } else {
             const fnVa = imageBase + BigInt(fOff);
             let isPrimaryOwner = false;
-            const hIdx = probeFastIdxOffRef ? probeFastIdxOffRef(fOff) : -1;
+            const hIdx = ctx.projected ? ctx.probeFastIdx(fnVa) : probeFastIdxOffRef ? probeFastIdxOffRef(fOff) : -1;
             if (hIdx >= 0) {
               isPrimaryOwner = htPrimaryTiRef[hIdx] === this._tiId;
             } else if (byFunctionRef) {
@@ -910,6 +910,7 @@ class LazyRttiFunctionMap extends Map {
     const ctx = this.#ctx;
     const hIdx = ctx.probeFastIdx(key);
     if (hIdx >= 0) {
+      ctx.projected?.delete(key);
       ctx.htKey[hIdx] = -1;
       ctx.htCount--;
     }
@@ -920,6 +921,7 @@ class LazyRttiFunctionMap extends Map {
     const ctx = this.#ctx;
     const hIdx = ctx.probeFastIdx(key);
     if (hIdx >= 0) {
+      ctx.projected?.delete(key);
       ctx.htKey[hIdx] = -1;
       ctx.htCount--;
       return true;
@@ -930,52 +932,35 @@ class LazyRttiFunctionMap extends Map {
     super.clear();
     const ctx = this.#ctx;
     if (ctx.htCount > 0 && ctx.htKey) {
+      ctx.projected?.clear();
       ctx.htKey.fill(0);
       ctx.htCount = 0;
     }
   }
+  *#indexed() {
+    const ctx = this.#ctx;
+    if (!ctx.htCount) return;
+    if (ctx.projected) {
+      yield* ctx.projected;
+      return;
+    }
+    for (let i=0;i<ctx.htSize;++i) {
+      const off=ctx.htKey[i];
+      if (off>0) yield [ctx.imageBase+BigInt(off),i];
+    }
+  }
   *keys() {
     yield* super.keys();
-    const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) yield imageBase + BigInt(fnOff);
-      }
-    }
+    for (const [va] of this.#indexed()) yield va;
   }
   *values() {
     yield* super.values();
-    const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) yield buildLinkAtCtx(ctx, i, imageBase + BigInt(fnOff));
-      }
-    }
+    for (const [va,i] of this.#indexed()) yield buildLinkAtCtx(this.#ctx,i,va);
   }
   /** @returns {MapIterator<[any, any]>} */
   *entries() {
     yield* super.entries();
-    const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) {
-          const va = imageBase + BigInt(fnOff);
-          yield [va, buildLinkAtCtx(ctx, i, va)];
-        }
-      }
-    }
+    for (const [va,i] of this.#indexed()) yield [va,buildLinkAtCtx(this.#ctx,i,va)];
   }
   /** @returns {MapIterator<[any, any]>} */
   [Symbol.iterator]() {
@@ -987,17 +972,11 @@ class LazyRttiFunctionMap extends Map {
     }
     const ctx = this.#ctx;
     if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
       const htPrimaryTi = ctx.htPrimaryTi;
       const tiById = ctx.tiById;
       const sharedByHIdx = ctx.sharedByHIdx;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff <= 0) continue;
+      for (const [va,i] of this.#indexed()) {
         const tiId = htPrimaryTi[i];
-        const va = imageBase + BigInt(fnOff);
         if (tiId >= 0) {
           cb(va, tiById[tiId].className, false, EMPTY_SHARED_OWNERS);
         } else {
@@ -1022,19 +1001,13 @@ class LazyRttiFunctionMap extends Map {
     }
     const ctx = this.#ctx;
     if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
       const htPrimaryTi = ctx.htPrimaryTi;
       const htPrimarySlot = ctx.htPrimarySlot;
       const tiById = ctx.tiById;
       const sharedByHIdx = ctx.sharedByHIdx;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff <= 0) continue;
+      for (const [va,i] of this.#indexed()) {
         const tiId = htPrimaryTi[i];
         const sIdx = htPrimarySlot[i];
-        const va = imageBase + BigInt(fnOff);
         if (tiId >= 0) {
           const ti = tiById[tiId];
           cb(va, ti.className, ti.rttiVa, sIdx, false, EMPTY_SHARED_OWNERS, false, ti.baseClassNames);
@@ -1047,18 +1020,7 @@ class LazyRttiFunctionMap extends Map {
   forEach(cb, thisArg) {
     super.forEach(cb, thisArg);
     const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) {
-          const va = imageBase + BigInt(fnOff);
-          cb.call(thisArg, buildLinkAtCtx(ctx, i, va), va, this);
-        }
-      }
-    }
+    for (const [va,i] of this.#indexed()) cb.call(thisArg,buildLinkAtCtx(ctx,i,va),va,this);
   }
 }
 
@@ -2354,6 +2316,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
     htPrimaryTi: null,
     htPrimarySlot: null,
     sharedByHIdx: null,
+    projected: null,
     probeFastIdxOff: null,
     probeFastIdx: null,
     byFunction: null,
@@ -2402,7 +2365,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
       htLimit = (htSize * 3) >>> 2;
       htKey = new Int32Array(htSize);
       htHead = new Int32Array(htSize);
-      for (let i = 0; i < oldSize; i++) {
+      if (readSlots) reindexSlots(oldKey,oldHead,htKey,htHead,this.htCount);
+      else for (let i = 0; i < oldSize; i++) {
         const k = oldKey[i];
         if (k === 0) continue;
         let idx = Math.imul(k >>> 2, 2654435761) & htMask;
@@ -2682,7 +2646,9 @@ export function resolveStrippedCxxRtti(opts = {}) {
       hIdx = (hIdx + 1) & htMask;
     }
   };
-  const probeFastIdx = (key) => {
+  const projected = readSlots && htCount ? projectSlots(htKey,imageBase,textLo,textHi) : null;
+  sharedCtx.projected = projected;
+  const probeFastIdx = projected ? key => projected.get(key) ?? -1 : (key) => {
     if (sharedCtx.htCount === 0 || typeof key !== 'bigint') return -1;
     // Zero-allocation exact 53-bit range check & offset (textHi <= MAX_SAFE_BASE < 2^53).
     const keyNum = Number(key);
@@ -2730,6 +2696,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
           });
         }
       }
+      projected?.delete(fnVa);
       htKey[hIdx] = -1;
       sharedCtx.htCount--;
     }

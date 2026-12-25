@@ -214,3 +214,49 @@ describe('objc-method-resolver', () => {
     assert.equal(({}).polluted, undefined);
   });
 });
+
+it('REG-OBJC-RANGE: native demand paging spans file offsets over 4 GiB, page IDs over 2^32, and split names',async()=>{
+  const { RangeReader }=await import('../js/bytesource/range-reader.js');
+  const { resolveStrippedObjcMethodsFromReader }=await import('../js/analysis/apple/objc-method-resolver.js');
+  const base=0x100000000n, data=base+0x20000n, text=base+0x1000n;
+  const offset=2**47, bytes=new Uint8Array(65536), dv=new DataView(bytes.buffer);
+  dv.setBigUint64(0,data+0x100n,true);
+  dv.setBigUint64(0x120,data+0x200n,true);
+  dv.setBigUint64(0x218,data+0x3ffbn,true);
+  dv.setBigUint64(0x220,data+0x5000n,true);
+  dv.setUint32(0x5000,24,true);
+  dv.setUint32(0x5004,1,true);
+  dv.setBigUint64(0x5008,data+0x7ffdn,true);
+  dv.setBigUint64(0x5018,text,true);
+  writeCString(bytes,0x3ffb,'RangeOwner');
+  writeCString(bytes,0x7ffd,'doIt:');
+  const reader=new RangeReader({size:offset+bytes.length,async readRaw(start,length) {
+    assert.ok(start>=offset);
+    return bytes.slice(start-offset,start-offset+length);
+  }});
+  const input={reader,imageBase:base,textLo:text,textHi:text+128n,sections:[
+    {name:'__objc_classlist',addr:base+0x4000n,offset,size:8},
+    {name:'__data',addr:data,offset,size:bytes.length},
+  ]};
+  const manual=await resolveStrippedObjcMethodsFromReader(input);
+  const before=getWasmCallCount('auto_objc');
+  const native=await resolveStrippedObjcMethodsFromReader({...input,autoWasm:true});
+  assert.ok(getWasmCallCount('auto_objc')>=before+4);
+  assert.deepEqual(native.classes,manual.classes);
+  assert.equal(native.methodsByIMP.get(text).selector,'doIt:');
+  assert.equal(native.methodsByIMP.get(text).className,'RangeOwner');
+  assert.equal(native.stats.packedBytes,0);
+  const signal=AbortSignal.abort();
+  await assert.rejects(resolveStrippedObjcMethodsFromReader({...input,autoWasm:true,signal}),{reason:'aborted'});
+  const limited=await resolveStrippedObjcMethodsFromReader({...input,autoWasm:true,maxTotalListEntries:1});
+  assert.equal(limited.truncated,true);
+  assert.equal(limited.methodsByIMP.size,0);
+  const previous=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    await assert.rejects(resolveStrippedObjcMethodsFromReader({...input,autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (previous==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=previous;
+  }
+});

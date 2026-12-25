@@ -1052,11 +1052,19 @@ export async function resolveStrippedObjcMethodsFromReader(opts = {}) {
   try {
     if (opts.signal?.aborted) await reader.read(0, 0, { signal: opts.signal });
     const sections = Array.isArray(opts.sections) ? opts.sections.filter(s => s && !s.zerofill) : [];
-    const parser = parseObjcMethods({ ...opts, image: null, sections,
-      vaSections: sections, totalFileSize: reader.size }, reader);
-    let step = parser.next();
-    while (!step.done) step = parser.next(await step.value);
-    const result = step.value;
+    const input = { ...opts, image:null, sections, vaSections:sections, totalFileSize:reader.size };
+    let result;
+    if (opts.autoWasm) {
+      const { autoObjcReader } = await import('../auto-objc-wasm.js').catch(cause => {
+        throw Object.assign(new Error('自動解析の Objective-C 処理を読み込めません'), { code:'AUTO_WASM_REQUIRED', cause });
+      });
+      result = await autoObjcReader(input,reader);
+    } else {
+      const parser = parseObjcMethods(input,reader);
+      let step = parser.next();
+      while (!step.done) step = parser.next(await step.value);
+      result = step.value;
+    }
     result.reasons = [];
     if (result.stats) {
       result.stats.packedBytes = 0; // legacy metric: no packed allocation

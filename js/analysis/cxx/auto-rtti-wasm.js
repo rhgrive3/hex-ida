@@ -360,3 +360,41 @@ export function typeReader(reader, records, known, numeric, context, incomplete)
   }
   return read;
 }
+
+
+// Use the same collision policy for growth and insertion. Keep the old
+// chain heads, since they are global slot positions, not new row numbers.
+export function reindexSlots(oldKeys,oldHeads,keys,heads,count) {
+  const n=oldKeys.length, slots=keys.length, size=8*(slots+n);
+  requireAutoBatch('auto_rtti_rehash','hex_auto_rtti_index',size,(run,buffer,ptr)=>{
+    const words=new Int32Array(buffer,ptr,size/4);
+    words.set(oldKeys,2*slots);
+    words.set(oldHeads,2*slots+n);
+    if (run(ptr,size,n,slots,0xfffffffe,0)!==count) return null;
+    keys.set(words.subarray(0,slots));
+    heads.set(words.subarray(slots,2*slots));
+    return true;
+  });
+}
+
+// Public lazy Map reads can happen long after the arena has been reset.
+// Store the native key/ordinal pairs with this one result, never an arena
+// view or a cache keyed by mutable external provider identity.
+export function projectSlots(keys,image,lo,hi) {
+  const result=new Map();
+  const bounds=BigUint64Array.of(image,lo,hi);
+  for (let first=0;first<keys.length;first+=65536) {
+    const n=Math.min(keys.length-first,65536), size=24+16*n;
+    const input=keys.subarray(first,first+n);
+    const page=requireAutoBatch('auto_rtti_projection','hex_auto_rtti_index',size,(run,buffer,ptr)=>{
+      new BigUint64Array(buffer,ptr,3).set(bounds);
+      new Int32Array(buffer,ptr+24+8*n,n).set(input);
+      const used=run(ptr,size,n,keys.length,0xffffffff,first);
+      if (used<0 || used>n) return null;
+      return {addresses:new BigUint64Array(buffer,ptr+24,used).slice(),
+        ids:new Uint32Array(buffer,ptr+24+12*n,used).slice()};
+    });
+    for (let i=0;i<page.ids.length;++i) result.set(page.addresses[i],page.ids[i]);
+  }
+  return result;
+}

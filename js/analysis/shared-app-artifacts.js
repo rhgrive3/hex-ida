@@ -561,6 +561,7 @@ function createProgramEntry(app, key, regions, architecture, initialOptions = {}
     // Apple symbol recovery must precede the generation binding and program
     // scan. The production UX replaces App.ensureProgram with this producer.
     await app.recoverRangeAppleMetadata?.({
+      autoWasm:initialOptions.autoWasm,
       signal:controller.signal,
       priority:entry.producerOptions.priority,
       budget:entry.producerOptions.budget,
