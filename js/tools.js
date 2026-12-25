@@ -164,6 +164,7 @@ const base = {
 export function showTools(app) {
   install(app);
   const sheet = new Sheet(pick('解析', 'Analysis Tools'));
+  sheet.root.classList.add('sheet-inspector');
   const address = currentFunctionAddr(app);
   if (address != null) {
     const head = el('div', 'block');

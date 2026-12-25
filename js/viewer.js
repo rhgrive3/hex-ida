@@ -27,6 +27,37 @@ const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
 const BIGINT_STR_RE = /^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[+-]?\d+)$/;
+// REG-HEX-WORDS (design-refresh.browser): 16 bytes share a visual line,
+// while a click, patch, search hit or selection still names one 4-byte word.
+// Do not coalesce worker requests or lose the last partial word.
+function paintByteCells(el, bytes, hex, ascii, joined) {
+  if (el._hex === hex && el._ascii === ascii) return;
+  el._hex = hex;
+  el._ascii = ascii;
+  // Recycle the byte cells with their parent. Scrolling a full page should
+  // not allocate a fresh subtree for every word entering the virtual window.
+  if (el._h.childElementCount !== bytes.length || el._s.childElementCount !== bytes.length) {
+    el._h.textContent = '';
+    el._s.textContent = '';
+    for (let i = 0; i < bytes.length; i++) {
+      el._h.appendChild(document.createElement('span'));
+      el._s.appendChild(document.createElement('span'));
+    }
+  }
+  for (let i = 0; i < bytes.length; i++) {
+    const value = bytes[i];
+    const kind = value === 0 ? 'zero' : value === 255 ? 'ff' :
+      value >= 32 && value <= 126 ? 'text' : value < 32 || value === 127 ? 'ctrl' : 'raw';
+    const pos = i * (joined ? 2 : 3);
+    const digit = el._h.children[i];
+    const letter = el._s.children[i];
+    if (digit.className !== 'byte-' + kind) digit.className = letter.className = 'byte-' + kind;
+    const pair = (i && !joined ? ' ' : '') + hex.slice(pos, pos + 2);
+    if (digit.textContent !== pair) digit.textContent = pair;
+    if (letter.textContent !== ascii[i]) letter.textContent = ascii[i];
+  }
+}
+
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
 function tryRowBig(row) {
   if (typeof row === 'bigint') return row;
@@ -157,6 +188,25 @@ export class CodeViewer {
     this.vp.addEventListener('scroll', this._onScroll, scrollOpts);
     this._bindPointer();
     this.measure();
+    if (typeof ResizeObserver === 'function' && this.vp.nodeType === 1) {
+      let previousHeight = 0;
+      this.sizeObserver = new ResizeObserver(() => {
+        if (this.disposed) return;
+        const height = this.vp.clientHeight;
+        const oldHeight = previousHeight;
+        previousHeight = height;
+        if (!height) return;
+        if (this.mode === 'hex' && this._wordCount() !== this.wordsPerLine) this.measure();
+        // Docking the assistant can add a toolbar above the listing. Preserve
+        // a visible selection, without following an off-screen selection.
+        if (this.mode === 'asm' && height < oldHeight && this.selectedRow >= 0) {
+          const offset = Number(toRowBig(this.selectedRow) - toRowBig(this.topRow()));
+          if (offset >= this.visibleRows() && offset < Math.ceil(oldHeight / this.rowH)) this.revealRow(this.selectedRow);
+        }
+        this.invalidate();
+      });
+      this.sizeObserver.observe(this.vp);
+    }
   }
 
   architectureId() {
@@ -201,10 +251,12 @@ export class CodeViewer {
     });
   }
 
-  /* The second line under each instruction only exists where there is
-     something to put on it: an architecture with beginner notes and fixed
-     size rows. Elsewhere (x86-64, …) 解説 keeps one compact line per row and
-     shows function names and user comments inline. */
+  _wordCount() {
+    if (this.mode !== 'hex' || !this.vp.clientWidth || typeof getComputedStyle !== 'function') return 1;
+    const size = parseFloat(getComputedStyle(this.vp).fontSize) || 14;
+    return this.vp.clientWidth >= Math.max(680, size * 50) ? 4 : 2;
+  }
+
   _notesLayoutFor() {
     return !!(this.showNotes && this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId()));
   }
@@ -214,17 +266,27 @@ export class CodeViewer {
     root?.classList?.toggle?.('with-notes', this._notesLayout);
     const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
     const line = parseFloat(cs?.getPropertyValue('--line-h')) || 24;
-    const noteHeight = parseFloat(cs?.getPropertyValue('--note-h'));
-    const note = Number.isFinite(noteHeight) ? noteHeight : 18;
-    const h = (this._notesLayout && this.mode === 'asm') ? line + note : line;
+    // Explanations sit beside the instruction or in the selection panel.
+    // Row geometry must already be correct before the shell is mounted.
+    const h = line;
     root?.style?.setProperty?.('--row-h', h + 'px');
-    const changed = this.rowH !== h;
-    this.rowH = h;
+    const words = this._wordCount();
+    if (this.wordsPerLine !== words) this.lastTopRow = -1;
+    this.wordsPerLine = words;
+    const shell = this.vp.closest?.('.app');
+    if (shell) {
+      shell.dataset.words = String(words);
+      shell.classList.toggle('hex-joined', this.hexJoined);
+    }
+    const changed = this.rowH !== h / words;
+    this.rowH = h / words;
     return changed;
   }
   measure() {
+    const oldTop = this.mode === 'hex' && this.totalRows ? this.topRow() : null;
     this._applyRowHeight();
-    this._recomputeWindow(true);
+    this._recomputeWindow(oldTop == null);
+    if (oldTop != null) this.goToRow(oldTop, 'top');
   }
   _recomputeWindow(keepPosition) {
     const maxWindowRows = Math.max(1, Math.floor(WINDOW_PX / this.rowH));
@@ -234,7 +296,8 @@ export class CodeViewer {
     this.windowRows = big ? maxWindowRows : Math.min(this.totalRows, maxWindowRows);
     this.maxBase = big ? Math.max(0, maxWindowRows - this.visibleRows()) : Math.max(0, this.totalRows - this.windowRows);
     this.baseRow = Math.min(this.baseRow, this.maxBase);
-    this.rowsEl.style.height = (this.windowRows * this.rowH) + 'px';
+    const words = this.wordsPerLine || 1;
+    this.rowsEl.style.height = (Math.ceil(this.windowRows / words) * words * this.rowH) + 'px';
     if (keepPosition && this.totalRows) {
       if (this.isVariableAsm() && anchorAddress != null) this._goToKnownVariableAddress(anchorAddress, 'top');
       else this.goToRow(anchorRow, 'top');
@@ -375,6 +438,7 @@ export class CodeViewer {
     }
     this.variableNavigation++;
     this.mode = mode;
+    this._applyRowHeight();
     this.vp.classList.toggle('mode-asm', mode === 'asm');
     this.vp.classList.toggle('mode-hex', mode === 'hex');
     for (const el of this.pool) { el._hex = null; el._ops = null; el._mn = null; el._note = null; }
@@ -458,11 +522,15 @@ export class CodeViewer {
       }
     }
     if (mode === 'asm') this.modeAddressAnchor = null;
-    if (this.showNotes) this.measure();
-    else this.invalidate();
+    this.invalidate();
   }
 
-  setHexJoined(on) { this.hexJoined = !!on; for (const el of this.pool) el._hex = null; this.invalidate(); }
+  setHexJoined(on) {
+    this.hexJoined = !!on;
+    this.vp.closest?.('.app')?.classList.toggle('hex-joined', this.hexJoined);
+    for (const el of this.pool) el._hex = null;
+    this.invalidate();
+  }
 
   setNotes(on, style) {
     const changed = this.showNotes !== !!on;
@@ -780,7 +848,7 @@ export class CodeViewer {
       const desiredBase = row - Math.floor(this.windowRows / 2);
       this.baseRow = Math.max(0, Math.min(this.maxBase, desiredBase));
     } else this.baseRow = 0;
-    const local = row - this.baseRow;
+    const local = row - row % (this.wordsPerLine || 1) - this.baseRow;
     this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
     this._settledScrollTop = this.vp.scrollTop;
     this.invalidate();
@@ -802,7 +870,7 @@ export class CodeViewer {
     if (base > maxBaseBig) base = maxBaseBig;
     this.pageRow = base;
     this.baseRow = 0;
-    const local = Number(target - base);
+    const local = Number(target - target % BigInt(this.wordsPerLine || 1) - base);
     const windowPx = this.windowRows * this.rowH;
     this.vp.scrollTop = Math.max(0, Math.min(Math.max(0, windowPx - vpH), local * this.rowH - lead));
     this._settledScrollTop = this.vp.scrollTop;
@@ -1191,6 +1259,7 @@ export class CodeViewer {
     // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
     const rowH=Number.isFinite(this.rowH)&&this.rowH>0?this.rowH:24;
     const rawVpH=Number(this.vp.clientHeight);
+    const showBranches=this.mode==='asm' && this.vp.clientWidth>=580;
     const vpH=Number.isFinite(rawVpH)&&rawVpH>0?rawVpH:0;
     const rawScrollTop=Number(this.vp.scrollTop);
     const scrollTop=Number.isFinite(rawScrollTop)?Math.max(0,rawScrollTop):0;
@@ -1198,6 +1267,7 @@ export class CodeViewer {
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
     if(!this.region||!this.totalRows){
+      if(this.branches) this.branches.style.display='none';
       this._showInstruction(null);
       if(this.region&&this.isVariableAsm()&&this.variablePending){
         const skeletonCount=Math.max(1,Math.min(24,visible));
@@ -1239,6 +1309,7 @@ export class CodeViewer {
       this._frameArch = null;
       this._frameIsVarAsm = null;
     }
+    this._drawBranches(showBranches ? rowCount : 0, frameArch);
     if (this.instructionDetail) {
       const selected = this.selectedRow;
       const inWindow = this.mode === 'asm' && selected >= startRow && selected < endRow;
@@ -1271,7 +1342,11 @@ export class CodeViewer {
     for(let r=startRow,i=0;r<endRow;r++,i++){
       const el=this.pool[i],c=big?Number(r/BigInt(CHUNK_ROWS)):Math.floor(r/CHUNK_ROWS);
       if(c!==chunkIdx){chunkIdx=c;entry=this.backend.peek(this.region.id,c,false);asmEntry=wantAsm?this.backend.peek(this.region.id,c,true):null;if(!entry||(wantAsm&&!asmEntry))this.backend.request(this.region.id,c,wantAsm,{priority:'visible'});}
-      this._paintFixedRow(el,r,entry,asmEntry,(big?Number(BigInt(r)-BigInt(globalBase)):Number(r)-Number(this.baseRow))*this.rowH);
+      const words = this.wordsPerLine || 1;
+      const col = words === 1 ? 0 : big ? Number(r % BigInt(words)) : r % words;
+      if (el._col !== col && el.dataset) { el._col = col; el.dataset.col = String(col); }
+      const local = big ? Number(r - globalBase) : r - this.baseRow;
+      this._paintFixedRow(el,r,entry,asmEntry,(local - col) * this.rowH);
     }
     for(let c=Math.max(0,firstChunk-PREFETCH_CHUNKS);c<=Math.min(maxChunk,lastChunk+PREFETCH_CHUNKS);c++){if(c>=firstChunk&&c<=lastChunk)continue;this.backend.request(this.region.id,c,wantAsm,{priority:'prefetch'});}
   }
@@ -1311,10 +1386,13 @@ export class CodeViewer {
     let patchWas='';
     if(patch){if(this.mode==='asm'&&mn&&mn!=='…'&&mn!=='???')patchWas=(lang()==='ja'?'// 元: ':'// was: ')+(mn+(ops?' '+ops:''));if(patch.bytes)bytes=patch.bytes;if(this.mode==='asm'){mn=patch.mn;ops=patch.ops;}fixedCtx=null;}
     if(el.style.display==='none')el.style.display='';if(el._top!==top){el.style.top=top+'px';el._top=top;}el._row=row;
-    const addr=address==null?'':addrText(address);if(el._addr!==addr){el._a.textContent=addr;el._addr=addr;}
+    const addr=address==null?'':addrText(address, this.mode === 'asm' ? 1 : 8);if(el._addr!==addr){el._a.textContent=addr;el._addr=addr;}
     let hex=null,ascii=null;if(bytes?.length){hex=bytesHex(bytes,0,bytes.length,!this.hexJoined);if(this.mode==='hex')ascii=bytesAscii(bytes,0,bytes.length);}
     const isVarAsm=this._frameIsVarAsm!=null?this._frameIsVarAsm:this.isVariableAsm();
     const arch=this._frameArch!=null?this._frameArch:this.architectureId();
+    if (this.mode === 'hex' && bytes?.length && el.dataset && this.wordsPerLine > 1) {
+      paintByteCells(el, bytes, hex, ascii, this.hexJoined);
+    }
     const placeholder=isVarAsm?'··':'·· ·· ·· ··',hexText=hex===null?placeholder:hex;if(el._hex!==hexText){el._h.textContent=hexText;el._hex=hexText;}
     if(this.mode==='hex'){const t=ascii===null?'':ascii;if(el._ascii!==t){el._s.textContent=t;el._ascii=t;}}
     if(this.mode==='asm'){if(el._mn!==mn){el._m.textContent=mn;el._mn=mn;}this._setOps(el,ops,mn);}else if(el._mn!==''){el._m.textContent='';el._mn='';this._setOps(el,'','');}
@@ -1336,6 +1414,62 @@ export class CodeViewer {
     if(address!=null&&this.bookmarks?.has?.(address))cls+=' bookmarked';
     if((userComment||inlineFn)&&this.mode==='asm')cls+=' has-comment';
     if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(!sameRow(this._selLo,this._selHi)){if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
+  }
+
+  // REG-CODE-BRANCH: draw only decoded direct jumps between displayed
+  // instructions. An offscreen target gets a short continuation at the edge.
+  // The path coordinates use the same virtual offsets as the row pool.
+  _drawBranches(count, arch) {
+    if (!count || !this.rowsEl.ownerDocument) {
+      if (this.branches) this.branches.style.display = 'none';
+      return;
+    }
+    const doc = this.rowsEl.ownerDocument;
+    const svg = tag => doc.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (!this.branches) {
+      this.branches = svg('svg');
+      this.branches.setAttribute('class', 'branch-gutter');
+      this.branches.setAttribute('aria-hidden', 'true');
+      this.rowsEl.appendChild(this.branches);
+    }
+    const layer = this.branches;
+    const first = this.pool[0]?._top || 0;
+    const height = count * this.rowH;
+    const lanes = [];
+    const paths = ['', '', ''];
+    const targets = new Set();
+    for (let i = 0; i < count; i++) {
+      const el = this.pool[i];
+      if (!el._mn || !isImmediateBranchInstruction(arch, el._mn) || /^bl$/i.test(el._mn)) continue;
+      const token = el._ops?.split(',').pop()?.trim();
+      if (!token || !HEX_TARGET_RE.test(token)) continue;
+      const dest = this.rowOfAddress(BigInt(token.replace(/^#/, '')));
+      if (dest == null || sameRow(dest, el._row)) continue;
+      const delta = Number(toRowBig(dest) - toRowBig(el._row));
+      const j = i + delta;
+      if (j >= 0 && j < count) targets.add(j);
+      const y = i * this.rowH + this.rowH / 2;
+      const end = Math.min(height, Math.max(0, y + delta * this.rowH));
+      const low = Math.min(y, end), high = Math.max(y, end);
+      let lane = lanes.findIndex(ranges => ranges.every(([a,b]) => b < low || a > high));
+      if (lane === -1) { lane = Math.min(4, lanes.length); lanes[lane] ||= []; }
+      lanes[lane].push([low, high]);
+      const x = 31 - lane * 6, dir = Math.sign(delta);
+      const active = sameRow(this.selectedRow, dest) || sameRow(this.selectedRow, el._row);
+      const index = active ? 2 : dir < 0 ? 1 : 0;
+      paths[index] += 'M43 ' + y + 'H' + (x+3) + 'q-3 0 -3 ' + 3*dir + 'V' + (end-3*dir);
+      if (j >= 0 && j < count) paths[index] += 'q0 ' + 3*dir + ' 3 ' + 3*dir + 'H42m-4 -4 4 4 -4 4';
+      else paths[index] += 'V' + end;
+    }
+    for (let i = 0; i < count; i++) this.pool[i]._a.classList.toggle('jump-entry', targets.has(i));
+    layer.style.display = '';
+    layer.style.top = first + 'px';
+    layer.style.height = height + 'px';
+    paths.forEach((d, i) => {
+      let path = layer.children[i];
+      if (!path) { path = svg('path'); layer.appendChild(path); }
+      if (d !== path.getAttribute('d')) path.setAttribute('d', d);
+    });
   }
 
   _setOps(el,str,mn='') {
@@ -1700,6 +1834,7 @@ export class CodeViewer {
   }
 
   dispose() {
+    this.sizeObserver?.disconnect();
     if(this.disposed)return;this.disposed=true;this.variableNavigation++;this._abortVariableNavigation('viewer-disposed');this.variablePending=false;this.variablePendingAddress=null;this.variableIndex.dispose();clearTimeout(this.idleTimer);if(this.frame)cancelAnimationFrame(this.frame);this.frame=0;this._resetPointerGesture?.();this._resetPointerGesture=null;this._scrubberController?.abort();this._scrubberController=null;this._listenerController?.abort();if(this._onDocKeyDown&&typeof document!=='undefined'&&typeof document.removeEventListener==='function'){document.removeEventListener('keydown',this._onDocKeyDown);this._onDocKeyDown=null;}this.__disposeDragReturnGuard?.();this.vp.removeEventListener('scroll',this._onScroll);
   }
 }

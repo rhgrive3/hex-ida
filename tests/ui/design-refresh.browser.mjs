@@ -281,6 +281,59 @@ if (!pw) {
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });
 
+      await check(`${name}: REG-HEX-WORDS: one line groups editable words and keeps the selected address`, async () => {
+        await go('/code/' + fn);
+        await page.locator('#rows .row.sel .c-mn').first().waitFor();
+        const selected = () => page.evaluate(() => {
+          const v = window.__app.viewer;
+          return v.rowAddress(v.selectedRow).toString();
+        });
+        const before = await selected();
+        if (name === 'desktop') {
+          await page.locator('.branch-gutter path:not([d=""])').first().waitFor({ state: 'attached' });
+          assert.ok(await page.locator('#rows .jump-entry').count(), 'branch destinations are marked');
+        }
+        await page.locator('#mode-switch [data-mode=hex]').click();
+        await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-hex span'));
+        const count = name === 'phone' ? 2 : 4;
+        const { words, next, digits, letters, right, width, total, rulerOffsets } = await page.evaluate(n => {
+          const rows = [...document.querySelectorAll('#rows .row')].filter(r => r.style.display !== 'none');
+          const cells = rows.slice(0, n);
+          const header = document.querySelector('.mode-hex-head');
+          const rulerOffsets = cells.map((cell, i) => {
+            const parent = i < 2 ? header.querySelector('.c-hex') : header;
+            const rule = getComputedStyle(parent, i % 2 ? '::after' : '::before');
+            return cell.querySelector('.c-hex').getBoundingClientRect().left
+              - parent.getBoundingClientRect().left - parseFloat(rule.left);
+          });
+          return {
+            rulerOffsets,
+            words: cells.map(r => r.getBoundingClientRect().top),
+            next: rows[n].getBoundingClientRect().top,
+            digits: cells.map(r => r.querySelectorAll('.c-hex > span').length),
+            letters: cells.map(r => r.querySelectorAll('.c-ascii > span').length),
+            right: cells.at(-1).querySelector('.c-ascii').getBoundingClientRect().right,
+            width: document.querySelector('#rows').getBoundingClientRect().right,
+            total: document.getElementById('st-right').textContent,
+          };
+        }, count);
+        assert.equal(new Set(words).size, 1);
+        if (name !== 'landscape') assert.ok(rulerOffsets.every(d => Math.abs(d) < 1), JSON.stringify(rulerOffsets));
+        assert.ok(next > words[0]);
+        assert.deepEqual(digits, Array(count).fill(4));
+        assert.deepEqual(letters, digits);
+        assert.ok(right <= width + 1, `${right} > ${width}`);
+        assert.equal(total.split('/').at(-1).trim(), String(Math.ceil(63 / count)));
+        assert.equal(await selected(), before);
+        await page.locator('#viewport').focus();
+        await page.keyboard.press('ArrowDown');
+        assert.equal(BigInt(await selected()), BigInt(before) + BigInt(4 * count));
+        await page.keyboard.press('ArrowUp');
+        await page.locator('#mode-switch [data-mode=asm]').click();
+        await afterPaint();
+        assert.equal(await selected(), before);
+      });
+
       if (name === 'desktop') await check('#10172: focused investigation form has a visible ring in both themes', async () => {
         await go('/investigate');
         const field = page.locator('.ui-investigate-hero .ui-goal-form .ui-command-input');

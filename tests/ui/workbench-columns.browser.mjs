@@ -75,9 +75,10 @@ async function findings() {
       await go(page, '/results');
       await page.locator('[data-screen="results"] .ui-primary-action').click();
       const sheet = page.locator('#overlays .sheet:not(.parked)');
-      await sheet.filter({ hasText: 'このアプリを解析しました' }).waitFor();
-      await sheet.locator('.sheet-done').click();
-      await page.locator('[data-screen="results"] button.ui-list-row').first().waitFor();
+      // REG-FINDING-TO-CODE: the result route now owns the completed scan.
+      await page.locator('[data-screen="results"] .ui-findings button.ui-list-row').first().waitFor();
+      assert.equal(await sheet.count(), 0, 'no second report on top of the findings');
+      assert.equal(await page.locator('.ui-findings .ui-list-row-title').count(), 3);
       // On a busy machine the analysis can end before it has read the methods
       // of the class; the field is then named without a recorded instruction.
       for (let again = 0; again < 4 && !await verified(); again++) {
@@ -108,7 +109,7 @@ async function findings() {
       const detail = page.locator('[data-screen="finding"]');
       const button = detail.getByRole('button', { name: 'コードを開く', exact: true });
       await button.waitFor();
-      assert.ok((await button.boundingBox()).y < (await detail.locator('.ui-reason-list').boundingBox()).y);
+      assert.ok((await button.boundingBox()).y < (await detail.locator('.ui-reason-list').first().boundingBox()).y);
       await button.click();
       await atUpdate();
     });

@@ -525,6 +525,7 @@ export function showFunctionSummary(app, row, options = {}) {
 
   const controller = new AbortController();
   const sheet = new Sheet(pick('関数の要約', 'Function summary'), { onClose:() => controller.abort('function-summary-closed') });
+  sheet.root.classList.add('sheet-inspector');
   const status = el('div', 'hint', pick('同じ解析スナップショットから要約を作っています…', 'Building summary from the current analysis snapshot…'));
   sheet.body.append(status);
 

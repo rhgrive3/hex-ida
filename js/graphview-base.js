@@ -4,6 +4,7 @@ import {
   MAX_LINES, MAX_CHARS,
   layoutNodes, routeEdges, roundedOrthogonalPath, graphRoutingDiagnostics,
 } from './graph-routing.js';
+import { mnemonicClass } from './format.js';
 import { pick } from './i18n.js';
 
 export { graphRoutingDiagnostics };
@@ -58,6 +59,8 @@ export function renderGraph(nodes, edges, opts) {
   const nextRank = new Map(ranks.map((y, i) => [y, ranks[i + 1]]));
   const edgeMeta = new WeakMap();
   const nodeAction = new WeakMap();
+  const connections = new Map();
+  const linked = new WeakMap();
 
   /* 線を先に描く。各線には halo と太い透明 hit-area を持たせる。 */
   for (const route of routes) {
@@ -94,7 +97,13 @@ export function renderGraph(nodes, edges, opts) {
       'marker-end': 'url(#' + markerPrefix + markerId + ')',
       'pointer-events': 'none',
     });
-    edgeMeta.set(hit, { path, halo, baseWidth: e.kind === 'back' ? 2.5 : 1.6, haloBase });
+    const baseWidth = e.kind === 'back' ? 2.5 : 1.6 + Math.min(3, Math.log2(e.count || 1) * .8);
+    if (e.count > 1) path.style.strokeWidth = String(baseWidth);
+    edgeMeta.set(hit, { path, halo, baseWidth, haloBase });
+    for (const id of [e.from, e.to]) {
+      if (!connections.has(id)) connections.set(id, []);
+      connections.get(id).push(group);
+    }
 
     if (branch) group.append(hit, path);
     else group.append(hit, halo, path);
@@ -121,6 +130,8 @@ export function renderGraph(nodes, edges, opts) {
       class: 'g-node' + (n.kind ? ' ' + n.kind : ''), tabindex: 0, 'data-node-id': String(n.id),
       role: n.onTap || o.onNode ? 'button' : 'img', 'aria-label': label || pick('関係図のノード', 'Graph node'),
     });
+    linked.set(g, connections.get(n.id) || []);
+    if (callGraphView && /^_?(?:sub|loc|fun)_[a-f0-9]+$/i.test(label)) g.setAttribute('data-unnamed', '');
     g.append(svgEl('rect', { x: p.x, y: p.y, width: p.w, height: p.h, rx: 8, class: 'g-box' }));
     if (n.title) {
       const t = svgEl('text', { x: p.x + padX, y: p.y + padY + 12, class: 'g-title' });
@@ -142,6 +153,24 @@ export function renderGraph(nodes, edges, opts) {
       } else {
         t.textContent = s;
       }
+      if (o.instructions) {
+        const tokens = t.textContent.split(/(#[+-]?(?:0x[\da-f]+|\d+)|\b(?:[xwvr]\d+|sp|[xw]zr|lr|0x[\da-f]+)\b)/gi);
+        const op = tokens[0].match(/^\S+/)?.[0];
+        if (op) {
+          t.textContent = '';
+          tokens[0] = tokens[0].slice(op.length);
+          const mnemonic = svgEl('tspan', { class: mnemonicClass(op) === 'flow' ? 'asm-flow' : 'asm-mn' });
+          mnemonic.textContent = op;
+          t.append(mnemonic);
+          tokens.forEach((token, index) => {
+            if (!token) return;
+            if (index % 2 === 0) { t.append(token); return; }
+            const span = svgEl('tspan', { class: /^(#|0x)/i.test(token) ? 'asm-num' : 'asm-reg' });
+            span.textContent = token;
+            t.append(span);
+          });
+        }
+      }
       g.append(t);
     });
     if ((n.lines || []).length > MAX_LINES) {
@@ -159,13 +188,21 @@ export function renderGraph(nodes, edges, opts) {
 
   const delegationController = typeof AbortController === 'function' ? new AbortController() : null;
   const sigOpts = delegationController ? { signal: delegationController.signal } : undefined;
+  const highlight = (event, active) => {
+    const node = event.target.closest?.('.g-node');
+    if (!node || node.contains(event.relatedTarget)) return;
+    svg.classList.toggle('tracing', active);
+    for (const edge of linked.get(node) || []) edge.classList.toggle('connected', active);
+  };
   const onEmphasize = (event) => {
+    highlight(event, true);
     const meta = edgeMeta.get(event.target);
     if (!meta) return;
     meta.path.style.strokeWidth = String(meta.baseWidth + 1.6);
     meta.halo.style.strokeWidth = String(meta.haloBase + 2.4);
   };
   const onNormalize = (event) => {
+    highlight(event, false);
     const meta = edgeMeta.get(event.target);
     if (!meta) return;
     meta.path.style.strokeWidth = '';
@@ -255,10 +292,12 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
      page (touch-action: pan-y via .graph-fits-y) instead of trapping them. */
   const isFitsY = () => !!wrap.classList?.contains?.('graph-fits-y');
   const syncFits = () => {
+    drawPosition();
     const fitsY = viewH > 0 && Math.round(layout.height * scale) <= viewH;
     if (fitsY !== isFitsY()) wrap.classList?.toggle?.('graph-fits-y', fitsY);
   };
   const remember = () => {
+    drawPosition();
     if (viewKey) saveGraphView(viewKey, { w: layout.width, h: layout.height, scale, left: scrollLeft, top: scrollTop });
   };
   const setScroll = (left, top) => {
@@ -389,6 +428,37 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     pctBtn,
     mk('＋', pick('拡大', 'Zoom in'), () => zoomTo(scale + 0.2)),
     mk(pick('全体', 'Fit'), pick('全体を画面に収める', 'Fit graph to view'), fit));
+  // REG-UI-FLOW-READ: keep the text at legible scale while showing where
+  // the viewport sits in a large graph. The overview lives in the tool row,
+  // so it cannot cover an instruction or intercept a drag across the graph.
+  let drawPosition = () => {};
+  if (viewKey && layout.pos.size > 1) {
+    const mini = svgEl('svg', {
+      class: 'graph-overview', 'aria-hidden': 'true', viewBox: '0 0 160 36',
+    });
+    const sx = 160 / layout.width, sy = 36 / layout.height;
+    const blocks = [];
+    for (const box of layout.pos.values()) {
+      const x = Math.round(box.x * sx), y = Math.round(box.y * sy);
+      const w = Math.max(2, Math.round(box.w * sx)), h = Math.max(1, Math.round(box.h * sy));
+      blocks.push(`M${x} ${y}h${w}v${h}h-${w}Z`);
+    }
+    const windowRect = svgEl('rect', { class: 'graph-window' });
+    mini.append(svgEl('path', { d: blocks.join('') }), windowRect);
+    bar.append(mini);
+    drawPosition = () => {
+      const w = Math.min(160, viewW * sx / scale), h = Math.min(36, viewH * sy / scale);
+      windowRect.setAttribute('width', w);
+      windowRect.setAttribute('height', h);
+      windowRect.setAttribute('x', Math.min(160 - w, scrollLeft * sx / scale));
+      windowRect.setAttribute('y', Math.min(36 - h, scrollTop * sy / scale));
+    };
+    mini.addEventListener('click', event => {
+      const box = mini.getBoundingClientRect();
+      setScroll((event.clientX - box.left) / box.width * layout.width * scale - viewW / 2,
+        (event.clientY - box.top) / box.height * layout.height * scale - viewH / 2);
+    }, sigOpts);
+  }
   wrap.append(bar);
 
   const points = new Map();
@@ -689,11 +759,11 @@ export function callGraph(program, symbols, addr, opts) {
   /* #5481: a self-recursive function observes the same A->A relation from both
      the caller and callee traversals; the edge set is deduped so one logical
      call edge is published once. */
-  const addEdge = (from, to, kind) => {
+  const addEdge = (from, to, kind, count = 1) => {
     const key = `${from}\u0000${to}\u0000${kind}`;
     if (seenEdges.has(key)) return;
     seenEdges.add(key);
-    edges.push({ from, to, kind });
+    edges.push(count > 1 ? { from, to, kind, count } : { from, to, kind });
   };
 
   const siteLabel = o.siteLabel || label;
@@ -749,7 +819,7 @@ export function callGraph(program, symbols, addr, opts) {
         const target = c.addr;
         if (target == null) continue;
         const targetId = add(target, 'callee');
-        addEdge(idOf(a), targetId, 'call');
+        addEdge(idOf(a), targetId, 'call', c.count);
         if (!expandedCallees.has(targetId)) {
           expandedCallees.add(targetId);
           next.push(target);

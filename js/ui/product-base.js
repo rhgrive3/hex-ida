@@ -1584,10 +1584,12 @@ if (app.store?.get?.('fileInfo')) {
 
   if (app.store?.get?.('fileInfo')) {
     const overview = uiButton(text('ファイル全体を自動解析', 'Analyse the whole file'), {
-      cls: 'ui-secondary-action ui-investigate-all', icon: 'results',
-      onClick: () => requireFile(app, () => app.openOverview()),
+      cls: 'ui-primary-action ui-investigate-all', icon: 'results',
+      onClick: () => requireFile(app, () => app.openOverview({
+        onReport: () => { if (!disposed) router.navigate('/results'); },
+      })),
     });
-    s.body.append(overview);
+    suggestions.after(overview);
   }
 
   const initialQuery = route?.query?.get?.('q') || '';
@@ -2822,7 +2824,18 @@ function renderExplorer(app, router, route, routeContext = {}) {
     virtual = new VirtualList({ items, rowHeight: indexRowHeight(), ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
     content.append(virtual.root);
     const more = content.querySelector('.ui-explorer-more');
-    if (more) content.append(more);
+    if (more) {
+      content.append(more);
+      // Continue scrolling without replacing the first page. Keep page jumps for
+      // distant addresses and stop automatically growing very large queries.
+      const list = virtual.root;
+      if (queryOffset === 0 && items.length < 2000) {
+        list.addEventListener('scroll', () => {
+          if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
+              list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();
+        }, { passive: true });
+      }
+    }
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
   };
 
@@ -3015,7 +3028,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
           const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
           // Show C++/Swift/Rust names demangled, as a disassembler list does.
-          return listRow({
+          const row = listRow({
             title: prettyName(item.name) || item.name,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
             meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
@@ -3023,6 +3036,19 @@ function renderExplorer(app, router, route, routeContext = {}) {
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
+          row.classList.add('ui-index-function');
+          if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
+          const size = Number(item.size ?? fnSizeOf(itemAddr));
+          // A following symbol bounds the gap, not the size of this function.
+          const next = size > 0 ? null : app.symbols?.nextFunctionStart?.(itemAddr);
+          const span = next == null ? size : Number(next - itemAddr);
+          if (Number.isFinite(span) && span > 0) {
+            const bar = h('span', next == null ? 'ui-fn-size' : 'ui-fn-size is-gap');
+            bar.title = next == null ? size + ' B' : text('次の関数まで ', 'To next function: ') + span + ' B';
+            bar.style.setProperty('--extent', Math.min(100, Math.log2(span + 1) * 6) + '%');
+            row.querySelector('.ui-list-row-main')?.append(bar);
+          }
+          return row;
         }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
@@ -4863,7 +4889,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     disposeGraphWraps();
     const mode = h('div', 'ui-graph-shell');
     const graphHost = h('div', 'ui-graph-host');
-    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('flow') })));
+    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('flow'), instructions: true })));
     highlightGraphNode(graphHost, graph.nodes, syncAddressFor(app, addr));
     const list = h('details', 'ui-graph-text');
     list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -5028,7 +5054,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           disposeGraphWraps();
           const mode = h('div', 'ui-graph-shell');
           const graphHost = h('div', 'ui-graph-host');
-          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, { viewKey: graphViewKey('flow') })));
+          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, { viewKey: graphViewKey('flow'), instructions: true })));
           highlightGraphNode(graphHost, nodes, syncAddressFor(app, addr));
           const list = h('details', 'ui-graph-text');
           list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -5266,8 +5292,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const nameEvidence = app.symbols?.nameEvidence?.(addr);
     const boundaryStatus = provenanceStatus(boundaryEvidence);
     const nameStatus = provenanceStatus(nameEvidence);
-    stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
-    stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
+    stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source === 'unverified' ? '' : boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
+    stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source === 'unverified' ? '' : nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
 
     const deterministic = Array.isArray(res.evidence) ? res.evidence : [];
     deterministic.slice(0, 80).forEach((item, index) => stack.append(listRow({
@@ -5337,8 +5363,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const nameEvidence = app.symbols?.nameEvidence?.(addr);
         const boundaryStatus = provenanceStatus(boundaryEvidence);
         const nameStatus = provenanceStatus(nameEvidence);
-        stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
-        stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
+        stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source === 'unverified' ? '' : boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
+        stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source === 'unverified' ? '' : nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
 
         const items = Array.isArray(res.value) ? res.value : [];
         items.forEach((item, index) => {
@@ -6092,7 +6118,9 @@ function decompileNotice(res) {
   const summary = h('summary', null);
   summary.setAttribute('aria-label', summaryText);
   summary.title = summaryText;
-  summary.append(h('span', 'ui-decompile-notice-text', summaryText));
+  const brief = warnings.length ? text(`注意 ${warnings.length}件`, `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`)
+    : partial ? text('一部の結果', 'Partial result') : text('簡易版', 'Fallback');
+  summary.append(h('span', 'ui-decompile-notice-text', brief));
   if (partial || warnings.length || fallback) {
     const compact = h('span', 'ui-notice-compact');
     if (warnings.length) {
@@ -6102,7 +6130,7 @@ function decompileNotice(res) {
     compact.setAttribute('aria-hidden', 'true');
     summary.append(compact);
   }
-  disclosure.append(summary);
+  disclosure.append(summary, h('p', 'ui-hint', summaryText));
   for (const line of unique) disclosure.append(h('p', null, line));
   if (warnings.length || res?.status?.reason) {
     const info = h('details', 'ui-status-details');
@@ -6348,11 +6376,28 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   // screens (A1-b), but on a 375px phone it simply cut "Find bytes" to
   // "Find by" with no sign that more controls follow. Mark the bar while
   // content is hidden past its right edge so CSS can fade that edge.
-  addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
+  const more = uiButton('…', {
+    cls: 'addr-more', ariaLabel: text('コードの操作', 'Code actions'),
+    onClick: () => {
+      const rect = more.getBoundingClientRect();
+      const entries = [addrXrefs, patchHere, patchList, search]
+        .filter(button => !button.hidden && !button.disabled)
+        .map(button => ({ label:button.textContent, action:() => button.click() }));
+      if (cur) entries.unshift({ label:text('ジャンプ', 'Jump') + ' · ' + cur.textContent, action:() => cur.click() });
+      if (regionLabel?.textContent) entries.push({
+        label:text('区画を切り替える', 'Switch section') + ' · ' + regionLabel.textContent,
+        action:() => regionLabel.click(),
+      });
+      menu(entries, rect.left + rect.width / 2, rect.bottom);
+    },
+  });
+  more.setAttribute('aria-haspopup', 'menu');
+  addrbar.append(pseudo, addrXrefs, patchHere, patchList, search, more);
   const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow, observe: observeAddrbarChild, tracksContent: addrbarOverflowTracksContent } = bindAddrbarOverflow(addrbar);
   detachFns.push(detachAddrbarOverflow);
 
   const refreshLanguage = () => {
+    more.setAttribute('aria-label', text('コードの操作', 'Code actions'));
     const jumpLabel = text('アドレスへジャンプ', 'Jump to address');
     if (cur) { cur.setAttribute('aria-label', jumpLabel); cur.title = jumpLabel; }
     const sectionLabel = text('区画を切り替える', 'Switch section');
@@ -6482,6 +6527,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     fn.remove();
     star.remove();
     pseudo.remove();
+    more.remove();
     addrXrefs.remove();
     patchHere.remove();
     patchList.remove();
@@ -7062,7 +7108,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', 'false');
       const left = h('span', 'ui-command-result-main');
-      if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
+      if (item.kind === 'command') {
+        const key = ({
+          jump:'forward', search:'investigate', interop:'exchange', xrefs:'callers',
+          recover:'reset', pseudocode:'code', functions:'explorer', agent:'assistant',
+          ai:'assistant', rename:'patch', slice:'tree', strings:'report', bookmarks:'bookmark',
+        })[item.command] || item.command;
+        const glyph = uiIcon(key) || uiIcon('advanced');
+        if (glyph) left.append(glyph);
+      } else if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
       const symbol = ['function', 'external', 'data'].includes(item.kind);
       const title = h('span', 'ui-command-result-title' + (symbol ? ' mono' : ''), symbol ? prettyName(item.title) : item.title);
       if (symbol) title.title = item.title;
@@ -7080,7 +7134,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       )
         ? String(item.subtitle || '')
         : (item.addr != null ? addressText(item.addr) : '');
-      const right = h('span', 'ui-command-result-addr mono', rightText);
+      const right = h('span', 'ui-command-result-addr mono', item.kind === 'command' ? item.shortcut || '' : rightText);
       li.append(left, right);
       li.addEventListener('mousedown', (event) => { event.preventDefault(); });
       li.addEventListener('click', (event) => {
@@ -7600,7 +7654,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     onClick: () => goForward(),
   });
   forwardBtn.title = text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
-  forwardBtn.hidden = true;
+  forwardBtn.disabled = true;
   bindHistoryMenuTriggers(forwardBtn, 1);
   const undoBtn = uiButton('↶', {
     icon: 'undo', iconOnly: true,
@@ -7644,7 +7698,7 @@ export function installProductUI(app, { beforeStart } = {}) {
 
   const syncNavButtons = () => {
     backBtn.hidden = !canGoBack();
-    forwardBtn.hidden = !canGoForward();
+    forwardBtn.disabled = !canGoForward();
     const backDest = router.backLabel?.() || '';
     const fwdDest = router.forwardLabel?.() || '';
     backBtn.title = backDest

@@ -477,12 +477,13 @@ async function checkFirstRead(browser, browserName, baseUrl) {
       await results.locator('.ui-card .ui-list-row').count() === 4 && !await page.evaluate(() => !!window.__app.autoReport?.report));
     await run.tap();
     const unused = ja ? '参照元が未確認の手がかり' : 'Leads without known references';
-    await guide.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
+    await results.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
     // REG-AUTO-OUTCOME: depending on evidence coverage, the third goal
     // can be ambiguous. Its row must then be inside the candidate group.
     const expectedMain = await page.evaluate(() => window.__app.autoReport.report.pinned
       .filter(item => ['confirmed', 'likely'].includes(item.verdict)).length);
-    await guide.locator('.sheet-done').tap();
+    check(label + ': the completed scan opens its findings without a second sheet',
+      await guide.count() === 0 && await results.locator('.ui-findings button.ui-list-row').count() === expectedMain);
     const sections = results.locator('details.auto-secondary');
     const extra = sections.filter({ hasText:unused });
     await extra.waitFor();

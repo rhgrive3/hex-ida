@@ -319,7 +319,7 @@
 .product-ui-ready .sheet:focus-visible,
 .product-ui-ready .sheet-body:focus-visible,
 .product-ui-ready .ui-route-host:focus-visible { outline: none; }
-.product-ui-ready .toast { padding: 11px 18px; border-radius: var(--ui-radius-md); border: 1px solid rgb(255 255 255 / .16); background: var(--hex-ink); box-shadow: 0 12px 32px -8px rgb(0 0 0 / .4); }
+.product-ui-ready .toast { padding: 11px 18px; border-radius: var(--ui-radius-md); border: 1px solid rgb(255 255 255 / .16); background: #151d31; color: #fff; box-shadow: 0 12px 32px -8px rgb(0 0 0 / .4); }
 @media (max-width: 899px) {
   /* Above the bottom navigation, not on it. */
   .product-ui-ready .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
@@ -505,13 +505,17 @@
 .product-ui-ready .ui-asm-row .asm-target:hover { text-decoration-style: solid; }
 
 /* ── the instrument frame ──────────────────────────────────────────────── */
-/* Everything inside reads the ordinary tokens, so no component needs a second
-   set of rules to live on ink. */
-.titlebar,
-.empty,
-.auto-hud,
-.ui-file-map,
-.product-ui-ready .ui-product-chrome {
+/* Use the active palette everywhere once a file is open. */
+:root:has(#empty[hidden]) {
+  --hex-ink: var(--ui-surface);
+  --hex-ink-2: var(--ui-surface-2);
+  --hex-ink-3: var(--ui-surface-3);
+  --hex-ink-line: var(--ui-border);
+  --hex-ink-text: var(--ui-text);
+  --hex-ink-muted: var(--ui-text-muted);
+  --hex-signal: var(--ui-accent-strong);
+}
+:root:has(#empty:not([hidden])) :is(.titlebar,.empty,.auto-hud,.ui-file-map,.ui-product-chrome) {
   color-scheme: dark;
   --ui-bg: var(--hex-ink);
   --ui-surface: var(--hex-ink);
@@ -573,7 +577,7 @@
     box-shadow: none;
   }
   .ai-launcher:not(.is-docked):hover { background: var(--hex-ink-3); }
-  .ai-launcher:not(.is-docked).open { background: #28365b; border-color: var(--hex-signal); }
+  .ai-launcher:not(.is-docked).open { background: var(--ui-accent-soft); border-color: var(--hex-signal); }
   .product-ui-ready .titlebar { padding-right: calc(60px + var(--ui-safe-right)); }
   .product-ui-ready .ui-asm-body > .ui-virtual-list { padding-bottom: 8px; }
   .product-ui-ready .selbar { padding-right: calc(12px + var(--ui-safe-right)); }
@@ -614,7 +618,7 @@
   .product-ui-ready .app {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
-    grid-template-rows: repeat(10, auto) minmax(0, 1fr) auto auto;
+    grid-template-rows: repeat(10, auto) minmax(0, 1fr) auto auto auto;
     container: hex-shell / inline-size;
   }
   .product-ui-ready .app > * { grid-column: 2; }
@@ -630,9 +634,10 @@
   .product-ui-ready .app > .colhead { grid-row: 10; }
   .product-ui-ready .app > .viewwrap,
   .product-ui-ready .app > .ui-route-host { grid-row: 11; }
-  .product-ui-ready .app > .selbar { grid-row: 12; }
-  .product-ui-ready .app > .statusbar { grid-row: 13; }
-  .product-ui-ready .app > .ui-function-list { grid-area: 7 / 1 / 14 / 2 !important; }
+  .product-ui-ready .app > #instruction-detail { grid-row: 12; }
+  .product-ui-ready .app > .selbar { grid-row: 13; }
+  .product-ui-ready .app > .statusbar { grid-row: 14; }
+  .product-ui-ready .app > .ui-function-list { grid-area: 7 / 1 / 15 / 2 !important; }
 }
 @container hex-shell (min-width: 920px) {
   /* The file and the navigation share the first row, so hiding the file saves nothing. */
@@ -658,27 +663,35 @@
   .product-ui-ready .ui-product-chrome .ui-bottom-nav { padding: 0; border-color: transparent; background: transparent; }
   .product-ui-ready .ui-file-map:not([hidden]) {
     display: block;
-    height: 5px;
-    filter: saturate(.6);
+    height: 22px;
     border-bottom: 1px solid var(--hex-ink-line);
     background: var(--hex-ink);
     overflow: hidden;
     cursor: pointer;
   }
+  .app:has(.ui-screen[data-screen="function"]) > .ui-file-map:not([hidden]) { height: 16px; }
   .ui-file-map > canvas { display: block; width: 100%; height: 100%; }
 }
 @container hex-shell (min-width: 920px) {
   /* The function screen is a workbench: its panes meet the frame. */
-  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 8px 10px 10px; }
+  .product-ui-ready .ui-function-list ~ .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding: 0 10px 10px; }
   .product-ui-ready .ui-function-list ~ .ui-route-host > .ui-screen[data-screen="function"] { width: 100%; }
   .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head { margin-bottom: 0; min-height: 44px; }
   .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: round(nearest, 1.0625rem, 1px); }
   .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: 0; }
-  .product-ui-ready .ui-workspace-content > .ui-asm-pane { height: calc(var(--ui-visual-height) - 117px); }
-  /* A short function fills its pane instead of leaving a hole beside the assembly. */
-  .product-ui-ready .ui-decompiler-provenance .ui-pseudocode { min-height: calc(var(--ui-visual-height) - 151px); }
-  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-workspace-content > .ui-asm-pane { height: calc(var(--ui-visual-height) - 117px - var(--hex-strip)); }
-  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-decompiler-provenance .ui-pseudocode { min-height: calc(var(--ui-visual-height) - 151px - var(--hex-strip)); }
+  .ui-workspace-content:has(> .ui-asm-pane) {
+    --pane-height: max(260px, calc(var(--ui-visual-height) - 117px - var(--hud-height, 0px)));
+  }
+  .product-ui-ready:has(.auto-hud:not([hidden])) .ui-workspace-content { --hud-height: var(--hex-strip); }
+  .product-ui-ready .ui-workspace-content > .ui-asm-pane { height: var(--pane-height); }
+  /* The toolbar gets its natural height, including any warning disclosure.
+     Both code panes share the same lower edge, even for a short function. */
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-decompiler-provenance {
+    display: flex; flex-direction: column; min-height: var(--pane-height);
+  }
+  .product-ui-ready .ui-workspace-content:has(> .ui-asm-pane) .ui-decompiler-provenance .ui-pseudocode {
+    flex: 1 0 180px; max-height: none;
+  }
 }
 
 /* With a mouse the controls beside the code are as dense as the code. The
@@ -750,3 +763,185 @@
 .ui-lesson-number { display: grid; place-items: center; flex: none; width: 2em; height: 2em; background: var(--ui-surface-2); color: var(--ui-text-muted); border-radius: 50%; font-variant-numeric: tabular-nums; }
 .product-ui-ready .ui-list-row[aria-current="step"] { background: var(--ui-accent-soft); }
 .ui-list-row[aria-current="step"] .ui-lesson-number { background: var(--hex-solid); color: var(--hex-solid-text); }
+
+/* The code canvas uses the same language in the listing, graph and inspector. */
+.product-ui-ready .viewport, .product-ui-ready .viewwrap { background: var(--syntax-pane); }
+.product-ui-ready .viewport .row {
+  --code-reg: var(--syntax-reg);
+  --code-imm: var(--syntax-num);
+  --code-hex: var(--syntax-muted);
+  --code-addr: var(--syntax-muted);
+}
+.product-ui-ready .viewport.mode-asm .rows > .row .c-mn,
+.product-ui-ready .ui-asm-row .asm-mn, .g-line .asm-mn { color: var(--syntax-op); fill: var(--syntax-op); }
+.product-ui-ready .viewport.mode-asm .rows > .row.flow .c-mn,
+.product-ui-ready .ui-asm-row .asm-mn.flow, .g-line .asm-flow { color: var(--syntax-flow); fill: var(--syntax-flow); }
+.product-ui-ready .ui-asm-row .asm-reg, .g-line .asm-reg, .product-ui-ready .row .tok-reg:not(.tok-hit) { color: var(--syntax-reg); fill: var(--syntax-reg); }
+.product-ui-ready .ui-asm-row .asm-num, .g-line .asm-num { color: var(--syntax-num); fill: var(--syntax-num); }
+.product-ui-ready .ui-asm-row :is(.asm-addr,.asm-cmt) { color: var(--syntax-muted); }
+.product-ui-ready .ui-asm-row .asm-target { color: var(--syntax-flow); }
+.product-ui-ready .viewport .row .c-ops { color: var(--syntax-fg); }
+.product-ui-ready .viewport .row .c-addr { text-align: right; font-variant-numeric: tabular-nums; }
+.product-ui-ready .row .c-addr.jump-entry { font-weight: 650; color: var(--ui-accent-strong); }
+.product-ui-ready .ui-code-route .mode-asm .rows > .row { border-bottom: 0; }
+.product-ui-ready .ui-code-route .mode-asm .row.fnstart { box-shadow: inset 3px 0 var(--ui-accent); }
+:root.product-ui-ready.with-notes { --note-h: 0px; }
+.product-ui-ready .viewwrap { container: code-canvas / inline-size; }
+.branch-gutter {
+  position: absolute; width: 46px; left: 0; pointer-events: none; z-index: 1;
+  stroke: var(--ui-accent); stroke-width: 1.25; stroke-linejoin: round; fill: none;
+}
+.branch-gutter path:nth-child(2) { stroke: var(--syntax-reg); }
+.branch-gutter path:last-child { stroke: var(--syntax-flow); stroke-width: 2; }
+@container code-canvas (min-width: 580px) {
+  .product-ui-ready .ui-code-route .mode-asm .rows > .row { padding-left: 49px; }
+}
+@container code-canvas (max-width: 579px) { .branch-gutter { display: none; } }
+@media (min-width: 600px) {
+  .product-ui-ready .ui-code-route .mode-asm-head { padding-left: 49px; }
+  .product-ui-ready .ui-code-route .mode-asm-head .c-addr { text-align: right; }
+  :root.product-ui-ready.with-notes .ui-code-route .mode-asm .rows > .row {
+    grid-template-columns: var(--addr-w) var(--mn-w) minmax(0,.8fr) minmax(0,1.2fr);
+    grid-template-rows: var(--line-h);
+  }
+  :root.product-ui-ready.with-notes .ui-code-route.wide .mode-asm .rows > .row {
+    grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0,.8fr) minmax(0,1.2fr);
+  }
+  :root.product-ui-ready.with-notes .ui-code-route .mode-asm .rows > .row .c-note {
+    grid-area: 1 / -2 / 2 / -1; line-height: var(--line-h); font-size: max(12px, var(--note-size));
+    padding: 0 22px 0 14px; color: var(--syntax-muted);
+  }
+  :root.product-ui-ready.with-notes .ui-code-route .mode-asm .row.sel .c-note { color: var(--ui-text); }
+  .product-ui-ready .ui-code-route > .colhead.mode-asm-head { position: relative; }
+  :root.with-notes .ui-code-route .mode-asm-head::after {
+    content: attr(data-notes); position: absolute; right: 28px; font: 12px var(--ui-sans);
+  }
+}
+@media (max-width: 899px) and (min-height: 481px) {
+  :root.product-ui-ready.with-notes .mode-asm .rows > .row .c-note { display: none; }
+}
+.product-ui-ready .ui-file-map:not([hidden]) { position: relative; overflow: visible; z-index: 4; }
+.product-ui-ready .ui-file-map[data-location]::after {
+  content: attr(data-location); position: absolute; z-index: 2; pointer-events: none;
+  top: calc(100% + 5px); left: clamp(8px, var(--map-x), 100% - 310px);
+  max-width: 300px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+  background: #18213a; color: #fff; padding: 7px 10px; font: 13px var(--ui-mono); border-radius: 5px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ui-file-map:not([hidden]) > canvas { animation: file-reveal .32s ease-out; }
+  @keyframes file-reveal { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+}
+
+/* Each group of four bytes remains a separate edit target, including ASCII. */
+.product-ui-ready .app[data-words] :is(.mode-hex-head, .mode-hex .rows) {
+  --word: clamp(13ch, 14%, 18ch); --origin: 14ch; --middle: 2ch;
+  --ascii: calc(var(--origin) + 4 * var(--word) + 5ch);
+  --cell: 1.2ch; font-family: var(--ui-mono); font-size: var(--code-size);
+}
+.product-ui-ready .app[data-words="2"] :is(.mode-hex-head, .mode-hex .rows) {
+  --word: 12.6ch; --origin: 11.5ch; --middle: 0ch; --cell: 1ch;
+  --ascii: calc(var(--origin) + 2 * var(--word) + .5ch);
+  font-size: min(var(--code-size), 3.22vw);
+}
+.product-ui-ready .app[data-words] .mode-hex-head { height: 28px; }
+.product-ui-ready .app[data-words] .mode-hex-head,
+.product-ui-ready .app[data-words] .mode-hex .row {
+  --col: 0; --gap: 0px;
+  position: relative; display: block; padding: 0; font-family: var(--ui-mono);
+}
+.product-ui-ready .app[data-words] .mode-hex .row {
+  position: absolute; pointer-events: none; font-size: inherit; background: none; box-shadow: none;
+}
+.product-ui-ready .app .mode-hex .row[data-col="1"] { --col: 1; }
+.product-ui-ready .app .mode-hex .row[data-col="2"] { --col: 2; --gap: var(--middle); }
+.product-ui-ready .app .mode-hex .row[data-col="3"] { --col: 3; --gap: var(--middle); }
+.product-ui-ready .app[data-words] :is(.mode-hex-head,.mode-hex .row) > :is(.c-addr,.c-hex,.c-ascii) {
+  position: absolute; top: 0; height: 100%; display: flex; align-items: center; pointer-events: auto;
+  font-size: inherit; letter-spacing: 0; border-radius: 3px;
+}
+.product-ui-ready .app[data-words] :is(.mode-hex-head,.mode-hex .row) .c-addr { width: calc(var(--origin) - 1.5ch); justify-content: end; }
+.product-ui-ready .app[data-words] .mode-hex .row:not([data-col="0"]) .c-addr { display: none; }
+.product-ui-ready .app[data-words] .mode-hex .row .c-hex {
+  left: calc(var(--origin) + var(--col) * var(--word) + var(--gap)); width: 11.65ch;
+}
+.product-ui-ready .app[data-words] :is(.mode-hex-head,.mode-hex .row) .c-ascii {
+  left: calc(var(--ascii) + var(--col) * 4 * var(--cell)); width: calc(4 * var(--cell));
+}
+.product-ui-ready .app[data-words] .mode-hex .c-ascii span { width: var(--cell); text-align: center; }
+.product-ui-ready .app[data-words] .mode-hex-head > span { color: var(--ui-text-muted); }
+.mode-hex .byte-zero { color: var(--syntax-muted); }
+.mode-hex .byte-raw { color: var(--syntax-fg); }
+.mode-hex .byte-text { color: var(--syntax-reg); }
+.mode-hex .byte-ctrl { color: var(--syntax-num); }
+.mode-hex .byte-ff { color: var(--syntax-flow); }
+.product-ui-ready .mode-hex .row:is(.sel,.hit,:hover) :is(.c-hex,.c-ascii) { background: var(--ui-accent-soft); }
+.product-ui-ready .mode-hex .row.sel .c-hex { box-shadow: inset 0 -2px var(--ui-accent); }
+@media (min-width: 900px) and (min-height: 481px) {
+  .product-ui-ready .app.ui-code-route > #instruction-detail:not([hidden]) {
+    display: flex; gap: 18px; align-items: baseline; max-height: 12dvh; padding: 8px 14px;
+    border-top: 1px solid var(--ui-border);
+  }
+  #instruction-detail code { flex: 0 0 auto; max-width: 45%; }
+}
+@media (max-width: 599px) {
+  .product-ui-ready .ui-code-route > .colhead.mode-asm-head { display: none; }
+}
+.product-ui-ready .auto-hud .auto-hud-bar { max-width: 180px; }
+.product-ui-ready .auto-hud[data-state="done"] .auto-hud-bar { display: none; }
+.product-ui-ready .graph .g-edge.true { stroke: var(--syntax-reg); }
+.product-ui-ready .graph .g-arrow.true { fill: var(--syntax-reg); }
+.product-ui-ready .graph .g-edge.false { stroke: var(--syntax-flow); }
+.product-ui-ready .graph .g-arrow.false { fill: var(--syntax-flow); }
+.product-ui-ready .graph .g-edge.back { stroke-width: 2.5; }
+.product-ui-ready .graph .g-node[data-unnamed] .g-line { fill: var(--syntax-muted); }
+.product-ui-ready .graph.tracing .g-edge-group:not(.connected) { opacity: .16; }
+.product-ui-ready .graph.tracing .g-edge-group.connected { opacity: 1; }
+.product-ui-ready .graph.tracing .connected .g-edge { filter: drop-shadow(0 0 2px var(--ui-accent)); }
+.product-ui-ready .graph .g-node.entry .g-line { font-weight: 600; }
+
+/* A ruler and four-byte colour swatches share the cell geometry of the dump. */
+.product-ui-ready .app.hex-joined .mode-hex .row .c-hex { width: 8.5ch; }
+.product-ui-ready .app[data-words] .mode-hex-head .c-hex {
+  /* --word includes a percentage. Keep the offset ruler relative to the
+     whole line, just like the four independent groups of byte cells. */
+  left: 0; width: 100%; font-size: inherit; color: transparent; pointer-events: none;
+}
+.mode-hex-head .c-hex::before, .mode-hex-head .c-hex::after,
+.mode-hex-head::before, .mode-hex-head::after {
+  position: absolute; white-space: pre; top: 50%; transform: translateY(-50%); color: var(--ui-text-muted);
+}
+.mode-hex-head .c-hex::before { left: var(--origin); content: '00 01 02 03'; }
+.mode-hex-head .c-hex::after { left: calc(var(--origin) + var(--word)); content: '04 05 06 07'; }
+.app[data-words="4"] .mode-hex-head::before { left: calc(var(--origin) + var(--word) * 2 + var(--middle)); content: '08 09 0A 0B'; }
+.app[data-words="4"] .mode-hex-head::after { left: calc(var(--origin) + var(--word) * 3 + var(--middle)); content: '0C 0D 0E 0F'; }
+.hex-joined .mode-hex-head .c-hex::before { content: '+00'; }
+.hex-joined .mode-hex-head .c-hex::after { content: '+04'; }
+.app.hex-joined[data-words="4"] .mode-hex-head::before { content: '+08'; }
+.app.hex-joined[data-words="4"] .mode-hex-head::after { content: '+0C'; }
+@container code-canvas (min-width: 1060px) {
+  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span::after {
+    --swatch: 0;
+    content: ''; position: absolute; pointer-events: none; opacity: .7;
+    height: 60%; top: 20%; width: 3px; background: currentColor;
+    left: calc((4 - var(--col)) * 4 * var(--cell) + 3ch + var(--col) * 16px + var(--swatch) * 4px);
+  }
+  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(2)::after { --swatch: 1; }
+  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(3)::after { --swatch: 2; }
+  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(4)::after { --swatch: 3; }
+  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-zero::after { opacity: .16; }
+}
+.graph-overview { display: none; }
+@container (min-width: 560px) {
+  .ui-graph-shell .graph-tools .graph-overview {
+    display: block; width: 144px; height: 32px; margin-left: 12px; cursor: crosshair;
+    background: var(--ui-surface-2); fill: var(--syntax-muted); border-radius: 3px;
+  }
+}
+.graph-overview .graph-window { fill: var(--ui-accent-soft); fill-opacity: .45; stroke: var(--ui-accent); stroke-width: 2; }
+@media (min-height: 481px) and (min-width: 900px) {
+@container code-canvas (max-width: 889px) {
+  :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row .c-note { display: none; }
+  :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--mn-w) minmax(0,1fr); }
+  :root.product-ui-ready.with-notes .app.ui-code-route.wide .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0,1fr); }
+}
+}

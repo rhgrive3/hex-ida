@@ -103,7 +103,7 @@ function renderSettings(app, router) {
 
     const code = card(pick('コード', 'Code'));
     code.body.append(choiceRow({
-      title: pick('命令の下に解説を表示', 'Explain each instruction'),
+      title: pick('命令の解説を表示', 'Explain each instruction'),
       selected: !!app.prefs.explain,
       toggle: true,
       onClick: () => { app.setExplain(!app.prefs.explain); render(); },

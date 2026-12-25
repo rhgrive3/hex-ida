@@ -896,10 +896,15 @@ export class App {
         showDetail(this, sel);
         break;
       }
+      case 'ArrowLeft':
+      case 'ArrowRight':
       case 'ArrowDown':
       case 'ArrowUp': {
+        const horizontal = e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+        if (horizontal && v.mode !== 'hex') break;
         e.preventDefault();
-        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        const step = horizontal ? 1 : (v.wordsPerLine || 1);
+        const delta = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? step : -step;
         if (shift) { v.extendByRows(delta); break; }
         if (!v.totalRows) break;
         const cur = v.selectedRow;
@@ -1190,9 +1195,11 @@ export class App {
       const totalDisplay = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
         ? this.viewer.totalRowsBig
         : this.viewer.totalRows;
-      this.dom.stLeft.textContent =
+      this._statusPrefix =
         (this.store.get('canDisassemble') ? (arch || 'code') : (arch || t('status.data'))) + ' · ' +
-        sizeText(region.size) + ' · ' + t('status.rows', { n: totalDisplay.toLocaleString() });
+        sizeText(region.size) + ' · ';
+      this._displayWords = 0;
+      this.updateRowCount(totalDisplay);
     }
     this.updateModeUI();
   }
@@ -1208,13 +1215,26 @@ export class App {
     this.dom.explain.disabled = mode !== 'asm';
   }
 
+  updateRowCount(total) {
+    const words = this.viewer.wordsPerLine || 1;
+    const lines = typeof total === 'bigint' ? (total + BigInt(words - 1)) / BigInt(words) : Math.ceil(total / words);
+    if (this._statusPrefix && this._displayWords !== words) {
+      this.dom.stLeft.textContent = this._statusPrefix + t('status.rows', { n: lines.toLocaleString() });
+      this._displayWords = words;
+    }
+    return lines;
+  }
+
   onTopChange(row, addr) {
     this.dom.addrCur.textContent = addr != null ? addrHex(addr) : '—';
     const total = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
       ? this.viewer.totalRowsBig
       : this.viewer.totalRows;
+    const lines = this.updateRowCount(total);
+    const words = this.viewer.wordsPerLine || 1;
+    const current = typeof row === 'bigint' ? row / BigInt(words) + 1n : Math.floor(row / words) + 1;
     const rowStatus = total
-      ? t('status.rowOf', { cur: (typeof row === 'bigint' ? row + 1n : row + 1).toLocaleString(), total: total.toLocaleString() })
+      ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() })
       : '';
     if (this._saveErrorActive) {
       const badge = t('status.saveFailed');
@@ -2152,7 +2172,7 @@ export class App {
    * 「解析」シートの中から呼べるように、app 側に口を作っておく。
    * tools.js が panels.js を直に読むと、両方が互いを読み合う形になるため。
    */
-  openOverview() { showOverview(this); }
+  openOverview(options) { showOverview(this, options); }
   openInvestigate() { showInvestigate(this); }
   openFeatures() { showFeatures(this); }
   openAccuracyNotes() { showAccuracyNotes(this, this.autoReport ? this.autoReport.report : null); }

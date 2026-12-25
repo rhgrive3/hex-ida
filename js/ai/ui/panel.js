@@ -80,7 +80,7 @@ export function createPanel({ session, handlers }) {
    * in the scrollable context row: at a 340px docked width all four controls
    * in one row clipped their own labels.
    */
-  head.append(sessionButton, newChat, modes, close);
+  head.append(sessionButton, newChat, close);
 
   /* ── context bar ────────────────────────────────────────── */
   const contextBar = h('div', 'ai-context-bar');
@@ -96,7 +96,7 @@ export function createPanel({ session, handlers }) {
     trackExpanded(scopeChip);
   });
   const contextChip = uiButton('', { cls: 'ai-chip ai-context-chip', onClick: () => handlers.onContextTap() });
-  contextBar.append(styles, scopeChip, contextChip);
+  contextBar.append(contextChip);
 
   /* ── conversation ───────────────────────────────────────── */
   const body = h('div', 'ai-conversation');
@@ -136,7 +136,18 @@ export function createPanel({ session, handlers }) {
   modelChip.addEventListener('click', () => {
     openModelMenu({ button: modelChip, session, capabilities, ja: isJa(), onChange: () => applySelection() });
   });
-  composerBar.append(modelChip, stop);
+  const options = h('div', 'ai-composer-options');
+  options.hidden = true;
+  options.append(modes, styles, scopeChip);
+  const settings = uiButton(pick('設定', 'Options'), {
+    cls: 'ai-chip ai-options-toggle',
+    onClick: () => {
+      options.hidden = !options.hidden;
+      settings.setAttribute('aria-expanded', String(!options.hidden));
+    },
+  });
+  settings.setAttribute('aria-expanded', 'false');
+  composerBar.append(settings, modelChip, stop, options);
   composer.append(input, send, composerBar);
 
   const coarse = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -307,6 +318,8 @@ export function createPanel({ session, handlers }) {
     scopeChip.textContent = pick('範囲: ', 'Scope: ') + scopeLabel(session.scope, isJa());
     const context = handlers.contextLabel();
     contextChip.textContent = context.label;
+    settings.textContent = pick('設定', 'Options');
+    emptyTitle.textContent = context.name || pick('コードについて質問', 'Ask about the code');
     contextChip.hidden = !context.label;
     contextChip.disabled = !context.actionable;
     const ja = isJa();

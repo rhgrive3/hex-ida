@@ -953,6 +953,7 @@ export function showDetail(app, row) {
   const body = sheet.body;
   const region = app.store.get('currentRegion');
 
+  sheet.root.classList.add('sheet-inspector');
   const container = el('div', 'detail');
   body.append(container);
 

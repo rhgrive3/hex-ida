@@ -1350,6 +1350,7 @@ function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
 
 export function showRename(app, addr) {
   const sheet = new Sheet(pick('名前を付ける', 'Rename'));
+  sheet.root.classList.add('sheet-form');
   const cur = app.symbols.nameAt(addr);
   let initialName = app.notes.nameOf(addr) || '';
   let initialComment = app.notes.comment(addr) || '';
@@ -1441,6 +1442,7 @@ export function showRename(app, addr) {
 
 export function showComment(app, addr) {
   const sheet = new Sheet(pick('メモ', 'Comment'));
+  sheet.root.classList.add('sheet-form');
   const before = app.notes.comment(addr) || '';
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + pick('この行についてのメモを残します。', 'Attach a note to this address.')));
   const memo = textArea(before, 5);
@@ -2366,6 +2368,8 @@ export function showDebugger(app, addr) {
     activeRun = null;
   };
   const sheet = new Sheet(pick('デバッガ', 'Emulate / Debugger'), { onClose:() => abortRun('debugger-sheet-closed') });
+  sheet.root.classList.add('sheet-debugger');
+  const lastRegisters = new Map();
   const stagedPatchCount = () => (app?.patches?.size || 0);
   let applyPatches = stagedPatchCount() > 0;
   let emu = makeEmulator(app, { applyPatches });
@@ -2376,11 +2380,11 @@ export function showDebugger(app, addr) {
   sheet.body.append(el('div', 'hint',
     fnName(app, addr) + '\n' +
     pick(
-      'この関数を、ブラウザの中で 1 命令ずつ動かします。実機のアプリは起動しません。\n危ないことは何も起きないので、安心して何度でも試せます。',
-      'Step through this function in the browser emulator without running the real app.\nNothing runs on a real device, so you can experiment safely.',
+      'ブラウザ内で関数を実行します。実機のアプリは起動しません。',
+      'Step through this function in the browser emulator without running the app.',
     )));
   sheet.body.append(noteBox(pick(
-    'iOS のライブラリ（UIKit など）の中身はこのファイルに入っていないので、\nそこへ出たら「戻り値 0 で帰ってきた」ことにして先へ進みます。\n何をそう扱ったかは、下の「メモ」に出ます。',
+    'UIKit など外部ライブラリの呼び出しは戻り値を 0 とし、「メモ」に記録します。',
     'External system libraries (such as UIKit) are not inside this binary, so calls to them return 0 and continue.\nStubbed calls are recorded in Notes below.',
   )));
 
@@ -2586,8 +2590,13 @@ export function showDebugger(app, addr) {
   }
   renderBreakpoints();
 
-  sheet.body.append(heading(pick('レジスタ', 'Registers')), regTable);
-  sheet.body.append(heading(pick('通った道（最後の 40 命令）', 'Trace (last 40 instructions)')), traceBox);
+  const state = el('div', 'debug-state');
+  const registers = el('section');
+  registers.append(heading(pick('レジスタ', 'Registers')), regTable);
+  const trace = el('section');
+  trace.append(heading(pick('直近の命令', 'Recent instructions')), traceBox);
+  state.append(trace, registers);
+  sheet.body.append(state);
   sheet.body.append(heading(pick('メモ', 'Notes')), logBox);
 
   const memWrap = el('div');
@@ -2623,7 +2632,9 @@ export function showDebugger(app, addr) {
     const regs = emu.registerList();
     for (const r of regs) {
       if (r.value === 0n && /^x(1[1-9]|2\d|30)$/.test(r.name)) continue;   // 0 のままの退避用は隠す
-      const row = el('div', 'reg');
+      const changed = lastRegisters.has(r.name) && lastRegisters.get(r.name) !== r.value;
+      lastRegisters.set(r.name, r.value);
+      const row = el('div', changed ? 'reg changed' : 'reg');
       row.append(el('span', 'reg-name', r.name), el('span', 'reg-val', hexBig(r.value)));
       regTable.append(row);
     }
@@ -2632,6 +2643,7 @@ export function showDebugger(app, addr) {
     regTable.append(f);
 
     traceBox.replaceChildren();
+    if (!emu.trace.length) traceBox.append(el('div', 'hint', pick('ステップ実行で命令を記録します', 'Step to record instructions')));
     for (const t of emu.trace.slice(-40)) {
       const row = el('div', 'cl');
       row.append(el('span', 'cl-addr mono', t.addr.toString(16).toUpperCase().slice(-6)),

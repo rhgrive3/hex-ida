@@ -504,7 +504,7 @@
 /* Keep the full command row for editing and the function workspace. */
 @media (max-width: 599px) and (orientation: portrait) {
   .product-ui-ready .app:not(:has([data-screen="function"], .ui-chrome-undo:enabled, .ui-chrome-redo:enabled)) {
-    --file-width: clamp(96px, 100vw - 212px, min(37vw, 196px));
+    --file-width: clamp(96px, 100vw - 224px, min(37vw, 196px));
     --phone-bar-height: 53px;
 
     &:has(#empty:not([hidden])) { --file-width: 56px; }
@@ -544,8 +544,8 @@
   .product-ui-ready .ui-screen[data-screen="results"] .ui-list-row:has(.evidence-badge) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 3px 6px;
-    padding: 8px 10px;
+    gap: 6px;
+    padding: 14px 10px;
   }
   .product-ui-ready .ui-screen[data-screen="results"] .ui-list-row:has(.evidence-badge) .ui-list-row-main { display: contents; }
   .product-ui-ready .ui-screen[data-screen="results"] .ui-list-row-subtitle {
@@ -570,7 +570,7 @@
 /* REG-WORKBENCH-FRAME: at 844×390 the extra pane left only 58px of
    scrollable code. In landscape a second tap opens the full row as usual. */
 #instruction-detail { display: none; }
-@media (max-width: 919px) and (min-height: 481px) {
+@media (min-height: 481px) {
   .product-ui-ready .ui-code-route > #instruction-detail:not([hidden]) {
     display: block;
     flex: none;
@@ -604,7 +604,8 @@
 /* REG-UI-SEARCH-WIDTH and REG-UI-SAMPLE-NAME: reserve room for the
    search hint and the full function name on narrow phones. */
 @media (max-width: 359px) {
-  .product-ui-ready .ui-command-center > .ui-icon { margin-left: 6px; }
+  .product-ui-ready .ui-command-center > .ui-icon { display: none; }
+  .product-ui-ready .ui-command-center { min-width: 80px; }
   .product-ui-ready .ui-command-center > .ui-global-command { padding-inline: 5px; }
   .product-ui-ready .ui-workspace-head .ui-sample-guide { width: 44px; padding: 0; }
   .product-ui-ready .ui-workspace-head .ui-sample-guide span { display: none; }

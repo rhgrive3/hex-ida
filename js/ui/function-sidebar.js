@@ -80,6 +80,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
     row.type = 'button';
     row.title = `${label}\n0x${address.toString(16).toUpperCase()}`;
     row.dataset.address = address.toString();
+    if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(label)) row.classList.add('is-unnamed');
     if (address === current) row.setAttribute('aria-current', 'true');
     row.addEventListener('click', () => open(address));
     return row;

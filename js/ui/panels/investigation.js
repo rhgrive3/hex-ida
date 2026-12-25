@@ -718,7 +718,7 @@ export function showCandidates(app, goal) {
   return sheet;
 }
 
-export function showOverview(app) {
+export function showOverview(app, { onReport } = {}) {
   if (!app.store.get('fileInfo')) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return null; }
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
@@ -745,6 +745,13 @@ export function showOverview(app) {
     app.autoReport = { report:result.report, key:result.context.region?.id ?? null, gen:app.symbols?.gen, snapshotId:result.snapshotId };
     app._syncAutoReportWasmAnalysis?.(result.report);
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
+    // REG-FINDING-TO-CODE: only a successful current run owns navigation.
+    // A partial result must keep the continuation and its cancellation signal.
+    if (!partial && onReport) {
+      sheet.close();
+      onReport();
+      return;
+    }
     appendCompleteness(host, result, {
       app,
       onContinue: async () => {
@@ -760,7 +767,7 @@ export function showOverview(app) {
         }
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
-        showOverview(app);
+        showOverview(app, { onReport });
       },
     });
     const report = result.report;

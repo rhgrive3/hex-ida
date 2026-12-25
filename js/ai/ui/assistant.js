@@ -92,11 +92,11 @@ export function suggestionsFor(app) {
       pick('解析の始め方を教えて', 'How do I start an investigation?'),
     ];
   }
+  const name = workbenchContext(app).function?.name;
   return [
+    name ? pick(name + ' は何をしている？', 'What does ' + name + ' do?') : pick('この関数は何をしている？', 'What does this function do?'),
     pick('わかりやすく説明して', 'Explain this simply'),
     pick('書き換える方法を教えて', 'How can I patch this?'),
-    pick('この関数は何をしている？', 'What does this function do?'),
-    pick('コインが増える処理はどこ？', 'Where do coins increase?'),
   ];
 }
 
@@ -166,7 +166,7 @@ export function installAssistant(app, ui) {
       if (context.selection) {
         const label = [context.selection.address, context.selection.text].filter(Boolean).join(' · ') || context.binary.name || '';
         const actionable = context.function?.addressValue != null || context.selection.addressValue != null;
-        return { label, actionable };
+        return { label, actionable, name: context.function?.name };
       }
       if (context.function) return { label: context.function.name, actionable: context.function.addressValue != null };
       return { label: context.binary.name, actionable: false };
@@ -243,6 +243,7 @@ export function installAssistant(app, ui) {
     uiRoot()?.classList.add('ai-open');
     applyLayout();
     launcher.setOpen(true);
+    panel.setSuggestions(suggestionsFor(app));
     panel.update();
     if (focus && typeof requestAnimationFrame === 'function') {
       if (focusFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(focusFrame);

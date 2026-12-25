@@ -14,7 +14,7 @@ import { pick } from '../i18n.js';
 import { h } from './primitives.js';
 
 const REDRAW_DELAY = 250;
-const COLORS = { named: ['#5263ba', '#435093'], unnamed: ['#303956', '#252c45'], gap: '#141927', current: '#5cf2c0', mark: '#f5b942' };
+const COLORS = { named: ['#879afa', '#6278d4'], unnamed: ['#3a486f', '#283456'], gap: '#141927', current: '#5cf2c0', mark: '#f5b942' };
 
 /** @param {ArrayLike<bigint>} starts sorted @param {bigint} address */
 export function floorIndex(starts, address) {
@@ -134,6 +134,8 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
       const shown = Math.max(currentWidth, Math.round(3 * scale));
       context.fillStyle = COLORS.current;
       context.fillRect(Math.min(currentX, width - shown), 0, shown, height);
+      context.fillStyle = '#fff';
+      context.fillRect(currentX, 0, Math.max(1, Math.round(scale)), height);
     }
     context.fillStyle = COLORS.mark;
     for (const address of bookmarks()) {
@@ -149,7 +151,12 @@ export function createFileMap({ starts, region, nameAt, currentFunction, bookmar
     const start = functionAtPointer(event);
     locationTitle = start == null ? '' : `${nameAt(start) || ''}\n0x${start.toString(16).toUpperCase()}`.trim();
     updateTitle();
+    if (locationTitle) {
+      root.dataset.location = locationTitle.replace('\n', '  ');
+      root.style.setProperty('--map-x', event.offsetX + 'px');
+    } else delete root.dataset.location;
   });
+  root.addEventListener('pointerleave', () => { delete root.dataset.location; });
   root.addEventListener('click', (event) => {
     const start = functionAtPointer(event);
     if (start != null) open(start);
