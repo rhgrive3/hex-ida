@@ -876,11 +876,10 @@ function linkedController(parentSignal) {
 // Runs the whole-file overview in its sheet. When that sheet closes while the
 // user is still on Results, Results re-queries so the new claims appear.
 function runAutomaticAnalysis(app, router) {
-  return app.openOverview({
-    onReport: () => {
-      if (router.current?.route?.id === 'results') router.navigate('/results?run=' + Date.now(), { replace:true });
-    },
-  });
+  const refresh = () => {
+    if (router.current?.route?.id === 'results') router.navigate('/results?run=' + Date.now(), { replace:true });
+  };
+  return app.openOverview({ onReport: refresh, onPartialClose: refresh });
 }
 
 function renderCanonicalStrings(app, router, route, meta, queries) {

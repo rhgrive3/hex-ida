@@ -80,4 +80,29 @@ for (const fixedInstructionSize of [2, 8]) {
   assert.equal(viewer.rowOfAddress(0x1008n), 1);
 }
 
+// REG-HEX-WORDS: a four-word line is still selected one word at a time.
+// Reveal the whole line at the bottom and keep the selected word on return.
+for (const words of [2, 4]) {
+  const viewer = makeViewer('hex', 4, { size: 0x800n });
+  viewer.wordsPerLine = words;
+  viewer.rowH = 24 / words;
+  viewer.vp.clientHeight = 480;
+  for (let column = 0; column < words; column++) {
+    viewer.vp.scrollTop = 0;
+    viewer.revealRow(20 * words + column);
+    assert.equal(viewer.topRow(), words);
+    viewer.revealRow(column);
+    assert.equal(viewer.topRow(), 0);
+  }
+  viewer.selAnchor = viewer.selFocus = 10 * words + 1;
+  const address = viewer.rowAddress(viewer.selectedRow);
+  viewer.markedRow = -1;
+  viewer.pool = [];
+  viewer.rowsEl = { style: {} };
+  viewer.vp.classList = { toggle() {} };
+  viewer.setMode('asm');
+  assert.equal(viewer.rowAddress(viewer.selectedRow), address);
+  assert.equal(viewer.selectedRow - viewer.topRow(), 10);
+}
+
 console.log('Issue #4183 viewer hex navigation regression passed');

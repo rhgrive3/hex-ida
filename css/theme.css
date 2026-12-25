@@ -788,7 +788,7 @@
 :root.product-ui-ready.with-notes { --note-h: 0px; }
 .product-ui-ready .viewwrap { container: code-canvas / inline-size; }
 .branch-gutter {
-  position: absolute; width: 46px; left: 0; pointer-events: none; z-index: 1;
+  position: absolute; width: 46px; left: 0; pointer-events: none; z-index: var(--ui-z-branch);
   stroke: var(--ui-accent); stroke-width: 1.25; stroke-linejoin: round; fill: none;
 }
 .branch-gutter path:nth-child(2) { stroke: var(--syntax-reg); }
@@ -820,9 +820,9 @@
 @media (max-width: 899px) and (min-height: 481px) {
   :root.product-ui-ready.with-notes .mode-asm .rows > .row .c-note { display: none; }
 }
-.product-ui-ready .ui-file-map:not([hidden]) { position: relative; overflow: visible; z-index: 4; }
+.product-ui-ready .ui-file-map:not([hidden]) { position: relative; overflow: visible; z-index: var(--ui-z-file-map); }
 .product-ui-ready .ui-file-map[data-location]::after {
-  content: attr(data-location); position: absolute; z-index: 2; pointer-events: none;
+  content: attr(data-location); position: absolute; z-index: var(--ui-z-popover); pointer-events: none;
   top: calc(100% + 5px); left: clamp(8px, var(--map-x), 100% - 310px);
   max-width: 300px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
   background: #18213a; color: #fff; padding: 7px 10px; font: 13px var(--ui-mono); border-radius: 5px;

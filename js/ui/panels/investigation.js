@@ -718,13 +718,20 @@ export function showCandidates(app, goal) {
   return sheet;
 }
 
-export function showOverview(app, { onReport } = {}) {
+export function showOverview(app, options = {}) {
+  const { onReport, onPartialClose } = options;
   if (!app.store.get('fileInfo')) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return null; }
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
   const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   const controller = new AbortController();
-  const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), { onClose:() => controller.abort('overview-sheet-closed') });
+  let partialReport = null;
+  const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), {
+    onClose: () => {
+      controller.abort('overview-sheet-closed');
+      if (partialReport && app.autoReport === partialReport && isCurrentBinary()) onPartialClose?.();
+    },
+  });
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); }, {
     note:pick(
       '大きなファイルでは数分以上かかることがあります。閉じると止まります。',
@@ -747,6 +754,7 @@ export function showOverview(app, { onReport } = {}) {
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
     // REG-FINDING-TO-CODE: only a successful current run owns navigation.
     // A partial result must keep the continuation and its cancellation signal.
+    if (partial) partialReport = app.autoReport;
     if (!partial && onReport) {
       sheet.close();
       onReport();
@@ -766,8 +774,9 @@ export function showOverview(app, { onReport } = {}) {
           return;
         }
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+        partialReport = null;
         sheet.destroy();
-        showOverview(app, { onReport });
+        showOverview(app, options);
       },
     });
     const report = result.report;
@@ -875,7 +884,7 @@ export function showOverview(app, { onReport } = {}) {
     const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
     retryBtn.type = 'button';
     sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
-    retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app); });
+    retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app, options); });
     const rawMsg = String(error?.message || error);
     host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
   });

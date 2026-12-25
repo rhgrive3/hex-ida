@@ -205,7 +205,7 @@ export function renderGraph(nodes, edges, opts) {
     highlight(event, false);
     const meta = edgeMeta.get(event.target);
     if (!meta) return;
-    meta.path.style.strokeWidth = '';
+    meta.path.style.strokeWidth = String(meta.baseWidth);
     meta.halo.style.strokeWidth = String(meta.haloBase);
   };
   svg.addEventListener('pointerover', onEmphasize, sigOpts);

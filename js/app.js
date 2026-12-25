@@ -283,6 +283,25 @@ export async function ensureRecognitionState(app, options = {}) {
 }
 
 
+// One display line contains several independently addressable words in hex.
+// Preserve BigInt identities all the way through the localized counters.
+function displayLineCount(app, total) {
+  const words = app.viewer.wordsPerLine || 1;
+  const lines = typeof total === 'bigint' ? (total + BigInt(words - 1)) / BigInt(words) : Math.ceil(total / words);
+  if (app._statusPrefix && app._displayWords !== words) {
+    app.dom.stLeft.textContent = app._statusPrefix + t('status.rows', { n: lines.toLocaleString() });
+    app._displayWords = words;
+  }
+  return lines;
+}
+
+function rowStatusText(app, row, total) {
+  const lines = displayLineCount(app, total);
+  const words = app.viewer.wordsPerLine || 1;
+  const current = typeof row === 'bigint' ? row / BigInt(words) + 1n : Math.floor(row / words) + 1;
+  return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
+}
+
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
 
@@ -640,10 +659,7 @@ export class App {
         : this.viewer.totalRows;
       if (total) {
         const top = this.viewer.topRow();
-        const rowStatus = t('status.rowOf', {
-          cur: (typeof top === 'bigint' ? top + 1n : Number(top || 0) + 1).toLocaleString(),
-          total: total.toLocaleString(),
-        });
+        const rowStatus = rowStatusText(this, top, total);
         if (this._saveErrorActive) {
           const badge = t('status.saveFailed');
           this._saveErrorBadgeText = badge;
@@ -1199,7 +1215,7 @@ export class App {
         (this.store.get('canDisassemble') ? (arch || 'code') : (arch || t('status.data'))) + ' · ' +
         sizeText(region.size) + ' · ';
       this._displayWords = 0;
-      this.updateRowCount(totalDisplay);
+      displayLineCount(this, totalDisplay);
     }
     this.updateModeUI();
   }
@@ -1215,27 +1231,12 @@ export class App {
     this.dom.explain.disabled = mode !== 'asm';
   }
 
-  updateRowCount(total) {
-    const words = this.viewer.wordsPerLine || 1;
-    const lines = typeof total === 'bigint' ? (total + BigInt(words - 1)) / BigInt(words) : Math.ceil(total / words);
-    if (this._statusPrefix && this._displayWords !== words) {
-      this.dom.stLeft.textContent = this._statusPrefix + t('status.rows', { n: lines.toLocaleString() });
-      this._displayWords = words;
-    }
-    return lines;
-  }
-
   onTopChange(row, addr) {
     this.dom.addrCur.textContent = addr != null ? addrHex(addr) : '—';
     const total = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
       ? this.viewer.totalRowsBig
       : this.viewer.totalRows;
-    const lines = this.updateRowCount(total);
-    const words = this.viewer.wordsPerLine || 1;
-    const current = typeof row === 'bigint' ? row / BigInt(words) + 1n : Math.floor(row / words) + 1;
-    const rowStatus = total
-      ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() })
-      : '';
+    const rowStatus = rowStatusText(this, row, total);
     if (this._saveErrorActive) {
       const badge = t('status.saveFailed');
       this._saveErrorBadgeText = badge;

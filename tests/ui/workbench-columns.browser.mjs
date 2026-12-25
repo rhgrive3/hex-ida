@@ -146,6 +146,36 @@ async function findings() {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
     });
+    if (width >= 900) await check('REG-FINDING-TO-CODE: a retry keeps its callbacks and closing partial results refreshes the list once', async () => {
+      await page.evaluate(async () => {
+        const { investigationServiceFor } = await import('/js/analysis/investigation-service.js');
+        const app = window.__app;
+        const service = investigationServiceFor(app);
+        const report = app.autoReport.report;
+        let attempt = 0;
+        window.reportEvents = [];
+        service.overview = async () => {
+          if (++attempt === 1) throw new Error('test-interrupted');
+          return { report, context: { region: app.codeRegion() }, completeness: { complete: attempt > 2 } };
+        };
+        window.startScan = () => app.openOverview({
+          onReport: () => window.reportEvents.push('complete'),
+          onPartialClose: () => window.reportEvents.push('partial'),
+        });
+        window.startScan();
+      });
+      const sheet = page.locator('#overlays .sheet:not(.parked)');
+      await sheet.getByRole('button', { name: '再試行' }).click();
+      await sheet.filter({ hasText: '解析結果は一部のみです' }).waitFor();
+      assert.deepEqual(await page.evaluate(() => window.reportEvents), []);
+      await sheet.locator('.sheet-done').click();
+      await page.waitForFunction(() => window.reportEvents.length === 1);
+      await page.evaluate(() => window.startScan());
+      await page.waitForFunction(() => window.reportEvents.length === 2);
+      assert.deepEqual(await page.evaluate(() => window.reportEvents), ['partial', 'complete']);
+      assert.equal(await sheet.count(), 0);
+      assert.deepEqual(errors, []);
+    });
     await close();
   }
 }

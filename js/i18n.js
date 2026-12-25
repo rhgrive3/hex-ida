@@ -279,7 +279,7 @@ const STRINGS = {
     /* ── 設定 ── */
     'settings.title': '設定',
     'settings.group.explain': '解説の表示',
-    'settings.explainOn': '各行に意味を表示する',
+    'settings.explainOn': '命令の解説を表示',
     'settings.explainOnSub': '選択した命令の意味を表示します',
     'settings.noteStyle': '説明の書き方',
     'settings.note.ja': '日本語',
@@ -687,7 +687,7 @@ const STRINGS = {
 
     'settings.title': 'Settings',
     'settings.group.explain': 'EXPLANATIONS',
-    'settings.explainOn': 'Explain every line',
+    'settings.explainOn': 'Show instruction explanations',
     'settings.explainOnSub': 'Shows an explanation of the selected instruction',
     'settings.noteStyle': 'Style',
     'settings.note.ja': 'Words',

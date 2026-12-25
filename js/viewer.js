@@ -420,7 +420,8 @@ export class CodeViewer {
       && toRowBig(sel) >= toRowBig(top)
       && toRowBig(sel) < toRowBig(top) + BigInt(visible);
     const visibleAnchor = selVisible ? selectedAddr : (this.topAddress() ?? selectedAddr);
-    const anchorOffsetRows = selVisible ? Number(toRowBig(sel) - toRowBig(top)) : 0;
+    // REG-HEX-WORDS: keep the visual offset when changing the line width.
+    const anchorLine = selVisible ? Math.floor(Number(toRowBig(sel) - toRowBig(top)) / (this.wordsPerLine || 1)) : 0;
     let anchor = visibleAnchor;
     const leavingVariableAsm = previousMode === 'asm' && this.isVariableAsm();
     if (previousMode === 'hex' && mode === 'asm' && this.modeAddressAnchor != null && visibleAnchor != null) {
@@ -439,6 +440,7 @@ export class CodeViewer {
     this.variableNavigation++;
     this.mode = mode;
     this._applyRowHeight();
+    const anchorOffsetRows = anchorLine * (this.wordsPerLine || 1);
     this.vp.classList.toggle('mode-asm', mode === 'asm');
     this.vp.classList.toggle('mode-hex', mode === 'hex');
     for (const el of this.pool) { el._hex = null; el._ops = null; el._mn = null; el._note = null; }
@@ -1084,6 +1086,16 @@ export class CodeViewer {
     if (!this.totalRows) return;
     row = this.clampRow(row);
     const top = this.topRow(), visible = this.visibleRows();
+    const words = this.wordsPerLine || 1;
+    if (words > 1) {
+      // REG-HEX-WORDS: moving from word 76 to 80 in a 20-line dump must
+      // scroll by one whole line, even when the last line is only partly visible.
+      const full = Math.max(words, Math.floor(visible / words) * words);
+      const start = this._rowPlus(row, -Number(toRowBig(row) % BigInt(words)));
+      if (start < top) this.goToRow(start, 'top');
+      else if (this._rowPlus(start, words) > this._rowPlus(top, full)) this.goToRow(this._rowPlus(start, words - full), 'top');
+      return;
+    }
     if (row <= top) this.goToRow(row, 'top');
     else if (row >= this._rowPlus(top, visible - 1)) this.goToRow(this.clampRow(visible <= 1 ? row : this._rowPlus(row, 2 - visible)), 'top');
   }
@@ -1267,7 +1279,7 @@ export class CodeViewer {
     const visible=Math.max(1,Math.floor(vpH/rowH));
 
     if(!this.region||!this.totalRows){
-      if(this.branches) this.branches.style.display='none';
+      if(this.branches) this._drawBranches(0, null);
       this._showInstruction(null);
       if(this.region&&this.isVariableAsm()&&this.variablePending){
         const skeletonCount=Math.max(1,Math.min(24,visible));
@@ -1421,7 +1433,10 @@ export class CodeViewer {
   // The path coordinates use the same virtual offsets as the row pool.
   _drawBranches(count, arch) {
     if (!count || !this.rowsEl.ownerDocument) {
-      if (this.branches) this.branches.style.display = 'none';
+      if (this.branches && this.branches.style.display !== 'none') {
+        this.branches.style.display = 'none';
+        for (const row of this.pool) row._a.classList.remove('jump-entry');
+      }
       return;
     }
     const doc = this.rowsEl.ownerDocument;
