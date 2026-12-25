@@ -3,15 +3,18 @@ import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { address, lexical, ordered, resolveSites, sortedWords } from './auto-structure-wasm.js';
 
-// Every packet is a private, single-use allocation. Copy the result back
-// into it before releasing scratch, retaining only the requested prefix.
+// Full packets are private, single-use allocations and may be reused.
+// REG-AUTO-TREE-PREFIX: 17 object-context views can have an odd number
+// of trailing function handles. Return the exact header buffer so its
+// Float64 scores remain readable (tests/wasm-auto-tree.test.mjs).
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return requireAutoBatch('auto_tree.' + op, 'hex_auto_tree', input.byteLength, (run, memory, ptr) => {
     const data = new Uint32Array(memory, ptr, input.length);
     data.set(input);
     if (run(ptr, input.byteLength, op, n, m, flags) !== 0) return null;
-    input.set(data.subarray(0, length));
-    return input.subarray(0, length);
+    if (length !== input.length) return data.slice(0, length);
+    input.set(data);
+    return input;
   });
 }
 
