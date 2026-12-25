@@ -792,6 +792,7 @@
   text-underline-offset: 2px;
 }
 .rows .row .tok-target:hover { text-decoration-style: solid; }
+.product-ui-ready .rows .row .tok-label { color: var(--syntax-flow); text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
 
 .product-ui-ready .ui-delta-strip {
   display: flex;

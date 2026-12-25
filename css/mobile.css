@@ -605,7 +605,7 @@
 @media (max-width: 599px) {
   .product-ui-ready .ui-code-route .mode-asm-head,
   .product-ui-ready .ui-code-route .mode-asm .rows > .row {
-    --addr-w: 10ch;
+    --addr-w: calc(1ch * max(var(--addr-digits, 10), 4) + 1ch);
     --mn-w: 5.5ch;
     letter-spacing: normal;
     column-gap: 6px;

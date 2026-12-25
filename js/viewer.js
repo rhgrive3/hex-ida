@@ -390,6 +390,12 @@ export class CodeViewer {
       this._regionBranchTargetsRegion = region || null;
       this._regionBranchTargetsGen = backendGen;
     }
+    // The address column is as wide as the longest address of this region, so
+    // the branch arrows end next to the addresses they point at.
+    if (region) {
+      const last = BigInt(region.vmAddr ?? 0) + BigInt(region.size ?? 0);
+      this.vp.closest?.('.app')?.style?.setProperty('--addr-digits', String(last.toString(16).length));
+    }
     this.lastTopRow = -1;
     this.vp.scrollTop = 0;
     if (!!this._notesLayout !== this._notesLayoutFor()) {
@@ -1252,10 +1258,10 @@ export class CodeViewer {
   // REG-UI-READ-SELECTION (tests/ui/design-refresh.browser.mjs): on a
   // 320px phone the stp operand and note run past the fixed row. Reuse
   // the painted strings without measuring rows or changing scroll offsets.
-  _showInstruction(row) {
+  _showInstruction(row, noteShown = false) {
     const detail = this.instructionDetail;
     if (!detail) return;
-    if (!row || !row._mn || row._mn === '…') {
+    if (!row || !row._mn || row._mn === '…' || noteShown) {
       if (!detail.hidden) detail.hidden = true;
       return;
     }
@@ -1271,7 +1277,8 @@ export class CodeViewer {
     // Read all layout metrics BEFORE any DOM writes to avoid layout thrash.
     const rowH=Number.isFinite(this.rowH)&&this.rowH>0?this.rowH:24;
     const rawVpH=Number(this.vp.clientHeight);
-    const showBranches=this.mode==='asm' && this.vp.clientWidth>=580;
+    const canvasWidth=this.vp.clientWidth;
+    const showBranches=this.mode==='asm' && canvasWidth>=580;
     const vpH=Number.isFinite(rawVpH)&&rawVpH>0?rawVpH:0;
     const rawScrollTop=Number(this.vp.scrollTop);
     const scrollTop=Number.isFinite(rawScrollTop)?Math.max(0,rawScrollTop):0;
@@ -1325,7 +1332,10 @@ export class CodeViewer {
     if (this.instructionDetail) {
       const selected = this.selectedRow;
       const inWindow = this.mode === 'asm' && selected >= startRow && selected < endRow;
-      this._showInstruction(inWindow ? this.pool[Number(toRowBig(selected) - toRowBig(startRow))] : null);
+      // From 890px (see code-canvas in theme.css) the selected row itself shows
+      // its whole explanation, so a second copy below would only repeat it.
+      this._showInstruction(inWindow ? this.pool[Number(toRowBig(selected) - toRowBig(startRow))] : null,
+        this._notesLayout && canvasWidth >= 890);
     }
     for(let i=rowCount;i<this.pool.length;i++) if(this.pool[i].style.display!=='none')this.pool[i].style.display='none';
     const localTop=Math.max(0,this.baseRow+Math.floor(scrollTop/rowH));
@@ -1425,7 +1435,7 @@ export class CodeViewer {
     if(patch)cls+=' patched'+(patch.first?' patched-first':'');
     if(address!=null&&this.bookmarks?.has?.(address))cls+=' bookmarked';
     if((userComment||inlineFn)&&this.mode==='asm')cls+=' has-comment';
-    if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(!sameRow(this._selLo,this._selHi)){if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
+    if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(sameRow(this._selLo,this._selHi))cls+=' sel-one';else{if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
   }
 
   // REG-CODE-BRANCH: draw only decoded direct jumps between displayed
@@ -1451,7 +1461,7 @@ export class CodeViewer {
     const first = this.pool[0]?._top || 0;
     const height = count * this.rowH;
     const lanes = [];
-    const paths = ['', '', ''];
+    const paths = ['', '', '', ''];
     const targets = new Set();
     for (let i = 0; i < count; i++) {
       const el = this.pool[i];
@@ -1471,10 +1481,14 @@ export class CodeViewer {
       lanes[lane].push([low, high]);
       const x = 31 - lane * 6, dir = Math.sign(delta);
       const active = sameRow(this.selectedRow, dest) || sameRow(this.selectedRow, el._row);
-      const index = active ? 2 : dir < 0 ? 1 : 0;
+      // Like IDA: a jump that always happens is solid, a conditional one dashed.
+      const index = active ? 3 : dir < 0 ? 2 : /^(?:b|jmpq?)$/i.test(el._mn) ? 0 : 1;
       paths[index] += 'M43 ' + y + 'H' + (x+3) + 'q-3 0 -3 ' + 3*dir + 'V' + (end-3*dir);
-      if (j >= 0 && j < count) paths[index] += 'q0 ' + 3*dir + ' 3 ' + 3*dir + 'H42m-4 -4 4 4 -4 4';
-      else paths[index] += 'V' + end;
+      if (j >= 0 && j < count) {
+        paths[index] += 'q0 ' + 3*dir + ' 3 ' + 3*dir + 'H41';
+        // The head stays solid when its line is dashed.
+        paths[index === 1 ? 0 : index] += 'M38 ' + (end-4) + 'l4 4 -4 4';
+      } else paths[index] += 'V' + end;
     }
     for (let i = 0; i < count; i++) this.pool[i]._a.classList.toggle('jump-entry', targets.has(i));
     layer.style.display = '';
@@ -1487,13 +1501,25 @@ export class CodeViewer {
     });
   }
 
+  _targetLabel(address, name, called) {
+    if (name) return prettyName(name) || name;
+    let target;
+    try { target = BigInt(address); } catch { return ''; }
+    const hex = target.toString(16).toUpperCase();
+    return (called || (this.symbols?.functionCount > 0 && this.symbols.isFunctionStart(target)) ? 'sub_' : 'loc_') + hex;
+  }
+
   _setOps(el,str,mn='') {
     const isTargetMn=!!mn&&TARGET_MN_RE.test(mn);
-    if(el._ops===str&&el._opsTarget===isTargetMn){
+    const isJump=isTargetMn&&!/^adrp?$/i.test(mn);
+    // The label depends on the known functions, so a row painted before they
+    // were found is repainted once their number changes.
+    const labels=isJump?this.symbols?.functionCount||0:0;
+    if(el._ops===str&&el._opsTarget===isTargetMn&&el._opsLabels===labels){
       if(el._opsHlReg!==this.highlightedReg)this._applyRegHighlightToRow(el,this.highlightedReg);
       return;
     }
-    el._ops=str;el._opsTarget=isTargetMn;el._opsHlReg=this.highlightedReg;const target=el._o;if(!str){target.textContent='';return;}
+    el._ops=str;el._opsTarget=isTargetMn;el._opsLabels=labels;el._opsHlReg=this.highlightedReg;const target=el._o;if(!str){target.textContent='';return;}
     OPS_TOK_RE.lastIndex=0;let m=OPS_TOK_RE.exec(str);if(!m){target.textContent=str;return;}
     const container=typeof document.createDocumentFragment==='function'?document.createDocumentFragment():target;
     if(container===target)target.textContent='';
@@ -1510,10 +1536,14 @@ export class CodeViewer {
           s.dataset.targetAddr=rawAddr;
           try{const symName=this.symbols?.nameAt?.(BigInt(rawAddr))||'';if(symName)s.title=symName;}catch { recordFallback('viewer:catch_L1035'); }
         }
-        s.textContent=m[1];
-        // Show the target's name next to its address ("bl #0x10d80 strlen").
+        // A jump reads as the name of its destination, as in the function list:
+        // "bl strlen", "bl sub_275C", "b.eq loc_834". The address stays in the title.
+        const label=isTarget&&isJump?this._targetLabel(s.dataset.targetAddr,s.title,/^(?:bl|call)/i.test(mn)):'';
+        if(label){s.classList.add('tok-label');s.title='0x'+addrText(BigInt(s.dataset.targetAddr),1);s.textContent=label;}
+        else s.textContent=m[1];
+        // Show the target's name next to its address ("adrp x0, #0x10d80 name").
         // It used to be only a hover title, which a touch screen never shows.
-        if(isTarget&&s.title){const n=document.createElement('span');n.className='tok-target-name';n.textContent=' '+s.title;s.appendChild(n);}
+        if(!label&&isTarget&&s.title){const n=document.createElement('span');n.className='tok-target-name';n.textContent=' '+s.title;s.appendChild(n);}
       }else{
         const reg=m[2].toLowerCase();
         s.className=this.highlightedReg&&this.highlightedReg===reg?'tok-reg tok-hit':'tok-reg';

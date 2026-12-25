@@ -789,15 +789,18 @@
 .product-ui-ready .viewwrap { container: code-canvas / inline-size; }
 .branch-gutter {
   position: absolute; width: 46px; left: 0; pointer-events: none; z-index: var(--ui-z-branch);
-  stroke: var(--ui-accent); stroke-width: 1.25; stroke-linejoin: round; fill: none;
+  stroke: var(--ui-accent); stroke-width: 1.5; stroke-linejoin: round; fill: none;
 }
-.branch-gutter path:nth-child(2) { stroke: var(--syntax-reg); }
+/* Solid: always taken. Dashed: taken on a condition. Upward jumps are loops. */
+.branch-gutter path:nth-child(2) { stroke-dasharray: 4 3; }
+.branch-gutter path:nth-child(3) { stroke: var(--syntax-num); }
 .branch-gutter path:last-child { stroke: var(--syntax-flow); stroke-width: 2; }
 @container code-canvas (min-width: 580px) {
   .product-ui-ready .ui-code-route .mode-asm .rows > .row { padding-left: 49px; }
 }
 @container code-canvas (max-width: 579px) { .branch-gutter { display: none; } }
 @media (min-width: 600px) {
+  .product-ui-ready .app.ui-code-route { --addr-w: calc(1ch * max(var(--addr-digits, 10), 5) + 1ch); }
   .product-ui-ready .ui-code-route .mode-asm-head { padding-left: 49px; }
   .product-ui-ready .ui-code-route .mode-asm-head .c-addr { text-align: right; }
   :root.product-ui-ready.with-notes .ui-code-route .mode-asm .rows > .row {
@@ -812,6 +815,13 @@
     padding: 0 22px 0 14px; color: var(--syntax-muted);
   }
   :root.product-ui-ready.with-notes .ui-code-route .mode-asm .row.sel .c-note { color: var(--ui-text); }
+  /* The selected explanation is read in place: it unfolds when it is longer
+     than its column, so the wide layout needs no second copy below. */
+  :root.product-ui-ready.with-notes .ui-code-route .mode-asm .row.sel-one { z-index: 2; overflow: visible; contain: layout; }
+  :root.product-ui-ready.with-notes .ui-code-route .mode-asm .row.sel-one .c-note {
+    align-self: start; white-space: normal; overflow: visible; background: var(--ui-accent-soft);
+    margin-right: -26px; padding-right: 48px; border-radius: 0 0 0 4px;
+  }
   .product-ui-ready .ui-code-route > .colhead.mode-asm-head { position: relative; }
   :root.with-notes .ui-code-route .mode-asm-head::after {
     content: attr(data-notes); position: absolute; right: 28px; font: 12px var(--ui-sans);
@@ -819,6 +829,9 @@
 }
 @media (max-width: 899px) and (min-height: 481px) {
   :root.product-ui-ready.with-notes .mode-asm .rows > .row .c-note { display: none; }
+  /* The note is hidden here, so its column goes to the operands. */
+  :root.product-ui-ready.with-notes .app.ui-code-route .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--mn-w) minmax(0,1fr); }
+  :root.product-ui-ready.with-notes .app.ui-code-route.wide .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0,1fr); }
 }
 .product-ui-ready .ui-file-map:not([hidden]) { position: relative; overflow: visible; z-index: var(--ui-z-file-map); }
 .product-ui-ready .ui-file-map[data-location]::after {
