@@ -59,7 +59,12 @@ function* parseObjc(o,reader) {
   const seen=new Map();
   const size=words.byteLength+PAGE*SLOTS;
   let owner, categoryName, members, started=false, stats;
-  const cache=reader ? new Uint8Array(PAGE*SLOTS) : null;
+  // REG-OBJC-RANGE. A parser slot miss often requests an immutable page
+  // just evicted by the native round-robin cache. Keep at most 8 MiB of
+  // owned pages for this parse. A cache hit needs no reader callback and
+  // can stay in the same scratch lease. Never retain a view into Wasm.
+  const recent=reader ? new Map() : null, slots=[];
+  const pageLimit=reader ? Math.min(512,Math.floor(reader.maxCachedBytes/PAGE)) : 0;
   // The arena belongs to a single synchronous step. Snapshot the parser
   // header at a miss and release scratch before consulting the file reader.
   while (true) {
@@ -83,17 +88,21 @@ function* parseObjc(o,reader) {
         return value;
       };
       data.set(words);
-      if (cache) pages.set(cache);
+      for (let i=0; i<slots.length; ++i) if (slots[i]) pages.set(slots[i],i*PAGE);
       let step=parse(ptr,size,n,started ? op+1 : op,0);
       while (step) {
         if (step===1) {
           const offset=PAGE*(data[36]+(reader ? data[49]*2**32 : 0));
           if (offset>=length || data[37]>=SLOTS) return null;
           if (reader) {
-            words.set(data.subarray(0,header));
-            return {offset,slot:data[37]};
-          }
-          pages.set(bytes.subarray(offset,offset+PAGE),data[37]*PAGE);
+            const hit=recent.get(offset);
+            if (!hit) {
+              words.set(data.subarray(0,header));
+              return {offset,slot:data[37]};
+            }
+            slots[data[37]]=hit;
+            pages.set(hit,data[37]*PAGE);
+          } else pages.set(bytes.subarray(offset,offset+PAGE),data[37]*PAGE);
         } else if (step===2) {
           const kind=data[34], addr=values[13], name=string(40);
           let known;
@@ -131,7 +140,12 @@ function* parseObjc(o,reader) {
     started=true;
     const chunk=yield reader.read(result.offset,Math.min(PAGE,length-result.offset),
       {signal:o.signal,budget:o.budget});
-    cache.set(chunk,result.slot*PAGE);
+    const owned=new Uint8Array(chunk);
+    slots[result.slot]=owned;
+    if (pageLimit>0) {
+      if (recent.size>=pageLimit) recent.delete(recent.keys().next().value);
+      recent.set(result.offset,owned);
+    }
   }
   return {classes:[...classes.values()],methodsByIMP,classSymbols,ivarSymbols,
     completeness:stats[2]?'partial':'complete',truncated:!!stats[2],

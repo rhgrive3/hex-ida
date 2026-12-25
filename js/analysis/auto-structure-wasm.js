@@ -992,6 +992,14 @@ function bands(regions) {
 
 function region(regions,addr,ordered=true) {
   if (!regions.length || addr<0n || addr>0xffffffffffffffffn) return null;
+  // REG-AUTO-RANGES. Reuse region ordinals emitted for standard
+  // function starts. Non-starts and other providers still use command 30.
+  const page=this.rangeRegions;
+  if (!ordered && page?.bounds===regions && getEngineMode()!=='js') {
+    const index=page.exact.get(addr);
+    const code=index==null ? 0 : page.codes[index];
+    if (code) return code===1 ? null : regions[code-2] ?? null;
+  }
   if (this.regionSource!==regions) {
     this.regionData=bands(regions);
     this.regionSource=regions;
@@ -1173,6 +1181,12 @@ function rangePage(program, nodes, first, count) {
   input.set(rows.subarray(first*10,(first+count)*10),2);
   input.set(data,2+10*count);
   const out = call(input,30,count,bounds.length,2,2+10*count);
+  if (this.rangeRegions?.bounds!==bounds || this.rangeRegions?.funcs!==sym.funcs) {
+    this.rangeRegions={bounds,funcs:sym.funcs,exact:sym[nativeIndex].exactRows(sym.funcs),
+      codes:new Uint32Array(sym.funcs.length)};
+  }
+  const {codes}=this.rangeRegions;
+  for (let i=0;i<count;++i) codes[first+i]=1+out[10+10*i];
   return i => ({
     end:values[(first+i)*5+1],
     region:bounds[out[10+10*i]-1]?.region || program.region,
