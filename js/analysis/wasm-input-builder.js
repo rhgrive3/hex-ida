@@ -71,6 +71,36 @@ function resolvePointerFormat(...candidates) {
   return null;
 }
 
+function manualExecutableRegions(regions,override) {
+  const execRegions = regions.filter((r) => {
+    if (!r || r.exec !== true || r.zerofill === true) return false;
+    const sz = toBigIntOrNull(r.size);
+    return sz != null && sz > 0n;
+  });
+
+  let textLo = null;
+  let textHi = null;
+  for (const r of execRegions) {
+    const vm = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
+    const sz = toBigIntOrNull(r.size);
+    if (vm == null || vm < 0n || vm > U64_MAX || sz == null || sz <= 0n) continue;
+    const rawHi = vm + sz;
+    const hi = rawHi > U64_MAX ? U64_MAX : rawHi;
+    if (textLo == null || vm < textLo) textLo = vm;
+    if (textHi == null || hi > textHi) textHi = hi;
+  }
+
+  const defaultExec = execRegions.find((r) => r.section === '__text' || r.section === '.text') || execRegions[0];
+  let primaryExec = null;
+  if (override && override.exec === true && !override.zerofill && (toBigIntOrNull(override.size) ?? 0n) > 0n) {
+    primaryExec = override;
+  } else {
+    primaryExec = defaultExec || (override && !override.zerofill ? override : null);
+  }
+
+  return {defaultExec,primaryExec,textLo,textHi};
+}
+
 function sectionNamesOf(region) {
   let seg = typeof region?.segment === 'string' ? region.segment : '';
   let sec = typeof region?.section === 'string' ? region.section : '';
@@ -230,7 +260,7 @@ function collectApisByFunc(program, symbols) {
  * Build WASM structural analysis inputs from `app` and optional overrides.
  *
  * @param {object} app
- * @param {{autoWasm?: boolean, reader?: RangeReader, rttiOnly?: boolean, fileBackedOnly?: boolean, signal?: AbortSignal, region?: any, program?: any, symbols?: any, pointerFormat?: any}} [opts]
+ * @param {{captureFileProjection?: boolean, autoWasm?: boolean, reader?: RangeReader, rttiOnly?: boolean, fileBackedOnly?: boolean, signal?: AbortSignal, region?: any, program?: any, symbols?: any, pointerFormat?: any}} [opts]
  * @returns {Promise<{
  *   image: object | null,
  *   dataSections: Array<{ name: string, bytes: Uint8Array, va: bigint | null, scanVtables?: boolean }> | null,
@@ -243,6 +273,8 @@ function collectApisByFunc(program, symbols) {
  *   architecture: string | null,
  *   pointerFormat: number | null,
  *   dataSectionsTruncated: boolean,
+ *   fileProjection?: { architecture:string|null, codeBytes:Uint8Array, textVa:bigint,
+ *     dataSections:Array<{name:string, bytes:Uint8Array, va:bigint|null}>|null }|null,
  * }>}
  */
 export async function buildWasmAnalysisInputs(app, opts = {}) {
@@ -282,32 +314,9 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   const rawRegions = app?.store?.get?.('regions');
   const regions = Array.isArray(rawRegions) ? rawRegions : [];
 
-  const execRegions = regions.filter((r) => {
-    if (!r || r.exec !== true || r.zerofill === true) return false;
-    const sz = toBigIntOrNull(r.size);
-    return sz != null && sz > 0n;
-  });
-
-  let textLo = null;
-  let textHi = null;
-  for (const r of execRegions) {
-    const vm = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
-    const sz = toBigIntOrNull(r.size);
-    if (vm == null || vm < 0n || vm > U64_MAX || sz == null || sz <= 0n) continue;
-    const rawHi = vm + sz;
-    const hi = rawHi > U64_MAX ? U64_MAX : rawHi;
-    if (textLo == null || vm < textLo) textLo = vm;
-    if (textHi == null || hi > textHi) textHi = hi;
-  }
-
-  let primaryExec = null;
-  if (o.region && o.region.exec === true && !o.region.zerofill && (toBigIntOrNull(o.region.size) ?? 0n) > 0n) {
-    primaryExec = o.region;
-  } else {
-    primaryExec = execRegions.find((r) => r.section === '__text' || r.section === '.text')
-      || execRegions[0]
-      || (o.region && !o.region.zerofill ? o.region : null);
-  }
+  let {defaultExec,primaryExec,textLo,textHi} = o.autoWasm
+    ? (await import('./auto-structure-wasm.js')).executableRegions(regions,o.region,toBigIntOrNull)
+    : manualExecutableRegions(regions,o.region);
 
   const primaryVm = toBigIntOrNull(primaryExec?.vmAddr ?? primaryExec?.address ?? primaryExec?.va);
   const primarySz = toBigIntOrNull(primaryExec?.size);
@@ -355,7 +364,15 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   }
 
   let ownedReader = null;
-  const activeReader = callerReader || (toSafeNonNegInt(file?.size) != null ? (ownedReader = RangeReader.fromBlob(file)) : null);
+  // REG-INPUT-BULK. The overview streams code and adjacent data from
+  // an immutable Blob. A 32 MiB section otherwise queues 512 Blob slices.
+  // Bound cached pages independently of the section staging budget. Keep
+  // caller-provided readers and sparse metadata-only requests untouched.
+  const bulk = o.autoWasm && !rttiOnly && typeof Blob !== 'undefined' && file instanceof Blob &&
+    file.size >= 1024 * 1024 && !callerReader;
+  const readerOptions = bulk ? {pageSize: 1024 * 1024, maxCachedBytes: 4 * 1024 * 1024} : {};
+  const activeReader = callerReader || (toSafeNonNegInt(file?.size) != null
+    ? (ownedReader = RangeReader.fromBlob(file,readerOptions)) : null);
   try {
   const fileSizeBig = toBigIntOrNull(callerReader ? callerReader.size : file?.size) ?? 0n;
   const sliceOffsetBig = toBigIntOrNull(slice?.offset ?? sliceInfo?.sliceOffset) ?? 0n;
@@ -376,16 +393,32 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       (!fileBackedOnly || liesInSelectedSlice(foff, sz));
   });
 
+  // REG-OVERVIEW-RAW (investigation-numeric-leads.test.mjs): a second
+  // read of the same 32 MiB text window is avoidable. App overrides,
+  // __stubs instead of .text, and sections crossing the selected slice
+  // cannot supply evidence to the file-only threshold scan.
+  const boundRegion = r => liesInSelectedSlice(toBigIntOrNull(r.fileOffset ?? r.foff),toBigIntOrNull(r.size));
+  let rawSections = o.captureFileProjection && !rttiOnly && !fileBackedOnly &&
+    !image && !codeBytes && !dataSections && !o.reader && primaryExec === defaultExec &&
+    primaryVm != null && fileBackedRegions.includes(primaryExec) && boundRegion(primaryExec) ? [] : null;
+
   if ((!image || (rttiOnly && !dataSections)) && fileBackedRegions.length > 0 && sliceSizeBig > 0n) {
+    const sectionsToRead = fileBackedRegions.map(region => ({region,...sectionNamesOf(region)}));
+    const policies = o.autoWasm
+      ? (await import('./auto-structure-wasm.js')).sectionPolicies(sectionsToRead,fileBackedOnly,rttiOnly)
+      : null;
     if (!rttiOnly && sliceSizeBig <= BigInt(WHOLE_SLICE_LIMIT)) {
       const sliceStart = toSafeNonNegInt(sliceOffsetBig);
       const sliceLen = toSafeNonNegInt(sliceSizeBig);
       if (sliceStart != null && sliceLen != null && sliceLen > 0) {
         const sliceBytes = await readBlobSlice(file, sliceStart, sliceLen, signal, activeReader);
         if (sliceBytes && sliceBytes.length > 0 && !signal?.aborted) {
+          if (sliceBytes.length !== sliceLen) rawSections = null;
           const sections = [];
           const builtDataSections = [];
-          for (const r of fileBackedRegions) {
+          for (const [i,{region:r,seg,sec,displayName}] of sectionsToRead.entries()) {
+            const data = policies ? policies[i] & 8 : isConstOrVtableDataSection(seg,sec) &&
+              (!fileBackedOnly || r.write !== true);
             const absOff = toBigIntOrNull(r.fileOffset ?? r.foff);
             const szBig = toBigIntOrNull(r.size);
             if (absOff == null || szBig == null || absOff < sliceOffsetBig) continue;
@@ -393,14 +426,12 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             const byteLen = toSafeNonNegInt(szBig);
             if (relOff == null || byteLen == null || byteLen <= 0) continue;
             if (relOff + byteLen > sliceBytes.length) {
-              const { seg, sec } = sectionNamesOf(r);
-              if (isConstOrVtableDataSection(seg, sec) && byteLen >= 16 && (!fileBackedOnly || r.write !== true)) {
+              if (data && byteLen >= 16) {
                 dataSectionsTruncated = true;
               }
               continue;
             }
 
-            const { seg, sec, displayName } = sectionNamesOf(r);
             const vmAddr = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
             sections.push({
               segment: seg,
@@ -414,7 +445,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
               fileSize: byteLen,
             });
 
-            if (isConstOrVtableDataSection(seg, sec) && byteLen >= 16 && (!fileBackedOnly || r.write !== true)) {
+            if (data && byteLen >= 16) {
               const cappedLen = Math.min(byteLen, MAX_SECTION_BYTES);
               if (cappedLen < byteLen) dataSectionsTruncated = true;
               builtDataSections.push({
@@ -422,6 +453,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
                 bytes: sliceBytes.subarray(relOff, relOff + cappedLen),
                 va: vmAddr,
               });
+              if (rawSections && r.write !== true && boundRegion(r)) rawSections.push(builtDataSections.at(-1));
             }
           }
 
@@ -454,10 +486,10 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     } else {
       // Large slices and RTTI-only requests read only relevant metadata/const/vtable sections.
       let candidates = [];
-      for (const r of fileBackedRegions) {
-        const { seg, sec, displayName } = sectionNamesOf(r);
-        const priority = sectionPackPriority(seg, sec);
-        if (priority < 0 || (fileBackedOnly && r.write === true) || (rttiOnly && (sec.startsWith('__objc_') || sec.startsWith('__swift5_')))) continue;
+      for (const [i,{region:r,seg,sec,displayName}] of sectionsToRead.entries()) {
+        const priority = policies ? (policies[i] & 7)-1 : sectionPackPriority(seg,sec);
+        if (priority < 0 || (!policies && ((fileBackedOnly && r.write === true) ||
+            (rttiOnly && (sec.startsWith('__objc_') || sec.startsWith('__swift5_')))))) continue;
         const absOff = toSafeNonNegInt(toBigIntOrNull(r.fileOffset ?? r.foff));
         const rawLen = toSafeNonNegInt(toBigIntOrNull(r.size));
         if (absOff == null || rawLen == null || rawLen <= 0) continue;
@@ -465,6 +497,8 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
         if (readLen < rawLen) dataSectionsTruncated = true;
         candidates.push({
           priority,
+          data:policies ? policies[i] & 8 : isConstOrVtableDataSection(seg,sec),
+          raw:rawSections && r.write !== true && boundRegion(r),
           seg,
           sec,
           displayName,
@@ -485,7 +519,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       for (const item of candidates) {
         if (signal?.aborted) { dataSectionsTruncated = true; break; }
         const remaining = MAX_TOTAL_IMAGE_BYTES - totalBytes;
-        if (remaining <= 0) { dataSectionsTruncated = true; break; }
+        if (remaining <= 0) { dataSectionsTruncated = true; rawSections = null; break; }
         const want = Math.min(item.readLen, remaining);
         if (want <= 0) continue;
         const chunk = await readBlobSlice(file, item.absOff, want, signal, activeReader);
@@ -494,7 +528,9 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
           loaded.length = 0;
           break;
         }
-        if (!chunk || chunk.length < item.readLen) dataSectionsTruncated = true;
+        // A writable section can displace a later read-only section at
+        // the packing limit. Rebuild with the narrower filter in that case.
+        if (!chunk || chunk.length < item.readLen) { dataSectionsTruncated = true; rawSections = null; }
         if (!chunk || chunk.length === 0) continue;
         loaded.push({ ...item, chunk, packedOff: totalBytes });
         totalBytes += chunk.length;
@@ -522,12 +558,13 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             size: len,
             fileSize: len,
           });
-          if (isConstOrVtableDataSection(item.seg, item.sec) && len >= 16) {
+          if (item.data && len >= 16) {
             builtDataSections.push({
               name: item.displayName || item.sec,
               bytes: packed.subarray(item.packedOff, item.packedOff + len),
               va: item.vmAddr,
             });
+            if (item.raw) rawSections?.push(builtDataSections.at(-1));
           }
         }
         loaded.length = 0;
@@ -564,7 +601,12 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     recordFallback('wasm_input_builder:data-sections-truncated');
   }
 
+  const fileProjection = rawSections && image && codeBytes && !signal?.aborted &&
+    codeBytes.length === Math.min(Number(primarySz),MAX_CODE_BYTES)
+    ? { architecture, codeBytes, textVa:primaryVm, dataSections:rawSections.length ? rawSections : null }
+    : null;
   return {
+    ...(o.captureFileProjection ? { fileProjection } : {}),
     image,
     dataSections,
     codeBytes,

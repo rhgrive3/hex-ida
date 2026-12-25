@@ -850,10 +850,156 @@ bool window(U* data,U i,U mode,U cohort,U falls) {
     default: return false;
   }
 }
+
+// REG-STAGE1-OWNERS (tests/wasm-parallel-stage1.test.mjs). A backward
+// edge across a function boundary is not a loop, even with an unaligned
+// boundary or with source/target in different scan blocks. The wire has
+// chunk start / previous range, sorted function offsets, then four words
+// per edge (source, target, range start, range end). Range ends round up
+// relative to the chunk, but membership uses the original byte offset.
+int32_t loop_owners(U* p,U bytes,U n,U functions,U end) {
+  if (!n || n>65536 || functions>262146 || bytes!=4*(2+functions+4*n) ||
+      !valid_span(p,bytes) || p[0]>=end) return -1;
+  const U start=p[0];
+  U previous=p[1];
+  const U* starts=p+2;
+  for (U i=0;i<functions;++i) {
+    if (starts[i]<start || starts[i]>=end || (i && starts[i]<starts[i-1])) return -1;
+  }
+  auto align=[start,end](U value) {
+    const U pad=(start-value)&3u;
+    return pad>end-value ? end : value+pad;
+  };
+  U* rows=p+2+functions;
+  U bucket=0, used=0, last=0;
+  for (U i=0;i<n;++i) {
+    const U source=rows[4*i], target=rows[4*i+1];
+    if (source<start || source>=end || (i && source<=last) ||
+        ((source-start)&3u) || target<start) return -1;
+    last=source;
+    U lo=UINT32_MAX, hi=0;
+    if (target<end) {
+      if (target>source || ((target-start)&3u)) return -1;
+      while (bucket<functions && starts[bucket]<=source) ++bucket;
+      const U owner=bucket ? starts[bucket-1] : start;
+      if (target<owner) continue;
+      lo=align(owner);
+      if (previous!=lo) {
+        hi=bucket<functions ? align(starts[bucket]) : end;
+        previous=lo;
+      }
+    }
+    U* out=rows+4*used++;
+    out[0]=source; out[1]=target; out[2]=lo; out[3]=hi;
+  }
+  p[0]=used;
+  return 0;
+}
+
+// REG-DISCOVERY-EVENTS (tests/wasm-function-discovery.test.mjs). A RET at
+// the end of a block opens a window *after* it, even with one-word blocks.
+// Keep one already consumed predecessor and defer the last two new events
+// until their lookahead arrives. Each input row is offset/header/word/delta/
+// relocation+noreturn bits, padded to nine words for the compacted result.
+// Only the caller owns the carry, so aborts cannot leak a partial window.
+int32_t discovery_events(U* p, U bytes, U n, U extent, U flags) {
+  if (!n || n>65539 || bytes!=4+36*n || !valid_span(p,bytes) ||
+      extent<4 || p[0]>extent || flags>3) return -1;
+  const U first=flags&1u, end=(flags&2u) ? n : (n>2 ? n-2 : 0);
+  U* rows=p+1;
+  for (U i=0;i<n;++i) {
+    const U* r=rows+i*9;
+    if ((r[0]&3) || r[0]>extent-4 || (i && r[0]<=r[-9]) ||
+        (r[1]>>29) || r[4]>3) return -1;
+  }
+  constexpr U direct=1u<<26, indirect=1u<<27, is_ret=1u<<28;
+  auto target=[limit=p[0]](const U* r) {
+    const int64_t t=int64_t(r[0])+static_cast<int32_t>(r[3]);
+    return t>=0 && t<limit ? U(t) : UINT32_MAX;
+  };
+  U prior=first ? rows[1] : 0, attrs=first ? rows[4] : 0;
+  U count=0;
+  for (U i=first;i<end;++i) {
+    const U* r=rows+i*9;
+    const U h=r[1], kind=(h>>16)&255, prev=(prior>>16)&255;
+    const bool relocated=(r[4]&1)!=0, prologue=(h&kPrologue)!=0;
+    // The three low bits select the post-RET/BR/B/TRAP queue. Higher
+    // bits are fallthrough, prologue, noreturn, conditional, B and BL.
+    U actions=(prior&is_ret) ? 1u : prev==branch && (prior&indirect) && !(prior&direct) ? 2u :
+              prev==branch && (prior&direct) ? 3u : prev==trap ? 4u : 0u;
+    if ((prior&indirect) && !prologue && !(h&(direct|is_ret))) actions|=8;
+    if (prologue && (prior&kTerminal)) actions|=16;
+    if (prologue && prev==HEX_ARM64_KIND_CALL && (attrs&3)==2) actions|=32;
+    const U dest=target(r);
+    if (dest!=UINT32_MAX) {
+      if (kind==cond) actions|=64;
+      if (!relocated && (h&direct)) actions|=128;
+      if (!relocated && kind==HEX_ARM64_KIND_CALL) actions|=256;
+    }
+    prior=h;
+    attrs=r[4];
+    if (!actions) continue;
+    U result[9]={actions,r[0],dest,r[2],0,0,kind,UINT32_MAX,UINT32_MAX};
+    for (U j=1;j<=2;++j) {
+      const U* q=i+j<n ? r+9*j : nullptr;
+      if (!q || q[0]-r[0]!=4*j) {
+        result[6]|=255u<<(8*j);
+        continue;
+      }
+      result[3+j]=q[2];
+      result[6]|=((q[1]>>16)&255)<<(8*j);
+      if ((q[1]&direct) && !(q[4]&1)) result[6+j]=target(q);
+    }
+    for (U j=0;j<9;++j) rows[count*9+j]=result[j];
+    ++count;
+  }
+  p[0]=count;
+  return 0;
+}
+
+// REG-DISCOVERY-CHAIN (tests/wasm-function-discovery.test.mjs). The rows
+// are strictly increasing byte offsets paired with kind:8 and evidence:8.
+// Each pass over the old forward scan could only discover a predecessor
+// of a start known before the pass (the successor is to its right). Hence
+// the pass number is 1 for a seed's predecessor, or successor depth + 1.
+// A reverse walk followed by a depth histogram preserves the precise
+// (pass number, address) cutoff even for multiple runs sharing a cap.
+int32_t branch_runs(U* p, U bytes, U n, U remaining) {
+  // Each candidate already cost two of the worker's 800k auxiliary slots.
+  if (!n || n > 400000 || bytes != n * 12 || !valid_span(p, bytes) ||
+      !remaining || remaining > 400000) return -1;
+  U* counts = p + 2*n;
+  for (U i = 0; i < n; ++i) {
+    if ((i && p[2*i-2] >= p[2*i]) || (p[2*i+1] & ~0xff63u)) return -1;
+    counts[i] = 0;
+  }
+  U depth = 0;
+  for (U i = n; i-- > 0;) {
+    const U offset = p[2*i], flags = p[2*i+1];
+    if ((flags >> 8) != branch || (flags & 35u)) depth = 0;
+    else if (flags & 64u) depth = 1;
+    else if (depth && p[2*i+2] - offset == 4) ++depth;
+    else depth = 0;
+    if (depth) ++counts[depth-1];
+    p[2*i+1] = depth;
+  }
+  U cut = 1;
+  while (cut <= n && counts[cut-1] < remaining) remaining -= counts[cut++ - 1];
+  for (U i = 0; i < n; ++i) {
+    const U wave = p[2*i+1];
+    const bool tie = wave == cut && remaining;
+    p[i] = (wave && wave < cut) || tie;
+    if (tie) --remaining;
+  }
+  return 0;
+}
 } // namespace stream
 
 extern "C" HEX_WASM_EXPORT("hex_function_windows")
 int32_t hex_function_windows(uint32_t* p,uint32_t bytes,uint32_t n,uint32_t mode,uint32_t cohort,uint32_t falls) {
+  if (mode==9) return stream::loop_owners(p,bytes,n,cohort,falls);
+  if (mode==8) return stream::discovery_events(p,bytes,n,cohort,falls);
+  if (mode==7) return stream::branch_runs(p,bytes,n,cohort);
   if (!n || n>32768 || bytes!=n*32 || !valid_span(p,bytes) || mode>6) return -1;
   for (uint32_t i=0;i<n;++i) {
     if (p[8*i]&~127u) return -1;

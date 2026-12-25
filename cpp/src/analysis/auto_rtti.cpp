@@ -45,13 +45,22 @@ extern "C" HEX_WASM_EXPORT("hex_auto_vtable_ranges")
 int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U tables) {
   if(!valid(block,bytes) || n>262144 || bytes!=32*n || !__builtin_isfinite(va)) return -1;
   auto* rows=reinterpret_cast<Range*>(block);
+  // REG-RTTI-SLOT-PLAN. Sections can start above 2^53 and duplicate
+  // mappings retain input order. The last matching start wins.
+  const bool sections=tables==3;
+  const auto* addresses=reinterpret_cast<const A*>(block);
+  auto less=[&](U i,U j) {
+    return sections ? addresses[3*i]<addresses[3*j] : rows[i].start<rows[j].start;
+  };
+  const bool plan=tables==2;
+  if(plan) tables=0;
   auto* ids=reinterpret_cast<U*>(rows+n);
   auto* tmp=ids+n;
   U count=0;
   bool sorted=true;
   for(U i=0;i<n;++i) {
-    if(!__builtin_isfinite(rows[i].start) || (!tables && !(rows[i].start>=va && rows[i].start<va+length))) continue;
-    if(count && rows[i].start<rows[ids[count-1]].start) sorted=false;
+    if(!sections && (!__builtin_isfinite(rows[i].start) || (!tables && !(rows[i].start>=va && rows[i].start<va+length)))) continue;
+    if(count && less(i,ids[count-1])) sorted=false;
     ids[count++]=i;
   }
   if(!sorted) for(U width=1;width<count;width*=2) {
@@ -61,12 +70,13 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
       if(end>count) end=count;
       U l=a,r=mid;
       for(U i=a;i<end;++i) {
-        const bool right=l==mid || (r<end && rows[ids[r]].start<rows[ids[l]].start);
+        const bool right=l==mid || (r<end && less(ids[r],ids[l]));
         tmp[i]=right?ids[r++]:ids[l++];
       }
     }
     __builtin_memcpy(ids,tmp,count*4);
   }
+  if(sections) return 0x40000000|count;
   U used=0;
   for(U i=0;i<count;) {
     const auto id=ids[i++];
@@ -82,7 +92,49 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
     }
     ids[used++]=id;
   }
-  return used;
+  if(!plan) return used;
+  // REG-RTTI-RANGE-PLAN (tests/wasm-rtti-xref-pipeline.test.mjs):
+  // two overlapping 160 KiB functions fit a 256 KiB byte window but
+  // require separate hit buffers. Limit both extent and summed lengths.
+  // Gather into the discarded known/id pairs first so a permutation
+  // never overwrites a source interval that has not yet been read.
+  constexpr U limit=256*1024;
+  for(U i=0;i<used;++i) {
+    const auto& source=rows[ids[i]];
+    if(!(source.start>=0 && source.end<=length && source.end>=source.start+4)) return -1;
+    rows[i].known=U(source.start);
+    rows[i].id=U(source.end);
+  }
+  auto* spans=reinterpret_cast<U*>(block);
+  for(U i=0;i<used;++i) {
+    const U pair[]={rows[i].known,rows[i].id};
+    __builtin_memcpy(spans+2*i,pair,sizeof(pair));
+  }
+  auto* batches=spans+2*used;
+  U groups=0;
+  for(U i=0;i<used;) {
+    const U start=spans[2*i];
+    U end=spans[2*i+1], total=end-start, last=i+1;
+    if(total<=limit) while(last<used) {
+      const U a=spans[2*last], b=spans[2*last+1];
+      if(b-start>limit || b-a>limit-total) break;
+      total+=b-a;
+      if(b>end) end=b;
+      ++last;
+    }
+    auto* group=batches+4*groups++;
+    group[0]=last;
+    group[1]=start;
+    group[2]=end;
+    group[3]=total>limit?limit/4:(total+3)/4;
+    for(;i<last;++i) {
+      spans[2*i]-=start;
+      spans[2*i+1]-=start;
+    }
+  }
+  if(n) tmp[0]=groups;
+  // Distinguish a plan from an older engine's plain id list.
+  return 0x40000000|used;
 }
 
 // A constructor belongs to a class derived from every other class it
@@ -176,15 +228,17 @@ struct AddressSpace {
   const Segment* ranges;
   U sections,stride,encoding,fmt,pac;
   A image,lo,hi;
-  bool known(A va) const {
-    if(va>=lo && va<hi) return true;
+  U section(A va) const {
     U l=0,r=sections;
     while(l<r) {
       const U m=(l+r)/2;
       if(va<ranges[m].start) r=m;
       else l=m+1;
     }
-    return l && va<ranges[l-1].end;
+    return l && va<ranges[l-1].end ? l : 0;
+  }
+  bool known(A va) const {
+    return (va>=lo && va<hi) || section(va);
   }
   A decode(A raw,A slot,bool& bind) const {
     const bool fast=encoding==3;
@@ -227,6 +281,77 @@ struct AddressSpace {
   }
 };
 
+// [sections][table, typeinfo] markers followed by [table, typeinfo,
+// entry count, encoding] queries. Pages reduce their exclusive limits
+// in place, so a marker on a later page can still shorten a scan.
+struct Query { A table,type; double count; U encoding,pad; };
+static_assert(sizeof(Query)==32);
+int32_t plan_slots(uint8_t* block,U bytes,U n,U width,U markers,U sections,U max,U fast,A safe) {
+  if(!max || !n || !markers || n>131072 || markers>262144 ||
+     sections>100000 || bytes!=16*(sections+markers)+52*n) return -1;
+  AddressSpace space{reinterpret_cast<const Segment*>(block),sections,0,0,0,0,0,0,0};
+  auto* keys=reinterpret_cast<A*>(block+16*sections);
+  const auto* queries=reinterpret_cast<const Query*>(keys+2*markers);
+  auto* limits=reinterpret_cast<U*>(block+16*(sections+markers)+32*n);
+  U used=0;
+  for(U i=0;i<markers;++i) {
+    const A table=keys[2*i], type=keys[2*i+1];
+    if(table>=2*width) keys[used++]=table-2*width;
+    if(type) keys[used++]=type;
+  }
+  // REG-RTTI-SLOT-PLAN (stripped-rtti-resolver.test.mjs). A marker
+  // at +12 stops a relative32 table but never an eight-byte table.
+  // Order by alignment first, then address, and query both residues for
+  // four-byte slots. This avoids walking arbitrarily many unaligned keys.
+  auto less=[](A a,A b) { return ((a^b)&7) ? (a&7)<(b&7) : a<b; };
+  auto sift=[&](U i,U end) {
+    const auto key=keys[i];
+    for(U child=2*i+1;child<end;child=2*i+1) {
+      if(child+1<end && less(keys[child],keys[child+1])) ++child;
+      if(!less(key,keys[child])) break;
+      keys[i]=keys[child];
+      i=child;
+    }
+    keys[i]=key;
+  };
+  for(U i=used/2;i;--i) sift(i-1,used);
+  for(U i=used;i>1;--i) {
+    const A last=keys[i-1];
+    keys[i-1]=keys[0];
+    keys[0]=last;
+    sift(0,i-1);
+  }
+  U unique=0;
+  for(U i=0;i<used;++i)
+    if(!unique || keys[i]!=keys[unique-1]) keys[unique++]=keys[i];
+  for(U i=0;i<n;++i) {
+    const auto& q=queries[i];
+    if(q.encoding>2 || !(q.count>=0 && q.count<=9007199254740991.)) return -1;
+    const U stride=q.encoding==2 ? 4 : width;
+    const bool truncated=q.count>=double(max)+1;
+    const U minimum=truncated ? max : U(q.count);
+    limits[n+i]=space.section(q.table);
+    limits[2*n+i]=space.section(q.type);
+    limits[3*n+i]=minimum;
+    limits[4*n+i]=stride | (truncated?16:0) |
+        (fast && q.encoding==1 && q.table<=safe ? 32 : 0);
+    for(U delta=0;delta<8;delta+=stride) {
+      const A first=q.table+A(minimum)*stride+delta;
+      if(first<q.table) break;
+      U l=0,r=unique;
+      while(l<r) {
+        const U m=(l+r)/2;
+        if(less(keys[m],first)) l=m+1;
+        else r=m;
+      }
+      if(l==unique || ((keys[l]^first)&7)) continue;
+      const A stop=(keys[l]-q.table)/stride;
+      if(stop<limits[i]) limits[i]=U(stop);
+    }
+  }
+  return 0x40000000|n;
+}
+
 } // namespace
 
 // Decode absolute/PAC, relative, chained64 and authenticated arm64e entries.
@@ -234,8 +359,12 @@ struct AddressSpace {
 extern "C" HEX_WASM_EXPORT("hex_auto_rtti_slots")
 int32_t hex_auto_rtti_slots(uint8_t* block,U bytes,U n,U guaranteed,U stride,U encoding,U fmt,U pac,
                             A table,A image,A lo,A hi,U sections) {
-  if(!valid(block,bytes) || n>250000 || sections>100000 || (stride!=4 && stride!=8) ||
-      bytes!=sections*16+n*(17+stride)) return -1;
+  if(!valid(block,bytes) || (stride!=4 && stride!=8)) return -1;
+  if(encoding==4) return plan_slots(block,bytes,n,stride,sections,fmt,guaranteed,pac,table);
+  const bool planned=(encoding&8)!=0;
+  encoding&=~8u;
+  if(n>250000 || sections>100000 || encoding>3 ||
+     bytes!=sections*16+n*((planned?16:17)+stride)) return -1;
   auto* ranges=reinterpret_cast<const Segment*>(block);
   auto* out=reinterpret_cast<Slot*>(block+sections*16);
   const auto* src=block+16*(sections+n);
@@ -244,7 +373,7 @@ int32_t hex_auto_rtti_slots(uint8_t* block,U bytes,U n,U guaranteed,U stride,U e
   AddressSpace space{ranges,sections,stride,encoding,fmt,pac,image,lo,hi};
   U used=0;
   for(U i=0;i<n;++i) {
-    if(i>=guaranteed && boundary[i]) break;
+    if(!planned && i>=guaranteed && boundary[i]) break;
     A raw=0;
     __builtin_memcpy(&raw,src+i*stride,stride);
     bool bind=false;
@@ -262,16 +391,39 @@ int32_t hex_auto_rtti_slots(uint8_t* block,U bytes,U n,U guaranteed,U stride,U e
 // Each batch resumes from the previous table and global slot position.
 extern "C" HEX_WASM_EXPORT("hex_auto_rtti_index")
 int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
-  if(!valid(block,bytes) || !size || (size&(size-1)) || size>1000000 || n>1000000 ||
-     count>size || first>0x7fffffffu-n || bytes!=8*(n+size)) return -1;
+  if(!valid(block,bytes) || !size || (size&(size-1)) || size>1000000 || n>1000000) return -1;
+  // REG-RTTI-PROJECTION (stripped-rtti-resolver.test.mjs). Emit the
+  // live function keys in final hash order once. In particular a collision
+  // after rehash must point at the new slot, never its former position.
+  if(first==UINT32_MAX) {
+    if(n>65536 || count>size || n>size-count || bytes!=24+16*n) return -1;
+    const auto* bounds=reinterpret_cast<const A*>(block);
+    auto* result=reinterpret_cast<A*>(block+24);
+    const auto* source=reinterpret_cast<const U*>(block+24+8*n);
+    auto* ids=reinterpret_cast<U*>(block+24+12*n);
+    U used=0;
+    for(U i=0;i<n;++i) {
+      const U key=source[i];
+      if(!key || key==UINT32_MAX) continue;
+      const A va=bounds[0]+key;
+      if(va<bounds[0] || va<bounds[1] || va>=bounds[2]) return -1;
+      ids[used]=count+i;
+      result[used++]=va;
+    }
+    return used;
+  }
+  const bool grow=first==UINT32_MAX-1;
+  if(count>size || (grow ? n!=size/2 || count!=0 : first>0x7fffffffu-n) || bytes!=8*(n+size)) return -1;
   auto* keys=reinterpret_cast<U*>(block);
   auto* heads=keys+size;
   auto* target=heads+size;
   auto* next=target+n;
   U budget=20000000;
+  if(grow) __builtin_memset(keys,0,8*size);
   for(U i=0;i<n;++i) {
     const U k=target[i];
-    next[i]=UINT32_MAX;
+    if(grow && !k) continue;
+    if(!grow) next[i]=UINT32_MAX;
     if(k==UINT32_MAX) continue;
     if(!k) return -1;
     U h=((k>>2)*2654435761u)&(size-1);
@@ -280,8 +432,9 @@ int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
       h=(h+1)&(size-1);
     }
     if(!keys[h]) { keys[h]=k;++count; }
+    else if(grow) return -1;
     else next[i]=heads[h];
-    heads[h]=first+i;
+    heads[h]=grow ? next[i] : first+i;
   }
   return count;
 }
@@ -399,12 +552,16 @@ int32_t hex_auto_rtti_name(uint8_t* block,U bytes,U length) {
 extern "C" HEX_WASM_EXPORT("hex_auto_rtti_type")
 int32_t hex_auto_rtti_type(uint8_t* block,U bytes,A va,A image,A lo,A hi,U stride,U encoding,
                           U fmt,U pac,U sections,U len,U fast) {
-  if(!valid(block,bytes) || len>536 || sections>100000 || bytes!=16*sections+296+len ||
+  const bool locate=(fast&2)!=0;
+  fast&=1;
+  const U header=locate ? 432 : 296;
+  if(!valid(block,bytes) || len>536 || sections>100000 || bytes!=16*sections+header+len ||
      (stride!=4 && stride!=8)) return -1;
   if(len<2*stride) return 0;
   auto* out=reinterpret_cast<A*>(block+16*sections);
-  auto* src=block+16*sections+296;
-  __builtin_memset(out,0,296);
+  auto* src=block+16*sections+header;
+  auto* locations=reinterpret_cast<U*>(out+37);
+  __builtin_memset(out,0,header);
   AddressSpace space{reinterpret_cast<const Segment*>(block),sections,stride,encoding,fmt,pac,image,lo,hi};
   auto read=[&](U off,U width) {
     A v=0;
@@ -418,10 +575,12 @@ int32_t hex_auto_rtti_type(uint8_t* block,U bytes,A va,A image,A lo,A hi,U strid
   if(fast) space.pac=1;
   out[0]=space.decode(read(stride,stride),va+stride,bind);
   if(!out[0]) return 0;
+  if(locate) locations[0]=space.section(out[0]);
   const U field=2*stride;
   if(len<field+stride) return 1;
   A single=space.decode(read(field,stride),va+field,bind);
   if(single!=va) out[3]=single;
+  if(locate) locations[1]=space.section(out[3]);
   if(len<field+8 || read(field,4)>3) return 1;
   const U count=read(field+4,4);
   if(count>32 || len<field+8+count*2*stride) return 1;
@@ -432,6 +591,7 @@ int32_t hex_auto_rtti_type(uint8_t* block,U bytes,A va,A image,A lo,A hi,U strid
     const int64_t delta=(stride==4?int64_t(int32_t(flags)):int64_t(flags))>>8;
     if(!base || base==va || (flags&255)>3 || delta< -0x100000 || delta>0x100000) return 1;
     out[5+j]=base;
+    if(locate) locations[2+j]=space.section(base);
   }
   out[4]=count;
   return 1;

@@ -1,3 +1,4 @@
+#include "auto_kind_counts.hpp"
 #include "analysis/auto_summary_text.hpp"
 #include "analysis/auto_summary_map.hpp"
 
@@ -201,6 +202,33 @@ bool sample(uint32_t* buf, unsigned size, unsigned count, unsigned base, unsigne
   return true;
 }
 
+// REG-SUMMARY-NAMES (wasm-auto-summary.test.mjs). The same address may
+// occur on both sides of a 65536-symbol page boundary. Keep the last
+// matching name ordinal across pages, even for unsorted symbol providers.
+bool symbol_names(uint32_t* buf,unsigned size,unsigned n,unsigned base,unsigned queries) {
+  if (queries > 20000 || n > 65536 || n > UINT32_MAX-base ||
+      (size != 3*queries+2*n && size != 3*queries+3*n)) return false;
+  const auto* starts = reinterpret_cast<const uint64_t*>(buf);
+  const auto* names = starts + queries;
+  auto* matches = buf + 2*(queries+n);
+  const auto* invalid = size == 3*queries+3*n ? matches+queries : nullptr;
+  for (unsigned i = 1; i < queries; ++i) if (starts[i] < starts[i-1]) return false;
+  for (unsigned i = 0; i < n; ++i) {
+    if (invalid && invalid[i]) continue;
+    unsigned lo = 0, hi = queries;
+    while (lo < hi) {
+      const unsigned mid = (lo+hi)/2;
+      if (starts[mid] < names[i]) lo = mid+1;
+      else hi = mid;
+    }
+    if (lo < queries && starts[lo] == names[i]) matches[lo] = base+i+1;
+  }
+  for (unsigned i = 1; i < queries; ++i)
+    if (starts[i] == starts[i-1]) matches[i] = matches[i-1];
+  __builtin_memcpy(buf,matches,4*queries);
+  return true;
+}
+
 struct Range {
   uint64_t start, end, bound, next;
   Region region;
@@ -315,6 +343,110 @@ bool notable(uint32_t* buf, unsigned size, unsigned count) {
   return true;
 }
 
+// REG-SUMMARY-SPANS (wasm-auto-summary.test.mjs). Retain the range plan,
+// partial counters and ranking in scratch. Each round requests only the
+// covered slices of the provider's kind columns, in function order.
+struct KindSpan {
+  uint64_t start;
+  uint32_t words, covered;
+};
+struct Counters {
+  uint32_t kinds[30], called, covered;
+};
+static_assert(sizeof(KindSpan)==16 && sizeof(Counters)==128 && sizeof(Range)==56);
+
+bool structural(uint32_t* buf, unsigned size, unsigned n, unsigned spans, unsigned resume) {
+  constexpr unsigned header=732;
+  if (!n || n>8192 || spans>65536 || resume>1 || size<=header+46*n+4*spans) return false;
+  auto& top=*reinterpret_cast<Top*>(buf);
+  const unsigned base=buf[728];
+  auto& first=buf[729];
+  auto& stop=buf[730];
+  if (top.ns>12 || top.nr>24 || base>UINT32_MAX-n) return false;
+  auto* rows=reinterpret_cast<Range*>(buf+header);
+  auto* stats=reinterpret_cast<Counters*>(rows+n);
+  const auto* regions=reinterpret_cast<const KindSpan*>(stats+n);
+  const auto* bytes=reinterpret_cast<const uint8_t*>(regions+spans);
+  const unsigned capacity=4*(size-header-46*n-4*spans);
+  if (!resume) {
+    first=0;
+    __builtin_memset(stats,0,sizeof(Counters)*n);
+    for (unsigned i=0;i<n;++i) stats[i].called=rows[i].valid;
+    if (!ranges(buf+header,14*n,n)) return false;
+    for (unsigned i=0;i<n;++i) {
+      auto& r=rows[i];
+      // Reuse bound, next and region for the span ordinal, source offset,
+      // remaining length and current request length after resolving ends.
+      r.region.length=0;
+      r.region.start=0;
+      if (!r.valid) continue;
+      for (unsigned j=0;j<spans;++j) {
+        const auto& span=regions[j];
+        if (r.start<span.start || (r.start-span.start)/4>=span.words) continue;
+        // The first containing span owns the entire query, even if its
+        // coverage ends inside the function. Round an unaligned end up.
+        const uint64_t lo=(r.start-span.start)/4;
+        const uint64_t hi=(r.end-1-span.start)/4+1;
+        const unsigned limit=span.covered<span.words ? span.covered : span.words;
+        const uint64_t end=hi<limit ? hi : limit;
+        stats[i].covered=hi<=limit;
+        r.bound=j;
+        r.next=lo;
+        if (lo<end) r.region.start=end-lo;
+        break;
+      }
+    }
+  } else {
+    if (stop>n || first>=stop) return false;
+    unsigned used=0;
+    for (unsigned i=first;i<stop;++i) {
+      auto& r=rows[i];
+      const auto take=r.region.length;
+      if (take>capacity-used || take>r.region.start) return false;
+      auto& s=stats[i];
+      analysis::addKindCounts(s.kinds,bytes+used,static_cast<unsigned>(take));
+      used+=take;
+      r.next+=take;
+      r.region.start-=take;
+      if (r.region.start) {
+        if (i+1!=stop || !take) return false;
+        break;
+      }
+      top.add({r.start,0,base+i,(r.flags&16) ? 4u : 0u,s.kinds[27],s.called,
+               s.kinds[28],s.kinds[14],s.kinds[15],s.kinds[16]});
+      first=i+1;
+    }
+  }
+  unsigned left=capacity;
+  stop=first;
+  while (stop<n && left) {
+    auto& request=rows[stop++].region;
+    request.length=request.start<left ? request.start : left;
+    left-=request.length;
+  }
+  if (first==n) top.merge();
+  return true;
+}
+
+// Recognition provides neither structural counters nor reasons. Keep its
+// three columns compact and reconstruct the source ordinal from the window
+// offset. Share the same insertion, truncation and merge policy as Facts.
+bool recognized_top(uint32_t* buf, unsigned size, unsigned count, unsigned base) {
+  if (size<728 || count>(size-728)/5 || count>UINT32_MAX-base) return false;
+  auto& top=*reinterpret_cast<Top*>(buf);
+  if (top.nr>24 || top.ns>12) return false;
+  const auto* addresses=reinterpret_cast<const uint64_t*>(buf+728);
+  const auto* scores=reinterpret_cast<const double*>(addresses+count);
+  const uint32_t* flags=buf+728+4*count;
+  for (unsigned i=0;i<count;++i) {
+    if (!flags[i]) continue;
+    if (flags[i]!=1 && flags[i]!=3) return false;
+    top.add({addresses[i],scores[i],base+i,flags[i],0,0,0,0,0,0});
+  }
+  top.merge();
+  return true;
+}
+
 // The host exposes an address index via functionsReferencing. Retain its
 // insertion order, with independent caps on strings, users and labels.
 bool strings_for_functions(uint32_t* buf,unsigned size,unsigned n,unsigned base) {
@@ -324,6 +456,35 @@ bool strings_for_functions(uint32_t* buf,unsigned size,unsigned n,unsigned base)
     if (buf[1+2*i] && buf[2+2*i]>=3) buf[1+count++]=i;
   }
   buf[0]=count;
+  return true;
+}
+// REG-AUTO-VA-ROWS (wasm-auto-summary.test.mjs). Do not collapse
+// addresses differing only above bit 31. Each page returns a 1-based
+// first row for every valid key, or just the surviving last occurrences.
+// Stable radix passes bound work even for adversarially clustered VAs.
+bool address_rows(uint32_t* buf,unsigned size,unsigned n,unsigned last) {
+  if (!n || n>32768 || size!=5*n || last>1) return false;
+  auto* keys=buf+n;
+  auto* order=keys+2*n;
+  auto* tmp=order+n;
+  unsigned used=0;
+  for (unsigned i=0;i<n;++i) if (buf[i]) order[used++]=i;
+  for (unsigned shift=0;shift<64;shift+=8) {
+    unsigned pos[256]={};
+    auto digit=[&](unsigned i) { return (keys[2*i+shift/32]>>(shift%32))&255; };
+    for (unsigned i=0;i<used;++i) ++pos[digit(order[i])];
+    unsigned start=0;
+    for (auto& p:pos) { const unsigned count=p; p=start; start+=count; }
+    for (unsigned i=0;i<used;++i) tmp[pos[digit(order[i])]++]=order[i];
+    auto* swap=tmp; tmp=order; order=swap;
+  }
+  for (unsigned i=0;i<used;) {
+    const unsigned first=order[i];
+    unsigned end=i+1;
+    while (end<used && keys[2*order[end]]==keys[2*first] &&
+           keys[2*order[end]+1]==keys[2*first+1]) ++end;
+    for (;i<end;++i) buf[order[i]]=last ? unsigned(i+1==end) : first+1;
+  }
   return true;
 }
 bool string_users(uint32_t* buf,unsigned size,unsigned n,unsigned keys) {
@@ -362,7 +523,7 @@ extern "C" HEX_WASM_EXPORT("hex_auto_summary")
 int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
                          uint32_t count, uint32_t base, uint32_t mode) {
   const auto addr = reinterpret_cast<uintptr_t>(buf);
-  if (!addr || (addr & 7) || !bytes || (bytes & 3) || bytes > 1024 * 1024) return -1;
+  if (!addr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==21 ? 4u : 1u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
   const auto start = reinterpret_cast<uintptr_t>(arena->base());
@@ -389,6 +550,10 @@ int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
     case 14: ok = strings_for_functions(buf,size,count,base); break;
     case 15: ok = string_users(buf,size,count,base); break;
     case 16: ok = mutation_sites(buf,size,count); break;
+    case 18: ok = recognized_top(buf,size,count,base); break;
+    case 19: ok = symbol_names(buf,size,count,base,mode); break;
+    case 20: ok = address_rows(buf,size,count,base); break;
+    case 21: ok = structural(buf,size,count,base,mode); break;
     case 17:
       if (count==size-1) {
         unsigned kept=0;

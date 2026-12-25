@@ -506,3 +506,269 @@ test('automatic vtable scanner carries ADRP over a chunk boundary, then clears i
   assert.ok(getWasmCallCount('auto_vtable_refs')>=before+3);
   assert.throws(() => mode('js', () => resolveVtableRefOwners(opts)),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-RANK-FIRST: indexed hits preserve rule priority, exclusion spans, boundaries and spelling', () => {
+  const texts = ['wallet coin', 'loot amount GOLD balance', 'life health', 'defence armor armour',
+    'armor armour', 'HealthCheck health', 'healthCheck '.repeat(7)+'health',
+    'healthCheck '.repeat(8)+'health', 'playerHP', 'hP_', 'メダル', 'cool_down',
+    'tokenizer token', 'rootAccess', 'root guard', 'friday frida', 'coin\0wallet'];
+  const matches = autoPresetTextMatches(texts);
+  assert.equal(matches.get('money').get(0).term, 'coin');
+  for (const {id} of GOALS) {
+    const goal = goalFromPreset(id);
+    for (const [i,text] of texts.entries()) {
+      const r = matches.get(id).get(i);
+      assert.deepEqual(r && {score:r.score,term:r.term},matchText(goal,text) || undefined,id+' '+text);
+    }
+  }
+});
+
+test('REG-AUTO-FIELD-COLUMNS: selector masks stay goal-local and edits invalidate packed metadata', async () => {
+  const { collectFieldCandidates } = await import('../js/pinpoint/candidates.js');
+  const { lookupForAutoGoal } = await import('../js/goals.js');
+  const iv = {name:'_coin', type:{kind:'int',bytes:4}, offset:8, property:{name:'coin', getter:'value'}};
+  const methods = [{sel:'value',addr:1n}, {sel:'getScore',addr:2n}, {sel:'addCoins',addr:3n}];
+  const cls = {name:'Player', ivars:[iv], methods};
+  const fields = {classes:new Map([[cls.name,cls]]), classCount:1};
+  const sharedContext = prepareRankContext({autoWasm:true});
+  function collect(id) {
+    const goal=goalFromPreset(id,{autoWasm:true});
+    rankCandidates({goal,sharedContext});
+    assert.deepEqual(collectFieldCandidates(goal,{fields}),collectFieldCandidates(goalFromPreset(id),{fields}),id);
+    return lookupForAutoGoal(goal);
+  }
+  const first=collect('money');
+  const score=collect('score');
+  assert.equal(score.investigation,first.investigation);
+  assert.ok(score.selectorMask('getScore') & presetGoalBit(goalFromPreset('score')));
+  assert.equal(first.selectorMask('getScore') & presetGoalBit(goalFromPreset('money')),0);
+  methods[0].addr=null;
+  collect('money');
+  methods[2].sel='setScore:';
+  iv.name='_score';
+  iv.property.name='score';
+  iv.property.setter='setScore:';
+  const renamed=collect('score');
+  assert.ok(renamed.selectorMask('setScore:') & presetGoalBit(goalFromPreset('score')));
+  iv.type.kind='object';
+  collect('score');
+  assert.throws(() => mode('js',()=>collect('score')), {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-AUTO-FIELD-MASKS projects sparse hits and property priorities across goals', async () => {
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const {lookupForAutoGoal}=await import('../js/goals.js');
+  const ivars=Array.from({length:96},(_,i)=>({name:'opaque_'+i,offset:i*4,type:{kind:'int'}}));
+  ivars[32].name='_coin';
+  ivars[71].property={name:'score',getter:'total',setter:'saveTotal:'};
+  const cls={name:'Box',ivars,methods:[{sel:'total',addr:8n},{sel:'saveTotal:',addr:16n}]};
+  const fields={classes:new Map([[cls.name,cls]]),classCount:1};
+  const sharedContext=prepareRankContext({autoWasm:true});
+  for (const id of ['money','score','money']) {
+    const goal=goalFromPreset(id,{autoWasm:true});
+    rankCandidates({goal,sharedContext});
+    const lookup=lookupForAutoGoal(goal);
+    const original=lookup.field;
+    const requested=[];
+    lookup.field=text=>{requested.push(text);return original(text);};
+    const result=collectFieldCandidates(goal,{fields});
+    assert.deepEqual(result,collectFieldCandidates(goalFromPreset(id),{fields}));
+    assert.equal(result.universe,ivars.length);
+    assert.equal(result.raw.length,1);
+    assert.deepEqual(requested,[id==='score'?'score':'_coin']);
+  }
+});
+
+test('REG-AUTO-RANK-PROJECTION native event selection retains rounded zero and display denominator', async () => {
+  const {scoreMachine,stage}=await import('../js/analysis/auto-rank-score.js');
+  const machine=scoreMachine(128,1);
+  const a=machine.candidate(4n,4n), b=machine.candidate(8n,8n);
+  const events=[
+    {input:[a.id,1,1,0.001,0.001]},
+    {input:[a.id,1,1,0.001,0.001]},
+    {input:[b.id,1,2,1,1]},
+  ];
+  const {emitted}=machine.execute(stage.evidence,events);
+  assert.deepEqual(emitted,[events[0],events[2]]);
+  assert.equal(emitted[0].out[0],0);
+  assert.equal(emitted[0].out[2],1);
+  assert.equal(events[1].out,undefined);
+  const {ids,total}=machine.execute(stage.final);
+  assert.equal(total,2);
+  assert.deepEqual([...ids],[b.id]);
+  assert.throws(()=>mode('js',()=>machine.execute(stage.evidence,events)),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-AUTO-CLASS-REFERENCES native histogram preserves ambiguous owners and per-label counts', async () => {
+  const {classesReferencingGoalStrings}=await import('../js/pinpoint/candidates.js');
+  const {FieldIndex}=await import('../js/fields.js');
+  const fields=new FieldIndex(null);
+  fields.methodOwner.set('4',[{className:'Box'},{className:'Other'}]);
+  fields.methodOwner.set('8',[{className:'Bag'}]);
+  fields.methodOwner.set('12',[{className:'Box'}]);
+  const matchedStrings=[{addr:3n,text:'a',score:0.4},{addr:1n,text:'体力',score:0.5},
+    {addr:2n,text:'coins',score:0.8,byteLength:30}];
+  const program={functionsReferencing(addr,span,limit){
+    assert.equal(limit,20);
+    assert.equal(span,addr===1n ? 6n : 30n);
+    return addr===2n ? [{addr:4n,count:6},{addr:null},{addr:8n},{addr:100n}]
+      : [{addr:12n},{addr:8n,count:7},{addr:4n}];
+  }};
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext:prepareRankContext({autoWasm:true})});
+  for (const owners of [fields,{ownerOf:addr=>fields.ownerOf(addr)}]) {
+    const opts={fields:owners,program,matchedStrings};
+    const before=getWasmCallCount('auto_rank_class_refs');
+    const out=classesReferencingGoalStrings(goal,opts);
+    assert.equal(getWasmCallCount('auto_rank_class_refs'),before+2);
+    assert.deepEqual([...out],[[null,2],['Bag',2],['Box',1]]);
+    assert.deepEqual([...out],[...classesReferencingGoalStrings(goalFromPreset('money'),opts)]);
+    assert.throws(()=>mode('js',()=>classesReferencingGoalStrings(goal,opts)),{code:'AUTO_WASM_REQUIRED'});
+  }
+  const ex=getHexEngineExports(),ptr=ex.hex_engine_scratch_alloc(16);
+  try {
+    new Uint32Array(ex.memory.buffer,ptr,4).set([1,1,1,0]);
+    assert.equal(ex.hex_auto_rank_class_refs(ptr,16,0x80000001),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-AUTO-OWNER-ROWS normalizes mutable primary and shared owners before ranking', () => {
+  const raw={primaryOwner:'\ufeff Wallet ',sharedOwners:['Wallet',' Coin ','Coin',null,'\u3000','Score'],slotIndex:0};
+  const classOwners=Object.freeze({'0xfffffffffffffff1':raw,other:{fnVa:4,sharedOwners:[' Wallet ']},7:'  '});
+  const read=()=>prepareRankContext({classOwners,autoWasm:true}).normalizedClassOwners;
+  const before=getWasmCallCount('auto_rank_owners');
+  assert.deepEqual(read(),prepareRankContext({classOwners}).normalizedClassOwners);
+  assert.equal(getWasmCallCount('auto_rank_owners'),before+1);
+  raw.primaryOwner=' ';
+  raw.sharedOwners.splice(0,3,'\u3000Gold\t');
+  assert.deepEqual(read().get(0xfffffffffffffff1n),
+    {addr:0xfffffffffffffff1n,primaryOwner:null,sharedOwners:['Gold','Score'],slotIndex:0,isShared:true});
+  assert.throws(()=>mode('js',read),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-AUTO-CLASS-JOIN joins the last category and rebinds same-sized metadata',async()=>{
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const cls={name:'Box',methods:[{sel:'coin',addr:4n},{sel:'score',addr:8n}],
+    ivars:[{name:'_coin',offset:8},{name:'_score',offset:12}]};
+  const map={classes:[{name:'Box',category:'battle'},{name:'Box',category:'item'}]};
+  const fields={classCount:1,classes:new Map([['Box',cls]])};
+  const sharedContext=prepareRankContext({autoWasm:true});
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext});
+  const before=getWasmCallCount('auto_rank_categories');
+  for(let i=0;i<2;++i) {
+    const result=collectFieldCandidates(goal,{map,fields});
+    assert.equal(result.raw[0].ctx.info,map.classes[1]);
+    assert.deepEqual(result,collectFieldCandidates(goalFromPreset('money'),{map,fields}));
+    map.classes.reverse();
+    cls.methods.reverse();
+    cls.ivars.reverse();
+  }
+  assert.equal(getWasmCallCount('auto_rank_categories'),before+2);
+});
+
+test('REG-AUTO-ALIAS-SLOTS derives native identities from the complete VA and exact spelling',()=>{
+  const ex=getHexEngineExports(), n=4, bytes=16+n*76;
+  const p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const d=new DataView(ex.memory.buffer,p,bytes);
+    new Uint8Array(ex.memory.buffer,p,bytes).fill(0);
+    for(let i=0;i<n;++i) {
+      const at=16+i*64, addr=i===2 ? 0xffffffffffffffffn : 0xffffffffn;
+      d.setBigUint64(at,addr,true);
+      d.setBigUint64(at+8,addr,true);
+      d.setUint32(at+48,i===3?1:0,true);
+      d.setUint32(at+56,0xffffffff,true);
+    }
+    assert.equal(ex.hex_auto_rank_pick(p,bytes,n,0,0x80000000),0);
+    assert.equal(d.getUint32(0,true),3);
+    assert.equal(d.getUint32(12,true),0x414c4953);
+    assert.equal(ex.hex_auto_rank_class_refs(p,bytes,0x40000001),-1);
+    assert.equal(ex.hex_auto_rank_class_refs(p,bytes,0x20000001),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-AUTO-RANK-LINKS native grouping preserves repeated owners and labels across packets',async()=>{
+  const {rankLinks,makePick,pick}=await import('../js/analysis/auto-rank-score.js');
+  const before=getWasmCallCount('auto_rank_links');
+  const classOwners=new Map([[4n,'Wallet'],[8n,{primaryOwner:'Coin',sharedOwners:['Wallet']}],[16n,'Wallet']]);
+  const input={classOwners,autoWasm:true};
+  assert.deepEqual(prepareRankContext(input).normalizedClassOwners,prepareRankContext({classOwners}).normalizedClassOwners);
+  assert.equal(getWasmCallCount('auto_rank_links'),before+1);
+  const tokens=new Uint32Array(262149);
+  tokens[0]=tokens[3]=tokens[5]=tokens[tokens.length-1]=1;
+  const {heads,next}=rankLinks(tokens,3);
+  assert.deepEqual([...heads],[2,1,0]);
+  assert.deepEqual([next[0],next[3],next[5],next.at(-1)],[4,6,tokens.length,0]);
+  assert.equal(getWasmCallCount('auto_rank_links'),before+3);
+  assert.throws(()=>mode('js',()=>rankLinks(tokens,3)),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>rankLinks([2],2),{code:'AUTO_WASM_REQUIRED'});
+  const ex=getHexEngineExports(), p=ex.hex_engine_scratch_alloc(20);
+  try {
+    const d=new Uint32Array(ex.memory.buffer,p,5);
+    d.set([0,2,1,0,1]);
+    assert.equal(ex.hex_auto_rank_class_refs(p,20,0x08000001),-1,'self-link');
+    d[4]=3;
+    assert.equal(ex.hex_auto_rank_class_refs(p,20,0x08000001),-1,'past last row');
+  } finally {ex.hex_engine_scratch_reset();}
+  const addr=0xfffffffffffffff0n;
+  const match={effectiveScore:1,diagFactor:1};
+  const rows=Array.from({length:51000},(_,i)=>makePick(addr,addr,String(i%26000).padStart(5,'0'),match,i));
+  const out=pick(rows,0,128);
+  assert.equal(out.all.length,26000);
+  assert.equal(out.selected.length,1200);
+  assert.ok(out.all.every((row,i)=>row===rows[i]));
+  assert.ok(getWasmCallCount('auto_rank_links')>=before+5);
+});
+
+test('REG-AUTO-MEMBER-POOL a single spelling supplies both ivar and property masks without stale links',()=>{
+  const ex=getHexEngineExports(), bytes=4*(10+7*2+3+3+3)+8;
+  const p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,p,bytes/4);
+    const run=()=>ex.hex_auto_rank_fields(p,bytes,1,2,1,2,0x01c00000,1,0);
+    function pack() {
+      data.fill(0);
+      data.set([2,1]);
+      data.set([0,1,1,0,0,0],10);
+      data.set([0,1,0,1,1,0],17);
+      data.set([1,1,1],24);
+      data.set([1,0,4,1,0,1],27);
+      new Uint16Array(ex.memory.buffer,p+bytes-8,4).set([99,111,105,110]);
+    }
+    pack();
+    assert.equal(run(),(2<<8)|193);
+    assert.deepEqual([...data.slice(10,17)],[0,0,17,1,3,1,0]);
+    assert.deepEqual([...data.slice(17,24)],[0,1,33,1,3,1,0]);
+    assert.equal(data[6],2);
+    pack(); data[19]=2;
+    assert.equal(run(),-1,'unmapped member');
+    pack(); data[27]=2;
+    assert.equal(run(),-1,'mask count includes the empty spelling');
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-AUTO-RANK-REGION unsorted symbols and owners use the same half-open 64-bit region',()=>{
+  const top=1n<<64n, lo=top-16n;
+  const addrs=[top-1n,lo-1n,lo,top,lo,8n];
+  const symbols={symbolCount:addrs.length,addrs,names:addrs.map((_,i)=>'Coin'+i)};
+  const classOwners=new Map(addrs.map((a,i)=>[a,'Wallet'+i]));
+  const read=(vmAddr,size)=>prepareRankContext({autoWasm:true,symbols,classOwners,region:{vmAddr,size}});
+  const before=getWasmCallCount('auto_rank_region');
+  const ctx=read(lo,16n);
+  assert.deepEqual(ctx.names.map(r=>r.name),['Coin0','Coin2','Coin4']);
+  assert.deepEqual(ctx.ownerNames,['Wallet0','Wallet4']);
+  assert.equal(getWasmCallCount('auto_rank_region'),before+2);
+  assert.deepEqual(read(lo,0n).names,[]);
+  assert.deepEqual(read(0n,9n).names.map(r=>r.name),['Coin5']);
+  assert.deepEqual(read(lo,15n).ownerNames,['Wallet4']);
+  assert.throws(()=>mode('js',()=>read(lo,16n)),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-REGION-WIDE: a custom region wider than one u64 window admits all of its addresses',()=>{
+  const top=1n<<64n;
+  const addrs=[2n*top+4n,1n,top,2n*top+3n,2n,top,top-1n];
+  const symbols={symbolCount:addrs.length,addrs,names:addrs.map((_,i)=>'Field'+i)};
+  const ctx=prepareRankContext({symbols,autoWasm:true,region:{vmAddr:2n,size:2n*top+2n}});
+  assert.deepEqual(ctx.names.map(n=>n.name),['Field2','Field3','Field4','Field5','Field6']);
+});

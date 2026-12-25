@@ -6,7 +6,7 @@ import { lookupForAutoGoal } from '../goals.js';
 import { typeCode } from './auto-rank-lookup.js';
 import { ensureAutoModel, wasmAutoFieldUse } from './auto-verify-wasm.js';
 
-const TABLE=1, TAIL=2, RELOCATE=3, SUMMARY=4, SLOT=5, PICK=6, DEEP=7;
+const TABLE=1, TAIL=2, RELOCATE=3, SUMMARY=4, SLOT=5, PICK=6, DEEP=7, SLOTS=9, SNAPSHOT=10;
 const encodeVa = va => [Number(va & 0xffffffffn),Number(va >> 32n)];
 function run(cmd, input, n=0, arg=0, output=input.length) {
   const words=Uint32Array.from(input);
@@ -25,13 +25,63 @@ export function autoMetadataTable(entries, helpers) {
     const [addr,value]=entries[i];
     if (!keys.has(addr)) keys.set(addr,keys.size);
     words[1+2*i]=keys.get(addr);
-    words[2+2*i]=helpers ? value : 1;
+    words[2+2*i]=addr==null || value==null ? 0 : helpers ? value : 1;
   }
   const order=run(TABLE,words.subarray(0,1+2*n+keys.size),n,keys.size,1+n);
   const table=new Map();
   for (let i=0;i<order[0];i++) {
     const [key,value]=entries[order[1+i]];
     table.set(key,value);
+  }
+  return table;
+}
+
+// Preserve exact values for the public Map and return the verifier's
+// compact ABI for automatic calls. Only out-of-width or oversized inputs
+// use the native token-table operation, which accepts arbitrary BigInt keys.
+export function autoPackedIvars(addresses, values, packed=true, helpers=false) {
+  const n=addresses.length, bytes=4*(1+6*n);
+  function tokenTable() {
+    const entries=[];
+    for(let i=0;i<n;++i) {
+      const addr=addresses[i], value=values[i];
+      entries.push([addr,typeof value==='number' && !helpers
+        ? Number.isSafeInteger(value) ? BigInt(value) : null : value]);
+    }
+    return autoMetadataTable(entries,helpers);
+  }
+  if (bytes>8*1024*1024) return tokenTable();
+  const input=new BigUint64Array(2*n), numbers=new Float64Array(input.buffer);
+  const tags=new Uint32Array(n);
+  for (let i=0;i<n;++i) {
+    const addr=addresses[i], value=values[i];
+    if (addr==null || value==null) continue;
+    if (addr<0n || addr>0xffffffffffffffffn) return tokenTable();
+    input[2*i]=addr;
+    if (helpers) {
+      tags[i]=3;
+      input[2*i+1]=BigInt(value);
+    } else if (typeof value==='number') {
+      tags[i]=2;
+      numbers[2*i+1]=value;
+    } else {
+      tags[i]=1;
+      input[2*i+1]=value;
+    }
+  }
+  const result=requireAutoBatch('auto_accessor','hex_auto_accessor',bytes,(scan,buffer,ptr)=>{
+    const data=new BigUint64Array(buffer,ptr,2*n);
+    data.set(input);
+    new Uint32Array(buffer,ptr+16*n,n).set(tags);
+    if (scan(ptr,bytes,SNAPSHOT,n,+!packed)) return null;
+    const size=new Uint32Array(buffer,ptr+bytes-4,1)[0];
+    return size<=n ? {size,packed:data.slice(0,2*size)} : null;
+  });
+  if(packed) return result;
+  const table=new Map();
+  for(let i=0;i<result.size;++i) {
+    const index=Number(result.packed[2*i+1]);
+    table.set(result.packed[2*i],helpers?values[index]:BigInt(values[index]));
   }
   return table;
 }
@@ -76,17 +126,33 @@ function lookup(goal) {
 }
 const size = n => Number.isSafeInteger(n) && n>0 && n<=0xffffffff ? n : 0;
 const storageCodes=['','storage-consistent','size-fits'];
-export function autoSlotProof(slot, goal, opts) {
-  const { getter:g, setter:s, candidate:c }=slot;
-  const field=c.field;
+function slotInput(slot, goal, opts) {
+  const { getter:g, setter:s, candidate:c }=slot || {};
+  const field=c?.field;
   const fit=lookup(goal)?.type(field?.type);
-  const input=[+!!g?.verified | +!!g?.getter<<1 | +!!g?.exclusive<<2,
+  return [+!!g?.verified | +!!g?.getter<<1 | +!!g?.exclusive<<2,
     +!!s?.verified | +!!s?.setter<<1 | +!!s?.fromArgument<<2,
     size(g?.measuredSize),size(field?.size),size(opts.pointerBytes),typeCode(field?.type)&15,
-    +(opts.legacySizeFits===true),+(fit==='conflict'),...c.evidence.map(e=>storageCodes.indexOf(e?.code))];
-  const out=run(SLOT,input,0,0,6);
-  return { getter:out[0]/100,setter:out[1]/100,storage:storageCodes[out[2]],index:out[3],
-    pointerBytes:out[4],changed:!!out[5] };
+    +(opts.legacySizeFits===true),+(fit==='conflict'),...(Array.isArray(c?.evidence) ? c.evidence : []).map(e=>storageCodes.indexOf(e?.code))];
+}
+function readSlot(out,i=0) {
+  return { getter:out[i]/100,setter:out[i+1]/100,storage:storageCodes[out[i+2]],index:out[i+3],
+    pointerBytes:out[i+4],changed:!!out[i+5] };
+}
+export function autoSlotProof(slot,goal,opts) {
+  return readSlot(run(SLOT,slotInput(slot,goal,opts),0,0,6));
+}
+export function autoSlotProofs(slots,goal,opts) {
+  if (!slots.length) return [];
+  const input=[];
+  for (const slot of slots) {
+    const row=slotInput(slot,goal,opts);
+    if (input.length+1+row.length>2097152) autoWasmRequired('auto_accessor','slots');
+    input.push(row.length);
+    for (const value of row) input.push(value);
+  }
+  const out=run(SLOTS,input,slots.length,0,6*slots.length);
+  return slots.map((_,i)=>readSlot(out,6*i));
 }
 
 export function autoPickMethods(methods, accessors, goal) {

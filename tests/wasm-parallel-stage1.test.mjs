@@ -80,6 +80,44 @@ test('REG-STAGE1-BATCH: classic parallel worker runs native branch and loop pass
   assert.deepEqual(calls(), [start[0] + 2, start[1] + 9]);
 });
 
+test('REG-STAGE1-SNAPSHOT: a retained header includes updates made on a later page', async () => {
+  const { context } = worker('scan-worker.js');
+  const code = new Uint32Array(16386).fill(nop);
+  // The first page saves a header but has no backedge. The second page
+  // writes x4 then B resets the live state. The last page kills x5.
+  code.set([0x58000004, back(8193, 0)], 8192);
+  code.set([0x58000005, back(16385, 0)], 16384);
+  const input = { file:new Blob([code]), chunkStart:0, chunkEnd:code.byteLength,
+    region:{vmAddr:base, fileOffset:0n, size:BigInt(code.byteLength)}, functionStarts:[base] };
+  const core = context.HexScanCore;
+  const oracle = await core.scanStage1Chunk(input);
+  assert.deepEqual([...oracle.loopKillMasks], [48]);
+  const actual = await core.scanStage1Chunk({...input, bridge, autoWasm:true});
+  assert.deepEqual(actual.loopKillAddrs, oracle.loopKillAddrs);
+  assert.deepEqual(actual.loopKillMasks, oracle.loopKillMasks);
+});
+
+test('REG-STAGE1-OWNERS: automatic loop ownership and cross-page mask union require Wasm', async () => {
+  const { context } = worker('scan-worker.js');
+  const input = fixture();
+  const core = context.HexScanCore;
+  const expected = await core.scanStage1Chunk(input);
+  let pages = 0;
+  const native = { ...bridge, wasmDiscoveryDecisions(...args) {
+    if (args[1] === 22 && args[3] === 9) pages++;
+    return bridge.wasmDiscoveryDecisions(...args);
+  }};
+  const result = await core.scanStage1Chunk({...input, bridge:native, autoWasm:true});
+  assert.equal(pages, 2);
+  assert.deepEqual(result.loopKillAddrs, expected.loopKillAddrs);
+  assert.deepEqual(result.loopKillMasks, expected.loopKillMasks);
+  assert.deepEqual(result.crossChunkForwardTargets, expected.crossChunkForwardTargets);
+  await assert.rejects(core.scanStage1Chunk({...input, autoWasm:true,
+    bridge:{...native, wasmDiscoveryDecisions:() => null}}), /AUTO_WASM_REQUIRED: loop_owners/);
+  const malformed = new Uint32Array([0, 0xffffffff, 12, 4, 16, 8, 0, 0]);
+  assert.equal(bridge.wasmDiscoveryDecisions(malformed, 22, 1, 9, 2, 20), null);
+});
+
 test('REG-STAGE1-BATCH: standard single worker uses the same entry kills for scan and xrefs', async () => {
   const { context } = worker('worker.js');
   const { file, region, functionStarts } = fixture();

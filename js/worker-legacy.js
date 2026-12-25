@@ -1897,6 +1897,65 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
     arr.push(c); pendingWindows.push(c);
   };
 
+  // REG-DISCOVERY-EVENTS: the worker owns file I/O, external set lookups
+  // and cap accounting. Wasm resolves the ordered discovery events and
+  // assembles all signatures, including the last incomplete window.
+  const queues = [null, postRet, postIndirectBranch, postBranch, postTrap];
+  const carry = new Uint32Array(27);
+  // An overflowing unsigned target wraps below lo and cannot name a
+  // local start. Never truncate the 64-bit VA before computing this bound.
+  const targetExtent = hi <= 1n << 64n ? total : Number((1n << 64n) - lo);
+  let retained = 0;
+  let eventBuffer;
+  const consumeEvents = (events, dv, offset, final = false) => {
+    const length = events.length / 2;
+    const count = retained + length;
+    if (!count) return;
+    const size = 1 + count * 9;
+    if (!eventBuffer || eventBuffer.length < size) eventBuffer = new Uint32Array(size);
+    const packet = eventBuffer.subarray(0, size);
+    packet[0] = targetExtent;
+    packet.set(carry.subarray(0, retained * 9), 1);
+    for (let e = 0, j = 1 + retained * 9; e < length; ++e, j += 9) {
+      const header = events[e * 2], delta = events[e * 2 + 1];
+      const local = (header & 65535) * 4;
+      packet[j] = offset + local;
+      packet[j + 1] = header;
+      packet[j + 2] = dv.getUint32(offset - pos + local, true);
+      packet[j + 3] = delta;
+      packet[j + 4] = 0;
+      if (relocatedBranchSites || noreturnTargets.size !== 0) {
+        const pc = lo + BigInt(offset + local);
+        packet[j + 4] = +!!relocatedBranchSites?.has(pc) |
+          (noreturnTargets.size !== 0 && noreturnTargets.has(BigInt.asUintN(64, pc + BigInt(delta))) ? 2 : 0);
+      }
+    }
+    const flags = +(retained === 3) | (+final << 1);
+    const rows = bridge.wasmDiscoveryDecisions?.(packet, 22, count, 8, total, flags);
+    if (!rows || rows.length % 9 || rows.length > count * 9) {
+      throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_events'), { code:'AUTO_WASM_REQUIRED' });
+    }
+    retained = Math.min(3, count);
+    carry.set(packet.subarray(size - retained * 9));
+    for (let j = 0; j < rows.length; j += 9) {
+      const actions = rows[j], queue = queues[actions & 7];
+      const pc = lo + BigInt(rows[j + 1]);
+      if ((actions & 8) && dataCandidates.has(pc)) addAux(indirectFallthroughData, pc);
+      if ((actions & 16) && found.size < cap) found.add(pc);
+      if (queue && reserveAux(2)) queue.push({
+        addr:pc, word:rows[j + 3], nextWord:rows[j + 4], thirdWord:rows[j + 5],
+        kinds:rows[j + 6], nextTarget:rows[j + 7], thirdTarget:rows[j + 8],
+      });
+      if ((actions & 32) && reserveAux()) postNoreturn.push(pc);
+      if (actions & 448) {
+        const target = lo + BigInt(rows[j + 2]);
+        if (actions & 64) addAux(conditionalTargets, target);
+        if (actions & 128) addAux(directBranchTargets, target);
+        if ((actions & 256) && found.size < cap) found.add(target);
+      }
+    }
+  };
+
   const maybeYield = createYielder(16);
   while (pos < total) {
     if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
@@ -1907,7 +1966,9 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
     const dv = new DataView(blk.buffer, blk.byteOffset, words * 4);
     for (const { base, events, length } of functionDiscoveryBatches(bridge, blk, words, false, autoWasm)) {
       if (cancelled(requestId, epoch)) return { starts: [], cancelled: true };
-      for (let row = 0; row < length; row++) {
+      if (autoWasm) {
+        consumeEvents(events, dv, pos + base * 4);
+      } else for (let row = 0; row < length; row++) {
         const header = events ? events[row * 2] : 0;
         const i = base + (events ? header & 0xffff : row);
         const w = dv.getUint32(i * 4, true);
@@ -1915,10 +1976,9 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
         const currentKind = events ? (header >>> 16) & 255 : Words.classifyWord(w);
         const prologue = events ? !!(header & DISCOVERY_PROLOGUE) : looksLikePrologue(w);
 
-        const isDirect=autoWasm?!!(header&(1<<26)):Words.isBranchImm(w);
-        const isIndirect=autoWasm?!!(header&(1<<27)):Words.isBr(w);
-        const isReturn=autoWasm?!!(header&(1<<28)):Words.isRet(w);
-        const delta=autoWasm && isDirect?events[row*2+1]:null;
+        const isDirect=Words.isBranchImm(w);
+        const isIndirect=Words.isBr(w);
+        const isReturn=Words.isRet(w);
         if (prevIndirect && dataCandidates.has(pc) && !prologue && !isDirect && !isReturn) {
           addAux(indirectFallthroughData, pc);
         }
@@ -1927,8 +1987,8 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
         for (let q = pendingWindows.length - 1; q >= 0; q--) {
           const c = pendingWindows[q];
           const d = pc - c.addr;
-          if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; c.nextDelta=delta; }
-          else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; c.thirdDelta=delta; pendingWindows.splice(q, 1); }
+          if (d === 4n) { c.nextWord = w; c.nextKind = currentKind; }
+          else if (d === 8n) { c.thirdWord = w; c.thirdKind = currentKind; pendingWindows.splice(q, 1); }
           else if (d > 8n) pendingWindows.splice(q, 1);
         }
 
@@ -1945,7 +2005,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
           if (reserveAux()) postNoreturn.push(pc);
         }
 
-        if (autoWasm?currentKind===Words.KIND.CONDBR:Words.isCondBranch(w)) {
+        if (Words.isCondBranch(w)) {
           const t = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.condBranchTarget(w, pc);
           if (t != null && t >= lo && t < hi) addAux(conditionalTargets, t);
         }
@@ -1957,7 +2017,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
 
         // bl の飛び先
         let callTarget = null;
-        if ((autoWasm?currentKind===Words.KIND.CALL:Words.isCallImm(w)) && !relocatedBranchSites?.has(pc)) {
+        if ((Words.isCallImm(w)) && !relocatedBranchSites?.has(pc)) {
           callTarget = events ? BigInt.asUintN(64, pc + BigInt(events[row * 2 + 1])) : Words.branchImm26(w, pc);
           if (callTarget != null && callTarget >= lo && callTarget < hi && found.size < cap) found.add(callTarget);
         }
@@ -1977,6 +2037,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
 
   let starts;
   if (autoWasm) {
+    consumeEvents([], null, 0, true);
     const addWindows=(source,mode)=>{
       const cohort=dataCandidates.size, falls=indirectFallthroughData.size;
       const rows=new Uint32Array(8*Math.min(source.length,32768));
@@ -1987,20 +2048,18 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
           rows[j]=+conditionalTargets.has(a) | (+directBranchTargets.has(a)<<1) |
             (+indirectFallthroughData.has(a)<<4) | (+found.has(a)<<5);
           rows[j+1]=c.word; rows[j+2]=c.nextWord; rows[j+3]=c.thirdWord;
-          rows[j+4]=(c.kind??255) | ((c.nextKind??255)<<8) | ((c.thirdKind??255)<<16);
+          rows[j+4]=c.kinds ?? 0xffffff;
           rows[j+5]=Number(a-lo);
           rows[j+6]=rows[j+7]=0xffffffff;
           if (mode===3) {
             for (let s=0;s<2;++s) {
-              const delta=s?c.thirdDelta:c.nextDelta;
-              if (delta==null) continue;
-              const pc=a+BigInt(4+s*4);
-              if (relocatedBranchSites?.has(pc)) continue;
-              const target=BigInt.asUintN(64,pc+BigInt(delta));
+              const dest=s?c.thirdTarget:c.nextTarget;
+              if (dest===0xffffffff) continue;
+              const target=lo+BigInt(dest);
               rows[j]|=(+found.has(target) | +dataCandidates.has(target))<<(2+s);
-              if (target>=lo && target<hi) rows[j+6+s]=Number(target-lo);
+              rows[j+6+s]=dest;
             }
-          } else if (mode===5) rows[j]|=(+found.has(a+4n) | +dataCandidates.has(a+4n))<<6;
+          }
         }
         const result=bridge.wasmDiscoveryDecisions?.(rows.subarray(0,n*8),22,n,mode,cohort,falls);
         if (!result) throw new Error('AUTO_WASM_REQUIRED: function_windows');
@@ -2015,8 +2074,25 @@ async function guessFunctions({ regionId, limit, requestId, epoch, autoWasm = fa
     addWindows(postTrap,2);
     addWindows(postBranch,3);
     addWindows(postNoreturn,4);
-    let previous;
-    do { previous=found.size; addWindows(postBranch,5); } while (previous!==found.size && found.size<cap);
+    // REG-DISCOVERY-CHAIN: one bounded WASM pass for all consecutive
+    // tail branches, including chains spanning two 32k window batches.
+    const count = postBranch.length;
+    if (count && found.size < cap) {
+      const runs = new Uint32Array(count * 3);
+      for (let i = 0; i < count; ++i) {
+        const {addr, kinds} = postBranch[i];
+        const next = addr + 4n;
+        runs[i*2] = Number(addr - lo);
+        runs[i*2+1] = ((kinds & 255) << 8) | +conditionalTargets.has(addr) |
+          (+directBranchTargets.has(addr) << 1) | (+found.has(addr) << 5) |
+          (+(found.has(next) || dataCandidates.has(next)) << 6);
+      }
+      const mask = bridge.wasmDiscoveryDecisions?.(runs, 22, count, 7, Math.ceil(cap - found.size));
+      if (mask?.length !== count) {
+        throw Object.assign(new Error('AUTO_WASM_REQUIRED: function_branch_runs'), {code:'AUTO_WASM_REQUIRED'});
+      }
+      for (let i = 0; i < count; ++i) if (mask[i]) found.add(postBranch[i].addr);
+    }
     addWindows(Array.from(dataCandidates),6);
     if (found.size) {
       const data=new Uint32Array(4*found.size);
@@ -3083,7 +3159,7 @@ if (n >= MAX_SHAPE_EVENTS) capped = true;
  * ベースレジスタが本当に self かどうかまでは、ここでは判定しない
  * （それは呼び出し側が、その関数がどのクラスのメソッドかで絞る）。
  */
-async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm }) {
+async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm, fieldPacket }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const cap = autoWasm ? 0 : Math.min(Number(limit) || 2000, 4000);
@@ -3110,8 +3186,16 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await globalThis.Words.initWasmBridge?.();
   const slots = autoWasm ? Array.from(wanted.values()) : null;
   const state = slots ? new Uint32Array(6 + 4 * slots.length) : null;
+  // REG-FIELD-PACKET: keep per-hit records in their native layout across
+  // postMessage. Only the consumer constructs public JS objects. The
+  // opt-in wire leaves direct worker callers and manual mode untouched.
+  const pages = autoWasm && fieldPacket === 1 ? [] : null;
+  function packet(cancelled, capped, complete) {
+    return { fieldPacket:1, keys:Array.from(wanted.keys()), vm:region.vmAddr,
+      pages, cancelled, capped, complete, __transfer:pages.map(page => page.hits.buffer) };
+  }
   function nativeQuery(words) {
-    const rows = bridge?.wasmScanArm64FieldMatches?.(words, state);
+    const rows = bridge?.wasmScanArm64FieldMatches?.(words, state, !!pages);
     if (!rows) throw new Error('AUTO_WASM_REQUIRED: fieldAccess');
     return rows;
   }
@@ -3166,7 +3250,8 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   let pos = 0;
   while (pos < total && !allFull()) {
-    if (cancelled(requestId, epoch)) return { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
+    if (cancelled(requestId, epoch)) return pages ? packet(true, false, false)
+      : { results: firstOf(), groups: groupsOf(), cancelled: true, capped: false, complete: false };
     const wantBytes = Math.min(SCAN_BLOCK, total - pos);
     const blk = await readRange(region.fileOffset + BigInt(pos), wantBytes);
     if (blk.length < 4) break;
@@ -3178,7 +3263,9 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
       const part = block.subarray(off, off + step);
       if (state) {
         const rows = nativeQuery(part);
-        for (let j = 0; j < rows.length; j += 3) {
+        if (pages) {
+          if (rows.length) pages.push({ first:pos / 4 + off, hits:rows });
+        } else for (let j = 0; j < rows.length; j += 3) {
           const byteOff = pos + (off + rows[j + 1]) * 4, flags = rows[j + 2];
           slots[rows[j]].out.push({
             row: byteOff / 4, addr: region.vmAddr + BigInt(byteOff),
@@ -3216,6 +3303,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   const capped = state ? !!state[5] : Array.from(wanted.values()).some((s) => s.out.length >= cap);
   const complete = pos >= total && !capped;
+  if (pages) return packet(false, capped, complete);
   return { results: firstOf(), groups: groupsOf(), cancelled: false, capped, complete };
 
   function firstOf() {

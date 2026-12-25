@@ -18,7 +18,7 @@ const ORIGIN = [null, 'imm', 'arg', 'field', 'call', 'computed', 'stack', 'globa
 const LEVEL = { 100:'confirmed', 85:'high', 75:'high', 60:'inferred' };
 const LOAD=1, STORE=2, CALL=4, RET=8, BRANCH=16, COND=32, PAIR=64, STACK=128, INDEXED=256;
 const PRE=512, POST=1024, IMM=2048, JOIN=8192, SELF=16384, CMP=32768, PROP=65536;
-const UNKNOWN=131072, CLAMP=8388608, DIRECT=16777216, START=67108864, FUSED=536870912;
+const UNKNOWN=131072, CLAMP=8388608, DIRECT=16777216, START=67108864;
 const wide = (a, i) => BigInt(a[i]) | (BigInt(a[i+1]) << 32n);
 const signed = (a, i) => BigInt.asIntN(64, wide(a, i));
 const reg = r => r < 31 ? 'x'+r : r === 31 ? 'sp' : r < 64 ? 'v'+(r-32) : null;
@@ -239,7 +239,8 @@ export function verifyAutoRows(addr, rows, chunkRows) {
     if (verify(ptr,bytes,n,pc,symbols)!==0) return null;
     const p=input.length;
     if (raw[p]>n*2 || raw[p+1]>capacity || (raw[p+2]!==1 && raw[p+2]!==2)) return null;
-    return raw.slice(p,p+steps+raw[p+1]*STEP);
+    if (raw[p+14]!==1) return null;
+    return raw.slice(p,p+steps+raw[p+1]*STEP+n);
   });
   const engine=a[2]===1 ? 'wasm-ssa' : 'wasm-scan';
   const instructions=[], calls=[], basicBlocks=[], constants=[], scoped=[], all=[], visible=[];
@@ -257,18 +258,18 @@ export function verifyAutoRows(addr, rows, chunkRows) {
     basicBlocks[basicBlocks.length-1].endRow=row;
     fields.set([a[p],a[p+1],f,a[p+19]],4*i);
     masks[i]=a[p+21];
+    const projection=a[a.length-n+i];
     if (f&CMP) {
       const fact={ row, address, register:reg(a[p+20]), value:wide(a,p+6), float:null,
         mnemonic:t.mnemonic, engine, propagated:!!(f&PROP) };
       constants.push(fact);
-      if (!a[12] || !fact.propagated) scoped.push(fact);
+      if (projection&16) scoped.push(fact);
     }
     if (a[p+19]!==NONE) {
-      const j=a[p+19], q=SUMMARY+j*ROW, g=a[q+8];
-      const exact=!!(g&CMP) && a[q+20]===a[p+11];
-      const value=g&IMM ? wide(a,q+2) : g&FUSED ? 0n : exact ? wide(a,q+6) : null;
+      const j=a[p+19], q=SUMMARY+j*ROW, source=projection&3;
+      const value=source===1 ? wide(a,q+2) : source===2 ? 0n : source===3 ? wide(a,q+6) : null;
       guards[i]={ row:startRow+j, address:pc+4n*BigInt(j), mnemonic:mn[j], value, float:null,
-        engine:exact ? engine : null, propagated:exact && !!(g&PROP) };
+        engine:projection&4 ? engine : null, propagated:!!(projection&8) };
     }
   }
   for (let i=0; i<a[0]; ++i) {

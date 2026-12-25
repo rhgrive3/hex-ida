@@ -1,5 +1,6 @@
 #include "hex_abi.hpp"
 #include "arm64_insn_bits.hpp"
+#include "analysis/auto_rank_pattern.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
 namespace hex::runtime { Arena* shared_scratch_arena(); }
@@ -133,6 +134,27 @@ uint64_t wide(const U* p) { return p[0] | (uint64_t(p[1])<<32); }
 // JS gathers those bytes only. Pass 1 classifies and increments the counters.
 extern "C" HEX_WASM_EXPORT("hex_auto_tiny")
 HexStatus hex_auto_tiny(U* buf,U bytes,U n,U limit,U length,uint64_t base,U pass) {
+  // REG-TINY-FAMILY (tiny-func-classifier.test.mjs). Trim before
+  // measuring an architecture such as "  X86_64  ". An embedded NUL
+  // must not turn a longer unknown identifier into a known family.
+  if (pass==2) {
+    if (!valid(buf,bytes) || bytes<40 || n>(bytes-40)/2) return HEX_ERR_INVALID_ARG;
+    const auto text=hex::preset::trim({reinterpret_cast<const char16_t*>(buf+10),n});
+    double max;
+    __builtin_memcpy(&max,buf,8);
+    if (!__builtin_isfinite(max) || max<=0) return HEX_ERR_INVALID_ARG;
+    buf[0]=max>=0x7fffffff ? 0x7fffffff : U(max);
+    buf[1]=buf[0] ? 1048576/buf[0] : 0;
+    if (buf[1]>8192) buf[1]=8192;
+    if (!buf[1] && buf[0]) buf[1]=1;
+    auto* name=reinterpret_cast<B*>(buf+2);
+    __builtin_memset(name,0,32);
+    if (text.n<32) for (U i=0;i<text.n;++i) {
+      const auto c=hex::preset::fold(text[i]);
+      name[i]=c && c<128 ? B(c) : 255;
+    }
+    return HEX_OK;
+  }
   if (!valid(buf,bytes) || !n || n>8192 || !limit || pass>1 ||
       bytes/4<16+8*n) return HEX_ERR_INVALID_ARG;
   const auto arch=family(reinterpret_cast<const B*>(buf+8));

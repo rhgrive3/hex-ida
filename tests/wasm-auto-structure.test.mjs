@@ -143,3 +143,208 @@ test('automatic structure analysis cannot silently switch engines or overrun scr
     else globalThis.HEX_ENGINE = saved;
   }
 });
+
+test('REG-AUTO-INDEX: scoped native lookup preserves high bits, nested extents, gap and duplicate policy', async () => {
+  const { autoIndices } = await import('../js/analysis/auto-structure-wasm.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { ProgramIndex } = await import('../js/program.js');
+  const { getWasmCallCount } = await import('../js/core/wasm-telemetry.js');
+  const funcs = BigUint64Array.from({length: 400}, (_,i) => origin + BigInt(i*16));
+  const regions = [{vmAddr:origin,size:8192n,exec:true}, {vmAddr:funcs[10],size:32n,exec:true}];
+  const ends = new BigUint64Array(400);
+  ends[0] = funcs[300];
+  ends[10] = funcs[20];
+  ends[300] = funcs[301];
+  const addrs = BigUint64Array.of(funcs[0],funcs[1],funcs[1],funcs[2],funcs[3],funcs[4]);
+  const sym = new SymbolIndex({funcs,funcEnds:ends,regions,addrs,
+    names:['_objc_msgSendSuper2_stret_debug','ignored','objc_msgSend$日本語:','_objc_msgSend$','objc_msgSendSuper3','objc_msgSend$bad\n']});
+  const to = BigUint64Array.from({length: 66000}, (_,i) => i%3 ? funcs[i%5] : BigInt(i));
+  const from = new BigUint64Array(to.length).fill(funcs[1]);
+  const kinds = Uint8Array.from({length: 128}, (_,i) => i%27);
+  const p = new ProgramIndex({callFrom:from,callTo:to,refFrom:from,refTo:to,refKind:new Uint8Array(to.length),
+    vmAddr:origin,kinds,kindsCovered:kinds.length,words:kinds.length},sym,regions[0]);
+  const before = getWasmCallCount('auto_structure.28');
+  const { program, symbols } = autoIndices(p,sym);
+  assert.equal(program.symbols,symbols);
+  assert.deepEqual(program._callToOrder(),p._callToOrder());
+  assert.ok(getWasmCallCount('auto_structure.28')>before);
+  for (const va of [0n,funcs[0],funcs[1],funcs[4],funcs[10]+4n,funcs[250]+1n,funcs[310]+1n,funcs[399]+1n,0xffffffffffffffffn]) {
+    assert.deepEqual(symbols.functionAt(va),sym.functionAt(va));
+    assert.equal(symbols.functionStartAt(va),sym.functionStartAt(va));
+    assert.equal(program.callCountOf(va),p.callCountOf(va));
+  }
+  assert.deepEqual(program.statsOf(origin,origin+1000n),p.statsOf(origin,origin+1000n));
+  assert.deepEqual(program._objcMsgSendIndex(),p._objcMsgSendIndex());
+  assert.deepEqual([...program._objcMsgSendIndex().stubsBySelector.keys()],['日本語:']);
+  assert.deepEqual(program.functionsReferencing(2n,256n,2,true),p.functionsReferencing(2n,256n,2,true));
+  sym.setFunctionRegions([{vmAddr:origin,size:1024n,exec:true}]);
+  assert.equal(symbols._functionEnd(0),null);
+  const saved=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>program.callCountOf(origin),{code:'AUTO_WASM_REQUIRED'});
+    assert.throws(()=>symbols.functionAt(origin),{code:'AUTO_WASM_REQUIRED'});
+    assert.equal(p.callCountOf(origin),8800);
+  } finally {
+    if (saved==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=saved;
+  }
+});
+
+test('REG-AUTO-EDGE: stable grouping, budget prefixes and exclusive 64-bit region end',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const start=0xfffffffffffff000n;
+  const symbols=new SymbolIndex({funcs:[start,start+128n],funcEnds:[start+128n,start+256n]});
+  const regions=[{vmAddr:0n,size:0n},{vmAddr:start,size:-1n},{vmAddr:start,size:4096n}];
+  const to=BigUint64Array.of(start+128n,start,start+128n,start,start+128n);
+  const from=BigUint64Array.of(start,start+4n,start+8n,start+8n,start+12n);
+  const p=new ProgramIndex({callFrom:from,callTo:to,callKind:Uint8Array.of(1,0,0,2,0),regions},symbols,null);
+  const {program}=autoIndices(p,symbols);
+  assert.equal(program._regionFor(0n),null);
+  assert.equal(program._regionFor(0xffffffffffffffffn),p.regions[2]);
+  for (let i=0;i<=6;++i) {
+    const options=()=>{let left=i;return {limit:3,budget:{spend:()=>--left>=0}};};
+    for (const [fn,addr] of [['callersOf',start+128n],['calleesOf',start]]) {
+      const actual=program[fn](addr,options()),expected=p[fn](addr,options());
+      assert.deepEqual(actual,expected);
+      assert.equal(actual.budgetExhausted,expected.budgetExhausted);
+      assert.equal(actual.queryLimited,expected.queryLimited);
+    }
+  }
+});
+
+test('REG-REF-SITES native admission preserves first encounter, unknown sites, totals and the first sixteen samples',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const n=16391, refFrom=BigUint64Array.from({length:n},(_,i)=>BigInt(32+(i%24)));
+  refFrom[0]=4n;
+  refFrom[1]=8n;
+  refFrom[2]=12n;
+  const sym={functionCount:1,functionStartAt:x=>x===4n?null:x===8n?4n:x===12n?0n:32n};
+  const p=new ProgramIndex({refFrom,refTo:new BigUint64Array(n).fill(9n),
+    refKind:Uint8Array.from({length:n},(_,i)=>i%3)},sym);
+  const {program}=autoIndices(p,sym);
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  for (let i=0;i<48;i++) program.functionsReferencing(8n);
+  const before=getWasmCallCount('auto_structure.29');
+  for(const limit of [0,2,4]) {
+    const actual=program.functionsReferencing(9n,1n,limit,true);
+    const manual=p.functionsReferencing(9n,1n,limit,true);
+    assert.deepEqual(actual,manual);
+    assert.equal(actual.queryLimited,manual.queryLimited);
+  }
+  assert.deepEqual(program.functionsReferencing(8n),p.functionsReferencing(8n));
+  assert.equal(getWasmCallCount('auto_structure.29'),before);
+  assert.deepEqual(program.functionsReferencing(8n,2n),p.functionsReferencing(8n,2n));
+});
+
+test('REG-OWNER-PAGES: older explicit owners, unknown gaps and exact starts survive page splits',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const funcs=BigUint64Array.from({length:49154},(_,i)=>origin+BigInt(i)*16n);
+  const ends=new BigUint64Array(funcs.length);
+  ends[0]=origin+128n;
+  ends[2]=funcs[2]+1n;
+  const sym=new SymbolIndex({funcs,funcEnds:ends});
+  const source=new ProgramIndex({},sym);
+  const {program}=autoIndices(source,sym);
+  const input=[origin-1n,origin,origin+35n,funcs.at(-1),funcs.at(-1)+4n,funcs[1]+4n];
+  const sites=Array.from({length:32769},(_,i)=>input[i%input.length]);
+  const expected=input.map(site=>source.functionStartOf(site));
+  const actual=program[Symbol.for('hex.autoIndex')].ownersFor(program,sites);
+  assert.deepEqual(actual,sites.map((_,i)=>expected[i%expected.length]));
+});
+
+test('REG-INDEX-TRAFFIC: stable equal targets across sort and count windows use one native directory', async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const high=0xffffffffffffffffn, to=new BigUint64Array(524292).fill(origin);
+  to[0]=high; to[524287]=0n; to[524288]=high; to[524289]=1n;
+  const sym=new SymbolIndex({funcs:BigUint64Array.of(origin)});
+  const source=new ProgramIndex({callTo:to,callFrom:new BigUint64Array(to.length)},sym,null);
+  const {program}=autoIndices(source,sym), order=program._callToOrder();
+  assert.deepEqual([...order.slice(0,4)],[524287,524289,1,2]);
+  assert.deepEqual([...order.slice(-5)],[524286,524290,524291,0,524288]);
+  const targets=[origin,high,0n,1n,2n];
+  const index=program[Symbol.for('hex.autoIndex')];
+  const before=getWasmCallCount('auto_structure.29');
+  assert.deepEqual([...index.callCounts(program,targets)],[524288,2,1,1,0]);
+  assert.deepEqual(targets.map(k=>program.callCountOf(k)),[524288,2,1,1,0]);
+  assert.equal(getWasmCallCount('auto_structure.29'),before);
+  program.callCountOf=()=>12;
+  assert.equal(index.callCounts(program,targets),null);
+});
+
+test('REG-OWNER-RESIDENT: shared reset, replacing extents and forced JS preserve engine isolation',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const funcs=BigUint64Array.from({length:4096},(_,i)=>origin+16n*BigInt(i));
+  const sym=new SymbolIndex({funcs});
+  const {program,symbols}=autoIndices(new ProgramIndex({},sym,null),sym);
+  const before=getWasmCallCount('auto_structure.39');
+  const site=origin+8n;
+  assert.equal(symbols.functionStartAt(site),origin);
+  const ex=getHexEngineExports(),ptr=ex.hex_engine_scratch_alloc(262144);
+  try {
+    assert.ok(ptr);
+    new Uint8Array(ex.memory.buffer,ptr,262144).fill(255);
+  } finally { ex.hex_engine_scratch_reset(); }
+  assert.deepEqual(program[Symbol.for('hex.autoIndex')].ownersFor(program,Array(256).fill(site)),Array(256).fill(origin));
+  assert.equal(getWasmCallCount('auto_structure.39')-before,2);
+  sym.funcEnds=new BigUint64Array(funcs.length);
+  sym.funcEnds[0]=origin+4n;
+  assert.equal(symbols.functionStartAt(site),null);
+  const saved=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>symbols.functionStartAt(site),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (saved==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=saved;
+  }
+  for (const [op,n,m,flags] of [[28,1,0,4],[39,1,0xffffffff,1],[40,1,0xffffffff,1]]) {
+    const ptr=ex.hex_engine_scratch_alloc(32);
+    try { assert.equal(ex.hex_auto_structure(ptr,op===28 ? 24 : 32,op,n,m,flags),-1); }
+    finally { ex.hex_engine_scratch_reset(); }
+  }
+});
+
+test('REG-INDEX-COLD: a single call or reference query avoids allocating a full run index',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const targets=BigUint64Array.from({length:32768},(_,i)=>origin+BigInt(i));
+  const p=new ProgramIndex({callFrom:targets,callTo:targets,refFrom:targets,refTo:targets,
+    refKind:new Uint8Array(targets.length)},null);
+  const {program}=autoIndices(p,null);
+  const before=getWasmCallCount('auto_structure.40');
+  assert.equal(program.callCountOf(origin),1);
+  assert.deepEqual(program.functionsReferencing(origin-1n),p.functionsReferencing(origin-1n));
+  assert.equal(getWasmCallCount('auto_structure.40'),before);
+});
+
+test('REG-SITE-WINDOW: resolve 65537 ranges once and reject malformed bulk windows',async()=>{
+  const {resolveSites}=await import('../js/analysis/auto-structure-wasm.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const functions=Array.from({length:65537},(_,i)=>({start:BigInt(4*i),end:BigInt(4*i+3)}));
+  Object.defineProperty(functions,Symbol.for('hex.normalizedFunctions'),{value:true});
+  const before=getWasmCallCount('auto_structure.3'),hits=[];
+  resolveSites([{off:1n},{off:3n},{off:262144n}],{functions,textVa:0n},
+    (owner,_hit,_known,index)=>hits.push([owner,index]));
+  assert.deepEqual(hits,[[0n,0],[262144n,65536]]);
+  assert.equal(getWasmCallCount('auto_structure.3')-before,1);
+  const ex=getHexEngineExports(), p=ex.hex_engine_scratch_alloc(128);
+  try {
+    for(const [op,n,m,f] of [[41,0xffffffff,1,0],[41,7,9,1],[41,8,8,2],[42,3,2,0]]) {
+      new Uint32Array(ex.memory.buffer,p,32).fill(0);
+      assert.equal(ex.hex_auto_structure(p,128,op,n,m,f),-1);
+    }
+  } finally {ex.hex_engine_scratch_reset();}
+});

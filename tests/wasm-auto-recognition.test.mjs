@@ -188,3 +188,190 @@ test('native knowledge propagation keeps confidence, ambiguity, rejection and tr
     else globalThis.HEX_ENGINE=old;
   }
 });
+
+test('REG-SYMBOL-STREAM: bounded native recognition preserves stable ranking and delayed evidence', async () => {
+  const { buildRecognitionState } = await import('../js/app.js');
+  const names = [null,'j_thunk','_swift_retain','Game::method_9','A\u2028B::method_7','😺::method_55'];
+  const base = 0xfedcba9876000000n;
+  const funcs = Array.from({length:8200},(_,i)=>base+BigInt(i)*16n);
+  const sym = {
+    gen:3, functionCount:funcs.length, funcs, functionStartsComplete:true,
+    functionWindowBound:addr=>addr+16n,
+    nameAt:addr=>names[Number(addr-base)/16%names.length],
+  };
+  const owner = {className:'Hero'};
+  const options = {sym, fields:{ ownersOf:()=>[owner], ownerOf:()=>owner }, knowledgeLimit:0};
+  const before = getWasmCallCount('auto_recognize_symbols');
+  const state = await buildRecognitionState({...options,autoWasm:true});
+  assert.equal(getWasmCallCount('auto_recognize_symbols')-before,2);
+  const expected = await buildRecognitionState(options);
+  owner.className = 'changed';
+  const row = state.records[0], next = state.records[1];
+  assert.equal(typeof Object.getOwnPropertyDescriptor(row,'fingerprint').get,'function');
+  assert.deepEqual(state,expected);
+  assert.equal(row.fingerprint,row.fingerprint);
+  row.fingerprint.semantic.writes.push(1);
+  assert.deepEqual(next.fingerprint.semantic.writes,[]);
+  assert.equal(row.fingerprint.objc.class,'Hero');
+  assert.equal(Object.isFrozen(row.fingerprint),true);
+  const cancelled = await buildRecognitionState({...options,autoWasm:true,
+    isCurrent:()=>getWasmCallCount('auto_recognize_symbols')===before+2});
+  assert.equal(cancelled,null);
+});
+
+test('REG-SYMBOL-STREAM: reject out-of-range names and malformed batches before reading text', async () => {
+  const { buildRecognitionState } = await import('../js/app.js');
+  const sym = {gen:1, functionCount:1, funcs:[1n], nameAt:()=> 'x'.repeat(524288)};
+  await assert.rejects(buildRecognitionState({sym,autoWasm:true}), {code:'AUTO_WASM_REQUIRED'});
+  const {autoSymbolWindows} = await import('../js/recognition/classifier.js');
+  assert.throws(()=>autoSymbolWindows([{address:4n,ownerCount:2**32+1,objc:{class:'X'}}]),{code:'AUTO_WASM_REQUIRED'});
+  const ex = getHexEngineExports({_engine:'wasm'});
+  try {
+    const p = ex.hex_engine_scratch_alloc(40);
+    const data = new Uint32Array(ex.memory.buffer,p,10);
+    data.fill(0);
+    data[4] = 1;
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,40,1),0);
+    data[4] = 0;
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,39,1),0);
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,40,8193),0);
+    assert.notEqual(ex.hex_auto_recognize_symbols(p,42,1),0);
+    assert.equal(ex.hex_auto_recognize_symbols(p,40,1),0);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});
+
+test('REG-SYMBOL-INDEX: known start positions avoid repeat searches, stale hints never set bounds', async () => {
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { buildRecognitionState } = await import('../js/app.js');
+  const sym = new SymbolIndex({funcs:[4n,12n,28n]});
+  let searches = 0;
+  const floor = sym._floorFuncs;
+  sym._floorFuncs = function (addr) { searches++; return floor.call(this,addr); };
+  assert.equal(sym.functionWindowBound(4n,0),12n);
+  assert.equal(searches,0);
+  assert.equal(sym.functionWindowBound(12n,0),28n);
+  assert.equal(sym.functionWindowBound(8n,1),12n);
+  assert.equal(sym.functionWindowBound(12n,-1),28n);
+  assert.ok(searches>=3);
+  searches = 0;
+  const state = await buildRecognitionState({sym,autoWasm:true,knowledgeLimit:0});
+  assert.deepEqual(state.records.map(r=>r.fingerprint.size),[8,16,0]);
+  assert.equal(searches,0);
+});
+
+test('REG-SYMBOL-BOUNDS / REG-SYMBOL-ORDER: native windows and ranking preserve loader ceilings and topology', async () => {
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { buildRecognitionState } = await import('../js/app.js');
+  const funcs = [4n, 16n, 32n, 40n, 48n, 80n, 112n];
+  const loader = (start,end) => ({loaderEntryContracts:['DT_INIT'],
+    analysisWindow:{kind:'elf-loader-entry-section',start,end,sectionIndex:0}});
+  const sym = new SymbolIndex({
+    funcs, addrs:funcs, names:['j_a','unknown','X::method_1','j_b','Y::method_2','_swift_call','tail'],
+    funcEnds:new BigUint64Array([0n,29n,0n,0n,0n]),
+    regions:[{exec:true,vmAddr:4n,size:60n},{exec:true,vmAddr:100n,size:24n}],
+    functionProvenance:[loader(4n,70n),null,loader(32n,35n),loader(32n,42n),null,null,null],
+  });
+  sym.functionTopologyEnds.set('16',22n);
+  const bounds = getWasmCallCount('auto_structure.26'), order = getWasmCallCount('auto_structure.25');
+  const actual = await buildRecognitionState({sym,autoWasm:true,knowledgeLimit:0});
+  assert.equal(getWasmCallCount('auto_structure.26'),bounds+1);
+  assert.equal(getWasmCallCount('auto_structure.25'),order+1);
+  assert.deepEqual(actual,await buildRecognitionState({sym,knowledgeLimit:0}));
+  const sizes = new Map(actual.records.map(r=>[r.address,r.fingerprint.size]));
+  assert.deepEqual(funcs.map(addr=>sizes.get(addr)),[12,6,3,8,0,0,12]);
+});
+
+test('REG-SYMBOL-ORDER: largest symbol page keeps stable score ties and rejects malformed scores', async () => {
+  const {symbolOrder} = await import('../js/analysis/auto-structure-wasm.js');
+  const scores = new Float64Array(500000);
+  scores[3891] = scores[499999] = 0.99;
+  const order = symbolOrder(scores);
+  assert.deepEqual(Array.from(order.subarray(0,4)),[3891,499999,0,1]);
+  assert.equal(order.at(-1),499998);
+  assert.throws(()=>symbolOrder(new Float64Array([0,NaN])),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-RECOGNITION-PLAN: sparse ownership, fractional lookups and late strong matches', async () => {
+  const { buildRecognitionState } = await import('../js/app.js');
+  const { coarse, recognitionPlan } = await import('../js/knowledge/auto-knowledge.js');
+  const funcs = [1n,2n,3n,4n];
+  const sym = {funcs,functionCount:4,functionStartsComplete:true,nameAt:()=> 'same'};
+  const fields = {ownerOf:a=>a===2n ? {className:'One'} : null};
+  const knowledge = {propagate:fp=>BigInt(fp.address)===2n
+    ? {propagated:true,candidate:{names:['matched']}}
+    : {truncated:true}};
+  const before = getWasmCallCount('auto_knowledge');
+  const state = await buildRecognitionState({sym,fields,knowledge,autoWasm:true,knowledgeLimit:2.5});
+  assert.equal(state.knowledgeScanned,2.5);
+  assert.equal(state.knowledgeComplete,false);
+  assert.equal(state.knowledgeMatches,1);
+  assert.equal(state.knowledgeAmbiguous,2);
+  for (const r of state.records) assert.equal(!!r.fingerprint.hash, BigInt(r.address)===2n);
+  const invalid = {valueOf(){ assert.fail('non-primitive budget was coerced'); }};
+  assert.deepEqual(recognitionPlan(invalid,invalid,600000),
+    {count:350000,limit:512,covered:false,knowledgeComplete:false});
+  const weak = {fingerprint:{size:10}}, strong = {fingerprint:{size:3,semanticHash:'one'}};
+  const page = Array(8192).fill(weak);
+  const fp = {size:10,semanticHash:'one'};
+  assert.deepEqual(coarse(fp,[...page,strong],1),{records:[strong],truncated:false});
+  assert.deepEqual(coarse(fp,[strong,...page,strong],1),{records:[strong],truncated:true});
+  assert.deepEqual(coarse(fp,page,1.5),{records:[weak],truncated:true});
+  assert.ok(getWasmCallCount('auto_knowledge')>before);
+});
+
+test('REG-SYMBOL-PALETTE: native decisions retain separate owner metadata and mutable evidence',async()=>{
+  const {recognizeSymbols}=await import('../js/recognition/classifier.js');
+  const rows=['_swift_call','_swift_call','j_a','A::method_1','A::method_1'].map((name,i)=>({
+    name,address:BigInt(i),windowEnd:BigInt(i+4),ownerCount:i%2,objc:{class:'Owner'},
+  }));
+  const results=recognizeSymbols(rows,()=>true);
+  const runtime=results.filter(r=>r.classification==='RUNTIME');
+  assert.deepEqual(runtime.map(r=>r.fingerprint.objc.class),[null,'Owner']);
+  runtime[0].evidence.push('changed');
+  assert.deepEqual(runtime[1].evidence,['runtime-symbol-name']);
+  assert.deepEqual(results[0].evidence,['custom-objc-type','custom-swift-type','not-known-vendor']);
+  assert.throws(()=>recognizeSymbols([{address:1n,windowEnd:2n**64n+7n}],()=>true),
+    {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-WINDOW-RUN: duplicate starts use the rightmost evidence even across a symbol page', async () => {
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {symbolWindowEnds,autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const short=new SymbolIndex({funcs:BigUint64Array.of(4n,4n,12n)});
+  assert.deepEqual([...symbolWindowEnds(short,0,3)],[12n,12n,0n]);
+  const funcs=new BigUint64Array(8195).fill(4n);
+  funcs[8194]=12n;
+  const ends=new BigUint64Array(funcs.length);
+  ends[0]=5n;
+  ends[8193]=10n;
+  const sym=new SymbolIndex({funcs,funcEnds:ends,regions:[{exec:true,vmAddr:4n,size:20n}]});
+  const {symbols}=autoIndices(null,sym);
+  assert.equal(sym.functionWindowBound(4n),10n);
+  for (const index of [sym,symbols]) {
+    assert.deepEqual(symbolWindowEnds(index,0,8192),new BigUint64Array(8192).fill(10n));
+    assert.deepEqual([...symbolWindowEnds(index,8192,3)],[10n,10n,0n]);
+  }
+});
+
+test('REG-SYMBOL-EXCLUSIVE: retain 2^64 through the recognition window and size calculation', async () => {
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {symbolWindowEnds,autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {buildRecognitionState}=await import('../js/app.js');
+  const {autoSymbolWindows}=await import('../js/recognition/classifier.js');
+  const top=1n<<64n, start=top-16n;
+  const sym=new SymbolIndex({funcs:BigUint64Array.of(start),regions:[{exec:true,vmAddr:start,size:16n}]});
+  assert.equal(sym.functionWindowBound(start),top);
+  for (const s of [sym,autoIndices(null,sym).symbols]) {
+    assert.equal(symbolWindowEnds(s,0,1)[0],top);
+    assert.equal((await buildRecognitionState({sym:s,autoWasm:true,knowledgeLimit:0})).records[0].fingerprint.size,16);
+  }
+  const loader=new SymbolIndex({funcs:BigUint64Array.of(start),functionProvenance:[
+    {loaderEntryContracts:['DT_INIT'],analysisWindow:{kind:'elf-loader-entry-section',start,end:top,sectionIndex:0}}]});
+  assert.equal(symbolWindowEnds(loader,0,1)[0],top);
+  const rows=[{address:0n,windowEnd:top},{address:start,windowEnd:top},{address:start,windowEnd:0n}];
+  autoSymbolWindows(rows);
+  assert.deepEqual(rows.map(r=>r.size),[Number(top),16,0]);
+  assert.throws(()=>autoSymbolWindows([{address:start,windowEnd:top+1n}]),{code:'AUTO_WASM_REQUIRED'});
+});

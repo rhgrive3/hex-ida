@@ -30,7 +30,7 @@ import {
 } from '../analysis/wasm-suite.js';
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { autoMetadataTable, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
+import { autoPackedIvars, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
 import { resolveHelperNames } from '../analysis/auto-evidence-wasm.js';
 
 export {
@@ -120,12 +120,12 @@ export function resolveWasmHelperId(symbolName) {
  */
 export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false) {
   const table = new Map();
-  const input = [];
+  const addresses = [], ids = [];
 
   const addEntry = (rawVa, rawId) => {
     const va = toBigIntOrNull(rawVa);
     const id = Number(rawId) >>> 0;
-    if (autoWasm && va != null) input.push([va, id]);
+    if (autoWasm) { addresses.push(va); ids.push(id); }
     else if (va != null && id > 0) {
       table.set(va, id);
     }
@@ -196,7 +196,7 @@ export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false)
     }
   }
 
-  return autoWasm ? autoMetadataTable(input, true) : table;
+  return autoWasm ? autoPackedIvars(addresses,ids,false,true) : table;
 }
 
 /**
@@ -204,17 +204,23 @@ export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false)
  * (`{ va -> constOffset }`) from program / FieldIndex / ObjC metadata.
  */
 export function buildIvarOffsetTable(ctx = {}) {
+  return ivarTable(ctx, false);
+}
+
+function ivarTable(ctx, packed) {
   const table = new Map();
-  const input = [];
+  const addresses = [], values = [];
   const autoWasm = !!ctx?.autoWasm;
 
   const addEntry = (rawVa, rawOffset) => {
     const va = toBigIntOrNull(rawVa);
-    const offset = toBigIntOrNull(rawOffset);
-    if (va != null && offset != null) {
-      if (autoWasm) input.push([va, offset]);
-      else table.set(va, offset);
+    if (autoWasm) {
+      addresses.push(va);
+      values.push(typeof rawOffset==='number' ? rawOffset : toBigIntOrNull(rawOffset));
+      return;
     }
+    const offset = toBigIntOrNull(rawOffset);
+    if (va != null && offset != null) table.set(va, offset);
   };
 
   if (!ctx || typeof ctx !== 'object') return table;
@@ -235,7 +241,7 @@ export function buildIvarOffsetTable(ctx = {}) {
   if (fieldClasses instanceof Map) {
     for (const cls of fieldClasses.values()) {
       for (const iv of cls?.ivars || []) {
-        if (iv && iv.offsetVar != null && iv.offset != null) {
+        if (iv && iv.offsetVar != null) {
           addEntry(iv.offsetVar, iv.offset);
         }
       }
@@ -247,7 +253,7 @@ export function buildIvarOffsetTable(ctx = {}) {
   if (Array.isArray(objcClasses)) {
     for (const cls of objcClasses) {
       for (const iv of cls?.ivars || []) {
-        if (iv && iv.offsetVar != null && iv.offset != null) {
+        if (iv && iv.offsetVar != null) {
           addEntry(iv.offsetVar, iv.offset);
         }
       }
@@ -267,7 +273,8 @@ export function buildIvarOffsetTable(ctx = {}) {
     for (const [k, v] of Object.entries(explicit)) addEntry(k, v);
   }
 
-  return autoWasm ? autoMetadataTable(input, false) : table;
+  if (!autoWasm) return table;
+  return autoPackedIvars(addresses, values, packed);
 }
 
 /**
@@ -666,7 +673,7 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
     : DEFAULT_MAX_INSNS;
 
   const helperTable = buildHelperTable(context.symbols, context.helperTable ?? context.helperStubs, context.autoWasm);
-  const ivarOffsetTable = buildIvarOffsetTable(context);
+  const ivarOffsetTable = ivarTable(context, !!context.autoWasm);
 
   const tasks = [];
   const taskMeta = [];

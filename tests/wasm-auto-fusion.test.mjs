@@ -242,3 +242,95 @@ test('field resolution preserves order across access and class-layout transfer l
   assert.deepEqual(updates.map(u=>u.field?.name),['_indirect','_indirect','field0',undefined,'field65533']);
   assert.equal(updates[1].field.exact,false);
 });
+
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
+
+test('REG-AUTO-FUSION-BATCH: independent candidate priors, source keys, calibration and details survive packet boundaries', () => {
+  const rows = Array.from({length: 615}, (_, i) => ({
+    key: 'field' + i, source:'objc', offset:i, physicalOffsetKnown:true,
+    evidence:Array.from({length:i%7}, (_, k) =>
+      evidence(k%3 ? 'type-numeric' : 'field-name-exact', (i%5+1)/5, {sourceKey:'shared', i, k})),
+  }));
+  const opts = { maxCandidates:615, calibration:[{score:0,observed:0.01},{score:1,observed:0.9}] };
+  const rank = autoWasm => rankAndDecideFieldCandidates(rows.map(r => ({...r})), 900, {...opts,autoWasm,autoEvidence});
+  const before = getWasmCallCount('auto_fusion');
+  const result = rank(true);
+  close(result,rank(false));
+  const calls = getWasmCallCount('auto_fusion')-before;
+  assert.ok(calls>0 && calls<=8, '615 candidates should fit three packets plus prior, order, plan and decision, got '+calls);
+  assert.throws(() => autoEvidence.fuseBatch([{evidence:Array(1025).fill(rows[1].evidence[0])}]), {code:'AUTO_WASM_REQUIRED'});
+  assert.throws(() => autoEvidence.fuseBatch([{evidence:rows[1].evidence},{evidence:[{code:'access-proven'}]}]), /raw-evidence-item-rejected/);
+  const previous = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    assert.throws(() => rank(true), {code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (previous === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = previous;
+  }
+});
+
+test('REG-AUTO-FUSION-BATCH: reject truncated, fractional, oversized and trailing records', () => {
+  const ex=getHexEngineExports(), size=104*8;
+  const p=ex.hex_engine_scratch_alloc(size);
+  try {
+    const rows=new Float64Array(ex.memory.buffer,p,104);
+    for (const [n,m,count] of [[1,0,2],[0,0.5,2],[0,8193,1],[1025,0,1],[0,0,1],[0,0,3],[NaN,0,2]]) {
+      rows.fill(0);
+      rows.set([n,m],50);
+      assert.notEqual(ex.hex_auto_fusion(p,size,16,count,0),0);
+    }
+    rows.fill(0);
+    assert.equal(ex.hex_auto_fusion(p,size,16,2,0),0);
+    assert.equal(rows[0],rows[52]);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});
+
+test('REG-AUTO-SITE-KEYS batches full-width function identities and ambiguous method owners',()=>{
+  const fields=new FieldIndex(null);
+  const base=0xffffffff00000000n;
+  const sites=Array.from({length:80},(_,i)=>({addr:(i%2?base:0n)+BigInt(i>>1)*4n,kind:i%3?'store':'load'}));
+  for(const {addr} of sites) {
+    fields.methodOwner.set(String(addr),addr%8n?[{className:'Other'},{className:'Box'}]:[{className:'Box'}]);
+  }
+  fields.classes.set('Box',{name:'Box'});
+  sites.push(sites[0],sites[1]);
+  const program={functionStartOf:addr=>addr===4n?null:addr};
+  const before=getWasmCallCount('auto_fusion');
+  const actual=autoEvidence.location.groupSites(sites,program,fields,'Box');
+  assert.deepEqual(actual,groupSites(sites,program,fields,'Box'));
+  assert.equal(getWasmCallCount('auto_fusion'),before+2);
+  assert.deepEqual(autoEvidence.location.ownersFor(fields,sites),sites.map(s=>fields.ownerOf(s.addr)));
+});
+
+test('REG-AUTO-FIELD-DECISION uses the strongest rival and all verification gates in one native call',()=>{
+  const candidates=[1,0.2,0.95].map((strength,i)=>({
+    key:String(i),recallLane:i===2,source:'objc',offset:i,physicalOffsetKnown:i!==0,
+    evidence:[evidence('field-name-exact',strength),evidence('type-numeric',1)],
+  }));
+  const opts={budgetExhausted:true,unverifiedContenderCount:1};
+  const rank=autoWasm=>rankAndDecideFieldCandidates(candidates.map(c=>({...c})),100,{...opts,autoWasm,autoEvidence});
+  const expected=rank(false);
+  const before=getWasmCallCount('auto_fusion');
+  const result=rank(true);
+  close(result,expected);
+  assert.equal(result.runnerUp.key,'2');
+  assert.ok(result.missing.includes('no-physical-offset'));
+  assert.ok(result.missing.includes('verification-budget'));
+  assert.equal(getWasmCallCount('auto_fusion')-before,4,'prior, fusion, order, combined plan and decision');
+  const ex=getHexEngineExports(), bytes=8*(52+13), p=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const d=new Float64Array(ex.memory.buffer,p,bytes/8);
+    d.fill(0);
+    for (const [slot,value] of [[6,256],[8,0.5],[9,4]]) {
+      d[slot]=value;
+      assert.notEqual(ex.hex_auto_fusion(p,bytes,20,1,0),0);
+      d[slot]=0;
+    }
+    assert.notEqual(ex.hex_auto_fusion(p,bytes-8,20,1,0),0);
+    assert.equal(ex.hex_auto_fusion(p,bytes,20,1,0),0);
+  } finally {ex.hex_engine_scratch_reset();}
+});

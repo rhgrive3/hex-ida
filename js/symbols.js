@@ -66,7 +66,18 @@ function canonicalMetadataAddress(value) {
   return big;
 }
 
+const nativeIndex = Symbol.for('hex.autoIndex');
 export class SymbolIndex {
+  get [Symbol.for('hex.standardExact')]() {
+    return this.exact === SymbolIndex.prototype.exact && !this.renames.size;
+  }
+  get [Symbol.for('hex.standardRanges')]() {
+    return this.functionStartAt === SymbolIndex.prototype.functionStartAt &&
+      this.functionAt === SymbolIndex.prototype.functionAt &&
+      this._functionEnd === SymbolIndex.prototype._functionEnd &&
+      this._functionRegion === SymbolIndex.prototype._functionRegion;
+  }
+  get [Symbol.for('hex.indexType')]() { return this.constructor === SymbolIndex; }
   static canonicalizeFunctionStarts(raw) {
     if (raw == null) return new BigUint64Array(0);
     if (raw instanceof BigUint64Array) return raw;
@@ -398,20 +409,20 @@ export class SymbolIndex {
       const ov = this._nameProvenanceOverrides.get(k);
       if (ov !== undefined) return ov || null;
     }
-    const i = this._floor(this.addrs, addr);
+    const i = this[nativeIndex] ? this[nativeIndex].exactRows(this.addrs).get(addr) ?? -1 : this._floor(this.addrs, addr);
     if (i < 0 || this.addrs[i] !== addr) return null;
     const p = this._rawNameProvenance ? this._rawNameProvenance[i] : null;
     return p ? { ...p } : DEFAULT_BINARY_SYMBOL_PROVENANCE;
   }
 
-  functionEvidence(addr) {
+  functionEvidence(addr, hint = -1) {
     if (!isCanonicalAddress(addr)) return null;
     if (this._functionProvenanceMap !== null) return this._functionProvenanceMap.get(addr.toString()) || null;
     if (this._functionProvenanceOverrides !== null) {
       const ov = this._functionProvenanceOverrides.get(addr.toString());
       if (ov !== undefined) return ov || null;
     }
-    const i = this._floorFuncs(addr);
+    const i = this._indexOrFloor(addr,hint);
     if (i < 0 || this.funcs[i] !== addr) return null;
     const p = this._rawFunctionProvenance ? this._rawFunctionProvenance[i] : null;
     return p ? { ...p } : this._defaultFuncProvenance;
@@ -465,6 +476,7 @@ export class SymbolIndex {
 
   /** addr 以下で最も近いシンボルの添字。なければ -1。 */
   _floor(arr, addr) {
+    if (this[nativeIndex]) return this[nativeIndex].bound(arr,addr,true)-1;
     let lo = 0, hi = arr.length - 1, best = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
@@ -476,6 +488,7 @@ export class SymbolIndex {
 
   /** addr 以上で最初の添字。なければ arr.length。 */
   _lowerBound(arr, addr) {
+    if (this[nativeIndex]) return this[nativeIndex].bound(arr,addr);
     let lo = 0, hi = arr.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -485,8 +498,19 @@ export class SymbolIndex {
     return lo;
   }
 
+  // REG-SYMBOL-INDEX (wasm-auto-recognition.test.mjs): a stale hint of
+  // 0 for address 12 in [4,12,28] must yield a bound of 28, never 12.
+  // Accept only the exact rightmost match that _floorFuncs would return.
+  _indexOrFloor(addr, hint) {
+    const funcs = this.funcs;
+    if (Number.isInteger(hint) && hint >= 0 && hint < funcs.length &&
+        funcs[hint] === addr && (hint+1 === funcs.length || funcs[hint+1] > addr)) return hint;
+    return this._floorFuncs(addr);
+  }
+
   /** this.funcs (BigUint64Array) 専用のモノモーフィック _floor。 */
   _floorFuncs(addr) {
+    if (this[nativeIndex]) return this[nativeIndex].bound(this.funcs,addr,true)-1;
     const funcs = this.funcs;
     let lo = 0, hi = funcs.length - 1, best = -1;
     while (lo <= hi) {
@@ -499,6 +523,7 @@ export class SymbolIndex {
 
   /** this.funcs (BigUint64Array) 専用のモノモーフィック _lowerBound。 */
   _lowerBoundFuncs(addr) {
+    if (this[nativeIndex]) return this[nativeIndex].bound(this.funcs,addr);
     const funcs = this.funcs;
     let lo = 0, hi = funcs.length;
     while (lo < hi) {
@@ -514,7 +539,7 @@ export class SymbolIndex {
     if (!isCanonicalAddress(addr)) return null;
     const mine = this.renames.size ? this.renames.get(addr.toString()) : null;
     if (mine) return { name: mine, addr, kind: SYM_DEFINED, mine: true };
-    const i = this._floor(this.addrs, addr);
+    const i = this[nativeIndex] ? this[nativeIndex].exactRows(this.addrs).get(addr) ?? -1 : this._floor(this.addrs, addr);
     if (i < 0 || this.addrs[i] !== addr) return null;
     return { name: this.names[i], addr: this.addrs[i], kind: this.kinds[i] };
   }
@@ -597,6 +622,7 @@ export class SymbolIndex {
   /** そのアドレスが関数の先頭かどうか。 */
   isFunctionStart(addr) {
     if (!isCanonicalAddress(addr)) return false;
+    if (this[nativeIndex]) return this[nativeIndex].exactRows(this.funcs).has(addr);
     const i = this._floorFuncs(addr);
     return i >= 0 && this.funcs[i] === addr;
   }
@@ -629,6 +655,7 @@ export class SymbolIndex {
 
   _functionRegion(addr) {
     const rs = this.functionRegions;
+    if (this[nativeIndex]) return this[nativeIndex].region(rs,addr);
     let lo = 0, hi = rs.length - 1, best = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
@@ -644,6 +671,7 @@ export class SymbolIndex {
   }
 
   _functionEnd(index) {
+    if (this[nativeIndex]) return this[nativeIndex].extents(this).values[5*index+1] || null;
     if (index < 0 || index >= this.funcs.length) return null;
     const start = this.funcs[index];
     const region = this._functionRegion(start);
@@ -703,6 +731,13 @@ export class SymbolIndex {
   _containmentBound(index, { allowRegionEnd = true } = {}) {
     if (index < 0 || index >= this.funcs.length) return null;
     const start = this.funcs[index];
+    if (this[nativeIndex]) {
+      const {rows,values}=this[nativeIndex].extents(this);
+      const bound=values[5*index+3];
+      const tail=rows[10*index+9];
+      if (bound || !allowRegionEnd || tail<2) return bound || null;
+      return tail===2 ? this.functionRegions[rows[10*index+8]-1].end : start+0x40000n;
+    }
     const end = this._functionEnd(index);
     if (end != null) return end;
     const region = this.functionRegions.length ? this._functionRegion(start) : null;
@@ -728,12 +763,12 @@ export class SymbolIndex {
    * DT_INIT/DT_FINI の loader contract が許可した section-backed analysis window。
    * exact function extent ではないため、exact start 以外の containment には使わない。
    */
-  functionAnalysisWindow(addr) {
+  functionAnalysisWindow(addr, hint = -1) {
     if (!isCanonicalAddress(addr)) return null;
-    const i = this._floorFuncs(addr);
+    const i = this._indexOrFloor(addr,hint);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (this._functionEnd(i) != null) return null;
-    const provenance = this.functionEvidence(addr);
+    const provenance = this.functionEvidence(addr,i);
     const contracts = Array.isArray(provenance?.loaderEntryContracts)
       ? provenance.loaderEntryContracts.filter((value) => value === 'DT_INIT' || value === 'DT_FINI')
       : [];
@@ -762,12 +797,12 @@ export class SymbolIndex {
   }
 
   /** addr を含む関数の解析窓の右端（先頭でなくても、floor した関数の窓）。締める境界が無ければ null。 */
-  functionWindowBound(addr) {
+  functionWindowBound(addr, hint = -1) {
     if (!isCanonicalAddress(addr)) return null;
-    const i = this._floorFuncs(addr);
+    const i = this._indexOrFloor(addr,hint);
     if (i < 0) return null;
     const start = this.funcs[i];
-    const loaderWindow = addr === start ? this.functionAnalysisWindow(start) : null;
+    const loaderWindow = addr === start ? this.functionAnalysisWindow(start,i) : null;
     const hasExplicitEndTable = !!(this.funcEnds && i < this.funcEnds.length);
     const bound = loaderWindow?.end ?? this._containmentBound(i, { allowRegionEnd: !hasExplicitEndTable });
     if (bound == null || addr >= bound) return null;
@@ -789,6 +824,7 @@ export class SymbolIndex {
    */
   functionStartAt(addr) {
     if (!isCanonicalAddress(addr)) return null;
+    if (this[nativeIndex]) return this[nativeIndex].owner(this,addr,true);
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
@@ -813,6 +849,7 @@ export class SymbolIndex {
   /** そのアドレスを含む関数の {start, end}。分からなければ null。 */
   functionAt(addr) {
     if (!isCanonicalAddress(addr)) return null;
+    if (this[nativeIndex]) return this[nativeIndex].owner(this,addr,false);
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];

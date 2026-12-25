@@ -1,5 +1,7 @@
 // @ts-check
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { orderedAddresses, targetWindows } from './auto-structure-wasm.js';
+import { addressRows } from './auto-summary-wasm.js';
 
 // Wire format of auto_control.cpp. One caller-owned snapshot per report.
 // No shared scratch view crosses a callback, a worker call or an await.
@@ -183,6 +185,14 @@ export function apiEdges(program, symbols) {
   const targets = new Map(), dictionary = new Map(), names = [null];
   const result = new Map(), snapshots = new Map();
   const length = Math.min(from.length, to.length, 200000);
+  // REG-API-BLOCK. Bulk exact lookup applies only to unmodified symbols
+  // with native u64/u8 columns. User renames and custom exact callbacks
+  // must still be read through their provider in encounter order.
+  const matches=symbols[Symbol.for('hex.standardExact')] && to instanceof BigUint64Array &&
+    from instanceof BigUint64Array && symbols.addrs instanceof BigUint64Array &&
+    symbols.kinds instanceof Uint8Array && program[Symbol.for('hex.standardRanges')] &&
+    program.symbols?.[Symbol.for('hex.standardRanges')] && orderedAddresses(symbols.addrs)
+    ? targetWindows(symbols.addrs,to.subarray(0,length),symbols.kinds) : null;
   function send(data,n,groups,pass) {
     requireAutoBatch('auto_api_edges','hex_auto_api_edges',data.byteLength,(run,memory,ptr)=>{
       const view = new Uint32Array(memory,ptr,data.length);
@@ -193,43 +203,59 @@ export function apiEdges(program, symbols) {
     });
   }
   for (let start=0;start<length;start+=8192) {
-    const n=Math.min(length-start,8192);
-    const edges=new Uint32Array(n*2);
-    for (let i=0;i<n;++i) {
-      const va=to[start+i];
-      if (typeof va!=='bigint') continue;
-      let entry=targets.get(va);
-      if (!entry) {
-        const symbol=exact ? symbols.exact(va) : null;
-        const name=exact ? symbol?.name : symbols.nameAt(va);
-        const kind=exact ? symbol?.kind : undefined;
-        const tag=exact ? (Number.isInteger(kind) && kind>=0 && kind<=65535 ? kind : 0)
-          : 65536 + Number(typeof symbols.isFunctionStart==='function' && !!symbols.isFunctionStart(va));
-        if (typeof name==='string' && name && !dictionary.has(name)) dictionary.set(name,names.push(name)-1);
-        entry=[tag,dictionary.get(name)??0];
-        targets.set(va,entry);
+    const width=Math.min(length-start,8192);
+    let n=width;
+    let edges=new Uint32Array(width*2);
+    const sites=[];
+    if (matches) {
+      n=0;
+      for (let i=start;i<start+width;++i) {
+        const row=matches[2*i];
+        if (!row) continue;
+        const name=symbols.names[row-1];
+        if (typeof name!=='string' || !name) continue;
+        if (!dictionary.has(name)) dictionary.set(name,names.push(name)-1);
+        edges[2*n+1]=dictionary.get(name);
+        sites.push(from[i]);
+        ++n;
       }
-      edges.set(entry,2*i);
+      if (!n) continue;
+      edges=edges.subarray(0,2*n);
+    } else {
+      for (let i=0;i<n;++i) {
+        const va=to[start+i];
+        if (typeof va!=='bigint') continue;
+        let entry=targets.get(va);
+        if (!entry) {
+          const symbol=exact ? symbols.exact(va) : null;
+          const name=exact ? symbol?.name : symbols.nameAt(va);
+          const kind=exact ? symbol?.kind : undefined;
+          const tag=exact ? (Number.isInteger(kind) && kind>=0 && kind<=65535 ? kind : 0)
+            : 65536 + Number(typeof symbols.isFunctionStart==='function' && !!symbols.isFunctionStart(va));
+          if (typeof name==='string' && name && !dictionary.has(name)) dictionary.set(name,names.push(name)-1);
+          entry=[tag,dictionary.get(name)??0];
+          targets.set(va,entry);
+        }
+        edges.set(entry,2*i);
+      }
+      send(edges,n,0,0);
+      for (let i=0;i<n;++i) sites.push(edges[2*i] && typeof from[start+i]==='bigint' ? from[start+i] : null);
     }
-    send(edges,n,0,0);
-    const groups=new Map(), callers=[];
-    for (let i=0;i<n;++i) {
-      if (!edges[2*i]) continue;
-      const site=from[start+i];
-      const fn=typeof site==='bigint' ? program.functionStartOf(site) : null;
-      if (typeof fn!=='bigint') { edges[2*i]=0; continue; }
-      if (!groups.has(fn)) groups.set(fn,groups.size);
-      callers[i]=fn;
-      edges[2*i]=groups.get(fn)+1;
-    }
-    const page=new Uint32Array(2*n+16*groups.size);
+    const callers=program[Symbol.for('hex.autoIndex')]?.ownersFor(program,sites)
+      ?? sites.map(site=>site==null ? null : program.functionStartOf(site));
+    const groups=addressRows(callers);
+    const page=new Uint32Array(18*n);
     page.set(edges);
-    for (const [fn,id] of groups) {
-      const prior=snapshots.get(fn);
-      if (prior) page.set(prior,2*n+16*id);
+    for (let i=0;i<n;++i) {
+      page[2*i]=groups[i];
+      if (groups[i]!==i+1) continue;
+      const prior=snapshots.get(callers[i]);
+      if (prior) page.set(prior,2*n+16*i);
     }
-    send(page,n,groups.size,1);
-    for (const [fn,id] of groups) snapshots.set(fn,page.slice(2*n+16*id,2*n+16*(id+1)));
+    send(page,n,n,1);
+    for (let i=0;i<n;++i) if (groups[i]===i+1) {
+      snapshots.set(callers[i],page.slice(2*n+16*i,2*n+16*(i+1)));
+    }
     for (let i=0;i<n;++i) {
       if (!page[2*i]) continue;
       const fn=callers[i];

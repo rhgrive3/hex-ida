@@ -23,6 +23,78 @@ static HexStatus table(uint32_t* p, uint32_t size, uint32_t n, uint32_t keys) {
   return HEX_OK;
 }
 
+// REG-AUTO-IVAR-PACK (tests/wasm-auto-verify.test.mjs). The FieldIndex
+// and ObjC metadata can repeat the same VA before an explicit zero offset.
+// Preserve first insertion order but take the last value, including zero.
+// Stable byte passes avoid adversarial hash chains and compare all 64 bits.
+static HexStatus ivars(uint32_t* p, uint32_t size, uint32_t n) {
+  if(1ull+6ull*n!=size) return HEX_ERR_INVALID_ARG;
+  auto* order=p+4*n;
+  auto* scratch=order+n;
+  for(uint32_t i=0;i<n;++i) order[i]=i;
+  for(uint32_t byte=0;byte<8;++byte) {
+    uint32_t counts[256]{};
+    const auto digit=[&](uint32_t i) { return (p[4*i+byte/4]>>(8*(byte%4)))&255u; };
+    for(uint32_t i=0;i<n;++i) ++counts[digit(order[i])];
+    uint32_t prefix=0;
+    for(auto& count:counts) {
+      const auto old=count;
+      count=prefix;
+      prefix+=old;
+    }
+    for(uint32_t i=0;i<n;++i) scratch[counts[digit(order[i])]++]=order[i];
+    auto* tmp=order; order=scratch; scratch=tmp;
+  }
+  __builtin_memset(scratch,0,n*sizeof(uint32_t));
+  for(uint32_t i=0,end;i<n;i=end) {
+    const auto first=order[i];
+    end=i+1;
+    while(end<n && wide(p+4*first)==wide(p+4*order[end])) ++end;
+    scratch[first]=order[end-1]+1;
+  }
+  uint32_t kept=0;
+  for(uint32_t i=0;i<n;++i) if(scratch[i]) {
+    const uint32_t last=scratch[i]-1;
+    // kept <= i <= last, so writes cannot destroy a later source.
+    p[4*kept]=p[4*i];
+    p[4*kept+1]=p[4*i+1];
+    p[4*kept+2]=p[4*last+2];
+    p[4*kept+3]=p[4*last+3];
+    ++kept;
+  }
+  p[6*n]=kept;
+  return HEX_OK;
+}
+
+// REG-AUTO-IVAR-SNAPSHOT (tests/wasm-auto-verify.test.mjs). Offsets are
+// supplied either as integer bits or JS Numbers. Do not let an unsafe,
+// fractional or missing override erase a previous observation. The first
+// radix scratch column transports the tags, then becomes free for sorting.
+static HexStatus snapshot(uint32_t* p,uint32_t size,uint32_t n,bool indices) {
+  if(1ull+6ull*n!=size) return HEX_ERR_INVALID_ARG;
+  uint32_t valid_count=0;
+  for(uint32_t i=0;i<n;++i) {
+    const uint32_t tag=p[4*n+i];
+    if(tag>3) return HEX_ERR_INVALID_ARG;
+    if(!tag) continue;
+    uint64_t offset=wide(p+4*i+2);
+    if(tag==2) {
+      const double value=__builtin_bit_cast(double,offset);
+      if(!(value>=-9007199254740991. && value<=9007199254740991.) ||
+         __builtin_floor(value)!=value) continue;
+      offset=static_cast<uint64_t>(static_cast<int64_t>(value));
+    }
+    if(tag==3 && !offset) continue;
+    if(indices) offset=i;
+    auto* dest=p+4*valid_count++;
+    dest[0]=p[4*i]; dest[1]=p[4*i+1];
+    dest[2]=uint32_t(offset); dest[3]=uint32_t(offset>>32);
+  }
+  if(ivars(p,1+6*valid_count,valid_count)!=HEX_OK) return HEX_ERR_INVALID_ARG;
+  p[6*n]=p[6*valid_count];
+  return HEX_OK;
+}
+
 static HexStatus tail(uint32_t* p, uint32_t size) {
   if (size!=4) return HEX_ERR_INVALID_ARG;
   const uint64_t pc=wide(p), off=4ull*p[2];
@@ -103,6 +175,21 @@ static HexStatus slot(uint32_t* p, uint32_t size) {
   return HEX_OK;
 }
 
+// A slot has eight fixed inputs followed by its existing evidence codes.
+// Reuse the scalar proof and compact the first six result words per slot.
+static HexStatus slots(uint32_t* p,uint32_t size,uint32_t n) {
+  if(n>size/9) return HEX_ERR_INVALID_ARG;
+  uint32_t at=0;
+  for(uint32_t i=0;i<n;++i) {
+    if(at>=size) return HEX_ERR_INVALID_ARG;
+    const auto length=p[at++];
+    if(length>size-at || slot(p+at,length)!=HEX_OK) return HEX_ERR_INVALID_ARG;
+    __builtin_memmove(p+i*6,p+at,6*sizeof(uint32_t));
+    at+=length;
+  }
+  return at==size ? HEX_OK : HEX_ERR_INVALID_ARG;
+}
+
 struct Selector {
   const uint32_t* chars;
   uint32_t length;
@@ -179,6 +266,9 @@ HexStatus hex_auto_accessor(uint32_t* buf, uint32_t bytes, uint32_t cmd, uint32_
       buf[1]=buf[0] && buf[1]?100:0;
       buf[2]=buf[0] && buf[2]?80:0;
       return HEX_OK;
+    case 8: return ivars(buf,size,n);
+    case 9: return slots(buf,size,n);
+    case 10: return arg<=1?snapshot(buf,size,n,arg!=0):HEX_ERR_INVALID_ARG;
     default: return HEX_ERR_INVALID_ARG;
   }
 }

@@ -176,6 +176,9 @@ bool fuse(double* p, unsigned n, unsigned m) {
   unsigned mask = 0;
   for (unsigned g = 1; g < 8; ++g) if (net[g] > 0) mask |= 1u << g;
   p[10] = mask;
+  // REG-AUTO-FUSION-BATCH. Keep the displayed number of independent
+  // groups tied to precisely the same net-positive mask as the verdict.
+  p[51] = 0x100 + __builtin_popcount(mask) + (m ? 8 : 0);
   p[11] = __builtin_floor(p[2]*100 + 0.5)/100;
   p[12] = p[4] >= 0.85 ? 4 : p[4] >= 0.5 ? 3 : p[4] >= 0.15 ? 2 : 1;
   p[13] = min(3, p[12]);
@@ -187,6 +190,23 @@ bool fuse(double* p, unsigned n, unsigned m) {
   }
   for (unsigned i = 1; i < 8; ++i) p[43+i] = net[i];
   return true;
+}
+
+// REG-AUTO-FUSION-BATCH (tests/wasm-auto-fusion.test.mjs). Each record is
+// one independent scalar block. Read its shape before fuse overwrites the
+// header. A second header claiming a row beyond the packet must fail before
+// touching that row, even if the surrounding scratch allocation is larger.
+bool fuse_batch(double* p, unsigned words, unsigned count) {
+  if (!count || count > 256) return false;
+  for (unsigned i = 0; i < count; ++i) {
+    if (words < H || !index_ok(p[50],1025) || !index_ok(p[51],8193)) return false;
+    const unsigned n = unsigned(p[50]), m = unsigned(p[51]);
+    const unsigned length = H + W*n + 2*m;
+    if (length > words || !fuse(p,n,m)) return false;
+    words -= length;
+    p += length;
+  }
+  return !words;
 }
 
 void decide(double* p) {
@@ -292,6 +312,29 @@ void field_decision(double* p) {
   if ((unverified || offset) && p[0]==3) p[0]=2;
   if (peripheral) { p[4]+=1024; p[0]=min(p[0],1); }
 }
+// REG-AUTO-FIELD-DECISION (tests/wasm-auto-fusion.test.mjs). A rival
+// demoted by recall lane may outrank the displayed runner-up. Carry the
+// actual rival, threat and physical offset directly into the decision.
+bool field_result(double* p,unsigned n) {
+  if(!index_ok(p[6],256) || !(p[9]==-1 || index_ok(p[9],4)) ||
+      !(p[8]==-1 || index_ok(p[8],2))) return false;
+  field(p,n);
+  const unsigned rival=unsigned(p[2]);
+  p[19]=rival;
+  p[20]=p[8]<0?p[3]:p[8];
+  p[13]=p[4];
+  p[14]=p[H+UnknownOffset];
+  p[15]=p[H+Peripheral];
+  p[0]=p[H+Odds];
+  p[1]=rival!=0;
+  p[2]=p[H+rival*FieldWidth+Odds];
+  p[3]=p[16];
+  p[4]=p[17];
+  p[5]=p[18];
+  p[8]=p[20];
+  field_decision(p);
+  return true;
+}
 // Static evidence for preset goals. The host supplies observation IDs and
 // raw counts only. The strength columns are zero when a rule did not fire.
 constexpr unsigned FieldRow = 60;
@@ -382,6 +425,9 @@ bool finish_functions(double* p, unsigned n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_fusion")
 HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, uint32_t m) {
   if (!valid(p, bytes)) return HEX_ERR_INVALID_ARG;
+  if (cmd == 20 && !m && n && n<=4096 && bytes==8*(H+n*FieldWidth))
+    return field_result(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {
     return preset_fields(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;

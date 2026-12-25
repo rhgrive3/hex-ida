@@ -271,7 +271,7 @@ bool merge_hits(U* p,U words,U n,U mode,U width,bool streaming=false) {
 // [limit:f64, found, emitted, full, capped][queries][words][events][hits][hash]
 struct Query { double size; U disp,count; };
 static_assert(sizeof(Query)==16);
-bool field_access(U* p,U words,U n,U m) {
+bool field_access(U* p,U words,U n,U m,bool packet) {
   if (n>16384 || !m || m>65536 || words!=7+6*m+17*n) return false;
   const double limit=*reinterpret_cast<double*>(p);
   const double cap=limit!=limit || !limit ? 2000 : limit>4000 ? 4000 : limit;
@@ -309,7 +309,11 @@ bool field_access(U* p,U words,U n,U m) {
       // RMW contributes a read followed by a write. A limit may split them.
       for (U j=0;j<(rmw ? 2u : 1u) && q.count<cap;++j) {
         const bool load=rmw ? !j : (flags&256)!=0;
-        out[3*used]=slot-1;
+        // REG-FIELD-PACKET (scan-parallel-equivalence.test.mjs). The
+        // ordinal is cumulative for a given request slot, even if an RMW
+        // is split at its cap or there are pages with no matches. Slot
+        // indices fit 16 bits, counts never exceed 4000.
+        out[3*used]=(slot-1) | (packet ? q.count<<16 : 0u);
         out[3*used+1]=e[0];
         out[3*used+2]=(flags&~256u)|(U(load)<<8)|((pair?total:width)<<16);
         ++q.count; ++used;
@@ -322,6 +326,81 @@ bool field_access(U* p,U words,U n,U m) {
   p[3]=used;
   p[4]=full==m;
   p[5]=full!=0;
+  return true;
+}
+// REG-AUTO-XREF (wasm-auto-links.test.mjs). Assign equal table addresses
+// and kinds the same ID even when a different span separates duplicates.
+bool tableKeys(U* p,U words,U n) {
+  if (n>65536 || words!=7ull*n+1) return false;
+  auto* values=reinterpret_cast<V*>(p);
+  U* keys=p+4*n;
+  auto* slots=keys+n;
+  const U count=2*n+1;
+  __builtin_memset(slots,0,count*sizeof(U));
+  for (U i=0;i<n;++i) {
+    const V va=values[2*i],kind=values[2*i+1];
+    U h=U((va^(va>>32)^kind^(kind>>32))*2654435761u)%count;
+    while (slots[h]) {
+      const U j=slots[h]-1;
+      if (values[2*j]==va && values[2*j+1]==kind) break;
+      h=(h+1)%count;
+    }
+    if (!slots[h]) slots[h]=i+1;
+    keys[i]=slots[h]-1;
+  }
+  return true;
+}
+
+// Constant sites arrive in monotonically increasing PC order, so owner
+// ordinals never decrease. The last owner for each table suffices across
+// batches. The Wasm owner lookup supplies global ordinals directly.
+bool indexedLinks(U* p,U words,U n,U tables) {
+  if (tables>65536 || n>16384 || words!=5ull+11ull*n+tables) return false;
+  auto* rows=reinterpret_cast<Link*>(p+4);
+  auto* slots=p+4+9*n;
+  auto* last=slots+2*n+1;
+  const U count=2*n+1;
+  __builtin_memset(slots,0,count*sizeof(U));
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (r.owner==UINT32_MAX || r.type>3) return false;
+    const U owner=r.owner;
+    U h=(owner*2654435761u)%count;
+    while (slots[h] && rows[slots[h]-1].seen!=owner) h=(h+1)%count;
+    if (!slots[h]) slots[h]=i+1;
+    r.owner=slots[h]-1;
+    r.seen=owner;
+    if (r.type==3) {
+      if (r.key>=tables || last[r.key]>owner+1) return false;
+      r.type=last[r.key]==owner+1 ? 4 : 3;
+      last[r.key]=owner+1;
+    }
+  }
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    r.key=i;
+    r.seen=r.type==4;
+    if (r.seen) r.type=3;
+  }
+  return link(p,4+9*n,n);
+}
+
+// Match sorted starts with sorted names, preserving the first matching
+// source row across duplicate addresses, including at a window boundary.
+bool symbolNames(U* p,U words,U n,U m) {
+  if (words!=2ull+3ull*n+2ull*m || !n || !m) return false;
+  const auto* starts=reinterpret_cast<V*>(p+2);
+  const auto* names=starts+n;
+  auto* output=p+2+2*n+2*m;
+  U i=0,j=0;
+  while (i<n && j<m) {
+    if (names[j]<starts[i]) ++j;
+    else {
+      output[i]=names[j]==starts[i] ? j+1 : 0;
+      ++i;
+    }
+  }
+  p[0]=i; p[1]=j;
   return true;
 }
 } // namespace
@@ -346,9 +425,12 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 4: ok=policy(p,words); break;
     case 6: case 7: case 8: case 9:
       ok=merge_hits(p,words,n,cmd,flags); break;
-    case 11: ok=field_access(p,words,n,flags); break;
+    case 11: case 40: ok=field_access(p,words,n,flags,cmd==40); break;
     case 12: case 13: ok=hit_order(p,words,n,flags,cmd==13); break;
     case 14: if (words>=6) ok=merge_hits(p,words,n,flags,p[1],true); break;
+    case 15: ok=indexedLinks(p,words,n,flags); break;
+    case 16: ok=tableKeys(p,words,n); break;
+    case 17: ok=symbolNames(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;
       const auto* roles=reinterpret_cast<const uint8_t*>(p+5);

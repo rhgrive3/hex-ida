@@ -191,3 +191,125 @@ test('REG-AUTO-SCAN carries unfinished intervals and stable duplicate winners ac
   const pairs=[...Array(n).fill(pair(14)),pair(1),pair(6)];
   assert.deepEqual(autoMerge(pairs,RMW),[pairs.at(-1)]);
 });
+
+test('REG-AUTO-RANGES automatic call windows respect missing ends, overlapping regions and batch limits', () => {
+  const base = 0xfedcba9800000000n;
+  const funcs = BigUint64Array.of(base,base+4n,base+16n,base+20n);
+  const symbols = {funcs,functionCount:4};
+  const program = {symbols, _regionBounds:[], callFrom:funcs, callTo:funcs.slice().reverse(),
+    functionRange(a) {
+      if (a === base) return {end:base+8n};
+      if (a === base+4n) return {end:a,region:{vmAddr:a,size:4n}};
+      return null;
+    },
+    calleesOf() { throw Error('unexpected fallback'); },
+  };
+  const run = () => extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+  const graph = run();
+  assert.deepEqual([...graph.edgeSrc],[0,0,1,2]);
+  assert.deepEqual([...graph.edgeDst],[3,2,2,1]);
+  program.callFrom = funcs.slice().reverse();
+  assert.throws(run,{code:'AUTO_WASM_REQUIRED'});
+  program.callFrom = new BigUint64Array(65537).fill(base);
+  program.callTo = new BigUint64Array(65537).fill(base+4n);
+  assert.throws(run,{code:'AUTO_WASM_REQUIRED'});
+  program.callFrom[65536] = base+16n;
+  assert.deepEqual([...run().edgeSrc],[0,2]);
+});
+
+test('REG-AUTO-XREF: sorted and unsorted symbol joins preserve duplicate precedence and refresh provider state',async()=>{
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const base=0x9123456700000000n;
+  const funcs=BigUint64Array.of(base,base+8n,base+16n);
+  const provider={funcs,addrs:BigUint64Array.of(base,base,base+8n),names:['','second','third'],renames:new Map()};
+  const before=getWasmCallCount('auto_xref');
+  assert.deepEqual(autoXref.normalize(provider,null).map(f=>f.name),[null,'third',null]);
+  assert.ok(getWasmCallCount('auto_xref')-before>=4);
+  provider.addrs[0]=base+16n;
+  provider.names[2]='changed';
+  provider.renames.set(String(base+16n),'renamed');
+  assert.deepEqual(autoXref.normalize(provider,null).map(f=>f.name),['second','changed','renamed']);
+  const vtables=[{firstFnVa:base+16n},{firstFnVa:base},{firstFnVa:base+16n}];
+  const out=autoXref.link({functions:provider,vtables},()=>assert.fail('no code'));
+  assert.equal(out.stats.vtableLinks,3);
+  assert.equal(out.byFunction['0x'+(base+16n).toString(16)].vtableRefs.length,2);
+});
+
+test('REG-AUTO-RANGES indexed graph consumes a native page and observes custom range callbacks', async () => {
+  const {SymbolIndex} = await import('../js/symbols.js');
+  const {ProgramIndex} = await import('../js/program.js');
+  const funcs = BigUint64Array.of(8n, 16n, 48n);
+  const regions = [{vmAddr:8n,size:16n,exec:true},{vmAddr:48n,size:8n,exec:true}];
+  const symbols = new SymbolIndex({funcs,regions});
+  const program = new ProgramIndex({regions,callFrom:BigUint64Array.of(8n,20n,24n,48n),
+    callTo:BigUint64Array.of(16n,48n,8n,8n)},symbols,regions[0]);
+  const run = () => extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+  const graph = run();
+  assert.deepEqual([...graph.edgeSrc],[0,1,2]);
+  assert.deepEqual([...graph.edgeDst],[1,2,0]);
+  let reads = 0;
+  program.functionRange = start => { ++reads; return {end:start+1n}; };
+  assert.deepEqual([...run().edgeSrc],[0,2]);
+  assert.equal(reads,3);
+});
+
+test('REG-AUTO-RANGES #10180 provider receives an exclusive 2^64 end only for known ranges', () => {
+  const top = 1n << 64n, start = top - 16n;
+  const symbols = {funcs: BigUint64Array.of(start), functionCount: 1};
+  const calls = [];
+  let range;
+  const program = {symbols, functionRange: () => range,
+    calleesOf(a, b) { calls.push([a, b]); return [start]; }};
+  const automatic = () => extractCallGraphFromProgram(program, symbols, {autoWasm: true});
+  for (range of [{end: top}, {region: {vmAddr: start, size: 16n}}, {end: top - 1n}, null]) {
+    const reference = extractCallGraphFromProgram(program, symbols, {engine: 'js'});
+    calls.length = 0;
+    const before = getWasmCallCount('auto_merge_calls');
+    assert.deepEqual(automatic(), reference);
+    assert.deepEqual(calls, range ? [[start, range.end ?? top]] : []);
+    assert.deepEqual([...reference.edgeDst], range ? [0] : []);
+    assert.equal(getWasmCallCount('auto_merge_calls'), before + 1);
+    calls.length = 0;
+  }
+  for (range of [{end: top + 1n}, {region: {vmAddr: start, size: 17n}}]) {
+    assert.throws(automatic, {code: 'AUTO_WASM_REQUIRED'});
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('REG-AUTO-RANGES #10180 typed windows include UINT64_MAX only below an exclusive 2^64 end', () => {
+  const top = 1n << 64n, start = top - 16n;
+  const symbols = {funcs: BigUint64Array.of(0n, start, start + 4n), functionCount: 3};
+  const program = {symbols, _regionBounds: [], callFrom: BigUint64Array.of(top - 1n),
+    callTo: BigUint64Array.of(start), calleesOf() { assert.fail('unexpected provider scan'); },
+    functionRange(a) {
+      if (!a) return {end: top};
+      if (a === start) return {end: top - 1n};
+      return {region: {vmAddr: start, size: 16n}};
+    }};
+  const graph = extractCallGraphFromProgram(program, symbols, {autoWasm: true});
+  assert.deepEqual([...graph.edgeSrc], [0, 2]);
+  assert.deepEqual([...graph.edgeDst], [1, 1]);
+  program.callKind = Uint8Array.of(1);
+  assert.deepEqual(extractCallGraphFromProgram(program, symbols, {autoWasm: true}), graph);
+  program.callKind[0] = 7;
+  assert.deepEqual([...extractCallGraphFromProgram(program, symbols, {autoWasm: true}).edgeSrc], []);
+});
+
+test('REG-CALL-CARRY: reject invalid top flags and nonzero low words in both call layouts', () => {
+  const ex=getHexEngineExports();
+  const ptr=ex.hex_engine_scratch_alloc(64);
+  try {
+    const block=new Uint8Array(ex.memory.buffer,ptr,64);
+    for (const [low,carry] of [[0,2],[1,1]]) {
+      block.fill(0);
+      block[16]=low;
+      block[24]=carry;
+      assert.equal(ex.hex_auto_merge_calls(ptr,25,0,0,1,0,0,257),-1);
+      block.fill(0);
+      block[8]=low;
+      block[40]=carry;
+      assert.equal(ex.hex_auto_merge_calls(ptr,41,1,0,1,1,1,2),-1);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

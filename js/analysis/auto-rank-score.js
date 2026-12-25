@@ -17,6 +17,51 @@ function address(value) {
   return n;
 }
 
+// REG-AUTO-RANK-LINKS. Group repeated opaque dictionary IDs in encounter
+// order. Later pages supply only a head per key to earlier pages. Each
+// link is a one-based row number and zero ends a chain.
+export function rankLinks(tokens, keys) {
+  const next=new Uint32Array(tokens), heads=new Uint32Array(keys);
+  for (let end=next.length;end>0;) {
+    const first=Math.max(0,end-262144), n=end-first;
+    const page=keys>1048576 ? new Map() : null;
+    if (page) for (let i=first;i<end;++i) {
+      const key=next[i];
+      if (key>=keys) { next[i]=0xffffffff; continue; }
+      if (!page.has(key)) page.set(key,page.size);
+      next[i]=page.get(key);
+    }
+    const count=page ? page.size : keys;
+    const bytes=4*(3+n+count);
+    requireAutoBatch('auto_rank_links','hex_auto_rank_class_refs',bytes,(run,buffer,ptr)=>{
+      const data=new Uint32Array(buffer,ptr,bytes/4);
+      data.set([first,next.length,count]);
+      data.set(next.subarray(first,end),3);
+      if (page) {
+        for (const [key,id] of page) data[3+n+id]=heads[key];
+      } else data.set(heads,3+n);
+      if (run(ptr,bytes,n|0x08000000)!==n) return null;
+      next.set(data.subarray(3,3+n),first);
+      if (page) for (const [key,id] of page) heads[key]=data[3+n+id];
+      else heads.set(data.subarray(3+n));
+      return true;
+    });
+    end=first;
+  }
+  return {next,heads};
+}
+
+function aliasLinks(rows, spelling) {
+  const ids=new Map(), tokens=new Uint32Array(rows.length);
+  for (let i=0;i<rows.length;++i) {
+    const key=spelling ? rows[i].name : rows[i].candidate;
+    let token=ids.get(key);
+    if (token===undefined) { token=ids.size; ids.set(key,token); }
+    tokens[i]=token;
+  }
+  return rankLinks(tokens,ids.size);
+}
+
 // At most two runs occupy scratch at once. Keep an identity together
 // until the native alias winner has been chosen, including aliases whose
 // combined UTF-16 bodies do not fit a single transfer.
@@ -25,12 +70,7 @@ export function pick(rows, mode, flags) {
   let bytes = 16;
   for (const row of rows) bytes += 76 + (mode ? row.name.length*2 : 0);
   if (bytes<=RUN_BYTES*2) return pickBlock(rows,mode,flags);
-  const groups = new Map();
   const cost = row => 76+(mode ? row.name.length*2 : 0);
-  for (const row of rows) {
-    if (!groups.has(row.slot)) groups.set(row.slot,[]);
-    groups.get(row.slot).push(row);
-  }
   function chunk(list, start) {
     let end=start, used=0;
     while (end<list.length && used+cost(list[end])<=RUN_BYTES) used+=cost(list[end++]);
@@ -54,23 +94,43 @@ export function pick(rows, mode, flags) {
     if (pending.length) runs.push(pickBlock(pending,mode,flags,true).all);
     pending=[];used=0;
   }
-  for (const group of groups.values()) {
-    let total=0;
-    for (const row of group) total+=cost(row);
-    if (used+total>RUN_BYTES) flush();
-    if (total>RUN_BYTES) {
-      let winners=[];
-      for (let j=0;j<group.length;) {
-        const next=chunk(group,j);
-        winners=pickBlock(winners.concat(next),mode,flags,true).all;
-        j+=next.length;
+  function route(list, spelling=false) {
+    const {heads,next}=aliasLinks(list,spelling);
+    for (const head of heads) {
+      if (!next[head-1] && cost(list[head-1])<=RUN_BYTES) {
+        const row=list[head-1], size=cost(row);
+        if (used+size>RUN_BYTES) flush();
+        pending.push(row);
+        used+=size;
+        continue;
       }
-      if (winners.length) runs.push(winners);
-    } else {
-      pending.push(...group);
-      used+=total;
+      let total=0;
+      const group=[];
+      for (let id=head;id;id=next[id-1]) {
+        const row=list[id-1];
+        group.push(row);
+        total+=cost(row);
+      }
+      if (used+total>RUN_BYTES) flush();
+      if (total<=RUN_BYTES) {
+        pending.push(...group);
+        used+=total;
+      } else if (!mode && !spelling) {
+        // Many different labels may share one address. Split only on
+        // exact spelling, preserving the first occurrence of each label.
+        route(group,true);
+      } else {
+        let winners=[];
+        for (let j=0;j<group.length;) {
+          const part=chunk(group,j);
+          winners=pickBlock(winners.concat(part),mode,flags,true).all;
+          j+=part.length;
+        }
+        if (winners.length) runs.push(winners);
+      }
     }
   }
+  route(rows);
   flush();
   while (runs.length>1) {
     const next=[];
@@ -81,10 +141,9 @@ export function pick(rows, mode, flags) {
   const n=all.length;
   if (!n) return {all:[],selected:[],capped:false};
   const size=16+n*8;
-  const owners=Uint32Array.from(all,row => row.owner || 0);
   const result=requireAutoBatch('auto_rank_sample','hex_auto_rank_sample',size,(run,buffer,ptr) => {
     const data=new Uint32Array(buffer,ptr,size/4);
-    data.set(owners,4);
+    for (let i=0;i<n;++i) data[4+i]=all[i].owner || 0;
     if (run(ptr,size,n,mode,flags) || data[1]>n) return null;
     return {ids:data.slice(4+n,4+n+data[1]),capped:!!data[2]};
   });
@@ -103,7 +162,7 @@ function pickBlock(rows, mode, flags, runOnly = false, split = 0) {
   return requireAutoBatch('auto_rank_pick', 'hex_auto_rank_pick', bytes, (run, buffer, ptr) => {
     const data = new DataView(buffer, ptr, bytes);
     data.setUint32(12, split, true);
-    const slot = identitySlots();
+    const spelling = identitySlots();
     const units = new Uint16Array(buffer, ptr + 16 + 76 * n, chars);
     for (const [text, offset] of names) for (let i = 0; i < text.length; ++i) units[offset + i] = text.charCodeAt(i);
     for (let i = 0; i < n; ++i) {
@@ -116,22 +175,25 @@ function pickBlock(rows, mode, flags, runOnly = false, split = 0) {
       data.setUint32(pos + 36, a.match.flags, true);
       data.setUint32(pos + 40, a.vendor || 0, true);
       data.setUint32(pos + 44, a.match.length, true);
-      data.setUint32(pos + 48, names.get(a.name) || 0, true);
+      data.setUint32(pos + 48, mode ? names.get(a.name) : spelling(a.name), true);
       data.setUint32(pos + 52, a.name.length, true);
-      data.setUint32(pos + 56, runOnly ? slot(a.slot) : a.slot, true);
+      data.setUint32(pos + 56, 0, true);
       data.setUint32(pos + 60, a.primary || 0, true);
     }
-    if (run(ptr, bytes, n, mode, flags)) return null;
+    if (run(ptr, bytes, n, mode, flags | 0x80000000) || data.getUint32(12,true)!==0x414c4953) return null;
     const count = data.getUint32(0, true), kept = data.getUint32(4, true);
     if (count > n || kept > count) return null;
     const order = new Uint32Array(buffer, ptr + 16 + 64 * n, n * 2);
     if (runOnly) {
       const right = data.getUint32(8,true);
       if (split && (!count || kept+right!==count)) return null;
-      const all = Array.from(order.subarray(0,count),j => {
-        rows[j].weight = data.getFloat64(16 + j * 64 + (mode === 1 ? 24 : 16), true);
-        return rows[j];
-      });
+      const all = new Array(count);
+      for (let i=0;i<count;++i) {
+        const j=order[i];
+        if (j>=n) return null;
+        rows[j].weight=data.getFloat64(16+j*64+(mode===1?24:16),true);
+        all[i]=rows[j];
+      }
       return {all,left:kept,right,selected:[],capped:false};
     }
     const selected = new Array(kept), all = [];
@@ -181,7 +243,8 @@ export function scoreMachine(flags, limit) {
       for (let i = state.length / 64; i < n; ++i) addresses[i * 8] = rows[i].addr;
       state = next;
     }
-    const capacity = Math.floor((8 * 1024 * 1024 - 8 - n * 72) / 96);
+    const capacity = Math.min(85000, Math.floor((8 * 1024 * 1024 - 8 - n * 72) / 96));
+    const emitted = [];
     if (capacity <= 0) throw Object.assign(new RangeError('候補の件数が WASM の上限を超えました'), { code:'AUTO_WASM_REQUIRED' });
     for (let first = 0;; first += capacity) {
       const count = Math.min(capacity, events.length - first);
@@ -194,12 +257,24 @@ export function scoreMachine(flags, limit) {
         const wire = new Float64Array(buffer, ptr + 8 + n * 64, count * 12);
         wire.fill(0);
         for (let i = 0; i < count; ++i) wire.set(events[first + i].input, i * 12);
-        if (run(ptr, bytes, n, count, command, flags, limit)) return null;
+        const used = run(ptr, bytes, n, count, command | 256, flags, limit) - 1;
+        const final = command === stage.final;
+        if (used < 0 || used > (final ? header[0] : count) || header[0] > n || header[1] > n) return null;
         state.set(states);
-        for (let i = 0; i < count; ++i) events[first + i].out = wire.slice(i * 12 + 5, (i + 1) * 12);
+        if (command === stage.ties) {
+          for (let i=0;i<count;++i) events[first+i].out=wire.slice(i*12+5,i*12+8);
+        } else if (!final && used) {
+          const snapshot=wire.slice(0,used*12);
+          for (let i=0;i<used;++i) {
+            const index=snapshot[i*12];
+            if (!Number.isInteger(index) || index<0 || index>=count) return null;
+            const event=events[first+index];
+            event.out=snapshot.subarray(i*12+5,(i+1)*12);
+            emitted.push(event);
+          }
+        }
         const order = new Uint32Array(buffer, ptr + 8 + n * 64 + count * 96, 2 * n);
-        if (header[0] > n || header[1] > n) return null;
-        return { ids:order.slice(0, header[0]), slots:order.slice(n, n + header[1]) };
+        return {ids:order.slice(0,final ? used : header[0]),slots:order.slice(n,n+header[1]),total:header[0],emitted};
       });
       if (first + count === events.length) return result;
     }

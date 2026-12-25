@@ -52,7 +52,7 @@ export function nativeOwners(bases, mode, emit) {
 
 function orderRows(rows,va,len,tables) {
   const n = rows.length;
-  if (!n) return [];
+  if (!n) return tables ? [] : { ids: new Uint32Array(), batches: new Uint32Array() };
   const size = 32*n;
   const input = new Float64Array(3*n);
   rows.forEach((row,i) => {
@@ -64,10 +64,16 @@ function orderRows(rows,va,len,tables) {
   rows.forEach((row,i) => { flags[6*i+4]=+!!row.known; });
   return requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_ranges',size,(run,buffer,ptr) => {
     new Uint32Array(buffer,ptr,6*n).set(flags);
-    const count = run(ptr,size,n,va,len,+tables);
+    const count = run(ptr,size,n,va,len,tables ? 1 : 2) - (tables ? 0 : 0x40000000);
     if (count<0 || count>n) return null;
-    const out = new Float64Array(buffer,ptr,3*n);
     const ids = new Uint32Array(buffer,ptr+24*n,count);
+    if (!tables) {
+      const groups = new Uint32Array(buffer,ptr+28*n,1)[0];
+      if (groups>count || (!groups && count)) return null;
+      const plan = new Uint32Array(buffer,ptr,2*count+4*groups).slice();
+      return { ids:ids.slice(), spans:plan.subarray(0,2*count), batches:plan.subarray(2*count) };
+    }
+    const out = new Float64Array(buffer,ptr,3*n);
     return Array.from(ids,id => ({id,start:out[3*id],end:out[3*id+1]}));
   });
 }
@@ -102,7 +108,7 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
   const limit = 256*1024;
   let state = new BigUint64Array(33);
   const hits = new Map();
-  function scan(first,last,lo,hi,capacity) {
+  function scan(first,last,lo,hi,capacity,split) {
     const n = last-first, v = addresses.length, length = hi-lo;
     const size = (33+n+v+capacity)*8+length;
     const va = textVa+BigInt(lo);
@@ -111,10 +117,8 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
       words.set(state);
       words.set(addresses,33);
       const spans = new Uint32Array(buffer,ptr+8*(33+v),2*n);
-      for (let i=first;i<last;++i) {
-        spans[(i-first)*2]=Math.max(lo,ranges[i].start)-lo;
-        spans[(i-first)*2+1]=Math.min(hi,ranges[i].end)-lo;
-      }
+      if (split) { spans[0]=0; spans[1]=length; }
+      else spans.set(ranges.spans.subarray(first*2,last*2));
       new Uint8Array(buffer,ptr+size-length,length).set(codeBytes.subarray(lo,hi));
       const used = run(ptr,size,va,n,v,capacity,length);
       if (used<0 || used>capacity) return null;
@@ -122,70 +126,162 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
       return new Uint32Array(buffer,ptr+8*(33+v+n),used*2).slice();
     });
     for (let i=0;i<pairs.length;i+=2) {
-      const fn = functions[ranges[first+pairs[i]].id].start;
+      const fn = functions[ranges.ids[first+pairs[i]]].start;
       if (!hits.has(fn)) hits.set(fn,[]);
       const group = tableClasses[pairs[i+1]];
       if (Array.isArray(group)) for (const id of group) hits.get(fn).push(id);
       else hits.get(fn).push(group);
     }
   }
-  for (let i=0;i<ranges.length;) {
-    const lo = ranges[i].start;
-    let hi = ranges[i].end, total = hi-lo;
+  const batches = ranges.batches;
+  for (let p=0,first=0;p<batches.length;p+=4) {
+    const last=batches[p], lo=batches[p+1], hi=batches[p+2], capacity=batches[p+3];
     state.fill(0n);
-    if (total>limit) {
-      for (let offset=lo;offset<hi;offset+=limit) scan(i,i+1,offset,Math.min(hi,offset+limit),limit/4);
-      ++i;
-    } else {
-      let last = i+1;
-      while (last<ranges.length && ranges[last].end-lo<=limit &&
-        total+ranges[last].end-ranges[last].start<=limit) {
-        total+=ranges[last].end-ranges[last].start;
-        hi=Math.max(hi,ranges[last].end);
-        ++last;
-      }
-      scan(i,last,lo,hi,Math.ceil(total/4));
-      i=last;
-    }
+    for (let offset=lo;offset<hi;offset+=limit)
+      scan(first,last,offset,Math.min(hi,offset+limit),capacity,hi-lo>limit);
+    first=last;
   }
   for (const [fn,ids] of hits) owners.add(fn,ids.length,put => {
     for (const id of ids) put(id,0,0);
   });
   owners.flush();
-  return {addedByFunction,stats:{scannedFunctions:ranges.length,resolvedUnique,resolvedShared,elapsedMs:0}};
+  return {addedByFunction,stats:{scannedFunctions:ranges.ids.length,resolvedUnique,resolvedShared,elapsedMs:0}};
+}
+
+const maxAddress=0xffffffffffffffffn;
+function address64(value) {
+  if (value==null) return 0n;
+  // REG-RTTI-SLOT-PLAN: a marker at 2**64 + table + 16 must
+  // never wrap into the table (stripped-rtti-resolver.test.mjs).
+  if (value<0n || value>maxAddress) autoWasmRequired('auto_rtti_slot_plan','address');
+  return value;
+}
+
+export function orderSections(entries) {
+  const n=entries.length;
+  if (!n) return;
+  const addresses=new BigUint64Array(n);
+  for (let i=0;i<n;++i) addresses[i]=address64(entries[i].va);
+  const ids=requireAutoBatch('auto_rtti_sections','hex_auto_vtable_ranges',32*n,(run,buffer,ptr)=>{
+    const data=new BigUint64Array(buffer,ptr,3*n);
+    for(let i=0;i<n;++i) data[3*i]=addresses[i];
+    if(run(ptr,32*n,n,0,0,3)!==0x40000000+n) return null;
+    return new Uint32Array(buffer,ptr+24*n,n).slice();
+  });
+  const source=entries.slice();
+  for(let i=0;i<n;++i) entries[i]=source[ids[i]];
+}
+
+function sectionRanges(entries) {
+  const regions=new BigUint64Array(entries.length*2);
+  entries.forEach((s,i)=>{regions[i*2]=address64(s.va);regions[i*2+1]=address64(s.vaEnd);});
+  return regions;
+}
+
+// Each marker is visible to every query, including queries on an earlier
+// page. The engine orders and deduplicates the markers and returns the
+// nearest aligned boundary, section handles and slot policy for each row.
+export function planSlots(entries,tables,resolveVa,parse,countOf,width,format,max,fast,safe,known) {
+  const n=tables.length, regions=sectionRanges(entries);
+  const markers=new BigUint64Array(2*n), rows=new Array(n);
+  if(max>0xffffffff) autoWasmRequired('auto_rtti_slot_plan','max_slots');
+  for(let i=0;i<n;++i) {
+    const v=tables[i];
+    if(!v || typeof v!=='object') continue;
+    const type=parse(v.rttiVa);
+    markers[2*i+1]=address64(type);
+    if(type) known.add(type);
+    if(!v.hasRtti) continue;
+    const table=resolveVa(v);
+    markers[2*i]=address64(table);
+    if(!type) continue;
+    const encoding=v.encoding || (format===6?'chained_offset':'absolute');
+    rows[i]={type,table,encoding,count:countOf(v.entryCount) ?? 0};
+  }
+  for(let start=0;start<n;start+=65536) {
+    const count=Math.min(65536,n-start);
+    const result=new Uint32Array(5*count);
+    result.fill(max,0,count);
+    for(let offset=0;offset<n;offset+=196608) {
+      const m=Math.min(196608,n-offset);
+      const bytes=regions.byteLength+16*m+52*count;
+      requireAutoBatch('auto_rtti_slot_plan','hex_auto_rtti_slots',bytes,(run,buffer,ptr)=>{
+        const data=new BigUint64Array(buffer,ptr,regions.length+2*m+4*count);
+        data.set(regions);
+        data.set(markers.subarray(2*offset,2*(offset+m)),regions.length);
+        const base=ptr+regions.byteLength+16*m;
+        const nums=new Float64Array(buffer,base,4*count);
+        const flags=new Uint32Array(buffer,base,8*count);
+        for(let i=0;i<count;++i) {
+          const row=rows[start+i], encoding=row?.encoding;
+          const p=regions.length+2*m+4*i;
+          data[p]=markers[2*(start+i)];
+          data[p+1]=markers[2*(start+i)+1];
+          nums[4*i+2]=row?.count ?? 0;
+          flags[8*i+6]=encoding==='relative32'?2:encoding==='chained_offset'?1:0;
+        }
+        const out=new Uint32Array(buffer,base+32*count,5*count);
+        out.set(result.subarray(0,count));
+        if(run(ptr,bytes,count,max,width,4,regions.length/2,+fast,safe,0n,0n,0n,m)!==0x40000000+count) return null;
+        result.set(out);
+        return true;
+      });
+    }
+    for(let i=0;i<count;++i) {
+      const row=rows[start+i];
+      if(!row) continue;
+      row.limit=result[i];
+      row.section=entries[result[count+i]-1];
+      row.typeSection=result[2*count+i];
+      row.minimum=result[3*count+i];
+      row.stride=result[4*count+i]&15;
+      row.truncated=!!(result[4*count+i]&16);
+      row.fast=!!(result[4*count+i]&32);
+    }
+  }
+  return rows;
 }
 
 export function slotReader(entries,headers,types,numericHeaders,numericTypes,image,lo,hi,format,pac,max) {
-  const sections = new BigUint64Array(entries.length*2);
-  entries.forEach((s,i) => { sections[i*2]=s.va; sections[i*2+1]=s.vaEnd; });
-  return (section,offset,end,table,min,stride,encoding,fast) => {
-    const n = Math.min(max,Math.floor((end-offset)/stride));
+  const sections = sectionRanges(entries);
+  return (section,offset,end,table,min,stride,encoding,fast,limit=null) => {
+    const n = Math.min(limit ?? max,Math.floor((end-offset)/stride));
     const kind = fast ? 3 : encoding==='relative32' ? 2 : encoding==='chained_offset' ? 1 : 0;
     const fmt = !kind && format===6 ? 0 : format || 0;
     const ranges = fast ? null : sections;
     const skip = ranges?.byteLength || 0;
-    const size = skip+n*(17+stride);
+    const size = skip+n*((limit==null?17:16)+stride);
     if (!n) return new Uint32Array(0);
     const bytes = new Uint8Array(section.dv.buffer,section.dv.byteOffset+offset,n*stride);
-    const boundary = new Uint8Array(n);
-    if (fast) {
+    const boundary = limit==null ? new Uint8Array(n) : null;
+    // REG-RTTI-FIRST-BOUNDARY (tests/wasm-rtti-xref-pipeline.test.mjs):
+    // with headers at slots 0, 2 and 5 and minimum 1, only slot 2 can
+    // stop this table. The native reader never consumes later markers.
+    // Keep n and the original lease size for validation by the engine.
+    if (boundary && fast) {
       const addr = Number(table);
       for (let j=min;j<n;++j) {
         const va = addr+stride*j;
-        boundary[j]=+(numericHeaders.has(va) || numericTypes.has(va));
+        if (numericHeaders.has(va) || numericTypes.has(va)) {
+          boundary[j]=1;
+          break;
+        }
       }
-    } else {
+    } else if (boundary) {
       for (let j=min;j<n;++j) {
         const va = table+BigInt(stride*j);
-        boundary[j]=+(headers.has(va) || types.has(va) || numericHeaders?.has(Number(va)) || numericTypes?.has(Number(va)));
+        if (headers.has(va) || types.has(va) || numericHeaders?.has(Number(va)) || numericTypes?.has(Number(va))) {
+          boundary[j]=1;
+          break;
+        }
       }
     }
     return requireAutoBatch('auto_rtti_slots','hex_auto_rtti_slots',size,(run,buffer,ptr) => {
       if (ranges) new BigUint64Array(buffer,ptr,ranges.length).set(ranges);
-      const view = new Uint8Array(buffer,ptr+skip+n*16,n*(stride+1));
+      const view = new Uint8Array(buffer,ptr+skip+n*16,size-skip-n*16);
       view.set(bytes);
-      view.set(boundary,bytes.length);
-      const count = run(ptr,size,n,min,stride,kind,fmt,+pac,table,image,lo,hi,skip/16);
+      if(boundary) view.set(boundary,bytes.length);
+      const count = run(ptr,size,n,min,stride,boundary?kind:kind|8,fmt,+pac,table,image,lo,hi,skip/16);
       if (count<0 || count>n) return null;
       return new Uint32Array(buffer,ptr+skip,count*4).slice();
     });
@@ -260,14 +356,13 @@ export function generalOwners(groups,types,byFunction,empty) {
 }
 
 const decoder = new TextDecoder(), encoder = new TextEncoder();
-function readAt(reader, address, limit) {
-  const section = reader.findSection(address);
+function readAt(section, address, limit) {
   if (!section) return null;
   const offset = section.fileOffset + Number(address-section.va);
   return section.bytes.subarray(offset,Math.min(offset+limit,section.fileOffset+section.fileSize));
 }
-function readName(reader, address) {
-  const input = readAt(reader,address,257);
+function readName(section, address) {
+  const input = readAt(section,address,257);
   if (!input) return null;
   return requireAutoBatch('auto_rtti_name','hex_auto_rtti_name',17000,(run,buffer,ptr) => {
     new Uint8Array(buffer,ptr+2,input.length).set(input);
@@ -288,26 +383,26 @@ function readName(reader, address) {
 
 export function typeReader(reader, records, known, numeric, context, incomplete) {
   const {image,lo,hi,format,pac,stride,symbols,bind,fast,maxDepth} = context;
-  const regions = new BigUint64Array(reader.entries.length*2);
-  reader.entries.forEach((s,i) => { regions[i*2]=s.va; regions[i*2+1]=s.vaEnd; });
+  const regions = sectionRanges(reader.entries);
   const cache = new Map(), names = new Map(), parsed = new Map(), active = new Set();
-  function descriptor(va, encoding) {
+  function descriptor(va, encoding, section) {
     if (cache.has(va)) return cache.get(va);
-    const input = readAt(reader,va,536);
+    const input = readAt(reader.entries[section-1],va,536);
     if (!input) return null;
     const kind = encoding==='relative32' ? 2 : encoding==='chained_offset' ? 1 : 0;
     const fmt = !kind && format===6 ? 0 : format || 0;
-    const skip = regions.byteLength, bytes = skip+296+input.length;
+    const skip = regions.byteLength, bytes = skip+432+input.length;
     const data = requireAutoBatch('auto_rtti_type','hex_auto_rtti_type',bytes,(run,buffer,ptr) => {
       new BigUint64Array(buffer,ptr,regions.length).set(regions);
-      new Uint8Array(buffer,ptr+skip+296,input.length).set(input);
-      const status = run(ptr,bytes,va,image,lo,hi,stride,kind,fmt,+pac,skip/16,input.length,+(fast && kind===1));
+      new Uint8Array(buffer,ptr+skip+432,input.length).set(input);
+      const status = run(ptr,bytes,va,image,lo,hi,stride,kind,fmt,+pac,skip/16,input.length,2|+(fast && kind===1));
       if (status<0) return null;
       if (!status) return false;
       const out = new BigUint64Array(buffer,ptr+skip,37);
-      return {name:out[0],vptr:out[1],ordinal:out[2],single:out[3],multiple:Array.from(out.subarray(5,5+Number(out[4])))};
+      const locations=new Uint32Array(buffer,ptr+skip+296,2+Number(out[4])).slice();
+      return {locations,name:out[0],vptr:out[1],ordinal:out[2],single:out[3],multiple:Array.from(out.subarray(5,5+Number(out[4])))};
     });
-    if (data && !names.has(data.name)) names.set(data.name,readName(reader,data.name));
+    if (data && !names.has(data.name)) names.set(data.name,readName(reader.entries[data.locations[0]-1],data.name));
     const name = data && names.get(data.name);
     const value = name ? {...data,info:name} : null;
     cache.set(va,value);
@@ -321,16 +416,16 @@ export function typeReader(reader, records, known, numeric, context, incomplete)
       return null;
     }
   }
-  function read(va,encoding,depth=0) {
+  function read(va,encoding,section,depth=0) {
     if (active.has(va)) incomplete();
     if (parsed.has(va)) return parsed.get(va);
     if (depth>=maxDepth) incomplete();
     if (depth>maxDepth) return null;
-    const desc = descriptor(va,encoding);
+    const desc = descriptor(va,encoding,section);
     if (!desc) { parsed.set(va,null); return null; }
-    const available = a => known.has(a) || numeric?.has(Number(a)) || descriptor(a,encoding);
-    const single = !!(desc.single && available(desc.single));
-    const multiple = desc.multiple.length && desc.multiple.every(available);
+    const available = (a,i) => known.has(a) || numeric?.has(Number(a)) || descriptor(a,encoding,desc.locations[i]);
+    const single = !!(desc.single && available(desc.single,1));
+    const multiple = desc.multiple.length && desc.multiple.every((a,i)=>available(a,i+2));
     const name = encoder.encode(lookupSymbol(desc) || '');
     const size = name.length || 1;
     const kind = requireAutoBatch('auto_rtti_bases','hex_auto_rtti_bases',size,(run,buffer,ptr) => {
@@ -345,8 +440,8 @@ export function typeReader(reader, records, known, numeric, context, incomplete)
     records.push(record);
     parsed.set(va,record);
     active.add(va);
-    for (const base of bases) {
-      const value = read(base,encoding,depth+1);
+    for (let i=0;i<bases.length;++i) {
+      const value = read(bases[i],encoding,desc.locations[kind+i],depth+1);
       if (value) {
         record.baseIds.push(value._id);
         record.baseClassNames.push(value.className);
@@ -356,4 +451,42 @@ export function typeReader(reader, records, known, numeric, context, incomplete)
     return record;
   }
   return read;
+}
+
+
+// Use the same collision policy for growth and insertion. Keep the old
+// chain heads, since they are global slot positions, not new row numbers.
+export function reindexSlots(oldKeys,oldHeads,keys,heads,count) {
+  const n=oldKeys.length, slots=keys.length, size=8*(slots+n);
+  requireAutoBatch('auto_rtti_rehash','hex_auto_rtti_index',size,(run,buffer,ptr)=>{
+    const words=new Int32Array(buffer,ptr,size/4);
+    words.set(oldKeys,2*slots);
+    words.set(oldHeads,2*slots+n);
+    if (run(ptr,size,n,slots,0xfffffffe,0)!==count) return null;
+    keys.set(words.subarray(0,slots));
+    heads.set(words.subarray(slots,2*slots));
+    return true;
+  });
+}
+
+// Public lazy Map reads can happen long after the arena has been reset.
+// Store the native key/ordinal pairs with this one result, never an arena
+// view or a cache keyed by mutable external provider identity.
+export function projectSlots(keys,image,lo,hi) {
+  const result=new Map();
+  const bounds=BigUint64Array.of(image,lo,hi);
+  for (let first=0;first<keys.length;first+=65536) {
+    const n=Math.min(keys.length-first,65536), size=24+16*n;
+    const input=keys.subarray(first,first+n);
+    const page=requireAutoBatch('auto_rtti_projection','hex_auto_rtti_index',size,(run,buffer,ptr)=>{
+      new BigUint64Array(buffer,ptr,3).set(bounds);
+      new Int32Array(buffer,ptr+24+8*n,n).set(input);
+      const used=run(ptr,size,n,keys.length,0xffffffff,first);
+      if (used<0 || used>n) return null;
+      return {addresses:new BigUint64Array(buffer,ptr+24,used).slice(),
+        ids:new Uint32Array(buffer,ptr+24+12*n,used).slice()};
+    });
+    for (let i=0;i<page.ids.length;++i) result.set(page.addresses[i],page.ids[i]);
+  }
+  return result;
 }

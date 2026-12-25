@@ -22,8 +22,9 @@ import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-
 import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
-import { fingerprintFunctions, symbolFingerprints } from './fingerprint/index.js';
-import { autoSymbolWindows, rankApplicationFunctions } from './recognition/classifier.js';
+import { fingerprintFunctions } from './fingerprint/index.js';
+import { autoIndices, symbolWindowEnds } from './analysis/auto-structure-wasm.js';
+import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from './program.js';
@@ -140,69 +141,92 @@ export async function buildRecognitionState({
   isCurrent = () => true,
 } = {}) {
   if (!sym || sym === EMPTY_INDEX) return null;
+  // #8712: knowledge providers are loaded only for automatic recognition.
+  // Recheck the binding after the async import, before taking a snapshot.
+  const native = autoWasm ? await import('./knowledge/auto-knowledge.js').catch(cause => {
+    throw Object.assign(new Error('認識処理の WASM を読み込めません'), {code:'AUTO_WASM_REQUIRED',cause});
+  }) : null;
+  if (native) {
+    if (!isCurrent()) return null;
+    sym = autoIndices(null,sym).symbols;
+  }
   // Recognition coverage is analysis authority: only a primitive finite number
   // may set the budgets, everything else falls back to the defaults (#5447).
-  const max = Math.min(500_000, Math.max(1_000, coverageBudgetNumber(maxFunctions, 350_000)));
-  const limit = Math.min(2_048, Math.max(0, coverageBudgetNumber(knowledgeLimit, 512)));
   const total = sym.functionCount || 0;
-  const count = Math.min(total, max);
+  const plan = native ? native.recognitionPlan(maxFunctions, knowledgeLimit, total) : null;
+  const count = plan?.count ?? Math.min(total, 500_000, Math.max(1_000, coverageBudgetNumber(maxFunctions, 350_000)));
   const functions = new Array(count);
   // REG-RECOGNITION-SPARSE: ranking only reads the empty input lists.
   // Reuse them until the fingerprint layer creates the public records.
   const empty = Object.freeze([]);
   const emptyMetadata = Object.freeze({});
   const emptySemantic = Object.freeze({ writes:empty, thresholds:empty });
+  const indexed = autoWasm && sym instanceof SymbolIndex &&
+    ['functionWindowBound','_functionEnd','_containmentBound','functionAnalysisWindow','functionEvidence']
+      .every(key => sym[key] === SymbolIndex.prototype[key]);
+  let windows;
   for (let i = 0; i < count; i++) {
     if (!isCurrent()) return null;
+    if (indexed && !(i & 8191)) windows = symbolWindowEnds(sym,i,Math.min(8192,count-i));
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
-    const windowEnd = sym.functionWindowBound?.(address) || null;
+    const windowEnd = indexed ? windows[i & 8191] : (sym.functionWindowBound === SymbolIndex.prototype.functionWindowBound
+      ? sym.functionWindowBound(address,i) : sym.functionWindowBound?.(address)) || null;
     const owners = autoWasm ? fields?.ownersOf?.(address) : null;
     const owner = owners ? owners[0] : fields?.ownerOf?.(address) || null;
-    const swiftName = !autoWasm && name && /^(.*)::method_(\d+)$/.exec(name);
-    functions[i] = {
-      address, name, ...(autoWasm ? { windowEnd, ownerCount:owners?.length ?? Number(!!owner) } : { size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0 }),
-      objc: owner?.className ? { class: owner.className } : emptyMetadata,
-      swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
-      strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
-    };
+    if (autoWasm) {
+      const className = owner?.className;
+      functions[i] = { address, name, windowEnd, ownerCount:className ? owners?.length ?? 1 : 0,
+        objc:className ? { class:className } : null };
+    } else {
+      const swiftName = name && /^(.*)::method_(\d+)$/.exec(name);
+      functions[i] = {
+        address, name, size: windowEnd != null && windowEnd > address ? Number(windowEnd - address) : 0,
+        objc: owner?.className ? { class: owner.className } : emptyMetadata,
+        swift: swiftName ? { typeDescriptor: swiftName[1] } : emptyMetadata,
+        strings: empty, calls: empty, imports: empty, semantic: emptySemantic, fieldAccessShape: empty,
+      };
+    }
     if ((i & 8191) === 8191) await Promise.resolve();
   }
-  if (autoWasm) autoSymbolWindows(functions);
-  const fingerprints = autoWasm ? symbolFingerprints(functions) : fingerprintFunctions(functions);
-  /** @type {Array<{ function: Record<string, unknown>, index: number, score: number, classification: { classification: unknown, confidence: number, evidence: unknown, hardSuppress: boolean }, knowledge?: { propagated?: boolean, ambiguous?: boolean, truncated?: boolean, candidate?: { names?: string[] }, confidence?: number, sourceId?: string | null } }>} */
-  const ranked = rankApplicationFunctions(fingerprints, () => ({ notKnownVendor: true }), autoWasm);
-  const knowledgeCount = Math.min(limit, ranked.length);
+  const records = autoWasm ? recognizeSymbols(functions,isCurrent)
+    : rankApplicationFunctions(fingerprintFunctions(functions), () => ({ notKnownVendor:true })).map(x => ({
+      address:x.function.address, name:x.function.name || null, originalName:x.function.name || null,
+      score:x.score, classification:x.classification.classification, confidence:x.classification.confidence,
+      evidence:x.classification.evidence, fingerprint:x.function, knowledge:null, knowledgeConfidence:0, knowledgeSourceId:null,
+    }));
+  if (!records) return null;
+  const knowledgeCount = plan?.limit ?? Math.min(records.length, 2_048, Math.max(0, coverageBudgetNumber(knowledgeLimit, 512)));
+  const hits = plan ? new Uint32Array(Math.ceil(knowledgeCount)) : null;
   let knowledgeMatches = 0, knowledgeAmbiguous = 0;
   for (let i = 0; i < knowledgeCount; i++) {
     if (!isCurrent()) return null;
     try {
-      const propagated = await knowledge?.propagate?.(ranked[i].function, { threshold: 0.84, ambiguityWindow: 0.035, ...(autoWasm ? {autoWasm:true} : {}) });
-      if (propagated?.propagated) { ranked[i].knowledge = propagated; knowledgeMatches++; }
-      else if (propagated?.ambiguous || propagated?.truncated) knowledgeAmbiguous++;
+      const propagated = await knowledge?.propagate?.(records[i].fingerprint, { threshold: 0.84, ambiguityWindow: 0.035, ...(autoWasm ? {autoWasm:true} : {}) });
+      if (propagated?.propagated) {
+        const record = records[i];
+        record.knowledge = propagated.candidate || null;
+        record.name = record.knowledge?.names?.[0] || record.originalName;
+        record.knowledgeConfidence = propagated.confidence || 0;
+        record.knowledgeSourceId = propagated.sourceId || null;
+        if (hits) hits[i] = 1;
+        else knowledgeMatches++;
+      } else if (hits) {
+        hits[i] = propagated?.ambiguous ? 2 : propagated?.truncated ? 4 : 0;
+      } else if (propagated?.ambiguous || propagated?.truncated) knowledgeAmbiguous++;
     } catch (error) {
       if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
       recordFallback('app:knowledge-lookup', error);
     }
     if ((i & 63) === 63) await Promise.resolve();
   }
-  const records = ranked.map((x) => {
-    const known = x.knowledge?.candidate || null;
-    return {
-      address: x.function.address,
-      name: known?.names?.[0] || x.function.name || null,
-      originalName: x.function.name || null,
-      score: x.score, classification: x.classification.classification,
-      confidence: x.classification.confidence, evidence: x.classification.evidence,
-      fingerprint: x.function, knowledge: known, knowledgeConfidence: x.knowledge?.confidence || 0,
-      knowledgeSourceId: x.knowledge?.sourceId || null,
-    };
-  });
+  if (hits?.length) [knowledgeMatches, knowledgeAmbiguous] = native.recognitionTotals(hits);
+  const covered = plan?.covered ?? (count === total);
   return {
     gen: sym.gen, records, total, scannedCount: count,
-    complete: count === total && sym.functionStartsComplete === true,
-    truncationReason: count === total ? (sym.functionStartsComplete === true ? null : 'function-discovery-incomplete') : 'function-budget',
+    complete: covered && sym.functionStartsComplete === true,
+    truncationReason: covered ? (sym.functionStartsComplete === true ? null : 'function-discovery-incomplete') : 'function-budget',
     binaryHash, knowledge, knowledgeScanned: knowledgeCount, knowledgeMatches, knowledgeAmbiguous,
-    knowledgeComplete: knowledgeCount === ranked.length,
+    knowledgeComplete: plan?.knowledgeComplete ?? (knowledgeCount === records.length),
   };
 }
 
@@ -1724,12 +1748,20 @@ export class App {
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
-      Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
-      this.viewer?.setProgram?.(this.program);
-      await this.recoverRangeAppleMetadata({ signal: controller.signal });
+      // REG-AUTO-METADATA (ux-review-51-staged-auto-analysis.test.mjs).
+      // A failed native metadata read must not publish a provisional index.
+      if (!options.autoWasm) {
+        this.programScan=merged;
+        this.programKey=key;
+        this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+        Object.defineProperty(this.program,'__hexAutoWasm',{value:false});
+        this.viewer?.setProgram?.(this.program);
+      }
+      await this.recoverRangeAppleMetadata({ signal: controller.signal, autoWasm:options.autoWasm });
       throwIfAborted();
       if (epoch !== this.backend.gen) return null;
+      this.programScan=merged;
+      this.programKey=key;
       this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
       Object.defineProperty(this.program,'__hexAutoWasm',{value:options.autoWasm === true});
       this.viewer?.setProgram?.(this.program);
@@ -4223,7 +4255,7 @@ export class App {
    * 裏で走らせて、できたところで画面を差し替える。失敗しても表示は続く。
    */
   // Shared and legacy program producers use the same bounded Apple metadata path.
-  async recoverRangeAppleMetadata({ signal = null, budget = null, priority = 'user-visible' } = {}) {
+  async recoverRangeAppleMetadata({ autoWasm = false, signal = null, budget = null, priority = 'user-visible' } = {}) {
     const epoch = this.backend.gen;
     const backend = this.backend;
     const capturedFile = this.store.get('file');
@@ -4264,7 +4296,7 @@ export class App {
             const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
             const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
             const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-            const objc = await resolveStrippedObjcMethodsFromReader({ reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
+            const objc = await resolveStrippedObjcMethodsFromReader({ autoWasm, reader, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true, signal, budget });
             if (!isCurrent() || this.patches?.size) return;
             const objcNames = [];
             if (objc?.methodsByIMP?.size) {
@@ -4284,6 +4316,7 @@ export class App {
         }
       } catch (err) {
         if (signal?.aborted || !isCurrent()) throw appProducerAbortError(signal, 'stale Objective-C metadata');
+        if (err?.code === 'AUTO_WASM_REQUIRED') throw err;
         recordFallback('objc_method_recovery:error');
       }
     }

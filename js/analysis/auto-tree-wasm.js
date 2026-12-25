@@ -1,14 +1,21 @@
 // @ts-check
-import { requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { recordWasmCall } from '../core/wasm-telemetry.js';
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { address, lexical, ordered, resolveSites, sortedWords } from './auto-structure-wasm.js';
 
+// Full packets are private, single-use allocations and may be reused.
+// REG-AUTO-TREE-PREFIX: 17 object-context views can have an odd number
+// of trailing function handles. Return the exact header buffer so its
+// Float64 scores remain readable (tests/wasm-auto-tree.test.mjs).
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return requireAutoBatch('auto_tree.' + op, 'hex_auto_tree', input.byteLength, (run, memory, ptr) => {
     const data = new Uint32Array(memory, ptr, input.length);
     data.set(input);
     if (run(ptr, input.byteLength, op, n, m, flags) !== 0) return null;
-    return data.slice(0, length);
+    if (length !== input.length) return data.slice(0, length);
+    input.set(data);
+    return input;
   });
 }
 
@@ -22,31 +29,50 @@ function policy(o) {
 
 function transform(values, mode, dictionary = '', depth = 32) {
   const result = [];
+  const limit = Number(depth);
   for (let start = 0; start < values.length;) {
+    // Only primitive strings cross the lease. A host getter can itself use
+    // the engine, so acquire all inputs before allocating scratch.
+    const chunk = [dictionary];
     let stop = start, size = dictionary.length;
-    while (stop < values.length && stop - start < 8192 && size < 180000) size += values[stop++].length;
-    const chunk = [dictionary, ...values.slice(start, stop)];
-    const n = chunk.length;
-    const input = new Uint32Array(4 * n + Math.ceil(3 * size / 2));
-    const data = new Uint16Array(input.buffer, 8 * n);
-    let at = 0;
-    for (let i = 0; i < n; ++i) {
-      const s = chunk[i];
-      input[2 * i] = s.length;
-      for (let j = 0; j < s.length; ++j) data[at + j] = s.charCodeAt(j);
-      at += 3 * s.length + 4;
+    while (stop < values.length && chunk.length <= 8192) {
+      const value = values[stop];
+      if (typeof value !== 'string') return autoWasmRequired('auto_tree.1', 'hex_auto_tree');
+      if (stop > start && size + value.length > 180000) break;
+      chunk.push(value);
+      size += value.length;
+      ++stop;
     }
-    const out = call(input, 1, n, mode, depth);
-    const text = new Uint16Array(out.buffer, 8 * n);
-    at = 3 * dictionary.length + 4;
-    for (let i = 1; i < n; ++i) {
-      const first = at + chunk[i].length, end = first + out[2 * i + 1];
-      let value = '';
-      for (let k = first; k < end; k += 8192)
-        value += String.fromCharCode(...text.subarray(k, Math.min(end, k + 8192)));
-      result.push(value);
-      at += 3 * chunk[i].length + 4;
-    }
+    const n = chunk.length, bytes = 4 * (4 * n + Math.ceil(3 * size / 2));
+    // REG-TREE-RESIDENT: split 160k + 600k units before allocating. A
+    // single 700k record still exceeds the native 4 MiB packet limit.
+    if (bytes > 4194304) return autoWasmRequired('auto_tree.1', 'hex_auto_tree');
+    requireAutoBatch('auto_tree.1', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+      const header = new Uint32Array(memory, ptr, 2 * n);
+      const text = new Uint16Array(memory, ptr + 8 * n, (bytes - 8 * n) / 2);
+      let at = 0;
+      for (let i = 0; i < n; ++i) {
+        const s = chunk[i];
+        header[2 * i] = s.length;
+        for (let j = 0; j < s.length; ++j) text[at + j] = s.charCodeAt(j);
+        at += 3 * s.length + 4;
+      }
+      if (run(ptr, bytes, 1, n, mode, limit)) return null;
+      at = 3 * dictionary.length + 4;
+      for (let i = 1; i < n; ++i) {
+        const len = chunk[i].length, first = at + len, used = header[2 * i + 1];
+        if (used > 2 * len + 4) return null;
+        // Trimming never substitutes units. Keep the original JS string
+        // when WASM reports the complete span, including lone surrogates.
+        let value = '';
+        if (mode === 15 && used === len) value = chunk[i];
+        else for (let k = first; k < first + used; k += 8192)
+          value += String.fromCharCode.apply(null, text.subarray(k, Math.min(first + used, k + 8192)));
+        result.push(value);
+        at += 3 * len + 4;
+      }
+      return true;
+    });
     start = stop;
   }
   return result;
@@ -59,7 +85,8 @@ function split(name, depth, swift = false) {
 }
 
 function common(names, depth) {
-  const parts = names.map(name => split(name, depth));
+  const parts = transform(names.map(name => typeof name === 'string' ? name : ''), 0, '', depth)
+    .map(wire => wire ? wire.split('\0') : []);
   const ids = new Map();
   const data = [0];
   for (const group of parts) {
@@ -83,7 +110,7 @@ function matches(patterns, texts) {
 }
 
 function roles(ctx, addrs, patterns, generic, read) {
-  const { stringsMap, apisMap, folders, path, assign } = ctx;
+  const { stringsMap, apisMap, folders, assign } = ctx;
   const names = Object.keys(patterns);
   for (let base = 0; base < addrs.length; base += 4096) {
     const targets = [], strings = [], texts = [], ids = [];
@@ -107,120 +134,343 @@ function roles(ctx, addrs, patterns, generic, read) {
       input[3 * j] = ids[j];
       input[3 * j + 1] = handles.get(mod);
     }
-    for (const hit of matches(Object.values(patterns), transform(texts, 4)))
-      input[3 * hit.index + 2] |= 1 << hit.id;
+    const roleMasks = matchMasks(Object.values(patterns), transform(texts, 4));
+    for (let j = 0; j < texts.length; ++j) input[3 * j + 2] = roleMasks[j];
     const result = call(input, 2, texts.length, targets.length);
-    const labels = Array.from(handles.keys());
+    const labels = Array.from(handles.keys()), paths = [];
     targets.forEach((va, i) => {
       const p = 3 * texts.length + i * 9;
       const mod = labels[result[p]], role = names[result[p + 8] - 1];
-      if (mod && assign(va, path(['Modules', mod], 'namespace', 'source-path', 'high'), 2)) return;
-      if (role) assign(va, path(['Roles', role], 'role', 'api-role', 'medium'), 2);
+      if (mod) paths.push({ va, parts: ['Modules', mod], kind: 2, route: 6 });
+      if (role) paths.push({ va, parts: ['Roles', role], kind: 4, route: 4, confidence: 'medium', alternative: !!mod });
     });
+    planPaths(ctx.hierarchy, paths);
+    for (const path of paths) if (path.id) assign(path.va, path.id, 2);
   }
 }
 
 function sortedVas(iterable) {
-  const rows = ordered(Array.from(iterable, va => ({ va })));
+  const keys = Array.isArray(iterable) ? iterable : Array.from(iterable);
+  // A compact VA column needs only 16 bytes per key including scratch.
+  // Larger sets retain the stable external merge and its bounded windows.
+  if (!keys.length) return keys;
+  if (keys.length <= 262144) {
+    const values = new BigUint64Array(keys);
+    return requireAutoBatch('auto_structure.20', 'hex_auto_structure', values.byteLength * 2, (run, memory, ptr) => {
+      const rows = new BigUint64Array(memory, ptr, keys.length);
+      rows.set(values);
+      if (run(ptr, values.byteLength * 2, 20, keys.length, 0, 0)) return null;
+      return Array.from(rows);
+    });
+  }
+  const rows = ordered(keys.map(va => ({ va })));
   const values = new BigUint64Array(rows.buffer, rows.byteOffset, rows.length / 2);
   const out = [];
   for (let i = 0; i < values.length; i += 4) out.push(values[i]);
   return out;
 }
 
+// One lease may now service several native windows. Preserve per-operation
+// telemetry, counting only successful engine calls after releasing scratch.
+function csrBatch(op, words, work) {
+  const domain = 'auto_tree.' + op;
+  const calls = requireAutoBatch(domain, 'hex_auto_tree', 4 * words, (run, memory, ptr) => {
+    let count = 0;
+    const data = new Uint32Array(memory, ptr, words);
+    const step = (n, m, flags) => {
+      if (run(ptr, 4 * words, op, n, m, flags)) return false;
+      ++count;
+      return true;
+    };
+    return work(data, step) ? count : null;
+  });
+  for (let i = 1; i < calls; ++i) recordWasmCall(domain);
+}
+
+// Construct plain views before leasing. A provider can subclass its
+// columns and override subarray or its species constructor.
+function edgeBlocks(src, dst, first, stop, block) {
+  const blocks = [];
+  for (let base = first; base < stop; base += block) {
+    const count = Math.min(stop - base, block);
+    blocks.push({
+      src: new Uint32Array(src.buffer, src.byteOffset + base * 4, count),
+      dst: new Uint32Array(dst.buffer, dst.byteOffset + base * 4, count),
+    });
+  }
+  return blocks;
+}
+
+function helpers(ctx, handles, rows) {
+  const paths = [], byParent = new Map();
+  for (const [, parent] of rows) {
+    if (byParent.has(parent)) continue;
+    const path = { parent, parts: ['helpers'], kind: 3, route: 5, confidence: 'medium' };
+    paths.push(path);
+    byParent.set(parent, path);
+  }
+  planPaths(ctx.hierarchy, paths);
+  for (const path of paths) if (path.id) handles.set(path.id, path.index);
+  let changed = false;
+  for (const [va, parent] of rows) {
+    const id = byParent.get(parent).id;
+    if (id && ctx.assign(va, id, 3)) changed = true;
+  }
+  return changed;
+}
+
+function scopeLabels(labels, members) {
+  for (let base = 0; base < labels.length; base += 262144) {
+    const page = labels.subarray(base, base + 262144), data = new Uint32Array(page.length * 2);
+    data.set(page);
+    data.set(members.subarray(base, base + page.length), page.length);
+    page.set(call(data, 40, page.length, 0, 0, page.length));
+  }
+}
+
+// REG-AUTO-CSR-WAVE: keep the 17-word state of each target in scratch
+// across edge blocks. Only the final winners leave the lease.
+function csrWaves(ctx, handles) {
+  const { graph } = ctx;
+  const targets = ctx.targets;
+  const src = graph.edgeSrc, dst = graph.edgeDst;
+  const n = targets.length, m = Math.min(src.length, dst.length);
+  if (!n || !m) return;
+  const winners = new Uint32Array(n), members = ctx.members;
+  const limit = Math.min(m, 98304);
+  const blocks = edgeBlocks(src, dst, 0, m, limit);
+  for (let hop = 0; hop < 2; ++hop) {
+    // The folder tree already holds the inverse mapping. Reading its
+    // address lists avoids materializing lazy RTTI objects per call site.
+    const labels = folderIndex(ctx, handles, targets, true).labels;
+    scopeLabels(labels, members);
+    const words = 2 + n + 17 * Math.min(n, 32768) + 2 * limit;
+    csrBatch(20, words, (data, step) => {
+      data.set(labels, 2);
+      for (let first = 0; first < n; first += 32768) {
+        const count = Math.min(n - first, 32768);
+        const header = 2 + n + count * 17;
+        data[0] = first;
+        data[1] = count;
+        for (let j = 0; j < blocks.length; ++j) {
+          const block = blocks[j];
+          data.set(block.src, header);
+          data.set(block.dst, header + block.src.length);
+          if (!step(n, block.src.length, Number(!j) | (j + 1 === blocks.length ? 2 : 0))) return false;
+        }
+        winners.set(data.subarray(2 + n, 2 + n + count), first);
+      }
+      return true;
+    });
+    const next = [];
+    for (let i = 0; i < n; ++i) if (winners[i]) next.push([targets[i], winners[i]]);
+    if (!helpers(ctx, handles, next)) break;
+  }
+}
+
 // CSR nodes retain their original ordering. Map adapters instead enumerate
 // by address. Finish the entire wave before publishing its assignments.
 function propagate(ctx, addrs, handles) {
-  const { graph, callers, addrSet, assign, folders, state, child } = ctx;
-  const { nodes, allNodes } = state;
-  const targets = callers ? addrs : graph.nodes;
-  const sourceIds = new Map(), incoming = new Map();
+  const { graph, callers } = ctx;
+  if (ctx.targets) return csrWaves(ctx, handles);
+  const targets = callers ? addrs : Array.from(graph.nodes, x => address(x));
+  const ids = new Map(), incoming = new Map();
+  const id = va => {
+    if (!ids.has(va)) ids.set(va, ids.size);
+    return ids.get(va);
+  };
   if (!callers) {
     const { edgeSrc, edgeDst } = graph;
     for (let i = 0, n = Math.min(edgeSrc.length, edgeDst.length); i < n; ++i) {
       const dst = edgeDst[i], src = edgeSrc[i];
-      if (src === dst || targets[src] == null || targets[dst] == null) continue;
+      if (targets[src] == null || targets[dst] == null) continue;
       if (!incoming.has(dst)) incoming.set(dst, []);
       incoming.get(dst).push(src);
     }
   }
+  const probes = callers ? targets : targets.map(va => va ?? 0n);
+  const members = callers ? null : addressJoin(addrs, probes);
   for (let hop = 0; hop < 2; ++hop) {
+    const labels = folderIndex(ctx, handles, probes, true).labels;
+    const source = callers ? new Map(targets.map((va, i) => [va, labels[i]])) : labels;
+    if (members) scopeLabels(labels, members);
     const next = [];
     for (let base = 0; base < targets.length; base += 4096) {
       const keys = [], rows = [], edges = [];
       for (let i = base; i < Math.min(targets.length, base + 4096); ++i) {
-        const va = address(targets[i]);
+        const va = targets[i];
         const list = callers ? callers.get(va) : incoming.get(i);
         if (!list || va == null) continue;
         keys.push(va);
-        rows.push(edges.length / 2, list.length ?? list.size, Number(!addrSet.has(va) || folders.has(va)), 0);
+        rows.push(edges.length / 2, list.length, callers ? id(va) : i, labels[i]);
         for (const src of list) {
-          const from = callers ? src : address(targets[src]);
-          if (callers && !sourceIds.has(from)) sourceIds.set(from, sourceIds.size);
-          const id = folders.get(from), node = nodes.get(id);
-          edges.push(callers ? sourceIds.get(from) : src, handles.get(node?.kind === 'helpers' ? node.parentId : id) || 0);
+          if (source instanceof Map) edges.push(id(src), source.get(src) ?? 0);
+          else edges.push(src, source[src] === 0xffffffff ? 0 : source[src]);
         }
       }
       if (!keys.length) continue;
       const table = new Uint32Array(rows.length + edges.length);
       table.set(rows);
       table.set(edges, rows.length);
-      const result = call(table, 3, keys.length, edges.length / 2, 0, rows.length);
+      const result = call(table, 3, keys.length, edges.length / 2, 1, rows.length);
       keys.forEach((va, i) => { if (result[4 * i + 3]) next.push([va, result[4 * i + 3]]); });
     }
-    if (!next.length) break;
-    for (const [va, parent] of next) {
-      const index = child(state, parent, 'helpers', true, 'helpers', 'callgraph', 'medium');
-      if (index < 0) continue;
-      handles.set(allNodes[index].id, index);
-      assign(va, allNodes[index].id, 3);
-    }
+    if (!helpers(ctx, handles, next)) break;
   }
 }
 
 const KIND = ['', 'class', 'namespace', 'helpers', 'role', 'unclassified', 'root'];
 const SOURCE = ['', 'cxx-rtti', 'objc', 'swift', 'api-role', 'callgraph', 'source-path', 'unclassified'];
 
-function locality(ctx, addrs, handles) {
-  const { folders, state, generic, assign } = ctx;
-  // Retain enough addresses on both sides to resolve a gap straddling a
-  // window. Publish assignments from the central window only.
-  for (let base = 0; base < addrs.length; base += 4096) {
-    const first = Math.max(0, base - 65), stop = Math.min(addrs.length, base + 4096 + 65);
-    const n = stop - first, rows = new Uint32Array(6 * n), path = [];
-    const va = new BigUint64Array(rows.buffer);
+function folderIndex(ctx, handles, targets, vote = false) {
+  const { allNodes } = ctx.state;
+  const keys = [], payload = [];
+  const table = new Uint32Array(allNodes.length * 2);
+  for (let base = 0; base < allNodes.length; base += 32768) {
+    const n = Math.min(32768, allNodes.length - base), input = new Uint32Array(8 * n);
     for (let i = 0; i < n; ++i) {
-      const key = addrs[first + i];
-      va[3 * i] = key;
-      rows[6 * i + 2] = path.length / 5;
-      let node = ctx.vaLocalityByAddr.has(key) ? null : state.nodes.get(folders.get(key));
-      while (node?.parentId) {
-        path.push(handles.get(node.id), KIND.indexOf(node.kind), SOURCE.indexOf(node.source),
-          Number(generic.has(node.id)), Number(node.label === 'Shared'));
-        node = state.nodes.get(node.parentId);
+      const node = allNodes[i + base], p = 8 * i;
+      input[p] = handles.get(node.parentId);
+      input[p + 1] = KIND.indexOf(node.kind);
+      input[p + 2] = SOURCE.indexOf(node.source);
+      input[p + 3] = Number(ctx.generic.has(node.id));
+      input[p + 4] = Number(node.label === 'Shared');
+      input[p + 5] = base + i;
+    }
+    const out = call(input, 29, n);
+    for (let i = 0; i < n; ++i) {
+      const id = base + i;
+      table[2 * id] = out[8 * i];
+      table[2 * id + 1] = out[8 * i + 7];
+      for (const va of allNodes[id].functionAddrs) {
+        keys.push(va);
+        payload.push(vote ? out[8 * i + 6] : id);
       }
-      rows[6 * i + 3] = path.length / 5 - rows[6 * i + 2];
     }
-    const input = new Uint32Array(rows.length + path.length);
-    input.set(rows);
-    input.set(path, rows.length);
-    const out = call(input, 4, n, path.length / 5, 0, rows.length);
-    for (let i = base; i < Math.min(stop, base + 4096); ++i) {
-      const p = 6 * (i - first), target = out[p + 4];
-      if (target) assign(addrs[i], state.allNodes[target].id, 3, out[p + 5]);
+  }
+  return { labels: addressJoin(keys, targets, payload), table };
+}
+
+function locality(ctx, addrs, handles) {
+  const { state, assign } = ctx;
+  const { labels, table } = folderIndex(ctx, handles, addrs);
+  // REG-TREE-STREAM. Keep the ancestor page and all anchor rows in the
+  // lease. Do not publish assignments until every window has read its
+  // original labels. Only target/reason pairs leave scratch.
+  if (!addrs.length) return labels;
+  const width = 65536 - 130, span = Math.min(addrs.length, width + 130);
+  const header = 8 * span, page = Math.min(table.length, 524288);
+  const targets = new Uint32Array(labels.length), reasons = new Uint8Array(labels.length);
+  const bytes = 4 * (header + page);
+  const calls = requireAutoBatch('auto_tree.30', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+    const rows = new Uint32Array(memory, ptr, header + page);
+    const va = new BigUint64Array(memory, ptr, header / 2);
+    let anchors = 0, joins = 0;
+    if (table.length === page) rows.set(table, header);
+    for (let base = 0; base < addrs.length; base += width) {
+      const first = Math.max(0, base - 65), stop = Math.min(addrs.length, base + width + 65);
+      const n = stop - first, start = header - 8 * n;
+      const address = ptr + start * 4;
+      for (let i = first; i < stop; ++i) {
+        const p = start + 8 * (i - first);
+        va[p / 2] = addrs[i];
+        rows[p + 2] = labels[i];
+        rows[p + 3] = table[2 * labels[i] + 1];
+        rows[p + 6] = rows[p + 7] = 0;
+      }
+      if (run(address, n * 32, 30, n, 0, 0)) return null;
+      ++anchors;
+      for (let end = table.length; end > 0;) {
+        const offset = Math.max(0, end - page);
+        if (page !== table.length) rows.set(table.subarray(offset, end), header);
+        if (run(address, (8 * n + end - offset) * 4, 31, n, (end - offset) / 2, offset / 2)) return null;
+        ++joins;
+        end = offset;
+      }
+      for (let i = base; i < Math.min(stop, base + width); ++i) {
+        const p = start + 8 * (i - first);
+        targets[i] = rows[p + 6];
+        reasons[i] = rows[p + 7];
+      }
     }
+    return { anchors, joins };
+  });
+  for (let i = 1; i < calls.anchors; ++i) recordWasmCall('auto_tree.30');
+  for (let i = 0; i < calls.joins; ++i) recordWasmCall('auto_tree.31');
+  for (let i = 0; i < targets.length; ++i)
+    if (targets[i] && assign(addrs[i], state.allNodes[targets[i]].id, 3, reasons[i])) labels[i] = targets[i];
+  return labels;
+}
+
+function clusters(ctx, addrs, assigned) {
+  const paths = [], names = [];
+  for (const cluster of ctx.clusters) {
+    const hub = address(cluster?.hubVa);
+    if (hub == null) continue;
+    const anchor = Array.isArray(cluster.anchors) ? cluster.anchors[0] : null;
+    names.push('hub_0x' + hub.toString(16) + '\0' + String(anchor || ''));
+    paths.push({ cluster, hub, kind: 2, route: 5, confidence: 'medium', parts: [] });
+  }
+  const labels = transform(names, 19);
+  paths.forEach((path, i) => { path.parts = ['Subsystems', labels[i]]; });
+  planPaths(ctx.hierarchy, paths);
+  const keys = [], claims = [];
+  for (const path of paths) {
+    if (!path.id) continue;
+    function add(raw) {
+      const va = address(raw);
+      if (va != null) { keys.push(va); claims.push(path); }
+    }
+    const { cluster } = path;
+    add(path.hub);
+    if (Array.isArray(cluster.subClusters)) for (const sub of cluster.subClusters)
+      if (Array.isArray(sub?.memberVas)) for (const va of sub.memberVas) add(va);
+    if (Array.isArray(cluster.members)) for (const item of cluster.members) add(item?.va ?? item);
+  }
+  if (!keys.length) return;
+  const proposals = addressJoin(keys, addrs), winners = new Uint32Array(keys.length);
+  for (let base = 0; base < addrs.length; base += 262144) {
+    const n = Math.min(262144, addrs.length - base), rows = new Uint32Array(2 * n);
+    rows.set(assigned.subarray(base, base + n));
+    rows.set(proposals.subarray(base, base + n), n);
+    const out = call(rows, 38, n, keys.length, 0, n);
+    for (let i = 0; i < n; ++i) if (out[i]) winners[out[i] - 1] = base + i + 1;
+  }
+  for (let i = 0; i < winners.length; ++i) {
+    if (winners[i] && ctx.assign(keys[i], claims[i].id, 3)) assigned[winners[i] - 1] = claims[i].index;
   }
 }
 
+function tierCounts(state, events, counts = new Uint32Array(6)) {
+  const rows = events ?? state.allNodes;
+  for (let first = 0; first < rows.length; first += 65536) {
+    const n = Math.min(65536, rows.length - first), packet = new Uint32Array(6 + n);
+    packet.set(counts);
+    for (let i = 0; i < n; ++i)
+      packet[i + 6] = events ? events[first + i] : rows[first + i].functionAddrs.length;
+    counts = call(packet, 39, n, Number(!!events), 0, 6);
+  }
+  return counts;
+}
+
 function place(ctx) {
-  const addrs = sortedVas(ctx.addrSet);
+  const keys = [];
+  const csr = ctx.hasCallgraphEdges && !ctx.callers && ctx.graph?.nodes instanceof BigUint64Array &&
+    ctx.graph.nodes.length <= 262144 && ctx.graph.edgeSrc instanceof Uint32Array && ctx.graph.edgeDst instanceof Uint32Array;
+  ctx.targets = csr ? ctx.graph.nodes : null;
+  ctx.members = addressJoin(ctx.addrSet, ctx.targets, null, keys);
+  const addrs = sortedVas(keys);
+  const counts = ctx.events && tierCounts(ctx.state, null);
   if (ctx.stringsMap.size || ctx.apisMap.size)
     roles(ctx, addrs, ctx.patterns, ctx.directories, ctx.read);
   const handles = new Map(ctx.state.allNodes.map((node, i) => [node.id, i]));
   if (ctx.hasCallgraphEdges) propagate(ctx, addrs, handles);
-  if (ctx.tier1Count) locality(ctx, addrs, handles);
-  ctx.coCitations();
-  return addrs;
+  const assigned = counts?.[0] ? locality(ctx, addrs, handles) : folderIndex(ctx, handles, addrs).labels;
+  if (ctx.clusters?.length) clusters(ctx, addrs, assigned);
+  if (counts) ctx.counts.set(tierCounts(ctx.state, ctx.events, counts));
+  const unclassified = [];
+  for (let i = 0; i < addrs.length; ++i) if (!assigned[i]) unclassified.push(addrs[i]);
+  return unclassified;
 }
 
 function finish(nodes, parents, unclassified) {
@@ -243,7 +493,7 @@ function finish(nodes, parents, unclassified) {
   nodes.forEach((node, i) => { node.functionCount = out[2 * i + 1]; });
 }
 
-export const autoTree = Object.freeze({ policy, split, common, anchor, place, finish, semantic, unified, preferenceGate, preferenceScores });
+export const autoTree = Object.freeze({ policy, treeSummary, bindClasses, folder, intervals, evidenceLists, bindFolders, split, common, anchor, place, finish, semantic, unified, preferenceGate, preferenceScores });
 
 // Host references (metadata objects, string values, BigInt addresses) stay
 // in the caller's table. A zero handle denotes an absent value.
@@ -255,6 +505,54 @@ function dictionary() {
     return keys.get(text);
   }
   return { id, values };
+}
+
+function evidenceLists(map, api = false, hints = false) {
+  const out = new Map(), groups = [], labels = [];
+  function flush() {
+    if (!groups.length) return;
+    // Evidence often repeats the same strings across many functions.
+    // Preserve every position, submitting each distinct spelling once.
+    const ids = new Map();
+    for (const text of labels) if (!ids.has(text)) ids.set(text, ids.size);
+    const clean = transform(Array.from(ids.keys()), 15);
+    const trimmed = labels.map(text => clean[ids.get(text)]);
+    const selected = selectLabels(groups.map(({ va, first, end }) =>
+      [[], [...(out.get(va) ?? []), ...trimmed.slice(first, end)]]), hints ? 1 : 4);
+    groups.forEach(({ va }, i) => {
+      if (!hints || selected[i].length) out.set(va, selected[i]);
+    });
+    groups.length = labels.length = 0;
+  }
+  for (const [va, raw] of map) {
+    const items = Array.isArray(raw) || raw instanceof Set ? raw : [raw];
+    let first = labels.length;
+    for (const item of items) {
+      const s = typeof item === 'string' ? item : api
+        ? (typeof item?.name === 'string' ? item.name : typeof item?.api === 'string' ? item.api : item?.symbol)
+        : (typeof item?.text === 'string' ? item.text : typeof item?.value === 'string' ? item.value : item?.str);
+      if (typeof s === 'string') labels.push(s);
+      if (labels.length === 65536) {
+        groups.push({ va, first, end: labels.length });
+        flush();
+        first = 0;
+      }
+    }
+    groups.push({ va, first, end: labels.length });
+    if (groups.length === 2048) flush();
+  }
+  flush();
+  return out;
+}
+
+function symbolNames(funcs, addrs, names, renames, limit, visit) {
+  const index = addressStream(), keys = addrs.subarray(0, names.length);
+  index.add(keys, null);
+  const rows = funcs.subarray(0, limit), hits = index.lookup(rows);
+  for (let i = 0; i < rows.length; ++i) {
+    const va = rows[i], name = (renames.size && renames.get(String(va))) || names[hits[i] - 1];
+    if (name) visit(va, name);
+  }
 }
 
 function selectLabels(groups, mode) {
@@ -289,24 +587,272 @@ function selectLabels(groups, mode) {
   return results;
 }
 
+// REG-TREE-RESIDENT (tests/wasm-auto-tree.test.mjs). For a complete
+// key column, finish all insertions and probes before recycling each
+// table. A nonzero canonical handle tells op 25 to skip an already
+// resolved row. Unresolved keys keep their original proposal on overflow.
+// 65535 rows + 262144 slots + the header fit exactly in 4 MiB.
+function addressJoin(keys, probes = null, payload = null, output = null) {
+  // Keep larger external lists on the page-at-a-time streaming path.
+  if (keys.length > 524288 || probes?.length > 524288) {
+    const index = addressStream(), canonical = probes ? null : new Uint32Array(keys.length);
+    index.add(keys, output, payload, canonical);
+    return probes ? index.lookup(probes) : canonical;
+  }
+  const inserted = output && new Uint8Array(keys.length);
+  const source = new BigUint64Array(keys), values = payload && new Uint32Array(payload);
+  const targets = probes && new BigUint64Array(probes);
+  const canonical = new Uint32Array(source.length);
+  const hits = targets && new Uint32Array(targets.length);
+  if (!source.length) return hits ?? canonical;
+  const slots = Math.min(262144, 2 ** Math.ceil(Math.log2(Math.max(16, 2 * source.length))));
+  const width = Math.min(65535, Math.max(source.length, targets?.length ?? 0));
+  const table = 4 + 4 * width, words = table + 3 * slots;
+  requireAutoBatch('auto_tree.25', 'hex_auto_tree', words * 4, (run, memory, ptr) => {
+    const data = new Uint32Array(memory, ptr, words);
+    const addresses = new BigUint64Array(memory, ptr, table / 2);
+    let size = 0;
+    function scan(input, result, lookup) {
+      let used = 0;
+      for (let first = 0; first < input.length; first += width) {
+        const count = Math.min(width, input.length - first);
+        // Place the shorter final packet immediately before the same table.
+        const start = 4 * (width - count);
+        data[start] = used;
+        data[start + 1] = size;
+        data[start + 2] = 0xffffffff;
+        const proposed = start + 4 + 2 * count, resolved = proposed + count;
+        addresses.set(input.subarray(first, first + count), start / 2 + 2);
+        if (!lookup) {
+          if (values) data.set(values.subarray(first, first + count), proposed);
+          else for (let i = 0; i < count; ++i) data[proposed + i] = first + i + 1;
+        }
+        const destination = result.subarray(first, first + count);
+        data.set(destination, resolved);
+        if (run(ptr + start * 4, (words - start) * 4, 25, count, slots, lookup | 2)) return false;
+        used = data[start];
+        size = data[start + 1];
+        if (!lookup && inserted) for (let i = 0; i < count; ++i)
+          if (!destination[i] && data[resolved + i] && data[proposed + i]) inserted[first + i] = 1;
+        destination.set(data.subarray(resolved, table));
+      }
+      return true;
+    }
+    for (let first = 0; first < source.length; first += slots / 2) {
+      data.fill(0, table);
+      const previous = size;
+      if (!scan(source, canonical, 0) || (targets && !scan(targets, hits, 1))) return null;
+      if (size - previous < slots / 2) break;
+    }
+    return true;
+  });
+  // Return the original host key, including signed BigInt spellings.
+  if (inserted) for (let i = 0; i < inserted.length; ++i) if (inserted[i]) output.push(keys[i]);
+  return hits ?? canonical;
+}
+
+// The host retains opaque table snapshots between leases. Each row has a
+// u64 VA, a proposed nonzero payload, and a canonical payload. WASM clears
+// the proposal on duplicates and on exhaustion of the shared budget.
+function addressStream(limit = 0xffffffff) {
+  const tables = [];
+  let size = 0, widest = 0;
+  function batch(values, first, n, payload, lookup) {
+    // Snapshot caller data before borrowing scratch. Transfer the compact
+    // query once, leaving its in-place results live across all table pages.
+    const end = 4 + 4 * n;
+    const packet = new Uint32Array(end);
+    const keys = new BigUint64Array(packet.buffer);
+    packet[1] = size;
+    packet[2] = limit;
+    for (let i = 0; i < n; ++i) {
+      keys[2 + 2 * i] = values[first + i];
+      packet[6 + 4 * i] = payload ? payload[first + i] : first + i + 1;
+    }
+    const slots = lookup ? 0 : Math.min(262144, 2 ** Math.ceil(Math.log2(Math.max(16, 4 * n))));
+    const words = end + Math.max(3 * slots, widest);
+    return requireAutoBatch('auto_tree.25', 'hex_auto_tree', 4 * words, (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, words);
+      data.set(packet);
+      for (let j = 0; ; ++j) {
+        if (j === tables.length) {
+          if (lookup) break;
+          widest = Math.max(widest, 3 * slots);
+          tables.push({ used: 0, data: new Uint32Array(3 * slots) });
+        }
+        const table = tables[j], frozen = lookup || j + 1 < tables.length;
+        data[0] = table.used;
+        if (table.used) data.set(table.data, end);
+        else data.fill(0, end, end + table.data.length);
+        const length = end + table.data.length;
+        if (run(ptr, 4 * length, 25, n, table.data.length / 3, Number(frozen))) return null;
+        // REG-TREE-PAGES (tests/wasm-auto-tree.test.mjs) verifies one lease
+        // per query across pages. Read-only lookups never require a copy
+        // back. An insertion always increments the occupied slot count.
+        if (frozen) continue;
+        if (table.used !== data[0]) {
+          table.used = data[0];
+          table.data.set(data.subarray(end, length));
+        }
+        size = data[1];
+        if (!data[3]) break;
+      }
+      // Keys are unchanged. Only read the handles requested by the caller.
+      for (let i = 0; i < n; ++i) {
+        if (!lookup) packet[6 + 4 * i] = data[6 + 4 * i];
+        packet[7 + 4 * i] = data[7 + 4 * i];
+      }
+      return packet;
+    });
+  }
+  function add(values, output, payload = null, canonical = null) {
+    for (let first = 0; first < values.length && size < limit; first += 65535) {
+      const n = Math.min(65535, values.length - first);
+      const packet = batch(values, first, n, payload, false);
+      if (canonical) for (let i = 0; i < n; ++i) canonical[first + i] = packet[7 + 4 * i];
+      if (output) for (let i = 0; i < n; ++i)
+        if (packet[6 + 4 * i]) output.push(values[first + i]);
+    }
+  }
+  function lookup(values) {
+    const result = new Uint32Array(values.length);
+    if (!tables.length) return result;
+    for (let first = 0; first < values.length; first += 65535) {
+      const n = Math.min(65535, values.length - first), packet = batch(values, first, n, null, true);
+      for (let i = 0; i < n; ++i) result[first + i] = packet[7 + 4 * i];
+    }
+    return result;
+  }
+  return { add, lookup, get size() { return size; } };
+}
+
+function uniqueAddresses(...inputs) {
+  const index = addressStream(), out = [];
+  for (const input of inputs) index.add(Array.from(input), out);
+  return out;
+}
+
+function classPools(strings, records) {
+  const result = new Map(), labels = dictionary();
+  let owners = dictionary();
+  const pairs = [];
+  function flush() {
+    if (!pairs.length) return;
+    const groups = owners.values.length - 1, head = 25 * groups;
+    const input = new Uint32Array(head + pairs.length);
+    for (let i = 0; i < groups; ++i) {
+      const prior = result.get(owners.values[i + 1]) ?? [];
+      input[25 * i] = prior.length;
+      for (let j = 0; j < prior.length; ++j) input[25 * i + 1 + j] = labels.id(prior[j]);
+    }
+    input.set(pairs, head);
+    const out = call(input, 27, groups, pairs.length / 2, 0, head);
+    for (let i = 0; i < groups; ++i) {
+      const offset = i * 25;
+      result.set(owners.values[i + 1],
+        Array.from(out.subarray(offset + 1, offset + 1 + out[offset]), id => labels.values[id]));
+    }
+    owners = dictionary();
+    pairs.length = 0;
+  }
+  for (const [va, list] of strings) {
+    for (const text of list) {
+      pairs.push(owners.id(records.get(va)?.owner), labels.id(text));
+      if (pairs.length === 65536) flush();
+    }
+  }
+  flush();
+  return result;
+}
+
+function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions) {
+  const { strings, apis, hints, nodes, folders, locality, intervals } = env;
+  const index = addressStream(maxFunctions), all = [], lazy = [];
+  const inputs = [null, strings, apis, hints, rmw, xrefs, callers];
+  let functionListFallback = false;
+  function take(rows, list = false) {
+    const batch = [];
+    if (!rows) return;
+    for (const entry of rows) {
+      if (index.size >= maxFunctions) break;
+      const va = list ? address(entry?.start ?? entry?.va ?? entry?.addr ?? entry?.address ?? entry) : entry;
+      if (va != null) batch.push(va);
+      if (batch.length === 65535) { index.add(batch, all); batch.length = 0; }
+    }
+    index.add(batch, all);
+  }
+  // Folder queues can contain thousands of small lists. Stream them into
+  // one batch instead of leasing scratch once for every node.
+  function* folderKeys() {
+    const lists = [];
+    enqueueFolders(nodes, list => lists.push(list));
+    for (const list of lists) yield* list;
+  }
+  const plan = () => call(Uint32Array.of(index.size, folders.size, maxFunctions, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0), 26);
+  for (const source of plan().subarray(3)) {
+    if (source <= 6) take(inputs[source].keys());
+    else if (source === 7 && nodes) take(folderKeys());
+    else if (source === 8) take(addresses);
+    else if (source === 9) take(env.rtti.keys());
+    else if (source === 10) take(locality?.keys());
+    else if (source === 11) {
+      const rows = nodes?.get('Unclassified')?.functionAddrs;
+      if (Array.isArray(rows)) index.add(sortedVas(rows), lazy);
+    } else if (source === 12 && plan()[0]) take(folders.keys());
+    else if (source === 13) {
+      if (env.hasRmwInput) take(intervals, true);
+      else if (o.functions) {
+        if (Array.isArray(o.functions) || ArrayBuffer.isView(o.functions)) take(o.functions, true);
+        else {
+          take(o.functions.symbols?.funcs, true);
+          take(o.functions.funcs, true);
+          if (Array.isArray(o.functions.functions)) take(o.functions.functions, true);
+          else if (typeof o.functions.functionList === 'function') {
+            try { take(o.functions.functionList(null, maxFunctions), true); }
+            catch (error) {
+              if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
+              functionListFallback = true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return { all, lazy, functionListFallback };
+}
+
 function metadata(unified, rtti, raw, tags) {
-  const keys = new Set(raw.keys()), names = dictionary();
   const tagIds = new Map(Array.from(tags, (name, i) => [name, i + 1]));
-  for (const va of unified.keys()) keys.add(va);
-  for (const va of rtti.keys()) keys.add(va);
-  const addresses = Array.from(keys), records = new Map(), xrefs = new Map();
-  for (let base = 0; base < keys.size; base += 8192) {
-    const n = Math.min(keys.size - base, 8192), input = new Uint32Array(n * 16), group = [];
+  // Snapshot the lazy projection once for this build. Resolving a key
+  // again would fetch and normalize the backing RTTI link for each join.
+  let refsByVa = unified;
+  if (unified._forEachAuto) {
+    refsByVa = new Map();
+    unified._forEachAuto((va, language, className, _, isShared, slotIndex, sharedOwners) => {
+      if (sharedOwners === undefined) refsByVa.set(va, unified.get(va));
+      else refsByVa.set(va, { language, className, isShared, slotIndex, sharedOwners });
+    }, references);
+  }
+  const unifiedKeys = Array.from(refsByVa.keys());
+  const source = Array.from(raw.keys()), addresses = [], records = new Map(), xrefs = new Map();
+  for (const va of unifiedKeys) source.push(va);
+  for (const va of rtti.keys()) source.push(va);
+  addressJoin(source, null, null, addresses);
+  for (let base = 0; base < addresses.length; base += 8192) {
+    const n = Math.min(addresses.length - base, 8192), input = new Uint32Array(n * 16), group = [];
     const tagRows = [];
+    const names = dictionary();
     for (let i = 0; i < n; ++i) {
       const va = addresses[base + i], x = raw.get(va), p = i * 16;
-      const refs = [unified.get(va), rtti.get(va), x?.cxxClass];
+      const refs = [refsByVa.get(va), rtti.get(va), x?.cxxClass];
       group.push(refs);
       input[p] = names.id(refs[0]?.className);
       input[p + 1] = names.id(refs[1]?.primaryOwner);
       input[p + 2] = names.id(refs[2]?.primaryOwner);
       for (let j = 0; j < 3; ++j) {
-        input[p + 3 + j] = Number(Number.isInteger(refs[j]?.slotIndex));
+        input[p + 3 + j] = Number(Number.isInteger(refs[j]?.slotIndex)) |
+          (Number(Array.isArray(refs[j]?.sharedOwners)) << 1);
         input[p + 6 + j] = Number(!!refs[j]?.isShared);
       }
       tagRows.push(Array.isArray(x?.tags) ? x.tags : []);
@@ -320,13 +866,72 @@ function metadata(unified, rtti, raw, tags) {
       const record = {
         owner: names.values[out[p + 12]], slot: refs[out[p + 13] - 1]?.slotIndex ?? null,
         shared: !!out[p + 14], write: !!out[p + 9],
-        sharedOwners: refs.find(ref => Array.isArray(ref?.sharedOwners))?.sharedOwners ?? [],
+        sharedOwners: refs[out[p + 10] - 1]?.sharedOwners ?? [],
       };
       records.set(va, record);
       if (out[p + 15]) xrefs.set(va, record);
     }
   }
-  return { records, xrefs };
+  return { records, xrefs, unifiedKeys, refsByVa };
+}
+
+// The program index is columnar. Encode each node once and feed its edge
+// columns directly to the engine. Aliases use the first index of each VA.
+function csrOwners(graph, records, names, trimmed) {
+  const { nodes, edgeSrc, edgeDst } = graph;
+  const n = nodes.length, m = Math.min(edgeSrc.length, edgeDst.length);
+  const result = new Map();
+  if (!n || !m) return result;
+  const columns = new Uint32Array(2 * n);
+  // The insert result already carries the first occurrence, including
+  // aliases resolved by earlier pages (REG-AUTO-CSR-OWNERS).
+  const canonical = addressJoin(nodes);
+  for (let i = 0; i < n; ++i) {
+    const va = nodes[i];
+    columns[i] = canonical[i] - 1;
+    columns[n + i] = names.id(trimmed.get(records.get(va)?.owner));
+  }
+  // REG-AUTO-CSR-OWNERS: 65535 edges, both full node columns and 32768
+  // owner rows fit in 4 MiB. Keep the target window resident across blocks.
+  // Each edge can be accepted in only one window. Collect its order by
+  // block and position so the original first-accepted order survives.
+  const width = Math.min(n, 32768), block = Math.min(m, 65535);
+  const state = new Uint32Array(10 * n), head = 1 + 2 * n, accepted = [];
+  // Cap the host order column below 4 MiB even on external graphs. At
+  // most one edge per target survives, so accepted is bounded by n.
+  for (let group = 0; group < m; group += 16 * block) {
+    const stop = Math.min(m, group + 16 * block);
+    const order = new Uint32Array(stop - group);
+    const blocks = edgeBlocks(edgeSrc, edgeDst, group, stop, block);
+    csrBatch(21, head + width * 10 + 3 * block, (data, step) => {
+      data.set(columns, 1);
+      for (let first = 0; first < n; first += width) {
+        const span = Math.min(width, n - first), start = head + 10 * span;
+        data[0] = first;
+        if (!group) data.fill(0, head, start);
+        else data.set(state.subarray(first * 10, (first + span) * 10), head);
+        for (let j = 0; j < blocks.length; ++j) {
+          const { src, dst } = blocks[j], count = src.length;
+          data.set(src, start);
+          data.set(dst, start + count);
+          const offset = start + 2 * count;
+          data.fill(0, offset, offset + count);
+          if (!step(n, count, span)) return false;
+          for (let i = 0; i < count; ++i)
+            if (data[offset + i]) order[j * block + i] = data[offset + i];
+        }
+        state.set(data.subarray(head, start), first * 10);
+      }
+      return true;
+    });
+    for (const id of order) if (id) accepted.push(id - 1);
+  }
+  for (const index of accepted) {
+    const p = index * 10, labels = [];
+    for (let j = 0; j < state[p + 1]; ++j) labels.push(names.values[state[p + 2 + j]]);
+    result.set(nodes[index], labels);
+  }
+  return result;
 }
 
 // Carry the caller cap and collected names across arbitrarily many windows.
@@ -335,9 +940,14 @@ function callerOwners(graph, records) {
   const result = new Map();
   if (!graph) return result;
   const names = dictionary(), state = new Map();
-  const raw = Array.from(new Set(Array.from(records.values(), record => record.owner || '')));
+  const owners = dictionary();
+  for (const record of records.values()) owners.id(record.owner);
+  const raw = owners.values.slice(1);
   const labels = transform(raw, 15);
   const trimmed = new Map(raw.map((name, i) => [name, labels[i]]));
+  if (!(graph instanceof Map) && graph.nodes instanceof BigUint64Array && graph.nodes.length <= 262144 &&
+      graph.edgeSrc instanceof Uint32Array && graph.edgeDst instanceof Uint32Array)
+    return csrOwners(graph, records, names, trimmed);
   const keys = new Map(), links = [];
   function flush() {
     if (!links.length) return;
@@ -368,7 +978,7 @@ function callerOwners(graph, records) {
   if (graph instanceof Map) {
     for (const [from, rows] of graph) {
       if (!(Array.isArray(rows) || rows instanceof Set)) continue;
-      for (const to of new Set(Array.from(rows, va => address(va)))) write(address(from), to);
+      for (const to of uniqueAddresses(Array.from(rows, va => address(va)).filter(va => va != null))) write(address(from), to);
     }
   } else if (graph.nodes && graph.edgeSrc && graph.edgeDst) {
     for (let i = 0; i < Math.min(graph.edgeSrc.length, graph.edgeDst.length); ++i)
@@ -376,6 +986,34 @@ function callerOwners(graph, records) {
   }
   flush();
   return result;
+}
+
+function intervals(items) {
+  const sorted = ordered(items), ranges = [];
+  const state = new Uint32Array(6);
+  for (let base = 0; base < items.length; base += 32768) {
+    const n = Math.min(32768, items.length - base), data = new Uint32Array(10 + n * 6 + Math.ceil(n/16));
+    data.set(state);
+    const values = new BigUint64Array(data.buffer, 24, 3*n+2);
+    for (let i = 0; i < n; ++i) {
+      const row = items[sorted[8 * (base + i) + 4]];
+      // REG-TREE-EXCLUSIVE. End and length can reach 2^64. Keep
+      // their high bits separate from the zero (unspecified) sentinel.
+      const top = 1n << 64n, end = row.end ?? 0n, size = row.size ?? 0n;
+      if (row.va<0n || row.va>=top || end<0n || end>top || size<0n || size>top)
+        autoWasmRequired('auto_tree.32','hex_auto_tree');
+      values[3 * i] = row.va;
+      values[3 * i + 1] = end === top ? 0n : end;
+      values[3 * i + 2] = size === top ? 0n : size;
+      const flags = Number(end === top) | (Number(size === top) << 1);
+      data[10 + 6 * n + (i >>> 4)] |= flags << (2 * (i & 15));
+    }
+    call(data, 32, n, 1, Number(base + n === items.length));
+    state.set(data.subarray(0, 6));
+    for (let i = 0; i < state[1]; ++i) ranges.push({ start: values[2 * i], end: values[2 * i + 1] });
+  }
+  Object.defineProperty(ranges, Symbol.for('hex.normalizedFunctions'), { value: true });
+  return ranges;
 }
 
 function readRmw(o, intervals) {
@@ -413,188 +1051,237 @@ function readRmw(o, intervals) {
   return result;
 }
 
-function masks(patterns, values) {
-  const texts = Array.from(new Set(values));
-  const lookup = new Map();
-  for (const hit of matches(patterns, texts)) {
-    const key = texts[hit.index];
-    lookup.set(key, (lookup.get(key) || 0) | (1 << hit.id));
+function matchMasks(patterns, texts) {
+  if (texts.length > 65536) {
+    const result = new Uint32Array(texts.length);
+    for (let i = 0; i < texts.length; i += 65536)
+      result.set(matchMasks(patterns, texts.slice(i, i + 65536)), i);
+    return result;
   }
-  return Uint32Array.from(values, value => lookup.get(value) || 0);
+  const hits = matches(patterns, texts);
+  let result = new Uint32Array(texts.length);
+  for (let first = 0; first < hits.length; first += 65536) {
+    const count = Math.min(hits.length - first, 65536);
+    const data = new Uint32Array(result.length + 2 * count);
+    data.set(result);
+    for (let i = 0; i < count; ++i) {
+      const { index, id } = hits[first + i];
+      data[result.length + 2 * i] = index;
+      data[result.length + 2 * i + 1] = id;
+    }
+    result = call(data, 23, result.length, count, 0, result.length);
+  }
+  return result;
+}
+
+function masks(patterns, values, subject = false) {
+  const indices = new Map();
+  for (const text of values) if (!indices.has(text)) indices.set(text, indices.size);
+  const texts = Array.from(indices.keys());
+  const result = matchMasks(patterns, subject ? transform(texts, 5) : texts);
+  return Uint32Array.from(values, value => result[indices.get(value)]);
 }
 
 function subjectMasks(dict, inputs) {
-  return masks(dict.subjects.map(x => x.re), transform(inputs, 5));
+  return masks(dict.subjects.map(x => x.re), inputs, true);
+}
+
+function enqueueFolders(nodes, enqueue) {
+  const batch = [];
+  function flush() {
+    const input = new Uint32Array(batch.length * 2);
+    for (let i = 0; i < batch.length; ++i) {
+      input[2 * i] = SOURCE.indexOf(batch[i]?.source);
+      input[2 * i + 1] = ['root', 'Unclassified'].indexOf(batch[i]?.id) + 1;
+    }
+    const out = call(input, 24, batch.length, 0, 0, batch.length);
+    for (let i = 0; i < batch.length; ++i)
+      if (out[i] && Array.isArray(batch[i]?.functionAddrs)) enqueue(batch[i].functionAddrs);
+    batch.length = 0;
+  }
+  for (const node of nodes.values()) {
+    batch.push(node);
+    if (batch.length === 16384) flush();
+  }
+  if (batch.length) flush();
+}
+
+// REG-TREE-CARDS. Snapshot each distinct label once per packet. Keep
+// sub-batches within the matcher work limit even if every row references
+// the same pool. Only the selected siblings count on a single large row.
+function semanticCards(rows, header, totals, markers, saves, empty, rules) {
+  for (let base = 0; base < rows.length;) {
+    const data = [rules.length], keys = new Map(), owners = new Map(), labels = [], types = dictionary();
+    let end = base, units = rules.length, expanded = units;
+    function label(text, table = keys) {
+      if (!text) return 0;
+      const prior = table.get(text);
+      if (prior) return prior;
+      const id = data.length, group = markers.get(text) ?? empty;
+      table.set(text, id);
+      data.push(group.length, group[0]?.id ?? 0, Number(saves.has(text)));
+      for (const item of group) data.push(types.id(item.type));
+      // Owners need only their markers. The same spelling used as a
+      // direct label or sibling gets a separate record with a text offset.
+      if (table === keys) {
+        labels[id] = text;
+        data.push(units);
+        units += 1 + text.length;
+      }
+      return id;
+    }
+    // Reserve room for native scratch in the 4 MiB lease. The marker
+    // table can exceed 1 MiB by one row (at most 57 labels and 12 hints).
+    while (end < rows.length && data.length < 262144) {
+      const { owner, own, api, hints, pool } = rows[end];
+      let size = 0;
+      for (const list of [own, api, pool]) for (const text of list) size += 1 + text.length;
+      if (end > base && expanded + size > 240000) break;
+      expanded += size;
+      const p = 16 * end++;
+      header[p + 1] = label(owner, owners);
+      header[p + 2] = hints.length;
+      header[p + 3] = own.length;
+      header[p + 4] = api.length;
+      header[p + 5] = pool.length;
+      let pos = header[p] = data.length;
+      data.length += hints.length + own.length + api.length + pool.length;
+      for (const text of hints) data[pos++] = types.id(text);
+      for (const text of own) data[pos++] = label(text);
+      for (const text of api) data[pos++] = label(text);
+      for (const text of pool) data[pos++] = label(text);
+    }
+    const n = end - base, head = 4 + 16 * n + data.length, bytes = 4194304;
+    const out = requireAutoBatch('auto_tree.41', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+      if (4 * head + 2 * units > bytes) return null;
+      const words = new Uint32Array(memory, ptr, bytes / 4);
+      words.set(totals);
+      words.set(header.subarray(16 * base, 16 * end), 4);
+      words.set(data, 4 + 16 * n);
+      const text = new Uint16Array(memory, ptr + 4 * head, units);
+      text.set(rules);
+      let pos = rules.length;
+      for (const name of keys.keys()) {
+        if (name.length > 65535) return null;
+        text[pos++] = name.length;
+        for (let i = 0; i < name.length; ++i) text[pos++] = name.charCodeAt(i);
+      }
+      if (run(ptr, bytes, 41, n, data.length, units)) return null;
+      if (words[3] < 4 + 10 * n || words[3] > 4 + 34 * n) return null;
+      return words.slice(0, words[3]);
+    });
+    totals.set(out.subarray(0, 3));
+    let pos = 4;
+    for (; base < end; ++base) {
+      const row = rows[base], siblings = out[pos + 8], count = out[pos + 9];
+      row.out = out;
+      row.offset = pos;
+      pos += 10;
+      row.siblings = siblings ? [] : empty;
+      row.types = count ? [] : empty;
+      for (let j = 0; j < siblings; ++j) row.siblings.push(labels[out[pos++]]);
+      for (let j = 0; j < count; ++j) row.types.push(types.values[out[pos++]]);
+    }
+  }
 }
 
 function semantic(o, env) {
   const { unified, rtti, folders, nodes, locality, strings, apis, hints, intervals, dict, view } = env;
   const { maxFunctions } = policy(o);
-  const { records, xrefs } = metadata(unified, rtti, env.xrefs, dict.tags);
+  const { records, xrefs, unifiedKeys, refsByVa } = metadata(unified, rtti, env.xrefs, dict.tags);
   const rmw = readRmw(o, intervals);
   const callers = callerOwners(o.callgraph, records);
-  const rawPool = new Map();
-  for (const [va, list] of strings) {
-    const owner = records.get(va)?.owner;
-    if (!owner || !list.length) continue;
-    if (!rawPool.has(owner)) rawPool.set(owner, []);
-    const pool = rawPool.get(owner);
-    for (const text of list) pool.push(text);
-    // REG-AUTO-POOL: append subsequent windows to the selected prefix.
-    // For stable first-unique selection, dropped keys can never re-enter.
-    if (pool.length >= 8192) rawPool.set(owner, selectLabels([[[], pool]], 0)[0]);
-  }
-  const pools = new Map();
-  const selected = selectLabels(Array.from(rawPool.values(), list => [[], list]), 0);
-  Array.from(rawPool.keys()).forEach((key, i) => pools.set(key, selected[i]));
-
-  const order = new Set();
-  function enqueue(keys) {
-    for (const va of keys) {
-      if (order.size >= maxFunctions) break;
-      if (va != null) order.add(va);
-    }
-  }
-  for (const input of [rmw, strings, apis, hints, xrefs, callers]) enqueue(input.keys());
-  if (nodes) for (const node of nodes.values()) {
-    if (node?.id === 'root' || node?.id === 'Unclassified' ||
-        ['unclassified', 'cxx-rtti', 'objc', 'swift'].includes(node?.source)) continue;
-    if (Array.isArray(node?.functionAddrs)) enqueue(node.functionAddrs);
-  }
-  enqueue(unified.keys());
-  enqueue(rtti.keys());
-  if (locality) enqueue(locality.keys());
-  const unclassified = nodes?.get('Unclassified')?.functionAddrs;
-  const lazy = [];
-  if (Array.isArray(unclassified)) {
-    for (const va of sortedVas(new Set(unclassified))) {
-      if (order.size >= maxFunctions) break;
-      if (!order.has(va)) { order.add(va); lazy.push(va); }
-    }
-  }
-  if (order.size < folders.size) enqueue(folders.keys());
-  let functionListFallback = false;
-  function list(rows) {
-    if (!rows?.length) return;
-    for (const entry of rows) {
-      if (order.size >= maxFunctions) break;
-      const va = address(entry?.start ?? entry?.va ?? entry?.addr ?? entry?.address ?? entry);
-      if (va != null) order.add(va);
-    }
-  }
-  if (env.hasRmwInput) list(intervals);
-  else if (o.functions) {
-    if (Array.isArray(o.functions) || ArrayBuffer.isView(o.functions)) list(o.functions);
-    else {
-      list(o.functions.symbols?.funcs);
-      list(o.functions.funcs);
-      if (Array.isArray(o.functions.functions)) list(o.functions.functions);
-      else if (typeof o.functions.functionList === 'function') {
-        try { list(o.functions.functionList(null, maxFunctions)); }
-        catch (error) {
-          if (error?.code === 'AUTO_WASM_REQUIRED') throw error;
-          functionListFallback = true;
-        }
-      }
-    }
-  }
-  for (const va of lazy) order.delete(va);
-  const all = Array.from(order);
-  const owners = new Set(), labels = new Set(), paths = new Set(), apiNames = new Set();
+  const pools = classPools(strings, records);
+  const { all, lazy, functionListFallback } = semanticQueue(o, env, rmw, xrefs, callers, unifiedKeys, maxFunctions);
+  const owners = dictionary(), labels = dictionary(), paths = dictionary(), apiNames = dictionary();
+  const folderNodes = [];
+  const folderIds = folders._readAuto?.(all, references, unified, refsByVa);
   for (const va of all) {
-    const owner = records.get(va)?.owner, path = nodes?.get(folders.get(va))?.fullPath;
-    if (owner) { owners.add(owner); labels.add(owner); }
-    if (path) paths.add(path);
-    for (const s of strings.get(va) || []) labels.add(s);
-    for (const s of apis.get(va) || []) { labels.add(s); apiNames.add(s); }
+    const node = nodes?.get(folderIds ? folderIds[folderNodes.length] : folders.get(va));
+    folderNodes.push(node);
+    const owner = records.get(va)?.owner, path = node?.fullPath;
+    if (owner) { owners.id(owner); labels.id(owner); }
+    paths.id(path);
+    for (const s of strings.get(va) || []) labels.id(s);
+    for (const s of apis.get(va) || []) { labels.id(s); apiNames.id(s); }
   }
-  for (const owner of owners) for (const s of pools.get(owner) ?? []) labels.add(s);
-  const ownerNames = Array.from(owners);
+  const ownerNames = owners.values.slice(1);
+  for (const owner of ownerNames) for (const s of pools.get(owner) ?? []) labels.id(s);
   const segments = transform(ownerNames, 6, Array.from(dict.generic).join('|'));
-  const ownerMask = subjectMasks(dict, segments);
-  const subjects = new Map(ownerNames.map((name, i) => [name, { raw: segments[i], mask: ownerMask[i] }]));
-  const pathNames = Array.from(paths);
+  const ownerMask = subjectMasks(dict, segments), identifiers = transform(segments, 17);
+  const subjects = new Map(ownerNames.map((name, i) => [name, { raw: segments[i], identifier: identifiers[i] || 'Target', mask: ownerMask[i] }]));
+  const pathNames = paths.values.slice(1);
   const roleNames = transform(pathNames, 7, Array.from(dict.folderSubjects.keys()).join('|'));
   const roles = new Map(pathNames.map((path, i) => [path, dict.folderSubjects.get(roleNames[i])]));
-  const saves = new Map(), apiTexts = Array.from(apiNames);
+  const saves = new Map(), apiTexts = apiNames.values.slice(1);
   for (const hit of matches([dict.purposes[2]], apiTexts)) saves.set(apiTexts[hit.index], hit.index + 1);
-  const labelsList = Array.from(labels), markers = new Map(), namespaces = new Map();
+  const labelsList = labels.values.slice(1), markers = new Map();
   for (const hit of matches(dict.crypto.map(x => x.re), labelsList)) {
     const text = labelsList[hit.index];
     if (!markers.has(text)) markers.set(text, []);
-    markers.get(text).push(dict.crypto[hit.id].label ?? hit.term);
-    if (hit.id === 0) namespaces.set(text, hit.term);
+    markers.get(text).push({ id: hit.id, type: dict.crypto[hit.id].label ?? hit.term });
   }
 
   const byFunction = new view.Map(view.empty, view.low);
   const totals = new Uint32Array(4);
   totals[0] = lazy.length;
+  const rules = encodeLexicon([
+    ...dict.purposes.map((re, i) => [0, i, re]),
+    ...dict.subjects.map(({ re }, i) => [1, i, re]),
+  ]);
   const medium = new Map();
   const empty = view.empty.ownStrings;
-  for (let base = 0; base < all.length; base += 2048) {
-    const addresses = all.slice(base, base + 2048), n = addresses.length;
-    const siblings = selectLabels(addresses.map(va => [strings.get(va) ?? empty,
-      pools.get(records.get(va)?.owner) ?? empty]), 1);
-    const evidence = addresses.map((va, i) => {
-      const owner = records.get(va)?.owner;
-      const own = strings.get(va) ?? empty, api = apis.get(va) ?? empty;
-      const types = [...(hints.get(va) ?? empty), ...(markers.get(owner) ?? empty)];
-      for (const text of own) for (const hit of markers.get(text) ?? empty) types.push(hit);
-      for (const text of api) for (const hit of markers.get(text) ?? empty) types.push(hit);
-      for (const text of siblings[i]) types.push(namespaces.get(text));
-      return { own, api, types, owner, node: nodes?.get(folders.get(va)) };
-    });
-    const types = selectLabels(evidence.map(x => [[], x.types]), 2);
-    const text = evidence.map(x => x.own.join(' ') + ' ' + x.api.join(' '));
-    const purposes = masks(dict.purposes, text.concat(siblings.map(row => row.join(' '))));
-    const ownMasks = purposes.subarray(0, n), siblingMasks = purposes.subarray(n);
-    const subjectsMask = subjectMasks(dict, text);
-    const saveHits = anyMatch(evidence.map(item => item.api), saves);
-    const input = new Uint32Array(4 + n * 24);
-    input.set(totals);
-    addresses.forEach((va, i) => {
-      const { own, api, owner, node } = evidence[i], rec = records.get(va);
+  for (let base = 0; base < all.length; base += 1024) {
+    const n = Math.min(all.length - base, 1024), rows = [];
+    for (let i = 0; i < n; ++i) {
+      const va = all[base + i], rec = records.get(va), owner = rec?.owner;
+      rows.push({ va, rec, owner, node: folderNodes[base + i], own: strings.get(va) ?? empty,
+        api: apis.get(va) ?? empty, hints: hints.get(va) ?? empty, pool: pools.get(owner) ?? empty,
+        mutation: rmw.get(va), callers: callers.get(va) ?? empty, subject: subjects.get(owner) });
+    }
+    // Collect all host callbacks before borrowing scratch, including
+    // locality lookups which may reenter the engine.
+    const input = new Uint32Array(16 * n);
+    for (let i = 0; i < n; ++i) {
+      const { va, rec, node, mutation, callers, subject } = rows[i];
       const local = locality ? locality.has(va) :
         ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
-      input.set([
-        Number(!!owner), SOURCE.indexOf(node?.source || ''),
-        KIND.indexOf(node?.kind), Number(local), own.length, api.length, types[i].length,
-        Number(rec?.write),
-        rmw.get(va)?.count ?? 0, Number(rmw.get(va)?.clamped), Number(xrefs.has(va) || callers.has(va)),
-        siblings[i].length, siblingMasks[i], ownMasks[i], subjects.get(owner)?.mask ?? subjectsMask[i],
-        Number(roles.has(node?.fullPath) && !!roles.get(node?.fullPath)),
-      ], 4 + i * 24);
-      input[4 + i * 24 + 20] = saveHits[i];
-      input[4 + i * 24 + 23] = Number(rec?.shared);
-    });
-    const out = call(input, 9, n);
-    totals.set(out.subarray(0, 4));
-    addresses.forEach((va, i) => {
-      const p = 4 + i * 24;
-      const { own, api, owner, node } = evidence[i], rec = records.get(va);
-      const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][out[p + 16]];
-      const actions = [dict.actions[out[p + 17]], dict.actions[out[p + 18]]].filter(Boolean);
-      let subject = dict.subjects[out[p + 21] - 1] ?? dict.data;
-      if (out[p + 19] === 2) subject = roles.get(path);
-      else if (out[p + 19] === 1 && !out[p + 21]) {
-        const raw = subjects.get(owner)?.raw;
-        if (raw) subject = { ja: raw, en: view.identifier(raw) };
-      }
-      const write = !!out[p + 20], callerOwners = callers.get(va) ?? empty;
-      const noEvidence = !own.length && !api.length && !write && !types[i].length &&
-        !siblings[i].length && !callerOwners.length;
-      const details = noEvidence ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings[i],
-        cryptoTypes: types[i], writesGlobalSingleton: write, callerOwners };
-      const key = noEvidence && owner && confidence === 'medium' ? owner : null;
-      let naming = key && medium.get(key);
+      const p = i * 16;
+      input[p + 6] = SOURCE.indexOf(node?.source || '');
+      input[p + 7] = KIND.indexOf(node?.kind);
+      input[p + 8] = Number(local);
+      input[p + 9] = Number(rec?.write);
+      input[p + 10] = mutation?.count ?? 0;
+      input[p + 11] = Number(mutation?.clamped);
+      input[p + 12] = Number(xrefs.has(va)) | (Number(!!callers.length) << 1);
+      input[p + 13] = subject?.mask ?? 0xffffffff;
+      input[p + 14] = Number(!!roles.get(node?.fullPath));
+      input[p + 15] = Number(rec?.shared);
+    }
+    semanticCards(rows, input, totals, markers, saves, empty, rules);
+    for (let i = 0; i < n; ++i) {
+      const { out, offset: p } = rows[i];
+      const { va, rec, own, api, owner, node, types, siblings, mutation, callers: callerOwners } = rows[i];
+      const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][out[p + 1]];
+      const write = !!out[p + 5], mode = out[p];
+      const details = mode ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings,
+        cryptoTypes: types, writesGlobalSingleton: write, callerOwners };
+      let naming = mode === 2 && medium.get(owner);
       if (!naming) {
-        naming = view.format(subject, actions, confidence, owner, path, own, siblings[i],
-          api, types[i], write, rmw.get(va), callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
-        if (key) medium.set(key, naming);
+        const actions = [dict.actions[out[p + 2]], dict.actions[out[p + 3]]].filter(Boolean);
+        let subject = dict.subjects[out[p + 6] - 1] ?? dict.data;
+        if (out[p + 4] === 2) subject = roles.get(path);
+        else if (out[p + 4] === 1 && !out[p + 6]) {
+          const raw = rows[i].subject?.raw;
+          if (raw) subject = { ja: raw, en: rows[i].subject.identifier };
+        }
+        naming = view.format(subject, actions, confidence, owner, path, own, siblings,
+          api, types, write, mutation, callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
+        if (mode === 2) medium.set(owner, naming);
       }
-      const slot = out[p + 22] ? null : rec?.slot ?? null;
+      const slot = out[p + 7] ? null : rec?.slot ?? null;
       byFunction._superSet(va, new view.Card(va, owner ?? null, path, slot, details, naming));
-    });
+    }
   }
   if (lazy.length) byFunction._unclassifiedAddrs = lazy;
   return { byFunction, stats: {
@@ -602,6 +1289,309 @@ function semantic(o, env) {
     elapsedMs: Math.round((view.now() - env.started) * 100) / 100,
     ...(functionListFallback ? { functionListFallback: true } : {}),
   } };
+}
+
+function treeSummary(first, second, third, fourth, nodes, truncated, partial) {
+  const out = call(Uint32Array.of(first, second, third, fourth, nodes, Number(truncated), Number(partial),
+    0, 0, 0, 0, 0), 36);
+  return { source: SOURCE[out[7]], confidence: ['low', 'medium', 'high'][out[8]],
+    functions: out[9], folders: out[10], completeness: out[11] ? 'partial' : 'complete' };
+}
+
+// The child Maps store previously published handles. Native planning
+// handles aliases within a packet and allocates all new nodes in order.
+function planPaths({ state, append }, paths) {
+  const { childMaps, firstSeg, firstIdx, allNodes } = state;
+  for (let base = 0; base < paths.length;) {
+    let count = 0, end = base;
+    while (end < paths.length && count + paths[end].parts.length <= 65536)
+      count += paths[end++].parts.length;
+    if (end === base) {
+      // REG-TREE-CHAIN. A single path may span several leases. Mark
+      // intermediate chunks as prefixes, even if the cap lands on the
+      // last segment in this chunk.
+      const path = paths[base++];
+      for (let first = 0; first < path.parts.length; first += 65536) {
+        const chunk = { ...path, cache: null, parent: path.index ?? path.parent,
+          parts: path.parts.slice(first, first + 65536), more: first + 65536 < path.parts.length };
+        planPaths({ state, append }, [chunk]);
+        path.index = chunk.index;
+        path.id = chunk.id;
+        if (chunk.capped) break;
+      }
+      path.cache?.set(path.name, path.id);
+      continue;
+    }
+    if (!count) { base = end; continue; }
+    const names = new Map(), slots = 2 ** Math.ceil(Math.log2(count * 2));
+    const input = new Uint32Array(4 + 6 * count);
+    input[0] = allNodes.length;
+    input[1] = state.maxNodes;
+    let at = 4;
+    for (let j = base; j < end; ++j) {
+      const { parts, kind = 1, alternative, more } = paths[j];
+      let parent = paths[j].parent ?? 0;
+      input[at + 3] = parent;
+      for (let i = 0; i < parts.length; ++i) {
+        const part = kind === 5 ? '__reserved:Unclassified' : parts[i];
+        if (!names.has(part)) names.set(part, names.size + 1);
+        if (parent !== undefined) {
+          const map = childMaps[parent];
+          parent = map ? map.get(part) : firstSeg[parent] === part ? firstIdx[parent] : undefined;
+        }
+        input[at] = names.get(part);
+        input[at + 1] = parent;
+        input[at + 2] = Number(!i) | (Number(!more && i + 1 === parts.length) << 1)
+          | (kind << 2) | (Number(!!alternative) << 5);
+        at += 6;
+      }
+    }
+    const bytes = input.byteLength + slots * 4;
+    requireAutoBatch('auto_tree.35', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, input.length);
+      data.set(input);
+      if (run(ptr, bytes, 35, count, slots, 0)) return null;
+      input.set(data);
+      return true;
+    });
+    if (input[2]) state.truncated = true;
+    at = 4;
+    for (let j = base; j < end; ++j) {
+      const { route, cache, name, parts, confidence = 'high' } = paths[j];
+      let index = 0;
+      for (const part of parts) {
+        index = input[at + 4];
+        const action = input[at + 5];
+        if (action === 6) allNodes[index].kind = 'class';
+        else if (action) append(state, input[at + 3], part, KIND[action], SOURCE[route], confidence,
+          action === 5 ? '__reserved:Unclassified' : part);
+        at += 6;
+      }
+      paths[j].index = index;
+      paths[j].id = index ? allNodes[index].id : undefined;
+      paths[j].capped = input[3];
+      cache?.set(name, paths[j].id);
+    }
+    base = end;
+  }
+}
+
+function folder(hierarchy, parts, kind, route, confidence) {
+  const request = { parts, kind, route, confidence };
+  planPaths(hierarchy, [request]);
+  return request.id;
+}
+
+// Read method arrays only when the native plan requests them. Lazy class
+// records expose a count without materializing their methods.
+function bindClasses(classes, source, indexed, hierarchy, publish, language = null) {
+  if (!Array.isArray(classes) || !classes.length) return;
+  const skip = call(new Uint32Array(1), 37, 0, indexed, source)[0];
+  function enumerate(ingest) {
+    for (let start = 0; start < classes.length; start += 8192) {
+      const batch = [], flags = new Uint32Array(1 + Math.min(8192, classes.length - start));
+      for (let i = start; i < Math.min(classes.length, start + 8192); ++i) {
+        const cls = classes[i];
+        if (!cls || typeof cls !== 'object') continue;
+        let methods, extra, count;
+        if (skip && typeof cls._methodCount === 'number') count = cls._methodCount;
+        else if (skip && typeof cls.methodCount === 'number') count = cls.methodCount;
+        else {
+          methods = Array.isArray(cls.methods) ? cls.methods : [];
+          extra = source === 2 && !language && Array.isArray(cls.classMethods) ? cls.classMethods : [];
+          count = methods.length + extra.length;
+        }
+        batch.push({ cls, methods, extra });
+        flags[batch.length] = Number(count !== 0);
+      }
+      call(flags, 37, batch.length, indexed, source);
+      for (let i = 0; i < batch.length; ++i) {
+        const mode = flags[i + 1];
+        if (!mode) continue;
+        const { cls, methods, extra } = batch[i];
+        const lang = language ?? cls.language;
+        const name = language && source === 2 ? cls.name : source === 2 ? cls.className ?? cls.name : cls.className;
+        if (mode === 1) { ingest(null, lang, name); continue; }
+        for (const list of [methods, extra]) for (const m of list) {
+          const raw = (source === 2 && language !== 'swift' ? m?.imp : null) ?? m?.fnVa ?? m?.addr ?? m?.va;
+          const va = address(raw);
+          if (va != null) ingest(va, lang, name, !source && m?.isShared, !source && m?.sharedOwners);
+        }
+      }
+    }
+  }
+  bindFolders(null, hierarchy, publish, false, enumerate, source === 2 && !language);
+}
+
+// Bind the language and class cache before exposing the lazy Map. Its
+// resolver only projects the route already chosen for this spelling.
+function bindFolders(source, hierarchy, publish, rttiOnly = false, enumerate = null, apple = false) {
+  const caches = new Map(), queue = [], pending = new Set();
+  function flush() {
+    if (!queue.length) return;
+    const langs = dictionary(), names = dictionary();
+    for (const row of queue) { langs.id(row.lang); names.id(row.name); }
+    const languages = transform(langs.values.slice(1), 18);
+    const clean = transform(names.values.slice(1), 15);
+    const input = new Uint32Array(4 * queue.length);
+    const { maxDepth, preSplit } = hierarchy;
+    queue.forEach(({ va, name, lang, shared }, i) => {
+      input[4 * i] = Number(languages[langs.id(lang) - 1]);
+      input[4 * i + 1] = Number(!!clean[names.id(name) - 1]);
+      input[4 * i + 2] = Number(!!shared) | (Number(!!enumerate && va != null && hierarchy.folders.has(va)) << 1)
+        | (Number(apple) << 2) | (Number(!!enumerate) << 3);
+      const pre = preSplit.get(name);
+      input[4 * i + 3] = pre ? pre.namespacePath.length + 1 : 0;
+    });
+    const result = call(input, 28, queue.length, maxDepth);
+    const paths = [], cpp = [], swift = [];
+    queue.forEach((row, i) => {
+      const { name, lang } = row;
+      row.note = result[4 * i];
+      row.sharedRoute = result[4 * i + 1];
+      const route = row.route = result[4 * i + 3];
+      if (!caches.has(lang)) caches.set(lang, new Map());
+      const cache = row.cache = caches.get(lang);
+      if (!route || route === 4 || cache.has(name)) return;
+      cache.set(name, undefined);
+      const request = row.path = { name, cache, route, parts: [] };
+      if (route === 2) request.parts = ['ObjC', clean[names.id(name) - 1]];
+      else if (route === 3) swift.push(request);
+      else if (preSplit.has(name)) {
+        const cls = preSplit.get(name);
+        const parts = [...cls.namespacePath, cls.shortClassName];
+        const merge = result[4 * i + 2];
+        if (merge) parts.splice(merge - 1, parts.length, parts.slice(merge - 1).join('::'));
+        request.parts = parts.filter(Boolean);
+      } else cpp.push(request);
+    });
+    for (const batch of [cpp, swift]) {
+      const split = transform(batch.map(x => x.name), Number(batch === swift), '', maxDepth);
+      for (let i = 0; i < split.length; ++i) batch[i].parts = split[i].split('\0').filter(Boolean);
+    }
+    // Shared-only namespaces may create nodes and consume the same cap.
+    // Publish those entries before planning any subsequent class paths.
+    let first = 0;
+    for (let i = 0; i < queue.length; ++i) {
+      const row = queue[i];
+      if (row.path) paths.push(row.path);
+      if (i + 1 < queue.length && !row.sharedRoute) continue;
+      planPaths(hierarchy, paths);
+      paths.length = 0;
+      for (; first <= i; ++first) {
+        const { va, cache, name, route, sharedRoute, owners, note } = queue[first];
+        if (va == null || !note) continue;
+        const id = route ? cache.get(name) : undefined;
+        if (!id && sharedRoute) {
+          const names = owners === undefined ? source?.get(va)?.sharedOwners : owners;
+          if (Array.isArray(names) && names.length) {
+            const parts = common(names, maxDepth - 1);
+            parts.push('Shared');
+            publish(va, folder(hierarchy, parts, 2, 1, 'medium'), true);
+            continue;
+          }
+        }
+        publish(va, id, false);
+      }
+    }
+    queue.length = 0;
+    pending.clear();
+  }
+  function ingest(va, lang, name, shared, owners) {
+    // Repeated class-list VAs must see the previous publication. This
+    // only splits the host batch. The native route checks occupancy.
+    if (enumerate && va != null) {
+      if (pending.has(va)) flush();
+      pending.add(va);
+    }
+    queue.push({ va, lang, name, shared, owners });
+    if (queue.length === 8192) flush();
+  }
+  if (enumerate) enumerate(ingest);
+  else if (rttiOnly && typeof source._forEachPrimary === 'function')
+    source._forEachPrimary((va, name, shared, owners) => ingest(va, 'cpp', name, shared, owners));
+  else if (!rttiOnly && source._forEachAuto)
+    source._forEachAuto((va, lang, name, _, shared, slot, owners) => ingest(va, lang, name, shared, owners), references);
+  else if (!rttiOnly && typeof source._forEachUnified === 'function')
+    source._forEachUnified((va, lang, name, _, shared) => ingest(va, lang, name, shared, undefined));
+  else for (const [va, ref] of source) {
+    if (!ref || typeof ref !== 'object') continue;
+    ingest(va, rttiOnly ? 'cpp' : ref.language, rttiOnly ? ref.primaryOwner : ref.className, ref.isShared, ref.sharedOwners);
+  }
+  flush();
+  return cacheResolver(caches, rttiOnly);
+}
+
+function cacheResolver(caches, rttiOnly) {
+  return rttiOnly ? ref => caches.get('cpp')?.get(ref?.primaryOwner) :
+    ref => caches.get(ref?.language)?.get(ref?.className);
+}
+
+// The same bounded normalizer serves callback-backed and ordinary RTTI
+// links. Keep the lazy Map live, including overrides and deletions.
+// Use a single sorted spelling dictionary for independently ordered
+// lists. An unusually large list uses the same external native merge as
+// the single-list API, with no limit on the total number of owners.
+function ownerGroups(rows) {
+  const result = [], lists = [], keys = [];
+  function flush() {
+    if (!lists.length) return;
+    const clean = transform(keys, 15), names = sortedWords(clean, true);
+    const rank = new Map(names.map((label, i) => [label, i + 1]));
+    const input = new Uint32Array(lists.length + keys.length);
+    for (let i = 0; i < lists.length; ++i) input[i] = lists[i].length;
+    for (let i = 0; i < clean.length; ++i) input[lists.length + i] = rank.get(clean[i]);
+    call(input, 34, lists.length, keys.length);
+    let pos = lists.length;
+    for (let i = 0; i < lists.length; ++i) {
+      const { index, length } = lists[i];
+      for (let j = 0; j < input[i]; ++j) result[index].push(names[input[pos + j] - 1]);
+      pos += length;
+    }
+    keys.length = lists.length = 0;
+  }
+  for (const row of rows) {
+    const list = row?.sharedOwners;
+    if (!Array.isArray(list) || !list.length) { result.push([]); continue; }
+    if (list.length > 65536) { result.push(normalizedWords(list)); continue; }
+    if (keys.length + list.length > 65536) flush();
+    lists.push({ index: result.length, length: list.length });
+    result.push([]);
+    for (const s of list) keys.push(typeof s === 'string' ? s : '');
+  }
+  flush();
+  return result;
+}
+
+function cleanOwners(rows, read) {
+  const names = dictionary(), ids = rows.map(row => names.id(read(row)));
+  const clean = transform(names.values.slice(1), 15);
+  return ids.map(id => clean[id - 1] || '');
+}
+
+function references(rows) {
+  const clean = cleanOwners(rows, row => row?.primaryOwner);
+  const data = new Uint32Array(2 + 8 * rows.length);
+  const slots = new Float64Array(data.buffer), owners = ownerGroups(rows);
+  for (let i = 0; i < rows.length; ++i) {
+    const link = rows[i];
+    slots[1 + 4 * i] = typeof link?.slotIndex === 'number' ? link.slotIndex : NaN;
+    data[4 + 8 * i] = Number(!!clean[i]);
+    data[5 + 8 * i] = Number(!!link?.isShared);
+    data[6 + 8 * i] = owners[i].length;
+  }
+  const out = call(data, 14, rows.length);
+  return rows.map((row, i) => {
+    const flags = out[9 + 8 * i];
+    if (!(flags & 4)) return undefined;
+    return { language: 'cpp', className: clean[i] || null, sharedOwners: owners[i], isShared: !!(flags & 16),
+      slotIndex: flags & 8 ? row.slotIndex : null };
+  });
+}
+
+function normalizedWords(raw) {
+  const values = Array.isArray(raw) ? Array.from(raw, word => typeof word === 'string' ? word : '') : [];
+  return sortedWords(transform(values, 15), true);
 }
 
 function unified() {
@@ -612,10 +1602,7 @@ function unified() {
     const result = transform([text], delim === '.' ? 9 : 8)[0];
     return result ? result.split('\0') : [];
   }
-  function words(raw) {
-    const values = Array.isArray(raw) ? Array.from(raw, word => typeof word === 'string' ? word : '') : [];
-    return sortedWords(transform(values, 15), true);
-  }
+  const words = normalizedWords;
   function flush() {
     if (!queue.length) return;
     const keys = new Map(), groups = [], rows = [];
@@ -685,21 +1672,21 @@ function unified() {
       const input = new Uint32Array(2 + pending.length * 8);
       input[0] = total;
       const slots = new Float64Array(input.buffer);
-      const names = transform(pending.map(row => row.name), 15);
+      const names = cleanOwners(pending, row => row.name), groups = ownerGroups(pending);
       pending.forEach((entry, i) => {
-        const { slot, shared, owners, vtable } = entry;
+        const { slot, shared, vtable } = entry;
         const rec = entry.rec = names[i] ? getClass(names[i]) : null;
         slots[1 + i * 4] = typeof slot === 'number' ? slot : NaN;
         const pos = 2 + 8 * i;
         input[pos + 2] = Number(!!rec);
         input[pos + 3] = Number(shared);
-        input[pos + 4] = owners?.length ? words(owners).length : 0;
+        input[pos + 4] = groups[i].length;
         input[pos + 5] = Number(vtable);
         input[pos + 6] = Number(!!rec?._lazyCxxClsList);
       });
       const out = call(input, 14, pending.length);
       total = out[0];
-      pending.forEach(({ va, rec, slot, shared, owners }, i) => {
+      pending.forEach(({ va, rec, slot, shared, sharedOwners: owners }, i) => {
         const flags = out[9 + i * 8];
         if (flags & 1) incomplete.add(va);
         if (flags & 2) {
@@ -710,7 +1697,7 @@ function unified() {
       pending.length = 0;
     }
     links._forEachPrimaryDetailed((va, name, _, slot, shared, owners, vtable) => {
-      pending.push({ va, name: typeof name === 'string' ? name : '', slot, shared, owners, vtable });
+      pending.push({ va, name, slot, shared, sharedOwners: owners, vtable });
       if (pending.length === 8192) drain();
     });
     drain();
@@ -734,7 +1721,18 @@ function unified() {
   function sortedMethods(map) {
     return sortedVas(map.keys()).map(va => map.get(va));
   }
-  return { parts, words, sortedWords, sortedMethods, register, flush, backing, symbols, stats, symbolLimit: policy[5] };
+  function classLabels(classes) {
+    const raw = [];
+    for (const cls of classes) {
+      raw.push(cls?.className, cls?.shortClassName ?? cls?.shortName);
+      if (Array.isArray(cls?.namespacePath)) for (const seg of cls.namespacePath) raw.push(seg);
+    }
+    const names = transform(raw.map(s => typeof s === 'string' ? s : ''), 15);
+    const cache = new Map();
+    names.forEach((name, i) => { cache.set(raw[i], name || null); if (name) cache.set(name, name); });
+    return cache;
+  }
+  return { parts, words, references, classLabels, symbolNames, sortedWords, sortedMethods, register, flush, backing, symbols, stats, symbolLimit: policy[5] };
 }
 
 function preferenceGate(policy, local, goal) {

@@ -150,11 +150,25 @@ HexStatus hex_auto_recognition(uint8_t* block, uint32_t bytes, uint32_t count) {
 // Word 2 stores owner count in the high half and UTF-16 length in the low
 // half. Only a unique IMP owner may identify a class in a fingerprint.
 // Output: nonnegative extent, Swift descriptor length and unique-owner flag.
-extern "C" HEX_WASM_EXPORT("hex_auto_symbol_windows")
-HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
+namespace {
+HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classify) {
+  // REG-RECOGNITION-PLAN (wasm-auto-recognition.test.mjs). Only rows
+  // with authoritative metadata occupy a digest slot. A repeated name
+  // without an owner must not inherit the preceding symbol's digest.
+  const bool sparse = classify && (n >> 31);
+  // REG-SYMBOL-PALETTE (wasm-auto-recognition.test.mjs). The only
+  // independent inputs after name matching are two metadata bits. Share
+  // one decision per (class, metadata) pair, including the evidence ID.
+  // In particular a runtime name can still have a unique ObjC owner.
+  const bool palette = sparse && (n & 0x40000000u);
+  if (sparse) n &= 0x3fffffffu;
+  unsigned digest = 0;
+  const unsigned stride = classify && !palette ? 5 : 3;
+  constexpr unsigned decisions=4*(Unknown+1);
+  const unsigned extra=palette ? decisions*sizeof(Row) : 0;
   const auto addr = reinterpret_cast<uintptr_t>(data);
   if (!addr || (addr & 7u) || !n || n > 8192 || bytes > 2097152u ||
-      (bytes & 1u) || n*24 > bytes) return HEX_ERR_INVALID_ARG;
+      (bytes & 1u) || n*stride*8 + extra > bytes) return HEX_ERR_INVALID_ARG;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(arena->base());
@@ -162,12 +176,20 @@ HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
 #elif defined(__wasm__)
   if (uint64_t(addr) + bytes > uint64_t(__builtin_wasm_memory_size(0)) * 65536u) return HEX_ERR_INVALID_ARG;
 #endif
-  const auto* p = reinterpret_cast<const uint16_t*>(data + 3*n);
-  unsigned remaining = (bytes - n*24)/2;
+  auto* table = reinterpret_cast<Row*>(data + stride*n);
+  auto* p = reinterpret_cast<const uint16_t*>(reinterpret_cast<uint8_t*>(table)+extra);
+  unsigned remaining = (bytes - n*stride*8 - extra)/2;
+  uint32_t seen = 0;
   for (unsigned i=0; i<n; ++i) {
-    auto* r = data+3*i;
-    const unsigned len = unsigned(r[2]);
-    if (len > remaining) return HEX_ERR_INVALID_ARG;
+    auto* r = data+stride*i;
+    // REG-SYMBOL-EXCLUSIVE. A carried end must have zero low bits.
+    const bool top=unsigned(r[2])>>31;
+    if (top && r[1]) return HEX_ERR_INVALID_ARG;
+    const unsigned len = unsigned(r[2])&0x7fffffffu;
+    // REG-SYMBOL-STREAM (tests/wasm-auto-recognition.test.mjs): merging
+    // the two passes must still reject a 524288-unit classifier name.
+    if (len > remaining || (classify && len > (1048576 - sizeof(Row))/2))
+      return HEX_ERR_INVALID_ARG;
     r[2] = (r[2] >> 32) == 1;
     unsigned j = len;
     while (j && p[j-1] >= '0' && p[j-1] <= '9') --j;
@@ -176,12 +198,48 @@ HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
       const auto c = p[k];
       if (c == 10 || c == 13 || c == 0x2028 || c == 0x2029) method = false;
     }
-    r[0] = r[1] > r[0] ? r[1]-r[0] : 0;
+    // For the entire address space the public Number extent is the
+    // same for UINT64_MAX and 2^64. Avoid producing a wrapped zero.
+    r[0] = top ? (r[0] ? uint64_t(0)-r[0] : ~uint64_t(0)) : r[1]>r[0] ? r[1]-r[0] : 0;
     r[1] = method ? j-9 : 0;
+    if (classify) {
+      const uint32_t flags = NoVendor | (r[2] ? Objc : 0u) | (method ? Swift : 0u);
+      if (sparse && (flags & (Objc|Swift))) r[1] |= uint64_t(++digest)<<32;
+      Row decision{flags,len,0,0};
+      recognize(decision,{p,len});
+      if (palette) {
+        const unsigned metadata=flags&(Objc|Swift);
+        const unsigned index=4*decision.flags+metadata;
+        if (!(seen & (1u<<index))) {
+          seen |= 1u<<index;
+          decision.name_length=decision.flags==Generated ? 4u : decision.flags==Runtime ? 5u : metadata;
+          table[index]=decision;
+        }
+        r[2]=(uint64_t(metadata&Objc)<<32) | index;
+      } else {
+        r[2] = (uint64_t(flags)<<32) | decision.flags;
+        __builtin_memcpy(r+3, &decision.confidence, sizeof(double));
+        __builtin_memcpy(r+4, &decision.score, sizeof(double));
+      }
+    }
     remaining -= len;
     p += len;
   }
   return remaining == 0 ? HEX_OK : HEX_ERR_INVALID_ARG;
+}
+
+}  // namespace
+
+extern "C" HEX_WASM_EXPORT("hex_auto_symbol_windows")
+HexStatus hex_auto_symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n) {
+  return symbol_windows(data,bytes,n,false);
+}
+
+// As above, but owner count is zero when there is no class. Words 2..4
+// return the class ID and evidence mask, confidence and score respectively.
+extern "C" HEX_WASM_EXPORT("hex_auto_recognize_symbols")
+HexStatus hex_auto_recognize_symbols(uint64_t* data, uint32_t bytes, uint32_t n) {
+  return symbol_windows(data,bytes,n,true);
 }
 
 namespace {
@@ -312,7 +370,7 @@ void compare(const Fingerprint& source,const Fingerprint& target,U* marks) {
 extern "C" HEX_WASM_EXPORT("hex_auto_knowledge")
 int32_t hex_auto_knowledge(double* data,U bytes,U stage,U n,U words,U ids) {
   const auto addr=reinterpret_cast<uintptr_t>(data);
-  if(!addr || (addr&7) || bytes>8u*1024u*1024u || n>200000 || words>2000000 || ids>2000000 || stage>3) return -1;
+  if(!addr || (addr&7) || bytes>8u*1024u*1024u || n>200000 || words>2000000 || ids>2000000 || stage>6) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena=hex::runtime::shared_scratch_arena();
   const auto base=reinterpret_cast<uintptr_t>(arena->base());
@@ -320,19 +378,52 @@ int32_t hex_auto_knowledge(double* data,U bytes,U stage,U n,U words,U ids) {
 #elif defined(__wasm__)
   if(uint64_t(addr)+bytes>uint64_t(__builtin_wasm_memory_size(0))*65536u) return -1;
 #endif
-  const U width=stage==0?4:stage==1?22:stage==2?5:8;
+  // REG-RECOGNITION-PLAN (#5447). Invalid primitive budgets use
+  // defaults. Preserve fractional knowledge coverage and the JS loop's
+  // i < limit semantics (1.5 allows two requests).
+  if(stage==4) {
+    if(bytes!=64 || n || words || ids) return -1;
+    const double cap=__builtin_isfinite(data[0])?minimum(500000,maximum(1000,data[0])):350000;
+    const double limit=__builtin_isfinite(data[1])?minimum(2048,maximum(0,data[1])):512;
+    data[0]=minimum(data[2],cap);
+    data[1]=minimum(data[0],limit);
+    data[3]=data[0]==data[2];
+    data[4]=data[1]==data[0];
+    return 0;
+  }
+  if(stage==5) {
+    if(n>2048 || words!=n || ids || bytes!=64+4*n) return -1;
+    const auto* hits=reinterpret_cast<const U*>(data+8);
+    U matches=0, ambiguous=0;
+    for(U i=0;i<n;++i) {
+      if(hits[i]&1) ++matches;
+      else if(hits[i]&6) ++ambiguous;
+    }
+    data[0]=matches;
+    data[1]=ambiguous;
+    return 0;
+  }
+  const U width=stage==0 || stage==6?4:stage==1?22:stage==2?5:8;
   if(bytes!=8*(8+width*n)+4*(words+ids)) return -1;
   auto* rows=data+8;
-  if(!stage) {
-    U strong=0,weak=0;
+  if(!stage || stage==6) {
+    // Stage 6 carries totals across memory-store pages. Even a full
+    // weak page loses to the first strong hit on a later page.
+    double strong=stage?data[4]:0,weak=stage?data[5]:0;
     for(U i=0;i<n;++i) {
       auto* r=rows+4*i;
       if(equal(data[1],r[1]) || equal(data[2],r[2]) || equal(data[3],r[3])) r[0]=2,++strong;
       else if(similarity(data[0],r[0])>=.7) r[0]=1,++weak;
       else r[0]=0;
+      if(stage && (r[0]==2 ? strong>data[6] : strong || weak>data[6])) r[0]=0;
     }
     data[0]=strong?2:1;
     data[1]=strong?strong:weak;
+    if(stage) {
+      data[2]=data[1]>data[6];
+      data[4]=strong;
+      data[5]=weak;
+    }
   } else if(stage==1) {
     if(!n) return -1;
     const U* stream=reinterpret_cast<U*>(rows+22*n);

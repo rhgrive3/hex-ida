@@ -541,3 +541,15 @@ describe('REG-AUTO-TINY native batches', () => {
     }
   });
 });
+
+it('REG-TINY-FAMILY: native architecture trim, case, NUL and fractional byte limit', () => {
+  const functions = [{addr:2n,size:1},{addr:3n,size:2}];
+  const codeBytes = Uint8Array.of(0xc3,0xc3,0xc3);
+  for (const arch of ['\ufeff   x86_64\u3000','X86\0garbage','\tIA32\n','  '.repeat(40)+'X64']) {
+    const options = {functions,codeBytes,arch,textVa:2n,maxBytes:1.75};
+    const reference = classifyTinyFunctions(options);
+    const actual = classifyTinyFunctions({...options,autoWasm:true});
+    assert.deepEqual([...actual.byAddress],[...reference.byAddress]);
+    assert.deepEqual(actual.counts,reference.counts);
+  }
+});

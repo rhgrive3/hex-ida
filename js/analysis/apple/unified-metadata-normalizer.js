@@ -273,6 +273,36 @@ class LazyUnifiedMethodMap extends Map {
     this._incompleteBacking = incompleteBacking;
   }
 
+  _readAuto(keys, normalize) {
+    const rows = normalize(keys.map(va => super.has(va) || this._deleted?.has(va)
+      ? undefined : this._backing?.get(va)));
+    return keys.map((va, i) => super.has(va) ? super.get(va) : rows[i]);
+  }
+
+  _forEachAuto(cb, normalize) {
+    for (const [va, ref] of super.entries()) {
+      if (ref && typeof ref === 'object')
+        cb(va, ref.language, ref.className, ref.methodName, ref.isShared, ref.slotIndex);
+    }
+    if (!this._backing || !this._initialBackingCount) return;
+    const rows = [];
+    const flush = () => {
+      if (!rows.length) return;
+      const refs = normalize(rows);
+      for (let i = 0; i < rows.length; ++i) {
+        const ref = refs[i];
+        if (ref) cb(rows[i].va, 'cpp', ref.className, null, ref.isShared, ref.slotIndex, ref.sharedOwners);
+      }
+      rows.length = 0;
+    };
+    this._backing._forEachPrimaryDetailed((va, primaryOwner, _, slotIndex, isShared, sharedOwners) => {
+      if (super.has(va) || this._deleted?.has(va)) return;
+      rows.push({ va, primaryOwner, slotIndex, isShared, sharedOwners });
+      if (rows.length === 8192) flush();
+    });
+    flush();
+  }
+
   _backingGet(key) {
     if (!this._backing || this._initialBackingCount === 0 || typeof key !== 'bigint') return undefined;
     if (this._deleted && this._deleted.has(key)) return undefined;
@@ -829,6 +859,8 @@ export function normalizeUnifiedMetadata(opts = {}) {
     if (clean) partialReasonSet.add(clean);
   };
 
+  const classLabels = native && Array.isArray(cxxRtti?.classes) ? native.classLabels(cxxRtti.classes) : null;
+  const label = value => classLabels?.has(value) ? classLabels.get(value) : normalizeNonEmptyString(value);
   const getOrCreateClass = (
     language,
     className,
@@ -837,7 +869,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
     baseClassNames = null,
     confidence = 'high',
   ) => {
-    const cleanName = normalizeNonEmptyString(className);
+    const cleanName = label(className);
     if (!cleanName) return null;
     const id = `${language}:${cleanName}`;
     let rec = classMap.get(id);
@@ -846,15 +878,15 @@ export function normalizeUnifiedMetadata(opts = {}) {
       let resolvedShort;
       if (namespacePath === OBJC_NS_PATH) {
         nsPath = ['ObjC'];
-        resolvedShort = normalizeNonEmptyString(shortName) ?? cleanName;
+        resolvedShort = label(shortName) ?? cleanName;
       } else if (Array.isArray(namespacePath)) {
         const limit = namespacePath.length;
         nsPath = [];
         for (let i = 0; i < limit && nsPath.length < MAX_NAMESPACE_DEPTH; i++) {
-          const seg = normalizeNonEmptyString(namespacePath[i]);
+          const seg = label(namespacePath[i]);
           if (seg) nsPath.push(seg);
         }
-        const explicitShort = normalizeNonEmptyString(shortName);
+        const explicitShort = label(shortName);
         if (explicitShort) {
           resolvedShort = explicitShort;
         } else if (language === 'swift') {
@@ -869,18 +901,18 @@ export function normalizeUnifiedMetadata(opts = {}) {
       } else if (language === 'cpp') {
         const parts = split(cleanName, '::');
         nsPath = parts.length > 1 ? parts.slice(0, -1) : [];
-        resolvedShort = normalizeNonEmptyString(shortName) ?? (parts[parts.length - 1] || cleanName);
+        resolvedShort = label(shortName) ?? (parts[parts.length - 1] || cleanName);
       } else if (language === 'swift') {
         const parts = split(cleanName, '.');
         nsPath = parts.length > 1 ? parts.slice(0, -1) : [];
-        resolvedShort = normalizeNonEmptyString(shortName) ?? (parts[parts.length - 1] || cleanName);
+        resolvedShort = label(shortName) ?? (parts[parts.length - 1] || cleanName);
       } else if (language === 'objc') {
         nsPath = ['ObjC'];
-        resolvedShort = normalizeNonEmptyString(shortName) ?? cleanName;
+        resolvedShort = label(shortName) ?? cleanName;
       } else {
         const parts = split(cleanName, '::');
         nsPath = parts.length > 1 ? parts.slice(0, -1) : [];
-        resolvedShort = normalizeNonEmptyString(shortName) ?? (parts[parts.length - 1] || cleanName);
+        resolvedShort = label(shortName) ?? (parts[parts.length - 1] || cleanName);
       }
       rec = {
         id,
@@ -1034,7 +1066,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
       for (let i = 0; i < cxxClasses.length; i++) {
         const cls = cxxClasses[i];
         if (!cls || typeof cls !== 'object') continue;
-        const className = normalizeNonEmptyString(cls.className);
+        const className = label(cls.className);
         if (!className) continue;
         const rec = getOrCreateClass(
           'cpp',
@@ -1128,7 +1160,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
       for (let i = 0; i < cxxClasses.length; i++) {
         const cls = cxxClasses[i];
         if (!cls || typeof cls !== 'object') continue;
-        const className = normalizeNonEmptyString(cls.className);
+        const className = label(cls.className);
         if (!className) continue;
         const rec = getOrCreateClass(
           'cpp',
@@ -1570,7 +1602,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
     const requests = [];
     const ingestSymbol = (rawVa, rawName) => {
       const fnVa = toBigIntVa(rawVa);
-      const name = normalizeNonEmptyString(rawName);
+      const name = native && typeof rawName === 'string' ? rawName : normalizeNonEmptyString(rawName);
       if (fnVa == null || !name) return;
       if (native) { requests.push({ va: fnVa, name }); return; }
       if (STRIPPED_NAME_RE.test(name)) return;
@@ -1643,6 +1675,9 @@ export function normalizeUnifiedMetadata(opts = {}) {
           scanned++;
         }
       }
+    } else if (native && isProductionSymbolIndex && symbols.funcs instanceof BigUint64Array && symbols.addrs instanceof BigUint64Array) {
+      if (symbols.funcs.length > symbolLimit) addPartialReason('symbols_truncated');
+      native.symbolNames(symbols.funcs, symbols.addrs, symbols.names, symbols.renames, symbolLimit, ingestSymbol);
     } else if (isProductionSymbolIndex) {
       // Two-pointer merge of SymbolIndex funcs against addrs/names + renames avoids materializing functionList objects
       // while matching functionList() semantics (function symbols only, truncated by funcs.length).
@@ -1684,7 +1719,8 @@ export function normalizeUnifiedMetadata(opts = {}) {
             scanned++;
           }
         }
-      } catch {
+      } catch (error) {
+        if (native && error?.code === 'AUTO_WASM_REQUIRED') throw error;
         addPartialReason('symbols_enumeration_failed');
       }
     } else if (symbols.funcs && typeof symbols.funcs.length === 'number' && typeof symbols.nameAt === 'function') {
@@ -1694,7 +1730,8 @@ export function normalizeUnifiedMetadata(opts = {}) {
         const addr = symbols.funcs[i];
         try {
           ingestSymbol(addr, symbols.nameAt(addr));
-        } catch {
+        } catch (error) {
+          if (native && error?.code === 'AUTO_WASM_REQUIRED') throw error;
           // ignore per-entry symbol lookup errors
         }
         scanned++;

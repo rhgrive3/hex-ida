@@ -23,6 +23,7 @@ import {
   scanSwift5FieldMd,
   scanObjcSwiftMetadataFromImage,
 } from './wasm-objc-swift-scanner.js';
+import { autoIndices } from './auto-structure-wasm.js';
 import { runAutoBatch, requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
 import { linkWasmStructuralHints as linkStructuralHints, normalizeFunctions, setXrefFallbackObserver } from './wasm-xref-linker.js';
 import { resolveStrippedCxxRtti } from './cxx/stripped-rtti-resolver.js';
@@ -492,15 +493,77 @@ function firstCallAtOrAbove(from, length, address) {
   return lo;
 }
 
-// Resolve ends in JS once (SymbolIndex may supply a callback), then give
-// WASM the entire destination index and a bounded range of sorted calls.
+// REG-AUTO-RANGES. Snapshot host callbacks before borrowing scratch. Nodes
+// are sorted, unique uint64s. Zero cannot be a valid successor or end.
+const CALL_ADDRESS_LIMIT = 1n << 64n;
+function callPlan(input, rows, mode, bounded = 0, top = null) {
+  const bytes = input.byteLength + (top ? rows : 0);
+  return requireAutoBatch('auto_merge_calls', 'hex_auto_merge_calls', bytes, (run, buffer, ptr) => {
+    const data = new BigUint64Array(buffer, ptr, input.length);
+    data.set(input);
+    const carries = top && new Uint8Array(buffer, ptr + input.byteLength, rows);
+    if (carries) carries.set(top);
+    const used = run(ptr, bytes, 0, 0, rows, bounded, 0, mode);
+    if (used <= 0 || used > rows || (mode !== 257 && used !== rows)) return null;
+    if (mode === 256) {
+      top.set(carries);
+      return data.slice(0, rows);
+    }
+    if (mode === 257) return { n:used, hi:data[1] ? CALL_ADDRESS_LIMIT : data[0] };
+    return true;
+  });
+}
+
+function automaticEnds(nodes, program) {
+  const ends = new BigUint64Array(nodes.length);
+  const top = new Uint8Array(nodes.length);
+  function uint(v) {
+    if (v >= CALL_ADDRESS_LIMIT || v < 0n) autoWasmRequired('auto_merge_calls', 'hex_auto_merge_calls');
+    return v;
+  }
+  for (let first = 0; first < nodes.length; first += 16384) {
+    const count = Math.min(nodes.length - first, 16384);
+    const page = program?.[Symbol.for('hex.autoIndex')]?.rangePage(program, nodes, first, count);
+    const input = new BigUint64Array(5 * count);
+    for (let i = 0; i < count; ++i) {
+      const u = first + i;
+      const r = page ? page(i) : typeof program?.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
+      input[i*5] = nodes[u];
+      // #10180 (tests/wasm-auto-links.test.mjs): only an exclusive end
+      // can equal 2^64. Carry it separately so zero still means unknown.
+      const end = toBigIntOrNull(r?.end);
+      if (end === CALL_ADDRESS_LIMIT) top[u] = 1;
+      else input[i*5+1] = uint(end ?? 0n);
+      const base = toBigIntOrNull(r?.region?.vmAddr);
+      const size = toBigIntOrNull(r?.region?.size);
+      if (base != null && size != null && size > 0n) {
+        input[i*5+2] = uint(base);
+        input[i*5+3] = uint(size);
+      }
+      input[i*5+4] = nodes[u+1] ?? 0n;
+    }
+    ends.set(callPlan(input, count, 256, 0, top.subarray(first, first + count)), first);
+  }
+  return { values: ends, top };
+}
+
+function checkCallOrder(from, length) {
+  // Overlap one entry so a descending pair cannot straddle a page.
+  for (let first = 0; first < length; first += 262143) {
+    const chunk = from.subarray(first, Math.min(length, first + 262144));
+    callPlan(chunk, chunk.length, 258);
+  }
+  return true;
+}
+
 // Do not split a caller across batches: its 200 distinct-target budget
 // includes destinations outside the function index.
 function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch = runAutoBatch) {
   const blocks = [];
   let total = 0;
-  const effective = new BigUint64Array(nodes.length);
-  for (let i = 0; i < nodes.length; i++) {
+  const automatic = batch === requireAutoBatch;
+  const effective = automatic ? ends.values : new BigUint64Array(nodes.length);
+  if (!automatic) for (let i = 0; i < nodes.length; i++) {
     const end = ends[i];
     if (end == null) continue;
     if (typeof end !== 'bigint' || end < 0n || end > 0xffffffffffffffffn) return null;
@@ -511,7 +574,15 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
     if (start === callLen) break;
     const boundary = start + 65536 < callLen ? callFrom[start + 65536] : null;
     let hi = nodes[first], n = 0;
-    while (first + n < nodes.length && n < 16384) {
+    if (automatic) {
+      const chunk = effective.subarray(first, first + 16384);
+      const input = new BigUint64Array(2 + chunk.length);
+      input[0] = hi;
+      input[1] = boundary ?? 0n;
+      input.set(chunk, 2);
+      ({ n, hi } = callPlan(input, chunk.length, 257, Number(boundary !== null),
+        ends.top.subarray(first, first + chunk.length)));
+    } else while (first + n < nodes.length && n < 16384) {
       const end = effective[first + n];
       if (boundary !== null && end > boundary) break;
       if (end > hi) hi = end;
@@ -522,7 +593,8 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
     if (calls) {
       const capacity = Math.min(98304, n * CALLEE_LIMIT);
       const kinds = callKind == null ? 0 : 1;
-      const bytes = (nodes.length + n + calls * 2 + capacity) * 8 + calls * kinds;
+      const top = automatic ? ends.top.subarray(first, first + n) : null;
+      const bytes = (nodes.length + n + calls * 2 + capacity) * 8 + calls * kinds + (top ? n : 0);
       const from = callFrom.subarray(start, start + calls), to = callTo.subarray(start, start + calls);
       const kind = kinds ? callKind.subarray(start, start + calls) : null;
       const local = effective.subarray(first, first + n);
@@ -532,8 +604,10 @@ function mergeTypedCalls(nodes, ends, callFrom, callTo, callKind, callLen, batch
         input.set(local, nodes.length);
         input.set(from, nodes.length + n);
         input.set(to, nodes.length + n + calls);
-        if (kind) new Uint8Array(buffer, ptr + bytes - calls, calls).set(kind);
-        const used = merge(ptr, bytes, nodes.length, first, n, calls, capacity, kinds);
+        const tail = ptr + input.byteLength + capacity * 8;
+        if (kind) new Uint8Array(buffer, tail, calls).set(kind);
+        if (top) new Uint8Array(buffer, tail + calls * kinds, n).set(top);
+        const used = merge(ptr, bytes, nodes.length, first, n, calls, capacity, kinds | (top ? 2 : 0));
         if (used < 0 || used > capacity) return null;
         const src = new Uint32Array(buffer, ptr + input.byteLength, used);
         const dst = new Uint32Array(buffer, ptr + input.byteLength + capacity * 4, used);
@@ -737,6 +811,7 @@ function graphTargetWriter(nodes, src, dst) {
 
 export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false, engine = null, wasmExports = null, autoWasm = false } = {}) {
   if (!program || typeof program.calleesOf !== 'function') return null;
+  if (autoWasm) ({ program, symbols } = autoIndices(program,symbols));
   const limit = 262144;
   let nodes = null;
   let nodesMatchSymbolsFuncs = false;
@@ -926,9 +1001,10 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
     if (linksEnabled({engine, wasmExports}) && !allIndexedCallees && IS_LITTLE_ENDIAN &&
         nodes instanceof BigUint64Array && Number.isSafeInteger(callLen) && callLen > 0 &&
         (callKind == null || (callKind instanceof Uint8Array && callKind.length >= callLen)) &&
-        isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false)) {
-      cachedEnds = new Array(numNodes);
-      for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
+        (autoWasm ? checkCallOrder(callFrom, callLen)
+          : isSortedU32(new Uint32Array(callFrom.buffer, callFrom.byteOffset, 2 * callLen), callLen, false))) {
+      cachedEnds = autoWasm ? automaticEnds(nodes, progSym ? program : null) : new Array(numNodes);
+      if (!autoWasm) for (let i = 0; i < numNodes; i++) cachedEnds[i] = resolveEnd(i);
       const merged = mergeTypedCalls(nodes, cachedEnds, callFrom, callTo, callKind, callLen, autoWasm ? requireAutoBatch : runAutoBatch);
       if (merged) return {numNodes, nodes, ...merged};
     }
@@ -1037,18 +1113,23 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
   const srcList = [];
   const dstList = [];
   const nativeEdges = autoWasm ? graphTargetWriter(nodes, srcList, dstList) : null;
+  const resolved = autoWasm ? automaticEnds(nodes, program) : null;
   for (let u = 0; u < numNodes; u++) {
-    const range = typeof program.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
-    let end = toBigIntOrNull(range?.end);
-    const regStart = toBigIntOrNull(range?.region?.vmAddr);
-    const regSize = toBigIntOrNull(range?.region?.size);
-    const regEnd = regStart != null && regSize != null && regSize > 0n ? regStart + regSize : null;
-    if (end == null || end <= nodes[u]) {
-      const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
-      if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
-        end = nextStart;
-      } else if (regEnd != null && regEnd > nodes[u]) {
-        end = regEnd;
+    let end;
+    if (resolved) end = resolved.top[u] ? CALL_ADDRESS_LIMIT : resolved.values[u];
+    else {
+      const range = typeof program.functionRange === 'function' ? program.functionRange(nodes[u]) : null;
+      end = toBigIntOrNull(range?.end);
+      const regStart = toBigIntOrNull(range?.region?.vmAddr);
+      const regSize = toBigIntOrNull(range?.region?.size);
+      const regEnd = regStart != null && regSize != null && regSize > 0n ? regStart + regSize : null;
+      if (end == null || end <= nodes[u]) {
+        const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
+        if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
+          end = nextStart;
+        } else if (regEnd != null && regEnd > nodes[u]) {
+          end = regEnd;
+        }
       }
     }
     // ProgramIndex.calleesOf(start, end) scans to EOF if end == null; skip when end is unknown.
@@ -1086,7 +1167,7 @@ export function extractCallGraphFromProgram(program, symbols, { allIndexedCallee
  */
 export function runWasmStructuralAnalysis(opts = {}) {
   assertNotMainThreadWasm('runWasmStructuralAnalysis');
-  const o = opts || {};
+  const o = opts?.autoWasm ? { ...opts, ...autoIndices(opts.program,opts.symbols) } : opts || {};
   if (o.budget && typeof o.budget.throwIfAborted === 'function') o.budget.throwIfAborted();
   const arch = o.arch || 'arm64';
   const common = o.autoWasm ? { autoWasm: true } : {};
@@ -1895,9 +1976,14 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
   }
 
   const helpers = normalizeHelperEntries(helperTable);
-  const ivars = normalizeIvarEntries(ivarOffsetTable);
+  // Automatic verification can forward the native ordered (VA, offset)
+  // pairs directly. Public manual inputs retain their existing coercions.
+  const packed = opts?.deferFieldVerdict && ivarOffsetTable?.packed instanceof BigUint64Array
+    && ivarOffsetTable.packed.length === 2 * ivarOffsetTable.size ? ivarOffsetTable.packed : null;
+  const ivars = packed ? null : normalizeIvarEntries(ivarOffsetTable);
+  const ivarCount = packed ? packed.length / 2 : ivars.length;
   const helperBytes = helpers.length * HEX_FIELD_HELPER_ENTRY_BYTES;
-  const ivarBytes = ivars.length * HEX_FIELD_IVAR_ENTRY_BYTES;
+  const ivarBytes = ivarCount * HEX_FIELD_IVAR_ENTRY_BYTES;
   const fixedBytes = align8(helperBytes) + align8(ivarBytes);
 
   if (fixedBytes >= HEX_FIELD_SCRATCH_BUDGET_BYTES - 1024) {
@@ -2047,7 +2133,9 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         }
       }
 
-      if (ivarBytes > 0) {
+      if (ivarBytes > 0 && packed) {
+        new BigUint64Array(memBuf, ivarPtr, packed.length).set(packed);
+      } else if (ivarBytes > 0) {
         const ivarDv = new DataView(memBuf, ivarPtr, ivarBytes);
         for (let i = 0; i < ivars.length; i++) {
           const iv = ivars[i];
@@ -2065,7 +2153,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         helperPtr,
         helpers.length >>> 0,
         ivarPtr,
-        ivars.length >>> 0,
+        ivarCount >>> 0,
         outPtr,
         chunkCount >>> 0,
       ) >>> 0;

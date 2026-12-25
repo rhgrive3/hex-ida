@@ -10434,6 +10434,17 @@ export function wasmDiscoveryDecisions(data, op, n, m = 0, size = 0, falls = 0) 
     if (op===15) {
       if (rows[0]>n+m || rows[0]+2>rows.length) return noteFallback(domain,'invalid_count');
       result=rows.slice(2,2+rows[0]);
+    } else if (op===22 && m===9) {
+      const start=2+size;
+      if (rows[0]>n || start+rows[0]*4>rows.length) return noteFallback(domain,'invalid_count');
+      result=rows.slice(start,start+rows[0]*4);
+    } else if (op===22 && m===8) {
+      if (rows[0]>n || rows[0]*9+1>rows.length) return noteFallback(domain,'invalid_count');
+      result=rows.slice(1,1+9*rows[0]);
+    } else if (op===22 && m===7) {
+      // Only the membership mask crosses back. Leave the chain depths
+      // and the budget histogram inside scratch.
+      result=rows.slice(0,n);
     } else result=rows.slice();
   } catch (error) {
     return noteFallback(domain,'exception',error,ex);
@@ -10536,7 +10547,7 @@ export function wasmScanArm64Values(words, state = null, limit = words?.length) 
 
 // Full native field query. Each output row is [slot, word index, flags
 // with measured width in the upper half]. The query is private to a job.
-export function wasmScanArm64FieldMatches(words, state) {
+export function wasmScanArm64FieldMatches(words, state, packet = false) {
   const domain = 'field_access_matches';
   if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
@@ -10554,7 +10565,7 @@ export function wasmScanArm64FieldMatches(words, state) {
     const data = new Uint32Array(ex.memory.buffer, ptr, size / 4);
     data.set(state);
     data.set(words, state.length);
-    if (ex.hex_auto_xref(ptr, size, 11, n, m) !== HEX_OK || data[3] > 4 * n)
+    if (ex.hex_auto_xref(ptr, size, packet ? 40 : 11, n, m) !== HEX_OK || data[3] > 4 * n)
       return noteFallback(domain, 'invalid_result');
     const start = state.length + 5 * n;
     const hits = data.slice(start, start + 3 * data[3]);
@@ -10598,13 +10609,13 @@ export function wasmScanArm64Branches(words, base, offset, start, end, size) {
   }
 }
 
-export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges, fullDecode = getEngineMode() === 'wasm') {
+export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges, fullDecode = getEngineMode() === 'wasm', accumulate = false) {
   const domain = 'loop_kills';
   if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   if (!isWasmBulkMemorySupported() || !ex?.hex_arm64_scan_loop_kills) return noteFallback(domain, 'wasm_unavailable');
   // REG-STAGE1-ST1: older binaries silently ignore the added mode argument.
-  if (fullDecode && ex.hex_arm64_scan_loop_kills.length < 11) return noteFallback(domain, 'full_decode_unavailable');
+  if ((fullDecode || accumulate) && ex.hex_arm64_scan_loop_kills.length < 11) return noteFallback(domain, 'full_decode_unavailable');
   const arrays = [words, marks, state, headers];
   if (!arrays.every(x => x instanceof Uint32Array) || !words.length || words.length > 8192 ||
       typeof base !== 'bigint' || base < 0n || base > 0xffffffffffffffffn ||
@@ -10621,7 +10632,7 @@ export function wasmScanArm64LoopKills(words, base, offset, marks, state, header
     const views = arrays.map((x, i) => new Uint32Array(ex.memory.buffer, ptrs[i], x.length));
     views.forEach((v, i) => v.set(arrays[i]));
     const n = ex.hex_arm64_scan_loop_kills(ptrs[0], words.length, base, offset, ptrs[1], ptrs[2], ptrs[3],
-      headers.length / 68, output, edges, fullDecode ? 1 : 0);
+      headers.length / 68, output, edges, (fullDecode ? 1 : 0) | (accumulate ? 0x100 : 0));
     if (n !== edges) return noteFallback(domain, 'invalid_result');
     const masks = new Uint32Array(ex.memory.buffer, output, n).slice();
     state.set(views[2]);

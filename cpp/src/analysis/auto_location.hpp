@@ -87,7 +87,47 @@ bool merge(double* p,unsigned n,unsigned m) {
   }
   return true;
 }
-bool sites(double* p,unsigned n,unsigned m) {
+// REG-AUTO-SITE-KEYS (tests/wasm-auto-fusion.test.mjs). A site outside
+// any function must not merge with a function at the same VA. Keep
+// full-width identities and return the first row for each key. The spare
+// columns form two index arrays, so there is no extra allocation per VA.
+bool site_keys(double* p,unsigned n) {
+  auto row=[&](unsigned i){return p+H+Site*i;};
+  for(unsigned i=0;i<n;++i) {
+    for(unsigned j=0;j<6;++j) if(!index_ok(row(i)[j],4294967296.)) return false;
+  }
+  for(unsigned key=0;key<2;++key) {
+    const unsigned first=3*key;
+    auto less=[&](unsigned a,unsigned b){
+      for(unsigned j=first;j<first+3;++j) {
+        if(row(a)[j]!=row(b)[j]) return row(a)[j]<row(b)[j];
+      }
+      return false;
+    };
+    for(unsigned i=0;i<n;++i) row(i)[8]=i;
+    for(unsigned width=1;width<n;width*=2) {
+      for(unsigned start=0;start<n;start+=2*width) {
+        const unsigned mid=start+width<n?start+width:n;
+        const unsigned end=mid+width<n?mid+width:n;
+        unsigned l=start,r=mid;
+        for(unsigned i=start;i<end;++i) {
+          const bool right=l==mid || (r<end && less(unsigned(row(r)[8]),unsigned(row(l)[8])));
+          row(i)[9]=row(right?r++:l++)[8];
+        }
+      }
+      for(unsigned i=0;i<n;++i) row(i)[8]=row(i)[9];
+    }
+    unsigned id=0;
+    for(unsigned i=0;i<n;++i) {
+      const unsigned at=unsigned(row(i)[8]);
+      if(!i || less(id,at)) id=at;
+      row(at)[6+key]=id;
+    }
+  }
+  p[0]=1;
+  return true;
+}
+bool sites(double* p,unsigned n,unsigned m,bool resolve=false) {
   auto row=[&](unsigned i){return p+H+Site*i;};
   // Rows encode alternating parent-chain IDs. Check at most eight levels
   // in either direction, even when the metadata has a cycle.
@@ -103,6 +143,11 @@ bool sites(double* p,unsigned n,unsigned m) {
   for (unsigned i=0;i<n;++i) {
     auto* r=row(i);
     if (!index_ok(r[0],n) || !index_ok(r[1],n)) return false;
+    if(resolve) {
+      if(!index_ok(r[4],4294967296.) || !index_ok(r[3],m+1)) return false;
+      r[4]=r[4]>1?2:r[4];
+      if(r[4]!=1) r[3]=0;
+    }
     double& id=row(unsigned(r[0]))[5];
     if (!id) {
       id=i+1; r[6]=p[0] && r[3]==p[0];
@@ -171,6 +216,15 @@ bool lookup(double* p,unsigned n,unsigned m) {
 }
 bool dispatch(double* p,unsigned bytes,unsigned cmd,unsigned n,unsigned m) {
   if (n>65536 || m>262144) return false;
+  if(cmd==19 && !m && bytes==8*(H+n)) {
+    for(unsigned i=0;i<n;++i) {
+      double& count=p[H+i];
+      if(!index_ok(count,4294967296.)) return false;
+      count=count>1?2:count;
+    }
+    return true;
+  }
+  if(cmd==17 && !m && bytes==8*(H+n*Site)) return site_keys(p,n);
   if (cmd==12 && n<=1024 && m<=65536 && bytes==8*(H+8*n+6*m)) return lookup(p,n,m);
   if (cmd==13 && bytes==8*(H+n)) {
     unsigned kept=0;
@@ -212,7 +266,7 @@ bool dispatch(double* p,unsigned bytes,unsigned cmd,unsigned n,unsigned m) {
   }
   if (cmd==9 && bytes==8*(H+n*Update)) return gather(p,n);
   if (cmd==10 && n<=8192 && m<=16384 && bytes==8*(H+n*Place+m*Fn)) return merge(p,n,m);
-  if (cmd==11 && bytes==8*(H+n*Site+m)) return sites(p,n,m);
+  if ((cmd==11 || cmd==18) && bytes==8*(H+n*Site+m)) return sites(p,n,m,cmd==18);
   return false;
 }
 }  // namespace location

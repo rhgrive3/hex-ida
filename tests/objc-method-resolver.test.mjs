@@ -214,3 +214,114 @@ describe('objc-method-resolver', () => {
     assert.equal(({}).polluted, undefined);
   });
 });
+
+it('REG-OBJC-RANGE: native demand paging spans file offsets over 4 GiB, page IDs over 2^32, and split names',async()=>{
+  const { RangeReader }=await import('../js/bytesource/range-reader.js');
+  const { resolveStrippedObjcMethodsFromReader }=await import('../js/analysis/apple/objc-method-resolver.js');
+  const base=0x100000000n, data=base+0x20000n, text=base+0x1000n;
+  const offset=2**47, bytes=new Uint8Array(65536), dv=new DataView(bytes.buffer);
+  dv.setBigUint64(0,data+0x100n,true);
+  dv.setBigUint64(0x120,data+0x200n,true);
+  dv.setBigUint64(0x218,data+0x3ffbn,true);
+  dv.setBigUint64(0x220,data+0x5000n,true);
+  dv.setUint32(0x5000,24,true);
+  dv.setUint32(0x5004,1,true);
+  dv.setBigUint64(0x5008,data+0x7ffdn,true);
+  dv.setBigUint64(0x5018,text,true);
+  writeCString(bytes,0x3ffb,'RangeOwner');
+  writeCString(bytes,0x7ffd,'doIt:');
+  const reader=new RangeReader({size:offset+bytes.length,async readRaw(start,length) {
+    assert.ok(start>=offset);
+    return bytes.slice(start-offset,start-offset+length);
+  }});
+  const input={reader,imageBase:base,textLo:text,textHi:text+128n,sections:[
+    {name:'__objc_classlist',addr:base+0x4000n,offset,size:8},
+    {name:'__data',addr:data,offset,size:bytes.length},
+  ]};
+  const manual=await resolveStrippedObjcMethodsFromReader(input);
+  const before=getWasmCallCount('auto_objc');
+  const native=await resolveStrippedObjcMethodsFromReader({...input,autoWasm:true});
+  assert.ok(getWasmCallCount('auto_objc')>=before+4);
+  assert.deepEqual(native.classes,manual.classes);
+  assert.equal(native.methodsByIMP.get(text).selector,'doIt:');
+  assert.equal(native.methodsByIMP.get(text).className,'RangeOwner');
+  assert.equal(native.stats.packedBytes,0);
+  const signal=AbortSignal.abort();
+  await assert.rejects(resolveStrippedObjcMethodsFromReader({...input,autoWasm:true,signal}),{reason:'aborted'});
+  const limited=await resolveStrippedObjcMethodsFromReader({...input,autoWasm:true,maxTotalListEntries:1});
+  assert.equal(limited.truncated,true);
+  assert.equal(limited.methodsByIMP.size,0);
+  const previous=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    await assert.rejects(resolveStrippedObjcMethodsFromReader({...input,autoWasm:true}),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (previous==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=previous;
+  }
+});
+
+function repeatedClassList(count, repeats) {
+  const page = 16384, imageBase = 0x100000000n;
+  const bytes = new Uint8Array((count + 1) * page), dv = new DataView(bytes.buffer);
+  for (let i = 0; i < count; ++i) {
+    const off = (i + 1) * page, cls = imageBase + BigInt(off);
+    for (let j = 0; j < repeats; ++j) dv.setBigUint64(8 * (j * count + i), cls, true);
+    dv.setBigUint64(off + 32, cls + 64n, true);
+    dv.setBigUint64(off + 64 + 24, cls + 128n, true);
+    writeCString(bytes, off + 128, 'Owner' + i);
+  }
+  const input = { imageBase, textLo:imageBase, textHi:imageBase + 256n, sections:[
+    {name:'__objc_classlist',addr:imageBase,offset:0,size:8 * count * repeats},
+    {name:'__data',addr:imageBase + BigInt(page),offset:page,size:page * count},
+  ] };
+  return { page, input, bytes };
+}
+
+it('REG-OBJC-RESIDENT: copy each demanded page once per lease across logical slot churn', async () => {
+  const { RangeReader } = await import('../js/bytesource/range-reader.js');
+  const { resolveStrippedObjcMethodsFromReader } = await import('../js/analysis/apple/objc-method-resolver.js');
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const { memory } = getHexEngineExports();
+  const count = 40, repeats = 4;
+  const { page, input, bytes } = repeatedClassList(count, repeats);
+  const reader = RangeReader.fromBytes(bytes);
+  let copies = 0;
+  const typedArrays = Object.getPrototypeOf(Uint8Array.prototype);
+  const original = typedArrays.set;
+  typedArrays.set = function (source, offset) {
+    if (this.buffer === memory.buffer && source.byteLength === page) ++copies;
+    return original.call(this, source, offset);
+  };
+  try {
+    const native = await resolveStrippedObjcMethodsFromReader({...input,reader,autoWasm:true});
+    assert.deepEqual(native.classes.map(c => c.className), Array.from({length:count}, (_, i) => 'Owner' + i));
+    assert.equal(native.stats.classListCount, count * repeats);
+    assert.equal(reader.stats().reads, count + 1);
+    // During warmup each lease needs only the list and its current class.
+    // All four passes then fit in the final lease, even with 32 logical slots.
+    assert.ok(copies >= count + 1 && copies <= 3 * (count + 1), 'reader page copies: ' + copies);
+    copies = 0;
+    const direct = autoObjc({...input,bytes});
+    assert.deepEqual(direct.classes,native.classes);
+    assert.equal(copies, count + 1);
+  } finally {
+    typedArrays.set = original;
+  }
+});
+
+it('REG-OBJC-RESIDENT: eviction beyond 448 slots preserves output and reader budgets', async () => {
+  const { RangeReader } = await import('../js/bytesource/range-reader.js');
+  const { WorkBudget } = await import('../js/platform/work-budget.js');
+  const { resolveStrippedObjcMethodsFromReader } = await import('../js/analysis/apple/objc-method-resolver.js');
+  const { input, bytes } = repeatedClassList(450, 2);
+  const reader = RangeReader.fromBytes(bytes);
+  const options = {...input, reader, autoWasm:true};
+  await assert.rejects(resolveStrippedObjcMethodsFromReader({...options, budget:new WorkBudget({units:2})}),
+    {reason:'budget-exhausted'});
+  const budget = new WorkBudget({units:451});
+  const result = await resolveStrippedObjcMethodsFromReader({...options, budget});
+  assert.equal(budget.used, 451);
+  assert.equal(result.classes.length, 450);
+  assert.deepEqual(result.classes, autoObjc({...input,bytes}).classes);
+});

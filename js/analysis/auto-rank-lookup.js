@@ -18,6 +18,7 @@ function role(index) {
 // an address or newly supplied spelling still goes to the same native engine.
 export function automaticLookups(dictionary) {
   const tables = new Map();
+  const investigation = Object.freeze({});
   function load(mode, values) {
     if (!tables.has(mode)) tables.set(mode, new Map());
     const table = tables.get(mode);
@@ -29,7 +30,11 @@ export function automaticLookups(dictionary) {
     }
     if (texts.length) {
       const rows = scanLexicon(dictionary, texts, mode);
-      for (const row of rows) table.get(texts[row.index])[row.id] = row;
+      for (const row of rows) {
+        const hits = table.get(texts[row.index]);
+        hits[row.id] = row;
+        if (mode === 15) hits.mask = row.flags;
+      }
     }
     return table;
   }
@@ -38,7 +43,8 @@ export function automaticLookups(dictionary) {
     const i = GOALS.findIndex(g => g.id === goal.id);
     const want = TARGETS.indexOf(fieldVocab(goal.id)?.type);
     const roles = new Map();
-    const row = (mode, text, id = i) => load(mode, [text]).get(text)?.[id];
+    const row = (mode, text, id = i) =>
+      (tables.get(mode)?.get(text) || load(mode, [text]).get(text))?.[id];
     function match(mode, text) {
       const hit = row(mode, text);
       return hit ? {score:hit.score, term:hit.term} : null;
@@ -68,6 +74,9 @@ export function automaticLookups(dictionary) {
     }
     return {
       text:text => match(2,text), name:name => match(15,name), field, describe, symbol, type, want,
+      investigation, column:i+1,
+      fieldMasks:text => tables.get(14)?.get(text)?.[31],
+      selectorMask:text => tables.get(15)?.get(text)?.mask || 0,
       scope:text => row(16,text)?.flags || 0,
       preload(names, selectors, members) {
         load(2,names);

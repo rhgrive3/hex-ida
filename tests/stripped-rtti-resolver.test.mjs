@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
+import { reindexSlots, projectSlots } from '../js/analysis/cxx/auto-rtti-wasm.js';
 
 import {
   resolveStrippedCxxRtti,
@@ -324,7 +326,7 @@ describe('stripped-rtti-resolver (Track T1)', () => {
     // Beta vtable uses absolute encoding for the same fnShared
     dv.setBigUint64(constOff + 0x240, fnShared, true);
 
-    const res = resolveStrippedCxxRtti({
+    const options = {
       vtables: [
         { vtableOff: 0x200, va: constVa + 0x200n, entryCount: 2, offsetToTop: 0, hasRtti: true, rttiVa: tiAlpha, encoding: 'chained_offset' },
         { vtableOff: 0x240, va: constVa + 0x240n, entryCount: 1, offsetToTop: 0, hasRtti: true, rttiVa: tiBeta, encoding: 'absolute' },
@@ -341,7 +343,22 @@ describe('stripped-rtti-resolver (Track T1)', () => {
       textLo,
       textHi,
       pointerFormat: 6,
-    });
+    };
+
+    const before=getWasmCallCount('auto_rtti_projection');
+    const res=resolveStrippedCxxRtti(options);
+    const projected=resolveStrippedCxxRtti({...options,autoWasm:true});
+    assert.ok(getWasmCallCount('auto_rtti_projection')>before);
+    assert.deepEqual([...projected.byFunction.keys()],[...res.byFunction.keys()]);
+    assert.deepEqual([...projected.byFunction],[...res.byFunction]);
+    assert.deepEqual(projected.classes.map(c=>c.methods),res.classes.map(c=>c.methods));
+    const link=projected.byFunction.get(fnOnlyA);
+    assert.equal(projected.byFunction.delete(fnOnlyA),true);
+    assert.equal(projected.byFunction.has(fnOnlyA),false);
+    projected.byFunction.set(fnOnlyA,link);
+    assert.equal(projected.byFunction.get(fnOnlyA),link);
+    projected.byFunction.clear();
+    assert.equal(projected.byFunction.size,0);
 
     // Mixed encoding duplicate fnShared must be merged as ICF-shared across Alpha and Beta
     assert.equal(res.byFunction.size, 2);
@@ -366,4 +383,60 @@ describe('stripped-rtti-resolver (Track T1)', () => {
     assert.equal(res.byFunction.size, 0);
     assert.equal(res.byFunction.has(fnShared), false);
   });
+});
+
+
+it('REG-RTTI-PROJECTION: collision chains survive native rehash and retain original head positions',()=>{
+  const oldKeys=Int32Array.of(0,4,36,0), oldHeads=Int32Array.of(0,83,91,0);
+  const keys=new Int32Array(8), heads=new Int32Array(8);
+  reindexSlots(oldKeys,oldHeads,keys,heads,2);
+  const base=0x8100000000000000n;
+  const slots=projectSlots(keys,base,base,base+64n);
+  assert.equal(slots.size,2);
+  assert.equal(heads[slots.get(base+4n)],83);
+  assert.equal(heads[slots.get(base+36n)],91);
+  assert.throws(()=>projectSlots(keys,base,base,base+36n),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>reindexSlots(oldKeys,oldHeads,keys,heads,3),{code:'AUTO_WASM_REQUIRED'});
+});
+
+it('REG-RTTI-SLOT-PLAN: native section and boundary decisions preserve unaligned and duplicate markers',()=>{
+  const base=0x8020000000000001n, table=base+128n;
+  const bytes=new Uint8Array(256), view=new DataView(bytes.buffer);
+  writeCString(bytes,0,'3Box');
+  view.setBigUint64(40,base,true);
+  for(let i=0;i<6;++i) view.setBigUint64(128+8*i,0x4000n+BigInt(i*4),true);
+  const options={
+    sections:[{va:base+240n,bytes:new Uint8Array(8)},{va:base,bytes:new Uint8Array(256)},{va:base,bytes}],
+    vtables:[
+      {va:table,entryCount:2,hasRtti:true,rttiVa:base+32n},
+      {rttiVa:table+8n}, {rttiVa:table+20n}, {rttiVa:table+32n},
+      {va:table+40n,hasRtti:true}, {va:table+40n,hasRtti:true},
+    ],
+    textLo:0x4000n,textHi:0x4100n,stripPac:false,
+  };
+  const before=getWasmCallCount('auto_rtti_slot_plan');
+  const expected=resolveStrippedCxxRtti(options);
+  const result=resolveStrippedCxxRtti({...options,autoWasm:true});
+  assert.deepEqual([...result.byFunction.keys()],[0x4000n,0x4004n,0x4008n]);
+  assert.deepEqual([...result.byFunction],[...expected.byFunction]);
+  assert.equal(getWasmCallCount('auto_rtti_slot_plan'),before+1);
+  assert.throws(()=>resolveStrippedCxxRtti({...options,autoWasm:true,
+    vtables:[...options.vtables,{rttiVa:(1n<<64n)+table+16n}]}),{code:'AUTO_WASM_REQUIRED'});
+});
+
+it('REG-RTTI-SLOT-PLAN: later pages can shorten relative32 scans without cutting guaranteed slots',async()=>{
+  const {planSlots}=await import('../js/analysis/cxx/auto-rtti-wasm.js');
+  const table=0x2000n;
+  const tables=new Array(196609);
+  tables[0]={va:table,hasRtti:true,rttiVa:0x1000n,entryCount:1,encoding:'relative32'};
+  tables[1]={...tables[0],encoding:'absolute'};
+  tables[2]={...tables[0],entryCount:10};
+  tables[3]={rttiVa:table+24n};
+  tables[196608]={rttiVa:table+12n};
+  const result=planSlots([],tables,v=>v.va,v=>v,Number,8,0,8,false,0n,new Set());
+  assert.equal(result[0].limit,3);
+  assert.equal(result[1].limit,3);
+  assert.equal(result[2].limit,8);
+  assert.equal(result[2].truncated,true);
+  assert.equal(result[2].minimum,8);
 });

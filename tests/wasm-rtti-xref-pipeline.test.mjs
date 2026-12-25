@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { linkWasmStructuralHints } from '../js/analysis/wasm-xref-linker.js';
 import { runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
+import { slotReader } from '../js/analysis/cxx/auto-rtti-wasm.js';
 import { autoAnalyze } from '../js/auto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -349,4 +350,63 @@ test('7. autoAnalyze respects cancellation before WASM/RTTI phase', async () => 
 
   assert.ok(report.notes.includes('cancelled'));
   assert.equal(report.wasmAnalysis, null);
+});
+
+test('REG-RTTI-FIRST-BOUNDARY: snapshot only through the first header beyond guaranteed slots', () => {
+  const image = 0x100000000n, table = image + 0x3000n;
+  const section = { dv: new DataView(new ArrayBuffer(64)) };
+  for (const fast of [false, true]) {
+    for (let i = 0; i < 8; ++i)
+      section.dv.setBigUint64(8 * i, (fast ? 0n : image) + 0x1000n + BigInt(i * 4), true);
+    const reads = [];
+    const headers = { has(va) {
+      const index = Number(BigInt(va) - table) / 8;
+      reads.push(index);
+      return index === 0 || index === 2 || index === 5;
+    } };
+    const read = slotReader([], headers, new Set(), headers, new Set(), image,
+      image + 0x1000n, image + 0x2000n, null, false, 1024);
+    const slots = read(section, 0, 64, table, 1, 8, fast ? 'chained_offset' : 'absolute', fast);
+    assert.equal(slots.length, 8);
+    assert.deepEqual(reads, fast ? [1, 2] : [1, 1, 2]);
+    assert.equal(slots[6], 1);
+  }
+});
+
+test('REG-RTTI-RANGE-PLAN: nested ranges respect both scan limits and retain sorted source indices', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const { resolveVtableRefOwners } = await import('../js/analysis/cxx/vtable-ref-resolver.js');
+  const { getWasmCallCount } = await import('../js/core/wasm-telemetry.js');
+  const engine = getHexEngineExports(), size = 32 * 4;
+  const ptr = engine.hex_engine_scratch_alloc(size);
+  const length = 256 * 1024, textVa = 0x100000000n;
+  const functions = [
+    { start: textVa + 4096n, end: textVa + 167936n },
+    { start: textVa, end: textVa + 163840n },
+    { start: textVa + 4096n, end: textVa + 8192n },
+    { start: textVa + 8192n, end: textVa + 12288n },
+  ];
+  try {
+    const nums = new Float64Array(engine.memory.buffer, ptr, 12);
+    const data = new Uint32Array(engine.memory.buffer, ptr, 32);
+    data.fill(0);
+    functions.forEach(({ start, end }, i) => {
+      nums[3 * i] = Number(start);
+      nums[3 * i + 1] = Number(end);
+    });
+    assert.equal(engine.hex_auto_vtable_ranges(ptr, size - 4, 4, Number(textVa), length, 2), -1);
+    assert.equal(engine.hex_auto_vtable_ranges(ptr, size, 4, Number(textVa), length, 2), 0x40000003);
+    assert.deepEqual([...data.slice(24, 27)], [1, 0, 3]);
+    assert.equal(data[28], 2);
+    assert.deepEqual([...data.slice(0, 6)], [0, 163840, 0, 163840, 4096, 8192]);
+    assert.deepEqual([...data.slice(6, 14)], [1, 0, 163840, 40960, 3, 4096, 167936, 41984]);
+  } finally { engine.hex_engine_scratch_reset(); }
+  const codeBytes = new Uint8Array(length), dv = new DataView(codeBytes.buffer);
+  dv.setUint32(8192, 0x90000008, true);
+  dv.setUint32(8196, 0x91040109, true);
+  const cxxRtti = { classes: [{ className: 'Box', vtableVas: [textVa + 8448n] }], byFunction: new Map() };
+  const before = getWasmCallCount('auto_vtable_refs');
+  const result = resolveVtableRefOwners({ autoWasm: true, textVa, codeBytes, functions, cxxRtti });
+  assert.equal(getWasmCallCount('auto_vtable_refs') - before, 2);
+  assert.deepEqual([...result.addedByFunction.keys()], [textVa, textVa + 4096n, textVa + 8192n]);
 });

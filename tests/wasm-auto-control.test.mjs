@@ -174,3 +174,28 @@ test('API edges preserve first occurrence per caller and cap across WASM pages',
   assert.deepEqual(byFn.get(callFrom[0]),['api1','api2',...Array.from({length:14},(_,i)=>'api'+(4+i))]);
   assert.deepEqual(apiEdges(program,{nameAt:va=>'api'+va,isFunctionStart:va=>va===0n||va===3n}),byFn);
 });
+
+test('REG-API-BLOCK: native symbol joins respect duplicate precedence, kind and overrides',async()=>{
+  const {apiEdges}=await import('../js/analysis/auto-control-wasm.js');
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const max=0xffffffffffffffffn;
+  const sym=new SymbolIndex({funcs:BigUint64Array.of(8n,32n),addrs:BigUint64Array.of(0n,0n,1n,max),
+    names:['old','first','hidden','last'],kinds:Uint8Array.of(1,2,0,1)});
+  const p=new ProgramIndex({callFrom:BigUint64Array.of(8n,9n,8n,8n,8n),
+    callTo:BigUint64Array.of(max,0n,1n,3n,max)},sym);
+  const {program,symbols}=autoIndices(p,sym);
+  const before=getWasmCallCount('auto_structure.41');
+  assert.deepEqual(apiEdges(program,symbols),new Map([[8n,['last','first']]]));
+  assert.equal(getWasmCallCount('auto_structure.41')-before,1);
+  sym.renames.set('0','custom');
+  assert.deepEqual(apiEdges(program,symbols),new Map([[8n,['last']]]));
+  sym.renames.clear();
+  sym.addrs=BigUint64Array.of(max,1n,0n,0n);
+  assert.deepEqual(apiEdges(program,symbols),new Map([[8n,['old','last','first']]]));
+  symbols.exact=()=>({kind:1,name:'provider'});
+  assert.deepEqual(apiEdges(program,symbols),new Map([[8n,['provider']]]));
+  assert.equal(getWasmCallCount('auto_structure.41')-before,1);
+});

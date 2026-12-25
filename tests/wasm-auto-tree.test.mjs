@@ -4,6 +4,7 @@ import { buildVirtualFolderTree, splitCppSegments, splitSwiftSegments } from '..
 import { buildSemanticNames } from '../js/analysis/semantic-namer.js';
 import { normalizeUnifiedMetadata } from '../js/analysis/apple/unified-metadata-normalizer.js';
 import { autoTree } from '../js/analysis/auto-tree-wasm.js';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 
 const wasm = { autoWasm: true, autoTree };
@@ -66,6 +67,74 @@ test('WASM roles, module conflict, helper votes, duplicate calls and the 64-func
   checkTree({ ...input, maxNodes: 4 });
 });
 
+test('REG-AUTO-CSR-WAVE: count distinct callers across blocks and publish complete hops in node order', () => {
+  const nodes = BigUint64Array.from({ length: 32775 }, (_, i) => base + 64n * BigInt(i));
+  const byFunction = new Map([[nodes[0], { primaryOwner: 'Game::Player' }]]);
+  const src = [], dst = [];
+  function edge(u, v) { src.push(u); dst.push(v); }
+  for (let i = 0; i < 16; ++i) {
+    edge(i, 32767);
+    edge(i, 32768);
+  }
+  while (src.length < 98304) edge(0, 32768);
+  edge(0, 32767); // duplicate across blocks
+  edge(16, 32768); // one too many, even without a folder
+  edge(32767, 32769);
+  edge(32769, 32770); // a third hop is not eligible
+  edge(32769, 32769);
+  edge(0xffffffff, 32767);
+  edge(0, 0xffffffff);
+  const callgraph = { nodes, edgeSrc: Uint32Array.from(src), edgeDst: Uint32Array.from(dst) };
+  const input = { functions: nodes, callgraph, cxxRtti: { byFunction } };
+  const before = getWasmCallCount('auto_tree.20');
+  const tree = checkTree(input);
+  assert.equal(getWasmCallCount('auto_tree.20') - before, 8);
+  assert.equal(tree.functionToFolderId.get(nodes[32767]), 'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[32768]), 'Unclassified');
+  assert.equal(tree.functionToFolderId.get(nodes[32769]), 'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[32770]), 'Unclassified');
+  checkTree({ ...input, maxNodes: 3 });
+  checkTree({ ...input, callgraph: { nodes, edgeSrc: Uint32Array.of(0), edgeDst: new Uint32Array() } });
+  checkTree({ ...input, callgraph: { nodes, edgeSrc: Uint32Array.of(0), edgeDst: Uint32Array.of(20, 21) } });
+});
+
+test('REG-AUTO-CSR-WAVE: four of five resolved votes suffice and three of four do not', () => {
+  const nodes = BigUint64Array.from({ length: 32 }, (_, i) => base + 64n * BigInt(i));
+  const byFunction = new Map(Array.from(nodes.slice(0, 5), (va, i) =>
+    [va, { primaryOwner: i === 4 ? 'Scene::World' : 'Game::Hero' }]));
+  const callgraph = {
+    nodes,
+    edgeSrc: Uint32Array.of(0, 1, 2, 3, 4, 4, 0, 1, 2, 4, 12, 13, 14),
+    edgeDst: Uint32Array.of(12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 15, 15, 15),
+  };
+  const input = { functions: nodes, callgraph, cxxRtti: { byFunction } };
+  const tree = checkTree(input);
+  assert.equal(tree.functionToFolderId.get(nodes[12]), 'Game/Hero/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[13]), 'Unclassified');
+  assert.equal(tree.functionToFolderId.get(nodes[15]), 'Game/Hero/helpers');
+  checkTree({ ...input, maxNodes: 5 });
+});
+
+test('REG-AUTO-CSR-WAVE: malformed continuations cannot read beyond a scratch lease', () => {
+  const ex = getHexEngineExports(), bytes = 22 * 4;
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const row = new Uint32Array(ex.memory.buffer, ptr, 22);
+    row.fill(0);
+    row[1] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 3), 0);
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 20, 1, 1, 3), -1);
+    row[3] = 18;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 2), -1);
+    row[3] = 1;
+    row[4] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 2), -1);
+    row[1] = 0xffffffff;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 3), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 4194308, 20, 1, 1, 3), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
 test('WASM semantic cards preserve source precedence, class pools, confidence and both action slots', () => {
   const owners = ['Game::Coin::Manager', 'App::UI::ShopDialog', 'A::Net::Wolf', 'A::Global', 'Core::System',
     'Crypto::Value<int>', 'X::PlayerDB', 'Game::Quest', 'お金', 'Session.Auth.Login', 'C::Item::Data'];
@@ -88,15 +157,18 @@ test('WASM semantic cards preserve source precedence, class pools, confidence an
   const data = { functions, textVa: base, cxxRtti: { byFunction }, stringsByFunc, apisByFunc,
     callgraph: { nodes: functions.map(x => x.start), edgeSrc: sources, edgeDst: destinations },
     xrefLinks: { byFunction: xrefs }, rmw: { hits } };
+  const masks = getWasmCallCount('auto_tree.23'), folders = getWasmCallCount('auto_tree.24');
   const virtualTree = checkTree(data);
   for (const maxFunctions of [10, 200, 500, 1000]) checkNames({ ...data, virtualTree, maxFunctions });
   checkNames({ ...data, virtualTree: null, rmw: null });
+  assert.ok(getWasmCallCount('auto_tree.23') > masks);
+  assert.ok(getWasmCallCount('auto_tree.24') > folders);
 });
 
 test('WASM tree rejects malformed records and cannot run automatically in JS mode', () => {
   const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
   try {
-    for (let op = 1; op <= 19; ++op) {
+    for (let op = 1; op <= 24; ++op) {
       assert.equal(ex.hex_auto_tree(ptr, 4, op, 0xffffffff, 0xffffffff, 0), -1);
       assert.equal(ex.hex_auto_tree(ptr + 1, 16, op, 0, 0, 0), -1);
     }
@@ -257,5 +329,386 @@ test('WASM tree merges UTF-16 names across windows and compacts only shared owne
   } finally {
     if (saved == null) delete globalThis.HEX_ENGINE;
     else globalThis.HEX_ENGINE = saved;
+  }
+});
+
+test('REG-AUTO-CSR-OWNERS: full index preserves first accepted edge, cap, aliases and order across packets', () => {
+  const nodes = BigUint64Array.from({ length: 262144 }, (_, i) => base + BigInt(i));
+  const edgeSrc = new Uint32Array(65540), edgeDst = new Uint32Array(65540);
+  const byFunction = new Map(Array.from(nodes.slice(0, 10), (va, i) => [va, { primaryOwner: 'Owner' + i }]));
+  const input = { cxxRtti: { byFunction }, callgraph: { nodes, edgeSrc, edgeDst }, maxFunctions: 3 };
+  edgeSrc.fill(11, 0, 32);
+  edgeDst.fill(13, 0, 32); // the next named edge is too late
+  edgeSrc[32] = 0xffffffff;
+  edgeDst[33] = 0xffffffff;
+  edgeDst[34] = 13;
+  edgeDst[35] = 262143;
+  edgeDst[36] = 12;
+  for (let i = 0; i < 10; ++i) {
+    edgeSrc[65530 + i] = i;
+    edgeDst[65530 + i] = 262143;
+  }
+  const before = getWasmCallCount('auto_tree.21');
+  const actual = checkNames(input);
+  assert.ok(getWasmCallCount('auto_tree.21') >= before + 16);
+  assert.deepEqual([...actual.byFunction.keys()], [nodes[262143], nodes[12], nodes[0]]);
+  assert.deepEqual(actual.byFunction.get(nodes[262143]).evidence.callerOwners,
+    Array.from({ length: 8 }, (_, i) => 'Owner' + i));
+  nodes[262143] = nodes[12];
+  const aliased = buildSemanticNames({ ...input, ...wasm });
+  assert.deepEqual([...aliased.byFunction.keys()], [nodes[12], nodes[0], nodes[1]]);
+  assert.deepEqual(aliased.byFunction.get(nodes[12]).evidence.callerOwners,
+    actual.byFunction.get(base + 262143n).evidence.callerOwners);
+});
+
+test('REG-AUTO-TREE-EVIDENCE: direct and namespace-only sibling markers preserve stable type order', () => {
+  const byFunction = new Map([base, base + 1n].map(va => [va, { primaryOwner: 'Game::Box' }]));
+  const stringsByFunc = new Map([[base, ['AES', 'Crypto::Own']], [base + 1n, ['AES', 'Crypto::Other SHA-512']]]);
+  const apisByFunc = new Map([[base, ['fwrite', 'CC_SHA256']]]);
+  const cryptoHints = [{ fnVa: base, type: 'hint' }, { fnVa: base, type: 'AES' }];
+  const before = getWasmCallCount('auto_tree.41');
+  const actual = checkNames({ cxxRtti: { byFunction }, stringsByFunc, apisByFunc, cryptoHints });
+  assert.ok(getWasmCallCount('auto_tree.41') > before);
+  const { evidence } = actual.byFunction.get(base);
+  assert.deepEqual(evidence.siblingStrings, ['Crypto::Other SHA-512']);
+  assert.deepEqual(evidence.cryptoTypes, ['hint', 'AES', 'Crypto::Own', 'SHA-256', 'Crypto::Other']);
+  assert.equal(evidence.writesGlobalSingleton, true);
+});
+
+test('REG-AUTO-TREE-EVIDENCE: reject forged caller counts and marker spans', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 64);
+    data.fill(0);
+    data.set([1, 0, 1, 3, 4, 32, 9], 0);
+    data.set([0, 1], 15);
+    assert.equal(ex.hex_auto_tree(ptr, 72, 21, 2, 1, 1), -1);
+    data[6] = 8;
+    assert.equal(ex.hex_auto_tree(ptr, 68, 21, 2, 1, 1), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 72, 21, 2, 1, 1), 0);
+    data.fill(0);
+    data[1] = 1;
+    data[33] = 2;
+    assert.equal(ex.hex_auto_tree(ptr, 148, 22, 1, 5, 0), -1);
+    data[33] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, 148, 22, 1, 5, 0), 0);
+    data[0] = 0xffffffff;
+    assert.equal(ex.hex_auto_tree(ptr, 148, 22, 1, 5, 0), -1);
+    data.set([1, 0, 31, 0, 31]);
+    assert.equal(ex.hex_auto_tree(ptr, 20, 23, 1, 2, 0), 0);
+    assert.equal(data[0], 0x80000001);
+    data[2] = 32;
+    assert.equal(ex.hex_auto_tree(ptr, 20, 23, 1, 2, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 20, 24, 3, 0, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-STREAM: native key tables preserve precedence, duplicates, limits and lazy tail across leases', () => {
+  const before = getWasmCallCount('auto_tree.25');
+  const functions = BigUint64Array.from({ length: 131090 }, (_, i) => base + BigInt(i));
+  functions[65535] = functions[0];
+  functions[131073] = functions[65534];
+  functions[131074] = 0n;
+  functions[131075] = 0xffffffffffffffffn;
+  functions[131076] = 0n;
+  functions[131077] = 0xffffffffffffffffn;
+  const lazy = [0n, base, 0n, base + 3n];
+  const virtualTree = {
+    nodes: new Map([['Unclassified', { id: 'Unclassified', source: 'unclassified', functionAddrs: lazy }]]),
+    functionToFolderId: new Map(lazy.map(va => [va, 'Unclassified'])),
+  };
+  const result = buildSemanticNames({ ...wasm, functions, virtualTree, maxFunctions: 131078,
+    stringsByFunc: new Map([[base, [' a ', 'a', { value: 'b' }]]]) });
+  assert.ok(getWasmCallCount('auto_tree.25') > before);
+  assert.equal(result.byFunction.size, 131078);
+  assert.deepEqual(result.byFunction.get(base).evidence.ownStrings, ['a', 'b']);
+  assert.deepEqual(result.byFunction._unclassifiedAddrs, [0n, base + 3n]);
+  assert.equal(result.byFunction.has(0xffffffffffffffffn), true);
+  assert.equal(result.byFunction.has(functions[131081]), true);
+  assert.equal(result.byFunction.has(functions[131082]), false);
+});
+
+test('REG-TREE-STREAM: use native metadata, alias, locality, evidence and interval joins in automatic builds', () => {
+  const ops = [25, 26, 27, 28, 29, 30, 31, 32];
+  const before = ops.map(id => getWasmCallCount('auto_tree.' + id));
+  const byFunction = new Map([[base, { primaryOwner: 'A::2_word', slotIndex: 0 }],
+    [base + 8n, { primaryOwner: 'A::2_word', slotIndex: 1 }]]);
+  byFunction._forEachPrimaryDetailed = visit => {
+    for (const [va, link] of byFunction)
+      visit(va, link.primaryOwner, 0n, link.slotIndex, false, [], false);
+  };
+  const cxxRtti = { byFunction };
+  const unifiedMetadata = normalizeUnifiedMetadata({ ...wasm, cxxRtti });
+  const functions = [{ start: base + 8n }, { start: base }, { start: base + 4n }, { start: base, size: 4n }];
+  const data = { functions, cxxRtti, unifiedMetadata, textVa: base, rmw: [{ loadOff: 2 }],
+    stringsByFunc: new Map([[base, [' A ', 'A']]]) };
+  const virtualTree = checkTree(data);
+  assert.equal(virtualTree.functionToFolderId.get(base + 4n), 'A/2_word');
+  const names = checkNames({ ...data, virtualTree });
+  assert.equal(names.byFunction.get(base).slotIndex, 0);
+  ops.forEach((id, i) => assert.ok(getWasmCallCount('auto_tree.' + id) > before[i], 'missing op ' + id));
+  const failed = Object.assign(new Error('stopped'), { code: 'AUTO_WASM_REQUIRED' });
+  const provider = { functionList() { throw failed; } };
+  for (const build of [buildSemanticNames, buildVirtualFolderTree])
+    assert.throws(() => build({ ...wasm, functions: provider }), error => error === failed);
+});
+
+test('REG-TREE-STREAM: reject truncated packets, invalid occupancy and cyclic folder parents', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 64);
+    for (let op = 25; op <= 32; ++op)
+      assert.equal(ex.hex_auto_tree(ptr, 4, op, 1, 1, 0), -1);
+    data.fill(0);
+    data.set([2, 0, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 25, 1, 2, 0), -1);
+    data.fill(0);
+    data[3] = data[19] = data[20] = data[21] = 1;
+    data[26] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, 112, 31, 3, 2, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-TAIL: the default last interval includes UINT64_MAX only on overflow', () => {
+  const top = 0xffffffffffffffffn;
+  for (const [start, end, includesTop] of [
+    [top - 4096n, null, false],
+    [top - 4095n, null, true],
+    [top - 8n, null, true],
+    [top - 8n, top, false],
+  ]) {
+    const data = { functions: [{ start, end }], textVa: start, rmw: [{ loadOff: top - start }] };
+    const card = checkNames(data).byFunction.get(start);
+    assert.equal(card.evidence.writesGlobalSingleton, includesTop);
+    assert.equal(autoTree.intervals([{ va: start, end }])[0].end, includesTop ? 0n : top);
+  }
+});
+
+test('REG-TREE-PAGES: a tiny symbol lookup across two address tables uses one lease', () => {
+  const addrs = BigUint64Array.from({ length: 131082 }, (_, i) => base + BigInt(i));
+  const names = new Array(addrs.length).fill('other');
+  names[3] = 'first';
+  names[131077] = 'duplicate';
+  addrs[131077] = addrs[3];
+  names[131078] = 'tail';
+  const funcs = BigUint64Array.of(addrs[131078], addrs[3], addrs[9]);
+  const before = getWasmCallCount('auto_tree.25');
+  const result = [];
+  autoTree.unified().symbolNames(funcs, addrs, names, new Map(), funcs.length,
+    (va, label) => result.push([va, label]));
+  assert.deepEqual(result, [[funcs[0], 'tail'], [funcs[1], 'first'], [funcs[2], 'other']]);
+  // Three insert batches and one lookup, independent of table page count.
+  assert.equal(getWasmCallCount('auto_tree.25') - before, 4);
+});
+
+test('REG-TREE-RESIDENT: native table pages and their final short probes share one lease per join', () => {
+  const keys = Array.from({ length: 131075 }, (_, i) => base + BigInt(i));
+  keys[131073] = keys[0];
+  const missing = [0n, 0xffffffffffffffffn];
+  const before = getWasmCallCount('auto_tree.25');
+  const unclassified = autoTree.place({
+    addrSet: [...missing, ...keys, ...missing], stringsMap: new Map(), apisMap: new Map(), generic: new Set(),
+    state: { allNodes: [
+      { id: 'root', kind: 'root', functionAddrs: [] },
+      { id: 'a', kind: 'class', functionAddrs: keys },
+    ] },
+  });
+  assert.deepEqual(unclassified, missing);
+  assert.equal(getWasmCallCount('auto_tree.25') - before, 2);
+});
+
+test('REG-TREE-RESIDENT: individually valid text records cannot overrun a combined packet', () => {
+  const labels = ['a'.repeat(160000), 'b'.repeat(600000) + '\ud800'];
+  const before = getWasmCallCount('auto_tree.1');
+  const list = autoTree.evidenceLists(new Map([[base, labels], [base + 1n, new Array(8193).fill(labels[0])]]));
+  assert.deepEqual(list.get(base), labels);
+  assert.deepEqual(list.get(base + 1n), [labels[0]]);
+  assert.equal(getWasmCallCount('auto_tree.1') - before, 2);
+  assert.throws(() => autoTree.split('X'.repeat(700000), 32), { code: 'AUTO_WASM_REQUIRED' });
+});
+
+test('REG-TREE-PATHS: plan nested, promoted, reserved and colliding paths in one batch', () => {
+  const labels = ['A/B', 'A::B', 'A', 'Unclassified', 'root', ...Array.from({ length: 1000 }, (_, i) => 'N::C' + i)];
+  const byFunction = new Map(labels.map((name, i) => [base + BigInt(i), { primaryOwner: name }]));
+  const before = getWasmCallCount('auto_tree.35'), splits = getWasmCallCount('auto_tree.1');
+  const result = checkTree({ cxxRtti: { byFunction } });
+  assert.equal(result.nodes.get('A').kind, 'class');
+  assert.equal(result.nodes.get('A/B#1').parentId, 'A');
+  assert.equal(getWasmCallCount('auto_tree.35') - before, 1);
+  assert.ok(getWasmCallCount('auto_tree.1') - splits < 10);
+  checkTree({ cxxRtti: { byFunction }, maxNodes: 6 });
+});
+
+test('REG-TREE-SUBJECT: join evidence with the API separator, retain subject and sibling precedence', () => {
+  const stringsByFunc = new Map([[base, ['ne']], [base + 1n, ['player_HP', 'save']], [base + 2n, ['coin']]]);
+  const apisByFunc = new Map([[base + 2n, ['ne']], [base + 3n, ['saveValue']]]);
+  const byFunction = new Map([[base + 1n, { primaryOwner: 'Game::Hero' }], [base + 4n, { primaryOwner: 'Game::Hero' }]]);
+  const ops = [41, 22, 33, 9], before = ops.map(id => getWasmCallCount('auto_tree.' + id));
+  checkNames({ stringsByFunc, apisByFunc, cxxRtti: { byFunction } });
+  assert.deepEqual(ops.map((id, i) => getWasmCallCount('auto_tree.' + id) - before[i]), [1, 0, 0, 0]);
+});
+
+test('REG-TREE-CARDS: unused pool entries do not exhaust the 240k matcher budget', () => {
+  const owner = 'Crypto::Actor', siblings = Array.from({ length: 12 }, (_, i) => 'item' + i);
+  const byFunction = new Map([base, base + 1n, base + 2n].map(va => [va, { primaryOwner: owner }]));
+  const stringsByFunc = new Map([[base, [owner]], [base + 1n, siblings],
+    [base + 2n, Array.from({ length: 4 }, (_, i) => 'x'.repeat(60000) + i)]]);
+  const actual = checkNames({ maxFunctions: 1, cxxRtti: { byFunction }, stringsByFunc });
+  assert.deepEqual(actual.byFunction.get(base).evidence.siblingStrings, siblings);
+});
+
+test('REG-TREE-CARDS: return only decisions and used handles, reject truncated or aliased expansion', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const rules = [0, 0, 0, 1, 97, 1, 0, 0, 1, 97]; // purpose and subject both match "a"
+    words.set([1, 0, 0, 0xffffffff, 0, 0]);
+    new Uint16Array(ex.memory.buffer, ptr + 24, 12).set([...rules, 1, 97]);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 33, 1, 10, 12), 0);
+    assert.deepEqual([...words.slice(3, 6)], [1, 1, 0]);
+
+    function packet(n, len) {
+      words.fill(0, 0, 4 + 16 * n);
+      for (let i = 0; i < n; ++i) {
+        words.set([1, 0, 0, 1], 4 + 16 * i);
+        words[4 + 16 * i + 13] = 0xffffffff;
+      }
+      // All rows share one label with marker handle 17.
+      words.set([10, 2, 1, 0, 0, 17, 10], 4 + 16 * n);
+      const text = new Uint16Array(ex.memory.buffer, ptr + 4 * (11 + 16 * n), 11 + len);
+      text.set([...rules, len]);
+      text.fill(97, 11);
+    }
+    packet(1, 1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 41, 1, 7, 11), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 512, 41, 1, 7, 12), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 41, 1, 7, 12), 0);
+    assert.deepEqual([...words.slice(0, 15)], [0, 1, 0, 15, 0, 1, 3, 0, 3, 0, 1, 0, 0, 1, 17]);
+    packet(4, 60000);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 41, 4, 7, 60011), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-GROUPS: normalize shared owner lists together without leaking labels between rows', () => {
+  const rows = Array.from({ length: 2048 }, (_, i) =>
+    ({ primaryOwner: ' A ', sharedOwners: [' A', 'B', 'A ', ' ', String(i)] }));
+  const native = autoTree.unified(), before = getWasmCallCount('auto_tree.34');
+  const refs = native.references(rows);
+  assert.deepEqual(refs[0].sharedOwners, ['0', 'A', 'B']);
+  assert.deepEqual(refs.at(-1).sharedOwners, ['2047', 'A', 'B']);
+  assert.equal(getWasmCallCount('auto_tree.34') - before, 1);
+});
+
+test('REG-TREE-GROUPS: reject forged dictionary, rank and hierarchy spans', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 64);
+    data.fill(0);
+    data[0] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, 256, 33, 1, 3, 3), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 34, 1, 0, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 34, 1, 1, 0), 0);
+    data.set([1, 3, 0, 0, 5, 1, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 35, 1, 2, 0), -1);
+    data[5] = 0;
+    assert.equal(ex.hex_auto_tree(ptr, 44, 35, 1, 2, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 48, 35, 1, 2, 0), 0);
+    assert.equal(ex.hex_auto_tree(ptr, 44, 36, 1, 0, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-SNAPSHOT: read a lazy RTTI projection once per build, honoring subsequent overrides', () => {
+  const byFunction = new Map([[base, { primaryOwner: ' A ', slotIndex: 2 }],
+    [base + 1n, { primaryOwner: 'B', slotIndex: 3 }]]);
+  byFunction._forEachPrimaryDetailed = visit => {
+    for (const [va, ref] of byFunction) visit(va, ref.primaryOwner, 0n, ref.slotIndex, false, [], false);
+  };
+  const cxxRtti = { byFunction };
+  const unifiedMetadata = normalizeUnifiedMetadata({ ...wasm, cxxRtti });
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata, cxxRtti });
+  const data = { ...wasm, unifiedMetadata, cxxRtti, virtualTree };
+  const before = getWasmCallCount('auto_tree.14');
+  const initial = buildSemanticNames(data);
+  assert.equal(initial.byFunction.get(base).folderPath, 'A');
+  assert.equal(getWasmCallCount('auto_tree.14') - before, 1);
+  unifiedMetadata.methodsByFn.set(base, { language: 'cpp', className: 'B', slotIndex: 8 });
+  const changed = buildSemanticNames(data).byFunction.get(base);
+  assert.equal(changed.folderPath, 'B');
+  assert.equal(changed.slotIndex, 8);
+});
+
+test('REG-TREE-CLASS-LISTS: choose method sources, classify empty declarations and combine a deep prefix', () => {
+  const before = getWasmCallCount('auto_tree.37');
+  const classes = [{ className: 'X', shortClassName: 'Leaf', namespacePath: ['One', 'Two', 'Three'],
+    methods: [{ fnVa: base }] }, { className: 'Spare', methods: [] }];
+  const tree = checkTree({ cxxRtti: { classes }, maxDepth: 2, objcSwift: {
+    objcClasses: [{ name: 'Ignored', methods: [{ imp: base }] }],
+    swiftClasses: [{ name: 'Swift.Entry', methods: [{ fnVa: base + 1n }] }],
+    classes: [{ className: 'App', classMethods: [{ imp: base + 2n }] }],
+  } });
+  assert.equal(tree.functionToFolderId.get(base), 'One/Two::Three::Leaf');
+  assert.ok(!tree.nodes.has('ObjC/Ignored'));
+  const methodsByFn = new Map(Array.from({ length: 64 }, (_, i) => [base + BigInt(i), { className: 'App' }]));
+  const lazy = { className: 'Unused', _methodCount: 3, get methods() { throw new Error('materialized'); } };
+  checkTree({ unifiedMetadata: { methodsByFn, classes: [lazy, classes[1]] } });
+  assert.ok(getWasmCallCount('auto_tree.37') > before);
+});
+
+test('REG-TREE-CHAIN: co-citation membership, helper precedence and tier counts use native assignments', () => {
+  const ids = [38, 39, 40], before = ids.map(id => getWasmCallCount('auto_tree.' + id));
+  const functions = Array.from({ length: 10 }, (_, i) => base + BigInt(i));
+  const byFunction = new Map([[base, { primaryOwner: 'Thing' }]]);
+  const cocitationClusters = { clusters: [
+    { hubVa: base, members: [base + 30n, base + 1n], subClusters: [{ memberVas: [base + 2n] }] },
+    { hubVa: base + 2n, anchors: ['A::lambda0'], members: [{ va: base + 3n }] },
+  ] };
+  const input = { functions, cxxRtti: { byFunction }, cocitationClusters };
+  const tree = checkTree({ ...input, callgraph: { nodes: BigUint64Array.from(functions),
+    edgeSrc: Uint32Array.of(0), edgeDst: Uint32Array.of(1) } });
+  assert.equal(tree.functionToFolderId.get(base + 1n), 'Thing/helpers');
+  assert.equal(tree.functionToFolderId.get(base + 2n), 'Subsystems/hub_0x' + base.toString(16));
+  assert.equal(tree.functionToFolderId.get(base + 3n), 'Subsystems/A');
+  assert.equal(tree.functionToFolderId.has(base + 30n), false);
+  checkTree({ ...input, callgraph: new Map([[base, [base, base + 1n, base + 1n]]]) });
+  checkTree({ ...input, callgraph: { nodes: functions, edgeSrc: [0, 0, 0], edgeDst: [0, 1, 1] } });
+  ids.forEach((id, i) => assert.ok(getWasmCallCount('auto_tree.' + id) > before[i]));
+});
+
+test('REG-TREE-CHAIN: an oversized path still honors a small cap and rejects forged continuations', () => {
+  const path = Array.from({ length: 65537 }, () => 'A');
+  const cls = { className: 'Long', namespacePath: path, shortClassName: 'B', methods: [{ fnVa: base }] };
+  const tree = checkTree({ cxxRtti: { classes: [cls] }, maxNodes: 4, maxDepth: 65539 });
+  assert.equal(tree.functionToFolderId.get(base), 'A/A/A');
+  assert.equal(tree.nodes.get('A/A/A').kind, 'namespace');
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(128);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 32);
+    data.fill(0);
+    data.set([4, 10, 0, 0, 1, 0, 7, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 48, 35, 1, 2, 0), 0);
+    assert.equal(data[7], 3);
+    data[7] = 5;
+    assert.equal(ex.hex_auto_tree(ptr, 48, 35, 1, 2, 0), -1);
+    for (let op = 37; op <= 40; ++op) assert.equal(ex.hex_auto_tree(ptr, 4, op, 2, 0, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-EXCLUSIVE: explicit top bounds and sizes survive duplicate intervals and page carry', () => {
+  const top=1n<<64n, start=top-8192n;
+  for (const descriptor of [{end:top},{size:8192n}]) {
+    const data={functions:[{start,...descriptor}],textVa:start,rmw:[{loadOff:6144n}]};
+    assert.equal(checkNames(data).byFunction.get(start).evidence.writesGlobalSingleton,true);
+    assert.deepEqual(autoTree.intervals([{va:start,...descriptor},{va:start,end:start+1n}]),[{start,end:0n}]);
+  }
+  const items=Array(32768).fill({va:start,end:top});
+  items.push({va:start,end:start+1n});
+  assert.deepEqual(autoTree.intervals(items),[{start,end:0n}]);
+});
+
+test('REG-TREE-EXCLUSIVE: reject invalid addresses and lengths before narrowing', () => {
+  const top=1n<<64n;
+  for (const row of [{va:top},{va:-1n},{va:1n,end:top+1n},{va:1n,end:-1n},
+    {va:0n,size:top+1n},{va:0n,size:-1n},{va:top-2n,size:3n}]) {
+    assert.throws(()=>autoTree.intervals([row]),{code:'AUTO_WASM_REQUIRED'});
   }
 });

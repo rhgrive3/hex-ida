@@ -230,6 +230,13 @@ Text leaf(Text s) {
   for (U j=0;j+1<s.n;++j) if (s[j]==':' && s[j+1]==':') { from=j+2; ++j; }
   return s.slice(from);
 }
+void tokenize(Text s,Writer& out,bool subject_mode) {
+  for (U j=0;j<s.n;++j) {
+    const auto c=s[j], prev=j?s[j-1]:C(0);
+    if (upper(c) && (lower(prev) || digit(prev) || (subject_mode && upper(prev) && lower(s[j+1])))) out.p[out.used++]=' ';
+    out.p[out.used++]=c=='_' || (subject_mode && c=='-') ? ' ' : c;
+  }
+}
 bool transform(U* p, U words, U n, U mode, U limit) {
   if (n>words/2) return false;
   auto* base=reinterpret_cast<C*>(p+2*n);
@@ -244,12 +251,14 @@ bool transform(U* p, U words, U n, U mode, U limit) {
     else if (mode<=1) split_name(s,out,mode,limit);
     else if (mode==2) out.add(source_dir(s,dictionary));
     else if (mode==3) cluster_label(s,out);
+    else if (mode==19) {
+      const U separator=find(s,lit(u"\0"));
+      if (separator==none) return false;
+      cluster_label(s.slice(separator+1),out);
+      if (!out.used) out.add(s.slice(0,separator));
+    }
     else if (mode==4 || mode==5) {
-      for (U j=0;j<len;++j) {
-        const auto c=s[j], prev=j?s[j-1]:C(0);
-        if (upper(c) && (lower(prev) || digit(prev) || (mode==5 && upper(prev) && lower(s[j+1])))) out.p[out.used++]=' ';
-        out.p[out.used++]=c=='_' || (mode==5 && c=='-') ? ' ' : c;
-      }
+      tokenize(s,out,mode==5);
     } else if (mode==6) out.add(subject(s,dictionary));
     else if (mode==7) {
       for (U j=len;j;) {
@@ -271,7 +280,18 @@ bool transform(U* p, U words, U n, U mode, U limit) {
     else if (mode==16) {
       if (at(s,0,lit(u"_Z")) || at(s,0,lit(u"__Z"))) out.add(lit(u"1"));
     }
-    else return false;
+    else if (mode==17) {
+      bool first=true;
+      for (U j=0;j<len && out.used<40;++j) {
+        const C c=s[j];
+        if (!lower(c) && !upper(c) && !digit(c)) { first=true; continue; }
+        if (!out.used && digit(c)) out.add(lit(u"Obj"));
+        out.p[out.used++]=first && lower(c) ? c-32 : c;
+        first=false;
+      }
+    } else if (mode==18) {
+      out.p[out.used++]=listed(s,lit(u"objc"))?'2':listed(s,lit(u"swift"))?'3':'1';
+    } else return false;
     p[2*i+1]=out.used;
     left-=3*len+4; base+=3*len+4;
   }
@@ -330,18 +350,29 @@ bool classify(U* p, U words, U n, U groups) {
   return true;
 }
 
+U majority(const U* folder, U total) {
+  for (U j=0;j<total;++j) {
+    U count=0;
+    for (U k=0;k<total;++k) count+=folder[j]==folder[k];
+    if (count*5>=total*4) return folder[j];
+  }
+  return 0;
+}
+
 // Caller ids are opaque table keys. Do not give repeated edges extra votes.
-bool vote(U* p, U words, U n, U edges) {
-  if (n>words/4 || edges>(words-4*n)/2) return false;
+bool vote(U* p, U words, U n, U edges,U scoped) {
+  if (scoped>1 || n>words/4 || edges>(words-4*n)/2) return false;
   U* data=p+4*n;
   for (U i=0;i<n;++i) {
     auto* row=p+i*4;
     if (row[0]>edges || row[1]>edges-row[0]) return false;
+    const U occupied=scoped?row[3]:row[2];
     row[3]=0;
-    if (row[2]) continue;
+    if (occupied) continue;
     U from[16], folder[16], used=0, total=0;
     for (U j=0;j<row[1];++j) {
       auto* edge=data+(row[0]+j)*2;
+      if (scoped && edge[0]==row[2]) continue;
       U pos=0;
       while (pos<used && from[pos]!=edge[0]) ++pos;
       if (pos<used) continue;
@@ -349,11 +380,50 @@ bool vote(U* p, U words, U n, U edges) {
       from[used++]=edge[0];
       if (edge[1]) folder[total++]=edge[1];
     }
-    for (U j=0;j<total;++j) {
-      U count=0;
-      for (U k=0;k<total;++k) count+=folder[j]==folder[k];
-      if (count*5>=total*4) { row[3]=folder[j]; break; }
+    row[3]=majority(folder,total);
+  }
+  return true;
+}
+
+// One frozen folder table per hop. A window contains 17 words per target
+// and streams the same two CSR columns over it, using only bounded scratch.
+// Folder 0 is unassigned, none is out of scope. No source state is mutated.
+bool csr_vote(U* p,U words,U nodes,U edges,U flags) {
+  if (words<2 || nodes>262144 || nodes>words-2 || flags>3) return false;
+  const U first=p[0],count=p[1];
+  if (first>nodes || count>nodes-first || count>(words-2-nodes)/17) return false;
+  const U header=2+nodes+17*count;
+  if (edges>(words-header)/2) return false;
+  const U* labels=p+2;
+  U* rows=p+2+nodes;
+  const U* src=p+header;
+  const U* dst=src+edges;
+  if (flags&1) for (U i=0;i<count;++i) rows[17*i]=0;
+  for (U i=0;i<edges;++i) {
+    const U u=src[i],v=dst[i];
+    if (u>=nodes || u==v || v<first || v-first>=count || labels[v]) continue;
+    U* row=rows+17*(v-first);
+    const U used=row[0];
+    if (used>16) continue;
+    U j=0;
+    while (j<used && row[1+j]!=u) ++j;
+    if (j<used) continue;
+    // REG-AUTO-CSR-WAVE (tests/wasm-auto-tree.test.mjs): 16 callers
+    // plus another copy of the first are eligible, but a 17th distinct
+    // caller (even one without a folder) excludes this utility hub.
+    row[0]=used+1;
+    if (used<16) row[1+used]=u;
+  }
+  if (flags&2) for (U i=0;i<count;++i) {
+    const U* row=rows+17*i;
+    U folder[16],total=0;
+    if (row[0]>17) return false;
+    if (row[0]<=16) for (U j=0;j<row[0];++j) {
+      const U u=row[1+j];
+      if (u>=nodes) return false;
+      if (labels[u] && labels[u]!=none) folder[total++]=labels[u];
     }
+    rows[i]=majority(folder,total);
   }
   return true;
 }
@@ -459,14 +529,18 @@ bool metadata(U* p,U words,U n) {
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     r.keep=r.write || (r.xref && (!r.known || r.shared[2]) &&
-      ((!r.owner[0] && !r.owner[1] && r.owner[2]) || (!r.slot[0] && !r.slot[1] && r.slot[2]) ||
+      ((!r.owner[0] && !r.owner[1] && r.owner[2]) || (!(r.slot[0]&1) && !(r.slot[1]&1) && (r.slot[2]&1)) ||
        (!r.shared[0] && !r.shared[1] && r.shared[2])));
+    // Shared-owner list precedence is independent of slot availability.
+    U list=0;
+    for (U j=0;j<3;++j) if (!list && (r.slot[j]&2)) list=j+1;
     r.name=r.slot_src=r.multi=0;
     for (U j=0;j<(r.keep?3u:2u);++j) {
       if (!r.name) r.name=r.owner[j];
-      if (!r.slot_src && r.slot[j]) r.slot_src=j+1;
+      if (!r.slot_src && (r.slot[j]&1)) r.slot_src=j+1;
       if (r.shared[j]) r.multi=1;
     }
+    r.known=list;
   }
   return true;
 }
@@ -493,6 +567,10 @@ bool decide(U* p,U words,U n) {
       !proof && !r.direct && !r.shared;
     r.subject_source=r.owner ? 1 : r.folder ? 2 : 3;
     r.subject_id=r.subject ? U(__builtin_ctz(r.subject))+1 : 0;
+    // Return a presentation hint in the consumed direct-evidence word.
+    // A caller is evidence even when it cannot raise confidence.
+    const bool empty=!proof && !r.sibling && !(r.direct&2);
+    r.direct=!empty?0:r.owner && r.confidence==1?2:1;
     r.first=r.second=0;
     if (!r.confidence) continue;
     U mask=first && !proof && r.sibling ? r.sibling_mask : r.own_mask;
@@ -566,6 +644,628 @@ bool caller_owners(U* p,U words,U groups,U n) {
   return true;
 }
 
+// REG-AUTO-CSR-OWNERS (tests/wasm-auto-tree.test.mjs): an unnamed
+// caller still consumes one of the first 32 edges. Preserve the first
+// accepted edge across destination windows, even for aliased node VAs.
+bool csr_owners(U* p,U words,U nodes,U edges,U width) {
+  if (!width || words<1 || nodes>(words-1)/2) return false;
+  const U first=p[0], header=1+2*nodes;
+  if (first>=nodes || width>nodes-first || width>(words-header)/10) return false;
+  const U columns=header+10*width;
+  if (edges>(words-columns)/3) return false;
+  const U* alias=p+1;
+  const U* labels=alias+nodes;
+  auto* src=p+columns;
+  auto* dst=src+edges;
+  auto* order=dst+edges;
+  for (U i=0;i<edges;++i) {
+    if (src[i]>=nodes || dst[i]>=nodes) continue;
+    const U from=alias[src[i]], to=alias[dst[i]];
+    if (from>=nodes || to>=nodes) return false;
+    if (from==to || to<first || to-first>=width) continue;
+    auto* row=p+header+10*(to-first);
+    if (row[0]>32 || row[1]>8 || row[1]>row[0]) return false;
+    if (row[0]==32) continue;
+    ++row[0];
+    const U label=labels[from];
+    if (!label || row[1]==8) continue;
+    U j=0;
+    while (j<row[1] && row[2+j]!=label) ++j;
+    if (!row[1]) order[i]=to+1;
+    if (j==row[1]) row[2+row[1]++]=label;
+  }
+  return true;
+}
+
+// Per function: dictionary offsets for the owner, hints, own strings,
+// APIs and class pool. Only direct labels contribute all matches. A
+// sibling contributes its namespace alone, after own-string exclusion.
+struct Evidence {
+  U start, owner, hints, strings, apis, pool;
+  U siblings, types, sibling[12], type[12];
+};
+static_assert(sizeof(Evidence)==32*sizeof(U));
+bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids) {
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (r.hints>12 || r.strings>16 || r.apis>16 || r.pool>24 ||
+        r.start>units || r.hints+r.strings+r.apis+r.pool>units-r.start) return false;
+    const auto* hints=data+r.start;
+    const auto* own=hints+r.hints;
+    const auto* pool=own+r.strings+r.apis;
+    r.siblings=r.types=0;
+    auto add=[&](U label) {
+      if (!label || r.types==12) return;
+      for (U k=0;k<r.types;++k) if (r.type[k]==label) return;
+      r.type[r.types++]=label;
+    };
+    for (U j=0;j<r.hints;++j) add(hints[j]);
+    bool save=false;
+    for (U j=0;j<=r.strings+r.apis;++j) {
+      const U id=j?own[j-1]:r.owner;
+      if (!id) continue;
+      if (id>units || units-id<3 || data[id]>13 || data[id]>units-id-3) return false;
+      if (j>r.strings && data[id+2]) save=true;
+      for (U k=0;k<data[id];++k) add(data[id+3+k]);
+    }
+    for (U j=0;j<r.pool && r.siblings<12;++j) {
+      const U id=pool[j];
+      if (!id) continue;
+      if (id>units || units-id<3) return false;
+      U k=0;
+      while (k<r.strings && own[k]!=id) ++k;
+      if (k<r.strings) continue;
+      k=0;
+      while (k<r.siblings && r.sibling[k]!=id) ++k;
+      if (k<r.siblings) continue;
+      r.sibling[r.siblings++]=id;
+      if (rule_ids) {
+        // The scanner emits in dictionary order. Only its first rule
+        // captures a Crypto:: namespace (REG-AUTO-TREE-EVIDENCE).
+        if (data[id]>13 || data[id]>units-id-3) return false;
+        if (data[id] && !data[id+1]) add(data[id+3]);
+      } else add(data[id+1]);
+    }
+    r.start=save;
+  }
+  return true;
+}
+
+bool evidence(U* p,U words,U n,U units,U rule_ids) {
+  if (rule_ids>1 || n>words/32 || units>words-32*n) return false;
+  auto* rows=reinterpret_cast<Evidence*>(p);
+  const U* data=p+32*n;
+  return evidence_rows(rows,n,data,units,rule_ids);
+}
+
+// REG-TREE-SUBJECT (tests/wasm-auto-tree.test.mjs). "ne" in the
+// string list must NOT hit ne$ when APIs are absent. The separator
+// between the two lists is unconditional. Siblings form their own text.
+// Read length-prefixed labels once and return only the three masks.
+bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
+  if (!n || n>words/6 || !dictionary || dictionary>units || units>2*(words-6*n)) return false;
+  const auto* data=reinterpret_cast<const C*>(p+6*n);
+  Memory mem{reinterpret_cast<uint8_t*>(p+6*n)+2*units,4*(words-6*n)-2*units};
+  const U cap=2*dictionary+8;
+  Patterns vm{{data,dictionary},mem.take<Inst>(cap),cap,0,false};
+  if (!vm.ins) return false;
+  Re patterns[2][32];
+  U sizes[2]={};
+  for (U i=0;i<dictionary;) {
+    if (dictionary-i<4 || data[i]>1 || data[i+3]>dictionary-i-4) return false;
+    const U group=data[i],id=data[i+1],end=i+4+data[i+3];
+    if (id>=32 || id!=sizes[group]++) return false;
+    patterns[group][id]=vm.compile(i+4,end,data[i+2]&1);
+    if (vm.failed) return false;
+    i=end;
+  }
+  if (!sizes[0] || !sizes[1]) return false;
+  auto mask=[&](U group,Text text) {
+    U hits=0;
+    for (U k=0;k<sizes[group] && !vm.failed;++k)
+      if (vm.search(patterns[group][k],text).start!=none) hits|=1u<<k;
+    return hits;
+  };
+  U pos=dictionary;
+  for (U i=0;i<n;++i) {
+    auto* row=p+6*i;
+    if (row[0]>16 || row[1]>16 || row[2]>12) return false;
+    const U direct=row[0]+row[1], total=direct+row[2];
+    U lengths[2]={1,0}, offset=pos;
+    for (U k=0;k<total;++k) {
+      if (pos>=units || data[pos]>units-pos-1) return false;
+      lengths[k>=direct]+=data[pos]+1;
+      pos+=data[pos]+1;
+    }
+    Memory scratch=mem;
+    Writer own{scratch.take<C>(lengths[0])}, siblings{scratch.take<C>(lengths[1])};
+    if (!own.p || !siblings.p) return false;
+    for (U k=0;k<total;++k) {
+      auto& dest=k<direct?own:siblings;
+      if ((k<direct && (k || !row[0])) || k>direct) dest.p[dest.used++]=' ';
+      const U len=data[offset++];
+      dest.add({data+offset,len});
+      offset+=len;
+    }
+    if (!row[1]) own.p[own.used++]=' ';
+    if (own.used>65535 || siblings.used>65535) return false;
+    row[4]=direct?mask(0,{own.p,own.used}):0;
+    row[5]=row[2]?mask(0,{siblings.p,siblings.used}):0;
+    if (row[3]==none) {
+      row[3]=0;
+      if (direct) {
+        Writer subject_text{scratch.take<C>(2*own.used)};
+        if (!subject_text.p) return false;
+        tokenize({own.p,own.used},subject_text,true);
+        if (subject_text.used>65535) return false;
+        row[3]=mask(1,{subject_text.p,subject_text.used});
+      }
+    }
+    if (vm.failed) return false;
+  }
+  return pos==units;
+}
+
+// REG-TREE-CARDS (tests/wasm-auto-tree.test.mjs). A shared class pool
+// may reference the same text from many rows. Keep the 240k *expanded*
+// UTF-16 limit of op 33 even when all offsets alias one short packet.
+// Header: totals[3], used, n x (six evidence words + ten proof inputs),
+// marker/span table, then the dictionary and length-prefixed labels.
+bool semantic_cards(U* p,U words,U n,U count,U units) {
+  if (!n || n>1024 || words<4+16*n || !count || count>words-4-16*n) return false;
+  const U head=4+16*n+count;
+  if (units>2*(words-head)) return false;
+  const U* data=p+4+16*n;
+  const U dictionary=data[0];
+  if (!dictionary || dictionary>units || dictionary>240000) return false;
+  const auto* text=reinterpret_cast<const C*>(p+head);
+  // Results can extend past a compact input (many identical rows).
+  // Keep live evidence and proof arrays beyond the largest result.
+  U offset=head+(units+1)/2;
+  if (offset<4+34*n) offset=4+34*n;
+  if (offset>words) return false;
+  Memory mem{reinterpret_cast<uint8_t*>(p+offset),4*(words-offset)};
+  auto* rows=mem.take<Evidence>(n);
+  auto* totals=mem.take<U>(4+24*n);
+  auto* masks=mem.take<U>(6*n);
+  if (!rows || !totals || !masks) return false;
+  for (U i=0;i<n;++i) {
+    const U* r=p+4+16*i;
+    rows[i]={r[0],r[1],r[2],r[3],r[4],r[5],0,0,{},{}};
+  }
+  if (!evidence_rows(rows,n,data,count,1)) return false;
+
+  auto* packed=reinterpret_cast<C*>(masks+6*n);
+  const U cap=mem.left/2<240000 ? mem.left/2 : 240000;
+  if (dictionary>cap) return false;
+  for (U i=0;i<dictionary;++i) packed[i]=text[i];
+  U used=dictionary;
+  for (U i=0;i<n;++i) {
+    const auto& e=rows[i];
+    const U* r=p+4+16*i;
+    U* mask=masks+6*i;
+    mask[0]=e.strings; mask[1]=e.apis; mask[2]=e.siblings; mask[3]=r[13];
+    const U direct=e.strings+e.apis;
+    for (U j=0;j<direct+e.siblings;++j) {
+      const U id=j<direct ? data[r[0]+e.hints+j] : e.sibling[j-direct];
+      // evidence_rows validated the marker span. Its extra word points
+      // to a length-prefixed label outside the rule dictionary.
+      if (!id || id+3+data[id]>=count) return false;
+      const U start=data[id+3+data[id]];
+      if (start<dictionary || start>=units) return false;
+      const U len=1+text[start];
+      if (len>units-start || len>cap-used) return false;
+      for (U k=0;k<len;++k) packed[used++]=text[start+k];
+    }
+  }
+  if (!semantic_masks(masks,6*n+mem.left/4,n,dictionary,used)) return false;
+
+  for (U j=0;j<4;++j) totals[j]=p[j];
+  auto* proofs=reinterpret_cast<Proof*>(totals+4);
+  for (U i=0;i<n;++i) {
+    const U* r=p+4+16*i;
+    const auto& e=rows[i];
+    const U* mask=masks+6*i;
+    proofs[i]={e.owner,r[6],r[7],r[8],e.strings,e.apis,e.types,r[9],
+               r[10],r[11],r[12],e.siblings,mask[5],mask[4],mask[3],r[14],
+               0,0,0,0,e.start,0,0,r[15]};
+  }
+  if (!decide(totals,4+24*n,n)) return false;
+  // All inputs are consumed. Return no unused handle slots.
+  for (U j=0;j<3;++j) p[j]=totals[j];
+  U at=4;
+  for (U i=0;i<n;++i) {
+    const auto& r=proofs[i];
+    const auto& e=rows[i];
+    p[at++]=r.direct; p[at++]=r.confidence; p[at++]=r.first; p[at++]=r.second;
+    p[at++]=r.subject_source; p[at++]=r.has_write; p[at++]=r.subject_id; p[at++]=r.empty_slot;
+    p[at++]=e.siblings; p[at++]=e.types;
+    for (U j=0;j<e.siblings;++j) p[at++]=e.sibling[j];
+    for (U j=0;j<e.types;++j) p[at++]=e.type[j];
+  }
+  p[3]=at;
+  return true;
+}
+
+// A shared-owner dictionary is ordered by the native UTF-16 sorter once
+// per batch. Sort its one-based ranks independently within each span,
+// dropping blank (rank 0) and repeated owners without cross-row leakage.
+bool owner_groups(U* p,U words,U groups,U n) {
+  if (groups>words || n>words-groups) return false;
+  U* ids=p+groups;
+  for (U g=0;g<groups;++g) {
+    const U len=p[g];
+    if (len>n) return false;
+    auto sift=[&](U parent,U end) {
+      while (2*parent+1<end) {
+        U child=2*parent+1;
+        if (child+1<end && ids[child+1]>ids[child]) ++child;
+        if (ids[parent]>=ids[child]) break;
+        const U tmp=ids[parent]; ids[parent]=ids[child]; ids[child]=tmp;
+        parent=child;
+      }
+    };
+    for (U i=len/2;i;) sift(--i,len);
+    for (U i=len;i>1;) {
+      const U tmp=ids[--i]; ids[i]=ids[0]; ids[0]=tmp;
+      sift(0,i);
+    }
+    U used=0;
+    for (U i=0;i<len;++i)
+      if (ids[i] && (!used || ids[i]!=ids[used-1])) ids[used++]=ids[i];
+    p[g]=used;
+    ids+=len;
+    n-=len;
+  }
+  return !n;
+}
+
+// Sparse lexicon hits can straddle scan windows. Accumulate in the
+// existing output column so repeated matches never cancel one another.
+bool match_masks(U* p,U words,U n,U hits) {
+  if (n>words || hits>(words-n)/2) return false;
+  const U* pairs=p+n;
+  for (U i=0;i<hits;++i) {
+    const U key=pairs[2*i], id=pairs[2*i+1];
+    if (key>=n || id>=32) return false;
+    p[key]|=1u<<id;
+  }
+  return true;
+}
+
+// The first scoring layer admits role, path and helper folders. Class
+// sources and unclassified addresses enter through their own queues.
+bool folder_queue(U* p,U words,U n) {
+  if (n>words/2) return false;
+  for (U i=0;i<n;++i) {
+    const U source=p[2*i], special=p[2*i+1];
+    p[i]=!special && !(source>=1 && source<=3) && source!=7;
+  }
+  return true;
+}
+
+// REG-TREE-STREAM (tests/wasm-auto-tree.test.mjs). The first occurrence
+// owns the handle, even when a lazy VA reappears in a later function list.
+// Closed tables may only answer lookups. The last table inserts until
+// half-full, leaving unmatched rows for the next table. Occupancy is the
+// nonzero payload, so both 0 and UINT64_MAX are valid keys.
+bool address_stream(U* p,U words,U n,U slots,U lookup) {
+  if (words<4 || n>(words-4)/4 || slots<2 || (slots&(slots-1)) ||
+      slots>(words-4-4*n)/3 || p[0]>slots/2 || p[1]>p[2] || lookup>3) return false;
+  // Columnar packets let the bridge transfer native typed arrays directly.
+  // The table and collision/overflow rules are identical for both layouts.
+  const bool columns=lookup&2;
+  lookup&=1;
+  U* table=p+4+4*n;
+  p[3]=0;
+  for (U i=0;i<n;++i) {
+    auto* r=p+4+(columns?2:4)*i;
+    U& proposal=columns?p[4+2*n+i]:r[2];
+    U& canonical=columns?p[4+3*n+i]:r[3];
+    if (canonical) continue;
+    // Both halves participate; page alignment is common for binary data.
+    U h=(r[0]*0x9e3779b9u)^(r[1]*0x85ebca6bu);
+    h^=h>>16; h*=0x7feb352du; h^=h>>15;
+    const U step=(h>>16)|1;
+    for (U probes=0;;++probes,h+=step) {
+      if (probes>=slots) return false;
+      U* entry=table+3*(h&(slots-1));
+      if (entry[2]) {
+        if (entry[0]!=r[0] || entry[1]!=r[1]) continue;
+        canonical=entry[2]; proposal=0;
+      } else if (!lookup && p[1]<p[2]) {
+        if (p[0]==slots/2) { p[3]=1; break; }
+        if (!proposal) return false;
+        entry[0]=r[0]; entry[1]=r[1]; entry[2]=canonical=proposal;
+        ++p[0]; ++p[1];
+      } else if (!lookup) proposal=0;
+      break;
+    }
+  }
+  return true;
+}
+
+// Queue entries name host iterators. Evidence precedes owner and locality
+// maps. Pure unclassified functions consume budget before the final lists.
+bool queue_plan(U* p,U words) {
+  if (words<16) return false;
+  const U sources[]={4,1,2,3,5,6,7,8,9,10,11,12,13};
+  for (U i=0;i<13;++i) p[3+i]=sources[i];
+  p[0]=p[0]<p[1] && p[0]<p[2];
+  return true;
+}
+
+// Each handle carries the class's previously selected prefix. REG-AUTO-POOL:
+// late evidence remains eligible until 24 distinct nonempty labels are seen.
+bool pools(U* p,U words,U groups,U n) {
+  if (groups>words/25 || n>(words-25*groups)/2) return false;
+  const U* data=p+25*groups;
+  for (U i=0;i<n;++i) {
+    U key=data[2*i],id=data[2*i+1];
+    if (!key || !id) continue;
+    if (key>groups) return false;
+    U* row=p+25*(key-1);
+    if (row[0]>24) return false;
+    U j=0;
+    while (j<row[0] && row[j+1]!=id) ++j;
+    if (j==row[0] && j<24) row[++row[0]]=id;
+  }
+  return true;
+}
+
+// Resolve a route once for each distinct language and class spelling.
+// Output 4 requests the shared C++ namespace when no primary is usable.
+bool routes(U* p,U words,U n,U depth) {
+  if (n>words/4) return false;
+  for (U i=0;i<n;++i) {
+    auto* r=p+4*i;
+    const U flags=r[2];
+    const U route=r[0]==3?3:(r[0]==2 || (flags&4))?2:1;
+    const bool shared=route==1 && (flags&1) && !(flags&2);
+    // An anonymous C++ method is still a known address. Apple methods
+    // require a named class in the class list, even when the VA is valid.
+    r[0]=route==1 || r[1] || !(flags&8);
+    r[2]=depth && r[3]>depth?depth:0;
+    r[3]=(flags&2)?0:r[1]?route:shared?4:0;
+    r[1]=shared;
+  }
+  return true;
+}
+
+// REG-TREE-CLASS-LISTS (tests/wasm-auto-tree.test.mjs). A complete
+// unified method index (64+ entries) must not expand lazy class methods.
+// For RTTI even one indexed method is authoritative. Empty classes are
+// still visible. A zero-row query tells the host which fields to read.
+bool class_lists(U* p,U words,U count,U indexed,U source) {
+  if (source>2 || !words || count>words-1) return false;
+  const bool skip=source==0?indexed>=64:source==1 && indexed;
+  p[0]=skip;
+  for (U i=1;i<=count;++i)
+    p[i]=p[i]?(skip?0:2):(source==2?0:1);
+  return true;
+}
+
+// The address join has already resolved each in-scope VA to its first
+// claim. Higher tiers win, including locality. A zero output is never
+// published. The host restores the original order of winning claims.
+bool cluster_claims(U* p,U words,U count,U claims) {
+  if (count>words/2) return false;
+  for (U i=0;i<count;++i) {
+    if (p[count+i]>claims) return false;
+    p[i]=p[i]?0:p[count+i];
+  }
+  return true;
+}
+
+// Publication events are recorded only after a Map insertion succeeds.
+// Mode 0 rolls up the original per-folder counts before helper placement,
+// mode 1 accounts for each role, helper, locality or cluster assignment.
+bool tier_counts(U* p,U words,U count,U mode) {
+  if (mode>1 || words<6 || count>words-6) return false;
+  for (U i=0;i<count;++i) {
+    const U event=p[6+i];
+    if (!mode) { p[0]+=event; continue; }
+    const U tier=event&255,reason=event>>8;
+    if (tier<2 || tier>3 || reason>2 || (reason && tier!=3)) return false;
+    ++p[tier-1];
+    if (reason) ++p[2+reason];
+  }
+  p[5]=p[3]+p[4];
+  return true;
+}
+
+// Use the same in-scope sentinel for CSR and ordinary graph adapters.
+bool scoped_labels(U* p,U words,U count) {
+  if (count>words/2) return false;
+  for (U i=0;i<count;++i) if (!p[i] && !p[count+i]) p[i]=none;
+  return true;
+}
+
+// Plan class paths in encounter order. The caller supplies child handles
+// from the previous snapshot. This packet's new children are indexed by
+// (parent, segment), never by the unescaped display path. REG-TREE-PATHS
+// (tests/wasm-auto-tree.test.mjs): A/B and A::B are distinct. When the
+// cap is hit, keep the deepest allocated prefix and do not promote it.
+bool hierarchy(U* p,U words,U n,U slots) {
+  if (words<4 || n>(words-4)/6 || slots>words-4-6*n || slots<2*n ||
+      !slots || (slots&(slots-1)) || !p[0] || p[0]>p[1]) return false;
+  const U initial=p[0];
+  auto* table=p+4+6*n;
+  for (U k=0;k<slots;++k) table[k]=0;
+  p[2]=0;
+  U parent=0;
+  bool capped=false,skip=false;
+  for (U i=0;i<n;++i) {
+    auto* r=p+4+6*i;
+    const U segment=r[0],prior=r[1],flags=r[2];
+    const U kind=(flags>>2)&7;
+    if (!segment || prior>=initial || flags>63 || kind>5) return false;
+    if (flags&1) {
+      // REG-TREE-CHAIN. A long path resumes at the last published
+      // namespace; a role alternative is eligible only if its module
+      // failed to allocate any prefix (tests/wasm-auto-tree.test.mjs).
+      skip=(flags&32) && parent;
+      if (r[3]>=initial) return false;
+      parent=r[3];
+      capped=false;
+    }
+    if (skip) { r[4]=r[5]=0; continue; }
+    r[3]=parent;
+    r[4]=prior;
+    r[5]=0;
+    if (!capped && !prior) {
+      U h=(segment*0x9e3779b9u)^(parent*0x85ebca6bu);
+      h^=h>>16;
+      for (U probe=0;;++probe,++h) {
+        if (probe>=slots) return false;
+        U& key=table[h&(slots-1)];
+        if (key) {
+          const auto* other=p+4+6*(key-1);
+          if (other[0]!=segment || other[3]!=parent) continue;
+          r[4]=other[4];
+        } else if (p[0]<p[1]) {
+          key=i+1;
+          r[4]=p[0]++;
+          r[5]=flags&2?(kind?kind:1):kind==4?4:2;
+        } else {
+          p[2]=1;
+          capped=true;
+        }
+        break;
+      }
+    }
+    // A failed helper must not be published as its owning class.
+    if (capped) r[4]=kind==3?0:parent;
+    else if (!r[5] && (flags&2) && kind<=1) r[5]=6;
+    parent=r[4];
+  }
+  p[3]=capped;
+  return true;
+}
+
+bool tree_summary(U* p,U words) {
+  if (words<12 || !p[4]) return false;
+  p[7]=p[0]?1:p[1]?4:p[2]?5:7;
+  p[8]=p[0]?2:p[1]||p[2]?1:0;
+  p[9]=p[0]+p[1]+p[2]+p[3];
+  p[10]=p[4]-1;
+  p[11]=p[5]||p[6];
+  return true;
+}
+
+// Encode each folder once. A helper votes for its parent and cannot form
+// a second helpers/helpers level. Store the locality flags on the same row.
+bool folders(U* p,U words,U n) {
+  if (n>words/8) return false;
+  for (U i=0;i<n;++i) {
+    U* r=p+8*i;
+    r[6]=r[1]==3 ? r[0] : r[5];
+    const Ancestor node{r[5],r[1],r[2],r[3],r[4]};
+    r[7]=U(node.tier1()) | (U(node.synthetic())<<1) | (U(node.reserved!=0)<<2)
+       | (U(node.kind==1 || node.kind==2)<<3) | (U(node.kind==1)<<4);
+  }
+  return true;
+}
+
+// REG-TREE-STREAM. Snapshot all labels before publishing any gap. A
+// locality result at the end of a block must not anchor the next block.
+// Parent indices decrease strictly. Walk both chains from the larger index
+// until they meet, carrying unfinished pairs down to the next folder page.
+bool join_locality(U* p,U words,U n,U count,U first) {
+  if (n>words/8 || count>(words-8*n)/2 || first>none-count) return false;
+  struct Row { V va; U node,flags,left,right,target,reason; };
+  auto* rows=reinterpret_cast<Row*>(p);
+  const auto* table=p+8*n;
+  U prev=none;
+  for (U i=0;i<n;++i) {
+    auto& row=rows[i];
+    if (!(row.flags&1)) continue;
+    if (prev!=none && i-prev>1 && i-prev<=65 && row.va-rows[prev].va<=262144) {
+      auto& a=row.left;
+      auto& b=row.right;
+      while (a && b && (a>=first || b>=first)) {
+        U& higher=a>b?a:b;
+        if (higher-first>=count) return false;
+        const U* node=table+2*(higher-first);
+        if (node[0]>=higher) return false;
+        if (a!=b) { higher=node[0]; continue; }
+        const bool exact=a==row.node && b==rows[prev].node;
+        if (node[1]&2) { a=b=node[0]; continue; }
+        if (!(node[1]&4) && (node[1]&8)) {
+          for (U j=prev+1;j<i;++j) if (!rows[j].node) {
+            rows[j].target=a;
+            rows[j].reason=exact && (node[1]&16)?1:2;
+          }
+        }
+        a=b=0;
+      }
+    }
+    prev=i;
+  }
+  return true;
+}
+
+bool anchors(U* p,U words,U n) {
+  if (n>words/8) return false;
+  U prior=0;
+  for (U i=0;i<n;++i) {
+    U* row=p+i*8;
+    row[4]=prior;
+    row[5]=row[2];
+    if (row[3]&1) prior=row[2];
+  }
+  return true;
+}
+
+// Carry one unresolved interval across a sorted run. A duplicate can fill
+// an absent end, never replace a valid one. Only the final run may assume
+// the default 4 KiB extent. REG-TREE-STREAM.
+bool intervals(U* p,U words,U n,U last,U extended) {
+  if (extended>1 || words<10 || n>(words-10)/6 ||
+      (extended && words-10-6*n<(n+15)/16) || last>1 || p[0]>1+extended) return false;
+  // REG-TREE-EXCLUSIVE (wasm-auto-tree.test.mjs). The exclusive top
+  // for [2^64-8192,2^64) cannot be narrowed to an absent end. Carry
+  // the bound across pages and duplicates until ownership consumes it.
+  const U* high=p+10+6*n;
+  auto* values=reinterpret_cast<V*>(p+2);
+  auto* rows=values+2;
+  V start=values[0], end=values[1];
+  U written=0;
+  for (U i=0;i<n;++i) {
+    const V va=rows[3*i], stop=rows[3*i+1], size=rows[3*i+2];
+    const U bits=extended ? (high[i/16]>>(2*(i%16)))&3u : 0;
+    if (((bits&1) && stop) || ((bits&2) && size)) return false;
+    if (p[0] && start>va) return false;
+    if (p[0] && start!=va) {
+      rows[written++]=start;
+      rows[written++]=p[0]==2 ? 0 : end?end:va;
+      end=0;
+      p[0]=0;
+    }
+    start=va;
+    if (p[0]==2 || end) continue;
+    p[0]=1;
+    if (bits&1) p[0]=2;
+    else if (stop>va) end=stop;
+    else if (extended && ((bits&2) || size>~V(0)-va)) {
+      // REG-TREE-EXCLUSIVE. Only exactly 2^64 is a valid carry.
+      if (va+size!=0) return false;
+      p[0]=2;
+    }
+    else if (size<=~V(0)-va && size) end=va+size;
+  }
+  if (last && p[0]) {
+    rows[written++]=start;
+    // REG-TREE-TAIL (tests/wasm-auto-tree.test.mjs): at UINT64_MAX-8,
+    // the implicit 4 KiB interval includes UINT64_MAX. The site resolver
+    // uses zero for an unrepresentable exclusive bound, never a low VA.
+    if (p[0]!=2 && !end && start<=~V(0)-4096) end=start+4096;
+    rows[written++]=end;
+  }
+  values[0]=start; values[1]=end; p[1]=written/2;
+  return true;
+}
+
 bool rmw(U* p,U words,U groups,U n) {
   if (groups>words/2 || n>(words-groups*2)/2) return false;
   U* hits=p+groups*2;
@@ -627,6 +1327,9 @@ bool backing(U* p,U words,U n) {
     if (r.owner || r.owners) ++p[0];
     r.flags=(!valid || !r.owner || r.shared || r.owners>1) ? 1 : 0;
     if (r.owner && (!r.known || r.vtable)) r.flags|=2;
+    if (r.owner || r.owners) r.flags|=4;
+    if (valid) r.flags|=8;
+    if (!r.owner || r.shared || r.owners>1) r.flags|=16;
   }
   return true;
 }
@@ -740,7 +1443,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
   switch (op) {
     case 1: ok=transform(ptr,words,n,m,flags); break;
     case 2: ok=classify(ptr,words,n,m); break;
-    case 3: ok=vote(ptr,words,n,m); break;
+    case 3: ok=vote(ptr,words,n,m,flags); break;
     case 4: ok=locality(ptr,words,n,m); break;
     case 5: ok=common(ptr,words,n); break;
     case 6: ok=counts(ptr,words,n); break;
@@ -757,6 +1460,28 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 17: ok=hits(ptr,words,n,m,flags); break;
     case 18: ok=preference(ptr,words,n,m,flags); break;
     case 19: ok=merge_names(ptr,words,n,m,flags); break;
+    case 20: ok=csr_vote(ptr,words,n,m,flags); break;
+    case 21: ok=csr_owners(ptr,words,n,m,flags); break;
+    case 22: ok=evidence(ptr,words,n,m,flags); break;
+    case 23: ok=match_masks(ptr,words,n,m); break;
+    case 24: ok=folder_queue(ptr,words,n); break;
+    case 25: ok=address_stream(ptr,words,n,m,flags); break;
+    case 26: ok=queue_plan(ptr,words); break;
+    case 27: ok=pools(ptr,words,n,m); break;
+    case 28: ok=routes(ptr,words,n,m); break;
+    case 29: ok=folders(ptr,words,n); break;
+    case 30: ok=anchors(ptr,words,n); break;
+    case 31: ok=join_locality(ptr,words,n,m,flags); break;
+    case 32: ok=intervals(ptr,words,n,flags,m); break;
+    case 33: ok=semantic_masks(ptr,words,n,m,flags); break;
+    case 34: ok=owner_groups(ptr,words,n,m); break;
+    case 35: ok=hierarchy(ptr,words,n,m); break;
+    case 36: ok=tree_summary(ptr,words); break;
+    case 37: ok=class_lists(ptr,words,n,m,flags); break;
+    case 38: ok=cluster_claims(ptr,words,n,m); break;
+    case 39: ok=tier_counts(ptr,words,n,m); break;
+    case 40: ok=scoped_labels(ptr,words,n); break;
+    case 41: ok=semantic_cards(ptr,words,n,m,flags); break;
   }
   return ok ? 0 : -1;
 }

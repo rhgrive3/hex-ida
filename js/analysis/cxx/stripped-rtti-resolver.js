@@ -7,7 +7,7 @@
  * cache on 10,000+ class binaries.
  */
 
-import { typeReader, slotReader, indexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
+import { orderSections, planSlots, typeReader, slotReader, indexSlots, projectSlots, reindexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
 import { demangleCxx } from '../../rtti.js';
 
 const DEFAULT_MAX_CLASSES = 50000;
@@ -338,7 +338,7 @@ function fallbackExtractItaniumZts(clean) {
   return makeDemangledRecord(parts.join('::'), parts, hasSpecial, false);
 }
 
-function buildSectionReader({ image = null, sections = null, dataBytes = null, dataVa = null }) {
+function buildSectionReader({ image = null, sections = null, dataBytes = null, dataVa = null, autoWasm = false }) {
   const entries = [];
   const sectionVaByName = new Map();
   const dvCache = new WeakMap();
@@ -445,7 +445,8 @@ function buildSectionReader({ image = null, sections = null, dataBytes = null, d
     }
   }
 
-  entries.sort((a, b) => (a.va < b.va ? -1 : (a.va > b.va ? 1 : 0)));
+  if (autoWasm) orderSections(entries);
+  else entries.sort((a, b) => (a.va < b.va ? -1 : (a.va > b.va ? 1 : 0)));
 
   const findSection = (va) => {
     if (va == null || va < 0n || entries.length === 0) return null;
@@ -824,7 +825,7 @@ class FastClassRecord {
           } else {
             const fnVa = imageBase + BigInt(fOff);
             let isPrimaryOwner = false;
-            const hIdx = probeFastIdxOffRef ? probeFastIdxOffRef(fOff) : -1;
+            const hIdx = ctx.projected ? ctx.probeFastIdx(fnVa) : probeFastIdxOffRef ? probeFastIdxOffRef(fOff) : -1;
             if (hIdx >= 0) {
               isPrimaryOwner = htPrimaryTiRef[hIdx] === this._tiId;
             } else if (byFunctionRef) {
@@ -910,6 +911,7 @@ class LazyRttiFunctionMap extends Map {
     const ctx = this.#ctx;
     const hIdx = ctx.probeFastIdx(key);
     if (hIdx >= 0) {
+      ctx.projected?.delete(key);
       ctx.htKey[hIdx] = -1;
       ctx.htCount--;
     }
@@ -920,6 +922,7 @@ class LazyRttiFunctionMap extends Map {
     const ctx = this.#ctx;
     const hIdx = ctx.probeFastIdx(key);
     if (hIdx >= 0) {
+      ctx.projected?.delete(key);
       ctx.htKey[hIdx] = -1;
       ctx.htCount--;
       return true;
@@ -930,52 +933,35 @@ class LazyRttiFunctionMap extends Map {
     super.clear();
     const ctx = this.#ctx;
     if (ctx.htCount > 0 && ctx.htKey) {
+      ctx.projected?.clear();
       ctx.htKey.fill(0);
       ctx.htCount = 0;
     }
   }
+  *#indexed() {
+    const ctx = this.#ctx;
+    if (!ctx.htCount) return;
+    if (ctx.projected) {
+      yield* ctx.projected;
+      return;
+    }
+    for (let i=0;i<ctx.htSize;++i) {
+      const off=ctx.htKey[i];
+      if (off>0) yield [ctx.imageBase+BigInt(off),i];
+    }
+  }
   *keys() {
     yield* super.keys();
-    const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) yield imageBase + BigInt(fnOff);
-      }
-    }
+    for (const [va] of this.#indexed()) yield va;
   }
   *values() {
     yield* super.values();
-    const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) yield buildLinkAtCtx(ctx, i, imageBase + BigInt(fnOff));
-      }
-    }
+    for (const [va,i] of this.#indexed()) yield buildLinkAtCtx(this.#ctx,i,va);
   }
   /** @returns {MapIterator<[any, any]>} */
   *entries() {
     yield* super.entries();
-    const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) {
-          const va = imageBase + BigInt(fnOff);
-          yield [va, buildLinkAtCtx(ctx, i, va)];
-        }
-      }
-    }
+    for (const [va,i] of this.#indexed()) yield [va,buildLinkAtCtx(this.#ctx,i,va)];
   }
   /** @returns {MapIterator<[any, any]>} */
   [Symbol.iterator]() {
@@ -987,17 +973,11 @@ class LazyRttiFunctionMap extends Map {
     }
     const ctx = this.#ctx;
     if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
       const htPrimaryTi = ctx.htPrimaryTi;
       const tiById = ctx.tiById;
       const sharedByHIdx = ctx.sharedByHIdx;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff <= 0) continue;
+      for (const [va,i] of this.#indexed()) {
         const tiId = htPrimaryTi[i];
-        const va = imageBase + BigInt(fnOff);
         if (tiId >= 0) {
           cb(va, tiById[tiId].className, false, EMPTY_SHARED_OWNERS);
         } else {
@@ -1022,19 +1002,13 @@ class LazyRttiFunctionMap extends Map {
     }
     const ctx = this.#ctx;
     if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
       const htPrimaryTi = ctx.htPrimaryTi;
       const htPrimarySlot = ctx.htPrimarySlot;
       const tiById = ctx.tiById;
       const sharedByHIdx = ctx.sharedByHIdx;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff <= 0) continue;
+      for (const [va,i] of this.#indexed()) {
         const tiId = htPrimaryTi[i];
         const sIdx = htPrimarySlot[i];
-        const va = imageBase + BigInt(fnOff);
         if (tiId >= 0) {
           const ti = tiById[tiId];
           cb(va, ti.className, ti.rttiVa, sIdx, false, EMPTY_SHARED_OWNERS, false, ti.baseClassNames);
@@ -1047,18 +1021,7 @@ class LazyRttiFunctionMap extends Map {
   forEach(cb, thisArg) {
     super.forEach(cb, thisArg);
     const ctx = this.#ctx;
-    if (ctx.htCount > 0) {
-      const htSize = ctx.htSize;
-      const htKey = ctx.htKey;
-      const imageBase = ctx.imageBase;
-      for (let i = 0; i < htSize; i++) {
-        const fnOff = htKey[i];
-        if (fnOff > 0) {
-          const va = imageBase + BigInt(fnOff);
-          cb.call(thisArg, buildLinkAtCtx(ctx, i, va), va, this);
-        }
-      }
-    }
+    for (const [va,i] of this.#indexed()) cb.call(thisArg,buildLinkAtCtx(ctx,i,va),va,this);
   }
 }
 
@@ -1588,6 +1551,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
     sections: o.sections ?? null,
     dataBytes: o.dataBytes ?? null,
     dataVa: o.dataVa ?? null,
+    autoWasm: !!o.autoWasm,
   });
 
   if (vtableList.length === 0 || reader.entries.length === 0) {
@@ -1663,7 +1627,10 @@ export function resolveStrippedCxxRtti(opts = {}) {
   const knownVtableHeaders = new Set();
   const knownRttiVasNum = canUseFastChained64 ? new Set() : null;
   const knownVtableHeadersNum = canUseFastChained64 ? new Set() : null;
-  if (canUseFastChained64) {
+  const plan = o.autoWasm ? planSlots(reader.entries,vtableList,resolveVtableVa,
+    toBigIntOrNull,toSafeNonNegInt,ptrSize,pointerFormat,maxSlotsPerVtable,
+    canUseFastChained64,MAX_SAFE_BASE,knownRttiVas) : null;
+  if (!plan && canUseFastChained64) {
     for (let i = 0; i < vtableList.length; i++) {
       const v = vtableList[i];
       if (!v || typeof v !== 'object') continue;
@@ -1695,7 +1662,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
         }
       }
     }
-  } else {
+  } else if (!plan) {
     for (let i = 0; i < vtableList.length; i++) {
       const v = vtableList[i];
       if (!v || typeof v !== 'object') continue;
@@ -2354,6 +2321,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
     htPrimaryTi: null,
     htPrimarySlot: null,
     sharedByHIdx: null,
+    projected: null,
     probeFastIdxOff: null,
     probeFastIdx: null,
     byFunction: null,
@@ -2402,7 +2370,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
       htLimit = (htSize * 3) >>> 2;
       htKey = new Int32Array(htSize);
       htHead = new Int32Array(htSize);
-      for (let i = 0; i < oldSize; i++) {
+      if (readSlots) reindexSlots(oldKey,oldHead,htKey,htHead,this.htCount);
+      else for (let i = 0; i < oldSize; i++) {
         const k = oldKey[i];
         if (k === 0) continue;
         let idx = Math.imul(k >>> 2, 2654435761) & htMask;
@@ -2419,15 +2388,15 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
   for (let i = 0; i < vtableList.length; i++) {
     const v = vtableList[i];
-    if (!v || typeof v !== 'object') continue;
-    if (!v.hasRtti) continue;
-    const rawRtti = v.rttiVa;
+    const planned = plan?.[i];
+    if (plan ? !planned : !v || typeof v !== 'object' || !v.hasRtti) continue;
+    const rawRtti = planned ? planned.type : v.rttiVa;
     const rttiVa = (typeof rawRtti === 'bigint' && rawRtti > 0n) ? rawRtti : toBigIntOrNull(rawRtti);
     if (rttiVa == null || rttiVa === 0n) continue;
 
-    const encoding = v.encoding || (pointerFormat === 6 ? 'chained_offset' : 'absolute');
+    const encoding = planned?.encoding || v.encoding || (pointerFormat === 6 ? 'chained_offset' : 'absolute');
     let ti;
-    if (nativeType) ti = nativeType(rttiVa,encoding);
+    if (nativeType) ti = nativeType(rttiVa,encoding,planned.typeSection);
     else if (parsedTypeinfoNum !== null && encoding === 'chained_offset') {
       const rttiVaNum = Number(rttiVa);
       if (rttiVaNum <= MAX_SAFE_BASE_NUM) {
@@ -2447,7 +2416,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
     if (!cls) continue;
 
     namedVtables++;
-    const vtableVa = (typeof v.va === 'bigint' && v.va >= 0n) ? v.va : resolveVtableVa(v);
+    const vtableVa = planned ? planned.table : (typeof v.va === 'bigint' && v.va >= 0n) ? v.va : resolveVtableVa(v);
     const offsetToTop = typeof v.offsetToTop === 'number' && Number.isFinite(v.offsetToTop)
       ? v.offsetToTop
       : 0;
@@ -2456,18 +2425,15 @@ export function resolveStrippedCxxRtti(opts = {}) {
       cls.vtableVas.push({ va: vtableVa, offsetToTop });
     }
 
-    const rawEC = v.entryCount;
-    const rawEntryCount = (typeof rawEC === 'number' && rawEC >= 0 && rawEC <= 0x7fffffff)
-      ? Math.floor(rawEC)
-      : (toSafeNonNegInt(rawEC) ?? 0);
-    if (rawEntryCount > maxSlotsPerVtable) truncated = true;
-    const minSlotCount = rawEntryCount < maxSlotsPerVtable ? rawEntryCount : maxSlotsPerVtable;
-    const slotStride = encoding === 'relative32' ? 4 : ptrSize;
+    const rawEntryCount = planned ? 0 : (toSafeNonNegInt(v.entryCount) ?? 0);
+    if (planned ? planned.truncated : rawEntryCount > maxSlotsPerVtable) truncated = true;
+    const minSlotCount = planned ? planned.minimum : Math.min(rawEntryCount,maxSlotsPerVtable);
+    const slotStride = planned ? planned.stride : encoding === 'relative32' ? 4 : ptrSize;
 
     if (vtableVa != null && minSlotCount > 0) {
       const vtableVaNum = canUseFastChained64 ? Number(vtableVa) : -1;
       const useFastVtNum = canUseFastChained64 && vtableVaNum <= MAX_SAFE_BASE_NUM;
-      const vtSec = useFastVtNum
+      const vtSec = planned ? planned.section : useFastVtNum
         ? reader.findSectionNum(vtableVaNum)
         : reader.findSection(vtableVa);
       if (!vtSec) continue;
@@ -2478,7 +2444,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
       const baseOff = vtSec.fileOffset + vtDelta;
       const maxByteEnd = vtSec.fileOffset + vtSec.fileSize;
 
-      if (useFastVtNum && encoding === 'chained_offset') {
+      if (planned ? planned.fast : useFastVtNum && encoding === 'chained_offset') {
         const rangeStart = fastState.slotCount;
         const maxPossible = rangeStart + maxSlotsPerVtable;
         if (maxPossible > slotCap) {
@@ -2495,7 +2461,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
         vtOffArr[vtId] = offsetToTop;
         fastState.totalSlots = totalSlots;
         if (readSlots) {
-          const slots = readSlots(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,true);
+          const slots = readSlots(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,true,planned.limit);
           for (let j=0;j<slots.length;j+=4) {
             const pos = fastState.slotCount++;
             slotFnOff[pos] = slots[j+3] ? -1 : slots[j];
@@ -2531,7 +2497,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
           cls.methodCount = (cls.methodCount || 0) + added;
         }
       } else {
-        const decoded = readSlots?.(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,false);
+        const decoded = readSlots?.(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,false,planned.limit);
         const targets = decoded ? new BigUint64Array(decoded.buffer) : null;
         const slotStrideBig = BigInt(slotStride);
         for (let pos=0;pos<(decoded ? decoded.length/4 : maxSlotsPerVtable);++pos) {
@@ -2682,7 +2648,9 @@ export function resolveStrippedCxxRtti(opts = {}) {
       hIdx = (hIdx + 1) & htMask;
     }
   };
-  const probeFastIdx = (key) => {
+  const projected = readSlots && htCount ? projectSlots(htKey,imageBase,textLo,textHi) : null;
+  sharedCtx.projected = projected;
+  const probeFastIdx = projected ? key => projected.get(key) ?? -1 : (key) => {
     if (sharedCtx.htCount === 0 || typeof key !== 'bigint') return -1;
     // Zero-allocation exact 53-bit range check & offset (textHi <= MAX_SAFE_BASE < 2^53).
     const keyNum = Number(key);
@@ -2730,6 +2698,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
           });
         }
       }
+      projected?.delete(fnVa);
       htKey[hIdx] = -1;
       sharedCtx.htCount--;
     }

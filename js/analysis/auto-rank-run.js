@@ -1,12 +1,14 @@
 // @ts-check
+import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { GOALS, bindAutoGoal, isAutoGoal } from '../goals.js';
+import { sortedWords } from './auto-structure-wasm.js';
 import { automaticWindows, referenceSpans } from './auto-rank-bounds.js';
 import { automaticLookups } from './auto-rank-lookup.js';
 import { autoVendorBatch } from '../vendors.js';
 import { presetScopeLexicon } from '../purpose-scope.js';
 import { scanLexicon } from './auto-rank-text.js';
 import { matchPresets } from './auto-rank-presets.js';
-import { goalFlags, identitySlots, makePick, pick, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
+import { goalFlags, identitySlots, makePick, pick, rankLinks, scoreMachine, stage, sortReasons } from './auto-rank-score.js';
 
 const VENDOR_KIND = new Map([
   ['system', 1], ['ads', 2], ['crypto', 3], ['purchase', 4],
@@ -33,6 +35,145 @@ function vendorLookup(learned, mode) {
   return Object.assign(name => cache.get(name), { load });
 }
 
+// Snapshot host keys (including BigInts outside the engine address space)
+// and pass whole owner groups. Do not cache a shallow-frozen container:
+// nested arrays and entries are still caller-owned mutable input.
+export function autoClassOwners(source, parseAddress) {
+  if (!source || typeof source!=='object' || Array.isArray(source) || source instanceof Set) return null;
+  const result=new Map();
+  let rows=[], names=[], chars=0;
+  function flush() {
+    const n=rows.length, base=1+2*n, columns=base+4*names.length;
+    if (!n) return;
+    const bytes=columns*4+chars*2;
+    if (bytes>8388608) autoWasmRequired('auto_rank_owners','size');
+    const output=requireAutoBatch('auto_rank_owners','hex_auto_rank_class_refs',bytes,(run,buffer,ptr)=>{
+      const d=new Uint32Array(buffer,ptr,columns);
+      const text=new Uint16Array(buffer,ptr+columns*4,chars);
+      d[0]=names.length;
+      for(let i=0;i<n;++i) {
+        d[1+2*i]=rows[i].count;
+        d[2+2*i]=rows[i].shared;
+      }
+      let pos=0;
+      for(let i=0;i<names.length;++i) {
+        const s=names[i];
+        d[base+2*i+1]=s.length;
+        for(let j=0;j<s.length;++j) text[pos++]=s.charCodeAt(j);
+      }
+      if(run(ptr,bytes,n|0x20000000)!==n) return null;
+      return d.slice(0,base+2*names.length);
+    });
+    let pos=0, k=0;
+    function take() {
+      const first=output[base+2*k]-pos, length=output[base+2*k+1], s=names[k++];
+      pos+=s.length;
+      return length ? s.slice(first,first+length) : null;
+    }
+    for(let i=0;i<n;++i) {
+      const {addr,count,slotIndex}=rows[i], verdict=output[2+2*i];
+      const primaryOwner=take(), sharedOwners=[];
+      for(let j=1;j<count;++j) {
+        const name=take();
+        if(name!==null) sharedOwners.push(name);
+      }
+      if(verdict) result.set(addr,{addr,primaryOwner,sharedOwners,slotIndex,isShared:verdict===2});
+    }
+    rows=[]; names=[]; chars=0;
+  }
+  for(const [key,raw] of source instanceof Map ? source : Object.entries(source)) {
+    const obj=raw && typeof raw==='object' ? raw : null;
+    const addr=parseAddress(key)??parseAddress(obj?.fnVa);
+    if(addr==null) continue;
+    const primary=typeof raw==='string' ? raw : obj?.primaryOwner;
+    const shared=Array.isArray(obj?.sharedOwners) ? obj.sharedOwners : [];
+    if(rows.length>=8192 || chars>500000 || names.length>65536) flush();
+    const count=1+shared.length;
+    rows.push({addr,count,shared:+!!obj?.isShared,slotIndex:Number.isSafeInteger(obj?.slotIndex)?obj.slotIndex:null});
+    for(let i=0;i<count;++i) {
+      const value=i?shared[i-1]:primary, name=typeof value==='string'?value:'';
+      names.push(name);
+      chars+=name.length;
+    }
+  }
+  flush();
+  return result.size ? result : null;
+}
+
+// REG-AUTO-RANK-REGION (tests/wasm-auto-rank.test.mjs). Providers can
+// return unsorted, duplicated VAs. Query the engine's global reference
+// index with one inclusive band, preserving the original row ordinals.
+// The exclusive end may equal 2^64. Never wrap a foreign VA to fit.
+/**
+ * @param {bigint | null} lo
+ * @param {bigint | null} hi
+ * @param {(value: unknown) => bigint | null} parse
+ */
+function rankRegion(rows, lo, hi, parse) {
+  if (lo==null || !rows.length) return rows;
+  const max=0xffffffffffffffffn;
+  const wide=hi-lo>max+1n;
+  const origin=hi>max+1n ? lo : 0n;
+  const result=[];
+  for (let first=0;first<rows.length;first+=32768) {
+    const count=Math.min(32768,rows.length-first);
+    const ids=new Uint32Array(count), addresses=new BigUint64Array(count);
+    let n=0,left=lo-origin,last=hi-origin-1n;
+    if (wide) {
+      // REG-REGION-WIDE. For providers spanning more than 2^64 bytes,
+      // native lexicographic ordering gives compact, non-aliasing IDs.
+      // Equal-length hexadecimal keys have the same order as unsigned
+      // addresses. Prefix the digit count to compare different lengths.
+      const encode=va=>{
+        const digits=va.toString(16);
+        return digits.length.toString().padStart(10,'0')+digits;
+      };
+      const keys=[encode(lo),encode(hi)];
+      for (let i=0;i<count;++i) {
+        const addr=parse(rows[first+i].addr);
+        if (addr==null) continue;
+        ids[n++]=first+i;
+        keys.push(encode(addr));
+      }
+      const order=new Map(sortedWords(keys,true).map((key,i)=>[key,BigInt(i)]));
+      left=order.get(keys[0]);
+      last=order.get(keys[1])-1n;
+      for (let i=0;i<n;++i) addresses[i]=order.get(keys[i+2]);
+    } else {
+      for (let i=0;i<count;++i) {
+        const addr=parse(rows[first+i].addr);
+        if (addr==null) continue;
+        const va=addr-origin;
+        if (va<0n || va>max) continue;
+        ids[n]=first+i;
+        addresses[n++]=va;
+      }
+    }
+    const bands=hi===lo ? 0 : 1;
+    const bytes=8+16*(bands+n);
+    const order=requireAutoBatch('auto_rank_region','hex_auto_structure',bytes,(run,buffer,ptr)=>{
+      const words=new Uint32Array(buffer,ptr,bytes/4);
+      const values=new BigUint64Array(buffer,ptr,bytes/8);
+      values[0]=0n;
+      if (bands) {
+        values[1]=left;
+        values[2]=last;
+      }
+      values.set(addresses.subarray(0,n),1+2*bands);
+      if (run(ptr,bytes,14,n,bands,0)!==0 || words[1]>n) return null;
+      const base=2+4*bands+2*n;
+      for (let i=0;i<words[1];++i) {
+        const id=words[base+2*i];
+        if (id>=n) return null;
+        ids[i]=ids[id];
+      }
+      return ids.subarray(0,words[1]);
+    });
+    for (const i of order) result.push(rows[i]);
+  }
+  return result;
+}
+
 // These lookups supply immutable input columns. Callers may mutate or retire
 // the ProgramIndex after an investigation, so caches never cross a run.
 export function prepareAutoRank(opts) {
@@ -40,11 +181,10 @@ export function prepareAutoRank(opts) {
     regionLo, regionHi, program} = opts;
   const labels = Array.from(strings || []).filter(s => typeof s?.text === 'string');
   const labelHits = matchPresets(dictionary, labels.map(s => s.text));
-  const inRegion = a => regionLo == null || (a >= regionLo && a < regionHi);
-  const names = [];
+  const symbolRows = [];
   const seen = new Set();
   function append(addr, name) {
-    if (typeof name === 'string' && name && inRegion(addr)) names.push({addr, name});
+    if (typeof name === 'string' && name) symbolRows.push({addr,name});
   }
   if (symbols?.symbolCount > 0 || symbols?.renames?.size > 0) {
     const addrs = symbols.addrs || [];
@@ -55,18 +195,22 @@ export function prepareAutoRank(opts) {
     }
     for (const [addr, row] of normalizedRenames || []) if (!seen.has(addr)) append(addr, row.name);
   }
+  const names=rankRegion(symbolRows,regionLo,regionHi,opts.safeAddress);
   const nameHits = matchPresets(dictionary, names.map(s => s.name), 1);
-  const owners = new Map();
-  function ownerEntry(name, entry, shared) {
-    if (!owners.has(name)) owners.set(name, []);
-    owners.get(name).push({entry, shared});
+  const ownerIds = new Map(), entries = [], tokens = [], shared = [];
+  function ownerEntry(name, entry, isShared) {
+    if (!ownerIds.has(name)) ownerIds.set(name,ownerIds.size);
+    tokens.push(ownerIds.get(name));
+    entries.push(entry);
+    shared.push(isShared);
   }
-  for (const entry of normalizedClassOwners?.values() || []) {
-    if (!inRegion(entry.addr)) continue;
+  const ownerRows=normalizedClassOwners?.values() || [];
+  for (const entry of regionLo==null ? ownerRows : rankRegion(Array.from(ownerRows),regionLo,regionHi,opts.safeAddress)) {
     if (entry.primaryOwner) ownerEntry(entry.primaryOwner, entry, false);
     for (const name of entry.sharedOwners) ownerEntry(name, entry, true);
   }
-  const ownerNames = Array.from(owners.keys());
+  const ownerNames=Array.from(ownerIds.keys());
+  const owners={...rankLinks(tokens,ownerNames.length),entries,shared};
   const ownerHits = matchPresets(dictionary, ownerNames, 10);
   const vendor = vendorLookup(vendors, 7), textVendor = vendorLookup(null, 6);
   const matchedNames = [];
@@ -74,7 +218,7 @@ export function prepareAutoRank(opts) {
   for (const hits of ownerHits.values()) for (const i of hits.keys()) {
     const name = ownerNames[i];
     matchedNames.push(name);
-    for (const {entry} of owners.get(name)) matchedNames.push(entry.primaryOwner);
+    for (let k=owners.heads[i];k;k=owners.next[k-1]) matchedNames.push(entries[k-1].primaryOwner);
   }
   vendor.load(matchedNames);
   return {
@@ -102,34 +246,35 @@ function readLabel(ms, u, users) {
 }
 
 function materializeLabels(ctx, id, flags) {
-  const slot = identitySlots(), rows = [];
+  const rows = [];
   for (const [i, m] of ctx.labelHits.get(id)) {
     const s = ctx.labels[i];
     const item = {addr:s.addr, text:s.text, score:m.score, diagFactor:m.diagFactor,
       effectiveScore:m.effectiveScore, byteLength:s.byteLength, term:m.term, region:s.region};
-    rows.push({...makePick(s.addr, s.addr, s.text, m, slot(s.addr + ':' + s.text)), item});
+    rows.push({...makePick(s.addr, s.addr, s.text, m, 0), item});
   }
   return pick(rows, 0, flags);
 }
 
 function materializeNames(ctx, id, flags, machine) {
-  const slot = identitySlots(), rows = [];
+  const rows = [];
   for (const [i,m] of ctx.nameHits.get(id)) {
     const {addr, name} = ctx.names[i], dest = ctx.functionAt(addr, addr);
-    rows.push({...makePick(addr, dest, name, m, slot(dest), +machine.byAddr.has(dest),
+    rows.push({...makePick(addr, dest, name, m, 0, +machine.byAddr.has(dest),
       encodeVendor(ctx.vendor(name))), site:addr, dest});
   }
   return pick(rows, 1, flags);
 }
 
 function materializeOwners(ctx, id, flags, machine) {
-  const slot = identitySlots(), rows = [];
+  const rows = [];
   for (const [i, m] of ctx.ownerHits.get(id)) {
     const name = ctx.ownerNames[i];
-    for (const {entry, shared} of ctx.owners.get(name)) {
-      const a = entry.addr;
+    const {heads,next,entries,shared:flagsByRow}=ctx.owners;
+    for (let k=heads[i];k;k=next[k-1]) {
+      const entry=entries[k-1], shared=flagsByRow[k-1], a=entry.addr;
       const bits = +machine.byAddr.has(a) | +shared << 1 | +!!entry.primaryOwner << 2;
-      rows.push({...makePick(a, a, name, m, slot(a), bits, encodeVendor(ctx.vendor(name)),
+      rows.push({...makePick(a, a, name, m, 0, bits, encodeVendor(ctx.vendor(name)),
         encodeVendor(ctx.vendor(entry.primaryOwner))), entry, shared});
     }
   }
@@ -192,9 +337,8 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
       detail:{owner:name, name, primaryOwner:entry.primaryOwner, sharedOwners:entry.sharedOwners,
         slotIndex:entry.slotIndex, isShared:entry.isShared, term:match.term, matchKind:shared?'shared':'primary'}});
   }
-  machine.execute(stage.evidence, events);
-  for (const e of events) {
-    if (e.out[0] || e.out[2]) addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
+  for (const e of machine.execute(stage.evidence, events).emitted) {
+    addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
   }
   return labels;
 }
@@ -246,10 +390,8 @@ function resolver(ctx, id, machine, kind) {
   function finish(selected) {
     if (!selected.length) return;
     const final = selected.map(c => ({c, input:[c.id,c.symbol.flags,0,0,0,4]}));
-    machine.execute(stage.classify, final);
-    for (const {c,out} of final) {
+    for (const {c,out} of machine.execute(stage.classify, final).emitted) {
       const vendor = attribution[out[2]];
-      if (!vendor) continue;
       c.value.vendor = vendor;
       if (out[1]) addReason(c, 'vendor', out[1], {vendor:vendor.vendor,kind:vendor.kind,
         where:vendor.where,name:vendor.name || null,text:vendor.text || null}, kind);
@@ -278,8 +420,7 @@ function resolver(ctx, id, machine, kind) {
     const added = machine.rows.slice(base);
     classify(added, edges.map(e => e.name), true);
     const events = edges.map(e => ({input:[e.src.id,e.dst.id,+e.outgoing,features.get(e.name).score], e, out:null}));
-    machine.execute(stage.expand, events);
-    for (const {e,out} of events) {
+    for (const {e,out} of machine.execute(stage.expand, events).emitted) {
       const {src,dst,edge,outgoing,name} = e;
       if (out[1]) addReason(src, outgoing?'callee-name':'caller-name', out[3], {name,addr:edge.addr,site:edge.site}, kind);
       if (out[0]) addReason(dst, outgoing?'called-by-match':'calls-match', out[0], outgoing
@@ -305,8 +446,7 @@ function body(ctx, machine, kind) {
     const st = v.stats;
     events.push({c,input:[id,v.calledCount || 0,st?.total || 0,st?.numeric || 0,st?.store || 0,st?.cmp || 0]});
   }
-  machine.execute(stage.body, events);
-  for (const {c,out} of events) {
+  for (const {c,out} of machine.execute(stage.body, events).emitted) {
     const st = c.value.stats;
     if (out[1]) addReason(c, 'popular', out[1], {n:c.value.calledCount,complete:!ctx.program.callsCapped}, kind);
     if (!st) continue;
@@ -319,7 +459,7 @@ function body(ctx, machine, kind) {
 }
 
 function finalize(ctx, machine, limit) {
-  const {ids, slots} = machine.execute(stage.final);
+  const {ids, slots, total} = machine.execute(stage.final);
   const values = [];
   for (const id of ids) {
     const c = machine.rows[id], v = c.value;
@@ -357,7 +497,7 @@ function finalize(ctx, machine, limit) {
   }
   const candidates = values.slice(0, limit);
   sortReasons(Array.from(new Set([...semanticCandidates,...candidates].map(c => c.reasons)), reasons => ({reasons})));
-  return {candidates, semanticCandidates, total:ids.length};
+  return {candidates, semanticCandidates, total};
 }
 
 export function rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind) {

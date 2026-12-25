@@ -480,7 +480,8 @@ export async function pinpointLocation(opts) {
    * すでに目的で絞ったあとなので、値の総数から始める必要はない。
    * ただし「この中に無い」ぶんの重みは残しておく。
    */
-  for (const e of list) e.fusion = fuse(e.evidence, { candidates: list.length, absent: 12 });
+  if (o.autoWasm) o.autoEvidence.fuseBatch(list, { candidates: list.length, absent: 12 });
+  else for (const e of list) e.fusion = fuse(e.evidence, { candidates: list.length, absent: 12 });
   order(list);
 
   /*
@@ -609,9 +610,9 @@ export async function pinpointFunction(opts) {
   const candidates = [];
   const candByKey = new Map();
   const build = native ? native.build : c => buildFunctionCandidate(c, goal, o);
-  for (const rawCand of (native ? native.inputs : ranked.slice(0, 60))) {
+  for (const [index,rawCand] of (native ? native.inputs : ranked.slice(0, 60)).entries()) {
     if (!rawCand || rawCand.addr == null) continue;
-    const built = build(rawCand);
+    const built = build(rawCand,index);
     const existing = candByKey.get(built.key);
     if (existing) {
       if (Array.isArray(rawCand.strings) && rawCand.strings.length) {
@@ -720,7 +721,8 @@ export async function pinpointFunction(opts) {
     }
   }
 
-  for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
+  if (o.autoWasm) o.autoEvidence.fuseBatch(candidates, { candidates: universe });
+  else for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
   order(candidates);
   let result = decide(candidates);
 
@@ -978,7 +980,8 @@ export async function pinpointFunction(opts) {
         checked++;
       }
       if (dirty.length) {
-        for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
+        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
+        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
         order(candidates);
         result = decide(candidates);
       }
@@ -1005,7 +1008,8 @@ export async function pinpointFunction(opts) {
         checked++;
       }
       if (dirty.length) {
-        for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
+        if (o.autoWasm) o.autoEvidence.fuseBatch(dirty, { candidates: universe });
+        else for (const c of dirty) c.fusion = fuse(c.evidence, { candidates: universe });
         order(candidates);
         result = decide(candidates);
       }
@@ -1048,7 +1052,8 @@ export async function pinpointFunction(opts) {
     }
   }
   if (structuralDirty) {
-    for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
+    if (o.autoWasm) o.autoEvidence.fuseBatch(candidates, { candidates: universe });
+    else for (const c of candidates) c.fusion = fuse(c.evidence, { candidates: universe });
     order(candidates);
     result = decide(candidates);
   }

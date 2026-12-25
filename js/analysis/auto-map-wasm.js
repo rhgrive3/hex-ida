@@ -3,7 +3,7 @@ import { CATEGORY_ICON, categoryLabel } from '../appmap.js';
 import { featureIdAt } from '../features.js';
 import { autoApiBatch } from './auto-api-wasm.js';
 import { autoVendorBatch, vendorsOf } from '../vendors.js';
-import { summaryBatch, scanSummaryText, summaryAddress } from './auto-summary-wasm.js';
+import { summaryBatch, scanSummaryText, summaryAddress, addressRows } from './auto-summary-wasm.js';
 
 const CLASS_WORDS = 394, GROUP_WORDS = 422, STRING_GROUP_WORDS = 20 + 18 * 304;
 const API_CATEGORIES = [
@@ -66,12 +66,13 @@ function method(cls, index) {
   return index < n ? cls.methods[index] : cls.classMethods[index - n];
 }
 
-function queryMethods(ctx, classes, rows, details) {
+function queryMethods(ctx, classes, rows, details, pending) {
   const { program, symbols, strings } = ctx;
   const referenced = [], slots = [], callees = [];
   for (let i = 0; i < classes.length; ++i) {
     const p = 1 + i * CLASS_WORDS, request = rows[p + 8];
     if (!request) continue;
+    pending.push(p);
     rows.fill(0, p + 34, p + 106);
     const m = method(classes[i], rows[p + 7]);
     const range = m?.addr == null ? null : program.functionRange(m.addr);
@@ -128,8 +129,20 @@ function classify(ctx, classes, vendorData) {
   });
   let rows = summaryBatch(11, input, classes.length, hosts);
   while (rows[0]) {
-    queryMethods(ctx, classes, rows, details);
-    rows = summaryBatch(11, rows, classes.length, hosts, 1);
+    // Rows are independent. WASM emits a zero request once that class
+    // is finished. Keep completed rows here for the final ordered pass.
+    const pending = [];
+    queryMethods(ctx, classes, rows, details, pending);
+    for (let i = 0; i < pending.length; ++i) {
+      const p = pending[i];
+      input.set(rows.subarray(p, p + CLASS_WORDS), 1 + i * CLASS_WORDS);
+    }
+    const batch = summaryBatch(11, input.subarray(0, 1 + pending.length * CLASS_WORDS), pending.length, hosts, 1);
+    rows[0] = batch[0];
+    for (let i = 0; i < pending.length; ++i) {
+      const p = 1 + i * CLASS_WORDS;
+      rows.set(batch.subarray(p, p + CLASS_WORDS), pending[i]);
+    }
   }
   if (ctx.program) {
     for (let i = 0; i < classes.length; ++i) {
@@ -243,11 +256,24 @@ export function autoMap({ fields, program, symbols, strings }) {
   if (!plan[0]) return { subsystems: [], hasClasses: false, classCount: 0, byStrings: true };
   if (plan[0] === 1) return stringMap(source, program, symbols, plan);
   const byAddress = new Map();
+  // Keep the last text at a VA in each page. Later pages overwrite
+  // earlier ones in the provider-facing lookup map.
+  const addresses = [], labels = [];
+  function flush() {
+    const live = addressRows(addresses,true);
+    for (let i=0;i<live.length;++i) if (live[i]) byAddress.set(addresses[i],labels[i]);
+    addresses.length = labels.length = 0;
+  }
   for (const s of source) {
     if (typeof s?.text !== 'string') continue;
     const address = summaryAddress(s.addr);
-    if (address != null) byAddress.set(address, s.text);
+    if (address != null) {
+      addresses.push(address);
+      labels.push(s.text);
+      if (addresses.length===32768) flush();
+    }
   }
+  flush();
   const ctx = { program, symbols, strings: byAddress };
   const classes = Array.from(fields.classes.values()), items = [];
   const learned = vendorsOf(fields, { autoWasm: true });

@@ -347,7 +347,7 @@ export function findings(strings, program, symbols, limit = 50) {
 
 export async function autoAnalyze(opts) {
   const o = opts || {};
-  const { strings = [], program = null, symbols = null, region = null } = o;
+  const { strings = [], region = null } = o;
   // Progress/cancel callbacks are invocation authorities: only callable
   // values may be invoked. Truthy non-functions must not raise TypeError
   // mid-analysis (#3308).
@@ -355,13 +355,14 @@ export async function autoAnalyze(opts) {
   const cancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
   const { createAutoControl } = await import('./analysis/auto-control-wasm.js');
   const control = createAutoControl(o, GOALS.length);
-  const [{ autoStringSummary, autoNotable, autoStringsByFunction, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
+  const [{ autoStringSummary, autoNotable, autoStringsByFunction, autoMutationSites, autoDeepUpdates }, { autoMap }, { autoEvidence }, { autoShapeIndex }, { ensureAutoModel }, { inferRoleWasm }, { autoStructure, autoIndices }, { autoTree }, { autoXref }, { autoObjc }] = await Promise.all([
     import('./analysis/auto-summary-wasm.js'), import('./analysis/auto-map-wasm.js'),
     import('./analysis/auto-fusion-wasm.js'), import('./analysis/auto-shapes-wasm.js'),
     import('./analysis/auto-verify-wasm.js'), import('./analysis/auto-role-wasm.js'),
     import('./analysis/auto-structure-wasm.js'), import('./analysis/auto-tree-wasm.js'), import('./analysis/auto-xref-wasm.js'), import('./analysis/auto-objc-wasm.js'),
   ]);
 
+  const { program, symbols } = autoIndices(o.program ?? null, o.symbols ?? null);
   const report = {
     map: null, engine: null, features: [], goals: [], pinned: [], confirmed: [],
     settled: [], unsettled: [], unexamined: [], notable: [], findings: [], deep: [],

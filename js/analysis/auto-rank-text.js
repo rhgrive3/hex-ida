@@ -21,7 +21,7 @@ function decode(units, offset, size) {
   if (offset > units.length || size > units.length - offset) throw new RangeError('invalid WASM match span');
   let text = '';
   for (let i = 0; i < size; i += 4096) {
-    text += String.fromCharCode(...units.subarray(offset + i, offset + Math.min(i + 4096, size)));
+    text += String.fromCharCode.apply(null,units.subarray(offset + i, offset + Math.min(i + 4096, size)));
   }
   return text;
 }

@@ -164,8 +164,9 @@ export function autoFunctions(o, goal, ranked) {
   }
   const inputs = batch(mode.ranked,ranked.map(c => [+(c?.addr != null)])).selected.map(({i}) => ranked[i]);
   preload(inputs.map(c => c.name));
-  function build(c) {
-    const ev = [], owner = o.fields ? o.autoEvidence.location.ownerOf(o.fields,c.addr) : null;
+  const owners=o.fields ? o.autoEvidence.location.ownersFor(o.fields,inputs) : [];
+  function build(c,index) {
+    const ev = [], owner = !o.fields ? null : index==null ? o.autoEvidence.location.ownerOf(o.fields,c.addr) : owners[index];
     const name = c.name || null;
     preload([name]);
     const details = names.get(name);

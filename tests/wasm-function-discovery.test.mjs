@@ -392,3 +392,58 @@ test('REG-DISCOVERY-LOAD-ABORT: cancellation settles before the delayed dyld dec
     delete globalThis[key];
   }
 });
+
+test('REG-DISCOVERY-CHAIN: solve adjacent branch runs once and keep the pass-order cap', async () => {
+  // Both runs point outside the region. Their trailing RETs seed two
+  // known starts. With one free slot the left run must win the tie.
+  const branch = 0x14010000;
+  async function run(words, limit, bridge) {
+    const w = loadWorker(bridge || {});
+    w.binary = new Blob([Uint32Array.from(words)]);
+    w.limit = limit;
+    w.auto = !!bridge;
+    return vm.runInContext(`(async () => {
+      file=binary; fileSize=BigInt(file.size);
+      const region={id:'r',fileOffset:0n,vmAddr:0xffff000000000000n,size:fileSize,exec:true};
+      const result=await guessFunctions({regionId:'r',limit,autoWasm:auto,requestId:1,epoch:0},
+        {region,slice:{regions:[region],info:{architecture:'arm64',isArm64:true}}});
+      return Array.from(result.starts, a=>Number((a-region.vmAddr)/4n)).join(',');
+    })()`, w);
+  }
+  const words=[branch,branch,branch,RET,NOP,branch,branch,branch,RET];
+  const calls=[];
+  const batch={...engine,wasmDiscoveryDecisions(data,op,n,mode,...rest) {
+    if (op===22) calls.push(mode);
+    return engine.wasmDiscoveryDecisions(data,op,n,mode,...rest);
+  }};
+  for (const cap of [3,4,5,6,400000]) {
+    const oracle=await run(words,cap);
+    if (cap===3) assert.equal(oracle,'2,3,8');
+    assert.equal(await run(words,cap,batch),oracle);
+  }
+  assert.equal(calls.filter(m=>m===7).length,5);
+  assert.equal(calls.includes(5),false);
+  // REG-DISCOVERY-EVENTS: each retained B must see its successor even
+  // when every single word, including the final RET, arrives separately.
+  const eventCalls=calls.filter(m=>m===8).length;
+  assert.ok(eventCalls>0);
+  assert.equal(await run(words,4,{...batch,DISCOVERY_SCAN_WORDS:1}),await run(words,4));
+  assert.ok(calls.filter(m=>m===8).length>=eventCalls+words.length);
+  await assert.rejects(run(words,6,{...engine,wasmDiscoveryDecisions(data,op,n,mode,...rest) {
+    return op===22 && mode===8 ? null : engine.wasmDiscoveryDecisions(data,op,n,mode,...rest);
+  }}),{code:'AUTO_WASM_REQUIRED'});
+  await assert.rejects(run(words,6,{...engine,wasmDiscoveryDecisions(data,op,n,mode,...rest) {
+    return op===22 && mode===7 ? null : engine.wasmDiscoveryDecisions(data,op,n,mode,...rest);
+  }}),{code:'AUTO_WASM_REQUIRED'});
+  const many=new Uint32Array(32771).fill(branch);
+  many[many.length-1]=RET;
+  const starts=(await run(many,400000,batch)).split(',');
+  assert.equal(starts.length,many.length-1);
+  assert.equal(starts[0],'1');
+  assert.equal(starts.at(-1),'32770');
+  // An internal branch target stops propagation even halfway through a run.
+  const blocked=[0x14000002,branch,branch,branch,RET];
+  assert.equal(await run(blocked,10,batch),'3,4');
+  assert.equal(engine.wasmDiscoveryDecisions(new Uint32Array(5),22,2,7,1),null);
+  assert.equal(engine.wasmDiscoveryDecisions(new Uint32Array(6),22,2,7,1),null);
+});

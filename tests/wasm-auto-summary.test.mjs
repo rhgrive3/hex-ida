@@ -8,6 +8,7 @@ import { buildAppMap, buildStringMap } from '../js/appmap.js';
 import { autoApiBatch } from '../js/analysis/auto-api-wasm.js';
 import { autoMap } from '../js/analysis/auto-map-wasm.js';
 import { autoStringSummary, autoNotable, summaryBatch } from '../js/analysis/auto-summary-wasm.js';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 
 const levels = { high: 0, medium: 1, normal: 1, low: 2 };
@@ -126,6 +127,51 @@ test('REG-SUMMARY-TOP / #4044: sampling, unbounded ends, recognition dedup and e
   assert.equal(missingRegion.sampled, true);
 });
 
+test('REG-AUTO-TOP-COLUMNS: recognition keeps source identity, scores and ties across compact windows', () => {
+  const base = 0xf000000000000000n;
+  const region = { vmAddr: base, size: 256n };
+  const row = (address, score, classification = 'APPLICATION') => ({ address, score, classification });
+  const records = Array(32775).fill(row(base, 1, 'SDK'));
+  records[0] = row(base - 4n, 1);
+  records[32766] = row(base + 4n, 0.78);
+  records[32767] = row(base + 8n, 0.78);
+  records[32768] = row(base + 8n, 0.78);
+  records[32769] = row(String(base + 12n), 0.994);
+  records[32770] = row(-1, 1);
+  records[32771] = row(base + 16n, NaN);
+  records[32772] = row(1n << 64n, 1);
+  records[32773] = row(base + 256n, 1);
+  const before = getWasmCallCount('auto.summary.18');
+  const out = autoNotable(null, null, region, { complete: true, records });
+  assert.deepEqual(out.map(r => [r.addr, r.score]), [
+    [base + 12n, 99], [base + 4n, 78], [base + 8n, 78], [base + 16n, 0],
+  ]);
+  assert.equal(out[0].recognition, records[32769]);
+  assert.equal(out[2].recognition, records[32767]);
+  assert.equal(getWasmCallCount('auto.summary.18') - before, 2);
+  assert.throws(() => summaryBatch(18, new Uint32Array(732), 1), { code: 'AUTO_WASM_REQUIRED' });
+});
+
+test('REG-AUTO-CLASS-REQUESTS: sparse callbacks preserve class order and original evidence after compaction', () => {
+  const classes = new Map();
+  for (let i = 0; i < 259; ++i) {
+    const name = 'Thing' + i;
+    const methods = Array.from({ length: i % 59 ? i % 3 : 64 }, (_, j) =>
+      ({ addr: BigInt(i * 64 + j), sel: 'operation' + j }));
+    classes.set(name, { name, methods, classMethods: [], ivars: [] });
+  }
+  const opts = {
+    fields: { classes, classCount: classes.size },
+    strings: [{ addr: 5n, text: 'VerifyPayment' }, { addr: 6n, text: 'battle' }],
+    program: {
+      functionRange: start => ({ start, end: start + 4n }),
+      callCountOf: addr => Number(addr % 9n),
+      refsFrom: start => start % 31n === 0n ? [{ target: 5n + (start % 2n) }] : [],
+    },
+  };
+  assert.deepEqual(autoMap(opts), buildAppMap(opts));
+});
+
 test('REG-SUMMARY-CLASS: stable groups, name exclusions, method interleaving, API precedence and #5208 bounded extents', () => {
   const names = ['ItemClass', 'LayoutGuide', 'PlayerPrefs', 'HashMap', 'Party', 'ThirdParty',
     'AdjustSDK', 'BattleManager', 'MapData', 'UnitTest', 'HUD', 'FileManager', 'UNKNOWN', 'SETTINGS'];
@@ -224,4 +270,154 @@ test('REG-AUTO-SECTION-WINDOWS: const views require exact names and a complete f
   assert.deepEqual(out.map(x=>[x.name,x.bytes.byteOffset,x.bytes.length,x.va]),
     [['__DATA_CONST.__const',64,32,0xffffffffffffffffn],['.data.rel.ro',0,16,null]]);
   assert.equal(out[0].bytes.buffer,bytes.buffer);
+});
+
+test('REG-SUMMARY-NAMES: duplicate high addresses keep the last symbol across pages and user renames win', () => {
+  const base = 0xff01000000000001n;
+  const funcs = new BigUint64Array([base,base+4n]);
+  const addrs = new BigUint64Array(65537);
+  addrs[0] = base+4n;
+  addrs[65535] = addrs[65536] = base;
+  const names = new Array(addrs.length).fill('other');
+  names[65535] = 'old';
+  names[65536] = 'last';
+  const symbols = {funcs,functionCount:2,addrs,names,renames:new Map([[String(base+4n),'rename']])};
+  const program = {functionRange:start=>({start,end:start+4n}),statsOf:()=>({total:3,numeric:2}),callCountOf:()=>2};
+  const before = getWasmCallCount('auto.summary.19');
+  const result = autoNotable(program,symbols,{vmAddr:base,size:8n});
+  assert.equal(getWasmCallCount('auto.summary.19')-before,2);
+  assert.deepEqual(result.map(row=>row.name),['last','rename']);
+});
+
+test('REG-INPUT-SECTIONS: file projections preserve packing priority, prefixes and read-only constraints', async () => {
+  const {buildWasmAnalysisInputs} = await import('../js/analysis/wasm-input-builder.js');
+  const regions = ['.rodataX','.rodata.a','__DATA,__const','__DATA,__data','.data.rel.ro.lib',
+    '__DATA_CONST.__const\0','.rdata','__objc_classlist','__TEXT.__cstring','.rdata.'+'x'.repeat(60)]
+    .map((name,i)=>({name,write:i===6,fileOffset:32*i,vmAddr:BigInt(i*32),size:32}));
+  regions.push({exec:true,section:'__stubs',size:32,vmAddr:0xfffffffffffffff8n,fileOffset:0},
+    {exec:true,section:'__text',size:32,vmAddr:20n,fileOffset:32});
+  const app = {store:{get:key=>key==='regions'?regions:null},backend:{file:new Blob([new Uint8Array(320)])}};
+  for (const opts of [{fileBackedOnly:true},{rttiOnly:true},{region:regions.at(-2)},{}]) {
+    const expected = await buildWasmAnalysisInputs(app,opts);
+    const before = getWasmCallCount('auto_structure.24');
+    assert.deepEqual(await buildWasmAnalysisInputs(app,{...opts,autoWasm:true}),expected);
+    assert.equal(getWasmCallCount('auto_structure.24')-before,1);
+  }
+});
+
+test('REG-AUTO-VA-ROWS: full-width callers, duplicate labels and cross-page caps', async () => {
+  const {addressRows} = await import('../js/analysis/auto-summary-wasm.js');
+  const high = 0x8000000000000001n;
+  const keys = [high,1n,undefined,high,0n,null,1n,0n];
+  const before = getWasmCallCount('auto.summary.20');
+  assert.deepEqual([...addressRows(keys)],[1,2,0,1,5,0,2,5]);
+  assert.deepEqual([...addressRows(keys,true)],[0,0,0,1,0,0,1,1]);
+  assert.deepEqual([...addressRows([0n,1n<<64n,-1n,0n,-1n])],[1,2,3,1,3]);
+  const strings = Array.from({length:2060},(_,i)=>({addr:BigInt(i),text:'label '+i}));
+  const refs = {functionsReferencing:addr=>[addr>=2040n?high:1n,...Array(15).fill(undefined)]};
+  const map = autoStringsByFunction(refs,strings);
+  assert.deepEqual([...map.keys()],[1n,high]);
+  assert.deepEqual(map.get(high),strings.slice(2040,2056).map(s=>s.text));
+  assert.equal(getWasmCallCount('auto.summary.20')-before,5);
+  assert.throws(()=>summaryBatch(20,new Uint32Array(4),1),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-SUMMARY-SPANS: stream long ranges, first-owner partial coverage and sparse winners across pages', async () => {
+  const { autoIndices } = await import('../js/analysis/auto-structure-wasm.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { ProgramIndex } = await import('../js/program.js');
+  const base = 0xff00000000000000n, words = 262161;
+  const second = base + BigInt(words * 4);
+  const funcs = BigUint64Array.from({ length: 8200 }, (_, i) => i ? second + BigInt((i - 1) * 16) : base);
+  const region = { vmAddr: base, size: funcs.at(-1) + 16n - base, exec: true };
+  const ends = new BigUint64Array(funcs.length);
+  ends[0] = second;
+  ends[1] = second + 15n;
+  const sym = new SymbolIndex({ funcs, funcEnds: ends, regions: [region] });
+  const scan = (vmAddr, kinds, kindsCovered = kinds.length) => ({ vmAddr, kinds, words: kinds.length, kindsCovered });
+  const callTo = BigUint64Array.from({ length: 24 }, (_, i) => funcs[[0, 1, 2, 8199][i % 4]]);
+  const raw = new ProgramIndex({ callTo, callFrom: new BigUint64Array(callTo.length), kindRegions: [
+    scan(base, Uint8Array.from({ length: words }, (_, i) => i % 28)),
+    scan(second, Uint8Array.of(6, 7, 14, 15), 2),
+    scan(second, Uint8Array.of(14, 15, 14, 15)),
+    scan(funcs[3], new Uint8Array(4 * (funcs.length - 3)).fill(11)),
+  ] }, sym, region);
+  const expected = notableFunctions(raw, sym, region);
+  const { program, symbols } = autoIndices(raw, sym);
+  const before = getWasmCallCount('auto.summary.21'), scalar = getWasmCallCount('auto_structure.33');
+  const result = autoNotable(program, symbols, region);
+  assert.deepEqual(result, expected);
+  assert.ok(result.some(r => r.addr === funcs[8199]));
+  assert.equal(result.find(r => r.addr === base).stats.total, words);
+  assert.equal(result.find(r => r.addr === second).stats.covered, false);
+  assert.equal(result.some(r => r.addr === funcs[2]), false);
+  assert.equal(getWasmCallCount('auto.summary.21') - before, 2);
+  assert.equal(getWasmCallCount('auto_structure.33'), scalar);
+  assert.throws(() => summaryBatch(21, new Uint32Array(778), 1), { code: 'AUTO_WASM_REQUIRED' });
+
+  const seen = [];
+  program.callCountOf = addr => { seen.push(addr); return 6; };
+  const small = { vmAddr: second, size: 48n };
+  const custom = autoNotable(program, symbols, small);
+  assert.deepEqual(seen, [second, funcs[3]]);
+  assert.equal(custom[0].called, 6);
+});
+
+test('REG-REF-BLOCK: native string groups keep unknown slots, duplicate sites, high keys and provider order',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const max=0xffffffffffffffffn,base=0x8000000000000000n;
+  const funcs=BigUint64Array.from({length:4100},(_,i)=>base+BigInt(16*i));
+  const symbols=new SymbolIndex({funcs});
+  const sites=[1n,1n,funcs[0],funcs[0]+1n,...funcs.slice(1,21)];
+  const refFrom=BigUint64Array.from([...sites,funcs[2],funcs[0]+2n]);
+  const refTo=BigUint64Array.from([...sites.map(()=>max),0n,0n]);
+  const source=new ProgramIndex({refFrom,refTo,refKind:new Uint8Array(refFrom.length)},symbols);
+  const {program}=autoIndices(source,symbols);
+  const strings=[{addr:max,text:'first'},{addr:0n,text:'second'},{addr:max,text:'third'},{addr:2n,text:'missing'}];
+  const before=getWasmCallCount('auto_structure.42');
+  const actual=autoStringsByFunction(program,strings);
+  assert.deepEqual(actual,autoStringsByFunction(source,strings));
+  assert.equal(actual.size,15);
+  assert.deepEqual(actual.get(base),['first','second','third']);
+  assert.equal(getWasmCallCount('auto_structure.42')-before,1);
+  // REG-REF-PAGES. Crossing a summary page must not resend the full reference index.
+  const pages=[strings[1],...Array(4095).fill(strings[3]),strings[2]];
+  const uploads=getWasmCallCount('auto_structure.41');
+  assert.deepEqual(autoStringsByFunction(program,pages).get(base),['second','third']);
+  assert.equal(getWasmCallCount('auto_structure.41')-uploads,1);
+  const dense=Array(4097).fill(strings[0]);
+  const groups=getWasmCallCount('auto_structure.42');
+  assert.deepEqual(autoStringsByFunction(program,dense).get(base),
+    Array(16).fill('first'));
+  assert.equal(getWasmCallCount('auto_structure.42')-groups,4);
+  const seen=[];
+  program.functionsReferencing=(addr)=>{seen.push(addr);return [{addr:0n}];};
+  assert.deepEqual(autoStringsByFunction(program,strings).get(0n),strings.map(s=>s.text));
+  assert.deepEqual(seen,strings.map(s=>s.addr));
+});
+
+test('REG-INPUT-BULK: contiguous automatic file reads use bounded pages and preserve caller ownership',async()=>{
+  const {buildWasmAnalysisInputs}=await import('../js/analysis/wasm-input-builder.js');
+  const {RangeReader}=await import('../js/bytesource/range-reader.js');
+  const lengths=[];
+  class FileProbe extends Blob {
+    slice(start,end) { lengths.push(end-start);return super.slice(start,end); }
+  }
+  const bytes=new Uint8Array(3*1024*1024+5);
+  bytes[0]=21; bytes[1024*1024]=45; bytes[bytes.length-1]=18;
+  const file=new FileProbe([bytes]);
+  const regions=[{section:'__text',segment:'__TEXT',exec:true,fileOffset:0,vmAddr:0n,size:bytes.length}];
+  const app={backend:{file},store:{get:key=>key==='regions'?regions:null}};
+  const projection=await buildWasmAnalysisInputs(app,{autoWasm:true});
+  assert.deepEqual(projection.codeBytes,bytes);
+  assert.deepEqual(lengths,[1048576,1048576,1048576,5]);
+  const reader=RangeReader.fromBlob(file,{pageSize:262144});
+  lengths.length=0;
+  await buildWasmAnalysisInputs(app,{autoWasm:true,reader});
+  assert.equal(lengths.length,13);
+  assert.equal((await reader.read(0,1))[0],21);
+  assert.equal(lengths.length,13);
+  reader.clear();
 });

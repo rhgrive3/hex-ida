@@ -77,7 +77,7 @@ function stable(value, active = new Set()) {
     active.delete(value);
   }
 }
-function canonicalFingerprintAddress(value) {
+export function canonicalFingerprintAddress(value) {
   if (value == null) return null;
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number') {
@@ -548,9 +548,8 @@ function hashTexts(texts, strict) {
 // The automatic symbol index contains no bytes, instructions or CFG.
 // Preserve v4's public shape, including independent mutable evidence lists.
 // Only encoding scalar inputs and projecting the native digest happen here.
-export function symbolFingerprints(functions) {
+export function symbolHashes(functions) {
   const results=[];
-  const empty=EMPTY_SORTED;
   let start=0;
   while (start<functions.length) {
     const rows=[];
@@ -583,26 +582,35 @@ export function symbolFingerprints(functions) {
       return true;
     });
     for (let i=0;i<rows.length;++i) {
-      const f=functions[start+i];
-      results.push(Object.freeze({
-        schema:'hex.function-fingerprint',version:FUNCTION_FINGERPRINT_VERSION,
-        address:canonicalFingerprintAddress(f.address),name:f.name||null,architecture:'unknown',size:f.size,
-        exactBytesHash:null,byteHash:null,normalizedBytesHash:null,normalizedByteHash:null,byteSample:[],
-        instructionSequenceHash:null,instructionBagHash:null,normalizedOperandsHash:null,
-        normalizedOperandBagHash:null,cfgHash:null,basicBlockHashes:empty,semanticHash:null,irHash:null,
-        cfg:{blocks:0,edges:0,exits:0,loops:0,calls:0},
-        semantic:{reads:[],writes:[],rmw:[],calls:[],returnOrigin:null,fieldShape:[],controlFlow:null,thresholds:[],operations:[]},
-        constants:empty,strings:empty,imports:empty,calls:empty,callees:[],callers:[],fieldAccessShape:empty,
-        stackShape:null,runtimeMetadata:empty,
-        objc:{class:f.objc?.class||null,selector:null,methodKind:null,selectors:[],ivars:[],protocols:[],categories:[],messageSendProfile:[]},
-        swift:{typeDescriptor:f.swift?.typeDescriptor||null,conformances:[],witnessUsage:[],vtableUsage:[],metadataAccessors:[],runtimeCalls:[],metadata:[]},
-        relocationNormalization:Object.freeze({confidence:1,masked:0,unknown:0}),
-        hash:header[3*i+2]?fnv64Hex(header[3*i],header[3*i+1]):null,
-      }));
+      results.push(header[3*i+2]?fnv64Hex(header[3*i],header[3*i+1]):null);
     }
     start+=rows.length;
   }
   return results;
+}
+
+export function symbolFingerprints(functions) {
+  const hashes = symbolHashes(functions);
+  return functions.map((f,i) => projectSymbolFingerprint(f,hashes[i]));
+}
+
+export function projectSymbolFingerprint(f, hash) {
+  const empty = EMPTY_SORTED;
+  return Object.freeze({
+    schema:'hex.function-fingerprint',version:FUNCTION_FINGERPRINT_VERSION,
+    address:canonicalFingerprintAddress(f.address),name:f.name||null,architecture:'unknown',size:f.size,
+    exactBytesHash:null,byteHash:null,normalizedBytesHash:null,normalizedByteHash:null,byteSample:[],
+    instructionSequenceHash:null,instructionBagHash:null,normalizedOperandsHash:null,
+    normalizedOperandBagHash:null,cfgHash:null,basicBlockHashes:empty,semanticHash:null,irHash:null,
+    cfg:{blocks:0,edges:0,exits:0,loops:0,calls:0},
+    semantic:{reads:[],writes:[],rmw:[],calls:[],returnOrigin:null,fieldShape:[],controlFlow:null,thresholds:[],operations:[]},
+    constants:empty,strings:empty,imports:empty,calls:empty,callees:[],callers:[],fieldAccessShape:empty,
+    stackShape:null,runtimeMetadata:empty,
+    objc:{class:f.objc?.class||null,selector:null,methodKind:null,selectors:[],ivars:[],protocols:[],categories:[],messageSendProfile:[]},
+    swift:{typeDescriptor:f.swift?.typeDescriptor||null,conformances:[],witnessUsage:[],vtableUsage:[],metadataAccessors:[],runtimeCalls:[],metadata:[]},
+    relocationNormalization:Object.freeze({confidence:1,masked:0,unknown:0}),
+    hash,
+  });
 }
 
 export function fingerprintFunctions(functions, strict = false) {

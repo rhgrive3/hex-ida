@@ -53,10 +53,18 @@ struct Output {
     top+=term.n*2;
   }
 };
+// The pair index already executes the matcher. Keep the winning span for
+// each goal in the current spelling only. Raw and normalized strings have
+// different boundaries, even when their characters differ only by case.
+struct FirstHit { U rule; Span span; };
+struct Hits {
+  U mask;
+  FirstHit first[31];
+};
 struct Subject {
   Text raw,norm;
   U* map;
-  U direct;
+  Hits direct,normalized;
   double quality;
   U possible;
 };
@@ -147,24 +155,35 @@ struct Dictionary {
       if(x.max!=1) { add(singles[fold(first)&1023],rule);return; }
     }
   }
-  U scan(U bucket,Text s,U i,U result) {
+  void scan(U bucket,Text s,U i,Hits& hits) {
     while(bucket) {
-      auto& r=rules[heads[bucket].rule];
+      const U index=heads[bucket].rule;
+      const auto& r=rules[index];
       bucket=heads[bucket].next;
       const U bit=1u<<r.id;
-      if(result&bit) continue;
+      if(all&bit) continue;
+      auto& best=hits.first[r.id];
+      // REG-RANK-FIRST (tests/wasm-auto-rank.test.mjs): "wallet coin" must
+      // prefer the earlier dictionary rule for coin, even at a later offset.
+      // A tie retains the leftmost occurrence because scan advances by unit.
+      if(hits.mask&bit) {
+        const U kind=rules[best.rule].kind;
+        if(kind<r.kind || (kind==r.kind && best.rule<=index)) continue;
+      }
       U budget=2000000;
-      if(vm.run(s,r.re.start,i,budget)!=none) result|=bit;
+      const U end=vm.run(s,r.re.start,i,budget);
+      if(end!=none) {
+        hits.mask|=bit;
+        best={index,{i,end}};
+      }
     }
-    return result;
   }
-  U mask(Text s) {
-    U result=all;
+  void mask(Text s,Hits& result) {
+    result.mask=all;
     for(U i=0;i<s.n;++i) {
-      result=scan(singles[fold(s[i])&1023],s,i,result);
-      result=scan(pairs[pair(s[i],s[i+1])],s,i,result);
+      scan(singles[fold(s[i])&1023],s,i,result);
+      scan(pairs[pair(s[i],s[i+1])],s,i,result);
     }
-    return result;
   }
   bool init(Text dict,Memory& mem,U mode) {
     U count=0,units=0;
@@ -200,6 +219,7 @@ struct Dictionary {
         } else {
           if(id>=columns) return false;
           if(!g.begin[kind]) g.begin[kind]=size;
+          else if(kind<=2 && g.end[kind]!=size) all|=1u<<id;
           g.end[kind]=size+1;
           if(kind<=2) {
             rules[size].id=id;
@@ -258,8 +278,9 @@ struct Dictionary {
     return 1;
   }
   Subject prepare(Text s,Memory& mem) {
-    const U rough=mask(s);
-    if(!rough) {
+    Subject sub{};
+    mask(s,sub.direct);
+    if(!sub.direct.mask) {
       bool high=false;
       for(U i=0;i<s.n;++i) if(s[i]>=128 || s[i]=='_' || upper(s[i])) { high=true;break; }
       if(!high) return {};
@@ -268,11 +289,13 @@ struct Dictionary {
     if(!map) { vm.failed=true;return {}; }
     __builtin_memset(map,0xff,4*s.n);
     auto norm=normalize(s,mem,vm.failed,false,false,map);
-    const U possible=rough|mask(norm);
-    if(!possible || exclude(s)) return {};
-    for(U i=0;i<s.n;++i) if(map[i]==none) map[i]=i?map[i-1]:0;
     if(eq(s,norm)) norm={};
-    return {s,norm,map,rough,0,possible};
+    else mask(norm,sub.normalized);
+    sub.possible=sub.direct.mask|sub.normalized.mask;
+    if(!sub.possible || exclude(s)) return {};
+    for(U i=0;i<s.n;++i) if(map[i]==none) map[i]=i?map[i-1]:0;
+    sub.raw=s; sub.norm=norm; sub.map=map;
+    return sub;
   }
   void block(const Goal& g,Text s,uint8_t* avoid,U* map=nullptr,U limit=0) {
     for(U i=g.begin[3];i<g.end[3];++i) {
@@ -289,15 +312,17 @@ struct Dictionary {
     }
   }
   Answer single(const Goal& g,Text s,Memory mem,U kind,Text raw,U* map,
-                bool& triggered,bool need_boundary=false) {
+                bool& triggered,bool need_boundary=false,const FirstHit* known=nullptr) {
     if(!s.n) return {};
-    bool hit=false;
-    for(U group=kind;group<=(kind==1?2u:kind) && !hit;++group) {
-      for(U i=g.begin[group];i<g.end[group];++i) {
-        if(vm.search(rules[i].re,s).start!=none) { hit=true;break; }
+    if(!known) {
+      bool hit=false;
+      for(U group=kind;group<=(kind==1?2u:kind) && !hit;++group) {
+        for(U i=g.begin[group];i<g.end[group];++i) {
+          if(vm.search(rules[i].re,s).start!=none) { hit=true;break; }
+        }
       }
+      if(!hit) return {};
     }
-    if(!hit) return {};
     auto* avoid=mem.take<uint8_t>(s.n);
     if(!avoid) { vm.failed=true;return {}; }
     __builtin_memset(avoid,0,s.n);
@@ -305,12 +330,16 @@ struct Dictionary {
     if(map) block(g,raw,avoid,map,s.n);
     Answer answer{};
     for(U group=kind;group<=(kind==1?2u:kind);++group) {
-      for(U i=g.begin[group];i<g.end[group];++i) {
+      if(known && group<rules[known->rule].kind) continue;
+      const U begin=known && group==rules[known->rule].kind ? known->rule : g.begin[group];
+      for(U i=begin;i<g.end[group];++i) {
         const auto& rule=rules[i];
         if(answer.score && kind!=4 && !rule.boundary) continue;
         U start=0;
         for(U k=0;k<8 && start<s.n;++k) {
-          const auto hit=vm.search(rule.re,s,start);
+          // A blocked first occurrence still counts towards the eight
+          // attempts. Continue the original search after its exact end.
+          const auto hit=known && known->rule==i && !k ? known->span : vm.search(rule.re,s,start);
           if(hit.start==none) break;
           if(!need_boundary || rule.boundary) triggered=true;
           if(answer.score && kind!=4) break;
@@ -331,9 +360,13 @@ struct Dictionary {
     if(!(sub.possible&(1u<<id))) return {};
     const auto& g=goals[id];
     bool triggered=false;
-    Answer best=single(g,sub.raw,mem,1,{},nullptr,triggered);
-    if(best.score<1 && sub.norm.n) {
-      auto normalized=single(g,sub.norm,mem,1,sub.raw,sub.map,triggered,filter);
+    const U bit=1u<<id;
+    Answer best{};
+    if(sub.direct.mask&bit) best=single(g,sub.raw,mem,1,{},nullptr,triggered,false,
+                                       all&bit ? nullptr : &sub.direct.first[id]);
+    if(best.score<1 && (sub.normalized.mask&bit)) {
+      auto normalized=single(g,sub.norm,mem,1,sub.raw,sub.map,triggered,filter,
+                             all&bit ? nullptr : &sub.normalized.first[id]);
       if(normalized.score>best.score) best=normalized;
     }
     if(filter && !triggered) return {};
@@ -604,8 +637,14 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     return;
   }
   if(mode==ClassScope) {
+    // scope depends only on Scoped and Currency. Compute each variant
+    // once per owner even if several goals request the same checks.
+    U values[2]={none,none};
     for(U id=0;id<d.columns;++id) {
-      const U features=d.scope(d.goals[id],s,mem,true);
+      const auto& goal=d.goals[id];
+      if(!(goal.flags&Scoped)) continue;
+      U& features=values[!!(goal.flags&Currency)];
+      if(features==none) features=d.scope(goal,s,mem,true);
       if(features) out.push(row,id,features,0);
     }
     return;
@@ -614,6 +653,11 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     Text field=normalize(s,mem,d.vm.failed,true);
     U role=0;
     while(role<7 && d.vm.search(d.roles[role],field).start==none) ++role;
+    // REG-AUTO-FIELD-MASKS (tests/wasm-auto-rank.test.mjs). The member
+    // metadata row carries three exact 31-bit columns in its unused doubles.
+    // Keep exactness separate: a role penalty can lower an exact match.
+    U matched=0,strong=0,exact_matches=0;
+    const U meta=out.used;
     if(mode==FieldDetails) out.push(row,31,role,s.n-strip(s).n,field);
     for(U id=0;id<d.columns;++id) {
       bool triggered=false;
@@ -627,7 +671,16 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
         score=0.4;
       }
       if(!(g.flags&(256u<<role))) score*=role<=2?0.45:role<=4?0.7:0.85;
+      matched|=1u<<id;
+      if(__builtin_floor(score*10000+0.5)>=6000) strong|=1u<<id;
+      if(exact) exact_matches|=1u<<id;
       out.push(row,id,role,exact,hit.term,score);
+    }
+    if(mode==FieldDetails && !out.full) {
+      auto& result=reinterpret_cast<Row*>(out.block+out.bytes)[-1-static_cast<int32_t>(meta)];
+      result.score=matched;
+      result.diag=strong;
+      result.effective=exact_matches;
     }
     return;
   }
@@ -644,8 +697,9 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     if(norm.n && !eq(norm,s)) normalized=d.prepare(norm,mem);
   }
   U possible=detail?(1u<<column):(raw.possible|normalized.possible);
-  if(mode==Names || mode==OwnerNames) possible&=raw.direct|normalized.direct;
+  if(mode==Names || mode==OwnerNames) possible&=raw.direct.mask|normalized.direct.mask;
   double diag=0;
+  U selector_mask=0;
   while(possible && !d.vm.failed && !out.full) {
     U id=__builtin_ctz(possible);
     possible&=possible-1;
@@ -657,6 +711,7 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     if(!best.score && !detail) continue;
     U flags=0,length=0;
     if(name && mode!=RawName) flags=d.features(id,s,info,mem,length,mode==OwnerDetails || mode==OwnerNames);
+    else if(mode==RawName) flags=(selector_mask|=1u<<id);
     else if(mode==Labels && !diag) diag=d.diagnostic(s);
     out.push(row,id,flags,length,best.term,best.score,diag?diag:1);
   }

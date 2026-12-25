@@ -1,3 +1,4 @@
+#include "auto_kind_counts.hpp"
 #include "auto_math.hpp"
 #include "../targets/arm64_decode.hpp"
 
@@ -35,6 +36,16 @@ bool rank(U* ptr, U words, U n, U split, U flags) {
   auto* rows = reinterpret_cast<Row*>(ptr + 2);
   auto* temp = rows + n;
   const auto before = [flags](const Row& x, const Row& y) {
+    if (flags & (8|16)) {
+      if (x.group!=y.group) return x.group<y.group;
+      if (x.va!=y.va) return x.va<y.va;
+      if (flags&16) {
+        if (x.offset!=y.offset) return x.offset<y.offset;
+        const V a=__builtin_bit_cast(V,x.value), b=__builtin_bit_cast(V,y.value);
+        if (a!=b) return a<b;
+      }
+      return x.attributes<y.attributes;
+    }
     if (flags & 2) {
       if (x.value != y.value) return x.value > y.value;
       if (x.group != y.group) return x.group > y.group;
@@ -53,6 +64,68 @@ bool rank(U* ptr, U words, U n, U split, U flags) {
     }
     ptr[0] = i; ptr[1] = j - split;
   }
+  return true;
+}
+
+// REG-REF-SITES. Stable sort preserves encounter order within each key.
+// Carry the last key across windows. Write the current count and sample
+// length against its first ordinal. A second pass below admits groups
+// in original encounter order, even when a group spans many pages.
+bool referenceGroups(U* p,U words,U n,U first,U samples) {
+  if (!n || n>16384 || words!=6+8*n || samples>1 || first>UINT32_MAX-n ||
+      p[3]>first || (p[3] && p[4]>=first)) return false;
+  auto& key=*reinterpret_cast<V*>(p);
+  auto* rows=reinterpret_cast<Row*>(p+6);
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (!p[3] || key!=r.va || p[2]!=r.group) {
+      key=r.va;
+      p[2]=r.group;
+      p[3]=0;
+      p[4]=r.index;
+      p[5]=first+i;
+    }
+    r.group=p[4];
+    r.offset=++p[3];
+    r.index=p[5];
+    r.attributes=!samples || p[3]<2 ? 0 : p[3]>16 ? 16 : p[3];
+  }
+  return true;
+}
+
+bool admitReferences(U* p,U words,U n,U limit) {
+  if (n>65536 || words!=2+n || p[0]>limit) return false;
+  for (U i=2;i<words;++i) if (p[i]) {
+    if (p[0]<limit) ++p[0];
+    else { p[1]=1; p[i]=0; }
+  }
+  return true;
+}
+
+// REG-AUTO-EDGE (wasm-auto-structure.test.mjs). The first record
+// supplies the evidence. A later record can lower the displayed site
+// without changing that evidence or the order of equal keys.
+bool foldEdges(U* p,U words,U n,U carry,U last) {
+  if (words!=2ull+8ull*n || carry>1 || last>1 || n<=carry) return false;
+  auto* rows=reinterpret_cast<Row*>(p+2);
+  U count=carry;
+  for (U i=carry;i<n;++i) {
+    auto row=rows[i];
+    if (count) {
+      auto& prev=rows[count-1];
+      if (prev.va==row.va && prev.group==row.group && prev.attributes==row.attributes) {
+        if (!row.offset && ((prev.offset>>31) || __builtin_bit_cast(V,row.value)<__builtin_bit_cast(V,prev.value))) {
+          prev.value=row.value;
+          prev.offset&=0x7fffffffu;
+        }
+        ++prev.offset;
+        continue;
+      }
+    }
+    row.offset=(row.offset<<31)|1;
+    rows[count++]=row;
+  }
+  p[0]=count-!last;
   return true;
 }
 
@@ -78,7 +151,8 @@ bool lexical(U* ptr, U words, U n, U length) {
 
 struct Range { V lo, hi; };
 struct Site { V offset, owner; U found, reserved; };
-bool ownership(U* ptr, U words, U n, U ranges) {
+bool ownership(U* ptr, U words, U n, U ranges, U first) {
+  if (first>UINT32_MAX-ranges) return false;
   if (words < 2 || ranges > (words - 2) / 4 || n > (words - 2 - ranges * 4) / 6) return false;
   const V base = *reinterpret_cast<V*>(ptr);
   auto* sites = reinterpret_cast<Site*>(ptr + 2);
@@ -97,6 +171,7 @@ bool ownership(U* ptr, U words, U n, U ranges) {
     const auto& f = table[lo - 1];
     r.found = !f.hi || va < f.hi;
     r.owner = f.lo;
+    r.reserved = first+lo;
   }
   return true;
 }
@@ -143,6 +218,29 @@ bool methods(U* ptr, U words, U n, U classes) {
     const bool valid = !seen && owner && owner <= classes && !(m[2] & 3) && (!m[1] || m[1] == owner);
     m[3] = valid;
     if (valid) { ++ptr[owner - 1]; seen = 1; }
+  }
+  return true;
+}
+
+// REG-AUTO-FIELD. The first eligible method wins for a given identity.
+// A packed primary-owner provider keys by address alone (group=0).
+// General providers permit the same address in distinct classes.
+bool methodStream(U* p,U words,U n,U classes) {
+  if (!n || n>16384 || classes>words || words!=4+((classes+1)&~1u)+8*n || p[3]>1) return false;
+  auto& key=*reinterpret_cast<V*>(p);
+  auto* rows=reinterpret_cast<Row*>(p+4+((classes+1)&~1u));
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (key!=r.va || p[2]!=r.group) {
+      key=r.va; p[2]=r.group; p[3]=0;
+    }
+    const U owner=r.index;
+    r.index=0;
+    if (!p[3] && owner && owner<=classes && !r.offset && (!r.attributes || r.attributes==owner)) {
+      p[3]=1;
+      r.index=owner;
+      ++p[3+owner];
+    }
   }
   return true;
 }
@@ -614,6 +712,165 @@ bool seeds(U* p,U words,U n) {
   return true;
 }
 
+// REG-SYMBOL-ORDER (wasm-auto-recognition.test.mjs). Up to 500k symbols
+// span multiple name pages. Keep full-precision scores and stable ties in
+// one bounded counting pass. Default symbol recognition only supplies the
+// three scores for generated/runtime, unknown and application symbols.
+bool symbolOrder(U* p, U words, U n) {
+  if (!n || n > 500000 || words != 3*n) return false;
+  const auto* scores = reinterpret_cast<const double*>(p);
+  auto* order = p + 2*n;
+  struct Bucket { double value; U count; };
+  Bucket buckets[16]{};
+  U used = 0;
+  for (U i = 0; i < n; ++i) {
+    const double value = scores[i];
+    if (!(value >= 0 && value <= 1)) return false;
+    U j = 0;
+    while (j < used && buckets[j].value > value) ++j;
+    if (j == used || buckets[j].value != value) {
+      if (used == 16) return false;
+      for (U k = used++; k > j; --k) buckets[k] = buckets[k-1];
+      buckets[j] = {value,0};
+    }
+    ++buckets[j].count;
+  }
+  U pos = 0;
+  for (U i = 0; i < used; ++i) {
+    const U count = buckets[i].count;
+    buckets[i].count = pos;
+    pos += count;
+  }
+  for (U i = 0; i < n; ++i) {
+    U j = 0;
+    while (j < used && buckets[j].value != scores[i]) ++j;
+    if (j == used) return false;
+    order[buckets[j].count++] = i;
+  }
+  return true;
+}
+
+// REG-SYMBOL-BOUNDS (wasm-auto-recognition.test.mjs). Only exact function
+// starts are queried. An explicit unknown end suppresses the region-tail
+// estimate, and a loader section must never widen a nearer next start.
+struct Window {
+  V start, next, declared, cap, regionEnd, loaderStart, loaderEnd;
+  U flags, reserved;
+};
+static_assert(sizeof(Window) == 64);
+bool symbolBounds(U* p, U words, U n,U extended) {
+  if (!n || n > 8192 || words != 16*n || extended>1) return false;
+  // REG-SYMBOL-EXCLUSIVE (wasm-auto-recognition.test.mjs). A 16-byte
+  // function ending at 2^64 has a valid upper bound. Carry it separately
+  // from zero until the full input has been consumed, including runs.
+  U high[256]={};
+  enum : U {
+    Table = 1, Regions = 2, Inside = 4, Next = 8, Same = 16, Loader = 32, Split = 64,
+    Init = 128, Fini = 256, Section = 512, WindowAddresses = 1024, Limit = 2048
+  };
+  for (U i = 0; i < n; ++i) {
+    // REG-WINDOW-RUN (wasm-auto-recognition.test.mjs). All starts
+    // in [4,4,12] at VA 4 use the second descriptor, just like floor().
+    auto* windows=reinterpret_cast<Window*>(p);
+    const U first=i;
+    while (i+1<n && windows[i+1].start==windows[i].start) {
+      if (windows[i].flags>4095) return false;
+      ++i;
+    }
+    auto& w = windows[i];
+    const U f = w.flags;
+    if (f > 4095) return false;
+    const auto within = [&](V end) {
+      return end > w.start && (!(f & Inside) || !w.regionEnd || end <= w.regionEnd);
+    };
+    bool top=false;
+    V end = within(w.declared) ? w.declared : 0;
+    if ((f & Split) && (!end || w.cap < end)) end = w.cap;
+    if (!within(end)) end = 0;
+    if (!end) {
+      const bool local = (f & Next) && (!(f & Regions) || (f & Same));
+      if (local && w.next > w.start && w.next-w.start <= 0x40000) end = w.next;
+      const bool loader = (f & Loader) && (f & (Init|Fini)) && (f & Section) && (f & WindowAddresses);
+      if (loader && w.loaderStart == w.start && ((f & Limit) || w.loaderEnd > w.start)) {
+        // A section may terminate exactly at 2^64. This is a valid
+        // ceiling for a nearer start, not a wrapped low address.
+        if (!(f & Limit) && within(w.loaderEnd) && (!end || w.loaderEnd < end)) end = w.loaderEnd;
+        top=(f & Limit) && !end && !w.regionEnd;
+      }
+      if (!top && !end && !local && !(f & Table) && (f & Inside)) {
+        if (!w.regionEnd && w.start>~V(0)-0x40000) top=true;
+        else end = w.regionEnd && w.regionEnd-w.start<0x40000 ? w.regionEnd : w.start+0x40000;
+      }
+    }
+    if ((f & Regions) && !(f & Inside)) { end=0; top=false; }
+    for (U j=first;j<=i;++j) {
+      reinterpret_cast<V*>(p)[j]=end;
+      if (top) high[j/32]|=1u<<(j%32);
+    }
+  }
+  if (extended) for (U j=0;j<(n+31)/32;++j) p[2*n+j]=high[j];
+  return true;
+}
+
+// REG-INPUT-SECTIONS (wasm-auto-summary.test.mjs). A ".rodata.*" suffix
+// is admissible for packing, while ".rodataX" and "__const\0" are not.
+// Each ASCII field carries its true length and up to 23 prefix bytes.
+bool sectionPolicy(U* p, U words, U n, U flags) {
+  if (!n || n > 4096 || words != 11*n || flags > 3) return false;
+  struct Field {
+    const unsigned char* data;
+    bool prefix(const char* value) const {
+      for (U j = 0; value[j]; ++j) if (j >= data[0] || data[j+1] != unsigned(value[j])) return false;
+      return true;
+    }
+    bool same(const char* value) const { U j = 0; while (value[j]) ++j; return data[0] == j && prefix(value); }
+  };
+  for (U i = 0; i < n; ++i) {
+    const auto* r = p + 11*i;
+    const Field seg{reinterpret_cast<const unsigned char*>(r+1)}, sec{seg.data+16};
+    const bool metadata = sec.prefix("__objc_") || sec.prefix("__swift5_");
+    U rank = 0;
+    if ((sec.same("__const") && (seg.same("__TEXT") || seg.same("__DATA") || seg.same("__DATA_CONST"))) ||
+        sec.same("__TEXT.__const") || sec.same("__DATA.__const") || sec.same("__DATA_CONST.__const")) rank = 1;
+    else if (sec.same(".rodata") || sec.prefix(".rodata.") || sec.same(".data.rel.ro") ||
+             sec.prefix(".data.rel.ro.") || sec.same(".rdata") || sec.prefix(".rdata.")) rank = 2;
+    else if (sec.same("__cstring") || sec.same("__TEXT.__cstring")) rank = 3;
+    else if (metadata) rank = 4;
+    else if ((seg.same("__DATA") && sec.same("__data")) || sec.same("__DATA.__data")) rank = 5;
+    if (((flags & 1) && r[0]) || ((flags & 2) && metadata)) rank = 0;
+    p[i] = rank | ((rank == 1 || rank == 2 || rank == 5) ? 8 : 0);
+  }
+  return true;
+}
+
+// REG-INPUT-SECTIONS: retain the first true text section across pages,
+// separately from an explicit region override. Executable ranges saturate
+// instead of wrapping at the upper end of the address space.
+bool executableRegions(U* p,U words,U n,U base,U last) {
+  if (!n || n > 4096 || n > UINT32_MAX-base || last > 1 || words != 8+6*n) return false;
+  auto* values = reinterpret_cast<V*>(p);
+  auto& lo = values[0]; auto& hi = values[1];
+  auto& choice = p[4]; auto& text = p[5]; auto& known = p[6];
+  for (U i = 0; i < n; ++i) {
+    const V vm = values[4+3*i], size = values[5+3*i];
+    const U f = p[12+6*i];
+    if (f > 31) return false;
+    if (last && i+1 == n) {
+      p[7] = (f & 16) && (!choice || ((f & 1) && size));
+      break;
+    }
+    if (!(f & 1) || (f & 2) || !size) continue;
+    if (!choice || ((f & 4) && !text)) choice = base+i+1;
+    if (f & 4) text = 1;
+    if (!(f & 8)) continue;
+    const V end = size > UINT64_MAX-vm ? UINT64_MAX : vm+size;
+    if (!known || vm < lo) lo = vm;
+    if (!known || end > hi) hi = end;
+    known = 1;
+  }
+  return true;
+}
+
 // REG-AUTO-SECTION-WINDOWS: fixed ASCII fields never accept a truncated
 // section name. Subtraction is guarded so a wrapped file range cannot pass.
 bool constSections(U* p,U words,U n) {
@@ -705,12 +962,323 @@ bool unshown(U* p,U words,U n,U m,U ids) {
   return true;
 }
 
+// REG-AUTO-INDEX (wasm-auto-structure.test.mjs). A stable permutation
+// retains input order for equal 64-bit targets across transport windows.
+struct AddressRow { V address; U index, first; };
+// REG-INDEX-TRAFFIC. The input column stays immutable. Only a compact
+// permutation crosses back to the host. LSD passes preserve equal keys.
+bool addressPermutation(U* p,U words,U n,U split,U flags) {
+  if (!n || words!=2ull+4ull*n) return false;
+  const auto* keys=reinterpret_cast<const V*>(p+2);
+  U* order=p+2+2*n;
+  if (flags==4) {
+    if (!split || split>=n) return false;
+    U i=0,j=split;
+    while (i<split && j<n) {
+      const U k=i+j-split;
+      order[k]=keys[j]<keys[i] ? j++ : i++;
+    }
+    p[0]=i; p[1]=j-split;
+    return true;
+  }
+  if (split) return false;
+  U* temp=order+n;
+  V varying=0;
+  for (U i=0;i<n;++i) {
+    order[i]=i;
+    varying|=keys[0]^keys[i];
+  }
+  for (U shift=0;shift<64;shift+=8) {
+    if (!((varying>>shift)&255)) continue;
+    U start[256]={};
+    auto digit=[&](U i){ return U(keys[i]>>shift)&255; };
+    for (U i=0;i<n;++i) ++start[digit(i)];
+    U sum=0;
+    for (U& slot:start) {
+      const U count=slot;
+      slot=sum;
+      sum+=count;
+    }
+    for (U i=0;i<n;++i) temp[start[digit(order[i])]++]=order[i];
+    U* swap=temp; temp=order; order=swap;
+  }
+  if (order!=p+2+2*n) for (U i=0;i<n;++i) temp[i]=order[i];
+  return true;
+}
+
+// Emit only complete runs. 'carry' counts identical keys on preceding
+// pages. One lookahead key disambiguates a split at the page boundary.
+bool addressRuns(U* p,U words,U n,U carry,U last) {
+  if (!n || last>1 || words!=4ull+4ull*n || carry>0xffffffffu-n) return false;
+  const auto* keys=reinterpret_cast<const V*>(p+2);
+  U* out=p+4+2*n;
+  U used=0;
+  for (U i=0;i<n;++i) {
+    ++carry;
+    if ((last && i+1==n) || keys[i]!=keys[i+1]) {
+      out[used++]=i;
+      out[used++]=carry;
+      carry=0;
+    }
+  }
+  p[0]=used; p[1]=carry;
+  return true;
+}
+
+bool addressOrder(U* p,U words,U n,U split,U flags) {
+  if (flags==3 || flags==4) return addressPermutation(p,words,n,split,flags);
+  if (!n || words!=2ull+8ull*n || (flags ? split>1 : split>=n) || flags>2) return false;
+  auto* rows=reinterpret_cast<AddressRow*>(p+2);
+  auto* temp=rows+n;
+  const auto before=[](const AddressRow& a,const AddressRow& b){return a.address<b.address;};
+  if (flags==2) {
+    const V next=*reinterpret_cast<V*>(p);
+    for (U i=0;i<n;++i) rows[i].first=i+1<n ? rows[i].address!=rows[i+1].address : split || rows[i].address!=next;
+  } else if (flags) {
+    const V prev=*reinterpret_cast<V*>(p);
+    for (U i=0;i<n;++i) rows[i].first=i ? rows[i].address!=rows[i-1].address : split || rows[i].address!=prev;
+  } else if (!split) sort(rows,temp,n,before);
+  else {
+    U i=0,j=split;
+    while (i<split && j<n) {
+      const auto k=i+j-split;
+      temp[k]=before(rows[j],rows[i]) ? rows[j++] : rows[i++];
+    }
+    p[0]=i; p[1]=j-split;
+  }
+  return true;
+}
+
+// A directory stores the last key on each child page. Search with the
+// same tie rule at every level, including a duplicate spanning two pages.
+bool searchPage(U* p,U words,U n,U upper) {
+  if (words!=2ull+2ull*n || upper>1) return false;
+  const auto* keys=reinterpret_cast<V*>(p);
+  const V key=keys[0];
+  U lo=0,hi=n;
+  while (lo<hi) {
+    const U mid=(lo+hi)/2;
+    if (upper ? keys[mid+1]<=key : keys[mid+1]<key) lo=mid+1;
+    else hi=mid;
+  }
+  p[0]=lo;
+  return true;
+}
+
+struct Band { V start,end,prefix; };
+U bandAt(const Band* bands,U count,V va,bool ordered=true) {
+  if (!ordered) {
+    for (U i=0;i<count;++i)
+      if (va>=bands[i].start && (bands[i].prefix || va<bands[i].end)) return i+1;
+    return 0;
+  }
+  U lo=0,hi=count;
+  while (lo<hi) {
+    const U mid=(lo+hi)/2;
+    if (bands[mid].start<=va) lo=mid+1;
+    else hi=mid;
+  }
+  while (lo) {
+    const auto& b=bands[--lo];
+    if (b.prefix && b.prefix<=va) break;
+    if (!b.end || va<b.end) return lo+1;
+  }
+  return 0;
+}
+
+struct Extent { V start,end,cap,next; U band,flags; };
+bool extents(U* p,U words,U n,U m,U mode) {
+  if (words!=2ull+10ull*n+6ull*m || mode>2) return false;
+  auto* rows=reinterpret_cast<Extent*>(p+2);
+  const auto* regions=reinterpret_cast<const Band*>(rows+n);
+  auto& prefix=*reinterpret_cast<V*>(p);
+  for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    r.band=bandAt(regions,m,r.start,mode!=2);
+    if (mode) continue;
+    const V limit=r.band ? regions[r.band-1].end : 0;
+    const auto valid=[&](V candidate){return candidate>r.start && (!limit || candidate<=limit);};
+    if (!valid(r.end)) r.end=0;
+    if ((r.flags&1) && (!r.end || r.cap<r.end)) r.end=r.cap;
+    if (!valid(r.end)) r.end=0;
+    if (r.end>prefix) prefix=r.end;
+    r.cap=prefix;
+    // #2458: the next start may prove containment only. Never publish
+    // that estimate as an exact end, or extend through an execution gap.
+    const bool local=(r.flags&2) && (!m || (r.band && bandAt(regions,m,r.next)==r.band));
+    r.next=r.end ? r.end : local && r.next>r.start && r.next-r.start<=0x40000 ? r.next : 0;
+    r.flags=local;
+    if (!local && r.band && !r.next) {
+      // Keep the optional region tail distinct from containment and
+      // represent an exclusive 2^64 ceiling with a separate marker.
+      r.flags=limit-r.start<0x40000 ? 2 : 3;
+    }
+  }
+  return true;
+}
+
+// Search backward only while an enclosing declared extent can still win.
+// Rows carry prefix maxima across pages to keep unowned gaps cheap.
+void ownerWindow(U* p,V va,const Extent* rows,U n,const Band* regions,U m,U flags) {
+  const U band=bandAt(regions,m,va);
+  const bool estimate=flags&1;
+  p[2]=p[3]=0;
+  for (U i=n;i;--i) {
+    const auto& r=rows[i-1];
+    const bool nearest=i==n && !(flags&2);
+    const V end=nearest && estimate ? r.next : r.end;
+    if ((nearest && r.start==va) || (va<end && (!m || (r.band==band && (band || estimate))))) {
+      p[2]=i;
+      return;
+    }
+    if (r.cap<=va || (band && r.start<regions[band-1].start)) return;
+  }
+  p[3]=1;
+}
+
+bool findOwner(U* p,U words,U n,U m,U flags) {
+  if (!n || words!=4ull+10ull*n+6ull*m || flags>3) return false;
+  const V va=*reinterpret_cast<V*>(p);
+  const auto* rows=reinterpret_cast<Extent*>(p+4);
+  const auto* regions=reinterpret_cast<const Band*>(rows+n);
+  ownerWindow(p,va,rows,n,regions,m,flags);
+  return true;
+}
+
+// REG-REF-BLOCK, REG-API-BLOCK. Match a whole column without
+// materialising a BigInt Map of all possible targets. Keep equal keys
+// stable. Exclusive upper bounds work at UINT64_MAX without adding one.
+bool targetWindows(U* p,U words,U n,U m,U mode) {
+  if (!m || mode>1 || words!=2ull*n+2ull*m+(mode ? (uint64_t(n)+3)/4 : 0)) return false;
+  const auto* keys=reinterpret_cast<const V*>(p);
+  const auto* kinds=reinterpret_cast<const uint8_t*>(p+2*n+2*m);
+  auto* out=p+2*n;
+  for (U i=0;i<m;++i,out+=2) {
+    const V key=*reinterpret_cast<const V*>(out);
+    U lo=0,hi=n;
+    while (lo<hi) {
+      U mid=(lo+hi)/2;
+      if (keys[mid]<key) lo=mid+1;
+      else hi=mid;
+    }
+    const U first=lo;
+    hi=n;
+    while (lo<hi) {
+      U mid=(lo+hi)/2;
+      if (keys[mid]<=key) lo=mid+1;
+      else hi=mid;
+    }
+    if (mode) {
+      const U tag=first==lo ? 0 : kinds[lo-1];
+      out[0]=(tag==1 || tag==2) ? lo : 0;
+      out[1]=0;
+    } else {
+      out[0]=first;
+      out[1]=lo;
+    }
+  }
+  return true;
+}
+
+// REG-OWNER-PAGES. Work backwards over disjoint extent windows. Each
+// request advances past its nearest start only once. Older starts must
+// have an explicit enclosing extent, even in another transfer window.
+bool ownerPages(U* p,U words,U n,U count,U m,bool resident,bool strings) {
+  if (!n || !count || n>32768 || count>(resident ? 209715u : 65536u) || m>65536 ||
+      words!=4ull*n+10ull*count+6ull*m) return false;
+  const auto* rows=reinterpret_cast<const Extent*>(resident ? p : p+4*n);
+  if (resident) p+=10*count+6*m;
+  const auto* regions=reinterpret_cast<const Band*>(rows+count);
+  // String lookups share this lease with the extent table. Group in
+  // encounter order. Unknown sites are distinct from real owners with
+  // the same address and consume slots too (REG-REF-BLOCK).
+  V seen[16];
+  U known[16], used=0, last=0;
+  for (U i=0;i<n;++i,p+=4) {
+    const U query=p[3];
+    if (strings) {
+      if (p[2] || !query || query<last) return false;
+      if (query!=last) { used=0; last=query; }
+      if (used==16) continue;
+    }
+    if (p[2]>3) return false;
+    if (p[2]>=2) continue;
+    const V va=*reinterpret_cast<V*>(p);
+    if (!strings && rows[0].start>va) continue;
+    U lo=0,hi=count;
+    while (lo<hi) {
+      const U mid=(lo+hi)/2;
+      if (rows[mid].start<=va) lo=mid+1;
+      else hi=mid;
+    }
+    ownerWindow(p,va,rows,lo,regions,m,p[2] ? 3 : 1);
+    if (p[2]) {
+      *reinterpret_cast<V*>(p)=rows[p[2]-1].start;
+      p[2]=2;
+    } else p[2]=p[3] ? 1 : 3;
+    if (strings) {
+      const U found=p[2]==2;
+      const V key=*reinterpret_cast<const V*>(p);
+      U k=0;
+      while (k<used && (seen[k]!=key || known[k]!=found)) ++k;
+      p[2]=0; p[3]=query;
+      if (k==used) {
+        seen[used]=key; known[used]=found;
+        ++used;
+        if (found) p[2]=used;
+      }
+    }
+  }
+  return true;
+}
+
+bool objcStubs(U* p,U words,U n,U units) {
+  if (2ull*n+(uint64_t(units)+1)/2!=words) return false;
+  const auto* text=reinterpret_cast<const uint16_t*>(p+2*n);
+  for (U i=0;i<n;++i) {
+    const U start=p[2*i],length=p[2*i+1];
+    if (start>units || length>units-start) return false;
+    const auto* name=text+start;
+    U pos=0;
+    auto match=[&](const char* value){
+      U k=0;
+      while (value[k]) {
+        if (pos+k>=length || name[pos+k]!=unsigned(value[k])) return false;
+        ++k;
+      }
+      pos+=k;
+      return true;
+    };
+    p[2*i]=0;
+    match("_");
+    if (!match("objc_msgSend")) continue;
+    if (match("Super")) match("2");
+    if (match("$")) {
+      const U selector=pos;
+      while (pos<length && name[pos]!=10 && name[pos]!=13 && name[pos]!=0x2028 && name[pos]!=0x2029) ++pos;
+      if (pos==length && pos>selector) p[2*i]=selector;
+    } else {
+      while (match("_stret") || match("_fpret") || match("_fp2ret") ||
+             match("_noarg") || match("_debug") || match("_fixup")) {}
+      if (pos==length) p[2*i]=1;
+    }
+  }
+  return true;
+}
+
+bool countKinds(U* p,U words,U n) {
+  if (words!=30+(uint64_t(n)+3)/4) return false;
+  const auto* bytes=reinterpret_cast<const uint8_t*>(p+30);
+  hex::analysis::addKindCounts(p,bytes,n);
+  return true;
+}
+
 }  // namespace
 
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || (op==28 && (flags==3 || flags==4)) ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());
@@ -723,9 +1291,10 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   switch (op) {
     case 1: ok = rank(ptr,words,n,m,flags); break;
     case 2: ok = lexical(ptr,words,n,m); break;
-    case 3: ok = ownership(ptr,words,n,m); break;
+    case 3: ok = ownership(ptr,words,n,m,flags); break;
     case 4: ok = bounds(ptr,words,n); break;
     case 5: ok = policy(ptr,words); break;
+    case 37: ok=methodStream(ptr,words,n,m); break;
     case 6: ok = methods(ptr,words,n,m); break;
     case 7: ok = fields(ptr,words,n,m,flags); break;
     case 8: ok = settings(ptr,words,n); break;
@@ -740,6 +1309,24 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 17: ok = promote(ptr,words,n,m); break;
     case 18: ok = address_groups(ptr,words,n,m); break;
     case 19: ok = breaks(ptr,words,n); break;
+    case 24: ok=sectionPolicy(ptr,words,n,flags); break;
+    case 28: ok=addressOrder(ptr,words,n,m,flags); break;
+    case 29: ok=searchPage(ptr,words,n,flags); break;
+    case 30: ok=extents(ptr,words,n,m,flags); break;
+    case 38:
+    case 39:
+    case 42: ok=ownerPages(ptr,words,n,m,flags,op!=38,op==42); break;
+    case 41: ok=targetWindows(ptr,words,n,m,flags); break;
+    case 40: ok=addressRuns(ptr,words,n,m,flags); break;
+    case 31: ok=findOwner(ptr,words,n,m,flags); break;
+    case 32: ok=objcStubs(ptr,words,n,m); break;
+    case 33: ok=countKinds(ptr,words,n); break;
+    case 35: ok=referenceGroups(ptr,words,n,m,flags); break;
+    case 36: ok=admitReferences(ptr,words,n,m); break;
+    case 34: ok=foldEdges(ptr,words,n,m,flags); break;
+    case 27: ok=executableRegions(ptr,words,n,m,flags); break;
+    case 25: ok=symbolOrder(ptr,words,n); break;
+    case 26: ok=symbolBounds(ptr,words,n,flags); break;
     case 22: ok=constSections(ptr,words,n); break;
     case 23: ok=unshown(ptr,words,n,m,flags); break;
     case 21: ok=seeds(ptr,words,n); break;

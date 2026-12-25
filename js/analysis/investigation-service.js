@@ -630,11 +630,12 @@ export class InvestigationService {
   // build re-reads up to a whole slice, so keep the most recent projection
   // for the same file, slice, and region table instead of re-reading it on
   // every preset. Only a successful read is kept.
-  async #fileBackedCodeInput(signal, includeData = true, autoWasm = false) {
+  async #fileBackedCodeInput(signal, includeData = true, autoWasm = false, overview = null) {
     const key = fileBackedInputKey(this.app);
     const cached = this.fileBackedInput;
     if (cached && sameFileBackedInputKey(cached.key, key) && (!includeData || cached.includeData)) return cached.input;
-    const built = await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true, autoWasm });
+    const projection = overview && sameFileBackedInputKey(overview.key, key) ? overview.input : null;
+    const built = projection ?? await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true, autoWasm });
     const input = compactFileBackedProjection(built, includeData);
     if (key.file && input.codeBytes && !signal?.aborted
       && sameFileBackedInputKey(key, fileBackedInputKey(this.app))) {
@@ -1437,6 +1438,8 @@ export class InvestigationService {
     assertAutoEngine();
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
     const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false, autoWasm:true });
+    const { autoIndices } = await import('./auto-structure-wasm.js');
+    const { program, symbols } = autoIndices(context.program,context.symbols);
     let recognition = null;
     try {
       recognition = await this.app.ensureRecognition({
@@ -1449,11 +1452,13 @@ export class InvestigationService {
     } catch (error) { if (options.signal?.aborted || error?.code === 'AUTO_WASM_REQUIRED') throw error; }
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
+    const fileKey = fileBackedInputKey(this.app);
     const wasmInputs = await buildWasmAnalysisInputs(this.app, {
+      captureFileProjection:true,
       autoWasm:true,
       region:context.region,
-      program:context.program,
-      symbols:context.symbols,
+      program,
+      symbols,
       signal:options.signal || null,
     });
     abortIfNeeded(options.signal);
@@ -1463,8 +1468,8 @@ export class InvestigationService {
     try {
       report = await autoAnalyze({
         strings:context.strings,
-        program:context.program,
-        symbols:context.symbols,
+        program,
+        symbols,
         region:context.region,
         fields:context.fields,
         cxxFields:context.cxxFields,
@@ -1498,9 +1503,11 @@ export class InvestigationService {
     abortIfNeeded(options.signal);
     if (context.program && /^arm64(?:e)?$/i.test(wasmInputs.architecture ?? '')) {
       try {
-        const input = await this.#fileBackedCodeInput(options.signal, true, true);
+        const input = await this.#fileBackedCodeInput(options.signal, true, true, {
+          key:fileKey, input:wasmInputs.fileProjection,
+        });
         assertAnalysisBinding(this.app, context.binding, input);
-        report.structuralLeads = await overviewStructuralLeads(input, context.program, options.signal);
+        report.structuralLeads = await overviewStructuralLeads(input, program, options.signal);
       } catch (error) {
         abortIfNeeded(options.signal);
         if (error?.code === 'ANALYSIS_SNAPSHOT_STALE' || error?.code === 'AUTO_WASM_REQUIRED') throw error;

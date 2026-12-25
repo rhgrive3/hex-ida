@@ -16,17 +16,73 @@ bool valid(void* p, unsigned bytes) {
   return true;
 #endif
 }
-// Event rows are grouped by string identity on the wire. Never combine
-// different receiver objects just because they share a displacement.
+// REG-SHAPE-GROUPS (wasm-auto-shapes.test.mjs). A transfer to offset
+// 4 on A and one to offset 4 on B need distinct rows, even across pages.
+// Group by the complete pair of endpoints, then recover the input order
+// inside each receiver. First-occurrence ordinals are stable group IDs.
+// The four input columns are identity handles and signed displacement bits.
+bool groups(unsigned* p, unsigned n, unsigned direction) {
+  const unsigned* base = p + (direction ? 2*n : 0);
+  const unsigned* peer = p + (direction ? 0 : 2*n);
+  unsigned* order = p + 4*n;
+  unsigned* work = order + n;
+  unsigned* first = work + n;
+  unsigned* edge = first + n;
+  unsigned* ends = edge + n;
+  for (unsigned i = 0; i < n; ++i) order[i] = i;
+  auto radix = [&](const unsigned* key) {
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+      unsigned pos[256]{};
+      for (unsigned i = 0; i < n; ++i) ++pos[(key[i] >> shift) & 255];
+      unsigned j = 0;
+      for (auto& count : pos) { const unsigned old = count; count = j; j += old; }
+      for (unsigned i = 0; i < n; ++i) {
+        const unsigned k = order[i];
+        work[pos[(key[k] >> shift) & 255]++] = k;
+      }
+      auto* tmp = work; work = order; order = tmp;
+    }
+  };
+  radix(peer+n); radix(peer); radix(base+n); radix(base);
+  auto same = [n](const unsigned* pair, unsigned i, unsigned j) {
+    return pair[i] == pair[j] && pair[n+i] == pair[n+j];
+  };
+  unsigned group = 0, link = 0;
+  for (unsigned i = 0; i < n; ++i) {
+    const unsigned k = order[i];
+    if (!i || !same(base,k,group)) group = link = k;
+    else if (!same(peer,k,link)) link = k;
+    first[k] = group;
+    edge[k] = link;
+  }
+  for (unsigned i = 0; i < n; ++i) order[i] = i;
+  radix(first);
+  unsigned count = 0;
+  for (unsigned i = 0; i < n; ++i) {
+    const unsigned k = order[i];
+    work[k] = i;
+    if (i+1 == n || first[k] != first[order[i+1]]) ends[count++] = i+1;
+  }
+  for (unsigned i = 0; i < n; ++i) edge[i] = work[edge[i]];
+  p[9*n] = count;
+  return true;
+}
+
 struct Event { unsigned flags, kind, size, span, address, edge, hits, index; };
+struct SiteEvent : Event { unsigned high; };
+static_assert(sizeof(SiteEvent) == 9*4);
+bool same_site(const Event& a, const Event& b) { return a.address == b.address; }
+bool same_site(const SiteEvent& a, const SiteEvent& b) {
+  return a.address == b.address && a.high == b.high;
+}
 struct Fold {
   unsigned end, size, decreases, increases, clamped, cross, scaled, dec_cross, dec_call,
            call, imm, used, used_scaled, used_cross, span, events, big,
            sites[8], inc[8], count, capped, first;
 };
 static_assert(sizeof(Fold) == 36*4 && sizeof(Event) == 8*4);
-bool fold(Fold* rows, unsigned n, unsigned m, bool amount) {
-  Event* const events = reinterpret_cast<Event*>(rows+n);
+template<class E> bool fold(Fold* rows, unsigned n, unsigned m, bool amount) {
+  E* const events = reinterpret_cast<E*>(rows+n);
   unsigned start = 0;
   for (unsigned i = 0; i < m; ++i) events[i].hits = 0;
   for (unsigned i = 0; i < n; ++i) {
@@ -63,7 +119,7 @@ bool fold(Fold* rows, unsigned n, unsigned m, bool amount) {
       if (e.kind == 2) ++out.imm;
       if ((f&2) && !(f&8)) {
         bool seen = false;
-        for (unsigned k = 0; k < out.count; ++k) if (events[out.inc[k]].address == e.address) seen = true;
+        for (unsigned k = 0; k < out.count; ++k) if (same_site(events[out.inc[k]],e)) seen = true;
         if (!seen) {
           if (out.count == 8) out.capped = 1;
           else out.inc[out.count++] = j;
@@ -102,7 +158,35 @@ struct Shape {
 };
 static_assert(sizeof(Shape) == 36*8);
 bool idx(double v, unsigned n) { return v >= 0 && v <= n && v == __builtin_floor(v); }
-bool rate(Shape* r,unsigned n,unsigned m) {
+// REG-SHAPE-JOINS (wasm-auto-shapes.test.mjs). Two object identities
+// can share an offset. Keep the first evidence bucket, the last row of
+// each exact endpoint key and the original edge order independently.
+// Input: key, target, amount, role, offset token per row, then edge keys.
+// Scratch: up to 3*n+m key slots and n buckets, all 1-based references.
+bool join_keys(unsigned* p,unsigned n,unsigned m) {
+  auto* edges=p+5*n;
+  auto* keys=edges+m;
+  const unsigned bound=3*n+m;
+  auto* buckets=keys+bound;
+  __builtin_memset(keys,0,4*(bound+n));
+  for(unsigned i=0;i<n;++i) {
+    auto* row=p+5*i;
+    if(row[0]>=bound || row[1]>=bound || row[2]>=bound || row[3]>1 || row[4]>=n) return false;
+    keys[row[0]]=i+1;
+    if(!buckets[row[4]]) buckets[row[4]]=i+1;
+  }
+  for(unsigned i=0;i<n;++i) {
+    auto* row=p+5*i;
+    row[0]=keys[row[row[3]?2:1]];
+    row[1]=buckets[row[4]]-1;
+  }
+  for(unsigned i=0;i<m;++i) {
+    if(edges[i]>=bound) return false;
+    edges[i]=keys[edges[i]];
+  }
+  return true;
+}
+bool rate(Shape* r,unsigned n,unsigned m,bool project) {
   auto* edge = reinterpret_cast<double*>(r+n);
   const Shape empty{};
   unsigned end = 0;
@@ -214,6 +298,17 @@ bool rate(Shape* r,unsigned n,unsigned m) {
     s.inc=common ? common : (mask & 4) ? Self : None;
     s.clamp=common ? common : s.dec_cross ? Damage : None;
   }
+  // Reuse consumed measurements for one-based output positions.
+  if (project) {
+    unsigned drain=0,cooldown=0,self=0;
+    for (unsigned i=0;i<count;++i) {
+      auto& s=r[best[i]];
+      const auto mask=unsigned(s.rank);
+      s.cross=(mask&1) ? ++drain : 0;
+      s.dec_cross=(mask&2) ? ++cooldown : 0;
+      s.dec_call=(mask&4) ? ++self : 0;
+    }
+  }
   return true;
 }
 } // namespace
@@ -229,8 +324,14 @@ HexStatus hex_auto_shapes(void* ptr,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     return HEX_OK;
   }
   if (cmd <= 1 && n <= 4096 && bytes == n*sizeof(Fold)+m*sizeof(Event))
-    return fold(static_cast<Fold*>(ptr),n,m,cmd) ? HEX_OK : HEX_ERR_INVALID_ARG;
-  if (cmd == 2 && n <= 29000 && bytes == n*sizeof(Shape)+m*16)
-    return rate(static_cast<Shape*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+    return fold<Event>(static_cast<Fold*>(ptr),n,m,cmd) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 4 && n <= 200000 && m <= 1 && bytes == (9*n+1)*4)
+    return groups(static_cast<unsigned*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if ((cmd == 5 || cmd == 6) && n <= 4096 && bytes == n*sizeof(Fold)+m*sizeof(SiteEvent))
+    return fold<SiteEvent>(static_cast<Fold*>(ptr),n,m,cmd==6) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 7 && n <= 29000 && bytes == 4*(9*n+2*m))
+    return join_keys(static_cast<unsigned*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if ((cmd == 2 || cmd == 8) && n <= 29000 && bytes == n*sizeof(Shape)+m*16)
+    return rate(static_cast<Shape*>(ptr),n,m,cmd==8) ? HEX_OK : HEX_ERR_INVALID_ARG;
   return HEX_ERR_INVALID_ARG;
 }

@@ -2,10 +2,13 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include "targets/arm64_decode.hpp"
 
 extern "C" int32_t hex_worker_strings(uint32_t*, uint32_t, uint32_t);
 extern "C" int32_t hex_ida_mask_lines(uint32_t*, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_ida_references(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int32_t hex_auto_tree(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int32_t hex_auto_summary(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_auto_structure(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 extern "C" int32_t hex_discovery_records(uint32_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -13,7 +16,65 @@ extern "C" int32_t hex_discovery_records(uint32_t*,uint32_t,uint32_t,uint64_t,ui
 extern "C" int32_t hex_ida_cleanup(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_function_stream(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t);
 
+extern "C" int32_t hex_function_windows(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+// REG-DISCOVERY-CHAIN: independent forward scan, with arbitrary distances,
+// known successors, gaps, exclusions, and ties at the remaining budget.
+static void check_branch_runs() {
+  constexpr uint32_t n = 64, branch = HEX_ARM64_KIND_BRANCH << 8;
+  uint32_t state = 82735;
+  for (uint32_t trial = 0; trial < 1024; ++trial) {
+    uint32_t rows[n*3]{}, expected[n]{}, addr = 0;
+    const uint32_t cap = 1 + trial % n;
+    uint32_t left = cap;
+    for (uint32_t i = 0; i < n; ++i) {
+      state = 1664525u*state + 1013904223u;
+      addr += (state >> 28) ? 4 : 12;
+      rows[i*2] = addr;
+      rows[i*2+1] = ((state & 0x700) ? branch : 0u) |
+          ((state & 0x7000) ? 0u : (state & 35u)) | ((state & 0x30000) ? 0u : 64u);
+    }
+    bool changed;
+    do {
+      changed = false;
+      for (uint32_t i = 0; i < n && left; ++i) {
+        const uint32_t f = rows[i*2+1];
+        if (expected[i] || (f & ~64u) != branch) continue;
+        if ((f & 64u) || (i+1 < n && rows[i*2+2] == rows[i*2]+4 && expected[i+1])) {
+          expected[i] = 1;
+          --left;
+          changed = true;
+        }
+      }
+    } while (left && changed);
+    assert(hex_function_windows(rows, sizeof(rows), n, 7, cap, 0) == 0);
+    for (uint32_t i = 0; i < n; ++i) assert(rows[i] == expected[i]);
+  }
+}
+
 int main() {
+  check_branch_runs();
+  {
+    // REG-STAGE1-OWNERS: the first backedge crosses the boundary at
+    // byte five. The second stays in the aligned [8,20) range.
+    uint32_t page[]={0,UINT32_MAX,5,12,4,0,0,16,8,0,0};
+    assert(hex_function_windows(page,sizeof(page),2,9,1,20)==0);
+    assert(page[0]==1 && page[3]==16 && page[4]==8 && page[5]==8 && page[6]==20);
+  }
+  {
+    // REG-DISCOVERY-EVENTS: preserve RET + two words across a flush.
+    // A relocated BL must not seed a target. A negative displacement
+    // on the final unrelocated BL reaches offset zero.
+    uint32_t events[1+9*3]={12};
+    events[2]=(HEX_ARM64_KIND_RET<<16)|(1u<<28)|(1u<<25);
+    events[10]=4; events[11]=HEX_ARM64_KIND_CALL<<16; events[14]=1;
+    events[19]=8; events[20]=HEX_ARM64_KIND_CALL<<16; events[22]=uint32_t(-8);
+    assert(hex_function_windows(events,sizeof(events)-4,3,8,12,3)<0);
+    assert(hex_function_windows(events,sizeof(events),3,8,12,4)<0);
+    assert(hex_function_windows(events,sizeof(events),3,8,12,3)==0);
+    assert(events[0]==2 && events[1]==1 && events[2]==4 && (events[7]>>16)==255);
+    assert(events[10]==256 && events[11]==8 && events[12]==0);
+  }
   {
     alignas(8) static uint32_t wire[65536];
     const char input[]="void f(void *p)\0{\0    *(uint64_t *)p = 1;\0    *(uint64_t *)((uint8_t *)p + 8) = 2;\0}";
@@ -204,6 +265,33 @@ int main() {
       const auto count=hex_discovery_records(data,size,op,0x1000,0,n,op==8 ? n:0);
       assert(count<0 || uint32_t(count)*8+32+n<=size);
     }
+  }
+  {
+    // REG-AUTO-CSR-WAVE: retain a distinct caller only once across
+    // windows and reject forged continuation lengths and source ids.
+    alignas(8) uint32_t graph[23]={1,1,9,0};
+    graph[21]=0;
+    graph[22]=1;
+    assert(hex_auto_tree(graph,sizeof(graph)-4,20,2,1,1)<0);
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,1)==0 && graph[4]==1);
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,0)==0 && graph[4]==1);
+    graph[5]=2;
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,2)<0);
+    graph[4]=18;
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,2)<0);
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,3)==0 && graph[4]==9);
+  }
+  {
+    // REG-AUTO-TOP-COLUMNS: keep the original source index at a batch boundary.
+    alignas(8) uint32_t top[733]={};
+    top[728]=42;
+    top[732]=3;
+    assert(hex_auto_summary(top,sizeof(top)-4,18,1,32768,0)<0);
+    assert(hex_auto_summary(top,sizeof(top),18,1,UINT32_MAX,0)<0);
+    assert(hex_auto_summary(top,sizeof(top),18,1,32768,0)==0);
+    assert(top[6]==1 && top[440]==42 && top[444]==32768);
+    top[732]=4;
+    assert(hex_auto_summary(top,sizeof(top),18,1,32768,0)<0);
   }
   std::puts("WASM batch boundaries passed");
 }
