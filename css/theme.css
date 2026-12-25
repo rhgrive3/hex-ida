@@ -847,8 +847,8 @@
 
 /* Each group of four bytes remains a separate edit target, including ASCII. */
 .product-ui-ready .app[data-words] :is(.mode-hex-head, .mode-hex .rows) {
-  --word: clamp(13ch, 14%, 18ch); --origin: 14ch; --middle: 2ch;
-  --ascii: calc(var(--origin) + 4 * var(--word) + 5ch);
+  --word: 12ch; --origin: 14ch; --middle: 2ch;
+  --ascii: calc(var(--origin) + 4 * var(--word) + 4ch);
   --cell: 1.2ch; font-family: var(--ui-mono); font-size: var(--code-size);
 }
 .product-ui-ready .app[data-words="2"] :is(.mode-hex-head, .mode-hex .rows) {
@@ -921,7 +921,7 @@
 }
 .mode-hex-head .c-hex::before, .mode-hex-head .c-hex::after,
 .mode-hex-head::before, .mode-hex-head::after {
-  position: absolute; white-space: pre; top: 50%; transform: translateY(-50%); color: var(--ui-text-muted);
+  position: absolute; white-space: pre; top: 50%; transform: translateY(-50%); color: var(--ui-text-muted); letter-spacing: 0;
 }
 .mode-hex-head .c-hex::before { left: var(--origin); content: '00 01 02 03'; }
 .mode-hex-head .c-hex::after { left: calc(var(--origin) + var(--word)); content: '04 05 06 07'; }
@@ -931,17 +931,19 @@
 .hex-joined .mode-hex-head .c-hex::after { content: '+04'; }
 .app.hex-joined[data-words="4"] .mode-hex-head::before { content: '+08'; }
 .app.hex-joined[data-words="4"] .mode-hex-head::after { content: '+0C'; }
-@container code-canvas (min-width: 1060px) {
+@container code-canvas (min-width: 880px) {
   .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span::after {
     --swatch: 0;
-    content: ''; position: absolute; pointer-events: none; opacity: .7;
-    height: 60%; top: 20%; width: 3px; background: currentColor;
-    left: calc((4 - var(--col)) * 4 * var(--cell) + 3ch + var(--col) * 16px + var(--swatch) * 4px);
+    /* One solid cell per byte: the page reads as a picture of its contents. */
+    content: ''; position: absolute; pointer-events: none; opacity: .6;
+    height: 100%; top: 0; width: 7px; background: currentColor;
+    left: calc((4 - var(--col)) * 4 * var(--cell) + 4ch + var(--col) * 28px + var(--swatch) * 7px);
   }
   .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(2)::after { --swatch: 1; }
   .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(3)::after { --swatch: 2; }
   .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii span:nth-child(4)::after { --swatch: 3; }
-  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-zero::after { opacity: .16; }
+  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-zero::after { opacity: .14; }
+  .product-ui-ready .app[data-words="4"] .mode-hex .c-ascii .byte-raw::after { opacity: .28; }
 }
 .graph-overview { display: none; }
 @container (min-width: 560px) {
