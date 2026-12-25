@@ -260,3 +260,35 @@ test('REG-SYMBOL-INDEX: known start positions avoid repeat searches, stale hints
   assert.deepEqual(state.records.map(r=>r.fingerprint.size),[8,16,0]);
   assert.equal(searches,0);
 });
+
+test('REG-SYMBOL-BOUNDS / REG-SYMBOL-ORDER: native windows and ranking preserve loader ceilings and topology', async () => {
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { buildRecognitionState } = await import('../js/app.js');
+  const funcs = [4n, 16n, 32n, 40n, 48n, 80n, 112n];
+  const loader = (start,end) => ({loaderEntryContracts:['DT_INIT'],
+    analysisWindow:{kind:'elf-loader-entry-section',start,end,sectionIndex:0}});
+  const sym = new SymbolIndex({
+    funcs, addrs:funcs, names:['j_a','unknown','X::method_1','j_b','Y::method_2','_swift_call','tail'],
+    funcEnds:new BigUint64Array([0n,29n,0n,0n,0n]),
+    regions:[{exec:true,vmAddr:4n,size:60n},{exec:true,vmAddr:100n,size:24n}],
+    functionProvenance:[loader(4n,70n),null,loader(32n,35n),loader(32n,42n),null,null,null],
+  });
+  sym.functionTopologyEnds.set('16',22n);
+  const bounds = getWasmCallCount('auto_structure.26'), order = getWasmCallCount('auto_structure.25');
+  const actual = await buildRecognitionState({sym,autoWasm:true,knowledgeLimit:0});
+  assert.equal(getWasmCallCount('auto_structure.26'),bounds+1);
+  assert.equal(getWasmCallCount('auto_structure.25'),order+1);
+  assert.deepEqual(actual,await buildRecognitionState({sym,knowledgeLimit:0}));
+  const sizes = new Map(actual.records.map(r=>[r.address,r.fingerprint.size]));
+  assert.deepEqual(funcs.map(addr=>sizes.get(addr)),[12,6,3,8,0,0,12]);
+});
+
+test('REG-SYMBOL-ORDER: largest symbol page keeps stable score ties and rejects malformed scores', async () => {
+  const {symbolOrder} = await import('../js/analysis/auto-structure-wasm.js');
+  const scores = new Float64Array(500000);
+  scores[3891] = scores[499999] = 0.99;
+  const order = symbolOrder(scores);
+  assert.deepEqual(Array.from(order.subarray(0,4)),[3891,499999,0,1]);
+  assert.equal(order.at(-1),499998);
+  assert.throws(()=>symbolOrder(new Float64Array([0,NaN])),{code:'AUTO_WASM_REQUIRED'});
+});

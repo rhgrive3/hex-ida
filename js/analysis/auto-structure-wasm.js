@@ -20,6 +20,112 @@ export function address(value, permissive = false) {
   return a != null && a >= 0n && a <= 0xffffffffffffffffn ? a : null;
 }
 
+export function executableRegions(regions,override,parse) {
+  let state = new Uint32Array(8);
+  const total = regions.length+1;
+  for (let first = 0; first < total; first += 4096) {
+    const n = Math.min(4096,total-first);
+    const input = new Uint32Array(8+6*n);
+    input.set(state);
+    const values = new BigUint64Array(input.buffer);
+    for (let i = 0; i < n; ++i) {
+      const r = first+i === regions.length ? override : regions[first+i];
+      if (!r) continue;
+      const vm = parse(r.vmAddr ?? r.address ?? r.va), size = parse(r.size);
+      const valid = vm != null && vm <= 0xffffffffffffffffn;
+      values[4+3*i] = valid ? vm : 0n;
+      values[5+3*i] = size > 0xffffffffffffffffn ? 0xffffffffffffffffn : size ?? 0n;
+      input[12+6*i] = +(r.exec === true) | (r.zerofill === true ? 2 : 0) |
+        (r.section === '__text' || r.section === '.text' ? 4 : 0) | (valid ? 8 : 0) | (!r.zerofill ? 16 : 0);
+    }
+    state = call(input,27,n,first,+(first+n === total),8);
+  }
+  const values = new BigUint64Array(state.buffer);
+  const defaultExec = state[4] ? regions[state[4]-1] : null;
+  return {defaultExec,primaryExec:state[7] ? override : defaultExec,
+    textLo:state[6] ? values[0] : null,textHi:state[6] ? values[1] : null};
+}
+
+export function sectionPolicies(rows, fileOnly, rttiOnly) {
+  const policies = new Uint32Array(rows.length);
+  for (let start = 0; start < rows.length; start += 4096) {
+    const n = Math.min(4096,rows.length-start);
+    const input = new Uint32Array(n*11);
+    const bytes = new Uint8Array(input.buffer);
+    const field = (pos,cap,name) => {
+      bytes[pos] = Math.min(255,name.length);
+      for (let i = 0; i < cap-1 && i < name.length; ++i)
+        bytes[pos+1+i] = Math.min(255,name.charCodeAt(i));
+    };
+    for (let i = 0; i < n; ++i) {
+      const {region,seg,sec} = rows[start+i];
+      input[11*i] = +(region.write === true);
+      field(44*i+4,16,seg);
+      field(44*i+20,24,sec);
+    }
+    policies.set(call(input,24,n,0,+fileOnly | (rttiOnly ? 2 : 0),n),start);
+  }
+  return policies;
+}
+
+// SymbolIndex supplies the authoritative region and provenance records.
+// The native batch intersects evidence, topology and loader window bounds.
+export function symbolWindowEnds(sym, first, n) {
+  const input = new BigUint64Array(8*n);
+  const words = new Uint32Array(input.buffer);
+  const hasRegions = sym.functionRegions.length > 0;
+  const hasTopology = sym.functionTopologyEnds.size > 0;
+  let region = hasRegions ? sym._functionRegion(sym.funcs[first]) : null;
+  for (let i = 0; i < n; ++i) {
+    const j = first+i, k = i*8;
+    const start = sym.funcs[j], next = sym.funcs[j+1];
+    const nextRegion = hasRegions && next != null ? sym._functionRegion(next) : null;
+    const cap = hasTopology ? sym.functionTopologyEnds.get(String(start)) : null;
+    let flags = +(j < sym.funcEnds?.length) | (hasRegions ? 2 : 0) | (region ? 4 : 0) |
+      (next != null ? 8 : 0) | (region === nextRegion ? 16 : 0) | (cap != null ? 64 : 0);
+    input[k] = start;
+    input[k+1] = next ?? 0n;
+    input[k+2] = sym.funcEnds?.[j] ?? 0n;
+    input[k+3] = cap ?? 0n;
+    input[k+4] = region?.end ?? 0n;
+    // The public getter clones large provenance objects. Only the two
+    // loader fields are needed here. Materialized maps and overrides have
+    // the same precedence as SymbolIndex.functionEvidence.
+    const evidence = sym._functionProvenanceMap || sym._functionProvenanceOverrides
+      ? sym.functionEvidence(start,j) : sym._rawFunctionProvenance?.[j];
+    const window = evidence?.analysisWindow, contracts = evidence?.loaderEntryContracts;
+    if (window) {
+      if (window.kind === 'elf-loader-entry-section') flags |= 32;
+      if (Array.isArray(contracts)) {
+        if (contracts.includes('DT_INIT')) flags |= 128;
+        if (contracts.includes('DT_FINI')) flags |= 256;
+      }
+      const section = window.sectionIndex == null ? 0 : Number(window.sectionIndex);
+      if (Number.isSafeInteger(section) && section >= 0) flags |= 512;
+      const lo = address(window.start,true);
+      const hi = window.end === 1n << 64n ? window.end : address(window.end,true);
+      if (lo != null && hi != null) {
+        flags |= 1024;
+        if (hi === 1n << 64n) flags |= 2048;
+        input[k+5] = lo;
+        input[k+6] = hi;
+      }
+    }
+    words[16*i+14] = flags;
+    region = nextRegion;
+  }
+  return new BigUint64Array(call(words,26,n,0,0,2*n).buffer);
+}
+
+export function symbolOrder(scores) {
+  const n = scores.length;
+  return requireAutoBatch('auto_structure.25','hex_auto_structure',12*n,(run,memory,ptr)=>{
+    new Float64Array(memory,ptr,n).set(scores);
+    if (run(ptr,12*n,25,n,0,0)) return null;
+    return new Uint32Array(memory,ptr+8*n,n).slice();
+  });
+}
+
 function merge(a, b, flags) {
   const result = new Uint32Array(a.length + b.length);
   let i = 0, j = 0;

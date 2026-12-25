@@ -614,6 +614,149 @@ bool seeds(U* p,U words,U n) {
   return true;
 }
 
+// REG-SYMBOL-ORDER (wasm-auto-recognition.test.mjs). Up to 500k symbols
+// span multiple name pages. Keep full-precision scores and stable ties in
+// one bounded counting pass. Default symbol recognition only supplies the
+// three scores for generated/runtime, unknown and application symbols.
+bool symbolOrder(U* p, U words, U n) {
+  if (!n || n > 500000 || words != 3*n) return false;
+  const auto* scores = reinterpret_cast<const double*>(p);
+  auto* order = p + 2*n;
+  struct Bucket { double value; U count; };
+  Bucket buckets[16]{};
+  U used = 0;
+  for (U i = 0; i < n; ++i) {
+    const double value = scores[i];
+    if (!(value >= 0 && value <= 1)) return false;
+    U j = 0;
+    while (j < used && buckets[j].value > value) ++j;
+    if (j == used || buckets[j].value != value) {
+      if (used == 16) return false;
+      for (U k = used++; k > j; --k) buckets[k] = buckets[k-1];
+      buckets[j] = {value,0};
+    }
+    ++buckets[j].count;
+  }
+  U pos = 0;
+  for (U i = 0; i < used; ++i) {
+    const U count = buckets[i].count;
+    buckets[i].count = pos;
+    pos += count;
+  }
+  for (U i = 0; i < n; ++i) {
+    U j = 0;
+    while (j < used && buckets[j].value != scores[i]) ++j;
+    if (j == used) return false;
+    order[buckets[j].count++] = i;
+  }
+  return true;
+}
+
+// REG-SYMBOL-BOUNDS (wasm-auto-recognition.test.mjs). Only exact function
+// starts are queried. An explicit unknown end suppresses the region-tail
+// estimate, and a loader section must never widen a nearer next start.
+struct Window {
+  V start, next, declared, cap, regionEnd, loaderStart, loaderEnd;
+  U flags, reserved;
+};
+static_assert(sizeof(Window) == 64);
+bool symbolBounds(U* p, U words, U n) {
+  if (!n || n > 8192 || words != 16*n) return false;
+  enum : U {
+    Table = 1, Regions = 2, Inside = 4, Next = 8, Same = 16, Loader = 32, Split = 64,
+    Init = 128, Fini = 256, Section = 512, WindowAddresses = 1024, Limit = 2048
+  };
+  for (U i = 0; i < n; ++i) {
+    auto& w = reinterpret_cast<Window*>(p)[i];
+    const U f = w.flags;
+    if (f > 4095) return false;
+    const auto within = [&](V end) {
+      return end > w.start && (!(f & Inside) || !w.regionEnd || end <= w.regionEnd);
+    };
+    V end = within(w.declared) ? w.declared : 0;
+    if ((f & Split) && (!end || w.cap < end)) end = w.cap;
+    if (!within(end)) end = 0;
+    if (!end) {
+      const bool local = (f & Next) && (!(f & Regions) || (f & Same));
+      if (local && w.next > w.start && w.next-w.start <= 0x40000) end = w.next;
+      const bool loader = (f & Loader) && (f & (Init|Fini)) && (f & Section) && (f & WindowAddresses);
+      if (loader && w.loaderStart == w.start && ((f & Limit) || w.loaderEnd > w.start)) {
+        // A section may terminate exactly at 2^64. This is a valid
+        // ceiling for a nearer start, not a wrapped low address.
+        if (!(f & Limit) && within(w.loaderEnd) && (!end || w.loaderEnd < end)) end = w.loaderEnd;
+        if ((f & Limit) && !end && !w.regionEnd) {
+          reinterpret_cast<V*>(p)[i] = 0;
+          continue;
+        }
+      }
+      if (!end && !local && !(f & Table) && (f & Inside)) {
+        end = w.regionEnd - w.start < 0x40000 ? w.regionEnd : w.start + 0x40000;
+      }
+    }
+    reinterpret_cast<V*>(p)[i] = (f & Regions) && !(f & Inside) ? 0 : end;
+  }
+  return true;
+}
+
+// REG-INPUT-SECTIONS (wasm-auto-summary.test.mjs). A ".rodata.*" suffix
+// is admissible for packing, while ".rodataX" and "__const\0" are not.
+// Each ASCII field carries its true length and up to 23 prefix bytes.
+bool sectionPolicy(U* p, U words, U n, U flags) {
+  if (!n || n > 4096 || words != 11*n || flags > 3) return false;
+  struct Field {
+    const unsigned char* data;
+    bool prefix(const char* value) const {
+      for (U j = 0; value[j]; ++j) if (j >= data[0] || data[j+1] != unsigned(value[j])) return false;
+      return true;
+    }
+    bool same(const char* value) const { U j = 0; while (value[j]) ++j; return data[0] == j && prefix(value); }
+  };
+  for (U i = 0; i < n; ++i) {
+    const auto* r = p + 11*i;
+    const Field seg{reinterpret_cast<const unsigned char*>(r+1)}, sec{seg.data+16};
+    const bool metadata = sec.prefix("__objc_") || sec.prefix("__swift5_");
+    U rank = 0;
+    if ((sec.same("__const") && (seg.same("__TEXT") || seg.same("__DATA") || seg.same("__DATA_CONST"))) ||
+        sec.same("__TEXT.__const") || sec.same("__DATA.__const") || sec.same("__DATA_CONST.__const")) rank = 1;
+    else if (sec.same(".rodata") || sec.prefix(".rodata.") || sec.same(".data.rel.ro") ||
+             sec.prefix(".data.rel.ro.") || sec.same(".rdata") || sec.prefix(".rdata.")) rank = 2;
+    else if (sec.same("__cstring") || sec.same("__TEXT.__cstring")) rank = 3;
+    else if (metadata) rank = 4;
+    else if ((seg.same("__DATA") && sec.same("__data")) || sec.same("__DATA.__data")) rank = 5;
+    if (((flags & 1) && r[0]) || ((flags & 2) && metadata)) rank = 0;
+    p[i] = rank | ((rank == 1 || rank == 2 || rank == 5) ? 8 : 0);
+  }
+  return true;
+}
+
+// REG-INPUT-SECTIONS: retain the first true text section across pages,
+// separately from an explicit region override. Executable ranges saturate
+// instead of wrapping at the upper end of the address space.
+bool executableRegions(U* p,U words,U n,U base,U last) {
+  if (!n || n > 4096 || n > UINT32_MAX-base || last > 1 || words != 8+6*n) return false;
+  auto* values = reinterpret_cast<V*>(p);
+  auto& lo = values[0]; auto& hi = values[1];
+  auto& choice = p[4]; auto& text = p[5]; auto& known = p[6];
+  for (U i = 0; i < n; ++i) {
+    const V vm = values[4+3*i], size = values[5+3*i];
+    const U f = p[12+6*i];
+    if (f > 31) return false;
+    if (last && i+1 == n) {
+      p[7] = (f & 16) && (!choice || ((f & 1) && size));
+      break;
+    }
+    if (!(f & 1) || (f & 2) || !size) continue;
+    if (!choice || ((f & 4) && !text)) choice = base+i+1;
+    if (f & 4) text = 1;
+    if (!(f & 8)) continue;
+    const V end = size > UINT64_MAX-vm ? UINT64_MAX : vm+size;
+    if (!known || vm < lo) lo = vm;
+    if (!known || end > hi) hi = end;
+    known = 1;
+  }
+  return true;
+}
+
 // REG-AUTO-SECTION-WINDOWS: fixed ASCII fields never accept a truncated
 // section name. Subtraction is guarded so a wrapped file range cannot pass.
 bool constSections(U* p,U words,U n) {
@@ -710,7 +853,7 @@ bool unshown(U* p,U words,U n,U m,U ids) {
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());
@@ -740,6 +883,10 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 17: ok = promote(ptr,words,n,m); break;
     case 18: ok = address_groups(ptr,words,n,m); break;
     case 19: ok = breaks(ptr,words,n); break;
+    case 24: ok=sectionPolicy(ptr,words,n,flags); break;
+    case 27: ok=executableRegions(ptr,words,n,m,flags); break;
+    case 25: ok=symbolOrder(ptr,words,n); break;
+    case 26: ok=symbolBounds(ptr,words,n); break;
     case 22: ok=constSections(ptr,words,n); break;
     case 23: ok=unshown(ptr,words,n,m,flags); break;
     case 21: ok=seeds(ptr,words,n); break;

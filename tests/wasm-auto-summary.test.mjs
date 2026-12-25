@@ -271,3 +271,36 @@ test('REG-AUTO-SECTION-WINDOWS: const views require exact names and a complete f
     [['__DATA_CONST.__const',64,32,0xffffffffffffffffn],['.data.rel.ro',0,16,null]]);
   assert.equal(out[0].bytes.buffer,bytes.buffer);
 });
+
+test('REG-SUMMARY-NAMES: duplicate high addresses keep the last symbol across pages and user renames win', () => {
+  const base = 0xff01000000000001n;
+  const funcs = new BigUint64Array([base,base+4n]);
+  const addrs = new BigUint64Array(65537);
+  addrs[0] = base+4n;
+  addrs[65535] = addrs[65536] = base;
+  const names = new Array(addrs.length).fill('other');
+  names[65535] = 'old';
+  names[65536] = 'last';
+  const symbols = {funcs,functionCount:2,addrs,names,renames:new Map([[String(base+4n),'rename']])};
+  const program = {functionRange:start=>({start,end:start+4n}),statsOf:()=>({total:3,numeric:2}),callCountOf:()=>2};
+  const before = getWasmCallCount('auto.summary.19');
+  const result = autoNotable(program,symbols,{vmAddr:base,size:8n});
+  assert.equal(getWasmCallCount('auto.summary.19')-before,2);
+  assert.deepEqual(result.map(row=>row.name),['last','rename']);
+});
+
+test('REG-INPUT-SECTIONS: file projections preserve packing priority, prefixes and read-only constraints', async () => {
+  const {buildWasmAnalysisInputs} = await import('../js/analysis/wasm-input-builder.js');
+  const regions = ['.rodataX','.rodata.a','__DATA,__const','__DATA,__data','.data.rel.ro.lib',
+    '__DATA_CONST.__const\0','.rdata','__objc_classlist','__TEXT.__cstring','.rdata.'+'x'.repeat(60)]
+    .map((name,i)=>({name,write:i===6,fileOffset:32*i,vmAddr:BigInt(i*32),size:32}));
+  regions.push({exec:true,section:'__stubs',size:32,vmAddr:0xfffffffffffffff8n,fileOffset:0},
+    {exec:true,section:'__text',size:32,vmAddr:20n,fileOffset:32});
+  const app = {store:{get:key=>key==='regions'?regions:null},backend:{file:new Blob([new Uint8Array(320)])}};
+  for (const opts of [{fileBackedOnly:true},{rttiOnly:true},{region:regions.at(-2)},{}]) {
+    const expected = await buildWasmAnalysisInputs(app,opts);
+    const before = getWasmCallCount('auto_structure.24');
+    assert.deepEqual(await buildWasmAnalysisInputs(app,{...opts,autoWasm:true}),expected);
+    assert.equal(getWasmCallCount('auto_structure.24')-before,1);
+  }
+});

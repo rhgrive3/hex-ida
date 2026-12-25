@@ -75,3 +75,38 @@ test('REG-SHAPE-TRANSPORT: capture shared identities and addresses once for both
   assert.equal(reads,count*2);
   assert.throws(()=>foldAutoShapes({count:200001}),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-SHAPE-GROUPS: interleaved roles, signed offsets and full-width site identity', async () => {
+  const {getWasmCallCount} = await import('../js/core/wasm-telemetry.js');
+  const scan = {
+    count:6, addr:[1n,2n,3n,0x100000001n,1n,4n], disp:[-4,-4,4,-4,-4,4],
+    baseIdentity:['A','B','B','A','A','B'], amtBaseIdentity:['X','X','Y','X','X','Y'],
+    amtDisp:[0,0,4,0,0,4], flags:[2,1,1,2,2,1], amtKind:[1,1,1,1,1,1], size:[4,4,4,4,4,4],
+  };
+  const before = getWasmCallCount('auto_shapes');
+  const actual = foldAutoShapes(scan);
+  assert.equal(getWasmCallCount('auto_shapes')-before,5);
+  assert.deepEqual(Array.from(actual),Array.from(foldShapes(scan)));
+  assert.deepEqual(actual.get('target:A:-4').increaseSites,[{addr:1n},{addr:0x100000001n}]);
+  assert.throws(()=>foldAutoShapes({...scan,disp:[2**32]}),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-SHAPE-GROUPS: largest native grouping page fits scratch and malformed spans are rejected', async () => {
+  const {getHexEngineExports} = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports({_engine:'wasm'});
+  const n = 200000, size = (9*n+1)*4;
+  try {
+    const ptr = ex.hex_engine_scratch_alloc(size);
+    assert.ok(ptr);
+    const data = new Uint32Array(ex.memory.buffer,ptr,9*n+1);
+    data.fill(0);
+    data[n+4] = 0xffffffff;
+    assert.notEqual(ex.hex_auto_shapes(ptr,size-4,4,n,0),0);
+    assert.notEqual(ex.hex_auto_shapes(ptr,size,4,n,2),0);
+    assert.equal(ex.hex_auto_shapes(ptr,size,4,n,0),0);
+    assert.equal(data[9*n],2);
+    assert.equal(data[8*n+1],n);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});

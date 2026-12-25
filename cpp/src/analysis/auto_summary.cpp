@@ -201,6 +201,33 @@ bool sample(uint32_t* buf, unsigned size, unsigned count, unsigned base, unsigne
   return true;
 }
 
+// REG-SUMMARY-NAMES (wasm-auto-summary.test.mjs). The same address may
+// occur on both sides of a 65536-symbol page boundary. Keep the last
+// matching name ordinal across pages, even for unsorted symbol providers.
+bool symbol_names(uint32_t* buf,unsigned size,unsigned n,unsigned base,unsigned queries) {
+  if (queries > 20000 || n > 65536 || n > UINT32_MAX-base ||
+      (size != 3*queries+2*n && size != 3*queries+3*n)) return false;
+  const auto* starts = reinterpret_cast<const uint64_t*>(buf);
+  const auto* names = starts + queries;
+  auto* matches = buf + 2*(queries+n);
+  const auto* invalid = size == 3*queries+3*n ? matches+queries : nullptr;
+  for (unsigned i = 1; i < queries; ++i) if (starts[i] < starts[i-1]) return false;
+  for (unsigned i = 0; i < n; ++i) {
+    if (invalid && invalid[i]) continue;
+    unsigned lo = 0, hi = queries;
+    while (lo < hi) {
+      const unsigned mid = (lo+hi)/2;
+      if (starts[mid] < names[i]) lo = mid+1;
+      else hi = mid;
+    }
+    if (lo < queries && starts[lo] == names[i]) matches[lo] = base+i+1;
+  }
+  for (unsigned i = 1; i < queries; ++i)
+    if (starts[i] == starts[i-1]) matches[i] = matches[i-1];
+  __builtin_memcpy(buf,matches,4*queries);
+  return true;
+}
+
 struct Range {
   uint64_t start, end, bound, next;
   Region region;
@@ -409,6 +436,7 @@ int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
     case 15: ok = string_users(buf,size,count,base); break;
     case 16: ok = mutation_sites(buf,size,count); break;
     case 18: ok = recognized_top(buf,size,count,base); break;
+    case 19: ok = symbol_names(buf,size,count,base,mode); break;
     case 17:
       if (count==size-1) {
         unsigned kept=0;

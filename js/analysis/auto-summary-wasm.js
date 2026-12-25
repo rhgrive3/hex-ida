@@ -259,20 +259,35 @@ function functionRows(program, symbols, region) {
     state.set(summaryBatch(6, input, n, i, 0, 8));
   }
   const sample = summaryBatch(6, state, 0, 0, 1);
-  const names = symbols.addrs?.length && Array.isArray(symbols.names) ? new Map() : null;
-  if (names) {
-    // Preserve last-name wins for duplicate symbols without building a
-    // second full index when the native sample covers only a small region.
-    for (let i = 0; i < sample[6]; ++i) names.set(funcs[sample[8 + i]], null);
-    for (let i = 0; i < symbols.addrs.length; ++i) {
-      const addr = symbols.addrs[i];
-      if (names.has(addr)) names.set(addr, symbols.names[i]);
+  const count = sample[6];
+  let names = symbols.addrs?.length && Array.isArray(symbols.names) ? new Uint32Array(count) : null;
+  if (names && count) {
+    const starts = new BigUint64Array(count);
+    for (let i = 0; i < count; ++i) starts[i] = BigInt(funcs[sample[8+i]]);
+    for (let first = 0; first < symbols.addrs.length; first += 65536) {
+      const n = Math.min(65536,symbols.addrs.length-first);
+      const source = symbols.addrs;
+      const typed = source instanceof BigUint64Array;
+      const input = new Uint32Array(3*count + (typed ? 2 : 3)*n);
+      const addresses = new BigUint64Array(input.buffer,0,count+n);
+      addresses.set(starts);
+      if (typed) addresses.set(source.subarray(first,first+n),count);
+      else for (let i = 0; i < n; ++i) {
+        const addr = source[first+i];
+        // Do not alias a Number or a wrapped oversized custom symbol
+        // with a canonical BigInt function start (REG-SUMMARY-NAMES).
+        if (typeof addr === 'bigint' && addr >= 0n && addr <= 0xffffffffffffffffn)
+          addresses[count+i] = addr;
+        else input[3*count+2*n+i] = 1;
+      }
+      input.set(names,2*(count+n));
+      names = summaryBatch(19,input,n,first,count,count);
     }
   }
-  const list = Array.from(sample.subarray(8, 8 + sample[6]), index => {
+  const list = Array.from(sample.subarray(8, 8+count), (index,i) => {
     const addr = funcs[index];
-    const rename = symbols.renames instanceof Map && symbols.renames.get(String(addr));
-    const name = rename || (names ? names.get(addr) : symbols.nameAt?.(addr)) || null;
+    const rename = symbols.renames instanceof Map && symbols.renames.size && symbols.renames.get(String(addr));
+    const name = rename || (names ? symbols.names[names[i]-1] : symbols.nameAt?.(addr)) || null;
     const end = typeof symbols._functionEnd === 'function' ? symbols._functionEnd(index) : symbols.functionAt?.(addr)?.end ?? null;
     return { addr, end, name, index };
   });

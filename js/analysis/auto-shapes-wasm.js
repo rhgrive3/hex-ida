@@ -37,66 +37,75 @@ function groupEvents(scan, out) {
   if (!Number.isSafeInteger(n) || n < 0 || n > 200000) autoWasmRequired('auto_shapes','hex_auto_shapes');
   const base = scan.baseIdentity || scan.baseFamily || scan.objectIdentity;
   const source = scan.amtBaseIdentity || scan.amtBaseFamily || scan.amountBaseIdentity;
-  const targets = new Map(), amounts = new Map(), addresses = new Map();
-  const targetKeys = new Array(n), amountKeys = new Array(n);
-  const sites = new Uint32Array(n);
-  function append(groups, id, offset, i) {
-    const key = (id ?? 'unknown') + ':' + offset;
-    let group = groups.get(key);
-    if (!group) groups.set(key,group = {key, identity:id, offset, rows:[]});
-    group.rows.push(i);
-    return group.key;
+  const plan = new Uint32Array(9*n+1);
+  const ids = new Map();
+  const targets = new Array(n), amounts = new Array(n);
+  function handle(value) {
+    const name = value ?? 'unknown';
+    let id = ids.get(name);
+    if (id === undefined) ids.set(name,id = ids.size);
+    return id;
   }
+  const addresses = new BigUint64Array(n);
   for (let i = 0; i < n; ++i) {
-    targetKeys[i] = append(targets,identity(base?.[i]),scan.disp[i],i);
-    amountKeys[i] = append(amounts,identity(source?.[i]),scan.amtDisp[i],i);
-    const addr = scan.addr[i];
-    let index = addresses.get(addr);
-    if (index === undefined) addresses.set(addr,index = addresses.size);
-    sites[i] = index;
+    const target = scan.disp[i], amount = scan.amtDisp[i], addr = scan.addr[i];
+    // REG-SHAPE-GROUPS: narrowing 2**32 to zero aliases distinct sites
+    // or endpoints. Worker offsets are Int32 and addresses unsigned 64.
+    if (target !== (target|0) || amount !== (amount|0) ||
+        typeof addr !== 'bigint' || addr < 0n || addr > 0xffffffffffffffffn)
+      autoWasmRequired('auto_shapes','hex_auto_shapes');
+    addresses[i] = addr;
+    plan[i] = handle(targets[i] = identity(base?.[i]));
+    plan[n+i] = target;
+    plan[2*n+i] = handle(amounts[i] = identity(source?.[i]));
+    plan[3*n+i] = amount;
   }
-  reduce(scan,out,false,targets,amountKeys,sites);
-  reduce(scan,out,true,amounts,targetKeys,sites);
+  const sites = new Uint32Array(addresses.buffer);
+  reduce(scan,out,false,targets,amounts,plan,sites);
+  reduce(scan,out,true,amounts,targets,plan,sites);
 }
-function reduce(scan, out, amount, keys, peers, sites) {
+function reduce(scan, out, amount, ids, peers, plan, sites) {
+  const n = ids.length;
+  send(plan,4,n,Number(amount));
+  const order = plan.subarray(4*n,5*n), edges = plan.subarray(7*n,8*n);
+  const ends = plan.subarray(8*n,9*n), groups = plan[9*n];
+  const offsets = new Int32Array(plan.buffer,amount ? n*12 : n*4,n);
+  const peerOffsets = new Int32Array(plan.buffer,amount ? n*4 : n*12,n);
   const rows = [];
-  const groups = Array.from(keys.values());
-  for (let start = 0; start < groups.length; start += 4096) {
-    const chunk = groups.slice(start,start+4096);
-    const m = chunk.reduce((total,g) => total + g.rows.length,0);
-    const first = chunk.length*W;
-    const data = new Uint32Array(first + 8*m);
-    let j = 0;
-    for (const [k,g] of chunk.entries()) {
-      const edges = new Map();
-      for (const i of g.rows) {
-        const edge = peers[i];
-        let edgeIndex = edges.get(edge);
-        if (edgeIndex === undefined) edges.set(edge,edgeIndex = j);
-        const at = first + 8*j++;
-        data[at] = scan.flags[i];
-        data[at+1] = scan.amtKind[i];
-        data[at+2] = amount ? scan.amtSize?.[i] : scan.size[i];
-        data[at+3] = amount ? scan.amtSpan?.[i] ?? scan.span?.[i] : scan.span?.[i];
-        data[at+4] = sites[i];
-        data[at+5] = edgeIndex;
-        data[at+7] = i;
-      }
-      data[k*W] = j;
+  let begin = 0;
+  for (let start = 0; start < groups; start += 4096) {
+    const count = Math.min(4096, groups-start);
+    const end = ends[start+count-1], m = end-begin;
+    const first = count*W;
+    const data = new Uint32Array(first + 9*m);
+    for (let k = 0; k < count; ++k) data[k*W] = ends[start+k]-begin;
+    for (let j = begin; j < end; ++j) {
+      const i = order[j], at = first + 9*(j-begin);
+      data[at] = scan.flags[i];
+      data[at+1] = scan.amtKind[i];
+      data[at+2] = amount ? scan.amtSize?.[i] : scan.size[i];
+      data[at+3] = amount ? scan.amtSpan?.[i] ?? scan.span?.[i] : scan.span?.[i];
+      data[at+4] = sites[2*i];
+      data[at+5] = edges[i]-begin;
+      data[at+7] = i;
+      data[at+8] = sites[2*i+1];
     }
-    send(data,Number(amount),chunk.length,m);
-    j = 0;
-    for (const [k,g] of chunk.entries()) {
+    send(data,amount ? 6 : 5,count,m);
+    for (let k = 0; k < count; ++k) {
       const at = k*W;
-      if (!data[at+15]) { j += g.rows.length; continue; }
+      if (!data[at+15]) continue;
+      const lo = start+k ? ends[start+k-1] : 0;
+      const id = ids[order[lo]], offset = offsets[order[lo]];
       const entry = {
-        key: (amount ? 'amount:' : 'target:') + g.key, offset:g.offset, identity:g.identity,
-        identityKnown:g.identity != null, amountFrom:new Map(), usedAgainst:new Map(), sites:[],
+        key: (amount ? 'amount:' : 'target:') + (id ?? 'unknown') + ':' + offset, offset, identity:id,
+        identityKnown:id != null, amountFrom:new Map(), usedAgainst:new Map(), sites:[],
       };
       for (const [i,name] of fields.entries()) entry[name] = data[at+1+i];
-      for (const i of g.rows) {
-        const hits = data[first+8*(j++)+6];
-        if (hits) (amount ? entry.usedAgainst : entry.amountFrom).set(peers[i],hits);
+      for (let j = lo; j < ends[start+k]; ++j) {
+        const hits = data[first+9*(j-begin)+6];
+        if (!hits) continue;
+        const i = order[j];
+        (amount ? entry.usedAgainst : entry.amountFrom).set((peers[i] ?? 'unknown') + ':' + peerOffsets[i],hits);
       }
       for (const i of data.subarray(at+17,at+17+Math.min(entry.events,8))) {
         entry.sites.push({addr:scan.addr[i],flags:scan.flags[i]});
@@ -105,6 +114,7 @@ function reduce(scan, out, amount, keys, peers, sites) {
       if (data[at+34]) entry.increaseSitesCapped = true;
       rows[data[at+35]] = entry;
     }
+    begin = end;
   }
   for (const e of rows) if (e) out.set(e.key,e);
 }

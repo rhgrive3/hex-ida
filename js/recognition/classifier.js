@@ -1,5 +1,6 @@
 import { getEngineMode, recordFallback } from '../core/hex-engine-bridge.js';
 import { runAutoBatch, autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
+import { symbolOrder } from '../analysis/auto-structure-wasm.js';
 import { rankCandidateBatch } from '../analysis/rank-wasm.js';
 import { canonicalFingerprintAddress, fingerprintFunction, projectSymbolFingerprint, symbolHashes } from '../fingerprint/index.js';
 export const FUNCTION_CLASSES = Object.freeze(['APPLICATION','SYSTEM','RUNTIME','SDK','LIBRARY','GENERATED','UNKNOWN']);
@@ -339,11 +340,16 @@ export function autoSymbolWindows(rows) {
 }
 
 export function recognizeSymbols(rows, isCurrent) {
-  if (!symbolBatches(rows, true, isCurrent)) return null;
-  return orderRankings(rows, true, true);
+  const scores = new Float64Array(rows.length);
+  if (!symbolBatches(rows, true, isCurrent, scores)) return null;
+  if (rows.length < 2) return rows;
+  const order = symbolOrder(scores);
+  const result = new Array(rows.length);
+  for (let i = 0; i < rows.length; ++i) result[i] = rows[order[i]];
+  return result;
 }
 
-function symbolBatches(rows, classify, isCurrent) {
+function symbolBatches(rows, classify, isCurrent, scores) {
   const stride = classify ? 5 : 3;
   const domain = classify ? 'auto_recognize_symbols' : 'auto_symbol_windows';
   const operation = classify ? 'hex_auto_recognize_symbols' : 'hex_auto_symbol_windows';
@@ -407,6 +413,7 @@ function symbolBatches(rows, classify, isCurrent) {
       if (!evidence || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) {
         autoWasmRequired(domain,operation);
       }
+      scores[start+i] = score;
       const address = canonicalFingerprintAddress(row.address);
       const name = row.name || null;
       const snapshot = {address,name,size,objc:flags & 1 ? row.objc : null,swift,hash:null};

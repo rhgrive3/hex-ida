@@ -23,6 +23,7 @@ import { buildOverlay } from './narrate.js';
 import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
 import { fingerprintFunctions } from './fingerprint/index.js';
+import { symbolWindowEnds } from './analysis/auto-structure-wasm.js';
 import { recognizeSymbols, rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
 import { FieldIndex, EMPTY_FIELDS } from './fields.js';
@@ -152,10 +153,15 @@ export async function buildRecognitionState({
   const empty = Object.freeze([]);
   const emptyMetadata = Object.freeze({});
   const emptySemantic = Object.freeze({ writes:empty, thresholds:empty });
+  const indexed = autoWasm && sym instanceof SymbolIndex &&
+    ['functionWindowBound','_functionEnd','_containmentBound','functionAnalysisWindow','functionEvidence']
+      .every(key => sym[key] === SymbolIndex.prototype[key]);
+  let windows;
   for (let i = 0; i < count; i++) {
     if (!isCurrent()) return null;
+    if (indexed && !(i & 8191)) windows = symbolWindowEnds(sym,i,Math.min(8192,count-i));
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
-    const windowEnd = (sym.functionWindowBound === SymbolIndex.prototype.functionWindowBound
+    const windowEnd = indexed ? windows[i & 8191] : (sym.functionWindowBound === SymbolIndex.prototype.functionWindowBound
       ? sym.functionWindowBound(address,i) : sym.functionWindowBound?.(address)) || null;
     const owners = autoWasm ? fields?.ownersOf?.(address) : null;
     const owner = owners ? owners[0] : fields?.ownerOf?.(address) || null;
