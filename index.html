@@ -128,7 +128,8 @@
             <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
           </div>
         </div>
-        <!-- Five instructions from the built-in ARM64 sample, _apply_damage. -->
+        <!-- Five instructions from the built-in ARM64 sample, _apply_damage, in the
+             dark syntax colours of css/tokens.css (this page is always dark). -->
         <svg class="empty-mark" viewBox="0 0 600 380" fill="none" aria-hidden="true" focusable="false">
           <rect x="1" y="1" width="598" height="378" rx="14" fill="#151d30" stroke="#35425f"/>
           <path d="M1 60H599M1 274H599" stroke="#35425f"/>
@@ -151,22 +152,22 @@
               <text x="146" y="215" fill="#fff">08 01 09 4B</text>
               <text x="146" y="251">08 20 00 B9</text>
             </g>
-            <g fill="#ffc39e" font-weight="600">
+            <g fill="#9ec7ff" font-weight="600">
               <text x="301" y="107">ldr</text>
               <text x="301" y="143">ldr</text>
-              <text x="301" y="179" fill="#f1adf0">mul</text>
-              <text x="301" y="215" fill="#f1adf0">sub</text>
+              <text x="301" y="179">mul</text>
+              <text x="301" y="215">sub</text>
               <text x="301" y="251">str</text>
             </g>
-            <text x="353" y="107">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
-            <text x="353" y="143">w9, [x0, <tspan fill="#96bcff">#0x24</tspan>]</text>
-            <text x="353" y="179">w9, w1, w9</text>
-            <text x="353" y="215">w8, w8, w9</text>
-            <text x="353" y="251">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
+            <text x="353" y="107"><tspan fill="#7fd1c7">w8</tspan>, [<tspan fill="#7fd1c7">x0</tspan>, <tspan fill="#f2c27b">#0x20</tspan>]</text>
+            <text x="353" y="143"><tspan fill="#7fd1c7">w9</tspan>, [<tspan fill="#7fd1c7">x0</tspan>, <tspan fill="#f2c27b">#0x24</tspan>]</text>
+            <text x="353" y="179"><tspan fill="#7fd1c7">w9</tspan>, <tspan fill="#7fd1c7">w1</tspan>, <tspan fill="#7fd1c7">w9</tspan></text>
+            <text x="353" y="215"><tspan fill="#7fd1c7">w8</tspan>, <tspan fill="#7fd1c7">w8</tspan>, <tspan fill="#7fd1c7">w9</tspan></text>
+            <text x="353" y="251"><tspan fill="#7fd1c7">w8</tspan>, [<tspan fill="#7fd1c7">x0</tspan>, <tspan fill="#f2c27b">#0x20</tspan>]</text>
             <path fill="none" d="M482 209H559V311H420m8-7-8 7 8 7" stroke="#9cafff" stroke-linejoin="round" stroke-width="2"/>
             <text x="25" y="317" fill="#9cafff">C</text>
-            <text x="80" y="317" font-size="20">v2 = a1[<tspan fill="#ffc39e">8</tspan>] - a2 * a1[<tspan fill="#ffc39e">9</tspan>];</text>
-            <text x="80" y="350" font-size="20">a1[<tspan fill="#ffc39e">8</tspan>] = v2;</text>
+            <text x="80" y="317" font-size="20">v2 = a1[<tspan fill="#f2c27b">8</tspan>] - a2 * a1[<tspan fill="#f2c27b">9</tspan>];</text>
+            <text x="80" y="350" font-size="20">a1[<tspan fill="#f2c27b">8</tspan>] = v2;</text>
           </g>
         </svg>
       </div>
