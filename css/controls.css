@@ -808,7 +808,7 @@
   }
   .product-ui-ready .ui-index-function .ui-list-row-subtitle { grid-column: 1; grid-row: 1; font: var(--ui-font-sm) var(--ui-mono); }
   .product-ui-ready .ui-index-function .ui-list-row-title { grid-column: 2; grid-row: 1; }
-  .ui-fn-size { grid-column: 3; height: 4px; background: var(--ui-surface-3); }
+  .ui-fn-size { grid-column: 3; height: 3px; border-radius: 2px; overflow: hidden; background: var(--ui-surface-2); }
   .ui-fn-size::before { display: block; content: ''; height: 100%; width: var(--extent); background: var(--ui-accent); }
 }
 @media (max-width: 759px) { .ui-fn-size { display: none; } }
@@ -965,6 +965,7 @@
   .product-ui-ready .ui-function-pages > .ui-secondary-action { background: none; color: var(--ui-accent-strong); border: 0; min-height: 38px; padding-inline: 8px; }
   .product-ui-ready .ui-function-pages > .ui-secondary-action:disabled { color: var(--ui-text-muted); }
 }
-.ui-fn-size.is-gap::before { background: repeating-linear-gradient(90deg,var(--ui-text-muted) 0 3px, transparent 3px 5px); }
+/* The size up to the next function is an upper bound, so it is drawn lighter. */
+.ui-fn-size.is-gap::before { opacity: .55; }
 .ui-overview-grid:has(.ui-role-disclosure) .ui-raw-symbol { order: 1; }
 .ui-overview-grid .ui-role-disclosure { order: 2; }

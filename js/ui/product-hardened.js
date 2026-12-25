@@ -10,6 +10,7 @@ import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState,
 import { addrHex } from '../format.js';
 import { menu, toast } from '../ui.js';
 
+import { indexRowHeight } from './dense-rows.js';
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
 import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
@@ -1011,7 +1012,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null,
         });
       };
-      virtual = new VirtualList({ items, rowHeight:64, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
+      virtual = new VirtualList({ items, rowHeight:indexRowHeight(), ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete') {
         nodes.push(buildPartialNotice());
