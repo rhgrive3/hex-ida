@@ -3,12 +3,15 @@ import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { address, lexical, ordered, resolveSites, sortedWords } from './auto-structure-wasm.js';
 
+// Every packet is a private, single-use allocation. Copy the result back
+// into it before releasing scratch, retaining only the requested prefix.
 function call(input, op, n = 0, m = 0, flags = 0, length = input.length) {
   return requireAutoBatch('auto_tree.' + op, 'hex_auto_tree', input.byteLength, (run, memory, ptr) => {
     const data = new Uint32Array(memory, ptr, input.length);
     data.set(input);
     if (run(ptr, input.byteLength, op, n, m, flags) !== 0) return null;
-    return data.slice(0, length);
+    input.set(data.subarray(0, length));
+    return input.subarray(0, length);
   });
 }
 
@@ -41,9 +44,12 @@ function transform(values, mode, dictionary = '', depth = 32) {
     at = 3 * dictionary.length + 4;
     for (let i = 1; i < n; ++i) {
       const first = at + chunk[i].length, end = first + out[2 * i + 1];
+      // Trimming never substitutes units. Keep the original JS string
+      // when WASM reports the complete span, including lone surrogates.
       let value = '';
-      for (let k = first; k < end; k += 8192)
-        value += String.fromCharCode(...text.subarray(k, Math.min(end, k + 8192)));
+      if (mode === 15 && end - first === chunk[i].length) value = chunk[i];
+      else for (let k = first; k < end; k += 8192)
+        value += String.fromCharCode.apply(null, text.subarray(k, Math.min(end, k + 8192)));
       result.push(value);
       at += 3 * chunk[i].length + 4;
     }
@@ -59,7 +65,8 @@ function split(name, depth, swift = false) {
 }
 
 function common(names, depth) {
-  const parts = names.map(name => split(name, depth));
+  const parts = transform(names.map(name => typeof name === 'string' ? name : ''), 0, '', depth)
+    .map(wire => wire ? wire.split('\0') : []);
   const ids = new Map();
   const data = [0];
   for (const group of parts) {
@@ -121,11 +128,78 @@ function roles(ctx, addrs, patterns, generic, read) {
 }
 
 function sortedVas(iterable) {
-  const rows = ordered(Array.from(iterable, va => ({ va })));
+  const keys = Array.from(iterable);
+  // A compact VA column needs only 16 bytes per key including scratch.
+  // Larger sets retain the stable external merge and its bounded windows.
+  if (!keys.length) return keys;
+  if (keys.length <= 262144) {
+    const values = new BigUint64Array(keys);
+    return requireAutoBatch('auto_structure.20', 'hex_auto_structure', values.byteLength * 2, (run, memory, ptr) => {
+      const rows = new BigUint64Array(memory, ptr, keys.length);
+      rows.set(values);
+      if (run(ptr, values.byteLength * 2, 20, keys.length, 0, 0)) return null;
+      return Array.from(rows);
+    });
+  }
+  const rows = ordered(keys.map(va => ({ va })));
   const values = new BigUint64Array(rows.buffer, rows.byteOffset, rows.length / 2);
   const out = [];
   for (let i = 0; i < values.length; i += 4) out.push(values[i]);
   return out;
+}
+
+// The program index uses up to 262144 nodes. Snapshot the source and
+// destination columns a block at a time before borrowing scratch. Carry
+// caller ids across block boundaries, working on disjoint target windows.
+function csrWaves(ctx, handles) {
+  const { graph, addrSet, state, child, assign } = ctx;
+  const targets = Array.from(graph.nodes);
+  const n = targets.length, m = Math.min(graph.edgeSrc.length, graph.edgeDst.length);
+  if (!n || !m) return;
+  const winners = new Uint32Array(n);
+  const limit = Math.min(m, 98304);
+  const packet = new Uint32Array(2 + n + 17 * Math.min(n, 32768) + 2 * limit);
+  const labels = packet.subarray(2, 2 + n);
+  for (let hop = 0; hop < 2; ++hop) {
+    // The folder tree already holds the inverse mapping. Reading its
+    // address lists avoids materializing lazy RTTI objects per call site.
+    const parents = new Map();
+    for (const node of state.allNodes) {
+      const key = handles.get(node.kind === 'helpers' ? node.parentId : node.id);
+      for (const va of node.functionAddrs) parents.set(va, key);
+    }
+    for (let i = 0; i < n; ++i)
+      labels[i] = parents.get(targets[i]) ?? (addrSet.has(targets[i]) ? 0 : 0xffffffff);
+    for (let first = 0; first < n; first += 32768) {
+      const count = Math.min(n - first, 32768);
+      const header = 2 + n + count * 17;
+      packet[0] = first;
+      packet[1] = count;
+      for (let j = 0; j < m; j += limit) {
+        const end = Math.min(j + limit, m);
+        packet.set(graph.edgeSrc.subarray(j, end), header);
+        packet.set(graph.edgeDst.subarray(j, end), header + end - j);
+        const bytes = (header + 2 * (end - j)) * 4;
+        requireAutoBatch('auto_tree.20', 'hex_auto_tree', bytes, (run, memory, ptr) => {
+          const data = new Uint32Array(memory, ptr, bytes / 4);
+          data.set(packet.subarray(0, data.length));
+          if (run(ptr, bytes, 20, n, end - j, Number(!j) | (end === m ? 2 : 0))) return null;
+          if (end === m) winners.set(data.subarray(2 + n, 2 + n + count), first);
+          else packet.set(data.subarray(2 + n, header), 2 + n);
+          return true;
+        });
+      }
+    }
+    let changed = false;
+    for (let i = 0; i < n; ++i) {
+      if (!winners[i]) continue;
+      const index = child(state, winners[i], 'helpers', true, 'helpers', 'callgraph', 'medium');
+      if (index < 0) continue;
+      handles.set(state.allNodes[index].id, index);
+      if (assign(targets[i], state.allNodes[index].id, 3)) changed = true;
+    }
+    if (!changed) break;
+  }
 }
 
 // CSR nodes retain their original ordering. Map adapters instead enumerate
@@ -133,6 +207,9 @@ function sortedVas(iterable) {
 function propagate(ctx, addrs, handles) {
   const { graph, callers, addrSet, assign, folders, state, child } = ctx;
   const { nodes, allNodes } = state;
+  if (!callers && graph.nodes instanceof BigUint64Array && graph.nodes.length <= 262144 &&
+      graph.edgeSrc instanceof Uint32Array && graph.edgeDst instanceof Uint32Array)
+    return csrWaves(ctx, handles);
   const targets = callers ? addrs : graph.nodes;
   const sourceIds = new Map(), incoming = new Map();
   if (!callers) {
@@ -501,8 +578,11 @@ function semantic(o, env) {
   for (const va of lazy) order.delete(va);
   const all = Array.from(order);
   const owners = new Set(), labels = new Set(), paths = new Set(), apiNames = new Set();
+  const folderNodes = [];
   for (const va of all) {
-    const owner = records.get(va)?.owner, path = nodes?.get(folders.get(va))?.fullPath;
+    const node = nodes?.get(folders.get(va));
+    folderNodes.push(node);
+    const owner = records.get(va)?.owner, path = node?.fullPath;
     if (owner) { owners.add(owner); labels.add(owner); }
     if (path) paths.add(path);
     for (const s of strings.get(va) || []) labels.add(s);
@@ -542,7 +622,7 @@ function semantic(o, env) {
       for (const text of own) for (const hit of markers.get(text) ?? empty) types.push(hit);
       for (const text of api) for (const hit of markers.get(text) ?? empty) types.push(hit);
       for (const text of siblings[i]) types.push(namespaces.get(text));
-      return { own, api, types, owner, node: nodes?.get(folders.get(va)) };
+      return { own, api, types, owner, node: folderNodes[base + i] };
     });
     const types = selectLabels(evidence.map(x => [[], x.types]), 2);
     const text = evidence.map(x => x.own.join(' ') + ' ' + x.api.join(' '));
@@ -556,16 +636,25 @@ function semantic(o, env) {
       const { own, api, owner, node } = evidence[i], rec = records.get(va);
       const local = locality ? locality.has(va) :
         ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
-      input.set([
-        Number(!!owner), SOURCE.indexOf(node?.source || ''),
-        KIND.indexOf(node?.kind), Number(local), own.length, api.length, types[i].length,
-        Number(rec?.write),
-        rmw.get(va)?.count ?? 0, Number(rmw.get(va)?.clamped), Number(xrefs.has(va) || callers.has(va)),
-        siblings[i].length, siblingMasks[i], ownMasks[i], subjects.get(owner)?.mask ?? subjectsMask[i],
-        Number(roles.has(node?.fullPath) && !!roles.get(node?.fullPath)),
-      ], 4 + i * 24);
-      input[4 + i * 24 + 20] = saveHits[i];
-      input[4 + i * 24 + 23] = Number(rec?.shared);
+      const p = 4 + i * 24, mutation = rmw.get(va);
+      input[p] = Number(!!owner);
+      input[p + 1] = SOURCE.indexOf(node?.source || '');
+      input[p + 2] = KIND.indexOf(node?.kind);
+      input[p + 3] = Number(local);
+      input[p + 4] = own.length;
+      input[p + 5] = api.length;
+      input[p + 6] = types[i].length;
+      input[p + 7] = Number(rec?.write);
+      input[p + 8] = mutation?.count ?? 0;
+      input[p + 9] = Number(mutation?.clamped);
+      input[p + 10] = Number(xrefs.has(va) || callers.has(va));
+      input[p + 11] = siblings[i].length;
+      input[p + 12] = siblingMasks[i];
+      input[p + 13] = ownMasks[i];
+      input[p + 14] = subjects.get(owner)?.mask ?? subjectsMask[i];
+      input[p + 15] = Number(!!roles.get(node?.fullPath));
+      input[p + 20] = saveHits[i];
+      input[p + 23] = Number(rec?.shared);
     });
     const out = call(input, 9, n);
     totals.set(out.subarray(0, 4));

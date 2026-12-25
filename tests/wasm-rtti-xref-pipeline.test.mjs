@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { linkWasmStructuralHints } from '../js/analysis/wasm-xref-linker.js';
 import { runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
+import { slotReader } from '../js/analysis/cxx/auto-rtti-wasm.js';
 import { autoAnalyze } from '../js/auto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -349,4 +350,25 @@ test('7. autoAnalyze respects cancellation before WASM/RTTI phase', async () => 
 
   assert.ok(report.notes.includes('cancelled'));
   assert.equal(report.wasmAnalysis, null);
+});
+
+test('REG-RTTI-FIRST-BOUNDARY: snapshot only through the first header beyond guaranteed slots', () => {
+  const image = 0x100000000n, table = image + 0x3000n;
+  const section = { dv: new DataView(new ArrayBuffer(64)) };
+  for (const fast of [false, true]) {
+    for (let i = 0; i < 8; ++i)
+      section.dv.setBigUint64(8 * i, (fast ? 0n : image) + 0x1000n + BigInt(i * 4), true);
+    const reads = [];
+    const headers = { has(va) {
+      const index = Number(BigInt(va) - table) / 8;
+      reads.push(index);
+      return index === 0 || index === 2 || index === 5;
+    } };
+    const read = slotReader([], headers, new Set(), headers, new Set(), image,
+      image + 0x1000n, image + 0x2000n, null, false, 1024);
+    const slots = read(section, 0, 64, table, 1, 8, fast ? 'chained_offset' : 'absolute', fast);
+    assert.equal(slots.length, 8);
+    assert.deepEqual(reads, fast ? [1, 2] : [1, 1, 2]);
+    assert.equal(slots[6], 1);
+  }
 });

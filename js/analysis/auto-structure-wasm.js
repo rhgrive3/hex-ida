@@ -26,14 +26,21 @@ function merge(a, b, flags) {
   while (i < a.length && j < b.length) {
     const left = a.subarray(i, i + 65536), right = b.subarray(j, j + 65536);
     const size = left.length + right.length;
-    const input = new Uint32Array(2 + size * 2);
-    input.set(left, 2);
-    input.set(right, 2 + left.length);
-    const out = call(input, 1, size / 8, left.length / 8, flags | 1);
-    const used = (out[0] + out[1]) * 8;
-    result.set(out.subarray(2 + size, 2 + size + used), i + j);
-    i += out[0] * 8;
-    j += out[1] * 8;
+    // Both runs are already private snapshots. Copy the proven prefix
+    // directly into its destination without round-tripping the input.
+    const bytes = 4 * (2 + 2 * size);
+    requireAutoBatch('auto_structure.1', 'hex_auto_structure', bytes, (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, bytes / 4);
+      data.set(left, 2);
+      data.set(right, 2 + left.length);
+      if (run(ptr, bytes, 1, size / 8, left.length / 8, flags | 1)) return null;
+      const l = data[0] * 8, r = data[1] * 8;
+      if (l > left.length || r > right.length || !(l + r)) return null;
+      result.set(data.subarray(2 + size, 2 + size + l + r), i + j);
+      i += l;
+      j += r;
+      return true;
+    });
   }
   result.set(a.subarray(i), i + j);
   result.set(b.subarray(j), i + j);

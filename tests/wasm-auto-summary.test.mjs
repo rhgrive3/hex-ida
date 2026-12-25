@@ -8,6 +8,7 @@ import { buildAppMap, buildStringMap } from '../js/appmap.js';
 import { autoApiBatch } from '../js/analysis/auto-api-wasm.js';
 import { autoMap } from '../js/analysis/auto-map-wasm.js';
 import { autoStringSummary, autoNotable, summaryBatch } from '../js/analysis/auto-summary-wasm.js';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 
 const levels = { high: 0, medium: 1, normal: 1, low: 2 };
@@ -124,6 +125,51 @@ test('REG-SUMMARY-TOP / #4044: sampling, unbounded ends, recognition dedup and e
   assert.equal(top.complete, false);
   const missingRegion = autoNotable(program, { ...symbols, functionList: () => [] });
   assert.equal(missingRegion.sampled, true);
+});
+
+test('REG-AUTO-TOP-COLUMNS: recognition keeps source identity, scores and ties across compact windows', () => {
+  const base = 0xf000000000000000n;
+  const region = { vmAddr: base, size: 256n };
+  const row = (address, score, classification = 'APPLICATION') => ({ address, score, classification });
+  const records = Array(32775).fill(row(base, 1, 'SDK'));
+  records[0] = row(base - 4n, 1);
+  records[32766] = row(base + 4n, 0.78);
+  records[32767] = row(base + 8n, 0.78);
+  records[32768] = row(base + 8n, 0.78);
+  records[32769] = row(String(base + 12n), 0.994);
+  records[32770] = row(-1, 1);
+  records[32771] = row(base + 16n, NaN);
+  records[32772] = row(1n << 64n, 1);
+  records[32773] = row(base + 256n, 1);
+  const before = getWasmCallCount('auto.summary.18');
+  const out = autoNotable(null, null, region, { complete: true, records });
+  assert.deepEqual(out.map(r => [r.addr, r.score]), [
+    [base + 12n, 99], [base + 4n, 78], [base + 8n, 78], [base + 16n, 0],
+  ]);
+  assert.equal(out[0].recognition, records[32769]);
+  assert.equal(out[2].recognition, records[32767]);
+  assert.equal(getWasmCallCount('auto.summary.18') - before, 2);
+  assert.throws(() => summaryBatch(18, new Uint32Array(732), 1), { code: 'AUTO_WASM_REQUIRED' });
+});
+
+test('REG-AUTO-CLASS-REQUESTS: sparse callbacks preserve class order and original evidence after compaction', () => {
+  const classes = new Map();
+  for (let i = 0; i < 259; ++i) {
+    const name = 'Thing' + i;
+    const methods = Array.from({ length: i % 59 ? i % 3 : 64 }, (_, j) =>
+      ({ addr: BigInt(i * 64 + j), sel: 'operation' + j }));
+    classes.set(name, { name, methods, classMethods: [], ivars: [] });
+  }
+  const opts = {
+    fields: { classes, classCount: classes.size },
+    strings: [{ addr: 5n, text: 'VerifyPayment' }, { addr: 6n, text: 'battle' }],
+    program: {
+      functionRange: start => ({ start, end: start + 4n }),
+      callCountOf: addr => Number(addr % 9n),
+      refsFrom: start => start % 31n === 0n ? [{ target: 5n + (start % 2n) }] : [],
+    },
+  };
+  assert.deepEqual(autoMap(opts), buildAppMap(opts));
 });
 
 test('REG-SUMMARY-CLASS: stable groups, name exclusions, method interleaving, API precedence and #5208 bounded extents', () => {

@@ -315,6 +315,25 @@ bool notable(uint32_t* buf, unsigned size, unsigned count) {
   return true;
 }
 
+// Recognition provides neither structural counters nor reasons. Keep its
+// three columns compact and reconstruct the source ordinal from the window
+// offset. Share the same insertion, truncation and merge policy as Facts.
+bool recognized_top(uint32_t* buf, unsigned size, unsigned count, unsigned base) {
+  if (size<728 || count>(size-728)/5 || count>UINT32_MAX-base) return false;
+  auto& top=*reinterpret_cast<Top*>(buf);
+  if (top.nr>24 || top.ns>12) return false;
+  const auto* addresses=reinterpret_cast<const uint64_t*>(buf+728);
+  const auto* scores=reinterpret_cast<const double*>(addresses+count);
+  const uint32_t* flags=buf+728+4*count;
+  for (unsigned i=0;i<count;++i) {
+    if (!flags[i]) continue;
+    if (flags[i]!=1 && flags[i]!=3) return false;
+    top.add({addresses[i],scores[i],base+i,flags[i],0,0,0,0,0,0});
+  }
+  top.merge();
+  return true;
+}
+
 // The host exposes an address index via functionsReferencing. Retain its
 // insertion order, with independent caps on strings, users and labels.
 bool strings_for_functions(uint32_t* buf,unsigned size,unsigned n,unsigned base) {
@@ -389,6 +408,7 @@ int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
     case 14: ok = strings_for_functions(buf,size,count,base); break;
     case 15: ok = string_users(buf,size,count,base); break;
     case 16: ok = mutation_sites(buf,size,count); break;
+    case 18: ok = recognized_top(buf,size,count,base); break;
     case 17:
       if (count==size-1) {
         unsigned kept=0;

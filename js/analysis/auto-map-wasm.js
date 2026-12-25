@@ -66,12 +66,13 @@ function method(cls, index) {
   return index < n ? cls.methods[index] : cls.classMethods[index - n];
 }
 
-function queryMethods(ctx, classes, rows, details) {
+function queryMethods(ctx, classes, rows, details, pending) {
   const { program, symbols, strings } = ctx;
   const referenced = [], slots = [], callees = [];
   for (let i = 0; i < classes.length; ++i) {
     const p = 1 + i * CLASS_WORDS, request = rows[p + 8];
     if (!request) continue;
+    pending.push(p);
     rows.fill(0, p + 34, p + 106);
     const m = method(classes[i], rows[p + 7]);
     const range = m?.addr == null ? null : program.functionRange(m.addr);
@@ -128,8 +129,20 @@ function classify(ctx, classes, vendorData) {
   });
   let rows = summaryBatch(11, input, classes.length, hosts);
   while (rows[0]) {
-    queryMethods(ctx, classes, rows, details);
-    rows = summaryBatch(11, rows, classes.length, hosts, 1);
+    // Rows are independent. WASM emits a zero request once that class
+    // is finished. Keep completed rows here for the final ordered pass.
+    const pending = [];
+    queryMethods(ctx, classes, rows, details, pending);
+    for (let i = 0; i < pending.length; ++i) {
+      const p = pending[i];
+      input.set(rows.subarray(p, p + CLASS_WORDS), 1 + i * CLASS_WORDS);
+    }
+    const batch = summaryBatch(11, input.subarray(0, 1 + pending.length * CLASS_WORDS), pending.length, hosts, 1);
+    rows[0] = batch[0];
+    for (let i = 0; i < pending.length; ++i) {
+      const p = 1 + i * CLASS_WORDS;
+      rows.set(batch.subarray(p, p + CLASS_WORDS), pending[i]);
+    }
   }
   if (ctx.program) {
     for (let i = 0; i < classes.length; ++i) {

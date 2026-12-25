@@ -7,6 +7,8 @@
 extern "C" int32_t hex_worker_strings(uint32_t*, uint32_t, uint32_t);
 extern "C" int32_t hex_ida_mask_lines(uint32_t*, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_ida_references(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int32_t hex_auto_tree(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int32_t hex_auto_summary(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" int32_t hex_auto_structure(uint32_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 extern "C" int32_t hex_discovery_records(uint32_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -242,6 +244,33 @@ int main() {
       const auto count=hex_discovery_records(data,size,op,0x1000,0,n,op==8 ? n:0);
       assert(count<0 || uint32_t(count)*8+32+n<=size);
     }
+  }
+  {
+    // REG-AUTO-CSR-WAVE: retain a distinct caller only once across
+    // windows and reject forged continuation lengths and source ids.
+    alignas(8) uint32_t graph[23]={1,1,9,0};
+    graph[21]=0;
+    graph[22]=1;
+    assert(hex_auto_tree(graph,sizeof(graph)-4,20,2,1,1)<0);
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,1)==0 && graph[4]==1);
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,0)==0 && graph[4]==1);
+    graph[5]=2;
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,2)<0);
+    graph[4]=18;
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,2)<0);
+    assert(hex_auto_tree(graph,sizeof(graph),20,2,1,3)==0 && graph[4]==9);
+  }
+  {
+    // REG-AUTO-TOP-COLUMNS: keep the original source index at a batch boundary.
+    alignas(8) uint32_t top[733]={};
+    top[728]=42;
+    top[732]=3;
+    assert(hex_auto_summary(top,sizeof(top)-4,18,1,32768,0)<0);
+    assert(hex_auto_summary(top,sizeof(top),18,1,UINT32_MAX,0)<0);
+    assert(hex_auto_summary(top,sizeof(top),18,1,32768,0)==0);
+    assert(top[6]==1 && top[440]==42 && top[444]==32768);
+    top[732]=4;
+    assert(hex_auto_summary(top,sizeof(top),18,1,32768,0)<0);
   }
   std::puts("WASM batch boundaries passed");
 }

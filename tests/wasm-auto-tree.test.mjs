@@ -4,6 +4,7 @@ import { buildVirtualFolderTree, splitCppSegments, splitSwiftSegments } from '..
 import { buildSemanticNames } from '../js/analysis/semantic-namer.js';
 import { normalizeUnifiedMetadata } from '../js/analysis/apple/unified-metadata-normalizer.js';
 import { autoTree } from '../js/analysis/auto-tree-wasm.js';
+import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 
 const wasm = { autoWasm: true, autoTree };
@@ -66,6 +67,74 @@ test('WASM roles, module conflict, helper votes, duplicate calls and the 64-func
   checkTree({ ...input, maxNodes: 4 });
 });
 
+test('REG-AUTO-CSR-WAVE: count distinct callers across blocks and publish complete hops in node order', () => {
+  const nodes = BigUint64Array.from({ length: 32775 }, (_, i) => base + 64n * BigInt(i));
+  const byFunction = new Map([[nodes[0], { primaryOwner: 'Game::Player' }]]);
+  const src = [], dst = [];
+  function edge(u, v) { src.push(u); dst.push(v); }
+  for (let i = 0; i < 16; ++i) {
+    edge(i, 32767);
+    edge(i, 32768);
+  }
+  while (src.length < 98304) edge(0, 32768);
+  edge(0, 32767); // duplicate across blocks
+  edge(16, 32768); // one too many, even without a folder
+  edge(32767, 32769);
+  edge(32769, 32770); // a third hop is not eligible
+  edge(32769, 32769);
+  edge(0xffffffff, 32767);
+  edge(0, 0xffffffff);
+  const callgraph = { nodes, edgeSrc: Uint32Array.from(src), edgeDst: Uint32Array.from(dst) };
+  const input = { functions: nodes, callgraph, cxxRtti: { byFunction } };
+  const before = getWasmCallCount('auto_tree.20');
+  const tree = checkTree(input);
+  assert.equal(getWasmCallCount('auto_tree.20') - before, 8);
+  assert.equal(tree.functionToFolderId.get(nodes[32767]), 'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[32768]), 'Unclassified');
+  assert.equal(tree.functionToFolderId.get(nodes[32769]), 'Game/Player/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[32770]), 'Unclassified');
+  checkTree({ ...input, maxNodes: 3 });
+  checkTree({ ...input, callgraph: { nodes, edgeSrc: Uint32Array.of(0), edgeDst: new Uint32Array() } });
+  checkTree({ ...input, callgraph: { nodes, edgeSrc: Uint32Array.of(0), edgeDst: Uint32Array.of(20, 21) } });
+});
+
+test('REG-AUTO-CSR-WAVE: four of five resolved votes suffice and three of four do not', () => {
+  const nodes = BigUint64Array.from({ length: 32 }, (_, i) => base + 64n * BigInt(i));
+  const byFunction = new Map(Array.from(nodes.slice(0, 5), (va, i) =>
+    [va, { primaryOwner: i === 4 ? 'Scene::World' : 'Game::Hero' }]));
+  const callgraph = {
+    nodes,
+    edgeSrc: Uint32Array.of(0, 1, 2, 3, 4, 4, 0, 1, 2, 4, 12, 13, 14),
+    edgeDst: Uint32Array.of(12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 15, 15, 15),
+  };
+  const input = { functions: nodes, callgraph, cxxRtti: { byFunction } };
+  const tree = checkTree(input);
+  assert.equal(tree.functionToFolderId.get(nodes[12]), 'Game/Hero/helpers');
+  assert.equal(tree.functionToFolderId.get(nodes[13]), 'Unclassified');
+  assert.equal(tree.functionToFolderId.get(nodes[15]), 'Game/Hero/helpers');
+  checkTree({ ...input, maxNodes: 5 });
+});
+
+test('REG-AUTO-CSR-WAVE: malformed continuations cannot read beyond a scratch lease', () => {
+  const ex = getHexEngineExports(), bytes = 22 * 4;
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const row = new Uint32Array(ex.memory.buffer, ptr, 22);
+    row.fill(0);
+    row[1] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 3), 0);
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 20, 1, 1, 3), -1);
+    row[3] = 18;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 2), -1);
+    row[3] = 1;
+    row[4] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 2), -1);
+    row[1] = 0xffffffff;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 20, 1, 1, 3), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 4194308, 20, 1, 1, 3), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
 test('WASM semantic cards preserve source precedence, class pools, confidence and both action slots', () => {
   const owners = ['Game::Coin::Manager', 'App::UI::ShopDialog', 'A::Net::Wolf', 'A::Global', 'Core::System',
     'Crypto::Value<int>', 'X::PlayerDB', 'Game::Quest', 'お金', 'Session.Auth.Login', 'C::Item::Data'];
@@ -96,7 +165,7 @@ test('WASM semantic cards preserve source precedence, class pools, confidence an
 test('WASM tree rejects malformed records and cannot run automatically in JS mode', () => {
   const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
   try {
-    for (let op = 1; op <= 19; ++op) {
+    for (let op = 1; op <= 20; ++op) {
       assert.equal(ex.hex_auto_tree(ptr, 4, op, 0xffffffff, 0xffffffff, 0), -1);
       assert.equal(ex.hex_auto_tree(ptr + 1, 16, op, 0, 0, 0), -1);
     }

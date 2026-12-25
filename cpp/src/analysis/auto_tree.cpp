@@ -330,6 +330,15 @@ bool classify(U* p, U words, U n, U groups) {
   return true;
 }
 
+U majority(const U* folder, U total) {
+  for (U j=0;j<total;++j) {
+    U count=0;
+    for (U k=0;k<total;++k) count+=folder[j]==folder[k];
+    if (count*5>=total*4) return folder[j];
+  }
+  return 0;
+}
+
 // Caller ids are opaque table keys. Do not give repeated edges extra votes.
 bool vote(U* p, U words, U n, U edges) {
   if (n>words/4 || edges>(words-4*n)/2) return false;
@@ -349,11 +358,50 @@ bool vote(U* p, U words, U n, U edges) {
       from[used++]=edge[0];
       if (edge[1]) folder[total++]=edge[1];
     }
-    for (U j=0;j<total;++j) {
-      U count=0;
-      for (U k=0;k<total;++k) count+=folder[j]==folder[k];
-      if (count*5>=total*4) { row[3]=folder[j]; break; }
+    row[3]=majority(folder,total);
+  }
+  return true;
+}
+
+// One frozen folder table per hop. A window contains 17 words per target
+// and streams the same two CSR columns over it, using only bounded scratch.
+// Folder 0 is unassigned, none is out of scope. No source state is mutated.
+bool csr_vote(U* p,U words,U nodes,U edges,U flags) {
+  if (words<2 || nodes>262144 || nodes>words-2 || flags>3) return false;
+  const U first=p[0],count=p[1];
+  if (first>nodes || count>nodes-first || count>(words-2-nodes)/17) return false;
+  const U header=2+nodes+17*count;
+  if (edges>(words-header)/2) return false;
+  const U* labels=p+2;
+  U* rows=p+2+nodes;
+  const U* src=p+header;
+  const U* dst=src+edges;
+  if (flags&1) for (U i=0;i<count;++i) rows[17*i]=0;
+  for (U i=0;i<edges;++i) {
+    const U u=src[i],v=dst[i];
+    if (u>=nodes || u==v || v<first || v-first>=count || labels[v]) continue;
+    U* row=rows+17*(v-first);
+    const U used=row[0];
+    if (used>16) continue;
+    U j=0;
+    while (j<used && row[1+j]!=u) ++j;
+    if (j<used) continue;
+    // REG-AUTO-CSR-WAVE (tests/wasm-auto-tree.test.mjs): 16 callers
+    // plus another copy of the first are eligible, but a 17th distinct
+    // caller (even one without a folder) excludes this utility hub.
+    row[0]=used+1;
+    if (used<16) row[1+used]=u;
+  }
+  if (flags&2) for (U i=0;i<count;++i) {
+    const U* row=rows+17*i;
+    U folder[16],total=0;
+    if (row[0]>17) return false;
+    if (row[0]<=16) for (U j=0;j<row[0];++j) {
+      const U u=row[1+j];
+      if (u>=nodes) return false;
+      if (labels[u] && labels[u]!=none) folder[total++]=labels[u];
     }
+    rows[i]=majority(folder,total);
   }
   return true;
 }
@@ -757,6 +805,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 17: ok=hits(ptr,words,n,m,flags); break;
     case 18: ok=preference(ptr,words,n,m,flags); break;
     case 19: ok=merge_names(ptr,words,n,m,flags); break;
+    case 20: ok=csr_vote(ptr,words,n,m,flags); break;
   }
   return ok ? 0 : -1;
 }

@@ -168,16 +168,26 @@ export function slotReader(entries,headers,types,numericHeaders,numericTypes,ima
     if (!n) return new Uint32Array(0);
     const bytes = new Uint8Array(section.dv.buffer,section.dv.byteOffset+offset,n*stride);
     const boundary = new Uint8Array(n);
+    // REG-RTTI-FIRST-BOUNDARY (tests/wasm-rtti-xref-pipeline.test.mjs):
+    // with headers at slots 0, 2 and 5 and minimum 1, only slot 2 can
+    // stop this table. The native reader never consumes later markers.
+    // Keep n and the original lease size for validation by the engine.
     if (fast) {
       const addr = Number(table);
       for (let j=min;j<n;++j) {
         const va = addr+stride*j;
-        boundary[j]=+(numericHeaders.has(va) || numericTypes.has(va));
+        if (numericHeaders.has(va) || numericTypes.has(va)) {
+          boundary[j]=1;
+          break;
+        }
       }
     } else {
       for (let j=min;j<n;++j) {
         const va = table+BigInt(stride*j);
-        boundary[j]=+(headers.has(va) || types.has(va) || numericHeaders?.has(Number(va)) || numericTypes?.has(Number(va)));
+        if (headers.has(va) || types.has(va) || numericHeaders?.has(Number(va)) || numericTypes?.has(Number(va))) {
+          boundary[j]=1;
+          break;
+        }
       }
     }
     return requireAutoBatch('auto_rtti_slots','hex_auto_rtti_slots',size,(run,buffer,ptr) => {

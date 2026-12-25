@@ -261,7 +261,13 @@ function functionRows(program, symbols, region) {
   const sample = summaryBatch(6, state, 0, 0, 1);
   const names = symbols.addrs?.length && Array.isArray(symbols.names) ? new Map() : null;
   if (names) {
-    for (let i = 0; i < symbols.addrs.length; ++i) names.set(symbols.addrs[i], symbols.names[i]);
+    // Preserve last-name wins for duplicate symbols without building a
+    // second full index when the native sample covers only a small region.
+    for (let i = 0; i < sample[6]; ++i) names.set(funcs[sample[8 + i]], null);
+    for (let i = 0; i < symbols.addrs.length; ++i) {
+      const addr = symbols.addrs[i];
+      if (names.has(addr)) names.set(addr, symbols.names[i]);
+    }
   }
   const list = Array.from(sample.subarray(8, 8 + sample[6]), index => {
     const addr = funcs[index];
@@ -328,31 +334,44 @@ function structuralFacts(list, program, symbols, region) {
   return facts;
 }
 
-function topBatch(state, records, recognized) {
-  for (let first = 0; first < records.length; first += 8192) {
-    const n = Math.min(records.length - first, 8192);
+function recognitionBatch(state, records) {
+  for (let first = 0; first < records.length; first += 32768) {
+    const n = Math.min(records.length - first, 32768);
+    const input = new Uint32Array(TOP + n * 5);
+    input.set(state);
+    const addresses = new BigUint64Array(input.buffer, TOP * 4, n);
+    const scores = new Float64Array(input.buffer, TOP * 4 + 8 * n, n);
+    for (let i = 0; i < n; ++i) {
+      const item = records[first + i], addr = summaryAddress(item?.address);
+      if (addr == null || addr > 0xffffffffffffffffn) continue;
+      addresses[i] = addr;
+      scores[i] = typeof item.score === 'number' ? item.score : NaN;
+      input[TOP + 4 * n + i] = item.classification === 'APPLICATION' ? 3 : 1;
+    }
+    state = summaryBatch(18, input, n, first, 0, TOP);
+  }
+  return state;
+}
+
+function topBatch(state, facts) {
+  for (let first = 0; first < facts.length; first += 8192) {
+    const n = Math.min(facts.length - first, 8192);
     const input = new Uint32Array(TOP + n * 12);
     input.set(state);
     const addresses = new BigUint64Array(input.buffer);
-    const scores = new Float64Array(input.buffer);
     for (let i = 0; i < n; ++i) {
-      const item = records[first + i], p = TOP + 12 * i;
-      const addr = summaryAddress(recognized ? item?.address : item.addr);
+      const item = facts[first + i], p = TOP + 12 * i;
+      const addr = summaryAddress(item.addr);
       if (addr == null || addr > 0xffffffffffffffffn) continue;
       addresses[p / 2] = addr;
       input[p + 4] = first + i;
-      if (recognized) {
-        scores[p / 2 + 1] = typeof item.score === 'number' ? item.score : NaN;
-        input[p + 5] = 1 | (item.classification === 'APPLICATION' ? 2 : 0);
-      } else {
-        input[p + 5] = item.name ? 4 : 0;
-        input[p + 6] = item.stats.total;
-        input[p + 7] = item.called;
-        input[p + 8] = item.stats.numeric;
-        input[p + 9] = item.stats.load;
-        input[p + 10] = item.stats.store;
-        input[p + 11] = item.stats.cmp;
-      }
+      input[p + 5] = item.name ? 4 : 0;
+      input[p + 6] = item.stats.total;
+      input[p + 7] = item.called;
+      input[p + 8] = item.stats.numeric;
+      input[p + 9] = item.stats.load;
+      input[p + 10] = item.stats.store;
+      input[p + 11] = item.stats.cmp;
     }
     state = summaryBatch(8, input, n, 0, 0, TOP);
   }
@@ -370,8 +389,8 @@ export function autoNotable(program, symbols, region, recognition) {
   }
   state[7] |= (sampled ? 2 : 0) | (recognition ? 4 : 0) |
     (recognition?.complete === true ? 8 : recognition?.complete === false ? 16 : 0);
-  state = topBatch(state, records, true);
-  state = topBatch(state, facts, false);
+  state = recognitionBatch(state, records);
+  state = topBatch(state, facts);
   if (!records.length && !facts.length) state = summaryBatch(8, state);
   const scores = new Float64Array(state.buffer), addresses = new BigUint64Array(state.buffer);
   const out = [];
