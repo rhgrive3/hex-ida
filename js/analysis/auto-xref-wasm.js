@@ -2,7 +2,7 @@
 // Automatic counterpart of the standalone xref linker. The suite injects
 // scanConstRefs so both modes use the same chunked ARM64 scanner.
 import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { address, autoIndices, resolveSites, sortObjects } from './auto-structure-wasm.js';
+import { address, autoIndices, orderedAddresses as ordered, resolveSites, sortObjects } from './auto-structure-wasm.js';
 
 const WIDTH=16384;
 const meta=Symbol.for('hex.normalizedFunctions');
@@ -16,20 +16,6 @@ function command(cmd, words, n=0, flags=0, size=words.length) {
     if (run(ptr,words.byteLength,cmd,n,flags)) return null;
     return view.slice(0,size);
   });
-}
-
-// Include one element of overlap, so descending and duplicate starts are
-// also detected when they occur at a transport boundary.
-function ordered(entries, strict=false) {
-  for (let i=0;i<entries.length;i+=WIDTH) {
-    const n=Math.min(entries.length-i,WIDTH+1);
-    const words=new Uint32Array(2+2*n);
-    const values=new BigUint64Array(words.buffer,8);
-    if (entries instanceof BigUint64Array) values.set(entries.subarray(i,i+n));
-    else for (let j=0;j<n;j++) values[j]=entries[i+j].va;
-    if (!command(5,words,n,0,2)[+strict]) return false;
-  }
-  return true;
 }
 
 // Symbol metadata, user renames and optional provider callbacks are JS

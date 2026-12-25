@@ -1129,20 +1129,66 @@ bool findOwner(U* p,U words,U n,U m,U flags) {
   return true;
 }
 
+// REG-REF-BLOCK, REG-API-BLOCK. Match a whole column without
+// materialising a BigInt Map of all possible targets. Keep equal keys
+// stable. Exclusive upper bounds work at UINT64_MAX without adding one.
+bool targetWindows(U* p,U words,U n,U m,U mode) {
+  if (!m || mode>1 || words!=2ull*n+2ull*m+(mode ? (uint64_t(n)+3)/4 : 0)) return false;
+  const auto* keys=reinterpret_cast<const V*>(p);
+  const auto* kinds=reinterpret_cast<const uint8_t*>(p+2*n+2*m);
+  auto* out=p+2*n;
+  for (U i=0;i<m;++i,out+=2) {
+    const V key=*reinterpret_cast<const V*>(out);
+    U lo=0,hi=n;
+    while (lo<hi) {
+      U mid=(lo+hi)/2;
+      if (keys[mid]<key) lo=mid+1;
+      else hi=mid;
+    }
+    const U first=lo;
+    hi=n;
+    while (lo<hi) {
+      U mid=(lo+hi)/2;
+      if (keys[mid]<=key) lo=mid+1;
+      else hi=mid;
+    }
+    if (mode) {
+      const U tag=first==lo ? 0 : kinds[lo-1];
+      out[0]=(tag==1 || tag==2) ? lo : 0;
+      out[1]=0;
+    } else {
+      out[0]=first;
+      out[1]=lo;
+    }
+  }
+  return true;
+}
+
 // REG-OWNER-PAGES. Work backwards over disjoint extent windows. Each
 // request advances past its nearest start only once. Older starts must
 // have an explicit enclosing extent, even in another transfer window.
-bool ownerPages(U* p,U words,U n,U count,U m,bool resident) {
+bool ownerPages(U* p,U words,U n,U count,U m,bool resident,bool strings) {
   if (!n || !count || n>32768 || count>(resident ? 209715u : 65536u) || m>65536 ||
       words!=4ull*n+10ull*count+6ull*m) return false;
   const auto* rows=reinterpret_cast<const Extent*>(resident ? p : p+4*n);
   if (resident) p+=10*count+6*m;
   const auto* regions=reinterpret_cast<const Band*>(rows+count);
+  // String lookups share this lease with the extent table. Group in
+  // encounter order. Unknown sites are distinct from real owners with
+  // the same address and consume slots too (REG-REF-BLOCK).
+  V seen[16];
+  U known[16], used=0, last=0;
   for (U i=0;i<n;++i,p+=4) {
+    const U query=p[3];
+    if (strings) {
+      if (p[2] || !query || query<last) return false;
+      if (query!=last) { used=0; last=query; }
+      if (used==16) continue;
+    }
     if (p[2]>3) return false;
     if (p[2]>=2) continue;
     const V va=*reinterpret_cast<V*>(p);
-    if (rows[0].start>va) continue;
+    if (!strings && rows[0].start>va) continue;
     U lo=0,hi=count;
     while (lo<hi) {
       const U mid=(lo+hi)/2;
@@ -1154,6 +1200,18 @@ bool ownerPages(U* p,U words,U n,U count,U m,bool resident) {
       *reinterpret_cast<V*>(p)=rows[p[2]-1].start;
       p[2]=2;
     } else p[2]=p[3] ? 1 : 3;
+    if (strings) {
+      const U found=p[2]==2;
+      const V key=*reinterpret_cast<const V*>(p);
+      U k=0;
+      while (k<used && (seen[k]!=key || known[k]!=found)) ++k;
+      p[2]=0; p[3]=query;
+      if (k==used) {
+        seen[used]=key; known[used]=found;
+        ++used;
+        if (found) p[2]=used;
+      }
+    }
   }
   return true;
 }
@@ -1204,7 +1262,7 @@ bool countKinds(U* p,U words,U n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || (op==28 && (flags==3 || flags==4)) ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || (op==28 && (flags==3 || flags==4)) ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());
@@ -1240,7 +1298,9 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 29: ok=searchPage(ptr,words,n,flags); break;
     case 30: ok=extents(ptr,words,n,m,flags); break;
     case 38:
-    case 39: ok=ownerPages(ptr,words,n,m,flags,op==39); break;
+    case 39:
+    case 42: ok=ownerPages(ptr,words,n,m,flags,op!=38,op==42); break;
+    case 41: ok=targetWindows(ptr,words,n,m,flags); break;
     case 40: ok=addressRuns(ptr,words,n,m,flags); break;
     case 31: ok=findOwner(ptr,words,n,m,flags); break;
     case 32: ok=objcStubs(ptr,words,n,m); break;

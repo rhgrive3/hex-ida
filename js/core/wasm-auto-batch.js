@@ -56,8 +56,9 @@ export function autoWasmRequired(domain, operation) {
 // holds the last immutable extent table. Other analyses can reset shared
 // scratch between queries. Never retain the table object or a caller view.
 let ownerTables=new WeakMap();
-export function queryOwnerTable(table, requests) {
-  const domain='auto_structure.39', name='hex_auto_structure';
+export function queryOwnerTable(table, requests, strings=false) {
+  const op=strings ? 42 : 39;
+  const domain='auto_structure.'+op, name='hex_auto_structure';
   if (getEngineMode()==='js') autoWasmRequired(domain,name);
   const {rows,data}=table;
   const offset=rows.byteLength+data.byteLength, size=offset+requests.byteLength;
@@ -85,7 +86,7 @@ export function queryOwnerTable(table, requests) {
     }
     const page=new Uint32Array(buffer,ptr+offset,requests.length);
     page.set(requests);
-    if (ex[name](ptr,size,39,requests.length/4,rows.length/10,data.length/6)!==0)
+    if (ex[name](ptr,size,op,requests.length/4,rows.length/10,data.length/6)!==0)
       autoWasmRequired(domain,name);
     requests.set(page);
     recordWasmCall(domain);

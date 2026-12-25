@@ -342,23 +342,38 @@ function symbolRanges(o) {
 export function resolveSites(sites, o, visit) {
   if (!sites.length) return;
   const ranges = symbolRanges(o);
-  for (let base = 0; base < sites.length; base += 16384) {
-    const n = Math.min(16384, sites.length - base);
-    let state = new Uint32Array(2 + n * 6);
-    const input = new BigUint64Array(state.buffer);
-    input[0] = address(o.textVa) ?? 0n;
-    for (let i = 0; i < n; ++i) input[1 + i * 3] = sites[base + i].off;
-    for (let start = 0; start < ranges.length; start += 65536) {
-      const count = Math.min(65536, ranges.length - start);
-      const window = new Uint32Array(state.length + count * 4);
-      window.set(state);
-      const va = new BigUint64Array(window.buffer, state.byteLength);
-      for (let j = 0; j < count; ++j) {
-        const r = ranges[start + j];
-        va[j * 2] = r.start;
-        va[j * 2 + 1] = r.end ?? 0n;
-      }
-      state = call(window, 3, n, count, start, state.length);
+  if (!ranges.length) return;
+  // REG-SITE-WINDOW: no range row is repacked for each hit window.
+  // Keep bounded pages for very large provider tables. The consumer
+  // runs only once scratch has been released.
+  const width=196608;
+  function pack(first,count) {
+    const keys=new BigUint64Array(2*count);
+    for (let i=0;i<count;++i) {
+      const row=ranges[first+i];
+      keys[i*2]=row.start;
+      keys[i*2+1]=row.end ?? 0n;
+    }
+    return keys;
+  }
+  const table=ranges.length<=width ? pack(0,ranges.length) : null;
+  for (let base=0;base<sites.length;base+=32768) {
+    const n=Math.min(32768,sites.length-base);
+    const state=new Uint32Array(2+6*n);
+    const input=new BigUint64Array(state.buffer);
+    input[0]=address(o.textVa) ?? 0n;
+    for (let i=0;i<n;++i) input[1+3*i]=sites[base+i].off;
+    for (let first=0;first<ranges.length;first+=width) {
+      const count=Math.min(width,ranges.length-first);
+      const keys=table ?? pack(first,count), size=state.byteLength+keys.byteLength;
+      requireAutoBatch('auto_structure.3','hex_auto_structure',size,(run,memory,ptr)=>{
+        const rows=new Uint32Array(memory,ptr,state.length);
+        rows.set(state);
+        new BigUint64Array(memory,ptr+state.byteLength,keys.length).set(keys);
+        if (run(ptr,size,3,n,count,first)) return null;
+        state.set(rows);
+        return true;
+      });
     }
     const out = new BigUint64Array(state.buffer);
     for (let i = 0; i < n; ++i) if (state[6 + i * 6]) visit(out[2 + 3 * i], sites[base + i].hit, true, state[7 + i*6]-1);
@@ -853,7 +868,7 @@ export function autoIndices(program, symbols) {
   function wrap(source) {
     if (!source?.[Symbol.for('hex.indexType')] || source[nativeIndex]) return source;
     const index = Object.create(source);
-    const state = { callCounts, targetCounts, ownersFor, referenceGroups, rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
+    const state = { stringUsers, callCounts, targetCounts, ownersFor, referenceGroups, rangePage, bound, exactRows, edges, order: addressOrder, region, extents, owner, messages, countKinds,
       directories: new WeakMap(), exact: new WeakMap(), generation: source.gen };
     Object.defineProperty(index, nativeIndex, { value: state });
     return index;
@@ -1257,12 +1272,91 @@ function rangePage(program, nodes, first, count) {
   });
 }
 
+// REG-API-BLOCK: external symbol columns may be unsorted. Reject
+// binary lookup on such inputs and keep the provider's exact semantics.
+// Overlap by one so a discontinuity across two transfers is visible.
+export function orderedAddresses(entries,strict=false) {
+  for (let i=0;i<entries.length;i+=16384) {
+    const n=Math.min(entries.length-i,16385),size=8+8*n;
+    const keys=entries instanceof BigUint64Array ? entries.subarray(i,i+n)
+      : BigUint64Array.from(entries.slice(i,i+n),row=>row.va);
+    const ok=requireAutoBatch('auto_xref','hex_auto_xref',size,(run,memory,ptr)=>{
+      new BigUint64Array(memory,ptr+8,n).set(keys);
+      if (run(ptr,size,5,n,0)) return null;
+      return new Uint32Array(memory,ptr,2)[+strict];
+    });
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// REG-REF-BLOCK / REG-API-BLOCK. Read each sorted key column once per
+// packet. The output overwrites queries only, never the source keys.
+export function targetWindows(keys,queries,kinds=null) {
+  const n=keys.length, m=queries.length;
+  const size=8*(n+m)+(kinds ? 4*Math.ceil(n/4) : 0);
+  if (!m || size>8388608 || (kinds && kinds.length!==n)) return null;
+  return requireAutoBatch('auto_structure.41','hex_auto_structure',size,(run,mem,ptr)=>{
+    const data=new BigUint64Array(mem,ptr,n+m);
+    data.set(keys);
+    data.set(queries,n);
+    if (kinds) new Uint8Array(mem,ptr+8*(n+m),n).set(kinds);
+    if (run(ptr,size,41,n,m,+!!kinds)) return null;
+    return new Uint32Array(mem,ptr+8*n,2*m).slice();
+  });
+}
+
+// A whole set of one-byte string lookups shares the same reference order
+// and extent table. Keep the scalar native path for externally observable
+// providers, wider opaque addresses and oversized packets.
+function stringUsers(program,addresses,queries) {
+  const sym=program.symbols;
+  if (!program[Symbol.for('hex.standardRefQueries')] || !program[Symbol.for('hex.standardRanges')] ||
+      !sym?.[Symbol.for('hex.standardRanges')] || !sym[nativeIndex] || !sym.funcs.length ||
+      !(program.refFrom instanceof BigUint64Array) || !(program.refTo instanceof BigUint64Array) ||
+      !queries[0]) return null;
+  const targets=new BigUint64Array(queries[0]);
+  for (let i=0;i<targets.length;++i) {
+    const va=addresses[queries[i+1]];
+    if (va>0xffffffffffffffffn) return null;
+    targets[i]=va;
+  }
+  const table=sym[nativeIndex].extents(sym);
+  if (!fitsOwnerTable(table)) return null;
+  const order=program._refToOrder();
+  const bounds=targetWindows(order[nativeIndex].keys,targets);
+  if (!bounds) return null;
+  let count=0;
+  for (let i=0;i<bounds.length;i+=2) {
+    if (bounds[i]>bounds[i+1] || bounds[i+1]>order.length)
+      autoWasmRequired('auto_structure.41','hex_auto_structure');
+    count+=bounds[i+1]-bounds[i];
+    if (count>32768) return null;
+  }
+  if (!count) return [];
+  const rows=new Uint32Array(4*count), sites=new BigUint64Array(rows.buffer);
+  let at=0;
+  for (let q=0;q<targets.length;++q) {
+    for (let k=bounds[2*q];k<bounds[2*q+1];++k,++at) {
+      sites[2*at]=program.refFrom[order[k]];
+      rows[4*at+3]=q+1;
+    }
+  }
+  queryOwnerTable(table,rows,true);
+  const hits=[];
+  for (let i=0;i<count;++i) {
+    const admitted=rows[4*i+2];
+    if (admitted) hits.push({addr:sites[2*i],j:admitted-1,i:queries[rows[4*i+3]]});
+  }
+  return hits;
+}
+
 // REG-REF-SITES (wasm-auto-structure.test.mjs). Only the output objects
 // and the provider's address handles survive this query.
 function referenceGroups(program, order, target, hi, limit, sites) {
   const lookup=order[nativeIndex];
   let first,stop;
-  // REG-INDEX-TRAFFIC. autoStringsByFunction used to send two directory
+  // REG-INDEX-TRAFFIC. Repeated exact lookups used to send two directory
   // paths per string. Reuse the native run handles for one-byte ranges.
   if (hi===target+1n && order.length<=1048576 && (lookup.starts || frequent(lookup))) {
     if (getEngineMode()==='js') autoWasmRequired('auto_structure.40','hex_auto_structure');

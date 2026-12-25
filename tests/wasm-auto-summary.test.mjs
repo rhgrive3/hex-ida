@@ -362,3 +362,52 @@ test('REG-SUMMARY-SPANS: stream long ranges, first-owner partial coverage and sp
   assert.deepEqual(seen, [second, funcs[3]]);
   assert.equal(custom[0].called, 6);
 });
+
+test('REG-REF-BLOCK: native string groups keep unknown slots, duplicate sites, high keys and provider order',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const max=0xffffffffffffffffn,base=0x8000000000000000n;
+  const funcs=BigUint64Array.from({length:4100},(_,i)=>base+BigInt(16*i));
+  const symbols=new SymbolIndex({funcs});
+  const sites=[1n,1n,funcs[0],funcs[0]+1n,...funcs.slice(1,21)];
+  const refFrom=BigUint64Array.from([...sites,funcs[2],funcs[0]+2n]);
+  const refTo=BigUint64Array.from([...sites.map(()=>max),0n,0n]);
+  const source=new ProgramIndex({refFrom,refTo,refKind:new Uint8Array(refFrom.length)},symbols);
+  const {program}=autoIndices(source,symbols);
+  const strings=[{addr:max,text:'first'},{addr:0n,text:'second'},{addr:max,text:'third'},{addr:2n,text:'missing'}];
+  const before=getWasmCallCount('auto_structure.42');
+  const actual=autoStringsByFunction(program,strings);
+  assert.deepEqual(actual,autoStringsByFunction(source,strings));
+  assert.equal(actual.size,15);
+  assert.deepEqual(actual.get(base),['first','second','third']);
+  assert.equal(getWasmCallCount('auto_structure.42')-before,1);
+  const seen=[];
+  program.functionsReferencing=(addr)=>{seen.push(addr);return [{addr:0n}];};
+  assert.deepEqual(autoStringsByFunction(program,strings).get(0n),strings.map(s=>s.text));
+  assert.deepEqual(seen,strings.map(s=>s.addr));
+});
+
+test('REG-INPUT-BULK: contiguous automatic file reads use bounded pages and preserve caller ownership',async()=>{
+  const {buildWasmAnalysisInputs}=await import('../js/analysis/wasm-input-builder.js');
+  const {RangeReader}=await import('../js/bytesource/range-reader.js');
+  const lengths=[];
+  class FileProbe extends Blob {
+    slice(start,end) { lengths.push(end-start);return super.slice(start,end); }
+  }
+  const bytes=new Uint8Array(3*1024*1024+5);
+  bytes[0]=21; bytes[1024*1024]=45; bytes[bytes.length-1]=18;
+  const file=new FileProbe([bytes]);
+  const regions=[{section:'__text',segment:'__TEXT',exec:true,fileOffset:0,vmAddr:0n,size:bytes.length}];
+  const app={backend:{file},store:{get:key=>key==='regions'?regions:null}};
+  const projection=await buildWasmAnalysisInputs(app,{autoWasm:true});
+  assert.deepEqual(projection.codeBytes,bytes);
+  assert.deepEqual(lengths,[1048576,1048576,1048576,5]);
+  const reader=RangeReader.fromBlob(file,{pageSize:262144});
+  lengths.length=0;
+  await buildWasmAnalysisInputs(app,{autoWasm:true,reader});
+  assert.equal(lengths.length,13);
+  assert.equal((await reader.read(0,1))[0],21);
+  assert.equal(lengths.length,13);
+  reader.clear();
+});

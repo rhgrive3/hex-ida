@@ -491,6 +491,10 @@ function transportCount(value, fallback, field) {
 }
 
 export class ProgramIndex {
+  get [Symbol.for('hex.standardRefQueries')]() {
+    return this.functionsReferencing === ProgramIndex.prototype.functionsReferencing &&
+      this._refToOrder === ProgramIndex.prototype._refToOrder;
+  }
   get [Symbol.for('hex.standardStats')]() {
     return this.statsOf === ProgramIndex.prototype.statsOf &&
       this.callCountOf === ProgramIndex.prototype.callCountOf &&

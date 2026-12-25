@@ -577,8 +577,9 @@ export function autoStringsByFunction(program,strings) {
       input[2+i*2]=typeof s?.text==='string'?s.text.length:0;
     }
     const queries=summaryBatch(14,input,block.length,base);
-    const hits=[];
-    for (let k=1;k<=queries[0];++k) {
+    const bulk=program[Symbol.for('hex.autoIndex')]?.stringUsers?.(program,addresses,queries);
+    const hits=bulk ?? [];
+    if (!bulk) for (let k=1;k<=queries[0];++k) {
       const i=queries[k];
       const refs=program.functionsReferencing(addresses[i],1n,16);
       if (!Array.isArray(refs)) continue;

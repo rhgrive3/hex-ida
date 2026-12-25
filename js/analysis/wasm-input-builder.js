@@ -364,7 +364,15 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   }
 
   let ownedReader = null;
-  const activeReader = callerReader || (toSafeNonNegInt(file?.size) != null ? (ownedReader = RangeReader.fromBlob(file)) : null);
+  // REG-INPUT-BULK. The overview streams code and adjacent data from
+  // an immutable Blob. A 32 MiB section otherwise queues 512 Blob slices.
+  // Bound cached pages independently of the section staging budget. Keep
+  // caller-provided readers and sparse metadata-only requests untouched.
+  const bulk = o.autoWasm && !rttiOnly && typeof Blob !== 'undefined' && file instanceof Blob &&
+    file.size >= 1024 * 1024 && !callerReader;
+  const readerOptions = bulk ? {pageSize: 1024 * 1024, maxCachedBytes: 4 * 1024 * 1024} : {};
+  const activeReader = callerReader || (toSafeNonNegInt(file?.size) != null
+    ? (ownedReader = RangeReader.fromBlob(file,readerOptions)) : null);
   try {
   const fileSizeBig = toBigIntOrNull(callerReader ? callerReader.size : file?.size) ?? 0n;
   const sliceOffsetBig = toBigIntOrNull(slice?.offset ?? sliceInfo?.sliceOffset) ?? 0n;

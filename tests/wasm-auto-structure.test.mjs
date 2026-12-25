@@ -329,3 +329,22 @@ test('REG-INDEX-COLD: a single call or reference query avoids allocating a full 
   assert.deepEqual(program.functionsReferencing(origin-1n),p.functionsReferencing(origin-1n));
   assert.equal(getWasmCallCount('auto_structure.40'),before);
 });
+
+test('REG-SITE-WINDOW: resolve 65537 ranges once and reject malformed bulk windows',async()=>{
+  const {resolveSites}=await import('../js/analysis/auto-structure-wasm.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const functions=Array.from({length:65537},(_,i)=>({start:BigInt(4*i),end:BigInt(4*i+3)}));
+  Object.defineProperty(functions,Symbol.for('hex.normalizedFunctions'),{value:true});
+  const before=getWasmCallCount('auto_structure.3'),hits=[];
+  resolveSites([{off:1n},{off:3n},{off:262144n}],{functions,textVa:0n},
+    (owner,_hit,_known,index)=>hits.push([owner,index]));
+  assert.deepEqual(hits,[[0n,0],[262144n,65536]]);
+  assert.equal(getWasmCallCount('auto_structure.3')-before,1);
+  const ex=getHexEngineExports(), p=ex.hex_engine_scratch_alloc(128);
+  try {
+    for(const [op,n,m,f] of [[41,0xffffffff,1,0],[41,7,9,1],[41,8,8,2],[42,3,2,0]]) {
+      new Uint32Array(ex.memory.buffer,p,32).fill(0);
+      assert.equal(ex.hex_auto_structure(p,128,op,n,m,f),-1);
+    }
+  } finally {ex.hex_engine_scratch_reset();}
+});
