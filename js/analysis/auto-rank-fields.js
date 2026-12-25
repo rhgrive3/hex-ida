@@ -30,8 +30,13 @@ export function autoClassLabels(strings) {
 function memberSource(source) {
   return source === 'cxx' ? 1 : source === 'swift' ? 2 : source == null ? 16 : 0;
 }
-function hitCode(hit) {
-  return hit ? (+hit.exact << 16) | Math.round(hit.score * 10000) : 0;
+// FieldDetails reserves its metadata row for native hit, strong and exact
+// bitsets. Retain those columns in the template across preset projections.
+function putMasks(words, at, meta) {
+  if (!meta) return;
+  words[at]=meta.score;
+  words[at+1]=meta.diagFactor;
+  words[at+2]=meta.effectiveScore;
 }
 function nameMatch(iv, nameHit, propHit, strength) {
   return {
@@ -45,7 +50,7 @@ function nameMatch(iv, nameHit, propHit, strength) {
 }
 
 // REG-AUTO-FIELD-COLUMNS (tests/wasm-auto-rank.test.mjs). Only the UTF-16
-// pool, selector matches, definition bits and string IDs are reusable. A
+// pool, lexical match columns, definition bits and string IDs are reusable. A
 // selector can change in place between goals, including losing its address.
 // Compare the actual serialized inputs and read every other fact afresh.
 function sameColumns(batch, classes, begin, end) {
@@ -126,6 +131,8 @@ function prepareColumns(classes, begin, end, lookup) {
       words[ivAt+3]=pool.get(p?.name || '');
       words[ivAt+4]=pool.get(p?.getter || '');
       words[ivAt+5]=pool.get(p?.setter || '');
+      putMasks(words,ivAt+6,lookup.fieldMasks(iv.name));
+      putMasks(words,ivAt+9,lookup.fieldMasks(p?.name));
       ivAt+=13;
     }
   }
@@ -173,29 +180,18 @@ export function autoFieldCandidates(goal, fields, lookup, categoryOf, categoryLi
     // Keep mutable per-goal values out of the shared template, even when
     // getters trigger a nested lookup during materialization.
     const words=template.slice(0,methodStart);
-    const rows=[], groupSize=(end-begin)*10;
+    const groupSize=(end-begin)*10;
     let at=groupSize;
     for (let ci = begin; ci < end; ++ci) {
-      const cls = classes[ci], name = names[ci];
-      const info = cls.source === 'cxx' ? null : categoryOf.get(name) || null;
-      const nameHit = cls.source === 'cxx' && cls.classIdentity && cls.classIdentity.kind !== 'named' ? null : lookup.text(name);
-      const vendor = cache.get(name);
-      const ctx = {info,category:info?.category || null,categoryHit:false,nameHit,siblings:0,selectors:0,
-        strings:cls.source === 'cxx' ? 0 : classHits.get(name) || 0, vendor, vendorConflict:false,
-        peripheralPurposeScope:!!(lookup.scope(name) & 32)};
-      const group=(ci-begin)*10;
-      words[group+2]=memberSource(cls.source);
-      words[group+3]=encodeVendor(vendor);
-      words[group+4]=category(ctx.category);
-      words[group+5]=+!!nameHit;
-      for (const [i,iv] of (cls.ivars || []).entries()) {
-        const prop = iv.property, hit = lookup.field(iv.name), ph = prop ? lookup.field(prop.name) : null;
+      const cls = classes[ci], name = names[ci], group=(ci-begin)*10;
+      words[group+2]=memberSource(cls.source) | +(!!cls.classIdentity && cls.classIdentity.kind!=='named')<<6;
+      words[group+3]=encodeVendor(cache.get(name));
+      words[group+4]=category(categoryOf.get(name)?.category);
+      words[group+5]=+!!lookup.text(name);
+      for (const iv of cls.ivars || []) {
         words[at]=memberSource(iv.source) | +canonical(iv,cls) << 2 | +adapted.has(iv) << 3 | +!!iv.anonymous << 5;
         words[at+1]=typeCode(iv.type);
-        words[at+6]=hitCode(hit);
-        words[at+7]=hitCode(ph);
         at+=13;
-        rows.push({iv,cls,ctx,hit,ph,i,ci:ci-begin});
       }
     }
     const bytes=wire.byteLength, column=lookup.column, want=lookup.want;
@@ -203,21 +199,26 @@ export function autoFieldCandidates(goal, fields, lookup, categoryOf, categoryLi
       new Uint8Array(buffer,ptr+words.byteLength,bytes-words.byteLength).set(wire.subarray(words.byteLength));
       const io=new Uint32Array(buffer,ptr,methodStart);
       io.set(words);
-      if (run(ptr,bytes,end-begin,ni,nm,texts.length,flags | column<<24,want,categories)!==column) return null;
-      return io.slice();
+      const result=run(ptr,bytes,end-begin,ni,nm,texts.length,flags | 0x800000 | column<<24,want,categories);
+      if (result<0 || (result&255)!==(128|column) || (result>>>8)>ni) return null;
+      return io.slice(0,groupSize+(result>>>8)*13);
     });
-    universe += rows.length;
-    for (let j = 0; j < rows.length; ++j) {
-      const {iv,cls,ctx,i,ci,hit,ph} = rows[j], pos = groupSize + j*13;
+    universe += ni;
+    let previous=-1, ctx;
+    for (let pos=groupSize;pos<data.length;pos+=13) {
+      const ci=data[pos], i=data[pos+1], group=ci*10, cls=classes[begin+ci], iv=cls.ivars[i];
+      if (previous!==ci) {
+        const name=names[begin+ci], info=cls.source==='cxx' ? null : categoryOf.get(name) || null;
+        ctx={info,category:info?.category || null,categoryHit:!!data[group+9],
+          nameHit:data[group+5] ? lookup.text(name) : null,siblings:data[group+6],selectors:data[group+7],
+          strings:cls.source==='cxx' ? 0 : classHits.get(name) || 0,vendor:cache.get(name),
+          vendorConflict:!!data[group+8],peripheralPurposeScope:!!(lookup.scope(name)&32)};
+        previous=ci;
+      }
       const output = data[pos+8];
-      if (!(output & 1)) continue;
-      ctx.siblings=data[ci*10+6];
-      ctx.selectors=data[ci*10+7];
-      ctx.vendorConflict=!!data[ci*10+8];
-      ctx.categoryHit=!!data[ci*10+9];
       const cxx = !!(output&2), swift = !!(output&8);
       const source = output&6 ? 'cxx' : swift ? 'swift' : 'objc';
-      const nameHit = output&16 ? hit : null, propHit = output&32 ? ph : null;
+      const nameHit = output&16 ? lookup.field(iv.name) : null, propHit = output&32 ? lookup.field(iv.property.name) : null;
       const key = cxx ? iv.key : source === 'objc' ? cls.name+'#'+iv.offset+'#'+iv.name
         : iv.key || source+':'+cls.name+'#'+(iv.offset ?? i)+'#'+iv.name;
       const accessors = {getter:cls.methods?.[data[pos+11]-1] || null, setter:cls.methods?.[data[pos+12]-1] || null};

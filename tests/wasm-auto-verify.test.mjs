@@ -327,3 +327,46 @@ test('REG-AUTO-ACCESSOR stable native method ordering skips accessors and preser
     for (const cmd of [1,3,4,6,7,8]) assert.notEqual(ex.hex_auto_accessor(ptr,32,cmd,0xffffffff,1),0);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-AUTO-IVAR-PACK preserves first location order, signed values, overrides and full-width identities',async()=>{
+  const {autoPackedIvars,autoSlotProof,autoSlotProofs}=await import('../js/analysis/auto-accessors-wasm.js');
+  const {verifyFieldAccessesBatch}=await import('../js/pinpoint/verify-adapter.js');
+  const keys=[base,4n,base+4n,base,4n,0n,0xffffffffffffffffn], offsets=[4n,8n,-4n,0n,24n,8n,-1n];
+  const expected=new Map(keys.map((addr,i)=>[addr,offsets[i]]));
+  const {packed,size}=autoPackedIvars(keys,offsets);
+  assert.equal(size,expected.size);
+  assert.deepEqual([...packed],[...expected].flatMap(([addr,offset])=>[addr,BigInt.asUintN(64,offset)]));
+  assert.deepEqual([...autoPackedIvars([0n,1n<<64n],[7n,9n])],[[0n,7n],[1n<<64n,9n]]);
+  const candidates=[{offset:4n,bytes:pack([0xb9400400,0xd65f03c0])}];
+  const ctx={ivarOffsets:keys.map((va,i)=>({va,offset:offsets[i]}))};
+  const actual=await verifyFieldAccessesBatch(candidates,{...ctx,autoWasm:true});
+  assert.deepEqual(actual,await verifyFieldAccessesBatch(candidates,ctx));
+  assert.equal(actual.ivarOffsetCount,expected.size);
+  const slots=Array.from({length:400},(_,i)=>({
+    candidate:{field:{type:{kind:'int'},size:4},evidence:i%2?[{code:'storage-consistent'}]:[]},
+    getter:{verified:true,getter:true,exclusive:!!(i%2),measuredSize:i%3?4:2},
+    setter:{verified:true,setter:true,fromArgument:!!(i%4)},
+  }));
+  const before=getWasmCallCount('auto_accessor');
+  const proofs=autoSlotProofs(slots,null,{});
+  assert.equal(getWasmCallCount('auto_accessor'),before+1);
+  for(const i of [0,1,2,3,4,5,399]) assert.deepEqual(proofs[i],autoSlotProof(slots[i],null,{}));
+  const ex=getHexEngineExports();
+  const ptr=ex.hex_engine_scratch_alloc(36);
+  try {
+    new Uint32Array(ex.memory.buffer,ptr,9).fill(0xffffffff);
+    assert.notEqual(ex.hex_auto_accessor(ptr,36,8,2,0),0);
+    assert.notEqual(ex.hex_auto_accessor(ptr,36,9,1,0),0);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-AUTO-GUARD-PROJECTION distinguishes unresolved, fused and propagated comparisons',async()=>{
+  for(const [seq,expected,propagated] of [
+    ['load cmpReg ret',null,false],['load cbz ret',0n,false],['load mov cmpReg ret',100n,true],
+  ]) {
+    const m=(await run(seq)).result.model;
+    const [guard]=fieldUse(m,4n).compares;
+    assert.equal(guard.value,expected,seq);
+    assert.equal(guard.propagated,propagated,seq);
+  }
+});

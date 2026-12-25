@@ -30,7 +30,7 @@ import {
 } from '../analysis/wasm-suite.js';
 
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { autoMetadataTable, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
+import { autoMetadataTable, autoPackedIvars, autoTailTarget, autoRelocateThunk, autoAccessorSummary } from '../analysis/auto-accessors-wasm.js';
 import { resolveHelperNames } from '../analysis/auto-evidence-wasm.js';
 
 export {
@@ -204,16 +204,22 @@ export function buildHelperTable(symbols, extraHelpers = null, autoWasm = false)
  * (`{ va -> constOffset }`) from program / FieldIndex / ObjC metadata.
  */
 export function buildIvarOffsetTable(ctx = {}) {
+  return ivarTable(ctx, false);
+}
+
+function ivarTable(ctx, packed) {
   const table = new Map();
-  const input = [];
+  const addresses = [], values = [];
   const autoWasm = !!ctx?.autoWasm;
 
   const addEntry = (rawVa, rawOffset) => {
     const va = toBigIntOrNull(rawVa);
     const offset = toBigIntOrNull(rawOffset);
     if (va != null && offset != null) {
-      if (autoWasm) input.push([va, offset]);
-      else table.set(va, offset);
+      if (autoWasm) {
+        addresses.push(va);
+        values.push(offset);
+      } else table.set(va, offset);
     }
   };
 
@@ -267,7 +273,9 @@ export function buildIvarOffsetTable(ctx = {}) {
     for (const [k, v] of Object.entries(explicit)) addEntry(k, v);
   }
 
-  return autoWasm ? autoMetadataTable(input, false) : table;
+  if (!autoWasm) return table;
+  if (packed) return autoPackedIvars(addresses, values);
+  return autoMetadataTable(addresses.map((addr,i)=>[addr,values[i]]),false);
 }
 
 /**
@@ -666,7 +674,7 @@ export async function verifyFieldAccessesBatch(candidates, ctx = {}) {
     : DEFAULT_MAX_INSNS;
 
   const helperTable = buildHelperTable(context.symbols, context.helperTable ?? context.helperStubs, context.autoWasm);
-  const ivarOffsetTable = buildIvarOffsetTable(context);
+  const ivarOffsetTable = ivarTable(context, !!context.autoWasm);
 
   const tasks = [];
   const taskMeta = [];

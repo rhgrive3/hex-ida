@@ -181,7 +181,8 @@ export function scoreMachine(flags, limit) {
       for (let i = state.length / 64; i < n; ++i) addresses[i * 8] = rows[i].addr;
       state = next;
     }
-    const capacity = Math.floor((8 * 1024 * 1024 - 8 - n * 72) / 96);
+    const capacity = Math.min(85000, Math.floor((8 * 1024 * 1024 - 8 - n * 72) / 96));
+    const emitted = [];
     if (capacity <= 0) throw Object.assign(new RangeError('候補の件数が WASM の上限を超えました'), { code:'AUTO_WASM_REQUIRED' });
     for (let first = 0;; first += capacity) {
       const count = Math.min(capacity, events.length - first);
@@ -194,12 +195,24 @@ export function scoreMachine(flags, limit) {
         const wire = new Float64Array(buffer, ptr + 8 + n * 64, count * 12);
         wire.fill(0);
         for (let i = 0; i < count; ++i) wire.set(events[first + i].input, i * 12);
-        if (run(ptr, bytes, n, count, command, flags, limit)) return null;
+        const used = run(ptr, bytes, n, count, command | 256, flags, limit) - 1;
+        const final = command === stage.final;
+        if (used < 0 || used > (final ? header[0] : count) || header[0] > n || header[1] > n) return null;
         state.set(states);
-        for (let i = 0; i < count; ++i) events[first + i].out = wire.slice(i * 12 + 5, (i + 1) * 12);
+        if (command === stage.ties) {
+          for (let i=0;i<count;++i) events[first+i].out=wire.slice(i*12+5,i*12+8);
+        } else if (!final && used) {
+          const snapshot=wire.slice(0,used*12);
+          for (let i=0;i<used;++i) {
+            const index=snapshot[i*12];
+            if (!Number.isInteger(index) || index<0 || index>=count) return null;
+            const event=events[first+index];
+            event.out=snapshot.subarray(i*12+5,(i+1)*12);
+            emitted.push(event);
+          }
+        }
         const order = new Uint32Array(buffer, ptr + 8 + n * 64 + count * 96, 2 * n);
-        if (header[0] > n || header[1] > n) return null;
-        return { ids:order.slice(0, header[0]), slots:order.slice(n, n + header[1]) };
+        return {ids:order.slice(0,final ? used : header[0]),slots:order.slice(n,n+header[1]),total:header[0],emitted};
       });
       if (first + count === events.length) return result;
     }

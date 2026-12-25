@@ -43,7 +43,7 @@ import {
   verifyFieldAccessesBatch,
 } from './verify-adapter.js';
 import { autoVerificationAllowed } from '../analysis/auto-control-wasm.js';
-import { autoSlotProof, autoPickMethods, autoDeepProof } from '../analysis/auto-accessors-wasm.js';
+import { autoSlotProofs, autoPickMethods, autoDeepProof } from '../analysis/auto-accessors-wasm.js';
 import {
   verifyFunctionHandlesField,
 } from '../verify.js';
@@ -472,14 +472,13 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
   };
 }
 
-function applyAccessorBatchSlot(slot, goal, opts) {
+function applyAccessorBatchSlot(slot, goal, opts, proof = null) {
   const c = slot?.candidate;
   if (!c) return false;
   if (!Array.isArray(c.evidence)) c.evidence = [];
   if (!Array.isArray(c.verifications)) c.verifications = [];
   let changed = false;
 
-  const proof = opts.autoWasm ? autoSlotProof(slot, goal, opts) : null;
   const g = slot.getter;
   if (proof ? proof.getter : g && g.verified && g.getter) {
     const sel = c.accessors?.getter?.sel ?? null;
@@ -702,8 +701,10 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
       batchResult = await batchFn(ranked, batchCtx);
       if (batchResult && !batchResult.failClosed && Array.isArray(batchResult.byCandidate)) {
         const dirty = [];
-        for (const slot of batchResult.byCandidate) {
-          if (applyAccessorBatchSlot(slot, o.goal, o)) {
+        const slots = batchResult.byCandidate;
+        const proofs = o.autoWasm ? autoSlotProofs(slots, o.goal, o) : null;
+        for (const [i,slot] of slots.entries()) {
+          if (applyAccessorBatchSlot(slot, o.goal, o, proofs?.[i])) {
             dirty.push(slot.candidate);
           }
           if (slot.getter || slot.setter) checked++;

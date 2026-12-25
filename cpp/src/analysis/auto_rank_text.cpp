@@ -653,6 +653,11 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
     Text field=normalize(s,mem,d.vm.failed,true);
     U role=0;
     while(role<7 && d.vm.search(d.roles[role],field).start==none) ++role;
+    // REG-AUTO-FIELD-MASKS (tests/wasm-auto-rank.test.mjs). The member
+    // metadata row carries three exact 31-bit columns in its unused doubles.
+    // Keep exactness separate: a role penalty can lower an exact match.
+    U matched=0,strong=0,exact_matches=0;
+    const U meta=out.used;
     if(mode==FieldDetails) out.push(row,31,role,s.n-strip(s).n,field);
     for(U id=0;id<d.columns;++id) {
       bool triggered=false;
@@ -666,7 +671,16 @@ void evaluate(Dictionary& d,Text s,Memory mem,U mode,U column,U row,Output& out)
         score=0.4;
       }
       if(!(g.flags&(256u<<role))) score*=role<=2?0.45:role<=4?0.7:0.85;
+      matched|=1u<<id;
+      if(__builtin_floor(score*10000+0.5)>=6000) strong|=1u<<id;
+      if(exact) exact_matches|=1u<<id;
       out.push(row,id,role,exact,hit.term,score);
+    }
+    if(mode==FieldDetails && !out.full) {
+      auto& result=reinterpret_cast<Row*>(out.block+out.bytes)[-1-static_cast<int32_t>(meta)];
+      result.score=matched;
+      result.diag=strong;
+      result.effective=exact_matches;
     }
     return;
   }

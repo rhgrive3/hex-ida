@@ -6,7 +6,7 @@ import { lookupForAutoGoal } from '../goals.js';
 import { typeCode } from './auto-rank-lookup.js';
 import { ensureAutoModel, wasmAutoFieldUse } from './auto-verify-wasm.js';
 
-const TABLE=1, TAIL=2, RELOCATE=3, SUMMARY=4, SLOT=5, PICK=6, DEEP=7;
+const TABLE=1, TAIL=2, RELOCATE=3, SUMMARY=4, SLOT=5, PICK=6, DEEP=7, IVARS=8, SLOTS=9;
 const encodeVa = va => [Number(va & 0xffffffffn),Number(va >> 32n)];
 function run(cmd, input, n=0, arg=0, output=input.length) {
   const words=Uint32Array.from(input);
@@ -34,6 +34,28 @@ export function autoMetadataTable(entries, helpers) {
     table.set(key,value);
   }
   return table;
+}
+
+// Transport the exact verifier ABI directly to the next batch. Metadata
+// using arbitrary BigInt keys, or too large for the radix workspace, uses
+// the existing interned-key wire format so distinct keys never alias.
+export function autoPackedIvars(addresses, values) {
+  const n=addresses.length, bytes=4*(1+6*n);
+  if (bytes>8*1024*1024 || addresses.some(addr=>addr<0n || addr>0xffffffffffffffffn)) {
+    return autoMetadataTable(addresses.map((addr,i)=>[addr,values[i]]),false);
+  }
+  const input=new BigUint64Array(2*n);
+  for (let i=0;i<n;++i) {
+    input[2*i]=addresses[i];
+    input[2*i+1]=values[i];
+  }
+  return requireAutoBatch('auto_accessor','hex_auto_accessor',bytes,(scan,buffer,ptr)=>{
+    const data=new BigUint64Array(buffer,ptr,2*n);
+    data.set(input);
+    if (scan(ptr,bytes,IVARS,n,0)) return null;
+    const size=new Uint32Array(buffer,ptr+bytes-4,1)[0];
+    return size<=n ? {size,packed:data.slice(0,2*size)} : null;
+  });
 }
 
 export function autoTailTarget(pc, index, word) {
@@ -76,17 +98,33 @@ function lookup(goal) {
 }
 const size = n => Number.isSafeInteger(n) && n>0 && n<=0xffffffff ? n : 0;
 const storageCodes=['','storage-consistent','size-fits'];
-export function autoSlotProof(slot, goal, opts) {
-  const { getter:g, setter:s, candidate:c }=slot;
-  const field=c.field;
+function slotInput(slot, goal, opts) {
+  const { getter:g, setter:s, candidate:c }=slot || {};
+  const field=c?.field;
   const fit=lookup(goal)?.type(field?.type);
-  const input=[+!!g?.verified | +!!g?.getter<<1 | +!!g?.exclusive<<2,
+  return [+!!g?.verified | +!!g?.getter<<1 | +!!g?.exclusive<<2,
     +!!s?.verified | +!!s?.setter<<1 | +!!s?.fromArgument<<2,
     size(g?.measuredSize),size(field?.size),size(opts.pointerBytes),typeCode(field?.type)&15,
-    +(opts.legacySizeFits===true),+(fit==='conflict'),...c.evidence.map(e=>storageCodes.indexOf(e?.code))];
-  const out=run(SLOT,input,0,0,6);
-  return { getter:out[0]/100,setter:out[1]/100,storage:storageCodes[out[2]],index:out[3],
-    pointerBytes:out[4],changed:!!out[5] };
+    +(opts.legacySizeFits===true),+(fit==='conflict'),...(Array.isArray(c?.evidence) ? c.evidence : []).map(e=>storageCodes.indexOf(e?.code))];
+}
+function readSlot(out,i=0) {
+  return { getter:out[i]/100,setter:out[i+1]/100,storage:storageCodes[out[i+2]],index:out[i+3],
+    pointerBytes:out[i+4],changed:!!out[i+5] };
+}
+export function autoSlotProof(slot,goal,opts) {
+  return readSlot(run(SLOT,slotInput(slot,goal,opts),0,0,6));
+}
+export function autoSlotProofs(slots,goal,opts) {
+  if (!slots.length) return [];
+  const input=[];
+  for (const slot of slots) {
+    const row=slotInput(slot,goal,opts);
+    if (input.length+1+row.length>2097152) autoWasmRequired('auto_accessor','slots');
+    input.push(row.length);
+    for (const value of row) input.push(value);
+  }
+  const out=run(SLOTS,input,slots.length,0,6*slots.length);
+  return slots.map((_,i)=>readSlot(out,6*i));
 }
 
 export function autoPickMethods(methods, accessors, goal) {

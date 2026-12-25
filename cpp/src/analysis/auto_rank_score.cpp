@@ -360,15 +360,19 @@ void body(State& c,double* x,U goal) {
 // copied data. No callback to obtain graph/IR facts runs with borrowed memory.
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_score")
 int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U limit) {
+  const bool compact=stage&256;
+  stage&=~256u;
   if(!valid(block,bytes) || n>110000 || count>85000 || stage>Reasons ||
       bytes!=n*72+count*96+8 || limit>110000) return -1;
   auto* header=reinterpret_cast<U*>(block);
+  header[0]=header[1]=0;
   auto* rows=reinterpret_cast<State*>(block+8);
   auto* events=reinterpret_cast<Event*>(rows+n);
   auto* order=reinterpret_cast<U*>(events+count);
   U* tmp=order+n;
   U used=0;
   for(U i=0;i<n;++i) if(!__builtin_isfinite(rows[i].score) || !__builtin_isfinite(rows[i].base)) return -1;
+  U emitted=0;
   for(U i=0;i<count;++i) {
     auto* x=events[i].x;
     for(U j=0;j<6;++j) if(!__builtin_isfinite(x[j]) || x[j]<0 || x[j]>4294967295.) return -1;
@@ -382,6 +386,16 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
     }
     if(stage==Body) body(c,x,goal);
     if(stage==Ties) x[6]=x[1] && x[2]>0?(x[3]>0 && x[4]>0 && x[5]>0?2:1):0;
+    // REG-AUTO-RANK-PROJECTION (tests/wasm-auto-rank.test.mjs). Keep
+    // evidence that rounded to zero, but never materialize discarded votes
+    // or intermediate vendor events. The original index identifies detail.
+    if(compact && ((stage==Evidence && (x[5] || x[7])) ||
+        (stage==Classify && x[5]==4 && x[7]) ||
+        (stage==Expand && (x[5] || x[6])) ||
+        (stage==Body && (x[6] || x[7] || x[8] || x[9] || x[10])))) {
+      x[0]=i;
+      events[emitted++]=events[i];
+    }
   }
   if(stage==Seeds || stage==Scan || stage==Final) {
 
@@ -447,7 +461,15 @@ int32_t hex_auto_rank_score(uint8_t* block,U bytes,U n,U count,U stage,U goal,U 
     }
   }
   header[0]=used;
-  return 0;
+  if(!compact) return 0;
+  if(stage==Final) {
+    // Include contenders beyond the display limit only where a tie can
+    // promote them into the prefix. Keep the denominator in header[0].
+    U visible=limit<used?limit:used;
+    if(header[1] && tmp[header[1]-1]>=visible) visible=tmp[header[1]-1]+1;
+    return static_cast<int32_t>(visible+1);
+  }
+  return static_cast<int32_t>(emitted+1);
 }
 
 extern "C" HEX_WASM_EXPORT("hex_auto_rank_reasons")
@@ -642,20 +664,32 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
   // matches span all preset goals. The high byte is the requested column
   // plus one. Zero retains the scalar wire format.
   const U column=goal>>24;
-  if(column>31) return -1;
+  const bool compact=goal&0x00800000;
+  if(column>31 || (compact && !column)) return -1;
   const U mask=column ? 1u<<(column-1) : ~0u;
-  goal&=0x00ffffff;
-  U base=0,method=0;
+  goal&=0x007fffff;
+  // REG-AUTO-FIELD-MASKS (tests/wasm-auto-rank.test.mjs). Project both
+  // vocabulary columns at once, then compact accepted records in place.
+  // The output cursor can never overtake the currently consumed member.
+  const auto project=[mask](U matches,U strong,U exact) -> U {
+    return !(matches&mask)?0:(exact&mask)?0x10000:(strong&mask)?6000:1;
+  };
+  U base=0,method=0,accepted=0;
   for(U ci=0;ci<nc;++ci) {
     auto& cls=classes[ci];
     if(cls.members>ni-base || cls.methods>nm-method) return -1;
     const bool cxx=cls.source&IsCxx;
+    if(compact && cxx && (cls.source&64)) cls.has_name=0;
     cls.siblings=cls.selectors=0;
     cls.conflict=conflicts(goal,cls.vendor);
     cls.category_hit=!cxx && (cls.category&categories);
     for(U j=0;j<cls.methods && j<120;++j) if(methods[method+j].hit&mask) ++cls.selectors;
     for(U j=0;j<cls.members;++j) {
       auto& v=fields[base+j];
+      if(compact) {
+        v.hit=project(v.hit,v.prop_hit,v.output);
+        v.prop_hit=project(v.fit,v.strength,v.getter);
+      }
       if(cxx && (v.source&Anonymous)) v.hit=0;
       if(v.hit || v.prop_hit) ++cls.siblings;
       v.output=0;
@@ -673,11 +707,18 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
       const U strength=v.hit?v.hit:v.prop_hit;
       v.strength=strength?((strength&0x10000)?3:strength>=6000?2:1):0;
       find_accessors(v,methods+method,cls.methods,names);
+      if(compact) {
+        v.source=ci;
+        v.type=j;
+        fields[accepted++]=v;
+      }
     }
     base+=cls.members;
     method+=cls.methods;
   }
-  return base==ni && method==nm?static_cast<int32_t>(column):-1;
+  if(base!=ni || method!=nm) return -1;
+  // The marker distinguishes an empty result from an older scalar engine.
+  return static_cast<int32_t>(compact ? (accepted<<8)|128|column : column);
 }
 
 // Stable top 120 string-to-class lookups, in score order rather than the

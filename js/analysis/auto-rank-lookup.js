@@ -75,6 +75,7 @@ export function automaticLookups(dictionary) {
     return {
       text:text => match(2,text), name:name => match(15,name), field, describe, symbol, type, want,
       investigation, column:i+1,
+      fieldMasks:text => tables.get(14)?.get(text)?.[31],
       selectorMask:text => tables.get(15)?.get(text)?.mask || 0,
       scope:text => row(16,text)?.flags || 0,
       preload(names, selectors, members) {

@@ -554,3 +554,47 @@ test('REG-AUTO-FIELD-COLUMNS: selector masks stay goal-local and edits invalidat
   collect('score');
   assert.throws(() => mode('js',()=>collect('score')), {code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-AUTO-FIELD-MASKS projects sparse hits and property priorities across goals', async () => {
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const {lookupForAutoGoal}=await import('../js/goals.js');
+  const ivars=Array.from({length:96},(_,i)=>({name:'opaque_'+i,offset:i*4,type:{kind:'int'}}));
+  ivars[32].name='_coin';
+  ivars[71].property={name:'score',getter:'total',setter:'saveTotal:'};
+  const cls={name:'Box',ivars,methods:[{sel:'total',addr:8n},{sel:'saveTotal:',addr:16n}]};
+  const fields={classes:new Map([[cls.name,cls]]),classCount:1};
+  const sharedContext=prepareRankContext({autoWasm:true});
+  for (const id of ['money','score','money']) {
+    const goal=goalFromPreset(id,{autoWasm:true});
+    rankCandidates({goal,sharedContext});
+    const lookup=lookupForAutoGoal(goal);
+    const original=lookup.field;
+    const requested=[];
+    lookup.field=text=>{requested.push(text);return original(text);};
+    const result=collectFieldCandidates(goal,{fields});
+    assert.deepEqual(result,collectFieldCandidates(goalFromPreset(id),{fields}));
+    assert.equal(result.universe,ivars.length);
+    assert.equal(result.raw.length,1);
+    assert.deepEqual(requested,[id==='score'?'score':'_coin']);
+  }
+});
+
+test('REG-AUTO-RANK-PROJECTION native event selection retains rounded zero and display denominator', async () => {
+  const {scoreMachine,stage}=await import('../js/analysis/auto-rank-score.js');
+  const machine=scoreMachine(128,1);
+  const a=machine.candidate(4n,4n), b=machine.candidate(8n,8n);
+  const events=[
+    {input:[a.id,1,1,0.001,0.001]},
+    {input:[a.id,1,1,0.001,0.001]},
+    {input:[b.id,1,2,1,1]},
+  ];
+  const {emitted}=machine.execute(stage.evidence,events);
+  assert.deepEqual(emitted,[events[0],events[2]]);
+  assert.equal(emitted[0].out[0],0);
+  assert.equal(emitted[0].out[2],1);
+  assert.equal(events[1].out,undefined);
+  const {ids,total}=machine.execute(stage.final);
+  assert.equal(total,2);
+  assert.deepEqual([...ids],[b.id]);
+  assert.throws(()=>mode('js',()=>machine.execute(stage.evidence,events)),{code:'AUTO_WASM_REQUIRED'});
+});

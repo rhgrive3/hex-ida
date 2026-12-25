@@ -192,9 +192,8 @@ function collectEvidence(ctx, goal, flags, machine, cryptoConstants, notes, kind
       detail:{owner:name, name, primaryOwner:entry.primaryOwner, sharedOwners:entry.sharedOwners,
         slotIndex:entry.slotIndex, isShared:entry.isShared, term:match.term, matchKind:shared?'shared':'primary'}});
   }
-  machine.execute(stage.evidence, events);
-  for (const e of events) {
-    if (e.out[0] || e.out[2]) addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
+  for (const e of machine.execute(stage.evidence, events).emitted) {
+    addReason(e.c, e.code, e.out[0], e.detail, kind, e.out[1]);
   }
   return labels;
 }
@@ -246,10 +245,8 @@ function resolver(ctx, id, machine, kind) {
   function finish(selected) {
     if (!selected.length) return;
     const final = selected.map(c => ({c, input:[c.id,c.symbol.flags,0,0,0,4]}));
-    machine.execute(stage.classify, final);
-    for (const {c,out} of final) {
+    for (const {c,out} of machine.execute(stage.classify, final).emitted) {
       const vendor = attribution[out[2]];
-      if (!vendor) continue;
       c.value.vendor = vendor;
       if (out[1]) addReason(c, 'vendor', out[1], {vendor:vendor.vendor,kind:vendor.kind,
         where:vendor.where,name:vendor.name || null,text:vendor.text || null}, kind);
@@ -278,8 +275,7 @@ function resolver(ctx, id, machine, kind) {
     const added = machine.rows.slice(base);
     classify(added, edges.map(e => e.name), true);
     const events = edges.map(e => ({input:[e.src.id,e.dst.id,+e.outgoing,features.get(e.name).score], e, out:null}));
-    machine.execute(stage.expand, events);
-    for (const {e,out} of events) {
+    for (const {e,out} of machine.execute(stage.expand, events).emitted) {
       const {src,dst,edge,outgoing,name} = e;
       if (out[1]) addReason(src, outgoing?'callee-name':'caller-name', out[3], {name,addr:edge.addr,site:edge.site}, kind);
       if (out[0]) addReason(dst, outgoing?'called-by-match':'calls-match', out[0], outgoing
@@ -305,8 +301,7 @@ function body(ctx, machine, kind) {
     const st = v.stats;
     events.push({c,input:[id,v.calledCount || 0,st?.total || 0,st?.numeric || 0,st?.store || 0,st?.cmp || 0]});
   }
-  machine.execute(stage.body, events);
-  for (const {c,out} of events) {
+  for (const {c,out} of machine.execute(stage.body, events).emitted) {
     const st = c.value.stats;
     if (out[1]) addReason(c, 'popular', out[1], {n:c.value.calledCount,complete:!ctx.program.callsCapped}, kind);
     if (!st) continue;
@@ -319,7 +314,7 @@ function body(ctx, machine, kind) {
 }
 
 function finalize(ctx, machine, limit) {
-  const {ids, slots} = machine.execute(stage.final);
+  const {ids, slots, total} = machine.execute(stage.final);
   const values = [];
   for (const id of ids) {
     const c = machine.rows[id], v = c.value;
@@ -357,7 +352,7 @@ function finalize(ctx, machine, limit) {
   }
   const candidates = values.slice(0, limit);
   sortReasons(Array.from(new Set([...semanticCandidates,...candidates].map(c => c.reasons)), reasons => ({reasons})));
-  return {candidates, semanticCandidates, total:ids.length};
+  return {candidates, semanticCandidates, total};
 }
 
 export function rankAutoGoal(ctx, goal, limit, cryptoConstants, reasonKind) {

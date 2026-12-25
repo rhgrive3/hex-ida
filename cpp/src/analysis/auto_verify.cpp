@@ -346,6 +346,23 @@ HexStatus hex_auto_verify(uint32_t* buf, uint32_t bytes, uint32_t n, uint64_t pc
   if (s.failed) return HEX_ERR_RESOURCE_LIMIT;
   accessors(s);
   summarize(s,order,buf+end);
+  // REG-AUTO-GUARD-PROJECTION (tests/wasm-auto-verify.test.mjs). Guard
+  // existence does not imply a known operand: cmp w8,w9 has no threshold
+  // until propagation proves w9. A CBZ uses zero even without a CMP row.
+  // Reuse the now-dead step capacity / sort workspace for one word per row.
+  auto* projection=buf+start+16+60*n+6*a->steps;
+  a->reserved[0]=1;
+  for(uint32_t i=0;i<n;++i) {
+    const auto& r=rows[i];
+    uint32_t code=r.has(HasCompare) && (!a->multi || !r.has(Propagated)) ? 16u : 0u;
+    if(r.guard!=none) {
+      const auto& g=rows[r.guard];
+      const bool exact=g.has(HasCompare) && g.cmp_reg==r.dst;
+      code|=g.has(Imm)?1u:g.has(Fused)?2u:exact?3u:0u;
+      if(exact) code|=g.has(Propagated)?12u:4u;
+    }
+    projection[i]=code;
+  }
   return HEX_OK;
 }
 

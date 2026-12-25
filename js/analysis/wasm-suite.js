@@ -1895,9 +1895,14 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
   }
 
   const helpers = normalizeHelperEntries(helperTable);
-  const ivars = normalizeIvarEntries(ivarOffsetTable);
+  // Automatic verification can forward the native ordered (VA, offset)
+  // pairs directly. Public manual inputs retain their existing coercions.
+  const packed = opts?.deferFieldVerdict && ivarOffsetTable?.packed instanceof BigUint64Array
+    && ivarOffsetTable.packed.length === 2 * ivarOffsetTable.size ? ivarOffsetTable.packed : null;
+  const ivars = packed ? null : normalizeIvarEntries(ivarOffsetTable);
+  const ivarCount = packed ? packed.length / 2 : ivars.length;
   const helperBytes = helpers.length * HEX_FIELD_HELPER_ENTRY_BYTES;
-  const ivarBytes = ivars.length * HEX_FIELD_IVAR_ENTRY_BYTES;
+  const ivarBytes = ivarCount * HEX_FIELD_IVAR_ENTRY_BYTES;
   const fixedBytes = align8(helperBytes) + align8(ivarBytes);
 
   if (fixedBytes >= HEX_FIELD_SCRATCH_BUDGET_BYTES - 1024) {
@@ -2047,7 +2052,9 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         }
       }
 
-      if (ivarBytes > 0) {
+      if (ivarBytes > 0 && packed) {
+        new BigUint64Array(memBuf, ivarPtr, packed.length).set(packed);
+      } else if (ivarBytes > 0) {
         const ivarDv = new DataView(memBuf, ivarPtr, ivarBytes);
         for (let i = 0; i < ivars.length; i++) {
           const iv = ivars[i];
@@ -2065,7 +2072,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         helperPtr,
         helpers.length >>> 0,
         ivarPtr,
-        ivars.length >>> 0,
+        ivarCount >>> 0,
         outPtr,
         chunkCount >>> 0,
       ) >>> 0;
