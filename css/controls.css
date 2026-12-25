@@ -819,7 +819,8 @@
 }
 .product-ui-ready .ui-chrome-forward:disabled { opacity: .35; cursor: default; }
 @media (min-width: 900px) {
-  .product-ui-ready .ui-command-results { position: fixed; inset: 56px auto auto 50%; transform: translateX(-50%); width: min(640px, 90vw); padding: 8px; max-height: min(60dvh,520px); }
+  /* The list hangs from the field it belongs to, not from the page centre. */
+  .product-ui-ready .ui-command-results { position: absolute; inset: calc(100% + 6px) 0 auto auto; width: max(100%, min(560px, 60vw)); padding: 8px; max-height: min(60dvh,520px); }
   .product-ui-ready .ui-command-result { padding-inline: 14px; min-height: 46px; }
 }
 .ui-command-result-main > svg { color: var(--ui-accent); flex: none; }
