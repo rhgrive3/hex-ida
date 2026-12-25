@@ -797,7 +797,9 @@
 .product-ui-ready .ui-related .ui-list-row-main { display: flex; flex-flow: row wrap; align-items: baseline; gap: 2px 14px; }
 .product-ui-ready .ui-related .ui-list-row { min-height: 44px; padding-block: 8px; }
 @media (max-width: 759px) { .product-ui-ready .ui-workspace-content .ui-overview-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; } }
-.product-ui-ready .ui-screen .ui-partial-note { display: flex; align-items: baseline; gap: 10px; border: 0; padding: 6px 0; color: var(--ui-text-muted); background: none; }
+.product-ui-ready :is(.ui-screen, .sheet) .ui-partial-note { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; border: 0; padding: 6px 0; color: var(--ui-text-muted); background: none; }
+.product-ui-ready .sheet .ui-partial-note { margin-bottom: 12px; }
+.ui-status-notice > .ui-status-message { margin: 0; }
 .ui-partial-note::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--syntax-num); flex: none; }
 .product-ui-ready .ui-function-list-row.is-unnamed:not([aria-current]),
 .product-ui-ready .ui-index-function.is-unnamed .ui-list-row-title { color: var(--ui-text-muted); font-weight: 400; }
