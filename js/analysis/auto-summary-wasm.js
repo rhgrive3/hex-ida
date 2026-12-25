@@ -1,4 +1,5 @@
 // @ts-check
+import { readKindCounts } from './auto-structure-wasm.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { engineLabelAt, featureIdAt, featureLabelOf } from '../features.js';
 
@@ -321,7 +322,84 @@ function functionRows(program, symbols, region) {
 }
 
 const TOP = 728;
-function structuralFacts(list, program, symbols, region) {
+// REG-SUMMARY-SPANS. Capture plain byte views before borrowing scratch.
+// An overridden statsOf or callCountOf can observe the order of queries
+// and must still be invoked only for the same rows as the scalar provider.
+function kindColumns(program) {
+  const index = program?.[Symbol.for('hex.autoIndex')];
+  if (!index?.callCounts || !program[Symbol.for('hex.standardStats')] ||
+      !program[Symbol.for('hex.standardRanges')]) return null;
+  const spans = program.unsupported ? [] : program.kindRegions;
+  if (!spans.length && !program.unsupported && program.kinds.length) return null;
+  const data = new Uint32Array(4 * spans.length), addresses = new BigUint64Array(data.buffer);
+  const columns = [];
+  for (const [i, span] of spans.entries()) {
+    const { vmAddr, words, kinds, kindsCovered } = span;
+    if (vmAddr < 0n || vmAddr > 0xffffffffffffffffn || words > 0xffffffff ||
+        !(kinds instanceof Uint8Array) || kinds.length > 0xffffffff) return null;
+    addresses[2 * i] = vmAddr;
+    data[4 * i + 2] = words;
+    data[4 * i + 3] = Math.min(kindsCovered, kinds.length);
+    columns.push(new Uint8Array(kinds.buffer, kinds.byteOffset, kinds.length));
+  }
+  return { index, data, columns };
+}
+
+// One lease holds Top, its cursor, the resolved ranges, 32 counters per
+// row, the span directory and a reusable window of requested KIND bytes.
+// Only the current top twelve can survive later pages, so copy those
+// counters and ends out before releasing scratch.
+function structuralPage(state, input, base, { data, columns }) {
+  const header = TOP + 4, n = input.length / 14;
+  const stats = header + input.length, directory = stats + 32 * n;
+  const page = 4 * (directory + data.length), size = page + 262144;
+  return requireAutoBatch('auto.summary.21', 'hex_auto_summary', size, (run, memory, ptr) => {
+    const block = new Uint32Array(memory, ptr, size / 4);
+    const ends = new BigUint64Array(memory, ptr + header * 4, 7 * n);
+    const bytes = new Uint8Array(memory, ptr + page, size - page);
+    block.set(state);
+    block[TOP] = base;
+    block.set(input, header);
+    block.set(data, directory);
+    for (let resume = 0; ; resume = 1) {
+      if (run(ptr, size, 21, n, columns.length, resume)) return null;
+      const first = block[TOP + 1], stop = block[TOP + 2];
+      if (first === n) break;
+      if (stop > n || first >= stop) return null;
+      let offset = 0;
+      for (let i = first; i < stop; ++i) {
+        const p = header + i * 14;
+        let count = block[p + 10];
+        if (!count) continue;
+        const span = block[p + 4], start = block[p + 6];
+        // Adjacent functions usually share one continuous byte interval.
+        while (i + 1 < stop) {
+          const next = header + (i + 1) * 14;
+          if (block[next + 4] !== span || block[next + 6] !== start + count) break;
+          count += block[next + 10];
+          ++i;
+        }
+        const source = columns[span];
+        if (!source || start + count > source.length) return null;
+        bytes.set(new Uint8Array(source.buffer, source.byteOffset + start, count), offset);
+        offset += count;
+      }
+    }
+    if (block[5] > 12) return null;
+    const winners = [];
+    for (let j = 0; j < block[5]; ++j) {
+      const i = block[296 + j * 12 + 4] - base;
+      if (i < 0) continue;
+      if (i >= n) return null;
+      const p = stats + 32 * i;
+      winners.push({ i, end: ends[7 * i + 1], counts: block.slice(p, p + 32) });
+    }
+    return { state: block.slice(0, TOP), winners };
+  });
+}
+
+function structuralFacts(list, program, symbols, region, state) {
+  const columns = list.length ? kindColumns(program) : null;
   const fast = region != null && program?.symbols === symbols && !!program && typeof program._regionFor === 'function';
   const facts = [];
   let indices;
@@ -329,6 +407,7 @@ function structuralFacts(list, program, symbols, region) {
     const chunk = list.slice(first, first + 8192);
     const input = new Uint32Array(chunk.length * 14);
     const values = new BigUint64Array(input.buffer);
+    let standard = !!columns;
     const raw = chunk.map((f, i) => {
       const r = fast && f.end !== undefined
         ? { start: f.addr, end: f.end, region: program._regionFor(f.addr) || program.region }
@@ -336,9 +415,11 @@ function structuralFacts(list, program, symbols, region) {
       if (!r) return null;
       const p = 7 * i;
       values[p] = BigInt(r.start);
+      if (standard && (values[p] !== r.start || r.start !== f.addr)) standard = false;
       if (r.end != null) {
         input[14 * i + 12] = 1 | (r.end === 1n << 64n ? 8 : 0);
         values[p + 1] = BigInt(r.end);
+        if (standard && values[p + 1] !== r.end && r.end !== 1n << 64n) standard = false;
       } else {
         let idx = f.index;
         if (idx == null || symbols.funcs[idx] !== r.start) {
@@ -361,6 +442,24 @@ function structuralFacts(list, program, symbols, region) {
       }
       return r;
     });
+    const base = facts.length;
+    const calls = standard ? columns.index.callCounts(program, chunk.map(f => f.addr)) : null;
+    if (calls) {
+      for (let i = 0; i < chunk.length; ++i) {
+        if (chunk[i].name) input[14 * i + 12] |= 16;
+        input[14 * i + 13] = calls[i];
+      }
+      const page = structuralPage(state, input, base, columns);
+      state = page.state;
+      facts.length = base + chunk.length;
+      for (const { i, end, counts } of page.winners) {
+        const { addr, name } = chunk[i], r = raw[i];
+        const range = r.end == null ? { ...r, end: end || 1n << 64n } : r;
+        const stats = readKindCounts(counts, { covered: !!counts[31] });
+        facts[base + i] = { addr, name, range, stats, called: counts[30] };
+      }
+      continue;
+    }
     const ranges = summaryBatch(7, input, chunk.length);
     const ends = new BigUint64Array(ranges.buffer);
     for (let i = 0; i < chunk.length; ++i) {
@@ -371,8 +470,9 @@ function structuralFacts(list, program, symbols, region) {
       const called = stats.total ? program.callCountOf(f.addr) : 0;
       facts.push({ addr: f.addr, name: f.name, range, stats, called });
     }
+    state = topBatch(state, facts, base);
   }
-  return facts;
+  return { state, facts };
 }
 
 function recognitionBatch(state, records) {
@@ -394,8 +494,8 @@ function recognitionBatch(state, records) {
   return state;
 }
 
-function topBatch(state, facts) {
-  for (let first = 0; first < facts.length; first += 8192) {
+function topBatch(state, facts, base) {
+  for (let first = base; first < facts.length; first += 8192) {
     const n = Math.min(facts.length - first, 8192);
     const input = new Uint32Array(TOP + n * 12);
     input.set(state);
@@ -422,7 +522,6 @@ function topBatch(state, facts) {
 export function autoNotable(program, symbols, region, recognition) {
   const { list, sampled } = functionRows(program, symbols, region);
   const records = Array.isArray(recognition?.records) ? recognition.records : [];
-  const facts = structuralFacts(list, program, symbols, region);
   let state = new Uint32Array(TOP);
   if (typeof region?.vmAddr === 'bigint' && typeof region.size === 'bigint') {
     readRegion(state, region);
@@ -430,8 +529,8 @@ export function autoNotable(program, symbols, region, recognition) {
   }
   state[7] |= (sampled ? 2 : 0) | (recognition ? 4 : 0) |
     (recognition?.complete === true ? 8 : recognition?.complete === false ? 16 : 0);
-  state = recognitionBatch(state, records);
-  state = topBatch(state, facts);
+  const { facts, state: structural } = structuralFacts(list, program, symbols, region, state);
+  state = recognitionBatch(structural, records);
   if (!records.length && !facts.length) state = summaryBatch(8, state);
   const scores = new Float64Array(state.buffer), addresses = new BigUint64Array(state.buffer);
   const out = [];

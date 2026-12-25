@@ -321,3 +321,44 @@ test('REG-AUTO-VA-ROWS: full-width callers, duplicate labels and cross-page caps
   assert.equal(getWasmCallCount('auto.summary.20')-before,5);
   assert.throws(()=>summaryBatch(20,new Uint32Array(4),1),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-SUMMARY-SPANS: stream long ranges, first-owner partial coverage and sparse winners across pages', async () => {
+  const { autoIndices } = await import('../js/analysis/auto-structure-wasm.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { ProgramIndex } = await import('../js/program.js');
+  const base = 0xff00000000000000n, words = 262161;
+  const second = base + BigInt(words * 4);
+  const funcs = BigUint64Array.from({ length: 8200 }, (_, i) => i ? second + BigInt((i - 1) * 16) : base);
+  const region = { vmAddr: base, size: funcs.at(-1) + 16n - base, exec: true };
+  const ends = new BigUint64Array(funcs.length);
+  ends[0] = second;
+  ends[1] = second + 15n;
+  const sym = new SymbolIndex({ funcs, funcEnds: ends, regions: [region] });
+  const scan = (vmAddr, kinds, kindsCovered = kinds.length) => ({ vmAddr, kinds, words: kinds.length, kindsCovered });
+  const callTo = BigUint64Array.from({ length: 24 }, (_, i) => funcs[[0, 1, 2, 8199][i % 4]]);
+  const raw = new ProgramIndex({ callTo, callFrom: new BigUint64Array(callTo.length), kindRegions: [
+    scan(base, Uint8Array.from({ length: words }, (_, i) => i % 28)),
+    scan(second, Uint8Array.of(6, 7, 14, 15), 2),
+    scan(second, Uint8Array.of(14, 15, 14, 15)),
+    scan(funcs[3], new Uint8Array(4 * (funcs.length - 3)).fill(11)),
+  ] }, sym, region);
+  const expected = notableFunctions(raw, sym, region);
+  const { program, symbols } = autoIndices(raw, sym);
+  const before = getWasmCallCount('auto.summary.21'), scalar = getWasmCallCount('auto_structure.33');
+  const result = autoNotable(program, symbols, region);
+  assert.deepEqual(result, expected);
+  assert.ok(result.some(r => r.addr === funcs[8199]));
+  assert.equal(result.find(r => r.addr === base).stats.total, words);
+  assert.equal(result.find(r => r.addr === second).stats.covered, false);
+  assert.equal(result.some(r => r.addr === funcs[2]), false);
+  assert.equal(getWasmCallCount('auto.summary.21') - before, 2);
+  assert.equal(getWasmCallCount('auto_structure.33'), scalar);
+  assert.throws(() => summaryBatch(21, new Uint32Array(778), 1), { code: 'AUTO_WASM_REQUIRED' });
+
+  const seen = [];
+  program.callCountOf = addr => { seen.push(addr); return 6; };
+  const small = { vmAddr: second, size: 48n };
+  const custom = autoNotable(program, symbols, small);
+  assert.deepEqual(seen, [second, funcs[3]]);
+  assert.equal(custom[0].called, 6);
+});

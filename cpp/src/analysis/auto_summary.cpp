@@ -1,3 +1,4 @@
+#include "auto_kind_counts.hpp"
 #include "analysis/auto_summary_text.hpp"
 #include "analysis/auto_summary_map.hpp"
 
@@ -342,6 +343,91 @@ bool notable(uint32_t* buf, unsigned size, unsigned count) {
   return true;
 }
 
+// REG-SUMMARY-SPANS (wasm-auto-summary.test.mjs). Retain the range plan,
+// partial counters and ranking in scratch. Each round requests only the
+// covered slices of the provider's kind columns, in function order.
+struct KindSpan {
+  uint64_t start;
+  uint32_t words, covered;
+};
+struct Counters {
+  uint32_t kinds[30], called, covered;
+};
+static_assert(sizeof(KindSpan)==16 && sizeof(Counters)==128 && sizeof(Range)==56);
+
+bool structural(uint32_t* buf, unsigned size, unsigned n, unsigned spans, unsigned resume) {
+  constexpr unsigned header=732;
+  if (!n || n>8192 || spans>65536 || resume>1 || size<=header+46*n+4*spans) return false;
+  auto& top=*reinterpret_cast<Top*>(buf);
+  const unsigned base=buf[728];
+  auto& first=buf[729];
+  auto& stop=buf[730];
+  if (top.ns>12 || top.nr>24 || base>UINT32_MAX-n) return false;
+  auto* rows=reinterpret_cast<Range*>(buf+header);
+  auto* stats=reinterpret_cast<Counters*>(rows+n);
+  const auto* regions=reinterpret_cast<const KindSpan*>(stats+n);
+  const auto* bytes=reinterpret_cast<const uint8_t*>(regions+spans);
+  const unsigned capacity=4*(size-header-46*n-4*spans);
+  if (!resume) {
+    first=0;
+    __builtin_memset(stats,0,sizeof(Counters)*n);
+    for (unsigned i=0;i<n;++i) stats[i].called=rows[i].valid;
+    if (!ranges(buf+header,14*n,n)) return false;
+    for (unsigned i=0;i<n;++i) {
+      auto& r=rows[i];
+      // Reuse bound, next and region for the span ordinal, source offset,
+      // remaining length and current request length after resolving ends.
+      r.region.length=0;
+      r.region.start=0;
+      if (!r.valid) continue;
+      for (unsigned j=0;j<spans;++j) {
+        const auto& span=regions[j];
+        if (r.start<span.start || (r.start-span.start)/4>=span.words) continue;
+        // The first containing span owns the entire query, even if its
+        // coverage ends inside the function. Round an unaligned end up.
+        const uint64_t lo=(r.start-span.start)/4;
+        const uint64_t hi=(r.end-1-span.start)/4+1;
+        const unsigned limit=span.covered<span.words ? span.covered : span.words;
+        const uint64_t end=hi<limit ? hi : limit;
+        stats[i].covered=hi<=limit;
+        r.bound=j;
+        r.next=lo;
+        if (lo<end) r.region.start=end-lo;
+        break;
+      }
+    }
+  } else {
+    if (stop>n || first>=stop) return false;
+    unsigned used=0;
+    for (unsigned i=first;i<stop;++i) {
+      auto& r=rows[i];
+      const auto take=r.region.length;
+      if (take>capacity-used || take>r.region.start) return false;
+      auto& s=stats[i];
+      analysis::addKindCounts(s.kinds,bytes+used,static_cast<unsigned>(take));
+      used+=take;
+      r.next+=take;
+      r.region.start-=take;
+      if (r.region.start) {
+        if (i+1!=stop || !take) return false;
+        break;
+      }
+      top.add({r.start,0,base+i,(r.flags&16) ? 4u : 0u,s.kinds[27],s.called,
+               s.kinds[28],s.kinds[14],s.kinds[15],s.kinds[16]});
+      first=i+1;
+    }
+  }
+  unsigned left=capacity;
+  stop=first;
+  while (stop<n && left) {
+    auto& request=rows[stop++].region;
+    request.length=request.start<left ? request.start : left;
+    left-=request.length;
+  }
+  if (first==n) top.merge();
+  return true;
+}
+
 // Recognition provides neither structural counters nor reasons. Keep its
 // three columns compact and reconstruct the source ordinal from the window
 // offset. Share the same insertion, truncation and merge policy as Facts.
@@ -437,7 +523,7 @@ extern "C" HEX_WASM_EXPORT("hex_auto_summary")
 int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
                          uint32_t count, uint32_t base, uint32_t mode) {
   const auto addr = reinterpret_cast<uintptr_t>(buf);
-  if (!addr || (addr & 7) || !bytes || (bytes & 3) || bytes > 1024 * 1024) return -1;
+  if (!addr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==21 ? 4u : 1u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
   const auto start = reinterpret_cast<uintptr_t>(arena->base());
@@ -467,6 +553,7 @@ int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
     case 18: ok = recognized_top(buf,size,count,base); break;
     case 19: ok = symbol_names(buf,size,count,base,mode); break;
     case 20: ok = address_rows(buf,size,count,base); break;
+    case 21: ok = structural(buf,size,count,base,mode); break;
     case 17:
       if (count==size-1) {
         unsigned kept=0;
