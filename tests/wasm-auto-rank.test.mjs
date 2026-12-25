@@ -764,3 +764,11 @@ test('REG-AUTO-RANK-REGION unsorted symbols and owners use the same half-open 64
   assert.deepEqual(read(lo,15n).ownerNames,['Wallet4']);
   assert.throws(()=>mode('js',()=>read(lo,16n)),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-REGION-WIDE: a custom region wider than one u64 window admits all of its addresses',()=>{
+  const top=1n<<64n;
+  const addrs=[2n*top+4n,1n,top,2n*top+3n,2n,top,top-1n];
+  const symbols={symbolCount:addrs.length,addrs,names:addrs.map((_,i)=>'Field'+i)};
+  const ctx=prepareRankContext({symbols,autoWasm:true,region:{vmAddr:2n,size:2n*top+2n}});
+  assert.deepEqual(ctx.names.map(n=>n.name),['Field2','Field3','Field4','Field5','Field6']);
+});

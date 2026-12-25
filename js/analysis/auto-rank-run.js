@@ -1,6 +1,7 @@
 // @ts-check
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { GOALS, bindAutoGoal, isAutoGoal } from '../goals.js';
+import { sortedWords } from './auto-structure-wasm.js';
 import { automaticWindows, referenceSpans } from './auto-rank-bounds.js';
 import { automaticLookups } from './auto-rank-lookup.js';
 import { autoVendorBatch } from '../vendors.js';
@@ -106,20 +107,42 @@ export function autoClassOwners(source, parseAddress) {
 function rankRegion(rows, lo, hi, parse) {
   if (lo==null || !rows.length) return rows;
   const max=0xffffffffffffffffn;
+  const wide=hi-lo>max+1n;
   const origin=hi>max+1n ? lo : 0n;
-  const last=hi-origin-1n;
   const result=[];
   for (let first=0;first<rows.length;first+=32768) {
     const count=Math.min(32768,rows.length-first);
     const ids=new Uint32Array(count), addresses=new BigUint64Array(count);
-    let n=0;
-    for (let i=0;i<count;++i) {
-      const addr=parse(rows[first+i].addr);
-      if (addr==null) continue;
-      const va=addr-origin;
-      if (va<0n || va>max) continue;
-      ids[n]=first+i;
-      addresses[n++]=va;
+    let n=0,left=lo-origin,last=hi-origin-1n;
+    if (wide) {
+      // REG-REGION-WIDE. For providers spanning more than 2^64 bytes,
+      // native lexicographic ordering gives compact, non-aliasing IDs.
+      // Equal-length hexadecimal keys have the same order as unsigned
+      // addresses. Prefix the digit count to compare different lengths.
+      const encode=va=>{
+        const digits=va.toString(16);
+        return digits.length.toString().padStart(10,'0')+digits;
+      };
+      const keys=[encode(lo),encode(hi)];
+      for (let i=0;i<count;++i) {
+        const addr=parse(rows[first+i].addr);
+        if (addr==null) continue;
+        ids[n++]=first+i;
+        keys.push(encode(addr));
+      }
+      const order=new Map(sortedWords(keys,true).map((key,i)=>[key,BigInt(i)]));
+      left=order.get(keys[0]);
+      last=order.get(keys[1])-1n;
+      for (let i=0;i<n;++i) addresses[i]=order.get(keys[i+2]);
+    } else {
+      for (let i=0;i<count;++i) {
+        const addr=parse(rows[first+i].addr);
+        if (addr==null) continue;
+        const va=addr-origin;
+        if (va<0n || va>max) continue;
+        ids[n]=first+i;
+        addresses[n++]=va;
+      }
     }
     const bands=hi===lo ? 0 : 1;
     const bytes=8+16*(bands+n);
@@ -128,8 +151,8 @@ function rankRegion(rows, lo, hi, parse) {
       const values=new BigUint64Array(buffer,ptr,bytes/8);
       values[0]=0n;
       if (bands) {
-        values[1]=lo-origin;
-        values[2]=last>max ? max : last;
+        values[1]=left;
+        values[2]=last;
       }
       values.set(addresses.subarray(0,n),1+2*bands);
       if (run(ptr,bytes,14,n,bands,0)!==0 || words[1]>n) return null;
