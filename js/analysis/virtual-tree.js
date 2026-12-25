@@ -44,16 +44,18 @@ class LazyFolderMap extends Map {
       this._isBigIntKeyed = true;
     }
   }
-  _readAuto(keys, normalize) {
+  _readAuto(keys, normalize, unified, snapshot) {
     const values = [];
     for (let base = 0; base < keys.length; base += 8192) {
-      const group = keys.slice(base, base + 8192);
-      const refs = this._lazySource?._readAuto?.(group, normalize);
-      for (let i = 0; i < group.length; ++i) {
-        const key = group[i];
-        if (!refs || super.has(key) || this._deleted?.has(key)) values.push(this.get(key));
+      const end = Math.min(keys.length, base + 8192);
+      const cached = this._lazySource && this._lazySource === unified && snapshot;
+      const refs = !cached && this._lazySource?._readAuto?.(keys.slice(base, end), normalize);
+      for (let i = base; i < end; ++i) {
+        const key = keys[i];
+        if ((!refs && !cached) || super.has(key) || this._deleted?.has(key)) values.push(this.get(key));
         else {
-          const id = refs[i] && this._lazyResolver(refs[i]);
+          const ref = cached ? cached.get(key) : refs[i - base];
+          const id = ref && this._lazyResolver(ref);
           values.push(id ?? (this._unclassifiedAddrs && binarySearchBigInt(this._unclassifiedAddrs, key)
             ? this._unclassifiedId : undefined));
         }
@@ -1088,6 +1090,14 @@ function ensureChildSegmentIdx(state, pIdx, seg, isLeaf, leafKind, source, confi
     state.truncated = true;
     return -1;
   }
+  const kind = isLeaf ? leafKind : (leafKind === 'role' ? 'role' : 'namespace');
+  return appendFolder(state, pIdx, seg, kind, source, confidence, childKey);
+}
+
+// Project the selected child into the public Map and its string ID space.
+function appendFolder(state, pIdx, seg, kind, source, confidence, childKey = seg) {
+  const { nodes, allNodes, allParents, childMaps, firstSeg, firstIdx } = state;
+  const cMap = childMaps[pIdx];
   const parentNode = allNodes[pIdx];
   const basePath = parentNode.fullPath ? `${parentNode.fullPath}/${seg}` : seg;
   let nextId = basePath;
@@ -1095,18 +1105,15 @@ function ensureChildSegmentIdx(state, pIdx, seg, isLeaf, leafKind, source, confi
     state.hasSlashSeg = true;
   }
   const isReservedCollision = nextId === ROOT_ID
-    || (nextId === UNCLASSIFIED_ID && leafKind !== 'unclassified');
+    || (nextId === UNCLASSIFIED_ID && kind !== 'unclassified');
   if (isReservedCollision || ((state.hasSlashSeg || state.hasIdCollision) && nodes.has(nextId))) {
     state.hasIdCollision = true;
     let suffix = 1;
     while (nodes.has(`${basePath}#${suffix}`)) suffix++;
     nextId = `${basePath}#${suffix}`;
   }
-  const kind = isLeaf
-    ? leafKind
-    : (leafKind === 'role' ? 'role' : 'namespace');
   const nextNode = new FolderNode(nextId, parentNode.id, kind, seg, basePath, source, confidence);
-  cIdx = allNodes.length;
+  const cIdx = allNodes.length;
   allNodes.push(nextNode);
   allParents.push(parentNode);
   childMaps.push(undefined);
@@ -1624,6 +1631,8 @@ export function buildVirtualFolderTree(opts = {}) {
     }
   };
 
+  const hierarchy = { state: treeState, maxDepth, preSplit: cppPreSplitByClass, append: appendFolder };
+
   // --- Tier 1: Metadata-backed placement ---
   // Precedence: unifiedMetadata is canonical; cxxRtti / objcSwift are fallbacks only when unifiedMetadata is absent.
   let searchMethodsByFn = null;
@@ -1765,8 +1774,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
     let autoResolver;
     if (auto) {
-      autoResolver = auto.bindFolders(methodsByFn,
-        [null, resolveCppClassFolderNode, resolveObjcClassFolderNode, resolveSwiftClassFolderNode],
+      autoResolver = auto.bindFolders(methodsByFn, hierarchy,
         (fnVa, id, shared, owners) => {
           noteMetadataAddress(fnVa);
           if (id) {
@@ -1954,7 +1962,7 @@ export function buildVirtualFolderTree(opts = {}) {
         };
         let autoResolver;
         if (auto) {
-          autoResolver = auto.bindFolders(byFn, [null, resolveCppClassFolderNode], (fnVa, id, shared, owners) => {
+          autoResolver = auto.bindFolders(byFn, hierarchy, (fnVa, id, shared, owners) => {
             noteMetadataAddress(fnVa);
             if (id) {
               nodes.get(id).functionAddrs.push(fnVa);
@@ -2633,7 +2641,12 @@ export function buildVirtualFolderTree(opts = {}) {
   if (auto) auto.finish(allNodes, allParents, preSortedUnclassNode);
   else finalizeTreeNodes(allNodes, allParents, preSortedUnclassNode);
 
-  if (tier1Count > 0) {
+  const summary = auto?.treeSummary(tier1Count, tier2Count, tier3Count, tier4Count,
+    nodes.size, treeState.truncated, inputPartial);
+  if (summary) {
+    rootNode.source = summary.source;
+    rootNode.confidence = summary.confidence;
+  } else if (tier1Count > 0) {
     rootNode.source = 'cxx-rtti';
     rootNode.confidence = 'high';
   } else if (tier2Count > 0) {
@@ -2644,10 +2657,10 @@ export function buildVirtualFolderTree(opts = {}) {
     rootNode.confidence = 'medium';
   }
 
-  const totalFunctions = tier1Count + tier2Count + tier3Count + tier4Count;
-  const totalFolders = Math.max(0, nodes.size - 1);
+  const totalFunctions = summary?.functions ?? (tier1Count + tier2Count + tier3Count + tier4Count);
+  const totalFolders = summary?.folders ?? Math.max(0, nodes.size - 1);
   const truncated = treeState.truncated;
-  const completeness = (truncated || inputPartial) ? 'partial' : 'complete';
+  const completeness = summary?.completeness ?? ((truncated || inputPartial) ? 'partial' : 'complete');
 
   const t1 = typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()

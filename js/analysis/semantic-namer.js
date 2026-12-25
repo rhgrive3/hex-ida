@@ -647,6 +647,20 @@ function normalizeFuncMap(input, valueTransform, allowDirectBigIntMap = false) {
   return out;
 }
 
+// A native evidence batch consumes its input immediately. Keep ordinary
+// BigInt Maps intact. Mixed keys still require conversion and last-write
+// precedence (including 1n and "1" referring to the same function).
+function nativeEvidenceInput(input) {
+  if (input instanceof Map && Object.getPrototypeOf(input) === Map.prototype) {
+    let direct = true;
+    for (const key of input.keys()) {
+      if (typeof key !== 'bigint' || key < 0n) { direct = false; break; }
+    }
+    if (direct) return input;
+  }
+  return normalizeFuncMap(input, v => v ?? []);
+}
+
 function normalizeFilteredXrefMap(rawXrefs, unifiedMethods, rttiByFunc) {
   const out = new Map();
   if (!rawXrefs || typeof rawXrefs !== 'object') return out;
@@ -926,10 +940,11 @@ function ingestCryptoHints(cryptoHints, native = null) {
     return null;
   });
 
+  if (native) return native.evidenceLists(normalized, false, true);
   for (const [va, list] of normalized.entries()) {
     for (let i = 0; i < list.length; i += 1) addType(va, list[i]);
   }
-  return native ? native.evidenceLists(byFunc, false, true) : byFunc;
+  return byFunc;
 }
 
 /**
@@ -1411,11 +1426,6 @@ export function buildSemanticNames(opts = {}) {
   const unifiedMetadata = o.unifiedMetadata && typeof o.unifiedMetadata === 'object' ? o.unifiedMetadata : null;
   const cxxRtti = o.cxxRtti && typeof o.cxxRtti === 'object' ? o.cxxRtti : null;
   const xrefLinks = o.xrefLinks && typeof o.xrefLinks === 'object' ? o.xrefLinks : null;
-  const textVaBig = toBigIntOrNull(o.textVa) ?? 0n;
-  const maxFunctions = (typeof o.maxFunctions === 'number' && Number.isFinite(o.maxFunctions) && o.maxFunctions > 0)
-    ? Math.floor(o.maxFunctions)
-    : DEFAULT_MAX_FUNCTIONS;
-
   // 1. Normalize ownership metadata maps first (zero-copy when already Map<bigint, ...>).
   const unifiedMethods = isFastBigIntMap(unifiedMetadata?.methodsByFn)
     ? unifiedMetadata.methodsByFn
@@ -1449,9 +1459,9 @@ export function buildSemanticNames(opts = {}) {
     throw Object.assign(new Error('自動解析に必要な WASM 処理がありません（semantic names）'), { code: 'AUTO_WASM_REQUIRED' });
   const intervals = !hasRmwInput ? [] : native && o.functions?.[Symbol.for('hex.normalizedFunctions')]
     ? o.functions : normalizeFunctionsToIntervals(o.functions, native);
-  const stringsMap = native ? native.evidenceLists(normalizeFuncMap(o.stringsByFunc, v => v ?? []))
+  const stringsMap = native ? native.evidenceLists(nativeEvidenceInput(o.stringsByFunc))
     : normalizeFuncMap(o.stringsByFunc, normalizeStringItems);
-  const apisMap = native ? native.evidenceLists(normalizeFuncMap(o.apisByFunc, v => v ?? []), true)
+  const apisMap = native ? native.evidenceLists(nativeEvidenceInput(o.apisByFunc), true)
     : normalizeFuncMap(o.apisByFunc, normalizeApiItems);
   const cryptoHintMap = ingestCryptoHints(o.cryptoHints, native);
   const EMPTY_EVIDENCE = Object.freeze({
@@ -1486,6 +1496,11 @@ export function buildSemanticNames(opts = {}) {
       },
     });
   }
+  const textVaBig = toBigIntOrNull(o.textVa) ?? 0n;
+  const maxFunctions = (typeof o.maxFunctions === 'number' && Number.isFinite(o.maxFunctions) && o.maxFunctions > 0)
+    ? Math.floor(o.maxFunctions)
+    : DEFAULT_MAX_FUNCTIONS;
+
   const xrefByFunc = normalizeFilteredXrefMap(xrefLinks?.byFunction ?? null, unifiedMethods, rttiByFunc);
 
   const rmwByFunc = new Map();

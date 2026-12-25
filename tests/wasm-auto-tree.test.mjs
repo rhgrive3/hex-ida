@@ -526,3 +526,72 @@ test('REG-TREE-RESIDENT: individually valid text records cannot overrun a combin
   assert.equal(getWasmCallCount('auto_tree.1') - before, 2);
   assert.throws(() => autoTree.split('X'.repeat(700000), 32), { code: 'AUTO_WASM_REQUIRED' });
 });
+
+test('REG-TREE-PATHS: plan nested, promoted, reserved and colliding paths in one batch', () => {
+  const labels = ['A/B', 'A::B', 'A', 'Unclassified', 'root', ...Array.from({ length: 1000 }, (_, i) => 'N::C' + i)];
+  const byFunction = new Map(labels.map((name, i) => [base + BigInt(i), { primaryOwner: name }]));
+  const before = getWasmCallCount('auto_tree.35'), splits = getWasmCallCount('auto_tree.1');
+  const result = checkTree({ cxxRtti: { byFunction } });
+  assert.equal(result.nodes.get('A').kind, 'class');
+  assert.equal(result.nodes.get('A/B#1').parentId, 'A');
+  assert.equal(getWasmCallCount('auto_tree.35') - before, 1);
+  assert.ok(getWasmCallCount('auto_tree.1') - splits < 10);
+  checkTree({ cxxRtti: { byFunction }, maxNodes: 6 });
+});
+
+test('REG-TREE-SUBJECT: join evidence with the API separator, retain subject and sibling precedence', () => {
+  const stringsByFunc = new Map([[base, ['ne']], [base + 1n, ['player_HP', 'save']], [base + 2n, ['coin']]]);
+  const apisByFunc = new Map([[base + 2n, ['ne']], [base + 3n, ['saveValue']]]);
+  const byFunction = new Map([[base + 1n, { primaryOwner: 'Game::Hero' }], [base + 4n, { primaryOwner: 'Game::Hero' }]]);
+  const before = getWasmCallCount('auto_tree.33');
+  checkNames({ stringsByFunc, apisByFunc, cxxRtti: { byFunction } });
+  assert.equal(getWasmCallCount('auto_tree.33') - before, 1);
+});
+
+test('REG-TREE-GROUPS: normalize shared owner lists together without leaking labels between rows', () => {
+  const rows = Array.from({ length: 2048 }, (_, i) =>
+    ({ primaryOwner: ' A ', sharedOwners: [' A', 'B', 'A ', ' ', String(i)] }));
+  const native = autoTree.unified(), before = getWasmCallCount('auto_tree.34');
+  const refs = native.references(rows);
+  assert.deepEqual(refs[0].sharedOwners, ['0', 'A', 'B']);
+  assert.deepEqual(refs.at(-1).sharedOwners, ['2047', 'A', 'B']);
+  assert.equal(getWasmCallCount('auto_tree.34') - before, 1);
+});
+
+test('REG-TREE-GROUPS: reject forged dictionary, rank and hierarchy spans', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 64);
+    data.fill(0);
+    data[0] = 1;
+    assert.equal(ex.hex_auto_tree(ptr, 256, 33, 1, 3, 3), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 34, 1, 0, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 34, 1, 1, 0), 0);
+    data.set([1, 3, 0, 0, 5, 1, 3]);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 35, 1, 2, 0), -1);
+    data[5] = 0;
+    assert.equal(ex.hex_auto_tree(ptr, 44, 35, 1, 2, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 48, 35, 1, 2, 0), 0);
+    assert.equal(ex.hex_auto_tree(ptr, 44, 36, 1, 0, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-SNAPSHOT: read a lazy RTTI projection once per build, honoring subsequent overrides', () => {
+  const byFunction = new Map([[base, { primaryOwner: ' A ', slotIndex: 2 }],
+    [base + 1n, { primaryOwner: 'B', slotIndex: 3 }]]);
+  byFunction._forEachPrimaryDetailed = visit => {
+    for (const [va, ref] of byFunction) visit(va, ref.primaryOwner, 0n, ref.slotIndex, false, [], false);
+  };
+  const cxxRtti = { byFunction };
+  const unifiedMetadata = normalizeUnifiedMetadata({ ...wasm, cxxRtti });
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata, cxxRtti });
+  const data = { ...wasm, unifiedMetadata, cxxRtti, virtualTree };
+  const before = getWasmCallCount('auto_tree.14');
+  const initial = buildSemanticNames(data);
+  assert.equal(initial.byFunction.get(base).folderPath, 'A');
+  assert.equal(getWasmCallCount('auto_tree.14') - before, 1);
+  unifiedMetadata.methodsByFn.set(base, { language: 'cpp', className: 'B', slotIndex: 8 });
+  const changed = buildSemanticNames(data).byFunction.get(base);
+  assert.equal(changed.folderPath, 'B');
+  assert.equal(changed.slotIndex, 8);
+});
