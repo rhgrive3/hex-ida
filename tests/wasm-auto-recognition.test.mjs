@@ -320,3 +320,18 @@ test('REG-RECOGNITION-PLAN: sparse ownership, fractional lookups and late strong
   assert.deepEqual(coarse(fp,page,1.5),{records:[weak],truncated:true});
   assert.ok(getWasmCallCount('auto_knowledge')>before);
 });
+
+test('REG-SYMBOL-PALETTE: native decisions retain separate owner metadata and mutable evidence',async()=>{
+  const {recognizeSymbols}=await import('../js/recognition/classifier.js');
+  const rows=['_swift_call','_swift_call','j_a','A::method_1','A::method_1'].map((name,i)=>({
+    name,address:BigInt(i),windowEnd:BigInt(i+4),ownerCount:i%2,objc:{class:'Owner'},
+  }));
+  const results=recognizeSymbols(rows,()=>true);
+  const runtime=results.filter(r=>r.classification==='RUNTIME');
+  assert.deepEqual(runtime.map(r=>r.fingerprint.objc.class),[null,'Owner']);
+  runtime[0].evidence.push('changed');
+  assert.deepEqual(runtime[1].evidence,['runtime-symbol-name']);
+  assert.deepEqual(results[0].evidence,['custom-objc-type','custom-swift-type','not-known-vendor']);
+  assert.throws(()=>recognizeSymbols([{address:1n,windowEnd:2n**64n+7n}],()=>true),
+    {code:'AUTO_WASM_REQUIRED'});
+});

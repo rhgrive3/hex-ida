@@ -156,12 +156,19 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
   // with authoritative metadata occupy a digest slot. A repeated name
   // without an owner must not inherit the preceding symbol's digest.
   const bool sparse = classify && (n >> 31);
-  if (sparse) n &= 0x7fffffffu;
+  // REG-SYMBOL-PALETTE (wasm-auto-recognition.test.mjs). The only
+  // independent inputs after name matching are two metadata bits. Share
+  // one decision per (class, metadata) pair, including the evidence ID.
+  // In particular a runtime name can still have a unique ObjC owner.
+  const bool palette = sparse && (n & 0x40000000u);
+  if (sparse) n &= 0x3fffffffu;
   unsigned digest = 0;
-  const unsigned stride = classify ? 5 : 3;
+  const unsigned stride = classify && !palette ? 5 : 3;
+  constexpr unsigned decisions=4*(Unknown+1);
+  const unsigned extra=palette ? decisions*sizeof(Row) : 0;
   const auto addr = reinterpret_cast<uintptr_t>(data);
   if (!addr || (addr & 7u) || !n || n > 8192 || bytes > 2097152u ||
-      (bytes & 1u) || n*stride*8 > bytes) return HEX_ERR_INVALID_ARG;
+      (bytes & 1u) || n*stride*8 + extra > bytes) return HEX_ERR_INVALID_ARG;
 #if defined(HEX_UNIFIED_WASM)
   const auto* arena = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(arena->base());
@@ -169,8 +176,10 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
 #elif defined(__wasm__)
   if (uint64_t(addr) + bytes > uint64_t(__builtin_wasm_memory_size(0)) * 65536u) return HEX_ERR_INVALID_ARG;
 #endif
-  const auto* p = reinterpret_cast<const uint16_t*>(data + stride*n);
-  unsigned remaining = (bytes - n*stride*8)/2;
+  auto* table = reinterpret_cast<Row*>(data + stride*n);
+  auto* p = reinterpret_cast<const uint16_t*>(reinterpret_cast<uint8_t*>(table)+extra);
+  unsigned remaining = (bytes - n*stride*8 - extra)/2;
+  uint32_t seen = 0;
   for (unsigned i=0; i<n; ++i) {
     auto* r = data+stride*i;
     const unsigned len = unsigned(r[2]);
@@ -193,9 +202,20 @@ HexStatus symbol_windows(uint64_t* data, uint32_t bytes, uint32_t n, bool classi
       if (sparse && (flags & (Objc|Swift))) r[1] |= uint64_t(++digest)<<32;
       Row decision{flags,len,0,0};
       recognize(decision,{p,len});
-      r[2] = (uint64_t(flags)<<32) | decision.flags;
-      __builtin_memcpy(r+3, &decision.confidence, sizeof(double));
-      __builtin_memcpy(r+4, &decision.score, sizeof(double));
+      if (palette) {
+        const unsigned metadata=flags&(Objc|Swift);
+        const unsigned index=4*decision.flags+metadata;
+        if (!(seen & (1u<<index))) {
+          seen |= 1u<<index;
+          decision.name_length=decision.flags==Generated ? 4u : decision.flags==Runtime ? 5u : metadata;
+          table[index]=decision;
+        }
+        r[2]=(uint64_t(metadata&Objc)<<32) | index;
+      } else {
+        r[2] = (uint64_t(flags)<<32) | decision.flags;
+        __builtin_memcpy(r+3, &decision.confidence, sizeof(double));
+        __builtin_memcpy(r+4, &decision.score, sizeof(double));
+      }
     }
     remaining -= len;
     p += len;

@@ -349,87 +349,102 @@ export function recognizeSymbols(rows, isCurrent) {
   return result;
 }
 
+// Native evidence IDs. Copy the selected list for each public record.
+const symbolEvidence = [
+  ['not-known-vendor'], ['custom-objc-type','not-known-vendor'],
+  ['custom-swift-type','not-known-vendor'], ['custom-objc-type','custom-swift-type','not-known-vendor'],
+  ['compiler-generated-name'], ['runtime-symbol-name'],
+];
+
 function symbolBatches(rows, classify, isCurrent, scores) {
-  const stride = classify ? 5 : 3;
   const domain = classify ? 'auto_recognize_symbols' : 'auto_symbol_windows';
   const operation = classify ? 'hex_auto_recognize_symbols' : 'hex_auto_symbol_windows';
+  const paletteSize = classify ? 28 * 24 : 0;
   for (let start = 0; start < rows.length;) {
     if (!isCurrent()) return false;
-    let end = start, bytes = 0;
-    while (end < rows.length && end-start < 8192) {
-      const name = rows[end].name;
+    // Snapshot provider properties before borrowing shared memory. Names
+    // are immutable, so write their UTF-16 units directly into the lease.
+    const inputs = [];
+    let bytes = paletteSize;
+    while (start + inputs.length < rows.length && inputs.length < 8192) {
+      const row = rows[start + inputs.length];
+      const name = row.name || null;
       if (name && typeof name !== 'string') autoWasmRequired(domain,operation);
-      const width = stride*8 + 2*(name?.length || 0);
+      const width = 24 + 2*(name?.length || 0);
       if (bytes + width > 2097152) break;
+      const owners = row.ownerCount ?? 0;
+      const address = canonicalFingerprintAddress(row.address);
+      const end = canonicalFingerprintAddress(row.windowEnd ?? 0n);
+      // REG-SYMBOL-PALETTE / REG-SYMBOL-STREAM: 2**64+7 must not
+      // become end 7, nor may 2**32+1 owners become a unique owner.
+      if (address == null || address < 0n || address > 0xffffffffffffffffn ||
+          end < 0n || end > 0xffffffffffffffffn ||
+          !Number.isInteger(owners) || owners < 0 || owners > 0xffffffff) autoWasmRequired(domain,operation);
+      inputs.push({address,end,name,owners,objc:classify ? row.objc : null});
       bytes += width;
-      ++end;
     }
-    const n = end-start;
+    const n = inputs.length;
     if (!n) autoWasmRequired(domain,operation);
-    const data = new ArrayBuffer(bytes);
-    const header = new BigUint64Array(data,0,stride*n);
-    const words = new Uint32Array(data,0,2*stride*n);
-    const text = new Uint16Array(data,stride*8*n);
-    let pos = 0;
-    for (let i=0; i<n; ++i) {
-      const { address, windowEnd, name, ownerCount } = rows[start+i];
-      const at = stride*i;
-      header[at] = BigInt(address);
-      header[at+1] = BigInt(windowEnd ?? 0);
-      words[2*at+4] = name?.length ?? 0;
-      // REG-SYMBOL-STREAM: 2**32+1 owners must not narrow to one
-      // authoritative IMP owner (wasm-auto-recognition.test.mjs).
-      const owners = ownerCount ?? 0;
-      if (!Number.isInteger(owners) || owners < 0 || owners > 0xffffffff) autoWasmRequired(domain,operation);
-      words[2*at+5] = owners;
-      if (name) for (let j=0; j<name.length; ++j) text[pos++] = name.charCodeAt(j);
-    }
+    const metadata = [];
     requireAutoBatch(domain,operation,bytes,(run,buffer,ptr) => {
-      new Uint8Array(buffer,ptr,bytes).set(new Uint8Array(data));
-      if (run(ptr,bytes,classify ? n | 0x80000000 : n) !== 0) return null;
-      header.set(new BigUint64Array(buffer,ptr,stride*n));
+      const header = new BigUint64Array(buffer,ptr,3*n);
+      const words = new Uint32Array(buffer,ptr,6*n+paletteSize/4);
+      const textStart = 24*n+paletteSize;
+      const text = new Uint16Array(buffer,ptr+textStart,(bytes-textStart)/2);
+      let pos = 0;
+      for (let i=0; i<n; ++i) {
+        const {address,end,name,owners} = inputs[i];
+        header[3*i] = address;
+        header[3*i+1] = end;
+        words[6*i+4] = name?.length ?? 0;
+        words[6*i+5] = owners;
+        if (name) for (let j=0; j<name.length; ++j) text[pos++] = name.charCodeAt(j);
+      }
+      if (run(ptr,bytes,classify ? n | 0xc0000000 : n) !== 0) return null;
+      const numbers = new Float64Array(buffer,ptr+24*n,paletteSize/8);
+      for (let i=0; i<n; ++i) {
+        const {address,name,objc} = inputs[i];
+        const size = Number(header[3*i]);
+        const length = words[6*i+2];
+        const swift = length ? {typeDescriptor:name.slice(0,length)} : null;
+        if (!classify) {
+          inputs[i] = {size,swift,unique:!!header[3*i+2]};
+          continue;
+        }
+        const index = words[6*i+4];
+        if (index >= 28) return null;
+        const classification = FUNCTION_CLASSES[words[6*(n+index)]];
+        const reasons = symbolEvidence[words[6*(n+index)+1]];
+        const confidence = numbers[3*index+1], score = numbers[3*index+2];
+        if (!classification || !reasons || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
+        scores[start+i] = score;
+        const snapshot = {address,name,size,objc:words[6*i+5] ? objc : null,swift,hash:null};
+        const slot = words[6*i+3];
+        if (slot) metadata[slot-1] = snapshot;
+        const record = {address,name,originalName:name,score,classification,confidence,evidence:reasons.slice()};
+        symbolSnapshots.set(record,snapshot);
+        Object.defineProperty(record,'fingerprint',fingerprintProperty);
+        record.knowledge = null;
+        record.knowledgeConfidence = 0;
+        record.knowledgeSourceId = null;
+        inputs[i] = record;
+      }
       return true;
     });
-    const numbers = new Float64Array(data,0,stride*n);
-    const metadata = [];
-    for (let i=0; i<n; ++i) {
-      const at = stride*i;
-      const row = rows[start+i];
-      const size = Number(header[at]);
-      const length = words[2*at+2];
-      const swift = length ? {typeDescriptor:row.name.slice(0,length)} : null;
-      if (!classify) {
-        row.size = size;
-        if (swift) row.swift = swift;
-        if (!header[at+2] && row.objc?.class) row.objc = {};
-        delete row.windowEnd;
-        delete row.ownerCount;
-        continue;
-      }
-      const classification = FUNCTION_CLASSES[words[2*at+4]];
-      const flags = words[2*at+5];
-      const confidence = numbers[at+3], score = numbers[at+4];
-      const evidence = recognitionEvidence(classification,flags,false);
-      if (!evidence || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) {
-        autoWasmRequired(domain,operation);
-      }
-      scores[start+i] = score;
-      const address = canonicalFingerprintAddress(row.address);
-      const name = row.name || null;
-      const snapshot = {address,name,size,objc:flags & 1 ? row.objc : null,swift,hash:null};
-      const slot = words[2*at+3];
-      if (slot) metadata[slot-1] = snapshot;
-      const record = {address,name,originalName:name,score,classification,confidence,evidence};
-      symbolSnapshots.set(record,snapshot);
-      Object.defineProperty(record,'fingerprint',fingerprintProperty);
-      record.knowledge = null;
-      record.knowledgeConfidence = 0;
-      record.knowledgeSourceId = null;
-      rows[start+i] = record;
-    }
     const hashes = symbolHashes(metadata);
     for (let i=0; i<metadata.length; ++i) metadata[i].hash = hashes[i];
-    start = end;
+    for (let i=0; i<n; ++i) {
+      if (classify) rows[start+i] = inputs[i];
+      else {
+        const row = rows[start+i], {size,swift,unique} = inputs[i];
+        row.size = size;
+        if (swift) row.swift = swift;
+        if (!unique && row.objc?.class) row.objc = {};
+        delete row.windowEnd;
+        delete row.ownerCount;
+      }
+    }
+    start += n;
   }
   return isCurrent();
 }

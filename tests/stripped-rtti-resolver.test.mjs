@@ -398,3 +398,45 @@ it('REG-RTTI-PROJECTION: collision chains survive native rehash and retain origi
   assert.throws(()=>projectSlots(keys,base,base,base+36n),{code:'AUTO_WASM_REQUIRED'});
   assert.throws(()=>reindexSlots(oldKeys,oldHeads,keys,heads,3),{code:'AUTO_WASM_REQUIRED'});
 });
+
+it('REG-RTTI-SLOT-PLAN: native section and boundary decisions preserve unaligned and duplicate markers',()=>{
+  const base=0x8020000000000001n, table=base+128n;
+  const bytes=new Uint8Array(256), view=new DataView(bytes.buffer);
+  writeCString(bytes,0,'3Box');
+  view.setBigUint64(40,base,true);
+  for(let i=0;i<6;++i) view.setBigUint64(128+8*i,0x4000n+BigInt(i*4),true);
+  const options={
+    sections:[{va:base+240n,bytes:new Uint8Array(8)},{va:base,bytes:new Uint8Array(256)},{va:base,bytes}],
+    vtables:[
+      {va:table,entryCount:2,hasRtti:true,rttiVa:base+32n},
+      {rttiVa:table+8n}, {rttiVa:table+20n}, {rttiVa:table+32n},
+      {va:table+40n,hasRtti:true}, {va:table+40n,hasRtti:true},
+    ],
+    textLo:0x4000n,textHi:0x4100n,stripPac:false,
+  };
+  const before=getWasmCallCount('auto_rtti_slot_plan');
+  const expected=resolveStrippedCxxRtti(options);
+  const result=resolveStrippedCxxRtti({...options,autoWasm:true});
+  assert.deepEqual([...result.byFunction.keys()],[0x4000n,0x4004n,0x4008n]);
+  assert.deepEqual([...result.byFunction],[...expected.byFunction]);
+  assert.equal(getWasmCallCount('auto_rtti_slot_plan'),before+1);
+  assert.throws(()=>resolveStrippedCxxRtti({...options,autoWasm:true,
+    vtables:[...options.vtables,{rttiVa:(1n<<64n)+table+16n}]}),{code:'AUTO_WASM_REQUIRED'});
+});
+
+it('REG-RTTI-SLOT-PLAN: later pages can shorten relative32 scans without cutting guaranteed slots',async()=>{
+  const {planSlots}=await import('../js/analysis/cxx/auto-rtti-wasm.js');
+  const table=0x2000n;
+  const tables=new Array(196609);
+  tables[0]={va:table,hasRtti:true,rttiVa:0x1000n,entryCount:1,encoding:'relative32'};
+  tables[1]={...tables[0],encoding:'absolute'};
+  tables[2]={...tables[0],entryCount:10};
+  tables[3]={rttiVa:table+24n};
+  tables[196608]={rttiVa:table+12n};
+  const result=planSlots([],tables,v=>v.va,v=>v,Number,8,0,8,false,0n,new Set());
+  assert.equal(result[0].limit,3);
+  assert.equal(result[1].limit,3);
+  assert.equal(result[2].limit,8);
+  assert.equal(result[2].truncated,true);
+  assert.equal(result[2].minimum,8);
+});
