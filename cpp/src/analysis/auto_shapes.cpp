@@ -158,7 +158,35 @@ struct Shape {
 };
 static_assert(sizeof(Shape) == 36*8);
 bool idx(double v, unsigned n) { return v >= 0 && v <= n && v == __builtin_floor(v); }
-bool rate(Shape* r,unsigned n,unsigned m) {
+// REG-SHAPE-JOINS (wasm-auto-shapes.test.mjs). Two object identities
+// can share an offset. Keep the first evidence bucket, the last row of
+// each exact endpoint key and the original edge order independently.
+// Input: key, target, amount, role, offset token per row, then edge keys.
+// Scratch: up to 3*n+m key slots and n buckets, all 1-based references.
+bool join_keys(unsigned* p,unsigned n,unsigned m) {
+  auto* edges=p+5*n;
+  auto* keys=edges+m;
+  const unsigned bound=3*n+m;
+  auto* buckets=keys+bound;
+  __builtin_memset(keys,0,4*(bound+n));
+  for(unsigned i=0;i<n;++i) {
+    auto* row=p+5*i;
+    if(row[0]>=bound || row[1]>=bound || row[2]>=bound || row[3]>1 || row[4]>=n) return false;
+    keys[row[0]]=i+1;
+    if(!buckets[row[4]]) buckets[row[4]]=i+1;
+  }
+  for(unsigned i=0;i<n;++i) {
+    auto* row=p+5*i;
+    row[0]=keys[row[row[3]?2:1]];
+    row[1]=buckets[row[4]]-1;
+  }
+  for(unsigned i=0;i<m;++i) {
+    if(edges[i]>=bound) return false;
+    edges[i]=keys[edges[i]];
+  }
+  return true;
+}
+bool rate(Shape* r,unsigned n,unsigned m,bool project) {
   auto* edge = reinterpret_cast<double*>(r+n);
   const Shape empty{};
   unsigned end = 0;
@@ -270,6 +298,17 @@ bool rate(Shape* r,unsigned n,unsigned m) {
     s.inc=common ? common : (mask & 4) ? Self : None;
     s.clamp=common ? common : s.dec_cross ? Damage : None;
   }
+  // Reuse consumed measurements for one-based output positions.
+  if (project) {
+    unsigned drain=0,cooldown=0,self=0;
+    for (unsigned i=0;i<count;++i) {
+      auto& s=r[best[i]];
+      const auto mask=unsigned(s.rank);
+      s.cross=(mask&1) ? ++drain : 0;
+      s.dec_cross=(mask&2) ? ++cooldown : 0;
+      s.dec_call=(mask&4) ? ++self : 0;
+    }
+  }
   return true;
 }
 } // namespace
@@ -290,7 +329,9 @@ HexStatus hex_auto_shapes(void* ptr,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     return groups(static_cast<unsigned*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if ((cmd == 5 || cmd == 6) && n <= 4096 && bytes == n*sizeof(Fold)+m*sizeof(SiteEvent))
     return fold<SiteEvent>(static_cast<Fold*>(ptr),n,m,cmd==6) ? HEX_OK : HEX_ERR_INVALID_ARG;
-  if (cmd == 2 && n <= 29000 && bytes == n*sizeof(Shape)+m*16)
-    return rate(static_cast<Shape*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 7 && n <= 29000 && bytes == 4*(9*n+2*m))
+    return join_keys(static_cast<unsigned*>(ptr),n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if ((cmd == 2 || cmd == 8) && n <= 29000 && bytes == n*sizeof(Shape)+m*16)
+    return rate(static_cast<Shape*>(ptr),n,m,cmd==8) ? HEX_OK : HEX_ERR_INVALID_ARG;
   return HEX_ERR_INVALID_ARG;
 }

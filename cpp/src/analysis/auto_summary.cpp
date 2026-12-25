@@ -372,6 +372,35 @@ bool strings_for_functions(uint32_t* buf,unsigned size,unsigned n,unsigned base)
   buf[0]=count;
   return true;
 }
+// REG-AUTO-VA-ROWS (wasm-auto-summary.test.mjs). Do not collapse
+// addresses differing only above bit 31. Each page returns a 1-based
+// first row for every valid key, or just the surviving last occurrences.
+// Stable radix passes bound work even for adversarially clustered VAs.
+bool address_rows(uint32_t* buf,unsigned size,unsigned n,unsigned last) {
+  if (!n || n>32768 || size!=5*n || last>1) return false;
+  auto* keys=buf+n;
+  auto* order=keys+2*n;
+  auto* tmp=order+n;
+  unsigned used=0;
+  for (unsigned i=0;i<n;++i) if (buf[i]) order[used++]=i;
+  for (unsigned shift=0;shift<64;shift+=8) {
+    unsigned pos[256]={};
+    auto digit=[&](unsigned i) { return (keys[2*i+shift/32]>>(shift%32))&255; };
+    for (unsigned i=0;i<used;++i) ++pos[digit(order[i])];
+    unsigned start=0;
+    for (auto& p:pos) { const unsigned count=p; p=start; start+=count; }
+    for (unsigned i=0;i<used;++i) tmp[pos[digit(order[i])]++]=order[i];
+    auto* swap=tmp; tmp=order; order=swap;
+  }
+  for (unsigned i=0;i<used;) {
+    const unsigned first=order[i];
+    unsigned end=i+1;
+    while (end<used && keys[2*order[end]]==keys[2*first] &&
+           keys[2*order[end]+1]==keys[2*first+1]) ++end;
+    for (;i<end;++i) buf[order[i]]=last ? unsigned(i+1==end) : first+1;
+  }
+  return true;
+}
 bool string_users(uint32_t* buf,unsigned size,unsigned n,unsigned keys) {
   if (n>65536 || keys>n || size!=1+2*n+keys) return false;
   auto* counts=buf+1+2*n;
@@ -437,6 +466,7 @@ int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
     case 16: ok = mutation_sites(buf,size,count); break;
     case 18: ok = recognized_top(buf,size,count,base); break;
     case 19: ok = symbol_names(buf,size,count,base,mode); break;
+    case 20: ok = address_rows(buf,size,count,base); break;
     case 17:
       if (count==size-1) {
         unsigned kept=0;
