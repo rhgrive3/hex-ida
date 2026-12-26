@@ -8,6 +8,7 @@
 #include "decompiler/ida_pointers_common.hpp"
 #include "decompiler/ida_structure_common.hpp"
 #include "hex_ida_expr.hpp"
+#include "hex_ida_frame.hpp"
 #include "hex_type_system.hpp"
 using namespace hex_decomp;
 static std::string str(Str x) { return std::string(x.p, x.n); }
@@ -64,8 +65,14 @@ static void ptrs() {
     return str(rewrite_existing_ptr_derefs_in_line(a, str_c(code), ps, {}));
   };
   for (auto code :
-       {"return *(int32_t *)p < 0;", "return ((int32_t *)p)[1] >> 2;"})
+       {"return *(int32_t *)p < 0;", "return ((int32_t *)p)[1] >> 2;",
+        "if (*(int32_t *)p < 0)", "if (((int *)p)[i] < 0)"})
     assert(rewrite(code) == code);
+  // B7-001: plain char has target-dependent signedness.
+  ps.push(a, {str_c("ch"), str_c("char"), false, false});
+  for (auto code : {"if (*(signed char *)ch < 0)", "if (((int8_t *)ch)[i] < 0)"})
+    assert(rewrite(code) == code);
+  assert(rewrite("return *(char *)ch;") == "return *ch;");
   assert(rewrite("return *(uint32_t *)(q + 4);") == "return q[4];");
   assert(rewrite("return *(uint32_t *)((uint8_t *)q + 4);") == "return q[1];");
   assert(
@@ -91,6 +98,104 @@ static void ptrs() {
   assert(codes[2].eq_c(
       "foo((uintptr_t)buf + 8, (unsigned __int64)buf + 8, buf + 2);"));
 }
+// B7-002: reject duplicate cases after integer promotions, not just
+// matching digit strings. Exercise the same control pass as WASM.
+static void test_switch_case_values() {
+  auto convert = [](const char* first, const char* second) {
+    using namespace hex_style;
+    VolatileArena a;
+    StyleCtx ctx(a, HEX_STYLE_OPT_REEXECUTABLE, 100000u, 0u, 1u, 1);
+    AVec<StyleRec> body;
+    for (auto code : {first, "return 1;", second, "return 2;",
+                      "} else if (x == 2) {", "return 3;", "}"}) {
+      StyleRec r{};
+      r.code = str_c(code);
+      r.indent = code[0] == 'r' ? 2 : 1;
+      assert(body.push(a, r));
+    }
+    run_post_names_ctrl(ctx, {}, {}, body, {});
+    assert(!ctx.check_oom() && body.len);
+    std::string out;
+    for (uint32_t i = 0; i < body.len; ++i) out += str(body[i].code) + "\n";
+    return out;
+  };
+  for (auto second : {"} else if (x == 0xFFFFFFFFu) {",
+                      "} else if (x == 0xFFFFFFFFFFFFFFFFULL) {",
+                      "} else if (x == -1LL) {"}) {
+    auto code = convert("if (x == -1) {", second);
+    assert(code.find("switch") == std::string::npos);
+    assert(code.find("return 1;") != std::string::npos && code.find("return 2;") != std::string::npos);
+  }
+  assert(convert("if (x == 010) {", "} else if (x == 8) {").find("switch") == std::string::npos);
+  assert(convert("if (x == 0x1) {", "} else if (x == 1u) {").find("switch") == std::string::npos);
+  auto valid = convert("if (x == -1) {", "} else if (x == 0x7FFFFFFFu) {");
+  assert(valid.find("case -1:") != std::string::npos && valid.find("case 0x7FFFFFFF:") != std::string::npos);
+}
+
+// B7-003: use the public promotion API. x5 establishes a typed stack
+// region. Additional parentheses route x0 through the general matcher.
+static void test_frame_offset_grouping() {
+  auto promote = [](const char* offset) {
+    std::string text;
+    std::vector<HexFrameInRec> recs;
+    auto line = [&](const std::string& code, bool decl = false) {
+      HexFrameInRec r{};
+      r.code_off = text.size();
+      r.code_len = code.size();
+      r.indent = 1;
+      r.flags = decl ? HEX_FRAME_IN_IS_DECL : 0;
+      recs.push_back(r);
+      text += code;
+    };
+    line("uint8_t __hex_stack_frame[4096] = {0};", true);
+    line("uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));", true);
+    line("sp = sp - 32;");
+    line("*(uint32_t *)(uintptr_t)sp = 10;");
+    line("*(uint32_t *)((uintptr_t)(sp) + 4) = 20;");
+    line("x5 = *(uint32_t *)((uintptr_t)(sp) + (a << 2));");
+    line(std::string("x0 = *(uint32_t *)(((sp)) + ") + offset + ");");
+    line("sp = sp + 32;");
+    line("return (int32_t)x0;");
+    HexFrameRecEdit edits[16]{};
+    HexFrameNewDecl decls[8]{};
+    char buf[4096];
+    uint32_t n = 0, count = 0, len = 0, at = 0, left = 0;
+    HexFramePromoteArgs args{};
+    args.text_buf = text.data();
+    args.text_buf_len = text.size();
+    args.recs = recs.data();
+    args.rec_count = recs.size();
+    args.body_indent = 1;
+    args.out_edits = edits;
+    args.out_edits_cap = 16;
+    args.out_decls = decls;
+    args.out_decls_cap = 8;
+    args.out_str_buf = buf;
+    args.out_str_cap = sizeof(buf);
+    args.out_edit_count = &n;
+    args.out_decl_count = &count;
+    args.out_str_len = &len;
+    args.out_sp_at = &at;
+    args.out_sp_left = &left;
+    args.opt_flags = HEX_FRAME_OPT_REEXECUTABLE;
+    assert(hex_frame_promote(&args) > 0 && count && !left);
+    std::string out;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (edits[i].edit_flags & HEX_FRAME_EF_CODE)
+        out += std::string(buf + edits[i].str_off, edits[i].str_len) + "\n";
+    }
+    assert(out.find("x5 = stack_buf[a];") != std::string::npos);
+    return out;
+  };
+  for (auto offset : {"(8 * a - b)", "(a | b << 2)", "(a - b * 4)", "(8 * a / b)",
+                      "a << 2", "(8 * a - b) + 4", "((a | b) << 2)"}) {
+    const auto code = promote(offset);
+    assert(code.find("x0 = *(uint32_t *)") != std::string::npos);
+    assert(code.find(offset) != std::string::npos);
+  }
+  assert(promote("(8 * a)").find("x0 = stack_buf[a * 2];") != std::string::npos);
+}
+
 static void conds() {
   using namespace hex_struct;
   StructCtx ctx;
@@ -187,6 +292,8 @@ int main() {
   assert(is_stack_buf_store_only(str_c("local_sp_1a = 99;")));
   assert(hex_type_arena_init() == HEX_OK);
   ptrs();
+  test_switch_case_values();
+  test_frame_offset_grouping();
   conds();
   sm(true);
   sm(false);

@@ -85,6 +85,47 @@ static void init_arena(uint8_t* storage, size_t cap, hex::Arena& arena) {
   arena.init_fixed(storage, cap);
 }
 
+// B6-003/005/006: the signed NEG overflow domain is a singleton. Check
+// the actual printed expression against the exact 64-bit modular result
+// as a C constant expression, with overflow diagnostics promoted to errors.
+static void test_integer_grouping_and_literals() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  auto print = [&](CExpr* expr) {
+    const auto pr = print_c_expr(arena, expr);
+    assert(pr.ok && !pr.truncated);
+    return std::string(pr.text);
+  };
+  const CType u64 = CType::u(64u), i64 = CType::i(64u);
+  constexpr uint64_t high = UINT64_C(1) << 63;
+  std::string tu = "#include <stdint.h>\n";
+  for (uint64_t n : {high - 1u, high, UINT64_MAX}) {
+    const auto literal = print(b.make_const_int(n, u64, false, false));
+    assert(literal == std::to_string(n) + (n >= high ? "ULL" : ""));
+    tu += "_Static_assert(" + literal + " == " + std::to_string(n) + "ULL, \"decimal\");\n";
+  }
+  auto* minimum = b.make_const_int(high, i64, true, false);
+  for (CType result : {i64, u64}) {
+    const auto neg = print(b.make_unary(CUN_NEG, minimum, result));
+    tu += "_Static_assert((uint64_t)(" + neg + ") == 0ULL - 9223372036854775808ULL, \"NEG X\");\n";
+    tu += "_Static_assert((" + neg + ") < 0 == " + (result.kind == CTYPE_INT ? "1" : "0") + ", \"sign\");\n";
+  }
+  assert(print(b.make_unary(CUN_NEG, b.make_const_int(high + 1u, i64, true, false))) == "-(-9223372036854775807)");
+  for (CType t : {CType::i(32u), i64}) {
+    auto* a = b.make_var("a", t);
+    auto* x = b.make_var("b", t);
+    auto* y = b.make_var("c", t);
+    for (auto op : {CBIN_ADD, CBIN_MUL}) {
+      auto* rhs = b.make_binary(op, x, y, t);
+      assert(print(b.make_binary(op, a, rhs, t)) == (op == CBIN_ADD ? "a + (b + c)" : "a * (b * c)"));
+    }
+  }
+  assert(check_c_syntax_cc("gcc", tu.c_str(), "-std=c11", "-pedantic-errors -Werror=overflow"));
+  assert(check_c_syntax_cc("clang", tu.c_str(), "-std=c11", "-pedantic-errors -Werror=integer-overflow"));
+}
+
 static void test_minimal_parens_and_casts() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -5207,6 +5248,7 @@ int main() {
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
   static_assert(CType::custom(hex::StringView("ret"), 384u).width_bits == 384u);
   static_assert(CType::custom(hex::StringView("ret"), 512u).width_bits == 512u);
+  test_integer_grouping_and_literals();
   test_minimal_parens_and_casts();
   test_decl_aggregation_indent_and_linemap();
   test_two_run_byte_determinism();

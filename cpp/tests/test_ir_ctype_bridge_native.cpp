@@ -148,6 +148,14 @@ static void test_pointers_and_arena_cloning() {
   CHECK(cobjp.ptr_depth == 1u);
   CHECK(cobjp.custom_name == hex::StringView("CustomObj", 9u));
 
+  // B6-007: the IR flag describes the base type. A top-level pointer
+  // qualifier does not make the character read-only.
+  const CType ch = ctype_from_ir_type(builder, parse_c_type("char *"));
+  CHECK(ch.kind == CTYPE_CUSTOM && ch.ptr_depth == 1u && ch.width_bits == 8u);
+  CHECK(ch.custom_name == hex::StringView("char") && ch.is_const == 0u);
+  CHECK(ctype_from_ir_type(builder, parse_c_type("char const *")).is_const == 1u);
+  CHECK(ctype_from_ir_type(builder, parse_c_type("char * const")).is_const == 0u);
+
   // Multi-level named pointer + const
   const IrType sp3 = IrType::ptr(3u, "MyStruct", 8u, TIL_TYPE_UNKNOWN, 1u);
   const CType csp3 = ctype_from_ir_type(builder, sp3);

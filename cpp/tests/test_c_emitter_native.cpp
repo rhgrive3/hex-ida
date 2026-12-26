@@ -365,6 +365,9 @@ static void test_while_header_with_executable_stmts(void) {
   const char* txt = hex_decomp_get_text_ptr();
   // Must expand to while (1) { <header>; if (...) break; <body>; }
   assert(contains(txt, "while (1) {\n"));
+  // B6-001: declare the escaping call result outside the entry loop.
+  assert(contains(txt, "uint64 v2;\n    while (1) {\n        v2 = sub_0x9000(a1);"));
+  assert(contains(txt, "}\n    return v2;"));
   assert(contains(txt, "sub_0x9000(a1);\n"));
   assert(contains(txt, "if (v2 == 0) break;\n"));
   assert(contains(txt, "*(uint64*)(a1) = v2;\n"));

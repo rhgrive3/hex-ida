@@ -896,10 +896,10 @@ static inline bool is_associative_same_binary_op(const CExpr* parent, const CExp
       // Guard HEX-AUD-001 (regression: test_ir_c_semantics_native aud001_fadd/fmul):
       // IEEE-754 float/double + and * are NOT associative. Dropping right-child
       // parens turns 1.0f + (1e20f + -1e20f) [expected 1.0f] into 0.0f.
-      if (parent->type.kind == CTYPE_FLOAT || child->type.kind == CTYPE_FLOAT) {
-        return false;
-      }
-      return true;
+      // B6-005 (test_integer_grouping_and_literals): INT_MAX + (1 + -1)
+      // is defined, but (INT_MAX + 1) + -1 overflows. Result annotations
+      // alone cannot prove the promotions of the regrouped operands.
+      return false;
     case CBIN_BIT_AND:
     case CBIN_BIT_XOR:
     case CBIN_BIT_OR:
@@ -7718,6 +7718,9 @@ typedef struct {
           emit_i64_dec(static_cast<int64_t>(e->int_val));
         } else {
           emit_u64_dec(e->int_val);
+          // B6-003: decimal 2^63 through UINT64_MAX need an unsigned
+          // suffix in ISO C. See test_integer_grouping_and_literals.
+          if (e->int_val > static_cast<uint64_t>(INT64_MAX)) emit_c("ULL");
         }
         break;
       }
@@ -7801,14 +7804,23 @@ typedef struct {
         const bool postfix = (uop == CUN_POST_INC || uop == CUN_POST_DEC);
         bool need_p = opts_.minimal_parens ? (iprec < (postfix ? 15u : 14u)) : (iprec < 15u);
         if (uop == CUN_NEG && inner) {
+          // B6-006 (test_integer_grouping_and_literals): NEG X of the
+          // signed minimum returns its own bit pattern. Spelling the
+          // negation as a signed C operation would overflow.
+          if (inner->kind == CEXPR_CONST_INT &&
+              (inner->flags & (kCExprFlagSigned | kCExprFlagPreferHex)) == kCExprFlagSigned &&
+              inner->int_val == (1ULL << 63u)) {
+            if (e->type.kind == CTYPE_UINT) emit_c("9223372036854775808ULL");
+            else emit_i64_dec(INT64_MIN);
+            break;
+          }
           if (inner->kind == CEXPR_UNARY &&
               (inner->op == CUN_NEG || inner->op == CUN_PRE_DEC)) {
             need_p = true;
           } else if (inner->kind == CEXPR_CONST_INT &&
                      (inner->flags & kCExprFlagSigned) != 0u &&
                      (inner->flags & kCExprFlagPreferHex) == 0u &&
-                     static_cast<int64_t>(inner->int_val) < 0 &&
-                     static_cast<int64_t>(inner->int_val) != INT64_MIN) {
+                     static_cast<int64_t>(inner->int_val) < 0) {
             need_p = true;
           } else if (inner->kind == CEXPR_CONST_FLOAT) {
             const bool is_f32 = (inner->flags & kCExprFlagFloat32) != 0u;

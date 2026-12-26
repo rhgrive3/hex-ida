@@ -1253,7 +1253,9 @@ static bool match_scaled_at(Str code, uint32_t pos, Str ptr_name, uint32_t shift
     Str ci{};
     if (parse_cast_ident(code, &q, &ci)) {
       while (q < n && is_ws(code.p[q])) ++q;
-      if (q + 2u <= n && code.p[q] == '<' && code.p[q + 1u] == '<') {
+      // B7-003 (test_frame_offset_grouping): base + a << 2 shifts
+      // the whole address. Only base + (a << 2) scales the offset.
+      if (had_inner_open && q + 2u <= n && code.p[q] == '<' && code.p[q + 1u] == '<') {
         q += 2u;
         while (q < n && is_ws(code.p[q])) ++q;
         uint32_t ds = q;
@@ -1359,6 +1361,10 @@ static bool split_top_plus(VolatileArena& a, Str expr, AVec<Str>* out_terms, boo
     else if (ch == ')' || ch == ']') {
       if (depth == 0) return false;
       --depth;
+    } else if (depth == 0 && (ch == '<' || ch == '>')) {
+      // B7-003: the general matcher must also leave base + a << 2
+      // intact. See test_frame_offset_grouping.
+      return false;
     } else if (ch == '+' && depth == 0) {
       Str part = str_trim(Str{expr.p + start, i - start});
       if (part.empty()) return false;
@@ -1406,9 +1412,13 @@ static bool divide_scaled_term(VolatileArena& a, Str raw_term, uint32_t w, uint3
       else if (ch == '*') { mul_at = static_cast<int32_t>(i); }
     }
   }
-  auto has_semi_comma = [](Str s) {
-    for (uint32_t i = 0u; i < s.n; ++i) if (s.p[i] == ';' || s.p[i] == ',') return true;
-    return false;
+  // B7-003 (test_frame_offset_grouping): for 8 * a - b or a | b << 2
+  // the operator scales only part of the offset. Require one complete
+  // index operand, as in the direct matcher, or keep the byte address.
+  auto is_index = [](Str operand) {
+    uint32_t end = 0u;
+    Str index{};
+    return parse_cast_ident(operand, &end, &index) && end == operand.n;
   };
   if (shift_at > 0) {
     Str lhs = str_trim(Str{t.p, static_cast<uint32_t>(shift_at)});
@@ -1417,8 +1427,8 @@ static bool divide_scaled_term(VolatileArena& a, Str raw_term, uint32_t w, uint3
     while (rn > 0u && (rhs.p[rn - 1u] == 'u' || rhs.p[rn - 1u] == 'U' || rhs.p[rn - 1u] == 'l' || rhs.p[rn - 1u] == 'L')) --rn;
     uint64_t kv = 0u;
     if (!parse_dec_u64(Str{rhs.p, rn}, &kv) || kv < shift) return false;
+    if (!is_index(lhs)) return false;
     Str clean = strip_u64_casts(lhs);
-    if (clean.empty() || has_semi_comma(clean)) return false;
     if (kv == shift) { *out_str = clean; return true; }
     StrBuf sb{};
     if (!sb.push_ch(a, '(') || !sb.push_str(a, clean) || !sb.push_c(a, " << ")) { *out_oom = true; return false; }
@@ -1432,8 +1442,8 @@ static bool divide_scaled_term(VolatileArena& a, Str raw_term, uint32_t w, uint3
     Str rhs = str_trim(Str{t.p + mul_at + 1, t.n - static_cast<uint32_t>(mul_at) - 1u});
     int64_t c = 0;
     if (parse_num_with_suffix(rhs, &c) && c >= static_cast<int64_t>(w) && (c % static_cast<int64_t>(w)) == 0) {
+      if (!is_index(lhs)) return false;
       Str clean = strip_u64_casts(lhs);
-      if (clean.empty() || has_semi_comma(clean)) return false;
       if (c == static_cast<int64_t>(w)) { *out_str = clean; return true; }
       StrBuf sb{};
       if (!sb.push_str(a, clean) || !sb.push_c(a, " * ")) { *out_oom = true; return false; }
@@ -1443,8 +1453,8 @@ static bool divide_scaled_term(VolatileArena& a, Str raw_term, uint32_t w, uint3
       return true;
     }
     if (parse_num_with_suffix(lhs, &c) && c >= static_cast<int64_t>(w) && (c % static_cast<int64_t>(w)) == 0) {
+      if (!is_index(rhs)) return false;
       Str clean = strip_u64_casts(rhs);
-      if (clean.empty() || has_semi_comma(clean)) return false;
       if (c == static_cast<int64_t>(w)) { *out_str = clean; return true; }
       StrBuf sb{};
       if (!sb.push_str(a, clean) || !sb.push_c(a, " * ")) { *out_oom = true; return false; }

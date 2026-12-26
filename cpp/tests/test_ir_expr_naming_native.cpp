@@ -560,6 +560,43 @@ static void test_declaration_and_selector_names() {
   }
 }
 
+// B6-008: reserve the exact spelling regardless of call order and
+// retain a complete distinguishing suffix even at the buffer limit.
+static void test_sanitized_symbol_collisions() {
+  UserDecompileContext ctx{};
+  ctx.reset();
+  CHECK(ctx.add_name(2u, "switch_1", 8u) == HEX_OK);
+  char long_a[kIrCallSymbolCap + 1u]{};
+  std::memset(long_a, 'a', kIrCallSymbolCap);
+  char long_b[sizeof(long_a)];
+  std::memcpy(long_b, long_a, sizeof(long_a));
+  long_b[kIrCallSymbolCap - 1u] = 'b';
+  const TilAddrSymbol labels[] = {{1u, "switch", 6u}, {3u, "switch_2", 8u},
+                                  {4u, long_a, kIrCallSymbolCap}, {5u, long_b, kIrCallSymbolCap}};
+  TilSymbolTable til{};
+  til.addr_syms = labels;
+  til.addr_sym_count = 4u;
+  IrNamingConfig cfg{};
+  cfg.func_addr = 1u;
+  IrBuilder b;
+  for (uint32_t addr : {1u, 2u, 3u, 4u, 5u, 5u})
+    b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, addr);
+  IrCallSymbolEntry calls[6]{};
+  IrNameTable table{};
+  table.calls = calls;
+  table.call_cap = 6u;
+  assign_ir_names(b.insts, b.count, &ctx, &til, &cfg, &table);
+  CHECK(table.call_count == 6u);
+  CHECK(std::strcmp(table.func_name, "switch_3") == 0);
+  CHECK(std::strcmp(calls[0].name, "switch_3") == 0 && !calls[0].exact_identifier);
+  CHECK(std::strcmp(calls[1].name, "switch_1") == 0 && calls[1].exact_identifier);
+  CHECK(std::strcmp(calls[2].name, "switch_2") == 0 && calls[2].exact_identifier);
+  CHECK(!calls[3].exact_identifier && !calls[4].exact_identifier);
+  CHECK(calls[4].name_len == kIrCallSymbolCap - 1u && calls[4].name[kIrCallSymbolCap - 1u] == 0);
+  CHECK(std::strcmp(calls[3].name, calls[4].name) != 0);
+  CHECK(std::strcmp(calls[4].name, calls[5].name) == 0);
+}
+
 static void test_empty_and_long_label_display() {
   UserDecompileContext ctx{};
   ctx.reset();
@@ -1307,6 +1344,7 @@ int main() {
   test_mba_simplifier_integration();
   test_declaration_and_selector_names();
   test_empty_and_long_label_display();
+  test_sanitized_symbol_collisions();
   test_ida_naming_user_ctx_til_and_collisions();
   test_objc_and_swift_lowering();
   test_two_run_determinism();
