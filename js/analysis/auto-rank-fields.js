@@ -356,10 +356,11 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
   const classes=order.map(i=>all[i]);
   const names=order.map(i=>index.names[i]);
   const vendors = vendorsOf(fields, {autoWasm:true});
-  let cache = vendorCache.get(fields);
+  // REG-AUTO-VENDOR-EDIT. Reuse only hits from the same native training result.
+  let cache = vendorCache.get(vendors);
   if (!cache) {
     cache = new Map();
-    vendorCache.set(fields, cache);
+    vendorCache.set(vendors, cache);
   }
   const missing = [...new Set(names.filter(name => !cache.has(name)))];
   const hits = autoVendorBatch(missing,vendors);

@@ -645,16 +645,26 @@ export function autoVendorBatch(names, learned, mode = 5) {
 export function vendorsOf(fields, { autoWasm = false } = {}) {
   if (!fields || !fields.classes) return null;
   const cache = autoWasm ? AUTO_LEARNED : LEARNED;
-  let learned = cache.get(fields);
-  if (!learned) {
-    const names = [];
-    for (const [k, v] of fields.classes.entries()) {
-      const name = typeof v?.name === 'string' ? v.name : (typeof k === 'string' ? k : null);
-      if (name) names.push(name);
-    }
-    learned = autoWasm ? trainVendors(names, VENDOR_PATTERNS, VENDOR_PREFIXES, TWO_CHAR_CORROBORATION_PATTERNS) : learnVendors(names);
-    cache.set(fields, learned);
+  const previous = cache.get(fields);
+  if (previous && !autoWasm) return previous;
+  // REG-AUTO-VENDOR-EDIT (tests/wasm-auto-rank.test.mjs). Renaming a
+  // tenth sibling to YZComponent9 changes the learned prefix for all
+  // nine existing names. Compare the exact training input before reuse.
+  let names = previous ? null : [];
+  let count = 0;
+  for (const [k, v] of fields.classes.entries()) {
+    const name = typeof v?.name === 'string' ? v.name : (typeof k === 'string' ? k : null);
+    if (!name) continue;
+    if (!names && previous.names[count] !== name) names = previous.names.slice(0, count);
+    if (names) names.push(name);
+    ++count;
   }
+  if (!names) {
+    if (count === previous.names.length) return previous.learned;
+    names = previous.names.slice(0, count);
+  }
+  const learned = autoWasm ? trainVendors(names, VENDOR_PATTERNS, VENDOR_PREFIXES, TWO_CHAR_CORROBORATION_PATTERNS) : learnVendors(names);
+  cache.set(fields,autoWasm ? {names,learned} : learned);
   return learned;
 }
 

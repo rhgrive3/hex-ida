@@ -890,6 +890,28 @@ test('REG-AUTO-SPARSE-METHODS rejects malformed counts and selector dictionary I
   } finally {ex.hex_engine_scratch_reset();}
 });
 
+test('REG-AUTO-VENDOR-EDIT: retrain and rescore unchanged owners across the ten-class prefix threshold',async()=>{
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const classes=Array.from({length:10},(_,i)=>({
+    name:i===9 ? 'Other' : 'YZComponent'+i, methods:[],
+    ivars:i ? [] : [{name:'coin',offset:4,type:{kind:'int'}}],
+  }));
+  const fields={classes:new Map(classes.map((cls,i)=>[i,cls])),classCount:10};
+  const sharedContext=prepareRankContext({autoWasm:true});
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext});
+  const collect=()=>collectFieldCandidates(goal,{fields}).raw[0].ctx.vendor;
+  const original=collect();
+  const prior=vendorsOf(fields,{autoWasm:true});
+  assert.equal(vendorsOf(fields,{autoWasm:true}),prior);
+  classes[9].name='YZComponent9';
+  const expected=vendorOf(classes[0].name,vendorsOf({classes:fields.classes}));
+  assert.ok(expected && !original);
+  assert.deepEqual(collect(),expected);
+  classes[9].name='Other';
+  assert.deepEqual(collect(),original);
+});
+
 test('REG-AUTO-OWNER-MASKS and REG-AUTO-ACCESSOR-COLUMNS reuse only unchanged field projections',async()=>{
   const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
   const iv={name:'_opaque',offset:4,type:{kind:'int'},property:{name:'value',getter:'read'}};
