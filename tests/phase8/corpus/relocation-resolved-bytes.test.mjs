@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 
 import { decodeRiscv64InstructionWord, riscvInstructionLength } from '../../../js/targets/architecture/riscv64/instruction-word.js';
@@ -35,7 +38,15 @@ test('frozen RISC-V corpus has relocation-resolved direct control transfers', ()
 
 test('#10194 corpus links through the exact executable identified for caching', (t) => {
   const original = process.env.LD_LLD;
-  process.env.LD_LLD = process.execPath;
+  const originalPath = process.env.PATH;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phase8-linker-'));
+  t.after(() => {
+    if (original === undefined) delete process.env.LD_LLD;
+    else process.env.LD_LLD = original;
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   const commands = [];
   // Stop at the link command. No host compiler or linker is required.
   t.mock.method(childProcess, 'spawnSync', (command, args) => {
@@ -45,14 +56,30 @@ test('#10194 corpus links through the exact executable identified for caching', 
   });
   syncBuiltinESMExports();
   try {
-    for (const useCache of [true, false]) {
-      assert.throws(() => buildCorpus({ clang: process.execPath, architectures: ['x86_64'], useCache }),
-        /reached final link/);
-      assert.ok(commands.at(-1)[1].includes(`--ld-path=${process.execPath}`));
+    const build = (useCache) => buildCorpus({ clang: process.execPath, architectures: ['x86_64'], useCache });
+    const checkLink = () => {
+      for (const useCache of [true, false]) {
+        assert.throws(() => build(useCache), /reached final link/);
+        assert.ok(commands.at(-1)[1].includes(`--ld-path=${process.execPath}`));
+      }
+    };
+    process.env.LD_LLD = process.execPath;
+    checkLink();
+
+    // A regular file with no execute bit must not shadow a later PATH hit.
+    const name = path.basename(process.execPath);
+    const shadow = path.join(dir, name);
+    fs.writeFileSync(shadow, '', { mode: 0o600 });
+    process.env.PATH = [dir, path.dirname(process.execPath)].join(path.delimiter);
+    process.env.LD_LLD = name;
+    if (process.platform !== 'win32') {
+      checkLink();
+      process.env.LD_LLD = shadow;
+      assert.throws(() => build(false), /LD_LLD is unavailable/);
     }
+    process.env.LD_LLD = dir;
+    assert.throws(() => build(true), /LD_LLD is unavailable/);
   } finally {
-    if (original === undefined) delete process.env.LD_LLD;
-    else process.env.LD_LLD = original;
     t.mock.restoreAll();
     syncBuiltinESMExports();
   }

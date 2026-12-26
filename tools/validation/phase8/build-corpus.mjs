@@ -264,15 +264,15 @@ const CORPUS_CACHE_DIR = path.join(
 
 function resolveExecutablePath(command) {
   if (!command) return null;
-  if (command.includes(path.sep) || command.includes('/')) {
-    return fs.existsSync(command) ? path.resolve(command) : null;
-  }
-  const pathEntries = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const explicit = command.includes(path.sep) || command.includes('/');
+  const pathEntries = explicit ? ['.'] : String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
   for (const dir of pathEntries) {
     const candidate = path.resolve(dir, command);
     try {
-      const stat = fs.statSync(candidate);
-      if (stat.isFile()) return candidate;
+      // A non-executable PATH entry must not hide a later usable linker.
+      if (!fs.statSync(candidate).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
     } catch { /* try next PATH entry */ }
   }
   return null;
