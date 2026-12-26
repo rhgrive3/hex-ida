@@ -392,7 +392,12 @@ static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite
       const uint8_t bits = (b == 8u || b == 16u || b == 32u || b == 64u)
                                ? static_cast<uint8_t>(b)
                                : 64u;
-      return (site.abi.ret.is_signed || ins.is_signed_hint != 0u) ? CType::i(bits) : CType::u(bits);
+      // PR #10194 D4-R9-001. Signed return metadata informs the wrapper,
+      // but a lone X0 binding does not type the raw GP register used by
+      // an inferred vector call. Keep its uint64_t carrier in that case
+      // (test_ir_call_args_native.cpp, check_gp_return_only_simd_gap).
+      const bool signed_ret = site.has_arg_proto() && site.abi.ret.is_signed;
+      return (signed_ret || ins.is_signed_hint != 0u) ? CType::i(bits) : CType::u(bits);
     }
     default:
       return CType::unknown();
