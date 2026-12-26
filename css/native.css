@@ -1111,11 +1111,10 @@ html.ai-docked .nt-ins-facts { display: none; }
 .sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
 .nt-tools-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--nt-label); }
 .product-ui-ready .sheet.nt-tools .sheet-body .list li.tappable { font-weight: 400; }
-/* The title is centred on the sheet, not on the space 閉じる leaves. */
 
-/* zoom controls stand on a strip of their own, never on the drawing */
-.app .ui-graph-shell .graph-tools.graph-tools, .sheet .graph-tools.graph-tools { left: 0; right: 0; bottom: 0; width: 100%; max-width: none; margin: 0; padding: 4px 8px; justify-content: center; gap: 2px; border: 0; border-top: 1px solid var(--nt-hair); border-radius: 0; background: var(--nt-bar); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
-.app .graph-tools.graph-tools .tb-btn, .sheet .graph-tools.graph-tools .tb-btn { min-height: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; color: var(--nt-label); font-size: 12px; font-weight: 400; }
+/* Keep the workspace strip separate from the call graph sheet overlay. */
+.app .ui-graph-shell .graph-tools.graph-tools, .sheet .sheet-body:not(.call-graph-body) .graph-tools.graph-tools { left: 0; right: 0; bottom: 0; width: 100%; max-width: none; margin: 0; padding: 4px 8px; justify-content: center; gap: 2px; border: 0; border-top: 1px solid var(--nt-hair); border-radius: 0; background: var(--nt-bar); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.app .graph-tools.graph-tools .tb-btn, .sheet .sheet-body:not(.call-graph-body) .graph-tools.graph-tools .tb-btn { min-height: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; color: var(--nt-label); font-size: 12px; font-weight: 400; }
 .app .graph-tools.graph-tools .tb-btn:hover { background: var(--nt-fill); }
 .app .mode-asm .rows > .row.sel.sel:not(.sel-first):not(.sel-last)::after { background: transparent; color: var(--nt-select-text); opacity: .8; }
 
@@ -1145,6 +1144,7 @@ html.ai-docked .nt-ins-facts { display: none; }
 
   /* function screens */
   .app .ui-screen[data-screen="function"] .ui-workspace-content > :is(.ui-card-grid, .ui-stack, .ui-evidence-stack) { padding: 12px 0 24px; gap: 18px; }
+  .app .ui-screen[data-screen="function"] .ui-card-body > .ui-role-summary { padding-inline: 16px; }
   .app .ui-screen[data-screen="function"] .ui-role-reasons { padding: 2px 16px 10px; font-size: 13px; line-height: 1.6; color: var(--nt-label-2); }
   .app .ui-screen[data-screen="function"] .ui-card-body details > summary { padding-inline: 16px; }
   .app .ui-calls { padding: 12px 0 0; } .app .ui-calls > .ui-call-summary { display: block; margin: 0; } .app .ui-calls .ui-call-summary > .ui-card { padding: 0 0 12px; }

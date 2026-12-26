@@ -9,6 +9,7 @@
  * - One row of frame above the workbench, and nothing floating over it.
  */
 import assert from 'node:assert/strict';
+import { openTitleMenu, titleItem } from './phone-shell.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -563,13 +564,19 @@ async function controls() {
     if (name === 'phone') await check('REG-10194-WRAP: returning to C preserves the wrap choice for this file', async () => {
       await pseudocode(page, '_apply_damage');
       const button = page.locator('.ui-code-toolbar .ui-quick-wrap');
-      await button.tap();
+      await openTitleMenu(page);
+      const wrap = titleItem(page, '折り返し');
+      assert.equal(await wrap.getAttribute('aria-checked'), 'false');
+      await wrap.tap();
       assert.equal(await button.getAttribute('aria-pressed'), 'true');
       await go(page, '/code');
       await page.locator('.ui-code-route').waitFor();
       await pseudocode(page, '_apply_damage');
       assert.equal(await button.getAttribute('aria-pressed'), 'true');
       assert.ok(await page.locator('.ui-pseudocode').first().evaluate(el => el.classList.contains('wrap')));
+      await openTitleMenu(page);
+      assert.equal(await wrap.getAttribute('aria-checked'), 'true');
+      await page.keyboard.press('Escape');
     });
     if (name === 'phone') {
       await check('REG-10194-SHEET: long titles clear the grip and version details fit on a phone', async () => {
@@ -608,12 +615,13 @@ async function controls() {
             const box = s => el.querySelector(s).getBoundingClientRect();
             const title = el.querySelector('.sheet-title');
             return { title:title.innerText, height:box('.graphwrap').height,
+              floating:box('.graph-tools').width < box('.graphwrap').width && box('.graph-tools').right < box('.graphwrap').right,
               clear:[...el.querySelectorAll('.g-node')].every(n => n.getBoundingClientRect().bottom <= box('.graph-tools').top + 1),
               controls:el.querySelectorAll('.graph-tools button').length };
           });
           assert.equal(state.title, 'コールグラフ');
           assert.equal(state.controls, 4);
-          assert.ok(state.height > 400 && state.clear, JSON.stringify(state));
+          assert.ok(state.height > 400 && state.floating && state.clear, JSON.stringify(state));
         } finally { await sheet.locator('.sheet-done').tap(); }
       });
     }
