@@ -80,7 +80,9 @@ struct DecompMemory {
   }
 };
 
-DecompMemory g_decomp_memory;
+// Keep startup constant-initialized. A dynamic WASM constructor can run
+// again at each exported entry and invalidate already-bound arena views.
+constinit DecompMemory g_decomp_memory{};
 
 uint32_t query_external_reserved_end_page() {
 #if defined(__wasm__)
