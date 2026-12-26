@@ -583,3 +583,41 @@ test('REG-IDA-DISPLAY-SOURCES: resident folded addresses stay ordered and surviv
   assert.ok(wasmDecompileArm64Function({...args,words:Uint32Array.of(0x91000400,0xd65f03c0)}));
   assert.deepEqual(result.sourceMap,saved);
 });
+
+test('REG-IDA-DISPLAY-COMPAT: a manual request can use native op 24 without packed source support',async t=>{
+  const {getHexEngineExports,resetHexEngineForTest}=await import('../js/core/hex-engine-wasm.js');
+  t.after(resetHexEngineForTest);
+  const {wasmDecompileArm64Function}=await import('../js/core/hex-engine-bridge.js');
+  const args={words:Uint32Array.of(0xb8615800,0xb861d802,0x0b020000,0xd65f03c0),
+    baseAddr:0x100000n,funcName:'mixed_ext_idx'};
+  const current=wasmDecompileArm64Function(args);
+  assert.ok(current?.sourceMap?.length);
+  const Native=WebAssembly.Instance;
+  let modern=false,retries=0;
+  resetHexEngineForTest();
+  try {
+    WebAssembly.Instance=function(module,imports) {
+      const ex=new Native(module,imports).exports;
+      return {exports:{...ex,hex_ida_cleanup(...a){
+        if(a[4]!==24) return ex.hex_ida_cleanup(...a);
+        const words=new Uint32Array(ex.memory.buffer,a[0],3);
+        if(words[2]&4) return -1;
+        if(a[1]===20 && a[3]===0) {
+          if (modern) return ex.hex_ida_cleanup(...a);
+          words[2]=0;
+          return 1;
+        }
+        ++retries;
+        return ex.hex_ida_cleanup(...a);
+      }}};
+    };
+    assert.ok(getHexEngineExports());
+  } finally {WebAssembly.Instance=Native;}
+  assert.deepEqual(wasmDecompileArm64Function(args),current);
+  assert.equal(retries,1);
+  const before=retries;
+  assert.equal(wasmDecompileArm64Function({...args,autoWasm:true}),null);
+  modern=true;
+  assert.equal(wasmDecompileArm64Function(args),null);
+  assert.equal(retries,before);
+});

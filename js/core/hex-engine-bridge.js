@@ -8964,7 +8964,8 @@ function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident,aut
     const buffer=ex.memory.buffer, plan=new Uint32Array(buffer,ptr,prefix/4);
     plan[0]=Math.max(0,post.outerSigLine || 0);
     plan[1]=rawLossFlags;
-    plan[2]=Number(hadUnknown) | (post.hasUnprovenCallArgs===true ? 2 : 0) | (resident ? 4 : 0);
+    const options=Number(hadUnknown) | (post.hasUnprovenCallArgs===true ? 2 : 0);
+    plan[2]=options | (resident ? 4 : 0);
     let length=0xffffffff;
     if (!resident) {
       const encoded=textEncoder.encodeInto(text,new Uint8Array(buffer,ptr+prefix,size-prefix));
@@ -8985,7 +8986,16 @@ function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident,aut
       // Distinguish an older engine from a rejected source packet. An
       // empty single line always fits in the first 20 bytes of the lease.
       plan.fill(0,0,5);
-      if (ex.hex_ida_cleanup(ptr,20,1,0,24)===-1) result=false;
+      const probe=ex.hex_ida_cleanup(ptr,20,1,0,24);
+      if (probe===-1) result=false;
+      else if (resident && probe===1 && plan[2]===0) {
+        // The intermediate engine can classify lines but has no packed
+        // source map. Retry its native plan only on the manual path.
+        plan[0]=Math.max(0,post.outerSigLine || 0);
+        plan[1]=rawLossFlags;
+        plan[2]=options;
+        if (ex.hex_ida_cleanup(ptr,size,n,length,24)===n) result=plan.slice();
+      }
     }
   } catch (error) {
     // Retire trapped exports before the reset guard can call them again.

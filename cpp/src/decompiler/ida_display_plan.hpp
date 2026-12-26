@@ -285,6 +285,9 @@ inline int32_t plan(U* p,U bytes,U n,U length) {
   p[0]=legacy;
   p[1]=loss;
   if (leaks) p[2]|=8;
+  // REG-IDA-DISPLAY-COMPAT. An empty-line probe distinguishes a
+  // rejected resident packet from an engine predating packed sources.
+  if (!length && bytes==20 && n==1 && !options) p[2]=16;
   Depth depth;
   U level=0;
   bool seen=false,helper=false,pending=false;

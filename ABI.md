@@ -479,6 +479,10 @@ the u64 address column that follows, aligned to eight bytes with zero
 padding. Addresses retain their first occurrence order per line. The
 caller snapshots the occupied prefix before invoking any symbol reader.
 The original raw line map, including block IDs, stays unchanged.
+A 20-byte empty-line probe (one line, length and options zero) returns
+one with option bit 4 set if the engine supports packing. Manual callers
+may retry without packing only when an older op 24 leaves this word zero.
+Automatic mode rejects a missing or invalid packed result.
 
 #### Automatic type and structure bindings (UCT1)
 
