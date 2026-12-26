@@ -1508,8 +1508,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const syncPreludeUi = (count = activePreludeCount) => {
       activePreludeCount = count;
       const hasPrelude = count > 0;
-      const showLabel = text(`▸ 関数前の定義（${count} 行）を表示`, `▸ Show preamble definitions (${count} lines)`);
-      const hideLabel = text(`▾ 関数前の定義（${count} 行）をたたむ`, `▾ Hide preamble definitions (${count} lines)`);
+      // REG-PREAMBLE-LINES (tests/ui/ipad-comfort.test.mjs): a single
+      // typedef can span three folded lines. Count lines in both labels.
+      const lineCount = `${count} ${count === 1 ? 'line' : 'lines'}`;
+      const showLabel = text(`▸ 関数前の定義（${count} 行）を表示`, `▸ Show preamble definitions (${lineCount})`);
+      const hideLabel = text(`▾ 関数前の定義（${count} 行）をたたむ`, `▾ Hide preamble definitions (${lineCount})`);
       const hint = text(
         'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
         'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
@@ -1528,8 +1531,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         foldBar.replaceChildren(
           arrow,
           ' ',
+          // REG-PREAMBLE-LINES (tests/ui/ipad-comfort.test.mjs): hiding
+          // the English noun at <=480px left the button named only "3 lines".
           h('span', 'ui-fold-long', text('関数前の', '')),
-          text(`定義 ${count}行`, `Defs ${count}`),
+          text(`定義 ${count}行`, `Preamble · ${lineCount}`),
         );
         foldBar.removeAttribute('aria-label');
         foldBar.title = (preludeShown ? hideLabel : showLabel) + '\n' + hint;
