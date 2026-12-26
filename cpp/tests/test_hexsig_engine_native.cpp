@@ -196,6 +196,39 @@ void test_struct_features_and_scoring_ub() {
   assert(feats[0].syscall_count == 1u && feats[0].syscalls[0] == 172u);
   assert(feats[0].rodata_va_count == 1u && rovas[feats[0].rodata_va_off] == 0x401020ULL);
 
+  // Only combine the ADD with an ADRP that still reaches it.
+  const auto refs_across = [&](uint32_t reg, uint32_t middle) {
+    write_u32(code.data(), 0, 0xB0000000u | reg);
+    write_u32(code.data(), 4, middle);
+    write_u32(code.data(), 8, 0x91008000u | (reg << 5));
+    write_u32(code.data(), 12, 0xD65F03C0u);
+    assert(hex_hexsig_extract_arm64_struct_features_batch(
+        code.data(), 16u, reqs, 1u, 0x401000u, 0u, 0x402000u, 0u,
+        feats, rovas, 16u, &ro_total) == 1u);
+    assert(ro_total == feats[0].rodata_va_count);
+    if (ro_total) assert(rovas[0] == 0x401020ULL);
+    return ro_total;
+  };
+  assert(refs_across(0, 0x94000000u) == 0u);  // BL clobbers X0
+  assert(refs_across(19, 0x94000000u) == 1u); // preserves X19
+  assert(refs_across(20, 0xA94053F3u) == 0u); // LDP X19,X20,[SP]
+  assert(refs_across(20, 0xA90053F3u) == 1u); // STP X19,X20,[SP]
+  assert(refs_across(0, 0xF8008401u) == 0u);  // STR X1,[X0],#8
+  assert(refs_across(0, 0x9C000000u) == 1u);  // LDR Q0,literal
+  assert(refs_across(0, 0x58000000u) == 0u);  // LDR X0,literal
+  assert(refs_across(0, 0xD8000000u) == 1u);  // PRFM
+  assert(refs_across(19, 0xD65F03C0u) == 0u); // RET
+
+  for (uint32_t middle : {0x94000000u, 0xAA0103E8u}) { // BL, MOV X8,X1
+    write_u32(code.data(), 0, 0xD2801588u);
+    write_u32(code.data(), 4, middle);
+    write_u32(code.data(), 8, 0xD4000001u);
+    assert(hex_hexsig_extract_arm64_struct_features_batch(
+        code.data(), 16u, reqs, 1u, 0u, 0u, 0u, 0u,
+        feats, rovas, 16u, &ro_total) == 1u);
+    assert(feats[0].syscall_count == 0u);
+  }
+
   // Scoring: zero histogram -> 0, overflow-clamped cand_hist (> 4096) -> safe, tiny syscall !rec -> PASS
   uint32_t zero_hist[16] = {};
   HexStructScoreCand cands[2] = {};
