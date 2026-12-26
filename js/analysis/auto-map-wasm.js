@@ -155,15 +155,18 @@ function callTotals(program, classes, results) {
   const bulk = index?.callCounts && program[Symbol.for('hex.standardStats')];
   const targets = bulk ? new Array(classes.length * 20) : null;
   const direct = targets ? null : new Uint32Array(classes.length * 20);
+  let requested = false;
   for (let i = 0; i < classes.length; ++i) {
     for (let j = 0; j < results[18 * i + 2]; ++j) {
       const m = method(classes[i], j);
       if (m.addr == null) continue;
+      requested = true;
       if (targets) targets[20 * i + j] = summaryAddress(m.addr);
       else direct[20 * i + j] = program.callCountOf(m.addr);
     }
   }
-  const calls = targets ? index.callCounts(program, targets) : direct;
+  if (!requested) return new Uint32Array(classes.length);
+  const calls = targets ? index.callCounts(program, targets, false) : direct;
   if (!calls) return autoWasmRequired('auto.summary.22', 'call_counts');
   return summaryBatch(22, calls, classes.length, 0, 2, classes.length);
 }

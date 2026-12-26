@@ -1142,10 +1142,14 @@ function targetCounts(order,bulk=true) {
   return lookup.counts;
 }
 
-function callCounts(program,targets) {
+function callCounts(program,targets,bulk=true) {
   if (!program[Symbol.for('hex.standardStats')]) return null;
   const order=program._callToOrder();
   if (!order[nativeIndex]) return null;
+  // REG-INDEX-COLD (wasm-auto-summary.test.mjs). Sparse class pages
+  // must earn the histogram through the ordinary native probe budget.
+  if (!bulk && !order[nativeIndex].counts)
+    return Uint32Array.from(targets,key=>key==null ? 0 : program.callCountOf(key));
   const counts=targetCounts(order);
   return Uint32Array.from(targets,key=>counts.get(key) ?? 0);
 }

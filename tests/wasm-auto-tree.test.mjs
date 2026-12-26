@@ -898,3 +898,19 @@ test('REG-TREE-SHARED-PATHS: snapshot a reused provider list before the next loo
   assert.equal(tree.functionToFolderId.get(base + 1n), 'B/Shared');
   assert.equal(getWasmCallCount('auto_tree.43') - before, 1);
 });
+
+test('REG-TREE-DENSE-SYMBOLS multi-page name probes reuse the resident native table', () => {
+  const keys=BigUint64Array.from({length:65539},(_,i)=>base+BigInt(i));
+  const funcs=keys.slice();
+  const names=new Array(keys.length);
+  keys[65536]=keys[0];
+  names[0]='first';
+  names[65536]='later';
+  names[65538]='tail';
+  const renames=new Map([[String(funcs[65537]),'renamed']]);
+  const before=getWasmCallCount('auto_tree.25'), result=[];
+  autoTree.unified().symbolNames(funcs,keys,names,renames,funcs.length,
+    (va,label)=>result.push([va,label]));
+  assert.deepEqual(result,[[funcs[0],'first'],[funcs[65537],'renamed'],[funcs[65538],'tail']]);
+  assert.equal(getWasmCallCount('auto_tree.25')-before,1);
+});

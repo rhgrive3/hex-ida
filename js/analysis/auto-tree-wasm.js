@@ -659,9 +659,16 @@ function evidenceLists(map, api = false, hints = false) {
 }
 
 function symbolNames(funcs, addrs, names, renames, limit, visit) {
-  const index = addressStream(), keys = addrs.subarray(0, names.length);
-  index.add(keys, null);
-  const rows = funcs.subarray(0, limit), hits = index.lookup(rows);
+  const keys = addrs.subarray(0, names.length), rows = funcs.subarray(0, limit);
+  // REG-TREE-DENSE-SYMBOLS. Probe all function pages before recycling
+  // the native table. A single short query retains the streaming path.
+  let hits;
+  if (rows.length > 65535) hits = addressJoin(keys, rows);
+  else {
+    const index = addressStream();
+    index.add(keys, null);
+    hits = index.lookup(rows);
+  }
   for (let i = 0; i < rows.length; ++i) {
     const va = rows[i], name = (renames.size && renames.get(String(va))) || names[hits[i] - 1];
     if (name) visit(va, name);

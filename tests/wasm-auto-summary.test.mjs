@@ -447,3 +447,23 @@ test('REG-MAP-STREAM interleaved method requests keep sparse votes and bounded c
   continuation[continuation.length-1]=1;
   assert.throws(()=>summaryBatch(22,continuation,1,1,1),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-INDEX-COLD a sparse class query leaves the full call histogram unallocated',async()=>{
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const symbols=new SymbolIndex({funcs:BigUint64Array.of(64n),funcEnds:BigUint64Array.of(72n)});
+  const addresses=BigUint64Array.from({length:32768},(_,i)=>64n+BigInt(i));
+  const source=new ProgramIndex({callFrom:addresses,callTo:addresses},symbols,{vmAddr:64n,size:65536n});
+  const classes=new Map([['Unit',{name:'Unit',methods:[{addr:64n,sel:'unit'}],classMethods:[],ivars:[]}]]);
+  const opts={fields:{classes,classCount:1},strings:[]};
+  const expected=buildAppMap({...opts,program:source,symbols});
+  const indexed=autoIndices(source,symbols);
+  assert.deepEqual(autoMap({...opts,...indexed}),expected);
+  assert.equal(indexed.program._callToOrder()[Symbol.for('hex.autoIndex')].counts,undefined);
+  const empty=autoIndices(source,symbols);
+  classes.get('Unit').methods=[];
+  const order=empty.program._byCallTo;
+  autoMap({...opts,...empty});
+  assert.equal(empty.program._byCallTo,order);
+});
