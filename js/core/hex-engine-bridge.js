@@ -8773,8 +8773,9 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     // REG-IDA-DISPLAY. IR v2 returns the untouched emitter text. Capture
     // its plan before any external symbol or byte reader can reenter the
     // decompiler and invalidate that text. Edited output uses one upload.
-    const originalPlan=post.bypassedForIrV2 && !displayGlobals && !rawPseudocode.includes('unk_')
-      ? decompileDisplayPlan(ex,post,post.lines,rawLossFlags,rawHadUnknownArgs,true) : null;
+    const resident=post.bypassedForIrV2 && !displayGlobals && !rawPseudocode.includes('unk_');
+    const originalPlan=resident ? decompileDisplayPlan(ex,post,post.lines,rawLossFlags,rawHadUnknownArgs,true) : null;
+    if (resident && !originalPlan) return noteFallback('decompile','invalid_display_plan');
     // REG-GLOBAL-DISPLAY-REGISTER-INPUT: Swift passes self in X20 and outlined
     // code reads its caller's registers. `f(uint64_t a1, uint64_t* in_x20)` says
     // so to a reader; the JS text for the same code (corpus v1 #774) was only
@@ -8922,6 +8923,9 @@ function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident) {
       length=encoded.written;
     }
     if (ex.hex_ida_cleanup(ptr,size,n,length,24)===n) result=plan.slice();
+  } catch (error) {
+    // Retire trapped exports before the reset guard can call them again.
+    return noteWasmFailure(domain,ex,error);
   } finally {
     if (!resetScratchSafe(ex,domain)) result=null;
   }
