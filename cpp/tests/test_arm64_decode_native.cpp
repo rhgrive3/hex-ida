@@ -599,7 +599,67 @@ static void test_audit_isa_decoder_and_reg_usage_fixes() {
   assert(hex_arm64_looks_like_end(0x91000400U) == 0u);  // add
 }
 
+static void test_reserved_encodings_and_registers() {
+  using namespace hex::arm64;
+  // PR #10194, DEC-004, DEC-R10-001/002 and DEC-R11-001/002.
+  for (uint32_t w : {0xc8c00000u, 0x08800000u, 0x08000000u, 0x08407c00u, 0x08217c00u,
+                     0x73000000u, 0x13400000u, 0x13200000u, 0x13008000u, 0x93000000u,
+                     0x12400000u, 0x324003e0u, 0x7240001fu, 0x9200fc00u, 0x12007c00u,
+                     0x1ea00800u, 0x1ea04000u, 0x1e3fc000u, 0x1ea02000u, 0x1e20201fu,
+                     0x1ea01000u, 0x1ea00c00u, 0x1f800000u, 0x1ea00000u, 0x1e800000u,
+                     0x1e000000u, 0x1e020000u, 0x1a800800u, 0x3a400010u, 0x3a400400u}) {
+    HexArm64Decoded d{};
+    assert(hex_arm64_decode_word(w, 0, &d) == HEX_OK);
+    assert(d.kind == HEX_ARM64_KIND_OTHER && !d.has_memory);
+    assert(!hex_arm64_is_decompiler_supported(w));
+  }
+  for (uint32_t w : {0x08007c00u, 0x08207c00u, 0x08a07c00u, 0xc8df7c00u, 0xc87f8440u}) {
+    HexArm64MemAccess m{};
+    assert(hex_arm64_classify_word(w) == HEX_ARM64_KIND_ATOMIC);
+    assert(hex_arm64_memory_access(w, &m) && m.atomic);
+  }
+  assert(hex_arm64_classify_word(0x9340fc00u) == HEX_ARM64_KIND_SHIFT);
+  assert(hex_arm64_classify_word(0x12007800u) == HEX_ARM64_KIND_LOGIC);
+  assert(hex_arm64_classify_word(0x1a800400u) == HEX_ARM64_KIND_CSEL);
+  assert(hex_arm64_classify_word(0x3a40080fu) == HEX_ARM64_KIND_CMP);
+  assert(hex_arm64_classify_word(0x1ee00800u) == HEX_ARM64_KIND_FMUL); // FMUL H
+  for (uint32_t w : {0x1e028000u, 0x9e020000u, 0x1e22c020u, 0x9eae0000u, 0x1e7e0000u})
+    assert(hex_arm64_classify_word(w) == HEX_ARM64_KIND_FCONV);
+
+  // DEC-001 and DEC-R10-003. The immediate labels the PAC context.
+  for (uint32_t w : {0x5500201fu, 0x5520201fu, 0xd65f0be1u, 0xd65f0fe1u, 0xd69f0bffu, 0xd69f0fffu}) {
+    HexArm64Decoded d{};
+    assert(hex_arm64_decode_word(w, 0x10000u, &d) == HEX_OK);
+    assert(d.kind == HEX_ARM64_KIND_RET && d.is_end && decode_reg_usage(w).is_ret);
+    if ((w >> 24) == 0x55u) assert(d.has_target && d.target == 0xfc00u);
+    else assert(!d.has_target);
+  }
+  assert(!is_ret(0x5500201eu));
+
+  // DEC-002. RBIT, REV, LDAPR and CRC write Rd, except for ZR.
+  for (uint32_t base : {0x5ac00000u, 0xdac00c00u, 0x38bfc000u, 0xf8bfc000u, 0x1ac04000u, 0x9ac05c00u}) {
+    for (uint32_t rd = 0; rd < 32; ++rd) {
+      const uint32_t mask = rd == 31 ? 0 : 1u << rd;
+      assert(gp_write_reg_mask(base | rd) == mask);
+      assert(decode_reg_usage(base | rd).gp_write == mask);
+    }
+  }
+  assert(gp_write_reg_mask(0x5ac00c00u) == 0); // W REV64 unallocated
+  assert(gp_write_reg_mask(0x1ac04c00u) == 0); // CRC32X requires sf
+  assert(decode_reg_usage(0x1ac24020u).gp_read == 6u);
+  // DEC-003 and DEC-005. Reject unallocated NEON and wrap lists after V31.
+  for (uint32_t w : {0x0c001000u, 0x0d00e000u}) {
+    assert(classify_insn(w) == InsnClass::OTHER);
+    assert(decode_reg_usage(w).fp_read == 0);
+  }
+  assert(decode_reg_usage(0x4cc64bffu).fp_write == 0x80000003u);
+  assert(decode_reg_usage(0x4c864bffu).fp_read == 0x80000003u);
+  assert(decode_reg_usage(0x0dfeebffu).fp_write == 0x80000007u);
+  assert(decode_reg_usage(0x4d401ca4u).fp_read == 0x10u); // LD1 preserves other lanes
+}
+
 int main() {
+  test_reserved_encodings_and_registers();
   test_real_elf_binaries_oracle_parity();
   test_capability_table_and_decompiler_gate();
   test_issue_regressions_and_formatting();

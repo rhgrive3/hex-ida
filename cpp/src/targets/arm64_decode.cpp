@@ -63,20 +63,8 @@ constexpr bool is_prefetch_literal(uint32_t w) {
 constexpr bool is_call_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x94000000U; }
 constexpr bool is_branch_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x14000000U; }
 
-// RETAASPPC / RETABSPPC <label> (FEAT_PAuth_LR): 0101 0101 00 M imm16 11111, target = PC - imm16*4.
-// Guard PR9993-B8-98 (ledger row 98, docs/audit/repro-pr-9993-c2-arm64.mjs,
-// cpp/tests/test_pr9993_c2_contracts_native.cpp): all 16 imm16 bits are free. The previous mask
-// 0xffdfe01f also required imm16[15:8] == 0, so e.g. 0x5500201f (retaasppc #-1024, llvm-mc-18) and
-// 0x553fffff (retabsppc #-262140) decoded as OTHER, not RET/end/PAC.
-constexpr bool is_ret_sppc_imm(uint32_t w) { return masked(w, 0xffc0001fU) == 0x5500001fU; }
-
-constexpr bool is_ret(uint32_t w) {
-  return masked(w, 0xfffffc1fU) == 0xd65f0000U ||  // ret [Xn]
-         masked(w, 0xfffffbffU) == 0xd65f0bffU ||  // retaa / retab
-         is_ret_sppc_imm(w) ||                     // retaasppc / retabsppc
-         masked(w, 0xfffffbe0U) == 0xd65f0be0U ||  // retaasppcr / retabsppcr
-         masked(w, 0xfffffbffU) == 0xd69f0bffU;    // eretaa / eretab
-}
+using hex::arm64::is_ret;
+using hex::arm64::is_ret_sppc_imm;
 
 constexpr bool is_br(uint32_t w) {
   return masked(w, 0xfffffc1fU) == 0xd61f0000U ||
@@ -133,7 +121,15 @@ constexpr bool is_add_sub_extended(uint32_t w) {
   if (((w >> 10) & 7U) > 4U) return false;  // imm3 > 4 is UNALLOCATED
   return true;
 }
-constexpr bool is_logic_imm(uint32_t w) { return masked(w, 0x1f800000U) == 0x12000000U; }
+// PR #10194 DEC-R10-002. DecodeBitMasks requires a size bit and at
+// least one lower zero in imms (0x9200fc00 is reserved). test_arm64_decode_native.cpp
+constexpr bool is_logic_imm(uint32_t w) {
+  if (masked(w, 0x1f800000U) != 0x12000000U) return false;
+  const uint32_t n = (w >> 22) & 1U;
+  if (n && !(w >> 31)) return false;
+  const uint32_t bits = (n << 6) | (~(w >> 10) & 63U);
+  return (bits & (bits - 1U)) != 0;
+}
 constexpr bool is_logic_shifted(uint32_t w) {
   if (masked(w, 0x1f000000U) != 0x0a000000U) return false;
   if (((w >> 31) & 1U) == 0U && ((w >> 15) & 1U) != 0U) return false;  // 32-bit imm6 >= 32
@@ -147,7 +143,13 @@ constexpr bool is_move_wide(uint32_t w) {
   const uint32_t hw = (w >> 21) & 3U;
   return is64 || hw < 2U;
 }
-constexpr bool is_bitfield(uint32_t w) { return masked(w, 0x1f800000U) == 0x13000000U; }
+// PR #10194 DEC-R10-001. 0x13200000 shifts outside a W register.
+// Require allocated opc, N == sf and in-range immediates (test_arm64_decode_native.cpp).
+constexpr bool is_bitfield(uint32_t w) {
+  if (masked(w, 0x1f800000U) != 0x13000000U || ((w >> 29) & 3U) == 3U) return false;
+  const uint32_t sf = w >> 31;
+  return sf == ((w >> 22) & 1U) && (sf || !(w & 0x00208000U));
+}
 constexpr bool is_dp3(uint32_t w) {
   if (masked(w, 0x7f000000U) != 0x1b000000U) return false;  // op54 (bits 30:29) must be 00
   const bool sf = ((w >> 31) & 1U) != 0U;
@@ -156,16 +158,43 @@ constexpr bool is_dp3(uint32_t w) {
   return true;
 }
 constexpr bool is_dp2(uint32_t w) { return masked(w, 0x7fe00000U) == 0x1ac00000U; }
-constexpr bool is_cond_select(uint32_t w) { return masked(w, 0x3fe00000U) == 0x1a800000U; }
-constexpr bool is_fp_cond_select(uint32_t w) { return masked(w, 0xff200c00U) == 0x1e200c00U; }
-constexpr bool is_cond_compare(uint32_t w) { return masked(w, 0x3fe00000U) == 0x3a400000U; }
-constexpr bool is_fp_dp2(uint32_t w) { return masked(w, 0xff200c00U) == 0x1e200800U; }
-constexpr bool is_fp_dp3(uint32_t w) { return masked(w, 0xff200000U) == 0x1f000000U; }
-constexpr bool is_fp_dp1(uint32_t w) { return masked(w, 0xff207c00U) == 0x1e204000U; }
-constexpr bool is_fp_compare(uint32_t w) { return masked(w, 0xff203c00U) == 0x1e202000U; }
-constexpr bool is_fp_to_int(uint32_t w) { return masked(w, 0x7f20fc00U) == 0x1e200000U; }
-constexpr bool is_fp_imm(uint32_t w) { return masked(w, 0xff201c00U) == 0x1e201000U; }
-constexpr bool is_fp_fixed_convert(uint32_t w) { return masked(w, 0x7f200000U) == 0x1e000000U; }
+// PR #10194 DEC-R11-002. 0x1a800800 and 0x3a400010 set fixed-zero
+// fields and must remain OTHER (test_arm64_decode_native.cpp).
+constexpr bool is_cond_select(uint32_t w) { return masked(w, 0x3fe00800U) == 0x1a800000U; }
+constexpr bool is_cond_compare(uint32_t w) { return masked(w, 0x3fe00410U) == 0x3a400000U; }
+
+// PR #10194 DEC-R11-001. 0x1ea00800 has no scalar precision, and
+// 0x1e3fc000 has a reserved opcode. See test_arm64_decode_native.cpp.
+constexpr uint32_t fp_type(uint32_t w) { return (w >> 22) & 3U; }
+constexpr bool is_fp_cond_select(uint32_t w) { return masked(w, 0xff200c00U) == 0x1e200c00U && fp_type(w) != 2; }
+constexpr bool is_fp_dp2(uint32_t w) { return masked(w, 0xff200c00U) == 0x1e200800U && fp_type(w) != 2; }
+constexpr bool is_fp_dp3(uint32_t w) { return masked(w, 0xff000000U) == 0x1f000000U && fp_type(w) != 2; }
+constexpr bool is_fp_dp1(uint32_t w) {
+  if (masked(w, 0xff207c00U) != 0x1e204000U || fp_type(w) == 2) return false;
+  const unsigned op = (w >> 15) & 63U;
+  if (op == 6) return fp_type(w) == 1; // BFCVT
+  if (op >= 4 && op <= 7) return op - 4 != fp_type(w); // FCVT
+  return op != 13 && (op < 16 || (op <= 19 && fp_type(w) != 3));
+}
+constexpr bool is_fp_compare(uint32_t w) {
+  return masked(w, 0xff20fc07U) == 0x1e202000U && fp_type(w) != 2 &&
+         (!(w & 8U) || reg_rm(w) == 0);
+}
+constexpr bool is_fp_to_int(uint32_t w) {
+  if (masked(w, 0x7f20fc00U) != 0x1e200000U) return false;
+  const unsigned op = (w >> 16) & 31U;
+  const unsigned sf = w >> 31;
+  if (fp_type(w) == 2) return sf && (op == 14 || op == 15); // FMOV D[1]
+  if (op == 30) return !sf && fp_type(w) == 1; // FJCVTZS
+  if (op == 6 || op == 7) return fp_type(w) == 3 || sf == fp_type(w);
+  return op < 6 || (op & 7U) < 2;
+}
+constexpr bool is_fp_imm(uint32_t w) { return masked(w, 0xff201fe0U) == 0x1e201000U && fp_type(w) != 2; }
+constexpr bool is_fp_fixed_convert(uint32_t w) {
+  if (masked(w, 0x7f200000U) != 0x1e000000U || fp_type(w) == 2) return false;
+  const unsigned op = (w >> 16) & 30U;
+  return (op == 2 || op == 24) && ((w >> 31) || ((w >> 10) & 63U) >= 32);
+}
 constexpr bool is_simd_scalar_int_float_convert(uint32_t w) {
   return masked(w, 0xdf3ffc00U) == 0x5e21d800U;
 }
@@ -247,90 +276,23 @@ constexpr bool is_ldapur_stlur(uint32_t w) {
 
 constexpr bool is_ldraa_ldrab(uint32_t w) { return masked(w, 0xff200400U) == 0xf8200400U; }
 
-constexpr bool is_neon_struct_ldst(uint32_t w) {
-  return masked(w, 0xbfbf0000U) == 0x0c000000U ||
-         masked(w, 0xbfa00000U) == 0x0c800000U ||
-         masked(w, 0xbf9f0000U) == 0x0d000000U ||
-         masked(w, 0xbf800000U) == 0x0d800000U;
-}
+using hex::arm64::is_neon_struct_ldst;
+using hex::arm64::NeonStructInfo;
+using hex::arm64::decode_neon_struct;
 
-struct NeonStructInfo {
-  bool valid;
-  bool is_load;
-  bool is_single;
-  bool is_replicate;
-  bool is_post;
-  bool is_q;
-  uint8_t struct_n;   // 1..4 for ld1..ld4 / st1..st4 / ld1r..ld4r
-  uint8_t num_regs;   // 1..4 registers in list
-  uint8_t elem_size;  // 1, 2, 4, or 8 bytes
-  uint8_t lane_index; // lane index for single-lane forms
-  uint8_t total_bytes;
-};
-
-constexpr NeonStructInfo decode_neon_struct(uint32_t w) {
-  NeonStructInfo info{};
-  if (!is_neon_struct_ldst(w)) return info;
-  info.is_q = ((w >> 30) & 1U) != 0U;
-  info.is_single = ((w >> 24) & 1U) != 0U;
-  info.is_post = ((w >> 23) & 1U) != 0U;
-  info.is_load = ((w >> 22) & 1U) != 0U;
-  if (!info.is_single) {
-    const uint32_t opcode = (w >> 12) & 0xfU;
-    const uint32_t size = (w >> 10) & 3U;
-    switch (opcode) {
-      case 0U: info.struct_n = 4U; info.num_regs = 4U; break;
-      case 2U: info.struct_n = 1U; info.num_regs = 4U; break;
-      case 4U: info.struct_n = 3U; info.num_regs = 3U; break;
-      case 6U: info.struct_n = 1U; info.num_regs = 3U; break;
-      case 7U: info.struct_n = 1U; info.num_regs = 1U; break;
-      case 8U: info.struct_n = 2U; info.num_regs = 2U; break;
-      case 10U: info.struct_n = 1U; info.num_regs = 2U; break;
-      default: return info;
-    }
-    if (!info.is_q && size == 3U && info.struct_n != 1U) return info;
-    info.elem_size = static_cast<uint8_t>(1U << size);
-    info.total_bytes = static_cast<uint8_t>(info.num_regs * (info.is_q ? 16U : 8U));
-    info.valid = true;
-    return info;
+// PR #10194 DEC-004 (test_arm64_decode_native.cpp). 0xc8c00000 is
+// unallocated. Check the fixed fields before reporting *any* memory effect.
+constexpr bool valid_exclusive_or_cas(uint32_t w) {
+  const bool ordered = (w & (1U << 23)) != 0;
+  const bool load = (w & (1U << 22)) != 0;
+  const bool pair = (w & (1U << 21)) != 0;
+  const bool rt2_fixed = ((w >> 10) & 31U) == 31U;
+  const bool rs_fixed = reg_rm(w) == 31U;
+  if (ordered) return rt2_fixed && (pair || rs_fixed); // CAS or LD(A)R/ST(L)R
+  if (pair && (w >> 30) < 2U) {
+    return rt2_fixed && ((reg_rm(w) | reg_rd(w)) & 1U) == 0U; // CASP starts at even registers
   }
-  const uint32_t r_bit = (w >> 21) & 1U;
-  const uint32_t opcode = (w >> 13) & 7U;
-  const uint32_t s_bit = (w >> 12) & 1U;
-  const uint32_t size = (w >> 10) & 3U;
-  const uint8_t selem = static_cast<uint8_t>((((opcode & 1U) << 1) | r_bit) + 1U);
-  info.struct_n = selem;
-  info.num_regs = selem;
-  const uint32_t scale = opcode >> 1;
-  if (scale == 3U) {
-    if (!info.is_load || s_bit != 0U) return info;
-    info.is_replicate = true;
-    info.elem_size = static_cast<uint8_t>(1U << size);
-    info.total_bytes = static_cast<uint8_t>(selem * info.elem_size);
-    info.valid = true;
-    return info;
-  }
-  if (scale == 0U) {
-    info.elem_size = 1U;
-    info.lane_index = static_cast<uint8_t>(((info.is_q ? 1U : 0U) << 3) | (s_bit << 2) | size);
-  } else if (scale == 1U) {
-    if ((size & 1U) != 0U) return info;
-    info.elem_size = 2U;
-    info.lane_index = static_cast<uint8_t>(((info.is_q ? 1U : 0U) << 2) | (s_bit << 1) | (size >> 1));
-  } else {
-    if ((size & 2U) != 0U) return info;
-    if ((size & 1U) == 0U) {
-      info.elem_size = 4U;
-      info.lane_index = static_cast<uint8_t>(((info.is_q ? 1U : 0U) << 1) | s_bit);
-    } else {
-      if (s_bit != 0U) return info;
-      info.elem_size = 8U;
-      info.lane_index = info.is_q ? 1U : 0U;
-    }
-  }
-  info.total_bytes = static_cast<uint8_t>(selem * info.elem_size);
-  info.valid = true;
-  return info;
+  return (pair || rt2_fixed) && (!load || rs_fixed);
 }
 
 constexpr uint8_t classify_memory_kind(uint32_t w) {
@@ -342,7 +304,8 @@ constexpr uint8_t classify_memory_kind(uint32_t w) {
     return ni.is_load ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   const uint32_t atomic_class = masked(w, 0x3f000000U);
-  if (atomic_class == 0x08000000U) return HEX_ARM64_KIND_ATOMIC;
+  if (atomic_class == 0x08000000U)
+    return valid_exclusive_or_cas(w) ? HEX_ARM64_KIND_ATOMIC : HEX_ARM64_KIND_OTHER;
   if (atomic_class == 0x38000000U && ((w >> 21) & 1U) == 1U && ((w >> 10) & 3U) == 0U) {
     if (((w >> 12) & 0xfU) < 9U) return HEX_ARM64_KIND_ATOMIC;
   }
@@ -645,8 +608,7 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   }
   if (is_ret_sppc_imm(w)) {
     mn.append(((w >> 21) & 1U) ? "retabsppc" : "retaasppc");
-    const uint64_t imm16 = static_cast<uint64_t>((w >> 5) & 0xffffU);
-    ops.append_imm_hex(d.pc - (imm16 << 2U));
+    ops.append_imm_hex(d.target);
     return;
   }
   if (masked(w, 0xfffffc1fU) == 0xd61f0000U) {
@@ -1354,6 +1316,12 @@ int32_t hex_arm64_literal_target(uint32_t w, uint64_t pc, uint64_t* out_target) 
 }
 
 int32_t hex_arm64_word_target(uint32_t w, uint64_t pc, uint64_t* out_target) {
+  // PR #10194 DEC-R10-003. 0x5500201f at 0x10000 references 0xfc00
+  // as its authentication label (not a branch). See test_arm64_decode_native.cpp.
+  if (out_target && is_ret_sppc_imm(w)) {
+    *out_target = pc - (((w >> 5) & 0xffffU) << 2);
+    return 1;
+  }
   if (hex_arm64_branch_imm26(w, pc, out_target)) return 1;
   if (hex_arm64_cond_branch_target(w, pc, out_target)) return 1;
   return hex_arm64_literal_target(w, pc, out_target);
@@ -1512,6 +1480,7 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
 
   // Exclusive / acquire-release / CAS / CASP
   if (atomic_class == 0x08000000U) {
+    if (!valid_exclusive_or_cas(w)) return 0;
     const uint32_t size_code = (w >> 30) & 3U;
     const bool bit23 = ((w >> 23) & 1U) == 1U;
     const bool acquire_bit = ((w >> 22) & 1U) == 1U;
