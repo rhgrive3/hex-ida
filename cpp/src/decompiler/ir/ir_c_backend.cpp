@@ -1267,6 +1267,14 @@ struct LoweringCtx {
           if (msb_set || out_of_width) {
             return required_cast(CType::i(cmp_w), e, addr, blk);
           }
+          // REG-PRINT-U64-CMP (test_c_printer_native, lt17): CMP X0,#17
+          // followed by CSET LT must accept -1. A shared unsigned immediate
+          // must not force an unsigned comparison. The sign and range checks
+          // above prove that the signed literal has the same value.
+          if (e->type.equals(CType::u(64u)) &&
+              (e->flags & (kCExprFlagSigned | kCExprFlagPreferHex)) == 0u)
+            return builder->make_const_int(trunc, CType::i(cmp_w), true, false,
+                                           e->source_addr, e->source_block);
           return e;
         } else {
           const bool neg_signed =
