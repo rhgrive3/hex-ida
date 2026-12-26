@@ -753,7 +753,8 @@ static void test_atomic_cas_fail_closed_and_diag() {
     insts[3].src2 = 2u;
   };
   auto run_cas = [](IrInst* insts, uint32_t cnt, uint32_t ret_val,
-                    const IrCBackendConfig& cfg = {}) -> IrCBackendResult {
+                    const IrCBackendConfig& cfg = {},
+                    const TilSymbolTable* symbols = nullptr) -> IrCBackendResult {
     static BlockTerm term{};
     term = {TERM_RET, 64, 0, 0, ret_val, -1, -1, 0x9010};
     hex::Arena arena;
@@ -765,6 +766,7 @@ static void test_atomic_cas_fail_closed_and_diag() {
     in.block_terms = &term;
     in.block_count = 1u;
     in.entry_block = 0u;
+    in.til_syms = symbols;
     IrCBackendConfig c = cfg;
     c.ret_type = CType::u(64u);
     return run_ir_c_backend(arena, in, c);
@@ -1016,6 +1018,31 @@ static void test_atomic_cas_fail_closed_and_diag() {
         assert(contains(res.printed, "__atomic_compare_exchange_n("));
       }
     }
+  }
+
+  // PR #10199: the function claims the base name, and an external call
+  // after the RMW claims the first suffix. The local must shadow neither.
+  {
+    IrInst insts[8]{};
+    make_cas_base(insts);
+    insts[3].op = OP_ATOMIC_RMW;
+    insts[3].subop = ATOMIC_LDSMAX;
+    insts[3].src2 = kNoVal;
+    insts[4] = mk_inst(OP_CALL, 64, 0, 0x9010);
+    insts[4].imm = 0xa000u;
+    const TilAddrSymbol callee{insts[4].imm, "__at_ptr_3_1", 12u};
+    const TilSymbolTable symbols{&callee, 1u};
+    IrCBackendConfig c{};
+    c.naming.default_func_name = "__at_ptr_3";
+    c.naming.default_func_name_len = 10u;
+    c.printer.emit_unk_extern_decls = true;
+    c.printer.emit_stdint_header = true;
+    const auto res = run_cas(insts, 5u, 4u, c, &symbols);
+    assert(res.ok && !res.unhandled_op_count && validate_ir_v2_c_output(res).ok);
+    assert(contains(res.printed, "extern uint64_t __at_ptr_3_1();"));
+    assert(contains(res.printed, "= __at_ptr_3_1();"));
+    assert(contains(res.printed, "uint64_t* __at_ptr_3_2;"));
+    assert(contains(res.printed, "__atomic_compare_exchange_n("));
   }
 
   // Unused malformed CAS (REG_CLASS_MEM, result not read) still fails closed.

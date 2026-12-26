@@ -56,7 +56,8 @@ static inline uint32_t format_prefixed_hex(const char* prefix, uint64_t v, char*
   return out;
 }
 
-static inline bool name_table_has_name(const IrNameTable* table, const char* name, uint32_t len) {
+static inline bool name_table_has_name(const IrNameTable* table, const char* name, uint32_t len,
+                                       const uint64_t* own_target = nullptr) {
   if (!table || !name || len == 0u) return false;
   if (table->func_name_len == len) {
     bool eq = true;
@@ -78,6 +79,14 @@ static inline bool name_table_has_name(const IrNameTable* table, const char* nam
       }
     }
     if (eq) return true;
+  }
+  // PR #10199 (test_atomic_cas_fail_closed_and_diag): a local
+  // __at_ptr_3_1 must not hide the later call __at_ptr_3_1(). A tail
+  // transfer checking its own symbol allows references to that address.
+  for (uint32_t i = 0u; i < table->call_count; ++i) {
+    const auto& symbol = table->calls[i];
+    if (own_target && symbol.target_addr == *own_target) continue;
+    if (hex::StringView(symbol.name, symbol.name_len) == hex::StringView(name, len)) return true;
   }
   return false;
 }
@@ -13209,12 +13218,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.unknown_fp_arg_bits = lctx.unknown_fp_arg_bits;
   func_ast.mixed_fp_arg_holes = lctx.mixed_fp_arg_holes;
   auto helper_conflict = [&](hex::StringView name) {
-    if (name_table_has_name(&name_table, name.data(), name.size())) return true;
-    for (uint32_t i = 0; i < name_table.call_count; ++i) {
-      const auto& symbol = name_table.calls[i];
-      if (hex::StringView(symbol.name, symbol.name_len) == name) return true;
-    }
-    return false;
+    return name_table_has_name(&name_table, name.data(), name.size());
   };
   if ((lctx.unknown_gp_arg && helper_conflict("__unknown_gp")) ||
       (lctx.unknown_fp_arg_bits && helper_conflict("__unknown_fp")) ||
@@ -13348,13 +13352,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       char buf[40];
       const auto symbol = cs && cs->name_len ? hex::StringView(cs->name, cs->name_len)
           : hex::StringView(buf, format_prefixed_hex("sub_", addr, buf, sizeof(buf)));
-      bool conflict = (cs && (cs->from_user_ctx || cs->from_til) && !cs->exact_identifier) ||
-          symbol == func_ast.name || name_table_has_name(&name_table, symbol.data(), symbol.size());
-      for (uint32_t i = 0u; i < name_table.call_count; ++i) {
-        const auto& other = name_table.calls[i];
-        if (other.target_addr != addr && hex::StringView(other.name, other.name_len) == symbol)
-          conflict = true;
-      }
+      const bool conflict = (cs && (cs->from_user_ctx || cs->from_til) && !cs->exact_identifier) ||
+          symbol == func_ast.name || name_table_has_name(&name_table, symbol.data(), symbol.size(), &addr);
       if (conflict) ++res.unhandled_op_count;
       else func_ast.arm64_frame_tail = builder.clone_str(symbol);
     }
