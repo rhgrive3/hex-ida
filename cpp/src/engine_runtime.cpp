@@ -492,28 +492,34 @@ static HexStatus hex_engine_decompile_arm64_core(
   HexStatus ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
       g_default_decomp_session,
       words, word_count, base_addr, func_name_utf8, func_name_len);
-  // Cold-start outlier retry: if a function hit OOM on a lower size tier, retry once
-  // at the capped maximum tier so order-of-execution never causes a spurious OOM.
-  if (hex::runtime::should_retry_decomp_at_max_tier(
-          ir_st, g_decomp_memory.external,
-          active_scratch->capacity(), active_emit->capacity())) {
+  // A small input can exhaust just the fixed 1 MiB emit buffer. On WASM
+  // try the 4 MiB emit buffer with the same 18 MiB scratch tier as a
+  // large input before growing memory again (wo5-large-function-oom).
+  uint32_t tier = first_tier;
+  while (tier < HEX_ENGINE_MAX_DECOMP_WORDS &&
+         hex::runtime::should_retry_decomp_at_max_tier(
+             ir_st, g_decomp_memory.external,
+             active_scratch->capacity(), active_emit->capacity())) {
+#if defined(__wasm__)
+    tier = tier <= 512u ? 2048u : HEX_ENGINE_MAX_DECOMP_WORDS;
+#else
+    tier = HEX_ENGINE_MAX_DECOMP_WORDS;
+#endif
     bool retry_oom = false;
-    hex::Arena* retry_emit = select_decomp_emit_arena(HEX_ENGINE_MAX_DECOMP_WORDS, &retry_oom);
-    hex::Arena* retry_scratch = (!retry_oom && retry_emit)
-        ? select_decomp_scratch_arena(
-              HEX_ENGINE_MAX_DECOMP_WORDS, scratch_lease, dynamic_scratch_arena, &retry_oom)
-        : nullptr;
-    if (!retry_oom && retry_emit && retry_scratch) {
-      active_emit = retry_emit;
-      active_scratch = retry_scratch;
-      hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
-      g_default_decomp_session.emit = active_emit;
-      g_default_decomp_session.scratch = active_scratch;
-      g_default_decomp_session.emit_flags = arm64_emit_flags;
-      ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
-          g_default_decomp_session,
-          words, word_count, base_addr, func_name_utf8, func_name_len);
-    }
+    hex::Arena* retry_emit = select_decomp_emit_arena(tier, &retry_oom);
+    if (retry_oom || !retry_emit) break;
+    hex::Arena* retry_scratch = select_decomp_scratch_arena(
+        tier, scratch_lease, dynamic_scratch_arena, &retry_oom);
+    if (retry_oom || !retry_scratch) break;
+    active_emit = retry_emit;
+    active_scratch = retry_scratch;
+    hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
+    g_default_decomp_session.emit = active_emit;
+    g_default_decomp_session.scratch = active_scratch;
+    g_default_decomp_session.emit_flags = arm64_emit_flags;
+    ir_st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        g_default_decomp_session,
+        words, word_count, base_addr, func_name_utf8, func_name_len);
   }
   hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
   g_default_decomp_session.scratch = &g_scratch_arena;
