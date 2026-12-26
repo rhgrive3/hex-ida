@@ -658,6 +658,31 @@ bool pass_simplify_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
       }
     }
 
+    // C7-005 (test_part3_c7_native): moving if (x == 0) break;
+    // after the closing brace loses a body-local int x (or binds an
+    // unrelated outer x). The same applies to a moved return sequence.
+    auto tail_uses_local = [&](uint32_t start, uint32_t end) {
+      for (uint32_t j = i + 1u; j < start; ++j) {
+        if (work[j].blank || work[j].indent != ind + 1u) continue;
+        Str decl = work[j].code;
+        if (!is_simple_decl_code(decl)) continue;
+        // Ignore a single initializer. For multiple declarators consider
+        // every identifier, since another declaration may follow a comma.
+        int32_t eq = decl.find_char('=');
+        if (eq >= 0 && decl.find_char(',') < 0) decl = decl.slice(0, eq);
+        for (uint32_t pos = 0; pos < decl.n; ) {
+          if (!is_ident_start(decl.p[pos])) { ++pos; continue; }
+          uint32_t begin = pos++;
+          while (pos < decl.n && is_word(decl.p[pos])) ++pos;
+          Str token = decl.slice(begin, pos);
+          for (uint32_t k = start; k < end; ++k) {
+            if (!work[k].blank && expr_has_ident(work[k].code, token)) return true;
+          }
+        }
+      }
+      return false;
+    };
+
     // 3. Tail break -> do-while
     int32_t last = prev_non_blank(work.data, close - 1);
     if (last > static_cast<int32_t>(i + 1u)) {
@@ -670,7 +695,8 @@ bool pass_simplify_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
             static_cast<int32_t>(tm.end_idx) == last) {
           int32_t prev_b = prev_non_blank(work.data, cand - 1);
           if (prev_b > static_cast<int32_t>(i) && !is_label_code(work[prev_b].code) &&
-              !has_loop_level_continue(work.data, i + 1u, static_cast<uint32_t>(cand))) {
+              !has_loop_level_continue(work.data, i + 1u, static_cast<uint32_t>(cand)) &&
+              !tail_uses_local(cand, tm.end_idx + 1u)) {
             Str neg = ctx.negate(tm.cond);
             StrBuf sb; sb.push_c(ctx.arena, "} while ("); sb.push_str(ctx.arena, neg); sb.push_c(ctx.arena, ");");
             work[i] = clone_rec_code(work[i], str_c("do {"));
@@ -699,7 +725,8 @@ bool pass_simplify_while_one(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
           int32_t prev_b = prev_non_blank(work.data, ifs - 1);
           if (prev_b > static_cast<int32_t>(i) && !is_label_code(work[prev_b].code) &&
               !has_loop_level_continue(work.data, i + 1u, static_cast<uint32_t>(ifs)) &&
-              !has_loop_level_break(work.data, i + 1u, static_cast<uint32_t>(ifs))) {
+              !has_loop_level_break(work.data, i + 1u, static_cast<uint32_t>(ifs)) &&
+              !tail_uses_local(ifs, trm.end_idx + 1u)) {
             Str neg = ctx.negate(trm.cond);
             StrBuf sb; sb.push_c(ctx.arena, "} while ("); sb.push_str(ctx.arena, neg); sb.push_c(ctx.arena, ");");
             out.len = 0u;
@@ -1149,6 +1176,21 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
     BigConst init_val = parse_const_big(found_init.rhs);
     bool proven = do_cond_statically_true(ctx, step.var_name, init_val, cond);
 
+    // C7-001/008 (test_part3_c7_native): "i < n" before i = n
+    // proves nothing after the assignment. Check every dependency between
+    // either guard and the do, including writes on both sides of the init.
+    auto remains_true = [&](GuardProof proof, const Str* mid_vars, uint32_t mid_len) {
+      if (proof.kind == GuardProofKind::None) return false;
+      auto invalidates = [&](Str name) {
+        return proof.kind == GuardProofKind::DirectTrue
+                   ? expr_has_ident(cond, name) : proof.bound_var.eq(name);
+      };
+      if (invalidates(found_init.var_name)) return false;
+      for (uint32_t m = 0; m < mid_len; ++m) if (invalidates(mid_vars[m])) return false;
+      for (uint32_t m = 0; m < inter_len; ++m) if (invalidates(inter[m].var_name)) return false;
+      return true;
+    };
+
     // Stage 2: preceding early-exit guard at same indent
     if (!proven) {
       Str mid_vars[6]; uint32_t mid_len = 0u;
@@ -1168,12 +1210,7 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
             int32_t last_b = prev_non_blank(work.data, k - 1);
             if (!gc.empty() && last_b > open && work[last_b].indent == ind + 1u && is_jump_code(work[last_b].code)) {
               GuardProof gp = guard_proves_do_cond(ctx, ctx.negate(gc), step.var_name, init_val, found_init.rhs, cond);
-              if (gp.kind == GuardProofKind::DirectTrue) { proven = true; break; }
-              if (gp.kind == GuardProofKind::BoundVar) {
-                bool clob = false;
-                for (uint32_t m = 0u; m < mid_len; ++m) if (mid_vars[m].eq(gp.bound_var)) { clob = true; break; }
-                if (!clob) { proven = true; break; }
-              }
+              proven = remains_true(gp, mid_vars, mid_len);
             }
           }
           break;
@@ -1198,12 +1235,7 @@ bool pass_do_while_to_for(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
             Str gc = if_head(work[k].code);
             if (!gc.empty()) {
               GuardProof gp = guard_proves_do_cond(ctx, gc, step.var_name, init_val, found_init.rhs, cond);
-              if (gp.kind == GuardProofKind::DirectTrue) proven = true;
-              else if (gp.kind == GuardProofKind::BoundVar) {
-                bool clob = false;
-                for (uint32_t m = 0u; m < mid_len; ++m) if (mid_vars[m].eq(gp.bound_var)) { clob = true; break; }
-                if (!clob) proven = true;
-              }
+              proven = remains_true(gp, mid_vars, mid_len);
             }
           }
           break;

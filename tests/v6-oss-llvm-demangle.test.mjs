@@ -225,7 +225,9 @@ try {
   // (e) Rust v0 deep nested path DoS (80x Nv)
   assert.equal(wasmDemangle('_R' + 'Nv'.repeat(80) + 'C3foo' + '1a'.repeat(80)).status, HEX_ERR_RESOURCE_LIMIT);
   // (f) Oversized input (> 2048 B)
-  assert.equal(ex.hex_demangle_symbol(IN_PTR, 3000, OUT_PTR, OUT_CAP, OUT_LEN_PTR), HEX_ERR_RESOURCE_LIMIT);
+  // Use the larger buffer as input so size validation is independent of aliasing.
+  assert.equal(ex.hex_demangle_symbol(OUT_PTR, 3000, IN_PTR, IN_CAP, OUT_LEN_PTR), HEX_ERR_RESOURCE_LIMIT);
+  assert.equal(ex.hex_demangle_symbol(OUT_PTR, 3000, OUT_PTR, OUT_CAP, OUT_LEN_PTR), HEX_ERR_INVALID_ARG);
   // (g) Malformed lengths
   assert.notEqual(wasmDemangle('_ZN999999999fooE').status, HEX_OK);
   assert.notEqual(

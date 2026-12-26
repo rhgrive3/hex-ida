@@ -2040,6 +2040,21 @@ int main(void) {
         << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0ULL, 0x8000000000000000ULL, 0) == 0x8000000000000000ULL);\n"
         << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x8000000000000000ULL, 0ULL, 0) == 0x8000000000000000ULL);\n"
         << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x3FF0000000000000ULL, 0x4000000000000000ULL, 0) == 0x3FF0000000000000ULL);\n"
+        // C10-004. A lone qNaN loses to a number. An sNaN wins even against a qNaN.
+        << "  for (unsigned op = 11; op <= 12; ++op) {\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0xFF800011u, 0x3F800000u, 0) == 0xFFC00011u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x7FC00011u, 0x7F800022u, 0) == 0x7FC00022u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x7F800011u, 0xFF800022u, 0) == 0x7FC00011u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x7FC00011u, 0xFFC00022u, 0) == 0x7FC00011u);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 2, 0x3F8000007FC00011ULL, 0xFFC0002240000000ULL, 0) == 0x3F80000040000000ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x3FF0000000000000ULL, 0xFFF0000000000022ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x7FF0000000000011ULL, 0xFFF8000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x7FF8000000000011ULL, 0xFFF8000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0x7FF8000000000011ULL, 0x4000000000000000ULL, 0) == 0x4000000000000000ULL);\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x80000000u, 0, 0) == (op == 11 ? 0 : 0x80000000u));\n"
+        << "    assert(__hex_neon_fp_binop(op, 64, 1, 0, 0x8000000000000000ULL, 0) == (op == 11 ? 0 : 0x8000000000000000ULL));\n"
+        << "    assert(__hex_neon_fp_binop(op, 32, 1, 0x3F800000u, 0x40000000u, 0) == (op == 11 ? 0x40000000u : 0x3F800000u));\n"
+        << "  }\n"
         << "  return 0;\n"
         << "}\n";
     }

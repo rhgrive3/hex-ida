@@ -298,6 +298,9 @@ static_assert(sizeof(Query)==16);
 bool field_access(U* p,U words,U n,U m,bool packet) {
   if (n>16384 || !m || m>65536 || words!=7+6*m+17*n) return false;
   const double limit=*reinterpret_cast<double*>(p);
+  // C9-006 (tests/wasm-auto-links.test.mjs). A limit of -1 would
+  // mark an empty query full. Zero and omitted (NaN) retain the default.
+  if (limit<0) return false;
   const double cap=limit!=limit || !limit ? 2000 : limit>4000 ? 4000 : limit;
   auto* queries=reinterpret_cast<Query*>(p+6);
   auto* code=p+6+4*m;

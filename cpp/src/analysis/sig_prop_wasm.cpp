@@ -134,18 +134,22 @@ constexpr ArgClassMeta kArgClassTable[16] = {
     {0u, ARG_DOM_ANY},    // 15: reserved
 };
 
-inline uint16_t join_arg_class(uint16_t cur, uint16_t inc) {
+inline uint16_t join_arg_class(uint16_t cur, uint16_t inc, uint16_t seed) {
   const ArgClassMeta mc = kArgClassTable[cur & 0xFu];
   const ArgClassMeta mi = kArgClassTable[inc & 0xFu];
   if (mi.rank == 0u) return cur;
   if (mc.rank == 0u) return inc;
   if (cur == inc) return cur;
-  // Never cross FLOAT <-> INT/PTR boundaries
-  if (mc.domain == ARG_DOM_FLOAT || mi.domain == ARG_DOM_FLOAT) {
+  // C2-CAND-003 (tests/decompiler/part3-c2.test.mjs): I32 and U32
+  // arriving in opposite orders must give the same class. Respect the
+  // caller's original domain, not the first edge visited for an unknown slot.
+  const auto original = kArgClassTable[seed & 0xFu];
+  if (original.rank && (original.domain == ARG_DOM_FLOAT) != (mi.domain == ARG_DOM_FLOAT)) {
     return cur;
   }
-  // Safe monotone promotion strictly by Lattice rank
-  return (mi.rank > mc.rank) ? inc : cur;
+  // As with join_til_id, break ties by canonical ID within a rank.
+  if (mi.rank == mc.rank) return inc < cur ? inc : cur;
+  return mi.rank > mc.rank ? inc : cur;
 }
 
 inline uint8_t decayed_confidence(uint8_t callee_conf) {
@@ -263,7 +267,8 @@ bool propagate_single_caller(
         const uint16_t c_cls = static_cast<uint16_t>((callee.arg_class_packed >> (k * 4u)) & 0xFu);
         const uint16_t m_cls =
             static_cast<uint16_t>((caller.arg_class_packed >> (src_reg * 4u)) & 0xFu);
-        const uint16_t joined_cls = join_arg_class(m_cls, c_cls);
+        const uint16_t seed = (before.arg_class_packed >> (src_reg * 4u)) & 0xFu;
+        const uint16_t joined_cls = join_arg_class(m_cls, c_cls, seed);
         if (joined_cls != m_cls) {
           caller.arg_class_packed = static_cast<uint16_t>(
               (caller.arg_class_packed & ~(0xFu << (src_reg * 4u))) |
@@ -493,7 +498,13 @@ HexStatus hex_analyze_callgraph_scc_order(
   if ((reinterpret_cast<uintptr_t>(scratch_ptr) & 7u) != 0u) {
     return HEX_ERR_INVALID_ARG;
   }
-  if (num_edges > 0u && (edge_src == nullptr || edge_dst == nullptr)) {
+  // C2-CAND-002 (tests/decompiler/part3-c2.test.mjs): reject e.g. out_scc_id+1
+  // byte before any access. WASM permits unaligned loads, C++ uint32_t does not.
+  const auto aligned = [](const uint32_t* p) {
+    return (reinterpret_cast<uintptr_t>(p) & (alignof(uint32_t) - 1u)) == 0u;
+  };
+  if (!aligned(out_scc_id) || !aligned(out_topo_nodes) || !aligned(out_num_sccs) ||
+      (num_edges > 0u && (!edge_src || !edge_dst || !aligned(edge_src) || !aligned(edge_dst)))) {
     return HEX_ERR_INVALID_ARG;
   }
 

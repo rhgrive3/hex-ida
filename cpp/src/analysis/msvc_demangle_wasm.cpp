@@ -13,31 +13,23 @@
 namespace hex_msvc_demangle_detail {
 
 constexpr size_t   kMsvcHeapArenaCap  = 256u * 1024u;
-constexpr size_t   kMsvcOomDrainCap   = 256u * 1024u;
-constexpr size_t   kMsvcTotalArenaCap = kMsvcHeapArenaCap + kMsvcOomDrainCap;
 constexpr uint32_t kMaxMsvcInputLen   = 2048u;
 constexpr size_t   kOutBufCap         = 16384u;
 
-alignas(16) static uint8_t g_heap_arena[kMsvcTotalArenaCap];
+alignas(16) static uint8_t g_heap_arena[kMsvcHeapArenaCap];
 alignas(8)  static char    g_out_buf[kOutBufCap];
 static bool        g_arena_oom       = false;
 static bool        g_out_overflow    = false;
 
-// Soft and hard limits belong to one arena configuration. Only native
-// tests can lower them, and the hard limit is configurable only when
-// native exceptions can report its exhaustion as a typed error.
+// C3-005: fail on the first refused allocation, including in -fno-exceptions
+// WASM. The native test sweeps every byte limit for ?func@@YAHH@Z and
+// recursive types (cpp/tests/test_demangler_engine_native.cpp).
 struct ArenaState {
   size_t cursor = 0u;
   size_t soft = kMsvcHeapArenaCap;
-#if !defined(__wasm__) && defined(__cpp_exceptions)
-  size_t hard = kMsvcTotalArenaCap;
-#endif
+  size_t hard = kMsvcHeapArenaCap;
 };
 static ArenaState g_arena = {};
-
-#if !defined(__wasm__) && defined(__cpp_exceptions)
-struct ArenaExhausted {};
-#endif
 
 inline void reset_arena() {
   g_arena.cursor = 0u;
@@ -47,60 +39,23 @@ inline void reset_arena() {
 
 
 inline void* arena_alloc(size_t sz, size_t align = 8u) {
+  if (g_arena_oom) return nullptr;
   if (sz == 0u) sz = 1u;
   if (align < 8u) align = 8u;
   const size_t mask = align - 1u;
-  if (g_arena.cursor > kMsvcTotalArenaCap - mask) {
+  if (mask > g_arena.hard || g_arena.cursor > g_arena.hard - mask) {
     g_arena_oom = true;
     return nullptr;
   }
   const size_t aligned = (g_arena.cursor + mask) & ~mask;
-  const size_t soft_cap = (g_arena.soft <= kMsvcHeapArenaCap) ? g_arena.soft : kMsvcHeapArenaCap;
-  if (aligned > soft_cap || sz > soft_cap - aligned) {
+  const size_t cap = g_arena.soft < g_arena.hard ? g_arena.soft : g_arena.hard;
+  if (aligned > cap || sz > cap - aligned) {
     g_arena_oom = true;
     return nullptr;
   }
   void* p = g_heap_arena + aligned;
   g_arena.cursor = aligned + sz;
   return p;
-}
-
-// Some LLVM AST construction routines dereference allocation results without
-// a check. A soft-limit failure permits a bounded drain in distinct arena slots
-// and is reported as HEX_ERR_OOM by the entry point. If even the reserve cannot
-// fulfill the full request, stop before exposing a short or aliased buffer.
-// The native ABI catches this private exhaustion sentinel when C++ exceptions
-// are enabled. WASM and exception-disabled native builds retain the hard trap.
-inline void* arena_alloc_nonnull(size_t sz, size_t align = 8u) {
-  if (sz == 0u) sz = 1u;
-  if (align < 8u) align = 8u;
-  const size_t mask = align - 1u;
-  const size_t soft_cap = (g_arena.soft <= kMsvcHeapArenaCap) ? g_arena.soft : kMsvcHeapArenaCap;
-#if !defined(__wasm__) && defined(__cpp_exceptions)
-  // Tests can drive the actual hard-stop path with a small arena and an
-  // ordinary compiler-emitted symbol. Production keeps the full reserve.
-  const size_t hard_cap = g_arena.hard;
-  if (mask <= hard_cap && g_arena.cursor <= hard_cap - mask) {
-#else
-  constexpr size_t hard_cap = kMsvcTotalArenaCap;
-  if (g_arena.cursor <= kMsvcTotalArenaCap - mask) {
-#endif
-    const size_t aligned = (g_arena.cursor + mask) & ~mask;
-    if (aligned > soft_cap || sz > soft_cap - aligned) {
-      g_arena_oom = true;
-    }
-    if (aligned <= hard_cap && sz <= hard_cap - aligned) {
-      void* p = g_heap_arena + aligned;
-      g_arena.cursor = aligned + sz;
-      return p;
-    }
-  }
-  g_arena_oom = true;
-#if !defined(__wasm__) && defined(__cpp_exceptions)
-  throw ArenaExhausted{};
-#else
-  __builtin_trap();
-#endif
 }
 
 inline size_t c_strlen(const char* s) {
@@ -540,10 +495,8 @@ std::optional<size_t> getArm64ECInsertionPointInMangledName(std::string_view Man
 
 #include "../../third_party/llvm-demangle/MicrosoftDemangleNodes.cpp"
 
-// Provide an OOM-safe ArenaAllocator for MicrosoftDemangle.cpp backed directly
-// by hex_msvc_demangle_detail::g_heap_arena + OOM drain reserve (zero global
-// operator new/delete dependency, zero nullptr returns to unchecked upstream
-// LLVM callers).
+// The parser checks fallible allocations before dereference. Also set its
+// Error flag so callers never print or back-reference an incomplete tree.
 #define LLVM_DEMANGLE_MICROSOFTDEMANGLE_H
 namespace llvm {
 namespace ms_demangle {
@@ -552,36 +505,36 @@ constexpr size_t AllocUnit = 4096;
 
 class ArenaAllocator {
 public:
-  ArenaAllocator() = default;
-  ~ArenaAllocator() = default;
+  explicit ArenaAllocator(bool &Error) : Error(Error) {}
   ArenaAllocator(const ArenaAllocator &) = delete;
   ArenaAllocator &operator=(const ArenaAllocator &) = delete;
 
   char *allocUnalignedBuffer(size_t Size) {
-    return reinterpret_cast<char *>(hex_msvc_demangle_detail::arena_alloc_nonnull(Size, 1u));
+    return static_cast<char *>(allocate(Size, 1u));
   }
 
-  template <typename T, typename... Args> T *allocArray(size_t Count) {
+  template <typename T> T *allocArray(size_t Count) {
     static_assert(alignof(T) <= 16u);
-    if (Count == 0u) {
-      return reinterpret_cast<T *>(hex_msvc_demangle_detail::arena_alloc_nonnull(sizeof(T), alignof(T)));
+    if (Count > hex_msvc_demangle_detail::kMsvcHeapArenaCap / sizeof(T)) {
+      Error = hex_msvc_demangle_detail::g_arena_oom = true;
+      return nullptr;
     }
-    if (Count > hex_msvc_demangle_detail::kMsvcTotalArenaCap / sizeof(T)) {
-      hex_msvc_demangle_detail::g_arena_oom = true;
-#if !defined(__wasm__) && defined(__cpp_exceptions)
-      throw hex_msvc_demangle_detail::ArenaExhausted{};
-#else
-      __builtin_trap();
-#endif
-    }
-    void *Mem = hex_msvc_demangle_detail::arena_alloc_nonnull(Count * sizeof(T), alignof(T));
-    return new (Mem) T[Count]();
+    void *Mem = allocate((Count ? Count : 1u) * sizeof(T), alignof(T));
+    return Mem ? new (Mem) T[Count]() : nullptr;
   }
 
   template <typename T, typename... Args> T *alloc(Args &&... ConstructorArgs) {
     static_assert(alignof(T) <= 16u);
-    void *Mem = hex_msvc_demangle_detail::arena_alloc_nonnull(sizeof(T), alignof(T));
-    return new (Mem) T(std::forward<Args>(ConstructorArgs)...);
+    void *Mem = allocate(sizeof(T), alignof(T));
+    return Mem ? new (Mem) T(std::forward<Args>(ConstructorArgs)...) : nullptr;
+  }
+
+private:
+  bool &Error;
+  void *allocate(size_t Size, size_t Align) {
+    void *Mem = hex_msvc_demangle_detail::arena_alloc(Size, Align);
+    if (!Mem) Error = true;
+    return Mem;
   }
 };
 
@@ -691,7 +644,7 @@ private:
   uint8_t demangleCharLiteral(std::string_view &MangledName);
   std::pair<Qualifiers, bool> demangleQualifiers(std::string_view &MangledName);
 
-  ArenaAllocator Arena;
+  ArenaAllocator Arena{Error};
   BackrefContext Backrefs;
 };
 
@@ -730,7 +683,11 @@ static bool is_msvc_nesting_safe(const uint8_t* p, uint32_t len) {
       ++i;
       continue;
     }
-    if (c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B') {
+    // C3-003: ?<160 P characters>@@YAHH@Z is a plain identifier.
+    // Template arguments may encode pointers even before the first @@.
+    // See check_part3_demanglers in test_demangler_engine_native.cpp.
+    if ((after_sep || tmpl_depth > 0u) &&
+        (c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B')) {
       if (++ptr_total > 128u) return false;
     }
     if (!after_sep) continue;
@@ -794,25 +751,11 @@ extern "C" int32_t hex_demangle_msvc_impl(
   }
 
   int status = 0;
-#if !defined(__wasm__) && defined(__cpp_exceptions)
-  char* res = nullptr;
-  try {
-    res = llvm::microsoftDemangle(
-        std::string_view(reinterpret_cast<const char*>(in_ptr), in_len),
-        nullptr,
-        &status,
-        llvm::MSDF_None);
-  } catch (const hex_msvc_demangle_detail::ArenaExhausted&) {
-    // Only the arena sentinel is caught; the common OOM epilogue below
-    // leaves no partial output and returns the existing C ABI error code.
-  }
-#else
   char* res = llvm::microsoftDemangle(
       std::string_view(reinterpret_cast<const char*>(in_ptr), in_len),
       nullptr,
       &status,
       llvm::MSDF_None);
-#endif
   if (hex_msvc_demangle_detail::g_arena_oom ||
       (hex_demangle_swift_arena_oom && hex_demangle_swift_arena_oom())) {
     *out_len = 0u;
@@ -860,16 +803,17 @@ extern "C" void hex_msvc_demangle_set_arena_cap_for_test(size_t cap) {
           ? hex_msvc_demangle_detail::kMsvcHeapArenaCap
           : cap;
 }
-#if defined(__cpp_exceptions)
+#endif
+
+#if !defined(__wasm__) || defined(HEX_DEMANGLE_TESTING)
 extern "C" void hex_msvc_demangle_set_hard_arena_cap_for_test(size_t cap) {
   hex_msvc_demangle_detail::g_arena.hard =
-      (cap == 0u || cap > hex_msvc_demangle_detail::kMsvcTotalArenaCap)
-          ? hex_msvc_demangle_detail::kMsvcTotalArenaCap
+      (cap == 0u || cap > hex_msvc_demangle_detail::kMsvcHeapArenaCap)
+          ? hex_msvc_demangle_detail::kMsvcHeapArenaCap
           : cap;
 }
 
 extern "C" size_t hex_msvc_demangle_arena_used_for_test() {
   return hex_msvc_demangle_detail::g_arena.cursor;
 }
-#endif
 #endif

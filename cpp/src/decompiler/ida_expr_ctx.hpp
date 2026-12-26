@@ -19,6 +19,7 @@ struct VarInfo {
   Type       type = kUnknown;
   Type       live_type = kUnknown;
   bool       param = false;
+  bool       is_volatile = false;
   int32_t    rec_idx = -1;
   Str        init_str = {nullptr, 0};
   bool       has_init = false;
@@ -38,6 +39,7 @@ struct ArrayInfo {
 struct StmtItem {
   uint32_t rec_idx = 0u;
   Stmt     st;
+  bool     touches_volatile = false;
   int32_t  decl_vid = -1;
 };
 

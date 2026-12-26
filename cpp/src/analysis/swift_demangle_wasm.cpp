@@ -604,6 +604,14 @@ class vector {
   size_t size_ = 0u;
   size_t cap_  = 0u;
 
+  // C3-C01: a write after a failed grow must not leave pointers for the
+  // next symbol after reset_arena() (docs/audit/repro-pr-9993-c2-demangle.mjs).
+  mutable T fallback_{};
+  T& oom_fallback() const noexcept {
+    hex_swift_demangle_detail::g_swift_arena_oom = true;
+    return fallback_;
+  }
+
   bool grow(size_t min_cap) {
     if (data_ && min_cap <= cap_) return true;
     constexpr size_t kMaxElems = hex_swift_demangle_detail::kSwiftHeapArenaCap / sizeof(T);
@@ -703,11 +711,6 @@ class vector {
     for (size_t i = size_; i < n; ++i) new (data_ + i) T();
     size_ = n;
   }
-  static T& oom_fallback() noexcept {
-    hex_swift_demangle_detail::g_swift_arena_oom = true;
-    alignas(T) static unsigned char buf[sizeof(T)] = {};
-    return *reinterpret_cast<T*>(buf);
-  }
   T& back() noexcept { return (data_ && size_ > 0u) ? data_[size_ - 1u] : oom_fallback(); }
   const T& back() const noexcept { return (data_ && size_ > 0u) ? data_[size_ - 1u] : oom_fallback(); }
   T& front() noexcept { return (data_ && size_ > 0u) ? data_[0] : oom_fallback(); }
@@ -788,6 +791,24 @@ class function<R(Args...)> {
 };
 
 }  // namespace std
+
+#ifdef HEX_DEMANGLE_TESTING
+extern "C" bool hex_swift_demangle_vector_reset_for_test() {
+  using namespace hex_swift_demangle_detail;
+  reset_arena();
+  {
+    std::vector<uint32_t> first;
+    first.reserve(kSwiftHeapArenaCap);
+    if (!g_swift_arena_oom) return false;
+    first.front() = 42u;
+  }
+  reset_arena();
+  std::vector<uint32_t> second;
+  const bool clean = second.front() == 0u && g_swift_arena_oom;
+  reset_arena();
+  return clean;
+}
+#endif
 
 // ============================================================================
 // 3. Minimal llvm:: Shim (StringRef, Align, function_ref, interleave, macros)
@@ -1082,7 +1103,9 @@ SWIFT_END_INLINE_NAMESPACE
 namespace {
 bool is_swift_nesting_safe(const char* s, uint32_t len) {
   constexpr uint32_t kMaxSwiftDepth = 64u;
-  uint32_t generic_depth = 0u;
+  // C3-004: each yt constructs a tuple even though it closes immediately.
+  // Bound total work before parsing (docs/audit/repro-pr-9993-c2-demangle.mjs).
+  uint32_t generic_count = 0u;
   uint32_t sugar_count = 0u;
   uint32_t i = 0u;
   if (len >= 3u && s[0] == '_' && s[1] == '$' && (s[2] == 's' || s[2] == 'S')) i = 3u;
@@ -1090,6 +1113,12 @@ bool is_swift_nesting_safe(const char* s, uint32_t len) {
 
   while (i < len) {
     const char c = s[i];
+    if ((c == 'S' || c == 'A') && i + 1u < len && s[i + 1u] >= '0' && s[i + 1u] <= '9') {
+      // Substitution repeat counts are not identifier lengths.
+      ++i;
+      while (i < len && s[i] >= '0' && s[i] <= '9') ++i;
+      continue;
+    }
     if (c >= '1' && c <= '9') {
       uint32_t num = 0u;
       bool overflow = false;
@@ -1102,10 +1131,10 @@ bool is_swift_nesting_safe(const char* s, uint32_t len) {
         }
         ++j;
       }
-      if (!overflow && num <= len - j) {
-        i = j + num;
-        continue;
-      }
+      // A terminal length with no following symbol context (e.g. $s130
+      // + 65 Sg) must not hide all remaining operators from the preflight.
+      i = !overflow && num < len - j ? j + num : j;
+      continue;
     }
     if (c == 'S' && i + 1u < len) {
       const char n = s[i + 1u];
@@ -1116,12 +1145,7 @@ bool is_swift_nesting_safe(const char* s, uint32_t len) {
         continue;
       }
     }
-    if (c == 'y') {
-      generic_depth += 1u;
-      if (generic_depth > kMaxSwiftDepth) return false;
-    } else if (c == 'G' || c == 't') {
-      if (generic_depth > 0u) generic_depth -= 1u;
-    }
+    if (c == 'y' && ++generic_count > kMaxSwiftDepth) return false;
     ++i;
   }
   return true;

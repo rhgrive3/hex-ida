@@ -105,7 +105,7 @@ static bool parse_local_decl(VolatileArena& arena, Str code,
       while (p < base.n && is_ws(base.p[p])) ++p;
       ++tcnt;
       if (p < base.n) {
-        if (!(tok.eq_c("const") || tok.eq_c("unsigned") || tok.eq_c("signed") ||
+        if (!(tok.eq_c("const") || tok.eq_c("volatile") || tok.eq_c("unsigned") || tok.eq_c("signed") ||
               tok.eq_c("struct") || tok.eq_c("long"))) {
           return false;
         }
@@ -155,7 +155,10 @@ static void walk_uses(TidyCtx& c, uint32_t nid, uint32_t item_idx, uint8_t part,
   const ExprNode& n = c.pool.nodes[nid];
   if (n.kind == NK_ID) {
     int32_t vid = c.find_var(n.text);
-    if (vid >= 0) record_use(c, static_cast<uint32_t>(vid), item_idx, pstack, plen, part);
+    if (vid >= 0) {
+      if (c.vars[static_cast<uint32_t>(vid)].is_volatile) c.items[item_idx].touches_volatile = true;
+      record_use(c, static_cast<uint32_t>(vid), item_idx, pstack, plen, part);
+    }
     return;
   }
   switch (n.kind) {
@@ -331,6 +334,7 @@ bool TidyCtx::init_and_parse() {
     vi.type = pt;
     vi.live_type = pt;
     vi.param = true;
+    vi.is_volatile = ptype.has_word(str_c("volatile"));
     uint32_t vid = vars.len;
     if (!vars.push(arena, vi) || !param_vids.push(arena, vid)) return false;
   }
@@ -367,6 +371,7 @@ bool TidyCtx::init_and_parse() {
     vi.type = dt;
     vi.live_type = dt;
     vi.param = false;
+    vi.is_volatile = dtype.has_word(str_c("volatile"));
     vi.rec_idx = static_cast<int32_t>(i);
     vi.init_str = dinit;
     vi.has_init = has_init;
@@ -405,6 +410,15 @@ bool TidyCtx::init_and_parse() {
       !global_i32.init(arena, vcap) || !cur_u32.init(arena, vcap) ||
       !cur_i32.init(arena, vcap) || !zero_vars.init(arena, vcap)) {
     return false;
+  }
+
+  // C6-CAND-001 (part3-c5.test.mjs): record volatile int y so (void)y
+  // survives, but never narrow a volatile load or store to a different width.
+  for (uint32_t i = 0u; i < vars.len; ++i) {
+    if (vars[i].is_volatile) {
+      opaque.set(i);
+      opaque_ptr.set(i);
+    }
   }
 
   // 5. Parse all statements & collect opaque / opaquePtr

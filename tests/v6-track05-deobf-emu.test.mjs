@@ -383,6 +383,21 @@ test('2. CFF Unflatten detects OLLVM dispatcher and recovers original CFG edges'
     { src: 3, dst: 5, kind: CFF_EDGE_UNCOND, cond_id: 0 },
     { src: 4, dst: 5, kind: CFF_EDGE_UNCOND, cond_id: 0 },
   ]);
+
+  // C1-001: block 6 stops being a pure dispatcher spine.
+  for (const flags of [CFF_BLK_UPDATES_STATE, CFF_BLK_HAS_EXIT, CFF_BLK_COND_UPDATE]) {
+    const changed = writeCffBlocks([...blocks.slice(0, 6), {
+      block_id: 6, state_var_id: 1, flags, next_state_true: 999n,
+    }]);
+    assert.equal(EXPORTS.hex_cff_unflatten(
+      changed, blocks.length, edgePtr, inEdges.length, outEdgesPtr, 32, resPtr
+    ), HEX_OK);
+    const aborted = readCffResult(resPtr);
+    assert.equal(aborted.status, CFF_STATUS_ABORT_GUARD);
+    assert.equal(aborted.guard_fail_reason, CFF_GUARD_UNRESOLVED_EDGE);
+    assert.equal(aborted.recovered_edge_count, 0);
+    assert.deepEqual(readCffEdges(outEdgesPtr, recovered.length), recovered);
+  }
 });
 
 test('3. CFF Unflatten fail-closes on natural FSM, uninitialized entry, and duplicate block_id', () => {
@@ -533,7 +548,7 @@ test('6. MBA 3-layer proof rejects non-linear, cyclic DAGs, and handles 32-stage
   const outRootPtr = alloc.alloc(4, 4);
   const proofPtr = alloc.alloc(96, 8);
 
-  // (a) Non-linear (x + 1) & y: passes Layer 1, fails Layer 2 & 3 -> committed=0
+  // (a) Non-linear (x + 1) & y: outside the linear proof domain (#10174)
   const nonLinear = [
     { op: MBA_VAR, lhs: 0 },
     { op: MBA_CONST, imm: 1n },
@@ -543,7 +558,7 @@ test('6. MBA 3-layer proof rejects non-linear, cyclic DAGs, and handles 32-stage
   ];
   assert.equal(EXPORTS.hex_mba_simplify(writeMbaNodes(nonLinear), nonLinear.length, 4, outPtr, 32, outRootPtr, proofPtr), HEX_OK);
   const p = readMbaProof(proofPtr);
-  assert.equal(p.layer1_tt_ok, 1);
+  assert.equal(p.layer1_tt_ok, 0);
   assert.equal(p.layer2_basis_ok, 0);
   assert.equal(p.layer3_rand64_ok, 0);
   assert.equal(p.committed, 0);

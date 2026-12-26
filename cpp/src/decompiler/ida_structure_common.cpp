@@ -1276,6 +1276,9 @@ bool parse_simple_init(Str code, SimpleInit* out) {
 
 bool is_pure_scalar_assign(const SimpleInit& si) {
   Str rhs = si.rhs;
+  // C7-008 (test_part3_c7_native): k = n = 0 writes n too. The loop
+  // dependency checks account only for the outer assignment's destination.
+  if (has_single_eq(rhs) || rhs.find_char(',') >= 0) return false;
   if (rhs.find_c("++") >= 0 || rhs.find_c("--") >= 0 || rhs.find_c("->") >= 0) return false;
   for (uint32_t i = 0u; i < rhs.n; ) {
     if (rhs.p[i] == '(') {
@@ -1375,9 +1378,13 @@ Str strip_cast_and_parens(Str expr) {
   return s;
 }
 
+// C7-002/003/004 (test_part3_c7_native): only parentheses are transparent
+// throughout the first-iteration proof. (int8_t)255 is negative, (uint8_t)256
+// is zero, and (int32_t)0x80000000u reverses the sign of the bound. Leave
+// casts intact so neither the literal nor identifier matchers accept them.
 BigConst parse_const_big(Str expr) {
   BigConst out;
-  Str s = strip_cast_and_parens(expr);
+  Str s = strip_outer_parens(expr);
   while (s.n > 0u && (s.p[s.n - 1u] == 'u' || s.p[s.n - 1u] == 'U' ||
                       s.p[s.n - 1u] == 'l' || s.p[s.n - 1u] == 'L')) --s.n;
   if (s.empty()) return out;
@@ -1441,8 +1448,8 @@ bool do_cond_statically_true(const StructCtx& ctx, Str var_name, const BigConst&
   Str cs = strip_outer_parens(cond);
   HexStructTopCmp cmp{};
   if (!find_top_cmp(cs, &cmp)) return false;
-  Str lhs = strip_cast_and_parens(cs.slice(0u, cmp.op_off));
-  Str rhs = strip_cast_and_parens(cs.slice(cmp.op_off + cmp.op_len, cs.n));
+  Str lhs = strip_outer_parens(cs.slice(0u, cmp.op_off));
+  Str rhs = strip_outer_parens(cs.slice(cmp.op_off + cmp.op_len, cs.n));
   if (lhs.eq(var_name)) {
     BigConst rv = parse_const_big(rhs);
     return eval_safe_int_cmp(init_val, cmp.op_code, rv);
@@ -1480,6 +1487,10 @@ GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_na
   }
   Str gs = strip_outer_parens(live_guard);
   if (has_top_level_op2(gs, '&', '&')) {
+    // C7-008: n > 0 && (n = 0, ok) can invalidate an earlier conjunct.
+    // In a || b && c, reaching the loop does not even imply c.
+    if (has_top_level_op2(gs, '|', '|') || needs_logical_group(gs) ||
+        has_side_effect_cond(gs) || gs.find_char('"') >= 0 || gs.find_char('\'') >= 0) return none;
     AVec<Str> parts;
     split_top_logical_and(const_cast<VolatileArena&>(ctx.arena), gs, parts);
     for (uint32_t i = 0u; i < parts.len; ++i) {
@@ -1492,10 +1503,10 @@ GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_na
   if (cs.eq(gs)) return {GuardProofKind::DirectTrue, {nullptr, 0u}};
   HexStructTopCmp c_cmp{}, g_cmp{};
   if (!find_top_cmp(cs, &c_cmp) || !find_top_cmp(gs, &g_cmp)) return none;
-  Str cL = strip_cast_and_parens(cs.slice(0u, c_cmp.op_off));
-  Str cR = strip_cast_and_parens(cs.slice(c_cmp.op_off + c_cmp.op_len, cs.n));
-  Str gL = strip_cast_and_parens(gs.slice(0u, g_cmp.op_off));
-  Str gR = strip_cast_and_parens(gs.slice(g_cmp.op_off + g_cmp.op_len, gs.n));
+  Str cL = strip_outer_parens(cs.slice(0u, c_cmp.op_off));
+  Str cR = strip_outer_parens(cs.slice(c_cmp.op_off + c_cmp.op_len, cs.n));
+  Str gL = strip_outer_parens(gs.slice(0u, g_cmp.op_off));
+  Str gR = strip_outer_parens(gs.slice(g_cmp.op_off + g_cmp.op_len, gs.n));
 
   // Case 1: initVal in [0, 0x7FFFFFFF], cond is `var < bound` / `var != bound` / `bound > var` / `bound != var`
   if (init_val.valid && !init_val.overflow_i64 && init_val.val >= 0 && init_val.val <= 0x7FFFFFFFLL) {
@@ -1522,7 +1533,7 @@ GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_na
     }
   }
   // Case 2: cleanInitRhs is single ident, cond is `var != 0` / `var > 0`
-  Str clean_init = strip_cast_and_parens(init_rhs);
+  Str clean_init = strip_outer_parens(init_rhs);
   if (!clean_init.empty() && is_single_ident(clean_init)) {
     BigConst zR = parse_const_big(cR);
     BigConst zL = parse_const_big(cL);
@@ -1721,37 +1732,32 @@ static const char* o0_cc_to_expr(O0CC cc) {
   }
 }
 
+// C7-007 (test_part3_c7_native): at NZCV=8, & 40 is nonzero but & 4
+// is zero. Match the entire emitted predicate, including both sides of
+// compound tests. The printer also emits the same digits without a u suffix.
+static bool matches_flag_expr(Str actual, Str pattern) {
+  uint32_t pos = 0u;
+  for (uint32_t i = 0u; i < pattern.n; ++i) {
+    if (pattern.p[i] == ' ') {
+      while (pos < actual.n && is_ws(actual.p[pos])) ++pos;
+    } else if (pattern.p[i] == 'u' && i > 0u && is_digit(pattern.p[i - 1u])) {
+      if (pos < actual.n && (actual.p[pos] == 'u' || actual.p[pos] == 'U')) ++pos;
+    } else if (pos >= actual.n || actual.p[pos++] != pattern.p[i]) {
+      return false;
+    }
+  }
+  return pos == actual.n;
+}
+
 static O0CC match_o0_flag_cond(Str cond) {
   if (cond.find_c("__hex_nzcv") < 0) return CC_NONE;
   Str s = strip_outer_parens(cond);
-  bool has_and = has_top_level_op2(s, '&', '&');
-  bool has_or  = has_top_level_op2(s, '|', '|');
-  if (has_and && s.find_c("& 4") >= 0 && s.find_c("== 0") >= 0 && s.find_c(">> 3") >= 0) return CC_GT;
-  if (has_or  && s.find_c("& 4") >= 0 && s.find_c("!= 0") >= 0 && s.find_c(">> 3") >= 0) return CC_LE;
-  if (has_and && s.find_c("& 2") >= 0 && s.find_c("!= 0") >= 0 && s.find_c("& 4") >= 0 && s.find_c("== 0") >= 0) return CC_HI;
-  if (has_or  && s.find_c("& 2") >= 0 && s.find_c("== 0") >= 0 && s.find_c("& 4") >= 0 && s.find_c("!= 0") >= 0) return CC_LS;
-  if (!has_and && !has_or) {
-    if (s.find_c("& 6") >= 0) {
-      if (s.find_c("== 2") >= 0) return CC_HI;
-      if (s.find_c("!= 2") >= 0) return CC_LS;
-    }
-    if (s.find_c(">> 3") >= 0 && s.find_c("& 1") >= 0) {
-      if (s.find_c("==") >= 0) return CC_GE;
-      if (s.find_c("!=") >= 0) return CC_LT;
-    }
-    if (s.find_c("& 4") >= 0) {
-      if (s.find_c("!= 0") >= 0) return CC_EQ;
-      if (s.find_c("== 0") >= 0) return CC_NE;
-    }
-    if (s.find_c("& 2") >= 0) {
-      if (s.find_c("!= 0") >= 0) return CC_HS;
-      if (s.find_c("== 0") >= 0) return CC_LO;
-    }
-    if (s.find_c("& 8") >= 0) {
-      if (s.find_c("!= 0") >= 0) return CC_MI;
-      if (s.find_c("== 0") >= 0) return CC_PL;
-    }
+  for (uint8_t i = CC_GT; i <= CC_PL; ++i) {
+    const auto cc = static_cast<O0CC>(i);
+    if (matches_flag_expr(s, strip_outer_parens(str_c(o0_cc_to_expr(cc))))) return cc;
   }
+  if (matches_flag_expr(s, str_c("(__hex_nzcv & 6u) == 2u"))) return CC_HI;
+  if (matches_flag_expr(s, str_c("(__hex_nzcv & 6u) != 2u"))) return CC_LS;
   return CC_NONE;
 }
 

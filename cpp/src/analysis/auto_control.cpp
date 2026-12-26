@@ -127,10 +127,13 @@ HexStatus hex_auto_control(double* s, uint32_t bytes, uint32_t cmd, uint32_t n) 
     // Each pair is an address identity and its position in the semantic
     // candidate list. Notables carry position zero. Zero identity is absent.
     for (unsigned i = 0; i < n && s[Enabled] && count < s[DeepLimit]; ++i) {
-      if (!data[2*i] || data[2*i+1] >= 2) continue;
+      // C9-008 (tests/wasm-auto-control.test.mjs). A NaN identity or
+      // position must not consume a slot reserved for the top two rows.
+      const double id = data[2*i], position = data[2*i+1];
+      if (!__builtin_isfinite(id) || id <= 0 || (position != 0 && position != 1)) continue;
       bool duplicate = false;
       for (unsigned j = 0; j < count; ++j) {
-        if (data[2*unsigned(selected[j])] == data[2*i]) { duplicate = true; break; }
+        if (data[2*unsigned(selected[j])] == id) { duplicate = true; break; }
       }
       if (!duplicate) selected[count++] = i;
     }

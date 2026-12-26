@@ -145,6 +145,9 @@ static bool same_value_cast(TidyCtx& c, uint32_t nid, uint8_t outer_w) {
   const ExprNode& n = c.pool.nodes[nid];
   Type t = parse_type_arena(c.arena, n.text);
   Type et = c.type_of(n.a, nullptr);
+  // #10197 C5-005 (part3-c5.test.mjs): with no known destination,
+  // (size_t)40ULL may be a variadic argument. Width alone cannot elide it.
+  if (outer_w == 0u && n.text.trim().eq_c("size_t")) return false;
   if (c.reexecutable && is_uintptr_or_size(n.text)) return false;
   if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CAST &&
       is_uintptr_type(c.pool.nodes[n.a].text) && !is_uintptr_type(n.text)) {
@@ -212,8 +215,10 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
   if (target_type.k == TK_PTR) {
     if (t.k == TK_PTR) {
       if (target_type.str.eq_c("void") && t.str.eq_c("void") && et.k == TK_PTR) return e.a;
+      // #10197 C6-CAND-001 (tests/decompiler/part3-c5.test.mjs): even
+      // in display mode, returning int * as _DWORD * requires the cast.
       if (!target_type.str.eq_c("fn") && same_type(c.arena, t, target_type) &&
-          ((et.k == TK_PTR && (!c.reexecutable || same_type(c.arena, et, target_type) ||
+          ((et.k == TK_PTR && (same_type(c.arena, et, target_type) ||
                                et.str.eq_c("void") || target_type.str.eq_c("void"))) ||
            (c.pool.nodes[e.a].kind == NK_NUM && is_zero_lit(c.pool.nodes[e.a].text)))) {
         return e.a;
@@ -263,6 +268,10 @@ static uint32_t literal_cast_to_suffix(TidyCtx& c, uint32_t nid) {
   if (!valid_node(c, nid)) return nid;
   const ExprNode& n = c.pool.nodes[nid];
   if (n.kind != NK_CAST) return nid;
+  // #10197 C5-005 (tests/decompiler/part3-c5.test.mjs): printf("%zu",
+  // (size_t)40) needs size_t. A ULL suffix can have the same width but
+  // a different variadic type, e.g. unsigned long on LP64.
+  if (n.text.trim().eq_c("size_t")) return nid;
   if (c.reexecutable && is_ptr_int_type(n.text)) return nid;
   Type t = parse_type_arena(c.arena, n.text);
   const ExprNode& inner = c.pool.nodes[n.a];
@@ -1642,6 +1651,9 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
         for (uint32_t k = 0u; k < args_v.len; ++k) {
           uint32_t a = args_v[k];
           if (c.pool.nodes[a].kind != NK_CAST) continue;
+          // #10197 C5-005 (part3-c5.test.mjs): the fixed parameters
+          // were handled above. Keep (size_t)a for %zu even on 64-bit ABIs.
+          if (c.pool.nodes[a].text.trim().eq_c("size_t")) continue;
           Type ct = parse_type_arena(c.arena, c.pool.nodes[a].text);
           uint32_t ae = c.pool.nodes[a].a;
           Type et = c.type_of(ae, nullptr);
@@ -2433,7 +2445,9 @@ void TidyCtx::run_pass2_and_emit() {
                         pool.nodes[en.a].kind == NK_ID && pool.nodes[en.b].kind == NK_ID &&
                         pool.nodes[en.a].text.eq(pool.nodes[en.b].text) && find_var(pool.nodes[en.a].text) >= 0);
       bool noop_void = (en.kind == NK_CAST && en.text.eq_c("void") && is_pure_node(pool, en.a) && !has_atomic_call_node(pool, en.a));
-      if (noop_self || noop_void) {
+      // C6-CAND-001 (part3-c5.test.mjs): (void)y and y=y both access
+      // a volatile y. The normalized arithmetic type has lost its qualifiers.
+      if ((noop_self || noop_void) && !it.touches_volatile) {
         rec_flags[ri] |= HEX_EXPR_REC_REMOVED;
         rec_dirty[ri] |= HEX_EXPR_EF_REMOVED;
         ++changed;

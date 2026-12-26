@@ -345,6 +345,65 @@ static Str normalize_cast_type(VolatileArena& arena, const HexExprToken* toks,
   return s3.view().trim();
 }
 
+// C8-003 (test_part3_c8_native.cpp): the ';' in s[i] != ';' and the
+// semicolon in find("a\";b") belong to literals, not the for header.
+static bool skip_literal(Str text, uint32_t& pos) {
+  const uint32_t start = pos;
+  const char quote = text.p[pos++];
+  while (pos < text.n) {
+    const char ch = text.p[pos++];
+    if (ch == quote) return quote == '"' || pos - start > 2u;
+    if (ch == '\\' && pos < text.n) ++pos;
+    else if (ch == '\n' || ch == '\r') return false;
+  }
+  return false;
+}
+
+static bool split_for_parts(Str text, Str parts[3]) {
+  uint32_t start = 0u, count = 0u;
+  for (uint32_t p = 0u; p < text.n;) {
+    const char ch = text.p[p];
+    if (ch == '\'' || ch == '"') {
+      if (!skip_literal(text, p)) return false;
+      continue;
+    }
+    if (ch == ';') {
+      if (count == 2u) return false;
+      parts[count++] = text.slice(start, p).trim();
+      start = p + 1u;
+    }
+    ++p;
+  }
+  if (count != 2u) return false;
+  parts[2] = text.slice(start, text.n).trim();
+  return true;
+}
+
+// The shared tokenizer has no character-constant token. Keep those spans
+// as C integer literals and tokenize the intervening text unchanged.
+static int32_t tokenize_ast(Str text, HexExprToken* toks, uint32_t cap) {
+  if (text.find_char('\'') < 0) return hex_expr_tokenize(text.p, text.n, toks, cap);
+  uint32_t start = 0u, count = 0u;
+  auto tokenize_span = [&](uint32_t end) {
+    int32_t n = hex_expr_tokenize(text.p + start, end - start, toks + count, cap - count);
+    if (n < 0) return false;
+    for (int32_t j = 0; j < n; ++j) toks[count++].off += start;
+    return true;
+  };
+  for (uint32_t p = 0u; p < text.n;) {
+    const char ch = text.p[p];
+    if (ch != '"' && ch != '\'') { ++p; continue; }
+    const uint32_t begin = p;
+    if (!skip_literal(text, p)) return HEX_EXPR_ERR_PARSE;
+    if (ch == '"') continue;
+    if (!tokenize_span(begin) || count >= cap) return HEX_EXPR_ERR_PARSE;
+    toks[count++] = {begin, p - begin, HEX_EXPR_TOK_NUM};
+    start = p;
+  }
+  if (!tokenize_span(text.n)) return HEX_EXPR_ERR_PARSE;
+  return static_cast<int32_t>(count);
+}
+
 struct Parser {
   AstPool& pool;
   Str src;
@@ -379,10 +438,12 @@ struct Parser {
     uint32_t words = 0u, plain = 0u;
     while (j < ntoks && toks[j].kind == HEX_EXPR_TOK_ID) {
       Str v = tok_str(j);
-      if (is_var && is_var(ctx, v)) break;
-      bool prev_struct = (j > i + 1u && toks[j - 1u].kind == HEX_EXPR_TOK_ID &&
-                          tok_str(j - 1u).eq_c("struct"));
-      if (is_type_token(v) || is_suffix_upper_word(v) || prev_struct) {
+      // C8-003: a local named foo does not hide the tag in sizeof(struct foo).
+      // See check_expressions in test_part3_c8_native.cpp.
+      const Str prev = j > i + 1u ? tok_str(j - 1u) : Str{};
+      const bool tag = prev.eq_c("struct") || prev.eq_c("union") || prev.eq_c("enum");
+      if (!tag && is_var && is_var(ctx, v)) break;
+      if (is_type_token(v) || is_suffix_upper_word(v) || tag) {
         ++words;
         ++j;
       } else if (v.find_c("::") < 0 && !is_hexlit_name(v)) {
@@ -543,13 +604,24 @@ struct Parser {
     }
     if (!at_end() && toks[i].kind == HEX_EXPR_TOK_ID && tok_str(i).eq_c("sizeof")) {
       ++i;
-      if (!take_op("(")) return kNoNode;
-      if (at_end() || toks[i].kind != HEX_EXPR_TOK_ID) { err = true; return kNoNode; }
-      Str name = tok_str(i++);
-      if (!take_op(")")) return kNoNode;
+      // C8-003 (test_part3_c8_native.cpp): validate sizeof(struct foo),
+      // sizeof(void *) and sizeof(x + 1), keeping the unevaluated operand
+      // verbatim so later passes cannot fold away a type-changing cast.
+      const int32_t type_end = type_ahead();
+      if (!take_op("(") || at_end()) { err = true; return kNoNode; }
+      const uint32_t begin = toks[i].off;
+      if (type_end >= 0) {
+        i = static_cast<uint32_t>(type_end);
+      } else {
+        const uint32_t nodes = pool.nodes.len, args = pool.call_args.len;
+        parse_assign(depth + 1u);
+        pool.nodes.len = nodes;
+        pool.call_args.len = args;
+      }
+      if (err || !take_op(")")) return kNoNode;
       ExprNode n;
       n.kind = NK_SIZEOF;
-      n.text = name;
+      n.text = src.slice(begin, toks[i - 1u].off).trim();
       return checked(pool.add(n));
     }
     return postfix(depth);
@@ -818,6 +890,7 @@ Type arith_type(const Type& a, const Type& b) {
 }
 
 Type literal_type_str(Str text) {
+  if (text.n >= 3u && text.p[0] == '\'' && text.p[text.n - 1u] == '\'') return kI32;
   uint32_t k = hex_expr_literal_type(text.p, text.n);
   switch (k) {
     case HEX_EXPR_LIT_I32: return kI32;
@@ -1012,7 +1085,7 @@ uint32_t parse_expr(AstPool& pool, Str text, IsVarFn is_var, void* ctx) {
   uint32_t cap = text.n + 1u;
   HexExprToken* toks = pool.arena.alloc_n<HexExprToken>(cap);
   if (!toks) return kNoNode;
-  int32_t nt = hex_expr_tokenize(text.p, text.n, toks, cap);
+  int32_t nt = tokenize_ast(text, toks, cap);
   if (nt <= 0) return kNoNode;
   Parser p{pool, text, toks, static_cast<uint32_t>(nt), 0u, is_var, ctx, false};
   uint32_t root = p.parse_assign(0u);
@@ -1236,13 +1309,9 @@ bool parse_statement(AstPool& pool, Str code, IsVarFn is_var, void* ctx, Stmt* o
       while (close > p && is_ws(s.p[close - 1u])) --close;
       if (close > p && s.p[close - 1u] == ')') {
         Str inside = s.slice(p + 1u, close - 1u);
-        int32_t s1 = inside.find_char(';');
-        int32_t s2 = (s1 >= 0) ? inside.find_char(';', static_cast<uint32_t>(s1 + 1)) : -1;
-        int32_t s3 = (s2 >= 0) ? inside.find_char(';', static_cast<uint32_t>(s2 + 1)) : -1;
-        if (s1 >= 0 && s2 >= 0 && s3 < 0) {
-          Str p1 = inside.slice(0u, static_cast<uint32_t>(s1)).trim();
-          Str p2 = inside.slice(static_cast<uint32_t>(s1 + 1), static_cast<uint32_t>(s2)).trim();
-          Str p3 = inside.slice(static_cast<uint32_t>(s2 + 1), inside.n).trim();
+        Str parts[3];
+        if (split_for_parts(inside, parts)) {
+          const auto& [p1, p2, p3] = parts;
           uint32_t e1 = p1.empty() ? kNoNode : parse_expr(pool, p1, is_var, ctx);
           uint32_t e2 = p2.empty() ? kNoNode : parse_expr(pool, p2, is_var, ctx);
           uint32_t e3 = p3.empty() ? kNoNode : parse_expr(pool, p3, is_var, ctx);

@@ -3162,7 +3162,11 @@ if (n >= MAX_SHAPE_EVENTS) capped = true;
 async function findFieldAccess({ regionId, offset, size, limit, offsets, requestId, epoch, autoWasm, fieldPacket }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
-  const cap = autoWasm ? 0 : Math.min(Number(limit) || 2000, 4000);
+  // C9-006 (scan-parallel-equivalence.test.mjs): reject negative limits
+  // before a native argument error can surface as AUTO_WASM_REQUIRED.
+  const requestedLimit = Number(limit);
+  if (requestedLimit < 0) throw new RangeError('Invalid negative field access limit.');
+  const cap = autoWasm ? 0 : Math.min(requestedLimit || 2000, 4000);
   const total = Number(region.size);
 
   /*
@@ -3201,7 +3205,7 @@ async function findFieldAccess({ regionId, offset, size, limit, offsets, request
   }
   if (state) {
     const values = new Float64Array(state.buffer);
-    values[0] = Number(limit);
+    values[0] = requestedLimit;
     for (let i = 0; i < slots.length; i++) {
       const { want, size } = slots[i];
       values[3 + 2 * i] = size;

@@ -1455,21 +1455,19 @@ void partition_and_hoist_decls(LayoutCtx& ctx, const AVec<Rec>& body, int32_t bo
     const Rec& r = body[i];
     if (!r.blank && r.indent == body_indent) {
       DeclInfo info;
-      if (parse_local_decl(ctx, r, info) && !info.is_protected && !info.is_opaque &&
-          !info.has_init && info.declarators.len > 0) {
-        bool can_hoist = true;
+      if (parse_local_decl(ctx, r, info)) {
+        bool can_hoist = !info.is_protected && !info.is_opaque &&
+                         !info.has_init && info.declarators.len > 0;
+        // C8-001 (test_part3_c8_native.cpp): after work(); int x = 1;
+        // keep a later long x; in place. Even a non-moving declaration
+        // reserves every name, including those after an array or collision.
         for (uint32_t di = 0; di < info.declarators.len; ++di) {
           const Declarator& d = info.declarators[di];
-          if (d.array_suffix.n > 0 || declared_names.has(d.name)) {
-            can_hoist = false;
-            break;
-          }
+          if (d.array_suffix.n > 0 || declared_names.has(d.name)) can_hoist = false;
+          declared_names.add(a, d.name);
         }
         if (can_hoist) {
           top_decls.push(a, r);
-          for (uint32_t di = 0; di < info.declarators.len; ++di) {
-            declared_names.add(a, info.declarators[di].name);
-          }
           continue;
         }
       }

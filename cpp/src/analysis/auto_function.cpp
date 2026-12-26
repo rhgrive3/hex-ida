@@ -259,7 +259,12 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     U unique=0;
     for(U i=0;i<count;++i) {
       auto& r=data[i];
-      if(!valid_count(r[0],count-1)) return -1;
+      // C9-005 (tests/wasm-auto-rank.test.mjs). A zero size gives
+      // log(0) and a negative size gives NaN. Validate both log inputs
+      // and the split addresses before forming the locality sort key.
+      if(!valid_count(r[0],count-1) || !__builtin_isfinite(r[1]) || r[1]<=0 ||
+         !valid_count(r[2],0xffffffffu)) return -1;
+      for(U j=3;j<=6;++j) if(!valid_count(r[j],0xffffffffu)) return -1;
       r[4]=__builtin_fabs((r[3]-r[5])*4294967296.+r[4]-r[6])/1024;
       const double ln2=log(2);
       r[5]=(log(r[1])/ln2)*(1+log(1+r[2])/ln2)*(1/(1+r[4]/128));

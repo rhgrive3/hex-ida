@@ -1950,7 +1950,8 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
   const machoRoOverride = !hasElfMeta && !isZerofill && (hints & HEX_SEC_HINT_WRITABLE_TRUE) === 0 && (secName === '__cstring' || secName === '__const' || secName === '__ustring' || secName === '__oslog');
   if (!isZerofill && (!isExec || machoRoOverride)) {
     if (hasElfMeta) {
-      const elfAlloc = elfFlags === 0n || (elfFlags & 0x2n) !== 0n;
+      // C2-007: .debug_info lacks SHF_ALLOC (tests/decompiler/part3-c2.test.mjs).
+      const elfAlloc = (elfFlags & 0x2n) !== 0n;
       if ((elfFlags & 0x1n) === 0n && elfAlloc && secName !== '.data' && !secName.startsWith('.data.')) cls |= HEX_SEC_CLASS_RODATA;
     } else if ((hints & HEX_SEC_HINT_WRITABLE_TRUE) === 0 && ((hints & HEX_SEC_HINT_READONLY) !== 0 || nameIsRo)) {
       cls |= HEX_SEC_CLASS_RODATA;
@@ -1985,7 +1986,7 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'asinhf': [3, 0, 1, 8, -1],
   'asinhl': [3, 0, 1, 8, -1],
   'asinl': [3, 0, 1, 8, -1],
-  'asprintf': [2, 2, 0, 9, -1],
+  'asprintf': [2, 2, 0, 11, 1],
   'assert': [1, 0, 0, 16, -1],
   'atan2l': [3, 0, 2, 8, -1],
   'atanhf': [3, 0, 1, 8, -1],
@@ -1994,53 +1995,53 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'atexit': [2, 1, 0, 8, -1],
   'bcmp': [2, 3, 0, 8, -1],
   'cabsl': [3, 0, 2, 8, -1],
-  'cacos': [0, 0, 0, 8, -1],
-  'cacosh': [0, 0, 0, 8, -1],
+  'cacos': [3, 0, 2, 8, -1],
+  'cacosh': [3, 0, 2, 8, -1],
   'cargl': [3, 0, 2, 8, -1],
-  'casin': [0, 0, 0, 8, -1],
-  'casinh': [0, 0, 0, 8, -1],
-  'catan': [0, 0, 0, 8, -1],
-  'catanh': [0, 0, 0, 8, -1],
+  'casin': [3, 0, 2, 8, -1],
+  'casinh': [3, 0, 2, 8, -1],
+  'catan': [3, 0, 2, 8, -1],
+  'catanh': [3, 0, 2, 8, -1],
   'cbrtl': [3, 0, 1, 8, -1],
-  'ccos': [2, 0, 0, 8, -1],
-  'ccosf': [0, 0, 0, 8, -1],
-  'ccosh': [0, 0, 0, 8, -1],
-  'ccosl': [0, 0, 0, 8, -1],
+  'ccos': [3, 0, 2, 8, -1],
+  'ccosf': [3, 0, 2, 8, -1],
+  'ccosh': [3, 0, 2, 8, -1],
+  'ccosl': [3, 0, 2, 8, -1],
   'ceill': [3, 0, 1, 8, -1],
-  'cexp': [2, 0, 0, 8, -1],
-  'cexpf': [0, 0, 0, 8, -1],
-  'cexpl': [0, 0, 0, 8, -1],
+  'cexp': [3, 0, 2, 8, -1],
+  'cexpf': [3, 0, 2, 8, -1],
+  'cexpl': [3, 0, 2, 8, -1],
   'cimagl': [3, 0, 2, 8, -1],
-  'clog': [2, 0, 0, 8, -1],
-  'clogf': [0, 0, 0, 8, -1],
-  'clogl': [0, 0, 0, 8, -1],
+  'clog': [3, 0, 2, 8, -1],
+  'clogf': [3, 0, 2, 8, -1],
+  'clogl': [3, 0, 2, 8, -1],
   'closelog': [1, 0, 0, 16, -1],
-  'conj': [2, 0, 0, 8, -1],
-  'conjf': [2, 0, 0, 8, -1],
-  'conjl': [2, 0, 0, 8, -1],
+  'conj': [3, 0, 2, 8, -1],
+  'conjf': [3, 0, 2, 8, -1],
+  'conjl': [3, 0, 2, 8, -1],
   'connect': [2, 3, 0, 8, -1],
   'copysignl': [3, 0, 2, 8, -1],
   'coshf': [3, 0, 1, 8, -1],
   'coshl': [3, 0, 1, 8, -1],
   'cosl': [3, 0, 1, 8, -1],
-  'cpow': [2, 0, 0, 8, -1],
-  'cpowf': [0, 0, 0, 8, -1],
-  'cpowl': [0, 0, 0, 8, -1],
-  'cproj': [2, 0, 0, 8, -1],
-  'cprojf': [2, 0, 0, 8, -1],
-  'cprojl': [2, 0, 0, 8, -1],
+  'cpow': [3, 0, 4, 8, -1],
+  'cpowf': [3, 0, 4, 8, -1],
+  'cpowl': [3, 0, 4, 8, -1],
+  'cproj': [3, 0, 2, 8, -1],
+  'cprojf': [3, 0, 2, 8, -1],
+  'cprojl': [3, 0, 2, 8, -1],
   'creall': [3, 0, 2, 8, -1],
-  'csin': [2, 0, 0, 8, -1],
-  'csinf': [0, 0, 0, 8, -1],
-  'csinh': [0, 0, 0, 8, -1],
-  'csinl': [0, 0, 0, 8, -1],
-  'csqrt': [2, 0, 0, 8, -1],
-  'csqrtf': [0, 0, 0, 8, -1],
-  'csqrtl': [0, 0, 0, 8, -1],
-  'ctan': [2, 0, 0, 8, -1],
-  'ctanf': [0, 0, 0, 8, -1],
-  'ctanh': [0, 0, 0, 8, -1],
-  'ctanl': [0, 0, 0, 8, -1],
+  'csin': [3, 0, 2, 8, -1],
+  'csinf': [3, 0, 2, 8, -1],
+  'csinh': [3, 0, 2, 8, -1],
+  'csinl': [3, 0, 2, 8, -1],
+  'csqrt': [3, 0, 2, 8, -1],
+  'csqrtf': [3, 0, 2, 8, -1],
+  'csqrtl': [3, 0, 2, 8, -1],
+  'ctan': [3, 0, 2, 8, -1],
+  'ctanf': [3, 0, 2, 8, -1],
+  'ctanh': [3, 0, 2, 8, -1],
+  'ctanl': [3, 0, 2, 8, -1],
   'difftime': [3, 2, 0, 8, -1],
   'div': [2, 2, 0, 8, -1],
   'erfcf': [3, 0, 1, 8, -1],
@@ -2137,7 +2138,7 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'nextafterf': [3, 0, 2, 8, -1],
   'nextafterl': [3, 0, 2, 8, -1],
   'open': [2, 2, 0, 9, -1],
-  'openlog': [1, 0, 0, 16, -1],
+  'openlog': [1, 3, 0, 16, -1],
   'posix_memalign': [2, 3, 0, 8, -1],
   'powl': [3, 0, 2, 8, -1],
   'putc': [2, 2, 0, 8, -1],
@@ -2166,14 +2167,14 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'sinhl': [3, 0, 1, 8, -1],
   'sinl': [3, 0, 1, 8, -1],
   'sqrtl': [3, 0, 1, 8, -1],
-  'srandom': [1, 0, 0, 16, -1],
+  'srandom': [1, 1, 0, 16, -1],
   'stpncpy': [2, 3, 0, 8, -1],
   'strcoll': [2, 2, 0, 8, -1],
   'strerror': [2, 1, 0, 8, -1],
   'strftime': [2, 4, 0, 8, -1],
   'strtold': [3, 2, 0, 8, -1],
   'strxfrm': [2, 3, 0, 8, -1],
-  'syslog': [1, 0, 0, 16, -1],
+  'syslog': [1, 2, 0, 19, 1],
   'system': [2, 1, 0, 8, -1],
   'tanhf': [3, 0, 1, 8, -1],
   'tanhl': [3, 0, 1, 8, -1],
@@ -2196,6 +2197,8 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'wcstombs': [2, 3, 0, 8, -1],
   'wctomb': [2, 2, 0, 8, -1],
 });
+
+const OBJC_MSGSEND_STUB_RE = /^_?objc_msgSend(?:Super2?)?\$[^@\s\0]+$/;
 
 export function lookupCallAbiWasm(rawName) {
   if (typeof rawName !== 'string' || !rawName) return null;
@@ -2237,10 +2240,12 @@ export function lookupCallAbiWasm(rawName) {
   }
   const resolveSymJs = (sym) => {
     if (!sym) return null;
-    if (/^_?objc_msgSend(?:Super2?)?\$/.test(sym)) {
+    // C2-CAND-001: selector stubs supply x1, leaving x0 as the fixed input.
+    // Reject empty and versioned selectors (tests/decompiler/part3-c2.test.mjs).
+    if (OBJC_MSGSEND_STUB_RE.test(sym)) {
       return {
         retKind: 2,
-        fixedIntArgs: 0,
+        fixedIntArgs: 1,
         fixedFpArgs: 0,
         flags: 64,
         formatArgIdx: -1,
@@ -2616,7 +2621,7 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
     }
   };
   const readPosIdx = (pos) => {
-    if (pos >= fmt.length || fmt[pos] < '1' || fmt[pos] > '9') return null;
+    if (pos >= fmt.length || fmt[pos] < (kind === 'scanf' ? '0' : '1') || fmt[pos] > '9') return null;
     let p = pos;
     let val = 0;
     while (p < fmt.length && fmt[p] >= '0' && fmt[p] <= '9') {
@@ -2633,6 +2638,10 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
     i += 1;
     if (i >= fmt.length) break;
     if (fmt[i] === '%') { i += 1; continue; }
+    // C2-006: parse %2$ before a scanf width (tests/decompiler/part3-c2.test.mjs).
+    let posArgIdx = 0;
+    const pHead = readPosIdx(i);
+    if (pHead) { posArgIdx = pHead.idx; i = pHead.next; }
     if (kind === 'scanf') {
       let suppressed = false;
       if (fmt[i] === '*') { suppressed = true; i += 1; }
@@ -2647,14 +2656,13 @@ function parseFormatSpecifiersJs(fmt, kind, fmtRegIndex) {
           if (i >= fmt.length) break;
           i += 1;
         }
-        if (!suppressed) seqKinds.push(FMT_PTR_VOID);
+        if (!suppressed) {
+          if (pHead) emitPos(posArgIdx, FMT_PTR_VOID);
+          else seqKinds.push(FMT_PTR_VOID);
+        }
       }
       continue;
     }
-    // printf family with POSIX positional specifiers
-    let posArgIdx = 0;
-    const pHead = readPosIdx(i);
-    if (pHead) { posArgIdx = pHead.idx; i = pHead.next; }
     while (i < fmt.length && "-+ #0'".includes(fmt[i])) i += 1;
     if (i < fmt.length && fmt[i] === '*') {
       i += 1;
@@ -2740,10 +2748,38 @@ function extractInlinePrefixStmts(line, callMarker) {
   if (!callMarker || typeof line !== 'string') return [];
   const pos = line.indexOf(callMarker);
   if (pos <= 0) return [];
-  let prefix = line.slice(0, pos);
-  const bracePos = prefix.lastIndexOf('{');
-  if (bracePos >= 0) prefix = prefix.slice(bracePos + 1);
-  return prefix.split(';').map((s) => s.trim()).filter(Boolean).map((s) => `${s};`);
+  // C2-008: x0 = "{"; is a single statement, as in the WASM scanner
+  // (tests/decompiler/part3-c2.test.mjs).
+  const stmts = [];
+  let start = 0, quote = '';
+  for (let i = 0; i < pos; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      else if (ch === '\\') i += 1;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '/' && line[i + 1] === '/') {
+      break;
+    } else if (ch === '/' && line[i + 1] === '*') {
+      const end = line.indexOf('*/', i + 2);
+      if (end < 0 || end + 2 > pos) break;
+      if (!line.slice(start, i).trim()) start = end + 2;
+      i = end + 1;
+    } else if (ch === '{' || ch === ';') {
+      if (ch === '{') {
+        stmts.length = 0;
+        stmts.push('{');
+      } else {
+        const stmt = line.slice(start, i).trim();
+        if (stmt) stmts.push(stmt + ';');
+      }
+      start = i + 1;
+    }
+  }
+  const last = line.slice(start, pos).trim();
+  if (last) stmts.push(last + ';');
+  return stmts;
 }
 
 function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx, callMarker = null) {
@@ -2829,7 +2865,7 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
 function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
   let maxInt = -1;
   let maxFp = -1;
-  const inspectStmt = (trimmed) => {
+  const inspectStmt = (trimmed, inline = false) => {
     if (!trimmed) return false;
     if (
       trimmed === '{'
@@ -2851,7 +2887,7 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
       let depth = 1;
       while (p > 0 && depth > 0) {
         p -= 1;
-        if (trimmed[p] === ';') return false;
+        if (!inline && trimmed[p] === ';') return false;
         if (trimmed[p] === ')') depth += 1;
         else if (trimmed[p] === '(') depth -= 1;
       }
@@ -2894,7 +2930,7 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
   const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
   let stopped = false;
   for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
-    if (inspectStmt(inlineStmts[k])) { stopped = true; break; }
+    if (inspectStmt(inlineStmts[k], true)) { stopped = true; break; }
   }
   if (!stopped) {
     const stopLine = Math.max(0, lineIdx - 16);
@@ -3088,6 +3124,10 @@ function scanArm64EntryArgRegsJs(bytes) {
       if (op23_25 === 6 || op23_25 === 7) {
         // Bitfield / Extract
         markReadInt(rn);
+        // C2-002: BFI/BFXIL merge into Rd (tests/decompiler/part3-c2.test.mjs).
+        const sf = w >>> 31;
+        if ((w & 0x7f800000) === 0x33000000 && sf === ((w >>> 22) & 1)
+            && (sf || !(w & 0x00208000))) markReadInt(rd);
         if (op23_25 === 7) markReadInt(rm);
         markWriteInt(rd);
         decoded += 1;
@@ -3110,6 +3150,33 @@ function scanArm64EntryArgRegsJs(bytes) {
       const isFp = ((w >>> 26) & 1) === 1;
       const op28_29 = (w >>> 28) & 0x03;
       const op23_25 = (w >>> 23) & 0x07;
+      // C2-003: LDR literal writes Rt, PRFM does not. Match arm64_insn_bits.hpp
+      // for LSE and authenticated loads sharing size/opc (tests/decompiler/part3-c2.test.mjs).
+      if ((w & 0x3b000000) === 0x18000000 && (w >>> 30) !== 3) {
+        if (isFp) markWriteFp(rd);
+        else markWriteInt(rd);
+        decoded += 1;
+        continue;
+      }
+      if ((w & 0x3f200c00) === 0x19000000) { // LDAPUR / STLUR
+        const size = w >>> 30, opc = (w >>> 22) & 3;
+        if (!(opc === 2 && size === 3) && !(opc === 3 && size >= 2)) {
+          markReadInt(rn);
+          if (opc === 0) markReadInt(rd);
+          else markWriteInt(rd);
+        }
+        decoded += 1;
+        continue;
+      }
+      const lse = (w & 0x3f200c00) === 0x38200000 && ((w >>> 12) & 15) <= 8;
+      if (lse || ((w & 0xff200400) >>> 0) === 0xf8200400 ||
+          (w & 0x3ffffc00) === 0x38bfc000 || ((w & 0xbffffc00) >>> 0) === 0x99c00800) {
+        markReadInt(rn);
+        if (lse) markReadInt(rm);
+        markWriteInt(rd);
+        decoded += 1;
+        continue;
+      }
       // LDP / STP
       if ((op28_29 === 2) && (op23_25 <= 3 || op23_25 === 5)) {
         const isLoad = ((w >>> 22) & 1) === 1;
@@ -3137,7 +3204,7 @@ function scanArm64EntryArgRegsJs(bytes) {
         if (isStore) {
           if (isFp) markReadFp(rd);
           else markReadInt(rd);
-        } else {
+        } else if (isFp || size !== 3 || opc !== 2) { // exclude PRFM / PRFUM
           if (isFp) markWriteFp(rd);
           else markWriteInt(rd);
         }
@@ -3149,7 +3216,16 @@ function scanArm64EntryArgRegsJs(bytes) {
     if ((op0 & 0x07) === 0x05) {
       const op21_24 = (w >>> 21) & 0x0F;
       const op28 = (w >>> 28) & 1;
-      if (op28 === 1 && (op21_24 & 0x08) === 0x08) {
+      // C2-001: REV and CCMP immediate have no Rm, CCMP sets flags only.
+      // See tests/decompiler/part3-c2.test.mjs.
+      const unaryOp = (w >>> 10) & 63;
+      if ((w & 0x3fe00410) === 0x3a400000) {
+        markReadInt(rn);
+        if (!(w & 0x800)) markReadInt(rm);
+      } else if ((w & 0x7fff0000) === 0x5ac00000 && unaryOp <= 5 && (unaryOp !== 3 || (w >>> 31))) {
+        markReadInt(rn);
+        markWriteInt(rd);
+      } else if (op28 === 1 && (op21_24 & 0x08) === 0x08) {
         // 3-source (MADD/MSUB/SMADDL/UMADDL)
         markReadInt(rn);
         markReadInt(rm);
@@ -4353,10 +4429,10 @@ function replaceVoidTailReturnJs(text, oldCall, newCall, tailRetStmt) {
         src.startsWith('return', i) &&
         isWs(src[i + 6])) {
       let p = i + 6;
-      while (p < src.length && (src[p] === ' ' || src[p] === '\t')) p += 1;
+      while (p < src.length && isWs(src[p])) p += 1;
       if (src.startsWith(cleanOld, p)) {
         let q = p + cleanOld.length;
-        while (q < src.length && (src[q] === ' ' || src[q] === '\t')) q += 1;
+        while (q < src.length && isWs(src[q])) q += 1;
         if (q < src.length && src[q] === ';') {
           let wrap = false;
           if (lineHasCode && lineCodeLo < i) {
@@ -4367,11 +4443,13 @@ function replaceVoidTailReturnJs(text, oldCall, newCall, tailRetStmt) {
           let indentEnd = lineStart;
           while (indentEnd < i && (src[indentEnd] === ' ' || src[indentEnd] === '\t')) indentEnd += 1;
           const indent = src.slice(lineStart, indentEnd);
-          if (wrap) {
-            out += `{\n${indent}  ${cleanNew};\n${indent}  ${cleanRet}\n${indent}}`;
-          } else {
-            out += `${cleanNew};\n${indent}${cleanRet}`;
-          }
+          // C2-CAND-004: no extra indentation after an empty tail
+          // (tests/decompiler/part3-c2.test.mjs).
+          const pad = wrap ? indent + '  ' : indent;
+          if (wrap) out += '{\n' + pad;
+          out += cleanNew + ';';
+          if (cleanRet) out += '\n' + pad + cleanRet;
+          if (wrap) out += '\n' + indent + '}';
           recordCode(q);
           i = q + 1;
           continue;
@@ -6775,7 +6853,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           }
         }
 
-        const isObjcMsgSendStub = typeof rawSym === 'string' && /^_?objc_msgSend(?:Super2?)?\$/.test(rawSym);
+        const isObjcMsgSendStub = typeof rawSym === 'string' && OBJC_MSGSEND_STUB_RE.test(rawSym);
         const hasProvenTargetSym = Boolean(cName || resolvedWrapperSym);
 
         // Priority 3: Caller-side defined argument registers before call site

@@ -366,6 +366,33 @@ static bool is_non_loop_non_else_close(const WorkRec* rs, uint32_t n, uint32_t c
   return true;
 }
 
+// C7-CAND-001 (test_part3_c7_native): these passes account for one
+// leading close and one trailing open per record. A line like "} }" leaves
+// a phantom inner loop, allowing an outer break to move past the loop.
+// Permit balanced inline blocks but decline unaccounted scope transitions.
+static bool has_untracked_braces(Str code) {
+  if (code.empty()) return false;
+  uint32_t depth = 0;
+  const uint32_t end = code.n - (code.p[code.n - 1u] == '{');
+  for (uint32_t p = (code.p[0] == '}'); p < end; ++p) {
+    if (code.p[p] == '"' || code.p[p] == '\'') {
+      const char quote = code.p[p++];
+      while (p < end && code.p[p] != quote) {
+        if (code.p[p] == '\\' && p + 1u < end) ++p;
+        ++p;
+      }
+      if (p == end) return true;
+      continue;
+    }
+    if (code.p[p] == '{') ++depth;
+    if (code.p[p] == '}') {
+      if (!depth) return true;
+      --depth;
+    }
+  }
+  return depth != 0;
+}
+
 static bool has_uncaptured_break_or_continue(
     const WorkRec* rs, uint32_t start, uint32_t end, bool check_break, bool check_continue) {
   int32_t brk_depth = 0;
@@ -376,6 +403,7 @@ static bool has_uncaptured_break_or_continue(
   for (uint32_t k = start; k < end; ++k) {
     if (rs[k].blank) continue;
     Str c = rs[k].code;
+    if (has_untracked_braces(c)) return true;
     if (!c.empty() && c.p[0] == '}') {
       if (brace_depth > 0) --brace_depth;
       while (brk_depth > 0 && brk_open_depths[brk_depth - 1] >= brace_depth) --brk_depth;
@@ -3399,13 +3427,13 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
       if (loop_end >= 0) {
         uint32_t uloop_end = static_cast<uint32_t>(loop_end);
         if (!check_default_goto_exit(uloop_end + 1u)) continue;
-        bool has_nested_sw = false;
+        bool unsafe_body = false;
         uint32_t found_cnt = 0u;
         int32_t body_depth = 0;
         for (uint32_t k = loop_body_start; k < uloop_end; ++k) {
           Str c = rs[k].code;
           if (c.empty()) continue;
-          if (starts_with_kw(c, "switch")) { has_nested_sw = true; break; }
+          if (starts_with_kw(c, "switch") || has_untracked_braces(c)) { unsafe_body = true; break; }
           if (c.p[0] == '}' && body_depth > 0) --body_depth;
           if (body_depth == 0) {
             Str lb = label_name_of(c);
@@ -3420,7 +3448,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
           }
           if (c.p[c.n - 1u] == '{') ++body_depth;
         }
-        if (!has_nested_sw && found_cnt == goto_cases.len) {
+        if (!unsafe_body && found_cnt == goto_cases.len) {
           out.reserve(ctx.arena, rs.len + break_cases.len + goto_cases.len * 2u);
           for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
           out.push(ctx.arena, hdr);
@@ -3619,7 +3647,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
     }
     if (!tail_blank) continue;
 
-    bool has_nested_sw = false;
+    bool unsafe_body = false;
     uint32_t found_cnt = 0u;
     if (head_lbl_idx >= 0) {
       for (uint32_t g = 0u; g < goto_cases.len; ++g) {
@@ -3633,7 +3661,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
     for (uint32_t k = do_body_start; k < udo_end; ++k) {
       Str c = rs[k].code;
       if (c.empty()) continue;
-      if (starts_with_kw(c, "switch")) { has_nested_sw = true; break; }
+      if (starts_with_kw(c, "switch") || has_untracked_braces(c)) { unsafe_body = true; break; }
       if (c.p[0] == '}' && body_depth > 0) --body_depth;
       if (body_depth == 0) {
         Str lb = label_name_of(c);
@@ -3648,7 +3676,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
       }
       if (c.p[c.n - 1u] == '{') ++body_depth;
     }
-    if (has_nested_sw || found_cnt != goto_cases.len) continue;
+    if (unsafe_body || found_cnt != goto_cases.len) continue;
 
     out.reserve(ctx.arena, rs.len + break_cases.len + goto_cases.len * 2u);
     for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);

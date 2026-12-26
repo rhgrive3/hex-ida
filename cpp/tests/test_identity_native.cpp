@@ -160,6 +160,26 @@ static void test_golden_identity_outputs() {
   }
 }
 
+static void test_decimal_rounding() {
+  auto check = [](const std::string& input, const char* expected) {
+    uint8_t* out = nullptr;
+    uint32_t size = 0;
+    assert(hex_identity_stable_stringify(reinterpret_cast<const uint8_t*>(input.data()),
+                                        static_cast<uint32_t>(input.size()), &out, &size) == HEX_OK);
+    assert(std::string(reinterpret_cast<const char*>(out), size) == expected);
+  };
+  // C4-C01: adjacent midpoints round to even, including discarded digits.
+  const std::string mid = "1.00000000000000011102230246251565404236316680908203125";
+  check(mid, "1");
+  check(mid + std::string(800, '0') + "1", "1.0000000000000002");
+  check("1.00000000000000033306690738754696212708950042724609375", "1.0000000000000004");
+  check("-9007199254740993.00000000000000001", "-9007199254740994");
+  check("2.4703282292062327e-324", "0");
+  check("2.4703282292062328e-324", "5e-324");
+  check("1.7976931348623157e308", "1.7976931348623157e+308");
+  check("1.7976931348623159e308", "null");
+}
+
 static void test_js_number_parity() {
   struct NumCase {
     double value;
@@ -358,6 +378,7 @@ int main() {
   test_streamed_digest();
   test_golden_identity_outputs();
   test_js_number_parity();
+  test_decimal_rounding();
   test_null_guards_and_depth_limit();
   test_merge_origins_and_bind_arena_ptr();
   std::printf("test_identity_native (ASan+UBSan, 7/7 golden + 38 JS floats + bind_global_arena_ptr): ALL PASS\n");

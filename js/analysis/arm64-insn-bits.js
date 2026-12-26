@@ -358,6 +358,16 @@ export function decodeSubSpImm(w) {
   return sh ? (imm12 << 12) : imm12;
 }
 
+// C2 (part3-c2.test.mjs): share classification and register masks
+// for literal loads, LSE operations and flag-only conditional compares.
+function isLdrLiteral(w) {
+  return (w & 0x3b000000) === 0x18000000 && (w >>> 30) !== 3;
+}
+
+function isLseRmw(w) {
+  return (w & 0x3f200c00) === 0x38200000 && ((w >>> 12) & 15) < 9;
+}
+
 export function classifyInsn(w) {
   w = w >>> 0;
   if (isHwCrypto(w)) return INSN_CLASS.CRYPTO_SYS;
@@ -369,6 +379,12 @@ export function classifyInsn(w) {
   if (isCondBranch(w)) return INSN_CLASS.COND_BR;
   if (isUncondBranch(w) || isRet(w)) return INSN_CLASS.UNCOND_BR;
 
+  if (isLdrLiteral(w)) return INSN_CLASS.LOAD;
+  if (isLseRmw(w)) return (w & 0x0080801f) === 31 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+  const unaryOp = (w >>> 10) & 63;
+  if ((w & 0x7fff0000) === 0x5ac00000 && unaryOp <= 5 && (unaryOp !== 3 || (w >>> 31))) {
+    return INSN_CLASS.BITWISE;
+  }
   const mem = decodeImmMem(w);
   if (mem) return mem.isStore ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   if (decodeRegOffsetLoad(w)) return INSN_CLASS.LOAD;
@@ -578,7 +594,7 @@ export function decodeRegUsage(w) {
     }
     return u;
   }
-  if ((w & 0x3f200c00) === 0x38200000 && ((w >>> 12) & 15) < 9) {
+  if (isLseRmw(w)) {
     addGpR((w >>> 5) & 31);
     u.gpBaseRead = u.gpRead;
     addGpR((w >>> 16) & 31);
@@ -606,7 +622,7 @@ export function decodeRegUsage(w) {
     else addGpR(w & 31);
     return u;
   }
-  if ((w & 0x3b000000) === 0x18000000 && (w >>> 30) !== 3) {
+  if (isLdrLiteral(w)) {
     if (w & 0x04000000) addFpW(w & 31, (w >>> 30) !== 0);
     else addGpW(w & 31, (w >>> 30) !== 0);
     return u;
@@ -737,6 +753,11 @@ export function decodeRegUsage(w) {
     return u;
   }
 
+  if ((w & 0x3fe00410) === 0x3a400000) {
+    addGpR((w >>> 5) & 31);
+    if (!(w & 0x800)) addGpR((w >>> 16) & 31);
+    return u;
+  }
   const bitfield = isBitfield(w);
   if (isLogicImm(w) || bitfield) {
     if (bitfield && ((w >>> 29) & 3) === 1) addGpR(w & 31);

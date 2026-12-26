@@ -541,3 +541,56 @@ test('REG-FIELD-PACKED: compact verification plans and decisions preserve every 
     }
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('C9-001 invalid probabilities and odds cannot confirm a candidate', () => {
+  const ex = getHexEngineExports(), bytes = 52 * 8, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const d = new Float64Array(ex.memory.buffer, ptr, 52);
+    for (const cmd of [1, 6]) {
+      function decide(top, rival, probability, identifying = 1, verified = 1) {
+        d.fill(0);
+        d.set([top, Number(rival !== null), rival ?? NaN, probability, identifying, verified, 14, 0, 0, -1]);
+        assert.equal(ex.hex_auto_fusion(ptr, bytes, cmd, 0, 0), 0);
+        return [d[0], d[4], d[1], d[2]];
+      }
+      assert.deepEqual(decide(4, null, 0.99), [3, 0, Infinity, Infinity]);
+      assert.deepEqual(decide(4, 0, 0.99).slice(0, 2), [3, 0]);
+      assert.deepEqual(decide(4, 0, 1.01).slice(0, 2), [0, 8]);
+      for (const bad of [NaN, Infinity, -Infinity]) {
+        assert.deepEqual(decide(4, 0, 1, bad).slice(0, 2), [1, 1]);
+        assert.deepEqual(decide(4, 0, 1, 1, bad).slice(0, 2), [2, 2]);
+        assert.deepEqual(decide(4, 0, bad).slice(0, 2), [0, 8]);
+        assert.deepEqual(decide(bad, null, 1), [1, 16, -Infinity, 0]);
+        assert.deepEqual(decide(4, bad, 1), [1, 16, -Infinity, 0]);
+        assert.deepEqual(decide(bad, 0, bad), [0, 24, -Infinity, 0]);
+      }
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('C9-002 calibration uses only finite pairs and reports an empty curve as uncalibrated', () => {
+  const point = (score, observed) => ({ score, observed });
+  const bad = [point(NaN, 1), point(0.25, NaN), point(0.5, Infinity), point(-Infinity, 0)];
+  for (const calibration of [bad, [...bad, point(1, 0.9)], [point(0, 0.2), ...bad, point(1, 1)],
+    [point(1, 1), ...bad, point(0, 0.2)], [point(0.25, 0.8), point(0.25, 0.1)]]) {
+    const opts = { prior: 0.25, calibration };
+    const actual = autoEvidence.fuse([], opts), expected = manualEvidence.fuse([], opts);
+    close(actual.probability, expected.probability);
+    assert.equal(actual.calibrated, expected.calibrated);
+    assert.equal(autoEvidence.stars(actual), manualEvidence.stars(expected));
+  }
+});
+
+test('C9-007 an invalid compare count cannot bypass the per-location cap of four', () => {
+  const ex = getHexEngineExports(), words = 52 + 4 * 15, ptr = ex.hex_engine_scratch_alloc(words * 8);
+  try {
+    const d = new Float64Array(ex.memory.buffer, ptr, words);
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      d.fill(0);
+      [bad, 100, 100, 3].forEach((count, i) => d.set([i === 3 ? 2 : 1, 0, i, 1, count], 52 + 15 * i));
+      assert.equal(ex.hex_auto_fusion(ptr, words * 8, 9, 4, 0), 0);
+      assert.equal(d[52 + 13], 4);
+      assert.deepEqual([0, 1, 2, 3].map(i => d[52 + 15 * i + 14]), [0, 4, 0, 3]);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

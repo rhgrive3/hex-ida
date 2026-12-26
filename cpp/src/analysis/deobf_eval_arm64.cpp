@@ -116,7 +116,7 @@ void propagate_written_regs(uint32_t insn, uint32_t& written_mask) {
   }
   // ADR / ADRP, LDR literal: no source GPR
   if ((insn & 0x1F000000u) == 0x10000000u ||
-      (insn & 0x3F000000u) == 0x18000000u) {
+      ((insn & 0x3F000000u) == 0x18000000u && (insn >> 30) != 3u)) { // exclude PRFM
     mark_reg(written_mask, insn & 31u);
     return;
   }

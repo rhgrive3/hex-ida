@@ -688,6 +688,29 @@ function buildHsig1Pack({ archMask, entries, strings }) {
   console.log('  [PASS] Test 2: HSIG1 Normalize (ARM64+x64 SIB/0F), Mount, Tail CRC16, Ambiguity & Malformed Rejection');
 }
 
+// C4-002 and C4-C02: clobbering x8 invalidates both tracked features.
+for (const [middle, expected] of [[0xd503201f, 1], [0x94000000, 0], [0xd1000508, 0],
+  [0xa94023e0, 0], [0xb24003e8, 0]]) {
+  resetHeap();
+  const { ptr, len } = writeArm64([
+    0xb0000008, middle, 0x91008108, // ADRP x8, +4096 ... ADD x8, x8, #32
+    0xd2801588, middle, 0xd4000001, // MOV x8, #172 ... SVC #0
+  ]);
+  const req = alloc(16), features = alloc(160), vas = alloc(8), total = alloc(4);
+  const view = new DataView(mem.buffer);
+  view.setBigUint64(req, 0x400000n, true);
+  view.setUint32(req + 12, len, true);
+  assert.equal(ex.hex_hexsig_extract_arm64_struct_features_batch(
+    ptr, len, req, 1, 0x401000, 0, 0x402000, 0, features, vas, 1, total), 1);
+  assert.equal(view.getUint32(total, true), expected);
+  assert.equal(view.getUint32(features + 0x90, true), expected);
+  assert.equal(view.getUint8(features + 0x89), expected);
+  if (expected) {
+    assert.equal(view.getBigUint64(vas, true), 0x401020n);
+    assert.equal(view.getUint16(features + 0x44, true), 172);
+  }
+}
+
 // ============================================================================
 // TEST 3: Sparse Switch BST, Dense Jump-Table & Cluster Separation
 // ============================================================================

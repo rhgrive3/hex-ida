@@ -2,7 +2,7 @@
 namespace ida_cleanup {
 enum TypeFlags : U {
   PtrType=1, BytePtr=2, VoidPtr=4, Const=8, U32=16, I32=32, Wide=64,
-  Float=128, Array=256, StructPtr=512, Macro=1024
+  Float=128, Array=256, StructPtr=512, Macro=1024, SignedWide=2048, Ambiguous=4096
 };
 struct Types {
   Table& locals;
@@ -13,9 +13,15 @@ struct Types {
     return s?s->bits:globals.get(name);
   }
 };
-void declareType(Table& table,Str t) {
+void declareType(Table& table,Str t,bool nested=false) {
   Cursor c{t};
   c.space();
+  if (c.one("for")) {
+    c.space();
+    if (!c.take('(')) return;
+    c.space();
+    nested=true;
+  }
   if (c.one("static")) c.space();
   if (c.take("_Alignas(")) {
     c.i=findChar(t,')',c.i);
@@ -23,7 +29,13 @@ void declareType(Table& table,Str t) {
     c.space();
   }
   U begin=c.i;
-  const bool constant=c.one("const"); c.space();
+  bool constant=false,observable=false;
+  while (true) {
+    if (c.one("const")) constant=true;
+    else if (c.one("volatile")) observable=true;
+    else break;
+    c.space();
+  }
   const bool uns=c.one("unsigned");
   if (uns || c.one("signed")) c.space();
   Str type=c.id();
@@ -43,6 +55,10 @@ void declareType(Table& table,Str t) {
     if (!id.n || (item.at() && !array && item.at()!='=' && item.at()!=';')) return;
     Symbol* s=table.find(id,true);
     if (!s) return;
+    // C6-002 (tests/decompiler/part3-c6.test.mjs): a nested uint32_t x
+    // cannot justify stripping (uint32_t)x from a uint64_t parameter.
+    // This table spans the whole function. Never combine separate bindings.
+    if (nested || s->value.n || observable) { s->bits=Ambiguous; s->value=type; return; }
     U flags=constant?U(Const):0u;
     if (ptr || array) {
       flags|=PtrType;
@@ -51,9 +67,10 @@ void declareType(Table& table,Str t) {
       if (eq(type,"void")) flags|=VoidPtr;
       if (aggregate && ptr) flags|=StructPtr;
     } else if (any(type,"float double")) flags|=Float;
-    else if (any(type,"uint64 uint64_t int64 int64_t uintptr_t")) flags|=Wide;
+    else if (any(type,"uint64 uint64_t uintptr_t")) flags|=Wide;
+    else if (any(type,"int64 int64_t")) flags|=SignedWide;
     else if (any(type,"uint32 uint32_t int32 int32_t int")) flags|=uns || begins(type,"u")?U32:I32;
-    s->bits|=flags;
+    s->bits=flags;
     s->width=typeBytes(type);
     s->value=str_trim(sub(t,begin,base));
   });
@@ -134,6 +151,8 @@ Str castLine(Arena& a,Types& types,Str t) {
       c.space(); U atom=c.i;
       U bits=types.flags(c.id());
       c.space();
+      // C6-005 (tests/decompiler/part3-c6.test.mjs): (uintptr_t)p + 4
+      // is unsigned even at INT64_MAX. Signed addition could overflow.
       if ((c.at()=='+' || c.at()=='-') && (bits&(Wide|BytePtr)) && !(bits&(Float|I32|U32))) {
         edit.skip(k,atom); i=atom;
       }
@@ -146,7 +165,7 @@ Str castLine(Arena& a,Types& types,Str t) {
       if (ptr) {
         c.space(); U atom=c.i; bool address=c.at()=='&';
         U flags=types.flags(c.id());
-        if (address || (!(flags&(I32|U32|Float)) && (flags&(Wide|PtrType|Macro)))) {
+        if (address || (!(flags&(I32|U32|Float)) && (flags&(Wide|SignedWide|PtrType|Macro)))) {
           edit.skip(castEnd,atom); i=atom;
         }
       }
@@ -253,6 +272,7 @@ Str voidArgs(Arena& a,Types& types,Str t) {
       Str id=atom.id(); atom.space();
       if (!id.n || atom.at()) return;
       U flags=types.flags(id);
+      if (flags&Ambiguous) return;
       if (plain && cast && !(flags&Const) && (addr || (flags&PtrType))) edit.skip(offset,offset+start);
       if (!cast && (((mut>>index)&1 && (flags&Const) && (addr || (flags&PtrType))) ||
                    ((mask>>index)&1 && (addr || ((flags&PtrType) && !(flags&VoidPtr)))))) {
@@ -315,7 +335,7 @@ bool narrowLocals(Arena& a,Types& types,Row* rows,U begin,U end) {
       } else {
         Cursor copy{prefix};
         U flags=types.locals.get(copy.id());copy.space();
-        if ((flags==Wide || flags==I32 || flags==U32) && copy.take('=') && copy.end() &&
+        if ((flags==Wide || flags==SignedWide || flags==I32 || flags==U32) && copy.take('=') && copy.end() &&
             rhs.take(';') && rhs.end()) return;
       }
       entry->bits|=Invalid;
@@ -379,7 +399,25 @@ bool casts(Arena& a,Row* rows,U n) {
     Table locals(a,(end-sig)*2+32);
     Types types{locals,globals,prototypes};
     split(sub(t,lp+1,rp),[&](Str arg){declareType(locals,arg);});
-    for (U j=open+1;j<end;++j) declareType(locals,rows[j].text);
+    // A block-local name can also hide a global absent from the table.
+    // Treat those declarations as barriers even if there is only one.
+    U scope=1;
+    for (U j=open+1;j<end;++j) {
+      Str line=rows[j].text;
+      U start=0;
+      for (U k=0;k<line.n;) {
+        U next=skipLiteral(line,k);
+        if (next!=k) { k=next; continue; }
+        char ch=line.p[k++];
+        if (ch==';' || ch=='{' || ch=='}') {
+          declareType(locals,sub(line,start,k),scope>1);
+          start=k;
+          if (ch=='{') ++scope;
+          if (ch=='}' && scope) --scope;
+        }
+      }
+      if (start<line.n) declareType(locals,sub(line,start,line.n),scope>1);
+    }
     if (!narrowLocals(a,types,rows,open+1,end)) return false;
     for (U j=open+1;j<end;++j) {
       Str text=rows[j].text;

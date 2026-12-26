@@ -48,7 +48,7 @@ struct alignas(4) HexWebsNoEntry {
   uint32_t name_len;   // +0x04
 };
 
-struct alignas(4) HexWebsSplitArgs {
+struct HexWebsSplitArgs {
   const char*                text_buf;            // +0x00 (wasm32)
   uint32_t                   text_buf_len;        // +0x04
   const struct HexWebsInRec* recs;                // +0x08

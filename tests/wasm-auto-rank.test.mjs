@@ -1233,3 +1233,68 @@ for (const hook of ['sel','className','metadata','vendor','confidence']) {
     }
   });
 }
+
+test('C9-003 method ranks reject non-finite sort keys before selecting seeds', () => {
+  const ex = getHexEngineExports(), bytes = 2 * 84, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const wire = new DataView(ex.memory.buffer, ptr, bytes);
+    function rank(size, specificity) {
+      new Uint8Array(wire.buffer, ptr, bytes).fill(0);
+      for (const i of [0, 1]) {
+        wire.setBigUint64(i * 72, BigInt(i + 1), true);
+        wire.setFloat64(i * 72 + 8, i ? specificity : 1, true);
+        wire.setFloat64(i * 72 + 16, i ? size : 64, true);
+      }
+      return ex.hex_auto_rank_methods(ptr, bytes, 2, 0x80000000, 2, 2);
+    }
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      assert.equal(rank(bad, 1), -1);
+      assert.equal(rank(64, bad), -1);
+    }
+    assert.equal(rank(64, Number.MAX_VALUE), -1);
+    assert.equal(rank(128, 1), 2);
+    assert.equal(wire.getFloat64(72 + 48, true), 1.35);
+    assert.equal(wire.getUint32(144, true), 1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('C9-005 local function ranking requires a positive size and a valid callee count', () => {
+  const ex = getHexEngineExports(), words = 2 * 16 + 1, ptr = ex.hex_engine_scratch_alloc(words * 8);
+  try {
+    const d = new Float64Array(ex.memory.buffer, ptr, words);
+    function rank(size, calls, address = [0, 0, 0, 0]) {
+      d.fill(0);
+      d.set([0, size, calls, ...address], 16);
+      return ex.hex_auto_function(ptr, d.byteLength, 14, 1, 0);
+    }
+    for (const bad of [0, -1, NaN, Infinity, -Infinity]) assert.equal(rank(bad, 0), -1);
+    for (const bad of [-1, NaN, Infinity, -Infinity]) assert.equal(rank(64, bad), -1);
+    for (let j = 0; j < 4; ++j) {
+      const address = Array(4).fill(0xffffffff);
+      address[j] = NaN;
+      assert.equal(rank(64, 0, address), -1);
+    }
+    assert.equal(rank(64, 0, Array(4).fill(0xffffffff)), 1);
+    assert.ok(Math.abs(d[16 + 5] - 6) < 1e-12);
+    assert.equal(d[16 + 15], 1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('C9-004 malformed pooled offsets leave the mask count and input intact', () => {
+  const ex = getHexEngineExports(), bytes = 40 + 28 + 12 + 12 + 2, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint8Array(ex.memory.buffer, ptr, bytes);
+    const offsets = new Uint32Array(data.buffer, ptr + 68, 3);
+    const run = () => ex.hex_auto_rank_fields(ptr, bytes, 1, 1, 0, 2, 0x01c00000, 1, 0);
+    data.fill(0);
+    data[0] = 1;
+    for (const invalid of [[1, 1, 1], [1, 0, 2]]) {
+      offsets.set(invalid);
+      const before = data.slice();
+      assert.equal(run(), -1);
+      assert.deepEqual(data, before);
+    }
+    offsets.set([1, 0, 1]);
+    assert.equal(run(), 193);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
