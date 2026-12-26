@@ -8065,8 +8065,12 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
             needsFallback = true;
             continue;
           }
-          const ftype = sanitizeType(f.type) || 'uint64';
-          const fsize = Number(f.size ?? f.bytes ?? 8) >>> 0;
+          // PR #10186 review 5057967511: an int32_t field without a size
+          // is valid for LDR W0. Send absence through to the native matcher
+          // just like cxxEvidence (wasm-first-migration.test.mjs).
+          const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
+          const fsize = Number(f.size ?? f.bytes ?? (arm64 ? 0 : 8));
+          if (!Number.isSafeInteger(fsize) || fsize < 0 || fsize > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);
           if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, fsize) !== HEX_OK) ok = false;

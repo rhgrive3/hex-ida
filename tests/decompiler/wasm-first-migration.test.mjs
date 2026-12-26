@@ -781,3 +781,25 @@ test('#10090 ARM64 rejects stale receiver identity and keeps explicit names and 
   assert.match(overridden, /uint32_t\* player/);
   assert.doesNotMatch(overridden, /this|->hp/);
 });
+
+test('#10186 NoteStore member types keep omitted sizes distinct from explicit layouts', () => {
+  const load = (word, field) => {
+    const { model, opts } = makeArm64Fixture([
+      { mn: 'ldr', ops: word === 0xb9401000 ? 'w0, [x0, #16]' : 'x0, [x0, #16]', word },
+      { mn: 'ret', ops: '', word: 0xd65f03c0 },
+    ], { name: 'read_member' });
+    resetAllTelemetry();
+    const result = decompile(model, { ...opts, notes: {
+      types: new Map([['0x10000:a1', 'Player *']]),
+      structs: [{ name: 'Player', fields: [{ name: 'hp', offset: 16, ...field }] }],
+    } });
+    assertWasmAttributed(result, 'ARM64 NoteStore field width');
+    assert.equal(result.nativeWasmUserContext, true);
+    return result.pseudocode;
+  };
+  const typed = load(0xb9401000, { type: 'int32_t' });
+  assert.match(typed, /^    return \(int32_t\)a1->hp;$/m);
+  assert.equal(load(0xb9401000, { type: 'int32_t', size: 4 }), typed);
+  assert.match(load(0xb9401000, { type: 'int32_t', size: 8 }), /\/\* at a1->hp \*\//);
+  assert.match(load(0xf9400800, { size: 8 }), /^    return \(\(uint64_t\*\)a1\)\[2\] \/\* at a1->hp \*\/;$/m);
+});

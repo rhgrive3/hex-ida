@@ -361,6 +361,10 @@ static bool resolve_user_ctx_call_proto(
   if (resolve_known_library_call_proto(
           sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS),
           pe && (pe->proto_flags & kCallProtoVerifiedImport) != 0u)) {
+    // PR #10186, comment 5057967506 (test_import_tail_returns): notes.names
+    // can supply a label such as strlen without any prototype entry. Keep
+    // its display hint distinguishable from an independent declaration.
+    out->name_only = !pe;
     return true;
   }
 

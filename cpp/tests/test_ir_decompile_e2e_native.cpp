@@ -462,6 +462,26 @@ static void test_pr2_review_regressions() {
   assert(store.find("Player* this, uint64_t a2") != std::string::npos);
   assert(store.find("this->hp = a2;") != std::string::npos);
 
+  // PR #10186 review 5057967502: matching byte counts do not prove a
+  // scalar load. Unknown and aggregate fields supply locations only.
+  auto member_load = [&](uint32_t word, const char* ty, uint32_t size) {
+    const auto st = receiver.add_struct_field("Player", 6u, 16u, "hp", 2u, ty,
+        static_cast<uint32_t>(std::strlen(ty)), size);
+    assert(st == HEX_OK);
+    const uint32_t load[] = {word, 0xd65f03c0u};
+    return decomp(load, 2u, 0x5500u, "read_member", &receiver);
+  };
+  for (const char* ty : {"struct Child", "Unknown", "", "float"}) {
+    const auto word = member_load(0xb9401000u, ty, 4u);
+    assert(word.find("return *(uint32_t*)((uint64_t)this + 16) /* at this->hp */;") != std::string::npos);
+  }
+  assert(member_load(0xbd401000u, "float", 0u).find("return (float)this->hp;") != std::string::npos);
+  assert(member_load(0xfd400800u, "double", 8u).find("return (double)this->hp;") != std::string::npos);
+  for (const char* ty : {"uint8x8_t", "struct Child", "Unknown", "uint64_t"}) {
+    const auto fp = member_load(0xfd400800u, ty, 8u);
+    assert(fp.find("return *(double*)((uint64_t)this + 16) /* at this->hp */;") != std::string::npos);
+  }
+
   // Compile and execute all 29 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();

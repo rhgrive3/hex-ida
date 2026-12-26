@@ -649,9 +649,12 @@ static void test_tail_call_return_contract() {
     bool unknown;
     bool inferred = false;
     const char* caller_ret = nullptr;
+    bool context_label = false;
   };
   const Case cases[] = {
       {plain, 1u, &i64, "int64_t wrapper(", "return target();", false},
+      // PR #10186: an independent declaration remains valid with a user label.
+      {plain, 1u, &i64, "int64_t wrapper(", "return target();", false, false, nullptr, true},
       {framed, 4u, &i64, "int64_t wrapper(", "return target();", false},
       {plain, 1u, &f64, "double wrapper(", "return target();", false},
       {plain, 1u, &f64, "double_t wrapper(", "return target();", false, false, "double_t"},
@@ -681,9 +684,10 @@ static void test_tail_call_return_contract() {
     in.name_len = 7u;
     in.protos = &lookup;
     in.callee_name = resolve_tail_target;
-    if (test.inferred || test.caller_ret) {
+    if (test.inferred || test.caller_ret || test.context_label) {
       static hex::decompiler::UserDecompileContext user_ctx{};
       user_ctx.reset();
+      if (test.context_label) CHECK(user_ctx.add_name(ctx.target, "target", 6u) == HEX_OK);
       if (test.inferred) {
         CHECK(user_ctx.add_call_proto(ctx.target, 0u, 0u, 2u, nullptr, 0u) == HEX_OK);
       }
@@ -713,6 +717,7 @@ static void test_import_tail_returns() {
   constexpr uint64_t target = kBase + 0x100u;
   constexpr uint8_t fallback = 2u;
   constexpr uint8_t verified = fallback | 4u;
+  constexpr uint8_t no_entry = 0xffu;
   const struct {
     const char* name;
     uint8_t flags;
@@ -727,6 +732,14 @@ static void test_import_tail_returns() {
       {"j0f", verified, "float wrapper(", "return j0f(", false},
       {"lgammaf_r", verified, "float wrapper(", "return lgammaf_r(", false},
       {"free", verified, "void wrapper(", "free(", false},
+      // PR #10186, comment 5057967506: no prototype in notes.names.
+      {"strlen", no_entry, "void wrapper(", "strlen(", true},
+      {"j_strlen", no_entry, "void wrapper(", "j_strlen(", true},
+      {"memcmp", no_entry, "void wrapper(", "memcmp(", true},
+      {"malloc", no_entry, "void wrapper(", "malloc(", true},
+      {"free", no_entry, "void wrapper(", "free(", true},
+      {"cabs", no_entry, "void wrapper(", "cabs(", true},
+      {"strlen", 0u, "uint64_t wrapper(", "return strlen(", false},
       {"strlen", fallback, "void wrapper(", "strlen(", true},
       {"j0f", fallback, "void wrapper(", "j0f(", true},
       {"cabs", verified, "void wrapper(", "cabs(", true},
@@ -742,7 +755,9 @@ static void test_import_tail_returns() {
     user->reset();
     if (c.caller_ret) CHECK(user->set_func("wrapper", 7u, c.caller_ret, std::strlen(c.caller_ret)) == HEX_OK);
     CHECK(user->add_name(target, c.name, std::strlen(c.name)) == HEX_OK);
-    CHECK(user->add_call_proto(target, 0u, 9u /* RET_UINT64 */, c.flags, nullptr, 0u) == HEX_OK);
+    if (c.flags != no_entry) {
+      CHECK(user->add_call_proto(target, 0u, 9u /* RET_UINT64 */, c.flags, nullptr, 0u) == HEX_OK);
+    }
     hex::decompiler::DecompSession session{};
     session.emit = &emit;
     session.scratch = &scratch;

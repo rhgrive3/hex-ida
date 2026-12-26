@@ -1672,8 +1672,10 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
 static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
   if (!site.has_proto || !in.protos || !in.protos->resolve) return CType::unknown();
   hex::abi::CallPrototype proto{};
+  // PR #10186, comment 5057967506 (test_import_tail_returns): naming a
+  // B target strlen cannot prove that the wrapper forwards X0.
   if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
-      !proto.has_return) return CType::unknown();
+      !proto.has_return || proto.name_only) return CType::unknown();
   if (in.user_ctx) {
     // #10090, tests/decompiler/arm64-signature-recovery.test.mjs: b memcmp@plt
     // forwards signed W0 and b strlen@plt forwards unsigned X0. The bridge

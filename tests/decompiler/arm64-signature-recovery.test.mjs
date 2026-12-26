@@ -143,6 +143,22 @@ test('#10090: a strlen name alone cannot prove a tail return', () => {
   assert.ok(result.lossReasons.includes('dropped-tail-call'));
 });
 
+test('#10186: user labels without call prototypes cannot establish tail returns', () => {
+  for (const name of ['strlen', 'j_strlen', 'memcmp', 'malloc', 'free', 'cabs']) {
+    const result = wasmDecompileArm64Function({
+      words: [0x14000040], // b 0x1100
+      baseAddr: 0x1000n,
+      funcName: 'renamed_target',
+      userOverlayOpts: { notes: { names: new Map([[0x1100n, name]]) } },
+      allowHelperInlining: false,
+    });
+    assert.match(result.pseudocode, /void renamed_target\(/);
+    assert.match(result.pseudocode, new RegExp(`^\\s+${name}\\(`, 'm'));
+    assert.doesNotMatch(result.pseudocode, /\breturn\s+[^;]/);
+    assert.ok(result.lossReasons.includes('dropped-tail-call'), name);
+  }
+});
+
 test('2. abiAdapterForIr WeakMap: recovers ABI when opts.abiAdapter is null, respects explicit unsupported adapter', () => {
   // Minimal ARM64 function model: add w0, w1, #1 ; ret (skipping x0, using x1)
   const base = 0x10000n;

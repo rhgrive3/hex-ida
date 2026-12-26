@@ -93,10 +93,12 @@ IrType parse_c_type(const char* type_cstr);
 // layout and the parsed type must agree when supplied. See
 // test_ir_decompile_e2e_native.cpp and wasm-first-migration.test.mjs.
 inline bool user_field_matches_access(const IrType& type, uint32_t size, uint32_t bytes, bool fp) {
-  if (!bytes || (size && bytes != size) || (type.bit_width && type.bit_width != bytes * 8u))
-    return false;
-  if (type.kind == TypeKind::STRUCT_OFFSET || type.is_unknown()) return size != 0u;
-  return fp == (type.kind == TypeKind::FLOAT || type.kind == TypeKind::DOUBLE || type.kind == TypeKind::VEC);
+  // PR #10186 review 5057967502: a four-byte struct Child cannot be
+  // read as W0, nor does an eight-byte vector establish a double. Keep
+  // unknown, aggregate and SIMD fields as address hints only.
+  if (!bytes || (size && bytes != size) || type.bit_width != bytes * 8u) return false;
+  if (fp) return type.kind == TypeKind::FLOAT || type.kind == TypeKind::DOUBLE;
+  return type.kind == TypeKind::INT_N || type.kind == TypeKind::UINT_N || type.kind == TypeKind::PTR;
 }
 
 // Convert a canonical 32-bit HexTypeId (with optional TilView lookup) into IrType.
