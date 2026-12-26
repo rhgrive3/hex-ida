@@ -19026,22 +19026,12 @@
     {
       "path": "tests/v6-auto-hexsig-scanner.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - selects real x64 packs from dist/hexsig-hub/manifest.json when binaryMeta.arch === \"amd64\"",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-auto-til-loader.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "# Error: ENOENT: no such file or directory, open '/working_dir/c_1be31357d37b7edd/repo/dist/til-hub/manifest.json'",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-beginner-auto-guide.test.mjs",

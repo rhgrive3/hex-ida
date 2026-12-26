@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { realHexSigHub } from './helpers/real-hub.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,7 +27,7 @@ import { encodeHsig1Pack, HSIG1_MAX_SLOT4_BYTES } from '../js/analysis/signature
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCANNER_SRC_PATH = path.resolve(__dirname, '../js/analysis/signature/hexsig-auto-scanner.js');
-const REAL_MANIFEST_PATH = path.resolve(__dirname, '../dist/hexsig-hub/manifest.json');
+const REAL_MANIFEST_PATH = path.join(await realHexSigHub(), 'manifest.json');
 
 function makePatternBytes(seed, len = 64) {
   const buf = new Uint8Array(len);

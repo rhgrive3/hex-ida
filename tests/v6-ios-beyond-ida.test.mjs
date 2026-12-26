@@ -8,10 +8,8 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
 
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import { demangleSymbol, demangleSymbolJsFallback, detectMangleKind, DEMANGLE_KIND } from '../js/analysis/types/core/symbol-demangler.js';
@@ -26,8 +24,8 @@ import {
   mountHexSigPackToWasm,
 } from '../js/analysis/signature/hexsig-hub-loader.js';
 import { HEXSIG_ARCH_ARM64 } from '../js/analysis/signature/hex-sig-extractor.js';
-import { buildTilHub } from '../scripts/build-til-hub.mjs';
-import { extractFunctionsFromMachO64, runImportRizinSigdb } from '../scripts/import-rizin-sigdb.mjs';
+import { realTilHub, realHexSigHub } from './helpers/real-hub.mjs';
+import { extractFunctionsFromMachO64 } from '../scripts/import-rizin-sigdb.mjs';
 import { exportBinExport2, importBinExport2 } from '../js/ui/export-interop.js';
 import { refineAppleSwiftDecompile } from '../js/decompiler/apple-arc-swift-pass.js';
 
@@ -381,34 +379,4 @@ async function main(tilDir, sigDir) {
   if (failed > 0) process.exitCode = 1;
 }
 
-// #10186, pr-full job 160389349501: v6-oss-rizin-sigdb creates the
-// directory before writing its packs and manifest. Give a concurrent
-// producer time to finish. Never replace a broken published hub.
-async function existingHub(dir) {
-  if (!fs.existsSync(dir)) return false;
-  const manifest = path.join(dir, 'manifest.json');
-  const deadline = Date.now() + 5000;
-  while (!fs.existsSync(manifest) && Date.now() < deadline) await delay(50);
-  assert.ok(fs.existsSync(manifest), `Missing hub manifest: ${manifest}`);
-  return true;
-}
-
-// A clean checkout has no ignored dist/ packs. Build missing hubs in
-// isolation and run the same on-disk checks against both paths.
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ios-hubs-'));
-try {
-  let tilDir = path.join(ROOT, 'dist/til-hub');
-  let sigDir = path.join(ROOT, 'dist/hexsig-hub');
-  const [hasTil, hasSig] = await Promise.all([existingHub(tilDir), existingHub(sigDir)]);
-  if (!hasTil) {
-    tilDir = path.join(scratch, 'til-hub');
-    await buildTilHub({ outDir: tilDir, quiet: true });
-  }
-  if (!hasSig) {
-    sigDir = path.join(scratch, 'hexsig-hub');
-    runImportRizinSigdb({ outDir: sigDir, quiet: true });
-  }
-  await main(tilDir, sigDir);
-} finally {
-  fs.rmSync(scratch, { recursive: true, force: true });
-}
+await main(await realTilHub(), await realHexSigHub());

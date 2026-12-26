@@ -81,8 +81,6 @@
     "tests/swift-abi-ir.test.mjs",
     "tests/test-diff-features-auto-perf.mjs",
     "tests/v6-auto-beginner-e2e.test.mjs",
-    "tests/v6-auto-hexsig-scanner.test.mjs",
-    "tests/v6-auto-til-loader.test.mjs",
     "tests/v6-clean-view-ui.test.mjs",
     "tests/v6-oss-llvm-demangle.test.mjs",
     "tests/v6-reactive-explorer-and-pseudocode-ux.test.mjs",

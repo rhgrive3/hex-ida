@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { realTilHub } from './helpers/real-hub.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +19,7 @@ import { AUTO_ANALYSIS_STATUS } from '../js/analysis/common/v6-auto-contracts.js
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOADER_PATH = path.resolve(__dirname, '../js/analysis/types/core/til-auto-loader.js');
-const REAL_MANIFEST_PATH = path.resolve(__dirname, '../dist/til-hub/manifest.json');
+const REAL_MANIFEST_PATH = path.join(await realTilHub(), 'manifest.json');
 
 const REAL_MANIFEST = JSON.parse(fs.readFileSync(REAL_MANIFEST_PATH, 'utf8'));
 const SAMPLE_TIL1_BYTES = compileTil1(getCoreTilIr());
