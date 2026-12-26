@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T18:34:16.000Z",
-  "baseCommit": "651c52ab8f3c",
+  "generatedAt": "2026-12-26T21:21:41.000Z",
+  "baseCommit": "bf4c6a0d2bc3",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "c11f3fd1702032d6ed2fd2e4726ebecddaa3f102dc7b2639968d4966fb9d5138",
+    "sourceFingerprint": "0ac6df3d20ece762a68276426352b4c83ff56db408fd0ba3e29299ce28921738",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "be3452e744ba4094f48ddf468346047b57ba0a6a",
-      "js/core/hex-engine-wasm.js": "da0d0ed5c51a69f26e365e30253f601d1588dd1e",
-      "userscript/hex.user.template.js": "14c86f86efef7514415467087cf0cdf893df4866",
-      "userscript/release-version.json": "0fe45145c1e09342d7cc9814aab91f7250b03735"
+      "wasm/hex_engine.wasm": "614c9d26f6252db43ff17cce09e4992e2ac07354",
+      "js/core/hex-engine-wasm.js": "1fd417803eee2f9ce964f51996bde6d7a9d876cb",
+      "userscript/hex.user.template.js": "8dd5b864c5d51cf61e7a4302c9d46a434af995d3",
+      "userscript/release-version.json": "60f0e5089de00f86fff208a12ae835b335281981"
     }
   },
   "summary": {
     "totalFiles": 1274,
-    "totalLines": 626073,
-    "totalFunctions": 16615,
+    "totalLines": 626426,
+    "totalFunctions": 16625,
     "totalClasses": 320,
-    "totalConstants": 7832,
-    "totalExports": 7616,
+    "totalConstants": 7833,
+    "totalExports": 7618,
     "totalGlobals": 248,
     "parseErrors": 0,
     "byGroup": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 116,
-        "lines": 100941,
-        "functions": 2300,
+        "lines": 100955,
+        "functions": 2301,
         "classes": 25
       },
       "agent": {
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 250,
-        "lines": 122686,
-        "functions": 2921,
+        "lines": 122906,
+        "functions": 2926,
         "classes": 60
       },
       "apple": {
@@ -90,7 +90,7 @@
       },
       "cache": {
         "files": 14,
-        "lines": 9700,
+        "lines": 9736,
         "functions": 145,
         "classes": 15
       },
@@ -102,7 +102,7 @@
       },
       "core": {
         "files": 61,
-        "lines": 25084,
+        "lines": 25092,
         "functions": 596,
         "classes": 26
       },
@@ -114,8 +114,8 @@
       },
       "decompiler": {
         "files": 109,
-        "lines": 110330,
-        "functions": 2392,
+        "lines": 110334,
+        "functions": 2393,
         "classes": 11
       },
       "diff": {
@@ -174,7 +174,7 @@
       },
       "platform": {
         "files": 26,
-        "lines": 8429,
+        "lines": 8458,
         "functions": 292,
         "classes": 7
       },
@@ -210,7 +210,7 @@
       },
       "runtime": {
         "files": 25,
-        "lines": 8188,
+        "lines": 8193,
         "functions": 278,
         "classes": 22
       },
@@ -234,8 +234,8 @@
       },
       "targets": {
         "files": 103,
-        "lines": 40738,
-        "functions": 1502,
+        "lines": 40775,
+        "functions": 1505,
         "classes": 5
       },
       "trace": {
@@ -5963,7 +5963,7 @@
       "path": "js/analysis/arm64-insn-bits.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 906,
+      "lines": 1083,
       "dependencies": [],
       "functions": [
         "readU32LE",
@@ -5976,6 +5976,11 @@
         "isUncondBranch",
         "isCondBranch",
         "isNeonStructLdst",
+        "decodeNeonStructList",
+        "isExtr",
+        "isBitfield",
+        "isLogicImm",
+        "isCondSelect",
         "isLdaprPostIndex",
         "isLdaprInsn",
         "isLdapurStlurInsn",
@@ -5992,6 +5997,7 @@
         "isStpFpLr",
         "decodeSubSpImm",
         "classifyInsn",
+        "isFpIntTransfer",
         "decodeRegUsage",
         "scanArm64RmwCore"
       ],
@@ -14590,7 +14596,7 @@
       "path": "js/analysis/types/core/c11-header-parser.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 5630,
+      "lines": 5775,
       "dependencies": [
         "js/analysis/types/core/til-lite-data.js"
       ],
@@ -15819,7 +15825,7 @@
       "path": "js/analysis/wasm-abi-scanner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 664,
+      "lines": 690,
       "dependencies": [
         "js/analysis/arm64-insn-bits.js",
         "js/core/hex-engine-bridge.js",
@@ -16280,7 +16286,7 @@
       "path": "js/analysis/wasm-suite.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2243,
+      "lines": 2251,
       "dependencies": [
         "js/analysis/apple/objc-method-resolver.js",
         "js/analysis/apple/unified-metadata-normalizer.js",
@@ -16546,7 +16552,7 @@
       "path": "js/analysis/wasm-xref-linker.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1630,
+      "lines": 1494,
       "dependencies": [
         "js/analysis/arm64-insn-bits.js"
       ],
@@ -16570,7 +16576,6 @@
         "normalizeConstTables",
         "findContainingConstTable",
         "findContainingConstTableNum",
-        "gpWriteMaskArm64",
         "linkWasmStructuralHints"
       ],
       "classes": [],
@@ -20960,7 +20965,7 @@
       "path": "js/cache/analysis-cache.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 619,
+      "lines": 624,
       "dependencies": [],
       "functions": [
         "memoryRecordBytes",
@@ -21315,7 +21320,7 @@
       "path": "js/cache/hexdb/hexdb-converger.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 540,
+      "lines": 560,
       "dependencies": [],
       "functions": [
         "defaultNow"
@@ -21343,7 +21348,7 @@
       "path": "js/cache/hexdb/hexdb-idb.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 973,
+      "lines": 988,
       "dependencies": [
         "js/cache/hexdb/hexdb-memory.js",
         "js/cache/hexdb/hexdb-wal.js"
@@ -21430,7 +21435,7 @@
       "path": "js/cache/hexdb/hexdb-opfs.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 973,
+      "lines": 976,
       "dependencies": [
         "js/cache/hexdb/hexdb-memory.js",
         "js/cache/hexdb/hexdb-wal.js"
@@ -21538,7 +21543,7 @@
       "path": "js/cache/hexdb/hexdb-worker.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 512,
+      "lines": 505,
       "dependencies": [
         "js/cache/hexdb/hexdb-converger.js",
         "js/cache/hexdb/hexdb-idb.js",
@@ -22550,7 +22555,7 @@
       "path": "js/core/artifacts/store.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 750,
+      "lines": 761,
       "dependencies": [
         "js/core/artifacts/backends.js",
         "js/core/artifacts/contracts.js",
@@ -22576,7 +22581,8 @@
         "UPSTREAM_BUDGET_EXHAUSTED",
         "UPSTREAM_MUTATED",
         "DEFAULT_MAX_IDENTITY_PROOFS",
-        "DEFAULT_MAX_EPOCHS"
+        "DEFAULT_MAX_EPOCHS",
+        "MAX_QUARANTINES"
       ],
       "exports": [
         "ArtifactStore",
@@ -23919,7 +23925,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 11130,
+      "lines": 11127,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -27586,7 +27592,7 @@
       "path": "js/decompiler/ida-pointers.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 7272,
+      "lines": 7276,
       "dependencies": [
         "js/decompiler/ida-pointers-wasm-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js",
@@ -27602,7 +27608,7 @@
         "normType",
         "elemType",
         "sameElemType",
-        "sameDerefWidth",
+        "compatibleDeref",
         "isByteElem",
         "matchParen",
         "splitTop",
@@ -27678,6 +27684,7 @@
         "rewriteUint128CopyInLine",
         "stripBytePtrCastRw",
         "decomposeExistingPtrAddrRw",
+        "writesLvalue",
         "foldCastSubscriptExistingRw",
         "rewriteExistingPtrDerefsInLine",
         "rewriteLibcArgsInLine",
@@ -40497,7 +40504,7 @@
       "path": "js/platform/decompile-rpc.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 634,
+      "lines": 638,
       "dependencies": [
         "js/analysis/query/decompile-dto-fields.js",
         "js/core/hex-engine-bridge.js",
@@ -40600,7 +40607,7 @@
       "path": "js/platform/engine-worker-abort.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 204,
+      "lines": 211,
       "dependencies": [],
       "functions": [
         "createWorkerAbortRegistry",
@@ -40626,7 +40633,7 @@
       "path": "js/platform/engine-worker-client.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 432,
+      "lines": 450,
       "dependencies": [
         "js/platform/engine-worker-abort.js"
       ],
@@ -43241,7 +43248,7 @@
       "path": "js/runtime/debugger-provider.js",
       "group": "runtime",
       "sourceType": "module",
-      "lines": 401,
+      "lines": 406,
       "dependencies": [
         "js/core/identity/index.js",
         "js/debug/adapter.js",
@@ -44292,7 +44299,7 @@
       "path": "js/scan-core.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1510,
+      "lines": 1513,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -49997,7 +50004,7 @@
       "path": "js/targets/abi/aapcs64-core.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 971,
+      "lines": 991,
       "dependencies": [
         "js/targets/abi/aggregate-layout.js",
         "js/targets/abi/registry.js"
@@ -50015,6 +50022,8 @@
         "complexBaseType",
         "complexLayoutMatches",
         "hasAAPCS64PointerEvidence",
+        "arm64VectorSpelling",
+        "arm64FpSpelling",
         "parameterAbiClass",
         "possibleRegisterSource",
         "isUnsupportedAAPCS64VariantPCS",
@@ -50029,6 +50038,7 @@
         "complexReturnWithoutLayout",
         "indirectReturnResult",
         "invalidStructuredReturnKind",
+        "scalarFpReturn",
         "classifyAAPCS64CallReturn",
         "classifyAAPCS64FunctionReturn",
         "platformFromContext",
@@ -50046,6 +50056,8 @@
       ],
       "exports": [
         "hasAAPCS64PointerEvidence",
+        "arm64VectorSpelling",
+        "arm64FpSpelling",
         "classifyAAPCS64Arguments",
         "classifyAAPCS64CallReturn",
         "classifyAAPCS64FunctionReturn",
@@ -50061,13 +50073,12 @@
       "path": "js/targets/abi/aapcs64.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 146,
+      "lines": 136,
       "dependencies": [
         "js/targets/abi/aapcs64-core.js",
         "js/targets/abi/registry.js"
       ],
       "functions": [
-        "parameterList",
         "stackAlignment",
         "normalizeAAPCS64StackLayout",
         "classifyAAPCS64Arguments"
@@ -50093,7 +50104,7 @@
       "path": "js/targets/abi/aggregate-layout.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 682,
+      "lines": 683,
       "dependencies": [],
       "functions": [
         "record",
@@ -50162,7 +50173,7 @@
       "path": "js/targets/abi/darwin-arm64.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 1112,
+      "lines": 1135,
       "dependencies": [
         "js/targets/abi/aapcs64-core.js",
         "js/targets/abi/aapcs64.js",
@@ -50184,6 +50195,7 @@
         "complexTypeSpelling",
         "complexBaseType",
         "complexLayoutMatches",
+        "signedIntegerType",
         "parameterClass",
         "alignUp",
         "registerSource",
@@ -50562,7 +50574,7 @@
       "path": "js/targets/abi/riscv-lp64.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 1602,
+      "lines": 1605,
       "dependencies": [
         "js/targets/abi/aggregate-layout.js",
         "js/targets/abi/registry.js"
@@ -60595,7 +60607,7 @@
       "path": "js/words.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1166,
+      "lines": 1170,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -60702,7 +60714,7 @@
       "path": "js/worker-legacy.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 4194,
+      "lines": 4201,
       "dependencies": [],
       "functions": [
         "requestKey",
@@ -60762,6 +60774,7 @@
         "u16InsertRange",
         "scanUtf16Block",
         "scanStrings",
+        "directXrefKind",
         "findXrefs",
         "isNonAllocableRegion",
         "vmToFile",
