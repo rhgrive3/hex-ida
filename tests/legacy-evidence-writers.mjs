@@ -84,6 +84,11 @@ try {
   assert.equal(urlFindings.length, 1);
   assert.match(urlFindings[0].snippet, /http:\/\/example\.test/);
 
+  fs.writeFileSync(fakeJs, 'const text = `new EvidenceStore() ${new EvidenceStore()}`; new EvidenceStore();');
+  assert.equal(scanEvidenceWriters(tempDir).length, 2);
+  fs.writeFileSync(fakeJs, 'const a = new EvidenceStore();\nconst a = new EvidenceStore();');
+  assert.equal(validateEvidenceWriters({root:tempDir,baselinePath:baselineFile}).violations.length, 1);
+
   console.log("All legacy evidence writers unit tests PASS!");
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true });

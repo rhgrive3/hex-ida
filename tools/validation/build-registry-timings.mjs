@@ -12,6 +12,7 @@
  * Summaries are treated as untrusted data: only details[].path (string) and
  * details[].durationMs (positive finite number) are read.
  */
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -34,7 +35,7 @@ export function buildTimingTable(summaries, generatedFrom = []) {
   return { schema: TIMINGS_SCHEMA, generatedFrom: [...generatedFrom], durationsMs };
 }
 
-const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === new URL(import.meta.url).pathname;
+const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const args = process.argv.slice(2);
   let out = 'tools/validation/registry-timings.json';

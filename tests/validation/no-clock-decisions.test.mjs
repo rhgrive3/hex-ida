@@ -252,3 +252,11 @@ test('committed baseline has every owner with numeric counts', () => {
     assert.ok(Number.isSafeInteger(base.owners[owner]?.clockOk), `${owner} clock-ok count`);
   }
 });
+
+test('TEST-R8-001 scalar conversions and computed time accessors propagate decisions', () => {
+  for (const read of ['new globalThis.Date()', "Date['now']()", 'performance["now"]()']) {
+    assert.equal(only(`function f(){ const t=${read}; const b=Boolean(t); if(b) go(); }`).decision,true);
+  }
+  assert.equal(only('function f(){ let a=1,b=Date.now(); log(a,b); }').decision,false);
+  assert.equal(only('function f(){ let a=1; a=2,b=Date.now(); }').decision,true);
+});

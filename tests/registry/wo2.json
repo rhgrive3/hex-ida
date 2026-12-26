@@ -2,6 +2,11 @@
   "owner": "WO-2",
   "tests": [
     {
+      "path": "tests/validation/audit-gates.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-track-r2-04-ui-core.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"

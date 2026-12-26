@@ -371,7 +371,7 @@ const BATCH_MAX_ENTRY_MS = 2000; // longer tests gain nothing from sharing a par
 const BATCH_MAX_CHUNK_MS = 4000;
 const BATCH_FALLBACK_WEIGHT_MS = 250;
 
-function createBatchParser() {
+export function createBatchParser() {
   const state = { files: new Map(), summaries: new Map(), failedFiles: new Set(), diag: {}, events: 0 };
   let pending = '';
   state.feed = (chunk) => {
@@ -387,9 +387,10 @@ function createBatchParser() {
       state.events += 1;
       if (ev.k === 'file' && typeof ev.file === 'string') {
         state.files.set(ev.file, { err: ev.err !== false, dur: typeof ev.dur === 'number' ? ev.dur : null });
-        sawFile = state.summaries.has(ev.file);
+        sawFile ||= state.summaries.has(ev.file);
       } else if (ev.k === 'summary' && typeof ev.file === 'string') {
         state.summaries.set(ev.file, ev.ok === true);
+        sawFile ||= state.files.has(ev.file);
       } else if (ev.k === 'fail' && typeof ev.file === 'string') {
         state.failedFiles.add(ev.file);
       } else if (ev.k === 'diag' && typeof ev.msg === 'string') {
@@ -664,6 +665,12 @@ if (isMain) {
   const args = process.argv.slice(2);
   const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
   const lane = getArg('--lane');
+  const usageError = flag => { console.error('Invalid or missing value for ' + flag); process.exit(2); };
+  if (args.includes('--lane') && !['pr-fast','pr-full','cpp-native','browser','nightly'].includes(lane)) usageError('--lane');
+  for (const [flag, min] of [['--jobs',1], ['--timeout-ms',1000]]) {
+    const raw = getArg(flag);
+    if (args.includes(flag) && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < min)) usageError(flag);
+  }
   const owner = getArg('--owner');
   const shard = getArg('--shard');
   const jsonOut = getArg('--json-out');

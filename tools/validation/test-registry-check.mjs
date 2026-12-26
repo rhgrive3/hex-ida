@@ -34,11 +34,11 @@ export function discoverTestFiles(repoRoot = DEFAULT_ROOT) {
       if (entry.isDirectory()) {
         walk(rel);
       } else if (entry.isFile()) {
-        if (rel.endsWith('.test.mjs')) {
+        if (/\.test\.[cm]?js$/.test(rel)) {
           found.push(rel);
         } else if (rel.startsWith('cpp/tests/') && entry.name.endsWith('_native.cpp')) {
           found.push(rel);
-        } else if (rel.startsWith('tests/') && entry.name.endsWith('.mjs')) {
+        } else if (rel.startsWith('tests/') && /\.[cm]?js$/.test(entry.name)) {
           if (rel.includes('/support/') || rel.includes('/fixtures/') || entry.name === 'run.mjs' || entry.name === 'check.mjs') continue;
           const content = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
           if (/\bnode:test\b|\bnode:assert\b|\bassert\./.test(content)) {
@@ -245,19 +245,6 @@ const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(pat
 if (isMain) {
   const update = process.argv.includes('--update-baseline');
   const res = checkTestRegistry();
-  if (update) {
-    const outPath = path.join(DEFAULT_ROOT, BASELINE_REL);
-    const payload = {
-      schemaVersion: 1,
-      description: 'WO-2 G-REGISTERED ratchet baseline. Stage C burns maxUnregistered down to 0.',
-      maxUnregistered: res.unregisteredCount,
-      files: res.unregistered,
-    };
-    fs.writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`);
-    console.log(`[G-REGISTERED] Updated ${BASELINE_REL}: discovered=${res.discoveredCount}, registered=${res.registeredCount}, maxUnregistered=${res.unregisteredCount}`);
-    process.exit(0);
-  }
-
   let waivers;
   try {
     waivers = checkKnownFailingRatchet({ baseSha: process.env.PR_BASE_SHA || '' });
@@ -270,6 +257,19 @@ if (isMain) {
     for (const file of waivers.added) console.error(`  New waiver not permitted: ${file}`);
     for (const file of waivers.stale) console.error(`  Remove resolved waiver from the baseline: ${file}`);
     process.exit(1);
+  }
+
+  if (update && res.ok) {
+    const outPath = path.join(DEFAULT_ROOT, BASELINE_REL);
+    const payload = {
+      schemaVersion: 1,
+      description: 'WO-2 G-REGISTERED ratchet baseline. Stage C burns maxUnregistered down to 0.',
+      maxUnregistered: res.unregisteredCount,
+      files: res.unregistered,
+    };
+    fs.writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`);
+    console.log(`[G-REGISTERED] Updated ${BASELINE_REL}: discovered=${res.discoveredCount}, registered=${res.registeredCount}, maxUnregistered=${res.unregisteredCount}`);
+    process.exit(0);
   }
 
   if (res.ok) {

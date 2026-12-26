@@ -18,7 +18,7 @@ export function shouldSkipPhase12Ownership({
     && String(headRef || '').startsWith('dev-agent-hardening/');
 }
 
-function normalize(value) { return String(value || '').replaceAll('\\', '/').replace(/^\.\//, ''); }
+function normalize(value) { return String(value || '').split(path.sep).join('/').replace(/^\.\//, ''); }
 function matches(file, pattern) {
   const value = normalize(file);
   const rule = normalize(pattern);
@@ -108,7 +108,7 @@ export function validateAggregateFiles(files, manifest = loadManifest()) {
 function git(args, root = ROOT) {
   const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
   if (result.status !== 0) throw new Error(result.stderr?.trim() || `git ${args.join(' ')} failed`);
-  return result.stdout.trim();
+  return args.includes('-z') ? result.stdout : result.stdout.trim();
 }
 
 function exactSha(value, label, root = ROOT) {
@@ -121,19 +121,10 @@ function exactSha(value, label, root = ROOT) {
 export function inventoryFromGit(baseSha, headSha, root = ROOT) {
   const base = exactSha(baseSha, 'baseSha', root);
   const head = exactSha(headSha, 'headSha', root);
-  const output = git(['diff', '--name-status', `${base}..${head}`], root);
-  if (!output) return [];
-  const files = [];
-  for (const line of output.split('\n')) {
-    const parts = line.trim().split(/\t+/);
-    if (parts.length >= 2) {
-      for (let i = 1; i < parts.length; i++) {
-        const file = normalize(parts[i]);
-        if (file) files.push(file);
-      }
-    }
-  }
-  return [...new Set(files)].sort();
+  // TEST-R10-001: include both sides of renames and preserve byte separators
+  // inside filenames (see ownership-custom-root.test.mjs).
+  const output = git(['diff', '--name-only', '--no-renames', '-z', `${base}..${head}`, '--'], root);
+  return output.split('\0').filter(Boolean).sort();
 }
 
 export function inventoryDigest(files) {
@@ -176,10 +167,8 @@ export function runAggregateOwnership({ baseSha, headSha, root = ROOT, manifest 
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  if (shouldSkipPhase12Ownership()) {
-    console.log('phase12 ownership: SKIP (Dev Agent hardening has a separate ownership spine)');
-    process.exit(0);
-  }
+  // Workflow routing may exclude a different lane. Explicit CLI requests
+  // must always validate the supplied commits (TEST-R10-002).
   const mode = process.argv[2];
   const baseSha = process.argv[3];
   const headSha = process.argv[4];
