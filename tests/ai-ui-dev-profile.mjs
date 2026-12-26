@@ -17,17 +17,17 @@ await run(async ({ browser }) => {
     installAssistant(window.__app, window.__hexUi);
   });
   await page.click('#ai-launcher');
-  await page.waitForTimeout(200);
+  await page.click('.ai-options-toggle');
 
   const chat = await page.evaluate(() => ({
-    modes: [...document.querySelectorAll('.ai-panel-head .ai-seg')].map((node) => node.dataset.value),
+    modes: [...document.querySelectorAll('.ai-composer-options .ai-segmented:has([data-value="chat"]) .ai-seg')].map((node) => node.dataset.value),
     profileHidden: document.querySelector('.ai-agent-profile')?.hidden,
     policyHidden: document.querySelector('.ai-dev-policy')?.hidden,
   }));
   check('Chat/Agent remain the only top-level modes', JSON.stringify(chat.modes) === JSON.stringify(['chat', 'agent']), JSON.stringify(chat.modes));
   check('Dev controls stay out of Chat mode', chat.profileHidden === true && chat.policyHidden === true, JSON.stringify(chat));
 
-  await page.evaluate(() => document.querySelector('.ai-panel-head .ai-seg[data-value="agent"]').click());
+  await page.click('.ai-composer-options .ai-seg[data-value="agent"]');
   await page.waitForTimeout(100);
   const standard = await page.evaluate(() => ({
     profileHidden: document.querySelector('.ai-agent-profile').hidden,

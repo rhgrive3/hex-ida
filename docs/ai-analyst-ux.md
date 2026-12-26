@@ -19,9 +19,12 @@ The workbench stays the product. The assistant is ambient.
 | 600–899px | bottom sheet | modal, dismissed by Escape or ✕, and collapses when an action navigates |
 | < 600px | full screen | same, plus primary navigation hides while it is open |
 
-Closed, the assistant is a 48px launcher at the bottom right, clear of the
-bottom navigation and the safe area. It shows a quiet ring while working and a
-counted dot when an answer arrives while it is closed. It never flashes.
+The launcher has a 44px minimum target in the toolbar or the phone source
+list. A ring surrounds the icon while the assistant works. A badge counts
+answers that arrive while the panel is closed. Opening the panel clears it.
+
+Options below the input opens the controls for mode, answer style and scope.
+Collapsing Options keeps the selections for the next question.
 
 ## Modules
 
