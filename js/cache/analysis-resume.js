@@ -66,6 +66,11 @@ function captureSymbols(app) {
     funcs:sym.funcs,
     funcEnds:sym.funcEnds || null,
     funcPrototypes:sym.funcPrototypes instanceof Map ? Object.fromEntries(sym.funcPrototypes) : {},
+    // REG-DEVICE-DWARF (dwarf-and-rename-wiring): resuming the symbol
+    // checkpoint used to keep Player *p but discard its field layout.
+    dwarfTypes:sym.dwarfTypes instanceof Map ? Object.fromEntries(sym.dwarfTypes) : {},
+    functionDwarfTypes:sym.functionDwarfTypes instanceof Map ? Object.fromEntries(sym.functionDwarfTypes) : {},
+    dwarfGlobals:sym.dwarfGlobals instanceof Map ? Object.fromEntries(sym.dwarfGlobals) : {},
     regions:app?.store?.get?.('regions') || [],
     capped:!!sym.capped,
     symbolTruth:sym.symbolTruth || null,

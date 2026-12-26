@@ -6,6 +6,7 @@ import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { readingLine } from '../decompiler/reading-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
@@ -1490,10 +1491,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       return named.lines;
     };
-    const styleLines = () => applyUserVarNames(nameSlots(
-      options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines),
-      userVarNames,
-    );
+    const styleLines = () => {
+      const styled = options.idaStyle === false ? baseClean
+        : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
+      const lines = options.dwarf && options.idaStyle !== false ? debugLayoutsWasm(styled, options.dwarf) ?? styled : styled;
+      return applyUserVarNames(nameSlots(lines), userVarNames);
+    };
     let cleanLines = styleLines();
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the

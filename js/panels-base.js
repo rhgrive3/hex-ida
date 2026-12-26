@@ -2698,7 +2698,28 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
 }
 
 /** クラス 1 つ。ここが「どれがどの処理か」のいちばん分かりやすい単位。 */
-export function showClass(app, className) {
+export function showClass(app, className, kind = null) {
+  const def = kind === 'dwarf' ? app.symbols?.dwarfTypeByName?.(className) : null;
+  if (def) {
+    const sheet = new Sheet(className);
+    const rows = list();
+    rows.append(groupRow(`DWARF · ${def.kind} ${className} · ${sizeText(def.byteSize)}`));
+    for (const f of def.fields) {
+      const size = f.isBitfield ? pick('ビットフィールド', 'Bit field') : sizeText(f.size);
+      rows.append(kvRow(f.name, f.type, `+0x${f.offset.toString(16)} · ${size}`));
+    }
+    let uses = 0;
+    for (const [addr, fn] of app.symbols.functionDwarfTypes) {
+      const vars = (fn.stackVars || []).filter(v => v.structName === def.name);
+      const params = Object.values(fn.params || {}).filter(p => p.structName === def.name && !vars.some(v => v.name === p.name));
+      if (!vars.length && !params.length) continue;
+      if (!uses++) rows.append(groupRow(pick('変数と引数', 'Variables and parameters')));
+      const name = app.symbols.nameAt(BigInt(addr)) || addrHex(BigInt(addr));
+      rows.append(kvRow(name, [...params, ...vars].map(v => v.name).join(', ')));
+    }
+    sheet.body.append(rows);
+    return;
+  }
   const info = resolveObjcClassInfo(app, className);
   const swiftType = findSwiftTypeInfo(app, className);
 

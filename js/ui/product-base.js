@@ -29,6 +29,7 @@ import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { debugLayoutsWasm } from '../decompiler/ida-batch-wasm.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { loadDisplayDataForApp, loadSlotCommentsForApp, nameDataSlots } from '../decompiler/data-slots.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
@@ -624,6 +625,22 @@ export function functionVarNames(app, funcAddr) {
     if (typeof k === 'string' && k.startsWith(prefix) && v) out.set(k.slice(prefix.length), String(v));
   }
   return out;
+}
+
+// REG-DEVICE-DWARF (dwarf-and-rename-wiring): pass only the current
+// function's records to the reading view. User edits take precedence.
+export function dwarfDisplayOptions(app, addr) {
+  const info = app.symbols?.functionDwarfTypesAt?.(addr);
+  const proto = app.symbols?.functionPrototypeAt?.(addr);
+  if (!info || !proto || app.patches?.size || functionVarNames(app, addr).size ||
+      resolveUserFunctionPrototype(app.notes?.types, addr, proto) !== proto) return null;
+  const dwarfTypes = new Map();
+  for (const binding of Object.values(info.params || {})) {
+    const name = binding?.structName;
+    const def = name && app.symbols.dwarfTypeByName?.(name);
+    if (def) dwarfTypes.set(name, def);
+  }
+  return { autoWasm: true, displayDwarf: true, functionPrototype: proto, functionDwarfTypes: info, dwarfTypes };
 }
 
 export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
@@ -2226,6 +2243,19 @@ function getClassEntities(app) {
     }
   }
 
+  if (symbols?.dwarfTypes instanceof Map) {
+    for (const [name, def] of symbols.dwarfTypes) {
+      if (!name || !Array.isArray(def?.fields) || !def.fields.length) continue;
+      const label = def.kind === 'union' ? text('共用体', 'Union') : text('構造体', 'Struct');
+      const count = def.fields.length;
+      items.push({
+        name, kind: 'dwarf', ivars: count, methods: 0, addr: null,
+        normalizedName: [name, ...def.fields.map(f => f.name)].join(' ').toLowerCase(),
+        meta: ['DWARF ' + label, sizeText(def.byteSize), text(`${count} フィールド`, `${count} field${count === 1 ? '' : 's'}`)].join(' · '),
+      });
+    }
+  }
+
   cachedClassesRef = {
     classes, classesSnap: snapshotCollection(classes),
     swift: swiftTypes, swiftSnap: snapshotCollection(swiftTypes),
@@ -3201,7 +3231,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       showRows(items, (item) => listRow({
         title: item.name,
         subtitle: item.meta,
-        onClick: () => requireFile(app, () => showClass(app, item.name)),
+        onClick: () => requireFile(app, () => showClass(app, item.name, item.kind)),
       }), text('クラス情報がありません。', 'No class information is available.'));
       // The namespace / class folder tree used to be reachable only from a chip
       // inside the search sheet. It belongs with the classes it organises.
@@ -4181,6 +4211,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     };
     const fallbackProto = app.symbols?.functionPrototypeAt?.(addr) ?? null;
     const functionPrototype = resolveUserFunctionPrototype(app.notes?.types, addr, fallbackProto);
+    const dwarf = dwarfDisplayOptions(app, addr);
     const out = decompile(res.model, {
       ...imageOptions,
       allowGeneralObjcWasm: true,
@@ -4242,7 +4273,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             stringAt,
             symbolFor,
           });
-          active = nameDataSlots(Array.isArray(styled?.lines) ? styled.lines : baseClean, activeDataSlots).lines;
+          const lines = Array.isArray(styled?.lines) ? styled.lines : baseClean;
+          active = nameDataSlots(dwarf ? debugLayoutsWasm(lines, dwarf) ?? lines : lines, activeDataSlots).lines;
         } catch {
           active = structuredRawLines;
         }
@@ -4823,6 +4855,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         disposeProvenanceView();
         setAssemblyShown(app.prefs?.sideAssembly !== false, { remember: false });
         const provenanceView = createDecompilerProvenanceView(res, {
+          dwarf: dwarfDisplayOptions(app, addr),
           onRowsRendered: () => findBarRef?.refresh(),
           prepareLineHighlights,
           text, signal:routeSignal, stringAt, dataSlots,

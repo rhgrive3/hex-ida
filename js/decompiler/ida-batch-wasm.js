@@ -224,18 +224,20 @@ function insertLayouts(lines,layouts,options) {
 export function debugLayoutsWasm(lines,options) {
   if (!lines.length || getEngineMode(options)==='js') return null;
   const meta=[];
+  const display=options.displayDwarf===true && !options.reexecutable;
   const entries=x=>x instanceof Map?x.entries():Object.entries(x??{});
   const add=(name,def,synthetic)=>{
     if (!def || !Array.isArray(def.fields)) return;
+    if (display && (def.kind!=='struct' || def.fields.length>256)) return;
     meta.push('D '+name+' '+def.byteSize+(synthetic?' S':''));
     for (const f of def.fields) {
       if (!f) continue;
-      meta.push('F '+f.name+' '+f.offset+' '+f.size+' '+(synthetic?f.kind+f.size:f.type));
+      meta.push('F '+f.name+' '+f.offset+' '+f.size+' '+(display && f.isBitfield?'bitfield':synthetic?f.kind+f.size:f.type));
     }
   };
   for (const [key,def] of entries(options.dwarfTypes)) add(def?.name??key,def,false);
   for (const [name,p] of entries(options.functionDwarfTypes?.params)) {
-    if (p?.structName) meta.push('P '+(p.paramIndex??p.regIdx??4294967289)+' '+name+' '+p.structName+(p.isConst?' C':''));
+    if (!display && p?.structName) meta.push('P '+(p.paramIndex??p.regIdx??4294967289)+' '+name+' '+p.structName+(p.isConst?' C':''));
   }
   for (const [idx,def] of entries(options.inferredParamStructs)) {
     add(def.structName,def,true);
@@ -250,15 +252,15 @@ export function debugLayoutsWasm(lines,options) {
     const index=v=>Number.isInteger(v) && v>=0 && v<8?v:8;
     for (const [i,p] of proto.params.entries()) {
       const binding=bindings instanceof Map?bindings.get(p?.name):bindings[p?.name];
-      if (!binding) continue;
+      if (!binding && !display) continue;
       const vars=options._userVars,scope=options._userScope;
       const edited=vars instanceof Map && (vars.has(scope+'a'+(i+1)) || vars.has(scope+'x'+i));
-      const flags=(binding.isPointer===true?1:0)|(binding.byValIndirect?2:0)|(edited?4:0);
-      meta.push('N '+[i,proto.params.length,index(binding.paramIndex),index(binding.regIdx),flags].join(' ')+
-        ' '+[proto.name,p?.name,binding.name,binding.structName,p?.type].map(field).join('\x1f'));
+      const flags=(binding?.isPointer===true?1:0)|(binding?.byValIndirect?2:0)|(edited?4:0)|(display && binding?.isConst?8:0);
+      meta.push('N '+[i,proto.params.length,index(binding?.paramIndex),index(binding?.regIdx),flags].join(' ')+
+        ' '+[proto.name,p?.name,binding?.name,binding?.structName,p?.type].map(field).join('\x1f'));
     }
   }
-  const header=meta.length+' '+(+!!options.reexecutable);
+  const header=meta.length+' '+(display?2:+!!options.reexecutable);
   const input=[header,...meta,...lines];
   const native=cleanupBatchWasm(input,10,options);
   if (!native || native.length!==lines.length) return null;
