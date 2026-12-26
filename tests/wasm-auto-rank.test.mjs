@@ -1206,3 +1206,30 @@ test('REG-FN-READ-ORDER a strings getter can change the next label and merge key
     assert.deepEqual([...byKey.keys()],next===2n?['1','2']:['1']);
   }
 });
+
+for (const hook of ['sel','className','metadata','vendor','confidence']) {
+  test('PR #10193 reads candidate inputs in order for '+hook,async()=>{
+    const {pinpointFunction}=await import('../js/pinpoint/location-function.js');
+    const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+    const label=text=>({text,users:1,score:1});
+    const reason={code:'numeric',points:17}, detail={text:'Score 1'};
+    const first={addr:1n,strings:[label('Score 1')],reasons:[reason,{code:'string-ref',points:14,detail}]};
+    const second={addr:2n,strings:[label('Score 2')]};
+    const owner={sel:'',className:'Box'};
+    const merge=()=>{ second.addr=1n;return ''; };
+    if (hook==='sel'||hook==='className') Object.defineProperty(owner,hook,{get:merge});
+    if (hook==='metadata') Object.defineProperty(detail,hook,{enumerable:true,get:merge});
+    if (hook==='vendor') Object.defineProperty(first,hook,{get(){reason.points=0;return null;}});
+    if (hook==='confidence') first.vendor={get confidence(){reason.points=0;return 'high';}};
+    const fields={ownerOf:addr=>addr===1n?owner:null};
+    const {candidates}=await pinpointFunction({goal:goalFromPreset('score'),ranked:[first,second],
+      fields,autoEvidence,autoWasm:true,shapeIndex:{byGoal:()=>[]}});
+    const top=candidates.find(c=>c.addr===1n);
+    assert.equal(top.evidence.find(e=>e.code==='fn-numeric').strength,0.68);
+    if (hook==='vendor'||hook==='confidence') assert.equal(reason.points,0);
+    else {
+      assert.equal(candidates.length,1);
+      assert.deepEqual(top.strings.map(s=>s.text),['Score 1','Score 2']);
+    }
+  });
+}

@@ -226,11 +226,14 @@ function attachOwners(pending) {
 // REG-FN-READ-ORDER (tests/wasm-auto-rank.test.mjs). A later getter may
 // erase an earlier label or edit its string-ref. Only read ahead through
 // plain inputs. On a boundary build that row in order, still using WASM.
-function plainInputs(c) {
-  function data(o,keys) {
+// PR #10193 (wasm-auto-rank.test.mjs). Reading owner.sel or spreading
+// any string-ref detail property can change the next key from 2n to 1n.
+function plainInputs(c,owner) {
+  function data(o,keys=null) {
     if (!o) return true;
     const proto=Object.getPrototypeOf(o);
-    return (proto===Object.prototype || proto===null) && keys.every(k=>!Object.getOwnPropertyDescriptor(o,k)?.get);
+    return (proto===Object.prototype || proto===null) &&
+      (keys ?? Reflect.ownKeys(o)).every(k=>!Object.getOwnPropertyDescriptor(o,k)?.get);
   }
   function list(rows,keys,reasons=false) {
     if (!rows) return true;
@@ -238,11 +241,12 @@ function plainInputs(c) {
     for (let i=0;i<rows.length;++i) {
       const d=Object.getOwnPropertyDescriptor(rows,i);
       if (!d || d.get || !data(d.value,keys)) return false;
-      if (reasons && !data(d.value?.detail,['text'])) return false;
+      if (reasons && !data(d.value?.detail)) return false;
     }
     return true;
   }
-  return data(c,['addr','name','strings','reasons','vendor','stats']) && data(c.vendor,['kind','confidence']) &&
+  return data(owner,['sel','className']) &&
+    data(c,['addr','name','strings','reasons','vendor','stats']) && data(c.vendor,['kind','confidence']) &&
     list(c.strings,['text','users','score','addr','site']) && list(c.reasons,['code','points','detail'],true);
 }
 
@@ -276,7 +280,7 @@ function mergeFunctions(api,o,goal,shapes,rtti,stringsByFunc,candidates,byKey) {
     // strings getter can change the next address from 2n to 1n. Publish
     // preceding rows before an accessor and merge its actual key now.
     if (!c) continue;
-    const dynamic=!plainInputs(c);
+    const dynamic=!api.canBatch(c,i);
     if (dynamic && done<ranked.length) mergeRanked(batch(mode.merge,rows));
     const addr=c.addr;
     if (addr==null) continue;
@@ -340,10 +344,17 @@ export function autoFunctions(o, goal, ranked) {
       if (!names.has(name)) preload([name]);
       const details=names.get(name), source=c.reasons || [];
       if (rows.length+source.length>60000) flush();
-      const low=+!!(c.vendor?.confidence && c.vendor.confidence!=='high');
-      for (let i=0;i<source.length;++i) {
-        const id=reasonCodes.indexOf(source[i].code);
-        rows.push([id<0 ? 0 : id,source[i].points,0,0,group,low,i]);
+      // PR #10193. Snapshot the original 17 points before a vendor
+      // getter can reset them to zero. Numeric strength must stay 0.68.
+      const first=rows.length;
+      const count=source.length;
+      for (let i=0;i<count;++i) {
+        const reason=source[i];
+        const code=reasonCodes.indexOf(reason.code)<0 ? 0 : reasonCodes.indexOf(reason.code);
+        rows.push([code,reason.points,0,0,group,0,i]);
+      }
+      if (c.vendor?.confidence && c.vendor.confidence!=='high') {
+        for (let i=first;i<rows.length;++i) rows[i][5]=1;
       }
       sources.push(source);
       // A strings getter can also edit its own reasons. Finish those first.
@@ -371,7 +382,8 @@ export function autoFunctions(o, goal, ranked) {
     return {key:c.addr.toString(),kind:'function',addr:c.addr,name,owner,stats:c.stats || null,strings,
       evidence:ev,verifications:[],updates:[],fusion:null};
   }
-  return {build,inputs,universe,project,preload,verify,relay,mergeFunctions,shapeSeeds,callers,localCores};
+  const canBatch=(c,i)=>plainInputs(c,owners[i]);
+  return {build,inputs,universe,canBatch,project,preload,verify,relay,mergeFunctions,shapeSeeds,callers,localCores};
 }
 
 // ProgramIndex owns the adjacency lists and their work budget. Keep those
