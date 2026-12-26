@@ -217,6 +217,9 @@ void test_struct_features_and_scoring_ub() {
   assert(refs_across(0, 0x9C000000u) == 1u);  // LDR Q0,literal
   assert(refs_across(0, 0x58000000u) == 0u);  // LDR X0,literal
   assert(refs_across(0, 0xD8000000u) == 1u);  // PRFM
+  assert(refs_across(19, 0xC85F7C33u) == 0u); // LDXR X19,[X1]
+  assert(refs_across(19, 0x9E660013u) == 0u); // FMOV X19,D0
+  assert(refs_across(19, 0x9E670260u) == 1u); // FMOV D0,X19
   assert(refs_across(19, 0xD65F03C0u) == 0u); // RET
 
   for (uint32_t middle : {0x94000000u, 0xAA0103E8u}) { // BL, MOV X8,X1
