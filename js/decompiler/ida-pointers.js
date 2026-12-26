@@ -398,6 +398,8 @@ function elemType(t) {
 }
 
 const CANON_ELEM_TYPE = new Map([
+  // B7-001: plain char may be unsigned and cannot alias signed char here.
+  ['__int8', 's8'], ['int8_t', 's8'], ['signed char', 's8'],
   ['_BYTE', 'u8'], ['unsigned __int8', 'u8'], ['uint8_t', 'u8'], ['uint8', 'u8'], ['unsigned char', 'u8'],
   ['_WORD', 'u16'], ['unsigned __int16', 'u16'], ['uint16_t', 'u16'], ['uint16', 'u16'], ['unsigned short', 'u16'],
   ['_DWORD', 'u32'], ['unsigned __int32', 'u32'], ['uint32_t', 'u32'], ['uint32', 'u32'], ['unsigned int', 'u32'],
@@ -430,10 +432,13 @@ const DEREF_INT_WIDTH = new Map([
   ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
 ]);
 
-function sameDerefWidth(a, b) {
-  if (sameElemType(a, b)) return true;
-  const wa = DEREF_INT_WIDTH.get(elemType(a));
-  return wa !== undefined && wa === DEREF_INT_WIDTH.get(elemType(b));
+// #10197, OUT-R9-002 (wasm-phase13-ida-pointers-full-parity.test.mjs):
+// As in compatible_deref, only a display marker like _DWORD may inherit
+// signedness. ((int32_t *)p)[1] >> 2 must stay signed on uint32_t *p.
+function compatibleDeref(cast, declared, reexecutable) {
+  if (sameElemType(cast, declared)) return true;
+  if (reexecutable || !/^_(?:BYTE|WORD|DWORD|QWORD|OWORD)$/.test(cast)) return false;
+  return DEREF_INT_WIDTH.get(cast) === DEREF_INT_WIDTH.get(declared);
 }
 
 function isByteElem(t) {
@@ -4935,7 +4940,7 @@ export function rewritePointers(recs, options = {}) {
         if (eqPos > 0 && curCode[eqPos + 1] !== '=') {
           const rhs = curCode.slice(eqPos + 1);
           if (rhs.includes('*')) {
-            const nextRhs = rewriteExistingPtrDerefsInLine(rhs, existingPtrs, varTypes);
+            const nextRhs = rewriteExistingPtrDerefsInLine(rhs, existingPtrs, varTypes, isReexec);
             if (nextRhs !== rhs) {
               setRecCode(idx, curCode.slice(0, eqPos + 1) + nextRhs);
             }
@@ -4945,7 +4950,7 @@ export function rewritePointers(recs, options = {}) {
       continue;
     }
     if (existingPtrs.size > 0 && curCode.includes('*')) {
-      curCode = rewriteExistingPtrDerefsInLine(curCode, existingPtrs, varTypes);
+      curCode = rewriteExistingPtrDerefsInLine(curCode, existingPtrs, varTypes, isReexec);
     }
     curCode = rewriteUint128CopyInLine(curCode, allPtrs, isReexec);
     curCode = dropRedundantLibcCasts(curCode, allPtrs, varTypes, isReexec);
@@ -6487,7 +6492,20 @@ function decomposeExistingPtrAddrRw(operand, name) {
   return { offsetTerms: terms.filter((_, i) => i !== foundIdx), usedByteCast: true };
 }
 
-function foldCastSubscriptExistingRw(code, existingPtrs) {
+// #10197: preserve casts on const writes such as (*(_DWORD *)p)++
+// in the Phase 13 parity regression, including grouped lvalues.
+function writesLvalue(code, start, end) {
+  let before = code.slice(0, start).trimEnd();
+  let after = code.slice(end).trimStart();
+  while (before.endsWith('(') && after.startsWith(')')) {
+    before = before.slice(0, -1).trimEnd();
+    after = after.slice(1).trimStart();
+  }
+  return /(?:\+\+|--)$/.test(before)
+    || /^(?:\+\+|--|(?:[+\-*/%&|^]|<<|>>)?=(?!=))/.test(after);
+}
+
+function foldCastSubscriptExistingRw(code, existingPtrs, reexecutable) {
   if (!code.includes('((') || !code.includes('[')) return code;
   const edits = [];
   for (let i = 0; i + 8 < code.length; i++) {
@@ -6512,17 +6530,14 @@ function foldCastSubscriptExistingRw(code, existingPtrs) {
     }
     const ex = existingPtrs.get(opName);
     if (!ex || ex.elem === 'void' || ex.elem.startsWith('volatile ') || (ex.isArray && (ELEM_SIZE.get(ex.elem) ?? 0) < 4)) continue;
-    if (!sameDerefWidth(celem, ex.elem)) continue;
+    if (!compatibleDeref(celem, ex.elem, reexecutable)) continue;
     let bd = 0, brCl = -1;
     for (let k = q; k < code.length; k++) {
       if (code[k] === '[') bd++;
       else if (code[k] === ']') { bd--; if (bd === 0) { brCl = k; break; } }
     }
     if (brCl < 0) continue;
-    if (ex.isConst) {
-      const afterSpan = code.slice(brCl + 1).trimStart();
-      if (/^(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(afterSpan)) continue;
-    }
+    if (ex.isConst && writesLvalue(code, i, brCl + 1)) continue;
     edits.push({ start: i, end: ocl + 1, text: opName });
   }
   if (edits.length === 0) return code;
@@ -6536,7 +6551,7 @@ function foldCastSubscriptExistingRw(code, existingPtrs) {
   return next;
 }
 
-function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()) {
+function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes, reexecutable) {
   // Drop redundant `(T *)` on allocator calls assigned to an existing typed pointer: `v = (_QWORD *)malloc(24);` -> `v = malloc(24);`
   const allocAsgM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*\(\s*(?:_BYTE|_WORD|_DWORD|_QWORD|_OWORD|char|short|int|long|float|double|unsigned\s+[^)]+)\s*\*\s*\)\s*((?:malloc|calloc|realloc|aligned_alloc)\s*\(.+\));$/.exec(code);
   if (allocAsgM && existingPtrs.has(allocAsgM[1])) {
@@ -6545,7 +6560,7 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()
       return `${allocAsgM[1]} = ${allocAsgM[2]};`;
     }
   }
-  code = foldCastSubscriptExistingRw(code, existingPtrs);
+  code = foldCastSubscriptExistingRw(code, existingPtrs, reexecutable);
   const spans = findDerefAndCastSpans(code);
   if (spans.length === 0) return code;
   const edits = [];
@@ -6556,7 +6571,7 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()
     for (const [E, ex] of existingPtrs) {
       if (ex.elem === 'void' || ex.elem.startsWith('volatile ') || (ex.isArray && (ELEM_SIZE.get(ex.elem) ?? 0) < 4) || !sp.operand.includes(E)) continue;
       const matchElem = sp.kind === 'deref'
-        ? sameDerefWidth(sp.elem, ex.elem)
+        ? compatibleDeref(sp.elem, ex.elem, reexecutable)
         : sameElemType(sp.elem, ex.elem);
       if (!matchElem) continue;
       if (!sp.parenthesized && sp.operand === E) {
@@ -6576,10 +6591,7 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()
     const ex = existingPtrs.get(matchedE);
     let replacement = null;
     if (sp.kind === 'deref') {
-      if (ex.isConst) {
-        const afterSpan = code.slice(sp.end).trimStart();
-        if (/^(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(afterSpan)) continue;
-      }
+      if (ex.isConst && writesLvalue(code, sp.start, sp.end)) continue;
       if (matchedDec.offsetTerms.length === 0) {
         replacement = `*${matchedE}`;
       } else if (usedByteCast) {
