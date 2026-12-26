@@ -20,7 +20,7 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
-import { arm64FieldOffset, arm64FieldSize } from '../core/arm64-field-layout.js';
+import { arm64FieldOffset, arm64FieldSize } from '../core/hex-engine-bridge.js';
 import { NoteStore } from '../names.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 

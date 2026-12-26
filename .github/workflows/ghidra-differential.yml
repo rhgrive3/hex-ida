@@ -50,7 +50,6 @@ on:
       - 'js/core/bridge-hexsig.js'
       - 'js/core/bridge-swift.js'
       - 'js/core/hex-engine-bridge.js'
-      - 'js/core/arm64-field-layout.js'
       - 'js/core/standard-c-headers.js'
       - 'js/core/bridge-hexsig.js'
       - 'js/core/bridge-swift.js'
