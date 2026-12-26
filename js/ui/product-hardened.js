@@ -409,6 +409,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.root.classList.add('ui-facts');
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
+      facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
       // The address is in the heading; the size is what the counts leave open.
       if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
       const raw = app.symbols?.nameAt?.(address);
