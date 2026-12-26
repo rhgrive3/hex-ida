@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { materializeIrV2UnkGlobals, nameIrV2UnkGlobals, wasmDecompileArm64Function } from '../js/core/hex-engine-bridge.js';
 import { getWasmCallCount } from '../js/core/wasm-telemetry.js';
 import { cleanupReexecutableLines } from '../js/decompiler/ida-reexecutable.js';
 import { idaStyleLines } from '../js/decompiler/ida-style.js';
@@ -620,4 +621,359 @@ test('REG-IDA-DISPLAY-COMPAT: a manual request can use native op 24 without pack
   modern=true;
   assert.equal(wasmDecompileArm64Function(args),null);
   assert.equal(retries,before);
+});
+
+test('REG-IR-V2-UNK-BATCH: native naming groups aliases but queries each spelling once outside the lease', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  const source = [
+    '\uFEFF#define unk_0a (__hex_unk_seg_000a + 8)',
+    '/* 😀 arrayA unk_b',
+    '   unk_A */ extern unsigned char unk_A[];',
+    'static __attribute__((constructor(101))) void __hex_reloc_a(void)',
+    '{ if (ok) { copy(unk_b + 1); } // }',
+    '  copy(unk_c); }',
+    'int f(void) {',
+    '  puts("日本語 \\" unk_A"); // unk_b',
+    '  char ch = \'\\\'\'; /* never: unk_A */',
+    '  int x = *(const unsigned int *)((uintptr_t)unk_0a);',
+    '  *(volatile int * restrict *) (void *) unk_b = 1;',
+    '  return x + *(int *)(unk_A)[i] + unk_f[i];',
+    '}',
+  ].join('\n');
+  const names = (a) => ({ 10: 'arrayA', 11: 'scalar', 12: 'ctorOnly', 15: 'finalName' })[a];
+  const expected = nameIrV2UnkGlobals(source, names, { _engine: 'js' });
+  assert.match(expected, /#define arrayA /);
+  assert.match(expected, /return x \+ \*\(int \*\)\(arrayA\)\[i\] \+ finalName\[i\]/);
+  assert.ok(expected.includes('/* never: unk_A */'));
+  assert.ok(expected.includes('(void *) unk_b = 1;'));
+  assert.ok(expected.includes('copy(unk_c);'));
+  const before = getWasmCallCount('ida_unk_globals');
+  const seen = [];
+  const renamed = nameIrV2UnkGlobals(source, (addr) => {
+    seen.push(addr);
+    const ptr = ex.hex_engine_scratch_alloc(8388608);
+    if (!ptr) return null;
+    new Uint8Array(ex.memory.buffer, ptr, 8192).fill(0xff);
+    ex.hex_engine_scratch_reset();
+    return names(addr);
+  }, { autoWasm: true });
+  assert.equal(renamed, expected);
+  assert.deepEqual(seen, [10n, 10n, 11n, 12n, 15n]);
+  assert.equal(getWasmCallCount('ida_unk_globals'), before + 2);
+  assert.throws(() => nameIrV2UnkGlobals(source, names, { autoWasm: true, _engine: 'js' }),
+    { code: 'AUTO_WASM_REQUIRED' });
+});
+
+test('REG-IR-V2-UNK-BATCH: display uses host reserved names, name collisions include unused and scalar addresses', () => {
+  const source = [
+    'extern unsigned char unk_12[];',
+    'int taken;',
+    'return unk_1[i] + unk_2[i] + unk_3[i] + unk_4[i] + unk_5[i] + unk_6[i] + unk_7[i];',
+    'return *(long*)unk_8 + unk_9[i] + unk_A[i] + unk_FFFFFFFFFFFFFFFF[i];',
+    'return unk_10[i] + unk_11[i] + unk_13[i] + unk_14[i] + longer_unk_1 + unk_1g;',
+  ].join('\n');
+  const names = (addr) => {
+    if (addr === 0x10n) throw new Error('lookup failed');
+    if (addr === 0xffffffffffffffffn) return '_$s.a';
+    return ({ 1:'taken', 2:'__hex_aux', 3:'size.t', 4:'sub_abc', 5:'name.5', 6:'name$5',
+      7:'both', 8:'both', 9:'sub_total', 10:'unused', 17:'__builtin_foo', 18:'unused', 19:'name\0extra', 20:'_Case' })[addr];
+  };
+  for (const display of [true, false]) {
+    const expected = source.replace('unk_9[', 'sub_total[')
+      .replace('unk_FFFFFFFFFFFFFFFF[', display ? '__s_a[' : 'unk_FFFFFFFFFFFFFFFF[')
+      .replace('unk_14[', display ? '_Case[' : 'unk_14[');
+    assert.equal(nameIrV2UnkGlobals(source, names, { display, _engine: 'js' }), expected);
+    assert.equal(nameIrV2UnkGlobals(source, names, { display, autoWasm: true }), expected);
+  }
+});
+
+test('REG-IR-V2-UNK-BATCH: malformed packets, surrogate safety and cancellation between callbacks', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  const ptr = ex.hex_engine_scratch_alloc(1024);
+  assert.ok(ptr);
+  try {
+    const put = (count, size, mode, bytes = 1024) => {
+      const header = new Uint32Array(ex.memory.buffer, ptr, 2);
+      header.set([count, size]);
+      new Uint8Array(ex.memory.buffer, ptr + 8, 6).set(new TextEncoder().encode('unk_1x'));
+      return ex.hex_ida_cleanup(ptr, bytes, mode, 5, 25);
+    };
+    assert.equal(put(1, 1, 2), 1);
+    assert.equal(put(1, 1, 2, 13), -1);
+    assert.equal(put(1, 1, 2, 1025), -1);
+    assert.equal(put(1, 0xffffffff, 2), -1);
+    assert.equal(put(1, 1, 1), -1);
+    assert.equal(put(1, 1, 4), -1);
+    assert.equal(put(32769, 1, 2), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+
+  const damaged = '/* \ud800 */ return unk_1[i];';
+  assert.equal(nameIrV2UnkGlobals(damaged, () => 'mapped'), '/* \ud800 */ return mapped[i];');
+  assert.throws(() => nameIrV2UnkGlobals(damaged, () => 'mapped', { autoWasm: true }),
+    { code: 'AUTO_WASM_REQUIRED' });
+  const controller = new AbortController();
+  let calls = 0;
+  const resolve = () => { ++calls; controller.abort(); return 'mapped'; };
+  assert.throws(() => nameIrV2UnkGlobals('return unk_1[i] + unk_2[i];', resolve,
+    { autoWasm: true, signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(calls, 1);
+});
+
+test('REG-IR-V2-UNK-BATCH: old engines, rejected rewrites and traps never replay a host lookup', async t => {
+  const { getHexEngineExports, resetHexEngineForTest } = await import('../js/core/hex-engine-wasm.js');
+  t.after(resetHexEngineForTest);
+  resetHexEngineForTest();
+  const Native = WebAssembly.Instance;
+  let failure = 'old', trapped = false, resetAfterTrap = 0;
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      const ex = new Native(module, imports).exports;
+      return { exports: { ...ex,
+        hex_ida_cleanup(...args) {
+          if (args[4] !== 25) return ex.hex_ida_cleanup(...args);
+          if (failure === 'old') return -1;
+          if (args[2] === 1) return ex.hex_ida_cleanup(...args);
+          if (failure === 'reject') return -1;
+          trapped = true;
+          throw new WebAssembly.RuntimeError('global naming trap');
+        },
+        hex_engine_scratch_reset() {
+          if (trapped) ++resetAfterTrap;
+          ex.hex_engine_scratch_reset();
+        },
+      } };
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance = Native; }
+  const src = 'return unk_a[i] + unk_0A[i] + unk_a[i];';
+  const expected = 'return sym1[i] + sym2[i] + sym1[i];';
+  for (failure of ['old', 'reject', 'trap']) {
+    let calls = 0;
+    const resolve = () => 'sym' + (++calls);
+    if (failure !== 'trap') {
+      assert.equal(nameIrV2UnkGlobals(src, resolve), expected);
+      assert.equal(calls, 2);
+    }
+    calls = 0;
+    assert.throws(() => nameIrV2UnkGlobals(src, resolve, { autoWasm: true }),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'ida_unk_globals' });
+    assert.equal(calls, failure === 'old' ? 0 : 2);
+  }
+  assert.equal(trapped, true);
+  assert.equal(resetAfterTrap, 0);
+});
+
+test('REG-IR-V2-UNK-BATCH: an automatic resolver can reenter ARM64 decompilation without replacing the map', async () => {
+  // REG-IR-V2-UNK-SYMBOL-NAME: get_arr on the linked ARM64 ELF.
+  const words = Uint32Array.of(0x12000c08, 0xd503201f, 0x10080e29, 0xb8685928, 0x0b080500, 0xd65f03c0);
+  const args = { autoWasm: true, words, baseAddr: 0x21019cn, funcName: 'get_arr', globalDataDisplay: true };
+  const before = getWasmCallCount('ida_unk_globals');
+  const plain = wasmDecompileArm64Function(args);
+  assert.ok(plain?.sourceMap?.length);
+  let nested;
+  const named = wasmDecompileArm64Function({ ...args, symbolFor(addr) {
+    if (addr !== 0x220368n) return null;
+    if (getWasmCallCount('ida_unk_globals') > before) {
+      nested = wasmDecompileArm64Function({ autoWasm: true, words: Uint32Array.of(0x11000400, 0xd65f03c0),
+        baseAddr: 0x4000n, funcName: 'increment' });
+    }
+    return 'garr';
+  } });
+  assert.match(nested?.pseudocode, /increment\(/);
+  assert.match(named.pseudocode, /\bgarr\b/);
+  assert.equal(named.pseudocode, plain.pseudocode.replace(/\bunk_220368\b/g, 'garr'));
+  assert.deepEqual(named.sourceMap, plain.sourceMap);
+  assert.equal(getWasmCallCount('ida_unk_globals'), before + 2);
+});
+
+test('REG-IR-V2-UNK-EXTENTS: one lease preserves discovery, typed and byte offsets, dynamic uses and read order', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  const source = [
+    'extern unsigned char unk_2000[];',
+    'extern unsigned char unk_1000[];',
+    '/* あ */ ((const unsigned\u2003short volatile *)unk_1000)[0x2f];',
+    '(unsigned __int128 *)unk_2000 + 5;',
+    '((uint32_t*)unk_3000)[i]; unk_4000 + 4ULL;',
+    '((int8_t*)unk_5000)[80]; unk_5000 + 8;',
+    'unk_6000 + 7 + 8ULL * i; unk_7000[2]; unk_8000 = x;',
+    'junk_9000 + 8; unk_9000z; (uint64_t *)unk_9000 + 8192;',
+    '((uint16_t*)unk_A000)[1]; ((uint16_t*)unk_0a000)[i];',
+  ].join('\n');
+  const sections = Array.from({ length: 10 }, (_, i) => ({ address: 4096 * (i + 1), size: 256 }));
+  const run = opts => {
+    const calls = [];
+    const result = materializeIrV2UnkGlobals(source, { ...opts, sections, readBytes(addr, len) {
+      calls.push([addr, len]);
+      if (calls.length === 1) {
+        const ptr = ex.hex_engine_scratch_alloc(8388608);
+        assert.ok(ptr);
+        new Uint8Array(ex.memory.buffer, ptr, 8192).fill(0xff);
+        ex.hex_engine_scratch_reset();
+      }
+      return new Uint8Array(len).fill(calls.length);
+    } });
+    return { calls, result };
+  };
+  const before = getWasmCallCount('ida_unk_extents');
+  const expected = run({ _engine: 'js' });
+  assert.equal(getWasmCallCount('ida_unk_extents'), before);
+  assert.deepEqual(expected.calls.slice(0, 7), [
+    [0x1000n, 96], [0x2000n, 160], [0x3000n, 256], [0x4000n, 256],
+    [0x5000n, 96], [0xa000n, 64], [0xa000n, 256],
+  ]);
+  assert.equal(expected.result.unresolvedUnkCount, 2);
+  assert.deepEqual(run({ autoWasm: true }), expected);
+  assert.equal(getWasmCallCount('ida_unk_extents'), before + 1);
+});
+
+test('REG-IR-V2-UNK-EXTENTS: typed and raw executable offsets, escaped addresses and overflowing indices', () => {
+  const compare = (source, unresolved, blocked) => {
+    const sections = [{ address: 0x1000, size: 512 }];
+    if (blocked != null) sections.push({ address: 0x1000 + blocked, size: 1, executable: true });
+    const opts = { sections, readBytes: (_, n) => new Uint8Array(n) };
+    const expected = materializeIrV2UnkGlobals(source, { ...opts, _engine: 'js' });
+    assert.equal(expected.unresolvedUnkCount, unresolved, source);
+    assert.deepEqual(materializeIrV2UnkGlobals(source, { ...opts, autoWasm: true }), expected);
+  };
+  for (const off of [5, 20]) compare('(int*)unk_1000 + 5ULL;', 1, off);
+  compare('((int*)unk_1000)[3];', 1, 12);
+  compare('((int*)unk_1000)[3];', 0, 0);
+  compare('((int*)unk_1000)[3]; /* unk_1000 */', 1, 0);
+  compare('unk_1000 + 7 + ((uint64_t)(i & 1) << 3);', 1);
+  compare('((uint8_t*)unk_1000)[65536];', 1);
+  const limit = (1n << 1024n) - (1n << 970n);
+  for (const n of [limit - 1n, limit]) {
+    for (const index of [String(n), '0x' + n.toString(16)]) {
+      compare('((int*)unk_1000)[' + index + '];', Number(n < limit));
+    }
+  }
+  compare('((int*)unk_1000)[' + '9'.repeat(400) + '];', 0);
+});
+
+test('REG-IR-V2-UNK-EXTENTS: bounded packet, scratch exhaustion and cancellation before another read', async () => {
+  const { getHexEngineExports } = await import('../js/core/hex-engine-wasm.js');
+  const ex = getHexEngineExports();
+  const ptr = ex.hex_engine_scratch_alloc(1024);
+  assert.ok(ptr);
+  try {
+    const source = new TextEncoder().encode('unk_a + 4; unk_b; unk_a');
+    const put = (size, mode = 1, length = source.length) => {
+      new Uint32Array(ex.memory.buffer, ptr, 3).fill(0);
+      new Uint8Array(ex.memory.buffer, ptr + 12, source.length).set(source);
+      return ex.hex_ida_cleanup(ptr, size, mode, length, 26);
+    };
+    assert.equal(put(1024), 2);
+    const [rows, refs, n] = new Uint32Array(ex.memory.buffer, ptr, 3);
+    assert.deepEqual([...new Uint32Array(ex.memory.buffer, ptr + rows, 10)], [0, 5, 0, 2, 1, 1, 64, 0, 0, 1]);
+    assert.equal(n, 1);
+    assert.equal(new Uint32Array(ex.memory.buffer, ptr + refs, n)[0], 4);
+    assert.equal(put(refs + 4), 2);
+    assert.equal(put(refs + 3), -1);
+    assert.equal(put(1025), -1);
+    assert.equal(put(1024, 2), -1);
+    assert.equal(put(1024, 1, 0xffffffff), -1);
+    assert.equal(put(11), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+  let calls = 0;
+  const controller = new AbortController();
+  const opts = { autoWasm: true, sections: [{ address: 0, size: 512 }], signal: controller.signal,
+    readBytes(_, n) { ++calls; controller.abort(); return new Uint8Array(n); } };
+  const failure = { code: 'AUTO_WASM_REQUIRED', domain: 'ida_unk_extents' };
+  assert.throws(() => materializeIrV2UnkGlobals('unk_a', { ...opts, _engine: 'js' }), failure);
+  const tooMany = Array.from({ length: 32769 }, (_, i) => 'unk_' + i.toString(16)).join(' ');
+  assert.throws(() => materializeIrV2UnkGlobals(tooMany, opts), failure);
+  assert.equal(calls, 0);
+  assert.throws(() => materializeIrV2UnkGlobals('unk_a; unk_b;', opts), { name: 'AbortError' });
+  assert.throws(() => materializeIrV2UnkGlobals('unk_a;', opts), { name: 'AbortError' });
+  assert.equal(calls, 1);
+});
+
+test('REG-IR-V2-UNK-EXTENTS: old or malformed exports permit manual use only, traps retire before reset', async t => {
+  const { getHexEngineExports, resetHexEngineForTest } = await import('../js/core/hex-engine-wasm.js');
+  t.after(resetHexEngineForTest);
+  resetHexEngineForTest();
+  const Native = WebAssembly.Instance;
+  let failure = 'old', trapped = false, resetAfterTrap = 0, attempts = 0;
+  try {
+    WebAssembly.Instance = function(module, imports) {
+      const ex = new Native(module, imports).exports;
+      return { exports: { ...ex,
+        hex_ida_cleanup(...args) {
+          if (args[4] !== 26) return ex.hex_ida_cleanup(...args);
+          ++attempts;
+          if (failure === 'old') return -1;
+          if (failure === 'bad') return 1;
+          trapped = true;
+          throw new WebAssembly.RuntimeError('extent scan trap');
+        },
+        hex_engine_scratch_reset() {
+          if (trapped) ++resetAfterTrap;
+          ex.hex_engine_scratch_reset();
+        },
+      } };
+    };
+    assert.ok(getHexEngineExports());
+  } finally { WebAssembly.Instance = Native; }
+  const source = '((int*)unk_10)[4];';
+  let calls = 0;
+  const opts = { sections: [{ address: 0, size: 256 }], readBytes(_, n) { ++calls; return new Uint8Array(n); } };
+  const expected = materializeIrV2UnkGlobals(source, { ...opts, _engine: 'js' });
+  for (failure of ['old', 'bad', 'trap']) {
+    if (failure !== 'trap') assert.deepEqual(materializeIrV2UnkGlobals(source, opts), expected);
+    calls = 0;
+    assert.throws(() => materializeIrV2UnkGlobals(source, { ...opts, autoWasm: true }),
+      { code: 'AUTO_WASM_REQUIRED', domain: 'ida_unk_extents' });
+    assert.equal(calls, 0);
+  }
+  assert.equal(attempts, 5);
+  assert.equal(trapped, true);
+  assert.equal(resetAfterTrap, 0);
+});
+
+test('REG-IR-V2-UNK-EXTENTS: automatic ARM64 materialization consumes one plan before host reads', () => {
+  const words = Uint32Array.of(0x12000c08, 0xd503201f, 0x10080e29, 0xb8685928, 0x0b080500, 0xd65f03c0);
+  const before = getWasmCallCount('ida_unk_extents'), calls = [];
+  const result = wasmDecompileArm64Function({ autoWasm: true, words, baseAddr: 0x21019cn, funcName: 'get_arr',
+    sections: [{ name: '.data', address: 0x220368n, size: 64 }],
+    readBytes(addr, n) { calls.push([addr, n, getWasmCallCount('ida_unk_extents') - before]); return new Uint8Array(n); },
+  });
+  assert.deepEqual(calls, [[0x220368n, 64, 1], [0x220368n, 64, 1]]);
+  assert.match(result.pseudocode, /#define unk_220368 \(__hex_unk_seg_220368 \+ 8\)/);
+  assert.ok(result.sourceMap.length);
+});
+
+test('REG-IR-V2-UNK-BATCH: a UTF-8 name exceeding scratch preserves manual resolution order', () => {
+  const source = 'return unk_1[i] + unk_2[i] + unk_3[i];';
+  const oversized = '字'.repeat(2800000);
+  const seen = [];
+  const resolve = addr => {
+    seen.push(addr);
+    return addr === 2n ? oversized : 'array' + seen.length;
+  };
+  assert.equal(nameIrV2UnkGlobals(source, resolve), 'return array1[i] + unk_2[i] + array3[i];');
+  assert.deepEqual(seen, [1n, 2n, 3n]);
+  seen.length = 0;
+  assert.throws(() => nameIrV2UnkGlobals(source, resolve, { autoWasm: true }),
+    { code: 'AUTO_WASM_REQUIRED', domain: 'ida_unk_globals' });
+  assert.deepEqual(seen, [1n, 2n, 3n]);
+});
+
+test('REG-IR-V2-UNK-BATCH: write UTF-8 to bounded leases without a full host copy', t => {
+  const small = '/* é 😀 */ return unk_1[i];';
+  const tooLarge = '字'.repeat(2800000) + small;
+  const encode = TextEncoder.prototype.encode;
+  let copies = 0, lookups = 0;
+  t.mock.method(TextEncoder.prototype, 'encode', function(input) {
+    if (input === small || input === tooLarge) ++copies;
+    return encode.call(this, input);
+  });
+  const resolve = () => { ++lookups; return 'data1'; };
+  assert.equal(nameIrV2UnkGlobals(small, resolve, { autoWasm: true }), '/* é 😀 */ return data1[i];');
+  assert.throws(() => nameIrV2UnkGlobals(tooLarge, resolve, { autoWasm: true }),
+    { code: 'AUTO_WASM_REQUIRED', domain: 'ida_unk_globals' });
+  assert.equal(lookups, 1);
+  assert.equal(copies, 0);
 });

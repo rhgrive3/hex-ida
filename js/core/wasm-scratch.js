@@ -61,3 +61,10 @@ export function withScannerScratch(ex, domain, run, failureReason = domain + ':w
   if (!cleanupOk) throw new Error(domain + ':scratch_reset_failed');
   return result;
 }
+
+/** @returns {never} */
+export function autoWasmRequired(domain, operation) {
+  throw Object.assign(new Error(`自動解析用の WASM 処理を実行できませんでした（${domain}）。ページを再読み込みして再試行してください。`), {
+    code: 'AUTO_WASM_REQUIRED', domain, operation,
+  });
+}

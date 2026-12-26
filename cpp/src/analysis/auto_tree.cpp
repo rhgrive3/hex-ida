@@ -1343,14 +1343,21 @@ bool symbol_cursor(U* p,U words,U n,U m,bool typed) {
 
 constexpr U queue_sources[]={4,1,2,3,5,6,7,8,9,10,11,12,13};
 
+void expand_addresses(U* keys,U count,U high) {
+  for (U i=count;i;--i) {
+    keys[2*i-1]=high;
+    keys[2*i-2]=keys[i-1];
+  }
+}
+
 // REG-TREE-SNAPSHOT-JOIN (tests/wasm-auto-tree.test.mjs). A lazy key
 // repeated in the function tail must keep its first slot and consume
 // budget only once. Keep indices into the immutable VA column instead
 // of copying VAs into hash slots. Reclaim probes in place as hits.
 // [prior, lazy begin, lazy end, limit], VAs, probes, n handles, slots.
 bool address_snapshot(U* p,U words,U n,U m,U mode) {
-  if (mode<32 || (mode>34 && mode!=37 && mode!=38 && mode!=40)) return false;
-  const bool compact=mode==40, folders=mode==38;
+  if (mode<32 || (mode>34 && mode!=37 && mode!=38 && mode!=40 && mode!=41)) return false;
+  const bool joined=mode==41, compact=mode==40 || joined, folders=mode==38;
   const U head=compact?12:mode==37?10:4;
   if (words<head || !n || n>(words-head)/3 || m>(words-head-3*n)/2) return false;
   // REG-TREE-FOLDER-COLUMNS (tests/wasm-auto-tree.test.mjs). Leave
@@ -1368,10 +1375,12 @@ bool address_snapshot(U* p,U words,U n,U m,U mode) {
   // function page can repeat a lazy VA from the first page. Restore
   // its full key before probing. A zero high word is also a valid page.
   if (compact) {
-    if (m || p[10]>1 || (p[10] && !prior)) return false;
-    if (p[10]) for (U i=prior;i;--i) {
-      p[head+2*i-1]=p[11];
-      p[head+2*i-2]=p[head+i-1];
+    if (joined) {
+      if (prior || !m || (p[10]!=0 && p[10]!=2)) return false;
+      if (p[10]) expand_addresses(p+head,n+m,p[11]);
+    } else {
+      if (m || p[10]>1 || (p[10] && !prior)) return false;
+      if (p[10]) expand_addresses(p+head,prior,p[11]);
     }
   }
   // REG-TREE-QUEUE-COLUMNS (tests/wasm-auto-tree.test.mjs). A key
@@ -1379,7 +1388,7 @@ bool address_snapshot(U* p,U words,U n,U m,U mode) {
   // sources before compacting, rejecting spans that reach the lazy rows.
   U ends[6]{}, source=0, prefix=0;
   if (mode==37 || compact) {
-    if ((!compact && prior) || m) return false;
+    if (!compact && (prior || m)) return false;
     for (U j=0;j<6;++j) {
       const U count=p[3+queue_sources[j]];
       if (count>n-prefix) return false;
@@ -1416,7 +1425,7 @@ bool address_snapshot(U* p,U words,U n,U m,U mode) {
     }
     // REG-TREE-QUEUE-PREFIX. Duplicate prior rows could reserve more
     // output slots than the limit permits. The persisted set is unique.
-    if (compact && p[10] && i<prior && index!=i+1) return false;
+    if (compact && i<prior && p[10] && index!=i+1) return false;
     if (i<prefix) {
       // prefix <= limit guarantees a nonzero first occurrence. All
       // indices fit in 20 bits under the 8 MiB limit. Keep them one
@@ -1450,8 +1459,59 @@ bool address_snapshot(U* p,U words,U n,U m,U mode) {
       table[i]=keys[2*id];
     }
   }
+  if (joined) {
+    // REG-TREE-QUEUE-METADATA (tests/wasm-auto-tree.test.mjs). The
+    // first card may originate in RMW and have a later metadata hit.
+    // Only after all probing and prefix reads can the dead key column
+    // hold those hits. Reverse scatter keeps the first metadata row.
+    U* rows=p+head;
+    for (U i=0;i<n;++i) rows[i]=0;
+    // An eager tail can follow the first packet. Only if every
+    // metadata VA already matched is that tail known to be disjoint.
+    p[4]=1;
+    for (U i=m;i;--i) {
+      if (hits[i-1]) rows[hits[i-1]-1]=i;
+      else p[4]=0;
+    }
+    // Eager key indices strictly increase, so this cannot overwrite a
+    // later source. Missing metadata returns zero, lazy rows stay lazy.
+    for (U i=0;i<eager;++i) rows[i]=rows[handles[i]&0xfffff];
+  }
   p[0]=eager;
   p[1]=lazy;
+  return true;
+}
+
+// REG-TREE-QUEUE-METADATA (tests/wasm-auto-tree.test.mjs). In
+// [xref A, unified B, unified A, unified B], metadata must visit A,B,
+// the queue B,A, and B must select the final reference. Project all
+// three views from one canonical-index pass, reusing the consumed VAs.
+bool method_columns(U* p,U words,U n,U m) {
+  if (words<4 || m || n>(words-4)/3) return false;
+  if (!p[3]) {
+    expand_addresses(p+4,n,p[0]);
+    p[0]=0;
+    p[3]=none;
+  }
+  if (p[0] || p[3]!=none) return false;
+  const U begin=p[1], end=p[2];
+  if (!address_snapshot(p,words,n,0,32)) return false;
+  U* refs=p+4;
+  U* methods=refs+n;
+  U* first=methods+n;
+  for (U i=0;i<n;++i) refs[i]=0;
+  U distinct=0, used=0;
+  for (U i=begin;i<end;++i) {
+    U& ref=refs[first[i]-1];
+    if (!ref) methods[distinct++]=i-begin;
+    ref=i-begin+1;
+  }
+  for (U i=0;i<n;++i) if (first[i]==i+1) {
+    refs[used]=refs[i];
+    first[used++]=i;
+  }
+  p[0]=used;
+  p[1]=distinct;
   return true;
 }
 
@@ -2119,7 +2179,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
   const auto addr=reinterpret_cast<uintptr_t>(ptr);
   // REG-CSR-INCOMING: only the graph and snapshot column layouts may
   // use the full 8 MiB lease. Variable-width commands retain 4 MiB.
-  const bool snapshot=op==25 && ((flags>=32 && flags<=34) || (flags>=37 && flags<=40));
+  const bool snapshot=op==25 && ((flags>=32 && flags<=34) || (flags>=37 && flags<=42));
   const U cap=(op==47 || op==48 || snapshot) ? 8388608u : 4194304u;
   if (!ptr || (addr&7) || !bytes || (bytes&3) || bytes>cap) return -1;
 #if defined(HEX_UNIFIED_WASM)
@@ -2161,6 +2221,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 24: ok=folder_queue(ptr,words,n); break;
     case 25: ok=(flags==35 || flags==36) ? symbol_cursor(ptr,words,n,m,flags==36)
                          : flags==39 ? owner_columns(ptr,words,n,m)
+                         : flags==42 ? method_columns(ptr,words,n,m)
                          : snapshot ? address_snapshot(ptr,words,n,m,flags)
                          : address_stream(ptr,words,n,m,flags); break;
     case 26: ok=queue_plan(ptr,words); break;

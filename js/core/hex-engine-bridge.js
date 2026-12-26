@@ -10,7 +10,7 @@
  *   silent fallbacks).
  */
 import { scanWorkerStrings } from './worker-strings-wasm.js';
-import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
 import {
   recordWasmCall,
   recordFallback,
@@ -5057,6 +5057,7 @@ function rebaseIrV2ScalarAdrpPage(text, fileBytes, dwarfGlobals) {
 }
 
 export function materializeIrV2UnkGlobals(inputText, opts = {}) {
+  opts.signal?.throwIfAborted();
   const guard = typeof inputText === 'string' ? rewriteIrV2StackGuardGotLoads(inputText, opts?.fileBytes) : null;
   if (guard) {
     const mat = materializeIrV2UnkGlobalsCore(guard.text, opts);
@@ -5159,7 +5160,163 @@ function maskedRodataReadEnd(text, ident, base, fileBytes, elfInfo, loadSegs) {
   return Number(offset + 16n);
 }
 
-function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readBytes } = {}) {
+const UNK_EXTENTS = 'ida_unk_extents';
+
+// REG-IR-V2-UNK-EXTENTS: readBytes may reenter the engine. Decode all
+// spellings and copy the offset lists before releasing this single lease.
+function irV2ExtentPacket(ex, text) {
+  if (!resetScratchSafe(ex, UNK_EXTENTS)) return null;
+  let result = null;
+  try {
+    // Each occurrence occupies at least six code units (including the
+    // separator), costs at most two 8-byte refs and two u32 offsets.
+    // Each distinct spelling reserves one 40-byte row and <4 table slots.
+    const bound = Math.ceil(text.length / 6);
+    const size = Math.min(UNK_BYTES, 128 + 3 * text.length + 24 * bound + 136 * Math.min(bound, 32768));
+    const ptr = allocEngineScratch(ex, size);
+    if (!ptr) return null;
+    const header = new Uint32Array(ex.memory.buffer, ptr, 3);
+    const source = new Uint8Array(ex.memory.buffer, ptr + 12, size - 12);
+    header.fill(0);
+    const { read, written } = textEncoder.encodeInto(text, source);
+    if (read !== text.length) return null;
+    const count = ex.hex_ida_cleanup(ptr, size, 1, written, 26);
+    const rows = header[0], offsets = header[1], total = header[2];
+    if (!Number.isInteger(count) || count < 0 || count > Math.min(bound, 32768) ||
+        rows < 12 + written || offsets < rows + 40 * count || total > 2 * bound ||
+        offsets + 4 * total > size || ((rows | offsets) & 3)) return null;
+    const table = new Uint32Array(ex.memory.buffer, ptr + rows, count * 10);
+    const refs = new Uint32Array(ex.memory.buffer, ptr + offsets, total);
+    const map = new Map();
+    let from = 0, previous = 0;
+    for (let i = 0; i < table.length; i += 10) {
+      const start = table[i], length = table[i + 1], flags = table[i + 2];
+      const allUses = table[i + 3], accessUses = table[i + 4];
+      const exact = table[i + 5], padded = table[i + 6];
+      const indexEnd = table[i + 7], castEnd = table[i + 8], end = table[i + 9];
+      if (start < previous || start + length > written || flags > 7 || !allUses || accessUses > allUses ||
+          !exact || padded < Math.max(exact, 64) || from > indexEnd || indexEnd > castEnd ||
+          castEnd > end || end > total) return null;
+      const ident = unkDecoder.decode(source.subarray(start, start + length));
+      if (!/^unk_[0-9a-fA-F]+$/.test(ident) || map.has(ident)) return null;
+      map.set(ident, {
+        pageVa: BigInt('0x' + ident.slice(4)), defined: flags & 1, scaled: flags & 2, hasDynamicAccess: flags & 4,
+        allUses, accessUses, exact, padded, referencedOffs: new Set(refs.subarray(from, end)),
+        rawOffsets: refs.slice(castEnd, end),
+      });
+      previous = start + length;
+      from = end;
+    }
+    if (from === total) result = map;
+  } catch (error) {
+    return noteWasmFailure(UNK_EXTENTS, ex, error);
+  } finally {
+    if (!resetScratchSafe(ex, UNK_EXTENTS)) result = null;
+  }
+  if (result) recordWasmCall(UNK_EXTENTS);
+  return result;
+}
+
+function irV2UnkExtents(text, options) {
+  const manualJs = getEngineMode(options) === 'js';
+  const ex = manualJs ? null : getHexEngineExportsSafe();
+  if (typeof ex?.hex_ida_cleanup === 'function' && text.length <= UNK_BYTES) {
+    const plan = irV2ExtentPacket(ex, text);
+    if (plan) return plan;
+  }
+  if (!manualJs) recordFallback(UNK_EXTENTS + ':unavailable');
+  if (options.autoWasm) autoWasmRequired(UNK_EXTENTS, 'hex_ida_cleanup');
+  return irV2UnkExtentsJs(text);
+}
+
+// Explicit JS and compatibility with older manual engines only.
+function irV2UnkExtentsJs(text) {
+  const unkMap = new Map();
+  const unkRe = /\bunk_([0-9a-fA-F]+)\b/g;
+  let m;
+  while ((m = unkRe.exec(text)) !== null) {
+    const ident = m[0];
+    if (!unkMap.has(ident)) {
+      unkMap.set(ident, { pageVa: BigInt('0x' + m[1]) });
+    }
+  }
+  for (const [ident, use] of unkMap) {
+    if (new RegExp(`\\b${ident}\\s*(?:\\[|=)`).test(text)) { use.defined = true; continue; }
+
+    const scaled = new RegExp('\\b' + ident +
+        '\\s*\\+\\s*(?:0x[\\da-fA-F]+|\\d+)\\s*\\+\\s*(?:8ULL\\s*\\*|\\(\\(uint64_t\\)\\()').test(text);
+    let maxExactNeeded = 1, maxConstNeeded = 64;
+    const rawOffsets = [];
+    let hasDynamicAccess = false;
+    const referencedOffs = new Set();
+    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
+    let im;
+    while ((im = idxRe.exec(text)) !== null) {
+      const esz = cElemByteSizeForUnkCast(im[1]);
+      const idx = im[2].startsWith('0x') || im[2].startsWith('0X') ? parseInt(im[2], 16) : parseInt(im[2], 10);
+      if (Number.isFinite(idx) && idx >= 0) {
+        referencedOffs.add(idx * esz);
+        const need = (idx + 1) * esz;
+        if (need > maxExactNeeded) maxExactNeeded = need;
+        if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
+    let dim;
+    while ((dim = dynIdxRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dim[1].trim())) {
+        hasDynamicAccess = true;
+        break;
+      }
+    }
+    const castAddRe = new RegExp(`\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    let cm;
+    while ((cm = castAddRe.exec(text)) !== null) {
+      const esz = cElemByteSizeForUnkCast(cm[1]);
+      const off = cm[2].startsWith('0x') || cm[2].startsWith('0X') ? parseInt(cm[2], 16) : parseInt(cm[2], 10);
+      if (Number.isFinite(off) && off >= 0) {
+        referencedOffs.add(off * esz);
+        const exactNeed = (off + 1) * esz;
+        const need = exactNeed + 64;
+        if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
+        if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynCastAddRe = new RegExp(`\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    let dcm;
+    while ((dcm = dynCastAddRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dcm[1].trim())) {
+        hasDynamicAccess = true;
+        break;
+      }
+    }
+    const rawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    let rm;
+    while ((rm = rawAddRe.exec(text)) !== null) {
+      const off = rm[1].startsWith('0x') || rm[1].startsWith('0X') ? parseInt(rm[1], 16) : parseInt(rm[1], 10);
+      if (Number.isFinite(off) && off >= 0) {
+        referencedOffs.add(off);
+        rawOffsets.push(off);
+      }
+    }
+    const dynRawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    let drm;
+    while ((drm = dynRawAddRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(drm[1].trim())) {
+        hasDynamicAccess = true;
+        break;
+      }
+    }
+    const allUses = text.match(new RegExp(`\\b${ident}\\b`, 'g'))?.length ?? 0;
+    const accessUses = text.match(new RegExp(`\\b${ident}\\s*(?:\\[|\\+|\\)\\s*\\[)`, 'g'))?.length ?? 0;
+    Object.assign(use, { scaled, hasDynamicAccess, exact: maxExactNeeded, padded: maxConstNeeded,
+      referencedOffs, rawOffsets, allUses, accessUses });
+  }
+  return unkMap;
+}
+
+function materializeIrV2UnkGlobalsCore(inputText, options) {
+  const { fileBytes, sections, readBytes, signal } = options;
   if (typeof inputText !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(inputText)) {
     return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
@@ -5173,15 +5330,7 @@ function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readByt
   const inputLines = inputText.split('\n');
   const text = inputLines.map((line) => (IR_V2_UNK_EXTERN_LINE_RE.test(line) ? '' : line)).join('\n');
 
-  const unkMap = new Map();
-  const unkRe = /\bunk_([0-9a-fA-F]+)\b/g;
-  let m;
-  while ((m = unkRe.exec(text)) !== null) {
-    const ident = m[0];
-    if (!unkMap.has(ident)) {
-      unkMap.set(ident, BigInt('0x' + m[1]));
-    }
-  }
+  const unkMap = irV2UnkExtents(text, options);
   if (unkMap.size === 0) {
     return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
@@ -5402,6 +5551,7 @@ function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readByt
         const readLen = Number(hi - lo);
         if (readLen <= 0) continue;
         const slice = readBytes(lo, readLen);
+        signal?.throwIfAborted();
         if (slice && slice.length >= readLen) {
           const dstOff = Number(lo - startVa);
           for (let j = 0; j < readLen; j += 1) {
@@ -5446,101 +5596,41 @@ function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readByt
 
   let unresolvedUnkCount = 0;
   const candidates = [];
-  for (const [ident, pageVa] of unkMap.entries()) {
-    if (new RegExp(`\\b${ident}\\s*(?:\\[|=)`).test(text)) continue;
-
+  for (const [ident, use] of unkMap) {
+    if (use.defined) continue;
+    const { pageVa, hasDynamicAccess, referencedOffs, allUses, accessUses } = use;
     const maskedEnd = unkMap.size === 1 ? maskedRodataReadEnd(text, ident, pageVa, fileBytes, elfInfo, loadSegs) : 0;
     // A constant prefix alone cannot bound the following scaled index.
     // Fail closed for both printer forms when the proof above did not apply.
-    if (!maskedEnd && new RegExp('\\b' + ident +
-        '\\s*\\+\\s*(?:0x[\\da-fA-F]+|\\d+)\\s*\\+\\s*(?:8ULL\\s*\\*|\\(\\(uint64_t\\)\\()').test(text)) {
+    if (!maskedEnd && use.scaled) {
       unresolvedUnkCount++;
       continue;
     }
-    let maxExactNeeded = Math.max(1, maskedEnd);
-    let maxConstNeeded = Math.max(64, maskedEnd);
-    let hasDynamicAccess = false;
-    const referencedOffs = new Set();
-    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
-    let im;
-    while ((im = idxRe.exec(text)) !== null) {
-      const esz = cElemByteSizeForUnkCast(im[1]);
-      const idx = im[2].startsWith('0x') || im[2].startsWith('0X') ? parseInt(im[2], 16) : parseInt(im[2], 10);
-      if (Number.isFinite(idx) && idx >= 0) {
-        referencedOffs.add(idx * esz);
-        const need = (idx + 1) * esz;
-        if (need > maxExactNeeded) maxExactNeeded = need;
-        if (need > maxConstNeeded) maxConstNeeded = need;
-      }
-    }
-    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
-    let dim;
-    while ((dim = dynIdxRe.exec(text)) !== null) {
-      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dim[1].trim())) {
-        hasDynamicAccess = true;
-        break;
-      }
-    }
-    const castAddRe = new RegExp(`\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
-    let cm;
-    while ((cm = castAddRe.exec(text)) !== null) {
-      const esz = cElemByteSizeForUnkCast(cm[1]);
-      const off = cm[2].startsWith('0x') || cm[2].startsWith('0X') ? parseInt(cm[2], 16) : parseInt(cm[2], 10);
-      if (Number.isFinite(off) && off >= 0) {
-        referencedOffs.add(off * esz);
-        const exactNeed = (off + 1) * esz;
-        const need = exactNeed + 64;
-        if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
-        if (need > maxConstNeeded) maxConstNeeded = need;
-      }
-    }
-    const dynCastAddRe = new RegExp(`\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
-    let dcm;
-    while ((dcm = dynCastAddRe.exec(text)) !== null) {
-      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dcm[1].trim())) {
-        hasDynamicAccess = true;
-        break;
-      }
-    }
-    const rawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
-    let rm;
-    while ((rm = rawAddRe.exec(text)) !== null) {
-      const off = rm[1].startsWith('0x') || rm[1].startsWith('0X') ? parseInt(rm[1], 16) : parseInt(rm[1], 10);
-      if (Number.isFinite(off) && off >= 0) {
-        referencedOffs.add(off);
-        let strTail = 1;
-        let foundNul = false;
-        for (let k = 0; k < 4096; k += 1) {
-          const probe = readByteAtVa(pageVa + BigInt(off + k));
-          if (!probe.mapped || probe.unreadable) break;
-          if (probe.byte === 0) {
-            strTail = k + 1;
-            foundNul = true;
-            break;
-          }
+    let maxExactNeeded = Math.max(use.exact, maskedEnd);
+    let maxConstNeeded = Math.max(use.padded, maskedEnd);
+    for (const off of use.rawOffsets) {
+      let strTail = 1;
+      let foundNul = false;
+      for (let k = 0; k < 4096; k += 1) {
+        const probe = readByteAtVa(pageVa + BigInt(off + k));
+        if (!probe.mapped || probe.unreadable) break;
+        if (probe.byte === 0) {
           strTail = k + 1;
+          foundNul = true;
+          break;
         }
-        const exactNeed = off + strTail;
-        const need = foundNul ? exactNeed : Math.max(exactNeed, off + 64);
-        if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
-        if (need > maxConstNeeded) maxConstNeeded = need;
+        strTail = k + 1;
       }
-    }
-    const dynRawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
-    let drm;
-    while ((drm = dynRawAddRe.exec(text)) !== null) {
-      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(drm[1].trim())) {
-        hasDynamicAccess = true;
-        break;
-      }
+      const exactNeed = off + strTail;
+      const need = foundNul ? exactNeed : Math.max(exactNeed, off + 64);
+      if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
+      if (need > maxConstNeeded) maxConstNeeded = need;
     }
     if (referencedOffs.size === 0) referencedOffs.add(0);
 
     // A bare use of the page value (not indexed, not offset) escapes the address
     // itself. A materialized copy only stands in for it when the page base lies
     // in a non-code section; an adrp page base in headers or code is not data.
-    const allUses = text.match(new RegExp(`\\b${ident}\\b`, 'g'))?.length ?? 0;
-    const accessUses = text.match(new RegExp(`\\b${ident}\\s*(?:\\[|\\+|\\)\\s*\\[)`, 'g'))?.length ?? 0;
     const mappedSecs = elfInfo ? elfInfo.secs.filter((sec) => sec.size > 0n && sec.addr > 0n) : [];
     if (allUses > accessUses && (isExecutableCodeVa(pageVa) || (mappedSecs.length > 0 && !mappedSecs.some((sec) => pageVa >= sec.addr && pageVa < sec.addr + sec.size)))) {
       unresolvedUnkCount += 1;
@@ -5638,7 +5728,7 @@ function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readByt
     ? text.match(/\{\s*return\s+\*\s*\(\s*(u?int(8|16|32)_t)\s*\*\s*\)\s*(unk_[0-9a-fA-F]+)\s*;\s*\}\s*$/)
     : null;
   const scalarAccess = directScalar && unkMap.has(directScalar[3])
-    ? { start: unkMap.get(directScalar[3]), bytes: Number(directScalar[2]) / 8 }
+    ? { start: unkMap.get(directScalar[3]).pageVa, bytes: Number(directScalar[2]) / 8 }
     : null;
 
   let unresolvedRelocations = false;
@@ -5948,8 +6038,19 @@ function maskCCodeForUnkScan(text) {
 // `display` (globalDataDisplay): the text is only read and declares every global
 // as `extern unsigned char name[]`, so a name always means the address. Scalars
 // and reserved `_X`/`__x` names are shown too, and `$` or `.` prints as `_`.
-export function nameIrV2UnkGlobals(text, symbolFor, { display = false } = {}) {
-  if (typeof text !== 'string' || typeof symbolFor !== 'function' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) return text;
+function lookupIrV2Symbol(symbolFor, addr, display, limit = Infinity) {
+  let name;
+  try { name = symbolFor(addr); } catch { name = null; }
+  if (typeof name !== 'string') return '';
+  if (name.length > limit) return null;
+  // Query the shared host dictionary only for resolved spellings.
+  if (display) name = name.replace(/[$.]/g, '_');
+  return IR_V2_UNK_NAME_KEYWORDS.has(name) ? '' : name;
+}
+
+// Manual tools can request JS explicitly or still have the preceding
+// generated engine. Never repeat a resolver call on a rejected rewrite.
+function nameIrV2UnkGlobalsJs(text, symbolFor, display, resolved = []) {
   const masked = maskCCodeForUnkScan(text);
   const present = new Set(masked.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
   const byToken = new Map();
@@ -5960,12 +6061,10 @@ export function nameIrV2UnkGlobals(text, symbolFor, { display = false } = {}) {
     let addr = null;
     try { addr = BigInt(`0x${hex}`); } catch { addr = null; }
     if (addr == null) continue;
+    const name = resolved[addrByToken.size] ?? lookupIrV2Symbol(symbolFor, addr, display);
     addrByToken.set(token, addr);
-    let name = null;
-    try { name = symbolFor(addr); } catch { name = null; }
-    if (display && typeof name === 'string') name = name.replace(/[$.]/g, '_');
-    if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
-    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || present.has(name)
+    if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+    if (present.has(name)
       || (display ? /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__builtin_)/ : /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__|_[A-Z])/).test(name)) continue;
     byToken.set(token, name);
     if (!addrsByName.has(name)) addrsByName.set(name, new Set());
@@ -6028,6 +6127,103 @@ export function nameIrV2UnkGlobals(text, symbolFor, { display = false } = {}) {
     lastIdx = m.index + m[0].length;
   }
   return result + text.slice(lastIdx);
+}
+
+const UNK_DOMAIN = 'ida_unk_globals';
+const UNK_BYTES = 8388608;
+const unkDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+// REG-IR-V2-UNK-BATCH: symbolFor can decompile another function or grow
+// memory. No host lookup may borrow scratch or see a view of the packet.
+// The immutable source string survives both leases. Encode directly into
+// each packet so even rejected input cannot allocate a second UTF-8 buffer.
+function irV2NamePacket(ex, source, names, display, sourceBytes = 0, nameUnits = 0, longest = 0) {
+  if (isRetiredEngine(ex) || !resetScratchSafe(ex, UNK_DOMAIN)) return null;
+  let result = null;
+  try {
+    const count = names?.length ?? 0, prefix = 4 + 4 * count;
+    // At most one token per six code units, rounded up. Discovery needs a
+    // single table. Replay uses three tables of <4 slots (24 B each)
+    // per unique token plus links, hex keys and the worst-case expansion.
+    const tokens = Math.ceil(source.length / 6);
+    const work = names ? 4 * sourceBytes + 320 * count + 3 * nameUnits + tokens * Math.max(0, longest - 5)
+      : 6 * source.length + 96 * Math.min(tokens, 32768);
+    const capacity = Math.min(UNK_BYTES, 256 + work);
+    if (prefix + source.length > capacity) return null;
+    const ptr = allocEngineScratch(ex, capacity);
+    if (!ptr) return null;
+    const bytes = new Uint8Array(ex.memory.buffer, ptr, capacity);
+    const header = new Uint32Array(bytes.buffer, ptr, Math.max(2, count + 1));
+    header[0] = count;
+    const { read, written } = textEncoder.encodeInto(source, bytes.subarray(prefix));
+    if (read !== source.length || (names && written !== sourceBytes)) return null;
+    let end = prefix + written;
+    for (let i = 0; i < count; ++i) {
+      const encoded = textEncoder.encodeInto(names[i], bytes.subarray(end));
+      if (encoded.read !== names[i].length) return null;
+      header[i + 1] = encoded.written;
+      end += encoded.written;
+    }
+    const mode = names ? (display ? 3 : 2) : 1;
+    const seen = ex.hex_ida_cleanup(ptr, capacity, mode, written, 25);
+    const offset = header[0], size = header[1];
+    if (!Number.isInteger(seen) || seen < 0 || seen > 32768 || (names && seen !== count) ||
+        offset < end || offset + size > capacity || (!names && size > written)) return null;
+    const data = unkDecoder.decode(bytes.subarray(offset, offset + size));
+    if (names) result = data;
+    else {
+      const addresses = data ? data.split('\n') : [];
+      if (addresses.length !== seen) return null;
+      result = { addresses: addresses.map(BigInt), written };
+    }
+  } catch (error) {
+    return noteWasmFailure(UNK_DOMAIN, ex, error);
+  } finally {
+    if (!resetScratchSafe(ex, UNK_DOMAIN)) result = null;
+  }
+  if (result !== null) recordWasmCall(UNK_DOMAIN);
+  return result;
+}
+
+export function nameIrV2UnkGlobals(text, symbolFor, options = {}) {
+  if (typeof text !== 'string' || typeof symbolFor !== 'function' || !text.includes('unk_')) return text;
+  const { display = false, autoWasm = false, signal } = options;
+  signal?.throwIfAborted();
+  const manualJs = getEngineMode(options) === 'js';
+  const ex = manualJs ? null : getHexEngineExportsSafe();
+  // TextEncoder replaces isolated surrogates. Such text must not go
+  // through a UTF-8 rewrite (REG-IR-V2-UNK-BATCH).
+  const available = typeof ex?.hex_ida_cleanup === 'function' && text.length <= UNK_BYTES &&
+    !/[\uD800-\uDFFF]/u.test(text);
+  const discovery = available && irV2NamePacket(ex, text, null, display);
+  if (!discovery) {
+    if (!manualJs) recordFallback(UNK_DOMAIN + ':discovery_unavailable');
+    if (autoWasm) autoWasmRequired(UNK_DOMAIN, 'hex_ida_cleanup');
+    if (ex && isRetiredEngine(ex)) return text;
+    // The previous generated runtime lacks op 25. Only the manual
+    // compatibility path can run the original scanner.
+    return nameIrV2UnkGlobalsJs(text, symbolFor, display);
+  }
+  const { addresses, written } = discovery;
+  if (!addresses.length) return text;
+  const names = [];
+  const limit = UNK_BYTES - written - 4 - 4 * addresses.length;
+  let units = 0, longest = 0;
+  for (const addr of addresses) {
+    const name = lookupIrV2Symbol(symbolFor, addr, display, autoWasm ? limit - units : Infinity);
+    signal?.throwIfAborted();
+    if (name === null) break;
+    names.push(name);
+    longest = Math.max(longest, name.length);
+    units += name.length;
+    if (units > limit) break;
+  }
+  const result = names.length === addresses.length && units <= limit
+    ? irV2NamePacket(ex, text, names, display, written, units, longest) : null;
+  if (result !== null) return result || text;
+  recordFallback(UNK_DOMAIN + ':rewrite_unavailable');
+  if (autoWasm) autoWasmRequired(UNK_DOMAIN, 'hex_ida_cleanup');
+  return isRetiredEngine(ex) ? text : nameIrV2UnkGlobalsJs(text, symbolFor, display, names);
 }
 
 export function applyIrV2UnkSymbolNames(post, symbolFor, options = {}) {
@@ -8778,12 +8974,13 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       const guard = rewriteIrV2StackGuardGotLoads(post.text, fileBytes);
       if (guard) applyIrV2UnkMaterialization(post, guard);
     } else if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
-      const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes, allowLinkedStorageDisplay, dwarfGlobals });
+      const mat = materializeIrV2UnkGlobals(post.text, { autoWasm, fileBytes, sections, readBytes, allowLinkedStorageDisplay, dwarfGlobals });
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       linkedStorageTypeUnproven = mat.linkedStorageTypeUnproven === true;
       applyIrV2UnkMaterialization(post, mat);
     }
-    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor, { display: displayGlobals });
+    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor, { display: displayGlobals, autoWasm });
+    if (isRetiredEngine(ex)) return noteFallback('decompile', 'retired_during_symbol_lookup');
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');
@@ -8888,6 +9085,8 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId }
       : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied, emitterId: wasmEmitterId };
   } catch (err) {
+    if (err?.code === 'AUTO_WASM_REQUIRED' && err.domain === UNK_EXTENTS) return noteFallback('decompile', 'ir_v2_unk_extents');
+    if (err?.code === 'AUTO_WASM_REQUIRED' && err.domain === UNK_DOMAIN) return noteFallback('decompile', 'ir_v2_unk_names');
     return noteWasmFailure('decompile', ex, err);
   }
 }

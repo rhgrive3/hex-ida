@@ -1,4 +1,5 @@
 // @ts-check
+import { readAutoFolders } from './virtual-tree.js';
 import { recordWasmCall } from '../core/wasm-telemetry.js';
 import { autoWasmRequired, requireAutoBatch } from '../core/wasm-auto-batch.js';
 import { encodeLexicon, scanLexicon, selectorMaskBatch } from './auto-rank-text.js';
@@ -806,6 +807,20 @@ function addressColumn(values) {
   return column;
 }
 
+// REG-TREE-QUEUE-METADATA. Compress private single-use columns only
+// after checking both upper halves. A mixed column stays lossless.
+function lowAddresses(column, probes = null) {
+  const keys = new Uint32Array(column.buffer), high = keys[1];
+  const extra = probes && new Uint32Array(probes.buffer, 0, 2 * probes.length);
+  for (let i = 1; i < keys.length; i += 2) if (keys[i] !== high) return null;
+  if (extra) for (let i = 1; i < extra.length; i += 2) if (extra[i] !== high) return null;
+  function compact(words) {
+    for (let i = 0; i < words.length / 2; ++i) words[i] = words[i * 2];
+    return words.subarray(0, words.length / 2);
+  }
+  return { high, keys: compact(keys), probes: extra && compact(extra) };
+}
+
 function addressSlots(n) {
   return 2 ** Math.ceil(Math.log2(Math.max(16, n * 8 / 7)));
 }
@@ -818,7 +833,12 @@ function addressJoin(keys, probes = null, payload = null, output = null, queue =
   const n = keys.length + (prefix ? prior : 0), m = probes?.length ?? 0, limit = queue?.limit ?? 0xffffffff;
   if (!n) return new Uint32Array(m);
   const slots = addressSlots(Math.min(n, limit)), head = queue ? 12 : 4;
-  const handles = head + 2 * (n + m), words = handles + n + slots;
+  // REG-TREE-QUEUE-METADATA. Only the first page can supply all
+  // metadata ordinals. If they would displace a queue page, keep
+  // that page intact and use the same host references as the stream.
+  const extra = prior ? null : queue?.records.probes((2097152 - head - 3 * n - slots) / 2);
+  const width = extra ? extra.length : m;
+  const handles = head + 2 * (n + width), words = handles + n + slots;
   if (words > 2097152 || (output && payload)) {
     const index = addressStream(), canonical = probes || output ? null : new Uint32Array(n);
     index.add(keys, output, payload, canonical);
@@ -827,7 +847,8 @@ function addressJoin(keys, probes = null, payload = null, output = null, queue =
   const source = addressColumn(keys), targets = probes && addressColumn(probes);
   const values = payload && new Uint32Array(payload);
   const first = queue?.first ?? 0, end = queue?.end ?? 0;
-  const mode = queue ? 40 : output ? 34 : values ? 33 : 32;
+  const low = extra && lowAddresses(source, extra);
+  const mode = extra ? 41 : queue ? 40 : output ? 34 : values ? 33 : 32;
   const result = requireAutoBatch('auto_tree.25', 'hex_auto_tree', words * 4, (run, memory, ptr) => {
     const data = new Uint32Array(memory, ptr, words);
     data.set([prior, first, end, limit]);
@@ -840,13 +861,24 @@ function addressJoin(keys, probes = null, payload = null, output = null, queue =
         data.set(prefix, head);
       }
     }
-    const addresses = new BigUint64Array(memory, ptr + 4 * head, n + m);
-    addresses.set(source, prefix ? prior : 0);
-    if (targets) addresses.set(targets, n);
+    if (low) {
+      data[10] = 2;
+      data[11] = low.high;
+      data.set(low.keys, head);
+      data.set(low.probes, head + n);
+    } else {
+      const addresses = new BigUint64Array(memory, ptr + 4 * head, n + width);
+      addresses.set(source, prefix ? prior : 0);
+      if (extra) addresses.set(extra, n);
+      if (targets) addresses.set(targets, n);
+    }
     if (values) data.set(values, handles);
-    if (run(ptr, words * 4, 25, n, m, mode)) return null;
+    if (run(ptr, words * 4, 25, n, width, mode)) return null;
     const split = handles + n - (end - first);
     if (data[0] > split - handles || data[1] > end - first) return null;
+    if (extra) queue.metadata = {
+      ids: data.slice(head, head + data[0]), complete: queue.cache && data[4] === 1,
+    };
     // REG-TREE-QUEUE-PREFIX. An all-duplicate function page leaves
     // the previous immutable column unchanged. Do not copy it back.
     if (queue && (data[0] || data[1])) {
@@ -985,11 +1017,11 @@ function classPools(strings, records) {
 // could fill the budget. REG-TREE-QUEUE-COLUMNS: a fourth 65535-row
 // function page can still fit with the entire prior queue. Spilling on
 // join count copied every hash table even for a tail of duplicates.
-function queueIndex(all, lazy, limit, counts) {
+function queueIndex(all, lazy, limit, counts, records) {
   const pending = [];
   let stream = null, firstLazy = 0, endLazy = 0, members;
   if (counts.reduce((n, size) => n + size, 0) > Math.min(limit, 458752)) counts = null;
-  const packet = { limit, lazy, counts, prior: 0, first: 0, end: 0, prefix: null, cache: true };
+  const packet = { limit, lazy, counts, records, prior: 0, first: 0, end: 0, prefix: null, cache: true };
   // Up to 458752 keys fit at 7/8 occupancy in one 8 MiB snapshot.
   function flush(final = false) {
     if (!pending.length) return;
@@ -1026,13 +1058,16 @@ function queueIndex(all, lazy, limit, counts) {
     }
     if (all.length + lazy.length + pending.length >= Math.min(limit, 458752)) flush();
   }
-  return { add, flush, get members() { return members; }, get size() { return all.length + lazy.length; } };
+  return {
+    add, flush, get metadata() { return packet.metadata; },
+    get members() { return members; }, get size() { return all.length + lazy.length; },
+  };
 }
 
-function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions) {
+function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions, records) {
   const { strings, apis, hints, nodes, folders, locality, intervals } = env;
   const all = [], lazy = [], index = queueIndex(all, lazy, maxFunctions,
-    [strings.size, apis.size, hints.size, rmw.size, xrefs.length, callers.size]);
+    [strings.size, apis.size, hints.size, rmw.size, xrefs.length, callers.size], records);
   const inputs = [null, strings.keys(), apis.keys(), hints.keys(), rmw.keys(), xrefs, callers.keys()];
   let functionListFallback = false;
   function take(rows, list = false) {
@@ -1087,26 +1122,98 @@ function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions) {
     }
   }
   index.flush(true);
-  return { all, lazy, members: index.members, functionListFallback };
+  return { all, lazy, members: index.members, joined: index.metadata, functionListFallback };
+}
+
+// REG-TREE-QUEUE-METADATA. Keep the callback records as parallel
+// arrays. A custom folder reader still receives a Map with first-key
+// order and last-value wins. Ordinary maps keep live get() semantics.
+function methodSnapshot(unified, rtti, raw) {
+  const addresses = [];
+  let backing = unified, refs = [], keys = [];
+  if (unified._forEachAuto) {
+    backing = null;
+    unified._forEachAuto((va, language, className, _, isShared, slotIndex, sharedOwners) => {
+      const ref = sharedOwners === undefined ? unified.get(va) : { language, className, isShared, slotIndex, sharedOwners };
+      // REG-TREE-QUEUE-METADATA. A callback can repeat one address
+      // indefinitely. Beyond one native page keep only distinct keys.
+      if (backing || keys.length === 458752) snapshot().set(va, ref);
+      else {
+        keys.push(va);
+        refs.push(ref);
+      }
+    }, references);
+  }
+  function snapshot() {
+    if (!backing) {
+      backing = new Map();
+      for (let i = 0; i < keys.length; ++i) backing.set(keys[i], refs[i]);
+      // Drop the callback columns without truncating an aliased key list.
+      keys = [];
+      refs = [];
+    }
+    return backing;
+  }
+  let unifiedKeys = backing ? Array.from(backing.keys()) : keys;
+  const rawKeys = Array.from(raw.keys()), rttiKeys = Array.from(rtti.keys());
+  const source = rawKeys.concat(unifiedKeys, rttiKeys);
+  const begin = rawKeys.length, end = begin + unifiedKeys.length;
+  const n = source.length, words = 4 + 3 * n + addressSlots(n);
+  if (!backing && keys.length && words <= 2097152 &&
+      source.every(va => typeof va === 'bigint' && va >= 0n && va <= 0xffffffffffffffffn)) {
+    const column = addressColumn(source), low = lowAddresses(column), projected = [];
+    requireAutoBatch('auto_tree.25', 'hex_auto_tree', 4 * words, (run, memory, ptr) => {
+      const data = new Uint32Array(memory, ptr, words);
+      data.set([low?.high ?? 0, begin, end, low ? 0 : 0xffffffff]);
+      if (low) data.set(low.keys, 4);
+      else new BigUint64Array(memory, ptr + 16, n).set(column);
+      if (run(ptr, words * 4, 25, n, 0, 42) || data[0] > n || data[1] > keys.length) return null;
+      for (let i = 0; i < data[0]; ++i) {
+        const id = data[4 + i], index = data[4 + 2 * n + i];
+        if (id > keys.length || index >= n) return null;
+        addresses.push(source[index]);
+        projected.push(id ? refs[id - 1] : undefined);
+      }
+      if (data[1] !== keys.length) {
+        unifiedKeys = [];
+        for (let i = 0; i < data[1]; ++i) unifiedKeys.push(keys[data[4 + n + i]]);
+      }
+      return true;
+    });
+    return { addresses, unifiedKeys, projected, snapshot, backing };
+  }
+  if (!backing) unifiedKeys = Array.from(snapshot().keys());
+  const original = unifiedKeys.length === end - begin ? source : rawKeys.concat(unifiedKeys, rttiKeys);
+  addressJoin(original, null, null, addresses);
+  return { addresses, unifiedKeys, projected: null, snapshot, backing };
 }
 
 function metadata(unified, rtti, raw, tags) {
   const tagIds = new Map(Array.from(tags, (name, i) => [name, i + 1]));
-  // Snapshot the lazy projection once for this build. Resolving a key
-  // again would fetch and normalize the backing RTTI link for each join.
-  let refsByVa = unified;
-  if (unified._forEachAuto) {
-    refsByVa = new Map();
-    unified._forEachAuto((va, language, className, _, isShared, slotIndex, sharedOwners) => {
-      if (sharedOwners === undefined) refsByVa.set(va, unified.get(va));
-      else refsByVa.set(va, { language, className, isShared, slotIndex, sharedOwners });
-    }, references);
-  }
-  const unifiedKeys = Array.from(refsByVa.keys());
-  const source = Array.from(raw.keys()), addresses = [], records = new Map(), xrefs = [];
-  for (const va of unifiedKeys) source.push(va);
-  for (const va of rtti.keys()) source.push(va);
-  addressJoin(source, null, null, addresses);
+  const { addresses, unifiedKeys, projected, snapshot, backing } = methodSnapshot(unified, rtti, raw);
+  const rows = [], xrefs = [];
+  // REG-TREE-QUEUE-METADATA. The dense CSR path consumes the rows
+  // directly. Build a host index only for random access (host graph,
+  // sibling pools, streamed queue or a mixed-key provider).
+  let index, mixed = false;
+  const records = {
+    rows,
+    probes(capacity) {
+      // Even a single string pool may need owners outside the queue
+      // budget. Reuse its index instead of allocating a second column.
+      if (index || mixed || !rows.length || rows.length > capacity) return null;
+      const keys = new BigUint64Array(rows.length);
+      for (let i = 0; i < rows.length; ++i) keys[i] = rows[i].va;
+      return keys;
+    },
+    get(va) {
+      if (!index) {
+        index = new Map();
+        for (const row of rows) index.set(row.va, row);
+      }
+      return index.get(va);
+    },
+  };
   // REG-TREE-META-SPARSE. Capture a reused link's slot and three-name
   // preview before the next lookup. Send only field bits and tag handles.
   const names = [], slots = [], lists = [];
@@ -1130,7 +1237,7 @@ function metadata(unified, rtti, raw, tags) {
         if (!n) return autoWasmRequired('auto_tree.42', 'hex_auto_tree');
         break;
       }
-      const u = refsByVa.get(va), r = rtti.get(va), c = x?.cxxClass;
+      const u = projected ? projected[base + n] : backing.get(va), r = rtti.get(va), c = x?.cxxClass;
       const p = 4 * n;
       header[2 * n] = fields(p + 1, u, u?.className) | (fields(p + 2, r, r?.primaryOwner) << 4) |
         (fields(p + 3, c, c?.primaryOwner) << 8) |
@@ -1148,7 +1255,8 @@ function metadata(unified, rtti, raw, tags) {
       for (let j=1;j<=data[0];++j) {
         const hit=data[j], i=hit&8191, va=addresses[base+i], p=4*i;
         if (i>=n) return null;
-        records.set(va, {
+        if (typeof va !== 'bigint') mixed = true;
+        rows.push({ va, ref: projected?.[base + i],
           owner: names[p + ((hit >>> 24) & 3)], slot: slots[p + ((hit >>> 26) & 3)],
           flags: hit & 0xff0000, sharedOwners: lists[p + (hit >>> 28)],
         });
@@ -1158,7 +1266,7 @@ function metadata(unified, rtti, raw, tags) {
     });
     base += n;
   }
-  return { records, xrefs, unifiedKeys, refsByVa };
+  return { records, xrefs, unifiedKeys, projected: !!projected, partial: rows.length !== addresses.length, snapshot };
 }
 
 // The program index is columnar. Encode each node once and feed its edge
@@ -1171,20 +1279,21 @@ function csrOwners(graph, records, names, trimmed) {
   // REG-TREE-OWNER-COLUMNS. Join sparse owner handles to canonical
   // nodes in the same lease as the incoming edges. Keep typed identity:
   // a string key or 2^64 in a mixed host Map cannot name CSR node 0n.
-  const required = 4 + 3 * (n + records.size) + addressSlots(n);
+  const required = 4 + 3 * (n + records.rows.length) + addressSlots(n);
   const words = 3 * (n + m);
   if (n > 65536 && m > n && Math.max(words, required) <= 2097152) {
-    const keys = addressColumn(nodes), ids = new Uint32Array(records.size);
-    const addresses = new BigUint64Array(records.size);
+    const keys = addressColumn(nodes), ids = new Uint32Array(records.rows.length);
+    const addresses = new BigUint64Array(records.rows.length);
     let size = 0;
-    for (const [va, record] of records) {
+    for (const record of records.rows) {
+      const va = record.va;
       const id = trimmed.get(record.owner);
       if (!id || typeof va !== 'bigint' || address(va) === null) continue;
       addresses[size] = va;
       ids[size++] = id;
     }
     const [block] = edgeBlocks(edgeSrc, edgeDst, 0, m, m);
-    const snapshot = required - 3 * (records.size - size), bytes = 4 * Math.max(snapshot, words);
+    const snapshot = required - 3 * (records.rows.length - size), bytes = 4 * Math.max(snapshot, words);
     const packed = requireAutoBatch('auto_tree.48', 'hex_auto_tree', bytes, (run, memory, ptr) => {
       const data = new Uint32Array(memory, ptr, bytes / 4);
       data.set([0, 0, 0, 0xffffffff]);
@@ -1265,7 +1374,7 @@ function callerOwners(graph, records) {
   if (!graph) return result;
   const names = dictionary(), state = new Map();
   const owners = dictionary();
-  for (const record of records.values()) owners.id(record.owner);
+  for (const record of records.rows) owners.id(record.owner);
   const raw = owners.values.slice(1);
   const labels = transform(raw, 15);
   const trimmed = new Map(raw.map((name, i) => [name, names.id(labels[i])]));
@@ -1548,11 +1657,12 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
 function semantic(o, env) {
   const { unified, rtti, folders, nodes, locality, strings, apis, hints, intervals, dict, view } = env;
   const { maxFunctions } = policy(o);
-  const { records, xrefs, unifiedKeys, refsByVa } = metadata(unified, rtti, env.xrefs, dict.tags);
+  const { records, xrefs, unifiedKeys, projected, partial, snapshot } = metadata(unified, rtti, env.xrefs, dict.tags);
   const rmw = readRmw(o, intervals);
   const callers = callerOwners(o.callgraph, records);
   const pools = classPools(strings, records);
-  const { all, lazy, members, functionListFallback } = semanticQueue(o, env, rmw, xrefs, callers, unifiedKeys, maxFunctions);
+  const { all, lazy, members, joined, functionListFallback } =
+    semanticQueue(o, env, rmw, xrefs, callers, unifiedKeys, maxFunctions, records);
   // REG-TREE-QUEUE-COLUMNS: the native mask covers the complete
   // private evidence prefix or is absent. An eager tail added after
   // that prefix cannot carry evidence. External providers remain live.
@@ -1561,13 +1671,30 @@ function semantic(o, env) {
   }
   const owners = dictionary(), roles = new Map(), labels = new Set(), apiNames = new Set();
   const empty = view.empty.ownStrings;
-  const folderIds = folders._readAuto?.(all, references, unified, refsByVa);
+  const read = folders._readAuto;
+  // REG-TREE-QUEUE-METADATA. A custom reader can reorder the keys.
+  // Preserve its four original arguments and use live keyed lookups.
+  const indexed = joined && (read == null || read === readAutoFolders);
+  function recordAt(i, va) {
+    if (!indexed || (!joined.complete && i >= joined.ids.length)) return records.get(va);
+    const id = joined.ids[i];
+    if (!id) return;
+    // REG-TREE-QUEUE-METADATA (tests/wasm-auto-tree.test.mjs).
+    // A host key of 2^64 must not supply metadata for 0n.
+    const row = records.rows[id - 1];
+    return row.va === va ? row : undefined;
+  }
+  const lookup = projected && read === readAutoFolders ? (i, va) =>
+    recordAt(i, va)?.ref ?? (partial ? snapshot().get(va) : undefined) : null;
+  let folderIds;
+  if (lookup) folderIds = read.call(folders, all, references, unified, null, lookup);
+  else if (read != null) folderIds = Reflect.apply(read, folders, [all, references, unified, snapshot()]);
   // Keep references and handles to avoid a second join per field.
   const folderNodes = new Array(all.length), metadataRows = new Array(all.length);
   const ownStrings = new Array(all.length), calls = new Array(all.length);
   const ownerIds = new Uint32Array(all.length);
   for (let i = 0; i < all.length; ++i) {
-    const va = all[i], rec = records.get(va);
+    const va = all[i], rec = recordAt(i, va);
     const node = nodes?.get(folderIds ? folderIds[i] : folders.get(va));
     folderNodes[i] = node;
     metadataRows[i] = rec;

@@ -1390,3 +1390,108 @@ test('REG-CALLER-VISITS keeps code and destination types distinct on an incomple
   assert.deepEqual(reasons,['query-limit']);
   assert.equal(getWasmCallCount('auto_function_callers'),before+2);
 });
+
+test('REG-OWNER-COLUMNS joins currency and ordinary scopes without confusing goal IDs', async()=>{
+  const {rankDictionary}=await import('../js/rank.js');
+  const {automaticLookups}=await import('../js/analysis/auto-rank-lookup.js');
+  const {scanLexicon}=await import('../js/analysis/auto-rank-text.js');
+  const dict=rankDictionary();
+  const names=['AdInventory','AdsManager','CoinViewController','Player','LayerShopPopup','API::CoinsResponse',
+    'CurrencyLedger','Foo::lambda','Api::lambda::AdInventory','RequestCoins','Store::ScorePanel()','得点',''];
+  const lookup=automaticLookups(dict);
+  const columns=GOALS.map(g=>lookup.forGoal(goalFromPreset(g.id)));
+  const {createPeripheralOwnerCheck,createContextOnlyOwnerCheck}=await import('../js/purpose-scope.js');
+  const expected=scanLexicon(dict,names,16);
+  const masks=scanLexicon(dict,names,21);
+  assert.equal(new Set(masks.map(r=>r.index)).size,masks.length);
+  assert.ok(masks.length>0 && masks.length<expected.length);
+  const texts=Array.from({length:8193},(_,i)=>names[i%names.length]);
+  const before=getWasmCallCount('auto_rank_text');
+  assert.deepEqual(scanLexicon(dict,texts,21),texts.flatMap((_,i)=>{
+    const row=masks.find(r=>r.index===i%names.length);
+    return row ? [{...row,index:i}] : [];
+  }));
+  assert.equal(getWasmCallCount('auto_rank_text'),before+2);
+  columns[0].preload(names,[],[]);
+  const warmed=getWasmCallCount('auto_rank_text');
+  for(const [id,column] of columns.entries()) {
+    const goal=goalFromPreset(GOALS[id].id);
+    const peripheral=createPeripheralOwnerCheck(goal), context=createContextOnlyOwnerCheck(goal);
+    for(const [index,name] of names.entries()) {
+      const flags=expected.find(r=>r.index===index && r.id===id)?.flags || 0;
+      const mask=masks.find(r=>r.index===index);
+      assert.equal(column.scope(name),flags);
+      assert.equal(!!(mask?.flags&(1<<id)),peripheral(name));
+      assert.equal(!!(mask?.length&(1<<id)),context(name));
+    }
+  }
+  assert.equal(getWasmCallCount('auto_rank_text'),warmed);
+  assert.throws(()=>scanLexicon(dict,names,21,1),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>scanLexicon(dict.subarray(0,3),names,21),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>mode('js',()=>scanLexicon(dict,names,21)),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-OWNER-COLUMNS classifies projected spellings once and follows mutable category links', async()=>{
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const {lookupForAutoGoal}=await import('../js/goals.js');
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext:prepareRankContext({autoWasm:true})});
+  const owner=name=>({name,ivars:[{name:'_opaque',type:{kind:'int'},offset:8}],methods:[]});
+  const first=owner('Player'), other=owner('OpaqueView');
+  const fields={classes:new Map([[1,first],[2,other]]),classCount:2};
+  const entry={name:first.name,category:'item'};
+  const collect=()=>collectFieldCandidates(goal,{fields,map:{classes:[entry]}}).raw;
+  const lookup=lookupForAutoGoal(goal);
+  const [initial]=collect();
+  assert.equal(initial.cls,first);
+  assert.equal(initial.ctx.peripheralPurposeScope,false);
+  const warmed=getWasmCallCount('auto_rank_text');
+  assert.equal(lookup.scope(first.name),0);
+  assert.equal(getWasmCallCount('auto_rank_text'),warmed);
+  assert.equal(lookup.scope(other.name),32);
+  assert.equal(getWasmCallCount('auto_rank_text'),warmed+1);
+  entry.name=other.name;
+  const [selected]=collect();
+  assert.equal(selected.cls,other);
+  assert.equal(selected.ctx.peripheralPurposeScope,true);
+  other.name=entry.name='PlainObject';
+  assert.equal(collect()[0].ctx.peripheralPurposeScope,false);
+  const replacement=owner('AdInventory');
+  fields.classes.set(2,replacement);
+  entry.name=replacement.name;
+  const [current]=collect();
+  assert.equal(current.cls,replacement);
+  assert.equal(current.ctx.peripheralPurposeScope,true);
+});
+
+test('REG-OWNER-COLUMNS retains field rule order, exact matches and independent weak columns', async()=>{
+  const names=['coinBalance','coins','creditCard','storeKit','defaultCoins','userDefaultHP','scoreRecord',
+    'coin','_m_Coins','hpMax','highScore','coolDown','coolCoin','isHealthCheck','cost','itemCount',
+    '総HP','鍵','コイン','メダル','offence','resistance','rootDetect','setRootDetection','price_stone','api'];
+  const rows=autoPresetFieldMatches(names);
+  for(const {id} of GOALS) {
+    const goal=goalFromPreset(id);
+    for(const [i,name] of names.entries()) {
+      const hit=matchField(goal,name);
+      assert.deepEqual(rows.get(id).get(i),hit && {
+        score:hit.score,term:hit.term,exact:hit.exact,role:hit.role,
+      } || undefined,id+' '+name);
+    }
+  }
+});
+
+test('REG-OWNER-COLUMNS keeps late field rules, blocked occurrences and dynamic prefixes', async()=>{
+  const {rankDictionary}=await import('../js/rank.js');
+  const {encodeLexicon,scanLexicon}=await import('../js/analysis/auto-rank-text.js');
+  const id=GOALS.length;
+  const extra=[[0,id,'payload',8],[3,id,/blocked payload/],
+    ...Array.from({length:1024},()=>[4,id,/unrelated/]),[4,id,/\bpayload\b/],
+    [0,id+1,'optional',8],[4,id+1,/[xy]suffix/],
+    [0,id+2,'embedded',8],[4,id+2,'\\b\0!']];
+  const dictionary=Uint16Array.from([...rankDictionary(),...encodeLexicon(extra)]);
+  const fields=['payload','blocked payload','blocked payload payload','xsuffix','ysuffix','apayload','x\0!'];
+  const hits=scanLexicon(dictionary,fields,14).filter(r=>r.id>=id && r.id<=id+2);
+  assert.deepEqual(hits.map(r=>[r.index,r.term,r.length]),[
+    [0,'payload',1],[2,'payload',0],[3,'xsuffix',1],[4,'ysuffix',1],[6,'\0!',0],
+  ]);
+});

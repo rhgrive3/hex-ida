@@ -110,6 +110,13 @@ with `AUTO_WASM_REQUIRED`.
   Mode 20 runs mode 18's raw kind-7 expressions with IDs 0–31. It writes
   the union of matching ID bits for each input at the end of the buffer
   in input order and returns the number of masks, including misses.
+  Mode 21 accepts column zero and projects the scope flags of mode 16
+  for a batch of owner spellings. Each matching owner emits one sparse
+  row in input order with ID zero. The flags and length words hold the
+  peripheral and context-only goal masks, respectively, using bits 0–30.
+  Misses emit no row. Field selection requests these masks only for the
+  projected owners of each goal and reuses them by exact spelling within
+  the investigation.
 - `hex_auto_rank_fields` uses reserved selectors `0xa0000001`, `0xa0000002` and
   `0xa0000003` for owner indexing, goal selection and multi-goal accessor
   matching. Only the current investigation can reuse a column. Changes to
@@ -287,6 +294,24 @@ chunk and explicit JS interfaces.
   the upper word. If flagged, the retired hash slots hold low words in
   prior, new eager and new lazy order. Duplicate-only pages reuse the
   previous prefix. Mixed upper words continue with full u64 addresses.
+- Tree 25 mode 41 joins the first mode 40 queue page to m nonempty
+  metadata probes. It requires zero prior rows. The probes follow the
+  n keys before the handles and hash slots. Header word 10 selects
+  full u64 input (0) or n + m low words sharing word 11 (2). Reserve
+  the full u64 space in both cases. The consumed keys at word 12
+  return a one-based first metadata probe per eager row, zero for
+  misses. Word 4 is one if every probe matched an admitted key.
+  The prefix, membership masks and lazy ordinals are unchanged.
+- Tree 25 mode 42 uses the mode 32 allocation with m = 0 for metadata
+  source keys in xref, unified method and RTTI order. Header words
+  1 and 2 bound the half-open method range. Header words 0 and 3
+  are zero and UINT32_MAX for full u64 keys, or the common high word
+  and zero for n low words. Output words 0 and 1 count distinct keys
+  overall and within the method range. At words 4, 4 + n and 4 + 2n
+  are the last one-based method ordinal per distinct key (zero if
+  absent), distinct method ordinals and distinct input ordinals.
+  Both distinct lists use zero-based first occurrence in their
+  respective ranges. Modes 41 and 42 retain the 8 MiB snapshot limit.
 
 - `hex_auto_vtable_ranges` mode 4 uses the mode 2 allocation of 32n
   bytes. Input consists of n f64 start and bound pairs followed by n
@@ -483,6 +508,61 @@ A 20-byte empty-line probe (one line, length and options zero) returns
 one with option bit 4 set if the engine supports packing. Manual callers
 may retry without packing only when an older op 24 leaves this word zero.
 Automatic mode rejects a missing or invalid packed result.
+
+### IR v2 global symbol names
+
+`hex_ida_cleanup` operation 25 uses two independent, synchronous leases.
+The `n` parameter selects discovery (1), naming for export (2), or display
+naming (3). The length parameter is the source byte count. Each packet
+starts with a u32 name count, one u32 byte length per name, the UTF-8
+source, then the concatenated UTF-8 names without terminators. The caller
+reserves additional space within the lease for tables and output.
+
+Discovery takes zero names. It returns the number of distinct visible
+`unk_<hex>` spellings, in first-use order including declarations. The
+first two words give the byte offset and length of a newline-separated
+list of `0x` addresses. The caller copies this list and releases scratch
+before calling the resolver. Each spelling gets one lookup even when two
+spellings identify the same address. The host folds display `$` and `.`
+to `_` and checks the shared C/POSIX dictionary. Missing or reserved
+names occupy zero-length slots.
+
+The second call repeats the same source with one name per discovered
+spelling. The engine excludes comments and literals, aggregates scalar
+and address uses by full address, and rejects name collisions. Success
+returns the same count and two words for the edited source offset and
+length. A zero output length means unchanged. Both phases reject malformed
+sizes, mismatched counts, exhausted tables or scratch with -1. Limits are
+32,768 distinct spellings and 8 MiB per lease. Automatic use fails closed.
+Manual tools can still use the prior engine and reuse completed lookups
+if a rewrite exceeds the lease.
+
+### IR v2 global materialization extents
+
+`hex_ida_cleanup` operation 26 takes mode 1 and the UTF-8 source byte
+count. Reserve three u32s followed by that source and scratch in the
+same lease (8 MiB maximum). The bridge blanks exact printer extern
+declarations first. Other occurrences, including comments and literals,
+participate in the scan. The scanner can blank Unicode whitespace bytes
+in place, preserving byte positions.
+
+Success returns the distinct spelling count (at most 32,768). The three
+output words are the byte offsets of the row table and reference column
+and the number of u32 references. Each row in first-use order has ten
+u32s giving the spelling's source byte offset and length, flags, total
+uses, access uses, exact and padded typed extents, then three exclusive
+ends in the reference column. Starting at the previous row's final end
+(or zero), those runs give indexed offsets, scaled pointer additions,
+and raw byte additions, each in source order. A cast addition contributes
+both its scaled and raw offsets. A finite offset outside 64 KiB forces
+an extent above 65,536 and needs no reference entry.
+
+Flag bits 0, 1 and 2 indicate an apparent definition, a scaled index
+requiring the existing masked-table proof, and dynamic access. Raw string
+tails still require the byte source. The bridge owns the result before
+releasing scratch and invoking readers. Invalid modes, lengths, exhausted
+tables and insufficient space return -1. Automatic mode requires this
+operation. Manual callers retain compatibility with earlier engines.
 
 #### Automatic type and structure bindings (UCT1)
 

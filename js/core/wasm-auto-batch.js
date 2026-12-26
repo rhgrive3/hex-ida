@@ -1,7 +1,9 @@
 // @ts-check
 import { getHexEngineExports, getHexEngineWasmModule } from './hex-engine-wasm.js';
 import { getEngineMode, recordFallback, recordWasmCall } from './hex-engine-bridge.js';
-import { isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+import { autoWasmRequired, isRetiredEngine, recordBridgeFailure, resetScratchSafe } from './wasm-scratch.js';
+
+export { autoWasmRequired };
 
 // Borrow one contiguous scratch block per synchronous batch. Callers must
 // snapshot caller-owned data before entry, run no callbacks while borrowing
@@ -43,13 +45,6 @@ export function requireAutoBatch(domain, name, size, call) {
   const result = runAutoBatch(domain, name, size, call);
   if (result != null) return result;
   return autoWasmRequired(domain, name);
-}
-
-/** @returns {never} */
-export function autoWasmRequired(domain, operation) {
-  throw Object.assign(new Error(`自動解析用の WASM 処理を実行できませんでした（${domain}）。ページを再読み込みして再試行してください。`), {
-    code: 'AUTO_WASM_REQUIRED', domain, operation,
-  });
 }
 
 // REG-OWNER-RESIDENT. A single private instance of the validated module

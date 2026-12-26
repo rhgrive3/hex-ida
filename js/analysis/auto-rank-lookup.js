@@ -104,10 +104,16 @@ export function automaticLookups(dictionary) {
       fieldMasks:text => tables.get(14)?.get(text)?.[31],
       classMask:text => tables.get(2)?.get(text)?.mask || 0,
       selectorMask:text => masks.get(text) || 0,
-      scope:text => row(16,text)?.flags || 0,
-      preload(names, selectors, members) {
+      // Mode 21 packs both classifications for all preset IDs into
+      // one sparse row per spelling. The goal only selects its own bits.
+      scope(text) {
+        const hit=row(21,text,0);
+        return hit ? ((hit.flags>>>i)&1)<<5 | ((hit.length>>>i)&1)<<6 : 0;
+      },
+      preloadScopes(names) { load(21,names); },
+      preload(names, selectors, members, scopes=true) {
         load(2,names);
-        load(16,names);
+        if (scopes) load(21,names);
         if (selectors.length) preloadSelectors(selectors);
         load(14,members);
       },

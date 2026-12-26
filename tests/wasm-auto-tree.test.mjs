@@ -1548,3 +1548,163 @@ test('REG-TREE-CARD-SPANS: repeated labels distinguish list boundaries, supplied
     ]);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+test('REG-TREE-QUEUE-METADATA: project the first metadata row onto each eager card without reordering priorities', () => {
+  const ex = getHexEngineExports(), n = 10, m = 4, head = 12;
+  const out = head + 2 * (n + m), words = out + n + 16, bytes = 4 * words;
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 4 * head, n + m);
+    const run = () => ex.hex_auto_tree(ptr, bytes, 25, n, m, 41);
+    const a = base + 1n, b = base + 2n, lazy = base + 3n, last = base + 4n;
+    // RMW, strings, APIs, two eager, three lazy and two tail entries.
+    data.set([0, 5, 8, 5, 1, 1, 0, 1, 0, 0, 0, 0]);
+    keys.set([a, a, b, a, base, lazy, base, a, last, 0n, last, a, lazy, a]);
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 25, n, m, 41), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 25, n, 0xffffffff, 41), -1);
+    data[0] = 1;
+    assert.equal(run(), -1, 'only the first snapshot can join metadata');
+    data[0] = 0;
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 4)], [4, 1, 1, 0xf1000000]);
+    assert.deepEqual([...data.slice(head, head + 4)], [2, 0, 0, 1]);
+    assert.deepEqual([...data.slice(out, out + 4)], [9 << 20, (2 << 20) | 2, 4, 8]);
+    assert.equal(data[out + n - 3], 5);
+    assert.deepEqual([...data.slice(out + n, out + n + 5)], [1, 2, 0, 4, 3]);
+    assert.equal(data[4], 1);
+    data.set([0, 5, 8, 5, 1, 1, 0, 1, 0, 0, 1, 0xf1000000]);
+    data.set([1, 1, 2, 1, 0, 3, 0, 1, 4, 9, 4, 1, 3, 9], head);
+    assert.equal(run(), -1, 'a compact prior prefix is invalid on the first join');
+    data[10] = 2;
+    assert.equal(run(), 0);
+    assert.equal(data[4], 0, 'a metadata key beyond the budget was not admitted');
+    assert.deepEqual([...data.slice(head, head + 4)], [2, 0, 0, 1]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-METADATA: a reused unified key keeps its priority but its final reference wins', () => {
+  const ex = getHexEngineExports(), n = 9, words = 4 + 3 * n + 16;
+  const ptr = ex.hex_engine_scratch_alloc(4 * words);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, words);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 16, n);
+    const run = () => ex.hex_auto_tree(ptr, 4 * words, 25, n, 0, 42);
+    const last = 0xffffffffffffffffn;
+    keys.set([base, last, 0n, base, base, 0n, 7n, 7n, 1n]);
+    data.set([0, 2, 7, 0xffffffff]);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words - 4, 25, n, 0, 42), -1);
+    data[3] = 4;
+    assert.equal(run(), -1);
+    data[3] = 0xffffffff;
+    data[2] = 10;
+    assert.equal(run(), -1);
+    data[2] = 7;
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(0, 2)], [5, 3]);
+    assert.deepEqual([...data.slice(4, 9)], [3, 0, 4, 5, 0]);
+    assert.deepEqual([...data.slice(4 + n, 7 + n)], [0, 1, 4]);
+    assert.deepEqual([...data.slice(4 + 2 * n, 9 + 2 * n)], [0, 1, 2, 6, 8]);
+    data.set([0, 2, 7, 0, 4, 5, 0, 4, 4, 0, 7, 7, 1]);
+    assert.equal(ex.hex_auto_tree(ptr, 4 * words, 25, 0xffffffff, 0, 42), -1);
+    assert.equal(run(), 0);
+    assert.deepEqual([...data.slice(4, 9)], [3, 0, 4, 5, 0]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-METADATA: duplicate lazy methods keep first order, current slots and live folder overrides', () => {
+  const a = base, b = base + 1n, c = base + 2n;
+  const methodsByFn = new Map([[a, { language: 'cpp', className: 'A' }], [b, { language: 'cpp', className: 'B' }]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  const input = { ...wasm, unifiedMetadata, virtualTree, functions: [c],
+    xrefLinks: { byFunction: new Map([[a, { tags: ['irrelevant'] }]]) } };
+  let owner = 'A';
+  methodsByFn._forEachAuto = visit => {
+    visit(b, 'cpp', 'B', null, false, 1, []);
+    visit(a, 'cpp', 'A', null, false, 2, []);
+    visit(b, 'cpp', owner, null, false, 3, []);
+  };
+  const first = buildSemanticNames(input).byFunction;
+  assert.deepEqual([...first.keys()], [b, a, c]);
+  assert.equal(first.get(b).folderPath, 'A');
+  assert.equal(first.get(b).slotIndex, 3);
+  owner = 'B';
+  virtualTree.functionToFolderId.set(a, 'B');
+  const second = buildSemanticNames(input).byFunction;
+  assert.equal(second.get(b).folderPath, 'B');
+  assert.equal(second.get(a).folderPath, 'B');
+  assert.equal(second.get(a).slotIndex, 2);
+  assert.equal(second.get(c).slotIndex, null);
+
+  const calls = [];
+  virtualTree.functionToFolderId._readAuto = function (keys, normalize, unified, snapshot) {
+    calls.push(arguments.length);
+    assert.deepEqual([...snapshot.keys()], [b, a]);
+    assert.equal(snapshot.get(b).slotIndex, 3);
+    assert.deepEqual(autoTree.split('Game::B', 2), ['Game', 'B']);
+    keys.reverse();
+    return keys.map(() => 'A');
+  };
+  const third = buildSemanticNames(input).byFunction;
+  assert.deepEqual(calls, [4]);
+  assert.deepEqual([...third.keys()], [c, a, b]);
+  assert.equal(third.get(c).slotIndex, null);
+  assert.equal(third.get(b).slotIndex, 3);
+});
+
+test('REG-TREE-QUEUE-METADATA: a host address outside u64 cannot supply a wrapped alias with metadata', () => {
+  const extra = 1n << 64n;
+  const byFunction = new Map([[extra, { primaryOwner: 'Other', slotIndex: 9 }]]);
+  const data = { ...wasm, cxxRtti: { byFunction }, apisByFunc: new Map([[0n, ['verify']]]) };
+  const result = buildSemanticNames(data).byFunction;
+  assert.deepEqual([...result.keys()], [0n]);
+  assert.equal(result.get(0n).slotIndex, null);
+});
+
+test('REG-TREE-QUEUE-METADATA: repeated callbacks beyond a snapshot preserve the last slot and first order', () => {
+  const methodsByFn = new Map([[base, {}], [base + 1n, {}]]);
+  const a = { className: 'A', slotIndex: 1 }, b = { className: 'B', slotIndex: 2 };
+  methodsByFn.set(base, a);
+  methodsByFn.set(base + 1n, b);
+  methodsByFn._forEachAuto = visit => {
+    visit(base + 1n);
+    for (let i = 0; i < 458752; ++i) visit(base);
+    methodsByFn.set(base + 1n, { className: 'B', slotIndex: 9 });
+    visit(base + 1n);
+  };
+  const names = buildSemanticNames({ ...wasm, unifiedMetadata: { methodsByFn } }).byFunction;
+  assert.deepEqual([...names.keys()], [base + 1n, base]);
+  assert.equal(names.get(base + 1n).slotIndex, 9);
+});
+
+test('REG-TREE-QUEUE-METADATA: sibling pools reuse the keyed index without allocating queue probes', () => {
+  const n = 17, byFunction = new Map(Array.from({ length: n }, (_, i) =>
+    [base + BigInt(i), { primaryOwner: 'Game::Wolf', slotIndex: i }]));
+  const data = { ...wasm, cxxRtti: { byFunction }, apisByFunc: new Map([[base, ['verify']]]) };
+  const stringsByFunc = new Map([[base, ['coin']], [base + 1n, ['save']]]);
+  // Only the initial address column and the optional metadata probes
+  // have n entries. The queue has further API and string keys.
+  const Column = globalThis.BigUint64Array;
+  let copies = 0;
+  try {
+    globalThis.BigUint64Array = class extends Column {
+      constructor(...args) {
+        super(...args);
+        if (args[0] === n) ++copies;
+      }
+    };
+    const pooled = buildSemanticNames({ ...data, stringsByFunc }).byFunction;
+    assert.deepEqual(pooled.get(base).evidence.siblingStrings, ['save']);
+    assert.equal(pooled.get(base + 1n).slotIndex, 1);
+    assert.equal(copies, 1);
+    copies = 0;
+    const callgraph = new Map([[base, [base + 1n]]]);
+    const viaGraph = buildSemanticNames({ ...data, callgraph }).byFunction;
+    assert.deepEqual(viaGraph.get(base + 1n).evidence.callerOwners, ['Game::Wolf']);
+    assert.equal(copies, 1, 'the host graph also provides a reusable index');
+    copies = 0;
+    assert.equal(buildSemanticNames(data).byFunction.get(base + 1n).slotIndex, 1);
+    assert.equal(copies, 2, 'the unindexed queue receives a native probe column');
+  } finally { globalThis.BigUint64Array = Column; }
+});

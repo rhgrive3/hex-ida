@@ -130,7 +130,7 @@ function ownerIndex(classes,lookup,canonical,previous) {
   const names=classes.map(cls=>cls.name || '');
   const counts=new Uint32Array(classes.length);
   const members=[], isCanonical=[], pages=[];
-  lookup.preload(names,[],[]);
+  lookup.preload(names,[],[],false);
   for (let begin=0;begin<classes.length;) {
     const first=isCanonical.length;
     let end=begin;
@@ -351,6 +351,10 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
   const order=projectOwners(index,lookup.column,categories);
   const classes=order.map(i=>all[i]);
   const names=order.map(i=>index.names[i]);
+  // REG-OWNER-COLUMNS (tests/wasm-auto-rank.test.mjs). A same-size
+  // category edit can expose a previously unseen owner. Warm the exact
+  // projected names in the current investigation before reading scope.
+  lookup.preloadScopes?.(names);
   const vendors = vendorsOf(fields, {autoWasm:true});
   // REG-AUTO-VENDOR-EDIT. Reuse only hits from the same native training result.
   const cache=cacheFor(vendorCache,vendors,Map);
