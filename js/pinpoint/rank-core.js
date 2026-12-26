@@ -30,6 +30,7 @@ import {
   manualEvidence,
   verdictRank,
   loadEvidenceTableV2,
+  isValidatedEvidenceTableV2,
 } from '../evidence.js';
 import {
   collectFieldCandidates,
@@ -654,9 +655,16 @@ function selectDeepContenders(ranked, deepChecked, opts) {
  *     budgetExhausted: true と unverifiedContenderCount を返す。
  */
 export async function runStoppingRuleVerification(candidates, opts = {}) {
+  return verifyRankedFields(candidates, opts, false);
+}
+
+// Only the private handoff from rankFields has already been scored, sorted
+// and capped. Direct callers may supply arbitrary order and missing scores.
+async function verifyRankedFields(candidates, opts, ordered) {
   const o = opts || {};
   const { fuse } = o.autoWasm ? o.autoEvidence : manualEvidence;
-  const ranked = Array.isArray(candidates) ? candidates.slice(0, MAX_CANDIDATES) : [];
+  const ranked = ordered && candidates.length <= MAX_CANDIDATES ? candidates
+    : Array.isArray(candidates) ? candidates.slice(0, MAX_CANDIDATES) : [];
   const priorCandidates = Number.isSafeInteger(o.priorCandidates) && o.priorCandidates > 0
     ? o.priorCandidates
     : o.autoWasm ? o.autoEvidence.fieldPrior(ranked, o.universe) : narrowedPriorCount(ranked, o.universe);
@@ -671,10 +679,15 @@ export async function runStoppingRuleVerification(candidates, opts = {}) {
   const diagnostics = [];
   let batchResult = null;
 
-  if (o.autoWasm) o.autoEvidence.fuseBatch(ranked.filter(c => !c.fusion), fuseOpts);
-  else for (const c of ranked) if (!c.fusion) c.fusion = fuse(c.evidence || [], fuseOpts);
-  if (o.autoWasm) o.autoEvidence.order(ranked, true);
-  else ranked.sort(byRecallLane);
+  if (!ordered) {
+    if (o.autoWasm) {
+      o.autoEvidence.fuseBatch(ranked.filter(c => !c.fusion), fuseOpts);
+      o.autoEvidence.order(ranked, true);
+    } else {
+      for (const c of ranked) if (!c.fusion) c.fusion = fuse(c.evidence || [], fuseOpts);
+      ranked.sort(byRecallLane);
+    }
+  }
 
   // ── フェーズ A: 全候補（recallLane / C++ 含む）の安いアクセサ証明を WASM バッチ 1 回で実行 ──
   const hasAccessorInput = ranked.some((c) => c && (c.accessors?.getter || c.accessors?.setter));
@@ -851,9 +864,7 @@ export async function runFieldPinpointCore(opts = {}) {
       legacyAccessVerified: o.legacyAccessVerified === true,
       mapExactTierToAsked: useMapExactTierToAsked,
   };
-  const nativeRows = o.autoWasm ? o.autoEvidence.fieldEvidence(collected.raw, goal, evidenceOptions) : null;
-  const built = collected.raw.map((r, index) => {
-    const builtEv = o.autoWasm ? nativeRows[index] : buildFieldEvidence(r, goal, evidenceOptions);
+  function materialize(r, builtEv) {
     return {
       kind: 'field',
       key: r.key,
@@ -890,25 +901,37 @@ export async function runFieldPinpointCore(opts = {}) {
       verifications: [],
       sites: Array.isArray(r.iv.sites) ? r.iv.sites.slice() : [],
     };
-  });
+  }
 
-  // L1: 候補絞り込み・recallLane マーキング
-  const narrowed = narrowFieldCandidates(built, collected.universe, {
-    autoWasm: o.autoWasm,
-    maxLexicalRescue: o.maxLexicalRescue,
-  });
-
-  // 初期ランク付け（単一 prior を確定）
-  const initial = rankAndDecideFieldCandidates(narrowed.candidates, collected.universe, {
+  const decisionOptions = {
     autoWasm: o.autoWasm, autoEvidence: o.autoEvidence,
     allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
-    calibration: o.calibration,
-    evidenceTable: o.evidenceTable,
-    maxCandidates: o.maxCandidates,
-  });
+    calibration: o.calibration, evidenceTable: o.evidenceTable, maxCandidates: o.maxCandidates,
+  };
+  let initial;
+  if (o.autoWasm) {
+    // Automatic presets have no free-query rescue lane. Use the whole
+    // universe for the prior, then project only the native shortlist.
+    const prior = o.autoEvidence.fieldPrior(collected.raw, collected.universe, true);
+    const limit = Number.isSafeInteger(o.maxCandidates) && o.maxCandidates > 0
+      ? o.maxCandidates : MAX_CANDIDATES;
+    const selected = o.autoEvidence.rankFields(collected.raw, goal, evidenceOptions,
+      buildFuseOpts(prior, decisionOptions), limit);
+    const candidates = selected.map(({row, builtEv, fusion}) => {
+      const c = materialize(row, builtEv);
+      return Object.assign(c, {fusion});
+    });
+    initial = o.autoEvidence.fieldResult(candidates, prior, decisionOptions);
+  } else {
+    const built = collected.raw.map(r => materialize(r, buildFieldEvidence(r, goal, evidenceOptions)));
+    const narrowed = narrowFieldCandidates(built, collected.universe, {
+      maxLexicalRescue: o.maxLexicalRescue,
+    });
+    initial = rankAndDecideFieldCandidates(narrowed.candidates, collected.universe, decisionOptions);
+  }
 
   // §3.5 停止規則つき検証ループ（フェーズ A: WASM バッチ + フェーズ B: 上界 deep 走査）
-  const verification = await runStoppingRuleVerification(initial.candidates, {
+  const verification = await verifyRankedFields(initial.candidates, {
     ...o,
     goal,
     fields: collected.fields,
@@ -917,19 +940,25 @@ export async function runFieldPinpointCore(opts = {}) {
     legacySizeFits: useLegacySizeFits,
     isCancelled,
     onProgress,
-  });
+  }, !!o.autoWasm);
 
   // 最終判定（同一 prior、D12 未検証ライバル抑止 + 予算切れメタデータ）
-  const finalDecision = rankAndDecideFieldCandidates(verification.ranked, collected.universe, {
-    autoWasm: o.autoWasm, autoEvidence: o.autoEvidence,
-    allowTrustedTwoGroup: o.allowTrustedTwoGroup !== false,
-    priorCandidates: initial.priorCandidates,
-    calibration: o.calibration,
-    evidenceTable: o.evidenceTable,
-    maxCandidates: o.maxCandidates,
+  const finalOptions = {
+    ...decisionOptions, priorCandidates: initial.priorCandidates,
     budgetExhausted: verification.budgetExhausted,
     unverifiedContenderCount: verification.unverifiedContenderCount,
-  });
+  };
+  // REG-VERIFY-REUSE. The built-in verifier re-scores and reorders each
+  // dirty candidate. A custom verifier can mutate arbitrary candidates,
+  // and calibration or default tables can change across an await.
+  const reusable = o.autoWasm && !verification.aborted && !verification.diagnostics.length &&
+    !o.verifyAccessorsBatch && !o.verifyDeepCandidate && !o.verifyCandidate &&
+    o.absent == null && o.calibration === undefined &&
+    (!effectiveTable || isValidatedEvidenceTableV2(effectiveTable)) &&
+    resolveEffectiveEvidenceTable(o) === effectiveTable;
+  const finalDecision = reusable
+    ? o.autoEvidence.fieldResult(verification.ranked, initial.priorCandidates, finalOptions)
+    : rankAndDecideFieldCandidates(verification.ranked, collected.universe, finalOptions);
 
   // 変更箇所収集（legacy の Step 5 契約を保持）
   let changeSites = [];

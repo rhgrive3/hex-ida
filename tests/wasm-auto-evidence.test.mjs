@@ -82,3 +82,37 @@ test('REG-RECOGNITION-BATCH: exact UTF-8 component and composite hashes across c
     assert.deepEqual(batch[i], fingerprintFunction(rows[i]));
   }
 });
+
+test('REG-HELPER-SPARSE only native matches read addresses, including duplicates across pages', async () => {
+  const {getHexEngineExports}=await import('../js/core/hex-engine-wasm.js');
+  const names=Array(4098).fill('not-a-helper');
+  names[0]='_objc_release';
+  names[4096]='imp._objc_storeStrong$stub';
+  const reads=[];
+  let last=4n;
+  const addrs={length:names.length,get 0(){reads.push(0);return 4n;},
+    get 1(){assert.fail('read address of a non-helper');},
+    get 4096(){reads.push(4096);return last;}};
+  const run=()=>[...buildHelperTable({names,addrs},null,true)];
+  const calls=getWasmCallCount('auto_helper_ids');
+  assert.deepEqual(run(),[[4n,4]]);
+  assert.equal(getWasmCallCount('auto_helper_ids'),calls+2);
+  last=8n;
+  assert.deepEqual(run(),[[4n,9],[8n,4]]);
+  assert.equal(getWasmCallCount('auto_helper_ids'),calls+2);
+  names[0]='other';
+  assert.deepEqual(run(),[[8n,4]]);
+  assert.deepEqual(reads,[0,4096,0,4096,4096]);
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(36);
+  try {
+    const packet=new Uint32Array(ex.memory.buffer,ptr,9);
+    // Dictionary entry 'x' => 3, two identical matching names.
+    packet.set([1,3,120,1,0,120,1,0,120]);
+    assert.notEqual(ex.hex_auto_helper_ids(ptr,32,1,0x80000002),0);
+    packet.set([1,3,120,1,0,120,1,0,120]);
+    assert.equal(ex.hex_auto_helper_ids(ptr,36,1,0x80000002),0);
+    assert.deepEqual([...packet.subarray(0,5)],[2,0,3,1,3]);
+    assert.notEqual(ex.hex_auto_helper_ids(ptr,36,1,0x80002001),0);
+    assert.notEqual(ex.hex_auto_helper_ids(ptr,36,1,0x80000000),0);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

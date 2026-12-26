@@ -545,6 +545,7 @@ int32_t hex_auto_summary(uint32_t* buf, uint32_t bytes, uint32_t op,
     case 8: ok = notable(buf,size,count); break;
     case 9: ok = map_plan(buf,size,count,base); break;
     case 10: ok = string_map(buf,size,count,base); break;
+    case 22: ok = classify_stream(buf,size,count,base,mode); break;
     case 11: ok = classify(buf,size,count,base,mode); break;
     case 12: ok = class_groups(buf,size,count); break;
     case 14: ok = strings_for_functions(buf,size,count,base); break;

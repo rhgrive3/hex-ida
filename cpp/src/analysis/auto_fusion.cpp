@@ -51,7 +51,21 @@ double calibrate(double score, const double* pts, unsigned n) {
   return unit(pts[2*n-1]);
 }
 
-bool fuse(double* p, unsigned n, unsigned m) {
+// The compact lane interns source and correlation strings across the packet.
+// A fresh bitset per candidate prevents evidence leaking between rivals.
+constexpr unsigned PacketWords = 131072, MaxTokens = PacketWords / W;
+struct Tokens {
+  uint32_t bits[MaxTokens / 32 + 1]{};
+  bool duplicate(unsigned id) {
+    const uint32_t mask = 1u << (id % 32);
+    uint32_t& word = bits[id / 32];
+    const bool seen = word & mask;
+    word |= mask;
+    return seen;
+  }
+};
+bool fuse(double* p, unsigned n, unsigned m, unsigned tokens,
+          const double* curve = nullptr, bool rank_only = false) {
   const auto row = [p](unsigned i) { return p + H + W*i; };
   unsigned order[1024];
   const double prior = __builtin_isfinite(p[2]) ? max(1e-9, min(0.5, p[2]))
@@ -65,7 +79,7 @@ bool fuse(double* p, unsigned n, unsigned m) {
     if (__builtin_isfinite(r[13]) && r[13]>1) r[Cap]=r[13];
     if (__builtin_isfinite(r[14]) && r[14]>1) r[Cap]=r[14];
     if (!index_ok(r[Family], 7) || !index_ok(r[Group], 8) ||
-        !index_ok(r[Source], n+1) || !index_ok(r[Correlation], n+1) ||
+        !index_ok(r[Source], tokens+1) || !index_ok(r[Correlation], tokens+1) ||
         !index_ok(r[Code], 65536) || !__builtin_isfinite(r[Lr]) || r[Lr] <= 0 ||
         !__builtin_isfinite(r[Cap]) || r[Cap] <= 1) return false;
     r[Strength] = unit(count(r[Strength], 0));
@@ -80,16 +94,14 @@ bool fuse(double* p, unsigned n, unsigned m) {
     if (x[Raw] <= 0 || y[Raw] <= 0) return x[Raw] <= 0 && y[Raw] > 0;
     return x[Raw] != y[Raw] ? x[Raw] > y[Raw] : x[Code] < y[Code];
   });
-  bool source[1025]{}, correlated[1025]{};
+  Tokens source, correlated;
   unsigned used = 0;
   for (unsigned i = 0; i < n; ++i) {
     const auto* r = row(order[i]);
     if (r[Raw] > 0) {
       const unsigned key = unsigned(r[Source]), group = unsigned(r[Correlation]);
-      if (key && source[key]) continue;
-      source[key] = true;
-      if (group && correlated[group]) continue;
-      correlated[group] = true;
+      if (key && source.duplicate(key)) continue;
+      if (group && correlated.duplicate(group)) continue;
     }
     order[used++] = order[i];
   }
@@ -134,9 +146,14 @@ bool fuse(double* p, unsigned n, unsigned m) {
     if (!delta) continue;
     odds += delta;
     net[g] += delta;
+    if (rank_only) continue;
     r[Factor] = exp(delta);
     row(detail++)[Order] = order[i];
   }
+  p[0] = prior;
+  p[1] = odds;
+  p[2] = verified ? odds : min(odds, log(0.97/0.03));
+  if (rank_only) return true;
   for (unsigned i = 0; i < detail; ++i) order[i] = unsigned(row(i)[Order]);
   stable_order(order, detail, [&](unsigned a, unsigned b) { return row(a)[Applied] > row(b)[Applied]; });
   unsigned merged[1024], codes = 0;
@@ -163,11 +180,8 @@ bool fuse(double* p, unsigned n, unsigned m) {
     auto* r = row(merged[i]);
     r[MergeFactor] = exp(r[MergeSum]);
   }
-  p[0] = prior;
-  p[1] = odds;
-  p[2] = verified ? odds : min(odds, log(0.97/0.03));
   p[3] = 1 / (1 + exp(-p[2]));
-  p[4] = calibrate(p[3], row(n), m);
+  p[4] = calibrate(p[3], curve ? curve : row(n), m);
   p[5] = verified;
   p[6] = id;
   p[7] = 0.2 + 0.8 * unit(id / log(10));
@@ -202,11 +216,58 @@ bool fuse_batch(double* p, unsigned words, unsigned count) {
     if (words < H || !index_ok(p[50],1025) || !index_ok(p[51],8193)) return false;
     const unsigned n = unsigned(p[50]), m = unsigned(p[51]);
     const unsigned length = H + W*n + 2*m;
-    if (length > words || !fuse(p,n,m)) return false;
+    if (length > words || !fuse(p,n,m,n)) return false;
     words -= length;
     p += length;
   }
   return !words;
+}
+
+bool expand_item(const double* src, double* out) {
+  if (!index_ok(src[3],32)) return false;
+  const unsigned flags = unsigned(src[3]);
+  out[Code] = src[0]; out[Family] = src[1]; out[Group] = src[2];
+  out[Identifies] = flags & 1; out[Verified] = (flags >> 1) & 1;
+  for (unsigned k = 4; k < 9; ++k) out[k+1] = src[k];
+  out[10] = (flags >> 2) & 1; out[11] = (flags >> 3) & 1;
+  out[12] = src[9]; out[13] = src[10]; out[14] = src[11];
+  out[HasDetail] = flags >> 4;
+  return true;
+}
+
+// REG-VERIFY-COMPACT (tests/wasm-auto-fusion.test.mjs). Compact inputs
+// occupy the tail of the result arena. Validate the entire layout before
+// expansion: an extra or truncated record would otherwise allow an earlier
+// result to overwrite the next header. Each input ends no earlier than its
+// expanded output, so forward reads/writes are safe even for the last row.
+bool compact_fusion(double* p, unsigned words, unsigned count, unsigned input) {
+  constexpr unsigned header = 5, item = 12;
+  if (!count || count > 256 || words > PacketWords || input > words) return false;
+  double* src = p + (words - input);
+  unsigned consumed = 0, expanded = 0, tokens = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    if (input - consumed < header || !index_ok(src[consumed],1025) ||
+        !index_ok(src[consumed+1],8193)) return false;
+    const unsigned n = unsigned(src[consumed]), m = unsigned(src[consumed+1]);
+    consumed += header + n*item + 2*m;
+    expanded += H + n*W + 2*m;
+    tokens += n;
+    if (consumed > input || expanded > words) return false;
+  }
+  if (consumed != input || expanded != words) return false;
+  for (unsigned i = 0; i < count; ++i) {
+    const unsigned n = unsigned(src[0]), m = unsigned(src[1]);
+    p[0] = src[2]; p[1] = src[3]; p[2] = src[4];
+    src += header;
+    double* out = p + H;
+    for (unsigned j = 0; j < n; ++j, src += item, out += W) {
+      if (!expand_item(src,out)) return false;
+    }
+    for (unsigned j = 0; j < 2*m; ++j) *out++ = *src++;
+    if (!fuse(p,n,m,tokens)) return false;
+    p = out;
+  }
+  return true;
 }
 
 void decide(double* p) {
@@ -362,35 +423,107 @@ void select_proof(double* r) {
   r[41]=index_ok(stores,limit) ? stores : 0;
   r[55]=index_ok(offset,limit) && r[40]+r[41]>0 ? source : Missing;
 }
+double pointer_width(double w) {
+  return index_ok(w, 9007199254740992.0) && w > 0 ? w : 8;
+}
+bool preset_field(const double* p, double* r) {
+  const double width = p[0];
+  if (r[7]==-1) r[7]=0;
+  if (!index_ok(r[7],15)) return false;
+  const bool name=r[0], prop=r[3], primary=name || prop;
+  const double value=name ? r[1] : r[4];
+  const unsigned kind=unsigned(r[7]);
+  const unsigned type=kind==1 ? 1 : kind>=2 && kind<=6 ? 2 : kind>=7 && kind<=11 ? 3 : kind ? 4 : 0;
+  const bool intent=primary || r[9] || r[10];
+  r[26]=type;
+  r[27]=primary ? (name ? r[2] : r[5]) ? 1 : value>=0.6 ? 2 : 3 : 0;
+  r[28]=r[27]==3 ? max(0.3,value) : value;
+  r[29]=prop ? name ? min(0.2,r[4]) : r[4] : 0;
+  r[30]=r[6]==1 ? 1 : !primary && r[6]==-1 ? -1 : 0;
+  r[31]=r[8];
+  const bool storage=r[8]!=-1 && index_ok(r[16],9007199254740992.0) && r[16]>0 && r[16]<=width;
+  r[32]=!storage ? 0 : !p[1] ? 1 : type==1 || type==2 ? 0 : 2;
+  r[33]=r[9]; r[34]=r[10] ? r[11] : 0;
+  r[35]=r[12]>=2 ? min(1,r[12]/4) : 0;
+  r[36]=min(1,r[13]/3); r[37]=min(1,r[14]/3);
+  r[38]=!r[15] ? 0 : r[56] ? 2 : 1;
+  r[39]=r[17] && r[18] ? 1 : r[17] || r[18] ? 0.7 : 0;
+  select_proof(r);
+  const bool eligible=intent && !r[19] && !r[20];
+  r[42]=!eligible ? 0 : p[2] ? (r[25] ? 2 : 0) : r[55]!=0;
+  r[43]=prop && (!name || r[0]==2);
+  return true;
+}
 bool preset_fields(double* p, unsigned n) {
-  const double width = index_ok(p[0], 9007199254740992.0) && p[0] > 0 ? p[0] : 8;
-  p[0]=width;
-  for (unsigned i=0;i<n;++i) {
-    double* r=p+H+FieldRow*i;
-    if (r[7]==-1) r[7]=0;
-    if (!index_ok(r[7],15)) return false;
-    const bool name=r[0], prop=r[3], primary=name || prop;
-    const double value=name ? r[1] : r[4];
-    const unsigned kind=unsigned(r[7]);
-    const unsigned type=kind==1 ? 1 : kind>=2 && kind<=6 ? 2 : kind>=7 && kind<=11 ? 3 : kind ? 4 : 0;
-    const bool intent=primary || r[9] || r[10];
-    r[26]=type;
-    r[27]=primary ? (name ? r[2] : r[5]) ? 1 : value>=0.6 ? 2 : 3 : 0;
-    r[28]=r[27]==3 ? max(0.3,value) : value;
-    r[29]=prop ? name ? min(0.2,r[4]) : r[4] : 0;
-    r[30]=r[6]==1 ? 1 : !primary && r[6]==-1 ? -1 : 0;
-    r[31]=r[8];
-    const bool storage=r[8]!=-1 && index_ok(r[16],9007199254740992.0) && r[16]>0 && r[16]<=width;
-    r[32]=!storage ? 0 : !p[1] ? 1 : type==1 || type==2 ? 0 : 2;
-    r[33]=r[9]; r[34]=r[10] ? r[11] : 0;
-    r[35]=r[12]>=2 ? min(1,r[12]/4) : 0;
-    r[36]=min(1,r[13]/3); r[37]=min(1,r[14]/3);
-    r[38]=!r[15] ? 0 : r[56] ? 2 : 1;
-    r[39]=r[17] && r[18] ? 1 : r[17] || r[18] ? 0.7 : 0;
-    select_proof(r);
-    const bool eligible=intent && !r[19] && !r[20];
-    r[42]=!eligible ? 0 : p[2] ? (r[25] ? 2 : 0) : r[55]!=0;
-    r[43]=prop && (!name || r[0]==2);
+  p[0]=pointer_width(p[0]);
+  for (unsigned i=0;i<n;++i) if (!preset_field(p,p+H+FieldRow*i)) return false;
+  return true;
+}
+
+// The order is the fieldCodes dictionary in auto-fusion-wasm.js. Likelihoods,
+// caps and group membership still come from the authenticated registry.
+enum FieldCode { NameExact, NameStrong, NameWeak, PropertyName, Declared, Numeric, Conflict,
+  Storage, SizeFits, Category, ClassName, Siblings, Selectors, Strings, ThirdParty, Library,
+  Accessor, Proven, LegacyAccess, FieldCodes };
+constexpr unsigned FieldInput=23, FieldItems=13, FieldSummary=20;
+constexpr unsigned FieldScore=H+W*FieldItems, FieldOutput=FieldSummary+FieldScore;
+bool score_fields(double* p, unsigned words, unsigned n, unsigned m, bool rank_only) {
+  if (!n || n>2048 || m>8192) return false;
+  const unsigned prefix=H+12*FieldCodes+2*m;
+  // REG-AUTO-PRESET-FUSION (tests/wasm-auto-fusion.test.mjs). A short last
+  // record must fail before expansion. Read all packed inputs into a local row
+  // first: the final detailed output overlaps its own packed observation.
+  if (words!=prefix+n*(rank_only ? FieldInput : FieldOutput)) return false;
+  p[0]=pointer_width(p[0]);
+  const double* curve=p+H+12*FieldCodes;
+  double registry[FieldCodes][W]{};
+  for (unsigned i=0;i<FieldCodes;++i) {
+    if (!expand_item(p+H+12*i,registry[i])) return false;
+  }
+  double scratch[H+W*FieldItems];
+  const double* in=p+words-n*FieldInput;
+  for (unsigned i=0;i<n;++i,in+=FieldInput) {
+    double r[FieldRow]{};
+    if (!index_ok(in[0],131072)) return false;
+    const unsigned flags=unsigned(in[0]);
+    r[0]=flags & 3;
+    constexpr unsigned bits[]={2,3,5,9,10,15,17,18,19,20,25,44,45,50,56};
+    constexpr unsigned values[]={1,4,6,7,8,11,12,13,14,16,21,22,23,24,46,47,48,49,51,52,53,54};
+    for (unsigned j=0;j<15;++j) r[bits[j]]=(flags>>(j+2))&1;
+    for (unsigned j=0;j<22;++j) r[values[j]]=in[1+j];
+    if (!preset_field(p,r)) return false;
+    double* result=p+prefix+(rank_only ? 2 : FieldSummary)*i;
+    double* f=rank_only ? scratch : p+prefix+n*FieldSummary+i*FieldScore;
+    f[0]=p[3]; f[1]=p[4]; f[2]=p[5];
+    unsigned count=0;
+    const auto add=[&](unsigned code,double strength) {
+      double* row=f+H+W*count++;
+      for (unsigned j=0;j<W;++j) row[j]=registry[code][j];
+      row[Strength]=strength;
+    };
+    if (r[27]) add(unsigned(r[27])-1,r[28]);
+    if (r[3]) add(PropertyName,r[29]);
+    if (r[30]) add(r[30]>0 ? Declared : Conflict,1);
+    if (r[31] && !__builtin_isnan(r[31])) add(r[31]>0 ? Numeric : Conflict,1);
+    if (r[32]) add(r[32]==1 ? Storage : SizeFits,0.6);
+    if (r[33]) add(Category,1);
+    if (r[10]) add(ClassName,r[34]);
+    if (r[35]) add(Siblings,r[35]);
+    if (r[36]) add(Selectors,r[36]);
+    if (r[37]) add(Strings,r[37]);
+    if (r[38]) add(r[38]==2 ? ThirdParty : Library,1);
+    if (r[39]) add(Accessor,r[39]);
+    if (r[42]) add(r[42]==1 ? Proven : LegacyAccess,1);
+    if (!fuse(f,count,m,FieldCodes,curve,rank_only)) return false;
+    if (rank_only) {
+      result[0]=f[2]; result[1]=f[1];
+    } else {
+      // Group the presentation columns together for a single copy before
+      // scratch reset. The native score blocks are decoded in place.
+      result[0]=r[10];
+      for (unsigned j=0;j<18;++j) result[1+j]=r[26+j];
+      result[19]=r[55];
+    }
   }
   return true;
 }
@@ -427,6 +560,9 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
   if (!valid(p, bytes)) return HEX_ERR_INVALID_ARG;
   if (cmd == 20 && !m && n && n<=4096 && bytes==8*(H+n*FieldWidth))
     return field_result(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 24 || cmd == 25)
+    return score_fields(p,bytes/8,n,m,cmd==24) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (cmd == 21) return compact_fusion(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 16 && !m) return fuse_batch(p,bytes/8,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd >= 9) return location::dispatch(p,bytes,cmd,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 7 && n <= 20000 && bytes == 8*(H+n*FieldRow)) {
@@ -436,7 +572,7 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
     return finish_functions(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   }
   if (cmd == 0 && n <= 1024 && m <= 8192 && bytes == 8*(H + n*W + 2*m)) {
-    return fuse(p, n, m) ? HEX_OK : HEX_ERR_INVALID_ARG;
+    return fuse(p, n, m, n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   }
   if ((cmd == 2 || cmd == 3) && n <= 116502 && m <= 1048576 && bytes == 8*(H + 9*n + m)) {
     return rank(p, n, m, cmd == 3) ? HEX_OK : HEX_ERR_INVALID_ARG;

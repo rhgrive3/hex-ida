@@ -53,12 +53,14 @@ struct Name {
 // Each row holds a byte length, an ID and then its ASCII name padded to 4 bytes.
 extern "C" HEX_WASM_EXPORT("hex_auto_helper_ids")
 HexStatus hex_auto_helper_ids(uint32_t* rows, uint32_t bytes, uint32_t helpers, uint32_t count) {
+  const bool sparse = (count & 0x80000000u) != 0;
+  count &= 0x7fffffffu;
   if (!valid(rows, bytes) || !helpers || helpers > 64 || !count || count > 8192 ||
       bytes % 4) return HEX_ERR_INVALID_ARG;
   const uint32_t words = bytes / 4;
   Name names[64];
   uint32_t ids[64];
-  uint32_t pos = 0;
+  uint32_t pos = 0, first = 0, hits = 0;
   for (uint32_t i = 0; i < helpers + count; i++) {
     if (words - pos < 2) return HEX_ERR_INVALID_ARG;
     const uint32_t len = rows[pos];
@@ -69,15 +71,31 @@ HexStatus hex_auto_helper_ids(uint32_t* rows, uint32_t bytes, uint32_t helpers, 
       names[i] = name;
       ids[i] = id;
     } else {
+      if (i == helpers) first = pos;
       id = 0;
       name.normalize();
       for (uint32_t j = 0; j < helpers; ++j) {
         if (name.equal(names[j])) { id = ids[j]; break; }
       }
+      // REG-HELPER-SPARSE (tests/wasm-auto-evidence.test.mjs). Two
+      // matching names can straddle a page. Keep both indices in order
+      // so live address overrides still apply. Each consumed row frees
+      // at least two words. Dictionary strings must survive all matches.
+      if (sparse && id) {
+        const auto match = id;
+        rows[first + 2 * hits] = i - helpers;
+        rows[first + 2 * hits + 1] = match;
+        ++hits;
+      }
     }
     pos += 2 + (len + 3) / 4;
   }
-  return pos == words ? HEX_OK : HEX_ERR_INVALID_ARG;
+  if (pos != words) return HEX_ERR_INVALID_ARG;
+  if (sparse) {
+    __builtin_memmove(rows + 1, rows + first, 2 * hits * sizeof(uint32_t));
+    rows[0] = hits;
+  }
+  return HEX_OK;
 }
 
 // Output matrix [class,goal] followed by rows containing the lambda flag,
