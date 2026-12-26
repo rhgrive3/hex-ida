@@ -1,6 +1,6 @@
 import { FUNCTION_TABS, primaryNavOwner, functionTabPath } from './registry.js';
 import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, functionActionMenuItems, makeStarButton } from './product-base.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, statusCodeDetails, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
 import { uiRoot } from '../ui-root.js';
@@ -312,15 +312,27 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       const pinpointEntry = app.pinpointEvidence?.get?.(address.toString()) ?? null;
       const pinpointSection = buildPinpointEvidenceSection(app, router, pinpointEntry, snapshot);
 
+      // REG-DEVICE-EVIDENCE-11 (tests/ui/issue-bainary-L5-evidence-tab.test.mjs):
+      // opening main directly can return evidence-store-unavailable or only
+      // a boundary row. Explain how to see goal-specific reasons in either case.
+      const guidance = text(
+        '「調べる」で目的を入力し、候補からこの関数を開いてください。「根拠」に、この関数が候補になった理由が表示されます。',
+        'Enter a goal in Investigate. If this function appears as a candidate, open it and return to Evidence to see why it matched.',
+      );
+      const investigate = () => uiButton(text('「調べる」を開く', 'Open Investigate'), {
+        cls:'ui-primary-action ui-evidence-investigate', onClick:() => router.navigate('/investigate'),
+      });
       if (!rows.length && !pinpointSection) {
         const reason = finalResult?.status?.reason || null;
-        content.replaceChildren(emptyState(
-          text('表示できる根拠がありません', 'No evidence available'),
-          reason ? String(reason) : text('この関数の根拠は、まだ集まっていません。', 'The current snapshot has no evidence for this function.'),
-          /^function-|range/.test(String(reason || ''))
-            ? uiButton(text('コードで命令を読む', 'Read instructions in Code'), { cls:'ui-secondary-action', onClick:() => router.navigate(`/code/${address.toString()}`) })
-            : uiButton(text('「調べる」で根拠を集める', 'Collect evidence in Investigate'), { cls:'ui-secondary-action', onClick:() => router.navigate('/investigate') }),
-        ));
+        const actions = h('div', 'ui-actions');
+        actions.append(investigate(), uiButton(text('コードで命令を読む', 'Read instructions in Code'), {
+          cls:'ui-secondary-action ui-evidence-code', onClick:() => router.navigate(`/code/${address.toString()}`),
+        }));
+        const empty = emptyState(text('この関数の根拠はまだありません', 'No evidence yet for this function'),
+          reason && reason !== 'evidence-store-unavailable' ? String(reason) : null);
+        empty.append(h('p', 'ui-state-text', guidance), actions);
+        if (reason === 'evidence-store-unavailable') empty.append(statusCodeDetails(reason));
+        content.replaceChildren(empty);
         return;
       }
 
@@ -350,6 +362,10 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
 
       if (pinpointSection) {
         nodes.push(pinpointSection);
+      } else {
+        const guide = card(text('目的検索の根拠', 'Goal search evidence'), { subtitle: guidance });
+        guide.body.append(investigate());
+        nodes.push(guide.root);
       }
 
       content.replaceChildren(...nodes);
