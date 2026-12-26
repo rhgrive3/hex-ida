@@ -347,6 +347,7 @@ async function main() {
       const idaUnits = name === 'test_wasm_batch_native' ? ['ida_passes_wasm.cpp', 'ida_style_prep.cpp']
         : name === 'test_pr9993_recovery_contracts_native' ? ['ida_stages_wasm.cpp']
         : name === 'test_ida_output_native' ? [
+          'ida_style_ctrl.cpp', 'ida_frame_match.cpp', 'ida_frame_promote.cpp',
           'ida_structure_common.cpp', 'ida_structure_loops_a.cpp', 'ida_structure_loops_b.cpp',
           'ida_structure_sm.cpp', 'ida_structure_wasm.cpp', 'ida_pointers_parse.cpp',
           'ida_pointers_analyze.cpp', 'ida_pointers_rewrite.cpp', 'ida_passes_wasm.cpp',

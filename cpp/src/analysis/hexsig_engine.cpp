@@ -1500,6 +1500,13 @@ uint32_t hex_hexsig_extract_arm64_struct_features_batch(
         }
       }
 
+      // A call preserves the callee-saved page bases, but may replace
+      // X0-X18 and LR. Do not carry evidence across a non-fallthrough edge.
+      const auto usage = hex::arm64::decode_reg_usage(w);
+      const uint32_t killed = usage.is_ret || hex::arm64::is_uncond_branch(w)
+          ? UINT32_MAX : usage.gp_write | (usage.is_call ? 0x4007FFFFu : 0u);
+      if ((killed & (1u << 8)) != 0u) last_x8_imm = -1;
+
       // Syscall tracking: mov x8/w8, #imm16 -> svc #0
       if ((w & 0x7FE0001Fu) == 0x52800008u) {
         last_x8_imm = static_cast<int32_t>((w >> 5) & 0xFFFFu);
@@ -1580,16 +1587,8 @@ uint32_t hex_hexsig_extract_arm64_struct_features_batch(
           }
         }
         if (rd < 31u) adrp_valid_mask &= ~(1u << rd);
-      } else if ((w & 0x9F000000u) == 0x10000000u ||
-                 (w & 0x3B000000u) == 0x18000000u ||
-                 (w & 0x1F800000u) == 0x12800000u ||
-                 (w & 0x1F000000u) == 0x0A000000u ||
-                 (w & 0x1F000000u) == 0x0B000000u) {
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_valid_mask &= ~(1u << rd);
-      } else if ((w & 0x3B000000u) == 0x39000000u && (((w >> 22) & 3u) != 0u)) {
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        if (rt < 31u) adrp_valid_mask &= ~(1u << rt);
+      } else {
+        adrp_valid_mask &= ~killed;
       }
     }
 

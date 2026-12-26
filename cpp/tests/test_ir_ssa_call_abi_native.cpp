@@ -960,6 +960,27 @@ static void test_darwin_variadic_partial_overwrite() {
     CHECK(!s.variadic_extent_unknown);
   }
 
+  // B8-002. A prior opaque call separates the SP+8 store from the
+  // explicit SP+0 argument. It cannot prove the next slot is clean.
+  {
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(9u, 1u), 0xF90007E9u, enc_bl(16),
+        enc_movz(0u, 0x700u), enc_movz(10u, 2u), 0xB90003EAu, enc_bl(16), kAddSp32, enc_ret(),
+    };
+    TypeDesc vargs[2] = {fmt, t_int("int32_t", 32u)};
+    vargs[1].variadic_param = true;
+    ProtoEntry pt_e = make_var_pt(bl_target(7u, 16));
+    pt_e.proto.args = vargs;
+    pt_e.proto.arg_count = 2u;
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 10u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    CHECK(r.table.count == 2u);
+    const auto& s = r.table.sites[1];
+    CHECK(s.arg_count == 2u && s.arg_value_ids[1] == def_at(r.fn, 5u));
+    CHECK(s.variadic_extent_unknown && s.partial);
+  }
+
   // 3. Clean 8-byte store with explicit variadic_param: str x9, [sp]; bl variadic_func -> resolves x9!
   {
     const uint32_t prog[] = {
@@ -13535,6 +13556,40 @@ static void test_stack_bridge_vector_and_gp_overrides() {
   }
 }
 
+// B8-005/006. All stack calls forward the previous bank and override Q0.
+// In particular the 129th site must keep its own value after scratch rewind.
+static void test_many_stack_bridge_overrides() {
+  constexpr uint32_t count = 129u;
+  std::vector<uint32_t> words{
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      enc_stp_x_off(19u, 20u, 31u, 32u), enc_mov_x(19u, 0u)};
+  for (uint32_t j = 0u; j < count; ++j) {
+    // LDR Q0,[X19]; STR Q0,[SP]; MOV X0,X19; BL external
+    words.insert(words.end(), {0x3dc00260u, 0x3d8003e0u, enc_mov_x(0u, 19u), enc_bl(3200)});
+  }
+  words.insert(words.end(), {enc_movz(0u, 0u), enc_ldp_x_off(19u, 20u, 31u, 32u),
+                             enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()});
+  Built b;
+  b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.preserve_unprototyped_call_args = true;
+  opts.check_executable_return_abi = true;
+  CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words.data(), static_cast<uint32_t>(words.size()),
+                                     kBase, &opts, &b.fn) == HEX_OK);
+  CHECK(materialize_ssa_call_sites(b.fn, Arm64AbiVariant::AAPCS64, nullptr, b.site_arena,
+                                   &b.table, nullptr, true) == HEX_OK);
+  CHECK(b.table.count == count && b.fn.num_call_snaps == count);
+  for (uint32_t j = 0u; j < count; ++j) {
+    const auto& site = b.table.sites[j];
+    CHECK(site.capture_call_outputs && site.pass_entry_vectors);
+    CHECK(site.bridge_vec_mask == 1u && site.bridge_gp_override_mask == 0u);
+    CHECK(site.bridge_overrides && site.bridge_overrides->vec_vals[0] == b.fn.call_snaps[j].vec[0]);
+    CHECK(site.bridge_overrides->vec_vals[1] == kNoVal && site.bridge_overrides->gp_vals[0] == kNoVal);
+  }
+}
+
 // PR #10016 (Round 5 Agent B): Stack-bridged call inside a loop with explicit
 // full-Q vector override (corpus 3683, 3684): V1..V7 merge entry OP_PARAM with
 // loop back-edge OP_CALL_CLOBBER while Q0 is explicitly overwritten before BL.
@@ -20001,6 +20056,7 @@ int main() {
   test_aapcs64_entry_x8_stub_without_vector_banks();
   test_display_no_spurious_stack_bridge_notes();
   test_stack_bridge_vector_and_gp_overrides();
+  test_many_stack_bridge_overrides();
   test_stack_bridge_vec_override_cfg_merge_and_loop();
   test_stack_bridge_phi_full_vec_override();
   test_aapcs64_combined_stack_and_local_x8_with_inline_vecs();

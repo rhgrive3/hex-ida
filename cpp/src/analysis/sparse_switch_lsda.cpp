@@ -1,5 +1,7 @@
 #include "hex_hexsig.hpp"
 #include "arm64_insn_bits.hpp"
+#include "arm64_switch_flags.hpp"
+#include "arm64_logical_immediate.hpp"
 
 namespace {
 
@@ -44,6 +46,28 @@ inline bool decode_b_uncond(uint32_t w, int64_t& delta) {
   if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
   delta = static_cast<int64_t>(imm26) * 4LL;
   return true;
+}
+
+// B1-006 (arm64_switch_contracts): B.NE can skip a case body and enter
+// another decision, even after a RET. Within the supplied code, require
+// the non-matching path to leave dispatch before claiming a default.
+inline bool leaves_dispatch(const uint8_t* code, uint32_t limit, int64_t pos) {
+  for (unsigned step = 0; step < kMaxLookback; ++step) {
+    if (pos < 0 || pos >= limit) return true;
+    const uint32_t w = read_u32_le(code, static_cast<uint32_t>(pos));
+    int64_t delta;
+    if (decode_b_uncond(w, delta)) {
+      pos += delta;
+      continue;
+    }
+    if (hex::arm64::sets_nzcv_flags(w)) return false;
+    const auto usage = hex::arm64::decode_reg_usage(w);
+    if (usage.is_call || usage.is_ret || hex::arm64::is_uncond_branch(w)) return true;
+    if (usage.is_branch) return false;
+    // MOV W0,W0 can preserve the index. A write alone does not end dispatch.
+    pos += 4;
+  }
+  return false;
 }
 
 inline bool decode_cbz_cbnz(uint32_t w, bool& is_nz, uint8_t& rt, int64_t& delta) {
@@ -332,6 +356,7 @@ HexStatus hex_sparse_switch_detect(
     bool has_table_va = false;
     uint64_t table_va = 0ULL;
     bool has_bounds = false;
+    bool index_clobbered = false;
     bool inverted_bounds = false;
     uint32_t entry_count = 0u;
     int64_t min_case = 0;
@@ -343,7 +368,7 @@ HexStatus hex_sparse_switch_detect(
       if (off < delta_bytes) break;
       const uint32_t ioff = off - delta_bytes;
       const uint32_t iw = read_u32_le(code_ptr, ioff);
-      if (hex::arm64::is_ret(iw)) break;
+      if (hex::arm64::is_call_or_ret(iw) || hex::arm64::is_uncond_branch(iw)) break;
 
       if (!has_load && !has_rel_add) {
         bool is_sub = false, is_float = false, has_rm = false;
@@ -376,6 +401,14 @@ HexStatus hex_sparse_switch_detect(
         }
       }
 
+      // B1-002 (arm64_switch_contracts): MOV W0,#31 between the
+      // bounds branch and LDRSW changes the index even with NZCV intact.
+      // Continue looking for the table address independently.
+      if (has_load && !has_bounds && !index_clobbered &&
+          (hex::arm64::gp_write_reg_mask(iw) & (1u << index_reg))) {
+        index_clobbered = true;
+      }
+
       if (has_load && !has_table_va) {
         if (!has_pending_add) {
           uint8_t rd = 0u, rn = 0u;
@@ -406,7 +439,7 @@ HexStatus hex_sparse_switch_detect(
         }
       }
 
-      if (!has_bounds) {
+      if (has_load && !has_bounds && !index_clobbered) {
         uint8_t cond = 0u;
         int64_t br_delta = 0;
         if (decode_b_cond(iw, cond, br_delta) &&
@@ -417,9 +450,11 @@ HexStatus hex_sparse_switch_detect(
             if (ioff < k * 4u) break;
             const uint32_t coff = ioff - k * 4u;
             const uint32_t cw = read_u32_le(code_ptr, coff);
+            // B1-002 (arm64_switch_contracts): a call also kills NZCV.
+            if (hex::arm64::is_call_or_ret(cw) || hex::arm64::is_uncond_branch(cw)) break;
             uint8_t cmp_rn = 0u;
             uint32_t imm = 0u;
-            if (hex::arm64::is_cmp_imm(cw, cmp_rn, imm) && (!has_load || cmp_rn == index_reg)) {
+            if (hex::arm64::is_cmp_imm(cw, cmp_rn, imm) && cmp_rn == index_reg) {
               const uint32_t ec = (is_hi || cond == 9u) ? (imm + 1u) : imm;
               if (ec >= 2u && ec <= 4097u) {
                 has_bounds = true;
@@ -429,7 +464,6 @@ HexStatus hex_sparse_switch_detect(
                 if (!is_inv) {
                   default_va = func_va + static_cast<uint64_t>(ioff) + static_cast<uint64_t>(br_delta);
                 }
-                if (index_reg == kNoReg) index_reg = cmp_rn;
                 for (uint32_t m = 1u; m <= 2u && coff >= m * 4u; ++m) {
                   uint8_t srd = 0u, srn = 0u;
                   uint32_t simm = 0u;
@@ -442,6 +476,8 @@ HexStatus hex_sparse_switch_detect(
                 break;
               }
             }
+            if (hex::arm64::sets_nzcv_flags(cw) ||
+                (hex::arm64::gp_write_reg_mask(cw) & (1u << index_reg))) break;
           }
         }
       }
@@ -592,13 +628,25 @@ HexStatus hex_sparse_switch_detect(
       continue;
     }
 
-    // CMP Rn, #imm
+    // B1-006 (arm64_switch_contracts): GCC also materializes e.g.
+    // 0xff00000000 with ORR X1,XZR,#mask. Require the zero source.
+    if ((w & 0x7f8003e0u) == 0x320003e0u && (w & 31u) < 31u) {
+      const uint32_t rd = w & 31u;
+      reg_has_const[rd] = hex::arm64::decode_arm64_bitmask_imm(
+          (w >> 22) & 1u, (w >> 10) & 63u, (w >> 16) & 63u, w >> 31, reg_const[rd]);
+      if (has_last_cmp && rd == last_cmp_reg) has_last_cmp = false;
+      continue;
+    }
+
+    // B1-006: CMN W0,#7 tests equality with -7 modulo the register
+    // width. Only the Z flag has this CMP interpretation.
+    const bool cmn = (w & 0x7f80001fu) == 0x3100001fu;
     uint8_t cmp_rn = 0u;
     uint32_t cmp_imm = 0u;
-    if (hex::arm64::is_cmp_imm(w, cmp_rn, cmp_imm) && cmp_rn < 31u) {
+    if (hex::arm64::is_cmp_imm(w | 0x40000000u, cmp_rn, cmp_imm) && cmp_rn < 31u) {
       has_last_cmp = true;
       last_cmp_reg = cmp_rn;
-      last_cmp_val = static_cast<int64_t>(cmp_imm);
+      last_cmp_val = cmn ? -static_cast<int64_t>(cmp_imm) : static_cast<int64_t>(cmp_imm);
       last_cmp_off = off;
       continue;
     }
@@ -609,7 +657,7 @@ HexStatus hex_sparse_switch_detect(
       if (reg_has_const[crm]) {
         has_last_cmp = true;
         last_cmp_reg = crn;
-        last_cmp_val = static_cast<int64_t>(reg_const[crm]);
+        last_cmp_val = (w >> 31) ? static_cast<int64_t>(reg_const[crm]) : uint32_t(reg_const[crm]);
         last_cmp_off = off;
       } else {
         has_last_cmp = false;
@@ -641,15 +689,29 @@ HexStatus hex_sparse_switch_detect(
     if (decode_b_cond(w, cond, br_delta)) {
       if (has_last_cmp && last_cmp_reg < 31u && (off - last_cmp_off) <= 12u) {
         const uint64_t target = func_va + static_cast<uint64_t>(off) + static_cast<uint64_t>(br_delta);
-        if (cond == 0u) {
+        // B1-006: the final B.NE branches to default; the matching
+        // value falls through. Require a preceding chain and a real
+        // fallthrough instruction (arm64_switch_contracts).
+        const auto& cluster = acc[last_cmp_reg];
+        const bool inverted = cond == 1u && off + 4u < limit &&
+            cluster.eq_count && (cluster.eq_count >= 2u || cluster.ord_count) &&
+            cluster.last_off < last_cmp_off;
+        if (cond == 0u || inverted) {
+          const uint64_t match_va = inverted ? func_va + off + 4u : target;
           if (raw_hit_count < kMaxScratchCases) {
             raw_hits[raw_hit_count++] = RawCaseHit{
-                last_cmp_reg, HexSparseSwitchCase{last_cmp_val, target, last_cmp_off, off}};
+                last_cmp_reg, HexSparseSwitchCase{last_cmp_val, match_va, last_cmp_off, off}};
           }
           if (acc[last_cmp_reg].first_off == 0xFFFFFFFFu) acc[last_cmp_reg].first_off = last_cmp_off;
           acc[last_cmp_reg].last_off = off;
           acc[last_cmp_reg].eq_count++;
-        } else if (is_ordering_cond(cond)) {
+          if (inverted) {
+            if (br_delta != 4 && leaves_dispatch(code_ptr, limit, int64_t(off) + br_delta))
+              acc[last_cmp_reg].default_va = target;
+            has_last_cmp = false;
+          }
+        } else if (is_ordering_cond(cond) &&
+                   (read_u32_le(code_ptr, last_cmp_off) & 0x7f80001fu) != 0x3100001fu) {
           if (acc[last_cmp_reg].first_off == 0xFFFFFFFFu) acc[last_cmp_reg].first_off = last_cmp_off;
           acc[last_cmp_reg].last_off = off;
           acc[last_cmp_reg].ord_count++;
@@ -687,17 +749,7 @@ HexStatus hex_sparse_switch_detect(
         }
       }
     }
-    // Exact ARM64 NZCV-modifying instructions (ADDS/SUBS/ANDS/BICS/ADCS/SBCS/CCMP/CCMN/FCMP/FCCMP)
-    const bool sets_nzcv =
-        (w & 0x3F800000u) == 0x31000000u ||  // ADDS/SUBS (imm)
-        (w & 0x3F000000u) == 0x2B000000u ||  // ADDS/SUBS (shifted/extended reg)
-        (w & 0x7F000000u) == 0x6A000000u ||  // ANDS/BICS (shifted reg)
-        (w & 0x7F800000u) == 0x72000000u ||  // ANDS (imm)
-        (w & 0x3FE0FC00u) == 0x3A000000u ||  // ADCS/SBCS
-        (w & 0x3FE00410u) == 0x3A400000u ||  // CCMP/CCMN (reg/imm)
-        (w & 0x5F203C00u) == 0x1E202000u ||  // FCMP/FCMPE
-        (w & 0x5F200C00u) == 0x1E200400u;    // FCCMP/FCCMPE
-    if (sets_nzcv) {
+    if (hex::arm64::sets_nzcv_flags(w)) {
       has_last_cmp = false;
     }
   }
@@ -788,9 +840,9 @@ HexStatus hex_lsda_parse(
   }
 
   const uint32_t act_start = cs_tbl_end;
-  const uint32_t act_end = (ttype_base_off > act_start && ttype_base_off <= lsda_len)
-      ? ttype_base_off
-      : lsda_len;
+  // B1-001 (arm64_switch_contracts): TType base == site end means
+  // zero action bytes. Only an omitted TType permits using the full tail.
+  const uint32_t act_end = ttype_enc == HEX_DW_EH_PE_omit ? lsda_len : ttype_base_off;
 
   uint32_t site_count = 0u;
   uint32_t action_count = 0u;

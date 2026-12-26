@@ -1,5 +1,6 @@
 #include "hex_abi.hpp"
 #include "arm64_insn_bits.hpp"
+#include "arm64_switch_flags.hpp"
 
 namespace {
 
@@ -30,22 +31,6 @@ inline uint8_t extract_add_shift(uint32_t w) {
     return static_cast<uint8_t>((w >> 10) & 0x7u);
   }
   return 0u;
-}
-
-inline bool sets_nzcv_flags(uint32_t w) {
-  // ADDS/SUBS imm (CMP/CMN imm)
-  if ((w & 0x3F800000u) == 0x31000000u) return true;
-  // ADDS/SUBS shifted/extended reg (CMP/CMN reg)
-  if ((w & 0x3F000000u) == 0x2B000000u) return true;
-  // ANDS imm/reg (TST)
-  if ((w & 0x7F800000u) == 0x72000000u || (w & 0x7F000000u) == 0x6A000000u) return true;
-  // ADCS/SBCS
-  if ((w & 0x3FE0FC00u) == 0x3A000000u) return true;
-  // CCMP/CCMN
-  if ((w & 0x3FE00000u) == 0x3A400000u) return true;
-  // FCMP/FCMPE
-  if ((w & 0xFF20FC07u) == 0x1E202000u) return true;
-  return false;
 }
 
 inline bool is_index_copy_or_extend(uint32_t w, uint8_t target_reg, uint8_t& out_src_reg) {
@@ -280,12 +265,16 @@ uint32_t hex_scan_arm64_jumptables(
               (index_reg != kUnknownReg) ? index_reg
               : (has_rel_add && has_base_va) ? ((add_rm != kUnknownReg) ? add_rm : add_rn)
                                              : kUnknownReg;
+          // B1-002 (arm64_switch_contracts): MOV W0,#31 after CMP W0,#4
+          // invalidates the bound without touching NZCV. Track all writes
+          // until the comparison identifies its source register.
+          uint32_t writes = 0;
           for (uint32_t k = 1u; k <= kMaxCmpLookbackInsns; ++k) {
             const uint32_t cmp_delta = k * 4u;
             if (insn_off < cmp_delta) break;
             const uint32_t cmp_insn_off = insn_off - cmp_delta;
             const uint32_t cw = hex::arm64::read_u32_le(code_ptr, cmp_insn_off);
-            if (hex::arm64::is_call_or_ret(cw)) break;
+            if (hex::arm64::is_call_or_ret(cw) || hex::arm64::is_uncond_branch(cw)) break;
             uint8_t cmp_rn = 0u;
             uint32_t imm = 0u;
             if (hex::arm64::is_cmp_imm(cw, cmp_rn, imm)) {
@@ -296,7 +285,7 @@ uint32_t hex_scan_arm64_jumptables(
                             ? ((add_rn != kUnknownReg && cmp_rn == add_rn) ||
                                (add_rm != kUnknownReg && cmp_rn == add_rm))
                             : true;
-              if (cmp_reg_ok) {
+              if (cmp_reg_ok && !(writes & (1u << cmp_rn))) {
                 const uint32_t ec = is_hi ? (imm + 1u) : imm;
                 if (ec >= 2u && ec <= 4097u) {
                   has_bounds = true;
@@ -310,7 +299,8 @@ uint32_t hex_scan_arm64_jumptables(
               }
               break;
             }
-            if (sets_nzcv_flags(cw)) break;
+            if (hex::arm64::sets_nzcv_flags(cw)) break;
+            writes |= hex::arm64::gp_write_reg_mask(cw);
           }
           continue;
         }

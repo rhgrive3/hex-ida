@@ -123,7 +123,11 @@ class JsonReader {
 
   int32_t parse() {
     skip_ws();
-    return parse_value();
+    // B10-003: "{}junk" is not a JSON document. Only trailing whitespace
+    // is allowed (arm64-abi-wasm-js-conformance.test.mjs).
+    const int32_t root = parse_value();
+    skip_ws();
+    return pos_ == len_ ? root : -1;
   }
 
  private:
@@ -1350,6 +1354,15 @@ const char* extension_name(CallerExtension ext) {
   }
 }
 
+const char* swift_role_name(SwiftParamRole role) {
+  switch (role) {
+    case SwiftParamRole::SWIFT_SELF: return "swiftself";
+    case SwiftParamRole::SWIFT_ERROR: return "swifterror";
+    case SwiftParamRole::SWIFT_ASYNC: return "swiftasync";
+    default: return "";
+  }
+}
+
 void write_src(JsonWriter& w, const AbiRegSrc& s, Arm64AbiVariant variant) {
   w.ch('{');
   bool f = true;
@@ -1380,6 +1393,11 @@ void write_src(JsonWriter& w, const AbiRegSrc& s, Arm64AbiVariant variant) {
     w.kv_bool("possible", false, f);
     w.kv_bool("mustUse", true, f);
   }
+  if (s.swift_role != SwiftParamRole::NONE) {
+    if (!s.possible) w.kv_str("abiClass", abi_class_name(s.abi_class), f);
+    w.kv_str("swiftRole", swift_role_name(s.swift_role), f);
+    if (s.implicit) w.kv_bool("implicit", true, f);
+  }
   w.ch('}');
 }
 
@@ -1393,6 +1411,9 @@ void write_arg(JsonWriter& w, const ClassifiedArg& a, Arm64AbiVariant variant) {
   }
   w.kv_str("location", arg_location_name(a.location), f);
 
+  if (a.swift_role != SwiftParamRole::NONE) {
+    w.kv_str("swiftRole", swift_role_name(a.swift_role), f);
+  }
   if (a.location == ArgLocation::UNKNOWN) {
     w.kv_str("abiClass", abi_class_name(a.abi_class), f);
     if (a.aggregate) w.kv_bool("aggregate", true, f);
@@ -1473,7 +1494,15 @@ void write_arg(JsonWriter& w, const ClassifiedArg& a, Arm64AbiVariant variant) {
           (a.abi_class == AbiClass::AGGREGATE && a.location == ArgLocation::REGISTERS)) {
         w.kv_u32("alignment", a.alignment_bytes, f);
       }
-      if (a.bytes > 0u && a.abi_class != AbiClass::VARIADIC_UNKNOWN_GP &&
+      // ARM64-ABI-R1-001: float_bits with bits:16 has a GP register
+      // width but no owner byte span. Only publish explicit scalar sizes
+      // (arm64-abi-wasm-js-conformance.test.mjs, JS scalarLayout).
+      const CallPrototype& proto = workspace().proto;
+      const bool scalar = a.abi_class == AbiClass::INTEGER || a.abi_class == AbiClass::FP ||
+                          a.abi_class == AbiClass::VECTOR;
+      const bool explicit_bytes = a.index >= 0 && static_cast<uint32_t>(a.index) < proto.arg_count &&
+                                  proto.args && proto.args[a.index].has_explicit_bytes;
+      if ((!scalar || explicit_bytes) && a.bytes > 0u && a.abi_class != AbiClass::VARIADIC_UNKNOWN_GP &&
           a.abi_class != AbiClass::VARIADIC_UNKNOWN_FP_VECTOR) {
         w.kv_u32("bytes", a.bytes, f);
       }
@@ -1638,6 +1667,22 @@ void write_call_args_json(JsonWriter& w, const ClassifiedCallArgs& res, Arm64Abi
     }
   }
 
+  if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+    if (cstr_eq(res.evidence, "prototype-darwin-swift-arm64")) {
+      w.kv_bool("swiftSelf", res.swift_self, f);
+      w.kv_bool("swiftThrows", res.swift_throws, f);
+      w.kv_bool("swiftAsync", res.swift_async, f);
+    }
+    const auto reg = [&](const char* key, bool present, uint8_t index) {
+      if (present) {
+        w.kv_key(key, f);
+        w.reg_str(RegRef{RegBank::GP, index});
+      } else w.kv_null(key, f);
+    };
+    reg("swiftSelfRegister", res.swift_self, 20);
+    reg("swiftErrorRegister", res.swift_throws, 21);
+    reg("swiftAsyncRegister", res.swift_async, 22);
+  }
   w.kv_bool("partial", res.partial, f);
   w.kv_str("evidence", res.evidence ? res.evidence : "", f);
 
@@ -1942,6 +1987,9 @@ uint32_t hex_classify_arm64_abi_vector(
     variant = Arm64AbiVariant::DARWIN_ARM64;
   } else if (cstr_eq_ci(target_str, "arm64-darwin-swift")) {
     variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+  } else if (!cstr_eq_ci(target_str, "arm64-aapcs64")) {
+    // B10-004: x86_64 cannot use x0 (arm64-abi-wasm-js-conformance.test.mjs).
+    return 0u;
   }
 
   const int32_t inp = obj_get(root, "input");
@@ -1961,12 +2009,14 @@ uint32_t hex_classify_arm64_abi_vector(
       }
       int32_t fpc = -1;
       if (get_i32(cp, "fixedParameterCount", fpc)) ws.proto.fixed_param_count = fpc;
-      if (get_bool(cp, "swiftThrows", bval) || get_bool(cp, "throws", bval) || get_bool(cp, "swift_throws", bval)) {
-        ws.proto.swift_throws = bval;
-      }
-      if (get_bool(cp, "swiftAsync", bval) || get_bool(cp, "async", bval) || get_bool(cp, "swift_async", bval)) {
-        ws.proto.swift_async = bval;
-      }
+      // B10-001: swiftThrows:false, throws:true still requires x21.
+      // Match the JS Swift argument classifier and serialize its dedicated
+      // registers below (arm64-abi-wasm-js-conformance.test.mjs).
+      const auto enabled = [cp](const char* key) {
+        return get_tribool(cp, key) == TriBool::TRUE_VAL;
+      };
+      ws.proto.swift_throws = enabled("swiftThrows") || enabled("throws") || enabled("swift_throws");
+      ws.proto.swift_async = enabled("swiftAsync") || enabled("async") || enabled("swift_async");
 
       int32_t args_arr = obj_get(cp, "args");
       if (args_arr < 0) args_arr = obj_get(cp, "parameters");

@@ -373,8 +373,14 @@ class FrameNamer {
           if (off <= 0 && count_uses(s->expr->text) != 1u) off = 1;
         }
         if (off <= -8 && off % 8 == 0) {
+          // B6-002 (test_ir_frame_display_native): two saves of x19 at +8
+          // and +16 cannot both be named saved_x19. Keep both ordinary
+          // slots. A reused offset also requires the original store order.
           for (uint32_t k = 0u; k < save_count_; ++k)
-            if (saves_[k].off == off) { save_count_ = 0u; return; }  // Reused slot: the order matters.
+            if (saves_[k].off == off || saves_[k].reg->name == reg->name) {
+              save_count_ = 0u;
+              return;
+            }
           saves_[save_count_++] = Save{s, i, off, reg};
           continue;
         }

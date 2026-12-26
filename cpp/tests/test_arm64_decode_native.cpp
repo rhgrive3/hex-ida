@@ -658,7 +658,227 @@ static void test_reserved_encodings_and_registers() {
   assert(decode_reg_usage(0x4d401ca4u).fp_read == 0x10u); // LD1 preserves other lanes
 }
 
+// ARM64-R1D1-001/002, R2D1-001, R3D1-001/002/003. Encodings checked
+// with llvm-mc-18 -triple aarch64 -mattr=+v9.5a,+cssc.
+static void test_gp_clobbers() {
+  using namespace hex::arm64;
+  // DEC-R10-001/002. Compare all sf/opc/N/immr/imms combinations
+  // against the ARM DecodeBitMasks element width and all-ones exclusion.
+  for (unsigned fields = 0; fields < 65536; ++fields) {
+    const unsigned width = fields & 0x8000 ? 64 : 32;
+    const unsigned opc = (fields >> 13) & 3, n = (fields >> 12) & 1;
+    const unsigned r = (fields >> 6) & 63, s = fields & 63;
+    const unsigned bits = ((fields >> 13) << 29) | ((fields & 8191) << 10);
+    const uint32_t bitfield = 0x13000000u | bits, logic = 0x12000000u | bits;
+    const bool valid_field = opc != 3 && (32u << n) == width && r < width && s < width;
+    unsigned element = 64;
+    if (!n) {
+      element = 32;
+      while (element && (s & element)) element /= 2;
+    }
+    const bool valid_logic = element >= 2 && element <= width && s % element != element - 1;
+    assert((hex_arm64_classify_word(bitfield) != HEX_ARM64_KIND_OTHER) == valid_field);
+    assert((hex_arm64_classify_word(logic) != HEX_ARM64_KIND_OTHER) == valid_logic);
+    assert(gp_write_reg_mask(bitfield) == unsigned(valid_field));
+    assert(gp_write_reg_mask(logic) == unsigned(valid_logic));
+  }
+  for (unsigned sf : {0u, 1u}) {
+    for (unsigned op = 0; op < 64; ++op) {
+      const uint32_t w = 0x5ac00020u | (sf << 31) | (op << 10);
+      const bool bit = op < 6 && (op != 3 || sf);
+      const bool cssc = op >= 6 && op <= 8;
+      assert(hex_arm64_classify_word(w) == (bit ? HEX_ARM64_KIND_SHIFT :
+             cssc ? HEX_ARM64_KIND_ARITH : HEX_ARM64_KIND_OTHER));
+      assert(gp_write_reg_mask(w) == (bit || cssc ? 1u : 0u));
+      assert(hex_arm64_classify_word(w | 0x20000u) == HEX_ARM64_KIND_OTHER);
+    }
+    for (unsigned op = 0; op < 4; ++op) {
+      for (uint32_t w : {0x1a020020u | op << 29, 0x1ac22020u | op << 10,
+                         0x1ac26020u | op << 10}) {
+        const uint32_t insn = w | sf << 31;
+        auto usage = decode_reg_usage(insn);
+        assert(usage.gp_read == 6 && usage.gp_write == 1);
+        assert(gp_write_reg_mask(insn) == 1 && gp_write_reg_mask(insn | 31) == 0);
+      }
+    }
+  }
+  for (uint32_t w : {0x3a800000u, 0x1a800800u, 0x73000000u, 0x12007c00u})
+    assert(!gp_write_reg_mask(w) && !decode_reg_usage(w).gp_write);
+  assert(gp_write_reg_mask(0xd53bd040u) == 1 && !gp_write_reg_mask(0xd53bd05fu));
+  assert(!gp_write_reg_mask(0xd51bd040u) && decode_reg_usage(0xd51bd040u).gp_read == 1);
+  assert(gp_write_reg_mask(0xf9400020u) == 1 && gp_write_reg_mask(0xf8408420u) == 3);
+  assert(gp_write_reg_mask(0xd9408020u) == 1 && gp_write_reg_mask(0xf8201c20u) == 3);
+  assert(gp_write_reg_mask(0x4cdf7020u) == 2 && gp_write_reg_mask(0x4c9f7020u) == 2);
+
+  // B10-010: LLVM 18 encodings with an ADRP X19 dependency.
+  constexpr unsigned x19 = 1u << 19;
+  for (uint32_t w : {0xc85f7c33u, 0x885ffc33u, 0xc8dffc33u, 0xc8137c22u,
+                     0xc8b37c24u, 0xf8240033u, 0x9e660013u, 0x9eae0013u,
+                     0x1e260013u, 0x1ee60013u, 0x9ee60013u, 0x9e780013u, 0x9e58f413u})
+    assert(gp_write_reg_mask(w) == x19);
+  assert(gp_write_reg_mask(0xc87fcc22u) == (x19 | 4u)); // LDAXP
+  assert(gp_write_reg_mask(0x48327c24u) == (x19 | (x19 >> 1))); // CASP
+  assert(gp_write_reg_mask(0xc8027c33u) == 4u); // STXR W2,X19,[X1]
+  assert(!gp_write_reg_mask(0xc89ffc33u)); // STLR
+  assert(decode_reg_usage(0xc85f7c33u).gp_base_read == 2u);
+  assert(decode_reg_usage(0x9e660013u).fp_read == 1u);
+  for (uint32_t w : {0x9e670260u, 0x9eaf0260u, 0x9e620260u, 0x9e42f660u}) {
+    const auto usage = decode_reg_usage(w);
+    assert(usage.gp_read == x19 && !usage.gp_write && usage.fp_write == 1);
+    assert(usage.fp_read == unsigned(w == 0x9eaf0260u));
+  }
+  for (uint32_t w : {0x1e660013u, 0x9e260013u, 0xc85e7c33u, 0xc85f7833u, 0x48337c24u}) {
+    assert(hex_arm64_classify_word(w) == HEX_ARM64_KIND_OTHER);
+    assert(!gp_write_reg_mask(w));
+  }
+
+  // LDR W3,[X1]; ADD W3,W3,#1; <candidate>; STR W3,[X1].
+  auto hits = [](uint32_t w) {
+    uint32_t words[] = {0xb9400023u, 0x11000463u, w, 0xb9000023u};
+    return scan_arm64_rmw_core(reinterpret_cast<const uint8_t*>(words), sizeof(words), nullptr, 0, nullptr);
+  };
+  // REG-EXTR: every sf/N/imm6 combination, including W #31 and #32.
+  for (unsigned sf : {0u, 1u}) for (unsigned n : {0u, 1u}) {
+    for (unsigned imm = 0; imm < 64; ++imm) {
+      const unsigned w = 0x13800001u | (sf << 31) | (n << 22) | (imm << 10);
+      const bool valid = sf == n && imm < (32u << sf);
+      assert((hex_arm64_classify_word(w) == HEX_ARM64_KIND_SHIFT) == valid);
+      assert(gp_write_reg_mask(w) == (valid ? 2u : 0u));
+      assert(hits(w) == (valid ? 0u : 1u));
+    }
+  }
+  for (uint32_t w : {0xd9408041u, 0xf8201c20u, 0x4cdf7020u, 0x4c9f7020u,
+                     0x9ac22001u, 0x9a020001u, 0xd53bd041u})
+    assert(hits(w) == 0);
+  for (uint32_t w : {0xd9408020u, 0xf8201420u, 0x4c407020u, 0xd503201fu, 0x3a800001u})
+    assert(hits(w) == 1);
+}
+
+// DEC-D2-002,005,006,007. All scalar precisions including the reserved type.
+static void test_fp_usage() {
+  using namespace hex::arm64;
+  for (unsigned type = 0; type < 4; ++type) {
+    const unsigned fp = type << 22;
+    for (unsigned base : {0x1f020c20u, 0x1f228c20u, 0x1f220c20u, 0x1f028c20u,
+                          0x1e220c20u, 0x1e226820u, 0x1e227820u}) {
+      const uint32_t word = base | fp;
+      const bool three = (word >> 24) == 0x1f;
+      const auto u = decode_reg_usage(word);
+      assert(u.fp_read == (type == 2 ? 0u : three ? 14u : 6u));
+      assert(u.fp_write == (type != 2 ? 1u : 0u));
+      assert(hex_arm64_classify_word(word) == (type == 2 ? HEX_ARM64_KIND_OTHER :
+          three ? HEX_ARM64_KIND_FMUL : base == 0x1e220c20 ? HEX_ARM64_KIND_CSEL : HEX_ARM64_KIND_FARITH));
+    }
+  }
+  assert(decode_reg_usage(0x1ee0c020u).fp_read == 2);
+  assert(decode_reg_usage(0x1ee22020u).fp_read == 6);
+  assert(decode_reg_usage(0x1eee1000u).fp_write == 1);
+  auto q = decode_reg_usage(0x3ca37840u);
+  assert(q.fp_read == 1 && q.gp_read == 12 && !q.fp_write && !q.gp_write);
+  assert(decode_reg_usage(0x3ce37840u).fp_write == 1);
+  assert(!decode_reg_usage(0x3ca33840u).fp_read);
+  for (unsigned op = 0; op < 4; ++op) {
+    const uint32_t w = 0x1c000080u | op << 30 | op;
+    HexArm64Decoded d{};
+    assert(hex_arm64_decode_word(w, 0x1000, &d) == HEX_OK);
+    assert(decode_reg_usage(w).fp_write == (op < 3 ? 1u << op : 0u));
+    if (op == 3) { assert(!d.has_memory && !d.has_target && !d.mn[0]); continue; }
+    assert(d.has_memory && d.memory.load && d.memory.vector && d.memory.base == 255);
+    assert(d.memory.size == (4u << op) && d.memory.disp == 16 && d.target == 0x1010);
+    assert(!strcmp(d.mn, "ldr") && d.ops[0] == "sdq"[op] && d.ops[1] == '0' + op);
+  }
+}
+
+// ARM64-MEM-001/002/004/006/007: independently enumerate all LSE
+// opcodes, widths, order bits and both ordinary and zero destinations.
+static void test_atomic_text() {
+  static_assert(sizeof(HexArm64MemAccess) == 48 && offsetof(HexArm64MemAccess, disp) == 40);
+  for (uint32_t opt : {2u, 3u, 6u, 7u}) {
+    HexArm64MemAccess m{};
+    assert(hex_arm64_memory_access(0xf8220820u | opt << 13, &m));
+    assert(m.indexed && m.option == opt && m.reg2 == 2);
+  }
+  for (uint32_t w : {0x087f0440u, 0x08200440u, 0x08217c02u, 0x08207c01u, 0xf8209041u}) {
+    HexArm64MemAccess m{};
+    assert(!hex_arm64_memory_access(w, &m));
+  }
+  for (unsigned load : {0u, 1u}) {
+    HexArm64MemAccess m{};
+    const uint32_t w = 0xc89f7c20u | load << 22;
+    assert(hex_arm64_memory_access(w, &m));
+    assert(m.atomic_op == (load ? HEX_ARM64_ATOMIC_LDLAR : HEX_ARM64_ATOMIC_STLLR));
+    assert(m.ordering == (load ? HEX_ARM64_ORDER_LIMITED_ACQUIRE : HEX_ARM64_ORDER_LIMITED_RELEASE));
+    assert(!m.acquire && !m.release);
+    assert(hex_arm64_memory_access(w | 0x8000, &m));
+    assert(m.atomic_op == (load ? HEX_ARM64_ATOMIC_ACQ_LOAD : HEX_ARM64_ATOMIC_REL_STORE));
+  }
+  const char* ops[] = {"add", "clr", "eor", "set", "smax", "smin", "umax", "umin", "swp"};
+  const char* order[] = {"", "l", "a", "al"};
+  for (unsigned op = 0; op < 9; ++op)
+    for (unsigned width = 0; width < 4; ++width)
+      for (unsigned ord = 0; ord < 4; ++ord)
+        for (unsigned rt : {1u, 31u}) {
+          const uint32_t w = 0x38200040u | op << 12 | width << 30 | ord << 22 | rt;
+          HexArm64Decoded d{};
+          assert(hex_arm64_decode_word(w, 0, &d) == HEX_OK);
+          assert(d.memory.acquire == (ord >= 2 && rt == 1) && d.memory.release == (ord & 1));
+          const bool alias = op != 8 && rt == 31 && ord < 2;
+          char name[16], operands[32];
+          snprintf(name, sizeof(name), "%s%s%s%s", op == 8 ? "" : alias ? "st" : "ld",
+                   ops[op], order[ord], width == 0 ? "b" : width == 1 ? "h" : "");
+          const char* dst = width == 3 ? (rt == 1 ? "x1, " : "xzr, ") : (rt == 1 ? "w1, " : "wzr, ");
+          snprintf(operands, sizeof(operands), "%c0, %s[x2]", width == 3 ? 'x' : 'w', alias ? "" : dst);
+          assert(!strcmp(d.mn, name) && !strcmp(d.ops, operands));
+        }
+}
+
+static void test_extended_text() {
+  const struct { uint32_t word; uint8_t kind; const char* name; const char* operands; } cases[] = {
+    {0xd69f03e0, HEX_ARM64_KIND_RET, "eret", ""},
+    {0xd65f0bf0, HEX_ARM64_KIND_RET, "retaasppc", "x16"},
+    {0xd65f0ff1, HEX_ARM64_KIND_RET, "retabsppc", "x17"},
+    {0xd503233f, HEX_ARM64_KIND_SYS, "paciasp", ""},
+    {0xd4000022, HEX_ARM64_KIND_SYS, "hvc", "#0x1"},
+    {0xd4000023, HEX_ARM64_KIND_SYS, "smc", "#0x1"},
+    {0xd4400020, HEX_ARM64_KIND_TRAP, "hlt", "#0x1"},
+    {0xd5034fdf, HEX_ARM64_KIND_SYS, "msr", "daifset, #0xf"},
+    {0xd53bd040, HEX_ARM64_KIND_SYS, "mrs", "x0, tpidr_el0"},
+    {0xd5192384, HEX_ARM64_KIND_SYS, "msr", "s3_1_c2_c3_4, x4"},
+    {0xd50f9643, HEX_ARM64_KIND_SYS, "sys", "#7, c9, c6, #2, x3"},
+    {0xd52a6525, HEX_ARM64_KIND_SYS, "sysl", "x5, #2, c6, c5, #1"},
+    {0xd503477f, HEX_ARM64_KIND_SYS, "msr", "svcrsmza, #0x1"},
+    {0xa540a020, HEX_ARM64_KIND_LOAD, "ld1w", "{z0.s}, p0/z, [x1]"},
+    {0xe540e020, HEX_ARM64_KIND_STORE, "st1w", "{z0.s}, p0, [x1]"},
+    {0x2598e3e0, HEX_ARM64_KIND_SIMD, "ptrue", "p0.s"},
+    {0xc00800ff, HEX_ARM64_KIND_SIMD, "zero", "{za}"},
+    {0x80832040, HEX_ARM64_KIND_SIMD, "fmopa", "za0.s, p0/m, p1/m, z2.s, z3.s"},
+    {0xdac01820, HEX_ARM64_KIND_ARITH, "ctz", "x0, x1"},
+    {0x91ca0020, HEX_ARM64_KIND_ARITH, "smin", "x0, x1, #-0x80"},
+    {0x1ac26c20, HEX_ARM64_KIND_ARITH, "umin", "w0, w1, w2"},
+    {0xc8df7c20, HEX_ARM64_KIND_ATOMIC, "ldlar", "x0, [x1]"},
+    {0xc89f7c20, HEX_ARM64_KIND_ATOMIC, "stllr", "x0, [x1]"},
+    {0x08207c42, HEX_ARM64_KIND_ATOMIC, "casp", "w0, w1, w2, w3, [x2]"},
+    {0xf8bfc020, HEX_ARM64_KIND_ATOMIC, "ldapr", "x0, [x1]"},
+    {0x19400020, HEX_ARM64_KIND_ATOMIC, "ldapurb", "w0, [x1]"},
+    {0x99800020, HEX_ARM64_KIND_ATOMIC, "ldapursw", "x0, [x1]"},
+    {0xd90ff020, HEX_ARM64_KIND_ATOMIC, "stlur", "x0, [x1, #0xff]"},
+    {0x5cffff01, HEX_ARM64_KIND_LITERAL, "ldr", "d1, #0xffe0"},
+  };
+  for (auto& ex : cases) {
+    HexArm64Decoded d{};
+    assert(hex_arm64_decode_word(ex.word, 0x10000, &d) == HEX_OK);
+    assert(d.kind == ex.kind && !strcmp(d.mn, ex.name) && !strcmp(d.ops, ex.operands));
+    assert(!d.cap && d.is_end == (d.kind == HEX_ARM64_KIND_RET || d.kind == HEX_ARM64_KIND_TRAP));
+  }
+  assert(hex_arm64_classify_word(0xd503201f) == HEX_ARM64_KIND_NOP);
+  assert(hex_arm64_classify_word(0xd4400021) == HEX_ARM64_KIND_OTHER);
+}
+
 int main() {
+  test_gp_clobbers();
+  test_fp_usage();
+  test_atomic_text();
+  test_extended_text();
   test_reserved_encodings_and_registers();
   test_real_elf_binaries_oracle_parity();
   test_capability_table_and_decompiler_gate();

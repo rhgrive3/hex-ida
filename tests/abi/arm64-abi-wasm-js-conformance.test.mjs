@@ -464,6 +464,101 @@ test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier
 test('source-built ARM64 ABI bridge preserves mixed register banks and structured aggregate returns', () => {
   const { exports: wasmExports } = compileStandaloneAbiWasmExports();
   const swiftClassifier = findWasmClassifierExport(wasmExports);
+  // ARM64-ABI-R1-001..004: a type name is not a partial keyword, and
+  // positive FP lane evidence does not require an explicit HFA hint.
+  for (const {target, plugin} of SUITES) {
+    for (const type of ['float_bits','double_word','VectorClock','StructOffset','InternalId']) {
+      const vector = {id:type,operation:'classifyArguments',input:{callPrototype:{args:[{type,bits:16}]}}};
+      const expected = executeJsClassifier(plugin, vector);
+      assert.equal(expected.arguments[0].reg, 'x0');
+      if (target === 'arm64-darwin') assert.equal(expected.arguments[0].extension, 'zero-extend-to-32');
+      assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
+    }
+    for (const [type, bits] of [['float_t', 32], ['double_t', 64], ['simd_float4', 128]]) {
+      const proto = {args:[{type, bits}], returnType:type, returnBits:bits, returnsValue:true};
+      for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+        const vector = {id:type,operation,input:
+          operation === 'classifyFunctionReturn' ? {functionPrototype:proto} : {callPrototype:proto}};
+        const expected = executeJsClassifier(plugin, vector);
+        assert.equal(expected.arguments?.[0].reg ?? expected.reg, 'v0');
+        assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
+      }
+    }
+    // PR #10198: even a complete SIMD keyword can be a struct tag.
+    const pair = {type:'struct vector', bits:128, bytes:16, alignment:8,
+      members:[0,8].map(byteOffset => ({type:'uint64_t', bits:64, bytes:8, alignment:8, byteOffset}))};
+    const proto = {...pair, args:[pair], returnType:pair.type, returnBits:128, returnsValue:true};
+    for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+      const vector = {id:'vector-tag', operation, input:
+        operation === 'classifyFunctionReturn' ? {functionPrototype:proto} : {callPrototype:proto}};
+      const expected = executeJsClassifier(plugin, vector);
+      assert.deepEqual(expected.arguments?.[0].regs ?? expected.regs, ['x0','x1']);
+      assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
+    }
+    for (const last of ['float','int',null]) {
+      const members = ['float','float',last].map((type, i) =>
+        ({...(type ? {type} : {}),bits:32,bytes:4,byteOffset:4*i,alignment:4}));
+      const shape = {type:'struct Point',members,bits:96,bytes:12,alignment:4,aggregate:true};
+      const proto = {...shape,args:[shape],returnType:shape.type,returnBits:96,returnsValue:true};
+      for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+        const vector = {id:'flat-typed',operation,input:
+          operation === 'classifyFunctionReturn' ? {functionPrototype:proto} : {callPrototype:proto}};
+        const expected = executeJsClassifier(plugin, vector);
+        assert.deepEqual(expected.arguments?.[0].regs ?? expected.regs, last === 'float' ? ['v0','v1','v2'] : ['x0','x1']);
+        assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), expected);
+      }
+    }
+  }
+  // PR #10198: signed aliases, explicit overrides, and unrelated identifiers.
+  const narrow = [
+    [{type:'int_least8_t',bits:8}, true], [{type:'int_least16_t',bits:16}, true],
+    [{type:'int_fast8_t',bits:8}, true], [{type:'int_fast16_t',bits:16}, true],
+    [{type:'const int_fast8_t',bits:8}, true], [{type:'short',bits:16}, true],
+    [{type:'signed char',bits:8}, true], [{type:'__int16',bits:16}, true],
+    [{type:'InternalId',bits:16}, false], [{type:'uint_least8_t',bits:8}, false],
+    [{type:'int_fast16_t_extra',bits:16}, false], [{type:'unsigned short int',bits:16}, false],
+    [{type:'int_least8_t',bits:8,signed:false}, false], [{type:'InternalId',bits:16,signed:true}, true],
+  ];
+  for (const [param, signed] of narrow) {
+    const vector = {id:param.type, operation:'classifyArguments', input:{callPrototype:{args:[param]}}};
+    const expected = executeJsClassifier(DARWIN_ARM64_ABI, vector);
+    assert.equal(expected.arguments[0].extension, signed ? 'sign-extend-to-32' : 'zero-extend-to-32', param.type);
+    assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin', vector), expected);
+  }
+  for (const [flags, regs] of [
+    [{swiftThrows:false,swift_throws:true}, ['x21']],
+    [{swiftAsync:false,swift_async:true}, ['x22']],
+    [{throws:false,swift_throws:true,async:false,swift_async:true}, ['x21','x22']],
+    [{swift_throws:'true',swift_async:1}, []],
+  ]) {
+    const vector = {id:'swift-snake-case', operation:'classifyArguments', input:{callPrototype:{args:[], ...flags}}};
+    const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+    assert.deepEqual(expected.srcs.map(src => src.reg), regs);
+    assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector), expected);
+  }
+  // B10-001: distinct Swift aliases are affirmative even when another key is false.
+  for (const flags of [{swiftThrows:false,throws:true}, {swiftAsync:false,async:true},
+      {swiftThrows:true,throws:false,swiftAsync:true,async:false}, {throws:false,async:false}]) {
+    const vector = { id:'swift-argument-aliases', operation:'classifyArguments',
+      input:{callPrototype:{args:[{type:'int',bits:32}], ...flags}} };
+    const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+    const actual = executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector);
+    assert.deepEqual(actual, expected);
+  }
+  // B10-003/004: exactly one JSON value, targeting a supported ABI.
+  const rawPayload = target => JSON.stringify({target,operation:'classifyArguments',input:{callPrototype:{args:[]}}});
+  const readPayload = text => executeWasmClassifierText(wasmExports, swiftClassifier, text, 'ABI payload');
+  const valid = rawPayload('arm64-aapcs64');
+  for (const tail of ['junk', '{}', '\0', ' 42']) assert.equal(readPayload(valid + tail), null);
+  for (const target of ['x86_64', 'arm64-unknown', '']) assert.equal(readPayload(rawPayload(target)), null);
+  assert.ok(readPayload(valid + ' \t\r\n'));
+  // B10-005: an explicitly void prototype takes precedence over an outer true.
+  for (const {target, plugin} of SUITES) {
+    const vector = {id:'explicit-void-prototype',operation:'classifyFunctionReturn',
+      input:{returnsValue:true,functionPrototype:{returnsValue:false,returnType:'int',returnBits:32}}};
+    assert.equal(executeJsClassifier(plugin, vector), null);
+    assert.equal(executeWasmClassifier(wasmExports, swiftClassifier, target, vector), null);
+  }
   // AUDIT-R2-D-01: pointer-like tags cannot overrule explicit by-value
   // metadata at the real source-built WASM bridge boundary.
   for (const { target, plugin } of SUITES) {

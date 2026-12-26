@@ -539,6 +539,26 @@ static void test_validator_fail_closed_and_void_return() {
     assert(!vr.ok);
     assert(vr.void_return_value_count == 1u);
   }
+
+  // B6-004: the validator's depth limit is a rejection, never success.
+  for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+    hex::Arena arena;
+    arena.init_fixed(g_val_arena, sizeof(g_val_arena));
+    CAstBuilder b(&arena);
+    IrCBackendResult res{};
+    res.func_ast.ret_type = CType::void_t();
+    CStmt*& body = res.func_ast.body;
+    body = b.make_return(b.make_const_int(42));
+    for (unsigned i = 0u; i < 130u; ++i) body = b.make_block(&body, 1u);
+    const auto deep = validate_ir_v2_c_output(res, intent);
+    assert(!deep.ok && deep.incomplete_ast);
+    body = b.make_while(b.make_const_int(1), b.make_block(nullptr, 0u));
+    const auto spin = validate_ir_v2_c_output(res, intent);
+    assert(spin.ok && spin.empty_loop_body_count == 1u);
+    body->body = nullptr;
+    const auto missing = validate_ir_v2_c_output(res, intent);
+    assert(!missing.ok && missing.incomplete_ast);
+  }
 }
 
 
