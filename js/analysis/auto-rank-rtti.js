@@ -7,7 +7,7 @@ import { rankDictionary } from '../rank.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { encodeVendor } from './auto-rank-run.js';
 import { goalFlags } from './auto-rank-score.js';
-import { hasAutoRttiMethods, visitAutoRttiMethods, autoRttiPrimaryOwner } from './cxx/stripped-rtti-resolver.js';
+import { hasAutoRttiMethods, visitAutoRttiMethods } from './cxx/stripped-rtti-resolver.js';
 
 // Automatic RTTI rows keep the token and vocabulary pass in one engine.
 // The public free-query scorer still accepts its independent callback API.
@@ -81,19 +81,18 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
   const byFunction = cxx.byFunction instanceof Map ? cxx.byFunction : null;
   const extra = new Set();
   const methods = [];
-  function add(cls,group,addr,index,method=undefined) {
-    const owner = byFunction ? autoRttiPrimaryOwner(byFunction,addr) : undefined;
+  function add(cls,group,addr,index,owner,method=undefined) {
     if (owner && !column.owners.has(owner)) extra.add(owner);
     const slotIndex = Number.isInteger(method?.slotIndex) ? method.slotIndex : index;
     methods.push({addr, group, className:cls.className, specificity:classes[group].specificity,
       slotIndex, owner, tiny:tiny instanceof Map && tiny.has(addr),
       fnSize:null, calleeCount:0, count:0});
   }
-  visitAutoRttiMethods(cxx, classes, add, (cls,group) => {
+  visitAutoRttiMethods(cxx, classes, byFunction, tiny, add, (cls,group) => {
     for (const [mi,method] of cls.methods.entries()) {
       const addr = toAddress(typeof method === 'object' ? method?.fnVa ?? method?.addr ?? method?.va : method);
       if (addr == null) continue;
-      add(cls,group,addr,mi,method);
+      add(cls,group,addr,mi,byFunction?.get(addr)?.primaryOwner,method);
     }
   });
   const n = methods.length;

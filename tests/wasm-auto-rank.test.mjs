@@ -999,6 +999,24 @@ test('REG-RTTI-RANK-SLOTS projects only selected methods and honors public edits
   assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+1);
   assert.equal(cls._methodsCache,null,'slot projection must leave public vtables lazy');
   const a=imageBase+0x2010n;
+  // .entries() retains the current row even if a provider removes it,
+  // and observes edits to later rows in the same public array.
+  for (const hook of ['get','has','primaryOwner']) {
+    const fresh=resolveStrippedCxxRtti({...opts,autoWasm:true});
+    const goals=prepareRttiGoals(fresh,GOALS,null,null,null,{autoWasm:true});
+    const byAddress=new Map();
+    const edit=addr=>{
+      if (addr!==a) return;
+      const live=fresh.classes[0].methods;
+      live.shift();
+      live[1].fnVa=123n;
+    };
+    if (hook==='get') fresh.byFunction.get=edit;
+    if (hook==='has') byAddress.has=edit;
+    if (hook==='primaryOwner') fresh.byFunction.set(a,{get primaryOwner(){edit(a);return null;}});
+    const rows=collectCxxRttiGoalSeeds(goal,{cxxRtti:fresh,rttiGoals:goals,tinyFunctions:{byAddress}});
+    assert.deepEqual(rows.map(m=>[m.addr,m.slotIndex]),[[a,0],[123n,2],[imageBase+0x2030n,0]],hook);
+  }
   cxxRtti.byFunction.set(a,{primaryOwner:'OpaqueBox'});
   assert.deepEqual(collect(),expected.slice(1));
   cxxRtti.byFunction.delete(a);

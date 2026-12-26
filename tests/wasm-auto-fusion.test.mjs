@@ -506,3 +506,38 @@ test('REG-AUTO-PRESET-FUSION: reject truncated and oversized field packets, incl
     }
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-FIELD-PACKED: compact verification plans and decisions preserve every field flag',()=>{
+  const ex=getHexEngineExports(), size=8*(52+13*3), ptr=ex.hex_engine_scratch_alloc(size);
+  try {
+    const d=new Float64Array(ex.memory.buffer,ptr,size/8);
+    function plan(compact,decision,bits) {
+      const stride=compact?6:13;
+      d.fill(0);
+      d[8]=-1;
+      for(let i=0;i<3;++i) {
+        const flags=(bits+7*i)&63, at=52+stride*i;
+        const [verified,physical,known,checked,offset,scope]=[0,1,2,3,4,5].map(k=>(flags>>k)&1);
+        const odds=[6-i,7+i,1+i];
+        d.set(compact ? [flags,...odds,0.5,1]
+          : [verified,physical,0,0,...odds,known,checked,offset,scope,0.5,1],at);
+      }
+      assert.equal(ex.hex_auto_fusion(ptr,8*(52+3*stride),compact?26+decision:decision?20:5,3,0),0);
+      return d.slice(0,decision?21:5);
+    }
+    for(let i=0;i<64;++i) for(const final of [0,1]) {
+      assert.deepEqual(plan(true,final,i),plan(false,final,i));
+    }
+    for(const cmd of [26,27]) {
+      d.fill(0);
+      for(const f of [64,-1,0.5,NaN]) {
+        d[52]=f;
+        assert.notEqual(ex.hex_auto_fusion(ptr,8*58,cmd,1,0),0);
+      }
+      d[52]=0;
+      for(const [words,n,m] of [[57,1,0],[58,1,1],[58,0,0],[58,4097,0]]) {
+        assert.notEqual(ex.hex_auto_fusion(ptr,words*8,cmd,n,m),0);
+      }
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

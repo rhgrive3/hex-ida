@@ -102,6 +102,13 @@ with `AUTO_WASM_REQUIRED`.
   Command 25 emits 20 summary values and the fusion record for each selected
   row. The limit applies after global ordering, including ties across packets.
 
+- `hex_auto_fusion` commands 26 and 27 retain the 52-f64 header and
+  outputs of commands 5 and 20. Each of 1–4096 rows has six f64 values.
+  The first is a six-bit mask for verified evidence, missing physical
+  offset, verified candidate, checked, null offset and peripheral scope
+  (low bit first). Log odds, raw log odds, name contribution, corroboration
+  scale and verification contribution follow. The m argument is zero.
+
 The automatic worker receives a private instruction window with one u32 word
 and two display strings per row. The sender retains the disassembly chunks.
 Only dedicated buffers may be transferred. Manual analysis keeps its original
