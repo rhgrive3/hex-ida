@@ -841,7 +841,7 @@ html.ai-docked .nt-ins-facts { display: none; }
    window stays, in grey (unemphasizedSelectedContentBackgroundColor). Arriving
    on a screen, the content has the keyboard; tabbing into the source list, a
    field or the assistant hands the colour over. */
-:root:has(:is(.ui-bottom-nav, .ui-function-list, .ui-product-chrome, .addrbar, .ui-tab-rail, .ai-panel) :focus-visible) :is(.viewport, .nt-split) { --nt-select: var(--nt-rest); --nt-select-text: var(--nt-label); }
+:root:has(:is(.ui-bottom-nav, .ui-function-list, .ui-product-chrome, .addrbar, .ui-tab-rail, .ai-panel) :focus-visible) :is(.viewport, .nt-split, .nt-list-pane) { --nt-select: var(--nt-rest); --nt-select-text: var(--nt-label); }
 .app :is(.ui-nav-item, .ui-tab, .ui-function-list-row, .ui-list-row):focus-visible { outline-offset: -2px; }
 @media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
   .app .ui-nav-item:focus-visible, .app .ui-nav-item[aria-current="page"]:focus-visible,
@@ -863,3 +863,119 @@ html.ai-docked .nt-ins-facts { display: none; }
 :root .app[data-words="4"] .mode-hex .c-ascii .byte-ctrl.byte-ctrl::after { background: var(--px-ctrl); }
 :root .app[data-words="4"] .mode-hex .c-ascii .byte-text.byte-text::after { background: var(--px-text); }
 :root .app[data-words="4"] .mode-hex .c-ascii .byte-ff.byte-ff::after { background: var(--px-ff); }
+
+/* ── the screens around the code ──────────────────────────────────────────
+   Three arrangements a Mac app would use, none of them boxes on an empty page:
+   a form (names on the left, what they set beside them), a list with the
+   chosen text next to it, and content with an information column. */
+.nt-wide-only { display: none; }
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .nt-wide-only { display: block; } .nt-phone-only { display: none !important; }
+  .app { --nt-page: calc(var(--ui-visual-height) - 52px); --nt-info: 288px; --nt-name: 210px; --nt-row: 30px; }
+  .app .ui-route-host > .ui-screen:is([data-screen="investigate"], [data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) { padding: 0; }
+  .app .ui-screen:is([data-screen="investigate"], [data-screen="settings"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"]) > .ui-screen-body { max-width: none; }
+
+  /* lists lie on the window itself */
+  :root .app .ui-screen:is([data-screen="investigate"], [data-screen="help"], [data-screen="learn"], [data-screen="advanced"], [data-screen="settings"]) .ui-screen-body :is(.ui-list, .ui-faq, .ui-shortcuts, .ui-card-body, .ui-mission-steps, .ui-goal-suggestions) { border-radius: 0; background: transparent; box-shadow: none; overflow: visible; }
+
+  /* a form */
+  .app .ui-screen[data-screen="advanced"] > .ui-screen-body:not(:has(> .ui-state)) { display: grid; grid-template-columns: var(--nt-name) minmax(0, 1fr); padding: 0 28px 28px; }
+  .app .ui-screen[data-screen="advanced"] .ui-screen-body > .ui-section-heading { grid-column: 1; align-items: start; padding: 23px 20px 0 0; }
+  .app .ui-screen[data-screen="advanced"] .ui-screen-body > .ui-list { grid-column: 2; padding: 14px 0; }
+  .app .ui-screen[data-screen="advanced"] .ui-screen-body > :is(.ui-section-heading, .ui-list):not(:first-child, :nth-child(2)) { border-top: 1px solid var(--nt-hair); }
+  .app .ui-screen[data-screen="advanced"] .ui-reset-file { grid-column: 2; justify-self: start; margin: 4px 0 0 10px; }
+  .app .ui-screen[data-screen="advanced"] .ui-list > * + .ui-list-row::before { content: none; }
+  .app .ui-screen[data-screen="advanced"] .ui-list-row { min-height: 34px; padding: 4px 10px; border-radius: 6px; }
+  .app .ui-screen[data-screen="advanced"] .ui-list-row .ui-list-row-main { display: flex; align-items: baseline; gap: 12px; }
+
+  .app .ui-screen[data-screen="settings"] > .ui-screen-body { padding: 0 28px 28px; }
+  :root .app .ui-screen[data-screen="settings"] .ui-screen-body .ui-card { display: grid; grid-template-columns: var(--nt-name) minmax(0, 1fr); margin: 0; padding: 18px 0; }
+  .app .ui-screen[data-screen="settings"] .ui-card + .ui-card { border-top: 1px solid var(--nt-hair); }
+  :root .app .ui-screen[data-screen="settings"] .ui-screen-body .ui-card > .ui-card-title { padding: 7px 20px 0 0; }
+  .app .ui-screen[data-screen="settings"] .ui-card-body > * + *::before { content: none; }
+  :root .app .ui-screen[data-screen="settings"] :is(.ui-setting-row, .ui-choice-row, .ui-list-row, .ui-actions) { min-height: 34px; padding: 4px 0; }
+  .app .ui-screen[data-screen="settings"] :is(.ui-setting-row, .ui-choice-row) { display: grid; grid-template-columns: 170px minmax(0, 1fr); justify-items: start; align-items: center; gap: 0 18px; text-align: left; }
+  .app .ui-screen[data-screen="settings"] .ui-list-row:not(.ui-choice-row) { justify-content: flex-start; gap: 28px; } .app .ui-screen[data-screen="settings"] .ui-list-row:not(.ui-choice-row) .ui-list-row-main { flex: none; min-width: 160px; } .app .ui-screen[data-screen="settings"] .ui-actions { margin: 0; }
+  :root .app .ui-screen[data-screen="settings"] .ui-screen-body .ui-card .ui-actions { margin: 0; padding-inline: 0; } :root .app .ui-screen[data-screen="settings"] .ui-actions > button { margin-inline: 0; }
+  .app .ui-screen[data-screen="settings"] .ui-choice-row > .ui-choice-mark { order: 1; margin: 0; }
+
+  /* a list and what was chosen in it */
+  .app .nt-reader { display: grid; grid-template-columns: 340px minmax(0, 1fr); height: var(--nt-page); }
+  .nt-reader > div { min-height: 0; overflow: auto; }
+  .app .nt-list-pane { padding: 10px; border-right: 1px solid var(--nt-line); }
+  :root .app .ui-screen .nt-list-pane .ui-list .ui-list-row { min-height: 46px; padding: 5px 10px; border-radius: 6px; }
+  :root .app .nt-list-pane .ui-list > * + .ui-list-row::before { left: 42px; right: 10px; }
+  .app .nt-list-pane .ui-chevron { display: none; } .app .nt-list-pane .ui-list-row-subtitle { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app .nt-text-pane .ui-glossary-short { margin: 14px 0; font-size: 15px; color: var(--nt-label); } .app .nt-text-pane .ui-learn-paragraph { font-size: 14px; line-height: 1.8; }
+  :root .app .nt-list-pane .ui-list-row[aria-current="page"], :root .app .nt-list-pane:has(+ .nt-text-pane):not(:has([aria-current="page"])) .ui-list-row[aria-current="step"] { background: var(--nt-select); }
+  :root .app .nt-list-pane .ui-list-row:is([aria-current="page"], [aria-current="step"]) :is(strong, span) { color: var(--nt-select-text); }
+  :root .app .nt-list-pane .ui-list-row:is([aria-current="page"], [aria-current="step"]) .ui-lesson-number { background: rgb(255 255 255 / .22); }
+  :root .app .nt-list-pane .ui-list > :is([aria-current="page"], [aria-current="step"])::before, :root .app .nt-list-pane .ui-list > :is([aria-current="page"], [aria-current="step"]) + .ui-list-row::before { opacity: 0; }
+  .app .nt-list-pane .ui-learn-progress { margin: 0 0 8px; } .app .nt-list-pane .ui-learn-progress .ui-actions > .ui-primary-action { display: none; }
+  .app .nt-list-pane .ui-learning-nav { margin: 0 0 8px; } .app .nt-list-pane .ui-search-field { width: 100%; margin: 0; }
+  .nt-list-head { position: sticky; top: -10px; z-index: 2; margin: -10px -10px 0; padding: 10px; background: var(--nt-window); } .nt-list-pane:has(> .nt-list-head) { scroll-padding-top: 90px; }
+  .app .nt-text-pane { padding: 26px 40px 40px; }
+  .app .nt-text-pane > * { max-width: 680px; }
+  .nt-text-title span { display: block; margin-bottom: 4px; font-size: 13px; color: var(--nt-label-2); } .nt-text-title strong { display: block; margin-bottom: 18px; font-size: 22px; line-height: 1.35; }
+  .app .nt-text-pane .ui-learning-nav { float: right; margin: 0 0 8px 16px; } .app .nt-text-pane .ui-learning-doc ~ .ui-learning-nav { float: none; margin: 28px 0 0; }
+  :root .app .nt-text-pane .ui-learning-doc { padding: 0; border: 0; background: transparent; font-size: 14px; line-height: 1.8; }
+  :root .app .nt-text-pane .ui-card > .ui-card-title { padding: 0 0 4px; font-size: 22px; }
+
+  /* help: questions on the left, every key on the right */
+  .app .ui-screen[data-screen="help"] > .ui-screen-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto auto auto 1fr; min-height: var(--nt-page); }
+  .app .ui-screen[data-screen="help"] .ui-screen-body > :not(.ui-shortcuts-card) { grid-column: 1; margin-inline: 28px; }
+  :root .app .ui-screen[data-screen="help"] .ui-screen-body > .ui-section-heading { padding: 22px 0 4px; }
+  :root .app .ui-screen[data-screen="help"] .ui-screen-body > .ui-shortcuts-card.ui-card { grid-area: 1 / 2 / 5 / 3; margin: 0 !important; padding: 22px 28px; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
+  .app .ui-screen[data-screen="help"] :is(.ui-list-row, .ui-faq-item > summary, .ui-shortcut) { padding-inline: 0; } .app .ui-screen[data-screen="help"] .ui-help-answer { padding-inline: 0; font-size: 13px; }
+  .app .ui-screen[data-screen="help"] .ui-screen-body > .ui-faq { align-self: start; } .app .ui-screen[data-screen="help"] .ui-shortcut { min-height: 32px; }
+  :root .app .ui-screen[data-screen="help"] :is(.ui-list > * + .ui-list-row, .ui-faq-item + .ui-faq-item > summary, .ui-shortcut + .ui-shortcut)::before { left: 0; right: 0; }
+
+  /* content with an information column */
+  .app .ui-screen[data-screen="investigate"] > .ui-screen-body:has(> .ui-mission-card) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); grid-template-rows: auto auto 1fr; min-height: var(--nt-page); }
+  .app .ui-screen[data-screen="investigate"] .ui-screen-body:has(> .ui-mission-card) > * { grid-column: 1; margin-inline: 28px; }
+  :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-investigate-hero.ui-card { margin: 24px 28px 8px; }
+  :root .app .ui-screen[data-screen="investigate"] .ui-screen-body > .ui-mission-card.ui-card { grid-area: 1 / 2 / 9 / 3; margin: 0; padding: 24px 18px; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
+  .app .ui-mission-step { padding: 4px 2px; } :root .app .ui-mission-step + .ui-mission-step::before { left: 34px; right: 0; }
+  :root .app .ui-investigate-hero .ui-goal-suggestions { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); column-gap: 24px; margin-bottom: 10px; }
+  :root .app .ui-goal-suggestions > .ui-suggestion { padding: 6px 2px; } :root .app .ui-goal-suggestions > .ui-suggestion::before { content: ""; top: auto; bottom: 0; left: 0; right: 0; }
+  .app .ui-investigate-hero .ui-section-heading { padding: 22px 2px 4px; }
+
+  /* before the first analysis: what the file is, beside the way to start */
+  .app .ui-screen[data-screen="results"] .ui-screen-body > *:has(> .auto-index:not([hidden])), .app .ui-screen[data-screen="results"] .ui-screen-body:has(> .auto-index:not([hidden])) { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); min-height: var(--nt-page); padding: 0; }
+  .app .ui-screen[data-screen="results"] .auto-index:not([hidden]) { grid-area: 1 / 2; margin: 0; padding: 24px 18px !important; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
+  .app .ui-screen[data-screen="results"] :has(> .auto-index) > .ui-state { grid-area: 1 / 1; margin: auto; }
+
+  /* a function: who it calls as a table, what it is in the column */
+  .app .ui-screen[data-screen="function"] .ui-workspace-content { --nt-tab-page: calc(var(--nt-page) - 40px); }
+  :root .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-overview-grid { max-width: none; min-height: var(--nt-tab-page); padding: 0; gap: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-info); grid-auto-rows: max-content; align-content: start; }
+  :root .app .ui-screen[data-screen="function"] .ui-overview-grid.ui-card-grid:has(> .ui-facts) > .ui-card.ui-card { grid-column: 1; margin: 0; padding: 18px 24px 4px; }
+  :root .app .ui-screen[data-screen="function"] .ui-overview-grid.ui-card-grid > .ui-facts.ui-card.ui-card { grid-area: 1 / 2 / 9 / 3; min-height: var(--nt-tab-page); padding: 18px; border-left: 1px solid var(--nt-line); background: var(--nt-pane); }
+  :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-card > .ui-card-body { border-radius: 0; background: transparent !important; box-shadow: none !important; }
+  .app .ui-overview-grid .ui-facts .ui-list-row { gap: 14px; } .app .ui-overview-grid .ui-facts .ui-list-row-tail { flex: 1; justify-content: flex-end; text-align: right; } .app .ui-overview-grid .ui-facts .evidence-badge { white-space: normal; text-align: right; color: var(--nt-label); }
+  :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-facts :is(.ui-list-row, details, summary) { padding-inline: 0; } :root .app .ui-screen[data-screen="function"] .ui-overview-grid .ui-list-row + .ui-list-row::before { left: 0; right: 0; }
+  :root .app .ui-screen[data-screen="function"] .ui-related .ui-list-row { min-height: var(--index-row-h); padding: 0 8px; border-radius: 5px; }
+  :root .app .ui-screen[data-screen="function"] .ui-related .ui-list-row + .ui-list-row::before { content: none; }
+  .app .ui-related .ui-card-body > .ui-list-row:nth-child(even) { background: var(--nt-stripe); } .app .ui-related .ui-list-row:hover { background: var(--nt-fill-2) !important; }
+  .app .ui-related .ui-list-row .ui-list-row-main { display: grid; grid-template-columns: minmax(0, 1fr) 150px; align-items: center; } .app .ui-related .ui-list-row .ui-chevron { display: none; }
+  .app .ui-related .ui-list-row :is(.ui-list-row-title, .ui-list-row-subtitle) { font: 400 12px var(--ui-mono); }
+
+  /* running it: one line of the form for each way */
+  :root .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-runtime-grid { display: block; max-width: none; padding: 0 24px 24px; }
+  :root .app .ui-screen[data-screen="function"] .ui-runtime-grid > .ui-card { display: grid; grid-template: auto auto / var(--nt-name) minmax(0, 1fr); gap: 0; padding: 20px 0; }
+  .app .ui-runtime-grid > .ui-card + .ui-card { border-top: 1px solid var(--nt-hair); }
+  :root .app .ui-screen[data-screen="function"] .ui-runtime-grid .ui-card-title { grid-area: 1 / 1 / 3 / 2; padding: 0 20px 0 0; } :root .app .ui-screen[data-screen="function"] .ui-runtime-grid .ui-card-subtitle { grid-area: 1 / 2; margin: 0 0 12px; font-size: 13px; } .app .ui-runtime-grid .ui-card-body { grid-area: 2 / 2; }
+
+  /* nothing to show: always the middle of the content */
+  :root .app .ui-screen .ui-screen-body > .ui-state:is(:only-child, :has(+ .ui-recent-delta-host:empty)), :root .app .ui-explorer-content > .ui-state:only-child { min-height: calc(var(--nt-page) * .86); margin: 0 auto; }
+  :root .app .ui-screen[data-screen="function"] .ui-workspace-content > .ui-state:only-child { min-height: calc(var(--nt-page) * .8); }
+}
+@media (min-width: 1000px) and (pointer: coarse), (min-width: 744px) and (min-height: 500px) and (pointer: coarse) {
+  :root .app .ui-screen:is([data-screen="settings"], [data-screen="advanced"]) :is(.ui-setting-row, .ui-choice-row, .ui-list-row) { min-height: 48px; }
+  :root .app .ui-screen[data-screen="settings"] .ui-card > .ui-card-title { padding-top: 14px; } .app .ui-screen[data-screen="advanced"] .ui-screen-body > .ui-section-heading { padding-top: 28px; }
+}
+/* a tablet held upright keeps the list, and puts the column below or on top */
+@media (min-width: 744px) and (max-width: 999.98px) and (min-height: 500px) {
+  .app { --nt-name: 120px; --nt-info: 220px; } :root .app .ui-investigate-hero .ui-goal-suggestions.ui-purpose-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .app .nt-reader { grid-template-columns: 236px minmax(0, 1fr); } .app .nt-text-pane { padding: 22px 24px 32px; }
+  .app .ui-screen[data-screen="help"] > .ui-screen-body { display: block; padding-bottom: 28px; } :root .app .ui-screen[data-screen="help"] .ui-screen-body > .ui-shortcuts-card.ui-card { padding: 22px 0 0; margin: 0 28px !important; border: 0; background: transparent; }
+}

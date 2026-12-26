@@ -478,8 +478,10 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       // Read only the relationships already indexed for this binary.
       const range = app.program?.functionRange?.(address);
       if (range) {
-        const callers = app.program.callersOf?.(address, 4) || [];
-        const callees = app.program.calleesOf?.(range.start, range.end, 4) || [];
+        // A wide window has the height for a table; a phone gets the first few.
+        const most = globalThis.matchMedia?.(WIDE_WINDOW)?.matches ? 24 : 4;
+        const callers = app.program.callersOf?.(address, most) || [];
+        const callees = app.program.calleesOf?.(range.start, range.end, most) || [];
         for (const [label, entries] of [[text('呼び出し元', 'Callers'), callers], [text('呼び出し先', 'Callees'), callees]]) {
           const linked = entries.filter(entry => entry.addr != null);
           if (!linked.length) continue;

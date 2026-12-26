@@ -295,6 +295,40 @@ function chapterBlock(app, router, block) {
   }
 }
 
+/*
+ * The chapters, and beside them in a wide window the one being read. On a
+ * phone the list and a chapter are two screens (css/native.css shows one).
+ */
+function chapterList(router, progress, { next = -1, open = null } = {}) {
+  const rows = list();
+  CHAPTERS.forEach((chapter, index) => {
+    const row = listRow({
+      title: chapter.title,
+      subtitle: chapter.subtitle,
+      onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id)),
+    });
+    const number = h('span', 'ui-lesson-number', progress[chapter.id] ? '✓' : String(index + 1));
+    if (progress[chapter.id]) number.setAttribute('aria-label', pick('読了', 'Complete'));
+    if (chapter === open) row.setAttribute('aria-current', 'page');
+    else if (index === next) row.setAttribute('aria-current', 'step');
+    row.prepend(number);
+    rows.append(row);
+  });
+  return rows;
+}
+
+/** One part of a list-and-content screen. `side` hides it on a phone. */
+function pane(cls, side = false) { return h('div', cls + (side ? ' nt-wide-only' : '')); }
+
+function chapterText(app, router, chapter) {
+  const doc = h('article', 'ui-learning-doc');
+  for (const block of chapter.blocks || []) {
+    const node = chapterBlock(app, router, block);
+    if (node) doc.append(node);
+  }
+  return doc;
+}
+
 function renderChapter(app, router, chapter) {
   const index = CHAPTERS.indexOf(chapter);
   const s = screen(chapter.title, {
@@ -314,14 +348,18 @@ function renderChapter(app, router, chapter) {
       router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id) + '&v=' + Date.now(), { replace: true });
     },
   }));
-  s.body.append(navTop);
-
-  const doc = h('article', 'ui-learning-doc');
-  for (const block of chapter.blocks || []) {
-    const node = chapterBlock(app, router, block);
-    if (node) doc.append(node);
-  }
-  s.body.append(doc);
+  navTop.firstElementChild.classList.add('nt-phone-only');
+  const side = pane('nt-list-pane', true);
+  const toGlossary = h('div', 'ui-learning-nav');
+  toGlossary.append(uiButton(pick('用語集を開く', 'Open glossary'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn?mode=glossary') }));
+  side.append(toGlossary, chapterList(router, progress, { open: chapter }));
+  const text = pane('nt-text-pane');
+  const heading = pane('nt-text-title', true);
+  heading.setAttribute('aria-hidden', 'true'); // the screen's own heading says it
+  heading.append(h('span', null, pick(`第${index + 1}章`, `Chapter ${index + 1}`)), h('strong', null, chapter.title));
+  s.body.classList.add('nt-reader');
+  s.body.append(side, text);
+  text.append(navTop, heading, chapterText(app, router, chapter));
 
   const nav = h('div', 'ui-learning-nav');
   if (index > 0) nav.append(uiButton(pick('← 前の章', '← Previous'), {
@@ -334,18 +372,20 @@ function renderChapter(app, router, chapter) {
       router.navigate('/learn?chapter=' + encodeURIComponent(CHAPTERS[index + 1].id));
     },
   }));
-  s.body.append(nav);
+  text.append(nav);
   return { root: s.root };
 }
 
-function renderGlossary(router, selectedTerm) {
+function renderGlossary(router, selectedTerm, query = '') {
   const entry = selectedTerm && Object.hasOwn(GLOSSARY, selectedTerm) ? GLOSSARY[selectedTerm] : null;
   const s = screen(pick('用語集', 'Glossary'), {
     id: 'learn',
   });
   const top = h('div', 'ui-learning-nav');
   top.append(uiButton(pick('← 学習コース', '← Learning'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn') }));
-  s.body.append(top);
+  s.body.classList.add('nt-reader');
+  const side = pane('nt-list-pane', !!entry);
+  const text = pane('nt-text-pane', !entry);
 
   if (entry) {
     const term = card(entry.term, { subtitle: entry.read && entry.read !== entry.term ? entry.read : '' });
@@ -360,14 +400,14 @@ function renderGlossary(router, selectedTerm) {
       }
       term.body.append(related);
     }
-    s.body.append(term.root);
-    return { root: s.root };
-  }
+    text.append(term.root);
+  } else text.append(emptyState(pick('用語を選んでください', 'Choose a term')));
 
   const field = h('input', 'ui-search-field');
   field.type = 'search';
   field.placeholder = pick('用語を検索', 'Search terms');
   field.autocomplete = 'off'; field.autocapitalize = 'off'; field.spellcheck = false;
+  field.value = query;
   const results = list();
   const render = () => {
     results.replaceChildren();
@@ -379,19 +419,40 @@ function renderGlossary(router, selectedTerm) {
     for (const id of ids) {
       const item = Object.hasOwn(GLOSSARY, id) ? GLOSSARY[id] : null;
       if (!item) continue;
-      results.append(listRow({ title: item.term, subtitle: item.short, onClick: () => router.navigate('/learn?term=' + encodeURIComponent(id)) }));
+      const row = listRow({ title: item.term, subtitle: item.short, onClick: () => {
+        const words = field.value.trim();
+        router.navigate('/learn?term=' + encodeURIComponent(id) + (words ? '&q=' + encodeURIComponent(words) : ''));
+      } });
+      if (item === entry) row.setAttribute('aria-current', 'page');
+      results.append(row);
     }
   };
   const { cancel: cancelSearch } = bindIndexSearch(field, render, 80);
   field.setAttribute('aria-label', field.placeholder);
-  s.body.append(field, results);
+  const head = h('div', 'nt-list-head');
+  head.append(top, field);
+  side.append(head, results);
+  if (entry) {
+    // On a phone the way back stands above the term, as before.
+    const back = h('div', 'ui-learning-nav nt-phone-only');
+    back.append(uiButton(pick('← 学習コース', '← Learning'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn') }));
+    text.prepend(back);
+  }
+  s.body.append(side, text);
   render();
+  if (entry) {
+    requestAnimationFrame?.(() => {
+      const current = results.querySelector?.('[aria-current="page"]');
+      if (current?.isConnected) side.scrollTop = Math.max(0, current.offsetTop - side.clientHeight / 2);
+    });
+    return { root: s.root, dispose: cancelSearch };
+  }
   return { root: s.root, focus: () => field.focus(), dispose: cancelSearch };
 }
 
 function renderLearn(app, router, route) {
   const term = route?.query?.get('term');
-  if (term) return renderGlossary(router, term);
+  if (term) return renderGlossary(router, term, route.query.get('q') || '');
   if (route?.query?.get('mode') === 'glossary') return renderGlossary(router, null);
   const chapterId = route?.query?.get('chapter');
   const chapter = chapterId ? chapterById(chapterId) : null;
@@ -420,22 +481,15 @@ function renderLearn(app, router, route) {
     cls: 'ui-secondary-action ui-reset-progress', onClick: () => { saveProgress({}); router.navigate('/learn?reset=' + Date.now(), { replace: true }); },
   }));
   progressCard.body.append(progressActions);
-  s.body.append(progressCard.root);
-
-  const rows = list();
-  CHAPTERS.forEach((chapter, index) => {
-    const row = listRow({
-      title: chapter.title,
-      subtitle: chapter.subtitle,
-      onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id)),
-    });
-    const number = h('span', 'ui-lesson-number', progress[chapter.id] ? '✓' : String(index + 1));
-    if (progress[chapter.id]) number.setAttribute('aria-label', pick('読了', 'Complete'));
-    if (index === next) row.setAttribute('aria-current', 'step');
-    row.prepend(number);
-    rows.append(row);
-  });
-  s.body.append(rows);
+  const side = pane('nt-list-pane');
+  side.append(progressCard.root, chapterList(router, progress, { next, open: null }));
+  const text = pane('nt-text-pane', true);
+  const shown = CHAPTERS[next >= 0 ? next : 0];
+  const heading = pane('nt-text-title');
+  heading.append(h('span', null, pick(`第${CHAPTERS.indexOf(shown) + 1}章`, `Chapter ${CHAPTERS.indexOf(shown) + 1}`)), h('strong', null, shown.title));
+  text.append(heading, chapterText(app, router, shown));
+  s.body.classList.add('nt-reader');
+  s.body.append(side, text);
   return { root: s.root };
 }
 
