@@ -683,23 +683,39 @@ function evidenceLists(map, api = false, hints = false) {
 // (10 and 10n are ordered alike but never the same SymbolIndex key).
 function arraySymbolNames(funcs, addrs, names, renames, limit, visit) {
   const m = Math.min(funcs.length, limit), total = Math.min(addrs.length, names.length);
-  const n = Math.min(total, 200000); // Two VA columns and m rename/hit words fit a 4 MiB page.
+  // REG-TREE-STRING-CURSOR. A typed page has one additional word per
+  // address. Keep it within 4 MiB even at the 200000-function limit.
   const header = 4 + m + (m & 1);
-  const input = new Uint32Array(header + 2 * (m + n));
-  const rows = new BigUint64Array(input.buffer, header * 4);
+  const n = Math.min(total, 200000, Math.floor((1048576 - header) / 3) - m);
+  const end = header + 2 * (m + n);
+  const input = new Uint32Array(end + m + n);
+  const rows = new BigUint64Array(input.buffer, header * 4, m + n);
   const overrides = renames.size ? new Array(m) : [];
-  function pack(dst, values) {
+  const spellings = dictionary();
+  let types;
+  function pack(dst, values, base) {
     if (values instanceof BigUint64Array) { dst.set(values.subarray(0, dst.length)); return; }
     for (let i = 0; i < dst.length; ++i) {
-      const va = address(values[i]);
+      const raw = values[i], va = address(raw);
       if (va == null) autoWasmRequired('auto_tree.25', 'hex_auto_tree');
       dst[i] = va;
+      if (typeof raw !== 'bigint') {
+        types ??= new Uint32Array(m + total);
+        types[base + i] = 1 + spellings.id(raw);
+      }
     }
   }
   const keys = total === n ? rows.subarray(m)
     : addrs instanceof BigUint64Array ? addrs : new BigUint64Array(total);
-  if (keys !== addrs) pack(keys, addrs);
-  pack(rows.subarray(0, m), funcs);
+  if (keys !== addrs) pack(keys, addrs, m);
+  pack(rows.subarray(0, m), funcs, 0);
+  if (spellings.values.length > 1) {
+    const ranks = new Uint32Array(spellings.values.length + 1);
+    let rank = 2;
+    for (const text of sortedWords(spellings.values.slice(1))) ranks[1 + spellings.id(text)] = rank++;
+    for (let i = 0; i < types.length; ++i) if (types[i] >= 2) types[i] = ranks[types[i]];
+  }
+  if (types) input.set(types.subarray(0, m), end);
   if (renames.size) for (let i = 0; i < m; ++i) {
     overrides[i] = renames.get(String(funcs[i]));
     input[4 + i] = Number(!!overrides[i]);
@@ -709,7 +725,8 @@ function arraySymbolNames(funcs, addrs, names, renames, limit, visit) {
     const cursor = input[2], processed = input[3];
     const start = input[0] = Math.min(total - n, Math.max(0, cursor - (n >>> 1)));
     if (total > n) rows.set(keys.subarray(start, start + n), m);
-    input.set(call(input, 25, n, m, 35, header));
+    if (types) input.set(types.subarray(m + start, m + start + n), end + m);
+    input.set(call(types ? input : input.subarray(0, end), 25, n, m, types ? 36 : 35, header));
     if (cursor === input[2] && processed === input[3]) autoWasmRequired('auto_tree.25', 'hex_auto_tree');
   }
   for (let i = 0; i < m; ++i) {

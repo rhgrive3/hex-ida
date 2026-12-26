@@ -191,7 +191,11 @@ fails the report with `AUTO_WASM_REQUIRED`.
   Tree 25 mode 35 takes the first key index, total key count, cursor and
   number of processed functions, followed by rename flags and aligned u64
   function and key columns. Overlapping key pages preserve cursor position.
-  Rename flags become 1-based hits or zero. The limit is 4 MiB.
+  Rename flags become 1-based hits or zero. Mode 36 appends a u32 tag per
+  address in the same order. Tags 0 and 1 represent BigInt and Number.
+  Tags starting at 2 are UTF-16 spelling ranks shared by both columns.
+  Only string pairs compare by rank. Hits require matching types and
+  values. Both modes retain the 4 MiB limit.
   Shared evidence uses both high bits of the unit count and four words per
   card. Tree 13 mode 2 updates two binding views from one method record.
   Tree 35 mode 1 reuses the prior handle and flags as the result handle and

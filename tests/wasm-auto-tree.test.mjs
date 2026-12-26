@@ -1102,6 +1102,42 @@ test('REG-TREE-SYMBOL-CURSOR: follow the array reader across unsorted rows, rena
   assert.throws(() => normalizeUnifiedMetadata({ ...wasm, symbols }), { code: 'AUTO_WASM_REQUIRED', domain: 'auto_tree.25' });
 });
 
+// PR #10191, PRRT_kwDOTzQT387JEY1y. The cursor compares two strings
+// lexically, but a mixed pair numerically. Equality always uses raw keys.
+function checkSymbolCursor(funcs, addrs, names, expected) {
+  const symbols = { funcs, addrs, names, renames: new Map() };
+  const manual = normalizeUnifiedMetadata({ symbols });
+  assert.deepEqual([...manual.methodsByFn].map(([va, m]) => [va, m.methodName]), expected);
+  const before = getWasmCallCount('auto_tree.25');
+  assert.deepEqual(normalizeUnifiedMetadata({ ...wasm, symbols }), manual);
+  assert.ok(getWasmCallCount('auto_tree.25') > before);
+}
+
+test('REG-TREE-STRING-CURSOR: advance past "10" to reach "2" in lexical order', () => {
+  checkSymbolCursor(['2'], ['10', '2'], ['T::first', 'T::second'], [[2n, 'second']]);
+});
+
+test('REG-TREE-STRING-CURSOR: rewind past "2" to reach "10" in lexical order', () => {
+  checkSymbolCursor(['30', '10'], ['10', '2', '30'], ['T::first', 'T::second', 'T::third'],
+    [[30n, 'third'], [10n, 'first']]);
+});
+
+test('REG-TREE-STRING-CURSOR: mixed numeric comparisons stop at the first numerically equal raw key', () => {
+  const names = ['T::first', 'T::second'];
+  checkSymbolCursor(['10'], [2n, '10'], names, [[10n, 'second']]);
+  checkSymbolCursor([10], ['2', 10], names, [[10n, 'second']]);
+  checkSymbolCursor([2n], ['10', 2n], names, []);
+  checkSymbolCursor(['2'], [2, '2'], names, []);
+  checkSymbolCursor([2], ['2', 2], names, []);
+});
+
+test('REG-TREE-STRING-CURSOR: equal-valued spellings on opposite sides of a page stay distinct', () => {
+  const addrs = new Array(199999).fill('0');
+  addrs.push('02', '2', '3');
+  const names = Object.assign(new Array(addrs.length), { 199999: 'T::padded', 200000: 'T::plain', 200001: 'T::next' });
+  checkSymbolCursor(['3', '2'], addrs, names, [[3n, 'next'], [2n, 'plain']]);
+});
+
 test('REG-TREE-OWNER-SUBJECT: classify once per owner, keeping literal, generic and rule precedence', () => {
   const owners = ['App::CoinShop::Manager', 'Game::Actor9<T>', 'X::2_cat', 'A::猫', 'World::Game', 'X::A\0B'];
   const byFunction = new Map(Array.from({length: 1028}, (_, i) =>

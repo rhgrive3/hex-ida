@@ -1259,22 +1259,32 @@ U address_hash(const U* key) {
 // arrays historically use a bidirectional cursor, even when unordered.
 // A renamed function does not move it. Restart a boundary query with
 // both neighbors present, so duplicates spanning a page keep first hit.
-bool symbol_cursor(U* p,U words,U n,U m) {
-  if (4ull + 3ull*m + (m&1) + 2ull*n > words) return false;
+bool symbol_cursor(U* p,U words,U n,U m,bool typed) {
+  const auto size=4ull+3ull*m+(m&1)+2ull*n;
+  if (typed ? size+m+n!=words : size>words) return false;
   const U base=p[0], total=p[1];
   if (base>total || n>total-base || p[2]<base || p[2]>base+n || p[3]>m) return false;
   U pos=p[2]-base;
   auto* hits=p+4;
   const auto* funcs=reinterpret_cast<const V*>(hits+m+(m&1));
   const V* keys=funcs+m;
+  // REG-TREE-STRING-CURSOR (tests/wasm-auto-tree.test.mjs). "10" is
+  // before "2", but 10n is after "2". Only pairs of string operands
+  // compare by UTF-16 rank. Raw type and spelling must match for a hit.
+  const auto* types=reinterpret_cast<const U*>(keys+n);
   for (U& i=p[3];i<m;++i) {
     if (hits[i]) { hits[i]=0; continue; }
     const V va=funcs[i];
-    while (pos && keys[pos-1]>=va) --pos;
+    const U type=typed ? types[i] : 0;
+    const auto less=[&](U k) {
+      if (type>=2 && types[m+k]>=2) return types[m+k]<type;
+      return keys[k]<va;
+    };
+    while (pos && !less(pos-1)) --pos;
     if (!pos && base) break;
-    while (pos<n && keys[pos]<va) ++pos;
+    while (pos<n && less(pos)) ++pos;
     if (pos==n && base+n<total) break;
-    hits[i]=pos<n && keys[pos]==va ? base+pos+1 : 0;
+    hits[i]=pos<n && keys[pos]==va && (!typed || types[m+pos]==type) ? base+pos+1 : 0;
   }
   p[2]=base+pos;
   return true;
@@ -1913,7 +1923,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 22: ok=evidence(ptr,words,n,m,flags); break;
     case 23: ok=flags ? owner_subjects(ptr,words,n,m,flags) : match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
-    case 25: ok=flags==35 ? symbol_cursor(ptr,words,n,m)
+    case 25: ok=(flags==35 || flags==36) ? symbol_cursor(ptr,words,n,m,flags==36)
                          : snapshot ? address_snapshot(ptr,words,n,m,flags-32)
                          : address_stream(ptr,words,n,m,flags); break;
     case 26: ok=queue_plan(ptr,words); break;
