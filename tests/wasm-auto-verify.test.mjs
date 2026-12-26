@@ -433,3 +433,66 @@ test('REG-FIELD-PACKET native page projection retains high bits and checks cross
   packet.pages[1].first=2**51;
   await assert.rejects(run(),{code:'AUTO_WASM_REQUIRED'});
 });
+
+test('REG-VERIFY-WINDOW transfers only requested words across chunks and preserves caller buffers', async () => {
+  const region={id:'code',vmAddr:base,size:8192n};
+  const chunks=[new Uint8Array(4096),new Uint8Array(4096)];
+  chunks[0].set(pack([fixture.load[2]]),4092);
+  chunks[1].set(pack([fixture.add[2],fixture.store[2],fixture.ret[2]]));
+  const sent=[];
+  class Worker {
+    constructor() { queueMicrotask(()=>this.onmessage({data:{type:'pinpoint-ready'}})); }
+    postMessage(payload,transfer=[]) {
+      const data=structuredClone(payload,{transfer});
+      sent.push({data,transfer});
+      handlePinpointWorkerMessage(data).then(response=>this.onmessage({data:response}));
+    }
+    terminate() {}
+  }
+  const app={store:new Map([['canDisassemble',true],['architecture','arm64']]),
+    backend:{fetchChunk:async(_,i)=>({bytes:chunks[i],mn:Array(1024).fill('instruction'),ops:[]})}};
+  const analyze=makePinpointAnalyzer(app,region,null,()=>assert.fail('manual analysis'),{autoVerify:true,WorkerCtor:Worker});
+  try {
+    const m=await analyze(base+4092n,base+4108n);
+    assert.equal(m.startRow,1023);
+    assert.equal(sent.length,1);
+    assert.equal(sent[0].transfer.length,1);
+    assert.equal(sent[0].transfer[0].byteLength,0);
+    const window=sent[0].data.rows.autoWindow;
+    assert.deepEqual([...window.words],rows('load add store ret').map(r=>r.word));
+    assert.equal(window.mn.length,4);
+    assert.equal(window.ops.length,4);
+    assert.deepEqual(chunks.map(c=>c.byteLength),[4096,4096]);
+    assert.equal(findValueUpdates(m).length,1);
+    const external=pack([fixture.ret[2]]);
+    await analyze(base,base+4n,{rows:[{bytes:external,mn:'ret'}]});
+    assert.equal(sent[1].transfer.length,0);
+    assert.equal(external.byteLength,4);
+    assert.throws(()=>verifyAutoRows(base+4092n,{...sent[0].data.rows,
+      autoWindow:{...window,words:window.words.subarray(1)}},1024),{code:'AUTO_WASM_REQUIRED'});
+  } finally {analyze.dispose();}
+});
+
+test('REG-VERIFY-REUSE automatic shortlist rescoring is limited to dirty rows unless a verifier can mutate inputs',async()=>{
+  const {goalFromPreset}=await import('../js/goals.js');
+  const {prepareRankContext,rankCandidates}=await import('../js/rank.js');
+  const {runFieldPinpointCore}=await import('../js/pinpoint/rank-core.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const {evidence}=await import('../js/evidence.js');
+  const goal=goalFromPreset('money',{autoWasm:true});
+  rankCandidates({goal,sharedContext:prepareRankContext({autoWasm:true})});
+  const cls={name:'Wallet',ivars:[{name:'coins',type:{kind:'int'},offset:4,size:4}],methods:[]};
+  const fields={classCount:1,classes:new Map([[cls.name,cls]])};
+  let rescored=0;
+  const opts={goal,fields,autoWasm:true,evidenceTable:null,autoEvidence:{...autoEvidence,
+    fuseBatch(list,...rest){rescored+=list.length;return autoEvidence.fuseBatch(list,...rest);}}};
+  const original=await runFieldPinpointCore(opts);
+  assert.ok(original.top);
+  assert.equal(rescored,0);
+  const changed=await runFieldPinpointCore({...opts,verifyDeepCandidate(c){
+    c.evidence[0]=evidence('access-verified',1,{addr:base});
+  }});
+  assert.equal(changed.checked,1);
+  assert.equal(rescored,1);
+  assert.notEqual(original.top.fusion.logOdds,changed.top.fusion.logOdds);
+});

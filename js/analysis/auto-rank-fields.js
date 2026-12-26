@@ -110,6 +110,100 @@ function categoryRows(names, entries) {
   return Array.from(order,i=>rows[i-1]);
 }
 
+// REG-AUTO-OWNER-MASKS (tests/wasm-auto-rank.test.mjs). The union depends
+// only on owner/member spellings and canonical membership. Revalidate these
+// across awaits. Read types, source flags, categories and links from the
+// current objects when projecting a goal, even after a same-sized edit.
+const investigations=new WeakMap();
+function sameOwners(index,classes,canonical) {
+  if (!index || index.names.length!==classes.length) return false;
+  let k=0;
+  for (let i=0;i<classes.length;++i) {
+    const cls=classes[i], ivars=cls.ivars;
+    if ((cls.name || '')!==index.names[i] || (ivars?.length || 0)!==index.counts[i]) return false;
+    for (let j=0;j<index.counts[i];++j,++k) {
+      const iv=ivars[j];
+      if (index.members[2*k]!==iv.name || index.members[2*k+1]!==iv.property?.name ||
+          index.canonical[k]!==+canonical(iv,cls)) return false;
+    }
+  }
+  return true;
+}
+
+function ownerIndex(classes,lookup,canonical,previous) {
+  if (sameOwners(previous,classes,canonical)) return previous;
+  const names=classes.map(cls=>cls.name || '');
+  const counts=new Uint32Array(classes.length);
+  const members=[], isCanonical=[], pages=[];
+  lookup.preload(names,[],[]);
+  for (let begin=0;begin<classes.length;) {
+    const first=isCanonical.length;
+    let end=begin;
+    while (end<classes.length && end-begin<65536) {
+      const cls=classes[end], count=cls.ivars?.length || 0;
+      if (!Number.isSafeInteger(count) || count<0 || count>140000) autoWasmRequired('auto_rank_fields','size');
+      if (isCanonical.length-first+count>140000) break;
+      counts[end++]=count;
+      for (const iv of cls.ivars || []) {
+        members.push(iv.name,iv.property?.name);
+        isCanonical.push(+canonical(iv,cls));
+      }
+    }
+    const nc=end-begin, ni=isCanonical.length-first;
+    lookup.preload([],[],first ? members.slice(2*first) : members);
+    const words=new Uint32Array(2*nc+3*ni);
+    for (let i=begin;i<end;++i) {
+      words[2*(i-begin)]=counts[i];
+      words[2*(i-begin)+1]=lookup.classMask(names[i]);
+    }
+    for (let i=first, at=2*nc;i<first+ni;++i,at+=3) {
+      words[at]=isCanonical[i];
+      if (members[2*i]) words[at+1]=lookup.fieldMasks(members[2*i])?.score || 0;
+      if (members[2*i+1]) words[at+2]=lookup.fieldMasks(members[2*i+1])?.score || 0;
+    }
+    const bytes=words.byteLength;
+    const owners=requireAutoBatch('auto_rank_field_index','hex_auto_rank_fields',bytes,(run,buffer,ptr)=>{
+      const data=new Uint32Array(buffer,ptr,words.length);
+      data.set(words);
+      if (run(ptr,bytes,nc,ni,0,0,0xa0000001,0,0)!==nc) return null;
+      return data.slice(0,2*nc);
+    });
+    pages.push({begin,owners});
+    begin=end;
+  }
+  return {names,counts,members,canonical:Uint8Array.from(isCanonical),pages,universe:isCanonical.length,
+    methods:new WeakMap(),map:null};
+}
+
+function mapCategories(index,entries) {
+  const rows=Array.isArray(entries) ? entries : Array.from(entries);
+  const last=index.map;
+  if (last && last.rows.length===rows.length && rows.every((row,i)=>
+    last.rows[i]===row && last.names[i]===row.name && last.categories[i]===row.category)) return last.joined;
+  const joined=categoryRows(index.names,rows);
+  for (const {begin,owners} of index.pages) {
+    for(let i=0;i<owners.length/2;++i) owners[2*i+1]=category(joined[begin+i]?.category);
+  }
+  index.map={rows:rows.slice(),names:rows.map(row=>row.name),categories:rows.map(row=>row.category),joined};
+  return joined;
+}
+
+function projectOwners(index,column,categories) {
+  const order=[];
+  for (const {begin,owners} of index.pages) {
+    const count=owners.length/2, bytes=owners.byteLength;
+    const rows=requireAutoBatch('auto_rank_fields','hex_auto_rank_fields',bytes,(run,buffer,ptr)=>{
+      const data=new Uint32Array(buffer,ptr,owners.length);
+      data.set(owners);
+      const kept=run(ptr,bytes,count,0,0,0,0xa0000002,column,categories);
+      if(kept<0 || kept>count) return null;
+      return data.slice(0,kept);
+    });
+    for (const i of rows) order.push(begin+i);
+  }
+  return order;
+}
+
 // REG-AUTO-SPARSE-METHODS (tests/wasm-auto-rank.test.mjs). Snapshot only
 // member attributes and immutable vocabulary masks. The engine determines
 // which owners need method input. Re-read mutable links for each request.
@@ -117,13 +211,6 @@ function memberColumns(classes,begin,end,ni,lookup,canonical,adapted) {
   const length=(end-begin)*10+ni*7;
   if (ni>140000 || length>2097152) autoWasmRequired('auto_rank_fields','size');
   const words=new Uint32Array(length);
-  const missing=[], slots=[];
-  function put(at,text) {
-    if (!text) return;
-    const masks=lookup.fieldMasks(text);
-    if (masks) putMasks(words,at,masks);
-    else { missing.push(text); slots.push(at); }
-  }
   let at=(end-begin)*10;
   for(let i=begin;i<end;++i) {
     const cls=classes[i];
@@ -131,24 +218,30 @@ function memberColumns(classes,begin,end,ni,lookup,canonical,adapted) {
     for(const iv of cls.ivars || []) {
       words[at]=memberSource(iv.source) | +canonical(iv,cls)<<2 | +adapted.has(iv)<<3 |
         +!!iv.anonymous<<5 | typeCode(iv.type)<<8;
-      put(at+1,iv.name);
-      put(at+4,iv.property?.name);
+      putMasks(words,at+1,lookup.fieldMasks(iv.name));
+      putMasks(words,at+4,lookup.fieldMasks(iv.property?.name));
       at+=7;
     }
-  }
-  if (missing.length) {
-    lookup.preload([],[],missing);
-    for(let i=0;i<missing.length;++i) putMasks(words,slots[i],lookup.fieldMasks(missing[i]));
   }
   return words;
 }
 
-// Selector names are opaque dictionary tokens, including the explicit
-// property getter/setter spellings. Keep the complete owner together so
-// the 120-selector evidence limit never truncates an accessor search.
-function accessorColumns(classes,begin,links,lookup) {
-  const ni=links.length/7;
-  const counts=[], fields=new Uint32Array(4*ni), methods=[];
+// REG-AUTO-ACCESSOR-COLUMNS (tests/wasm-auto-rank.test.mjs). A selector
+// at index 120 can be an explicit getter, but does not count as evidence.
+// Cache native positions only while selector order, address presence and
+// both explicit and inferred accessor spellings agree. Rebind actual method
+// objects at projection time (including replacements at the same position).
+function sameMethods(saved,methods) {
+  if (!saved || saved.selectors.length!==methods.length) return false;
+  for (let j=0;j<methods.length;++j) {
+    const m=methods[j];
+    if (saved.selectors[j]!==m.sel || saved.defined[j]!==+(m.addr!=null)) return false;
+  }
+  return true;
+}
+function accessorColumns(classes,begin,links,lookup,cache) {
+  const total=links.length/7, result=new Uint32Array(3*total);
+  const counts=[], fields=[], methods=[], pending=[], groups=[];
   const pool=new Map([['',0]]), selectors=[], offsets=[0,0];
   function intern(text) {
     if (!text) return 0;
@@ -160,43 +253,87 @@ function accessorColumns(classes,begin,links,lookup) {
     }
     return id;
   }
-  for(let i=0;i<ni;) {
+  const column=lookup.column;
+  for(let i=0;i<total;) {
     const cls=classes[begin+links[7*i]], group=links[7*i+5];
-    if (!cls || !group || group>ni-i) autoWasmRequired('auto_rank_accessors','group');
-    counts.push(group,cls.methods?.length || 0);
-    for(const m of cls.methods || []) {
-      selectors.push(m.sel || '');
-      methods.push(intern(selectors.at(-1)),+(m.addr!=null),0);
+    if (!cls || !group || group>total-i) autoWasmRequired('auto_rank_accessors','group');
+    const methodsOfClass=cls.methods || [];
+    const list=Array.isArray(methodsOfClass) ? methodsOfClass : Array.from(methodsOfClass);
+    let saved=cache.get(cls);
+    if (!sameMethods(saved,list)) {
+      if (list.length>500000) autoWasmRequired('auto_rank_accessors','size');
+      saved={selectors:new Array(list.length),defined:new Uint8Array(list.length),rows:[]};
+      for (let j=0;j<list.length;++j) {
+        saved.selectors[j]=list[j].sel;
+        saved.defined[j]=+(list[j].addr!=null);
+      }
     }
-    const end=i+group;
-    for(;i<end;++i) {
-      const iv=cls.ivars[links[7*i+1]], p=iv.property;
-      fields[4*i]=intern(iv.name);
-      fields[4*i+1]=intern(p?.name);
-      fields[4*i+2]=intern(p?.getter);
-      fields[4*i+3]=intern(p?.setter);
+    const first=i, start=pending.length;
+    for(;i<first+group;++i) {
+      const slot=links[7*i+1], iv=cls.ivars[slot], p=iv.property;
+      const row=saved.rows[slot];
+      if (row && row.name===iv.name && row.prop===p?.name && row.get===p?.getter && row.set===p?.setter) {
+        result[3*first]=saved.hits[column-1];
+        result[3*i+1]=row.getter;
+        result[3*i+2]=row.setter;
+      } else {
+        const name=iv.name, prop=p?.name, get=p?.getter, set=p?.setter;
+        fields.push(intern(name),intern(prop),intern(get),intern(set));
+        pending.push({i,slot,saved,name,prop,get,set});
+      }
+    }
+    if (pending.length===start) continue;
+    groups.push({cls,saved,first});
+    counts.push(pending.length-start,list.length);
+    for(let j=0;j<list.length;++j) {
+      const text=saved.selectors[j] || '';
+      selectors.push(text);
+      methods.push(intern(text),saved.defined[j],0);
     }
   }
+  const ni=pending.length;
+  if (!ni) return result;
   const start=counts.length+fields.length+methods.length+offsets.length;
-  const bytes=4*start+2*offsets.at(-1);
-  if(!Number.isSafeInteger(bytes) || bytes>8388608) autoWasmRequired('auto_rank_accessors','size');
+  const size=4*start+2*offsets.at(-1);
+  if(!Number.isSafeInteger(size) || size>8388608) autoWasmRequired('auto_rank_accessors','size');
+  // An otherwise valid full-size packet may lack room for all 32 counters.
+  // Keep the one-column native operation for that case, without caching it.
+  const prefix=size+groups.length*32<=8388608 ? groups.length*32 : 0;
+  const bytes=size+prefix;
   lookup.preload([],selectors,[]);
   for(let i=0;i<selectors.length;++i) methods[3*i+2]=lookup.selectorMask(selectors[i]);
   const chars=new Uint16Array(offsets.at(-1));
   for(const [text,id] of pool) {
     for(let j=0;j<text.length;++j) chars[offsets[id]+j]=text.charCodeAt(j);
   }
-  const column=lookup.column;
-  return requireAutoBatch('auto_rank_accessors','hex_auto_rank_fields',bytes,(run,buffer,ptr)=>{
-    const data=new Uint32Array(buffer,ptr,start);
+  const {hits,rows}=requireAutoBatch('auto_rank_accessors','hex_auto_rank_fields',bytes,(run,buffer,ptr)=>{
+    const data=new Uint32Array(buffer,ptr+prefix,start);
     data.set(counts);
     data.set(fields,counts.length);
     data.set(methods,counts.length+fields.length);
     data.set(offsets,start-offsets.length);
-    new Uint16Array(buffer,ptr+start*4,chars.length).set(chars);
-    if(run(ptr,bytes,counts.length/2,ni,selectors.length,pool.size,0x80000000|column<<24,0,0)!==ni) return null;
-    return data.slice(counts.length,counts.length+3*ni);
+    new Uint16Array(buffer,ptr+prefix+start*4,chars.length).set(chars);
+    const mode=prefix ? 0xa0000003 : 0x80000000|column<<24;
+    if(run(ptr,bytes,groups.length,ni,selectors.length,pool.size,mode,0,0)!==ni) return null;
+    return {hits:new Uint8Array(buffer,ptr,prefix).slice(),rows:data.slice(counts.length,counts.length+3*ni)};
   });
+  for(let j=0,at=0;j<groups.length;++j) {
+    const {cls,saved,first}=groups[j];
+    if (prefix) {
+      saved.hits=hits.subarray(j*32,j*32+32);
+      cache.set(cls,saved);
+    }
+    result[3*first]=prefix ? saved.hits[column-1] : rows[3*at];
+    at+=counts[2*j];
+  }
+  for(let j=0;j<ni;++j) {
+    const {i,slot,saved,name,prop,get,set}=pending[j];
+    const getter=rows[3*j+1], setter=rows[3*j+2];
+    result[3*i+1]=getter;
+    result[3*i+2]=setter;
+    if (prefix) saved.rows[slot]={name,prop,get,set,getter,setter};
+  }
+  return result;
 }
 
 // Stream classes in complete groups so explicit property selectors, inferred
@@ -205,10 +342,19 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
   if (!lookup.investigation || !(lookup.column>0 && lookup.column<=31)) {
     autoWasmRequired('auto_rank_fields','preset');
   }
-  const classes = Array.from(fields.classes.values());
-  const names = classes.map(cls => cls.name || '');
-  const categoriesByClass=categoryRows(names,categoryEntries);
-  lookup.preload(names, [], []);
+  const all=Array.from(fields.classes.values());
+  let indexes=investigations.get(lookup.investigation);
+  if (!indexes) {
+    indexes=new WeakMap();
+    investigations.set(lookup.investigation,indexes);
+  }
+  const index=ownerIndex(all,lookup,canonical,indexes.get(fields));
+  indexes.set(fields,index);
+  const categoriesByClass=mapCategories(index,categoryEntries);
+  const categories=categoryList.reduce((bits,v)=>bits | category(v),0);
+  const order=projectOwners(index,lookup.column,categories);
+  const classes=order.map(i=>all[i]);
+  const names=order.map(i=>index.names[i]);
   const vendors = vendorsOf(fields, {autoWasm:true});
   let cache = vendorCache.get(fields);
   if (!cache) {
@@ -219,14 +365,15 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
   const hits = autoVendorBatch(missing,vendors);
   missing.forEach((name,i) => cache.set(name,hits[i]));
   const flags = goalFlags(goal, null, presetScopeLexicon.values.has(goal.id));
-  const categories = categoryList.reduce((bits,v) => bits | category(v), 0);
-  let universe = 0;
+  const universe=index.universe;
   const raw = [];
   for (let begin = 0; begin < classes.length;) {
     let end = begin, ni = 0, nm = 0;
     while (end < classes.length && ni+nm < 16000 && end - begin < 1024) {
-      const cls = classes[end++];
-      ni+=cls.ivars?.length || 0;
+      const cls=classes[end], count=cls.ivars?.length || 0;
+      if (end>begin && ni+count>140000) break;
+      ++end;
+      ni+=count;
       nm+=cls.methods?.length || 0;
     }
     const words=memberColumns(classes,begin,end,ni,lookup,canonical,adapted);
@@ -235,24 +382,23 @@ export function autoFieldCandidates(goal, fields, lookup, categoryEntries, categ
       const cls = classes[ci], name = names[ci], group=(ci-begin)*10;
       words[group+2]=memberSource(cls.source) | +(!!cls.classIdentity && cls.classIdentity.kind!=='named')<<6;
       words[group+3]=encodeVendor(cache.get(name));
-      words[group+4]=category(categoriesByClass[ci]?.category);
+      words[group+4]=category(categoriesByClass[order[ci]]?.category);
       words[group+5]=+!!lookup.text(name);
     }
     const bytes=words.byteLength, column=lookup.column, want=lookup.want;
-    const data = requireAutoBatch('auto_rank_fields','hex_auto_rank_fields',bytes,(run,buffer,ptr) => {
+    const data = requireAutoBatch('auto_rank_members','hex_auto_rank_fields',bytes,(run,buffer,ptr) => {
       const io=new Uint32Array(buffer,ptr,words.length);
       io.set(words);
       const result=run(ptr,bytes,end-begin,ni,0,0,flags | 0x80c00000 | column<<24,want,categories);
       if (result<0 || (result&255)!==(192|column) || (result>>>8)>ni) return null;
       return io.slice(groupSize,groupSize+(result>>>8)*7);
     });
-    universe += ni;
-    const methods=data.length ? accessorColumns(classes,begin,data,lookup) : null;
+    const methods=data.length ? accessorColumns(classes,begin,data,lookup,index.methods) : null;
     let previous=-1, ctx;
     for (let pos=0, mi=0;pos<data.length;pos+=7,mi+=3) {
       const ci=data[pos], i=data[pos+1], output=data[pos+2], cls=classes[begin+ci], iv=cls.ivars[i];
       if (previous!==ci) {
-        const name=names[begin+ci], info=cls.source==='cxx' ? null : categoriesByClass[begin+ci] || null;
+        const name=names[begin+ci], info=cls.source==='cxx' ? null : categoriesByClass[order[begin+ci]] || null;
         ctx={info,category:info?.category || null,categoryHit:!!(output&256),
           nameHit:output&64 ? lookup.text(name) : null,siblings:data[pos+6],selectors:methods[mi],
           strings:cls.source==='cxx' ? 0 : classHits.get(name) || 0,vendor:cache.get(name),

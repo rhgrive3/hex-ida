@@ -12,14 +12,23 @@
  */
 
 import { verifyAutoRows } from './auto-verify-wasm.js';
-import { analyzeFunction } from '../analyze.js';
-import { CHUNK_ROWS } from '../backend.js';
-import { withLightweightIdentity } from '../core/identity/index.js';
-import { constantComparisons, constantComparisonsLegacy, dataflowEngine, findValueUpdates, findValueUpdatesLegacy, stripHeavyIrRefs } from '../dataflow.js';
+import { CHUNK_ROWS } from '../core/chunk-layout.js';
+
+// Automatic jobs execute only the WASM verifier. Avoid loading the manual
+// IR graph on this path, but keep its startup outside manual job budgets.
+let manualModules;
+function manualAnalysis() {
+  return manualModules ??= Promise.all([
+    import('../analyze.js'), import('../core/identity/index.js'), import('../dataflow.js'),
+  ]);
+}
 
 export const WORKER_SEMANTIC_IR_MAX_INSNS = 160;
 
-function precomputeLightweightDataflow(model) {
+function precomputeLightweightDataflow(model, identity, dataflow) {
+  const { withLightweightIdentity } = identity;
+  const { constantComparisons, constantComparisonsLegacy, dataflowEngine,
+    findValueUpdates, findValueUpdatesLegacy, stripHeavyIrRefs } = dataflow;
   if (!model || typeof model !== 'object') return null;
   const insnCount = Array.isArray(model.instructions) ? model.instructions.length : 0;
   if (insnCount > WORKER_SEMANTIC_IR_MAX_INSNS) {
@@ -135,12 +144,13 @@ export async function handlePinpointWorkerMessage(payload) {
   const { id, addr, rows, options } = payload || {};
   try {
     if (options?.autoVerify === true) return { id, ok: true, result: verifyAutoRows(addr, rows, CHUNK_ROWS) };
+    const [{ analyzeFunction }, identity, dataflow] = await manualAnalysis();
     const { backend, region, startRow, endRow, symbols } = buildWorkerBackendAndRange(addr, rows);
     const analyzeOpts = { ...(options && typeof options === 'object' ? options : {}), texts: false };
     const rawResult = await analyzeFunction(backend, region, startRow, endRow, symbols, null, analyzeOpts);
     let precomputed = null;
     if (rawResult?.model && typeof rawResult.model === 'object') {
-      try { precomputed = precomputeLightweightDataflow(rawResult.model); } catch { precomputed = null; }
+      try { precomputed = precomputeLightweightDataflow(rawResult.model, identity, dataflow); } catch { precomputed = null; }
     }
     const result = stripNonCloneableModelFields(rawResult, precomputed);
     return { id, ok: true, result };
@@ -156,7 +166,11 @@ if (typeof self !== 'undefined' && typeof self.document === 'undefined' && typeo
   self.onmessage = async (event) => {
     const response = await handlePinpointWorkerMessage(event?.data);
     try {
-      self.postMessage(response);
+      const model = event?.data?.options?.autoVerify === true && response.ok && response.result.model;
+      // These arrays belong to this one response. No backend or scratch view
+      // is ever detached, and none of the manual model buffers is transferred.
+      if (model) self.postMessage(response, [model.rawBytes.buffer, model._autoFields.buffer, model._autoMasks.buffer]);
+      else self.postMessage(response);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err ?? 'Failed to post pinpoint worker response');
       const rawId = response?.id ?? event?.data?.id;
@@ -164,6 +178,7 @@ if (typeof self !== 'undefined' && typeof self.document === 'undefined' && typeo
       self.postMessage({ id: safeId, ok: false, error: message });
     }
   };
-  // Static dependencies have finished loading and the receiver is installed.
-  self.postMessage({ type: 'pinpoint-ready' });
+  const ready = () => self.postMessage({ type: 'pinpoint-ready' });
+  if (self.name === 'hex-pinpoint-auto') ready();
+  else manualAnalysis().then(ready, error => setTimeout(() => { throw error; }, 0));
 }

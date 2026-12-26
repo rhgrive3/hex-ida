@@ -523,6 +523,75 @@ test('REG-RANK-FIRST: indexed hits preserve rule priority, exclusion spans, boun
   }
 });
 
+test('REG-LEXICON-COLUMNS: compact selectors and cumulative class masks preserve all goal matches', async () => {
+  const {rankDictionary} = await import('../js/rank.js');
+  const {matchName} = await import('../js/goals.js');
+  const {scanLexicon, selectorMaskBatch} = await import('../js/analysis/auto-rank-text.js');
+  const dictionary = rankDictionary();
+  const samples = ['coin', 'max HP', 'Score_HP_coin', 'DamageAttack', 'HealthCheck', 'HealthCheck health',
+    'healthCheck '.repeat(8)+'health', '-[CoinStore setHP:]', '__ZN6Player7addCoinEi', 'メダル',
+    'x\0Score', 'aAbBcCdDeFgGhp', 'getGems:', 'friday', 'ordinary', ''];
+  const goals = GOALS.map(g => goalFromPreset(g.id));
+  const mask = (text, match) => goals.reduce((bits, goal, i) => bits | (match(goal,text) ? 1 << i : 0),0);
+  const classes = new Uint32Array(samples.length);
+  for (const hit of scanLexicon(dictionary, samples, 2)) {
+    classes[hit.index] |= 1 << hit.id;
+    assert.equal(hit.flags, classes[hit.index]);
+  }
+  assert.deepEqual(classes, Uint32Array.from(samples, s => mask(s,matchText)));
+  const texts = Array.from({length:8193}, (_,i) => samples[i % samples.length]);
+  const expected = samples.map(s => mask(s,matchName));
+  assert.equal(autoPresetTextMatches(['coin']).get('money').get(0).flags,0);
+  const before = getWasmCallCount('auto_rank_text');
+  const masks = selectorMaskBatch(dictionary, texts);
+  assert.equal(getWasmCallCount('auto_rank_text'),before+2);
+  assert.deepEqual(masks, Uint32Array.from(texts, (_,i) => expected[i % samples.length]));
+  // Presence-only method selection must not trigger a second dictionary
+  // upload for each preloaded selector, even across different goals.
+  const {automaticLookups} = await import('../js/analysis/auto-rank-lookup.js');
+  const lookup = automaticLookups(dictionary);
+  const columns = goals.map(g => lookup.forGoal(g));
+  columns[0].preload([], samples, []);
+  const warmed = getWasmCallCount('auto_rank_text');
+  for (const [i, column] of columns.entries()) {
+    for (const [j, text] of samples.entries()) {
+      const hit = !!(expected[j] & (1 << i));
+      assert.equal(column.hasName(text), hit);
+      if (!hit) assert.equal(column.name(text), null);
+    }
+  }
+  assert.equal(getWasmCallCount('auto_rank_text'),warmed);
+  assert.ok(lookup.forGoal(goalFromPreset('money')).name('coin').score > 0);
+  const indexed = ['coin'];
+  indexed[Symbol.iterator] = function* () {};
+  assert.equal(selectorMaskBatch(dictionary,indexed)[0],expected[0]);
+  assert.throws(() => mode('js', () => selectorMaskBatch(dictionary, samples)), {code:'AUTO_WASM_REQUIRED'});
+  assert.throws(() => selectorMaskBatch(dictionary, ['x'.repeat(65536)]), {code:'AUTO_WASM_REQUIRED'});
+  assert.throws(() => selectorMaskBatch(dictionary.subarray(0,3), samples), {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-LEXICON-COLUMNS: namespaces, repeated tokens, roles and vendor alternatives retain precedence', async () => {
+  const {extractGoalTerms,scoreQualifiedClassSpecificity} = await import('../js/analysis/cxx/rtti-goal-seeder.js');
+  const names = ['Money::MoneyMoney<T>', 'ScoreScore', 'Player::HP', 'Box<Score>', 'Score::lambda',
+    'Attack::Damage', 'PlayerCT', 'HP::HPPlayer', 'Score::UserScore'];
+  const classes = names.map(className => ({className,methods:[{fnVa:4n}]}));
+  const {columns} = prepareRttiGoals({classes}, GOALS, null, null, null, {autoWasm:true});
+  for (const {id} of GOALS) {
+    const terms = extractGoalTerms(goalFromPreset(id));
+    for (const [i,name] of names.entries()) {
+      const score = scoreQualifiedClassSpecificity(terms,name);
+      if (score) assert.equal(columns.get(id).matches.get(i),score,id+' '+name);
+    }
+  }
+  const fields = autoPresetFieldMatches(['max HP','user default HP','scoreCount']);
+  assert.equal(fields.get('hp').get(0).role,'max');
+  assert.equal(fields.get('hp').get(1).role,'plain');
+  assert.equal(fields.get('score').get(2).role,'count');
+  const vendors = ['_sqlite3_open', 'sqlite3_open', 'xsqlite3_open', 'FBInterstitialAd',
+    '_ADJActivityHandler', 'ADJMatrix', 'google::protobuf::Message', 'GADBannerAd', 'MARewarded'];
+  assert.deepEqual(autoVendorBatch(vendors, null), vendors.map(name => vendorOf(name, null)));
+});
+
 test('REG-AUTO-FIELD-COLUMNS: selector masks stay goal-local and edits invalidate packed metadata', async () => {
   const { collectFieldCandidates } = await import('../js/pinpoint/candidates.js');
   const { lookupForAutoGoal } = await import('../js/goals.js');
@@ -819,4 +888,65 @@ test('REG-AUTO-SPARSE-METHODS rejects malformed counts and selector dictionary I
     assert.equal(run(),-1);
     assert.equal(ex.hex_auto_rank_fields(p,bytes,1,1,0,0,0x81000000,0,0),-1);
   } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-AUTO-OWNER-MASKS and REG-AUTO-ACCESSOR-COLUMNS reuse only unchanged field projections',async()=>{
+  const {collectFieldCandidates}=await import('../js/pinpoint/candidates.js');
+  const iv={name:'_opaque',offset:4,type:{kind:'int'},property:{name:'value',getter:'read'}};
+  const cls={name:'Box',ivars:[iv],methods:[{sel:'read',addr:4n},{sel:'addCoins',addr:8n}]};
+  const other={name:'Bag',ivars:[{name:'_opaque',offset:8}],methods:[]};
+  const fields={classes:new Map([['Box',cls],['Bag',other]]),classCount:2};
+  const map={classes:[{name:'Box',category:'item'}]};
+  const sharedContext=prepareRankContext({autoWasm:true});
+  const collect=id=>{
+    const goal=goalFromPreset(id,{autoWasm:true});
+    rankCandidates({goal,sharedContext});
+    const result=collectFieldCandidates(goal,{fields,map});
+    assert.deepEqual(result,collectFieldCandidates(goalFromPreset(id),{fields,map}));
+    return result.raw;
+  };
+  const indexes=getWasmCallCount('auto_rank_field_index'), accessors=getWasmCallCount('auto_rank_accessors');
+  assert.equal(collect('money')[0].ctx.selectors,1);
+  map.classes[0].category='ranking';
+  cls.methods[0]={sel:'read',addr:12n};
+  const [row]=collect('score');
+  assert.equal(row.accessors.getter,cls.methods[0]);
+  assert.equal(row.ctx.selectors,0);
+  assert.equal(getWasmCallCount('auto_rank_field_index'),indexes+1);
+  assert.equal(getWasmCallCount('auto_rank_accessors'),accessors+1);
+  iv.property.getter='addCoins';
+  assert.equal(collect('score')[0].accessors.getter,cls.methods[1]);
+  assert.equal(getWasmCallCount('auto_rank_accessors'),accessors+2);
+  other.ivars[0].name='_score';
+  assert.equal(collect('score').length,2);
+  assert.equal(getWasmCallCount('auto_rank_field_index'),indexes+2);
+});
+
+test('REG-AUTO-OWNER-MASKS rejects inconsistent counts and columns and preserves canonical fields',()=>{
+  const ex=getHexEngineExports(), p=ex.hex_engine_scratch_alloc(20);
+  try {
+    const words=new Uint32Array(ex.memory.buffer,p,5);
+    words.set([2,0,1,0,0]);
+    const index=()=>ex.hex_auto_rank_fields(p,20,1,1,0,0,0xa0000001,0,0);
+    assert.equal(index(),-1);
+    words[0]=1;
+    assert.equal(index(),1);
+    const project=column=>ex.hex_auto_rank_fields(p,8,1,0,0,0,0xa0000002,column,0);
+    assert.equal(project(32),-1);
+    assert.equal(project(31),1);
+    assert.equal(words[0],0);
+    assert.equal(ex.hex_auto_rank_fields(p,20,1,1,0,1,0xa0000003,0,0),-1);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-AUTO-LAZY-RTTI avoids materializing unmatched vtables and excludes empty matches',()=>{
+  let reads=0;
+  const classes=[{className:'OpaqueBox',get methods(){++reads;return [{fnVa:4n}];}},
+    {className:'Coin',methods:[]},{className:'CoinStore',methods:[{fnVa:16n}]},
+    {className:'x'.repeat(65536),methods:[]}];
+  const cxxRtti={classes};
+  const rttiGoals=prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  const seeds=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti,rttiGoals});
+  assert.equal(reads,0);
+  assert.deepEqual(seeds.map(seed=>seed.addr),[16n]);
 });

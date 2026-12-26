@@ -9,7 +9,7 @@ import { ensureAutoModel, wasmAutoFieldUse } from './auto-verify-wasm.js';
 const TABLE=1, TAIL=2, RELOCATE=3, SUMMARY=4, SLOT=5, PICK=6, DEEP=7, SLOTS=9, SNAPSHOT=10;
 const encodeVa = va => [Number(va & 0xffffffffn),Number(va >> 32n)];
 function run(cmd, input, n=0, arg=0, output=input.length) {
-  const words=Uint32Array.from(input);
+  const words=input instanceof Uint32Array ? input : Uint32Array.from(input);
   return requireAutoBatch('auto_accessor','hex_auto_accessor',words.byteLength,(scan,buffer,ptr)=>{
     const data=new Uint32Array(buffer,ptr,words.length);
     data.set(words);
@@ -205,7 +205,8 @@ export function autoPickMethods(methods, accessors, goal) {
   const input=[id(accessors?.getter?.addr),id(accessors?.setter?.addr),0,0];
   for (const m of methods) {
     const sel=String(m?.sel || '');
-    input.push(id(m?.addr),+!!names?.name(sel),sel.length);
+    const hit=names?.hasName ? names.hasName(sel) : !!names?.name(sel);
+    input.push(id(m?.addr),+hit,sel.length);
     for (let i=0;i<sel.length;i++) input.push(sel.charCodeAt(i));
   }
   const order=run(PICK,input,methods.length,0,4);

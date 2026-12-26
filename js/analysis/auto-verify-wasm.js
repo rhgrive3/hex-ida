@@ -189,13 +189,23 @@ export function ensureAutoModel(model, addr) {
     facts:{ ...model.facts, ...checked.facts } };
 }
 
-export function autoCallTargets(bytes, first, n, pc) {
-  const words=new Uint32Array(n);
+// Decode exactly the requested window once. The private copy can be
+// transferred without detaching the backend's cached instruction bytes.
+export function captureAutoWords(bytes, first, n, words=new Uint32Array(n)) {
   for (let i=0;i<n;++i) {
     const word=arm64EncodingWord(bytes,first+i);
     if (word==null) invalidInput('命令バイト');
     words[i]=word;
   }
+  return words;
+}
+
+export function autoCallTargets(bytes, first, n, pc) {
+  return autoWordTargets(captureAutoWords(bytes, first, n), pc);
+}
+
+export function autoWordTargets(words, pc) {
+  const n=words.length;
   const size=4*(3*n+1);
   return requireAutoBatch('auto_verify_targets','hex_auto_verify_targets',size,(scan,buffer,ptr)=>{
     const a=new Uint32Array(buffer,ptr,size/4);
@@ -217,9 +227,14 @@ export function verifyAutoRows(addr, rows, chunkRows) {
       (!flat && pc!==BigInt(rows.region.vmAddr)+4n*BigInt(startRow))) invalidInput('アドレス');
   const names=new Map(rows.symbols?.names || []);
   if (names.size>8192) invalidInput('シンボル数');
-  const chunks=flat ? null : new Map(rows.chunks);
-  const input=new Uint32Array((n+names.size*3+1)&~1), mn=[], ops=[];
-  for (let i=0; i<n; ++i) {
+  const windowRows=!flat && rows.chunks == null ? rows.autoWindow : null;
+  if (windowRows && (!(windowRows.words instanceof Uint32Array) || windowRows.words.length!==n ||
+      windowRows.mn?.length!==n || windowRows.ops?.length!==n)) invalidInput('命令範囲');
+  const chunks=flat || windowRows ? null : new Map(rows.chunks);
+  const input=new Uint32Array((n+names.size*3+1)&~1);
+  const mn=windowRows ? windowRows.mn : [], ops=windowRows ? windowRows.ops : [];
+  if (windowRows) input.set(windowRows.words);
+  else for (let i=0; i<n; ++i) {
     const j=(startRow+i)%chunkRows;
     const src=flat ? rows[i] : chunks.get(Math.floor((startRow+i)/chunkRows));
     const word=flat ? arm64DecodedEncodingWord(src) : arm64EncodingWord(src?.bytes,j);
