@@ -8,6 +8,7 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,7 +25,8 @@ import {
   mountHexSigPackToWasm,
 } from '../js/analysis/signature/hexsig-hub-loader.js';
 import { HEXSIG_ARCH_ARM64 } from '../js/analysis/signature/hex-sig-extractor.js';
-import { extractFunctionsFromMachO64 } from '../scripts/import-rizin-sigdb.mjs';
+import { buildTilHub } from '../scripts/build-til-hub.mjs';
+import { extractFunctionsFromMachO64, runImportRizinSigdb } from '../scripts/import-rizin-sigdb.mjs';
 import { exportBinExport2, importBinExport2 } from '../js/ui/export-interop.js';
 import { refineAppleSwiftDecompile } from '../js/decompiler/apple-arc-swift-pass.js';
 
@@ -45,7 +47,7 @@ function runTest(name, fn) {
     });
 }
 
-async function main() {
+async function main(tilDir, sigDir) {
   console.log('=== iOS Beyond-IDA End-to-End Verification Suite ===');
   const results = [];
 
@@ -111,7 +113,7 @@ async function main() {
   // 2. Real Ghidra mac_osx.gdt (apple-darwin-full) + Expanded ios-sdk-core in WASM
   // -------------------------------------------------------------------------
   results.push(await runTest('Track 2: iOS Mach-O fingerprint auto-selects ios-sdk-core + apple-darwin-full & mounts live in WASM', () => {
-    const tilManifestPath = path.join(ROOT, 'dist/til-hub/manifest.json');
+    const tilManifestPath = path.join(tilDir, 'manifest.json');
     assert.ok(fs.existsSync(tilManifestPath), 'dist/til-hub/manifest.json must exist');
     const tilManifest = JSON.parse(fs.readFileSync(tilManifestPath, 'utf8'));
     assert.ok(tilManifest.totalEntries + tilManifest.totalTypes >= 9000, 'TIL-Hub should have >= 9000 defs');
@@ -149,8 +151,8 @@ async function main() {
 
     // Mount BOTH real TIL1 blobs into live WASM hex_til_mount & verify real symbol resolution
     const ex = getHexEngineExports();
-    const iosBytes = fs.readFileSync(path.join(ROOT, 'dist/til-hub/ios-sdk-core.til1'));
-    const darwinBytes = fs.readFileSync(path.join(ROOT, 'dist/til-hub/apple-darwin-full.til1'));
+    const iosBytes = fs.readFileSync(path.join(tilDir, 'ios-sdk-core.til1'));
+    const darwinBytes = fs.readFileSync(path.join(tilDir, 'apple-darwin-full.til1'));
     assert.ok(iosBytes.length <= 64 * 1024, 'ios-sdk-core <= 64 KiB');
     assert.ok(darwinBytes.length <= 256 * 1024, 'apple-darwin-full <= 256 KiB Slot 1/2 cap');
 
@@ -207,7 +209,7 @@ async function main() {
   // 3. Real clang arm64-apple-ios17.0 & arm64e-apple-ios17.0 Mach-O HEX-SIG in WASM Slot 4
   // -------------------------------------------------------------------------
   results.push(await runTest('Track 3: Real arm64 & arm64e (PAC) Mach-O functions match live via WASM hex_hexsig_match_fn', async () => {
-    const sigManifestPath = path.join(ROOT, 'dist/hexsig-hub/manifest.json');
+    const sigManifestPath = path.join(sigDir, 'manifest.json');
     assert.ok(fs.existsSync(sigManifestPath), 'dist/hexsig-hub/manifest.json must exist');
     const sigManifest = validateHexSigHubManifest(JSON.parse(fs.readFileSync(sigManifestPath, 'utf8')));
 
@@ -215,7 +217,7 @@ async function main() {
     assert.ok(selected.length > 0);
     assert.equal(selected[0].packId, 'ios-arm64-macho', 'Mach-O iOS ARM64e must prioritize ios-arm64-macho');
 
-    const packGz = fs.readFileSync(path.join(ROOT, 'dist/hexsig-hub', selected[0].file));
+    const packGz = fs.readFileSync(path.join(sigDir, selected[0].file));
     const loaded = await loadHexSigPack(selected[0], { gzBytes: new Uint8Array(packGz), verifySha256: true });
     assert.equal(loaded.decoded.entryCount, 1500);
 
@@ -311,7 +313,12 @@ async function main() {
     const { code, stats } = refineAppleSwiftDecompile(rawPseudoC);
     assert.ok(code.includes('[self setObject:req forKey:@"token"]'), `objc_msgSend$ rewrite failed:\n${code}`);
     assert.ok(code.includes('[v1 dataTaskWithRequest:req completionHandler:cb]'), `objc_msgSend rewrite failed:\n${code}`);
-    assert.ok(code.includes('MyApp.ViewController.viewDidLoad() -> ()'), `Swift inline demangle failed:\n${code}`);
+    // #10186: a symbol reference shows the full Swift signature. At a
+    // call site the demangler must preserve the actual argument list.
+    const ref = refineAppleSwiftDecompile('id ref = &_$s5MyApp14ViewControllerC11viewDidLoadyyF;');
+    assert.equal(ref.code, 'id ref = &MyApp.ViewController.viewDidLoad() -> ();');
+    assert.match(code, /^  id v2 = MyApp\.ViewController\.viewDidLoad\(self\);$/m);
+    assert.doesNotMatch(code, /viewDidLoad\(\) -> \(\)\(self\)/);
     assert.ok(code.includes('MyApp::CryptoEngine::decrypt'), `MSVC inline demangle failed:\n${code}`);
     assert.ok(!code.includes('objc_retainAutoreleasedReturnValue'), 'ARC passthrough should be folded');
     assert.ok(!code.includes('objc_release(v1);'), 'objc_release statement should be elided');
@@ -329,7 +336,7 @@ async function main() {
   // 6. Windows PE Win32/Win64 Full TIL Pack (Ghidra windows_vs12_64.gdt) Live in WASM
   // -------------------------------------------------------------------------
   results.push(await runTest('Track 6: Windows PE fingerprint auto-selects win32-api-full & resolves Win32 APIs live in WASM', () => {
-    const tilManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/til-hub/manifest.json'), 'utf8'));
+    const tilManifest = JSON.parse(fs.readFileSync(path.join(tilDir, 'manifest.json'), 'utf8'));
     assert.ok(tilManifest.totalEntries + tilManifest.totalTypes >= 13000, 'TIL-Hub should have >= 13000 defs across 11 packs');
 
     const fp = fingerprintBinarySdk({
@@ -344,7 +351,7 @@ async function main() {
     assert.ok(match.selected.some((s) => s.pack.id === 'win32-api-full'), 'win32-api-full must be auto-selected for Windows PE');
 
     const ex = getHexEngineExports();
-    const winBytes = fs.readFileSync(path.join(ROOT, 'dist/til-hub/win32-api-full.til1'));
+    const winBytes = fs.readFileSync(path.join(tilDir, 'win32-api-full.til1'));
     assert.ok(winBytes.length <= 256 * 1024, 'win32-api-full <= 256 KiB Slot 1/2 cap');
 
     ex.hex_til_purge_packs();
@@ -370,7 +377,25 @@ async function main() {
   const passed = results.filter(Boolean).length;
   const failed = results.length - passed;
   console.log(`\n=== iOS Beyond-IDA Results: ${passed} passed, ${failed} failed ===`);
-  if (failed > 0) process.exit(1);
+  if (failed > 0) process.exitCode = 1;
 }
 
-main();
+// #10186: a clean checkout has no ignored dist/ packs. Build only absent
+// hubs with their production generators. Exercise the same on-disk checks
+// for existing hubs, including malformed or incomplete published contents.
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ios-hubs-'));
+try {
+  let tilDir = path.join(ROOT, 'dist/til-hub');
+  let sigDir = path.join(ROOT, 'dist/hexsig-hub');
+  if (!fs.existsSync(tilDir)) {
+    tilDir = path.join(scratch, 'til-hub');
+    await buildTilHub({ outDir: tilDir, quiet: true });
+  }
+  if (!fs.existsSync(sigDir)) {
+    sigDir = path.join(scratch, 'hexsig-hub');
+    runImportRizinSigdb({ outDir: sigDir, quiet: true });
+  }
+  await main(tilDir, sigDir);
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true });
+}

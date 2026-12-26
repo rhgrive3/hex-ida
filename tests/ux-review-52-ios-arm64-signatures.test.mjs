@@ -35,13 +35,16 @@ function hexToBytes(hexStr) {
 
 /**
  * Materialize concrete valid ARM64 bytes from a signature entry's pattern/mask,
- * filling wildcard bytes with non-zero branch/page offset bytes and appending valid ARM64 epilogue.
+ * filling only wildcard bits with branch/page offsets and appending a valid ARM64 epilogue.
  */
 function materializeArm64FromEntry(entry) {
   const len = entry.prologueLen ?? entry.length;
   const buf = new Uint8Array(Math.max(48, len + 16));
   for (let i = 0; i < len; i++) {
-    buf[i] = entry.mask[i] === 0xff ? entry.pattern[i] : ((0x14 + i * 3) & 0xff);
+    // #10186: for CCDirector's ADRP at byte 15, treating mask 0x9f as a
+    // full wildcard wrote 0x41 instead of 0xd0. Keep every fixed opcode bit.
+    const mask = entry.mask[i];
+    buf[i] = (entry.pattern[i] & mask) | ((0x14 + i * 3) & (0xff ^ mask));
   }
   // Fill trailing instructions with valid ARM64 NOP (d503201f) and RET (d65f03c0)
   for (let off = len; off + 4 <= buf.length - 4; off += 4) {
@@ -151,6 +154,10 @@ describe('Review Item 5.2 — iOS arm64 Game Library Signatures', () => {
       if (entry.archId === HEXSIG_ARCH_ARM64) {
         assert.equal(entry.prologueLen % 4, 0, `ARM64 prologueLen must be 4-byte aligned for ${entry.symbolName}`);
         const materialized = materializeArm64FromEntry(entry);
+        for (let i = 0; i < entry.prologueLen; i++) {
+          assert.equal((materialized[i] ^ entry.pattern[i]) & entry.mask[i], 0,
+            `${entry.symbolName} changed fixed bits at byte ${i}`);
+        }
         assert.equal(
           isPlausibleArm64Code(materialized),
           true,
@@ -204,7 +211,11 @@ describe('Review Item 5.2 — iOS arm64 Game Library Signatures', () => {
           }
         : {};
       functions.push({ vaHex, name: `sub_${(0x100004000 + idx * 0x100).toString(16)}`, size: 64, ...anchorProps });
-      bytesByVa.set(vaHex, materializeArm64FromEntry(entry));
+      const bytes = materializeArm64FromEntry(entry);
+      bytesByVa.set(vaHex, bytes);
+      const wasm = index.matchWasm(bytes, HEXSIG_ARCH_ARM64, { _engine: 'wasm' });
+      assert.equal(wasm?.exactPatternMatch, true, `expected WASM prologue match for ${t.symbol}`);
+      assert.equal(wasm.symbolName, t.symbol);
     });
 
     const scanner = createHexSigAutoScanner({
@@ -227,6 +238,35 @@ describe('Review Item 5.2 — iOS arm64 Game Library Signatures', () => {
       assert.equal(hit.libName, targets[i].vendor);
       assert.equal(hit.verdict, HEXSIG_VERDICT.AUTO_NAME);
       assert.ok(hit.score >= 820);
+    }
+  });
+
+  it('#10186 rejects the old malformed ADRP prologues even with a matching string', async () => {
+    const db = buildBuiltinHexSigDb();
+    const index = new HexSigIndex(db.entries, db.libs);
+    const scanner = createHexSigAutoScanner({ hexSigIndex: index, matchOpts: { preferWasm: false } });
+    for (const [symbol, corruptions] of [
+      ['CCDirector::sharedDirector', [[15, 0x41]]],
+      ['il2cpp_init', [[19, 0x4d]]],
+      ['FIRApp::configure', [[19, 0x4d], [23, 0x59]]],
+    ]) {
+      const entry = db.entries.find(e => e.symbolName === symbol && e.archId === HEXSIG_ARCH_ARM64);
+      const bytes = materializeArm64FromEntry(entry);
+      for (const [offset, value] of corruptions) {
+        assert.equal(entry.mask[offset], 0x9f);
+        bytes[offset] = value;
+      }
+      const wasm = index.matchWasm(bytes, HEXSIG_ARCH_ARM64, { _engine: 'wasm' });
+      assert.equal(wasm?.verdict, HEXSIG_VERDICT.REJECT, symbol);
+      const out = await scanner.run({
+        binaryMeta: { arch: 'arm64', format: 'macho', platform: 'ios' },
+        functions: [{ vaHex: '0x100004000', name: 'sub_100004000', size: 64, strings: entry.strings.slice(0, 1) }],
+        readFunctionBytes: async () => bytes,
+      });
+      assert.equal(out.status, AUTO_ANALYSIS_STATUS.DONE);
+      assert.deepEqual(out.errors, []);
+      assert.equal(out.scanned, 1);
+      assert.equal(out.named, 0, symbol);
     }
   });
 

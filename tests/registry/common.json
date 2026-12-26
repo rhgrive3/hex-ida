@@ -19081,12 +19081,7 @@
     {
       "path": "tests/v6-ios-beyond-ida.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "FAIL  Track 2: iOS Mach-O fingerprint auto-selects ios-sdk-core + apple-darwin-full & mounts live in WASM: AssertionError [ERR_ASSERTION]: d",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-oss-binexport2.test.mjs",

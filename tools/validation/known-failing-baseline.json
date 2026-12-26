@@ -84,7 +84,6 @@
     "tests/v6-auto-hexsig-scanner.test.mjs",
     "tests/v6-auto-til-loader.test.mjs",
     "tests/v6-clean-view-ui.test.mjs",
-    "tests/v6-ios-beyond-ida.test.mjs",
     "tests/v6-oss-llvm-demangle.test.mjs",
     "tests/v6-reactive-explorer-and-pseudocode-ux.test.mjs",
     "tests/v6-track02-struct-hexsig.test.mjs",
