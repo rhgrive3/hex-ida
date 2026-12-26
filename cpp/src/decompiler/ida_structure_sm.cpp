@@ -1206,8 +1206,8 @@ static TList tidy_tree(TreePool& tp, uint32_t nblk, TList list, bool* out_change
             if (b.tag != T_SIF || b.neg || b.b.len != 0u || b.a.len != 1u || tp.live[b.rec_idx].has_lits) break;
             if (has_side_effect_cond(b.cond) || has_cond_ternary_disallow(b.cond)) break;
             if (!same_single_jump(tp, aj, tp.elems[b.a.off])) break;
-            bool w1 = comb.find_c("&&") >= 0;
-            bool w2 = b.cond.find_c("&&") >= 0;
+            bool w1 = needs_logical_group(comb) || comb.find_c("&&") >= 0;
+            bool w2 = needs_logical_group(b.cond) || b.cond.find_c("&&") >= 0;
             uint32_t p1l = comb.n + (w1 ? 2u : 0u);
             uint32_t p2l = b.cond.n + (w2 ? 2u : 0u);
             if (p1l + p2l + 4u > 104u) break;
@@ -1681,8 +1681,8 @@ static void emit_tree_recs(StructCtx& ctx, const TreePool& tp, const uint32_t* l
       if (inner.tag != T_SIF || inner.b.len != 0u || tp.live[inner.rec_idx].has_lits) break;
       Str bc = cond_str(inner.cond, inner.neg);
       if (bc.empty() || has_side_effect_cond(bc) || has_cond_ternary_disallow(bc)) break;
-      bool w1 = comb.find_c("||") >= 0;
-      bool w2 = bc.find_c("||") >= 0;
+      bool w1 = needs_logical_group(comb) || comb.find_c("||") >= 0;
+      bool w2 = needs_logical_group(bc) || bc.find_c("||") >= 0;
       if (comb.n + (w1 ? 2u : 0u) + bc.n + (w2 ? 2u : 0u) + 4u > 104u) break;
       StrBuf sb;
       if (w1) sb.push_ch(ctx.arena, '(');

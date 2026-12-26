@@ -191,6 +191,51 @@ static void test_typed_compare_before_label(void) {
   assert(contains(txt, "uint8 v2;\nL_bb1:\n    v2 = a1 < a2;"));
 }
 
+// PR #10194 OUT-001. Check the actual type conversion for all operand
+// widths, both inlined and materialized. C promotes each signed cast to the
+// wider signed type (at least int), preserving its entire signed range.
+static void test_signed_compare_widths() {
+  const uint32_t nil = HEX_IR_NO_VAL;
+  CEmitInst insts[] = {
+    make_inst(HEX_IR_PARAM, 0, 32, 0, nil, nil, nil, 0, 0),
+    make_inst(HEX_IR_PARAM, 0, 64, 1, nil, nil, nil, 1, 0),
+    make_inst(HEX_IR_CMP, HEX_IR_CMP_SLT, 8, 2, 0, 1, nil, 0, 0),
+    make_inst(HEX_IR_RET, 0, 8, nil, 2, nil, nil, 0, 0),
+    make_inst(HEX_IR_RET, 0, 8, nil, 3, nil, nil, 0, 0),
+  };
+  uint32_t off[] = {0, 4};
+  const uint32_t soff[] = {0, 0};
+  CEmitFunctionView v{};
+  v.func_name = "cmp";
+  v.func_name_len = 3;
+  v.num_params = 2;
+  v.ret_width = 8;
+  v.num_blocks = 1;
+  v.block_inst_off = off;
+  v.insts = insts;
+  v.succ_off = soff;
+  const char* ops[] = {"<", "<=", ">", ">="};
+  for (unsigned lhs = 8; lhs <= 64; lhs *= 2) {
+    for (unsigned rhs = 8; rhs <= 64; rhs *= 2) {
+      insts[0].width = lhs;
+      insts[1].width = rhs;
+      for (unsigned op = 0; op < 4; ++op) {
+        insts[2].flags = HEX_IR_CMP_SLT + op;
+        for (unsigned tmp = 0; tmp < 2; ++tmp) {
+          insts[3] = tmp ? make_inst(HEX_IR_BINOP, HEX_IR_BIN_ADD, 8, 3, 2, 2, nil, 0, 0)
+                         : make_inst(HEX_IR_RET, 0, 8, nil, 2, nil, nil, 0, 0);
+          v.num_insts = off[1] = 4 + tmp;
+          char expected[80];
+          snprintf(expected, sizeof(expected), "%s (int%u)a1 %s (int%u)a2;",
+                   tmp ? "v2 =" : "return", lhs, ops[op], rhs);
+          assert(hex_decomp_emit_c_ex(&v, 32768, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+          assert(contains(hex_decomp_get_text_ptr(), expected));
+        }
+      }
+    }
+  }
+}
+
 static void test_nested_compare_parentheses(void) {
   // Use the outer comparison twice to exercise the temporary initializer,
   // then only once to compare the expression printed directly in return.
@@ -496,6 +541,7 @@ int main(void) {
   test_js_parity_add_and_hex();
   test_subopcodes_and_flag_masking();
   test_typed_compare_before_label();
+  test_signed_compare_widths();
   test_nested_compare_parentheses();
   test_negate_through_copies();
   test_while_header_with_executable_stmts();

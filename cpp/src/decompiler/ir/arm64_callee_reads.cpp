@@ -767,7 +767,11 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
         e.may_write = gp(17u) | gp(30u);
         return e;
       }
-      e.reads = gp(rd) | gp(rn) | gp(rm);
+      // PR #10194 DEC-R9-001. XPACI X0 (0xdac143e0) reads X0 only.
+      // In DAC1 forms bits 20:16 are fixed, unlike PACGA's Rm.
+      // Regression in test_arm64_callee_reads_native.cpp.
+      e.reads = gp(rd) | gp(rn);
+      if ((w >> 16) != 0xdac1u) e.reads |= gp(rm);
       e.may_write = gp(rd);
       return e;
     case DEC_LDR_LIT:

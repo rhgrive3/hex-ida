@@ -1040,6 +1040,8 @@ for (const method of ['put', 'del', 'batch']) {
       if (method !== 'del') assert.equal(DEC.decode(await client.get('s', 'first')), 'one');
       if (method !== 'put') assert.equal(await client.get('s', 'seed'), null);
       const before = await client.stats();
+      // #10194 ERR-R2-003: a fenced writer cannot report a healthy tier.
+      assert.equal(before.degraded, true);
       await assert.rejects(() => client.put('s', 'later', ENC.encode('two')),
         err => err.message === error.message && err.committed === undefined);
       assert.equal(await client.get('s', 'later'), null);
@@ -1055,6 +1057,7 @@ for (const method of ['put', 'del', 'batch']) {
       assert.equal(await client.get('s', 'later'), null);
       fail = false;
       const after = await client.put('s', 'later', ENC.encode('two'));
+      assert.equal((await client.stats()).degraded, false);
       assert.equal(after.lsn, committedLsn + 2, 'retry creates one checkpoint marker before accepting the next write');
       await client.close();
       await client.open(options);
@@ -1518,6 +1521,39 @@ test('#10174: reject an uncheckpointable shard list before WAL commit and permit
   assert.equal(await db.get(names[0], 'k'), null);
   assert.equal(DEC.decode(await db.get(names[16], 'k')), 'v');
   await db.close();
+});
+
+test('#10194 ERR-02: checkpoint rejection is retryable and never counted as success', async () => {
+  let fail = true, callbacks = 0, tasks = 0;
+  const q = new HexDbConverger({
+    store:{ async checkpoint() { if (fail) throw new Error('disk full'); } },
+    onCheckpoint() { callbacks++; },
+  });
+  q.enqueue({ run() { tasks++; } });
+  await assert.rejects(q.runSlice(), /disk full/);
+  assert.equal(q.getProgress().checkpointCount, 0);
+  assert.notEqual(q.state, 'CONVERGED');
+  assert.equal(callbacks, 0);
+  fail = false;
+  await q.runSlice();
+  assert.equal(q.getProgress().checkpointCount, 1);
+  assert.equal(q.state, 'CONVERGED');
+  assert.equal(callbacks, 1);
+  assert.equal(tasks, 1);
+});
+
+test('#10194 ERR-01: a scheduled slice failure stops with an observable error', async () => {
+  const q = new HexDbConverger({ store:{ async checkpoint() { throw new Error('disk full'); } } });
+  q.enqueue({ run() {} });
+  q.start();
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(q.getProgress().running, false);
+    assert.equal(q.getProgress().lastError, 'disk full');
+    assert.equal(q.getProgress().checkpointCount, 0);
+  } finally {
+    q.dispose();
+  }
 });
 
 let passed = 0;

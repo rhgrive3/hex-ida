@@ -3214,7 +3214,8 @@ export function parseLocalTypesHeader(source, options = {}) {
   function parseEnumSpecifier(fileScope=false) {
     const enumStart=consume(); // 'enum'
     skipAttributes();
-    if (peek()?.value === 'class' || peek()?.value === 'struct') {
+    const scoped = peek()?.value === 'class' || peek()?.value === 'struct';
+    if (scoped) {
       consume();
       skipAttributes();
     }
@@ -3290,6 +3291,31 @@ export function parseLocalTypesHeader(source, options = {}) {
         return (b & (b - 1n)) === 0n;
       });
       const def = { name: enumName, items, isBitmask, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
+      // #10194 ANA-R9-001 (tests/c11-spec-constructs.test.mjs): a bare
+      // enum containing 0x8000000000000000ULL needs U64 even during
+      // sizeof evaluation. Preserve fixed bases and the default int range.
+      if (!underlyingType && !scoped) {
+        let min = 0n, max = 0n;
+        for (const item of items) {
+          const value = BigInt(item.value);
+          if (value < min) min = value;
+          if (value > max) max = value;
+        }
+        if (min < -0x80000000n || max > 0x7fffffffn) {
+          const signed = min < 0n;
+          const size = !signed && max <= 0xffffffffn ? 4 : 8;
+          if (min < -0x8000000000000000n || max > (signed ? 0x7fffffffffffffffn : 0xffffffffffffffffn)) {
+            diagnostics.push({ line: enumStart.line, message: `Unrepresentable enum range for ${enumName}` });
+            def.layoutUnknown = true;
+            def.layoutState = 'partial';
+            enumUnderlyingSnapshots.set(def, { status:'ambiguous' });
+          } else {
+            const tilId = signed ? TIL_PRIM.I64 : size === 4 ? TIL_PRIM.U32 : TIL_PRIM.U64;
+            Object.assign(def, { size, align:size, signed, underlyingTilId:tilId });
+            enumUnderlyingSnapshots.set(def, { status:'known', size, align:size, signed, tilId });
+          }
+        }
+      }
       if (omittedItems.length) def.omittedItems = omittedItems;
       const enumDefContext = uncertainConditionByLine.get(enumStart.line) ?? '';
       if (underlyingType) {
@@ -3343,6 +3369,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       consume(); // '{'
       const structName = name || `__anon_${tagKind}_${++anonCounter}`;
       const fields = [];
+      let invalidMemberType = false;
       while (pos < tokens.length && peek()?.value !== '}') {
         const fieldAttr = skipAttributes();
         if (peek()?.value === '}') break;
@@ -3357,8 +3384,12 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
 
         const fieldLine = peek()?.line || 0;
+        const beforeSpec = diagnostics.length;
         const baseType = parseTypeSpecifier(depth + 1);
         if (!baseType) {
+          // #10194 ANA-R8-004: rejecting unsigned double must not shift
+          // a following char to offset 0 (tests/c11-spec-constructs.test.mjs).
+          invalidMemberType ||= diagnostics.length > beforeSpec;
           panicRecover();
           continue;
         }
@@ -3458,7 +3489,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
       }
       if (unresolvedMembers) diagnostics.push({line:startTok.line, message:`Unresolved conditional members for ${structName}`});
-      const layoutUnknown = unresolvedPack || unresolvedExtent || unresolvedAlign || unresolvedMembers;
+      const layoutUnknown = invalidMemberType || unresolvedPack || unresolvedExtent || unresolvedAlign || unresolvedMembers;
       const def = {
         kind: tagKind,
         name: structName,
@@ -3537,7 +3568,10 @@ export function parseLocalTypesHeader(source, options = {}) {
       else if (w === '_Complex' || w === '__complex__') hasComplex = true;
       else if (w !== 'int') other = w;
     }
-    if ((longCount > 0 && shortCount > 0) || (hasSigned && hasUnsigned)) {
+    // #10194 ANA-R8-004: diagnose unsigned double instead of discarding
+    // its invalid sign specifier (tests/c11-spec-constructs.test.mjs).
+    if ((longCount > 0 && shortCount > 0) || (hasSigned && hasUnsigned)
+        || ((hasFloat || hasDouble) && (hasSigned || hasUnsigned))) {
       diagnostics.push({ line, message: `Invalid type specifier combination '${words.join(' ')}'` });
       return null;
     }
@@ -3711,6 +3745,29 @@ export function parseLocalTypesHeader(source, options = {}) {
     let name = '';
     let arrayLen = null;
     let arrayLayoutUnknown = false;
+    // #10194 ANA-R8-001/003 (tests/c11-spec-constructs.test.mjs):
+    // a[4][] is incomplete, unlike a[][4]. A rounded dimension product
+    // (e.g. [2147483647][2147483647]) cannot certify an extent either.
+    function parseArrayDimensions() {
+      while (match('[')) {
+        if (match(']')) {
+          arrayLayoutUnknown ||= arrayLen !== null;
+          arrayLen = 0;
+          continue;
+        }
+        const expr = collectExprUntil(new Set([']']));
+        match(']');
+        const { value, unknownMacro } = evaluateAt(expr);
+        const dim = Number(value);
+        const count = (arrayLen ?? 1) * dim;
+        if (unknownMacro || value === null || !Number.isSafeInteger(dim) || dim < 0 || !Number.isSafeInteger(count)) {
+          arrayLayoutUnknown = true;
+          arrayLen = null;
+        } else {
+          arrayLen = count;
+        }
+      }
+    }
     let fpPtrDepth = 0;
     let isPtrToArray = false;
     if (peek()?.value === '(' && (peek(1)?.value === '*' || peek(1)?.value === '^')) {
@@ -3735,20 +3792,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (peek()?.type === 'ident') {
         name = consume().value;
       }
-      while (peek()?.value === '[') {
-        consume();
-        if (peek()?.value === ']') {
-          consume();
-          arrayLen = 0;
-        } else {
-          const expr = collectExprUntil(new Set([']']));
-          match(']');
-          const {value:val, unknownMacro} = evaluateAt(expr);
-          arrayLayoutUnknown ||= unknownMacro || val === null || !Number.isSafeInteger(Number(val)) || Number(val) < 0;
-          const dim = val !== null && Number(val) >= 0 ? Number(val) : 1;
-          arrayLen = arrayLen === null ? dim : arrayLen * dim;
-        }
-      }
+      parseArrayDimensions();
       let innerParenDepth = 0;
       while (pos < tokens.length) {
         const v = peek()?.value;
@@ -3773,22 +3817,22 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
     } else if (peek()?.type === 'ident') {
       name = consume().value;
-    }
-
-    while (!isPtrToArray && peek()?.value === '[') {
-      consume();
-      if (peek()?.value === ']') {
-        consume();
-        arrayLen = 0;
-      } else {
-        const expr = collectExprUntil(new Set([']']));
-        match(']');
-        const {value:val, unknownMacro} = evaluateAt(expr);
-        arrayLayoutUnknown ||= unknownMacro || val === null || !Number.isSafeInteger(Number(val)) || Number(val) < 0;
-        const dim = val !== null && Number(val) >= 0 ? Number(val) : 1;
-        arrayLen = arrayLen === null ? dim : arrayLen * dim;
+    } else if (peek()?.value === '(') {
+      // #10194 ANA-R8-002: int ((a))[2] names a. Only consume balanced
+      // grouping around the identifier (tests/c11-spec-constructs.test.mjs).
+      let n = 1;
+      while (peek(n)?.value === '(') n++;
+      if (peek(n)?.type === 'ident' && !TYPE_SPEC_KEYWORDS.has(peek(n).value)) {
+        let end = n + 1;
+        while (end <= 2 * n && peek(end)?.value === ')') end++;
+        if (end === 2 * n + 1) {
+          name = peek(n).value;
+          pos += end;
+        }
       }
     }
+
+    if (!isPtrToArray) parseArrayDimensions();
 
     const finalType = {
       ...baseType,
@@ -4065,9 +4109,10 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
 
     const startLine = t.line;
+    const beforeSpec = diagnostics.length;
     const baseType = parseTypeSpecifier(0, true);
     if (!baseType) {
-      diagnostics.push({ line: startLine, message: `Unexpected token '${t.value}'` });
+      if (diagnostics.length === beforeSpec) diagnostics.push({ line: startLine, message: `Unexpected token '${t.value}'` });
       panicRecover();
       continue;
     }
@@ -4952,6 +4997,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     let maxAlign = def.explicitAlign || 1;
     let maxUnionSize = 0;
 
+    let packedRemainder = 0;
     let bfActive = false;
     let bfUnitOffset = 0;
     let bfUnitSize = 0;
@@ -4973,6 +5019,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         const unitBits = unitSize * 8;
         if (f.bitWidth <= 0) {
           bfActive = false;
+          packedRemainder = 0;
           offset = alignUp(offset, effAlign);
           continue;
         }
@@ -4984,6 +5031,28 @@ export function parseLocalTypesHeader(source, options = {}) {
           });
           effBitWidth = unitBits;
         }
+        // #10194 ANA-R7-002 (tests/c11-spec-constructs.test.mjs):
+        // packed uchar:4, uint:5 occupies two bytes on GNU targets.
+        // Track the occupied bits even when the declared unit changes.
+        if (!msMemberAlignment && (def.pack > 0 || f.isPacked)) {
+          bfActive = false;
+          if (f.explicitAlign) {
+            packedRemainder = 0;
+            offset = alignUp(offset, effAlign);
+          }
+          const start = offset - (packedRemainder ? 1 : 0);
+          const bits = packedRemainder + effBitWidth;
+          const size = Math.ceil(bits / 8);
+          members.push({ name:f.name, type:f.type, offset:start, size, bfLsb:packedRemainder, bfWidth:effBitWidth });
+          if (def.kind === 'union') {
+            maxUnionSize = Math.max(maxUnionSize, size);
+          } else {
+            offset = start + size;
+            packedRemainder = bits % 8;
+          }
+          continue;
+        }
+        packedRemainder = 0;
         if (def.kind === 'union') {
           members.push({
             name: f.name,
@@ -5027,6 +5096,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
 
       bfActive = false;
+      packedRemainder = 0;
 
       const fieldSize = f.arrayLen === null
         ? elemSize
@@ -5061,8 +5131,18 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
 
     const totalRaw = def.kind === 'union' ? maxUnionSize : offset;
+    // #10194 ANA-R7-001 / R8-001 (tests/c11-spec-constructs.test.mjs):
+    // byte offsets only grow. A char[2^50] already overflows the IR
+    // bit count, so never publish the layout or cache its rounded size.
+    const size = alignUp(totalRaw, maxAlign);
+    if (!Number.isSafeInteger(size * 8)) {
+      diagnostics.push({ line:def.fields.at(-1)?.line || 0, message:`Unsafe layout size for ${def.name}` });
+      def.layoutUnknown = true;
+      def.layoutState = 'partial';
+      return;
+    }
     def.align = maxAlign;
-    def.size = alignUp(totalRaw, maxAlign);
+    def.size = size;
     def.members = members;
     resolvedLayoutCache.set(def, true);
     } finally {
@@ -5482,10 +5562,13 @@ export function compileParsedHeaderToIr(parsed, {
   for (const [name, td] of parsed.typedefs.entries()) {
     if(parsed.uncertainTypedefs?.has(name)||byValueUncertain(td))continue;
     if (!typeNameToTid.has(`typedef:${name}`) && !typeNameToTid.has(`struct:${name}`) && !typeNameToTid.has(`union:${name}`) && !typeNameToTid.has(`enum:${name}`)) {
+      // The same IR bound applies to a standalone array typedef (#10194 ANA-R8-001).
+      const bits = resolveTypeRefBits(td);
+      if (!Number.isSafeInteger(bits)) continue;
       const hex = typeRefToHexTypeId(td);
       allocTid(`typedef:${name}`, name, {
         kind: (hex >>> 21) & 0x07,
-        bits: resolveTypeRefBits(td),
+        bits,
         qualifiers: td.isConst ? TYPE_QUAL.CONST : 0,
         pointeeTid: hex & 0xFFFF,
       });

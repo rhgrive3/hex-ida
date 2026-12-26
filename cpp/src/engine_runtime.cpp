@@ -46,7 +46,6 @@ hex::Arena g_emit_arena;
 hex::Arena g_cfg_arena;
 hex::Arena g_loop_arena;
 bool g_initialized = false;
-bool g_external_arenas_bound = false;
 
 constexpr uint32_t kDecompScratchLeaseTag = 0x574F3553u;  // "WO5S"
 constexpr uint32_t kDecompEmitLeaseTag = 0x574F3545u;     // "WO5E"
@@ -56,20 +55,34 @@ constexpr uint32_t kMaxDynamicEmitBytes = 4u * 1024u * 1024u;
 
 #if !defined(__wasm__)
 constexpr size_t kNativeDecompPoolBytes = 42u * 1024u * 1024u;
-alignas(64) uint8_t g_native_decomp_pool[kNativeDecompPoolBytes];
 #endif
 
 extern "C" uint32_t hex_type_arena_reserved_end_page(void) __attribute__((weak));
 
-// PageBroker has a constexpr default constructor, so this global is constant-initialized
-// in BSS with a valid C++ object lifetime and zero __wasm_call_ctors overhead.
-hex::core::PageBroker g_decomp_broker{};
-hex::core::PageSpan g_dynamic_emit_lease{};
-hex::Arena g_dynamic_emit_arena;
+// Leases, their arena views and their backing pages share one lifetime.
+// Rebinding the engine invalidates both views, including on a failed upgrade.
+struct DecompMemory {
+#if !defined(__wasm__)
+  alignas(64) uint8_t native_pool[kNativeDecompPoolBytes];
+#endif
+  hex::core::PageBroker broker{};
+  hex::core::PageSpan emit_lease{};
+  hex::core::PageSpan scratch_lease{};
+  hex::Arena emit_arena;
+  hex::Arena scratch_arena;
+  bool external = false;
 
-hex::core::PageBroker& decomp_broker() {
-  return g_decomp_broker;
-}
+  void clear_views() {
+    emit_lease.clear();
+    emit_arena.init_fixed(nullptr, 0u);
+    scratch_lease.clear();
+    scratch_arena.init_fixed(nullptr, 0u);
+  }
+};
+
+// Keep startup constant-initialized. A dynamic WASM constructor can run
+// again at each exported entry and invalidate already-bound arena views.
+constinit DecompMemory g_decomp_memory{};
 
 uint32_t query_external_reserved_end_page() {
 #if defined(__wasm__)
@@ -91,7 +104,7 @@ uint32_t query_external_reserved_end_page() {
 }
 
 void ensure_decomp_broker_initialized() {
-  hex::core::PageBroker& broker = decomp_broker();
+  hex::core::PageBroker& broker = g_decomp_memory.broker;
   if (broker.initialized()) return;
 #if defined(__wasm__)
   const uint32_t cur_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
@@ -101,21 +114,10 @@ void ensure_decomp_broker_initialized() {
       start_page, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
 #else
   (void)broker.init_native(
-      g_native_decomp_pool, sizeof(g_native_decomp_pool),
-      HEX_PROFILE_MOBILE, static_cast<uint32_t>(sizeof(g_native_decomp_pool)));
+      g_decomp_memory.native_pool, sizeof(g_decomp_memory.native_pool),
+      HEX_PROFILE_MOBILE, static_cast<uint32_t>(sizeof(g_decomp_memory.native_pool)));
 #endif
 }
-
-void release_dynamic_emit_lease() {
-  if (g_dynamic_emit_lease.is_valid() && decomp_broker().initialized()) {
-    (void)decomp_broker().release_lease(&g_dynamic_emit_lease);
-  }
-  g_dynamic_emit_lease.clear();
-  g_dynamic_emit_arena.init_fixed(nullptr, 0u);
-}
-
-hex::core::PageSpan g_dynamic_scratch_lease{};
-hex::Arena g_dynamic_scratch_arena;
 
 uint32_t desired_decomp_scratch_bytes(uint32_t word_count) {
   if (word_count <= 64u) return 0u;
@@ -130,13 +132,10 @@ uint32_t desired_decomp_emit_bytes(uint32_t word_count) {
 }
 
 void release_all_dynamic_decomp_leases() {
-  if (decomp_broker().initialized()) {
-    decomp_broker().reset_all();
+  if (g_decomp_memory.broker.initialized()) {
+    g_decomp_memory.broker.reset_all();
   }
-  g_dynamic_emit_lease.clear();
-  g_dynamic_emit_arena.init_fixed(nullptr, 0u);
-  g_dynamic_scratch_lease.clear();
-  g_dynamic_scratch_arena.init_fixed(nullptr, 0u);
+  g_decomp_memory.clear_views();
 }
 
 struct ScopedPageLease {
@@ -152,17 +151,17 @@ size_t shared_scratch_budget_bytes() {
 }
 
 bool ensure_dynamic_decomp_leases(uint32_t word_count) {
-  if (g_external_arenas_bound) return true;
+  if (g_decomp_memory.external) return true;
   const uint32_t want_emit = desired_decomp_emit_bytes(word_count);
   const uint32_t want_scratch = desired_decomp_scratch_bytes(word_count);
   if (want_emit <= kEmitArenaBytes && want_scratch <= shared_scratch_budget_bytes()) {
     return true;
   }
   ensure_decomp_broker_initialized();
-  if (!decomp_broker().initialized()) return false;
+  if (!g_decomp_memory.broker.initialized()) return false;
 
-  const uint32_t cur_emit = g_dynamic_emit_lease.is_valid() ? g_dynamic_emit_lease.byte_len : 0u;
-  const uint32_t cur_scratch = g_dynamic_scratch_lease.is_valid() ? g_dynamic_scratch_lease.byte_len : 0u;
+  const uint32_t cur_emit = g_decomp_memory.emit_lease.is_valid() ? g_decomp_memory.emit_lease.byte_len : 0u;
+  const uint32_t cur_scratch = g_decomp_memory.scratch_lease.is_valid() ? g_decomp_memory.scratch_lease.byte_len : 0u;
   if (cur_emit >= want_emit && cur_scratch >= want_scratch) {
     return true;
   }
@@ -176,33 +175,30 @@ bool ensure_dynamic_decomp_leases(uint32_t word_count) {
 #if defined(__wasm__)
   const uint32_t cur_mem_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
   const uint32_t ext_end = query_external_reserved_end_page();
-  if (cur_mem_pages > decomp_broker().committed_pages() ||
-      ext_end > decomp_broker().base_page()) {
+  if (cur_mem_pages > g_decomp_memory.broker.committed_pages() ||
+      ext_end > g_decomp_memory.broker.base_page()) {
     const uint32_t next_start = (ext_end > cur_mem_pages) ? ext_end : cur_mem_pages;
-    if (decomp_broker().init_wasm_at(
+    if (g_decomp_memory.broker.init_wasm_at(
             next_start, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes) != HEX_OK) {
       release_all_dynamic_decomp_leases();
       return false;
     }
   } else {
-    decomp_broker().reset_all();
+    g_decomp_memory.broker.reset_all();
   }
 #else
-  decomp_broker().reset_all();
+  g_decomp_memory.broker.reset_all();
 #endif
-  g_dynamic_emit_lease.clear();
-  g_dynamic_emit_arena.init_fixed(nullptr, 0u);
-  g_dynamic_scratch_lease.clear();
-  g_dynamic_scratch_arena.init_fixed(nullptr, 0u);
+  g_decomp_memory.clear_views();
 
   if (target_emit > kEmitArenaBytes) {
-    if (decomp_broker().acquire_lease(target_emit, kDecompEmitLeaseTag, &g_dynamic_emit_lease) != HEX_OK) {
-      g_dynamic_emit_lease.clear();
+    if (g_decomp_memory.broker.acquire_lease(target_emit, kDecompEmitLeaseTag, &g_decomp_memory.emit_lease) != HEX_OK) {
+      g_decomp_memory.emit_lease.clear();
       return false;
     }
   }
   if (target_scratch > shared_scratch_budget_bytes()) {
-    const hex::core::PageBrokerStats st = decomp_broker().stats();
+    const hex::core::PageBrokerStats st = g_decomp_memory.broker.stats();
     const uint32_t max_pages = (st.soft_limit_pages < st.capacity_pages)
                                    ? st.soft_limit_pages
                                    : st.capacity_pages;
@@ -215,10 +211,10 @@ bool ensure_dynamic_decomp_leases(uint32_t word_count) {
     uint32_t try_bytes = (target_scratch <= avail_bytes) ? target_scratch : avail_bytes;
     try_bytes &= ~(hex::core::kWasmPageBytes - 1u);
     while (try_bytes >= kMinDynamicScratchBytes) {
-      if (decomp_broker().acquire_lease(try_bytes, kDecompScratchLeaseTag, &g_dynamic_scratch_lease) == HEX_OK) {
+      if (g_decomp_memory.broker.acquire_lease(try_bytes, kDecompScratchLeaseTag, &g_decomp_memory.scratch_lease) == HEX_OK) {
         break;
       }
-      g_dynamic_scratch_lease.clear();
+      g_decomp_memory.scratch_lease.clear();
       try_bytes /= 2u;
       try_bytes &= ~(hex::core::kWasmPageBytes - 1u);
     }
@@ -228,7 +224,7 @@ bool ensure_dynamic_decomp_leases(uint32_t word_count) {
 
 hex::Arena* select_decomp_emit_arena(uint32_t word_count, bool* out_oom = nullptr) {
   if (out_oom) *out_oom = false;
-  if (g_external_arenas_bound) {
+  if (g_decomp_memory.external) {
     g_emit_arena.reset();
     return &g_emit_arena;
   }
@@ -238,15 +234,15 @@ hex::Arena* select_decomp_emit_arena(uint32_t word_count, bool* out_oom = nullpt
     if (out_oom) *out_oom = true;
     return nullptr;
   }
-  if (desired <= kEmitArenaBytes || !g_dynamic_emit_lease.is_valid()) {
+  if (desired <= kEmitArenaBytes || !g_decomp_memory.emit_lease.is_valid()) {
     g_emit_arena.reset();
     return &g_emit_arena;
   }
-  if (decomp_broker().bind_arena(g_dynamic_emit_lease, &g_dynamic_emit_arena) != HEX_OK) {
+  if (g_decomp_memory.broker.bind_arena(g_decomp_memory.emit_lease, &g_decomp_memory.emit_arena) != HEX_OK) {
     g_emit_arena.reset();
     return &g_emit_arena;
   }
-  return &g_dynamic_emit_arena;
+  return &g_decomp_memory.emit_arena;
 }
 
 hex::Arena* select_decomp_scratch_arena(uint32_t word_count,
@@ -255,27 +251,30 @@ hex::Arena* select_decomp_scratch_arena(uint32_t word_count,
                                         bool* out_oom = nullptr) {
   (void)dynamic_scratch;
   if (out_oom) *out_oom = false;
-  if (g_external_arenas_bound) {
+  if (g_decomp_memory.external) {
     return &g_scratch_arena;
   }
   // select_decomp_emit_arena already prepared both leases. A second upgrade
   // here could invalidate its bound output arena when the scratch lease was capped.
   const uint32_t desired = desired_decomp_scratch_bytes(word_count);
-  if (desired <= shared_scratch_budget_bytes() || !g_dynamic_scratch_lease.is_valid()) {
+  if (desired <= shared_scratch_budget_bytes() || !g_decomp_memory.scratch_lease.is_valid()) {
     return &g_scratch_arena;
   }
-  if (decomp_broker().bind_arena(g_dynamic_scratch_lease, &g_dynamic_scratch_arena) != HEX_OK) {
+  if (g_decomp_memory.broker.bind_arena(g_decomp_memory.scratch_lease, &g_decomp_memory.scratch_arena) != HEX_OK) {
     return &g_scratch_arena;
   }
-  lease_guard.arena = &g_dynamic_scratch_arena;
-  return &g_dynamic_scratch_arena;
+  lease_guard.arena = &g_decomp_memory.scratch_arena;
+  return &g_decomp_memory.scratch_arena;
 }
 
 // Default decompile session backing legacy C/WASM getter exports (Phase 1).
 // Lifetime contract: pointers in g_default_decomp_session.result remain valid
 // only until the next decompile call resets g_emit_arena.
 static hex::decompiler::DecompSession g_default_decomp_session{};
-static hex::decompiler::AbiProfile g_default_abi_profile{};
+constexpr hex::decompiler::AbiProfile kDarwinProfile{
+    1u, 0u, hex::abi::Arm64AbiVariant::DARWIN_ARM64, false};
+constexpr hex::decompiler::AbiProfile kSwiftProfile{
+    2u, 0u, hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, true};
 
 void reset_shared_scratch_arena() {
   g_default_decomp_session.rodata = {};
@@ -353,8 +352,7 @@ HexStatus bind_external_arenas(
   g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   release_all_dynamic_decomp_leases();
-  g_external_arenas_bound = true;
-  g_default_abi_profile = hex::decompiler::AbiProfile{};
+  g_decomp_memory.external = true;
   g_default_decomp_session.abi = nullptr;
   bind_all_subsystems();
   clear_last_output();
@@ -408,8 +406,7 @@ HexStatus hex_engine_init(void) {
   g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   release_all_dynamic_decomp_leases();
-  g_external_arenas_bound = false;
-  g_default_abi_profile = hex::decompiler::AbiProfile{};
+  g_decomp_memory.external = false;
   g_default_decomp_session.abi = nullptr;
   bind_all_subsystems();
   clear_last_output();
@@ -482,7 +479,7 @@ static HexStatus hex_engine_decompile_arm64_core(
   // Cold-start outlier retry: if a function hit OOM on a lower size tier, retry once
   // at the capped maximum tier so order-of-execution never causes a spurious OOM.
   if (hex::runtime::should_retry_decomp_at_max_tier(
-          ir_st, g_external_arenas_bound,
+          ir_st, g_decomp_memory.external,
           active_scratch->capacity(), active_emit->capacity())) {
     bool retry_oom = false;
     hex::Arena* retry_emit = select_decomp_emit_arena(HEX_ENGINE_MAX_DECOMP_WORDS, &retry_oom);
@@ -518,24 +515,15 @@ HEX_WASM_EXPORT("hex_engine_decompile_set_abi_profile")
 HexStatus hex_engine_decompile_set_abi_profile(uint32_t target_kind) {
   ensure_initialized();
   if (target_kind == 0u) {
-    g_default_abi_profile = hex::decompiler::AbiProfile{};
     g_default_decomp_session.abi = nullptr;
     return HEX_OK;
   }
   if (target_kind == 1u) {
-    g_default_abi_profile = hex::decompiler::AbiProfile{};
-    g_default_abi_profile.target_kind = 1u;
-    g_default_abi_profile.variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
-    g_default_abi_profile.swift_abi = false;
-    g_default_decomp_session.abi = &g_default_abi_profile;
+    g_default_decomp_session.abi = &kDarwinProfile;
     return HEX_OK;
   }
   if (target_kind == 2u) {
-    g_default_abi_profile = hex::decompiler::AbiProfile{};
-    g_default_abi_profile.target_kind = 2u;
-    g_default_abi_profile.variant = hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
-    g_default_abi_profile.swift_abi = true;
-    g_default_decomp_session.abi = &g_default_abi_profile;
+    g_default_decomp_session.abi = &kSwiftProfile;
     return HEX_OK;
   }
   return HEX_ERR_INVALID_ARG;

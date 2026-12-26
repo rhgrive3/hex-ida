@@ -311,6 +311,13 @@ bool TidyCtx::init_and_parse() {
     item_idx_of_rec[i] = -1;
   }
 
+  // MEM-R7-001: direct tidy callers may bypass the pipeline's slice checks.
+  for (uint32_t i = 0; i < args->global_count; ++i) {
+    const auto& kv = args->globals[i];
+    if (kv.key_off > text_buf.n || kv.key_len > text_buf.n - kv.key_off ||
+        kv.val_off > text_buf.n || kv.val_len > text_buf.n - kv.val_off) return false;
+  }
+
   // 1. Register params
   for (uint32_t i = 0u; i < args->param_count; ++i) {
     const HexExprTidyKv& kv = args->params[i];
@@ -830,7 +837,7 @@ void TidyCtx::run_narrowing_passes() {
                   const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
                   if (parent.kind == NK_ASG && parent.text.eq_c("=")) continue;
                   if (parent.kind == NK_ASG &&
-                      (is_compound_mod_op(parent.text) || parent.text.eq_c("<<="))) {
+                      can_narrow_assignment(parent)) {
                     has_ub_op = true;
                     continue;
                   }
@@ -1146,7 +1153,7 @@ void TidyCtx::run_narrowing_passes() {
                       fits32(parent.b, &after))) { ok = false; break; }
               } else {
                 if (parent.kind == NK_ASG &&
-                    !(is_compound_mod_op(parent.text) || parent.text.eq_c("<<="))) { ok = false; break; }
+                    !can_narrow_assignment(parent)) { ok = false; break; }
               }
             } else {
               if (!read_safe(p, u.path_len, u.item_idx, nullptr, &after, mode)) { ok = false; break; }
@@ -1648,7 +1655,7 @@ void TidyCtx::run_narrowing_passes() {
         if (is_lhs(p, u.path_len)) {
           const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
           if (parent.kind == NK_ASG) {
-            if (!(is_compound_mod_op(parent.text) || parent.text.eq_c("<<="))) ok = false;
+            if (!can_narrow_assignment(parent)) ok = false;
           } else if (!((parent.kind == NK_UN || parent.kind == NK_POST) &&
                        (parent.text.eq_c("++") || parent.text.eq_c("--")))) {
             ok = false;
@@ -1810,7 +1817,7 @@ void TidyCtx::run_narrowing_passes() {
           if (auses[k].aid != ai) continue;
           const uint32_t* p = apaths.data + auses[k].path_off;
           uint32_t plen = auses[k].path_len;
-          if (plen < 2u) continue;
+          if (plen < 2u) { ok = false; break; }
           uint32_t node = p[plen - 1u];
           const ExprNode& parent = pool.nodes[p[plen - 2u]];
           if ((parent.kind == NK_IDX && parent.a == node) ||
@@ -1840,6 +1847,10 @@ void TidyCtx::run_narrowing_passes() {
                 if (ct.k == TK_PTR && ct.str.eq_c("_DWORD")) ++dword_casts;
               }
             }
+          } else {
+            // OUT-R7-002: foo(a) and p = a expose the original unsigned
+            // pointer type. Signed element reads cannot justify changing it.
+            ok = false;
           }
         }
         if (ok && signed_reads > dword_casts && arrays[ai].rec_idx >= 0) {

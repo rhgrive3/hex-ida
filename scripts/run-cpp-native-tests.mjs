@@ -345,7 +345,13 @@ async function main() {
       // contract test. Keep WASM entrypoint units out of the generic archive.
       // REG-IDA-UNIT needs the same signature/declaration parser as WASM.
       const idaUnits = name === 'test_wasm_batch_native' ? ['ida_passes_wasm.cpp', 'ida_style_prep.cpp']
-        : name === 'test_pr9993_recovery_contracts_native' ? ['ida_stages_wasm.cpp'] : [];
+        : name === 'test_pr9993_recovery_contracts_native' ? ['ida_stages_wasm.cpp']
+        : name === 'test_ida_output_native' ? [
+          'ida_structure_common.cpp', 'ida_structure_loops_a.cpp', 'ida_structure_loops_b.cpp',
+          'ida_structure_sm.cpp', 'ida_structure_wasm.cpp', 'ida_pointers_parse.cpp',
+          'ida_pointers_analyze.cpp', 'ida_pointers_rewrite.cpp', 'ida_passes_wasm.cpp',
+          'ida_style_prep.cpp', 'ida_expr_wasm.cpp', 'ida_expr_tidy.cpp', 'ida_expr_narrow.cpp', 'ida_expr_ast.cpp',
+        ] : [];
       for (const unit of idaUnits) {
         const source = path.join(CPP_SRC_DIR, 'decompiler', unit);
         const object = path.join(objDir, name + '_' + unit + '.o');

@@ -55,7 +55,6 @@ HsigLenSpan g_len_spans[32];
 uint32_t g_len_span_count = 0u;
 uint32_t g_masked_indices[kMaxIndexEntries];
 uint32_t g_masked_count = 0u;
-bool g_index_complete = false;
 
 inline bool index_entry_less(const HsigIndexEntry& a, const HsigIndexEntry& b) {
   // Primary: prologue_len DESC, Secondary: hash64 ASC, Tertiary: entry_idx ASC
@@ -105,7 +104,6 @@ bool is_pack_live() {
     g_index_count = 0u;
     g_len_span_count = 0u;
     g_masked_count = 0u;
-    g_index_complete = false;
     return false;
   }
   if ((info.flags & HEX_ARENA_FLAG_MOUNTED) == 0u ||
@@ -116,7 +114,6 @@ bool is_pack_live() {
     g_index_count = 0u;
     g_len_span_count = 0u;
     g_masked_count = 0u;
-    g_index_complete = false;
     return false;
   }
   return true;
@@ -774,10 +771,8 @@ inline void build_bss_index() {
   g_masked_count = 0u;
   g_len_span_count = 0u;
   if (g_pack.entry_count > kMaxIndexEntries) {
-    g_index_complete = false;
     return;
   }
-  g_index_complete = true;
   const uint32_t n = g_pack.entry_count;
   for (uint32_t i = 0u; i < n; ++i) {
     const uint32_t eoff = g_pack.entries_off + i * static_cast<uint32_t>(sizeof(HexSigEntry));

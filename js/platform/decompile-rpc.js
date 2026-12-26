@@ -345,12 +345,16 @@ async function ensureFallbackWasm(client) {
     // initWasm retains the module, so a respawned worker gets it back.
     fallbackHost.wasmReady = Promise.resolve(client.initWasm({ module }));
   }
-  const res = await fallbackHost.wasmReady;
-  if (!res || !res.ok) {
-    fallbackHost.wasmReady = null;
-    return false;
+  // #10194 ERR-R5-001 (tests/platform/decompile-offthread-fallback.test.mjs):
+  // retry a rejected initWasm next time without evicting a newer client's promise.
+  const ready = fallbackHost.wasmReady;
+  let initialized = false;
+  try {
+    initialized = Boolean((await ready)?.ok);
+    return initialized;
+  } finally {
+    if (!initialized && fallbackHost.wasmReady === ready) fallbackHost.wasmReady = null;
   }
-  return true;
 }
 
 // REG-DECOMPILE-OFFTHREAD-BINARY-RACE (review of the off-thread fallback,

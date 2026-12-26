@@ -41,22 +41,30 @@ alignas(4) static uint32_t g_io_out_len = 0u;
 
 static size_t   g_ast_cursor = 0u;
 static size_t   g_heap_cursor = 0u;
-static uint32_t g_rust_v0_steps = 0u;
-static bool     g_in_rust_v0 = false;
 static bool     g_arena_oom = false;
-static bool     g_out_overflowed = false;
-static bool     g_out_budget_exceeded = false;
+
+// All printers and scoped overrides share the same budget for one symbol.
+struct PrintState {
+  uint32_t rust_v0_steps = 0u;
+  bool in_rust_v0 = false;
+  bool overflowed = false;
+  bool budget_exceeded = false;
+
+  bool consume_step() {
+    if (!in_rust_v0 || ++rust_v0_steps <= kMaxRustV0PrintSteps) return true;
+    budget_exceeded = true;
+    return false;
+  }
+};
+static PrintState g_print{};
 
 extern "C" __attribute__((weak)) void hex_demangle_reset_swift_arena(void);
 
 inline void reset_arenas() {
   g_ast_cursor = 0u;
   g_heap_cursor = 0u;
-  g_rust_v0_steps = 0u;
-  g_in_rust_v0 = false;
   g_arena_oom = false;
-  g_out_overflowed = false;
-  g_out_budget_exceeded = false;
+  g_print = {};
   if (hex_demangle_reset_swift_arena) {
     hex_demangle_reset_swift_arena();
   }
@@ -454,7 +462,7 @@ inline bool starts_with(std::string_view haystack, std::string_view needle) noex
 }
 
 // Bounds-checked, zero-malloc OutputBuffer backed by hex_demangle_detail::g_out_buf.
-// Never calls realloc() or abort(); records truncation in both Overflowed and g_out_overflowed.
+// Never calls realloc() or abort(); records truncation in both Overflowed and g_print.overflowed.
 class OutputBuffer {
   static constexpr uint32_t kMaxPrintSteps = 32768u;
   char* Buffer = hex_demangle_detail::g_out_buf;
@@ -466,7 +474,7 @@ class OutputBuffer {
 
   void markOverflow() {
     Overflowed = true;
-    hex_demangle_detail::g_out_overflowed = true;
+    hex_demangle_detail::g_print.overflowed = true;
   }
 
   OutputBuffer& writeUnsigned(uint64_t N, bool isNeg = false) {
@@ -516,12 +524,9 @@ class OutputBuffer {
 
   OutputBuffer& operator+=(std::string_view R) {
     if (Overflowed) return *this;
-    if (hex_demangle_detail::g_in_rust_v0) {
-      if (++hex_demangle_detail::g_rust_v0_steps > hex_demangle_detail::kMaxRustV0PrintSteps) {
-        hex_demangle_detail::g_out_budget_exceeded = true;
-        PrintBudgetExceeded = true;
-        return *this;
-      }
+    if (!hex_demangle_detail::g_print.consume_step()) {
+      PrintBudgetExceeded = true;
+      return *this;
     }
     const size_t Size = R.size();
     if (Size == 0u) return *this;
@@ -541,12 +546,9 @@ class OutputBuffer {
 
   OutputBuffer& operator+=(char C) {
     if (Overflowed) return *this;
-    if (hex_demangle_detail::g_in_rust_v0) {
-      if (++hex_demangle_detail::g_rust_v0_steps > hex_demangle_detail::kMaxRustV0PrintSteps) {
-        hex_demangle_detail::g_out_budget_exceeded = true;
-        PrintBudgetExceeded = true;
-        return *this;
-      }
+    if (!hex_demangle_detail::g_print.consume_step()) {
+      PrintBudgetExceeded = true;
+      return *this;
     }
     if (CurrentPosition < BufferCapacity) {
       Buffer[CurrentPosition++] = C;
@@ -649,11 +651,8 @@ class ScopedOverride {
   ScopedOverride(T& Loc_, T NewVal) : Loc(Loc_), Original(Loc_) {
     Loc_ = std::move(NewVal);
     if constexpr (is_same_ty<T, size_t>::value) {
-      if (hex_demangle_detail::g_in_rust_v0) {
-        if (++hex_demangle_detail::g_rust_v0_steps > hex_demangle_detail::kMaxRustV0PrintSteps) {
-          hex_demangle_detail::g_out_budget_exceeded = true;
-          Loc_ = static_cast<T>(1000000u);
-        }
+      if (!hex_demangle_detail::g_print.consume_step()) {
+        Loc_ = static_cast<T>(1000000u);
       }
     }
   }
@@ -1290,10 +1289,10 @@ int32_t hex_demangle_symbol(
     if (!is_rust_v0_nesting_safe(sym, sym_len)) {
       return HEX_ERR_RESOURCE_LIMIT;
     }
-    hex_demangle_detail::g_in_rust_v0 = true;
+    hex_demangle_detail::g_print.in_rust_v0 = true;
     char* demangled = llvm::rustDemangle(std::string_view(sym, sym_len));
-    hex_demangle_detail::g_in_rust_v0 = false;
-    if (hex_demangle_detail::g_out_budget_exceeded) {
+    hex_demangle_detail::g_print.in_rust_v0 = false;
+    if (hex_demangle_detail::g_print.budget_exceeded) {
       return HEX_ERR_RESOURCE_LIMIT;
     }
     if (hex_demangle_detail::g_arena_oom) {
@@ -1304,7 +1303,7 @@ int32_t hex_demangle_symbol(
     }
     const size_t dlen = std::strlen(demangled);
     return copy_result_to_user(
-        demangled, dlen, hex_demangle_detail::g_out_overflowed, out_ptr, out_cap, out_len);
+        demangled, dlen, hex_demangle_detail::g_print.overflowed, out_ptr, out_cap, out_len);
   }
 
   // Itanium C++ or Rust Legacy (parsed via upstream LLVM ManglingParser)
@@ -1343,13 +1342,13 @@ int32_t hex_demangle_symbol(
         raw.data(), raw.size(), g_rust_legacy_tmp, sizeof(g_rust_legacy_tmp) - 1u);
     g_rust_legacy_tmp[n] = '\0';
     return copy_result_to_user(
-        g_rust_legacy_tmp, n, ob.isOverflowed() || hex_demangle_detail::g_out_overflowed,
+        g_rust_legacy_tmp, n, ob.isOverflowed() || hex_demangle_detail::g_print.overflowed,
         out_ptr, out_cap, out_len);
   }
 
   const std::string_view res = static_cast<std::string_view>(ob);
   return copy_result_to_user(
-      res.data(), res.size(), ob.isOverflowed() || hex_demangle_detail::g_out_overflowed,
+      res.data(), res.size(), ob.isOverflowed() || hex_demangle_detail::g_print.overflowed,
       out_ptr, out_cap, out_len);
 }
 

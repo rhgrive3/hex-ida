@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "hex_ida_structure.hpp"
+#include "decompiler/ida_condition.hpp"
 #include "hex_ida_passes.hpp"
 #include "decomp_arena.hpp"
 
@@ -256,7 +257,7 @@ struct GuardProof {
   Str bound_var = {nullptr, 0u};
 };
 GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_name,
-                                const BigConst& init_val, Str init_rhs, Str cond);
+                                const BigConst& init_val, Str init_rhs, Str cond, uint32_t depth = 0u);
 
 uint8_t type_bits(Str t);
 Str simplify_step_expr(VolatileArena& arena, Str var_name, Str expr, const IdentStats& stats);

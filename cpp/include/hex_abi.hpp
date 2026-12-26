@@ -41,7 +41,7 @@ namespace hex {
 
 class Arena {
  public:
-  Arena() : base_(nullptr), cursor_(0), capacity_(0), max_capacity_(0), allow_wasm_grow_(false) {}
+  constexpr Arena() : base_(nullptr), cursor_(0), capacity_(0), max_capacity_(0), allow_wasm_grow_(false) {}
 
   void init_external(uint8_t* buffer, size_t capacity, bool allow_wasm_grow = true, size_t max_capacity = 0) {
     base_ = buffer;

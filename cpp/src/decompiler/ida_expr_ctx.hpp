@@ -578,6 +578,16 @@ struct TidyCtx {
     vars[vid].narrowed_mode = m;
   }
 
+  // OUT-R7-001 (test_ida_output_native): uint64_t <<= 32 is defined,
+  // but uint32_t <<= 32 is not. Share the same admission rule across
+  // split live ranges, whole variables and mutual-copy candidates.
+  bool can_narrow_assignment(const ExprNode& node) const {
+    if (!node.text.eq_c("<<=")) return is_compound_mod_op(node.text);
+    if (node.b == kNoNode || pool.nodes[node.b].kind != NK_NUM) return false;
+    const NumVal count = parse_num_val(pool.nodes[node.b].text);
+    return count.valid && !count.overflow_u64 && count.val < 32ULL;
+  }
+
   // `tryNarrow(vid, type, mode)` (ida-expr.js L990-1026) — Guard 2 intact!
   bool try_narrow(uint32_t target_vid, const Type& t, NarrowMode mode) {
     const VarInfo& tv = vars[target_vid];
@@ -598,7 +608,7 @@ struct TidyCtx {
                   fits32(parent.b, &after))) return false;
           } else {
             if (parent.kind == NK_ASG &&
-                !(is_compound_mod_op(parent.text) || parent.text.eq_c("<<="))) return false;
+                !can_narrow_assignment(parent)) return false;
           }
         } else {
           if (!read_safe(p, u.path_len, u.item_idx, nullptr, &after, m)) return false;

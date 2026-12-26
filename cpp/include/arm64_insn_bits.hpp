@@ -79,9 +79,29 @@ inline constexpr bool is_ldapr_post_index(uint32_t w) {
   return (w & 0xBFFFFC00u) == 0x99C00800u;
 }
 
+inline constexpr bool is_ldapr_insn(uint32_t w) {
+  return (w & 0x3FFFFC00u) == 0x38BFC000u || is_ldapr_post_index(w);
+}
+
+// PR #10194 DEC-002. 0x5ac00000, 0x1ac04000 and 0x38bfc000 all
+// overwrite W0. Keep RMW and usage scans aligned (test_arm64_decode_native.cpp).
+inline constexpr bool is_one_source_bit_op(uint32_t w) {
+  if ((w & 0x7fff0000u) != 0x5ac00000u) return false;
+  const unsigned op = (w >> 10) & 63u;
+  return op <= 5u && (op != 3u || (w >> 31) != 0u);
+}
+
+inline constexpr bool is_crc32(uint32_t w) {
+  return (w & 0x7fe0e000u) == 0x1ac04000u &&
+         (((w >> 10) & 3u) == 3u) == ((w >> 31) != 0u);
+}
+
 // Lightweight GP write register mask matching decode_reg_usage(w).gp_write
 // for instructions that reach step 4 of scan_arm64_rmw_core.
 inline uint32_t gp_write_reg_mask(uint32_t w) {
+  if (is_one_source_bit_op(w) || is_crc32(w) || (is_ldapr_insn(w) && !is_ldapr_post_index(w))) {
+    return (w & 31u) == 31u ? 0u : 1u << (w & 31u);
+  }
   if (is_ldapr_post_index(w)) {
     const uint32_t rt = w & 31u, rn = (w >> 5) & 31u;
     return (rt < 31u ? 1u << rt : 0u) | (rn < 31u ? 1u << rn : 0u);
@@ -153,10 +173,21 @@ inline bool is_hw_crypto(uint32_t w) {
   return false;
 }
 
-inline bool is_ret(uint32_t w) {
-  return (w & 0xFFFFFC1Fu) == 0xD65F0000u ||  // RET Xn
-         w == 0xD65F0BFFu ||                  // RETAA
-         w == 0xD65F0FFFu;                    // RETAB
+// PR #10194 DEC-001. Share the target decoder's return set so scans stop at
+// e.g. 0xd69f0bff (ERETAA). Regression in test_arm64_decode_native.cpp.
+// RETAASPPC / RETABSPPC <label> (FEAT_PAuth_LR): 0101 0101 00 M imm16 11111, target = PC - imm16*4.
+// Guard PR9993-B8-98 (ledger row 98, docs/audit/repro-pr-9993-c2-arm64.mjs,
+// cpp/tests/test_pr9993_c2_contracts_native.cpp): all 16 imm16 bits are free. The previous mask
+// 0xffdfe01f also required imm16[15:8] == 0, so e.g. 0x5500201f (retaasppc #-1024, llvm-mc-18) and
+// 0x553fffff (retabsppc #-262140) decoded as OTHER, not RET/end/PAC.
+constexpr bool is_ret_sppc_imm(uint32_t w) { return (w & 0xffc0001fU) == 0x5500001fU; }
+
+constexpr bool is_ret(uint32_t w) {
+  return (w & 0xfffffc1fU) == 0xd65f0000U ||  // ret [Xn]
+         (w & 0xfffffbffU) == 0xd65f0bffU ||  // retaa / retab
+         is_ret_sppc_imm(w) ||                     // retaasppc / retabsppc
+         (w & 0xfffffbe0U) == 0xd65f0be0U ||  // retaasppcr / retabsppcr
+         (w & 0xfffffbffU) == 0xd69f0bffU;    // eretaa / eretab
 }
 
 inline bool is_pauth_br(uint32_t w) {
@@ -197,15 +228,90 @@ inline bool is_cond_branch(uint32_t w) {
   return false;
 }
 
-inline bool is_neon_struct_ldst(uint32_t w) {
+inline constexpr bool is_neon_struct_ldst(uint32_t w) {
   return (w & 0xBFBF0000u) == 0x0C000000u ||  // LD1..4 / ST1..4 multiple (no post-index)
          (w & 0xBFA00000u) == 0x0C800000u ||  // LD1..4 / ST1..4 multiple (post-index)
          (w & 0xBF9F0000u) == 0x0D000000u ||  // LD1..4 / ST1..4 single (no post-index)
          (w & 0xBF800000u) == 0x0D800000u;    // LD1..4 / ST1..4 single (post-index)
 }
 
-inline constexpr bool is_ldapr_insn(uint32_t w) {
-  return (w & 0x3FFFFC00u) == 0x38BFC000u || is_ldapr_post_index(w);
+struct NeonStructInfo {
+  bool valid;
+  bool is_load;
+  bool is_single;
+  bool is_replicate;
+  bool is_post;
+  bool is_q;
+  uint8_t struct_n;   // 1..4 for ld1..ld4 / st1..st4 / ld1r..ld4r
+  uint8_t num_regs;   // 1..4 registers in list
+  uint8_t elem_size;  // 1, 2, 4, or 8 bytes
+  uint8_t lane_index; // lane index for single-lane forms
+  uint8_t total_bytes;
+};
+
+constexpr NeonStructInfo decode_neon_struct(uint32_t w) {
+  NeonStructInfo info{};
+  if (!is_neon_struct_ldst(w)) return info;
+  info.is_q = ((w >> 30) & 1U) != 0U;
+  info.is_single = ((w >> 24) & 1U) != 0U;
+  info.is_post = ((w >> 23) & 1U) != 0U;
+  info.is_load = ((w >> 22) & 1U) != 0U;
+  if (!info.is_single) {
+    const uint32_t opcode = (w >> 12) & 0xfU;
+    const uint32_t size = (w >> 10) & 3U;
+    switch (opcode) {
+      case 0U: info.struct_n = 4U; info.num_regs = 4U; break;
+      case 2U: info.struct_n = 1U; info.num_regs = 4U; break;
+      case 4U: info.struct_n = 3U; info.num_regs = 3U; break;
+      case 6U: info.struct_n = 1U; info.num_regs = 3U; break;
+      case 7U: info.struct_n = 1U; info.num_regs = 1U; break;
+      case 8U: info.struct_n = 2U; info.num_regs = 2U; break;
+      case 10U: info.struct_n = 1U; info.num_regs = 2U; break;
+      default: return info;
+    }
+    if (!info.is_q && size == 3U && info.struct_n != 1U) return info;
+    info.elem_size = static_cast<uint8_t>(1U << size);
+    info.total_bytes = static_cast<uint8_t>(info.num_regs * (info.is_q ? 16U : 8U));
+    info.valid = true;
+    return info;
+  }
+  const uint32_t r_bit = (w >> 21) & 1U;
+  const uint32_t opcode = (w >> 13) & 7U;
+  const uint32_t s_bit = (w >> 12) & 1U;
+  const uint32_t size = (w >> 10) & 3U;
+  const uint8_t selem = static_cast<uint8_t>((((opcode & 1U) << 1) | r_bit) + 1U);
+  info.struct_n = selem;
+  info.num_regs = selem;
+  const uint32_t scale = opcode >> 1;
+  if (scale == 3U) {
+    if (!info.is_load || s_bit != 0U) return info;
+    info.is_replicate = true;
+    info.elem_size = static_cast<uint8_t>(1U << size);
+    info.total_bytes = static_cast<uint8_t>(selem * info.elem_size);
+    info.valid = true;
+    return info;
+  }
+  if (scale == 0U) {
+    info.elem_size = 1U;
+    info.lane_index = static_cast<uint8_t>(((info.is_q ? 1U : 0U) << 3) | (s_bit << 2) | size);
+  } else if (scale == 1U) {
+    if ((size & 1U) != 0U) return info;
+    info.elem_size = 2U;
+    info.lane_index = static_cast<uint8_t>(((info.is_q ? 1U : 0U) << 2) | (s_bit << 1) | (size >> 1));
+  } else {
+    if ((size & 2U) != 0U) return info;
+    if ((size & 1U) == 0U) {
+      info.elem_size = 4U;
+      info.lane_index = static_cast<uint8_t>(((info.is_q ? 1U : 0U) << 1) | s_bit);
+    } else {
+      if (s_bit != 0U) return info;
+      info.elem_size = 8U;
+      info.lane_index = info.is_q ? 1U : 0U;
+    }
+  }
+  info.total_bytes = static_cast<uint8_t>(selem * info.elem_size);
+  info.valid = true;
+  return info;
 }
 
 inline bool is_ldapur_stlur_insn(uint32_t w) {
@@ -484,7 +590,11 @@ inline InsnClass classify_insn(uint32_t w) {
     return (((w >> 22) & 3u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
   if (is_neon_struct_ldst(w)) {
-    return (((w >> 22) & 1u) != 0u) ? InsnClass::LOAD : InsnClass::STORE;
+    // PR #10194 DEC-003. 0x0c001000 has no register list and no store.
+    // Use the same decoder as the memory API (test_arm64_decode_native.cpp).
+    const auto info = decode_neon_struct(w);
+    if (!info.valid) return InsnClass::OTHER;
+    return info.is_load ? InsnClass::LOAD : InsnClass::STORE;
   }
   if ((w & 0x3A000000u) == 0x28000000u) {
     const uint32_t opc = (w >> 30) & 3u;
@@ -671,6 +781,8 @@ inline RegUsage decode_reg_usage(uint32_t w) {
 
   // NEON structure LD1..4 / ST1..4
   if (is_neon_struct_ldst(w)) {
+    const auto info = decode_neon_struct(w);
+    if (!info.valid) return u;
     const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
     const uint8_t rt = static_cast<uint8_t>(w & 31u);
     const bool is_load = ((w >> 22) & 1u) != 0u;
@@ -684,8 +796,13 @@ inline RegUsage decode_reg_usage(uint32_t w) {
       const uint8_t rm = static_cast<uint8_t>((w >> 16) & 31u);
       add_gp_r(rm);
     }
-    if (is_load) add_fp_w(rt, true);
-    else add_fp_r(rt);
+    // PR #10194 DEC-005. 0x4cc64bff writes V31,V0,V1. Lane loads
+    // preserve the other lanes (test_arm64_decode_native.cpp).
+    for (unsigned i = 0; i < info.num_regs; ++i) {
+      const uint8_t reg = (rt + i) & 31u;
+      if (is_load) add_fp_w(reg, true);
+      if (!is_load || (info.is_single && !info.is_replicate)) add_fp_r(reg);
+    }
     return u;
   }
 
@@ -786,6 +903,13 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
     add_gp_r(static_cast<uint8_t>((w >> 16) & 31u));
     add_gp_w(static_cast<uint8_t>(w & 31u), is64);
+    return u;
+  }
+
+  if (is_one_source_bit_op(w) || is_crc32(w)) {
+    add_gp_r((w >> 5) & 31u);
+    if (is_crc32(w)) add_gp_r((w >> 16) & 31u);
+    add_gp_w(w & 31u, !is_crc32(w) && (w >> 31) != 0);
     return u;
   }
 

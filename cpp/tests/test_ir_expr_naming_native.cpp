@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include "decompiler/ir/arm64_decode.hpp"
 
 #include "decompiler/ir/ir_core.hpp"
 #include "hex_deobf.hpp"
@@ -1202,7 +1204,45 @@ static void test_r2_f5_ir_expr_simplify_regressions() {
 
 }  // namespace
 
+static void test_width_sensitive_folds() {
+  // PR #10194 IR-001. Enumerate the matcher widths and high-product tags.
+  // The full input proof is in tools/validation/magic-division-proof.py.
+  for (uint32_t width = 0; width < 256; ++width) {
+    IrBuilder b;
+    const auto w = static_cast<uint8_t>(width);
+    const uint32_t a = b.konst(~0ULL), c = b.konst(3);
+    const uint32_t u = b.add(OP_MUL, w, a, c, kNoVal, 0, kMulSubopUmulh);
+    const uint32_t s = b.add(OP_MUL, w, a, c, kNoVal, 0, kMulSubopSmulh);
+    const uint32_t unknown = b.add(OP_MUL, w, a, c, kNoVal, 0, 3);
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, nullptr, nullptr);
+    CHECK(b.insts[unknown].op == OP_MUL);
+    if (w == 8u || w == 16u || w == 32u || w == 64u) {
+      CHECK(b.insts[u].op == OP_CONST && b.insts[u].imm == 2u);
+      CHECK(b.insts[s].op == OP_CONST && b.insts[s].imm == (~0ULL >> (64u - w)));
+    } else {
+      CHECK(b.insts[u].op == OP_MUL && b.insts[s].op == OP_MUL);
+    }
+  }
+
+  // IR-003. FCSEL S reads the selected scalar lane, never a GP conversion.
+  for (uint8_t cond : {0xeu, 0x0u}) {
+    IrBuilder b;
+    const uint32_t flags = b.add(OP_FLAG_SUB, 32, b.konst(1), b.konst(2));
+    const auto a = b.param(reg_slot_vec(0u)), c = b.param(reg_slot_vec(1u));
+    b.insts[a].reg_class = b.insts[c].reg_class = REG_CLASS_VEC;
+    const auto sel = b.add(OP_FP_SELECT, 32, flags, a, c, 0, cond);
+    auto& ins = b.insts[sel];
+    ins.reg_class = REG_CLASS_VEC;
+    ins.vec_subview = VEC_SUB_S;
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, nullptr, nullptr);
+    CHECK(ins.op == OP_FP_MOV && ins.subop == FP_MOV_REG);
+    CHECK(ins.width == 32 && ins.vec_subview == VEC_SUB_S && ins.src0 == (cond ? a : c));
+    CHECK(ins.src1 == kNoVal && ins.src2 == kNoVal);
+  }
+}
+
 int main() {
+  test_width_sensitive_folds();
   test_nzcv_comparison_folding();
   test_pointer_and_array_recognition();
   test_magic_division_and_modulo();

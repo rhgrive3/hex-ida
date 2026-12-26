@@ -31,6 +31,11 @@
 
 namespace hex::decompiler::ir {
 
+// A bounded stack-frame replay query. True includes incomplete walks.
+bool stack_frame_may_depend_on_clobber(const SsaFunction& fn, uint32_t root,
+                                       const SpOffsetTable& sp, int64_t base,
+                                       int64_t saved_top, bool darwin);
+
 // Determine whether bytes from a particular store can reach a memory use.
 // Each PHI predecessor is checked separately. Unknown addresses cannot prove
 // an overwrite and unknown memory history conservatively retains the store.

@@ -539,12 +539,6 @@ bool same_elem_type(VolatileArena& a, Str a_ty, Str b_ty) {
   return ca != CANON_NONE && ca == canon_elem_of(eb);
 }
 
-bool same_deref_width(VolatileArena& a, Str a_ty, Str b_ty) {
-  if (same_elem_type(a, a_ty, b_ty)) return true;
-  uint32_t wa = deref_int_width_of(elem_type(a, a_ty));
-  return wa != 0u && wa == deref_int_width_of(elem_type(a, b_ty));
-}
-
 bool find_sig_param_parens(Str code, uint32_t& out_open, uint32_t& out_close) {
   int32_t close = -1;
   for (int32_t i = static_cast<int32_t>(code.n) - 1; i >= 0; --i) {

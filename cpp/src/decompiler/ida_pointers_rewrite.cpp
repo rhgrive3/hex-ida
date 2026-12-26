@@ -676,7 +676,8 @@ static Str fold_cast_subscript_existing_rw(VolatileArena& a, Str code, const AVe
     const ExistingPtr& ex = existing_ptrs[ei];
     if (ex.elem.eq_c("void") || ex.elem.starts_with_c("volatile ") ||
         (ex.is_array && elem_size_of(ex.elem) < 4u)) continue;
-    if (!same_deref_width(a, celem, ex.elem)) continue;
+    // OUT-R9-002: ((int32_t*)p)[i] >> 2 needs the signed read, even on uint32_t* p.
+    if (!same_elem_type(a, celem, ex.elem)) continue;
     int32_t br_cl = -1;
     int32_t bd = 0;
     for (uint32_t k = q; k < code.n; ++k) {
@@ -758,14 +759,17 @@ static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
       const ExistingPtr& ex = existing_ptrs[ei];
       if (ex.elem.eq_c("void") || ex.elem.starts_with_c("volatile ") ||
           (ex.is_array && elem_size_of(ex.elem) < 4u) || !contains_sub_rw(sp.operand, ex.name)) continue;
-      bool match_elem = sp.is_deref ? same_deref_width(a, sp.elem, ex.elem) : same_elem_type(a, sp.elem, ex.elem);
+      bool match_elem = same_elem_type(a, sp.elem, ex.elem);
       if (!match_elem) continue;
       if (!sp.parenthesized && sp.operand.eq(ex.name)) {
         matched_ei = static_cast<int32_t>(ei);
         break;
       }
       AVec<Term> off;
-      if (decompose_existing_ptr_addr_rw(a, sp.operand, ex.name, off, used_byte_cast)) {
+      // OUT-R9-001: commit byte units only for the winning base.
+      bool byte_candidate = false;
+      if (decompose_existing_ptr_addr_rw(a, sp.operand, ex.name, off, byte_candidate)) {
+        used_byte_cast = byte_candidate;
         matched_ei = static_cast<int32_t>(ei);
         matched_off = off;
         break;
@@ -1400,7 +1404,8 @@ static bool match_call_arg_arr_at(Str code, uint32_t pos, Str arr_name,
   if (pos >= code.n || (code.p[pos] != '(' && code.p[pos] != ',')) return false;
   uint32_t p = pos + 1;
   while (p < code.n && is_ws(code.p[p])) ++p;
-  if (p < code.n && code.p[p] == '(') {
+  const bool cast = p < code.n && code.p[p] == '(';
+  if (cast) {
     int32_t cl = match_paren(code, p);
     if (cl > static_cast<int32_t>(p)) {
       Str cty = code.slice(p + 1, static_cast<uint32_t>(cl)).trim();
@@ -1448,7 +1453,9 @@ static bool match_call_arg_arr_at(Str code, uint32_t pos, Str arr_name,
   while (p < code.n && is_ws(code.p[p])) ++p;
   if (p >= code.n || (code.p[p] != ',' && code.p[p] != ')')) return false;
   out_arr_at = arr_at;
-  out_off_str = off_str;
+  // OUT-R10-001 (test_ida_output_native): casts to an integer or void*
+  // keep byte arithmetic. Only direct buf + 8 needs element rescaling.
+  out_off_str = cast ? Str{nullptr, 0} : off_str;
   out_match_end = end_before_ws;
   return true;
 }

@@ -274,7 +274,6 @@ bool is_byte_elem(Str t);
 Str norm_type(VolatileArena& a, Str t);
 Str elem_type(VolatileArena& a, Str t);
 bool same_elem_type(VolatileArena& a, Str a_ty, Str b_ty);
-bool same_deref_width(VolatileArena& a, Str a_ty, Str b_ty);
 bool find_sig_param_parens(Str code, uint32_t& out_open, uint32_t& out_close);
 bool is_std_member_name(Str fn_name);
 int32_t match_paren(Str s, uint32_t open);
