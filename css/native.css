@@ -22,6 +22,7 @@
   --nt-tint: #0068da;
   --nt-select: #0a64d8;
   --nt-select-text: #fff;
+  --nt-rest: #d6d6da;
   --nt-menu: rgb(246 246 247 / .86);
   --nt-cell: #ffffff; --nt-cells: rgb(0 0 0 / .028); --nt-field: #ffffff; --nt-edge: rgb(0 0 0 / .18);
 
@@ -48,7 +49,7 @@
 :root:not([data-theme="light"]) {
   --nt-window: #1e1e1f; --nt-sidebar: #2a2a2c; --nt-bar: #2c2c2e; --nt-pane: #252527; --nt-line: #0d0d0e; --nt-hair: rgb(255 255 255 / .09);
   --nt-fill: rgb(255 255 255 / .08); --nt-fill-2: rgb(255 255 255 / .14); --nt-control: #5c5c60; --nt-group: #2c2c2e; --nt-stripe: #252526;
-  --nt-label: #ececee; --nt-label-2: #a5a5ab; --nt-label-3: #929298; --nt-tint: #3f9bff; --nt-select: #0a5fcf; --nt-menu: rgb(44 44 47 / .82);
+  --nt-label: #ececee; --nt-label-2: #a5a5ab; --nt-label-3: #929298; --nt-tint: #3f9bff; --nt-select: #0a5fcf; --nt-rest: #48484b; --nt-menu: rgb(44 44 47 / .82);
   --nt-cell: #313134; --nt-cells: rgb(255 255 255 / .045); --nt-field: #1b1b1c; --nt-edge: rgb(255 255 255 / .14); --ui-surface-2: #2c2c2e; --ui-surface-3: #3a3a3c; --ui-accent-soft: #17375e; --ui-danger: #ff6961; --ui-warning: #ffd426;
   --ui-confirmed: #32d158; --ui-likely: #ffb340; --ui-contradicted: #ff6961; --syntax-muted: #87878d; --syntax-op: #ececee; --syntax-flow: #ff7ab2;
   --syntax-reg: #7fd3ea; --syntax-num: #d9c97c; --map-gap: #171718; --map-named: #6d6d73; --map-named-2: #5c5c61; --map-unnamed: #38383b;
@@ -58,7 +59,7 @@
 :root[data-theme="dark"] {
   --nt-window: #1e1e1f; --nt-sidebar: #2a2a2c; --nt-bar: #2c2c2e; --nt-pane: #252527; --nt-line: #0d0d0e; --nt-hair: rgb(255 255 255 / .09);
   --nt-fill: rgb(255 255 255 / .08); --nt-fill-2: rgb(255 255 255 / .14); --nt-control: #5c5c60; --nt-group: #2c2c2e; --nt-stripe: #252526;
-  --nt-label: #ececee; --nt-label-2: #a5a5ab; --nt-label-3: #929298; --nt-tint: #3f9bff; --nt-select: #0a5fcf; --nt-menu: rgb(44 44 47 / .82);
+  --nt-label: #ececee; --nt-label-2: #a5a5ab; --nt-label-3: #929298; --nt-tint: #3f9bff; --nt-select: #0a5fcf; --nt-rest: #48484b; --nt-menu: rgb(44 44 47 / .82);
   --nt-cell: #313134; --nt-cells: rgb(255 255 255 / .045); --nt-field: #1b1b1c; --nt-edge: rgb(255 255 255 / .14); --ui-surface-2: #2c2c2e; --ui-surface-3: #3a3a3c; --ui-accent-soft: #17375e; --ui-danger: #ff6961; --ui-warning: #ffd426;
   --ui-confirmed: #32d158; --ui-likely: #ffb340; --ui-contradicted: #ff6961; --syntax-muted: #87878d; --syntax-op: #ececee; --syntax-flow: #ff7ab2;
   --syntax-reg: #7fd3ea; --syntax-num: #d9c97c; --map-gap: #171718; --map-named: #6d6d73; --map-named-2: #5c5c61; --map-unnamed: #38383b;
@@ -66,15 +67,7 @@
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
-:root.nt-inactive { --nt-select: #dcdcde; --nt-select-text: var(--nt-label); }
-@media (prefers-color-scheme: dark) {
-:root:not([data-theme="light"]).nt-inactive {
-  --nt-select: #464648;
-}
-}
-:root[data-theme="dark"].nt-inactive {
-  --nt-select: #464648;
-}
+:root.nt-inactive { --nt-select: var(--nt-rest); --nt-select-text: var(--nt-label); }
 
 /* ── behaviour of an app, not of a page ───────────────────────────────── */
 .app, .menu, .sheet, .auto-hud { cursor: default; -webkit-user-select: none; user-select: none; }
@@ -187,8 +180,7 @@
   .app .ui-nav-item::after, .app .ui-nav-item::before { content: none; }
   .app .ui-nav-item .ui-nav-icon { width: 17px; height: 17px; color: var(--nt-tint); }
   .app .ui-nav-item .ui-nav-label { font-size: 13px; line-height: 1; color: inherit; font-weight: inherit; }
-  .app .ui-nav-item[aria-current="page"] { background: var(--nt-select); color: var(--nt-select-text); box-shadow: none; }
-  .app .ui-nav-item[aria-current="page"] .ui-nav-icon { color: inherit; }
+  .app .ui-nav-item[aria-current="page"] { background: var(--nt-rest); color: var(--nt-label); font-weight: 500; box-shadow: none; }
 
   .app > .ui-function-list { grid-area: 2 / 1 / -1 / 2; z-index: 0; margin: 128px 0 34px; width: auto; height: auto; min-height: 0; border: 0; background: transparent; display: flex; flex-direction: column; }
   .ui-function-list-head { padding: 0 10px 6px; border: 0; background: transparent; }
@@ -842,3 +834,22 @@ html.ai-docked .nt-ins-facts { display: none; }
 }
 .app .ui-screen[data-screen="finding"] .ui-card > .ui-card-title { padding: 0; font: 700 20px/1.35 var(--ui-sans); color: var(--nt-label); }
 @media (max-width: 743.98px) { .app .ui-screen[data-screen="function"] .ui-runtime-grid .ui-card-body { padding-inline: 14px; } }
+
+/* ── one strong blue ──────────────────────────────────────────────────────
+   A Mac draws the selection in the accent colour only in the list that has the
+   keyboard (selectedContentBackgroundColor); a selection anywhere else in the
+   window stays, in grey (unemphasizedSelectedContentBackgroundColor). Arriving
+   on a screen, the content has the keyboard; tabbing into the source list, a
+   field or the assistant hands the colour over. */
+:root:has(:is(.ui-bottom-nav, .ui-function-list, .ui-product-chrome, .addrbar, .ui-tab-rail, .ai-panel) :focus-visible) :is(.viewport, .nt-split) { --nt-select: var(--nt-rest); --nt-select-text: var(--nt-label); }
+.app :is(.ui-nav-item, .ui-tab, .ui-function-list-row, .ui-list-row):focus-visible { outline-offset: -2px; }
+@media (min-width: 1000px), (min-width: 744px) and (min-height: 500px) {
+  .app .ui-nav-item:focus-visible, .app .ui-nav-item[aria-current="page"]:focus-visible,
+  .app .ui-function-list .ui-function-list-row:focus-visible, .app .ui-screen[data-screen="explorer"] .ui-tab-rail .ui-tab:focus-visible { background: var(--nt-select); color: var(--nt-select-text); outline: 0; box-shadow: none; }
+  .app .ui-nav-item:focus-visible .ui-nav-icon { color: inherit; }
+  .ui-function-list .ui-function-list-row[aria-current="true"], .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-rest); }
+  /* beside a coloured row a push button is a plain push button */
+  .app .nt-detail-actions .ui-primary-action { background: var(--nt-fill-2); color: var(--nt-label); font-weight: 400; }
+  .nt-detail .ui-finding-insn:last-child { background: var(--nt-fill-2); }
+}
+.app .ui-investigate-hero .ui-investigate-all { background: var(--nt-fill-2); color: var(--nt-label); font-weight: 400; } .app .ui-investigate-all svg { color: var(--nt-tint); }
