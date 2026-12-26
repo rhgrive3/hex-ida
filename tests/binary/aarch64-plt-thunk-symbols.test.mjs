@@ -237,6 +237,16 @@ test('synthetic stripped AArch64 ELF registers stub symbols for each proven PLT 
   }
 });
 
+test('STT_FILE cannot name an AArch64 thunk through PT_DYNAMIC', () => {
+  for (const sectionless of [false, true]) {
+    const { bytes, symbolNames } = buildAarch64PltElf({ sectionless });
+    bytes[DYNSYM_OFF + 24 + 4] = 4; // STB_LOCAL | STT_FILE in slot 1
+    const index = new SymbolIndex({ ...analysisFromBinaryImage(parseELF(bytes)) });
+    assert.notEqual(index.nameAt(RESOLVER + 32n), symbolNames[0]);
+    assert.equal(index.nameAt(RESOLVER + 48n), symbolNames[1]);
+  }
+});
+
 test('sectionless AArch64 ELF resolves PLT thunk symbols via PT_DYNAMIC', () => {
   const { bytes, symbolNames } = buildAarch64PltElf({ sectionless: true });
   const image = parseELF(bytes);

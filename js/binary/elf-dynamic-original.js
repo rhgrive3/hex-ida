@@ -675,7 +675,7 @@ function attachAarch64StructuralPltResolver(r, tags, image, bits, relocs, reloca
   for (const thunk of thunks) {
     if (!Number.isSafeInteger(thunk.symIndex) || thunk.symIndex <= 0) continue;
     const sym = byIndex.get(thunk.symIndex);
-    if (!sym || typeof sym.name !== 'string' || !sym.name) continue;
+    if (!sym || sym.kind === 'file' || typeof sym.name !== 'string' || !sym.name) continue;
     const dedupeKey = `${thunk.address}:${sym.name}`;
     if (existingPltStubs.has(dedupeKey)) continue;
     existingPltStubs.add(dedupeKey);
@@ -737,6 +737,9 @@ function parseDynamicSymbols(r, image, bits, symtabVa, syment, count, stringAt, 
     // anonymous `bind-N` bucket (#5844).
     const binding = bind === 0 ? 'local' : bind === 1 ? 'global' : bind === 2 ? 'weak' : bind === STB_GNU_UNIQUE ? 'gnu-unique' : `bind-${bind}`;
     const kind = dynamicSymbolKind(type);
+    // REG-ELF-STT-FILE (tests/issue-8096-elf-unmapped-relocation-target.mjs):
+    // even malformed global DT_SYMTAB file records cannot name a VA or import.
+    const file = kind === 'file';
     const ver = versions.get(i) || null;
     const ifunc = type === STT_GNU_IFUNC && defined === true && !common;
     const riscvVariantCcFlag = Number(image?.metadata?.machine) === 243 && (other & 0x80) !== 0;
@@ -750,10 +753,11 @@ function parseDynamicSymbols(r, image, bits, symtabVa, syment, count, stringAt, 
     const isArm32 = Number(image?.metadata?.machine) === 40 || image?.arch === 'arm';
     const isThumb = isArm32 && (type === 2 || type === STT_GNU_IFUNC) && (value & 1n) === 1n;
     const effectiveValue = isThumb ? (value & ~1n) : value;
-    const sym = { name, address: tls ? null : unallocatedOrUndefined ? 0n : sectionIdentity.known ? effectiveValue : null, originalValue: value, isThumb, size, kind, binding, defined, sectionIndex: sectionIdentity.known ? sectionIdentity.index : null, visibility: other & 3, stOther: other, processorSpecificOther: other & ~3, riscvVariantCcFlag, riscvVariantCc, aarch64VariantPcsFlag, aarch64VariantPcs, callingConvention: aarch64VariantPcs ? 'aarch64-variant-pcs' : riscvVariantCc ? 'riscv-vector-variant' : null, source: 'PT_DYNAMIC', index: i, tableIndex: -1, versionIndex: ver?.index ?? null, version: ver?.name ?? null, versionHidden: ver?.hidden ?? false, versionLibrary: ver?.library ?? null, ...(tls ? { tlsOffset: value } : {}), ...(common ? { commonAlignment: value, commonSize: size, allocation: 'common-unallocated' } : {}), addressDomain: tls ? 'tls-offset' : common ? 'common-unallocated' : 'virtual', ...(ifunc ? { resolverAddress:effectiveValue, resolution:'runtime-resolver' } : {}) };
+    const sym = { name, address: tls || file ? null : unallocatedOrUndefined ? 0n : sectionIdentity.known ? effectiveValue : null, originalValue: value, isThumb, size, kind, binding, defined, sectionIndex: sectionIdentity.known ? sectionIdentity.index : null, visibility: other & 3, stOther: other, processorSpecificOther: other & ~3, riscvVariantCcFlag, riscvVariantCc, aarch64VariantPcsFlag, aarch64VariantPcs, callingConvention: aarch64VariantPcs ? 'aarch64-variant-pcs' : riscvVariantCc ? 'riscv-vector-variant' : null, source: 'PT_DYNAMIC', index: i, tableIndex: -1, versionIndex: ver?.index ?? null, version: ver?.name ?? null, versionHidden: ver?.hidden ?? false, versionLibrary: ver?.library ?? null, ...(tls ? { tlsOffset: value } : {}), ...(common ? { commonAlignment: value, commonSize: size, allocation: 'common-unallocated' } : {}), addressDomain: file ? 'file' : tls ? 'tls-offset' : common ? 'common-unallocated' : 'virtual', ...(ifunc ? { resolverAddress:effectiveValue, resolution:'runtime-resolver' } : {}) };
     out.push(sym);
     if (!name) continue;
     image.symbols.push(sym);
+    if (file) continue;
     const externallyVisible = bind === 1 || bind === 2 || bind === STB_GNU_UNIQUE;
     if (defined === false && externallyVisible) {
       if (budget && !budget.claimOutput(1, 160, 'PT_DYNAMIC imports')) break;
@@ -956,7 +960,14 @@ function attachDynamicRelocations(image, relocs, symbols, symtabInfo = null) {  
     // remains governed by the RELR decoder/mapping checks rather than this
     // type-width table. Explicit REL/RELA-style records must have known width
     // on recognized machines.
-    const sym = byIndex.get(rel.symIndex) || null;
+    // REG-ELF-STT-FILE (issue-8096): STN_UNDEF never references slot zero.
+    const sym = rel.symIndex === 0 ? null : byIndex.get(rel.symIndex) || null;
+    // REG-ELF-STT-FILE: a malformed JUMP_SLOT must not synthesize an
+    // import for a filename (tests/issue-8096-elf-unmapped-relocation-target.mjs).
+    if (sym?.kind === 'file') {
+      markDynamicPartial(image, `${rel.source} relocation references STT_FILE symbol ${rel.symIndex}`);
+      continue;
+    }
     let width = rel.type == null
       ? (rel.relative === true || rel.source === 'PT_DYNAMIC-RELR' ? BigInt(image.bits === 64 ? 8 : 4) : undefined)
       : relocationFieldWidth(Number(image.metadata.machine), rel.type, image.bits);
@@ -1050,7 +1061,7 @@ function symbolCountFromGnuHash(r, hashVa, image, bits, { signal = null, onMalfo
 }
 
 export function dynamicSymbolKind(type) {
-  return type === 2 ? 'function' : type === 1 ? 'object' : type === 3 ? 'section' : type === 6 ? 'tls' : type === STT_GNU_IFUNC ? 'indirect-function' : `type-${type}`;
+  return type === 2 ? 'function' : type === 1 ? 'object' : type === 3 ? 'section' : type === 4 ? 'file' : type === 6 ? 'tls' : type === STT_GNU_IFUNC ? 'indirect-function' : `type-${type}`;
 }
 
 export function resolveDynamicSectionIndex(r, image, tags, symbolIndex, rawIndex) {

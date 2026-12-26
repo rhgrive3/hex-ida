@@ -351,4 +351,77 @@ function hasLoadedMemoryWarning(image) {
   assert.equal(image.metadata.elfMetadata.complete, false);
 }
 
+// REG-ELF-STATIC-RELA: GNU ld emits allocated .rela.plt with sh_link=0
+// for static glibc. No symbol table is needed to describe an IRELATIVE site.
+function staticRela({ machine = 183, type = 1032, sym = 0, link = 0, off = BASE + 0x280n, flags = 2n, exec = true, sentinelType = 0 } = {}) {
+  const bytes = makeSectionedElf64({ exec, rela: [{ off, type, sym, addend: BASE + 0x90n }] });
+  const view = new DataView(bytes.buffer);
+  view.setUint16(18, machine, true);
+  view.setUint32(0x400 + 4, sentinelType, true);
+  const sh = 0x400 + 3 * 64;
+  view.setBigUint64(sh + 8, flags, true);
+  view.setBigUint64(sh + 16, BASE + 0x140n, true);
+  view.setUint32(sh + 40, link, true);
+  return parseELF(bytes);
+}
+
+for (const options of [{}, { machine: 62, type: 37 }, { exec: false, type: 1027 }]) {
+  const image = staticRela(options);
+  assert.equal(image.metadata.elfMetadata.complete, true);
+  assert.equal(image.relocations.length, 1);
+  const [rel] = image.relocations;
+  assert.equal(rel.symbol, null);
+  assert.equal(rel.symbolIndex, 0);
+  assert.equal(rel.fileOffset, 0x280n);
+  assert.equal(rel.addend, BASE + 0x90n);
+  assert.equal(image.relocationTargets.length, options.type === 1027 ? 1 : 0,
+    'a resolver addend is never a statically resolved reference');
+}
+for (const options of [{ sym: 1 }, { type: 1026 }, { link: 1 }, { flags: 0n }, { machine: 62 }, { sentinelType: 2 }, { sentinelType: 3 }]) {
+  const image = staticRela(options);
+  assert.ok(image.metadata.elfMetadata.reasons.includes('relocations:3:symbol-table-link'));
+  assert.equal(image.relocations.length, 0);
+}
+for (const [off, reason] of [[BASE + 0x2fcn, 'target-span'], [UNMAPPED_FAR, 'unmapped-target']]) {
+  const image = staticRela({ off });
+  assert.ok(image.metadata.elfMetadata.reasons.includes('relocations:3:' + reason));
+  assertNoCanonicalSite(image, off);
+}
+
+{
+  const bytes = makeSectionedElf64({ rela: [{ off: BASE + 0x280n, sym: 1, type: R_X86_64_JUMP_SLOT }] });
+  bytes[0x128 + 4] = 4; // STT_FILE
+  new DataView(bytes.buffer).setUint16(0x128 + 6, 0xfff1, true);
+  const image = parseELF(bytes);
+  assert.equal(image.relocations.length, 0);
+  assert.ok(image.metadata.elfMetadata.reasons.includes('relocations:3:file-symbol'));
+}
+
+// STN_UNDEF cannot select a file symbol, even if slot zero is malformed.
+for (const [makeElf, slot] of [[makeSectionlessElf64, 0x260], [makeSectionedElf64, 0x110]]) {
+  const bytes = makeElf({ rela: [{ off: BASE + 0x40n, sym: 0, type: R_X86_64_RELATIVE }] });
+  bytes[slot] = 1;
+  bytes[slot + 4] = 0x14;
+  const image = parseELF(bytes);
+  assert.equal(image.relocations.length, 1);
+  assert.equal(image.relocations[0].symbol, null);
+}
+
+// REG-ELF-STT-FILE: even a malformed global STT_FILE in a sectionless
+// DT_SYMTAB cannot provide a virtual address or a linkage name.
+for (const shndx of [0xfff1, 0]) {
+  const bytes = makeSectionlessElf64({ jmprel: [{ off: BASE + 0x280n, sym: 1 }] });
+  bytes[0x278 + 4] = 0x14;
+  new DataView(bytes.buffer).setUint16(0x278 + 6, shndx, true);
+  const image = parseELF(bytes);
+  const file = image.symbols.find(s => s.name === 'ext');
+  assert.equal(file.kind, 'file');
+  assert.equal(file.address, null);
+  assert.equal(file.addressDomain, 'file');
+  assert.equal(image.relocations.length, 0);
+  assert.equal(image.metadata.programDynamicPartial, true);
+  assert.equal(image.exports.length, 0);
+  assert.equal(image.imports.length, 0);
+}
+
 console.log('issue #8096 ELF unmapped relocation target fail-closed regressions: PASS');
