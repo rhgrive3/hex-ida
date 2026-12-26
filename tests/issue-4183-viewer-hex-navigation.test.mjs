@@ -119,6 +119,29 @@ for (const words of [2, 4]) {
     assert.equal(label('b'), 'loc_2000');
     assert.equal(label('bl'), 'sub_2000');
     assert.equal(label('b'), 'loc_2000');
+
+    // REG-X86-GOT-LABEL: only a complete destination operand is a link.
+    const render = (mn, operands) => {
+      const cell = node();
+      viewer._setOps({ _o: cell }, operands, mn);
+      return cell.children;
+    };
+    viewer.symbols.nameAt = addr => addr === 0x2f1bn ? 'unrelated' : '';
+    for (const [mn, operands] of [
+      ['call', 'qword ptr [rip + 0x2f1b]'],
+      ['call', 'qword ptr [rip + 0x2f4b]'],
+      ['jmp', 'qword ptr [rax + rcx*8 + 0x20]'],
+      ['callq', 'qword ptr [0x1234]'],
+    ]) {
+      const nodes = render(mn, operands);
+      assert.equal(nodes.map(child => child.textContent).join(''), operands);
+      assert.ok(nodes.every(child => !child.dataset?.targetAddr));
+    }
+    assert.equal(render('call', '0x2f1b')[0].textContent, 'unrelated');
+    assert.equal(render('call', '0x1129')[0].textContent, 'sub_1129');
+    assert.equal(render('jmp', '0x1000')[0].textContent, 'loc_1000');
+    const tbz = render('tbz', 'w1, #0x1, #0x2000');
+    assert.deepEqual(tbz.flatMap(child => child.dataset?.targetAddr || []), ['0x2000']);
   } finally { globalThis.document = before; }
 }
 

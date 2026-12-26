@@ -1524,6 +1524,11 @@ export class CodeViewer {
       return;
     }
     el._ops=str;el._opsTarget=isTargetMn;el._opsLabels=labels;el._opsHlReg=this.highlightedReg;const target=el._o;if(!str){target.textContent='';return;}
+    // REG-X86-GOT-LABEL (tests/issue-4183-viewer-hex-navigation.test.mjs):
+    // In call [rip + 0x2f1b] the displacement must remain literal. Only
+    // link a whole final operand, also excluding the bit index in TBZ.
+    const lastOperand = isTargetMn ? str.lastIndexOf(',') + 1 : -1;
+    const targetOperand = isTargetMn ? str.slice(lastOperand).trim() : '';
     OPS_TOK_RE.lastIndex=0;let m=OPS_TOK_RE.exec(str);if(!m){target.textContent=str;return;}
     const container=typeof document.createDocumentFragment==='function'?document.createDocumentFragment():target;
     if(container===target)target.textContent='';
@@ -1533,7 +1538,7 @@ export class CodeViewer {
       if(idx>last)container.appendChild(document.createTextNode(str.slice(last,idx)));
       const s=document.createElement('span');
       if(m[1]){
-        const isTarget=isTargetMn&&HEX_TARGET_RE.test(m[1]);
+        const isTarget=idx>=lastOperand&&m[1]===targetOperand&&HEX_TARGET_RE.test(m[1]);
         s.className=isTarget?'tok-imm tok-target':'tok-imm';
         if(isTarget){
           const rawAddr=m[1].startsWith('#')?m[1].slice(1):m[1];
