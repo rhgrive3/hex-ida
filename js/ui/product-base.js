@@ -6351,6 +6351,11 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     requireFile(app, () => {
       if (action === 'xrefs') showXrefs(app, address);
       else if (action === 'patch') inlinePatchAddress(app, address);
+      else if (action.startsWith('view:')) {
+        const start = app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null;
+        if (start == null) openPseudocode(null, address);
+        else router.navigate(functionTabPath(BigInt(start), action.slice(5)));
+      } else if (action === 'flow') onLineAction({ detail: { action: 'view:flow', address } });
       else if (action === 'pseudo') openPseudocode(app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null, address);
     });
   };
@@ -7509,12 +7514,15 @@ export function installProductUI(app, { beforeStart } = {}) {
   const syncFunctionSidebar = () => {
     const id = router?.current?.route?.id;
     const visible = !!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function');
-    functionSidebar.setVisible(visible);
+    // On a phone the list slides in with the navigation, from any screen.
+    const slidIn = document.getElementById('app')?.classList.contains('nt-side-open') === true;
+    functionSidebar.setVisible(visible || (slidIn && !!app.store?.get?.('fileInfo')));
     fileMap.setVisible(visible);
     fileMap.markCurrent();
   };
   const onFunctionsChanged = () => { functionSidebar.invalidate(); fileMap.invalidate(); };
   document.addEventListener('hex:symbol-renamed', onFunctionsChanged);
+  document.addEventListener('hex:source-list', syncFunctionSidebar);
   document.addEventListener('hex:notes-attached', onFunctionsChanged);
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
@@ -8572,6 +8580,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);
     if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();
+    document.removeEventListener('hex:source-list', syncFunctionSidebar);
     functionSidebar.destroy();
     if (typeof unsubMapBookmarks === 'function') unsubMapBookmarks();
     fileMap.destroy();

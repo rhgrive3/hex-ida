@@ -862,7 +862,7 @@ export async function showTypes(app, addr) {
   const types = inferTypes(res.model);
   sheet.body.append(el('div', 'hint',
     fnName(app, addr) + '\n' +
-    '型は「そのバイト列を何として扱うか」を表します。バイナリには明示されないため、\n命令の使い方（読み書きサイズ・渡し先）から推定しています。'));
+    '型は「そのバイト列を何として扱うか」を表します。バイナリには明示されないため、命令の使い方（読み書きサイズ・渡し先）から推定しています。'));
 
   const render = () => {
     body.replaceChildren();
@@ -875,7 +875,7 @@ export async function showTypes(app, addr) {
       args.append(tapRow((custom || a.type) + '  a' + (a.index + 1), {
         mono: true,
         sub: 'レジスタ ' + a.reg + '  ·  ' + typeJa(custom || a.type) +
-          (a.why.length ? '\n根拠: ' + a.why.map((w) => w.why).join(' / ') : '') +
+          (a.why.length ? '\n根拠: ' + [...new Set(a.why.map((w) => w.why))].join(' / ') : '') +
           (custom ? '\n（自分で決めた型）' : ''),
         right: confidenceMark(a.conf),
         onTap: () => pickType(app, addr, 'a' + a.index, custom || a.type, render),
@@ -888,7 +888,7 @@ export async function showTypes(app, addr) {
     const rt = app.notes.typeOf(addr, 'ret') || types.ret.type;
     ret.append(tapRow(rt, {
         mono: true,
-      sub: typeJa(rt) + (types.ret.why.length ? '\n根拠: ' + types.ret.why.map((w) => w.why).join(' / ') : ''),
+      sub: typeJa(rt) + (types.ret.why.length ? '\n根拠: ' + [...new Set(types.ret.why.map((w) => w.why))].join(' / ') : ''),
       right: confidenceMark(types.ret.conf),
       onTap: () => pickType(app, addr, 'ret', rt, render),
     }));
@@ -902,7 +902,7 @@ export async function showTypes(app, addr) {
       locals.append(tapRow((custom || l.type) + '  var_' + Math.abs(l.offset).toString(16).toUpperCase(), {
         mono: true,
         sub: l.slot + '  ·  ' + typeJa(custom || l.type) +
-          (l.why.length ? '\n' + l.why.map((w) => w.why).join(' / ') : ''),
+          (l.why.length ? '\n' + [...new Set(l.why.map((w) => w.why))].join(' / ') : ''),
         right: confidenceMark(l.conf),
         onTap: () => pickType(app, addr, l.slot, custom || l.type, render),
       }));
@@ -1100,7 +1100,7 @@ function showStructDetail(app, s, onChange) {
 export function showCxxClasses(app) {
   const sheet = new Sheet('C++ のクラス', { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
-    'C++ ではクラスごとに「仮想関数テーブル（vtable）」と「実行時型情報（RTTI）」が\nバイナリに残る場合があります。これらからクラス名やメンバ構成を特定できます。'));
+    'C++ ではクラスごとに「仮想関数テーブル（vtable）」と「実行時型情報（RTTI）」がバイナリに残る場合があります。これらからクラス名やメンバ構成を特定できます。'));
 
   const classes = findCxxClasses(app.symbols);
   if (!classes.length) {
@@ -2968,7 +2968,7 @@ export function showIl2cpp(app) {
   sheet.onClose = abortActive;
 
   sheet.body.append(el('div', 'hint',
-    'Unity のアプリは C# で書かれていますが、出荷時にはクラス名やメソッド名が\n' +
+    'Unity のアプリは C# で書かれていますが、出荷時にはクラス名やメソッド名が' +
     '実行ファイルから消え、global-metadata.dat という別ファイルに移ります。\n' +
     'そのファイルを読み込むと、名前の一覧が戻ります。'));
 
