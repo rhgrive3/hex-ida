@@ -651,6 +651,11 @@ if (!pw) {
           const code = page.locator('.ui-pseudocode').first();
           const wrap = titleItem(page, '折り返し');
           await openTitleMenu(page);
+          assert.equal(await wrap.getAttribute('aria-checked'), 'true');
+          assert.ok(await code.evaluate(n => n.classList.contains('wrap') && n.scrollWidth <= n.clientWidth + 1));
+          await wrap.click();
+          await openTitleMenu(page);
+          assert.equal(await wrap.getAttribute('aria-checked'), 'false');
           await wrap.click();
           assert.ok(await code.evaluate(n => n.classList.contains('wrap') && n.scrollWidth <= n.clientWidth + 1));
           await openTitleMenu(page);

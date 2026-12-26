@@ -9,6 +9,7 @@ import { idaStyleLines } from '../decompiler/ida-style.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
 import { nameDataSlots } from '../decompiler/data-slots.js';
 import { h, uiButton, plainTextInput } from './primitives.js';
+import { WIDE_WINDOW } from './window-size.js';
 
 const EMPTY = Object.freeze([]);
 
@@ -54,10 +55,14 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
   )));
   hint.hidden = true;
   // Keep independent wrap choices for C and the longer annotated spelling.
-  const wraps = wrapsByFile.get(file) ?? { c: false, reading: true };
+  // REG-DEVICE-WRAP (tests/ui/pseudocode-layout.browser.mjs): main on
+  // a 320px phone spans 1522px. Follow the shell until the reader chooses
+  // a setting. Leave the legacy sheet's independent control alone.
+  const wide = quickWrap ? globalThis.matchMedia?.(WIDE_WINDOW) : null;
+  const wraps = wrapsByFile.get(file) ?? { c: undefined, reading: true };
   if (file && typeof file === 'object') wrapsByFile.set(file, wraps);
   const updateWrap = () => {
-    const enabled = hint.hidden ? wraps.c : wraps.reading;
+    const enabled = hint.hidden ? (wraps.c ?? wide?.matches === false) : wraps.reading;
     code.classList.toggle('wrap', enabled);
     wrap.setAttribute('aria-pressed', String(enabled));
     shortcut?.setAttribute('aria-pressed', String(enabled));
@@ -66,7 +71,7 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
     cls: 'ui-secondary-action', pressed: false,
     onClick: () => {
       const mode = hint.hidden ? 'c' : 'reading';
-      wraps[mode] = !wraps[mode];
+      wraps[mode] = !code.classList.contains('wrap');
       updateWrap();
     },
   });
@@ -85,7 +90,12 @@ export function createReadingControls(text, code, redraw, { quickWrap = false, f
     },
   });
   updateWrap();
-  return { hint, button, wrap, shortcut, get enabled() { return !hint.hidden; } };
+  wide?.addEventListener('change', updateWrap);
+  return {
+    hint, button, wrap, shortcut,
+    get enabled() { return !hint.hidden; },
+    destroy() { wide?.removeEventListener('change', updateWrap); },
+  };
 }
 
 /** @param {any} row @param {any} content @param {any} [opts] */
@@ -2066,6 +2076,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       destroyed = true;
       renderSeq++;
       detachOutside();
+      reading.destroy();
       tokenHighlight?.destroy?.();
       tokenHighlight = null;
     },

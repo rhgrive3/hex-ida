@@ -169,7 +169,32 @@ try {
     await openFunctionMenu(page);
     const panel = await page.locator('.menu').boundingBox();
     check(`${name}: More menu stays inside the viewport`, !!panel && panel.x >= 0 && panel.x + panel.width <= width + 1 && panel.y + panel.height <= height + 1, JSON.stringify(panel));
-    check(`${name}: Wrap starts off`, !/^✓/.test((await menuItem(/折り返し|Wrap/).textContent()).trim()));
+    if (phone) {
+      const labelsFit = () => page.locator('.nt-ins-actions').evaluate(bar => {
+        const actions = [...bar.querySelectorAll('button:not([hidden])')];
+        return actions.length === 4 && actions.every(b => {
+          const r = b.getBoundingClientRect();
+          const label = b.querySelector('span');
+          const text = label.getBoundingClientRect();
+          return label.textContent === b.getAttribute('aria-label') && text.height >= 10 && text.width >= label.scrollWidth - 1
+            && text.left >= r.left && text.right <= r.right && text.top >= r.top && text.bottom <= r.bottom
+            && r.width >= 44 && r.height >= 44 && r.bottom <= innerHeight + 1;
+        });
+      });
+      check(`${name}: REG-DEVICE-LABELS: inspector actions have readable labels`, await labelsFit());
+      if (vpName === 'phone-en') {
+        const enlarged = await page.addStyleTag({ content: '.nt-ins-action > span { font-size: 20px !important; }' });
+        try {
+          check(`${name}: REG-DEVICE-LABELS: 20px References and Assembly fit inside their buttons`, await labelsFit());
+        } finally { await enlarged.evaluate(el => el.remove()); }
+      }
+      check(`${name}: REG-DEVICE-WRAP: C fits without horizontal scrolling by default`,
+        await menuItem(/折り返し|Wrap/).getAttribute('aria-checked') === 'true'
+        && await page.locator('.ui-pseudocode').evaluate(el => el.classList.contains('wrap') && el.scrollWidth <= el.clientWidth + 1));
+      await menuItem(/折り返し|Wrap/).click();
+      await openFunctionMenu(page);
+    }
+    check(`${name}: Wrap is off before enabling it`, !/^✓/.test((await menuItem(/折り返し|Wrap/).textContent()).trim()));
     await menuItem(/折り返し|Wrap/).click();
     check(`${name}: Wrap turns on and wraps the code`, await page.locator('.ui-pseudocode').evaluate((el) => el.classList.contains('wrap')));
     await openFunctionMenu(page);

@@ -508,16 +508,19 @@
 
   /* the selected line, and one thin row of actions */
   .nt-inspector { grid-area: 8 / 1 / 9 / -1; display: none; padding: 0 0 var(--ui-safe-bottom); background: var(--nt-bar); border-top: 1px solid var(--nt-line); font-size: 14px; }
-  .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { display: grid; grid-template: auto auto 40px / auto minmax(0, 1fr); }
-  .nt-ins-code { grid-area: 1 / 1 / 2 / 3; padding: 10px 16px 0; font: 400 14px/1.45 var(--ui-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-code b { font-weight: 700; }
-  .nt-ins-note { grid-area: 2 / 1 / 3 / 3; margin: 0; padding: 2px 16px 10px; max-height: 5.2em; overflow: auto; line-height: 1.55; color: var(--nt-label); }
+  .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { display: grid; grid-template: repeat(4, auto) / minmax(0, 1fr); }
+  .nt-ins-code { grid-area: 1 / 1 / 2 / -1; padding: 6px 16px 0; font: 400 14px/1.45 var(--ui-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-code b { font-weight: 700; }
+  .nt-ins-note { grid-area: 2 / 1 / 3 / -1; margin: 0; padding: 2px 16px 6px; max-height: 5.2em; overflow: auto; line-height: 1.55; color: var(--nt-label); }
   .nt-ins-note:empty { padding-top: 0; }
-  .nt-ins-actions { grid-area: 3 / 1; display: flex; align-items: center; padding: 0 6px; }
-  .nt-inspector::after { content: ""; grid-area: 3 / 1 / 4 / 3; align-self: start; height: 1px; background: var(--nt-hair); }
-  .nt-ins-action { display: grid; place-items: center; width: 42px; height: 40px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label-2); }
-  .nt-ins-action > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } .nt-ins-action .ui-icon { width: 19px; height: 19px; } .nt-ins-action[hidden] { display: none; }
+  /* REG-DEVICE-LABELS (tests/ui/pseudocode-layout.browser.mjs): allow
+     four full action names at 320px without covering instruction links. */
+  .nt-ins-actions { grid-area: 4 / 1; display: flex; flex-wrap: wrap; padding: 0 6px; }
+  .nt-inspector::after { content: ""; grid-area: 4 / 1 / 5 / -1; align-self: start; height: 1px; background: var(--nt-hair); }
+  .nt-ins-action { display: grid; place-items: center; align-content: center; gap: 2px; flex: 1 1 max-content; min-width: 44px; min-height: 44px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label-2); }
+  .nt-ins-action > span { font: 500 11px/1.2 var(--ui-sans); white-space: normal; overflow-wrap: anywhere; } .nt-ins-action .ui-icon { width: 19px; height: 19px; } .nt-ins-action[hidden] { display: none; }
   .nt-ins-action:active { background: var(--nt-fill-2); }
-  .nt-ins-facts { grid-area: 3 / 2; align-self: center; justify-self: end; display: flex; gap: 10px; min-width: 0; max-width: 100%; margin: 0; padding: 0 16px 0 4px; font-size: 12px; color: var(--nt-label-2); white-space: nowrap; overflow: hidden; }
+  .nt-ins-facts { grid-area: 3 / 1 / 4 / -1; align-self: center; justify-self: end; display: flex; gap: 10px; min-width: 0; max-width: 100%; margin: 0; padding: 0 16px 0 4px; font-size: 12px; color: var(--nt-label-2); white-space: nowrap; overflow: hidden; }
+  .nt-inspector:not(.is-function) .nt-ins-facts:not(:empty) { padding-bottom: 6px; }
   .nt-ins-facts dt { display: none; } .nt-ins-facts dd { margin: 0; font-size: 11.5px; } .nt-inspector:not(.is-function) .nt-ins-facts dd:nth-of-type(3) { display: none; }
   .nt-ins-links { display: flex; align-items: center; } .nt-ins-link { min-height: 40px; padding: 0 5px; border: 0; background: transparent; color: var(--nt-tint); font: 400 12px var(--ui-mono); }
   .nt-inspector.is-empty .nt-ins-code { display: none; } .nt-inspector.is-empty .nt-ins-note { padding-top: 10px; color: var(--nt-label-3); font-size: 13px; } .nt-inspector.is-empty .nt-ins-note:empty { display: none; }
@@ -944,8 +947,10 @@ html.ai-docked .nt-ins-facts { display: none; }
   .nt-side-open > .ui-bottom-nav { top: calc(var(--ui-safe-top, 0px) + 50px); display: grid; grid-template-columns: repeat(5, 1fr); padding: 0 8px; } .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { justify-content: center; padding: 0; } .nt-side-open .ui-nav-label, .nt-side-open .ai-launcher::before { display: none !important; }
   .nt-side-open .ai-launcher[data-state="running"]::after { left: calc(50% - 18px); }
   .nt-side-open > .ui-function-list { top: calc(var(--ui-safe-top, 0px) + 102px); }
-  .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { grid-template: 36px / auto minmax(0, 1fr) auto; }
-  .nt-inspector::after { content: none; } .nt-ins-code { display: none; } .nt-ins-actions { grid-area: 1 / 1; } .nt-ins-note.nt-ins-note { grid-area: 1 / 2; align-self: center; padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-facts { grid-area: 1 / 3; } .nt-ins-action { height: 36px; }
+  @media (min-width: 520px) {
+    .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { grid-template: auto / auto minmax(0, 1fr) auto; }
+    .nt-inspector::after { content: none; } .nt-ins-code { display: none; } .nt-ins-actions { grid-area: 1 / 1; } .nt-ins-note.nt-ins-note { grid-area: 1 / 2; align-self: center; padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-facts { grid-area: 1 / 3; } .nt-ins-action { flex: none; min-width: 66px; }
+  }
   :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row { grid-template-columns: var(--addr-w) var(--hex-w) var(--mn-w) minmax(0, 1fr); }
   :root.product-ui-ready .app.ui-code-route .mode-asm .rows > .row:not(.has-comment) .c-note { display: none; }
 }

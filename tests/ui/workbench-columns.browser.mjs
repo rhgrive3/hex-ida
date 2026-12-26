@@ -566,6 +566,14 @@ async function controls() {
       const button = page.locator('.ui-code-toolbar .ui-quick-wrap');
       await openTitleMenu(page);
       const wrap = titleItem(page, '折り返し');
+      assert.equal(await wrap.getAttribute('aria-checked'), 'true');
+      await wrap.tap();
+      assert.equal(await button.getAttribute('aria-pressed'), 'false');
+      await go(page, '/code');
+      await page.locator('.ui-code-route').waitFor();
+      await pseudocode(page, '_apply_damage');
+      assert.equal(await button.getAttribute('aria-pressed'), 'false');
+      await openTitleMenu(page);
       assert.equal(await wrap.getAttribute('aria-checked'), 'false');
       await wrap.tap();
       assert.equal(await button.getAttribute('aria-pressed'), 'true');
