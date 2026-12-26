@@ -487,6 +487,11 @@ function candidateGroup(candidate, explicitLabel) {
   if (candidate.structuralOnly) return 'structure';
   if (!Array.isArray(candidate.reasons)) return 'main';
   const codes = candidate.reasons.map(reason => typeof reason === 'string' ? reason : reason?.code);
+  // REG-GOAL-CALLEES (investigation-candidate-presentation.test.mjs):
+  // keep call neighbours searchable without ranking every helper of main
+  // alongside the functions with goal-specific evidence.
+  if (codes.includes('called-by-match') && codes.every(code =>
+    ['called-by-match', 'popular', 'size-penalty', 'vendor', 'numeric', 'store', 'compare'].includes(code))) return 'callees';
   // REG-DISTINCT-LABELS (tests/ui/investigation-candidate-presentation.test.mjs):
   // a dozen references to the same label must not crowd out mixed evidence.
   // For a quoted label the references themselves are what was requested.
@@ -501,7 +506,7 @@ function candidateGroup(candidate, explicitLabel) {
 // A sheet with only weak matches used to show no functions. Preview one per
 // kind without giving it a rank or changing the underlying evidence.
 function appendCandidateList(host, app, candidates, open, { showStructure = false, explicitLabel = false } = {}) {
-  const groups = { main:[], names:[], structure:[], references:[] };
+  const groups = { main:[], names:[], structure:[], references:[], callees:[] };
   const entries = candidates.map(candidate => {
     const group = candidateGroup(candidate, explicitLabel);
     const rank = groups.main.length + 1;
@@ -541,18 +546,20 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   };
   const visible = [...groups.main.slice(0, 3), ...preview(groups.names), ...groups.references.splice(0, 1),
     ...(showStructure ? groups.structure.splice(0) : preview(groups.structure)), ...groups.main.slice(3)];
+  if (!visible.length && groups.callees.length) visible.push(groups.callees.shift());
   if (visible.length) original.append(rows(visible));
   for (const [items, label] of [
     [groups.names, pick('名前の一致', 'Name matches')],
     [groups.references, pick('文字列の参照のみ', 'Text references only')],
     [groups.structure, pick('構造からの候補', 'Structural leads')],
+    [groups.callees, pick('候補から呼ばれる関数', 'Called by a match')],
   ]) {
     if (!items.length) continue;
     const more = el('details', 'auto-secondary');
     more.append(el('summary', null, `${label} (${items.length})`), rows(items));
     original.append(more);
   }
-  if (entries.length <= 8) {
+  if (entries.length <= 8 && !groups.callees.length) {
     host.append(original);
     return;
   }

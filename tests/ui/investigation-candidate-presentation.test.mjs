@@ -222,6 +222,39 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
   assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext.pinpoint), null);
 
+  // REG-GOAL-CALLEES: a main that mentions HP also calls printf and
+  // strlen. A generic comparison inside another callee adds no HP link.
+  const edge = { code:'called-by-match', detail:{ fromName:'main' } };
+  const nearby = Array.from({ length:9 }, (_, i) => ({
+    addr:0x300n + BigInt(16 * i), reasons:i ? [edge] : [edge, { code:'compare' }, { code:'store' }],
+  }));
+  sheet = await show(null, [
+    { addr:0x20n, reasons:[edge, { code:'name-match' }] },
+    ...nearby,
+    { addr:0x40n, reasons:[edge], verdict:'confirmed' },
+    { addr:0x50n, reasons:[edge, { code:'future-evidence' }] },
+  ], 'en', 'HP');
+  await sheet.getByText('Ranked function candidates', {exact:true}).waitFor();
+  const rankedRows = sheet.locator('li.tappable').filter({ hasText:/0x[0-9a-f]+/i }).visible();
+  assert.equal(await rankedRows.count(), 3);
+  const linked = sheet.getByText('Called by a match (9)', {exact:true});
+  await linked.click();
+  assert.equal(await rankedRows.count(), 12);
+  await linked.click();
+  await sheet.getByRole('searchbox').fill('0x00000300');
+  assert.equal(await rankedRows.count(), 1);
+  assert.match(await rankedRows.innerText(), /Unverified/);
+
+  sheet = await show(null, [
+    { addr:0x20n, reasons:[edge, { code:'name-match' }] },
+    ...nearby.slice(0, 2),
+  ], 'en', 'HP');
+  await sheet.getByText('Called by a match (2)', {exact:true}).waitFor();
+  await sheet.getByRole('searchbox').fill('0x00000300');
+  const shortHit = sheet.locator('li.tappable').filter({ hasText:/0x[0-9a-f]+/i }).visible();
+  assert.equal(await shortHit.count(), 1);
+  assert.match(await shortHit.innerText(), /0x00000300/i);
+
   // REG-AUTO-STRUCTURE: a full page of name or text matches must not hide
   // a distinct structural observation or present it as the strongest answer.
   const structural = {addr:0x30n, structuralOnly:true, reasons:[{code:'threshold-coefficient'}]};
