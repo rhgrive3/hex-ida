@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "decompiler/ida_style_common.hpp"
 #include "decompiler/ida_pointers_common.hpp"
 #include "decompiler/ida_structure_common.hpp"
 #include "hex_ida_expr.hpp"
@@ -176,6 +177,13 @@ static void sm(bool nested) {
          std::string::npos);
 }
 int main() {
+  using hex_style::is_stack_buf_store_only;
+  assert(!is_stack_buf_store_only(str_c("*(T *)&local_ptr->field = 99;")));
+  assert(!is_stack_buf_store_only(str_c("*(T *)&my_global = 99;")));
+  assert(!is_stack_buf_store_only(str_c("my_global_struct.field = 99;")));
+  assert(!is_stack_buf_store_only(str_c("stack_buf[0]->field = 99;")));
+  assert(is_stack_buf_store_only(str_c("stack_buf[10] = 99;")));
+  assert(is_stack_buf_store_only(str_c("local_sp_1a = 99;")));
   assert(hex_type_arena_init() == HEX_OK);
   ptrs();
   conds();
