@@ -21,6 +21,16 @@ await run(async ({ browser }) => {
   });
   check('the sample provides a function to report on', !!address, String(address));
   if (!address) { await context.close(); return state.failures + 1; }
+  // REG-SEARCH-AUTORUN: the count changed, but the matching row never
+  // appeared when a function query ran before the page size was initialized.
+  const firstHit = await page.evaluate(async () => {
+    const { showSearch } = await import('/js/ui/panels/search.js');
+    showSearch(window.__app, { kind: 'unified', query: '_square', autorun: true });
+    return document.querySelector('#overlays .search-results-area li')?.textContent || '';
+  });
+  check('opening search with a function name renders its first result', firstHit.includes('square'), firstHit);
+  await closeSheets(page);
+
   const viewerLifecycle = await page.evaluate(() => ({
     chunkArrived: typeof window.__app.viewer.chunkArrived,
     dispose: typeof window.__app.viewer.dispose,

@@ -603,7 +603,6 @@ export function showSearch(app, opts = {}) {
   resultArea.append(results);
   sheet.body.append(chips, scopeRow, field, bar, status, resultArea); setKind(kind, {initial:true});
   focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
-  if (opts?.autorun && input.value.trim()) void run();
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next, {initial = false} = {}) {
@@ -925,4 +924,8 @@ export function showSearch(app, opts = {}) {
     if(items.length)void page();
     else addMore();
   }
+
+  // REG-SEARCH-AUTORUN: unified name matches render synchronously. Start
+  // only once pagination and progress callbacks are ready for every kind.
+  if (opts?.autorun && input.value.trim()) void run();
 }
