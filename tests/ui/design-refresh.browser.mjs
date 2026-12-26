@@ -140,6 +140,8 @@ if (!pw) {
           const ctx = document.createElement('canvas').getContext('2d');
           return ['.ui-global-command', '.ui-explorer-controls input'].map(selector => {
             const field = document.querySelector(selector);
+            // On a phone the toolbar search is an icon that opens into the field.
+            field.focus();
             const style = getComputedStyle(field);
             ctx.font = style.fontSize + ' ' + style.fontFamily;
             return { label: field.getAttribute('aria-label'), text: field.placeholder, width: ctx.measureText(field.placeholder).width,
@@ -801,21 +803,21 @@ if (!pw) {
       await check(`${name}: REG-UI-DESIGN-CODE-CONTRAST: explanations and addresses are readable (WCAG AA)`, async () => {
         await go(`/code/${fn}`);
         await page.locator('#rows .row .c-addr').nth(3).waitFor();
-        const note = page.locator('#rows .row .c-note').nth(3);
-        if (name === 'phone') {
-          assert.equal(await note.isVisible(), false);
-          await page.locator('#instruction-detail').waitFor();
-        } else await note.waitFor();
-        const poor = await page.evaluate(() => {
+        // The explanation of the selected line stands below the code, not in the rows.
+        const explained = name === 'desktop' ? '.nt-ins-note, .nt-ins-facts dt, .nt-ins-facts dd' : '#instruction-detail div';
+        if (name === 'phone') assert.equal(await page.locator('#rows .row .c-note').nth(3).isVisible(), false);
+        await page.locator(explained).first().waitFor();
+        const poor = await page.evaluate((explained) => {
           const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
           const rgb = (color) => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
           const lum = (c) => { const f = c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
-          const surface = lum(rgb(getComputedStyle(document.documentElement).getPropertyValue('--ui-surface').trim()));
-          return [...document.querySelectorAll('#rows .row .c-note, #rows .row .c-addr, #instruction-detail div')].filter((n) => n.textContent.trim())
-            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
+          // Each text against what it stands on: the selected row and the pane have their own colours.
+          const token = (name) => lum(rgb(getComputedStyle(document.documentElement).getPropertyValue(name).trim()));
+          return [...document.querySelectorAll('#rows .row .c-addr, ' + explained)].filter((n) => n.textContent.trim())
+            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? token('--nt-select') : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
             .filter(([, ratio]) => ratio < 4.5);
-        });
-        assert.deepEqual(poor, []);
+        }, explained);
+        assert.deepEqual(poor, [], JSON.stringify(poor.slice(0, 4)));
       });
 
       if (name === 'landscape') {

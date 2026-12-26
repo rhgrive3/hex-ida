@@ -124,11 +124,11 @@ export function installNativeShell(app, ui) {
       set(sub, screen.dataset.screen === 'function'
         ? (screen.querySelector('.ui-screen-subtitle')?.textContent || '')
         : count || (screen.dataset.screen === 'explorer' ? (screen.querySelector('.ui-explorer-content > [role="status"]')?.textContent || '') : shell.querySelector('#tb-name')?.textContent || ''));
-      shell.dataset.screen = screen.dataset.screen || '';
+      shell.dataset.at = screen.dataset.screen || '';
     } else {
       set(name, shell.querySelector('.addr-fn')?.textContent || shell.querySelector('#tb-name')?.textContent || '');
       set(sub, (shell.querySelector('.addr-cur')?.textContent || '').replace(/^—$/, ''));
-      shell.dataset.screen = 'code';
+      shell.dataset.at = 'code';
     }
   };
   let queued = false;

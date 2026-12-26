@@ -107,7 +107,9 @@ async function findings() {
     };
     await check(`${name}: REG-FINDING-TO-CODE: a field result opens the instruction that changes it`, async () => {
       await run();
-      const button = page.getByRole('button', { name: 'HP・体力のコードを開く' });
+      // A wide window lists the results beside the chosen one, whose page holds the button.
+      const button = width < 900 ? page.getByRole('button', { name: 'HP・体力のコードを開く' })
+        : page.locator('.nt-detail').getByRole('button', { name: 'コードを開く', exact: true });
       const box = await button.boundingBox();
       if (width < 900) assert.ok(box.width >= 43.5 && box.height >= 43.5, `touch target ${JSON.stringify(box)}`);
       await button.click();

@@ -530,7 +530,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
 async function checkViewport(browserType, browserName, viewportName, width, height, baseUrl, screenshots = false) {
   const browser = await launchableOr(browserName, () => browserType.launch({ args: browserName === 'chromium' ? ['--no-sandbox'] : [] }));
   if (!browser) return;
-  const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900, isMobile: width < 600 });
+  const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 || viewportName.startsWith('tablet'), isMobile: width < 600 });
   const page = await context.newPage();
   const errors = [];
   const appOrigin = new URL(baseUrl).origin;
@@ -592,7 +592,9 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
 
     const targets = await primaryTargets(page);
     check(`${browserName}/${viewportName}: four persistent task destinations`, targets.length === 4, `count=${targets.length}`);
-    check(`${browserName}/${viewportName}: primary touch targets >=44px`, targets.every((item) => item.w >= 44 && item.h >= 44), JSON.stringify(targets));
+    // The sidebar of a mouse-driven window has the row height of a desktop app; a finger always gets 44px.
+    const reach = await page.evaluate(() => matchMedia('(pointer: coarse)').matches || innerWidth < 744) ? 44 : 28;
+    check(`${browserName}/${viewportName}: primary touch targets >=44px`, targets.every((item) => item.w >= 44 && item.h >= reach), JSON.stringify(targets));
     check(`${browserName}/${viewportName}: primary navigation stays inside viewport`, targets.every((item) => item.left >= -1 && item.right <= width + 1 && item.top >= -1 && item.bottom <= height + 1));
     const geometry = await shellGeometry(page);
     check(`${browserName}/${viewportName}: product chrome stays in visual viewport`, geometry.every((item) => item.left >= -1 && item.right <= item.vw + 1 && item.top >= -1 && item.bottom <= item.vh + 2), JSON.stringify(geometry));
@@ -720,7 +722,8 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
         overflow = await noOverflow(page);
         check(`${browserName}/${viewportName}: function/${tab} no body overflow`, overflow.body <= 1 && overflow.root <= 1, JSON.stringify(overflow));
         if (width < 900 && height <= 480 && width > height) {
-          const clear = await page.evaluate(() => document.querySelector('.ui-screen').getBoundingClientRect().right <= document.querySelector('.ui-bottom-nav').getBoundingClientRect().left);
+          // The tab bar stands below the page; the last row of the page must scroll clear of it.
+          const clear = await page.evaluate(() => document.querySelector('.ui-screen').closest('.ui-route-host').getBoundingClientRect().bottom <= document.querySelector('.ui-bottom-nav').getBoundingClientRect().top + 1);
           check(`${browserName}/${viewportName}: function/${tab} clears the landscape navigation`, clear);
         }
         if (screenshots) await shot(page, browserName, viewportName, `function-${tab}`);
