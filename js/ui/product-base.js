@@ -6289,6 +6289,10 @@ function dockLauncherOnTouch(nav) {
   if (!launcherEl || !mq) return () => {};
   const home = launcherEl.parentNode;
   const sync = () => {
+    // REG-DEVICE-LAUNCHER (tests/ui/pseudocode-layout.browser.mjs): once
+    // the native shell owns the sidebar, its own breakpoint places the
+    // launcher. A mouse resize through 899px otherwise covers Functions.
+    if (nav.parentNode === document.getElementById('app')) return;
     if (mq.matches) {
       if (launcherEl.parentNode !== nav) nav.append(launcherEl);
       launcherEl.classList.add('is-docked');

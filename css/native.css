@@ -350,7 +350,7 @@
   .ui-screen[data-screen="explorer"] > .ui-screen-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0; }
   .ui-screen[data-screen="explorer"] .ui-tab-rail { position: fixed; left: 0; top: 188px; width: var(--nt-side); padding: 22px 10px 0; display: block; border: 0; }
   .ui-screen[data-screen="explorer"] .ui-tab-rail::before { content: attr(data-label); position: absolute; top: 0; left: 18px; font-size: 11px; font-weight: 600; color: var(--nt-label-3); }
-  .ui-tab-rail > :is(.ui-tab-back, .ui-tab-forward) { display: none; }
+  .ui-screen[data-screen="explorer"] .ui-tab-rail > :is(.ui-tab-back, .ui-tab-forward) { display: none; }
   .ui-screen[data-screen="explorer"] .ui-tabs { display: flex; flex-direction: column; gap: 1px; border: 0; overflow: visible; }
   .ui-screen[data-screen="explorer"] .ui-tab { justify-content: flex-start; text-align: left; min-height: 28px; height: 28px; padding: 0 8px 0 33px; border: 0; border-radius: 6px; font-size: 13px; font-weight: 400; color: var(--nt-label); background: transparent; box-shadow: none; }
   .ui-screen[data-screen="explorer"] .ui-tab.active { background: var(--nt-fill-2); font-weight: 600; box-shadow: none; }
@@ -415,6 +415,22 @@
   .ui-screen > .ui-screen-head.ui-workspace-head { min-height: 40px; height: 40px; margin: 0; padding: 0 12px; border: 0; border-bottom: 1px solid var(--nt-hair); background: var(--nt-window); gap: 0; }
   .ui-workspace-head > .ui-screen-head-copy { position: absolute; top: 0; left: 0; max-width: 100%; clip-path: inset(50%); pointer-events: none; white-space: nowrap; }
   .ui-workspace-head .ui-tabs { border: 0; gap: 2px; } .ui-workspace-head .ui-tab { min-height: 26px; height: 26px; padding: 0 11px; border: 0; border-radius: 6px; font-size: 13px; font-weight: 400; color: var(--nt-label); background: transparent; box-shadow: none; }
+  /* REG-DEVICE-TABS (tests/ui/pseudocode-layout.browser.mjs): the 768px
+     tablet leaves 448px for seven English labels. Share the spare space
+     after fitting their text, with paging still available at larger sizes. */
+  .ui-workspace-head > .ui-tab-rail { container: function-tabs / inline-size; }
+  @container function-tabs (max-width: 530px) {
+    .ui-workspace-head .ui-tab { flex: 1 0 auto; min-width: 44px; padding-inline: 3px; }
+  }
+  /* REG-DEVICE-TABS: Practice also needs space on the 768px tablet. */
+  @media (max-width: 899px) {
+    .ui-screen > .ui-workspace-head:has(.ui-sample-guide) { padding-inline: 4px; }
+    .ui-workspace-head .ui-sample-guide { padding-inline: 3px; }
+  }
+  @container function-tabs (max-width: 430px) {
+    .ui-workspace-head .ui-tabs { gap: 0; }
+    .ui-workspace-head .ui-tab { font-size: 12px; padding-inline: 2px; }
+  }
   .ui-workspace-head .ui-tab.active { background: var(--nt-fill-2); font-weight: 500; box-shadow: none; }
   .ui-workspace-content { --pane-height: calc(var(--ui-visual-height) - 100px) !important; gap: 0; }
   .ui-workspace-content > *, .ui-asm-pane, .ui-pseudocode, .ui-code-toolbar, .ui-decompiler-provenance { border-radius: 0; }

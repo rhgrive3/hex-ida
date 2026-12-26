@@ -18,7 +18,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const BINARY = path.join(ROOT, 'benchmarks/public/codefuse-arm64/inputs/a4e4c352d4e684f01b41d1a21a4e83cbc9a24cc57165494df95babd438ee4641.bin');
 const VIEWPORTS = [
   ['phone-en', 320, 568], ['phone-small', 375, 667], ['phone', 393, 852], ['phone-landscape', 844, 390],
-  ['ipad-mini', 744, 1133], ['ipad-mini-landscape', 1133, 744], ['ipad', 1024, 1366], ['desktop', 1440, 900],
+  ['ipad-mini', 744, 1133], ['tablet-en', 768, 1024], ['ipad-mini-landscape', 1133, 744], ['ipad', 1024, 1366], ['desktop', 1440, 900],
 ];
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.css':'text/css; charset=utf-8', '.wasm':'application/wasm', '.json':'application/json; charset=utf-8' };
 
@@ -136,6 +136,31 @@ try {
     }
     check(`${name}: no horizontal page overflow`, await page.evaluate(() => document.body.scrollWidth - innerWidth <= 1));
 
+    if (vpName === 'tablet-en') {
+      const tabs = page.locator('.ui-workspace-head [role="tablist"]');
+      check(`${name}: REG-DEVICE-TABS: all labels through Runtime fit beside the actions`, await tabs.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        const buttons = [...el.querySelectorAll('[role="tab"]')];
+        return buttons.at(-1)?.textContent.trim() === 'Runtime' && buttons.every(button => {
+          const r = button.getBoundingClientRect();
+          return r.left >= rect.left - 1 && r.right <= rect.right + 1 && r.width > 0
+            && button.scrollWidth <= button.clientWidth + 1 && button.contains(document.elementFromPoint(r.right - 2, r.top + r.height / 2));
+        });
+      }));
+    }
+
+    if (vpName === 'desktop') {
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      check(`${name}: REG-DEVICE-LAUNCHER: narrowing with a mouse keeps the launcher above Functions`,
+        await page.locator('#ai-launcher').evaluate(button => {
+          const r = button.getBoundingClientRect();
+          return !!button.closest('.ui-product-chrome') && r.width >= 44
+            && r.bottom <= document.querySelector('.ui-function-list').getBoundingClientRect().top;
+        }));
+      await page.setViewportSize({ width, height });
+    }
+
     // Display toggles live in the function "•••" menu under 「表示」 (one menu
     // instead of a second 「その他 ▾」 next to it).
     // #10108: checked display actions expose menuitemcheckbox, while
@@ -184,6 +209,28 @@ try {
     await page.waitForTimeout(250);
     const held = await (phone ? page.locator('.nt-title') : bar).boundingBox();
     check(`${name}: toolbar stays visible while the code scrolls`, !!held && held.y >= -1 && held.y < height * 0.3, String(held && Math.round(held.y)));
+    if (vpName === 'tablet-en') {
+      // REG-DEVICE-TABS: the sample adds Practice beside the seven tabs.
+      await page.evaluate(async () => {
+        const app = window.__app;
+        await app.openSample();
+        await app.symbolsReady;
+        await app.ensureFunctions(app.codeRegion());
+        const fn = app.symbols.functionList(app.codeRegion(), 50).find(f => f.name === '_apply_damage');
+        window.__hexUi.router.navigate('/function/' + fn.addr + '/pseudocode');
+      });
+      const guide = page.locator('.ui-workspace-head').getByRole('button', { name: 'Practice' });
+      await guide.waitFor();
+      check(`${name}: REG-DEVICE-TABS: Runtime fits with Practice`,
+        await page.locator('.ui-workspace-head [role="tablist"]').evaluate(el => {
+          const tabs = [...el.querySelectorAll('[role="tab"]')];
+          return tabs.at(-1)?.textContent.trim() === 'Runtime' && el.scrollWidth <= el.clientWidth + 1
+            && tabs.every(t => t.clientWidth > 0 && t.scrollWidth <= t.clientWidth + 1);
+        }));
+      await guide.click();
+      await page.locator('.sheet .sample-guide').waitFor();
+      check(`${name}: Practice opens from the header`, await page.locator('.sheet .sample-guide').isVisible());
+    }
     check(`${name}: no page errors`, errors.length === 0, errors.join(' | ').slice(0, 200));
     await page.close();
   }
