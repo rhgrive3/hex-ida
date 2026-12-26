@@ -1345,3 +1345,6 @@ html.ai-docked .nt-ins-facts { display: none; }
 .sheet .type-evidence { margin: 6px 0; padding: 0 14px; color: var(--nt-label-2); font-size: 13px; }
 .sheet .type-evidence > summary { color: var(--nt-tint); padding: 12px 0; }
 .sheet .type-evidence p { margin: 0 0 8px; overflow-wrap: anywhere; }
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  html.product-ui-ready:is(:root, :has(.auto-hud)) .toast.toast { bottom: calc(var(--nt-pane-h, 0px) + var(--nt-foot, 0px) + 10px); }
+}

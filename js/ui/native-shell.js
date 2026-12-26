@@ -328,9 +328,16 @@ export function installNativeShell(app, ui) {
   window.addEventListener('focus', active, { signal });
   window.addEventListener('blur', active, { signal });
 
+  // A passing message stands above the pane, however many lines the explanation takes.
+  const paneSize = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => root.style.setProperty('--nt-pane-h', `${inspector.offsetHeight}px`)) : null;
+  paneSize?.observe(inspector);
+
   const destroy = ui.destroy;
   ui.destroy = (...args) => {
     observer.disconnect();
+    paneSize?.disconnect();
+    root.style.removeProperty('--nt-pane-h');
     abort.abort();
     if (app.viewer) app.viewer.onInstruction = null;
     setSide(false, { focus: false });
