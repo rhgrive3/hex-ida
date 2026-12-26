@@ -2351,6 +2351,9 @@ export function parseLocalTypesHeader(source, options = {}) {
   const computeAlignOfComposite = (def, visiting = new Set()) => {
     if (!def || def.layoutUnknown || def.layoutState !== 'defined') return null;
     if (visiting.has(def) || visiting.size > maxDepth) return null;
+    // #10197: _Alignof must observe the same active bitfield unit and
+    // barrier as sizeof and the exported layout (tests/c11-spec-constructs.test.mjs).
+    if (def.fields.some(f => f.bitWidth != null)) return provisionalCompositeMetric(def, visiting, 'align');
     visiting.add(def);
     try {
       const packLimit = def.pack > 0 ? def.pack : Infinity;
@@ -2377,17 +2380,17 @@ export function parseLocalTypesHeader(source, options = {}) {
   // `enum E : unsigned char` a 4-byte slot in the exported struct.
   // Regression: tests/c11-spec-constructs.test.mjs.
   let provisionalLayouts = null;
-  const provisionalCompositeSize = (def, visiting) => {
+  const provisionalCompositeMetric = (def, visiting, metric) => {
     if (visiting.has(def)) return null;
     if (provisionalLayouts) {
       computeCompositeLayout(def, visiting);
-      return def.layoutUnknown || !provisionalLayouts.has(def) ? null : def.size;
+      return def.layoutUnknown || !provisionalLayouts.has(def) ? null : def[metric];
     }
     const diagnosticCount = diagnostics.length;
     provisionalLayouts = new Map();
     try {
       computeCompositeLayout(def, visiting);
-      return def.layoutUnknown || !resolvedLayoutCache.has(def) ? null : def.size;
+      return def.layoutUnknown || !resolvedLayoutCache.has(def) ? null : def[metric];
     } finally {
       for (const [touched, before] of provisionalLayouts) {
         resolvedLayoutCache.delete(touched);
@@ -2430,13 +2433,13 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (isCompositeAmbiguousAt('struct', typeObj.name)) return null;
       const def = structs.get(typeObj.name);
       if (!def || def.layoutUnknown || def.layoutState !== 'defined') return null;
-      return provisionalCompositeSize(def, visiting);
+      return provisionalCompositeMetric(def, visiting, 'size');
     }
     if (typeObj.kind === 'union' && unions.has(typeObj.name)) {
       if (isCompositeAmbiguousAt('union', typeObj.name)) return null;
       const def = unions.get(typeObj.name);
       if (!def || def.layoutUnknown || def.layoutState !== 'defined') return null;
-      return provisionalCompositeSize(def, visiting);
+      return provisionalCompositeMetric(def, visiting, 'size');
     }
     if (typeObj.kind === 'enum' && enums.has(typeObj.name)) {
       if (isEnumAmbiguousAt(typeObj.name)) return null;
@@ -3402,7 +3405,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         // itself only lowers the natural alignment, not an explicit request.
         const pragma = packForLine(fieldLine);
         const alignLimit = !msMemberAlignment && pragma > 0 ? pragma : Infinity;
-        const fieldAlignAs = Math.min(alignLimit, Math.max(fieldAttr.alignAs || 0, baseType.explicitAlign || 0));
+        const fieldAlignAs = Math.max(fieldAttr.alignAs || 0, baseType.explicitAlign || 0);
         const fieldAlignUnknown = Boolean(fieldAttr.alignUnknown || baseType.alignUnknown);
 
         if (peek()?.value === ';') {
@@ -3413,7 +3416,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             type: baseType,
             arrayLen: null,
             bitWidth: null,
-            explicitAlign: fieldAlignAs,
+            explicitAlign: Math.min(alignLimit, fieldAlignAs),
             alignUnknown: fieldAlignUnknown,
             line: fieldLine,
           });
@@ -3459,7 +3462,10 @@ export function parseLocalTypesHeader(source, options = {}) {
             arrayLayoutUnknown: decl.arrayLayoutUnknown,
             bitWidth,
             ...(fieldAttr.isPacked || postField?.isPacked ? { isPacked: true } : {}),
-            explicitAlign: Math.min(alignLimit, Math.max(fieldAlignAs, postField?.alignAs ?? 0)),
+            // #10197: with pack(1), aligned(8) must remain distinct from
+            // aligned(1) for bitfields (tests/c11-spec-constructs.test.mjs).
+            ...(bitWidth != null && pragma > 0 ? { pragmaPack: pragma } : {}),
+            explicitAlign: Math.min(bitWidth == null ? alignLimit : Infinity, Math.max(fieldAlignAs, postField?.alignAs ?? 0)),
             alignUnknown: fieldAlignUnknown || !!postField?.alignUnknown,
             line: fieldLine,
           });
@@ -4455,7 +4461,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         if(!fieldBinding)fieldBinding=resolveRefBinding(f.type,compositeDefUnitId.get(def)??0,new Set(),false,true);
         const [described,placeholder]=describeCompositeBinding(fieldBinding,f.type);
         if(placeholder)hasPlaceholder=true;
-        return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described,...(f.isPacked?[1]:[])];
+        return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described,!!f.isPacked,f.pragmaPack||0];
       });
     }finally{compositeFingerprintActive.delete(def);}
     const shallowKey=fingerprint([def.kind,def.name,def.pack,def.explicitAlign,!!def.layoutUnknown,def.layoutState||null,fields]);
@@ -4901,7 +4907,10 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (provisionalLayouts) {
       // Mid-parse, an unresolved type has no size; never guess one.
       const size = computeSizeOfTypeObj(typeRef, visiting);
-      const align = computeAlignOfTypeObj(typeRef);
+      // #10197: _Alignof on struct S { struct S x; unsigned b:2; }
+      // must detect the same cycle as sizeof and report unknown
+      // (tests/c11-spec-constructs.test.mjs).
+      const align = computeAlignOfTypeObj(typeRef, visiting);
       return size === null || align === null ? { size: 0, align: 1, layoutUnknown: true } : { size, align };
     }
     if (!typeRef || visiting.size > maxDepth) return { size: abi.ptrSize, align: abi.ptrAlign };
@@ -5028,15 +5037,31 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       const baseEffAlign = f.isPacked ? 1 : Math.max(1, Math.min(rawAlign, packLimit));
       const effAlign = Math.max(baseEffAlign, f.explicitAlign || f.type?.explicitAlign || 0);
-      const isBitfield = f.bitWidth != null;
-      if (!isBitfield || f.name || msBitfields || aapcsBitfields) {
-        maxAlign = Math.max(maxAlign, effAlign);
-      }
 
-      if (isBitfield) {
+      if (f.bitWidth != null) {
         const unitSize = Math.max(1, elemSize || 4);
         const unitBits = unitSize * 8;
         if (f.bitWidth <= 0) {
+          // #10197: MS layout ignores a barrier without a preceding unit.
+          // In char x; unsigned :0; char tail; tail stays at byte 1 and
+          // the record stays byte-aligned (tests/c11-spec-constructs.test.mjs).
+          if (msBitfields && def.kind === 'union') {
+            // #10197: after uchar a:1, uint :0 gives an MSVC union
+            // four bytes but no extra alignment. MinGW counts one byte
+            // (tests/c11-spec-constructs.test.mjs).
+            if (!msMemberAlignment || bfActive) {
+              maxUnionSize = Math.max(maxUnionSize, msMemberAlignment ? unitSize : 1);
+            }
+            bfActive = false;
+            continue;
+          }
+          if (msBitfields && !bfActive) continue;
+          // #10197: MinGW aligns a same-size barrier from the used
+          // bits, so pack(1), char x; uint a:1; uint :0 ends at byte 4
+          // (tests/c11-spec-constructs.test.mjs).
+          if (msBitfields && !msMemberAlignment && unitSize === bfUnitSize) {
+            offset = bfUnitOffset + Math.ceil(bfBitCursor / 8);
+          }
           bfActive = false;
           // #10197: packed unsigned a:1, :0, b:1 resumes at byte 4.
           // Even under pack(1), the barrier uses natural alignment. AAPCS
@@ -5055,15 +5080,23 @@ export function parseLocalTypesHeader(source, options = {}) {
           });
           effBitWidth = unitBits;
         }
+        // #10197: pack(1) and aligned(8) leave a nonzero field at bit 3
+        // after a:3, but :0 aligned(8) above resumes at byte 8. A pragma
+        // caps the record alignment independently of the bit position
+        // (tests/c11-spec-constructs.test.mjs).
+        const pragmaLimit = f.pragmaPack || Infinity;
+        const bitfieldAlign = !msMemberAlignment && (msBitfields || f.pragmaPack)
+          ? Math.min(pragmaLimit, Math.max(rawAlign, f.explicitAlign || 0)) : effAlign;
         // #10194 ANA-R7-002, #10197 (tests/c11-spec-constructs.test.mjs):
         // GNU packed uchar:4, uint:5 takes two bytes. Packing either
         // member alone must keep bit 4 as the next position. Only an
         // unpacked member must fit inside its natural allocation unit.
         if (!msBitfields) {
+          if (f.name || aapcsBitfields) maxAlign = Math.max(maxAlign, bitfieldAlign);
           const packed = def.pack > 0 || f.isPacked;
           const alignBits = rawAlign * 8;
           let bit = offset * 8 - unusedBits;
-          if (f.explicitAlign) bit = alignUp(bit, f.explicitAlign * 8);
+          if (f.explicitAlign && f.explicitAlign <= pragmaLimit) bit = alignUp(bit, f.explicitAlign * 8);
           if (!packed && bit % alignBits + effBitWidth > unitBits) {
             bit = alignUp(bit, alignBits);
           }
@@ -5083,6 +5116,7 @@ export function parseLocalTypesHeader(source, options = {}) {
           continue;
         }
         if (def.kind === 'union') {
+          bfActive = true;
           members.push({
             name: f.name,
             offset: 0,
@@ -5094,18 +5128,13 @@ export function parseLocalTypesHeader(source, options = {}) {
           maxUnionSize = Math.max(maxUnionSize, unitSize);
           continue;
         }
-        let canPack = false;
-        if (bfActive) {
-          if (unitSize <= bfUnitSize && bfBitCursor + effBitWidth <= bfUnitSize * 8) {
-            canPack = true;
-          } else if (unitSize > bfUnitSize && bfBitCursor + effBitWidth <= unitBits && (bfUnitOffset % effAlign) === 0) {
-            bfUnitSize = unitSize;
-            offset = bfUnitOffset + unitSize;
-            canPack = true;
-          }
-        }
+        // #10197: MS units can only share fields of the same storage
+        // size. unsigned char a:3; unsigned b:4 starts a new uint unit
+        // even under pack(1) (tests/c11-spec-constructs.test.mjs).
+        const canPack = bfActive && unitSize === bfUnitSize && bfBitCursor + effBitWidth <= unitBits;
+        if (!canPack || !msMemberAlignment) maxAlign = Math.max(maxAlign, bitfieldAlign);
         if (!canPack) {
-          offset = alignUp(offset, effAlign);
+          offset = alignUp(offset, bitfieldAlign);
           bfUnitOffset = offset;
           bfUnitSize = unitSize;
           bfBitCursor = 0;
@@ -5126,6 +5155,7 @@ export function parseLocalTypesHeader(source, options = {}) {
 
       bfActive = false;
       unusedBits = 0;
+      maxAlign = Math.max(maxAlign, effAlign);
 
       const fieldSize = f.arrayLen === null
         ? elemSize
@@ -5159,7 +5189,10 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
     }
 
-    const totalRaw = def.kind === 'union' ? maxUnionSize : offset;
+    const occupied = def.kind === 'union' ? maxUnionSize : offset;
+    // #10197: MSVC still gives an otherwise empty C record such as
+    // struct S { unsigned :0; } four bytes (tests/c11-spec-constructs.test.mjs).
+    const totalRaw = msMemberAlignment && occupied === 0 ? 4 : occupied;
     // #10194 ANA-R7-001 / R8-001 (tests/c11-spec-constructs.test.mjs):
     // byte offsets only grow. A char[2^50] already overflows the IR
     // bit count, so never publish the layout or cache its rounded size.

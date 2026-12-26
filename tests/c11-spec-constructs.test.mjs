@@ -821,3 +821,76 @@ test('#10197 packed specifier positions and anonymous padding survive layout exp
     assert.equal(p.structs.get('Unknown').layoutState, 'partial');
   }
 });
+
+test('#10197 Microsoft bitfield barriers require a preceding allocation unit', () => {
+  for (const target of ['x86_64-w64-windows-gnu', 'x86_64-pc-windows-msvc']) {
+    for (const [pragma, attr] of [['', '__attribute__((packed))'], ['#pragma pack(1)', ''], ['', '']]) {
+      const p = parse(`
+        ${pragma}
+        struct ${attr} S { char x; unsigned :0; char tail; };
+        union ${attr} U { char x; unsigned :0; char tail; };
+        struct ${attr} T { unsigned :0; char tail; };
+        _Static_assert(_Alignof(struct S) == 1 && sizeof(struct S) == 2, "inactive barrier");
+      `, { target });
+      assert.deepEqual(p.diagnostics, [], target);
+      for (const [name, tail, size] of [['S', 1, 2], ['U', 0, 1], ['T', 0, 1]]) {
+        const def = p.structs.get(name) ?? p.unions.get(name);
+        assert.deepEqual([def.members.at(-1).offset, def.size, def.align], [tail, size, 1], target);
+      }
+    }
+  }
+});
+
+test('#10197 pragma caps record alignment but does not clamp bitfield positions', () => {
+  const cycle = parse('struct S { struct S x; unsigned b:2; }; _Static_assert(_Alignof(struct S)==1,"cycle");');
+  assert.ok(cycle.diagnostics.some(d => /could not be evaluated: cycle/.test(d.message)));
+  for (const target of ['x86_64-linux-gnu', 'aarch64-linux-gnu']) {
+    for (const cap of [1, 2]) {
+      const recordAlign = target === 'aarch64-linux-gnu' ? 8 : cap;
+      const size = recordAlign === 8 ? 16 : 10;
+      const p = parse(`
+        #pragma pack(${cap})
+        struct Barrier { unsigned a:3; unsigned :0 __attribute__((aligned(8))); unsigned b:2; char tail; };
+        struct Over { unsigned a:3; unsigned b:1 __attribute__((aligned(8))); char tail; };
+        struct Exact { unsigned a:3; unsigned b:1 __attribute__((aligned(${cap}))); char tail; };
+        struct Packed { unsigned char a:3; unsigned b:1 __attribute__((packed)); char tail; };
+        _Static_assert(_Alignof(struct Barrier) == ${recordAlign} && sizeof(struct Barrier) == ${size}, "barrier");
+        _Static_assert(_Alignof(struct Packed) == ${cap}, "pragma");
+      `, { target });
+      assert.deepEqual(p.diagnostics, [], target);
+      const layouts = compileParsedHeaderToIr(p).structLayouts;
+      assert.deepEqual(layouts.map(s => {
+        const [, b, tail] = s.members;
+        return [s.name, b.offset * 8 + b.bfLsb, tail.offset, s.totalSize, p.structs.get(s.name).align];
+      }), [
+        ['Barrier', 64, 9, size, recordAlign],
+        ['Over', 3, 1, 2, cap],
+        ['Exact', cap * 8, cap + 1, cap + 2, cap],
+        ['Packed', 3, 1, 2, cap],
+      ]);
+    }
+  }
+});
+
+test('#10197 Microsoft packed units and union barriers follow Clang record layouts', () => {
+  for (const [target, msvc] of [['x86_64-w64-windows-gnu', false], ['x86_64-pc-windows-msvc', true]]) {
+    const p = parse(`
+      #pragma pack(1)
+      struct Same { char x; unsigned a:1; unsigned :0; char tail; };
+      struct Wide { char x; unsigned a:25; unsigned :0; char tail; };
+      struct Mixed { unsigned char a:3; unsigned b:4; char tail; };
+      union Active { unsigned char a:1; unsigned :0; char x; };
+      union Empty { unsigned :0; };
+    `, { target });
+    assert.deepEqual(p.diagnostics, []);
+    const shape = name => {
+      const d = p.structs.get(name) ?? p.unions.get(name);
+      return [d.size, d.align, d.members.map(m => m.offset)];
+    };
+    assert.deepEqual(shape('Same'), msvc ? [6, 1, [0, 1, 5]] : [8, 4, [0, 1, 4]]);
+    assert.deepEqual(shape('Wide'), msvc ? [6, 1, [0, 1, 5]] : [12, 4, [0, 1, 8]]);
+    assert.deepEqual(shape('Mixed'), [6, 1, [0, 1, 5]]);
+    assert.deepEqual(shape('Active'), [msvc ? 4 : 1, 1, [0, 0]]);
+    assert.deepEqual(shape('Empty'), [msvc ? 4 : 1, 1, []]);
+  }
+});
