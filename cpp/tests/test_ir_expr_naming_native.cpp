@@ -595,6 +595,22 @@ static void test_sanitized_symbol_collisions() {
   CHECK(calls[4].name_len == kIrCallSymbolCap - 1u && calls[4].name[kIrCallSymbolCap - 1u] == 0);
   CHECK(std::strcmp(calls[3].name, calls[4].name) != 0);
   CHECK(std::strcmp(calls[4].name, calls[5].name) == 0);
+
+  const TilAddrSymbol aliases[] = {{2u, "sub-ABC", 7u}};
+  til.addr_syms = aliases;
+  til.addr_sym_count = 1u;
+  cfg.default_func_name = long_a;
+  cfg.default_func_name_len = kIrSymbolCap + 9u;
+  for (const bool reverse : {false, true}) {
+    IrBuilder seq;
+    for (uint32_t addr : {1u, reverse ? 0xABCu : 2u, reverse ? 2u : 0xABCu})
+      seq.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, addr);
+    assign_ir_names(seq.insts, seq.count, nullptr, &til, &cfg, &table);
+    CHECK(table.call_count == 3u && table.func_name_len == kIrSymbolCap - 1u);
+    CHECK(std::strcmp(calls[0].name, table.func_name) == 0);
+    CHECK(std::strcmp(calls[reverse ? 1 : 2].name, "sub_ABC") == 0);
+    CHECK(std::strcmp(calls[reverse ? 2 : 1].name, "sub_ABC_1") == 0);
+  }
 }
 
 static void test_empty_and_long_label_display() {

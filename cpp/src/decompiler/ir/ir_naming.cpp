@@ -413,6 +413,21 @@ void assign_ir_names(
           if (s.name && str_eq(s.name, s.name_len, dst, len)) return true;
         }
       }
+      // B6-008: sub-ABC preceding a call to unnamed 0xABC must not
+      // consume its sub_ABC fallback. Check possible address names before
+      // assigning aliases, independent of call order (test_sanitized_symbol_collisions).
+      if (insts && len >= 5u && len <= 20u &&
+          (str_eq(dst, 4u, "sub_", 4u) || str_eq(dst, 4u, "unk_", 4u))) {
+        for (uint32_t i = 0; i < inst_count; ++i) {
+          const IrInst& ins = insts[i];
+          if (ins.dead || (ins.op != OP_CALL && ins.op != OP_TAILCALL && ins.op != OP_ADDR_GLOBAL))
+            continue;
+          char label[21];
+          const auto n = format_addr_fallback(label, sizeof(label),
+              ins.op == OP_ADDR_GLOBAL ? "unk_" : "sub_", ins.imm);
+          if (str_eq(label, n, dst, len)) return true;
+        }
+      }
       if (source != function_source && is_name_used_in_scope(*out_table, dst, len)) return true;
       for (uint32_t i = 0; i < out_table->call_count; ++i) {
         const auto& c = out_table->calls[i];
@@ -691,7 +706,9 @@ void assign_ir_names(
               str_eq(til_sym, til_slen, cent.name, cent.name_len);
           out_table->til_name_count++;
         } else if (ins.op != OP_ADDR_GLOBAL && cfg.func_addr != 0ULL && addr == cfg.func_addr &&
-                   out_table->func_name_len == function_source.size() && func_name_is_c_ident &&
+                   // B6-008: recursive calls use the same bounded spelling as the
+                   // definition, including long valid identifiers.
+                   out_table->func_name_len > 0u && func_name_is_c_ident &&
                    is_valid_c_ident(out_table->func_name, out_table->func_name_len)) {
           cent.name_len = static_cast<uint16_t>(
               copy_str(cent.name, kIrCallSymbolCap, out_table->func_name, out_table->func_name_len));
