@@ -174,15 +174,29 @@ function matches(patterns, texts) {
   return scanLexicon(dictionary, texts, 18);
 }
 
+// REG-TREE-LAZY-BINDINGS. Probe the already published lazy assignments.
+// Class lists can add eager overrides after this snapshot. Neither phase
+// needs to fetch and re-convert an RTTI link for a membership query.
+function assignedFolders(hierarchy, addrs) {
+  const { folders, state } = hierarchy;
+  if (!folders._lazySource?._readAuto) return va => folders.has(va);
+  if (!hierarchy.lazyKeys) {
+    hierarchy.lazyKeys = [];
+    for (const node of state.allNodes) for (const va of node.functionAddrs) hierarchy.lazyKeys.push(va);
+  }
+  const hits = addressJoin(hierarchy.lazyKeys, addrs);
+  return (va, i) => hits[i] || folders._superHas(va);
+}
+
 function roles(ctx, addrs, patterns, generic, read) {
-  const { stringsMap, apisMap, folders, assign } = ctx;
-  const names = Object.keys(patterns);
+  const { stringsMap, apisMap, assign } = ctx;
+  const names = Object.keys(patterns), assigned = assignedFolders(ctx.hierarchy ?? ctx, addrs);
   for (let base = 0; base < addrs.length; base += 4096) {
     const targets = [], strings = [], texts = [], ids = [];
     const end = Math.min(base + 4096, addrs.length);
     for (let i = base; i < end; ++i) {
       const va = addrs[i];
-      if (folders.has(va)) continue;
+      if (assigned(va, i)) continue;
       const labels = read(stringsMap.get(va)), apis = read(apisMap.get(va));
       if (!labels.length && !apis.length) continue;
       for (const text of labels) { texts.push(text); strings.push(text); ids.push(targets.length); }
@@ -220,7 +234,7 @@ function sortedVas(iterable) {
   // Larger sets retain the stable external merge and its bounded windows.
   if (!keys.length) return keys;
   if (keys.length <= 262144) {
-    const values = new BigUint64Array(keys);
+    const values = addressColumn(keys);
     return requireAutoBatch('auto_structure.20', 'hex_auto_structure', values.byteLength * 2, (run, memory, ptr) => {
       const rows = new BigUint64Array(memory, ptr, keys.length);
       rows.set(values);
@@ -707,74 +721,51 @@ function selectLabels(groups, mode) {
   return results;
 }
 
-// REG-TREE-RESIDENT (tests/wasm-auto-tree.test.mjs). For a complete
-// key column, finish all insertions and probes before recycling each
-// table. A nonzero canonical handle tells op 25 to skip an already
-// resolved row. Unresolved keys keep their original proposal on overflow.
-// 65535 rows + 262144 slots + the header fit exactly in 4 MiB.
-function addressJoin(keys, probes = null, payload = null, output = null, limit = 0xffffffff, publish = null) {
-  // Keep larger external lists on the page-at-a-time streaming path.
-  if (keys.length > 524288 || probes?.length > 524288 || (output && payload)) {
-    const index = addressStream(), canonical = probes ? null : new Uint32Array(keys.length);
+// Snapshot host columns before scratch. Indexed copies avoid materializing
+// an iterator of boxed BigInts for the common array case.
+function addressColumn(values) {
+  if (values instanceof BigUint64Array || values instanceof BigInt64Array) return new BigUint64Array(values);
+  const column = new BigUint64Array(values.length);
+  for (let i = 0; i < column.length; ++i) column[i] = values[i];
+  return column;
+}
+
+// REG-TREE-SNAPSHOT-JOIN. The native table holds ordinals into one VA
+// column. The other column is either canonical ordinals, user payloads,
+// or the accepted indices partitioned into eager and lazy lists.
+function addressJoin(keys, probes = null, payload = null, output = null, queue = null) {
+  const n = keys.length, m = probes?.length ?? 0, limit = queue?.limit ?? 0xffffffff;
+  if (!n) return new Uint32Array(m);
+  const slots = 2 ** Math.ceil(Math.log2(Math.max(16, Math.min(n, limit) * 8 / 7)));
+  const handles = 4 + 2 * (n + m), words = handles + n + slots;
+  if (words > 2097152 || (output && payload)) {
+    const index = addressStream(), canonical = probes || output ? null : new Uint32Array(n);
     index.add(keys, output, payload, canonical);
     return probes ? index.lookup(probes) : canonical;
   }
-  const inserted = (output || publish) && [];
-  const source = new BigUint64Array(keys), values = payload && new Uint32Array(payload);
-  const targets = probes && new BigUint64Array(probes);
-  const hits = targets && new Uint32Array(targets.length);
-  if (!source.length) return hits ?? new Uint32Array();
-  const slots = Math.min(262144, 2 ** Math.ceil(Math.log2(Math.max(16, 2 * source.length))));
-  const capacity = slots - slots / 8;
-  // REG-TREE-DENSE-JOIN: only a continuation or an explicit request
-  // for canonical keys needs the insert column copied back to JS.
-  const canonical = source.length > capacity || (!hits && !inserted) ? new Uint32Array(source.length) : null;
-  const width = Math.min(65535, Math.max(source.length, targets?.length ?? 0));
-  const table = 4 + 4 * width, words = table + 3 * slots;
-  requireAutoBatch('auto_tree.25', 'hex_auto_tree', words * 4, (run, memory, ptr) => {
+  const source = addressColumn(keys), targets = probes && addressColumn(probes);
+  const values = payload && new Uint32Array(payload);
+  const prior = queue?.prior ?? 0, first = queue?.first ?? 0, end = queue?.end ?? 0;
+  const mode = output ? 34 : values ? 33 : 32;
+  const result = requireAutoBatch('auto_tree.25', 'hex_auto_tree', words * 4, (run, memory, ptr) => {
     const data = new Uint32Array(memory, ptr, words);
-    const addresses = new BigUint64Array(memory, ptr, table / 2);
-    let size = 0;
-    function scan(input, result, lookup, previous) {
-      let used = 0;
-      for (let first = 0; first < input.length; first += width) {
-        const count = Math.min(width, input.length - first);
-        // Place the shorter final packet immediately before the same table.
-        const start = 4 * (width - count);
-        data[start] = used;
-        data[start + 1] = size;
-        data[start + 2] = limit;
-        const proposed = start + 4 + 2 * count, resolved = proposed + count;
-        addresses.set(input.subarray(first, first + count), start / 2 + 2);
-        data[start + 3] = first;
-        if (!lookup && values) data.set(values.subarray(first, first + count), proposed);
-        const destination = result?.subarray(first, first + count);
-        if (previous) data.set(destination, resolved);
-        else data.fill(0, resolved, table);
-        const mode = lookup ? 3 : values ? 2 : inserted ? 14 : 6;
-        if (run(ptr + start * 4, (words - start) * 4, 25, count, slots, mode | 16)) return false;
-        used = data[start];
-        size = data[start + 1];
-        if (mode === 14) {
-          const stop = proposed + data[start + 3];
-          for (let i = proposed; i < stop; ++i) inserted.push(first + data[i]);
-        }
-        if (destination) destination.set(data.subarray(resolved, table));
-      }
-      return true;
-    }
-    for (let first = 0; first < source.length; first += capacity) {
-      data.fill(0, table);
-      const previous = size;
-      if (!scan(source, canonical, 0, previous) || (targets && !scan(targets, hits, 1, previous))) return null;
-      if (size - previous < capacity || size === limit) break;
-    }
-    return true;
+    data.set([prior, first, end, limit]);
+    const addresses = new BigUint64Array(memory, ptr + 16, n + m);
+    addresses.set(source);
+    if (targets) addresses.set(targets, n);
+    if (values) data.set(values, handles);
+    if (run(ptr, words * 4, 25, n, m, mode)) return null;
+    const split = handles + n - (end - first);
+    if (data[0] > split - handles || data[1] > end - first) return null;
+    return {
+      eager: output && data.slice(handles, handles + data[0]),
+      lazy: queue && data.slice(split, split + data[1]),
+      hits: probes ? data.slice(4 + 2 * n, handles - m) : !output && data.slice(handles, handles + n),
+    };
   });
-  // Return the original host key, including signed BigInt spellings.
-  if (publish) publish(inserted);
-  else if (inserted) for (const i of inserted) output.push(keys[i]);
-  return hits ?? canonical;
+  if (output) for (const i of result.eager) output.push(keys[i]);
+  if (queue) for (const i of result.lazy) queue.lazy.push(keys[i]);
+  return result.hits;
 }
 
 // The host retains opaque table snapshots between leases. Each row has a
@@ -895,10 +886,11 @@ function classPools(strings, records) {
 function queueIndex(all, lazy, limit) {
   const pending = [];
   let stream = null, firstLazy = 0, endLazy = 0, joins = 0;
+  // Up to 458752 keys fit at 7/8 occupancy in one 8 MiB snapshot.
   function flush() {
     if (!pending.length) return;
     const prior = all.length + lazy.length;
-    if (prior + pending.length > 524288 || joins++ >= 3) {
+    if (prior + pending.length > 458752 || joins++ >= 3) {
       stream = addressStream(limit);
       stream.add(all);
       stream.add(lazy);
@@ -906,38 +898,20 @@ function queueIndex(all, lazy, limit) {
       stream.add(pending.slice(firstLazy, endLazy), lazy);
       stream.add(pending.slice(endLazy), all);
     } else {
-      const keys = prior ? all.concat(lazy, pending) : pending;
-      addressJoin(keys, null, null, null, limit, indices => {
-        // The previously accepted prefix is unique and retained. No key
-        // from a later source may turn an existing lazy row into a card.
-        for (let i = prior; i < indices.length; ++i) {
-          const index = indices[i];
-          const group = index - prior >= firstLazy && index - prior < endLazy ? lazy : all;
-          group.push(keys[index]);
-        }
-      });
+      addressJoin(prior ? all.concat(lazy, pending) : pending, null, null, all,
+        { limit, lazy, prior, first: prior + firstLazy, end: prior + endLazy });
     }
     firstLazy = endLazy = pending.length = 0;
   }
   function add(rows, group) {
     if (!rows.length || all.length + lazy.length >= limit) return;
     if (stream) { stream.add(rows, group); return; }
-    if (rows.length > 524288) {
-      flush();
-      if (!stream) {
-        stream = addressStream(limit);
-        stream.add(all);
-        stream.add(lazy);
-      }
-      stream.add(rows, group);
-      return;
-    }
     if (group === lazy) {
       firstLazy = pending.length;
       endLazy = firstLazy + rows.length;
     }
     for (const va of rows) pending.push(va);
-    if (all.length + lazy.length + pending.length >= Math.min(limit, 524288)) flush();
+    if (all.length + lazy.length + pending.length >= Math.min(limit, 458752)) flush();
   }
   return { add, flush, get size() { return all.length + lazy.length; } };
 }
@@ -1057,7 +1031,8 @@ function metadata(unified, rtti, raw, tags) {
       const va = addresses[base + i], p = 4 * i, choice = out[i];
       const record = {
         owner: names[p + (choice & 3)], slot: refs[p + ((choice >>> 2) & 3)]?.slotIndex ?? null,
-        shared: !!(choice & 64), write: !!(choice & 256),
+        shared: !!(choice & 64),
+        flags: ((choice & 256) << 9) | ((choice & 128) << 13) | ((choice & 64) << 17),
         sharedOwners: refs[p + ((choice >>> 4) & 3)]?.sharedOwners,
       };
       records.set(va, record);
@@ -1326,17 +1301,22 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
   for (let base = 0; base < rows.length;) {
     const data = [rules.length], keys = new Map(), owners = new Map(), labels = [], types = dictionary();
     let end = base, units = rules.length, expanded = units;
-    function label(text, table = keys) {
-      if (!text) return 0;
+    function label(text, owner = null) {
+      const table = owner ? owners : keys;
       const prior = table.get(text);
       if (prior) return prior;
+      // REG-TREE-OWNER-POOL. Send one subject and pool per distinct
+      // owner. Reserve the whole span before interning its labels.
+      if (owner) data.push(owner.mask, owner.pool.length);
       const id = data.length, group = markers.get(text) ?? empty;
       table.set(text, id);
       data.push(group.length, group[0]?.id ?? 0, Number(saves.has(text)));
       for (const item of group) data.push(types.id(item.type));
-      // Owners need only their markers. The same spelling used as a
-      // direct label or sibling gets a separate record with a text offset.
-      if (table === keys) {
+      if (owner) {
+        let at = data.length;
+        data.length += owner.pool.length;
+        for (const name of owner.pool) data[at++] = label(name);
+      } else {
         labels[id] = text;
         data.push(units);
         units += 1 + text.length;
@@ -1346,28 +1326,28 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
     // Reserve room for native scratch in the 4 MiB lease. The marker
     // table can exceed 1 MiB by one row (at most 57 labels and 12 hints).
     while (end < rows.length && data.length < 262144) {
-      const { owner, own, api, hints, pool } = rows[end];
-      let size = 0;
-      for (const list of [own, api, pool]) for (const text of list) size += 1 + text.length;
+      const { owner, own, api, hints } = rows[end];
+      let size = owner?.units ?? 0;
+      for (const text of own) size += 1 + text.length;
+      for (const text of api) size += 1 + text.length;
       if (end > base && expanded + size > 240000) break;
       expanded += size;
-      const p = 5 * end++;
-      header[p + 1] = label(owner, owners);
-      header[p + 2] = hints.length | (own.length << 8) | (api.length << 16) | (pool.length << 24);
+      const p = 4 * end++;
+      header[p + 1] = owner ? label(owner.name, owner) : 0;
+      header[p + 2] = hints.length | (own.length << 8) | (api.length << 16);
       let pos = header[p] = data.length;
-      data.length += hints.length + own.length + api.length + pool.length;
+      data.length += hints.length + own.length + api.length;
       for (const text of hints) data[pos++] = types.id(text);
       for (const text of own) data[pos++] = label(text);
       for (const text of api) data[pos++] = label(text);
-      for (const text of pool) data[pos++] = label(text);
     }
-    const n = end - base, head = 4 + 5 * n + data.length, bytes = 4194304;
+    const n = end - base, head = 4 + 4 * n + data.length, bytes = 4194304;
     const out = requireAutoBatch('auto_tree.41', 'hex_auto_tree', bytes, (run, memory, ptr) => {
       if (4 * head + 2 * units > bytes) return null;
       const words = new Uint32Array(memory, ptr, bytes / 4);
       words.set(totals);
-      words.set(header.subarray(5 * base, 5 * end), 4);
-      words.set(data, 4 + 5 * n);
+      words.set(header.subarray(4 * base, 4 * end), 4);
+      words.set(data, 4 + 4 * n);
       const text = new Uint16Array(memory, ptr + 4 * head, units);
       text.set(rules);
       let pos = rules.length;
@@ -1378,7 +1358,7 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
       }
       // REG-TREE-CARD-WIRE. One decision word followed by at most
       // twelve sibling and twelve type handles per function.
-      if (run(ptr, bytes, 41, n, data.length, units | 0x80000000)) return null;
+      if (run(ptr, bytes, 41, n, data.length, units | 0xc0000000)) return null;
       if (words[3] < 4 + n || words[3] > 4 + 25 * n) return null;
       return words.slice(0, words[3]);
     });
@@ -1430,14 +1410,15 @@ function semantic(o, env) {
     for (const s of api) { labels.id(s); apiNames.id(s); }
   }
   const ownerNames = owners.values.slice(1);
-  const siblingsByOwner = [empty];
-  for (const owner of ownerNames) {
-    const pool = pools.get(owner) ?? empty;
-    siblingsByOwner.push(pool);
-    for (const s of pool) labels.id(s);
-  }
   const segments = transform(ownerNames, 6, Array.from(dict.generic).join('|'));
   const ownerMask = subjectMasks(dict, segments), identifiers = transform(segments, 17);
+  const classes = [null];
+  for (let i = 0; i < ownerNames.length; ++i) {
+    const name = ownerNames[i], pool = pools.get(name) ?? empty;
+    let units = 0;
+    for (const s of pool) { labels.id(s); units += 1 + s.length; }
+    classes.push({ name, pool, units, mask: ownerMask[i] });
+  }
   const pathNames = paths.values.slice(1);
   const roleNames = transform(pathNames, 7, Array.from(dict.folderSubjects.keys()).join('|'));
   const roles = new Map(pathNames.map((path, i) => [path, dict.folderSubjects.get(roleNames[i])]));
@@ -1458,7 +1439,7 @@ function semantic(o, env) {
     ...dict.subjects.map(({ re }, i) => [1, i, re]),
   ]);
   const medium = new Array(owners.values.length);
-  const rows = [], input = new Uint32Array(5 * Math.min(all.length, 1024));
+  const rows = [], input = new Uint32Array(4 * Math.min(all.length, 1024));
   for (let base = 0; base < all.length; base += 1024) {
     const n = Math.min(all.length - base, 1024);
     if (rows.length > n) rows.length = n;
@@ -1472,24 +1453,23 @@ function semantic(o, env) {
       const local = locality ? locality.has(va) :
         ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
       const row = rows[i] ??= {};
-      row.owner = rec?.owner;
+      row.owner = classes[ownerId];
       row.own = ownStrings[index];
       row.api = calls[index];
       row.hints = hints.get(va) ?? empty;
-      row.pool = siblingsByOwner[ownerId];
       row.mutation = mutation;
       row.callers = callerOwners;
-      input[5 * i + 3] = (SOURCE.indexOf(node?.source || '') & 255) | ((KIND.indexOf(node?.kind) & 255) << 8) |
-        (Number(local) << 16) | (Number(rec?.write) << 17) | (Number(!!mutation?.count) << 18) |
-        (Number(mutation?.clamped) << 19) | (Number(xrefs.has(va)) << 20) | (Number(!!callerOwners.length) << 21) |
-        (Number(!!roles.get(node?.fullPath)) << 22) | (Number(rec?.shared) << 23);
-      input[5 * i + 4] = ownerId ? ownerMask[ownerId - 1] : 0xffffffff;
+      input[4 * i + 3] = rec?.flags | (SOURCE.indexOf(node?.source || '') & 255) |
+        ((KIND.indexOf(node?.kind) & 255) << 8) | (Number(local) << 16) | (Number(!!mutation?.count) << 18) |
+        (Number(mutation?.clamped) << 19) | (Number(!!callerOwners.length) << 21) |
+        (Number(!!roles.get(node?.fullPath)) << 22);
     }
     semanticCards(rows, input, totals, markers, saves, empty, rules);
     for (let i = 0; i < n; ++i) {
       const index = base + i, va = all[index], rec = metadataRows[index];
       const node = folderNodes[index], ownerId = ownerIds[index];
-      const { decision, own, api, owner, types, siblings, mutation, callers: callerOwners } = rows[i];
+      const { decision, own, api, types, siblings, mutation, callers: callerOwners } = rows[i];
+      const owner = rec?.owner ?? null;
       const path = node?.fullPath ?? null, confidence = ['low', 'medium', 'high'][(decision >>> 2) & 3];
       const write = !!(decision & (1 << 14)), mode = decision & 3;
       const details = mode ? view.empty : { ownStrings: own, apiCalls: api, siblingStrings: siblings,
@@ -1497,19 +1477,15 @@ function semantic(o, env) {
       let naming = mode === 2 && medium[ownerId];
       if (!naming) {
         const actions = [dict.actions[(decision >>> 4) & 15], dict.actions[(decision >>> 8) & 15]].filter(Boolean);
-        const source = (decision >>> 12) & 3, id = (decision >>> 15) & 63;
-        let subject = dict.subjects[id - 1] ?? dict.data;
-        if (source === 2) subject = roles.get(path);
-        else if (source === 1 && !id) {
-          const raw = segments[ownerId - 1];
-          if (raw) subject = { ja: raw, en: identifiers[ownerId - 1] || 'Target' };
-        }
+        const id = (decision >>> 15) & 63, raw = segments[ownerId - 1];
+        const subject = id === 33 ? roles.get(path) : id === 34 && raw
+          ? { ja: raw, en: identifiers[ownerId - 1] || 'Target' } : dict.subjects[id - 1] ?? dict.data;
         naming = view.format(subject, actions, confidence, owner, path, own, siblings,
           api, types, write, mutation, callerOwners, rec?.shared, rec?.sharedOwners ?? empty);
         if (mode === 2) medium[ownerId] = naming;
       }
       const slot = decision & (1 << 21) ? null : rec?.slot ?? null;
-      byFunction._superSet(va, new view.Card(va, owner ?? null, path, slot, details, naming));
+      byFunction._superSet(va, new view.Card(va, owner, path, slot, details, naming));
     }
   }
   if (lazy.length) byFunction._unclassifiedAddrs = lazy;
@@ -1664,10 +1640,11 @@ function bindFolders(source, hierarchy, publish, rttiOnly = false, enumerate = n
     const clean = transform(names.values.slice(1), 15);
     const input = new Uint32Array(4 * queue.length);
     const { maxDepth, preSplit } = hierarchy;
+    const assigned = pending.size && assignedFolders(hierarchy, queue.map(row => row.va ?? 0n));
     queue.forEach(({ va, name, lang, shared }, i) => {
       input[4 * i] = Number(languages[langs.id(lang) - 1]);
       input[4 * i + 1] = Number(!!clean[names.id(name) - 1]);
-      input[4 * i + 2] = Number(!!shared) | (Number(!!enumerate && va != null && hierarchy.folders.has(va)) << 1)
+      input[4 * i + 2] = Number(!!shared) | (Number(va != null && !!assigned && !!assigned(va, i)) << 1)
         | (Number(apple) << 2) | (Number(!!enumerate) << 3);
       const pre = preSplit.get(name);
       input[4 * i + 3] = pre ? pre.namespacePath.length + 1 : 0;
@@ -1867,7 +1844,7 @@ function unified() {
       const va = entry.va;
       if (!handles.has(va)) {
         handles.set(va, groups.length);
-        groups.push({ map, va, value: map.get(va) });
+        groups.push({ map, value: map._readAuto ? undefined : map.get(va) });
       }
       rows.push({ key: handles.get(va), entry, accept });
     }
@@ -1875,6 +1852,13 @@ function unified() {
       if (!entry.rec.methodsByAddr) entry.rec.methodsByAddr = new Map();
       write(entry.rec.methodsByAddr, entry, true);
       write(entry.map, entry, entry.primary);
+    }
+    // Only lazy maps need normalization. One read per distinct VA,
+    // before borrowing scratch, preserves first binding across windows.
+    for (const [map, handles] of keys) if (map._readAuto) {
+      const refs = map._readAuto(Array.from(handles.keys()), references);
+      let i = 0;
+      for (const key of handles.values()) groups[key].value = refs[i++];
     }
     const data = new Uint32Array(rows.length * 10 + groups.length * 4);
     const numbers = new Float64Array(data.buffer);
@@ -1911,7 +1895,8 @@ function unified() {
         sharedOwners: mask & 32 ? sortedWords([...owners, ...entry.owners], true) : owners,
       };
       slot.value = value;
-      slot.map.set(entry.va, value);
+      if (slot.map._store) slot.map._store(entry.va, value, previous && !Map.prototype.has.call(slot.map, entry.va));
+      else slot.map.set(entry.va, value);
     });
     queue.length = 0;
   }

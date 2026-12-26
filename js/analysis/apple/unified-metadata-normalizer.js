@@ -274,9 +274,25 @@ class LazyUnifiedMethodMap extends Map {
   }
 
   _readAuto(keys, normalize) {
-    const rows = normalize(keys.map(va => super.has(va) || this._deleted?.has(va)
-      ? undefined : this._backing?.get(va)));
-    return keys.map((va, i) => super.has(va) ? super.get(va) : rows[i]);
+    const result = new Array(keys.length), pending = [];
+    for (let i = 0; i < keys.length; ++i) {
+      const va = keys[i];
+      if (super.has(va)) { result[i] = super.get(va); continue; }
+      if (!this._initialBackingCount || this._deleted?.has(va)) continue;
+      const link = this._backing.get(va);
+      if (!link || typeof link !== 'object') continue;
+      // REG-TREE-LAZY-BINDINGS. A provider can reuse its link and owner
+      // list on the next get. Snapshot both before collecting more keys.
+      const { primaryOwner, slotIndex, isShared, sharedOwners } = link;
+      pending.push({ i, primaryOwner, slotIndex, isShared,
+        sharedOwners: Array.isArray(sharedOwners) && sharedOwners.length ? sharedOwners.slice() : null });
+    }
+    if (pending.length) normalize(pending).forEach((ref, j) => {
+      if (!ref) return;
+      ref.classId = ref.className ? makeClassId('cpp', ref.className) : null;
+      result[pending[j].i] = ref;
+    });
+    return result;
   }
 
   _forEachAuto(cb, normalize) {
@@ -368,8 +384,15 @@ class LazyUnifiedMethodMap extends Map {
   }
 
   set(key, value) {
+    return this._store(key, value, this._inInitialBacking(key));
+  }
+
+  // REG-TREE-LAZY-BINDINGS (tests/wasm-auto-tree.test.mjs). During
+  // construction the native batch already identified every backing
+  // override. Counting a second write twice would shrink the live map.
+  _store(key, value, inBacking) {
     if (this._deleted) this._deleted.delete(key);
-    if (this._inInitialBacking(key)) {
+    if (inBacking) {
       if (!this._excludedBacking) this._excludedBacking = new Set();
       this._excludedBacking.add(key);
     }

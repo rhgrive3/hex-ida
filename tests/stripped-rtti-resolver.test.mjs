@@ -550,3 +550,71 @@ it('REG-RTTI-PACKED-OWNERS: reject a cyclic slot chain and malformed batch lengt
     assert.equal(ex.hex_auto_rtti_name(ptr,17000,0x40000001),-1);
   } finally { ex.hex_engine_scratch_reset(); }
 });
+
+it('REG-RTTI-COLUMNS: wide slot indices survive batched decoding and link to the original table', () => {
+  const imageBase=0x100000000n, dataVa=imageBase+0x20000n;
+  const last=65536, end=128+8*(last+1);
+  const dataBytes=new Uint8Array(end+64), dv=new DataView(dataBytes.buffer);
+  writeCString(dataBytes,0,'3Cat');
+  dv.setBigUint64(24,0x20000n,true);
+  dv.setBigUint64(128+8*last,0x1000n,true);
+  dv.setBigUint64(end+16,0x1000n,true);
+  const options={
+    imageBase,dataVa,dataBytes,textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,
+    maxSlotsPerVtable:last+1,
+    vtables:[128,end+16].map((offset,i)=>({
+      hasRtti:true,encoding:'chained_offset',entryCount:i?1:last+1,
+      rttiVa:dataVa+16n,va:dataVa+BigInt(offset),offsetToTop:i?-8:0,
+    })),
+  };
+  const before=getWasmCallCount('auto_rtti_slots');
+  const result=resolveStrippedCxxRtti({...options,autoWasm:true});
+  const manual=resolveStrippedCxxRtti(options);
+  const fn=result.byFunction.get(imageBase+0x1000n);
+  assert.equal(fn.slotIndex,last);
+  assert.deepEqual(fn.allOwners,manual.byFunction.get(fn.fnVa).allOwners);
+  assert.deepEqual(result.classes[0].methods,manual.classes[0].methods);
+  assert.equal(getWasmCallCount('auto_rtti_slots')-before,1);
+});
+
+it('REG-RTTI-INDEX-WINDOW: repeated keys fit one upload and a full prefix rehashes before resuming', async () => {
+  const {indexSlots}=await import('../js/analysis/cxx/auto-rtti-wasm.js');
+  const state={
+    slotFnOff:Int32Array.of(4,4,-1,4,4,4,4,4,4),slotNext:new Int32Array(9),
+    htKey:new Int32Array(4),htHead:new Int32Array(4),htCount:0,htLimit:3,slotCount:9,
+    rehash() {
+      const keys=new Int32Array(8), heads=new Int32Array(8);
+      reindexSlots(this.htKey,this.htHead,keys,heads,this.htCount);
+      this.htKey=keys;
+      this.htHead=heads;
+      this.htLimit=6;
+    },
+  };
+  const before=getWasmCallCount('auto_rtti_index');
+  indexSlots(state);
+  assert.equal(state.htCount,1);
+  assert.deepEqual([...state.slotNext],[-1,0,-1,1,3,4,5,6,7]);
+  assert.equal(getWasmCallCount('auto_rtti_index')-before,1);
+
+  state.htKey.fill(0);
+  state.htCount=0;
+  state.slotFnOff.set([4,36,4,68,4,-1,100,36,4]);
+  indexSlots(state);
+  const keys=projectSlots(state.htKey,0n,1n,101n);
+  assert.equal(state.htCount,4);
+  assert.equal(state.htKey.length,8);
+  assert.deepEqual([...state.slotNext],[-1,-1,0,-1,2,-1,-1,1,4]);
+  assert.deepEqual([4n,36n,68n,100n].map(va=>state.htHead[keys.get(va)]),[8,7,3,6]);
+});
+
+it('REG-RTTI-COLUMNS: a wide table exceeding the decoder budget fails closed', () => {
+  const imageBase=0x100000000n, dataVa=imageBase+0x20000n;
+  const dataBytes=new Uint8Array(128+8*250001);
+  writeCString(dataBytes,0,'3Cat');
+  new DataView(dataBytes.buffer).setBigUint64(24,0x20000n,true);
+  assert.throws(()=>resolveStrippedCxxRtti({
+    autoWasm:true,imageBase,dataVa,dataBytes,textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,
+    maxSlotsPerVtable:250001,
+    vtables:[{hasRtti:true,encoding:'chained_offset',entryCount:1,rttiVa:dataVa+16n,va:dataVa+128n}],
+  }),{code:'AUTO_WASM_REQUIRED',domain:'auto_rtti_slots'});
+});

@@ -39,8 +39,15 @@ bool rank(U* ptr, U words, U n, U split, U flags) {
   if (words < 2 || n > (words - 2) / 16 || split > n) return false;
   auto* rows = reinterpret_cast<Row*>(ptr + 2);
   auto* temp = rows + n;
+  // Reference rows hold an optional owner and a site. A site with no
+  // owner has its own namespace, even if a real function starts there.
+  if (flags==32) for (U i=0;i<n;++i) {
+    auto& r=rows[i];
+    if (r.group>1) return false;
+    if (r.group) r.va=__builtin_bit_cast(V,r.value);
+  }
   const auto before = [flags](const Row& x, const Row& y) {
-    if (flags & (8|16)) {
+    if (flags & (8|16|32|64)) {
       if (x.group!=y.group) return x.group<y.group;
       if (x.va!=y.va) return x.va<y.va;
       if (flags&16) {
@@ -48,7 +55,7 @@ bool rank(U* ptr, U words, U n, U split, U flags) {
         const V a=__builtin_bit_cast(V,x.value), b=__builtin_bit_cast(V,y.value);
         if (a!=b) return a<b;
       }
-      return x.attributes<y.attributes;
+      return !(flags&(32|64)) && x.attributes<y.attributes;
     }
     if (flags & 2) {
       if (x.value != y.value) return x.value > y.value;
@@ -71,17 +78,20 @@ bool rank(U* ptr, U words, U n, U split, U flags) {
   return true;
 }
 
-// REG-REF-SITES. Stable sort preserves encounter order within each key.
-// Carry the last key across windows. Write the current count and sample
-// length against its first ordinal. A second pass below admits groups
-// in original encounter order, even when a group spans many pages.
-bool referenceGroups(U* p,U words,U n,U first,U samples) {
-  if (!n || n>16384 || words!=6+8*n || samples>1 || first>UINT32_MAX-n ||
-      p[3]>first || (p[3] && p[4]>=first)) return false;
+// REG-REF-ORDINAL (wasm-auto-structure.test.mjs). Sorted position
+// 16383 can be the first encounter of original row 65558. Validate its
+// ordinal against the whole input, never against the sorted page origin.
+// Emit one update per run, including a partial run at the end of a page.
+struct ReferenceRun { U ordinal, count, start; };
+bool referenceGroups(U* p,U words,U n,U first,U total) {
+  if (!n || n>65535 || words!=8ull+8ull*n || first>total || n>total-first ||
+      p[3]>first || (p[3] && (p[4]>=total || p[5]!=first-p[3]))) return false;
   auto& key=*reinterpret_cast<V*>(p);
-  auto* rows=reinterpret_cast<Row*>(p+6);
+  auto* rows=reinterpret_cast<const Row*>(p+8);
+  U used=0;
   for (U i=0;i<n;++i) {
-    auto& r=rows[i];
+    const auto& r=rows[i];
+    if (r.index>=total || r.group>1) return false;
     if (!p[3] || key!=r.va || p[2]!=r.group) {
       key=r.va;
       p[2]=r.group;
@@ -89,19 +99,28 @@ bool referenceGroups(U* p,U words,U n,U first,U samples) {
       p[4]=r.index;
       p[5]=first+i;
     }
-    r.group=p[4];
-    r.offset=++p[3];
-    r.index=p[5];
-    r.attributes=!samples || p[3]<2 ? 0 : p[3]>16 ? 16 : p[3];
+    ++p[3];
+    if (i+1==n || rows[i+1].va!=key || rows[i+1].group!=p[2]) {
+      const ReferenceRun run{p[4],p[3],p[5]};
+      __builtin_memcpy(p+8+3*used++,&run,sizeof(run));
+    }
   }
+  p[6]=used;
   return true;
 }
 
-bool admitReferences(U* p,U words,U n,U limit) {
-  if (n>65536 || words!=2+n || p[0]>limit) return false;
-  for (U i=2;i<words;++i) if (p[i]) {
-    if (p[0]<limit) ++p[0];
-    else { p[1]=1; p[i]=0; }
+// REG-REF-SITES. Compact in encounter order, retaining only the selected
+// groups with their total counts and the first sixteen sample handles.
+bool admitReferences(U* p,U words,U n,U limit,U samples) {
+  if (n>65536 || words!=2ull+3ull*n || p[0]>limit || samples>1) return false;
+  auto* rows=reinterpret_cast<ReferenceRun*>(p+2);
+  U used=0;
+  for (U i=0;i<n;++i) if (rows[i].count) {
+    if (p[0]==limit) { p[1]=1; break; }
+    const U count=rows[i].count;
+    const U length=!samples || count<2 ? 0 : count>16 ? 16 : count;
+    rows[used++]={length,count,rows[i].start};
+    ++p[0];
   }
   return true;
 }
@@ -309,19 +328,20 @@ bool methods(U* ptr, U words, U n, U classes) {
 bool methodStream(U* p,U words,U n,U classes) {
   if (!n || n>16384 || classes>words || words!=4+((classes+1)&~1u)+8*n || p[3]>1) return false;
   auto& key=*reinterpret_cast<V*>(p);
-  auto* rows=reinterpret_cast<Row*>(p+4+((classes+1)&~1u));
+  auto* rows=reinterpret_cast<const Row*>(p+4+((classes+1)&~1u));
+  U* accepted=p+4+((classes+1)&~1u);
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     if (key!=r.va || p[2]!=r.group) {
       key=r.va; p[2]=r.group; p[3]=0;
     }
-    const U owner=r.index;
-    r.index=0;
-    if (!p[3] && owner && owner<=classes && !r.offset && (!r.attributes || r.attributes==owner)) {
+    const U owner=r.attributes;
+    const bool valid=!p[3] && owner && owner<=classes && !r.offset && (!r.value || r.value==owner);
+    if (valid) {
       p[3]=1;
-      r.index=owner;
       ++p[3+owner];
     }
+    accepted[i]=valid ? owner : 0;
   }
   return true;
 }
@@ -1213,11 +1233,18 @@ U bandAt(const Band* bands,U count,V va,bool ordered=true) {
 struct Extent { V start,end,cap,next; U band,flags; };
 // REG-REGION-COLUMN. Preserve the first matching ProgramIndex region,
 // including the no-match result (code 1, distinct from an uncached 0).
-bool regionCodes(U* p,U words,U n,U m) {
-  if (!n || m>65536 || words!=2ull*n+6ull*m) return false;
+bool regionCodes(U* p,U words,U n,U m,U next) {
+  if (!n || m>65536 || next>1 || words!=4ull*n+2*next+6ull*m) return false;
   const auto* keys=reinterpret_cast<const V*>(p);
-  const auto* regions=reinterpret_cast<const Band*>(keys+n);
+  const auto* nodes=keys+n+next;
+  const auto* regions=reinterpret_cast<const Band*>(nodes+n);
+  // REG-RANGE-ALIGN. A duplicate just beyond the page can supersede
+  // its last descriptor. Code zero requests the normal provider lookup.
   for (U i=0;i<n;++i) {
+    if (keys[i]!=nodes[i] || (i+1<n+next && keys[i]==keys[i+1])) {
+      p[0]=0;
+      return true;
+    }
     const U code=1+bandAt(regions,m,keys[i],false);
     __builtin_memcpy(p+i,&code,sizeof(code));
   }
@@ -1225,9 +1252,11 @@ bool regionCodes(U* p,U words,U n,U m) {
 }
 
 bool extents(U* p,U words,U n,U m,U mode) {
-  if (words!=2ull+10ull*n+6ull*m || mode>2) return false;
+  const U stride=mode ? 10 : 12;
+  if (words!=2ull+V(stride)*n+6ull*m || mode>2) return false;
   auto* rows=reinterpret_cast<Extent*>(p+2);
-  const auto* regions=reinterpret_cast<const Band*>(rows+n);
+  auto* ends=reinterpret_cast<V*>(rows+n);
+  const auto* regions=reinterpret_cast<const Band*>(ends+(mode ? 0 : n));
   auto& prefix=*reinterpret_cast<V*>(p);
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
@@ -1238,6 +1267,7 @@ bool extents(U* p,U words,U n,U m,U mode) {
     if (!valid(r.end)) r.end=0;
     if ((r.flags&1) && (!r.end || r.cap<r.end)) r.end=r.cap;
     if (!valid(r.end)) r.end=0;
+    ends[i]=r.end;
     if (r.end>prefix) prefix=r.end;
     r.cap=prefix;
     // #2458: the next start may prove containment only. Never publish
@@ -1496,14 +1526,14 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 44: ok=wordGroups(ptr,words,n,m,flags); break;
     case 45: ok=clusterReferences(ptr,words,n,m,flags); break;
     case 47: ok=!flags && siteOrdinals(ptr,words,n,m); break;
-    case 46: ok=!flags && regionCodes(ptr,words,n,m); break;
+    case 46: ok=regionCodes(ptr,words,n,m,flags); break;
     case 41: ok=targetWindows(ptr,words,n,m,flags); break;
     case 40: ok=addressRuns(ptr,words,n,m,flags); break;
     case 31: ok=findOwner(ptr,words,n,m,flags); break;
     case 32: ok=objcStubs(ptr,words,n,m); break;
     case 33: ok=countKinds(ptr,words,n); break;
     case 35: ok=referenceGroups(ptr,words,n,m,flags); break;
-    case 36: ok=admitReferences(ptr,words,n,m); break;
+    case 36: ok=admitReferences(ptr,words,n,m,flags); break;
     case 34: ok=foldEdges(ptr,words,n,m,flags); break;
     case 27: ok=executableRegions(ptr,words,n,m,flags); break;
     case 25: ok=symbolOrder(ptr,words,n); break;

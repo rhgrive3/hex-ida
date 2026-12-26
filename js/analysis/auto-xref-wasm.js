@@ -130,12 +130,12 @@ function functionColumns(sym, hi) {
   const {funcs,addrs,names,renames}=sym;
   const n=funcs.length, m=addrs.length, words=2+5*n+2*m;
   if (!n || words>2097152 || !ordered(funcs,true) || !ordered(addrs)) return null;
-  const {values}=index.extents(sym);
+  const {ends:column}=index.extents(sym);
   const {ends,ids}=requireAutoBatch('auto_xref.columns','hex_auto_xref',words*4,(run,memory,ptr)=>{
     const data=new BigUint64Array(memory,ptr,1+2*n+m);
     data[0]=hi ?? 0n;
     data.set(funcs,1);
-    for (let i=0;i<n;++i) data[1+n+i]=values[5*i+1];
+    data.set(column,1+n);
     data.set(addrs,1+2*n);
     if (run(ptr,4*words,19,n,m)) return null;
     return {ends:data.slice(1+n,1+2*n),ids:new Uint32Array(memory,ptr+data.byteLength,n).slice()};
@@ -173,28 +173,22 @@ function tables(input, base) {
   }
   if (!raw.length) return [];
   if (raw.length>65536) autoWasmRequired('auto_const_refs','hex_auto_const_refs');
-  const words=new Uint32Array(raw.length*8), values=new BigUint64Array(words.buffer);
-  for (let i=0;i<raw.length;i++) {
+  const n=raw.length;
+  const words=new Uint32Array(10*n+1), values=new BigUint64Array(words.buffer,0,4*n);
+  const kinds=new Float64Array(words.buffer,0,4*n);
+  for (let i=0;i<n;i++) {
     values[i*4]=raw[i].va;
     values[i*4+1]=raw[i].span;
+    kinds[i*4+2]=Number(raw[i].item.kind ?? 0);
     words[i*8+6]=i;
   }
-  const result=command(2,words,raw.length), out=new BigUint64Array(result.buffer);
-  const sorted=[];
-  for (let i=0;i<raw.length;i++) {
-    const {item,va,span}=raw[result[i*8+6]];
-    sorted.push({va,endVa:out[i*4+1],prefixMaxEnd:out[i*4+2],byteLen:Number(span),kind:Number(item.kind ?? 0),
-      elementCount:item.elementCount ?? null, elemSize:item.elemSize ?? null, stride:item.stride ?? null});
-  }
-  const n=sorted.length, keyData=new Uint32Array(7*n+1);
-  const addresses=new BigUint64Array(keyData.buffer,0,2*n), kinds=new Float64Array(keyData.buffer,0,2*n);
-  for (let i=0;i<n;++i) {
-    addresses[2*i]=sorted[i].va;
-    kinds[2*i+1]=sorted[i].kind===0 ? 0 : sorted[i].kind;
-  }
-  const keys=command(16,keyData,n);
-  for (let i=0;i<n;++i) sorted[i].key=keys[4*n+i];
-  return sorted;
+  const result=command(20,words,n,0,8*n), out=new BigUint64Array(result.buffer);
+  return raw.map((_,i)=>{
+    const j=result[i*8+6], {item,va,span}=raw[j];
+    return {va,endVa:out[i*4+1],prefixMaxEnd:out[i*4+2],byteLen:Number(span),kind:kinds[4*j+2],
+      elementCount:item.elementCount ?? null,elemSize:item.elemSize ?? null,stride:item.stride ?? null,
+      key:result[i*8+7]};
+  });
 }
 
 function ancestry(rtti) {

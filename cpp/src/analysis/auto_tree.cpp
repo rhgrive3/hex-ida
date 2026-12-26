@@ -875,7 +875,7 @@ struct Evidence {
   U siblings, types, sibling[12], type[12];
 };
 static_assert(sizeof(Evidence)==32*sizeof(U));
-bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids) {
+bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids,bool shared=false) {
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     if (r.hints>12 || r.strings>16 || r.apis>16 || r.pool>24 ||
@@ -895,6 +895,16 @@ bool evidence_rows(Evidence* rows,U n,const U* data,U units,U rule_ids) {
       const U id=j?own[j-1]:r.owner;
       if (!id) continue;
       if (id>units || units-id<3 || data[id]>13 || data[id]>units-id-3) return false;
+      // REG-TREE-OWNER-POOL (tests/wasm-auto-tree.test.mjs). Two
+      // functions with different own strings share one pool, but only
+      // their individual siblings may vote. A truncated shared header
+      // must never borrow the dictionary length as its subject mask.
+      if (shared && !j) {
+        const U start=id+3+data[id];
+        if (id<3 || data[id-1]>24 || data[id-1]>units-start) return false;
+        r.pool=data[id-1];
+        pool=data+start;
+      }
       if (j>r.strings && data[id+2]) save=true;
       for (U k=0;k<data[id];++k) add(data[id+3+k]);
     }
@@ -1006,8 +1016,10 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   // The compact header contains offsets, four byte counts, proof flags
   // and a full subject mask (bit 31 remains a valid dictionary match).
   const bool compact=units>>31;
-  units&=0x7fffffff;
-  const U width=compact?5:16;
+  const bool shared=(units>>30)==3;
+  if (!compact && units>>30) return false;
+  units&=0x3fffffff;
+  const U width=shared?4:compact?5:16;
   if (!n || n>1024 || words<4+width*n || !count || count>words-4-width*n) return false;
   const U head=4+width*n+count;
   if (units>2*(words-head)) return false;
@@ -1029,11 +1041,11 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
     const U* r=p+4+width*i;
     if (compact) {
       const U sizes=r[2];
-      if (r[3]>>24) return false;
+      if (r[3]>>24 || (shared && sizes>>24)) return false;
       rows[i]={r[0],r[1],sizes&255,(sizes>>8)&255,(sizes>>16)&255,sizes>>24,0,0,{},{}};
     } else rows[i]={r[0],r[1],r[2],r[3],r[4],r[5],0,0,{},{}};
   }
-  if (!evidence_rows(rows,n,data,count,1)) return false;
+  if (!evidence_rows(rows,n,data,count,1,shared)) return false;
 
   auto* packed=reinterpret_cast<C*>(masks+6*n);
   const U cap=mem.left/2<240000 ? mem.left/2 : 240000;
@@ -1044,7 +1056,8 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
     const auto& e=rows[i];
     const U* r=p+4+width*i;
     U* mask=masks+6*i;
-    mask[0]=e.strings; mask[1]=e.apis; mask[2]=e.siblings; mask[3]=r[compact?4:13];
+    mask[0]=e.strings; mask[1]=e.apis; mask[2]=e.siblings;
+    mask[3]=shared ? (e.owner ? data[e.owner-2] : none) : r[compact?4:13];
     const U direct=e.strings+e.apis;
     for (U j=0;j<direct+e.siblings;++j) {
       const U id=j<direct ? data[r[0]+e.hints+j] : e.sibling[j-direct];
@@ -1083,8 +1096,14 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
     const auto& r=proofs[i];
     const auto& e=rows[i];
     if (compact) {
+      // The shared wire resolves precedence here. Index zero is data,
+      // 1..32 refer to dictionary labels, 33 to the folder, 34 to the
+      // owner's literal name when it has no dictionary match.
+      U subject_id=r.subject_id;
+      if (shared && r.subject_source==2) subject_id=33;
+      if (shared && r.subject_source==1 && !subject_id) subject_id=34;
       p[at++]=r.direct | (r.confidence<<2) | (r.first<<4) | (r.second<<8) |
-              (r.subject_source<<12) | (r.has_write<<14) | (r.subject_id<<15) |
+              (r.subject_source<<12) | (r.has_write<<14) | (subject_id<<15) |
               (r.empty_slot<<21) | (e.siblings<<22) | (e.types<<26);
     } else {
       p[at++]=r.direct; p[at++]=r.confidence; p[at++]=r.first; p[at++]=r.second;
@@ -1155,6 +1174,56 @@ bool folder_queue(U* p,U words,U n) {
   return true;
 }
 
+U address_hash(const U* key) {
+  U h=(key[0]*0x9e3779b9u)^(key[1]*0x85ebca6bu);
+  h^=h>>16; h*=0x7feb352du;
+  return h^(h>>15);
+}
+
+// REG-TREE-SNAPSHOT-JOIN (tests/wasm-auto-tree.test.mjs). A lazy key
+// repeated in the function tail must keep its first slot and consume
+// budget only once. Keep indices into the immutable VA column instead
+// of copying VAs into hash slots. Reclaim probes in place as hits.
+// [prior, lazy begin, lazy end, limit], VAs, probes, n handles, slots.
+bool address_snapshot(U* p,U words,U n,U m,U mode) {
+  if (words<4 || !n || n>(words-4)/3 || m>(words-4-3*n)/2 || mode>2) return false;
+  const U slots=words-4-3*n-2*m;
+  const U prior=p[0], begin=p[1], end=p[2], limit=p[3];
+  if (slots<16 || (slots&(slots-1)) || (n<limit?n:limit)>slots-slots/8 ||
+      prior>begin || begin>end || end>n || prior>limit) return false;
+  const U* keys=p+4;
+  U* probes=p+4+2*n;
+  U* handles=probes+2*m;
+  U* table=handles+n;
+  for (U i=0;i<slots;++i) table[i]=0;
+  U used=0, eager=0, lazy=0;
+  for (U i=0;i<n+m;++i) {
+    const U* key=keys+2*i;
+    U h=address_hash(key);
+    const U step=(h>>16)|1;
+    while (table[h&(slots-1)]) {
+      const U* row=keys+2*(table[h&(slots-1)]-1);
+      if (row[0]==key[0] && row[1]==key[1]) break;
+      h+=step;
+    }
+    U& index=table[h&(slots-1)];
+    if (i<n && !index && used<limit) {
+      if (mode==1 && !handles[i]) return false;
+      index=i+1;
+      ++used;
+      if (mode==2 && i>=prior) {
+        if (i>=begin && i<end) handles[n-(end-begin)+lazy++]=i;
+        else handles[eager++]=i;
+      }
+    }
+    if (i>=n) probes[i-n]=mode==1 && index ? handles[index-1] : index;
+    else if (!mode) handles[i]=index;
+  }
+  p[0]=eager;
+  p[1]=lazy;
+  return true;
+}
+
 // REG-TREE-STREAM (tests/wasm-auto-tree.test.mjs). The first occurrence
 // owns the handle, even when a lazy VA reappears in a later function list.
 // Closed tables may only answer lookups. The last table inserts until
@@ -1190,8 +1259,7 @@ bool address_stream(U* p,U words,U n,U slots,U lookup) {
     if (canonical) continue;
     if (ordinal) proposal=base+i+1;
     // Both halves participate; page alignment is common for binary data.
-    U h=(r[0]*0x9e3779b9u)^(r[1]*0x85ebca6bu);
-    h^=h>>16; h*=0x7feb352du; h^=h>>15;
+    U h=address_hash(r);
     const U step=(h>>16)|1;
     for (U probes=0;;++probes,h+=step) {
       if (probes>=slots) return false;
@@ -1660,9 +1728,10 @@ extern "C" HEX_WASM_EXPORT("hex_auto_tree")
 int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32_t m,uint32_t flags) {
   using namespace hex::preset;
   const auto addr=reinterpret_cast<uintptr_t>(ptr);
-  // REG-CSR-INCOMING: only the two exact-width graph layouts may use
-  // the full 8 MiB lease. Legacy variable-width commands retain 4 MiB.
-  const U cap=(op==47 || op==48) ? 8388608u : 4194304u;
+  // REG-CSR-INCOMING: only the graph and snapshot column layouts may
+  // use the full 8 MiB lease. Variable-width commands retain 4 MiB.
+  const bool snapshot=op==25 && flags>=32 && flags<=34;
+  const U cap=(op==47 || op==48 || snapshot) ? 8388608u : 4194304u;
   if (!ptr || (addr&7) || !bytes || (bytes&3) || bytes>cap) return -1;
 #if defined(HEX_UNIFIED_WASM)
   auto* a=hex::runtime::shared_scratch_arena();
@@ -1700,7 +1769,8 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 22: ok=evidence(ptr,words,n,m,flags); break;
     case 23: ok=match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
-    case 25: ok=address_stream(ptr,words,n,m,flags); break;
+    case 25: ok=snapshot ? address_snapshot(ptr,words,n,m,flags-32)
+                         : address_stream(ptr,words,n,m,flags); break;
     case 26: ok=queue_plan(ptr,words); break;
     case 27: ok=pools(ptr,words,n,m); break;
     case 28: ok=routes(ptr,words,n,m); break;

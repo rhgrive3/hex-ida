@@ -914,3 +914,107 @@ test('REG-TREE-DENSE-SYMBOLS multi-page name probes reuse the resident native ta
   assert.deepEqual(result,[[funcs[0],'first'],[funcs[65537],'renamed'],[funcs[65538],'tail']]);
   assert.equal(getWasmCallCount('auto_tree.25')-before,1);
 });
+
+test('REG-TREE-SNAPSHOT-JOIN: retain the first lazy slot across the eager tail and probe in place', () => {
+  const ex = getHexEngineExports(), n = 9, m = 5, bytes = 4 * (4 + 3 * n + 2 * m + 16);
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 16, n + m);
+    const last = 0xffffffffffffffffn;
+    const run = () => ex.hex_auto_tree(ptr, bytes, 25, n, m, 34);
+    keys.set([0n, last, 5n, 5n, last, 7n, 7n, 9n, 11n, 5n, 7n, 9n, 11n, last]);
+    words.set([2, 1, 6, 5]);
+    assert.equal(run(), -1);
+    words.set([2, 3, 10, 5]);
+    assert.equal(run(), -1);
+    words.set([2, 3, 6, 5]);
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 25, n, m, 34), -1);
+    assert.equal(run(), 0);
+    const hits = 4 + 2 * n, output = hits + 2 * m;
+    assert.deepEqual([...words.slice(0, 2)], [2, 1]);
+    assert.deepEqual([...words.slice(hits, hits + m)], [3, 6, 8, 0, 2]);
+    assert.deepEqual([...words.slice(output, output + 2)], [2, 7]);
+    assert.equal(words[output + n - 3], 5);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-OWNER-POOL: validate one subject and pool, excluding own strings per method', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    // A single pool label at handle 7 is also the first method's own label.
+    words.set([0, 0, 0, 0, 6, 3, 1 << 8, 0, 11, 3, 0, 0, 10, 0, 1, 0, 0, 0, 7, 0, 0, 0, 10]);
+    new Uint16Array(ex.memory.buffer, ptr + 92, 12).set([0, 0, 0, 1, 97, 1, 0, 0, 1, 97, 1, 97]);
+    const run = () => ex.hex_auto_tree(ptr, bytes, 41, 2, 11, 0xc000000c);
+    words[5] = 2;
+    assert.equal(run(), -1);
+    words[5] = 3;
+    words[14] = 6;
+    assert.equal(run(), -1);
+    words[14] = 1;
+    assert.equal(run(), 0);
+    assert.deepEqual([...words.slice(0, 4)], [0, 1, 1, 7]);
+    assert.equal((words[4] >>> 15) & 63, 34);
+    assert.equal(words[4] >>> 22, 0);
+    assert.equal(words[5] >>> 22, 1);
+    assert.equal(words[6], 7);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-OWNER-POOL: share across a page of cards with a reentrant folder provider', () => {
+  const functions = Array.from({ length: 1027 }, (_, i) => base + BigInt(i));
+  const byFunction = new Map(functions.map(va => [va, { primaryOwner: 'Game::Lynx' }]));
+  const stringsByFunc = new Map([[base, ['coin']], [base + 1n, ['verify']], [base + 1026n, ['save']]]);
+  let calls = 0;
+  const virtualTree = { getFunctionSource() {
+    if (++calls % 512 === 0) assert.deepEqual(autoTree.split('Game::Lynx', 2), ['Game', 'Lynx']);
+    return 'cxx-rtti';
+  } };
+  const expected = buildSemanticNames({ functions, stringsByFunc, cxxRtti: { byFunction } });
+  const result = buildSemanticNames({ ...wasm, functions, stringsByFunc, cxxRtti: { byFunction }, virtualTree });
+  assert.equal(calls, functions.length);
+  assert.deepEqual(stats(result), stats(expected));
+  for (const va of functions) assert.deepEqual(result.byFunction.get(va), expected.byFunction.get(va));
+});
+
+test('REG-TREE-LAZY-BINDINGS: one lookup per symbol retains shared slots, exclusions and live overrides', () => {
+  const byFunction = new Map([
+    [base, { primaryOwner: ' Game::A ', slotIndex: 2, sharedOwners: ['Game::B', 'Game::A'] }],
+    [base + 1n, { primaryOwner: 'Game::B', slotIndex: -1, sharedOwners: [] }],
+    [base + 2n, { primaryOwner: 'Game::C', slotIndex: 1, sharedOwners: [] }],
+  ]);
+  byFunction._forEachPrimaryDetailed = visit => {
+    for (const [va, link] of byFunction) visit(va, link.primaryOwner, 0n, link.slotIndex, false, link.sharedOwners);
+  };
+  const reused = {}, sharedOwners = [];
+  const reads = [];
+  byFunction.get = va => {
+    reads.push(va);
+    const raw = Map.prototype.get.call(byFunction, va);
+    if (!raw) return undefined;
+    sharedOwners.length = 0;
+    sharedOwners.push(...raw.sharedOwners);
+    return Object.assign(reused, raw, { sharedOwners });
+  };
+  const data = { cxxRtti: { byFunction }, symbols: [
+    { addr: base, name: 'Global::open' }, { addr: base + 1n, name: 'Library::save' },
+    { addr: base + 3n, name: 'Library::read' },
+  ] };
+  const unifiedMetadata = normalizeUnifiedMetadata({ ...wasm, ...data });
+  const map = unifiedMetadata.methodsByFn;
+  assert.deepEqual(reads, [base, base + 1n, base + 3n]);
+  assert.equal(map.size, 4);
+  assert.deepEqual(new Map(map), new Map(normalizeUnifiedMetadata(data).methodsByFn));
+  reads.length = 0;
+  const tree = buildVirtualFolderTree({ ...wasm, unifiedMetadata,
+    stringsByFunc: new Map([[base + 2n, ['recv']]]) });
+  assert.deepEqual(reads, []);
+  assert.equal(tree.functionToFolderId.get(base + 2n), 'Game/C');
+  map.set(base + 2n, map.get(base + 1n));
+  assert.equal(tree.functionToFolderId.get(base + 2n), 'Game/B');
+  assert.equal(map.size, 4);
+  assert.equal(map.delete(base), true);
+  assert.equal(map.size, 3);
+  assert.equal(tree.functionToFolderId.has(base), false);
+});

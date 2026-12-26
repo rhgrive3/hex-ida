@@ -543,3 +543,59 @@ test('REG-INDEX-COLD a dense call page crosses the existing probe budget before 
   assert.equal(getWasmCallCount('auto_structure.29'),before);
   assert.equal(order[Symbol.for('hex.autoIndex')].counts.size,addresses.length);
 });
+
+test('REG-REF-ORDINAL: a late first encounter can start a sorted run on an earlier page', async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const n=65560;
+  const refFrom=BigUint64Array.from({length:n},(_,i)=>origin+BigInt(i));
+  const key=refFrom[16383];
+  refFrom[16383]=0xffffffffffffffffn;
+  refFrom[n-1]=key;
+  refFrom[n-2]=key;
+  const provider={functionCount:1,functionStartAt:site=>site};
+  const source=new ProgramIndex({refFrom,refTo:new BigUint64Array(n).fill(9n),
+    refKind:Uint8Array.from({length:n},(_,i)=>i%3)},provider);
+  const {program}=autoIndices(source,provider);
+  for (const limit of [3,n]) {
+    const actual=program.functionsReferencing(9n,1n,limit,true);
+    const expected=source.functionsReferencing(9n,1n,limit,true);
+    assert.deepEqual(actual,expected);
+    assert.equal(actual.queryLimited,expected.queryLimited);
+  }
+});
+
+test('REG-RANGE-ALIGN: columns use explicit ends and reject mismatched or split duplicate starts',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const funcs=BigUint64Array.of(origin,origin+4n,origin+4n,origin+16n);
+  const funcEnds=BigUint64Array.of(origin+4n,0n,origin+8n,0n);
+  const symbols=new SymbolIndex({funcs,funcEnds});
+  const {program}=autoIndices(new ProgramIndex({},symbols),symbols);
+  const index=program[Symbol.for('hex.autoIndex')];
+  const page=index.rangePage(program,funcs,2,2);
+  assert.deepEqual([...page.ends],[origin+8n,0n]);
+  assert.deepEqual([...page.codes],[1,1]);
+  assert.equal(page.bounds,program._regionBounds);
+  assert.equal(page(0).end,origin+8n);
+  assert.equal(index.rangePage(program,funcs,0,2),null);
+  assert.equal(index.rangePage(program,BigUint64Array.of(origin+1n),0,1),null);
+});
+
+test('REG-REF-ORDINAL: invalid original indices and fabricated carries are rejected',()=>{
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(64);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,16);
+    for (const [count,ordinal,start,at] of [[0,0,0,8],[1,8,0,0],[1,0,1,0],[2,0,0,0]]) {
+      data.fill(0);
+      data.set([count,ordinal,start],3);
+      data[12]=at;
+      assert.equal(ex.hex_auto_structure(ptr,64,35,1,1,8),-1);
+    }
+    data.fill(0);
+    assert.equal(ex.hex_auto_structure(ptr,60,35,1,1,8),-1);
+    assert.equal(ex.hex_auto_structure(ptr,20,36,1,1,2),-1);
+    assert.equal(ex.hex_auto_structure(ptr,16,36,1,1,0),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

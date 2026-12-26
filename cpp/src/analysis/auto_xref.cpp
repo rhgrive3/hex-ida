@@ -53,8 +53,27 @@ bool normalize(U* p, U words, U n, U flags) {
 
 struct Table { V start,end,prefix; U raw,kind; };
 static_assert(sizeof(Table)==32);
-bool tables(U* p,U words,U n) {
-  if (8ull*n!=words || n>65536) return false;
+// REG-XREF-TABLE-KEYS (wasm-auto-links.test.mjs): spans do not
+// participate in identity. Preserve the first sorted (address, kind).
+template<class Address,class Kind,class Store>
+void indexTable(U n,U* slots,Address address,Kind kind,Store store) {
+  const U count=2*n+1;
+  __builtin_memset(slots,0,count*sizeof(U));
+  for (U i=0;i<n;++i) {
+    const V va=address(i),tag=kind(i);
+    U h=U((va^(va>>32)^tag^(tag>>32))*2654435761u)%count;
+    while (slots[h]) {
+      const U j=slots[h]-1;
+      if (address(j)==va && kind(j)==tag) break;
+      h=(h+1)%count;
+    }
+    if (!slots[h]) slots[h]=i+1;
+    store(i,slots[h]-1);
+  }
+}
+
+bool tables(U* p,U words,U n,bool indexed=false) {
+  if (n>65536 || words!=(indexed ? 10*n+1 : 8*n)) return false;
   auto* t=reinterpret_cast<Table*>(p);
   auto before=[](const Table& a,const Table& b) {
     if (a.start!=b.start) return a.start<b.start;
@@ -81,6 +100,11 @@ bool tables(U* p,U words,U n) {
     const auto first=t[0]; t[0]=t[i-1]; t[i-1]=first;
     sift(0,i-1);
   }
+  // The input kind occupies the future prefix field. Normalize
+  // signed floating-point zero before writing the running maximum.
+  if (indexed) indexTable(n,p+8*n,[&](U i){return t[i].start;},
+    [&](U i)->V{return t[i].prefix<<1 ? t[i].prefix : 0;},
+    [&](U i,U k){t[i].kind=k;});
   V prefix=0;
   for (U i=0;i<n;++i) {
     if (prefix<t[i].end) prefix=t[i].end;
@@ -328,26 +352,12 @@ bool field_access(U* p,U words,U n,U m,bool packet) {
   p[5]=full!=0;
   return true;
 }
-// REG-AUTO-XREF (wasm-auto-links.test.mjs). Assign equal table addresses
-// and kinds the same ID even when a different span separates duplicates.
 bool tableKeys(U* p,U words,U n) {
   if (n>65536 || words!=7ull*n+1) return false;
-  auto* values=reinterpret_cast<V*>(p);
-  U* keys=p+4*n;
-  auto* slots=keys+n;
-  const U count=2*n+1;
-  __builtin_memset(slots,0,count*sizeof(U));
-  for (U i=0;i<n;++i) {
-    const V va=values[2*i],kind=values[2*i+1];
-    U h=U((va^(va>>32)^kind^(kind>>32))*2654435761u)%count;
-    while (slots[h]) {
-      const U j=slots[h]-1;
-      if (values[2*j]==va && values[2*j+1]==kind) break;
-      h=(h+1)%count;
-    }
-    if (!slots[h]) slots[h]=i+1;
-    keys[i]=slots[h]-1;
-  }
+  const auto* values=reinterpret_cast<const V*>(p);
+  auto* keys=p+4*n;
+  indexTable(n,keys+n,[&](U i){return values[2*i];},[&](U i){return values[2*i+1];},
+    [&](U i,U k){keys[i]=k;});
   return true;
 }
 
@@ -478,6 +488,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 15: ok=indexedLinks(p,words,n,flags); break;
     case 16: ok=tableKeys(p,words,n); break;
     case 19: ok=functionColumns(p,words,n,flags); break;
+    case 20: ok=!flags && tables(p,words,n,true); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
     case 18: ok=compactLinks(p,words,n,flags); break;
     case 10: {

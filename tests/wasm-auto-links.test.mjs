@@ -436,3 +436,84 @@ test('REG-MAP-CALL-UPLOAD automatic merge uploads the complete node index once a
   } finally { proto.set=set; }
   assert.equal(uploads,1);
 });
+
+test('REG-CALL-STREAM one native page admits complete callers and retains overlapping sites', () => {
+  const ex=getHexEngineExports(), bytes=16*(3+3)+8*4+16+3;
+  const ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const cols=new BigUint64Array(ex.memory.buffer,ptr,12);
+    const cursor=new Uint32Array(ex.memory.buffer,ptr+bytes-11,2);
+    const boundary=new BigUint64Array(ex.memory.buffer,ptr+bytes-19,1);
+    const top=new Uint8Array(ex.memory.buffer,ptr+bytes-3,3);
+    const merge=()=>ex.hex_auto_merge_calls(ptr,bytes,3,0,3,3,4,14);
+    // [8,24) and [16,40) share the site 20. Only the first is complete.
+    cols.set([8n,16n,32n,24n,40n,48n,8n,20n,24n,32n,8n,16n]);
+    top.fill(0);
+    boundary[0]=32n;
+    assert.equal(merge(),2);
+    assert.deepEqual([...cursor],[1,1]);
+    assert.deepEqual([...new Uint32Array(ex.memory.buffer,ptr+112,2)],[2,0]);
+    boundary[0]=23n;
+    assert.equal(merge(),-1,'descending pair across pages');
+    boundary[0]=32n;
+    top[0]=1;
+    assert.equal(merge(),-1,'carry with nonzero low word');
+    top.fill(0);
+    assert.equal(ex.hex_auto_merge_calls(ptr,bytes-1,3,0,3,3,4,14),-1);
+    assert.equal(ex.hex_auto_merge_calls(ptr,bytes,3,0,4,3,4,14),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-CALL-STREAM ignores a long prefix and checks order past the last function', () => {
+  const count=131075;
+  const funcs=BigUint64Array.of(65537n,65538n);
+  const symbols={funcs,functionCount:2};
+  const program={symbols,_regionBounds:[],callFrom:BigUint64Array.from({length:count},(_,i)=>BigInt(i)),
+    callTo:new BigUint64Array(count).fill(65537n),calleesOf(){assert.fail('unexpected fallback')},
+    functionRange:a=>({end:a+1n})};
+  const run=()=>extractCallGraphFromProgram(program,symbols,{autoWasm:true});
+  const before=getWasmCallCount('auto_merge_calls');
+  assert.deepEqual([...run().edgeSrc],[0,1]);
+  assert.equal(getWasmCallCount('auto_merge_calls')-before,4);
+  program.callFrom[count-1]=3n;
+  assert.throws(run,{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-CALL-COLUMNS indexed successors respect region codes, carry and exact packet size', () => {
+  const ex=getHexEngineExports(), bytes=8+3*21+2*16, ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const rows=new BigUint64Array(ex.memory.buffer,ptr,11);
+    const codes=new Uint32Array(ex.memory.buffer,ptr+88,3);
+    const hi=new Uint8Array(ex.memory.buffer,ptr+bytes-3,3);
+    const run=(size=bytes)=>ex.hex_auto_merge_calls(ptr,size,0,0,3,2,0,259);
+    rows.set([8n,32n,(1n<<64n)-4n,0n,0n,46n,0n,8n,16n,(1n<<64n)-16n,16n]);
+    codes.set([1,1,2]);
+    hi.fill(0);
+    assert.equal(run(bytes-1),-1);
+    assert.equal(run(),3);
+    assert.deepEqual([...rows.slice(0,3)],[24n,46n,0n]);
+    assert.deepEqual([...hi],[0,0,1]);
+    codes[0]=3;
+    assert.equal(run(),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-XREF-TABLE-KEYS native table sorting, prefix maxima and identity share a single packet',()=>{
+  const ex=getHexEngineExports(), words=41, ptr=ex.hex_engine_scratch_alloc(words*4);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,words);
+    const keys=new BigUint64Array(ex.memory.buffer,ptr,16);
+    const kinds=new Float64Array(ex.memory.buffer,ptr,16);
+    for (const [i,va,size,kind] of [[0,12n,2n,-0],[1,12n,8n,0],[2,12n,4n,3],[3,24n,2n,3]]) {
+      keys[4*i]=va;
+      keys[4*i+1]=size;
+      kinds[4*i+2]=kind;
+      data[8*i+6]=i;
+    }
+    assert.notEqual(ex.hex_auto_xref(ptr,words*4-4,20,4,0),0);
+    assert.equal(ex.hex_auto_xref(ptr,words*4,20,4,0),0);
+    assert.deepEqual([data[6],data[14],data[22],data[30]],[1,2,0,3]);
+    assert.deepEqual([data[7],data[15],data[23],data[31]],[0,1,0,3]);
+    assert.deepEqual([keys[2],keys[6],keys[10],keys[14]],[20n,20n,20n,26n]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

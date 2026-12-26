@@ -21,6 +21,21 @@ bool valid(uint8_t* block,U bytes) {
 #endif
 }
 struct Range { double start,end;U known,id; };
+
+// REG-RTTI-COLUMNS (tests/stripped-rtti-resolver.test.mjs). Slot
+// 65536 of a primary table must not alias slot 0 of a secondary table.
+// Keep table and slot in separate columns, widening both together.
+struct SlotColumns {
+  U* data;
+  bool wide;
+  U get(U i) const {
+    return wide ? data[i] : reinterpret_cast<const uint16_t*>(data)[i];
+  }
+  void put(U i,U value) {
+    if(wide) data[i]=value;
+    else reinterpret_cast<uint16_t*>(data)[i]=uint16_t(value);
+  }
+};
 } // namespace
 extern "C" uint32_t hex_scan_arm64_vtable_refs_state(
     const uint8_t*,U,U,U,const U*,U,const A*,U,U*,U,A*);
@@ -142,7 +157,7 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
 // Secondary-table slots never replace a matching primary slot.
 extern "C" HEX_WASM_EXPORT("hex_auto_rtti_owners")
 int32_t hex_auto_rtti_owners(uint8_t* block,U bytes,U n,U parents,U words,U mode) {
-  if(!valid(block,bytes) || n>200000 || parents>1500000 || words>2000000 || mode>3 ||
+  if(!valid(block,bytes) || n>200000 || parents>1500000 || words>2000000 || mode>5 ||
      bytes!=4*(n*7+1+parents+words)) return -1;
   auto* offsets=reinterpret_cast<U*>(block);
   auto* bases=offsets+n+1;
@@ -160,21 +175,23 @@ int32_t hex_auto_rtti_owners(uint8_t* block,U bytes,U n,U parents,U words,U mode
   // Walk the index's existing reverse chains instead of expanding them to
   // triples in JS. A next position must precede its head, including after
   // rehash. Preserve both the per-group bound and the former work windows.
-  const bool packed=mode==3;
+  const bool packed=mode>=3, columns=mode>=4, wide=mode==5;
   U size=0,tables=0,slots=0,visitedSlots=0,shared=0,window=0;
   U *types=nullptr,*secondary=nullptr,*keys=nullptr,*heads=nullptr,*links=nullptr,*ids=nullptr;
   if(packed) {
     if(words<3) return -1;
     size=data[0]; tables=data[1]; slots=data[2];
-    if(!size || !tables || tables>65535 || size>1000000 || slots>1000000 ||
-       words!=3+2*(size+tables)+3*slots) return -1;
+    if(!size || !tables || tables>(wide?1000000u:65535u) || size>1000000 || slots>1000000 ||
+       words!=3+2*(size+tables)+(3+wide)*slots) return -1;
     types=data+3;
     secondary=types+tables;
     keys=secondary+tables;
     heads=keys+size;
     links=heads+size;
-    ids=links+2*slots;
+    ids=links+(2+wide)*slots;
   }
+  const U step=columns?1:2;
+  SlotColumns meta{columns?links+slots:nullptr,wide};
   U group=0,seq=0,work=60000000;
   for(U cur=0;cur<(packed?size:words);) {
     ++group;
@@ -187,12 +204,13 @@ int32_t hex_auto_rtti_owners(uint8_t* block,U bytes,U n,U parents,U words,U mode
     if(packed) {
       if(!keys[cur]) { ++cur;continue; }
       for(U pass=0;pass<2;++pass) {
-        for(U p=heads[cur];p!=UINT32_MAX;p=links[2*p]) {
-          if(p>=slots || (links[2*p]!=UINT32_MAX && links[2*p]>=p)) return -1;
+        for(U p=heads[cur];p!=UINT32_MAX;p=links[step*p]) {
+          if(p>=slots || (links[step*p]!=UINT32_MAX && links[step*p]>=p)) return -1;
           if(!pass && (++visitedSlots>slots || ++count>133332)) return -1;
-          const U meta=links[2*p+1],table=meta>>16;
+          const U table=columns?meta.get(p):links[2*p+1]>>16;
+          const U index=columns?meta.get(slots+p):links[2*p+1]&65535;
           if(table>=tables || types[table]>=n) return -1;
-          if((secondary[table]!=0)==pass) admit(types[table],meta&65535,pass);
+          if((secondary[table]!=0)==pass) admit(types[table],index,pass);
         }
       }
       if(!count) return -1;
@@ -403,18 +421,21 @@ int32_t plan_slots(uint8_t* block,U bytes,U n,U width,U markers,U sections,U max
 // tables [target, hole, bind] emit slot indices 0 and 2, with each table
 // retaining its own minimum and terminator. In-place row counts become
 // exclusive ends in the output columns consumed by LazyRttiFunctionMap.
-int32_t packed_slots(uint8_t* block,U bytes,U tables,U capacity,A first,A image,A lo,A hi) {
-  if(!tables || tables>65535 || capacity>250000 || bytes!=tables*8+capacity*20 ||
-     first>65535 || first+tables>65535 || lo<=image || hi<=lo || hi-image>0x3fffffffu) return -1;
+int32_t packed_slots(uint8_t* block,U bytes,U tables,U capacity,A first,A image,A lo,A hi,U mode) {
+  const bool wide=mode==7, columns=mode!=5;
+  const U limit=wide?250000:65535;
+  if(!tables || tables>65535 || capacity>250000 || bytes!=tables*8+capacity*(mode==6?16:20) ||
+     first>UINT32_MAX || first+tables>(wide?UINT32_MAX:65535u) || lo<=image || hi<=lo || hi-image>0x3fffffffu) return -1;
   auto* rows=reinterpret_cast<U*>(block);
   const auto* input=reinterpret_cast<const A*>(rows+2*tables);
   auto* offsets=reinterpret_cast<U*>(block+8*(tables+capacity));
   auto* packed=offsets+capacity;
+  SlotColumns meta{packed,wide};
   AddressSpace space{nullptr,0,8,3,0,0,image,lo,hi};
   U start=0,used=0;
   for(U i=0;i<tables;++i) {
     const U length=rows[2*i],minimum=rows[2*i+1];
-    if(length>65535 || length>capacity-start || minimum>65535) return -1;
+    if(length>limit || length>capacity-start || (!wide && minimum>limit)) return -1;
     for(U j=0;j<length;++j) {
       bool bind=false;
       const A target=space.decode(input[start+j],0,bind);
@@ -423,8 +444,13 @@ int32_t packed_slots(uint8_t* block,U bytes,U tables,U capacity,A first,A image,
         continue;
       }
       offsets[used]=bind ? UINT32_MAX : U(target-image);
-      packed[2*used]=UINT32_MAX;
-      packed[2*used+1]=(U(first+i)<<16)|j;
+      if(columns) {
+        meta.put(used,U(first+i));
+        meta.put(capacity+used,j);
+      } else {
+        packed[2*used]=UINT32_MAX;
+        packed[2*used+1]=(U(first+i)<<16)|j;
+      }
       ++used;
     }
     start+=length;
@@ -441,7 +467,8 @@ extern "C" HEX_WASM_EXPORT("hex_auto_rtti_slots")
 int32_t hex_auto_rtti_slots(uint8_t* block,U bytes,U n,U guaranteed,U stride,U encoding,U fmt,U pac,
                             A table,A image,A lo,A hi,U sections) {
   if(!valid(block,bytes) || (stride!=4 && stride!=8)) return -1;
-  if(encoding==5 && stride==8) return packed_slots(block,bytes,n,guaranteed,table,image,lo,hi);
+  if(encoding>=5 && encoding<=7 && stride==8)
+    return packed_slots(block,bytes,n,guaranteed,table,image,lo,hi,encoding);
   if(encoding==4) return plan_slots(block,bytes,n,stride,sections,fmt,guaranteed,pac,table);
   const bool planned=(encoding&8)!=0;
   encoding&=~8u;
@@ -495,14 +522,23 @@ int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
     return used;
   }
   const bool grow=first==UINT32_MAX-1;
-  if(count>size || (grow ? n!=size/2 || count!=0 : first>0x7fffffffu-n) || bytes!=8*(n+size)) return -1;
+  // REG-RTTI-INDEX-WINDOW (tests/stripped-rtti-resolver.test.mjs).
+  // One repeated key never fills the table. Stop on actual occupancy
+  // instead of limiting each upload to the remaining free bucket count.
+  // Return the consumed prefix and overwrite only that prefix with links.
+  const bool window=!grow && (count>>31);
+  if(window) count&=0x7fffffffu;
+  const U limit=(size*3)/4;
+  if(count>size || (grow ? n!=size/2 || count!=0 : first>0x7fffffffu-n)) return -1;
+  if(window ? !n || count>=limit || bytes!=8*size+4*(n+1) : bytes!=8*(n+size)) return -1;
   auto* keys=reinterpret_cast<U*>(block);
   auto* heads=keys+size;
   auto* target=heads+size;
-  auto* next=target+n;
+  auto* next=window?target:target+n;
   U budget=20000000;
   if(grow) __builtin_memset(keys,0,8*size);
-  for(U i=0;i<n;++i) {
+  U i=0;
+  for(;i<n && (!window || count<limit);++i) {
     const U k=target[i];
     if(grow && !k) continue;
     if(!grow) next[i]=UINT32_MAX;
@@ -517,6 +553,10 @@ int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
     else if(grow) return -1;
     else next[i]=heads[h];
     heads[h]=grow ? next[i] : first+i;
+  }
+  if(window) {
+    target[n]=i;
+    return 0x40000000|count;
   }
   return count;
 }

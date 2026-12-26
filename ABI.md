@@ -119,16 +119,32 @@ fails the report with `AUTO_WASM_REQUIRED`.
   state end. Only active descriptors and occupied votes travel to the next
   page. Mode 2 totals groups of 20 counts.
 - Xref 19 joins sorted function starts to symbol IDs and exclusive ends.
-  Merge-call pages may reuse the read-only sorted starts within a single lease.
+  Xref 20 builds the sorted table and its kind keys in one pass through the
+  boundary. The running-maximum column initially contains the kind numbers.
+  Merge-call command 259 consumes starts with a successor, ends, region
+  pairs, optional 1-based region codes and carry bytes. Merge flag 4 holds
+  both function columns in a single 8 MiB lease. After the edge columns a
+  16-byte trailer carries the first excluded site (u64, valid with flag 8)
+  and returns complete callers and consumed sites (two u32s). Sites can be
+  retained for overlapping callers. A page without progress fails.
   Tiny passes 3 and 4 exchange copy spans and compact classification results.
 - Structure 43–47 handle grouped addresses and words, reference clusters,
   region codes and site ordinals. A private instance may retain one immutable
   range table between requests. Switching table or engine invalidates it.
+  Structure 30 returns a dense end column in mode zero. Commands 35 and 36
+  group references by original ordinal and admit samples in encounter order.
+  Command 37 returns owner IDs and 46 validates range keys and lookahead.
 - Tree 47 and 48 consume complete dense edge columns within 8 MiB. They use
   `2*(nodes+edges)` and `3*(nodes+edges)` u32 words respectively. Caller order,
   distinct caller limits and the first accepted owner determine the output.
-  Larger graphs use the bounded native windows. Other tree commands retain
-  their 4 MiB limit.
+  Larger graphs use bounded native windows. Tree 25 flags 32–34 also allow
+  8 MiB for immutable address columns, probes, handles and hash slots.
+  They return first occurrences, bound handles or eager and lazy partitions.
+  Shared evidence uses both high bits of the unit count and four words per
+  card. Other tree commands retain their 4 MiB limit.
 - RTTI supports packed owners and batches of descriptor, slot and name
   requests. Tagged success uses bit 30 with a bounded count or selection
   mask. A negative status is always an error. Addresses retain all 64 bits.
+  Slot encodings 6 and 7 produce separate table and slot columns (u16 or
+  u32) for owner modes 4 and 5. In index window mode (count bit 31), the
+  consumed prefix is overwritten with links and its length follows the keys.
