@@ -1116,12 +1116,10 @@ static void parse_local_decls(
             entry.alloc_call_span = alloc_call;
           }
         } else {
-          Slice unwrapped = unwrap_int64_casts(src, init);
-          if (is_simple_ident(src, unwrapped) && find_var(src, vars, *var_count, unwrapped) >= 0) {
-            init_ok = true;
-          } else {
-            init_ok = false;
-          }
+          // D8-R1-002 (test_arm64_ptr_array_pass_native): q in
+          // uint64_t p = q may remain an integer. Only the null and
+          // allocation initializers above can survive a pointer retype.
+          init_ok = false;
         }
       }
       if (slice_eq_cstr(src, name, "sp") || slice_eq_cstr(src, name, "stack_ptr")) {
@@ -1767,7 +1765,11 @@ static bool try_parse_deref_at(
     out->had_byte_cast_zero = (had_byte_cast && !is_addr_of && kind == EditKind::DEREF_ZERO);
     out->is_neg = is_sub_op;
     out->is_cast_ptr = (kind == EditKind::CAST_PTR_UNALIGNED_IDX) || (!direct_typed && can_cast_ptr);
-    out->base_is_byte_ptr = (v.is_typed_ptr && v.elem_size == 1u && !v.is_const);
+    // D8-R1-003 (test_arm64_ptr_array_pass_native): use &p[1] for
+    // const byte pointers. Never introduce a cast discarding const.
+    out->base_is_byte_ptr = v.is_typed_ptr && v.elem_size == 1u;
+    if (kind == EditKind::CAST_PTR_UNALIGNED_IDX && v.is_const &&
+        (!elem.is_const || !out->base_is_byte_ptr)) return false;
     out->base_expr = v.name;
     out->cast_type_span = trim_slice(src, star_pos + 2u, cast_close);
     return true;
@@ -3276,7 +3278,10 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
             v.inferred_type = dm.elem.base_type;
             v.deref_count = 1u;
             if (deref_count < kMaxEdits) derefs[deref_count++] = dm;
-          } else if (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float) {
+          } else if (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float &&
+                     v.elem_sign_kind == dm.elem.sign_kind) {
+            // D8-R1-001 (test_arm64_ptr_array_pass_native): signed -1 and
+            // UINT32_MAX have different values when added in 64 bits.
             ++v.deref_count;
             if (deref_count < kMaxEdits) derefs[deref_count++] = dm;
           } else {
