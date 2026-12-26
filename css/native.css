@@ -91,6 +91,9 @@
 .app button, .app summary, .app select, .menu button, .sheet button, .sheet .tappable, .app [role="button"] { cursor: default; }
 .rows, .ui-pseudocode, .ui-asm-body, .nt-ins-code, .nt-ins-facts dd, .nt-ins-note, .sheet .mono, .ui-body, .doc-p { -webkit-user-select: text; user-select: text; }
 .ui-function-list-row, .ui-asm-row, .ui-pseudocode, .viewport { font-variant-ligatures: none; }
+/* #10200 (ai-ui-launcher.mjs): the phone list and toolbar both dock
+   the launcher next to another control. Keep the badge inside its button. */
+.ai-launcher.is-docked .ai-launcher-badge { top: 0; right: 0; }
 .nt-title-name, .ui-tab { letter-spacing: 0; }
 .nt-title { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .nt-title-name { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -268,7 +271,6 @@
   /* REG-AI-LAUNCHER (ai-ui-launcher.mjs): a static 30×28 button put
      the running ring and unread badge on the entire toolbar. */
   .ui-product-chrome .ai-launcher.is-docked { order: 6; position: relative; inset: auto; width: 44px; height: 44px; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label); box-shadow: none; }
-  .ui-product-chrome .ai-launcher-badge { top: 0; right: 0; }
   .ui-product-chrome .ai-launcher .ai-launcher-mark { width: 19px; height: 19px; }
 
   /* path of the selected line; the view switch stands in the toolbar */
@@ -934,6 +936,9 @@ html.ai-docked .nt-ins-facts { display: none; }
 /* the narrowest phones keep the search button */
 @media (max-width: 374px) { .app .ui-product-chrome .ui-command-center { display: flex; } }
 @media (max-width: 374px) {
+  /* REG-UI-SAMPLE-NAME (tests/ui/browser.mjs): at 320px WebKit needs
+     room for both the name and menu chevron. Keep all button hit areas. */
+  .nt-title { padding-inline: 2px; }
   .app .ui-product-chrome .ui-command-center > .ui-icon { display: block; } .app .ui-product-chrome .ui-command-center { min-width: 0; } .app .ui-command-center > .ui-global-command { padding-inline: 40px 8px; }
   .app .ui-code-toolbar { flex-wrap: nowrap; padding: 0 2px; gap: 0; } .app .ui-code-toolbar :is(.ui-secondary-action, button, summary, .ui-prelude-fold-bar) { flex: none; padding-inline: 3px; font-size: 13px; }
 }

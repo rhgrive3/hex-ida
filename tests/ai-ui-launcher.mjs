@@ -46,8 +46,14 @@ await run(async ({ browser }) => {
             label: label.display !== 'none' && label.content.includes('AI'),
           };
           launcher.setState('idle');
-          return result;
+          launcher.setUnread(1);
+          const badge = node.querySelector('.ai-launcher-badge').getBoundingClientRect();
+          const box = node.getBoundingClientRect();
+          launcher.setUnread(0);
+          return { ...result, badgeInside: badge.width > 0 && badge.height > 0 &&
+            badge.left >= box.left && badge.right <= box.right && badge.top >= box.top && badge.bottom <= box.bottom };
         });
+        check(`phone ${w}: the unread badge stays within the launcher`, state.badgeInside, JSON.stringify(state));
         check(`phone ${w}: the running ring stays on the icon`, state.visible && Math.abs(state.offset) < 1 &&
           state.label === (w < h), JSON.stringify(state));
       }

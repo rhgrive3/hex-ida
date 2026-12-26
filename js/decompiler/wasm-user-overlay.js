@@ -813,7 +813,7 @@ function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBl
         const arr = (im[3] || im[7] || '').trim();
         const initExpr = im[4] !== undefined ? im[4] : im[8];
         const existingType = stars ? `${baseType} ${stars}` : baseType;
-        const override = typeResolver(name);
+        const override = typeResolver(name, existingType);
         if (override) {
           varTypeMap.set(name, override);
         } else if (!varTypeMap.has(name)) {
@@ -879,7 +879,7 @@ function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBl
       return line;
     }
     const existingType = ptrStars ? `${baseType.trim()} ${ptrStars}` : baseType.trim();
-    const override = typeResolver(varName);
+    const override = typeResolver(varName, existingType);
     if (override) {
       varTypeMap.set(varName, override);
     } else if (!varTypeMap.has(varName)) {
@@ -979,14 +979,20 @@ const DEREF_BASE_RE_SRC = '(?:\\(\\s*(?<grouped>[A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)
 const DEREF_OFFSET_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*\\(\\s*(?<cast>${INNER_CAST_RE_SRC}*)${DEREF_BASE_RE_SRC}\\s*\\+\\s*(?<offset>0x[0-9a-fA-F]+|\\d+)[uUlL]*\\s*\\)`, 'g');
 const DEREF_ZERO_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*(?:\\(\\s*${INNER_CAST_RE_SRC}*${DEREF_BASE_RE_SRC}\\s*\\)|(?<bare>[A-Za-z_$][A-Za-z0-9_$]*)\\b(?!\\s*(?:[+\\-*/%&|^\\[(.]|->)))`, 'g');
 
-function resolveStructField(varName, offsetBig, varTypeMap, structsByName, cxxReceiverVars, cxxMemberFields) {
+// #10200 (wasm-user-overlay.test.mjs): normalizing Player ** to Player
+// loses the extra dereference. Check depth before either layout lookup.
+function singlePointeeName(type) {
+  return /^[^*]+\*[^*]*$/.test(type) ? normalizeStructTypeName(type) : null;
+}
+
+function resolveStructField(varName, offsetBig, varTypeMap, structsByName, cxxReceiverVars, cxxMemberFields, arm64) {
   if (offsetBig === null) return null;
   if (cxxReceiverVars && cxxReceiverVars.has(varName) && cxxMemberFields.has(offsetBig)) {
     return cxxMemberFields.get(offsetBig);
   }
   const varType = varTypeMap.get(varName);
   if (varType) {
-    const structName = normalizeStructTypeName(varType);
+    const structName = arm64 ? singlePointeeName(varType) : normalizeStructTypeName(varType);
     if (structName && structsByName.has(structName)) {
       const fieldEntry = structsByName.get(structName).get(offsetBig);
       if (fieldEntry) return fieldEntry;
@@ -1049,6 +1055,7 @@ function rewriteStructDerefsInLine(
   cxxMemberFields,
   initialInBlockComment = false,
   origNonBytePtrVars = null,
+  arm64 = false,
 ) {
   if (!structsByName.size && !cxxMemberFields.size) return line;
   if (!line.includes('*')) return line;
@@ -1075,6 +1082,7 @@ function rewriteStructDerefsInLine(
         structsByName,
         cxxReceiverVar,
         cxxMemberFields,
+        arm64,
       );
       if (!field || !matchesFieldAccess(field, m[0])) continue;
       out += cur.slice(last, m.index) + `${varName}->${field.name}`;
@@ -1109,27 +1117,35 @@ function operandNeighbors(at, i) {
 // PR #10186 (wasm-user-overlay.test.mjs): a1 += 8 or a1++ must update
 // the original integer lvalue. A cast would lose assignability, and after
 // a write even a previously proven member offset has a different base.
-function receiverIsWritten(rawLines, name) {
+function collectReceiverBindings(rawLines) {
+  const written = new Set();
+  const locals = new Map();
   let inComment = false;
   const tokens = [];
   for (const line of rawLines) {
     const scan = scanLineCodeState(line, inComment);
     inComment = scan.nextInBlockComment;
+    if (/\bx(?:[0-7]|2[0-2])\b/.test(scan.codeOnly)) {
+      // #10200: retain the declared register type even if the initializer
+      // names the receiver. A subsequent assignment can change the value.
+      rewriteLocalDeclarationLine(scan.codeOnly, (_, type) => type, locals);
+    }
     for (const match of scan.codeOnly.matchAll(/[A-Za-z0-9_$]+|->|\+\+|--|<<=|>>=|[-+*/%&^|=!<>]=|\S/g)) {
       tokens.push(match[0]);
     }
   }
   const at = i => tokens[i];
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i] !== name) continue;
+    const name = tokens[i];
+    if (!VALID_IDENT_RE.test(name)) continue;
     const { before, after, prior } = operandNeighbors(at, i);
     if (before === '.' || before === '->' || after === '.' || after === '->' || after === '[') continue;
-    if (before === '++' || before === '--' || after === '++' || after === '--') return true;
+    if (before === '++' || before === '--' || after === '++' || after === '--') written.add(name);
     // *a1 and *(int32_t *)(a1) write through the receiver.
     if (before === '*' || (before === ')' && prior === '*')) continue;
-    if (/^(?:[-+*/%&^|]|<<|>>)?=$/.test(after)) return true;
+    if (/^(?:[-+*/%&^|]|<<|>>)?=$/.test(after)) written.add(name);
   }
-  return false;
+  return { written, locals };
 }
 
 // #10186, wasm-user-overlay.test.mjs: once int64_t a1 becomes Widget *this,
@@ -1691,26 +1707,28 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   };
   let cxxReceiverVar = null;
   let cxxPrimaryOrigReg = null;
-  if (cxxInfo.active) {
-    const sigParamNames = new Set();
-    const pointerParams = new Set();
-    if (sigIdx >= 0) {
-      const m = matchSignatureLine(rawLines[sigIdx]);
-      if (m && m[4]) {
-        for (const p of splitTopLevelCommas(m[4])) {
-          const parsed = parseParamEntry(p);
-          if (parsed.name) sigParamNames.add(parsed.name);
-          if (parsed.type?.includes('*')) pointerParams.add(parsed.name);
-        }
+  const sigParamNames = new Set();
+  let bindingsByRegister;
+  const registerBindings = () => bindingsByRegister ??= collectReceiverBindings(rawLines);
+  const pointerParams = new Set();
+  if ((cxxInfo.active || arm64) && sigIdx >= 0) {
+    const m = matchSignatureLine(rawLines[sigIdx]);
+    if (m && m[4]) {
+      for (const p of splitTopLevelCommas(m[4])) {
+        const parsed = parseParamEntry(p);
+        if (parsed.name) sigParamNames.add(parsed.name);
+        if (parsed.type?.includes('*')) pointerParams.add(parsed.name);
       }
     }
+  }
+  if (cxxInfo.active) {
     const preferredRegs = cxxInfo.receiverRegs.filter((r) => sigParamNames.has(r));
     const targetRegs = preferredRegs.length > 0
       ? preferredRegs
       : cxxInfo.receiverRegs.filter((r) => codeIdents.has(r));
 
     const primaryReg = targetRegs[0];
-    if (primaryReg && (!arm64 || !receiverIsWritten(rawLines, primaryReg))) {
+    if (primaryReg && (!arm64 || !registerBindings().written.has(primaryReg))) {
       // PR #10186, wasm-first-migration.test.mjs: rebinding uint32_t*
       // to Player* would silently change the stride of a1[4] and *a1.
       if (arm64 && pointerParams.has(primaryReg)) {
@@ -1803,8 +1821,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     // #10194: a user-selected uint32_t* cannot expose Player::hp.
     // Match the same original/renamed type precedence as the signature.
     const explicit = explicitVarType(cxxReceiverVar);
-    if (explicit && (!/^[^*]+\*[^*]*$/.test(explicit)
-        || normalizeStructTypeName(explicit) !== cxxInfo.className)) {
+    if (explicit && (!cxxInfo.className || singlePointeeName(explicit) !== cxxInfo.className)) {
       cxxInfo.className = null;
       cxxInfo.memberFields.clear();
     }
@@ -1822,19 +1839,29 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     return null;
   };
 
+  // #10200 (wasm-user-overlay.test.mjs): an ABI register is only an
+  // entry-value alias. Apply the same exclusion when propagating note
+  // types, or the struct table can reintroduce a discarded receiver.
+  const parameterAliases = (param) => {
+    const known = Object.hasOwn(PARAM_TO_ABI_REGS, param) ? PARAM_TO_ABI_REGS[param] : [];
+    if (!arm64) return known;
+    const aliases = /^a[1-8]$/.test(param) ? [`x${Number(param[1]) - 1}`] : known;
+    return aliases.filter(alias => {
+      if (!codeIdents.has(alias) || sigParamNames.has(alias)) return false;
+      const { written, locals } = registerBindings();
+      return !written.has(alias) && !locals.has(alias);
+    });
+  };
   const cxxReceiverVars = new Set();
   if (cxxReceiverVar) {
     cxxReceiverVars.add(cxxReceiverVar);
-    const aliases = arm64 && /^a[1-8]$/.test(cxxPrimaryOrigReg)
-      ? [`x${Number(cxxPrimaryOrigReg[1]) - 1}`]
-      : (cxxPrimaryOrigReg ? PARAM_TO_ABI_REGS[cxxPrimaryOrigReg] : null);
-    if (aliases) {
-      for (const alias of aliases) {
-        const renamedAlias = varRenameMap.get(alias) || alias;
-        cxxReceiverVars.add(renamedAlias);
-        if (cxxInfo.className && !varTypeMap.has(renamedAlias)) {
-          varTypeMap.set(renamedAlias, `${cxxInfo.className} *`);
-        }
+    for (const alias of parameterAliases(cxxPrimaryOrigReg)) {
+      const renamedAlias = varRenameMap.get(alias) || alias;
+      const explicit = arm64 && explicitVarType(renamedAlias);
+      if (explicit && (!cxxInfo.className || singlePointeeName(explicit) !== cxxInfo.className)) continue;
+      cxxReceiverVars.add(renamedAlias);
+      if (cxxInfo.className && !varTypeMap.has(renamedAlias)) {
+        varTypeMap.set(renamedAlias, `${cxxInfo.className} *`);
       }
     }
   }
@@ -1844,18 +1871,22 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     const t = resolveVarType(current);
     if (t) {
       varTypeMap.set(current, t);
-      const aliases = PARAM_TO_ABI_REGS[ident];
-      if (aliases) {
-        for (const alias of aliases) {
-          const renamedAlias = varRenameMap.get(alias) || alias;
-          if (!varTypeMap.has(renamedAlias) && !resolveVarType(renamedAlias)) {
-            varTypeMap.set(renamedAlias, t);
-          }
+      for (const alias of parameterAliases(ident)) {
+        const renamedAlias = varRenameMap.get(alias) || alias;
+        if (!varTypeMap.has(renamedAlias) && !resolveVarType(renamedAlias)) {
+          varTypeMap.set(renamedAlias, t);
         }
       }
     }
   }
 
+  if (bindingsByRegister) {
+    for (const [name, type] of bindingsByRegister.locals) {
+      if (!/^x(?:[0-7]|2[0-2])$/.test(name)) continue;
+      const current = varRenameMap.get(name) || name;
+      if (!varTypeMap.has(current)) varTypeMap.set(current, type);
+    }
+  }
   const origNonBytePtrVars = collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap);
   const addressTypes = new Map();
   const outRawLines = new Array(rawLines.length);
@@ -1925,6 +1956,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         cxxInfo.memberFields,
         startInBlockComment,
         origNonBytePtrVars,
+        arm64,
       );
       line = preserveAddressArithmetic(line, addressTypes, startInBlockComment);
       if (wantObjcC) {
