@@ -336,16 +336,18 @@ test('REG-AUTO-FIELD-DECISION uses the strongest rival and all verification gate
 });
 
 test('REG-VERIFY-COMPACT: bounds, dirty scratch and packet-local evidence identities',()=>{
-  const ex=getHexEngineExports(), words=2*52+22, bytes=words*8;
-  const p=ex.hex_engine_scratch_alloc(bytes);
+  const ex=getHexEngineExports(), capacity=2*(52+22);
+  const p=ex.hex_engine_scratch_alloc(capacity*8);
   try {
-    const block=new Float64Array(ex.memory.buffer,p,words);
-    const run=(input,count=2)=>{
+    const block=new Float64Array(ex.memory.buffer,p,capacity);
+    const run=(input,rows=1)=>{
+      const words=2*52+rows*22;
       block.fill(NaN);
       block.set(input,words-input.length);
-      return ex.hex_auto_fusion(p,bytes,21,count,input.length);
+      return ex.hex_auto_fusion(p,words*8,21,2,input.length);
     };
-    const empty=[0,0,4,0,0.2], one=[1,0,4,0,0.1, 2,0,1,3,1,0,4,1,50,NaN,NaN,NaN];
+    const record=(code,source,correlation)=>[1,0,4,0,0.1, code,0,1,3,source,correlation,4,1,50,NaN,NaN,NaN];
+    const empty=[0,0,4,0,0.2], one=record(2,1,0);
     assert.notEqual(run([...empty,...one.slice(0,-1)]),0);
     assert.notEqual(run([...empty,...one,0]),0);
     assert.notEqual(run([...one,...one]),0);
@@ -358,6 +360,12 @@ test('REG-VERIFY-COMPACT: bounds, dirty scratch and packet-local evidence identi
     assert.equal(block[52],0.1);
     assert.equal(block[52+5],1);
     assert.equal(block[52+8],1);
+    // #10185: two rows across both candidates allow source and correlation IDs up to 2.
+    // Code 3 is valid because codes come from a separate dictionary.
+    const pair=(source,correlation)=>run([...record(2,1,1),...record(3,source,correlation)],2);
+    assert.equal(pair(2,2),0);
+    assert.notEqual(pair(3,2),0);
+    assert.notEqual(pair(2,3),0);
   } finally { ex.hex_engine_scratch_reset(); }
   const rows=Array.from({length:256},(_,i)=>({evidence:[
     evidence('field-name-exact',1,{sourceKey:'unique'+i}),
