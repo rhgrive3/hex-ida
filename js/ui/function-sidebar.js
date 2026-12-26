@@ -59,6 +59,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   let timer = 0;
   let controller = null;
   let current = null;
+  let landing = null;
   let destroyed = false;
   let mounted = false;
   let scrollTop = 0;
@@ -106,6 +107,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
   const markCurrent = ({ reveal = true } = {}) => {
     const next = currentFunction();
     const changed = next !== current;
+    if (changed && current === landing) landing = null;
     current = next;
     // Called for every scroll frame of the listing: do nothing for the same function.
     if (!list || !changed) return;
@@ -113,7 +115,10 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       if (current != null && row.dataset.address === current.toString()) row.setAttribute('aria-current', 'true');
       else row.removeAttribute('aria-current');
     }
-    if (!reveal || current == null) return;
+    // REG-DEVICE-LANDING (workbench-columns.browser): main can be hundreds
+    // of rows down. Highlight the automatic target without moving the list,
+    // even when discovery refreshes it or a phone first opens its sidebar.
+    if (!reveal || current == null || current === landing) return;
     const index = rows.findIndex((item) => BigInt(item.addr) === current);
     // The row the reader just pressed is already in view: do not move the list.
     if (index >= 0) list.scrollToIndex(index);
@@ -293,6 +298,7 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       markCurrent();
     },
     markCurrent,
+    setLanding(address) { landing = address; },
     invalidate,
     /** Another file: nothing typed or scrolled for the old one applies. */
     reset() {
@@ -301,6 +307,8 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       list = null;
       rows = [];
       current = null;
+      landing = null;
+      scrollTop = 0;
       search.value = '';
       showLibraries = false;
       delete body.dataset.query;

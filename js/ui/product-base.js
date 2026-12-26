@@ -8030,16 +8030,17 @@ export function installProductUI(app, { beforeStart } = {}) {
                instead of disassembling it into meaningless instructions. */
             if (region && !region.exec) {
               if (app.store.get('currentRegion')?.id !== region.id) app.selectRegion(region, { silent: true });
-              if (app.store.get('displayMode') !== 'hex') { app.setMode?.('hex'); autoHexForData = true; }
+              if (app.store.get('displayMode') !== 'hex') { app.setMode?.('hex', { remember: false }); autoHexForData = true; }
               app.goToAddress(target, { announce: true, history: false });
             } else {
               // Leaving data we switched to Hex for: back to assembly for code.
-              if (autoHexForData && region?.exec) { app.setMode?.('asm'); autoHexForData = false; }
+              if (autoHexForData && region?.exec) { app.setMode?.('asm', { remember: false }); autoHexForData = false; }
               if (app.goToAddress(target, { announce: false, history: false })) {
                 // Select the requested line so the address bar and the next
                 // action refer to it, not to whatever is at the top.
-                const row = app.viewer?.rowOfAddress?.(target);
-                if (row != null) { app.viewer.select(row, false); app.store.set({ selectedRow: row }); }
+                app.viewer?.selectAddressWhenReady?.(target, {
+                  onApplied: (row) => app.store.set({ selectedRow: row }),
+                });
               }
             }
           } catch { recordFallback('product-base:catch_L6042'); } finally { routingCodeAddress = false; }
@@ -8512,22 +8513,26 @@ export function installProductUI(app, { beforeStart } = {}) {
     pendingLanding = null;
     const target = pickLandingFunction(app, { sample: pending.sample });
     if (target == null) return;
+    // REG-DEVICE-LANDING (workbench-columns.browser): a mode change, a
+    // restored position or an explicit jump wins over delayed symbols.
+    if (userNavigatedSinceFileOpen || router.current?.fullPath !== '/code') return;
+    if (app.lastDeltaRestore || app.store.get('deltaRestored')) return;
+    if (app.store.get('displayMode') !== pending.mode || app.store.get('currentRegion') !== pending.region) return;
+    const selected = app.store.get('selectedRow');
+    if (selected != null && selected >= 0) return;
+    const top = safeBigInt(app.store.get('currentAddress'));
+    if (top != null && pending.region?.vmAddr != null && top !== BigInt(pending.region.vmAddr)) return;
     if (pending.sample) {
-      if (userNavigatedSinceFileOpen || router.current?.route?.id !== 'code') return;
+      functionSidebar.setLanding(target);
       router.navigate('/function/' + target.toString() + '/pseudocode', { replace: true });
       return;
     }
-    if (userNavigatedSinceFileOpen || router.current?.fullPath !== '/code') return;
-    if (app.lastDeltaRestore?.restoredRoutePath || app.store.get('deltaRestored')?.restoredRoutePath) return;
-    // Still where the file opened (top of the default section, nothing selected)?
-    const sel = app.store.get('selectedRow');
-    if (sel != null && sel >= 0) return;
-    const region = app.store.get('currentRegion');
-    const top = safeBigInt(app.store.get('currentAddress'));
-    if (top != null && region?.vmAddr != null && top !== BigInt(region.vmAddr)) return;
     if (!originalGoToAddress?.call(app, target, { history: false })) return;
-    const row = app.viewer?.rowOfAddress?.(target);
-    if (row != null) { app.viewer.select(row, false); app.store.set({ selectedRow: row, currentAddress: target }); }
+    functionSidebar.setLanding(target);
+    // Variable-width rows may arrive after the navigation request.
+    app.viewer?.selectAddressWhenReady?.(target, {
+      onApplied: (row) => app.store.set({ selectedRow: row, currentAddress: target }),
+    });
     const entry = app.navigationEntry?.(target, functionName(app, target));
     if (entry) app.navigation?.reset?.(entry);
   };
@@ -8536,6 +8541,8 @@ export function installProductUI(app, { beforeStart } = {}) {
   }) || null;
   const onFileOpened = (event) => {
     closeAllSheets();
+    autoHexForData = false;
+    listedFunction = null;
     functionSidebar.reset();
     fileMap.invalidate();
     app._pseudocodeCache?.clear?.();
@@ -8543,7 +8550,10 @@ export function installProductUI(app, { beforeStart } = {}) {
     landingDismissed = false;
     appliedDeltaRouteToken = null;
     router.navigate('/code');
-    pendingLanding = { epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample) };
+    pendingLanding = {
+      epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample),
+      mode: app.store.get('displayMode'), region: app.store.get('currentRegion'),
+    };
     tryLandOnFirstFunction();
     syncLandingCard();
     assistant?.refresh();

@@ -903,7 +903,13 @@ export class CodeViewer {
     const rel = target - this.region.vmAddr;
     if (rel < 0n || rel >= this.region.size) return false;
     if (this.isVariableAsm()) {
-      if (this._goToKnownVariableAddress(target, 'third')) return true;
+      // REG-DEVICE-LANDING-RACE (workbench-columns.browser): a newer jump
+      // supersedes the queued selection even if both addresses decode together.
+      if (this._pendingAddressTarget?.address !== target) this._pendingAddressTarget = null;
+      if (this._goToKnownVariableAddress(target, 'third')) {
+        if (this.variablePending) this._abortVariableNavigation();
+        return true;
+      }
       this._navigateVariable(target, { trusted:this.symbols?.isFunctionStart?.(target) === true, where:'third' });
       return true;
     }

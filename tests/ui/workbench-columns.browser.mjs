@@ -675,6 +675,86 @@ async function controls() {
   }
 }
 
+// Real file-open events and the production viewer. The short list viewport
+// puts _main below the fold even in the six-function practice file.
+async function deviceOpen() {
+  const { page, close, errors } = await open(1440, 720);
+  try {
+    const upload = () => page.evaluate(async () => {
+      const { makeSampleFile } = await import('/js/sample.js');
+      const app = window.__app;
+      await app.openFile(makeSampleFile());
+      await app.symbolsReady;
+      await app.analysisResumeReady;
+    });
+    await check('REG-DEVICE-LANDING-RACE: an explicit address replaces a delayed x86 landing', async () => {
+      const { makeElf64Fixture } = await import('../universal-binary.mjs');
+      // Move myfunc three NOPs past the entry point and name it main so
+      // both functions are in the page decoded for the explicit jump.
+      const elf = makeElf64Fixture();
+      const view = new DataView(elf.buffer);
+      elf.set(new TextEncoder().encode('main\0'), 0x126);
+      view.setBigUint64(0x198, view.getBigUint64(0x198, true) + 3n, true);
+      view.setBigUint64(0x1a0, 13n, true);
+      const jump = await page.evaluate(async bytes => {
+        const app = window.__app;
+        window.__HEX_EPHEMERAL_MODE__ = true;
+        const index = app.viewer.variableIndex;
+        const navigate = index.navigate;
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        index.navigate = async function (...args) { await gate; return navigate.apply(this, args); };
+        try {
+          await app.openFile(new File([new Uint8Array(bytes)], 'landing.elf'));
+          await app.symbolsReady;
+          const target = app.codeRegion().vmAddr;
+          const pending = app.viewer._pendingAddressTarget?.address;
+          window.__hexUi.router.navigate('/code/' + target);
+          return { pending, target };
+        } finally {
+          index.navigate = navigate;
+          release();
+        }
+      }, [...elf]);
+      await page.waitForFunction(() => !window.__app.viewer.variablePending);
+      const outcome = await page.evaluate(() => {
+        const app = window.__app;
+        return { route: window.__hexUi.router.current.fullPath,
+          selected: app.viewer.rowAddress(app.viewer.selectedRow),
+          stored: app.viewer.rowAddress(app.store.get('selectedRow')) };
+      });
+      await page.evaluate(() => window.__app.openSample());
+      assert.equal(jump.pending, jump.target + 3n);
+      assert.deepEqual(outcome, { route: '/code/' + jump.target, selected: jump.target, stored: jump.target });
+    });
+
+    await check('REG-DEVICE-LANDING: automatic main keeps the list at the top, explicit jumps reveal it', async () => {
+      await page.waitForFunction(() => window.__hexUi.router.current.params.tab === 'pseudocode');
+      await page.evaluate(() => { window.__HEX_EPHEMERAL_MODE__ = true; });
+      await page.evaluate(() => { document.querySelector('.ui-function-list-body').style.maxHeight = '58px'; });
+      await upload();
+      const list = page.locator('.ui-function-list-body .ui-virtual-list');
+      await list.locator('button[aria-current=true]').filter({ hasText: '_main' }).waitFor();
+      assert.equal(await page.evaluate(() => window.__hexUi.router.current.fullPath), '/code');
+      assert.equal(await list.evaluate(n => n.scrollTop), 0);
+      assert.ok(await list.evaluate(n => n.scrollHeight > n.clientHeight));
+      await go(page, '/code/' + await address(page, '_add'));
+      await list.locator('button[aria-current=true]').filter({ hasText: '_add' }).waitFor();
+      await go(page, '/code/' + await address(page, '_main'));
+      await page.waitForFunction(() => document.querySelector('.ui-function-list-body .ui-virtual-list')?.scrollTop > 0);
+      await page.evaluate(() => window.__app.goToFileOffset(0n));
+      await page.locator('#viewport.mode-hex').waitFor();
+      await upload();
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'asm');
+      await page.locator('#mode-switch [data-mode=hex]').click();
+      await upload();
+      assert.equal(await page.evaluate(() => window.__app.store.get('displayMode')), 'hex');
+      await list.locator('button').first().waitFor();
+      assert.equal(await list.evaluate(n => n.scrollTop), 0);
+    });
+  } finally { await close(); }
+}
+
 /* The list of a large file (bainary-test: 153,492 functions, 194,912 after
    discovery), on the real sidebar with a stand-in for the analysis. */
 async function largeList() {
@@ -795,7 +875,7 @@ async function inspector() {
 }
 
 // The analysis has a wall-clock budget per function: give it the machine alone.
-try { await findings(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
+try { await findings(); await deviceOpen(); await Promise.all([columns(), narrower(), frame()]); await inspector(); await Promise.all([narrowFrame(), controls(), largeList()]); }
 finally { await browser.close(); server.close(); }
 console.log(`${failures} failure(s)`);
 process.exitCode = failures ? 1 : 0;

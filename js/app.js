@@ -4824,7 +4824,9 @@ export class App {
     this.backend.dropQueued();
     if (this.semantic && this.semantic.regionId !== region.id) this.forgetSemantics();
     region.disasm = this.store.get('canDisassemble');
-    this.store.set({ currentRegion: region, selectedRow: -1 });
+    // REG-DEVICE-LANDING: symbols may arrive before the viewer's first
+    // frame. The previous file's address is not a jump in the new region.
+    this.store.set({ currentRegion: region, currentAddress: region.vmAddr, selectedRow: -1 });
     this.viewer.setRegion(region);
     this.updateChrome();
     if (!silent) toast(region.name);
@@ -4846,7 +4848,7 @@ export class App {
     });
   }
 
-  setMode(mode) {
+  setMode(mode, { remember = true } = {}) {
     if (mode !== 'asm' && mode !== 'hex') return;
     // A failed engine load is not a missing capability: asking for assembly
     // again retries it instead of blaming the architecture of the file.
@@ -4864,7 +4866,8 @@ export class App {
       alertDialog(t('err.disasmTitle'), t('err.arm64Only', { arch }));
       return;
     }
-    this.preferredMode = mode;
+    // Restoring a file's view must not change the default for other files.
+    if (remember && !this._applyingDelta) this.preferredMode = mode;
     const showsAssembly = mode === 'asm' && this.store.get('displayMode') !== 'asm';
     this.store.set({ displayMode: mode });
     this.viewer.setMode(mode);
@@ -4895,7 +4898,7 @@ export class App {
       || (raw && raw.id === entry.regionId ? raw : null);
     if (!region) return;
     if (this.store.get('currentRegion') !== region) this.selectRegion(region, { silent: true });
-    if (entry.mode) this.setMode(entry.mode);
+    if (entry.mode) this.setMode(entry.mode, { remember: false });
     this.viewer.goToAddress(entry.addr);
     this.flash(entry.addr);
   }
@@ -5008,7 +5011,7 @@ export class App {
     const info = this.store.get('fileInfo');
     if (!info) return;
     this.selectRegion(info.raw, { silent: true });
-    this.setMode('hex');
+    this.setMode('hex', { remember: false });
     this.goToAddress(offset, { announce: true, label: pick('ファイル内の位置', 'File offset') });
   }
 
@@ -5017,7 +5020,7 @@ export class App {
     if (region && (!this.store.get('currentRegion') || this.store.get('currentRegion').id !== region.id)) {
       this.selectRegion(region, { silent: true });
     }
-    if (!region || !region.exec) this.setMode('hex');
+    if (!region || !region.exec) this.setMode('hex', { remember: false });
     this.goToAddress(addr, { announce: true, label: pick('文字列', 'String'), ...(history === false ? { history: false } : {}) });
   }
 
