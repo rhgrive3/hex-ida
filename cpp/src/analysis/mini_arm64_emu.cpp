@@ -2103,20 +2103,22 @@ HexStatus emu_step_core(const EmuCoreView& state, const uint8_t* code_ptr, uint3
     if ((cond >> 1) != 7u && !sh->nzcv_known) {
       return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
     }
-    uint64_t a = 0ULL;
-    uint64_t b = 0ULL;
-    if (!read_gpr(state, sh, rn, false, is64, a)) {
-      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
-    }
-    if (is_imm) {
-      b = static_cast<uint64_t>((insn >> 16) & 31u);
-    } else {
-      const uint32_t rm = (insn >> 16) & 31u;
-      if (!read_gpr(state, sh, rm, false, is64, b)) {
+    // ARM64-R1-D6-001: CCMP X3,X4,#11,NE with Z=1 sets NZCV to 11
+    // independently of X3 and X4. See test_conditional_compare_reads.
+    if (eval_cond(*state.nzcv, cond)) {
+      uint64_t a = 0ULL;
+      uint64_t b = 0ULL;
+      if (!read_gpr(state, sh, rn, false, is64, a)) {
         return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
       }
-    }
-    if (eval_cond(*state.nzcv, cond)) {
+      if (is_imm) {
+        b = static_cast<uint64_t>((insn >> 16) & 31u);
+      } else {
+        const uint32_t rm = (insn >> 16) & 31u;
+        if (!read_gpr(state, sh, rm, false, is64, b)) {
+          return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+        }
+      }
       const uint64_t res = is_sub ? (a - b) : (a + b);
       set_nzcv(state, sh, is_sub ? compute_sub_flags(a, b, res, is64)
                                  : compute_add_flags(a, b, res, is64));

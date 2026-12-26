@@ -1796,10 +1796,14 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
                  block_emitted, block_needs_label, label_emitted, 0u, 1u, inferred_params,
                  hex::Vec<ExprTok>(arena)};
 
+  // B6-001: in test_while_header_with_executable_stmts, the entry call
+  // defines v2 inside while but the exit returns it. Only a non-loop entry
+  // can introduce a declaration at its definition in function scope.
+  const bool entry_in_loop = find_loop_with_header(view->entry_block, *view) >= 0;
   auto emit_cross_block_decls = [&]() {
     for (uint32_t v = 0u; v < max_val && !ctx.out.oom && !ctx.out.limit_hit; ++v) {
       if (cross_block_used[v] == 0u || inlined[v] != 0u) continue;
-      if (def_inst[v] < 0 || def_block[v] == static_cast<int32_t>(view->entry_block)) continue;
+      if (def_inst[v] < 0 || (!entry_in_loop && def_block[v] == static_cast<int32_t>(view->entry_block))) continue;
       const CEmitInst& def = view->insts[def_inst[v]];
       if (def.op == CEMIT_IR_PARAM || def.op == CEMIT_IR_PHI || def.op == CEMIT_IR_CONST ||
           def.op == CEMIT_IR_STORE || is_terminator(def.op)) {

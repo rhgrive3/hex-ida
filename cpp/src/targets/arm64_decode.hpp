@@ -54,6 +54,8 @@ typedef enum HexArm64Ordering {
   HEX_ARM64_ORDER_ACQUIRE = 1,
   HEX_ARM64_ORDER_RELEASE = 2,
   HEX_ARM64_ORDER_ACQ_REL = 3,
+  HEX_ARM64_ORDER_LIMITED_ACQUIRE = 4,
+  HEX_ARM64_ORDER_LIMITED_RELEASE = 5,
 } HexArm64Ordering;
 
 typedef enum HexArm64AtomicOp {
@@ -75,6 +77,8 @@ typedef enum HexArm64AtomicOp {
   HEX_ARM64_ATOMIC_LDUMAX = 15,
   HEX_ARM64_ATOMIC_LDUMIN = 16,
   HEX_ARM64_ATOMIC_SWP = 17,
+  HEX_ARM64_ATOMIC_LDLAR = 18,
+  HEX_ARM64_ATOMIC_STLLR = 19,
 } HexArm64AtomicOp;
 
 typedef struct HexArm64PcRel {
@@ -118,7 +122,7 @@ typedef struct HexArm64MemAccess {
   uint8_t size;
   uint8_t element_size;
   uint8_t sign_extend_to;
-  uint8_t base;
+  uint8_t base;          // 0xff for PC-relative literals
   uint8_t reg;
   uint8_t reg2;
   uint8_t compare_reg;
@@ -132,7 +136,8 @@ typedef struct HexArm64MemAccess {
   uint8_t has_disp;
   uint8_t has_reg2;
   uint8_t has_status_reg;
-  uint8_t _pad[6];
+  uint8_t option;        // register offset option (UXTW/LSL/SXTW/SXTX) if indexed
+  uint8_t _pad[5];
   int64_t disp;
 } HexArm64MemAccess;
 

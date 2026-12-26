@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../src/decompiler/user_context_apply.hpp"
 #include "../src/decompiler/user_context.hpp"
 
 namespace {
@@ -370,9 +371,51 @@ void test_invalid_inputs_and_edge_lengths(void) {
   assert(lookup_struct_field_by_struct(nullptr, 0u) == nullptr);
 }
 
+// PR #10198: names following an overridden declaration are still code,
+// except in literals and comments (including a comment spanning lines).
+void test_local_decl_tail() {
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_var_rename("v", 1u, "value", 5u) == HEX_OK);
+  assert(hex_engine_user_ctx_add_var_type("v", 1u, "int32_t", 7u) == HEX_OK);
+  auto check = [](const char* src, const char* expected) {
+    char dst[1024]{};
+    uint32_t n = 0u;
+    assert(hex::decompiler::apply_user_context_to_text(active_user_decompile_context(),
+        src, slen(src), nullptr, 0u, dst, sizeof(dst), &n) == HEX_OK);
+    assert(strcmp(dst, expected) == 0);
+  };
+  check("  uint64_t v = 0; return v;",
+        "  int32_t value = 0; return value;");
+  check("  uint64_t v = 0, w = v; /* v\n  v */ return v; // v",
+        "  int32_t value = 0; uint64_t w = value; /* v\n  v */ return value; // v");
+  assert(hex_engine_user_ctx_add_var_type("v", 1u, "FILE *", 6u) == HEX_OK);
+  check("void f(void) {\n  uint64_t v = (uint64_t)foo(); use(\"v\", 'v', v);\n}",
+        "void f(void) {\n  FILE *value = (FILE *)((uint64_t)foo()); use(\"v\", 'v', value);\n}");
+}
+
 }  // namespace
 
 int main(void) {
+  test_local_decl_tail();
+  // B8-001: multi-declarations must share the pointer initializer guard.
+  hex_engine_user_ctx_reset();
+  assert(hex_engine_user_ctx_add_var_type("a", 1u, "FILE *", 6u) == HEX_OK);
+  const char* src = "void f(void) {\n  uint64_t a = (uint64_t)foo(), b = 1;\n}\n";
+  char dst[1024]{};
+  uint32_t n = 0u;
+  assert(hex::decompiler::apply_user_context_to_text(active_user_decompile_context(),
+      src, slen(src), nullptr, 0u, dst, sizeof(dst), &n) == HEX_OK);
+  assert(strstr(dst, "FILE *a = (FILE *)((uint64_t)foo());"));
+  assert(strstr(dst, "uint64_t b = 1;"));
+  src = "void f(void) {\n  uint64_t b = first(), a = (uint64_t)next(b), c = 0;\n}\n";
+  assert(hex::decompiler::apply_user_context_to_text(active_user_decompile_context(),
+      src, slen(src), nullptr, 0u, dst, sizeof(dst), &n) == HEX_OK);
+  assert(strstr(dst, "uint64_t b = first(); FILE *a = (FILE *)((uint64_t)next(b)); uint64_t c = 0;"));
+  // B8-003: reject oversized kind vectors without overwriting the old prototype.
+  uint8_t kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS + 1u] = {1u};
+  assert(hex_engine_user_ctx_add_call_proto(16u, 1u, 1u, 0u, kinds, 1u) == HEX_OK);
+  assert(hex_engine_user_ctx_add_call_proto(16u, 1u, 2u, 0u, kinds, sizeof(kinds)) == HEX_ERR_INVALID_ARG);
+  assert(active_user_decompile_context().lookup_call_proto(16u)->ret_kind == 1u);
   test_func_and_flags();
   test_normal_lookups_and_upserts();
   test_capacity_boundaries_fail_closed();

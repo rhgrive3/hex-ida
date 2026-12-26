@@ -8705,10 +8705,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     const wasmEmitterId = typeof ex.hex_engine_decompile_get_emitter_id === 'function'
       ? Number(ex.hex_engine_decompile_get_emitter_id())
       : 0;
-    const wasmEmitterKind = typeof ex.hex_engine_decompile_get_emitter_kind === 'function'
-      ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
-      : null;
-    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
+    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterId: wasmEmitterId });
     // REG-GLOBAL-DISPLAY-REGISTER-INPUT: Swift passes self in X20 and outlined
     // code reads its caller's registers. `f(uint64_t a1, uint64_t* in_x20)` says
     // so to a reader; the JS text for the same code (corpus v1 #774) was only

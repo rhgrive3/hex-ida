@@ -772,6 +772,15 @@ test('B-005: PC-relative writes to XZR do not emit references or change known SP
     chunkStart:0, chunkEnd:loopBytes.length,
   });
   assert.deepEqual(Array.from(loop.loopKillMasks), []);
+  // ARM64-R2-D6-001. The immediate can be shifted by 12. Zero is an identity.
+  for (const [word, expected] of [[0x91000421, [2]], [0x91400421, [2]], [0x91000021, []]]) {
+    const bytes = wordsToBytes([word, 0x17ffffff]);
+    const pass = await core.scanStage1Chunk({
+      file:makeFileFromBytes('self-add.bin', bytes), region:{ ...region, size:BigInt(bytes.length) },
+      chunkStart:0, chunkEnd:bytes.length,
+    });
+    assert.deepEqual(Array.from(pass.loopKillMasks), expected);
+  }
 });
 
 test('1.1 multi-chunk scanProgram bit-exactness vs single-worker baseline (planProgramChunks + 4-chunk j->j+2 routing + all §3.1 fixtures)', async () => {

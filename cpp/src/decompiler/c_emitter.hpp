@@ -86,8 +86,11 @@ static const uint8_t CEMIT_IR_FLAG_SUBOP_MASK = 0x0Fu;
 static const uint8_t CEMIT_IR_FLAG_DEAD = 0x80u;
 static const uint8_t CEMIT_IR_FLAG_SIGNED = 0x40u;
 
-// Backward-compatible aliases for standalone c_emitter callers (e.g. test_c_emitter_native.cpp).
-#ifndef HEX_SEMANTICS_RESIDENT_IR_HPP
+// B5-006/B6-009 (test_ir_optimizer_native, test_resident_ir_native):
+// legacy emitter HEX_IR_BIN_AND is 6, resident HEX_IR_BIN_AND is 3.
+// Use CEMIT_* in mixed translation units. Standalone callers can opt
+// into the old aliases before including this header (test_c_emitter_native).
+#if defined(HEX_C_EMITTER_LEGACY_NAMES) && !defined(HEX_SEMANTICS_RESIDENT_IR_HPP)
 static const uint32_t HEX_IR_NO_VAL = CEMIT_IR_NO_VAL;
 typedef CEmitIrOp HexIrOp;
 static const uint8_t HEX_IR_NOP = CEMIT_IR_NOP;

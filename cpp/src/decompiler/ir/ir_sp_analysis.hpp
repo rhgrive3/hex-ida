@@ -142,6 +142,27 @@ struct MemSsaScratch {
     return true;
   }
 
+  // ARM64-MEM-005: PHI(store, kNoVal) and PHI() cannot establish a
+  // spill or its restore. Both walks must prove every incoming path.
+  // See test_memory_inputs in test_ir_status2_memory_native.cpp.
+  bool enqueue_memory_inputs(const IrInst& inst, const PhiArg* args, uint32_t count,
+                             uint32_t& tail) {
+    auto enqueue = [&](uint32_t id) {
+      if (id >= cap) return false;
+      if (stamp[id] != cur_stamp) {
+        stamp[id] = cur_stamp;
+        worklist[tail++] = id;
+      }
+      return true;
+    };
+    if (inst.op != OP_PHI) return enqueue(inst.op == OP_COPY ? inst.src0 : inst.mem_token);
+    if (!args || !inst.phi_cnt || inst.phi_off > count || inst.phi_cnt > count - inst.phi_off)
+      return false;
+    for (uint32_t k = 0; k < inst.phi_cnt; ++k)
+      if (!enqueue(args[inst.phi_off + k].val)) return false;
+    return true;
+  }
+
   uint32_t next_stamp() {
     if (cur_stamp == UINT32_MAX) {
       if (stamp && cap > 0u) hex::mem_set(stamp, 0, sizeof(uint32_t) * cap);

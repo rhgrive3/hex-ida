@@ -269,6 +269,9 @@ static bool parse_switch_case_lit(Str rhs, Str& out_val_str, bool& out_neg, uint
     }
     num_end = p;
   } else if (is_digit(rhs.p[p])) {
+    // B7-002: 010 and 8 are identical C cases. The decimal parser
+    // cannot establish uniqueness for octal (test_switch_case_values).
+    if (rhs.p[p] == '0' && p + 1u < rhs.n && is_digit(rhs.p[p + 1u])) return false;
     while (p < rhs.n && is_digit(rhs.p[p])) {
       uint64_t d = static_cast<uint64_t>(rhs.p[p++] - '0');
       if (mag > (0xFFFFFFFFFFFFFFFFULL - d) / 10ULL) return false;
@@ -285,6 +288,12 @@ static bool parse_switch_case_lit(Str rhs, Str& out_val_str, bool& out_neg, uint
   if (p < rhs.n && (rhs.p[p] == 'l' || rhs.p[p] == 'L')) ++p;
   if (p != rhs.n) return false;
 
+  // B7-002 (test_switch_case_values): -1 and 0xFFFFFFFFu are the
+  // same case for uint32_t. The promoted subject width is unknown here.
+  // Keep the chain unless each value fits int, where conversion to any
+  // promoted ARM64 integer type is injective. Negative suffixes can
+  // change the comparison itself (e.g. uint32_t x == -1LL).
+  if (mag > 0x7FFFFFFFULL || (neg && p != num_end)) return false;
   out_val_str = rhs.slice(0u, num_end);
   out_neg = (mag == 0ULL) ? false : neg;
   out_mag = mag;

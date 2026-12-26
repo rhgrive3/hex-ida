@@ -237,7 +237,6 @@ inline bool decode_set_fp_from_sp(uint32_t w, uint32_t* out_fp_off) noexcept {
 inline bool is_dynamic_sp_mutation(uint32_t w) noexcept {
   // SUB/ADD (extended register): sp = sp +/- (xM ...)
   // Encoding: sf=1 (bit31), op(bit30), S=0(bit29), 01011(bit28..24), 00(bit23..22), 1(bit21), Rm(20..16), opt(15..13), imm3(12..10), Rn=31(9..5), Rd=31(4..0)
-  if ((w & 0xBFE003FFu) == 0x910003FFu) return false; // ADD/SUB imm to SP is static frame adjust
   if ((w & 0xBFE003FFu) == 0x8B2003FFu) {
     // ADD/SUB Xd=sp, Xn=sp, Rm (extended register)
     uint32_t rm = (w >> 16) & 31u;
@@ -245,12 +244,12 @@ inline bool is_dynamic_sp_mutation(uint32_t w) noexcept {
   }
   // AND/BIC (immediate) targeting SP: e.g. and sp, sp, #imm (VLA alignment)
   if ((w & 0xFF8003FFu) == 0x920003FFu) return true;
-  // MOV SP, Xn (ADD SP, Xn, #0) where Xn != 31 and Xn != 29
-  if ((w & 0xFFC0001Fu) == 0x9100001Fu) {
-    uint32_t rn = (w >> 5) & 31u;
-    uint32_t imm12 = (w >> 10) & 0xFFFu;
-    uint32_t sh = (w >> 22) & 1u;
-    if (imm12 == 0u && sh == 0u && rn != 31u && rn != 29u) return true;
+  // IR-R1-D5-001 (test_arm64_frame_helpers_native): ADD SP,X0,#16
+  // replaces the frame base, as does SUB with either immediate shift.
+  // Only SP-relative adjustments and a direct FP restore are static.
+  if ((w & 0xBF80001Fu) == 0x9100001Fu) {
+    const uint32_t rn = (w >> 5u) & 31u;
+    return rn != 31u && !(rn == 29u && ((w >> 10u) & 0xFFFu) == 0u);
   }
   return false;
 }

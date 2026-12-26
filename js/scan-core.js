@@ -188,7 +188,9 @@
       // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
       if (!pair.load && !pair.store && !pair.prefetch) {
         const value = values && values[pair.rn] != null ? values[pair.rn] + pair.imm : null;
-        write(pair.rd, value, pair.rd !== pair.rn);
+        // ARM64-R2-D6-001: ADD X1,X1,#1 invalidates X1 even without a known
+        // start address (scan-parallel-equivalence.test.mjs).
+        write(pair.rd, value, pair.rd !== pair.rn || pair.imm !== 0n);
       } else if (pair.load && pair.gpDest !== false) {
         unknown(pair.rd);
       }
@@ -560,7 +562,8 @@
                   if (r >= 0 && r < 32) {
                     const rnVal = values[pair.rn];
                     values[r] = rnVal != null ? rnVal + pair.imm : null;
-                    if (r !== pair.rn) lastWrite[r] = byteOff;
+                    // Same self-add rule as noteLoopProvenanceState (ARM64-R2-D6-001).
+                    if (r !== pair.rn || pair.imm !== 0n) lastWrite[r] = byteOff;
                   }
                 } else if (pair.load && pair.gpDest !== false) {
                   const r = pair.rd;
