@@ -76,3 +76,26 @@ test('#9301 sink failure terminates the owned POSIX process group, including a T
     fs.rmSync(root, { recursive:true, force:true });
   }
 });
+
+for (const mode of ['quiet', 'verbose']) {
+  test(`CLI-01 parent interruption drains the ${mode} command tree`, {skip:process.platform === 'win32'}, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hex-interrupt-'));
+    const pidFile = path.join(dir,'pid');
+    const runner = spawn(process.execPath, ['scripts/run-quiet-command.mjs','--',process.execPath,'-e',
+      `process.on("SIGTERM",()=>{});require("node:fs").writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000)`,pidFile],
+      {env:{...process.env,HEX_TEST_OUTPUT:mode,TMPDIR:dir},stdio:'ignore'});
+    const exit = new Promise(resolve => runner.once('exit', resolve));
+    let pid;
+    try {
+      await waitUntil(() => fs.existsSync(pidFile) && fs.statSync(pidFile).size > 0, 5000);
+      pid = Number(fs.readFileSync(pidFile));
+      runner.kill('SIGINT');
+      assert.equal(await exit,130);
+      await waitUntil(() => !alive(pid));
+    } finally {
+      if (pid && alive(pid)) process.kill(pid,'SIGKILL');
+      if (runner.exitCode == null) runner.kill('SIGKILL');
+      fs.rmSync(dir,{recursive:true,force:true});
+    }
+  });
+}

@@ -36,3 +36,18 @@ test('#9335 interior phase7 exclusive step is a canonical-position barrier', asy
   assert.equal(events.indexOf('end:npm run phase7:test') < events.indexOf('start:npm run phase8:test'), true);
   assert.equal(events.indexOf('end:npm run phase8:test') < events.indexOf('start:npm run benchmark:baseline'), true);
 });
+
+test('CLI-R2-001 userscript generation runs between pool segments', async () => {
+  const events = [];
+  await runCheckParallel({
+    checkScript:'npm run before && npm run semantic-v2:check && npm run after',
+    stdout:sink(), stderr:sink(),
+    async runCommand({rawCommand}) {
+      events.push(rawCommand);
+      await new Promise(resolve => setImmediate(resolve));
+      events.push('done');
+      return result();
+    },
+  });
+  assert.deepEqual(events, ['npm run before','done','npm run semantic-v2:check','done','npm run after','done']);
+});
