@@ -895,7 +895,7 @@ HANDLERS.lsr = shifter('ビットを右へずらす', 'Shift right', '右へず�
   '空いた上位ビットには 0 が入ります。負の符号付き整数にはそのまま使えません。',
   'Shifting right by ' + n + ' divides by ' + (2n ** n) + ', discarding the remainder; zeros fill in at the top.'));
 HANDLERS.asr = shifter('ビットを右へずらす（符号を保つ）', 'Arithmetic shift right', '符号を保ったまま右へずらして', 'Arithmetic-shift right', '>>', () => J(
-  '空いた上位ビットに、元の符号ビット（最上位ビット）と同じ値を詰めます。負の数は -∞ 方向（床関数）に丸められるため、0 方向へ切り捨てる C 言語の符号付き整数除算とはバイアス補正なしで結果が異なります。',
+  '空いた上位ビットに、元の符号ビット（最上位ビット）と同じ値を詰めます。負の数は -∞ 方向（床関数）に丸められるため、0 方向へ切り捨てる C 言語の符号付き整数除算とは、割り切れない場合にバイアス補正なしで結果が異なります。',
   'The vacated top bits are filled with the sign bit, so negative values divide correctly.'));
 HANDLERS.ror = shifter('ビットを回転させる', 'Rotate right', '回転させて', 'Rotate', 'ror', () => J(
   '端からこぼれたビットが反対側から戻ってくる「回転」です。値のビットは 1 つも失われません。' +
