@@ -145,6 +145,10 @@ function readElfLayoutEvidence(output, sourceOutput, transaction) {
     const before = sourceSections[index];
     const after = sections[index];
     if (!after || before.name !== after.name) throw new TypeError('independent-oracle-elf-existing-section-mismatch');
+    // TEST-R8-002: JSON serializes NaN as null. Missing section flags
+    // on both sides cannot serve as evidence of equality.
+    if (!Number.isSafeInteger(before.flags) || !Number.isSafeInteger(after.flags))
+      throw new TypeError('independent-oracle-elf-missing-section-flags');
     const expectedAfter = index === stringTableIndex ? { ...before, size: before.size + expected.section.length + 1 } : before;
     if (JSON.stringify(expectedAfter) !== JSON.stringify(after)) throw new TypeError('independent-oracle-elf-existing-section-mismatch');
   }

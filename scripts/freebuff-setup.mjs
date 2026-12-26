@@ -1161,9 +1161,7 @@ export function ensureMirror({ mirrorRoot = MIRROR_ROOT, fsImpl = fs } = {}) {
 
       try {
         const st = fsImpl.lstatSync(dst);
-        if (st.isSymbolicLink()) {
-          fsImpl.rmSync(dst, { force: true });
-        } else if (st.isFile()) {
+        if (st.isFile()) {
           const curContent = fsImpl.readFileSync(dst, 'utf8');
           if (curContent === content) continue;
         }
@@ -1173,12 +1171,12 @@ export function ensureMirror({ mirrorRoot = MIRROR_ROOT, fsImpl = fs } = {}) {
       const parentSt = fsImpl.lstatSync(parentDir);
       if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) continue;
 
-      const tmp = `${dst}.tmp-${process.pid}-${Date.now()}`;
-      fsImpl.writeFileSync(tmp, content);
-      fsImpl.renameSync(tmp, dst);
+      publishTextAtomically(dst, content, 0o600, { fsImpl, containmentRoot:mirrorRoot });
       wrote++;
     }
-  } catch {}
+  } catch (error) {
+    console.warn(`Freebuff mirror update failed: ${error.message}`);
+  }
   return wrote;
 }
 

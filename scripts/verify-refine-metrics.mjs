@@ -73,14 +73,11 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--ci-summary' && i + 1 < argv.length) {
-      opts.ciSummary = argv[++i];
-    } else if (arg.startsWith('--ci-summary=')) {
-      opts.ciSummary = arg.slice('--ci-summary='.length);
-    } else if (arg === '--diff-summary' && i + 1 < argv.length) {
-      opts.diffSummary = argv[++i];
-    } else if (arg.startsWith('--diff-summary=')) {
-      opts.diffSummary = arg.slice('--diff-summary='.length);
+    if (/^--(?:ci|diff)-summary(?:=|$)/.test(arg)) {
+      const flag = arg.split('=')[0];
+      const value = arg === flag ? argv[++i] : arg.slice(flag.length + 1);
+      if (!value?.trim() || value.startsWith('--')) throw new Error(`${flag} requires a file path`);
+      opts[flag === '--ci-summary' ? 'ciSummary' : 'diffSummary'] = value;
     } else if (arg === '--skip-local') {
       opts.skipLocal = true;
     } else if (arg === '--audit-only') {
@@ -90,6 +87,9 @@ function parseArgs(argv) {
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+  if (!opts.help && !opts.ciSummary && (opts.diffSummary || opts.skipLocal)) {
+    throw new Error('--diff-summary and --skip-local require --ci-summary');
   }
   return opts;
 }
@@ -145,10 +145,12 @@ function toNumber(v) {
 export function toPercent(v, { isRatio = false } = {}) {
   if (typeof v === 'string' && v.trim().endsWith('%')) {
     const n = toNumber(v.trim().slice(0, -1));
-    return n === null ? null : +n.toFixed(4);
+    return n === null || n < 0 || n > 100 ? null : +n.toFixed(4);
   }
   const n = toNumber(v);
-  if (n === null) return null;
+  // #10194 B-R9-003: a malformed derived ratio 42 cannot become 4200%
+  // and pass the minimum (tests/ci/build-audit.test.mjs).
+  if (n === null || n < 0 || n > (isRatio ? 1 : 100)) return null;
   // Ratio fields (`[0, 1]`) are scaled by 100; percent fields (`[0, 100]`) are kept verbatim.
   return isRatio ? +(n * 100).toFixed(4) : +n.toFixed(4);
 }
@@ -169,8 +171,7 @@ function pickPercent(sources, entries) {
         }
       }
       if (!ok) continue;
-      const pct = toPercent(cur, { isRatio });
-      if (pct !== null) return pct;
+      return toPercent(cur, { isRatio });
     }
   }
   return null;
@@ -196,11 +197,6 @@ function pickNumber(sources, paths) {
     }
   }
   return null;
-}
-
-function loadJsonIfExists(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return null;
-  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
 export function extractCiMetrics(primarySummary, companionSummaries = []) {
@@ -341,17 +337,9 @@ function runCiSummaryGate(ciSummaryPath, diffSummaryPath = null) {
       throw new Error(`Differential summary file not found: ${absDiff}`);
     }
     companions.push(JSON.parse(fs.readFileSync(absDiff, 'utf8')));
-  } else {
-    // Auto-discover sibling summaries in the same directory when present.
-    const dir = path.dirname(absPrimary);
-    for (const sibling of ['metrics-summary.json', 'merged-summary.json', 'differential-summary.json', 'diff-summary.json']) {
-      const candidate = path.join(dir, sibling);
-      if (path.resolve(candidate) !== absPrimary) {
-        const data = loadJsonIfExists(candidate);
-        if (data) companions.push(data);
-      }
-    }
   }
+  // #10194 B-R9-004: a stale sibling diff-summary.json could supply missing
+  // metrics. Only use explicitly selected evidence (tests/ci/build-audit.test.mjs).
 
   console.log(`\n[ci-gate] Evaluating CI summary: ${absPrimary}`);
   const metrics = extractCiMetrics(primary, companions);
@@ -404,7 +392,7 @@ function main() {
   console.log('\n[verify-refine-metrics] ALL CHECKS PASSED.');
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+if (import.meta.main) {
   try {
     main();
   } catch (err) {

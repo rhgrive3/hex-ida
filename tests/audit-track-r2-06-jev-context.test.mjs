@@ -683,6 +683,17 @@ test("P2 #13: OpenCode plugin is non-blocking in background mode, formats numeri
       assert.match(tombOut, /\(\d+ tokens, tool=bash\)/, "tombstone must display numeric token count");
       assert.ok(!tombOut.includes("undefined"), "tombstone must not contain undefined");
 
+      // #10194 CLI-R3-003: OpenCode renders state.error on failed tools.
+      const failure = { status:"error", error:verboseLines("tomb-error") };
+      const errorMessages = [
+        tombMessages[0],
+        { info:{ role:"assistant" }, parts:[{ id:"failed", type:"tool", tool:"bash", state:failure }] },
+        tombMessages[2],
+      ];
+      await tombHooks["experimental.chat.messages.transform"]({}, { messages:errorMessages });
+      assert.match(failure.error, /^\[jev-prune\]/);
+      assert.equal(Object.hasOwn(failure, "output"), false);
+
       // 13c: tombstone=false removes parts even when they only have callID or no id at all
       const homeDrop = tempDir();
       Object.assign(
@@ -771,4 +782,172 @@ test("P2 #15: benchmark agy shadow wouldDrop reflects actual prewarm decisions, 
     agyShadowWouldDrop < totalItems,
     `agy shadow wouldDrop (${agyShadowWouldDrop}) must be strictly less than total context items (${totalItems})`,
   );
+});
+
+test("#10194 CLI-R2-006: proxy entrypoint resolves symlinks and escaped directories", async (t) => {
+  const dir = tempDir("jev proxy #");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const name of ["proxy", "core"]) fs.cpSync(path.join(JEV_ROOT, name), path.join(dir, name), { recursive: true });
+  const link = path.join(dir, "start.mjs");
+  fs.symlinkSync(path.join(dir, "proxy", "server.mjs"), link);
+  const child = spawn(process.execPath, [link], {
+    env: { ...process.env, JEV_PROXY_HOST:"127.0.0.1", JEV_PROXY_PORT:"0", JEV_PRUNING_HOME:dir },
+    timeout: 5000,
+  });
+  try {
+    const line = await new Promise((resolve, reject) => {
+      child.stdout.once("data", data => resolve(String(data)));
+      child.once("exit", code => reject(new Error("proxy exited before listen: " + code)));
+      child.once("error", reject);
+    });
+    assert.match(line, /proxy listening on http:\/\/127\.0\.0\.1:\d+/);
+  } finally {
+    child.kill();
+  }
+});
+
+test("#10194 CLI-R2-006 / R4-003: CLI options fail with named diagnostics", () => {
+  for (const [entry, key, value] of [
+    ["proxy/server.mjs", "JEV_PROXY_PORT", "65536"],
+    ["benchmark/run.mjs", "JEV_BENCH_TURNS", "abc"],
+  ]) {
+    assert.throws(() => execFileSync(process.execPath, [path.join(JEV_ROOT, entry)], {
+      env: { ...process.env, [key]:value }, stdio:"pipe", timeout:5000,
+    }), error => {
+      assert.match(String(error.stderr), new RegExp(key));
+      assert.doesNotMatch(String(error.stdout), /NaN/);
+      assert.notEqual(error.status, 0);
+      return true;
+    });
+  }
+});
+
+test("#10194 CLI-R2-007 / R3-005: clear leaves a locked store and its active writer intact", async (t) => {
+  const { createDecisionCache } = await import("../jev-context/core/decision-cache.mjs");
+  const { createSessionStore } = await import("../jev-context/adapters/hooks/protocol.mjs");
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  for (const create of [createDecisionCache, createSessionStore]) {
+    const file = path.join(dir, create.name);
+    fs.writeFileSync(file, "{}");
+    fs.writeFileSync(file + ".lock", String(process.pid));
+    const store = create({ path:file, lockTimeoutMs:5 });
+    assert.equal(store.clear().cleared, false);
+    assert.equal(fs.readFileSync(file, "utf8"), "{}");
+    assert.equal(fs.readFileSync(file + ".lock", "utf8"), String(process.pid));
+    fs.unlinkSync(file + ".lock");
+    store.clear();
+    assert.ok(!fs.existsSync(file));
+    assert.ok(!fs.existsSync(file + ".lock"));
+  }
+});
+
+test("#10194 CLI-R2-007: two process writers preserve all metric deltas", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const file = path.join(dir, "metrics.json");
+  const url = new URL("../jev-context/core/metrics.mjs", import.meta.url);
+  const code = `
+    import { createMetrics } from ${JSON.stringify(url.href)};
+    const m = createMetrics({ path:process.argv[1] });
+    for (let i = 0; i < 200; i++) {
+      m.record({ cacheHits:1 });
+      if (!m.save().saved) throw new Error("save refused");
+    }`;
+  const writer = () => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code, file], { stdio:"inherit" });
+    child.once("error", reject);
+    child.once("exit", code => code === 0 ? resolve() : reject(new Error("writer failed")));
+  });
+  await Promise.all([writer(), writer()]);
+  assert.equal(createMetrics({ path:file }).snapshot().cacheHits, 400);
+});
+
+test("#10194 CLI-R3-006: duplicate detection respects protected write-time output", async () => {
+  const { classifyWriteTimeItem } = await import("../jev-context/core/classifier.mjs");
+  const classify = (text, flags) => classifyWriteTimeItem({ role:"tool", digest:"d", text, flags },
+    { countsByDigest:new Map([["d", 2]]) }).action;
+  assert.equal(classify("Error: unresolved"), "keep");
+  assert.equal(classify("keep this", { containsUserConstraint:true }), "keep");
+  assert.equal(classify("ordinary repeated output"), "drop");
+});
+
+test("#10194 CLI-R2-007: metrics retain deltas when a live writer or a failed PID write blocks saving", t => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const file = path.join(dir, "metrics.json");
+  const lock = file + ".lock";
+  const m = createMetrics({ path:file, lockTimeoutMs:5 });
+  m.record({ cacheHits:7 });
+  fs.writeFileSync(lock, String(process.pid));
+  assert.equal(m.save().saved, false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.readFileSync(lock, "utf8"), String(process.pid));
+  fs.unlinkSync(lock);
+  const write = fs.writeFileSync;
+  const mocked = t.mock.method(fs, "writeFileSync", (target, ...args) => {
+    if (typeof target === "number") throw new Error("out of space");
+    return write(target, ...args);
+  });
+  assert.equal(m.save().saved, false);
+  mocked.mock.restore();
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(m.save().saved, true);
+  assert.equal(createMetrics({ path:file }).snapshot().cacheHits, 7);
+});
+
+test("#10194 CLI-R2-007: metrics save and CLI reset recover after a writer exits in its critical section", t => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const file = path.join(dir, "metrics.json");
+  const m = createMetrics({ path:file, lockTimeoutMs:50 });
+  m.record({ cacheHits:3 });
+  assert.equal(m.save().saved, true);
+  const url = new URL("../jev-context/core/metrics.mjs", import.meta.url);
+  const code = `
+    import fs from "node:fs";
+    import { createMetrics } from ${JSON.stringify(url.href)};
+    const file = process.argv[1];
+    const writer = createMetrics({ path:file });
+    writer.record({ cacheHits:100 });
+    const read = fs.readFileSync;
+    fs.readFileSync = (path, ...args) => {
+      if (path === file) process.exit(75);
+      return read(path, ...args);
+    };
+    writer.save();`;
+  const interrupt = () => assert.throws(
+    () => execFileSync(process.execPath, ["--input-type=module", "-e", code, file], { stdio:"pipe" }),
+    { status:75 },
+  );
+  interrupt();
+  m.record({ cacheHits:4 });
+  assert.equal(m.save().saved, true);
+  assert.equal(createMetrics({ path:file }).snapshot().cacheHits, 7);
+  interrupt();
+  const output = execFileSync(process.execPath, [path.join(JEV_ROOT, "bin", "jev-prune.mjs"), "metrics", "reset"], {
+    env:{ ...process.env, JEV_PRUNING_HOME:dir, JEV_PRUNING_METRICS_PATH:file },
+    stdio:"pipe", encoding:"utf8",
+  });
+  assert.match(output, /metrics reset/);
+  assert.equal(createMetrics({ path:file }).snapshot().cacheHits, 0);
+  assert.deepEqual(fs.readdirSync(dir), ["metrics.json"]);
+});
+
+test("#10194 CLI-R2-007: a delayed lock release cannot remove a replacement writer", async t => {
+  const { acquireProcessLock, releaseProcessLock } = await import("../jev-context/core/file-lock.mjs");
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const lock = path.join(dir, "metrics.json.lock");
+  const old = acquireProcessLock(lock, 0);
+  assert.ok(old);
+  releaseProcessLock(lock, old);
+  const replacement = acquireProcessLock(lock, 0);
+  assert.ok(replacement);
+  assert.notEqual(old, replacement);
+  releaseProcessLock(lock, old);
+  assert.deepEqual(fs.readdirSync(lock), [replacement]);
+  assert.equal(acquireProcessLock(lock, 10), null);
+  releaseProcessLock(lock, replacement);
+  assert.deepEqual(fs.readdirSync(dir), []);
 });

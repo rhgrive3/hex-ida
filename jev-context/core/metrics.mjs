@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { acquireProcessLock, releaseProcessLock } from "./file-lock.mjs";
 
 /**
  * Metrics — counts and token deltas only.
@@ -129,9 +130,17 @@ export function createMetrics(options = {}) {
     };
   }
 
-  function save() {
+  function save({ maxWaitMs = options.lockTimeoutMs ?? 1000 } = {}) {
     if (!filePath) return { saved: false };
+    const lockPath = `${filePath}.lock`;
+    let lock;
     try {
+      // #10194 CLI-R2-007 (tests/audit-track-r2-06-jev-context.test.mjs):
+      // two writers saving 200 increments must total 400. Protect the
+      // read/merge as well as rename and retain unsaved deltas on timeout.
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      lock = acquireProcessLock(lockPath, maxWaitMs);
+      if (lock == null) return { saved:false };
       if (!resetPending) {
         const disk = readFromDisk();
         if (disk) {
@@ -142,7 +151,6 @@ export function createMetrics(options = {}) {
         }
       }
       loaded = true;
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
       const tmp = `${filePath}.${process.pid}.${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(snapshot(), null, 2), { mode: 0o600 });
       fs.renameSync(tmp, filePath);
@@ -151,6 +159,14 @@ export function createMetrics(options = {}) {
       return { saved: true };
     } catch {
       return { saved: false };
+    } finally {
+      if (lock) {
+        try { releaseProcessLock(lockPath, lock); }
+        catch (error) {
+          // The publication may have committed. Never double-apply its delta.
+          process.stderr.write(`[jev-prune] metrics lock release failed (${error?.code || "unknown"})\n`);
+        }
+      }
     }
   }
 

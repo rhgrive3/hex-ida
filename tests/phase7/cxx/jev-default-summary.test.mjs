@@ -51,3 +51,28 @@ for names in [['../escape'],['/absolute'],['same','./same']]:
   else: raise AssertionError('unsafe artifact accepted')
 `],{cwd:new URL('../../../',import.meta.url),env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'},stdio:'pipe'});
 });
+
+test('CLI-R6-001 failed extraction can retry the same artifact ID', () => {
+  execFileSync(process.env.PYTHON || 'python3', ['-B', '-c', `
+import importlib.util, tempfile, zipfile
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('downloader', 'scripts/download-jev-action-evidence.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    m.artifact_destination = lambda *args: root / 'result'
+    m.subprocess.check_output = lambda *args: '{"total_count":1,"artifacts":[{"id":2,"name":"case"}]}'
+    m.subprocess.run = lambda *args, **kw: kw['stdout'].write(b'incomplete')
+    try: m.main(1, root)
+    except zipfile.BadZipFile: pass
+    else: raise AssertionError('invalid download accepted')
+    assert not (root / 'result.pending').exists()
+    def download(*args, **kw):
+        with zipfile.ZipFile(kw['stdout'], 'w') as archive:
+            archive.writestr('case', 'ok')
+    m.subprocess.run = download
+    m.main(1, root)
+    assert (root / 'result/case').read_text() == 'ok'
+`], { cwd: new URL('../../../', import.meta.url) });
+});

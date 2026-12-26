@@ -1,14 +1,16 @@
+import { replaceBuildOutputs } from './build-output.mjs';
 import { build, transform } from 'esbuild';
 import { privilegedIdentity, releaseIdentityFor, assertStandardGraph, assertPrivilegedGraph } from './auth-build-policy.mjs';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { access, readFile, mkdir, realpath, rm } from 'node:fs/promises';
+import { access, lstat, readFile, mkdir, realpath } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveUserscriptReleaseVersion } from './userscript-release-version.mjs';
 import { buildTilHub } from './build-til-hub.mjs';
 import { runImportRizinSigdb } from './import-rizin-sigdb.mjs';
 import { parseImportScriptsArguments } from './userscript-classic-imports.mjs';
+import { assertSafePublicationDirectory } from './userscript-publication.mjs';
 import { writeFileVerified, publishUserscriptFiles } from './userscript-publication.mjs';
 import { readResolvedRepositorySource, readStableRepositoryFile, resolveRepositorySource } from './stable-repository-source.mjs';
 
@@ -90,7 +92,7 @@ export function boundGraphSourcePlugin({ rootDir = root, rewriteImportMeta = fal
         if (loader === 'js' && (rewriteImportMeta || (stripInlineHexEngineWasm && logical === 'js/core/hex-engine-wasm.js'))) {
           let text = sourceBytes.toString('utf8');
           if (rewriteImportMeta && text.includes('import.meta.url')) {
-            text = text.replace(/\bimport\.meta\.url\b/g, JSON.stringify(`https://hex.invalid/${logical}`));
+            text = rewriteModuleUrl(text, logical);
           }
           if (stripInlineHexEngineWasm && logical === 'js/core/hex-engine-wasm.js') {
             text = text.replace(/(export\s+)?const\s+HEX_ENGINE_WASM_BASE64\s*=\s*(['"])[^'"]*\2;/, "$1const HEX_ENGINE_WASM_BASE64 = '';");
@@ -176,7 +178,7 @@ export function protectedImportMetaPlugin({ rootDir = root, readFileImpl = readF
       if (!source.includes('import.meta.url')) return null;
       const logical = relative(resolve(rootDir), resolve(args.path)).split('\\').join('/');
       if (!logical || logical === '..' || logical.startsWith('../')) return null;
-      source = source.replace(/\bimport\.meta\.url\b/g, JSON.stringify(`https://hex.invalid/${logical}`));
+      source = rewriteModuleUrl(source, logical);
       return { contents: source, loader: 'js' };
     });
   } };
@@ -312,13 +314,25 @@ function regexMayStartAfter(lastSignificantCodeChar, lastWord) {
   return /[({[=:;,!?&|^~<>%*+\-]/.test(lastSignificantCodeChar);
 }
 
-function scanImportScriptsCalls(source) {
+// #10194 B-R8-001: rewrite only expressions, including template
+// interpolations. A quoted "import.meta.url" must stay literal.
+// Regression: tests/ci/build-audit.test.mjs.
+function rewriteModuleUrl(source, logical) {
+  const value = JSON.stringify(`https://hex.invalid/${logical}`);
+  for (const { start, end } of scanSource(source, true).reverse()) {
+    source = source.slice(0, start) + value + source.slice(end);
+  }
+  return source;
+}
+
+function scanSource(source, findModuleUrls = false) {
   const matches = [];
   const len = source.length;
 
   function scanCode(start, stopAtTemplateBrace = false) {
     let i = start;
     let braceDepth = 0;
+    const controlParens = [];
     let lastSignificantCodeChar = '';
     let lastWord = '';
     while (i < len) {
@@ -394,7 +408,11 @@ function scanImportScriptsCalls(source) {
           continue;
         }
       }
-      if (source.startsWith('importScripts', i)) {
+      if (findModuleUrls && source.startsWith('import.meta.url', i)
+          && lastSignificantCodeChar !== '.' && !/[\w$]/.test(source[i + 15] || '')) {
+        matches.push({ start: i, end: i + 15 });
+      }
+      if (!findModuleUrls && source.startsWith('importScripts', i)) {
         const prevChar = i > start ? source[i - 1] : '';
         if (!/[a-zA-Z0-9_$]/.test(prevChar) && lastSignificantCodeChar !== '.') {
           let after = i + 'importScripts'.length;
@@ -456,13 +474,17 @@ function scanImportScriptsCalls(source) {
       if (/[A-Za-z_$]/.test(ch)) {
         let end = i + 1;
         while (end < len && /[A-Za-z0-9_$]/.test(source[end])) end++;
-        lastWord = source.slice(i, end);
+        lastWord = lastSignificantCodeChar === '.' ? '' : source.slice(i, end);
         lastSignificantCodeChar = 'word';
         i = end;
         continue;
       }
+      // #10194 B-R8-001: after if (active) a slash can start a regex
+      // statement, while f(x) / import.meta.url.length is division.
+      // Account for nested conditions (tests/ci/build-audit.test.mjs).
+      if (ch === '(') controlParens.push(/^(?:if|while|for|with)$/.test(lastWord));
       if (!/\s/.test(ch)) {
-        lastSignificantCodeChar = ch;
+        lastSignificantCodeChar = ch === ')' && controlParens.pop() ? '' : ch;
         lastWord = '';
       }
       i++;
@@ -477,7 +499,7 @@ function scanImportScriptsCalls(source) {
 }
 export function parseImports(source, from) {
   const out = [];
-  for (const call of scanImportScriptsCalls(source)) {
+  for (const call of scanSource(source)) {
     out.push(...resolvedImportScriptsArguments(call.args, from));
   }
   return out;
@@ -485,7 +507,7 @@ export function parseImports(source, from) {
 export function inlineImports(path, sources, stack = []) {
   if (stack.includes(path)) throw new Error(`Worker import cycle: ${[...stack, path].join(' -> ')}`);
   const source = sources.get(path); if (source == null) throw new Error(`Missing worker source: ${path}`);
-  const calls = scanImportScriptsCalls(source);
+  const calls = scanSource(source);
   if (calls.length === 0) return source;
   let result = '';
   let lastIndex = 0;
@@ -526,15 +548,46 @@ function sha256(value) { return createHash('sha256').update(value).digest('hex')
 function b64(value) { return Buffer.from(value).toString('base64url'); }
 async function writeGeneratedModule(name, source) { const path = resolve(root, '.runtime-build', name); await mkdir(dirname(path), { recursive: true }); await writeFile(path, source); }
 
+// #10194 CLI-R10-002: ../x and symlinks must not copy files outside
+// the source pack directory into dist (tests/ci/build-audit.test.mjs).
+export function readSignaturePack(rootDir, file) {
+  if (typeof file !== 'string' || !/^[\w.-]+\.hsig1\.gz$/.test(file)) {
+    throw new Error(`Invalid signature pack filename: ${file}`);
+  }
+  return readStableRepositoryFile(file, { rootDir, sourceLabel: 'Signature pack' });
+}
+
 export async function buildUserscript() {
+  // Embedded assets must occupy .runtime-build while esbuild resolves them.
+  return replaceBuildOutputs([dist, generated], async () => {
+    // #10194 B-R8-009: a missing index.html must restore the deployed
+    // commit alongside the old runtime (tests/ci/build-audit.test.mjs).
+    await assertSafePublicationDirectory(dirname(deploymentIdentityStamp), { containmentRoot: root });
+    // #5082: use the existing asynchronous filesystem API, keeping the
+    // classic bundle's node:fs externalization isolated from real imports.
+    const prior = await lstat(deploymentIdentityStamp).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (prior && !prior.isFile()) throw new Error('Unexpected deployment identity output');
+    return replaceBuildOutputs([deploymentIdentityStamp], buildUserscriptOutputs);
+  });
+}
+
+async function buildUserscriptOutputs() {
   const previousReleaseBytes = await readFile(releaseStatePath);
   const previousTemplateBytes = await readFile(committedTemplate);
 
-  await Promise.all([rm(dist, { recursive: true, force: true }), rm(generated, { recursive: true, force: true })]);
-  await Promise.all([mkdir(resolve(dist, 'assets'), { recursive: true }), mkdir(resolve(dist, '.runtime'), { recursive: true }), mkdir(resolve(dist, 'userscript'), { recursive: true }), mkdir(generated, { recursive: true })]);
+  for (const dir of ['assets', '.runtime', 'userscript']) await mkdir(resolve(dist, dir), { recursive: true });
+  await mkdir(generated);
   await writeFile(deploymentIdentityStamp, '// Cloudflare Workers Builds overwrites this file during the production build.\n// Local/test builds intentionally remain unbound to a deployment commit.\nexport const DEPLOYMENT_COMMIT = null;\n');
 
-  const [htmlSource, css, workerAssets] = await Promise.all([readFile(resolve(root, 'index.html'), 'utf8'), bundleCss(), buildWorkerAssets()]);
+  // Wait for all inventory writes before rollback can restore prior assets.
+  const results = await Promise.allSettled([readFile(resolve(root, 'index.html'), 'utf8'), bundleCss(), buildWorkerAssets()]);
+  const [htmlSource, css, workerAssets] = results.map(result => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
   const body = extractBody(htmlSource);
   const scopedCss = scopeCss(css);
   await writeGeneratedModule('embedded-assets.js', `export const PROTECTED_HOST=${JSON.stringify({ html: body, css, scopedCss })};\nexport const PROTECTED_WORKER_ASSETS=${JSON.stringify(workerAssets)};\n`);
@@ -567,6 +620,7 @@ export async function buildUserscript() {
   const release = resolveUserscriptReleaseVersion(previousRelease, { releaseIdentity, buildId });
   const LOADER_VERSION = release.version;
   const compressed = gzipSync(runtime, { level: 9 });
+  compressed[9] = 255; // RFC 1952 unknown OS, independent of the build host.
   const contentKey = randomBytes(32), iv = randomBytes(12);
   const runtimeVersion = `2.${LOADER_VERSION}`;
   const aad = `hex-runtime:${buildId}:${runtimeVersion}`;
@@ -618,10 +672,8 @@ export async function buildUserscript() {
     const hubOutDir = resolve(dist, 'hexsig-hub');
     const glibcManifest = JSON.parse(await readFile(resolve(glibcSrcDir, 'manifest.json'), 'utf8'));
     for (const pack of glibcManifest.packs || []) {
-      if (typeof pack?.file === 'string') {
-        const bytes = await readFile(resolve(glibcSrcDir, pack.file));
-        await writeFile(resolve(hubOutDir, pack.file), bytes);
-      }
+      const bytes = await readSignaturePack(glibcSrcDir, pack?.file);
+      await writeFile(resolve(hubOutDir, pack.file), bytes);
     }
     const structGzName = 'glibc-arm64-struct.json.gz';
     const structGzBytes = await readFile(resolve(glibcSrcDir, structGzName));
@@ -647,7 +699,6 @@ export async function buildUserscript() {
   console.log(`built dist/ with ${manifest.ciphertextHash}`);
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (import.meta.main) {
   await buildUserscript();
 }

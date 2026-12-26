@@ -77,11 +77,11 @@ for (const helper of ['tools/ci/compiler-cache.mjs', 'tools/ci/wasm-inventory.mj
 }
 assert.ok(!matchesTrigger('tools/ci/local-quality-cache.mjs', accuracyTriggerPatterns()),
   'unrelated CI helpers must not trigger accuracy');
-const keys=resultKeys();
+const keys=resultKeys({oraclePythonVersion: '3.12.13', oracleInputHash: 'a'.repeat(64)});
 assert.equal(Object.keys(keys).length,24);
 assert.equal(new Set(Object.values(keys)).size,24);
 for(const key of Object.values(keys)) assert.match(key,/^accuracy-result-v9-/);
-const oracleKeys = (version, hash) => resultKeys({digest: () => 'same', oraclePythonVersion: version, oracleInputHash: hash});
+const oracleKeys = (version, hash) => resultKeys({digest: () => 'same', oraclePythonVersion: version, oracleInputHash: hash.repeat(64)});
 assert.deepEqual(oracleKeys('3.12.13','a'), oracleKeys('3.12.13','a'));
 for (const id of Object.keys(keys)) {
   assert.notEqual(oracleKeys('3.12.13','a')[id], oracleKeys('3.12.14','a')[id]);

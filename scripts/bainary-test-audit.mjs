@@ -20,6 +20,15 @@ import { auditCallConservation } from './call-conservation.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(__filename), '..');
 
+// #10194 B-R9-009: --count=NaN used to audit one function and
+// --seed=oops silently selected seed 0. See tests/ci/build-audit.test.mjs.
+function integer(value, flag, min = 1, max = 0x7fffffff) {
+  if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max) {
+    throw new Error(`Invalid ${flag}: ${value}`);
+  }
+  return Number(value);
+}
+
 function parseArgs(argv) {
   const opts = {
     binary: null,
@@ -34,33 +43,26 @@ function parseArgs(argv) {
     workerMode: false,
     addrsFile: null,
   };
+  const fields = {
+    '--binary': 'binary', '--count': 'count', '--workers': 'workers', '--seed': 'seed',
+    '--shard': 'shard', '--json-out': 'jsonOut', '--merge': 'merge',
+    '--summary-md': 'summaryMd', '--addrs-file': 'addrsFile',
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    const next = () => argv[++i];
-    if (a.startsWith('--binary=')) opts.binary = a.slice(9);
-    else if (a === '--binary') opts.binary = next();
-    else if (a.startsWith('--count=')) opts.count = Math.max(1, Number(a.slice(8)) | 0);
-    else if (a === '--count') opts.count = Math.max(1, Number(next()) | 0);
-    else if (a.startsWith('--workers=')) opts.workers = Math.max(1, Number(a.slice(10)) | 0);
-    else if (a === '--workers') opts.workers = Math.max(1, Number(next()) | 0);
-    else if (a.startsWith('--seed=')) {
-      const v = a.slice(7);
-      opts.seed = v === 'random' ? (Date.now() >>> 0) : (Number(v) >>> 0);
-    } else if (a === '--seed') {
-      const v = next();
-      opts.seed = v === 'random' ? (Date.now() >>> 0) : (Number(v) >>> 0);
-    } else if (a.startsWith('--shard=')) opts.shard = a.slice(8);
-    else if (a === '--shard') opts.shard = next();
-    else if (a.startsWith('--json-out=')) opts.jsonOut = a.slice(11);
-    else if (a === '--json-out') opts.jsonOut = next();
-    else if (a.startsWith('--merge=')) opts.merge = a.slice(8);
-    else if (a === '--merge') opts.merge = next();
-    else if (a.startsWith('--summary-md=')) opts.summaryMd = a.slice(13);
-    else if (a === '--summary-md') opts.summaryMd = next();
-    else if (a === '--strict' || a === '--fail-on-findings') opts.strict = true;
+    if (a === '--strict' || a === '--fail-on-findings') opts.strict = true;
     else if (a === '--worker-mode') opts.workerMode = true;
-    else if (a.startsWith('--addrs-file=')) opts.addrsFile = a.slice(13);
+    else {
+      const flag = a.split('=')[0];
+      if (!Object.hasOwn(fields, flag)) throw new Error(`Unknown argument: ${a}`);
+      const value = a === flag ? argv[++i] : a.slice(flag.length + 1);
+      if (!value || value.startsWith('--')) throw new Error(`Missing value for ${flag}`);
+      if (flag === '--count' || flag === '--workers') opts[fields[flag]] = integer(value, flag);
+      else if (flag === '--seed') opts.seed = value === 'random' ? Date.now() >>> 0 : integer(value, flag, 0, 0xffffffff);
+      else opts[fields[flag]] = value;
+    }
   }
+  if (opts.shard && !/^\d+\/\d+$/.test(opts.shard)) throw new Error(`Invalid --shard format: ${opts.shard}`);
   return opts;
 }
 
@@ -110,7 +112,7 @@ function sampleFunctions(world, count, seed) {
 
 const IGNORED_NOISE_CALLEES = /objc_retain|objc_release|objc_autorelease|objc_claimAutoreleasedReturnValue|Unwind_Resume|__stack_chk_fail|___chkstk_darwin|__clang_call_terminate/i;
 
-function checkInvariants(addrHex, model, res, idaText, rawText, world) {
+export function checkInvariants(addrHex, model, res, idaText, rawText, world) {
   const findings = [];
   const insns = model?.instructions || model?.insns || [];
   const sigLine = (idaText.split('\n').find((l) => /\)\s*$/.test(l) && !/^\s*(?:extern|typedef|#|\/\*|\/\/|if\b|while\b|for\b|switch\b)/.test(l)) || '').trim();
@@ -198,22 +200,24 @@ function checkInvariants(addrHex, model, res, idaText, rawText, world) {
   }
 
   // 9. Direct call (`bl`) target disappearance (excluding known ARC/EH noise & tail-merged helpers)
-  const blTargets = new Set();
+  // #10194 B-R9-001: 13 calls to one address are one target, not
+  // grounds to suppress a missing call (tests/ci/build-audit.test.mjs).
+  const blTargets = new Map();
   for (const ins of insns) {
     const mn = String(ins.mnemonic || ins.mn || '').toLowerCase();
     if (mn !== 'bl') continue;
-    const tgt = ins.target ?? ins.branchTarget ?? null;
+    const tgt = ins.target ?? ins.branchTarget ?? ins.callTarget ?? null;
     if (tgt != null) {
       const big = BigInt(tgt);
       const sym = world.symbols?.nameAt?.(big) || '';
       if (sym && IGNORED_NOISE_CALLEES.test(sym)) continue;
-      blTargets.add({ addr: big, hex: big.toString(16).toUpperCase(), sym });
+      blTargets.set(big, { hex: big.toString(16).toUpperCase(), sym });
     }
   }
   if (blTargets.size > 0 && blTargets.size <= 30) {
     let missing = 0;
     let firstMissing = null;
-    for (const t of blTargets) {
+    for (const t of blTargets.values()) {
       const subPat = `sub_${t.hex}`;
       const symClean = t.sym ? t.sym.replace(/^_+/, '').replace(/[^A-Za-z0-9_]/g, '_') : '';
       const present = idaText.includes(subPat)
@@ -402,18 +406,83 @@ function formatSummaryMarkdown(summary, meta = {}) {
   return lines.join('\n') + '\n';
 }
 
+function writeReport(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const stage = fs.mkdtempSync(path.join(path.dirname(file), '.tmp-report-'));
+  try {
+    const temp = path.join(stage, 'report');
+    fs.writeFileSync(temp, data);
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+// #10194 B-R9-002: a worker failure or SIGINT must stop the rest and
+// wait for close before deleting their files. tests/ci/build-audit.test.mjs.
+export async function auditWorkers(binaryPath, buckets, forkWorker = fork) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-bainary-audit-'));
+  const active = new Set();
+  const stop = () => {
+    for (const worker of active) worker.kill('SIGKILL');
+  };
+  let interrupted = false;
+  const interrupt = () => { interrupted = true; stop(); };
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+  const jobs = buckets.map(async (bucket, idx) => {
+    const addrsFile = path.join(tmpDir, `addrs-${idx}.json`);
+    const outFile = path.join(tmpDir, `out-${idx}.json`);
+    fs.writeFileSync(addrsFile, JSON.stringify(bucket));
+    const child = forkWorker(__filename, [
+      '--worker-mode', `--binary=${binaryPath}`, `--addrs-file=${addrsFile}`, `--json-out=${outFile}`,
+    ], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    active.add(child);
+    await new Promise((resolve, reject) => {
+      let failure;
+      child.once('error', error => { failure = error; stop(); });
+      child.once('close', (code, signal) => {
+        active.delete(child);
+        if (failure) reject(failure);
+        else if (code !== 0) reject(new Error(`Worker ${idx} exited with ${signal ?? code}`));
+        else resolve();
+      });
+    });
+    return JSON.parse(fs.readFileSync(outFile, 'utf8'));
+  });
+  try {
+    const reports = await Promise.all(jobs);
+    if (interrupted) throw new Error('Audit interrupted');
+    return reports;
+  } finally {
+    stop();
+    await Promise.allSettled(jobs);
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
   // Merge mode (used by CI summary job)
   if (opts.merge) {
     const dir = opts.merge;
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
+    const outputs = new Set([opts.jsonOut, opts.summaryMd].filter(Boolean).map(file => path.resolve(file)));
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.json') && !outputs.has(path.resolve(dir, f))).sort();
     const reports = files.map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')));
+    for (const r of reports) {
+      if (![r?.total, r?.passed, r?.failed].every(n => Number.isSafeInteger(n) && n >= 0)
+          || r.passed + r.failed !== r.total || Object.hasOwn(r, 'maxWorkerMs')) {
+        throw new Error('Expected individual audit shard reports');
+      }
+    }
     const merged = mergeReports(reports);
+    if (!merged.total) throw new Error('No audited functions to merge');
     const md = formatSummaryMarkdown(merged, { workers: files.length });
-    if (opts.summaryMd) fs.writeFileSync(opts.summaryMd, md, 'utf8');
-    if (opts.jsonOut) fs.writeFileSync(opts.jsonOut, JSON.stringify(merged, null, 2), 'utf8');
+    if (opts.summaryMd) writeReport(opts.summaryMd, md);
+    if (opts.jsonOut) writeReport(opts.jsonOut, JSON.stringify(merged, null, 2));
     console.log(md);
     if (opts.strict && merged.failed > 0) process.exit(1);
     return;
@@ -430,7 +499,7 @@ async function main() {
   if (opts.workerMode && opts.addrsFile) {
     const addrs = JSON.parse(fs.readFileSync(opts.addrsFile, 'utf8'));
     const report = await runAuditList(binaryPath, addrs);
-    if (opts.jsonOut) fs.writeFileSync(opts.jsonOut, JSON.stringify(report), 'utf8');
+    if (opts.jsonOut) writeReport(opts.jsonOut, JSON.stringify(report));
     else process.send?.(report);
     return;
   }
@@ -440,7 +509,7 @@ async function main() {
     const [kStr, nStr] = opts.shard.split('/');
     const shardIdx = Number(kStr);
     const shardTotal = Number(nStr);
-    if (!Number.isInteger(shardIdx) || !Number.isInteger(shardTotal) || shardIdx < 0 || shardIdx >= shardTotal) {
+    if (!Number.isSafeInteger(shardIdx) || !Number.isSafeInteger(shardTotal) || shardIdx < 0 || shardIdx >= shardTotal) {
       throw new Error(`Invalid --shard format: ${opts.shard}`);
     }
     const { openBinary } = await import('../tests/harness.mjs');
@@ -448,10 +517,7 @@ async function main() {
     const allPicked = sampleFunctions(world, opts.count, opts.seed);
     const myAddrs = allPicked.filter((_, i) => i % shardTotal === shardIdx);
     const report = await runAuditList(binaryPath, myAddrs);
-    if (opts.jsonOut) {
-      fs.mkdirSync(path.dirname(opts.jsonOut), { recursive: true });
-      fs.writeFileSync(opts.jsonOut, JSON.stringify(report, null, 2), 'utf8');
-    }
+    if (opts.jsonOut) writeReport(opts.jsonOut, JSON.stringify(report, null, 2));
     console.log(`Shard ${shardIdx}/${shardTotal}: total=${report.total} pass=${report.passed} findings=${report.failed} (${(report.durationMs / 1000).toFixed(2)}s)`);
     if (opts.strict && report.failed > 0) process.exit(1);
     return;
@@ -462,43 +528,21 @@ async function main() {
   const { openBinary } = await import('../tests/harness.mjs');
   const world = await openBinary(binaryPath, { objc: false, strings: false, texts: false });
   const picked = sampleFunctions(world, opts.count, opts.seed);
-  const workerCount = Math.min(opts.workers, picked.length || 1);
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-bainary-audit-'));
-
-  try {
-    const buckets = Array.from({ length: workerCount }, () => []);
-    picked.forEach((a, i) => buckets[i % workerCount].push(a));
-
-    const reports = await Promise.all(buckets.map((bucket, idx) => new Promise((resolve, reject) => {
-      const addrsFile = path.join(tmpDir, `addrs-${idx}.json`);
-      const outFile = path.join(tmpDir, `out-${idx}.json`);
-      fs.writeFileSync(addrsFile, JSON.stringify(bucket), 'utf8');
-      const child = fork(__filename, [
-        '--worker-mode',
-        `--binary=${binaryPath}`,
-        `--addrs-file=${addrsFile}`,
-        `--json-out=${outFile}`,
-      ], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
-      child.on('exit', (code) => {
-        if (code !== 0) reject(new Error(`Worker ${idx} exited with code ${code}`));
-        else resolve(JSON.parse(fs.readFileSync(outFile, 'utf8')));
-      });
-      child.on('error', reject);
-    })));
-
-    const merged = mergeReports(reports);
-    const wallMs = Math.round(performance.now() - wallStart);
-    const md = formatSummaryMarkdown(merged, { wallMs, workers: workerCount, seed: opts.seed });
-    if (opts.summaryMd) fs.writeFileSync(opts.summaryMd, md, 'utf8');
-    if (opts.jsonOut) fs.writeFileSync(opts.jsonOut, JSON.stringify(merged, null, 2), 'utf8');
-    console.log(md);
-    if (opts.strict && merged.failed > 0) process.exit(1);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  if (!picked.length) throw new Error('No functions to audit');
+  const workerCount = Math.min(opts.workers, picked.length);
+  const buckets = Array.from({ length: workerCount }, () => []);
+  picked.forEach((a, i) => buckets[i % workerCount].push(a));
+  const reports = await auditWorkers(binaryPath, buckets);
+  const merged = mergeReports(reports);
+  const wallMs = Math.round(performance.now() - wallStart);
+  const md = formatSummaryMarkdown(merged, { wallMs, workers: workerCount, seed: opts.seed });
+  if (opts.summaryMd) writeReport(opts.summaryMd, md);
+  if (opts.jsonOut) writeReport(opts.jsonOut, JSON.stringify(merged, null, 2));
+  console.log(md);
+  if (opts.strict && merged.failed > 0) process.exit(1);
 }
 
-main().catch((err) => {
+if (import.meta.main) main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

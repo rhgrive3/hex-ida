@@ -227,6 +227,7 @@ async function loadEngines() {
   let playwright = null;
   try { playwright = await import('playwright'); } catch { playwright = null; }
   if (!playwright) {
+    if (process.env.CI) throw new Error('production DOM requires Playwright in CI');
     console.log('chatgpt-web-production-dom: skipped (playwright is not installed)');
     process.exit(0);
   }
@@ -239,6 +240,7 @@ async function loadEngines() {
     out.push([name, browser]);
   }
   if (!out.length) {
+    if (process.env.CI) throw new Error('production DOM requires a browser in CI');
     console.log('chatgpt-web-production-dom: skipped (no browser engine is installed)');
     process.exit(0);
   }

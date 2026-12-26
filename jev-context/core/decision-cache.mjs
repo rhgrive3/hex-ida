@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { acquireLock, releaseLock, DEFAULT_STALE_LOCK_MS } from "./file-lock.mjs";
 
 /**
  * Decision cache — the reason OpenJEV usage does not grow with session length.
@@ -19,69 +20,6 @@ import path from "node:path";
  */
 
 const MAX_ENTRIES = 20000;
-const DEFAULT_STALE_LOCK_MS = 30_000;
-const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
-
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return Boolean(error && error.code === "EPERM");
-  }
-}
-
-function tryReapStaleLock(lockPath, staleLockMs) {
-  try {
-    const stat = fs.statSync(lockPath);
-    const ageMs = Date.now() - stat.mtimeMs;
-    if (!Number.isFinite(ageMs) || ageMs < staleLockMs) return false;
-    let pid = null;
-    try {
-      const raw = fs.readFileSync(lockPath, "utf8").trim();
-      const match = /^(\d+)\b/.exec(raw);
-      if (match) pid = Number(match[1]);
-    } catch {
-      /* unreadable lock file past stale threshold is treated as stale */
-    }
-    if (pid != null && isProcessAlive(pid)) return false;
-    fs.unlinkSync(lockPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function acquireLock(lockPath, { timeoutMs = 3000, staleLockMs = DEFAULT_STALE_LOCK_MS } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeFileSync(fd, `${process.pid} ${Date.now()}\n`);
-      return fd;
-    } catch (error) {
-      if (!error || error.code !== "EEXIST") return null;
-      if (tryReapStaleLock(lockPath, staleLockMs)) continue;
-      if (Date.now() >= deadline) return null;
-      // Fail-open backoff: wait up to 10ms or remaining time.
-      Atomics.wait(LOCK_SLEEP, 0, 0, Math.min(10, Math.max(1, deadline - Date.now())));
-    }
-  }
-}
-
-function releaseLock(lockPath, fd) {
-  try {
-    if (fd != null) fs.closeSync(fd);
-  } catch {
-    /* ignore */
-  }
-  try {
-    fs.unlinkSync(lockPath);
-  } catch {
-    /* ignore */
-  }
-}
 
 export function createDecisionCache(options = {}) {
   const filePath = options.path;
@@ -305,24 +243,29 @@ export function createDecisionCache(options = {}) {
   }
 
   function clear() {
-    load();
-    const removed = entries.size;
-    entries = new Map();
-    dirtyKeys.clear();
-    const lockPath = filePath ? `${filePath}.lock` : null;
+    // #10194 CLI-R2-007 (tests/audit-track-r2-06-jev-context.test.mjs):
+    // clear must wait for a concurrent save, never unlink its live lock.
+    const lockPath = filePath && `${filePath}.lock`;
+    let lock;
     try {
-      if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      if (filePath) {
+        fs.mkdirSync(path.dirname(filePath), { recursive:true });
+        lock = acquireLock(lockPath, { timeoutMs:lockTimeoutMs });
+        if (lock == null) return { cleared:false, removed:0 };
+      }
+      load();
+      const removed = entries.size;
+      if (filePath) fs.rmSync(filePath, { force:true });
+      entries.clear();
+      dirtyKeys.clear();
+      lastFileSig = { exists:false };
+      loaded = true;
+      return { cleared:true, removed };
     } catch {
-      /* ignore */
+      return { cleared:false, removed:0 };
+    } finally {
+      releaseLock(lockPath, lock);
     }
-    try {
-      if (lockPath && fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
-    } catch {
-      /* ignore */
-    }
-    lastFileSig = { exists: false };
-    loaded = true;
-    return { removed };
   }
 
   function summary() {

@@ -391,3 +391,25 @@ test('phase8 metric workers default to 1 under the pool unless already set', asy
     if (saved === undefined) delete process.env.HEX_PHASE8_METRIC_WORKERS; else process.env.HEX_PHASE8_METRIC_WORKERS = saved;
   }
 });
+
+test('native timeout permits the compiler owner to clean up before hard kill', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const root = tmpDir('native-timeout');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'scripts'));
+  fs.writeFileSync(path.join(root, 'scripts/run-cpp-native-tests.mjs'), `
+    import fs from 'node:fs';
+    process.once('SIGTERM', () => {
+      fs.writeFileSync('cleaned', 'yes');
+      process.exit(0);
+    });
+    setInterval(() => {}, 100);
+  `);
+  const registries = [{ file: 'r.json', owner: 'FIX',
+    tests: [nt('native.cpp', { runner: 'cpp-native', timeoutMs: 1500 })] }];
+  const res = await runRegistry({ repoRoot: root, lane: 'pr-fast', registries, jobs: 1 });
+  assert.equal(res.details[0].status, 'failed');
+  assert.match(res.details[0].reason, /^timeout/);
+  assert.equal(fs.readFileSync(path.join(root, 'cleaned'), 'utf8'), 'yes');
+});

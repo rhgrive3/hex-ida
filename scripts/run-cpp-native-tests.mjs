@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { signalOwnedProcessTree } from './run-quiet-command.mjs';
 import { compilerCommand } from '../tools/ci/compiler-cache.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -38,18 +39,17 @@ function parseArgs(argv) {
   let timeoutMs = 60_000;
   let sanitize = false;
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--filter' && argv[i + 1]) {
-      filter = argv[++i];
-    } else if (arg === '--jobs' && argv[i + 1]) {
-      const n = Number.parseInt(argv[++i], 10);
-      if (Number.isFinite(n) && n >= 1) jobs = n;
-    } else if (arg === '--timeout-ms' && argv[i + 1]) {
-      const n = Number.parseInt(argv[++i], 10);
-      if (Number.isFinite(n) && n >= 1000) timeoutMs = n;
-    } else if (arg === '--sanitize') {
-      sanitize = true;
-    }
+    const [flag, inline] = argv[i].split(/=(.*)/s);
+    if (flag === '--sanitize' && inline == null) { sanitize = true; continue; }
+    if (!['--jobs','--timeout-ms','--filter'].includes(flag)) throw Error(`Unknown option: ${flag}`);
+    const value = inline ?? argv[++i];
+    if (!value || value.startsWith('--')) throw Error(`Missing value for ${flag}`);
+    if (flag === '--filter') { filter = value; continue; }
+    const n = Number(value);
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < (flag === '--jobs' ? 1 : 1000) || n > 2147483647)
+      throw Error(`Invalid value for ${flag}: ${value}`);
+    if (flag === '--jobs') jobs = n;
+    else timeoutMs = n;
   }
   return { filter, jobs, timeoutMs, sanitize };
 }
@@ -114,14 +114,23 @@ function cleanupWorkDir(work) {
   }
 }
 
+// CLI-02 / B-R8-004: a compiler may itself launch a linker. The
+// workspace remains in use until all active children close.
+const active = new Set();
+let interrupted = null;
+
 function execAsync(cmd, args, opts = {}) {
   return new Promise((resolve) => {
+    if (interrupted) throw new Error(`Interrupted by ${interrupted}`);
     const started = Date.now();
     const child = spawn(cmd, args, {
       cwd: opts.cwd ?? ROOT,
       env: opts.env ?? process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
+    active.add(child);
+    child.once('close', () => active.delete(child));
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -135,7 +144,7 @@ function execAsync(cmd, args, opts = {}) {
     if (opts.timeoutMs) {
       timer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGKILL');
+        signalOwnedProcessTree(child, 'SIGKILL');
       }, opts.timeoutMs);
     }
 
@@ -178,7 +187,10 @@ async function mapPool(items, concurrency, fn) {
     }
   }
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker());
-  await Promise.all(workers);
+  const settled = await Promise.allSettled(workers);
+  const failed = settled.find(item => item.status === 'rejected');
+  if (failed) throw failed.reason;
+  if (interrupted) throw new Error(`Interrupted by ${interrupted}`);
   return results;
 }
 
@@ -237,11 +249,11 @@ async function main() {
 
   const work = createWorkDir();
   const onSignal = (sig) => {
-    cleanupWorkDir(work);
-    process.exit(sig === 'SIGINT' ? 130 : 143);
+    interrupted ??= sig;
+    for (const child of active) signalOwnedProcessTree(child, 'SIGKILL');
   };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
   try {
     console.log(`[cpp-native] Compiler: ${cxx}${sanitize ? ' (ASan+UBSan)' : ''} | Jobs: ${jobs} | Library units: ${libSources.length} | Tests: ${selectedTests.length}`);
@@ -325,7 +337,7 @@ async function main() {
         for (const header of ['MicrosoftDemangle.h', 'MicrosoftDemangleNodes.h']) {
           const vendoredHeader = path.join(ROOT, 'third_party', 'llvm-demangle', header);
           fs.writeFileSync(path.join(msvcHeaders, 'llvm', 'Demangle', header),
-            `#include "${vendoredHeader}"\n`);
+            `#include "${vendoredHeader.replaceAll('\\', '/')}"\n`);
         }
         for (const [unit, flags] of [
           ['llvm_demangle_wasm.cpp', [`-I${llvmHeaders}`, '-DHEX_HAS_MSVC_DEMANGLE=1']],
@@ -449,5 +461,5 @@ async function main() {
 
 main().catch((err) => {
   console.error('[cpp-native] Fatal error:', err?.message ?? err);
-  process.exit(1);
+  process.exitCode = interrupted === 'SIGINT' ? 130 : interrupted ? 143 : 1;
 });

@@ -124,7 +124,8 @@ function setMode(mode) {
 function clearCache() {
   const config = resolveConfig();
   const cache = createDecisionCache({ path: config.cachePath, policyVersion: config.policyVersion });
-  const { removed } = cache.clear();
+  const { cleared, removed } = cache.clear();
+  if (!cleared) throw new Error("decision cache could not be cleared");
   process.stdout.write(`decision cache cleared (${formatNumber(removed)} entries removed)\n`);
   const elisions = clearElisions({ path: config.elisionPath });
   process.stdout.write(
@@ -139,7 +140,7 @@ function resetMetrics() {
   const config = resolveConfig();
   const metrics = createMetrics({ path: config.metricsPath });
   metrics.reset();
-  metrics.save();
+  if (!metrics.save().saved) throw new Error("metrics could not be reset");
   process.stdout.write("metrics reset\n");
   return 0;
 }

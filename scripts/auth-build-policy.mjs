@@ -48,8 +48,9 @@ function provenanceForInput(provenance, rawPath, repoRoot, { caseInsensitive = f
   return record;
 }
 
-function effectiveStandardInputPath(inputPath, repoRoot, { realpathSync = fs.realpathSync, platform = process.platform } = {}) {
-  if (platform !== process.platform && realpathSync === fs.realpathSync) return null;
+function effectiveStandardInputPath(inputPath, repoRoot, { realpathSync = fs.realpathSync } = {}) {
+  // #10194 CLI-R10-003 (tests/ci/build-audit.test.mjs): a simulated win32
+  // policy on POSIX must still resolve an alias to a forbidden input.
   const candidate = path.isAbsolute(inputPath) ? inputPath : path.resolve(repoRoot, inputPath);
   try {
     const realRoot = realpathSync(repoRoot);
@@ -78,7 +79,7 @@ export function assertStandardGraph(metafile, label, options = {}) {
     }
     const provenance = provenanceForInput(options?.provenance, inputPath, repoRoot, { caseInsensitive });
     const effective = provenance?.effectivePath
-      ?? effectiveStandardInputPath(inputPath, repoRoot, { realpathSync: resolver, platform });
+      ?? effectiveStandardInputPath(inputPath, repoRoot, { realpathSync: resolver });
     if (effective && isForbiddenStandardInput(effective, { caseInsensitive })) {
       forbidden.push(`${inputPath} -> ${effective}`);
     }
@@ -99,11 +100,13 @@ export function assertPrivilegedGraph(metafile, kind, options = {}) {
     rawPath,
     normalized: normalizeInputPath(rawPath, repoRoot, { caseInsensitive }),
   }));
-  const inputSet = new Set(normalizedInputs.map(({ normalized }) => normalized));
   const required = kind === 'parent'
     ? ['js/userscript/dev/parent-worker-runtime.js', 'js/userscript/dev/parent-rpc.js', 'js/userscript/dev/bootstrap-host.js']
     : ['js/ai/dev/supervisor/dev-supervisor-v0.js', 'js/ai/dev/ui/settings.js', 'js/ai/dev/ui/engine-router.js', 'js/ai/dev/ui/controls.js'];
   const policyPath = (value) => caseInsensitive ? String(value).toLowerCase() : String(value);
+  // #10194 B-R2-003: JS/... on Windows must use the same identity for
+  // membership and anchor checks. See tests/ci/build-audit.test.mjs.
+  const inputSet = new Set(normalizedInputs.map(({ normalized }) => policyPath(normalized)));
   const requiredByPolicyPath = new Map(required.map((requiredPath) => [policyPath(requiredPath), requiredPath]));
   const realpathSync = options?.realpathSync ?? fs.realpathSync;
   let realRoot;
@@ -114,7 +117,7 @@ export function assertPrivilegedGraph(metafile, kind, options = {}) {
   }
 
   for (const requiredPath of required) {
-    if (!inputSet.has(requiredPath)) throw new Error(`${kind} bundle omits ${requiredPath}`);
+    if (!inputSet.has(policyPath(requiredPath))) throw new Error(`${kind} bundle omits ${requiredPath}`);
   }
 
   // The metafile is the provenance boundary for the whole privileged bundle,

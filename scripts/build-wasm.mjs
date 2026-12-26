@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { compilerCommand } from '../tools/ci/compiler-cache.mjs';
 import { createWasmInventory, prepareWasmOutputs } from '../tools/ci/wasm-inventory.mjs';
@@ -1035,7 +1035,7 @@ function verifyFrozenToolchainVersions() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main) {
   verifyFrozenToolchainVersions();
 
   const tmpDir = path.join(ROOT, '.wasm-build-tmp');
@@ -1043,10 +1043,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   if(inventoryPath){
     if(!path.isAbsolute(inventoryPath))throw Error('inventory path must be absolute');
     if(fs.existsSync(inventoryPath))throw Error('inventory output already exists');
-    prepareWasmOutputs(ROOT);
   }
-  fs.mkdirSync(tmpDir, { recursive: true });
+  // #10194 CLI-R10-001: lock before clearing shared outputs. An overlapping
+  // build cannot remove the owner's scratch files (tests/ci/build-audit.test.mjs).
+  fs.mkdirSync(tmpDir);
   try {
+    if (inventoryPath) prepareWasmOutputs(ROOT);
     const built=[];
     for (const target of LEGACY_C_TARGETS) {
       if(buildLegacyCTarget(target, tmpDir))built.push(target.name);

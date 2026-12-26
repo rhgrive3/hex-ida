@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 import http from "node:http";
 import https from "node:https";
 import { Readable } from "node:stream";
@@ -357,7 +359,7 @@ export function createPruningProxy(options = {}) {
     if (pipeline.cache && typeof pipeline.cache.save === "function") {
       cacheResult = pipeline.cache.save({ maxWaitMs: proxyLockWaitMs });
       if (pipeline.metrics && typeof pipeline.metrics.save === "function") {
-        pipeline.metrics.save();
+        pipeline.metrics.save({ maxWaitMs:proxyLockWaitMs });
       }
     } else {
       cacheResult = pipeline.saveState();
@@ -581,7 +583,13 @@ export function createPruningProxy(options = {}) {
     upstreamRequest.end(outgoingBody);
   }
 
-  function listen({ host = process.env.JEV_PROXY_HOST || "127.0.0.1", port = Number(process.env.JEV_PROXY_PORT || 8787) } = {}) {
+  async function listen({ host = process.env.JEV_PROXY_HOST || "127.0.0.1", port = process.env.JEV_PROXY_PORT || 8787 } = {}) {
+    // #10194 CLI-R2-006 (tests/audit-track-r2-06-jev-context.test.mjs):
+    // reject 65536 before listen, but keep port 0 for ephemeral sockets.
+    if (typeof port === "string" && /^\d+$/.test(port)) port = Number(port);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new RangeError("JEV_PROXY_PORT must be an integer between 0 and 65535");
+    }
     const server = http.createServer((req, res) => {
       handle(req, res).catch(() => {
         if (!res.headersSent) {
@@ -629,7 +637,10 @@ function lastUserText(body) {
 }
 
 /** Entry point when executed directly: `node jev-context/proxy/server.mjs`. */
-if (import.meta.url === `file://${process.argv[1]}`) {
+// #10194 CLI-R2-006: a symlink into "jev proxy #" must still listen.
+// import.meta.main is unavailable on older supported Node releases.
+if (import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1])
+    && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href)) {
   const { listen } = createPruningProxy();
   listen().then((server) => {
     const address = server.address();
@@ -638,6 +649,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         createPipeline().config.mode
       })\n`,
     );
+  }).catch((error) => {
+    process.stderr.write(`jev-prune proxy failed: ${error.message}\n`);
+    process.exitCode = 1;
   });
 }
 

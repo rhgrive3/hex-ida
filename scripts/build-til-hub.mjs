@@ -7,6 +7,7 @@
  * Spec: hex_ida_beyond_ida_design.md §3.1, §10.1, §18.1
  */
 
+import { replaceBuildOutputs } from './build-output.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -714,6 +715,26 @@ export async function buildTilHub({
   searchDirs = undefined,
 } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
+  // #10194 B-R7-006/007: a late compilation failure must not leave a new
+  // core pack beside an old manifest (tests/ci/build-audit.test.mjs).
+  const stage = fs.mkdtempSync(path.join(outDir, '.tmp-til-'));
+  try {
+    const manifest = await compileHub(stage, quiet, includeSystemHeaders, searchDirs);
+    const files = fs.readdirSync(stage).map(file => path.join(outDir, file));
+    for (const file of files) {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (stat && !stat.isFile()) throw new Error(`Refusing non-file TIL output: ${file}`);
+    }
+    await replaceBuildOutputs(files, () => {
+      for (const file of files) fs.renameSync(path.join(stage, path.basename(file)), file);
+    });
+    return manifest;
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+async function compileHub(outDir, quiet, includeSystemHeaders, searchDirs) {
 
   const manifestPacks = [];
 
@@ -996,13 +1017,25 @@ export async function buildTilHub({
 }
 
 // Run directly if invoked from CLI
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (isDirectRun) {
-  const outArgIdx = process.argv.indexOf('--out');
-  const outDir = outArgIdx !== -1 && process.argv[outArgIdx + 1]
-    ? path.resolve(process.argv[outArgIdx + 1])
-    : DEFAULT_OUT_DIR;
-  const includeSystemHeaders = process.argv.includes('--include-system-headers');
+if (import.meta.main) {
+  let outDir = DEFAULT_OUT_DIR;
+  let includeSystemHeaders = false;
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--include-system-headers') includeSystemHeaders = true;
+    else if (arg === '--out' || arg.startsWith('--out=')) {
+      const value = arg === '--out' ? args[++i] : arg.slice(6);
+      if (!value?.trim() || value.startsWith('--')) {
+        console.error('--out requires a directory');
+        process.exit(2);
+      }
+      outDir = path.resolve(value);
+    } else {
+      console.error(`Unknown argument: ${arg}`);
+      process.exit(2);
+    }
+  }
   buildTilHub({ outDir, includeSystemHeaders }).catch((err) => {
     console.error('[build-til-hub] Failed:', err);
     process.exit(1);

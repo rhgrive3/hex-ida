@@ -276,11 +276,6 @@ export function classifyWriteTimeItem(item, context = {}) {
   // count of one means this is its first appearance, not a repeat.
   flags.duplicate = ((context.countsByDigest && context.countsByDigest.get(item.digest)) || 0) > 1;
 
-  // Lossless: an identical item already sits in the session before this one.
-  if (flags.duplicate) {
-    return { action: "drop", reason: "byte-identical duplicate of an earlier result", flags };
-  }
-
   if (flags.unresolvedFailure) {
     return { action: "keep", reason: "unresolved failure still relevant", flags };
   }
@@ -293,6 +288,13 @@ export function classifyWriteTimeItem(item, context = {}) {
   if (!groupDroppable) {
     return { action: "keep", reason: `fresh ${group} output is current state`, flags };
   }
+  // #10194 CLI-R3-006 (tests/audit-track-r2-06-jev-context.test.mjs):
+  // even a repeated "Error: unresolved" or user constraint must survive.
+  // Lossless: an identical item already sits in the session before this one.
+  if (flags.duplicate) {
+    return { action: "drop", reason: "byte-identical duplicate of an earlier result", flags };
+  }
+
   if (flags.verbose) {
     return { action: "ask", reason: "verbose progress output whose summary is elsewhere", flags };
   }

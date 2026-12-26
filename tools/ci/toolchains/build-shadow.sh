@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Reproducible snapshot-pinned toolchain image builder and offline smoke tester.
 set -euo pipefail
+(( $# >= 2 && $# <= 3 )) || { echo 'Usage: build-shadow.sh OUT SNAPSHOT [TAG]' >&2; exit 2; }
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 out="$(realpath "$1")"
 snapshot="$2"
@@ -31,7 +32,10 @@ if ! docker build --progress=plain --platform linux/amd64 --pull=false \
   --build-arg "PACKAGE_LOCK=$lock" --build-arg "PACKAGE_CLOSURE_SHA256=$closure" \
   --build-arg "APT_CA_SHA256=$ca" \
   -f "$context/tools/ci/toolchains/Dockerfile" -t "$tag" "$context" 2>&1 | tee "$build_log"; then
-  if grep -Eq '^(#[0-9]+ [0-9.]+ )?HEX_SNAPSHOT_RETRYABLE$' "$build_log"; then exit 75; fi
+  # #10194 B-R6-002: allow BuildKit's '#12 3.45s' and ANSI decoration,
+  # never a marker embedded in another error (tests/ci/build-audit.test.mjs).
+  if sed -E $'s/\x1b\\[[0-9;]*m//g' "$build_log" |
+    grep -E '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +)?(#[0-9]+ +[0-9]+([.][0-9]+)?s? +)?HEX_SNAPSHOT_RETRYABLE[[:space:]]*$' >/dev/null; then exit 75; fi
   exit 1
 fi
 docker run --rm --network none "$tag" /bin/bash -euc '

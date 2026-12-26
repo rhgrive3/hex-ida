@@ -47,7 +47,9 @@ export async function resolveRepositorySource(path, {
   if (!pathIsWithin(realRoot, realSource)) {
     throw new Error(`${sourceLabel} escapes repository: ${normalized}`);
   }
-  const sourceStat = await statImpl(realSource);
+  // #10194: use exact inode values like statHandle. Overlay filesystems can
+  // exceed 2^53 (tests/ci/build-audit.test.mjs).
+  const sourceStat = await statImpl(realSource, { bigint: true });
   if (!sourceStat.isFile()) throw new Error(`${sourceLabel} is not a regular file: ${normalized}`);
   return { normalized, realSource, sourceStat };
 }

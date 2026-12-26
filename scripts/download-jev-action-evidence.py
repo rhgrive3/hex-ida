@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import zipfile
+import tempfile
 
 
 def artifact_destination(root, run_id, artifact_id):
@@ -42,9 +43,10 @@ def validate_archive(archive, destination):
 
 
 def atomic_json(path, value):
-    pending = path.with_name(path.name + '.pending')
-    pending.write_text(json.dumps(value, indent=2) + '\n')
-    os.replace(pending, path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp) / 'pending'
+        pending.write_text(json.dumps(value, indent=2) + '\n')
+        os.replace(pending, path)
 
 
 def main(run_id, root):
@@ -73,21 +75,31 @@ def main(run_id, root):
                     or receipt.get('zipSha256') != hashlib.sha256(archive_file.read_bytes()).hexdigest():
                 raise ValueError('prior artifact receipt does not bind downloaded bytes')
             continue
-        pending_archive = archive_file.with_name(archive_file.name + '.pending')
-        with pending_archive.open('wb') as output:
-            subprocess.run(['gh', 'api', '--allow-escape-sequences',
-                            f'repos/rhgrive3/actions/actions/artifacts/{artifact_id}/zip'],
-                           stdout=output, check=True)
+        # CLI-R6-001: reserve the ID before download and remove only our own
+        # staging area on failure. No partial extraction can block a retry.
         pending_destination = destination.with_name(destination.name + '.pending')
         pending_destination.mkdir(exist_ok=False)
-        with zipfile.ZipFile(pending_archive) as archive:
-            validate_archive(archive, pending_destination)
-            archive.extractall(pending_destination)
-        atomic_json(pending_destination / 'download-receipt.json', {
-            'runId': run_id, 'artifact': artifact,
-            'zipSha256': hashlib.sha256(pending_archive.read_bytes()).hexdigest()})
-        os.replace(pending_archive, archive_file)
-        os.replace(pending_destination, destination)
+        try:
+            if destination.exists():
+                raise ValueError('another writer published this artifact')
+            with tempfile.TemporaryDirectory(dir=pending_destination) as tmp:
+                pending_archive = Path(tmp) / 'evidence.zip'
+                extraction = Path(tmp) / 'contents'
+                extraction.mkdir()
+                with pending_archive.open('wb') as output:
+                    subprocess.run(['gh', 'api', '--allow-escape-sequences',
+                                    f'repos/rhgrive3/actions/actions/artifacts/{artifact_id}/zip'],
+                                   stdout=output, check=True)
+                with zipfile.ZipFile(pending_archive) as archive:
+                    validate_archive(archive, extraction)
+                    archive.extractall(extraction)
+                atomic_json(extraction / 'download-receipt.json', {
+                    'runId': run_id, 'artifact': artifact,
+                    'zipSha256': hashlib.sha256(pending_archive.read_bytes()).hexdigest()})
+                os.replace(pending_archive, archive_file)
+                os.replace(extraction, destination)
+        finally:
+            pending_destination.rmdir()
         print(artifact_id, artifact['name'], flush=True)
 
 

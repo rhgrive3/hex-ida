@@ -201,8 +201,7 @@
   ],
   "forbiddenPaths": [
     "js/binary/**",
-    "js/architecture/**",
-    "main"
+    "js/architecture/**"
   ],
   "generatedWriteOwners": [
     "p12-integration"

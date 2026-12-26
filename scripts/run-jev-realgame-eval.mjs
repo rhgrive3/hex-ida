@@ -12,8 +12,8 @@ import { performance } from 'node:perf_hooks';
 import { structuralMatch } from './jev-realgame-final-contract.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const REPORT_DIR = path.resolve(process.env.HEX_JEV_HOLDOUT_DIR
-  ?? path.join(ROOT, 'reports/investigations/jev-real-game-freeform-holdout'));
+export const REPORT_DIR = path.resolve(process.env.HEX_JEV_HOLDOUT_DIR
+  || path.join(ROOT, 'reports/investigations/jev-real-game-freeform-holdout'));
 
 const sha256 = (x) => createHash('sha256').update(x).digest('hex');
 
@@ -213,9 +213,12 @@ export function isGoldMatch(cand, gold) {
   if (cand.source === 'cxx' || Array.isArray(gold.identities)) return structuralMatch(cand, gold);
   const candClass = cand.className ?? cand.class ?? cand.key?.split('#')?.[0];
   const candField = cand.fieldName ?? cand.field?.name ?? cand.name ?? cand.key?.split('#')?.[2];
+  // #10194 B-R9-005: two absent labels cannot establish a match, including
+  // through alternatives (tests/ci/build-audit.test.mjs).
+  if (![candClass, candField].every(value => typeof value === 'string' && value.trim())) return false;
   if (candClass === gold.class && candField === gold.field) return true;
   if (Array.isArray(gold.alternatives)) {
-    return gold.alternatives.some((alt) => alt.class === candClass && alt.field === candField);
+    return gold.alternatives.some((alt) => alt?.class === candClass && alt.field === candField);
   }
   return false;
 }
@@ -358,7 +361,7 @@ async function main() {
   console.log(JSON.stringify(summary, null, 2));
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+if (import.meta.main) {
   main().catch((err) => {
     console.error('Fatal error:', err);
     process.exit(1);
