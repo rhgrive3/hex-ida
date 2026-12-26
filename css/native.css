@@ -449,3 +449,4 @@ html.ai-docked .nt-inspector { display: none !important; }
   html.ai-docked .ui-product-chrome .nt-title { flex-basis: 150px; }
   html.ai-docked .ui-product-chrome .ui-command-center { flex: 0 0 150px; margin-left: auto; }
 }
+@media (max-width: 919px) { .ui-product-chrome > .ui-chrome-forward:not(:disabled) { display: grid; place-items: center; } }
