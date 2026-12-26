@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 import { demangleSymbol, demangleSymbolJsFallback, detectMangleKind, DEMANGLE_KIND } from '../js/analysis/types/core/symbol-demangler.js';
@@ -380,21 +381,30 @@ async function main(tilDir, sigDir) {
   if (failed > 0) process.exitCode = 1;
 }
 
-// #10186: a clean checkout has no ignored dist/ packs. Build only absent
-// hubs with their production generators. Exercise the same on-disk checks
-// for existing hubs, including malformed or incomplete published contents.
+// #10186, pr-full job 160389349501: v6-oss-rizin-sigdb creates the
+// directory before writing its packs and manifest. Give a concurrent
+// producer time to finish. Never replace a broken published hub.
+async function existingHub(dir) {
+  if (!fs.existsSync(dir)) return false;
+  const manifest = path.join(dir, 'manifest.json');
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(manifest) && Date.now() < deadline) await delay(50);
+  assert.ok(fs.existsSync(manifest), `Missing hub manifest: ${manifest}`);
+  return true;
+}
+
+// A clean checkout has no ignored dist/ packs. Build missing hubs in
+// isolation and run the same on-disk checks against both paths.
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ios-hubs-'));
 try {
   let tilDir = path.join(ROOT, 'dist/til-hub');
   let sigDir = path.join(ROOT, 'dist/hexsig-hub');
-  // Snapshot both paths before yielding to concurrent pack builders.
-  const buildTil = !fs.existsSync(tilDir);
-  const buildSig = !fs.existsSync(sigDir);
-  if (buildTil) {
+  const [hasTil, hasSig] = await Promise.all([existingHub(tilDir), existingHub(sigDir)]);
+  if (!hasTil) {
     tilDir = path.join(scratch, 'til-hub');
     await buildTilHub({ outDir: tilDir, quiet: true });
   }
-  if (buildSig) {
+  if (!hasSig) {
     sigDir = path.join(scratch, 'hexsig-hub');
     runImportRizinSigdb({ outDir: sigDir, quiet: true });
   }
