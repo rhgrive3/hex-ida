@@ -187,7 +187,7 @@ async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, 
 
       const rel = Words.pcRelTarget(w, pc);
       if (rel) {
-        if (rel.reg < 31) provenance.note(rel.reg, rel.value, index);
+        if (rel.reg < 31) provenance.note(rel.reg, rel.value, index, !rel.page);
         if (!rel.page && rel.value === want && pushHit(byteOff, pc, 'address')) break;
         continue;
       }

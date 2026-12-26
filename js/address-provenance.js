@@ -32,11 +32,13 @@
     const pageOf = new Array(32).fill(null);
     const pageAt = new Array(32).fill(-1);
     // Entry fallback can supply the first linear memory access. Only a
-    // completed address (marked by ADD) may also supply pointer arithmetic.
+    // completed address (ADR or ADD) may also supply pointer arithmetic.
     const MATERIALIZED = 1, DERIVED = 2;
     const addressFlags = new Uint8Array(32);
     // Keep the LDR/CMP history across streaming read blocks.
-    let twoWordsBack = 0, previousWord = 0, currentWord = 0;
+    const history = new Uint32Array(8);
+    let cursor = 0, currentWord = 0;
+    const prior = distance => history[(cursor - distance) & 7];
     const entryFallbackOf = new Array(32).fill(null);
     const entryFallbackAt = new Array(32).fill(-1);
     // Only consulted for live, non-derived fallback values.
@@ -155,14 +157,14 @@
       invalidate(reg);
     }
 
-    function note(reg, value, index) {
+    function note(reg, value, index, materialized = false) {
       const r = reg, at = index;
       if (!Number.isInteger(r) || r < 0 || r >= 32 || !Number.isSafeInteger(at) || at < 0) return;
       const v = asBigInt(value);
       if (v == null) { kill(r); return; }
       entryFallbackOf[r] = null;
       entryFallbackAt[r] = -1;
-      addressFlags[r] = 0;
+      addressFlags[r] = materialized ? MATERIALIZED : 0;
       pageOf[r] = v;
       pageAt[r] = at;
     }
@@ -187,15 +189,19 @@
       // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1]
       // uses prfop and must not assign a GP destination.
       const add = !pair.load && !pair.store && !pair.prefetch;
+      // #10205 (scan-parallel-equivalence.test.mjs): ADRP; ADD; loop:
+      // PRFM [X10] sees the adjacent original pointer, never a derived step.
+      const initialPrefetch = pair.prefetch && addressFlags[rn] === MATERIALIZED &&
+        entryFallbackAt[rn] === index - 1;
       const source = base(rn, index, {
-        allowEntryFallback: pair.load || pair.store || (add && rn < 31 && rd < 31 && (addressFlags[rn] & MATERIALIZED)),
+        allowEntryFallback: pair.load || pair.store || initialPrefetch ||
+          (add && rn < 31 && rd < 31 && (addressFlags[rn] & MATERIALIZED)),
       });
       if (source == null) return null;
       const full = BigInt.asUintN(64, source + pair.imm);
       if (add) {
         if (pageOf[rn] != null) {
-          note(rd, full, index);
-          addressFlags[rd] = MATERIALIZED;
+          note(rd, full, index, true);
         } else {
           // #6225: a derived value remains fallback-only, with the original
           // window even for a self-ADD. Capture its birth before killing rd.
@@ -238,8 +244,8 @@
     }
 
     function enter(pcValue, word) {
-      twoWordsBack = previousWord;
-      previousWord = currentWord;
+      history[cursor] = currentWord;
+      cursor = (cursor + 1) & 7;
       currentWord = word;
       const pc = asBigInt(pcValue);
       if (pc == null) return false;
@@ -269,8 +275,8 @@
             continue;
           }
           // #10205 (scan-parallel-equivalence.test.mjs): even an adjacent
-          // ADRP+ADD must expire on a counted loop exit. Preserve #6225's
-          // adjacent exact base only when it was not produced by an ADD.
+          // ADR or ADRP+ADD must expire on a counted loop exit. Preserve
+          // #6225's adjacent exact base exception for bare pages.
           if (!(addressFlags[r] & MATERIALIZED) && scanIndex != null &&
               pageOf[r] != null && pageAt[r] === scanIndex - 1) continue;
           if (Number.isInteger(r) && r >= 0 && r < 32 && pageOf[r] != null) {
@@ -301,14 +307,40 @@
          ((word & 0x3fe00c00) === 0x38400400 && ((word >>> 5) & 31) !== reg));
     }
 
+    // #10205 (scan-parallel-equivalence.test.mjs): MOV W11,#256;
+    // LDRB W12,[X9]; CMP W11,W12; B.NE always skips the following ADD.
+    // Look back at most six instructions before the load. Each MOVK
+    // supersedes one halfword. CMP W only observes the low 32 bits.
+    function exceedsLoadRange(load, reg) {
+      const size = load >>> 30;
+      if (size >= 2 || ((load & 0x3fe00c00) === 0x38400400 && ((load >>> 5) & 31) === reg)) return false;
+      let outside = size === 0 ? 0xffffff00 : 0xffff0000;
+      for (let distance = 3; distance <= 8 && outside; distance++) {
+        const w = prior(distance);
+        if (w === 0xd503201f) continue;
+        const op = (w >>> 29) & 3, half = (w >>> 21) & 3;
+        if ((w & 0x1f800000) !== 0x12800000 || (w & 31) !== reg ||
+            op === 1 || (half >= 2 && !(w >>> 31))) break;
+        const shift = half * 16;
+        const value = half < 2 ? ((w >>> 5) & 0xffff) << shift : 0;
+        if (op !== 3) return !!((op === 0 ? ~value : value) & outside); // MOVN/MOVZ
+        if (value & outside) return true;
+        if (half < 2) outside &= ~(0xffff << shift);
+      }
+      return false;
+    }
+
     // #10205 (scan-parallel-equivalence.test.mjs): MOV W11,#3 followed
     // by TBNZ W11,#0,skip bypasses the ADD. Only keep arithmetic across
     // a forward B.EQ/B.NE if an unshifted CMP of distinct W registers
     // tests a fresh load, e.g. LDRB W12,[X9]; CMP W11,W12; B.NE.
     function comparesLoadedWord(branch) {
+      const previousWord = prior(1), load = prior(2);
       if ((branch & 0xff00001e) !== 0x54000000 || (previousWord & 0xffe0fc1f) !== 0x6b00001f) return false;
       const rn = (previousWord >>> 5) & 31, rm = (previousWord >>> 16) & 31;
-      return rn !== rm && rn !== 31 && rm !== 31 && (loadsGp(twoWordsBack, rn) || loadsGp(twoWordsBack, rm));
+      if (rn === rm || rn === 31 || rm === 31 || !(loadsGp(load, rn) || loadsGp(load, rm))) return false;
+      const other = (load & 31) === rn ? rm : rn;
+      return (branch & 1) === 0 || !exceedsLoadRange(load, other);
     }
 
     function control(word, pcValue, kind) {
@@ -323,7 +355,7 @@
       }
       if (kind === K.CONDBR) {
         const target = words.condBranchTarget(word, pc);
-        const rt = word & 31;
+        const rt = word & 31, previousWord = prior(1);
         const compareBranch = (word & 0x7e000000) === 0x34000000;
         const testsLoad = compareBranch && loadsGp(previousWord, rt);
         // REG-LOOP-FIRST-ADD (tests/scan-parallel-equivalence.test.mjs):

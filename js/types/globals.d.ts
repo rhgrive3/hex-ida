@@ -175,7 +175,7 @@ interface HexAddressProvenanceGlobal {
     entryKills?: Iterable<readonly [bigint | number, Iterable<number>]> | null;
   }): {
     enter(pc: bigint, word?: number): boolean;
-    note(reg: number, value: bigint, index: number): void;
+    note(reg: number, value: bigint, index: number, materialized?: boolean): void;
     base(reg: number, index: number, options?: { allowEntryFallback?: boolean }): bigint | null;
     resolvePair(pair: NonNullable<ReturnType<HexWordsGlobal['pairedOffset']>>, index: number): bigint | null;
     kill(reg: number): void;

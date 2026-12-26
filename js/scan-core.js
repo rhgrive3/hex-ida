@@ -958,7 +958,7 @@
           if (rel) {
             // ADR/ADRP XZR discard the write and leave SP untouched.
             if (rel.reg === 31) continue;
-            provenance.note(rel.reg, rel.value, index);
+            provenance.note(rel.reg, rel.value, index, !rel.page);
             if (!rel.page) addRef(pc, rel.value, 0);
             if (budgetCapped) break;
             continue;

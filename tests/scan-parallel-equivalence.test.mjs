@@ -800,7 +800,7 @@ test('REG-LOOP-FIRST-ADD: retain first-visit ADD and LDRB without losing the bac
     ['replaced by ADRP', materialize, start, encBcond, prefix, page + 1n],
     ['lane overwrite', materialize, 0x4e183c0a, encB, prefix, page + 0x81n], // MOV X10,V0.D[1]
   ]) {
-    // PRFM can only use primary proof. It must not get another xref.
+    // PRFM must never get an xref for the incremented loop pointer.
     const words = [start, init, before, NOP, step, load, 0xf9800140, edge(branch, header), RET];
     const file = makeFileFromBytes('loop.bin', wordsToBytes(words));
     const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
@@ -843,6 +843,8 @@ test('REG-LOOP-FIRST-ADD: a counted loop cannot use the first step as its exit a
   for (const [label, first, before, edge, sites, prefix = [...materialize, count]] of [
     ['three iterations', load, decrement, encBcond(branch, header), [add]],
     ['adjacent materialization', load, decrement, encBcond(branch, header), [add], [count, ...materialize]],
+    ['adjacent ADR', load, decrement, encBcond(branch, header), [add],
+      [NOP, count, encAdr(9, base + 8n, page + 0x100n)]],
     ['loaded byte', load, nextByte, cbnz(11), [add, exit]],
     ['different register', load, nextByte, cbnz(10), [add]],
     ['skip increment', 0x3500006a, decrement, encBcond(branch, header), []], // CBNZ W10,+12
@@ -900,6 +902,68 @@ test('REG-LOOP-FIRST-ADD: a forward conditional branch may skip the first increm
       const scan = await core.scanProgramChunk({ ...ctx, loopKillAddrs, loopKillMasks });
       assert.equal(Array.from(scan.refTo).includes(page + 0x110n), canStep, label);
     }
+  }
+});
+
+test('#10205: B.NE cannot fall through when CMP requires a byte or halfword to exceed its range', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x3000n, page = 0x8000n;
+  const byte = 0x3940012c, half = 0x7940012c, cmp = 0x6b0c017f; // LDR[B/H] W12,[X9]; CMP W11,W12
+  const mov256 = 0x5280200b, mov65536 = 0x52a0002b;
+  for (const [label, prefix, load, canStep, compare = cmp, branch = 0x54000041] of [
+    ['byte against 256', [mov256], byte, false],
+    ['byte against 255', [0x52801feb], byte, true],
+    ['swapped operands', [mov256, NOP], byte, false, 0x6b0b019f],
+    ['B.EQ can fall through', [mov256], byte, true, cmp, 0x54000040],
+    ['halfword against 256', [mov256], half, true],
+    ['halfword against 65536', [mov65536], half, false],
+    ['whole word', [mov65536], 0xb940012c, true],
+    ['MOVN X11,#0', [0x9280000b], byte, false],
+    ['MOVZ X11,#1,LSL #32', [0xd2c0002b], byte, true],
+    ['MOVK replaces low half', [mov256, 0x7280002b], byte, true],
+    ['MOVK sets bit 16', [0x72a0002b], half, false],
+    ['sixth prior instruction', [mov256, NOP, NOP, NOP, NOP, NOP], byte, false],
+    ['post-indexed byte', [mov256], 0x3840152c, false],
+    ['comparison uses updated base', [mov256], 0x385ff56c, true], // [X11],#-1 yields 255
+  ]) {
+    const header = base + BigInt((prefix.length + 2) * 4);
+    const words = [encAdrp(10, base, page), encAddImm64(10, 10, 128), ...prefix,
+      load, compare, branch, encAddImm64(10, 10, 16), 0x710005ad, encBcond(header + 20n, header), RET];
+    const file = makeFileFromBytes('compare.bin', wordsToBytes(words));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    for (const engine of [undefined, bridge]) {
+      const ctx = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base], bridge:engine };
+      const { loopKillAddrs, loopKillMasks } = await core.scanStage1Chunk(ctx);
+      const scan = await core.scanProgramChunk({ ...ctx, loopKillAddrs, loopKillMasks });
+      assert.equal(Array.from(scan.refTo).includes(page + 144n), canStep, label);
+    }
+  }
+});
+
+test('#10205: PRFM may use the adjacent initial pointer but never its increment', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x3000n, page = 0x8000n, header = base + 12n, prfm = 0xf9800140;
+  const init = [encAdrp(10, base, page), encAddImm64(10, 10, 128)];
+  for (const [prefix, sites] of [
+    [[NOP, ...init], [base + 8n, header]],
+    [[...init, NOP], [base + 4n]],
+  ]) {
+    const words = [...prefix, prfm, encAddImm64(10, 10, 16), prfm, encBcond(header + 12n, header), RET];
+    const file = makeFileFromBytes('prefetch.bin', wordsToBytes(words));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    const check = scan => assert.deepEqual(Array.from(scan.refFrom), [...sites, header + 4n]);
+    for (const engine of [undefined, bridge]) {
+      const ctx = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base], bridge:engine };
+      const { loopKillAddrs, loopKillMasks } = await core.scanStage1Chunk(ctx);
+      check(await core.scanProgramChunk({ ...ctx, loopKillAddrs, loopKillMasks }));
+    }
+    const worker = createClassicLegacyWorker();
+    await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
+    check(await worker.call('scanProgram', { regionId:region.id }));
+    const hits = await worker.call('xrefs', { regionId:region.id, target:page + 128n });
+    assert.deepEqual(Array.from(hits.results, hit => hit.addr), sites);
   }
 });
 

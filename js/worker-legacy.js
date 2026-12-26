@@ -2666,7 +2666,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         const rel = Words.pcRelTarget(w, pc);
         if (rel) {
           if (rel.reg === 31) continue; // ADR/ADRP XZR do not write SP.
-          provenance.note(rel.reg, rel.value, index);
+          provenance.note(rel.reg, rel.value, index, !rel.page);
           if (!rel.page) addRef(pc, rel.value, 0);
           continue;
         }
@@ -3661,7 +3661,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
       }
       const rel = pcRelTarget(w, pc);
       if (rel) {
-        provenance.note(rel.reg, rel.value, index);
+        provenance.note(rel.reg, rel.value, index, !rel.page);
         if (!rel.page && rel.value === want) {
           out.push({ row: byteOff / 4, addr: pc, kind: 'address' });
           if (out.length >= cap) break;

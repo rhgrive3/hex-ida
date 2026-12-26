@@ -20,6 +20,7 @@ uint32_t g_branch_bits[MAX_BRANCH_BITSET_WORDS];
 uint32_t g_entry_kill_idx[kMaxEntryKills];
 uint32_t g_entry_kill_mask[kMaxEntryKills];
 
+constexpr uint32_t kHistoryWords = 8; // CMP, load and up to six preceding instructions
 struct ProgramScanState {
   uint64_t range_start;
   uint64_t range_end;
@@ -30,8 +31,7 @@ struct ProgramScanState {
   uint32_t fallback_mask;
   uint32_t materialized_mask; // Only meaningful for a live primary or fallback.
   uint32_t derived_mask;      // First-visit ADD results among live fallbacks.
-  uint32_t previous_word;
-  uint32_t penultimate_word;
+  uint32_t history[kHistoryWords]; // newest first, from before this chunk
   uint64_t page_of[32];
   uint32_t page_at[32];
   uint64_t fallback_of[32];
@@ -99,18 +99,47 @@ inline bool branches_on_load(uint32_t branch, uint32_t prev) {
       (branch & 31u) == (prev & 31u) && scalar_gp_load(prev);
 }
 
+inline uint32_t prior_word(const uint32_t* words, uint32_t i, uint32_t back) {
+  return back <= i ? words[i - back] : g_scan.history[back - i - 1];
+}
+
+// #10205 (test_auto_scan_edges_native): MOV W11,#256; LDRB W12,[X9];
+// CMP W11,W12; B.NE cannot reach the fallthrough. For a narrow zero-
+// extending load, check the high bits that must be zero for equality.
+// Scan only the local move-wide chain, newest first: MOVK covers one
+// halfword, MOVZ/MOVN cover every remaining bit of the compared W value.
+inline bool equality_excluded(uint32_t load, uint32_t other, const uint32_t* words, uint32_t i) {
+  const uint32_t size = load >> 30;
+  if (size >= 2 || ((load & (1u << 24)) == 0 && ((load >> 5) & 31u) == other)) return false;
+  uint32_t required_zero = size == 0 ? 0xffffff00u : 0xffff0000u;
+  for (uint32_t back = 3; back <= kHistoryWords && required_zero; ++back) {
+    const uint32_t w = prior_word(words, i, back);
+    if (w == 0xd503201fu) continue; // NOP
+    if ((w & 0x1f80001fu) != (0x12800000u | other)) break;
+    const uint32_t op = (w >> 29) & 3u, shift = ((w >> 21) & 3u) * 16u;
+    if (op == 1 || (shift >= 32 && !(w >> 31))) break;
+    const uint32_t bits = shift < 32 ? ((w >> 5) & 0xffffu) << shift : 0u;
+    if ((op == 0 ? ~bits : bits) & required_zero) return true;
+    if (op != 3) break;
+    if (shift < 32) required_zero &= ~(0xffffu << shift);
+  }
+  return false;
+}
+
 // #10205 (test_auto_scan_edges_native): MOV W11,#3; TBNZ W11,#0,skip
 // bypasses the ADD. Only retain first-visit arithmetic for a direct test
 // of a fresh input: CBZ/CBNZ on a load or BL result (YWP 0x10016679c),
 // or LDRB; CMP W11,W12; B.NE (0x100167078). CMP W12,W12 fixes Z.
-inline bool tests_fresh_input(uint32_t branch, uint32_t prev, uint32_t earlier) {
+inline bool tests_fresh_input(uint32_t branch, uint32_t prev, const uint32_t* words, uint32_t i) {
   if ((branch & 0x7e000000u) == 0x34000000u) {
     const bool tests_return = (branch & 31u) == 0u && (prev & 0xfc000000u) == 0x94000000u;
     return tests_return || branches_on_load(branch, prev);
   }
   if ((branch & 0xff00001eu) != 0x54000000u || (prev & 0xffe0fc1fu) != 0x6b00001fu) return false;
+  const uint32_t earlier = prior_word(words, i, 2);
   const uint32_t rn = (prev >> 5) & 31u, rm = (prev >> 16) & 31u, rt = earlier & 31u;
-  return rn != rm && rn != 31u && rm != 31u && (rn == rt || rm == rt) && scalar_gp_load(earlier);
+  if (rn == rm || rn == 31u || rm == 31u || (rn != rt && rm != rt) || !scalar_gp_load(earlier)) return false;
+  return !(branch & 1u) || !equality_excluded(earlier, rn == rt ? rm : rn, words, i);
 }
 
 inline bool is_fp_cond_select(uint32_t w) {
@@ -562,16 +591,19 @@ void scan_chunk_impl(
       // ADR/ADRP discard writes to XZR; encoding 31 is not SP here.
       if (rd == 31u) continue;
       const uint32_t rd_bit = 1u << rd;
-      materialized_mask &= ~rd_bit;
       derived_mask &= ~rd_bit;
       const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
       const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
       if ((w & 0x80000000u) != 0u) {
+        materialized_mask &= ~rd_bit;
         page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
         page_at[rd] = idx;
         active_page_mask |= rd_bit;
         active_fallback_mask &= ~rd_bit;
       } else {
+        // #10205 (test_auto_scan_edges_native): ADR X10,data directly
+        // materializes the pointer, so its adjacent loop increment expires.
+        materialized_mask |= rd_bit;
         const uint64_t val = pc + static_cast<uint64_t>(imm);
         page_of[rd] = val;
         page_at[rd] = idx;
@@ -646,7 +678,7 @@ void scan_chunk_impl(
       if (decode_cond_branch_target_inline(w, pc, &target)) {
         mark_forward(target, pc);
         if (active_fallback_mask) {
-          const uint32_t prev = i ? words_ptr[i - 1] : g_scan.previous_word;
+          const uint32_t prev = prior_word(words_ptr, i, 1);
           if (target <= pc) {
             // #10205 (test_auto_scan_edges_native): YWP 0x100c56fa8
             // increments X11 after an inner loop over X12. The outer input
@@ -661,9 +693,7 @@ void scan_chunk_impl(
             }
             end_first_visit(finished, branches_on_load(w, prev));
           } else {
-            const uint32_t earlier = i >= 2 ? words_ptr[i - 2] :
-                (i == 1 ? g_scan.previous_word : g_scan.penultimate_word);
-            if (!tests_fresh_input(w, prev, earlier)) end_first_visit(active_fallback_mask, false);
+            if (!tests_fresh_input(w, prev, words_ptr, i)) end_first_visit(active_fallback_mask, false);
           }
         }
       }
@@ -728,9 +758,13 @@ void scan_chunk_impl(
       const bool prefetch = (w & 0xffc00000u) == 0xf9800000u;
       const bool has_primary = ((active_page_mask >> rn) & 1u) != 0u &&
           idx >= page_at[rn] && (idx - page_at[rn]) <= kPairWindow;
-      const bool has_fb = !has_primary && !prefetch &&
-          ((active_fallback_mask >> rn) & 1u) != 0u &&
-          idx >= fallback_at[rn] && (idx - fallback_at[rn]) <= kPairWindow;
+      // #10205 (test_auto_scan_edges_native): PRFM [X10] immediately
+      // after the incoming ADD still observes that pointer, never one
+      // advanced by a loop-carried ADD.
+      const bool has_fb = !has_primary && (active_fallback_mask & (1u << rn)) &&
+          idx >= fallback_at[rn] && (idx - fallback_at[rn]) <= kPairWindow &&
+          (!prefetch || (idx - fallback_at[rn] == 1u &&
+                         (materialized_mask & ~derived_mask & (1u << rn))));
       if (has_primary || has_fb) {
         const uint32_t size = (w >> 30) & 3u;
         const bool vec = ((w >> 26) & 1u) != 0u;
@@ -834,8 +868,10 @@ void scan_chunk_impl(
   g_scan.fallback_mask = active_fallback_mask;
   g_scan.materialized_mask = materialized_mask;
   g_scan.derived_mask = derived_mask;
-  g_scan.penultimate_word = word_count >= 2 ? words_ptr[word_count - 2] : g_scan.previous_word;
-  g_scan.previous_word = words_ptr[word_count - 1];
+  // Save only the chunk tail. Descending order preserves older words
+  // when a short chunk (including a single word) shifts the history.
+  for (uint32_t back = kHistoryWords; back; --back)
+    g_scan.history[back - 1] = prior_word(words_ptr, word_count, back);
   g_scan.entry_kill_cursor = ek_cursor;
   g_scan.cur_index = idx;
   out_counts[0] = n_calls;
@@ -874,8 +910,7 @@ HexStatus hex_arm64_program_scan_init(
   g_scan.fallback_mask = 0u;
   g_scan.materialized_mask = 0u;
   g_scan.derived_mask = 0u;
-  g_scan.previous_word = 0u;
-  g_scan.penultimate_word = 0u;
+  for (uint32_t& word : g_scan.history) word = 0u;
   g_scan.entry_kill_count = 0u;
   g_scan.entry_kill_cursor = 0u;
   g_scan.active = 1u;

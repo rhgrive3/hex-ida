@@ -95,8 +95,8 @@ static void test_loop_first_visit() {
       }
       return refs;
     };
-    // ADD X2,X10,#24; ADD X10,X10,#16; LDRB. PRFM only accepts primary
-    // provenance and must not see a promoted loop-carried value.
+    // ADD X2,X10,#24; ADD X10,X10,#16; LDRB. PRFM must not see
+    // a promoted loop-carried value.
     CHECK((scan({page, add, nop, 0x91006142, add, load, prefetch, 0x54ffff81}) ==
            Refs{0x1010, 0x1028, 0x1020, 0x1020}));
     CHECK((scan({page, add, nop, 0x4e081c0a, add}) == Refs{0x1010, 0x1020}));
@@ -148,6 +148,27 @@ static void test_loop_first_visit() {
     CHECK((scan({page, add, nop, load, cmp | 0x400, bne, add}) == Refs{0x1010, 0x1010}));
     CHECK((scan({page, add, nop, load, cmp, bne | 2, add}) == Refs{0x1010, 0x1010}));
     CHECK((scan({page, add, nop, nop, cmp, bne, add}) == Refs{0x1010}));
+    // #10205: equality fallthrough after LDRB is impossible for 256.
+    // W11 is the low word of X11; the latest MOVK wins in its own lane.
+    constexpr uint32_t byte = 0x3940012c, half = 0x7940012c, mov256 = 0x5280200b;
+    CHECK((scan({page, add, mov256, byte, cmp, bne, add}) == Refs{0x1010}));
+    CHECK((scan({page, add, mov256, byte, 0x6b0b019f, bne, add}) == Refs{0x1010}));
+    CHECK((scan({page, add, mov256, byte, cmp, bne ^ 1, add}) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page, add, mov256, half, cmp, bne, add}) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page, add, 0x52a0002b, half, cmp, bne, add}) == Refs{0x1010})); // 65536
+    CHECK((scan({page, add, 0x1280000b, byte, cmp, bne, add}) == Refs{0x1010})); // -1
+    CHECK((scan({page, add, 0x1280000b, 0xb940012c, cmp, bne, add}) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page, add, 0xd2c0002b, byte, cmp, bne, add}) == Refs{0x1010, 0x1020})); // 1<<32
+    CHECK((scan({page, add, mov256, nop, byte, cmp, bne, add}, 4) == Refs{0x1010}));
+    CHECK((scan({page, add, mov256, 0x72801feb, byte, cmp, bne, add}, 4) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page, add, mov256, 0x72a0002b, half, cmp, bne, add}, 4) == Refs{0x1010}));
+    // An adjacent ADR is already a complete address. Do not reuse its
+    // increment at a counted-loop exit. PRFM may use the adjacent input.
+    CHECK((scan({0xd280006b, 0x1000000a, load, add, 0xf100056b, 0x54ffffa1, load}, 2) ==
+           Refs{0x1004, 0x1004, 0x1014}));
+    CHECK((scan({0xd280006b, page, add, prefetch, add, 0xf100056b, 0x54ffffa1}) ==
+           Refs{0x1010, 0x1010, 0x1020}));
+    CHECK((scan({page, add, nop, prefetch}) == Refs{0x1010}));
     // YWP 0x10016679c: X22 survives BL. Accept only a direct W0 test here.
     constexpr uint32_t page22 = 0x90000016, add22 = 0x910042d6, bl = 0x94000020;
     CHECK((scan({page22, add22, nop, bl, 0x34000060, add22}, 3, false, 22) == Refs{0x1010, 0x1020}));
