@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -442,6 +443,8 @@ static void test_e3_explicit_ops_zero_unhandled() {
       insts[3].subop = malformed_rev ? BITOP_CLZ : BITOP_REV;
       insts[3].src1 = insts[3].src2 = kNoVal;
     }
+    // D8-R1-004: the zero tag means LDXR. Exercise the actual RMW tag.
+    if (op == OP_ATOMIC_RMW) insts[3].subop = ATOMIC_LDADD;
     if (op == OP_ATOMIC_CAS) {
       insts[3].reg_class = REG_CLASS_GP;
       insts[3].subop = ATOMIC_CAS;
@@ -730,7 +733,8 @@ static void test_atomic_cas_fail_closed_and_diag() {
     insts[3].src2 = 2u;
   };
   auto run_cas = [](IrInst* insts, uint32_t cnt, uint32_t ret_val,
-                    const IrCBackendConfig& cfg = {}) -> IrCBackendResult {
+                    const IrCBackendConfig& cfg = {},
+                    const TilSymbolTable* symbols = nullptr) -> IrCBackendResult {
     static BlockTerm term{};
     term = {TERM_RET, 64, 0, 0, ret_val, -1, -1, 0x9010};
     hex::Arena arena;
@@ -742,6 +746,7 @@ static void test_atomic_cas_fail_closed_and_diag() {
     in.block_terms = &term;
     in.block_count = 1u;
     in.entry_block = 0u;
+    in.til_syms = symbols;
     IrCBackendConfig c = cfg;
     c.ret_type = CType::u(64u);
     return run_ir_c_backend(arena, in, c);
@@ -967,6 +972,56 @@ static void test_atomic_cas_fail_closed_and_diag() {
     assert(!res.func_ast.diagnostic_unsupported_calls);
     assert(!contains(res.printed, "uint64_t __cas_exp_3;"));
     assert(contains(res.printed, "__cas_exp_3_1"));
+    assert(contains(res.printed, "__atomic_compare_exchange_n("));
+  }
+
+  // D8-R1-004/005: an unknown operation cannot be rendered as LDADD,
+  // even with a dead result. A collision must not shadow the function.
+  for (unsigned tag : {0u, 255u, unsigned(ATOMIC_LDADD), unsigned(ATOMIC_LDSMAX)}) {
+    for (uint32_t ret : {0u, 3u}) {
+      IrInst insts[8]{};
+      make_cas_base(insts);
+      insts[3].op = OP_ATOMIC_RMW;
+      insts[3].subop = static_cast<uint8_t>(tag);
+      insts[3].src2 = kNoVal;
+      IrCBackendConfig c{};
+      c.naming.default_func_name = "__at_ptr_3";
+      c.naming.default_func_name_len = 10u;
+      const auto res = run_cas(insts, 4u, ret, c);
+      const bool valid = tag == ATOMIC_LDADD || tag == ATOMIC_LDSMAX;
+      assert(res.ok && res.unhandled_op_count == (valid ? 0u : 1u));
+      assert(validate_ir_v2_c_output(res).ok == valid);
+      assert(contains(res.printed, "__atomic_fetch_add(") == (tag == ATOMIC_LDADD));
+      assert(contains(res.printed, "__hex_atomic_rmw(") == !valid);
+      if (tag == ATOMIC_LDSMAX) {
+        assert(contains(res.printed, "__at_ptr_3_1"));
+        assert(contains(res.printed, "__atomic_compare_exchange_n("));
+      }
+    }
+  }
+
+  // PR #10199: the function claims the base name, and an external call
+  // after the RMW claims the first suffix. The local must shadow neither.
+  {
+    IrInst insts[8]{};
+    make_cas_base(insts);
+    insts[3].op = OP_ATOMIC_RMW;
+    insts[3].subop = ATOMIC_LDSMAX;
+    insts[3].src2 = kNoVal;
+    insts[4] = mk_inst(OP_CALL, 64, 0, 0x9010);
+    insts[4].imm = 0xa000u;
+    const TilAddrSymbol callee{insts[4].imm, "__at_ptr_3_1", 12u};
+    const TilSymbolTable symbols{&callee, 1u};
+    IrCBackendConfig c{};
+    c.naming.default_func_name = "__at_ptr_3";
+    c.naming.default_func_name_len = 10u;
+    c.printer.emit_unk_extern_decls = true;
+    c.printer.emit_stdint_header = true;
+    const auto res = run_cas(insts, 5u, 4u, c, &symbols);
+    assert(res.ok && !res.unhandled_op_count && validate_ir_v2_c_output(res).ok);
+    assert(contains(res.printed, "extern uint64_t __at_ptr_3_1();"));
+    assert(contains(res.printed, "= __at_ptr_3_1();"));
+    assert(contains(res.printed, "uint64_t* __at_ptr_3_2;"));
     assert(contains(res.printed, "__atomic_compare_exchange_n("));
   }
 

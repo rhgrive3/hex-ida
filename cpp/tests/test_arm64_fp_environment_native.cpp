@@ -5,6 +5,7 @@
 #include <string>
 
 #include "decompiler/ir/ir_decompile.hpp"
+#include "analysis/arm64_softfloat.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -72,7 +73,56 @@ void check(const uint32_t (&words)[N], const char* name, IrV2Stage expected_stag
 }
 }  // namespace
 
+// ARM64 WASM SF-001..005. Reference: AArch64 FCVT/FADD/FMADD/FCMP,
+// FPCR.FZ16 or FPCR.FZ, qemu-aarch64 -cpu max, cumulative FPSR.
+static void check_flush_semantics() {
+  using namespace hex::arm64_sf;
+  for (unsigned half = 1; half < 1024; ++half) {
+    for (unsigned sign : {0u, 0x8000u}) {
+      uint32_t flags = 0;
+      // n * 2^-24 fits exactly in both wider formats.
+      const unsigned top = 31 - __builtin_clz(half);
+      const unsigned frac = half - (1u << top);
+      const uint32_t single = (sign << 16) | ((127 - 24 + top) << 23) | (frac << (23 - top));
+      const uint64_t wide = (uint64_t(sign) << 48) | (uint64_t(1023 - 24 + top) << 52) |
+                            (uint64_t(frac) << (52 - top));
+      assert(fcvt_f16_to_f32(sign | half, kFpcrFz16, &flags) == single);
+      assert(fcvt_f16_to_f64(sign | half, kFpcrFz16, &flags) == wide);
+      assert(fcvt_f32_to_f16(single, kFpcrFz16, &flags) == (sign | half));
+      assert(fcvt_f64_to_f16(wide, kFpcrFz16, &flags) == (sign | half));
+      assert(flags == 0);
+    }
+  }
+  uint32_t f = 0;
+  assert(fcvt_f32_to_f16(0x33000000, kFpcrFz16, &f) == 0 && f == (kFpsrUfc | kFpsrIxc));
+  f = 0;
+  assert(fadd16(1, 1, kFpcrFz16, &f) == 0 && !f);
+  assert(fadd16(1, 1, kFpcrFz, &f) == 2 && !f);
+  assert(fmadd16(0x8400, 0x400, 1, kFpcrFz16, &f) == 0x8000 && f == kFpsrUfc);
+  f = 0;
+  assert(fmadd16(0x8400, 0x400, 0, 0, &f) == 0x8000 && f == (kFpsrUfc | kFpsrIxc));
+  f = 0;
+  assert(fmadd32(0x80800000, 0x800000, 1, kFpcrFz, &f) == 0x80000000 && f == (kFpsrUfc | kFpsrIdc));
+  f = 0;
+  assert(fmadd64(0x8010000000000000ULL, 0x10000000000000ULL, 0, 0, &f) == 0x8000000000000000ULL);
+  assert(f == (kFpsrUfc | kFpsrIxc));
+  f = 0;
+  assert(fmadd32(0x80000000, 0x3f800000, 0, 0, &f) == 0);
+  assert(fmadd32(0x80000000, 0x3f800000, 0, kRModeRM << kFpcrRModeShift, &f) == 0x80000000);
+  assert(!f);
+  for (auto op : {fadd32, fsub32, fmul32, fdiv32, fmin32, fmaxnm32}) {
+    f = kFpsrDzc;
+    assert(op(0x7f800001, 1, kFpcrFz, &f) == 0x7fc00001);
+    assert(f == (kFpsrDzc | kFpsrIoc | kFpsrIdc));
+  }
+  f = 0;
+  assert(fcmp32(0x7fc00000, 1, kFpcrFz, &f, false) == (kNzcvC | kNzcvV) && f == kFpsrIdc);
+  f = 0;
+  assert(fmadd32(0x7f800001, 0, 1, kFpcrFz, &f) == 0x7fc00001 && f == (kFpsrIoc | kFpsrIdc));
+}
+
 int main() {
+  check_flush_semantics();
   // A dynamic FPCR write changes rounding for the following SCVTF.
   const uint32_t rounding[] = {kMsrFpcr, kScvtfD0X1, kRet};
   check(rounding, "changes_rounding", IRV2_VALIDATE);
