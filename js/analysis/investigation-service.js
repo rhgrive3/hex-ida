@@ -1171,10 +1171,11 @@ export class InvestigationService {
     const query = goal?.query;
     const backend = this.app.backend;
     const file = backend?.file;
-    const stringsP = this.collectStrings(options).then((rows) => {
-      // Manual phrases can seek extra labels without growing the global index.
-      // Fixed preset buttons and explicit caller-supplied budgets retain their
-      // existing evidence and work guarantees.
+    const stringsP = this.collectStrings({
+      ...options, completeScan:goal?.id !== 'overview' && !options.budget,
+    }).then((rows) => {
+      // Only manual phrases may supplement a still-partial index with
+      // query-local labels. Explicit caller budgets exclude that extra work.
       if (query?.userPhrase !== true || !query?.entity?.terms?.length || options.budget
         || !file || typeof backend.readAt !== 'function') return rows;
       const checkCurrent = () => {

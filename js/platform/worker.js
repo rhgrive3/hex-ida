@@ -1,6 +1,6 @@
 // Narrow imports instead of the js/binary/index.js barrel, which statically
 // pulls in every format parser; source-loaders.js imports the one needed.
-import { asByteSource } from '../binary/source.js';
+import { asByteSource, ByteSourceRangeError } from '../binary/source.js';
 import { detectBinary } from '../binary/detect.js';
 import { openBinarySource } from '../binary/source-loaders.js';
 import { parseMachOSource } from '../binary/macho-source-cache.js';
@@ -700,6 +700,18 @@ function emptyProgramScan(regionId = null) {
     __transfer: [callFrom.buffer, callTo.buffer, refFrom.buffer, refTo.buffer, refKind.buffer, kinds.buffer] };
 }
 
+// REG-INDEX-PAGE-IO (tests/wasm-worker-strings.test.mjs): 100 bytes
+// returned for a 64 KiB page invalidates this window. End this region
+// without crediting any rejected bytes, leaving later regions reachable.
+async function readStringBlock(offset, length, signal) {
+  try {
+    return await readFileRange(offset, length, signal);
+  } catch (error) {
+    if (signal.aborted || !(error instanceof ByteSourceRangeError && error.shortRead)) throw error;
+    return new Uint8Array(0);
+  }
+}
+
 async function scanStrings(msg, signal) {
   const region = regions.get(msg.regionId);
   if (!region) throw new Error('Unknown region.');
@@ -710,15 +722,16 @@ async function scanStrings(msg, signal) {
   const native = typeof wasmScanWorkerStrings === 'function' && await wasmScanWorkerStrings({
     pageStart:msg.pageStart, pageSize:msg.pageSize, partialInput:total < regionBytes,
     platform:true, vmAddr:BigInt(region.vmAddr), total, blockSize:SCAN_BLOCK, min:minLength, cap, utf16:msg.utf16 ?? 'both',
-    read:(off, size) => readFileRange(BigInt(region.fileOffset) + off, size, signal),
+    read:(off, size) => readStringBlock(BigInt(region.fileOffset) + off, size, signal),
     cancelled:() => signal.aborted,
     progress:(done, hits) => self.postMessage({ t:'scanProgress', requestId:msg.id, epoch:msg.epoch, done, all:exactExternalInteger(total), hits }),
     yieldTask:() => Promise.resolve(),
   });
   if (native) return native.cancelled ? native : {
     results:native.results, cancelled:false, capped:native.capped,
-    ...(native.pageStart != null ? { pageStart:native.pageStart } : {}),
-    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    ...(native.pageStart != null ? { pageStart:native.pageStart, scanLimitBytes:native.scanLimitBytes } : {}),
+    truncationReason:native.capped ? 'result-limit' : native.scannedBytes < (native.scanLimitBytes ?? total)
+      ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes:native.scannedBytes, complete:BigInt(native.scannedBytes) >= regionBytes && !native.capped,
   };
   if (msg.autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
@@ -742,7 +755,7 @@ async function scanStrings(msg, signal) {
   while (pos < total && out.length <= cap) {
     if (signal.aborted) return { results: out.slice(0, cap), cancelled: true, capped: false, scannedBytes: exactExternalInteger(pos), complete: false };
     const want = chunkLength(total - pos, SCAN_BLOCK);
-    const block = await readFileRange(BigInt(region.fileOffset) + pos, want, signal);
+    const block = await readStringBlock(BigInt(region.fileOffset) + pos, want, signal);
     if (!block.length) break;
     let buffer = block, base = pos;
     if (carry.length) {
@@ -794,11 +807,11 @@ async function scanStrings(msg, signal) {
     self.postMessage({ t: 'scanProgress', requestId: msg.id, epoch: msg.epoch, done: exactExternalInteger(pos), all: exactExternalInteger(total), hits: out.length });
     await Promise.resolve();
   }
-  flush();
+  if (pos >= total) flush();
   const isCapped = out.length > cap;
   return {
     results: out.slice(0, cap), cancelled: false, capped: isCapped,
-    truncationReason: isCapped ? 'result-limit' : (total < regionBytes ? 'input-budget' : null),
+    truncationReason: isCapped ? 'result-limit' : pos < total ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes: exactExternalInteger(pos), complete: pos >= regionBytes && !isCapped,
   };
 }

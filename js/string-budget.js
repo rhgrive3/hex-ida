@@ -178,6 +178,25 @@ export class CompactStringTable {
     this.#poolUsed = 0;
   }
 
+  // REG-INDEX-ROLLBACK (issue-bainary-L2-strings-continuation): only the
+  // single in-flight producer appends. Share the immutable prefix, but keep
+  // the visible extent, new allocations and region numbering private until
+  // the cursor and coverage are ready to publish with the appended rows.
+  forkForAppend() {
+    const next = new CompactStringTable({ initialCapacity:16, initialPoolBytes:256 });
+    next.#addrs = this.#addrs;
+    next.#regionIndices = this.#regionIndices;
+    next.#textOffsets = this.#textOffsets;
+    next.#textLengths = this.#textLengths;
+    next.#byteLengths = this.#byteLengths;
+    next.#pool = this.#pool;
+    next.#regions = this.#regions.slice();
+    next.#regionMap = new Map(this.#regionMap);
+    next.#length = this.#length;
+    next.#poolUsed = this.#poolUsed;
+    return next;
+  }
+
   get length() {
     return this.#length;
   }
@@ -237,9 +256,18 @@ export class CompactStringTable {
     return idx;
   }
 
-  append({ addr, text, byteLength, region = null }) {
+  append({ addr, text, byteLength, region = null }, heapLimit = Infinity) {
     const str = String(text ?? '');
     const maxUtf8 = str.length * 3;
+    // REG-REQUESTED-INDEX: the explorer keeps the compact table across
+    // batches. Account for capacity doubling before allocating either buffer.
+    if (Number.isFinite(heapLimit) &&
+      (this.#length === this.#addrs.length || this.#poolUsed + maxUtf8 > this.#pool.length)) {
+      let poolBytes = this.#pool.length;
+      while (poolBytes < this.#poolUsed + maxUtf8) poolBytes *= 2;
+      const metadata = this.estimatedHeapBytes - this.#pool.length;
+      if (poolBytes + metadata * (this.#length === this.#addrs.length ? 2 : 1) > heapLimit) return null;
+    }
     this.#ensureCapacity(this.#length + 1);
     this.#ensurePool(maxUtf8);
 
@@ -346,6 +374,36 @@ export function isStringCursorStale(cursor, epoch, sliceIndex = -1) {
 
 const BACKEND_HARD_STRING_LIMIT = 500_000;
 
+// REG-INDEX-RACE (tests/issue-bainary-L2-strings-continuation.test.mjs):
+// a second request can publish a 36 MiB prefix while the first yields with
+// 28 MiB left. Check the live cursor again at producer admission. The paged
+// worker needs the whole prefix and room for one more block.
+export function canReplayStringCursor(cursor, remaining) {
+  return remaining >= cursor.byteOffset + 1024 * 1024;
+}
+
+// REG-REQUESTED-INDEX (tests/wasm-worker-strings.test.mjs): HP stopped at
+// 1/15 regions on bainary-test. Allow one request to consume more than one
+// page, charging at least one minimum input window even for a dense page.
+// A work stop leaves the published cursor available for explicit continuation.
+export async function resumeRequestedStrings(state, next, signal, cached) {
+  const charge = batch => Math.max(MIN_BATCH_INPUT_BYTES, batch.requestedBytes);
+  let remaining = STRING_SCAN_BUDGET.inputBytes - (cached ? 0 : charge(state));
+  while (state?.canContinue === true && !state.complete) {
+    const { regionIndex, byteOffset, acceptedInRegion } = state.cursor;
+    if (!canReplayStringCursor(state.cursor, remaining)) break;
+    if (signal?.aborted) throw stringAbortError(signal);
+    await new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: yield to cancellation and rendering
+    if (signal?.aborted) throw stringAbortError(signal);
+    state = await next(remaining);
+    remaining -= charge(state);
+    const cursor = state.cursor;
+    if (!(cursor.regionIndex > regionIndex || (cursor.regionIndex === regionIndex
+      && (cursor.byteOffset > byteOffset || cursor.acceptedInRegion > acceptedInRegion)))) break;
+  }
+  return state;
+}
+
 function stringAbortError(signal, fallback = 'Aborted') {
   const error = signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason || fallback));
   if (!error.name || error.name === 'Error') error.name = 'AbortError';
@@ -397,11 +455,16 @@ export async function scanStringBatch({
   targets,
   table,
   cursor,
+  priorGaps = null,
   batchConfig,
   signal = null,
   epoch = 0,
   onProgress = null,
   validateRow = null,
+  retainedBudget = null,
+  tableHeapLimit = Infinity,
+  maxWorkBytes = Infinity,
+  yieldTask = null,
   analysisPriority = null,
   autoWasm = false,
   awaitRequest = null,
@@ -409,10 +472,22 @@ export async function scanStringBatch({
 } = {}) {
   const budget = new StringCollectionBudget({ ...(batchConfig || STRING_SCAN_BUDGET), compact: true });
   let scannedBytes = 0;
+  let requestedBytes = 0;
   let addedCount = 0;
-  let backendIncomplete = false;
-  let backendMalformed = false;
-  const skippedRegions = [];
+  let processed = 0;
+  let retentionLimited = false;
+  let stalled = false;
+  // REG-INDEX-GAP (issue-bainary-L2-strings-continuation): a short A
+  // remains incomplete across pages of B. Stage gaps alongside the cursor
+  // so cancellation leaves the previously published coverage intact.
+  const gaps = new Map(priorGaps);
+  const recordGap = (malformed, partial) => {
+    const old = gaps.get(cursor.regionIndex);
+    gaps.set(cursor.regionIndex, {
+      malformed: malformed || !!old?.malformed,
+      partial: partial || !!old?.partial,
+    });
+  };
 
   const checkStale = () => {
     if (signal?.aborted) {
@@ -443,7 +518,14 @@ export async function scanStringBatch({
       budget.truncationReason ||= 'input-budget';
       break;
     }
-    const maxBytes = Math.min(regionSize, cursor.byteOffset + remainingInput);
+    // Charge the full requested prefix, including replays of a capped
+    // region within this batch. scannedBytes still counts unique coverage.
+    const maxBytes = Math.min(regionSize, cursor.byteOffset + remainingInput, maxWorkBytes - requestedBytes);
+    if (maxBytes <= cursor.byteOffset) {
+      budget.truncationReason ||= 'input-budget';
+      break;
+    }
+    requestedBytes += maxBytes;
     const bytesToCharge = Math.max(0, maxBytes - cursor.byteOffset);
     budget.requestBytes(bytesToCharge);
 
@@ -478,7 +560,8 @@ export async function scanStringBatch({
 
     const prevByteOffset = cursor.byteOffset;
     const prevAddedInRegion = cursor.acceptedInRegion;
-    const resScanned = Number(res?.scannedBytes || 0);
+    const reportedBytes = res?.scannedBytes;
+    const resScanned = Number(reportedBytes || 0);
     const paged = res?.pageStart === prevAddedInRegion;
     const chargeThrough = offset => {
       scannedBytes += Math.max(0, Math.min(regionSize, offset) - prevByteOffset);
@@ -490,9 +573,7 @@ export async function scanStringBatch({
       if (Array.isArray(candidate)) rawRows = [...candidate];
     } catch { rawRows = null; }
     if (!rawRows) {
-      backendIncomplete = true;
-      backendMalformed = true;
-      if (!skippedRegions.includes(region)) skippedRegions.push(region);
+      recordGap(true, prevByteOffset > 0);
       cursor.regionIndex += 1;
       cursor.byteOffset = 0;
       cursor.acceptedInRegion = 0;
@@ -501,11 +582,13 @@ export async function scanStringBatch({
 
     let stoppedMidRegion = false;
     for (const item of rawRows) {
+      if (yieldTask && ++processed % 2048 === 0) {
+        await yieldTask(signal);
+        checkStale();
+      }
       const row = typeof validateRow === 'function' ? validateRow(item) : item;
       if (!row) {
-        backendIncomplete = true;
-        backendMalformed = true;
-        if (!skippedRegions.includes(region)) skippedRegions.push(region);
+        recordGap(true, cursor.byteOffset > 0 || resScanned > 0);
         continue;
       }
       let itemOffset = 0;
@@ -517,13 +600,20 @@ export async function scanStringBatch({
       if (!paged && itemOffset < prevByteOffset) continue;
 
       const textStr = String(row.text ?? '');
-      if (!budget.accept(textStr)) {
+      // The compact batch is temporary. Published JS rows survive the next
+      // page, so account for object overhead and UTF-16 across the whole index.
+      if (!budget.accept(textStr) || (retainedBudget && !retainedBudget.accept(textStr))) {
+        retentionLimited = !!retainedBudget?.truncationReason;
         stoppedMidRegion = true;
         cursor.byteOffset = Math.max(cursor.byteOffset, itemOffset);
         break;
       }
       const byteLength = Number.isFinite(Number(item?.byteLength)) ? Number(item.byteLength) : utf8ByteLength(textStr);
-      table.append({ addr: row.addr, text: textStr, byteLength, region });
+      if (table.append({ addr: row.addr, text: textStr, byteLength, region }, tableHeapLimit) === null) {
+        retentionLimited = true;
+        stoppedMidRegion = true;
+        break;
+      }
       cursor.acceptedInRegion += 1;
       addedCount += 1;
       cursor.byteOffset = Math.max(cursor.byteOffset, itemOffset + Math.max(1, byteLength));
@@ -531,18 +621,16 @@ export async function scanStringBatch({
 
     if (stoppedMidRegion) {
       chargeThrough(cursor.byteOffset);
-      if (!skippedRegions.includes(region)) skippedRegions.push(region);
       break;
     }
 
     if (res?.capped) {
       budget.truncationReason ||= res.truncationReason || 'result-budget';
-      if (!skippedRegions.includes(region)) skippedRegions.push(region);
       chargeThrough(cursor.byteOffset);
       // REG-10194-PAGES: skipping a stalled capped region incorrectly
       // certified a missing suffix (including newCount) as complete.
       if (cursor.acceptedInRegion === prevAddedInRegion) {
-        backendIncomplete = true;
+        stalled = true;
         break;
       }
       if (budget.exhausted) break;
@@ -550,9 +638,15 @@ export async function scanStringBatch({
     }
 
     chargeThrough(resScanned);
-    if (res?.complete === false && maxBytes >= regionSize) {
-      backendIncomplete = true;
-      if (!skippedRegions.includes(region)) skippedRegions.push(region);
+    // REG-INDEX-SHORT-PREFIX (tests/issue-bainary-L2-strings-continuation.test.mjs):
+    // An uncapped 0.5 MiB read of a 4 MiB prefix in an 8 MiB region can
+    // still say input-budget. Keep that gap and advance to the next region.
+    // Paged WASM rounds partial prefixes down to whole blocks to preserve
+    // row order on replay (tests/wasm-worker-strings.test.mjs).
+    const scanLimit = paged ? Number(res.scanLimitBytes ?? maxBytes) : maxBytes;
+    const shortRead = reportedBytes != null && resScanned < scanLimit;
+    if (res?.complete === false && (maxBytes >= regionSize || shortRead)) {
+      recordGap(false, cursor.byteOffset > 0 || resScanned > 0);
       cursor.regionIndex += 1;
       cursor.byteOffset = 0;
       cursor.acceptedInRegion = 0;
@@ -567,14 +661,13 @@ export async function scanStringBatch({
         cursor.byteOffset = 0;
         cursor.acceptedInRegion = 0;
       } else {
-        if (!skippedRegions.includes(region)) skippedRegions.push(region);
-        if (budget.inputRemaining <= 0) {
+        if (budget.inputRemaining <= 0 || requestedBytes >= maxWorkBytes) {
           budget.truncationReason ||= 'input-budget';
           break;
         }
         // Prevent spin if backend did not advance
         if (cursor.byteOffset <= prevByteOffset) {
-          backendIncomplete = true;
+          stalled = true;
           break;
         }
       }
@@ -587,28 +680,39 @@ export async function scanStringBatch({
     cursor.acceptedInRegion = 0;
   }
 
-  for (let i = cursor.regionIndex; i < targets.length; i++) {
-    if (!skippedRegions.includes(targets[i])) skippedRegions.push(targets[i]);
+  const skippedRegions = [];
+  let backendMalformed = false;
+  for (const [index, gap] of gaps) {
+    if (index < cursor.regionIndex) skippedRegions.push(targets[index]);
+    if (gap.malformed) backendMalformed = true;
   }
+  for (let i = cursor.regionIndex; i < targets.length; i++) skippedRegions.push(targets[i]);
 
+  const backendIncomplete = stalled || gaps.size > 0;
   const allRegionsDone = cursor.regionIndex >= targets.length;
-  const complete = allRegionsDone && !backendIncomplete && !backendMalformed;
+  const complete = allRegionsDone && !backendIncomplete;
   const truncated = !complete;
   const truncationReason = complete
     ? null
-    : (budget.truncationReason || (backendMalformed ? 'backend-malformed' : !allRegionsDone ? 'input-budget' : backendIncomplete ? 'backend-partial' : null));
+    : retentionLimited ? 'heap-budget'
+    : allRegionsDone || stalled ? (backendMalformed ? 'backend-malformed' : 'backend-partial')
+    : budget.truncationReason || (backendMalformed ? 'backend-malformed' : 'input-budget');
 
   return {
     complete,
     truncated,
     truncationReason,
     scannedBytes,
-    scannedRegions: Math.min(cursor.regionIndex, targets.length),
+    requestedBytes,
+    scannedRegions: targets.length - skippedRegions.length,
     totalRegions: targets.length,
     addedCount,
     cursor: { ...cursor, epoch },
+    gaps,
+    stalled,
     backendIncomplete,
     backendMalformed,
+    retentionLimited,
     skippedRegions,
     estimatedHeapBytes: table.estimatedHeapBytes,
   };

@@ -129,9 +129,11 @@ export async function scanWorkerStrings(getEngine, {
     await yieldTask();
   }
   if (cancelled()) return stopped();
-  if (!(paging && partialInput) && pending && pending.chars >= min && !skipRow()) {
+  // REG-INDEX-PAGE-IO (tests/wasm-worker-strings.test.mjs): a short
+  // read is not a terminator for a run split across two scan windows.
+  if (pos >= total && !(paging && partialInput) && pending && pending.chars >= min && !skipRow()) {
     add(pending.offset, pending.byteLength, utf8.decode(pending.prefix), pending.truncated ? {truncated:true} : {});
   }
   return { results:rows.slice(0, cap), capped:rows.length >= threshold, cancelled:false,
-    scannedBytes:external(pos), ...(paging ? { pageStart } : {}) };
+    scannedBytes:external(pos), ...(paging ? { pageStart, scanLimitBytes:external(total) } : {}) };
 }

@@ -133,7 +133,9 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
     const pageOptions = options?.continueScan === true
       ? (offset === 0 ? options : { ...options, continueScan:false })
       : options;
-    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE }, pageOptions);
+    const requested = offset === 0 && typeof filter?.text === 'string' && filter.text.trim() && !options.continueScan;
+    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE },
+      requested ? { ...pageOptions, completeScan:true } : pageOptions);
     const rows = Array.isArray(result?.value) ? result.value : null;
     if (!rows) return { value, completeness:'partial', status:result?.status || status };
     value.push(...rows);
@@ -1020,7 +1022,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           || (Array.isArray(result.status?.partiallyScannedRegions) && result.status.partiallyScannedRegions.length > 0);
         return statusNotice(result.status?.reason || 'partial-strings', /** @type {any} */ ({
           lead,
-          ...(hasMoreRegions ? {
+          ...(hasMoreRegions && result.status?.canContinue !== false ? {
             actionLabel: text('続きを調べる', 'Continue scanning'),
             onAction: () => { pendingVirtualState = null; void run({ continueScan:true }); },
           } : {}),
@@ -1034,7 +1036,9 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
             buildPartialNotice(),
             emptyState(
               text('見つかりません', 'Nothing found'),
-              text(`未走査の領域が残っています（${scanned}/${total} 領域を走査済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
+              result.status?.canContinue === false
+                ? text('確認できた範囲に一致する文字列はありません。', 'No matches in the regions checked.')
+                : text(`未走査の領域が残っています（${scanned}/${total} 領域を走査済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
             ),
           );
         }

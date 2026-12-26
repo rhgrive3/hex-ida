@@ -3499,8 +3499,9 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
   });
   if (native) return native.cancelled ? native : {
     results:native.results, cancelled:false, capped:native.capped,
-    ...(native.pageStart != null ? { pageStart:native.pageStart } : {}),
-    truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
+    ...(native.pageStart != null ? { pageStart:native.pageStart, scanLimitBytes:native.scanLimitBytes } : {}),
+    truncationReason:native.capped ? 'result-limit' : native.scannedBytes < (native.scanLimitBytes ?? total)
+      ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes:native.scannedBytes, complete:native.scannedBytes >= regionBytes && !native.capped,
   };
   if (autoWasm) throw new Error('AUTO_WASM_REQUIRED: strings');
@@ -3592,10 +3593,11 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
     scanProgress(requestId, epoch, pos, total, out.length);
     await yieldToQueue();
   }
-  flush();
+  // REG-INDEX-PAGE-IO: as in the WASM worker, never finish a broken run.
+  if (pos >= total) flush();
   return {
     results: out.slice(0, cap), cancelled: false, capped: out.length >= cap,
-    truncationReason: out.length >= cap ? 'result-limit' : (total < regionBytes ? 'input-budget' : null),
+    truncationReason: out.length >= cap ? 'result-limit' : pos < total ? 'backend-partial' : total < regionBytes ? 'input-budget' : null,
     scannedBytes: pos, complete: pos >= regionBytes && out.length < cap,
   };
 }
