@@ -14297,6 +14297,89 @@ original:
   }
 }
 
+// REG-DARWIN-WORD-PHI, corpus 3825. Three paths set W3 before a shared
+// BL. Check the complete X3 at the callee, including its upper half.
+static void test_darwin_word_phi() {
+  for (unsigned mode = 0; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(20u, 19u, 31u, 16u),
+        enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_str_x_sp(0u, 8u), enc_bl(59),
+        enc_cbz(0u, 6), 0x36000060u, // tbz w0,#0,+12
+        0x52800043u, 0x14000004u,     // mov w3,#2 / b join
+        0x5280bc83u, 0x14000002u,     // mov w3,#1508 / b join
+        0x5280bca3u,                  // mov w3,#1509
+        enc_add_x_sp(0u, 8u), enc_movz(1u, 1u), enc_movz(2u, 2u), enc_bl(112),
+        enc_ldr_x_sp(0u, 8u), enc_ldp_x_off(29u, 30u, 31u, 32u),
+        enc_ldp_x_off(20u, 19u, 31u, 16u), enc_add_sp(48u), enc_ret()};
+    if (mode == 1u) words[10] = 0x12800003u; // mov w3,#-1
+    if (mode == 2u) words[12] = 0x39c023e3u; // ldrsb w3,[sp,#8]
+    Built b;
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.fn.num_call_snaps == 2u && b.fn.call_snaps[1].call_inst == b.table.sites[1].call_inst_id);
+    const auto w3 = b.fn.call_snaps[1].gp[3];
+    CHECK(w3 < b.fn.num_insts && b.fn.insts[w3].op == OP_PHI);
+    CHECK(b.fn.insts[w3].width == 32u && b.fn.insts[w3].phi_cnt == 3u);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown && b.table.sites[1].partial);
+    CHECK(b.table.resume_bytes == (mode ? 0u : 48u));
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r, nullptr, kBase, "word_entry");
+    if (mode) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    std::string probe = R"asm(
+.text
+.globl _start, sub_100100, sub_100200
+_start:
+  sub x28, sp, #48
+  .irp target,original,word_entry
+    .irp input,0,1,2
+      mov x0, #\input
+      mov x27, #1509
+      .if \input == 1
+        mov x27, #2
+      .elseif \input == 2
+        mov x27, #1508
+      .endif
+      bl \target
+      cmp x0, x27
+      b.ne fail
+    .endr
+  .endr
+  mov x0, #0
+  b done
+fail:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+sub_100100:
+  mov x3, #-1
+  ret
+sub_100200:
+  cmp sp, x28
+  b.ne fail
+  cmp x3, x27
+  b.ne fail
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne fail
+  str x3, [x0]
+  ret
+original:
+)asm";
+    for (uint32_t word : words) {
+      if (word == enc_bl(59)) probe += "bl sub_100100\n";
+      else if (word == enc_bl(112)) probe += "bl sub_100200\n";
+      else probe += ".inst " + std::to_string(word) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_100100");
+  }
+}
+
 // REG-DARWIN-LOADED-D0. The first BL changes both memory and Q0. The next
 // BL must see the loaded payload in D0 and on the stack after the source
 // is cleared. Exercise a NaN payload and negative zero bit for bit.
@@ -19894,6 +19977,7 @@ int main() {
   test_frame_step_callee_saved_carry();
   test_frame_step_three_block_skip_and_carry_return();
   test_darwin_live_frame();
+  test_darwin_word_phi();
   test_darwin_loaded_d0();
   test_resumable_stack_frame();
   test_stack_bridge_more_than_8_mixed_args();

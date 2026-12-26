@@ -5411,8 +5411,28 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // REG-DARWIN-LIVE-FRAME: a signed LDRSB W8 result could be widened
     // to 0xffffffffffffffff by the plain C cast instead of 0xffffffff.
     // Replay full X values or nonnegative word constants only.
-    const auto whole_gp = [](const IrInst& arg) {
-      return arg.width == 64u || (arg.op == OP_CONST && arg.width == 32u && arg.imm <= INT32_MAX);
+    const auto nonnegative_word = [](const IrInst& arg) {
+      return arg.op == OP_CONST && arg.width == 32u && arg.imm <= INT32_MAX;
+    };
+    const auto whole_gp = [&](const IrInst& arg) {
+      return arg.width == 64u || nonnegative_word(arg);
+    };
+    // REG-DARWIN-WORD-PHI (test_darwin_word_phi, corpus 3825). Three
+    // paths set W3 to 2, 1508 or 1509 before the same BL. A PHI only
+    // selects an input, so widening preserves X3 on every edge if each
+    // direct input is itself a safe word constant. Do not follow copies
+    // across widths or extend this to hidden registers.
+    const auto safe_word_phi = [&](const IrInst& arg) {
+      if (arg.op != OP_PHI || arg.reg_class != REG_CLASS_GP || arg.width != 32u ||
+          !fn.phi_args || !arg.phi_cnt || arg.phi_off > fn.num_phi_args ||
+          arg.phi_cnt > fn.num_phi_args - arg.phi_off) return false;
+      for (uint32_t p = 0u; p < arg.phi_cnt; ++p) {
+        const uint32_t id = fn.phi_args[arg.phi_off + p].val;
+        if (id >= fn.num_insts) return false;
+        const auto& input = fn.insts[id];
+        if (input.dead || input.reg_class != REG_CLASS_GP || !nonnegative_word(input)) return false;
+      }
+      return true;
     };
     // REG-DARWIN-LOADED-D0 (test_darwin_loaded_d0, corpus 1418).
     // LDR D0,[X8,#off]; STR D0,[SP,#8]; BL exposes the same bits in
@@ -5607,7 +5627,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const uint32_t arg = args_buf[a];
         if (arg >= fn.num_insts || fn.insts[arg].dead) return 0u;
         if (fn.insts[arg].reg_class == REG_CLASS_GP || fn.insts[arg].reg_class == REG_CLASS_SP) {
-          if (darwin && !whole_gp(fn.insts[arg])) return 0u;
+          if (darwin && !whole_gp(fn.insts[arg]) && !safe_word_phi(fn.insts[arg])) return 0u;
           if (seen_fp || gp_cnt >= 8u || fn.insts[arg].width > 64u || snap->gp[gp_cnt] != arg)
             return 0u;
           if (sp.is_derived(arg)) {

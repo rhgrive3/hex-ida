@@ -41,6 +41,8 @@ For verified library imports, integer and pointer return recovery requires a mat
 
 For Darwin C calls in a verified fixed frame, a scalar `LDR D0` can supply both a register argument and an eight-byte frame store. The call snapshot and store must refer to the same live value. Replay preserves its bits and clears the upper lane of V0. The variadic argument extent remains unknown. See `test_darwin_loaded_d0`.
 
+An explicit Darwin GP argument in the same fixed-frame path may select a 32-bit constant at a control-flow join. Each incoming value must be a live GP word constant in `[0, INT32_MAX]`, so signed and unsigned widening agree on every edge. This rule does not apply to X8 or implicit arguments. See `test_darwin_word_phi`.
+
 #### ARM64 receiver evidence
 
 `hex_engine_user_ctx_set_flags(uint32_t flags, const char* cxx_this_class, uint32_t cxx_this_class_len)` accepts a class name and an optional ARM64 receiver binding. Bit 2 enables the binding. Bits 8–12 hold the X register number. X0–X7 map to `a1`–`a8` and Swift X20 maps to `swift_self`. A missing class or a clear bit 2 leaves this binding inactive. Bits 0 and 1 retain their Objective-C syntax and beginner-mode meanings.
