@@ -95,6 +95,11 @@ int main() {
   CHECK(merge(0x10u, 0x20u) == 0);
   CHECK(merge(0x80000000u, 0xC0000000u) != 0);
 
+  // ARM64-R2-D6-001: self-adds with nonzero immediates change X1.
+  CHECK(kills(0x91000421u) == 2u);
+  CHECK(kills(0x91400421u) == 2u);
+  CHECK(kills(0x91000021u) == 0u);
+  CHECK(kills(0x91000041u) == 2u);
   CHECK(kills(0x3C810401u) == 1u);  // str q1,[x0],#16
   CHECK(kills(0x3C810C01u) == 1u);  // str q1,[x0,#16]!
   CHECK(kills(0x3DC00001u) == 0u);  // ldr q1,[x0]: X1 is not written

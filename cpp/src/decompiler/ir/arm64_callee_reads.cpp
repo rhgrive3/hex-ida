@@ -767,6 +767,13 @@ static Arm64RegEffects named_effects(uint32_t w, const DecInsn& d) {
         e.may_write = gp(17u) | gp(30u);
         return e;
       }
+      // DEC-R9-001: PACGA X2,X3,X4 (0x9ac43062) defines X2 without
+      // reading it. Test with and without overlap in test_arm64_callee_reads_native.
+      if (d.subop == PAC_GA) {
+        e.reads = gp(rn) | gp(rm);
+        e.writes = gp(rd);
+        return e;
+      }
       // PR #10194 DEC-R9-001. XPACI X0 (0xdac143e0) reads X0 only.
       // In DAC1 forms bits 20:16 are fixed, unlike PACGA's Rm.
       // Regression in test_arm64_callee_reads_native.cpp.
