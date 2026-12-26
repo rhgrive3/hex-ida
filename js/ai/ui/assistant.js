@@ -265,7 +265,8 @@ export function installAssistant(app, ui) {
     uiRoot()?.classList.remove('ai-open', 'ai-docked');
     launcher.setOpen(false);
     // On a phone the launcher waits in the source list: the button that opens the list stands for it.
-    const back = launcher.root.getClientRects().length ? launcher.root : launcher.root.getRootNode().querySelector?.('.nt-side-button');
+    const waiting = launcher.root.getClientRects?.().length === 0;
+    const back = waiting ? launcher.root.getRootNode().querySelector('.nt-side-button') : null;
     (back || launcher.root).focus({ preventScroll: true });
   }
 
