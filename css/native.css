@@ -853,3 +853,13 @@ html.ai-docked .nt-ins-facts { display: none; }
   .nt-detail .ui-finding-insn:last-child { background: var(--nt-fill-2); }
 }
 .app .ui-investigate-hero .ui-investigate-all { background: var(--nt-fill-2); color: var(--nt-label); font-weight: 400; } .app .ui-investigate-all svg { color: var(--nt-tint); }
+
+/* ── the picture beside the bytes ─────────────────────────────────────────
+   One grey in steps, so runs, padding and tables still show as shapes, and the
+   accent only where the bytes are readable text. */
+.app { --px-raw: color-mix(in srgb, var(--nt-label) 17%, var(--nt-window)); --px-ctrl: color-mix(in srgb, var(--nt-label) 10%, var(--nt-window)); --px-zero: color-mix(in srgb, var(--nt-label) 3%, var(--nt-window)); --px-ff: color-mix(in srgb, var(--nt-label) 34%, var(--nt-window)); --px-text: color-mix(in srgb, var(--nt-tint) 36%, var(--nt-window)); }
+:root .app[data-words="4"] .mode-hex .c-ascii span[class]::after { opacity: 1; background: var(--px-raw); }
+:root .app[data-words="4"] .mode-hex .c-ascii .byte-zero.byte-zero::after { background: var(--px-zero); }
+:root .app[data-words="4"] .mode-hex .c-ascii .byte-ctrl.byte-ctrl::after { background: var(--px-ctrl); }
+:root .app[data-words="4"] .mode-hex .c-ascii .byte-text.byte-text::after { background: var(--px-text); }
+:root .app[data-words="4"] .mode-hex .c-ascii .byte-ff.byte-ff::after { background: var(--px-ff); }
