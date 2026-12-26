@@ -131,7 +131,7 @@ try {
   decoderAudit = auditArm64A64DecoderOwnership({
     decoderIdentity:identity,
     decodeWord(word) {
-      return session.decode(bytes32(word), 0x400000n)[0] ?? null;
+      return session.decodeWord(word, 0x400000n);
     },
     liftDecoded(raw, { sourceFamily, item }) {
       const id = `arm64-decoder-denominator:${sourceFamily}:${item.id}`;

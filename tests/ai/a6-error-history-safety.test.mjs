@@ -119,7 +119,7 @@ test('requestJSON and humanError distinguish 401, 501, 429, network, invalid JSO
       name: '501',
       fetchImpl: async () => new Response(JSON.stringify({ error: { code: 'not_implemented', message: 'Not implemented' } }), { status: 501 }),
       expectedKind: 'not_implemented',
-      expectedText: /501|未実装/,
+      expectedText: /501|機能未対応/,
     },
     {
       name: '429',
@@ -191,7 +191,7 @@ test('REG-AI-ERROR-LOCALE: humanError follows the UI language', async () => {
     }
     assert.doesNotMatch(humanError({}), /[\u3040-\u30ff\u4e00-\u9fff]/, 'empty fallback leaked Japanese');
     setLang('ja');
-    assert.match(humanError(caught), /バックエンド未実装（501）/, 'the Japanese UI keeps the Japanese label');
+    assert.match(humanError(caught), /機能未対応（501）/, 'the Japanese UI keeps the Japanese label');
   } finally {
     setLang(prior);
   }
@@ -258,7 +258,7 @@ test('bridge.js does not fall back to local.run on typed turn errors (no double 
 test('agent mode error turn does not duplicate error message in activity and error box', () => {
   const dom = makeMinimalDom();
   try {
-    const errMsg = '認証エラー（401）: ログイン状態または API キーを確認してください。';
+    const errMsg = '認証エラー（401）: ログイン状態または API キーを確認してください。API キーは他者と共有せず、設定画面で正しく入力されているか確認してください。';
     const node = renderAssistantTurn({
       id: 'a-1',
       role: 'assistant',

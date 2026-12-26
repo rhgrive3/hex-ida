@@ -113,8 +113,13 @@ describe('Phase 9b/9c ESM Web Bundle (scripts/build-web.mjs)', () => {
     const cspTag = /<meta\b[^>]*http-equiv="Content-Security-Policy"[^>]*>/;
     assert.ok(sourceHtml.match(cspTag));
     assert.equal(distHtml.match(cspTag)?.[0], sourceHtml.match(cspTag)?.[0]);
-    assert.match(distHtml, /<link rel="stylesheet" href="\.\/css\/app\.css">/);
-    assert.match(distHtml, /<link rel="stylesheet" href="\.\/css\/ux\.css">/);
+    // #10182: ux.css is the one stylesheet link. It imports app.css, inside the
+    // same cascade layer as the other older styles; a second, unlayered link to
+    // app.css would win over all of them.
+    const sheetTags = /<link\b[^>]*\brel="stylesheet"[^>]*>/g;
+    assert.deepEqual(distHtml.match(sheetTags), sourceHtml.match(sheetTags));
+    assert.deepEqual(distHtml.match(sheetTags), ['<link rel="stylesheet" href="./css/ux.css">']);
+    assert.match(fs.readFileSync(path.join(REPO_ROOT, 'css', 'ux.css'), 'utf8'), /@import url\("\.\/app\.css"\) layer\(base\);/);
     const preloadTags = /<link\b[^>]*\brel="(?:module)?preload"[^>]*>/g;
     assert.deepEqual(distHtml.match(preloadTags), sourceHtml.match(preloadTags));
   });

@@ -39,7 +39,7 @@ export const LIMITATION_REASON_CATALOG = Object.freeze({
     en: 'Some instructions or type details were lowered with loss flags.',
   },
   scan_budget_exhausted: {
-    ja: 'スキャン上限に達したため、部分的な結果を返しました。',
+    ja: '走査上限に達したため、部分的な結果を返しました。',
     en: 'Scan budget exhausted; partial results returned.',
   },
   default: {

@@ -29,7 +29,7 @@ const RETRYABLE_STREAM_CODES = new Set([
 export function buildGeminiPayload(report, model, question, thinkingLevel) {
   if (!report || !model) throw new Error('解析対象の関数情報がありません。');
   const assembly = assemblyContext(model);
-  if (!assembly.text) throw new Error('この関数のARM64命令を取り出せませんでした。');
+  if (!assembly.text) throw new Error('この関数の ARM64 命令を取得できませんでした。');
 
   return {
     question: String(question || '').trim(),
@@ -93,7 +93,7 @@ async function streamGeminiAttempt(payload, handlers, signal) {
   });
 
   if (!response.ok) throw await responseError(response);
-  if (!response.body) throw new GeminiStreamError('解析サービスからストリームが返されませんでした。', 'stream_ended_early');
+  if (!response.body) throw new GeminiStreamError('解析サービスから応答データを受信できませんでした。しばらくしてから再試行してください。', 'stream_ended_early');
 
   const MAX_SSE_BUFFER_CHARS = 1024 * 1024;
   const reader = response.body.getReader();
@@ -111,7 +111,7 @@ async function streamGeminiAttempt(payload, handlers, signal) {
       const parsed = takeEvents(buffered);
       buffered = parsed.rest;
       if (buffered.length > MAX_SSE_BUFFER_CHARS) {
-        throw new GeminiStreamError('解析サービスのストリームバッファが上限を超えました。', 'stream_buffer_limit');
+        throw new GeminiStreamError('解析サービスからの応答サイズが上限を超えました。質問や対象範囲を絞って再試行してください。', 'stream_buffer_limit');
       }
       for (const event of parsed.events) {
         if (consumeEvent(event, handlers)) completed = true;
@@ -121,7 +121,7 @@ async function streamGeminiAttempt(payload, handlers, signal) {
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n');
     if (buffered.length > MAX_SSE_BUFFER_CHARS) {
-      throw new GeminiStreamError('解析サービスのストリームバッファが上限を超えました。', 'stream_buffer_limit');
+      throw new GeminiStreamError('解析サービスからの応答サイズが上限を超えました。質問や対象範囲を絞って再試行してください。', 'stream_buffer_limit');
     }
     const tail = takeEvents(buffered);
     for (const event of tail.events) {
@@ -137,7 +137,7 @@ async function streamGeminiAttempt(payload, handlers, signal) {
     reader.releaseLock();
   }
   if (!completed) {
-    throw new GeminiStreamError('解析サービスのストリームが完了前に終了しました。', 'stream_ended_early');
+    throw new GeminiStreamError('解析サービスの応答が完了前に中断されました。再試行してください。', 'stream_ended_early');
   }
   return true;
 }

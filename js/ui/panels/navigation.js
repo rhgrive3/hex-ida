@@ -640,7 +640,7 @@ export function showXrefs(app, target) {
   // Name what the list is for: "参照元: my_puts", not a bare address.
   let targetName = '';
   try { targetName = app.symbols?.label?.(BigInt(target)) || app.symbols?.nameAt?.(BigInt(target)) || ''; } catch { targetName = ''; }
-  const sheet = new Sheet(`${t('xref.title')}: ${prettyName(targetName) || addrHex(target)}`, { onClose:() => controller.abort('xrefs-sheet-closed') });
+  const sheet = new Sheet(`${t('xref.title')}: ${prettyName(targetName) || addrHex(target)}`, { size: 'inspector', onClose:() => controller.abort('xrefs-sheet-closed') });
   const status = el('div', 'hint', t('xref.scanning'));
   const results = list();
   const pageSize = 400;

@@ -70,7 +70,7 @@ export function createPanel({ session, handlers }) {
     onClick: () => { if (session.newConversation()) refresh({ focus: true }); },
   });
   const modes = segmented(MODE_ITEMS, session.mode, (id) => handlers.onMode(id), pick('モード', 'Mode'));
-  const styles = segmented(STYLE_ITEMS, session.style, (id) => handlers.onStyle(id), pick('答え方', 'Answer style'));
+  const styles = segmented(STYLE_ITEMS, session.style, (id) => handlers.onStyle(id), pick('回答スタイル', 'Answer style'));
   const close = uiButton('✕', {
     cls: 'ai-icon-button', ariaLabel: pick('閉じる', 'Close'), onClick: () => handlers.onClose(),
   });
@@ -80,7 +80,7 @@ export function createPanel({ session, handlers }) {
    * in the scrollable context row: at a 340px docked width all four controls
    * in one row clipped their own labels.
    */
-  head.append(sessionButton, newChat, modes, close);
+  head.append(sessionButton, newChat, close);
 
   /* ── context bar ────────────────────────────────────────── */
   const contextBar = h('div', 'ai-context-bar');
@@ -96,7 +96,7 @@ export function createPanel({ session, handlers }) {
     trackExpanded(scopeChip);
   });
   const contextChip = uiButton('', { cls: 'ai-chip ai-context-chip', onClick: () => handlers.onContextTap() });
-  contextBar.append(styles, scopeChip, contextChip);
+  contextBar.append(contextChip);
 
   /* ── conversation ───────────────────────────────────────── */
   const body = h('div', 'ai-conversation');
@@ -120,7 +120,7 @@ export function createPanel({ session, handlers }) {
   input.setAttribute('aria-label', pick('AI への質問', 'Question for the assistant'));
   input.autocapitalize = 'off';
   input.spellcheck = false;
-  const send = uiButton('↑', { cls: 'ai-send', ariaLabel: pick('送る', 'Send') });
+  const send = uiButton('↑', { cls: 'ai-send', ariaLabel: pick('送信', 'Send') });
   send.type = 'submit';
   const stop = uiButton(pick('停止', 'Stop'), { cls: 'ai-chip ai-stop', onClick: () => handlers.onCancel() });
   stop.hidden = true;
@@ -136,7 +136,18 @@ export function createPanel({ session, handlers }) {
   modelChip.addEventListener('click', () => {
     openModelMenu({ button: modelChip, session, capabilities, ja: isJa(), onChange: () => applySelection() });
   });
-  composerBar.append(modelChip, stop);
+  const options = h('div', 'ai-composer-options');
+  options.hidden = true;
+  options.append(modes, styles, scopeChip);
+  const settings = uiButton(pick('設定', 'Options'), {
+    cls: 'ai-chip ai-options-toggle',
+    onClick: () => {
+      options.hidden = !options.hidden;
+      settings.setAttribute('aria-expanded', String(!options.hidden));
+    },
+  });
+  settings.setAttribute('aria-expanded', 'false');
+  composerBar.append(settings, modelChip, stop, options);
   composer.append(input, send, composerBar);
 
   const coarse = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -307,6 +318,8 @@ export function createPanel({ session, handlers }) {
     scopeChip.textContent = pick('範囲: ', 'Scope: ') + scopeLabel(session.scope, isJa());
     const context = handlers.contextLabel();
     contextChip.textContent = context.label;
+    settings.textContent = pick('設定', 'Options');
+    emptyTitle.textContent = context.name || pick('コードについて質問', 'Ask about the code');
     contextChip.hidden = !context.label;
     contextChip.disabled = !context.actionable;
     const ja = isJa();
@@ -342,7 +355,7 @@ export function createPanel({ session, handlers }) {
       button.textContent = ja ? item.ja : item.en;
       button.title = ja ? item.hintJa : item.hintEn;
     }
-    styles.setAttribute('aria-label', pick('答え方', 'Answer style'));
+    styles.setAttribute('aria-label', pick('回答スタイル', 'Answer style'));
     for (const button of styles.querySelectorAll('.ai-seg')) {
       const item = STYLE_ITEMS.find((entry) => entry.id === button.dataset.value);
       if (!item) continue;
@@ -355,7 +368,7 @@ export function createPanel({ session, handlers }) {
     emptyTitle.textContent = pick('表示中のコードについて質問できます。', 'Ask about the code on screen.');
     input.placeholder = pick('この画面について聞く', 'Ask about this screen');
     input.setAttribute('aria-label', pick('AI への質問', 'Question for the assistant'));
-    send.setAttribute('aria-label', pick('送る', 'Send'));
+    send.setAttribute('aria-label', pick('送信', 'Send'));
     stop.textContent = pick('停止', 'Stop');
   }
 

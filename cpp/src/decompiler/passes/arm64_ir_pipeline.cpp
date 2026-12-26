@@ -361,6 +361,10 @@ static bool resolve_user_ctx_call_proto(
   if (resolve_known_library_call_proto(
           sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS),
           pe && (pe->proto_flags & kCallProtoVerifiedImport) != 0u)) {
+    // PR #10186, comment 5057967506 (test_import_tail_returns): notes.names
+    // can supply a label such as strlen without any prototype entry. Keep
+    // its display hint distinguishable from an independent declaration.
+    out->name_only = !pe;
     return true;
   }
 
@@ -570,6 +574,9 @@ bool resolve_known_library_call_proto(
     const uint32_t count = gamma ? 2u : 1u;
     if ((!gamma && !bessel) || count > max_args || !arg_buf) return false;
     *out = hex::abi::CallPrototype{};
+    // #10090, test_import_tail_returns: b j0f@plt forwards float in S0.
+    // The exact signature below is authoritative only for a verified import.
+    out->library_proto = verified_import;
     out->has_args = true;
     out->arg_count = count;
     out->fixed_param_count = static_cast<int32_t>(count);
@@ -587,7 +594,9 @@ bool resolve_known_library_call_proto(
   if (ks->param_count > 0u && !arg_buf) return false;
   *out = hex::abi::CallPrototype{};
   out->has_args = true;
-  out->library_proto = verified_import;
+  // #10090, test_import_tail_returns: cabs has only arity information.
+  // RET_NONE's uint64_t placeholder cannot establish a tail return.
+  out->library_proto = verified_import && ks->ret != hex_known_sigs::RET_NONE;
   out->arg_count = ks->param_count;
   out->variadic = (ks->flags & 1u) != 0u;
   out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;

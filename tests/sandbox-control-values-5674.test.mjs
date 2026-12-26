@@ -95,7 +95,7 @@ test('runInSandbox rejects malformed plugin index before allocating browser reso
       out() {},
       timeout: 100,
     });
-    assert.equal(result.error, 'プラグイン定義番号が無効です。');
+    assert.equal(result.error, 'プラグイン定義の番号が無効です。プラグインの設定を確認してください。');
   }
   assert.equal(coercions, 0, 'invalid index must not invoke caller coercion hooks');
 });
@@ -115,7 +115,7 @@ test('runInSandbox rejects malformed timeout before allocating browser resources
       out() {},
       timeout,
     });
-    assert.equal(result.error, '実行時間制限が無効です。');
+    assert.equal(result.error, '実行時間の上限値が無効です。有効な時間を指定してもう一度お試しください。');
   }
   assert.equal(coercions, 0, 'invalid timeout must not invoke caller coercion hooks');
 });

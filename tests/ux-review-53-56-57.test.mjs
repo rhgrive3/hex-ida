@@ -188,7 +188,7 @@ test('5.3 formatCandidateReason includes concrete details for string-ref, caller
     );
     assert.equal(
       formatCandidateReason({ code: 'crypto-const', detail: { name: 'AES S-box', algo: 'aes' } }),
-      '暗号定数 (AES S-box) を参照',
+      '暗号定数（AES S-box）を参照',
     );
     assert.equal(
       formatCandidateReason({ code: 'store', detail: { field: 'Player.hp' } }),
@@ -285,11 +285,11 @@ test('5.6 reasonText maps all required internal codes in JA and EN and rejects p
     }
     assert.equal(
       reasonText('function-discovery-incomplete'),
-      '関数をまだ全部は見つけていません。',
+      '関数検出がまだ完了していません。完了後に再確認すると件数が増える場合があります。',
     );
     assert.equal(
       reasonText('region0:function-discovery-incomplete'),
-      '関数をまだ全部は見つけていません。',
+      '関数検出がまだ完了していません。完了後に再確認すると件数が増える場合があります。',
     );
     assert.equal(reasonText('constructor'), null);
     assert.equal(reasonText('toString'), null);
@@ -339,12 +339,12 @@ test('5.6 statusNotice, errorState, and appendCompleteness place raw codes insid
     assert.ok(notice);
     const msgEl = notice.querySelector('.ui-status-message');
     assert.ok(msgEl);
-    assert.ok(msgEl.textContent.includes('関数をまだ全部は見つけていません。'));
+    assert.ok(msgEl.textContent.includes('関数検出がまだ完了していません。完了後に再確認すると件数が増える場合があります。'));
     assert.ok(!msgEl.textContent.includes('function-discovery-incomplete'), 'Main message must not dump raw hyphenated code');
 
     const details = notice.querySelector('details');
     assert.ok(details, 'Raw code must be wrapped in <details>');
-    assert.equal(details.querySelector('summary')?.textContent, 'くわしい情報');
+    assert.equal(details.querySelector('summary')?.textContent, '詳細情報');
     assert.equal(details.querySelector('code')?.textContent, 'function-discovery-incomplete');
 
     assert.equal(notice.querySelector('.ui-status-action'), null, 'Function-only discovery has no string continuation');
@@ -366,7 +366,7 @@ test('5.6 statusNotice, errorState, and appendCompleteness place raw codes insid
     assert.ok(!errText.textContent.includes('per-function-budget-exceeded'));
     const errDetails = errNode.querySelector('details');
     assert.ok(errDetails);
-    assert.equal(errDetails.querySelector('summary')?.textContent, 'くわしい情報');
+    assert.equal(errDetails.querySelector('summary')?.textContent, '詳細情報');
     assert.equal(errDetails.querySelector('code')?.textContent, 'per-function-budget-exceeded');
 
     // statusCodeDetails directly

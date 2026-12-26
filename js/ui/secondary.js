@@ -2,7 +2,7 @@ import {
   h, uiButton, screen, card, listRow, sectionTitle, emptyState, bindIndexSearch,
 } from './primitives.js';
 import { pick, lang } from '../i18n.js';
-import { CHAPTERS, loadProgress, saveProgress, chapterById } from '../learn.js';
+import { CHAPTERS, codeLines, loadProgress, saveProgress, chapterById } from '../learn.js';
 import { GLOSSARY, searchGlossary } from '../glossary.js';
 import { toast } from '../ui.js';
 
@@ -103,7 +103,7 @@ function renderSettings(app, router) {
 
     const code = card(pick('コード', 'Code'));
     code.body.append(choiceRow({
-      title: pick('命令の下に解説を表示', 'Explain each instruction'),
+      title: pick('命令の解説を表示', 'Explain each instruction'),
       selected: !!app.prefs.explain,
       toggle: true,
       onClick: () => { app.setExplain(!app.prefs.explain); render(); },
@@ -111,7 +111,7 @@ function renderSettings(app, router) {
     if (app.prefs.explain) {
       code.body.append(settingRow(pick('解説の形式', 'Explanation style'), 'note-style', [
         ['ja', pick('日本語', 'Plain')],
-        ['pseudo', pick('疑似コード', 'Pseudocode')],
+        ['pseudo', pick('疑似C', 'Pseudocode')],
         ['both', pick('両方', 'Both')],
       ], app.prefs.noteStyle || 'ja', (key) => { app.setNoteStyle(key); render(); }));
     }
@@ -124,7 +124,7 @@ function renderSettings(app, router) {
     const about = card(pick('このアプリについて', 'About'));
     about.body.append(listRow({
       title: 'Hex',
-      subtitle: pick('解析は端末内だけで行います', 'Analysis stays on this device'),
+      subtitle: pick('解析は端末内で行います（AI 質問時を除く）', 'Analysis stays on this device'),
       meta: 'Capstone ' + (app.capstoneVersion || '5'),
     }));
     const aboutActions = h('div', 'ui-actions');
@@ -152,31 +152,31 @@ function renderSettings(app, router) {
 const FAQ = [
   [
     ['最初に何をすればいいですか？', 'Where should I start?'],
-    ['「調べる」に、知りたいことを普通の言葉で入力してください。',
+    ['「調べる」タブに、探したい機能やキーワードを入力してください。',
       'Open Investigate and type what you want to know.'],
   ],
   [
-    ['命令のところが「…」のままです', 'Rows show “…”'],
-    ['読み込み中です。少し待つか、スクロールし直してください。', 'Still loading. Wait a moment or scroll again.'],
+    ['命令欄が「…」のまま表示されません', 'Rows show “…”'],
+    ['該当範囲を読み込み中です。少し待つか、スクロールし直してください。', 'Still loading. Wait a moment or scroll again.'],
   ],
   [
-    ['「.byte」ばかり並んでいます', 'Everything shows “.byte”'],
-    ['コードではなくデータの部分です。全体がそうなら、暗号化されたファイルか未対応の CPU かもしれません。',
+    ['「.byte」のみ並んでいます', 'Everything shows “.byte”'],
+    ['命令ではなくデータ領域です。ファイル全体が「.byte」の場合は、暗号化されているか未対応の CPU の可能性があります。',
       'That part is data, not code. If the whole file looks like this, it may be encrypted or for an unsupported CPU.'],
   ],
   [
     ['関数名が出てきません', 'No function names'],
-    ['配布用のアプリでは名前が消されています。Hex は使われ方から役割を推測します。',
+    ['リリースビルドでは関数名が削除（ストリップ）されています。Hex は外部呼び出しや参照関係から役割を推定します。',
       'Released apps usually have names removed. Hex infers the role from how a function is used.'],
   ],
   [
-    ['ファイルはどこかに送られますか？', 'Is my file uploaded?'],
-    ['解析は端末内で行い、送信しません。AI に質問したときだけ、その回答に必要な解析情報を送ります。',
+    ['ファイルはどこかに送信されますか？', 'Is my file uploaded?'],
+    ['解析はブラウザ内（ローカル）で行い、開いたバイナリ本体は外部へ送信しません。AI に質問したときだけ、その回答に必要な解析情報をプロバイダへ送信します。',
       'No. Analysis runs on this device. Only when you ask the AI is the analysis it needs sent.'],
   ],
   [
-    ['大きいファイルでも大丈夫ですか？', 'Can it handle large files?'],
-    ['はい。必要な部分だけを少しずつ読み込みます。',
+    ['大きいファイルでも開けますか？', 'Can it handle large files?'],
+    ['はい。表示に必要な範囲のみを順次読み込むため、大きなファイルでも閲覧できます。',
       'Yes. Only the parts you need are loaded.'],
   ],
 ];
@@ -215,20 +215,20 @@ function renderHelp(app, router) {
   const shortcutItems = [
     ['Ctrl/Cmd+K · / · G', '検索 / ジャンプを開く', 'Open search / Jump to address'],
     ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
-    ['N', '名前を付ける（リネーム）', 'Rename function or symbol'],
+    ['N', 'リネーム', 'Rename function or symbol'],
     [';', 'メモを追加・編集', 'Add or edit comment'],
-    ['X', '参照元を見る（関数では「呼び出し」タブ）', 'Show cross-references (the Calls tab for a function)'],
-    ['Space', 'アセンブリと疑似Cを切り替え（コードの行でも使えます）', 'Toggle assembly / Pseudo-C (also on a code line)'],
+    ['X', '参照元（Xref）を表示します（関数内では「呼び出し」タブ）。', 'Show cross-references (the Calls tab for a function)'],
+    ['Space', 'アセンブリと疑似C を切り替えます（コード行でも使用可能）。', 'Toggle assembly / Pseudo-C (also on a code line)'],
     ['Y', '型を編集（変数・関数）', 'Edit type (variable or function)'],
     ['Shift+S', '値の流れをたどる（スライス）', 'Trace a value (slice)'],
     ['Shift+E', '相互運用データを書き出す', 'Export interop data'],
     ['B', 'ブックマークを切り替え', 'Toggle bookmark'],
-    ['A', '命令をアセンブルして書き換える（パッチ）', 'Assemble / patch the instruction'],
+    ['A', '命令をアセンブルして書き換えます（パッチ）。', 'Assemble / patch the instruction'],
     ['Shift+I', '条件分岐を反対にする', 'Invert the conditional branch'],
-    ['Shift+N', '命令を nop にする（決して飛ばない・呼び出しを飛ばす）', 'Convert to nop (never branch / skip call)'],
-    ['Ctrl/Cmd+Z', '直前の名前・メモ・パッチを元に戻す', 'Undo last rename, comment or patch'],
+    ['Shift+N', '命令を NOP に置き換えます（分岐や呼び出しの無効化）。', 'Convert to nop (never branch / skip call)'],
+    ['Ctrl/Cmd+Z', '直前の名前変更・メモ・パッチを元に戻します。', 'Undo last rename, comment or patch'],
     ['Ctrl/Cmd+F', '現在の画面内を検索', 'Find in current view'],
-    ['?', 'ヘルプ・ショートカット一覧を開く', 'Open Help & shortcuts'],
+    ['?', 'ヘルプとショートカット一覧を開きます。', 'Open Help & shortcuts'],
   ];
   for (const [keys, ja, en] of shortcutItems) {
     const row = h('div', 'ui-shortcut');
@@ -272,7 +272,7 @@ function chapterBlock(app, router, block) {
     case 'h': return h('h3', 'ui-learn-heading', block.text);
     case 'code': {
       const pre = h('pre', 'ui-learn-code');
-      pre.append(h('code', null, Array.isArray(block.lines) ? block.lines.join('\n') : String(block.lines || '')));
+      pre.append(codeLines(h('code'), block.lines));
       return pre;
     }
     case 'note': return h('aside', 'ui-learn-note', block.text);
@@ -295,6 +295,40 @@ function chapterBlock(app, router, block) {
   }
 }
 
+/*
+ * The chapters, and beside them in a wide window the one being read. On a
+ * phone the list and a chapter are two screens (css/native.css shows one).
+ */
+function chapterList(router, progress, { next = -1, open = null } = {}) {
+  const rows = list();
+  CHAPTERS.forEach((chapter, index) => {
+    const row = listRow({
+      title: chapter.title,
+      subtitle: chapter.subtitle,
+      onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id)),
+    });
+    const number = h('span', 'ui-lesson-number', progress[chapter.id] ? '✓' : String(index + 1));
+    if (progress[chapter.id]) number.setAttribute('aria-label', pick('読了', 'Complete'));
+    if (chapter === open) row.setAttribute('aria-current', 'page');
+    else if (index === next) row.setAttribute('aria-current', 'step');
+    row.prepend(number);
+    rows.append(row);
+  });
+  return rows;
+}
+
+/** One part of a list-and-content screen. `side` hides it on a phone. */
+function pane(cls, side = false) { return h('div', cls + (side ? ' nt-wide-only' : '')); }
+
+function chapterText(app, router, chapter) {
+  const doc = h('article', 'ui-learning-doc');
+  for (const block of chapter.blocks || []) {
+    const node = chapterBlock(app, router, block);
+    if (node) doc.append(node);
+  }
+  return doc;
+}
+
 function renderChapter(app, router, chapter) {
   const index = CHAPTERS.indexOf(chapter);
   const s = screen(chapter.title, {
@@ -314,14 +348,18 @@ function renderChapter(app, router, chapter) {
       router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id) + '&v=' + Date.now(), { replace: true });
     },
   }));
-  s.body.append(navTop);
-
-  const doc = h('article', 'ui-learning-doc');
-  for (const block of chapter.blocks || []) {
-    const node = chapterBlock(app, router, block);
-    if (node) doc.append(node);
-  }
-  s.body.append(doc);
+  navTop.firstElementChild.classList.add('nt-phone-only');
+  const side = pane('nt-list-pane', true);
+  const toGlossary = h('div', 'ui-learning-nav');
+  toGlossary.append(uiButton(pick('用語集を開く', 'Open glossary'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn?mode=glossary') }));
+  side.append(toGlossary, chapterList(router, progress, { open: chapter }));
+  const text = pane('nt-text-pane');
+  const heading = pane('nt-text-title', true);
+  heading.setAttribute('aria-hidden', 'true'); // the screen's own heading says it
+  heading.append(h('span', null, pick(`第${index + 1}章`, `Chapter ${index + 1}`)), h('strong', null, chapter.title));
+  s.body.classList.add('nt-reader');
+  s.body.append(side, text);
+  text.append(navTop, heading, chapterText(app, router, chapter));
 
   const nav = h('div', 'ui-learning-nav');
   if (index > 0) nav.append(uiButton(pick('← 前の章', '← Previous'), {
@@ -334,18 +372,20 @@ function renderChapter(app, router, chapter) {
       router.navigate('/learn?chapter=' + encodeURIComponent(CHAPTERS[index + 1].id));
     },
   }));
-  s.body.append(nav);
+  text.append(nav);
   return { root: s.root };
 }
 
-function renderGlossary(router, selectedTerm) {
+function renderGlossary(router, selectedTerm, query = '') {
   const entry = selectedTerm && Object.hasOwn(GLOSSARY, selectedTerm) ? GLOSSARY[selectedTerm] : null;
   const s = screen(pick('用語集', 'Glossary'), {
     id: 'learn',
   });
   const top = h('div', 'ui-learning-nav');
   top.append(uiButton(pick('← 学習コース', '← Learning'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn') }));
-  s.body.append(top);
+  s.body.classList.add('nt-reader');
+  const side = pane('nt-list-pane', !!entry);
+  const text = pane('nt-text-pane', !entry);
 
   if (entry) {
     const term = card(entry.term, { subtitle: entry.read && entry.read !== entry.term ? entry.read : '' });
@@ -360,38 +400,59 @@ function renderGlossary(router, selectedTerm) {
       }
       term.body.append(related);
     }
-    s.body.append(term.root);
-    return { root: s.root };
-  }
+    text.append(term.root);
+  } else text.append(emptyState(pick('用語を選んでください', 'Choose a term')));
 
   const field = h('input', 'ui-search-field');
   field.type = 'search';
   field.placeholder = pick('用語を検索', 'Search terms');
   field.autocomplete = 'off'; field.autocapitalize = 'off'; field.spellcheck = false;
+  field.value = query;
   const results = list();
   const render = () => {
     results.replaceChildren();
     const ids = searchGlossary(field.value);
     if (!ids.length) {
-      results.append(emptyState(pick('見つかりません', 'Nothing found'), pick('別の言葉で検索してください。', 'Try another term.')));
+      results.append(emptyState(pick('見つかりません', 'Nothing found'), pick('別のキーワードで検索してください。', 'Try another term.')));
       return;
     }
     for (const id of ids) {
       const item = Object.hasOwn(GLOSSARY, id) ? GLOSSARY[id] : null;
       if (!item) continue;
-      results.append(listRow({ title: item.term, subtitle: item.short, onClick: () => router.navigate('/learn?term=' + encodeURIComponent(id)) }));
+      const row = listRow({ title: item.term, subtitle: item.short, onClick: () => {
+        const words = field.value.trim();
+        router.navigate('/learn?term=' + encodeURIComponent(id) + (words ? '&q=' + encodeURIComponent(words) : ''));
+      } });
+      if (item === entry) row.setAttribute('aria-current', 'page');
+      results.append(row);
     }
   };
   const { cancel: cancelSearch } = bindIndexSearch(field, render, 80);
   field.setAttribute('aria-label', field.placeholder);
-  s.body.append(field, results);
+  const head = h('div', 'nt-list-head');
+  head.append(top, field);
+  side.append(head, results);
+  if (entry) {
+    // On a phone the way back stands above the term, as before.
+    const back = h('div', 'ui-learning-nav nt-phone-only');
+    back.append(uiButton(pick('← 学習コース', '← Learning'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/learn') }));
+    text.prepend(back);
+  }
+  s.body.append(side, text);
   render();
+  if (entry) {
+    requestAnimationFrame?.(() => {
+      const current = results.querySelector?.('[aria-current="page"]');
+      if (current?.isConnected) side.scrollTop = Math.max(0, current.offsetTop - side.clientHeight / 2);
+    });
+    return { root: s.root, dispose: cancelSearch };
+  }
   return { root: s.root, focus: () => field.focus(), dispose: cancelSearch };
 }
 
 function renderLearn(app, router, route) {
   const term = route?.query?.get('term');
-  if (term) return renderGlossary(router, term);
+  if (term) return renderGlossary(router, term, route.query.get('q') || '');
   if (route?.query?.get('mode') === 'glossary') return renderGlossary(router, null);
   const chapterId = route?.query?.get('chapter');
   const chapter = chapterId ? chapterById(chapterId) : null;
@@ -420,22 +481,15 @@ function renderLearn(app, router, route) {
     cls: 'ui-secondary-action ui-reset-progress', onClick: () => { saveProgress({}); router.navigate('/learn?reset=' + Date.now(), { replace: true }); },
   }));
   progressCard.body.append(progressActions);
-  s.body.append(progressCard.root);
-
-  const rows = list();
-  CHAPTERS.forEach((chapter, index) => {
-    const row = listRow({
-      title: chapter.title,
-      subtitle: chapter.subtitle,
-      onClick: () => router.navigate('/learn?chapter=' + encodeURIComponent(chapter.id)),
-    });
-    const number = h('span', 'ui-lesson-number', progress[chapter.id] ? '✓' : String(index + 1));
-    if (progress[chapter.id]) number.setAttribute('aria-label', pick('読了', 'Complete'));
-    if (index === next) row.setAttribute('aria-current', 'step');
-    row.prepend(number);
-    rows.append(row);
-  });
-  s.body.append(rows);
+  const side = pane('nt-list-pane');
+  side.append(progressCard.root, chapterList(router, progress, { next, open: null }));
+  const text = pane('nt-text-pane', true);
+  const shown = CHAPTERS[next >= 0 ? next : 0];
+  const heading = pane('nt-text-title');
+  heading.append(h('span', null, pick(`第${CHAPTERS.indexOf(shown) + 1}章`, `Chapter ${CHAPTERS.indexOf(shown) + 1}`)), h('strong', null, shown.title));
+  text.append(heading, chapterText(app, router, shown));
+  s.body.classList.add('nt-reader');
+  s.body.append(side, text);
   return { root: s.root };
 }
 

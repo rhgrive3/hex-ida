@@ -243,7 +243,7 @@ export function assemble(text, at, options = {}) {
     const built = assembleOne(parts[i], BigInt.asUintN(64, base + BigInt(words.length * 4)), options);
     if (built.error) {
       if (parts.length === 1) return built;
-      return { error: `${i + 1} 命令目 (${parts[i]}): ${built.error}`, errorEn: `Instruction ${i + 1} (${parts[i]}): ${built.errorEn || built.error}`, line: i };
+      return { error: `${i + 1} 命令目（${parts[i]}）: ${built.error}`, errorEn: `Instruction ${i + 1} (${parts[i]}): ${built.errorEn || built.error}`, line: i };
     }
     const n = built.bytes.length / 4;
     for (let k = 0; k < n; k++) {
@@ -288,7 +288,7 @@ function assembleOneRaw(text, at, options = {}) {
   if (mn === 'ret') {
     if (ops.length === 0) return word(0xD65F03C0);
     const reg = regInfo(ops[0]);
-    if (!reg || reg.sp || reg.zr || reg.bits !== 64) return { error: 'ret の右側は 64bit 汎用レジスタ（x0〜x30）で指定してください。', errorEn: 'ret expects a 64-bit general-purpose register (x0–x30).' };
+    if (!reg || reg.sp || reg.zr || reg.bits !== 64) return { error: 'ret の右側は 64 ビット汎用レジスタ（x0〜x30）で指定してください。', errorEn: 'ret expects a 64-bit general-purpose register (x0–x30).' };
     return word(0xD65F0000 | (reg.num << 5));
   }
   if (mn === 'brk') { const imm = immOf(ops[0]); if (imm == null || imm < 0n || imm > 0xFFFFn) return { error: 'brk の値は 0〜0xFFFF です。', errorEn: 'brk immediate must be 0–0xFFFF.' }; return word(0xD4200000 | (Number(imm) << 5)); }
@@ -363,7 +363,7 @@ function assembleOneRaw(text, at, options = {}) {
   const bc = /^b\.(\w+)$/.exec(mn);
   if (bc) {
     const condName = COND_ALIASES[bc[1]] || bc[1];
-    const cond = CONDS.indexOf(condName); if (cond < 0) return { error: '知らない条件です: ' + bc[1], errorEn: 'Unknown condition code: ' + bc[1] };
+    const cond = CONDS.indexOf(condName); if (cond < 0) return { error: '未対応の条件です: ' + bc[1], errorEn: 'Unknown condition code: ' + bc[1] };
     const target = branchTarget(ops[0], options); if (target == null) return { error: '飛び先のアドレスが読めません。', errorEn: 'Cannot read the branch target.' };
     if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。', errorEn: 'Branch target must be 4-byte aligned.' };
     const delta = (target - at) / 4n; if (delta < -(1n << 18n) || delta >= (1n << 18n)) return { error: '条件分岐の飛び先が遠すぎます（±1 MB まで）。', errorEn: 'Conditional branch target out of range (±1 MB).' };
@@ -494,8 +494,8 @@ export function decodeArm64PatchWord(wordVal, at = 0n) {
 
 function word(v) { const out = new Uint8Array(4); out[0] = v & 0xff; out[1] = (v >>> 8) & 0xff; out[2] = (v >>> 16) & 0xff; out[3] = (v >>> 24) & 0xff; return { bytes: out }; }
 function checkOperandArity(mn, ops) {
-  if (mn === 'nop') return ops.length === 0 ? null : { error: 'nop は operand を取りません。', errorEn: 'nop takes no operands.' };
-  if (mn === 'ret') return ops.length <= 1 ? null : { error: 'ret は 0 または 1 個の operand（x0〜x30）で指定してください。', errorEn: 'ret takes 0 or 1 operand (x0–x30).' };
+  if (mn === 'nop') return ops.length === 0 ? null : { error: 'nop はオペランドを取りません。', errorEn: 'nop takes no operands.' };
+  if (mn === 'ret') return ops.length <= 1 ? null : { error: 'ret は 0 個または 1 個のオペランド（x0〜x30、省略時は x30）で指定してください。', errorEn: 'ret takes 0 or 1 operand (x0–x30).' };
   if (mn === 'brk') return ops.length === 1 ? null : { error: 'brk は即値 1 個（#0〜#65535）で指定してください。', errorEn: 'brk takes 1 immediate operand (#0–#65535).' };
   if (mn === 'mov' || mn === 'movz' || mn === 'movn') {
     if (ops.length === 2) return null;
@@ -531,7 +531,7 @@ export function suggestPatches(mn, opsStr, addr, options = {}) {
   const arch = String(options?.arch || '').toLowerCase();
   const base = (mn || '').toLowerCase(); const out = [];
   if (arch === 'x86_64' || arch === 'x64' || arch === 'amd64') {
-    out.push({ id: 'nop', label: '何もしない（nop / 90）', why: '1バイトの nop で置き換えます。', text: '90', hex: true });
+    out.push({ id: 'nop', label: '何もしない（nop / 90）', why: '1 バイトの nop で置き換えます。', text: '90', hex: true });
     if (options?.atFunctionStart !== false) {
       out.push({ id: 'always_false', label: '常に 0 を返す（xor eax, eax; ret）', why: '戻り値 0 で即座に終了します。', text: '31 C0 C3', hex: true });
       out.push({ id: 'always_true', label: '常に 1 を返す（mov eax, 1; ret）', why: '戻り値 1 で即座に終了します。', text: 'B8 01 00 00 00 C3', hex: true });
@@ -573,17 +573,17 @@ export function suggestPatches(mn, opsStr, addr, options = {}) {
     }
   }
   if (base === 'bl' || base === 'blr') {
-    out.push({ id: 'ret0', label: '呼び出しをやめて 0 を返す（mov w0, #0）', why: 'その関数を呼ばずに「失敗（0）」を返させます。チェック関数を無効にするときの定番です。', text: 'mov w0, #0' });
+    out.push({ id: 'ret0', label: '呼び出しをやめて戻り値を 0 に置き換える（mov w0, #0／元の呼び出し先は実行されません）', why: 'その関数を呼ばずに「失敗（0）」を返させます。チェック関数を無効にするときの定番です。', text: 'mov w0, #0' });
     out.push({ id: 'ret1', label: '呼び出しをやめて 1 を返す（mov w0, #1）', why: 'その関数を呼ばずに「成功（1）」を返させます。', text: 'mov w0, #1' });
-    out.push({ id: 'retNeg1', label: '呼び出しをやめて -1 を返す（movn w0, #0）', why: 'その関数を呼ばずに「エラー（-1）」を返させます。', text: 'movn w0, #0' });
+    out.push({ id: 'retNeg1', label: '呼び出しをやめて -1（32 ビット）を返す（movn w0, #0）', why: 'その関数を呼ばずに 32 ビットの「エラー（-1）」を返させます（64 ビット戻り値では movn x0, #0 が必要です）。', text: 'movn w0, #0' });
   }
   if (base === 'ret') out.push({ id: 'brk', label: 'ここで止める（brk #0）', why: '通ったかどうかを確かめるための印です。', text: 'brk #0' });
   const availableBytes = Number(options?.availableBytes || 0);
   if (availableBytes >= 8 && options?.atFunctionStart !== false) {
-    out.push({ id: 'always_true', label: '常に true (1) を返す（mov w0, #1; ret）', why: 'この位置から先を実行せず、戻り値 1（true）で即座に関数を終了します（2 命令 / 8 バイト）。', text: 'mov w0, #1; ret', bytes: 8 });
-    out.push({ id: 'always_false', label: '常に false (0) を返す（mov w0, #0; ret）', why: 'この位置から先を実行せず、戻り値 0（false）で即座に関数を終了します（2 命令 / 8 バイト）。', text: 'mov w0, #0; ret', bytes: 8 });
+    out.push({ id: 'always_true', label: '常に true（1）を返す（mov w0, #1; ret）', why: 'この位置から先を実行せず、戻り値 1（true）で即座に関数を終了します（2 命令 / 8 バイト）。', text: 'mov w0, #1; ret', bytes: 8 });
+    out.push({ id: 'always_false', label: '常に false（0）を返す（mov w0, #0; ret）', why: 'この位置から先を実行せず、戻り値 0（false）で即座に関数を終了します（2 命令 / 8 バイト）。', text: 'mov w0, #0; ret', bytes: 8 });
     out.push({ id: 'always_9999', label: '常に 9999 を返す（mov w0, #9999; ret）', why: '数値系関数のテスト用に 9999 を返して終了します（2 命令 / 8 バイト）。', text: 'mov w0, #9999; ret', bytes: 8 });
-    out.push({ id: 'always_neg1', label: '常に -1 を返す（movn w0, #0; ret）', why: 'この位置から先を実行せず、戻り値 -1 で即座に関数を終了します（2 命令 / 8 バイト）。', text: 'movn w0, #0; ret', bytes: 8 });
+    out.push({ id: 'always_neg1', label: '常に -1（32 ビット）を返す（movn w0, #0; ret）', why: 'この位置から先を実行せず、32 ビット戻り値 -1 で即座に関数を終了します（2 命令 / 8 バイト。64 ビット戻り値では movn x0, #0 が必要です）。', text: 'movn w0, #0; ret', bytes: 8 });
   }
   void addr; return out;
 }

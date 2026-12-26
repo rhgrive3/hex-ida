@@ -1,6 +1,7 @@
 import { readdirSync, statSync } from 'node:fs';
+import os from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnAsync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -33,6 +34,54 @@ function runIsolatedTest(file, { cwd, spawn = spawnSync } = {}) {
   return child;
 }
 
+function isSerialSensitivePhase12Test(file, root) {
+  const rel = relative(root, file).replaceAll('\\', '/');
+  return /(?:^|\/)(?:performance|benchmark|verif(?:ier|ication))\/|budget\.test\.mjs$|issue-8652-bounded-remote-admission\.test\.mjs$|issue-8737-swift-conformance-join-index\.test\.mjs$/i.test(rel);
+}
+
+function runIsolatedTestAsync(file, { cwd, activeChildren } = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const proc = spawnAsync(process.execPath, [
+      '--test',
+      '--test-reporter=spec',
+      resolve(file),
+    ], {
+      cwd,
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    activeChildren?.add(proc);
+    let stdout = '';
+    let stderr = '';
+    let bufferedBytes = 0;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      activeChildren?.delete(proc);
+      fn(value);
+    };
+    const appendChunk = (chunk, isStderr) => {
+      bufferedBytes += Buffer.byteLength(chunk, 'utf8');
+      if (bufferedBytes > CHILD_MAX_BUFFER) {
+        proc.kill('SIGKILL');
+        finish(rejectPromise, new Error(`phase12: maxBuffer exceeded for ${file}`));
+        return;
+      }
+      if (isStderr) stderr += chunk;
+      else stdout += chunk;
+    };
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => appendChunk(chunk, false));
+    proc.stderr.on('data', (chunk) => appendChunk(chunk, true));
+    proc.once('error', (error) => finish(rejectPromise, error));
+    proc.once('close', (status, signal) => {
+      finish(resolvePromise, { status, signal, stdout, stderr });
+    });
+  });
+}
+
 function outputOf(child) {
   return [child?.stdout, child?.stderr]
     .filter((value) => value != null && String(value).length > 0)
@@ -44,10 +93,49 @@ export async function runPhase12Tests(argv = [], { root = ROOT, cwd = REPOSITORY
   if (argv.length) throw new TypeError(`phase12: unknown test argument: ${argv[0]}`);
   const testFiles = findTests(root);
   console.log(`Phase 12 tests: discovered ${testFiles.length} files`);
+  const concurrency = spawn === spawnSync
+    ? Math.min(testFiles.length, Math.max(1, Math.min(4, os.availableParallelism())))
+    : 1;
+  const children = new Array(testFiles.length);
+  if (concurrency <= 1) {
+    for (let index = 0; index < testFiles.length; index += 1) {
+      children[index] = runIsolatedTest(testFiles[index], { cwd, spawn });
+    }
+  } else {
+    const parallelIndices = [];
+    const serialIndices = [];
+    for (let index = 0; index < testFiles.length; index += 1) {
+      if (isSerialSensitivePhase12Test(testFiles[index], root)) serialIndices.push(index);
+      else parallelIndices.push(index);
+    }
+    if (parallelIndices.length > 0) {
+      let nextPos = 0;
+      const activeChildren = new Set();
+      const worker = async () => {
+        while (true) {
+          const pos = nextPos++;
+          if (pos >= parallelIndices.length) return;
+          const index = parallelIndices[pos];
+          children[index] = await runIsolatedTestAsync(testFiles[index], { cwd, activeChildren });
+        }
+      };
+      try {
+        const workerCount = Math.min(parallelIndices.length, concurrency);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      } catch (error) {
+        for (const proc of activeChildren) proc.kill('SIGKILL');
+        throw error;
+      }
+    }
+    for (const index of serialIndices) {
+      children[index] = runIsolatedTest(testFiles[index], { cwd, spawn });
+    }
+  }
   let passed = 0;
   const failures = [];
-  for (const file of testFiles) {
-    const child = runIsolatedTest(file, { cwd, spawn });
+  for (let index = 0; index < testFiles.length; index += 1) {
+    const file = testFiles[index];
+    const child = children[index];
     if (child?.status === 0) {
       passed++;
       continue;

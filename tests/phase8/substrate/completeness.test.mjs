@@ -27,11 +27,13 @@ function productionRuns(id, count) {
   return Array.from({ length: count }, () => decompileEntry(entry, { index, deterministicTransforms: false }).result);
 }
 
+const saturatedRuns = productionRuns(SATURATED, 25);
+
 test('a truncated rewrite is reported as partial, never as complete', () => {
   // The regression for the P8-0 finding: before the repair this function could
   // report rewriteBudgetExceeded true alongside degraded false and no
   // completeness answer at all.
-  for (const result of productionRuns(SATURATED, 25)) {
+  for (const result of saturatedRuns) {
     const pipeline = result.ctx.decompilerPipeline;
     assert.ok(['complete', 'partial'].includes(pipeline.completeness), 'the pipeline must answer the completeness question');
     if (result.metrics.rewriteBudgetExceeded) {
@@ -46,7 +48,7 @@ test('every result marked complete is the same result', () => {
   // exists: the canonical answer is unique, and anything else is labelled.
   const canonical = new Set();
   let completeSeen = 0;
-  for (const result of productionRuns(SATURATED, 25)) {
+  for (const result of saturatedRuns) {
     if (result.ctx.decompilerPipeline.completeness !== 'complete') continue;
     completeSeen += 1;
     canonical.add(JSON.stringify({

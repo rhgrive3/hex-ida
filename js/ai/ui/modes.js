@@ -9,12 +9,12 @@ import { MODES, STYLES, SCOPES } from '../prompts/compose.js';
 export { MODES, STYLES, SCOPES };
 
 export const MODE_ITEMS = Object.freeze([
-  { id: 'chat', ja: 'チャット', en: 'Chat', hintJa: 'いまの画面について、すぐ答える', hintEn: 'Fast answers about what is on screen' },
-  { id: 'agent', ja: 'エージェント', en: 'Agent', hintJa: '探して・たどって・確かめる', hintEn: 'Search, trace and verify' },
+  { id: 'chat', ja: 'チャット', en: 'Chat', hintJa: '表示中の画面について即座に回答します。', hintEn: 'Fast answers about what is on screen' },
+  { id: 'agent', ja: 'エージェント', en: 'Agent', hintJa: '探索・追跡・検証', hintEn: 'Search, trace and verify' },
 ]);
 
 export const STYLE_ITEMS = Object.freeze([
-  { id: 'beginner', ja: '簡潔', en: 'Brief', hintJa: '結論から。用語に注釈', hintEn: 'Conclusion first, terms explained' },
+  { id: 'beginner', ja: '簡潔', en: 'Brief', hintJa: '結論を優先し、用語に簡潔な注釈を付けます。', hintEn: 'Conclusion first, terms explained' },
   { id: 'analyst', ja: '詳細', en: 'Detailed', hintJa: 'アドレスと事実を網羅', hintEn: 'Dense addresses and facts' },
 ]);
 

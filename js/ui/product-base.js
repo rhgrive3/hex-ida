@@ -67,6 +67,8 @@ import {
 import { createAssemblyPane } from './assembly-pane.js';
 import { createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
+import { WIDE_WINDOW } from './window-size.js';
+import { indexColumns } from './index-columns.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -472,7 +474,7 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
   if (typeof document !== 'undefined') {
     try {
       toast(text(
-        label ? `「${String(label).slice(0, 32)}」への参照元が見つからないため、データ番地を開きます。` : '参照元が見つからないため、データ番地を開きます。',
+        label ? `「${String(label).slice(0, 32)}」への参照元（Xref）が見つからないため、データのアドレスを開きます。` : '参照元（Xref）が見つからないため、データのアドレスを開きます。',
         'No code references found; opening data address.',
       ));
     } catch { recordFallback('product-base:catch_L429'); }
@@ -816,7 +818,7 @@ export function functionActionMenuItems(app, addr, { assistant = null, anchor = 
     { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
     { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, name()) },
     { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-    ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
+    ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する（Shift+Y）', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
     ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
   ];
 }
@@ -824,8 +826,8 @@ export function functionActionMenuItems(app, addr, { assistant = null, anchor = 
 export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-btn', stopPropagation = false, onToggled = null } = {}) {
   const isSaved = () => !!app.bookmarks?.has?.(addr);
   const starTitle = (saved) => saved
-    ? text('ブックマークを解除 (B)', 'Remove bookmark (B)')
-    : text('ブックマークに追加 (B)', 'Bookmark function (B)');
+    ? text('ブックマークを解除（B）', 'Remove bookmark (B)')
+    : text('ブックマークに追加（B）', 'Bookmark function (B)');
   const btn = uiButton('', {
     cls,
     ariaLabel: isSaved() ? text('ブックマークを解除', 'Remove bookmark') : text('ブックマークに追加', 'Bookmark function'),
@@ -1018,9 +1020,9 @@ export function renderBinaryUnboundCard(app, { title = null, subtitle = null } =
     uiButton(text('サンプルで試す', 'Try sample'), { cls: 'ui-secondary-action', onClick: () => app?.openSample?.() }),
   );
   const state = emptyState(
-    title || text('前回のファイルがまだ開かれていません', 'Previous file is not open yet'),
+    title || text('前回のファイルがまだ開かれていません。', 'Previous file is not open yet'),
     subtitle || text(
-      'ページを再読み込みした後はバイナリをもう一度開く必要があります。「前回のファイルを開く」から続きを再開できます。',
+      'ページを再読み込みした後は、バイナリを再度開く必要があります。「前回のファイルを開く」から作業を再開できます。',
       'After reloading, reopen the binary to continue viewing this function or code. Use "Open previous file" to resume.',
     ),
     actions,
@@ -1584,10 +1586,12 @@ if (app.store?.get?.('fileInfo')) {
 
   if (app.store?.get?.('fileInfo')) {
     const overview = uiButton(text('ファイル全体を自動解析', 'Analyse the whole file'), {
-      cls: 'ui-secondary-action ui-investigate-all', icon: 'results',
-      onClick: () => requireFile(app, () => app.openOverview()),
+      cls: 'ui-primary-action ui-investigate-all', icon: 'results',
+      onClick: () => requireFile(app, () => app.openOverview({
+        onReport: () => { if (!disposed) router.navigate('/results'); },
+      })),
     });
-    s.body.append(overview);
+    suggestions.after(overview);
   }
 
   const initialQuery = route?.query?.get?.('q') || '';
@@ -1985,7 +1989,7 @@ function getClassEntities(app) {
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
       const metaParts = [swiftBridge
-        ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)')
+        ? text('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)')
         : text('Objective-C クラス', 'Objective-C Class')];
       if (swiftBridge && swiftBridge !== strName) metaParts.push(swiftBridge);
       if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} method${methods === 1 ? '' : 's'}`));
@@ -2014,7 +2018,7 @@ function getClassEntities(app) {
         ? text('Swift 構造体', 'Swift Struct')
         : t.kind === 'enum'
           ? text('Swift 列挙型', 'Swift Enum')
-          : (bridge ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
+          : (bridge ? text('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
       const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
       const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
       const metaParts = [kindLabel];
@@ -2037,7 +2041,7 @@ function getClassEntities(app) {
       const name = c?.name;
       if (!name || seen.has('cxx:' + name)) continue;
       seen.add('cxx:' + name);
-      const metaParts = [text('C++ クラス (RTTI/vtable)', 'C++ Class (RTTI/vtable)')];
+      const metaParts = [text('C++ クラス（RTTI / vtable）', 'C++ Class (RTTI/vtable)')];
       if (c.vtable != null) metaParts.push('vtable ' + addressText(c.vtable));
       else if (c.typeinfo != null) metaParts.push('typeinfo ' + addressText(c.typeinfo));
       items.push({
@@ -2074,7 +2078,7 @@ function getClassEntities(app) {
     const name = c?.className || c?.name;
     if (!name || seen.has('cxx:' + name)) continue;
     seen.add('cxx:' + name);
-    const metaParts = [text('C++ クラス (RTTI)', 'C++ Class (RTTI)')];
+    const metaParts = [text('C++ クラス（RTTI）', 'C++ Class (RTTI)')];
     const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
     if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} method${mCount === 1 ? '' : 's'}`));
     const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
@@ -2300,7 +2304,7 @@ function getDataEntities(app) {
       const fieldCount = s.fields?.length || s.members?.length || 0;
       const metaParts = [text('構造体', 'Struct')];
       if (s.size) metaParts.push(sizeText(s.size));
-      if (fieldCount) metaParts.push(text(`${fieldCount} メンバ`, `${fieldCount} members`));
+      if (fieldCount) metaParts.push(text(`${fieldCount} メンバー`, `${fieldCount} members`));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
@@ -2583,12 +2587,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (savedChip) {
       const count = bookmarkListOf(app).length;
-      savedChip.textContent = text(`保存済み (${count})`, `Saved (${count})`);
+      savedChip.textContent = text(`保存済み（${count}）`, `Saved (${count})`);
       savedChip.setAttribute('aria-pressed', String(filterMode === 'saved'));
     }
     if (editedChip) {
       const count = collectEditedFunctions(app).size;
-      editedChip.textContent = text(`編集済み (${count})`, `Edited (${count})`);
+      editedChip.textContent = text(`編集済み（${count}）`, `Edited (${count})`);
       editedChip.setAttribute('aria-pressed', String(filterMode === 'edited'));
     }
     if (libraryChip) {
@@ -2819,10 +2823,38 @@ function renderExplorer(app, router, route, routeContext = {}) {
       content.append(emptyState(text('見つかりません', 'Nothing found'), emptyText, fallbackAction));
       return;
     }
-    virtual = new VirtualList({ items, rowHeight: indexRowHeight(), ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    virtual = new VirtualList({ items, rowHeight: indexRowHeight(), dense: indexRowHeight() < 44, ariaLabel: text('索引の結果', 'Explorer results'), renderRow });
+    if (scope === 'functions') {
+      // Column titles sort the table, like any list with columns.
+      const columns = h('div', 'nt-columns');
+      for (const [key, label] of [['name', text('名前', 'Name')], ['address', text('アドレス', 'Address')], ['size', text('大きさ', 'Size')]]) {
+        const column = uiButton(label, { cls: 'nt-column', pressed: sortMode === key, onClick: () => { sortSelect.value = key; sortSelect.dispatchEvent(new Event('change')); } });
+        column.dataset.column = key;
+        columns.append(column);
+      }
+      // Where the menu of orders has no room, its fourth order stands here.
+      const priority = uiButton(text('優先度', 'Rank'), { cls: 'nt-column', pressed: sortMode === 'priority', ariaLabel: text('優先度順', 'Sort by priority'), onClick: () => { sortSelect.value = 'priority'; sortSelect.dispatchEvent(new Event('change')); } });
+      priority.dataset.column = 'priority';
+      columns.append(priority);
+      content.append(columns);
+    } else {
+      const columns = indexColumns(scope);
+      if (columns) content.append(columns);
+    }
     content.append(virtual.root);
     const more = content.querySelector('.ui-explorer-more');
-    if (more) content.append(more);
+    if (more) {
+      content.append(more);
+      // Continue scrolling without replacing the first page. Keep page jumps for
+      // distant addresses and stop automatically growing very large queries.
+      const list = virtual.root;
+      if (queryOffset === 0 && items.length < 2000) {
+        list.addEventListener('scroll', () => {
+          if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
+              list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();
+        }, { passive: true });
+      }
+    }
     if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
   };
 
@@ -3015,7 +3047,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
           const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
           // Show C++/Swift/Rust names demangled, as a disassembler list does.
-          return listRow({
+          const row = listRow({
             title: prettyName(item.name) || item.name,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
             meta: item.size != null ? String(item.size) + ' B' : (sortMode === 'size' ? text('サイズ未確定', 'Size unknown') : ''),
@@ -3023,6 +3055,19 @@ function renderExplorer(app, router, route, routeContext = {}) {
             action,
             onClick: () => openAddressTarget(app, router, itemAddr),
           });
+          row.classList.add('ui-index-function');
+          if (/^(sub_|loc_|fun_)[0-9a-f]+$/i.test(item.name)) row.classList.add('is-unnamed');
+          const size = Number(item.size ?? fnSizeOf(itemAddr));
+          // A following symbol bounds the gap, not the size of this function.
+          const next = size > 0 ? null : app.symbols?.nextFunctionStart?.(itemAddr);
+          const span = next == null ? size : Number(next - itemAddr);
+          if (Number.isFinite(span) && span > 0) {
+            const bar = h('span', next == null ? 'ui-fn-size' : 'ui-fn-size is-gap');
+            bar.title = next == null ? size + ' B' : text('次の関数まで ', 'To next function: ') + span + ' B';
+            bar.style.setProperty('--extent', Math.min(100, Math.log2(span + 1) * 6) + '%');
+            row.querySelector('.ui-list-row-main')?.append(bar, h('span', 'nt-size mono', span.toLocaleString() + ' B'));
+          }
+          return row;
         }, hiddenCount ? text(`ライブラリに ${hiddenCount.toLocaleString()} 件あります。`, `${hiddenCount.toLocaleString()} matches are in libraries.`) : text('関数名がまだ復元されていない可能性があります。', 'Function names may not be recovered yet.'),
           hiddenCount
             ? uiButton(text('ライブラリも表示', 'Show libraries'), { cls: 'ui-secondary-action', onClick: () => setHideLibrary(false) })
@@ -3088,7 +3133,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           onProgress: (p) => {
             if (!current() || !p?.totalRegions) return;
             const msgEl = loadingLabel(loadingEl);
-            if (msgEl) msgEl.textContent = text(`文字列を走査しています… (${p.regionIndex + 1}/${p.totalRegions} 領域)`, `Scanning strings… (${p.regionIndex + 1}/${p.totalRegions} regions)`);
+            if (msgEl) msgEl.textContent = text(`文字列を走査しています…（${p.regionIndex + 1}/${p.totalRegions} 領域）`, `Scanning strings… (${p.regionIndex + 1}/${p.totalRegions} regions)`);
           },
         });
         if (!current()) return;
@@ -3137,7 +3182,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const entry = h('div', 'ui-class-tree-entry');
         entry.append(
           h('span', 'ui-hint', text(
-            'クラスツリー（名前空間・クラスごとの関数の一覧）は、アプリ全体の解析のあとで作られます。',
+            'クラスツリー（名前空間・クラスごとの関数一覧）は、バイナリ全体の解析完了後に生成されます。',
             'The class tree (functions grouped by namespace and class) is built by the whole-app analysis.',
           )),
           uiButton(text('全体を解析する', 'Analyse the app'), { cls: 'ui-secondary-action', onClick: () => app.openOverview() }),
@@ -3672,7 +3717,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
      list comes first (the X key goes there too). */
   const functionXrefsButton = () => {
     const btn = uiButton(text('参照元', 'Xrefs'), { icon: 'callers', cls: 'ui-secondary-action', onClick: () => router.navigate(functionTabPath(addr, 'calls')) });
-    btn.title = text('この関数の参照元（呼び出し元）を見る (X)', 'Show what calls this function (X)');
+    btn.title = text('この関数の参照元（呼び出し元）を見る（X）', 'Show what calls this function (X)');
     return btn;
   };
   const onPseudocodeContextMenu = (event) => {
@@ -3698,9 +3743,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const menuTarget = event.target;
     if (tokTarget.kind === 'local' || tokTarget.kind === 'param') {
       menu([
-        { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
-        { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
-        ...(app.v6?.openSlicePanel ? [{ label: text('データの流れをたどる (Shift+S)', 'Data slice (Shift+S)'), action: async () => {
+        { label: text('変数の名前を変更（N）', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
+        { label: text('変数の型を編集（Y）', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
+        ...(app.v6?.openSlicePanel ? [{ label: text('データの流れをたどる（Shift+S）', 'Data slice (Shift+S)'), action: async () => {
           // Trace from the line the menu was opened on, not the line that
           // happened to be selected before.
           const va = await pseudocodeLineAddressAt(menuTarget);
@@ -3713,13 +3758,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       menu([
         { label: text('参照元', 'Xrefs'), action: () => requireFile(app, () => showXrefs(app, tokTarget.va)) },
         { label: text('中身を開く', 'Open its data'), action: () => { openGlobalData(app, router, tokTarget.va, tokTarget.name); } },
-        { label: text('名前を変更 (N)', 'Rename (N)'), action: () => showRename(app, tokTarget.va) },
+        { label: text('名前を変更（N）', 'Rename (N)'), action: () => showRename(app, tokTarget.va) },
         ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'function') {
       menu([
-        { label: text('関数の名前を変更 (N)', 'Rename function (N)'), action: () => showRename(app, tokTarget.va) },
-        { label: text('関数の型を編集 (Y)', 'Edit function type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: 'function', name: tokTarget.name }) },
+        { label: text('関数の名前を変更（N）', 'Rename function (N)'), action: () => showRename(app, tokTarget.va) },
+        { label: text('関数の型を編集（Y）', 'Edit function type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: 'function', name: tokTarget.name }) },
         ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     }
@@ -3856,9 +3901,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const recovered = summaryText(res);
     const recoveredStatus = summaryEvidenceStatus(res);
     const ownerLead = ownerFact.unique
-      ? text(`${ownerFact.unique.className} の ${ownerFact.unique.sel || 'メソッド'} としてruntime metadataから一意に識別されています。`, `Runtime metadata uniquely identifies this as ${ownerFact.unique.sel || 'a method'} on ${ownerFact.unique.className}.`)
+      ? text(`${ownerFact.unique.className} の ${ownerFact.unique.sel || 'メソッド'} として実行時メタデータから一意に識別されています。`, `Runtime metadata uniquely identifies this as ${ownerFact.unique.sel || 'a method'} on ${ownerFact.unique.className}.`)
       : ownerFact.candidates.length
-        ? text('この実装アドレスは複数のObjective-Cメソッドで共有されています。候補を確認してください。', 'This implementation address is shared by multiple Objective-C methods; review the candidates below.')
+        ? text('この実装アドレスは複数の Objective-C メソッドで共有されています。候補を確認してください。', 'This implementation address is shared by multiple Objective-C methods; review the candidates below.')
         : text('命令列と参照関係から、この関数の役割を確認できます。', 'Use the instructions and references below to determine this function’s role.');
     summary.body.append(h('p', 'ui-lead', recovered || ownerLead));
     summary.body.append(evidenceBadge(recovered ? recoveredStatus : ownerFact.status));
@@ -3958,7 +4003,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           return parts.join(' ').trim();
         }).filter(Boolean).join(', ');
         recoveredCard.body.append(listRow({
-          title: text(`推定フィールド (${classFields.length} 件)`, `Inferred fields (${classFields.length})`),
+          title: text(`推定フィールド（${classFields.length} 件）`, `Inferred fields (${classFields.length})`),
           subtitle: fieldSummary || text(`${targetClassName} のフィールド`, `Fields on ${targetClassName}`),
           meta: String(targetClassName),
           mono: true,
@@ -4350,7 +4395,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBar.open() });
-    findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
+    findBtn.title = text('関数内を検索（Ctrl+F）', 'Find in function (Ctrl+F)');
     const cleanToggle = uiButton(text('整形表示', 'Clean View'), {
       cls: 'ui-secondary-action',
       pressed: cleanViewOn,
@@ -4514,7 +4559,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
       if (elapsedSec >= 2 && labelEl) {
-        labelEl.textContent = text(`${activeLoadingBase} (${elapsedSec}秒)`, `${activeLoadingBase} (${elapsedSec}s)`);
+        labelEl.textContent = text(`${activeLoadingBase}（${elapsedSec} 秒）`, `${activeLoadingBase} (${elapsedSec}s)`);
       }
     }, 500);
 
@@ -4600,7 +4645,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudo-C'));
         } });
         const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
-        findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
+        findBtn.title = text('関数内の文字を検索（Ctrl+F）', 'Find text in this function (Ctrl+F)');
         // One row of actions; display toggles (Wrap / Clean View / type
         // definitions) are grouped in the provenance view's "View" menu. The
         // assembly is the アセンブリ tab, so it has no button here.
@@ -4863,7 +4908,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     disposeGraphWraps();
     const mode = h('div', 'ui-graph-shell');
     const graphHost = h('div', 'ui-graph-host');
-    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('flow') })));
+    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('flow'), instructions: true })));
     highlightGraphNode(graphHost, graph.nodes, syncAddressFor(app, addr));
     const list = h('details', 'ui-graph-text');
     list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -5028,7 +5073,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           disposeGraphWraps();
           const mode = h('div', 'ui-graph-shell');
           const graphHost = h('div', 'ui-graph-host');
-          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, { viewKey: graphViewKey('flow') })));
+          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, { viewKey: graphViewKey('flow'), instructions: true })));
           highlightGraphNode(graphHost, nodes, syncAddressFor(app, addr));
           const list = h('details', 'ui-graph-text');
           list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -5190,7 +5235,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         expand.setAttribute('aria-expanded', 'false');
         body.append(expand);
       };
-      const callersCard = card(text(`呼び出し元 (${callers.length}${callersTruncated ? '+' : ''})`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
+      const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
@@ -5215,13 +5260,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
         appendCalls(callersCard.body, list);
         if (callersTruncated) {
-          callersCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+          callersCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
             onClick: () => { callersLimit += 50; void renderCalls(); },
           }));
         }
       }
-      const calleesCard = card(text(`呼び出し先 (${callees.length}${calleesTruncated ? '+' : ''})`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
+      const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
       if (!callees.length) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
@@ -5241,7 +5286,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
         appendCalls(calleesCard.body, list);
         if (calleesTruncated) {
-          calleesCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+          calleesCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
             onClick: () => { calleesLimit += 50; void renderCalls(); },
           }));
@@ -5266,8 +5311,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const nameEvidence = app.symbols?.nameEvidence?.(addr);
     const boundaryStatus = provenanceStatus(boundaryEvidence);
     const nameStatus = provenanceStatus(nameEvidence);
-    stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
-    stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
+    stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source === 'unverified' ? '' : boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
+    stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source === 'unverified' ? '' : nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
 
     const deterministic = Array.isArray(res.evidence) ? res.evidence : [];
     deterministic.slice(0, 80).forEach((item, index) => stack.append(listRow({
@@ -5337,8 +5382,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const nameEvidence = app.symbols?.nameEvidence?.(addr);
         const boundaryStatus = provenanceStatus(boundaryEvidence);
         const nameStatus = provenanceStatus(nameEvidence);
-        stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
-        stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
+        stack.append(listRow({ title: text('関数境界', 'Function boundary'), subtitle: addressText(addr), meta: boundaryEvidence?.source === 'unverified' ? '' : boundaryEvidence?.source || text('由来不明', 'unknown source'), badge: evidenceBadge(boundaryStatus === 'manual' ? 'unverified' : boundaryStatus) }));
+        stack.append(listRow({ title: text('関数名', 'Function name'), subtitle: name || text('シンボル名なし', 'No symbol name'), meta: nameStatus === 'manual' ? text('手動 / User', 'Manual / User') : (nameEvidence?.source === 'unverified' ? '' : nameEvidence?.source || ''), badge: evidenceBadge(nameStatus === 'manual' ? 'unverified' : nameStatus) }));
 
         const items = Array.isArray(res.value) ? res.value : [];
         items.forEach((item, index) => {
@@ -5773,7 +5818,7 @@ async function importDeltaFromProduct(app, router = null) {
       const currentName = String(app.store?.get?.('fileInfo')?.name || text('現在', 'current'));
       const currentHash = String(app._currentDeltaFingerprint?.()?.sha256 || app.store?.get?.('fileInfo')?.sha256 || '').slice(0, 12) || '—';
       const msg = text(
-        `この差分は別のバイナリで作成されています。強制的に読み込みますか？\n\n差分: ${importedName} (${importedHash})\n現在: ${currentName} (${currentHash})`,
+        `この差分は別のバイナリで作成されています。強制的に読み込みますか？\n\n差分: ${importedName}（${importedHash}）\n現在: ${currentName}（${currentHash}）`,
         `This delta was created for a different binary. Import anyway?\n\nDelta: ${importedName} (${importedHash})\nCurrent: ${currentName} (${currentHash})`,
       );
       const proceed = await confirmActionDialog(
@@ -6010,13 +6055,13 @@ function renderAdvanced(app) {
       { icon: 'tools', title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
       { icon: 'diff', title: text('前のバージョンと比べる', 'Compare with a previous version'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
-    [text('プロジェクト（作業のすべて）', 'Project (all of your work)'), [
-      { icon: 'export', title: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
-      { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じファイルを開いているときだけ復元', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
+    [text('プロジェクト（全作業データ）', 'Project (all of your work)'), [
+      { icon: 'export', title: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
+      { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
-    [text('変更点だけ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
-      { icon: 'export', title: text('変更点を書き出す (.json)', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む (.json)', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
+    [text('変更差分のみ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
+      { icon: 'export', title: text('変更点を書き出す（.json）', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
+      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -6039,10 +6084,10 @@ function renderAdvanced(app) {
  */
 const DECOMPILE_WARNING_TEXT = [
   [/^Semantic IR is explicitly truncated/, () => ['意味解析の範囲が途中で切れています（関数の後ろのほうは未解析のため部分表示）。', 'The Semantic IR is truncated; later parts of the function may be missing (partial).']],
-  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を lossless に保てなかったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
+  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を欠損なく保持できなかったため、関数全体を簡易版の逆コンパイラで表示しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; disconnected or indirect targets/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、未接続または間接分岐先があるため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but disconnected or indirect targets caused the entire function to use the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックしか扱えなかったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered only ${m[1]}/${m[2]} basic blocks, so the entire function used the fallback decompiler.`]],
-  [/^(\d+) exception landing-pad Basic Block\(s\)/, (m) => [`通常本体は意味解析で生成し、分離した例外ランディングパッド ${m[1]} ブロックのみ局所的に簡易版／アセンブリで補っています（部分フォールバック）。`, `Main body uses Semantic IR; only ${m[1]} isolated exception landing-pad block(s) use local fallback/assembly (partial fallback).`]],
+  [/^(\d+) exception landing-pad Basic Block\(s\)/, (m) => [`通常本体は意味解析で生成し、分離した例外ランディングパッド ${m[1]} ブロックのみ局所的に簡易版／アセンブリで補っています（一部のみ簡易版へ切り替え）。`, `Main body uses Semantic IR; only ${m[1]} isolated exception landing-pad block(s) use local fallback/assembly (partial fallback).`]],
   [/^Semantic IR has (\d+) unsupported instruction\(s\)/, (m) => [`未対応命令が ${m[1]} 個あったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR encountered ${m[1]} unsupported instruction(s), so the entire function used the fallback decompiler.`]],
   [/^Semantic IR decompiler fallback:\s*(.+)/, (m) => [`意味解析の途中でエラー（${m[1]}）が出たため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR failed (${m[1]}), so the entire function used the fallback decompiler.`]],
   [/^Semantic IR is unavailable/, () => ['この関数は意味解析が利用できないため、関数全体を簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the entire function used the fallback decompiler.']],
@@ -6092,7 +6137,9 @@ function decompileNotice(res) {
   const summary = h('summary', null);
   summary.setAttribute('aria-label', summaryText);
   summary.title = summaryText;
-  summary.append(h('span', 'ui-decompile-notice-text', summaryText));
+  const brief = warnings.length ? text(`注意 ${warnings.length}件`, `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`)
+    : partial ? text('一部の結果', 'Partial result') : text('簡易版', 'Fallback');
+  summary.append(h('span', 'ui-decompile-notice-text', brief));
   if (partial || warnings.length || fallback) {
     const compact = h('span', 'ui-notice-compact');
     if (warnings.length) {
@@ -6102,7 +6149,7 @@ function decompileNotice(res) {
     compact.setAttribute('aria-hidden', 'true');
     summary.append(compact);
   }
-  disclosure.append(summary);
+  disclosure.append(summary, h('p', 'ui-hint', summaryText));
   for (const line of unique) disclosure.append(h('p', null, line));
   if (warnings.length || res?.status?.reason) {
     const info = h('details', 'ui-status-details');
@@ -6263,7 +6310,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     setAttrIfChanged(star, 'aria-label', saved
       ? text(`${lbl} のブックマークを解除`, `Remove bookmark: ${lbl}`)
       : text(`${lbl} をブックマークに追加`, `Bookmark: ${lbl}`));
-    const title = `${lbl} (B)`;
+    const title = text(`${lbl}（B）`, `${lbl} (B)`);
     if (star.title !== title) star.title = title;
     star.hidden = false;
   };
@@ -6279,23 +6326,38 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   fn.addEventListener('click', onFnClick, sigOpts);
   detachFns.push(() => fn.removeEventListener?.('click', onFnClick));
 
+  const openPseudocode = (target, addr) => {
+    if (target == null) {
+      toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
+      return;
+    }
+    const targetBig = BigInt(target);
+    const query = addr != null && BigInt(addr) !== targetBig ? ('?addr=' + BigInt(addr).toString()) : '';
+    if (addr != null) setSyncAddress(app, targetBig, addr);
+    router.navigate('/function/' + targetBig.toString() + '/pseudocode' + query);
+  };
   const pseudo = uiButton(text('疑似C', 'Pseudo-C'), {
     cls: 'addr-pseudo',
     ariaLabel: text('現在の関数を疑似Cで開く', 'Open current function as pseudocode'),
-    onClick: () => requireFile(app, () => {
-      const target = fnStart ?? currentFunctionAddr(app);
-      if (target == null) {
-        toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
-        return;
-      }
-      const targetBig = BigInt(target);
-      const query = curAddr != null && BigInt(curAddr) !== targetBig ? ('?addr=' + BigInt(curAddr).toString()) : '';
-      if (curAddr != null) setSyncAddress(app, targetBig, curAddr);
-      router.navigate('/function/' + targetBig.toString() + '/pseudocode' + query);
-    }),
+    onClick: () => requireFile(app, () => openPseudocode(fnStart ?? currentFunctionAddr(app), curAddr)),
   });
+  // REG-INSPECTOR-ADDRESS (#10182): the pane below the code keeps explaining
+  // the selected line after it has scrolled away, while this bar moves on to
+  // the top line. Its buttons name their own address: with 0x490 explained
+  // and 0x7000 on top, 「書き換え」 must patch 0x490, never 0x7000.
+  const onLineAction = (event) => {
+    const { action, address } = event.detail || {};
+    if (typeof address !== 'bigint') return;
+    requireFile(app, () => {
+      if (action === 'xrefs') showXrefs(app, address);
+      else if (action === 'patch') inlinePatchAddress(app, address);
+      else if (action === 'pseudo') openPseudocode(app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null, address);
+    });
+  };
+  addrbar.addEventListener('hex:line-action', onLineAction, sigOpts);
+  detachFns.push(() => addrbar.removeEventListener?.('hex:line-action', onLineAction));
   pseudo.hidden = true;
-  pseudo.title = text('現在の関数を疑似Cで開く (Space)', 'Open current function as pseudocode (Space)');
+  pseudo.title = text('現在の関数を疑似Cで開く（Space）', 'Open current function as pseudocode (Space)');
 
   const addrXrefs = uiButton(text('参照元', 'Xrefs'), {
     cls: 'addr-xrefs',
@@ -6309,7 +6371,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     }),
   });
   addrXrefs.hidden = true;
-  addrXrefs.title = text('このアドレスへの参照元を見る (X)', 'Show cross-references to this address (X)');
+  addrXrefs.title = text('このアドレスへの参照元を見る（X）', 'Show cross-references to this address (X)');
 
   const search = uiButton(text('バイト検索', 'Find bytes'), {
     cls: 'addr-search',
@@ -6326,7 +6388,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
       inlinePatchAddress(app, BigInt(curAddr));
     }),
   });
-  patchHere.title = text('この行をその場で書き換える (A)', 'Patch this line in place (A)');
+  patchHere.title = text('この行をその場で書き換える（A）', 'Patch this line in place (A)');
   patchHere.setAttribute('aria-label', patchHere.title);
   const patchList = uiButton('', {
     cls: 'addr-patches',
@@ -6348,22 +6410,39 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   // screens (A1-b), but on a 375px phone it simply cut "Find bytes" to
   // "Find by" with no sign that more controls follow. Mark the bar while
   // content is hidden past its right edge so CSS can fade that edge.
-  addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
+  const more = uiButton('•••', {
+    cls: 'addr-more', icon: 'more', iconOnly: true, ariaLabel: text('コードの操作', 'Code actions'),
+    onClick: () => {
+      const rect = more.getBoundingClientRect();
+      const entries = [addrXrefs, patchHere, patchList, search]
+        .filter(button => !button.hidden && !button.disabled)
+        .map(button => ({ label:button.textContent, action:() => button.click() }));
+      if (cur) entries.unshift({ label:text('ジャンプ', 'Jump') + ' · ' + cur.textContent, action:() => cur.click() });
+      if (regionLabel?.textContent) entries.push({
+        label:text('区画を切り替える', 'Switch section') + ' · ' + regionLabel.textContent,
+        action:() => regionLabel.click(),
+      });
+      menu(entries, rect.left + rect.width / 2, rect.bottom);
+    },
+  });
+  more.setAttribute('aria-haspopup', 'menu');
+  addrbar.append(pseudo, addrXrefs, patchHere, patchList, search, more);
   const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow, observe: observeAddrbarChild, tracksContent: addrbarOverflowTracksContent } = bindAddrbarOverflow(addrbar);
   detachFns.push(detachAddrbarOverflow);
 
   const refreshLanguage = () => {
+    more.setAttribute('aria-label', text('コードの操作', 'Code actions'));
     const jumpLabel = text('アドレスへジャンプ', 'Jump to address');
     if (cur) { cur.setAttribute('aria-label', jumpLabel); cur.title = jumpLabel; }
     const sectionLabel = text('区画を切り替える', 'Switch section');
     if (regionLabel) { regionLabel.setAttribute('aria-label', sectionLabel); regionLabel.title = sectionLabel; }
     fn.setAttribute('aria-label', text('この関数を開く', 'Open this function'));
     syncAddrStar();
-    const pseudoTitle = text('現在の関数を疑似Cで開く (Space)', 'Open current function as pseudocode (Space)');
+    const pseudoTitle = text('現在の関数を疑似Cで開く（Space）', 'Open current function as pseudocode (Space)');
     pseudo.textContent = text('疑似C', 'Pseudo-C');
     pseudo.setAttribute('aria-label', pseudoTitle);
     pseudo.title = pseudoTitle;
-    const xrefTitle = text('このアドレスへの参照元を見る (X)', 'Show cross-references to this address (X)');
+    const xrefTitle = text('このアドレスへの参照元を見る（X）', 'Show cross-references to this address (X)');
     addrXrefs.textContent = text('参照元', 'Xrefs');
     addrXrefs.setAttribute('aria-label', xrefTitle);
     addrXrefs.title = xrefTitle;
@@ -6432,7 +6511,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   const modeToolbar = modeSwitch?.parentNode || null;
   const modeHome = explainBtn?.nextSibling || null;
   const modes = h('span', 'addr-modes');
-  const wideMq = typeof window !== 'undefined' ? window.matchMedia?.('(min-width: 900px)') : null;
+  const wideMq = typeof window !== 'undefined' ? window.matchMedia?.(WIDE_WINDOW) : null;
   const placeModes = () => {
     if (!modeSwitch || !explainBtn || !modeToolbar || !wideMq) return;
     const inBar = !!wideMq.matches;
@@ -6482,6 +6561,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     fn.remove();
     star.remove();
     pseudo.remove();
+    more.remove();
     addrXrefs.remove();
     patchHere.remove();
     patchList.remove();
@@ -6805,7 +6885,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const setPlaceholder = () => {
     input.placeholder = narrow?.matches
       ? text('検索', 'Search')
-      : text('検索・アドレス・> コマンド・? AIに質問', 'Search, address, > command, ? ask AI');
+      : text('検索・アドレス・> コマンド・? AI に質問', 'Search, address, > command, ? ask AI');
   };
   setPlaceholder();
   narrow?.addEventListener?.('change', setPlaceholder);
@@ -6987,7 +7067,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
         rememberQuery(q, app);
         runInvestigation(app, q);
       }),
-      button(text('AIに聞く', 'Ask AI'), 'chip', () => {
+      button(text('AI に聞く', 'Ask AI'), 'chip', () => {
         sheet.close();
         const assistant = getAssistant?.();
         if (assistant) assistant.ask(q);
@@ -7062,7 +7142,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', 'false');
       const left = h('span', 'ui-command-result-main');
-      if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
+      if (item.kind === 'command') {
+        const key = ({
+          jump:'forward', search:'investigate', interop:'exchange', xrefs:'callers',
+          recover:'reset', pseudocode:'code', functions:'explorer', agent:'assistant',
+          ai:'assistant', rename:'patch', slice:'tree', strings:'report', bookmarks:'bookmark',
+        })[item.command] || item.command;
+        const glyph = uiIcon(key) || uiIcon('advanced');
+        if (glyph) left.append(glyph);
+      } else if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
       const symbol = ['function', 'external', 'data'].includes(item.kind);
       const title = h('span', 'ui-command-result-title' + (symbol ? ' mono' : ''), symbol ? prettyName(item.title) : item.title);
       if (symbol) title.title = item.title;
@@ -7080,7 +7168,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       )
         ? String(item.subtitle || '')
         : (item.addr != null ? addressText(item.addr) : '');
-      const right = h('span', 'ui-command-result-addr mono', rightText);
+      const right = h('span', 'ui-command-result-addr mono', item.kind === 'command' ? item.shortcut || '' : rightText);
       li.append(left, right);
       li.addEventListener('mousedown', (event) => { event.preventDefault(); });
       li.addEventListener('click', (event) => {
@@ -7590,7 +7678,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     ariaLabel: text('前の画面へ戻る', 'Go back'),
     onClick: () => goBack(),
   });
-  backBtn.title = text('前の画面へ戻る (Alt+← / ⌘[)', 'Go back (Alt+Left / Cmd+[)');
+  backBtn.title = text('前の画面へ戻る（Alt+← / ⌘[）', 'Go back (Alt+Left / Cmd+[)');
   backBtn.hidden = true;
   bindHistoryMenuTriggers(backBtn, -1);
   const forwardBtn = uiButton('→', {
@@ -7599,32 +7687,32 @@ export function installProductUI(app, { beforeStart } = {}) {
     ariaLabel: text('次の画面へ進む', 'Go forward'),
     onClick: () => goForward(),
   });
-  forwardBtn.title = text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
-  forwardBtn.hidden = true;
+  forwardBtn.title = text('次の画面へ進む（Alt+→）', 'Go forward (Alt+Right)');
+  forwardBtn.disabled = true;
   bindHistoryMenuTriggers(forwardBtn, 1);
   const undoBtn = uiButton('↶', {
     icon: 'undo', iconOnly: true,
     cls: 'ui-chrome-undo',
-    ariaLabel: text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)'),
+    ariaLabel: text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)'),
     onClick: () => {
       if (typeof app.undoEdit === 'function') app.undoEdit();
       else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
       syncUndoRedoButtons();
     },
   });
-  undoBtn.title = text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)');
+  undoBtn.title = text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)');
   undoBtn.setAttribute('data-action', 'undo');
   const redoBtn = uiButton('↷', {
     icon: 'redo', iconOnly: true,
     cls: 'ui-chrome-redo',
-    ariaLabel: text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)'),
+    ariaLabel: text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)'),
     onClick: () => {
       if (typeof app.redoEdit === 'function') app.redoEdit();
       else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
       syncUndoRedoButtons();
     },
   });
-  redoBtn.title = text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)');
+  redoBtn.title = text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)');
   redoBtn.setAttribute('data-action', 'redo');
   const syncUndoRedoButtons = () => {
     const canUndo = typeof app?.canUndoEdit === 'function'
@@ -7644,15 +7732,15 @@ export function installProductUI(app, { beforeStart } = {}) {
 
   const syncNavButtons = () => {
     backBtn.hidden = !canGoBack();
-    forwardBtn.hidden = !canGoForward();
+    forwardBtn.disabled = !canGoForward();
     const backDest = router.backLabel?.() || '';
     const fwdDest = router.forwardLabel?.() || '';
     backBtn.title = backDest
-      ? text(`戻る: ${backDest} (Alt+← / ⌘[)`, `Back: ${backDest} (Alt+Left / Cmd+[)`)
-      : text('前の画面へ戻る (Alt+← / ⌘[)', 'Go back (Alt+Left / Cmd+[)');
+      ? text(`戻る: ${backDest}（Alt+← / ⌘[）`, `Back: ${backDest} (Alt+Left / Cmd+[)`)
+      : text('前の画面へ戻る（Alt+← / ⌘[）', 'Go back (Alt+Left / Cmd+[)');
     forwardBtn.title = fwdDest
-      ? text(`進む: ${fwdDest} (Alt+→)`, `Forward: ${fwdDest} (Alt+Right)`)
-      : text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
+      ? text(`進む: ${fwdDest}（Alt+→）`, `Forward: ${fwdDest} (Alt+Right)`)
+      : text('次の画面へ進む（Alt+→）', 'Go forward (Alt+Right)');
   };
 
   const deltaStrip = h('div', 'ui-delta-strip');
@@ -7994,7 +8082,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     const hasFile = !!app.store.get('fileInfo');
     menu([
       ...(hasFile ? [
-        ...(globalThis.matchMedia?.('(min-width: 900px) and (max-width: 1279px)')?.matches ? [
+        ...(globalThis.matchMedia?.('(max-width: 1279px)')?.matches ? [
           { header: text('編集', 'Edit'), section: true },
           { label: text('バイト検索', 'Find bytes'), action: () => showSearchPanel(app, { kind: 'hex' }) },
           { label: undoBtn.title, disabled: undoBtn.disabled, action: () => undoBtn.click() },
@@ -8005,10 +8093,10 @@ export function installProductUI(app, { beforeStart } = {}) {
         ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
         { icon: menuIcon('patch'), label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
         { header: text('保存と共有', 'Save and share'), section: true },
-        { icon: menuIcon('export'), label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
+        { icon: menuIcon('export'), label: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
         { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
+        { icon: menuIcon('report'), label: text('レポートを書き出す（HTML）', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
+        { icon: menuIcon('report'), label: text('レポートを書き出す（Markdown）', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
         ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('エクスポート / インポート', 'Export / Import'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
         { header: text('アプリ', 'App'), section: true },
       ] : []),
@@ -8387,8 +8475,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     backBtn.setAttribute('aria-label', text('前の画面へ戻る', 'Go back'));
     forwardBtn.setAttribute('aria-label', text('次の画面へ進む', 'Go forward'));
     syncNavButtons();
-    deltaExportBtn.textContent = text('差分を書き出し (.json)', 'Export delta (.json)');
-    deltaImportBtn.textContent = text('差分を読み込み (.json)', 'Import delta (.json)');
+    deltaExportBtn.textContent = text('差分を書き出し（.json）', 'Export delta (.json)');
+    deltaImportBtn.textContent = text('差分を読み込み（.json）', 'Import delta (.json)');
     deltaResetBtn.textContent = text('リセット', 'Reset');
     deltaDismissBtn.setAttribute('aria-label', text('閉じる', 'Dismiss'));
     syncDeltaStrip();

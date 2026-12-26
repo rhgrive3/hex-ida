@@ -73,7 +73,7 @@ function candidateAliasAnswer(query) {
 const floorFactory = () => (left, right) => aliasMemoryRegions(left, right);
 const phase7Factory = ({ ir, cfg, ssa }) => createPhase7AliasSolver({ ir, cfg, ssa }).queryAlias;
 
-export { solverFor, phase7Factory, floorFactory };
+export { solverFor, phase7Factory, floorFactory, acceptedCheckpoints };
 
 function acceptedCheckpoints() {
   if (!fs.existsSync(CHECKPOINT_LEDGER)) return [];

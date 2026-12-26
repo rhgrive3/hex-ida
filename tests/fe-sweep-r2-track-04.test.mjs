@@ -46,8 +46,8 @@ test('R2-T4-03: child sheets return to parent via closeChildSheet instead of des
   assert.match(deletion, /backToList\(\);\s*toast\('削除しました'\);/);
   assert.match(toolsBaseSrc, /onChange\?\.\(\);\s*closeChildSheet\(sheet\);\s*toast\(pick\('パッチを元に戻しました'/);
   assert.match(toolsBaseSrc, /onChange\?\.\(\);\s*closeChildSheet\(sheet\);\s*toast\(pick\('書き換えを登録しました/);
-  assert.match(toolsBaseSrc, /closeChildSheet\(s\);\s*render\(\);\s*toast\('入れました'\);/);
-  assert.match(toolsBaseSrc, /closeChildSheet\(s\);\s*render\(\);\s*toast\(res\.added\.length \+ ' 個入りました'\);/);
+  assert.match(toolsBaseSrc, /closeChildSheet\(s\);\s*render\(\);\s*toast\('登録しました'\);/);
+  assert.match(toolsBaseSrc, /closeChildSheet\(s\);\s*render\(\);\s*toast\(res\.added\.length \+ ' 件を登録しました'\);/);
 });
 
 test('R2-T4-04: showPatches goAddr and showPlugins URL import do not call close() before await', () => {
@@ -56,7 +56,7 @@ test('R2-T4-04: showPatches goAddr and showPlugins URL import do not call close(
     'showPatches goAddr must not call sh.close() before awaiting instructionAt',
   );
   assert.ok(
-    !toolsBaseSrc.includes("sh.close();\n        toast('取り寄せています…');\n        const res = await app.plugins.installFromUrl"),
+    !toolsBaseSrc.includes("sh.close();\n        toast('取得中…');\n        const res = await app.plugins.installFromUrl"),
     'showPlugins URL import must not call sh.close() before awaiting installFromUrl',
   );
   assert.match(toolsBaseSrc, /closeChildSheet\(sh\);\s*showPatchEditor\(app,\s*addr,\s*null,\s*\{\s*onChange:\s*render\s*\}\);/);
@@ -66,7 +66,7 @@ test('R2-T4-04: showPatches goAddr and showPlugins URL import do not call close(
 test('R2-T4-05: showPlugins runPlugin updates status hint on completion and catches rejections', () => {
   assert.match(toolsBaseSrc, /const status = el\('div', 'hint', pick\('実行しています…', 'Running…'\)\);\s*const out = el\('div', 'codeview small'\);\s*s\.body\.append\(status, out\);/);
   assert.match(toolsBaseSrc, /status\.textContent = pick\('完了しました。', 'Finished\.'\);/);
-  assert.match(toolsBaseSrc, /\}\)\.catch\(\(err\) => \{\s*if \(!isCurrent\(\)\) return;\s*status\.textContent = pick\('エラーが発生しました。', 'Error occurred\.'\);/);
+  assert.match(toolsBaseSrc, /\}\)\.catch\(\(err\) => \{\s*if \(!isCurrent\(\)\) return;\s*status\.textContent = pick\('実行中にエラーが発生しました。内容を確認してください。', 'Error occurred\.'\);/);
 });
 
 test('R2-T4-06: showPatchEditor commit and showPlugins install buttons guard against concurrent re-entry', () => {

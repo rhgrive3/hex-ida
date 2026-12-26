@@ -314,7 +314,7 @@ test('[W1-T9-4][tools-base.js] parseDebuggerArgument, explainEmulatorFault, and 
 
       setLang('ja');
       const badJa = parseDebuggerArgument('not-a-number');
-      assert.match(badJa.error, /10進整数/);
+      assert.match(badJa.error, /10 進整数/);
       assert.match(explainEmulatorFault('program-return', ''), /正常に終了/);
     } finally {
       setLang(prevLang);

@@ -72,15 +72,15 @@ export class ArchitectureAdapter {
     });
     this.validateInstructionPlacement = normalizeAdapterHook(definition.validateInstructionPlacement, 'validateInstructionPlacement', (region, address, length) => {
       if (this.fixedInstructionSize == null) return unsupportedArchitectureResult('assemble', this.id);
-      if (!region) return { ok:false, code:'patch-range', error:'アドレスがコードのセクション範囲外です。' };
+      if (!region) return { ok:false, code:'patch-range', error:'指定したアドレスがコードセクションの範囲外です。有効なアドレスを指定して再試行してください。' };
       const normalizedAddress = normalizeArchitectureAddress(address);
-      if (normalizedAddress == null) return { ok:false, code:'patch-range', error:'アドレスがコードのセクション範囲外です。' };
+      if (normalizedAddress == null) return { ok:false, code:'patch-range', error:'指定したアドレスがコードセクションの範囲外です。有効なアドレスを指定して再試行してください。' };
       const rel = normalizedAddress - BigInt(region.vmAddr);
       const size = BigInt(this.fixedInstructionSize);
-      if (rel < 0n || rel + size > BigInt(region.size)) return { ok:false, code:'patch-range', error:'アドレスがコードのセクション範囲外です。' };
+      if (rel < 0n || rel + size > BigInt(region.size)) return { ok:false, code:'patch-range', error:'指定したアドレスがコードセクションの範囲外です。有効なアドレスを指定して再試行してください。' };
       const alignment = BigInt(this.instructionAlignment);
       if (normalizedAddress % alignment !== 0n || rel % size !== 0n || !Number.isInteger(length) || length !== this.fixedInstructionSize) {
-        return { ok:false, code:'instruction-placement', architecture:this.id, error:`${this.id} 命令の位置または長さが不正です。` };
+        return { ok:false, code:'instruction-placement', architecture:this.id, error:`${this.id} 命令の位置または長さが不正です。命令境界やセクション範囲を確認してください。` };
       }
       return { ok:true };
     });

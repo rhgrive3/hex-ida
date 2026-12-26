@@ -150,7 +150,7 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
 
 export function showGlobals(app) {
   const controller = new AbortController();
-  const sheet = new Sheet(pick('グローバル変数', 'Global variables'), { onClose:() => controller.abort('globals-sheet-closed') });
+  const sheet = new Sheet(pick('グローバル変数', 'Global variables'), { size: 'inspector', onClose:() => controller.abort('globals-sheet-closed') });
   const host = el('div');
   sheet.body.append(host);
   const regions = app.store.get('regions') || [];
@@ -167,7 +167,7 @@ export function showGlobals(app) {
       const program = await app.ensureProgram?.({ signal:controller.signal, priority:'user-visible' });
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
       if (!program) {
-        renderRows(app, sheet, host, named, { pending:false, complete:false, reason:pick('ProgramIndex 未準備', 'ProgramIndex not ready') });
+        renderRows(app, sheet, host, named, { pending:false, complete:false, reason:pick('索引がまだ準備されていません。', 'ProgramIndex not ready') });
         return;
       }
       const stats = await globalReferenceStats(program, regions, { signal:controller.signal });

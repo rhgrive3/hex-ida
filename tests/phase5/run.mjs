@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -36,13 +37,24 @@ export function runPhase5Tests(argv = process.argv.slice(2), { root = DIRECTORY 
   });
   if (selected.length === 0) throw new Error(`phase5: group has no discovered tests: ${group}`);
   for (const file of selected) process.stdout.write(`[phase5] ${path.relative(root, file).replaceAll('\\', '/')}\n`);
-  const child = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...selected], {
-    cwd: path.resolve(root, '../..'),
-    encoding: 'utf8',
-    stdio: 'inherit',
-  });
-  if (child.error) throw child.error;
-  if (child.status !== 0) throw new Error(`phase5: test runner failed with status ${child.status ?? 'signal'}`);
+  const isSerialSensitive = (file) => /(?:^|\/)?(?:performance|benchmark|verif(?:ier|ication))\/|budget\.test\.mjs$/i.test(path.relative(root, file).replaceAll('\\', '/'));
+  const serialFiles = selected.filter(isSerialSensitive);
+  const parallelFiles = selected.filter((file) => !isSerialSensitive(file));
+  const concurrency = Math.max(1, Math.min(4, os.availableParallelism()));
+  const batches = [];
+  if (parallelFiles.length > 0) batches.push({ concurrency: Math.min(parallelFiles.length, concurrency), files: parallelFiles });
+  if (serialFiles.length > 0) batches.push({ concurrency: 1, files: serialFiles });
+  let failedStatus = null;
+  for (const batch of batches) {
+    const child = spawnSync(process.execPath, ['--test', `--test-concurrency=${batch.concurrency}`, ...batch.files], {
+      cwd: path.resolve(root, '../..'),
+      encoding: 'utf8',
+      stdio: 'inherit',
+    });
+    if (child.error) throw child.error;
+    if (child.status !== 0 && failedStatus === null) failedStatus = child.status ?? 'signal';
+  }
+  if (failedStatus !== null) throw new Error(`phase5: test runner failed with status ${failedStatus}`);
   console.log(`phase5: PASS (${selected.length}/${all.length} discovered test files${group ? `, group ${group}` : ''})`);
   return Object.freeze({ selected: selected.length, total: all.length, group });
 }

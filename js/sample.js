@@ -686,9 +686,9 @@ export const SAMPLE_GUIDE = {
   functions: [
     ['_add', '2つの数を足す', 'Adds two numbers'],
     ['_square', '数を二乗する（3 × 3 = 9）', 'Squares a number (3 × 3 = 9)'],
-    ['_sum_to', '1 から指定した数まで足す（1 + 2 + 3 = 6）', 'Sums the numbers from 1 to the input (1 + 2 + 3 = 6)'],
-    ['_greet', '_puts を呼んであいさつを表示する', 'Calls _puts to display a greeting'],
-    ['_apply_damage', 'HP からダメージを引く。下限は 0', 'Subtracts damage from HP, down to zero'],
-    ['_main', '処理の開始点。ここから _add などを呼ぶ', 'Entry point that calls _add and other functions'],
+    ['_sum_to', '1 から指定した数まで足します（1 + 2 + 3 = 6）。', 'Sums the numbers from 1 to the input (1 + 2 + 3 = 6)'],
+    ['_greet', '_puts を呼び出してあいさつを表示します。', 'Calls _puts to display a greeting'],
+    ['_apply_damage', 'HP からダメージを引きます（下限は 0）。', 'Subtracts damage from HP, down to zero'],
+    ['_main', '処理の開始点です。ここから _add などを呼び出します。', 'Entry point that calls _add and other functions'],
   ],
 };

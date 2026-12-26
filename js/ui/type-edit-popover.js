@@ -934,7 +934,7 @@ export function renderTypeEditPopover(controller, options = {}) {
   root.setAttribute('aria-label', pick('Cの型を編集', 'Edit C Type'));
 
   const header = el('div', 'hex-popover-header');
-  const titleEl = el('span', 'hex-popover-title', pick('型を編集 (Y)', 'Edit Type (Y)'));
+  const titleEl = el('span', 'hex-popover-title', pick('型を編集（Y）', 'Edit Type (Y)'));
   const targetBadge = el('code', 'hex-popover-target-badge', '');
   const closeBtn = el('button', 'hex-popover-close', '×');
   closeBtn.type = 'button';

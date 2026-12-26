@@ -18,7 +18,7 @@
 - `0u` (`HEX_DECOMP_LOSS_NONE`): No semantic loss recorded
 - `1u << 0` (`HEX_DECOMP_LOSS_UNRESOLVED_INDIRECT_BRANCH`): Unresolved indirect branch encountered
 - `1u << 1` (`HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS`): Call site with unknown argument arity/types
-- `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`): Tail call could not be preserved
+- `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`) includes ARM64 tail calls whose return type could not be established. The displayed body can still contain the call. A caller-inferred argument list alone cannot establish the return type.
 - `1u << 3` (`HEX_DECOMP_LOSS_UNSUPPORTED_INSN`): Unsupported instruction encountered during lifting
 - `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site emitted without typed argument count (degraded fallback)
 
@@ -34,6 +34,20 @@
 - `hex_engine_decompile_get_text_ptr`, `hex_engine_decompile_get_text_len`, `hex_engine_decompile_get_linemap_ptr`, `hex_engine_decompile_get_linemap_count`, `hex_engine_decompile_get_loss_flags`
 - `hex_engine_decompile_set_rodata_slice`, `hex_engine_decompile_clear_rodata_slice`
 - `hex_set_runtime_profile`, `hex_get_runtime_profile`, `hex_get_runtime_limits`
+
+#### ARM64 call results and Darwin arguments
+
+For verified library imports, integer and pointer return recovery requires a matching C declaration in the backend. The coarse prototype table alone can misrepresent signedness, for example on `getuid`. A direct `BL` can supply the enclosing function's integer or pointer return type when every reachable return forwards the same type unchanged. The engine checks both the SSA result and the decoded instructions before `RET`. A conversion, an unrelated exit or a user-supplied return type prevents this inference. See `test_verified_bl_returns`.
+
+For Darwin C calls in a verified fixed frame, a scalar `LDR D0` can supply both a register argument and an eight-byte frame store. The call snapshot and store must refer to the same live value. Replay preserves its bits and clears the upper lane of V0. The variadic argument extent remains unknown. See `test_darwin_loaded_d0`.
+
+An explicit Darwin GP argument in the same fixed-frame path may select a 32-bit constant at a control-flow join. Each incoming value must be a live GP word constant in `[0, INT32_MAX]`, so signed and unsigned widening agree on every edge. This rule does not apply to X8 or implicit arguments. See `test_darwin_word_phi`.
+
+#### ARM64 receiver evidence
+
+`hex_engine_user_ctx_set_flags(uint32_t flags, const char* cxx_this_class, uint32_t cxx_this_class_len)` accepts a class name and an optional ARM64 receiver binding. Bit 2 enables the binding. Bits 8–12 hold the X register number. X0–X7 map to `a1`–`a8` and Swift X20 maps to `swift_self`. A missing class or a clear bit 2 leaves this binding inactive. Bits 0 and 1 retain their Objective-C syntax and beginner-mode meanings.
+
+Explicit user bindings and names take precedence. A field name can identify the address of a wider load without determining its width. In that case the display retains the machine access and may annotate its location. Call `hex_engine_user_ctx_reset()` after each function to clear the session's hints.
 
 ### Core: Identity, Byte Search & SHA-256 (`cpp/src/core/`)
 - Identity: `hex_identity_reset`, `hex_identity_alloc`, `hex_identity_fnv64_bytes`, `hex_identity_digest_utf8`, `hex_identity_digest_bytes`, `hex_identity_stable_stringify`, `hex_identity_merge_origins`, `hex_identity_merge_origins_sorted`

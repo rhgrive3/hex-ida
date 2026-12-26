@@ -77,7 +77,7 @@ function renderSchemas(app, sheet, host, schemas) {
   const complete = schemas?.complete !== false && schemas?.unsupported !== true;
   if (!complete) {
     host.append(noteBox(pick(
-      `解析範囲はpartialです${schemas.incompleteReason ? `（${schemas.incompleteReason}）` : ''}。見つからなかった表を「存在しない」とは扱いません。`,
+      `解析範囲は一部のみです${schemas.incompleteReason ? `（${schemas.incompleteReason}）` : ''}。未確認の表を「存在しない」とはみなしません。`,
       `Schema recovery is partial${schemas.incompleteReason ? ` (${schemas.incompleteReason})` : ''}. Missing tables are not treated as evidence of absence.`)));
   }
 }

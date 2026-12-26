@@ -33,7 +33,7 @@ const ASCII_WORD_END_RE = /[A-Za-z0-9_]$/;
  */
 const GLOSSARY_DEFINITIONS = Object.freeze({
   cff: Object.freeze({
-    term: ['制御フロー平坦化 (CFF)', 'Control Flow Flattening (CFF)'],
+    term: ['制御フロー平坦化（CFF）', 'Control Flow Flattening (CFF)'],
     shortLabel: ['処理の順番をわざと隠す難読化', 'Obfuscation that hides code order'],
     explanation: [
       '本来の「上から下へ流れる処理」を大きな switch 文のような分岐にバラバラに詰め込み、コードを読みにくくする難読化手法です。',
@@ -46,7 +46,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   mba: Object.freeze({
-    term: ['混合ブール算術 (MBA)', 'Mixed Boolean-Arithmetic (MBA)'],
+    term: ['混合ブール算術（MBA）', 'Mixed Boolean-Arithmetic (MBA)'],
     shortLabel: ['単純な計算を複雑な式に化けさせる手法', 'Obfuscation turning simple math into complex expressions'],
     explanation: [
       '足し算や引き算のような単純な計算を、AND・OR・XOR などのビット演算と算術演算を組み合わせた長い式に書き換えて隠す手法です。',
@@ -59,7 +59,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   pac: Object.freeze({
-    term: ['ポインタ認証 (PAC)', 'Pointer Authentication (PAC)'],
+    term: ['ポインタ認証（PAC）', 'Pointer Authentication (PAC)'],
     shortLabel: ['戻り先やポインタの改ざんを防ぐ署名機能', 'ARM64e hardware signature protecting pointers'],
     explanation: [
       'ARM64e のセキュリティ機能で、関数の戻り先アドレスや関数ポインタの上位ビットに暗号署名を付けて改ざんを検出します。',
@@ -72,7 +72,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   til: Object.freeze({
-    term: ['型情報ライブラリ (TIL)', 'Type Information Library (TIL)'],
+    term: ['型情報ライブラリ（TIL）', 'Type Information Library (TIL)'],
     shortLabel: ['OS や SDK の関数・構造体の辞書', 'Dictionary of OS/SDK function signatures and types'],
     explanation: [
       'OS の標準ライブラリやフレームワークに含まれる関数の引数・戻り値・構造体定義をまとめた辞書データです。',
@@ -85,7 +85,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   hexsig: Object.freeze({
-    term: ['HexSig (バイナリ関数署名)', 'HexSig (Binary Function Signature)'],
+    term: ['HexSig（バイナリ関数署名）', 'HexSig (Binary Function Signature)'],
     shortLabel: ['機械語の指紋から既知の関数名を当てる仕組み', 'Fingerprinting that identifies known library functions'],
     explanation: [
       '関数先頭の機械語パターン（指紋）をデータベースと照合し、名前が消されたライブラリ関数の正体を自動で特定する機能です。',
@@ -98,7 +98,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   demangle: Object.freeze({
-    term: ['デマングル (名前復元)', 'Demangle'],
+    term: ['デマングル（名前復元）', 'Demangle'],
     shortLabel: ['記号化された関数名を元の表記に戻す処理', 'Restoring encoded C++/Swift/Rust names to readable form'],
     explanation: [
       'C++・Swift・Rust などのコンパイラがクラス名や引数型を埋め込んで変換した記号文字列（例: _Z3fooi）を、人間が読める元の名前へ戻すことです。',
@@ -111,7 +111,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   stripped: Object.freeze({
-    term: ['ストリップ済み (名前なし)', 'Stripped Binary / Symbol'],
+    term: ['ストリップ済み（名前なし）', 'Stripped Binary / Symbol'],
     shortLabel: ['配布用に開発時の関数名が削られた状態', 'Debug and function names removed for release'],
     explanation: [
       'リリース版アプリなどでファイルサイズ削減や解析対策のため、関数名や変数名のシンボル情報が取り除かれている状態です。',
@@ -124,20 +124,20 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   xref: Object.freeze({
-    term: ['相互参照 (Xref)', 'Cross-Reference (Xref)'],
+    term: ['相互参照（Xref）', 'Cross-Reference (Xref)'],
     shortLabel: ['「どこから使われているか」のつながり', 'Links showing where a function or data is used'],
     explanation: [
       'ある関数・アドレス・文字列が、バイナリ内のどの場所から呼び出されたり参照されたりしているかを示す一覧です。',
       'A map of every location in the binary that calls a function or references a particular string or data address.',
     ],
     tip: [
-      '気になるエラーメッセージや文字列から Xref をたどると、関連する処理関数へ最短で到達できます。',
+      '気になるエラーメッセージや文字列から参照元（Xref）をたどると、関連する処理関数へ最短で到達できます。',
       'Follow xrefs from an interesting string or error message to jump straight to the function that uses it.',
     ],
   }),
 
   cfg: Object.freeze({
-    term: ['制御フローグラフ (CFG)', 'Control Flow Graph (CFG)'],
+    term: ['制御フローグラフ（CFG）', 'Control Flow Graph (CFG)'],
     shortLabel: ['条件分岐やループを地図にした図', 'Map of branches and loops inside a function'],
     explanation: [
       '関数の中の命令を「分岐なしの塊（基本ブロック）」に分け、条件分岐やループによる移動先を矢印で結んだ構造です。',
@@ -150,14 +150,14 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   ssa: Object.freeze({
-    term: ['静的単一代入 (SSA)', 'Static Single Assignment (SSA)'],
+    term: ['静的単一代入（SSA）', 'Static Single Assignment (SSA)'],
     shortLabel: ['値の書き換わりを追跡しやすくする内部表現', 'Form where each variable version is assigned once'],
     explanation: [
       '同じレジスタや変数が何度も上書きされても「v1, v2, v3」のように別の名前を割り当て、値の出どころを正確に追跡できる中間表現です。',
       'An intermediate form where every assignment creates a distinct version (v1, v2, v3), making data flow exact and unambiguous.',
     ],
     tip: [
-      'SSA 形式のおかげで、デコンパイラは不要な計算を消したり引数の流れを正しく推測したりできます。',
+      'SSA 形式を用いることで、逆コンパイラは不要な計算の除去や引数の流れの推定をより正確に行えます。',
       'SSA lets the decompiler trace where a value came from without getting confused by reused registers.',
     ],
   }),
@@ -215,7 +215,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   plt_got: Object.freeze({
-    term: ['PLT / GOT (外部呼び出し仲介表)', 'PLT / GOT'],
+    term: ['PLT / GOT（外部呼び出し仲介表）', 'PLT / GOT'],
     shortLabel: ['外部ライブラリの関数へつなぐ中継テーブル', 'Trampoline and address tables for external library calls'],
     explanation: [
       '共有ライブラリ（libc や OS API など）の関数を呼ぶときに使われる中継コード（PLT）と実際のアドレス表（GOT）の仕組みです。',
@@ -228,7 +228,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   vtable: Object.freeze({
-    term: ['仮想関数テーブル (vtable)', 'Virtual Method Table (vtable)'],
+    term: ['仮想関数テーブル（vtable）', 'Virtual Method Table (vtable)'],
     shortLabel: ['オブジェクトの種類ごとの関数一覧表', 'Lookup table of methods for C++ objects'],
     explanation: [
       'C++ などのクラスで継承・多態性（仮想関数）を実現するための関数ポインタ配列で、実行時に呼ぶメソッドを切り替えます。',
@@ -254,8 +254,8 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   syscall: Object.freeze({
-    term: ['システムコール (syscall)', 'System Call (syscall)'],
-    shortLabel: ['OS カーネルへ直接お願いする窓口命令', 'Direct request from the app to the OS kernel'],
+    term: ['システムコール（syscall）', 'System Call (syscall)'],
+    shortLabel: ['OS カーネルへ特権処理を依頼する命令', 'Direct request from the app to the OS kernel'],
     explanation: [
       'ファイルの読み書き、通信、メモリ確保、プロセス終了などの特権的な処理を OS カーネルへ直接依頼する命令（svc / syscall）です。',
       'A low-level instruction (like svc or syscall) asking the operating system kernel to perform I/O, networking, or memory management.',
@@ -280,7 +280,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   branch: Object.freeze({
-    term: ['分岐 (Branch)', 'Branch'],
+    term: ['分岐（Branch）', 'Branch'],
     shortLabel: ['条件に応じて処理の行き先を変える命令', 'Instruction that jumps to another path based on a condition'],
     explanation: [
       '比較結果などに応じて別のアドレスへジャンプする命令で、プログラムの if 文・else 文・ループを実現します。',
@@ -294,9 +294,9 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
 
   register: Object.freeze({
     term: ['レジスタ', 'Register'],
-    shortLabel: ['CPU 内部の超高速な一時入れ物', 'Fast temporary storage slot inside the CPU'],
+    shortLabel: ['CPU 内部の超高速な一時記憶領域', 'Fast temporary storage slot inside the CPU'],
     explanation: [
-      'CPU の中にあるごく少数の作業用ポケット（ARM64 の x0〜x30、x64 の rax 等）で、計算や引数の受け渡しに使われます。',
+      'CPU 内部にある少数の高速な記憶領域（ARM64 の x0〜x30、x64 の rax など）で、演算や引数の受け渡しに使われます。',
       'Small, ultra-fast storage slots inside the CPU (such as x0–x30 on ARM64 or rax/rdi on x64) used for math, addresses, and arguments.',
     ],
     tip: [
@@ -307,9 +307,9 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
 
   pointer: Object.freeze({
     term: ['ポインタ', 'Pointer'],
-    shortLabel: ['データや関数が置かれたメモリ番地', 'Memory address pointing to data or code'],
+    shortLabel: ['データや関数が置かれたメモリアドレス', 'Memory address pointing to data or code'],
     explanation: [
-      '値そのものではなく「そのデータがメモリの何番地にあるか」を指し示すアドレス値です。構造体や配列、文字列の受け渡しに使われます。',
+      '値そのものではなく「そのデータがメモリのどのアドレスにあるか」を指し示すアドレス値です。構造体や配列、文字列の受け渡しに使われます。',
       'A value holding a memory address where data or a function lives, rather than the data itself.',
     ],
     tip: [
@@ -319,7 +319,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   patch: Object.freeze({
-    term: ['パッチ (書き換え)', 'Patch'],
+    term: ['パッチ（書き換え）', 'Patch'],
     shortLabel: ['バイナリの命令やデータを一部変更する操作', 'Modifying instructions or bytes inside a binary'],
     explanation: [
       'バイナリ内の特定アドレスの機械語やデータを別の値に書き換えて、動作を変更・検証する操作です。',
@@ -332,23 +332,23 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   decompile: Object.freeze({
-    term: ['デコンパイル (逆コンパイル)', 'Decompile'],
+    term: ['逆コンパイル（デコンパイル）', 'Decompile'],
     shortLabel: ['機械語を C 言語風の読みやすいコードへ変換', 'Translating machine code into readable C-like pseudocode'],
     explanation: [
-      'アセンブリ命令の並びを解析し、変数・if 文・ループ・関数呼び出しを使った C 言語風の擬似コードへ自動変換する処理です。',
+      'アセンブリ命令の並びを解析し、変数・if 文・ループ・関数呼び出しを使った C 言語風の疑似コードへ自動変換する処理です。',
       'Automatically reconstructing higher-level C-like pseudocode (variables, loops, conditions, calls) from low-level assembly.',
     ],
     tip: [
-      'まずはデコンパイル結果で大まかな意味をつかみ、細部やパッチ位置を確認したいときにアセンブリを見比べると効率的です。',
+      'まずは逆コンパイル結果で大まかな処理内容を把握し、細部やパッチ位置を確認するときにアセンブリと見比べると効率的です。',
       'Use decompiled pseudocode to grasp the big picture quickly, then verify exact instructions in assembly when needed.',
     ],
   }),
 
   rtti: Object.freeze({
-    term: ['実行時型情報 (RTTI)', 'Run-Time Type Information (RTTI)'],
+    term: ['実行時型情報（RTTI）', 'Run-Time Type Information (RTTI)'],
     shortLabel: ['アプリの中に残ったクラス名や親子の手がかり', 'Class names and inheritance clues left inside a C++ app'],
     explanation: [
-      'C++ で作られたアプリが、実行中に「このデータは何のクラスか」を判断するために残している名札のような情報です。関数名が消されていても、ここから元のクラス名や親子関係を復元できることがあります。',
+      'C++ で作られたアプリが、実行中にオブジェクトの型を識別するために保持しているメタデータです。関数名が削除されていても、ここから元のクラス名や継承関係を復元できる場合があります。',
       'Metadata that C++ apps keep so they can check what class an object belongs to while running. Even when function names are removed, it often lets us recover class names and inheritance.',
     ],
     tip: [
@@ -358,7 +358,7 @@ const GLOSSARY_DEFINITIONS = Object.freeze({
   }),
 
   typeinfo: Object.freeze({
-    term: ['型情報レコード (typeinfo)', 'Type Info Record (typeinfo)'],
+    term: ['型情報レコード（typeinfo）', 'Type Info Record (typeinfo)'],
     shortLabel: ['クラスの正式名称と親クラスを記した名簿データ', 'A small data card storing a class name and its parent class'],
     explanation: [
       'RTTI の中身を構成するデータのかたまりで、そのクラスの名前と「どの親クラスを引き継いでいるか」への目印が入っています。仮想関数テーブルのすぐ近くからたどることができます。',

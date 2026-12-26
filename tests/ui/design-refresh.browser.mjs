@@ -140,6 +140,8 @@ if (!pw) {
           const ctx = document.createElement('canvas').getContext('2d');
           return ['.ui-global-command', '.ui-explorer-controls input'].map(selector => {
             const field = document.querySelector(selector);
+            // On a phone the toolbar search is an icon that opens into the field.
+            field.focus();
             const style = getComputedStyle(field);
             ctx.font = style.fontSize + ' ' + style.fontFamily;
             return { label: field.getAttribute('aria-label'), text: field.placeholder, width: ctx.measureText(field.placeholder).width,
@@ -280,6 +282,59 @@ if (!pw) {
       await page.evaluate(() => window.__app.openSample());
       await page.waitForFunction(() => !!window.__app.store.get('fileInfo'));
       const fn = await page.evaluate(async () => { const a = window.__app; await a.symbolsReady; await a.ensureFunctions(a.codeRegion()); return a.symbols.functionList(a.codeRegion(), 20).find((f) => /sum_to/.test(f.name)).addr.toString(); });
+
+      await check(`${name}: REG-HEX-WORDS: one line groups editable words and keeps the selected address`, async () => {
+        await go('/code/' + fn);
+        await page.locator('#rows .row.sel .c-mn').first().waitFor();
+        const selected = () => page.evaluate(() => {
+          const v = window.__app.viewer;
+          return v.rowAddress(v.selectedRow).toString();
+        });
+        const before = await selected();
+        if (name === 'desktop') {
+          await page.locator('.branch-gutter path:not([d=""])').first().waitFor({ state: 'attached' });
+          assert.ok(await page.locator('#rows .jump-entry').count(), 'branch destinations are marked');
+        }
+        await page.locator('#mode-switch [data-mode=hex]').click();
+        await page.waitForFunction(() => document.querySelector('#rows .row.sel .c-hex span'));
+        const count = name === 'phone' ? 2 : 4;
+        const { words, next, digits, letters, right, width, total, rulerOffsets } = await page.evaluate(n => {
+          const rows = [...document.querySelectorAll('#rows .row')].filter(r => r.style.display !== 'none');
+          const cells = rows.slice(0, n);
+          const header = document.querySelector('.mode-hex-head');
+          const rulerOffsets = cells.map((cell, i) => {
+            const parent = i < 2 ? header.querySelector('.c-hex') : header;
+            const rule = getComputedStyle(parent, i % 2 ? '::after' : '::before');
+            return cell.querySelector('.c-hex').getBoundingClientRect().left
+              - parent.getBoundingClientRect().left - parseFloat(rule.left);
+          });
+          return {
+            rulerOffsets,
+            words: cells.map(r => r.getBoundingClientRect().top),
+            next: rows[n].getBoundingClientRect().top,
+            digits: cells.map(r => r.querySelectorAll('.c-hex > span').length),
+            letters: cells.map(r => r.querySelectorAll('.c-ascii > span').length),
+            right: cells.at(-1).querySelector('.c-ascii').getBoundingClientRect().right,
+            width: document.querySelector('#rows').getBoundingClientRect().right,
+            total: document.getElementById('st-right').textContent,
+          };
+        }, count);
+        assert.equal(new Set(words).size, 1);
+        if (name !== 'landscape') assert.ok(rulerOffsets.every(d => Math.abs(d) < 1), JSON.stringify(rulerOffsets));
+        assert.ok(next > words[0]);
+        assert.deepEqual(digits, Array(count).fill(4));
+        assert.deepEqual(letters, digits);
+        assert.ok(right <= width + 1, `${right} > ${width}`);
+        assert.equal(total.split('/').at(-1).trim(), String(Math.ceil(63 / count)));
+        assert.equal(await selected(), before);
+        await page.locator('#viewport').focus();
+        await page.keyboard.press('ArrowDown');
+        assert.equal(BigInt(await selected()), BigInt(before) + BigInt(4 * count));
+        await page.keyboard.press('ArrowUp');
+        await page.locator('#mode-switch [data-mode=asm]').click();
+        await afterPaint();
+        assert.equal(await selected(), before);
+      });
 
       if (name === 'desktop') await check('#10172: focused investigation form has a visible ring in both themes', async () => {
         await go('/investigate');
@@ -502,7 +557,7 @@ if (!pw) {
           await page.evaluate(async () => (await import('/js/tools.js')).showTools(window.__app));
           const sheet = page.locator('.sheet:not(.parked)');
           try {
-            const label = sheet.locator('.bigval');
+            const label = sheet.locator('.nt-tools-name');
             assert.equal(await label.innerText(), 'getIgnorePaths');
             assert.equal(await label.getAttribute('title'), raw);
           } finally { await sheet.locator('.sheet-done').click(); }
@@ -607,7 +662,7 @@ if (!pw) {
           // #10172: even without a range toolbar, the toast must clear the explanation.
           assert.ok(await page.evaluate(async () => {
             const { toast } = await import('/js/ui.js');
-            toast('もう一度タップで命令の詳細を表示');
+            toast('もう一度タップすると命令の詳細を表示します。');
             const message = document.querySelector('.toast').getBoundingClientRect();
             const detail = document.querySelector('#instruction-detail').getBoundingClientRect();
             return message.top >= 0 && message.bottom <= detail.top;
@@ -748,21 +803,21 @@ if (!pw) {
       await check(`${name}: REG-UI-DESIGN-CODE-CONTRAST: explanations and addresses are readable (WCAG AA)`, async () => {
         await go(`/code/${fn}`);
         await page.locator('#rows .row .c-addr').nth(3).waitFor();
-        const note = page.locator('#rows .row .c-note').nth(3);
-        if (name === 'phone') {
-          assert.equal(await note.isVisible(), false);
-          await page.locator('#instruction-detail').waitFor();
-        } else await note.waitFor();
-        const poor = await page.evaluate(() => {
+        // The explanation of the selected line stands below the code, not in the rows.
+        const explained = name === 'desktop' ? '.nt-ins-note, .nt-ins-facts dt, .nt-ins-facts dd' : '#instruction-detail div';
+        if (name === 'phone') assert.equal(await page.locator('#rows .row .c-note').nth(3).isVisible(), false);
+        await page.locator(explained).first().waitFor();
+        const poor = await page.evaluate((explained) => {
           const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
           const rgb = (color) => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1, 1); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
           const lum = (c) => { const f = c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
-          const surface = lum(rgb(getComputedStyle(document.documentElement).getPropertyValue('--ui-surface').trim()));
-          return [...document.querySelectorAll('#rows .row .c-note, #rows .row .c-addr, #instruction-detail div')].filter((n) => n.textContent.trim())
-            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
+          // Each text against what it stands on: the selected row and the pane have their own colours.
+          const token = (name) => lum(rgb(getComputedStyle(document.documentElement).getPropertyValue(name).trim()));
+          return [...document.querySelectorAll('#rows .row .c-addr, ' + explained)].filter((n) => n.textContent.trim())
+            .map((n) => { const ink = lum(rgb(getComputedStyle(n).color)); const surface = n.closest('.row.sel') ? token('--nt-select') : n.closest('#rows') ? token('--syntax-pane') : n.closest('.nt-inspector') ? token('--nt-pane') : token('--nt-group'); return [n.className, (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05)]; })
             .filter(([, ratio]) => ratio < 4.5);
-        });
-        assert.deepEqual(poor, []);
+        }, explained);
+        assert.deepEqual(poor, [], JSON.stringify(poor.slice(0, 4)));
       });
 
       if (name === 'landscape') {
@@ -986,6 +1041,47 @@ if (!pw) {
         } finally {
           await page.evaluate(() => { const a = window.__app; a.getBinaryDiff = a.savedDiff; delete a.savedDiff; });
         }
+      });
+
+      await check(`${name}: REG-UI-TOOLS-MENU: 解析 names its function on the group, and every row says one short line`, async () => {
+        const got = await page.evaluate(async () => {
+          const [{ showTools }, ui] = await Promise.all([import('/js/tools.js'), import('/js/ui.js')]);
+          showTools(window.__app);
+          await new Promise((done) => setTimeout(done, 500));
+          const sheet = document.querySelector('.sheet.nt-tools');
+          const title = sheet.querySelector('.sheet-title');
+          const range = document.createRange(); range.selectNodeContents(title);
+          const t = range.getBoundingClientRect(), s = sheet.getBoundingClientRect();
+          const out = {
+            loose: sheet.querySelectorAll('.sheet-body > .block').length,
+            wrapped: [...sheet.querySelectorAll('.sub')].filter((e) => e.getBoundingClientRect().height > 1.9 * parseFloat(getComputedStyle(e).fontSize)).map((e) => e.textContent),
+            centred: innerWidth > 743 || Math.abs((t.left + t.right) - (s.left + s.right)) < 4,
+          };
+          ui.closeAllSheets();
+          await new Promise((done) => setTimeout(done, 400));
+          return out;
+        });
+        assert.deepEqual(got, { loose: 0, wrapped: [], centred: true });
+      });
+
+      await check(`${name}: REG-WORDING-LEARN-LINES: sentence-long register lines wrap instead of scrolling sideways`, async () => {
+        const got = await page.evaluate(async () => {
+          const { CHAPTERS, codeLines } = await import('/js/learn.js');
+          const lines = CHAPTERS.flatMap((c) => c.body || c.blocks || []).map((b) => b.lines).filter(Boolean).map((l) => [].concat(l));
+          const long = lines.find((l) => l.some((s) => s.startsWith('x9 ')));
+          const pre = document.body.appendChild(document.createElement('pre'));
+          pre.style.cssText = 'position:fixed;left:0;top:0;width:300px;overflow:auto';
+          codeLines(pre, long);
+          const over = pre.scrollWidth - pre.clientWidth;
+          const text = pre.textContent.trimEnd() === long.join('\n').trimEnd();
+          codeLines(pre, ['x0 1', 'x1 2']);
+          const short = pre.children.length;
+          pre.remove();
+          return { over, text, short };
+        });
+        assert.ok(got.over <= 1, `overflow ${got.over}`);
+        assert.ok(got.text, 'the copied text is unchanged');
+        assert.equal(got.short, 0);
       });
 
       await check(`${name}: no horizontal page scroll and no page errors`, async () => {

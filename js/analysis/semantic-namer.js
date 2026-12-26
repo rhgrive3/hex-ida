@@ -1309,7 +1309,7 @@ function formatNaming(
   }
   if (writesGlobalSingleton) {
     reasons.push(rmwInfo && rmwInfo.count > 0
-      ? `状態書き換え(RMW ${rmwInfo.count}件${rmwInfo.clamped ? '・クランプあり' : ''})`
+      ? `状態書き換え（RMW ${rmwInfo.count} 件${rmwInfo.clamped ? '・クランプあり' : ''}）`
       : 'グローバル状態・保存先への書き込み');
   }
   if (siblingStrings.length > 0 && ownStrings.length === 0) {
@@ -1322,7 +1322,7 @@ function formatNaming(
   // Strict anti-fabrication rule for low confidence.
   if (confidence === 'low') {
     if (reasons.length === 0) {
-      reasons.push('直接的なクラス・文字列・API証拠が不足しているため推定を保留');
+      reasons.push('直接的なクラス・文字列・API の根拠が不足しているため推定を保留');
     }
     return {
       labelJa: LOW_CONFIDENCE_LABEL_JA,
@@ -1476,7 +1476,7 @@ export function buildSemanticNames(opts = {}) {
     labelJa: LOW_CONFIDENCE_LABEL_JA,
     nameEn: null,
     confidence: 'low',
-    reasons: Object.freeze(['直接的なクラス・文字列・API証拠が不足しているため推定を保留']),
+    reasons: Object.freeze(['直接的なクラス・文字列・API の根拠が不足しているため推定を保留']),
   });
   if (native) {
     return native.semantic(o, {

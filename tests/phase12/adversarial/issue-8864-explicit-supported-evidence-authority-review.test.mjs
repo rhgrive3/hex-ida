@@ -70,6 +70,6 @@ test('#8864 review: a valid explicit supported citation cannot lift the confiden
   assert.equal(result.evidence[0].status, 'supported');
   assert.ok(result.confidence <= 0.5,
     `supported-only explicit evidence must not satisfy confidence authority, got ${result.confidence}`);
-  assert.ok(!result.answer.includes('Hex が確認できた根拠'),
+  assert.ok(!result.answer.includes('Hex が確認した根拠'),
     'supported-only explicit evidence must not be presented as confirmed');
 });

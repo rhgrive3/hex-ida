@@ -124,7 +124,7 @@ function fnName(app, addr) {
 function needFunction(app) {
   const addr = currentFunctionAddr(app);
   if (addr == null) {
-    toast(pick('先に関数を選んでください（「関数」から選ぶか、命令をタップします）。', 'Select a function first (from Functions or by tapping an instruction).'));
+    toast(pick('先に関数を選択してください（「関数」一覧から選ぶか、命令をタップします）。', 'Select a function first (from Functions or by tapping an instruction).'));
     return null;
   }
   return addr;
@@ -162,7 +162,7 @@ function rowMapper(app) {
 export function parseDebuggerArgument(value) {
   const raw = String(value ?? '').trim();
   if (!raw || !/^-?(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(raw)) {
-    return { ok: false, value: null, error: pick('10進整数か0x付き16進整数を入力してください。', 'Enter a decimal integer or a 0x-prefixed hex integer.') };
+    return { ok: false, value: null, error: pick('10 進整数または 0x 付きの 16 進整数を入力してください。', 'Enter a decimal integer or a 0x-prefixed hex integer.') };
   }
   try {
     if (/^-0[xX]/.test(raw)) return { ok: true, value: -BigInt(raw.slice(1)), error: null };
@@ -191,7 +191,7 @@ export function explainEmulatorFault(code, message) {
     const faultAddr = addrMatch ? BigInt('0x' + addrMatch[1]) : null;
     if (faultAddr != null && faultAddr < 0x1000n) {
       return pick(
-        `NULL（0）付近のアドレス（0x${faultAddr.toString(16)}）を読み書きしようとして停止しました。ポインタ（アドレス）を引数に取る関数かもしれません。\nヒント: 「ダミー領域を引数にセット」を押して x0 などに仮のメモリ番地を入れてからもう一度試してみてください。`,
+        `NULL（0）付近のアドレス（0x${faultAddr.toString(16)}）を読み書きしようとして停止しました。ポインタ（アドレス）を引数に取る関数かもしれません。\nヒント: 「ダミー領域を引数にセット」を押して x0 などに仮のメモリアドレスを入れてから、もう一度お試しください。`,
         `Stopped on a memory access near NULL (0x${faultAddr.toString(16)}). This function may expect a pointer argument.\nHint: Use "Set dummy buffer as arg" to place a temporary address into x0 (or another register) and try again.`,
       );
     }
@@ -260,7 +260,7 @@ export function showTools(app) {
   const addr = currentFunctionAddr(app);
 
   if (addr != null) {
-    const b = block(pick('いま見ている関数', 'Current function'));
+    const b = block(pick('表示中の関数', 'Current function'));
     b.append(el('div', 'bigval mono', fnName(app, addr)));
     b.append(el('div', 'hint', addrHex(addr)));
     sheet.body.append(b);
@@ -277,101 +277,101 @@ export function showTools(app) {
 
   /* ── 1. まず何をすればいいか ── */
   const first = list();
-  first.append(groupRow(pick('まず、ここから', 'Start here')));
+  first.append(groupRow(pick('基本解析', 'Start here')));
   const item0 = rowIn(first);
-  item0(INFER, pick('自動解析（ぜんぶ自動で調べる）', 'Automatic analysis'),
-    pick('開いてから終わるまで待つだけ。何が分かって、何が分からなかったかを最後にまとめて言います。',
+  item0(INFER, pick('自動解析（一括解析）', 'Automatic analysis'),
+    pick('ファイル全体の解析を自動で実行し、判明した事項と未確認の事項をまとめて表示します。',
       'Scan the whole binary automatically and summarise what was proved and what remained unknown.'),
     () => app.openOverview());
-  item0(INFER, pick('目的から探す（HP・所持金・攻撃力…）', 'Investigate by goal (HP, currency, attack…)'),
-    pick('探したいものを選ぶか、ふつうの言葉で書きます。名前・参照・命令の 3 方向から絞ります。',
+  item0(INFER, pick('目的から検索（HP・所持金・攻撃力など）', 'Investigate by goal (HP, currency, attack…)'),
+    pick('調査対象を選ぶかキーワードを入力すると、名前・参照元（Xref）・命令の 3 方向から候補を絞り込みます。',
       'Pick a goal or describe what you are looking for. Narrows candidates by names, xrefs, and instructions.'),
     () => app.openInvestigate());
-  item0(HINT, pick('使っている言葉から見る（機能一覧）', 'Browse by feature words'),
-    pick('文字列を機能ごとに分けたものです。ここに出るのは手がかりで、答えではありません。',
+  item0(HINT, pick('機能一覧（文字列による分類）', 'Browse by feature words'),
+    pick('バイナリ内の文字列を機能ごとに分類した一覧です。解析の手がかりとして利用できます。',
       'Strings grouped by feature. Treat these as starting clues rather than final proof.'),
     () => app.openFeatures());
   sheet.body.append(first);
 
   /* ── 2. いま見ている関数 ── */
   const perFunction = list();
-  perFunction.append(groupRow(pick('いま見ている関数を調べる', 'Inspect current function')));
+  perFunction.append(groupRow(pick('現在の関数を解析', 'Inspect current function')));
   const item = rowIn(perFunction);
   const withFn = (fn) => () => { const a = needFunction(app); if (a != null) fn(a); };
 
-  item(INFER, pick('逆コンパイル（C 風に読む）', 'Decompile (pseudo-C)'),
-    pick('アセンブリを if / while / 代入の形に直します。いちばん読みやすい形です。訳なので、元のソースそのものではありません。',
+  item(INFER, pick('逆コンパイル（疑似C）', 'Decompile (pseudo-C)'),
+    pick('アセンブリを if / while / 代入などの疑似C 形式に変換します。推定を含むため、元のソースコードと完全には一致しません。',
       'Rewrite assembly into readable if / while / assignment form. This is a translation, not original source.'),
     withFn((a) => showDecompiler(app, a)));
-  item(FACT, pick('制御フロー図（分かれ道を絵にする）', 'Control-flow graph (CFG)'),
-    pick('命令の並びをそのまま絵にしたものです。ループの位置がひと目で分かります。',
+  item(FACT, pick('CFG（処理の流れ図）', 'Control-flow graph (CFG)'),
+    pick('基本ブロックと分岐・ループの構造を図示します。',
       'Visualise branches and basic blocks directly from the instruction stream.'),
     withFn((a) => showCfg(app, a)));
-  item(FACT, pick('呼び出し図（誰が誰を呼ぶか）', 'Call graph'),
-    pick('この関数を呼ぶ側・この関数が呼ぶ相手を、上下に広げて描きます。',
+  item(FACT, pick('コールグラフ（呼び出し関係図）', 'Call graph'),
+    pick('この関数の呼び出し元（Caller）と呼び出し先（Callee）を階層的に表示します。',
       'Show callers above and callees below this function.'),
     withFn((a) => showCallGraphPanel(app, a)));
   item(INFER, pick('引数・戻り値・変数の型', 'Types & variables'),
-    pick('使われ方からの推定です。「4 バイトで比較されている」以上のことは言えません。',
+    pick('命令上の使用パターンから型を推定します（例: 4 バイト単位での比較など）。',
       'Inferred from how registers and stack slots are used.'),
     withFn((a) => showTypes(app, a)));
-  item(INFER, pick('構造体を組み立てる', 'Recover struct layout'),
-    pick('[x0, #0x20] のような使い方から、オブジェクトの中身の並びを起こします。触られていない場所は空きのままです。',
+  item(INFER, pick('構造体を推定', 'Recover struct layout'),
+    pick('[x0, #0x20] のようなオフセット参照から構造体のレイアウトを推定します。未使用の領域は空きのまま表示します。',
       'Reconstruct object fields from offset accesses such as [x0, #0x20]. Unaccessed gaps stay unknown.'),
     withFn((a) => showStructRecover(app, a)));
-  item(FACT, pick('デバッガ（1命令ずつ実行）', 'Emulate / Debugger (step by step)'),
-    pick('命令のとおりに動かして、レジスタとメモリの変化を見ます。実機は使いません。',
+  item(FACT, pick('デバッガ（ステップ実行）', 'Emulate / Debugger (step by step)'),
+    pick('ブラウザ上で命令をエミュレートし、レジスタとメモリの変化を追跡します。実機は不要です。',
       'Step through instructions in the browser emulator to inspect registers and memory.'),
     withFn((a) => showDebugger(app, a)));
-  item(FACT, pick('名前を付ける / メモを書く', 'Rename / Add note'),
-    pick('分かったことにその場で名前を付けます。次に見たときに思い出せます。',
+  item(FACT, pick('リネーム・メモ', 'Rename / Add note'),
+    pick('関数やデータに分かりやすい名前とメモを付けられます。',
       'Label symbols and attach notes as you analyse.'),
     withFn((a) => showRename(app, a)));
   sheet.body.append(perFunction);
 
   /* ── 3. ファイル全体 ── */
   const whole = list();
-  whole.append(groupRow(pick('ファイル全体を調べる', 'Inspect whole binary')));
+  whole.append(groupRow(pick('バイナリ全体を解析', 'Inspect whole binary')));
   const item2 = rowIn(whole);
   item2(FACT, pick('外部API（インポート / ライブラリ）', 'External linkage (imports / libraries)'),
-    pick('外部API、公開シンボル、ライブラリを表示します。',
+    pick('インポート関数、公開シンボル、依存ライブラリを一覧表示します。',
       'Read linker tables directly to see imported APIs and linked libraries.'),
     () => showLinkage(app));
   item2(FACT, pick('グローバル変数', 'Global variables'),
-    pick('どこからでも触れる置き場。所持金やログイン状態はここにあります。',
+    pick('複数の関数から参照される共有データ領域です（所持金や状態フラグなど）。',
       'Shared static storage referenced across functions.'), () => showGlobals(app));
   item2(FACT, pick('C++ のクラス（RTTI / vtable）', 'C++ classes (RTTI / vtable)'),
-    pick('バイナリに残っている型情報から、クラス名と仮想関数の並びを取り出します。',
+    pick('バイナリ内の型情報（RTTI / vtable）から、クラス名と仮想関数テーブルを抽出します。',
       'Extract class names and virtual method tables from binary RTTI.'), () => showCxxClasses(app));
   item2(FACT, pick('Unity（IL2CPP）の名前を戻す', 'Restore Unity (IL2CPP) names'),
-    pick('global-metadata.dat を読み込むと、C# のクラス名とメソッド名が戻ります。',
+    pick('global-metadata.dat を読み込むと、C# のクラス名とメソッド名を復元できます。',
       'Load global-metadata.dat to recover C# class and method names.'), () => showIl2cpp(app));
   sheet.body.append(whole);
 
   /* ── 4. 書き換える・ためる・自動化する ── */
   const work = list();
-  work.append(groupRow(pick('書き換える・自動化する', 'Patch & automate')));
+  work.append(groupRow(pick('編集・自動化', 'Patch & automate')));
   const item3 = rowIn(work);
-  item3(FACT, pick('パッチ（命令の書き換え）', 'Patches (edit instructions)'),
+  item3(FACT, pick('パッチ（命令編集）', 'Patches (edit instructions)'),
     pick('命令を書き換えて、結果を新しいファイルとして保存します。',
       'Modify instructions and export a patched binary.'), () => showPatches(app));
-  item3(FACT, pick('自分で付けた名前とメモ', 'Saved names & notes'),
-    pick('書き溜めたものの一覧・書き出し・読み込み。',
+  item3(FACT, pick('保存した名前とメモ', 'Saved names & notes'),
+    pick('保存した名前・メモの一覧表示、書き出し、読み込みを行います。',
       'View, export, and import your annotations.'), () => showNotes(app));
-  item3(FACT, pick('構造体（自分で作ったもの）', 'Custom structs'),
-    pick('作った型の一覧と、C のヘッダとしての書き出し。',
+  item3(FACT, pick('定義済み構造体', 'Custom structs'),
+    pick('定義した型・構造体の一覧表示と C ヘッダ（.h）への書き出しを行います。',
       'List your struct definitions and export C headers.'), () => showStructs(app));
   item3(FACT, pick('スクリプト（自動化）', 'Scripting (automation)'),
-    pick('同じ作業を何百回も繰り返すときに。IDAPython にあたるものです。',
+    pick('反復作業を JavaScript で自動化します（IDAPython 相当の機能です）。',
       'Automate repetitive analysis tasks with JavaScript.'), () => showScript(app));
-  item3(FACT, pick('プラグイン', 'Plugins'), pick('自分で書いた機能を足します。', 'Load and run custom extensions.'), () => showPlugins(app));
+  item3(FACT, pick('プラグイン', 'Plugins'), pick('JavaScript 製のプラグインを読み込んで機能を追加します。', 'Load and run custom extensions.'), () => showPlugins(app));
   sheet.body.append(work);
 
   /* ── 5. 札の意味 ── */
   const about = list();
-  about.append(groupRow(pick('札の意味', 'Confidence labels')));
-  about.append(tapRow(pick('この結果はどこまで信用できるか', 'How much can I trust these results?'), {
-    sub: pick('「事実」「推定」「参考」の違いと、機能ごとに測った精度。',
+  about.append(groupRow(pick('確度ラベルの意味', 'Confidence labels')));
+  about.append(tapRow(pick('解析結果の確度について', 'How much can I trust these results?'), {
+    sub: pick('「事実」「推定」「参考」の区分と、機能ごとの精度目安を確認できます。',
       'Differences between Fact, Inferred, and Hint, plus measured accuracy per tool.'),
     right: '›',
     onTap: () => { sheet.close(); app.openAccuracyNotes(); },
@@ -733,7 +733,7 @@ export async function showCfg(app, addr) {
   const snap = captureAppEpoch(app);
   let currentGraph = null;
   /* 図は画面いっぱいで見せる。小さい窓に押し込むと、結局そのたびに広げることになる。 */
-  const sheet = new Sheet(pick('制御フロー図', 'Control Flow Graph'), {
+  const sheet = new Sheet(pick('CFG（処理の流れ図）', 'Control Flow Graph'), {
     size: 'full',
     onClose: () => {
       currentGraph?.dispose?.();
@@ -746,7 +746,7 @@ export async function showCfg(app, addr) {
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   if (!res || !res.model) { status.textContent = pick('この場所は関数として解析できませんでした。', 'Could not analyse this location as a function.'); return; }
   status.remove();
-  sheet.setTitle(pick('制御フロー図', 'Control Flow Graph') + ' — ' + fnName(app, addr));
+  sheet.setTitle(pick('CFG（処理の流れ図）', 'Control Flow Graph') + ' — ' + fnName(app, addr));
 
   const map = rowMapper(app);
   const { nodes, edges } = cfgGraph(res.model, {
@@ -758,7 +758,7 @@ export async function showCfg(app, addr) {
 
   const head = el('div', 'graph-head');
   head.append(el('span', null,
-    nodes.length + ' 個のかたまり · ' + edges.length + ' 本の道 · 箱を押すとその場所へ移動します'));
+    nodes.length + ' ブロック · ' + edges.length + ' エッジ · ノードを押すと該当箇所へ移動します'));
   head.append(button('この図の読み方', 'chip', () => showGraphHelp('cfg')));
   sheet.body.classList.add('nogrow');
   currentGraph = renderGraph(nodes, edges, {});
@@ -772,7 +772,7 @@ export async function showCallGraphPanel(app, addr) {
     currentGraph?.dispose?.();
     currentGraph = null;
   };
-  const sheet = new Sheet(pick('呼び出し図', 'Call Graph'), {
+  const sheet = new Sheet(pick('コールグラフ（呼び出し関係図）', 'Call Graph'), {
     size: 'full',
     onClose: () => { disposeCurrentGraph(); },
   });
@@ -782,7 +782,7 @@ export async function showCallGraphPanel(app, addr) {
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   if (!app.program) { status.textContent = pick('呼び出し関係を作れませんでした。', 'Could not build call relationships.'); return; }
   status.remove();
-  sheet.setTitle(pick('呼び出し図', 'Call Graph') + ' — ' + fnName(app, addr));
+  sheet.setTitle(pick('コールグラフ（呼び出し関係図）', 'Call Graph') + ' — ' + fnName(app, addr));
 
   let depth = 1;
   const head = el('div', 'graph-head');
@@ -809,8 +809,7 @@ export async function showCallGraphPanel(app, addr) {
       label: (a) => fnName(app, a),
       onNode: (a) => { sheet.close(); app.openFunctionReport(a); },
     });
-    count.textContent = '上が呼ぶ側・下が呼ばれる側 · ' + nodes.length + ' 個の関数 · ' +
-      '箱を押すとその関数を開きます';
+    count.textContent = '上が呼び出し元・下が呼び出し先 · ' + nodes.length + ' 関数 · ノードを押すとその関数を開きます';
     disposeCurrentGraph();
     currentGraph = renderGraph(nodes, edges, {});
     wrap.replaceChildren(currentGraph);
@@ -823,18 +822,18 @@ function showGraphHelp(kind) {
   const sheet = new Sheet('この図の読み方');
   const ul = list();
   if (kind === 'call') {
-    ul.append(groupRow('呼び出し図'));
+    ul.append(groupRow('コールグラフ（呼び出し関係図）'));
     ul.append(kvRow('まん中の太枠', 'いま見ている関数'));
-    ul.append(kvRow('上の箱', 'この関数を呼んでいる側'));
-    ul.append(kvRow('下の破線の箱', 'この関数が呼んでいる相手'));
-    ul.append(kvRow('段', '何段まで辿るか。増やすほど広く、遅くなります'));
+    ul.append(kvRow('上のノード', 'この関数を呼んでいる側'));
+    ul.append(kvRow('下の破線のノード', 'この関数が呼んでいる相手'));
+    ul.append(kvRow('段', 'たどる深さ。値を増やすほど広範囲になりますが処理時間が増えます。'));
   } else {
-    ul.append(groupRow('制御フロー図'));
-    ul.append(kvRow('四角', 'ひとかたまりの命令（basic block）。上から下へ順に実行されます'));
+    ul.append(groupRow('CFG（処理の流れ図）'));
+    ul.append(kvRow('四角', '基本ブロック（basic block）。上から下へ連続して実行される命令列です。'));
     ul.append(kvRow('緑の線', '条件が成り立ったときに進む道'));
     ul.append(kvRow('赤の線', '成り立たなかったときに進む道'));
-    ul.append(kvRow('破線で戻る', 'ループ。同じところを繰り返します'));
-    ul.append(kvRow('太枠', '入口。ここから始まります'));
+    ul.append(kvRow('破線で戻る', 'ループ。同じ処理を繰り返します。'));
+    ul.append(kvRow('太枠', 'エントリポイント。関数の実行開始地点です。'));
   }
   sheet.body.append(ul);
   const ops = list();
@@ -842,7 +841,7 @@ function showGraphHelp(kind) {
   ops.append(kvRow('押したまま動かす', '図をつかんで動かします'));
   ops.append(kvRow('2 本指でつまむ', '拡大・縮小します'));
   ops.append(kvRow('全体', '全部が入る大きさに戻します'));
-  ops.append(kvRow('箱を押す', 'その場所・その関数へ移動します'));
+  ops.append(kvRow('ノードを押す', 'その場所・その関数へ移動します'));
   sheet.body.append(ops);
 }
 
@@ -852,7 +851,7 @@ function showGraphHelp(kind) {
 
 export async function showTypes(app, addr) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('引数・戻り値・変数', 'Arguments, Return & Variables'));
+  const sheet = new Sheet(pick('引数・戻り値・変数', 'Arguments, Return & Variables'), { size: 'inspector' });
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
@@ -863,15 +862,14 @@ export async function showTypes(app, addr) {
   const types = inferTypes(res.model);
   sheet.body.append(el('div', 'hint',
     fnName(app, addr) + '\n' +
-    '型は「そのバイトを何として扱っているか」です。バイナリには書かれていないので、\n' +
-    '命令の使い方（何バイト読んだか・何に渡したか）から推測しています。'));
+    '型は「そのバイト列を何として扱うか」を表します。バイナリには明示されないため、\n命令の使い方（読み書きサイズ・渡し先）から推定しています。'));
 
   const render = () => {
     body.replaceChildren();
 
     const args = list();
     args.append(groupRow('受け取っているもの（引数）'));
-    if (!types.args.length) args.append(tapRow('引数はなさそうです', { disabled: true, sub: 'x0〜x7 を、自分で値を入れる前に読んでいません。' }));
+    if (!types.args.length) args.append(tapRow('引数はなさそうです', { disabled: true, sub: 'x0〜x7 を値の設定前に参照していません。' }));
     for (const a of types.args) {
       const custom = app.notes.typeOf(addr, 'a' + a.index);
       args.append(tapRow((custom || a.type) + '  a' + (a.index + 1), {
@@ -897,7 +895,7 @@ export async function showTypes(app, addr) {
     body.append(ret);
 
     const locals = list();
-    locals.append(groupRow('スタックに置いているもの（ローカル変数）'));
+    locals.append(groupRow('スタック上の変数（ローカル変数）'));
     if (!types.locals.length) locals.append(tapRow('スタックは使っていません', { disabled: true }));
     for (const l of types.locals.slice(0, 60)) {
       const custom = app.notes.typeOf(addr, l.slot);
@@ -947,7 +945,7 @@ function pickType(app, funcAddr, key, current, onDone) {
 
 export async function showStructRecover(app, addr) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover Struct'));
+  const sheet = new Sheet(pick('構造体を推定', 'Recover Struct'), { size: 'inspector' });
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
@@ -956,18 +954,16 @@ export async function showStructRecover(app, addr) {
   status.remove();
 
   sheet.body.append(el('div', 'hint',
-    'ひとつのレジスタが [x19, #0x10] / [x19, #0x18] のように使われていたら、\n' +
-    'x19 は「0x10 と 0x18 に何かが入っている箱」を指しています。\n' +
-    'その並びをまとめたものが構造体（struct）です。'));
+    'ひとつのレジスタが [x19, #0x10] / [x19, #0x18] のように使われている場合、\nx19 は連続したメモリ領域（複数の値を持つ塊）を指しています。\nその配置をまとめたものが構造体（struct）です。'));
 
   const rec = recoverStruct(res.model, null);
   if (!rec) {
-    sheet.body.append(noteBox('この関数では、まとまった箱の使い方が見つかりませんでした。'));
+    sheet.body.append(noteBox('この関数では、構造体として扱える連続アクセスは見つかりませんでした。'));
     return;
   }
 
   const head = block(rec.base + ' が指している箱');
-  head.append(el('div', 'hint', '全体で ' + rec.size + ' バイト、' + rec.members.length + ' か所を使っています。'));
+  head.append(el('div', 'hint', '全体で ' + rec.size + ' バイト、' + rec.members.length + ' フィールドを使用しています。'));
   sheet.body.append(head);
 
   const members = list();
@@ -1010,9 +1006,9 @@ function visitSavedMembers(members, visit) {
 }
 
 export function showStructs(app) {
-  const sheet = new Sheet('構造体');
+  const sheet = new Sheet('構造体', { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
-    '自分で作った型の一覧です。関数の画面から「構造体を組み立てる」で作れます。'));
+    'ユーザー定義の型一覧です。関数画面の「構造体を推定」から作成できます。'));
 
   const render = () => {
     const store = new TypeStore(app.notes);
@@ -1102,17 +1098,14 @@ function showStructDetail(app, s, onChange) {
    ══════════════════════════════════════════════════════════ */
 
 export function showCxxClasses(app) {
-  const sheet = new Sheet('C++ のクラス');
+  const sheet = new Sheet('C++ のクラス', { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
-    'C++ は、クラスごとに「仮想関数の一覧表（vtable）」と「型の名札（RTTI）」を\n' +
-    'バイナリの中に残します。ここからクラス名と、その持ちものが分かります。'));
+    'C++ ではクラスごとに「仮想関数テーブル（vtable）」と「実行時型情報（RTTI）」が\nバイナリに残る場合があります。これらからクラス名やメンバ構成を特定できます。'));
 
   const classes = findCxxClasses(app.symbols);
   if (!classes.length) {
     sheet.body.append(noteBox(
-      'このファイルには C++ のクラス情報が見当たりませんでした。\n' +
-      'Objective-C や Swift で書かれているか、情報が削られている可能性があります。\n' +
-      'Objective-C のクラスは「構造」の画面で見られます。'));
+      'このファイルには C++ のクラス情報が見つかりませんでした。\nObjective-C や Swift 製であるか、情報が削除（strip）されている可能性があります。\nObjective-C のクラスは「構造」画面で確認できます。'));
     return;
   }
 
@@ -1169,8 +1162,8 @@ async function showVtable(app, cls) {
   const sampleSlot = sampleOffset / vt.pointerBytes;
   sheet.body.append(el('div', 'hint',
     `仮想関数の各スロットは ${vt.pointerBytes} バイトです。\n` +
-    `間接呼出しが vptr から byte offset 0x${sampleOffset.toString(16)} を読んでいたら、\n` +
-    `0x${sampleOffset.toString(16)} ÷ ${vt.pointerBytes} = ${sampleSlot} 番のスロットです。`));
+    `間接呼び出しが vptr からバイトオフセット 0x${sampleOffset.toString(16)} を参照している場合、\n` +
+    `0x${sampleOffset.toString(16)} ÷ ${vt.pointerBytes} = ${sampleSlot} 番目のスロットです。`));
 
   const l = list();
   for (const s of vt.slots) {
@@ -1198,10 +1191,9 @@ async function showVtable(app, cls) {
 export async function showLinkage(app) {
   const snap = captureAppEpoch(app);
   const controller = new AbortController();
-  const sheet = new Sheet(pick('外部API', 'External Linkage'), { onClose:() => controller.abort('linkage-sheet-closed') });
+  const sheet = new Sheet(pick('外部API', 'External Linkage'), { size: 'inspector', onClose:() => controller.abort('linkage-sheet-closed') });
   sheet.body.append(el('div', 'hint',
-    'アプリ単体では画面も出せません。iOS が用意したライブラリを借りて動いています。\n' +
-    '何を借りているかを見るだけで、アプリが何をするものかが半分わかります。'));
+    'アプリ単体では画面描画や通信は行えず、OS 提供のライブラリを呼び出して動作します。\n利用している外部 API を見るだけで、アプリの機能をおおよそ把握できます。'));
 
   let imports = importList(app.symbols, null);
   let groups = importsByFramework(imports);
@@ -1232,14 +1224,14 @@ export async function showLinkage(app) {
           },
         }));
       }
-      body.append(noteBox('どの framework のものかは、名前からの推測です（バイナリには対応表が残っていません）。'));
+      body.append(noteBox('どのフレームワークに属するかは名前からの推定です（バイナリに対応表は含まれません）。'));
     },
     exports: () => {
       body.replaceChildren();
       const ex = exportList(app.symbols);
       body.append(el('div', 'hint',
-        '外へ公開シンボル ' + ex.length + ' 個。\n' +
-        'アプリ本体では少なめですが、.framework を開いたときは「使える API の一覧」になります。'));
+        '外部公開シンボル ' + ex.length + ' 個。\n' +
+        'アプリ本体では少なめですが、.framework では提供 API の一覧になります。'));
       const l = list();
       for (const e of ex.slice(0, 400)) {
         l.append(tapRow(e.readable, {
@@ -1252,8 +1244,7 @@ export async function showLinkage(app) {
     dylibs: () => {
       body.replaceChildren();
       body.append(el('div', 'hint',
-        '起動時に読み込むライブラリの一覧（LC_LOAD_DYLIB）。これは推測ではなく、\n' +
-        'ファイルにそのまま書いてある事実です。'));
+        '起動時に読み込む動的ライブラリ一覧（LC_LOAD_DYLIB）。推定ではなく、ファイルヘッダに記録された事実です。'));
       const l = list();
       for (const d of dylibs) {
         const short = d.split('/').pop();
@@ -1294,7 +1285,7 @@ export async function showLinkage(app) {
 
 export async function showGlobals(app) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'));
+  const sheet = new Sheet(pick('グローバル変数', 'Global Variables'), { size: 'inspector' });
   const status = el('div', 'hint', pick('参照関係を調べています…', 'Scanning references…'));
   sheet.body.append(status);
   await app.ensureProgram().catch(() => null);
@@ -1303,15 +1294,14 @@ export async function showGlobals(app) {
   const globals = findGlobals(app.symbols, app.program, app.store.get('regions') || [], { limit: 400 });
   status.remove();
   sheet.body.append(el('div', 'hint', pick(
-    'どこからでも触れる置き場です。所持金・ログイン状態・設定などは、\n' +
-    'たいていここに置かれています。よく参照されているものほど上に出ます。',
+    'プログラム全体から参照される領域です。所持金・ログイン状態・設定値などが配置されることが多く、参照頻度の高い順に表示されます。',
     'Shared storage reachable from anywhere (currency, login state, settings, etc.).\n' +
     'Most-referenced entries appear first.',
   )));
 
   if (!globals.length) {
     sheet.body.append(noteBox(pick(
-      '見つかりませんでした（データのセクションが無いか、参照が拾えていません）。',
+      '見つかりませんでした（データセクションが存在しないか、参照を検出できていません）。',
       'No globals found (no data sections or no references could be collected).',
     )));
     return;
@@ -1324,7 +1314,7 @@ export async function showGlobals(app) {
       : pick('参照数不明', 'references unknown');
     l.append(tapRow(g.readable, {
       sub: addrHex(g.addr) + '  ·  ' + g.region + '  ·  ' + refText +
-        (g.named ? '' : '\n' + pick('（名前は残っていません。参照の多さから見つけました）', '(No symbol name — found by reference count)')),
+        (g.named ? '' : '\n' + pick('（シンボル名は残っていません。参照頻度から検出しました）', '(No symbol name — found by reference count)')),
       onTap: () => { sheet.close(); app.goToAddress(g.addr, { announce: true }); },
     }));
   }
@@ -1341,7 +1331,7 @@ function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
     pick('保存できませんでした', 'Could not save'),
     pick(
       `${action}はこの画面には残っていますが、端末へ保存できていません（${code}）。\n` +
-      '「自分で付けた名前とメモ」を開くと保存の再試行と書き出しができます。ページを閉じる前にバックアップしてください。',
+      '「保存した名前とメモ」を開くと保存の再試行と書き出しができます。ページを閉じる前にバックアップしてください。',
       `${action} remain active in this view, but could not be saved locally (${code}).\n` +
       'Open "Saved names & notes" to retry saving or export a backup before closing the page.',
     ),
@@ -1350,13 +1340,14 @@ function notePersistenceFailure(app, action = pick('変更', 'Changes')) {
 
 export function showRename(app, addr) {
   const sheet = new Sheet(pick('名前を付ける', 'Rename'));
+  sheet.root.classList.add('sheet-form');
   const cur = app.symbols.nameAt(addr);
   let initialName = app.notes.nameOf(addr) || '';
   let initialComment = app.notes.comment(addr) || '';
   sheet.body.append(el('div', 'hint',
     addrHex(addr) + '\n' +
     pick(
-      '分かったことに、その場で名前を付けておきます。\n命令一覧・関数一覧・呼び出し元まで、いっぺんに新しい名前になります。',
+      '判明した内容にその場で名前を付けます。\n命令一覧・関数一覧・呼び出し元まで一括で反映されます。',
       'Assign a custom name here. It updates disassembly, functions, and cross-references immediately.',
     )));
   if (cur) {
@@ -1441,6 +1432,7 @@ export function showRename(app, addr) {
 
 export function showComment(app, addr) {
   const sheet = new Sheet(pick('メモ', 'Comment'));
+  sheet.root.classList.add('sheet-form');
   const before = app.notes.comment(addr) || '';
   sheet.body.append(el('div', 'hint', addrHex(addr) + '\n' + pick('この行についてのメモを残します。', 'Attach a note to this address.')));
   const memo = textArea(before, 5);
@@ -1475,14 +1467,14 @@ export function showComment(app, addr) {
 
 export function showNotes(app) {
   let unsubNotes = null;
-  const sheet = new Sheet(pick('自分で付けた名前とメモ', 'Saved names & notes'), {
+  const sheet = new Sheet(pick('保存した名前とメモ', 'Saved names & notes'), {
     onClose: () => { unsubNotes?.(); unsubNotes = null; },
   });
   const render = () => {
     body.replaceChildren();
     if (app.notes.dirty) {
       const warning = noteBox(pick(
-        'まだ端末へ保存できていない変更があります。ページを閉じる前に再試行するか、下の「書き出す」でバックアップしてください。',
+        '未保存の変更があります。ページを閉じる前に保存を再試行するか、「書き出す」でバックアップしてください。',
         'Some changes have not been saved locally yet. Retry saving or export a backup before closing the page.',
       ), 'warn');
       const retry = el('div', 'chips');
@@ -1502,8 +1494,7 @@ export function showNotes(app) {
       }
     }
     body.append(el('div', 'hint', pick(
-      '名前 ' + names.length + ' 個、メモ ' + app.notes.commentCount() + ' 個。\n' +
-      'この端末のブラウザに保存されています（どこにも送信されません）。',
+      '名前 ' + names.length + ' 件、メモ ' + app.notes.commentCount() + ' 件。\nこのブラウザ内（ローカル）に保存されており、外部には送信されません。',
       `${names.length} names, ${app.notes.commentCount()} comments.\n` +
       'Stored locally in this browser (never uploaded).',
     )));
@@ -1547,7 +1538,7 @@ export function showNotes(app) {
     }));
     chips.append(button(pick('読み込む', 'Import'), 'chip', () => {
       const sh = new Sheet(pick('読み込む', 'Import notes'));
-      sh.body.append(para(pick('書き出した内容を貼り付けてください。いまの内容と合わさります。', 'Paste exported JSON. Entries will be merged with your current notes.')));
+      sh.body.append(para(pick('書き出した JSON データを貼り付けてください。現在の内容にマージされます。', 'Paste exported JSON. Entries will be merged with your current notes.')));
       const ta = textArea('', 8);
       sh.body.append(ta, field(null, pick('取り込む', 'Import'), () => {
         try {
@@ -1565,15 +1556,15 @@ export function showNotes(app) {
           render();
           if (!app.notes.lastMutationSaved) { notePersistenceFailure(app, pick('取り込み', 'Import')); return; }
           toast(pick(n + ' 件を取り込みました', `Imported ${n} items`));
-        } catch (err) { alertDialog(pick('読み込めません', 'Import failed'), userError(err, pick('メモの形式を確認してください。', 'Check the JSON format.'))); }
+        } catch (err) { alertDialog(pick('読み込めません', 'Import failed'), userError(err, pick('形式が正しくありません。書き出した JSON 形式であることを確認してください。', 'Check the JSON format.'))); }
       }));
     }));
-    chips.append(button(pick('全部消す', 'Clear all'), 'chip danger', () => {
+    chips.append(button(pick('すべて削除', 'Clear all'), 'chip danger', () => {
       alertDialog(
-        pick('全部消しますか', 'Clear all notes?'),
-        pick('このファイルに付けた名前とメモを消します。元に戻せません。', 'Delete all custom names and comments for this file? This cannot be undone.'),
+        pick('すべて削除しますか？', 'Clear all notes?'),
+        pick('このファイルに付けた名前とメモをすべて削除します。この操作は元に戻せません。', 'Delete all custom names and comments for this file? This cannot be undone.'),
         {
-          confirmLabel: pick('消す', 'Clear'),
+          confirmLabel: pick('削除', 'Clear'),
           onConfirm: () => {
             if (typeof app._applySymbolRenames === 'function') {
               app._applySymbolRenames([], { replace: true });
@@ -1588,7 +1579,7 @@ export function showNotes(app) {
             app.updateChrome?.();
             render();
             if (!saved) { notePersistenceFailure(app, pick('全消去', 'Clear all')); return; }
-            toast(pick('消しました', 'Cleared'));
+            toast(pick('削除しました', 'Cleared'));
           },
         },
       );
@@ -1612,7 +1603,7 @@ function instructionPatchCapability(app) {
   return {
     architecture, supported,
     reason: supported ? null : pick(
-      `このCPU（${architecture || '不明'}）の命令パッチはまだ未対応です。`,
+      `この CPU（${architecture || '不明'}）の命令パッチにはまだ対応していません。`,
       `Instruction patching is not yet supported for this CPU (${architecture || 'unknown'}).`,
     ),
   };
@@ -1653,7 +1644,7 @@ export function showPatches(app, targetAddr = null) {
     else if (app?.store?.get?.('file') || (app?.store?.get?.('regions')?.length > 0)) patchEntryAvailable = true;
     if (patchEntryAvailable) {
       if (targetAddr != null) {
-        chips.append(button(pick(`この場所を書き換える (${addrHex(targetAddr)})`, `Patch here (${addrHex(targetAddr)})`), 'chip strong', () => {
+        chips.append(button(pick(`この箇所を書き換える（${addrHex(targetAddr)}）`, `Patch here (${addrHex(targetAddr)})`), 'chip strong', () => {
           showPatchEditor(app, targetAddr, null, { onChange: render });
         }));
       }
@@ -1683,7 +1674,7 @@ export function showPatches(app, targetAddr = null) {
 
     const l = list();
     l.append(groupRow(pick(`書き換えの一覧（${all.length} 件・有効 ${activeCount}）`, `Patches (${all.length}, ${activeCount} enabled)`)));
-    if (!all.length) l.append(tapRow(pick('まだありません', 'None yet'), { disabled: true, sub: pick('命令を長押し（右クリック）して「書き換える」から作れます。', 'Long-press (or right-click) an instruction and choose Patch.') }));
+    if (!all.length) l.append(tapRow(pick('まだありません', 'None yet'), { disabled: true, sub: pick('命令を長押し（右クリック）して「書き換える」から作成できます。', 'Long-press (or right-click) an instruction and choose Patch.') }));
     for (const it of all) {
       const where = it.addr != null ? addrHex(it.addr) : '+0x' + it.offset.toString(16);
       const fn = it.addr != null ? (app.symbols?.label?.(BigInt(it.addr)) || '') : '';
@@ -1713,7 +1704,7 @@ export function showPatches(app, targetAddr = null) {
     if (all.length) {
       const anyOff = all.some((it) => !it.enabled);
       if (typeof app.patches.setEnabled === 'function') {
-        more.append(button(anyOff ? pick('全部有効にする', 'Enable all') : pick('全部オフにする（元の動きで試す）', 'Disable all (test original)'), 'chip', () => {
+        more.append(button(anyOff ? pick('全部有効にする', 'Enable all') : pick('すべてオフにする（元の動作で試す）', 'Disable all (test original)'), 'chip', () => {
           let failed = 0;
           const changes = [];
           for (const it of all) {
@@ -1767,7 +1758,7 @@ export function showPatches(app, targetAddr = null) {
     ).toLowerCase();
     if (fmt === 'macho') {
       body.append(noteBox(pick(
-        'iOS の実行ファイルは署名されています。書き換えたものをそのまま実機で動かすには再署名が必要です。\n（このツールは解析と実験のためのものです。）',
+        '書き換えた実行ファイルは元のバックアップを残したうえで扱ってください。iOS の実行ファイルは署名されているため、書き換えたものを実機で動かすには再署名が必要です（他のプラットフォームでも整合性チェックや署名の更新が必要な場合があります）。\n（このツールは解析と実験のためのものです。）',
         'iOS executables are code-signed; a patched binary must be re-signed before it can run on a device.\n(This tool is intended for analysis and experimentation.)'
       )));
     }
@@ -1789,7 +1780,7 @@ export function showPatches(app, targetAddr = null) {
     });
     app.store?.set?.({ patches: app.patches.size });
     render();
-    toast(beforeEnabled ? pick('オフにしました（一覧には残ります）', 'Disabled (kept in the list)') : pick('有効にしました', 'Enabled'));
+    toast(beforeEnabled ? pick('オフにしました（一覧には保持されます）', 'Disabled (kept in the list)') : pick('有効にしました', 'Enabled'));
   }
 
   sheet.body.append(body);
@@ -1836,7 +1827,7 @@ function loadPatchFile(app, render) {
     let parsed;
     try { parsed = parsePatchFile(await chosen.text()); } catch { parsed = { ok: false, error: 'read-failed' }; }
     if (!isAppEpochCurrent(app, snap)) return;
-    if (!parsed.ok) { alertDialog(pick('読み込めません', 'Cannot load'), pick('Hex のパッチファイルではないか、壊れています。', 'Not a Hex patch file, or it is damaged.') + '\n(' + parsed.error + ')'); return; }
+    if (!parsed.ok) { alertDialog(pick('読み込めません', 'Cannot load'), pick('Hex のパッチファイルではないか、破損しています。', 'Not a Hex patch file, or it is damaged.') + '\n(' + parsed.error + ')'); return; }
     const file = app.store.get('file');
     let added = 0;
     const skipped = [];
@@ -1860,7 +1851,7 @@ function loadPatchFile(app, render) {
     render();
     if (skipped.length) {
       alertDialog(pick('一部を読み込めませんでした', 'Some patches were skipped'), pick(
-        `${added} 件を読み込みました。${skipped.length} 件は元のバイトが違う・範囲外・重なりのため入れていません:\n${skipped.slice(0, 20).join(', ')}`,
+        `${added} 件を読み込みました。${skipped.length} 件は元のバイト列の不一致・範囲外・重複のためスキップしました:\n${skipped.slice(0, 20).join(', ')}`,
         `Loaded ${added}. Skipped ${skipped.length} because the original bytes differ, the offset is out of range, or it overlaps:\n${skipped.slice(0, 20).join(', ')}`,
       ));
     } else {
@@ -1952,7 +1943,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     activeBlock.append(el('div', 'bigval mono patch-active-text', activePatch.text || hexOf(activePatch.after)));
     activeBlock.append(el('div', 'hint mono', hexOf(activePatch.before) + '  →  ' + hexOf(activePatch.after)));
     const undoBar = el('div', 'chips');
-    undoBar.append(button(pick('元に戻す (Undo)', 'Undo patch'), 'chip danger', () => {
+    undoBar.append(button(pick('元に戻す（Undo）', 'Undo patch'), 'chip danger', () => {
       app.patches.remove(activePatch.offset);
       app.recordUndo?.({ type: 'patch', action: 'remove', offset: activePatch.offset, before: activePatch, after: null, meta: { addr: activePatch.addr, text: activePatch.text } });
       app.store?.set?.({ patches: app.patches.size });
@@ -2366,6 +2357,8 @@ export function showDebugger(app, addr) {
     activeRun = null;
   };
   const sheet = new Sheet(pick('デバッガ', 'Emulate / Debugger'), { onClose:() => abortRun('debugger-sheet-closed') });
+  sheet.root.classList.add('sheet-debugger');
+  const lastRegisters = new Map();
   const stagedPatchCount = () => (app?.patches?.size || 0);
   let applyPatches = stagedPatchCount() > 0;
   let emu = makeEmulator(app, { applyPatches });
@@ -2376,11 +2369,11 @@ export function showDebugger(app, addr) {
   sheet.body.append(el('div', 'hint',
     fnName(app, addr) + '\n' +
     pick(
-      'この関数を、ブラウザの中で 1 命令ずつ動かします。実機のアプリは起動しません。\n危ないことは何も起きないので、安心して何度でも試せます。',
-      'Step through this function in the browser emulator without running the real app.\nNothing runs on a real device, so you can experiment safely.',
+      'ブラウザ内で関数を実行します。実機のアプリは起動しません。',
+      'Step through this function in the browser emulator without running the app.',
     )));
   sheet.body.append(noteBox(pick(
-    'iOS のライブラリ（UIKit など）の中身はこのファイルに入っていないので、\nそこへ出たら「戻り値 0 で帰ってきた」ことにして先へ進みます。\n何をそう扱ったかは、下の「メモ」に出ます。',
+    'UIKit など外部ライブラリの呼び出しは戻り値を 0 とし、「メモ」に記録します。',
     'External system libraries (such as UIKit) are not inside this binary, so calls to them return 0 and continue.\nStubbed calls are recorded in Notes below.',
   )));
 
@@ -2447,7 +2440,7 @@ export function showDebugger(app, addr) {
       if (!result.ok) invalid = true;
     });
     if (invalid) {
-      status.textContent = pick('引数に読み取れない値があります。赤く示した欄を直してください。', 'Some arguments are invalid. Fix the highlighted fields.');
+      status.textContent = pick('引数に読み取れない値があります。赤枠の入力欄を修正してください。', 'Some arguments are invalid. Fix the highlighted fields.');
       return null;
     }
     return parsed.map((result) => result.value);
@@ -2463,7 +2456,7 @@ export function showDebugger(app, addr) {
     emu.reset();
     emu.breakpoints = keep;
     emu.setup(addr, args);
-    status.textContent = pick('準備しました。「1 命令進む」か「最後まで走らせる」を押してください。', 'Ready. Choose "Step 1" or "Run to end".');
+    status.textContent = pick('準備が完了しました。「1 命令進む」または「最後まで実行」を押してください。', 'Ready. Choose "Step 1" or "Run to end".');
     render();
     return true;
   };
@@ -2524,7 +2517,7 @@ export function showDebugger(app, addr) {
       if (activeRun === controller) activeRun = null;
     }
   }));
-  chips.append(button(pick('最後まで走らせる', 'Run to end'), 'chip strong', async () => {
+  chips.append(button(pick('最後まで実行', 'Run to end'), 'chip strong', async () => {
     if (!ensureReadyForRun()) return;
     abortRun('debugger-run-replaced');
     const controller = new AbortController();
@@ -2557,7 +2550,7 @@ export function showDebugger(app, addr) {
   /* ブレークポイント: そこへ来たら止まる目印 */
   const bpInput = input(pick('0x… 止めたい場所', '0x… breakpoint address'), '');
   sheet.body.append(heading(pick('ブレークポイント', 'Breakpoints')), el('div', 'hint',
-    pick('そこへ来たら止まる目印です。「最後まで走らせる」で、ここに着いた時点で止まります。',
+    pick('到達した時点で一時停止する目印です。「最後まで実行」使用時にここで停止します。',
       'Execution pauses here when using "Run to end".')));
   sheet.body.append(field(bpInput, pick('置く', 'Add'), () => {
     let a;
@@ -2586,8 +2579,13 @@ export function showDebugger(app, addr) {
   }
   renderBreakpoints();
 
-  sheet.body.append(heading(pick('レジスタ', 'Registers')), regTable);
-  sheet.body.append(heading(pick('通った道（最後の 40 命令）', 'Trace (last 40 instructions)')), traceBox);
+  const state = el('div', 'debug-state');
+  const registers = el('section');
+  registers.append(heading(pick('レジスタ', 'Registers')), regTable);
+  const trace = el('section');
+  trace.append(heading(pick('直近の命令', 'Recent instructions')), traceBox);
+  state.append(trace, registers);
+  sheet.body.append(state);
   sheet.body.append(heading(pick('メモ', 'Notes')), logBox);
 
   const memWrap = el('div');
@@ -2623,7 +2621,9 @@ export function showDebugger(app, addr) {
     const regs = emu.registerList();
     for (const r of regs) {
       if (r.value === 0n && /^x(1[1-9]|2\d|30)$/.test(r.name)) continue;   // 0 のままの退避用は隠す
-      const row = el('div', 'reg');
+      const changed = lastRegisters.has(r.name) && lastRegisters.get(r.name) !== r.value;
+      lastRegisters.set(r.name, r.value);
+      const row = el('div', changed ? 'reg changed' : 'reg');
       row.append(el('span', 'reg-name', r.name), el('span', 'reg-val', hexBig(r.value)));
       regTable.append(row);
     }
@@ -2632,6 +2632,7 @@ export function showDebugger(app, addr) {
     regTable.append(f);
 
     traceBox.replaceChildren();
+    if (!emu.trace.length) traceBox.append(el('div', 'hint', pick('ステップ実行で命令を記録します', 'Step to record instructions')));
     for (const t of emu.trace.slice(-40)) {
       const row = el('div', 'cl');
       row.append(el('span', 'cl-addr mono', t.addr.toString(16).toUpperCase().slice(-6)),
@@ -2679,8 +2680,7 @@ export function showScript(app) {
     },
   });
   sheet.body.append(el('div', 'hint',
-    '同じ作業を何百回も繰り返すときの道具です（IDAPython にあたります）。\n' +
-    '言語は JavaScript。hex.〜 で解析結果に触れて、print(…) で下に出します。'));
+    '同じ処理を繰り返し実行するための機能です（IDAPython に相当します）。\n言語は JavaScript で、hex.〜 で解析結果を参照し、print(…) で下部に出力します。'));
 
   const ta = textArea(SAMPLES[0].code, 10);
   sheet.body.append(ta);
@@ -2728,7 +2728,7 @@ export function showScript(app) {
         row.append(el('span', 'cl-text mono', '⚠ ' + res.error));
         out.append(row);
       } else {
-        write(pick('— おわり —', '— Done —'));
+        write(pick('— 完了 —', '— Done —'));
       }
     } finally {
       if (runController === localController) runController = null;
@@ -2787,26 +2787,24 @@ export function showPlugins(app) {
     onClose: () => runController?.abort('plugin-sheet-closed'),
   });
   sheet.body.append(el('div', 'hint',
-    'このツールに無い調べ方は、JavaScript を 1 ファイル書いて足せます。\n' +
-    '読み込んだプラグインは、この画面から実行できます。'));
+    'JavaScript ファイルを追加して、独自の解析処理を実行できます。読み込んだプラグインはこの画面から実行できます。'));
   sheet.body.append(noteBox(
-    'プラグインは、あなたが選んだものだけが動きます。中身は必ず自分で確かめてください。\n' +
-    '解析中のファイルが外へ送られることはありません（通信の道具は渡していません）。'));
+    '読み込んで実行するプラグインは、内容を事前に確認してください。\nプラグインにはネットワーク通信用の API を公開していないため、解析中のファイルがプラグイン経由で外部へ送信されることはありません。'));
 
   const render = () => {
     body.replaceChildren();
     const l = list();
-    l.append(groupRow('入っているプラグイン（' + app.plugins.plugins.length + '）'));
+    l.append(groupRow('登録済みプラグイン（' + app.plugins.plugins.length + '）'));
     if (!app.plugins.plugins.length) l.append(tapRow('まだありません', { disabled: true }));
     for (const p of app.plugins.plugins) {
       const pluginRow = tapRow(p.name, {
-        sub: (p.description || '') + '\n出どころ: ' + p.origin,
+        sub: (p.description || '') + '\n取得元: ' + p.origin,
         onTap: () => {
           const rect = pluginRow.getBoundingClientRect();
           menu([
             { label: '実行する', action: () => runPlugin(p) },
             { label: '中身を見る', action: () => { const s = new Sheet(p.name); s.body.append(codeBlock(p.source)); } },
-            { label: '外す', action: () => { app.plugins.remove(p.id); render(); toast('外しました'); } },
+            { label: '削除', action: () => { app.plugins.remove(p.id); render(); toast('削除しました'); } },
           ], rect.left + 12, rect.bottom);
         },
       });
@@ -2841,10 +2839,10 @@ export function showPlugins(app) {
       const sh = new Sheet('URL から読み込む');
       const u = input('https://…');
       let fetching = false;
-      sh.body.append(para('プラグインの JavaScript ファイルの URL を入れてください。'), field(u, '取り寄せる', async () => {
+      sh.body.append(para('プラグインの JavaScript ファイルの URL（https://）を入力してください。'), field(u, '取得', async () => {
         if (fetching) return;
         fetching = true;
-        toast('取り寄せています…');
+        toast('取得中…');
         try {
           const res = await app.plugins.installFromUrl(u.value.trim());
           if (!sh.root.isConnected || !sheet.root.isConnected) return;
@@ -2852,7 +2850,7 @@ export function showPlugins(app) {
           closeChildSheet(sh);
           confirmInstall(res.source, res.origin);
         } catch (err) {
-          if (sh.root.isConnected) alertDialog('読み込めません', userError(err, 'URL から読み込めませんでした。'));
+          if (sh.root.isConnected) alertDialog('読み込めません', userError(err, 'URL から読み込めませんでした。URL と接続状況を確認してください。'));
         } finally {
           fetching = false;
         }
@@ -2860,20 +2858,20 @@ export function showPlugins(app) {
     }));
     chips.append(button('サンプルを見る', 'chip', () => {
       const s = new Sheet('プラグインの書き方');
-      s.body.append(para('この形で書いて、.js として保存し、上の「ファイルから読み込む」で入れてください。'));
+      s.body.append(para('この形式で .js ファイルを作成し、「ファイルから読み込む」から登録してください。'));
       s.body.append(codeBlock(EXAMPLE_PLUGIN));
-      const installExampleBtn = button('このサンプルを入れる', 'tb-btn strong', async () => {
+      const installExampleBtn = button('このサンプルを登録', 'tb-btn strong', async () => {
         if (installExampleBtn.disabled) return;
         installExampleBtn.disabled = true;
         try {
           const res = await app.plugins.install(EXAMPLE_PLUGIN, 'サンプル');
           if (!s.root.isConnected) return;
-          if (res?.error) { alertDialog('入れられません', res.error); return; }
+          if (res?.error) { alertDialog('登録できません', res.error); return; }
           closeChildSheet(s);
           render();
-          toast('入れました');
+          toast('登録しました');
         } catch (err) {
-          if (s.root.isConnected) alertDialog('入れられません', userError(err, 'プラグインを入れられませんでした。'));
+          if (s.root.isConnected) alertDialog('登録できません', userError(err, 'プラグインを登録できませんでした。'));
         } finally {
           installExampleBtn.disabled = false;
         }
@@ -2885,21 +2883,21 @@ export function showPlugins(app) {
 
   function confirmInstall(text, origin) {
     const s = new Sheet('中身を確かめる');
-    s.body.append(para('入れる前に、中身を確かめてください。'));
-    s.body.append(para('全 ' + text.length.toLocaleString() + ' 文字です。以下が全文です。'));
+    s.body.append(para('登録前に内容を確認してください。'));
+    s.body.append(para('全文（' + text.length.toLocaleString() + ' 文字）を表示しています。登録前に内容を確認してください。'));
     s.body.append(codeBlock(text));
-    const confirmBtn = button('全文を確認して入れる', 'tb-btn strong', async () => {
+    const confirmBtn = button('全文を確認して登録', 'tb-btn strong', async () => {
       if (confirmBtn.disabled) return;
       confirmBtn.disabled = true;
       try {
         const res = await app.plugins.install(text, origin);
         if (!s.root.isConnected) return;
-        if (res?.error) { alertDialog('入れられません', res.error); return; }
+        if (res?.error) { alertDialog('登録できません', res.error); return; }
         closeChildSheet(s);
         render();
-        toast(res.added.length + ' 個入りました');
+        toast(res.added.length + ' 件を登録しました');
       } catch (err) {
-        if (s.root.isConnected) alertDialog('入れられません', userError(err, 'プラグインを入れられませんでした。'));
+        if (s.root.isConnected) alertDialog('登録できません', userError(err, 'プラグインを登録できませんでした。'));
       } finally {
         confirmBtn.disabled = false;
       }
@@ -2934,15 +2932,15 @@ export function showPlugins(app) {
     app.plugins.run(p.id, write, { signal:controller.signal }).then((res) => {
       if (!isCurrent()) return;
       if (res?.error) {
-        status.textContent = pick('エラーが発生しました。', 'Error occurred.');
+        status.textContent = pick('実行中にエラーが発生しました。内容を確認してください。', 'Error occurred.');
         write('⚠ ' + res.error);
       } else {
         status.textContent = pick('完了しました。', 'Finished.');
-        write(pick('— おわり —', '— Done —'));
+        write(pick('— 完了 —', '— Done —'));
       }
     }).catch((err) => {
       if (!isCurrent()) return;
-      status.textContent = pick('エラーが発生しました。', 'Error occurred.');
+      status.textContent = pick('実行中にエラーが発生しました。内容を確認してください。', 'Error occurred.');
       write('⚠ ' + userError(err, pick('プラグインの実行に失敗しました。', 'Plugin execution failed.')));
     }).finally(() => {
       if (runController === controller) runController = null;
@@ -2993,7 +2991,7 @@ export function showIl2cpp(app) {
       const f = picker.files && picker.files[0];
       if (!f) return;
       if (f.size > MAX_IL2CPP_METADATA_BYTES) {
-        body.replaceChildren(el('div', 'hint', `global-metadata.dat が大きすぎます (${Math.ceil(f.size/1024/1024)} MiB)。安全上 ${MAX_IL2CPP_METADATA_BYTES/1024/1024} MiB までです。`));
+        body.replaceChildren(el('div', 'hint', `global-metadata.dat が大きすぎます（${Math.ceil(f.size/1024/1024)} MiB）。安全のため ${MAX_IL2CPP_METADATA_BYTES/1024/1024} MiB までに対応しています。`));
         return;
       }
       abortActive();
@@ -3024,7 +3022,7 @@ export function showIl2cpp(app) {
         if (controller.signal.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') return;
         if (!isAppEpochCurrent(app, snap, sheet)) return;
         body.replaceChildren(el('div', 'hint warn', userError(err,
-          'IL2CPPメタデータを解析できませんでした。別の解析ツールは引き続き利用できます。')));
+          'IL2CPP メタデータを解析できませんでした。他の解析機能は引き続き利用できます。')));
       } finally {
         if (activeController === controller) activeController = null;
       }
@@ -3040,8 +3038,8 @@ export function showIl2cpp(app) {
       ' 個  ·  メソッド ' + meta.methods.length + ' 個  ·  文字列 ' + meta.literals.length + ' 個'));
     for (const w of meta.warnings) body.append(el('div', 'hint warn', '⚠ ' + w));
     body.append(noteBox(meta.methodBinding && meta.methodBinding.bound
-      ? meta.methodBinding.bound + ' 個のメソッドを、検証済みのCodeRegistration表から機械語addressへ対応づけました。'
-      : 'Method→address表を検証できなかったため、名前だけを表示します。推測addressは作りません。'));
+      ? meta.methodBinding.bound + ' 個のメソッドを、検証済みの CodeRegistration 表から機械語アドレスへ対応付けました。'
+      : 'メソッド→アドレス表を検証できなかったため、名前のみ表示します（推測によるアドレス割り当ては行いません）。'));
 
     const search = input('クラス名・メソッド名で絞り込む');
     const results = list();

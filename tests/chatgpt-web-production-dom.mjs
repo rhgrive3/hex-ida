@@ -31,7 +31,7 @@ const LONG_PROMPT = [
   'Use only the ASCII double quote character U+0022 (") for JSON delimiters.',
   '',
   '<HEX_DATA>',
-  JSON.stringify({ protocol: 'hex-chatgpt-web-v1', sessionId: 'ai_test_1', mode: 'chat', style: 'beginner', scope: 'project', messages: [{ role: 'user', content: '解析の始め方を教えて' }], tools: ['search_functions', 'search_strings'] }),
+  JSON.stringify({ protocol: 'hex-chatgpt-web-v1', sessionId: 'ai_test_1', mode: 'chat', style: 'beginner', scope: 'project', messages: [{ role: 'user', content: '解析の始め方' }], tools: ['search_functions', 'search_strings'] }),
   '</HEX_DATA>',
 ].join('\n');
 const SHORT_PROMPT = '短い質問です';
@@ -47,11 +47,14 @@ const bundle = (await build({
 })).outputFiles[0].text;
 
 const engines = await loadEngines();
-for (const [name, browserType] of engines) await run(name, browserType);
+try {
+  for (const [name, browser] of engines) await run(name, browser);
+} finally {
+  await Promise.allSettled(engines.map(([, browser]) => browser.close()));
+}
 console.log(`chatgpt-web-production-dom: ok (${engines.map(([name]) => name).join(', ')})`);
 
-async function run(name, browserType) {
-  const browser = await browserType.launch({ headless: true, args: name === 'chromium' ? ['--no-sandbox'] : [] });
+async function run(name, browser) {
   const context = await browser.newContext({ locale: 'ja-JP', viewport: { width: 834, height: 1112 } });
   await context.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: PAGE_HTML }));
   try {
@@ -187,7 +190,7 @@ async function run(name, browserType) {
       assert.equal(result.error.code, 'response-error');
     });
   } finally {
-    await browser.close();
+    await context.close();
   }
 }
 
@@ -231,8 +234,9 @@ async function loadEngines() {
   for (const name of ['chromium', 'webkit']) {
     const type = playwright[name];
     if (!type) continue;
-    try { await (await type.launch({ headless: true, args: name === 'chromium' ? ['--no-sandbox'] : [] })).close(); } catch { continue; }
-    out.push([name, type]);
+    let browser;
+    try { browser = await type.launch({ headless: true, args: name === 'chromium' ? ['--no-sandbox'] : [] }); } catch { continue; }
+    out.push([name, browser]);
   }
   if (!out.length) {
     console.log('chatgpt-web-production-dom: skipped (no browser engine is installed)');

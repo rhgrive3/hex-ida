@@ -228,7 +228,7 @@ test('T2-1: V6Workbench mounts all 4 popovers into container, closeBtn cleans up
     const res1 = wb.openTypeEditPopover({ va: 0x1000n, name: 'fn_a' }, { document: doc, container: doc.body });
     assert.equal(res1.mounted, true);
     assert.equal(doc.body.children.includes(res1.view.element), true, 'type-edit popover must be mounted in container');
-    assert.equal(res1.view.element.querySelector('.hex-popover-title').textContent, '型を編集 (Y)');
+    assert.equal(res1.view.element.querySelector('.hex-popover-title').textContent, '型を編集（Y）');
     res1.view.element.querySelector('.hex-popover-close').click();
     assert.equal(wb.getActivePopoverKind(), null, 'closeBtn must clear active popover kind');
     assert.equal(doc.body.children.includes(res1.view.element), false, 'closeBtn must remove element from DOM');

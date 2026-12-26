@@ -878,3 +878,135 @@ test('REG-DWARF-STRUCT-ARG restores a proven struct parameter without capturing 
   const user = { ...opts('node'), notes: { vars: new Map([['4096:a1', 'marked']]) } };
   assert.match(applyWasmUserOverlay(input, user).pseudocode, /struct Node \*marked\)/);
 });
+
+test('#10186 manual ARM64 overlays only substitute fields with a proven scalar access', () => {
+  const pseudocode = [
+    'uint32_t f(uint64_t a1)', '{',
+    '    *(uint32_t*)((uint64_t)a1 + 16) = 1;',
+    '    return *(uint32_t*)(a1);', '}',
+  ].join('\n');
+  const run = (field, format) => {
+    const members = format([[0, field], [16, field]]);
+    return applyWasmUserOverlay({ pseudocode }, {
+      arch: 'arm64', cxxEvidence: { receiver: 'x0', className: 'Player', members },
+    }).pseudocode;
+  };
+  for (const format of [entries => new Map(entries), Object.fromEntries,
+    entries => entries.map(([offset, field]) => ({ offset, ...field }))]) {
+    const field = { name: 'hp', type: 'uint32_t', sizeBytes: 4 };
+    const good = run(field, format);
+    assert.match(good, /this->hp = 1;/);
+    assert.match(good, /return this->hp;/);
+    for (const change of [{ type: 'uint64_t', sizeBytes: 8 }, { sizeBytes: 8 }, { bytes: 8 },
+      { sizeBytes: '4' }, { type: 'float' }, { type: 'struct Nested' }, { type: undefined }]) {
+      const raw = run({ ...field, ...change }, format);
+      assert.doesNotMatch(raw, /->hp/);
+      assert.match(raw, /\*\(uint32_t\*\)\(\(uint64_t\)this \+ 16\) = 1;/);
+      assert.match(raw, /return \*\(uint32_t\*\)\(this\);/);
+    }
+  }
+});
+
+test('#10186 ARM64 retains byte offsets when only some receiver fields can be named', () => {
+  const pseudocode = [
+    'int32_t f(int64_t a1)', '{',
+    '    *(int32_t *)(a1 + 8) = *(int32_t *)((a1) + 0x10);',
+    '    return *(int32_t *)(a1 + 24); // a1 + 24', '}',
+  ].join('\n');
+  const run = (members, notes) => applyWasmUserOverlay({ pseudocode }, {
+    addr: 4096n, arch: 'arm64', notes, cxxEvidence: { receiver: 'x0', className: 'Widget', members },
+  }).pseudocode;
+  const mixed = run([
+    { offset: 8, name: 'height', type: 'int32_t' },
+    { offset: 16, name: 'wide', type: 'uint64_t' },
+    { offset: 24, name: 'width' },
+  ]);
+  assert.ok(mixed.includes('Widget *this'));
+  assert.ok(mixed.includes('this->height = *(int32_t *)(((int64_t)this) + 0x10);'));
+  assert.ok(mixed.includes('return *(int32_t *)((int64_t)this + 24); // a1 + 24'));
+  const missing = run([], { vars: new Map([['4096:a1', 'selfObj']]) });
+  assert.ok(missing.includes('*(int32_t *)((int64_t)selfObj + 8) ='));
+  assert.ok(missing.includes('return *(int32_t *)((int64_t)selfObj + 24);'));
+  const unchanged = run([], { types: new Map([['4096:a1', 'int64_t']]) });
+  assert.ok(unchanged.includes('return *(int32_t *)(this + 24);'));
+});
+
+test('#10186 ARM64 byte arithmetic is independent of constant field matching', () => {
+  const pseudocode = [
+    'int32_t f(int64_t a1, int32_t i)', '{',
+    '    *(int32_t *)(a1 - 8) = *(int32_t *)(a1 + 8);',
+    '    *(int32_t *)(i + (a1)) = *(int32_t *)((a1) - (i << 2));',
+    '    use(a1 /* base */ + i, (uint8_t *)a1 + i, (uintptr_t)(a1) - i);',
+    '    log("a1 + i", helper(a1) + i, obj.a1 + i); // a1 - 8',
+    '    return *(int32_t *)(a1 + i);', '}',
+  ].join('\n');
+  const run = (members) => applyWasmUserOverlay({ pseudocode }, {
+    arch: 'arm64', cxxEvidence: { receiver: 'x0', className: 'Widget', members },
+  }).pseudocode;
+  for (const members of [[], [{ offset: 8, name: 'height', type: 'int32_t' }]]) {
+    const result = run(members);
+    assert.ok(result.includes('return *(int32_t *)((int64_t)this + i);'), result);
+    assert.ok(result.includes('*(int32_t *)((int64_t)this - 8) = ' +
+      (members.length ? 'this->height;' : '*(int32_t *)((int64_t)this + 8);')));
+    assert.ok(result.includes('*(int32_t *)(i + ((int64_t)this)) = *(int32_t *)(((int64_t)this) - (i << 2));'));
+    assert.ok(result.includes('use((int64_t)this /* base */ + i, (uint8_t *)this + i, (uintptr_t)(this) - i);'));
+    assert.ok(result.includes('log("a1 + i", helper(this) + i, obj.a1 + i); // a1 - 8'));
+  }
+});
+
+test('#10186 ARM64 does not name a partial dereference inside a dynamic address', () => {
+  const pseudocode = [
+    'int32_t f(int64_t a1, int32_t i)', '{',
+    '    *(int32_t *)((a1) + i) = *(int32_t *)((a1 + 16) - i);',
+    '    return *(int32_t *)((a1)) + *(int32_t *)((a1) + 16);', '}',
+  ].join('\n');
+  const output = applyWasmUserOverlay({ pseudocode }, {
+    arch: 'arm64', cxxEvidence: { className: 'Widget', receiver: 'x0', members: [
+      { offset: 0, type: 'int32_t', name: 'first' },
+      { offset: 16, type: 'int32_t', name: 'last' },
+    ] },
+  }).pseudocode;
+  assert.ok(output.includes('*(int32_t *)(((int64_t)this) + i) = *(int32_t *)(((int64_t)this + 16) - i);'), output);
+  assert.ok(output.includes('return this->first + this->last;'), output);
+});
+
+test('#10186 ARM64 keeps an updated integer receiver assignable with its original byte stride', () => {
+  const run = (body, notes) => applyWasmUserOverlay({
+    pseudocode: ['int64_t f(int64_t a1, int32_t i)', '{', body, '    return *(int32_t *)(a1 + 8);', '}'].join('\n'),
+  }, {
+    arch: 'arm64', addr: 4096n, notes, cxxEvidence: {
+      receiver: 'x0', className: 'Widget', members: [{ offset: 8, name: 'height', type: 'int32_t' }],
+    },
+  }).pseudocode;
+  const notes = { vars: new Map([['4096:a1', 'selfObj']]) };
+  for (const expr of ['a1 += 8', 'a1 -= i', '++a1', 'a1++', '--(a1)', '(a1)--',
+    '(a1) /* step */ += i', 'a1 = a1 + i', 'a1\n    -= 4']) {
+    const out = run('    use(' + expr + ');', notes);
+    assert.ok(out.includes('int64_t f(int64_t selfObj, int32_t i)'), out);
+    assert.ok(out.includes('use(' + expr.replaceAll('a1', 'selfObj') + ');'), out);
+    assert.ok(out.includes('return *(int32_t *)(selfObj + 8);'), out);
+  }
+  assert.ok(run('    a1++;').includes('int64_t f(int64_t a1, int32_t i)'));
+  assert.ok(run('    if (i) a1 += 4;').includes('int64_t f(int64_t a1, int32_t i)'));
+  const plain = run('    use("a1++", obj.a1++, a1 == 0); // a1 -= 8');
+  assert.ok(plain.includes('Widget *this'));
+  assert.ok(plain.includes('return this->height;'));
+});
+
+test('#10186 grouped ARM64 writes after statement keywords preserve integer storage', () => {
+  const run = body => applyWasmUserOverlay({
+    pseudocode: ['int64_t f(int64_t a1, int i)', '{', '    ' + body, '    return a1;', '}'].join('\n'),
+  }, {
+    arch: 'arm64', addr: 4096n, notes: { vars: new Map([['4096:a1', 'selfObj']]) },
+    cxxEvidence: { receiver: 'x0', className: 'Widget' },
+  }).pseudocode;
+  for (const body of ['if (i) use(i); else (a1) += 8;', 'do ((a1))++; while (i--);',
+    'use(*(int32_t *)a1++);', 'use(i * a1--);']) {
+    const out = run(body);
+    assert.ok(out.includes('int64_t f(int64_t selfObj, int i)'), out);
+    assert.ok(out.includes(body.replaceAll('a1', 'selfObj')), out);
+  }
+  const indirect = run('*(int32_t *)(a1) += 8;');
+  assert.ok(indirect.includes('Widget *selfObj'), indirect);
+  assert.ok(indirect.includes('*(int32_t *)(selfObj) += 8;'));
+});

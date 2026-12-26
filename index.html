@@ -9,11 +9,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: 'sha256-AVkUf1iADNx3ZpVKmKbV1p5FWzEz/DCcbZR2OjohydE='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data: https:; object-src 'none'; base-uri 'self'; form-action 'self';">
-<meta name="description" content="ブラウザで動くバイナリ解析ツール。Mach-O / ELF / 生バイナリの逆アセンブル・相互参照と ARM64 の疑似C。">
+<meta name="description" content="ブラウザで動作するバイナリ解析ツールです。Mach-O / ELF / 生バイナリの逆アセンブル、参照元（Xref）解析、ARM64 疑似C 生成に対応しています。">
 <title>Hex</title>
 <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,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">
 <link rel="apple-touch-icon" href="data:image/png;base64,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">
-<link rel="stylesheet" href="./css/app.css">
 <link rel="stylesheet" href="./css/ux.css">
 </head>
 <body>
@@ -128,46 +127,15 @@
             <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
           </div>
         </div>
-        <!-- Five instructions from the built-in ARM64 sample, _apply_damage. -->
-        <svg class="empty-mark" viewBox="0 0 600 380" fill="none" aria-hidden="true" focusable="false">
-          <rect x="1" y="1" width="598" height="378" rx="14" fill="#151d30" stroke="#35425f"/>
-          <path d="M1 60H599M1 274H599" stroke="#35425f"/>
-          <rect x="1" y="191" width="598" height="36" fill="#273661"/>
-          <path d="M2 191v36" stroke="#98abff" stroke-width="4"/>
-          <g font-family="var(--ui-mono)" font-size="17" fill="#e1e8fc">
-            <text x="25" y="38" font-size="20" font-weight="600">_apply_damage</text>
-            <text x="573" y="38" text-anchor="end" fill="#a9b7d2">ARM64</text>
-            <g fill="#95a6c8">
-              <text x="24" y="107">10000049C</text>
-              <text x="24" y="143">1000004A0</text>
-              <text x="24" y="179">1000004A4</text>
-              <text x="24" y="215" fill="#d9e3ff">1000004A8</text>
-              <text x="24" y="251">1000004AC</text>
-            </g>
-            <g fill="#b4c2df">
-              <text x="146" y="107">08 20 40 B9</text>
-              <text x="146" y="143">09 24 40 B9</text>
-              <text x="146" y="179">29 7C 09 1B</text>
-              <text x="146" y="215" fill="#fff">08 01 09 4B</text>
-              <text x="146" y="251">08 20 00 B9</text>
-            </g>
-            <g fill="#ffc39e" font-weight="600">
-              <text x="301" y="107">ldr</text>
-              <text x="301" y="143">ldr</text>
-              <text x="301" y="179" fill="#f1adf0">mul</text>
-              <text x="301" y="215" fill="#f1adf0">sub</text>
-              <text x="301" y="251">str</text>
-            </g>
-            <text x="353" y="107">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
-            <text x="353" y="143">w9, [x0, <tspan fill="#96bcff">#0x24</tspan>]</text>
-            <text x="353" y="179">w9, w1, w9</text>
-            <text x="353" y="215">w8, w8, w9</text>
-            <text x="353" y="251">w8, [x0, <tspan fill="#96bcff">#0x20</tspan>]</text>
-            <path fill="none" d="M482 209H559V311H420m8-7-8 7 8 7" stroke="#9cafff" stroke-linejoin="round" stroke-width="2"/>
-            <text x="25" y="317" fill="#9cafff">C</text>
-            <text x="80" y="317" font-size="20">v2 = a1[<tspan fill="#ffc39e">8</tspan>] - a2 * a1[<tspan fill="#ffc39e">9</tspan>];</text>
-            <text x="80" y="350" font-size="20">a1[<tspan fill="#ffc39e">8</tspan>] = v2;</text>
-          </g>
+        <svg class="empty-mark" viewBox="0 0 96 96" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="empty-mark-plate" x2="0" y2="1"><stop stop-color="#2b2f3a"/><stop offset="1" stop-color="#0c0e14"/></linearGradient>
+            <linearGradient id="empty-mark-line" x2="0" y2="1"><stop stop-color="#4fe0ff"/><stop offset="1" stop-color="#2f5cff"/></linearGradient>
+          </defs>
+          <rect x="4" y="4" width="88" height="88" rx="20" fill="url(#empty-mark-plate)"/>
+          <rect x="4.5" y="4.5" width="87" height="87" rx="19.5" fill="none" stroke="#fff" stroke-opacity=".16"/>
+          <path d="M48 17 75 32.5v31L48 79 21 63.5v-31z" fill="none" stroke="url(#empty-mark-line)" stroke-width="4" stroke-linejoin="round"/>
+          <path d="M38 35v26M58 35v26M38 48h20" fill="none" stroke="url(#empty-mark-line)" stroke-width="7" stroke-linecap="round"/>
         </svg>
       </div>
     </div>

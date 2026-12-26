@@ -1617,13 +1617,13 @@ export function renderExportInteropModal(controller, options = {}) {
   formats.addEventListener('change', () => controller.setFormat(formats.value), { signal });
   const tabButtons = new Map();
   const labels = {
-    'c-header': pick('C ヘッダ (.h)', 'C Header (.h)'),
+    'c-header': pick('C ヘッダ（.h）', 'C Header (.h)'),
     'interop-json': 'IDA/Ghidra JSON',
     'dwarf-json': pick('DWARF 要約 JSON', 'DWARF Summary JSON'),
     'hexdb-delta-v2': pick('変更差分', 'Session changes'),
     binexport2: 'BinExport v2 (.BinExport)',
-    'frida-script': pick('Frida フック (.js)', 'Frida Hook (.js)'),
-    'html-report': pick('HTML 調査レポート (.html)', 'HTML Report (.html)'),
+    'frida-script': pick('Frida フック（.js）', 'Frida Hook (.js)'),
+    'html-report': pick('HTML 調査レポート（.html）', 'HTML Report (.html)'),
   };
   for (const fmt of EXPORT_FORMATS) {
     const btn = el('button', 'hex-export-tab', labels[fmt]);

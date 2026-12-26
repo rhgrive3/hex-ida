@@ -65,8 +65,8 @@ function reasonFromEvidenceItem(ev) {
     return {
       kind: 'rmw',
       text: code === 'fn-field-rmw-clamped'
-        ? pick(`上限/下限クランプ付きの RMW 命令 (${count}件)`, `Clamped read-modify-write (${count})`)
-        : pick(`フィールドの RMW 命令 (${count}件)`, `Field read-modify-write (${count})`),
+        ? pick(`上限/下限クランプ付きの RMW 命令（${count} 件）`, `Clamped read-modify-write (${count})`)
+        : pick(`フィールドの RMW 命令（${count} 件）`, `Field read-modify-write (${count})`),
       sourceAddress,
       hop: 0,
       weight,
@@ -77,8 +77,8 @@ function reasonFromEvidenceItem(ev) {
     return {
       kind: 'store',
       text: code === 'fn-writes-field' && d.name
-        ? pick(`フィールド ${d.name} へ書き込み (${n}回)`, `Writes field ${d.name} (${n})`)
-        : pick(`メモリ書き込み命令を検出 (${n}回)`, `Store instruction observed (${n})`),
+        ? pick(`フィールド ${d.name} へ書き込み（${n} 回）`, `Writes field ${d.name} (${n})`)
+        : pick(`メモリ書き込み命令を検出（${n} 回）`, `Store instruction observed (${n})`),
       sourceAddress,
       hop: 0,
       weight,
@@ -92,7 +92,7 @@ function reasonFromEvidenceItem(ev) {
       kind: isIndirect ? 'indirect-caller' : 'caller-hop',
       text: isIndirect
         ? pick(
-          `${hop || 1}段先から間接呼び出し (${edgeKind})${targetHex ? ` → ${targetHex}` : ''}`,
+          `${hop || 1} 段先から間接呼び出し（${edgeKind}）${targetHex ? ` → ${targetHex}` : ''}`,
           `Indirect caller (${edgeKind}) at hop ${hop || 1}${targetHex ? ` → ${targetHex}` : ''}`,
         )
         : pick(

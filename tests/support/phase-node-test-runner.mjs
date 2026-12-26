@@ -54,6 +54,10 @@ export function phaseTestConcurrency(env = process.env, availableParallelism = o
 // returned "deadline" instead of a verdict. Keep their real production
 // deadlines, and run them serially with the other timing-sensitive files.
 const DEADLINE_PROOFS = new Set([
+  "phase4/issue-8855-fieldindex-shared-imp-owner-dedupe.test.mjs",
+  "phase4/binary/issue-8764-legacy-swift-vtable-alias-budget.test.mjs",
+  "phase4/binary/issue-8798-macho-objc-region-index.test.mjs",
+  "phase4/binary/issue-8811-macho-objc-methlist-body-skip.test.mjs",
   "phase8/substrate/generator-audit.test.mjs",
   "phase8/substrate/proof-target-decisions.test.mjs",
   // Phase 9 calls verifyDeobfuscationCandidate both directly and through
@@ -70,6 +74,7 @@ const DEADLINE_PROOFS = new Set([
   "phase9/taint/proof-context.test.mjs",
   "phase9/taint/v8-query-lifecycle.test.mjs",
   "phase9/verify/local-closure-review.test.mjs",
+  "phase10/debug/issue-8654-remote-packet-pre-admission-budget.test.mjs",
 ]);
 
 export function isExclusivePhaseTest(file, { root }) {
@@ -79,7 +84,8 @@ export function isExclusivePhaseTest(file, { root }) {
     || relative.includes("/performance/")
     || relative.startsWith("verifier/")
     || relative.includes("/verifier/")
-    || /(?:^|\/)benchmark(?:\/|$)/.test(relative);
+    || /(?:^|\/)benchmark(?:\/|$)/.test(relative)
+    || /budget\.test\.mjs$/i.test(relative);
 }
 
 function runBatch({ files, concurrency, reporter, cwd, spawn, env }) {

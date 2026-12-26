@@ -34,7 +34,7 @@ process.once('exit', closeSessions);
 
 let linkedImageEntries;
 function linkedImageEvidenceFor(entry) {
-  if (entry.representation !== 'machine-bytes') return null;
+  if (entry.representation !== 'machine-bytes' || entry.architectureId !== 'x86_64') return null;
   if (linkedImageEntries === undefined) {
     linkedImageEntries = null;
     const candidates = [...new Set([process.env.CLANG, 'clang', 'clang-18'].filter(Boolean))];
@@ -42,7 +42,7 @@ function linkedImageEvidenceFor(entry) {
       const version = spawnSync(clang, ['--version'], { encoding:'utf8' });
       if (version.status !== 0) continue;
       try {
-        const rebuilt = buildCorpus({ clang, includeMemorySegments:true });
+        const rebuilt = buildCorpus({ clang, includeMemorySegments:true, architectures:['x86_64'] });
         if (rebuilt.sourceDigest !== FROZEN_CORPUS.sourceDigest) continue;
         const frozenX86 = FROZEN_CORPUS.functions.filter(item => item.architectureId === 'x86_64' && item.representation === 'machine-bytes');
         const rebuiltX86 = rebuilt.functions.filter(item => item.architectureId === 'x86_64' && item.representation === 'machine-bytes');

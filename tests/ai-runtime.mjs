@@ -32,7 +32,7 @@ assert.equal(result.activity.some((event) => event.type === 'scope-expand'), tru
 
 const followup = await runtime.turn({ sessionId: result.sessionId, mode: 'chat', style: 'beginner', scope: 'auto', goal: 'Explain that candidate', budget: { maxModelCalls: 1 } });
 assert.equal(followup.sessionId, result.sessionId);
-assert.match(followup.answer, /Hex/);
+assert.match(followup.answer, /確認済みの根拠がまだありません/);
 
 const immediate = new AIRuntime({ context: {}, planner: false, provider: { nextTurn: async () => ({ type: 'final', answer: 'General RE answer', evidenceIds: [], suggestedActions: [] }) } });
 assert.equal((await immediate.turn({ mode: 'chat', goal: 'What is ASLR?' })).answer, 'General RE answer');

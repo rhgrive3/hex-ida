@@ -81,7 +81,7 @@ export function renderProposal(proposal, { onApply, onReject } = {}) {
   root.append(h('h3', 'ai-block-title', pick('変更の提案', 'Proposed change') + ' · ' + kindLabel(proposal.kind)));
 
   const diff = h('dl', 'ai-proposal-diff');
-  diff.append(h('dt', null, pick('いま', 'Current')), h('dd', 'mono', formatProposalValue(proposal.before, proposal.kind)));
+  diff.append(h('dt', null, pick('現在', 'Current')), h('dd', 'mono', formatProposalValue(proposal.before, proposal.kind)));
   diff.append(h('dt', null, pick('提案', 'Proposed')), h('dd', 'mono strong', formatProposalValue(proposal.after, proposal.kind)));
   root.append(diff);
 

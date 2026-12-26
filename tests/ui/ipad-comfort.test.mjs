@@ -354,15 +354,18 @@ test('#10172: section and history menu labels keep literal parenthesized suffixe
 
 test('menus drop keyboard hints on screens without hover', () => {
   assert.equal(stripKeyHint('疑似Cを開く (Space)'), '疑似Cを開く');
-  assert.equal(stripKeyHint('分岐: 決して飛ばない (Shift+N)'), '分岐: 決して飛ばない');
+  assert.equal(stripKeyHint('分岐: 常に通過しない（Shift+N）'), '分岐: 常に通過しない');
   assert.equal(stripKeyHint('メモを書く (;)'), 'メモを書く');
-  assert.equal(stripKeyHint('差分を書き出し (.json)'), '差分を書き出し (.json)');
+  // REG-WORDING-KEY-HINT: both kinds of parentheses are hints.
+  assert.equal(stripKeyHint('分岐: 条件を反転する (Shift+I)'), '分岐: 条件を反転する');
+  assert.equal(stripKeyHint('呼び出しをスキップ（nop）（Shift+N）'), '呼び出しをスキップ（nop）');
+  assert.equal(stripKeyHint('差分を書き出し（.json）'), '差分を書き出し（.json）');
   const touch = installFakeDom({ hoverNone: true });
   try {
     const { app } = fakeAsmApp();
     instructionMenu(app, 3, 10, 10);
     const labels = menuLabels(touch.overlays).map((b) => b.textContent);
-    assert.ok(labels.every((t) => !/\((?:Space|X|N|B)\)/.test(t)), labels.join(' / '));
+    assert.ok(labels.every((t) => !/[(（](?:Space|X|N|B)[)）]/.test(t)), labels.join(' / '));
     assert.ok(menuLabels(touch.overlays).every(b => !b.querySelector('.menu-key')));
     closeMenu();
   } finally {
@@ -373,8 +376,9 @@ test('menus drop keyboard hints on screens without hover', () => {
     const { app } = fakeAsmApp();
     instructionMenu(app, 3, 10, 10);
     const labels = menuLabels(desk.overlays).map((b) => b.textContent);
-    assert.ok(labels.every((t) => !t.includes('(Space)')));
+    assert.ok(labels.every((t) => !/[(（]Space[)）]/.test(t)));
     assert.ok(menuLabels(desk.overlays).some(b => b.querySelector('.menu-key')?.textContent === 'Space'), 'mouse users keep the shortcut hints');
+    assert.ok(menuLabels(desk.overlays).every(b => !/[()（）]/.test(b.querySelector('.menu-key')?.textContent || '')), 'REG-WORDING-KEY-HINT: the key is shown without its parentheses');
     closeMenu();
   } finally {
     desk.restore();

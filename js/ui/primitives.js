@@ -51,27 +51,27 @@ const isJa = () => {
  */
 const REASONS = {
   'function-end-unproven': [
-    'この関数の終わりの位置を確定できませんでした。確定していない範囲は解析しません。命令は「コード」で直接読めます。',
+    'この関数の終了位置を確定できなかったため、未確定の範囲は解析していません。命令は「コード」画面で直接確認できます。',
     'The end of this function could not be proven, so Hex does not analyse beyond it. You can still read its instructions in Code.',
   ],
   'unverified-function-range': [
-    'この関数の範囲を確認できませんでした。命令は「コード」で直接読めます。',
+    'この関数の範囲を確認できませんでした。命令は「コード」画面で直接確認できます。',
     'The range of this function could not be verified. You can still read its instructions in Code.',
   ],
   'function-range-unavailable': [
-    'この関数の範囲がまだわかりません。命令は「コード」で直接読めます。',
+    'この関数の範囲がまだ確定していません。解析完了後に再確認するか、「コード」画面で直接確認してください。',
     'The range of this function is not known yet. You can still read its instructions in Code.',
   ],
   'invalid-function-range': [
-    'この関数の範囲の情報が正しくありません。命令は「コード」で直接読めます。',
+    'この関数の範囲情報が不正です。命令は「コード」画面で直接確認できます。',
     'The range recorded for this function is invalid. You can still read its instructions in Code.',
   ],
   'function-symbol-missing': [
-    'このアドレスには関数が見つかりません。索引から関数を選んでください。',
+    'このアドレスには関数が見つかりません。索引から別の関数を選択してください。',
     'No function starts at this address. Pick a function from Explorer.',
   ],
   'function-start-not-executable': [
-    'このアドレスは実行できる領域の外にあります。',
+    'このアドレスは実行可能領域の外にあります。コード領域内のアドレスを指定してください。',
     'This address is outside any executable region.',
   ],
   'evidence-store-unavailable': [
@@ -79,7 +79,7 @@ const REASONS = {
     'Enter a goal in Investigate.',
   ],
   'evidence-target-invalid': [
-    '根拠を探す対象が正しくありません。',
+    '根拠を探す対象が不正です。別の項目を選択して再試行してください。',
     'The evidence target is invalid.',
   ],
   'analysis-product-snapshot-stale': [
@@ -91,7 +91,7 @@ const REASONS = {
     'The active binary or analysis changed while this was running. Please try again.',
   ],
   'analysis-product-function-id-invalid': [
-    '関数のアドレスが正しくありません。',
+    '関数のアドレスが不正です。有効なアドレスを指定してください。',
     'The function address is invalid.',
   ],
   'result-limit': [
@@ -99,7 +99,7 @@ const REASONS = {
     'Reached the display limit, so only part of the results are shown. Narrow your query to find specific matches.',
   ],
   'function-discovery-incomplete': [
-    '関数をまだ全部は見つけていません。',
+    '関数検出がまだ完了していません。完了後に再確認すると件数が増える場合があります。',
     'Not all functions have been discovered yet.',
   ],
   'function-scan-budget': [
@@ -107,7 +107,7 @@ const REASONS = {
     'Reached the function scan limit, so partial results are shown.',
   ],
   'function-filter-page-bounded': [
-    '現在のページ範囲内だけを絞り込んで表示しています。',
+    '現在のページ範囲内のみを絞り込んで表示しています。全体を探す場合は条件を変えるか検索機能を使用してください。',
     'Filtering is bounded to the current page window.',
   ],
   'analysis-query-binary-unbound': [
@@ -123,59 +123,59 @@ const REASONS = {
     'This function is large and reached the per-function analysis budget. Partial results are shown.',
   ],
   'strings-partial': [
-    '文字列のスキャンは未完了です。未走査の範囲にも候補がある可能性があります。',
+    '文字列の走査は未完了です。未走査の範囲にも候補がある可能性があります。',
     'String scanning is incomplete. Unscanned regions may contain matches.',
   ],
   'input-budget': [
-    '今回の読み取り上限に達したため、ここまでの結果を表示しています。',
+    '読み取り上限に達したため、ここまでの結果を表示しています。対象範囲を絞ると詳細を確認できます。',
     'Reached the input limit for this pass; showing results found so far.',
   ],
   'result-budget': [
-    '今回の収集件数の上限に達したため、一部の結果を表示しています。',
+    '収集件数の上限に達したため、一部の結果のみ表示しています。条件を絞って再検索してください。',
     'Reached the collection limit for this pass; showing partial results.',
   ],
   'heap-budget': [
-    '今回のメモリ上限に達したため、一部の結果を表示しています。',
+    'メモリ上限に達したため、一部の結果のみ表示しています。他のタブや一覧を閉じて再試行してください。',
     'Reached the memory limit for this pass; showing partial results.',
   ],
   'backend-partial': [
-    '読み取れなかった範囲があるため、一部の結果を表示しています。',
+    '読み取れなかった範囲があるため、一部の結果のみ表示しています。ファイル破損や範囲外参照の可能性があります。',
     'Some ranges could not be read; showing partial results.',
   ],
   'backend-malformed': [
-    '一部の読み取り結果が無効だったため、確認できた結果だけを表示しています。',
+    '一部の読み取り結果が無効だったため、確認できた結果のみ表示しています。',
     'Some reads returned invalid data; showing only verified results.',
   ],
   'strings-read-failed': [
-    '補助の文字列検索で読み取れなかった範囲があります。',
+    '補助の文字列検索で読み取れなかった範囲があります。結果が不完全な可能性があります。',
     'The supplemental string search could not read some ranges.',
   ],
   'program-partial': [
-    '呼び出し関係の解析が途中です。',
+    '呼び出し関係の解析が未完了です。完了後に再確認してください。',
     'Call graph analysis is still in progress.',
   ],
   'functions-partial': [
-    '関数一覧のスキャンが途中です。',
+    '関数一覧の走査が未完了です。完了後に再確認してください。',
     'Function list scanning is still in progress.',
   ],
   'budget-exhausted': [
-    '探索の上限に達したため、ここまでの結果を表示しています。',
+    '探索上限に達したため、ここまでの結果を表示しています。条件や対象範囲を絞って再実行してください。',
     'Reached the search budget; showing results found so far.',
   ],
   'increase-shapes-capped': [
-    '構造候補は、加算して書き戻す箇所の一部（上限つきの抽出）から作っています。用途の証拠ではなく、確認済みの一致には影響しません。',
+    '構造候補は、加算して書き戻す箇所の一部（上限付きの抽出）から生成しています。用途の確定根拠ではなく、確認済みの一致結果には影響しません。',
     'Structural leads come from a bounded sample of add-and-write-back sites. They are not evidence of purpose, and confirmed matches are unaffected.',
   ],
   'scan-budget': [
-    'スキャン上限に達したため、途中までの結果を表示しています。',
+    '走査上限に達したため、途中までの結果を表示しています。条件を絞って再実行してください。',
     'Reached the scan budget; showing partial results.',
   ],
   'function-budget': [
-    '対象関数数の上限に達したため、一部の関数のみ処理しました。',
+    '対象関数数の上限に達したため、一部の関数のみ処理しました。範囲を絞って再実行してください。',
     'Reached the function count limit; only a subset of functions was processed.',
   ],
   'aborted': [
-    '解析は中断されました。',
+    '解析は中断されました。必要な場合は再実行してください。',
     'Analysis was cancelled.',
   ],
 };
@@ -209,9 +209,9 @@ export function statusCodeDetails(codes) {
   const unique = [...new Set(rawList)];
   if (!unique.length) return null;
   const details = h('details', 'ui-status-details');
-  details.append(h('summary', null, isJa() ? 'くわしい情報' : 'Details'));
+  details.append(h('summary', null, isJa() ? '詳細情報' : 'Details'));
   const code = h('code', 'ui-state-code', unique.join(', '));
-  code.title = isJa() ? '内部の理由コード' : 'Internal reason code';
+  code.title = isJa() ? '内部エラーコード' : 'Internal reason code';
   details.append(code);
   return details;
 }
@@ -227,7 +227,7 @@ export function statusNotice(codes, { actionLabel, onAction, lead = '' } = {}) {
   for (const raw of uniqueRaw) {
     const plain = reasonText(raw);
     const msg = plain || (REASON_CODE.test(raw)
-      ? (isJa() ? '一部の処理が完了していないか、上限に達しました。' : 'Part of the analysis is incomplete or reached a limit.')
+      ? (isJa() ? '一部の処理が完了していないか、上限に達しました。条件を絞るか再試行してください。' : 'Part of the analysis is incomplete or reached a limit.')
       : raw);
     if (msg && !seenMsg.has(msg)) {
       seenMsg.add(msg);
@@ -262,7 +262,7 @@ function appendStateText(root, text) {
     return;
   }
   const plain = reasonText(raw);
-  root.append(h('p', 'ui-state-text', plain || (isJa() ? '処理の一部が完了していないか、制限に達しました。' : 'The operation could not complete or reached a limit.')));
+  root.append(h('p', 'ui-state-text', plain || (isJa() ? '処理の一部が完了していないか、制限に達しました。条件を絞るか再試行してください。' : 'The operation could not complete or reached a limit.')));
   const details = statusCodeDetails(raw);
   if (details) root.append(details);
 }
@@ -345,6 +345,7 @@ export function placeWorkspaceTabs(s, tabbar) {
 // Evidence and Runtime tabs. Keep paging controls outside the ARIA tablist.
 export function tabRail(tabs) {
   const rail = h('div', 'ui-tab-rail');
+  rail.dataset.label = tabs.getAttribute?.('aria-label') || '';
   const arrow = (forward) => uiButton(forward ? '›' : '‹', {
     cls: forward ? 'ui-tab-forward' : 'ui-tab-back',
     ariaLabel: forward ? (isJa() ? '右のタブを表示' : 'Show tabs to the right')

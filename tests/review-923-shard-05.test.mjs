@@ -5,6 +5,8 @@ import { createAgentTools } from '../js/agent/tools-core.js';
 import { availableAgentProfiles, canSelectAgentProfile } from '../js/ai/dev/policy/agent-profile.js';
 import { DevRunEventHost } from '../js/ai/dev/events/dev-events.js';
 import { missingLabel } from '../js/ai/render/missing.js';
+import { routeIntent } from '../js/ai/routing/intent.js';
+import { setLang } from '../js/i18n.js';
 import { AiSession } from '../js/ai/ui/session.js';
 import { createAiEngine } from '../js/ai/ui/bridge.js';
 import { resolveVirtualTargetSet } from '../js/analysis/cxx/virtual-dispatch.js';
@@ -91,6 +93,14 @@ test('P2-S03-015 & P1-S03-039: missingLabel blocks prototype keys', () => {
   assert.equal(typeof res.label, 'string');
   assert.ok(res.label.includes('constructor'));
   assert.equal(typeof res.ask, 'string');
+});
+
+test('REG-WORDING-MISSING-ASK: a follow-up chip sends a request the AI can act on, not an order to the reader', () => {
+  setLang('ja');
+  assert.equal(routeIntent(missingLabel('action').ask), 'find-behaviour');
+  for (const code of ['entity', 'action', 'no-verified-candidate', 'model-call-budget']) {
+    assert.doesNotMatch(missingLabel(code).ask, /指定して|再度実行|項目を確認/, code);
+  }
 });
 
 test('P1-S11-009 & P1-S11-024: AiSession historyFor(0) returns [] and flushSave clears timer', () => {

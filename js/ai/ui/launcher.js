@@ -11,7 +11,7 @@
 import { h } from '../../ui/primitives.js';
 import { pick } from '../../i18n.js';
 
-const MARK = 'M12 3.2 19.4 7.4v9.2L12 20.8 4.6 16.6V7.4z';
+const MARK = 'M7 18H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-7l-6 4z';
 
 export function createLauncher({ onToggle }) {
   const root = h('button', 'ai-launcher');
@@ -32,7 +32,7 @@ export function createLauncher({ onToggle }) {
   hex.setAttribute('stroke-width', '1.6');
   hex.setAttribute('stroke-linejoin', 'round');
   const spark = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  spark.setAttribute('d', 'M12 8.6v6.8M9.1 10.3l5.8 3.4M14.9 10.3l-5.8 3.4');
+  spark.setAttribute('d', 'M7 8l3 3-3 3m6 0h4');
   spark.setAttribute('fill', 'none');
   spark.setAttribute('stroke', 'currentColor');
   spark.setAttribute('stroke-width', '1.6');

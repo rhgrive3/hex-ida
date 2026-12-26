@@ -10,6 +10,8 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const ICONS = Object.freeze({
+  assistant: [['path', { d: 'M4 4h16v13H9l-5 4V4Zm4 4 3 3-3 3m5 0h3' }]],
+  bookmark: [['path', { d: 'M6 3h12v18l-6-4-6 4z' }]],
   network: [['circle', { cx: 12, cy: 12, r: 9 }], ['path', { d: 'M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18' }]],
   wrap: [['path', { d: 'M3 5h18M3 11h14a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h5' }]],
   'goal-hp': [['path', { d: 'M12 21 4 13C-2 6 7 1 12 7c5-6 14-1 8 6z' }]],
@@ -27,7 +29,7 @@ const ICONS = Object.freeze({
   investigate: [['circle', { cx: 10.5, cy: 10.5, r: 6 }], ['path', { d: 'M15 15l5 5' }]],
   code: [['path', { d: 'M8.5 7L3.5 12l5 5' }], ['path', { d: 'M15.5 7l5 5-5 5' }], ['path', { d: 'M13.5 4.5l-3 15' }]],
   explorer: [['path', { d: 'M9 6.5h11M9 12h11M9 17.5h11' }], ['circle', { cx: 4.75, cy: 6.5, r: 1.1 }], ['circle', { cx: 4.75, cy: 12, r: 1.1 }], ['circle', { cx: 4.75, cy: 17.5, r: 1.1 }]],
-  results: [['path', { d: 'M12 3.5l7 2.75v5.25c0 4.25-2.9 7.6-7 9-4.1-1.4-7-4.75-7-9V6.25z' }], ['path', { d: 'M8.75 12.25l2.25 2.25 4.25-4.5' }]],
+  results: [['path', { d: 'M5 21V4c5-4 9 4 15 0v10c-6 4-10-4-15 0' }]],
   copy: [['path', { d: 'M8.5 8.5h11v11h-11z' }], ['path', { d: 'M15.5 8.5v-4h-11v11h4' }]],
   callers: [['path', { d: 'M4 12h11M10.5 7.5L15 12l-4.5 4.5M19.5 5v14' }]],
   close: [['path', { d: 'M6.5 6.5l11 11M17.5 6.5l-11 11' }]],
@@ -52,7 +54,7 @@ const ICONS = Object.freeze({
   info: [['circle', { cx: 12, cy: 12, r: 8.5 }], ['path', { d: 'M12 11v5M12 7.9v.01' }]],
   sections: [['path', { d: 'M4.5 5h15v4h-15zM4.5 10h15v4h-15zM4.5 15h15v4h-15z' }]],
   structure: [['path', { d: 'M9 4.5c-2 0-2.5 1-2.5 2.7v2.3c0 1.5-.7 2.5-2 2.5 1.3 0 2 1 2 2.5v2.3c0 1.7.5 2.7 2.5 2.7M15 4.5c2 0 2.5 1 2.5 2.7v2.3c0 1.5.7 2.5 2 2.5-1.3 0-2 1-2 2.5v2.3c0 1.7-.5 2.7-2.5 2.7' }]],
-  tools: [['path', { d: 'M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z' }]],
+  tools: [['path', { d: 'M21 6.7a6 6 0 0 1-7.6 7.6l-6.3 6.3a2.6 2.6 0 0 1-3.7-3.7l6.3-6.3A6 6 0 0 1 17.3 3l-4 4 3.7 3.7Z' }]],
   reset: [['path', { d: 'M5 5v4.5h4.5' }], ['path', { d: 'M5.3 9.5A7.5 7.5 0 1 1 4.5 13' }]],
   sample: [['path', { d: 'M8 5.5l10.5 6.5L8 18.5z' }]],
 });

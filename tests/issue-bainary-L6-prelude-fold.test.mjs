@@ -136,7 +136,7 @@ test('DECOMPILE_WARNING_TEXT in product-base.js formats reason and scope for fal
   assert.match(src, /detached exception regions/);
   assert.match(src, /disconnected or indirect targets/);
   assert.match(src, /関数全体を簡易版の逆コンパイラ/);
-  assert.match(src, /部分フォールバック/);
+  assert.match(src, /一部のみ簡易版へ切り替え/);
 });
 
 test('#10170: the unproven arguments warning also covers calls printed with inferred registers', () => {

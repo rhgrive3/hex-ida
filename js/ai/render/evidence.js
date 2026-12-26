@@ -44,7 +44,7 @@ function evidenceCard(item, { onAction }) {
   }
   if (tail.childNodes.length) card.append(tail);
   if (item.sourceTool) {
-    card.append(h('p', 'ai-evidence-source', pick('出どころ: ', 'Source: ') + item.sourceTool));
+    card.append(h('p', 'ai-evidence-source', pick('参照元: ', 'Source: ') + item.sourceTool));
   }
   return card;
 }

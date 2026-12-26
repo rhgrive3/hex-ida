@@ -108,7 +108,7 @@ export function createAiEngine(app, options = {}) {
             // investigation rather than repeatedly presenting the old session.
             sessionId = null;
             if (conversationKey) { sessions.delete(conversationKey); persistConversationBindings(sessions); } else defaultSessionId = null;
-            onActivity?.({ type: 'session-rebind', label: pick('新しい解析対象へAIセッションを切り替え', 'Switched AI session to new analysis target') });
+            onActivity?.({ type: 'session-rebind', label: pick('新しい解析対象へ AI セッションを切り替えました。', 'Switched AI session to new analysis target') });
             result = await dispatchCore();
           }
           if (result?.sessionId) {

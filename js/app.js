@@ -144,7 +144,7 @@ export async function buildRecognitionState({
   // #8712: knowledge providers are loaded only for automatic recognition.
   // Recheck the binding after the async import, before taking a snapshot.
   const native = autoWasm ? await import('./knowledge/auto-knowledge.js').catch(cause => {
-    throw Object.assign(new Error('認識処理の WASM を読み込めません'), {code:'AUTO_WASM_REQUIRED',cause});
+    throw Object.assign(new Error('認識処理用の WASM モジュールを読み込めませんでした。ページを再読み込みしてください。'), {code:'AUTO_WASM_REQUIRED',cause});
   }) : null;
   if (native) {
     if (!isCurrent()) return null;
@@ -288,6 +288,25 @@ export async function ensureRecognitionState(app, options = {}) {
   return waitForAppProducer(producerState, options.signal ?? null);
 }
 
+
+// One display line contains several independently addressable words in hex.
+// Preserve BigInt identities all the way through the localized counters.
+function displayLineCount(app, total) {
+  const words = app.viewer.wordsPerLine || 1;
+  const lines = typeof total === 'bigint' ? (total + BigInt(words - 1)) / BigInt(words) : Math.ceil(total / words);
+  if (app._statusPrefix && app._displayWords !== words) {
+    app.dom.stLeft.textContent = app._statusPrefix + t('status.rows', { n: lines.toLocaleString() });
+    app._displayWords = words;
+  }
+  return lines;
+}
+
+function rowStatusText(app, row, total) {
+  const lines = displayLineCount(app, total);
+  const words = app.viewer.wordsPerLine || 1;
+  const current = typeof row === 'bigint' ? row / BigInt(words) + 1n : Math.floor(row / words) + 1;
+  return total ? t('status.rowOf', { cur: current.toLocaleString(), total: lines.toLocaleString() }) : '';
+}
 
 export class App {
   get analysisEpoch() { return this.backend ? this.backend.analysisEpoch : -1; }
@@ -494,7 +513,7 @@ export class App {
       },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
-      onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）`, `Could not determine previous instruction boundary (${status})`)),
+      onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）。表示位置がずれる場合があります。`, `Could not determine previous instruction boundary (${status})`)),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.setCommentProvider?.((addr) => this.notes?.comment?.(addr) || null);
@@ -646,10 +665,7 @@ export class App {
         : this.viewer.totalRows;
       if (total) {
         const top = this.viewer.topRow();
-        const rowStatus = t('status.rowOf', {
-          cur: (typeof top === 'bigint' ? top + 1n : Number(top || 0) + 1).toLocaleString(),
-          total: total.toLocaleString(),
-        });
+        const rowStatus = rowStatusText(this, top, total);
         if (this._saveErrorActive) {
           const badge = t('status.saveFailed');
           this._saveErrorBadgeText = badge;
@@ -902,10 +918,15 @@ export class App {
         showDetail(this, sel);
         break;
       }
+      case 'ArrowLeft':
+      case 'ArrowRight':
       case 'ArrowDown':
       case 'ArrowUp': {
+        const horizontal = e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+        if (horizontal && v.mode !== 'hex') break;
         e.preventDefault();
-        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        const step = horizontal ? 1 : (v.wordsPerLine || 1);
+        const delta = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? step : -step;
         if (shift) { v.extendByRows(delta); break; }
         if (!v.totalRows) break;
         const cur = v.selectedRow;
@@ -1043,7 +1064,7 @@ export class App {
     this._wasmDegradedNotified = true;
     this.store?.set?.({ engineDegraded: true });
     toast(pick(
-      'WASM 高速エンジンの初期化に失敗したため、JS 互換モードで動作します',
+      'WASM 高速エンジンの初期化に失敗したため、JS 互換モードで動作します（処理速度が低下する場合があります）。',
       'WASM engine failed to initialize; running in JS compatibility mode',
     ));
   }
@@ -1196,9 +1217,11 @@ export class App {
       const totalDisplay = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
         ? this.viewer.totalRowsBig
         : this.viewer.totalRows;
-      this.dom.stLeft.textContent =
+      this._statusPrefix =
         (this.store.get('canDisassemble') ? (arch || 'code') : (arch || t('status.data'))) + ' · ' +
-        sizeText(region.size) + ' · ' + t('status.rows', { n: totalDisplay.toLocaleString() });
+        sizeText(region.size) + ' · ';
+      this._displayWords = 0;
+      displayLineCount(this, totalDisplay);
     }
     this.updateModeUI();
   }
@@ -1219,9 +1242,7 @@ export class App {
     const total = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
       ? this.viewer.totalRowsBig
       : this.viewer.totalRows;
-    const rowStatus = total
-      ? t('status.rowOf', { cur: (typeof row === 'bigint' ? row + 1n : row + 1).toLocaleString(), total: total.toLocaleString() })
-      : '';
+    const rowStatus = rowStatusText(this, row, total);
     if (this._saveErrorActive) {
       const badge = t('status.saveFailed');
       this._saveErrorBadgeText = badge;
@@ -1263,8 +1284,8 @@ export class App {
     if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.(); }
     const touch = this.viewer?.lastPointerType && this.viewer.lastPointerType !== 'mouse';
     toast(touch
-      ? pick('もう一度タップで命令の詳細を表示', 'Tap the line again to see what it does')
-      : pick('もう一度クリックで命令の詳細を表示', 'Click the line again (or press Enter) to see what it does'));
+      ? pick('もう一度タップすると命令の詳細を表示します。', 'Tap the line again to see what it does')
+      : pick('もう一度クリックすると命令の詳細を表示します。', 'Click the line again (or press Enter) to see what it does'));
   }
 
   /* ── 範囲選択 ─────────────────────────────────────────────── */
@@ -2158,7 +2179,7 @@ export class App {
    * 「解析」シートの中から呼べるように、app 側に口を作っておく。
    * tools.js が panels.js を直に読むと、両方が互いを読み合う形になるため。
    */
-  openOverview() { showOverview(this); }
+  openOverview(options) { showOverview(this, options); }
   openInvestigate() { showInvestigate(this); }
   openFeatures() { showFeatures(this); }
   openAccuracyNotes() { showAccuracyNotes(this, this.autoReport ? this.autoReport.report : null); }
@@ -3275,7 +3296,7 @@ export class App {
       if (this.notes && this.notes !== EMPTY_NOTES) this.notes.setComment(addr, value);
       this.viewer?.invalidate?.();
       this.updateChrome?.();
-      toast(isUndo ? pick('コメントの変更を元に戻しました', 'Undid comment edit') : pick('コメントの変更をやり直しました', 'Redid comment edit'));
+      toast(isUndo ? pick('コメントの変更を元に戻しました。', 'Undid comment edit') : pick('コメントの変更をやり直しました。', 'Redid comment edit'));
       return true;
     }
     if (entry.type === 'patch') {
@@ -3309,7 +3330,7 @@ export class App {
           }
         }
       } catch {
-        toast(pick('パッチの元に戻す/やり直しが競合しました', 'Patch undo/redo conflicted with another patch'));
+        toast(pick('パッチの元に戻す／やり直しが競合しました。現在の状態を確認してください。', 'Patch undo/redo conflicted with another patch'));
         return false;
       }
       this.store.set({ patches: this.patches.size });
@@ -3330,13 +3351,13 @@ export class App {
           this.patches.setEnabled?.(offset, targetEnabled);
         }
       } catch {
-        toast(pick('パッチの元に戻す/やり直しが競合しました', 'Patch undo/redo conflicted with another patch'));
+        toast(pick('パッチの元に戻す／やり直しが競合しました。現在の状態を確認してください。', 'Patch undo/redo conflicted with another patch'));
         return false;
       }
       this.store.set({ patches: this.patches.size });
       this.viewer?.invalidate?.();
       this.updateChrome?.();
-      toast(isUndo ? pick('パッチの有効/無効を元に戻しました', 'Undid patch toggle') : pick('パッチの有効/無効をやり直しました', 'Redid patch toggle'));
+      toast(isUndo ? pick('パッチの有効／無効の変更を元に戻しました。', 'Undid patch toggle') : pick('パッチの有効／無効の変更をやり直しました。', 'Redid patch toggle'));
       return true;
     }
     return false;
@@ -4429,8 +4450,8 @@ export class App {
           void this.persistAnalysisSession(['symbols']);
           if (added) {
             toast(pick(
-              model.count + ' 個のクラスから、' + added + ' 個の関数の名前と ' +
-                this.fields.fieldCount + ' 個の値の名前を復元しました',
+              model.count + ' 個のクラスから、関数名 ' + added + ' 件とフィールド名 ' +
+                this.fields.fieldCount + ' 件を復元しました。',
               'Recovered ' + added + ' function names and ' + this.fields.fieldCount +
                 ' field names from ' + model.count + ' classes'));
           }
@@ -5034,13 +5055,13 @@ function translateKnownWarning(message) {
 function plainWarningText(message) {
   const m = String(message || '');
   const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
-  if (sig) return pick(`コード署名は一部だけ読めました（${sig[1]}）・署名の正しさは未確認`, m);
+  if (sig) return pick(`コード署名は一部のみ読み取れました（${sig[1]}）。署名の正当性は未確認ですが、解析は続行できます。`, m);
   if (/^chained-fixups: chained import table is incomplete/.test(m)) {
-    return pick('外部関数の結び付け表が一部欠けています（chained-fixups）', m);
+    return pick('外部関数の解決テーブル（chained-fixups）が一部欠落しています。一部の外部関数名が正しく表示されない場合がありますが、解析は続行できます。', m);
   }
   // The file is intact here; only the reader's own size limit was reached.
   if (/^chained-fixups: .*shared metadata budget/.test(m)) {
-    return pick('ファイルが大きいため、データ内のポインタの一覧は途中までです（chained-fixups）',
+    return pick('ファイルサイズが大きいため、データ内のポインタ一覧（chained-fixups）は途中まで取得しています。解析は続行できます。',
       'This file is large, so the list of pointers in its data stops partway (chained-fixups)');
   }
   return translateKnownWarning(m);
@@ -5052,13 +5073,13 @@ function friendlyWarning(message) {
   const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
   if (sig) {
     return pick(
-      `コード署名の構造が一部しか読めません（${sig[1]}）。署名が正しいかは確認していません。解析は続けられます。`,
+      `コード署名の構造は一部のみ読み取れました（${sig[1]}）。署名の正当性は未確認ですが、解析は続行できます。`,
       `The code signature is only partly readable (${sig[1]}). Its validity was not checked. Analysis continues.`,
     );
   }
   if (!m) return m;
   const localized = translateKnownWarning(m);
-  return pick(`ファイルの一部に注意があります（解析は続けられます）: ${localized}`, `Note about this file (analysis continues): ${localized}`);
+  return pick(`ファイルの一部に注意点があります（解析は続行できます）: ${localized}`, `Note about this file (analysis continues): ${localized}`);
 }
 
 /* ── 起動 ───────────────────────────────────────────────────── */

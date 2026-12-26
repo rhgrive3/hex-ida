@@ -266,7 +266,7 @@ test('[R4-T9-01] language switch re-renders cached assistant turns in the new lo
 
     let turnNode = assistant.panel.body.querySelector('.ai-turn-assistant');
     assert.ok(turnNode);
-    assert.ok(turnNode.textContent.includes('答えを出せませんでした。'));
+    assert.ok(turnNode.textContent.includes('回答を生成できませんでした。'));
     assert.ok(turnNode.textContent.includes('もう一度'));
 
     setLang('en');

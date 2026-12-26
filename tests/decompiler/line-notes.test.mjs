@@ -24,7 +24,7 @@ test('line notes recognise parameters, arithmetic and register save/restore', ()
   assert.equal(ja('x11 = x11 - 8;'), 'x11 から 8 を引く');
   assert.equal(ja('--x9;'), 'x9 を 1 減らす');
   assert.equal(ja('x9 = (uint32_t)(x1);'), 'x1 の下位 32 ビットを x9 に入れる');
-  assert.equal(ja('local_sp_0 = x29;'), 'x29 を退避する（関数の終わりで元に戻す）');
+  assert.equal(ja('local_sp_0 = x29;'), 'x29 を退避します（関数の終了時に復元します）。');
   assert.equal(ja('x29 = local_sp_0;'), '退避しておいた x29 を元に戻す');
 });
 
@@ -57,7 +57,7 @@ test('reading notes follow the actual control flow and selected return value', (
   assert.match(ja('for (i = 0; ; ++i) {'), /終了条件がない/);
   assert.match(ja('while (1) {'), /終了条件がない/);
   assert.doesNotMatch(ja('for (p = head; p; p = p->next) {'), /決まった回数/);
-  assert.equal(ja('default:'), 'どの case にも当たらないとき');
+  assert.equal(ja('default:'), 'どの case にも一致しない場合の分岐先です。');
   assert.match(ja('if (p != 0 && n > 0) {'), /p が 0 でない.*かつ.*n が 0 より大きい/);
   assert.match(ja('if (a == 0 || b == 0) {'), /a が 0.*または.*b が 0/);
   assert.doesNotMatch(ja('if (a || b && c) {'), /または|かつ/);

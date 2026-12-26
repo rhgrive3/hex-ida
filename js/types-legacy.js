@@ -28,7 +28,7 @@ export const BASIC_TYPES = [
   { name: 'uint8',   size: 1, signed: false, ja: '1 バイトの整数（0〜255）' },
   { name: 'int16',   size: 2, signed: true,  ja: '2 バイトの整数' },
   { name: 'uint16',  size: 2, signed: false, ja: '2 バイトの整数（正のみ）' },
-  { name: 'int32',   size: 4, signed: true,  ja: '4 バイトの整数（ふつうの int）' },
+  { name: 'int32',   size: 4, signed: true,  ja: '4 バイト整数（通常の int）' },
   { name: 'uint32',  size: 4, signed: false, ja: '4 バイトの整数（正のみ）' },
   { name: 'int64',   size: 8, signed: true,  ja: '8 バイトの整数（long）' },
   { name: 'uint64',  size: 8, signed: false, ja: '8 バイトの整数（正のみ）' },

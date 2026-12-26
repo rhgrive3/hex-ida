@@ -7777,6 +7777,70 @@ function tryDecompileCleanup(ex, domain, method, reason) {
   }
 }
 
+// #10090 and PR #10186 review 5057985915 (wasm-first-migration.test.mjs).
+// Check scope before either renderer sees the evidence. The manual overlay
+// also understands x86 rdi/rsi as a1/a2, which would rename unrelated inputs.
+function scopedArm64ReceiverIndex(cxx, addr) {
+  if (!cxx || typeof cxx !== 'object') return null;
+  if ('functionAddress' in cxx && parseAddressBigIntForUserCtx(cxx.functionAddress) !== addr) return null;
+  const rec = cxx.receiver;
+  if (rec && typeof rec === 'object') {
+    if (parseAddressBigIntForUserCtx(rec.functionAddress) !== addr
+        || (rec.receiverRole != null && rec.receiverRole !== 'this')
+        || (rec.completeness != null && rec.completeness !== 'complete') || rec.uncertainty) return null;
+  }
+
+  const binding = rec?.abiBinding;
+  if (binding != null) {
+    const { architecture, register, argumentIndex } = binding;
+    if (architecture != null && !['arm64', 'aarch64', 'arm64e', 'arm64_32'].includes(architecture)) return null;
+    if (typeof register !== 'string') return null;
+    if (argumentIndex != null && (!Number.isInteger(argumentIndex) || argumentIndex < 0 || argumentIndex > 7 ||
+        register.trim().toLowerCase() !== `x${argumentIndex}`)) return null;
+  }
+
+  // A class-only hint defaults to X0. A stored record must name a
+  // register and all supplied spellings must describe the same one.
+  let index = null;
+  const shorthand = typeof rec === 'object' ? null : rec;
+  for (const raw of [shorthand, binding?.register, rec?.register, rec?.reg, cxx.receiverReg]) {
+    if (raw == null) continue;
+    if (typeof raw !== 'string') return null;
+    const reg = raw.trim().toLowerCase();
+    const next = /^x(?:[0-7]|20)$/.test(reg) ? Number(reg.slice(1))
+      : /^a[1-8]$/.test(reg) ? Number(reg[1]) - 1 : null;
+    if (next == null || (index != null && next !== index)) return null;
+    index = next;
+  }
+  return rec == null && index == null ? 0 : index;
+}
+
+export function scopedArm64CxxEvidence(cxx, addr) {
+  return scopedArm64ReceiverIndex(cxx, addr) == null ? null : cxx;
+}
+
+// PR #10186 (wasm-first-migration.test.mjs): sizeBytes: 8 on a 4-byte
+// load must reach the native width guard. Conflicting aliases or coerced
+// offsets such as [16] cannot establish a layout in either input format.
+export function arm64FieldSize(field) {
+  const size = field.size ?? field.bytes ?? field.sizeBytes ?? 0;
+  if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) return null;
+  return [field.size, field.bytes, field.sizeBytes].every(v => v == null || v === size) ? size : null;
+}
+
+export function arm64FieldOffset(field, key = null) {
+  let offset = null;
+  for (const raw of [field.offset, field.off, field.offsetBytes, field.byteOffset, key]) {
+    if (raw == null) continue;
+    if (typeof raw !== 'number' && typeof raw !== 'bigint' &&
+        !(typeof raw === 'string' && /^(?:0x[0-9a-f]+|[0-9]+)$/i.test(raw.trim()))) return null;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 0 || n > 0xffffffff || (offset != null && offset !== n)) return null;
+    offset = n;
+  }
+  return offset;
+}
+
 function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   if (!userOverlayOpts || typeof userOverlayOpts !== 'object') {
     return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
@@ -7860,7 +7924,11 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   let flags = 0;
   if (userOverlayOpts.objcSyntax === 'c') flags |= 1;
   if (userOverlayOpts.beginner === true) flags |= 2;
-  const cxx = userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object' ? userOverlayOpts.cxxEvidence : null;
+  const arm64 = domain === 'decompile';
+  const evidence = userOverlayOpts.cxxEvidence;
+  const receiverIndex = arm64 ? scopedArm64ReceiverIndex(evidence, addrBig) : null;
+  const cxx = arm64 ? (receiverIndex == null ? null : evidence)
+    : (evidence && typeof evidence === 'object' ? evidence : null);
   const rawCxxClass = typeof cxx?.className === 'string' && cxx.className.trim()
     ? cxx.className.trim()
     : (typeof cxx?.receiver?.className === 'string' && cxx.receiver.className.trim()
@@ -7871,7 +7939,11 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     ? cxx.receiver
     : (cxx?.receiver?.abiBinding?.register || cxx?.receiver?.register || cxx?.receiver?.reg || cxx?.receiverReg || '');
   const cxxReceiverReg = String(rawCxxRecvReg).trim().toLowerCase();
-  if (cxxReceiverReg && !['a1', 'x0'].includes(cxxReceiverReg)) {
+  if (arm64 && cxxClass) {
+    // UserDecompileContext::is_arm64_receiver consumes the raw X register
+    // in flags[12:8]. Never bind every receiver to the legacy a1 aliases.
+    flags |= 4 | (receiverIndex << 8);
+  } else if (cxxReceiverReg && !['a1', 'x0'].includes(cxxReceiverReg)) {
     needsFallback = true;
   }
   const hasNonEmptyArrayFields = Array.isArray(cxx?.fields) && cxx.fields.length > 0;
@@ -7906,14 +7978,16 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     swift_error: ['x21'],
     swift_async: ['x22'],
   };
-  const receiverRenameSlots = ['a1', ...paramSlotAliases.a1];
-  const receiverBindSlots = ['a1', 'this', ...paramSlotAliases.a1];
+  const receiverRenameSlots = arm64 ? [] : ['a1', ...paramSlotAliases.a1];
+  const receiverBindSlots = arm64 ? [] : ['a1', 'this', ...paramSlotAliases.a1];
 
   if (notes) {
     if (notes.names != null && !(notes.names instanceof Map)) needsFallback = true;
     if (notes.comments != null && !(notes.comments instanceof Map)) needsFallback = true;
     if (notes.vars != null && !(notes.vars instanceof Map)) needsFallback = true;
-    if (notes.types != null && !(notes.types instanceof Map)) needsFallback = true;
+    const plainTypes = arm64 && notes.types && typeof notes.types === 'object'
+      && [null, Object.prototype].includes(Object.getPrototypeOf(notes.types));
+    if (notes.types != null && !(notes.types instanceof Map) && !plainTypes) needsFallback = true;
 
     if (typeof notes.nameOf === 'function') {
       try {
@@ -7942,17 +8016,18 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
         if (rt) retTypeOverride = rt;
       } catch { recordFallback('hex-engine-bridge:note_return_type'); }
     }
-    if (notes.types instanceof Map) {
+    if (notes.types instanceof Map || plainTypes) {
       const addrKeys = new Set([String(addrBig), `0x${addrBig.toString(16)}`, addrBig.toString(16)]);
-      for (const [k, v] of notes.types.entries()) {
+      const entries = plainTypes ? Object.entries(notes.types) : notes.types.entries();
+      for (const [k, v] of entries) {
         if (typeof v !== 'string' || !v.trim()) continue;
         const ks = String(k);
         const colon = ks.indexOf(':');
-        if (colon <= 0) {
+        if (colon <= 0 && !plainTypes) {
           needsFallback = true;
           continue;
         }
-        const prefix = ks.slice(0, colon).toLowerCase();
+        const prefix = colon < 0 ? String(addrBig) : ks.slice(0, colon).toLowerCase();
         const slot = ks.slice(colon + 1).trim();
         if (addrKeys.has(prefix) || parseAddressBigIntForUserCtx(prefix) === addrBig) {
           const cleanType = sanitizeType(v);
@@ -8030,14 +8105,18 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           if (!cleanFieldName) continue;
           const rawOff = f.offset ?? f.off;
           if (rawOff == null) continue;
-          const off = Number(rawOff);
+          const off = arm64 ? arm64FieldOffset(f) : Number(rawOff);
           if (!Number.isSafeInteger(off) || off < 0) continue;
           if (off > 0xFFFFFFFF) {
             needsFallback = true;
             continue;
           }
-          const ftype = sanitizeType(f.type) || 'uint64';
-          const fsize = Number(f.size ?? f.bytes ?? 8) >>> 0;
+          // PR #10186 review 5057967511: an int32_t field without a size
+          // is valid for LDR W0. Send absence through to the native matcher
+          // just like cxxEvidence (wasm-first-migration.test.mjs).
+          const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
+          const fsize = arm64 ? arm64FieldSize(f) : Number(f.size ?? f.bytes ?? 8) >>> 0;
+          if (!Number.isSafeInteger(fsize) || fsize < 0 || fsize > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);
           if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, fsize) !== HEX_OK) ok = false;
@@ -8098,24 +8177,28 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
       } else {
         for (const f of members) {
           if (!f) continue;
-          if (f.offsetBytes != null || f.byteOffset != null || f.fieldName != null || f.label != null) {
+          if (!arm64 && (f.offsetBytes != null || f.byteOffset != null || f.fieldName != null || f.label != null)) {
             needsFallback = true;
             continue;
           }
-          const cleanFieldName = sanitizeIdent(f.name);
+          const cleanFieldName = sanitizeIdent(f.name ?? f.fieldName ?? f.label);
           if (!cleanFieldName) continue;
-          const rawOff = f.offset ?? f.off;
+          const rawOff = f.offset ?? f.off ?? f.offsetBytes ?? f.byteOffset;
           if (rawOff == null) continue;
-          const off = Number(rawOff);
+          const off = arm64 ? arm64FieldOffset(f) : Number(rawOff);
           if (!Number.isSafeInteger(off) || off < 0) continue;
           if (off > 0xFFFFFFFF) {
             needsFallback = true;
             continue;
           }
-          const ftype = sanitizeType(f.type) || 'uint64';
+          const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
+          // PR #10186 review 5057985909. Coercion could turn true into
+          // a one-byte layout. Require the same integer as notes.structs.
+          const size = arm64 ? arm64FieldSize(f) : 8;
+          if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);
-          if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, 8) !== HEX_OK) ok = false;
+          if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, size) !== HEX_OK) ok = false;
           anySet = true;
         }
         for (const recvName of receiverBindSlots) {

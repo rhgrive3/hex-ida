@@ -84,7 +84,7 @@ test('candidate sheet separates field evidence from navigable function candidate
   let sheet = await show({ kind: 'field', verdict: 'confirmed', top: field }, [], 'ja');
   await sheet.getByText('見つかったフィールド', { exact: true }).waitFor();
   assert.match(await sheet.innerText(), /Display\.brightness.*\n確認済み/);
-  assert.match(await sheet.innerText(), /関数候補一覧は0件/);
+  assert.match(await sheet.innerText(), /関数候補一覧は 0 件/);
   assert.doesNotMatch(await sheet.innerText(), /候補が見つかりません/);
   await sheet.getByText('このフィールドを使う場所', { exact: true }).click();
   await page.locator('#overlays .sheet:not(.parked) .bigval').getByText('brightness', { exact: true }).waitFor();

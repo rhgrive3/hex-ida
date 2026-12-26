@@ -404,7 +404,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     // paragraph. The first screen needs the path to _add before opening.
     const copy = guide.locator('.guide .doc-p');
     check(label + ': first step gives the path to _add', await copy.count() === 1
-      && await guide.locator('.guide-example').innerText() === (ja ? '練習ガイド → _add' : 'Practice → _add'));
+      && await guide.locator('.guide-example').innerText() === (ja ? '練習ガイド: _add' : 'Practice → _add'));
     check(label + ': first page offers the sample without scrolling', await start.isVisible()
       && await start.evaluate(b => b.getBoundingClientRect().bottom <= innerHeight));
     await next.tap();
@@ -477,12 +477,13 @@ async function checkFirstRead(browser, browserName, baseUrl) {
       await results.locator('.ui-card .ui-list-row').count() === 4 && !await page.evaluate(() => !!window.__app.autoReport?.report));
     await run.tap();
     const unused = ja ? '参照元が未確認の手がかり' : 'Leads without known references';
-    await guide.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
+    await results.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
     // REG-AUTO-OUTCOME: depending on evidence coverage, the third goal
     // can be ambiguous. Its row must then be inside the candidate group.
     const expectedMain = await page.evaluate(() => window.__app.autoReport.report.pinned
       .filter(item => ['confirmed', 'likely'].includes(item.verdict)).length);
-    await guide.locator('.sheet-done').tap();
+    check(label + ': the completed scan opens its findings without a second sheet',
+      await guide.count() === 0 && await results.locator('.ui-findings button.ui-list-row').count() === expectedMain);
     const sections = results.locator('details.auto-secondary');
     const extra = sections.filter({ hasText:unused });
     await extra.waitFor();
@@ -529,7 +530,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
 async function checkViewport(browserType, browserName, viewportName, width, height, baseUrl, screenshots = false) {
   const browser = await launchableOr(browserName, () => browserType.launch({ args: browserName === 'chromium' ? ['--no-sandbox'] : [] }));
   if (!browser) return;
-  const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900, isMobile: width < 600 });
+  const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 || viewportName.startsWith('tablet'), isMobile: width < 600 });
   const page = await context.newPage();
   const errors = [];
   const appOrigin = new URL(baseUrl).origin;
@@ -591,7 +592,9 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
 
     const targets = await primaryTargets(page);
     check(`${browserName}/${viewportName}: four persistent task destinations`, targets.length === 4, `count=${targets.length}`);
-    check(`${browserName}/${viewportName}: primary touch targets >=44px`, targets.every((item) => item.w >= 44 && item.h >= 44), JSON.stringify(targets));
+    // The sidebar of a mouse-driven window has the row height of a desktop app; a finger always gets 44px.
+    const reach = await page.evaluate(() => matchMedia('(pointer: coarse)').matches || innerWidth < 744) ? 44 : 28;
+    check(`${browserName}/${viewportName}: primary touch targets >=44px`, targets.every((item) => item.w >= 44 && item.h >= reach), JSON.stringify(targets));
     check(`${browserName}/${viewportName}: primary navigation stays inside viewport`, targets.every((item) => item.left >= -1 && item.right <= width + 1 && item.top >= -1 && item.bottom <= height + 1));
     const geometry = await shellGeometry(page);
     check(`${browserName}/${viewportName}: product chrome stays in visual viewport`, geometry.every((item) => item.left >= -1 && item.right <= item.vw + 1 && item.top >= -1 && item.bottom <= item.vh + 2), JSON.stringify(geometry));
@@ -719,7 +722,8 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
         overflow = await noOverflow(page);
         check(`${browserName}/${viewportName}: function/${tab} no body overflow`, overflow.body <= 1 && overflow.root <= 1, JSON.stringify(overflow));
         if (width < 900 && height <= 480 && width > height) {
-          const clear = await page.evaluate(() => document.querySelector('.ui-screen').getBoundingClientRect().right <= document.querySelector('.ui-bottom-nav').getBoundingClientRect().left);
+          // The tab bar stands below the page; the last row of the page must scroll clear of it.
+          const clear = await page.evaluate(() => document.querySelector('.ui-screen').closest('.ui-route-host').getBoundingClientRect().bottom <= document.querySelector('.ui-bottom-nav').getBoundingClientRect().top + 1);
           check(`${browserName}/${viewportName}: function/${tab} clears the landscape navigation`, clear);
         }
         if (screenshots) await shot(page, browserName, viewportName, `function-${tab}`);

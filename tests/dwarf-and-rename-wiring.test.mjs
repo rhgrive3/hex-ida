@@ -450,10 +450,10 @@ test('7. tools-base.js showNotes subscribes to notes, unsubscribes on close, and
   const findButton = (root, ...labels) => root.querySelectorAll('button').find((b) => labels.includes(b.textContent));
 
   // Test Clear all button -> confirm Clear -> dispatches bulk hex:symbol-renamed
-  const clearChip = findButton(overlays, 'Clear all', '全部消す');
+  const clearChip = findButton(overlays, 'Clear all', 'すべて削除');
   assert.ok(clearChip, 'Clear all button should exist');
   clearChip.click();
-  const confirmClear = findButton(overlays, 'Clear', '消す');
+  const confirmClear = findButton(overlays, 'Clear', '削除');
   assert.ok(confirmClear, 'Clear confirm button should exist');
   confirmClear.click();
 

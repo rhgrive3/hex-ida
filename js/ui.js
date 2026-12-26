@@ -73,7 +73,7 @@ export class Sheet {
     this.backdrop = el('div', 'backdrop' + (dim === 'light' ? ' light' : ''));
     this.root = el('div', 'sheet' +
       (anchor === 'bottom' ? ' bottom' : '') +
-      (size === 'full' ? ' full' : size === 'wide' ? ' wide' : ''));
+      (size === 'full' ? ' full' : size === 'wide' ? ' wide' : size === 'inspector' ? ' sheet-inspector' : ''));
     this.root.setAttribute('role', 'dialog');
     this.root.setAttribute('aria-modal', 'true');
     this.root.tabIndex = -1;
@@ -89,6 +89,8 @@ export class Sheet {
       openSheet.park();
     }
     if (this.parent && this.parent.forward) this.parent.destroyForward();
+    /* A sheet opened from an inspector stays beside the code as well. */
+    if (!size && !anchor && this.parent?.root?.classList?.contains?.('sheet-inspector')) this.root.classList.add('sheet-inspector');
     /* 深くなりすぎたら、いちばん古いものから捨てる。 */
     let depth = 0;
     for (let p = this.parent; p; p = p.parent) {
@@ -550,7 +552,9 @@ function armMenuDismiss(entry) {
 
 /* Keyboard hints such as "(Space)" or "(Shift+N)" mean nothing on a touch
    screen without a keyboard, so menus drop them there. */
-const KEY_HINT_RE = /\s*\((?:(?:Shift|Ctrl|Alt|Cmd|Option|⌘|⇧|⌥)\+)*(?:[A-Za-z0-9;:\/?.,\[\]]|Space|Enter|Esc|Tab|Del|Delete|Backspace)\)\s*$/;
+/* REG-WORDING-KEY-HINT: Japanese labels may write the hint in full-width
+   parentheses, "（Shift+N）". */
+const KEY_HINT_RE = /\s*[(（](?:(?:Shift|Ctrl|Alt|Cmd|Option|⌘|⇧|⌥)\+)*(?:[A-Za-z0-9;:\/?.,\[\]]|Space|Enter|Esc|Tab|Del|Delete|Backspace)[)）]\s*$/;
 export function stripKeyHint(label) {
   return typeof label === 'string' ? label.replace(KEY_HINT_RE, '') : label;
 }
@@ -581,7 +585,7 @@ export function menu(items, x, y) {
     const label = it.literalLabel ? it.label : stripKeyHint(it.label);
     const b = button(label, null, () => { closeMenu(); it.action(); });
     if (!noKeys && label !== it.label) {
-      b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim().replace(/^\((.*)\)$/, '$1')));
+      b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim().replace(/^[(（](.*)[)）]$/, '$1')));
     }
     /* 表示の切り替え（オン/オフ）は、見た目の ✓ だけでなく支援技術にも状態を伝える。 */
     if (typeof it.checked === 'boolean') {
@@ -766,7 +770,7 @@ export function userError(err, fallback) {
       'Could not connect. Check the network and try again.');
   }
   if (/permission|notallowed/i.test(message)) {
-    return pickUi('この操作はブラウザに許可されませんでした。設定を確認してください。',
+    return pickUi('この操作はブラウザに許可されませんでした。ブラウザのサイト設定・権限を確認して再試行してください。',
       'The browser did not allow this operation. Check its permissions.');
   }
   return fallback || pickUi('この結果を表示できませんでした。別の表示から確認できます。',

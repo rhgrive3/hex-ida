@@ -1156,13 +1156,13 @@ export function describeFunction(res, name) {
 
   const purpose = guessPurpose(directCalls);
   if (purpose.length) lines.push('呼んでいる相手から推測すると、' + purpose.slice(0, 4).join('・') + '、といったことをしていそうです。');
-  if (res.loops.length) lines.push('前の行へ戻る分岐が ' + res.loops.length + ' か所あるので、ループが入っています。同じ処理を何度も繰り返す関数です。');
+  if (res.loops.length) lines.push('前の行へ戻る分岐（後方分岐）が ' + res.loops.length + ' か所あり、ループの可能性があります。正確な判定には CFG（制御フローグラフ）のバックエッジ解析が必要です。');
   else if (res.condBranches === 0) lines.push('条件分岐がないので、上から下へ一直線に流れます。いちばん読みやすい形です。');
   else lines.push('条件分岐が ' + res.condBranches + ' か所。if 文で枝分かれしています。');
 
   if (res.argRegs.length) lines.push('自分で値を入れる前に ' + res.argRegs.map((n) => 'x' + n).join('、') + ' を読んでいるので、引数を ' + res.argRegs.length + ' 個くらい受け取っていそうです。');
-  else lines.push('引数用のレジスタ (x0〜x7) を読んでいないので、引数はなさそうです。');
-  if (res.setsReturnValue) lines.push('帰る前に x0 を作っているので、呼び出し元へ値を返しています。');
+  else lines.push('整数引数レジスタ（x0〜x7）を参照していないため、整数レジスタ引数はなさそうです（浮動小数点／SIMD 引数の v0〜v7 やスタック引数は別途確認が必要です）。');
+  if (res.setsReturnValue) lines.push('戻る前に x0 を更新しているため、戻り値を返している可能性があります（void 関数が一時レジスタとして x0 を書き換える場合や、v0 で浮動小数点を返す場合もあります）。');
   if (res.frameBytes > 0) lines.push('スタックを ' + res.frameBytes + ' バイト確保しています。' + (res.frameBytes >= 256 ? 'かなり大きいので、配列やバッファを置いている可能性があります。' : 'ローカル変数の置き場です。'));
   if (res.savesCallee.length >= 4) lines.push('x19〜x28 を ' + res.savesCallee.length + ' 本も退避しているので、値をたくさん抱えて動く関数です。');
   const notes = [];

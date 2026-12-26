@@ -87,9 +87,9 @@ function runtimeLabel(result) {
   const runtime = BigInt(result.runtimeAddress);
   const unslid = result.unslidAddress == null ? null : BigInt(result.unslidAddress);
   const rebase = result.rebase?.role === 'storage'
-    ? pick(' · rebase格納位置', ' · rebase storage')
+    ? pick(' · rebase 格納位置', ' · rebase storage')
     : result.rebase?.role === 'target'
-      ? pick(' · rebase参照先', ' · rebase target')
+      ? pick(' · rebase 参照先', ' · rebase target')
       : '';
   return unslid == null
     ? `${addrHex(runtime)}${rebase}`
@@ -108,7 +108,7 @@ export function installDyldRuntimeNavigation(app) {
   button.className = open?.className || 'tb-btn';
   const updateLabels = () => {
     if (!button.disabled) button.textContent = pick('実行時アドレス', 'Runtime address');
-    button.title = pick('dyld共有キャッシュの実行時アドレスを開く', 'Open a runtime address in a dyld shared cache');
+    button.title = pick('dyld 共有キャッシュの実行時アドレスを開く', 'Open a runtime address in a dyld shared cache');
   };
   updateLabels();
   button.hidden = !isDyldCache(app);
@@ -143,14 +143,14 @@ export function installDyldRuntimeNavigation(app) {
     let runtimeAddress;
     try {
       slide = askExactInteger(
-        pick('この実行で使われたdyld shared cacheのslideを入力してください。\n例: 0x180d8000\n0で通常のキャッシュアドレスに戻せます。',
+        pick('この実行で使用された dyld 共有キャッシュの slide 値を入力してください。\n例: 0x180d8000\n0 を入力すると通常のキャッシュアドレスに戻ります。',
              'Enter the dyld shared-cache slide used by this run.\nExample: 0x180d8000\nUse 0 for unslid cache addresses.'),
         `0x${lastSlide.toString(16)}`,
         normalizeDyldRuntimeSlide,
       );
       if (slide == null) return;
       runtimeAddress = askExactInteger(
-        pick('クラッシュログ・デバッガ等の実行時アドレスを入力してください。',
+        pick('クラッシュログやデバッガ等で確認した実行時アドレスを入力してください。',
              'Enter the runtime address from a crash log, debugger, or trace.'),
         '',
         normalizeDyldRuntimeAddress,
@@ -174,8 +174,8 @@ export function installDyldRuntimeNavigation(app) {
       const result = response.result;
       if (!result?.mapped) {
         alertDialog(
-          pick('このアドレスはキャッシュ内にありません', 'Address is outside this cache'),
-          pick('入力したslideと実行時アドレスを確認してください。', 'Check the runtime slide and address.'),
+          pick('指定したアドレスはキャッシュの範囲外です。', 'Address is outside this cache'),
+          pick('入力した slide 値と実行時アドレスを確認してください。', 'Check the runtime slide and address.'),
         );
         return;
       }

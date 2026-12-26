@@ -632,5 +632,6 @@ test('P1-5: the graph zoom bar sticks to the visible corner instead of scrolling
   assert.match(tools, /grid-area:\s*1 \/ 1/);
   // The product flow / calls tabs key their graphs so ← 戻る restores the view.
   const pb = readText('js/ui/product-base.js');
-  assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('(?:flow|calls)'\) \}\)/g) || []).length, 3);
+  assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('flow'\), instructions: true \}\)/g) || []).length, 2);
+  assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('calls'\) \}\)/g) || []).length, 1);
 });

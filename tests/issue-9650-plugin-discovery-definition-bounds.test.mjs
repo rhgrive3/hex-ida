@@ -351,7 +351,7 @@ test('8. PluginHost.install() independently rejects an over-limit discovery resu
     await withDiscoverySandbox(overLimitDefs, async () => {
       const result = await host.install('hex.plugin({ name:"Test", run() {} })', 'test');
       assert.ok(result.error, 'install must return an error');
-      assert.ok(result.error.includes('不正なプラグイン定義メタデータ') || result.error.includes('上限'), `unexpected error message: ${result.error}`);
+      assert.ok(result.error.includes('プラグイン定義の情報に不備') || result.error.includes('上限'), `unexpected error message: ${result.error}`);
       assert.equal(host.plugins.length, 0, 'plugins must not be mutated');
       assert.equal(host.installations.size, 0, 'installations must not be mutated');
       assert.equal(store.has('hex.plugins'), false, 'localStorage must not be mutated');

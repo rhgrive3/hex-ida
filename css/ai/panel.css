@@ -313,3 +313,12 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
   white-space: normal;
   overflow-wrap: anywhere;
 }
+.ai-composer-options:not([hidden]) {
+  display: flex;
+  flex: 1 0 100%;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ai-empty .ai-empty-title { font: 600 17px/1.5 var(--ui-mono); color: var(--ui-text); overflow-wrap: anywhere; }
+.ai-empty-suggestions .ai-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }

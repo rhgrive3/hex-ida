@@ -281,7 +281,7 @@ test('[R3-T9-05] bridge.js localizes session-rebind and core-unavailable activit
     setLang('ja');
     const e2 = makeEngine();
     await e2.run({ question: 'hi', mode: 'chat', style: 'beginner', scope: 'auto', onActivity: (ev) => activitiesJa.push(ev) });
-    assert.ok(activitiesJa.some((ev) => ev.type === 'session-rebind' && ev.label === '新しい解析対象へAIセッションを切り替え'));
+    assert.ok(activitiesJa.some((ev) => ev.type === 'session-rebind' && ev.label === '新しい解析対象へ AI セッションを切り替えました。'));
 
     const bridgeSrc = fs.readFileSync('js/ai/ui/bridge.js', 'utf8');
     assert.ok(bridgeSrc.includes("pick('AI コアを利用できません', 'AI core unavailable')"));

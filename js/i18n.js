@@ -51,10 +51,10 @@ const STRINGS = {
 
     /* ── 空の画面 ── */
     'empty.title': 'バイナリ解析',
-    'empty.text': 'ファイルは端末内に一時保存し、外部に送信しません。',
+    'empty.text': '解析はブラウザ内（ローカル）で行い、バイナリ本体は外部に送信しません。AI に質問したときだけ、回答に必要な解析情報を送信します。',
     'empty.raw': '生バイナリ',
     'empty.pseudo': '疑似C（ARM64）',
-    'empty.drop': 'ファイルをここにドロップして開く',
+    'empty.drop': 'ファイルをここにドロップして開きます。',
     'empty.firstTime': '',
 
     /* ── 列見出し ── */
@@ -70,7 +70,7 @@ const STRINGS = {
     'status.reading': '{name} を読み込み中…',
     'status.analyzing': '解析中…',
     'status.elapsed': '{s} 秒経過',
-    'status.slowHint': '大きなファイルは少し時間がかかります',
+    'status.slowHint': '大きなファイルは読み込みに時間がかかる場合があります。',
     'status.rowOf': '{cur} / {total}',
     'status.data': 'データ',
     'status.saveFailed': '自動保存に失敗',
@@ -85,29 +85,29 @@ const STRINGS = {
     'file.type': '種類',
     'file.cpu': 'CPU',
     'file.cpuSub': 'CPU 詳細',
-    'file.magic': '目印 (magic)',
+    'file.magic': 'マジックナンバー（magic）',
     'file.flags': 'フラグ',
     'file.platform': '対象 OS',
     'file.uuid': 'UUID',
     'file.loadCommands': 'ロードコマンド',
-    'file.dylibs': 'リンクしているライブラリ',
+    'file.dylibs': 'リンク済みライブラリ',
     'file.codeSignature': 'コード署名',
     'file.present': 'あり',
     'file.none': 'なし',
     'file.sliceOffset': 'このスライスの位置',
-    'file.entry': 'プログラムの開始地点',
+    'file.entry': 'エントリポイント',
     'file.encryption': '暗号化',
-    'file.group.code': 'コードのある場所',
+    'file.group.code': 'コード領域',
     'file.group.notes': '注意',
-    'file.group.symbols': 'シンボル（名前）',
+    'file.group.symbols': 'シンボル',
     'file.symbolCount': '見つかった名前',
     'file.functionCount': '関数の数',
     'file.rawOnly':
-      'Mach-O のヘッダが見つからなかったので、ファイル全体を生のバイト列として表示しています。' +
+      'Mach-O ヘッダが見つからなかったため、ファイル全体を生のバイト列として表示しています。' +
       '「ジャンプ」で位置を移動でき、「アセンブリ」タブで ARM64 として逆アセンブルできます。',
 
     /* ── セクション ── */
-    'sections.title': 'セクション（区画）',
+    'sections.title': 'セクション',
     'sections.arch': 'アーキテクチャ（CPU の種類）',
     'sections.raw': '生データ',
     'sections.wholeFile': 'ファイル全体',
@@ -117,8 +117,7 @@ const STRINGS = {
     'sections.tagCode': 'コード',
     'sections.tagData': 'データ',
     'sections.hint':
-      'セクションは、実行ファイルの中の「用途ごとの区画」です。__text は機械語、' +
-      '__cstring は文字列、__data は書き換わるデータ、というように分かれています。',
+      'セクションは実行ファイル内の用途ごとの領域です。__text は機械語、__cstring は文字列、__data は書き込み可能なデータなどを格納します。',
 
     /* ── ジャンプ ── */
     'jump.title': 'アドレスへジャンプ',
@@ -128,12 +127,12 @@ const STRINGS = {
     'jump.group': 'よく使う移動先',
     'jump.sectionStart': 'このセクションの先頭',
     'jump.sectionEnd': 'このセクションの末尾',
-    'jump.entry': 'プログラムの開始地点',
+    'jump.entry': 'エントリポイント',
     'jump.invalid': '16進アドレス（例: 0x10000C448）、base+offset、シンボル名、またはブックマーク名を入力してください。',
 
     /* ── 検索 ── */
     'search.title': '検索',
-    'search.kind.asm': '命令の文字',
+    'search.kind.asm': '命令テキスト',
     'search.kind.hex': '16進バイト',
     'search.kind.num': '数値',
     'search.kind.addr': 'アドレス',
@@ -144,8 +143,8 @@ const STRINGS = {
     'search.ph.addr': '例: 0x10000C448',
     'search.ph.text': '例: password',
     'search.help.asm': '{region} の中の命令（ニーモニックとオペランド）から探します。',
-    'search.help.hex': '{region} の中のバイト列から探します。「?」は任意の値。',
-    'search.help.num': 'その数がそのまま書かれている場所を探します。並べ替え（リトルエンディアン）はこちらでやります。',
+    'search.help.hex': '{region} 内のバイト列を検索します。「?」は任意の 4 ビット（ワイルドカード）に一致します。',
+    'search.help.num': '指定した数値がバイナリ内に格納されている箇所を検索します（リトルエンディアン変換は自動で行います）。',
     'search.help.addr': '{region} の中のアドレスへ直接移動します。',
     'search.help.text': '{region} の中の文字列（ASCII）から探します。',
     'search.searching': '検索中…',
@@ -157,16 +156,16 @@ const STRINGS = {
     'search.needQuery': '検索する内容を入力してください。',
     'search.badAddr': 'アドレスとして読めません。',
     'search.badHex': '16進バイトを入力してください（例: FD 7B BF A9）。',
-    'search.badNum': '数として読めません。100 や 0x64 のように入れてください',
+    'search.badNum': '数値として解釈できません。100 や 0x64 の形式で入力してください。',
     'search.more': 'さらに表示',
     'search.showMore': 'あと {n} 件を表示',
     'search.failed': '検索に失敗しました',
 
     /* ── 命令の詳細 ── */
     'detail.title': 'この 1 行の意味',
-    'detail.what': 'ひとことで言うと',
+    'detail.what': '概要',
     'detail.pseudo': '式で書くと',
-    'detail.detail': 'くわしく',
+    'detail.detail': '詳細',
     'detail.operands': '部品の意味',
     'detail.bytes': '実際のバイト',
     'detail.bytesHelp':
@@ -195,10 +194,9 @@ const STRINGS = {
     'functions.title': '関数の一覧',
     'functions.none': '関数が見つかりませんでした。',
     'functions.hintNoSymbols':
-      'このファイルには関数名の情報が入っていません（配布用にシンボルが削られています）。' +
-      'その代わり、命令の並びから関数の始まりを推測して表示しています。',
+      'このファイルには関数名のシンボル情報が含まれていません（ストリップ済み）。命令列から関数の開始位置を推定して表示しています。',
     'functions.hintSymbols': '{n} 個の関数が見つかりました。タップするとそこへ移動します。',
-    'functions.search': '名前でしぼり込む',
+    'functions.search': '名前で絞り込み',
     'functions.summaryTitle': '関数の要約',
     'functions.unnamed': '名前なしの関数',
     'functions.analyzing': '関数を調べています…',
@@ -208,25 +206,25 @@ const STRINGS = {
     'fn.instructions': '命令の数',
     'fn.frame': 'スタックの確保量',
     'fn.frameNone': 'スタックを確保していません（とても小さい関数）',
-    'fn.savesLr': '戻り先アドレス (lr) を保存している → 中で別の関数を呼びます',
+    'fn.savesLr': '戻り先アドレス（lr）を保存しています → 中で別の関数を呼びます',
     'fn.leaf': '戻り先アドレスを保存していない → 他の関数を呼ばない末端の関数です',
     'fn.calls': '呼び出している関数',
     'fn.callsNone': '他の関数は呼んでいません',
     'fn.loops': 'ループ',
     'fn.loopsNone': 'ループはありません（上から下へ一直線）',
-    'fn.loopsN': '{n} か所で前に戻っています → ループがあります',
+    'fn.loopsN': '{n} か所で後方分岐があります（ループの可能性。CFG での確認が必要です）',
     'fn.branches': '条件分岐',
     'fn.branchesN': '{n} か所（if / else のような枝分かれ）',
-    'fn.returns': '出口 (ret)',
+    'fn.returns': '出口（ret）',
     'fn.memory': 'メモリの読み書き',
     'fn.memoryN': '読み込み {load} 回 / 書き込み {store} 回',
     'fn.args': '受け取っていそうな引数',
     'fn.argsN': '{regs} を読んでいるので、引数は {n} 個くらいありそうです',
-    'fn.argsNone': '引数レジスタ (x0〜x7) を読んでいないので、引数はなさそうです',
+    'fn.argsNone': '整数引数レジスタ（x0〜x7）を参照していないため、整数レジスタ引数はなさそうです（v0〜v7 やスタック引数は別途確認）',
     'fn.retval': '戻り値',
-    'fn.retvalYes': '最後に x0 / w0 を作っているので、値を返しています',
+    'fn.retvalYes': '終了前に x0 / w0 を更新しているため、戻り値を返している可能性があります（v0 返却や一時利用の場合もあり）',
     'fn.retvalNo': '戻り値は特に設定していません',
-    'fn.story': 'ざっくりした流れ',
+    'fn.story': '処理フロー概要',
     'fn.goto': 'この関数の先頭へ移動',
 
     /* ── 文字列 ── */
@@ -235,27 +233,26 @@ const STRINGS = {
     'strings.none': '読める文字列は見つかりませんでした。',
     'strings.count': '{n} 個の文字列',
     'strings.hint':
-      'プログラムの中のメッセージ、URL、ファイル名などはここに集まります。' +
-      'アプリが何をしているか推測する一番の手がかりです。',
-    'strings.filter': '内容でしぼり込む',
+      'プログラム内のメッセージ、URL、ファイル名などを一覧表示します。処理内容を把握する手がかりになります。',
+    'strings.filter': '内容で絞り込み',
     'strings.capped': '（最初の {n} 個まで）',
 
     /* ── 構造 ── */
     'struct.title': 'ファイルの構造',
     'struct.hint':
-      'このファイルが、先頭からどう組み立てられているかです。タップするとその場所へ移動します。',
-    'struct.header': 'ヘッダ（このファイルの身分証）',
-    'struct.headerSub': '32 バイト。CPU の種類やロードコマンドの数が書いてあります。',
-    'struct.commands': 'ロードコマンド（OS への指示書）',
-    'struct.commandsSub': '{n} 個。「このデータをメモリのここに置け」などの命令が並びます。',
-    'struct.segments': 'セグメント（メモリに載せる大きな塊）',
+      'ファイルの先頭からの構造を表示します。項目をタップすると該当位置へ移動します。',
+    'struct.header': 'ヘッダ（ファイルの基本情報）',
+    'struct.headerSub': '32 バイトの構造です。CPU 種別やロードコマンド数などが格納されています。',
+    'struct.commands': 'ロードコマンド（OS ローダへの配置・リンク情報）',
+    'struct.commandsSub': '{n} 個あります。セグメントのメモリ配置やライブラリ読み込みなどの情報が並びます。',
+    'struct.segments': 'セグメント（メモリに配置する領域の単位）',
     'struct.linkedit': 'リンク情報（名前や署名）',
-    'struct.field.magic': '目印。0xFEEDFACF なら 64 ビットの Mach-O。',
-    'struct.field.cputype': 'どの CPU 向けか。0x0100000C が ARM64。',
-    'struct.field.filetype': 'アプリ本体か、ライブラリか。',
-    'struct.field.ncmds': 'ロードコマンドの個数。',
-    'struct.field.sizeofcmds': 'ロードコマンド全部の合計バイト数。',
-    'struct.field.flags': '細かい設定のスイッチ。',
+    'struct.field.magic': 'マジックナンバー（形式の識別子）です。0xFEEDFACF は 64 ビット Mach-O を示します。',
+    'struct.field.cputype': '対象 CPU アーキテクチャです。0x0100000C は ARM64 を示します。',
+    'struct.field.filetype': '実行ファイル種別（アプリ本体・動的ライブラリ等）です。',
+    'struct.field.ncmds': 'ロードコマンドの個数です。',
+    'struct.field.sizeofcmds': 'すべてのロードコマンドの合計バイト数です。',
+    'struct.field.flags': '実行ファイルの動作フラグです。',
     'struct.bytes': '{n} バイト',
     'struct.at': '位置 {offset}',
 
@@ -279,11 +276,11 @@ const STRINGS = {
     /* ── 設定 ── */
     'settings.title': '設定',
     'settings.group.explain': '解説の表示',
-    'settings.explainOn': '各行に意味を表示する',
-    'settings.explainOnSub': '命令の下に、日本語の説明をもう 1 行足します',
+    'settings.explainOn': '命令の解説を表示',
+    'settings.explainOnSub': '選択した命令の解説を表示します。',
     'settings.noteStyle': '説明の書き方',
     'settings.note.ja': '日本語',
-    'settings.note.jaSub': 'x0 に x1 と 8 を足して入れる',
+    'settings.note.jaSub': 'x0 に x1 + 8 を代入',
     'settings.note.pseudo': '式',
     'settings.note.pseudoSub': 'x0 = x1 + 8',
     'settings.note.both': '両方',
@@ -305,19 +302,18 @@ const STRINGS = {
     'settings.lang.en': 'English',
     'settings.group.about': 'このアプリについて',
     'settings.about':
-      '開いたファイルは、この端末のブラウザの中だけで読み込まれ、変更も送信もされません。' +
-      '逆アセンブルは Capstone {version} を WebAssembly にしたものを使っています。',
+      '解析はブラウザ内（ローカル）で行い、バイナリ本体は外部へ送信・変更しません。AI 機能を使用した場合のみ、回答に必要な解析情報をプロバイダへ送信します。逆アセンブルエンジンには WebAssembly 版 Capstone {version} を使用しています。',
     'settings.resetGuide': '初回ガイドをもう一度見る',
 
     /* ── ヘルプ / ガイド ── */
     'help.title': '使い方',
     'help.learn': 'ARM64 入門',
-    'help.learnSub': '全 10 章。2進数から実バイナリの読解まで',
+    'help.learnSub': '全 10 章です。2 進数の基礎から実バイナリの読解まで学べます。',
     'help.glossary': '用語集',
-    'help.glossarySub': '「レジスタって何？」をその場で引く',
+    'help.glossarySub': 'レジスタや命令などの専門用語を確認できます。',
     'help.tour': 'この画面の使い方',
     'help.sample': 'サンプルを開く',
-    'help.sampleSub': '小さな ARM64 バイナリを生成して開きます',
+    'help.sampleSub': '学習用の小さな ARM64 バイナリを生成して開きます。',
     'help.faq': 'よくある質問',
 
     'guide.title': 'Hex の使い方',
@@ -332,55 +328,48 @@ const STRINGS = {
     'learn.unread': 'まだ',
     'learn.markRead': '読んだことにする',
     'learn.markUnread': '未読に戻す',
-    'learn.tryIt': 'やってみる',
+    'learn.tryIt': '試してみる',
     'learn.reset': '進み具合をリセット',
 
     /* ── 用語集 ── */
     'glossary.title': '用語集',
     'glossary.filter': '用語を探す',
-    'glossary.none': '見つかりませんでした。',
+    'glossary.none': '一致する用語が見つかりませんでした。',
     'glossary.related': '関連',
 
     /* ── エラー・お知らせ ── */
-    'err.openTitle': 'このファイルは開けませんでした',
+    'err.openTitle': 'このファイルを開けませんでした。ファイル形式や破損の有無を確認して再試行してください。',
     'err.emptyTitle': '中身が空です',
-    'err.emptyText': 'このファイルには 1 バイトも入っていません。',
-    'err.engineTitle': '解析エンジンが止まりました',
+    'err.emptyText': 'ファイルが空（0 バイト）のため解析できません。別のファイルを選択してください。',
+    'err.engineTitle': '解析エンジンが停止しました',
     'err.engineWasm':
-      '逆アセンブルのエンジンを読み込めませんでした。\n\n' +
-      'capstone.js と capstone.wasm の両方が index.html と同じ場所に必要です。' +
-      'また、ページは http(s) で開く必要があります（ファイルを直接開くと動きません）。',
+      '逆アセンブルエンジンを読み込めませんでした。\n\ncapstone.js と capstone.wasm を index.html と同じ場所に配置し、http(s) 経由で開いてください（file:// では動作しません）。',
     'err.notReadable':
-      'ファイルを読めませんでした。iCloud Drive にある場合は、' +
-      'ファイル App で先にダウンロードしてから開いてください。',
+      'ファイルを読み込めませんでした。iCloud Drive などクラウド上のファイルの場合は、端末にダウンロードしてから再度開いてください。',
     'err.memory':
       'このファイルを解析している途中でブラウザのメモリが足りなくなりました。' +
       '他のタブを閉じてもう一度お試しください。',
-    'err.unknown': '原因不明のエラーです。',
-    'err.disasmTitle': '逆アセンブルできません',
+    'err.unknown': '予期しないエラーが発生しました。ページを再読み込みして再試行してください。改善しない場合は、別のファイルやブラウザ環境で確認してください。',
+    'err.disasmTitle': '逆アセンブル不可',
     'err.arm64Only':
-      '{arch} はこのアプリでは逆アセンブルできません。対応しているのは ARM64 (AArch64) だけです。' +
-      '「16進」タブならバイトの中身は見られます。',
-    'err.notArm64': '{arch} は ARM64 ではないので、バイト列だけ表示します。',
+      '{arch} は逆アセンブルに非対応です（対応アーキテクチャは ARM64 / AArch64 のみ）。「16進」タブでバイト列を確認できます。',
+    'err.notArm64': '{arch} は ARM64 ではないため、逆アセンブルせずバイト列のみ表示しています。',
     'err.nothingTitle': '表示するものがありません',
     'err.nothingText':
       '{name} にはファイル上のデータがありません{zero}。',
     'err.zerofill': '（実行時にゼロで埋められる区画です）',
-    'err.outsideTitle': 'ファイルの外です',
-    'err.outsideText': '{addr} はこのファイルの終わり ({size}) より後ろです。',
-    'err.unmappedTitle': 'そのアドレスはありません',
+    'err.outsideTitle': 'ファイル範囲外',
+    'err.outsideText': '{addr} はファイル末尾（{size}）を超えています。範囲内のアドレスを指定してください。',
+    'err.unmappedTitle': '該当アドレスなし',
     'err.unmappedText':
-      '{addr} は、このファイルのどのセクションにも含まれていません。\n\n' +
-      'セクションがある範囲は {range} です。',
-    'err.encryptedTitle': '暗号化されたアプリです',
+      '{addr} はいずれのセクションにも含まれていません。\n\nセクションの範囲は {range} です。範囲内のアドレスを指定してください。',
+    'err.encryptedTitle': '暗号化済みアプリ',
     'err.encryptedText':
-      'この Mach-O は cryptid = 1 のまま、つまり App Store の暗号化がかかった状態です。' +
-      'バイトはそのまま表示しますが、意味のある命令にはなりません。' +
-      '復号された（実機から取り出した）ものを開く必要があります。',
+      'この Mach-O は暗号化状態（cryptid = 1）のため、正しい命令として逆アセンブルできません。バイト列は閲覧できますが、コード解析には復号済みのバイナリを開いてください。',
     'err.copyFailed': 'コピーできませんでした。値を長押しして選択してください。',
     'err.openFirst': '先にファイルを開いてください。',
     'err.fileLoading': 'ファイルを読み込み中です。完了してから操作してください。',
-    'err.truncatedBannerTitle': 'ファイルが途中で切れているか、一部が破損しています',
+    'err.truncatedBannerTitle': 'ファイルが途中で切れているか、一部が破損しています。完全なファイルを開き直してください。',
     'err.warningBannerTitle': 'ファイル解析に関する警告',
     'err.truncatedBannerDetail': 'ヘッダまたはデータが不完全なため、関数やコードの解析結果が欠落する可能性があります。完全なファイルを開き直してください。',
     'err.truncatedNoFunctions': 'ファイルが途中で切れているため、コードや関数を解析できません。完全なファイルを開き直してください。',
@@ -398,7 +387,7 @@ const STRINGS = {
     'xref.scanning': '探しています…',
     'xref.none': 'このセクションの中には見つかりませんでした。',
     'xref.count': '{n} か所から参照されています',
-    'xref.hint': 'この場所へ飛んだり、この場所のアドレスを作ったりしている命令です。',
+    'xref.hint': 'この位置への分岐やアドレス参照を行っている命令の一覧です。',
     'btn.xrefs': '参照元',
 
     /* ── クイックスタート・サンプル ── */
@@ -414,7 +403,7 @@ const STRINGS = {
     /* ── 値スライス ── */
     'slice.deobfOverlays': '難読化解除: {n} 件',
     'slice.noDeobfOverlays': '難読化解除なし',
-    'slice.budgetCap': '探索上限に到達 ({visited}/{max} ノード・深さ {depth}/{maxDepth})',
+    'slice.budgetCap': '探索上限に到達しました（{visited}/{max} ノード・深さ {depth}/{maxDepth}）。',
 
     /* ── 疑似C 関数前定義折りたたみ ── */
     'pseudo.preludeShow': '▸ 関数前の定義（{n} 行）を表示',
@@ -687,8 +676,8 @@ const STRINGS = {
 
     'settings.title': 'Settings',
     'settings.group.explain': 'EXPLANATIONS',
-    'settings.explainOn': 'Explain every line',
-    'settings.explainOnSub': 'Adds a second line under each instruction',
+    'settings.explainOn': 'Show instruction explanations',
+    'settings.explainOnSub': 'Shows an explanation of the selected instruction',
     'settings.noteStyle': 'Style',
     'settings.note.ja': 'Words',
     'settings.note.jaSub': 'add x1 and 8, put it in x0',
@@ -708,7 +697,7 @@ const STRINGS = {
     'settings.group.hex': 'HEX',
     'settings.hexSpaced': 'Spaced bytes',
     'settings.hexJoined': 'Joined bytes',
-    'settings.group.lang': 'LANGUAGE / 言語',
+    'settings.group.lang': '言語 / Language',
     'settings.lang.ja': '日本語',
     'settings.lang.en': 'English',
     'settings.group.about': 'ABOUT',

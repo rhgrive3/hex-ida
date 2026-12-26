@@ -68,7 +68,7 @@ const API_PHRASE = {
   strlen: [['文字数を数える', 'Measure text'],
     ['文字列の長さを数える処理です。', 'Measures the length of a piece of text.']],
   strcmp: [['文字列を見比べる', 'Compare text'],
-    ['2 つの文字列が同じかどうかを見比べる処理です。パスワードや合言葉の照合にもよく使われます。',
+    ['2 つの文字列が一致するかどうかを比較する処理です。パスワードや認証トークンの照合にもよく使われます。',
       'Compares two pieces of text — often how a password or token check is done.']],
   strcpy: [['文字列をコピー', 'Copy text'],
     ['文字列を別の場所へ写す処理です。', 'Copies a piece of text somewhere else.']],
@@ -87,7 +87,7 @@ const API_PHRASE = {
   objc_msgSend: [['オブジェクトに依頼', 'Send a message'],
     ['ある「もの」に対して、名前を指定して仕事を頼む処理です。iOS アプリの動作はほとんどこの形で書かれています。',
       'Asks an object to perform a named operation — the backbone of iOS apps.']],
-  objc_retain: [['持ち主を数える', 'Adjust ownership'],
+  objc_retain: [['参照カウントを管理', 'Adjust ownership'],
     ['そのデータを今いくつの場所が使っているかを数え直す処理です。使う人がいなくなると自動的に片付きます。',
       'Adjusts the reference count that decides when an object is freed.']],
   objc_alloc: [['新しいものを作る', 'Create an object'],
@@ -95,46 +95,46 @@ const API_PHRASE = {
   reflect: [['名前からクラスを引く', 'Look a class up by name'],
     ['クラスやメソッドを、名前の文字列から実行時に引く処理です。難読化されたコードや、動的に組み立てる処理でよく使われます。',
       'Looks up a class or method from a name string at run time.']],
-  objc_weak: [['弱い参照をあつかう', 'Handle a weak reference'],
+  objc_weak: [['弱参照を操作', 'Handle a weak reference'],
     ['相手がいなくなったら自動的に空になる参照を、読み書きする処理です。持ち主にはなりません。',
       'Reads or writes a weak reference — one that empties itself when the object goes away.']],
-  objc_runtime: [['Objective-C のしくみ', 'Objective-C plumbing'],
-    ['クラスの取得や排他制御など、Objective-C のしくみが自動で入れている処理です。アプリ独自の中身ではありません。',
+  objc_runtime: [['Objective-C ランタイム', 'Objective-C plumbing'],
+    ['クラスの取得や排他制御など、Objective-C ランタイムが自動的に挿入する処理です。アプリ固有のロジックではありません。',
       'Runtime plumbing inserted by Objective-C itself, not app logic.']],
-  swift_runtime: [['Swift のしくみ', 'Swift plumbing'],
-    ['型の照合やメモリの排他など、Swift のしくみが自動で入れている処理です。アプリ独自の中身ではありません。',
+  swift_runtime: [['Swift ランタイム', 'Swift plumbing'],
+    ['型の照合やメモリの排他制御など、Swift ランタイムが自動的に挿入する処理です。アプリ固有のロジックではありません。',
       'Runtime plumbing inserted by Swift itself, not app logic.']],
-  cxx_runtime: [['C++ のしくみ', 'C++ plumbing'],
-    ['例外処理や後片付けの登録など、C++ のしくみが自動で入れている処理です。アプリ独自の中身ではありません。',
+  cxx_runtime: [['C++ ランタイム', 'C++ plumbing'],
+    ['例外処理や後処理の登録など、C++ ランタイムが自動的に挿入する処理です。アプリ固有のロジックではありません。',
       'Runtime plumbing inserted by C++ itself, not app logic.']],
-  cxx_string: [['文字列をあつかう（C++）', 'C++ string work'],
+  cxx_string: [['文字列操作（C++）', 'C++ string work'],
     ['C++ の標準の文字列（std::string）を作る・つなぐ・比べる処理です。',
       'Creates, joins or compares a C++ standard string.']],
-  cxx_container: [['入れ物をあつかう（C++）', 'C++ container work'],
-    ['C++ の配列や辞書（vector・map など）を操作する処理です。ゲームの本体はここに値を貯めています。',
+  cxx_container: [['コンテナ操作（C++）', 'C++ container work'],
+    ['C++ の配列や辞書（vector・map など）を操作する処理です。アプリの主要なデータがここに保持されることがあります。',
       'Works on a C++ container such as vector or map.']],
   cxx_std: [['C++ 標準ライブラリ', 'C++ standard library'],
     ['C++ の標準ライブラリの処理です。', 'A call into the C++ standard library.']],
-  swift_string: [['文字列をあつかう（Swift）', 'Swift string work'],
+  swift_string: [['文字列操作（Swift）', 'Swift string work'],
     ['Swift の文字列を作る・つなぐ・比べる処理です。', 'Creates, joins or compares a Swift string.']],
   swift_hash: [['ハッシュを計算する', 'Compute a hash'],
     ['辞書や集合で使うための値を、決まった手順で数に変える処理です。',
       'Turns a value into a number for use in a dictionary or set.']],
-  swift_collection: [['入れ物をあつかう（Swift）', 'Swift collection work'],
+  swift_collection: [['コンテナ操作（Swift）', 'Swift collection work'],
     ['Swift の配列や辞書を操作する処理です。', 'Works on a Swift array or dictionary.']],
   swift_mangled: [['Swift の処理', 'Swift code'],
-    ['Swift で書かれたライブラリの処理です。名前は飾り付き（マングル）のまま残っています。',
+    ['Swift で書かれたライブラリの処理です。名前は名前装飾（マングリング）されたまま残っています。',
       'A call into Swift library code; the name is still in its mangled form.']],
   swift_stdlib: [['Swift 標準ライブラリ', 'Swift standard library'],
     ['Swift の標準ライブラリの処理です。', 'A call into the Swift standard library.']],
-  swift_object: [['持ち主を数える', 'Adjust ownership'],
+  swift_object: [['参照カウントを管理', 'Adjust ownership'],
     ['Swift のデータの持ち主を数え直す処理です。', 'Adjusts a Swift object’s reference count.']],
   file: [['ファイルを扱う', 'Work with a file'],
     ['ファイルを開く・読む・書くといった処理です。', 'Opens, reads or writes a file.']],
   filemanager: [['ファイルを扱う', 'Work with a file'],
     ['端末の中のファイルを読み書きする処理です。', 'Reads or writes files on the device.']],
   network: [['通信する', 'Talk to the network'],
-    ['ネットワークごしにデータをやり取りする処理です。', 'Sends or receives data over the network.']],
+    ['ネットワーク経由でデータを送受信する処理です。', 'Sends or receives data over the network.']],
   httpapi: [['通信する', 'Talk to a server'],
     ['サーバーと通信する処理です。アプリが外へ何を送っているかの手がかりになります。',
       'Communicates with a server — a good place to look for what the app sends out.']],
@@ -142,7 +142,7 @@ const API_PHRASE = {
     ['暗号化やハッシュ計算をする処理です。', 'Performs encryption or hashing.']],
   keychain: [['秘密の保管庫を使う', 'Use the secure store'],
     ['パスワードなどを安全にしまう場所を読み書きする処理です。', 'Reads or writes the device’s secure credential store.']],
-  random: [['でたらめな数を作る', 'Generate randomness'],
+  random: [['乱数を生成', 'Generate randomness'],
     ['予測できない数を作る処理です。', 'Generates an unpredictable number.']],
   prefs: [['設定を読み書き', 'Read or write settings'],
     ['アプリの設定を保存したり読み出したりする処理です。', 'Stores or loads an app setting.']],
@@ -310,7 +310,7 @@ export function evidenceText(e) {
         ? pick('条件によって進む先が分かれている', 'branches depending on a condition')
         : pick('別の場所へ進んでいる', 'jumps elsewhere');
     case 'backedge':
-      return pick('前の行へ戻る分岐がある' + (d.n ? '（' + d.n + ' か所）' : '') + ' → 繰り返し',
+      return pick('前の行へ戻る分岐があります' + (d.n ? '（' + d.n + ' か所）' : '') + '（ループの可能性）',
         'branches backwards — a loop');
     case 'retval':
       return pick('直前の呼び出しの結果をすぐ調べている', 'inspects the result of the call just above');
@@ -321,7 +321,7 @@ export function evidenceText(e) {
     case 'load':
       return pick('メモリから値を読み出している', 'reads a value from memory');
     case 'stack-save': case 'stack-reload':
-      return pick('スタック（作業机）に値を置いて、あとで読み直している', 'saves a value on the stack and reloads it');
+      return pick('スタック（一時領域）に値を退避し、あとで読み戻している', 'saves a value on the stack and reloads it');
     case 'copy':
       return pick(plainRegName(d.from) + 'の値を' + plainRegName(d.to) + 'へ移している', 'passes ' + plainRegName(d.from) + ' to ' + plainRegName(d.to));
     case 'compute':
@@ -410,7 +410,7 @@ export function blockSummary(block, model) {
   switch (block.role) {
     case ROLE.FUNCTION_ENTRY:
       lines.push(pick(
-        '処理のはじまりです。あとで呼び出し元へ戻れるように帰り道を控え、この処理が使う作業机（スタック）を用意しています。',
+        '関数の開始処理です。呼び出し元へ戻るための戻り先アドレスを退避し、この関数が使うスタック領域を確保しています。',
         'The start of the routine: it records the way back to the caller and sets aside its own work area.'));
       break;
     case ROLE.FUNCTION_CALL: {
@@ -427,7 +427,7 @@ export function blockSummary(block, model) {
         const prep = n > (call ? 1 : 0);
         if (prep) {
           lines.push(pick(
-            'ここでは、その処理に渡すデータを用意してから実行しています。',
+            'その処理に渡すデータを用意してから実行しています。',
             'Here it prepares the data to hand over, then runs it.'));
         }
         lines.push(...describeArgs(call));
@@ -459,7 +459,7 @@ export function blockSummary(block, model) {
         'Reads data that is sitting in memory.'));
       if (block.facts.stack) {
         lines.push(pick(
-          '読み出し先はこの処理自身の作業机なので、さきほど自分で置いた値を取り出しているところです。',
+          '読み出し先はこの関数自身のスタック領域であり、先に保存した値を取り出しています。',
           'It is reading from its own work area — a value it put there earlier.'));
       }
       lines.push(...describeRefs(block));
@@ -470,13 +470,13 @@ export function blockSummary(block, model) {
         'Writes a value into memory.'));
       if (block.facts.stack) {
         lines.push(pick(
-          '書き込み先はこの処理自身の作業机です。あとでまた使う値を置いています。',
+          '書き込み先はこの関数自身のスタック領域です。後で使用する値を保存しています。',
           'The destination is its own work area — a value it will use again later.'));
       }
       break;
     case ROLE.ADDRESS_CALCULATION:
       lines.push(pick(
-        'プログラムの中に置かれているデータの場所を求めています。ARM64 では、この 2 行組でひとつの住所を作ります。',
+        'プログラム内に配置されたデータのアドレスを求めています。ARM64 ではこの 2 命令の組で 1 つのアドレスを構成します。',
         'Works out where a piece of data lives. On ARM64 an address is built from a pair of instructions.'));
       lines.push(...describeRefs(block));
       break;
@@ -525,12 +525,12 @@ export function blockSummary(block, model) {
       break;
     case ROLE.CLEANUP:
       lines.push(pick(
-        '借りていた作業机を返し、預かっていた値を元に戻しています。処理の終わりの合図です。',
+        '確保していたスタックフレームを解放し、退避していたレジスタを復元しています。関数終了（エピローグ）の典型的な処理です。',
         'Gives back the work area and restores the values it borrowed — the routine is wrapping up.'));
       break;
     case ROLE.FUNCTION_EXIT:
       lines.push(pick(
-        '呼び出し元へ帰ります。', 'Returns to whoever called this routine.'));
+        '呼び出し元へ戻ります。', 'Returns to whoever called this routine.'));
       break;
     default:
       lines.push(pick(
@@ -616,7 +616,7 @@ const FEATURE_LABEL = {
   objc: ['オブジェクトの操作', 'object handling'],
   data: ['データの加工', 'data manipulation'],
   diagnostics: ['記録とエラー処理', 'logging and errors'],
-  runtime: ['実行のしくみ', 'runtime plumbing'],
+  runtime: ['ランタイム機構', 'runtime plumbing'],
 };
 
 export function featureLabel(id) {
@@ -1003,10 +1003,10 @@ export function reasonText(r) {
       return pick('計算した値をメモリへ書き込んでいる（' + d.n + ' か所）',
         'it writes values back into memory (' + d.n + ' places)');
     case 'compare':
-      return pick('値を比べている（' + d.n + ' か所）— しきい値の判定がありそう',
+      return pick('値を比較している（' + d.n + ' か所）— しきい値判定の可能性がある',
         'it compares values (' + d.n + ' places)');
     case 'popular':
-      return pick('あちこちから呼ばれている（' + d.n + ' か所）— アプリの本筋に近い',
+      return pick('多数の箇所から呼ばれている（' + d.n + ' か所）— 中核処理に近い',
         'it is called from ' + d.n + ' places — close to the main flow');
     case 'size-penalty': {
       const n = safeCountText(d.n);
@@ -1018,8 +1018,7 @@ export function reasonText(r) {
       const proof = d.where === 'string'
         ? pick('参照している文字列「' + trim(d.text, 24) + '」', 'the text it references, “' + trim(d.text, 24) + '”')
         : pick('名前', 'its name');
-      return pick(proof + 'から、これはアプリ本体ではなく ' + who + '（組み込んだ SDK）のものです。' +
-        'ゲームの数値の答えにはなりません',
+      return pick(proof + 'から、これはアプリ本体ではなく ' + who + '（組み込み SDK）由来です。アプリ固有の数値の答えにはなりません',
       proof + ' shows this belongs to ' + who + ', a bundled SDK — not to the game itself');
     }
     case 'crypto-const': {
@@ -1053,13 +1052,13 @@ export function factText(f) {
       return pick('命令が ' + n + ' 個ある', n + ' instructions');
     }
     case 'calls':
-      return pick('ほかの処理を ' + (d.n ?? 0) + ' 回呼んでいる（うち名前が分かるのは ' + (d.named ?? 0) + ' 回）',
+      return pick('ほかの処理を ' + (d.n ?? 0) + ' 回呼んでいます（うち名前が分かるのは ' + (d.named ?? 0) + ' 回）',
         'calls other routines ' + (d.n ?? 0) + ' times (' + (d.named ?? 0) + ' of them have names)');
     case 'call-named':
       return pick('「' + trim(shortName(d.name || ''), 40) + '」を呼んでいる', 'calls “' + trim(shortName(d.name || ''), 40) + '”');
     case 'selector':
       return d.selector
-        ? pick('「' + trim(d.selector, 40) + '」というメソッドを呼んでいる', 'sends the message “' + trim(d.selector, 40) + '”')
+        ? pick('「' + trim(d.selector, 40) + '」というメソッドを呼んでいます', 'sends the message “' + trim(d.selector, 40) + '”')
         : pick('メソッドを呼んでいる', 'sends a message');
     case 'string-ref': {
       const at = hex(d.addr);
@@ -1067,20 +1066,20 @@ export function factText(f) {
         'references the text “' + trim(d.text, 32) + '”' + (at ? ' at ' + at : ''));
     }
     case 'loops':
-      return pick('前へ戻る分岐が ' + (d.n ?? 0) + ' か所ある（＝繰り返し）', (d.n ?? 0) + ' backward branches — loops');
+      return pick('後方分岐が ' + (d.n ?? 0) + ' か所あります（ループの可能性）', (d.n ?? 0) + ' backward branches — loops');
     case 'conditionals':
       return pick('条件分岐が ' + (d.n ?? 0) + ' か所ある', (d.n ?? 0) + ' conditional branches');
     case 'memory':
-      return pick('メモリの読み出し ' + (d.loads ?? 0) + ' 回、書き込み ' + (d.stores ?? 0) + ' 回',
+      return pick('メモリの読み出しが ' + (d.loads ?? 0) + ' 回、書き込みが ' + (d.stores ?? 0) + ' 回あります',
         (d.loads ?? 0) + ' loads and ' + (d.stores ?? 0) + ' stores');
     case 'returns-value':
-      return pick('関数の終わりで返り値を用意している（＝呼び出し元へ結果を返している）',
+      return pick('関数の終了前に戻り値レジスタを設定しています（呼び出し元へ値を返している可能性があります）',
         'prepares a return value before exiting');
     case 'arguments': {
       const regs = Array.isArray(d.regs) ? d.regs : [];
       const labels = regs.map((n) => pick((Number(n) + 1) + '番目の入力', 'input ' + (Number(n) + 1)));
       return pick('呼び出し元から ' + regs.length + ' 個の入力' +
-        (labels.length ? '（' + labels.join('、') + '）' : '') + 'を受け取って使っている',
+        (labels.length ? '（' + labels.join('、') + '）' : '') + 'を受け取って使用しています',
       'receives ' + regs.length + ' input(s)' + (labels.length ? ' (' + labels.join(', ') + ')' : '') + ' from the caller');
     }
     case 'numeric': {
@@ -1112,12 +1111,12 @@ export function factText(f) {
       return pick(subject + 'を ' + target + ' と比べている', 'compares ' + subject + ' with ' + target);
     }
     case 'callers':
-      return pick('この関数を呼んでいる場所が ' + (d.n ?? 0) + ' か所ある', 'called from ' + (d.n ?? 0) + ' places');
+      return pick('この関数を呼んでいる箇所が ' + (d.n ?? 0) + ' か所あります', 'called from ' + (d.n ?? 0) + ' places');
     case 'no-callers':
-      return pick('この関数を呼んでいる場所は、このセクションの中には見つからなかった',
+      return pick('この関数を呼んでいる箇所は、このセクション内には見つかりませんでした',
         'nothing in this section calls it');
     case 'indirect-calls':
-      return pick('行き先が実行時に決まる呼び出しが ' + (d.n ?? 0) + ' か所ある',
+      return pick('行き先が実行時に決まる呼び出しが ' + (d.n ?? 0) + ' か所あります',
         (d.n ?? 0) + ' calls whose target is decided at run time');
     default:
       return '';
@@ -1160,22 +1159,22 @@ export function inferenceText(i) {
   switch (i.code) {
     case 'purpose-feature':
       return pick('この関数は ' + (d.features || []).map(featureLabel).filter(Boolean).join('と') +
-        ' に関わる処理をしている可能性が高い',
+        ' に関わる処理を行っている可能性が高いです',
       'this function is probably involved in ' + (d.features || []).map(featureLabel).filter(Boolean).join(' and '));
     case 'purpose-selector':
       return pick('呼んでいるメソッド名（' + (d.selectors || []).slice(0, 3).join('、') +
-        '）から見て、その担当らしい',
+        '）から見て、その担当と推測されます',
       'the method names it sends (' + (d.selectors || []).slice(0, 3).join(', ') + ') suggest what it is for');
     case 'value-holder': {
       const where = plainPlaceName(d.field, d.base, d.disp);
-      return pick(where + ' が、この関数が扱っている値そのものである可能性が高い',
+      return pick(where + ' が、この関数で扱われている値そのものである可能性が高いです',
         where + ' is probably the value this function works on');
     }
     case 'threshold-check':
-      return pick('決まった数と比べて処理を分けているので、上限や条件の判定が入っていそう',
+      return pick('定数との比較で処理を分岐しているため、上限や条件の判定が含まれる可能性があります',
         'it compares against fixed numbers, so there is probably a limit or condition check');
     case 'goal-related':
-      return pick('探している「' + (d.label || '') + '」に関係している可能性がある',
+      return pick('探している「' + (d.label || '') + '」に関係している可能性があります',
         'this may be related to “' + (d.label || '') + '”');
     default:
       return '';
@@ -1451,9 +1450,9 @@ export function flowPlaceName(loc, slotName) {
   switch (loc.kind) {
     case 'stack':
       return slotName
-        ? pick('この関数の中の一時的な入れもの（' + slotName + '）',
+        ? pick('この関数内の一時的な格納先（' + slotName + '）',
           'a local slot in this routine (' + slotName + ')')
-        : pick('この関数の中の一時的な入れもの', 'a local slot in this routine');
+        : pick('この関数内の一時的な格納先', 'a local slot in this routine');
     case 'field':
       return pick('オブジェクトの ' + offsetText(loc.disp) + ' にある値',
         'the value at ' + offsetText(loc.disp) + ' of the object');
@@ -1656,7 +1655,7 @@ export function shapeText(shape) {
 /** 「気づいたこと」の見出し。 */
 export function findingTitle(id) {
   switch (id) {
-    case 'endpoint': return pick('通信先（サーバーの住所）', 'Server endpoints');
+    case 'endpoint': return pick('通信先（サーバーアドレス）', 'Server endpoints');
     case 'anticheat': return pick('解析・改造の検知らしきもの', 'Anti-tamper checks');
     case 'crypto': return pick('暗号やハッシュの計算', 'Cryptography');
     case 'ads': return pick('広告の部品', 'Advertising SDKs');
@@ -1671,7 +1670,7 @@ export function findingTitle(id) {
 export function findingWhy(id) {
   switch (id) {
     case 'endpoint':
-      return pick('アプリが外へ何を送っているかは、ここから辿るのがいちばん早いです。',
+      return pick('アプリが外部へ何を送信しているかは、ここからたどるのが最も効率的です。',
         'The quickest way to see what the app sends out.');
     case 'anticheat':
       return pick('改造や解析を見つけて止める処理かもしれません。' +
@@ -1740,36 +1739,36 @@ export function autoStepText(s) {
   switch (s.code) {
     case 'open-pinned':
       return pick('「' + d.label + '」は ' + d.className + ' の ' + d.field + ' で確定しています。' +
-        (d.addr ? hex(d.addr) + ' がそれを書き換えている場所なので、まずそこを開く'
-          : 'まずその値を開いて、書き換えている場所を確かめる'),
+        (d.addr ? hex(d.addr) + ' が値を書き換えている箇所なので、まずそこを開いてください'
+          : 'まずその値を開き、書き換えている箇所を確認してください'),
       '“' + d.label + '” resolved to ' + d.className + '.' + d.field +
         (d.addr ? ' — open ' + hex(d.addr) + ', the place that writes it' : ''));
     case 'decide-ambiguous':
       return pick('「' + d.label + '」は ' + d.a + (d.b ? ' と ' + d.b : '') +
-        ' のどちらかまで絞れています。両方を開いて、実際に読み書きしている場所を見比べる',
+        ' のどちらかまで絞り込めています。両方を開いて、実際に読み書きしている場所を見比べてください。',
       '“' + d.label + '” narrowed to ' + d.a + (d.b ? ' or ' + d.b : '') + ' — compare where each is used');
     case 'open-update':
-      return pick('値を書き換えている場所（' + hex(d.addr) + (d.name ? ' / ' + trim(shortName(d.name), 32) : '') +
-        '）を開いて、何を増減させているか確かめる',
+      return pick('値を書き換えている箇所（' + hex(d.addr) + (d.name ? ' / ' + trim(shortName(d.name), 32) : '') +
+        '）を開き、何を増減させているか確認してください',
       'open the place that changes a value (' + hex(d.addr) + ') and see what it changes');
     case 'open-goal':
-      return pick('「' + d.label + '」の最有力候補を開いて、根拠を確かめる',
+      return pick('「' + d.label + '」の最有力候補を開き、根拠を確認してください',
         'open the strongest candidate for “' + d.label + '” and check the evidence');
     case 'check-endpoint':
-      return pick('通信先を見て、アプリが何を送受信しているか確かめる',
+      return pick('通信先を確認し、アプリが何を送受信しているか調べてください',
         'look at the endpoints to see what the app talks to');
     case 'check-anticheat':
-      return pick('改造検知らしき処理を見て、何を条件にしているか確かめる',
+      return pick('改ざん検知と思われる処理を開き、判定条件を確認してください',
         'look at the tamper checks and see what they test');
     case 'nothing-found':
       return pick('手がかりが見つかりませんでした。文字列が暗号化・難読化されているか、' +
         '処理が別のファイルにある可能性があります。',
       'Nothing was found — the text may be obfuscated, or the logic may live in another file.');
     case 'other-binary':
-      return pick('このアプリは別のファイルに本体があるようなので、そちらも開いてみる',
+      return pick('本体が別のファイルにある可能性が高いため、そちらも開いて確認してください',
         'the real logic may live in another binary — try opening that too');
     case 'verify-runtime':
-      return pick('最後は実際に動かして、狙った値が変わるかどうかを確かめる',
+      return pick('最後に実機やエミュレータで動作させ、狙った値が変わるか確認してください',
         'finally, run the app and check whether the value really changes');
     default: return '';
   }
@@ -1793,7 +1792,7 @@ export function verdictText(v) {
 export function verdictLead(v) {
   switch (v) {
     case 'confirmed':
-      return pick('逆アセンブルまで降りて確かめました。これで間違いありません。',
+      return pick('逆アセンブルレベルまで確認しました。実行時の動作・値は動的検証での確認が必要です。',
         'Checked all the way down to the instructions — this is it.');
     case 'likely':
       return pick('根拠はそろっていますが、命令での裏取りが 1 つ足りません。',
@@ -1845,7 +1844,7 @@ export function missingText(code) {
       return pick('物理オフセットを確定できる根拠がまだありません',
         'no confirmed physical offset is available yet');
     case 'verification-budget':
-      return pick('検証予算の上限に達したため、一部候補の深掘り検証を打ち切りました',
+      return pick('検証の上限に達したため、一部候補の詳細検証を打ち切りました',
         'verification budget was exhausted before all contenders could be checked');
     case 'need-separation':
       return pick('2 番目の候補との差が小さく、どちらとも言えません',
@@ -1920,34 +1919,32 @@ export function proofText(item) {
 
     /* 逆アセンブルで確かめたもの — ここが確定の決め手 */
     case 'getter-verified':
-      return pick('-[' + d.className + ' ' + d.sel + '] を実際に逆アセンブルしたところ、' +
-        '本当にこの位置（' + hexOffset(d.offset) + '）を読んで返していた' +
-        (d.exclusive ? '（ほかの位置は触っていない）' : ''),
+      return pick('-[' + d.className + ' ' + d.sel + '] を逆アセンブルした結果、実際にこの位置（' + hexOffset(d.offset) + '）を読み出して返していました' +
+        (d.exclusive ? '（ほかの位置は参照していません）' : ''),
       '-[' + d.className + ' ' + d.sel + '] really does read offset ' + hexOffset(d.offset));
     case 'setter-verified':
-      return pick('-[' + d.className + ' ' + d.sel + '] を逆アセンブルしたところ、' +
-        '本当にこの位置（' + hexOffset(d.offset) + '）へ' +
-        (d.fromArgument ? '引数の値を' : '') + '書き込んでいた',
+      return pick('-[' + d.className + ' ' + d.sel + '] を逆アセンブルした結果、実際にこの位置（' + hexOffset(d.offset) + '）へ' +
+        (d.fromArgument ? '引数の値を' : '') + '書き込んでいました',
       '-[' + d.className + ' ' + d.sel + '] really does write offset ' + hexOffset(d.offset));
     case 'access-proven':
-      return pick((d.className ? d.className + ' の' : '') + 'このフィールドへの読み書きを命令・証明付きで確認した',
+      return pick((d.className ? d.className + ' の' : '') + 'このフィールドへの読み書きを命令および根拠付きで確認しました',
         'Verified instruction-level access to this field with provenance');
     case 'access-verified':
       if (d.source === 'cxx') return pick(
-        d.className + ' のこのメンバーへの読み書きを、復元済みの命令情報で確認した',
+        d.className + ' のこのメンバーへの読み書きを、復元済みの命令情報で確認しました',
         'Recovered instructions access this member of ' + d.className);
       return pick(d.className + ' 自身のメソッド（' + d.sel + '）が、この位置を' +
         [d.loads ? d.loads + ' 回読み' : '', d.stores ? d.stores + ' 回書いて' : '']
-          .filter(Boolean).join('、') + 'いるのを命令で確認した',
+          .filter(Boolean).join('、') + 'いることを命令で確認しました',
       d.className + '’s own method ' + d.sel + ' really touches this offset');
     case 'rmw-verified':
-      return pick('この値を読んで、計算して、同じ場所へ書き戻している命令が実在する' +
+      return pick('この値を読んで計算し、同じ場所へ書き戻している命令が確認されました' +
         (d.address != null ? '（' + hex(d.address) + '）' : ''),
       'a real read–modify–write of this value exists' +
         (d.address != null ? ' at ' + hex(d.address) : ''));
     case 'guard-verified':
       return pick('この値を定数' + (d.value != null ? '（' + d.value + '）' : '') +
-        'と比べて分岐している場所がある — しきい値の判定',
+        'と比較して分岐している箇所がある（しきい値判定）',
       'this value is compared against a constant and branched on');
 
     /* 型・大きさ */
@@ -1974,10 +1971,10 @@ export function proofText(item) {
 
     /* まわり */
     case 'class-category':
-      return pick('持ち主の ' + d.className + ' が、この目的を担当する部品に分類されている',
+      return pick('所有クラス ' + d.className + ' が、この目的に対応するコンポーネントに分類されている',
         d.className + ' is grouped into the part that handles this');
     case 'class-name':
-      return pick('持ち主のクラス名「' + trim(d.className, 32) + '」が、探している言葉を含む',
+      return pick('所有クラス名「' + trim(d.className, 32) + '」が検索語を含んでいる',
         'the owning class name matches');
     case 'sibling-fields':
       return pick('同じ ' + d.className + ' の中に、関係する値が ' + d.n + ' 個そろっている',
@@ -1986,14 +1983,14 @@ export function proofText(item) {
       return pick('このクラスのメソッドが、目的に関係する文言を ' + d.n + ' 本参照している',
         'this class references ' + d.n + ' matching strings');
     case 'third-party-class':
-      return pick('このクラスは、アプリが組み込んだ ' + (d.vendor || '外部') +
-        ' の SDK のもの — ゲーム自身の値ではない',
+      return pick('このクラスはアプリが組み込んだ ' + (d.vendor || '外部') +
+        ' の SDK 由来であり、アプリ固有の値ではない',
       'this class belongs to the bundled ' + (d.vendor || 'third-party') +
         ' SDK, not to the game itself');
     case 'library-prefix-class':
       return pick('同じ 2〜4 文字で始まるクラスが' +
         (d.classes ? ' ' + d.classes + ' 個' : 'いくつも') +
-        'ある — 組み込んだライブラリのものらしい',
+        '存在し、外部ライブラリの可能性がある',
       (d.classes ? d.classes + ' classes' : 'many classes') +
         ' share this short uppercase prefix — it looks like a bundled library');
     case 'selector-match':
@@ -2006,10 +2003,10 @@ export function proofText(item) {
     case 'compare-observed':
       return pick('定数と比べられている', 'it is compared against a constant');
     case 'written-in-class':
-      return pick('持ち主のクラス自身が、この値に ' + d.n + ' 回書き込んでいる',
+      return pick('所有クラス自身がこの値へ ' + d.n + ' 回書き込んでいる',
         'the owning class writes it ' + d.n + ' times');
     case 'usage-balanced':
-      return pick('読み書きの両方があり、持ち回っている値として自然',
+      return pick('読み書きの両方があり、保持される状態値として自然',
         'both reads and writes exist');
     case 'usage-none':
       return pick('この位置を読み書きしている命令が 1 つも見つからない',
@@ -2021,7 +2018,7 @@ export function proofText(item) {
         (d.address != null ? '（' + hex(d.address) + '）' : ''),
       'a real read–modify–write of this location exists');
     case 'loc-arith':
-      return pick('書き戻す前に計算をはさんでいる — 値の増減そのもの',
+      return pick('書き戻す前に演算を挟んでおり、値の増減処理そのものを示す',
         'arithmetic happens before the write-back');
     case 'loc-guard':
       return pick('同じ処理の中で、定数' + (d.value != null ? '（' + d.value + '）' : '') +
@@ -2037,7 +2034,7 @@ export function proofText(item) {
       return pick('大きさが ' + d.size + ' バイトで、数を入れる値として自然',
         'the size is ' + d.size + ' bytes, natural for a number');
     case 'loc-not-stack':
-      return pick('スタックの一時置き場ではなく、オブジェクトが持ち続けている場所',
+      return pick('スタックの一時領域ではなく、オブジェクト上に保持され続ける領域',
         'not a stack temporary — a value the object keeps');
 
     /* ふるまいから値を名指しするとき（名前も文言も残っていないアプリ） */
@@ -2053,26 +2050,24 @@ export function proofText(item) {
       'decreased in ' + (d.decreases || 0) + ' places by other objects and increased in ' +
         (d.increases || 0) + (d.clamped ? ', and held at zero' : ''));
     case 'loc-self-resource':
-      return pick('同じオブジェクトの中だけで ' + (d.decreases || 0) + ' か所減り、' +
-        (d.increases || 0) + ' か所増える — 誰かに減らされる値ではない',
+      return pick('同一オブジェクト内のみで ' + (d.decreases || 0) + ' か所減少し、' +
+        (d.increases || 0) + ' か所増加している（外部から減らされる値ではない）',
       'goes down in ' + (d.decreases || 0) + ' places and up in ' + (d.increases || 0) +
         ', always within its own object');
     case 'loc-container-head':
-      return pick('前寄りの位置で、しかも小さな入れ物の中にしか出てこない — ' +
-        'C++ の容器の要素数や参照カウンタである可能性が高い',
+      return pick('先頭寄りのオフセットで、かつ小さな構造体内でのみ出現する（C++ コンテナの要素数や参照カウンタの可能性が高い）',
       'a low offset that only ever appears in small objects — likely a C++ container header');
     case 'loc-role-conflict':
-      return pick('同じ場所が「減らされる側」とも「減らす量の側」とも読めてしまう — ' +
-        'どちらか一方だとは言えない',
+      return pick('同じ領域が「減らされる側」と「減らす量の側」のどちらにも解釈でき、一意には判定できない',
       'this same location reads both as the value being drained and as the amount doing ' +
         'the draining — neither role can be claimed');
 
     /* 形から立てた候補を、命令まで降りて確かめたもの */
     case 'loc-drain-verified': {
       const fromPos = d.from && d.from.disp != null ? plainOffset(d.from.disp) : '';
-      return pick('実際に開いて確かめた: 別のオブジェクトの値' +
+      return pick('逆アセンブルで確認済み: 別オブジェクトの値' +
         (fromPos ? '（' + fromPos + '）' : '') +
-        'ぶん、この場所を増減し、同じ場所へ書き戻している' +
+        'のぶんだけこの領域を増減し、同じ場所へ書き戻している' +
         (d.n > 1 ? '（同じ形が ' + d.n + ' 個の処理にある）' : ''),
       'checked in the instructions: another object’s field' +
         (fromPos ? ' (' + fromPos + ')' : '') +
@@ -2080,31 +2075,28 @@ export function proofText(item) {
         (d.n > 1 ? ', in ' + d.n + ' separate routines' : ''));
     }
     case 'loc-amount-verified':
-      return pick('実際に開いて確かめた: この場所の値が、ほかの値を減らす量として使われている' +
+      return pick('逆アセンブルで確認済み: この領域の値が、他の値を減らす量として使用されている' +
         (d.address != null ? '（' + hex(d.address) + '）' : ''),
       'checked in the instructions: this value is used as the amount subtracted elsewhere');
     case 'loc-clamp-verified':
-      return pick('実際に開いて確かめた: 書き戻す前に下限で止めている' +
-        (d.address != null ? '（' + hex(d.address) + '）' : '') + ' — 残量として扱われている',
+      return pick('逆アセンブルで確認済み: 書き戻す前に下限でクランプしている' +
+        (d.address != null ? '（' + hex(d.address) + '）' : '') + '（残量として扱われている）',
       'checked in the instructions: the value is held at its floor before being written back');
     case 'loc-capped-by-field': {
       const capPos = plainOffset(d.cap);
-      return pick('実際に開いて確かめた: 上限が別の値（同じオブジェクトの' +
-        (capPos ? ' ' + capPos : '別項目') + '）で決まっている — 「今の値」と「上限」の組になっている。' +
-        '所持金やスコアはこの形を持たない',
+      return pick('逆アセンブルで確認済み: 上限が別の値（同一オブジェクトの' +
+        (capPos ? ' ' + capPos : '別項目') + '）で決まっている（「現在値」と「上限値」の組）',
       'checked in the instructions: the ceiling comes from another field' +
         (capPos ? ' (' + capPos + ')' : '') +
         ' — a current/maximum pair, which money and score never have');
     }
     case 'loc-counter-verified':
-      return pick('開いて確かめた ' + (d.n || 0) + ' か所のうち ' + (d.byOne || 0) +
-        ' か所が 1 ずつの増減で、よそから来た量は 1 度も無かった — ' +
-        '数える物（残り回数・フレーム数）であって、増やしたい値ではない',
+      return pick('確認した ' + (d.n || 0) + ' か所のうち ' + (d.byOne || 0) +
+        ' か所が 1 ずつの増減で、外部由来の量はなかった（回数・フレーム数などのカウンタの可能性が高い）',
       (d.byOne || 0) + ' of ' + (d.n || 0) + ' checked places move by exactly 1, and none ' +
         'takes its amount from elsewhere — a counter, not a quantity');
     case 'loc-unverified':
-      return pick('形からは出たが、' + (d.tried || 0) + ' 個の処理を開いても、' +
-        'この場所を書き換えている命令が見つからなかった',
+      return pick('構造からは候補に挙がりましたが、' + (d.tried || 0) + ' 個の処理を確認してもこの領域を書き換える命令は見つかりませんでした',
       'the shape suggested it, but opening ' + (d.tried || 0) +
         ' routines found nothing that writes it');
 
@@ -2165,7 +2157,7 @@ export function proofText(item) {
     case 'fn-shape-site': {
       const off = d.offset != null ? hexOffset(d.offset) : '';
       return pick(
-        (off ? 'オフセット ' + off + ' の' : '') + '目的に合う値更新の形（形状サイト）を含む処理である',
+        (off ? 'オフセット ' + off + ' の' : '') + '目的に合致する値更新パターンを含む処理である',
         'contains a value-update shape site matching the goal' + (off ? ' at ' + off : ''));
     }
     case 'fn-field-rmw': {
@@ -2203,7 +2195,7 @@ export function proofText(item) {
         'it does ' + n + ' multiplications or divisions');
     }
     case 'fn-called-often':
-      return pick('あちこちから呼ばれている', 'it is called from many places');
+      return pick('多数の箇所から呼ばれている', 'it is called from many places');
     case 'fn-too-large':
       return pick('大きすぎて、目的の計算そのものとは考えにくい',
         'it is too large to be the calculation itself');
@@ -2316,7 +2308,7 @@ export function actionPhrase(action, amount) {
       return n ? pick(n + ' にする', 'set to ' + n) : pick('別の値に入れ替える', 'replace');
     case 'get': return pick('読み出して返す', 'read it and return it');
     case 'clear': return pick('0 に戻す', 'reset to zero');
-    case 'flag': return pick('印を立て下げする', 'set or clear a flag');
+    case 'flag': return pick('フラグを設定・解除', 'set or clear a flag');
     case 'swap': return pick('条件によって入れ替える', 'swap depending on a condition');
     case 'check': return pick('しきい値と比べて判定する', 'compare against a threshold');
     case 'save': return pick('端末に保存する', 'save to the device');
@@ -2544,86 +2536,78 @@ export function roleProofText(item) {
        */
       return pick(
         '開発者が書き残した計算式と、命令から復元した計算式が、' + (d.distinct || 0) +
-        ' 種類の数まで一致した' +
+        ' 種類の数まで一致しました' +
         (d.texts && d.texts.length ? '（例:「' + trim(d.texts[0], 40) + '」）' : '') +
-        '。文言は開発者の書いたもの、式は命令から戻したもので、出どころがまったく違う',
+        '。文言と命令列という独立した情報源が一致しています。',
         'the formula written by the developer and the formula recovered from the instructions ' +
         'agree on ' + (d.distinct || 0) + ' distinct numbers');
     case 'role-chain-verified':
-      return pick('1 本の値を ' + (d.steps || 0) + ' 段にわたって作り変えている連なりを、' +
-        'すべて計算式まで復元できた',
+      return pick('1 本の値を ' + (d.steps || 0) + ' 段にわたって加工する連鎖を、すべて計算式まで復元できました。',
       'a single value is transformed ' + (d.steps || 0) + ' times, and every step was recovered as an expression');
     case 'role-step-labelled':
-      return pick('作り変えの ' + (d.n || 0) + ' か所で、その直前に開発者が書いた文言を' +
-        '組み立てている' + (d.texts && d.texts.length ? '（例:「' + trim(d.texts[0], 28) + '」）' : ''),
+      return pick(`加工の ${(d.n || 0)} か所で、その直前に開発者が書いた文言を組み立てています${(d.texts && d.texts.length ? '（例:「' + trim(d.texts[0], 28) + '」）' : '')}。`,
       (d.n || 0) + ' of the steps build a developer-written message right before running');
     case 'role-verb-rmw':
-      return pick('この値を読んで、計算して、同じ場所へ書き戻している命令が実在する' +
-        (d.address != null ? '（' + hex(d.address) + '）' : '') + ' — 加工しているのはここ',
+      return pick('この値を読み、計算して同じ場所へ書き戻す命令が実在します' +
+        (d.address != null ? '（' + hex(d.address) + '）' : '') + '。ここが値を変更する箇所です。',
       'a real read–modify–write exists' + (d.address != null ? ' at ' + hex(d.address) : ''));
     case 'role-verb-imm':
-      return pick('増減の量が命令に直接書かれている（' + (d.imm != null ? d.imm.toString() : '?') + '）ので、' +
-        'どれだけ変わるかまで読み取れる',
+      return pick('増減量が命令に直接記述されている（' + (d.imm != null ? d.imm.toString() : '?') + '）ため、変化量まで読み取れます。',
       'the amount is written straight into the instruction (' + (d.imm != null ? d.imm.toString() : '?') + ')');
     case 'role-verb-api': {
       const apiLabel = apiShort(d.api);
       return apiLabel
-        ? pick(apiLabel + 'にあたる処理を実際に呼んでいる',
+        ? pick(apiLabel + ' にあたる処理を実際に呼び出しています。',
           'it really calls something that does: ' + apiLabel)
         : pick('外部の処理を実際に呼んでいる', 'it really calls an external routine');
     }
     case 'role-verb-shape':
-      return pick('命令の形（比べて分岐する・値を移す）が、この動作と合っている',
+      return pick('命令の形（比較・分岐・値転送）が、この動作と一致しています。',
         'the instruction shape fits this action');
     case 'role-verb-selector':
       return pick(d.kind === 'read'
-        ? 'Objective-C のメソッド名「' + trim(d.selector, 36) + '」が、この値を読む getter であることを示している'
-        : 'Objective-C のメソッド名「' + trim(d.selector, 36) + '」が、この値へ書く setter であることを示している',
+        ? 'Objective-C のメソッド名「' + trim(d.selector, 36) + '」が、この値を読む getter であることを示しています。'
+        : 'Objective-C のメソッド名「' + trim(d.selector, 36) + '」が、この値へ書き込む setter であることを示しています。',
       d.kind === 'read'
         ? 'the Objective-C selector “' + trim(d.selector, 36) + '” declares a getter for this value'
         : 'the Objective-C selector “' + trim(d.selector, 36) + '” declares a setter for this value');
     case 'role-accessor-metadata':
-      return pick('Objective-C のクラス表で「' + trim(d.selector, 36) + '」が「' +
-        trim(d.field, 32) + '」のアクセサとして宣言されている' +
-        (d.className ? '（' + trim(d.className, 30) + '）' : ''),
+      return pick(`Objective-C のクラス表で「${trim(d.selector, 36)}」が「${trim(d.field, 32)}」のアクセサとして宣言されています${(d.className ? '（' + trim(d.className, 30) + '）' : '')}。`,
       'Objective-C metadata declares “' + trim(d.selector, 36) + '” as an accessor for “' +
         trim(d.field, 32) + '”' + (d.className ? ' on ' + trim(d.className, 30) : ''));
     case 'role-verb-accessor':
       return pick(d.kind === 'read'
-        ? 'この値を読んで、そのまま返している命令が実在する' +
-          (d.address != null ? '（' + hex(d.address) + '）' : '')
-        : '渡された値を、この場所へそのまま入れている命令が実在する' +
-          (d.address != null ? '（' + hex(d.address) + '）' : ''),
+        ? `この値を読んでそのまま返す命令が実在します${(d.address != null ? '（' + hex(d.address) + '）' : '')}。`
+        : `渡された値をこの場所へそのまま書き込む命令が実在します${(d.address != null ? '（' + hex(d.address) + '）' : '')}。`,
       d.kind === 'read'
         ? 'a real load of this value is returned as-is'
         : 'a real store puts the argument straight into this place');
     case 'role-accessor-match':
       return pick('Objective-C のメソッド名「' + trim(d.selector, 36) + '」が示す対象と、' +
-        '実際に読み書きしている self の「' + trim(d.field, 32) + '」が一致している',
+        '実際に読み書きしている self の「' + trim(d.field, 32) + '」が一致しています。',
       'the Objective-C selector “' + trim(d.selector, 36) + '” names the same self field that the instructions access');
     case 'role-verb-none':
-      return pick('値を読んで書き戻している場所が見つからないので、' +
-        '「何かを加工する処理」とは言えない',
+      return pick('値を読んで書き戻す箇所が見つからないため、値を加工する処理とは言えません。',
       'no read–modify–write was found, so this is not a routine that changes a value');
     case 'field-name-exact-spelling':
-      return pick('打ち込まれた名前と、この値の名前が綴りまで完全に一致している（' +
-        trim(d.name, 40) + '）',
+      return pick('入力された名前と、この値の名前が綴りまで完全に一致しています（' +
+        trim(d.name, 40) + '）。',
       'the name you typed matches this field’s exact spelling (' + trim(d.name, 40) + ')');
     case 'field-name-exact-normalized':
-      return pick('打ち込まれた名前と、この値の名前が正規化後に完全一致している（' +
-        trim(d.name, 40) + '）',
+      return pick('入力された名前と、この値の名前が正規化後に完全に一致しています（' +
+        trim(d.name, 40) + '）。',
       'the name you typed matches this field’s normalized name (' + trim(d.name, 40) + ')');
     case 'field-name-asked':
-      return pick('打ち込まれた名前と、この値の名前が、そっくりそのまま同じ（' +
-        trim(d.name, 40) + '）',
+      return pick('入力された名前と、この値の名前が完全に一致しています（' +
+        trim(d.name, 40) + '）。',
       'the name you typed is exactly this field’s name (' + trim(d.name, 40) + ')');
     case 'field-name-contains':
-      return pick('打ち込まれた言葉が、この値の名前にそのままの並びで入っている（' +
-        trim(d.name, 40) + '）',
+      return pick('入力された語句が、この値の名前にそのままの並びで含まれています（' +
+        trim(d.name, 40) + '）。',
       'what you typed appears verbatim in this field’s name (' + trim(d.name, 40) + ')');
     case 'field-name-words':
-      return pick('打ち込まれた複数の言葉が、すべてこの値の名前に入っている（' +
-        trim(d.name, 40) + '）',
+      return pick('入力された複数の語句が、すべてこの値の名前に含まれています（' +
+        trim(d.name, 40) + '）。',
       'all words you typed are present in this field’s name (' + trim(d.name, 40) + ')');
     case 'role-subject-field': {
       const isRead = d.kind === 'read';
@@ -2632,35 +2616,33 @@ export function roleProofText(item) {
       (isRead ? 'the field it reads is called “' : 'the field it writes is called “') + trim(d.name, 32) + '”, which contains “' + trim(d.term, 16) + '”');
     }
     case 'role-subject-prop':
-      return pick('宣言されたプロパティの名前も一致している', 'the declared property name matches too');
+      return pick('宣言されたプロパティ名も一致しています。', 'the declared property name matches too');
     case 'role-subject-unnamed':
-      return pick('触っている値の名前がバイナリに残っていない（場所までは分かる）',
+      return pick('アクセスしている値の名前がバイナリに残っていません（位置は特定済みです）。',
         'the value it touches has no name left in the binary');
     case 'role-topic-name':
-      return pick('関数の名前「' + trim(shortName(d.text), 40) + '」そのものが、この機能を指している',
+      return pick('関数名「' + trim(shortName(d.text), 40) + '」そのものが、この機能を指しています。',
         'the function name “' + trim(shortName(d.text), 40) + '” itself points at this feature');
     case 'role-topic-selector':
-      return pick('メソッド名「' + trim(d.text, 32) + '」が、この機能を指している' +
-        '（メソッド名は人が付けたもの）',
+      return pick('メソッド名「' + trim(d.text, 32) + '」が、この機能を指しています（開発者が付けた名前）。',
       'the method name “' + trim(d.text, 32) + '” points at this feature');
     case 'role-topic-string':
-      return pick('この関数が「' + trim(d.text, 28) + '」という文言を実際に参照している',
+      return pick('この関数が「' + trim(d.text, 28) + '」という文字列を実際に参照しています。',
         'it really references the text “' + trim(d.text, 28) + '”');
     case 'role-topic-class':
-      return pick('持ち主のクラス名「' + trim(d.text, 28) + '」が、この機能の担当であることを示している',
+      return pick('所属クラス名「' + trim(d.text, 28) + '」が、この機能の担当であることを示しています。',
         'the owning class “' + trim(d.text, 28) + '” belongs to this feature');
     case 'role-topic-callee':
-      return pick('この機能の言葉を含む処理「' + trim(shortName(d.text), 28) + '」を呼んでいる',
+      return pick('この機能に関連する処理「' + trim(shortName(d.text), 28) + '」を呼び出しています。',
         'it calls “' + trim(shortName(d.text), 28) + '”, whose name matches this feature');
     case 'role-topic-caller':
-      return pick('この機能の言葉を含む処理「' + trim(shortName(d.text), 28) + '」から呼ばれている',
+      return pick('この機能に関連する処理「' + trim(shortName(d.text), 28) + '」から呼ばれています。',
         'it is called from “' + trim(shortName(d.text), 28) + '”, whose name matches this feature');
     case 'role-topic-agree':
-      return pick('別々の手がかり ' + (d.sources || 0) + ' 種類が、そろって同じ機能を指している' +
-        '（名前・文言・呼び出し関係は、互いに独立した材料）',
+      return pick('独立した ' + (d.sources || 0) + ' 種類の手がかり（名前・文字列・呼び出し関係）が、そろって同じ機能を指しています。',
       (d.sources || 0) + ' independent kinds of clue all point at the same feature');
     case 'role-topic-conflict':
-      return pick('別の機能を指す手がかりも同じくらいあり、この機能だと言い切れない',
+      return pick('別の機能を指す手がかりも同程度あり、この機能だとは断定できません。',
         'clues pointing at other features are just as strong');
     default:
       return proofText(item);
@@ -2671,27 +2653,21 @@ export function roleProofText(item) {
 export function roleMissingText(code) {
   switch (code) {
     case 'role-no-topic':
-      return pick('アプリのどの機能の話かを示す手がかり（文言・メソッド名・クラス名）が' +
-        'この関数にありません。何をしているかは言えても、何のためかが言えません',
+      return pick('どの機能に属するかを示す手がかり（文字列・メソッド名・クラス名）がこの関数にありません。処理内容は分かっても、用途までは断定できません。',
       'nothing says which part of the app this belongs to');
     case 'role-no-field-name':
-      return pick('触っている値の名前がバイナリに残っていません。' +
-        '場所（オブジェクトの何バイト目か）までは確かめましたが、その値の呼び名は分かりません',
+      return pick('アクセスしている値の名前がバイナリに残っていません。位置（オブジェクト先頭からのオフセット）は確認できましたが、名称は不明です。',
       'the value it touches has no name in the binary — only its offset is known');
     case 'role-not-disassembled':
-      return pick('一覧用の下見なので、まだ命令まで降りていません。' +
-        'この関数を開くと、命令で裏を取ったうえで言い直します',
+      return pick('一覧表示用の簡易解析のため、命令レベルまでは解析していません。関数を開くと命令まで確認して詳細に表示します。',
       'this is only a preview from the index — open the function to confirm at instruction level');
     case 'role-topic-unsettled':
-      return pick('アプリのどの機能かで、手がかりが割れています。' +
-        '大きな関数は文言をいくつも参照するので、こうなることがあります。' +
-        '呼び出し元をたどると、どちらの流れで使われているかが分かります',
+      return pick('機能の手がかりが複数に分かれています。大きな関数は多くの文字列を参照するため、呼び出し元をたどると用途を絞り込めます。',
       'the clues about which part of the app this belongs to are split');
     case 'role-no-clue':
-      return pick('手がかりが 1 つも見つかりませんでした', 'no clue at all was found');
+      return pick('手がかりが見つかりませんでした。', 'no clue at all was found');
     case 'role-no-formula':
-      return pick('計算の中身は式まで戻せましたが、それが何の計算かを裏付ける文言が' +
-        'この関数にありません。式は読めても、意味の裏取りができていません',
+      return pick('計算内容の式は復元できましたが、その意味を裏付ける文字列がありません。式は読めても用途は未確認です。',
       'the arithmetic was recovered, but nothing in the function says what it is for');
     default:
       return missingText(code);
@@ -3042,7 +3018,7 @@ export function patchImpactPreview(target) {
     /^ret/.test(mn);
   if (isRet) {
     return pick(
-      '返り値を固定すると、呼び出し元から常に成功または失敗（決まった値）として扱われます。',
+      '戻り値を固定すると、呼び出し元から常に成功または失敗（決まった値）として扱われます。',
       'Fixing the return value makes callers always treat it as a constant success/failure or number.');
   }
   const isWrite = kind === ROLE.MEMORY_WRITE ||

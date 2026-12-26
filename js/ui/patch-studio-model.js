@@ -105,10 +105,10 @@ export function patchQuickActions(insn, opts = {}) {
   }
   if (kind === 'return') out.push({ id: 'brk', group: 'debug', label: pick('ここで止める（brk #0）', 'Trap here (brk #0)'), detail: pick('通ったか確かめる印です。', 'A marker to see whether execution reaches here.'), text: 'brk #0' });
   if (availableBytes >= 8 && atFunctionStart) {
-    out.push({ id: 'always_true', group: 'return', label: pick('関数を常に true (1) で終わらせる', 'Function always returns true (1)'), detail: 'mov w0, #1; ret', text: 'mov w0, #1; ret', bytes: 8 });
-    out.push({ id: 'always_false', group: 'return', label: pick('関数を常に false (0) で終わらせる', 'Function always returns false (0)'), detail: 'mov w0, #0; ret', text: 'mov w0, #0; ret', bytes: 8 });
+    out.push({ id: 'always_true', group: 'return', label: pick('関数を常に true（1）で終了させる', 'Function always returns true (1)'), detail: 'mov w0, #1; ret', text: 'mov w0, #1; ret', bytes: 8 });
+    out.push({ id: 'always_false', group: 'return', label: pick('関数を常に false（0）で終了させる', 'Function always returns false (0)'), detail: 'mov w0, #0; ret', text: 'mov w0, #0; ret', bytes: 8 });
     out.push({ id: 'always_neg1', group: 'return', label: pick('関数を常に -1 で終わらせる', 'Function always returns -1'), detail: 'mov x0, #-1; ret', text: 'mov x0, #-1; ret', bytes: 8 });
-    out.push({ id: 'always_void', group: 'return', label: pick('関数をすぐ終わらせる（ret）', 'Return immediately (ret)'), detail: 'ret', text: 'ret' });
+    out.push({ id: 'always_void', group: 'return', label: pick('関数を即座に終了させる（ret）', 'Return immediately (ret)'), detail: 'ret', text: 'ret' });
   }
   void addr;
   return out;
@@ -135,7 +135,7 @@ export function buildPatchInput(mode, text, addr, opts = {}) {
     const bytes = parseHexBytes(compact);
     if (!bytes || !bytes.length) return { ok: false, error: pick('16 進のバイト列として読めません。', 'Not valid hex bytes.') };
     if (alignment > 1 && bytes.length % alignment !== 0) {
-      return { ok: false, error: pick(`${alignment} バイト単位（${alignment * 2} 桁の倍数）で入力してください。いま ${bytes.length} バイトです。`, `Enter a multiple of ${alignment} bytes (${alignment * 2} hex digits). You have ${bytes.length}.`) };
+      return { ok: false, error: pick(`${alignment} バイト単位（${alignment * 2} 桁の倍数）で入力してください。現在は ${bytes.length} バイトです。`, `Enter a multiple of ${alignment} bytes (${alignment * 2} hex digits). You have ${bytes.length}.`) };
     }
     const lines = [];
     for (let k = 0; k + 4 <= bytes.length; k += 4) {
@@ -207,16 +207,16 @@ export function planPatchPreview(opts = {}) {
     }
   }
   if (n > 1) {
-    warnings.push({ level: 'info', text: pick(`この場所から ${n} 命令（${safeBytes.length} バイト）を上書きします。下の「前」の列が消える命令です。`, `Overwrites ${n} instructions (${safeBytes.length} bytes) starting here. The "Before" column shows what is replaced.`) });
+    warnings.push({ level: 'info', text: pick(`この位置から ${n} 命令（${safeBytes.length} バイト）を上書きします。下の「前」の列が置き換え対象です。`, `Overwrites ${n} instructions (${safeBytes.length} bytes) starting here. The "Before" column shows what is replaced.`) });
   }
   if (safeBytes.length > availableBytes) {
-    warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終わりを ${safeBytes.length - availableBytes} バイト越えます。隣の関数まで壊れます。`, `Runs ${safeBytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
+    warnings.push({ level: 'danger', text: pick(`関数（またはセクション）の終端を ${safeBytes.length - availableBytes} バイト超えます。隣接する関数が破損します。`, `Runs ${safeBytes.length - availableBytes} bytes past the end of the function (or section) and corrupts the next one.`) });
   } else if (functionEnd != null && base + BigInt(safeBytes.length) === BigInt(functionEnd) && n > 1) {
     warnings.push({ level: 'info', text: pick('関数の最後の命令まで書き換えます。', 'Patches up to the last instruction of the function.') });
   }
   const removedPac = safeOriginals.slice(0, n).filter((o) => o && PAC_MNEMONICS.has(String(o.mnemonic || '').toLowerCase())).map((o) => o.mnemonic);
   if (removedPac.length) {
-    warnings.push({ level: 'warn', text: pick(`署名（PAC）の命令 ${removedPac.join(', ')} を消します。対になる命令も合わせないと arm64e では落ちます。`, `Removes pointer-authentication instruction(s) ${removedPac.join(', ')}. On arm64e the matching sign/auth pair must change too or the app will crash.`) });
+    warnings.push({ level: 'warn', text: pick(`ポインタ認証（PAC）命令 ${removedPac.join(', ')} を削除します。対になる命令も合わせないと arm64e ではクラッシュします。`, `Removes pointer-authentication instruction(s) ${removedPac.join(', ')}. On arm64e the matching sign/auth pair must change too or the app will crash.`) });
   }
   if (rows.length && rows.every((r) => r.unchanged)) {
     warnings.push({ level: 'info', text: pick('元の命令と同じバイトです（変化なし）。', 'Same bytes as the original (no change).') });

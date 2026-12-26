@@ -318,7 +318,7 @@ function returnNote(value) {
   const v = value.length <= MAX_EXPR ? value : null;
   return v
     ? note(`${v} を返して関数を終える`, `return ${v} and leave`)
-    : note('計算した値を返して関数を終える', 'return the computed value and leave');
+    : note('計算した値を返して関数を終了します。', 'return the computed value and leave');
 }
 
 function hasTopLevelBinaryOp(exprText) {
@@ -352,7 +352,7 @@ function selfOpNote(lhs, op, kJa, kEn = kJa) {
     case '+': return note(`${lhs} に ${kJa} を足す`, `add ${kEn} to ${lhs}`);
     case '-': return note(`${lhs} から ${kJa} を引く`, `subtract ${kEn} from ${lhs}`);
     case '*': return note(`${lhs} に ${kJa} を掛ける`, `multiply ${lhs} by ${kEn}`);
-    case '&': return note(`${lhs} を ${kJa} でマスクする（ビットを残す）`, `mask ${lhs} with ${kEn}`);
+    case '&': return note(`${lhs} を ${kJa} でマスクします（必要なビットを残します）。`, `mask ${lhs} with ${kEn}`);
     case '|': return note(`${lhs} に ${kJa} のビットを立てる`, `set the bits of ${kEn} in ${lhs}`);
     case '^': return note(`${lhs} と ${kJa} の排他的論理和をとる`, `xor ${lhs} with ${kEn}`);
     case '<<': return note(`${lhs} を ${kJa} ビット左へずらす`, `shift ${lhs} left by ${kEn}`);
@@ -364,7 +364,7 @@ function selfOpNote(lhs, op, kJa, kEn = kJa) {
 function assignNote(lhs, rhs) {
   const r = rhs.trim();
   const direct = /^\*\s*([A-Za-z_]\w*)$/.exec(r);
-  if (direct) return note(`${direct[1]} が指す場所から値を読み、${lhs} に入れる`, `read the value at ${direct[1]} into ${lhs}`);
+  if (direct) return note(`${direct[1]} が指す場所から値を読み込み、${lhs} に格納します。`, `read the value at ${direct[1]} into ${lhs}`);
   const mem = memAccess(r);
   if (mem) {
     const a = short(mem.addr);
@@ -373,8 +373,8 @@ function assignNote(lhs, rhs) {
       ? note(`${a} の場所から ${b.ja}読み、${lhs} に入れる`, `read ${b.en} at ${a} into ${lhs}`)
       : note(`メモリから ${b.ja}読み、${lhs} に入れる`, `read ${b.en} from memory into ${lhs}`);
   }
-  if (HEX_VIEW_RE.test(r)) return note(`${lhs} は同じレジスタの別の見え方（浮動小数点）`, `${lhs} is another view of the same register`);
-  if (VEC_CALL_RE.test(r) || VEC_VAR_RE.test(r)) return note(`ベクトル計算（複数の値をまとめて計算）の結果を ${lhs} に入れる`, `vector (multi-lane) result into ${lhs}`);
+  if (HEX_VIEW_RE.test(r)) return note(`${lhs} は同じレジスタの別表現（浮動小数点）です。`, `${lhs} is another view of the same register`);
+  if (VEC_CALL_RE.test(r) || VEC_VAR_RE.test(r)) return note(`ベクトル演算（複数の値をまとめて計算）の結果を ${lhs} に格納します。`, `vector (multi-lane) result into ${lhs}`);
   const callee = calleeOf(r);
   if (callee) return note(`${callee} を呼び、戻り値を ${lhs} に入れる`, `call ${callee}; keep its result in ${lhs}`);
   const p = plain(r);
@@ -388,7 +388,7 @@ function assignNote(lhs, rhs) {
     }
   }
   if (NUM_LITERAL_RE.test(p)) return note(`${lhs} に ${p} を入れる`, `set ${lhs} to ${p}`);
-  if (LOCAL_SP_RE.test(lhs) && CALLEE_SAVED.test(p)) return note(`${p} を退避する（関数の終わりで元に戻す）`, `save ${p} (restored before returning)`);
+  if (LOCAL_SP_RE.test(lhs) && CALLEE_SAVED.test(p)) return note(`${p} を退避します（関数の終了時に復元します）。`, `save ${p} (restored before returning)`);
   if (CALLEE_SAVED.test(lhs) && LOCAL_SP_RE.test(p)) return note(`退避しておいた ${lhs} を元に戻す`, `restore the saved ${lhs}`);
   if (IDENT_ONLY_RE.test(p)) {
     const narrow = NARROW_32_RE.test(r);
@@ -399,7 +399,7 @@ function assignNote(lhs, rhs) {
   if (p.includes('?') && p.includes(':')) return note(`条件で値を選び、${lhs} に入れる`, `choose a value by condition into ${lhs}`);
   const s = p.length <= MAX_EXPR ? p : null;
   const w32 = LEADING_NARROW_32_RE.test(r);
-  if (s && w32) return note(`${s} を計算し、下位 32 ビットを ${lhs} に入れる`, `compute ${s}; keep the low 32 bits in ${lhs}`);
+  if (s && w32) return note(`${s} を計算し、下位 32 ビットを ${lhs} に格納します。`, `compute ${s}; keep the low 32 bits in ${lhs}`);
   return s
     ? note(`${s} を計算して ${lhs} に入れる`, `compute ${s} into ${lhs}`)
     : note(`計算した値を ${lhs} に入れる`, `store the computed value in ${lhs}`);
@@ -451,13 +451,13 @@ function explainLineStripped(t) {
   const c0 = t.charCodeAt(0);
   if (c0 === 35 /* '#' */ || PRELUDE_SKIP_RE.test(t)) return null;
 
-  if (c0 === 95 /* '_' */ && ASM_RE.test(t)) return note('C に直せなかった命令（そのまま残しています）', 'an instruction that could not be written as C');
-  if (c0 === 123 /* '{' */ && VEC_BLOCK_RE.test(t)) return note('ベクトル命令（複数の値をまとめて計算）', 'a vector instruction (several lanes at once)');
+  if (c0 === 95 /* '_' */ && ASM_RE.test(t)) return note('C 言語へ変換できなかった命令です（そのまま残しています）。', 'an instruction that could not be written as C');
+  if (c0 === 123 /* '{' */ && VEC_BLOCK_RE.test(t)) return note('ベクトル命令（複数の値をまとめて計算します）。', 'a vector instruction (several lanes at once)');
 
   const lastCh = t.charCodeAt(t.length - 1);
   if (lastCh === 58 /* ':' */) {
-    if (c0 === 100 /* 'd' */ && DEFAULT_RE.test(t)) return note('どの case にも当たらないとき', 'when no case matches');
-    if (LABEL_ONLY_RE.test(t)) return note(`飛び先 ${t.slice(0, -1)}（goto でここへ来る）`, `jump target ${t.slice(0, -1)}`);
+    if (c0 === 100 /* 'd' */ && DEFAULT_RE.test(t)) return note('どの case にも一致しない場合の分岐先です。', 'when no case matches');
+    if (LABEL_ONLY_RE.test(t)) return note(`飛び先ラベル ${t.slice(0, -1)}（goto のジャンプ先です）。`, `jump target ${t.slice(0, -1)}`);
     if (c0 === 99 /* 'c' */ && CASE_RE.test(t)) {
       const val = plain(t.replace(CASE_STRIP_RE, ''));
       return note(`値が ${val} のとき`, `when the value is ${val}`);
@@ -475,7 +475,7 @@ function explainLineStripped(t) {
       const dw = DO_WHILE_RE.exec(t);
       if (dw) {
         const w = conditionWords(dw[1]);
-        return w ? note(`${w.ja.replace(TOKI_END_RE, '間')}、do へ戻って繰り返す`, `repeat from do ${w.en.replace(WHEN_START_RE, 'while')}`) : note('条件が成り立つ間、do へ戻って繰り返す', 'repeat from do while the condition holds');
+        return w ? note(`${w.ja.replace(TOKI_END_RE, '間')}、do へ戻って繰り返す`, `repeat from do ${w.en.replace(WHEN_START_RE, 'while')}`) : note('条件が成り立つ間、do へ戻って繰り返します。', 'repeat from do while the condition holds');
       }
     }
     if (c0 === 114 /* 'r' */) {
@@ -483,7 +483,7 @@ function explainLineStripped(t) {
       if (rm) return returnNote(rm[1]);
     }
   } else if (c0 === 100 /* 'd' */ && DO_OPEN_RE.test(t)) {
-    return note('ここから繰り返す（最低 1 回は実行）', 'start of a loop (runs at least once)');
+    return note('ここから繰り返しを開始します（最低 1 回実行されます）。', 'start of a loop (runs at least once)');
   }
 
   if (c0 === 105 /* 'i' */ || c0 === 101 /* 'e' */ || c0 === 119 /* 'w' */ || c0 === 102 /* 'f' */ || c0 === 115 /* 's' */ || c0 === 125 /* '}' */) {
@@ -500,9 +500,9 @@ function explainLineStripped(t) {
         return note(`${v ?? '値'} によって行き先を分ける`, `branch on ${v ?? 'a value'}`);
       }
       if ((kw === 'for' && missingForTest(cond)) || (kw === 'while' && cond.trim() === '1')) {
-        return note('ここには終了条件がないので、中の処理で抜けるまで繰り返す', 'no exit test here, repeat until control leaves the loop');
+        return note('終了条件がないため、内部の分岐で抜けるまで繰り返します。', 'no exit test here, repeat until control leaves the loop');
       }
-      if (kw === 'for') return note('括弧の中は順に、最初の準備、続ける条件、次の回の準備', 'the three parts are setup, the test to continue, and the update');
+      if (kw === 'for') return note('括弧内は順に、初期化・継続条件・更新処理です。', 'the three parts are setup, the test to continue, and the update');
       const w = whenPrefix(cond);
       if (kw === 'while') return note(`${w.ja.replace(TOKI_END_RE, '間')}、繰り返す`, `repeat ${w.en.replace(WHEN_START_RE, 'while')}`);
       const pre = kw === 'else if' ? note('そうでなく、', 'otherwise, ') : note('', '');
@@ -532,7 +532,7 @@ function explainLineStripped(t) {
       const arg = init && ARG_INIT_RE.exec(init.trim());
       if (arg && !more) return note(`${arg[1]} 番目の引数を ${name} に置く`, `argument ${arg[1]} goes into ${name}`);
       if (more || init == null) return note('作業用の変数を用意する', 'declare working variables');
-      if (ZERO_INIT_RE.test(plain(init))) return note(`作業用の変数 ${name} を用意する（最初は 0）`, `declare ${name} (starts at 0)`);
+      if (ZERO_INIT_RE.test(plain(init))) return note(`作業用変数 ${name} を用意します（初期値 0）。`, `declare ${name} (starts at 0)`);
       return note(`${name} を用意して最初の値を入れる`, `declare ${name} with a first value`);
     }
   }

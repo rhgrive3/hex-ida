@@ -188,7 +188,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
       if (!built.empty) hint.append(el('div', 'inline-patch-error', built.error));
     }
     hint.append(el('div', 'inline-patch-keys', pick(
-      'Enter 登録して次へ · ↑↓ 行を移動 · Tab 候補 · Shift+Enter 詳しい画面 · Esc やめる',
+      'Enter 登録して次へ · ↑↓ 行を移動 · Tab 候補 · Shift+Enter 詳細画面 · Esc キャンセル',
       'Enter apply & next · ↑↓ move · Tab complete · Shift+Enter full editor · Esc cancel',
     )));
     return built;

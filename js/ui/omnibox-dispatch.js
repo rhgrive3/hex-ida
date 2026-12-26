@@ -140,7 +140,7 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
       items: [{
         kind: 'ai-ask',
         badge: '?',
-        title: ja ? `AIに聞く: ${intent.value}` : `Ask AI: ${intent.value}`,
+        title: ja ? `AI に聞く: ${intent.value}` : `Ask AI: ${intent.value}`,
         subtitle: ja ? 'AI' : 'AI',
         query: intent.value,
       }],
@@ -176,7 +176,7 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
         items: [{
           kind: 'address-error',
           badge: '!',
-          title: ja ? 'ファイルを開いてからオフセット移動してください' : 'Open a file before jumping to a file offset',
+          title: ja ? 'ファイルを開いてからオフセットへ移動してください。' : 'Open a file before jumping to a file offset',
           subtitle: ja ? 'ファイル未読込' : 'No file open',
           reason: 'no-file',
           value: raw,
@@ -224,7 +224,7 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
           kind: 'address-error',
           badge: '!',
           title: ja
-            ? `ファイルオフセット 0x${offset.toString(16).toUpperCase()} に対応する仮想アドレスがありません`
+            ? `ファイルオフセット 0x${offset.toString(16).toUpperCase()} に対応する仮想アドレスがありません。`
             : `No virtual address maps to file offset 0x${offset.toString(16).toUpperCase()}`,
           subtitle: ja ? '変換不能' : 'Unmapped offset',
           reason: 'unmapped',
@@ -583,7 +583,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
         out.push({
           kind: 'search-strings',
           badge: 'Aa',
-          title: ja ? `「${raw}」を文字列から検索 (${stringHits.length} 件)` : `Search strings for "${raw}" (${stringHits.length})`,
+          title: ja ? `「${raw}」を文字列から検索（${stringHits.length} 件）` : `Search strings for "${raw}" (${stringHits.length})`,
           subtitle: ja ? '文字列' : 'Strings',
           query: raw,
         });
