@@ -657,6 +657,37 @@ inline InsnClass classify_insn(uint32_t w) {
   return InsnClass::OTHER;
 }
 
+inline constexpr bool is_fp_to_int(uint32_t w) {
+  const unsigned type = (w >> 22) & 3u;
+  if ((w & 0x7f20fc00U) != 0x1e200000U) return false;
+  const unsigned op = (w >> 16) & 31U;
+  const unsigned sf = w >> 31;
+  if (type == 2) return sf && (op == 14 || op == 15); // FMOV D[1]
+  if (op == 30) return !sf && type == 1; // FJCVTZS
+  if (op == 6 || op == 7) return type == 3 || sf == type;
+  return op < 6 || (op & 7U) < 2;
+}
+inline constexpr bool is_fp_fixed_convert(uint32_t w) {
+  const unsigned type = (w >> 22) & 3u;
+  if ((w & 0x7f200000U) != 0x1e000000U || type == 2) return false;
+  const unsigned op = (w >> 16) & 30U;
+  return (op == 2 || op == 24) && ((w >> 31) || ((w >> 10) & 63U) >= 32);
+}
+// PR #10194 DEC-004 (test_arm64_decode_native.cpp). 0xc8c00000 is
+// unallocated. Check the fixed fields before reporting *any* memory effect.
+inline constexpr bool valid_exclusive_or_cas(uint32_t w) {
+  const bool ordered = (w & (1U << 23)) != 0;
+  const bool load = (w & (1U << 22)) != 0;
+  const bool pair = (w & (1U << 21)) != 0;
+  const bool rt2_fixed = ((w >> 10) & 31U) == 31U;
+  const bool rs_fixed = ((w >> 16) & 31U) == 31U;
+  if (ordered) return rt2_fixed && (pair || rs_fixed); // CAS or LD(A)R/ST(L)R
+  if (pair && (w >> 30) < 2U) {
+    return rt2_fixed && ((((w >> 16) & 31U) | (w & 31U)) & 1U) == 0U; // CASP starts at even registers
+  }
+  return (pair || rt2_fixed) && (!load || rs_fixed);
+}
+
 inline RegUsage decode_reg_usage(uint32_t w) {
   RegUsage u{0, 0, 0, 0, 0, 0, false, false, false};
 
@@ -732,6 +763,59 @@ inline RegUsage decode_reg_usage(uint32_t w) {
       const bool is_signed64 = !mem.is_float && (((w >> 22) & 3u) == 2u);
       if (mem.is_float) add_fp_w(mem.rt, mem.width >= 8u);
       else add_gp_w(mem.rt, mem.width >= 8u || is_signed64);
+    }
+    return u;
+  }
+
+  // B10-010: LDXR X19,[X1] and FMOV X19,D0 invalidate ADRP X19.
+  // Match the target decoder's fixed fields. See test_arm64_decode_native
+  // and test_hexsig_engine_native for stores, reverse moves and reserved forms.
+  if ((w & 0x3f000000u) == 0x08000000u) {
+    if (!valid_exclusive_or_cas(w)) return u;
+    const bool ordered = (w & 0x00800000u) != 0;
+    const bool pair = (w & 0x00200000u) != 0;
+    const unsigned size = w >> 30;
+    const uint8_t rs = (w >> 16) & 31u, rt = w & 31u, rt2 = (w >> 10) & 31u;
+    add_gp_r((w >> 5) & 31u);
+    u.gp_base_read = u.gp_read;
+    if (pair && (ordered || size < 2)) { // CAS / CASP update compare registers
+      const bool is64 = ordered ? size == 3 : size == 1;
+      add_gp_r(rs);
+      add_gp_r(rt);
+      add_gp_w(rs, is64);
+      if (!ordered) {
+        add_gp_r(rs + 1);
+        add_gp_r(rt + 1);
+        add_gp_w(rs + 1, is64);
+      }
+    } else if (w & 0x00400000u) {
+      add_gp_w(rt, size == 3);
+      if (pair) add_gp_w(rt2, size == 3);
+    } else {
+      add_gp_r(rt);
+      if (pair) add_gp_r(rt2);
+      if (!ordered) add_gp_w(rs, false); // STXR/STXP status
+    }
+    return u;
+  }
+  if ((w & 0x3f200c00u) == 0x38200000u && ((w >> 12) & 15u) < 9u) {
+    add_gp_r((w >> 5) & 31u);
+    u.gp_base_read = u.gp_read;
+    add_gp_r((w >> 16) & 31u);
+    add_gp_w(w & 31u, (w >> 30) == 3u); // LSE RMW / SWP
+    return u;
+  }
+  if (is_fp_to_int(w) || is_fp_fixed_convert(w)) {
+    const unsigned op = (w >> 16) & 31u;
+    const unsigned type = (w >> 22) & 3u;
+    const uint8_t rn = (w >> 5) & 31u, rd = w & 31u;
+    if (op == 2 || op == 3 || op == 7 || op == 15) {
+      add_gp_r(rn);
+      if (op == 15) add_fp_r(rd); // FMOV Vd.D[1], Xn preserves D[0]
+      add_fp_w(rd, type == 1 || type == 2);
+    } else {
+      add_fp_r(rn);
+      add_gp_w(rd, (w >> 31) != 0);
     }
     return u;
   }

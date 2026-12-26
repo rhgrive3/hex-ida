@@ -164,21 +164,9 @@ constexpr bool is_fp_compare(uint32_t w) {
   return masked(w, 0xff20fc07U) == 0x1e202000U && fp_type(w) != 2 &&
          (!(w & 8U) || reg_rm(w) == 0);
 }
-constexpr bool is_fp_to_int(uint32_t w) {
-  if (masked(w, 0x7f20fc00U) != 0x1e200000U) return false;
-  const unsigned op = (w >> 16) & 31U;
-  const unsigned sf = w >> 31;
-  if (fp_type(w) == 2) return sf && (op == 14 || op == 15); // FMOV D[1]
-  if (op == 30) return !sf && fp_type(w) == 1; // FJCVTZS
-  if (op == 6 || op == 7) return fp_type(w) == 3 || sf == fp_type(w);
-  return op < 6 || (op & 7U) < 2;
-}
+using hex::arm64::is_fp_to_int;
 constexpr bool is_fp_imm(uint32_t w) { return masked(w, 0xff201fe0U) == 0x1e201000U && fp_type(w) != 2; }
-constexpr bool is_fp_fixed_convert(uint32_t w) {
-  if (masked(w, 0x7f200000U) != 0x1e000000U || fp_type(w) == 2) return false;
-  const unsigned op = (w >> 16) & 30U;
-  return (op == 2 || op == 24) && ((w >> 31) || ((w >> 10) & 63U) >= 32);
-}
+using hex::arm64::is_fp_fixed_convert;
 constexpr bool is_simd_scalar_int_float_convert(uint32_t w) {
   return masked(w, 0xdf3ffc00U) == 0x5e21d800U;
 }
@@ -259,21 +247,7 @@ using hex::arm64::is_neon_struct_ldst;
 using hex::arm64::NeonStructInfo;
 using hex::arm64::decode_neon_struct;
 
-// PR #10194 DEC-004 (test_arm64_decode_native.cpp). 0xc8c00000 is
-// unallocated. Check the fixed fields before reporting *any* memory effect.
-constexpr bool valid_exclusive_or_cas(uint32_t w) {
-  const bool ordered = (w & (1U << 23)) != 0;
-  const bool load = (w & (1U << 22)) != 0;
-  const bool pair = (w & (1U << 21)) != 0;
-  const bool rt2_fixed = ((w >> 10) & 31U) == 31U;
-  const bool rs_fixed = reg_rm(w) == 31U;
-  if (ordered) return rt2_fixed && (pair || rs_fixed); // CAS or LD(A)R/ST(L)R
-  if (pair && (w >> 30) < 2U) {
-    return rt2_fixed && ((reg_rm(w) | reg_rd(w)) & 1U) == 0U; // CASP starts at even registers
-  }
-  return (pair || rt2_fixed) && (!load || rs_fixed);
-}
-
+using hex::arm64::valid_exclusive_or_cas;
 constexpr uint8_t classify_memory_kind(uint32_t w) {
   if (hex::arm64::is_ldapr_insn(w) || is_ldapur_stlur_insn(w)) return HEX_ARM64_KIND_ATOMIC;
   if (is_ldraa_ldrab_insn(w)) return HEX_ARM64_KIND_LOAD;

@@ -451,6 +451,22 @@ export function classifyInsn(w) {
   return INSN_CLASS.OTHER;
 }
 
+// Match the target decoder's scalar integer/FP transfer checks.
+// Only D[1] is allocated for type 2. W/D and X/S FMOV are reserved.
+function isFpIntTransfer(w) {
+  const type = (w >>> 22) & 3;
+  const op = (w >>> 16) & 31;
+  const sf = w >>> 31;
+  if ((w & 0x7f20fc00) === 0x1e200000) {
+    if (type === 2) return sf !== 0 && (op === 14 || op === 15);
+    if (op === 30) return !sf && type === 1;
+    if (op === 6 || op === 7) return type === 3 || sf === type;
+    return op < 6 || (op & 7) < 2;
+  }
+  return (w & 0x7f200000) === 0x1e000000 && type !== 2 &&
+    ((op & 30) === 2 || (op & 30) === 24) && (sf !== 0 || (w & 0x8000) !== 0);
+}
+
 export function decodeRegUsage(w) {
   w = w >>> 0;
   const u = {
@@ -521,6 +537,65 @@ export function decodeRegUsage(w) {
       const isSigned64 = !mem.isFloat && (((w >>> 22) & 3) === 2);
       if (mem.isFloat) addFpW(mem.rt, mem.width >= 8);
       else addGpW(mem.rt, mem.width >= 8 || isSigned64);
+    }
+    return u;
+  }
+
+  // B10-010: LDXR X19,[X1] and FMOV X19,D0 overwrite a pending
+  // ADRP page. See wasm-xref-linker.test.mjs for the reverse controls.
+  if ((w & 0x3f000000) === 0x08000000) {
+    const ordered = (w & 0x00800000) !== 0;
+    const load = (w & 0x00400000) !== 0;
+    const pair = (w & 0x00200000) !== 0;
+    const size = w >>> 30;
+    const rs = (w >>> 16) & 31, rt = w & 31, rt2 = (w >>> 10) & 31;
+    if (ordered) {
+      if (rt2 !== 31 || (!pair && rs !== 31)) return u;
+    } else if (pair && size < 2) {
+      if (rt2 !== 31 || ((rs | rt) & 1)) return u;
+    } else if ((!pair && rt2 !== 31) || (load && rs !== 31)) {
+      return u;
+    }
+    addGpR((w >>> 5) & 31);
+    u.gpBaseRead = u.gpRead;
+    if (pair && (ordered || size < 2)) {
+      const is64 = ordered ? size === 3 : size === 1;
+      addGpR(rs);
+      addGpR(rt);
+      addGpW(rs, is64);
+      if (!ordered) {
+        addGpR(rs + 1);
+        addGpR(rt + 1);
+        addGpW(rs + 1, is64);
+      }
+    } else if (load) {
+      addGpW(rt, size === 3);
+      if (pair) addGpW(rt2, size === 3);
+    } else {
+      addGpR(rt);
+      if (pair) addGpR(rt2);
+      if (!ordered) addGpW(rs, false);
+    }
+    return u;
+  }
+  if ((w & 0x3f200c00) === 0x38200000 && ((w >>> 12) & 15) < 9) {
+    addGpR((w >>> 5) & 31);
+    u.gpBaseRead = u.gpRead;
+    addGpR((w >>> 16) & 31);
+    addGpW(w & 31, (w >>> 30) === 3);
+    return u;
+  }
+  if (isFpIntTransfer(w)) {
+    const op = (w >>> 16) & 31;
+    const type = (w >>> 22) & 3;
+    const rn = (w >>> 5) & 31, rd = w & 31;
+    if (op === 2 || op === 3 || op === 7 || op === 15) {
+      addGpR(rn);
+      if (op === 15) addFpR(rd);
+      addFpW(rd, type === 1 || type === 2);
+    } else {
+      addFpR(rn);
+      addGpW(rd, (w >>> 31) !== 0);
     }
     return u;
   }

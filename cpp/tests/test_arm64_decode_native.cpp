@@ -710,6 +710,28 @@ static void test_gp_clobbers() {
   assert(gp_write_reg_mask(0xd9408020u) == 1 && gp_write_reg_mask(0xf8201c20u) == 3);
   assert(gp_write_reg_mask(0x4cdf7020u) == 2 && gp_write_reg_mask(0x4c9f7020u) == 2);
 
+  // B10-010: LLVM 18 encodings with an ADRP X19 dependency.
+  constexpr unsigned x19 = 1u << 19;
+  for (uint32_t w : {0xc85f7c33u, 0x885ffc33u, 0xc8dffc33u, 0xc8137c22u,
+                     0xc8b37c24u, 0xf8240033u, 0x9e660013u, 0x9eae0013u,
+                     0x1e260013u, 0x1ee60013u, 0x9ee60013u, 0x9e780013u, 0x9e58f413u})
+    assert(gp_write_reg_mask(w) == x19);
+  assert(gp_write_reg_mask(0xc87fcc22u) == (x19 | 4u)); // LDAXP
+  assert(gp_write_reg_mask(0x48327c24u) == (x19 | (x19 >> 1))); // CASP
+  assert(gp_write_reg_mask(0xc8027c33u) == 4u); // STXR W2,X19,[X1]
+  assert(!gp_write_reg_mask(0xc89ffc33u)); // STLR
+  assert(decode_reg_usage(0xc85f7c33u).gp_base_read == 2u);
+  assert(decode_reg_usage(0x9e660013u).fp_read == 1u);
+  for (uint32_t w : {0x9e670260u, 0x9eaf0260u, 0x9e620260u, 0x9e42f660u}) {
+    const auto usage = decode_reg_usage(w);
+    assert(usage.gp_read == x19 && !usage.gp_write && usage.fp_write == 1);
+    assert(usage.fp_read == unsigned(w == 0x9eaf0260u));
+  }
+  for (uint32_t w : {0x1e660013u, 0x9e260013u, 0xc85e7c33u, 0xc85f7833u, 0x48337c24u}) {
+    assert(hex_arm64_classify_word(w) == HEX_ARM64_KIND_OTHER);
+    assert(!gp_write_reg_mask(w));
+  }
+
   // LDR W3,[X1]; ADD W3,W3,#1; <candidate>; STR W3,[X1].
   auto hits = [](uint32_t w) {
     uint32_t words[] = {0xb9400023u, 0x11000463u, w, 0xb9000023u};
