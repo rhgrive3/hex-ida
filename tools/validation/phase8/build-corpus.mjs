@@ -15,6 +15,7 @@
  * with this measurement tooling only; never from the candidate implementation.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -251,7 +252,32 @@ function entryId(sourceName, functionName, optimization, architectureId) {
   return architectureId === 'arm64' ? legacy : `${architectureId}.${legacy}`;
 }
 
-const CORPUS_CACHE_DIR = path.join(os.tmpdir(), 'hex-phase8-corpus-cache-v1');
+const BUILDER_SOURCE_DIGEST = stableDigest(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'));
+const CORPUS_CACHE_DIR = path.join(
+  os.tmpdir(),
+  typeof process.getuid === 'function' ? `hex-phase8-corpus-cache-v1-${process.getuid()}` : 'hex-phase8-corpus-cache-v1',
+);
+
+let cachedLldIdentity = undefined;
+function lldIdentity() {
+  if (cachedLldIdentity !== undefined) return cachedLldIdentity;
+  const result = spawnSync('ld.lld', ['--version'], { encoding:'utf8' });
+  cachedLldIdentity = result.status === 0
+    ? String(result.stdout || result.stderr || '').split(/\r?\n/)[0].trim()
+    : '';
+  return cachedLldIdentity;
+}
+
+function isSafeCacheDir(dir) {
+  try {
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemorySegments = false, architectures = null, useCache = true } = {}) {
   const identity = clangIdentity(clang);
@@ -270,14 +296,16 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
   const cacheKey = cacheEnabled ? stableDigest({
     schemaVersion:2,
     corpusVersion:CORPUS_VERSION,
+    builderDigest:BUILDER_SOURCE_DIGEST,
     compiler:identity,
+    linker:lldIdentity(),
     includeMemorySegments:Boolean(includeMemorySegments),
     optimizationLevels:OPTIMIZATION_LEVELS,
     architectures:selectedArchitectures,
     sourceDigest,
   }) : null;
   const cachePath = cacheKey ? path.join(CORPUS_CACHE_DIR, `${cacheKey}.json`) : null;
-  if (cachePath) {
+  if (cachePath && isSafeCacheDir(CORPUS_CACHE_DIR)) {
     try {
       const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
       if (cached && cached.sourceDigest === sourceDigest
@@ -364,12 +392,16 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
   };
   corpus.corpusDigest = stableDigest({ ...corpus, corpusDigest:undefined });
   if (cachePath) {
+    const tempCache = `${cachePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     try {
-      fs.mkdirSync(CORPUS_CACHE_DIR, { recursive:true });
-      const tempCache = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tempCache, JSON.stringify(corpus));
-      fs.renameSync(tempCache, cachePath);
-    } catch { /* Best-effort cache write; ignore races or read-only tmpdir. */ }
+      fs.mkdirSync(CORPUS_CACHE_DIR, { recursive:true, mode:0o700 });
+      if (isSafeCacheDir(CORPUS_CACHE_DIR)) {
+        fs.writeFileSync(tempCache, JSON.stringify(corpus), { mode:0o600 });
+        fs.renameSync(tempCache, cachePath);
+      }
+    } catch {
+      try { fs.rmSync(tempCache, { force:true }); } catch { /* Best-effort temp cleanup. */ }
+    }
   }
   return corpus;
 }

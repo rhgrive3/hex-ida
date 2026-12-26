@@ -134,10 +134,15 @@ async function assertSolverMatches({ backend, session = null, width, x, y, a, b,
     ? (expected ? expression : createConnective(BOOL_CONNECTIVE_OP.NOT, expression))
     : createCompare(BV_COMPARE_OP.EQ, expression, createBv(width, expected));
   const query = queryFor(assertion, constraints);
-  const activeSession = session ?? backend.createSession();
-  const result = await activeSession.check(query);
-  assert.equal(result.status, SOLVER_STATUS.SAT, `real backend rejected correct ${width}-bit model`);
-  assert.equal(validateSatModel(query, result.model).valid, true);
+  const ownsSession = session == null;
+  const activeSession = ownsSession ? backend.createSession() : session;
+  try {
+    const result = await activeSession.check(query);
+    assert.equal(result.status, SOLVER_STATUS.SAT, `real backend rejected correct ${width}-bit model`);
+    assert.equal(validateSatModel(query, result.model).valid, true);
+  } finally {
+    if (ownsSession && typeof activeSession.dispose === 'function') activeSession.dispose();
+  }
 }
 
 test('real exact backend solves SAT/UNSAT and validates its own model', async () => {

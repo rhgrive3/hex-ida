@@ -34,7 +34,12 @@ function runIsolatedTest(file, { cwd, spawn = spawnSync } = {}) {
   return child;
 }
 
-function runIsolatedTestAsync(file, { cwd } = {}) {
+function isSerialSensitivePhase12Test(file, root) {
+  const rel = relative(root, file).replaceAll('\\', '/');
+  return /(?:^|\/)(?:performance|benchmark|verif(?:ier|ication))\/|budget\.test\.mjs$|issue-8652-bounded-remote-admission\.test\.mjs$|issue-8737-swift-conformance-join-index\.test\.mjs$/i.test(rel);
+}
+
+function runIsolatedTestAsync(file, { cwd, activeChildren } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const proc = spawnAsync(process.execPath, [
       '--test',
@@ -45,15 +50,34 @@ function runIsolatedTestAsync(file, { cwd } = {}) {
       env: { ...process.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    activeChildren?.add(proc);
     let stdout = '';
     let stderr = '';
+    let bufferedBytes = 0;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      activeChildren?.delete(proc);
+      fn(value);
+    };
+    const appendChunk = (chunk, isStderr) => {
+      bufferedBytes += Buffer.byteLength(chunk, 'utf8');
+      if (bufferedBytes > CHILD_MAX_BUFFER) {
+        proc.kill('SIGKILL');
+        finish(rejectPromise, new Error(`phase12: maxBuffer exceeded for ${file}`));
+        return;
+      }
+      if (isStderr) stderr += chunk;
+      else stdout += chunk;
+    };
     proc.stdout.setEncoding('utf8');
     proc.stderr.setEncoding('utf8');
-    proc.stdout.on('data', (chunk) => { stdout += chunk; });
-    proc.stderr.on('data', (chunk) => { stderr += chunk; });
-    proc.once('error', rejectPromise);
+    proc.stdout.on('data', (chunk) => appendChunk(chunk, false));
+    proc.stderr.on('data', (chunk) => appendChunk(chunk, true));
+    proc.once('error', (error) => finish(rejectPromise, error));
     proc.once('close', (status, signal) => {
-      resolvePromise({ status, signal, stdout, stderr });
+      finish(resolvePromise, { status, signal, stdout, stderr });
     });
   });
 }
@@ -78,15 +102,34 @@ export async function runPhase12Tests(argv = [], { root = ROOT, cwd = REPOSITORY
       children[index] = runIsolatedTest(testFiles[index], { cwd, spawn });
     }
   } else {
-    let nextIndex = 0;
-    const worker = async () => {
-      while (true) {
-        const index = nextIndex++;
-        if (index >= testFiles.length) return;
-        children[index] = await runIsolatedTestAsync(testFiles[index], { cwd });
+    const parallelIndices = [];
+    const serialIndices = [];
+    for (let index = 0; index < testFiles.length; index += 1) {
+      if (isSerialSensitivePhase12Test(testFiles[index], root)) serialIndices.push(index);
+      else parallelIndices.push(index);
+    }
+    if (parallelIndices.length > 0) {
+      let nextPos = 0;
+      const activeChildren = new Set();
+      const worker = async () => {
+        while (true) {
+          const pos = nextPos++;
+          if (pos >= parallelIndices.length) return;
+          const index = parallelIndices[pos];
+          children[index] = await runIsolatedTestAsync(testFiles[index], { cwd, activeChildren });
+        }
+      };
+      try {
+        const workerCount = Math.min(parallelIndices.length, concurrency);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      } catch (error) {
+        for (const proc of activeChildren) proc.kill('SIGKILL');
+        throw error;
       }
-    };
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    }
+    for (const index of serialIndices) {
+      children[index] = runIsolatedTest(testFiles[index], { cwd, spawn });
+    }
   }
   let passed = 0;
   const failures = [];

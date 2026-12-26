@@ -53,12 +53,18 @@ export async function createCapstoneArm64Session() {
   M._free(minorPointer);
   M._free(majorPointer);
   const opened = M.ccall('cs_open', 'number', ['number','number','pointer'], [M.ARCH_ARM64, M.MODE_ARM | M.MODE_LITTLE_ENDIAN, handlePointer]);
-  if (opened !== 0) throw new Error(`arm64-capstone-open-failed:${opened}`);
+  if (opened !== 0) {
+    M._free(scratchPointer);
+    M._free(outputPointer);
+    M._free(handlePointer);
+    throw new Error(`arm64-capstone-open-failed:${opened}`);
+  }
   const handle = M.getValue(handlePointer, 'i32');
 
   function decodeBuffer(buffer, length, startAddress) {
+    M.setValue(outputPointer, 0, 'i32');
     const count = csDisasm(handle, buffer, length, BigInt(startAddress), 0, outputPointer);
-    const pointer = M.getValue(outputPointer, 'i32');
+    const pointer = count > 0 ? M.getValue(outputPointer, 'i32') : 0;
     try {
       const instructions = new Array(count);
       for (let index = 0; index < count; index++) {
@@ -73,7 +79,7 @@ export async function createCapstoneArm64Session() {
       }
       return Object.freeze(instructions);
     } finally {
-      if (pointer) csFree(pointer, count);
+      if (count > 0 && pointer) csFree(pointer, count);
     }
   }
 
@@ -94,12 +100,10 @@ export async function createCapstoneArm64Session() {
 
   function decodeWord(word, startAddress = 0x1000n) {
     M.setValue(scratchPointer, Number(word) | 0, 'i32');
+    M.setValue(outputPointer, 0, 'i32');
     const count = csDisasm(handle, scratchPointer, 4, BigInt(startAddress), 1, outputPointer);
-    const pointer = M.getValue(outputPointer, 'i32');
-    if (count <= 0 || !pointer) {
-      if (pointer) csFree(pointer, count);
-      return null;
-    }
+    const pointer = count > 0 ? M.getValue(outputPointer, 'i32') : 0;
+    if (count <= 0 || !pointer) return null;
     try {
       const size = M.getValue(pointer + OFF_SIZE, 'i16');
       return Object.freeze({

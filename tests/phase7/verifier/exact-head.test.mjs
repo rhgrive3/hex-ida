@@ -93,7 +93,7 @@ test('the deployment stamp is excluded, and only it', async () => {
 });
 
 test('the verifier records the identities that make its verdict reproducible', async () => {
-  const report = await verifyPhase7({ ...(await sharedVerifierInputs()), shadow: true });
+  const report = await verifyPhase7({ shadow: true });
   for (const field of ['commitSha', 'treeSha', 'branch']) {
     assert.ok(report.product[field], `missing product identity: ${field}`);
   }

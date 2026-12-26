@@ -190,7 +190,7 @@ async function run(name, browser) {
       assert.equal(result.error.code, 'response-error');
     });
   } finally {
-    await browser.close();
+    await context.close();
   }
 }
 

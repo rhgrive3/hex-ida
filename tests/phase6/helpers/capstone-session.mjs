@@ -48,10 +48,21 @@ export async function createCapstoneRiscv64Session() {
   const scratchPointer = M._malloc(SCRATCH_SIZE);
   const mode = M.MODE_RISCV64 | M.MODE_RISCVC | M.MODE_LITTLE_ENDIAN;
   const opened = M.ccall('cs_open', 'number', ['number','number','pointer'], [M.ARCH_RISCV, mode, handlePointer]);
-  if (opened !== 0) throw new Error(`phase6-capstone-open-failed:${opened}`);
+  if (opened !== 0) {
+    M._free(scratchPointer);
+    M._free(outputPointer);
+    M._free(handlePointer);
+    throw new Error(`phase6-capstone-open-failed:${opened}`);
+  }
   const handle = M.getValue(handlePointer, 'i32');
   const detail = M.ccall('cs_option', 'number', ['number','number','number'], [handle, M.OPT_DETAIL, M.OPT_ON]);
-  if (detail !== 0) throw new Error(`phase6-capstone-detail-failed:${detail}`);
+  if (detail !== 0) {
+    M.ccall('cs_close', 'number', ['pointer'], [handlePointer]);
+    M._free(scratchPointer);
+    M._free(outputPointer);
+    M._free(handlePointer);
+    throw new Error(`phase6-capstone-detail-failed:${detail}`);
+  }
 
   /** Raw decoder rows: boundaries, bytes, display text, Capstone's own operands. */
   function decodeRaw(bytes, startAddress) {
@@ -59,8 +70,9 @@ export async function createCapstoneRiscv64Session() {
     const useScratch = input.length <= SCRATCH_SIZE;
     const buffer = useScratch ? scratchPointer : M._malloc(input.length);
     if (input.length) M.writeArrayToMemory(input, buffer);
+    M.setValue(outputPointer, 0, 'i32');
     const count = csDisasm(handle, buffer, input.length, BigInt(startAddress), 0, outputPointer);
-    const pointer = count ? M.getValue(outputPointer, 'i32') : 0;
+    const pointer = count > 0 ? M.getValue(outputPointer, 'i32') : 0;
     try {
       const rows = new Array(count);
       for (let index = 0; index < count; index += 1) {
@@ -70,7 +82,7 @@ export async function createCapstoneRiscv64Session() {
       }
       return rows;
     } finally {
-      if (pointer) csFree(pointer, count);
+      if (count > 0 && pointer) csFree(pointer, count);
       if (!useScratch) M._free(buffer);
     }
   }

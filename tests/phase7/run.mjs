@@ -49,9 +49,11 @@ export function runPhase7Tests(argv = process.argv.slice(2), { root = DIRECTORY 
   // release verifier consumes is larger than TAP will keep on one line.
   const isExclusive = (file) => {
     const rel = path.relative(root, file).replaceAll('\\', '/');
-    return rel.startsWith('verifier/') || rel.includes('/verifier/')
+    return rel === 'foundation/handoff-contract.test.mjs'
+      || rel.startsWith('verifier/') || rel.includes('/verifier/')
       || rel.startsWith('performance/') || rel.includes('/performance/')
-      || /(?:^|\/)benchmark(?:\/|$)/.test(rel);
+      || /(?:^|\/)benchmark(?:\/|$)/.test(rel)
+      || /budget\.test\.mjs$/i.test(rel);
   };
   const maxConcurrency = Math.max(1, Math.min(4, os.availableParallelism()));
   const ordinary = selected.filter((file) => !isExclusive(file));

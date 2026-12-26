@@ -48,13 +48,14 @@ export function runPhase6Tests(argv = process.argv.slice(2), { root = DIRECTORY 
   // TAP diagnostics truncate very long single-line test output (the mandatory
   // corpus ledger is >64 KiB). The spec reporter preserves the full diagnostic
   // line so the release verifier can consume the machine-readable ledger.
-  const isSerialSensitive = (file) => /(?:^|\/)?(?:performance|benchmark|verifier)\/|budget\.test\.mjs$/i.test(path.relative(root, file).replaceAll('\\', '/'));
+  const isSerialSensitive = (file) => /(?:^|\/)?(?:performance|benchmark|verif(?:ier|ication))\/|budget\.test\.mjs$/i.test(path.relative(root, file).replaceAll('\\', '/'));
   const serialFiles = selected.filter(isSerialSensitive);
   const parallelFiles = selected.filter((file) => !isSerialSensitive(file));
   const concurrency = Math.max(1, Math.min(4, os.availableParallelism()));
   const batches = [];
   if (parallelFiles.length > 0) batches.push({ concurrency: Math.min(parallelFiles.length, concurrency), files: parallelFiles });
   if (serialFiles.length > 0) batches.push({ concurrency: 1, files: serialFiles });
+  let failedStatus = null;
   for (const batch of batches) {
     const child = spawnSync(process.execPath, ['--test', '--test-reporter=spec', `--test-concurrency=${batch.concurrency}`, ...batch.files], {
       cwd: path.resolve(root, '../..'),
@@ -64,8 +65,9 @@ export function runPhase6Tests(argv = process.argv.slice(2), { root = DIRECTORY 
     if (child.stderr) process.stderr.write(child.stderr);
     if (child.stdout) process.stdout.write(child.stdout);
     if (child.error) throw child.error;
-    if (child.status !== 0) throw new Error(`phase6: test runner failed with status ${child.status ?? 'signal'}`);
+    if (child.status !== 0 && failedStatus === null) failedStatus = child.status ?? 'signal';
   }
+  if (failedStatus !== null) throw new Error(`phase6: test runner failed with status ${failedStatus}`);
   console.log(`phase6: PASS (${selected.length}/${all.length} discovered test files${group ? `, group ${group}` : ''})`);
   return Object.freeze({ selected: selected.length, total: all.length, group });
 }

@@ -22,6 +22,7 @@ const uleb = (n) => { const out = []; do { const b = n & 0x7f; n >>>= 7; out.pus
 // method rows over one `LA;` class / `()V` proto, strings strictly ascending in
 // UTF-16 code-unit order, ordered map list, no code items or class defs.
 function buildMethodIdsDex(n) {
+  assert.ok(n <= 100_000_000, 'buildMethodIdsDex supports up to 100_000_000 methods');
   // Strings are 'LA;' (5 bytes -> 8 aligned), 'V' (3 bytes -> 4 aligned),
   // followed by n names 'a00000000'..'aXXXXXXXX' (11 bytes each -> 12 aligned).
   const stringCount = n + 2;

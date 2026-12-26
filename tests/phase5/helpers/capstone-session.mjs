@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { threadId } from 'node:worker_threads';
 
 import '../../../js/targets/architecture/x86_64/capstone-structured.js';
 
@@ -42,18 +41,30 @@ export async function createCapstoneX86Session() {
   const outputPointer = M._malloc(4);
   const scratchPointer = M._malloc(SCRATCH_SIZE);
   const opened = M.ccall('cs_open', 'number', ['number','number','pointer'], [M.ARCH_X86, M.MODE_64 | M.MODE_LITTLE_ENDIAN, handlePointer]);
-  if (opened !== 0) throw new Error(`phase5-capstone-open-failed:${opened}`);
+  if (opened !== 0) {
+    M._free(scratchPointer);
+    M._free(outputPointer);
+    M._free(handlePointer);
+    throw new Error(`phase5-capstone-open-failed:${opened}`);
+  }
   const handle = M.getValue(handlePointer, 'i32');
   const detail = M.ccall('cs_option', 'number', ['number','number','number'], [handle, M.OPT_DETAIL, M.OPT_ON]);
-  if (detail !== 0) throw new Error(`phase5-capstone-detail-failed:${detail}`);
+  if (detail !== 0) {
+    M.ccall('cs_close', 'number', ['pointer'], [handlePointer]);
+    M._free(scratchPointer);
+    M._free(outputPointer);
+    M._free(handlePointer);
+    throw new Error(`phase5-capstone-detail-failed:${detail}`);
+  }
 
   function decode(bytes, startAddress) {
     const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     const useScratch = input.length <= SCRATCH_SIZE;
     const buffer = useScratch ? scratchPointer : M._malloc(input.length);
     if (input.length) M.writeArrayToMemory(input, buffer);
+    M.setValue(outputPointer, 0, 'i32');
     const count = csDisasm(handle, buffer, input.length, BigInt(startAddress), 0, outputPointer);
-    const pointer = M.getValue(outputPointer, 'i32');
+    const pointer = count > 0 ? M.getValue(outputPointer, 'i32') : 0;
     try {
       const instructions = new Array(count);
       for (let index = 0; index < count; index++) {
@@ -63,7 +74,7 @@ export async function createCapstoneX86Session() {
       }
       return instructions;
     } finally {
-      if (pointer) csFree(pointer, count);
+      if (count > 0 && pointer) csFree(pointer, count);
       if (!useScratch) M._free(buffer);
     }
   }
