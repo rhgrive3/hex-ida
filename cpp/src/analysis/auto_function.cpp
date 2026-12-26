@@ -94,6 +94,8 @@ struct Label {
 
 extern "C" HEX_WASM_EXPORT("hex_auto_function_labels")
 int32_t hex_auto_function_labels(uint8_t* block,U bytes,U n,U goal,U vendor,double total,U role) {
+  const bool grouped=n>>31;
+  n&=0x7fffffffu;
   if(!valid(block,bytes) || n>100000 || bytes%2) return -1;
   Memory mem{block,bytes};
   auto* rows=mem.take<Label>(n);
@@ -106,13 +108,28 @@ int32_t hex_auto_function_labels(uint8_t* block,U bytes,U n,U goal,U vendor,doub
   Behaviour filter{};
   if(!seen || !filter.init(work)) return -1;
   __builtin_memset(seen,0,n);
-  const bool active=role && !vendor_conflict(goal,vendor) && total>=50 &&
-      total<=9007199254740991. && total==__builtin_floor(total);
-  U best[4],used=0;
+  // REG-FN-MERGE. Compile the filter once per packet, retaining
+  // independent first-text sets and four strongest labels per function.
+  const bool eligible=total>=50 && total<=9007199254740991. && total==__builtin_floor(total);
+  bool active=role && !vendor_conflict(goal,vendor) && eligible;
+  U best[4],used=0,selected=0;
+  auto finish=[&] {
+    for(U j=0;j<used;++j) rows[best[j]].selected=j+1;
+    selected+=used;
+    used=0;
+  };
   for(U i=0;i<n;++i) {
     auto& row=rows[i];
     const auto* str=mem.take<C>(row.length);
     if(!str || row.length>65535 || row.id>=n) return -1;
+    if(grouped) {
+      if(!i && !row.selected) return -1;
+      if(row.selected) {
+        if(!(row.selected&1) || row.selected>63) return -1;
+        finish();
+        active=(row.selected&2) && !vendor_conflict(goal,row.selected>>2) && eligible;
+      }
+    }
     row.selected=0;
     if(!active || row.users<=0 || seen[row.id]) continue;
     seen[row.id]=1;
@@ -128,12 +145,12 @@ int32_t hex_auto_function_labels(uint8_t* block,U bytes,U n,U goal,U vendor,doub
     if(used<4) ++used;
   }
   if(filter.vm.failed) return -1;
-  for(U j=0;j<used;++j) rows[best[j]].selected=j+1;
-  return used;
+  finish();
+  return selected;
 }
 
 namespace {
-enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked,Thin,Local };
+enum Stage : U { Reasons,Seeds,Frontier,Admission,Edges,Expanded,Verify,Relay,Anchors,Shapes,Strengths,Location,Ranked,Thin,Local,Merge,MergeLabels,Owners };
 struct Row {
   double f[16];
   double& operator[](U i) { return f[i]; }
@@ -156,14 +173,39 @@ void sorted(U* order,U* tmp,U n,Less less) {
 }
 bool valid_count(double v,U n) { return v>=0 && v<=n && v==__builtin_floor(v); }
 double positive(double v,double fallback) { return v && !__builtin_isnan(v)?v:fallback; }
+double strength(double kind,double value) {
+  const double score=value>0 && __builtin_isfinite(value)?value:0.2;
+  return kind==0?clamp(positive(value,0.7),0.4,1):
+         kind==1?clamp(score/(score+0.85),0.12,0.98):
+         clamp(value/(value+40),0.25,0.92);
+}
 } // namespace
 
 // The first row holds per-request parameters. The final column of every
 // returned row is a 1-based reference into the original input (zero = skip).
 extern "C" HEX_WASM_EXPORT("hex_auto_function")
 int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
-  if(!valid(block,bytes) || count>64000 || tail>1000000 ||
-     bytes!=(count+1)*sizeof(Row)+8*(count+tail) || stage>Local) return -1;
+  if(!valid(block,bytes) || (stage!=MergeLabels && count>64000) || tail>1000000 ||
+     stage>Owners) return -1;
+  // REG-FN-MERGE (tests/wasm-auto-rank.test.mjs). A second ranked row
+  // can add "B" to ["A","A"]. Leave that original array intact and
+  // return positions of first unseen texts from the incoming row only.
+  if(stage==MergeLabels) {
+    if(count>tail || bytes!=8*tail) return -1;
+    auto* ids=reinterpret_cast<U*>(block);
+    auto* seen=ids+tail;
+    __builtin_memset(seen,0,4*tail);
+    U used=0;
+    for(U i=0;i<tail;++i) {
+      const U id=ids[i];
+      if(id==0xffffffffu && i>=count) continue;
+      if(id>=tail) return -1;
+      if(!seen[id] && i>=count) ids[used++]=i-count;
+      seen[id]=1;
+    }
+    return used;
+  }
+  if(bytes!=(count+1)*sizeof(Row)+8*(count+tail)) return -1;
   auto& h=*reinterpret_cast<Row*>(block);
   auto* data=reinterpret_cast<Row*>(block+sizeof(Row));
   auto* extra=reinterpret_cast<const double*>(data+count);
@@ -172,7 +214,42 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
   U used=0;
   auto keep=[&](U index) { data[used++][15]=index+1; };
   using hex::auto_math::log;
-  if(stage==Thin) {
+  if(stage==Merge) {
+    // Rank, shape and RTTI are supplied in encounter order. Upstream
+    // Shapes and hex_auto_rank_methods emit unique keys within their lane.
+    __builtin_memset(order,0,count*8);
+    h[0]=count;
+    for(U i=0;i<count;++i) {
+      auto& r=data[i];
+      if(!valid_count(r[0],count-1) || !valid_count(r[1],2)) return -1;
+      U& first=order[static_cast<U>(r[0])];
+      if(!first) first=i+1;
+      else if(!r[1] && h[0]>i) h[0]=i;
+      r[3]=first-1;
+      r[4]=!r[1]?0:strength(r[1]-1,r[2]);
+      // A repeated owner must observe the previous insertion.
+      U& seen=order[count+static_cast<U>(r[0])];
+      r[5]=r[1]==2 && seen;
+      if(r[1]==2) seen=1;
+      keep(i);
+    }
+  } else if(stage==Owners) {
+    // A prior RTTI owner is replaced in place, even if an earlier
+    // selector names the same class. Otherwise keep one per class.
+    U at=0;
+    for(U i=0;i<count;++i) {
+      auto& r=data[i];
+      if(!valid_count(r[0],(tail-at)/3)) return -1;
+      bool same=false;
+      r[2]=-1;
+      for(U j=0;j<r[0];++j,at+=3) {
+        if(extra[at]==r[1]) same=true;
+        if(extra[at+1] && r[2]<0) r[2]=extra[at+2];
+      }
+      if(r[2]>=0 || !same) keep(i);
+    }
+    if(at!=tail) return -1;
+  } else if(stage==Thin) {
     for(U i=0;i<count && used<3;++i)
       if(!data[i][0] && !(data[i][1]>512) && data[i][2]<=4) keep(i);
   } else if(stage==Local) {
@@ -209,14 +286,16 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
     }
   } else if(stage==Reasons) {
     bool numeric=false;
+    double group=-1;
     for(U i=0;i<count;++i) {
       auto& r=data[i];
       if(!valid_count(r[0],11)) return -1;
       constexpr U evidence[]={0,1,2,3,4,3,4,5,6,7,8,10};
+      if(h[2] && group!=r[4]) { group=r[4]; numeric=false; }
       U code=evidence[static_cast<U>(r[0])];
       if(!code || (code==5 && numeric)) continue;
       if(code==5) numeric=true;
-      r[2]=code==8 && h[1]?9:code;
+      r[2]=code==8 && (h[2]?r[5]:h[1])?9:code;
       r[3]=code==8?1:clamp(__builtin_fabs(r[1])/25,0.2,1);
       keep(i);
     }
@@ -267,10 +346,7 @@ int32_t hex_auto_function(uint8_t* block,U bytes,U stage,U count,U tail) {
   } else if(stage==Strengths) {
     for(U i=0;i<count;++i) {
       auto& r=data[i];
-      const double score=r[1]>0 && __builtin_isfinite(r[1])?r[1]:0.2;
-      r[2]=r[0]==0?clamp(positive(r[1],0.7),0.4,1):
-           r[0]==1?clamp(score/(score+0.85),0.12,0.98):
-           clamp(r[1]/(r[1]+40),0.25,0.92);
+      r[2]=strength(r[0],r[1]);
       keep(i);
     }
   } else if(stage==Seeds) {

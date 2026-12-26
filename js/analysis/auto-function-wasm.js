@@ -20,7 +20,8 @@ const structure = ['fn-writes-field', 'fn-field-rmw-clamped', 'fn-field-rmw', 'f
 const kinds = ['', 'direct', 'indirect-resolved', 'tail'];
 const W = 16;
 const mode = { reasons:0, seeds:1, frontier:2, admission:3, edges:4, expanded:5,
-  verify:6, relay:7, anchors:8, shapes:9, strengths:10, location:11, ranked:12, thin:13, local:14 };
+  verify:6, relay:7, anchors:8, shapes:9, location:11, ranked:12, thin:13, local:14,
+  merge:15, mergeLabels:16, owners:17 };
 
 // Scratch is never live across a ProgramIndex query, owner lookup or evidence
 // factory call. The indirection vector carries native selections and ordering.
@@ -45,42 +46,67 @@ function batch(command, rows, inputs = [], extra = []) {
   return {header:data.subarray(0,W), selected};
 }
 function scalar(v) { return typeof v === 'number' ? v : NaN; }
-function labels(strings, flags, vendor, total, role) {
-  if (!strings.length) return [];
-  const ids = new Map();
-  let bytes = 65540 + strings.length * 41;
-  const rows = Array.from(strings, s => {
-    const text = s?.text;
-    const type = text == null ? 0 : typeof text === 'string' ? 1 : 2;
-    const body = type === 1 ? text : '';
-    if (!ids.has(text)) ids.set(text,ids.size);
-    bytes += body.length * 2;
-    return {body, type, id:ids.get(text), users:s?.users == null ? 0 : scalar(s.users), score:scalar(s?.score)};
-  });
-  bytes = Math.ceil(bytes/4)*4;
-  return requireAutoBatch('auto_function_labels','hex_auto_function_labels',bytes,(run, buffer, ptr) => {
-    const view = new DataView(buffer,ptr,bytes);
-    const words = new Uint16Array(buffer,ptr,bytes/2);
-    // Fixed records followed by UTF-16 bodies.
-    let at = rows.length*20;
-    for (let i=0;i<rows.length;++i) {
-      const r = rows[i], p = i*40;
-      view.setFloat64(p,r.users,true);
-      view.setFloat64(p+8,r.score,true);
-      view.setUint32(p+24,r.body.length,true);
-      view.setUint32(p+28,r.id,true);
-      view.setUint32(p+32,r.type,true);
-      for (let j=0;j<r.body.length;++j) words[at++]=r.body.charCodeAt(j);
-    }
-    const used = run(ptr,bytes,rows.length,flags,vendor,total,role);
-    if (used<0 || used>rows.length) return null;
-    const out = new Array(used);
-    for (let i=0;i<rows.length;++i) {
-      const order = view.getUint32(i*40+36,true);
-      if (order) out[order-1]={i,lr:view.getFloat64(i*40+16,true)};
-    }
-    return out;
-  });
+// REG-FN-MERGE. Pack entire label lists together, never split a
+// function's first-text set. Snapshot all user data before the lease.
+function labels(groups, flags, total, describe) {
+  const result = [];
+  let rows=[], bytes=65540;
+  function flush() {
+    if (!rows.length) return;
+    bytes = Math.ceil(bytes/4)*4;
+    requireAutoBatch('auto_function_labels','hex_auto_function_labels',bytes,(run,buffer,ptr)=>{
+      const view = new DataView(buffer,ptr,bytes);
+      const words = new Uint16Array(buffer,ptr,bytes/2);
+      let at=rows.length*20;
+      for (let i=0;i<rows.length;++i) {
+        const r=rows[i], p=i*40;
+        view.setFloat64(p,r.users,true);
+        view.setFloat64(p+8,r.score,true);
+        view.setUint32(p+24,r.body.length,true);
+        view.setUint32(p+28,r.id,true);
+        view.setUint32(p+32,r.type,true);
+        view.setUint32(p+36,r.start,true);
+        for (let j=0;j<r.body.length;++j) words[at++]=r.body.charCodeAt(j);
+      }
+      const used=run(ptr,bytes,rows.length|0x80000000,flags,0,total,0);
+      if (used<0 || used>rows.length) return null;
+      let seen=0;
+      for (let j=0;j<rows.length;++j) {
+        const order=view.getUint32(j*40+36,true);
+        if (!order) continue;
+        if (order>4) return null;
+        const {group,i}=rows[j];
+        result[group].hits[order-1]={i,lr:view.getFloat64(j*40+16,true)};
+        ++seen;
+      }
+      return seen===used ? true : null;
+    });
+    rows=[];
+    bytes=65540;
+  }
+  for (let group=0;group<groups.length;++group) {
+    const entry=describe(groups[group],group);
+    result.push(entry);
+    const {strings,vendor,role}=entry;
+    if (!strings?.length) continue;
+    const ids=new Map();
+    let size=0;
+    const block=Array.from(strings,(s,i)=>{
+      const text=s?.text;
+      const type=text==null ? 0 : typeof text==='string' ? 1 : 2;
+      const body=type===1 ? text : '';
+      if (!ids.has(text)) ids.set(text,ids.size);
+      size+=41+body.length*2;
+      return {body,type,id:ids.get(text),users:s?.users==null ? 0 : scalar(s.users),score:scalar(s?.score),
+        group,i,start:i ? 0 : 1 | +!!role<<1 | vendor<<2};
+    });
+    if (bytes+size>8388608 || rows.length+block.length>100000) flush();
+    const base=rows.length;
+    for (const r of block) { r.id+=base; rows.push(r); }
+    bytes+=size;
+  }
+  flush();
+  return result;
 }
 
 function address(v) {
@@ -148,15 +174,112 @@ function relay(candidates, goal) {
   }
   return dirty;
 }
-function strengths(kind, scores) {
-  return batch(mode.strengths,scores.map(value => [kind,scalar(value)])).selected.map(({r}) => r[2]);
+// REG-FN-MERGE (tests/wasm-auto-rank.test.mjs). Read both arrays at
+// the actual merge point. Another address can share the target array and
+// the next input can alias it. Publish the original objects after reset.
+function appendLabels(target, incoming) {
+  if (!Array.isArray(incoming) || !incoming.length) return;
+  const ids = new Map(), n = target.length + incoming.length;
+  if (n > 1000000) autoWasmRequired('auto_function_merge','labels');
+  const texts = new Uint32Array(n);
+  let at = 0;
+  for (const list of [target,incoming]) for (const item of list) {
+    if (at>=target.length && !item) { texts[at++]=0xffffffff; continue; }
+    const text = item?.text;
+    if (!ids.has(text)) ids.set(text,ids.size);
+    texts[at++] = ids.get(text);
+  }
+  const existing = target.length;
+  const order = requireAutoBatch('auto_function_merge','hex_auto_function',8*n,(run,buffer,ptr) => {
+    const view = new Uint32Array(buffer,ptr,n);
+    view.set(texts);
+    const count = run(ptr,8*n,mode.mergeLabels,existing,n);
+    return count < 0 || count > n-existing ? null : view.slice(0,count);
+  });
+  for (const i of order) target.push(incoming[i]);
+}
+
+function attachOwners(pending) {
+  if (!pending.length) return;
+  const ids = new Map(), extra = [];
+  function token(name) {
+    if (!ids.has(name)) ids.set(name,ids.size);
+    return ids.get(name);
+  }
+  const rows = pending.map(({candidate,seed}) => {
+    const at = extra.length;
+    for (const [i,e] of candidate.evidence.entries()) {
+      if (e.code==='fn-owner-class') extra.push(token(e.detail?.className),+(e.detail?.via==='cxx-rtti'),i);
+    }
+    return [(extra.length-at)/3,token(seed.className)];
+  });
+  for (const {i,r} of batch(mode.owners,rows,[],extra).selected) {
+    const {candidate,seed,strength} = pending[i];
+    const item = evidence('fn-owner-class',strength,{
+      className:seed.className,slotIndex:seed.slotIndex,via:seed.via,
+    });
+    if (r[2]<0) candidate.evidence.push(item);
+    else candidate.evidence[r[2]]=item;
+  }
+}
+
+function mergeFunctions(api,o,goal,shapes,rtti,stringsByFunc,candidates,byKey) {
+  const ids = new Map(), rows = [];
+  function add(key,kind,score) {
+    if (!ids.has(key)) ids.set(key,ids.size);
+    rows.push([ids.get(key),kind,scalar(score)]);
+  }
+  const ranked = [], indices=[];
+  for (const [i,c] of api.inputs.entries()) {
+    const addr=c?.addr;
+    if (addr==null) continue;
+    add(addr.toString(),0,null);
+    ranked.push(c);
+    indices.push(i);
+  }
+  const seeds = Array.from(shapes.values());
+  for (const s of seeds) add(s.addr.toString(),1,s.score);
+  const start = ranked.length + seeds.length;
+  for (const s of rtti) add(s.addr.toString(),2,s.rankScore);
+  const sources = [], pending = [];
+  const {selected,header} = batch(mode.merge,rows);
+  // After the first duplicate, an earlier append can change a later
+  // input by reference. Read those labels only when building the row.
+  const projected = api.project(ranked.slice(0,header[0]));
+  for (const {i,r} of selected) {
+    const first = r[3], seed = i<start ? seeds[i-ranked.length] : rtti[i-start];
+    if (i===first) {
+      let candidate;
+      if (i<ranked.length) candidate=api.build(ranked[i],indices[i],projected[i]);
+      else {
+        const addr=seed.addr, name=typeof o.symbols?.nameAt==='function' ? o.symbols.nameAt(addr)||null : null;
+        const strings = i>=start && stringsByFunc ? (stringsByFunc.get(addr)||[]).map(text=>({text})) : [];
+        candidate=api.build({addr,name,reasons:[],strings});
+      }
+      sources[i]=candidate;
+      candidates.push(candidate);
+      byKey.set(candidate.key,candidate);
+    } else if (i<ranked.length) {
+      // Preserve any validation error in a discarded ranked row.
+      api.build(ranked[i],indices[i],projected[i]);
+      appendLabels(sources[first].strings,ranked[i].strings);
+    }
+    const candidate=sources[first];
+    if (i>=start) {
+      if (r[5]) { attachOwners(pending); pending.length=0; }
+      pending.push({candidate,seed,strength:r[4]});
+    }
+    else if (i>=ranked.length) candidate.evidence.push(evidence('fn-shape-site',r[4],{
+      offset:seed.offset,goal:goal.id,sites:seed.sites,
+    }));
+  }
+  attachOwners(pending);
 }
 export function autoFunctions(o, goal, ranked) {
   const dict = rankDictionary(), column = GOALS.findIndex(g => g.id === goal.id);
   const lookup = lookupForAutoGoal(goal) || automaticLookups(dict).forGoal(goal);
   const flags = goalFlags(goal,o.program,presetScopeLexicon.values.has(goal.id));
   const rawTotal = Number(o.functionCount || o.symbols?.functionCount || 2000);
-  const universe = batch(mode.reasons,[],[rawTotal]).header[0];
   const names = new Map([[null,{flags:1,length:0}]]);
   function preload(values) {
     const texts = [...new Set(values)].filter(t => t && !names.has(t));
@@ -165,22 +288,40 @@ export function autoFunctions(o, goal, ranked) {
   const inputs = batch(mode.ranked,ranked.map(c => [+(c?.addr != null)])).selected.map(({i}) => ranked[i]);
   preload(inputs.map(c => c.name));
   const owners=o.fields ? o.autoEvidence.location.ownersFor(o.fields,inputs) : [];
-  function build(c,index) {
+  const universe = batch(mode.reasons,[],[rawTotal]).header[0];
+  function project(list) {
+    let rows=[];
+    const reasons=list.map(()=>[]);
+    function flush() {
+      for (const {r} of batch(mode.reasons,rows,[rawTotal,0,1]).selected) reasons[r[4]].push(r);
+      rows=[];
+    }
+    const packed=labels(list,flags,universe,(c,group)=>{
+      const name=c.name || null;
+      if (!names.has(name)) preload([name]);
+      const details=names.get(name), source=c.reasons || [];
+      if (rows.length+source.length>60000) flush();
+      const low=+!!(c.vendor?.confidence && c.vendor.confidence!=='high');
+      for (let i=0;i<source.length;++i) {
+        const id=reasonCodes.indexOf(source[i].code);
+        rows.push([id<0 ? 0 : id,source[i].points,0,0,group,low,i]);
+      }
+      return {source,name,details,strings:c.strings || [],vendor:encodeVendor(c.vendor),
+        role:details.flags,hits:[],reasons:reasons[group]};
+    });
+    if (rows.length) flush();
+    return packed;
+  }
+  function build(c,index,projected=undefined) {
     const ev = [], owner = !o.fields ? null : index==null ? o.autoEvidence.location.ownerOf(o.fields,c.addr) : owners[index];
-    const name = c.name || null;
-    preload([name]);
-    const details = names.get(name);
-    const reasons = c.reasons || [];
-    const rows = reasons.map(r => [reasonCodes.indexOf(r.code) < 0 ? 0 : reasonCodes.indexOf(r.code), r.points]);
-    const low = +!!(c.vendor?.confidence && c.vendor.confidence !== 'high');
-    for (const {i,r} of batch(mode.reasons,rows,[rawTotal,low]).selected) {
-      const detail = reasons[i].detail;
-      const value = r[2] === 1 && detail?.text ? {...detail,sourceKey:'string:'+detail.text} : detail;
+    const {source,name,details,strings,hits,reasons}=projected ?? project([c])[0];
+    for (const r of reasons) {
+      const detail=source[r[6]].detail;
+      const value=r[2]===1 && detail?.text ? {...detail,sourceKey:'string:'+detail.text} : detail;
       ev.push(evidence(outputs[r[2]],r[3],value));
     }
-    const strings = c.strings || [];
-    for (const {i,lr} of labels(strings,flags,encodeVendor(c.vendor),universe,details.flags)) {
-      const {text,addr,site,users} = strings[i];
+    for (const {i,lr} of hits) {
+      const {text,addr,site,users}=strings[i];
       ev.push(evidence('fn-string-exclusive',1,{text,addr,site,users,of:universe,sourceKey:'string:'+text},lr));
     }
     if (owner) {
@@ -193,7 +334,7 @@ export function autoFunctions(o, goal, ranked) {
     return {key:c.addr.toString(),kind:'function',addr:c.addr,name,owner,stats:c.stats || null,strings,
       evidence:ev,verifications:[],updates:[],fusion:null};
   }
-  return {build,inputs,universe,preload,verify,relay,strengths,shapeSeeds,callers,localCores};
+  return {build,inputs,universe,project,preload,verify,relay,mergeFunctions,shapeSeeds,callers,localCores};
 }
 
 // ProgramIndex owns the adjacency lists and their work budget. Keep those

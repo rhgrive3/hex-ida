@@ -101,13 +101,28 @@ with `AUTO_WASM_REQUIRED`.
   shared evidence header. Command 24 emits the scores for global ordering.
   Command 25 emits 20 summary values and the fusion record for each selected
   row. The limit applies after global ordering, including ties across packets.
-
 - `hex_auto_fusion` commands 26 and 27 retain the 52-f64 header and
   outputs of commands 5 and 20. Each of 1–4096 rows has six f64 values.
   The first is a six-bit mask for verified evidence, missing physical
   offset, verified candidate, checked, null offset and peripheral scope
   (low bit first). Log odds, raw log odds, name contribution, corroboration
   scale and verification contribution follow. The m argument is zero.
+
+- `hex_auto_function` stage 15 merges ranked, shape and RTTI inputs by
+  dense key ID. The first three inputs are key, source and strength input.
+  Columns 3–5 return the first row, strength and repeated-owner flag.
+  Header 0 marks the first ranked duplicate or the row count. Stage 16
+  takes the existing length and combined length, with one u32 text ID and
+  one u32 scratch slot per element. It returns incoming positions to append.
+  A missing incoming entry uses ID 0xffffffff. Stage 17 takes a count and
+  class ID per candidate, followed by owner triples (class ID, RTTI flag,
+  evidence index). Retained rows return an index to replace or −1 to append.
+- `hex_auto_function_labels` accepts count bit 31 for grouped rows. The
+  first row of each group has bit 0 set in the selection word, the role
+  flag in bit 1 and the vendor in bits 2–5. Text IDs are local to the
+  packet and disjoint across groups. Each result is zero or rank 1–4 in
+  its own group. Grouped reason rows use header 2 and row columns 4–5
+  for group and low vendor confidence.
 
 The automatic worker receives a private instruction window with one u32 word
 and two display strings per row. The sender retains the disassembly chunks.
