@@ -383,3 +383,36 @@ test('REG-IR-RODATA: only read immutable sections as external jump tables', () =
     if (writable !== false) assert.doesNotMatch(result.pseudocode, /\bswitch\s*\(/);
   }
 });
+
+test('B10-002: invalid IR probes reject before committing dynamic pages', () => {
+  const module = new WebAssembly.Module(fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url)));
+  const ex = new WebAssembly.Instance(module).exports;
+  assert.equal(ex.hex_engine_init(), HEX_OK);
+  const p = ex.hex_engine_scratch_alloc(4);
+  assert.ok(p);
+  const before = ex.memory.buffer.byteLength;
+  for (const [ptr, n, stage] of [[0, 0x100000, 1], [p, 0, 1], [p, 8193, 8]]) {
+    assert.equal(ex.hex_engine_decompile_arm64_ir_v2_probe(ptr, n, 0x1000, 0), stage);
+    assert.equal(ex.memory.buffer.byteLength, before);
+  }
+  new Uint32Array(ex.memory.buffer, p, 1)[0] = 0xd65f03c0;
+  assert.equal(ex.hex_engine_decompile_arm64_ir_v2_probe(p, 1, 0x1000, 0), 0);
+});
+
+test('A64W-R3-002: large low-pressure functions do not commit the maximum scratch tier', () => {
+  const module = new WebAssembly.Module(fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url)));
+  const ex = new WebAssembly.Instance(module).exports;
+  assert.equal(ex.hex_engine_init(), HEX_OK);
+  const p = ex.hex_engine_scratch_alloc(8192 * 4);
+  assert.ok(p);
+  const before = ex.memory.buffer.byteLength;
+  for (const n of [4096, 8192]) {
+    const words = new Uint32Array(ex.memory.buffer, p, n);
+    words.fill(0xd503201f);
+    words[n - 1] = 0xd65f03c0;
+    assert.equal(ex.hex_engine_decompile_arm64(p, n, 0x1000n, 0, 0, 1), HEX_OK);
+    assert.equal(ex.hex_engine_decompile_get_emitter_id(), 1);
+    // Up to 8 MiB shared scratch, 4 MiB emit, 18 MiB dynamic scratch.
+    assert.ok(ex.memory.buffer.byteLength - before <= 30 * 1024 * 1024);
+  }
+});

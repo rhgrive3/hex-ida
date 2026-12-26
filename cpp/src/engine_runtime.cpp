@@ -470,10 +470,19 @@ static HexStatus hex_engine_decompile_arm64_core(
   ScopedPageLease scratch_lease{};
   hex::Arena dynamic_scratch_arena;
   bool lease_oom = false;
-  hex::Arena* active_emit = select_decomp_emit_arena(word_count, &lease_oom);
+  // A64W-R3-002: a cold 8192-word NOP/RET input fits the 18 MiB tier.
+  // WASM pages cannot shrink. Start there and retain the capped OOM retry
+  // below for dense IR. Always pass the true word count to the pipeline
+  // (wave3-wasm-engine-bridge.test.mjs).
+#if defined(__wasm__)
+  const uint32_t first_tier = word_count > 2048u ? 2048u : word_count;
+#else
+  const uint32_t first_tier = word_count;
+#endif
+  hex::Arena* active_emit = select_decomp_emit_arena(first_tier, &lease_oom);
   if (lease_oom || !active_emit) return HEX_ERR_OOM;
   hex::Arena* active_scratch = select_decomp_scratch_arena(
-      word_count, scratch_lease, dynamic_scratch_arena, &lease_oom);
+      first_tier, scratch_lease, dynamic_scratch_arena, &lease_oom);
   if (lease_oom || !active_scratch) return HEX_ERR_OOM;
 
   hex::decompiler::passes::set_ir_pipeline_scratch_arena(active_scratch);
@@ -623,6 +632,11 @@ uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
   if (!g_initialized) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
   clear_last_output();
+  // B10-002: probe(nullptr, 0x100000) must fail at decode before a
+  // dynamic lease grows memory. Preserve IR stage precedence for invalid
+  // input versus a budget error (wave3-wasm-engine-bridge.test.mjs).
+  if (!words || !n) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
+  if (n > HEX_ENGINE_MAX_DECOMP_WORDS) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_BUDGET);
   ScopedPageLease scratch_lease{};
   hex::Arena dynamic_scratch_arena;
   bool lease_oom = false;
