@@ -187,8 +187,8 @@ export function createEngineClient({
       const id = nextId++;
       return new Promise((resolve, reject) => {
         // #10194 ERR-R4-001 (tests/platform/engine-worker.test.mjs):
-        // an unacknowledged binary.load must release queued calls. Only
-        // transport setup has a deadline, never the analysis itself.
+        // An unacknowledged binary.load must release queued calls.
+        // clock-ok: retire an unresponsive transport before dispatch. Analysis uses only work budgets.
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error(`Worker rehydration failed during ${method}: timed out`));

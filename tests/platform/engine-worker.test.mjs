@@ -658,3 +658,32 @@ test('#10194 ERR-R4-002: abort transport failure retires the worker and exposes 
     await client.dispose();
   }
 });
+
+test('#10194 ERR-R4-001: a transport deadline never shortens dispatched analysis', async () => {
+  const client = createEngineClient({
+    rehydrateTimeoutMs: 5,
+    workerFactory() {
+      let deliver;
+      return {
+        onMessage(fn) { deliver = fn; },
+        onError() {},
+        terminate() {},
+        postMessage({ method, id }) {
+          const reply = () => deliver({ type:'result', id, ok:true, value:42 });
+          if (method === 'wasm.runStructuralAnalysis') setTimeout(reply, 25);
+          else queueMicrotask(reply);
+        },
+      };
+    },
+  });
+  try {
+    await client.loadBinary('retained', Uint8Array.of(1), { retainForRespawn:true });
+    await client.respawn();
+    const result = await client.call('wasm.runStructuralAnalysis', {}, { budgetUnits:100 });
+    assert.equal(result.value, 42);
+    assert.equal(client.pendingCount, 0);
+    assert.equal(client.generation, 2);
+  } finally {
+    await client.dispose();
+  }
+});
