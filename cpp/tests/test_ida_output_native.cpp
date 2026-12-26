@@ -12,14 +12,15 @@
 using namespace hex_decomp;
 static std::string str(Str x) { return std::string(x.p, x.n); }
 static std::string tidy(std::vector<std::string> lines,
-                        const HexExprTidyKv* global = nullptr) {
+                        const HexExprTidyKv* global = nullptr,
+                        size_t declaration_count = 1) {
   std::vector<HexExprTidyRec> recs(lines.size());
   std::string text = "int f()";
   for (size_t i = 0; i < lines.size(); i++) {
     auto& r = recs[i];
     r.code_off = text.size();
     r.code_len = lines[i].size();
-    if (!i) r.flags = HEX_EXPR_REC_IS_DECL;
+    if (i < declaration_count) r.flags = HEX_EXPR_REC_IS_DECL;
     text += lines[i];
   }
   HexExprTidyEdit edits[20]{};
@@ -200,6 +201,9 @@ int main() {
   for (auto use : {"foo(a);", "p = a;"})
     assert(tidy({"unsigned int a[3];", use, "return (int)a[0];"}) ==
            "unsigned int a[3];");
+  // OUT-R7-002: unlike p = a, a declaration initializer has no parent node.
+  assert(tidy({"unsigned int a[3];", "unsigned int *p = a;", "return (int)a[0];"},
+              nullptr, 2) == "unsigned int a[3];");
   assert(tidy({"unsigned int a[3];", "return (int)a[0];"}) == "int a[3];");
   for (auto kv :
        {HexExprTidyKv{65535, 4, 0, 3}, HexExprTidyKv{1, UINT32_MAX, 0, 3},

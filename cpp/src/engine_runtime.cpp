@@ -63,7 +63,9 @@ extern "C" uint32_t hex_type_arena_reserved_end_page(void) __attribute__((weak))
 // Rebinding the engine invalidates both views, including on a failed upgrade.
 struct DecompMemory {
 #if !defined(__wasm__)
-  alignas(64) uint8_t native_pool[kNativeDecompPoolBytes];
+  // PR #10197: embedding the pool beside PageBroker's nonzero defaults
+  // adds 42 MiB to .data. Give it separate zero-initialized storage in BSS.
+  alignas(64) static inline uint8_t native_pool[kNativeDecompPoolBytes]{};
 #endif
   hex::core::PageBroker broker{};
   hex::core::PageSpan emit_lease{};
@@ -79,6 +81,11 @@ struct DecompMemory {
     scratch_arena.init_fixed(nullptr, 0u);
   }
 };
+
+#if !defined(__wasm__)
+static_assert(sizeof(DecompMemory) < kNativeDecompPoolBytes,
+              "Keep native pool storage separate from initialized lease state");
+#endif
 
 // Keep startup constant-initialized. A dynamic WASM constructor can run
 // again at each exported entry and invalidate already-bound arena views.
@@ -114,8 +121,8 @@ void ensure_decomp_broker_initialized() {
       start_page, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes);
 #else
   (void)broker.init_native(
-      g_decomp_memory.native_pool, sizeof(g_decomp_memory.native_pool),
-      HEX_PROFILE_MOBILE, static_cast<uint32_t>(sizeof(g_decomp_memory.native_pool)));
+      DecompMemory::native_pool, kNativeDecompPoolBytes,
+      HEX_PROFILE_MOBILE, static_cast<uint32_t>(kNativeDecompPoolBytes));
 #endif
 }
 

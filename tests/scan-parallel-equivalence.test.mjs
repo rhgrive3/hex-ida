@@ -2021,6 +2021,27 @@ test('REG-SCAN-BATCH: release failed or cancelled sessions and discard partial r
   assert.equal(disposed, 2, 'invalid boundary must not enter the native scanner');
 });
 
+test('PR #10197: a RETAASPPC label is an address xref and creates no loop edge', async () => {
+  const base = 0x1000n, target = base + 8n;
+  const words = [encB(base, target), encLdrLit64(1, base + 4n, target), encMovReg64(2, 3), 0x5500003f];
+  const file = makeFileFromBytes('ret-label.bin', wordsToBytes(words));
+  const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+  for (const standalone of [true, false]) {
+    const worker = createClassicLegacyWorker({ standalone });
+    await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
+    const hits = await worker.call('xrefs', { regionId:region.id, target });
+    assert.deepEqual(Array.from(hits.results, hit => [hit.addr, hit.kind]), [
+      [base, 'branch'], [base + 4n, 'load'], [base + 12n, 'address'],
+    ]);
+    // Also exercise the prepass without scan-core.js. A false back edge
+    // to the MOV would invalidate x2 at the authentication label.
+    if (standalone) worker.sandbox.importScripts('./worker-loop-unconditional-fix.js');
+    const pass = await worker.sandbox.__backwardLoopEntryKills(region, 99, 1);
+    assert.equal(pass.cancelled, false);
+    assert.equal(pass.entries.size, 0);
+  }
+});
+
 test('REG-PRFM-PRFOP: prefetch emits an address reference without writing the matching GP register', async () => {
   const bridge = await import('../js/core/hex-engine-bridge.js');
   const { HexScanCore:core } = createVmScanWorker();

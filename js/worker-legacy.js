@@ -3608,6 +3608,13 @@ const wordTarget = Words.wordTarget;
 const pcRelTarget = Words.pcRelTarget;
 const pairedOffset = Words.pairedOffset;
 
+function directXrefKind(kind) {
+  // PR #10197: RETAASPPC #-4 (0x5500003f) uses PC-4 for authentication.
+  // Keep that address out of branch xrefs (scan-parallel-equivalence.test.mjs).
+  if (kind === Words.KIND.RET) return 'address';
+  return kind === Words.KIND.LITERAL ? 'load' : 'branch';
+}
+
 /**
  * `target` を指している命令を region の中から探す。
  * 直接の分岐に加えて、adrp + add / adrp + ldr の 2 行組も解決する
@@ -3647,7 +3654,7 @@ async function findXrefs({ regionId, target, limit, requestId, epoch }, region =
       const kind = Words.classifyWord(w);
       const direct = wordTarget(w, pc);
       if (direct !== null && direct === want) {
-        out.push({ row: byteOff / 4, addr: pc, kind: kind === Words.KIND.LITERAL ? 'load' : 'branch' });
+        out.push({ row: byteOff / 4, addr: pc, kind: directXrefKind(kind) });
         if (out.length >= cap) break;
       }
       if (kind === Words.KIND.CALL || kind === Words.KIND.INDCALL ||
