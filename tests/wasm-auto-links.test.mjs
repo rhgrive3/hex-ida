@@ -683,6 +683,14 @@ test('REG-XREF-RESIDENT: gaps, duplicate starts, cross-page table cursors and in
     assert.deepEqual([...words.slice(17,21)],[0,2,1,1]);
     assert.notEqual(ex.hex_auto_xref(ptr,bytes-4,22,n,ranges),0);
     input();
+    const ranges64=new BigUint64Array(ex.memory.buffer,ptr,6);
+    for (const invalid of [[8n,9n,6n,7n],[2n,2n,6n,8n],[2n,4n,6n,5n]]) {
+      ranges64.set(invalid);
+      const before=words.slice();
+      assert.notEqual(run(),0);
+      assert.deepEqual(words,before);
+    }
+    ranges64.set([2n,4n,6n,8n]);
     words[23]=7;
     assert.notEqual(run(),0);
     words[15]=0xffffffff;

@@ -431,6 +431,12 @@ bool resolveLinks(U* p,U words,U n,U ranges) {
   auto* header=cursor+tables;
   auto* events=header+4;
   const auto* keys=reinterpret_cast<const V*>(p);
+  // The export also accepts direct packets. Validate before writing
+  // any counters or cursors, even when no event visits the bad span.
+  for (U i=0;i<ranges;++i) {
+    const V start=keys[2*i],end=keys[2*i+1];
+    if ((i && start<keys[2*i-2]) || (end && end<=start)) return false;
+  }
   U used=0;
   for (U i=0;i<n;++i) {
     const auto* row=events+4*i;
