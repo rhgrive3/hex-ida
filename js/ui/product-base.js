@@ -67,6 +67,8 @@ import {
 import { createAssemblyPane } from './assembly-pane.js';
 import { createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
+import { WIDE_WINDOW } from './window-size.js';
+import { indexColumns } from './index-columns.js';
 
 
 function normalizeNodeAddr(raw) {
@@ -2831,6 +2833,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
         columns.append(column);
       }
       content.append(columns);
+    } else {
+      const columns = indexColumns(scope);
+      if (columns) content.append(columns);
     }
     content.append(virtual.root);
     const more = content.querySelector('.ui-explorer-more');
@@ -6487,7 +6492,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   const modeToolbar = modeSwitch?.parentNode || null;
   const modeHome = explainBtn?.nextSibling || null;
   const modes = h('span', 'addr-modes');
-  const wideMq = typeof window !== 'undefined' ? window.matchMedia?.('(min-width: 900px)') : null;
+  const wideMq = typeof window !== 'undefined' ? window.matchMedia?.(WIDE_WINDOW) : null;
   const placeModes = () => {
     if (!modeSwitch || !explainBtn || !modeToolbar || !wideMq) return;
     const inBar = !!wideMq.matches;
@@ -8058,7 +8063,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     const hasFile = !!app.store.get('fileInfo');
     menu([
       ...(hasFile ? [
-        ...(globalThis.matchMedia?.('(min-width: 900px) and (max-width: 1279px)')?.matches ? [
+        ...(globalThis.matchMedia?.('(max-width: 1279px)')?.matches ? [
           { header: text('編集', 'Edit'), section: true },
           { label: text('バイト検索', 'Find bytes'), action: () => showSearchPanel(app, { kind: 'hex' }) },
           { label: undoBtn.title, disabled: undoBtn.disabled, action: () => undoBtn.click() },

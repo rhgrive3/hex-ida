@@ -345,6 +345,7 @@ export function placeWorkspaceTabs(s, tabbar) {
 // Evidence and Runtime tabs. Keep paging controls outside the ARIA tablist.
 export function tabRail(tabs) {
   const rail = h('div', 'ui-tab-rail');
+  rail.dataset.label = tabs.getAttribute?.('aria-label') || '';
   const arrow = (forward) => uiButton(forward ? '›' : '‹', {
     cls: forward ? 'ui-tab-forward' : 'ui-tab-back',
     ariaLabel: forward ? (isJa() ? '右のタブを表示' : 'Show tabs to the right')

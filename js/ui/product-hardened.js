@@ -15,6 +15,8 @@ import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
 import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
 import { markMission } from './mission.js';
+import { WIDE_WINDOW } from './window-size.js';
+import { indexColumns } from './index-columns.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -854,7 +856,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             if (featured && i < 4) entry.style.setProperty('--delay', (i * 45) + 'ms');
             rows.append(entry);
           });
-          if (featured && globalThis.matchMedia?.('(min-width: 920px)')?.matches && rows.firstElementChild?.nativeDetail) {
+          if (featured && globalThis.matchMedia?.(WIDE_WINDOW)?.matches && rows.firstElementChild?.nativeDetail) {
             const split = h('div', 'nt-split');
             const pane = h('div', 'nt-split-detail');
             const choose = (entry) => {
@@ -939,6 +941,7 @@ function runAutomaticAnalysis(app, router) {
 
 function renderCanonicalStrings(app, router, route, meta, queries) {
   const s = screen(text('索引', 'Explorer'), { id:'explorer' });
+  s.root.dataset.scope = 'strings';
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, 'strings', (id) => router.navigate(`/explorer/${id}` + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId:'ui-explorer-panel', label:text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
@@ -1055,7 +1058,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null,
         });
       };
-      virtual = new VirtualList({ items, rowHeight:indexRowHeight(), ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
+      virtual = new VirtualList({ items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete') {
         nodes.push(buildPartialNotice());
@@ -1064,7 +1067,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         const doneNote = buildCanonicalStringsCompleteNote(total, epochNote);
         nodes.push(h('p', doneNote.className, doneNote.text));
       }
-      nodes.push(virtual.root);
+      nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);
       if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
     } catch (error) {

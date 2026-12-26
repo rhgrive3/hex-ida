@@ -127,47 +127,15 @@
             <button class="linkbtn" id="btn-learn-2" type="button" data-i18n="help.learn">ARM64 入門</button>
           </div>
         </div>
-        <!-- Five instructions from the built-in ARM64 sample, _apply_damage, in the
-             dark syntax colours of css/tokens.css (this page is always dark). -->
-        <svg class="empty-mark" viewBox="0 0 600 380" fill="none" aria-hidden="true" focusable="false">
-          <rect x="1" y="1" width="598" height="378" rx="14" fill="#151d30" stroke="#35425f"/>
-          <path d="M1 60H599M1 274H599" stroke="#35425f"/>
-          <rect x="1" y="191" width="598" height="36" fill="#273661"/>
-          <path d="M2 191v36" stroke="#98abff" stroke-width="4"/>
-          <g font-family="var(--ui-mono)" font-size="17" fill="#e1e8fc">
-            <text x="25" y="38" font-size="20" font-weight="600">_apply_damage</text>
-            <text x="573" y="38" text-anchor="end" fill="#a9b7d2">ARM64</text>
-            <g fill="#95a6c8">
-              <text x="24" y="107">10000049C</text>
-              <text x="24" y="143">1000004A0</text>
-              <text x="24" y="179">1000004A4</text>
-              <text x="24" y="215" fill="#d9e3ff">1000004A8</text>
-              <text x="24" y="251">1000004AC</text>
-            </g>
-            <g fill="#b4c2df">
-              <text x="146" y="107">08 20 40 B9</text>
-              <text x="146" y="143">09 24 40 B9</text>
-              <text x="146" y="179">29 7C 09 1B</text>
-              <text x="146" y="215" fill="#fff">08 01 09 4B</text>
-              <text x="146" y="251">08 20 00 B9</text>
-            </g>
-            <g fill="#9ec7ff" font-weight="600">
-              <text x="301" y="107">ldr</text>
-              <text x="301" y="143">ldr</text>
-              <text x="301" y="179">mul</text>
-              <text x="301" y="215">sub</text>
-              <text x="301" y="251">str</text>
-            </g>
-            <text x="353" y="107"><tspan fill="#7fd1c7">w8</tspan>, [<tspan fill="#7fd1c7">x0</tspan>, <tspan fill="#f2c27b">#0x20</tspan>]</text>
-            <text x="353" y="143"><tspan fill="#7fd1c7">w9</tspan>, [<tspan fill="#7fd1c7">x0</tspan>, <tspan fill="#f2c27b">#0x24</tspan>]</text>
-            <text x="353" y="179"><tspan fill="#7fd1c7">w9</tspan>, <tspan fill="#7fd1c7">w1</tspan>, <tspan fill="#7fd1c7">w9</tspan></text>
-            <text x="353" y="215"><tspan fill="#7fd1c7">w8</tspan>, <tspan fill="#7fd1c7">w8</tspan>, <tspan fill="#7fd1c7">w9</tspan></text>
-            <text x="353" y="251"><tspan fill="#7fd1c7">w8</tspan>, [<tspan fill="#7fd1c7">x0</tspan>, <tspan fill="#f2c27b">#0x20</tspan>]</text>
-            <path fill="none" d="M482 209H559V311H420m8-7-8 7 8 7" stroke="#9cafff" stroke-linejoin="round" stroke-width="2"/>
-            <text x="25" y="317" fill="#9cafff">C</text>
-            <text x="80" y="317" font-size="20">v2 = a1[<tspan fill="#f2c27b">8</tspan>] - a2 * a1[<tspan fill="#f2c27b">9</tspan>];</text>
-            <text x="80" y="350" font-size="20">a1[<tspan fill="#f2c27b">8</tspan>] = v2;</text>
-          </g>
+        <svg class="empty-mark" viewBox="0 0 96 96" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="empty-mark-plate" x2="0" y2="1"><stop stop-color="#2b2f3a"/><stop offset="1" stop-color="#0c0e14"/></linearGradient>
+            <linearGradient id="empty-mark-line" x2="0" y2="1"><stop stop-color="#4fe0ff"/><stop offset="1" stop-color="#2f5cff"/></linearGradient>
+          </defs>
+          <rect x="4" y="4" width="88" height="88" rx="20" fill="url(#empty-mark-plate)"/>
+          <rect x="4.5" y="4.5" width="87" height="87" rx="19.5" fill="none" stroke="#fff" stroke-opacity=".16"/>
+          <path d="M48 17 75 32.5v31L48 79 21 63.5v-31z" fill="none" stroke="url(#empty-mark-line)" stroke-width="4" stroke-linejoin="round"/>
+          <path d="M38 35v26M58 35v26M38 48h20" fill="none" stroke="url(#empty-mark-line)" stroke-width="7" stroke-linecap="round"/>
         </svg>
       </div>
     </div>
