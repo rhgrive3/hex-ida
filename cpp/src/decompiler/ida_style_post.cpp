@@ -15096,20 +15096,10 @@ static bool is_bb_boundary_rec(const StyleRec& r) {
 }
 
 static void push_i64_str(VolatileArena& a, StrBuf& sb, int64_t v) {
-  if (v < 0) {
-    sb.push_ch(a, '-');
-    uint64_t uv = static_cast<uint64_t>(-v);
-    char tmp[24];
-    uint32_t k = 0u;
-    do { tmp[k++] = static_cast<char>('0' + (uv % 10ULL)); uv /= 10ULL; } while (uv > 0ULL);
-    while (k > 0u) sb.push_ch(a, tmp[--k]);
-  } else {
-    uint64_t uv = static_cast<uint64_t>(v);
-    char tmp[24];
-    uint32_t k = 0u;
-    do { tmp[k++] = static_cast<char>('0' + (uv % 10ULL)); uv /= 10ULL; } while (uv > 0ULL);
-    while (k > 0u) sb.push_ch(a, tmp[--k]);
-  }
+  // MEM-R8-001: form |INT64_MIN| in unsigned arithmetic.
+  if (v < 0) sb.push_ch(a, '-');
+  const uint64_t bits = static_cast<uint64_t>(v);
+  sb.push_u64(a, v < 0 ? 0ULL - bits : bits);
 }
 
 struct ArrayDeclInfo {
@@ -15299,7 +15289,7 @@ void coalesce_const_mem_stores(
           sb.push_ch(a, '(');
           sb.push_str(a, base);
           sb.push_c(a, " - ");
-          push_i64_str(a, sb, -min_off);
+          sb.push_u64(a, 0ULL - static_cast<uint64_t>(min_off));
           sb.push_ch(a, ')');
         }
       } else {
@@ -15314,7 +15304,7 @@ void coalesce_const_mem_stores(
           sb.push_c(a, "(uint8_t *)");
           sb.push_str(a, base);
           sb.push_c(a, " - ");
-          push_i64_str(a, sb, -min_off);
+          sb.push_u64(a, 0ULL - static_cast<uint64_t>(min_off));
         }
       }
       sb.push_c(a, ", ");
@@ -15570,7 +15560,7 @@ void coalesce_const_mem_stores(
         sb.push_ch(a, '(');
         sb.push_str(a, base);
         sb.push_c(a, " - ");
-        push_i64_str(a, sb, -off);
+        sb.push_u64(a, 0ULL - static_cast<uint64_t>(off));
         sb.push_ch(a, ')');
       }
     } else {
@@ -15585,7 +15575,7 @@ void coalesce_const_mem_stores(
         sb.push_c(a, is_src ? "(const uint8_t *)" : "(uint8_t *)");
         sb.push_str(a, base);
         sb.push_c(a, " - ");
-        push_i64_str(a, sb, -off);
+        sb.push_u64(a, 0ULL - static_cast<uint64_t>(off));
       }
     }
   };

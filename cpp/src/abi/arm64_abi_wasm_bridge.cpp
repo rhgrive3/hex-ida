@@ -177,12 +177,15 @@ class JsonReader {
     return pool_alloc_str(tmp, tlen);
   }
 
-  int32_t parse_value() {
+  int32_t parse_value(uint32_t depth = 0u) {
     skip_ws();
     if (pos_ >= len_) return -1;
     const char c = buf_[pos_];
-    if (c == '{') return parse_obj();
-    if (c == '[') return parse_arr();
+    // MEM-001 (arm64-abi-wasm-js-conformance): the node budget alone
+    // allows thousands of containers on the WASM call stack.
+    if (depth >= 64u && (c == '{' || c == '[')) return -1;
+    if (c == '{') return parse_obj(depth + 1u);
+    if (c == '[') return parse_arr(depth + 1u);
     if (c == '"') {
       const char* s = parse_string();
       if (!s) return -1;
@@ -277,7 +280,7 @@ class JsonReader {
     return id;
   }
 
-  int32_t parse_arr() {
+  int32_t parse_arr(uint32_t depth) {
     ++pos_;  // '['
     const int32_t arr_id = alloc_node(JsonNode::ARR);
     if (arr_id < 0) return -1;
@@ -288,7 +291,7 @@ class JsonReader {
     }
     int32_t prev_child = -1;
     while (true) {
-      const int32_t elem = parse_value();
+      const int32_t elem = parse_value(depth);
       if (elem < 0) return -1;
       if (prev_child < 0) {
         g_ws.nodes[arr_id].first_child = elem;
@@ -309,7 +312,7 @@ class JsonReader {
     return arr_id;
   }
 
-  int32_t parse_obj() {
+  int32_t parse_obj(uint32_t depth) {
     ++pos_;  // '{'
     const int32_t obj_id = alloc_node(JsonNode::OBJ);
     if (obj_id < 0) return -1;
@@ -326,7 +329,7 @@ class JsonReader {
       skip_ws();
       if (pos_ >= len_ || buf_[pos_] != ':') return -1;
       ++pos_;
-      const int32_t val = parse_value();
+      const int32_t val = parse_value(depth);
       if (val < 0) return -1;
       g_ws.nodes[val].key_str = key;
       if (prev_child < 0) {

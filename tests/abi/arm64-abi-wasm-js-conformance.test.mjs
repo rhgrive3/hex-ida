@@ -495,6 +495,16 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
   assert.equal(runRaw('a'.repeat(1024)), null);
   assert.equal(runRaw(String.raw`K\u00E4se`), null);
 
+  // PR #10194 MEM-001. Unknown fields also traverse the bounded JSON parser.
+  for (const [open, close] of [['[', ']'], ['{"a":', '}']]) {
+    const nested = depth => executeWasmClassifierText(wasmExports, swiftClassifier,
+      raw('').replace('""', open.repeat(depth) + '0' + close.repeat(depth)), 'nested JSON note');
+    assert.notEqual(nested(63), null);
+    assert.equal(nested(3000), null);
+    assert.equal(nested(64), null);
+    assert.notEqual(runRaw('after rejection'), null);
+  }
+
   // A named aggregate's structured return alias is sufficient without
   // duplicate top-level aggregate:true or pointer:false markers.
   const fields = Array.from({length:3}, (_, i) => ({type:'uint64_t',bits:64,bytes:8,alignment:8,byteOffset:8*i}));
