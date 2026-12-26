@@ -355,6 +355,12 @@ export function resolveSites(sites, o, visit) {
   if (!sites.length) return;
   const ranges = symbolRanges(o);
   if (!ranges.length) return;
+  siteResolver(ranges,o.textVa)(sites,visit);
+}
+
+// One normalized provider snapshot per synchronous link operation.
+// The next operation must see any changes to the caller's range table.
+export function siteResolver(ranges,textVa) {
   // REG-SITE-WINDOW: no range row is repacked for each hit window.
   // Keep bounded pages for very large provider tables. The consumer
   // runs only once scratch has been released.
@@ -368,28 +374,31 @@ export function resolveSites(sites, o, visit) {
     }
     return keys;
   }
-  const table=ranges.length<=width ? pack(0,ranges.length) : null;
-  for (let base=0;base<sites.length;base+=32768) {
-    const n=Math.min(32768,sites.length-base);
-    const state=new Uint32Array(2+6*n);
-    const input=new BigUint64Array(state.buffer);
-    input[0]=address(o.textVa) ?? 0n;
-    for (let i=0;i<n;++i) input[1+3*i]=sites[base+i].off;
-    for (let first=0;first<ranges.length;first+=width) {
-      const count=Math.min(width,ranges.length-first);
-      const keys=table ?? pack(first,count), size=state.byteLength+keys.byteLength;
-      requireAutoBatch('auto_structure.3','hex_auto_structure',size,(run,memory,ptr)=>{
-        const rows=new Uint32Array(memory,ptr,state.length);
-        rows.set(state);
-        new BigUint64Array(memory,ptr+state.byteLength,keys.length).set(keys);
-        if (run(ptr,size,3,n,count,first)) return null;
-        state.set(rows);
-        return true;
-      });
+  let table;
+  return function resolve(sites,visit) {
+    if (!table && ranges.length<=width) table=pack(0,ranges.length);
+    for (let base=0;base<sites.length;base+=32768) {
+      const n=Math.min(32768,sites.length-base);
+      const state=new Uint32Array(2+6*n);
+      const input=new BigUint64Array(state.buffer);
+      input[0]=address(textVa) ?? 0n;
+      for (let i=0;i<n;++i) input[1+3*i]=sites[base+i].off;
+      for (let first=0;first<ranges.length;first+=width) {
+        const count=Math.min(width,ranges.length-first);
+        const keys=table ?? pack(first,count), size=state.byteLength+keys.byteLength;
+        requireAutoBatch('auto_structure.3','hex_auto_structure',size,(run,memory,ptr)=>{
+          const rows=new Uint32Array(memory,ptr,state.length);
+          rows.set(state);
+          new BigUint64Array(memory,ptr+state.byteLength,keys.length).set(keys);
+          if (run(ptr,size,3,n,count,first)) return null;
+          state.set(rows);
+          return true;
+        });
+      }
+      const out = new BigUint64Array(state.buffer);
+      for (let i = 0; i < n; ++i) if (state[6 + i * 6]) visit(out[2 + 3 * i], sites[base + i].hit, true, state[7 + i*6]-1);
     }
-    const out = new BigUint64Array(state.buffer);
-    for (let i = 0; i < n; ++i) if (state[6 + i * 6]) visit(out[2 + 3 * i], sites[base + i].hit, true, state[7 + i*6]-1);
-  }
+  };
 }
 
 function methodsOf(rtti) {
@@ -963,18 +972,24 @@ function callCounts(program,targets) {
   return Uint32Array.from(targets,key=>counts.get(key) ?? 0);
 }
 
-// The merge selector indexes the two *current* windows. Resolve it back
-// to the original row before either window advances.
-function permutation(left,right=null) {
-  const n=left.length+(right?.length ?? 0), size=8+16*n;
+// REG-ADDRESS-COLUMNS. Copy both native result columns in bulk. Only
+// the unconsumed tails stay on the host for the next bounded merge.
+function mergeAddressPage(l,r,i,j,keys,order) {
+  const left=l.keys.subarray(i,i+131072), right=r.keys.subarray(j,j+131072);
+  const n=left.length+right.length, size=8+24*n;
   return requireAutoBatch('auto_structure.28','hex_auto_structure',size,(run,memory,ptr)=>{
-    const keys=new BigUint64Array(memory,ptr+8,n);
-    keys.set(left);
-    if (right) keys.set(right,left.length);
-    if (run(ptr,size,28,n,right ? left.length : 0,right ? 4 : 3)) return null;
-    const [a,b]=right ? new Uint32Array(memory,ptr,2) : [n,0];
-    if (!(a+b) || a>left.length || b>(right?.length ?? 0)) return null;
-    return {a,b,ids:new Uint32Array(memory,ptr+8+8*n,a+b).slice()};
+    const values=new BigUint64Array(memory,ptr+8,2*n);
+    const ids=new Int32Array(memory,ptr+8+16*n,2*n);
+    values.set(left);
+    values.set(right,left.length);
+    ids.set(l.order.subarray(i,i+left.length));
+    ids.set(r.order.subarray(j,j+right.length),left.length);
+    if (run(ptr,size,28,n,left.length,6)) return null;
+    const [a,b]=new Uint32Array(memory,ptr,2);
+    if (a>left.length || b>right.length || (a!==left.length && b!==right.length)) return null;
+    keys.set(values.subarray(n,n+a+b),i+j);
+    order.set(ids.subarray(n,n+a+b),i+j);
+    return {a,b};
   });
 }
 
@@ -983,14 +998,13 @@ function addressOrder(values) {
   const width=524287;
   let runs=[];
   for (let base=0;base<source.length;base+=width) {
-    const {ids}=permutation(source.subarray(base,base+width));
-    const keys=new BigUint64Array(ids.length), order=new Int32Array(ids.buffer);
-    for (let i=0;i<ids.length;++i) {
-      if (ids[i]>=ids.length) autoWasmRequired('auto_structure.28','hex_auto_structure');
-      order[i]=base+ids[i];
-      keys[i]=source[order[i]];
-    }
-    runs.push({keys,order});
+    const page=source.subarray(base,base+width), n=page.length, size=8+16*n;
+    runs.push(requireAutoBatch('auto_structure.28','hex_auto_structure',size,(run,memory,ptr)=>{
+      const keys=new BigUint64Array(memory,ptr+8,n);
+      keys.set(page);
+      if (run(ptr,size,28,n,base,5)) return null;
+      return {keys:keys.slice(),order:new Int32Array(memory,ptr+8+8*n,n).slice()};
+    }));
   }
   while (runs.length>1) {
     const next=[];
@@ -1000,14 +1014,7 @@ function addressOrder(values) {
       const order=new Int32Array(length),keys=new BigUint64Array(length);
       let i=0,j=0;
       while (i<l.order.length && j<r.order.length) {
-        const left=l.keys.subarray(i,i+131072),right=r.keys.subarray(j,j+131072);
-        const {a,b,ids}=permutation(left,right);
-        for (let t=0;t<ids.length;++t) {
-          const id=ids[t], pos=i+j+t;
-          if (id>=left.length+right.length) autoWasmRequired('auto_structure.28','hex_auto_structure');
-          order[pos]=id<left.length ? l.order[i+id] : r.order[j+id-left.length];
-          keys[pos]=source[order[pos]];
-        }
+        const {a,b}=mergeAddressPage(l,r,i,j,keys,order);
         i+=a; j+=b;
       }
       const tail=i===l.order.length ? r : l, offset=tail===r ? j : i;
@@ -1406,9 +1413,15 @@ function referenceGroups(program, order, target, hi, limit, sites) {
   }
   if (stop <= first || !limit) return { rows:[], limited:stop>first };
   const records = [];
-  for (let i=first; i<stop; ++i) {
-    const k = order[i], site = program.refFrom[k], addr = program.functionStartOf(site);
-    records.push({va:addr ?? site, group:+(addr == null), addr, site, refKind:program.refKind[k]});
+  for (let base=first;base<stop;base+=32768) {
+    const end=Math.min(stop,base+32768);
+    const owners=program.refFrom instanceof BigUint64Array
+      ? this.ownersFor(program,program.refFrom,order.subarray(base,end)) : null;
+    for (let i=base;i<end;++i) {
+      const k=order[i], site=program.refFrom[k];
+      const addr=owners ? owners[i-base] : program.functionStartOf(site);
+      records.push({va:addr ?? site, group:+(addr == null), addr, site, refKind:program.refKind[k]});
+    }
   }
   // Sort solely by address and known/unknown status, never by reference kind.
   const sorted = ordered(records,8);
@@ -1450,19 +1463,23 @@ function referenceGroups(program, order, target, hi, limit, sites) {
 
 // REG-OWNER-PAGES (wasm-auto-structure.test.mjs). A custom provider can
 // observe calls, so only use table snapshots for the standard indices.
-function ownersFor(program, sites) {
+function ownersFor(program, sites, order=null) {
+  const length=order?.length ?? sites.length;
   const sym=program.symbols, standard=Symbol.for('hex.standardRanges');
   if (!program[standard] || !sym?.[standard] || !sym[nativeIndex] ||
-      sites.length<256 || !sym.funcs.length) return null;
+      length<2 || !sym.funcs.length) return null;
   const table=sym[nativeIndex].extents(sym);
   const {rows,data}=table;
   const resident=fitsOwnerTable(table);
-  const out=new Array(sites.length).fill(null);
-  for (let base=0; base<sites.length; base+=32768) {
-    const n=Math.min(32768,sites.length-base);
+  // REG-OWNER-SMALL. A resident query sends just the input sites. Avoid
+  // shipping a nonresident table for a handful of exact lookups.
+  if (!resident && length<256) return null;
+  const out=new Array(length).fill(null);
+  for (let base=0; base<length; base+=32768) {
+    const n=Math.min(32768,length-base);
     const state=new Uint32Array(4*n), va=new BigUint64Array(state.buffer);
     for (let i=0;i<n;++i) {
-      const addr=sites[base+i];
+      const addr=sites[order ? order[base+i] : base+i];
       if (typeof addr==='bigint' && addr>=0n && addr<=0xffffffffffffffffn) va[i*2]=addr;
       else state[4*i+2]=3;
     }

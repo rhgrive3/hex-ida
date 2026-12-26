@@ -22,10 +22,27 @@ export function prepareAutoRtti(cxx, checks) {
   dict.set(base);
   dict.set(extras, base.length);
   const classes = cxx?.classes || [];
-  const names = classes.map(c => typeof c?.className === 'string' && Array.isArray(c.methods) && c.methods.length ? c.className : '');
+  // REG-AUTO-LAZY-RTTI (tests/wasm-auto-rank.test.mjs). Reading the
+  // methods getter can materialize a whole vtable. A nonmatching owner
+  // cannot contribute slots to any goal, so scan its spelling first.
+  const names = classes.map(c => {
+    const name = c?.className;
+    if (typeof name !== 'string') return '';
+    // Oversized names cannot be encoded. A methodless record formerly
+    // contributed an empty spelling and must not reject the whole batch.
+    if (name.length > 65535 && !(Array.isArray(c.methods) && c.methods.length)) return '';
+    return name;
+  });
   const hits = scanLexicon(dict, names, 12);
   const sources = new Set();
+  let previous=-1, populated=false;
   for (const row of hits) {
+    if (row.index!==previous) {
+      previous=row.index;
+      const methods=classes[previous].methods;
+      populated=Array.isArray(methods) && methods.length>0;
+    }
+    if (!populated) continue;
     const column = columns.get(GOALS[row.id].id);
     column.matches.set(row.index, row.score);
     column.owners.set(names[row.index], row.flags);
@@ -45,7 +62,10 @@ function selectClasses(batch, column, goal) {
   const flags = goalFlags(goal, null, presetScopeLexicon.values.has(goal.id));
   return requireAutoBatch('auto_rank_classes', 'hex_auto_rank_classes', bytes, (run, buffer, ptr) => {
     const data = new Float64Array(buffer, ptr, n * 2);
-    for (let i = 0; i < n; ++i) data.set([rows[i][1], batch.byClass.get(rows[i][0])], 2*i);
+    for (let i = 0; i < n; ++i) {
+      data[2*i] = rows[i][1];
+      data[2*i+1] = batch.byClass.get(rows[i][0]);
+    }
     const kept = run(ptr, bytes, n, flags);
     if (kept < 0 || kept > n) return null;
     const order = new Uint32Array(buffer, ptr + 16*n, kept);

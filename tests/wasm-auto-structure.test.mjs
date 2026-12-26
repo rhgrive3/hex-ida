@@ -348,3 +348,57 @@ test('REG-SITE-WINDOW: resolve 65537 ranges once and reject malformed bulk windo
     }
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('REG-ADDRESS-COLUMNS: native sort and merge return full keys and stable global row numbers', () => {
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(128);
+  try {
+    const max=0xffffffffffffffffn;
+    const keys=new BigUint64Array(ex.memory.buffer,ptr+8,10);
+    const rows=new Uint32Array(ex.memory.buffer,ptr+8+8*5,5);
+    keys.set([max,origin,0n,origin,1n]);
+    assert.equal(ex.hex_auto_structure(ptr,88,28,5,100,5),0);
+    assert.deepEqual([...keys.subarray(0,5)],[0n,1n,origin,origin,max]);
+    assert.deepEqual([...rows],[102,104,101,103,100]);
+    keys.set([origin,max,1n,origin,max]);
+    const ids=new Uint32Array(ex.memory.buffer,ptr+8+16*5,10);
+    ids.set([100,101,200,201,202]);
+    assert.equal(ex.hex_auto_structure(ptr,128,28,5,2,6),0);
+    assert.deepEqual([...new Uint32Array(ex.memory.buffer,ptr,2)],[2,2]);
+    assert.deepEqual([...keys.subarray(5,9)],[1n,origin,origin,max]);
+    assert.deepEqual([...ids.subarray(5,9)],[200,100,201,101]);
+    for (const [bytes,split,mode] of [[88,0x7fffffff,5],[84,0,5],[128,5,6],[128,0,6],[124,2,6]]) {
+      assert.equal(ex.hex_auto_structure(ptr,bytes,28,5,split,mode),-1);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-OWNER-SMALL: standard queries share a resident lease even for a short mixed batch', async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const funcs=BigUint64Array.from({length:4096},(_,i)=>origin+16n*BigInt(i));
+  const sym=new SymbolIndex({funcs});
+  const sites=[origin,origin+3n,origin+4n,origin+8n,funcs.at(-1)+4n,origin-1n,0x10000000000000000n];
+  const source=new ProgramIndex({refFrom:BigUint64Array.from(sites.slice(0,6)),
+    refTo:new BigUint64Array(6).fill(origin),refKind:new Uint8Array(6)},sym,null);
+  const {program}=autoIndices(source,sym);
+  const index=program[Symbol.for('hex.autoIndex')];
+  const before=getWasmCallCount('auto_structure.39');
+  assert.deepEqual(index.ownersFor(program,sites),sites.map(va=>source.functionStartOf(va)));
+  assert.equal(getWasmCallCount('auto_structure.39')-before,1);
+  assert.deepEqual(program.functionsReferencing(origin,1n,12,true),source.functionsReferencing(origin,1n,12,true));
+  assert.equal(getWasmCallCount('auto_structure.39')-before,2);
+  const saved=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>index.ownersFor(program,sites),{code:'AUTO_WASM_REQUIRED'});
+    assert.throws(()=>index.order(source.refTo),{code:'AUTO_WASM_REQUIRED'});
+    assert.equal(source.functionStartOf(sites[1]),origin);
+  } finally {
+    if (saved==null) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=saved;
+  }
+  program.functionStartOf=()=>4n;
+  assert.equal(index.ownersFor(program,sites),null);
+});

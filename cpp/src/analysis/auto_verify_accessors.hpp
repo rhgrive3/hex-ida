@@ -74,9 +74,17 @@ static HexStatus snapshot(uint32_t* p,uint32_t size,uint32_t n,bool indices) {
   if(1ull+6ull*n!=size) return HEX_ERR_INVALID_ARG;
   uint32_t valid_count=0;
   for(uint32_t i=0;i<n;++i) {
-    const uint32_t tag=p[4*n+i];
-    if(tag>3) return HEX_ERR_INVALID_ARG;
+    const uint32_t raw=p[4*n+i],tag=raw&7;
+    if(tag>3 || (raw>3 && raw!=9 && raw!=10 && raw!=11)) return HEX_ERR_INVALID_ARG;
     if(!tag) continue;
+    // REG-AUTO-IVAR-COLUMNS (tests/wasm-auto-verify.test.mjs). 4.5
+    // must not truncate onto VA 4 and overwrite a valid observation.
+    uint64_t address=wide(p+4*i);
+    if(raw&8) {
+      const double value=__builtin_bit_cast(double,address);
+      if(!(value>=0 && value<=9007199254740991.) || __builtin_floor(value)!=value) continue;
+      address=static_cast<uint64_t>(value);
+    }
     uint64_t offset=wide(p+4*i+2);
     if(tag==2) {
       const double value=__builtin_bit_cast(double,offset);
@@ -87,12 +95,43 @@ static HexStatus snapshot(uint32_t* p,uint32_t size,uint32_t n,bool indices) {
     if(tag==3 && !offset) continue;
     if(indices) offset=i;
     auto* dest=p+4*valid_count++;
-    dest[0]=p[4*i]; dest[1]=p[4*i+1];
+    dest[0]=uint32_t(address); dest[1]=uint32_t(address>>32);
     dest[2]=uint32_t(offset); dest[3]=uint32_t(offset>>32);
   }
   if(ivars(p,1+6*valid_count,valid_count)!=HEX_OK) return HEX_ERR_INVALID_ARG;
   p[6*n]=p[6*valid_count];
   return HEX_OK;
+}
+
+// REG-FIELD-PACKET (tests/wasm-auto-verify.test.mjs). Pages share a
+// running ordinal per displacement. A duplicate ordinal across pages must
+// reject the whole packet. Row 2^51 no longer has a safe JS byte offset.
+static HexStatus field_packet(uint32_t* p,uint32_t size,uint32_t n,uint32_t keys) {
+  const uint32_t start=2+((keys+1u)&~1u);
+  if(!n || !keys || keys>65536 || start+5ull*n>size) return HEX_ERR_INVALID_ARG;
+  const uint64_t vm=wide(p);
+  auto* const counts=p+2;
+  auto* const addresses=p+start;
+  uint32_t at=start+2*n, used=0;
+  while(at<size) {
+    if(size-at<3) return HEX_ERR_INVALID_ARG;
+    const uint64_t first=wide(p+at);
+    const uint32_t rows=p[at+2];
+    at+=3;
+    if(rows>65536 || rows>n-used || rows>(size-at)/3 || first>=(1ull<<51)) return HEX_ERR_INVALID_ARG;
+    for(uint32_t i=0;i<rows;++i,at+=3) {
+      const uint32_t key=p[at]&65535, index=p[at]>>16, delta=p[at+1];
+      const uint64_t row=first+delta;
+      if(key>=keys || index>=4000 || index!=counts[key] || delta>=16384 || row>=(1ull<<51))
+        return HEX_ERR_INVALID_ARG;
+      ++counts[key];
+      const uint64_t va=vm+4*row;
+      addresses[2*used]=uint32_t(va);
+      addresses[2*used+1]=uint32_t(va>>32);
+      ++used;
+    }
+  }
+  return used==n?HEX_OK:HEX_ERR_INVALID_ARG;
 }
 
 static HexStatus tail(uint32_t* p, uint32_t size) {
@@ -269,6 +308,7 @@ HexStatus hex_auto_accessor(uint32_t* buf, uint32_t bytes, uint32_t cmd, uint32_
     case 8: return ivars(buf,size,n);
     case 9: return slots(buf,size,n);
     case 10: return arg<=1?snapshot(buf,size,n,arg!=0):HEX_ERR_INVALID_ARG;
+    case 11: return field_packet(buf,size,n,arg);
     default: return HEX_ERR_INVALID_ARG;
   }
 }

@@ -2,7 +2,7 @@
 // Automatic counterpart of the standalone xref linker. The suite injects
 // scanConstRefs so both modes use the same chunked ARM64 scanner.
 import { requireAutoBatch, autoWasmRequired } from '../core/wasm-auto-batch.js';
-import { address, autoIndices, orderedAddresses as ordered, resolveSites, sortObjects } from './auto-structure-wasm.js';
+import { address, autoIndices, orderedAddresses as ordered, siteResolver, sortObjects } from './auto-structure-wasm.js';
 
 const WIDTH=16384;
 const meta=Symbol.for('hex.normalizedFunctions');
@@ -191,36 +191,48 @@ function link(opts, scan) {
   const last=new Uint32Array(intervals.length);
   const stats={functionsInput:funcs.length,functionsLinked:0,vtableLinks:0,constTableLinks:0,
     scannedInsns:summary[0],truncated:!!summary[1]};
+  const resolve=siteResolver(funcs,0n);
   let methodLinks=0;
   function flush() {
-    const events=[];
-    resolveSites(sites,{functions:funcs,textVa:0n},(addr,hit,found,index)=>events.push({addr,hit,index}));
-    sites.length=0;
-    const n=events.length;
-    if (!n) return;
-    const words=new Uint32Array(5+11*n+last.length);
-    words.set(last,5+11*n);
+    const hits=[];
+    const words=new Uint32Array(4+7*sites.length);
     words.set([stats.vtableLinks,methodLinks,stats.constTableLinks]);
-    for (let i=0;i<n;++i) {
-      const {index,hit}=events[i];
-      const sources=hit.bases || [];
-      words.set([index,hit.table?.key || 0,linked.get(index)?.tags || 0,0,hit.type,
-        hit.table?.kind || 0,+!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2],4+7*i);
-    }
-    const data=command(15,words,n,last.length);
-    last.set(data.subarray(5+11*n));
+    resolve(sites,(_addr,hit,_found,index)=>{
+      const p=4+7*hits.length, sources=hit.bases;
+      words[p]=index;
+      words[p+1]=hit.table?.key ?? 0;
+      words[p+2]=linked.get(index)?.tags ?? 0;
+      words[p+4]=hit.type;
+      words[p+5]=hit.table?.kind ?? 0;
+      if (sources) words[p+6]=+!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2;
+      hits.push(hit);
+    });
+    sites.length=0;
+    const n=hits.length;
+    if (!n) return;
+    // REG-XREF-COMPACT. The native index, scratch bitmap and rejected
+    // duplicate rows never cross back to the host.
+    const size=4*(5+11*n+last.length);
+    const data=requireAutoBatch('auto_xref','hex_auto_xref',size,(run,memory,ptr)=>{
+      const rows=new Uint32Array(memory,ptr,size/4);
+      rows.set(words.subarray(0,4+7*n));
+      rows.set(last,5+11*n);
+      if (run(ptr,size,18,n,last.length) || rows[3]>n) return null;
+      last.set(rows.subarray(5+11*n));
+      return rows.slice(0,4+3*rows[3]);
+    });
     stats.vtableLinks=data[0];
     methodLinks=data[1];
     stats.constTableLinks=data[2];
-    for (let i=0;i<n;++i) {
-      const {index,hit}=events[i], p=4+7*i;
-      if (!data[p+3]) continue;
+    for (let p=4;p<data.length;p+=3) {
+      const i=data[p], hit=hits[i], index=words[4+7*i];
+      if (!hit) autoWasmRequired('auto_xref','hex_auto_xref');
       let entry=linked.get(index);
       if (!entry) {
         entry={...funcs[index],vtableRefs:[],constTableRefs:[]};
         linked.set(index,entry);
       }
-      entry.tags=data[p+2];
+      entry.tags=data[p+1];
       if (hit.vtable) {
         const v=hit.vtable;
         entry.vtableRefs.push({vtableOff:v.vtableOff,vtableVa:v.va ?? null,entryCount:v.entryCount,
@@ -229,7 +241,7 @@ function link(opts, scan) {
         const {va,byteLen,kind,elementCount,elemSize,stride}=hit.table;
         entry.constTableRefs.push({tableVa:va,byteLen,kind,elementCount,elemSize,stride,insnVa:hit.pc});
       } else {
-        entry.cxxClass={...hit.info,baseClassNames:(hit.bases[data[p+6]] || []).slice()};
+        entry.cxxClass={...hit.info,baseClassNames:(hit.bases[data[p+2]] || []).slice()};
       }
     }
   }

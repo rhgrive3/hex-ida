@@ -216,7 +216,7 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
     addr:candidates[i].addr, name:candidates[i].name, write:r[4], odds:r[5], proven:1,
   }));
   const visited = new Set(frontier.map(n => n.addr.toString()));
-  const expanded = [];
+  const expanded = [], dirty = new Set();
   let partial = false, nodes = 0;
   const stop = reason => { partial = true; if (reason) reasons.push(reason); };
   for (let hop=1;hop<=maxHops && frontier.length && !partial;++hop) {
@@ -287,7 +287,7 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
         if (r[6]) cand.hasWriteStats = true;
         if (!cand.evidence.some(e => e.code===code && e.detail?.to===node.addr)) {
           cand.evidence.push(item);
-          cand.fusion = o.autoEvidence.fuse(cand.evidence,{candidates:api.universe});
+          dirty.add(cand);
         }
         next.push({addr,name,write:r[6],odds:r[10],proven:r[8]});
       }
@@ -295,6 +295,9 @@ function callers(o, api, candidates, byKey, reasons, cancelled) {
     }
     frontier = next;
   }
+  // The native edge records carry the next frontier odds. Only the caller
+  // of this traversal consumes the resulting candidate scores.
+  if (dirty.size) o.autoEvidence.fuseBatch(dirty,{candidates:api.universe});
   const ordered = batch(mode.expanded,expanded.map(c => [...columns(c.addr),+!!c.hasWriteStats,0]));
   return {partial,expanded:ordered.selected.map(({i}) => expanded[i])};
 }

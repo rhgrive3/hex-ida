@@ -965,11 +965,11 @@ bool unshown(U* p,U words,U n,U m,U ids) {
 // REG-AUTO-INDEX (wasm-auto-structure.test.mjs). A stable permutation
 // retains input order for equal 64-bit targets across transport windows.
 struct AddressRow { V address; U index, first; };
-// REG-INDEX-TRAFFIC. The input column stays immutable. Only a compact
-// permutation crosses back to the host. LSD passes preserve equal keys.
+// REG-INDEX-TRAFFIC. Modes 3 and 4 keep the key column immutable.
+// Mode 5 also projects the ordered keys. LSD passes preserve equal keys.
 bool addressPermutation(U* p,U words,U n,U split,U flags) {
   if (!n || words!=2ull+4ull*n) return false;
-  const auto* keys=reinterpret_cast<const V*>(p+2);
+  auto* keys=reinterpret_cast<V*>(p+2);
   U* order=p+2+2*n;
   if (flags==4) {
     if (!split || split>=n) return false;
@@ -981,7 +981,10 @@ bool addressPermutation(U* p,U words,U n,U split,U flags) {
     p[0]=i; p[1]=j-split;
     return true;
   }
-  if (split) return false;
+  // REG-ADDRESS-COLUMNS (tests/wasm-auto-structure.test.mjs). For mode 5,
+  // split is the global origin. A row beyond INT32_MAX would become a
+  // negative subscript when the consumer reads the Int32Array.
+  if (flags==5 ? V(split)+n>0x80000000ull : split!=0) return false;
   U* temp=order+n;
   V varying=0;
   for (U i=0;i<n;++i) {
@@ -1002,7 +1005,46 @@ bool addressPermutation(U* p,U words,U n,U split,U flags) {
     for (U i=0;i<n;++i) temp[start[digit(order[i])]++]=order[i];
     U* swap=temp; temp=order; order=swap;
   }
-  if (order!=p+2+2*n) for (U i=0;i<n;++i) temp[i]=order[i];
+  if (order!=p+2+2*n) {
+    for (U i=0;i<n;++i) temp[i]=order[i];
+    order=temp;
+  }
+  if (flags==5) {
+    // Apply the generated permutation by cycles, using the idle radix
+    // buffer for visited flags. No extra 64-bit column in the 8 MiB lease.
+    U* done=order+n;
+    __builtin_memset(done,0,n*sizeof(U));
+    for (U i=0;i<n;++i) {
+      if (done[i]) continue;
+      const V saved=keys[i];
+      U j=i;
+      do {
+        const U from=order[j];
+        keys[j]=from==i ? saved : keys[from];
+        order[j]=split+from;
+        done[j]=1;
+        j=from;
+      } while (j!=i);
+    }
+  }
+  return true;
+}
+
+// REG-ADDRESS-COLUMNS. Merge until one current page is exhausted, with
+// ties going left even when an equal key starts the next left page.
+bool mergeAddressColumns(U* p,U words,U n,U split) {
+  if (!split || split>=n || words!=2ull+6ull*n) return false;
+  auto* keys=reinterpret_cast<V*>(p+2);
+  auto* ids=p+2+4*n;
+  U i=0,j=split;
+  while (i<split && j<n) {
+    const U k=n+i+j-split;
+    const U from=keys[j]<keys[i] ? j++ : i++;
+    keys[k]=keys[from];
+    ids[k]=ids[from];
+  }
+  p[0]=i;
+  p[1]=j-split;
   return true;
 }
 
@@ -1026,7 +1068,8 @@ bool addressRuns(U* p,U words,U n,U carry,U last) {
 }
 
 bool addressOrder(U* p,U words,U n,U split,U flags) {
-  if (flags==3 || flags==4) return addressPermutation(p,words,n,split,flags);
+  if (flags==6) return mergeAddressColumns(p,words,n,split);
+  if (flags>=3 && flags<=5) return addressPermutation(p,words,n,split,flags);
   if (!n || words!=2ull+8ull*n || (flags ? split>1 : split>=n) || flags>2) return false;
   auto* rows=reinterpret_cast<AddressRow*>(p+2);
   auto* temp=rows+n;
@@ -1278,7 +1321,7 @@ bool countKinds(U* p,U words,U n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || (op==28 && (flags==3 || flags==4)) ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || (op==28 && flags>=3 && flags<=6) ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());

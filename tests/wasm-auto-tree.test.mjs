@@ -712,3 +712,69 @@ test('REG-TREE-EXCLUSIVE: reject invalid addresses and lengths before narrowing'
     assert.throws(()=>autoTree.intervals([row]),{code:'AUTO_WASM_REQUIRED'});
   }
 });
+
+test('REG-TREE-META-PACKET: tag evidence and owner, list and slot precedence share one native pass', () => {
+  const methodsByFn = new Map([[base, { className: 'App::Data', sharedOwners: [] }]]);
+  const byFunction = new Map([[base, { primaryOwner: 'Other', slotIndex: 0 }]]);
+  const xrefLinks = { byFunction: new Map([
+    [base, { cxxClass: { primaryOwner: 'Wrong', slotIndex: 7 }, tags: ['unrelated'] }],
+    [base + 1n, { tags: ['unknown', 'state_write'] }],
+    [base + 2n, { cxxClass: { isShared: true, sharedOwners: ['A', 'B'] } }],
+  ]) };
+  const before = getWasmCallCount('auto_tree.42');
+  const result = checkNames({ unifiedMetadata: { methodsByFn }, cxxRtti: { byFunction }, xrefLinks });
+  assert.equal(result.byFunction.get(base).slotIndex, 0);
+  assert.equal(result.byFunction.get(base + 1n).evidence.writesGlobalSingleton, true);
+  assert.equal(getWasmCallCount('auto_tree.42') - before, 1);
+});
+
+test('REG-TREE-META-PACKET: reject forged tag lengths and incomplete source flags', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 16);
+    data.set([1 | (2 << 4) | (4 << 8), 2, 0, 1]);
+    assert.equal(ex.hex_auto_tree(ptr, 12, 42, 1, 2, 0), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 16, 42, 1, 2, 0), 0);
+    assert.equal(data[0], 1 | (2 << 2) | (3 << 4) | 128 | 256);
+    data.set([0, 0xffffffff]);
+    assert.equal(ex.hex_auto_tree(ptr, 16, 42, 1, 2, 0), -1);
+    data.set([0x4000, 2]);
+    assert.equal(ex.hex_auto_tree(ptr, 16, 42, 1, 2, 0), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-ORDINAL: compact first insertions across duplicate and exhausted address rows', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(256);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, 64);
+    data.fill(0);
+    data.set([0, 0, 2, 9, 0, 0, 0, 0, 2, 0, 3, 0]);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 25, 4, 8, 14), 0);
+    assert.equal(data[3], 2);
+    assert.deepEqual([...data.slice(12, 14)], [0, 2]);
+    assert.deepEqual([...data.slice(16, 20)], [10, 10, 12, 0]);
+    data[3] = 0xffffffff;
+    assert.equal(ex.hex_auto_tree(ptr, 256, 25, 4, 8, 14), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 256, 25, 4, 8, 15), -1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-CARD-WIRE: pack decisions without losing accepted handles or admitting forged counts', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    words.set([0, 0, 0, 0, 1, 0, 1 << 8, 0, 0xffffffff, 10, 2, 1, 0, 0, 17, 10]);
+    new Uint16Array(ex.memory.buffer, ptr + 64, 12).set([0, 0, 0, 1, 97, 1, 0, 0, 1, 97, 1, 97]);
+    const run = () => ex.hex_auto_tree(ptr, bytes, 41, 1, 7, 0x8000000c);
+    words[7] = 1 << 24;
+    assert.equal(run(), -1);
+    words[7] = 0;
+    words[6] = 17 << 8;
+    assert.equal(run(), -1);
+    words[6] = 1 << 8;
+    assert.equal(run(), 0);
+    // Medium, crypto, data subject #1, one type. The wide packet above
+    // yields these same decisions in ten separate words.
+    assert.deepEqual([...words.slice(0, 6)], [0, 1, 0, 6, 0x0400b034, 17]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
