@@ -261,6 +261,9 @@ struct IrFunction {
   void init(Arena* arena, uint32_t entry_block);
 };
 
+// Use the same structural identity after SSA construction and optimization.
+void compute_structural_digest(IrFunction& fn);
+
 class IrStore {
  public:
   constexpr IrStore()

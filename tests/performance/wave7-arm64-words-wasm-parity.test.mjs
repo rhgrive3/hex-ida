@@ -41,6 +41,29 @@ function withEngineMode(mode, fn) {
   }
 }
 
+test('PR #10197: authenticated returns carry the same label in JS and WASM', async () => {
+  await Words.initWasmBridge();
+  const pc = 0x10000n;
+  // RETAASPPC #-1024, RETABSPPC #-262140 (wrap), RETABSPPC #0, RETAASPPCR X1.
+  const words = Uint32Array.of(0x5500201f, 0x553fffff, 0x5520001f, 0xd65f0be1);
+  const labels = [0xfc00n, 0xfffffffffffd0008n, 0x10008n, null];
+  for (const mode of ['js', 'wasm']) {
+    withEngineMode(mode, () => {
+      resetAllTelemetry();
+      const batch = Words.decodeWordsBatch(words, pc);
+      for (const [i, word] of words.entries()) {
+        const address = pc + BigInt(i * 4);
+        const decoded = Words.decodeWord(word, address);
+        assert.equal(decoded.kind, Words.KIND.RET);
+        assert.equal(decoded.target, labels[i]);
+        assert.deepEqual(batch[i], decoded);
+      }
+      assert.equal(getWasmCallCount('arm64_decode'), mode === 'js' ? 0 : words.length + 1);
+    });
+  }
+  for (const other of [0x5500201e, 0x5540001f]) assert.equal(Words.wordTarget(other, pc), null);
+});
+
 test('W7-arm64-words-wire: all 170 golden instructions match 100% between JS and WASM', async () => {
   assert.equal(golden.length, 170, 'expected 170 golden ARM64 decode entries');
   await Words.initWasmBridge();

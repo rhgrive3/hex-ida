@@ -1,5 +1,5 @@
 import { ABIPlugin } from './registry.js';
-import { hasAAPCS64PointerEvidence } from './aapcs64-core.js';
+import { arm64FpSpelling, arm64VectorSpelling, hasAAPCS64PointerEvidence } from './aapcs64-core.js';
 import {
   aggregateLayoutDescriptorPresent,
   aggregateRequiresIndirectCopy,
@@ -125,7 +125,7 @@ function complexLayoutMatches(type,layout,longDoubleBits) {
   const base=complexBaseType(type);
   const width=({float:32,double:64,'long double':longDoubleBits})[base];
   if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length) return false;
-  const spellings=width===32?['float','float32_t','f32','binary32']:width===64?['double','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
+  const spellings=width===32?['float','float_t','float32_t','f32','binary32']:width===64?['double','double_t','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
   // Flattening proves the component offsets, not the original member types.
   if (layout.members.some(memberTreeExplicitNonFp)) return false;
   const leafMembers = layout.leafMembers ?? layout.members;
@@ -139,6 +139,26 @@ function complexLayoutMatches(type,layout,longDoubleBits) {
       !memberTreeExplicitNonFp(m) && (normalized===null || spellings.includes(normalized));
   });
 }
+
+// PR #10198: int_least8_t sign-extends while InternalId zero-extends.
+// Match infer_signed_from_type_desc on complete specifiers and aliases
+// (arm64-abi-wasm-js-conformance.test.mjs).
+function signedIntegerType(type) {
+  const tokens = type.split(/\s+/).filter(token => token &&
+    !/^(?:const|volatile|restrict|__restrict|__restrict__)$/.test(token));
+  if (tokens.length === 1) {
+    const [name] = tokens;
+    if (/^int(?:_(?:least|fast))?(?:8|16|32|64)_t$/.test(name)
+        || /^(?:__int128_t|int128_t|intptr_t|intmax_t|ssize_t|ptrdiff_t)$/.test(name)) return true;
+  }
+  const explicit = tokens.length === 2 && tokens.includes('signed');
+  if (tokens.length === 1 || explicit) {
+    const base = explicit && tokens[0] === 'signed' ? tokens[1] : tokens[0];
+    if ((explicit && base === 'char') || /^__int(?:8|16|32|64|128)$/.test(base)) return true;
+  }
+  return tokens.length > 0 && tokens.every(token => /^(?:signed|short|int|long)$/.test(token));
+}
+
 function parameterClass(param) {
   const type = String(param?.type || param?.name || '').toLowerCase();
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
@@ -157,10 +177,10 @@ function parameterClass(param) {
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
   const aggregateHint = param?.aggregate === true || param?.isAggregate === true
-    || aggregateDescriptorPresent || /aggregate|struct|union|record|array|composite/.test(`${type} ${cls}`);
-  const vector = !pointer && !aggregateHint && (param?.vector === true || cls.includes('vector') || /vector|simd/.test(type));
+    || aggregateDescriptorPresent || /\b(?:aggregate|struct|union|record|array|composite)\b/.test(`${type} ${cls}`);
+  const vector = !pointer && !aggregateHint && (param?.vector === true || cls.includes('vector') || arm64VectorSpelling(type));
   const aggregate = !pointer && !homogeneous && !appleLongDouble && aggregateHint;
-  const fp = !pointer && !aggregate && (appleLongDouble || hfa || vector || cls.includes('float') || cls.includes('fp') || /^(float|double|__fp16)/.test(type));
+  const fp = !pointer && !aggregate && (appleLongDouble || hfa || vector || cls.includes('float') || cls.includes('fp') || arm64FpSpelling(type));
   // A nested layout descriptor is the canonical aggregate source.  Resolve it
   // before reading legacy aliases so a classifier cannot publish bits/member
   // lanes from one descriptor while the validated physical layout comes from
@@ -295,7 +315,7 @@ function parameterClass(param) {
       alignmentBytes = Math.max(alignmentBytes, aggregateAlignment.alignment);
     }
   }
-  const signed = param?.signed === true || /(^|\s)(?:signed|int\d*)/.test(type);
+  const signed = Object.hasOwn(param ?? {}, 'signed') ? param.signed === true : signedIntegerType(type);
   return {
     pointer, hfa, hva, homogeneous, homogeneousLayoutProven, aggregateMetadataInvalid,
     aggregate, aggregateLayoutProven, aggregateAlignmentProven:!aggregate || aggregateAlignment.proven, aggregateLayout:layoutEvidence,
@@ -824,8 +844,11 @@ export function classifyDarwinSwiftArm64Arguments(insn, opts = {}) {
   const seenSwiftRoles = new Set();
   let duplicateSwiftRole = false;
   let hasSwiftSelf = false;
-  let hasSwiftError = proto?.swiftThrows === true || proto?.throws === true;
-  let hasSwiftAsync = proto?.swiftAsync === true || proto?.async === true;
+  // PR #10198: swiftThrows:false with swift_throws:true still needs x21.
+  // Any affirmative alias selects its dedicated input, including x22 for
+  // swift_async (arm64-abi-wasm-js-conformance.test.mjs).
+  let hasSwiftError = proto?.swiftThrows === true || proto?.throws === true || proto?.swift_throws === true;
+  let hasSwiftAsync = proto?.swiftAsync === true || proto?.async === true || proto?.swift_async === true;
   const origFixedCount = Number.isInteger(proto?.fixedParameterCount) ? proto.fixedParameterCount : null;
   let extractedBeforeFixed = 0;
 

@@ -335,12 +335,14 @@ function decodeLdpStpStackDispJs(w) {
   const rn = (w >>> 5) & 31;
   const rt = w & 31;
   const rt2 = (w >>> 10) & 31;
-  const scale = isFp ? (2 + opc) : (2 + (opc >>> 1));
-  const elemBytes = 1 << scale;
+  // PR #10197 (tests/wasm-abi-scanner.test.mjs): 0x69bf0fe2 allocates
+  // 32 bytes. STGP scales by a 16-byte granule, LDPSW still uses words.
+  const isStgp = !isFp && opc === 1 && !isLoad;
+  const elemBytes = isFp ? (4 << opc) : (opc === 2 || isStgp ? 8 : 4);
   const pairBytes = elemBytes * 2;
   let imm7 = (w >>> 15) & 0x7F;
   if (imm7 & 0x40) imm7 |= ~0x7F;
-  const disp = imm7 * elemBytes;
+  const disp = imm7 * (isStgp ? 16 : elemBytes);
   return { isLoad, isFp, rn, rt, rt2, disp, pairBytes, mode };
 }
 
@@ -357,6 +359,11 @@ function inferArm64AbiJs(u8, outerTruncated) {
   let writtenFp = 0;
   let stackFrameBytes = 0;
   let stackArgBytes = 0;
+  // PR #10197 (tests/wasm-abi-scanner.test.mjs): keep live depths below
+  // entry SP separate from total allocation. After SUB #16 and LDR [SP],#16
+  // a load from [SP] reads caller data while the frame size stays 16.
+  let spDepth = 0;
+  let fpDepth = null;
   let gpSavedToStack = 0;
   let fpSavedToStack = 0;
   let hasFrame = false;
@@ -367,14 +374,11 @@ function inferArm64AbiJs(u8, outerTruncated) {
   let variadicEvidence = 0;
 
   const recordStackArgLoad = (baseReg, disp, width) => {
-    if (baseReg === 31 && disp >= 0) {
-      if (disp >= stackFrameBytes) {
-        const endOff = (disp - stackFrameBytes) + width;
-        if (endOff > stackArgBytes) stackArgBytes = endOff;
-      }
-    } else if (baseReg === 29 && hasFrame && disp >= 16) {
-      const endOff = (disp - 16) + width;
-      if (endOff > stackArgBytes) stackArgBytes = endOff;
+    const depth = baseReg === 31 ? spDepth : baseReg === 29 ? fpDepth : null;
+    if (depth === null) return;
+    const rel = disp - depth;
+    if (rel >= 0 && rel <= 0xFFFFFFFF - width) {
+      stackArgBytes = Math.max(stackArgBytes, rel + width);
     }
   };
 
@@ -386,12 +390,15 @@ function inferArm64AbiJs(u8, outerTruncated) {
     const subBytes = decodeSubSpImm(w);
     if (subBytes >= 0) {
       stackFrameBytes = (stackFrameBytes + subBytes) >>> 0;
+      spDepth += subBytes;
     }
 
-    const add = decodeAddImm(w);
-    if (add && add.rd < 31) {
-      if ((add.rn === 31 && stackFrameBytes > 0 && add.imm >= stackFrameBytes) ||
-          (add.rn === 29 && hasFrame && add.imm >= 16)) {
+    const add = (w >>> 31) ? decodeAddImm(w) : null;
+    if (add && add.rd === 31 && add.rn === 31) {
+      spDepth -= add.imm;
+    } else if (add && add.rd < 31 && add.rd !== 29) {
+      if ((add.rn === 31 && spDepth > 0 && add.imm >= spDepth) ||
+          (add.rn === 29 && fpDepth !== null && add.imm >= fpDepth)) {
         variadicEvidence |= 0x01;
       }
     }
@@ -414,6 +421,7 @@ function inferArm64AbiJs(u8, outerTruncated) {
           fpSavedToStack = (fpSavedToStack | (1 << mem.rt)) >>> 0;
         }
       }
+      if (mem.rn === 31 && mem.writeback) spDepth -= mem.disp;
     } else {
       const ldp = decodeLdpStpStackDispJs(w);
       if (ldp) {
@@ -434,10 +442,19 @@ function inferArm64AbiJs(u8, outerTruncated) {
             if (ldp.rt2 < 8 && (writtenFp & (1 << ldp.rt2)) === 0) fpSavedToStack = (fpSavedToStack | (1 << ldp.rt2)) >>> 0;
           }
         }
+        if (ldp.rn === 31 && (ldp.mode === 1 || ldp.mode === 3)) spDepth -= ldp.disp;
       }
     }
 
     const ru = decodeRegUsage(w);
+    // PR #10197 (tests/wasm-abi-scanner.test.mjs): FP+16 is local after
+    // STP #-32 and MOV X29,SP. Saving or clobbering X29 proves no offset.
+    if (add && add.rd === 29 && add.rn === 31) {
+      fpDepth = spDepth - add.imm;
+    } else if (ru.gpWrite & (1 << 29)) {
+      fpDepth = null;
+    }
+
     const liveGpRead = (ru.gpRead & (~writtenGp >>> 0)) >>> 0;
     const liveFpRead = (ru.fpRead & (~writtenFp >>> 0)) >>> 0;
     const liveGpBase = (ru.gpBaseRead & (~writtenGp >>> 0)) >>> 0;
@@ -466,6 +483,7 @@ function inferArm64AbiJs(u8, outerTruncated) {
   let gpRetMask = 0;
   let fpRetMask = 0;
   let retSiteCount = 0;
+  let swiftTuple = false;
   for (let i = 0; i < insnScanned; i += 1) {
     const w = readU32LE(u8, i * 4);
     if (!isRet(w)) continue;
@@ -487,6 +505,9 @@ function inferArm64AbiJs(u8, outerTruncated) {
         pathRetKind = pru.retWriteKind;
       }
     }
+    // PR #10197 (tests/wasm-abi-scanner.test.mjs): X2 may be scratch.
+    // X2; RET; X1; X0; RET is GPR2 even though the union includes X0..X2.
+    if ((pathGpRet & 0x07) === 0x07) swiftTuple = true;
     gpRetMask = (gpRetMask | pathGpRet) >>> 0;
     fpRetMask = (fpRetMask | pathFpRet) >>> 0;
     if (pathRetKind > retKind) {
@@ -494,13 +515,18 @@ function inferArm64AbiJs(u8, outerTruncated) {
     }
   }
 
-  let retClass = 0;
-  if (hasX8Sret) retClass = 6;
-  else if (popcountU32(fpRetMask & 0x0F) >= 2) retClass = 4;
-  else if ((fpRetMask & 0x01) !== 0 && (retKind === 3 || retKind === 4 || (gpRetMask & 0x01) === 0)) retClass = 3;
-  else if ((gpRetMask & 0x0C) !== 0 && (gpRetMask & 0x03) !== 0) retClass = 5;
-  else if ((gpRetMask & 0x03) === 0x03) retClass = 2;
-  else if ((gpRetMask & 0x01) !== 0) retClass = 1;
+  // PR #10197 (tests/wasm-abi-scanner.test.mjs): 0xf8200101 uses X8 as
+  // a base, so the wire class is SRET_X8 (5), distinct from SWIFT_MULTI (6).
+  /** @type {(typeof ABI_V2_RET_CLASS)[keyof typeof ABI_V2_RET_CLASS]} */
+  let retClass = ABI_V2_RET_CLASS.VOID;
+  if (hasX8Sret) retClass = ABI_V2_RET_CLASS.SRET_X8;
+  else if (popcountU32(fpRetMask & 0x0F) >= 2) retClass = ABI_V2_RET_CLASS.HFA_HVA;
+  else if ((fpRetMask & 0x01) !== 0 &&
+           (retKind === ABI_RET_KIND.F32 || retKind === ABI_RET_KIND.F64 || (gpRetMask & 0x01) === 0)) {
+    retClass = ABI_V2_RET_CLASS.FP_SCALAR;
+  } else if (swiftTuple) retClass = ABI_V2_RET_CLASS.SWIFT_MULTI;
+  else if ((gpRetMask & 0x03) === 0x03) retClass = ABI_V2_RET_CLASS.GPR2;
+  else if ((gpRetMask & 0x01) !== 0) retClass = ABI_V2_RET_CLASS.GPR1;
 
   const effectiveTruncated = Boolean(outerTruncated) || insnTruncated;
   const completeness = effectiveTruncated

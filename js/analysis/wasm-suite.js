@@ -2003,6 +2003,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
   let failureDetail = null;
   let cursor = 0;
   let lastFailureReason = null;
+  let trapped = false;
   while (cursor < normTasks.length) {
     let chunkEnd = cursor;
     let chunkCodeBytes = 0;
@@ -2176,8 +2177,13 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       }
       recordWasmCall('field_access_verifier');
     } catch (err) {
-      if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+      // #10194 ERR-R10-001 (tests/audit-9993-batch-report.test.mjs):
+      // after a first-chunk trap, even resetting scratch would reenter
+      // a retired engine. Keep successful earlier rows and fail the suffix.
+      trapped = typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
+      if (trapped) {
         invalidateHexEngineInstanceOnTrap();
+        chunkEnd = normTasks.length;
       }
       lastFailureReason = lastFailureReason || 'wasm-exception';
       recordFallback('field_access_verifier:wasm_exception', err);
@@ -2186,7 +2192,9 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       }
       if (!failureDetail) failureDetail = 'wasm-exception';
     } finally {
-      try { ex.hex_engine_scratch_reset(); } catch { recordFallback('field_access_verifier:scratch_reset_failed'); }
+      if (!trapped) {
+        try { ex.hex_engine_scratch_reset(); } catch { recordFallback('field_access_verifier:scratch_reset_failed'); }
+      }
     }
 
     cursor = chunkEnd;

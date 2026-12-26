@@ -967,7 +967,9 @@ void step_loop(LoopState& state, uint32_t word, uint8_t kind, uint64_t pc, uint3
       } else {
         v.valid &= ~dst;
       }
-      if (src != dst) state.written[pair.rd] = offset + 1u;
+      // ARM64-R2-D6-001: ADD X1,X1,#1 changes an unknown loop entry
+      // value too. Only +0 preserves it (test_auto_scan_edges_native).
+      if (src != dst || pair.imm) state.written[pair.rd] = offset + 1u;
     }
     return;
   }

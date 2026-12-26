@@ -59,6 +59,21 @@ static void test_shadow_v2_records_ir_v2_and_preserves_arena() {
   assert(v2.tier_runs[2] == 2u);
   assert(v2.tier_succeeded[2] == 2u);
 
+  // B5-001: BRABZ X0 terminates, BLRABZ X0 has a fallthrough.
+  for (uint32_t link = 0u; link < 2u; ++link) {
+    const uint32_t words[] = {0xd61f0c1fu | (link << 21u), kRet};
+    assert(hex::decompiler::ir::run_ir_shadow_probe(scratch, 2, words, 2u, kBase) == HEX_OK);
+    HexIrShadowStats v1{};
+    assert(hex_engine_ir_shadow_stats(&v1) == HEX_OK);
+    assert(v1.last_node_count == 1u + link);
+  }
+  // B5-005: a valid input span must count toward v2 even if v1 fails to decode.
+  const uint32_t invalid[] = {0xffffffffu};
+  HexIrShadowStatsV2 stats{};
+  assert(hex::decompiler::ir::run_ir_shadow_probe(scratch, 2, invalid, 1u, kBase) == HEX_ERR_UNSUPPORTED);
+  assert(hex_engine_ir_shadow_stats_v2(&stats) == HEX_OK && stats.total_runs == 5u);
+  assert(scratch.used() == 0u);
+
   // Two-run determinism check
   HexIrShadowStatsV2 v2_second{};
   hex_engine_ir_shadow_reset();

@@ -105,13 +105,14 @@
 
   function isCallImm(w) { return masked(w, 0xfc000000) === 0x94000000; }
   function isBranchImm(w) { return masked(w, 0xfc000000) === 0x14000000; }
+  // Guard PR9993-B8-98-JS (tests/audit-9993-retsppc-imm16.test.mjs): RETAASPPC/RETABSPPC
+  // keep M at bit 21 and imm16 in bits 20..5; 0xffdfe01f wrongly required imm16[15:8]==0,
+  // so 0x5500201f (retaasppc #-1024, llvm-mc-18) was not a RET. Matches arm64_decode.cpp.
+  function isRetSppcImm(w) { return masked(w, 0xffc0001f) === 0x5500001f; }
   function isRet(w) {
     return masked(w, 0xfffffc1f) === 0xd65f0000 ||
            masked(w, 0xfffffbff) === 0xd65f0bff ||
-           // Guard PR9993-B8-98-JS (tests/audit-9993-retsppc-imm16.test.mjs): RETAASPPC/RETABSPPC
-           // keep M at bit 21 and imm16 in bits 20..5; 0xffdfe01f wrongly required imm16[15:8]==0,
-           // so 0x5500201f (retaasppc #-1024, llvm-mc-18) was not a RET. Matches arm64_decode.cpp.
-           masked(w, 0xffc0001f) === 0x5500001f ||
+           isRetSppcImm(w) ||
            masked(w, 0xfffffbe0) === 0xd65f0be0;
   }
 
@@ -130,7 +131,7 @@
     // Authenticated branches & returns
     if (masked(w, 0xfffffbff) === 0xd65f0bff) return true;
     if (masked(w, 0xfffffbff) === 0xd69f0bff) return true;
-    if (masked(w, 0xffc0001f) === 0x5500001f) return true; // PR9993-B8-98-JS: full imm16
+    if (isRetSppcImm(w)) return true;
     if (masked(w, 0xfffffbe0) === 0xd65f0be0) return true;
     if (masked(w, 0xfffff81f) === 0xd61f081f) return true;
     if (masked(w, 0xfffff81f) === 0xd63f081f) return true;
@@ -177,6 +178,9 @@
 
   /** この語が「どこかのアドレスを指している」なら、その先。分からなければ null。 */
   function wordTarget(w, pc) {
+    // PR #10197: 0x5500201f at 0x10000 authenticates against label 0xfc00.
+    // The instruction remains a return (wave7-arm64-words-wasm-parity.test.mjs).
+    if (isRetSppcImm(w)) return canonical64(pc - BigInt(((w >>> 5) & 0xffff) * 4));
     const b = branchImm26(w, pc);
     if (b !== null) return b;
     const c = condBranchTarget(w, pc);

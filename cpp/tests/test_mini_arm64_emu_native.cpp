@@ -815,7 +815,27 @@ static void test_b004_bfm_and_cff_unflatten_fixes() {
   std::puts("  [OK] B-004 BFM & R1-C-002/R1-C-003 CFF unit tests PASS");
 }
 
+// ARM64-R1-D6-001: CMP WZR,WZR makes NE false, so both unknown
+// operands of CCMP/CCMN are unobserved. EQ must still fault.
+static void test_conditional_compare_reads() {
+  for (uint32_t op : {0xFA44106Bu, 0x3A44106Bu, 0xFA44186Bu}) {
+    for (uint32_t toggle : {0u, 0x1000u}) {
+      uint8_t code[8];
+      encode_le32(code, 0x6B1F03FFu);
+      encode_le32(code + 4, op ^ toggle);
+      HexArm64EmuState st{};
+      assert(hex_arm64_emu_init(&st, 0x3000u, 0x3000u, sizeof(code), 16u) == HEX_OK);
+      EmuReleaseGuard guard{&st};
+      assert(hex_arm64_emu_step(&st, code, sizeof(code)) == HEX_OK);
+      HexStatus rc = hex_arm64_emu_step(&st, code, sizeof(code));
+      if (toggle) assert(rc == HEX_ERR_RESOURCE_LIMIT && st.halted);
+      else assert(rc == HEX_OK && st.pc == 0x3008u && st.nzcv == 0xB0000000u);
+    }
+  }
+}
+
 int main() {
+  test_conditional_compare_reads();
   test_basic_integer_and_determinism();
   test_stack_store_load_and_branch();
   test_fp_simd_fail_closed_v1();

@@ -15,7 +15,13 @@ static bool stmt_is_empty_block(const CStmt* s) {
 }
 
 static void walk_stmt(const CStmt* s, bool is_void_fn, uint32_t depth, IrCValidateResult* out) {
-  if (!s || depth >= kMaxValidateDepth) return;
+  if (!s || out->incomplete_ast) return;
+  // B6-004 (test_validator_fail_closed_and_void_return): a 130-block
+  // chain may hide return 42 in a void function. Never certify a prefix.
+  if (depth >= kMaxValidateDepth) {
+    out->incomplete_ast = true;
+    return;
+  }
 
   if (s->kind == CSTMT_RETURN && is_void_fn && s->expr != nullptr) {
     ++out->void_return_value_count;
@@ -23,6 +29,9 @@ static void walk_stmt(const CStmt* s, bool is_void_fn, uint32_t depth, IrCValida
   if ((s->kind == CSTMT_WHILE || s->kind == CSTMT_DO_WHILE || s->kind == CSTMT_FOR) &&
       stmt_is_empty_block(s->body)) {
     ++out->empty_loop_body_count;
+    // B6-004: CBZ X0, .; RET has a real empty body. A missing statement
+    // is different from an explicit empty block (same regression above).
+    if (!s->body) out->incomplete_ast = true;
   }
 
   walk_stmt(s->body, is_void_fn, depth + 1u, out);
@@ -75,6 +84,7 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
             res.unhandled_op_count == (display ? res.annotated_op_count : 0u) &&
             res.undeclared_ref_count == 0u &&
             res.unknown_arg_count == (display ? res.annotated_arg_count : 0u) &&
+            !res.incomplete_ast &&
             res.void_return_value_count == 0u &&
             res.unassigned_phi_count == 0u &&
             res.truncated_count == 0u);

@@ -512,3 +512,22 @@ test('a translation unit never reuses a reduced off-thread result as its produce
     setDecompileFallbackClientForTest(null);
   }
 });
+
+test('#10194 ERR-R5-001: a rejected worker initialization can be retried', async () => {
+  const client = fakeClient(async () => ({ ok:true, value:{ pseudocode:'RETRIED', engine:'js' } }));
+  let count = 0;
+  client.initWasm = async () => {
+    if (++count === 1) throw new Error('init failed');
+    return { ok:true };
+  };
+  setDecompileFallbackClientForTest(client);
+  try {
+    const symbols = symbolTable();
+    const run = () => decompileOffThread(arm64Model(fallbackEntries), queryOpts(symbols), { offThreadFallback:{ symbols } });
+    await run();
+    assert.equal((await run()).pseudocode, 'RETRIED');
+    assert.equal(count, 2);
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+});

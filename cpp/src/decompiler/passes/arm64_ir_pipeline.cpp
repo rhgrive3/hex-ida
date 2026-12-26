@@ -68,7 +68,7 @@ static bool infer_error_transfer(const uint32_t* words, uint32_t n, uint64_t bas
   bool payload = false, updates_receiver = false;
   for (uint32_t i = 3u; i < n; ++i) {
     DecInsn d{};
-    if (!decode_arm64_word(words[i], base + 4ull * i, base, n, &d)) return false;
+    if (!decode_arm64_for_lifting(words[i], base + 4ull * i, base, n, &d)) return false;
     if (d.kind == DEC_MEM_STORE && d.rn == 20u) updates_receiver = true;
     if (i > calls[1] && i < calls[2] && d.kind == DEC_MEM_STORE &&
         d.rn == 1u && d.addr_mode == ADDR_UNSIGNED_OFFSET) payload = true;
@@ -275,20 +275,33 @@ static bool has_prefix_at(const char* s, uint32_t pos, const char* pfx, uint32_t
   return true;
 }
 
-static const hex_known_sigs::KnownSig* lookup_known_sig_by_name(const char* raw) {
-  if (!raw || raw[0] == '\0') return nullptr;
+// B5-003 (test_known_sigs_call_abi_native): normalize plt._j0f@PLT
+// exactly once for both tables. An underscore alone is not evidence
+// for the import-only math fallback.
+struct LibraryName {
+  const char* data;
+  uint32_t len;
+  bool decorated;
+};
+
+static LibraryName normalize_library_name(const char* raw) {
   uint32_t start = 0u;
   if (has_prefix_at(raw, start, "sym.imp.", 8u)) start += 8u;
   else if (has_prefix_at(raw, start, "imp.", 4u)) start += 4u;
   else if (has_prefix_at(raw, start, "plt.", 4u)) start += 4u;
   else if (has_prefix_at(raw, start, "__imp_", 6u)) start += 6u;
   else if (has_prefix_at(raw, start, "j_", 2u)) start += 2u;
+  const bool decorated = start != 0u;
   while (raw[start] == '_') ++start;
   uint32_t end = start;
   while (raw[end] != '\0' && raw[end] != '@') ++end;
-  const uint32_t len = end - start;
+  return {raw + start, end - start, decorated};
+}
+
+static const hex_known_sigs::KnownSig* lookup_known_sig_by_name(const LibraryName& name) {
+  const uint32_t len = name.len;
   if (len == 0u) return nullptr;
-  const char* s = raw + start;
+  const char* s = name.data;
   constexpr uint32_t kCount = static_cast<uint32_t>(
       sizeof(hex_known_sigs::kSigs) / sizeof(hex_known_sigs::kSigs[0]));
   uint32_t lo = 0u;
@@ -476,43 +489,11 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   hex::decompiler::ir::IrV2Result v2_res{};
   HexStatus v2_st = HEX_ERR_UNSUPPORTED;
 
-  if (scratch_arena && scratch_arena != &emit_arena) {
-    hex::ArenaScope scratch_scope(*scratch_arena);
-    if (callee_code && callee_code->count) {
-      constexpr uint32_t kMaxTargets = 1024u;
-      auto* targets = scratch_arena->alloc<uint64_t>(kMaxTargets);
-      auto* reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(kMaxTargets);
-      if (targets && reads) {
-        const uint32_t n = hex::decompiler::ir::collect_arm64_direct_targets(
-            words, word_count, base_addr, targets, kMaxTargets);
-        if (hex::decompiler::ir::analyze_arm64_callee_reads(
-                *scratch_arena, callee_code->regions, callee_code->count, targets, n, reads,
-                nullptr, 0u, nullptr) == HEX_OK) {
-          v2_in.callee_reads = reads;
-          v2_in.callee_reads_count = n;
-        }
-      }
-    }
-    // REG-CALLEE-READS-RETRY-SCRATCH: the retry must not need room for both graphs.
-    const size_t scratch_mark = scratch_arena->used();
-    const hex::decompiler::WorkBudget budget_before = session_budget ? *session_budget : hex::decompiler::WorkBudget{};
-    v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-        emit_arena, *scratch_arena, v2_in, &v2_res);
-    // REG-CALLEE-READS: some Recompile transfer plans (resumable frames,
-    // register-bank bridges) forward every register and start from a call that
-    // is still marked unknown. They do not need the proof, so a function they
-    // accept must not be lost by supplying it.
-    if (v2_st == HEX_ERR_UNSUPPORTED && v2_in.callee_reads) {
-      emit_arena.restore(emit_mark);
-      scratch_arena->restore(scratch_mark);
-      if (session_budget) *session_budget = budget_before;
-      v2_in.callee_reads = nullptr;
-      v2_in.callee_reads_count = 0u;
-      v2_res = {};
-      v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-          emit_arena, *scratch_arena, v2_in, &v2_res);
-    }
-  } else {
+  // B5-004 (test_session_callee_code): when emit also supplies scratch,
+  // a mapped callee ignoring X1 still proves the same argument gap.
+  // Reserve the temporary region before either analysis or retry.
+  hex::Arena sub_scratch;
+  if (!scratch_arena || scratch_arena == &emit_arena) {
     // Disjoint sub-arena fallback when caller did not supply a separate scratch arena:
     // decompile_arm64_ir_v2 uses ArenaScope on scratch_arena while persisting results in out_arena.
     const size_t avail = (emit_arena.capacity() > emit_arena.used()) ? (emit_arena.capacity() - emit_arena.used()) : 0u;
@@ -524,19 +505,54 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
       emit_arena.restore(emit_mark);
       return HEX_ERR_OOM;
     }
-    hex::Arena sub_scratch;
     sub_scratch.init_fixed(sub_buf, scratch_bytes);
-    hex::ArenaScope scratch_scope(sub_scratch);
+    scratch_arena = &sub_scratch;
+  }
+  {
+    const size_t attempt_mark = emit_arena.used();
+    hex::ArenaScope scratch_scope(*scratch_arena);
+    // Reclaim even the target list if the caller is a leaf, analysis
+    // cannot run, or we have to retry without the optional evidence.
+    const size_t scratch_mark = scratch_arena->used();
+    if (callee_code && callee_code->count) {
+      constexpr uint32_t kMaxTargets = 1024u;
+      const auto cap = word_count < kMaxTargets ? word_count : kMaxTargets;
+      auto* targets = scratch_arena->alloc<uint64_t>(cap);
+      const auto n = targets ? hex::decompiler::ir::collect_arm64_direct_targets(
+          words, word_count, base_addr, targets, cap) : 0u;
+      auto* reads = n ? scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(n) : nullptr;
+      if (reads && hex::decompiler::ir::analyze_arm64_callee_reads(
+              *scratch_arena, callee_code->regions, callee_code->count, targets, n, reads,
+              nullptr, 0u, nullptr) == HEX_OK) {
+        v2_in.callee_reads = reads;
+        v2_in.callee_reads_count = n;
+      } else {
+        scratch_arena->restore(scratch_mark);
+      }
+    }
+    // REG-CALLEE-READS-RETRY-SCRATCH: the retry must not need room for both graphs.
+    const hex::decompiler::WorkBudget budget_before = session_budget ? *session_budget : hex::decompiler::WorkBudget{};
     v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-        emit_arena, sub_scratch, v2_in, &v2_res);
+        emit_arena, *scratch_arena, v2_in, &v2_res);
+    // REG-CALLEE-READS: some Recompile transfer plans (resumable frames,
+    // register-bank bridges) forward every register and start from a call that
+    // is still marked unknown. They do not need the proof, so a function they
+    // accept must not be lost by supplying it.
+    if ((v2_st == HEX_ERR_UNSUPPORTED || v2_st == HEX_ERR_OOM) && v2_in.callee_reads) {
+      emit_arena.restore(attempt_mark);
+      scratch_arena->restore(scratch_mark);
+      if (session_budget) *session_budget = budget_before;
+      v2_in.callee_reads = nullptr;
+      v2_in.callee_reads_count = 0u;
+      v2_res = {};
+      v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
+          emit_arena, *scratch_arena, v2_in, &v2_res);
+    }
   }
 
   if (v2_st != HEX_OK || !v2_res.text || v2_res.text_len == 0u) {
     emit_arena.restore(emit_mark);
-    if (v2_st == HEX_ERR_OOM || v2_st == HEX_ERR_RESOURCE_LIMIT) {
-      return v2_st;
-    }
-    return HEX_ERR_UNSUPPORTED;
+    return v2_st == HEX_OK ? HEX_ERR_UNSUPPORTED : v2_st;
   }
 
   *out_text = v2_res.text;
@@ -556,17 +572,12 @@ bool resolve_known_library_call_proto(
     hex::abi::TypeDesc* arg_buf,
     uint32_t max_args, bool verified_import) {
   if (!sym_name || sym_name[0] == '\0' || !out) return false;
-  const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym_name);
+  const LibraryName name = normalize_library_name(sym_name);
+  const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(name);
   if (!ks) {
-    uint32_t off = 0u;
-    if (has_prefix_at(sym_name, 0u, "sym.imp.", 8u)) off = 8u;
-    else if (has_prefix_at(sym_name, 0u, "imp.", 4u)) off = 4u;
-    else if (has_prefix_at(sym_name, 0u, "plt.", 4u)) off = 4u;
-    else if (has_prefix_at(sym_name, 0u, "__imp_", 6u)) off = 6u;
-    if (!off && !verified_import) return false;
-    const char* name = sym_name + off;
+    if (!name.decorated && !verified_import) return false;
     auto equals = [&](const char* expected, uint32_t len) {
-      return has_prefix_at(name, 0u, expected, len) && name[len] == '\0';
+      return name.len == len && has_prefix_at(name.data, 0u, expected, len);
     };
     const bool gamma = equals("lgammaf_r", 9u);
     const bool bessel = equals("j0f", 3u) || equals("j1f", 3u) ||

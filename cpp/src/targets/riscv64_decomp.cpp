@@ -14,15 +14,32 @@ static const char* const kRv64RegNames[32] = {
     "s8",   "s9", "s10","s11","t3", "t4", "t5", "t6",
 };
 
-char g_rv64_text[kMaxRv64TextCap];
-uint32_t g_rv64_text_len = 0u;
-HexLineMapEntry g_rv64_linemap[kMaxRv64LineMapCap];
-uint32_t g_rv64_linemap_count = 0u;
+struct Rv64Output {
+  char text[kMaxRv64TextCap];
+  uint32_t text_len;
+  HexLineMapEntry linemap[kMaxRv64LineMapCap];
+  uint32_t linemap_count;
 
-void clear_rv64_output() {
-  g_rv64_text[0] = '\0';
-  g_rv64_text_len = 0u;
-  g_rv64_linemap_count = 0u;
+  void clear() {
+    text[0] = '\0';
+    text_len = 0u;
+    linemap_count = 0u;
+  }
+
+  void record_linemap(uint64_t pc, uint32_t line_no) {
+    if (linemap_count >= kMaxRv64LineMapCap) return;
+    HexLineMapEntry& e = linemap[linemap_count++];
+    e.line_no = line_no;
+    e.block_id = 0u;
+    e.addr = pc;
+  }
+};
+
+// The C getters share the last result until the next RV64 call, including
+// a failed call. Keep the backing buffers off the stack and out of ARM arenas.
+Rv64Output& last_output() {
+  static constinit Rv64Output result{};
+  return result;
 }
 
 bool streq(const char* a, const char* b) {
@@ -99,14 +116,6 @@ struct RvTextBuf {
     }
   }
 };
-
-void record_linemap(uint64_t pc, uint32_t line_no) {
-  if (g_rv64_linemap_count >= kMaxRv64LineMapCap) return;
-  HexLineMapEntry& e = g_rv64_linemap[g_rv64_linemap_count++];
-  e.line_no = line_no;
-  e.block_id = 0u;
-  e.addr = pc;
-}
 
 bool is_supported_rv64_leaf_insn(const HexRiscv64Decoded& d) {
   if (d.valid == 0u) return false;
@@ -443,7 +452,8 @@ HexStatus hex_engine_decompile_riscv64(
     const char* func_name_utf8,
     uint32_t func_name_len,
     uint32_t abi_id) {
-  clear_rv64_output();
+  auto& output = last_output();
+  output.clear();
 
   if (bytes == nullptr || byte_len == 0u) return HEX_ERR_INVALID_ARG;
   if (func_name_len > 0u && func_name_utf8 == nullptr) return HEX_ERR_INVALID_ARG;
@@ -502,7 +512,7 @@ HexStatus hex_engine_decompile_riscv64(
   // If ra (x1) was clobbered before the trailing ret, the indirect jump does not
   // necessarily return to the caller; fail closed instead of emitting `return a0;`.
   if ((defined_regs & (1u << 1)) != 0u) {
-    clear_rv64_output();
+    output.clear();
     return HEX_ERR_UNSUPPORTED;
   }
 
@@ -513,7 +523,7 @@ HexStatus hex_engine_decompile_riscv64(
   }
   used_regs |= (1u << 10);
 
-  RvTextBuf tb{g_rv64_text, sizeof(g_rv64_text), 0u, 1u, false};
+  RvTextBuf tb{output.text, sizeof(output.text), 0u, 1u, false};
   tb.put_str("uint64_t ");
   if (func_name_utf8 != nullptr && func_name_len > 0u) {
     char sanitized[130];
@@ -571,7 +581,7 @@ HexStatus hex_engine_decompile_riscv64(
   // is live-in rather than silently zero-initializing it to 0ULL.
   constexpr uint32_t kParamRegMask = 0x0003fc00u;  // a0 (x10) .. a7 (x17)
   if ((live_in_regs & ~kParamRegMask) != 0u) {
-    clear_rv64_output();
+    output.clear();
     return HEX_ERR_UNSUPPORTED;
   }
 
@@ -586,37 +596,39 @@ HexStatus hex_engine_decompile_riscv64(
   }
 
   for (uint32_t i = 0u; i < count; ++i) {
-    record_linemap(insns[i].pc, tb.line_no);
+    output.record_linemap(insns[i].pc, tb.line_no);
     emit_rv64_insn(tb, insns[i]);
   }
   tb.put_str("}\n");
 
   if (tb.overflow || tb.len == 0u) {
-    clear_rv64_output();
+    output.clear();
     return HEX_ERR_OOM;
   }
-  g_rv64_text_len = tb.len;
+  output.text_len = tb.len;
   return HEX_OK;
 }
 
 HEX_WASM_EXPORT("hex_riscv64_decomp_get_text_ptr")
 const char* hex_riscv64_decomp_get_text_ptr(void) {
-  return (g_rv64_text_len > 0u) ? g_rv64_text : nullptr;
+  const auto& output = last_output();
+  return output.text_len > 0u ? output.text : nullptr;
 }
 
 HEX_WASM_EXPORT("hex_riscv64_decomp_get_text_len")
 uint32_t hex_riscv64_decomp_get_text_len(void) {
-  return g_rv64_text_len;
+  return last_output().text_len;
 }
 
 HEX_WASM_EXPORT("hex_riscv64_decomp_get_linemap_ptr")
 const HexLineMapEntry* hex_riscv64_decomp_get_linemap_ptr(void) {
-  return (g_rv64_linemap_count > 0u) ? g_rv64_linemap : nullptr;
+  const auto& output = last_output();
+  return output.linemap_count > 0u ? output.linemap : nullptr;
 }
 
 HEX_WASM_EXPORT("hex_riscv64_decomp_get_linemap_count")
 uint32_t hex_riscv64_decomp_get_linemap_count(void) {
-  return g_rv64_linemap_count;
+  return last_output().linemap_count;
 }
 
 }  // extern "C"

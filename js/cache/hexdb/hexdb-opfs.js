@@ -945,7 +945,10 @@ export class HexDbOpfsBackend {
       checkpointGeneration: this._checkpointGeneration,
       checkpointLsn: this._lastCheckpointLsn,
       checkpointCount: this._checkpointCount,
-      degraded: false,
+      // #10194 ERR-R2-003 (tests/v6-track09-hexdb-budgets.test.mjs):
+      // after a postcommit checkpoint error, writes are fenced until
+      // checkpoint retry succeeds. The WAL still contains all data.
+      degraded: this._autoCheckpointFailure || this._pendingCheckpoint !== null,
       complete: true,
       shards,
     };

@@ -185,7 +185,12 @@ test('R2-F-03: debugger reports a failed disconnect after an epoch handoff canno
   const provider = new DebuggerProvider(adapter, { events: { maxEvents: 2 } });
   const warn = t.mock.method(console, 'warn', () => {});
   const session = await provider.openSession({ binaryId, targetIdentity: 'fixture-close', sessionNonce: 'fixture-close-1' });
-  assert.throws(() => session.newProviderEpoch(), { code: 'runtime-epoch-handoff-overflow' });
+  // #10194 ERR-R2-004: keep the primary overflow and the rollback failure.
+  assert.throws(() => session.newProviderEpoch(), error => {
+    assert.equal(error.code, 'runtime-epoch-handoff-overflow');
+    assert.equal(error.details?.rollbackError?.message, 'fixture rollback failure');
+    return true;
+  });
   assert.throws(() => session.assertAdmissible());
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(listeners.size, 0);

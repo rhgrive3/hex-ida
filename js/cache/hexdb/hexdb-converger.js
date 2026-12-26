@@ -92,6 +92,8 @@ export class HexDbConverger {
     this._batchesSinceCheckpoint = 0;
     this._lastCheckpointAt = this._now();
     this._checkpointCount = 0;
+    this._checkpointPending = false;
+    this._lastError = null;
     this._disposed = false;
   }
 
@@ -116,6 +118,7 @@ export class HexDbConverger {
   }
 
   _setState(next) {
+    if (next === CONVERGER_STATE.CONVERGED && this._checkpointPending) return;
     if (this._state === next) return;
     const prev = this._state;
     this._state = next;
@@ -217,15 +220,25 @@ export class HexDbConverger {
         this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
       } else if (this._manualPaused) {
         this._setState(CONVERGER_STATE.PAUSED_MANUAL);
-      } else if (this._queue.length > 0) {
-        this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
-        if (this._running) this._scheduleNextSlice();
-      } else if (this._queue.length === 0 && this._completedCount > 0) {
-        this._setState(CONVERGER_STATE.CONVERGED);
       } else {
-        this._setState(CONVERGER_STATE.IDLE);
+        this._resumeWork();
       }
     }
+  }
+
+  _resumeWork() {
+    // #10197 (tests/v6-track09-hexdb-budgets.test.mjs): pausing can
+    // cancel the retry timer after the last task failed to checkpoint.
+    // Resume that write before queued jobs, even if no jobs remain.
+    if (this._checkpointPending) {
+      this._setState(CONVERGER_STATE.VERIFYING_CHECKPOINT);
+    } else if (this._queue.length > 0) {
+      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
+    } else {
+      this._setState(this._completedCount > 0 ? CONVERGER_STATE.CONVERGED : CONVERGER_STATE.IDLE);
+      return;
+    }
+    if (this._running) this._scheduleNextSlice();
   }
 
   pauseForPressure() {
@@ -253,14 +266,7 @@ export class HexDbConverger {
       this._setState(CONVERGER_STATE.PAUSED_MANUAL);
       return;
     }
-    if (this._queue.length > 0) {
-      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
-      if (this._running) this._scheduleNextSlice();
-    } else if (this._completedCount > 0) {
-      this._setState(CONVERGER_STATE.CONVERGED);
-    } else {
-      this._setState(CONVERGER_STATE.IDLE);
-    }
+    this._resumeWork();
   }
 
   pause() {
@@ -299,12 +305,7 @@ export class HexDbConverger {
       this._showPressurePause();
       return;
     }
-    if (this._queue.length > 0) {
-      this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
-      if (this._running) this._scheduleNextSlice();
-    } else {
-      this._setState(this._completedCount > 0 ? CONVERGER_STATE.CONVERGED : CONVERGER_STATE.IDLE);
-    }
+    this._resumeWork();
   }
 
   /**
@@ -324,7 +325,7 @@ export class HexDbConverger {
       const reason = pause === 'manual' ? 'paused' : pause;
       return { processed: 0, remaining: this._queue.length, yielded: true, reason, state: this._state };
     }
-    if (this._queue.length === 0) {
+    if (this._queue.length === 0 && !this._checkpointPending) {
       if (this._completedCount > 0) this._setState(CONVERGER_STATE.CONVERGED);
       return { processed: 0, remaining: 0, yielded: false, state: this._state };
     }
@@ -335,6 +336,7 @@ export class HexDbConverger {
     let settled = false;
     slicePromise = (async () => {
       try {
+        if (this._checkpointPending) await this._triggerCheckpoint();
         const startMs = this._now();
         let processed = 0;
         let yielded = false;
@@ -420,6 +422,9 @@ export class HexDbConverger {
           reason: yieldReason,
           state: this._state,
         };
+      } catch (error) {
+        if (this._generation === gen) this._lastError = error?.message || String(error);
+        throw error;
       } finally {
         settled = true;
         this._slicing = false;
@@ -435,16 +440,18 @@ export class HexDbConverger {
   }
 
   async _triggerCheckpoint() {
+    // #10194 ERR-02 (tests/v6-track09-hexdb-budgets.test.mjs):
+    // a full disk must not publish a checkpoint or consume the retry.
+    // Retry even with an empty queue, without replaying completed jobs.
+    const gen = this._generation;
+    this._checkpointPending = true;
+    if (this._store && typeof this._store.checkpoint === 'function') await this._store.checkpoint();
+    if (this._generation !== gen) return;
+    this._checkpointPending = false;
+    this._lastError = null;
     this._batchesSinceCheckpoint = 0;
     this._lastCheckpointAt = this._now();
     this._checkpointCount += 1;
-    if (this._store && typeof this._store.checkpoint === 'function') {
-      try {
-        await this._store.checkpoint();
-      } catch {
-        // Store might not be open yet in standalone converger tests
-      }
-    }
     if (this._onCheckpoint) {
       try {
         await this._onCheckpoint(this.getProgress());
@@ -463,16 +470,26 @@ export class HexDbConverger {
 
   _scheduleNextSlice() {
     if (!this._running || this._disposed || this._timerId != null) return;
-    if (this._queue.length === 0 || this._foregroundDepth > 0 || this._pressurePaused || this._manualPaused) {
+    if ((!this._queue.length && !this._checkpointPending) || this._foregroundDepth > 0 || this._pressurePaused || this._manualPaused) {
       return;
     }
     this._timerId = setTimeout(async () => {
       this._timerId = null;
       if (!this._running || this._disposed) return;
-      await this.runSlice();
-      if (this._running && this._queue.length > 0 && this._foregroundDepth === 0 && !this._pressurePaused && !this._manualPaused) {
-        this._scheduleNextSlice();
+      // #10194 ERR-01 (tests/v6-track09-hexdb-budgets.test.mjs):
+      // stop on failed background I/O, exposing the failure via status
+      // instead of an unhandled rejection or a zero-delay retry loop.
+      const gen = this._generation;
+      try {
+        await this.runSlice();
+      } catch (error) {
+        if (gen === this._generation) {
+          this._lastError = error?.message || String(error);
+          this.stop();
+        }
+        return;
       }
+      this._scheduleNextSlice();
     }, 0);
   }
 
@@ -496,6 +513,7 @@ export class HexDbConverger {
       failed: this._failedCount,
       yieldCount: this._yieldCount,
       checkpointCount: this._checkpointCount,
+      lastError: this._lastError,
       foregroundActive: this._foregroundDepth > 0,
       pressurePaused: this._pressurePaused,
       running: this._running,
@@ -522,6 +540,8 @@ export class HexDbConverger {
     this.stop();
     this._queue.length = 0;
     this._manualPaused = false;
+    this._checkpointPending = false;
+    this._lastError = null;
     this._batchesSinceCheckpoint = 0;
     this._completedCount = 0;
     this._failedCount = 0;

@@ -36,6 +36,7 @@ const UPSTREAM_BUDGET_EXHAUSTED = 'budget-exhausted';
 const UPSTREAM_MUTATED = 'mutated';
 const DEFAULT_MAX_IDENTITY_PROOFS = 4096;
 const DEFAULT_MAX_EPOCHS = 4096;
+const MAX_QUARANTINES = 1024;
 
 function positiveBound(value, fallback, errorCode) {
   if (value == null) return fallback;
@@ -375,7 +376,7 @@ export class ArtifactStore {
     aborted(signal);
     const { artifactId, epoch, record, payloadBytes } = observed;
     if (this.#quarantined.has(artifactId)) return { status:'quarantined', artifactId, ...this.#quarantined.get(artifactId) };
-    if (this.#quarantined.size >= 1024) throw new ArtifactStorageError('artifact-quarantine-cap');
+    if (this.#quarantined.size >= MAX_QUARANTINES) throw new ArtifactStorageError('artifact-quarantine-cap');
     return this.#withMutation(artifactId, async (epochBefore) => {
       aborted(signal);
       // Compare the pre-entry epoch against the observed read epoch so a newer
@@ -541,6 +542,23 @@ export class ArtifactStore {
     };
   }
 
+  async #withdrawPublication(artifactId, record, payloadBytes) {
+    this.#identityProofs.delete(artifactId);
+    try {
+      if (this.#backendHooks.deleteIfMatches) await this.#backendHooks.deleteIfMatches(artifactId, record, payloadBytes);
+      else await this.#backendHooks.delete(artifactId);
+    } catch {
+      // #10194 ERR-R2-005 (tests/wave1-track-8.test.mjs): a failed
+      // compensating delete must not turn a cancelled or rejected write
+      // into a cache hit. Preserve the primary error for the caller.
+      this.metrics.storageFailures++;
+      this.metrics.quarantines++;
+      this.#quarantined.set(artifactId, Object.freeze({
+        reason:'publication-rollback-failed', persistentWithdrawal:false,
+      }));
+    }
+  }
+
   async publish(descriptor, payload, options = {}) {
     if (!descriptor?.artifactId) throw new TypeError('artifact-descriptor-required');
     assertCanonicalArtifactDescriptor(descriptor);
@@ -608,6 +626,9 @@ export class ArtifactStore {
 
     return this.#withMutation(artifactId, async () => {
       aborted(options.signal);
+      // ERR-R2-005: do not start a write with no room to quarantine it
+      // if rollback fails (tests/wave1-track-8.test.mjs).
+      if (this.#quarantined.size >= MAX_QUARANTINES) throw new ArtifactStorageError('artifact-quarantine-cap');
       if (!publicationStillCurrent()) { this.metrics.staleScopedPublishes++; throw new ArtifactStorageError('artifact-scoped-dependencies-not-current'); }
       let writeResult;
       try {
@@ -622,12 +643,7 @@ export class ArtifactStore {
       if (options.signal?.aborted) {
         this.metrics.cancelledPublishes++;
         this.#hotCacheHooks.delete(artifactId);
-        if (!writeResult?.duplicate) {
-          try {
-            if (this.#backendHooks.deleteIfMatches) await this.#backendHooks.deleteIfMatches(artifactId, record, payloadBytes);
-            else await this.#backendHooks.delete(artifactId);
-          } catch { /* cancellation remains the primary result */ }
-        }
+        if (!writeResult?.duplicate) await this.#withdrawPublication(artifactId, record, payloadBytes);
         throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
       }
 
@@ -651,12 +667,7 @@ export class ArtifactStore {
         returnedPayload = validated.payload;
       } catch (error) {
         this.#hotCacheHooks.delete(artifactId);
-        if (!writeResult?.duplicate) {
-          try {
-            if (this.#backendHooks.deleteIfMatches) await this.#backendHooks.deleteIfMatches(artifactId, record, payloadBytes);
-            else await this.#backendHooks.delete(artifactId);
-          } catch { /* preserve the original post-publication failure */ }
-        }
+        if (!writeResult?.duplicate) await this.#withdrawPublication(artifactId, record, payloadBytes);
         throw error;
       }
 

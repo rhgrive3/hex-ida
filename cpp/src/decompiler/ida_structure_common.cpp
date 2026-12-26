@@ -40,21 +40,6 @@ static bool is_paren_balanced(Str s) {
   return d == 0;
 }
 
-static bool has_single_eq(Str s) {
-  // (?<![=!<>])=(?!=)
-  for (uint32_t i = 0u; i < s.n; ++i) {
-    if (s.p[i] != '=') continue;
-    bool prev_shift_assign = (i >= 2u && (s.p[i - 1u] == '<' || s.p[i - 1u] == '>') &&
-                              s.p[i - 2u] == s.p[i - 1u]);
-    bool prev_cmp = !prev_shift_assign &&
-                    (i > 0u && (s.p[i - 1u] == '=' || s.p[i - 1u] == '!' ||
-                                s.p[i - 1u] == '<' || s.p[i - 1u] == '>'));
-    bool next_eq = (i + 1u < s.n && s.p[i + 1u] == '=');
-    if (!prev_cmp && !next_eq) return true;
-  }
-  return false;
-}
-
 static bool has_inc_dec_or_hexlit(Str s) {
   return s.find_c("++") >= 0 || s.find_c("--") >= 0 || s.find_c("__hexlit") >= 0;
 }
@@ -959,8 +944,8 @@ Str format_assign_ternary(StructCtx& ctx, Str lhs, Str cond, Str x, Str y) {
     }
     if (yt.eq_c("0") && is_pure_comparison(ctx, xt)) {
       Str xs = strip_outer_parens(xt);
-      bool w1 = has_top_level_op2(c, '|', '|');
-      bool w2 = has_top_level_op2(xs, '|', '|');
+      bool w1 = needs_logical_group(c) || has_top_level_op2(c, '|', '|');
+      bool w2 = needs_logical_group(xs) || has_top_level_op2(xs, '|', '|');
       sb.push_str(ctx.arena, lhs); sb.push_c(ctx.arena, " = ");
       if (w1) sb.push_ch(ctx.arena, '(');
       sb.push_str(ctx.arena, c);
@@ -1486,8 +1471,10 @@ void split_top_logical_and(VolatileArena& arena, Str expr, AVec<Str>& out) {
 }
 
 GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_name,
-                                const BigConst& init_val, Str init_rhs, Str cond) {
+                                const BigConst& init_val, Str init_rhs, Str cond, uint32_t depth) {
   GuardProof none{};
+  // MEM-R6-002: a && (b && (...)) must not exhaust the WASM stack.
+  if (depth >= 64u) return none;
   if (live_guard.empty() || could_be_float_expr(ctx, cond) || could_be_float_expr(ctx, live_guard)) {
     return none;
   }
@@ -1496,7 +1483,7 @@ GuardProof guard_proves_do_cond(const StructCtx& ctx, Str live_guard, Str var_na
     AVec<Str> parts;
     split_top_logical_and(const_cast<VolatileArena&>(ctx.arena), gs, parts);
     for (uint32_t i = 0u; i < parts.len; ++i) {
-      GuardProof gp = guard_proves_do_cond(ctx, parts[i], var_name, init_val, init_rhs, cond);
+      GuardProof gp = guard_proves_do_cond(ctx, parts[i], var_name, init_val, init_rhs, cond, depth + 1u);
       if (gp.kind != GuardProofKind::None) return gp;
     }
     return none;

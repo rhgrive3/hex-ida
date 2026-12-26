@@ -1489,6 +1489,11 @@ void test_arg_signed_metadata() {
 
   struct SignedCase { const char* name; TriBool explicit_signed; bool expected; };
   const SignedCase signed_cases[] = {
+      {"int", TriBool::UNSET, true},
+      {"int32_t", TriBool::UNSET, true},
+      {"__int128", TriBool::UNSET, true},
+      {"short", TriBool::UNSET, true},
+      {"Interval", TriBool::UNSET, false},
       {"const int32_t", TriBool::UNSET, true},
       {"long int const", TriBool::UNSET, true},
       {"long long", TriBool::UNSET, true},
@@ -1520,10 +1525,27 @@ void test_arg_signed_metadata() {
     param.type_name = c.name;
     param.bits = std::strstr(c.name, "__int128") ? 128u : 64u;
     param.is_signed = c.explicit_signed;
+    proto.has_return = true;
+    proto.ret = param;
     hex::decomp::ir::IrCallSiteMaterialization ir_call{};
     hex::decomp::ir::materialize_call_abi(Arm64AbiVariant::DARWIN_ARM64, 0, proto, ir_call);
     assert(ir_call.arg_count == 1u && ir_call.args[0].kind != hex::decomp::ir::CallArgBindingKind::UNKNOWN);
     assert(ir_call.args[0].is_signed == c.expected);
+    // PR #10194 D4-R9-001. A missing signed field follows the same
+    // complete type spelling on return as on input.
+    assert(ir_call.ret.is_signed == c.expected);
+  }
+  for (const auto& c : {SignedCase{"short", TriBool::UNSET, true},
+                        SignedCase{"Interval", TriBool::UNSET, false},
+                        SignedCase{"unsigned short", TriBool::UNSET, false}}) {
+    param.type_name = c.name;
+    param.bits = 16;
+    param.is_signed = c.explicit_signed;
+    ClassifiedCallArgs classified{};
+    classify_arguments(Arm64AbiVariant::DARWIN_ARM64, proto, classified);
+    assert(classified.arg_count == 1 && classified.args[0].caller_extended);
+    assert(classified.args[0].extension == (c.expected ? CallerExtension::SIGN_EXTEND_32
+                                                      : CallerExtension::ZERO_EXTEND_32));
   }
 
   for (const char* name : {"struct StatePoint", "struct uint_pair", "struct signed_result"}) {
@@ -1538,7 +1560,101 @@ void test_arg_signed_metadata() {
 
 }  // namespace
 
+void test_arm64_wasm_layout_and_aliases() {
+  using namespace hex::abi;
+  TypeDesc t{};
+  CallPrototype p{};
+  p.has_args = p.has_return = true;
+  p.fixed_param_count = -1;
+  p.arg_count = 1;
+  p.args = &t;
+  ClassifiedCallArgs a{};
+  ClassifiedReturn r{};
+  for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    for (auto name : {"float_bits", "double_word", "__fp16_bits", "VectorClock", "StructOffset", "InternalId"}) {
+      t = {};
+      t.type_name = name;
+      t.bits = 16;
+      t.bytes = 2;
+      p.ret = t;
+      classify_arguments(abi, p, a);
+      assert(a.src_count == 1 && a.srcs[0].reg.bank == RegBank::GP && !a.args[0].aggregate);
+      if (abi == Arm64AbiVariant::DARWIN_ARM64) assert(a.args[0].extension == CallerExtension::ZERO_EXTEND_32);
+      classify_call_return(abi, p, r);
+      assert(r.reg_count == 1 && r.regs[0].bank == RegBank::GP && r.bytes == 2);
+    }
+    for (auto name : {"float", "const double", "void *", "simd_float4"}) {
+      t = {};
+      t.type_name = name;
+      t.bits = !strcmp(name,"float") ? 32 : !strcmp(name, "simd_float4") ? 128 : 64;
+      t.bytes = t.bits / 8;
+      p.ret = t;
+      classify_function_return(abi, p, r);
+      assert(r.reg_count == 1 && r.bytes == t.bytes);
+      assert(r.regs[0].bank == (!strcmp(name,"void *") ? RegBank::GP : RegBank::FP));
+    }
+    // PR #10198: a tag named vector does not change integer members to SIMD.
+    MemberDesc pair[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+      pair[i].type_name = "uint64_t";
+      pair[i].bits = 64;
+      pair[i].bytes = pair[i].alignment = 8;
+      pair[i].byte_offset = i * 8;
+    }
+    t = {};
+    t.type_name = "struct vector";
+    t.bits = 128;
+    t.bytes = 16;
+    t.alignment = 8;
+    t.has_explicit_bytes = t.has_layout = true;
+    t.members = pair;
+    t.member_count = 2;
+    p.ret = t;
+    const auto check_pair = [&r] {
+      assert(r.aggregate && r.abi_class == AbiClass::AGGREGATE && r.reg_count == 2);
+      assert(r.regs[0].bank == RegBank::GP && r.regs[0].index == 0);
+      assert(r.regs[1].bank == RegBank::GP && r.regs[1].index == 1);
+    };
+    classify_call_return(abi, p, r);
+    check_pair();
+    classify_function_return(abi, p, r);
+    check_pair();
+    MemberDesc fields[3]{};
+    for (unsigned i=0;i<3;++i) {
+      fields[i].type_name = "float";
+      fields[i].bits = 32;
+      fields[i].bytes = fields[i].alignment = 4;
+      fields[i].byte_offset = 4 * i;
+    }
+    t = {};
+    t.type_name = "struct Point";
+    t.bits = 96;
+    t.bytes = 12;
+    t.alignment = 4;
+    t.has_explicit_bytes = t.has_layout = true;
+    t.members = fields;
+    t.member_count = 3;
+    for (const char* last : {"float", "int", ""}) {
+      fields[2].type_name = *last ? last : nullptr;
+      const bool hfa = !strcmp(last, "float");
+      p.ret = t;
+      classify_arguments(abi, p, a);
+      classify_call_return(abi, p, r);
+      assert(a.src_count == (hfa ? 3u : 2u) && r.reg_count == a.src_count);
+      for (unsigned i=0;i<a.src_count;i++) {
+        assert(a.srcs[i].reg.bank == (hfa ? RegBank::FP : RegBank::GP));
+        assert(r.regs[i].bank == a.srcs[i].reg.bank && r.regs[i].index == i);
+      }
+    }
+    fields[2].type_name = "float";
+    t.is_hfa = TriBool::FALSE_VAL;
+    classify_arguments(abi, p, a);
+    assert(a.src_count == 2 && a.srcs[0].reg.bank == RegBank::GP);
+  }
+}
+
 int main() {
+  test_arm64_wasm_layout_and_aliases();
   test_arg_signed_metadata();
   test_pointer_spelling_cannot_override_aggregate();
   test_darwin_variadic_stack_overalignment();

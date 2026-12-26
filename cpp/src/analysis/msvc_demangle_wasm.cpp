@@ -20,27 +20,27 @@ constexpr size_t   kOutBufCap         = 16384u;
 
 alignas(16) static uint8_t g_heap_arena[kMsvcTotalArenaCap];
 alignas(8)  static char    g_out_buf[kOutBufCap];
-static size_t      g_heap_cursor     = 0u;
 static bool        g_arena_oom       = false;
 static bool        g_out_overflow    = false;
 
 // Soft and hard limits belong to one arena configuration. Only native
 // tests can lower them, and the hard limit is configurable only when
 // native exceptions can report its exhaustion as a typed error.
-struct ArenaLimits {
+struct ArenaState {
+  size_t cursor = 0u;
   size_t soft = kMsvcHeapArenaCap;
 #if !defined(__wasm__) && defined(__cpp_exceptions)
   size_t hard = kMsvcTotalArenaCap;
 #endif
 };
-static ArenaLimits g_arena_limits = {};
+static ArenaState g_arena = {};
 
 #if !defined(__wasm__) && defined(__cpp_exceptions)
 struct ArenaExhausted {};
 #endif
 
 inline void reset_arena() {
-  g_heap_cursor = 0u;
+  g_arena.cursor = 0u;
   g_arena_oom   = false;
   g_out_overflow = false;
 }
@@ -50,18 +50,18 @@ inline void* arena_alloc(size_t sz, size_t align = 8u) {
   if (sz == 0u) sz = 1u;
   if (align < 8u) align = 8u;
   const size_t mask = align - 1u;
-  if (g_heap_cursor > kMsvcTotalArenaCap - mask) {
+  if (g_arena.cursor > kMsvcTotalArenaCap - mask) {
     g_arena_oom = true;
     return nullptr;
   }
-  const size_t aligned = (g_heap_cursor + mask) & ~mask;
-  const size_t soft_cap = (g_arena_limits.soft <= kMsvcHeapArenaCap) ? g_arena_limits.soft : kMsvcHeapArenaCap;
+  const size_t aligned = (g_arena.cursor + mask) & ~mask;
+  const size_t soft_cap = (g_arena.soft <= kMsvcHeapArenaCap) ? g_arena.soft : kMsvcHeapArenaCap;
   if (aligned > soft_cap || sz > soft_cap - aligned) {
     g_arena_oom = true;
     return nullptr;
   }
   void* p = g_heap_arena + aligned;
-  g_heap_cursor = aligned + sz;
+  g_arena.cursor = aligned + sz;
   return p;
 }
 
@@ -75,23 +75,23 @@ inline void* arena_alloc_nonnull(size_t sz, size_t align = 8u) {
   if (sz == 0u) sz = 1u;
   if (align < 8u) align = 8u;
   const size_t mask = align - 1u;
-  const size_t soft_cap = (g_arena_limits.soft <= kMsvcHeapArenaCap) ? g_arena_limits.soft : kMsvcHeapArenaCap;
+  const size_t soft_cap = (g_arena.soft <= kMsvcHeapArenaCap) ? g_arena.soft : kMsvcHeapArenaCap;
 #if !defined(__wasm__) && defined(__cpp_exceptions)
   // Tests can drive the actual hard-stop path with a small arena and an
   // ordinary compiler-emitted symbol. Production keeps the full reserve.
-  const size_t hard_cap = g_arena_limits.hard;
-  if (mask <= hard_cap && g_heap_cursor <= hard_cap - mask) {
+  const size_t hard_cap = g_arena.hard;
+  if (mask <= hard_cap && g_arena.cursor <= hard_cap - mask) {
 #else
   constexpr size_t hard_cap = kMsvcTotalArenaCap;
-  if (g_heap_cursor <= kMsvcTotalArenaCap - mask) {
+  if (g_arena.cursor <= kMsvcTotalArenaCap - mask) {
 #endif
-    const size_t aligned = (g_heap_cursor + mask) & ~mask;
+    const size_t aligned = (g_arena.cursor + mask) & ~mask;
     if (aligned > soft_cap || sz > soft_cap - aligned) {
       g_arena_oom = true;
     }
     if (aligned <= hard_cap && sz <= hard_cap - aligned) {
       void* p = g_heap_arena + aligned;
-      g_heap_cursor = aligned + sz;
+      g_arena.cursor = aligned + sz;
       return p;
     }
   }
@@ -855,21 +855,21 @@ extern "C" bool hex_msvc_demangle_check_string_bound_for_test() {
 }
 
 extern "C" void hex_msvc_demangle_set_arena_cap_for_test(size_t cap) {
-  hex_msvc_demangle_detail::g_arena_limits.soft =
+  hex_msvc_demangle_detail::g_arena.soft =
       (cap == 0u || cap > hex_msvc_demangle_detail::kMsvcHeapArenaCap)
           ? hex_msvc_demangle_detail::kMsvcHeapArenaCap
           : cap;
 }
 #if defined(__cpp_exceptions)
 extern "C" void hex_msvc_demangle_set_hard_arena_cap_for_test(size_t cap) {
-  hex_msvc_demangle_detail::g_arena_limits.hard =
+  hex_msvc_demangle_detail::g_arena.hard =
       (cap == 0u || cap > hex_msvc_demangle_detail::kMsvcTotalArenaCap)
           ? hex_msvc_demangle_detail::kMsvcTotalArenaCap
           : cap;
 }
 
 extern "C" size_t hex_msvc_demangle_arena_used_for_test() {
-  return hex_msvc_demangle_detail::g_heap_cursor;
+  return hex_msvc_demangle_detail::g_arena.cursor;
 }
 #endif
 #endif

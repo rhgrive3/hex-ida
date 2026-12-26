@@ -229,8 +229,8 @@ bool pass_clean_empty_branches(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wor
       int32_t elif_close = find_block_close(dst.data, dst.len, static_cast<uint32_t>(close));
       if (elif_close >= 0 && dst[elif_close].code.eq_c("}")) {
         Str n1 = ctx.negate(cond);
-        bool w1 = n1.find_c("||") >= 0 || n1.find_c("&&") >= 0;
-        bool w2 = cond2.find_c("||") >= 0 || cond2.find_c("&&") >= 0;
+        bool w1 = needs_logical_group(n1) || n1.find_c("||") >= 0 || n1.find_c("&&") >= 0;
+        bool w2 = needs_logical_group(cond2) || cond2.find_c("||") >= 0 || cond2.find_c("&&") >= 0;
         StrBuf sb;
         sb.push_c(ctx.arena, "if (");
         if (w1) sb.push_ch(ctx.arena, '(');
@@ -516,8 +516,8 @@ bool pass_merge_nested_if(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>
     if (inner_close < 0 || inner_close >= close || !rs[inner_close].code.eq_c("}")) continue;
     if (next_non_blank(rs.data, static_cast<uint32_t>(close), static_cast<uint32_t>(inner_close) + 1u) >= 0) continue;
 
-    bool w1 = cond1.find_c("||") >= 0;
-    bool w2 = cond2.find_c("||") >= 0;
+    bool w1 = needs_logical_group(cond1) || cond1.find_c("||") >= 0;
+    bool w2 = needs_logical_group(cond2) || cond2.find_c("||") >= 0;
     bool o0v = is_verbose_o0_expr(cond1) || is_verbose_o0_expr(cond2);
     if (cond1.n + (w1 ? 2u : 0u) + cond2.n + (w2 ? 2u : 0u) + 4u > (o0v ? 240u : 104u)) continue;
 

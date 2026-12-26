@@ -405,3 +405,54 @@ test('Phase 13 telemetry: _engine=js bypasses WASM cleanly', () => {
   assert.equal(tel.wasmCalls.ida_pointers_full ?? 0, 0);
   assert.ok((tel.fallbacks['ida_pointers_full:wasm_disabled'] ?? 0) >= 1);
 });
+
+test('#10197: only IDA display widths defer to the declared integer type', () => {
+  for (const [decl, cast, fold] of [
+    ['int', '_DWORD', true],
+    ['short', '_WORD', true],
+    ['long long', '_QWORD', true],
+    ['signed char', '_BYTE', true],
+    ['int128_t', '_OWORD', true],
+    ['uint128_t', '_OWORD', true],
+    ['__int128_t', '_OWORD', true],
+    ['__uint128_t', '_OWORD', true],
+    ['__int128_t', '__int128_t', true],
+    ['__uint128_t', 'uint128_t', true],
+    ['int128_t', '__uint128_t', false],
+    ['__uint128_t', 'int128_t', false],
+    ['signed char', 'int8_t', true],
+    ['uint32_t', 'unsigned int', true],
+    ['int32_t', 'uint32_t', false],
+    ['uint32_t', 'int32_t', false],
+    ['_DWORD', 'int32_t', false],
+    ['char', 'signed char', false],
+    ['signed char', 'char', false],
+    ['volatile int', '_DWORD', false],
+    ['int', 'volatile int', false],
+    ['float', '_DWORD', false],
+    ['short', '_DWORD', false],
+  ]) {
+    const { outWasm } = assertParity(`${cast} on ${decl}`, [
+      `int f(${decl} *p)`, '{',
+      `  return *(${cast} *)p < 0 || ((${cast} *)p)[1] >> 2;`, '}',
+    ]);
+    if (fold) assert.equal(outWasm?.[2].code, 'return *p < 0 || p[1] >> 2;');
+    else assert.equal(outWasm, null);
+  }
+
+  const writes = [
+    '*(_DWORD *)p += 1;',
+    '(((_DWORD *)p)[1]) <<= 2;',
+    '(*(_DWORD *)p)++;',
+    '--((_DWORD *)p)[2];',
+  ];
+  const { outWasm } = assertParity('const writes', [
+    'int f(const int *p)', '{', ...writes, 'return *(_DWORD *)p;', '}',
+  ]);
+  assert.deepEqual(outWasm.slice(2, -1).map(r => r.code), [...writes, 'return *p;']);
+
+  const strict = assertParity('C11 signedness', [
+    'int f(int *p)', '{', 'return *(_DWORD *)p < 0;', '}',
+  ], { reexecutable: true });
+  assert.equal(strict.outWasm, null);
+});

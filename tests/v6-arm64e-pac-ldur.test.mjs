@@ -27,6 +27,7 @@ function buildStandaloneTrackAEmuWasm() {
   const wasmPath = path.join(REPO_ROOT, 'wasm', '.tmp-trackA-emu.wasm');
   const sources = [
     'cpp/src/analysis/mini_arm64_emu.cpp',
+    'cpp/src/analysis/arm64_softfloat.cpp',
     'cpp/src/cfg/cff_unflatten.cpp',
   ];
   const args = [

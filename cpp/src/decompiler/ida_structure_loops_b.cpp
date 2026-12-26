@@ -1270,7 +1270,7 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
       for (uint32_t g = 0u; g < guards.len; ++g) {
         if (g > 0u) combined.push_c(ctx.arena, " && ");
         Str np = ctx.negate(guards[g].cond);
-        bool wrap = (np.find_c("||") >= 0 || np.find_c("&&") >= 0);
+        bool wrap = needs_logical_group(np) || (np.find_c("||") >= 0 || np.find_c("&&") >= 0);
         if (wrap) combined.push_ch(ctx.arena, '(');
         combined.push_str(ctx.arena, np);
         if (wrap) combined.push_ch(ctx.arena, ')');
@@ -2059,12 +2059,12 @@ bool pass_merge_consecutive_if_jump(StructCtx& ctx, const AVec<WorkRec>& rs, AVe
     }
 
     StrBuf p1b, p2b;
-    if (eff_cond1.find_c("&&") >= 0) {
+    if (needs_logical_group(eff_cond1) || eff_cond1.find_c("&&") >= 0) {
       p1b.push_ch(ctx.arena, '('); p1b.push_str(ctx.arena, eff_cond1); p1b.push_ch(ctx.arena, ')');
     } else {
       p1b.push_str(ctx.arena, eff_cond1);
     }
-    if (cond2.find_c("&&") >= 0) {
+    if (needs_logical_group(cond2) || cond2.find_c("&&") >= 0) {
       p2b.push_ch(ctx.arena, '('); p2b.push_str(ctx.arena, cond2); p2b.push_ch(ctx.arena, ')');
     } else {
       p2b.push_str(ctx.arena, cond2);

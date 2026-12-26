@@ -73,7 +73,7 @@ struct alignas(4) HexCfgBlock {
   uint16_t reserved;   // +0x0A
 };
 
-struct alignas(4) HexCfgAnalyseIo {
+struct alignas(sizeof(void*)) HexCfgAnalyseIo {
   struct HexCfgBlock* blocks;        // +0x00
   uint32_t block_count;              // +0x04
   int32_t  entry;                    // +0x08 (in/out)
@@ -142,7 +142,7 @@ struct alignas(4) HexStructOutRec {
   uint16_t flags;      // +0x12: HEX_STRUCT_OF_*
 }; // 20B POD
 
-struct alignas(4) HexStructFuncArgs {
+struct alignas(sizeof(void*)) HexStructFuncArgs {
   const char*                  text_buf;        // +0x00
   uint32_t                     text_len;        // +0x04
   const struct HexStructInRec* in_recs;         // +0x08

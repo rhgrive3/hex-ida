@@ -509,6 +509,12 @@ void test_trap_after_side_effect() {
 }
 
 void test_display_guards_and_latches() {
+  // B4-001: two loop exits into a shared tail. Compare branch calls,
+  // marks and return values even if the tail is duplicated in the AST.
+  for (bool display : {false, true}) {
+    Fixture f;
+    f.run({{1, 3}, {2, 4}, {0}, {5}, {5}, {-1}}, false, display);
+  }
   // REG-DISPLAY-GUARD: skip over a conditional but preserve its taken edge.
   // The trace includes the branch calls as well as every marked statement.
   for (bool compact : {false, true}) {

@@ -2,6 +2,12 @@
   "owner": "WO-1",
   "tests": [
     {
+      "path": "cpp/tests/test_ida_output_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": ["clang"]
+    },
+    {
       "path": "cpp/tests/test_wasm_batch_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",

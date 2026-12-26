@@ -1,4 +1,5 @@
 #include "hex_abi.hpp"
+#include "arm64_insn_bits.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -194,27 +195,12 @@ uint32_t hex_scan_arm64_vtable_refs_state(
         continue;
       }
 
-      // Clear both destinations for LDP (load pair)
-      if ((insn & 0x3e400000u) == 0x28400000u) {
-        const uint32_t rt = insn & 31u;
-        const uint32_t rt2 = (insn >> 10) & 31u;
-        if (rt < 31u) active_mask &= ~(1u << rt);
-        if (rt2 < 31u) active_mask &= ~(1u << rt2);
-        o += 4u;
-        continue;
-      }
-
-      // Clear rd for common GPR writes (exact match with JS fallback)
-      if ((insn & 0x1f000000u) == 0x18000000u ||
-          (insn & 0x3f000000u) == 0x39000000u ||
-          (insn & 0x3f400000u) == 0x38400000u ||
-          (insn & 0x7f000000u) == 0x52000000u ||
-          (insn & 0x7f000000u) == 0x2a000000u ||
-          (insn & 0x1f800000u) == 0x11000000u ||
-          (insn & 0x1f000000u) == 0x0b000000u ||
-          (insn & 0x1fe00000u) == 0x1a800000u) {
-        const uint32_t rd = insn & 31u;
-        if (rd < 31u) active_mask &= ~(1u << rd);
+      // B2-007 (arm64_scan_contracts): MOVK/MOVN overwrite an ADRP
+      // result. STR only reads Rt, but indexed stores can modify their base.
+      active_mask &= ~hex::arm64::decode_reg_usage(insn).gp_write;
+      // Literal loads are outside the register-based memory decoder.
+      if ((insn & 0x3f000000u) == 0x18000000u && (insn >> 30) != 3u) {
+        active_mask &= ~(1u << (insn & 31u));
       }
       o += 4u;
     }
