@@ -26,7 +26,7 @@ const ELEM_SIZE = new Map([
   ['int64_t', 8], ['uint64_t', 8], ['uint64', 8],
   ['long', 8], ['unsigned long', 8], ['long long', 8], ['unsigned long long', 8],
   ['double', 8], ['size_t', 8], ['uintptr_t', 8],
-  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
+  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['uint128_t', 16], ['int128_t', 16], ['__uint128_t', 16], ['__int128_t', 16],
 ]);
 
 const SAFE_STRUCT_CAST_INT64_TYPES = new Set([
@@ -404,7 +404,7 @@ const CANON_ELEM_TYPE = new Map([
   ['_WORD', 'u16'], ['unsigned __int16', 'u16'], ['uint16_t', 'u16'], ['uint16', 'u16'], ['unsigned short', 'u16'],
   ['_DWORD', 'u32'], ['unsigned __int32', 'u32'], ['uint32_t', 'u32'], ['uint32', 'u32'], ['unsigned int', 'u32'],
   ['_QWORD', 'u64'], ['unsigned __int64', 'u64'], ['uint64_t', 'u64'], ['uint64', 'u64'], ['uintptr_t', 'u64'], ['size_t', 'u64'],
-  ['_OWORD', 'u128'], ['unsigned __int128', 'u128'], ['uint128', 'u128'], ['__uint128_t', 'u128'],
+  ['_OWORD', 'u128'], ['unsigned __int128', 'u128'], ['uint128', 'u128'], ['uint128_t', 'u128'], ['__uint128_t', 'u128'],
   ['__int32', 's32'], ['int32_t', 's32'], ['int32', 's32'], ['int', 's32'],
   ['__int64', 's64'], ['int64_t', 's64'], ['long', 's64'], ['long long', 's64'],
   ['__int16', 's16'], ['int16_t', 's16'], ['short', 's16'],
@@ -418,19 +418,11 @@ function sameElemType(a, b) {
   return ca !== undefined && ca === CANON_ELEM_TYPE.get(eb);
 }
 
-const DEREF_INT_WIDTH = new Map([
-  ['_BYTE', 1], ['char', 1], ['signed char', 1], ['unsigned char', 1],
-  ['__int8', 1], ['unsigned __int8', 1], ['int8_t', 1], ['uint8_t', 1], ['uint8', 1],
-  ['_WORD', 2], ['short', 2], ['unsigned short', 2],
-  ['__int16', 2], ['unsigned __int16', 2], ['int16_t', 2], ['uint16_t', 2], ['uint16', 2],
-  ['_DWORD', 4], ['int', 4], ['unsigned int', 4],
-  ['__int32', 4], ['unsigned __int32', 4], ['int32_t', 4], ['uint32_t', 4], ['uint32', 4],
-  ['_QWORD', 8], ['__int64', 8], ['unsigned __int64', 8],
-  ['int64_t', 8], ['uint64_t', 8], ['uint64', 8],
-  ['long', 8], ['unsigned long', 8], ['long long', 8], ['unsigned long long', 8],
-  ['size_t', 8], ['uintptr_t', 8],
-  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
-]);
+// #10197: mirror deref_int_width_of so _OWORD recognizes both int128_t
+// spellings while same-size float/double accesses retain their casts.
+const DEREF_INT_WIDTH = new Map(ELEM_SIZE);
+DEREF_INT_WIDTH.delete('float');
+DEREF_INT_WIDTH.delete('double');
 
 // #10197, OUT-R9-002 (wasm-phase13-ida-pointers-full-parity.test.mjs):
 // As in compatible_deref, only a display marker like _DWORD may inherit
