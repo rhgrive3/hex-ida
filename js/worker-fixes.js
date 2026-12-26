@@ -99,11 +99,6 @@ async function runSearchHardened(args) {
   return { results, scanned, capped, cancelled: false };
 }
 
-function __clearPages(pageOf, pageAt) {
-  pageOf.fill(null);
-  pageAt.fill(-1);
-}
-
 function __controlBoundary(w) {
   return Words.isCallImm(w) || Words.isIndirectCall(w) || Words.isBranchImm(w) ||
     Words.isCondBranch(w) || Words.isRet(w) || Words.isBr(w);
@@ -157,8 +152,11 @@ async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, 
   const cap = Math.min(Number(limit) || 2000, 2000);
   const total = Number(region.size);
   const out = [];
-  const pageOf = new Array(32).fill(null);
-  const pageAt = new Int32Array(32); pageAt.fill(-1);
+  const provenance = AddressProvenance.create({
+    words:Words, pairWindow:__XREF_PAIR_WINDOW, entryKills, materializedEntryOnly:true,
+    functionStarts:functionStartsForRegion(region), rangeStart:region.vmAddr,
+    rangeEnd:region.vmAddr + region.size,
+  });
   let index = 0, pos = 0;
 
   const pushHit = (byteOff, pc, kind) => {
@@ -180,52 +178,33 @@ async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, 
       const direct = Words.wordTarget(w, pc);
       if (direct != null && direct === want && pushHit(byteOff, pc, directXrefKind(Words.classifyWord(w)))) break;
 
-      const loopKills = entryKills?.get(pc);
-      if (loopKills) {
-        for (const reg of loopKills) {
-          pageOf[reg] = null;
-          pageAt[reg] = -1;
-        }
-      }
-
-      /* Preserve worker-fixes.js control-boundary semantics exactly. */
-      if (__controlBoundary(w)) {
-        __clearPages(pageOf, pageAt);
+      provenance.enter(pc, w);
+      // #289: direct xrefs clear all registers on control boundaries.
+      if (__controlBoundary(w) || Words.classifyWord(w) === Words.KIND.TRAP) {
+        provenance.clear();
         continue;
       }
 
       const rel = Words.pcRelTarget(w, pc);
       if (rel) {
-        if (rel.reg < 31) {
-          pageOf[rel.reg] = rel.value;
-          pageAt[rel.reg] = index;
-        }
+        if (rel.reg < 31) provenance.note(rel.reg, rel.value, index, !rel.page);
         if (!rel.page && rel.value === want && pushHit(byteOff, pc, 'address')) break;
         continue;
       }
 
-      /* Preserve the pre-existing ADRP+ADD/ordinary unsigned-offset route. */
       const pair = Words.pairedOffset(w);
-      let propagated = -1;
-      if (pair && pageOf[pair.rn] != null && index - pageAt[pair.rn] <= __XREF_PAIR_WINDOW) {
-        const full = BigInt.asUintN(64, pageOf[pair.rn] + pair.imm);
+      const full = pair ? provenance.resolvePair(pair, index) : null;
+      if (full != null) {
         if (full === want && pushHit(byteOff, pc, pair.load ? 'load' : pair.store ? 'store' : 'address')) break;
-        if (!pair.load && !pair.store && !pair.prefetch) {
-          if (pair.rd < 31) {
-            pageOf[pair.rd] = full;
-            pageAt[pair.rd] = index;
-            propagated = pair.rd;
-          }
-        } else if (pair.load && pair.gpDest !== false && pair.rd < 31) {
-          pageOf[pair.rd] = null;
-          pageAt[pair.rd] = -1;
-        }
+        if (pair.rd === 31 && !pair.load && !pair.store && !pair.prefetch) provenance.kill(31);
+        continue;
       }
 
       const mem = Words.memoryAccess(w);
-      if (mem && !pair && !mem.indexed && mem.disp != null &&
-          pageOf[mem.base] != null && index - pageAt[mem.base] <= __XREF_PAIR_WINDOW) {
-        const first = mem.mode === 'post' ? pageOf[mem.base] : BigInt.asUintN(64, pageOf[mem.base] + mem.disp);
+      const knownBase = mem && !pair && !mem.indexed && mem.disp != null
+        ? provenance.base(mem.base, index, { allowEntryFallback:true }) : null;
+      if (knownBase != null) {
+        const first = mem.mode === 'post' ? knownBase : BigInt.asUintN(64, knownBase + mem.disp);
         const hitKind = mem.rmw ? 'rmw' : mem.load ? 'load' : 'store';
         if (first === want && pushHit(byteOff, pc, hitKind)) break;
         if (mem.pair && Number.isSafeInteger(mem.elementSize) && mem.elementSize > 0) {
@@ -235,25 +214,19 @@ async function findXrefsHardened({ regionId, target, limit, requestId, epoch }, 
       }
       if (mem) {
         if (mem.load && !mem.vector && mem.pair && mem.reg2 != null && mem.reg2 < 31) {
-          pageOf[mem.reg2] = null;
-          pageAt[mem.reg2] = -1;
+          provenance.kill(mem.reg2);
         }
         if ((mem.mode === 'pre' || mem.mode === 'post') && mem.base != null && mem.base < 31) {
-          pageOf[mem.base] = null;
-          pageAt[mem.base] = -1;
+          provenance.kill(mem.base);
         }
         if (mem.statusReg != null && mem.statusReg < 31) {
-          pageOf[mem.statusReg] = null;
-          pageAt[mem.statusReg] = -1;
+          provenance.kill(mem.statusReg);
         }
       }
 
       if (!mem?.vector && __writesLowReg(w)) {
         const d = w & 31;
-        if (d < 31 && d !== propagated) {
-          pageOf[d] = null;
-          pageAt[d] = -1;
-        }
+        if (d < 31) provenance.kill(d);
       }
     }
 

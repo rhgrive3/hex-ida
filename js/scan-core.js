@@ -936,7 +936,7 @@
           const index = chunkWordBase + localIndex;
           const w = dv.getUint32(i * 4, true);
           const pc = regionVm + BigInt(pos + i * 4);
-          provenance.enter(pc);
+          provenance.enter(pc, w);
           const kind = Words.classifyWord(w);
           if (localIndex < kinds.length) kinds[localIndex] = canonicalProgramKind(w, kind, Words);
 
@@ -958,22 +958,16 @@
           if (rel) {
             // ADR/ADRP XZR discard the write and leave SP untouched.
             if (rel.reg === 31) continue;
-            provenance.note(rel.reg, rel.value, index);
+            provenance.note(rel.reg, rel.value, index, !rel.page);
             if (!rel.page) addRef(pc, rel.value, 0);
             if (budgetCapped) break;
             continue;
           }
 
           const pair = Words.pairedOffset(w);
-          const base = pair ? provenance.base(pair.rn, index, {
-            allowEntryFallback: pair.load || pair.store,
-          }) : null;
-          if (pair && base != null) {
-            const full = base + pair.imm;
+          const full = pair ? provenance.resolvePair(pair, index) : null;
+          if (full != null) {
             addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-            // REG-PRFM-PRFOP (#10130, scan-parallel-equivalence): PRFM [x1] uses prfop, not a GP destination.
-            if (!pair.load && !pair.store && !pair.prefetch) provenance.note(pair.rd, full, index);
-            else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
             if (budgetCapped) break;
             continue;
           }
