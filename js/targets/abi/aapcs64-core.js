@@ -61,13 +61,13 @@ function scalarLayout(parameter, pointerBits = null) {
   return { bits, bytes:pointerBits !== null ? bits / 8 : sizes[0] ?? null };
 }
 
-function aggregateAlignmentEvidence(parameter) {
+function aggregateAlignmentEvidence(parameter, includeNested = true) {
   // Direct alignment keeps precedence over nested evidence. Absence permits
   // the ABI default; malformed or conflicting evidence leaves placement unknown.
   const aliases = ['alignment', 'align', 'alignmentBytes'];
   const directAlias = aliases.find((alias) => Object.hasOwn(parameter ?? {}, alias));
   const owners = [];
-  if (directAlias === undefined) {
+  if (includeNested && directAlias === undefined) {
     if (nestedRecord(parameter?.layout)) owners.push(parameter.layout);
     if (nestedRecord(parameter?.returnAggregate)) owners.push(parameter.returnAggregate);
     if (nestedRecord(parameter?.returnAggregate?.layout)) owners.push(parameter.returnAggregate.layout);
@@ -238,8 +238,10 @@ function parameterAbiClass(param, options = {}) {
       : scalar?.bits ?? 0;
   const bits = rawBits;
   const wideIntegral = !pointer && !aggregate && !fp && bits === 128;
-  const declaredAlignment = homogeneous || aggregate ? aggregateAlignmentEvidence(param)
-    : Number(param?.alignment ?? param?.align ?? param?.alignmentBytes);
+  // #10194 D4-002 (tests/phase6/abi/issue-4942-aapcs64-stack-natural-alignment.test.mjs):
+  // a scalar with alignment 12 must use its natural stack slot at +8.
+  // Keep #4942's derived alignment for malformed scalar hints.
+  const declaredAlignment = aggregateAlignmentEvidence(param, homogeneous || aggregate);
   const alignmentInvalid = (homogeneous || aggregate) && declaredAlignment === null;
   const layoutMaxMemberAlignment = layoutEvidence?.maxMemberAlignment ?? 0;
   const alignment = Number.isFinite(declaredAlignment) && declaredAlignment > 0
