@@ -81,21 +81,30 @@ struct BridgeWorkspace {
   ClassifiedReturn call_ret;
 };
 
-static BridgeWorkspace g_ws;
+// One workspace per native thread or freestanding WASM instance. The entry
+// point clears it before each request, and no node escapes serialization.
+BridgeWorkspace& workspace() {
+#if defined(__wasm__)
+  static constinit BridgeWorkspace storage{};
+#else
+  static thread_local constinit BridgeWorkspace storage{};
+#endif
+  return storage;
+}
 
 const char* pool_alloc_str(const char* src, size_t len) {
-  if (g_ws.str_used + len + 1u > kMaxStrPool) return nullptr;
-  char* dst = g_ws.str_pool + g_ws.str_used;
+  if (workspace().str_used + len + 1u > kMaxStrPool) return nullptr;
+  char* dst = workspace().str_pool + workspace().str_used;
   for (size_t i = 0u; i < len; ++i) dst[i] = src[i];
   dst[len] = '\0';
-  g_ws.str_used += static_cast<uint32_t>(len + 1u);
+  workspace().str_used += static_cast<uint32_t>(len + 1u);
   return dst;
 }
 
 int32_t alloc_node(JsonNode::Kind kind) {
-  if (g_ws.node_count >= kMaxJsonNodes) return -1;
-  const int32_t idx = static_cast<int32_t>(g_ws.node_count++);
-  JsonNode& n = g_ws.nodes[idx];
+  if (workspace().node_count >= kMaxJsonNodes) return -1;
+  const int32_t idx = static_cast<int32_t>(workspace().node_count++);
+  JsonNode& n = workspace().nodes[idx];
   n.kind = kind;
   n.bool_val = false;
   n.int_val = 0;
@@ -190,17 +199,17 @@ class JsonReader {
       const char* s = parse_string();
       if (!s) return -1;
       const int32_t id = alloc_node(JsonNode::STR);
-      if (id >= 0) g_ws.nodes[id].str_val = s;
+      if (id >= 0) workspace().nodes[id].str_val = s;
       return id;
     }
     if (c == 't' && match("true", 4u)) {
       const int32_t id = alloc_node(JsonNode::BOOL);
-      if (id >= 0) g_ws.nodes[id].bool_val = true;
+      if (id >= 0) workspace().nodes[id].bool_val = true;
       return id;
     }
     if (c == 'f' && match("false", 5u)) {
       const int32_t id = alloc_node(JsonNode::BOOL);
-      if (id >= 0) g_ws.nodes[id].bool_val = false;
+      if (id >= 0) workspace().nodes[id].bool_val = false;
       return id;
     }
     if (c == 'n' && match("null", 4u)) {
@@ -261,7 +270,7 @@ class JsonReader {
     }
     const int32_t id = alloc_node(JsonNode::NUM);
     if (id < 0) return id;
-    JsonNode& node = g_ws.nodes[id];
+    JsonNode& node = workspace().nodes[id];
     if (!last_nonzero) {
       node.exact_int = true;
       return id;
@@ -294,9 +303,9 @@ class JsonReader {
       const int32_t elem = parse_value(depth);
       if (elem < 0) return -1;
       if (prev_child < 0) {
-        g_ws.nodes[arr_id].first_child = elem;
+        workspace().nodes[arr_id].first_child = elem;
       } else {
-        g_ws.nodes[prev_child].next_sibling = elem;
+        workspace().nodes[prev_child].next_sibling = elem;
       }
       prev_child = elem;
       skip_ws();
@@ -331,11 +340,11 @@ class JsonReader {
       ++pos_;
       const int32_t val = parse_value(depth);
       if (val < 0) return -1;
-      g_ws.nodes[val].key_str = key;
+      workspace().nodes[val].key_str = key;
       if (prev_child < 0) {
-        g_ws.nodes[obj_id].first_child = val;
+        workspace().nodes[obj_id].first_child = val;
       } else {
-        g_ws.nodes[prev_child].next_sibling = val;
+        workspace().nodes[prev_child].next_sibling = val;
       }
       prev_child = val;
       skip_ws();
@@ -353,11 +362,11 @@ class JsonReader {
 };
 
 int32_t obj_get(int32_t obj_id, const char* key) {
-  if (obj_id < 0 || g_ws.nodes[obj_id].kind != JsonNode::OBJ) return -1;
-  int32_t c = g_ws.nodes[obj_id].first_child;
+  if (obj_id < 0 || workspace().nodes[obj_id].kind != JsonNode::OBJ) return -1;
+  int32_t c = workspace().nodes[obj_id].first_child;
   while (c >= 0) {
-    if (g_ws.nodes[c].key_str && cstr_eq(g_ws.nodes[c].key_str, key)) return c;
-    c = g_ws.nodes[c].next_sibling;
+    if (workspace().nodes[c].key_str && cstr_eq(workspace().nodes[c].key_str, key)) return c;
+    c = workspace().nodes[c].next_sibling;
   }
   return -1;
 }
@@ -370,21 +379,21 @@ int32_t obj_get(int32_t obj_id, const char* key) {
 int32_t merge_return_records(int32_t primary, int32_t defaults) {
   if (primary < 0) return defaults;
   if (defaults < 0) return primary;
-  if (g_ws.nodes[primary].first_child < 0) return defaults;
-  if (g_ws.nodes[defaults].first_child < 0) return primary;
+  if (workspace().nodes[primary].first_child < 0) return defaults;
+  if (workspace().nodes[defaults].first_child < 0) return primary;
   const int32_t result = alloc_node(JsonNode::OBJ);
   if (result < 0) return -1;
   int32_t tail = -1;
   const int32_t owners[] = {primary, defaults};
   for (int32_t owner : owners) {
-    for (int32_t c = g_ws.nodes[owner].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
-      if (owner == defaults && obj_get(primary, g_ws.nodes[c].key_str) >= 0) continue;
-      const int32_t copy = alloc_node(g_ws.nodes[c].kind);
+    for (int32_t c = workspace().nodes[owner].first_child; c >= 0; c = workspace().nodes[c].next_sibling) {
+      if (owner == defaults && obj_get(primary, workspace().nodes[c].key_str) >= 0) continue;
+      const int32_t copy = alloc_node(workspace().nodes[c].kind);
       if (copy < 0) return -1;
-      g_ws.nodes[copy] = g_ws.nodes[c];
-      g_ws.nodes[copy].next_sibling = -1;
-      if (tail < 0) g_ws.nodes[result].first_child = copy;
-      else g_ws.nodes[tail].next_sibling = copy;
+      workspace().nodes[copy] = workspace().nodes[c];
+      workspace().nodes[copy].next_sibling = -1;
+      if (tail < 0) workspace().nodes[result].first_child = copy;
+      else workspace().nodes[tail].next_sibling = copy;
       tail = copy;
     }
   }
@@ -393,8 +402,8 @@ int32_t merge_return_records(int32_t primary, int32_t defaults) {
 
 bool get_str(int32_t obj_id, const char* key, const char*& out) {
   const int32_t n = obj_get(obj_id, key);
-  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::STR) {
-    out = g_ws.nodes[n].str_val;
+  if (n >= 0 && workspace().nodes[n].kind == JsonNode::STR) {
+    out = workspace().nodes[n].str_val;
     return true;
   }
   return false;
@@ -402,9 +411,9 @@ bool get_str(int32_t obj_id, const char* key, const char*& out) {
 
 bool get_u32(int32_t obj_id, const char* key, uint32_t& out) {
   const int32_t n = obj_get(obj_id, key);
-  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::NUM && g_ws.nodes[n].exact_int &&
-      g_ws.nodes[n].int_val >= 0 && g_ws.nodes[n].int_val <= 0xFFFFFFFFLL) {
-    out = static_cast<uint32_t>(g_ws.nodes[n].int_val);
+  if (n >= 0 && workspace().nodes[n].kind == JsonNode::NUM && workspace().nodes[n].exact_int &&
+      workspace().nodes[n].int_val >= 0 && workspace().nodes[n].int_val <= 0xFFFFFFFFLL) {
+    out = static_cast<uint32_t>(workspace().nodes[n].int_val);
     return true;
   }
   return false;
@@ -412,9 +421,9 @@ bool get_u32(int32_t obj_id, const char* key, uint32_t& out) {
 
 bool get_i32(int32_t obj_id, const char* key, int32_t& out) {
   const int32_t n = obj_get(obj_id, key);
-  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::NUM && g_ws.nodes[n].exact_int &&
-      g_ws.nodes[n].int_val >= -2147483648LL && g_ws.nodes[n].int_val <= 2147483647LL) {
-    out = static_cast<int32_t>(g_ws.nodes[n].int_val);
+  if (n >= 0 && workspace().nodes[n].kind == JsonNode::NUM && workspace().nodes[n].exact_int &&
+      workspace().nodes[n].int_val >= -2147483648LL && workspace().nodes[n].int_val <= 2147483647LL) {
+    out = static_cast<int32_t>(workspace().nodes[n].int_val);
     return true;
   }
   return false;
@@ -422,8 +431,8 @@ bool get_i32(int32_t obj_id, const char* key, int32_t& out) {
 
 bool get_bool(int32_t obj_id, const char* key, bool& out) {
   const int32_t n = obj_get(obj_id, key);
-  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::BOOL) {
-    out = g_ws.nodes[n].bool_val;
+  if (n >= 0 && workspace().nodes[n].kind == JsonNode::BOOL) {
+    out = workspace().nodes[n].bool_val;
     return true;
   }
   return false;
@@ -432,8 +441,8 @@ bool get_bool(int32_t obj_id, const char* key, bool& out) {
 TriBool get_tribool(int32_t obj_id, const char* key) {
   const int32_t n = obj_get(obj_id, key);
   if (n < 0) return TriBool::UNSET;
-  if (g_ws.nodes[n].kind == JsonNode::BOOL) {
-    return g_ws.nodes[n].bool_val ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
+  if (workspace().nodes[n].kind == JsonNode::BOOL) {
+    return workspace().nodes[n].bool_val ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
   }
   return TriBool::INVALID;
 }
@@ -443,7 +452,7 @@ bool read_layout_u32(int32_t obj, const char* const (&keys)[N], uint32_t& out,
                      bool required, bool positive) {
   bool found = false;
   const int32_t nested = obj_get(obj, "layout");
-  if (nested >= 0 && g_ws.nodes[nested].kind != JsonNode::OBJ) return false;
+  if (nested >= 0 && workspace().nodes[nested].kind != JsonNode::OBJ) return false;
   const int32_t owners[] = {obj, nested};
   for (int32_t owner : owners) {
     if (owner < 0) continue;
@@ -465,7 +474,7 @@ constexpr const char* kLayoutOffset[] = {"byteOffset", "offsetBytes", "offset"};
 constexpr const char* kLayoutAlign[] = {"alignment", "align", "alignmentBytes"};
 
 bool read_padding_span(int32_t obj, PaddingSpan& span) {
-  return g_ws.nodes[obj].kind == JsonNode::OBJ &&
+  return workspace().nodes[obj].kind == JsonNode::OBJ &&
       read_layout_u32(obj, kLayoutOffset, span.byte_offset, true, false) &&
       read_layout_u32(obj, kLayoutBytes, span.bytes, true, true);
 }
@@ -532,25 +541,25 @@ bool find_nested_member_list(int32_t obj, int32_t& out_arr) {
   int32_t cur = obj;
   for (;;) {
     const int32_t lay = obj_get(cur, "layout");
-    if (lay < 0 || g_ws.nodes[lay].kind != JsonNode::OBJ) break;
+    if (lay < 0 || workspace().nodes[lay].kind != JsonNode::OBJ) break;
     if (owner_count >= 32u) return false;
     owners[owner_count++] = lay;
     cur = lay;
   }
   const int32_t ret_agg = obj_get(obj, "returnAggregate");
-  if (ret_agg >= 0 && g_ws.nodes[ret_agg].kind == JsonNode::OBJ) {
+  if (ret_agg >= 0 && workspace().nodes[ret_agg].kind == JsonNode::OBJ) {
     if (owner_count >= 32u) return false;
     owners[owner_count++] = ret_agg;
     cur = ret_agg;
     for (;;) {
       const int32_t lay = obj_get(cur, "layout");
-      if (lay < 0 || g_ws.nodes[lay].kind != JsonNode::OBJ) break;
+      if (lay < 0 || workspace().nodes[lay].kind != JsonNode::OBJ) break;
       if (owner_count >= 32u) return false;
       owners[owner_count++] = lay;
       cur = lay;
     }
-  } else if (ret_agg >= 0 && g_ws.nodes[ret_agg].kind != JsonNode::BOOL &&
-             g_ws.nodes[ret_agg].kind != JsonNode::NUL) {
+  } else if (ret_agg >= 0 && workspace().nodes[ret_agg].kind != JsonNode::BOOL &&
+             workspace().nodes[ret_agg].kind != JsonNode::NUL) {
     return false;
   }
   constexpr const char* list_keys[] = {"members", "fields", "elements"};
@@ -558,7 +567,7 @@ bool find_nested_member_list(int32_t obj, int32_t& out_arr) {
     for (const char* key : list_keys) {
       const int32_t id = obj_get(owners[o], key);
       if (id < 0) continue;
-      const JsonNode& value = g_ws.nodes[id];
+      const JsonNode& value = workspace().nodes[id];
       if (value.kind == JsonNode::NUM) {
         if (!value.exact_int || value.int_val < 0) return false;
         if (count_hint >= 0 && count_hint != value.int_val) return false;
@@ -576,8 +585,8 @@ bool find_nested_member_list(int32_t obj, int32_t& out_arr) {
   }
   if (out_arr >= 0 && count_hint >= 0) {
     uint32_t length = 0u;
-    for (int32_t child = g_ws.nodes[out_arr].first_child; child >= 0;
-         child = g_ws.nodes[child].next_sibling) {
+    for (int32_t child = workspace().nodes[out_arr].first_child; child >= 0;
+         child = workspace().nodes[child].next_sibling) {
       ++length;
     }
     if (count_hint != static_cast<int64_t>(length)) return false;
@@ -591,15 +600,15 @@ bool parse_members_array_rec(int32_t arr_id, const MemberDesc*& out_ptr,
   // Depth mirrors canonicalAggregateLayout (depth > 16 -> null) and the
   // classifier flatten bound (kMaxFlattenDepth = 16).
   if (depth > 16u) return false;
-  if (arr_id < 0 || g_ws.nodes[arr_id].kind != JsonNode::ARR) return false;
-  const uint32_t start = g_ws.member_count;
+  if (arr_id < 0 || workspace().nodes[arr_id].kind != JsonNode::ARR) return false;
+  const uint32_t start = workspace().member_count;
   uint32_t count = 0u;
-  for (int32_t c = g_ws.nodes[arr_id].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
-    if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.member_count >= kMaxMembers) {
-      g_ws.member_count = start;
+  for (int32_t c = workspace().nodes[arr_id].first_child; c >= 0; c = workspace().nodes[c].next_sibling) {
+    if (workspace().nodes[c].kind != JsonNode::OBJ || workspace().member_count >= kMaxMembers) {
+      workspace().member_count = start;
       return false;
     }
-    MemberDesc& md = g_ws.members[g_ws.member_count++];
+    MemberDesc& md = workspace().members[workspace().member_count++];
     mem_zero(&md, sizeof(md));
     get_str(c, "type", md.type_name);
     // #9993: 'name' is the field name for ordinary members and must not
@@ -629,7 +638,7 @@ bool parse_members_array_rec(int32_t arr_id, const MemberDesc*& out_ptr,
         !read_layout_u32(c, kLayoutBytes, md.bytes, false, true) ||
         !read_layout_u32(c, kLayoutOffset, md.byte_offset, true, false) ||
         !read_layout_u32(c, kLayoutAlign, md.alignment, false, true)) {
-      g_ws.member_count = start;
+      workspace().member_count = start;
       return false;
     }
     // #9993 B6eaK (PRRT_kwDOTzQT387B6eaK): a contradiction on any nested
@@ -652,26 +661,26 @@ bool parse_members_array_rec(int32_t arr_id, const MemberDesc*& out_ptr,
   // the classifier's pointer+count MemberDesc arrays require; nested levels
   // append after their parent level and are linked from the parent slots.
   uint32_t index = 0u;
-  for (int32_t c = g_ws.nodes[arr_id].first_child; c >= 0;
-       c = g_ws.nodes[c].next_sibling) {
+  for (int32_t c = workspace().nodes[arr_id].first_child; c >= 0;
+       c = workspace().nodes[c].next_sibling) {
     int32_t nested_arr = -1;
     if (!find_nested_member_list(c, nested_arr)) {
-      g_ws.member_count = start;
+      workspace().member_count = start;
       return false;
     }
-    if (nested_arr >= 0 && g_ws.nodes[nested_arr].first_child >= 0) {
+    if (nested_arr >= 0 && workspace().nodes[nested_arr].first_child >= 0) {
       const MemberDesc* sub_ptr = nullptr;
       uint32_t sub_count = 0u;
       if (!parse_members_array_rec(nested_arr, sub_ptr, sub_count, depth + 1u)) {
-        g_ws.member_count = start;
+        workspace().member_count = start;
         return false;
       }
-      g_ws.members[start + index].sub_members = sub_ptr;
-      g_ws.members[start + index].sub_member_count = sub_count;
+      workspace().members[start + index].sub_members = sub_ptr;
+      workspace().members[start + index].sub_member_count = sub_count;
     }
     ++index;
   }
-  out_ptr = g_ws.members + start;
+  out_ptr = workspace().members + start;
   out_count = count;
   return true;
 }
@@ -721,7 +730,7 @@ ScalarMemberKind known_scalar_member_kind(const char* type) {
 // sub_members there; the scan covers container-node contradictions
 // flatten itself ignores.
 bool member_subtree_has_fp_contradiction(int32_t obj, uint32_t depth) {
-  if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return true;
+  if (obj < 0 || workspace().nodes[obj].kind != JsonNode::OBJ) return true;
   if (depth > 32u) return true;
   constexpr const char* class_keys[] = {"abiClass", "class", "kind"};
   for (const char* key : class_keys) {
@@ -772,20 +781,20 @@ bool member_subtree_has_fp_contradiction(int32_t obj, uint32_t depth) {
   const int32_t layout = obj_get(obj, "layout");
   const int32_t ret_agg = obj_get(obj, "returnAggregate");
   const int32_t owners[] = {obj,
-                            layout >= 0 && g_ws.nodes[layout].kind == JsonNode::OBJ ? layout : -1,
-                            ret_agg >= 0 && g_ws.nodes[ret_agg].kind == JsonNode::OBJ ? ret_agg : -1};
+                            layout >= 0 && workspace().nodes[layout].kind == JsonNode::OBJ ? layout : -1,
+                            ret_agg >= 0 && workspace().nodes[ret_agg].kind == JsonNode::OBJ ? ret_agg : -1};
   constexpr const char* list_keys[] = {"members", "fields", "elements"};
   for (int32_t owner : owners) {
     if (owner < 0) continue;
     // A returnAggregate/layout owner may itself carry a nested layout alias.
     const int32_t sub_owners[] = {owner, obj_get(owner, "layout")};
     for (int32_t sub_owner : sub_owners) {
-      if (sub_owner < 0 || g_ws.nodes[sub_owner].kind != JsonNode::OBJ) continue;
+      if (sub_owner < 0 || workspace().nodes[sub_owner].kind != JsonNode::OBJ) continue;
       for (const char* key : list_keys) {
         const int32_t arr = obj_get(sub_owner, key);
-        if (arr < 0 || g_ws.nodes[arr].kind != JsonNode::ARR) continue;
-        for (int32_t child = g_ws.nodes[arr].first_child; child >= 0;
-             child = g_ws.nodes[child].next_sibling) {
+        if (arr < 0 || workspace().nodes[arr].kind != JsonNode::ARR) continue;
+        for (int32_t child = workspace().nodes[arr].first_child; child >= 0;
+             child = workspace().nodes[child].next_sibling) {
           if (member_subtree_has_fp_contradiction(child, depth + 1u)) return true;
         }
       }
@@ -805,7 +814,7 @@ bool member_subtree_has_fp_contradiction(int32_t obj, uint32_t depth) {
 // explicit_non_vector, which only the classifier's nested flatten path
 // consults, leaving flat legacy HVA acceptance unchanged.
 bool member_subtree_has_nonvector_contradiction(int32_t obj, uint32_t depth) {
-  if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return true;
+  if (obj < 0 || workspace().nodes[obj].kind != JsonNode::OBJ) return true;
   if (depth > 32u) return true;
   constexpr const char* class_keys[] = {"abiClass", "class", "kind"};
   for (const char* key : class_keys) {
@@ -855,19 +864,19 @@ bool member_subtree_has_nonvector_contradiction(int32_t obj, uint32_t depth) {
   const int32_t layout = obj_get(obj, "layout");
   const int32_t ret_agg = obj_get(obj, "returnAggregate");
   const int32_t owners[] = {obj,
-                            layout >= 0 && g_ws.nodes[layout].kind == JsonNode::OBJ ? layout : -1,
-                            ret_agg >= 0 && g_ws.nodes[ret_agg].kind == JsonNode::OBJ ? ret_agg : -1};
+                            layout >= 0 && workspace().nodes[layout].kind == JsonNode::OBJ ? layout : -1,
+                            ret_agg >= 0 && workspace().nodes[ret_agg].kind == JsonNode::OBJ ? ret_agg : -1};
   constexpr const char* list_keys[] = {"members", "fields", "elements"};
   for (int32_t owner : owners) {
     if (owner < 0) continue;
     const int32_t sub_owners[] = {owner, obj_get(owner, "layout")};
     for (int32_t sub_owner : sub_owners) {
-      if (sub_owner < 0 || g_ws.nodes[sub_owner].kind != JsonNode::OBJ) continue;
+      if (sub_owner < 0 || workspace().nodes[sub_owner].kind != JsonNode::OBJ) continue;
       for (const char* key : list_keys) {
         const int32_t arr = obj_get(sub_owner, key);
-        if (arr < 0 || g_ws.nodes[arr].kind != JsonNode::ARR) continue;
-        for (int32_t child = g_ws.nodes[arr].first_child; child >= 0;
-             child = g_ws.nodes[child].next_sibling) {
+        if (arr < 0 || workspace().nodes[arr].kind != JsonNode::ARR) continue;
+        for (int32_t child = workspace().nodes[arr].first_child; child >= 0;
+             child = workspace().nodes[child].next_sibling) {
           if (member_subtree_has_nonvector_contradiction(child, depth + 1u)) return true;
         }
       }
@@ -881,8 +890,8 @@ bool member_subtree_has_nonvector_contradiction(int32_t obj, uint32_t depth) {
 bool same_layout_json(int32_t lhs, int32_t rhs, uint32_t depth, uint32_t& budget) {
   if (!budget || depth > 32u || lhs < 0 || rhs < 0) return false;
   --budget;
-  const JsonNode& a = g_ws.nodes[lhs];
-  const JsonNode& b = g_ws.nodes[rhs];
+  const JsonNode& a = workspace().nodes[lhs];
+  const JsonNode& b = workspace().nodes[rhs];
   if (a.kind != b.kind) return false;
   switch (a.kind) {
     case JsonNode::NUL: return true;
@@ -893,21 +902,21 @@ bool same_layout_json(int32_t lhs, int32_t rhs, uint32_t depth, uint32_t& budget
       int32_t x = a.first_child, y = b.first_child;
       while (x >= 0 && y >= 0) {
         if (!same_layout_json(x, y, depth + 1u, budget)) return false;
-        x = g_ws.nodes[x].next_sibling;
-        y = g_ws.nodes[y].next_sibling;
+        x = workspace().nodes[x].next_sibling;
+        y = workspace().nodes[y].next_sibling;
       }
       return x < 0 && y < 0;
     }
     case JsonNode::OBJ: {
       uint32_t count_a = 0u, count_b = 0u;
-      for (int32_t x = a.first_child; x >= 0; x = g_ws.nodes[x].next_sibling) {
-        const char* key = g_ws.nodes[x].key_str;
+      for (int32_t x = a.first_child; x >= 0; x = workspace().nodes[x].next_sibling) {
+        const char* key = workspace().nodes[x].key_str;
         if (!key || obj_get(lhs, key) != x) return false;
         if (!same_layout_json(x, obj_get(rhs, key), depth + 1u, budget)) return false;
         ++count_a;
       }
-      for (int32_t y = b.first_child; y >= 0; y = g_ws.nodes[y].next_sibling) {
-        const char* key = g_ws.nodes[y].key_str;
+      for (int32_t y = b.first_child; y >= 0; y = workspace().nodes[y].next_sibling) {
+        const char* key = workspace().nodes[y].key_str;
         if (!key || obj_get(rhs, key) != y) return false;
         ++count_b;
       }
@@ -930,7 +939,7 @@ bool read_parent_layout_alignment(int32_t proto, int32_t aggregate, uint32_t& al
   }
   const int32_t owners[] = {obj_get(proto, "layout"), aggregate, obj_get(aggregate, "layout")};
   for (int32_t owner : owners) {
-    if (owner < 0 || owner == proto || g_ws.nodes[owner].kind != JsonNode::OBJ) continue;
+    if (owner < 0 || owner == proto || workspace().nodes[owner].kind != JsonNode::OBJ) continue;
     for (const char* key : aliases) {
       if (obj_get(owner, key) < 0) continue;
       uint32_t v = 0u;
@@ -945,7 +954,7 @@ bool read_parent_layout_alignment(int32_t proto, int32_t aggregate, uint32_t& al
 // evidence, not authority to replace a conflicting top-level width/layout.
 void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d) {
   d.has_layout = true;
-  bool consistent = g_ws.nodes[aggregate].kind == JsonNode::OBJ &&
+  bool consistent = workspace().nodes[aggregate].kind == JsonNode::OBJ &&
       read_parent_layout_alignment(proto, aggregate, d.alignment);
   int32_t members = -1;
   int32_t padding = -1;
@@ -953,7 +962,7 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
   const int32_t owners[] = {proto, obj_get(proto, "layout"), aggregate, obj_get(aggregate, "layout")};
   for (int32_t owner : owners) {
     if (owner < 0) continue;
-    if (g_ws.nodes[owner].kind != JsonNode::OBJ) {
+    if (workspace().nodes[owner].kind != JsonNode::OBJ) {
       consistent = false;
       continue;
     }
@@ -986,7 +995,7 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
     auto choose_list = [&](const char* key, int32_t& dest, bool allow_count) {
       const int32_t id = obj_get(owner, key);
       if (id < 0) return;
-      const JsonNode& value = g_ws.nodes[id];
+      const JsonNode& value = workspace().nodes[id];
       if (allow_count && value.kind == JsonNode::NUM && value.exact_int && value.int_val >= 0) {
         if (member_count_hint >= 0 && member_count_hint != value.int_val) consistent = false;
         member_count_hint = value.int_val;
@@ -1030,30 +1039,30 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
     }
   }
   if (padding < 0) return;
-  const uint32_t start = g_ws.padding_count;
-  for (int32_t c = g_ws.nodes[padding].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
-    if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.padding_count >= kMaxPaddings) {
+  const uint32_t start = workspace().padding_count;
+  for (int32_t c = workspace().nodes[padding].first_child; c >= 0; c = workspace().nodes[c].next_sibling) {
+    if (workspace().nodes[c].kind != JsonNode::OBJ || workspace().padding_count >= kMaxPaddings) {
       d.members = nullptr;
       d.member_count = 0u;
       return;
     }
-    PaddingSpan& span = g_ws.paddings[g_ws.padding_count++];
+    PaddingSpan& span = workspace().paddings[workspace().padding_count++];
     span = {};
     if (!read_padding_span(c, span)) {
-      g_ws.padding_count = start;
+      workspace().padding_count = start;
       d.members = nullptr;
       d.member_count = 0u;
       return;
     }
   }
-  d.padding = g_ws.paddings + start;
-  d.padding_count = g_ws.padding_count - start;
+  d.padding = workspace().paddings + start;
+  d.padding_count = workspace().padding_count - start;
 }
 
 // Match Swift's affirmative nontrivial evidence; false triviality also
 // means indirect. Do not let an unrelated false hint erase a true one.
 bool has_nontrivial_return_hint(int32_t obj) {
-  if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return false;
+  if (obj < 0 || workspace().nodes[obj].kind != JsonNode::OBJ) return false;
   bool value = false;
   constexpr const char* nontrivial[] = {"returnNonTrivialForCalls", "nonTrivialForCalls", "nonTrivial"};
   for (const char* key : nontrivial) {
@@ -1067,7 +1076,7 @@ bool has_nontrivial_return_hint(int32_t obj) {
 }
 TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   TypeDesc d{};
-  if (obj_id < 0 || g_ws.nodes[obj_id].kind != JsonNode::OBJ) return d;
+  if (obj_id < 0 || workspace().nodes[obj_id].kind != JsonNode::OBJ) return d;
 
   if (is_return) {
     // #10047: layout-free double _Complex with sizeBits=128 and memberCount=3
@@ -1146,12 +1155,12 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
 
   const int32_t aggregate = is_return ? obj_get(obj_id, "returnAggregate") : -1;
   if (is_return) d.non_trivial_for_calls = has_nontrivial_return_hint(obj_id) || has_nontrivial_return_hint(aggregate);
-  if (aggregate >= 0 && g_ws.nodes[aggregate].kind != JsonNode::BOOL &&
-      g_ws.nodes[aggregate].kind != JsonNode::NUL) {
+  if (aggregate >= 0 && workspace().nodes[aggregate].kind != JsonNode::BOOL &&
+      workspace().nodes[aggregate].kind != JsonNode::NUL) {
     // A structured result layout takes precedence over generic pointer
     // keywords in its name, even without a separate aggregate flag.
     // Explicit pointer metadata still takes precedence in the classifier.
-    if (g_ws.nodes[aggregate].kind == JsonNode::OBJ) d.is_aggregate = TriBool::TRUE_VAL;
+    if (workspace().nodes[aggregate].kind == JsonNode::OBJ) d.is_aggregate = TriBool::TRUE_VAL;
     read_structured_return_layout(obj_id, aggregate, d);
     return d;
   }
@@ -1165,7 +1174,7 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
     return d;
   }
   const int32_t lay = obj_get(obj_id, "layout");
-  if (lay >= 0 && g_ws.nodes[lay].kind == JsonNode::OBJ) {
+  if (lay >= 0 && workspace().nodes[lay].kind == JsonNode::OBJ) {
     d.has_layout = true;
     if (!read_parent_layout_alignment(obj_id, obj_id, d.alignment)) return d;
     if (d.bits == 0u) get_u32(lay, "bits", d.bits);
@@ -1175,27 +1184,27 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
     const int32_t mem_arr = obj_get(lay, "members");
     if (mem_arr >= 0) parse_members_array(mem_arr, d.members, d.member_count);
     const int32_t pad_arr = obj_get(lay, "padding");
-    if (pad_arr >= 0 && g_ws.nodes[pad_arr].kind == JsonNode::ARR) {
-      const uint32_t pstart = g_ws.padding_count;
+    if (pad_arr >= 0 && workspace().nodes[pad_arr].kind == JsonNode::ARR) {
+      const uint32_t pstart = workspace().padding_count;
       uint32_t pcount = 0u;
-      for (int32_t c = g_ws.nodes[pad_arr].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
-        if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.padding_count >= kMaxPaddings) {
-          g_ws.padding_count = pstart;
+      for (int32_t c = workspace().nodes[pad_arr].first_child; c >= 0; c = workspace().nodes[c].next_sibling) {
+        if (workspace().nodes[c].kind != JsonNode::OBJ || workspace().padding_count >= kMaxPaddings) {
+          workspace().padding_count = pstart;
           d.members = nullptr;
           d.member_count = 0u;
           return d;
         }
-        PaddingSpan& ps = g_ws.paddings[g_ws.padding_count++];
+        PaddingSpan& ps = workspace().paddings[workspace().padding_count++];
         mem_zero(&ps, sizeof(ps));
         if (!read_padding_span(c, ps)) {
-          g_ws.padding_count = pstart;
+          workspace().padding_count = pstart;
           d.members = nullptr;
           d.member_count = 0u;
           return d;
         }
         ++pcount;
       }
-      d.padding = g_ws.paddings + pstart;
+      d.padding = workspace().paddings + pstart;
       d.padding_count = pcount;
     }
   }
@@ -1809,7 +1818,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
 // strict Darwin return boundary's remaining metadata checks in registry.js,
 // before layout inference; a malformed shape is not merely unproven layout.
 bool present_metadata(int32_t node) {
-  return node >= 0 && g_ws.nodes[node].kind != JsonNode::NUL;
+  return node >= 0 && workspace().nodes[node].kind != JsonNode::NUL;
 }
 
 template <size_t N>
@@ -1817,7 +1826,7 @@ bool valid_metadata_kind(const auto& get, const char* const (&keys)[N], JsonNode
   for (const char* key : keys) {
     const int32_t node = get(key);
     if (!present_metadata(node)) continue;
-    const JsonNode& value = g_ws.nodes[node];
+    const JsonNode& value = workspace().nodes[node];
     // exact_int is limited to JS's safe integer range by JsonReader. Do not
     // apply the tighter uint32_t restriction used by physical layout parsing.
     if (value.kind != kind || (kind == JsonNode::NUM && !value.exact_int)) return false;
@@ -1826,8 +1835,8 @@ bool valid_metadata_kind(const auto& get, const char* const (&keys)[N], JsonNode
 }
 
 bool valid_return_metadata(int32_t record, int32_t defaults = -1, uint32_t depth = 0u) {
-  if (depth > 32u || (present_metadata(record) && g_ws.nodes[record].kind != JsonNode::OBJ) ||
-      (present_metadata(defaults) && g_ws.nodes[defaults].kind != JsonNode::OBJ)) return false;
+  if (depth > 32u || (present_metadata(record) && workspace().nodes[record].kind != JsonNode::OBJ) ||
+      (present_metadata(defaults) && workspace().nodes[defaults].kind != JsonNode::OBJ)) return false;
   const auto get = [record, defaults](const char* key) {
     const int32_t primary = obj_get(record, key);
     return primary >= 0 ? primary : obj_get(defaults, key);
@@ -1854,29 +1863,29 @@ bool valid_return_metadata(int32_t record, int32_t defaults = -1, uint32_t depth
   for (const char* key : kStringArrays) {
     const int32_t node = get(key);
     if (!present_metadata(node)) continue;
-    if (g_ws.nodes[node].kind != JsonNode::ARR) return false;
-    for (int32_t i = g_ws.nodes[node].first_child; i >= 0; i = g_ws.nodes[i].next_sibling) {
-      if (g_ws.nodes[i].kind != JsonNode::STR) return false;
+    if (workspace().nodes[node].kind != JsonNode::ARR) return false;
+    for (int32_t i = workspace().nodes[node].first_child; i >= 0; i = workspace().nodes[i].next_sibling) {
+      if (workspace().nodes[i].kind != JsonNode::STR) return false;
     }
   }
   constexpr const char* kRecordArrays[] = {"args", "parameters", "params", "arguments", "members", "elements", "fields"};
   for (const char* key : kRecordArrays) {
     const int32_t node = get(key);
     if (!present_metadata(node)) continue;
-    const JsonNode& value = g_ws.nodes[node];
+    const JsonNode& value = workspace().nodes[node];
     if ((cstr_eq(key, "members") || cstr_eq(key, "elements")) &&
         value.kind == JsonNode::NUM && value.exact_int) continue;
     if (value.kind != JsonNode::ARR) return false;
-    for (int32_t i = value.first_child; i >= 0; i = g_ws.nodes[i].next_sibling) {
-      if (g_ws.nodes[i].kind == JsonNode::STR) continue;
-      if (g_ws.nodes[i].kind != JsonNode::OBJ || !valid_return_metadata(i, -1, depth + 1u)) return false;
+    for (int32_t i = value.first_child; i >= 0; i = workspace().nodes[i].next_sibling) {
+      if (workspace().nodes[i].kind == JsonNode::STR) continue;
+      if (workspace().nodes[i].kind != JsonNode::OBJ || !valid_return_metadata(i, -1, depth + 1u)) return false;
     }
   }
   constexpr const char* kRecords[] = {"layout", "returnAggregate", "functionPrototype", "prototype"};
   for (const char* key : kRecords) {
     const int32_t node = get(key);
     if (!present_metadata(node)) continue;
-    if (cstr_eq(key, "returnAggregate") && g_ws.nodes[node].kind == JsonNode::BOOL) continue;
+    if (cstr_eq(key, "returnAggregate") && workspace().nodes[node].kind == JsonNode::BOOL) continue;
     if (!valid_return_metadata(node, -1, depth + 1u)) return false;
   }
   return true;
@@ -1884,7 +1893,7 @@ bool valid_return_metadata(int32_t record, int32_t defaults = -1, uint32_t depth
 
 bool valid_structured_return_kind(int32_t prototype) {
   const int32_t layout = obj_get(prototype, "returnAggregate");
-  if (layout < 0 || g_ws.nodes[layout].kind != JsonNode::OBJ) return true;
+  if (layout < 0 || workspace().nodes[layout].kind != JsonNode::OBJ) return true;
   // A non-boolean tag must not let a structured result claim either an
   // indirect register or a pointer via its name. Match the JS ABI boundary.
   constexpr const char* kFlags[] = {"aggregate", "isAggregate", "pointer", "isPointer"};
@@ -1896,7 +1905,7 @@ bool valid_call_return_metadata(int32_t inp, int32_t opts, int32_t prototype) {
   constexpr const char* kCallingConvention[] = {"callingConvention", "convention", "cc"};
   const auto get = [inp](const char* key) { return obj_get(inp, key); };
   // Array options have no named metadata after JS snapshots enumerable keys.
-  const int32_t authority = opts >= 0 && g_ws.nodes[opts].kind == JsonNode::ARR ? -1 : opts;
+  const int32_t authority = opts >= 0 && workspace().nodes[opts].kind == JsonNode::ARR ? -1 : opts;
   return valid_metadata_kind(get, kCallingConvention, JsonNode::STR) &&
       valid_return_metadata(prototype) && valid_return_metadata(authority);
 }
@@ -1917,11 +1926,12 @@ uint32_t hex_classify_arm64_abi_vector(
     uint32_t out_cap) {
   if (!in_ptr || in_len == 0u || !out_ptr || out_cap == 0u) return 0u;
 
-  mem_zero(&g_ws, sizeof(g_ws));
+  auto& ws = workspace();
+  mem_zero(&ws, sizeof(ws));
 
   JsonReader reader(reinterpret_cast<const char*>(in_ptr), in_len);
   const int32_t root = reader.parse();
-  if (root < 0 || g_ws.nodes[root].kind != JsonNode::OBJ) return 0u;
+  if (root < 0 || ws.nodes[root].kind != JsonNode::OBJ) return 0u;
 
   const char* target_str = nullptr;
   const char* op_str = nullptr;
@@ -1937,44 +1947,44 @@ uint32_t hex_classify_arm64_abi_vector(
   const int32_t inp = obj_get(root, "input");
   const int32_t opts = obj_get(root, "opts");
 
-  g_ws.proto.fixed_param_count = -1;
+  ws.proto.fixed_param_count = -1;
   JsonWriter writer(reinterpret_cast<char*>(out_ptr), out_cap);
   const bool strict_darwin = variant != Arm64AbiVariant::AAPCS64;
 
   if (cstr_eq(op_str, "classifyArguments")) {
     int32_t cp = (inp >= 0) ? obj_get(inp, "callPrototype") : -1;
     if (cp < 0 && inp >= 0) cp = obj_get(inp, "functionPrototype");
-    if (cp >= 0 && g_ws.nodes[cp].kind == JsonNode::OBJ) {
+    if (cp >= 0 && ws.nodes[cp].kind == JsonNode::OBJ) {
       bool bval = false;
       if (get_bool(cp, "variadic", bval) || get_bool(cp, "varargs", bval)) {
-        g_ws.proto.variadic = bval;
+        ws.proto.variadic = bval;
       }
       int32_t fpc = -1;
-      if (get_i32(cp, "fixedParameterCount", fpc)) g_ws.proto.fixed_param_count = fpc;
+      if (get_i32(cp, "fixedParameterCount", fpc)) ws.proto.fixed_param_count = fpc;
       if (get_bool(cp, "swiftThrows", bval) || get_bool(cp, "throws", bval) || get_bool(cp, "swift_throws", bval)) {
-        g_ws.proto.swift_throws = bval;
+        ws.proto.swift_throws = bval;
       }
       if (get_bool(cp, "swiftAsync", bval) || get_bool(cp, "async", bval) || get_bool(cp, "swift_async", bval)) {
-        g_ws.proto.swift_async = bval;
+        ws.proto.swift_async = bval;
       }
 
       int32_t args_arr = obj_get(cp, "args");
       if (args_arr < 0) args_arr = obj_get(cp, "parameters");
       if (args_arr < 0) args_arr = obj_get(cp, "params");
       if (args_arr < 0) args_arr = obj_get(cp, "arguments");
-      if (args_arr >= 0 && g_ws.nodes[args_arr].kind == JsonNode::ARR) {
-        g_ws.proto.has_args = true;
+      if (args_arr >= 0 && ws.nodes[args_arr].kind == JsonNode::ARR) {
+        ws.proto.has_args = true;
         uint32_t count = 0u;
-        for (int32_t c = g_ws.nodes[args_arr].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
+        for (int32_t c = ws.nodes[args_arr].first_child; c >= 0; c = ws.nodes[c].next_sibling) {
           if (count >= kMaxClassifierArgs) return 0u;
-          g_ws.args[count++] = parse_type_desc(c, false);
+          ws.args[count++] = parse_type_desc(c, false);
         }
-        g_ws.proto.args = g_ws.args;
-        g_ws.proto.arg_count = count;
+        ws.proto.args = ws.args;
+        ws.proto.arg_count = count;
       }
     }
-    classify_arguments(variant, g_ws.proto, g_ws.call_args);
-    write_call_args_json(writer, g_ws.call_args, variant);
+    classify_arguments(variant, ws.proto, ws.call_args);
+    write_call_args_json(writer, ws.call_args, variant);
   } else if (cstr_eq(op_str, "classifyCallReturn")) {
     const int32_t cp = (inp >= 0) ? obj_get(inp, "callPrototype") : -1;
     if (!valid_structured_return_kind(cp) ||
@@ -1983,21 +1993,21 @@ uint32_t hex_classify_arm64_abi_vector(
       return writer.ok() ? writer.size() : 0u;
     }
     if (cp >= 0) {
-      g_ws.proto.has_return = true;
-      g_ws.proto.ret = parse_type_desc(cp, true);
+      ws.proto.has_return = true;
+      ws.proto.ret = parse_type_desc(cp, true);
       bool bval = false;
       if (get_bool(cp, "swiftThrows", bval) || get_bool(cp, "throws", bval) ||
-          get_bool(cp, "swift_throws", bval)) g_ws.proto.swift_throws = bval;
+          get_bool(cp, "swift_throws", bval)) ws.proto.swift_throws = bval;
       if (get_bool(cp, "swiftAsync", bval) || get_bool(cp, "async", bval) ||
-          get_bool(cp, "swift_async", bval)) g_ws.proto.swift_async = bval;
+          get_bool(cp, "swift_async", bval)) ws.proto.swift_async = bval;
     }
-    if (has_nontrivial_return_hint(opts) || has_nontrivial_return_hint(obj_get(opts, "returnAggregate"))) g_ws.proto.ret.non_trivial_for_calls = true;
+    if (has_nontrivial_return_hint(opts) || has_nontrivial_return_hint(obj_get(opts, "returnAggregate"))) ws.proto.ret.non_trivial_for_calls = true;
     bool flag = false;
     if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
       const auto true_at = [&](int32_t obj, const char* key) {
         return get_bool(obj, key, flag) && flag;
       };
-      g_ws.proto.swift_throws = true_at(cp, "swiftThrows") || true_at(cp, "throws") ||
+      ws.proto.swift_throws = true_at(cp, "swiftThrows") || true_at(cp, "throws") ||
                                true_at(opts, "swiftThrows") || true_at(opts, "throws");
     }
     const bool suppress_swift =
@@ -2006,21 +2016,21 @@ uint32_t hex_classify_arm64_abi_vector(
         (get_bool(cp,"void",flag) && flag) ||
         (get_bool(opts,"void",flag) && flag);
     if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64 && suppress_swift) {
-      classify_call_return(Arm64AbiVariant::DARWIN_ARM64, g_ws.proto, g_ws.call_ret);
-      if (g_ws.proto.swift_throws || (get_bool(opts,"swiftThrows",flag) && flag) ||
+      classify_call_return(Arm64AbiVariant::DARWIN_ARM64, ws.proto, ws.call_ret);
+      if (ws.proto.swift_throws || (get_bool(opts,"swiftThrows",flag) && flag) ||
           (get_bool(opts,"throws",flag) && flag)) {
-        g_ws.call_ret.swift_throws = true;
-        g_ws.call_ret.swift_error_reg = 21u;
+        ws.call_ret.swift_throws = true;
+        ws.call_ret.swift_error_reg = 21u;
       }
     } else {
-      classify_call_return(variant, g_ws.proto, g_ws.call_ret);
+      classify_call_return(variant, ws.proto, ws.call_ret);
     }
-    write_return_json(writer, g_ws.call_ret);
+    write_return_json(writer, ws.call_ret);
   } else if (cstr_eq(op_str, "classifyFunctionReturn")) {
     // JS spreads these objects before guarding. Input keys, including null,
     // override default keys, and non-record inputs have no named metadata.
-    const int32_t metadata_input = inp >= 0 && g_ws.nodes[inp].kind == JsonNode::OBJ ? inp : -1;
-    const int32_t metadata_defaults = opts >= 0 && g_ws.nodes[opts].kind == JsonNode::OBJ ? opts : -1;
+    const int32_t metadata_input = inp >= 0 && ws.nodes[inp].kind == JsonNode::OBJ ? inp : -1;
+    const int32_t metadata_defaults = opts >= 0 && ws.nodes[opts].kind == JsonNode::OBJ ? opts : -1;
     if (strict_darwin && !valid_return_metadata(metadata_input, metadata_defaults)) {
       write_invalid_return_metadata(writer);
       return writer.ok() ? writer.size() : 0u;
@@ -2031,44 +2041,44 @@ uint32_t hex_classify_arm64_abi_vector(
       return v >= 0 ? v : obj_get(opts,key);
     };
     int32_t fp = merged_obj("functionPrototype");
-    if (fp < 0 || g_ws.nodes[fp].kind == JsonNode::NUL ||
-        (g_ws.nodes[fp].kind == JsonNode::BOOL && !g_ws.nodes[fp].bool_val)) fp = merged_obj("prototype");
-    if (fp >= 0 && g_ws.nodes[fp].kind != JsonNode::OBJ) fp = -1;
+    if (fp < 0 || ws.nodes[fp].kind == JsonNode::NUL ||
+        (ws.nodes[fp].kind == JsonNode::BOOL && !ws.nodes[fp].bool_val)) fp = merged_obj("prototype");
+    if (fp >= 0 && ws.nodes[fp].kind != JsonNode::OBJ) fp = -1;
     if (!valid_structured_return_kind(fp)) {
       write_invalid_return_metadata(writer);
       return writer.ok() ? writer.size() : 0u;
     }
-    g_ws.proto.has_return = true;
+    ws.proto.has_return = true;
     if (fp >= 0) {
-      g_ws.proto.ret = parse_type_desc(fp, true);
+      ws.proto.ret = parse_type_desc(fp, true);
       bool bval = false;
       if (get_bool(fp, "swiftThrows", bval) || get_bool(fp, "throws", bval) || get_bool(fp, "swift_throws", bval)) {
-        g_ws.proto.swift_throws = bval;
+        ws.proto.swift_throws = bval;
       }
       if (get_bool(fp, "swiftAsync", bval) || get_bool(fp, "async", bval) || get_bool(fp, "swift_async", bval)) {
-        g_ws.proto.swift_async = bval;
+        ws.proto.swift_async = bval;
       }
     }
     // Merge top-level opts as defaults, then apply input overrides ({...opts, ...input}).
     auto apply_top_ret = [&](int32_t obj, bool overwrite) {
-      if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return;
+      if (obj < 0 || ws.nodes[obj].kind != JsonNode::OBJ) return;
       const char* s = nullptr;
       // With a selected prototype, scalar return hints are applied once
       // below, from the merged top-level keys rather than per-object defaults.
       if (fp < 0) {
-        if (get_str(obj, "returnType", s) && (overwrite || !g_ws.proto.ret.type_name)) g_ws.proto.ret.type_name = s;
-        if (get_str(obj, "returnClass", s) && (overwrite || !g_ws.proto.ret.abi_class_hint)) g_ws.proto.ret.abi_class_hint = s;
+        if (get_str(obj, "returnType", s) && (overwrite || !ws.proto.ret.type_name)) ws.proto.ret.type_name = s;
+        if (get_str(obj, "returnClass", s) && (overwrite || !ws.proto.ret.abi_class_hint)) ws.proto.ret.abi_class_hint = s;
         uint32_t u = 0u;
-        if (get_u32(obj, "returnBits", u) && (overwrite || g_ws.proto.ret.bits == 0u)) g_ws.proto.ret.bits = u;
+        if (get_u32(obj, "returnBits", u) && (overwrite || ws.proto.ret.bits == 0u)) ws.proto.ret.bits = u;
       }
       bool rv = false;
-      if (get_bool(obj, "returnsValue", rv) && (overwrite || !g_ws.proto.ret.returns_value)) g_ws.proto.ret.returns_value = rv;
-      if (get_bool(obj, "void", rv) && (overwrite || !g_ws.proto.ret.is_void)) g_ws.proto.ret.is_void = rv;
+      if (get_bool(obj, "returnsValue", rv) && (overwrite || !ws.proto.ret.returns_value)) ws.proto.ret.returns_value = rv;
+      if (get_bool(obj, "void", rv) && (overwrite || !ws.proto.ret.is_void)) ws.proto.ret.is_void = rv;
       if (get_bool(obj, "swiftThrows", rv) || get_bool(obj, "throws", rv)) {
-        if (overwrite || !g_ws.proto.swift_throws) g_ws.proto.swift_throws = rv;
+        if (overwrite || !ws.proto.swift_throws) ws.proto.swift_throws = rv;
       }
       if (get_bool(obj, "swiftAsync", rv) || get_bool(obj, "async", rv)) {
-        if (overwrite || !g_ws.proto.swift_async) g_ws.proto.swift_async = rv;
+        if (overwrite || !ws.proto.swift_async) ws.proto.swift_async = rv;
       }
     };
     // #10047: for ordinary AAPCS64/Darwin function returns, only an
@@ -2085,7 +2095,7 @@ uint32_t hex_classify_arm64_abi_vector(
         write_invalid_return_metadata(writer);
         return writer.ok() ? writer.size() : 0u;
       }
-      g_ws.proto.ret = parse_type_desc(merged, true);
+      ws.proto.ret = parse_type_desc(merged, true);
       apply_top_ret(merged, true);
 
     } else {
@@ -2103,18 +2113,18 @@ uint32_t hex_classify_arm64_abi_vector(
       const auto top_true = [&](const char* key) {
         return true_at(obj_get(inp, key) >= 0 ? inp : opts, key);
       };
-      g_ws.proto.swift_throws = true_at(fp, "swiftThrows") || true_at(fp, "throws") ||
+      ws.proto.swift_throws = true_at(fp, "swiftThrows") || true_at(fp, "throws") ||
                                top_true("swiftThrows") || top_true("throws");
     }
     if (fp < 0) {
-      g_ws.proto.ret.complex_return_member_metadata_present = false;
+      ws.proto.ret.complex_return_member_metadata_present = false;
       if (!swift_top_aggregate) {
         bool flag = false;
         const int32_t ptr_owner = obj_get(inp, "pointer") >= 0 ? inp : opts;
         const int32_t is_ptr_owner = obj_get(inp, "isPointer") >= 0 ? inp : opts;
         if ((get_bool(ptr_owner, "pointer", flag) && flag) ||
             (get_bool(is_ptr_owner, "isPointer", flag) && flag)) {
-          g_ws.proto.ret.is_pointer = TriBool::TRUE_VAL;
+          ws.proto.ret.is_pointer = TriBool::TRUE_VAL;
         }
       }
     }
@@ -2132,21 +2142,21 @@ uint32_t hex_classify_arm64_abi_vector(
       // (opts float/32, input returnType:null => no register).
       // With a prototype, a null/empty scalar hint falls back to it.
       if (get_str(owner("returnType"), "returnType", hint) && hint[0] != '\0')
-        g_ws.proto.ret.type_name = hint;
+        ws.proto.ret.type_name = hint;
       else if (fp < 0 && merged_obj("returnType") >= 0)
-        g_ws.proto.ret.type_name = nullptr;
+        ws.proto.ret.type_name = nullptr;
       if (get_str(owner("returnClass"), "returnClass", hint) && hint[0] != '\0')
-        g_ws.proto.ret.abi_class_hint = hint;
+        ws.proto.ret.abi_class_hint = hint;
       else if (fp < 0 && merged_obj("returnClass") >= 0)
-        g_ws.proto.ret.abi_class_hint = nullptr;
+        ws.proto.ret.abi_class_hint = nullptr;
       uint32_t bits = 0u;
       if (get_u32(owner("returnBits"), "returnBits", bits))
-        g_ws.proto.ret.bits = bits;
+        ws.proto.ret.bits = bits;
       else if (fp < 0 && merged_obj("returnBits") >= 0)
-        g_ws.proto.ret.bits = 0u;
+        ws.proto.ret.bits = 0u;
       if (fp < 0 && merged_obj("returnsValue") >= 0) {
         bool value = false;
-        g_ws.proto.ret.returns_value = get_bool(owner("returnsValue"), "returnsValue", value) && value;
+        ws.proto.ret.returns_value = get_bool(owner("returnsValue"), "returnsValue", value) && value;
       }
       // #10047: double _Complex/64 plus an explicit 128-bit option must
       // not erase the contradictory prototype width. Keep every non-null
@@ -2158,12 +2168,12 @@ uint32_t hex_classify_arm64_abi_vector(
         if (!present_metadata(node)) return;
         uint32_t width = 0u;
         if (!get_u32(obj, key, width) || width == 0u ||
-            (g_ws.proto.ret.complex_return_width_evidence != 0u &&
-             g_ws.proto.ret.complex_return_width_evidence != width)) {
-          g_ws.proto.ret.complex_return_width_conflict = true;
+            (ws.proto.ret.complex_return_width_evidence != 0u &&
+             ws.proto.ret.complex_return_width_evidence != width)) {
+          ws.proto.ret.complex_return_width_conflict = true;
           return;
         }
-        g_ws.proto.ret.complex_return_width_evidence = width;
+        ws.proto.ret.complex_return_width_evidence = width;
       };
       record_width(owner("returnBits"), "returnBits");
       record_width(fp, "returnBits");
@@ -2178,18 +2188,18 @@ uint32_t hex_classify_arm64_abi_vector(
     const bool explicit_no_return =
         (get_bool(return_hint, "returnsValue", returns) && !returns) ||
         (get_bool(fp, "returnsValue", returns) && !returns);
-    if (explicit_no_return) g_ws.proto.ret.is_void = true;
+    if (explicit_no_return) ws.proto.ret.is_void = true;
     const auto merged_nontrivial = [&](const char* key, bool wanted) {
       const int32_t owner = obj_get(inp,key) >= 0 ? inp : opts;
       bool value = false;
       return get_bool(owner,key,value) && value == wanted;
     };
     const int32_t merged_aggregate = obj_get(inp,"returnAggregate") >= 0 ? obj_get(inp,"returnAggregate") : obj_get(opts,"returnAggregate");
-    g_ws.proto.ret.non_trivial_for_calls = has_nontrivial_return_hint(fp) || has_nontrivial_return_hint(obj_get(fp,"returnAggregate")) ||
+    ws.proto.ret.non_trivial_for_calls = has_nontrivial_return_hint(fp) || has_nontrivial_return_hint(obj_get(fp,"returnAggregate")) ||
         merged_nontrivial("returnNonTrivialForCalls",true) || merged_nontrivial("nonTrivialForCalls",true) || merged_nontrivial("nonTrivial",true) ||
         merged_nontrivial("returnTrivialForCalls",false) || merged_nontrivial("trivialForCalls",false) || has_nontrivial_return_hint(merged_aggregate);
-    classify_function_return(variant, g_ws.proto, g_ws.call_ret, fp >= 0);
-    write_return_json(writer, g_ws.call_ret);
+    classify_function_return(variant, ws.proto, ws.call_ret, fp >= 0);
+    write_return_json(writer, ws.call_ret);
   } else {
     return 0u;
   }
