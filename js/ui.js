@@ -585,7 +585,7 @@ export function menu(items, x, y) {
     const label = it.literalLabel ? it.label : stripKeyHint(it.label);
     const b = button(label, null, () => { closeMenu(); it.action(); });
     if (!noKeys && label !== it.label) {
-      b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim().replace(/^\((.*)\)$/, '$1')));
+      b.append(el('kbd', 'menu-key', it.label.slice(label.length).trim().replace(/^[(（](.*)[)）]$/, '$1')));
     }
     /* 表示の切り替え（オン/オフ）は、見た目の ✓ だけでなく支援技術にも状態を伝える。 */
     if (typeof it.checked === 'boolean') {

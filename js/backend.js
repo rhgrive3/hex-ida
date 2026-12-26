@@ -1302,7 +1302,7 @@ export class Backend {
     }
     const params = options.autoWasm ? { regionId, limit, autoWasm:true } : { regionId, limit };
     const request = this.call('guessFunctions', params, null, onProgress);
-    return options.autoWasm ? restoreAutoWasmError(request, request, 'function_discovery', '関数検出用 WASM モジュールを実行できませんでした。ページを再読み込みし、改善しない場合は JS 互換モードまたは別ブラウザでお試しください。') : request;
+    return options.autoWasm ? restoreAutoWasmError(request, request, 'function_discovery', '関数検出用 WASM モジュールを実行できませんでした。ページを再読み込みし、改善しない場合は別のブラウザでお試しください。') : request;
   }
   _ensureScanPool() {
     if (!this._scanPool) {

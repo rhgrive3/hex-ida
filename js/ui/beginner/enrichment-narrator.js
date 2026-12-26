@@ -38,22 +38,22 @@ function resolveCallgraphRoleName(callgraph) {
 function describeStlKind(kind) {
   const lower = String(kind || '').toLowerCase();
   if (lower.includes('vector')) {
-    return pick('可変長配列 (std::vector)', 'resizable array (std::vector)');
+    return pick('可変長配列（std::vector）', 'resizable array (std::vector)');
   }
   if (lower.includes('string')) {
-    return pick('文字列 (std::string)', 'string container (std::string)');
+    return pick('文字列（std::string）', 'string container (std::string)');
   }
   if (lower.includes('unordered_map')) {
-    return pick('ハッシュマップ (std::unordered_map)', 'hash map (std::unordered_map)');
+    return pick('ハッシュマップ（std::unordered_map）', 'hash map (std::unordered_map)');
   }
   if (lower.includes('map')) {
     return pick('連想配列（std::map）', 'ordered map (std::map)');
   }
   if (lower.includes('shared_ptr')) {
-    return pick('参照カウント付きスマートポインタ (std::shared_ptr)', 'reference-counted smart pointer (std::shared_ptr)');
+    return pick('参照カウント付きスマートポインタ（std::shared_ptr）', 'reference-counted smart pointer (std::shared_ptr)');
   }
   if (lower.includes('list')) {
-    return pick('連結リスト (std::list)', 'linked list (std::list)');
+    return pick('連結リスト（std::list）', 'linked list (std::list)');
   }
   return kind;
 }

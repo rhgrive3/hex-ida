@@ -365,7 +365,7 @@ test('menus drop keyboard hints on screens without hover', () => {
     const { app } = fakeAsmApp();
     instructionMenu(app, 3, 10, 10);
     const labels = menuLabels(touch.overlays).map((b) => b.textContent);
-    assert.ok(labels.every((t) => !/\((?:Space|X|N|B)\)/.test(t)), labels.join(' / '));
+    assert.ok(labels.every((t) => !/[(（](?:Space|X|N|B)[)）]/.test(t)), labels.join(' / '));
     assert.ok(menuLabels(touch.overlays).every(b => !b.querySelector('.menu-key')));
     closeMenu();
   } finally {
@@ -376,8 +376,9 @@ test('menus drop keyboard hints on screens without hover', () => {
     const { app } = fakeAsmApp();
     instructionMenu(app, 3, 10, 10);
     const labels = menuLabels(desk.overlays).map((b) => b.textContent);
-    assert.ok(labels.every((t) => !t.includes('(Space)')));
+    assert.ok(labels.every((t) => !/[(（]Space[)）]/.test(t)));
     assert.ok(menuLabels(desk.overlays).some(b => b.querySelector('.menu-key')?.textContent === 'Space'), 'mouse users keep the shortcut hints');
+    assert.ok(menuLabels(desk.overlays).every(b => !/[()（）]/.test(b.querySelector('.menu-key')?.textContent || '')), 'REG-WORDING-KEY-HINT: the key is shown without its parentheses');
     closeMenu();
   } finally {
     desk.restore();

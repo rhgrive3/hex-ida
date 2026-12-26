@@ -427,7 +427,7 @@ export function classifyErrorKind(error) {
 // current UI language, as the rest of the AI panel is.
 // Regression: tests/ai/a6-error-history-safety.test.mjs (English locale case).
 const PROVIDER_ERROR_KIND_LABELS = Object.freeze({
-  auth_error: () => pick('認証エラー（401）: ログイン状態または API キーを確認してください。API キーは他者と共有せず、設定画面で正しく入力されているか確認してください。', 'Authentication error (401): check your sign-in or API key.'),
+  auth_error: () => pick('認証エラー（401）: ログイン状態または API キーを確認してください。API キーは他者と共有せず、正しく入力されているか確認してください。', 'Authentication error (401): check your sign-in or API key.'),
   not_implemented: () => pick('機能未対応（501）: この AI 機能は現在のサーバー構成では利用できません。', 'Backend not implemented (501): this AI feature is not available with the current server configuration.'),
   not_configured: () => pick('AI サービスが未設定です。プロバイダ設定を確認してください。', 'The AI service is not configured. Check the provider settings.'),
   rate_limited: () => pick('レート制限（429）に達しました。しばらく待ってから再試行してください。', 'Rate limit reached (429). Wait a moment and try again.'),

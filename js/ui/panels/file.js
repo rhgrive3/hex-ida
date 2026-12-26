@@ -324,7 +324,7 @@ const CMD_HINTS = {
   LC_FUNCTION_STARTS: ["関数境界テーブル", "where each function begins"],
   LC_BUILD_VERSION: ["対象 OS・最小バージョン", "which OS this was built for"],
   LC_ENCRYPTION_INFO_64: ["暗号化されている範囲", "which part is encrypted"],
-  LC_DYLD_CHAINED_FIXUPS: ["遅延／起動時バインド情報", "addresses dyld fills in at launch"],
+  LC_DYLD_CHAINED_FIXUPS: ["起動時に適用するアドレス修正情報", "addresses dyld fills in at launch"],
   LC_DYLD_EXPORTS_TRIE: ["エクスポートシンボル表", "names this image exports"],
   LC_RPATH: ["ライブラリ検索パス（RPATH）", "where to look for libraries"],
 };

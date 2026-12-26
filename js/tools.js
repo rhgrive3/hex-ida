@@ -325,7 +325,7 @@ export async function showStructRecover(app, addr, ...args) {
   install(app);
   const route = functionAnalysisUiRoute(app);
   if (route.route === 'unsupported') {
-    const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'), { size: 'inspector' });
+    const sheet = new Sheet(pick('構造体を推定', 'Recover struct layout'), { size: 'inspector' });
     sheet.body.append(noteBox(pick(
       'このアーキテクチャでは、検証可能な構造体復元にまだ対応していません。ARM64 向けの旧モデルによる推測生成は行いません。',
       'Typed query projection for struct recovery is not yet available for this architecture. Legacy ARM64 heuristics are not reused here.',
@@ -334,7 +334,7 @@ export async function showStructRecover(app, addr, ...args) {
   }
   const result = route.route === 'canonical' ? { presentationProjection: { canonical: true, analysisAuthority: 'AnalysisQueryAPI' } } : null;
   if (!isCanonicalPresentation(result)) return base.showStructRecover(app, addr, ...args);
-  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'), { size: 'inspector' });
+  const sheet = new Sheet(pick('構造体を推定', 'Recover struct layout'), { size: 'inspector' });
   sheet.body.append(noteBox(pick(
     'この関数は標準の意味解析経路で解析されていますが、構造体復元にまだ対応していません。ARM64 向けの旧モデルによる推測生成は行いません。',
     'This function uses the canonical Semantic-v2 pipeline, but typed query projection for struct recovery is not yet available. Legacy ARM64 heuristics are not reused here.',
@@ -402,7 +402,7 @@ export async function showCallGraphPanel(app, addr) {
     currentGraph?.dispose?.();
     currentGraph = null;
   };
-  const sheet = new Sheet(pick('Call Graph（呼び出し関係図）', 'Call graph'), {
+  const sheet = new Sheet(pick('コールグラフ（呼び出し関係図）', 'Call graph'), {
     size:'full',
     onClose:() => {
       closed = true;

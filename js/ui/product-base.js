@@ -818,7 +818,7 @@ export function functionActionMenuItems(app, addr, { assistant = null, anchor = 
     { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
     { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, name()) },
     { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-    ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
+    ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する（Shift+Y）', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
     ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
   ];
 }
@@ -826,8 +826,8 @@ export function functionActionMenuItems(app, addr, { assistant = null, anchor = 
 export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-btn', stopPropagation = false, onToggled = null } = {}) {
   const isSaved = () => !!app.bookmarks?.has?.(addr);
   const starTitle = (saved) => saved
-    ? text('ブックマークを解除 (B)', 'Remove bookmark (B)')
-    : text('ブックマークに追加 (B)', 'Bookmark function (B)');
+    ? text('ブックマークを解除（B）', 'Remove bookmark (B)')
+    : text('ブックマークに追加（B）', 'Bookmark function (B)');
   const btn = uiButton('', {
     cls,
     ariaLabel: isSaved() ? text('ブックマークを解除', 'Remove bookmark') : text('ブックマークに追加', 'Bookmark function'),
@@ -2304,7 +2304,7 @@ function getDataEntities(app) {
       const fieldCount = s.fields?.length || s.members?.length || 0;
       const metaParts = [text('構造体', 'Struct')];
       if (s.size) metaParts.push(sizeText(s.size));
-      if (fieldCount) metaParts.push(text(`${fieldCount} メンバ`, `${fieldCount} members`));
+      if (fieldCount) metaParts.push(text(`${fieldCount} メンバー`, `${fieldCount} members`));
       items.push({
         name: String(name),
         normalizedName: String(name).toLowerCase(),
@@ -3717,7 +3717,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
      list comes first (the X key goes there too). */
   const functionXrefsButton = () => {
     const btn = uiButton(text('参照元', 'Xrefs'), { icon: 'callers', cls: 'ui-secondary-action', onClick: () => router.navigate(functionTabPath(addr, 'calls')) });
-    btn.title = text('この関数の参照元（呼び出し元）を見る (X)', 'Show what calls this function (X)');
+    btn.title = text('この関数の参照元（呼び出し元）を見る（X）', 'Show what calls this function (X)');
     return btn;
   };
   const onPseudocodeContextMenu = (event) => {
@@ -3743,9 +3743,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const menuTarget = event.target;
     if (tokTarget.kind === 'local' || tokTarget.kind === 'param') {
       menu([
-        { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
-        { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
-        ...(app.v6?.openSlicePanel ? [{ label: text('データの流れをたどる (Shift+S)', 'Data slice (Shift+S)'), action: async () => {
+        { label: text('変数の名前を変更（N）', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
+        { label: text('変数の型を編集（Y）', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
+        ...(app.v6?.openSlicePanel ? [{ label: text('データの流れをたどる（Shift+S）', 'Data slice (Shift+S)'), action: async () => {
           // Trace from the line the menu was opened on, not the line that
           // happened to be selected before.
           const va = await pseudocodeLineAddressAt(menuTarget);
@@ -3758,13 +3758,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       menu([
         { label: text('参照元', 'Xrefs'), action: () => requireFile(app, () => showXrefs(app, tokTarget.va)) },
         { label: text('中身を開く', 'Open its data'), action: () => { openGlobalData(app, router, tokTarget.va, tokTarget.name); } },
-        { label: text('名前を変更 (N)', 'Rename (N)'), action: () => showRename(app, tokTarget.va) },
+        { label: text('名前を変更（N）', 'Rename (N)'), action: () => showRename(app, tokTarget.va) },
         ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'function') {
       menu([
-        { label: text('関数の名前を変更 (N)', 'Rename function (N)'), action: () => showRename(app, tokTarget.va) },
-        { label: text('関数の型を編集 (Y)', 'Edit function type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: 'function', name: tokTarget.name }) },
+        { label: text('関数の名前を変更（N）', 'Rename function (N)'), action: () => showRename(app, tokTarget.va) },
+        { label: text('関数の型を編集（Y）', 'Edit function type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: 'function', name: tokTarget.name }) },
         ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     }
@@ -4395,7 +4395,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBar.open() });
-    findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
+    findBtn.title = text('関数内を検索（Ctrl+F）', 'Find in function (Ctrl+F)');
     const cleanToggle = uiButton(text('整形表示', 'Clean View'), {
       cls: 'ui-secondary-action',
       pressed: cleanViewOn,
@@ -4645,7 +4645,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudo-C'));
         } });
         const findBtn = uiButton(text('検索', 'Find'), { icon: 'investigate', cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
-        findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
+        findBtn.title = text('関数内の文字を検索（Ctrl+F）', 'Find text in this function (Ctrl+F)');
         // One row of actions; display toggles (Wrap / Clean View / type
         // definitions) are grouped in the provenance view's "View" menu. The
         // assembly is the アセンブリ tab, so it has no button here.
@@ -5818,7 +5818,7 @@ async function importDeltaFromProduct(app, router = null) {
       const currentName = String(app.store?.get?.('fileInfo')?.name || text('現在', 'current'));
       const currentHash = String(app._currentDeltaFingerprint?.()?.sha256 || app.store?.get?.('fileInfo')?.sha256 || '').slice(0, 12) || '—';
       const msg = text(
-        `差分: ${importedName}（${importedHash}）\n現在: ${currentName}（${currentHash}）`,
+        `この差分は別のバイナリで作成されています。強制的に読み込みますか？\n\n差分: ${importedName}（${importedHash}）\n現在: ${currentName}（${currentHash}）`,
         `This delta was created for a different binary. Import anyway?\n\nDelta: ${importedName} (${importedHash})\nCurrent: ${currentName} (${currentHash})`,
       );
       const proceed = await confirmActionDialog(
@@ -6310,7 +6310,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     setAttrIfChanged(star, 'aria-label', saved
       ? text(`${lbl} のブックマークを解除`, `Remove bookmark: ${lbl}`)
       : text(`${lbl} をブックマークに追加`, `Bookmark: ${lbl}`));
-    const title = `${lbl} (B)`;
+    const title = text(`${lbl}（B）`, `${lbl} (B)`);
     if (star.title !== title) star.title = title;
     star.hidden = false;
   };
@@ -6357,7 +6357,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
   addrbar.addEventListener('hex:line-action', onLineAction, sigOpts);
   detachFns.push(() => addrbar.removeEventListener?.('hex:line-action', onLineAction));
   pseudo.hidden = true;
-  pseudo.title = text('現在の関数を疑似Cで開く (Space)', 'Open current function as pseudocode (Space)');
+  pseudo.title = text('現在の関数を疑似Cで開く（Space）', 'Open current function as pseudocode (Space)');
 
   const addrXrefs = uiButton(text('参照元', 'Xrefs'), {
     cls: 'addr-xrefs',
@@ -6371,7 +6371,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     }),
   });
   addrXrefs.hidden = true;
-  addrXrefs.title = text('このアドレスへの参照元を見る (X)', 'Show cross-references to this address (X)');
+  addrXrefs.title = text('このアドレスへの参照元を見る（X）', 'Show cross-references to this address (X)');
 
   const search = uiButton(text('バイト検索', 'Find bytes'), {
     cls: 'addr-search',
@@ -6388,7 +6388,7 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
       inlinePatchAddress(app, BigInt(curAddr));
     }),
   });
-  patchHere.title = text('この行をその場で書き換える (A)', 'Patch this line in place (A)');
+  patchHere.title = text('この行をその場で書き換える（A）', 'Patch this line in place (A)');
   patchHere.setAttribute('aria-label', patchHere.title);
   const patchList = uiButton('', {
     cls: 'addr-patches',
@@ -6438,11 +6438,11 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     if (regionLabel) { regionLabel.setAttribute('aria-label', sectionLabel); regionLabel.title = sectionLabel; }
     fn.setAttribute('aria-label', text('この関数を開く', 'Open this function'));
     syncAddrStar();
-    const pseudoTitle = text('現在の関数を疑似Cで開く (Space)', 'Open current function as pseudocode (Space)');
+    const pseudoTitle = text('現在の関数を疑似Cで開く（Space）', 'Open current function as pseudocode (Space)');
     pseudo.textContent = text('疑似C', 'Pseudo-C');
     pseudo.setAttribute('aria-label', pseudoTitle);
     pseudo.title = pseudoTitle;
-    const xrefTitle = text('このアドレスへの参照元を見る (X)', 'Show cross-references to this address (X)');
+    const xrefTitle = text('このアドレスへの参照元を見る（X）', 'Show cross-references to this address (X)');
     addrXrefs.textContent = text('参照元', 'Xrefs');
     addrXrefs.setAttribute('aria-label', xrefTitle);
     addrXrefs.title = xrefTitle;
@@ -7678,7 +7678,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     ariaLabel: text('前の画面へ戻る', 'Go back'),
     onClick: () => goBack(),
   });
-  backBtn.title = text('前の画面へ戻る (Alt+← / ⌘[)', 'Go back (Alt+Left / Cmd+[)');
+  backBtn.title = text('前の画面へ戻る（Alt+← / ⌘[）', 'Go back (Alt+Left / Cmd+[)');
   backBtn.hidden = true;
   bindHistoryMenuTriggers(backBtn, -1);
   const forwardBtn = uiButton('→', {
@@ -7687,32 +7687,32 @@ export function installProductUI(app, { beforeStart } = {}) {
     ariaLabel: text('次の画面へ進む', 'Go forward'),
     onClick: () => goForward(),
   });
-  forwardBtn.title = text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
+  forwardBtn.title = text('次の画面へ進む（Alt+→）', 'Go forward (Alt+Right)');
   forwardBtn.disabled = true;
   bindHistoryMenuTriggers(forwardBtn, 1);
   const undoBtn = uiButton('↶', {
     icon: 'undo', iconOnly: true,
     cls: 'ui-chrome-undo',
-    ariaLabel: text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)'),
+    ariaLabel: text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)'),
     onClick: () => {
       if (typeof app.undoEdit === 'function') app.undoEdit();
       else if (shouldUseTypeUndo(app)) app.v6?.undoTypeEdit?.call(app.v6);
       syncUndoRedoButtons();
     },
   });
-  undoBtn.title = text('元に戻す (Ctrl+Z)', 'Undo (Ctrl+Z)');
+  undoBtn.title = text('元に戻す（Ctrl+Z）', 'Undo (Ctrl+Z)');
   undoBtn.setAttribute('data-action', 'undo');
   const redoBtn = uiButton('↷', {
     icon: 'redo', iconOnly: true,
     cls: 'ui-chrome-redo',
-    ariaLabel: text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)'),
+    ariaLabel: text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)'),
     onClick: () => {
       if (typeof app.redoEdit === 'function') app.redoEdit();
       else if (shouldUseTypeRedo(app)) app.v6?.redoTypeEdit?.call(app.v6);
       syncUndoRedoButtons();
     },
   });
-  redoBtn.title = text('やり直す (Ctrl+Y)', 'Redo (Ctrl+Y)');
+  redoBtn.title = text('やり直す（Ctrl+Y）', 'Redo (Ctrl+Y)');
   redoBtn.setAttribute('data-action', 'redo');
   const syncUndoRedoButtons = () => {
     const canUndo = typeof app?.canUndoEdit === 'function'
@@ -7736,11 +7736,11 @@ export function installProductUI(app, { beforeStart } = {}) {
     const backDest = router.backLabel?.() || '';
     const fwdDest = router.forwardLabel?.() || '';
     backBtn.title = backDest
-      ? text(`戻る: ${backDest} (Alt+← / ⌘[)`, `Back: ${backDest} (Alt+Left / Cmd+[)`)
-      : text('前の画面へ戻る (Alt+← / ⌘[)', 'Go back (Alt+Left / Cmd+[)');
+      ? text(`戻る: ${backDest}（Alt+← / ⌘[）`, `Back: ${backDest} (Alt+Left / Cmd+[)`)
+      : text('前の画面へ戻る（Alt+← / ⌘[）', 'Go back (Alt+Left / Cmd+[)');
     forwardBtn.title = fwdDest
-      ? text(`進む: ${fwdDest} (Alt+→)`, `Forward: ${fwdDest} (Alt+Right)`)
-      : text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');
+      ? text(`進む: ${fwdDest}（Alt+→）`, `Forward: ${fwdDest} (Alt+Right)`)
+      : text('次の画面へ進む（Alt+→）', 'Go forward (Alt+Right)');
   };
 
   const deltaStrip = h('div', 'ui-delta-strip');

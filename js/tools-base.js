@@ -303,11 +303,11 @@ export function showTools(app) {
     pick('アセンブリを if / while / 代入などの疑似C 形式に変換します。推定を含むため、元のソースコードと完全には一致しません。',
       'Rewrite assembly into readable if / while / assignment form. This is a translation, not original source.'),
     withFn((a) => showDecompiler(app, a)));
-  item(FACT, pick('制御フロー図（CFG）', 'Control-flow graph (CFG)'),
+  item(FACT, pick('CFG（処理の流れ図）', 'Control-flow graph (CFG)'),
     pick('基本ブロックと分岐・ループの構造を図示します。',
       'Visualise branches and basic blocks directly from the instruction stream.'),
     withFn((a) => showCfg(app, a)));
-  item(FACT, pick('コールグラフ（呼び出し関係）', 'Call graph'),
+  item(FACT, pick('コールグラフ（呼び出し関係図）', 'Call graph'),
     pick('この関数の呼び出し元（Caller）と呼び出し先（Callee）を階層的に表示します。',
       'Show callers above and callees below this function.'),
     withFn((a) => showCallGraphPanel(app, a)));
@@ -772,7 +772,7 @@ export async function showCallGraphPanel(app, addr) {
     currentGraph?.dispose?.();
     currentGraph = null;
   };
-  const sheet = new Sheet(pick('Call Graph（呼び出し関係図）', 'Call Graph'), {
+  const sheet = new Sheet(pick('コールグラフ（呼び出し関係図）', 'Call Graph'), {
     size: 'full',
     onClose: () => { disposeCurrentGraph(); },
   });
@@ -782,7 +782,7 @@ export async function showCallGraphPanel(app, addr) {
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   if (!app.program) { status.textContent = pick('呼び出し関係を作れませんでした。', 'Could not build call relationships.'); return; }
   status.remove();
-  sheet.setTitle(pick('Call Graph（呼び出し関係図）', 'Call Graph') + ' — ' + fnName(app, addr));
+  sheet.setTitle(pick('コールグラフ（呼び出し関係図）', 'Call Graph') + ' — ' + fnName(app, addr));
 
   let depth = 1;
   const head = el('div', 'graph-head');
@@ -822,10 +822,10 @@ function showGraphHelp(kind) {
   const sheet = new Sheet('この図の読み方');
   const ul = list();
   if (kind === 'call') {
-    ul.append(groupRow('Call Graph（呼び出し関係図）'));
+    ul.append(groupRow('コールグラフ（呼び出し関係図）'));
     ul.append(kvRow('まん中の太枠', 'いま見ている関数'));
-    ul.append(kvRow('上の箱', 'この関数を呼んでいる側'));
-    ul.append(kvRow('下の破線の箱', 'この関数が呼んでいる相手'));
+    ul.append(kvRow('上のノード', 'この関数を呼んでいる側'));
+    ul.append(kvRow('下の破線のノード', 'この関数が呼んでいる相手'));
     ul.append(kvRow('段', 'たどる深さ。値を増やすほど広範囲になりますが処理時間が増えます。'));
   } else {
     ul.append(groupRow('CFG（処理の流れ図）'));
@@ -841,7 +841,7 @@ function showGraphHelp(kind) {
   ops.append(kvRow('押したまま動かす', '図をつかんで動かします'));
   ops.append(kvRow('2 本指でつまむ', '拡大・縮小します'));
   ops.append(kvRow('全体', '全部が入る大きさに戻します'));
-  ops.append(kvRow('箱を押す', 'その場所・その関数へ移動します'));
+  ops.append(kvRow('ノードを押す', 'その場所・その関数へ移動します'));
   sheet.body.append(ops);
 }
 
@@ -945,7 +945,7 @@ function pickType(app, funcAddr, key, current, onDone) {
 
 export async function showStructRecover(app, addr) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover Struct'), { size: 'inspector' });
+  const sheet = new Sheet(pick('構造体を推定', 'Recover Struct'), { size: 'inspector' });
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
@@ -1008,7 +1008,7 @@ function visitSavedMembers(members, visit) {
 export function showStructs(app) {
   const sheet = new Sheet('構造体', { size: 'inspector' });
   sheet.body.append(el('div', 'hint',
-    'ユーザー定義の型一覧です。関数画面の「構造体を組み立てる」から作成できます。'));
+    'ユーザー定義の型一覧です。関数画面の「構造体を推定」から作成できます。'));
 
   const render = () => {
     const store = new TypeStore(app.notes);

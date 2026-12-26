@@ -918,7 +918,7 @@ HANDLERS.sbfx = (o, ops) => {
   const [d, n, lsb, width] = ops;
   const validWidth = width && typeof width.value === 'bigint' && width.value > 0n && width.value <= 64n;
   const maskText = validWidth ? '0x' + ((1n << width.value) - 1n).toString(16).toUpperCase() : '…';
-  o.title = J('ビットを切り出す（符号つき）', 'Extract signed bit field');
+  o.title = J('ビットを切り出す（符号付き）', 'Extract signed bit field');
   o.pseudo = opShort(d) + ' = sign_extend((' + opShort(n) + ' >> ' + immShort(lsb) + ') & ' + maskText + ', ' + immShort(width) + ')';
   o.summary = J(
     opShort(n) + ' の ' + immShort(lsb) + ' ビット目から ' + immShort(width) + ' ビット分を抽出し、' + opShort(d) + ' に格納します。上位ビットは符号ビットで埋めます（符号拡張）。',

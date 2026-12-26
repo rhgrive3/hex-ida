@@ -220,12 +220,12 @@ async function main() {
     check('CFG が図として描かれる', ok && boxes > 0, boxes + ' 個の箱');
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'cfg.png') });
 
-    /* ── Call Graph（呼び出し関係図） ── */
-    console.log('\nCall Graph（呼び出し関係図）');
-    ok = await openTool(page, 'Call Graph（呼び出し関係図）');
+    /* ── コールグラフ（呼び出し関係図） ── */
+    console.log('\nコールグラフ（呼び出し関係図）');
+    ok = await openTool(page, 'コールグラフ（呼び出し関係図）');
     await page.locator('#overlays .sheet svg.graph .g-box').first().waitFor({ timeout: 15000 });
     const callBoxes = await page.locator('#overlays .sheet svg.graph .g-box').count();
-    check('Call Graph（呼び出し関係図）が描かれる', ok && callBoxes > 0, callBoxes + ' 個の箱');
+    check('コールグラフ（呼び出し関係図）が描かれる', ok && callBoxes > 0, callBoxes + ' 個の箱');
 
     /* ── 型 ── */
     console.log('\n引数と戻り値');

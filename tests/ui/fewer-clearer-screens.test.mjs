@@ -270,7 +270,7 @@ test('one word per place: next-views buttons say what the tabs say', () => {
   }
   const base = read('js/ui/product-base.js');
   assert.doesNotMatch(base, /text\('疑似C', 'Pseudocode'\)/, 'copy feedback uses Pseudo-C like the tab');
-  assert.doesNotMatch(base, /text\('参照元を見る \(X\)'|この文字列の参照元を見る|すべての参照元 \(Xrefs\)/, 'Xrefs actions use one label');
+  assert.doesNotMatch(base, /text\('参照元を見る[ （(]+X[)）]'|この文字列の参照元を見る|すべての参照元 \(Xrefs\)/, 'Xrefs actions use one label');
   assert.match(base, /screen\(text\('調べる', 'Investigate'\)/, 'the 調べる screen is called 調べる');
 });
 
@@ -288,7 +288,7 @@ test('the 解析 sheet lists only tools with no other home, without badges', asy
     const { showTools } = await import('../../js/tools.js');
     showTools({ store: { get: () => null }, symbols: null, viewer: null });
     const sheetText = dom.body.textContent;
-    for (const dup of ['自動解析', '目的から探す', '逆コンパイル', 'CFG（処理の流れ図）', 'Call Graph（呼び出し関係図）', 'リネーム・メモ']) {
+    for (const dup of ['自動解析', '目的から探す', '逆コンパイル', 'CFG（処理の流れ図）', 'コールグラフ（呼び出し関係図）', 'リネーム・メモ']) {
       assert.ok(!sheetText.includes(dup), `duplicate of a tab or menu: ${dup}`);
     }
     for (const jargon of ['canonical', 'projection', 'edge', 'Query層']) assert.ok(!sheetText.includes(jargon), jargon);

@@ -1473,7 +1473,7 @@ export function instructionMenu(app, row, x, y) {
       action: () => showValueFlow(app, app.semantic.model, row, app.store.get('currentRegion')),
     }] : []),
     ...(v6 && hasAddr ? [{
-      label: pick('データの流れをたどる (Shift+S)', 'Data slice (Shift+S)'),
+      label: pick('データの流れをたどる（Shift+S）', 'Data slice (Shift+S)'),
       action: () => v6.openSlicePanel({ va: d.address }),
     }] : []),
     { label: pick('フローを見る', 'Show flow'), disabled: !hasAddr,
@@ -1486,7 +1486,7 @@ export function instructionMenu(app, row, x, y) {
   ];
   const editItems = [
     ...header,
-    { label: pick('メモを書く (;)', 'Comment (;)'), disabled: !hasAddr,
+    { label: pick('メモを書く（;）', 'Comment (;)'), disabled: !hasAddr,
       action: () => { if (hasAddr) showComment(app, d.address); } },
     ...(hasBookmark ? [{
       label: pick('ブックマークメモを編集', 'Edit bookmark note'),
@@ -1494,7 +1494,7 @@ export function instructionMenu(app, row, x, y) {
     }] : []),
     '-',
     ...(v6 && hasAddr ? [{
-      label: pick('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'),
+      label: pick('手動で復元する（Shift+Y）', 'Manual recovery (Shift+Y)'),
       action: () => v6.openManualRecoveryPopover({ va: fnStart }),
     }] : []),
     '-',
@@ -1522,16 +1522,16 @@ export function instructionMenu(app, row, x, y) {
       action: () => app.goToAddress(jumpTarget, { announce: true }),
     }] : []),
     { label: t('detail.title') + pick('… (Enter)', '… (Enter)'), action: () => showDetail(app, row) },
-    { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
+    { label: pick('疑似Cを開く（Space）', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
       action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'pseudocode'); } },
     { label: pick('参照元', 'Xrefs'), disabled: !hasAddr,
       action: () => { if (hasAddr) showXrefs(app, d.address); } },
-    { label: pick('名前を付ける (N)', 'Rename (N)'), disabled: !hasAddr,
+    { label: pick('名前を付ける（N）', 'Rename (N)'), disabled: !hasAddr,
       action: () => { if (hasAddr) showRename(app, fnStart); } },
     ...(hasAddr && app.bookmarks ? [{
       label: hasBookmark
-        ? pick('ブックマークを解除 (B)', 'Remove bookmark (B)')
-        : pick('このアドレスをブックマーク (B)', 'Bookmark this address (B)'),
+        ? pick('ブックマークを解除（B）', 'Remove bookmark (B)')
+        : pick('このアドレスをブックマーク（B）', 'Bookmark this address (B)'),
       action: () => {
         const name = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
         const added = app.bookmarks.toggle?.(d.address, { name });
@@ -2902,7 +2902,7 @@ export function showClass(app, className) {
   if (info.ivars.length) {
     body.append(el('div', 'sec-title', pick('このクラスが持っている値', 'The values this class holds')));
     body.append(para(pick(
-      'クラス内のメンバ変数です。名前・型は元の定義のまま残っています。選択すると読み書き箇所を検索できます。',
+      'クラス内のメンバー変数です。名前・型は元の定義のまま残っています。選択すると読み書き箇所を検索できます。',
       'The variables inside this class — names and types as written by the developers. Pick one to find where it is read and written.')));
     const ul = list();
     for (const iv of info.ivars) {
@@ -2920,7 +2920,7 @@ export function showClass(app, className) {
     body.append(ul);
   } else {
     body.append(para(pick(
-      'このクラスにはメンバ変数がないか、メタデータから読み取れませんでした。',
+      'このクラスにはメンバー変数がないか、メタデータから読み取れませんでした。',
       'This class holds no fields, or they could not be read.')));
   }
 
@@ -3733,7 +3733,7 @@ const ACCURACY_NOTES = [
   { level: RELIABILITY.INFERRED, name: '引数・戻り値・変数の型', nameEn: 'Argument, return, and variable types', measured: null,
     note: '使われ方からの推定です。「4 バイトで比較されている」以上のことは言えません。',
     noteEn: 'Inferred from usage; cannot prove more than width and comparison patterns.' },
-  { level: RELIABILITY.INFERRED, name: '構造体を組み立てる', nameEn: 'Recovering struct layouts', measured: null,
+  { level: RELIABILITY.INFERRED, name: '構造体を推定', nameEn: 'Recovering struct layouts', measured: null,
     note: '触っている位置から並びを起こしています。触られていない場所は空白のままです。',
     noteEn: 'Reconstructed from accessed offsets; unaccessed gaps remain unknown.' },
   { level: RELIABILITY.INFERRED, name: '逆コンパイル', nameEn: 'Decompilation', measured: null,
@@ -4405,7 +4405,7 @@ export function showCandidates(app, goal) {
             recoveryBox.done();
             if(!sheet.root.isConnected)return;
             if(!recovered.attempted.length){toast(pick('関連するC++処理を特定できませんでした。','No related C++ routines could be identified.'));return;}
-            if(!cxxRecoveryMadeProgress(recovered)){toast(pick('追加のメンバ変数の証拠は見つかりませんでした。','No additional member evidence was found.'));return;}
+            if(!cxxRecoveryMadeProgress(recovered)){toast(pick('追加のメンバー変数の証拠は見つかりませんでした。','No additional member evidence was found.'));return;}
             sheet.close();showCandidates(app,goal);
           } catch(error) {
             recoveryBox.done();if(!controller.signal.aborted)toast(userError(error));
@@ -5634,7 +5634,7 @@ function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
       } else {
         console.error('[hex] Gemini request failed', err);
         status.textContent = pick(
-          'AI 解析を完了できませんでした。設定・API キーを確認するか、下のローカル解析結果を利用してください。',
+          'AI 解析を完了できませんでした。設定を確認するか、下のローカル解析結果を利用してください。',
           'AI analysis could not be completed. Check settings or use the local analysis below.');
       }
     } finally {

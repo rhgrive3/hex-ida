@@ -390,8 +390,8 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
     : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
   const canonicalStatus = strings?.complete === false && typeof strings.canContinue === 'boolean'
     ? (strings.canContinue
-      ? pick('文字列のスキャンはここで一時停止しています。', 'String scanning is paused.')
-      : pick('この画面では文字列のスキャンを再開できません。', 'String scanning cannot be resumed from this view.'))
+      ? pick('文字列の走査はここで一時停止しています。', 'String scanning is paused.')
+      : pick('この画面では文字列の走査を再開できません。', 'String scanning cannot be resumed from this view.'))
     : '';
   const lead = rawReasons.length
     ? canonicalStatus
