@@ -1844,24 +1844,32 @@ function ownerGroups(rows) {
   return result;
 }
 
-function cleanOwners(rows, read) {
-  const names = dictionary(), ids = rows.map(row => names.id(read(row)));
-  const clean = transform(names.values.slice(1), 15);
-  return ids.map(id => clean[id - 1] || '');
+// REG-TREE-BACKING-COLUMNS. Both passes consume the same slot and
+// owner facts. Keep the raw double for native validity checks.
+function linkColumns(rows, total = 0, getClass = null) {
+  // Callback flags used to occupy entire u32 words. Preserve coercion
+  // even for non-Boolean inputs such as a vtable value of 2.
+  const flag = value => Number(!!(Number(value) >>> 0));
+  const n = rows.length, names = dictionary(), ids = rows.map(row => names.id(row?.primaryOwner));
+  const labels = transform(names.values.slice(1), 15), clean = ids.map(id => labels[id - 1] || '');
+  const owners = ownerGroups(rows), data = new Uint32Array(2 + 3 * n);
+  const slots = new Float64Array(data.buffer, 8, n);
+  data[0] = total;
+  for (let i = 0; i < n; ++i) {
+    const row = rows[i];
+    if (getClass) row.rec = clean[i] ? getClass(clean[i]) : null;
+    slots[i] = typeof row?.slotIndex === 'number' ? row.slotIndex : NaN;
+    const mask = getClass
+      ? Number(!!row.rec) | (flag(row.isShared) << 1) |
+        (flag(row.vtable) << 2) | (Number(!!row.rec?._lazyCxxClsList) << 3)
+      : Number(!!clean[i]) | (Number(!!row?.isShared) << 1);
+    data[2 + 2 * n + i] = mask | (Math.min(0x0fffffff, owners[i].length) << 4);
+  }
+  return { clean, owners, out: call(data, 14, n, 0, 2, n + 1) };
 }
 
 function references(rows) {
-  const clean = cleanOwners(rows, row => row?.primaryOwner);
-  const data = new Uint32Array(2 + 8 * rows.length);
-  const slots = new Float64Array(data.buffer), owners = ownerGroups(rows);
-  for (let i = 0; i < rows.length; ++i) {
-    const link = rows[i];
-    slots[1 + 4 * i] = typeof link?.slotIndex === 'number' ? link.slotIndex : NaN;
-    data[4 + 8 * i] = Number(!!clean[i]);
-    data[5 + 8 * i] = Number(!!link?.isShared);
-    data[6 + 8 * i] = owners[i].length;
-  }
-  const out = call(data, 14, rows.length, 0, 1, rows.length + 1);
+  const { clean, owners, out } = linkColumns(rows);
   return rows.map((row, i) => {
     const flags = out[1 + i];
     if (!(flags & 4)) return undefined;
@@ -1981,35 +1989,20 @@ function unified() {
     let total = 0;
     function drain() {
       if (!pending.length) return;
-      const input = new Uint32Array(2 + pending.length * 8);
-      input[0] = total;
-      const slots = new Float64Array(input.buffer);
-      const names = cleanOwners(pending, row => row.name), groups = ownerGroups(pending);
-      pending.forEach((entry, i) => {
-        const { slot, shared, vtable } = entry;
-        const rec = entry.rec = names[i] ? getClass(names[i]) : null;
-        slots[1 + i * 4] = typeof slot === 'number' ? slot : NaN;
-        const pos = 2 + 8 * i;
-        input[pos + 2] = Number(!!rec);
-        input[pos + 3] = Number(shared);
-        input[pos + 4] = groups[i].length;
-        input[pos + 5] = Number(vtable);
-        input[pos + 6] = Number(!!rec?._lazyCxxClsList);
-      });
-      const out = call(input, 14, pending.length, 0, 1, pending.length + 1);
+      const { out } = linkColumns(pending, total, getClass);
       total = out[0];
-      pending.forEach(({ va, rec, slot, shared, sharedOwners: owners }, i) => {
+      pending.forEach(({ va, rec, slotIndex, isShared, sharedOwners }, i) => {
         const flags = out[1 + i];
         if (flags & 1) incomplete.add(va);
         if (flags & 2) {
           if (!rec._lazyExtraCxx) rec._lazyExtraCxx = [];
-          rec._lazyExtraCxx.push({ fnVa: va, slotIndex: slot, isShared: shared, sharedOwners: owners });
+          rec._lazyExtraCxx.push({ fnVa: va, slotIndex, isShared, sharedOwners });
         }
       });
       pending.length = 0;
     }
-    links._forEachPrimaryDetailed((va, name, _, slot, shared, owners, vtable) => {
-      pending.push({ va, name, slot, shared, sharedOwners: owners, vtable });
+    links._forEachPrimaryDetailed((va, primaryOwner, _, slotIndex, isShared, sharedOwners, vtable) => {
+      pending.push({ va, primaryOwner, slotIndex, isShared, sharedOwners, vtable });
       if (pending.length === 8192) drain();
     });
     drain();

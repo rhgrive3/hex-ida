@@ -1748,11 +1748,20 @@ struct Backing {
   double slot;
   U owner, shared, owners, vtable, known, flags;
 };
-bool backing(U* p,U words,U n,bool compact=false) {
-  if (words<2 || n>(words-2)/8) return false;
+bool backing(U* p,U words,U n,U mode) {
+  // REG-TREE-BACKING-COLUMNS (tests/wasm-auto-tree.test.mjs). Seven
+  // slots require exactly 23 words. Keep the f64 column aligned even
+  // for odd counts and reject truncated or wrapped lengths before use.
+  if (mode>2 || words<2 || (mode==2 ? words!=2+3ull*n : n>(words-2)/8)) return false;
   auto* rows=reinterpret_cast<Backing*>(p+2);
   for (U i=0;i<n;++i) {
-    auto& r=rows[i];
+    Backing r{};
+    if (mode==2) {
+      __builtin_memcpy(&r.slot,p+2+2*i,sizeof(r.slot));
+      const U mask=p[2+2*n+i];
+      r.owner=mask&1; r.shared=mask&2; r.vtable=mask&4; r.known=mask&8;
+      r.owners=mask>>4;
+    } else r=rows[i];
     const bool valid=r.slot>=0 && __builtin_isfinite(r.slot) && __builtin_floor(r.slot)==r.slot;
     if (r.owner || r.owners) ++p[0];
     r.flags=(!valid || !r.owner || r.shared || r.owners>1) ? 1 : 0;
@@ -1760,8 +1769,10 @@ bool backing(U* p,U words,U n,bool compact=false) {
     if (r.owner || r.owners) r.flags|=4;
     if (valid) r.flags|=8;
     if (!r.owner || r.shared || r.owners>1) r.flags|=16;
+    // The output prefix stays behind both unread columns.
+    if (mode) p[1+i]=r.flags;
+    else rows[i].flags=r.flags;
   }
-  if (compact) for (U i=0;i<n;++i) p[1+i]=rows[i].flags;
   return true;
 }
 
@@ -1889,7 +1900,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 11: ok=caller_owners(ptr,words,n,m); break;
     case 12: ok=rmw(ptr,words,n,m); break;
     case 13: ok=flags<=2 && unify(ptr,words,n,m,flags); break;
-    case 14: ok=flags<=1 && backing(ptr,words,n,flags); break;
+    case 14: ok=backing(ptr,words,n,flags); break;
     case 15: ok=summary(ptr,words,n); break;
     case 16: ok=allow(ptr,words,n); break;
     case 17: ok=hits(ptr,words,n,m,flags); break;

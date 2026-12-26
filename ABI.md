@@ -121,8 +121,25 @@ chunk and explicit JS interfaces.
 - `hex_auto_helper_ids` accepts count bit 31 for sparse results. It returns
   a u32 hit count followed by ordered (local input index, helper ID) u32
   pairs. The input count excluding bit 31 remains 1–8192.
+- `hex_auto_shapes` command 9 combines key joins and scoring within the
+  existing 288n + 16m byte limit. Input is the first 17 doubles per row,
+  m double hit counts, 5n u32 key fields and m u32 edge keys. Only the
+  n full scoring rows are output. Command 10 takes the same four input
+  columns as command 4, returning order, edges, ends and group count at
+  word 4n. Commands 11 and 12 take n u32 end positions and m nine-word
+  site events within the original fold capacity. Output is n complete
+  36-word fold rows followed by m hit counts.
+- Structure 26 mode 2 takes 1–8192 64-byte windows with zero region end
+  and region bits 2, 4 and 16 clear, then up to 65536 ordered u64
+  (start, end, prefix max end) triples. The result matches mode 1,
+  with n u64 ends followed by ceil(n/32) carry words.
 
 ### Automatic map batches
+
+- Tree 14 mode 2 takes 2 + 3n u32 words. The total and one padding word
+  precede n f64 slots and n masks. Bits 0–3 signal owner, shared, vtable
+  and known class. Bits 4–31 hold the saturated owner count. The output
+  is the updated total followed by n flag words, as in mode 1.
 
 - Tree 23 with nonzero flags accepts up to 8192 triples starting with
   each owner's UTF-16 length, followed by a dictionary and owner strings.

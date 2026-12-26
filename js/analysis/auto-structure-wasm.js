@@ -94,19 +94,8 @@ export function sectionPolicies(rows, fileOnly, rttiOnly) {
 export function symbolWindowEnds(sym, first, n) {
   const input = new BigUint64Array(8*n);
   const words = new Uint32Array(input.buffer);
-  const hasRegions = sym.functionRegions.length > 0;
+  const regions = bands(sym.functionRegions);
   const hasTopology = sym.functionTopologyEnds.size > 0;
-  const nRegions=Math.min(n+1,sym.funcs.length-first);
-  let table;
-  if (hasRegions && sym[nativeIndex]) {
-    const data=bands(sym.functionRegions);
-    const query=new Uint32Array(2+10*nRegions+data.length), values=new BigUint64Array(query.buffer);
-    for (let i=0;i<nRegions;++i) values[1+5*i]=sym.funcs[first+i];
-    query.set(data,2+10*nRegions);
-    table=call(query,30,nRegions,sym.functionRegions.length,1,2+10*nRegions);
-  }
-  const regionAt=j=>table && j-first<nRegions ? sym.functionRegions[table[10*(j-first)+10]-1] ?? null : sym._functionRegion(sym.funcs[j]);
-  let region = hasRegions ? regionAt(first) : null;
   for (let i = 0; i < n; ++i) {
     let j = first+i;
     const k = i*8;
@@ -118,15 +107,12 @@ export function symbolWindowEnds(sym, first, n) {
       j=index.bound(sym.funcs,start,true)-1;
     }
     const next = sym.funcs[j+1];
-    const nextRegion = hasRegions && next != null ? regionAt(j+1) : null;
     const cap = hasTopology ? sym.functionTopologyEnds.get(String(start)) : null;
-    let flags = +(j < sym.funcEnds?.length) | (hasRegions ? 2 : 0) | (region ? 4 : 0) |
-      (next != null ? 8 : 0) | (region === nextRegion ? 16 : 0) | (cap != null ? 64 : 0);
+    let flags = +(j < sym.funcEnds?.length) | (next != null ? 8 : 0) | (cap != null ? 64 : 0);
     input[k] = start;
     input[k+1] = next ?? 0n;
     input[k+2] = sym.funcEnds?.[j] ?? 0n;
     input[k+3] = cap ?? 0n;
-    input[k+4] = region?.end ?? 0n;
     // The public getter clones large provenance objects. Only the two
     // loader fields are needed here. Materialized maps and overrides have
     // the same precedence as SymbolIndex.functionEvidence.
@@ -151,10 +137,9 @@ export function symbolWindowEnds(sym, first, n) {
       }
     }
     words[16*i+14] = flags;
-    region = nextRegion;
   }
   // REG-SYMBOL-EXCLUSIVE. Only pages with a carry need expanded BigInts.
-  const output=call(words,26,n,0,1,2*n+Math.ceil(n/32));
+  const output=columns(26,n,regions.length/6,2,[words,regions],data=>data.slice(0,2*n+Math.ceil(n/32)));
   const ends=new BigUint64Array(output.buffer,0,n), high=output.subarray(2*n);
   if (!high.some(Boolean)) return ends;
   return Array.from(ends,(end,i)=>high[i>>>5] & (1<<(i&31)) ? 1n<<64n : end);

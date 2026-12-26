@@ -908,13 +908,19 @@ bool symbolOrder(U* p, U words, U n) {
 // REG-SYMBOL-BOUNDS (wasm-auto-recognition.test.mjs). Only exact function
 // starts are queried. An explicit unknown end suppresses the region-tail
 // estimate, and a loader section must never widen a nearer next start.
+struct Band { V start,end,prefix; };
+U bandAt(const Band* bands,U count,V va,bool ordered=true);
 struct Window {
   V start, next, declared, cap, regionEnd, loaderStart, loaderEnd;
   U flags, reserved;
 };
 static_assert(sizeof(Window) == 64);
-bool symbolBounds(U* p, U words, U n,U extended) {
-  if (!n || n > 8192 || words != 16*n || extended>1) return false;
+bool symbolBounds(U* p, U words, U n, U m, U mode) {
+  if (!n || n>8192 || m>65536 || mode>2 || (mode!=2 && m) || words!=16*n+6*m) return false;
+  auto* windows=reinterpret_cast<Window*>(p);
+  const auto* regions=reinterpret_cast<const Band*>(windows+n);
+  U nextBand=0;
+  V successor=0;
   // REG-SYMBOL-EXCLUSIVE (wasm-auto-recognition.test.mjs). A 16-byte
   // function ending at 2^64 has a valid upper bound. Carry it separately
   // from zero until the full input has been consumed, including runs.
@@ -923,18 +929,32 @@ bool symbolBounds(U* p, U words, U n,U extended) {
     Table = 1, Regions = 2, Inside = 4, Next = 8, Same = 16, Loader = 32, Split = 64,
     Init = 128, Fini = 256, Section = 512, WindowAddresses = 1024, Limit = 2048
   };
+  // REG-WINDOW-REGIONS (wasm-auto-recognition.test.mjs). In mode 2,
+  // a stale Inside bit at 40 in [4,40) must not admit an out-of-band row.
+  const auto invalid=[mode](const Window& w) {
+    return w.flags>4095 || (mode==2 && (w.regionEnd || (w.flags&(Regions|Inside|Same))));
+  };
   for (U i = 0; i < n; ++i) {
     // REG-WINDOW-RUN (wasm-auto-recognition.test.mjs). All starts
     // in [4,4,12] at VA 4 use the second descriptor, just like floor().
-    auto* windows=reinterpret_cast<Window*>(p);
     const U first=i;
     while (i+1<n && windows[i+1].start==windows[i].start) {
-      if (windows[i].flags>4095) return false;
+      if (invalid(windows[i])) return false;
       ++i;
     }
     auto& w = windows[i];
-    const U f = w.flags;
-    if (f > 4095) return false;
+    if (invalid(w)) return false;
+    U f = w.flags;
+    // REG-WINDOW-REGIONS (wasm-auto-recognition.test.mjs). At 4 in
+    // [4,40), the next start 8 belongs to nested [8,16). Compare band
+    // identities, not just containment, so the bound stays 40.
+    if (mode==2 && m) {
+      const U band=first && successor==w.start ? nextBand : bandAt(regions,m,w.start);
+      successor=w.next;
+      nextBand=bandAt(regions,m,successor);
+      f|=Regions | (band ? Inside : 0u) | (band==nextBand ? Same : 0u);
+      w.regionEnd=band ? regions[band-1].end : 0;
+    }
     const auto within = [&](V end) {
       return end > w.start && (!(f & Inside) || !w.regionEnd || end <= w.regionEnd);
     };
@@ -963,7 +983,7 @@ bool symbolBounds(U* p, U words, U n,U extended) {
       if (top) high[j/32]|=1u<<(j%32);
     }
   }
-  if (extended) for (U j=0;j<(n+31)/32;++j) p[2*n+j]=high[j];
+  if (mode) for (U j=0;j<(n+31)/32;++j) p[2*n+j]=high[j];
   return true;
 }
 
@@ -1263,8 +1283,7 @@ bool searchPage(U* p,U words,U n,U upper) {
   return true;
 }
 
-struct Band { V start,end,prefix; };
-U bandAt(const Band* bands,U count,V va,bool ordered=true) {
+U bandAt(const Band* bands,U count,V va,bool ordered) {
   if (!ordered) {
     for (U i=0;i<count;++i)
       if (va>=bands[i].start && (bands[i].prefix || va<bands[i].end)) return i+1;
@@ -1592,7 +1611,7 @@ int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
     case 34: ok=foldEdges(ptr,words,n,m,flags); break;
     case 27: ok=executableRegions(ptr,words,n,m,flags); break;
     case 25: ok=symbolOrder(ptr,words,n); break;
-    case 26: ok=symbolBounds(ptr,words,n,flags); break;
+    case 26: ok=symbolBounds(ptr,words,n,m,flags); break;
     case 22: ok=constSections(ptr,words,n); break;
     case 23: ok=unshown(ptr,words,n,m,flags); break;
     case 21: ok=seeds(ptr,words,n); break;

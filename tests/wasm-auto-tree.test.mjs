@@ -1175,3 +1175,49 @@ test('REG-TREE-META-SPARSE: preserve accepted labels and row boundaries across e
   assert.deepEqual([...autoTree.evidenceLists(rows)], [[base, ['shop']], [base + 1n, ['a', 'b', 'c']], [base + 2n, []]]);
   assert.deepEqual([...autoTree.evidenceLists(rows, false, true)], [[base, ['shop']], [base + 1n, ['a', 'b', 'c']]]);
 });
+
+test('REG-TREE-BACKING-COLUMNS: retain independent slot, owner, sharing and vtable flags with an odd column length', () => {
+  const ex = getHexEngineExports(), n = 7, bytes = 8 + 12 * n;
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    data.set([4, 0]);
+    new Float64Array(ex.memory.buffer, ptr + 8, n).set([0, 1, 2.5, -1, NaN, Infinity, 2 ** 53]);
+    data.set([9, 3, 32, 13, 0, 9, 25], 2 + 2 * n);
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 14, n, 0, 2), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 14, 0xffffffff, 0, 2), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 14, n, 0, 3), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 14, n, 0, 2), 0);
+    assert.deepEqual([...data.slice(0, n + 1)], [10, 12, 31, 21, 7, 17, 5, 12]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-BACKING-COLUMNS: preserve counts and shared references across backing pages', () => {
+  const links = new Map(Array.from({ length: 8193 }, (_, i) =>
+    [base + BigInt(i), { primaryOwner: 'A', slotIndex: i, sharedOwners: [] }]));
+  links.get(base + 8191n).slotIndex = 0.25;
+  links.get(base + 8192n).sharedOwners = ['B', 'A'];
+  links._forEachPrimaryDetailed = visit => {
+    for (const [va, link] of links) visit(va, link.primaryOwner, 0n, link.slotIndex, false, link.sharedOwners, false);
+  };
+  const input = { cxxRtti: { byFunction: links } };
+  const actual = normalizeUnifiedMetadata({ ...input, ...wasm });
+  assert.equal(actual.methodsByFn.size, 8193);
+  assert.equal(actual.methodsByFn._hasCompleteOwnerAndSlot(base + 8190n), true);
+  assert.equal(actual.methodsByFn._hasCompleteOwnerAndSlot(base + 8191n), false);
+  assert.equal(actual.methodsByFn._hasCompleteOwnerAndSlot(base + 8192n), false);
+  const refs = actual.methodsByFn._readAuto([base, base + 8191n, base + 8192n], autoTree.unified().references);
+  assert.deepEqual(refs.map(x => [x.slotIndex, x.isShared, x.sharedOwners]),
+    [[0, false, []], [null, false, []], [8192, true, ['A', 'B']]]);
+});
+
+test('REG-TREE-BACKING-COLUMNS: callback flags retain u32 conversion before packing', () => {
+  const rec = { _lazyCxxClsList: [] };
+  const links = { _forEachPrimaryDetailed(visit) {
+    visit(base, 'A', 0n, 8, 2, [], 2);
+    visit(base + 1n, 'A', 0n, 9, 0.25, [], 0x100000000);
+  } };
+  const result = autoTree.unified().backing(links, () => rec);
+  assert.deepEqual(result, { total: 2, incomplete: new Set([base]) });
+  assert.deepEqual(rec._lazyExtraCxx, [{ fnVa: base, slotIndex: 8, isShared: 2, sharedOwners: [] }]);
+});

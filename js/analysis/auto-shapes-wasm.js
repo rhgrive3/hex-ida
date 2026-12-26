@@ -11,14 +11,14 @@ const goalMasks = new Map([['hp',1],['stamina',1],['cooldown',2],['money',4],['s
 const fields = ['size','decreases','increases','clamped','crossObject','scaled',
   'decreaseCrossObject','decreaseAmountFromCall','amountFromCall','amountFromImm',
   'usedAsAmount','usedScaled','usedCross','objectSpan','events','inBigObject'];
-function send(data, cmd, n, m) {
+function send(data, cmd, n, m, input = data.byteLength, output = data.byteLength, start = 0) {
   const size = data.byteLength;
   requireAutoBatch('auto_shapes','hex_auto_shapes',size,(run,buffer,ptr) => {
     const bytes = new Uint8Array(buffer,ptr,size);
     const source = new Uint8Array(data.buffer,data.byteOffset,size);
-    bytes.set(source);
+    bytes.set(source.subarray(0,input));
     if (run(ptr,size,cmd,n,m) !== 0) return null;
-    source.set(bytes);
+    source.set(bytes.subarray(start,start+output),start);
     return true;
   });
 }
@@ -66,9 +66,9 @@ function groupEvents(scan, out) {
 }
 function reduce(scan, out, amount, ids, peers, plan, sites) {
   const n = ids.length;
-  send(plan,4,n,Number(amount));
-  const order = plan.subarray(4*n,5*n), edges = plan.subarray(7*n,8*n);
-  const ends = plan.subarray(8*n,9*n), groups = plan[9*n];
+  send(plan,10,n,Number(amount),16*n,4*(3*n+1),16*n);
+  const order = plan.subarray(4*n,5*n), edges = plan.subarray(5*n,6*n);
+  const ends = plan.subarray(6*n,7*n), groups = plan[7*n];
   const offsets = new Int32Array(plan.buffer,amount ? n*12 : n*4,n);
   const peerOffsets = new Int32Array(plan.buffer,amount ? n*4 : n*12,n);
   const rows = [];
@@ -78,9 +78,9 @@ function reduce(scan, out, amount, ids, peers, plan, sites) {
     const end = ends[start+count-1], m = end-begin;
     const first = count*W;
     const data = new Uint32Array(first + 9*m);
-    for (let k = 0; k < count; ++k) data[k*W] = ends[start+k]-begin;
+    for (let k = 0; k < count; ++k) data[k] = ends[start+k]-begin;
     for (let j = begin; j < end; ++j) {
-      const i = order[j], at = first + 9*(j-begin);
+      const i = order[j], at = count + 9*(j-begin);
       data[at] = scan.flags[i];
       data[at+1] = scan.amtKind[i];
       data[at+2] = amount ? scan.amtSize?.[i] : scan.size[i];
@@ -90,7 +90,7 @@ function reduce(scan, out, amount, ids, peers, plan, sites) {
       data[at+7] = i;
       data[at+8] = sites[2*i+1];
     }
-    send(data,amount ? 6 : 5,count,m);
+    send(data,amount ? 12 : 11,count,m,4*(count+9*m),4*(first+m));
     for (let k = 0; k < count; ++k) {
       const at = k*W;
       if (!data[at+15]) continue;
@@ -102,7 +102,7 @@ function reduce(scan, out, amount, ids, peers, plan, sites) {
       };
       for (const [i,name] of fields.entries()) entry[name] = data[at+1+i];
       for (let j = lo; j < ends[start+k]; ++j) {
-        const hits = data[first+9*(j-begin)+6];
+        const hits = data[first+j-begin];
         if (!hits) continue;
         const i = order[j];
         (amount ? entry.usedAgainst : entry.amountFrom).set((peers[i] ?? 'unknown') + ':' + peerOffsets[i],hits);
@@ -153,13 +153,14 @@ export function autoShapeIndex(map) {
   };
   let m = 0;
   for (const e of rows) m += e.usedAgainst?.size || 0;
-  const plan = new Uint32Array(9*n+2*m);
+  // REG-SHAPE-FUSED. Input, join scratch and full results share one allocation.
   const d = new Float64Array(n*W+2*m);
+  const plan = new Uint32Array(d.buffer,8*(17*n+m),5*n+m);
   let j = 0;
   for (const [i,e] of rows.entries()) {
     for (const [key,hits] of e.usedAgainst || []) {
       plan[5*n+j] = token(keys,'target:'+key);
-      d[n*W+2*j+1] = hits;
+      d[17*n+j] = hits;
       ++j;
     }
     const pair = (e.identity ?? 'unknown')+':'+e.offset;
@@ -167,15 +168,9 @@ export function autoShapeIndex(map) {
       +e.key.startsWith('target:'),token(offsets,e.offset)],5*i);
     d.set([Number(e.offset),e.size,Number(!!e.identityKnown),e.decreases,e.increases,e.clamped,e.crossObject,
       e.decreaseCrossObject ?? e.crossObject,e.decreaseAmountFromCall ?? e.amountFromCall,
-      e.usedAsAmount,e.usedScaled,e.usedCross,e.inBigObject,e.events,0,j],i*W);
+      e.usedAsAmount,e.usedScaled,e.usedCross,e.inBigObject,e.events,0,j],17*i);
   }
-  send(plan,7,n,m);
-  for (let i=0;i<n;++i) {
-    d[i*W+14] = plan[5*i];
-    d[i*W+16] = plan[5*i+1];
-  }
-  for (let i=0;i<m;++i) d[n*W+2*i] = plan[5*n+i];
-  send(d,8,n,m);
+  send(d,9,n,m,plan.byteOffset+plan.byteLength,8*W*n);
   for (const [i,e] of rows.entries()) {
     const at = i*W;
     const roles = {role:roleName[d[at+19]],resource:d[at+20],damage:d[at+21]};
