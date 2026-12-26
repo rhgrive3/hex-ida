@@ -1,21 +1,21 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T21:21:41.000Z",
-  "baseCommit": "bf4c6a0d2bc3",
+  "generatedAt": "2026-12-26T22:59:15.000Z",
+  "baseCommit": "a81484118491",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "0ac6df3d20ece762a68276426352b4c83ff56db408fd0ba3e29299ce28921738",
+    "sourceFingerprint": "59a0b8d575e12ef2963de541dcc99b1e33c278c333cbc75c186348f6a1799748",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "614c9d26f6252db43ff17cce09e4992e2ac07354",
-      "js/core/hex-engine-wasm.js": "1fd417803eee2f9ce964f51996bde6d7a9d876cb",
-      "userscript/hex.user.template.js": "8dd5b864c5d51cf61e7a4302c9d46a434af995d3",
-      "userscript/release-version.json": "60f0e5089de00f86fff208a12ae835b335281981"
+      "wasm/hex_engine.wasm": "2446ce1479e9d40f5461f61cb9b5b2af6c9138c1",
+      "js/core/hex-engine-wasm.js": "a90af5024f86a33301a6a4a6990f7e5735b72b6e",
+      "userscript/hex.user.template.js": "336378e7b1ba33817f3773102868a9f9e9e8d67b",
+      "userscript/release-version.json": "0c24bbc0312026baeaccdc6f9d9df313b9b0a69f"
     }
   },
   "summary": {
     "totalFiles": 1274,
-    "totalLines": 626426,
-    "totalFunctions": 16625,
+    "totalLines": 626517,
+    "totalFunctions": 16624,
     "totalClasses": 320,
     "totalConstants": 7833,
     "totalExports": 7618,
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 116,
-        "lines": 100955,
-        "functions": 2301,
+        "lines": 101046,
+        "functions": 2300,
         "classes": 25
       },
       "agent": {
@@ -371,7 +371,7 @@
       "path": "js/address-provenance.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 275,
+      "lines": 402,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -44299,7 +44299,7 @@
       "path": "js/scan-core.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1513,
+      "lines": 1507,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -60607,7 +60607,7 @@
       "path": "js/words.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1170,
+      "lines": 1175,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -60663,14 +60663,13 @@
       "path": "js/worker-fixes.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1538,
+      "lines": 1511,
       "dependencies": [],
       "functions": [
         "__resolveActiveGuessEpoch",
         "__asciiLower",
         "__allAscii",
         "runSearchHardened",
-        "__clearPages",
         "__controlBoundary",
         "__writesLowReg",
         "canonicalAddress",
@@ -60714,7 +60713,7 @@
       "path": "js/worker-legacy.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 4201,
+      "lines": 4191,
       "dependencies": [],
       "functions": [
         "requestKey",
@@ -60904,7 +60903,7 @@
       "path": "js/worker-loop-unconditional-fix.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 253,
+      "lines": 255,
       "dependencies": [],
       "functions": [
         "__backwardLoopEntryKills"
