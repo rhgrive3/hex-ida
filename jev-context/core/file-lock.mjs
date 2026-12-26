@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 
 export const DEFAULT_STALE_LOCK_MS = 30_000;
 const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
@@ -9,7 +11,7 @@ function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return Boolean(error && error.code === "EPERM");
+    return error?.code !== "ESRCH";
   }
 }
 
@@ -70,5 +72,64 @@ export function releaseLock(lockPath, fd) {
     fs.unlinkSync(lockPath);
   } catch {
     /* ignore */
+  }
+}
+
+// #10194 CLI-R2-007 (tests/audit-track-r2-06-jev-context.test.mjs):
+// a writer can exit between reading and replacing metrics.json. Publish
+// the PID and a unique owner name together by renaming a nonempty directory.
+// A delayed reaper can only unlink that exact name. Even if the directory
+// was replaced, rmdir cannot remove a new owner's nonempty directory.
+export function releaseProcessLock(lockPath, owner) {
+  try {
+    fs.unlinkSync(path.join(lockPath, owner));
+    fs.rmdirSync(lockPath);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error?.code)) throw error;
+  }
+}
+
+function retireExitedWriter(lockPath) {
+  try {
+    const names = fs.readdirSync(lockPath);
+    if (!names.length) {
+      // Release may have stopped immediately after unlinking the marker.
+      fs.rmdirSync(lockPath);
+      return;
+    }
+    const match = names.length === 1 && /^([1-9]\d*)-[0-9a-f-]{36}$/.exec(names[0]);
+    if (match && Number(match[1]) <= 0x7fffffff && !isProcessAlive(Number(match[1]))) {
+      releaseProcessLock(lockPath, names[0]);
+    }
+  } catch (error) {
+    // A legacy regular file, an unknown marker or an inaccessible owner
+    // conveys no authority to delete it.
+    if (!["ENOTDIR", "ENOENT", "ENOTEMPTY", "EEXIST"].includes(error?.code)) throw error;
+  }
+}
+
+export function acquireProcessLock(lockPath, timeoutMs) {
+  const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0);
+  const owner = `${process.pid}-${randomUUID()}`;
+  const staging = fs.mkdtempSync(lockPath + ".");
+  let acquired = false;
+  try {
+    const fd = acquireLock(path.join(staging, owner), { timeoutMs:0 });
+    if (fd == null) return null;
+    fs.closeSync(fd);
+    while (true) {
+      try {
+        fs.renameSync(staging, lockPath);
+        acquired = true;
+        return owner;
+      } catch (error) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM", "ENOTDIR"].includes(error?.code)) throw error;
+      }
+      retireExitedWriter(lockPath);
+      if (Date.now() >= deadline) return null;
+      Atomics.wait(LOCK_SLEEP, 0, 0, Math.min(10, Math.max(1, deadline - Date.now())));
+    }
+  } finally {
+    if (!acquired) fs.rmSync(staging, { force:true, recursive:true });
   }
 }

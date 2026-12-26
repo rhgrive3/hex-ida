@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { acquireLock, releaseLock } from "./file-lock.mjs";
+import { acquireProcessLock, releaseProcessLock } from "./file-lock.mjs";
 
 /**
  * Metrics — counts and token deltas only.
@@ -139,7 +139,7 @@ export function createMetrics(options = {}) {
       // two writers saving 200 increments must total 400. Protect the
       // read/merge as well as rename and retain unsaved deltas on timeout.
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      lock = acquireLock(lockPath, { timeoutMs:maxWaitMs });
+      lock = acquireProcessLock(lockPath, maxWaitMs);
       if (lock == null) return { saved:false };
       if (!resetPending) {
         const disk = readFromDisk();
@@ -160,7 +160,13 @@ export function createMetrics(options = {}) {
     } catch {
       return { saved: false };
     } finally {
-      releaseLock(lockPath, lock);
+      if (lock) {
+        try { releaseProcessLock(lockPath, lock); }
+        catch (error) {
+          // The publication may have committed. Never double-apply its delta.
+          process.stderr.write(`[jev-prune] metrics lock release failed (${error?.code || "unknown"})\n`);
+        }
+      }
     }
   }
 

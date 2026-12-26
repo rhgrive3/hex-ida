@@ -895,3 +895,59 @@ test("#10194 CLI-R2-007: metrics retain deltas when a live writer or a failed PI
   assert.equal(m.save().saved, true);
   assert.equal(createMetrics({ path:file }).snapshot().cacheHits, 7);
 });
+
+test("#10194 CLI-R2-007: metrics save and CLI reset recover after a writer exits in its critical section", t => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const file = path.join(dir, "metrics.json");
+  const m = createMetrics({ path:file, lockTimeoutMs:50 });
+  m.record({ cacheHits:3 });
+  assert.equal(m.save().saved, true);
+  const url = new URL("../jev-context/core/metrics.mjs", import.meta.url);
+  const code = `
+    import fs from "node:fs";
+    import { createMetrics } from ${JSON.stringify(url.href)};
+    const file = process.argv[1];
+    const writer = createMetrics({ path:file });
+    writer.record({ cacheHits:100 });
+    const read = fs.readFileSync;
+    fs.readFileSync = (path, ...args) => {
+      if (path === file) process.exit(75);
+      return read(path, ...args);
+    };
+    writer.save();`;
+  const interrupt = () => assert.throws(
+    () => execFileSync(process.execPath, ["--input-type=module", "-e", code, file], { stdio:"pipe" }),
+    { status:75 },
+  );
+  interrupt();
+  m.record({ cacheHits:4 });
+  assert.equal(m.save().saved, true);
+  assert.equal(createMetrics({ path:file }).snapshot().cacheHits, 7);
+  interrupt();
+  const output = execFileSync(process.execPath, [path.join(JEV_ROOT, "bin", "jev-prune.mjs"), "metrics", "reset"], {
+    env:{ ...process.env, JEV_PRUNING_HOME:dir, JEV_PRUNING_METRICS_PATH:file },
+    stdio:"pipe", encoding:"utf8",
+  });
+  assert.match(output, /metrics reset/);
+  assert.equal(createMetrics({ path:file }).snapshot().cacheHits, 0);
+  assert.deepEqual(fs.readdirSync(dir), ["metrics.json"]);
+});
+
+test("#10194 CLI-R2-007: a delayed lock release cannot remove a replacement writer", async t => {
+  const { acquireProcessLock, releaseProcessLock } = await import("../jev-context/core/file-lock.mjs");
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const lock = path.join(dir, "metrics.json.lock");
+  const old = acquireProcessLock(lock, 0);
+  assert.ok(old);
+  releaseProcessLock(lock, old);
+  const replacement = acquireProcessLock(lock, 0);
+  assert.ok(replacement);
+  assert.notEqual(old, replacement);
+  releaseProcessLock(lock, old);
+  assert.deepEqual(fs.readdirSync(lock), [replacement]);
+  assert.equal(acquireProcessLock(lock, 10), null);
+  releaseProcessLock(lock, replacement);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
