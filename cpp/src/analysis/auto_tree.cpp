@@ -979,6 +979,12 @@ bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
       if (vm.search(patterns[group][k],text).start!=none) hits|=1u<<k;
     return hits;
   };
+  // REG-TREE-CARD-SPANS. Many methods carry identical evidence.
+  // Remember only validated spans in the immutable text column. The
+  // same words split across strings and APIs gain a different space,
+  // so compare the three list lengths as well as every UTF-16 unit.
+  struct Match { U row, first, length; bool infer; };
+  Match recent[256]={};
   U pos=dictionary;
   for (U i=0;i<n;++i) {
     auto* row=p+6*i;
@@ -989,6 +995,22 @@ bool semantic_masks(U* p,U words,U n,U dictionary,U units) {
       if (pos>=units || data[pos]>units-pos-1) return false;
       lengths[k>=direct]+=data[pos]+1;
       pos+=data[pos]+1;
+    }
+    if (total) {
+      const bool infer=row[3]==none;
+      U hash=direct;
+      for (U k=offset;k<pos;++k) hash=hash*31+data[k];
+      auto& hit=recent[hash&255];
+      if (hit.length && hit.infer==infer && eq({data+offset,pos-offset},{data+hit.first,hit.length})) {
+        const U* prior=p+6*hit.row;
+        if (prior[0]==row[0] && prior[1]==row[1] && prior[2]==row[2]) {
+          if (infer) row[3]=prior[3];
+          row[4]=prior[4];
+          row[5]=prior[5];
+          continue;
+        }
+      }
+      hit={i,offset,pos-offset,infer};
     }
     Memory scratch=mem;
     Writer own{scratch.take<C>(lengths[0])}, siblings{scratch.take<C>(lengths[1])};
@@ -1030,15 +1052,16 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   // and a full subject mask (bit 31 remains a valid dictionary match).
   const bool compact=units>>31;
   const bool shared=(units>>30)==3;
+  const bool spans=(units>>29)==7;
   if (!compact && units>>30) return false;
-  units&=0x3fffffff;
-  const U width=shared?4:compact?5:16;
+  units&=spans?0x1fffffff:0x3fffffff;
+  const U width=spans?2:shared?4:compact?5:16;
   if (!n || n>1024 || words<4+width*n || !count || count>words-4-width*n) return false;
   const U head=4+width*n+count;
   if (units>2*(words-head)) return false;
   const U* data=p+4+width*n;
   const U dictionary=data[0];
-  if (!dictionary || dictionary>units || dictionary>240000) return false;
+  if ((!dictionary && (!spans || units)) || dictionary>units || dictionary>240000) return false;
   const auto* text=reinterpret_cast<const C*>(p+head);
   // Results can extend past a compact input (many identical rows).
   // Keep live evidence and proof arrays beyond the largest result.
@@ -1052,7 +1075,25 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   if (!rows || !totals || !masks) return false;
   for (U i=0;i<n;++i) {
     const U* r=p+4+width*i;
-    if (compact) {
+    if (spans) {
+      // REG-TREE-CARD-SPANS (tests/wasm-auto-tree.test.mjs). A plain
+      // owner needs no list. A list at offset 2 would borrow the
+      // dictionary length as its owner, so require both prefix words
+      // after data[0] before looking behind the span.
+      const U lists=r[1]>>24;
+      if (lists>1 || (lists && (r[0]<3 || r[0]>count))) return false;
+      const U owner=lists?data[r[0]-2]:r[0], sizes=lists?data[r[0]-1]:0;
+      if (sizes>>24 || (lists && !sizes)) return false;
+      // evidence_rows resets both counts before appending. The 24
+      // unused sibling/type slots need no initialization.
+      auto& e=rows[i];
+      e.start=lists?r[0]:0;
+      e.owner=owner;
+      e.hints=sizes&255;
+      e.strings=(sizes>>8)&255;
+      e.apis=sizes>>16;
+      e.pool=0;
+    } else if (compact) {
       const U sizes=r[2];
       if (r[3]>>24 || (shared && sizes>>24)) return false;
       rows[i]={r[0],r[1],sizes&255,(sizes>>8)&255,(sizes>>16)&255,sizes>>24,0,0,{},{}};
@@ -1065,7 +1106,7 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
   if (dictionary>cap) return false;
   for (U i=0;i<dictionary;++i) packed[i]=text[i];
   U used=dictionary;
-  for (U i=0;i<n;++i) {
+  for (U i=0;dictionary && i<n;++i) {
     const auto& e=rows[i];
     const U* r=p+4+width*i;
     U* mask=masks+6*i;
@@ -1084,16 +1125,26 @@ bool semantic_cards(U* p,U words,U n,U count,U units) {
       for (U k=0;k<len;++k) packed[used++]=text[start+k];
     }
   }
-  if (!semantic_masks(masks,6*n+mem.left/4,n,dictionary,used)) return false;
+  if (dictionary && !semantic_masks(masks,6*n+mem.left/4,n,dictionary,used)) return false;
 
   for (U j=0;j<4;++j) totals[j]=p[j];
   auto* proofs=reinterpret_cast<Proof*>(totals+4);
+  U blank[6]={};
   for (U i=0;i<n;++i) {
     const U* r=p+4+width*i;
     const auto& e=rows[i];
     const U* mask=masks+6*i;
+    if (!dictionary) {
+      // REG-TREE-CARD-SPANS. A page without text skips the matcher,
+      // but shared owner subjects still matter. As in semantic_masks,
+      // the sentinel with no direct text resolves to an empty mask.
+      if (e.strings || e.apis || e.siblings) return false;
+      const U subject=e.owner?data[e.owner-2]:none;
+      blank[3]=subject==none?0:subject;
+      mask=blank;
+    }
     if (compact) {
-      const U f=r[3];
+      const U f=spans?(r[1]&0xffffff):r[3];
       proofs[i]={e.owner,f&255,(f>>8)&255,(f>>16)&1,e.strings,e.apis,e.types,(f>>17)&1,
                  (f>>18)&1,(f>>19)&1,(f>>20)&3,e.siblings,mask[5],mask[4],mask[3],(f>>22)&1,
                  0,0,0,0,e.start,0,0,f>>23};

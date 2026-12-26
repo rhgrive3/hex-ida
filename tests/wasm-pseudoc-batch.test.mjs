@@ -545,3 +545,41 @@ test('REG-IDA-DISPLAY: masked braces, typed locals, source origins, legacy and l
   assert.equal(plan(source,-1),null);
   assert.equal(plan(source,0,true),null);
 });
+
+test('REG-IDA-DISPLAY-SOURCES: resident folded addresses stay ordered and survive a later decompile',async()=>{
+  const {wasmDecompileArm64Function}=await import('../js/core/hex-engine-bridge.js');
+  const {getHexEngineExports}=await import('../js/core/hex-engine-wasm.js');
+  const args={baseAddr:0x100000000n,words:Uint32Array.of(0xb8615800,0xb861d802,0x0b020000,0xd65f03c0),
+    funcName:'mixed_ext_idx',autoWasm:true};
+  const result=wasmDecompileArm64Function(args);
+  assert.equal(result?.emitterId,1);
+  const ex=getHexEngineExports(), count=ex.hex_engine_decompile_get_linemap_count();
+  const n=result.lines.length, bytes=16+12*n+16*count;
+  assert.ok(count>0);
+  const expected=Array.from({length:n},()=>new Set());
+  const raw=new DataView(ex.memory.buffer,ex.hex_engine_decompile_get_linemap_ptr(),16*count);
+  for(let i=0;i<count;++i)
+    expected[raw.getUint32(16*i,true)-1].add(raw.getBigUint64(16*i+8,true));
+  const ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words=new Uint32Array(ex.memory.buffer,ptr,bytes/4);
+    const run=(size,length=0xffffffff)=>{
+      words.set([0,0,4]);
+      return ex.hex_ida_cleanup(ptr,size,n,length,24);
+    };
+    assert.equal(run(bytes-1),-1);
+    assert.equal(run(bytes,0),-1);
+    assert.equal(run(bytes),n);
+    const addresses=new BigUint64Array(ex.memory.buffer,ptr+4*((4+3*n)&~1),words[2+3*n]);
+    let start=0;
+    for(let i=0;i<n;++i){
+      const end=words[3+2*n+i], values=[...expected[i]];
+      assert.deepEqual(Array.from(addresses.subarray(start,end)),values);
+      if (((words[3+2*i]>>>9)&3)===2) assert.deepEqual(result.lines[i].source.addresses,values);
+      start=end;
+    }
+  } finally {ex.hex_engine_scratch_reset();}
+  const saved=structuredClone(result.sourceMap);
+  assert.ok(wasmDecompileArm64Function({...args,words:Uint32Array.of(0x91000400,0xd65f03c0)}));
+  assert.deepEqual(result.sourceMap,saved);
+});

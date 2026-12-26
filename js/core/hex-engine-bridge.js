@@ -8744,25 +8744,9 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
 
     const mem = ex.memory.buffer;
     const rawPseudocode = textDecoder.decode(new Uint8Array(mem, textPtr, textLen));
-    const extractedLm = [];
-    const getLP = typeof ex.hex_engine_decompile_get_linemap_ptr === 'function'
-      ? ex.hex_engine_decompile_get_linemap_ptr
-      : ex.hex_decomp_get_linemap_ptr;
-    const getLC = typeof ex.hex_engine_decompile_get_linemap_count === 'function'
-      ? ex.hex_engine_decompile_get_linemap_count
-      : ex.hex_decomp_get_linemap_count;
-    if (typeof getLP === 'function' && typeof getLC === 'function') {
-      const lmPtr = getLP();
-      const lmCount = getLC();
-      if (lmPtr && lmCount > 0) {
-        const dv = new DataView(mem);
-        for (let i = 0; i < lmCount; i += 1) {
-          const off = lmPtr + i * SIZEOF_HEX_LINEMAP_ENTRY;
-          extractedLm.push({ lineNo: dv.getUint32(off, true), address: dv.getBigUint64(off + 8, true) });
-        }
-      }
-    }
-
+    const readMap=()=>readDecompileLinemap(ex.memory.buffer,
+      (ex.hex_engine_decompile_get_linemap_ptr ?? ex.hex_decomp_get_linemap_ptr)?.(),
+      (ex.hex_engine_decompile_get_linemap_count ?? ex.hex_decomp_get_linemap_count)?.());
     const rawHadUnknownArgs = rawPseudocode.includes('/* arguments unknown */');
     const wasmEmitterId = typeof ex.hex_engine_decompile_get_emitter_id === 'function'
       ? Number(ex.hex_engine_decompile_get_emitter_id())
@@ -8770,19 +8754,25 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
     const wasmEmitterKind = typeof ex.hex_engine_decompile_get_emitter_kind === 'function'
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
+    // Legacy postprocessing can re-enter the emitter while inlining a helper.
+    const legacyMap=wasmEmitterId===1 ? null : readMap();
     const post = postprocessWasmGeneralC(rawPseudocode, { autoWasm, baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
     // REG-IDA-DISPLAY. IR v2 returns the untouched emitter text. Capture
     // its plan before any external symbol or byte reader can reenter the
     // decompiler and invalidate that text. Edited output uses one upload.
-    const resident=post.bypassedForIrV2 && !displayGlobals && !rawPseudocode.includes('unk_');
+    const resident=post.bypassedForIrV2;
     const originalPlan=resident ? decompileDisplayPlan(ex,post,post.lines,rawLossFlags,rawHadUnknownArgs,true,autoWasm) : null;
     if (resident && !originalPlan) return noteFallback('decompile','invalid_display_plan');
+    const packed=!!(originalPlan?.[2]&4), rawCount=post.lines?.length;
+    const ends=packed ? originalPlan.subarray(3+2*rawCount,3+3*rawCount) : null;
+    const addresses=packed ? new BigUint64Array(originalPlan.buffer,((4+3*rawCount)&~1)*4) : null;
+    const previous=packed ? null : legacyMap ?? readMap();
     // REG-GLOBAL-DISPLAY-REGISTER-INPUT: Swift passes self in X20 and outlined
     // code reads its caller's registers. `f(uint64_t a1, uint64_t* in_x20)` says
     // so to a reader; the JS text for the same code (corpus v1 #774) was only
     // `__hex_unresolved_external_branch();`. Other callers still need a signature
     // that the function's callers match.
-    if (globalDataDisplay !== true && post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
+    if (globalDataDisplay !== true && resident && (packed ? originalPlan[2]&8 : irV2SignatureLeaksCalleeSavedInputs(post.text))) return noteFallback('decompile', 'ir_v2_callee_saved_input');
     let linkedStorageTypeUnproven = false;
     if (displayGlobals && post.bypassedForIrV2) {
       const guard = rewriteIrV2StackGuardGotLoads(post.text, fileBytes);
@@ -8799,18 +8789,15 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       return noteFallback('decompile', 'unsupported_objc_name');
     }
 
-    const rawLinemap = new Map();
-    const bodyThreshold = post.rawBodyStartLine >= 0 ? post.rawBodyStartLine : (post.rawSigLine >= 0 ? (post.rawSigLine + 2) : Infinity);
-    for (let i = 0; i < extractedLm.length; i += 1) {
-      const rawLineNo = extractedLm[i].lineNo;
-      const lineNo = rawLineNo + post.addedLines + (rawLineNo > bodyThreshold ? (post.bodyAddedLines || 0) : 0);
-      const address = extractedLm[i].address;
-      let set = rawLinemap.get(lineNo);
-      if (!set) {
-        set = new Set();
-        rawLinemap.set(lineNo, set);
+    const rawLinemap = previous && new Map();
+    if (previous) {
+      const threshold = post.rawBodyStartLine >= 0 ? post.rawBodyStartLine : post.rawSigLine >= 0 ? post.rawSigLine + 2 : Infinity;
+      for (const [raw,set] of previous) {
+        const line=raw+post.addedLines+(raw>threshold ? post.bodyAddedLines||0 : 0);
+        const old=rawLinemap.get(line);
+        if (old) for (const addr of set) old.add(addr);
+        else rawLinemap.set(line,set);
       }
-      set.add(address);
     }
 
     const rawLines = post.lines || pseudocode.split('\n');
@@ -8844,7 +8831,13 @@ export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr =
       const kind=kinds[flags&7], text=rawLines[idx];
       if (!kind || prefix>text.length) return noteFallback('decompile','invalid_display_row');
       const trimmed=text.slice(prefix), indent=trimmed.length ? Math.floor(prefix/4) : 0;
-      const mappedSet=rawLinemap.get(idx+1);
+      // IR v2 edits only shift the prelude. Keep the packed map even
+      // when an overlay required reclassification of the edited text.
+      const raw=idx-post.addedLines;
+      const mappedSet=packed
+        ? (raw>=0 && raw<rawCount && ends[raw]>(ends[raw-1]??0)
+          ? addresses.subarray(ends[raw-1]??0,ends[raw]) : null)
+        : rawLinemap.get(idx+1);
       const origin=(flags>>>9)&3, first=(flags>>>11)&3;
       const lineAddresses=origin===1 ? [baseAddrBig] : origin===2 && mappedSet ? Array.from(mappedSet) : [];
       const firstAddr=first===1 ? baseAddrBig : first===2 ? (mappedSet?.values().next().value ?? null) : null;
@@ -8960,7 +8953,9 @@ function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident,aut
   if (typeof ex.hex_ida_cleanup!=='function' || isRetiredEngine(ex)) return null;
   const n=lines.length, prefix=12+8*n;
   const text=resident ? '' : post.text;
-  const size=Math.min(8388608,prefix+3*text.length);
+  const count=resident ? ex.hex_engine_decompile_get_linemap_count?.() ?? 0 : 0;
+  const size=resident ? 16+12*n+16*count : Math.min(8388608,prefix+3*text.length);
+  if (size>8388608 || count<0 || count>32768) return null;
   if (!n || prefix+text.length>size || !resetScratchSafe(ex,domain)) return null;
   let result=null;
   try {
@@ -8969,7 +8964,7 @@ function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident,aut
     const buffer=ex.memory.buffer, plan=new Uint32Array(buffer,ptr,prefix/4);
     plan[0]=Math.max(0,post.outerSigLine || 0);
     plan[1]=rawLossFlags;
-    plan[2]=Number(hadUnknown) | (post.hasUnprovenCallArgs===true ? 2 : 0);
+    plan[2]=Number(hadUnknown) | (post.hasUnprovenCallArgs===true ? 2 : 0) | (resident ? 4 : 0);
     let length=0xffffffff;
     if (!resident) {
       const encoded=textEncoder.encodeInto(text,new Uint8Array(buffer,ptr+prefix,size-prefix));
@@ -8977,7 +8972,15 @@ function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident,aut
       length=encoded.written;
     }
     const used=ex.hex_ida_cleanup(ptr,size,n,length,24);
-    if (used===n) result=plan.slice();
+    if (used===n && resident) {
+      const ends=new Uint32Array(buffer,ptr+prefix,n);
+      let last=0;
+      for (const end of ends) {
+        if (end<last || end>count) return null;
+        last=end;
+      }
+      result=new Uint32Array(buffer,ptr,((4+3*n)&~1)+2*last).slice();
+    } else if (used===n) result=plan.slice();
     else if (!autoWasm && used===-1) {
       // Distinguish an older engine from a rejected source packet. An
       // empty single line always fits in the first 20 bytes of the lease.

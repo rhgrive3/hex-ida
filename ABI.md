@@ -124,6 +124,19 @@ with `AUTO_WASM_REQUIRED`.
   each padded to a u32 boundary. The count argument is the dictionary
   size. Lengths are overwritten with format flags. Header words 0–14
   have the same counts and first occurrence indices as command 2.
+- `hex_auto_fusion` command 28 groups up to 65,536 sites in a buffer of
+  `52+14*n` eight-byte slots. Each of the last n triples contains a raw
+  u64 function key, a raw u64 site key and f64 flags (bit 0 for no function,
+  bits 1 and 3 for opaque function and site keys, bit 4 for a store).
+  With m=1, rank without a target class and return command 23's top 40
+  linked groups. With m=0, return the owner query count in slot 0, then
+  n triples at slot 52 followed by the queried indices. Each triple starts
+  with the first function index (bits 0–15), first site index (bits 16–31)
+  and store bit (32), encoded as an exact f64 integer. Fill the remaining
+  slots with the class ID and owner count. Command 29 reads the target ID,
+  those triples and m parent IDs from the end of a `52+14*n+m` slot buffer
+  and returns command 23's groups. Class IDs start at one, with zero for
+  an unknown class. Both commands use zero-based site indices.
 - `hex_auto_fusion` commands 26 and 27 retain the 52-f64 header and
   outputs of commands 5 and 20. Each of 1–4096 rows has six f64 values.
   The first is a six-bit mask for verified evidence, missing physical
@@ -341,6 +354,18 @@ chunk and explicit JS interfaces.
   and 1 mark current and prior clamping. Header word 0 returns the number
   of distinct addresses. Each output pair is the first ordinal in the
   current packet with its clamp bit at 31 and the cumulative count.
+- Tree 41 flags `0xe0000000 | units` select shared card rows with optional
+  evidence spans. Three confidence totals and the result length precede
+  n pairs of u32 words, m marker words and `units` UTF-16 code units.
+  The first word of each pair is an owner handle, or a marker-table
+  offset when bit 24 of the second word is set. In that case the two
+  words immediately before the offset give the owner handle and the
+  hint, string and API counts in the low three bytes. Their handles
+  begin at the offset in that order. The low 24 bits of the second
+  word retain the existing proof flags. Marker word 0 is the dictionary
+  length. It may be zero only when the packet has no text, direct string
+  or API labels, or selected siblings. The result layout and limits of
+  1024 rows and 4 MiB are unchanged.
 - Tree 42 flag 1 accepts up to 8192 metadata rows in the existing format.
   It emits a count and one word per hit with the row in bits 0–12,
   write, keep and multi flags in bits 17, 20 and 23 and the three
@@ -442,6 +467,18 @@ signature, control, comment or statement. Bits 3–8 flag prelude, brace,
 synthetic assignment, variable, source-map entry and folded statement.
 Two-bit fields at bits 9 and 11 select address list and first address
 origins (none, function entry, line map). Invalid packets return -1.
+
+For an unmodified resident IR v2 result, option bit 2 requests both the
+display plan and its distinct source addresses. It requires the resident
+length sentinel and a lease of at least `16 + 12 * lines + 16 * count`
+bytes, where count is the emitter's map length (at most 32,768). The
+emitter's one-based line numbers must be nondecreasing and in range.
+The option word retains bit 2 and reports callee-saved parameter leakage
+in bit 3. After the pairs, one u32 per line gives its exclusive end in
+the u64 address column that follows, aligned to eight bytes with zero
+padding. Addresses retain their first occurrence order per line. The
+caller snapshots the occupied prefix before invoking any symbol reader.
+The original raw line map, including block IDs, stays unchanged.
 
 #### Automatic type and structure bindings (UCT1)
 

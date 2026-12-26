@@ -1485,3 +1485,66 @@ test('REG-TREE-QUEUE-PREFIX: multi-page function callbacks retain ordering and s
   assert.equal(names.byFunction.has(0xffffffffffffffffn), false);
   assert.deepEqual(names.byFunction.get(base).evidence.apiCalls, ['verify']);
 });
+
+test('REG-TREE-CARD-SPANS: sparse rows retain owner bit 31, mixed hints and independent counts without text', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const run = () => ex.hex_auto_tree(ptr, bytes, 41, 2, 9, 0xe0000000);
+    // One plain owner, then the same owner with a single crypto hint.
+    words.set([0, 0, 0, 0, 3, 0, 8, 1 << 24, 0, 0x80000000, 0, 0, 0, 0, 3, 1, 17]);
+    words[6] = 2;
+    assert.equal(run(), -1, 'the list must have a prefix after the dictionary size');
+    words[6] = 10;
+    assert.equal(run(), -1, 'out-of-range list');
+    words[6] = 8;
+    words[15] = 2;
+    assert.equal(run(), -1, 'truncated list');
+    words[15] = 1 << 8;
+    words[16] = 3;
+    assert.equal(run(), -1, 'string evidence requires label text');
+    words[16] = 17;
+    words[15] = 1;
+    words[7] = 2 << 24;
+    assert.equal(run(), -1, 'reserved flags');
+    words[7] = 1 << 24;
+    assert.equal(run(), 0);
+    assert.deepEqual([...words.slice(0, 7)], [0, 1, 1, 7, 0x101006, 0x4101038, 17]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-CARD-SPANS: mixed labels and text-free pages preserve order, card and naming identities', () => {
+  const keys = Array.from({ length: 2051 }, (_, i) => base + BigInt(i));
+  const byFunction = new Map(keys.map((va, i) => [va, { primaryOwner: i < 2 ? 'Game::Actor' : 'World::Cat', slotIndex: i }]));
+  const result = checkNames({ cxxRtti: { byFunction }, stringsByFunc: new Map([[base, ['coin', 'save']]]),
+    apisByFunc: new Map([[base + 1n, ['verify']]]) }).byFunction;
+  assert.deepEqual([...result.keys()], keys);
+  assert.equal([...result.values()][1024], result.get(keys[1024]));
+  assert.notEqual(result.get(keys[1024]), result.get(keys[2048]));
+  assert.equal(result.get(keys[1024]).naming, result.get(keys[2048]).naming);
+  assert.equal(result.get(keys[1024]).evidence, result.get(keys[2048]).evidence);
+  assert.notEqual(result.get(keys[0]).evidence, result.get(keys[1]).evidence);
+});
+
+test('REG-TREE-CARD-SPANS: repeated labels distinguish list boundaries, supplied subjects and hash collisions', () => {
+  const ex = getHexEngineExports(), bytes = 4194304, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const infer = 0xffffffff;
+    const rows = [[1, 0, infer], [1, 0, infer], [0, 1, infer], [0, 1, 8],
+      [0, 1, 16], [0, 1, infer], [1, 0, infer], [1, 0, infer]];
+    const words = new Uint32Array(ex.memory.buffer, ptr, 6 * rows.length);
+    for (const [i, [strings, apis, subject]] of rows.entries())
+      words.set([strings, apis, 0, subject, 0, 0], i * 6);
+    // Purpose /^a $/ sees the trailing separator only for strings.
+    // Subject /a/ sees both. The last label shares the low byte of 'a'.
+    const rules = [0, 0, 0, 4, 94, 97, 32, 36, 1, 0, 0, 1, 97];
+    const text = new Uint16Array(ex.memory.buffer, ptr + words.byteLength, rules.length + 2 * rows.length);
+    text.set(rules);
+    for (let i = 0; i < rows.length; ++i)
+      text.set([1, i === rows.length - 1 ? 0x161 : 97], rules.length + 2 * i);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 33, rows.length, rules.length, text.length), 0);
+    assert.deepEqual(rows.map((_, i) => [...words.slice(6 * i + 3, 6 * i + 6)]), [
+      [1, 1, 0], [1, 1, 0], [1, 0, 0], [8, 0, 0], [16, 0, 0], [1, 0, 0], [1, 1, 0], [0, 0, 0],
+    ]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

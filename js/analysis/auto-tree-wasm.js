@@ -1496,24 +1496,29 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
       for (const text of api) size += 1 + text.length;
       if (end > base && expanded + size > 240000) break;
       expanded += size;
-      const p = 4 * end++;
-      header[p + 1] = owner ? label(owner.name, owner) : 0;
-      header[p + 2] = hints.length | (own.length << 8) | (api.length << 16);
+      // REG-TREE-CARD-SPANS. Keep an owner handle inline for rows
+      // without direct evidence. Only a nonempty list needs an offset.
+      const p = 2 * end++, id = owner ? label(owner.name, owner) : 0;
+      const count = hints.length + own.length + api.length;
+      if (!count) { header[p] = id; continue; }
+      data.push(id, hints.length | (own.length << 8) | (api.length << 16));
+      header[p + 1] |= 1 << 24;
       let pos = header[p] = data.length;
-      data.length += hints.length + own.length + api.length;
+      data.length += count;
       for (const text of hints) data[pos++] = types.id(text);
       for (const text of own) data[pos++] = label(text);
       for (const text of api) data[pos++] = label(text);
     }
-    const n = end - base, head = 4 + 4 * n + data.length, bytes = 4194304;
+    if (!keys.size) data[0] = units = 0;
+    const n = end - base, head = 4 + 2 * n + data.length, bytes = 4194304;
     requireAutoBatch('auto_tree.41', 'hex_auto_tree', bytes, (run, memory, ptr) => {
       if (4 * head + 2 * units > bytes) return null;
       const words = new Uint32Array(memory, ptr, bytes / 4);
       words.set(totals);
-      words.set(header.subarray(4 * base, 4 * end), 4);
-      words.set(data, 4 + 4 * n);
+      words.set(header.subarray(2 * base, 2 * end), 4);
+      words.set(data, 4 + 2 * n);
       const text = new Uint16Array(memory, ptr + 4 * head, units);
-      text.set(rules);
+      if (units) text.set(rules);
       let pos = rules.length;
       for (const name of keys.keys()) {
         if (name.length > 65535) return null;
@@ -1522,7 +1527,7 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
       }
       // REG-TREE-CARD-WIRE. One decision word followed by at most
       // twelve sibling and twelve type handles per function.
-      if (run(ptr, bytes, 41, n, data.length, units | 0xc0000000)) return null;
+      if (run(ptr, bytes, 41, n, data.length, units | 0xe0000000)) return null;
       if (words[3] < 4 + n || words[3] > 4 + 25 * n) return null;
       totals.set(words.subarray(0, 3));
       let read = 4;
@@ -1602,7 +1607,7 @@ function semantic(o, env) {
     ...dict.purposes.map((re, i) => [0, i, re]),
     ...dict.subjects.map(({ re }, i) => [1, i, re]),
   ]);
-  const rows = [], input = new Uint32Array(4 * Math.min(all.length, 1024));
+  const rows = [], input = new Uint32Array(2 * Math.min(all.length, 1024));
   for (let base = 0; base < all.length; base += 1024) {
     const n = Math.min(all.length - base, 1024);
     if (rows.length > n) rows.length = n;
@@ -1622,7 +1627,7 @@ function semantic(o, env) {
       row.hints = evidence(hints, index, 22) ?? empty;
       row.mutation = mutation;
       row.callers = callerOwners;
-      input[4 * i + 3] = rec?.flags | (SOURCE.indexOf(node?.source || '') & 255) |
+      input[2 * i + 1] = rec?.flags | (SOURCE.indexOf(node?.source || '') & 255) |
         ((KIND.indexOf(node?.kind) & 255) << 8) | (Number(local) << 16) | (Number(!!mutation?.count) << 18) |
         (Number(mutation?.clamped) << 19) | (Number(!!callerOwners.length) << 21) |
         (Number(!!roles.get(node?.fullPath)) << 22);

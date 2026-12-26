@@ -2,6 +2,9 @@
 // masked string, regular-expression engine or host callbacks are needed.
 #pragma once
 #if defined(HEX_UNIFIED_WASM)
+#include "c_emitter.hpp"
+extern "C" const HexLineMapEntry* hex_engine_decompile_get_linemap_ptr();
+extern "C" uint32_t hex_engine_decompile_get_linemap_count();
 extern "C" const char* hex_engine_decompile_get_text_ptr();
 extern "C" uint32_t hex_engine_decompile_get_text_len();
 #endif
@@ -162,6 +165,72 @@ inline bool indirectCall(Str t) {
 }
 // REG-IDA-DISPLAY (tests/wasm-pseudoc-batch.test.mjs). A brace in a
 // multi-line comment cannot change the owner of a later declaration.
+// REG-IDA-DISPLAY-SOURCES. The IR printer records monotonically numbered
+// source lines, but a folded operand may revisit a non-adjacent address.
+// Stable deduplication must not change the public raw map or its block IDs.
+template<class Entry>
+inline bool sources(U* p,U bytes,U n,const Entry* map,U count) {
+  if ((count && !map) || count>32768 || 16ull+12ull*n+16ull*count>bytes) return false;
+  U* ends=p+3+2*n;
+  U* out=ends+n;
+  if (!(n&1)) *out++=0; // Align the packed u64 column and initialize padding.
+  U* order=out+2*count;
+  U* tmp=order+count;
+  U used=0,i=0;
+  for (U line=1;line<=n;++line) {
+    const U base=i;
+    while (i<count && map[i].line_no==line) ++i;
+    const U size=i-base;
+    if (size>1) {
+      // Stable merge by address on each line. Mark repeats, then gather
+      // in emission order. No quadratic scan on a very long expression.
+      for (U j=0;j<size;++j) order[j]=j;
+      for (U width=1;width<size;width*=2) {
+        for (U left=0;left<size;left+=2*width) {
+          const U mid=left+width<size?left+width:size;
+          const U stop=mid+width<size?mid+width:size;
+          U a=left,b=mid;
+          for (U k=left;k<stop;++k) {
+            const bool first=b==stop || (a<mid && map[base+order[a]].addr<=map[base+order[b]].addr);
+            tmp[k]=first?order[a++]:order[b++];
+          }
+        }
+        U* swap=order; order=tmp; tmp=swap;
+      }
+      for (U j=0;j<size;++j)
+        tmp[order[j]]=j && map[base+order[j]].addr==map[base+order[j-1]].addr;
+    }
+    for (U j=0;j<size;++j) {
+      if (size>1 && tmp[j]) continue;
+      const V addr=map[base+j].addr;
+      out[2*used]=U(addr);
+      out[2*used+1]=U(addr>>32);
+      ++used;
+    }
+    ends[line-1]=used;
+  }
+  return i==count;
+}
+
+// The first complete Allman signature is the only input to this guard.
+// Preserve the original ASCII word boundaries, including in UTF-8 names.
+inline bool signature(Str line,bool& leaks) {
+  U stop=line.n;
+  while (stop && (line.p[stop-1]==' ' || line.p[stop-1]=='\t')) --stop;
+  if (!stop || line.p[stop-1]!=')' || str_find_c(line,"(")<0) return false;
+  Scan s(line);
+  while (s.i<line.n) {
+    if (!is_word(s.at())) { ++s.i; continue; }
+    const U start=s.i;
+    while (is_word(s.at())) ++s.i;
+    if (any(sub(line,start,s.i),"in_x19 in_x20 in_x21 in_x22 in_x23 in_x24 in_x25 in_x26 in_x27 in_x28 in_x29 in_x30 in_v8 in_v9 in_v10 in_v11 in_v12 in_v13 in_v14 in_v15")) {
+      leaks=true;
+      break;
+    }
+  }
+  return true;
+}
+
 inline int32_t plan(U* p,U bytes,U n,U length) {
   if (12ull+8ull*n>bytes) return -1;
   const U prefix=12+8*n;
@@ -178,7 +247,16 @@ inline int32_t plan(U* p,U bytes,U n,U length) {
     source={reinterpret_cast<const char*>(p)+prefix,length};
   }
   const U outer=p[0], raw=p[1], options=p[2];
-  if (options>3) return -1;
+  if (options>7) return -1;
+  if (options&4) {
+#if defined(HEX_UNIFIED_WASM)
+    if (length!=UINT32_MAX || !sources(p,bytes,n,hex_engine_decompile_get_linemap_ptr(),
+                                      hex_engine_decompile_get_linemap_count())) return -1;
+#else
+    return -1;
+#endif
+  }
+  bool seenSig=false,leaks=false;
   U loss=raw&(1|4|8|32|64);
   if (str_find_c(source,"/* unresolved indirect branch")>=0) loss|=1;
   if (((raw&2) && !(options&1)) || (options&2) || str_find_c(source,"/* arguments unknown */")>=0) loss|=2;
@@ -191,6 +269,8 @@ inline int32_t plan(U* p,U bytes,U n,U length) {
     const U start=pos;
     while (pos<source.n && source.p[pos]!='\n') ++pos;
     Scan c(sub(source,start,pos));
+    if ((options&4) && !seenSig && pos+1<source.n && source.p[pos+1]=='{')
+      seenSig=signature(c.t,leaks);
     const U spaces=c.spaces();
     Str t=sub(c.t,c.i,c.t.n);
     p[3+2*i]=start+c.i;
@@ -204,6 +284,7 @@ inline int32_t plan(U* p,U bytes,U n,U length) {
   legacy&=!general;
   p[0]=legacy;
   p[1]=loss;
+  if (leaks) p[2]|=8;
   Depth depth;
   U level=0;
   bool seen=false,helper=false,pending=false;
