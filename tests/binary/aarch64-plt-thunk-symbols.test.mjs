@@ -529,3 +529,135 @@ test('verifiedElfPltImports hardening: duplicate identical PT_LOAD accepted; inv
   }
   assert.doesNotMatch(run(symOverflow)?.pseudocode || '', expected);
 });
+
+// REG-ELF-A64-STARTUP: keep the real program headers, FDEs, relocations and
+// code. Hide SHT_SYMTAB from the loader, retaining it only as the oracle.
+function strippedStartupFixture() {
+  const bytes = fs.readFileSync('benchmarks/public/codefuse-arm64/inputs/00289a98b1c3c1d8f8a8ebc3d8938d20db9d0b40c0c30cac1fb6573e03d2e604.bin');
+  const original = parseELF(bytes);
+  const names = ['main', '_start', '_init', 'call_weak_fn', '_fini'];
+  const symbols = Object.fromEntries(names.map(name => [name, original.functions.find(f => f.name === name)]));
+  const shoff = Number(bytes.readBigUInt64LE(40));
+  const shentsize = bytes.readUInt16LE(58);
+  for (let i = 0; i < bytes.readUInt16LE(60); i++) {
+    const p = shoff + i * shentsize;
+    if (bytes.readUInt32LE(p + 4) === 2) bytes.fill(0, p, p + shentsize);
+  }
+  return { original, bytes, symbols };
+}
+
+test('REG-ELF-A64-STARTUP recovers a stripped glibc PIE from entry, DT_INIT, PLT and relocation evidence', async () => {
+  const { original, bytes, symbols } = strippedStartupFixture();
+  assert.ok(symbols.main.address < symbols._start.address);
+  const manual = parseELF(bytes, { _engine:'js' });
+  assert.equal(manual.functions.some(f => f.address === symbols.call_weak_fn.address), false);
+  assert.equal(manual.functions.find(f => f.address === symbols.main.address).name, null);
+  assert.equal(original.symbols.some(s => s.source === 'elf-aarch64-startup'), false);
+  const ranged = await parseSourceRanges(new BlobByteSource(new Blob([bytes])), parseELF, {}, { pageSize:512 });
+  for (const image of [parseELF(bytes), parseELF(bytes, { _engine:'wasm' }), ranged]) {
+    assert.equal(image.symbols.some(s => s.source === 'symtab'), false);
+    const index = new SymbolIndex(analysisFromBinaryImage(image));
+    for (const { name, address, size } of Object.values(symbols)) {
+      const seed = image.functions.find(f => f.address === address);
+      assert.equal(seed?.name, name);
+      assert.equal(seed.size, size);
+      assert.equal(index.nameAt(address), name);
+    }
+    assert.deepEqual(image.functions.map(f => f.address), [...manual.functions.map(f => f.address),
+      symbols.call_weak_fn.address].sort((a, b) => Number(a-b)));
+    assert.equal(image.functions.find(f => f.name === 'main').source, 'unwind');
+    assert.equal(image.symbols.filter(s => s.source === 'elf-aarch64-startup').length, 5);
+  }
+});
+
+test('REG-ELF-A64-STARTUP rejects incorrect calls, overwritten X0, interior pointers and weak decoys independently', () => {
+  const { original, bytes, symbols } = strippedStartupFixture();
+  const offset = (name, delta) => Number(original.addressToOffset(symbols[name].address)) + delta;
+  const check = (patch, missing, retained) => {
+    const copy = Buffer.from(bytes);
+    patch(copy);
+    const image = parseELF(copy);
+    assert.equal(image.functions.some(f => f.name === missing), false, missing);
+    assert.equal(image.functions.find(f => f.name === retained)?.address, symbols[retained].address);
+    if (missing === 'call_weak_fn') assert.equal(image.functions.some(f => f.address === symbols[missing].address), false);
+  };
+  check(b => b.writeUInt32LE(0xd2800000, offset('_start', 40)), 'main', 'call_weak_fn'); // MOV X0,#0
+  check(b => b.writeUInt32LE(0x94000000, offset('_start', 44)), 'main', 'call_weak_fn'); // BL .
+  check(b => b.writeUInt32LE(0xf947f801, offset('_start', 32)), 'main', 'call_weak_fn'); // LDR X1
+  const rela = original.sections.find(s => s.name === '.rela.dyn');
+  const end = Number(rela.fileOffset + rela.size);
+  let p = Number(rela.fileOffset);
+  while (p < end && bytes.readBigUInt64LE(p+16) !== symbols.main.address) p += 24;
+  assert.ok(p < end);
+  check(b => b.writeBigUInt64LE(symbols.main.address + 4n, p+16), 'main', 'call_weak_fn');
+  check(b => b.writeUInt32LE(1025, p+8), 'main', 'call_weak_fn');
+  check(b => b.writeBigUInt64LE(bytes.readBigUInt64LE(p), p + 24), 'main', 'call_weak_fn'); // ambiguous slot
+  const gmon = original.imports.find(i => i.name === '__gmon_start__');
+  const dynsym = original.sections.find(s => s.index === gmon.tableIndex);
+  check(b => b.writeUInt8(0x10, Number(dynsym.fileOffset) + gmon.symbolIndex * 24 + 4), 'call_weak_fn', 'main');
+  check(b => b.writeUInt32LE(0x94000000, offset('_init', 12)), 'call_weak_fn', 'main');
+  check(b => b.writeUInt32LE(0xb5000040, offset('call_weak_fn', 8)), 'call_weak_fn', 'main'); // CBNZ
+  check(b => b.writeUInt32LE(0x14000000, offset('call_weak_fn', 12)), 'call_weak_fn', 'main');
+  check(b => b.writeUInt32LE(0xf947f800, offset('call_weak_fn', 4)), 'call_weak_fn', 'main');
+  check(b => b.writeUInt32LE(0xd503201f, offset('_fini', 16)), '_fini', 'main');
+});
+
+test('REG-ELF-A64-STARTUP partial metadata and an unavailable engine never infer labels in JS', () => {
+  const { bytes } = strippedStartupFixture();
+  const partial = parseELF(bytes, { relocationLimits:{ maxOutput:1 } });
+  assert.equal(partial.symbols.some(s => s.source === 'elf-aarch64-startup'), false);
+  const wasm = globalThis.WebAssembly;
+  try {
+    globalThis.WebAssembly = undefined;
+    resetHexEngineForTest();
+    assert.equal(parseELF(bytes).symbols.some(s => s.source === 'elf-aarch64-startup'), false);
+    assert.throws(() => parseELF(bytes, { autoWasm:true }), { code:'AUTO_WASM_REQUIRED' });
+  } finally {
+    globalThis.WebAssembly = wasm;
+    resetHexEngineForTest();
+  }
+});
+
+test('REG-ELF-A64-STARTUP a redirected RELA section with the same count cannot replace runtime main', async () => {
+  const { original, bytes, symbols } = strippedStartupFixture();
+  const rela = original.sections.find(s => s.name === '.rela.dyn');
+  const other = original.sections.find(s => s.name === '.rodata');
+  const decoy = original.functions.find(f => f.name === 'register_tm_clones');
+  assert.ok(other.size >= rela.size);
+  const start = Number(rela.fileOffset);
+  const copy = Number(other.fileOffset);
+  const header = Number(bytes.readBigUInt64LE(40)) + rela.index * bytes.readUInt16LE(58);
+  bytes.copy(bytes, copy, start, start + Number(rela.size));
+  bytes.writeBigUInt64LE(other.address, header + 16);
+  bytes.writeBigUInt64LE(other.fileOffset, header + 24);
+  let p = 0;
+  while (p < Number(rela.size) && bytes.readBigUInt64LE(start + p + 16) !== symbols.main.address) p += 24;
+  assert.ok(p < Number(rela.size));
+  bytes.writeBigUInt64LE(decoy.address, copy + p + 16);
+  assert.equal(bytes.readBigUInt64LE(start + p + 16), symbols.main.address);
+  const ranged = await parseSourceRanges(new BlobByteSource(new Blob([bytes])), parseELF, {}, { pageSize:512 });
+  for (const image of [parseELF(bytes), ranged]) {
+    assert.equal(image.metadata.elfMetadata.complete, true);
+    assert.equal(image.metadata.programDynamic.relocations, 20);
+    assert.equal(image.relocations.length, 20);
+    assert.equal(image.relocations.find(r => r.address === bytes.readBigUInt64LE(start+p)).addend, decoy.address);
+    assert.equal(image.functions.find(f => f.address === decoy.address).name, null);
+    assert.equal(image.symbols.some(s => s.address === decoy.address && s.name === 'main'), false);
+  }
+});
+
+test('REG-ELF-A64-STARTUP rejects alternate PLT, symbol and string tables even at valid mapped addresses', () => {
+  const { original, bytes } = strippedStartupFixture();
+  const other = original.sections.find(s => s.name === '.rodata');
+  for (const name of ['.rela.plt', '.dynsym', '.dynstr']) {
+    const source = original.sections.find(s => s.name === name);
+    assert.ok(source.size <= other.size);
+    const moved = Buffer.from(bytes);
+    const header = Number(bytes.readBigUInt64LE(40)) + source.index * bytes.readUInt16LE(58);
+    bytes.copy(moved, Number(other.fileOffset), Number(source.fileOffset), Number(source.fileOffset + source.size));
+    moved.writeBigUInt64LE(other.address, header + 16);
+    moved.writeBigUInt64LE(other.fileOffset, header + 24);
+    const image = parseELF(moved);
+    assert.equal(image.symbols.some(s => s.source === 'elf-aarch64-startup'), false, name);
+  }
+});

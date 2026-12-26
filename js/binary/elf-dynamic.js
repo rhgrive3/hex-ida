@@ -1,4 +1,5 @@
 import * as original from './elf-dynamic-original.js';
+import { recordAarch64StartupTables } from './elf-aarch64-startup.js';
 
 export * from './elf-dynamic-original.js';
 
@@ -24,5 +25,10 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
     const warning = `PT_DYNAMIC: ${message}`;
     if (!image.warnings.includes(warning)) image.warnings.push(warning);
   }
-  return original.parseProgramDynamic(r, boundedHeaders, image, bits, opts);
+  const parsed = original.parseProgramDynamic(r, boundedHeaders, image, bits, opts);
+  if (parsed.tags && image.metadata?.aarch64PltResolver && !image.metadata.programDynamicPartial &&
+      opts.relocations === false && boundedHeaders.filter(ph => ph?.type === PT_DYNAMIC).length === 1) {
+    recordAarch64StartupTables(r, image, parsed.tags);
+  }
+  return parsed;
 }
