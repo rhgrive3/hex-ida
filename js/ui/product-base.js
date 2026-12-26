@@ -3132,12 +3132,20 @@ function renderExplorer(app, router, route, routeContext = {}) {
     };
     if (scope === 'external') {
       const items = externalItems(app, q);
-      showRows(items, (item) => listRow({
+      // On a narrow table every system library would read "/System/Library/…":
+      // the folder is its own span so the file name can stand alone there.
+      const namedPath = (row, name) => {
+        const cut = String(name || '').lastIndexOf('/') + 1;
+        const title = row.querySelector('.ui-list-row-title');
+        if (title && cut > 0 && cut < name.length) { title.title = name; title.replaceChildren(h('span', 'ui-path-folder', name.slice(0, cut)), name.slice(cut)); }
+        return row;
+      };
+      showRows(items, (item) => namedPath(listRow({
         title: item.name,
         subtitle: item.addr != null ? addressText(item.addr) : (item.kind === 'dylib' ? text('外部ライブラリ', 'Dynamic library') : text('外部シンボル', 'External symbol')),
         action: item.addr != null ? makeAddrRowAction(item.addr, item.name) : null,
         onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : null,
-      }), text('外部ライブラリ情報がありません。', 'No external library information is available.'));
+      }), item.kind === 'dylib' ? item.name : ''), text('外部ライブラリ情報がありません。', 'No external library information is available.'));
       return;
     }
     if (scope === 'strings') {

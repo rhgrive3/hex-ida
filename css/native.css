@@ -1178,7 +1178,7 @@ html.ai-docked .nt-ins-facts { display: none; }
 
 /* ── phone: the index is a table, the search a list under one field ───── */
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
-  :root:has(.ui-screen[data-screen="explorer"][data-scope="functions"]) { --index-row-h: 36px; }
+  :root { --index-row-h: 36px; }
   .app[data-at="explorer"] > .ui-route-host { padding: 0; overflow: hidden; }
   .app .ui-route-host > .ui-screen.ui-screen[data-screen="explorer"] { height: 100%; display: flex; flex-direction: column; }
   .app .ui-screen[data-screen="explorer"] > .ui-screen-body.ui-screen-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0; }
@@ -1256,4 +1256,32 @@ html.ai-docked .nt-ins-facts { display: none; }
 @media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
   .app .ui-screen .ui-investigate-hero .ui-goal-form.ui-goal-form > svg.ui-icon { display: block; }
   .app .ui-mission-card .ui-mission-step.is-next > * { white-space: nowrap; }
+}
+
+/* ── phone: every index is the same table ─────────────────────────────── */
+@media (max-width: 743.98px), (max-width: 999.98px) and (max-height: 499.98px) {
+  .ui-screen[data-scope="strings"], .ui-screen[data-scope="external"] { --nt-cols: minmax(0, 1fr) 84px; --nt-end: 56px; }
+  .ui-screen[data-scope="classes"] { --nt-cols: minmax(0, 1fr) minmax(0, 1.1fr); --nt-end: 0px; }
+  .ui-screen[data-scope="data"] { --nt-cols: minmax(0, 1fr) 84px; --nt-end: 64px; }
+  .ui-screen[data-scope="sections"] { --nt-cols: minmax(0, 1fr) 84px; --nt-end: 104px; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .nt-columns { display: grid; grid-template-columns: var(--nt-cols) var(--nt-end); flex: none; height: 26px; padding: 0 16px; border-bottom: 1px solid var(--nt-hair); }
+  .app .nt-columns span.nt-column { display: flex; align-items: center; }
+  .app .ui-screen[data-scope="classes"] .nt-columns .nt-column + .nt-column { justify-content: flex-start; }
+  .app .ui-screen:is([data-scope="strings"], [data-scope="data"]) .nt-columns .nt-column:nth-child(3) { display: none; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-explorer-content .ui-virtual-row > .ui-list-row.ui-list-row { display: grid; grid-template-columns: minmax(0, 1fr) var(--nt-end); align-items: center; gap: 0; height: 100%; padding: 0 16px; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-list-row-main { display: grid; grid-template-columns: var(--nt-cols); align-items: center; gap: 0; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-list-row-main > .ui-list-row-title.ui-list-row-title { grid-area: 1 / 1; padding-right: 8px; font: 400 13px var(--ui-mono); color: var(--nt-label); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-list-row-main > .ui-list-row-subtitle.ui-list-row-subtitle { grid-area: 1 / 2; margin: 0; font: 400 11.5px var(--ui-mono); color: var(--nt-label-2); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app .ui-screen[data-scope="classes"] .ui-virtual-row .ui-list-row-main > .ui-list-row-subtitle.ui-list-row-subtitle { font-family: var(--ui-sans); text-align: left; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-list-row-tail { display: flex; align-items: center; justify-content: flex-end; gap: 0; min-width: 0; height: 100%; }
+  .app .ui-screen[data-scope="strings"] .ui-virtual-row .ui-list-row-meta, .app .ui-screen[data-scope="data"] .ui-virtual-row .ui-data-region { display: none; }
+  .app .ui-screen[data-scope="sections"] .ui-virtual-row .ui-list-row-meta.ui-list-row-meta { max-width: none; font: 400 11.5px var(--ui-mono); color: var(--nt-label-2); white-space: nowrap; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-row-actions { display: flex; align-items: center; gap: 0; height: 100%; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-row-xrefs.ui-row-xrefs { min-width: 0; min-height: 0; height: 36px; padding: 0 0 0 10px; border: 0; background: transparent; box-shadow: none; font: 400 12px var(--ui-sans); color: var(--nt-tint); white-space: nowrap; }
+  .app .ui-screen[data-scope]:not([data-scope="functions"]) .ui-virtual-row .ui-row-star { display: none; }
+  /* a row with no address says so in the room its buttons leave */
+  .app .ui-screen:is([data-scope="strings"], [data-scope="external"]) .ui-virtual-row > .ui-list-row:not(:has(.ui-row-actions)) > .ui-list-row-main { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) 140px; }
+  .app .ui-screen:is([data-scope="strings"], [data-scope="external"]) .ui-virtual-row > .ui-list-row:not(:has(.ui-row-actions)) > .ui-list-row-tail { display: none; }
+  .app .ui-screen[data-scope="external"] .ui-path-folder { display: none; }
+  .app .ui-explorer-content > .ui-hint.ui-complete-note { order: 5; margin: 0; padding: 5px 16px; border: 0; border-top: 1px solid var(--nt-hair); font-size: 11px; }
 }
