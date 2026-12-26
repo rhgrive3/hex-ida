@@ -331,6 +331,12 @@ static inline const SsaCallSite* find_call_site(const SsaCallAbiTable* call_abi,
 static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite& site) {
   if (!site.has_proto) return CType::unknown();
   using Kind = hex::decomp::ir::CallReturnKind;
+  // REG-ARM64-SPILL-PAIR (test_spilled_word_leaf): VOID is also the
+  // classifier default for an input-only mask. Forwarding X0 from such a
+  // call must not emit a return expression of type void.
+  if ((site.proto_inferred || site.callee_inferred) && !site.ret_declared &&
+      site.abi.ret.kind == Kind::VOID)
+    return CType::unknown();
   switch (site.abi.ret.kind) {
     case Kind::VOID:
     case Kind::SRET_X8:

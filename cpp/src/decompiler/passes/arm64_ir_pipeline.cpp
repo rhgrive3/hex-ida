@@ -336,12 +336,15 @@ static bool fill_proto_from_entry(
     st->arg_buf[i] = make_param_type_desc(pe->arg_kinds[i]);
   }
   out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
-  out->has_return = true;
-  out->ret = make_ret_type_desc(pe->ret_kind);
-  // Body evidence determines the return bank. A caller-only scan cannot.
+  // REG-ARM64-SPILL-PAIR (test_spilled_word_leaf): an inferred input
+  // mask with RET_NONE proves no result shape. Even a uint64_t placeholder
+  // would reject a caller reading both X0 and X1 after BL.
   const bool inferred = (pe->proto_flags & kCallProtoInferred) != 0u;
+  out->has_return = !inferred || pe->ret_kind != hex_known_sigs::RET_NONE;
+  if (out->has_return) out->ret = make_ret_type_desc(pe->ret_kind);
   out->callee_inferred = inferred && pe->leaf_evidence;
   out->caller_inferred = inferred && !out->callee_inferred;
+  out->leaf_gp_writes = pe->leaf_gp_writes;
   return true;
 }
 
@@ -620,6 +623,51 @@ bool resolve_known_library_call_proto(
   return true;
 }
 
+// REG-ARM64-SPILL-ARGS (test_spilled_word_leaf): GCC -O0 add spills W0
+// and W1 and reloads W1 as a temporary. Scanning caller writes also saw
+// the stale X2 from a preceding buffer copy. Count the actual register
+// inputs of a single-block word leaf with a private, balanced spill frame.
+static uint32_t spilled_word_inputs(const uint32_t* words, const ir::DecInsn* dec, uint32_t n,
+                                    uint8_t& gp_writes) {
+  using namespace hex::decompiler::ir;
+  if (n < 3u || dec[0].kind != DEC_SP_ADD_IMM || dec[n - 1u].kind != DEC_SP_ADD_IMM)
+    return 0u;
+  const int64_t bytes = dec[n - 1u].imm_s;
+  if (bytes <= 0 || bytes > 256 || (bytes & 15) || dec[0].imm_s != -bytes) return 0u;
+
+  uint64_t slots = 0u, written = 0u, inputs = 0u;
+  for (uint32_t i = 1u; i + 1u < n; ++i) {
+    const auto& op = dec[i];
+    if (op.width != 32u || (op.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_USES_SP))) return 0u;
+    switch (op.kind) {
+      case DEC_MEM_LOAD: case DEC_MEM_STORE: {
+        // [SP,#bytes] is an incoming argument. Only initialized private
+        // words can be read, with no aliases, indexing or writeback.
+        if (op.rn != 31u || op.addr_mode != ADDR_UNSIGNED_OFFSET || op.aux != 4u ||
+            op.imm_s < 0 || op.imm_s > bytes - 4) return 0u;
+        const uint64_t slot = 1ULL << (op.imm_s / 4);
+        if (op.kind == DEC_MEM_STORE) slots |= slot;
+        else if (!(slots & slot)) return 0u;
+        break;
+      }
+      case DEC_ADD_REG: case DEC_SUB_REG: case DEC_ADD_IMM: case DEC_SUB_IMM:
+      case DEC_LOGIC_REG: case DEC_LOGIC_IMM: case DEC_MADD: case DEC_MSUB:
+      case DEC_MOVZ: case DEC_MOVN:
+        break;
+      default: return 0u;
+    }
+    const auto effects = arm64_reg_effects(words[i], op);
+    if (effects.may_write & ~0x3ffffULL) return 0u;  // only W0..W17
+    gp_writes |= static_cast<uint8_t>(effects.may_write & 0xfeu);
+    inputs |= effects.reads & ~written;
+    written |= effects.writes;
+  }
+  if (!slots || !(written & 1u) || !inputs || inputs > 0xffu || (inputs & (inputs + 1u))) return 0u;
+  uint32_t count = 0u;
+  for (; inputs; inputs >>= 1u) ++count;
+  return count;
+}
+
 // #10016, test_leaf_call_evidence. A caller may only set X0 before
 // BL while the target reads X0 and the incoming X1. Collect actual entry
 // uses before DCE, including addresses, rather than counting destinations
@@ -648,6 +696,16 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   if (st != HEX_OK) return st;
   if (fn.num_blocks != 1u || fn.terms[0].op != TERM_RET ||
       fn.ret_abi_ambiguous || !fn.has_ret_val) return HEX_ERR_UNSUPPORTED;
+
+  uint8_t gp_writes = 0u;
+  if (const uint32_t count = spilled_word_inputs(words, fn.dec, n, gp_writes)) {
+    // REG-ARM64-SPILL-TAIL (test_spilled_word_leaf): reading an untouched
+    // X1 after BL consumes its original value. A load into W1, however,
+    // can provide a second result. Keep preservation separate from arity.
+    uint8_t kinds[8]{};
+    for (uint32_t i = 0u; i < count; ++i) kinds[i] = PK_UINT;
+    return ctx.add_call_proto(addr, count, RET_NONE, kCallProtoInferred, kinds, count, true, gp_writes);
+  }
 
   // A single scalar bank and width must describe the entire leaf. In
   // particular a call, stack access or a second result register requires

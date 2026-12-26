@@ -593,7 +593,8 @@ HexStatus UserDecompileContext::add_call_proto(
     uint32_t proto_flags,
     const uint8_t* arg_kinds,
     uint32_t arg_kinds_len,
-    bool leaf_evidence) {
+    bool leaf_evidence,
+    uint8_t leaf_gp_writes) {
   if (arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -607,6 +608,7 @@ HexStatus UserDecompileContext::add_call_proto(
   entry.ret_kind = static_cast<uint8_t>(ret_kind & 0xFFu);
   entry.proto_flags = static_cast<uint8_t>(proto_flags & 0xFFu);
   entry.leaf_evidence = leaf_evidence;
+  entry.leaf_gp_writes = leaf_gp_writes;
   for (uint32_t i = 0u; i < HEX_USER_CTX_MAX_CALL_PROTO_ARGS; ++i) {
     entry.arg_kinds[i] = (i < arg_kinds_len && arg_kinds != nullptr) ? arg_kinds[i] : 0u;
   }
