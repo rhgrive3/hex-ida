@@ -126,7 +126,7 @@ function stringAddress(item) {
   return addr;
 }
 
-function collectIndex(app, { recorded, references }) {
+function collectIndex(app, { recorded, references, partialReferences }) {
   const starts = app?.symbols?.funcs;
   const hasFunctions = Array.isArray(starts) || starts instanceof BigUint64Array;
   const index = app?.stringIndex ?? app?.store?.get?.('strings') ?? app?.strings;
@@ -134,12 +134,12 @@ function collectIndex(app, { recorded, references }) {
   let source = Array.isArray(index) ? { rows: index, total: index.length, complete } : null;
   const cached = cachedProductStrings(app, STRING_SAMPLE, !!source?.total && complete);
   if (cached && (!source?.total || (!complete && (cached.total > source.total || cached.complete)))) source = cached;
-  if (!hasFunctions && !source && !recorded.length) return null;
+  if (!hasFunctions && !source && !recorded.length && !partialReferences) return null;
   const functions = [];
   const strings = [];
   let partialFunctions = app?.symbols?.functionStartsComplete === false
     || app?.symbols?.functionDiscovery?.complete === false || app?.symbols?.functionDiscovery?.capped || !!app?.functionsBusy;
-  let partialStrings = !source?.complete || (!!cached?.matches.length && !cached.complete);
+  let partialStrings = partialReferences || !source?.complete || (!!cached?.matches.length && !cached.complete);
   for (let i = 0; hasFunctions && i < Math.min(starts.length, FUNCTION_LIMIT); i++) {
     const addr = address(starts[i]);
     if (addr == null) { partialFunctions = true; continue; }
@@ -171,9 +171,17 @@ function collectIndex(app, { recorded, references }) {
   // source can fill all 256 rows. Share the slots, then use any remaining
   // space for the longer list. Duplicates still consume only one slot.
   const matches = cached?.matches || [];
-  for (let i = 0; i < Math.max(recorded.length, matches.length); i++) {
-    if (i < recorded.length) add(recorded[i], true);
-    if (i < matches.length) add(matches[i]);
+  // Each source gets one new, valid string per turn. A duplicate or
+  // malformed reference must not push later evidence out of the report.
+  const take = (rows, i, allowTextOnly) => {
+    const before = seen.size;
+    while (i < rows.length && seen.size === before) add(rows[i++], allowTextOnly);
+    return i;
+  };
+  let r = 0, m = 0;
+  while (r < recorded.length || m < matches.length) {
+    r = take(recorded, r, true);
+    m = take(matches, m, false);
   }
   const prioritized = strings.length > 0;
   for (const item of ordinary) add(item);
@@ -187,10 +195,16 @@ function collectIndex(app, { recorded, references }) {
 
 function collectFindings(app) {
   const out = [];
-  const seen = new Set();
+  const pins = [];
   const report = app?.autoReport?.report;
   let partial = reportHasGaps(report) || report?.partial === true || report?.complete === false
     || report?.completeness === 'partial';
+  // REG-DEVICE-REPORT-12E: keep bounded input reads, but share one
+  // output allowance. Two claim IDs can have the same visible caption.
+  const append = row => {
+    if (out.length >= FINDING_LIMIT) { partial = true; return; }
+    out.push(row);
+  };
   const valid = item => {
     // REG-DEVICE-REPORT-12C (tests/investigation-report.test.mjs): an
     // address of "garbage" must not turn into an addressless confirmation.
@@ -212,23 +226,40 @@ function collectFindings(app) {
   };
   const recorded = [];
   const references = new Map();
+  let partialReferences = false;
   const remember = strings => {
-    if (!Array.isArray(strings) || recorded.length > STRING_LIMIT) return;
-    for (const item of strings.slice(0, 16)) if (item) recorded.push(item);
+    // At most 16 entries per bounded input row. collectIndex applies
+    // the shared string limit after validation and deduplication.
+    if (!Array.isArray(strings)) return;
+    if (strings.length > 16) partialReferences = true;
+    recorded.push(...strings.slice(0, 16));
   };
   const push = (goal, pin) => {
     // #9993: only recorded verdict categories belong in findings.
     if (!goal || !pin?.top || typeof pin.verdict !== 'string' || !Object.hasOwn(PIN_VERDICTS, pin.verdict)) return;
     const target = targetOf(app, pin);
     if (!target) return;
-    target.label = caption(target.label);
-    const label = caption(typeof goal === 'string' ? goal : goalLabel(goal) || goal.text || goal.id);
-    const key = JSON.stringify([caption(goal.id) || label, target.addr?.toString(), target.label]);
-    if (seen.has(key)) return;
-    seen.add(key);
+    // A pin may appear in several lists. Compare its original identifiers
+    // before shortening captions. Legacy findings are individual occurrences,
+    // even when they have the same category, address and display text.
     remember(pin.top.strings);
+    // A free query can be a raw string or a parsed goal. Its shared
+    // "free" tag identifies neither the query nor its representation.
+    const goalText = typeof goal === 'string' ? goal : goalLabel(goal) || goal.text || goal.id;
+    const goalId = goal.id;
+    const claimId = (pin.claimId ?? pin.id ?? pin.key)?.trim();
+    // For an identified claim the address survives a rename or a new
+    // verdict. Legacy pins retain the original displayed-target key.
+    const identity = [
+      goalId && goalId !== 'free' ? goalId : goalText,
+      claimId, target.kind, target.addr, claimId && target.addr != null ? null : caption(target.label),
+    ];
+    if (pins.some(previous => previous.every((value, i) => value === identity[i]))) return;
+    if (out.length < FINDING_LIMIT) pins.push(identity);
+    target.label = caption(target.label);
+    const label = caption(goalText);
     const reasons = pin.top.reasons || pin.reasons;
-    out.push({
+    append({
       goal: label,
       verdict: pin.verdict,
       target,
@@ -240,7 +271,10 @@ function collectFindings(app) {
   remember(ctx?.candidate?.strings);
   const visit = (rows, add) => {
     if (!Array.isArray(rows)) return;
-    if (rows.length > FINDING_LIMIT) partial = true;
+    if (rows.length > FINDING_LIMIT) {
+      partial = true;
+      partialReferences = true;
+    }
     for (const item of rows.slice(0, FINDING_LIMIT)) if (item && valid(item)) add(item);
   };
   visit(report?.goals, g => {
@@ -263,7 +297,7 @@ function collectFindings(app) {
       if (!references.has(addr)) references.set(addr, new Set());
       references.get(addr).add(item.text);
     }
-    out.push({
+    append({
       goal, verdict: canonicalClaimVerdict(item),
       target: { label, addr: address(item.top?.addr ?? item.top?.address ?? item.top?.functionAddr
         ?? item.top?.function ?? item.addr ?? item.address ?? item.functionAddr ?? item.function) },
@@ -271,9 +305,10 @@ function collectFindings(app) {
     });
   });
   if (Array.isArray(report?.deep)) {
+    if (report.deep.length > FINDING_LIMIT) partialReferences = true;
     for (const fn of report.deep.slice(0, FINDING_LIMIT)) remember(fn?.strings);
   }
-  return { rows: out, partial, recorded, references };
+  return { rows: out, partial, recorded, references, partialReferences };
 }
 
 function collectFunctions(app) {
@@ -353,8 +388,8 @@ function indexSections(index, ja) {
     const notes = [];
     const count = section.total == null ? '' : ` (${section.rows.length})`;
     sections.push({ heading: title + count, column, notes, rows: section.rows });
-    if (section.total == null) { notes.push(unavailable); return; }
     if (section.partial) notes.push(L('索引は一部のみです。', 'Partial index.', ja));
+    if (section.total == null) { notes.push(unavailable); return; }
     if (section.prioritized && section.omitted) notes.push(L(
       `記録された文字列と検索結果を優先し、最大 ${section.limit} 件を掲載しています。`,
       `Limited to ${section.limit} strings, with recorded references and search matches first.`, ja));

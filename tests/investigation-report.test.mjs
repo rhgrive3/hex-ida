@@ -421,6 +421,13 @@ test('a full Explorer page cannot displace recorded goal references from the str
   assert.ok(withFinding.some(row => row.text === 'indexed reference'));
   assert.ok(withFinding.some(row => row.text === 'goal reference'));
   assert.equal(withFinding.filter(row => row.text.startsWith('match ')).length, 254);
+  // Duplicate pins must not spend another turn in the merge with Explorer.
+  const pin = { goal: 'HP', verdict: 'likely', top: { addr: 4n,
+    strings: Array.from({ length: 16 }, (_, i) => ({ addr: i, text: 'pinned ' + i })) } };
+  app.autoReport = { report: { pinned: Array(17).fill(pin), deep: [{ strings: ['deep reference'] }] } };
+  const merged = collectReport(app).index.strings;
+  assert.equal(merged.rows.length, 256);
+  assert.ok(merged.rows.some(row => row.text === 'deep reference'));
 });
 
 // REG-DEVICE-REPORT-12D: generated constant labels have the same reference
@@ -504,5 +511,201 @@ test('REG-DEVICE-REPORT-15 exported function names exclude low-confidence role p
     assert.match(output, /sub\\?_8/);
     assert.match(output, /loadDocument/);
     assert.match(output, /日本語の名前/);
+  }
+});
+
+// REG-DEVICE-REPORT-12E: pins, the active investigation and recorded
+// findings all appear in one exported list, with one shared row limit.
+test('both exports cap mixed findings after deduplication and disclose omissions', () => {
+  const pin = addr => ({ goal: 'HP', verdict: 'likely', top: { addr, name: 'hit' + addr } });
+  const list = start => Array.from({ length: 60 }, (_, i) => pin(start + i));
+  const report = { pinned: list(0), confirmed: list(60),
+    findings: list(120).map(p => ({ title: p.goal, addr: p.top.addr, text: p.top.name })) };
+  const app = { lastGoalContext: { goal: 'HP', pinpoint: pin(0) }, autoReport: { report } };
+  const capped = collectReport(app);
+  assert.equal(capped.findings.length, 100);
+  assert.equal(capped.findings.at(-1).target.addr, 99n);
+  assert.equal(capped.partialFindings, true);
+  for (const render of [reportMarkdown, reportHtml]) {
+    const output = render(capped, { ja: false });
+    assert.match(output, /Partial findings only/);
+    assert.match(output, /hit99/);
+    assert.doesNotMatch(output, /hit100|hit120/);
+  }
+  report.confirmed = list(20);
+  report.findings = report.findings.slice(0, 20);
+  report.confirmed.push(pin(79));
+  const exact = collectReport(app);
+  assert.equal(exact.findings.length, 100);
+  assert.equal(exact.partialFindings, false);
+  assert.equal(exact.findings.at(-1).target.addr, 139n);
+});
+
+test('a shared caption does not merge separate claims or goal identities at the limit', () => {
+  const pins = Array.from({ length: 99 }, (_, i) => ({
+    goal: { id: 'goal-' + i, free: true, text: 'HP' }, verdict: 'likely', top: { addr: 0n, name: 'same' },
+  }));
+  const claim = { title: 'observed', text: 'same', addr: 0n };
+  const report = { pinned: pins, findings: [{ ...claim, claimId: 'a' }, { ...claim, claimId: 'b' }] };
+  const mixed = collectReport({ autoReport: { report } });
+  assert.equal(mixed.findings.length, 100);
+  assert.equal(mixed.partialFindings, true);
+  assert.equal(mixed.findings.at(-1).goal, 'observed');
+  for (const render of [reportMarkdown, reportHtml]) assert.match(render(mixed, { ja: false }), /Partial findings only/);
+  report.pinned = pins.slice(0, 98);
+  const exact = collectReport({ autoReport: { report } });
+  assert.equal(exact.findings.length, 100);
+  assert.equal(exact.partialFindings, false);
+  assert.equal(exact.findings.at(-2).goal, 'observed');
+});
+
+test('distinct long finding summaries and later references survive repeated pins', () => {
+  const long = 'x'.repeat(256);
+  const pin = { goal: 'HP', verdict: 'likely', top: { addr: 1n,
+    strings: Array.from({ length: 16 }, (_, i) => ({ addr: BigInt(i), text: 'label' + i })) } };
+  const model = collectReport({ autoReport: { report: {
+    pinned: Array(17).fill(pin),
+    findings: ['a', 'b'].map(s => ({ title: 'same', summary: long + s })),
+    deep: [{ strings: [{ addr: 1000n, text: 'last reference' }] }],
+  } } });
+  assert.equal(model.findings.length, 3);
+  assert.ok(model.index.strings.rows.some(row => row.text === 'last reference'));
+});
+
+test('duplicate pins with clipped reasons leave room for a later confirmation', () => {
+  const pins = Array.from({ length: 100 }, () => ({
+    goal: 'query', verdict: 'likely', top: { name: 'hp', addr: 4n, reasons: ['x'.repeat(257)] },
+  }));
+  const model = collectReport({ autoReport: { report: {
+    pinned: pins, findings: [{ title: 'confirmed hit', verdict: 'confirmed', addr: 0n }],
+  } } });
+  assert.deepEqual(model.findings.map(row => row.verdict), ['likely', 'confirmed']);
+  assert.equal(model.partialFindings, false);
+});
+
+test('long evidence identifiers do not make duplicate pins consume the finding allowance', () => {
+  const pinned = Array.from({ length: 100 }, () => ({
+    goal: 'query', evidenceIds: ['e'.repeat(257)], verdict: 'likely', top: { addr: 4n },
+  }));
+  const model = collectReport({ autoReport: { report: {
+    pinned, findings: [{ title: 'another hit', verdict: 'confirmed', addr: 3n }],
+  } } });
+  assert.deepEqual(model.findings.map(row => row.verdict), ['likely', 'confirmed']);
+  assert.equal(model.partialFindings, false);
+});
+
+test('separate legacy occurrences can share a category, text and address', () => {
+  const findings = [5n, 6n].map(addr => ({ id: 'signal', text: 'same', addr: 3n, users: [addr] }));
+  const model = collectReport({ autoReport: { report: { findings } } });
+  assert.equal(model.findings.length, 2);
+  assert.equal(model.partialFindings, false);
+});
+
+test('canonical IDs with outer whitespace identify one pin across input lists', () => {
+  const pin = claimId => ({ goal: 'query', claimId, verdict: 'likely', top: { addr: 4n } });
+  const pinned = [pin(' claim-a '), ...Array.from({ length: 98 }, (_, i) => pin('other-' + i))];
+  const model = collectReport({ lastGoalContext: { goal: 'query', pinpoint: pin('claim-a') },
+    autoReport: { report: { pinned, findings: [{ title: 'last', verdict: 'confirmed' }] } } });
+  assert.equal(model.findings.length, 100);
+  assert.equal(model.findings.at(-1).verdict, 'confirmed');
+  assert.equal(model.partialFindings, false);
+});
+
+test('invalid recorded strings signal partial results without displacing later references', () => {
+  const strings = Array.from({ length: 256 }, (_, i) => ({ addr: i, text: 'reference-' + i }));
+  strings.splice(254, 0, { text: 'no address' }, { addr: 4, text: '' });
+  const deep = [];
+  for (let i = 0; i < strings.length; i += 16) deep.push({ strings: strings.slice(i, i + 16) });
+  const model = collectReport({ stringIndex: [{ addr: 257, text: 'ordinary' }], autoReport: { report: { deep } } });
+  assert.equal(model.index.strings.partial, true);
+  assert.equal(model.index.strings.rows.at(-1).text, 'reference-255');
+});
+
+test('both downloads flag invalid or truncated reference batches even on a complete index', () => {
+  for (const strings of [[null], [''], Array.from({ length: 17 }, (_, i) => 'string-' + i)]) {
+    const app = { stringIndex: [], lastGoalContext: { candidate: { strings } } };
+    const report = collectReport(app);
+    assert.equal(report.index.strings.partial, true);
+    assert.equal(report.index.strings.rows.length, strings.length === 17 ? 16 : 0);
+    for (const render of [reportHtml, reportMarkdown]) {
+      assert.match(render(report, { ja: false }), /Partial index/);
+      assert.match(render(report, { ja: true }), /索引は一部のみです/);
+    }
+  }
+});
+
+test('two parsed free-text goals sharing one function retain their own report rows', async () => {
+  const { parseGoal } = await import('../js/goals.js');
+  const pin = text => ({ goal: parseGoal(text), top: { addr: 4n }, verdict: 'likely' });
+  const a = pin('alphaWidget'), b = pin('betaWidget');
+  const model = collectReport({ lastGoalContext: { goal: a.goal, pinpoint: a },
+    autoReport: { report: { pinned: [a, b] } } });
+  assert.deepEqual(model.findings.map(row => row.goal), ['alphaWidget', 'betaWidget']);
+  assert.equal(model.partialFindings, false);
+});
+
+test('all bounded input lists disclose possible omissions of string references', () => {
+  const pin = { goal: 'HP', verdict: 'likely', top: { addr: 12n } };
+  for (const list of ['pinned', 'confirmed', 'goals', 'deep']) {
+    const row = list === 'goals' ? { goal: 'HP', pinned: pin } : pin;
+    const omitted = { strings: ['omitted'] };
+    const report = { [list]: [...Array(100).fill(row), { ...omitted, best: omitted, top: omitted }] };
+    const model = collectReport({ autoReport: { report }, stringIndex: [] });
+    assert.equal(model.index.strings.partial, true, list);
+    assert.deepEqual(model.index.strings.rows, []);
+  }
+});
+
+test('missing string index still discloses a malformed recorded reference', () => {
+  const model = collectReport({ lastGoalContext: { candidate: { strings: [null] } } });
+  for (const render of [reportHtml, reportMarkdown]) {
+    const output = render(model, { ja: false });
+    assert.match(output, /Partial index/);
+    assert.match(output, /Open Strings in Explorer/);
+  }
+});
+
+test('free-text pins use the full query as identity in both saved and active representations', async () => {
+  const { parseGoal } = await import('../js/goals.js');
+  const pin = (goal, goalId) => ({ goal, goalId, verdict: 'likely', top: { addr: 4n } });
+  const queries = ['Alpha finding', 'Beta finding', 'x'.repeat(256) + 'a', 'x'.repeat(256) + 'b'];
+  const report = { pinned: queries.map(text => pin(text, 'free')) };
+  assert.deepEqual(collectReport({ autoReport: { report } }).findings.slice(0, 2).map(r => r.goal), queries.slice(0, 2));
+  assert.equal(collectReport({ autoReport: { report } }).findings.length, 4);
+  const others = Array.from({ length: 98 }, (_, i) => pin('item ' + i));
+  report.pinned = [pin('alphaWidget'), pin('alphaWidget', 'free'), ...others];
+  report.findings = [{ title: 'final hit' }];
+  for (const goal of [{ free: true, text: 'alphaWidget' }, parseGoal('alphaWidget'), 'alphaWidget']) {
+    const model = collectReport({ lastGoalContext: { goal, pinpoint: pin(goal) }, autoReport: { report } });
+    assert.equal(model.findings.length, 100);
+    assert.equal(model.partialFindings, false);
+    assert.equal(model.findings.at(-1).goal, 'final hit');
+  }
+});
+
+test('changes in verdict do not make a second copy of a claim in either export', () => {
+  const pin = (addr, verdict = 'likely') => ({ goal: 'HP', claimId: 'pin-' + addr, verdict, top: { addr } });
+  const report = {
+    pinned: [pin(0, 'confirmed'), ...Array.from({ length: 98 }, (_, i) => pin(i + 1))],
+    findings: [{ title: 'Final recorded observation', verdict: 'confirmed', addr: 100 }],
+  };
+  const model = collectReport({ lastGoalContext: { goal: 'HP', pinpoint: pin(0) }, autoReport: { report } });
+  assert.equal(model.findings.length, 100);
+  assert.equal(model.partialFindings, false);
+  assert.equal(model.findings[0].verdict, 'likely');
+  for (const render of [reportHtml, reportMarkdown]) {
+    assert.match(render(model, { ja: false }), /Final recorded observation/);
+  }
+});
+
+test('a renamed function still identifies the same explicit pinned claim at its address', () => {
+  const pin = (claimId, addr, name) => ({ goal: 'HP', claimId, verdict: 'likely', top: { addr, name } });
+  for (const prefix of ['', 'x'.repeat(256)]) {
+    const active = pin('origin', 0n, prefix + 'current');
+    const saved = pin('origin', 0n, prefix + 'saved');
+    const report = { pinned: [saved, pin('another', 0n, 'current'), pin('origin', 1n, 'current')] };
+    const model = collectReport({ lastGoalContext: { goal: active.goal, pinpoint: active }, autoReport: { report } });
+    assert.deepEqual(model.findings.map(row => row.target.addr), [0n, 0n, 1n]);
+    assert.equal(model.partialFindings, false);
   }
 });
