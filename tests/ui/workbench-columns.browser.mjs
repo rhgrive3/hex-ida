@@ -195,6 +195,42 @@ async function columns() {
     assert.ok(b.width >= 480 && c.y + c.height <= 900, JSON.stringify([b, c]));
     assert.equal(await list.locator('[aria-current="true"]').innerText(), '_apply_damage');
   });
+  await check('desktop: #10182 embeds JetBrains Mono and separates calls, strings and numbers in both themes', async () => {
+    const code = page.locator('.ui-pseudocode');
+    const style = () => code.evaluate(async (el) => {
+      const font = getComputedStyle(el).fontFamily.split(',')[0].replace(/"/g, '');
+      const faces = await document.fonts.load('14px "' + font + '"', '0x10 <= a1');
+      const colors = ['fn', 'str', 'num', 'kw'].map(t => getComputedStyle(el.querySelector('.tok-' + t)).color);
+      return { font, embedded: faces.length > 0, ligatures: getComputedStyle(el).fontVariantLigatures,
+        background: getComputedStyle(el).backgroundColor, colors };
+    });
+    const setTheme = theme => page.evaluate(t => {
+      if (t) document.documentElement.dataset.theme = t;
+      else document.documentElement.removeAttribute('data-theme');
+    }, theme);
+    const saved = await page.locator('html').getAttribute('data-theme');
+    try {
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await setTheme('light');
+      const light = await style();
+      assert.equal(light.font, 'JetBrains Mono');
+      assert.equal(light.embedded, true);
+      assert.equal(light.ligatures, 'none');
+      assert.equal(light.background, 'rgb(255, 255, 255)');
+      assert.equal(new Set(light.colors).size, 4);
+      await setTheme(null);
+      const dark = await style();
+      assert.equal(dark.background, 'rgb(26, 27, 38)');
+      assert.equal(new Set(dark.colors).size, 4);
+      assert.ok(dark.colors.every((c, i) => c !== light.colors[i]));
+      await page.emulateMedia({ colorScheme: 'light' });
+      await setTheme('dark');
+      assert.deepEqual(await style(), dark);
+    } finally {
+      await setTheme(saved);
+      await page.emulateMedia({ colorScheme: null });
+    }
+  });
   await check('desktop: REG-WORKBENCH-COLUMNS: a pseudo-C line marks its instructions', async () => {
     await line(page, calculation).waitFor();
     await line(page, store).click();
@@ -337,6 +373,20 @@ async function narrower() {
     ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44 }],
   ]) {
     const { page, errors, close } = await open(width, height, options);
+    if (name === 'phone') await check('phone: #10182 keeps the jump and its full address in view', async () => {
+      await pseudocode(page, '_apply_damage');
+      await line(page, store).click();
+      const jump = page.locator('.ui-toolbar-addr-chip');
+      const target = page.locator('.ui-provenance-details button').first();
+      await target.waitFor();
+      assert.equal(await target.innerText(), '0x1000004AC');
+      assert.equal(await jump.getAttribute('data-addr'), await target.innerText());
+      for (const button of [jump, target]) {
+        const box = await button.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= width, JSON.stringify(box));
+        await button.click({ trial: true });
+      }
+    });
     await check(`${name}: REG-WORKBENCH-COLUMNS: shows only the columns it has room for`, async () => {
       await pseudocode(page, '_apply_damage');
       if (wants.pane) await page.locator('.ui-asm-row').first().waitFor();
@@ -494,10 +544,14 @@ async function narrowFrame() {
           hud.dataset.state = value;
           await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           const box = (selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; };
-          return { hud: box('#st-auto'), code: box('.viewwrap'), nav: box('.ui-bottom-nav') };
+          return { hud: box('#st-auto'), code: box('.viewwrap'), detail: box('#instruction-detail'), nav: box('.ui-bottom-nav') };
         }, state);
         const hit = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
         assert.ok(!hit(boxes.hud, boxes.code), `${state}: over the code ${JSON.stringify(boxes)}`);
+        if (name === 'phone') {
+          assert.ok(boxes.detail.bottom > boxes.detail.top, 'instruction explanation is open');
+          assert.ok(!hit(boxes.hud, boxes.detail), `${state}: over the explanation ${JSON.stringify(boxes)}`);
+        }
         assert.ok(!hit(boxes.hud, boxes.nav), `${state}: over the navigation ${JSON.stringify(boxes)}`);
         assert.ok(boxes.code.bottom - boxes.code.top >= 90, `${state}: the code keeps its room ${JSON.stringify(boxes)}`);
       }

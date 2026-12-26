@@ -525,12 +525,12 @@
   mask-image: linear-gradient(to right, transparent, #000 36px);
 }
 
-/* Pseudocode: display-only syntax colours on the dark code surface. */
+/* Pseudocode: display-only syntax colours on the code surface. */
 .product-ui-ready .ui-pseudocode .tok-kw { color: var(--syntax-flow); font-weight: 600; }
-.product-ui-ready .ui-pseudocode .tok-type { color: var(--syntax-reg); }
-.product-ui-ready .ui-pseudocode .tok-fn { color: var(--syntax-op); }
+.product-ui-ready .ui-pseudocode .tok-type { color: var(--syntax-type, var(--syntax-reg)); }
+.product-ui-ready .ui-pseudocode .tok-fn { color: var(--syntax-fn, var(--syntax-op)); }
 .product-ui-ready .ui-pseudocode .tok-num { color: var(--syntax-num); }
-.product-ui-ready .ui-pseudocode .tok-str { color: var(--syntax-reg); }
+.product-ui-ready .ui-pseudocode .tok-str { color: var(--syntax-str, var(--syntax-reg)); }
 .product-ui-ready .ui-pseudocode .tok-cmt { color: var(--syntax-muted); font-style: italic; }
 /* The typedef header is folded until asked for; Copy still includes it. */
 .product-ui-ready .ui-pseudocode.fold-prelude:not(.show-prelude) .ui-pseudocode-line.prelude { display: none; }
@@ -775,7 +775,7 @@
 }
 .product-ui-ready .ui-pseudocode .tok-fn-link:hover,
 .product-ui-ready .ui-pseudocode .tok-fn-link:focus-visible {
-  color: #cfe3ff;
+  color: var(--syntax-fn, var(--syntax-op));
   text-decoration-style: solid;
 }
 .product-ui-ready .ui-pseudocode .tok-str-link:hover,
@@ -912,7 +912,7 @@
 }
 .product-ui-ready .ui-pseudocode .tok-addr-link:hover,
 .product-ui-ready .ui-pseudocode .tok-addr-link:focus-visible {
-  color: #cfe3ff;
+  color: var(--syntax-fn, var(--syntax-op));
   text-decoration-style: solid;
 }
 
