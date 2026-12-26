@@ -8,7 +8,11 @@ import path from 'node:path';
 // Regression: tests/ci/build-audit.test.mjs.
 export async function replaceBuildOutputs(outputs, publish) {
   const parent = path.dirname(outputs[0]);
-  const backup = path.join(parent, `.tmp-${path.basename(outputs[0])}-previous`);
+  const lock = path.join(parent, `.tmp-${path.basename(outputs[0])}-previous`);
+  // Only the child spawned by runPrebuild can participate in its transaction.
+  const nested = process.env.HEX_PREBUILD_LOCK === lock &&
+    fs.existsSync(path.join(lock, `parent-${process.ppid}`));
+  const backup = nested ? lock + '-child' : lock;
   fs.mkdirSync(backup, { mode: 0o700 });
   const moved = [];
   let keepBackup = false;

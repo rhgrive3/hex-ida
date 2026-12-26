@@ -1141,7 +1141,7 @@ export function createMcpServer(options = {}) {
 
     if (rootDirReal) {
       const relBefore = path.relative(rootDirReal, candidate);
-      if (relBefore.startsWith('..') || path.isAbsolute(relBefore)) {
+      if (relBefore === '..' || relBefore.startsWith('..' + path.sep) || path.isAbsolute(relBefore)) {
         throw new Error(`Access denied: path escapes configured --root (${rootDirReal})`);
       }
     }
@@ -1155,7 +1155,7 @@ export function createMcpServer(options = {}) {
 
     if (rootDirReal) {
       const relAfter = path.relative(rootDirReal, real);
-      if (relAfter.startsWith('..') || path.isAbsolute(relAfter)) {
+      if (relAfter === '..' || relAfter.startsWith('..' + path.sep) || path.isAbsolute(relAfter)) {
         throw new Error(`Access denied: resolved symlink escapes configured --root (${rootDirReal})`);
       }
     }
@@ -2658,10 +2658,9 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       showHelp = true;
-    } else if (arg === '--root' && i + 1 < argv.length) {
-      rootDir = argv[++i];
-    } else if (arg.startsWith('--root=')) {
-      rootDir = arg.slice('--root='.length);
+    } else if (arg === '--root' || arg.startsWith('--root=')) {
+      rootDir = arg === '--root' ? argv[++i] : arg.slice('--root='.length);
+      if (!rootDir?.trim() || rootDir.startsWith('--')) throw new Error('--root requires a directory');
     } else if (arg === '--max-bytes' && i + 1 < argv.length) {
       maxBinaryBytes = Number(argv[++i]);
     } else if (arg.startsWith('--max-bytes=')) {
@@ -2700,7 +2699,7 @@ async function runCli() {
 
   const server = createMcpServer({ rootDir, maxBinaryBytes });
   let chain = Promise.resolve();
-  let shuttingDown = false;
+  let shutdownPromise;
 
   const writeResponse = (response, mode) => {
     if (!response) return;
@@ -2744,12 +2743,10 @@ async function runCli() {
     },
   });
 
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const shutdown = () => shutdownPromise ??= (async () => {
     try { await chain; } catch { /* ignore */ }
     try { await server.close(); } catch { /* ignore */ }
-  };
+  })();
 
   process.stdin.on('data', (chunk) => {
     decoder.push(chunk);
@@ -2782,5 +2779,8 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  void runCli();
+  runCli().catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
 }

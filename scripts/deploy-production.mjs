@@ -1,3 +1,4 @@
+import { withOutputRollback } from './output-rollback.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -122,6 +123,35 @@ function stripWranglerBuildCommandBytes(approvedConfig) {
 `, 'utf8');
 }
 
+export function describeDeployError(error) {
+  if (!(error instanceof Error)) return 'Production deploy failed.';
+  return error instanceof AggregateError
+    ? [error.message, ...error.errors.map(describeDeployError)].join('\n')
+    : error.message;
+}
+
+export function runPrebuild(run, root = repoRoot) {
+  const outputs = ['dist', '.runtime-build', 'userscript/hex.user.template.js',
+    'userscript/release-version.json', 'js/userscript/deployment-identity.generated.js'];
+  // Exclude standalone publishers throughout snapshot, both steps and recovery.
+  const lock = resolve(root, '.tmp-dist-previous');
+  fs.mkdirSync(lock, { mode: 0o700 });
+  try {
+    fs.writeFileSync(resolve(lock, `parent-${process.pid}`), '', { flag: 'wx' });
+    const env = { ...process.env, HEX_PREBUILD_LOCK: lock };
+    return withOutputRollback(root, 'production', outputs.map(file => resolve(root, file)), () => {
+      for (const [script, label] of [[userscriptBuilderPath, 'userscript'], [deploymentIdentityPath, 'deployment identity']]) {
+        const result = run(process.execPath, [script], { cwd: root, stdio: 'inherit', env });
+        const status = subprocessStatus(result, `Production ${label} prebuild`);
+        if (status !== 0) return status;
+      }
+      return 0;
+    });
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+  }
+}
+
 export function runProductionDeploy({
   run = spawnSync,
   args = [],
@@ -148,8 +178,8 @@ export function runProductionDeploy({
   esbuildImpl = null,
   onCleanupError = (error, details) => console.warn(
     details.deploymentCommitted
-      ? `Production deployment succeeded, but snapshot cleanup failed: ${error?.message || error}`
-      : `Production deploy snapshot cleanup failed after status ${details.status}: ${error?.message || error}`,
+      ? `Production deployment succeeded, but snapshot cleanup failed: ${describeDeployError(error)}`
+      : `Production deploy snapshot cleanup failed after status ${details.status}: ${describeDeployError(error)}`,
   ),
 } = {}) {
   if (args.length) throw new Error('Production deploy does not accept Wrangler config or environment overrides; edit wrangler.jsonc and retry.');
@@ -169,19 +199,8 @@ export function runProductionDeploy({
   const configRoot = dirname(resolve(configPath));
 
   if (prebuild) {
-    const prebuildUserscript = run(process.execPath, [userscriptBuilderPath], {
-      cwd: repoRoot,
-      stdio: 'inherit',
-    });
-    const userscriptStatus = subprocessStatus(prebuildUserscript, 'Production userscript prebuild');
-    if (userscriptStatus !== 0) return userscriptStatus;
-
-    const prebuildIdentity = run(process.execPath, [deploymentIdentityPath], {
-      cwd: repoRoot,
-      stdio: 'inherit',
-    });
-    const identityStatus = subprocessStatus(prebuildIdentity, 'Production deployment identity prebuild');
-    if (identityStatus !== 0) return identityStatus;
+    const status = runPrebuild(run);
+    if (status !== 0) return status;
   }
   const token = randomUUIDImpl();
   const snapshotPath = resolve(snapshotDirectory, `.wrangler.production-snapshot-${process.pid}-${token}.jsonc`);
@@ -608,7 +627,7 @@ export function main(args = process.argv.slice(2), {
       esbuildImpl,
     });
   } catch (error) {
-    reportError(error instanceof Error ? error.message : 'Production deploy failed.');
+    reportError(describeDeployError(error));
     return 1;
   }
 }

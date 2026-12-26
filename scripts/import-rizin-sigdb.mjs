@@ -4,6 +4,7 @@
 // third_party/rizin-sigdb/ and emits optimized HSIG1 packs + manifest.json
 // under dist/hexsig-hub/.
 
+import { withOutputRollback } from './output-rollback.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -815,6 +816,7 @@ export function extractFunctionsFromMachO64(buf, { tag = '' } = {}) {
   }
   const ncmds = dv.getUint32(16, true);
   let off = 32;
+  let sectionCount = 0, textSection = 0;
   let textFileOff = 0;
   let textSize = 0;
   let textVmAddr = 0;
@@ -830,12 +832,16 @@ export function extractFunctionsFromMachO64(buf, { tag = '' } = {}) {
     if (cmdsize < 8 || off + cmdsize > buf.length) break;
     if (cmd === 0x19) {
       // LC_SEGMENT_64
+      if (cmdsize < 72) return [];
       const nsects = dv.getUint32(off + 64, true);
+      if (nsects > (cmdsize - 72) / 80) return [];
       let soff = off + 72;
       for (let s = 0; s < nsects && soff + 80 <= off + cmdsize; s++) {
         const sectname = Buffer.from(buf.subarray(soff, soff + 16)).toString('ascii').replace(/\0.*$/, '');
         const segname = Buffer.from(buf.subarray(soff + 16, soff + 32)).toString('ascii').replace(/\0.*$/, '');
+        ++sectionCount;
         if (sectname === '__text' && segname === '__TEXT') {
+          textSection = sectionCount;
           textVmAddr = Number(dv.getBigUint64(soff + 32, true));
           textSize = Number(dv.getBigUint64(soff + 40, true));
           textFileOff = dv.getUint32(soff + 48, true);
@@ -843,6 +849,7 @@ export function extractFunctionsFromMachO64(buf, { tag = '' } = {}) {
         soff += 80;
       }
     } else if (cmd === 0x02) {
+      if (cmdsize < 24) return [];
       // LC_SYMTAB
       symoff = dv.getUint32(off + 8, true);
       nsyms = dv.getUint32(off + 12, true);
@@ -864,8 +871,8 @@ export function extractFunctionsFromMachO64(buf, { tag = '' } = {}) {
     const nType = buf[eoff + 4];
     const nSect = buf[eoff + 5];
     const nValue = Number(dv.getBigUint64(eoff + 8, true));
-    // N_SECT (0x0e) in section 1 (__text), non-stab
-    if ((nType & 0xe0) !== 0 || (nType & 0x0e) !== 0x0e || nSect !== 1) continue;
+    // CLI-R9-004: n_sect is one-based across all segments, not just __TEXT.
+    if ((nType & 0xe0) !== 0 || (nType & 0x0e) !== 0x0e || nSect !== textSection) continue;
     if (strx >= strsize || stroff + strx >= buf.length) continue;
     let end = stroff + strx;
     while (end < stroff + strsize && end < buf.length && buf[end] !== 0) end++;
@@ -1051,7 +1058,22 @@ export function runImportRizinSigdb({
   quiet = false,
 } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(outDir, '.tmp-packs-'));
+  try {
+    const manifest = compilePacks(sigDir, iosObjDir, stage, quiet);
+    const names = [...manifest.packs.map(pack => pack.file), 'manifest.json'];
+    const outputs = names.map(name => path.join(outDir, name));
+    withOutputRollback(outDir, 'sigdb', outputs, () => {
+      names.forEach((name, index) => fs.renameSync(path.join(stage, name), outputs[index]));
+      return 0;
+    });
+    return manifest;
+  } finally {
+    fs.rmSync(stage, {recursive:true,force:true});
+  }
+}
 
+function compilePacks(sigDir, iosObjDir, outDir, quiet) {
   const packs = [];
   let totalExtracted = 0;
   let totalEntries = 0;
