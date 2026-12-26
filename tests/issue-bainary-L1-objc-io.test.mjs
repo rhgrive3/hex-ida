@@ -78,6 +78,68 @@ test('pagedReader handles unmapped page start, region-end crossing, and 100 conc
   assert.equal(calls.length - callsBeforeNeg, 1, 'unmapped range must be negative-cached');
 });
 
+test('REG-OBJC-CACHE-INDEX: disjoint misses and interior hits avoid full cache walks', async () => {
+  // Count actual iteration work, independent of machine speed. Only substitute
+  // Map while constructing this reader synchronously, before any async reads.
+  let visited = 0;
+  const NativeMap = Map;
+  let get;
+  let reads = 0;
+  try {
+    globalThis.Map = class extends NativeMap {
+      *[Symbol.iterator]() {
+        for (const pair of super[Symbol.iterator]()) {
+          visited++;
+          yield pair;
+        }
+      }
+    };
+    get = pagedReader(async (addr, len) => {
+      reads++;
+      return addr % 65536n === 0n ? null : new Uint8Array(len).fill(7);
+    });
+  } finally {
+    globalThis.Map = NativeMap;
+  }
+  for (let i = 0; i < 96; i++) {
+    const page = BigInt(i * 65536);
+    assert.equal((await get(page + 8n, 4))[0], 7);
+    assert.equal((await get(page + 16n, 4))[0], 7);
+  }
+  assert.equal(reads, 192, 'one page miss and one direct read per page');
+  assert.ok(visited <= 96 * 4, `visited ${visited} unrelated cache entries`);
+});
+
+test('REG-OBJC-CACHE-INDEX: concurrent overlapping reads retain exact/page priority and LRU order', async () => {
+  const calls = [];
+  const get = pagedReader(async (addr, len) => {
+    calls.push([addr, len]);
+    return new Uint8Array(len).fill(Number(addr));
+  }, 8, 8);
+  await Promise.all([get(6n, 14), get(4n, 20), get(8n, 8)]);
+  assert.equal((await get(9n, 1))[0], 8, 'aligned page precedes overlapping direct reads');
+  assert.equal((await get(6n, 1))[0], 6, 'exact hit touches [6,20)');
+  assert.equal((await get(18n, 1))[0], 4, 'oldest complete overlap wins');
+  assert.equal((await get(18n, 1))[0], 6, 'successful overlap moves to the end');
+  assert.equal((await get(18n, 7))[0], 4, 'longest partial wins and is stitched to the next page');
+  assert.deepEqual(calls, [[6n, 14], [4n, 20], [8n, 8], [24n, 8]]);
+});
+
+test('REG-OBJC-CACHE-INDEX: replacement and eviction remove every cross-page reference', async () => {
+  const calls = [];
+  const get = pagedReader(async (addr, len) => {
+    calls.push([addr, len]);
+    return new Uint8Array(len).fill(calls.length);
+  }, 4096, 3, { maxBytes: 9000 });
+  await Promise.all([get(0n, 5000), get(0n, 9000)]);
+  assert.equal((await get(4100n, 1))[0], 2, 'longer read replaced the older prefix');
+  assert.equal((await get(8196n, 1))[0], 2, 'third page shares the same entry');
+  await get(12288n, 1);
+  assert.equal((await get(4100n, 1))[0], 4, 'second page was evicted');
+  assert.equal((await get(8196n, 1))[0], 5, 'third page was evicted');
+  assert.deepEqual(calls, [[0n, 5000], [0n, 9000], [12288n, 4096], [4096n, 4096], [8192n, 4096]]);
+});
+
 test('pagedReader uses LRU eviction bounded by byte budget', async () => {
   const calls = [];
   const read = async (addr, len) => {

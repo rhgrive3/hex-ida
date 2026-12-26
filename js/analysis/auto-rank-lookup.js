@@ -1,7 +1,7 @@
 // @ts-check
 import { GOALS, fieldVocab, presetRankLexicon } from '../goals.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
-import { scanLexicon } from './auto-rank-text.js';
+import { scanLexicon, selectorMaskBatch } from './auto-rank-text.js';
 
 const TYPES = ['','int','float','bool','object','cstring','class','selector','block','pointer'];
 const TARGETS = ['any','number','bool'];
@@ -17,7 +17,7 @@ function role(index) {
 // Per-investigation sparse lookup tables. Prewarm whole metadata columns;
 // an address or newly supplied spelling still goes to the same native engine.
 export function automaticLookups(dictionary) {
-  const tables = new Map();
+  const tables = new Map(), masks = new Map();
   const investigation = Object.freeze({});
   function load(mode, values) {
     if (!tables.has(mode)) tables.set(mode, new Map());
@@ -29,14 +29,32 @@ export function automaticLookups(dictionary) {
       table.set(text, []);
     }
     if (texts.length) {
-      const rows = scanLexicon(dictionary, texts, mode);
+      // A failed native batch must leave missing spellings retryable.
+      let rows;
+      try {
+        rows = scanLexicon(dictionary, texts, mode);
+      } catch (error) {
+        for (const text of texts) table.delete(text);
+        throw error;
+      }
       for (const row of rows) {
         const hits = table.get(texts[row.index]);
         hits[row.id] = row;
-        if (mode === 15) hits.mask = row.flags;
+        if (mode === 2) hits.mask = row.flags;
+        if (mode === 15) masks.set(texts[row.index],row.flags);
       }
     }
     return table;
+  }
+  function preloadSelectors(values) {
+    const missing = new Set();
+    for (const text of values) {
+      if (typeof text === 'string' && text && !masks.has(text)) missing.add(text);
+    }
+    if (!missing.size) return;
+    const texts=Array.from(missing);
+    const columns=selectorMaskBatch(dictionary,texts);
+    for(let i=0;i<texts.length;++i) masks.set(texts[i],columns[i]);
   }
   let typeFits;
   function forGoal(goal) {
@@ -72,16 +90,25 @@ export function automaticLookups(dictionary) {
         (run,buffer,ptr) => run(ptr,192) ? null : new Uint8Array(buffer,ptr,192).slice());
       return fits[typeFits[want*64+typeCode(type)]];
     }
+    const hasName = text => !!(masks.get(text) & (1 << i));
     return {
-      text:text => match(2,text), name:name => match(15,name), field, describe, symbol, type, want,
+      text:text => match(2,text), field, describe, symbol, type, want,
+      // REG-LEXICON-COLUMNS. A cached miss is authoritative for this
+      // column only. Request the sparse details only for a scored hit.
+      name:text => masks.has(text) && !hasName(text) ? null : match(15,text),
+      hasName(text) {
+        if (!masks.has(text)) preloadSelectors([text]);
+        return hasName(text);
+      },
       investigation, column:i+1,
       fieldMasks:text => tables.get(14)?.get(text)?.[31],
-      selectorMask:text => tables.get(15)?.get(text)?.mask || 0,
+      classMask:text => tables.get(2)?.get(text)?.mask || 0,
+      selectorMask:text => masks.get(text) || 0,
       scope:text => row(16,text)?.flags || 0,
       preload(names, selectors, members) {
         load(2,names);
         load(16,names);
-        load(15,selectors);
+        if (selectors.length) preloadSelectors(selectors);
         load(14,members);
       },
     };

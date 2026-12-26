@@ -177,6 +177,53 @@ bool sites(double* p,unsigned n,unsigned m,bool resolve=false) {
   p[0]=count;
   return true;
 }
+// REG-VERIFY-SITES (tests/wasm-auto-fusion.test.mjs). Only the first
+// occurrence of a function needs an owner lookup. Keep address identity
+// and load/store counts distinct: a repeated address still counts as a hit.
+bool site_queries(double* p, unsigned n) {
+  const double* input = p + H + (Site-7)*n;
+  for (unsigned i=0; i<n; ++i) {
+    double* r=p+H+Site*i;
+    for (unsigned j=0; j<6; ++j) r[j]=*input++;
+    r[12]=*input++;
+    if (!index_ok(r[12],2)) return false;
+  }
+  if (!site_keys(p,n)) return false;
+  double* packed=p+H;
+  for (unsigned i=0; i<n; ++i) {
+    const double* r=p+H+Site*i;
+    packed[3*i]=r[6]; packed[3*i+1]=r[7]; packed[3*i+2]=r[12];
+  }
+  unsigned count=0;
+  for (unsigned i=0; i<n; ++i) if (packed[3*i]==i) packed[3*n+count++]=i;
+  p[0]=count;
+  return true;
+}
+
+bool site_groups(double* p, unsigned n, unsigned m) {
+  const double* input=p+H+(Site-5)*n-1;
+  p[0]=*input++;
+  if (!index_ok(p[0],m+1)) return false;
+  for (unsigned i=0; i<n; ++i) {
+    double* r=p+H+Site*i;
+    for (unsigned j=0; j<5; ++j) r[j]=*input++;
+    if (!index_ok(r[0],i+1) || !index_ok(r[1],i+1) || !index_ok(r[2],2)) return false;
+    for (unsigned j=5; j<Site; ++j) r[j]=0;
+  }
+  if (!sites(p,n,m,true)) return false;
+  // Use the two obsolete key columns to link each first-seen address into
+  // its group. Reverse insertion preserves encounter order without a JS scan.
+  for (unsigned i=0; i<n; ++i) p[H+Site*i]=0;
+  for (unsigned i=n; i; --i) {
+    double* r=p+H+Site*(i-1);
+    if (!r[12]) continue;
+    double& head=p[H+Site*(unsigned(r[10])-1)];
+    r[1]=head;
+    head=i;
+  }
+  return true;
+}
+
 // Class ranges and fields are stored once per batch. An explicit non-self
 // access is never promoted, even when it uses a known offset variable.
 bool lookup(double* p,unsigned n,unsigned m) {
@@ -224,6 +271,8 @@ bool dispatch(double* p,unsigned bytes,unsigned cmd,unsigned n,unsigned m) {
     }
     return true;
   }
+  if (cmd==22 && !m && bytes==8*(H+n*Site)) return site_queries(p,n);
+  if (cmd==23 && bytes==8*(H+n*Site+m)) return site_groups(p,n,m);
   if(cmd==17 && !m && bytes==8*(H+n*Site)) return site_keys(p,n);
   if (cmd==12 && n<=1024 && m<=65536 && bytes==8*(H+8*n+6*m)) return lookup(p,n,m);
   if (cmd==13 && bytes==8*(H+n)) {

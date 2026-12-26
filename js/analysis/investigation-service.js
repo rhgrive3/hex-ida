@@ -16,6 +16,7 @@ import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
 import { searchInvestigationStrings } from './investigation-string-search.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
+import { takeRegionFieldRows } from '../backend.js';
 
 const SERVICES = new WeakMap();
 const THRESHOLD_LEAD_LIMIT = 2;
@@ -1139,11 +1140,16 @@ export class InvestigationService {
       try {
         for (const region of execRegions(this.app)) {
           abortIfNeeded(activeSignal);
-          const request = this.app.backend.fieldAccessMany(region.id, offsets, autoWasm);
+          const request = this.app.backend.fieldAccessMany(region.id, offsets, autoWasm, true);
           const result = await requestWithSignal(request, activeSignal);
           for (const [key, rows] of result || []) {
             const current = merged.get(key) || [];
-            current.push(...(rows || []).map((row) => ({ ...row, regionId:region.id })));
+            // The automatic packet projection already owns a fresh array
+            // and binds its region. Custom scanners may still return bare rows.
+            if (autoWasm && takeRegionFieldRows(rows, region.id)) {
+              if (!current.length) { merged.set(key, rows); continue; }
+              for (const row of rows) current.push(row);
+            } else for (const row of rows || []) current.push({ ...row, regionId:region.id });
             merged.set(key, current);
           }
         }

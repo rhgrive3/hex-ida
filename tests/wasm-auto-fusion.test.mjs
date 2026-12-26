@@ -84,6 +84,21 @@ test('preset field evidence survives batch boundaries and rejects incomplete acc
       assert.deepEqual(details,buildFieldEvidence(r,manual,opts));
       assert.equal(verified,details.evidence.some(e=>e.code==='access-proven'));
     }
+    // Varying name strength and incomplete proof rows must
+    // survive the small-query permutation with the original detail indices.
+    const sample=rows.slice(0,120);
+    const fuseOpts={candidates:500,calibration:[{score:0,observed:0.1},{score:1,observed:0.8}]};
+    const expected=sample.map((row,i)=>({row,builtEv:actual[i],evidence:actual[i].evidence}));
+    autoEvidence.fuseBatch(expected,fuseOpts);
+    autoEvidence.order(expected,true);
+    const ranked=autoEvidence.rankFields(sample,goal,opts,fuseOpts,120);
+    assert.equal(ranked.length,sample.length);
+    for (const [i,{row,builtEv,fusion}] of ranked.entries()) {
+      assert.equal(row,expected[i].row);
+      assert.deepEqual(builtEv,expected[i].builtEv);
+      assert.deepEqual(fusion,expected[i].fusion);
+      assert.deepEqual(autoEvidence.explain(fusion),autoEvidence.explain(expected[i].fusion));
+    }
   }
 });
 
@@ -196,6 +211,11 @@ test('automatic proof source selection rejects invalid overrides and incomplete 
       const {verified,...details}=actual[i];
       assert.deepEqual(details,buildFieldEvidence(r,manual,opts),String(i));
       assert.equal(verified,details.evidence.some(e=>['access-proven','access-verified'].includes(e.code)));
+    }
+    const fuseOpts={candidates:100};
+    for (const {row,builtEv,fusion} of autoEvidence.rankFields(rows,goal,opts,fuseOpts,400)) {
+      assert.deepEqual(builtEv,actual[rows.indexOf(row)]);
+      assert.deepEqual(fusion,autoEvidence.fuse(builtEv.evidence,fuseOpts));
     }
   }
 });
@@ -332,5 +352,157 @@ test('REG-AUTO-FIELD-DECISION uses the strongest rival and all verification gate
     }
     assert.notEqual(ex.hex_auto_fusion(p,bytes-8,20,1,0),0);
     assert.equal(ex.hex_auto_fusion(p,bytes,20,1,0),0);
+  } finally {ex.hex_engine_scratch_reset();}
+});
+
+test('REG-VERIFY-COMPACT: bounds, dirty scratch and packet-local evidence identities',()=>{
+  const ex=getHexEngineExports(), capacity=2*(52+22);
+  const p=ex.hex_engine_scratch_alloc(capacity*8);
+  try {
+    const block=new Float64Array(ex.memory.buffer,p,capacity);
+    const run=(input,rows=1)=>{
+      const words=2*52+rows*22;
+      block.fill(NaN);
+      block.set(input,words-input.length);
+      return ex.hex_auto_fusion(p,words*8,21,2,input.length);
+    };
+    const record=(code,source,correlation)=>[1,0,4,0,0.1, code,0,1,3,source,correlation,4,1,50,NaN,NaN,NaN];
+    const empty=[0,0,4,0,0.2], one=record(2,1,0);
+    assert.notEqual(run([...empty,...one.slice(0,-1)]),0);
+    assert.notEqual(run([...empty,...one,0]),0);
+    assert.notEqual(run([...one,...one]),0);
+    for(const [idx,value] of [[0,0.5],[1,8193],[8,32],[9,65536],[10,-1]]) {
+      const corrupt=one.slice(); corrupt[idx]=value;
+      assert.notEqual(run([...empty,...corrupt]),0);
+    }
+    assert.equal(run([...empty,...one]),0);
+    assert.equal(block[0],0.2);
+    assert.equal(block[52],0.1);
+    assert.equal(block[52+5],1);
+    assert.equal(block[52+8],1);
+    // #10185: two rows across both candidates allow source and correlation IDs up to 2.
+    // Code 3 is valid because codes come from a separate dictionary.
+    const pair=(source,correlation)=>run([...record(2,1,1),...record(3,source,correlation)],2);
+    assert.equal(pair(2,2),0);
+    assert.notEqual(pair(3,2),0);
+    assert.notEqual(pair(2,3),0);
+  } finally { ex.hex_engine_scratch_reset(); }
+  const rows=Array.from({length:256},(_,i)=>({evidence:[
+    evidence('field-name-exact',1,{sourceKey:'unique'+i}),
+    evidence('type-numeric',1,{sourceKey:'unique'+i}),
+    evidence('type-declared',1,{sourceKey:'shared'}),
+  ]}));
+  autoEvidence.fuseBatch(rows);
+  for (const row of rows) close(row.fusion,manualEvidence.fuse(row.evidence));
+});
+
+test('REG-VERIFY-SITES: native grouping publishes only first addresses and rejects corrupt group references',()=>{
+  const sites=[1n,2n,1n,3n,2n,4n].map((addr,i)=>({addr,kind:i%2?'load':'store'}));
+  const program={functionStartOf:addr=>addr%2n};
+  const fields={ownersOf:()=>[],ownerOf:()=>null};
+  assert.deepEqual(autoEvidence.location.groupSites(sites,program,fields,'X'),groupSites(sites,program,fields,'X'));
+  const ex=getHexEngineExports(), words=52+14*2, p=ex.hex_engine_scratch_alloc(words*8);
+  try {
+    const view=new Float64Array(ex.memory.buffer,p,words);
+    const keys=[0,0,1,0,0,2,0, 0,0,1,0,0,3,1];
+    view.fill(NaN);
+    view.set(keys,words-keys.length);
+    assert.equal(ex.hex_auto_fusion(p,words*8,22,2,0),0);
+    assert.equal(view[0],1);
+    assert.deepEqual([...view.slice(52,59)],[0,0,0,0,1,1,0]);
+    for (const id of [0.5,-1,2,NaN,0]) {
+      view.fill(NaN);
+      view.set([0,0,0,0,0,0,id,1,1,0,0],words-11);
+      assert.equal(ex.hex_auto_fusion(p,words*8,23,2,0)===0,id===0);
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-AUTO-PRESET-FUSION: one global shortlist across packets preserves factory evidence, attribution and calibration', () => {
+  const goal=goalFromPreset('money');
+  bindAutoGoal(goal,{type:t=>t.fit});
+  const type={kind:'int',fit:'fit'}, hit={term:'coins',score:1,exact:true};
+  const rows=Array.from({length:2051},(_,i)=>({
+    key:i===2050 ? 'A' : '対象'+i, source:'cxx',cxx:true,cls:{name:'Wallet'},
+    iv:{name:'_coins',type,size:4,offset:i,anonymous:i===0,property:{name:'coins',type}},
+    nameHit:hit,propHit:hit,fit:'fit',accessors:{getter:{sel:'coins'},setter:{sel:'setCoins:'}},
+    proof:{proofId:' p ',accessProven:true,loads:1,offset:i,provenance:{producer:'index',language:'cxx'}},
+    ctx:{categoryHit:true,category:'store',nameHit:hit,siblings:3,selectors:1,strings:1,
+      vendorConflict:true,vendor:{confidence:'high'}},
+  }));
+  const evidenceTable=loadEvidenceTableV2({
+    schemaVersion:EVIDENCE_TABLE_V2_SCHEMA,corpusSha256:'a'.repeat(64),tableSha256:'b'.repeat(64),
+    lrTable:{'field-name-exact':{...EVIDENCE['field-name-exact'],lr:140}},
+    familyCaps:Object.fromEntries(Object.values(FAMILY).map(f=>[f,1000])),
+    calibrationCurve:[{score:0,observed:0.1},{score:1,observed:0.8}],
+  });
+  const opts={pointerBytes:4};
+  const prior=autoEvidence.fieldPrior(rows,4000,true);
+  assert.equal(prior,3999);
+  const fuseOpts={candidates:prior,evidenceTable,familyCaps:{name:123}};
+  const before=getWasmCallCount('auto_fusion');
+  const result=autoEvidence.rankFields(rows,goal,opts,fuseOpts,4);
+  assert.equal(getWasmCallCount('auto_fusion')-before,4,'two packets, global order, detailed shortlist');
+  assert.equal(result[0].row,rows.at(-1));
+  assert.equal(result[0].builtEv.evidence.length,13);
+  const expected=autoEvidence.fieldEvidence(rows,goal,opts).map((builtEv,i)=>({
+    builtEv,key:rows[i].key,source:rows[i].source,evidence:builtEv.evidence,
+  }));
+  autoEvidence.fuseBatch(expected,fuseOpts);
+  autoEvidence.order(expected,true);
+  assert.equal(result.length,4);
+  for (const [i,{row,builtEv,fusion}] of result.entries()) {
+    assert.equal(row.key,expected[i].key);
+    assert.deepEqual(builtEv,expected[i].builtEv);
+    assert.deepEqual(fusion,expected[i].fusion);
+    assert.deepEqual(autoEvidence.explain(fusion),autoEvidence.explain(expected[i].fusion));
+    assert.deepEqual(autoEvidence.fuse(builtEv.evidence,fuseOpts),fusion);
+    for (const item of [...fusion.items,...autoEvidence.explain(fusion)]) {
+      assert.ok(builtEv.evidence.some(e=>e.code===item.code && e.detail===item.detail));
+    }
+  }
+  const conflict={...rows[0],nameHit:null,propHit:null,fit:'conflict',
+    iv:{...rows[0].iv,property:{name:'coins',type:{fit:'conflict'}}}};
+  const [duplicate]=autoEvidence.rankFields([conflict],goal,opts,fuseOpts,1);
+  const reason=autoEvidence.explain(duplicate.fusion).find(e=>e.code==='type-conflict');
+  assert.equal(reason.count,2);
+  assert.equal(reason.detail,duplicate.builtEv.evidence[0].detail);
+  assert.deepEqual(duplicate.fusion,autoEvidence.fuse(duplicate.builtEv.evidence,fuseOpts));
+  const malformed={...rows[1],ctx:{selectors:'bad',strings:'bad',vendorConflict:true}};
+  const [invalid]=autoEvidence.rankFields([malformed],goal,opts,fuseOpts,1);
+  const [legacy]=autoEvidence.fieldEvidence([malformed],goal,opts);
+  assert.deepEqual(invalid.builtEv,legacy);
+  assert.deepEqual(invalid.fusion,autoEvidence.fuse(legacy.evidence,fuseOpts));
+  assert.throws(()=>autoEvidence.rankFields(rows,goal,opts,{calibration:Array(8193)},4),{code:'AUTO_WASM_REQUIRED'});
+  assert.throws(()=>autoEvidence.rankFields(rows,goalFromPreset('money'),opts,fuseOpts,4),{code:'AUTO_WASM_REQUIRED'});
+  const previous=globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE='js';
+    assert.throws(()=>autoEvidence.rankFields(rows.slice(0,1),goal,opts,fuseOpts,4),{code:'AUTO_WASM_REQUIRED'});
+  } finally {
+    if (previous===undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=previous;
+  }
+});
+
+test('REG-AUTO-PRESET-FUSION: reject truncated and oversized field packets, including the overlapping final row',()=>{
+  const ex=getHexEngineExports(), prefix=52+19*12, capacity=prefix+2*(20+52+13*22);
+  const p=ex.hex_engine_scratch_alloc(capacity*8);
+  try {
+    const d=new Float64Array(ex.memory.buffer,p,capacity);
+    for (const [cmd,stride] of [[24,23],[25,20+52+13*22]]) {
+      const words=prefix+2*stride;
+      d.fill(0);
+      assert.equal(ex.hex_auto_fusion(p,words*8,cmd,2,0),0);
+      assert.notEqual(ex.hex_auto_fusion(p,(words-1)*8,cmd,2,0),0);
+      assert.notEqual(ex.hex_auto_fusion(p,words*8,cmd,2049,0),0);
+      assert.notEqual(ex.hex_auto_fusion(p,words*8,cmd,2,8193),0);
+      d.fill(0);
+      d[words-23+4]=15;
+      assert.notEqual(ex.hex_auto_fusion(p,words*8,cmd,2,0),0);
+      d.fill(0);
+      d[words-23]=131072;
+      assert.notEqual(ex.hex_auto_fusion(p,words*8,cmd,2,0),0);
+    }
   } finally {ex.hex_engine_scratch_reset();}
 });

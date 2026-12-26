@@ -260,113 +260,129 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
   const maxBytes = pagedBudgetInteger(options?.maxBytes, maxPages * pageBytes, 0);
   const signal = options?.signal ?? null;
   const pageSizeBig = BigInt(pageBytes);
-  const segments = new Map(); // key: start.toString() -> { start, end, bytes }
+  // The I/O cache retains JS views returned by the asynchronous reader.
+  // Index those views here to avoid a WASM call or byte copy per tiny read.
+  const segments = new Map(); // BigInt start -> entry
+  let oldest = null;
+  let newest = null;
+  let serial = 0n;
   let totalBytes = 0;
-  const negRanges = new Map(); // key: start.toString() -> { start, end }
+  const negatives = new Set(); // only exact failed read addresses
   const MAX_NEG_ENTRIES = 8192;
   const inflight = new Map(); // key -> Promise
   const MAX_DIRECT_CHUNKS = 1024;
 
-  const touchSegment = (key, entry) => {
-    segments.delete(key);
-    segments.set(key, entry);
+  // REG-OBJC-CACHE-INDEX (tests/issue-bainary-L1-objc-io.test.mjs):
+  // with an unmapped page start, [8,65536) must serve address 16 without
+  // walking all 96 pages. Only unaligned or cross-page reads can satisfy
+  // lookups missed by both exact and aligned keys. Fixed 4 KiB buckets
+  // bound references for large reads even with one-byte I/O pages.
+  const overlaps = new Map();
+  const bucketBytes = 4096n;
+
+  const unlink = (entry) => {
+    if (entry.prev) entry.prev.next = entry.next;
+    else oldest = entry.next;
+    if (entry.next) entry.next.prev = entry.prev;
+    else newest = entry.prev;
+  };
+
+  const touchSegment = (entry) => {
+    if (entry === newest) return;
+    // An existing non-tail entry has a successor. New entries start unlinked.
+    if (entry.next) unlink(entry);
+    entry.prev = newest;
+    entry.next = null;
+    if (newest) newest.next = entry;
+    else oldest = entry;
+    newest = entry;
+    if (entry.indexed) entry.order = ++serial;
+  };
+
+  const removeSegment = (entry) => {
+    unlink(entry);
+    segments.delete(entry.start);
+    if (entry.indexed) {
+      for (let key = entry.start / bucketBytes; key * bucketBytes < entry.end; key++) {
+        const bucket = overlaps.get(key);
+        bucket.delete(entry);
+        if (!bucket.size) overlaps.delete(key);
+      }
+    }
+    totalBytes -= entry.bytes.length;
   };
 
   const putSegment = (start, bytes) => {
     if (maxBytes <= 0 || !bytes || !bytes.length) return;
     if (bytes.length > maxBytes) return;
-    const key = start.toString();
-    const existing = segments.get(key);
+    const existing = segments.get(start);
     if (existing) {
       if (existing.bytes.length >= bytes.length) {
-        touchSegment(key, existing);
+        touchSegment(existing);
         return;
       }
-      totalBytes -= existing.bytes.length;
-      segments.delete(key);
+      removeSegment(existing);
     }
     while (totalBytes + bytes.length > maxBytes && segments.size > 0) {
-      const oldestKey = segments.keys().next().value;
-      const oldest = segments.get(oldestKey);
-      segments.delete(oldestKey);
-      totalBytes -= oldest.bytes.length;
+      removeSegment(oldest);
     }
-    const entry = { start, end: start + BigInt(bytes.length), bytes };
-    segments.set(key, entry);
+    const indexed = bytes.length > 1 && (bytes.length > pageBytes || start % pageSizeBig !== 0n);
+    const entry = { start, end: start + BigInt(bytes.length), bytes, indexed, order: 0n, prev: null, next: null };
+    segments.set(start, entry);
+    if (indexed) {
+      for (let key = start / bucketBytes; key * bucketBytes < entry.end; key++) {
+        let bucket = overlaps.get(key);
+        if (!bucket) {
+          bucket = new Set();
+          overlaps.set(key, bucket);
+        }
+        bucket.add(entry);
+      }
+    }
+    touchSegment(entry);
     totalBytes += bytes.length;
   };
 
-  const markNeg = (start, end = start + 1n) => {
+  const markNeg = (addr) => {
     if (maxBytes <= 0) return;
-    const key = start.toString();
-    const existing = negRanges.get(key);
-    if (existing && existing.end >= end) {
-      negRanges.delete(key);
-      negRanges.set(key, existing);
-      return;
-    }
-    if (existing) negRanges.delete(key);
-    while (negRanges.size >= MAX_NEG_ENTRIES) {
-      negRanges.delete(negRanges.keys().next().value);
-    }
-    negRanges.set(key, { start, end });
+    negatives.delete(addr);
+    if (negatives.size >= MAX_NEG_ENTRIES) negatives.delete(negatives.values().next().value);
+    negatives.add(addr);
   };
 
   const isNegCached = (addr) => {
-    if (maxBytes <= 0) return false;
-    const exact = negRanges.get(addr.toString());
-    if (exact && addr >= exact.start && addr < exact.end) {
-      negRanges.delete(addr.toString());
-      negRanges.set(addr.toString(), exact);
-      return true;
-    }
-    for (const [k, r] of negRanges) {
-      if (addr >= r.start && addr < r.end) {
-        negRanges.delete(k);
-        negRanges.set(k, r);
-        return true;
-      }
-    }
-    return false;
+    if (!negatives.delete(addr)) return false;
+    negatives.add(addr);
+    return true;
   };
 
   const findCachedSlice = (addr, len, stopAtNul = false) => {
     if (maxBytes <= 0) return null;
-    const exact = segments.get(addr.toString());
-    if (exact && addr >= exact.start && addr < exact.end) {
-      const off = Number(addr - exact.start);
-      touchSegment(addr.toString(), exact);
-      if (off + len <= exact.bytes.length) return { hit: exact.bytes.subarray(off, off + len) };
-      if (stopAtNul && exact.bytes.indexOf(0, off) !== -1) return { hit: exact.bytes.subarray(off) };
-      return { partial: exact.bytes.subarray(off) };
-    }
-    const pageKey = ((addr / pageSizeBig) * pageSizeBig).toString();
-    const pageSeg = segments.get(pageKey);
-    if (pageSeg && addr >= pageSeg.start && addr < pageSeg.end) {
-      const off = Number(addr - pageSeg.start);
-      touchSegment(pageKey, pageSeg);
-      if (off + len <= pageSeg.bytes.length) return { hit: pageSeg.bytes.subarray(off, off + len) };
-      if (stopAtNul && pageSeg.bytes.indexOf(0, off) !== -1) return { hit: pageSeg.bytes.subarray(off) };
-      return { partial: pageSeg.bytes.subarray(off) };
-    }
-    let bestPartial = null;
-    for (const [k, seg] of segments) {
-      if (addr >= seg.start && addr < seg.end) {
+    const primary = segments.get(addr) || segments.get(addr - addr % pageSizeBig);
+    let entry = primary;
+    if (!entry || addr >= entry.end) {
+      const bucket = overlaps.get(addr / bucketBytes);
+      if (!bucket) return null;
+      // With [6,20) and [4,24) both covering 18, take the oldest complete
+      // hit, else the longest partial (oldest on ties) without touching it.
+      entry = null;
+      let partial = null;
+      for (const seg of bucket) {
+        if (addr < seg.start || addr >= seg.end || (entry && entry.order < seg.order)) continue;
         const off = Number(addr - seg.start);
-        if (off + len <= seg.bytes.length) {
-          touchSegment(k, seg);
-          return { hit: seg.bytes.subarray(off, off + len) };
-        }
-        if (stopAtNul && seg.bytes.indexOf(0, off) !== -1) {
-          touchSegment(k, seg);
-          return { hit: seg.bytes.subarray(off) };
-        }
-        if (!bestPartial || seg.bytes.length - off > bestPartial.length) {
-          bestPartial = seg.bytes.subarray(off);
+        if (off + len <= seg.bytes.length || (stopAtNul && seg.bytes.indexOf(0, off) !== -1)) {
+          entry = seg;
+        } else if (!partial || seg.end > partial.end || (seg.end === partial.end && seg.order < partial.order)) {
+          partial = seg;
         }
       }
+      if (!entry) return partial ? { partial: partial.bytes.subarray(Number(addr - partial.start)) } : null;
     }
-    return bestPartial ? { partial: bestPartial } : null;
+    const off = Number(addr - entry.start);
+    touchSegment(entry);
+    if (off + len <= entry.bytes.length) return { hit: entry.bytes.subarray(off, off + len) };
+    if (entry !== primary || (stopAtNul && entry.bytes.indexOf(0, off) !== -1)) return { hit: entry.bytes.subarray(off) };
+    return { partial: entry.bytes.subarray(off) };
   };
 
   const readShared = (readAddr, readLen, cacheKey, allowNeg = true) => {
@@ -383,7 +399,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
           putSegment(readAddr, buf);
           return buf;
         }
-        if (allowNeg) markNeg(readAddr, readAddr + 1n);
+        if (allowNeg) markNeg(readAddr);
         return null;
       } finally {
         inflight.delete(cacheKey);

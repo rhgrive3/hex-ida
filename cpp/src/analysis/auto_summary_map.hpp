@@ -184,6 +184,106 @@ struct ClassRow {
 };
 static_assert(sizeof(ClassRow) == 394 * 4);
 
+// REG-MAP-STREAM (tests/wasm-auto-summary.test.mjs). Some classes need
+// 60 method requests, others finish on the name alone. Keep the original
+// interleaving and stop signals without copying all 19 vote histories on
+// every request. No persistent engine state survives a provider callback.
+inline bool classify_stream(uint32_t* p,unsigned words,unsigned n,unsigned hosts,unsigned mode) {
+  if (!n || n>256 || hosts>3 || mode>2) return false;
+  if (mode==2) {
+    if (words!=20*n) return false;
+    for (unsigned i=0;i<n;++i) {
+      unsigned sum=0;
+      for (unsigned j=0;j<20;++j) sum+=p[20*i+j];
+      p[i]=sum;
+    }
+    return true;
+  }
+  // Output: [active, finished, stateEnd], active descriptors, packed
+  // nonempty votes, finished summaries. Input follows this bounded span.
+  constexpr unsigned history=9+19*15, summary=18;
+  const unsigned reserved=3+n*(history+3);
+  if (words<reserved+(mode ? 72u : 5u)*n) return false;
+  const uint32_t* const input=p+reserved;
+  const uint32_t* const end=p+words;
+  const uint32_t* state=input+72*(mode ? n : 0);
+  if (mode) {
+    if (end-state<3 || state[0]!=n || state[2]!=unsigned(end-state) ||
+        end-state<3+3*n) return false;
+    state+=3+3*n;
+  } else if (words!=reserved+5*n) return false;
+  uint32_t* out=p+3+3*n;
+  uint32_t* results=p+reserved;
+  unsigned active=0,done=0;
+  for (unsigned i=0;i<n;++i) {
+    ClassRow row{};
+    unsigned id=i;
+    if (!mode) {
+      const auto* r=input+5*i;
+      row.instances=r[0]; row.statics=r[1]; row.features=r[2];
+      row.hints=r[3]; row.vendor=r[4];
+      row.init();
+    } else {
+      const auto* descriptor=input+72*n+3+3*i;
+      id=descriptor[0];
+      row.request=descriptor[1];
+      if (id>=256 || !row.request || row.request>3 || end-state<9) return false;
+      row.instances=state[0]; row.statics=state[1]; row.methods=state[2];
+      row.call_queries=state[3]; row.strings=state[4]; row.apis=state[5];
+      row.seen=state[6]; row.taken=state[7];
+      const unsigned bits=state[8];
+      if (bits>>19 || row.call_queries>20 || row.taken>60) return false;
+      state+=9;
+      for (unsigned j=0;j<19;++j) if (bits&(1u<<j)) {
+        if (end-state<3 || state[2]>6 || end-state<3+2*state[2]) return false;
+        auto& v=row.votes[j];
+        v.points=state[0]; v.first=state[1]; v.n=state[2]; state+=3;
+        for (unsigned k=0;k<v.n;++k,state+=2) v.reasons[k]={state[0],state[1]};
+      }
+      const auto* a=input+72*i;
+      for (auto& answer:row.answers) { answer={a[0],a[1]}; a+=2; }
+      row.receive();
+    }
+    row.next(hosts);
+    if (!row.request) {
+      row.finish();
+      results-=summary;
+      results[0]=id; results[1]=row.methods; results[2]=row.call_queries;
+      results[3]=row.category; results[4]=row.score; results[5]=row.why;
+      for (unsigned j=0;j<6;++j) {
+        const Pair reason=j<row.why ? row.votes[row.category].reasons[j] : Pair{};
+        results[6+2*j]=reason.code; results[7+2*j]=reason.detail;
+      }
+      ++done;
+      continue;
+    }
+    auto* descriptor=p+3+3*active++;
+    descriptor[0]=id; descriptor[1]=row.request; descriptor[2]=row.method;
+    out[0]=row.instances; out[1]=row.statics; out[2]=row.methods;
+    out[3]=row.call_queries; out[4]=row.strings; out[5]=row.apis;
+    out[6]=row.seen; out[7]=row.taken;
+    auto* mask=out+8;
+    *mask=0; out+=9;
+    for (unsigned j=0;j<19;++j) {
+      const auto& v=row.votes[j];
+      if (!v.points) continue;
+      *mask|=1u<<j;
+      *out++=v.points; *out++=v.first; *out++=v.n;
+      for (unsigned k=0;k<v.n;++k) {
+        *out++=v.reasons[k].code; *out++=v.reasons[k].detail;
+      }
+    }
+  }
+  if (mode && state!=end) return false;
+  // Every finished row releases its entire history slot. Compact only
+  // after all the variable-width state records have been consumed.
+  auto* cursor=p+3+3*active;
+  for (auto* r=p+3+3*n;r<out;++r) *cursor++=*r;
+  p[0]=active; p[1]=done; p[2]=unsigned(cursor-p);
+  for (auto* r=results;r<input;++r) *cursor++=*r;
+  return true;
+}
+
 inline bool classify(uint32_t* buf, unsigned size, unsigned count, unsigned hosts, unsigned mode) {
   if (size < 1 || count > (size - 1) / 394 || mode > 2) return false;
   auto* rows = reinterpret_cast<ClassRow*>(buf + 1);

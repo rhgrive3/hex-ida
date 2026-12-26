@@ -276,6 +276,22 @@ test('4. runWasmStructuralAnalysis orchestrates RTTI, unifiedMetadata, xrefLinks
   assert.ok(walletLayout.fields.some((f) => f.offset === 0x18));
 });
 
+test('REG-AUTO-FIELD-FAIL: direct structural analysis propagates an unavailable class-field engine', async () => {
+  const { autoStructure } = await import('../js/analysis/auto-structure-wasm.js');
+  const { autoTree } = await import('../js/analysis/auto-tree-wasm.js');
+  const { autoXref } = await import('../js/analysis/auto-xref-wasm.js');
+  const { autoObjc } = await import('../js/analysis/auto-objc-wasm.js');
+  const syn = buildSyntheticCppImage();
+  const opts = {
+    ...syn, arch: 'arm64', autoWasm: true, autoTree, autoStructure, autoXref, autoObjc,
+    dataSections: [{ name: '__DATA_CONST.__const', bytes: syn.dataBytes, va: syn.dataVa }],
+  };
+  assert.ok(runWasmStructuralAnalysis(opts).classFields);
+  assert.throws(() => runWasmStructuralAnalysis({
+    ...opts, autoStructure: { ...autoStructure, aggregate: null },
+  }), { code: 'AUTO_WASM_REQUIRED' });
+});
+
 test('5. runWasmStructuralAnalysis fails closed on empty or malformed inputs', () => {
   const empty = runWasmStructuralAnalysis({});
   assert.equal(empty.cxxRtti, null);

@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-25T16:07:33.000Z",
-  "baseCommit": "28a7a3695637",
+  "generatedAt": "2026-12-26T09:55:57.000Z",
+  "baseCommit": "47fd98cf9333",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "70c81513776a03b7b07d083ba419f4c56da63d6522bc3e8126cff982f3a6e0e2",
+    "sourceFingerprint": "154584bd6d0be56b794cc9201f79e72924e7b7b0ff9f83bc9c44dd98450b67d6",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "a4f0af40cbc77984bf85f0b3f42d4e358185ba08",
-      "js/core/hex-engine-wasm.js": "b3636ea68edcb7e09662b3db244d57613a556241",
-      "userscript/hex.user.template.js": "2971b759d5e452f5ed7aaa66fba945b051fde5b0",
-      "userscript/release-version.json": "fbe4c29393f7e94d0f6532d82946cc8ddb0229ac"
+      "wasm/hex_engine.wasm": "289d4c12291517fccbd5ea88d59d359d6008c1cc",
+      "js/core/hex-engine-wasm.js": "95d02730eb066abc3e0d165f3f41cb08a3f24a57",
+      "userscript/hex.user.template.js": "19b9af1b27ad400a78ccec394daaf1f94a7d598b",
+      "userscript/release-version.json": "c7f615b632d421b212143cf9b7cba49999a5f7af"
     }
   },
   "summary": {
     "totalFiles": 1271,
-    "totalLines": 623188,
-    "totalFunctions": 16528,
+    "totalLines": 624350,
+    "totalFunctions": 16578,
     "totalClasses": 320,
-    "totalConstants": 7811,
-    "totalExports": 7588,
-    "totalGlobals": 245,
+    "totalConstants": 7822,
+    "totalExports": 7600,
+    "totalGlobals": 247,
     "parseErrors": 0,
     "byGroup": {
       "abi": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 116,
-        "lines": 100583,
-        "functions": 2289,
+        "lines": 100674,
+        "functions": 2291,
         "classes": 25
       },
       "agent": {
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 250,
-        "lines": 121318,
-        "functions": 2867,
+        "lines": 122316,
+        "functions": 2913,
         "classes": 60
       },
       "apple": {
@@ -102,8 +102,8 @@
       },
       "core": {
         "files": 61,
-        "lines": 24944,
-        "functions": 591,
+        "lines": 24979,
+        "functions": 592,
         "classes": 26
       },
       "debug": {
@@ -168,8 +168,8 @@
       },
       "pinpoint": {
         "files": 5,
-        "lines": 5353,
-        "functions": 103,
+        "lines": 5370,
+        "functions": 104,
         "classes": 0
       },
       "platform": {
@@ -246,7 +246,7 @@
       },
       "ui": {
         "files": 63,
-        "lines": 41160,
+        "lines": 41181,
         "functions": 776,
         "classes": 5
       },
@@ -5905,7 +5905,7 @@
       "path": "js/analysis/apple/unified-metadata-normalizer.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1824,
+      "lines": 1821,
       "dependencies": [],
       "functions": [
         "toBigIntVa",
@@ -5921,6 +5921,8 @@
         "mergeNormalizedSharedOwners",
         "buildUnifiedRefFromRttiFields",
         "convertRttiLinkToUnified",
+        "snapshotLink",
+        "backfillLinks",
         "mergeFieldsIntoExistingMethod",
         "mergeMethodIntoAddrMap",
         "findExistingMethodInClassRec",
@@ -6121,7 +6123,7 @@
       "path": "js/analysis/auto-accessors-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 182,
+      "lines": 221,
       "dependencies": [
         "js/analysis/auto-rank-lookup.js",
         "js/analysis/auto-verify-wasm.js",
@@ -6132,6 +6134,7 @@
         "encodeVa",
         "run",
         "autoMetadataTable",
+        "autoIvarColumns",
         "autoPackedIvars",
         "autoTailTarget",
         "autoRelocateThunk",
@@ -6156,10 +6159,12 @@
         "DEEP",
         "SLOTS",
         "SNAPSHOT",
+        "maxRows",
         "storageCodes"
       ],
       "exports": [
         "autoMetadataTable",
+        "autoIvarColumns",
         "autoPackedIvars",
         "autoTailTarget",
         "autoRelocateThunk",
@@ -6242,7 +6247,7 @@
       "path": "js/analysis/auto-evidence-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 125,
+      "lines": 135,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/wasm-auto-batch.js"
@@ -6268,7 +6273,7 @@
       "path": "js/analysis/auto-function-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 388,
+      "lines": 391,
       "dependencies": [
         "js/analysis/auto-rank-lookup.js",
         "js/analysis/auto-rank-run.js",
@@ -6321,7 +6326,7 @@
       "path": "js/analysis/auto-fusion-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 338,
+      "lines": 493,
       "dependencies": [
         "js/analysis/auto-location-wasm.js",
         "js/core/wasm-auto-batch.js",
@@ -6333,12 +6338,15 @@
         "num",
         "intern",
         "fusionInput",
-        "writeFusion",
+        "writeObservations",
+        "scorePacket",
         "fuse",
         "fuseBatch",
         "readFusion",
         "decide",
         "decision",
+        "orderPacket",
+        "orderIndices",
         "order",
         "explain",
         "stars",
@@ -6351,7 +6359,11 @@
         "proofFlags",
         "proofOffset",
         "proofDetail",
+        "putField",
+        "materializeField",
         "fieldEvidence",
+        "fieldPacket",
+        "rankFields",
         "finishFunctions"
       ],
       "classes": [],
@@ -6368,6 +6380,12 @@
         "typeNames",
         "nameCodes",
         "fitId",
+        "fieldCodes",
+        "templates",
+        "fieldInput",
+        "fieldSummary",
+        "fieldScore",
+        "fieldOutput",
         "autoEvidence"
       ],
       "exports": [
@@ -6382,7 +6400,7 @@
       "path": "js/analysis/auto-location-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 338,
+      "lines": 351,
       "dependencies": [
         "js/core/wasm-auto-batch.js",
         "js/dataflow.js",
@@ -6426,11 +6444,12 @@
       "path": "js/analysis/auto-map-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 287,
+      "lines": 319,
       "dependencies": [
         "js/analysis/auto-api-wasm.js",
         "js/analysis/auto-summary-wasm.js",
         "js/appmap.js",
+        "js/core/wasm-auto-batch.js",
         "js/features.js",
         "js/vendors.js"
       ],
@@ -6440,6 +6459,9 @@
         "stringMap",
         "method",
         "queryMethods",
+        "classStep",
+        "classifications",
+        "callTotals",
         "classify",
         "merge",
         "order",
@@ -6448,7 +6470,6 @@
       ],
       "classes": [],
       "constants": [
-        "CLASS_WORDS",
         "GROUP_WORDS",
         "STRING_GROUP_WORDS",
         "API_CATEGORIES",
@@ -6576,7 +6597,7 @@
       "path": "js/analysis/auto-rank-fields.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 291,
+      "lines": 423,
       "dependencies": [
         "js/analysis/auto-rank-bounds.js",
         "js/analysis/auto-rank-lookup.js",
@@ -6595,14 +6616,20 @@
         "putMasks",
         "nameMatch",
         "categoryRows",
-        "prepareColumns",
+        "sameOwners",
+        "ownerIndex",
+        "mapCategories",
+        "projectOwners",
+        "memberColumns",
+        "sameMethods",
+        "accessorColumns",
         "autoFieldCandidates"
       ],
       "classes": [],
       "constants": [
         "vendorCache",
-        "columnCache",
-        "categoryIds"
+        "categoryIds",
+        "investigations"
       ],
       "exports": [
         "autoClassLabels",
@@ -6618,7 +6645,7 @@
       "path": "js/analysis/auto-rank-lookup.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 91,
+      "lines": 118,
       "dependencies": [
         "js/analysis/auto-rank-text.js",
         "js/core/wasm-auto-batch.js",
@@ -6649,7 +6676,7 @@
       "path": "js/analysis/auto-rank-presets.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 40,
+      "lines": 43,
       "dependencies": [
         "js/analysis/auto-rank-text.js",
         "js/goals.js",
@@ -6674,7 +6701,7 @@
       "path": "js/analysis/auto-rank-rtti.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 146,
+      "lines": 166,
       "dependencies": [
         "js/analysis/auto-rank-run.js",
         "js/analysis/auto-rank-score.js",
@@ -6796,19 +6823,23 @@
       "path": "js/analysis/auto-rank-text.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 78,
+      "lines": 116,
       "dependencies": [
-        "js/core/wasm-auto-batch.js"
+        "js/core/wasm-auto-batch.js",
+        "js/core/wasm-telemetry.js"
       ],
       "functions": [
         "encodeLexicon",
         "decode",
-        "scanLexicon"
+        "selectorMaskBatch",
+        "scanLexicon",
+        "scanBatches"
       ],
       "classes": [],
       "constants": [],
       "exports": [
         "encodeLexicon",
+        "selectorMaskBatch",
         "scanLexicon"
       ],
       "globals": [],
@@ -6972,7 +7003,7 @@
       "path": "js/analysis/auto-shapes-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 214,
+      "lines": 209,
       "dependencies": [
         "js/core/wasm-auto-batch.js"
       ],
@@ -7008,32 +7039,44 @@
       "path": "js/analysis/auto-structure-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1487,
+      "lines": 1697,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/wasm-auto-batch.js"
       ],
       "functions": [
         "call",
+        "columns",
         "address",
         "executableRegions",
         "sectionPolicies",
         "symbolWindowEnds",
         "symbolOrder",
+        "mergeRuns",
         "merge",
+        "sortPage",
         "ordered",
         "sortObjects",
-        "lexical",
+        "addressPage",
+        "wordPage",
+        "sortedGroups",
+        "sortedWordGroups",
+        "sortedAddressGroups",
         "mergeNames",
         "sortedWords",
         "symbolRanges",
         "resolveSites",
+        "siteResolver",
+        "streamPage",
         "methodsOf",
         "methodLinks",
+        "fieldPage",
         "fieldRows",
         "aggregate",
         "settings",
         "exact",
+        "clusterColumns",
+        "referenceRequests",
         "readReferences",
         "readCallees",
         "expand",
@@ -7045,10 +7088,12 @@
         "autoIndices",
         "visitRuns",
         "exactRows",
+        "probeBudgetReached",
         "frequent",
         "targetCounts",
         "callCounts",
-        "permutation",
+        "mergeAddressPage",
+        "mergeAddresses",
         "addressOrder",
         "bound",
         "bands",
@@ -7081,9 +7126,12 @@
         "symbolOrder",
         "ordered",
         "sortObjects",
+        "sortedWordGroups",
+        "sortedAddressGroups",
         "lexical",
         "sortedWords",
         "resolveSites",
+        "siteResolver",
         "autoStructure",
         "starterBatch",
         "globalReferenceBatches",
@@ -7216,7 +7264,7 @@
       "path": "js/analysis/auto-tree-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1860,
+      "lines": 2187,
       "dependencies": [
         "js/analysis/auto-rank-text.js",
         "js/analysis/auto-structure-wasm.js",
@@ -7226,16 +7274,20 @@
       "functions": [
         "call",
         "policy",
+        "readUnits",
         "transform",
         "split",
         "common",
+        "sharedPaths",
         "anchor",
         "matches",
+        "assignedFolders",
         "roles",
         "sortedVas",
         "csrBatch",
         "edgeBlocks",
         "helpers",
+        "refreshHelpers",
         "scopeLabels",
         "csrWaves",
         "propagate",
@@ -7247,12 +7299,14 @@
         "finish",
         "dictionary",
         "evidenceLists",
+        "arraySymbolNames",
         "symbolNames",
-        "selectLabels",
+        "addressColumn",
         "addressJoin",
         "addressStream",
         "uniqueAddresses",
         "classPools",
+        "queueIndex",
         "semanticQueue",
         "metadata",
         "csrOwners",
@@ -7260,26 +7314,26 @@
         "intervals",
         "readRmw",
         "matchMasks",
-        "masks",
-        "subjectMasks",
+        "ownerSubjects",
         "enqueueFolders",
         "semanticCards",
         "semantic",
         "treeSummary",
+        "collisionId",
         "planPaths",
         "folder",
         "bindClasses",
         "bindFolders",
         "cacheResolver",
         "ownerGroups",
-        "cleanOwners",
+        "linkColumns",
         "references",
         "normalizedWords",
+        "bindings",
         "unified",
         "preferenceGate",
         "demangle",
         "queryTerms",
-        "anyMatch",
         "tokenHits",
         "preferenceScores"
       ],
@@ -7287,7 +7341,8 @@
       "constants": [
         "KIND",
         "SOURCE",
-        "autoTree"
+        "autoTree",
+        "languages"
       ],
       "exports": [
         "autoTree"
@@ -7301,7 +7356,7 @@
       "path": "js/analysis/auto-verify-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 430,
+      "lines": 445,
       "dependencies": [
         "js/analysis/auto-structure-wasm.js",
         "js/analysis/objc-runtime-helpers.js",
@@ -7321,7 +7376,9 @@
         "originAt",
         "readUpdate",
         "ensureAutoModel",
+        "captureAutoWords",
         "autoCallTargets",
+        "autoWordTargets",
         "verifyAutoRows",
         "wasmAutoFieldUse",
         "wasmVerifyCandidate"
@@ -7365,7 +7422,9 @@
       ],
       "exports": [
         "ensureAutoModel",
+        "captureAutoWords",
         "autoCallTargets",
+        "autoWordTargets",
         "verifyAutoRows",
         "wasmAutoFieldUse",
         "wasmVerifyCandidate",
@@ -7380,7 +7439,7 @@
       "path": "js/analysis/auto-xref-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 282,
+      "lines": 322,
       "dependencies": [
         "js/analysis/auto-structure-wasm.js",
         "js/core/wasm-auto-batch.js"
@@ -7391,6 +7450,7 @@
         "command",
         "snapshot",
         "ranges",
+        "functionColumns",
         "normalize",
         "tables",
         "ancestry",
@@ -7905,9 +7965,10 @@
       "path": "js/analysis/cxx/auto-rtti-wasm.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 493,
+      "lines": 713,
       "dependencies": [
         "js/analysis/auto-structure-wasm.js",
+        "js/core/hex-engine-bridge.js",
         "js/core/wasm-auto-batch.js"
       ],
       "functions": [
@@ -7920,11 +7981,15 @@
         "sectionRanges",
         "planSlots",
         "slotReader",
+        "packedSlotWriter",
         "indexSlots",
+        "packedOwners",
         "compactOwners",
         "generalOwners",
-        "readAt",
-        "readName",
+        "snapshot",
+        "current",
+        "decodeNames",
+        "decodeTypes",
         "typeReader",
         "reindexSlots",
         "projectSlots"
@@ -7941,6 +8006,7 @@
         "orderSections",
         "planSlots",
         "slotReader",
+        "packedSlotWriter",
         "indexSlots",
         "compactOwners",
         "generalOwners",
@@ -8439,7 +8505,7 @@
       "path": "js/analysis/cxx/stripped-rtti-resolver.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2876,
+      "lines": 2625,
       "dependencies": [
         "js/analysis/cxx/auto-rtti-wasm.js",
         "js/rtti.js"
@@ -10104,7 +10170,7 @@
       "path": "js/analysis/investigation-service.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1566,
+      "lines": 1572,
       "dependencies": [
         "js/analysis/conditioned-state-check.js",
         "js/analysis/investigation-rtti.js",
@@ -10115,6 +10181,7 @@
         "js/analysis/threshold-source.js",
         "js/analysis/wasm-input-builder.js",
         "js/auto.js",
+        "js/backend.js",
         "js/core/wasm-telemetry.js",
         "js/evidence.js",
         "js/pinpoint.js",
@@ -10507,15 +10574,12 @@
       "path": "js/analysis/pinpoint-worker.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 170,
+      "lines": 190,
       "dependencies": [
-        "js/analysis/auto-verify-wasm.js",
-        "js/analyze.js",
-        "js/backend.js",
-        "js/core/identity/index.js",
-        "js/dataflow.js"
+        "js/analysis/auto-verify-wasm.js"
       ],
       "functions": [
+        "manualAnalysis",
         "precomputeLightweightDataflow",
         "stripNonCloneableModelFields",
         "buildWorkerBackendAndRange",
@@ -10529,7 +10593,9 @@
         "WORKER_SEMANTIC_IR_MAX_INSNS",
         "handlePinpointWorkerMessage"
       ],
-      "globals": [],
+      "globals": [
+        "manualModules"
+      ],
       "migrationStatus": "pending",
       "testStatus": "untested"
     },
@@ -14379,7 +14445,7 @@
       "path": "js/analysis/tiny-func-classifier.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 754,
+      "lines": 761,
       "dependencies": [
         "js/core/wasm-auto-batch.js"
       ],
@@ -15653,7 +15719,7 @@
       "path": "js/analysis/virtual-tree.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2692,
+      "lines": 2686,
       "dependencies": [],
       "functions": [
         "binarySearchBigInt",
@@ -16086,7 +16152,7 @@
       "path": "js/analysis/wasm-objc-swift-scanner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 869,
+      "lines": 847,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js",
@@ -16130,6 +16196,7 @@
         "PAC_MASK_48",
         "TARGET_MASK_36",
         "U64_MAX",
+        "FIELDMD_HEADER_PROBE",
         "OBJC_PTR_SECTION_MAP",
         "SWIFT5_REL32_SECTION_MAP"
       ],
@@ -16193,7 +16260,7 @@
       "path": "js/analysis/wasm-suite.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2275,
+      "lines": 2243,
       "dependencies": [
         "js/analysis/apple/objc-method-resolver.js",
         "js/analysis/apple/unified-metadata-normalizer.js",
@@ -16237,10 +16304,7 @@
         "scanConstRefs",
         "linksEnabled",
         "linkWasmStructuralHints",
-        "firstCallAtOrAbove",
-        "callPlan",
         "automaticEnds",
-        "checkCallOrder",
         "mergeTypedCalls",
         "mergeCallsGeneral",
         "automaticNodes",
@@ -18153,13 +18217,14 @@
       "path": "js/backend.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2444,
+      "lines": 2495,
       "dependencies": [
         "js/binary/riscv-isa.js",
         "js/cache/analysis-cache.js",
         "js/cache/artifact-orchestration.js",
         "js/cache/content-identity.js",
         "js/core/identity/index.js",
+        "js/core/wasm-auto-batch.js",
         "js/core/wasm-telemetry.js",
         "js/lru.js",
         "js/macho-analysis-merge.js",
@@ -18190,6 +18255,7 @@
         "workerFailureError",
         "carryCancellation",
         "restoreAutoWasmError",
+        "takeRegionFieldRows",
         "fieldAccessPacket",
         "freezeArchitectureProbeResult",
         "normalizeChunk",
@@ -18213,7 +18279,6 @@
         "MAX_PROGRAM_KIND_WORDS",
         "MAX_SHAPE_EVENTS",
         "SCAN_PROGRESS_THROTTLE_MS",
-        "CHUNK_ROWS",
         "CHUNK_BYTES",
         "CHUNK_CACHE",
         "MAX_INFLIGHT",
@@ -18221,7 +18286,8 @@
         "ELF_MAGIC_BE",
         "BACKEND_DEFAULT_ANALYSIS_ROUTE",
         "DEFAULT_ARTIFACT_COMPLETENESS",
-        "BACKEND_ANALYSIS_ARTIFACT_VERSIONS"
+        "BACKEND_ANALYSIS_ARTIFACT_VERSIONS",
+        "regionFieldRows"
       ],
       "exports": [
         "normalizeIntegrityWarnings",
@@ -18229,6 +18295,7 @@
         "CHUNK_BYTES",
         "BACKEND_DEFAULT_ANALYSIS_ROUTE",
         "StaleRequestError",
+        "takeRegionFieldRows",
         "Backend"
       ],
       "globals": [],
@@ -23830,7 +23897,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 11034,
+      "lines": 11047,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -24819,7 +24886,7 @@
       "path": "js/core/wasm-auto-batch.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 99,
+      "lines": 121,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js",
@@ -24829,7 +24896,8 @@
         "runAutoBatch",
         "requireAutoBatch",
         "autoWasmRequired",
-        "queryOwnerTable"
+        "queryOwnerTable",
+        "withOwnerTable"
       ],
       "classes": [],
       "constants": [],
@@ -24837,10 +24905,12 @@
         "runAutoBatch",
         "requireAutoBatch",
         "autoWasmRequired",
-        "queryOwnerTable"
+        "queryOwnerTable",
+        "withOwnerTable"
       ],
       "globals": [
-        "ownerTables"
+        "ownerTables",
+        "previousInstance"
       ],
       "migrationStatus": "pending",
       "testStatus": "untested"
@@ -33022,7 +33092,7 @@
       "path": "js/evidence.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1634,
+      "lines": 1635,
       "dependencies": [],
       "functions": [
         "groupOf",
@@ -33059,6 +33129,7 @@
         "validCalibrationPoints",
         "calibrateProbability",
         "calibrationReport",
+        "isValidatedEvidenceTableV2",
         "validateEvidenceTableV2",
         "loadEvidenceTableV2",
         "resolveEvidenceTableV2",
@@ -33133,6 +33204,7 @@
         "calibrateProbability",
         "calibrationReport",
         "EVIDENCE_TABLE_V2_SCHEMA",
+        "isValidatedEvidenceTableV2",
         "validateEvidenceTableV2",
         "loadEvidenceTableV2",
         "CORRELATED_EVIDENCE_GROUPS",
@@ -38721,7 +38793,7 @@
       "path": "js/objc-legacy.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1205,
+      "lines": 1221,
       "dependencies": [
         "js/objc-ivar-layout.js"
       ],
@@ -40015,7 +40087,7 @@
       "path": "js/pinpoint/rank-core.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 970,
+      "lines": 999,
       "dependencies": [
         "js/analysis/auto-accessors-wasm.js",
         "js/analysis/auto-control-wasm.js",
@@ -40051,6 +40123,7 @@
         "makeDefaultDeepVerifier",
         "selectDeepContenders",
         "runStoppingRuleVerification",
+        "verifyRankedFields",
         "runFieldPinpointCore"
       ],
       "classes": [],
@@ -40091,7 +40164,7 @@
       "path": "js/pinpoint/verify-adapter.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 835,
+      "lines": 823,
       "dependencies": [
         "js/analysis/auto-accessors-wasm.js",
         "js/analysis/auto-evidence-wasm.js",
@@ -40123,8 +40196,9 @@
         "MAX_OUTLINER_THUNK_INSNS",
         "ARM64_IMM26_MIN",
         "ARM64_IMM26_MAX",
-        "OBJC_ID_TO_WASM_HELPER_ID",
-        "helperDictionary"
+        "helperDictionary",
+        "ivarSnapshots",
+        "MAX_CACHED_VALUES"
       ],
       "exports": [
         "HEX_FIELD_ARCH",
@@ -44177,7 +44251,7 @@
       "path": "js/scan-core.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1502,
+      "lines": 1510,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -44192,7 +44266,7 @@
       "path": "js/scan-planner.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 494,
+      "lines": 496,
       "dependencies": [
         "js/words.js"
       ],
@@ -44212,6 +44286,7 @@
       ],
       "classes": [],
       "constants": [
+        "CHUNK_ROWS",
         "DEFAULT_PARALLEL_THRESHOLD_BYTES",
         "PROGRAM_INDEX_BUDGET_BYTES",
         "MAX_EDGES",
@@ -44225,6 +44300,7 @@
         "SHAPE_SPLIT_BACKWARD_WINDOW_BYTES"
       ],
       "exports": [
+        "CHUNK_ROWS",
         "DEFAULT_PARALLEL_THRESHOLD_BYTES",
         "PROGRAM_INDEX_BUDGET_BYTES",
         "MAX_EDGES",
@@ -49840,7 +49916,7 @@
       "path": "js/symbols.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1222,
+      "lines": 1225,
       "dependencies": [],
       "functions": [
         "finiteListMax",
@@ -57176,7 +57252,7 @@
       "path": "js/ui/pinpoint-runtime.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 804,
+      "lines": 825,
       "dependencies": [
         "js/analysis/auto-verify-wasm.js",
         "js/analyze.js",
@@ -57208,6 +57284,7 @@
       ],
       "classes": [],
       "constants": [
+        "workerTransfers",
         "DEFAULT_PER_FUNCTION_BUDGET_MS",
         "DEFAULT_WORKER_IDLE_TIMEOUT_MS",
         "WORKER_STARTUP_TIMEOUT_MS",
@@ -60150,7 +60227,7 @@
       "path": "js/vendors.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 719,
+      "lines": 729,
       "dependencies": [
         "js/analysis/auto-rank-vendors.js"
       ],
