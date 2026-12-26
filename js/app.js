@@ -6,7 +6,6 @@
  * それに panels.js のシート群をつなぐ。
  */
 import { fileBackedRegionForAddress, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
-import { ensureCurrentProgram } from './analysis/shared-app-artifacts.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
 void initHexEngineWasmAsync();
@@ -3075,6 +3074,7 @@ export class App {
           try {
             // REG-10194-GRAPH (ux-review-51): names may arrive mid-scan.
             // Retry stale symbols only while the same file and slice are open.
+            const { ensureCurrentProgram } = await import('./analysis/shared-app-artifacts.js');
             program = await ensureCurrentProgram(this, {
               autoWasm:true, signal,
               onProgress: (p) => {
