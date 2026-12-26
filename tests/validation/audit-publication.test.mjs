@@ -106,3 +106,11 @@ test('CLI-03 and B-R8-006 invalid CLI arguments fail before starting work', () =
   assert.notEqual(run.status,0);
   assert.match(run.stderr,/Invalid value for --jobs/);
 });
+
+test('CLI-R2-003 regex search preserves case folding and releases failed workers', async () => {
+  const { matchSymbolRegex } = await import('../../scripts/hex-ida-mcp.mjs');
+  await assert.rejects(matchSymbolRegex('[', []), /Invalid regex pattern/);
+  await assert.rejects(matchSymbolRegex('a'.repeat(4097), []), /4096/);
+  await assert.rejects(matchSymbolRegex('main', ['main'], 0), /timed out/);
+  assert.deepEqual(await matchSymbolRegex('^main$', ['main', 'Main', 'domain']), new Set(['main', 'Main']));
+});

@@ -44,6 +44,32 @@ const SERVER_VERSION = '1.0.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const ARM64_ARCH_RE = /^(arm64|arm64e|arm64_32|arm64ec|aarch64|aarch64_be)$/i;
 
+// CLI-R2-003: keep the stdio loop responsive during regex evaluation.
+// Pass the pattern as data to a disposable worker.
+export async function matchSymbolRegex(query, candidates, timeoutMs = 5000) {
+  if (!query) throw new Error('Regex pattern must not be empty');
+  if (query.length > 4096) throw new Error('Regex pattern exceeds 4096 characters');
+  const worker = new Thread(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const re = new RegExp(workerData.query, 'i');
+    parentPort.postMessage(workerData.candidates.filter(value => re.test(value)));
+  `, { eval: true, workerData: { query, candidates } });
+  let timer;
+  try {
+    const matches = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('Regex search timed out')), timeoutMs);
+      worker.once('message', resolve);
+      worker.once('error', error => reject(error.name === 'SyntaxError'
+        ? new Error(`Invalid regex pattern: ${error.message}`) : error));
+      worker.once('exit', () => reject(new Error('Regex search stopped before completion')));
+    });
+    return new Set(matches);
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+  }
+}
+
 /* ── Self-contained CJS worker bootstrap (eval: true) ───────── */
 
 export const INLINE_WORKER_BOOTSTRAP = `'use strict';
@@ -1758,16 +1784,25 @@ export function createMcpServer(options = {}) {
     const limit = clampInt(args.limit, 50, 1, 500);
     const offset = clampInt(args.offset, 0, 0, 1_000_000);
 
+    const classes = session.analysis?.unifiedMetadata?.classes || session.analysis?.cxxRtti?.classes || [];
     let matcher;
     if (useRegex) {
-      if (!query) throw new Error('Regex pattern must not be empty');
-      let re;
-      try {
-        re = new RegExp(query, 'i');
-      } catch (err) {
-        throw new Error(`Invalid regex pattern: ${err?.message || err}`);
+      const values = new Set();
+      const add = value => { if (typeof value === 'string') values.add(value); };
+      if (kind === 'all' || kind === 'function') {
+        for (const fn of session.functions) { add(fn.name); add(formatHex(fn.start)); }
       }
-      matcher = (text) => typeof text === 'string' && re.test(text);
+      if (kind === 'all' || kind === 'symbol') {
+        for (const sym of session.symbols) { add(sym.name); add(sym.demangled); add(sym.addrHex); }
+      }
+      if (kind === 'all' || kind === 'string') {
+        for (const str of session.strings) add(str.text);
+      }
+      if (kind === 'all' || kind === 'class') {
+        for (const cls of classes) add(cls?.name || cls?.demangled || cls?.className);
+      }
+      const matching = await matchSymbolRegex(query, [...values]);
+      matcher = text => matching.has(text);
     } else {
       const lower = query.toLowerCase();
       matcher = (text) => typeof text === 'string' && text.toLowerCase().includes(lower);
@@ -1825,9 +1860,6 @@ export function createMcpServer(options = {}) {
     }
 
     if (kind === 'all' || kind === 'class') {
-      const classes = session.analysis?.unifiedMetadata?.classes
-        || session.analysis?.cxxRtti?.classes
-        || [];
       for (const cls of classes) {
         const clsName = cls?.name || cls?.demangled || cls?.className || '';
         if (clsName && matcher(clsName)) {
