@@ -17,6 +17,8 @@ import {
 } from '../js/scan-planner.js';
 import { ScanWorkerPool } from '../js/scan-pool.js';
 import { mergeProgramScans } from '../js/program.js';
+import { classifyInsn, decodeRegUsage, INSN_CLASS } from '../js/analysis/arm64-insn-bits.js';
+import { inferArm64Abi } from '../js/analysis/wasm-abi-scanner.js';
 import { executableByteCoverage } from '../js/analysis/discovery/executable-coverage.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -2107,6 +2109,64 @@ test('REG-SHAPE-STORE: PRFM and SIMD stores cannot write back an incremented GPR
   const worker = createClassicLegacyWorker();
   await setupWorkerWithRegions(worker, { file, regions:[region] });
   check(await worker.call('valueShapes', { regionId:region.id }));
+});
+
+// PR #10197. Mirror test_arm64_decode_native.cpp in the explicit JS scanner.
+function checkUsage(word, expected) {
+  assert.deepEqual(decodeRegUsage(word), {
+    gpRead:0, gpWrite:0, gpBaseRead:0, fpRead:0, fpWrite:0, retWriteKind:0,
+    isCall:false, isRet:false, isBranch:false, ...expected,
+  }, '0x' + word.toString(16));
+}
+
+test('REG-FP-USAGE includes the addend, both FCSEL inputs and scalar half precision', () => {
+  for (const type of [0, 1, 2, 3]) {
+    for (const base of [0x1f020c20, 0x1f228c20, 0x1f220c20, 0x1f028c20, 0x1e220c20, 0x1e222820, 0x1e228820]) {
+      checkUsage(base | (type << 22), type === 2 ? {} : {
+        fpRead:(base >>> 24) === 0x1f ? 14 : 6, fpWrite:1, retWriteKind:type === 1 ? 4 : 3,
+      });
+    }
+  }
+  checkUsage(0x1ee0c020, { fpRead:2, fpWrite:1, retWriteKind:3 }); // FABS H0,H1
+  checkUsage(0x1ee22020, { fpRead:6 }); // FCMP H1,H2
+  checkUsage(0x1eee1000, { fpWrite:1, retWriteKind:3 }); // FMOV H0,#1.0
+  for (const w of [0x1e229820, 0x1e26c020, 0x1ee84020]) checkUsage(w, {}); // reserved opcodes
+});
+
+test('REG-NEON-USAGE wraps register lists and preserves old lanes only on partial loads', () => {
+  checkUsage(0x4c864bff, { gpRead:64, fpRead:0x80000003 }); // ST3 V31,V0,V1,[SP],X6
+  checkUsage(0x4cc64bff, { gpRead:64, fpWrite:0x80000003, retWriteKind:4 });
+  checkUsage(0x0c402c5f, { gpRead:4, gpBaseRead:4, fpWrite:0x80000007, retWriteKind:4 }); // LD1, four 1D
+  checkUsage(0x4de3905f, { gpRead:12, gpBaseRead:4, gpWrite:4,
+    fpRead:0x80000001, fpWrite:0x80000001, retWriteKind:4 }); // LD2 lane
+  checkUsage(0x0dbf345f, { gpRead:4, gpBaseRead:4, gpWrite:4, fpRead:0x80000007 }); // ST4 lane
+  checkUsage(0x0dfeebff, { gpRead:1 << 30, fpWrite:0x80000007, retWriteKind:4 }); // LD4R
+  for (const w of [0x0c001000, 0x0c004c00, 0x0d00e000, 0x0d404400, 0x0d409400, 0x0d40d000]) {
+    checkUsage(w, {});
+    assert.equal(classifyInsn(w), INSN_CLASS.OTHER);
+  }
+});
+
+test('REG-OFFSET-USAGE distinguishes base, index and GP or vector data', () => {
+  const addr = { gpRead:12, gpBaseRead:4 }; // [X2, X3]
+  checkUsage(0x3ca37840, { ...addr, fpRead:1 }); // STR Q0
+  checkUsage(0x3ce37840, { ...addr, fpWrite:1, retWriteKind:4 }); // LDR Q0
+  checkUsage(0xbc636840, { ...addr, fpWrite:1, retWriteKind:3 }); // LDR S0
+  checkUsage(0xfc636840, { ...addr, fpWrite:1, retWriteKind:4 }); // LDR D0
+  checkUsage(0x3cff6be0, { fpWrite:1, retWriteKind:4 }); // LDR Q0,[SP,XZR]
+  checkUsage(0xf8237840, { gpRead:13, gpBaseRead:4 }); // STR X0
+  checkUsage(0xb8a36840, { ...addr, gpWrite:1, retWriteKind:2 }); // LDRSW X0
+  for (const w of [0x3ca33840, 0x7ce37840, 0xf8a37840, 0xb8e37840]) checkUsage(w, {}); // option, scale, PRFM, opc
+});
+
+test('REG-ABI-USAGE tracks incoming arguments and only the address base as a pointer', () => {
+  const code = wordsToBytes([0x4c864bff, 0x1f020c20, 0x3ca37840, RET]);
+  const abi = inferArm64Abi(code, { engine:'js' });
+  assert.equal(abi.engine, 'js');
+  assert.equal(abi.fpArgMask, 15); // ST3 reads V0,V1 and FMADD reads V1,V2,V3
+  assert.equal(abi.gpArgMask, 76); // X2,X3,X6
+  assert.equal(abi.gpPtrMask, 4);
+  assert.equal(abi.retKind, 3);
 });
 
 test('REG-FP-GP: only a GPR destination kills a tracked GPR with the same register number', async () => {
