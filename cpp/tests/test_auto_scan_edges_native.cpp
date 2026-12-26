@@ -128,6 +128,26 @@ static void test_loop_first_visit() {
     // Intervening NOP does not turn a constant into an unknown value.
     CHECK((scan({page, add, 0x5280006b, nop, 0x3500006b, add, nop, load, 0x54ffff61}) == Refs{0x1010}));
     CHECK((scan({page, add, nop, next, 0x3500006b, add}) == Refs{0x1010, 0x1020}));
+    // #10205: TBNZ W11,#0,skip bypasses ADD for W11=3.
+    CHECK((scan({page, add, 0x5280006b, 0x3700004b, add, 0x7100058c, 0x54ffffa1}) == Refs{0x1010}));
+    // #10205: a completed pointer immediately before the header still
+    // changes on each iteration. Keep the adjacent bare-page case (#6225).
+    CHECK((scan({0xd280006b, page, add, load, add, 0xf100056b, 0x54ffffa1, load}) ==
+           Refs{0x1010, 0x1010, 0x1020}));
+    CHECK((scan({nop, nop, page, add, prefetch}) == Refs{0x1010, 0x1010}));
+    // YWP 0x100c56fa8: outer X10 has not changed when an inner loop
+    // counts in X12. Only the outer back-edge ends its first visit.
+    CHECK((scan({nop, page, add, nop, nop, 0x9100058c, 0x54ffffe1, add, 0x54ffff61, load},
+                3, true) == Refs{0x1010, 0x1020}));
+    // YWP 0x100167078: LDRB W12,[X10]; CMP W11,W12; B.NE may fall through.
+    constexpr uint32_t cmp = 0x6b0c017f, bne = 0x54000041;
+    CHECK((scan({page, add, nop, load, cmp, bne, add}) == Refs{0x1010, 0x1010, 0x1020}));
+    CHECK((scan({page, add, nop, load, 0x6b0b019f, bne ^ 1, add}) == Refs{0x1010, 0x1010, 0x1020}));
+    CHECK((scan({page, add, nop, load, 0x6b0c019f, bne ^ 1, add}) == Refs{0x1010, 0x1010}));
+    CHECK((scan({page, add, nop, load, 0x6b0d017f, bne, add}) == Refs{0x1010, 0x1010}));
+    CHECK((scan({page, add, nop, load, cmp | 0x400, bne, add}) == Refs{0x1010, 0x1010}));
+    CHECK((scan({page, add, nop, load, cmp, bne | 2, add}) == Refs{0x1010, 0x1010}));
+    CHECK((scan({page, add, nop, nop, cmp, bne, add}) == Refs{0x1010}));
     // YWP 0x10016679c: X22 survives BL. Accept only a direct W0 test here.
     constexpr uint32_t page22 = 0x90000016, add22 = 0x910042d6, bl = 0x94000020;
     CHECK((scan({page22, add22, nop, bl, 0x34000060, add22}, 3, false, 22) == Refs{0x1010, 0x1020}));

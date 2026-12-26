@@ -31,9 +31,11 @@ struct ProgramScanState {
   uint32_t materialized_mask; // Only meaningful for a live primary or fallback.
   uint32_t derived_mask;      // First-visit ADD results among live fallbacks.
   uint32_t previous_word;
+  uint32_t penultimate_word;
   uint64_t page_of[32];
   uint32_t page_at[32];
   uint64_t fallback_of[32];
+  uint64_t fallback_header[32]; // Header PC for each live non-derived fallback.
   uint32_t fallback_at[32];
   uint32_t entry_kill_count;
   uint32_t entry_kill_cursor;
@@ -87,15 +89,28 @@ inline bool lane_writes_gp(uint32_t w) {
 // LDRB W11,[X10],#1; CBNZ W11,loop can fall through on the first byte.
 // Accept only a direct test of a fresh scalar GP load (unsigned immediate
 // or post-indexed, without destination/writeback overlap).
-inline bool tests_previous_result(uint32_t branch, uint32_t prev) {
-  return (branch & 0x7e000000u) == 0x34000000u && (branch & 31u) != 31u &&
-      (branch & 31u) == (prev & 31u);
+inline bool scalar_gp_load(uint32_t w) {
+  return (w & 0x3fc00000u) == 0x39400000u ||
+      ((w & 0x3fe00c00u) == 0x38400400u && ((w >> 5) & 31u) != (w & 31u));
 }
 
 inline bool branches_on_load(uint32_t branch, uint32_t prev) {
-  return tests_previous_result(branch, prev) &&
-      ((prev & 0x3fc00000u) == 0x39400000u ||
-       ((prev & 0x3fe00c00u) == 0x38400400u && ((prev >> 5) & 31u) != (prev & 31u)));
+  return (branch & 0x7e000000u) == 0x34000000u && (branch & 31u) != 31u &&
+      (branch & 31u) == (prev & 31u) && scalar_gp_load(prev);
+}
+
+// #10205 (test_auto_scan_edges_native): MOV W11,#3; TBNZ W11,#0,skip
+// bypasses the ADD. Only retain first-visit arithmetic for a direct test
+// of a fresh input: CBZ/CBNZ on a load or BL result (YWP 0x10016679c),
+// or LDRB; CMP W11,W12; B.NE (0x100167078). CMP W12,W12 fixes Z.
+inline bool tests_fresh_input(uint32_t branch, uint32_t prev, uint32_t earlier) {
+  if ((branch & 0x7e000000u) == 0x34000000u) {
+    const bool tests_return = (branch & 31u) == 0u && (prev & 0xfc000000u) == 0x94000000u;
+    return tests_return || branches_on_load(branch, prev);
+  }
+  if ((branch & 0xff00001eu) != 0x54000000u || (prev & 0xffe0fc1fu) != 0x6b00001fu) return false;
+  const uint32_t rn = (prev >> 5) & 31u, rm = (prev >> 16) & 31u, rt = earlier & 31u;
+  return rn != rm && rn != 31u && rm != 31u && (rn == rt || rm == rt) && scalar_gp_load(earlier);
 }
 
 inline bool is_fp_cond_select(uint32_t w) {
@@ -486,8 +501,8 @@ void scan_chunk_impl(
   // #10197 (test_auto_scan_edges_native): after three increments by 16,
   // the exit load cannot refer to the first increment. Expire arithmetic
   // at the back-edge or a nested loop, preserving older memory-only bases.
-  auto end_first_visit = [&](bool allow_memory) {
-    materialized_mask &= ~active_fallback_mask;
+  auto end_first_visit = [&](uint32_t affected, bool allow_memory) {
+    materialized_mask &= ~(active_fallback_mask & (affected | derived_mask));
     if (!allow_memory) active_fallback_mask &= ~derived_mask;
   };
 
@@ -496,7 +511,7 @@ void scan_chunk_impl(
       ++ek_cursor;
     }
     // provenance.enter(pc): full boundary clears both primary and entry-fallback
-    // provenance; selective entryKills move non-adjacent bases to entryFallback.
+    // provenance; selective entryKills move loop-carried bases to entryFallback.
     const bool has_ek = (ek_cursor < ek_count && g_entry_kill_idx[ek_cursor] == idx);
     if ((active_page_mask | active_fallback_mask) != 0u && idx < total_words &&
         ((g_branch_bits[idx >> 5] >> (idx & 31u)) & 1u) != 0u) {
@@ -504,12 +519,17 @@ void scan_chunk_impl(
       active_fallback_mask = 0u;
       if (has_ek) ++ek_cursor;
     } else if (has_ek) {
-      end_first_visit(false);
-      uint32_t km = g_entry_kill_mask[ek_cursor++] & active_page_mask;
+      const uint32_t kills = g_entry_kill_mask[ek_cursor++];
+      end_first_visit(kills, false);
+      uint32_t km = kills & active_page_mask;
       while (km != 0u) {
         const uint32_t r = static_cast<uint32_t>(__builtin_ctz(km));
         km &= (km - 1u);
-        if (idx > 0u && page_at[r] == idx - 1u) continue;
+        // #10205 (test_auto_scan_edges_native): MOV X11,#3; ADRP; ADD;
+        // loop: LDRB; ADD #16; SUBS; B.NE; LDRB must not reuse +16 on
+        // exit. Only a bare adjacent base keeps the #6225 exception.
+        if (idx > 0u && page_at[r] == idx - 1u && !(materialized_mask & (1u << r))) continue;
+        g_scan.fallback_header[r] = pc;
         fallback_of[r] = page_of[r];
         fallback_at[r] = page_at[r];
         active_fallback_mask |= (1u << r);
@@ -628,14 +648,22 @@ void scan_chunk_impl(
         if (active_fallback_mask) {
           const uint32_t prev = i ? words_ptr[i - 1] : g_scan.previous_word;
           if (target <= pc) {
-            end_first_visit(branches_on_load(w, prev));
-          } else if ((w & 0x7e000000u) == 0x34000000u) {
-            // REG-LOOP-FIRST-VISIT (test_auto_scan_edges_native):
-            // MOV W11,#3; NOP; CBNZ W11,skip still bypasses the first ADD.
-            // Require a fresh load or a test of the direct call result in
-            // X0/W0 (YWP 0x10016679c) to retain first-visit arithmetic.
-            const bool tests_return = (w & 31u) == 0u && (prev & 0xfc000000u) == 0x94000000u;
-            if (!tests_return && !branches_on_load(w, prev)) end_first_visit(false);
+            // #10205 (test_auto_scan_edges_native): YWP 0x100c56fa8
+            // increments X11 after an inner loop over X12. The outer input
+            // survives a nested back-edge only if that header did not kill
+            // it and the register is still unchanged (not a derived ADD).
+            uint32_t pending = active_fallback_mask & materialized_mask & ~derived_mask;
+            uint32_t finished = 0;
+            while (pending) {
+              const uint32_t r = static_cast<uint32_t>(__builtin_ctz(pending));
+              pending &= pending - 1u;
+              if (target <= g_scan.fallback_header[r]) finished |= 1u << r;
+            }
+            end_first_visit(finished, branches_on_load(w, prev));
+          } else {
+            const uint32_t earlier = i >= 2 ? words_ptr[i - 2] :
+                (i == 1 ? g_scan.previous_word : g_scan.penultimate_word);
+            if (!tests_fresh_input(w, prev, earlier)) end_first_visit(active_fallback_mask, false);
           }
         }
       }
@@ -806,6 +834,7 @@ void scan_chunk_impl(
   g_scan.fallback_mask = active_fallback_mask;
   g_scan.materialized_mask = materialized_mask;
   g_scan.derived_mask = derived_mask;
+  g_scan.penultimate_word = word_count >= 2 ? words_ptr[word_count - 2] : g_scan.previous_word;
   g_scan.previous_word = words_ptr[word_count - 1];
   g_scan.entry_kill_cursor = ek_cursor;
   g_scan.cur_index = idx;
@@ -846,6 +875,7 @@ HexStatus hex_arm64_program_scan_init(
   g_scan.materialized_mask = 0u;
   g_scan.derived_mask = 0u;
   g_scan.previous_word = 0u;
+  g_scan.penultimate_word = 0u;
   g_scan.entry_kill_count = 0u;
   g_scan.entry_kill_cursor = 0u;
   g_scan.active = 1u;

@@ -35,9 +35,12 @@
     // completed address (marked by ADD) may also supply pointer arithmetic.
     const MATERIALIZED = 1, DERIVED = 2;
     const addressFlags = new Uint8Array(32);
-    let previousWord = 0, currentWord = 0;
+    // Keep the LDR/CMP history across streaming read blocks.
+    let twoWordsBack = 0, previousWord = 0, currentWord = 0;
     const entryFallbackOf = new Array(32).fill(null);
     const entryFallbackAt = new Array(32).fill(-1);
+    // Only consulted for live, non-derived fallback values.
+    const entryFallbackHeader = new Array(32).fill(null);
     // enter() advances monotonically, so normalize external boundaries once.
     // Boundary inputs are address collections (#3339): a bare string is not an
     // iterable of addresses and must not decompose into per-character garbage.
@@ -221,15 +224,21 @@
       branchEntries.add(target);
     }
 
-    function endFirstVisit(keepDerived) {
+    function endFirstVisit(keepDerived, header = null, kills = null) {
       for (let r = 0; r < 32; r++) {
         if (entryFallbackOf[r] == null) continue;
-        if (!keepDerived && (addressFlags[r] & DERIVED)) kill(r);
+        // #10205 (scan-parallel-equivalence.test.mjs): an inner loop
+        // writing X12 leaves the outer X10 pointer usable for its first
+        // ADD (YWP 0x100c56fa8). Never carry a derived step this way.
+        const derived = addressFlags[r] & DERIVED;
+        if (!derived && header != null && header > entryFallbackHeader[r] && !kills?.has(r)) continue;
+        if (!keepDerived && derived) kill(r);
         else addressFlags[r] &= ~MATERIALIZED;
       }
     }
 
     function enter(pcValue, word) {
+      twoWordsBack = previousWord;
       previousWord = currentWord;
       currentWord = word;
       const pc = asBigInt(pcValue);
@@ -249,7 +258,7 @@
       }
       const kills = entryKills.get(pc);
       if (kills) {
-        endFirstVisit(false);
+        endFirstVisit(false, pc, kills);
         const scanIndex = scanIndexAt(pc);
         for (const reg of kills) {
           const r = reg;
@@ -259,15 +268,15 @@
             kill(r);
             continue;
           }
-          // A complete exact address chain immediately before the target is
-          // part of the first linear visit to that instruction. Preserve it
-          // even when a later loop-carried path redefines the same register;
-          // the ordinary #1900 case, where the base is older than the target,
-          // remains fail-closed.
-          if (scanIndex != null && pageOf[r] != null && pageAt[r] === scanIndex - 1) continue;
+          // #10205 (scan-parallel-equivalence.test.mjs): even an adjacent
+          // ADRP+ADD must expire on a counted loop exit. Preserve #6225's
+          // adjacent exact base only when it was not produced by an ADD.
+          if (!(addressFlags[r] & MATERIALIZED) && scanIndex != null &&
+              pageOf[r] != null && pageAt[r] === scanIndex - 1) continue;
           if (Number.isInteger(r) && r >= 0 && r < 32 && pageOf[r] != null) {
             entryFallbackOf[r] = pageOf[r];
             entryFallbackAt[r] = pageAt[r];
+            entryFallbackHeader[r] = pc;
           }
           invalidate(r, true);
         }
@@ -286,6 +295,22 @@
       kill(LINK_REGISTER);
     }
 
+    function loadsGp(word, reg) {
+      return reg !== 31 && reg === (word & 31) &&
+        ((word & 0x3fc00000) === 0x39400000 ||
+         ((word & 0x3fe00c00) === 0x38400400 && ((word >>> 5) & 31) !== reg));
+    }
+
+    // #10205 (scan-parallel-equivalence.test.mjs): MOV W11,#3 followed
+    // by TBNZ W11,#0,skip bypasses the ADD. Only keep arithmetic across
+    // a forward B.EQ/B.NE if an unshifted CMP of distinct W registers
+    // tests a fresh load, e.g. LDRB W12,[X9]; CMP W11,W12; B.NE.
+    function comparesLoadedWord(branch) {
+      if ((branch & 0xff00001e) !== 0x54000000 || (previousWord & 0xffe0fc1f) !== 0x6b00001f) return false;
+      const rn = (previousWord >>> 5) & 31, rm = (previousWord >>> 16) & 31;
+      return rn !== rm && rn !== 31 && rm !== 31 && (loadsGp(twoWordsBack, rn) || loadsGp(twoWordsBack, rm));
+    }
+
     function control(word, pcValue, kind) {
       const pc = asBigInt(pcValue);
       if (pc == null) { clear(); return { barrier: true, target: null }; }
@@ -300,21 +325,19 @@
         const target = words.condBranchTarget(word, pc);
         const rt = word & 31;
         const compareBranch = (word & 0x7e000000) === 0x34000000;
-        const testsLoad = compareBranch && rt !== 31 && rt === (previousWord & 31) &&
-          ((previousWord & 0x3fc00000) === 0x39400000 ||
-           ((previousWord & 0x3fe00c00) === 0x38400400 && ((previousWord >>> 5) & 31) !== rt));
+        const testsLoad = compareBranch && loadsGp(previousWord, rt);
         // REG-LOOP-FIRST-ADD (tests/scan-parallel-equivalence.test.mjs):
         // after three iterations of ADD X9,X9,#16 the exit cannot use +16.
         // CBZ/CBNZ testing a fresh GP load (LDRB W11,[X10],#1; CBNZ W11)
         // can fall through immediately, so retain it for memory uses only.
         if (target != null && target <= pc) {
-          endFirstVisit(testsLoad);
-        } else if (compareBranch && !testsLoad) {
+          endFirstVisit(testsLoad, target);
+        } else if (!testsLoad) {
           // MOV W10,#3; NOP; CBNZ W10,skip still bypasses the ADD.
           // Also admit an immediate test of a direct BL result in X0/W0
           // (YWP 0x10016679c), which can fall through on the first visit.
-          const testsCall = rt === 0 && (previousWord >>> 26) === 0x25;
-          if (!testsCall) endFirstVisit(false);
+          const testsCall = compareBranch && rt === 0 && (previousWord >>> 26) === 0x25;
+          if (!testsCall && !comparesLoadedWord(word)) endFirstVisit(false);
         }
         markForwardEntry(target, pc);
         return { barrier: false, conditional: true, target };

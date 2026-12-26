@@ -838,14 +838,16 @@ test('REG-LOOP-FIRST-ADD: a counted loop cannot use the first step as its exit a
   const add = base + 16n, exit = base + 28n;
   const cbnz = rt => encCbz64(rt, branch, header) ^ 0x81000000; // CBNZ Wt,header
   const load = 0x3940012b, nextByte = 0x3840154b, decrement = 0xf100054a;
-  for (const [label, first, before, edge, sites] of [
+  const materialize = [encAdrp(9, base, page), encAddImm64(9, 9, 0x100)];
+  const count = 0xd280006a; // MOV X10,#3
+  for (const [label, first, before, edge, sites, prefix = [...materialize, count]] of [
     ['three iterations', load, decrement, encBcond(branch, header), [add]],
+    ['adjacent materialization', load, decrement, encBcond(branch, header), [add], [count, ...materialize]],
     ['loaded byte', load, nextByte, cbnz(11), [add, exit]],
     ['different register', load, nextByte, cbnz(10), [add]],
     ['skip increment', 0x3500006a, decrement, encBcond(branch, header), []], // CBNZ W10,+12
   ]) {
-    const words = [encAdrp(9, base, page), encAddImm64(9, 9, 0x100), 0xd280006a, // MOV X10,#3
-      first, encAddImm64(9, 9, 0x10), before, edge, 0x3940012c, RET]; // LDRB W12,[X9]
+    const words = [...prefix, first, encAddImm64(9, 9, 0x10), before, edge, 0x3940012c, RET]; // LDRB W12,[X9]
     const file = makeFileFromBytes('exit.bin', wordsToBytes(words));
     const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
     const target = page + 0x110n;
@@ -865,20 +867,29 @@ test('REG-LOOP-FIRST-ADD: a counted loop cannot use the first step as its exit a
   }
 });
 
-test('REG-LOOP-FIRST-ADD: a forward CBZ or CBNZ may skip the first increment', async () => {
+test('REG-LOOP-FIRST-ADD: a forward conditional branch may skip the first increment', async () => {
   const bridge = await import('../js/core/hex-engine-bridge.js');
   const { HexScanCore:core } = createVmScanWorker();
   const base = 0x3000n, page = 0x8000n, header = base + 12n;
   const call = encBl(header, base + 0x100n), load = 0x3940026a; // LDRB W10,[X19]
-  for (const [label, previous, branch, canStep] of [
+  const ldrb = 0x3940012c, cmp = 0x6b0c017f; // LDRB W12,[X9]; CMP W11,W12
+  for (const [label, previous, branch, canStep, setup = 0x5280006a] of [
     ['MOV W10,#3 then NOP', NOP, 0x3500004a, false], // CBNZ W10,+8
     ['fresh byte', load, 0x3500004a, true],
     ['other register', load, 0x3500004b, false],
     ['direct call result', call, 0x34000040, true], // CBZ W0,+8
     ['unrelated to call', call, 0xb4000041, false], // CBZ X1,+8
     ['indirect call', 0xd63f0100, 0x34000040, false],
+    ['MOV W11,#3 then TBNZ W11,#0', NOP, 0x3700004b, false, 0x5280006b],
+    ['B.NE on fresh byte', cmp, 0x54000041, true, ldrb],
+    ['B.EQ swapped operands', 0x6b0b019f, 0x54000040, true, ldrb],
+    ['unrelated load', cmp, 0x54000041, false, load],
+    ['identical operands', 0x6b0c019f, 0x54000040, false, ldrb],
+    ['shifted operand', cmp | 0x400, 0x54000041, false, ldrb],
+    ['zero register', 0x6b0c03ff, 0x54000041, false, ldrb],
+    ['different condition', cmp, 0x54000042, false, ldrb],
   ]) {
-    const words = [encAdrp(19, base, page), encAddImm64(19, 19, 0x100), 0x5280006a,
+    const words = [encAdrp(19, base, page), encAddImm64(19, 19, 0x100), setup,
       previous, branch, encAddImm64(19, 19, 0x10), encBcond(base + 24n, header), RET];
     const file = makeFileFromBytes('skip.bin', wordsToBytes(words));
     const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
@@ -889,6 +900,34 @@ test('REG-LOOP-FIRST-ADD: a forward CBZ or CBNZ may skip the first increment', a
       const scan = await core.scanProgramChunk({ ...ctx, loopKillAddrs, loopKillMasks });
       assert.equal(Array.from(scan.refTo).includes(page + 0x110n), canStep, label);
     }
+  }
+});
+
+test('#10205: an inner loop may preserve an untouched outer pointer for its first increment', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x3000n, page = 0x8000n;
+  const step = encAddImm64(10, 10, 16), inner = encAddImm64(12, 12, 1);
+  for (const [label, outerWord, innerWord, expectedSites] of [
+    ['outer pointer untouched', NOP, inner, [base + 4n, base + 20n]],
+    ['inner loop also changes X10', NOP, step, [base + 4n]],
+    ['derived before inner loop', step, inner, [base + 4n, base + 8n]],
+  ]) {
+    const words = [encAdrp(10, base, page), encAddImm64(10, 10, 0x100),
+      outerWord, innerWord, encBcond(base + 16n, base + 12n), step,
+      encBcond(base + 24n, base + 8n), step, RET];
+    const file = makeFileFromBytes('nested.bin', wordsToBytes(words));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    const check = scan => assert.deepEqual(Array.from(scan.refFrom), expectedSites, label);
+    for (const engine of [undefined, bridge]) {
+      const ctx = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base], bridge:engine };
+      const { loopKillAddrs, loopKillMasks } = await core.scanStage1Chunk(ctx);
+      assert.deepEqual(Array.from(loopKillAddrs).sort((a,b) => Number(a-b)), [base + 8n, base + 12n], label);
+      check(await core.scanProgramChunk({ ...ctx, loopKillAddrs, loopKillMasks }));
+    }
+    const worker = createClassicLegacyWorker();
+    await setupWorkerWithRegions(worker, { file, regions:[region], functionStarts:[base] });
+    check(await worker.call('scanProgram', { regionId:region.id }));
   }
 });
 
