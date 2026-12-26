@@ -662,6 +662,26 @@ static void test_reserved_encodings_and_registers() {
 // with llvm-mc-18 -triple aarch64 -mattr=+v9.5a,+cssc.
 static void test_gp_clobbers() {
   using namespace hex::arm64;
+  // DEC-R10-001/002. Compare all sf/opc/N/immr/imms combinations
+  // against the ARM DecodeBitMasks element width and all-ones exclusion.
+  for (unsigned fields = 0; fields < 65536; ++fields) {
+    const unsigned width = fields & 0x8000 ? 64 : 32;
+    const unsigned opc = (fields >> 13) & 3, n = (fields >> 12) & 1;
+    const unsigned r = (fields >> 6) & 63, s = fields & 63;
+    const unsigned bits = ((fields >> 13) << 29) | ((fields & 8191) << 10);
+    const uint32_t bitfield = 0x13000000u | bits, logic = 0x12000000u | bits;
+    const bool valid_field = opc != 3 && (32u << n) == width && r < width && s < width;
+    unsigned element = 64;
+    if (!n) {
+      element = 32;
+      while (element && (s & element)) element /= 2;
+    }
+    const bool valid_logic = element >= 2 && element <= width && s % element != element - 1;
+    assert((hex_arm64_classify_word(bitfield) != HEX_ARM64_KIND_OTHER) == valid_field);
+    assert((hex_arm64_classify_word(logic) != HEX_ARM64_KIND_OTHER) == valid_logic);
+    assert(gp_write_reg_mask(bitfield) == unsigned(valid_field));
+    assert(gp_write_reg_mask(logic) == unsigned(valid_logic));
+  }
   for (unsigned sf : {0u, 1u}) {
     for (unsigned op = 0; op < 64; ++op) {
       const uint32_t w = 0x5ac00020u | (sf << 31) | (op << 10);

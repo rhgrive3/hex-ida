@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "targets/riscv64_decomp.hpp"
+#include "targets/arm64_decode.hpp"
 
 extern "C" int32_t hex_arm64_value_shapes(const uint32_t*, uint32_t, void*, void*, uint32_t);
 extern "C" int32_t hex_arm64_scan_loop_kills(const uint32_t*, uint32_t, uint64_t, uint32_t, const uint32_t*, void*,
@@ -107,6 +108,18 @@ int main() {
   CHECK(kills(0x91400421u) == 2u);
   CHECK(kills(0x91000021u) == 0u);
   CHECK(kills(0x91000041u) == 2u);
+  // All 12-bit immediates, both shifts and every self-destination, including SP.
+  // Addition modulo 2^64 fixes any input iff the increment is 0 modulo
+  // 2^64. The maximum increment is 0xfff000, so literal zero is necessary.
+  for (uint32_t reg = 0; reg < 32; ++reg) {
+    for (uint32_t arg = 0; arg < 8192; ++arg) {
+      const uint32_t w = 0x91000000u | (arg << 10) | (reg << 5) | reg;
+      HexArm64PairedOffset p{};
+      CHECK(hex_arm64_paired_offset(w, &p) && p.rn == reg && p.rd == reg);
+      CHECK(p.imm == (arg % 4096) * (arg >= 4096 ? 4096u : 1u));
+      CHECK(kills(w) == (arg % 4096 ? 1u << reg : 0u));
+    }
+  }
   CHECK(kills(0x3C810401u) == 1u);  // str q1,[x0],#16
   CHECK(kills(0x3C810C01u) == 1u);  // str q1,[x0,#16]!
   CHECK(kills(0x3DC00001u) == 0u);  // ldr q1,[x0]: X1 is not written
