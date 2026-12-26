@@ -14,7 +14,7 @@ const MESSAGES = {
     en: `Project data exceeds the ${MAX_PROJECT_MIB} MiB safety limit. Reduce the data size and try again.`,
   },
   TOO_LARGE: {
-    ja: `保存データが上限（${MAX_PROJECT_MIB} MiB）を超えています。プロジェクトファイルに書き出してバックアップしてください。`,
+    ja: `保存データが上限（${MAX_PROJECT_MIB} MiB）を超えています。現在の作業を失わないよう、プロジェクトファイル（.hexproj）に書き出してバックアップしてください。`,
     en: `Saved data exceeds the ${MAX_PROJECT_MIB} MiB limit. Export your project file to back up your work.`,
   },
   HEX_PROJECT_BINARY_MISMATCH: {
@@ -46,7 +46,7 @@ const MESSAGES = {
     en: `A variable name entry is too long (maximum ${MAX_NAME_LENGTH} characters; key maximum ${MAX_VAR_KEY_LENGTH} characters).`,
   },
   HEX_PROJECT_INVALID_UTF8: {
-    ja: 'プロジェクトファイルの文字コード（UTF-8）が壊れているため読み込めませんでした。',
+    ja: 'プロジェクトファイルの文字コード（UTF-8）が不正なため読み込めませんでした。ファイルが破損していないか確認してください。',
     en: 'The project file contains invalid UTF-8 bytes and could not be read.',
   },
   HEX_PROJECT_FUTURE_VERSION: {
@@ -58,39 +58,39 @@ const MESSAGES = {
     en: 'The project file is nested too deeply and was rejected for safety.',
   },
   HEX_PROJECT_BIGINT_ENCODING_INVALID: {
-    ja: 'プロジェクトファイル内の数値・アドレス表現が壊れているため読み込めませんでした。',
+    ja: 'プロジェクトファイル内の数値・アドレス表現が不正なため読み込めませんでした。ファイルを書き出し直してください。',
     en: 'The project file contains a malformed address or integer encoding.',
   },
   HEX_PROJECT_BIGINT_ENCODING_UNSUPPORTED: {
-    ja: 'プロジェクトファイル内にサポートされていない数値表現が含まれているため読み込めませんでした。',
+    ja: 'プロジェクトファイル内に非対応の数値表現が含まれているため読み込めませんでした。ファイルを書き出し直してください。',
     en: 'The project file contains an unsupported integer encoding.',
   },
   HEX_PROJECT_BIGINT_ENCODING_COLLISION: {
-    ja: 'プロジェクトファイル内の予約キー形式が不正なため読み込めませんでした。',
+    ja: 'プロジェクトファイル内の予約キー形式が不正なため読み込めませんでした。ファイルを書き出し直してください。',
     en: 'The project file contains a conflicting reserved key encoding.',
   },
   HEX_PROJECT_INVALID: {
-    ja: 'プロジェクトファイルの形式が正しくないため読み込めませんでした。',
+    ja: 'プロジェクトファイルの形式が不正なため読み込めませんでした。正しい .hexproj ファイルか確認してください。',
     en: 'The project file format is invalid and could not be loaded.',
   },
   'resource-limit': {
-    ja: 'プロジェクトファイル内のデータ量が安全上限を超えているため読み込めませんでした。',
+    ja: 'プロジェクトファイルのデータ量が安全上限を超えているため読み込めませんでした。不要なデータを削除して再試行してください。',
     en: 'The project file exceeds safety resource limits and could not be loaded.',
   },
   QUOTA_EXCEEDED: {
-    ja: 'ブラウザの保存容量が上限に達しました。現在の作業はメモリ上に保持されているため、プロジェクトファイル (.hexproj) に書き出して保存してください。',
+    ja: 'ブラウザの保存容量が上限に達しました。現在の作業はメモリ上に保持されているため、プロジェクトファイル（.hexproj）に書き出して保存してください。',
     en: 'Browser storage quota is full. Your current work is still in memory—export a .hexproj file to save it safely.',
   },
   QuotaExceededError: {
-    ja: 'ブラウザの保存容量が上限に達しました。現在の作業はメモリ上に保持されているため、プロジェクトファイル (.hexproj) に書き出して保存してください。',
+    ja: 'ブラウザの保存容量が上限に達しました。現在の作業はメモリ上に保持されているため、プロジェクトファイル（.hexproj）に書き出して保存してください。',
     en: 'Browser storage quota is full. Your current work is still in memory—export a .hexproj file to save it safely.',
   },
   STORAGE_ERROR: {
-    ja: 'ブラウザへの自動保存に失敗しました。ストレージ設定を確認するか、プロジェクトファイル (.hexproj) に書き出してください。',
+    ja: 'ブラウザへの自動保存に失敗しました。ストレージ設定を確認するか、プロジェクトファイル（.hexproj）に書き出してください。',
     en: 'Failed to save to browser storage. Check storage permissions or export a .hexproj file.',
   },
   IDB_ERROR: {
-    ja: 'データベース（IndexedDB）への保存に失敗しました。プロジェクトファイル (.hexproj) に書き出してバックアップしてください。',
+    ja: 'ブラウザのデータベース（IndexedDB）への保存に失敗しました。プライベートブラウジングやストレージ容量不足が原因の可能性があります。現在の作業は画面上に保持されているため、プロジェクトファイル（.hexproj）に書き出してバックアップしてください。',
     en: 'Failed to save to browser IndexedDB. Export a .hexproj file to back up your work.',
   },
   DELTA_SCAN_INCOMPLETE: {
@@ -98,11 +98,11 @@ const MESSAGES = {
     en: 'Could not read all saved delta entries; overwriting was paused for safety. Export your project as a backup.',
   },
   INVALID_SNAPSHOT: {
-    ja: '保存されていたスナップショットデータが破損しているため復元できませんでした。',
+    ja: '保存されたスナップショットデータが破損しているため復元できませんでした。バックアップファイル（.hexproj）があればそちらから読み込んでください。',
     en: 'The stored snapshot data is corrupted and could not be restored.',
   },
   SNAPSHOT_READ_ERROR: {
-    ja: '保存されていたデータの読み込みに失敗しました。',
+    ja: '保存されたデータの読み込みに失敗しました。ページを再読み込みするか、バックアップファイル（.hexproj）から復元してください。',
     en: 'Failed to read stored project snapshot data.',
   },
   HEX_WORKSPACE_STALE: {
@@ -110,11 +110,11 @@ const MESSAGES = {
     en: 'The operation was cancelled because the active file or slice changed. Please try again.',
   },
   'project-unbound': {
-    ja: 'ファイルがまだ開かれていないため、プロジェクト操作を実行できません。',
+    ja: 'ファイルが開かれていないため、プロジェクト操作を実行できません。先にバイナリを開いてください。',
     en: 'No binary file is currently open for this project operation.',
   },
   'notes-unavailable': {
-    ja: 'メモ・名前の保存先が初期化されていないため、操作を完了できませんでした。',
+    ja: 'メモ・名前の保存領域が初期化されていないため、操作を完了できませんでした。ページを再読み込みして再試行してください。',
     en: 'The note store is not ready yet, so the operation could not be completed.',
   },
 };

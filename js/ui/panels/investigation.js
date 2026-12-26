@@ -100,19 +100,19 @@ export function formatCandidateReason(reason) {
         : reasonLabel(code);
     case 'crypto-const':
       return algoName
-        ? pick(`暗号定数 (${algoName}) を参照`, `References crypto constant (${algoName})`)
+        ? pick(`暗号定数（${algoName}）を参照`, `References crypto constant (${algoName})`)
         : reasonLabel(code);
     case 'store': {
       if (fieldName) return pick(`${fieldName} へ書き込む`, `Writes ${fieldName}`);
       const n = Number(d.n);
       return Number.isFinite(n) && n > 0
-        ? pick(`メモリへ書き込む (${n}か所)`, `Memory writes (${n})`)
+        ? pick(`メモリへ書き込み（${n} か所）`, `Memory writes (${n})`)
         : reasonLabel(code);
     }
     case 'compare': {
       const n = Number(d.n);
       return Number.isFinite(n) && n > 0
-        ? pick(`値を比べる (${n}か所)`, `Comparisons (${n})`)
+        ? pick(`値を比較（${n} か所）`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
     case 'conditioned-state-check':
@@ -127,7 +127,7 @@ export function formatCandidateReason(reason) {
     case 'numeric': {
       const ops = [d.mul, d.div, d.fmul, d.farith].map(Number).filter((x) => Number.isFinite(x) && x > 0).reduce((a, b) => a + b, 0);
       return ops > 0
-        ? pick(`数値の計算 (${ops}回)`, `Arithmetic (${ops} ops)`)
+        ? pick(`数値演算（${ops} 回）`, `Arithmetic (${ops} ops)`)
         : reasonLabel(code);
     }
     case 'popular': {
@@ -139,13 +139,13 @@ export function formatCandidateReason(reason) {
     case 'vendor': {
       const vendor = clipDetail(d.vendor ?? symName ?? '');
       return vendor
-        ? pick(`外部ライブラリ (${vendor})`, `Vendor library (${vendor})`)
+        ? pick(`外部ライブラリ（${vendor}）`, `Vendor library (${vendor})`)
         : reasonLabel(code);
     }
     case 'size-penalty': {
       const n = Number(d.n);
       return Number.isFinite(n) && n > 0
-        ? pick(`関数が大きい (${n}命令)`, `Large function (${n} insns)`)
+        ? pick(`大規模な関数（${n} 命令）`, `Large function (${n} insns)`)
         : reasonLabel(code);
     }
     default: {
@@ -692,11 +692,11 @@ export function showCandidates(app, goal) {
           !goal.query.action && !goal.query.event && goal.extraTerms?.length === 1 &&
           result.ranked?.matchedStrings?.length === 0) {
         const term = clipDetail(goal.extraTerms[0].word);
-        host.append(para(pick(`調べた範囲に「${term}」と一致する文字列はありません。対象の名前を指定してください。`,
+        host.append(para(pick(`調べた範囲に「${term}」と一致する文字列はありません。対象名を指定してください。`,
           `No text matched “${term}” in the scanned data. Try the name of the object.`)));
       } else if (answerField || jumpAddress == null) {
         host.append(para(answerField
-          ? pick('関数候補一覧は0件です。フィールドのアクセス箇所は上の項目から調べられます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
+          ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
       }
       return;

@@ -598,7 +598,7 @@ export function showClassTree(app, opts = {}) {
   }
 
   const hideSdkBtn = button(
-    pick('App本体のみ（SDK非表示）', 'App only (hide SDKs)'),
+    pick('アプリ本体のみ（SDK 非表示）', 'App only (hide SDKs)'),
     'chip class-tree-filter-btn class-tree-filter-sdk',
     () => {
       hideSdk = !hideSdk;

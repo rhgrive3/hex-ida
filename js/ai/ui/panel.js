@@ -70,7 +70,7 @@ export function createPanel({ session, handlers }) {
     onClick: () => { if (session.newConversation()) refresh({ focus: true }); },
   });
   const modes = segmented(MODE_ITEMS, session.mode, (id) => handlers.onMode(id), pick('モード', 'Mode'));
-  const styles = segmented(STYLE_ITEMS, session.style, (id) => handlers.onStyle(id), pick('答え方', 'Answer style'));
+  const styles = segmented(STYLE_ITEMS, session.style, (id) => handlers.onStyle(id), pick('回答スタイル', 'Answer style'));
   const close = uiButton('✕', {
     cls: 'ai-icon-button', ariaLabel: pick('閉じる', 'Close'), onClick: () => handlers.onClose(),
   });
@@ -120,7 +120,7 @@ export function createPanel({ session, handlers }) {
   input.setAttribute('aria-label', pick('AI への質問', 'Question for the assistant'));
   input.autocapitalize = 'off';
   input.spellcheck = false;
-  const send = uiButton('↑', { cls: 'ai-send', ariaLabel: pick('送る', 'Send') });
+  const send = uiButton('↑', { cls: 'ai-send', ariaLabel: pick('送信', 'Send') });
   send.type = 'submit';
   const stop = uiButton(pick('停止', 'Stop'), { cls: 'ai-chip ai-stop', onClick: () => handlers.onCancel() });
   stop.hidden = true;
@@ -355,7 +355,7 @@ export function createPanel({ session, handlers }) {
       button.textContent = ja ? item.ja : item.en;
       button.title = ja ? item.hintJa : item.hintEn;
     }
-    styles.setAttribute('aria-label', pick('答え方', 'Answer style'));
+    styles.setAttribute('aria-label', pick('回答スタイル', 'Answer style'));
     for (const button of styles.querySelectorAll('.ai-seg')) {
       const item = STYLE_ITEMS.find((entry) => entry.id === button.dataset.value);
       if (!item) continue;
@@ -368,7 +368,7 @@ export function createPanel({ session, handlers }) {
     emptyTitle.textContent = pick('表示中のコードについて質問できます。', 'Ask about the code on screen.');
     input.placeholder = pick('この画面について聞く', 'Ask about this screen');
     input.setAttribute('aria-label', pick('AI への質問', 'Question for the assistant'));
-    send.setAttribute('aria-label', pick('送る', 'Send'));
+    send.setAttribute('aria-label', pick('送信', 'Send'));
     stop.textContent = pick('停止', 'Stop');
   }
 

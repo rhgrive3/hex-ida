@@ -410,7 +410,7 @@ export function assessPatchRisk(evidence) {
     if (roleName === 'utility_hub') {
       rawScore += 35;
       addReason(pick(
-        '多数の関数から呼び出される共通ユーティリティハブ（utility_hub）です。',
+        '多数の関数から呼び出される共通関数です。',
         'Identified as a shared utility hub (utility_hub) called from many locations.',
       ));
       addCaution(pick(

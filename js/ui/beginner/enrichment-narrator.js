@@ -47,7 +47,7 @@ function describeStlKind(kind) {
     return pick('ハッシュマップ (std::unordered_map)', 'hash map (std::unordered_map)');
   }
   if (lower.includes('map')) {
-    return pick('連想配列 (std::map)', 'ordered map (std::map)');
+    return pick('連想配列（std::map）', 'ordered map (std::map)');
   }
   if (lower.includes('shared_ptr')) {
     return pick('参照カウント付きスマートポインタ (std::shared_ptr)', 'reference-counted smart pointer (std::shared_ptr)');
@@ -189,7 +189,7 @@ export function narrateV6Enrichment(v6Enrichment, { rawName = null } = {}) {
         `Matched known library function "${hexsigName}" from ${hexsigLib} by signature.`,
       ));
       addHighlight(pick(
-        `ライブラリ関数一致: ${hexsigName} (${hexsigLib})`,
+        `ライブラリ関数一致: ${hexsigName}（${hexsigLib}）`,
         `Library match: ${hexsigName} (${hexsigLib})`,
       ));
     } else if (hexsigName) {
@@ -299,7 +299,7 @@ export function narrateV6Enrichment(v6Enrichment, { rawName = null } = {}) {
           'Recovered control-flow flattening (CFF) to restore the original execution flow.',
         ));
         addHighlight(pick(
-          '制御フロー平坦化 (CFF) を復元済み',
+          '制御フロー平坦化（CFF）を復元済み',
           'Control-flow flattening (CFF) recovered',
         ));
         addGlossaryKey('cff');
@@ -311,7 +311,7 @@ export function narrateV6Enrichment(v6Enrichment, { rawName = null } = {}) {
           `Simplified ${mbaCount} obfuscated MBA expression${mbaCount === 1 ? '' : 's'}.`,
         ));
         addHighlight(pick(
-          `難読化数式 (MBA) を ${mbaCount} 箇所簡約化`,
+          `難読化数式（MBA）を ${mbaCount} 箇所簡約化`,
           `Simplified ${mbaCount} MBA expression${mbaCount === 1 ? '' : 's'}`,
         ));
         addGlossaryKey('mba');
@@ -455,7 +455,7 @@ export function narrateV6Enrichment(v6Enrichment, { rawName = null } = {}) {
         `Contains ${rmwHitCount} atomic read-modify-write (RMW) operation${rmwHitCount === 1 ? '' : 's'} for concurrency or refcounting.`,
       ));
       addHighlight(pick(
-        `アトミック操作 (RMW): ${rmwHitCount} 箇所`,
+        `アトミック操作（RMW）: ${rmwHitCount} 箇所`,
         `Atomic RMW operations: ${rmwHitCount}`,
       ));
       addGlossaryKey('patch');
@@ -581,8 +581,8 @@ export function narrateV6Enrichment(v6Enrichment, { rawName = null } = {}) {
     addBadge(
       'semantic-name',
       semanticConfidence === 'high'
-        ? pick('役割推定 (高確信)', 'Semantic Name (High)')
-        : pick('役割推定 (中確信)', 'Semantic Name (Medium)'),
+        ? pick('役割推定（高確信）', 'Semantic Name (High)')
+        : pick('役割推定（中確信）', 'Semantic Name (Medium)'),
       confTone,
     );
     if (semanticDisplayName) {

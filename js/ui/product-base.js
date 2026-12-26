@@ -474,7 +474,7 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
   if (typeof document !== 'undefined') {
     try {
       toast(text(
-        label ? `「${String(label).slice(0, 32)}」への参照元が見つからないため、データ番地を開きます。` : '参照元が見つからないため、データ番地を開きます。',
+        label ? `「${String(label).slice(0, 32)}」への参照元（Xref）が見つからないため、データのアドレスを開きます。` : '参照元（Xref）が見つからないため、データのアドレスを開きます。',
         'No code references found; opening data address.',
       ));
     } catch { recordFallback('product-base:catch_L429'); }
@@ -1020,9 +1020,9 @@ export function renderBinaryUnboundCard(app, { title = null, subtitle = null } =
     uiButton(text('サンプルで試す', 'Try sample'), { cls: 'ui-secondary-action', onClick: () => app?.openSample?.() }),
   );
   const state = emptyState(
-    title || text('前回のファイルがまだ開かれていません', 'Previous file is not open yet'),
+    title || text('前回のファイルがまだ開かれていません。', 'Previous file is not open yet'),
     subtitle || text(
-      'ページを再読み込みした後はバイナリをもう一度開く必要があります。「前回のファイルを開く」から続きを再開できます。',
+      'ページを再読み込みした後は、バイナリを再度開く必要があります。「前回のファイルを開く」から作業を再開できます。',
       'After reloading, reopen the binary to continue viewing this function or code. Use "Open previous file" to resume.',
     ),
     actions,
@@ -1989,7 +1989,7 @@ function getClassEntities(app) {
       const ivars = (info?.ivars?.length || 0);
       const superName = info?.superName || info?.superclass || '';
       const metaParts = [swiftBridge
-        ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)')
+        ? text('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)')
         : text('Objective-C クラス', 'Objective-C Class')];
       if (swiftBridge && swiftBridge !== strName) metaParts.push(swiftBridge);
       if (methods) metaParts.push(text(`${methods} メソッド`, `${methods} method${methods === 1 ? '' : 's'}`));
@@ -2018,7 +2018,7 @@ function getClassEntities(app) {
         ? text('Swift 構造体', 'Swift Struct')
         : t.kind === 'enum'
           ? text('Swift 列挙型', 'Swift Enum')
-          : (bridge ? text('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
+          : (bridge ? text('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)') : text('Swift クラス', 'Swift Class'));
       const fields = t.fields?.length || bridge?.info?.ivars?.length || 0;
       const methods = t.vtable?.length || t.methods?.length || bridge?.info?.methods?.length || 0;
       const metaParts = [kindLabel];
@@ -2041,7 +2041,7 @@ function getClassEntities(app) {
       const name = c?.name;
       if (!name || seen.has('cxx:' + name)) continue;
       seen.add('cxx:' + name);
-      const metaParts = [text('C++ クラス (RTTI/vtable)', 'C++ Class (RTTI/vtable)')];
+      const metaParts = [text('C++ クラス（RTTI / vtable）', 'C++ Class (RTTI/vtable)')];
       if (c.vtable != null) metaParts.push('vtable ' + addressText(c.vtable));
       else if (c.typeinfo != null) metaParts.push('typeinfo ' + addressText(c.typeinfo));
       items.push({
@@ -2078,7 +2078,7 @@ function getClassEntities(app) {
     const name = c?.className || c?.name;
     if (!name || seen.has('cxx:' + name)) continue;
     seen.add('cxx:' + name);
-    const metaParts = [text('C++ クラス (RTTI)', 'C++ Class (RTTI)')];
+    const metaParts = [text('C++ クラス（RTTI）', 'C++ Class (RTTI)')];
     const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
     if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} method${mCount === 1 ? '' : 's'}`));
     const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
@@ -2587,12 +2587,12 @@ function renderExplorer(app, router, route, routeContext = {}) {
     }
     if (savedChip) {
       const count = bookmarkListOf(app).length;
-      savedChip.textContent = text(`保存済み (${count})`, `Saved (${count})`);
+      savedChip.textContent = text(`保存済み（${count}）`, `Saved (${count})`);
       savedChip.setAttribute('aria-pressed', String(filterMode === 'saved'));
     }
     if (editedChip) {
       const count = collectEditedFunctions(app).size;
-      editedChip.textContent = text(`編集済み (${count})`, `Edited (${count})`);
+      editedChip.textContent = text(`編集済み（${count}）`, `Edited (${count})`);
       editedChip.setAttribute('aria-pressed', String(filterMode === 'edited'));
     }
     if (libraryChip) {
@@ -3133,7 +3133,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           onProgress: (p) => {
             if (!current() || !p?.totalRegions) return;
             const msgEl = loadingLabel(loadingEl);
-            if (msgEl) msgEl.textContent = text(`文字列を走査しています… (${p.regionIndex + 1}/${p.totalRegions} 領域)`, `Scanning strings… (${p.regionIndex + 1}/${p.totalRegions} regions)`);
+            if (msgEl) msgEl.textContent = text(`文字列を走査しています…（${p.regionIndex + 1}/${p.totalRegions} 領域）`, `Scanning strings… (${p.regionIndex + 1}/${p.totalRegions} regions)`);
           },
         });
         if (!current()) return;
@@ -3182,7 +3182,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         const entry = h('div', 'ui-class-tree-entry');
         entry.append(
           h('span', 'ui-hint', text(
-            'クラスツリー（名前空間・クラスごとの関数の一覧）は、アプリ全体の解析のあとで作られます。',
+            'クラスツリー（名前空間・クラスごとの関数一覧）は、バイナリ全体の解析完了後に生成されます。',
             'The class tree (functions grouped by namespace and class) is built by the whole-app analysis.',
           )),
           uiButton(text('全体を解析する', 'Analyse the app'), { cls: 'ui-secondary-action', onClick: () => app.openOverview() }),
@@ -3901,9 +3901,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const recovered = summaryText(res);
     const recoveredStatus = summaryEvidenceStatus(res);
     const ownerLead = ownerFact.unique
-      ? text(`${ownerFact.unique.className} の ${ownerFact.unique.sel || 'メソッド'} としてruntime metadataから一意に識別されています。`, `Runtime metadata uniquely identifies this as ${ownerFact.unique.sel || 'a method'} on ${ownerFact.unique.className}.`)
+      ? text(`${ownerFact.unique.className} の ${ownerFact.unique.sel || 'メソッド'} として実行時メタデータから一意に識別されています。`, `Runtime metadata uniquely identifies this as ${ownerFact.unique.sel || 'a method'} on ${ownerFact.unique.className}.`)
       : ownerFact.candidates.length
-        ? text('この実装アドレスは複数のObjective-Cメソッドで共有されています。候補を確認してください。', 'This implementation address is shared by multiple Objective-C methods; review the candidates below.')
+        ? text('この実装アドレスは複数の Objective-C メソッドで共有されています。候補を確認してください。', 'This implementation address is shared by multiple Objective-C methods; review the candidates below.')
         : text('命令列と参照関係から、この関数の役割を確認できます。', 'Use the instructions and references below to determine this function’s role.');
     summary.body.append(h('p', 'ui-lead', recovered || ownerLead));
     summary.body.append(evidenceBadge(recovered ? recoveredStatus : ownerFact.status));
@@ -4003,7 +4003,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           return parts.join(' ').trim();
         }).filter(Boolean).join(', ');
         recoveredCard.body.append(listRow({
-          title: text(`推定フィールド (${classFields.length} 件)`, `Inferred fields (${classFields.length})`),
+          title: text(`推定フィールド（${classFields.length} 件）`, `Inferred fields (${classFields.length})`),
           subtitle: fieldSummary || text(`${targetClassName} のフィールド`, `Fields on ${targetClassName}`),
           meta: String(targetClassName),
           mono: true,
@@ -4559,7 +4559,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
       if (elapsedSec >= 2 && labelEl) {
-        labelEl.textContent = text(`${activeLoadingBase} (${elapsedSec}秒)`, `${activeLoadingBase} (${elapsedSec}s)`);
+        labelEl.textContent = text(`${activeLoadingBase}（${elapsedSec} 秒）`, `${activeLoadingBase} (${elapsedSec}s)`);
       }
     }, 500);
 
@@ -5235,7 +5235,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         expand.setAttribute('aria-expanded', 'false');
         body.append(expand);
       };
-      const callersCard = card(text(`呼び出し元 (${callers.length}${callersTruncated ? '+' : ''})`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
+      const callersCard = card(text(`呼び出し元（${callers.length}${callersTruncated ? '+' : ''}）`, `Callers (${callers.length}${callersTruncated ? '+' : ''})`));
       if (!callers.length) {
         callersCard.body.append(h('p', 'ui-sub', text('呼び出し元は見つかりませんでした。', 'No callers found.')));
         // REG-CALLS-OBJC-NONE: "no callers" for -[AppController application:…]
@@ -5260,13 +5260,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
         appendCalls(callersCard.body, list);
         if (callersTruncated) {
-          callersCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+          callersCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
             onClick: () => { callersLimit += 50; void renderCalls(); },
           }));
         }
       }
-      const calleesCard = card(text(`呼び出し先 (${callees.length}${calleesTruncated ? '+' : ''})`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
+      const calleesCard = card(text(`呼び出し先（${callees.length}${calleesTruncated ? '+' : ''}）`, `Callees (${callees.length}${calleesTruncated ? '+' : ''})`));
       if (!callees.length) {
         calleesCard.body.append(h('p', 'ui-sub', text('呼び出し先は見つかりませんでした。', 'No callees found.')));
       } else {
@@ -5286,7 +5286,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
         appendCalls(calleesCard.body, list);
         if (calleesTruncated) {
-          calleesCard.body.append(uiButton(text('さらに読み込む (+50)', 'Load more (+50)'), {
+          calleesCard.body.append(uiButton(text('さらに読み込む（+50）', 'Load more (+50)'), {
             cls: 'ui-secondary-action',
             onClick: () => { calleesLimit += 50; void renderCalls(); },
           }));
@@ -5818,7 +5818,7 @@ async function importDeltaFromProduct(app, router = null) {
       const currentName = String(app.store?.get?.('fileInfo')?.name || text('現在', 'current'));
       const currentHash = String(app._currentDeltaFingerprint?.()?.sha256 || app.store?.get?.('fileInfo')?.sha256 || '').slice(0, 12) || '—';
       const msg = text(
-        `この差分は別のバイナリで作成されています。強制的に読み込みますか？\n\n差分: ${importedName} (${importedHash})\n現在: ${currentName} (${currentHash})`,
+        `差分: ${importedName}（${importedHash}）\n現在: ${currentName}（${currentHash}）`,
         `This delta was created for a different binary. Import anyway?\n\nDelta: ${importedName} (${importedHash})\nCurrent: ${currentName} (${currentHash})`,
       );
       const proceed = await confirmActionDialog(
@@ -6055,13 +6055,13 @@ function renderAdvanced(app) {
       { icon: 'tools', title: text('解析ツール一覧', 'Analysis tools'), subtitle: text('パッチ・スクリプト・プラグイン', 'Patching, scripting, plugins'), onClick: file(() => showTools(app)) },
       { icon: 'diff', title: text('前のバージョンと比べる', 'Compare with a previous version'), onClick: file(() => window.__hexUi?.router?.navigate('/diff')) },
     ]],
-    [text('プロジェクト（作業のすべて）', 'Project (all of your work)'), [
-      { icon: 'export', title: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
-      { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じファイルを開いているときだけ復元', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
+    [text('プロジェクト（全作業データ）', 'Project (all of your work)'), [
+      { icon: 'export', title: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), onClick: file(() => exportProjectFromProduct(app)) },
+      { icon: 'import', title: text('プロジェクトを読み込む', 'Import project'), subtitle: text('同じバイナリを開いている場合のみ復元できます。', 'Restores only onto the same file'), onClick: file(() => importProjectFromProduct(app)) },
     ]],
-    [text('変更点だけ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
-      { icon: 'export', title: text('変更点を書き出す (.json)', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
-      { icon: 'import', title: text('変更点を読み込む (.json)', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
+    [text('変更差分のみ（名前・メモ・ブックマーク）', 'Changes only (names, notes, bookmarks)'), [
+      { icon: 'export', title: text('変更点を書き出す（.json）', 'Export changes (.json)'), onClick: file(() => exportDeltaFromProduct(app)) },
+      { icon: 'import', title: text('変更点を読み込む（.json）', 'Import changes (.json)'), onClick: file(() => importDeltaFromProduct(app)) },
     ]],
   ];
   for (const [title, rows] of groups) {
@@ -6084,10 +6084,10 @@ function renderAdvanced(app) {
  */
 const DECOMPILE_WARNING_TEXT = [
   [/^Semantic IR is explicitly truncated/, () => ['意味解析の範囲が途中で切れています（関数の後ろのほうは未解析のため部分表示）。', 'The Semantic IR is truncated; later parts of the function may be missing (partial).']],
-  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を lossless に保てなかったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
+  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を欠損なく保持できなかったため、関数全体を簡易版の逆コンパイラで表示しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; disconnected or indirect targets/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、未接続または間接分岐先があるため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but disconnected or indirect targets caused the entire function to use the fallback decompiler.`]],
   [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックしか扱えなかったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered only ${m[1]}/${m[2]} basic blocks, so the entire function used the fallback decompiler.`]],
-  [/^(\d+) exception landing-pad Basic Block\(s\)/, (m) => [`通常本体は意味解析で生成し、分離した例外ランディングパッド ${m[1]} ブロックのみ局所的に簡易版／アセンブリで補っています（部分フォールバック）。`, `Main body uses Semantic IR; only ${m[1]} isolated exception landing-pad block(s) use local fallback/assembly (partial fallback).`]],
+  [/^(\d+) exception landing-pad Basic Block\(s\)/, (m) => [`通常本体は意味解析で生成し、分離した例外ランディングパッド ${m[1]} ブロックのみ局所的に簡易版／アセンブリで補っています（一部のみ簡易版へ切り替え）。`, `Main body uses Semantic IR; only ${m[1]} isolated exception landing-pad block(s) use local fallback/assembly (partial fallback).`]],
   [/^Semantic IR has (\d+) unsupported instruction\(s\)/, (m) => [`未対応命令が ${m[1]} 個あったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR encountered ${m[1]} unsupported instruction(s), so the entire function used the fallback decompiler.`]],
   [/^Semantic IR decompiler fallback:\s*(.+)/, (m) => [`意味解析の途中でエラー（${m[1]}）が出たため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR failed (${m[1]}), so the entire function used the fallback decompiler.`]],
   [/^Semantic IR is unavailable/, () => ['この関数は意味解析が利用できないため、関数全体を簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the entire function used the fallback decompiler.']],
@@ -6885,7 +6885,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const setPlaceholder = () => {
     input.placeholder = narrow?.matches
       ? text('検索', 'Search')
-      : text('検索・アドレス・> コマンド・? AIに質問', 'Search, address, > command, ? ask AI');
+      : text('検索・アドレス・> コマンド・? AI に質問', 'Search, address, > command, ? ask AI');
   };
   setPlaceholder();
   narrow?.addEventListener?.('change', setPlaceholder);
@@ -7067,7 +7067,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
         rememberQuery(q, app);
         runInvestigation(app, q);
       }),
-      button(text('AIに聞く', 'Ask AI'), 'chip', () => {
+      button(text('AI に聞く', 'Ask AI'), 'chip', () => {
         sheet.close();
         const assistant = getAssistant?.();
         if (assistant) assistant.ask(q);
@@ -8093,10 +8093,10 @@ export function installProductUI(app, { beforeStart } = {}) {
         ...(app.v6 ? [{ icon: menuIcon('type'), label: text('型・署名を編集', 'Edit type / signature'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) }] : []),
         { icon: menuIcon('patch'), label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
         { header: text('保存と共有', 'Save and share'), section: true },
-        { icon: menuIcon('export'), label: text('プロジェクトを書き出す (.hexproj)', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
+        { icon: menuIcon('export'), label: text('プロジェクトを書き出す（.hexproj）', 'Export project (.hexproj)'), action: () => requireFile(app, () => exportProjectFromProduct(app)) },
         { icon: menuIcon('import'), label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
-        { icon: menuIcon('report'), label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
+        { icon: menuIcon('report'), label: text('レポートを書き出す（HTML）', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
+        { icon: menuIcon('report'), label: text('レポートを書き出す（Markdown）', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
         ...(app.v6 ? [{ icon: menuIcon('exchange'), label: text('エクスポート / インポート', 'Export / Import'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) }] : []),
         { header: text('アプリ', 'App'), section: true },
       ] : []),
@@ -8475,8 +8475,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     backBtn.setAttribute('aria-label', text('前の画面へ戻る', 'Go back'));
     forwardBtn.setAttribute('aria-label', text('次の画面へ進む', 'Go forward'));
     syncNavButtons();
-    deltaExportBtn.textContent = text('差分を書き出し (.json)', 'Export delta (.json)');
-    deltaImportBtn.textContent = text('差分を読み込み (.json)', 'Import delta (.json)');
+    deltaExportBtn.textContent = text('差分を書き出し（.json）', 'Export delta (.json)');
+    deltaImportBtn.textContent = text('差分を読み込み（.json）', 'Import delta (.json)');
     deltaResetBtn.textContent = text('リセット', 'Reset');
     deltaDismissBtn.setAttribute('aria-label', text('閉じる', 'Dismiss'));
     syncDeltaStrip();

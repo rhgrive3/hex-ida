@@ -385,7 +385,7 @@ function blockListSection(app, model, sheet, region) {
       { disabled: true }));
     return ul;
   }
-  ul.append(groupRow(pick('処理のまとまり  (' + model.semantic.length + ')',
+  ul.append(groupRow(pick('処理のまとまり（' + model.semantic.length + '）',
     'Steps  (' + model.semantic.length + ')')));
   for (const b of model.semantic) {
     const lines = blockSummary(b, model);
@@ -597,7 +597,7 @@ export function showFeatures(app) {
   });
 
   const status = el('div', 'hint', pick(
-    'アプリの中の言葉を集めて、機能ごとに束ねます。少し待ってください。',
+    'アプリ内の文字列を集計し、機能ごとに分類します。少々お待ちください。',
     'Collecting the words inside the app and grouping them by feature…'));
   const bar = el('div', 'progress');
   const fill = el('i');
@@ -871,7 +871,7 @@ function showXrefsLegacy(app, target) {
 
   sheet.body.append(el('div', 'hint',
     addrHex(target) + '\n' + t('xref.hint') + '\n' + pick(
-      'ここに出てくる関数が、この言葉を扱っている＝その機能を担当している候補です。',
+      'ここに表示される関数がこの文字列を参照しており、関連処理を担当している候補です。',
       'The functions listed here are the ones that touch this — your candidates for the feature.')));
   const bar = el('div', 'progress');
   const fill = el('i');
@@ -900,7 +900,7 @@ function showXrefsLegacy(app, target) {
       const owner = fn ? (sym.nameAt(fn.start) || addrHex(fn.start)) : null;
       results.append(tapRow(owner || addrHex(r.addr), {
         sub: (owner ? addrHex(r.addr) + '  ·  ' : '') + xrefKind(r.kind) +
-          (fn ? pick('\nタップすると、この参照を含む関数を直接開きます',
+          (fn ? pick('\nタップすると、この参照を含む関数を直接開きます。',
             '\nTap to open the function containing this reference') : ''),
         onTap: () => {
           if (fn && openFunctionSurface(app, fn.start, 'report')) {
@@ -925,9 +925,9 @@ function showXrefsLegacy(app, target) {
 }
 
 function xrefKind(k) {
-  if (k === 'branch') return pick('ここへ飛んでいる', 'branches here');
-  if (k === 'load') return pick('ここの中身を読んでいる', 'loads from here');
-  return pick('ここのアドレスを作っている', 'builds this address');
+  if (k === 'branch') return pick('ここへの分岐', 'branches here');
+  if (k === 'load') return pick('データ読み取り', 'loads from here');
+  return pick('アドレス生成', 'builds this address');
 }
 
 function pickCodeRegion(app) {
@@ -1139,7 +1139,7 @@ function renderDetail(app, sheet, root, d, row, region) {
     const first = blockSummary(sb, app.semantic.model)[0];
     if (first) bb.append(para(first));
     const bul = list();
-    bul.append(tapRow(pick('この処理をくわしく見る', 'Open this step'), {
+    bul.append(tapRow(pick('この処理の詳細を見る', 'Open this step'), {
       sub: pick('処理 → 関数 → 呼び出し元、と辿れます', 'step → function → callers'),
       onTap: () => { sheet.close(); showBlockDetail(app, app.semantic.model, sb, region); },
     }));
@@ -1408,7 +1408,7 @@ function patchMenuItems(app, d, hasAddr, row = null) {
   if (d.patched) {
     return [
       '-',
-      { label: pick('ここで書き直す (A)', 'Re-edit here (A)'), action: () => (row != null ? inlinePatchRow(app, row) : showPatchEditor(app, d.address, null)) },
+      { label: pick('ここで書き直す（A）', 'Re-edit here (A)'), action: () => (row != null ? inlinePatchRow(app, row) : showPatchEditor(app, d.address, null)) },
       { label: pick('パッチを元に戻す', 'Revert patch'), action: () => revertPatchAt(app, d.address) },
       { label: pick('詳しい編集画面…', 'Full patch editor…'), action: () => showPatchEditor(app, d.address, null) },
     ];
@@ -1419,17 +1419,17 @@ function patchMenuItems(app, d, hasAddr, row = null) {
   const quick = (id, label) => ({ label, action: () => quickPatchAt(app, d.address, id, insn) });
   return [
     '-',
-    { label: pick('ここで書き換える (A)', 'Assemble here (A)'), action: () => (row != null ? inlinePatchRow(app, row) : showPatchEditor(app, d.address, insn)) },
+    { label: pick('ここで書き換える（A）', 'Assemble here (A)'), action: () => (row != null ? inlinePatchRow(app, row) : showPatchEditor(app, d.address, insn)) },
     ...(cond ? [
-      quick('invert', pick('分岐: 条件を反対にする (Shift+I)', 'Branch: invert (Shift+I)')),
+      quick('invert', pick('分岐: 条件を反転する（Shift+I）', 'Branch: invert (Shift+I)')),
       quick('always', pick('分岐: いつも飛ぶ', 'Branch: always')),
-      quick('nop', pick('分岐: 決して飛ばない (Shift+N)', 'Branch: never (Shift+N)')),
+      quick('nop', pick('分岐: 常に通過しない（Shift+N）', 'Branch: never (Shift+N)')),
     ] : call ? [
-      quick('nop', pick('呼び出しを飛ばす（nop） (Shift+N)', 'Skip call (nop) (Shift+N)')),
+      quick('nop', pick('呼び出しをスキップ（nop）（Shift+N）', 'Skip call (nop) (Shift+N)')),
       quick('ret0', pick('呼び出しをやめて 0 を返す', 'Skip call, result 0')),
       quick('ret1', pick('呼び出しをやめて 1 を返す', 'Skip call, result 1')),
     ] : [
-      quick('nop', pick('nop にする (Shift+N)', 'Convert to nop (Shift+N)')),
+      quick('nop', pick('nop に置き換える（Shift+N）', 'Convert to nop (Shift+N)')),
     ]),
     { label: pick('詳しい編集画面…', 'Full patch editor…'), action: () => showPatchEditor(app, d.address, insn) },
   ];
@@ -1718,7 +1718,7 @@ function progressBox(parent, text) {
 function beginnerFailure(parent, err, { actionLabel, onAction } = {}) {
   console.error('[hex] analysis view failed', err);
   const box = el('div', 'beginner-empty');
-  box.append(el('h4', null, pick('解析結果を表示できませんでした', 'The analysis result could not be shown')));
+  box.append(el('h4', null, pick('解析結果を表示できませんでした。再試行するか、別の表示タブで確認してください。', 'The analysis result could not be shown')));
   box.append(para(pick(
     'ファイルは開いたままです。別の表示から中身を確認できます。',
     'The file is still open. You can inspect it with another view.')));
@@ -1928,7 +1928,7 @@ export function showOverview(app) {
     build: (into) => {
       const tools = list();
       tools.append(tapRow(pick('関数・逆コンパイル・CFG', 'Functions, decompiler, and CFG'), {
-        sub: pick('ARM64や制御フローを直接確認します', 'Inspect ARM64 and control flow directly'),
+        sub: pick('ARM64 や制御フローを直接確認します', 'Inspect ARM64 and control flow directly'),
         right: '›',
         onTap: () => { sheet.close(); showTools(app); },
       }));
@@ -2070,7 +2070,7 @@ function autoPhaseText(phase) {
     case 'map': return pick('アプリを部品に分けています…', 'Splitting the app into parts…');
     case 'goals': return pick('目的ごとに、関係のありそうな関数を採点しています…', 'Scoring candidates for every goal…');
     case 'pinpoint': return pick('値を 1 つに絞り込んでいます…', 'Narrowing each goal down to one value…');
-    case 'verify': return pick('候補を逆アセンブルして、本当にその値かを確かめています…',
+    case 'verify': return pick('候補を逆アセンブルして、対象の値かどうかを確認しています…',
       'Disassembling the candidates to confirm…');
     case 'pinpoint-fn': return pick('その値を書き換えている処理を確かめています…',
       'Confirming which routine changes it…');
@@ -2355,7 +2355,7 @@ export function showAppMap(app, map) {
 
   body.append(para(m.byStrings
     ? pick('このファイルには Objective-C のクラス表がないため、' +
-      '「どんな言葉を使っているか」だけで大まかに分けています。粗い地図です。',
+      '参照している文字列のみで大まかに分類した簡易マップです。',
     'This binary has no Objective-C class table, so the grouping is based on text alone — a rough map.')
     : pick('このアプリを、担当ごとの部品に分けました。' +
       'まず部品を選び、次にクラス、そのクラスが持っている値、と降りていけます。',
@@ -2542,7 +2542,7 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
     ? pick('Swift 構造体', 'Swift Struct')
     : swiftType.kind === 'enum'
       ? pick('Swift 列挙型', 'Swift Enum')
-      : (bridgeInfo ? pick('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)') : pick('Swift クラス', 'Swift Class'));
+      : (bridgeInfo ? pick('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)') : pick('Swift クラス', 'Swift Class'));
   const meta = [kindLabel];
   if (swiftType.moduleName) meta.push(pick('モジュール: ' + swiftType.moduleName, 'Module: ' + swiftType.moduleName));
   if (swiftType.generic) meta.push(pick('ジェネリック', 'Generic'));
@@ -2561,8 +2561,8 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
 
   const complete = model?.complete === true && !(swiftType.warnings?.length);
   meta.push(complete
-    ? pick('確定度: 完全 (メタデータ確認済み)', 'Certainty: Complete (metadata verified)')
-    : pick('確定度: 部分的 (メタデータ不完全)', 'Certainty: Partial (incomplete metadata)'));
+    ? pick('確定度: 完全（メタデータ確認済み）', 'Certainty: Complete (metadata verified)')
+    : pick('確定度: 部分的（メタデータ不完全）', 'Certainty: Partial (incomplete metadata)'));
   head.append(el('div', 'fn-range', meta.join('  ·  ')));
   body.append(head);
 
@@ -2610,7 +2610,7 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
     if (pName && !seenProto.has(pName)) { seenProto.add(pName); confs.push(pName); }
   }
   if (confs.length) {
-    body.append(el('div', 'sec-title', pick('適合プロトコル  (' + confs.length + ')', 'Protocol conformances  (' + confs.length + ')')));
+    body.append(el('div', 'sec-title', pick('適合プロトコル（' + confs.length + '）', 'Protocol conformances  (' + confs.length + ')')));
     const ul = list();
     for (const pName of confs.slice(0, 60)) ul.append(kvRow(pick('プロトコル', 'Protocol'), pName));
     body.append(ul);
@@ -2620,8 +2620,8 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
   const fields = Array.isArray(swiftType.fields) ? swiftType.fields : [];
   if (fields.length) {
     const secTitle = swiftType.kind === 'enum'
-      ? pick('列挙ケース  (' + fields.length + ')', 'Enum cases  (' + fields.length + ')')
-      : pick('メンバー / フィールド  (' + fields.length + ')', 'Members / Fields  (' + fields.length + ')');
+      ? pick('列挙ケース（' + fields.length + '）', 'Enum cases  (' + fields.length + ')')
+      : pick('メンバー / フィールド（' + fields.length + '）', 'Members / Fields  (' + fields.length + ')');
     body.append(el('div', 'sec-title', secTitle));
     const ul = list();
     for (const f of fields.slice(0, 100)) {
@@ -2638,7 +2638,7 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
     }
     body.append(ul);
   } else if (bridgeInfo?.ivars?.length) {
-    body.append(el('div', 'sec-title', pick('メンバー / フィールド  (' + bridgeInfo.ivars.length + ')', 'Members / Fields  (' + bridgeInfo.ivars.length + ')')));
+    body.append(el('div', 'sec-title', pick('メンバー / フィールド（' + bridgeInfo.ivars.length + '）', 'Members / Fields  (' + bridgeInfo.ivars.length + ')')));
     const ul = list();
     for (const iv of bridgeInfo.ivars) {
       const hasOffset = iv.offset != null;
@@ -2680,7 +2680,7 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
     methodRows.push({ title: `${m.kind || '-'} ${m.sel || '?'}`, sub: addrHex(fnBig), addr: fnBig });
   }
   if (methodRows.length) {
-    body.append(el('div', 'sec-title', pick('メソッド / VTable  (' + methodRows.length + ')', 'Methods / VTable  (' + methodRows.length + ')')));
+    body.append(el('div', 'sec-title', pick('メソッド / vtable（' + methodRows.length + '）', 'Methods / VTable  (' + methodRows.length + ')')));
     const ul = list();
     for (const mr of methodRows.slice(0, 80)) {
       ul.append(tapRow(mr.title, {
@@ -2691,7 +2691,7 @@ function renderSwiftTypeSheet(app, swiftType, bridgeInfo) {
     }
     body.append(ul);
     if (methodRows.length > 80) {
-      body.append(para(pick('※ 先頭 80 個だけ出しています。', 'Showing the first 80 only.'), 'sub'));
+      body.append(para(pick('※ 先頭 80 件のみ表示しています。', 'Showing the first 80 only.'), 'sub'));
     }
   }
 }
@@ -2748,19 +2748,19 @@ export function showClass(app, className) {
     const head = el('div', 'fn-head');
     head.append(el('div', 'fn-name', resolvedName));
     const typeLabel = cxxClass
-      ? pick('C++ クラス (RTTI/vtable)', 'C++ Class (RTTI/vtable)')
+      ? pick('C++ クラス（RTTI / vtable）', 'C++ Class (RTTI/vtable)')
       : cxxSymClass
-        ? pick('C++ クラス (シンボル)', 'C++ Class (Symbols)')
-        : pick('C++ クラス (推定レイアウト)', 'C++ Class (Inferred Layout)');
+        ? pick('C++ クラス（シンボル）', 'C++ Class (Symbols)')
+        : pick('C++ クラス（推定レイアウト）', 'C++ Class (Inferred Layout)');
     const meta = [typeLabel];
     if (Array.isArray(cxxClass?.baseClassNames) && cxxClass.baseClassNames.length) {
       meta.push(pick(cxxClass.baseClassNames.join(', ') + ' を継承', 'extends ' + cxxClass.baseClassNames.join(', ')));
     }
     const certainty = (cxxClass && cxxSymClass) || cxxClass
-      ? pick('確定度: 高 (RTTI/vtable 確認済み)', 'Certainty: High (RTTI/vtable verified)')
+      ? pick('確定度: 高（RTTI / vtable 確認済み）', 'Certainty: High (RTTI/vtable verified)')
       : cxxSymClass
-        ? pick('確定度: 中 (シンボル検出)', 'Certainty: Medium (symbol-detected)')
-        : pick('確定度: 推定 (アクセス解析)', 'Certainty: Inferred (access analysis)');
+        ? pick('確定度: 中（シンボル検出）', 'Certainty: Medium (symbol-detected)')
+        : pick('確定度: 推定（アクセス解析）', 'Certainty: Inferred (access analysis)');
     meta.push(certainty);
     head.append(el('div', 'fn-range', meta.join('  ·  ')));
     body.append(head);
@@ -2782,7 +2782,7 @@ export function showClass(app, className) {
 
     const inferredFields = Array.isArray(classLayout?.fields) ? classLayout.fields : [];
     if (inferredFields.length) {
-      body.append(el('div', 'sec-title', pick('推定フィールド一覧  (' + inferredFields.length + ')', 'Inferred fields  (' + inferredFields.length + ')')));
+      body.append(el('div', 'sec-title', pick('推定フィールド一覧（' + inferredFields.length + '）', 'Inferred fields  (' + inferredFields.length + ')')));
       const ul = list();
       for (const f of inferredFields) {
         const hasOffset = Number.isSafeInteger(f?.offset) && f.offset >= 0;
@@ -2844,7 +2844,7 @@ export function showClass(app, className) {
       methodRows.push({ title: sm.title, sub: subParts.join('  ·  '), addr: sm.addr });
     }
     if (methodRows.length) {
-      body.append(el('div', 'sec-title', pick('メソッド  (' + methodRows.length + ')', 'Methods  (' + methodRows.length + ')')));
+      body.append(el('div', 'sec-title', pick('メソッド（' + methodRows.length + '）', 'Methods  (' + methodRows.length + ')')));
       const ul = list();
       for (const mr of methodRows.slice(0, 80)) {
         ul.append(tapRow(mr.title, {
@@ -2855,7 +2855,7 @@ export function showClass(app, className) {
       }
       body.append(ul);
       if (methodRows.length > 80) {
-        body.append(para(pick('※ 先頭 80 個だけ出しています。', 'Showing the first 80 only.'), 'sub'));
+        body.append(para(pick('※ 先頭 80 件のみ表示しています。', 'Showing the first 80 only.'), 'sub'));
       }
     }
     return;
@@ -2869,7 +2869,7 @@ export function showClass(app, className) {
   const head = el('div', 'fn-head');
   head.append(el('div', 'fn-name', swiftBridge ? `${swiftBridge} (${displayTitle})` : displayTitle));
   const meta = [swiftBridge
-    ? pick('Swift クラス (ObjCブリッジ)', 'Swift Class (ObjC Bridge)')
+    ? pick('Swift クラス（ObjC ブリッジ）', 'Swift Class (ObjC Bridge)')
     : pick('Objective-C クラス', 'Objective-C Class')];
   if (info.superName) meta.push(pick(info.superName + ' を継承', 'extends ' + info.superName));
   if (info.instanceSize) meta.push(pick('1 個あたり ' + info.instanceSize + ' バイト', info.instanceSize + ' bytes each'));
@@ -2878,8 +2878,8 @@ export function showClass(app, className) {
   const objcComplete = app.objcModel?.runtimeCompleteness?.complete;
   if (typeof objcComplete === 'boolean') {
     meta.push(objcComplete
-      ? pick('確定度: 完全 (メタデータ確認済み)', 'Certainty: Complete (metadata verified)')
-      : pick('確定度: 部分的 (メタデータ不完全)', 'Certainty: Partial (incomplete metadata)'));
+      ? pick('確定度: 完全（メタデータ確認済み）', 'Certainty: Complete (metadata verified)')
+      : pick('確定度: 部分的（メタデータ不完全）', 'Certainty: Partial (incomplete metadata)'));
   }
   head.append(el('div', 'fn-range', meta.join('  ·  ')));
   body.append(head);
@@ -2890,7 +2890,7 @@ export function showClass(app, className) {
     : (app.objcModel?.classes?.find?.((c) => c && c.name === displayTitle)?.protocols || []);
   const protocols = rawProtocols.map((p) => (typeof p === 'string' ? p : (p?.name || ''))).filter(Boolean);
   if (protocols.length) {
-    body.append(el('div', 'sec-title', pick('適合プロトコル  (' + protocols.length + ')', 'Protocols  (' + protocols.length + ')')));
+    body.append(el('div', 'sec-title', pick('適合プロトコル（' + protocols.length + '）', 'Protocols  (' + protocols.length + ')')));
     const ul = list();
     for (const pName of protocols.slice(0, 60)) {
       ul.append(kvRow(pick('プロトコル', 'Protocol'), pName));
@@ -2902,8 +2902,7 @@ export function showClass(app, className) {
   if (info.ivars.length) {
     body.append(el('div', 'sec-title', pick('このクラスが持っている値', 'The values this class holds')));
     body.append(para(pick(
-      'クラスの中にある変数です。名前も型も、アプリを作った人が書いたものがそのまま残っています。' +
-      '選ぶと、その値を読み書きしている場所を探せます。',
+      'クラス内のメンバ変数です。名前・型は元の定義のまま残っています。選択すると読み書き箇所を検索できます。',
       'The variables inside this class — names and types as written by the developers. Pick one to find where it is read and written.')));
     const ul = list();
     for (const iv of info.ivars) {
@@ -2921,7 +2920,7 @@ export function showClass(app, className) {
     body.append(ul);
   } else {
     body.append(para(pick(
-      'このクラスは値（メンバ変数）を持っていないか、表から読み取れませんでした。',
+      'このクラスにはメンバ変数がないか、メタデータから読み取れませんでした。',
       'This class holds no fields, or they could not be read.')));
   }
 
@@ -2929,7 +2928,7 @@ export function showClass(app, className) {
   const methods = (info.methods || []).concat(info.classMethods || []);
   if (methods.length) {
     body.append(el('div', 'sec-title',
-      pick('このクラスの処理  (' + methods.length + ')', 'Methods  (' + methods.length + ')')));
+      pick('このクラスのメソッド（' + methods.length + '）', 'Methods  (' + methods.length + ')')));
     const ul = list();
     for (const m of methods.slice(0, 80)) {
       ul.append(tapRow((m.kind || '-') + ' ' + (m.sel || '?'), {
@@ -2940,7 +2939,7 @@ export function showClass(app, className) {
     }
     body.append(ul);
     if (methods.length > 80) {
-      body.append(para(pick('※ 先頭 80 個だけ出しています。', 'Showing the first 80 only.'), 'sub'));
+      body.append(para(pick('※ 先頭 80 件のみ表示しています。', 'Showing the first 80 only.'), 'sub'));
     }
   }
 
@@ -2948,7 +2947,7 @@ export function showClass(app, className) {
   const allCategories = Array.isArray(app.objcModel?.categories) ? app.objcModel.categories : [];
   const classCategories = allCategories.filter((cat) => cat && (cat.className === displayTitle || cat.targetClass === displayTitle));
   if (classCategories.length) {
-    body.append(el('div', 'sec-title', pick('カテゴリ  (' + classCategories.length + ')', 'Categories  (' + classCategories.length + ')')));
+    body.append(el('div', 'sec-title', pick('カテゴリ（' + classCategories.length + '）', 'Categories  (' + classCategories.length + ')')));
     for (const cat of classCategories.slice(0, 20)) {
       const catName = cat.name ? `(${cat.name})` : '(unnamed)';
       const catProtocols = Array.isArray(cat.protocols) ? cat.protocols.map((p) => typeof p === 'string' ? p : p?.name).filter(Boolean) : [];
@@ -3005,8 +3004,7 @@ function showFieldLegacy(app, className, field) {
   body.append(ul);
 
   body.append(para(pick(
-    'この値を読み書きしている命令を、コード全体から探します。' +
-    '書き込んでいる場所が、その値を変えている場所です。',
+    'この変数を読み書きしている命令をコード全体から検索します。書き込み箇所が値を変更している処理です。',
     'Searching the whole binary for instructions that read or write this value. The writes are where it changes.')));
 
   const box = progressBox(body, pick('探しています…', 'Searching…'));
@@ -3029,8 +3027,7 @@ function showFieldLegacy(app, className, field) {
     const sites = res.results || [];
     if (!sites.length) {
       results.append(para(pick(
-        'この値を直接読み書きしている命令は見つかりませんでした。' +
-        'プロパティ（setter / getter）ごしにだけ使われている可能性があります。',
+        '直接読み書きしている命令は見つかりませんでした。プロパティ（setter / getter）経由でのみ参照されている可能性があります。',
         'No instruction reads or writes this position directly; it may only be used through accessors.')));
       return;
     }
@@ -3091,9 +3088,7 @@ function showFieldLegacy(app, className, field) {
     }
     results.append(ul2);
     results.append(para(pick(
-      '※ 同じ位置（' + offsetHex(BigInt(field.offset)) + '）を触っている命令をすべて拾っています。' +
-      '別のクラスの、たまたま同じ位置にある値が混ざることがあります。' +
-      '「このクラス」の札が付いているものが確実です。',
+      '※ 同じオフセット（' + offsetHex(BigInt(field.offset)) + '）を参照する命令をすべて抽出しているため、別クラスの変数が混ざる場合があります。「このクラス」表示の項目が確実です。',
       'Every instruction touching this offset is listed. Other classes may use the same offset for something else — the ones tagged as this class are the certain ones.'), 'sub'));
     void writes;
   }).catch((err) => {
@@ -3129,9 +3124,7 @@ function verdictBadge(verdict, lead) {
  */
 function verdictLeadFor(pin) {
   if (pin && pin.verdict === VERDICT.AMBIGUOUS && pin.tiedVerified >= 2) {
-    return pick('この目的を担当している処理は ' + pin.tiedVerified + ' つあります。' +
-      'どれも命令まで降りて確かめました。絞り込めなかったのではなく、' +
-      'アプリの側で処理が分かれています。',
+    return pick('この目的を担当している処理は ' + pin.tiedVerified + ' 件あります。すべて命令レベルで確認済みです。絞り込めなかったのではなく、アプリ側で処理が分割されています。',
     'This goal is handled by ' + pin.tiedVerified + ' routines, each confirmed at the ' +
       'instruction level. The work really is split up in this app.');
   }
@@ -3438,7 +3431,7 @@ export function showPinned(app, pin) {
     target.scrollIntoView({ block: 'center' });
     if (typeof target.focus === 'function') target.focus({ preventScroll: true });
   }));
-  actions.append(button(pick('根拠をひらく', 'Open the evidence'), 'chip', () => {
+  actions.append(button(pick('根拠を開く', 'Open the evidence'), 'chip', () => {
     const details = body.querySelector('.answer-expert');
     if (details) { details.open = true; details.scrollIntoView({ block: 'start' }); }
   }));
@@ -3646,16 +3639,14 @@ function autoSummary(app, report) {
       'There is no Objective-C class table here, so values have no names to search by.'));
   } else if (vendorOnly || !settled.length) {
     why.push(pick(
-      '名前が読めるのは、組み込んである他社の SDK（広告・課金・分析）だけでした。' +
-      'ゲーム本体が C++ や Unity で書かれていると、本体側の値には名前が残りません。' +
-      'ゲームの数値は「値のふるまい（増える・減る・0 で止まる）」から探すことになります。',
+      '名前が読めるのは組み込まれた他社 SDK（広告・課金・分析）のみでした。本体が C++ や Unity の場合、本体側の値には名前が残りません。数値の振る舞い（増える・減る・0 で止まる）から探してください。',
       'Only the bundled SDKs keep their names. If the game itself is C++ or Unity, its own ' +
       'values have none — they have to be found by how they behave.'));
   }
   if ((report.unexamined || []).length) {
     why.push(pick(
-      '逆アセンブルの回数が上限に達したため、' + report.unexamined.length +
-      ' 個の目的は命令まで確かめられていません。',
+      '逆アセンブルの上限回数に達したため、' + report.unexamined.length +
+      ' 個の目的は命令レベルまで確認できていません。',
       report.unexamined.length + ' goals were not checked down to the instructions.'));
   }
   for (const line of why) wrap.append(el('div', 'autosum-why', line));
@@ -3719,7 +3710,7 @@ const ACCURACY_NOTES = [
     note: 'ヘッダに書いてあるとおりに読んでいます。',
     noteEn: 'Read directly from the binary headers.' },
   { level: RELIABILITY.FACT, name: '命令を逆アセンブルする', nameEn: 'Disassembling instructions', measured: '100%',
-    note: 'Capstone（IDA と同じ系統の部品）を使っています。',
+    note: 'Capstone（IDA と同系統の逆アセンブラ）を使用しています。',
     noteEn: 'Decoded with Capstone (the same disassembly engine family used by IDA).' },
   { level: RELIABILITY.FACT, name: '呼び出し関係をたどる', nameEn: 'Tracing call relationships', measured: '100%',
     note: 'bl 命令の飛び先をそのまま集めています。',
@@ -3734,7 +3725,7 @@ const ACCURACY_NOTES = [
     note: 'adrp + add の組を追っています。',
     noteEn: 'Resolved from adrp + add instruction pairs.' },
   { level: RELIABILITY.FACT, name: '関数の切れ目を見つける', nameEn: 'Finding function boundaries', measured: '100%',
-    note: 'シンボル表がある場合。無い場合は推測になり、再現 83.9% まで落ちます。',
+    note: 'シンボル表がある場合。無い場合は推測になり、関数境界の再現率は参考値で約 83.9% まで低下します。',
     noteEn: 'With a symbol table; without one it falls back to heuristics (~83.9% recall).' },
   { level: RELIABILITY.INFERRED, name: '関数が何をしているかを言う', nameEn: 'Describing what a function does', measured: '91.3%',
     note: '命令の並びから読み取っています。名前が残っていない関数では、当たりにくくなります。',
@@ -3749,11 +3740,10 @@ const ACCURACY_NOTES = [
     note: '訳であって、元のソースではありません。訳せない命令は __asm や goto のまま残します。',
     noteEn: 'A translation, not original source. Unliftable instructions remain as __asm or goto.' },
   { level: RELIABILITY.INFERRED, name: '目的から値を 1 個に決める', nameEn: 'Pinpointing a single value by goal', measured: null,
-    note: '名前・型・命令の 3 方向から確かめて、そろったものだけ「確定」と言います。' +
-      'クラス表のないアプリでは、そもそも決まりません。',
+    note: '名前・型・命令の 3 方向で確認し、一致したもののみ「確定」としています。クラス表のないアプリでは確定しません。',
     noteEn: 'Marked Confirmed only when name, type, and instructions agree. Cannot settle without class metadata.' },
   { level: RELIABILITY.HINT, name: '目的ごとの候補と ★', nameEn: 'Per-goal candidates and stars', measured: null,
-    note: '「今どこから見るべきか」の順番です。★ 4 個でも、外れていることはふつうにあります。',
+    note: '「まずどこから確認すべきか」の順序です。★ 4 個でも該当しない場合があります。',
     noteEn: 'A ranking of where to look first. Even 4-star candidates can still be misses.' },
   { level: RELIABILITY.HINT, name: 'アプリの地図・注目すべき処理', nameEn: 'App map and notable routines', measured: null,
     note: '呼ばれた回数や言葉の集まりで分けたものです。分け方に正解はありません。',
@@ -3765,26 +3755,24 @@ export function showAccuracyNotes(app, report) {
   const body = sheet.body;
 
   body.append(para(pick(
-    'この道具の中には、性格の違う解析が混ざっています。' +
-    'バイナリに書いてあることを読んだだけのものと、そこから組み立てた推測は、' +
-    '同じ画面に出ていても信用できる度合いがまったく違います。3 段階に分けてあります。',
+    'このツールには性質の異なる解析結果が混在します。バイナリの記述をそのまま読んだ事実と、そこから組み立てた推測では信頼度が大きく異なるため、3 段階に分けて表示しています。',
     'Different kinds of analysis live in here. Reading what the binary states is not the same ' +
     'as inferring from it. Three levels.')));
 
   const legend = list();
   legend.append(groupRow(pick('3 つの段階', 'The three levels')));
   legend.append(tapRow(pick('事実', 'Fact'), {
-    sub: pick('バイナリに書いてあることを、そのまま読んだもの。読み違いが無ければ必ず正しい。',
+    sub: pick('バイナリの記述をそのまま読み取った情報。読み取り誤りがない限り確実です。',
       'Read straight out of the binary.'),
     tag: reliabilityWord(RELIABILITY.FACT), tagClass: 'tag-fact',
   }));
   legend.append(tapRow(pick('推定', 'Inferred'), {
-    sub: pick('事実から組み立てた解釈。必ず根拠と確からしさが付きます。外れることがあります。',
+    sub: pick('事実から組み立てた解釈。必ず根拠と確からしさが併記されます。外れる場合があります。',
       'Built on top of facts. Always carries its evidence and a probability.'),
     tag: reliabilityWord(RELIABILITY.INFERRED), tagClass: 'tag-infer',
   }));
   legend.append(tapRow(pick('参考', 'Hint'), {
-    sub: pick('見る順を決めるための点数（★）。当たっている保証はありません。',
+    sub: pick('確認する優先順位を決める指標（★）。正解を保証するものではありません。',
       'A ranking score. No guarantee at all.'),
     tag: reliabilityWord(RELIABILITY.HINT), tagClass: 'tag-hint',
   }));
@@ -3793,8 +3781,7 @@ export function showAccuracyNotes(app, report) {
   body.append(el('div', 'sec-title', pick('機能ごとの段階と、測った精度',
     'Level and measured accuracy, feature by feature')));
   body.append(para(pick(
-    '数字は、正解の分かっている実物のアプリ 1 本で測った結果です。' +
-    'ほかのアプリで同じ数字が出るとは限りません。',
+    '数値は検証済みの実アプリ 1 本で計測した参考値です。他のアプリで同じ精度が出るとは限りません。',
     'Measured against one real app with known answers. Other apps will differ.'), 'sub'));
 
   let current = null;
@@ -3831,9 +3818,7 @@ export function showAccuracyNotes(app, report) {
     body.append(sl);
     if (!stats.classes) {
       body.append(noteBox(pick(
-        'このファイルには Objective-C のクラス表がありません。' +
-        'つまり「名前から探す」系の機能は、ここでは当たりません。' +
-        '値のふるまい（増える・減る・0 で止まる）から探す方へ回ってください。',
+        'このファイルには Objective-C のクラス表がないため、「名前から探す」機能は機能しません。値の振る舞い（増える・減る・0 で止まる）から探す手順を使ってください。',
         'No class table here, so anything name-based will not work on this file.')));
     }
   }
@@ -3896,8 +3881,7 @@ function renderAutoReport(app, sheet, body, report, region) {
       'See the ' + unsettled.length + ' goals that did not settle'), {
       build: (host) => {
         host.append(para(pick(
-          '候補は挙がりましたが、答えと呼べるところまでは絞れませんでした。' +
-          '名前が似ているだけの値が上位に来ている場合が多いので、そのつもりで見てください。',
+          '候補は見つかりましたが、断定できる水準までは絞り込めていません。名前が似ているだけの値が上位に含まれる場合があるためご注意ください。',
           'Candidates exist but none is an answer — usually just a similar-looking name.')));
         const ul = list();
         for (const p of unsettled.slice(0, 8)) {
@@ -3977,8 +3961,7 @@ function renderAutoReport(app, sheet, body, report, region) {
     }
     body.append(ul);
     body.append(para(pick(
-      '※ 太字は「アプリの何の処理か」の名指しです。その下の 1 行が、実際に触っている場所' +
-      '（こちらは命令から直接読めた事実）。名指しの根拠は、開いた先で 1 つずつ確かめられます。',
+      '※ 太字は「アプリ内のどの処理か」の推定名です。下の 1 行が実際にアクセスしている場所（命令から直接読めた事実）です。根拠は開いた先で 1 件ずつ確認できます。',
       'The heading names what the routine is for; the line under it is the location it really touches.'), 'sub'));
   }
 
@@ -4114,7 +4097,7 @@ export function showInvestigate(app) {
   const body = sheet.body;
 
   body.append(para(pick(
-    'アセンブリの知識は要りません。調べたいものを選ぶか、ふつうの言葉で書いてください。',
+    'アセンブリの知識は不要です。調べたい項目を選ぶか、自然な言葉で入力してください。',
     'No assembly knowledge needed. Pick something, or just describe it in your own words.')));
 
   const openGoal = (goal) => { sheet.close(); showCandidates(app, goal); };
@@ -4175,8 +4158,7 @@ export function showDataTables(app) {
   const body = sheet.body;
 
   body.append(para(pick(
-    'ゲームの数値は、アプリの中ではなく CSV や JSON に入っています。' +
-    'その読み込み処理を読んで、「何列目がどこに置かれるか」を取り出しました。',
+    'ゲームの数値がアプリ外の CSV や JSON に保存されている場合、読み込み処理を解析して列と格納先の対応を取り出しています。',
     'Game numbers live in CSV/JSON files, not in the code. ' +
     'These tables were recovered by reading the loader instructions.')));
 
@@ -4213,7 +4195,7 @@ export function showDataTables(app) {
     }
     if (rest.length) {
       out.append(disclosure(pick(
-        'そこまで確かめられなかった表（' + rest.length + ' 件）',
+        '確証が得られなかった表（' + rest.length + ' 件）',
         rest.length + ' tables that could not be fully checked'), {
         build: (holder) => {
           const ul = list();
@@ -4279,7 +4261,7 @@ export function showDataTable(app, schema) {
   }
   if (b.records != null) facts.append(kvRow(pick('件数', 'Records'), String(b.records)));
   if (b.storeAddr != null) {
-    facts.append(tapRow(pick('置き場所を決めている命令', 'The instruction that places each column'), {
+    facts.append(tapRow(pick('格納先アドレスを決める命令', 'The instruction that places each column'), {
       sub: addrHex(b.storeAddr),
       right: '›',
       onTap: () => { sheet.close(); app.goToAddress(b.storeAddr, { announce: true }); },
@@ -4296,19 +4278,18 @@ export function showDataTable(app, schema) {
 
   if (b.consistent === true) {
     body.append(noteBox(pick(
-      '列の数 × 1 列の大きさが、1 件の大きさとぴったり合っています。' +
-      'この表の読み取りは、まず間違っていません。',
+      '列数 × 1 列のサイズが 1 レコードのサイズと一致しています。読み取り結果は高い確度で正しいと考えられます。',
       'columns × bytes-per-column exactly equals the record size, so this reading is sound.')));
   } else if (b.consistent === false) {
     body.append(noteBox(pick(
-      '列の数と 1 件の大きさが合っていません。どちらかを読み違えている可能性があります。',
+      '列数と 1 レコードのサイズが一致していません。いずれかを誤認識している可能性があります。',
       'The column count and the record size do not agree — one of them may be misread.')));
   }
 
   if (b.scaled && b.scaled.length) {
     body.append(para(pick(
-      '読み込んだあと、' + b.scaled.map((x) => '×' + x.factor).join('・') +
-      ' の倍率が掛かっている列があります（％の値を整数で持つときの書き方）。',
+      '読み込み後に ' + b.scaled.map((x) => '×' + x.factor).join('・') +
+      ' の倍率が適用される列があります（割合を整数で保持する際によく使われる形式です）。',
       'Some columns are multiplied by ' + b.scaled.map((x) => '×' + x.factor).join(', ') +
       ' after loading — the usual way of keeping a percentage as an integer.'), 'sub'));
   }
@@ -4318,7 +4299,7 @@ export function showDataTable(app, schema) {
      メモリ上のずらし幅が出る。逆も引ける。 */
   body.append(heading(pick('何列目が、どこにあるか', 'Which column sits where')));
   body.append(para(pick(
-    '手元の ' + (schema.files[0] || 'CSV') + ' を開いて、変えたい数値が左から何番目かを数えてください。',
+    '手元の ' + (schema.files[0] || 'CSV') + ' を開き、目的の数値が左から何列目か確認してください。',
     'Open your copy of ' + (schema.files[0] || 'the CSV') +
     ' and count which column holds the number you want.'), 'sub'));
 
@@ -4332,7 +4313,7 @@ export function showDataTable(app, schema) {
   const go = () => {
     const nth = Number(input.value);
     if (!Number.isSafeInteger(nth) || nth < 1) {
-      answer.textContent = pick('1 以上の整数を入れてください。', 'Enter a whole number of 1 or more.');
+      answer.textContent = pick('1 以上の整数を入力してください。', 'Enter a whole number of 1 or more.');
       return;
     }
     const off = columnToOffset(schema, nth - 1);
@@ -4343,7 +4324,7 @@ export function showDataTable(app, schema) {
       return;
     }
     answer.textContent = pick(
-      nth + ' 列目は、1 件の先頭から +' + addrHex(BigInt(off)) + ' にあります。',
+      nth + ' 列目は、レコード先頭から +' + addrHex(BigInt(off)) + ' の位置にあります。',
       'Column ' + nth + ' sits at +' + addrHex(BigInt(off)) + ' from the start of a record.');
   };
   input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') go(); });
@@ -4363,8 +4344,7 @@ export function showDataTable(app, schema) {
   }
 
   body.append(noteBox(pick(
-    'ここで出るのは「1 件の先頭からのずらし幅」です。' +
-    '表そのものの置き場所は、読み込み処理の中で作られています。',
+    '表示されるのは「レコード先頭からの相対オフセット」です。表自体のアドレスは読み込み処理内で確保されます。',
     'These are offsets from the start of one record. ' +
     'Where the table itself lives is set up inside the loader.')));
 }
@@ -4425,7 +4405,7 @@ export function showCandidates(app, goal) {
             recoveryBox.done();
             if(!sheet.root.isConnected)return;
             if(!recovered.attempted.length){toast(pick('関連するC++処理を特定できませんでした。','No related C++ routines could be identified.'));return;}
-            if(!cxxRecoveryMadeProgress(recovered)){toast(pick('追加のmemberの証拠は見つかりませんでした。','No additional member evidence was found.'));return;}
+            if(!cxxRecoveryMadeProgress(recovered)){toast(pick('追加のメンバ変数の証拠は見つかりませんでした。','No additional member evidence was found.'));return;}
             sheet.close();showCandidates(app,goal);
           } catch(error) {
             recoveryBox.done();if(!controller.signal.aborted)toast(userError(error));
@@ -4445,9 +4425,7 @@ export function showCandidates(app, goal) {
     if (pin && pin.top && !decided) {
       results.append(verdictBadge(pin.verdict));
       results.append(para(pick(
-        'クラス表の中には、この目的に結びつく値がありませんでした。' +
-        'ゲーム本体が C++ で書かれていると、名前が残るのは組み込んだ SDK だけになります。' +
-        '下の「関係のありそうな処理」から、命令で確かめられる方へ降りてください。',
+        'クラス表にはこの目的に結びつく値がありませんでした。本体が C++ の場合、名前が残るのは組み込み SDK のみです。下の「関連する可能性のある処理」から命令レベルで確認してください。',
         'Nothing in the class table ties to this goal — if the game itself is written in C++, ' +
         'only the bundled SDKs keep their names. Start from the routines listed below instead.')));
     }
@@ -4654,7 +4632,7 @@ export function showCandidates(app, goal) {
     if (sheet.root.isConnected) {
       const codeRegion = app.codeRegion();
       beginnerFailure(results, err, codeRegion && codeRegion.vmAddr != null ? {
-        actionLabel: pick('逆アセンブリを見る', 'Show disassembly'),
+        actionLabel: pick('逆アセンブル結果を見る', 'Show disassembly'),
         onAction: () => {
           sheet.close();
           const targetRegion = app.codeRegion();
@@ -4685,7 +4663,7 @@ export function showCandidateWhy(app, cand, goal) {
    */
   score.append(el('div', 'score-pct', pick('合計 ' + Math.round(cand.score) + ' 点',
     Math.round(cand.score) + ' points')));
-  score.append(el('div', 'score-sub', pick('見る順を決めるための点数です（確からしさではありません）',
+  score.append(el('div', 'score-sub', pick('確認する優先順位を決める点数です（確からしさではありません）',
     'a ranking score — not a probability')));
   body.append(score);
 
@@ -4785,7 +4763,7 @@ function roleTagline(app, addr) {
   if (!title) return '';
   return role.depth === 'sketch' || role.verdict === VERDICT.AMBIGUOUS ||
     role.verdict === VERDICT.NONE
-    ? pick('たぶん ' + title, 'probably ' + title)
+    ? pick(`${title} の可能性`, 'probably ' + title)
     : title;
 }
 
@@ -5364,7 +5342,7 @@ function buildCallRelationshipsBlock(app, sheet, report, goal) {
   const id = report.identity;
   const callBlk = block(pick('呼び出し関係', 'Call relationships'));
   const cul = list();
-  cul.append(groupRow(pick('この関数を呼んでいる (' + report.callers.length + ')',
+  cul.append(groupRow(pick('この関数を呼んでいる（' + report.callers.length + '）',
     'Callers (' + report.callers.length + ')')));
   if (!report.callers.length) {
     cul.append(tapRow(pick('見つかりませんでした。実行時に呼ばれる形かもしれません。',
@@ -5378,7 +5356,7 @@ function buildCallRelationshipsBlock(app, sheet, report, goal) {
       onTap: () => { sheet.close(); showFunctionReport(app, c.addr != null ? c.addr : c.site, goal); },
     }));
   }
-  cul.append(groupRow(pick('この関数が呼んでいる (' + report.callees.length + ')',
+  cul.append(groupRow(pick('この関数が呼んでいる（' + report.callees.length + '）',
     'Callees (' + report.callees.length + ')')));
   if (!report.callees.length) {
     cul.append(tapRow(pick('ほかの処理は呼んでいません。', 'It calls nothing else.'), { disabled: true }));
@@ -5516,10 +5494,10 @@ let geminiQuestionSeq = 0;
 function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
   const getReport = typeof reportOrGetter === 'function' ? reportOrGetter : () => reportOrGetter;
   const initialReport = getReport();
-  const section = block(pick('AIにこの関数を聞く', 'Ask AI about this function'));
+  const section = block(pick('AI にこの関数を聞く', 'Ask AI about this function'));
   section.classList.add('gemini-analysis');
   section.append(para(pick(
-    'この関数の命令・参照・呼び出し関係だけを送って、根拠つきの見立てを得ます。ファイル全体は送信しません。',
+    'この関数の命令・参照・呼び出し関係のみを送信し、根拠付きの説明を生成します（バイナリ本体は送信しません）。AI の回答は誤りを含む場合があるため、重要な判断の前に根拠と命令を確認してください。',
     'Only this function’s instructions, references, and call relationships are sent. The full file is not uploaded.'), 'sub'));
 
   const label = el('label', 'gemini-question-label', pick('質問', 'Question'));
@@ -5528,20 +5506,20 @@ function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
   question.rows = 3;
   question.maxLength = 6000;
   question.placeholder = pick(
-    '例：この関数の役割と、値が書き込まれる経路を根拠つきで説明してください。',
+    '例: この関数の役割と、値が書き込まれる経路を根拠付きで説明してください。',
     'Example: Explain this function’s role and the evidence for how a value is written.');
   question.value = pick(
-    'この関数の役割と、値が書き込まれる経路を根拠となるARM64命令とともに説明してください。',
+    'この関数の役割と、値が書き込まれる経路を、根拠となる ARM64 命令とともに説明してください。',
     'Explain this function’s role and the path by which it writes values, citing the relevant ARM64 instructions.');
   label.htmlFor = 'gemini-question-' + String(initialReport.identity.startAddr) + '-' + (++geminiQuestionSeq);
   question.id = label.htmlFor;
   section.append(label, question);
 
   const controls = el('div', 'gemini-controls');
-  const thinkingLabel = el('label', 'gemini-thinking-label', pick('考える深さ', 'Thinking level'));
+  const thinkingLabel = el('label', 'gemini-thinking-label', pick('推論の深さ', 'Thinking level'));
   const thinking = document.createElement('select');
   thinking.className = 'gemini-thinking';
-  thinking.setAttribute('aria-label', pick('考える深さ', 'Thinking level'));
+  thinking.setAttribute('aria-label', pick('推論の深さ', 'Thinking level'));
   for (const level of ['minimal', 'low', 'medium', 'high']) {
     const option = document.createElement('option');
     option.value = level;
@@ -5553,7 +5531,7 @@ function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
   const send = button(pick('解析する', 'Analyze'), 'chip strong');
   const cancel = button(pick('キャンセル', 'Cancel'), 'chip');
   const copy = button(pick('回答をコピー', 'Copy answer'), 'chip', () => {
-    if (markdownText) copyText(markdownText, pick('Geminiの回答', 'Gemini answer'));
+    if (markdownText) copyText(markdownText, pick('AI の回答', 'Gemini answer'));
   });
   cancel.disabled = true;
   copy.disabled = true;
@@ -5631,7 +5609,7 @@ function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
     output.hidden = false;
     output.replaceChildren();
     copy.disabled = true;
-    status.textContent = pick('解析中… 回答を受信し次第、ここへ表示します。', 'Analyzing… the response will appear here as it arrives.');
+    status.textContent = pick('解析中です… 回答を受信し次第、ここに表示します。', 'Analyzing… the response will appear here as it arrives.');
     setRunning(true);
     try {
       await streamGemini(payload, {
@@ -5656,7 +5634,7 @@ function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
       } else {
         console.error('[hex] Gemini request failed', err);
         status.textContent = pick(
-          'AI解析を完了できませんでした。設定を確認するか、下のローカル解析結果を利用してください。',
+          'AI 解析を完了できませんでした。設定・API キーを確認するか、下のローカル解析結果を利用してください。',
           'AI analysis could not be completed. Check settings or use the local analysis below.');
       }
     } finally {
@@ -5724,7 +5702,7 @@ function cfgSection(app, report, region, sheet) {
     }
     wrap.append(sul);
   } else {
-    wrap.append(para(pick('枝分かれのない、上から下へ流れるだけの関数です。',
+    wrap.append(para(pick('分岐のない、上から下へ直列に実行される関数です。',
       'A straight-line routine: no branches at all.')));
   }
 
@@ -5782,7 +5760,7 @@ export function showCallGraph(app, addr) {
     });
     const head = el('div', 'graph-head');
     head.append(el('span', null, pick(
-      '上が呼ぶ側、中央がこの処理、下が呼ばれる側です。箱を押すと詳細を開けます。',
+      '上が呼び出し元、中央がこの関数、下が呼び出し先です。ノードを押すと詳細を開けます。',
       'Callers are above, this routine is in the middle, and callees are below. Select a box for details.')));
     head.append(button(pick('広げて見る', 'Expand'), 'chip', () => {
       sheet.close(); showCallGraphPanel(app, addr);
@@ -5798,8 +5776,7 @@ export function showCallGraph(app, addr) {
     }
 
     body.append(para(pick(
-      'この図は bl 命令（呼び出し）の飛び先を数えたものです。推測ではありません。' +
-      'ただし、行き先が実行時に決まる呼び出し（メソッド呼び出しなど）はここには出てきません。',
+      'この図は bl 命令（直接呼び出し）の遷移先を集計した事実に基づくものです。実行時に飛び先が決まる間接呼び出し（メソッド呼び出しなど）は含まれません。',
       'This graph is built from real call instructions. Calls resolved at run time do not appear here.'), 'sub'));
   }).catch((err) => {
     box.done();
@@ -5900,26 +5877,26 @@ export function showAddressInfo(app, addr) {
 
   body.append(bigValue(addrHex(addr), () => copyText(addrHex(addr), t('toast.copyAddress'))));
   const ul = list();
-  ul.append(kvRow(pick('メモリ上のアドレス (VM address)', 'VM address'), addrHex(addr),
+  ul.append(kvRow(pick('メモリ上のアドレス（仮想メモリアドレス）', 'VM address'), addrHex(addr),
     pick('アプリが動いているときに、この処理が置かれる場所', 'where this sits while the app runs')));
   const hasFileBacking = Boolean(hit && !hit.zerofill && hit.fileOffset != null);
   if (hit) {
     if (hasFileBacking) {
       const off = hit.fileOffset + (addr - hit.vmAddr);
-      ul.append(kvRow(pick('ファイルの中の位置 (file offset)', 'File offset'), addrHex(off),
+      ul.append(kvRow(pick('ファイル内の位置（ファイルオフセット）', 'File offset'), addrHex(off),
         pick('このファイルの先頭から数えた位置', 'counted from the start of this file')));
     } else {
-      ul.append(kvRow(pick('ファイルの中の位置 (file offset)', 'File offset'),
+      ul.append(kvRow(pick('ファイル内の位置（ファイルオフセット）', 'File offset'),
         pick('ファイル内に実体なし（ゼロ初期化）', 'Not stored in file (zero-filled)'),
         pick('実行時にゼロで初期化される領域です', 'Zero-filled in memory at load time')));
     }
-    ul.append(kvRow(pick('区画 (section)', 'Section'), hit.name));
+    ul.append(kvRow(pick('区画（section）', 'Section'), hit.name));
     ul.append(kvRow(pick('区画の先頭からの差', 'Offset inside the section'),
       addrHex(addr - hit.vmAddr)));
     ul.append(kvRow(pick('区画の範囲', 'Section range'),
       addrHex(hit.vmAddr) + ' – ' + addrHex(hit.vmAddr + hit.size)));
   } else {
-    ul.append(kvRow(pick('区画 (section)', 'Section'),
+    ul.append(kvRow(pick('区画（section）', 'Section'),
       pick('このファイルの中には見つかりませんでした', 'not found in this file')));
   }
   if (info) ul.append(kvRow(pick('ファイルの大きさ', 'File size'), sizeText(info.size)));
@@ -5978,27 +5955,23 @@ export function showHelp(app) {
 }
 
 const FAQ = [
-  [['命令のところが「…」のままです', 'Rows show “…”'],
-   ['そこのデータをまだ読み込んでいる途中です。少し待つか、一度スクロールし直してください。',
+  [['命令欄が「…」のまま表示されません', 'Rows show “…”'],
+   ['該当範囲を読み込み中です。少し待つか、スクロールし直してください。',
     'That chunk is still loading. Wait a moment or scroll again.']],
-  [['「.byte」ばかり並んでいます', 'Everything shows “.byte”'],
-   ['そこは命令ではなくデータです。文字列や定数、飛び先の表などが置かれています。' +
-    'ファイル全体がそうなっている場合は、App Store の暗号化がかかったアプリか、ARM64 以外のコードの可能性があります。',
+  [['「.byte」のみ並んでいます', 'Everything shows “.byte”'],
+   ['命令ではなくデータ領域（文字列・定数・ジャンプテーブル等）です。ファイル全体が「.byte」の場合は、App Store 等で暗号化されているか、ARM64 以外のバイナリの可能性があります。',
     'That area is data, not code. If the whole file looks like this, it may be App Store encrypted.']],
   [['関数の名前が出てきません', 'No function names'],
-   ['配布用のアプリは、自作の関数名が削除されています。外部ライブラリの関数名（_printf など）は残るので、' +
-    '「何を呼んでいるか」から中身を推測していきます。',
+   ['リリースビルドではアプリ固有の関数名が削除（ストリップ）されています。残っている外部ライブラリ関数名（_printf など）や呼び出し関係から役割を推測できます。',
     'Released apps have their own symbols stripped. Library names survive, so read the calls.']],
-  [['どこから読み始めればいいですか', 'Where do I start?'],
-   ['まず「文字列」を開いて、意味の分かる言葉を探してください。次に、その文字列を使っている場所を' +
-    '「ここを使っている場所」で探すのが、いちばん近道です。',
+  [['どこから解析を始めればよいですか？', 'Where do I start?'],
+   ['まず「文字列」一覧から手がかりとなる文字列を探し、「参照元（Xref）」からその文字列を参照している関数を追うのが近道です。',
     'Open Strings, find a meaningful one, then use “find references” to reach the code that uses it.']],
-  [['ファイルはどこかに送られますか', 'Is my file uploaded?'],
-   ['いいえ。開いたファイルはこの端末のブラウザの中だけで読み込まれ、変更も送信もされません。',
+  [['ファイルはどこかに送信されますか？', 'Is my file uploaded?'],
+   ['解析はブラウザ内（ローカル）で行い、開いたバイナリ本体は外部へ送信しません。AI に質問したときだけ、その回答に必要な解析情報をプロバイダへ送信します。',
     'No. The file is read in this browser only — never modified, never uploaded.']],
-  [['大きいファイルでも大丈夫ですか', 'Can it handle large files?'],
-   ['はい。画面に映っている数十行ぶんだけを、その都度読み込んで表示しています。' +
-    '数百 MB のファイルでもスクロールは軽いままです。',
+  [['大きいファイルでも開けますか？', 'Can it handle large files?'],
+   ['はい。表示に必要な範囲のみを順次読み込むため、数百 MB のファイルでも軽快に閲覧できます。',
     'Yes. Only the visible rows are ever decoded, so hundreds of megabytes scroll smoothly.']],
 ];
 
@@ -6007,7 +5980,7 @@ const FAQ = [
 const GUIDE_PAGES = [
   {
     title: ['足し算の関数を開く', 'Open the addition function'],
-    example: ['練習ガイド → _add', 'Practice → _add'],
+    example: ['練習ガイド: _add', 'Practice → _add'],
     // REG-UI-SAMPLE-NAME: the narrow header uses a book in place of Practice.
     narrow: ['サンプルを開き、画面上部の本のアイコンを押します。', 'Open the sample and tap the book icon at the top.'],
     body: [
@@ -6019,7 +5992,7 @@ const GUIDE_PAGES = [
     title: ['関数に渡す値', 'Function inputs'],
     example: '_add(3, 4)',
     body: [
-      '_main が _add に渡す値は、かっこの中の 3 と 4 です。',
+      '_main が _add に渡す引数は、括弧内の 3 と 4 です。',
       '_main passes the two numbers in parentheses, 3 and 4, to _add.',
     ],
   },
@@ -6027,7 +6000,7 @@ const GUIDE_PAGES = [
     title: ['疑似Cの読み方', 'Reading pseudo-C'],
     example: 'return a1 + a2;',
     body: [
-      'a1 は 3、a2 は 4。返す値はその合計です（3 + 4 = 7）。',
+      'a1 は 3、a2 は 4 で、戻り値はその合計（3 + 4 = 7）です。',
       'With a1 set to 3 and a2 to 4, the function returns their sum (3 + 4 = 7).',
     ],
   },

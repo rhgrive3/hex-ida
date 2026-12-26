@@ -329,7 +329,7 @@ export function describeOperandPlain(op) {
       }
       if (op.cls === "gp") {
         if (op.num === 0) {
-          return { kind: "reg", summary: pick("1番目の入力データ（返り値にも使用）", "1st input (also return value)"), technical: op.text };
+          return { kind: "reg", summary: pick("1 番目の入力データ（戻り値にも使用）", "1st input (also return value)"), technical: op.text };
         }
         if (op.num >= 1 && op.num <= 7) {
           return { kind: "reg", summary: pick((op.num + 1) + "番目の入力データ", "input #" + (op.num + 1)), technical: op.text };

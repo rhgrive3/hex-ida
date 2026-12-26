@@ -5523,8 +5523,8 @@ function summarize(lines, ctx) {
   if (rmw) return `${rmw[1].replace('self->', '')}から${rmw[2].trim()}を引き、0未満にならないよう制限して保存しています。`;
   const add = text.match(/(self->\w+)\s*\+=\s*([^;]+)/);
   if (add) return `${add[1].replace('self->', '')}に${add[2].trim()}を加えて保存しています。`;
-  if (ctx.evidence.some((e) => e.reason === 'Objective-C dispatch')) return 'Objective-C のメッセージ送信を型・selector情報付きで実行しています。';
-  if (ctx.evidence.some((e) => e.reason === 'Swift dispatch')) return 'Swift の呼び出しをABI情報付きで実行しています。';
+  if (ctx.evidence.some((e) => e.reason === 'Objective-C dispatch')) return 'Objective-C のメッセージ送信を型・selector 情報付きで呼び出す処理として表現しています。';
+  if (ctx.evidence.some((e) => e.reason === 'Swift dispatch')) return 'Swift の呼び出しを ABI 情報付きで呼び出す処理として表現しています。';
   if (ctx.rmw.length) return '同じメモリ位置を読み、計算結果を書き戻す更新処理を行っています。';
   return 'Semantic IR から復元できた処理を、確認できる範囲でC風に表示しています。';
 }

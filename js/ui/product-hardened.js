@@ -1007,11 +1007,11 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       const total = Number(result.status?.totalRegions || 0);
       const epochReset = Boolean(result.status?.epochReset);
       const epochNote = epochReset
-        ? text('解析世代が変わったため、前回の走査カーソルを破棄してやり直しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
+        ? text('解析結果が更新されたため、前回の走査位置を破棄して先頭から再走査しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
         : '';
       const buildPartialNotice = () => {
         const lead = epochNote + text(
-          `一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`,
+          `一部の結果です（${scanned}/${total} 領域を走査済み）。未走査の領域に該当項目が存在しないとは限りません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
         );
         const hasMoreRegions = scanned < total
@@ -1033,7 +1033,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
             buildPartialNotice(),
             emptyState(
               text('見つかりません', 'Nothing found'),
-              text(`まだ未走査領域があります（${scanned}/${total} 領域を検索済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
+              text(`未走査の領域が残っています（${scanned}/${total} 領域を走査済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
             ),
           );
         }

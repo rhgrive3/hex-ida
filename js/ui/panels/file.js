@@ -54,7 +54,7 @@ export function showFileInfo(app) {
     const entry = descriptor.formatMetadata?.entrypoint ?? m.entry;
     if (entry != null) {
       ul.append(tapRow(t("file.entry"), {
-        sub: pick("プログラムが最初に実行する場所です", "where execution begins"),
+        sub: pick("プログラムの実行開始位置（エントリポイント）です。", "where execution begins"),
         right: addrHex(entry),
         onTap: () => { sheet.close(); app.goToAddress(entry, { announce: true }); },
       }));
@@ -66,8 +66,7 @@ export function showFileInfo(app) {
         const li = el("li");
         li.append(el("span", "sub warn", pick(
           "この範囲（ファイル内 " + addrHex(m.encryption.cryptoff) + " 〜 " +
-            addrHex(m.encryption.cryptoff + m.encryption.cryptsize) + "）は暗号化されたままです。" +
-            "復号するまで、意味のある命令にはなりません。",
+            addrHex(m.encryption.cryptoff + m.encryption.cryptsize) + "）は暗号化されています。復号されたバイナリを開くまで、正しい命令として逆アセンブルできません。",
           "This range is still encrypted and will not disassemble into meaningful code.")));
         ul.append(li);
       }
@@ -79,7 +78,7 @@ export function showFileInfo(app) {
     ul.append(groupRow(t("file.group.symbols")));
     ul.append(kvRow(t("l5.counts.symbolTableFunctions"), symCount.toLocaleString()));
     const fnCount = counts.functions.discovered;
-    const fnSuffix = (sym?.guessed ? pick("（推測）", " (inferred)") : "")
+    const fnSuffix = (sym?.guessed ? pick("（推定）", " (inferred)") : "")
       + (counts.functions.inProgress ? t("l5.counts.inProgressSuffix") : "");
     ul.append(kvRow(t("l5.counts.discoveredFunctions"), fnCount.toLocaleString() + fnSuffix));
     if (counts.functions.callGraph != null) {
@@ -99,7 +98,7 @@ export function showFileInfo(app) {
       ul.append(groupRow(t("file.dylibs") + "  (" + descriptor.dependencies.length + ")"));
       const li0 = el("li");
       li0.append(el("span", "sub", pick(
-        "このアプリが借りている外部の部品です。何を使っているか（通信・暗号・位置情報…）の手がかりになります。",
+        "このバイナリが依存する外部ライブラリです。通信・暗号・位置情報などの機能を探る手がかりになります。",
         "The external components this binary borrows.")));
       ul.append(li0);
       for (const d of descriptor.dependencies) {
@@ -137,15 +136,15 @@ export function showFileInfo(app) {
 }
 
 export const SECTION_HINTS = {
-  __text: ["機械語そのもの。ここが本体です", "the machine code itself"],
-  __stubs: ["外部ライブラリの関数へ中継する場所", "jump pads into external libraries"],
-  __auth_stubs: ["外部ライブラリへの中継（署名つき）", "authenticated jump pads"],
+  __text: ["機械語のコード領域です。", "the machine code itself"],
+  __stubs: ["外部ライブラリ関数へのスタブ（中継コード）です。", "jump pads into external libraries"],
+  __auth_stubs: ["外部ライブラリ関数へのスタブ（認証コード署名付き）です。", "authenticated jump pads"],
   __cstring: ["文字列（\"Hello\" など）", "string literals"],
   __const: ["書き換わらない定数", "read-only constants"],
   __data: ["書き換わる変数", "writable variables"],
-  __bss: ["0 で始まる変数（ファイルには入っていない）", "zero-initialised variables"],
+  __bss: ["ゼロ初期化される未初期化データ領域（BSS）です。ファイル上の実体はありません。", "zero-initialised variables"],
   __common: ["0 で始まる共有変数", "zero-initialised common variables"],
-  __got: ["外部関数のアドレスを入れる箱", "addresses of external functions"],
+  __got: ["外部関数のアドレステーブル（GOT 等）", "addresses of external functions"],
   __la_symbol_ptr: ["外部関数のアドレス（遅延解決）", "lazily bound external addresses"],
   __nl_symbol_ptr: ["外部関数のアドレス（起動時に解決）", "eagerly bound external addresses"],
   __objc_methname: ["Objective-C のメソッド名", "Objective-C method names"],
@@ -241,7 +240,7 @@ export function showStructure(app) {
   if (!slice || !slice.info || (desc && desc.formatId && desc.formatId !== 'macho') || !slice.info.ncmds) {
     const isUnsupported = desc && desc.formatId && desc.formatId !== 'macho';
     body.append(noteBox(isUnsupported
-      ? pick('ファイル構造はMach-O形式のロードコマンド構造を表示します。ELF/PE形式のヘッダー・セクション構造は「ファイル情報」および「セクション」画面で確認できます。',
+      ? pick('ファイル構造は Mach-O 形式のロードコマンドを表示します。ELF / PE 形式のヘッダ・セクション構造は「ファイル情報」および「セクション」画面で確認できます。',
              'File Structure displays Mach-O load command layout. ELF and PE headers and sections can be inspected via File Info and Sections.')
       : t("file.rawOnly")));
     return;
@@ -309,25 +308,25 @@ function protText(p) {
   if (p & 1) parts.push(pick("読める", "read"));
   if (p & 2) parts.push(pick("書ける", "write"));
   if (p & 4) parts.push(pick("実行できる", "execute"));
-  if (!parts.length) return pick("何もできない（わざと空けてある）", "no access (deliberately empty)");
+  if (!parts.length) return pick("権限なし（保護用ガードページなど）", "no access (deliberately empty)");
   return parts.join(pick("・", " / "));
 }
 
 const CMD_HINTS = {
-  LC_SEGMENT_64: ["メモリにこの塊を載せる", "map this block into memory"],
-  LC_SYMTAB: ["名前の一覧の場所", "where the symbol table lives"],
-  LC_DYSYMTAB: ["外部の名前の管理表", "dynamic symbol bookkeeping"],
-  LC_LOAD_DYLIB: ["このライブラリを繋ぐ", "link against this library"],
-  LC_LOAD_DYLINKER: ["起動を担当するプログラム", "which program sets everything up"],
-  LC_MAIN: ["ここから実行を始める", "start executing here"],
-  LC_UUID: ["このビルドを識別する番号", "a unique id for this build"],
-  LC_CODE_SIGNATURE: ["改ざんされていないことの証明", "proof the file was not tampered with"],
-  LC_FUNCTION_STARTS: ["関数の切れ目の一覧", "where each function begins"],
-  LC_BUILD_VERSION: ["どの OS 向けに作られたか", "which OS this was built for"],
+  LC_SEGMENT_64: ["セグメントをメモリに配置", "map this block into memory"],
+  LC_SYMTAB: ["シンボル表の位置", "where the symbol table lives"],
+  LC_DYSYMTAB: ["動的シンボル情報", "dynamic symbol bookkeeping"],
+  LC_LOAD_DYLIB: ["動的ライブラリを読み込む", "link against this library"],
+  LC_LOAD_DYLINKER: ["動的リンカ（インタプリタ）", "which program sets everything up"],
+  LC_MAIN: ["エントリポイント", "start executing here"],
+  LC_UUID: ["ビルド識別子（UUID）", "a unique id for this build"],
+  LC_CODE_SIGNATURE: ["コード署名", "proof the file was not tampered with"],
+  LC_FUNCTION_STARTS: ["関数境界テーブル", "where each function begins"],
+  LC_BUILD_VERSION: ["対象 OS・最小バージョン", "which OS this was built for"],
   LC_ENCRYPTION_INFO_64: ["暗号化されている範囲", "which part is encrypted"],
-  LC_DYLD_CHAINED_FIXUPS: ["起動時に埋めるアドレスの表", "addresses dyld fills in at launch"],
-  LC_DYLD_EXPORTS_TRIE: ["外部に公開する名前の表", "names this image exports"],
-  LC_RPATH: ["ライブラリを探す場所", "where to look for libraries"],
+  LC_DYLD_CHAINED_FIXUPS: ["遅延／起動時バインド情報", "addresses dyld fills in at launch"],
+  LC_DYLD_EXPORTS_TRIE: ["エクスポートシンボル表", "names this image exports"],
+  LC_RPATH: ["ライブラリ検索パス（RPATH）", "where to look for libraries"],
 };
 function commandHint(name) {
   const h = Object.hasOwn(CMD_HINTS, name) ? CMD_HINTS[name] : null;

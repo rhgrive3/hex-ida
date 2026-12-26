@@ -123,11 +123,11 @@ export function deterministicDecision(plan, request, error = null) {
     const label = best.name || address;
     const answer = authority.authoritative
       ? pick(
-        `最も強い候補は ${label} です。Hex の決定論的 planner が候補を順位付けし、${verified ? '更新経路を検証しました。' : '追加検証が必要です。'}`,
+        `最も強い候補は ${label} です。決定論的プランナーで候補を順位付けしました。${verified ? '更新経路を検証しました。' : '追加の検証が必要です。'}`,
         `The strongest candidate is ${label}. Hex's deterministic planner ranked the candidates and ${verified ? 'verified the update path.' : 'additional verification is needed.'}`,
       )
       : pick(
-        `暫定的な最有力候補は ${label} です。Hex の決定論的 planner が候補を順位付けし、${verified ? 'その候補の更新経路を局所的に検証しました' : '候補の順位付けまで完了しました'}が、候補探索または意味解析が未完了のため、最も強い候補の確定は保留しています。`,
+        `暫定的な最有力候補は ${label} です。${verified ? 'その候補の更新経路を局所的に検証しました' : '候補の順位付けまで完了しました'}。ただし、候補探索または意味解析が未完了のため、確定は保留しています。`,
         `The provisional top candidate is ${label}. Hex's deterministic planner ranked the candidates${verified ? ' and locally verified its update path' : ''}, but candidate search or semantic analysis is incomplete, so final confirmation is deferred.`,
       );
     // A plan that went through EvidenceStore.ingestPlan() carries the exact
@@ -308,16 +308,16 @@ export function presentAnswer(answer, style, evidence, plan, claimAddresses = nu
   // confirmation of what the answer asserts (#9009).
   const suffix = verified
     ? pick(
-      `\n\nHex が確認できた根拠は ${verified} 件です。${unverified ? ` 未検証の補強根拠も ${unverified} 件添付しています。` : ''}`,
+      `\n\nHex が確認した根拠は ${verified} 件です。${unverified ? ` 未検証の補足根拠も ${unverified} 件添付しています。` : ''}`,
       `\n\nHex verified ${verified} ${verified === 1 ? 'piece' : 'pieces'} of evidence.${unverified ? ` ${unverified} unverified supporting ${unverified === 1 ? 'item is' : 'items are'} also attached.` : ''}`,
     )
     : (unverified
       ? pick(
-        '\n\nこの回答には、Hex が確認済みにした根拠がまだありません（添付は未検証の補強根拠のみです）。',
+        '\n\nこの回答には確認済みの根拠がまだありません（未検証の補足根拠のみ添付されています）。',
         '\n\nThis answer has no Hex-verified evidence yet (only unverified supporting items are attached).',
       )
       : pick(
-        '\n\nこの回答には、Hex が確認済みにした根拠がまだありません。',
+        '\n\nこの回答には確認済みの根拠がまだありません。',
         '\n\nThis answer has no Hex-verified evidence yet.',
       ));
   const nextCheck = plan?.missingEvidence?.length
@@ -427,8 +427,8 @@ export function classifyErrorKind(error) {
 // current UI language, as the rest of the AI panel is.
 // Regression: tests/ai/a6-error-history-safety.test.mjs (English locale case).
 const PROVIDER_ERROR_KIND_LABELS = Object.freeze({
-  auth_error: () => pick('認証エラー（401）: ログイン状態または API キーを確認してください。', 'Authentication error (401): check your sign-in or API key.'),
-  not_implemented: () => pick('バックエンド未実装（501）: この AI 機能は現在のサーバー構成では利用できません。', 'Backend not implemented (501): this AI feature is not available with the current server configuration.'),
+  auth_error: () => pick('認証エラー（401）: ログイン状態または API キーを確認してください。API キーは他者と共有せず、設定画面で正しく入力されているか確認してください。', 'Authentication error (401): check your sign-in or API key.'),
+  not_implemented: () => pick('機能未対応（501）: この AI 機能は現在のサーバー構成では利用できません。', 'Backend not implemented (501): this AI feature is not available with the current server configuration.'),
   not_configured: () => pick('AI サービスが未設定です。プロバイダ設定を確認してください。', 'The AI service is not configured. Check the provider settings.'),
   rate_limited: () => pick('レート制限（429）に達しました。しばらく待ってから再試行してください。', 'Rate limit reached (429). Wait a moment and try again.'),
   invalid_json: () => pick('AI サービスから不正な JSON 応答を受信しました。しばらくしてから再試行してください。', 'The AI service returned invalid JSON. Try again in a moment.'),
@@ -436,14 +436,14 @@ const PROVIDER_ERROR_KIND_LABELS = Object.freeze({
 });
 
 const ERROR_TYPE_LABELS = Object.freeze({
-  cancelled: () => pick('解析を停止しました。保存済みの証拠とセッションは保持されています。', 'Analysis stopped. Saved evidence and the session are kept.'),
+  cancelled: () => pick('解析を停止しました。保存済みの根拠とセッションは保持されています。', 'Analysis stopped. Saved evidence and the session are kept.'),
   budget_exhausted: () => pick('解析予算または時間上限に達しました。得られた根拠までを返します。', 'The analysis budget or time limit was reached. The evidence found so far is returned.'),
-  context_too_large: () => pick('provider へ送る入力全体が安全な上限を超えたため、送信前に停止しました。', 'The input for the provider exceeded the safe limit, so nothing was sent.'),
+  context_too_large: () => pick('プロバイダへ送信する入力サイズが安全な上限を超えたため、送信前に停止しました。質問や対象範囲を絞って再試行してください。', 'The input for the provider exceeded the safe limit, so nothing was sent.'),
   model_timeout: () => pick('モデル応答が時間内に完了しませんでした。ローカル解析結果は保持されています。', 'The model did not answer in time. Local analysis results are kept.'),
-  provider_error: () => pick('AI provider を利用できませんでした。ローカル解析結果は保持されています。', 'The AI provider was unavailable. Local analysis results are kept.'),
+  provider_error: () => pick('AI プロバイダを利用できませんでした。設定・接続状況を確認してください（ローカル解析結果は保持されています）。', 'The AI provider was unavailable. Local analysis results are kept.'),
   invalid_model_output: () => pick('モデル出力を安全に検証できませんでした。', 'The model output could not be verified safely.'),
   invalid_tool_call: () => pick('モデルが要求したツール呼び出しを検証できませんでした。', 'A tool call requested by the model could not be verified.'),
-  scope_violation: () => pick('指定された解析範囲を越える要求を拒否しました。', 'A request outside the selected analysis scope was refused.'),
+  scope_violation: () => pick('指定された解析範囲を超える要求を拒否しました。', 'A request outside the selected analysis scope was refused.'),
   tool_failed: () => pick('Hex ツールの実行に失敗しました。', 'A Hex tool failed to run.'),
 });
 

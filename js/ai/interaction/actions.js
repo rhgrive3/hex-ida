@@ -28,7 +28,7 @@ function withPanels(use) {
   return panelsModule().then(use, (err) => {
     recordFallback('ai-actions:panels-import');
     console.error(err);
-    toast(pick('画面を開けませんでした。再読み込みしてからもう一度試してください。', 'Could not open that view. Reload the page and try again.'));
+    toast(pick('画面を開けませんでした。ページを再読み込みしてから再試行してください。', 'Could not open that view. Reload the page and try again.'));
     return null;
   });
 }
@@ -131,7 +131,7 @@ export function createActionRunner(app, { ui, assistant } = {}) {
       }
       case 'open-address': {
         if (!goToCode(app, ui, addr, { select: true })) {
-          toast(pick('そのアドレスは開けませんでした。', 'That address could not be opened.'));
+          toast(pick('指定されたアドレスは開けませんでした。', 'That address could not be opened.'));
           return;
         }
         if (narrow() && assistant) assistant.collapse();

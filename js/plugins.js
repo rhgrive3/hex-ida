@@ -354,7 +354,7 @@ export class PluginHost {
       source,
       origin: origin || '不明',
     }));
-    if (!all.length) return { error: 'プラグインが 1 つも登録されませんでした（hex.plugin({…}) を呼んでください）。' };
+    if (!all.length) return { error: 'プラグインが登録されていません（hex.plugin({…}) を呼び出してください）。' };
     if (opts.fromLoad && opts.loadGeneration != null && this._clearGeneration !== opts.loadGeneration) {
       return { ok: true, added: [], installationId, superseded: true };
     }
@@ -367,7 +367,7 @@ export class PluginHost {
     }
     /* A persisted installation may intentionally have no enabled definitions;
        a fresh installation may not. */
-    if (!added.length && !enabled) return { error: 'プラグインが 1 つも登録されませんでした（hex.plugin({…}) を呼んでください）。' };
+    if (!added.length && !enabled) return { error: 'プラグインが登録されていません（hex.plugin({…}) を呼び出してください）。' };
     if (!opts.fromLoad) {
       for (const plugin of added) this._removedIds?.delete(plugin.id);
     }
@@ -439,7 +439,7 @@ export class PluginHost {
       }
       if (!res.ok) {
         try { await res.body?.cancel?.(); } catch { recordFallback('plugins:catch_L440'); }
-        return { error: '取り寄せられませんでした（' + res.status + '）。' };
+        return { error: '取得できませんでした（HTTP ' + res.status + '）。' };
       }
       return { ok: true, source: await boundedResponseText(res), origin: finalUrl || checked.href, needsConfirmation: true };
     })();
@@ -451,10 +451,10 @@ export class PluginHost {
       return await Promise.race([exchange, bailout]);
     } catch (err) {
       if (err?.message === 'PLUGIN_TOO_LARGE') return { error: 'プラグインが大きすぎます（512 KB まで）。' };
-      if (err?.message === 'PLUGIN_UNBOUNDED_RESPONSE') return { error: 'サイズを安全に確認できない応答だったため読み込みませんでした。' };
+      if (err?.message === 'PLUGIN_UNBOUNDED_RESPONSE') return { error: '応答サイズを確認できないため、安全のため読み込みを中止しました。' };
       if (callerSignal?.aborted) return { error: 'キャンセルされました。', aborted: true };
-      if (err?.message === 'PLUGIN_TIMEOUT' || err?.name === 'AbortError') return { error: '取り寄せがタイムアウトしました。', timeout: true };
-      return { error: '取り寄せに失敗しました: ' + ((err && err.message) || err) };
+      if (err?.message === 'PLUGIN_TIMEOUT' || err?.name === 'AbortError') return { error: '取得がタイムアウトしました。接続状況を確認して再試行してください。', timeout: true };
+      return { error: '取得に失敗しました: ' + ((err && err.message) || err) };
     } finally {
       if (timer) clearTimeout(timer);
       if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);

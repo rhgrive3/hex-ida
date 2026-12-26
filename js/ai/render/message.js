@@ -111,7 +111,7 @@ function usageLine(response) {
 function limitLine(response) {
   const limits = response.limits;
   if (!limits || !limits.exhausted) return null;
-  return h('p', 'ai-limit', pick('予算上限で調査を打ち切りました: ', 'Investigation stopped at its budget: ') + (limits.reason || ''));
+  return h('p', 'ai-limit', pick('予算上限のため調査を中断しました: ', 'Investigation stopped at its budget: ') + (limits.reason || ''));
 }
 
 export function renderUserTurn(turn) {
@@ -144,14 +144,14 @@ export function renderAssistantTurn(turn, handlers) {
   if (turn.status === 'error') {
     const error = h('div', 'ai-error');
     error.setAttribute('role', 'alert');
-    error.append(h('p', null, pick('答えを出せませんでした。', 'The answer could not be produced.')));
+    error.append(h('p', null, pick('回答を生成できませんでした。', 'The answer could not be produced.')));
     error.append(h('p', 'ai-error-detail mono', turn.error || ''));
     error.append(uiButton(pick('もう一度', 'Retry'), { cls: 'ai-chip primary', onClick: () => handlers.onRetry(turn) }));
     root.append(error);
     return root;
   }
   if (turn.status === 'cancelled') {
-    root.append(h('p', 'ai-note', pick('停止しました。ここまでの結果は残っています。', 'Stopped. What was found so far is kept.')));
+    root.append(h('p', 'ai-note', pick('停止しました。ここまでの解析結果は保持されています。', 'Stopped. What was found so far is kept.')));
     return root;
   }
 
@@ -189,7 +189,7 @@ export function renderAssistantTurn(turn, handlers) {
     if (analyst) root.append(evidence);
     else {
       const wrap = h('details', 'ai-more ai-evidence-fold');
-      wrap.append(h('summary', null, pick(`なぜそう言えるか（根拠 ${response.evidence.length} 件）`, `Why (${response.evidence.length} evidence)`)));
+      wrap.append(h('summary', null, pick(`根拠の詳細（${response.evidence.length} 件）`, `Why (${response.evidence.length} evidence)`)));
       wrap.append(evidence);
       root.append(wrap);
     }
@@ -204,7 +204,7 @@ export function renderAssistantTurn(turn, handlers) {
   if (followups) root.append(followups);
 
   if (response.unknownFields.length) {
-    root.append(h('p', 'ai-note', pick('この回答には、この画面がまだ表示できない項目が含まれています: ', 'This answer carries fields this build cannot render yet: ') + response.unknownFields.join(', ')));
+    root.append(h('p', 'ai-note', pick('この回答には、現在の画面で未対応の表示項目が含まれています: ', 'This answer carries fields this build cannot render yet: ') + response.unknownFields.join(', ')));
   }
   return root;
 }

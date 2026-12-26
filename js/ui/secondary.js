@@ -111,7 +111,7 @@ function renderSettings(app, router) {
     if (app.prefs.explain) {
       code.body.append(settingRow(pick('解説の形式', 'Explanation style'), 'note-style', [
         ['ja', pick('日本語', 'Plain')],
-        ['pseudo', pick('疑似コード', 'Pseudocode')],
+        ['pseudo', pick('疑似C', 'Pseudocode')],
         ['both', pick('両方', 'Both')],
       ], app.prefs.noteStyle || 'ja', (key) => { app.setNoteStyle(key); render(); }));
     }
@@ -124,7 +124,7 @@ function renderSettings(app, router) {
     const about = card(pick('このアプリについて', 'About'));
     about.body.append(listRow({
       title: 'Hex',
-      subtitle: pick('解析は端末内だけで行います', 'Analysis stays on this device'),
+      subtitle: pick('解析は端末内で行います（AI 質問時を除く）', 'Analysis stays on this device'),
       meta: 'Capstone ' + (app.capstoneVersion || '5'),
     }));
     const aboutActions = h('div', 'ui-actions');
@@ -152,31 +152,31 @@ function renderSettings(app, router) {
 const FAQ = [
   [
     ['最初に何をすればいいですか？', 'Where should I start?'],
-    ['「調べる」に、知りたいことを普通の言葉で入力してください。',
+    ['「調べる」タブに、探したい機能やキーワードを入力してください。',
       'Open Investigate and type what you want to know.'],
   ],
   [
-    ['命令のところが「…」のままです', 'Rows show “…”'],
-    ['読み込み中です。少し待つか、スクロールし直してください。', 'Still loading. Wait a moment or scroll again.'],
+    ['命令欄が「…」のまま表示されません', 'Rows show “…”'],
+    ['該当範囲を読み込み中です。少し待つか、スクロールし直してください。', 'Still loading. Wait a moment or scroll again.'],
   ],
   [
-    ['「.byte」ばかり並んでいます', 'Everything shows “.byte”'],
-    ['コードではなくデータの部分です。全体がそうなら、暗号化されたファイルか未対応の CPU かもしれません。',
+    ['「.byte」のみ並んでいます', 'Everything shows “.byte”'],
+    ['命令ではなくデータ領域です。ファイル全体が「.byte」の場合は、暗号化されているか未対応の CPU の可能性があります。',
       'That part is data, not code. If the whole file looks like this, it may be encrypted or for an unsupported CPU.'],
   ],
   [
     ['関数名が出てきません', 'No function names'],
-    ['配布用のアプリでは名前が消されています。Hex は使われ方から役割を推測します。',
+    ['リリースビルドでは関数名が削除（ストリップ）されています。Hex は外部呼び出しや参照関係から役割を推定します。',
       'Released apps usually have names removed. Hex infers the role from how a function is used.'],
   ],
   [
-    ['ファイルはどこかに送られますか？', 'Is my file uploaded?'],
-    ['解析は端末内で行い、送信しません。AI に質問したときだけ、その回答に必要な解析情報を送ります。',
+    ['ファイルはどこかに送信されますか？', 'Is my file uploaded?'],
+    ['解析はブラウザ内（ローカル）で行い、開いたバイナリ本体は外部へ送信しません。AI に質問したときだけ、その回答に必要な解析情報をプロバイダへ送信します。',
       'No. Analysis runs on this device. Only when you ask the AI is the analysis it needs sent.'],
   ],
   [
-    ['大きいファイルでも大丈夫ですか？', 'Can it handle large files?'],
-    ['はい。必要な部分だけを少しずつ読み込みます。',
+    ['大きいファイルでも開けますか？', 'Can it handle large files?'],
+    ['はい。表示に必要な範囲のみを順次読み込むため、大きなファイルでも閲覧できます。',
       'Yes. Only the parts you need are loaded.'],
   ],
 ];
@@ -215,20 +215,20 @@ function renderHelp(app, router) {
   const shortcutItems = [
     ['Ctrl/Cmd+K · / · G', '検索 / ジャンプを開く', 'Open search / Jump to address'],
     ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
-    ['N', '名前を付ける（リネーム）', 'Rename function or symbol'],
+    ['N', 'リネーム', 'Rename function or symbol'],
     [';', 'メモを追加・編集', 'Add or edit comment'],
-    ['X', '参照元を見る（関数では「呼び出し」タブ）', 'Show cross-references (the Calls tab for a function)'],
-    ['Space', 'アセンブリと疑似Cを切り替え（コードの行でも使えます）', 'Toggle assembly / Pseudo-C (also on a code line)'],
+    ['X', '参照元（Xref）を表示します（関数内では「呼び出し」タブ）。', 'Show cross-references (the Calls tab for a function)'],
+    ['Space', 'アセンブリと疑似C を切り替えます（コード行でも使用可能）。', 'Toggle assembly / Pseudo-C (also on a code line)'],
     ['Y', '型を編集（変数・関数）', 'Edit type (variable or function)'],
     ['Shift+S', '値の流れをたどる（スライス）', 'Trace a value (slice)'],
     ['Shift+E', '相互運用データを書き出す', 'Export interop data'],
     ['B', 'ブックマークを切り替え', 'Toggle bookmark'],
-    ['A', '命令をアセンブルして書き換える（パッチ）', 'Assemble / patch the instruction'],
+    ['A', '命令をアセンブルして書き換えます（パッチ）。', 'Assemble / patch the instruction'],
     ['Shift+I', '条件分岐を反対にする', 'Invert the conditional branch'],
-    ['Shift+N', '命令を nop にする（決して飛ばない・呼び出しを飛ばす）', 'Convert to nop (never branch / skip call)'],
-    ['Ctrl/Cmd+Z', '直前の名前・メモ・パッチを元に戻す', 'Undo last rename, comment or patch'],
+    ['Shift+N', '命令を NOP に置き換えます（分岐や呼び出しの無効化）。', 'Convert to nop (never branch / skip call)'],
+    ['Ctrl/Cmd+Z', '直前の名前変更・メモ・パッチを元に戻します。', 'Undo last rename, comment or patch'],
     ['Ctrl/Cmd+F', '現在の画面内を検索', 'Find in current view'],
-    ['?', 'ヘルプ・ショートカット一覧を開く', 'Open Help & shortcuts'],
+    ['?', 'ヘルプとショートカット一覧を開きます。', 'Open Help & shortcuts'],
   ];
   for (const [keys, ja, en] of shortcutItems) {
     const row = h('div', 'ui-shortcut');
@@ -413,7 +413,7 @@ function renderGlossary(router, selectedTerm, query = '') {
     results.replaceChildren();
     const ids = searchGlossary(field.value);
     if (!ids.length) {
-      results.append(emptyState(pick('見つかりません', 'Nothing found'), pick('別の言葉で検索してください。', 'Try another term.')));
+      results.append(emptyState(pick('見つかりません', 'Nothing found'), pick('別のキーワードで検索してください。', 'Try another term.')));
       return;
     }
     for (const id of ids) {

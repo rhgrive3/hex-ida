@@ -167,7 +167,7 @@ export function showGlobals(app) {
       const program = await app.ensureProgram?.({ signal:controller.signal, priority:'user-visible' });
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
       if (!program) {
-        renderRows(app, sheet, host, named, { pending:false, complete:false, reason:pick('ProgramIndex 未準備', 'ProgramIndex not ready') });
+        renderRows(app, sheet, host, named, { pending:false, complete:false, reason:pick('索引がまだ準備されていません。', 'ProgramIndex not ready') });
         return;
       }
       const stats = await globalReferenceStats(program, regions, { signal:controller.signal });

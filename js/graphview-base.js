@@ -640,14 +640,14 @@ export function graphLegend(kind) {
     wrap.append(s);
   };
   if (kind === 'call') {
-    add('lg-call', pick('呼んでいる向き（上が呼ぶ側・下が呼ばれる側）', 'Call direction (caller above, callee below)'));
+    add('lg-call', pick('呼び出しの向き（上が呼び出し元・下が呼び出し先）', 'Call direction (caller above, callee below)'));
   } else {
     add('lg-true', pick('条件が成り立つとき', 'When condition is true'));
     add('lg-false', pick('成り立たないとき', 'When condition is false'));
     add('lg-back', pick('ここへ戻る（ループ）', 'Loop (back edge)'));
   }
   const tip = document.createElement('span');
-  tip.textContent = pick('押したまま動かす／2 本指でつまむと拡大縮小', 'Drag to pan · pinch to zoom');
+  tip.textContent = pick('ドラッグで移動／ピンチ操作で拡大・縮小', 'Drag to pan · pinch to zoom');
   wrap.append(tip);
   return wrap;
 }

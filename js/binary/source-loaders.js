@@ -76,8 +76,8 @@ export async function openBinarySource(input, opts = {}) {
 
   if (detected.format === 'ar') {
     throw new Error(detected.fat
-      ? '静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。'
-      : '静的ライブラリアーカイブ（.a / ar）は現在サポートされていません。');
+      ? '静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。オブジェクトファイルまたは実行ファイルを開いてください。'
+      : '静的ライブラリアーカイブ（.a / ar）は現在サポートされていません。オブジェクトファイルまたは実行ファイルを開いてください。');
   }
   if (detected.format === 'dyld-shared-cache') {
     const { parseDyldSharedCacheSource } = await loadDyldSharedCache();
@@ -104,7 +104,7 @@ export async function openBinarySource(input, opts = {}) {
     const image = adaptManagedImage(managed, { frontendId: managedId, bytes, source, fileSize: source.size });
     return withStrings(image, source, opts);
   }
-  throw new Error('対応していない実行ファイル形式です（Mach-O / ELF / PE / WebAssembly / DEX を判定できませんでした）。');
+  throw new Error('対応していない実行ファイル形式です（Mach-O / ELF / PE / WebAssembly / DEX を判定できませんでした）。対応形式のファイルを開いてください。');
 }
 
 export async function parseELFSource(input, opts = {}, _prefix = null, rangeOptions = opts.ranges || {}) {
@@ -197,7 +197,7 @@ async function parseMachOSourceWithPrefix(source, opts, prefix, rangeOptions) {
     if (headerBytes.byteLength >= 8
       && headerBytes[0] === 0x21 && headerBytes[1] === 0x3c && headerBytes[2] === 0x61 && headerBytes[3] === 0x72
       && headerBytes[4] === 0x63 && headerBytes[5] === 0x68 && headerBytes[6] === 0x3e && headerBytes[7] === 0x0a) {
-      throw new Error('静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。');
+      throw new Error('静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。オブジェクトファイルまたは実行ファイルを開いてください。');
     }
     const inner = parseInnerMachOHeader(headerBytes);
     validateFatSlice(slice, inner, source.size, sliceOpts);

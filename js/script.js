@@ -689,7 +689,7 @@ export function createApi(app, out, options = {}) {
       const { args, signal } = resolveExecution(rawArgs, 3);
       throwIfAborted(signal);
       const [addr = null, emuArgs = [], emuOptions = null] = args;
-      if (emulators.size >= MAX_EMULATORS) throw new Error('同時に作れるエミュレータは16個までです。');
+      if (emulators.size >= MAX_EMULATORS) throw new Error('同時に作成できるエミュレータは 16 個までです。');
       const emu = makeEmulator(app, { applyPatches: emuOptions?.applyPatches !== false });
       if (addr != null) emu.setup(BigInt(addr), (emuArgs || []).map((v) => BigInt(v)));
       const id = 'emu' + emulatorSeq++;

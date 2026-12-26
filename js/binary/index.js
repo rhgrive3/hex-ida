@@ -123,8 +123,8 @@ export function openBinary(input, opts = {}) {
   let image;
   if (format === 'ar') {
     throw new Error(detected.fat
-      ? '静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。'
-      : '静的ライブラリアーカイブ（.a / ar）は現在サポートされていません。');
+      ? '静的ライブラリアーカイブ（macOS Universal FAT .a）は現在サポートされていません。オブジェクトファイルまたは実行ファイルを開いてください。'
+      : '静的ライブラリアーカイブ（.a / ar）は現在サポートされていません。オブジェクトファイルまたは実行ファイルを開いてください。');
   }
   if (format === 'dyld-shared-cache') image = parseDyldSharedCache(input, opts);
   else if (format === 'macho') image = parseMachO(input, opts);
@@ -139,7 +139,7 @@ export function openBinary(input, opts = {}) {
       }
     }
   }
-  else throw new Error('対応していない実行ファイル形式です（Mach-O / ELF / PE を判定できませんでした）。');
+  else throw new Error('対応していない実行ファイル形式です（Mach-O / ELF / PE を判定できませんでした）。対応形式のファイルを開いてください。');
 
   if (opts.strings) {
     const resolvedStringEngine = (typeof opts.strings === 'object' && opts.strings !== null && opts.strings._engine != null)

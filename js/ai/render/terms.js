@@ -37,7 +37,7 @@ function definition(entry, onOpen) {
   box.append(h('strong', 'ai-term-def-name', entry.term));
   box.append(h('span', 'ai-term-def-text', entry.short));
   if (typeof onOpen === 'function') {
-    const more = h('button', 'ai-term-more', pick('くわしく', 'More'));
+    const more = h('button', 'ai-term-more', pick('詳細', 'More'));
     more.type = 'button';
     more.addEventListener('click', () => onOpen(entry.id));
     box.append(more);

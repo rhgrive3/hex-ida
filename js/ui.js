@@ -768,7 +768,7 @@ export function userError(err, fallback) {
       'Could not connect. Check the network and try again.');
   }
   if (/permission|notallowed/i.test(message)) {
-    return pickUi('この操作はブラウザに許可されませんでした。設定を確認してください。',
+    return pickUi('この操作はブラウザに許可されませんでした。ブラウザのサイト設定・権限を確認して再試行してください。',
       'The browser did not allow this operation. Check its permissions.');
   }
   return fallback || pickUi('この結果を表示できませんでした。別の表示から確認できます。',

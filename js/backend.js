@@ -1298,11 +1298,11 @@ export class Backend {
     if (this.formatId === 'macho' && architecture && !isLegacyMachArchitecture(architecture)) {
       const params={regionId,limit,architecture,...(options.autoWasm?{autoWasm:true}:{})};
       const request=this._callTo('platform','guessFunctions',params,null,onProgress);
-      return options.autoWasm ? restoreAutoWasmError(request,request,'function_seeds','関数候補の WASM を実行できません') : request;
+      return options.autoWasm ? restoreAutoWasmError(request,request,'function_seeds','関数候補の抽出用 WASM モジュールを実行できませんでした。ページを再読み込みし、改善しない場合はブラウザを更新してください。') : request;
     }
     const params = options.autoWasm ? { regionId, limit, autoWasm:true } : { regionId, limit };
     const request = this.call('guessFunctions', params, null, onProgress);
-    return options.autoWasm ? restoreAutoWasmError(request, request, 'function_discovery', '関数検出の WASM を実行できません') : request;
+    return options.autoWasm ? restoreAutoWasmError(request, request, 'function_discovery', '関数検出用 WASM モジュールを実行できませんでした。ページを再読み込みし、改善しない場合は JS 互換モードまたは別ブラウザでお試しください。') : request;
   }
   _ensureScanPool() {
     if (!this._scanPool) {
@@ -1450,7 +1450,7 @@ export class Backend {
   scanProgram(regionId, onProgress, limits = {}) {
     const request = this._scanProgram(regionId, onProgress, limits);
     return limits?.autoWasm
-      ? restoreAutoWasmError(request, request, 'program_scan', 'プログラム索引の WASM を実行できません')
+      ? restoreAutoWasmError(request, request, 'program_scan', 'プログラム索引作成用 WASM モジュールを実行できませんでした。索引は利用できませんが、コードや関数は直接閲覧できます。ページを再読み込みすると改善する場合があります。')
       : request;
   }
 
@@ -1809,7 +1809,7 @@ export class Backend {
     // the worker-pool threshold. It never retries a failed chunk in JS.
     if (autoWasm) {
       const request = this._callTo('legacy', 'valueShapes', { regionId, autoWasm }, null, onProgress);
-      return restoreAutoWasmError(request, request, 'valueShapes', '値の変化を解析する WASM を実行できません');
+      return restoreAutoWasmError(request, request, 'valueShapes', '値変化解析用 WASM モジュールを実行できませんでした。ページを再読み込みして再試行してください。');
     }
     if (!this._canUseParallelScan(effectiveArch)) {
       return this._callTo('legacy', 'valueShapes', { regionId }, null, onProgress);
@@ -2000,12 +2000,12 @@ export class Backend {
       for (const key of Object.keys(res?.groups || {})) out.set(key, res.groups[key]);
       return out;
     });
-    if (autoWasm) return restoreAutoWasmError(mapped, request, 'fieldAccess', 'フィールド参照を解析する WASM を実行できません');
+    if (autoWasm) return restoreAutoWasmError(mapped, request, 'fieldAccess', 'フィールド参照解析用 WASM モジュールを実行できませんでした。ページを再読み込みして再試行してください。');
     return carryCancellation(mapped, request);
   }
   strings(params, onProgress) {
     const request = this.call('strings', params, null, onProgress);
-    return params?.autoWasm ? restoreAutoWasmError(request, request, 'strings', '文字列抽出の WASM を実行できません') : request;
+    return params?.autoWasm ? restoreAutoWasmError(request, request, 'strings', '文字列抽出用 WASM モジュールを実行できませんでした。ページを再読み込みして再試行してください。') : request;
   }
   xrefs(params, onProgress) { return this.call('xrefs', params, null, onProgress); }
   readAt(addr, len, text, options = {}) {

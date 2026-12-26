@@ -44,7 +44,7 @@ function normalizeCompatibility(result) {
 
 function augmentLegacy(fallback, reason, semantic = null) {
   fallback.warnings = [...(fallback.warnings || []), reason];
-  fallback.summary = fallback.summary || semantic?.summary || 'Semantic IR が安全に表現できない領域があるため、互換Decompilerへ切り替えました。';
+  fallback.summary = fallback.summary || semantic?.summary || 'Semantic IR が安全に表現できない領域があるため、互換逆コンパイラへ切り替えました。';
   fallback.pseudocode = fallback.pseudocode || textOf(fallback.lines);
   fallback.evidence = [...(semantic?.evidence || []), ...(fallback.evidence || [])];
   fallback.semantic = false;

@@ -357,7 +357,7 @@ export function explain(mn, opsStr, address, ctx) {
   if (!out.title) {
     out.title = J('この命令', 'Instruction');
     out.summary = J(
-      mn ? mn + ' 命令です。この viewer にはまだ日本語の解説が入っていません。' : '',
+      mn ? mn + ' 命令です。このビューアにはまだ日本語の解説が登録されていません。' : '',
       mn ? 'The ' + mn + ' instruction. No plain-language description yet.' : '');
     out.pseudo = (mn || '') + (opsStr ? ' ' + opsStr : '');
   }
@@ -391,7 +391,7 @@ function arith(sym, titleJa, titleEn, verbJa, verbEn, terms) {
     o.title = J(titleJa, titleEn);
     o.pseudo = opShort(d) + ' = ' + opShort(n) + ' ' + sym + ' ' + opShort(m);
     o.summary = J(
-      opShort(n) + ' と ' + opShort(m) + (m && m.shift ? shiftText(m.shift) : '') + ' を' + verbJa + '、結果を ' + opShort(d) + ' に入れる。',
+      opShort(n) + ' と ' + opShort(m) + (m && m.shift ? shiftText(m.shift) : '') + ' を' + verbJa + '、結果を ' + opShort(d) + ' に格納します。',
       verbEn + ' ' + opShort(n) + ' and ' + opShort(m) + ', put the result in ' + opShort(d) + '.');
     o.terms = terms || ['register'];
   };
@@ -422,7 +422,7 @@ HANDLERS.mov = (o, ops) => {
   o.pseudo = opShort(d) + ' = ' + opShort(s);
   if (s && s.k === 'elem') {
     o.summary = J(
-      'ベクタレジスタ v' + s.num + ' の ' + s.index + ' 番目の枠だけを取り出して ' + opShort(d) + ' に入れる。',
+      'ベクタレジスタ v' + s.num + ' の ' + s.index + ' 番目の要素だけを取り出し、' + opShort(d) + ' に格納します。',
       'Take lane ' + s.index + ' of v' + s.num + ' into ' + opShort(d) + '.');
     o.detail.push(J(
       'ベクタレジスタは 16 バイトを何個かの「枠」に区切って使います。その中の 1 枠だけを普通のレジスタへ移す命令です。',
@@ -432,14 +432,14 @@ HANDLERS.mov = (o, ops) => {
   }
   if (d && d.k === 'elem') {
     o.summary = J(
-      opShort(s) + ' を、ベクタレジスタ v' + d.num + ' の ' + d.index + ' 番目の枠に入れる。',
+      opShort(s) + ' を、ベクタレジスタ v' + d.num + ' の ' + d.index + ' 番目の要素に格納します。',
       'Put ' + opShort(s) + ' into lane ' + d.index + ' of v' + d.num + '.');
     o.terms = ['simd'];
     return;
   }
   if (s && s.k === 'imm') {
     o.summary = J(
-      opShort(d) + ' に ' + immText(s) + ' を入れる。',
+      opShort(d) + ' に ' + immText(s) + ' を代入します。',
       'Put ' + immText(s) + ' into ' + opShort(d) + '.');
     o.detail.push(J(
       'アセンブリでは「変数に代入する」がこの形になります。# が付いている値は、命令そのものに埋め込まれた定数です。',
@@ -448,7 +448,7 @@ HANDLERS.mov = (o, ops) => {
   } else if (d && s && d.cls === 'gp' && d.num === 29 && s.cls === 'sp') {
     o.title = J('この関数の基準点を決める', 'Set up the frame pointer');
     o.summary = J(
-      '今のスタックの位置を x29 に控える。ここから先、ローカル変数の場所は x29 を基準に数えられます。',
+      '現在のスタック位置を x29 に保存します。これ以降、ローカル変数の位置は x29 を基準に計算されます。',
       'Record the current stack position in x29 — locals are addressed relative to it from here on.');
     o.detail.push(J(
       '関数の入り口で stp のすぐ後にこれが来るのが定番です。この 2 行が見えたら「新しい関数が始まった」と読めます。' +
@@ -458,7 +458,7 @@ HANDLERS.mov = (o, ops) => {
   } else if (d && d.cls === 'zr') {
     o.pseudo = '/* nop (write to zero register discarded) */';
     o.summary = J(
-      opShort(d) + ' はゼロレジスタなので書き込みは捨てられる（実質何もしない）。',
+      opShort(d) + ' はゼロレジスタのため、書き込みは破棄されます（実質的に何もしません）。',
       'Write to ' + opShort(d) + ' is discarded (zero register; acts as a no-op).');
     o.terms = ['register'];
   } else if (d && s && s.cls === 'zr') {
@@ -466,12 +466,12 @@ HANDLERS.mov = (o, ops) => {
     // it does not "copy" a register that could hold some other value.
     o.pseudo = opShort(d) + ' = 0';
     o.summary = J(
-      opShort(d) + ' に 0 を入れる（' + opShort(s) + ' は常に 0 を読むゼロレジスタ）。',
+      opShort(d) + ' に 0 を代入します（' + opShort(s) + ' は常に 0 を返すゼロレジスタ）。',
       'Set ' + opShort(d) + ' to 0 (' + opShort(s) + ' is the zero register, which always reads 0).');
     o.terms = ['register'];
   } else {
     o.summary = J(
-      opShort(s) + ' の中身を ' + opShort(d) + ' へコピーする。' + opShort(s) + ' は変わらない。',
+      opShort(s) + ' の値を ' + opShort(d) + ' にコピーします。' + opShort(s) + ' は変更されません。',
       'Copy ' + opShort(s) + ' into ' + opShort(d) + '. ' + opShort(s) + ' is unchanged.');
     o.terms = ['register'];
   }
@@ -528,21 +528,20 @@ HANDLERS.movz = (o, ops) => {
   o.pseudo = opShort(d) + ' = ' + opShort(s);
   if (sh == null) {
     o.summary = J(
-      opShort(d) + ' に ' + immText(s) + ' を入れ、残りのビットは全部 0 にする。',
+      opShort(d) + ' に ' + immText(s) + ' を代入し、残りのビットはすべて 0 にします。',
       'Set ' + opShort(d) + ' to ' + immText(s) + ', zeroing every other bit.');
     o.detail.push(J(
-      'ARM64 の命令は 4 バイトしかないので、64 ビットの大きな定数は一度に書き込めません。' +
-        'そこで movz で下 16 ビットを置き、movk で 16 ビットずつ足していきます。',
+      'ARM64 の命令は 4 バイト固定のため、64 ビットの大きな定数は 1 命令で書き込めません。movz で 1 つの 16 ビット区画を置いて残りを 0 クリアし、movk で他の 16 ビット区画を順に差し替えて組み立てます。',
       'An ARM64 instruction is only 4 bytes, so a 64-bit constant is built 16 bits at a time: movz then movk.'));
   } else {
     o.summary = J(
-      opShort(d) + ' に ' + immText(s) + ' を ' + sh + ' ビット左へずらした値を入れ、' +
-        bits + ' ビット幅の残りは全部 0 にする。',
+      opShort(d) + ' に ' + immText(s) + ' を左へ ' + sh + ' ビットシフトした値を代入し、' +
+        bits + ' ビット幅の残りはすべて 0 にします。',
       'Set ' + opShort(d) + ' to ' + immText(s) + ' shifted left by ' + sh +
         ' bits, zeroing the remaining bits of its ' + bits + '-bit width.');
     o.detail.push(J(
       '16 ビットの即値を ' + sh + ' ビット目から置き、' + bits + ' ビット幅の値にします。' +
-        '大きな定数は、後続の movk で別の 16 ビット部分を足して組み立てます。',
+        '大きな定数は、後続の movk で別の 16 ビット部分を差し替えて組み立てます。',
       'Place the 16-bit immediate at bit ' + sh + ' in the ' + bits + '-bit result; later movk instructions can fill other 16-bit fields.'));
   }
   o.terms = ['immediate', 'register'];
@@ -554,7 +553,7 @@ HANDLERS.movk = (o, ops) => {
   o.title = J('定数を 16 ビットだけ差し替える', 'Move keeping other bits');
   o.pseudo = opShort(d) + '[' + (sh + 15) + ':' + sh + '] = ' + immShort(s);
   o.summary = J(
-    opShort(d) + ' の ' + sh + ' ビット目から 16 ビット分だけを ' + immText(s) + ' に書き換える。他のビットはそのまま。',
+    opShort(d) + ' の ' + sh + ' ビット目からの 16 ビットだけを ' + immText(s) + ' に書き換えます。他のビットは保持します。',
     'Replace 16 bits of ' + opShort(d) + ' starting at bit ' + sh + ' with ' + immText(s) + '; the rest is kept.');
   o.detail.push(J(
     '大きな定数（アドレスなど）を movz → movk → movk … と 16 ビットずつ組み立てている途中です。' +
@@ -575,13 +574,13 @@ HANDLERS.movn = (o, ops) => {
   if (sh == null) {
     o.pseudo = opShort(d) + ' = ~' + opShort(s);
     o.summary = J(
-      immText(s) + ' の 0 と 1 をすべてひっくり返した値を ' + opShort(d) + ' に入れる。−1 などの負の数を作るのに使います。',
+      immText(s) + ' の全ビットを反転した値を ' + opShort(d) + ' に入れます。−1 などの負の値を作る際によく使います。',
       'Put the bitwise inverse of ' + immText(s) + ' into ' + opShort(d) + ' — how small negative constants are made.');
   } else {
     o.pseudo = opShort(d) + ' = ~(' + opShort(s) + ') & ' + moveWideMask(bits);
     o.summary = J(
-      immText(s) + ' を ' + sh + ' ビット左へずらした値を ' + bits + ' ビット幅で反転して ' +
-        opShort(d) + ' に入れる。−1 などの負の数を作るのに使います。',
+      immText(s) + ' を ' + sh + ' ビット左へシフトした値を ' + bits + ' ビット幅で反転し、' +
+        opShort(d) + ' に入れます。−1 などの負の値を作る際によく使います。',
       'Put the bitwise inverse of ' + immText(s) + ' shifted left by ' + sh + ' bits into ' +
         opShort(d) + ', limited to ' + bits + ' bits — how small negative constants are made.');
     o.detail.push(J(
@@ -596,7 +595,7 @@ HANDLERS.mvn = (o, ops) => {
   o.title = J('ビット反転', 'Bitwise NOT');
   o.pseudo = opShort(d) + ' = ~' + opShort(s);
   o.summary = J(
-    opShort(s) + ' の 0 と 1 をすべて入れ替えて ' + opShort(d) + ' に入れる。',
+    opShort(s) + ' の全ビット（0 と 1）を反転して ' + opShort(d) + ' に格納します。',
     'Flip every bit of ' + opShort(s) + ' into ' + opShort(d) + '.');
   o.terms = ['bitwise'];
 };
@@ -609,7 +608,7 @@ HANDLERS.add = (o, ops, base, addr, c) => {
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' + ' + opShort(m);
   o.summary = J(
     opShort(n) + ' に ' + (m && m.k === 'imm' ? immText(m) : opShort(m)) + (m && m.shift ? shiftText(m.shift) : '') +
-      ' を足して ' + opShort(d) + ' に入れる。',
+      ' を加算して ' + opShort(d) + ' に格納します。',
     'Add ' + opShort(m) + ' to ' + opShort(n) + ', result in ' + opShort(d) + '.');
   o.terms = ['register'];
   if (n && n.cls === 'sp' && d && d.cls === 'gp' && d.num === 29) {
@@ -647,7 +646,7 @@ HANDLERS.add = (o, ops, base, addr, c) => {
       o.relocation = reloc;
       o.pseudo = opShort(d) + ' = &' + sym;
       o.summary = J(
-        '1 行上の adrp と組で、「' + sym + '」のアドレスを ' + opShort(d) + ' に入れる（リンク時の再配置により解決）。',
+        '1 行上の adrp と組み合わせて、「' + sym + '」のアドレスを ' + opShort(d) + ' に格納します（リンク時の再配置で解決されます）。',
         'Together with the adrp above, put the relocated address of ' + sym + ' into ' + opShort(d) + '.');
       o.detail.push(J(
         '1 行上の adrp と組で、再配置先「' + sym + '」のアドレスを作っています。未リンクのオブジェクトファイル（.o）のため、リンク時に実アドレスへ解決されます。',
@@ -658,10 +657,10 @@ HANDLERS.add = (o, ops, base, addr, c) => {
       o.unresolvedRelocation = true;
       o.pseudo = opShort(d) + ' = &<reloc>';
       o.summary = J(
-        '1 行上の adrp と組で、リンク時の再配置で決まるアドレスを ' + opShort(d) + ' に入れる（未リンクの .o オブジェクト）。',
+        '1 行上の adrp と組み合わせて、リンク時の再配置で確定するアドレスを ' + opShort(d) + ' に格納します（未リンクの .o オブジェクト）。',
         'Together with the adrp above, put a linker-relocated address into ' + opShort(d) + ' (unresolved .o object).');
       o.detail.push(J(
-        '未リンクのオブジェクトファイル（.o）では adrp の 0 番地は仮の値であり、0 番地の関数を指しているわけではありません。',
+        '未リンクのオブジェクトファイル（.o）では adrp の 0 アドレスは仮の値であり、0 アドレスの関数を指しているわけではありません。',
         'In a relocatable object file (.o), adrp page 0 is a placeholder, not a function at address 0.'));
       o.terms.push('adrp');
     } else if (page != null && immOff != null) {
@@ -683,7 +682,7 @@ HANDLERS.sub = (o, ops) => {
   o.title = J('引き算', 'Subtract');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' − ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' から ' + (m && m.k === 'imm' ? immText(m) : opShort(m)) + ' を引いて ' + opShort(d) + ' に入れる。',
+    opShort(n) + ' から ' + (m && m.k === 'imm' ? immText(m) : opShort(m)) + ' を減算して ' + opShort(d) + ' に格納します。',
     'Subtract ' + opShort(m) + ' from ' + opShort(n) + ', result in ' + opShort(d) + '.');
   o.terms = ['register'];
   if (d && n && d.cls === 'sp' && n.cls === 'sp' && m && m.k === 'imm') {
@@ -691,7 +690,7 @@ HANDLERS.sub = (o, ops) => {
     if (shifted != null) {
     o.title = J('スタックの場所を確保する', 'Reserve stack space');
     o.summary = J(
-      'スタックポインタを ' + shifted.toString(10) + ' バイト下げて、その分の作業スペースを確保する。',
+      'スタックポインタを ' + shifted.toString(10) + ' バイト下げて、その分の作業領域を確保します。',
       'Lower the stack pointer by ' + shifted.toString(10) + ' bytes to make room for local variables.');
     o.detail.push(J(
       'スタックはアドレスが小さい方へ伸びるので、「引く」＝「場所を取る」です。' +
@@ -712,7 +711,7 @@ HANDLERS.neg = (o, ops) => {
   o.title = J('符号を反転', 'Negate');
   o.pseudo = opShort(d) + ' = −' + opShort(s);
   o.summary = J(
-    opShort(s) + ' のプラスマイナスを反転して ' + opShort(d) + ' に入れる。',
+    opShort(s) + ' の符号を反転して ' + opShort(d) + ' に格納します。',
     'Flip the sign of ' + opShort(s) + ' into ' + opShort(d) + '.');
   o.terms = ['twoscomplement'];
 };
@@ -723,7 +722,7 @@ HANDLERS.sdiv = (o, ops) => {
   o.title = J('割り算（符号あり）', 'Signed divide');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' ÷ ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' を ' + opShort(m) + ' で割った商（小数は切り捨て）を ' + opShort(d) + ' に入れる。マイナスも扱えます。',
+    opShort(n) + ' を ' + opShort(m) + ' で割った商（0 方向へ切り捨て）を ' + opShort(d) + ' に入れます。負の数も扱えます。',
     'Divide ' + opShort(n) + ' by ' + opShort(m) + ' (truncating), signed.');
   o.detail.push(J('0 で割っても例外にはならず、結果は 0 になります。', 'Dividing by zero yields 0 rather than trapping.'));
 };
@@ -732,7 +731,7 @@ HANDLERS.udiv = (o, ops) => {
   const [d, n, m] = ops;
   o.title = J('割り算（符号なし）', 'Unsigned divide');
   o.summary = J(
-    opShort(n) + ' を ' + opShort(m) + ' で割った商（小数は切り捨て）を ' + opShort(d) + ' に入れる。マイナスは扱いません（全部プラスとして計算）。',
+    opShort(n) + ' を ' + opShort(m) + ' で割った商（小数点以下切り捨て）を ' + opShort(d) + ' に格納します。符号なしとして計算します。',
     'Divide ' + opShort(n) + ' by ' + opShort(m) + ' (truncating), unsigned.');
 };
 
@@ -741,7 +740,7 @@ HANDLERS.madd = (o, ops) => {
   o.title = J('掛けて足す', 'Multiply-add');
   o.pseudo = opShort(d) + ' = ' + opShort(a) + ' + ' + opShort(n) + ' × ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' × ' + opShort(m) + ' を計算し、それに ' + opShort(a) + ' を足して ' + opShort(d) + ' に入れる。',
+    opShort(n) + ' × ' + opShort(m) + ' に ' + opShort(a) + ' を加算して ' + opShort(d) + ' に格納します。',
     'Multiply then add, all in one instruction.');
   o.detail.push(J('配列の添字計算（base + index × サイズ）でよく出てきます。', 'Common in array index arithmetic.'));
 };
@@ -750,7 +749,7 @@ HANDLERS.msub = (o, ops) => {
   o.title = J('掛けて引く', 'Multiply-subtract');
   o.pseudo = opShort(d) + ' = ' + opShort(a) + ' − ' + opShort(n) + ' × ' + opShort(m);
   o.summary = J(
-    opShort(a) + ' から ' + opShort(n) + ' × ' + opShort(m) + ' を引いて ' + opShort(d) + ' に入れる。',
+    opShort(a) + ' から ' + opShort(n) + ' × ' + opShort(m) + ' を減算して ' + opShort(d) + ' に格納します。',
     'Multiply then subtract.');
   o.detail.push(J('割り算のあとに「余り」を求める形（a − (a÷b)×b）でよく出ます。', 'Often computes a remainder after a division.'));
 };
@@ -769,7 +768,7 @@ function longMultiply(signed) {
       o.pseudo = opShort(d) + ' = ' + operation + '(' + opShort(n) + ', ' + opShort(m) + ')';
       o.summary = J(
         opShort(n) + ' と ' + opShort(m) + ' の対応するレーンを' + (signed ? '符号付き' : '符号なし') +
-          'として広いレーンへ拡張してから、レーンごとに掛ける。',
+          'として広いレーンへ拡張し、レーンごとに乗算します。',
         (signed ? 'Sign-extend' : 'Zero-extend') + ' corresponding lanes of ' +
           opShort(n) + ' and ' + opShort(m) + ', then multiply lane by lane into ' + opShort(d) + '.');
       o.detail.push(J(
@@ -785,7 +784,7 @@ function longMultiply(signed) {
       ' × ' + (signed ? '(signed)' : '(unsigned)') + opShort(m);
     o.summary = J(
       '32 ビットの ' + opShort(n) + ' と ' + opShort(m) + ' を' + (signed ? '符号付き' : '符号なし') +
-        'として掛け、あふれないように 64 ビットの ' + opShort(d) + ' に入れる。',
+        'として乗算し、オーバーフローしないよう 64 ビットの ' + opShort(d) + ' に格納します。',
       (signed ? 'Sign-extend' : 'Zero-extend') + ' the 32-bit operands, multiply them, and write the 64-bit result to ' + opShort(d) + '.');
     o.detail.push(J(
       (signed ? 'マイナスの値は符号を保ったまま' : '値は 0 を上位に補って') + '64 ビットに広げてから掛けます。',
@@ -803,7 +802,7 @@ HANDLERS.and = (o, ops) => {
   o.title = J('ビットの AND', 'Bitwise AND');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' & ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' と ' + opShort(m) + ' の両方で 1 のビットだけを残して ' + opShort(d) + ' に入れる。',
+    opShort(n) + ' と ' + opShort(m) + ' の両方で 1 のビットだけを残し、' + opShort(d) + ' に格納します。',
     'Keep only the bits set in both, into ' + opShort(d) + '.');
   if (m && m.k === 'imm') {
     o.detail.push(J(
@@ -820,7 +819,7 @@ HANDLERS.orr = (o, ops) => {
     o.title = J('0 を入れる', 'Set to 0');
     o.pseudo = opShort(d) + ' = 0';
     o.summary = J(
-      opShort(d) + ' に 0 を入れる（ゼロレジスタどうしの OR は常に 0）。',
+      opShort(d) + ' に 0 を代入します（ゼロレジスタ同士の OR は常に 0）。',
       'Set ' + opShort(d) + ' to 0 (OR of zero registers is always 0).');
     o.terms = ['register'];
     return;
@@ -828,7 +827,7 @@ HANDLERS.orr = (o, ops) => {
   o.title = J('ビットの OR', 'Bitwise OR');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' | ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' と ' + opShort(m) + ' のどちらかで 1 のビットを 1 にして ' + opShort(d) + ' に入れる。',
+    opShort(n) + ' と ' + opShort(m) + ' の少なくとも一方で 1 のビットを 1 にし、' + opShort(d) + ' に格納します。',
     'Set the bits present in either operand.');
   o.detail.push(J('「フラグを立てる」ときの定番です。', 'The usual way to turn flag bits on.'));
   o.terms = ['bitwise'];
@@ -839,7 +838,7 @@ HANDLERS.eor = (o, ops) => {
   o.title = J('ビットの XOR', 'Bitwise XOR');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' ^ ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' と ' + opShort(m) + ' で「片方だけ 1」のビットを 1 にして ' + opShort(d) + ' に入れる。',
+    opShort(n) + ' と ' + opShort(m) + ' で片方だけ 1 のビットを 1 にし、' + opShort(d) + ' に格納します。',
     'Set the bits that differ between the two.');
   if (n && m && n.text === m.text) {
     o.detail.push(J(
@@ -855,7 +854,7 @@ HANDLERS.bic = (o, ops) => {
   o.title = J('ビットを落とす', 'Bit clear');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' & ~' + opShort(m);
   o.summary = J(
-    opShort(m) + ' で 1 になっているビットを ' + opShort(n) + ' から消して ' + opShort(d) + ' に入れる。',
+    opShort(m) + ' で 1 のビットを ' + opShort(n) + ' からクリアし、' + opShort(d) + ' に格納します。',
     'Clear the bits of ' + opShort(n) + ' that are set in ' + opShort(m) + '.');
   o.terms = ['bitwise'];
 };
@@ -863,13 +862,13 @@ HANDLERS.orn = (o, ops) => {
   const [d, n, m] = ops;
   o.title = J('反転して OR', 'OR NOT');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' | ~' + opShort(m);
-  o.summary = J(opShort(m) + ' を反転してから ' + opShort(n) + ' と OR する。', 'OR with the inverse.');
+  o.summary = J(opShort(m) + ' をビット反転してから ' + opShort(n) + ' と OR 演算します。', 'OR with the inverse.');
 };
 HANDLERS.eon = (o, ops) => {
   const [d, n, m] = ops;
   o.title = J('反転して XOR', 'XOR NOT');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' ^ ~' + opShort(m);
-  o.summary = J(opShort(m) + ' を反転してから XOR する。', 'XOR with the inverse.');
+  o.summary = J(opShort(m) + ' をビット反転してから XOR 演算します。', 'XOR with the inverse.');
 };
 
 function shifter(titleJa, titleEn, verbJa, verbEn, symbol, note) {
@@ -880,7 +879,7 @@ function shifter(titleJa, titleEn, verbJa, verbEn, symbol, note) {
     const amount = m && m.k === 'imm' ? (m.value == null ? null : m.value) : null;
     const howMany = amount != null ? amount.toString(10) + ' ビット' : opShort(m) + ' ビット';
     o.summary = J(
-      opShort(n) + ' のビット全体を ' + howMany + verbJa + '、結果を ' + opShort(d) + ' に入れる。',
+      opShort(n) + ' のビット全体を ' + howMany + verbJa + '、結果を ' + opShort(d) + ' に格納します。',
       verbEn + ' ' + opShort(n) + ' by ' + opShort(m) + ' into ' + opShort(d) + '.');
     if (amount != null && amount > 0n && amount < 64n && note) o.detail.push(note(amount));
     o.terms = ['bitwise', 'shift'];
@@ -892,12 +891,11 @@ HANDLERS.lsl = shifter('ビットを左へずらす', 'Shift left', '左へず�
   '掛け算より速いので、コンパイラは「× 2」「× 8」をこの形に置き換えます。',
   'Shifting left by ' + n + ' multiplies by ' + (2n ** n) + ' — cheaper than a multiply, so the compiler prefers it.'));
 HANDLERS.lsr = shifter('ビットを右へずらす', 'Shift right', '右へずらして', 'Shift right', '>>', (n) => J(
-  '右に ' + n + ' ビットずらすのは、2 の ' + n + ' 乗（' + (2n ** n).toString(10) + '）で割るのと同じです（余りは切り捨て）。' +
-  '空いた上位ビットには 0 が入ります。',
+  '右に ' + n + ' ビットずらすのは、符号なし整数の場合、2 の ' + n + ' 乗（' + (2n ** n).toString(10) + '）で割るのと同じです（余りは切り捨て）。' +
+  '空いた上位ビットには 0 が入ります。負の符号付き整数にはそのまま使えません。',
   'Shifting right by ' + n + ' divides by ' + (2n ** n) + ', discarding the remainder; zeros fill in at the top.'));
 HANDLERS.asr = shifter('ビットを右へずらす（符号を保つ）', 'Arithmetic shift right', '符号を保ったまま右へずらして', 'Arithmetic-shift right', '>>', () => J(
-  '空いた上位ビットに、元の符号ビット（一番上のビット）と同じ値を詰めます。' +
-  'こうするとマイナスの数もマイナスのまま割り算できます。',
+  '空いた上位ビットに、元の符号ビット（最上位ビット）と同じ値を詰めます。負の数は -∞ 方向（床関数）に丸められるため、0 方向へ切り捨てる C 言語の符号付き整数除算とはバイアス補正なしで結果が異なります。',
   'The vacated top bits are filled with the sign bit, so negative values divide correctly.'));
 HANDLERS.ror = shifter('ビットを回転させる', 'Rotate right', '回転させて', 'Rotate', 'ror', () => J(
   '端からこぼれたビットが反対側から戻ってくる「回転」です。値のビットは 1 つも失われません。' +
@@ -911,7 +909,7 @@ HANDLERS.ubfx = (o, ops) => {
   o.title = J('ビットを切り出す', 'Extract bit field');
   o.pseudo = opShort(d) + ' = (' + opShort(n) + ' >> ' + immShort(lsb) + ') & ' + maskText;
   o.summary = J(
-    opShort(n) + ' の ' + immShort(lsb) + ' ビット目から ' + immShort(width) + ' ビット分を抜き出して ' + opShort(d) + ' に入れる。上は 0 で埋める。',
+    opShort(n) + ' の ' + immShort(lsb) + ' ビット目から ' + immShort(width) + ' ビット分を抽出し、' + opShort(d) + ' に格納します。上位ビットは 0 で埋めます。',
     'Take ' + immShort(width) + ' bits starting at bit ' + immShort(lsb) + ' of ' + opShort(n) + ' (zero-extended).');
   o.detail.push(J('1 個の数の中に複数の情報を詰め込んでいるときの取り出しです。', 'Unpacking several fields stored in one word.'));
   o.terms = ['bitfield'];
@@ -923,9 +921,9 @@ HANDLERS.sbfx = (o, ops) => {
   o.title = J('ビットを切り出す（符号つき）', 'Extract signed bit field');
   o.pseudo = opShort(d) + ' = sign_extend((' + opShort(n) + ' >> ' + immShort(lsb) + ') & ' + maskText + ', ' + immShort(width) + ')';
   o.summary = J(
-    opShort(n) + ' の ' + immShort(lsb) + ' ビット目から ' + immShort(width) + ' ビット分を抜き出して ' + opShort(d) + ' に入れる。上は符号ビットで埋める（符号拡張）。',
+    opShort(n) + ' の ' + immShort(lsb) + ' ビット目から ' + immShort(width) + ' ビット分を抽出し、' + opShort(d) + ' に格納します。上位ビットは符号ビットで埋めます（符号拡張）。',
     'Take ' + immShort(width) + ' signed bits starting at bit ' + immShort(lsb) + ' of ' + opShort(n) + ' (sign-extended).');
-  o.detail.push(J('1 個の数の中に詰め込まれた符号つきフィールドを取り出します。', 'Unpacking a signed bit field stored in one word.'));
+  o.detail.push(J('1 個の数の中に詰め込まれた符号付きフィールドを取り出します。', 'Unpacking a signed bit field stored in one word.'));
   o.terms = ['bitfield'];
 };
 HANDLERS.ubfiz = (o, ops) => {
@@ -933,7 +931,7 @@ HANDLERS.ubfiz = (o, ops) => {
   o.title = J('切り出して左に置く', 'Insert bit field');
   o.pseudo = opShort(d) + ' = (' + opShort(n) + ' & mask) << ' + immShort(lsb);
   o.summary = J(
-    opShort(n) + ' の下 ' + immShort(width) + ' ビットを取り、' + immShort(lsb) + ' ビット目の位置に置いて ' + opShort(d) + ' に入れる。',
+    opShort(n) + ' の下位 ' + immShort(width) + ' ビットを取り出し、' + immShort(lsb) + ' ビット目の位置に配置して ' + opShort(d) + ' に格納します。',
     'Take the low bits and place them at bit ' + immShort(lsb) + '.');
   o.terms = ['bitfield'];
 };
@@ -957,10 +955,10 @@ HANDLERS.sbfiz = (o, ops) => {
   const destBits = bitfieldRange(inserted);
   const sourceBits = bitfieldRange(source);
   const bits = d && d.bits ? d.bits : '?';
-  o.title = J('符号つきビットフィールドを左に置く', 'Signed bitfield insert in zeros');
+  o.title = J('符号付きビットフィールドを左に置く', 'Signed bitfield insert in zeros');
   o.pseudo = opShort(d) + ' = sign_extend(' + opShort(n) + '[' + sourceBits + '], ' + bits + ') << ' + immShort(lsb);
   o.summary = J(
-    opShort(n) + ' の下 ' + immShort(width) + ' ビット（' + sourceBits + '）を取り、最上位ビットの符号を広げて ' + opShort(d) + ' の ' + destBits + ' に置く。下は 0、上は符号ビットで埋める。',
+    opShort(n) + ' の下位 ' + immShort(width) + ' ビット（' + sourceBits + '）を取り出し、最上位ビットの符号を拡張して ' + opShort(d) + ' の ' + destBits + ' に配置します。下位は 0、上位は符号ビットで埋めます。',
     'Take ' + immShort(width) + ' low bits (' + sourceBits + ') of ' + opShort(n) + ', sign-extend their top bit, and place them in ' + opShort(d) + ' at bits ' + destBits + '. Lower bits are zero; upper bits copy the sign bit.');
   o.detail.push(J(
     'UBFIZ と違い、フィールドの一番上のビットを符号として使います。幅が ' + bits + ' ビットのレジスタ全体に符号が広がります。',
@@ -972,7 +970,7 @@ HANDLERS.bfi = (o, ops) => {
   o.title = J('ビットを差し込む', 'Bit field insert');
   o.pseudo = opShort(d) + '[' + immShort(lsb) + '…] = ' + opShort(n);
   o.summary = J(
-    opShort(n) + ' の下 ' + immShort(width) + ' ビットを、' + opShort(d) + ' の ' + immShort(lsb) + ' ビット目に埋め込む。他はそのまま。',
+    opShort(n) + ' の下位 ' + immShort(width) + ' ビットを、' + opShort(d) + ' の ' + immShort(lsb) + ' ビット目に埋め込みます。他のビットは保持します。',
     'Insert bits of ' + opShort(n) + ' into ' + opShort(d) + ' without touching the rest.');
   o.terms = ['bitfield'];
 };
@@ -987,7 +985,7 @@ HANDLERS.bfxil = (o, ops) => {
   o.title = J('ビットを切り出して下位へ入れる', 'Bitfield extract and insert at low end');
   o.pseudo = opShort(d) + '[' + destinationBits + '] = ' + opShort(n) + '[' + sourceBits + ']';
   o.summary = J(
-    opShort(n) + ' の ' + immShort(lsb) + ' ビット目から ' + immShort(width) + ' ビット（' + sourceBits + '）を抜き出し、' + opShort(d) + ' の下位 ' + immShort(width) + ' ビット（' + destinationBits + '）に入れる。それより上のビットはそのまま。',
+    opShort(n) + ' の ' + immShort(lsb) + ' ビット目から ' + immShort(width) + ' ビット（' + sourceBits + '）を抽出し、' + opShort(d) + ' の下位 ' + immShort(width) + ' ビット（' + destinationBits + '）に格納します。それより上位のビットは保持します。',
     'Extract ' + immShort(width) + ' bits (' + sourceBits + ') from ' + opShort(n) + ' and insert them into the low bits (' + destinationBits + ') of ' + opShort(d) + '; higher destination bits stay unchanged.');
   o.detail.push(J(
     'BFI はソースの下位ビットを宛先の指定位置へ入れますが、BFXIL はソースの指定位置から読み、宛先の 0 ビット目から入れます。',
@@ -1000,7 +998,7 @@ HANDLERS.extr = (o, ops) => {
   o.title = J('2 つをつないで切り出す', 'Extract from pair');
   o.pseudo = opShort(d) + ' = concat(' + opShort(n) + ', ' + opShort(m) + ') >> ' + immShort(lsb);
   o.summary = J(
-    opShort(n) + ' と ' + opShort(m) + ' を横に並べた長いビット列から、' + immShort(lsb) + ' ビット目以降を切り出す。',
+    opShort(n) + ' と ' + opShort(m) + ' を連結したビット列から、' + immShort(lsb) + ' ビット目以降を切り出します。',
     'Concatenate the two registers and take a window out of the middle.');
 };
 
@@ -1009,7 +1007,7 @@ HANDLERS.rev = (o, ops) => {
   o.title = J('バイトの順番を逆に', 'Reverse bytes');
   o.pseudo = opShort(d) + ' = byteswap(' + opShort(s) + ')';
   o.summary = J(
-    opShort(s) + ' のバイトの並びを前後ひっくり返して ' + opShort(d) + ' に入れる。',
+    opShort(s) + ' のバイト順を逆転して ' + opShort(d) + ' に格納します。',
     'Reverse the byte order of ' + opShort(s) + '.');
   o.detail.push(J(
     'ネットワークのデータは「大きい桁が先」（ビッグエンディアン）、ARM は「小さい桁が先」（リトルエンディアン）なので、変換にこれを使います。',
@@ -1027,7 +1025,7 @@ function reverseBytesWithin(elementBits) {
         'Reverse bytes within ' + elementBits + '-bit vector lanes');
       o.pseudo = opShort(d) + ' = vector_byteswap' + elementBits + '(' + opShort(s) + ')';
       o.summary = J(
-        opShort(s) + ' の各 ' + elementBits + ' ビットレーンの中だけバイト順を逆にして ' + opShort(d) + ' に入れる。',
+        opShort(s) + ' の各 ' + elementBits + ' ビットレーン内でバイト順を逆転して ' + opShort(d) + ' に格納します。',
         'Reverse bytes within each ' + elementBits + '-bit lane of ' + opShort(s) + ', writing the result to ' + opShort(d) + '.');
       o.detail.push(J(
         'ベクタレジスタのレーン同士を入れ替えるのではなく、各レーンの中のバイトだけを入れ替えます。',
@@ -1041,10 +1039,10 @@ function reverseBytesWithin(elementBits) {
     o.pseudo = opShort(d) + ' = byteswap' + elementBits + '(' + opShort(s) + ')';
     o.summary = J(
       opShort(s) + ' の各 ' + elementBits + ' ビット' + (elementBits === 16 ? '半ワード' : 'ワード') +
-        'の中だけバイト順を逆にして ' + opShort(d) + ' に入れる。',
+        '内でバイト順を逆転して ' + opShort(d) + ' に格納します。',
       'Reverse bytes within each ' + elementBits + '-bit ' + elementName + ' of ' + opShort(s) + ', writing the result to ' + opShort(d) + '.');
     o.detail.push(J(
-      'レジスタ全体をひっくり返すのではなく、' + elementBits + ' ビット単位ごとにその中のバイトだけを入れ替えます。',
+      'レジスタ全体を反転するのではなく、' + elementBits + ' ビット単位ごとにその内部のバイト順だけを入れ替えます。',
       'Split the register into ' + elementBits + '-bit ' + elementName + 's and swap bytes only within each one.'));
     o.terms = ['endian'];
   };
@@ -1057,7 +1055,7 @@ HANDLERS.clz = (o, ops) => {
   o.title = J('先頭に並ぶ 0 を数える', 'Count leading zeros');
   o.pseudo = opShort(d) + ' = clz(' + opShort(s) + ')';
   o.summary = J(
-    opShort(s) + ' を 2 進数で書いたとき、頭にいくつ 0 が続くかを数えて ' + opShort(d) + ' に入れる。',
+    opShort(s) + ' の 2 進表現で先頭から連続する 0 の個数を数え、' + opShort(d) + ' に格納します。',
     'Count the zero bits before the first 1.');
   o.detail.push(J('「この数は何桁必要か」を高速に求めるのに使われます。', 'A fast way to ask how many bits a value needs.'));
 };
@@ -1065,7 +1063,7 @@ HANDLERS.rbit = (o, ops) => {
   const [d, s] = ops;
   o.title = J('ビットの並びを逆に', 'Reverse bits');
   o.pseudo = opShort(d) + ' = bitreverse(' + opShort(s) + ')';
-  o.summary = J(opShort(s) + ' のビットを前後ひっくり返して ' + opShort(d) + ' に入れる。', 'Reverse the bit order.');
+  o.summary = J(opShort(s) + ' のビット順を完全に逆転して ' + opShort(d) + ' に格納します。', 'Reverse the bit order.');
 };
 
 function extend(bytes, signed) {
@@ -1074,9 +1072,9 @@ function extend(bytes, signed) {
     o.title = signed ? J('符号を伸ばして拡張', 'Sign extend') : J('0 を詰めて拡張', 'Zero extend');
     o.pseudo = opShort(d) + ' = ' + (signed ? '(signed)' : '(unsigned)') + opShort(s);
     o.summary = signed
-      ? J(opShort(s) + ' の下 ' + bytes * 8 + ' ビットを取り出し、マイナスならマイナスのまま大きい幅にして ' + opShort(d) + ' に入れる。',
+      ? J(opShort(s) + ' の下位 ' + bytes * 8 + ' ビットを取り出し、符号を保持したまま拡張して ' + opShort(d) + ' に格納します。',
           'Take the low ' + bytes * 8 + ' bits and widen them, keeping the sign.')
-      : J(opShort(s) + ' の下 ' + bytes * 8 + ' ビットを取り出し、上を 0 で埋めて ' + opShort(d) + ' に入れる。',
+      : J(opShort(s) + ' の下位 ' + bytes * 8 + ' ビットを取り出し、上位を 0 で埋めて ' + opShort(d) + ' に格納します。',
           'Take the low ' + bytes * 8 + ' bits and zero the rest.');
     o.detail.push(J(
       'C 言語で char や short を int に代入したときに、コンパイラがここを入れます。',
@@ -1097,7 +1095,7 @@ HANDLERS.cmp = (o, ops) => {
   o.title = J('比べる', 'Compare');
   o.pseudo = 'flags = ' + opShort(n) + ' − ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' と ' + (m && m.k === 'imm' ? immText(m) : opShort(m)) + ' を比べる。結果はレジスタには残らず、フラグにだけ残る。',
+    opShort(n) + ' と ' + (m && m.k === 'imm' ? immText(m) : opShort(m)) + ' を比較します。結果はレジスタには残らず、フラグのみ更新されます。',
     'Compare ' + opShort(n) + ' with ' + opShort(m) + '. The result only updates the flags.');
   o.detail.push(J(
     '実際には引き算をして、答えは捨て、「0 だったか」「マイナスだったか」だけを覚えます。' +
@@ -1110,7 +1108,7 @@ HANDLERS.cmn = (o, ops) => {
   o.title = J('足した結果で比べる', 'Compare negative');
   o.pseudo = 'flags = ' + opShort(n) + ' + ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' に ' + opShort(m) + ' を足した結果でフラグを立てる。「−N と比べる」ときに使われます。',
+    opShort(n) + ' に ' + opShort(m) + ' を足した結果でフラグを更新します。「−N との比較」によく使われます。',
     'Adds instead of subtracting; used to compare against a negative number.');
   o.terms = ['flags'];
 };
@@ -1119,7 +1117,7 @@ HANDLERS.tst = (o, ops) => {
   o.title = J('ビットが立っているか調べる', 'Test bits');
   o.pseudo = 'flags = ' + opShort(n) + ' & ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' の中で ' + opShort(m) + ' が示すビットが 1 かどうかを調べる。結果はフラグにだけ残る。',
+    opShort(n) + ' と ' + opShort(m) + ' のビット論理積（AND）を取り、一致するビットがあるか（マスクテスト）を調べます。結果はフラグのみに反映されます（単一ビットに限りません）。',
     'AND the two and keep only the flags — “is this bit set?”.');
   o.detail.push(J(
     '直後が b.eq なら「そのビットが 0 だったら飛ぶ」、b.ne なら「1 だったら飛ぶ」です。',
@@ -1132,8 +1130,8 @@ HANDLERS.ccmp = (o, ops) => {
   o.title = J('条件つきで比べる', 'Conditional compare');
   o.pseudo = 'if (' + (cond ? cond.text : '?') + ') flags = ' + opShort(n) + ' − ' + opShort(m) + ' else flags = ' + immShort(nzcv);
   o.summary = J(
-    '前の比較が「' + (ci ? ci.ja : '条件を満たしたとき') + '」に当てはまる場合だけ、' +
-      opShort(n) + ' と ' + opShort(m) + ' をもう一度比べる。当てはまらなければフラグを ' + immShort(nzcv) + ' に決め打ちする。',
+    '直前の比較が「' + (ci ? ci.ja : '条件を満たしたとき') + '」に当てはまる場合のみ、' +
+      opShort(n) + ' と ' + opShort(m) + ' を比較します。当てはまらない場合はフラグを ' + immShort(nzcv) + ' に固定設定します。',
     'Compare again only if the previous condition held; otherwise force the flags to ' + immShort(nzcv) + '.');
   o.detail.push(J(
     'C 言語の && や || を、分岐を増やさずに 1 本にまとめた形です（if (a == 1 && b == 2) など）。',
@@ -1146,8 +1144,8 @@ HANDLERS.ccmn = (o, ops) => {
   o.title = J('条件つきで足して比べる', 'Conditional compare negative');
   o.pseudo = 'if (' + (cond ? cond.text : '?') + ') flags = ' + opShort(n) + ' + ' + opShort(m) + ' else flags = ' + immShort(nzcv);
   o.summary = J(
-    '前の比較が「' + (ci ? ci.ja : '条件を満たしたとき') + '」に当てはまる場合だけ、' +
-      opShort(n) + ' と ' + opShort(m) + ' を足してフラグを更新する。当てはまらなければフラグを ' + immShort(nzcv) + ' に決め打ちする。',
+    '直前の比較が「' + (ci ? ci.ja : '条件を満たしたとき') + '」に当てはまる場合のみ、' +
+      opShort(n) + ' と ' + opShort(m) + ' を加算してフラグを更新します。当てはまらない場合はフラグを ' + immShort(nzcv) + ' に固定設定します。',
     'Add ' + opShort(n) + ' and ' + opShort(m) + ' and update the flags only if the previous condition held; otherwise force the flags to ' + immShort(nzcv) + '.');
   o.detail.push(J(
     'C 言語の && や || を、分岐を増やさずに 1 本にまとめた形です（if (a == 1 && b == 2) など）。',
@@ -1163,7 +1161,7 @@ HANDLERS.csel = (o, ops) => {
   o.title = J('条件で選ぶ', 'Conditional select');
   o.pseudo = opShort(d) + ' = ' + (cond ? cond.text : '?') + ' ? ' + opShort(n) + ' : ' + opShort(m);
   o.summary = J(
-    '直前の比較が「' + (ci ? ci.ja : cond && cond.text) + '」なら ' + opShort(n) + '、そうでなければ ' + opShort(m) + ' を ' + opShort(d) + ' に入れる。',
+    '直前の比較が「' + (ci ? ci.ja : cond && cond.text) + '」なら ' + opShort(n) + '、そうでなければ ' + opShort(m) + ' を ' + opShort(d) + ' に格納します。',
     'Put ' + opShort(n) + ' in ' + opShort(d) + ' if ' + (ci ? ci.en : '') + ', otherwise ' + opShort(m) + '.');
   o.detail.push(J(
     'C 言語の三項演算子 a = cond ? b : c と同じです。分岐しないので速く、条件によって実行時間が変わらないため暗号処理でも好まれます。',
@@ -1176,7 +1174,7 @@ HANDLERS.csinc = (o, ops) => {
   o.title = J('条件で選ぶ（片方は +1）', 'Conditional select increment');
   o.pseudo = opShort(d) + ' = ' + (cond ? cond.text : '?') + ' ? ' + opShort(n) + ' : ' + opShort(m) + ' + 1';
   o.summary = J(
-    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + '、違えば ' + opShort(m) + ' に 1 を足した値を ' + opShort(d) + ' に入れる。',
+    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + '、違えば ' + opShort(m) + ' に 1 を加算した値を ' + opShort(d) + ' に格納します。',
     'Select, adding one to the second choice.');
   o.terms = ['flags'];
 };
@@ -1186,7 +1184,7 @@ HANDLERS.csinv = (o, ops) => {
   o.title = J('条件で選ぶ（片方をビット反転）', 'Conditional select invert');
   o.pseudo = opShort(d) + ' = ' + (cond ? cond.text : '?') + ' ? ' + opShort(n) + ' : ~' + opShort(m);
   o.summary = J(
-    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + '、違えば ' + opShort(m) + ' の全ビットを反転した値を ' + opShort(d) + ' に入れる。',
+    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + '、違えば ' + opShort(m) + ' の全ビットを反転した値を ' + opShort(d) + ' に格納します。',
     'Select ' + opShort(n) + ' if the condition holds; otherwise put the bitwise inverse of ' + opShort(m) + ' in ' + opShort(d) + '.');
   o.terms = ['flags'];
 };
@@ -1196,7 +1194,7 @@ HANDLERS.csneg = (o, ops) => {
   o.title = J('条件で選ぶ（片方を符号反転）', 'Conditional select negate');
   o.pseudo = opShort(d) + ' = ' + (cond ? cond.text : '?') + ' ? ' + opShort(n) + ' : -' + opShort(m);
   o.summary = J(
-    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + '、違えば ' + opShort(m) + ' の符号を反転した値を ' + opShort(d) + ' に入れる。',
+    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + '、違えば ' + opShort(m) + ' の符号を反転した値を ' + opShort(d) + ' に格納します。',
     'Select ' + opShort(n) + ' if the condition holds; otherwise put the arithmetic negation of ' + opShort(m) + ' in ' + opShort(d) + '.');
   o.terms = ['flags'];
 };
@@ -1207,7 +1205,7 @@ HANDLERS.cset = (o, ops) => {
   o.title = J('条件を 0 か 1 にする', 'Set to 0 or 1');
   o.pseudo = opShort(d) + ' = (' + (ci ? ci.expr : cond && cond.text) + ') ? 1 : 0';
   o.summary = J(
-    '直前の比較が「' + (ci ? ci.ja : '') + '」なら ' + opShort(d) + ' に 1、そうでなければ 0 を入れる。',
+    '直前の比較が「' + (ci ? ci.ja : '') + '」なら ' + opShort(d) + ' に 1、そうでなければ 0 を格納します。',
     'Set ' + opShort(d) + ' to 1 when ' + (ci ? ci.en : '') + ', else 0.');
   o.detail.push(J(
     'C 言語で bool result = (a == b); と書いたときの形です。',
@@ -1220,7 +1218,7 @@ HANDLERS.csetm = (o, ops) => {
   o.title = J('条件を 0 か「全ビット 1」にする', 'Set to 0 or all-ones');
   o.pseudo = opShort(d) + ' = (' + (ci ? ci.expr : cond && cond.text) + ') ? -1 : 0';
   o.summary = J(
-    '直前の比較が「' + (ci ? ci.ja : '') + '」なら ' + opShort(d) + ' を全ビット 1（＝ −1）に、そうでなければ 0 にする。',
+    '直前の比較が「' + (ci ? ci.ja : '') + '」なら ' + opShort(d) + ' を全ビット 1（−1）に、そうでなければ 0 にします。',
     'Set ' + opShort(d) + ' to all-ones (−1) when ' + (ci ? ci.en : '') + ', else 0.');
   o.detail.push(J(
     '全ビット 1 は、そのあと AND で使う「マスク」として便利なので、分岐なしで値を選ぶ書き方に使われます。',
@@ -1233,7 +1231,7 @@ HANDLERS.cinc = (o, ops) => {
   o.title = J('条件が合えば +1', 'Conditional increment');
   o.pseudo = opShort(d) + ' = ' + (cond ? cond.text : '?') + ' ? ' + opShort(n) + ' + 1 : ' + opShort(n);
   o.summary = J(
-    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + ' に 1 を足して、違えばそのまま ' + opShort(d) + ' に入れる。',
+    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + ' に 1 を加算し、違えばそのまま ' + opShort(d) + ' に格納します。',
     'Add one only if the condition holds.');
   o.terms = ['flags'];
 };
@@ -1243,7 +1241,7 @@ HANDLERS.cinv = (o, ops) => {
   o.title = J('条件が合えばビット反転', 'Conditional invert');
   o.pseudo = opShort(d) + ' = ' + (cond ? cond.text : '?') + ' ? ~' + opShort(n) + ' : ' + opShort(n);
   o.summary = J(
-    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + ' の全ビットを反転して ' + opShort(d) + ' に入れ、違えばそのまま入れる。',
+    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + ' の全ビットを反転して ' + opShort(d) + ' に格納し、違えばそのまま格納します。',
     'Put the bitwise inverse of ' + opShort(n) + ' in ' + opShort(d) + ' if the condition holds; otherwise put ' + opShort(n) + ' in ' + opShort(d) + '.');
   o.terms = ['flags'];
 };
@@ -1253,7 +1251,7 @@ HANDLERS.cneg = (o, ops) => {
   o.title = J('条件が合えば符号反転', 'Conditional negate');
   o.pseudo = opShort(d) + ' = ' + (cond ? cond.text : '?') + ' ? -' + opShort(n) + ' : ' + opShort(n);
   o.summary = J(
-    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + ' の符号を反転して ' + opShort(d) + ' に入れ、違えばそのまま入れる。',
+    '「' + (ci ? ci.ja : '') + '」なら ' + opShort(n) + ' の符号を反転して ' + opShort(d) + ' に格納し、違えばそのまま格納します。',
     'Put the arithmetic negation of ' + opShort(n) + ' in ' + opShort(d) + ' if the condition holds; otherwise put ' + opShort(n) + ' in ' + opShort(d) + '.');
   o.terms = ['flags'];
 };
@@ -1291,26 +1289,26 @@ function loadStore(isLoad, options = {}) {
       o.terms.push('adrp');
     }
     o.summary = isLoad
-      ? J(where + 'から ' + sizeWord(size) + 'を読み込み、' + opShort(dst) + ' に入れる。',
+      ? J(where + 'から ' + sizeWord(size) + 'を読み込み、' + opShort(dst) + ' に格納します。',
           'Read ' + sizeWord(size) + ' from ' + where + ' into ' + opShort(dst) + '.')
-      : J(opShort(dst) + ' の値（' + sizeWord(size) + '）を、' + where + 'へ書き込む。',
+      : J(opShort(dst) + ' の値（' + sizeWord(size) + '）を ' + where + 'へ書き込みます。',
           'Write ' + sizeWord(size) + ' from ' + opShort(dst) + ' to ' + where + '.');
     if (options.ordering === 'acquire') {
       o.title = J('順序を守って読む', 'Acquire load');
       o.summary += J(
-        ' acquire load なので、この読み込みより後のメモリアクセスをこの命令より前へ並べ替えない。',
+        ' acquire ロードのため、この読み込みより後のメモリアクセスを前へ並べ替えません。',
         ' This acquire load prevents later memory operations from being reordered before this load.');
       o.detail.push(J(
-        'acquire は、合図を読み取った後のメモリアクセスを、この読み込みより先に実行したことにしないためのスレッド間の順序付けです。',
+        'acquire は、合図を読み取った後のメモリアクセスがこの読み込みより先に実行されないよう、スレッド間の順序を保証する仕組みです。',
         'Acquire ordering keeps later memory operations after this load when threads use the value as a synchronization signal.'));
       o.terms.push('thread');
     } else if (options.ordering === 'release') {
       o.title = J('順序を守って書く', 'Release store');
       o.summary += J(
-        ' release store なので、この書き込みより前のメモリアクセスをこの命令より後へ並べ替えない。',
+        ' release ストアのため、この書き込みより前のメモリアクセスを後ろへ並べ替えません。',
         ' This release store prevents earlier memory operations from being reordered after this store.');
       o.detail.push(J(
-        'release は、共有データを書き終えてから合図を書き込むように、先行するメモリアクセスをこの書き込みより後へ動かさないためのスレッド間の順序付けです。',
+        'release は、共有データを書き終えてから合図を書き込むよう、先行するメモリアクセスが後ろへ並べ替えられないようにする順序保証です。',
         'Release ordering keeps earlier memory operations before this store when it publishes a synchronization signal.'));
       o.terms.push('thread');
     }
@@ -1334,7 +1332,7 @@ function loadStore(isLoad, options = {}) {
     }
     if (mem.mode === 'pre' || mem.mode === 'post') {
       o.detail.push(J(
-        'アドレスを計算するついでに ' + mem.base.text + ' 自体も進める書き方です。配列を 1 つずつ舐めるループでよく出ます。',
+        'アドレスを計算すると同時に ' + mem.base.text + ' 自体も更新します。配列を順に走査するループでよく使われます。',
         'The base register is updated as a side effect — typical of a loop walking an array.'));
     }
     o.terms.push('memory', 'address');
@@ -1362,7 +1360,7 @@ HANDLERS.ldrsw = (o, ops, base, addr, c) => {
     o.title = J('近くに置かれた符号付き 32 ビット定数を読む', 'Load signed 32-bit word from a literal pool');
     o.pseudo = opShort(ops[0]) + ' = (int64_t)*(' + cType(4, true) + '*)0x' + at.toString(16).toUpperCase();
     o.summary = J(
-      'この命令の近くに埋め込まれている 32 ビット符号付き値（' + tgt(at, c) + ' の場所）を読み込み、符号拡張して ' + opShort(ops[0]) + ' に入れる。',
+      'この命令の近くに配置された 32 ビット符号付き値（' + tgt(at, c) + ' の位置）を読み込み、符号拡張して ' + opShort(ops[0]) + ' に格納します。',
       'Read the signed 32-bit word at ' + tgt(at, c) + ' and sign-extend it into ' + opShort(ops[0]) + '.');
     o.target = at;
     o.terms = ['literalpool', 'memory'];
@@ -1380,11 +1378,10 @@ HANDLERS.ldr = (o, ops, base, addr, c) => {
     o.title = J('近くに置かれた定数を読む', 'Load from a literal pool');
     o.pseudo = opShort(ops[0]) + ' = *(' + cType(size, false) + '*)0x' + at.toString(16).toUpperCase();
     o.summary = J(
-      'この命令の近くに埋め込まれている値（' + tgt(at, c) + ' の場所）を読み込んで ' + opShort(ops[0]) + ' に入れる。',
+      'この命令の近くに配置された値（' + tgt(at, c) + ' の位置）を読み込み、' + opShort(ops[0]) + ' に格納します。',
       'Read the constant stored at ' + tgt(at, c) + ' into ' + opShort(ops[0]) + '.');
     o.detail.push(J(
-      '命令には大きな数をそのまま書けないので、コンパイラはコードのすぐ近くに数を置いて、こうして読み出します。' +
-      'そこは命令ではなくデータなので、逆アセンブルすると意味不明な行に見えます。',
+      '命令には大きな数を直接埋め込めないため、コンパイラはコードの近くに定数（リテラルプール）を配置し、この命令で読み出します。その領域は命令ではなくデータなので、逆アセンブルすると .byte や無意味な命令列として表示されます。',
       'Large constants cannot fit in an instruction, so they are parked next to the code and loaded from there. ' +
       'That area is data, not code, and looks like nonsense when disassembled.'));
     o.target = at;
@@ -1405,7 +1402,7 @@ HANDLERS.ldr = (o, ops, base, addr, c) => {
       o.relocation = reloc;
       o.pseudo = opShort(ops[0]) + ' = *(' + sym + ')';
       o.summary = J(
-        '1 行上の adrp と組で、「' + sym + '」から値を読み込んで ' + opShort(ops[0]) + ' に入れる（リンク時の再配置により解決）。',
+        '1 行上の adrp と組み合わせて、「' + sym + '」から値を読み込み、' + opShort(ops[0]) + ' に格納します（リンク時の再配置で解決されます）。',
         'Together with the adrp above, load from relocated symbol ' + sym + ' into ' + opShort(ops[0]) + '.');
       o.detail.push(J(
         '1 行上の adrp と組で、再配置先「' + sym + '」のメモリを読み込んでいます。未リンクのオブジェクトファイル（.o）のため、リンク時に実アドレスへ解決されます。',
@@ -1416,10 +1413,10 @@ HANDLERS.ldr = (o, ops, base, addr, c) => {
       o.unresolvedRelocation = true;
       o.pseudo = opShort(ops[0]) + ' = *(<reloc>)';
       o.summary = J(
-        '1 行上の adrp と組で、リンク時の再配置で決まる場所から値を読み込んで ' + opShort(ops[0]) + ' に入れる（未リンクの .o オブジェクト）。',
+        '1 行上の adrp と組み合わせて、リンク時の再配置で確定する場所から値を読み込み、' + opShort(ops[0]) + ' に格納します（未リンクの .o オブジェクト）。',
         'Together with the adrp above, load from a linker-relocated address into ' + opShort(ops[0]) + ' (unresolved .o object).');
       o.detail.push(J(
-        '未リンクのオブジェクトファイル（.o）では adrp の 0 番地は仮の値であり、0 番地の関数を指しているわけではありません。',
+        '未リンクのオブジェクトファイル（.o）では adrp の 0 アドレスは仮の値であり、0 アドレスの関数を指しているわけではありません。',
         'In a relocatable object file (.o), adrp page 0 is a placeholder, not a function at address 0.'));
       o.terms.push('adrp');
     }
@@ -1448,9 +1445,9 @@ function pairLoadStore(isLoad, options = {}) {
       o.terms.push('adrp');
     }
     o.summary = isLoad
-      ? J(where + 'から ' + sizeWord(size) + ' ずつ 2 個読み、' + opShort(a) + ' と ' + opShort(b) + ' に入れる。',
+      ? J(where + 'から ' + sizeWord(size) + ' ずつ 2 個読み込み、' + opShort(a) + ' と ' + opShort(b) + ' に格納します。',
           'Read two values from ' + where + ' into ' + opShort(a) + ' and ' + opShort(b) + '.')
-      : J(opShort(a) + ' と ' + opShort(b) + ' を、' + where + 'から順に 2 個ぶん書き込む。',
+      : J(opShort(a) + ' と ' + opShort(b) + ' を ' + where + 'から順に 2 個分書き込みます。',
           'Write ' + opShort(a) + ' and ' + opShort(b) + ' to ' + where + '.');
     o.detail.push(J(
       '2 本を 1 命令で扱えるので、関数の入口と出口でレジスタを退避／復元するときの定番です。',
@@ -1466,18 +1463,18 @@ function pairLoadStore(isLoad, options = {}) {
     if (onStack && mem.mode === 'pre' && dispVal < 0n && !isLoad) {
       o.title = J('スタックへ積む（push）', 'Push onto the stack');
       o.summary = J(
-        'スタックを ' + (-dispVal).toString(10) + ' バイト広げて、その先頭に ' + opShort(a) + ' と ' + opShort(b) + ' を置く。',
+        'スタックを ' + (-dispVal).toString(10) + ' バイト拡張し、その先頭に ' + opShort(a) + ' と ' + opShort(b) + ' を退避します。',
         'Grow the stack by ' + (-dispVal) + ' bytes and put ' + opShort(a) + ' and ' + opShort(b) + ' there.');
     } else if (onStack && mem.mode === 'post' && dispVal > 0n && isLoad) {
       o.title = J('スタックから降ろす（pop）', 'Pop from the stack');
       o.summary = J(
-        'スタックの先頭から ' + opShort(a) + ' と ' + opShort(b) + ' を取り戻し、スタックを ' + dispVal.toString(10) + ' バイト縮める。',
+        'スタックの先頭から ' + opShort(a) + ' と ' + opShort(b) + ' を復元し、スタックを ' + dispVal.toString(10) + ' バイト縮小します。',
         'Take ' + opShort(a) + ' and ' + opShort(b) + ' back off the stack and shrink it by ' + dispVal + ' bytes.');
     }
     if (isFpLr && !isLoad) {
       o.title = J('関数の入り口（今の場所を保存）', 'Function prologue');
       o.summary = J(
-        '戻り先アドレス (x30) と、呼び出し元のフレーム位置 (x29) をスタックに保存する。関数の始まりの合図です。',
+        '戻り先アドレス（x30）と呼び出し元のフレームポインタ（x29）をスタックに保存します。関数の開始（プロローグ）を示す典型的な命令です。',
         'Save the return address and the caller’s frame pointer — the start of a function.');
       o.detail.push(J(
         'これをやらないと、別の関数を呼んだ瞬間に「どこへ帰ればいいか」を忘れてしまいます。' +
@@ -1487,14 +1484,14 @@ function pairLoadStore(isLoad, options = {}) {
     } else if (isFpLr && isLoad) {
       o.title = J('関数の出口（元に戻す）', 'Function epilogue');
       o.summary = J(
-        'スタックに預けておいた戻り先アドレス (x30) とフレーム位置 (x29) を取り戻す。もうすぐ ret で帰ります。',
+        'スタックに保存していた戻り先アドレス（x30）とフレームポインタ（x29）を復元します。直後に ret で呼び出し元へ戻ります。',
         'Restore the saved return address and frame pointer — a ret is coming.');
       o.terms.push('epilogue', 'lr', 'stack');
     } else if (a && a.k === 'reg' && a.cls === 'gp' && a.num >= 19 && a.num <= 28) {
       o.detail.push(isLoad
         ? J('x19〜x28 は「呼ばれた側が元に戻す約束」のレジスタです。ここで戻しています。',
             'x19–x28 are callee-saved; this restores them.')
-        : J('x19〜x28 は「呼ばれた側が元に戻す約束」のレジスタなので、使う前に預けています。',
+        : J('x19〜x28 は callee-saved（呼び出された側が復元する規約）レジスタのため、使用前にスタックへ退避しています。',
             'x19–x28 are callee-saved, so they are stashed before use.'));
       o.terms.push('calleesaved');
     }
@@ -1506,8 +1503,8 @@ function pairLoadStore(isLoad, options = {}) {
       o.pseudo = opShort(a) + ' = sign_extend' + fromBits + '(*(int' + fromBits + '*)(' + pairAddress + ')); ' +
         opShort(b) + ' = sign_extend' + fromBits + '(*(int' + fromBits + '*)(' + pairAddress + ' + ' + size + '))';
       o.summary += J(
-        ' 各値は ' + size + ' バイト（' + fromBits + ' ビット）の符号付きワードで、2 個で合計 ' + totalBytes +
-          ' バイトを読み、それぞれ ' + toBits + ' ビットへ符号拡張する。',
+        ' 各値は ' + size + ' バイト（' + fromBits + ' ビット）の符号付きワードです。2 個（合計 ' + totalBytes +
+          ' バイト）を読み込み、それぞれ ' + toBits + ' ビットに符号拡張します。',
         ' Each value is a signed ' + fromBits + '-bit word (' + size + ' bytes each, ' + totalBytes +
           ' bytes total), sign-extended to ' + toBits + ' bits.');
       o.detail.push(J(
@@ -1529,7 +1526,7 @@ HANDLERS.prfm = (o, ops) => {
   o.title = J('先に読み込ませておく', 'Prefetch');
   o.pseudo = 'prefetch(' + (mem ? memExpr(mem) : '') + ')';
   o.summary = J(
-    'あとで使うデータを、CPU に「そろそろ用意しておいて」と伝える。値は何も変わりません。',
+    'あとで使用するデータをキャッシュへ先読みするよう CPU にヒントを送ります。レジスタやメモリの値は変化しません。',
     'Hint to the CPU to fetch this memory early. Nothing changes.');
   o.detail.push(J('速度のためだけの命令なので、動きを読むときは無視して構いません。', 'Purely a performance hint — safe to ignore when reading logic.'));
 };
@@ -1542,7 +1539,7 @@ HANDLERS.adr = (o, ops, base, addr, c) => {
   o.title = J('近くのアドレスを作る', 'Address of nearby');
   o.pseudo = opShort(d) + ' = 0x' + (at != null ? at.toString(16).toUpperCase() : '?');
   o.summary = J(
-    opShort(d) + ' に ' + tgt(at, c) + ' というアドレスそのものを入れる（中身は読まない）。',
+    opShort(d) + ' に ' + tgt(at, c) + ' というアドレス値そのものを格納します（メモリの内容は読みません）。',
     'Put the address ' + tgt(at, c) + ' itself into ' + opShort(d) + ' (no memory is read).');
   o.target = at;
   o.terms = ['address', 'pcrelative'];
@@ -1574,7 +1571,7 @@ HANDLERS.adrp = (o, ops, base, addr, c) => {
     const sym = formatRelocTarget(reloc);
     o.pseudo = opShort(d) + ' = page(' + sym + ')';
     o.summary = J(
-      opShort(d) + ' に「' + sym + '」のページアドレスを入れる（リンク前の再配置により解決）。',
+      opShort(d) + ' に「' + sym + '」のページアドレスを格納します（リンク前の再配置で解決されます）。',
       'Put the 4 KB page address of ' + sym + ' into ' + opShort(d) + ' (resolved by linker relocation).');
     o.detail.push(J(
       'このファイルは未リンクのオブジェクトファイル（.o）のため、adrp の即値は仮の 0 です。実際のアドレスはリンク時の再配置（「' + sym + '」）で確定します。',
@@ -1588,10 +1585,10 @@ HANDLERS.adrp = (o, ops, base, addr, c) => {
     o.unresolvedRelocation = true;
     o.pseudo = opShort(d) + ' = page(<reloc>)';
     o.summary = J(
-      opShort(d) + ' にリンク時の再配置で決まるページアドレスを入れる（未リンクの .o オブジェクトのためアドレス未確定）。',
+      opShort(d) + ' にリンク時の再配置で確定するページアドレスを格納します（未リンクの .o オブジェクトのためアドレス未確定）。',
       'Put a linker-relocated 4 KB page address into ' + opShort(d) + ' (unresolved in relocatable .o object).');
     o.detail.push(J(
-      '未リンクのオブジェクトファイル（.o）では adrp の即値が仮の 0 になっており、0 番地の関数を指しているわけではありません。',
+      '未リンクのオブジェクトファイル（.o）では adrp の即値が仮の 0 になっており、0 アドレスの関数を指しているわけではありません。',
       'In an unlinked object file (.o), adrp holds a placeholder 0 and does not refer to a function at address 0.'));
     o.target = null;
     o.terms = ['address', 'adrp', 'pcrelative'];
@@ -1599,11 +1596,10 @@ HANDLERS.adrp = (o, ops, base, addr, c) => {
   }
   o.pseudo = opShort(d) + ' = 0x' + (at != null ? at.toString(16).toUpperCase() : '?');
   o.summary = J(
-    opShort(d) + ' に ' + tgt(at, c) + ' を入れる。これは 4096 バイト単位に切り下げた「おおまかな住所」です。',
+    opShort(d) + ' に ' + tgt(at, c) + ' を入れます。これは 4096 バイト単位に切り下げたページ先頭アドレスです。',
     'Put ' + tgt(at, c) + ' — a 4 KB-aligned page address — into ' + opShort(d) + '.');
   o.detail.push(J(
-    '4 バイトの命令 1 つでは遠い場所を指せないので、まず adrp でおおまかな位置を作り、' +
-    '次の行の add または ldr で細かい位置を足します。この 2 行はセットで 1 つのアドレスだと思ってください。',
+    'ARM64 の 4 バイト命令 1 つでは遠いアドレスを直接指定できないため、まず adrp でページ先頭アドレスを作り、次の add や ldr でページ内オフセットを加算します。この 2 命令で 1 つのアドレスを構成します。',
     'One 4-byte instruction cannot hold a far address, so adrp gives the page and the next add/ldr adds the offset. ' +
     'Read the two lines as one address.'));
   o.target = at;
@@ -1621,7 +1617,7 @@ HANDLERS.b = (o, ops, base, addr, c) => {
     const sym = formatRelocTarget(reloc);
     o.pseudo = 'goto ' + sym;
     o.summary = J(
-      '無条件で「' + sym + '」へ飛ぶ（リンク時の再配置により解決）。',
+      '無条件で「' + sym + '」へ分岐します（リンク時の再配置で解決されます）。',
       'Jump to ' + sym + ' unconditionally (resolved by linker relocation).');
     o.detail.push(J(
       'このファイルは未リンクのオブジェクトファイル（.o）のため、飛び先はリンク時の再配置（「' + sym + '」）で確定します。',
@@ -1638,7 +1634,7 @@ HANDLERS.b = (o, ops, base, addr, c) => {
       '無条件でリンク時の再配置先（<reloc>）へ飛ぶ（未リンクの .o オブジェクト）。',
       'Jump unconditionally to a linker-relocated target (<reloc>) in an unresolved .o object.');
     o.detail.push(J(
-      '未リンクのオブジェクトファイル（.o）では分岐先の即値が仮の 0 になっており、0 番地の関数を指しているわけではありません。',
+      '未リンクのオブジェクトファイル（.o）では分岐先の即値が仮の 0 になっており、0 アドレスの関数を指しているわけではありません。',
       'In an unlinked object file (.o), the branch immediate is a placeholder 0 and does not refer to a function at address 0.'));
     o.target = null;
     o.terms.push('branch');
@@ -1647,7 +1643,7 @@ HANDLERS.b = (o, ops, base, addr, c) => {
   o.pseudo = 'goto 0x' + (at != null ? at.toString(16).toUpperCase() : '?');
   const dir = at != null && addr != null ? (at < addr ? J('前（上）', 'backwards') : J('後ろ（下）', 'forwards')) : '';
   o.summary = J(
-    '無条件で ' + tgt(at, c) + ' へ飛ぶ。ここから下の行は（飛んでこない限り）実行されません。',
+    '無条件で ' + tgt(at, c) + ' へ分岐します。以降の行は（他から分岐してこない限り）実行されません。',
     'Jump to ' + tgt(at, c) + ' unconditionally.');
   if (at != null && addr != null && at < addr) {
     // 「飛び先が前にある」だけではループの証拠になりません。自然な逆辺は
@@ -1679,7 +1675,7 @@ HANDLERS.bl = (o, ops, base, addr, c) => {
     const sym = formatRelocTarget(reloc);
     o.pseudo = sym + '()';
     o.summary = J(
-      '「' + sym + '」を呼び出す（リンク時の再配置により解決）。終わったらこの次の行に戻ってきます。',
+      '「' + sym + '」を呼び出します（リンク時の再配置で解決されます）。処理が終わると次の行へ戻ります。',
       'Call ' + sym + ' (resolved by linker relocation); execution returns to the next line.');
     o.detail.push(J(
       'このファイルは未リンクのオブジェクトファイル（.o）のため、呼び出し先はリンク時の再配置（「' + sym + '」）で確定します。',
@@ -1696,7 +1692,7 @@ HANDLERS.bl = (o, ops, base, addr, c) => {
       'リンク時の再配置で決まる関数（<reloc>）を呼び出す（未リンクの .o オブジェクト）。',
       'Call a linker-relocated function (<reloc>) in an unresolved .o object.');
     o.detail.push(J(
-      '未リンクのオブジェクトファイル（.o）では分岐先の即値が仮の 0 になっており、0 番地の関数を指しているわけではありません。',
+      '未リンクのオブジェクトファイル（.o）では分岐先の即値が仮の 0 になっており、0 アドレスの関数を指しているわけではありません。',
       'In an unlinked object file (.o), the branch immediate is a placeholder 0 and does not refer to a function at address 0.'));
     o.target = null;
     o.terms = ['call', 'lr', 'abi'];
@@ -1705,13 +1701,12 @@ HANDLERS.bl = (o, ops, base, addr, c) => {
   const sym = at != null && c && c.symbolFor ? c.symbolFor(at) : null;
   o.pseudo = (sym ? sym : '0x' + (at != null ? at.toString(16).toUpperCase() : '?')) + '()';
   o.summary = sym
-    ? J(sym + ' を呼び出す。終わったらこの次の行に戻ってきます。',
+    ? J(sym + ' を呼び出します。完了すると次の行に戻ってきます。',
         'Call ' + sym + '; execution returns to the next line.')
-    : J(tgt(at, c) + ' にある関数を呼び出す。終わったらこの次の行に戻ってきます。',
+    : J(tgt(at, c) + ' にある関数を呼び出します。完了すると次の行に戻ってきます。',
         'Call the function at ' + tgt(at, c) + '; execution returns to the next line.');
   o.detail.push(J(
-    'bl は「飛ぶ前に、次の行のアドレスを x30 (lr) にメモしてから飛ぶ」命令です。' +
-    '呼ばれた側は最後に ret でその x30 へ帰ってきます。これが関数呼び出しの正体です。',
+    'bl は「次の命令のアドレスを x30（lr）に保存してから分岐する」命令です。呼び出された関数は最後に ret で x30 のアドレスへ戻ります。これが関数呼び出しの基本機構です。',
     'bl records the address of the following instruction in x30 (lr) before jumping; the callee returns to it with ret. ' +
     'That is all a function call is.'));
   o.detail.push(J(
@@ -1727,7 +1722,7 @@ HANDLERS.blr = (o, ops) => {
   o.title = J('レジスタの指す関数を呼ぶ', 'Call through a register');
   o.pseudo = '(*' + opShort(r) + ')()';
   o.summary = J(
-    opShort(r) + ' に入っているアドレスの関数を呼ぶ。どこへ行くかは実行してみないと分かりません。',
+    opShort(r) + ' に入っているアドレスの関数を間接呼び出しします。遷移先は実行時の値に依存します。',
     'Call whatever address is in ' + opShort(r) + '. The target is only known at run time.');
   o.detail.push(J(
     '関数ポインタ、Objective-C のメソッド呼び出し、仮想関数などがこの形になります。' +
@@ -1741,7 +1736,7 @@ HANDLERS.br = (o, ops) => {
   o.title = J('レジスタの指す先へ飛ぶ', 'Jump through a register');
   o.pseudo = 'goto *' + opShort(r);
   o.summary = J(
-    opShort(r) + ' の中のアドレスへ飛ぶ。戻ってきません。',
+    opShort(r) + ' に入っているアドレスへ間接分岐します。この命令からは戻ってきません。',
     'Jump to the address in ' + opShort(r) + ' and do not come back.');
   o.detail.push(J(
     'switch 文の飛び先表や、ライブラリ関数への中継（スタブ）でよく出ます。',
@@ -1754,7 +1749,7 @@ HANDLERS.ret = (o, ops) => {
   o.title = J('関数から帰る', 'Return');
   o.pseudo = 'return';
   o.summary = J(
-    r + (r === 'x30' ? ' (lr)' : '') + ' に入っている「戻り先アドレス」へジャンプして、呼び出し元に帰る。ここでこの関数は終わりです。',
+    r + (r === 'x30' ? ' (lr)' : '') + ' に入っている戻り先アドレスへジャンプし、呼び出し元へ戻ります。ここでこの関数の処理は終了です。',
     'Jump to the return address held in ' + r + '. This is the end of the function.');
   o.detail.push(J(
     '戻り値があるなら x0（32 ビットなら w0）に入っています。この行の少し上で x0 に何を入れたかを見てください。',
@@ -1771,7 +1766,7 @@ function condBranch(o, ops, base, addr, c) {
   o.title = J('条件つきジャンプ', 'Conditional branch');
   o.pseudo = 'if (' + (ci ? ci.expr : cond) + ') goto 0x' + (at != null ? at.toString(16).toUpperCase() : '?');
   o.summary = J(
-    '直前の比較（cmp / tst など）が「' + (ci ? ci.ja : cond) + '」なら ' + tgt(at, c) + ' へ飛ぶ。違えばそのまま次の行へ進む。',
+    '直前の比較（cmp / tst など）が「' + (ci ? ci.ja : cond) + '」なら ' + tgt(at, c) + ' へ分岐します。そうでなければ次の行へ進みます。',
     'If the previous compare was ' + (ci ? ci.en : cond) + ', jump to ' + tgt(at, c) + '; otherwise fall through.');
   o.detail.push(J(
     'これが if 文の正体です。「飛ぶ」「飛ばない」の 2 択で、飛ばなかった場合はすぐ下の行が実行されます。',
@@ -1794,7 +1789,7 @@ function cbzHandler(zero) {
     o.title = zero ? J('0 なら飛ぶ', 'Branch if zero') : J('0 でなければ飛ぶ', 'Branch if not zero');
     o.pseudo = 'if (' + opShort(r) + (zero ? ' == 0' : ' != 0') + ') goto 0x' + (at != null ? at.toString(16).toUpperCase() : '?');
     o.summary = J(
-      opShort(r) + ' が ' + (zero ? '0 なら' : '0 以外なら') + ' ' + tgt(at, c) + ' へ飛ぶ。違えば次の行へ。',
+      opShort(r) + ' が ' + (zero ? '0 なら' : '0 以外なら') + ' ' + tgt(at, c) + ' へ分岐します。そうでなければ次の行へ進みます。',
       'Jump to ' + tgt(at, c) + ' when ' + opShort(r) + (zero ? ' is zero' : ' is not zero') + '.');
     o.detail.push(J(
       'cmp を書かずに、レジスタが 0 かどうかだけをその場で見る短縮形です。' +
@@ -1817,7 +1812,7 @@ function tbzHandler(zero) {
     o.title = zero ? J('そのビットが 0 なら飛ぶ', 'Branch if bit clear') : J('そのビットが 1 なら飛ぶ', 'Branch if bit set');
     o.pseudo = 'if ((' + opShort(r) + ' >> ' + n + ' & 1)' + (zero ? ' == 0' : ' == 1') + ') goto 0x' + (at != null ? at.toString(16).toUpperCase() : '?');
     o.summary = J(
-      opShort(r) + ' のビット ' + n + nth + ' が ' + (zero ? '0' : '1') + ' なら ' + tgt(at, c) + ' へ飛ぶ。',
+      opShort(r) + ' のビット ' + n + nth + ' が ' + (zero ? '0' : '1') + ' なら ' + tgt(at, c) + ' へ分岐します。',
       'Jump when bit ' + n + ' of ' + opShort(r) + ' is ' + (zero ? 'clear' : 'set') + '.');
     if (bit && bit.value != null && (bit.value === 63n || bit.value === 31n)) {
       o.detail.push(J(
@@ -1847,17 +1842,16 @@ HANDLERS.svc = (o, ops) => {
   o.title = J('OS に仕事を頼む', 'System call');
   o.pseudo = 'syscall()';
   o.summary = J(
-    'CPU から OS（カーネル）へ切り替えて、ファイルを開くなどの処理を頼む。',
+    'CPU から OS（カーネル）へ切り替え、ファイル操作などのシステムコールを実行します。',
     'Switch to the kernel and ask the OS to do something — open a file, and so on.');
   o.detail.push(J(
-    'アプリが自分だけでできない仕事（ファイル、ネットワーク、画面）は、必ずここを通って OS に頼みます。' +
-    'どの仕事を頼むかは x16 に入っている番号で決まります。',
+    'ファイル・ネットワーク・画面など、アプリ単独では行えない処理はシステムコール経由で OS に依頼します。システムコール番号は iOS/macOS（Darwin）では x16、Linux ARM64 では x8 に入れます。',
     'Anything an app cannot do alone goes through here; the request number is in x16.'));
   o.terms = ['syscall'];
 };
 
 HANDLERS.brk = (o) => {
-  o.title = J('わざと止める', 'Breakpoint / trap');
+  o.title = J('強制的に停止する', 'Breakpoint / trap');
   o.pseudo = 'trap()';
   o.summary = J(
     'その場でプログラムを停止させます。デバッガ用、または「ここには来ないはず」という保険です。',
@@ -2001,9 +1995,9 @@ HANDLERS.hint = (o, ops) => {
 
 for (const n of ['paciasp', 'pacibsp']) {
   HANDLERS[n] = (o) => {
-    o.title = J('戻り先アドレスに封をする', 'Sign the return address');
+    o.title = J('戻り先アドレスに PAC 署名', 'Sign the return address');
     o.pseudo = 'lr = sign(lr, sp)';
-    o.summary = J('戻り先アドレス (x30) を SP を使って署名し、書き換えを検出できるようにする。', 'Sign the return address in x30 using SP as the modifier.');
+    o.summary = J('戻り先アドレス（x30）を SP で署名し、改ざんを検出できるようにします。', 'Sign the return address in x30 using SP as the modifier.');
     o.terms = ['pac', 'security', 'lr'];
   };
 }
@@ -2012,40 +2006,40 @@ for (const n of ['pacia', 'pacib', 'pacda', 'pacdb']) {
     const destination = opShort(ops[0]); const modifier = opShort(ops[1]);
     o.title = J('ポインタに認証コードを付ける', 'Sign a pointer');
     o.pseudo = destination + ' = sign(' + destination + ', ' + modifier + ')';
-    o.summary = J(destination + ' のポインタを ' + modifier + ' を修飾値として署名し、結果を同じレジスタへ戻す。', 'Sign the pointer in ' + destination + ' using ' + modifier + ' as the modifier, writing the result back.');
+    o.summary = J(destination + ' のポインタを ' + modifier + ' を修飾値として署名し、結果を同じレジスタに戻します。', 'Sign the pointer in ' + destination + ' using ' + modifier + ' as the modifier, writing the result back.');
     o.terms = ['pac', 'security'];
   };
 }
 for (const n of ['paciza', 'pacizb', 'pacdza', 'pacdzb']) {
   HANDLERS[n] = (o, ops) => {
     const destination = opShort(ops[0]);
-    o.title = J('ゼロ修飾値でポインタに封をする', 'Sign a pointer with zero modifier');
+    o.title = J('ゼロ修飾値でポインタに PAC 署名を付与します。', 'Sign a pointer with zero modifier');
     o.pseudo = destination + ' = sign(' + destination + ', 0)';
-    o.summary = J(destination + ' のポインタを修飾値 0 で署名し、結果を同じレジスタへ戻す。', 'Sign the pointer in ' + destination + ' with a zero modifier and write it back.');
+    o.summary = J(destination + ' のポインタを修飾値 0 で署名し、結果を同じレジスタに戻します。', 'Sign the pointer in ' + destination + ' with a zero modifier and write it back.');
     o.terms = ['pac', 'security'];
   };
 }
 for (const n of ['pacia1716', 'pacib1716']) {
   HANDLERS[n] = (o) => {
-    o.title = J('x17 のポインタに封をする', 'Sign the pointer in x17');
+    o.title = J('x17 のポインタに PAC 署名', 'Sign the pointer in x17');
     o.pseudo = 'x17 = sign(x17, x16)';
-    o.summary = J('x17 のポインタを x16 を修飾値として署名する。', 'Sign the pointer in x17 using x16 as the modifier.');
+    o.summary = J('x17 のポインタを x16 を修飾値として署名します。', 'Sign the pointer in x17 using x16 as the modifier.');
     o.terms = ['pac', 'security'];
   };
 }
 for (const n of ['paciaz', 'pacibz']) {
   HANDLERS[n] = (o) => {
-    o.title = J('戻り先アドレスにゼロ修飾値で封をする', 'Sign the return address with zero modifier');
+    o.title = J('戻り先アドレスにゼロ修飾値で PAC 署名を付与します。', 'Sign the return address with zero modifier');
     o.pseudo = 'lr = sign(lr, 0)';
-    o.summary = J('戻り先アドレス (x30) を修飾値 0 で署名し、書き換えを検出できるようにする。', 'Sign the return address in x30 with a zero modifier.');
+    o.summary = J('戻り先アドレス（x30）を修飾値 0 で署名し、改ざんを検出できるようにします。', 'Sign the return address in x30 with a zero modifier.');
     o.terms = ['pac', 'security', 'lr'];
   };
 }
 for (const n of ['autiasp', 'autibsp']) {
   HANDLERS[n] = (o) => {
-    o.title = J('戻り先アドレスの封を確かめる', 'Authenticate the return address');
+    o.title = J('戻り先アドレスの PAC 検証', 'Authenticate the return address');
     o.pseudo = 'lr = authenticate(lr, sp)';
-    o.summary = J('SP を修飾値として戻り先アドレス (x30) の署名を検証する。', 'Authenticate the return address in x30 using SP as the modifier.');
+    o.summary = J('SP を修飾値として、戻り先アドレス（x30）の署名を検証します。', 'Authenticate the return address in x30 using SP as the modifier.');
     o.terms = ['pac', 'security', 'lr'];
   };
 }
@@ -2054,7 +2048,7 @@ for (const n of ['autia', 'autib', 'autda', 'autdb']) {
     const destination = opShort(ops[0]); const modifier = opShort(ops[1]);
     o.title = J('ポインタの署名を確かめる', 'Authenticate a pointer');
     o.pseudo = destination + ' = authenticate(' + destination + ', ' + modifier + ')';
-    o.summary = J(destination + ' のポインタを ' + modifier + ' を修飾値として認証し、結果を同じレジスタへ戻す。', 'Authenticate the pointer in ' + destination + ' using ' + modifier + ' as the modifier, writing the result back.');
+    o.summary = J(destination + ' のポインタを ' + modifier + ' を修飾値として認証し、結果を同じレジスタに戻します。', 'Authenticate the pointer in ' + destination + ' using ' + modifier + ' as the modifier, writing the result back.');
     o.terms = ['pac', 'security'];
   };
 }
@@ -2063,23 +2057,23 @@ for (const n of ['autiza', 'autizb', 'autdza', 'autdzb']) {
     const destination = opShort(ops[0]);
     o.title = J('ゼロ修飾値でポインタを認証する', 'Authenticate a pointer with zero modifier');
     o.pseudo = destination + ' = authenticate(' + destination + ', 0)';
-    o.summary = J(destination + ' のポインタを修飾値 0 で認証し、結果を同じレジスタへ戻す。', 'Authenticate the pointer in ' + destination + ' with a zero modifier and write it back.');
+    o.summary = J(destination + ' のポインタを修飾値 0 で認証し、結果を同じレジスタに戻します。', 'Authenticate the pointer in ' + destination + ' with a zero modifier and write it back.');
     o.terms = ['pac', 'security'];
   };
 }
 for (const n of ['autia1716', 'autib1716']) {
   HANDLERS[n] = (o) => {
-    o.title = J('x17 のポインタの封を確かめる', 'Authenticate the pointer in x17');
+    o.title = J('x17 のポインタの PAC 署名を検証します。', 'Authenticate the pointer in x17');
     o.pseudo = 'x17 = authenticate(x17, x16)';
-    o.summary = J('x17 のポインタを x16 を修飾値として認証する。', 'Authenticate the pointer in x17 using x16 as the modifier.');
+    o.summary = J('x17 のポインタを x16 を修飾値として認証します。', 'Authenticate the pointer in x17 using x16 as the modifier.');
     o.terms = ['pac', 'security'];
   };
 }
 for (const n of ['autiaz', 'autibz']) {
   HANDLERS[n] = (o) => {
-    o.title = J('戻り先アドレスの封をゼロ修飾値で確かめる', 'Authenticate the return address with zero modifier');
+    o.title = J('戻り先アドレスの PAC 署名をゼロ修飾値で検証します。', 'Authenticate the return address with zero modifier');
     o.pseudo = 'lr = authenticate(lr, 0)';
-    o.summary = J('修飾値 0 で戻り先アドレス (x30) の署名を検証する。', 'Authenticate the return address in x30 with a zero modifier.');
+    o.summary = J('修飾値 0 で戻り先アドレス（x30）の署名を検証します。', 'Authenticate the return address in x30 with a zero modifier.');
     o.terms = ['pac', 'security', 'lr'];
   };
 }
@@ -2088,21 +2082,21 @@ for (const n of ['xpaci', 'xpacd']) {
     const destination = opShort(ops[0]);
     o.title = J('ポインタ認証コードを取り除く', 'Strip pointer authentication code');
     o.pseudo = destination + ' = strip_pac(' + destination + ')';
-    o.summary = J(destination + ' からポインタ認証コードを取り除く。', 'Strip the pointer authentication code from ' + destination + '.');
+    o.summary = J(destination + ' からポインタ認証コードを取り除きます。', 'Strip the pointer authentication code from ' + destination + '.');
     o.terms = ['pac', 'security'];
   };
 }
 HANDLERS.xpaclri = (o) => {
   o.title = J('戻り先アドレスの認証コードを取り除く', 'Strip the return-address authentication code');
   o.pseudo = 'lr = strip_pac(lr)';
-  o.summary = J('x30 (LR) からポインタ認証コードを取り除く。', 'Strip the pointer authentication code from x30 (LR).');
+  o.summary = J('x30（LR）からポインタ認証コードを取り除きます。', 'Strip the pointer authentication code from x30 (LR).');
   o.terms = ['pac', 'security', 'lr'];
 };
 HANDLERS.pacga = (o, ops) => {
   const destination = opShort(ops[0]); const source = opShort(ops[1]); const modifier = opShort(ops[2]);
   o.title = J('汎用ポインタ認証コードを作る', 'Generate a generic pointer authentication code');
   o.pseudo = destination + ' = pacga(' + source + ', ' + modifier + ')';
-  o.summary = J(source + ' と ' + modifier + ' から汎用認証コードを作り、' + destination + ' に入れる。', 'Generate a generic authentication code from ' + source + ' and ' + modifier + ', storing it in ' + destination + '.');
+  o.summary = J(source + ' と ' + modifier + ' から汎用認証コードを生成し、' + destination + ' に格納します。', 'Generate a generic authentication code from ' + source + ' and ' + modifier + ', storing it in ' + destination + '.');
   o.terms = ['pac', 'security'];
 };
 
@@ -2189,10 +2183,10 @@ for (const mnemonic of ['dmb', 'dsb', 'isb']) {
     if (mnemonic === 'dmb') {
       o.title = J('データメモリアクセスの順序付けバリア', 'Data memory ordering barrier');
       o.summary = J(
-        'DMB はデータメモリアクセスの順序をこの地点の前後で保つ。アクセスの完了を待つ命令ではない。' + optionNote + '。',
+        'DMB はこの地点の前後でデータメモリアクセスの順序を保ちます。アクセスの完了自体は待ちません。' + optionNote + '。',
         'DMB orders data-memory accesses across this point; it does not wait for those accesses to complete. ' + optionNote + '.');
       o.detail.push(J(
-        'DMB は指定されたデータアクセスを順序付けする。DSB のような完了待ちや、ISB のような命令取得の同期は行わない。' + optionNote + '。',
+        'DMB は指定されたデータアクセスを順序付けます。DSB のような完了待ちや、ISB のような命令取得の同期は行いません。' + optionNote + '。',
         'DMB orders the selected data accesses; unlike DSB it does not add completion/wait semantics, and unlike ISB it does not synchronize instruction fetch. ' + optionNote + '.'));
       o.terms = ['thread'];
       return;
@@ -2201,10 +2195,10 @@ for (const mnemonic of ['dmb', 'dsb', 'isb']) {
     if (mnemonic === 'dsb' && option.kind === 'speculation') {
       o.title = J('ストアバイパス投機を抑える同期バリア', 'Store-bypass speculation barrier');
       o.summary = J(
-        'DSB の ' + option.raw + ' はストアバイパス投機を抑える特殊な指定で、通常のデータアクセス範囲や完了待ちとしては解釈しない。' + optionNote + '。',
+        'DSB の ' + option.raw + ' はストアバイパス投機を抑制する特殊な指定であり、通常のデータアクセス範囲や完了待ちとしては解釈しません。' + optionNote + '。',
         'DSB ' + option.raw + ' is a specialized store-bypass speculation barrier; its data-access scope and completion behavior are not interpreted here. ' + optionNote + '.');
       o.detail.push(J(
-        'この特殊な指定は通常の DSB のデータアクセス範囲と同じものとして扱わない。' + optionNote + '。',
+        'この特殊な指定は、通常の DSB のデータアクセス範囲とは別のものとして扱います。' + optionNote + '。',
         'Do not treat this specialized option as the ordinary DSB data-access scope. ' + optionNote + '.'));
       o.terms = [];
       return;
@@ -2213,10 +2207,10 @@ for (const mnemonic of ['dmb', 'dsb', 'isb']) {
     if (mnemonic === 'dsb') {
       o.title = J('データ同期バリア', 'Data synchronization barrier');
       o.summary = J(
-        'DSB はデータメモリアクセスの順序を保ち、対象アクセスの完了を待ってから後続命令を進める。' + optionNote + '。',
+        'DSB はデータメモリアクセスの順序を保ち、対象アクセスの完了を待ってから後続命令を進めます。' + optionNote + '。',
         'DSB orders data-memory accesses and waits for covered accesses to complete before later instructions proceed. ' + optionNote + '.');
       o.detail.push(J(
-        'DSB は DMB の順序付けに加えて、指定されたアクセスなどの完了を待つ。ISB のような命令取得の同期ではない。' + optionNote + '。',
+        'DSB は DMB の順序付けに加えて、指定されたアクセスなどの完了を待ちます。ISB のような命令取得の同期は行いません。' + optionNote + '。',
         'DSB adds completion/wait semantics to DMB-style ordering for the selected accesses; it is not ISB instruction-fetch synchronization. ' + optionNote + '.'));
       o.terms = ['thread'];
       return;
@@ -2224,10 +2218,10 @@ for (const mnemonic of ['dmb', 'dsb', 'isb']) {
 
     o.title = J('命令ストリーム同期バリア', 'Instruction synchronization barrier');
     o.summary = J(
-      'ISB は前のコンテキスト変更の効果を後続命令の取得・実行に反映させるため、命令ストリームを同期する。データメモリアクセスの順序付けを行う命令ではない。' + optionNote + '。',
+      'ISB は直前のコンテキスト変更を後続命令の取得・実行に反映させるため、命令ストリームを同期します。データメモリアクセスの順序付け命令ではありません。' + optionNote + '。',
       'ISB synchronizes the instruction stream so later instruction fetch and execution observe earlier context-changing operations; it is not a data-memory ordering barrier. ' + optionNote + '.');
     o.detail.push(J(
-      'ISB はシステムレジスタ更新などの後で、後続命令を新しい実行コンテキストから取得・実行する境界を作る。スレッド間のデータ順序付けとして説明しない。' + optionNote + '。',
+      'ISB はシステムレジスタ更新後などに、後続命令を新しい実行コンテキストから取得・実行する境界を作ります。スレッド間のデータ順序付けではありません。' + optionNote + '。',
       'ISB synchronizes instruction fetch and execution after a context-changing operation such as a system-register update; it is not thread data-memory ordering. ' + optionNote + '.'));
     o.terms = [];
   };
@@ -2236,13 +2230,13 @@ HANDLERS.mrs = (o, ops) => {
   o.title = J('CPU の特別なレジスタを読む', 'Read a system register');
   o.pseudo = opShort(ops[0]) + ' = ' + (ops[1] ? ops[1].text : '');
   o.summary = J(
-    'CPU 内部の特別な値（スレッド固有の領域、時刻など）を読み出して ' + opShort(ops[0]) + ' に入れる。',
+    'CPU 内部の特殊なシステムレジスタ値（スレッド固有領域、時刻など）を読み出し、' + opShort(ops[0]) + ' に格納します。',
     'Read a special CPU register into ' + opShort(ops[0]) + '.');
 };
 HANDLERS.msr = (o, ops) => {
   o.title = J('CPU の特別なレジスタに書く', 'Write a system register');
   o.pseudo = (ops[0] ? ops[0].text : '') + ' = ' + opShort(ops[1]);
-  o.summary = J('CPU 内部の特別な設定を書き換える。', 'Write a special CPU register.');
+  o.summary = J('CPU 内部の特殊なシステムレジスタ設定を書き換えます。', 'Write a special CPU register.');
 };
 
 /* 小数 ------------------------------------------------------- */
@@ -2252,10 +2246,10 @@ HANDLERS.fmov = (o, ops) => {
   o.title = J('小数レジスタへの代入', 'Move (floating point)');
   o.pseudo = opShort(d) + ' = ' + opShort(s);
   o.summary = J(
-    opShort(s) + ' を ' + opShort(d) + ' へそのままコピーする（値の形は変えない）。',
+    opShort(s) + ' を ' + opShort(d) + ' へそのままコピーします（値の表現は変えません）。',
     'Copy the bits from ' + opShort(s) + ' to ' + opShort(d) + ' unchanged.');
   o.detail.push(J(
-    'd0〜d31 や s0〜s31 は、小数（浮動小数点数）専用のレジスタです。x0 などとは別に用意されています。',
+    'd0〜d31（64 ビット）と s0〜s31（32 ビット）は、SIMD／浮動小数点レジスタ v0〜v31 の下位部分を使う小数専用ビューです。整数用の x0〜x30 とは別のレジスタ群です。',
     'd0–d31 and s0–s31 are separate registers used for floating-point values.'));
   o.terms = ['float'];
 };
@@ -2265,7 +2259,7 @@ function fbin(sym, ja, en) {
     o.title = J('小数の' + ja, en);
     o.pseudo = opShort(d) + ' = ' + opShort(n) + ' ' + sym + ' ' + opShort(m);
     o.summary = J(
-      opShort(n) + ' と ' + opShort(m) + ' を小数として' + ja + '、' + opShort(d) + ' に入れる。',
+      opShort(n) + ' と ' + opShort(m) + ' を浮動小数点数として' + ja + '、' + opShort(d) + ' に格納します。',
       en + ' as floating point.');
     o.terms = ['float'];
   };
@@ -2279,13 +2273,13 @@ HANDLERS.fcmp = (o, ops) => {
   o.title = J('小数を比べる', 'Float compare');
   o.pseudo = 'flags = ' + opShort(n) + ' ⋛ ' + opShort(m);
   o.summary = J(
-    opShort(n) + ' と ' + opShort(m) + ' を小数として比べ、結果をフラグに残す。',
+    opShort(n) + ' と ' + opShort(m) + ' を浮動小数点数として比較し、結果をフラグに記録します。',
     'Compare two floating-point values, updating the flags.');
   o.terms = ['float', 'flags'];
 };
 function noteSignalingFloatCompare(o) {
   o.detail.push(J(
-    '比較を実行するときは、quiet NaN を含む NaN 入力で浮動小数点の Invalid Operation 例外を通知する。入力レジスタ自体は書き換えない。',
+    '比較を実行するときは、quiet NaN を含む NaN 入力で浮動小数点の Invalid Operation 例外を通知します。入力レジスタ自体は書き換えません。',
     'When the comparison executes, any NaN input, including a quiet NaN, signals the floating-point Invalid Operation exception. The input registers are not written.'));
 }
 HANDLERS.fcmpe = (o, ops) => {
@@ -2298,7 +2292,7 @@ HANDLERS.fccmp = (o, ops) => {
   o.title = J('条件つきで小数を比べる', 'Conditional float compare');
   o.pseudo = 'if (' + condition + ') flags = ' + opShort(n) + ' ⋛ ' + opShort(m) + ' else flags = ' + immShort(nzcv);
   o.summary = J(
-    '条件 ' + condition + ' が成立するときは ' + opShort(n) + ' と ' + opShort(m) + ' を小数として比較し、NZCV フラグを更新する。不成立なら NZCV を ' + immShort(nzcv) + ' に設定する。入力レジスタは書き換えない。',
+    '条件 ' + condition + ' が成立するときは ' + opShort(n) + ' と ' + opShort(m) + ' を小数として比較し、NZCV フラグを更新します。不成立なら NZCV を ' + immShort(nzcv) + ' に設定します。入力レジスタは書き換えません。',
     'If condition ' + condition + ' holds, compare ' + opShort(n) + ' and ' + opShort(m) + ' as floating-point values and update NZCV; otherwise set NZCV to ' + immShort(nzcv) + '. The input registers are not written.');
   o.terms = ['float', 'flags'];
 };
@@ -2443,7 +2437,7 @@ function fcvtFloatToIntegerHandler(mnemonic) {
     o.pseudo = destinationText + ' = (' + destinationType + ')' + info.functionName + '(' + sourceText + ')';
     o.summary = J(
       sourceText + ' の' + sourcePrecisionJa + '（' + source.bits + ' ビット）値を' + info.roundingJa + 'に丸め、' +
-        signedJa + '整数（' + destination.bits + ' ビット、' + destinationType + '）として ' + destinationText + ' に入れる。',
+        signedJa + '整数（' + destination.bits + ' ビット、' + destinationType + '）として ' + destinationText + ' に格納します。',
       'Round the ' + sourcePrecisionEn + ' (' + source.bits + '-bit) value in ' + sourceText + ' ' + roundingClauseEn +
         ', then store it as ' + integerArticleEn + ' ' + signedEn + ' integer (' + destination.bits + '-bit, ' + destinationType + ') in ' + destinationText + '.');
     o.detail.push(J(
@@ -2562,7 +2556,7 @@ function intToFloatHandler(mnemonic, signed) {
         ? shape.d.text + ' = (' + shape.precision + ')(' + sourceType + ')' + shape.s.text
         : shape.d.text + ' = ((' + shape.precision + ')(' + sourceType + ')' + shape.s.text + ') / 2^' + shape.scale;
       o.summary = J(
-        shape.s.text + ' の' + signedLabelJa + '整数（' + sourceType + '）を' + precision.ja + 'に変換して ' + shape.d.text + ' に入れる' + scaleNoteJa + '。',
+        shape.s.text + ' の' + signedLabelJa + '整数（' + sourceType + '）を' + precision.ja + 'に変換して ' + shape.d.text + ' に格納します' + scaleNoteJa + '。',
         'Convert the ' + signedLabelEn + ' integer (' + sourceType + ') in ' + shape.s.text + ' to ' + precision.en + ' and store it in ' + shape.d.text + '.' + scaleNoteEn);
       o.terms = ['float'];
       return;
@@ -2573,7 +2567,7 @@ function intToFloatHandler(mnemonic, signed) {
       const operation = 'simd_' + (signed ? 'signed' : 'unsigned') + '_lane_to_' + shape.precision;
       o.pseudo = shape.d.text + ' = ' + operation + '(' + shape.s.text + (shape.scale == null ? '' : ', fbits=' + shape.scale) + ')';
       o.summary = J(
-        'SIMD スカラー ' + shape.s.text + ' の' + signedLabelJa + ' ' + lane + 'レーンを' + precision.ja + 'に変換して ' + shape.d.text + ' に入れる' + scaleNoteJa + '。',
+        'SIMD スカラー ' + shape.s.text + ' の' + signedLabelJa + ' ' + lane + 'レーンを' + precision.ja + 'に変換して ' + shape.d.text + ' に格納します' + scaleNoteJa + '。',
         'Convert the ' + signedLabelEn + ' ' + lane + ' SIMD scalar lane in ' + shape.s.text + ' to ' + precision.en + ' and store it in ' + shape.d.text + '.' + scaleNoteEn,
       );
       o.terms = ['float', 'simd'];
@@ -2583,7 +2577,7 @@ function intToFloatHandler(mnemonic, signed) {
     const operation = 'simd_' + (signed ? 'signed' : 'unsigned') + '_lanes_to_' + shape.precision;
     o.pseudo = shape.d.text + ' = ' + operation + '(' + shape.s.text + (shape.scale == null ? '' : ', fbits=' + shape.scale) + ')';
     o.summary = J(
-      shape.d.text + ' の各レーンを、' + shape.s.text + ' の' + signedLabelJa + ' ' + lane + '整数レーンから' + precision.ja + 'へ変換する' + scaleNoteJa + '。',
+      shape.d.text + ' の各レーンを、' + shape.s.text + ' の' + signedLabelJa + ' ' + lane + '整数レーンから' + precision.ja + 'へ変換します' + scaleNoteJa + '。',
       'Convert each ' + signedLabelEn + ' ' + lane + ' integer lane in ' + shape.s.text + ' to ' + precision.en + ' lanes in ' + shape.d.text + '.' + scaleNoteEn);
     o.terms = ['float', 'simd'];
   };
@@ -2595,8 +2589,8 @@ HANDLERS.fcvt = (o, ops) => {
   const dstType = ops[0] && ops[0].bits === 64 ? 'double' : (ops[0] && ops[0].bits === 16 ? 'half' : 'float');
   o.pseudo = opShort(ops[0]) + ' = (' + dstType + ')' + opShort(ops[1]);
   o.summary = (ops[0] && ops[0].bits === 16) || (ops[1] && ops[1].bits === 16)
-    ? J('16 ビット半精度（half）を含む小数の桁数（精度）を変換する。', 'Convert floating-point precision (including 16-bit half precision).')
-    : J('小数の桁数（精度）を変換する。', 'Change between float and double precision.');
+    ? J('16 ビット半精度（half）を含む浮動小数点数の精度を変換します。', 'Convert floating-point precision (including 16-bit half precision).')
+    : J('浮動小数点数の精度を変換します。', 'Change between float and double precision.');
   o.terms = ['float'];
 };
 
@@ -2606,7 +2600,7 @@ HANDLERS.movi = (o, ops) => {
   o.title = J('まとめて同じ値を入れる', 'Fill a vector');
   o.pseudo = opShort(ops[0]) + ' = { ' + immShort(ops[1]) + ', … }';
   o.summary = J(
-    'ベクタレジスタ ' + opShort(ops[0]) + ' の全部の枠に ' + immText(ops[1]) + ' を入れる。',
+    'ベクタレジスタ ' + opShort(ops[0]) + ' の全要素に ' + immText(ops[1]) + ' を格納します。',
     'Set every lane of ' + opShort(ops[0]) + ' to ' + immText(ops[1]) + '.');
   o.detail.push(J(
     'v0〜v31 は 16 バイトを一度に扱えるレジスタです。memset や画像処理でまとめて処理するのに使われます。',
@@ -2617,7 +2611,7 @@ HANDLERS.dup = (o, ops) => {
   o.title = J('同じ値を並べる', 'Duplicate into all lanes');
   o.pseudo = opShort(ops[0]) + ' = { ' + opShort(ops[1]) + ' × n }';
   o.summary = J(
-    opShort(ops[1]) + ' の値を ' + opShort(ops[0]) + ' の全部の枠にコピーする。',
+    opShort(ops[1]) + ' の値を ' + opShort(ops[0]) + ' の全要素にコピーします。',
     'Copy ' + opShort(ops[1]) + ' into every lane.');
   o.terms = ['simd'];
 };
@@ -2725,7 +2719,7 @@ for (const entry of ORDERED_MEMORY_TABLE) {
 
 const MTE_GRANULE = {
   en: '16-byte allocation granule',
-  ja: '16 バイトのグランユール（タグ付きメモリブロック）',
+  ja: '16 バイトのグラニュール（タグ付きメモリブロック）',
 };
 
 function mteTagHandler({ isLoad, zeroing = false, span = 1 }) {
@@ -2734,21 +2728,21 @@ function mteTagHandler({ isLoad, zeroing = false, span = 1 }) {
     const mem = ops.find((x) => x.k === 'mem');
     const addrExpr = mem ? memExpr(mem) : '';
     const spanEn = span === 2 ? 'two consecutive 16-byte granules (32 bytes)' : MTE_GRANULE.en;
-    const spanJa = span === 2 ? '連続する 2 つ（計 32 バイト）の 16 バイト・グランユール' : MTE_GRANULE.ja;
+    const spanJa = span === 2 ? '連続する 2 つ（計 32 バイト）の 16 バイト・グラニュール' : MTE_GRANULE.ja;
     if (isLoad) {
       o.title = J('メモリタグを読む', 'Load allocation tag');
       o.pseudo = opShort(dst) + ' = WithAllocationTag(' + opShort(dst) + ', AllocationTag(' + addrExpr + '))';
       o.summary = J(
-        spanJa + ' に付いた Allocation Tag を読み、既存の ' + opShort(dst) + ' のデータアドレス部分を保ったまま論理アドレスタグを差し替えます。通常のデータ値を読む命令ではありません。',
+        spanJa + ' に付いたアロケーションタグを読み取り、既存の ' + opShort(dst) + ' のデータアドレス部分を保ったまま論理アドレスタグを差し替えます。通常のデータ読み込み命令ではありません。',
         'Read the Allocation Tag of ' + spanEn + ' and merge it into the existing ' + opShort(dst) + ' value, preserving its non-tag address bits. This is not an ordinary data load.');
     } else {
       o.title = J('メモリタグを書く', 'Store allocation tag');
       const zeroBytes = span * 16;
       const zeroMn = span === 2 ? 'STZ2G' : 'STZG';
       o.pseudo = 'AllocationTag[' + addrExpr + '] = Tag(' + opShort(dst) + ')' +
-        (zeroing ? '; zero(*[' + zeroBytes + ' bytes]' + addrExpr + ') ' + J('/* グランユールをゼロクリア */', '/* granule zeroing */') : '');
+        (zeroing ? '; zero(*[' + zeroBytes + ' bytes]' + addrExpr + ') ' + J('/* グラニュールをゼロクリア */', '/* granule zeroing */') : '');
       o.summary = J(
-        opShort(dst) + ' の上位ビットに詰めたタグを、' + spanJa + ' の Allocation Tag として書き込みます。' + (zeroing ? 'さらにこのグランユールのデータ ' + zeroBytes + ' バイトをゼロで埋めます。' : 'メモリ上のデータ本体は書き換えません。'),
+        opShort(dst) + ' の上位ビットに格納されたタグを、' + spanJa + ' のアロケーションタグとして書き込みます。' + (zeroing ? 'さらにこのグラニュールのデータ ' + zeroBytes + ' バイトをゼロで埋めます。' : 'メモリ上のデータ本体は書き換えません。'),
         'Store the tag packed in ' + opShort(dst) + ' as the Allocation Tag of ' + spanEn + '.' + (zeroing ? ' ' + zeroMn + ' also zeroes the ' + zeroBytes + ' data bytes of the ' + (span === 2 ? 'granules.' : 'granule.') : ' The data bytes themselves are not written.'));
     }
     o.detail.push(J(
@@ -2763,7 +2757,7 @@ function mteUnknownHandler(o, ops, base) {
   o.title = J('特別なメモリタグ命令', 'Special memory-tag operation');
   o.pseudo = base + ' ' + (o.operands || '');
   o.summary = J(
-    'MTE（Memory Tagging Extension）の Allocation Tag に関わる命令です。通常のデータ読み書きとは別物のため、このビューアでは断定した説明をしません。',
+    'MTE（Memory Tagging Extension）のアロケーションタグに関わる命令です。通常のデータ読み書きとは異なるため、このビューアでは断定した説明を行いません。',
     'An MTE operation on Allocation Tags of 16-byte granules. It is not an ordinary data transfer, so this viewer keeps the description conservative.');
   o.detail.push(J(
     'タグは 16 バイトごとに付くメタデータで、ポインタとデータの照合に使われます。',
@@ -2796,12 +2790,12 @@ function exclusiveLoadHandler({ elementSize = null, ordering = null } = {}) {
   return (o, ops) => {
     const mem = ops.find((x) => x.k === 'mem');
     const destination = opShort(ops[0]);
-    o.title = J('横取りされないように読む', 'Exclusive load');
+    o.title = J('Exclusive Load（排他読み込み）', 'Exclusive load');
     if (elementSize == null) {
       o.pseudo = destination + ' = *(' + (mem ? memExpr(mem) : '') + ') ' +
         J('/* 監視開始 */', '/* start exclusive monitor */');
       o.summary = J(
-        'メモリを読むと同時に「ここを見張る」と CPU に宣言する。他のスレッドが書き換えたら、次の stxr が失敗します。',
+        'メモリを読み込むと同時に排他予約（exclusive monitor）を設定します。他のスレッドが書き換えた場合、次の stxr は失敗します。',
         'Load and start watching the address; a matching stxr fails if anyone else writes it.');
     } else {
       const type = cType(elementSize, false);
@@ -2809,16 +2803,16 @@ function exclusiveLoadHandler({ elementSize = null, ordering = null } = {}) {
       o.pseudo = destination + ' = zero_extend(*(' + type + '*)(' + (mem ? memExpr(mem) : '') + ')) ' +
         J('/* 監視開始 */', '/* start exclusive monitor */');
       o.summary = J(
-        (mem ? memText(mem) : 'メモリ') + 'から ' + width + 'を読み、上位ビットを 0 で埋めて' + destination + 'に入れながら「ここを見張る」と CPU に宣言する。他のスレッドが書き換えたら、対応する stxr が失敗します。',
+        (mem ? memText(mem) : 'メモリ') + ' から ' + width + ' を読み込み、上位ビットを 0 で埋めて ' + destination + ' に入れつつ排他予約を設定します。他のスレッドが書き換えた場合、対応する stxr は失敗します。',
         'Read ' + width + ' from ' + (mem ? memText(mem) : 'memory') + ' into ' + destination + ', zero-extend it, and start the exclusive monitor. A matching stxr fails if another thread writes the address.');
     }
     if (ordering === 'acquire') {
-      o.title = J('順序を守って横取りされないように読む', 'Acquire exclusive load');
+      o.title = J('acquire 順序で排他読み込み（Exclusive Load）を行う', 'Acquire exclusive load');
       o.summary += J(
-        ' acquire load なので、この読み込みより後のメモリアクセスをこの命令より前へ並べ替えない。',
+        ' acquire ロードのため、この読み込みより後のメモリアクセスを前へ並べ替えません。',
         ' This acquire load also prevents later memory operations from being reordered before this load.');
       o.detail.push(J(
-        'acquire は、合図を読み取った後のメモリアクセスを、この読み込みより先に実行したことにしないためのスレッド間の順序付けです。',
+        'acquire は、合図を読み取った後のメモリアクセスがこの読み込みより先に実行されないよう、スレッド間の順序を保証する仕組みです。',
         'Acquire ordering keeps later memory operations after this load when threads use the value as a synchronization signal.'));
       o.terms = ['thread', 'atomic'];
     }
@@ -2834,27 +2828,27 @@ function exclusiveStoreHandler({ elementSize = null, ordering = null } = {}) {
     const mem = ops.find((x) => x.k === 'mem');
     const status = opShort(ops[0]);
     const data = opShort(ops[1]);
-    o.title = J('横取りされていなければ書く', 'Exclusive store');
+    o.title = J('Exclusive Store（排他書き込み）', 'Exclusive store');
     if (elementSize == null) {
       o.pseudo = status + ' = try_store(' + (mem ? memExpr(mem) : '') + ', ' + data + ')';
       o.summary = J(
-        '見張っていた間に誰も書き換えていなければ書き込み、' + status + ' に 0（成功）を入れる。失敗なら 1 が入り、ふつうは上に戻ってやり直します。',
+        '排他予約が維持されていれば書き込み、' + status + ' に 0（成功）を入れます。失敗時は 1 が入り、通常はリトライループで再試行します。',
         'Store only if nothing else wrote the address; ' + status + ' gets 0 on success, 1 on failure.');
     } else {
       const type = cType(elementSize, false);
       const width = sizeLabel(elementSize);
       o.pseudo = status + ' = try_store(' + (mem ? memExpr(mem) : '') + ', ' + data + ', ' + type + ')';
       o.summary = J(
-        '見張っていた間に誰も書き換えていなければ' + data + ' の下位 ' + width + 'を条件付きで書き込み、' + status + ' に 0（成功）を入れる。失敗なら 1 が入り、ふつうは上に戻ってやり直します。',
+        '排他予約が維持されていれば ' + data + ' の下位 ' + width + ' を条件付きで書き込み、' + status + ' に 0（成功）を入れます。失敗時は 1 が入り、通常はリトライループで再試行します。',
         'Conditionally store the low ' + width + ' from ' + data + ' only if nothing else wrote the address; ' + status + ' gets 0 on success, 1 on failure.');
     }
     if (ordering === 'release') {
-      o.title = J('順序を守って横取りされていなければ書く', 'Release exclusive store');
+      o.title = J('release 順序で排他書き込み（Exclusive Store）を行う', 'Release exclusive store');
       o.summary += J(
-        ' release store なので、この書き込みより前のメモリアクセスをこの命令より後へ並べ替えない。',
+        ' release ストアのため、この書き込みより前のメモリアクセスを後ろへ並べ替えません。',
         ' This release store also prevents earlier memory operations from being reordered after this store.');
       o.detail.push(J(
-        'release は、共有データを書き終えてから合図を書き込むように、先行するメモリアクセスをこの書き込みより後へ動かさないためのスレッド間の順序付けです。',
+        'release は、共有データを書き終えてから合図を書き込むよう、先行するメモリアクセスが後ろへ並べ替えられないようにする順序保証です。',
         'Release ordering keeps earlier memory operations before this store when it publishes a synchronization signal.'));
     }
     o.terms = ['thread', 'atomic'];
@@ -2878,35 +2872,35 @@ function exclusiveLoadPairHandler({ ordering = null } = {}) {
     const type = cType(elementSize, false);
     const width = sizeLabel(totalSize);
     o.title = ordering === 'acquire'
-      ? J('順序を守って横取りされないようにペアで読む', 'Acquire exclusive pair load')
-      : J('横取りされないようにペアで読む', 'Exclusive pair load');
+      ? J('acquire 順序で排他ペア読み込みを行う', 'Acquire exclusive pair load')
+      : J('排他ペア読み込みを行う', 'Exclusive pair load');
     o.pseudo = first + ', ' + second + ' = load_pair_exclusive(' + (mem ? memExpr(mem) : '') +
       ', ' + type + ', ' + totalSize + ' bytes) ' + J('/* 監視開始 */', '/* start exclusive monitor */');
     o.summary = J(
-      (mem ? memText(mem) : 'メモリ') + 'から ' + width + '（' + type + ' を 2 個）を読み、' +
-        first + ' と ' + second + ' に入れながら「ここを見張る」と CPU に宣言する。他のスレッドが書き換えたら、対応する stxp が失敗します。',
+      (mem ? memText(mem) : 'メモリ') + ' から ' + width + '（' + type + ' を 2 個）を読み込み、' +
+        first + ' と ' + second + ' に入れつつ排他予約を設定します。他のスレッドが書き換えた場合、対応する stxp は失敗します。',
       'Read two ' + type + ' values (' + width + ' total) from ' + (mem ? memText(mem) : 'memory') +
         ' into ' + first + ' and ' + second + ', and start the exclusive monitor. A matching stxp fails if another thread writes the pair.');
     if (ordering === 'acquire') {
       o.summary += J(
-        ' acquire load なので、この読み込みより後のメモリアクセスをこの命令より前へ並べ替えない。',
+        ' acquire ロードのため、この読み込みより後のメモリアクセスを前へ並べ替えません。',
         ' This acquire load also prevents later memory operations from being reordered before this load.');
       o.detail.push(J(
-        'acquire は、合図を読み取った後のメモリアクセスを、この読み込みより先に実行したことにしないためのスレッド間の順序付けです。',
+        'acquire は、合図を読み取った後のメモリアクセスがこの読み込みより先に実行されないよう、スレッド間の順序を保証する仕組みです。',
         'Acquire ordering keeps later memory operations after this load when threads use the value as a synchronization signal.'));
     }
     const elementBits = elementSize * 8;
     const atomicity = elementSize === 4
       ? {
-        ja: 'W ペアの 2 つの 32 ビット要素は、64 ビットのダブルワード単位で single-copy atomic です。',
+        ja: 'W ペアの 2 つの 32 ビット要素は、64 ビットのダブルワード単位で単一コピーアトミックです。',
         en: 'A W pair is single-copy atomic at 64-bit doubleword granularity.',
       }
       : {
-        ja: 'X ペアの各 64 ビット要素はダブルワード単位で single-copy atomic ですが、この読み込みで 128 ビット全体の atomicity は保証されません。',
+        ja: 'X ペアの各 64 ビット要素はダブルワード単位で単一コピーアトミックですが、この読み込みでは 128 ビット全体のアトミック性は保証されません。',
         en: 'Each 64-bit element of an X pair is single-copy atomic at doubleword granularity; whole 128-bit atomicity is not guaranteed by this load.',
       };
     o.detail.push(J(
-      elementBits + ' ビットの要素を 2 個、同じ exclusive reservation の対象として読みます。' + atomicity.ja,
+      elementBits + ' ビットの要素を 2 個、同一の排他予約の対象として読み込みます。' + atomicity.ja,
       'The pair contains two ' + elementBits + '-bit elements under one exclusive reservation. ' + atomicity.en));
     o.terms = ['thread', 'atomic', 'memory'];
   };
@@ -2923,23 +2917,23 @@ function exclusiveStorePairHandler({ ordering = null } = {}) {
     const type = cType(elementSize, false);
     const width = sizeLabel(totalSize);
     o.title = ordering === 'release'
-      ? J('順序を守って横取りされていなければペアで書く', 'Release exclusive pair store')
-      : J('横取りされていなければペアで書く', 'Exclusive pair store');
+      ? J('release 順序で排他ペア書き込みを行う', 'Release exclusive pair store')
+      : J('排他ペア書き込みを行う', 'Exclusive pair store');
     o.pseudo = status + ' = try_store_pair(' + (mem ? memExpr(mem) : '') + ', ' + first + ', ' + second +
       ', ' + type + ', ' + totalSize + ' bytes)';
     o.summary = J(
-      '見張っていた間に誰も書き換えていなければ、' + first + ' と ' + second + ' の ' + type +
+      '排他予約が維持されていれば、' + first + ' と ' + second + ' の ' + type +
         ' を 2 個（合計 ' + width + '）として条件付きで書き込み、' + status +
-        ' に 0（成功）を入れる。失敗なら 1 が入り、ふつうは上に戻ってやり直します。',
+        ' に 0（成功）を入れます。失敗時は 1 が入り、通常はリトライループで再試行します。',
       'Conditionally store ' + first + ' and ' + second + ' as two ' + type + ' values (' + width + ' total) to ' +
         (mem ? memText(mem) : 'memory') + ' only if the matching exclusive monitor is still valid; ' +
         status + ' gets 0 on success and 1 on failure.');
     if (ordering === 'release') {
       o.summary += J(
-        ' release store なので、この書き込みより前のメモリアクセスをこの命令より後へ並べ替えない。',
+        ' release ストアのため、この書き込みより前のメモリアクセスを後ろへ並べ替えません。',
         ' This release store also prevents earlier memory operations from being reordered after this store.');
       o.detail.push(J(
-        'release は、共有データを書き終えてから合図を書き込むように、先行するメモリアクセスをこの書き込みより後へ動かさないためのスレッド間の順序付けです。',
+        'release は、共有データを書き終えてから合図を書き込むよう、先行するメモリアクセスが後ろへ並べ替えられないようにする順序保証です。',
         'Release ordering keeps earlier memory operations before this store when it publishes a synchronization signal.'));
     }
     o.detail.push(J(
@@ -2990,7 +2984,7 @@ for (const n of ['casal', 'cas', 'casa', 'casl']) {
     o.title = J('比べて、合っていれば入れ替える', 'Compare and swap');
     o.pseudo = 'if (*' + (mem ? memExpr(mem) : '') + ' == ' + opShort(ops[0]) + ') *… = ' + opShort(ops[1]);
     o.summary = J(
-      'メモリの中身が期待どおりならすげ替える。1 命令で安全に行える「読んで書く」です。',
+      'メモリ上の値が期待値と一致する場合にアトミックに置換します。1 命令で安全に行える read-modify-write（CAS）命令です。',
       'Atomically swap the value only if it still matches what was expected.');
     o.terms = ['thread', 'atomic'];
   };
@@ -3030,13 +3024,13 @@ function lseLoadAtomicHandler(base) {
     if (kind === 'swp') {
       o.pseudo = dst + ' = atomic_swap(*(' + addr + '), ' + src + ')';
       o.summary = J(
-        '他のスレッドに邪魔されずに、' + addr + ' の ' + sz.ja + 'を読んで ' + dst + ' に返し、' + src + ' と入れ替える。',
+        'アトミックに ' + addr + ' の ' + sz.ja + ' を読み込んで ' + dst + ' に返し、' + src + ' と入れ替えます。',
         'Atomically swap the ' + sz.en + ' value at ' + addr + ' with ' + src + ', returning the old value in ' + dst + '.');
     } else {
       const info = LSE_ATOMIC_OPS[kind];
       o.pseudo = dst + ' = ' + info.fn + '(' + addr + ', ' + src + ')';
       o.summary = J(
-        '他のスレッドに邪魔されずに、' + addr + ' の ' + sz.ja + 'を読み込んで ' + dst + ' に返し、' + src + ' で' + info.ja + 'して書き戻す。',
+        'アトミックに ' + addr + ' の ' + sz.ja + ' を読み込んで ' + dst + ' に返し、' + src + ' で' + info.ja + 'して書き戻します。',
         'Atomically read the ' + sz.en + ' value at ' + addr + ' into ' + dst + ', apply ' + info.en + ' with ' + src + ', and store it back.');
     }
     o.terms = ['thread', 'atomic'];
@@ -3059,7 +3053,7 @@ function lseStoreAtomicHandler(base) {
       ? '*' + addr + ' ' + info.op + ' ' + src + ' /* atomic */'
       : info.fn + '(' + addr + ', ' + src + ')';
     o.summary = J(
-      '他のスレッドに邪魔されずに、' + addr + ' の ' + sz.ja + 'に ' + src + ' をアトミックに' + info.ja + 'する（元の値は捨てる）。',
+      'アトミックに ' + addr + ' の ' + sz.ja + ' に ' + src + ' を' + info.ja + 'します（元の値は破棄します）。',
       'Atomically apply ' + info.en + ' with ' + src + ' to the ' + sz.en + ' value at ' + addr + ' (discarding the previous value).');
     o.terms = ['thread', 'atomic'];
   };
@@ -3104,7 +3098,7 @@ function familyHandler(base) {
       o.title = J('小数の計算', 'Floating-point operation');
       o.pseudo = opShort(ops[0]) + ' = ' + base + '(' + ops.slice(1).map(opShort).join(', ') + ')';
       o.summary = J(
-        '浮動小数点（小数）を扱う計算です。d/s/q で始まるレジスタは小数専用です。',
+        '浮動小数点または SIMD 演算を扱う命令です。d/s/q/v で始まるレジスタは浮動小数点・SIMD 兼用で、128 ビット単位の整数処理やメモリコピーにも使われます。',
         'A floating-point operation; d/s/q registers hold floating-point values.');
       o.terms = ['float'];
     };
