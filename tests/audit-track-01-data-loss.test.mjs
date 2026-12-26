@@ -511,3 +511,26 @@ test('#10194 ERR-R2-001: refusing a dirty eviction tombstone cannot commit a sha
     await db.close();
   }
 });
+
+test('#10194 ERR-R2-002: quota failure during rollback keeps both failures visible', async () => {
+  for (const method of ['put', 'del', 'batch', 'checkpoint']) {
+    const mock = createMockIndexedDB();
+    const db = new HexDbIdbBackend({ indexedDB:mock.factory, binaryKey:'quota-rollback-' + method });
+    await db.open();
+    try {
+      await db.put('func_table', 'victim', ENC.encode('dirty'));
+      mock.setFailWalPutCount(3);
+      mock.setFailCheckpointCount(2);
+      const mutation = method === 'checkpoint' ? db.checkpoint()
+        : method === 'batch'
+          ? db.batch([{ op:'put', shard:'session_state', key:'target', value:ENC.encode('new') }])
+          : db[method]('session_state', 'target', ENC.encode('new'));
+      await assert.rejects(mutation, error => error.code === 'HEXDB_QUOTA_EXCEEDED'
+        && error.rollbackError?.name === 'QuotaExceededError');
+      assert.equal((await db.stats()).degraded, true);
+      assert.equal(await db.get('session_state', 'target'), null);
+    } finally {
+      await db.close();
+    }
+  }
+});

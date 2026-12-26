@@ -193,6 +193,21 @@ export class HexDbIdbBackend {
     }
   }
 
+  // #10194 ERR-R2-002 (tests/audit-track-01-data-loss.test.mjs):
+  // the fallback WAL write can itself hit quota. Preserve the original
+  // error code and report that eviction tombstones may not be durable.
+  async _rollbackMutation(snap, cause) {
+    try {
+      this._restoreMemoryState(snap);
+      if (snap.evictedEntries.length > 0) await this._persistWalBytes();
+    } catch (rollbackError) {
+      this._degraded = true;
+      throw Object.assign(new Error(`${cause?.message || cause}; eviction WAL rollback failed`, { cause }), {
+        name: cause?.name || 'Error', code: cause?.code, rollbackError,
+      });
+    }
+  }
+
   _adjustShardSerializedBytes(shard, delta, sizes = this._shardSerializedBytes) {
     const bytes = (sizes.get(shard) ?? EMPTY_SHARD_BYTES) + delta;
     if (bytes === EMPTY_SHARD_BYTES) sizes.delete(shard);
@@ -745,7 +760,7 @@ export class HexDbIdbBackend {
         clearedLegacyKeys = txClearedLegacy;
       }, protectedCompositeKeys, snap);
     } catch (err) {
-      this._restoreMemoryState(snap);
+      await this._rollbackMutation(snap, err);
       throw err;
     }
 
@@ -793,10 +808,7 @@ export class HexDbIdbBackend {
 
         await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
-        this._restoreMemoryState(snap);
-        if (snap.evictedEntries.length > 0) {
-          try { await this._persistWalBytes(); } catch (walErr) { this._degraded = true; if (walErr && !isQuotaError(walErr)) console.warn?.('[hexdb-idb] rollback WAL persist failed:', walErr); }
-        }
+        await this._rollbackMutation(snap, err);
         throw err;
       }
 
@@ -829,10 +841,7 @@ export class HexDbIdbBackend {
 
         await this._withQuotaRetry(() => this._persistWalBytes(), null, snap);
       } catch (err) {
-        this._restoreMemoryState(snap);
-        if (snap.evictedEntries.length > 0) {
-          try { await this._persistWalBytes(); } catch (walErr) { this._degraded = true; if (walErr && !isQuotaError(walErr)) console.warn?.('[hexdb-idb] rollback WAL persist failed:', walErr); }
-        }
+        await this._rollbackMutation(snap, err);
         throw err;
       }
 
@@ -907,10 +916,7 @@ export class HexDbIdbBackend {
 
         await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
-        this._restoreMemoryState(snap);
-        if (snap.evictedEntries.length > 0) {
-          try { await this._persistWalBytes(); } catch (walErr) { this._degraded = true; if (walErr && !isQuotaError(walErr)) console.warn?.('[hexdb-idb] rollback WAL persist failed:', walErr); }
-        }
+        await this._rollbackMutation(snap, err);
         throw err;
       }
 
