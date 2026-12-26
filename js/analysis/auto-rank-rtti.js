@@ -7,6 +7,7 @@ import { rankDictionary } from '../rank.js';
 import { encodeLexicon, scanLexicon } from './auto-rank-text.js';
 import { encodeVendor } from './auto-rank-run.js';
 import { goalFlags } from './auto-rank-score.js';
+import { hasAutoRttiMethods, visitAutoRttiMethods, autoRttiPrimaryOwner } from './cxx/stripped-rtti-resolver.js';
 
 // Automatic RTTI rows keep the token and vocabulary pass in one engine.
 // The public free-query scorer still accepts its independent callback API.
@@ -34,23 +35,22 @@ export function prepareAutoRtti(cxx, checks) {
     return name;
   });
   const hits = scanLexicon(dict, names, 12);
-  const sources = new Set();
+  const byClass = new Map();
   let previous=-1, populated=false;
   for (const row of hits) {
     if (row.index!==previous) {
       previous=row.index;
-      const methods=classes[previous].methods;
-      populated=Array.isArray(methods) && methods.length>0;
+      populated=hasAutoRttiMethods(classes[previous]);
     }
     if (!populated) continue;
     const column = columns.get(GOALS[row.id].id);
     column.matches.set(row.index, row.score);
     column.owners.set(names[row.index], row.flags);
-    sources.add(row.index);
+    byClass.set(row.index,0);
   }
-  const ids = Array.from(sources);
-  const vendors = autoVendorBatch(ids.map(i => names[i]), null);
-  const byClass = new Map(ids.map((id,i) => [id, encodeVendor(vendors[i])]));
+  const vendors = autoVendorBatch(Array.from(byClass.keys(),i=>names[i]), null);
+  let vendor=0;
+  for (const id of byClass.keys()) byClass.set(id,encodeVendor(vendors[vendor++]));
   const displayRules = encodeLexicon(checks.slice(3).map((re,i) => [7, i, re]));
   return { autoWasm:true, columns, names, dict, byClass, displayRules };
 }
@@ -81,19 +81,21 @@ export function collectAutoRtti(batch, goal, cxx, opts, toAddress) {
   const byFunction = cxx.byFunction instanceof Map ? cxx.byFunction : null;
   const extra = new Set();
   const methods = [];
-  for (const [group,selected] of classes.entries()) {
-    const cls = cxx.classes[selected.index];
+  function add(cls,group,addr,index,method=undefined) {
+    const owner = byFunction ? autoRttiPrimaryOwner(byFunction,addr) : undefined;
+    if (owner && !column.owners.has(owner)) extra.add(owner);
+    const slotIndex = Number.isInteger(method?.slotIndex) ? method.slotIndex : index;
+    methods.push({addr, group, className:cls.className, specificity:classes[group].specificity,
+      slotIndex, owner, tiny:tiny instanceof Map && tiny.has(addr),
+      fnSize:null, calleeCount:0, count:0});
+  }
+  visitAutoRttiMethods(cxx, classes, add, (cls,group) => {
     for (const [mi,method] of cls.methods.entries()) {
       const addr = toAddress(typeof method === 'object' ? method?.fnVa ?? method?.addr ?? method?.va : method);
       if (addr == null) continue;
-      const owner = byFunction?.get(addr)?.primaryOwner;
-      if (owner && !column.owners.has(owner)) extra.add(owner);
-      const slotIndex = Number.isInteger(method?.slotIndex) ? method.slotIndex : mi;
-      methods.push({addr, group, className:cls.className, specificity:selected.specificity,
-        slotIndex, owner, tiny:tiny instanceof Map && tiny.has(addr),
-        fnSize:null, calleeCount:0, count:0});
+      add(cls,group,addr,mi,method);
     }
-  }
+  });
   const n = methods.length;
   if (!n) return [];
   if (extra.size) {

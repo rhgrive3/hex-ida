@@ -972,3 +972,94 @@ test('REG-AUTO-LAZY-RTTI avoids materializing unmatched vtables and excludes emp
   assert.equal(reads,0);
   assert.deepEqual(seeds.map(seed=>seed.addr),[16n]);
 });
+
+test('REG-RTTI-RANK-SLOTS projects only selected methods and honors public edits',async()=>{
+  const {resolveStrippedCxxRtti}=await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase=0x100000000n,dataVa=imageBase+0x20000n;
+  const dataBytes=new Uint8Array(2048),dv=new DataView(dataBytes.buffer),bind=1n<<63n;
+  dataBytes.set(new TextEncoder().encode('4Coin'));
+  dv.setBigUint64(256,bind|1n,true);
+  dv.setBigUint64(264,0x20000n,true);
+  const vtables=[[0x2010n,bind|64n,0x2020n],[0x2030n,0x2010n]].map((slots,i)=>{
+    const at=512+i*64;
+    slots.forEach((value,j)=>dv.setBigUint64(at+8*j,value,true));
+    return {va:dataVa+BigInt(at),entryCount:slots.length,hasRtti:true,rttiVa:dataVa+256n,encoding:'chained_offset'};
+  });
+  const opts={imageBase,dataVa,dataBytes,vtables,textLo:imageBase+0x1000n,textHi:imageBase+0x4000n,pointerFormat:6};
+  const cxxRtti=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const cls=cxxRtti.classes[0],goal=goalFromPreset('money');
+  const prepare=()=>prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  const rttiGoals=prepare();
+  assert.equal(cls._methodsCache,null,'a name hit needs only a nonempty check');
+  const collect=()=>collectCxxRttiGoalSeeds(goal,{cxxRtti,rttiGoals});
+  const before=getWasmCallCount('auto_rtti_rank_slots');
+  const expected=collectCxxRttiGoalSeeds(goal,{cxxRtti:resolveStrippedCxxRtti(opts),matchText,vendorOf,vendorConflicts});
+  assert.deepEqual(collect(),expected);
+  assert.deepEqual(expected.map(m=>m.slotIndex),[0,2,0]);
+  assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+1);
+  assert.equal(cls._methodsCache,null,'slot projection must leave public vtables lazy');
+  const a=imageBase+0x2010n;
+  cxxRtti.byFunction.set(a,{primaryOwner:'OpaqueBox'});
+  assert.deepEqual(collect(),expected.slice(1));
+  cxxRtti.byFunction.delete(a);
+  assert.deepEqual(collect(),expected);
+  cxxRtti.byFunction.get=()=>({primaryOwner:'OpaqueBox'});
+  assert.deepEqual(collect(),[]);
+  delete cxxRtti.byFunction.get;
+  const prototype=Object.getPrototypeOf(cls);
+  const descriptor=Object.getOwnPropertyDescriptor(prototype,'methods');
+  try {
+    Object.defineProperty(prototype,'methods',{get(){return [{fnVa:47n}];}});
+    assert.deepEqual(collect().map(m=>m.addr),[47n]);
+  } finally { Object.defineProperty(prototype,'methods',descriptor); }
+  cls.methods.splice(0,cls.methods.length,{fnVa:99n,slotIndex:65537});
+  assert.deepEqual(collect().map(m=>[m.addr,m.slotIndex]),[[99n,65537]]);
+  cls.methods.length=0;
+  assert.equal(prepare().columns.get('money').matches.size,0);
+  let reads=0;
+  Object.defineProperty(cls,'methods',{get(){++reads;return [{addr:123n}];}});
+  assert.deepEqual(collect().map(m=>m.addr),[123n]);
+  assert.equal(reads,1);
+  assert.throws(()=>mode('js',collect),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-RTTI-RANK-SLOTS drops a full page of binds without narrowing the next slot',async()=>{
+  const {resolveStrippedCxxRtti}=await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase=0x100000000n,dataVa=imageBase+0x20000n,n=65537;
+  const dataBytes=new Uint8Array(128+n*8);
+  dataBytes.set(new TextEncoder().encode('4Coin'));
+  new DataView(dataBytes.buffer).setBigUint64(24,0x20000n,true);
+  const slots=new BigUint64Array(dataBytes.buffer,128,n);
+  slots.fill(1n<<63n);
+  slots[n-1]=0x1020n;
+  const cxxRtti=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,maxSlotsPerVtable:n,
+    vtables:[{va:dataVa+128n,entryCount:n,hasRtti:true,rttiVa:dataVa+16n,encoding:'chained_offset'}]});
+  const rttiGoals=prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  const before=getWasmCallCount('auto_rtti_rank_slots');
+  const seeds=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti,rttiGoals});
+  assert.deepEqual(seeds.map(m=>[m.addr,m.slotIndex]),[[imageBase+0x1020n,65536]]);
+  assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+2);
+  assert.equal(cxxRtti.classes[0]._methodsCache,null);
+});
+
+test('REG-RTTI-RANK-SLOTS honors a later class edited by the first owner lookup',async()=>{
+  const {resolveStrippedCxxRtti}=await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase=0x100000000n,dataVa=imageBase+0x20000n;
+  const dataBytes=new Uint8Array(2048),dv=new DataView(dataBytes.buffer);
+  const vtables=[0,64].map((offset,i)=>{
+    dataBytes.set(new TextEncoder().encode('4Coin'),offset);
+    dv.setBigUint64(264+offset,0x20000n+BigInt(offset),true);
+    dv.setBigUint64(512+offset,0x1000n+BigInt(offset),true);
+    return {va:dataVa+BigInt(512+offset),entryCount:1,hasRtti:true,
+      rttiVa:dataVa+BigInt(256+offset),encoding:'chained_offset'};
+  });
+  const cxxRtti=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,vtables,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n});
+  const rttiGoals=prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  cxxRtti.byFunction.get=addr=>{
+    if(addr===imageBase+0x1000n) cxxRtti.classes[1].methods[0].fnVa=123n;
+  };
+  const seeds=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti,rttiGoals});
+  assert.deepEqual(seeds.map(m=>m.addr),[imageBase+0x1000n,123n]);
+});

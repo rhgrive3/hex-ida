@@ -134,7 +134,22 @@ chunk and explicit JS interfaces.
   (start, end, prefix max end) triples. The result matches mode 1,
   with n u64 ends followed by ceil(n/32) carry words.
 
+  Mode 3 uses a u32 declared-end count, a u32 successor presence flag,
+  a u64 successor, n u64 starts and the declared prefix of u64 ends.
+  Sparse records in increasing row order contain a row and flags (u32)
+  followed by the topology cap and two loader bounds (u64). The region
+  triples and 8*ceil(n/64) reserved bytes follow. Output matches mode 2.
+
 ### Automatic map batches
+
+- Structure 28 modes 7 and 8 share one lease of 8 + 8n + 20*65536 bytes
+  with a zero split and 65536–884735 rows. Mode 7 reads n u64 targets after
+  two header words. It replaces the targets with n u32 IDs and n stable
+  row indices. Word 0 returns the distinct count or zero to request the
+  paged native sort on the original input. Workspace holds 65536 u64 keys,
+  65536 u32 run ends and 131072 u32 hash slots reused for sorted IDs.
+  After reading the indices, mode 8 expands the sorted targets in place
+  and replaces the sorted IDs with exclusive run ends.
 
 - Tree 14 mode 2 takes 2 + 3n u32 words. The total and one padding word
   precede n f64 slots and n masks. Bits 0–3 signal owner, shared, vtable
@@ -196,6 +211,11 @@ fails the report with `AUTO_WASM_REQUIRED`.
   Tags starting at 2 are UTF-16 spelling ranks shared by both columns.
   Only string pairs compare by rank. Hits require matching types and
   values. Both modes retain the 4 MiB limit.
+  Mode 37 extends mode 34's four-word header with six source lengths for
+  strings, APIs, hints, read-modify-write sites, xrefs and callers. It
+  uses up to 8 MiB with no probes or prior rows. Eager results combine
+  a 20-bit index and membership bits 20–25 in source order. Lazy indices
+  retain their original encoding.
   Shared evidence uses both high bits of the unit count and four words per
   card. Tree 13 mode 2 updates two binding views from one method record.
   Tree 35 mode 1 reuses the prior handle and flags as the result handle and
