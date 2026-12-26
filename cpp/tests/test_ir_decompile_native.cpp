@@ -744,6 +744,8 @@ static void test_import_tail_returns() {
       {"j0f", fallback, "void wrapper(", "j0f(", true},
       {"cabs", verified, "void wrapper(", "cabs(", true},
       {"opaque", verified, "void wrapper(", "opaque(", true},
+      {"getuid", verified, "void wrapper(", "getuid(", true},
+      {"htons", verified, "void wrapper(", "htons(", true},
       {"memcmp", verified, "uint64_t wrapper(", "memcmp(", true, "uint64_t"},
       {"memcmp", verified, "void wrapper(", "memcmp(", false, "void"},
   };
@@ -802,6 +804,14 @@ static void test_verified_bl_returns() {
       {plain, 4u, "free", verified, "void wrapper(", "free("},
       {plain, 4u, "memcmp", verified, "int32_t wrapper(", " = memcmp(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
       {plain, 4u, "strlen", verified, "uint64_t wrapper(", " = strlen(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      // PR #10186: the generic table calls all three results int. A signed
+      // wrapper changes getuid() == 0x80000001 into -2147483647. Preserve the
+      // existing carrier until an exact declaration proves width and sign.
+      {plain, 4u, "getuid", verified, "int64_t wrapper(", "return getuid();"},
+      {plain, 4u, "getuid", verified, "int64_t wrapper(", " = getuid();", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      {plain, 4u, "htonl", verified, "int64_t wrapper(", "return htonl("},
+      {plain, 4u, "htons", verified, "int64_t wrapper(", "return htons("},
+      {plain, 4u, "htons", verified, "int64_t wrapper(", " = htons(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
       {plain, 4u, "memcmp", inferred, "int64_t wrapper(", "memcmp("},
       {plain, 4u, "strlen", 0u, "int64_t wrapper(", "strlen("},
       {plain, 4u, "opaque", inferred, "int64_t wrapper(", "opaque("},

@@ -1668,7 +1668,8 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
 
 // Sibling branches and proven direct BL/RET wrappers both forward the
 // callee's return registers. Recover that shape only from a known ABI.
-static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite& site, bool local_gp) {
+static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite& site,
+                                        hex::StringView name, bool local_gp) {
   if (!site.has_proto || !in.protos || !in.protos->resolve) return CType::unknown();
   hex::abi::CallPrototype proto{};
   // PR #10186, comment 5057967506 (test_import_tail_returns): naming a
@@ -1696,15 +1697,24 @@ static CType forwarded_call_return_type(const IrV2Inputs& in, const SsaCallSite&
     return CType::unknown();
   }
   using AbiClass = hex::abi::AbiClass;
-  // PR #10186, test_verified_bl_returns: the default unsigned carrier of
-  // an untyped BL is not evidence for size_t. Require both ABI lookups to
-  // agree on a verified pointer or explicitly signed/unsigned GP result.
-  if (local_gp) {
+  // PR #10186, test_verified_bl_returns and test_import_tail_returns:
+  // KnownSig models getuid as int. Requiring the exact C declaration
+  // avoids turning uid_t 0x80000001 into a negative wrapper result.
+  if (local_gp || (verified_library && (ret.abi_class == AbiClass::INTEGER ||
+                                        ret.abi_class == AbiClass::POINTER))) {
     if (!verified_library || ret.bits != site.abi.ret.bits) return CType::unknown();
     if (ret.abi_class != AbiClass::POINTER &&
         (ret.abi_class != AbiClass::INTEGER || (ret.bits != 32u && ret.bits != 64u) ||
          proto.ret.is_signed != (site.abi.ret.is_signed ? hex::abi::TriBool::TRUE_VAL
                                                        : hex::abi::TriBool::FALSE_VAL))) return CType::unknown();
+    const bool pointer = ret.abi_class == AbiClass::POINTER;
+    const auto bits = static_cast<uint8_t>(ret.bits);
+    const auto candidate = pointer ? CType::ptr_to(CType::void_t())
+                                   : site.abi.ret.is_signed ? CType::i(bits) : CType::u(bits);
+    const auto* sig = library_signature(site, name, site.arg_count, candidate);
+    if (!sig || (pointer ? !sig->ret_type.ptr_depth : sig->ret_type.kind != candidate.kind))
+      return CType::unknown();
+    return candidate;
   }
   if (ret.is_void) return CType::void_t();
   if (ret.abi_class == AbiClass::POINTER && ret.bits == 64u) {
@@ -1730,7 +1740,8 @@ static bool same_return_type(const CType& a, const CType& b) {
 // Require the exact call result on every reachable return, without other
 // consumers or conversions (e.g. SXTW X0,W0 establishes a wider result).
 static CType forwarded_library_gp_type(const IrV2Inputs& in, const SsaFunction& fn,
-                                       const SsaCallAbiTable& table, uint32_t returns) {
+                                       const SsaCallAbiTable& table, uint32_t returns,
+                                       const char* const* names, const uint32_t* lens) {
   if (!returns || returns > table.count || fn.ret_abi_ambiguous ||
       fn.ret_gp_x1 != kNoVal || fn.hfa_count) return CType::unknown();
   CType common = CType::unknown();
@@ -1764,7 +1775,7 @@ static CType forwarded_library_gp_type(const IrV2Inputs& in, const SsaFunction& 
     if (end == start || fn.dec[end - 1u].pc != call.pc ||
         fn.dec[end - 1u].target_addr != site.target) return CType::unknown();
 
-    const CType type = forwarded_call_return_type(in, site, true);
+    const CType type = forwarded_call_return_type(in, site, {names[i], lens[i]}, true);
     if (!type.is_known() || (common.is_known() && !same_return_type(common, type))) return CType::unknown();
     common = type;
     --returns;
@@ -3246,7 +3257,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                            : fn.ret_is_fp ? CType::f(rw)
                                         : (rw == 32u ? CType::u(32u) : CType::i(rw));
     if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
-      const auto forwarded = forwarded_library_gp_type(in, fn, table, local_returns);
+      const auto forwarded = forwarded_library_gp_type(in, fn, table, local_returns,
+                                                        callee_names, callee_name_lens);
       if (forwarded.is_known()) {
         backend_cfg.ret_type = forwarded;
         backend_cfg.forwards_library_gp = true;
@@ -3354,7 +3366,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const SsaCallSite& site = table.sites[i];
     const IrInst& call = fn.insts[site.call_inst_id];
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
-    const CType type = forwarded_call_return_type(in, site, false);
+    const CType type = forwarded_call_return_type(in, site, {callee_names[i], callee_name_lens[i]}, false);
     if (!type.is_known() ||
         (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;

@@ -387,11 +387,14 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ios-hubs-'));
 try {
   let tilDir = path.join(ROOT, 'dist/til-hub');
   let sigDir = path.join(ROOT, 'dist/hexsig-hub');
-  if (!fs.existsSync(tilDir)) {
+  // Snapshot both paths before yielding to concurrent pack builders.
+  const buildTil = !fs.existsSync(tilDir);
+  const buildSig = !fs.existsSync(sigDir);
+  if (buildTil) {
     tilDir = path.join(scratch, 'til-hub');
     await buildTilHub({ outDir: tilDir, quiet: true });
   }
-  if (!fs.existsSync(sigDir)) {
+  if (buildSig) {
     sigDir = path.join(scratch, 'hexsig-hub');
     runImportRizinSigdb({ outDir: sigDir, quiet: true });
   }

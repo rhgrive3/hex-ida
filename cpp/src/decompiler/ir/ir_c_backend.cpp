@@ -220,12 +220,14 @@ static DisplayCcmpCset match_display_ccmp_cset(const IrInst* insts, uint32_t cou
   return p;
 }
 
+}  // namespace
+
 // REG-IR-LIBC-PROTOTYPES (test_known_c_library_declarations): malloc's
 // X0 can be used as either a pointer or an integer. The C declaration is
 // void *malloc(size_t) in both cases. A symbol spelling alone, a user
 // prototype or caller-inferred arity cannot establish this contract.
-static const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
-                                        uint32_t argc, const CType& result) {
+const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
+                                  uint32_t argc, const CType& result) {
   using Class = hex::abi::AbiClass;
   using Return = hex::decomp::ir::CallReturnKind;
   if (!site.library_proto || !site.has_arg_proto() || !site.ret_declared ||
@@ -281,6 +283,8 @@ static const CFuncSig* library_signature(const SsaCallSite& site, hex::StringVie
   }
   return nullptr;
 }
+
+namespace {
 
 static inline CType ctype_from_ir_inst(const IrInst& ins) {
   const bool is_q128 = (ins.width == 128u || ins.vec_subview == VEC_SUB_Q || ins.mem_bytes == 16u);

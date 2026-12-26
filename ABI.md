@@ -37,7 +37,7 @@
 
 #### ARM64 call results and Darwin arguments
 
-A direct `BL` to a verified library import can supply the enclosing function's integer or pointer return type when every reachable return forwards the same type unchanged. The engine checks both the SSA result and the decoded instructions before `RET`. A conversion, an unrelated exit or a user-supplied return type prevents this inference. See `test_verified_bl_returns`.
+For verified library imports, integer and pointer return recovery requires a matching C declaration in the backend. The coarse prototype table alone can misrepresent signedness, for example on `getuid`. A direct `BL` can supply the enclosing function's integer or pointer return type when every reachable return forwards the same type unchanged. The engine checks both the SSA result and the decoded instructions before `RET`. A conversion, an unrelated exit or a user-supplied return type prevents this inference. See `test_verified_bl_returns`.
 
 For Darwin C calls in a verified fixed frame, a scalar `LDR D0` can supply both a register argument and an eight-byte frame store. The call snapshot and store must refer to the same live value. Replay preserves its bits and clears the upper lane of V0. The variadic argument extent remains unknown. See `test_darwin_loaded_d0`.
 

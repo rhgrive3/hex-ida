@@ -665,7 +665,7 @@ describe('Review Item 5.2 — iOS arm64 Game Library Signatures', () => {
     assert.ok(byScannerSig.constants.includes(0x6a09e667n));
   });
 
-  it('V6Workbench wires getFunctionAnchors into createHexSigAutoScanner and refines requireAnchor signatures after callgraph stage', async () => {
+  it('V6Workbench wires getFunctionAnchors into createHexSigAutoScanner and refines requireAnchor signatures after callgraph stage', async (t) => {
     const { V6Workbench } = await import('../js/ui/v6-workbench-bridge.js');
     const db = buildBuiltinHexSigDb();
     const inflateEntry = db.entries.find((e) => e.symbolName === 'inflateInit2_' && e.archId === HEXSIG_ARCH_ARM64);
@@ -674,12 +674,28 @@ describe('Review Item 5.2 — iOS arm64 Game Library Signatures', () => {
     const wb = new V6Workbench(null, {
       hexdbFactory: () => ({ open: async () => {}, close: async () => {} }),
     });
+    t.after(() => wb.dispose());
     wb.hexsigIndex.libs = db.libs;
     for (const entry of db.entries) wb.hexsigIndex.addEntry(entry);
 
     let xrefsReady = false;
     let anchorCalls = 0;
     const inflateBytes = materializeArm64FromEntry(inflateEntry);
+
+    // #10186: a cold WASM scan can still be running after 120 ms. Observe
+    // the terminal stage so the post-callgraph pass has finished.
+    const finished = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off();
+        reject(new Error('iOS signature auto-analysis timeout'));
+      }, 5000);
+      const off = wb.subscribeAutoAnalysis(({ staged }) => {
+        if ([AUTO_ANALYSIS_STATUS.IDLE, AUTO_ANALYSIS_STATUS.RUNNING].includes(staged.status)) return;
+        clearTimeout(timer);
+        off();
+        resolve(staged);
+      });
+    });
 
     wb.onBinaryReady({ sha256: 'v6_anchor_e2e_bin', sliceIndex: 0 }, {
       getBinaryMeta: () => ({ platform: 'ios', arch: 'arm64', format: 'macho' }),
@@ -708,9 +724,7 @@ describe('Review Item 5.2 — iOS arm64 Game Library Signatures', () => {
       rankGoalCandidates: async () => ({ count: 0, candidates: [] }),
     });
 
-    await new Promise((r) => setTimeout(r, 120));
-
-    const st = wb.getAutoAnalysisState().staged;
+    const st = await finished;
     assert.equal(st.status, AUTO_ANALYSIS_STATUS.DONE);
     assert.ok(anchorCalls >= 2, 'getFunctionAnchors must be passed to HexSig scanner in Stage 1 and post-callgraph pass');
     assert.equal(st.stages.names.hexsigCount, 1);
@@ -725,6 +739,5 @@ describe('Review Item 5.2 — iOS arm64 Game Library Signatures', () => {
       false,
       'unrelated stripped function must not be misnamed',
     );
-    wb.dispose();
   });
 });
