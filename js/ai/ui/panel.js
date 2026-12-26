@@ -74,12 +74,7 @@ export function createPanel({ session, handlers }) {
   const close = uiButton('✕', {
     cls: 'ai-icon-button', ariaLabel: pick('閉じる', 'Close'), onClick: () => handlers.onClose(),
   });
-  /*
-   * Mode is the primary decision and stays in the header with Close, now
-   * behind which chat you are in. Style and scope are turn settings and live
-   * in the scrollable context row: at a 340px docked width all four controls
-   * in one row clipped their own labels.
-   */
+  // Mode, style and scope share the disclosure below the composer.
   head.append(sessionButton, newChat, close);
 
   /* ── context bar ────────────────────────────────────────── */
@@ -137,6 +132,7 @@ export function createPanel({ session, handlers }) {
     openModelMenu({ button: modelChip, session, capabilities, ja: isJa(), onChange: () => applySelection() });
   });
   const options = h('div', 'ai-composer-options');
+  options.id = 'ai-composer-options';
   options.hidden = true;
   options.append(modes, styles, scopeChip);
   const settings = uiButton(pick('設定', 'Options'), {
@@ -146,6 +142,7 @@ export function createPanel({ session, handlers }) {
       settings.setAttribute('aria-expanded', String(!options.hidden));
     },
   });
+  settings.setAttribute('aria-controls', options.id);
   settings.setAttribute('aria-expanded', 'false');
   composerBar.append(settings, modelChip, stop, options);
   composer.append(input, send, composerBar);

@@ -27,6 +27,32 @@ await run(async ({ browser }) => {
     }
 
     await openSourceList(page); // where a phone keeps the launcher
+    if (name === 'phone') {
+      // REG-AI-LAUNCHER: the label used to occupy the spinner pseudo-element.
+      // A wide portrait list row and an icon-only landscape cell share the mark.
+      for (const [w, h] of [[width, height], [height, width]]) {
+        await page.setViewportSize({ width: w, height: h });
+        const state = await page.evaluate(() => {
+          const launcher = window.__hexAi.launcher;
+          launcher.setState('running');
+          const node = launcher.root;
+          const ring = getComputedStyle(node, '::after');
+          const label = getComputedStyle(node, '::before');
+          const icon = node.querySelector('.ai-launcher-mark').getBoundingClientRect();
+          const centre = node.getBoundingClientRect().left + parseFloat(ring.left) + parseFloat(ring.width) / 2;
+          const result = {
+            offset: centre - (icon.left + icon.width / 2),
+            visible: ring.display !== 'none' && ring.position === 'absolute' && parseFloat(ring.height) > icon.height,
+            label: label.display !== 'none' && label.content.includes('AI'),
+          };
+          launcher.setState('idle');
+          return result;
+        });
+        check(`phone ${w}: the running ring stays on the icon`, state.visible && Math.abs(state.offset) < 1 &&
+          state.label === (w < h), JSON.stringify(state));
+      }
+      await page.setViewportSize({ width, height });
+    }
     const closed = await page.evaluate(() => {
       const launcher = document.getElementById('ai-launcher');
       const rect = launcher.getBoundingClientRect();
@@ -61,11 +87,6 @@ await run(async ({ browser }) => {
       const panel = document.getElementById('ai-panel');
       const rect = panel.getBoundingClientRect();
       const app = document.getElementById('app').getBoundingClientRect();
-      const segmentedValues = (root) => new Set([...root.querySelectorAll('.ai-seg')].map((node) => node.dataset.value));
-      const modeToggle = [...panel.querySelectorAll('.ai-panel-head .ai-segmented')]
-        .some((root) => { const values = segmentedValues(root); return values.has('chat') && values.has('agent'); });
-      const styleToggle = [...panel.querySelectorAll('.ai-context-bar .ai-segmented')]
-        .some((root) => { const values = segmentedValues(root); return values.has('beginner') && values.has('analyst'); });
       return {
         hidden: panel.hidden,
         layout: panel.dataset.layout,
@@ -77,14 +98,37 @@ await run(async ({ browser }) => {
         role: panel.getAttribute('role'),
         modal: panel.getAttribute('aria-modal'),
         composer: !!panel.querySelector('.ai-input'),
-        modeToggle,
-        styleToggle,
       };
     });
     check(`${name}: opens as the ${expectedLayout} layout`, open.hidden === false && open.layout === expectedLayout, open.layout);
     check(`${name}: panel stays inside the viewport`, open.rect.right <= width + 1 && open.rect.bottom <= height + 1 && open.rect.x >= -1, JSON.stringify(open.rect));
     check(`${name}: focus moves to the composer`, /ai-input/.test(open.focus || ''), String(open.focus));
-    check(`${name}: mode and style toggles are both present`, open.modeToggle && open.styleToggle && open.composer);
+    // REG-AI-LAUNCHER: exercise the same disclosure a reader uses.
+    const toggle = page.locator('.ai-options-toggle');
+    const options = page.locator('.ai-composer-options');
+    check(`${name}: settings start collapsed`, await toggle.getAttribute('aria-expanded') === 'false' && await options.isHidden());
+    await toggle.click();
+    const controls = await options.evaluate(el => {
+      const groups = [...el.querySelectorAll('.ai-segmented')].map(group =>
+        [...group.querySelectorAll('.ai-seg')].filter(button => button.getClientRects().length).map(button => button.dataset.value));
+      const targets = [...el.querySelectorAll('button'), document.querySelector('.ai-options-toggle')];
+      return {
+        groups, id: el.id,
+        fits: targets.every(button => {
+          const box = button.getBoundingClientRect();
+          return box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1 &&
+            (!matchMedia('(pointer: coarse)').matches || box.height >= 44);
+        }),
+      };
+    });
+    check(`${name}: mode and style toggles are both present`, open.composer &&
+      controls.groups.some(g => g.includes('chat') && g.includes('agent')) &&
+      controls.groups.some(g => g.includes('beginner') && g.includes('analyst')), JSON.stringify(controls));
+    check(`${name}: the settings button names the visible controls and they fit`,
+      controls.fits && !!controls.id && await toggle.getAttribute('aria-controls') === controls.id &&
+      await toggle.getAttribute('aria-expanded') === 'true' && await options.isVisible(), JSON.stringify(controls));
+    await toggle.click();
+    check(`${name}: collapsing settings hides the controls`, await toggle.getAttribute('aria-expanded') === 'false' && await options.isHidden());
     check(`${name}: launcher reports the open state`, open.expanded === 'true');
     if (expectedLayout === 'dock') {
       check(`${name}: docked panel shrinks the workspace instead of covering it`, open.docked === true);
@@ -256,6 +300,7 @@ await run(async ({ browser }) => {
     return {
       state: launcher.dataset.state,
       busy: launcher.getAttribute('aria-busy'),
+      anchored: getComputedStyle(launcher).position !== 'static' && parseFloat(ring.width) <= launcher.clientWidth,
       top: parseFloat(ring.top),
       right: parseFloat(ring.right),
       bottom: parseFloat(ring.bottom),
@@ -267,7 +312,7 @@ await run(async ({ browser }) => {
     };
   });
   check('running launcher uses a complete inset ring instead of a clipped missing segment',
-    runningRing.state === 'running' && runningRing.busy === 'true' &&
+    runningRing.anchored && runningRing.state === 'running' && runningRing.busy === 'true' &&
     runningRing.top >= 0 && runningRing.right >= 0 && runningRing.bottom >= 0 && runningRing.left >= 0 &&
     runningRing.borderTopWidth > 0 && runningRing.borderTopStyle === 'solid' &&
     runningRing.animationName === 'ai-launcher-spin' && runningRing.pointerEvents === 'none',
@@ -278,9 +323,10 @@ await run(async ({ browser }) => {
     await page.waitForTimeout(300);
     const badge = await page.evaluate(() => {
       const launcher = document.getElementById('ai-launcher');
-      return { unread: launcher.dataset.unread, state: launcher.dataset.state, hidden: document.getElementById('ai-panel').hidden };
+      return { unread: launcher.dataset.unread, state: launcher.dataset.state,
+        anchored: launcher.querySelector('.ai-launcher-badge').offsetParent === launcher, hidden: document.getElementById('ai-panel').hidden };
     });
-    check('an answer that arrives while closed marks the launcher unread', badge.unread === '1' && badge.state === 'attention', JSON.stringify(badge));
+    check('an answer that arrives while closed marks the launcher unread', badge.anchored && badge.unread === '1' && badge.state === 'attention', JSON.stringify(badge));
     await page.click('#ai-launcher');
     await page.waitForTimeout(200);
     const cleared = await page.evaluate(() => document.getElementById('ai-launcher').dataset.unread);

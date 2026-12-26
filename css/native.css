@@ -265,7 +265,10 @@
   .ui-command-center .ui-global-command { min-height: 0; height: 28px; border: 0; background: transparent; font-size: 13px; outline: 0; }
   .ui-command-center .ui-command-key { display: none; }
   .ui-more-button { order: 5; }
-  .ui-product-chrome .ai-launcher.is-docked { order: 6; position: static; width: 30px; height: 28px; min-width: 0; min-height: 0; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label); box-shadow: none; }
+  /* REG-AI-LAUNCHER (ai-ui-launcher.mjs): a static 30×28 button put
+     the running ring and unread badge on the entire toolbar. */
+  .ui-product-chrome .ai-launcher.is-docked { order: 6; position: relative; inset: auto; width: 44px; height: 44px; border: 0; border-radius: 6px; background: transparent; color: var(--nt-label); box-shadow: none; }
+  .ui-product-chrome .ai-launcher-badge { top: 0; right: 0; }
   .ui-product-chrome .ai-launcher .ai-launcher-mark { width: 19px; height: 19px; }
 
   /* path of the selected line; the view switch stands in the toolbar */
@@ -322,7 +325,7 @@
   .ui-function-list .ui-function-list-row { height: 44px; font-size: 13px; }
   .app > .addrbar { height: 44px; } .addrbar > :is(button, .addr-cur, .addr-region) { height: 44px; }
   .addrbar .addr-star { width: 44px; }
-  .ui-product-chrome :is(.ui-chrome-back, .ui-chrome-forward, .ui-more-button), .ui-product-chrome .ai-launcher.is-docked { width: 44px; height: 44px; }
+  .ui-product-chrome :is(.ui-chrome-back, .ui-chrome-forward, .ui-more-button) { width: 44px; height: 44px; }
   :root .ui-screen[data-screen="explorer"] .ui-tab-rail { top: 232px; } :root .ui-screen[data-screen="explorer"] .ui-tab { min-height: 40px; height: 40px; font-size: 15px; } .ui-explorer-controls { height: 48px; }
   .segmented { height: 34px; } .app .segmented .seg { height: 30px; } .addrbar .addr-modes { top: 9px; } .app #btn-explain { height: 34px; }
   .ui-command-center, .ui-command-center .ui-global-command { height: 36px; }
@@ -462,7 +465,9 @@
   .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { position: relative; inset: auto; display: flex; flex-direction: row; justify-content: flex-start; align-items: center; gap: 12px; width: 100%; min-width: 0; height: 44px; min-height: 0; margin: 0; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; color: var(--nt-label); box-shadow: none; font: 400 15px var(--ui-sans); }
   .ui-bottom-nav .ui-nav-item::after, .ui-bottom-nav .ui-nav-item::before { content: none; }
   .ui-bottom-nav .ui-nav-item .ui-nav-icon, .ui-bottom-nav .ai-launcher .ai-launcher-mark { width: 20px; height: 20px; color: var(--nt-tint); }
-  .ui-bottom-nav .ui-nav-label { font: inherit; line-height: 1; color: inherit; } .ui-bottom-nav .ai-launcher::after { content: "AI"; position: static; display: block; width: auto; height: auto; margin: 0; font: inherit; background: none; }
+  .ui-bottom-nav .ui-nav-label { font: inherit; line-height: 1; color: inherit; } .ui-bottom-nav .ai-launcher::before { content: "AI"; order: 1; }
+  /* Reserve ::after for the spinner. Centre it on the icon, not the whole row. */
+  .ui-bottom-nav .ai-launcher[data-state="running"]::after { inset: 4px auto 4px 2px; width: 36px; }
   .app > .ui-bottom-nav .ui-nav-item[aria-current="page"] { background: var(--nt-rest); color: var(--nt-label); font-weight: 500; }
   .nt-side-open > .ui-function-list { display: flex; flex-direction: column; top: calc(var(--ui-safe-top, 0px) + 298px); bottom: var(--ui-safe-bottom); height: auto; min-height: 0; padding-bottom: 32px; background: transparent; }
   .nt-side-open > .ui-function-list::before { content: attr(aria-label); margin: 0 20px 6px; color: var(--nt-label-2); font-size: 12px; font-weight: 600; }
@@ -847,11 +852,14 @@ html.ai-docked .nt-ins-facts { display: none; }
 .ai-panel .ai-empty-suggestions .ai-chip { position: relative; display: block; width: 100%; min-height: 36px; padding: 6px 14px; border: 0; border-radius: 0; background: transparent; color: var(--nt-label); font-size: 13px; text-align: left; }
 .ai-panel .ai-empty-suggestions .ai-chip + .ai-chip::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 1px; background: var(--nt-hair); }
 .ai-panel .ai-chip { min-height: 26px; border: 0; border-radius: 6px; background: var(--nt-fill-2); color: var(--nt-label); font-size: 12px; font-weight: 400; } .ai-panel :is(.ai-options-toggle, .ai-model-chip) { background: transparent; color: var(--nt-label-2); }
+.ai-panel .ai-options-toggle[aria-expanded="true"] { background: var(--nt-fill-2); color: var(--nt-label); }
 .ai-panel .ai-composer { border: 0; border-top: 1px solid var(--nt-hair); background: var(--nt-pane); }
 .ai-panel .ai-input { min-height: 34px; padding: 7px 12px; border: 0; border-radius: 8px; background: var(--nt-field); box-shadow: 0 0 0 .5px var(--nt-edge); color: var(--nt-label); font-size: 13px; line-height: 20px; } .ai-panel .ai-input:focus-visible { outline: 0; box-shadow: 0 0 0 3px color-mix(in srgb, var(--nt-tint) 55%, transparent); }
 .ai-panel .ai-send { width: 30px; height: 30px; min-width: 0; min-height: 0; align-self: end; margin-bottom: 2px; border: 0; border-radius: 50%; background: var(--nt-select); color: #fff; box-shadow: none; }
 @media (pointer: coarse), (max-width: 743.98px) {
-  .ai-panel .ai-icon-button { width: 44px; height: 44px; } .ai-panel .ai-chip { min-height: 36px; font-size: 14px; } .ai-panel .ai-empty-suggestions .ai-chip { min-height: 44px; font-size: 16px; }
+  .ai-panel .ai-icon-button { width: 44px; height: 44px; } .ai-panel .ai-chip { min-height: 36px; font-size: 14px; }
+  .ai-panel .ai-composer-bar :is(.ai-options-toggle, .ai-scope-chip, .ai-seg) { min-height: 44px; }
+  .ai-panel .ai-empty-suggestions .ai-chip { min-height: 44px; font-size: 16px; }
   .ai-panel .ai-input { min-height: 44px; padding: 11px 14px; border-radius: 12px; font-size: 16px; } .ai-panel .ai-send { width: 36px; height: 36px; margin-bottom: 4px; } .ai-panel .ai-session-button { font-size: 16px; } .ai-panel .ai-context-bar .ai-context-chip { min-height: 36px; font-size: 12px; }
 }
 /* with the column open there is not room for the switch beside the title */
@@ -915,7 +923,8 @@ html.ai-docked .nt-ins-facts { display: none; }
   .product-ui-ready .app { padding-right: var(--ui-safe-right); }
   .app.ui-code-route > .colhead { display: none; }
   .nt-side-open > .titlebar { height: 48px; padding-top: 2px; }
-  .nt-side-open > .ui-bottom-nav { top: calc(var(--ui-safe-top, 0px) + 50px); display: grid; grid-template-columns: repeat(5, 1fr); padding: 0 8px; } .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { justify-content: center; padding: 0; } .nt-side-open .ui-nav-label, .nt-side-open .ai-launcher::after { display: none !important; }
+  .nt-side-open > .ui-bottom-nav { top: calc(var(--ui-safe-top, 0px) + 50px); display: grid; grid-template-columns: repeat(5, 1fr); padding: 0 8px; } .app > .ui-bottom-nav :is(.ui-nav-item, .ai-launcher.is-docked) { justify-content: center; padding: 0; } .nt-side-open .ui-nav-label, .nt-side-open .ai-launcher::before { display: none !important; }
+  .nt-side-open .ai-launcher[data-state="running"]::after { left: calc(50% - 18px); }
   .nt-side-open > .ui-function-list { top: calc(var(--ui-safe-top, 0px) + 102px); }
   .app:is(.ui-code-route, [data-at="function"]):not(:has(#empty:not([hidden]))) > .nt-inspector { grid-template: 36px / auto minmax(0, 1fr) auto; }
   .nt-inspector::after { content: none; } .nt-ins-code { display: none; } .nt-ins-actions { grid-area: 1 / 1; } .nt-ins-note.nt-ins-note { grid-area: 1 / 2; align-self: center; padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .nt-ins-facts { grid-area: 1 / 3; } .nt-ins-action { height: 36px; }

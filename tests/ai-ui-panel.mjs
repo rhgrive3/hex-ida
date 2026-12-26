@@ -116,7 +116,7 @@ await run(async ({ browser }) => {
     context: document.querySelector('.ai-context-chip').textContent,
   }));
   check('an empty conversation offers a starting point', emptyState.suggestions >= 2, String(emptyState.suggestions));
-  check('the context bar names the scope and the current context', /自動/.test(emptyState.scope) && emptyState.context.length > 0, emptyState.scope + ' / ' + emptyState.context);
+  check('the panel names the scope and the current context', /自動/.test(emptyState.scope) && emptyState.context.length > 0, emptyState.scope + ' / ' + emptyState.context);
 
   await ask(page, 'この関数の役割');
   await page.waitForTimeout(300);
@@ -151,10 +151,12 @@ await run(async ({ browser }) => {
   /* Chat mode keeps the tool timeline out of the way. */
   check('chat mode does not show an agent timeline', answered.activity.length === 0, JSON.stringify(answered.activity));
 
-  const modeSwitch = await page.evaluate(() => {
-    document.querySelectorAll('.ai-panel-head .ai-seg')[1].click();
-    return { mode: window.__hexAi.session.mode, pressed: document.querySelectorAll('.ai-panel-head .ai-seg')[1].getAttribute('aria-selected') };
-  });
+  const options = page.locator('.ai-options-toggle');
+  await options.click();
+  const agent = page.locator('.ai-composer-options .ai-seg[data-value="agent"]');
+  await agent.click();
+  const modeSwitch = { mode: await page.evaluate(() => window.__hexAi.session.mode), pressed: await agent.getAttribute('aria-selected') };
+  await options.click();
   check('the Agent toggle switches the session mode', modeSwitch.mode === 'agent' && modeSwitch.pressed === 'true', JSON.stringify(modeSwitch));
 
   await ask(page, 'XPが増える場所を探して');
@@ -177,7 +179,9 @@ await run(async ({ browser }) => {
   });
   check('beginner answers fold the evidence behind "why"', beginnerFold.fold === true && !beginnerFold.open, JSON.stringify(beginnerFold));
 
-  await page.evaluate(() => [...document.querySelectorAll('.ai-context-bar .ai-seg')].find((n) => n.dataset.value === 'analyst').click());
+  await options.click();
+  await page.click('.ai-composer-options .ai-seg[data-value="analyst"]');
+  await options.click();
   await ask(page, '同じ質問を解析者向けに');
   await page.waitForTimeout(300);
   const analystTurn = await page.evaluate(() => {
@@ -193,12 +197,11 @@ await run(async ({ browser }) => {
   check('the engine receives the selected style', analystTurn.askedStyle === 'analyst');
 
   /* Scope */
-  const scoped = await page.evaluate(async () => {
-    window.__hexAi.session.setScope('binary');
-    document.querySelector('.ai-scope-chip').click();
-    return { label: document.querySelector('.ai-scope-chip').textContent };
-  });
-  await page.keyboard.press('Escape');
+  await options.click();
+  await page.click('.ai-scope-chip');
+  await page.getByRole('menuitemcheckbox', { name: 'バイナリ全体' }).click();
+  const scoped = { label: await page.locator('.ai-scope-chip').innerText() };
+  await options.click();
   await ask(page, 'スコープの確認');
   await page.waitForTimeout(250);
   const scopeUsed = await page.evaluate(() => window.__hexStub.calls[window.__hexStub.calls.length - 1].scope);
