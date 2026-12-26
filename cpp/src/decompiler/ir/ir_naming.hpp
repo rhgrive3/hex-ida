@@ -80,6 +80,7 @@ struct IrCallSymbolEntry {
 
 struct IrNamingConfig {
   bool is_swift_abi = false;
+  bool display_receiver = false;
   const char* default_func_name = nullptr;
   uint32_t default_func_name_len = 0u;
   uint64_t func_addr = 0ULL;
@@ -139,6 +140,7 @@ const char* resolve_ir_struct_field_name(
     const hex::decompiler::UserDecompileContext* user_ctx,
     const IrNameTable* table,
     uint32_t base_inst_idx,
-    uint32_t offset);
+    uint32_t offset,
+    const StructFieldEntry** field = nullptr);
 
 }  // namespace hex::decompiler::ir

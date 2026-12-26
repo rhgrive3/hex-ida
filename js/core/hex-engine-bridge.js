@@ -7777,6 +7777,23 @@ function tryDecompileCleanup(ex, domain, method, reason) {
   }
 }
 
+// #10090: a stale or uncertain receiver must never be rebound to this
+// function by either the native bridge or a manual presentation overlay.
+// Regression: tests/decompiler/wasm-first-migration.test.mjs.
+export function scopedArm64CxxEvidence(cxx, addr) {
+  if (!cxx || typeof cxx !== 'object') return null;
+  const rec = cxx.receiver;
+  if (rec && typeof rec === 'object') {
+    if ((rec.functionAddress != null && parseAddressBigIntForUserCtx(rec.functionAddress) !== addr)
+        || (rec.receiverRole != null && rec.receiverRole !== 'this')
+        || (rec.completeness != null && rec.completeness !== 'complete') || rec.uncertainty) return null;
+    const index = rec.abiBinding?.argumentIndex;
+    if (index != null && (!Number.isInteger(index) || index < 0 || index > 7 ||
+        String(rec.abiBinding.register).trim().toLowerCase() !== `x${index}`)) return null;
+  }
+  return cxx;
+}
+
 function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   if (!userOverlayOpts || typeof userOverlayOpts !== 'object') {
     return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
@@ -7860,7 +7877,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   let flags = 0;
   if (userOverlayOpts.objcSyntax === 'c') flags |= 1;
   if (userOverlayOpts.beginner === true) flags |= 2;
-  const cxx = userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object' ? userOverlayOpts.cxxEvidence : null;
+  const arm64 = domain === 'decompile';
+  const cxx = arm64 ? scopedArm64CxxEvidence(userOverlayOpts.cxxEvidence, addrBig)
+    : (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object' ? userOverlayOpts.cxxEvidence : null);
   const rawCxxClass = typeof cxx?.className === 'string' && cxx.className.trim()
     ? cxx.className.trim()
     : (typeof cxx?.receiver?.className === 'string' && cxx.receiver.className.trim()
@@ -7871,7 +7890,14 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     ? cxx.receiver
     : (cxx?.receiver?.abiBinding?.register || cxx?.receiver?.register || cxx?.receiver?.reg || cxx?.receiverReg || '');
   const cxxReceiverReg = String(rawCxxRecvReg).trim().toLowerCase();
-  if (cxxReceiverReg && !['a1', 'x0'].includes(cxxReceiverReg)) {
+  if (arm64 && cxxClass) {
+    // UserDecompileContext::is_arm64_receiver consumes the raw X register
+    // in flags[12:8]. Never bind every receiver to the legacy a1 aliases.
+    const reg = cxxReceiverReg || 'x0';
+    if (/^x(?:[0-7]|20)$/.test(reg)) flags |= 4 | (Number(reg.slice(1)) << 8);
+    else if (/^a[1-8]$/.test(reg)) flags |= 4 | ((Number(reg[1]) - 1) << 8);
+    else needsFallback = true;
+  } else if (cxxReceiverReg && !['a1', 'x0'].includes(cxxReceiverReg)) {
     needsFallback = true;
   }
   const hasNonEmptyArrayFields = Array.isArray(cxx?.fields) && cxx.fields.length > 0;
@@ -7906,14 +7932,16 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
     swift_error: ['x21'],
     swift_async: ['x22'],
   };
-  const receiverRenameSlots = ['a1', ...paramSlotAliases.a1];
-  const receiverBindSlots = ['a1', 'this', ...paramSlotAliases.a1];
+  const receiverRenameSlots = arm64 ? [] : ['a1', ...paramSlotAliases.a1];
+  const receiverBindSlots = arm64 ? [] : ['a1', 'this', ...paramSlotAliases.a1];
 
   if (notes) {
     if (notes.names != null && !(notes.names instanceof Map)) needsFallback = true;
     if (notes.comments != null && !(notes.comments instanceof Map)) needsFallback = true;
     if (notes.vars != null && !(notes.vars instanceof Map)) needsFallback = true;
-    if (notes.types != null && !(notes.types instanceof Map)) needsFallback = true;
+    const plainTypes = arm64 && notes.types && typeof notes.types === 'object'
+      && [null, Object.prototype].includes(Object.getPrototypeOf(notes.types));
+    if (notes.types != null && !(notes.types instanceof Map) && !plainTypes) needsFallback = true;
 
     if (typeof notes.nameOf === 'function') {
       try {
@@ -7942,17 +7970,18 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
         if (rt) retTypeOverride = rt;
       } catch { recordFallback('hex-engine-bridge:note_return_type'); }
     }
-    if (notes.types instanceof Map) {
+    if (notes.types instanceof Map || plainTypes) {
       const addrKeys = new Set([String(addrBig), `0x${addrBig.toString(16)}`, addrBig.toString(16)]);
-      for (const [k, v] of notes.types.entries()) {
+      const entries = plainTypes ? Object.entries(notes.types) : notes.types.entries();
+      for (const [k, v] of entries) {
         if (typeof v !== 'string' || !v.trim()) continue;
         const ks = String(k);
         const colon = ks.indexOf(':');
-        if (colon <= 0) {
+        if (colon <= 0 && !plainTypes) {
           needsFallback = true;
           continue;
         }
-        const prefix = ks.slice(0, colon).toLowerCase();
+        const prefix = colon < 0 ? String(addrBig) : ks.slice(0, colon).toLowerCase();
         const slot = ks.slice(colon + 1).trim();
         if (addrKeys.has(prefix) || parseAddressBigIntForUserCtx(prefix) === addrBig) {
           const cleanType = sanitizeType(v);
@@ -8098,13 +8127,13 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
       } else {
         for (const f of members) {
           if (!f) continue;
-          if (f.offsetBytes != null || f.byteOffset != null || f.fieldName != null || f.label != null) {
+          if (!arm64 && (f.offsetBytes != null || f.byteOffset != null || f.fieldName != null || f.label != null)) {
             needsFallback = true;
             continue;
           }
-          const cleanFieldName = sanitizeIdent(f.name);
+          const cleanFieldName = sanitizeIdent(f.name ?? f.fieldName ?? f.label);
           if (!cleanFieldName) continue;
-          const rawOff = f.offset ?? f.off;
+          const rawOff = f.offset ?? f.off ?? f.offsetBytes ?? f.byteOffset;
           if (rawOff == null) continue;
           const off = Number(rawOff);
           if (!Number.isSafeInteger(off) || off < 0) continue;
@@ -8112,10 +8141,12 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
             needsFallback = true;
             continue;
           }
-          const ftype = sanitizeType(f.type) || 'uint64';
+          const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
+          const size = arm64 ? Number(f.size ?? f.bytes ?? 0) : 8;
+          if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);
-          if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, 8) !== HEX_OK) ok = false;
+          if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, size) !== HEX_OK) ok = false;
           anySet = true;
         }
         for (const recvName of receiverBindSlots) {

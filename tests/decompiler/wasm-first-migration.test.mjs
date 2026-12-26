@@ -653,6 +653,10 @@ test('Round 1 regressions: struct Player *, chained x86_64 cast, cxxEvidence no 
   });
   assertWasmAttributed(cxxRes, 'ARM64 cxxEvidence');
   assert.doesNotMatch(cxxRes.pseudocode, /\bthis\s*=\s*this\b/, `Must not emit this = this:\n${cxxRes.pseudocode}`);
+  assert.equal(cxxRes.nativeWasmUserContext, true);
+  // The display uses an array subscript. 2 * sizeof(uint64_t) is +16.
+  // A scalar this->hp read would fetch only half of the requested bytes.
+  assert.match(cxxRes.pseudocode, /^    return \(\(uint64_t\*\)this\)\[2\] \/\* at this->hp \*\/;$/m);
   assert.match(cxxRes.pseudocode, /this->hp\b/, `Expected this->hp:\n${cxxRes.pseudocode}`);
 });
 
@@ -675,7 +679,7 @@ test('Round 2 regressions: qualified st.name, multi-qualifier const volatile str
   assertWasmAttributed(res1, 'qualified st.name');
   assert.match(res1.pseudocode, /->hp\b/);
 
-  // cxxEvidence with offsetBytes alias falls back cleanly to JS overlay and still rewrites ->hp
+  // The native context must retain the offsetBytes alias and the true load width.
   resetAllTelemetry();
   const res2 = decompile(armFixture.model, {
     ...armFixture.opts,
@@ -685,6 +689,8 @@ test('Round 2 regressions: qualified st.name, multi-qualifier const volatile str
     },
   });
   assertWasmAttributed(res2, 'cxxEvidence alias fallback stays on WASM');
+  assert.equal(res2.nativeWasmUserContext, true);
+  assert.match(res2.pseudocode, /^    return \(\(uint64_t\*\)this\)\[2\] \/\* at this->hp \*\/;$/m);
   assert.match(res2.pseudocode, /->hp\b/);
 });
 
@@ -703,12 +709,16 @@ test('Round 3 regressions: cxxEvidence explicit receiver x1 maps to a2 (never co
     },
   });
   assertWasmAttributed(res, 'ARM64 cxxEvidence x1 receiver');
-  assert.match(res.pseudocode, /Foo\s*\*this\b/, `Expected Foo *this on a2:\n${res.pseudocode}`);
-  assert.match(res.pseudocode, /uint64 a1,\s*Foo\s*\*this\b/, `Must not corrupt a1:\n${res.pseudocode}`);
+  // IR v2 emits stdint.h declarations. Require the complete signature
+  // and a real 32-bit member read, never just a location annotation.
+  assert.equal(res.nativeWasmUserContext, true);
+  assert.match(res.pseudocode, /Foo\* this\b/, `Expected Foo *this on a2:\n${res.pseudocode}`);
+  assert.match(res.pseudocode, /uint32_t get_hp_x1\(uint64_t a1, Foo\* this\)/, `Must not corrupt a1:\n${res.pseudocode}`);
+  assert.match(res.pseudocode, /^    return \(int32_t\)this->hp;$/m);
   assert.match(res.pseudocode, /this->hp\b/, `Expected this->hp:\n${res.pseudocode}`);
 });
 
-test('Round 5 regressions: general-emitter JS overlay alias rewrite, structs:[] with plain-object types', () => {
+test('Round 5 regressions: Swift receiver alias rewrite, structs:[] with plain-object types', () => {
   const swiftGenFixture = makeArm64Fixture([
     { mn: 'bl', ops: '#0x14', word: 0x94000005 },
     { mn: 'ldr', ops: 'w0, [x20, #0x10]', word: 0xb9401280 },
@@ -724,7 +734,9 @@ test('Round 5 regressions: general-emitter JS overlay alias rewrite, structs:[] 
     },
   });
   assertWasmAttributed(res1, 'Swift general-emitter cxxEvidence x20');
-  assert.match(res1.pseudocode, /->hp\b/, `Expected ->hp on general-emitter overlay:\n${res1.pseudocode}`);
+  assert.equal(res1.nativeWasmUserContext, true);
+  assert.match(res1.pseudocode, /^    return \(int32_t\)this->hp;$/m);
+  assert.match(res1.pseudocode, /->hp\b/, `Expected ->hp on Swift self:\n${res1.pseudocode}`);
 
   const armFixture = makeArm64Fixture([
     { mn: 'ldr', ops: 'x0, [x0, #0x10]', word: 0xf9400800 },
@@ -736,5 +748,36 @@ test('Round 5 regressions: general-emitter JS overlay alias rewrite, structs:[] 
     notes: { structs: [], types: { a1: 'Player *' } },
   });
   assertWasmAttributed(res2, 'plain-object types with structs:[]');
-  assert.match(res2.pseudocode, /Player\s*\*a1\b/, `Expected Player *a1:\n${res2.pseudocode}`);
+  assert.equal(res2.nativeWasmUserContext, true);
+  assert.match(res2.pseudocode, /plain_obj_types\(Player\* a1\)/, `Expected Player *a1:\n${res2.pseudocode}`);
+});
+
+test('#10090 ARM64 rejects stale receiver identity and keeps explicit names and types', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'ldr', ops: 'w0, [x1, #0x10]', word: 0xb9401020 },
+    { mn: 'ret', ops: '', word: 0xd65f03c0 },
+  ], { name: 'load_word' });
+  const receiver = { functionAddress: opts.addr, abiBinding: { register: 'x1', argumentIndex: 1 } };
+  const evidence = { className: 'Player', receiver, fields: [{ byteOffset: 16, label: 'hp', type: 'int32_t' }] };
+  const run = (cxxEvidence, notes) => {
+    resetAllTelemetry();
+    const result = decompile(model, { ...opts, cxxEvidence, notes });
+    assertWasmAttributed(result, 'ARM64 scoped C++ receiver');
+    return result.pseudocode;
+  };
+  const plain = run();
+  assert.match(run(evidence), /return \(int32_t\)this->hp;/);
+  assert.equal(run(), plain);
+  for (const change of [
+    { functionAddress: opts.addr + 4n }, { completeness: 'partial' }, { uncertainty: true },
+    { abiBinding: { register: 'x1', argumentIndex: 0 } },
+  ]) assert.equal(run({ ...evidence, receiver: { ...receiver, ...change } }), plain);
+  const registerVars = new Map([['0x10000:x1', 'selfObj']]);
+  assert.match(run(evidence, { vars: registerVars }), /return \(int32_t\)selfObj->hp;/);
+  assert.doesNotMatch(run(evidence, { types: { x1: 'uint32_t *' } }), /->hp/);
+  const vars = new Map([...registerVars, ['0x10000:a2', 'player']]);
+  assert.match(run(evidence, { vars }), /return \(int32_t\)player->hp;/);
+  const overridden = run(evidence, { vars, types: { a2: 'uint32_t *' } });
+  assert.match(overridden, /uint32_t\* player/);
+  assert.doesNotMatch(overridden, /this|->hp/);
 });

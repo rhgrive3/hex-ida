@@ -4813,8 +4813,20 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // Preserves R7 shared_result path untouched above; rejects any X8 indirect result,
   // caller-stack [entry_sp+0..) access, unverified epilogue, or untracked lane.
   auto resumable_stack_frame = [&](bool allow_b_extensions, bool defer_fp_to_general = false) -> uint32_t {
-    if (out->resume_bytes || !plan_guard_copy || variant != hex::abi::Arm64AbiVariant::AAPCS64 ||
+    const bool darwin = variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+    if (out->resume_bytes || !plan_guard_copy || (!darwin && variant != hex::abi::Arm64AbiVariant::AAPCS64) ||
         k < 1u || k > 32u || !scratch.call_snap_by_inst || !fn.dec || fn.word_count < 5u)
+      return 0u;
+    // REG-DARWIN-LIVE-FRAME (test_darwin_live_frame, corpus 1586).
+    // STR W8,[SP] and ADD X1,SP,#8 before a second BL can expose both a
+    // variadic word and a pointer into the same frame. Preserve the unknown
+    // extent and replay both calls on that frame with their register banks.
+    // Only use the basic planner for returning Darwin C calls. No Swift
+    // channels, X8 locals, tails, mixed returns or cold spill exclusions.
+    if (darwin && (allow_b_extensions || k < 2u || has_any_tailcall || has_any_self_call ||
+                   has_any_sp_x8 || fn.ret_abi_ambiguous || fn.ret_is_fp || fn.ret_v0_computed ||
+                   fn.hfa_count || fn.ret_gp_x1 != kNoVal || !scratch.can_reach_return ||
+                   fn.dec[0].kind != DEC_SP_ADD_IMM || fn.dec[fn.word_count - 1u].kind != DEC_RET))
       return 0u;
     // #10016, test_opaque_joined_result. A full-frame dispatch
     // already captures both banks on every BL. For an opaque join
@@ -4867,6 +4879,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     for (uint32_t c = 0u; c < k; ++c) {
       const auto& site = sites[c];
       if (site.has_proto || site.ret_only_bound) return 0u;
+      if (darwin) {
+        const auto& call = fn.insts[site.call_inst_id];
+        if (call.op != OP_CALL || site.frame_step || call.block >= fn.num_blocks ||
+            !scratch.can_reach_return[call.block]) return 0u;
+      }
       const bool d1 = d1_site[c];
       if (!joined && (site.indirect_result_unknown ||
           (!allow_b_extensions && ((site.capture_call_outputs && !d1) || (site.outgoing_frame_bytes && !d1)))))
@@ -5141,6 +5158,19 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     };
     bool has_verified_epilogue = false;
     for (uint32_t i = 0u; i < fn.word_count; ++i) {
+      if (darwin) {
+        const auto& d = fn.dec[i];
+        // REG-DARWIN-LIVE-FRAME: the shim preserves the platform's X18
+        // and enters at a single fixed SP. Exclude ambiguous uses of 18
+        // and intermediate adjustments even if dead in the optimized IR.
+        if (d.rd == 18u || d.rn == 18u || d.rm == 18u || d.ra == 18u ||
+            d.kind == DEC_SP_FROM_FP ||
+            (d.rn == 31u && (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX)) ||
+            (d.rd == 31u && (d.flags & DEC_FLAG_USES_SP) && !(d.flags & DEC_FLAG_SETS_FLAGS) &&
+             d.kind != DEC_SP_ADD_IMM) ||
+            (d.kind == DEC_SP_ADD_IMM && i && i != fn.word_count - 2u) ||
+            (d.kind == DEC_RET && (d.rn != 30u || i != fn.word_count - 1u))) return 0u;
+      }
       if (fn.dec[i].kind == DEC_RET) {
         if (has_early_ret && i == early_ret_idx) continue;
         if (!verify_epilogue_before(i)) return 0u;
@@ -5305,6 +5335,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       uint32_t stack[64]{};
       uint32_t seen_ids[64]{};
       uint32_t sp_top = 0u, seen_cnt = 0u;
+      bool incomplete = false;
       auto push = [&](uint32_t vid) {
         if (vid >= fn.num_insts) return;
         for (uint32_t j = 0u; j < seen_cnt; ++j)
@@ -5312,13 +5343,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (seen_cnt < 64u && sp_top < 64u) {
           seen_ids[seen_cnt++] = vid;
           stack[sp_top++] = vid;
-        }
+        } else incomplete = true;
       };
       push(root);
       while (sp_top) {
         const uint32_t cur = stack[--sp_top];
         const auto& ci = fn.insts[cur];
         if (ci.op == OP_CALL_CLOBBER) return true;
+        // #10016, test_reused_stack_arguments: a prior BL can write a
+        // pointer to [SP] later reloaded into X8 alongside X0 = SP+8.
+        // Darwin replay excludes stacked sources of hidden registers.
+        // A truncated dependency walk cannot establish this exclusion.
+        if (darwin && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0)) return true;
         if (ci.dead && ci.op == OP_MEM_LOAD && sp.is_derived(ci.src0) &&
             (!sp.has_offset(ci.src0) || !ci.mem_bytes || sp.offset_of(ci.src0) < base ||
              sp.offset_of(ci.src0) > saved_top - static_cast<int64_t>(ci.mem_bytes)))
@@ -5332,7 +5368,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (ci.src2 != kNoVal) push(ci.src2);
         }
       }
-      return false;
+      return darwin && incomplete;
     };
     // #10016 (R13 Agent C, test_stack_capture_restored_entry_gp): Track
     // whether any OP_CALL/OP_ICALL can execute before each block so an
@@ -5372,6 +5408,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     uint32_t saved_vec_vals[32][8] = {};
     uint8_t saved_extra_gp_mask[32] = {};
     uint32_t saved_extra_gp_vals[32][8] = {};
+    // REG-DARWIN-LIVE-FRAME: a signed LDRSB W8 result could be widened
+    // to 0xffffffffffffffff by the plain C cast instead of 0xffffffff.
+    // Replay full X values or nonnegative word constants only.
+    const auto whole_gp = [](const IrInst& arg) {
+      return arg.width == 64u || (arg.op == OP_CONST && arg.width == 32u && arg.imm <= INT32_MAX);
+    };
     for (uint32_t c = 0u; c < k; ++c) {
       const auto& site = sites[c];
       const auto id = site.call_inst_id;
@@ -5510,6 +5552,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
              fn.insts[x8v].op == OP_CONST) &&
             !has_call_clobber_dep_sf(x8v);
         if (ok_direct) {
+          if (darwin && !whole_gp(fn.insts[x8v])) return 0u;
           if (sp.is_derived(x8v) && (!sp.has_offset(x8v) || sp.offset_of(x8v) >= 0))
             no_caller_stack = false;
           saved_has_x8[c] = true;
@@ -5536,6 +5579,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const uint32_t arg = args_buf[a];
         if (arg >= fn.num_insts || fn.insts[arg].dead) return 0u;
         if (fn.insts[arg].reg_class == REG_CLASS_GP || fn.insts[arg].reg_class == REG_CLASS_SP) {
+          if (darwin && !whole_gp(fn.insts[arg])) return 0u;
           if (seen_fp || gp_cnt >= 8u || fn.insts[arg].width > 64u || snap->gp[gp_cnt] != arg)
             return 0u;
           if (sp.is_derived(arg)) {
@@ -5549,6 +5593,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (fn.insts[arg].width == 32u) u32_args[c] |= 1u << gp_cnt;
           ++gp_cnt;
         } else if (fn.insts[arg].reg_class == REG_CLASS_VEC) {
+          if (darwin) return 0u;
           seen_fp = true;
           const uint32_t w = fn.insts[arg].width;
           if (fp_cnt >= 8u || (w != 32u && w != 64u && w != 128u) || snap->vec[fp_cnt] != arg)
@@ -5567,6 +5612,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const uint32_t gv = snap->gp[r];
         if (gv >= fn.num_insts || has_call_clobber_dep_sf(gv)) return 0u;
         const auto& gi = fn.insts[gv];
+        if (darwin && !whole_gp(gi)) return 0u;
         const bool is_const = (gi.op == OP_CONST && gi.width <= 64u);
         const bool is_live_gp = !gi.dead &&
             (gi.reg_class == REG_CLASS_GP || gi.reg_class == REG_CLASS_SP) &&
@@ -5619,6 +5665,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         saved_vec_vals[c][r] = vv;
       }
     }
+    // REG-DARWIN-LIVE-FRAME: keep every exposed byte below the verified
+    // saves. A pointer to SP+48 in a 48-byte frame reaches caller memory.
+    if (darwin && (!has_verified_epilogue || !no_caller_stack || saved_fp_mask || saved_top <= base))
+      return 0u;
     ov_count = 0u;
     for (uint32_t c = 0u; c < k; ++c) {
       sites[c].outgoing_frame_bytes = 0u;
@@ -5646,7 +5696,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     out->resume_general = true;
     out->resume_stack_receiver = stack_receiver;
     out->resume_saved_gp = saved_mask;
-    out->resume_no_caller_stack = no_caller_stack && !record_only;
+    // REG-DARWIN-LIVE-FRAME: pin SP even across the conditional first BL.
+    // Otherwise the printer may shift the entire frame to spill more locals.
+    out->resume_no_caller_stack = no_caller_stack && !record_only && !darwin;
     for (uint32_t r = 0u; r < 10u; ++r) out->resume_saved_off[r] = saved_off[r];
     return static_cast<uint32_t>(F);
   };

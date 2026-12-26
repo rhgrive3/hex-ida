@@ -88,6 +88,17 @@ IrType parse_c_type(const char* type_str, uint32_t len);
 IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bits);
 IrType parse_c_type(const char* type_cstr);
 
+// #10090: a field can identify an address without describing the access.
+// LDR X0,[X0,#16] at int32_t hp must still read eight bytes. Both the
+// layout and the parsed type must agree when supplied. See
+// test_ir_decompile_e2e_native.cpp and wasm-first-migration.test.mjs.
+inline bool user_field_matches_access(const IrType& type, uint32_t size, uint32_t bytes, bool fp) {
+  if (!bytes || (size && bytes != size) || (type.bit_width && type.bit_width != bytes * 8u))
+    return false;
+  if (type.kind == TypeKind::STRUCT_OFFSET || type.is_unknown()) return size != 0u;
+  return fp == (type.kind == TypeKind::FLOAT || type.kind == TypeKind::DOUBLE || type.kind == TypeKind::VEC);
+}
+
 // Convert a canonical 32-bit HexTypeId (with optional TilView lookup) into IrType.
 IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til);
 

@@ -1671,18 +1671,23 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
 // not from pre-branch x0, from the branch encoding, or from a symbol name.
 static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
   if (!site.has_proto || !in.protos || !in.protos->resolve) return CType::unknown();
-  if (in.user_ctx) {
-    // A caller-inferred prototype can help retain argument registers, but
-    // does not prove which return registers a sibling branch forwards.
-    constexpr uint8_t kCallerInferred = 2u;
-    const auto* context_proto = in.user_ctx->lookup_call_proto(site.target);
-    if (context_proto && (context_proto->proto_flags & kCallerInferred) != 0u) {
-      return CType::unknown();
-    }
-  }
   hex::abi::CallPrototype proto{};
   if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
       !proto.has_return) return CType::unknown();
+  if (in.user_ctx) {
+    // #10090, tests/decompiler/arm64-signature-recovery.test.mjs: b memcmp@plt
+    // forwards signed W0 and b strlen@plt forwards unsigned X0. The bridge
+    // marks even verified imports as inferred so the library table can
+    // override its placeholder. Require that override in both ABI lookups.
+    // Neither a bare name nor the fallback arity proves a return register.
+    constexpr uint8_t kCallerInferred = 2u;
+    const auto* context_proto = in.user_ctx->lookup_call_proto(site.target);
+    if (context_proto && (context_proto->proto_flags & kCallerInferred) != 0u) {
+      const bool verified_library = site.library_proto && site.ret_declared && proto.library_proto &&
+          !site.proto_inferred && !site.callee_inferred && !proto.caller_inferred && !proto.callee_inferred;
+      if (!verified_library) return CType::unknown();
+    }
+  }
 
   hex::abi::ClassifiedReturn ret{};
   hex::abi::classify_call_return(in.abi_variant, proto, ret);

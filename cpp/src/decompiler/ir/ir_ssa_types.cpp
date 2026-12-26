@@ -531,7 +531,8 @@ struct SsaSolverCtx {
       uint32_t struct_len,
       int32_t total_offset,
       IrType* out_field_ty,
-      uint16_t* out_field_bits) const {
+      uint16_t* out_field_bits,
+      uint32_t* out_size = nullptr) const {
     if (out_field_ty != nullptr) *out_field_ty = IrType::unknown();
     if (out_field_bits != nullptr) *out_field_bits = 0u;
     if (env->user_ctx == nullptr || total_offset < 0) return false;
@@ -546,6 +547,7 @@ struct SsaSolverCtx {
           struct_name, struct_len, static_cast<uint32_t>(total_offset));
     }
     if (sf == nullptr) return false;
+    if (out_size) *out_size = sf->size_bytes;
 
     if (out_field_bits != nullptr) {
       *out_field_bits = static_cast<uint16_t>(sf->size_bytes * 8u);
@@ -604,9 +606,14 @@ struct SsaSolverCtx {
     const bool valid_off = add_i32_checked(base_off, extra_off, &total_off);
 
     IrType field_ty = IrType::unknown();
-    uint16_t field_bits = 0u;
+    uint32_t size = 0u;
     if (valid_off &&
-        lookup_user_struct_field(base, sname, slen, total_off, &field_ty, &field_bits)) {
+        lookup_user_struct_field(base, sname, slen, total_off, &field_ty, nullptr, &size) &&
+        user_field_matches_access(field_ty, size, ins.mem_bytes, ins.mem_flags & IR_MEM_FP_SIMD)) {
+      // #10090: STR W1,[X0,#16] cannot narrow X1 if it is also returned
+      // at full width. Use the same input guards as an unannotated store.
+      if (is_store && valid_val(val) && field_ty.bit_width < fn->insts[val].width &&
+          (value_read_wider(val, field_ty.bit_width) || value_in_call_snap(val))) return;
       if (valid_val(val) && !field_ty.is_unknown()) {
         constrain(val, field_ty, TypeSource::USER_CONTEXT);
       }
@@ -1473,6 +1480,14 @@ HexStatus propagate_ssa_types(
   for (uint32_t i = 0u; i < value_count; ++i) {
     const IrInst& ins = fn.insts[i];
     if (ins.dead != 0u || ins.op != OP_PARAM || ins.reg_class != REG_CLASS_GP || ins.block != 0u) continue;
+    // #10090: BL; LDR W0,[X20,#16] uses Swift's entry self. Never
+    // attach this hint to a general callee-saved X20 (migration round 5).
+    if (fn.is_swift_abi && ins.imm == 20u && !ctx.val_names[i] && env.user_ctx &&
+        env.user_ctx->is_arm64_receiver("swift_self", 10u)) {
+      ctx.val_names[i] = "swift_self";
+      ctx.val_name_lens[i] = 10u;
+      continue;
+    }
     if (ins.imm >= kImplicitParamRegs || ctx.val_names[i] != nullptr) continue;
     ctx.val_names[i] = kImplicitParamNames[ins.imm];
     ctx.val_name_lens[i] = 2u;

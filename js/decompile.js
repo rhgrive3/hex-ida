@@ -11,6 +11,7 @@ import {
   getEngineMode,
   isWasmEngineAvailable,
   recordFallback,
+  scopedArm64CxxEvidence,
   wasmDiscoveryDecisions,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
@@ -562,6 +563,9 @@ function tryWasmDecompile(model, opts) {
   if (!words) {
     recordFallback('decompile:missing_arm64_words');
     return { result: null, fallbackReason: 'missing_arm64_words' };
+  }
+  if (opts?.cxxEvidence && !scopedArm64CxxEvidence(opts.cxxEvidence, baseAddr)) {
+    opts = { ...opts, cxxEvidence: null };
   }
   const overlay = nativeOverlayOptions(opts,baseAddr);
   const overlayActive = hasOverlayWork(overlay);

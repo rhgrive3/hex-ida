@@ -643,6 +643,15 @@ const char* UserDecompileContext::lookup_name(uint64_t addr) const {
   return nullptr;
 }
 
+// #10090: an explicit x1 rename/type belongs to the a2 receiver. Prefer
+// an exact slot override; retry at most once (xN is never a canonical
+// receiver name). See wasm-first-migration.test.mjs, explicit overrides.
+static const char* receiver_register(const UserDecompileContext& ctx, const char* name, uint32_t len) {
+  if (!ctx.is_arm64_receiver(name, len)) return nullptr;
+  static constexpr char gp[8][3] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
+  return len == 2u ? gp[name[1] - '1'] : "x20";
+}
+
 const char* UserDecompileContext::lookup_var_rename(const char* orig_name) const {
   if (orig_name == nullptr) return nullptr;
   return lookup_var_rename(orig_name, cstr_len(orig_name));
@@ -657,7 +666,8 @@ const char* UserDecompileContext::lookup_var_rename(
       return var_renames[i].new_name;
     }
   }
-  return nullptr;
+  const char* reg = receiver_register(*this, orig_name, orig_len);
+  return reg ? lookup_var_rename(reg) : nullptr;
 }
 
 const char* UserDecompileContext::lookup_var_type(const char* var_name) const {
@@ -674,7 +684,18 @@ const char* UserDecompileContext::lookup_var_type(
       return var_types[i].type_str;
     }
   }
-  return nullptr;
+  const char* reg = receiver_register(*this, var_name, var_len);
+  return reg ? lookup_var_type(reg) : nullptr;
+}
+
+// #10090: ldr w0,[x1,#16] must bind Foo to a2 only, even when a1
+// is absent. Match the canonical entry name, never a renamed local.
+// See tests/decompiler/wasm-first-migration.test.mjs, rounds 1-5.
+bool UserDecompileContext::is_arm64_receiver(const char* name, uint32_t len) const {
+  if (!name || !has_cxx_this_class() || !(flags & HEX_USER_CTX_FLAG_ARM64_RECEIVER)) return false;
+  const uint32_t reg = (flags >> HEX_USER_CTX_RECEIVER_SHIFT) & 31u;
+  if (reg == 20u) return slice_equals(name, len, "swift_self", 10u);
+  return reg < 8u && len == 2u && name[0] == 'a' && name[1] == '1' + reg;
 }
 
 const char* UserDecompileContext::lookup_var_struct(const char* var_name) const {
@@ -684,12 +705,17 @@ const char* UserDecompileContext::lookup_var_struct(const char* var_name) const 
 
 const char* UserDecompileContext::lookup_var_struct(
     const char* var_name, uint32_t var_len) const {
-  if (var_name == nullptr || var_len == 0u || var_structs == nullptr) return nullptr;
-  for (uint32_t i = 0u; i < var_struct_count; ++i) {
+  if (var_name == nullptr || var_len == 0u) return nullptr;
+  for (uint32_t i = 0u; var_structs && i < var_struct_count; ++i) {
     if (slice_equals(
             var_structs[i].var_name, var_structs[i].var_len, var_name, var_len)) {
       return var_structs[i].struct_name;
     }
+  }
+  // Explicit NoteStore bindings and types win over the class hint.
+  if (const char* reg = receiver_register(*this, var_name, var_len)) {
+    if (const char* bound = lookup_var_struct(reg)) return bound;
+    if (!lookup_var_type(var_name, var_len)) return cxx_this_class;
   }
   return nullptr;
 }
@@ -702,15 +728,8 @@ const StructFieldEntry* UserDecompileContext::lookup_struct_field(
 
 const StructFieldEntry* UserDecompileContext::lookup_struct_field(
     const char* var_name, uint32_t var_len, uint32_t offset) const {
-  if (var_name == nullptr || var_len == 0u || var_structs == nullptr) return nullptr;
-  for (uint32_t i = 0u; i < var_struct_count; ++i) {
-    if (slice_equals(
-            var_structs[i].var_name, var_structs[i].var_len, var_name, var_len)) {
-      return lookup_struct_field_by_struct(
-          var_structs[i].struct_name, var_structs[i].struct_len, offset);
-    }
-  }
-  return nullptr;
+  const char* bound = lookup_var_struct(var_name, var_len);
+  return bound ? lookup_struct_field_by_struct(bound, offset) : nullptr;
 }
 
 const StructFieldEntry* UserDecompileContext::lookup_struct_field_by_struct(

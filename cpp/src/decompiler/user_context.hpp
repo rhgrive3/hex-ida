@@ -15,6 +15,11 @@ static const uint32_t HEX_USER_CTX_FLAG_NONE = 0u;
 static const uint32_t HEX_USER_CTX_FLAG_OBJC_C_SYNTAX = 1u << 0;
 static const uint32_t HEX_USER_CTX_FLAG_BEGINNER_MODE = 1u << 1;
 
+// #10090: bits 8..12 carry the ARM64 C++ receiver X register number.
+// Zero retains the default x0. The class is required for this to take effect.
+static const uint32_t HEX_USER_CTX_FLAG_ARM64_RECEIVER = 1u << 2;
+static const uint32_t HEX_USER_CTX_RECEIVER_SHIFT = 8u;
+
 // Capacity limits (bounded fixed storage, zero heap allocation).
 // Match the printer's supported declaration count for imported call names.
 static const uint32_t HEX_USER_CTX_MAX_NAMES = 256u;
@@ -286,6 +291,7 @@ struct UserDecompileContext {
   // Accessors for function-level overrides and option flags.
   bool has_func_name() const { return func_name_len > 0u; }
   bool has_ret_type() const { return ret_type_len > 0u; }
+  bool is_arm64_receiver(const char* name, uint32_t len) const;
   bool has_cxx_this_class() const { return cxx_this_class_len > 0u; }
 
   // Lookup helpers (return nullptr if not found).

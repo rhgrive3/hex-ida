@@ -14165,6 +14165,138 @@ sub_100080:
   run_entry_probe(r.text, probe.c_str(), false, "sub_100050");
 }
 
+// REG-DARWIN-LIVE-FRAME. A conditional BL can observe both the anonymous
+// word at SP and the slot at SP+8 via a GP pointer. The second BL must see
+// that same slot, including edits by the first BL, on the executed path.
+static void test_darwin_live_frame() {
+  for (unsigned mode = 0; mode < 11u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(20u, 19u, 31u, 16u),
+        enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_mov_x(19u, 0u), enc_str_x_sp(1u, 8u), enc_cbz(1u, 5),
+        enc_add_x_sp(0u, 8u), 0x52800548u, 0xb90003e8u, enc_bl(54), // W8 = 42, [SP] = W8
+        enc_mov_x(0u, 19u), enc_add_x_sp(1u, 8u),
+        0x52800548u, 0xb90003e8u, enc_bl(113),
+        enc_ldr_x_sp(0u, 8u), 0x8b130000u, // add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_ldp_x_off(20u, 19u, 31u, 16u),
+        enc_add_sp(48u), enc_ret()};
+    if (mode == 1u) words[12] = enc_add_x_sp(1u, 48u); // caller stack
+    if (mode == 2u) words[19] = enc_ldp_x_off(20u, 19u, 31u, 0u); // wrong restore
+    if (mode == 3u) words[13] = enc_add_x_sp(8u, 8u); // local indirect result
+    if (mode == 4u) words[10] = enc_blr(9u); // unbound target
+    if (mode == 6u) words[8] = 0x39c00008u; // ldrsb w8,[x0]
+    if (mode == 7u) words[9] = enc_mov_x(18u, 0u); // reserved platform register
+    if (mode == 8u) words[9] = enc_fmov_d_x(0u, 0u); // explicit vector input
+    if (mode == 9u) words[13] = enc_ldr_x_sp(8u, 8u); // X8 reloaded after BL
+    if (mode == 10u) words[9] = enc_sub_sp(16u); // nonconstant call SP
+    const auto abi = mode == 5u ? Arm64AbiVariant::DARWIN_SWIFT_ARM64 : Arm64AbiVariant::DARWIN_ARM64;
+    constexpr uint32_t count = sizeof(words) / sizeof(words[0]);
+    Built b;
+    build_unproto(b, words, count, true, abi);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown && b.table.sites[1].partial);
+    CHECK(b.table.resume_bytes == (mode ? 0u : 48u));
+    CHECK(!b.table.resume_no_caller_stack); // no extra spill area above the frame
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = "darwin_entry";
+    in.name_len = 12u;
+    in.abi_variant = abi;
+    in.emit_unk_extern_decls = true;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_body_darwin_entry"));
+    std::string probe = R"asm(
+.text
+.globl _start, sub_100100, sub_100200
+_start:
+  sub x28, sp, #48
+  .irp target,original,darwin_entry
+    mov x0, #11
+    mov x1, #7
+    fmov d0, x1
+    bl \target
+    cmp x0, #29
+    b.ne fail
+    mov x0, #11
+    mov x1, #0
+    fmov d0, x1
+    bl \target
+    cmp x0, #12
+    b.ne fail
+  .endr
+  mov x0, #0
+  b done
+fail:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+sub_100100:
+  cmp sp, x28
+  b.ne fail
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne fail
+  ldr w9, [sp]
+  cmp w9, #42
+  b.ne fail
+  ldr x9, [x0]
+  cmp x9, #7
+  b.ne fail
+  add x9, x9, #10
+  str x9, [x0]
+  fmov d0, x9
+  ret
+sub_100200:
+  cmp sp, x28
+  b.ne fail
+  cmp x0, #11
+  b.ne fail
+  cmp x8, #42
+  b.ne fail
+  add x9, sp, #8
+  cmp x1, x9
+  b.ne fail
+  ldr w9, [sp]
+  cmp w9, #42
+  b.ne fail
+  ldr x9, [sp, #8]
+  fmov x10, d0
+  cmp x9, x10
+  b.ne fail
+  add x9, x9, #1
+  str x9, [x1]
+  ret
+original:
+)asm";
+    for (uint32_t word : words) {
+      if (word == enc_bl(54)) probe += "bl sub_100100\n";
+      else if (word == enc_bl(113)) probe += "bl sub_100200\n";
+      else probe += ".inst " + std::to_string(word) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_100100");
+    in.output_intent = IrV2OutputIntent::Display;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Result display{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &display) == HEX_OK && display.validate.ok);
+    CHECK(display.text && std::strstr(display.text, "unresolved stack arguments"));
+    CHECK(!std::strstr(display.text, "hex_body_"));
+  }
+}
+
 // #10016 (Round 8 Agent D): Generalized stack-only AAPCS64 resumable frame
 // for fixed-frame functions with stack-derived pointer escapes and/or pre-escape
 // stack stores. Includes negative controls proving caller-stack reads,
@@ -19654,6 +19786,7 @@ int main() {
   test_stack_bridge_sparse_vec_override();
   test_frame_step_callee_saved_carry();
   test_frame_step_three_block_skip_and_carry_return();
+  test_darwin_live_frame();
   test_resumable_stack_frame();
   test_stack_bridge_more_than_8_mixed_args();
   test_pure_noreturn_frame_record_stack_window();

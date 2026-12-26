@@ -7841,6 +7841,9 @@ typedef struct {
         const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
         emit_ch('*');
         emit_child_expr(inner, need_p, depth);
+        if (!e->text.empty()) {
+          emit_c(" /* at "); emit_sv(e->text); emit_c(" */");
+        }
         break;
       }
 

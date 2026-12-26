@@ -706,6 +706,58 @@ static void test_tail_call_return_contract() {
   }
 }
 
+// #10090: reproduce registerDecompileTarget's fallback (2) and verified
+// ELF import (2|4) through the same resolver used by the WASM pipeline.
+static void test_import_tail_returns() {
+  const uint32_t words[] = {0x14000040u};  // b target
+  constexpr uint64_t target = kBase + 0x100u;
+  constexpr uint8_t fallback = 2u;
+  constexpr uint8_t verified = fallback | 4u;
+  const struct {
+    const char* name;
+    uint8_t flags;
+    const char* signature;
+    const char* body;
+    bool dropped;
+    const char* caller_ret = nullptr;
+  } cases[] = {
+      {"memcmp", verified, "int32_t wrapper(", "return memcmp(", false},
+      {"strlen", verified, "uint64_t wrapper(", "return strlen(", false},
+      {"malloc", verified, "void* wrapper(", "return malloc(", false},
+      {"j0f", verified, "float wrapper(", "return j0f(", false},
+      {"lgammaf_r", verified, "float wrapper(", "return lgammaf_r(", false},
+      {"free", verified, "void wrapper(", "free(", false},
+      {"strlen", fallback, "void wrapper(", "strlen(", true},
+      {"j0f", fallback, "void wrapper(", "j0f(", true},
+      {"cabs", verified, "void wrapper(", "cabs(", true},
+      {"opaque", verified, "void wrapper(", "opaque(", true},
+      {"memcmp", verified, "uint64_t wrapper(", "memcmp(", true, "uint64_t"},
+      {"memcmp", verified, "void wrapper(", "memcmp(", false, "void"},
+  };
+  for (const auto& c : cases) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    if (c.caller_ret) CHECK(user->set_func("wrapper", 7u, c.caller_ret, std::strlen(c.caller_ret)) == HEX_OK);
+    CHECK(user->add_name(target, c.name, std::strlen(c.name)) == HEX_OK);
+    CHECK(user->add_call_proto(target, 0u, 9u /* RET_UINT64 */, c.flags, nullptr, 0u) == HEX_OK);
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, 1u, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& result = session.result;
+    CHECK(str_contains(result.text, result.text_len, c.signature));
+    const auto* body = body_text(result.text);
+    CHECK(body && std::strstr(body, c.body));
+    if (std::strncmp(c.signature, "void ", 5u) == 0) CHECK(!std::strstr(body, "return "));
+    CHECK(((result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == c.dropped);
+  }
+}
+
 static void test_budget_and_empty_inputs() {
   hex::Arena out_arena;
   hex::Arena scratch_arena;
@@ -10145,6 +10197,7 @@ int main() {
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
+  test_import_tail_returns();
   test_indirect_branch_uses_select_register_width();
   test_indirect_branch_to_local_page_address();
   test_indirect_branch_self_loop();

@@ -125,7 +125,8 @@ static void verify_stack_promotion_and_typed_deref() {
 
 static void test_pr2_review_regressions() {
   auto decomp = [](const uint32_t* words, uint32_t n, uint64_t base, const char* name,
-                   const hex::decompiler::UserDecompileContext* uctx) -> std::string {
+                   const hex::decompiler::UserDecompileContext* uctx,
+                   IrV2OutputIntent intent = IrV2OutputIntent::Display) -> std::string {
     hex::Arena out, scr;
     out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
     scr.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
@@ -136,6 +137,7 @@ static void test_pr2_review_regressions() {
     in.name = name;
     in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
     in.user_ctx = uctx;
+    in.output_intent = intent;
     IrV2Result r{};
     const HexStatus st = decompile_arm64_ir_v2(out, scr, in, &r);
     assert(st == HEX_OK);
@@ -412,7 +414,55 @@ static void test_pr2_review_regressions() {
   const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
   assert(c_pair_data.find("*)a1[1]") == std::string::npos);
 
-  // Compile and execute all 26 decompiled functions under C compiler with strict error flags.
+  // #10090: X1 is the second parameter even with no X0 use. Read
+  // exactly the requested 32 or 64 bits at +16, regardless of the hint.
+  const uint32_t w_member[] = {0xb9401020u, 0xd65f03c0u};
+  const uint32_t x_member[] = {0xf9400820u, 0xd65f03c0u};
+  hex::decompiler::UserDecompileContext receiver{};
+  receiver.reset();
+  const auto bind = receiver.set_flags(HEX_USER_CTX_FLAG_ARM64_RECEIVER |
+      (1u << HEX_USER_CTX_RECEIVER_SHIFT), "Player", 6u);
+  const auto field = receiver.add_struct_field("Player", 6u, 16u, "hp", 2u, "int32_t", 7u, 0u);
+  assert(bind == HEX_OK && field == HEX_OK);
+  const auto load_hp = decomp(w_member, 2u, 0x5100u, "load_hp", &receiver);
+  const auto load_pair = decomp(x_member, 2u, 0x5200u, "load_pair", &receiver);
+  assert(load_hp.find("load_hp(uint64_t a1, Player* this)") != std::string::npos);
+  assert(load_hp.find("return (int32_t)this->hp;") != std::string::npos);
+  assert(load_pair.find("*(uint64_t*)((uint64_t)this + 16) /* at this->hp */") != std::string::npos);
+  assert(load_pair == decomp(x_member, 2u, 0x5200u, "load_pair", &receiver));
+  const auto strict = decomp(x_member, 2u, 0x5200u, "load_pair", &receiver, IrV2OutputIntent::Recompile);
+  assert(strict.find("*(uint64_t*)((uint64_t)a2 + 16)") != std::string::npos);
+  assert(strict.find("this") == std::string::npos && strict.find("->hp") == std::string::npos);
+  const auto rename = receiver.add_var_rename("a2", 2u, "obj", 3u);
+  assert(rename == HEX_OK);
+  const auto named = decomp(w_member, 2u, 0x5100u, "load_hp", &receiver);
+  assert(named.find("Player* obj") != std::string::npos && named.find("obj->hp") != std::string::npos);
+  const auto type = receiver.add_var_type("a2", 2u, "uint32_t*", 9u);
+  assert(type == HEX_OK);
+  const auto overridden = decomp(w_member, 2u, 0x5100u, "load_hp", &receiver);
+  assert(overridden.find("uint32_t* obj") != std::string::npos && overridden.find("->hp") == std::string::npos);
+  receiver.reset();
+  assert(decomp(w_member, 2u, 0x5100u, "load_hp", &receiver) ==
+         decomp(w_member, 2u, 0x5100u, "load_hp", nullptr));
+  const auto legacy = receiver.set_flags(0u, "Player", 6u);
+  assert(legacy == HEX_OK && receiver.lookup_var_struct("a1") == nullptr);
+
+  const auto non_swift = receiver.set_flags(HEX_USER_CTX_FLAG_ARM64_RECEIVER |
+      (20u << HEX_USER_CTX_RECEIVER_SHIFT), "Player", 6u);
+  const uint32_t x20_member[] = {0xb9401280u, 0xd65f03c0u};
+  assert(non_swift == HEX_OK);
+  assert(decomp(x20_member, 2u, 0x5300u, "callee", &receiver) ==
+         decomp(x20_member, 2u, 0x5300u, "callee", nullptr));
+
+  const auto x0 = receiver.set_flags(HEX_USER_CTX_FLAG_ARM64_RECEIVER, "Player", 6u);
+  const auto hp = receiver.add_struct_field("Player", 6u, 16u, "hp", 2u, "int32_t", 7u, 4u);
+  assert(x0 == HEX_OK && hp == HEX_OK);
+  const uint32_t str_w1[] = {0xb9001001u, 0xaa0103e0u, 0xd65f03c0u}; // str w1,[x0,#16]; mov x0,x1; ret
+  const auto store = decomp(str_w1, 3u, 0x5400u, "store_hp", &receiver);
+  assert(store.find("Player* this, uint64_t a2") != std::string::npos);
+  assert(store.find("this->hp = a2;") != std::string::npos);
+
+  // Compile and execute all 29 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -455,7 +505,14 @@ static void test_pr2_review_regressions() {
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
                "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "typedef union { struct { uint64_t pad[2]; int32_t hp; uint32_t next; }; uint64_t words[3]; } Player;\n"
+               "%s\n%s\n%s\n"
                "int main(void) {\n"
+               "  Player player = {.words = {0, 0, 0x12345678ffffffffull}};\n"
+               "  if (load_hp(0, &player) != UINT32_MAX) return 31;\n"
+               "  if (load_pair(0, &player) != 0x12345678ffffffffull) return 32;\n"
+               "  if (store_hp(&player, 0xabcdef1234ull) != 0xabcdef1234ull) return 33;\n"
+               "  if (player.words[2] != 0x12345678cdef1234ull) return 34;\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
                "  if ((uint64_t)callee_strb_ret64(&b, 0x1234ULL) != 0x1234ULL) return 2;\n"
@@ -526,7 +583,8 @@ static void test_pr2_review_regressions() {
                c_pair_data.c_str(), c_ll_ptr.c_str(), c_ll_idx.c_str(),
                c_ll_neg.c_str(), c_ll_idx32.c_str(), c_ll_ldrsw.c_str(), c_ll_ldrsb.c_str(),
                c_u64_ldrsw.c_str(), c_u64_ldrsb.c_str(), c_ll_ptrload.c_str(), c_u64_regidx.c_str(),
-               c_ll_s64.c_str(), c_ll_regidx_ptr.c_str(), c_ll_field_ptr.c_str(), c_csel_w_or_x.c_str());
+               c_ll_s64.c_str(), c_ll_regidx_ptr.c_str(), c_ll_field_ptr.c_str(), c_csel_w_or_x.c_str(),
+               load_hp.c_str(), load_pair.c_str(), store.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
