@@ -199,3 +199,18 @@ test('REG-API-BLOCK: native symbol joins respect duplicate precedence, kind and 
   assert.deepEqual(apiEdges(program,symbols),new Map([[8n,['provider']]]));
   assert.equal(getWasmCallCount('auto_structure.41')-before,1);
 });
+
+test('C9-008 malformed identities and positions never consume a deep target slot', () => {
+  const pairs = [[NaN, 0], [1, NaN], [Infinity, 0], [2, -Infinity], [1, 0], [1, 1], [2, 2], [3, 1]];
+  const n = pairs.length, words = 47 + 3 * n + 1;
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(words * 8);
+  try {
+    const d = new Float64Array(ex.memory.buffer, ptr, words);
+    d.fill(0);
+    d.set([2, 1], 5); // deep limit, enabled
+    d.set(pairs.flat(), 47);
+    assert.equal(ex.hex_auto_control(ptr, d.byteLength, 4, n), 0);
+    assert.equal(d.at(-1), 2);
+    assert.deepEqual([...d.slice(47 + 2 * n, 47 + 2 * n + 2)], [4, 7]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});

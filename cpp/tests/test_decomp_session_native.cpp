@@ -56,6 +56,24 @@ static void test_session_direct_ir_pipeline() {
   assert(st2 == HEX_OK);
   assert(legacy_len == len1);
   assert(std::memcmp(copy1, legacy_txt, len1) == 0);
+  hex::decompiler::passes::set_ir_pipeline_scratch_arena(nullptr);
+
+  // C1-CAND-002: repeated successful calls must retain only emitted results.
+  const size_t result_bytes = emit_arena.used();
+  emit_arena.reset();
+  assert(emit_arena.alloc_bytes(3u));
+  const char* first = nullptr;
+  for (unsigned i = 0; i < 4; ++i) {
+    const size_t before = emit_arena.used();
+    s1.scratch = (i & 1u) ? &emit_arena : nullptr;
+    assert(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        s1, words, 5u, 0x1000u, "sess_fn", 7u) == HEX_OK);
+    assert(emit_arena.used() - before <= result_bytes + 15u);
+    assert(s1.result.text_len == len1);
+    if (!first) first = s1.result.text;
+    assert(std::memcmp(copy1, first, len1) == 0);
+    assert(std::memcmp(copy1, s1.result.text, len1) == 0);
+  }
 }
 
 // B5-004: X1 left by g is unknown, but a mapped h reads only X0/X2.

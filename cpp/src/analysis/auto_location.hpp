@@ -22,7 +22,9 @@ bool gather(double* p,unsigned n) {
     if (slot[11]<4) { ++slot[11]; r[8]=1; }
     if (!(unsigned(slot[12]) & bit)) {
       slot[12]+=bit;
-      r[14]=min(4-slot[13],max(0,r[4]));
+      // C9-007 (tests/wasm-auto-fusion.test.mjs). NaN contributes zero
+      // so the next function cannot claim 100 compares from a four-slot cap.
+      r[14]=min(4-slot[13],count(r[4],0));
       slot[13]+=r[14];
     }
   }

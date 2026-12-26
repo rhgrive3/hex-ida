@@ -1109,6 +1109,45 @@ static bool is_discarded_pure_stmt(const StyleRec& r) {
 
 }  // namespace
 
+// C6-004/006 (tests/decompiler/part3-c6.test.mjs): both sink=42 and
+// tmp=sink are observable for volatile int sink, even when tmp is dead.
+// The expression classifier has no declaration context. Pin the objects
+// and the destinations of their reads before either dataflow pass runs.
+bool collect_volatile_dependencies(StyleCtx& ctx, const StyleRec& signature,
+                                   const AVec<StyleRec>& body, StrSet& pinned) {
+  StrSet objects{};
+  const Str qualifier = str_c("volatile");
+  if (signature.code.has_word(qualifier) &&
+      !collect_idents_js(ctx.a, signature.code, objects)) return false;
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const StyleRec& r = body[i];
+    if (r.removed() || !r.code.has_word(qualifier)) continue;
+    ParsedDecl d = parse_decl(r.code);
+    if (d.valid) {
+      if (!objects.add(ctx.a, d.name)) return false;
+    } else if (!collect_idents_js(ctx.a, r.code, objects)) return false;
+  }
+  if (!objects.items.len) return true;
+  for (uint32_t i = 0u; i < objects.items.len; ++i) {
+    if (!pinned.add(ctx.a, objects.items[i])) return false;
+  }
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const StyleRec& r = body[i];
+    if (r.removed()) continue;
+    AssignPair a = c_parse_assign(r.code);
+    if (!a.valid) {
+      ParsedDecl d = parse_decl(r.code);
+      if (!d.valid || !d.has_init) continue;
+      a.lhs = d.name;
+      a.rhs = d.init;
+    }
+    for (uint32_t k = 0u; k < objects.items.len; ++k) {
+      if (a.rhs.has_word(objects.items[k]) && !pinned.add(ctx.a, a.lhs)) return false;
+    }
+  }
+  return true;
+}
+
 bool style_hidden_entry(StyleCtx& ctx, const AVec<StyleRec>& body) {
   if (ctx.hidden_entry < 0) ctx.hidden_entry = has_hidden_entry(ctx, body) ? 1 : 0;
   return ctx.hidden_entry == 1;
@@ -1700,6 +1739,7 @@ struct OptState {
   StrMap types;
   StrSet float_names;
   StrSet addr_taken_set;
+  StrSet pinned;
   StrSet no_entry_vars;
 
   OptState(StyleCtx& c, StyleRec& sr, SigInfo& s, AVec<StyleRec>& b)
@@ -1821,7 +1861,71 @@ struct OptState {
     }
   }
 
-  bool addr_taken(Str name) const { return addr_taken_set.has(name); }
+  // C6-006: the same barrier applies to copy propagation, both pre-call
+  // store passes and narrowing. No one of them may consume a volatile read.
+  bool protected_local(Str name) const { return addr_taken_set.has(name) || pinned.has(name); }
+
+  // C6-003 (tests/decompiler/part3-c6.test.mjs): v=1; v<<40 needs
+  // uint64_t before the shift. Apply the assignment's exact conversion
+  // before substitution, including truncation for uint8_t v=300.
+  Str typed_constant(Str name, Str rhs) {
+    Str type = types.get(name);
+    if (!c_int_info(type)) return {};
+    if (rhs.n <= 9u) {
+      bool decimal = true;
+      for (uint32_t i = 0u; i < rhs.n; ++i) decimal &= is_digit(rhs.p[i]);
+      if (decimal && c_same_type(type, str_c("int"))) return rhs;
+    }
+    uint32_t pos = 0;
+    if (consume_int_type_cast(rhs, pos) &&
+        type.eq(rhs.slice(1u, static_cast<uint32_t>(rhs.find_char(')'))))) return rhs;
+    StrBuf out{};
+    if (!out.push_c(ctx.a, "((") || !out.push_str(ctx.a, type) ||
+        !out.push_ch(ctx.a, ')') || !out.push_str(ctx.a, rhs) || !out.push_ch(ctx.a, ')')) {
+      ctx.oom = true;
+      return {};
+    }
+    return out.view();
+  }
+
+  // C6-003 (tests/decompiler/ida-style.test.mjs, classify and loop_while):
+  // expose (1 + 1ULL) and (0x6667 & 0xFFFFULL) to the existing folder.
+  // Inside this complete pair the ULL operand already converts a positive
+  // int literal to the same unsigned 64-bit value. A shift would not.
+  Str expose_literal_pairs(Str code) {
+    if (code.find_c("ULL)") < 0) return code;
+    auto small_literal = [&](uint32_t& pos) {
+      bool hex = code.slice(pos, code.n).starts_with_c("0x");
+      if (hex) pos += 2u;
+      else if (pos >= code.n || code.p[pos] == '0') return false;
+      uint32_t start = pos;
+      while (pos < code.n && (hex ? is_hex(code.p[pos]) : is_digit(code.p[pos]))) ++pos;
+      return pos > start && pos - start <= (hex ? 7u : 9u);
+    };
+    StrBuf out{};
+    uint32_t start = 0u;
+    for (uint32_t i = 0u; i + 3u < code.n; ++i) {
+      if (code.p[i] != '(') continue;
+      Str tail = code.slice(i, code.n);
+      uint32_t p = i;
+      if (tail.starts_with_c("(((uint64)")) p += 10u;
+      else if (tail.starts_with_c("(((uint64_t)")) p += 12u;
+      else continue;
+      uint32_t digits = p;
+      if (!small_literal(p) || p + 4u >= code.n || code.p[p] != ')' ||
+          code.p[p + 1u] != ' ' || code.p[p + 3u] != ' ') continue;
+      char op = code.p[p + 2u];
+      if (op != '+' && op != '-' && op != '&' && op != '|' && op != '^') continue;
+      uint32_t q = p + 4u;
+      if (!small_literal(q) || !code.slice(q, code.n).starts_with_c("ULL)")) continue;
+      if (!out.push_str(ctx.a, code.slice(start, i + 1u)) ||
+          !out.push_str(ctx.a, code.slice(digits, p))) { ctx.oom = true; return code; }
+      start = p + 1u;
+      i = q;
+    }
+    if (!start || !out.push_str(ctx.a, code.slice(start, code.n))) return code;
+    return out.view();
+  }
 
   bool is_simple_stmt(const StyleRec& r) const {
     if (r.blank()) return false;
@@ -2074,7 +2178,7 @@ struct OptState {
       if (d.removed || !d.has_init || !sig.params.has(d.init)) continue;
       Str name = d.name;
       Str param = d.init;
-      if (!c_same_type(sig.params.get(param), d.type) || is_written(param) || addr_taken(name)) continue;
+      if (!c_same_type(sig.params.get(param), d.type) || is_written(param) || protected_local(name)) continue;
       uint32_t others = occurrences(param, d.rec_id);
 
       collect_stmt_idxs(rs);
@@ -2171,7 +2275,7 @@ struct OptState {
     for (uint32_t di = 0u; di < decls.len; ++di) {
       if (ctx.check_oom()) return changed;
       DeclEntry& d = decls[di];
-      if (d.removed || !is_local_slot_name(d.name)) continue;
+      if (d.removed || pinned.has(d.name) || !is_local_slot_name(d.name)) continue;
       Str slot = d.name;
       AVec<uint32_t> uses{};
       int32_t save_rs_idx = -1;
@@ -2191,7 +2295,7 @@ struct OptState {
       uint32_t save_idx = static_cast<uint32_t>(save_rs_idx);
       AssignPair save_a = c_parse_assign(body[rs[save_idx]].code);
       Str reg = save_a.rhs;
-      if (!is_callee_saved_reg(reg) || !is_local(reg)) continue;
+      if (!is_callee_saved_reg(reg) || !is_local(reg) || pinned.has(reg)) continue;
 
       bool all_restores = true;
       for (uint32_t ui = 0u; ui < uses.len; ++ui) {
@@ -2256,9 +2360,11 @@ struct OptState {
       if (r.removed() || !is_simple_stmt(r)) continue;
       if (i > 0u && is_braceless_head(body[rs[i - 1u]].code)) continue;
       AssignPair a = c_parse_assign(r.code);
-      if (!a.valid || !is_local(a.lhs) || !is_const_rhs_re(a.rhs) || addr_taken(a.lhs)) continue;
+      if (!a.valid || !is_local(a.lhs) || !is_const_rhs_re(a.rhs) || protected_local(a.lhs)) continue;
       Str v = a.lhs;
-      Str repl = paren_expr(ctx.a, a.rhs);
+      Str value = typed_constant(v, a.rhs);
+      if (!value.n) continue;
+      Str repl = paren_expr(ctx.a, value);
       if (ctx.check_oom()) return changed;
       bool replaced = false;
       bool overwritten = false;
@@ -2345,7 +2451,7 @@ struct OptState {
       if (!a.valid || !is_local(a.lhs) || !is_ident_only(a.rhs)) continue;
       Str v = a.lhs;
       Str w = a.rhs;
-      if (v.eq(w) || !(is_local(w) || sig.params.has(w)) || addr_taken(v) || addr_taken(w)) continue;
+      if (v.eq(w) || !(is_local(w) || sig.params.has(w)) || protected_local(v) || protected_local(w)) continue;
       if (!c_same_type(types.get(w), types.get(v))) continue;
 
       AVec<PendingEdit> edits{};
@@ -2525,8 +2631,12 @@ struct OptState {
       if (r.removed() || !is_simple_stmt(r)) continue;
       if (i > 0u && is_braceless_head(body[rs[i - 1u]].code)) continue;
       AssignPair a = c_parse_assign(r.code);
-      if (!a.valid || !(is_local(a.lhs) || sig.params.has(a.lhs)) || addr_taken(a.lhs)) continue;
+      if (!a.valid || !(is_local(a.lhs) || sig.params.has(a.lhs)) || protected_local(a.lhs)) continue;
       Str v = a.lhs;
+      if (is_const_rhs_re(a.rhs)) {
+        a.rhs = typed_constant(v, a.rhs);
+        if (!a.rhs.n) continue;
+      }
       if (!ctx.reexecutable()) {
         uint32_t type = c_int_info(types.get(v));
         if (c_int_width(type) == 32u && c_int_signed(type) &&
@@ -2815,7 +2925,7 @@ struct OptState {
     StrSet candidates{};
     for (uint32_t di = 0u; di < decls.len; ++di) {
       const DeclEntry& d = decls[di];
-      if (d.removed || sig.params.has(d.name) || addr_taken(d.name) || !is_web_split_candidate_name(d.name)) continue;
+      if (d.removed || sig.params.has(d.name) || protected_local(d.name) || !is_web_split_candidate_name(d.name)) continue;
       if (c_int_info(d.type) == 0u && !is_float_type(d.type)) continue;
       if (!candidates.add(ctx.a, d.name)) { ctx.oom = true; return; }
     }
@@ -2914,7 +3024,7 @@ struct OptState {
       if (ctx.check_oom()) return changed;
       DeclEntry& d = decls[di];
       Str v = d.name;
-      if (d.removed || sig.params.has(v) || addr_taken(v)) continue;
+      if (d.removed || sig.params.has(v) || protected_local(v)) continue;
       collect_writes(v, ws);
       if (ws.len != 1u) continue;
       uint32_t w_idx = ws[0];
@@ -2937,7 +3047,7 @@ struct OptState {
       AssignPair a = c_parse_assign(body[rs[w_idx]].code);
       if (!a.valid || !a.lhs.eq(v) || !is_ident_only(a.rhs)) continue;
       Str w = a.rhs;
-      if (w.eq(v) || addr_taken(w) || !(is_local(w) || sig.params.has(w))) continue;
+      if (w.eq(v) || protected_local(w) || !(is_local(w) || sig.params.has(w))) continue;
       if (!c_same_type(types.get(w), d.type)) continue;
       collect_writes(w, wws);
       if (sig.params.has(w)) {
@@ -3009,7 +3119,7 @@ struct OptState {
       if (ctx.check_oom()) return changed;
       DeclEntry& d = decls[di];
       Str name = d.name;
-      if (d.removed || name.eq_c("sp")) continue;
+      if (d.removed || name.eq_c("sp") || pinned.has(name)) continue;
       if (name.starts_with_c("__") && !(allow_hex_nzcv && name.eq_c("__hex_nzcv"))) continue;
       if (d.has_init && !c_is_pure_expr(d.init)) continue;
 
@@ -3204,7 +3314,7 @@ struct OptState {
       if (ss[i] > 0u && is_braceless_head(body[ss[i] - 1u].code)) continue;
       AssignPair a = c_parse_assign(r.code);
       if (!a.valid) continue;
-      if (!is_local(a.lhs) || addr_taken(a.lhs)) continue;
+      if (!is_local(a.lhs) || protected_local(a.lhs)) continue;
       if (read_set.has(a.lhs)) continue;
       if (!c_is_pure_expr(a.rhs) || has_atomic_builtin_call(a.rhs)) continue;
       r.set_removed(true);
@@ -3235,7 +3345,7 @@ struct OptState {
 
         // Mandatory safety guards
         if (i > 0u && is_braceless_head(body[ss[i - 1u]].code)) continue;
-        if (!is_local(a.lhs) || addr_taken(a.lhs)) continue;
+        if (!is_local(a.lhs) || protected_local(a.lhs)) continue;
         if (!c_is_pure_expr(a.rhs) || has_atomic_builtin_call(a.rhs)) continue;
 
         // Must not be read in any intervening statement or in the call statement itself
@@ -3296,7 +3406,7 @@ struct OptState {
       if (round > 0u) refresh_addr_taken();
 
       collect_stmt_idxs(ss);
-      bool changed = eliminate_dead_and_nops_indices(ctx, body, ss, false);
+      bool changed = !pinned.items.len && eliminate_dead_and_nops_indices(ctx, body, ss, false);
       changed = propagate_copies() || changed;
       changed = propagate_straight_line_copies() || changed;
       changed = merge_parameter_copies() || changed;
@@ -3315,7 +3425,7 @@ struct OptState {
         if (r.removed() || !is_simple_stmt(r)) continue;
         if (i > 0u && is_braceless_head(body[ss[i - 1u]].code)) continue;
         AssignPair a = c_parse_assign(r.code);
-        if (!a.valid || !is_local(a.lhs) || addr_taken(a.lhs) ||
+        if (!a.valid || !is_local(a.lhs) || protected_local(a.lhs) ||
             !dead_after(ss, i, a.lhs, 0u, 0u, cf_cache)) {
           continue;
         }
@@ -3344,7 +3454,7 @@ struct OptState {
           AssignPair a = c_parse_assign(rec.code);
           if (!a.valid || !is_local(a.lhs) || !is_literal_re(a.rhs)) continue;
           Str name = a.lhs;
-          if (addr_taken(name)) continue;
+          if (protected_local(name)) continue;
           bool used_before = false;
           for (uint32_t k = 0u; k < pi; ++k) {
             if (!body[ss[k]].removed() && c_count_ident(body[ss[k]].code, name) > 0u) {
@@ -3374,8 +3484,10 @@ struct OptState {
             }
             if (escaped) continue;
           }
+          Str value = typed_constant(name, a.rhs);
+          if (!value.n) continue;
           for (uint32_t oi = 0u; oi < others.len; ++oi) {
-            body[others[oi]].code = c_replace_ident_one(ctx.a, body[others[oi]].code, name, a.rhs);
+            body[others[oi]].code = c_replace_ident_one(ctx.a, body[others[oi]].code, name, value);
           }
           rec.set_removed(true);
           remove_decl(name);
@@ -3389,7 +3501,7 @@ struct OptState {
         if (ctx.check_oom()) break;
         StyleRec& r = body[bi];
         if (r.removed() || r.blank() || is_decl_rec_id(r.rec_id)) continue;
-        Str next = c_simplify_statement(ctx.a, simplify_expr(ctx, r.code, env), env);
+        Str next = c_simplify_statement(ctx.a, simplify_expr(ctx, expose_literal_pairs(r.code), env), env);
         if (!next.eq(r.code)) { r.code = next; changed = true; }
       }
       if (!changed) break;
@@ -3418,7 +3530,7 @@ struct OptState {
       if (ctx.check_oom()) return;
       DeclEntry& d = decls[di];
       Str name = d.name;
-      if (d.removed || !(d.type.eq_c("uint64") || d.type.eq_c("uint64_t")) || addr_taken(name)) continue;
+      if (d.removed || !(d.type.eq_c("uint64") || d.type.eq_c("uint64_t")) || protected_local(name)) continue;
       if (d.has_init && !(is_literal_re(d.init) || sig.params.has(d.init) || is_local(d.init))) continue;
       int32_t hp = live_by_id.find(name);
       if (hp < 0) continue;
@@ -3510,7 +3622,7 @@ struct OptState {
         Str param = sig.params.items[pi].key;
         Str ptype = sig.params.items[pi].val;
         uint32_t info = c_int_info(ptype);
-        if (info == 0u || c_int_width(info) != 64u || is_written(param) || addr_taken(param)) continue;
+        if (info == 0u || c_int_width(info) != 64u || is_written(param) || protected_local(param)) continue;
         int32_t hp = live_by_id.find(param);
         if (hp < 0) continue;
         const AVec<uint32_t>& hits = live_by_id.entries[static_cast<uint32_t>(hp)].list;
@@ -3550,7 +3662,7 @@ struct OptState {
       if (round > 0u) refresh_addr_taken();
 
       collect_stmt_idxs(ss);
-      bool changed = eliminate_dead_and_nops_indices(ctx, body, ss, false);
+      bool changed = !pinned.items.len && eliminate_dead_and_nops_indices(ctx, body, ss, false);
       changed = propagate_copies() || changed;
       changed = propagate_straight_line_copies() || changed;
       changed = forward_substitute() || changed;
@@ -3562,7 +3674,7 @@ struct OptState {
         if (ctx.check_oom()) break;
         StyleRec& r = body[bi];
         if (r.removed() || r.blank() || is_decl_rec_id(r.rec_id)) continue;
-        Str next = c_simplify_statement(ctx.a, simplify_expr(ctx, r.code, env), env);
+        Str next = c_simplify_statement(ctx.a, simplify_expr(ctx, expose_literal_pairs(r.code), env), env);
         if (!next.eq(r.code)) { r.code = next; changed = true; }
       }
       if (!changed) break;
@@ -6274,6 +6386,10 @@ bool run_pre_tidy_optimization(
     if (!st.set_type(st.decls[di].name, st.decls[di].type)) return false;
   }
 
+  if (!collect_volatile_dependencies(ctx, sig_rec, body, st.pinned)) {
+    ctx.oom = true;
+    return false;
+  }
   st.refresh_addr_taken();
   if (ctx.check_oom()) return false;
 
@@ -6294,7 +6410,7 @@ bool run_pre_tidy_optimization(
   if (ctx.check_oom()) return false;
 
   // Step 6: Drop definitely-assigned literal initializers (JS L3673)
-  drop_definitely_assigned_inits(ctx, body, st.decls, false);
+  if (!st.pinned.items.len) drop_definitely_assigned_inits(ctx, body, st.decls, false);
   if (ctx.check_oom()) return false;
 
   // Step 7: Renaming (v1..vN), reg/stack comments, IDA typeMap, retype_pointers (JS L3675-3705)

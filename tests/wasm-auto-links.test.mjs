@@ -569,3 +569,27 @@ test('REG-XREF-EVENTS: condensed sites retain tags, first available base and tab
     assert.notEqual(ex.hex_auto_xref(ptr,size-4,21,n,1),0);
   } finally {ex.hex_engine_scratch_reset();}
 });
+
+test('C9-006 negative field limits fail before reporting full queries in either packet format', () => {
+  const ex = getHexEngineExports(), bytes = 4 * (7 + 6 + 17), ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const limit = new Float64Array(data.buffer, ptr, 1);
+    for (const cmd of [11, 40]) {
+      for (const value of [-1, -Infinity, 0, NaN, 1]) {
+        data.fill(0);
+        limit[0] = value;
+        data[10] = 0xf9400000; // ldr x0, [x0]
+        const status = ex.hex_auto_xref(ptr, bytes, cmd, 1, 1);
+        if (value < 0) {
+          assert.equal(status, 1);
+          assert.deepEqual([...data.slice(2, 6)], [0, 0, 0, 0]);
+        } else {
+          assert.equal(status, 0);
+          const full = Number(value === 1);
+          assert.deepEqual([...data.slice(2, 6)], [1, 1, full, full]);
+        }
+      }
+    }
+  } finally { ex.hex_engine_scratch_reset(); }
+});

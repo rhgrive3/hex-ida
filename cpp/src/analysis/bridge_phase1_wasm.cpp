@@ -1,4 +1,5 @@
 #include "hex_bridge_phase1.hpp"
+#include "arm64_insn_bits.hpp"
 
 namespace {
 
@@ -134,7 +135,9 @@ bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi) noexcep
   int32_t depth = 1;
   while (p > 0u && depth > 0) {
     --p;
-    if (s[p] == ';') return false;
+    // C2-008: an inline segment already excludes unquoted semicolons.
+    // bar("{;") is still a call barrier (tests/decompiler/part3-c2.test.mjs).
+    if (!implicit_semi && s[p] == ';') return false;
     if (s[p] == ')') ++depth;
     else if (s[p] == '(') --depth;
   }
@@ -439,6 +442,8 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
         mark_write_int(rd);
       } else if (op23_25 == 6u || op23_25 == 7u) {
         mark_read_int(rn);
+        // C2-002 (tests/decompiler/part3-c2.test.mjs): BFI X0,X2,#12,#4 preserves X0 bits.
+        if (hex::arm64::is_bfm(w)) mark_read_int(rd);
         if (op23_25 == 7u) mark_read_int(rm);
         mark_write_int(rd);
       }
@@ -459,7 +464,23 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
       const uint32_t is_fp = (w >> 26) & 1u;
       const uint32_t op28_29 = (w >> 28) & 3u;
       const uint32_t op23_25 = (w >> 23) & 7u;
-      if (op28_29 == 2u && (op23_25 <= 3u || op23_25 == 5u)) {
+      // C2-003 (tests/decompiler/part3-c2.test.mjs): LDR X0,#16 overwrites
+      // X0 without a base read. PRFM never writes a register.
+      if (hex::arm64::is_ldr_literal(w)) {
+        if (is_fp) mark_write_fp(rd);
+        else mark_write_int(rd);
+      } else if (hex::arm64::is_lse_rmw(w)) {
+        mark_read_int(rn);
+        mark_read_int(rm);
+        mark_write_int(rd);
+      } else if (hex::arm64::is_ldapur_stlur_insn(w)) {
+        mark_read_int(rn);
+        if (((w >> 22) & 3u) == 0u) mark_read_int(rd); // STLUR
+        else mark_write_int(rd); // LDAPUR
+      } else if (hex::arm64::is_ldraa_ldrab_insn(w) || hex::arm64::is_ldapr_insn(w)) {
+        mark_read_int(rn);
+        mark_write_int(rd);
+      } else if (op28_29 == 2u && (op23_25 <= 3u || op23_25 == 5u)) {
         const uint32_t is_load = (w >> 22) & 1u;
         const uint32_t rt2 = (w >> 10) & 0x1Fu;
         mark_read_int(rn);
@@ -481,7 +502,7 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
         if (is_store) {
           if (is_fp) mark_read_fp(rd);
           else mark_read_int(rd);
-        } else {
+        } else if (is_fp || size != 3u || opc != 2u) { // exclude PRFM / PRFUM
           if (is_fp) mark_write_fp(rd);
           else mark_write_int(rd);
         }
@@ -493,7 +514,15 @@ uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
     if ((op0 & 0x07u) == 0x05u) {
       const uint32_t op21_24 = (w >> 21) & 0x0Fu;
       const uint32_t op28 = (w >> 28) & 1u;
-      if (op28 == 1u && (op21_24 & 0x08u) == 0x08u) {
+      // C2-001 (tests/decompiler/part3-c2.test.mjs): REV X1,X2 has no Rm.
+      // CCMP X1,#3,#0,eq neither reads X3 nor writes X0 (NZCV).
+      if (hex::arm64::is_cond_compare(w)) {
+        mark_read_int(rn);
+        if ((w & 0x800u) == 0u) mark_read_int(rm);
+      } else if (hex::arm64::is_one_source_bit_op(w)) {
+        mark_read_int(rn);
+        mark_write_int(rd);
+      } else if (op28 == 1u && (op21_24 & 0x08u) == 0x08u) {
         mark_read_int(rn);
         mark_read_int(rm);
         mark_read_int(ra);
@@ -575,29 +604,50 @@ uint32_t hex_infer_caller_arg_regs(
 
   // 1. Inline prefix statements on the same line before call_byte_offset (no arbitrary 512B cap)
   if (call_byte_offset > line_start) {
-    uint32_t pref_lo = line_start;
-    const uint32_t pref_hi = call_byte_offset;
-    for (uint32_t k = pref_hi; k > pref_lo; --k) {
-      if (c_text_utf8[k - 1u] == '{') {
-        pref_lo = k;
+    // C2-008 (tests/decompiler/part3-c2.test.mjs): x0 = "{"; is a
+    // definition. Scan forward so escapes and quoted semicolons are unambiguous.
+    uint32_t start = line_start;
+    auto inspect = [&](uint32_t end) {
+      trim_span(c_text_utf8, start, end);
+      int32_t arg = -1, fp = -1;
+      if (process_caller_stmt(c_text_utf8 + start, end - start, arg, fp, true)) {
+        // Drop earlier statements but retain a prior call's x0/d0 result.
+        max_int = max_fp = -1;
+        stopped = true;
+      }
+      if (arg > max_int) max_int = arg;
+      if (fp > max_fp) max_fp = fp;
+    };
+    char quote = 0;
+    for (uint32_t k = line_start; k < call_byte_offset; ++k) {
+      const char ch = c_text_utf8[k];
+      if (quote) {
+        if (ch == quote) quote = 0;
+        else if (ch == '\\' && k + 1u < call_byte_offset) ++k;
+      } else if (ch == '"' || ch == '\'') {
+        quote = ch;
+      } else if (ch == '/' && k + 1u < call_byte_offset && c_text_utf8[k + 1u] == '/') {
         break;
-      }
-    }
-    uint32_t seg_end = pref_hi;
-    while (seg_end > pref_lo && !stopped) {
-      uint32_t seg_start = seg_end;
-      while (seg_start > pref_lo && c_text_utf8[seg_start - 1u] != ';') --seg_start;
-      uint32_t tlo = seg_start;
-      uint32_t thi = seg_end;
-      trim_span(c_text_utf8, tlo, thi);
-      if (thi > tlo) {
-        if (process_caller_stmt(c_text_utf8 + tlo, thi - tlo, max_int, max_fp, /*implicit_semi=*/true)) {
+      } else if (ch == '/' && k + 1u < call_byte_offset && c_text_utf8[k + 1u] == '*') {
+        uint32_t lo = start, hi = k;
+        trim_span(c_text_utf8, lo, hi);
+        k += 2u;
+        while (k < call_byte_offset && (c_text_utf8[k] != '*' ||
+               k + 1u == call_byte_offset || c_text_utf8[k + 1u] != '/')) ++k;
+        if (k == call_byte_offset) break;
+        ++k;
+        if (lo == hi) start = k + 1u;
+      } else if (ch == '{' || ch == ';') {
+        if (ch == '{') {
+          max_int = max_fp = -1;
           stopped = true;
+        } else {
+          inspect(k);
         }
+        start = k + 1u;
       }
-      if (seg_start <= pref_lo) break;
-      seg_end = seg_start - 1u;
     }
+    inspect(call_byte_offset);
   }
 
   // 2. Walk up to 16 preceding lines backward
@@ -698,9 +748,29 @@ int32_t hex_parse_format_specifiers(
       continue;
     }
 
+    // C2-006 (tests/decompiler/part3-c2.test.mjs): %2$3[a-z] has a
+    // position before the field width. %12d alone is still a width.
+    uint32_t pos_arg_idx = 0u;
+    bool has_pos_arg = false;
+    if (i < fmt_len && fmt_utf8[i] >= (is_scanf ? '0' : '1') && fmt_utf8[i] <= '9') {
+      uint32_t save_i = i;
+      uint32_t val = 0u;
+      while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') {
+        if (val < 1000u) val = val * 10u + static_cast<uint32_t>(fmt_utf8[i] - '0');
+        ++i;
+      }
+      if (i < fmt_len && fmt_utf8[i] == '$') {
+        has_pos_arg = true;
+        pos_arg_idx = val;
+        ++i;
+      } else {
+        i = save_i;
+      }
+    }
+
     if (is_scanf) {
       bool suppressed = false;
-      if (fmt_utf8[i] == '*') {
+      if (i < fmt_len && fmt_utf8[i] == '*') {
         suppressed = true;
         ++i;
       }
@@ -729,25 +799,10 @@ int32_t hex_parse_format_specifiers(
         }
       }
       if (!suppressed) {
-        emit_seq(HEX_FMT_ARG_PTR_VOID);
+        if (has_pos_arg) emit_pos(pos_arg_idx, HEX_FMT_ARG_PTR_VOID);
+        else emit_seq(HEX_FMT_ARG_PTR_VOID);
       }
       continue;
-    }
-
-    uint32_t pos_arg_idx = 0u;
-    if (i < fmt_len && fmt_utf8[i] >= '1' && fmt_utf8[i] <= '9') {
-      uint32_t save_i = i;
-      uint32_t val = 0u;
-      while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') {
-        if (val < 1000u) val = val * 10u + static_cast<uint32_t>(fmt_utf8[i] - '0');
-        ++i;
-      }
-      if (i < fmt_len && fmt_utf8[i] == '$') {
-        pos_arg_idx = val;
-        ++i;
-      } else {
-        i = save_i;
-      }
     }
 
     while (i < fmt_len) {
@@ -838,14 +893,14 @@ int32_t hex_parse_format_specifiers(
     } else if (conv == '@' && allow_objc_at) {
       arg_kind = HEX_FMT_ARG_OBJC_ID;
     } else if (conv == '%') {
-      if (pos_arg_idx > 0u) status |= HEX_FMT_STATUS_MALFORMED;
+      if (has_pos_arg) status |= HEX_FMT_STATUS_MALFORMED;
       continue;
     } else {
       status |= HEX_FMT_STATUS_MALFORMED;
       continue;
     }
 
-    if (pos_arg_idx > 0u) emit_pos(pos_arg_idx, arg_kind);
+    if (has_pos_arg) emit_pos(pos_arg_idx, arg_kind);
     else emit_seq(arg_kind);
   }
 
@@ -1049,11 +1104,13 @@ HexStatus hex_rewrite_void_tail_returns(
         starts_with_lit(src_utf8 + i, src_len - i, "return") &&
         is_ascii_ws(src_utf8[i + 6u])) {
       uint32_t p = i + 6u;
-      while (p < src_len && (src_utf8[p] == ' ' || src_utf8[p] == '\t')) ++p;
+      // C2-CAND-004 (tests/decompiler/part3-c2.test.mjs): return followed by
+      // a newline and foo(); is one statement. Emit no line for an empty tail.
+      while (p < src_len && is_ascii_ws(src_utf8[p])) ++p;
       if (old_call_len <= src_len - p &&
           eq_bytes(src_utf8 + p, old_call_len, old_call_utf8, old_call_len)) {
         uint32_t q = p + old_call_len;
-        while (q < src_len && (src_utf8[q] == ' ' || src_utf8[q] == '\t')) ++q;
+        while (q < src_len && is_ascii_ws(src_utf8[q])) ++q;
         if (q < src_len && src_utf8[q] == ';') {
           bool wrap = false;
           if (line_has_code && line_code_lo < i) {
@@ -1071,28 +1128,17 @@ HexStatus hex_rewrite_void_tail_returns(
 
           // Emit `new_call;` and `tail_ret` on SEPARATE lines so downstream `ida-style.js`
           // `isSimpleStmt` / `foldCalleeSaved` / copy-folding continue to recognize both lines!
-          if (wrap) {
-            if (!append_bytes("{\n", 2u) ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_bytes("  ", 2u) ||
-                !append_bytes(new_call_utf8, new_call_len) ||
-                !append_bytes(";\n", 2u) ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_bytes("  ", 2u) ||
-                !append_bytes(tail_ret_utf8, tail_ret_len) ||
-                !append_char('\n') ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_char('}')) {
-              return HEX_ERR_RESOURCE_LIMIT;
-            }
-          } else {
-            if (!append_bytes(new_call_utf8, new_call_len) ||
-                !append_bytes(";\n", 2u) ||
-                !append_bytes(src_utf8 + line_start, indent_len) ||
-                !append_bytes(tail_ret_utf8, tail_ret_len)) {
-              return HEX_ERR_RESOURCE_LIMIT;
-            }
-          }
+          if (wrap && (!append_bytes("{\n", 2u) ||
+                       !append_bytes(src_utf8 + line_start, indent_len) ||
+                       !append_bytes("  ", 2u))) return HEX_ERR_RESOURCE_LIMIT;
+          if (!append_bytes(new_call_utf8, new_call_len) || !append_char(';')) return HEX_ERR_RESOURCE_LIMIT;
+          if (tail_ret_len && (!append_char('\n') ||
+                               !append_bytes(src_utf8 + line_start, indent_len) ||
+                               (wrap && !append_bytes("  ", 2u)) ||
+                               !append_bytes(tail_ret_utf8, tail_ret_len))) return HEX_ERR_RESOURCE_LIMIT;
+          if (wrap && (!append_char('\n') ||
+                       !append_bytes(src_utf8 + line_start, indent_len) ||
+                       !append_char('}'))) return HEX_ERR_RESOURCE_LIMIT;
           record_code_byte(q);
           i = q + 1u;
           continue;
@@ -1196,7 +1242,9 @@ uint32_t hex_classify_section(
   if (!is_zerofill && (!is_exec || macho_ro_override)) {
     if (has_elf_meta) {
       const bool elf_w = (elf_flags & 0x1ULL) != 0ULL;
-      const bool elf_a = (elf_flags == 0ULL) || ((elf_flags & 0x2ULL) != 0ULL);
+      // C2-007 (tests/decompiler/part3-c2.test.mjs): .debug_info with zero
+      // flags is not mapped. Require SHF_ALLOC when ELF metadata is available.
+      const bool elf_a = (elf_flags & 0x2ULL) != 0ULL;
       if (!elf_w && elf_a && !eq_lit(sec_name, sec_len, ".data") && !starts_with_lit(sec_name, sec_len, ".data.")) {
         cls |= HEX_SEC_CLASS_RODATA;
       }

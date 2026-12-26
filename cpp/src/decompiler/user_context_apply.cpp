@@ -184,11 +184,14 @@ struct LocalStructBinding {
   uint16_t struct_len;
   uint16_t base_var_len;
   int32_t base_offset;
+  uint32_t scope;
 };
 
 struct LocalStructBindings {
   static constexpr uint32_t kMax = 48u;
   LocalStructBinding entries[kMax];
+  uint32_t scope = 0u;
+  bool conditional = false;
   uint32_t count = 0u;
 
   const LocalStructBinding* lookup_entry(const char* var, uint32_t vlen) const {
@@ -212,23 +215,34 @@ struct LocalStructBindings {
     return e->struct_name;
   }
 
-  void invalidate_dependents(const char* var, uint32_t vlen) {
-    if (!var || vlen == 0u) return;
-    uint32_t dst_i = 0u;
+  // C10-003, test_part3_c10_native.cpp. A write such as v = 42 kills
+  // both v's inferred type and offsets relative to v. Keep the old value
+  // readable while inferring the RHS of v = *(T **)(v), then discard it
+  // unless bind_shifted installed a replacement.
+  void invalidate(const char* var, uint32_t vlen, bool include_self) {
     for (uint32_t i = 0u; i < count; ++i) {
-      bool dep = false;
-      if (entries[i].base_var_len == vlen) {
-        dep = true;
-        for (uint32_t k = 0u; k < vlen; ++k) {
-          if (entries[i].base_var[k] != var[k]) { dep = false; break; }
-        }
-      }
-      if (!dep) {
-        if (dst_i != i) entries[dst_i] = entries[i];
-        ++dst_i;
+      auto& e = entries[i];
+      if (e.base_var_len && str_eq(var, vlen, e.base_var)) {
+        // For shifted = v + 8; v = shifted, the old v can no longer
+        // serve as the base of the new v, even during RHS inference.
+        e.var_len = 0u;
+        e.scope = UINT32_MAX;
+      } else if (include_self && str_eq(var, vlen, e.var_name)) {
+        e.scope = UINT32_MAX;
       }
     }
-    count = dst_i;
+  }
+
+  // A conditional overwrite replaces the incoming fact. On leaving
+  // if (c) { v = bar; } neither bar nor an older foo is certain.
+  void discard_expired(bool include_current = false) {
+    uint32_t dst = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (entries[i].scope > scope || (include_current && entries[i].scope == scope)) continue;
+      if (dst != i) entries[dst] = entries[i];
+      ++dst;
+    }
+    count = dst;
   }
 
   void bind_shifted(
@@ -256,6 +270,7 @@ struct LocalStructBindings {
           entries[i].base_var[bvlen] = '\0';
           entries[i].base_var_len = static_cast<uint16_t>(bvlen);
           entries[i].base_offset = base_off;
+          entries[i].scope = scope;
           return;
         }
       }
@@ -272,6 +287,7 @@ struct LocalStructBindings {
     dst.base_var[bvlen] = '\0';
     dst.base_var_len = static_cast<uint16_t>(bvlen);
     dst.base_offset = base_off;
+    dst.scope = scope;
   }
 
   void bind(const char* var, uint32_t vlen, const char* st, uint32_t slen) {
@@ -1811,9 +1827,13 @@ static uint32_t try_rewrite_struct_deref(
   return q - pos;
 }
 
+static void try_propagate_assign_struct_binding(
+    const UserDecompileContext& ctx, LocalStructBindings* local_structs,
+    const char* line, uint32_t len, bool cxx_rename_a1, bool cxx_rename_x0);
+
 static void transform_code_line_depth(
     const UserDecompileContext& ctx,
-    const LocalStructBindings* local_structs,
+    LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
@@ -1826,7 +1846,7 @@ static void transform_code_line_depth(
 // Recursively rewrite ObjC bracket sends `[recv sel:arg1 key:arg2]` -> `objc_msgSend(...)`.
 static uint32_t try_rewrite_objc_bracket(
     const UserDecompileContext& ctx,
-    const LocalStructBindings* local_structs,
+    LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
@@ -2017,7 +2037,7 @@ static uint32_t try_rewrite_objc_bracket(
 
 static void transform_code_line_depth(
     const UserDecompileContext& ctx,
-    const LocalStructBindings* local_structs,
+    LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
@@ -2026,6 +2046,11 @@ static void transform_code_line_depth(
     bool* in_block_comment,
     uint32_t rec_depth,
     OutBuf& out) {
+  const bool track = rec_depth == 0u && local_structs && ctx.struct_field_count > 0u;
+  uint32_t statement = 0u;
+  uint32_t parens = 0u;
+  bool header = false;
+  bool leading_comment = *in_block_comment;
   uint32_t i = 0u;
   bool in_str = false;
   bool in_chr = false;
@@ -2037,6 +2062,7 @@ static void transform_code_line_depth(
         out.put_ch('/');
         i += 2u;
         *in_block_comment = false;
+        if (leading_comment) statement = i;
         continue;
       }
       ++i;
@@ -2069,6 +2095,7 @@ static void transform_code_line_depth(
       return;
     }
     if (c == '/' && i + 1u < len && line[i + 1u] == '*') {
+      leading_comment = statement == i;
       out.put_bytes("/*", 2u);
       i += 2u;
       *in_block_comment = true;
@@ -2085,6 +2112,38 @@ static void transform_code_line_depth(
       out.put_ch(c);
       ++i;
       continue;
+    }
+    // C10-003. Use the code scanner so braces and semicolons inside
+    // comments or literals cannot affect flow. Update only after emitting
+    // the RHS, which still reads the previous value (test_part3_c10_native).
+    if (track) {
+      if (statement == i && is_space(c)) ++statement;
+      if (c == '(') ++parens;
+      if (c == ')' && parens && --parens == 0u && header) {
+        statement = i + 1u;
+        header = false;
+      }
+      if (c == '{' || c == '}') {
+        if (c == '{') {
+          ++local_structs->scope;
+        } else if (local_structs->scope) {
+          --local_structs->scope;
+          local_structs->discard_expired();
+        } else {
+          local_structs->count = 0u;
+        }
+        local_structs->conditional = false;
+        statement = i + 1u;
+      } else if (c == ';' && !parens) {
+        // An unbraced arm has a scope of one statement.
+        if (local_structs->conditional) ++local_structs->scope;
+        try_propagate_assign_struct_binding(ctx, local_structs, line + statement,
+            i + 1u - statement, cxx_rename_a1, cxx_rename_x0);
+        if (local_structs->conditional) --local_structs->scope;
+        local_structs->conditional = false;
+        local_structs->discard_expired();
+        statement = i + 1u;
+      }
     }
     if (is_digit(c)) {
       const uint32_t start = i++;
@@ -2117,6 +2176,21 @@ static void transform_code_line_depth(
       const uint32_t tok_len = i - start;
 
       if (!after_member) {
+        if (track && start == statement && !parens) {
+          header = str_eq(line + start, tok_len, "if") || str_eq(line + start, tok_len, "for") ||
+                   str_eq(line + start, tok_len, "while");
+          if (header || str_eq(line + start, tok_len, "else")) {
+            local_structs->conditional = true;
+            statement = i;
+          } else if (str_eq(line + start, tok_len, "case") || str_eq(line + start, tok_len, "default")) {
+            // A switch arm can be entered without passing through its predecessor.
+            local_structs->discard_expired(true);
+          } else if (i < len && line[i] == ':' && (i + 1u == len || line[i + 1u] != ':')) {
+            // A goto may bypass any preceding local assignment.
+            local_structs->count = 0u;
+            statement = i + 1u;
+          }
+        }
         if (ctx.name_count > 0u && tok_len > 4u && starts_with(line + start, tok_len, "sub_")) {
           uint64_t addr = 0ULL;
           if (parse_u64_hex(line + start + 4u, tok_len - 4u, &addr)) {
@@ -2762,17 +2836,13 @@ static void try_propagate_assign_struct_binding(
     const char* line,
     uint32_t len,
     bool cxx_rename_a1,
-    bool cxx_rename_x0,
-    bool in_block_comment) {
-  if (in_block_comment || !local_structs || ctx.struct_field_count == 0u) return;
+    bool cxx_rename_x0) {
   uint32_t i = 0u;
   while (i < len && is_space(line[i])) ++i;
   if (i >= len || (!is_alpha(line[i]) && line[i] != '*')) return;
 
   // Locate first top-level `=` (not `==`, `!=`, `<=`, `>=`) before `;`.
-  uint32_t semi = i;
-  while (semi < len && line[semi] != ';') ++semi;
-  if (semi >= len) return;
+  const uint32_t semi = len - 1u;  // The scanner supplied the terminating semicolon.
   uint32_t eq = semi;
   {
     uint32_t d = 0u;
@@ -2886,8 +2956,20 @@ static void try_propagate_assign_struct_binding(
 
   const char* lhs_ptr = line + lhs_start;
   const uint32_t lhs_len = lhs_end - lhs_start;
-  // Invalidate any shifted-pointer binding whose base_var is being reassigned.
-  local_structs->invalidate_dependents(lhs_ptr, lhs_len);
+  // Declarations can already have a type recorded from the declarator.
+  const bool assignment = lhs_start == i;
+  local_structs->invalidate(lhs_ptr, lhs_len, assignment);
+  if (const char* alias = resolve_var_rename_with_cxx(ctx, lhs_ptr, lhs_len, cxx_rename_a1, cxx_rename_x0)) {
+    local_structs->invalidate(alias, cstr_len(alias), assignment);
+  }
+  // Match the reverse lookup in resolve_var_struct_name when the printer
+  // already emitted the new name (v1 -> named, followed by named = 42).
+  for (uint32_t j = 0; j < ctx.var_rename_count; ++j) {
+    const auto& rename = ctx.var_renames[j];
+    if (str_eq(lhs_ptr, lhs_len, rename.new_name)) {
+      local_structs->invalidate(rename.orig_name, rename.orig_len, assignment);
+    }
+  }
 
   uint32_t ra = eq + 1u, rb = semi;
   strip_outer_parens(line, &ra, &rb);
@@ -3066,6 +3148,8 @@ HexStatus apply_user_context_to_text(
   static LocalStructBindings local_structs;
   static LocalArrayBindings local_arrays;
   local_structs.count = 0u;
+  local_structs.scope = 0u;
+  local_structs.conditional = false;
   local_arrays.count = 0u;
   bool cxx_rename_a1 = false;
   bool cxx_rename_x0 = false;
@@ -3111,8 +3195,6 @@ HexStatus apply_user_context_to_text(
     if (!is_sig_line) {
       if (!try_transform_local_decl_type(
               ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, out)) {
-        try_propagate_assign_struct_binding(
-            ctx, &local_structs, line, llen, cxx_rename_a1, cxx_rename_x0, in_block_comment);
         transform_code_line_depth(
             ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, 0u, out);
       }

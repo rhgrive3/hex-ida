@@ -324,10 +324,9 @@ int32_t hex_region_extract(
 
   for (uint32_t i = 0u; i < slice_nodes; ++i) {
     const uint32_t u = s.bfs_queue[i];
+    // C1-003 (v6-track04): reject UINT32_MAX + 1 before publishing any output.
+    if (nodes[u].insn_count > UINT32_MAX - total_insns) return HEX_ERR_RESOURCE_LIMIT;
     total_insns += nodes[u].insn_count;
-    if (out_node_ids != nullptr) {
-      out_node_ids[i] = u;
-    }
     for (uint32_t ei = s.succ_off[u]; ei < s.succ_off[u + 1u]; ++ei) {
       const uint32_t v = s.succ_dst[ei];
       if (!s.in_slice[v]) {
@@ -364,6 +363,9 @@ int32_t hex_region_extract(
     boundary_flags |= HEX_REGION_FLAG_SESE;
   }
 
+  if (out_node_ids != nullptr) {
+    for (uint32_t i = 0u; i < slice_nodes; ++i) out_node_ids[i] = s.bfs_queue[i];
+  }
   out_slice->entry_va = nodes[target_node].va;
   out_slice->node_count = slice_nodes;
   out_slice->edge_count = slice_edges;

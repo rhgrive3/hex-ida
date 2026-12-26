@@ -346,6 +346,14 @@ async function main() {
       // REG-IDA-UNIT needs the same signature/declaration parser as WASM.
       const idaUnits = name === 'test_wasm_batch_native' ? ['ida_passes_wasm.cpp', 'ida_style_prep.cpp']
         : name === 'test_pr9993_recovery_contracts_native' ? ['ida_stages_wasm.cpp']
+        : name === 'test_part3_c7_native' ? [
+          'ida_structure_common.cpp', 'ida_structure_loops_a.cpp', 'ida_structure_loops_b.cpp',
+          'ida_structure_wasm.cpp', 'ida_passes_wasm.cpp', 'ida_style_prep.cpp',
+        ]
+        : name === 'test_part3_c8_native' ? [
+          'ida_layout_decls.cpp', 'ida_frame_match.cpp', 'ida_expr_ast.cpp',
+          'ida_expr_wasm.cpp', 'ida_webs_cfg.cpp', 'ida_webs_solve.cpp',
+        ]
         : name === 'test_ida_output_native' ? [
           'ida_style_ctrl.cpp', 'ida_frame_match.cpp', 'ida_frame_promote.cpp',
           'ida_structure_common.cpp', 'ida_structure_loops_a.cpp', 'ida_structure_loops_b.cpp',

@@ -8,12 +8,11 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <string>
 
 extern "C" void hex_msvc_demangle_set_arena_cap_for_test(size_t cap);
-#if defined(__cpp_exceptions)
 extern "C" void hex_msvc_demangle_set_hard_arena_cap_for_test(size_t cap);
 extern "C" size_t hex_msvc_demangle_arena_used_for_test();
-#endif
 extern "C" bool hex_msvc_demangle_check_string_bound_for_test();
 extern "C" HexStatus hex_lsda_parse(const uint8_t*, uint32_t, uint64_t,
                                     HexLsdaHeader*, HexLsdaCallSite*, uint32_t,
@@ -43,6 +42,61 @@ void check_symbol(const DemangleCase& demo, int32_t status) {
     assert(len == 0u);
     for (size_t i = 1; i < sizeof(result); ++i) assert(result[i] == 0xa5u);
   }
+}
+
+void check_part3_demanglers() {
+  // C3-001: the array dimension does not finish its enclosing pointer type.
+  const std::string prefix = "_Z1f" + std::string(16, 'P') + "A2_";
+  const auto at_limit = prefix + std::string(15, 'P') + "i";
+  const auto over_limit = prefix + std::string(16, 'P') + "i";
+  const auto siblings = "_Z1f" + std::string(30, 'P') + "FivE" + std::string(30, 'P') + "FivE";
+  const auto over_function = "_Z1f" + std::string(32, 'P') + "FivE";
+  const auto unsized = "_Z1f" + std::string(16, 'P') + "A_" + std::string(16, 'P') + "i";
+  check_symbol({over_limit.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({unsized.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({over_function.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({at_limit.c_str(), ("f(int" + std::string(15, '*') + " (" +
+                std::string(16, '*') + ") [2])").c_str()}, HEX_OK);
+  const auto fn = "int (" + std::string(30, '*') + ")()";
+  check_symbol({siblings.c_str(), ("f(" + fn + ", " + fn + ")").c_str()}, HEX_OK);
+
+  // C3-002 / C3-003: only a decorated name may lose the ARM64EC marker.
+  auto kind = [](const char* name) {
+    return hex_demangle_detect_kind(reinterpret_cast<const uint8_t*>(name), std::strlen(name));
+  };
+  assert(kind("#?func@@YAHH@Z") == HEX_DEMANGLE_MSVC_CPP);
+  assert(kind("#?") == HEX_DEMANGLE_NONE);
+  assert(kind("#func") == HEX_DEMANGLE_NONE);
+  check_symbol({"#?func@@YAHH@Z", "int __cdecl func(int)"}, HEX_OK);
+  const std::string name(160, 'P');
+  const auto symbol = "?" + name + "@@YAHH@Z";
+  const auto expected = "int __cdecl " + name + "(int)";
+  check_symbol({symbol.c_str(), expected.c_str()}, HEX_OK);
+  std::string pointers = "?f@@YAX";
+  for (int i = 0; i < 33; ++i) pointers += "PA";
+  pointers += "H@Z";
+  check_symbol({pointers.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+
+  // C3-C03: the last escape fits exactly, or is truncated by one byte.
+  const char* legacy = "_ZN3foo7bar$LT$17h0123456789abcdefE";
+  check_symbol({legacy, "foo::bar<"}, HEX_OK);
+  uint8_t out[10]{};
+  uint32_t len = 0;
+  assert(hex_demangle_symbol(reinterpret_cast<const uint8_t*>(legacy), std::strlen(legacy),
+                             out, sizeof(out), &len) == HEX_OK);
+  assert(len == 9 && std::memcmp(out, "foo::bar<", 10) == 0);
+  assert(hex_demangle_symbol(reinterpret_cast<const uint8_t*>(legacy), std::strlen(legacy),
+                             out, sizeof(out) - 1, &len) == HEX_ERR_OOM);
+  assert(len == 8 && std::memcmp(out, "foo::bar", 9) == 0);
+
+  // C3-C04: prefixes enclosing a tuple remain active for its second element.
+  const auto tuple = "_RIC1x" + std::string(20, 'R') + "Th" + std::string(19, 'R') + "hEE";
+  check_symbol({tuple.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  std::string lifetimes = "_RIC1x";
+  for (int i = 0; i < 40; ++i) lifetimes += "RL_";
+  lifetimes += "hE";
+  check_symbol({lifetimes.c_str(), nullptr}, HEX_ERR_RESOURCE_LIMIT);
+  check_symbol({"_RIC1xRThRhEE", "x::<&(u8, &u8)>"}, HEX_OK);
 }
 
 void check_lsda_zero_va() {
@@ -87,8 +141,7 @@ int main() {
       check_symbol(demo, HEX_OK);
     }
   }
-#if defined(__cpp_exceptions)
-  // These budgets reach the hard limit (not the soft OOM drain) on
+  // C3-005: exercise the same checked allocations with exceptions disabled on
   // ordinary compiler symbols. Sweep every smaller byte capacity so failures
   // cover both root allocations and allocations deep in a recursive parse.
   const DemangleCase nested[] = {
@@ -118,7 +171,6 @@ int main() {
     }
   }
   std::printf("MSVC: %zu hard arena refusals returned typed OOM and recovered.\n", hard_refusals);
-#endif
   for (const auto& demo : others) check_symbol(demo, HEX_OK);
   // Vary bounded, legal source identifiers without creating malformed inputs.
   for (unsigned i = 0; i < 64u; ++i) {
@@ -135,6 +187,7 @@ int main() {
   }
   assert(hex_msvc_demangle_check_string_bound_for_test());
   std::puts("MSVC/Itanium/Rust: 199 valid symbols + 12 injected OOM + 12 recovery; exact string boundary and reject-one-over pass.");
+  check_part3_demanglers();
   check_lsda_zero_va();
   std::puts("LSDA: signed VA zero, missing LP, and positive control pass.");
 }

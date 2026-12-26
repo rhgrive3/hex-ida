@@ -320,8 +320,8 @@ bool append_i64(Vec<char>& out, int64_t val) {
 // Exact freestanding IEEE-754 double -> ECMA-262 shortest decimal (Dragon4)
 // Zero heap allocation, zero lookup tables, exact for all finite doubles.
 // ============================================================================
-struct BigUint {
-  static constexpr uint32_t kMaxLimbs = 44u;
+template <uint32_t kMaxLimbs>
+struct FixedUint {
   uint32_t limbs[kMaxLimbs];
   uint32_t len;
 
@@ -404,7 +404,7 @@ struct BigUint {
     shift_left(exp);
   }
 
-  static int compare(const BigUint& a, const BigUint& b) {
+  static int compare(const FixedUint& a, const FixedUint& b) {
     if (a.len != b.len) return a.len < b.len ? -1 : 1;
     for (uint32_t i = a.len; i > 0u; --i) {
       const uint32_t av = a.limbs[i - 1u];
@@ -414,7 +414,7 @@ struct BigUint {
     return 0;
   }
 
-  static void add_to(const BigUint& a, const BigUint& b, BigUint& out) {
+  static void add_to(const FixedUint& a, const FixedUint& b, FixedUint& out) {
     const uint32_t n = a.len > b.len ? a.len : b.len;
     uint64_t carry = 0ULL;
     for (uint32_t i = 0u; i < n; ++i) {
@@ -430,7 +430,7 @@ struct BigUint {
     }
   }
 
-  void sub_in_place(const BigUint& b) {
+  void sub_in_place(const FixedUint& b) {
     uint64_t borrow = 0ULL;
     for (uint32_t i = 0u; i < len; ++i) {
       const uint64_t av = limbs[i];
@@ -446,7 +446,7 @@ struct BigUint {
     trim();
   }
 
-  static uint32_t div_mod_digit(BigUint& r, const BigUint& s) {
+  static uint32_t div_mod_digit(FixedUint& r, const FixedUint& s) {
     uint32_t q = 0u;
     while (compare(r, s) >= 0) {
       r.sub_in_place(s);
@@ -455,6 +455,70 @@ struct BigUint {
     return q;
   }
 };
+
+using BigUint = FixedUint<44>;
+
+// C4-C01 (test_identity_native): truncating 1.00000000000000011103...
+// to 19 digits can cross a binary64 midpoint. Round the exact ratio once.
+// Every midpoint is an integer of at most 54 bits times a power of two
+// >= 2^-1075, so at most 768 decimal digits plus a sticky bit suffice.
+double parse_long_decimal(const uint8_t* data, size_t begin, size_t end, int64_t order) {
+  constexpr uint64_t infinity = 0x7ff0000000000000ULL;
+  if (order > 308) return js::bits_to_f64(infinity);
+  if (order < -324) return 0.0;
+  // Largest denominator is 10^1091. Normalization and a doubled
+  // remainder need fewer than 3630 bits (116 limbs provide 3712).
+  using Wide = FixedUint<116>;
+  Wide num, den;
+  num.set_zero();
+  den.set_u64(1);
+  int digits = 0;
+  bool sticky = false;
+  for (size_t i = begin; i < end; ++i) {
+    if (data[i] == '.') continue;
+    const uint32_t digit = data[i] - '0';
+    if (digits == 0 && !digit) continue;
+    if (digits == 768) {
+      sticky |= digit != 0;
+      continue;
+    }
+    ++digits;
+    num.mul_u32(10u);
+    Wide addend;
+    addend.set_u64(digit);
+    Wide::add_to(num, addend, num);
+  }
+  const int power = static_cast<int>(order) + 1 - digits;
+  if (power >= 0) num.mul_pow10(static_cast<uint32_t>(power));
+  else den.mul_pow10(static_cast<uint32_t>(-power));
+
+  auto bit_count = [](const Wide& n) {
+    return static_cast<int>(n.len * 32u) - __builtin_clz(n.limbs[n.len - 1u]);
+  };
+  int exp = bit_count(num) - bit_count(den);
+  if (exp < -1022) exp = -1022;
+  if (exp >= 0) den.shift_left(static_cast<uint32_t>(exp));
+  else num.shift_left(static_cast<uint32_t>(-exp));
+  if (exp > -1022 && Wide::compare(num, den) < 0) {
+    num.shift_left(1);
+    --exp;
+  }
+  if (exp > 1023) return js::bits_to_f64(infinity);
+  uint64_t mantissa = 0;
+  for (unsigned bit = 0; bit < 53u; ++bit) {
+    mantissa <<= 1;
+    if (Wide::compare(num, den) >= 0) {
+      num.sub_in_place(den);
+      ++mantissa;
+    }
+    num.shift_left(1);
+  }
+  const int halfway = Wide::compare(num, den);
+  if (halfway > 0 || (halfway == 0 && (sticky || (mantissa & 1u)))) ++mantissa;
+  // The implicit bit contributes one exponent unit, including carry from
+  // a subnormal to the smallest normal or from the largest finite to inf.
+  return js::bits_to_f64((static_cast<uint64_t>(exp + 1022) << 52) + mantissa);
+}
 
 bool append_positive_finite_double(Vec<char>& out, double v) {
   const double tr = js::trunc_f64(v);
@@ -1006,7 +1070,7 @@ struct JsonParser {
 
     uint64_t sig = 0ULL;
     int32_t sig_digits = 0;
-    int32_t dec_exp = exp_val;
+    int64_t dec_exp = exp_val;
     bool non_zero = false;
     for (size_t i = int_start; i < int_end; ++i) {
       const uint8_t d = static_cast<uint8_t>(data[i] - '0');
@@ -1041,23 +1105,14 @@ struct JsonParser {
     static constexpr double kPow10[23] = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
         1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-    double val = static_cast<double>(sig);
-    if (dec_exp > 0) {
-      int32_t rem = dec_exp;
-      while (rem > 22) {
-        val *= 1e22;
-        rem -= 22;
-        if (!js::is_finite(val)) break;
-      }
-      if (js::is_finite(val)) val *= kPow10[rem];
-    } else if (dec_exp < 0) {
-      int32_t rem = -dec_exp;
-      while (rem > 22) {
-        val /= 1e22;
-        rem -= 22;
-        if (val == 0.0) break;
-      }
-      if (val != 0.0) val /= kPow10[rem];
+    double val;
+    if (sig_digits <= 15 && dec_exp >= -22 && dec_exp <= 22) {
+      // Both operands are exact in binary64, with only one rounding.
+      val = static_cast<double>(sig);
+      if (dec_exp >= 0) val *= kPow10[dec_exp];
+      else val /= kPow10[-dec_exp];
+    } else {
+      val = parse_long_decimal(data, int_start, frac_end, dec_exp + sig_digits - 1);
     }
     *out = JsonValue::make_number(neg ? -val : val);
     return HEX_OK;

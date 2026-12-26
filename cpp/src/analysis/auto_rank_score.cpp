@@ -571,11 +571,15 @@ int32_t hex_auto_rank_methods(uint8_t* block,U bytes,U n,U variable,U max_seeds,
   U count=0;
   for(U i=0;i<n;++i) {
     auto& r=rows[i];
-    if(r.identity>=n || r.group>=64 || !(r.size>=0 && r.calls>=0 && r.calls<=4294967295.)) return -1;
+    // C9-003 (tests/wasm-auto-rank.test.mjs). binary_log treats +Inf as
+    // a power of two. Reject it and NaN weights before comparing ranks.
+    if(r.identity>=n || r.group>=64 || !__builtin_isfinite(r.size) || !__builtin_isfinite(r.specificity) ||
+       !(r.size>=0 && r.calls>=0 && r.calls<=4294967295.)) return -1;
     if(r.flags || (r.size>0 && r.size<=(variable?8:24))) continue;
     const bool display=r.count>0 && r.display/r.count>=0.6;
     const double complexity=binary_log(r.size<16?16:r.size)+0.8*binary_log(1+r.calls);
     r.rank=r.specificity*(display?0.30:1)*(1+complexity/20);
+    if(!__builtin_isfinite(r.rank)) return -1;
     r.flags=display;
     order[count++]=i;
   }
@@ -815,11 +819,13 @@ int32_t hex_auto_rank_fields(uint8_t* block,U bytes,U nc,U ni,U nm,U nt,U goal,U
     members=offsets[0];
     if(members>=nt || members>(bytes-fixed)/sizeof(MemberMask)) return -1;
     fixed+=members*sizeof(MemberMask);
-    offsets[0]=0;
+    // C9-004 (tests/wasm-auto-rank.test.mjs). For [1,1,...] reject
+    // the nonempty sentinel before overwriting the mask count in slot 0.
     if(offsets[1]!=0) return -1;
     masks=reinterpret_cast<MemberMask*>(offsets+nt+1);
   }
-  for(U i=0;i<nt;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>(bytes-fixed)/2) return -1;
+  for(U i=masks?1:0;i<nt;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>(bytes-fixed)/2) return -1;
+  if(masks) offsets[0]=0;
   Strings names{offsets,reinterpret_cast<char16_t*>(block+fixed),nt};
   // REG-AUTO-FIELD-COLUMNS (tests/wasm-auto-rank.test.mjs). Selector
   // matches span all preset goals. The high byte is the requested column

@@ -58,7 +58,7 @@ struct alignas(4) HexLayoutOutRec {
   uint8_t  reserved[3];  // +0x1D
 }; // sizeof == 32 (wasm32)
 
-struct alignas(4) HexLayoutArgs {
+struct HexLayoutArgs {
   const char*                  text_buf;          // +0x00
   uint32_t                     text_buf_len;      // +0x04
   const struct HexLayoutInRec* recs;              // +0x08

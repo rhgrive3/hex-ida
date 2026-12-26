@@ -492,24 +492,25 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   // B5-004 (test_session_callee_code): when emit also supplies scratch,
   // a mapped callee ignoring X1 still proves the same argument gap.
   // Reserve the temporary region before either analysis or retry.
-  hex::Arena sub_scratch;
+  hex::Arena sub_out, sub_scratch;
+  hex::Arena* output = &emit_arena;
+  size_t out_start = emit_mark;
   if (!scratch_arena || scratch_arena == &emit_arena) {
-    // Disjoint sub-arena fallback when caller did not supply a separate scratch arena:
-    // decompile_arm64_ir_v2 uses ArenaScope on scratch_arena while persisting results in out_arena.
-    const size_t avail = (emit_arena.capacity() > emit_arena.used()) ? (emit_arena.capacity() - emit_arena.used()) : 0u;
-    const size_t scratch_bytes = (avail / 2u) & ~static_cast<size_t>(15u);
-    uint8_t* sub_buf = (scratch_bytes >= 1024u)
-                           ? static_cast<uint8_t*>(emit_arena.alloc_bytes(scratch_bytes, 16u))
-                           : nullptr;
-    if (!sub_buf) {
-      emit_arena.restore(emit_mark);
-      return HEX_ERR_OOM;
-    }
-    sub_scratch.init_fixed(sub_buf, scratch_bytes);
+    // C1-CAND-002 (test_decomp_session_native): keep persistent output
+    // at the low end. The scratch tail can be reused after either attempt.
+    const size_t avail = emit_arena.capacity() - emit_mark;
+    const size_t out_bytes = (avail / 2u) & ~static_cast<size_t>(15u);
+    if (out_bytes < 1024u) return HEX_ERR_OOM;
+    auto* buf = static_cast<uint8_t*>(emit_arena.alloc_bytes(out_bytes, 16u));
+    if (!buf) return HEX_ERR_OOM;
+    out_start = emit_arena.used() - out_bytes;
+    sub_out.init_fixed(buf, out_bytes);
+    sub_scratch.init_fixed(buf + out_bytes, emit_arena.capacity() - emit_arena.used());
     scratch_arena = &sub_scratch;
+    output = &sub_out;
   }
   {
-    const size_t attempt_mark = emit_arena.used();
+    const size_t attempt_mark = output->used();
     hex::ArenaScope scratch_scope(*scratch_arena);
     // Reclaim even the target list if the caller is a leaf, analysis
     // cannot run, or we have to retry without the optional evidence.
@@ -533,23 +534,24 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     // REG-CALLEE-READS-RETRY-SCRATCH: the retry must not need room for both graphs.
     const hex::decompiler::WorkBudget budget_before = session_budget ? *session_budget : hex::decompiler::WorkBudget{};
     v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-        emit_arena, *scratch_arena, v2_in, &v2_res);
+        *output, *scratch_arena, v2_in, &v2_res);
     // REG-CALLEE-READS: some Recompile transfer plans (resumable frames,
     // register-bank bridges) forward every register and start from a call that
     // is still marked unknown. They do not need the proof, so a function they
     // accept must not be lost by supplying it.
     if ((v2_st == HEX_ERR_UNSUPPORTED || v2_st == HEX_ERR_OOM) && v2_in.callee_reads) {
-      emit_arena.restore(attempt_mark);
+      output->restore(attempt_mark);
       scratch_arena->restore(scratch_mark);
       if (session_budget) *session_budget = budget_before;
       v2_in.callee_reads = nullptr;
       v2_in.callee_reads_count = 0u;
       v2_res = {};
       v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
-          emit_arena, *scratch_arena, v2_in, &v2_res);
+          *output, *scratch_arena, v2_in, &v2_res);
     }
   }
 
+  if (output == &sub_out) emit_arena.restore(out_start + sub_out.used());
   if (v2_st != HEX_OK || !v2_res.text || v2_res.text_len == 0u) {
     emit_arena.restore(emit_mark);
     return v2_st == HEX_OK ? HEX_ERR_UNSUPPORTED : v2_st;
