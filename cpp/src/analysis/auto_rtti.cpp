@@ -21,6 +21,21 @@ bool valid(uint8_t* block,U bytes) {
 #endif
 }
 struct Range { double start,end;U known,id; };
+
+// REG-RTTI-COLUMNS (tests/stripped-rtti-resolver.test.mjs). Slot
+// 65536 of a primary table must not alias slot 0 of a secondary table.
+// Keep table and slot in separate columns, widening both together.
+struct SlotColumns {
+  U* data;
+  bool wide;
+  U get(U i) const {
+    return wide ? data[i] : reinterpret_cast<const uint16_t*>(data)[i];
+  }
+  void put(U i,U value) {
+    if(wide) data[i]=value;
+    else reinterpret_cast<uint16_t*>(data)[i]=uint16_t(value);
+  }
+};
 } // namespace
 extern "C" uint32_t hex_scan_arm64_vtable_refs_state(
     const uint8_t*,U,U,U,const U*,U,const A*,U,U*,U,A*);
@@ -142,7 +157,7 @@ int32_t hex_auto_vtable_ranges(uint8_t* block,U bytes,U n,double va,U length,U t
 // Secondary-table slots never replace a matching primary slot.
 extern "C" HEX_WASM_EXPORT("hex_auto_rtti_owners")
 int32_t hex_auto_rtti_owners(uint8_t* block,U bytes,U n,U parents,U words,U mode) {
-  if(!valid(block,bytes) || n>200000 || parents>1500000 || words>2000000 || mode>2 ||
+  if(!valid(block,bytes) || n>200000 || parents>1500000 || words>2000000 || mode>5 ||
      bytes!=4*(n*7+1+parents+words)) return -1;
   auto* offsets=reinterpret_cast<U*>(block);
   auto* bases=offsets+n+1;
@@ -156,23 +171,62 @@ int32_t hex_auto_rtti_owners(uint8_t* block,U bytes,U n,U parents,U words,U mode
   for(U i=0;i<n;++i) if(offsets[i]>offsets[i+1] || offsets[i+1]>parents) return -1;
   for(U i=0;i<parents;++i) if(bases[i]>=n) return -1;
   __builtin_memset(stamp,0,3*n*4);
+  // REG-RTTI-PACKED-OWNERS (tests/stripped-rtti-resolver.test.mjs).
+  // Walk the index's existing reverse chains instead of expanding them to
+  // triples in JS. A next position must precede its head, including after
+  // rehash. Preserve both the per-group bound and the former work windows.
+  const bool packed=mode>=3, columns=mode>=4, wide=mode==5;
+  U size=0,tables=0,slots=0,visitedSlots=0,shared=0,window=0;
+  U *types=nullptr,*secondary=nullptr,*keys=nullptr,*heads=nullptr,*links=nullptr,*ids=nullptr;
+  if(packed) {
+    if(words<3) return -1;
+    size=data[0]; tables=data[1]; slots=data[2];
+    if(!size || !tables || tables>(wide?1000000u:65535u) || size>1000000 || slots>1000000 ||
+       words!=3+2*(size+tables)+(3+wide)*slots) return -1;
+    types=data+3;
+    secondary=types+tables;
+    keys=secondary+tables;
+    heads=keys+size;
+    links=heads+size;
+    ids=links+(2+wide)*slots;
+  }
+  const U step=columns?1:2;
+  SlotColumns meta{columns?links+slots:nullptr,wide};
   U group=0,seq=0,work=60000000;
-  for(U cur=0;cur<words;) {
+  for(U cur=0;cur<(packed?size:words);) {
     ++group;
-    if(words-cur<3) return -1;
-    const U count=data[cur];
-    if(!count || count>(words-cur-3)/3) return -1;
-    auto* r=data+cur+3;
-    U used=0;
-    for(U pass=0;pass<2;++pass) {
-      if(mode==2 && pass && used) break;
-      for(U i=0;i<count;++i) {
-        const U id=r[3*i];
-        if(id>=n) return -1;
-        if((r[3*i+2]!=0)!=pass) continue;
-        if(stamp[id]!=group) {
-          stamp[id]=group;pos[id]=i;pool[used++]=id;
-        } else if((!pass || mode==2) && r[3*i+1]<r[3*pos[id]+1]) pos[id]=i;
+    U used=0,count=0;
+    auto admit=[&](U id,U index,U pass) {
+      if(stamp[id]!=group) {
+        stamp[id]=group;pos[id]=index;pool[used++]=id;
+      } else if((!pass || mode==2) && index<pos[id]) pos[id]=index;
+    };
+    if(packed) {
+      if(!keys[cur]) { ++cur;continue; }
+      for(U pass=0;pass<2;++pass) {
+        for(U p=heads[cur];p!=UINT32_MAX;p=links[step*p]) {
+          if(p>=slots || (links[step*p]!=UINT32_MAX && links[step*p]>=p)) return -1;
+          if(!pass && (++visitedSlots>slots || ++count>133332)) return -1;
+          const U table=columns?meta.get(p):links[2*p+1]>>16;
+          const U index=columns?meta.get(slots+p):links[2*p+1]&65535;
+          if(table>=tables || types[table]>=n) return -1;
+          if((secondary[table]!=0)==pass) admit(types[table],index,pass);
+        }
+      }
+      if(!count) return -1;
+      if(window+3+count*3>400000) { window=0;work=60000000; }
+      window+=3+count*3;
+    } else {
+      if(words-cur<3) return -1;
+      count=data[cur];
+      if(!count || count>(words-cur-3)/3) return -1;
+      const auto* r=data+cur+3;
+      for(U pass=0;pass<2;++pass) {
+        if(mode==2 && pass && used) break;
+        for(U i=0;i<count;++i) {
+          if(r[3*i]>=n) return -1;
+          if((r[3*i+2]!=0)==pass) admit(r[3*i],r[3*i+1],pass);
+        }
       }
     }
     auto traverse=[&](U start) {
@@ -212,13 +266,24 @@ int32_t hex_auto_rtti_owners(uint8_t* block,U bytes,U n,U parents,U words,U mode
         if(seen[choice]!=seq) { choice=UINT32_MAX;break; }
       }
     }
-    data[cur]=choice;
-    data[cur+1]=r[3*pos[choice==UINT32_MAX?pool[0]:choice]+1];
-    data[cur+2]=used;
-    __builtin_memcpy(r,pool,4*used);
-    cur+=3+3*count;
+    const U slot=pos[choice==UINT32_MAX?pool[0]:choice];
+    if(packed) {
+      heads[cur]=slot;
+      if(choice==UINT32_MAX) {
+        __builtin_memcpy(ids+shared,pool,4*used);
+        shared+=used;
+        keys[cur]=0u-used;
+      } else keys[cur]=choice;
+      ++cur;
+    } else {
+      data[cur]=choice;
+      data[cur+1]=slot;
+      data[cur+2]=used;
+      __builtin_memcpy(data+cur+3,pool,4*used);
+      cur+=3+3*count;
+    }
   }
-  return 0;
+  return packed ? int32_t(0x40000000|shared) : 0;
 }
 
 namespace {
@@ -352,6 +417,48 @@ int32_t plan_slots(uint8_t* block,U bytes,U n,U width,U markers,U sections,U max
   return 0x40000000|n;
 }
 
+// REG-RTTI-BATCH (tests/stripped-rtti-resolver.test.mjs). Chained
+// tables [target, hole, bind] emit slot indices 0 and 2, with each table
+// retaining its own minimum and terminator. In-place row counts become
+// exclusive ends in the output columns consumed by LazyRttiFunctionMap.
+int32_t packed_slots(uint8_t* block,U bytes,U tables,U capacity,A first,A image,A lo,A hi,U mode) {
+  const bool wide=mode==7, columns=mode!=5;
+  const U limit=wide?250000:65535;
+  if(!tables || tables>65535 || capacity>250000 || bytes!=tables*8+capacity*(mode==6?16:20) ||
+     first>UINT32_MAX || first+tables>(wide?UINT32_MAX:65535u) || lo<=image || hi<=lo || hi-image>0x3fffffffu) return -1;
+  auto* rows=reinterpret_cast<U*>(block);
+  const auto* input=reinterpret_cast<const A*>(rows+2*tables);
+  auto* offsets=reinterpret_cast<U*>(block+8*(tables+capacity));
+  auto* packed=offsets+capacity;
+  SlotColumns meta{packed,wide};
+  AddressSpace space{nullptr,0,8,3,0,0,image,lo,hi};
+  U start=0,used=0;
+  for(U i=0;i<tables;++i) {
+    const U length=rows[2*i],minimum=rows[2*i+1];
+    if(length>limit || length>capacity-start || (!wide && minimum>limit)) return -1;
+    for(U j=0;j<length;++j) {
+      bool bind=false;
+      const A target=space.decode(input[start+j],0,bind);
+      if(!bind && (target<lo || target>=hi)) {
+        if(j>=minimum) break;
+        continue;
+      }
+      offsets[used]=bind ? UINT32_MAX : U(target-image);
+      if(columns) {
+        meta.put(used,U(first+i));
+        meta.put(capacity+used,j);
+      } else {
+        packed[2*used]=UINT32_MAX;
+        packed[2*used+1]=(U(first+i)<<16)|j;
+      }
+      ++used;
+    }
+    start+=length;
+    rows[2*i]=used;
+  }
+  return start==capacity ? int32_t(0x40000000|used) : -1;
+}
+
 } // namespace
 
 // Decode absolute/PAC, relative, chained64 and authenticated arm64e entries.
@@ -360,6 +467,8 @@ extern "C" HEX_WASM_EXPORT("hex_auto_rtti_slots")
 int32_t hex_auto_rtti_slots(uint8_t* block,U bytes,U n,U guaranteed,U stride,U encoding,U fmt,U pac,
                             A table,A image,A lo,A hi,U sections) {
   if(!valid(block,bytes) || (stride!=4 && stride!=8)) return -1;
+  if(encoding>=5 && encoding<=7 && stride==8)
+    return packed_slots(block,bytes,n,guaranteed,table,image,lo,hi,encoding);
   if(encoding==4) return plan_slots(block,bytes,n,stride,sections,fmt,guaranteed,pac,table);
   const bool planned=(encoding&8)!=0;
   encoding&=~8u;
@@ -413,14 +522,23 @@ int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
     return used;
   }
   const bool grow=first==UINT32_MAX-1;
-  if(count>size || (grow ? n!=size/2 || count!=0 : first>0x7fffffffu-n) || bytes!=8*(n+size)) return -1;
+  // REG-RTTI-INDEX-WINDOW (tests/stripped-rtti-resolver.test.mjs).
+  // One repeated key never fills the table. Stop on actual occupancy
+  // instead of limiting each upload to the remaining free bucket count.
+  // Return the consumed prefix and overwrite only that prefix with links.
+  const bool window=!grow && (count>>31);
+  if(window) count&=0x7fffffffu;
+  const U limit=(size*3)/4;
+  if(count>size || (grow ? n!=size/2 || count!=0 : first>0x7fffffffu-n)) return -1;
+  if(window ? !n || count>=limit || bytes!=8*size+4*(n+1) : bytes!=8*(n+size)) return -1;
   auto* keys=reinterpret_cast<U*>(block);
   auto* heads=keys+size;
   auto* target=heads+size;
-  auto* next=target+n;
+  auto* next=window?target:target+n;
   U budget=20000000;
   if(grow) __builtin_memset(keys,0,8*size);
-  for(U i=0;i<n;++i) {
+  U i=0;
+  for(;i<n && (!window || count<limit);++i) {
     const U k=target[i];
     if(grow && !k) continue;
     if(!grow) next[i]=UINT32_MAX;
@@ -435,6 +553,10 @@ int32_t hex_auto_rtti_index(uint8_t* block,U bytes,U n,U size,U first,U count) {
     else if(grow) return -1;
     else next[i]=heads[h];
     heads[h]=grow ? next[i] : first+i;
+  }
+  if(window) {
+    target[n]=i;
+    return 0x40000000|count;
   }
   return count;
 }
@@ -455,9 +577,7 @@ bool contains(const uint8_t* s,U len,const char* pattern) {
 // Parse an ASCII _ZTS spelling. Simple names avoid a demangler allocation.
 // LLVM handles templates and substitutions; local closure spellings retain
 // the bounded component recovery used for incomplete metadata.
-extern "C" HEX_WASM_EXPORT("hex_auto_rtti_name")
-int32_t hex_auto_rtti_name(uint8_t* block,U bytes,U length) {
-  if(!valid(block,bytes) || bytes!=17000 || length>257) return -1;
+static int32_t parse_name(uint8_t* block,U length) {
   auto* out=block+304;
   auto* parts=reinterpret_cast<U*>(block+16704);
   const auto* raw=block+2;
@@ -546,23 +666,33 @@ int32_t hex_auto_rtti_name(uint8_t* block,U bytes,U length) {
   return count+1;
 }
 
+extern "C" HEX_WASM_EXPORT("hex_auto_rtti_name")
+int32_t hex_auto_rtti_name(uint8_t* block,U bytes,U length) {
+  if(!valid(block,bytes)) return -1;
+  if(length<=257 && bytes==17000) return parse_name(block,length);
+  // One independent demangler output buffer per row. The final two words
+  // follow the 66 component fields, outside the demangler's writable span.
+  const U count=length^0x40000000;
+  if(!count || count>256 || bytes!=17000*count) return -1;
+  for(U i=0;i<count;++i) {
+    auto* row=block+17000*i;
+    auto* tail=reinterpret_cast<U*>(row+16992);
+    if(tail[0]>257) return -1;
+    tail[1]=parse_name(row,tail[0]);
+  }
+  return length;
+}
+
 // The descriptor contains a vptr, name pointer and either one base or a
 // bounded VMI table. The caller resolves external bind ordinals and checks
 // that each proposed base has an addressable typeinfo header.
-extern "C" HEX_WASM_EXPORT("hex_auto_rtti_type")
-int32_t hex_auto_rtti_type(uint8_t* block,U bytes,A va,A image,A lo,A hi,U stride,U encoding,
-                          U fmt,U pac,U sections,U len,U fast) {
-  const bool locate=(fast&2)!=0;
-  fast&=1;
+static int32_t parse_type(AddressSpace space,A va,U len,U fast,bool locate,A* out) {
   const U header=locate ? 432 : 296;
-  if(!valid(block,bytes) || len>536 || sections>100000 || bytes!=16*sections+header+len ||
-     (stride!=4 && stride!=8)) return -1;
-  if(len<2*stride) return 0;
-  auto* out=reinterpret_cast<A*>(block+16*sections);
-  auto* src=block+16*sections+header;
+  const auto* src=reinterpret_cast<const uint8_t*>(out)+header;
   auto* locations=reinterpret_cast<U*>(out+37);
+  const U stride=space.stride,fmt=space.fmt;
   __builtin_memset(out,0,header);
-  AddressSpace space{reinterpret_cast<const Segment*>(block),sections,stride,encoding,fmt,pac,image,lo,hi};
+  if(len<2*stride) return 0;
   auto read=[&](U off,U width) {
     A v=0;
     __builtin_memcpy(&v,src+off,width);
@@ -597,12 +727,51 @@ int32_t hex_auto_rtti_type(uint8_t* block,U bytes,A va,A image,A lo,A hi,U strid
   return 1;
 }
 
+extern "C" HEX_WASM_EXPORT("hex_auto_rtti_type")
+int32_t hex_auto_rtti_type(uint8_t* block,U bytes,A va,A image,A lo,A hi,U stride,U encoding,
+                          U fmt,U pac,U sections,U len,U fast) {
+  if(!valid(block,bytes) || sections>100000 || 16*sections>bytes || (stride!=4 && stride!=8)) return -1;
+  AddressSpace space{reinterpret_cast<const Segment*>(block),sections,stride,encoding,fmt,pac,image,lo,hi};
+  auto* data=block+16*sections;
+  if(fast==4 || fast==5) {
+    // [va, length, encoding, 432 decoded bytes, 536 input bytes]. A
+    // missing name pointer denotes a rejected descriptor, as in scalar mode.
+    if(!len || len>256 || bytes!=16*sections+984*len || encoding>1) return -1;
+    for(U i=0;i<len;++i) {
+      auto* row=reinterpret_cast<A*>(data+984*i);
+      const auto* meta=reinterpret_cast<const U*>(row+1);
+      if(meta[0]>536 || meta[1]>2) return -1;
+      space.encoding=meta[1];
+      // REG-RTTI-BATCH: absolute 0x20000 points to Cat under numeric
+      // format 6 but Box under string "6". Preserve the strict JS flag
+      // separately from the ABI's integer coercion (resolver test).
+      space.fmt=(!space.encoding && encoding && fmt==6) ? 0 : fmt;
+      parse_type(space,row[0],meta[0],fast==5 && space.encoding==1,true,row+2);
+    }
+    return 0x40000000|len;
+  }
+  const bool locate=(fast&2)!=0;
+  if(len>536 || bytes!=16*sections+(locate?432:296)+len) return -1;
+  return parse_type(space,va,len,fast&1,locate,reinterpret_cast<A*>(data));
+}
+
 extern "C" HEX_WASM_EXPORT("hex_auto_rtti_bases")
 int32_t hex_auto_rtti_bases(uint8_t* block,U bytes,U single,U multiple) {
   if(!valid(block,bytes)) return -1;
   const bool vmi=contains(block,bytes,"__vmi_class_type_info");
   const bool si=contains(block,bytes,"__si_class_type_info");
-  if(!vmi && !si && contains(block,bytes,"__class_type_info")) return 0;
-  if(!vmi && single) return 1;
-  return (vmi || !si) && multiple?2:0;
+  const bool plain=!vmi && !si && contains(block,bytes,"__class_type_info");
+  auto select=[&](bool one,bool many) {
+    if(plain) return 0;
+    if(!vmi && one) return 1;
+    return (vmi || !si) && many?2:0;
+  };
+  // A bind symbol is often repeated across thousands of types. Resolve
+  // all four base availability combinations once for the exact spelling.
+  if(single==UINT32_MAX && multiple==UINT32_MAX) {
+    U result=0x40000000;
+    for(U i=0;i<4;++i) result|=U(select(i&1,i&2))<<(2*i);
+    return result;
+  }
+  return select(single,multiple);
 }

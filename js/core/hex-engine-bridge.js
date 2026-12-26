@@ -10692,36 +10692,49 @@ export function wasmScanArm64Branches(words, base, offset, start, end, size) {
   }
 }
 
-export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges, fullDecode = getEngineMode() === 'wasm', accumulate = false) {
+export function wasmScanArm64LoopKills(words, base, offset, marks, state, headers, edges, fullDecode = getEngineMode() === 'wasm', accumulate = false, slots = null) {
   const domain = 'loop_kills';
   if (getEngineMode() === 'js') return noteFallback(domain, 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   if (!isWasmBulkMemorySupported() || !ex?.hex_arm64_scan_loop_kills) return noteFallback(domain, 'wasm_unavailable');
   // REG-STAGE1-ST1: older binaries silently ignore the added mode argument.
-  if ((fullDecode || accumulate) && ex.hex_arm64_scan_loop_kills.length < 11) return noteFallback(domain, 'full_decode_unavailable');
+  if ((fullDecode || accumulate || slots !== null) && ex.hex_arm64_scan_loop_kills.length < 11) return noteFallback(domain, 'full_decode_unavailable');
+  const sparse = slots !== null;
   const arrays = [words, marks, state, headers];
   if (!arrays.every(x => x instanceof Uint32Array) || !words.length || words.length > 8192 ||
       typeof base !== 'bigint' || base < 0n || base > 0xffffffffffffffffn ||
       !Number.isSafeInteger(offset) || offset < 0 || offset > 0xffffffff ||
-      marks.length !== words.length || state.length !== 100 || headers.length % 68 || headers.length > 16384 * 68 ||
+      (sparse ? !Number.isInteger(slots) || slots < 0 || slots > 16384 ||
+        marks.length < 2 || marks.length > 65538 || marks[1] * 68 !== headers.length || marks[1] > slots
+        : marks.length !== words.length) || state.length !== 100 || headers.length % 68 || headers.length > 16384 * 68 ||
       !Number.isSafeInteger(edges) || edges < 0 || edges > words.length) {
     return noteFallback(domain, 'invalid_block');
   }
   try {
     resetEngineScratch(ex);
-    const ptrs = arrays.map(x => allocEngineScratch(ex, Math.max(8, x.byteLength)));
-    const output = allocEngineScratch(ex, Math.max(8, edges * 4));
+    const reserve = sparse ? slots * 68 * 4 : headers.byteLength;
+    const ptrs = arrays.map((x, i) => allocEngineScratch(ex, Math.max(8, i === 3 ? reserve : x.byteLength)));
+    const output = allocEngineScratch(ex, Math.max(8, (edges + (sparse ? 1 + words.length : 0)) * 4));
     if (ptrs.includes(0) || !output) return noteFallback(domain, 'oom');
     const views = arrays.map((x, i) => new Uint32Array(ex.memory.buffer, ptrs[i], x.length));
     views.forEach((v, i) => v.set(arrays[i]));
+    const layout = sparse ? 0x200 | (marks.length << 10) : 0;
     const n = ex.hex_arm64_scan_loop_kills(ptrs[0], words.length, base, offset, ptrs[1], ptrs[2], ptrs[3],
-      headers.length / 68, output, edges, (fullDecode ? 1 : 0) | (accumulate ? 0x100 : 0));
+      slots ?? headers.length / 68, output, edges, layout | (fullDecode ? 1 : 0) | (accumulate ? 0x100 : 0));
     if (n !== edges) return noteFallback(domain, 'invalid_result');
     const masks = new Uint32Array(ex.memory.buffer, output, n).slice();
+    // REG-STAGE1-LIVE: all page-local snapshots stay in scratch. Each
+    // live snapshot owns its buffer so a tiny loop cannot pin a full page.
+    const live = [];
+    if (sparse) {
+      const count = new Uint32Array(ex.memory.buffer, output + n * 4, 1)[0];
+      if (count > slots) return noteFallback(domain, 'invalid_headers');
+      const records = new Uint32Array(ex.memory.buffer, ptrs[3], count * 68);
+      for (let i = 0; i < records.length; i += 68) live.push(records.slice(i, i + 68));
+    } else headers.set(views[3]);
     state.set(views[2]);
-    headers.set(views[3]);
     recordWasmCall(domain);
-    return masks;
+    return sparse ? { masks, live } : masks;
   } catch (error) {
     return noteWasmFailure(domain, ex, error);
   } finally {

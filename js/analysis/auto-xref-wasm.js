@@ -117,12 +117,47 @@ function ranges(items, hi, provider) {
   return output;
 }
 
+// REG-XREF-COLUMNS (tests/wasm-auto-links.test.mjs). Read the existing
+// native extent column directly. Only the final function records need
+// host objects, and neither the start nor symbol keys are copied back.
+function functionColumns(sym, hi) {
+  const index=sym?.[Symbol.for('hex.autoIndex')];
+  if (!index?.extents || !sym[Symbol.for('hex.standardRanges')] ||
+      typeof sym.functionRange==='function' || typeof sym.functions==='function' ||
+      Array.isArray(sym.functions) || !(sym.funcs instanceof BigUint64Array) ||
+      !(sym.addrs instanceof BigUint64Array) || !Array.isArray(sym.names) ||
+      !(sym.renames instanceof Map) || sym.names.length!==sym.addrs.length) return null;
+  const {funcs,addrs,names,renames}=sym;
+  const n=funcs.length, m=addrs.length, words=2+5*n+2*m;
+  if (!n || words>2097152 || !ordered(funcs,true) || !ordered(addrs)) return null;
+  const {ends:column}=index.extents(sym);
+  const {ends,ids}=requireAutoBatch('auto_xref.columns','hex_auto_xref',words*4,(run,memory,ptr)=>{
+    const data=new BigUint64Array(memory,ptr,1+2*n+m);
+    data[0]=hi ?? 0n;
+    data.set(funcs,1);
+    data.set(column,1+n);
+    data.set(addrs,1+2*n);
+    if (run(ptr,4*words,19,n,m)) return null;
+    return {ends:data.slice(1+n,1+2*n),ids:new Uint32Array(memory,ptr+data.byteLength,n).slice()};
+  });
+  const out=new Array(n);
+  for (let i=0;i<n;++i) {
+    const start=funcs[i];
+    const rename=renames.size ? nameOf(renames.get(start.toString())) : null;
+    out[i]={start,end:ends[i],name:rename ?? (ids[i] ? nameOf(names[ids[i]-1]) : null)};
+  }
+  return out;
+}
+
 function normalize(src, textHi) {
   const hi=vaOf(textHi);
   src=typeof src?.functionRange==='function' ? autoIndices(src,src.symbols).program : autoIndices(null,src).symbols;
-  let rows=snapshot(src);
-  if (typeof src?.functionRange==='function') rows=ranges(rows,hi,src);
-  const out=ranges(rows,hi,null);
+  let out=functionColumns(src,hi);
+  if (!out) {
+    let rows=snapshot(src);
+    if (typeof src?.functionRange==='function') rows=ranges(rows,hi,src);
+    out=ranges(rows,hi,null);
+  }
   Object.defineProperty(out,meta,{value:{length:out.length,textHi:hi,safe53:false,auto:true}});
   return out;
 }
@@ -138,28 +173,22 @@ function tables(input, base) {
   }
   if (!raw.length) return [];
   if (raw.length>65536) autoWasmRequired('auto_const_refs','hex_auto_const_refs');
-  const words=new Uint32Array(raw.length*8), values=new BigUint64Array(words.buffer);
-  for (let i=0;i<raw.length;i++) {
+  const n=raw.length;
+  const words=new Uint32Array(10*n+1), values=new BigUint64Array(words.buffer,0,4*n);
+  const kinds=new Float64Array(words.buffer,0,4*n);
+  for (let i=0;i<n;i++) {
     values[i*4]=raw[i].va;
     values[i*4+1]=raw[i].span;
+    kinds[i*4+2]=Number(raw[i].item.kind ?? 0);
     words[i*8+6]=i;
   }
-  const result=command(2,words,raw.length), out=new BigUint64Array(result.buffer);
-  const sorted=[];
-  for (let i=0;i<raw.length;i++) {
-    const {item,va,span}=raw[result[i*8+6]];
-    sorted.push({va,endVa:out[i*4+1],prefixMaxEnd:out[i*4+2],byteLen:Number(span),kind:Number(item.kind ?? 0),
-      elementCount:item.elementCount ?? null, elemSize:item.elemSize ?? null, stride:item.stride ?? null});
-  }
-  const n=sorted.length, keyData=new Uint32Array(7*n+1);
-  const addresses=new BigUint64Array(keyData.buffer,0,2*n), kinds=new Float64Array(keyData.buffer,0,2*n);
-  for (let i=0;i<n;++i) {
-    addresses[2*i]=sorted[i].va;
-    kinds[2*i+1]=sorted[i].kind===0 ? 0 : sorted[i].kind;
-  }
-  const keys=command(16,keyData,n);
-  for (let i=0;i<n;++i) sorted[i].key=keys[4*n+i];
-  return sorted;
+  const result=command(20,words,n,0,8*n), out=new BigUint64Array(result.buffer);
+  return raw.map((_,i)=>{
+    const j=result[i*8+6], {item,va,span}=raw[j];
+    return {va,endVa:out[i*4+1],prefixMaxEnd:out[i*4+2],byteLen:Number(span),kind:kinds[4*j+2],
+      elementCount:item.elementCount ?? null,elemSize:item.elemSize ?? null,stride:item.stride ?? null,
+      key:result[i*8+7]};
+  });
 }
 
 function ancestry(rtti) {
@@ -195,16 +224,15 @@ function link(opts, scan) {
   let methodLinks=0;
   function flush() {
     const hits=[];
-    const words=new Uint32Array(4+7*sites.length);
+    const words=new Uint32Array(4+4*sites.length);
     words.set([stats.vtableLinks,methodLinks,stats.constTableLinks]);
     resolve(sites,(_addr,hit,_found,index)=>{
-      const p=4+7*hits.length, sources=hit.bases;
+      const p=4+4*hits.length, sources=hit.bases;
+      const payload=sources ? +!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2 : hit.table?.key ?? 0;
       words[p]=index;
-      words[p+1]=hit.table?.key ?? 0;
-      words[p+2]=linked.get(index)?.tags ?? 0;
-      words[p+4]=hit.type;
-      words[p+5]=hit.table?.kind ?? 0;
-      if (sources) words[p+6]=+!!sources[0] | +!!sources[1]<<1 | +!!sources[2]<<2;
+      words[p+1]=linked.get(index)?.tags ?? 0;
+      words[p+2]=hit.type | payload<<2;
+      words[p+3]=hit.table?.kind ?? 0;
       hits.push(hit);
     });
     sites.length=0;
@@ -215,9 +243,9 @@ function link(opts, scan) {
     const size=4*(5+11*n+last.length);
     const data=requireAutoBatch('auto_xref','hex_auto_xref',size,(run,memory,ptr)=>{
       const rows=new Uint32Array(memory,ptr,size/4);
-      rows.set(words.subarray(0,4+7*n));
+      rows.set(words.subarray(0,4+4*n));
       rows.set(last,5+11*n);
-      if (run(ptr,size,18,n,last.length) || rows[3]>n) return null;
+      if (run(ptr,size,21,n,last.length) || rows[3]>n) return null;
       last.set(rows.subarray(5+11*n));
       return rows.slice(0,4+3*rows[3]);
     });
@@ -225,7 +253,7 @@ function link(opts, scan) {
     methodLinks=data[1];
     stats.constTableLinks=data[2];
     for (let p=4;p<data.length;p+=3) {
-      const i=data[p], hit=hits[i], index=words[4+7*i];
+      const i=data[p], hit=hits[i], index=words[4+4*i];
       if (!hit) autoWasmRequired('auto_xref','hex_auto_xref');
       let entry=linked.get(index);
       if (!entry) {

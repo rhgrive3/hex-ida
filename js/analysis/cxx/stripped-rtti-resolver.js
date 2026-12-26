@@ -7,7 +7,7 @@
  * cache on 10,000+ class binaries.
  */
 
-import { orderSections, planSlots, typeReader, slotReader, indexSlots, projectSlots, reindexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
+import { orderSections, planSlots, typeReader, packedSlotWriter, slotReader, indexSlots, projectSlots, reindexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
 import { demangleCxx } from '../../rtti.js';
 
 const DEFAULT_MAX_CLASSES = 50000;
@@ -727,38 +727,17 @@ function materializeOwnersFromHead(headPos, ctx) {
   const vtTiIdArr = ctx.vtTiIdArr;
   const vtVaNumArr = ctx.vtVaNumArr;
   const vtOffArr = ctx.vtOffArr;
-  const slotPack = ctx.slotPack;
-  if (slotPack !== null) {
-    for (let p = headPos; p >= 0;) {
-      const p2 = p << 1;
-      const meta = slotPack[p2 + 1];
-      const vtId = meta >>> 16;
-      const sIdx = meta & 0xffff;
-      const ti = tiById[vtTiIdArr[vtId]];
-      out.push({
-        className: ti.className,
-        rttiVa: ti.rttiVa,
-        vtableVa: BigInt(vtVaNumArr[vtId]),
-        slotIndex: sIdx,
-        offsetToTop: vtOffArr[vtId],
-      });
-      p = slotPack[p2];
-    }
-  } else {
-    const slotNext = ctx.slotNext;
-    const slotVtIdArr = ctx.slotVtIdArr;
-    const slotIdxArr = ctx.slotIdxArr;
-    for (let p = headPos; p >= 0; p = slotNext[p]) {
-      const vtId = slotVtIdArr[p];
-      const ti = tiById[vtTiIdArr[vtId]];
-      out.push({
-        className: ti.className,
-        rttiVa: ti.rttiVa,
-        vtableVa: BigInt(vtVaNumArr[vtId]),
-        slotIndex: slotIdxArr[p],
-        offsetToTop: vtOffArr[vtId],
-      });
-    }
+  const {slotNext,slotVtIdArr,slotIdxArr} = ctx;
+  for (let p = headPos; p >= 0; p = slotNext[p]) {
+    const vtId = slotVtIdArr[p];
+    const ti = tiById[vtTiIdArr[vtId]];
+    out.push({
+      className: ti.className,
+      rttiVa: ti.rttiVa,
+      vtableVa: BigInt(vtVaNumArr[vtId]),
+      slotIndex: slotIdxArr[p],
+      offsetToTop: vtOffArr[vtId],
+    });
   }
   out.reverse();
   return out;
@@ -789,7 +768,6 @@ class FastClassRecord {
     if (ranges) {
       const ctx = this.#ctx;
       const slotFnOff = ctx.slotFnOff;
-      const slotPack = ctx.slotPack;
       const slotVtIdArr = ctx.slotVtIdArr;
       const vtVaNumArr = ctx.vtVaNumArr;
       const slotIdxArr = ctx.slotIdxArr;
@@ -803,16 +781,8 @@ class FastClassRecord {
         const rEnd = ranges[r + 1];
         for (let p = rStart; p < rEnd; p++) {
           const fOff = slotFnOff[p];
-          let vtId;
-          let sIdx;
-          if (slotPack !== null) {
-            const meta = slotPack[(p << 1) | 1];
-            vtId = meta >>> 16;
-            sIdx = meta & 0xffff;
-          } else {
-            vtId = slotVtIdArr[p];
-            sIdx = slotIdxArr[p];
-          }
+          const vtId = slotVtIdArr[p];
+          const sIdx = slotIdxArr[p];
           const vtVa = BigInt(vtVaNumArr[vtId]);
           if (fOff < 0) {
             out.push({
@@ -896,8 +866,8 @@ class LazyRttiFunctionMap extends Map {
     return super.size + this.#ctx.htCount;
   }
   has(key) {
-    if (super.has(key)) return true;
-    return this.#ctx.probeFastIdx(key) >= 0;
+    const ctx = this.#ctx;
+    return super.has(key) || (ctx.projected ? ctx.projected.has(key) : ctx.probeFastIdx(key) >= 0);
   }
   get(key) {
     const v = super.get(key);
@@ -907,27 +877,22 @@ class LazyRttiFunctionMap extends Map {
     if (hIdx < 0) return undefined;
     return buildLinkAtCtx(ctx, hIdx, key);
   }
-  set(key, value) {
+  #removeIndexed(key) {
     const ctx = this.#ctx;
     const hIdx = ctx.probeFastIdx(key);
-    if (hIdx >= 0) {
-      ctx.projected?.delete(key);
-      ctx.htKey[hIdx] = -1;
-      ctx.htCount--;
-    }
+    if (hIdx < 0) return false;
+    ctx.projected?.delete(key);
+    ctx.htKey[hIdx] = -1;
+    ctx.htCount--;
+    return true;
+  }
+  set(key, value) {
+    this.#removeIndexed(key);
     return super.set(key, value);
   }
   delete(key) {
-    const deletedSuper = super.delete(key);
-    const ctx = this.#ctx;
-    const hIdx = ctx.probeFastIdx(key);
-    if (hIdx >= 0) {
-      ctx.projected?.delete(key);
-      ctx.htKey[hIdx] = -1;
-      ctx.htCount--;
-      return true;
-    }
-    return deletedSuper;
+    const removed = super.delete(key);
+    return this.#removeIndexed(key) || removed;
   }
   clear() {
     super.clear();
@@ -938,13 +903,12 @@ class LazyRttiFunctionMap extends Map {
       ctx.htCount = 0;
     }
   }
-  *#indexed() {
+  #indexed() {
+    return this.#ctx.projected ?? this.#manualEntries();
+  }
+  *#manualEntries() {
     const ctx = this.#ctx;
     if (!ctx.htCount) return;
-    if (ctx.projected) {
-      yield* ctx.projected;
-      return;
-    }
     for (let i=0;i<ctx.htSize;++i) {
       const off=ctx.htKey[i];
       if (off>0) yield [ctx.imageBase+BigInt(off),i];
@@ -1043,7 +1007,6 @@ function scanChained64VtableSlots(
   let slotCount = state.slotCount;
   let totalSlots = state.totalSlots;
   const slotFnOff = state.slotFnOff;
-  const slotPack = state.slotPack;
   const slotIdxArr = state.slotIdxArr;
   const slotVtIdArr = state.slotVtIdArr;
   const slotNext = state.slotNext;
@@ -1055,122 +1018,6 @@ function scanChained64VtableSlots(
 
   const availSlots = (maxByteEnd - baseOff) >>> 3;
   const maxSlots = availSlots < maxSlotsPerVtable ? availSlots : maxSlotsPerVtable;
-  const guaranteedSlots = minSlotCount < maxSlots ? minSlotCount : maxSlots;
-  const vtIdHi = vtId << 16;
-
-  // Fast path: LE host + 4B-aligned section + packed 8B slot records (99.9% of cases).
-  if (u32 !== null && (baseOff & 3) === 0 && slotPack !== null) {
-    let u32Idx = baseOff >>> 2;
-
-    // Phase 1: guaranteed slots [0, guaranteedSlots) — no boundary/header Set checks.
-    for (let s = 0; s < guaranteedSlots; s++) {
-      const lo = u32[u32Idx];
-      const hi = u32[u32Idx + 1];
-      u32Idx += 2;
-      if (lo === 0 && hi === 0) continue;
-      if ((hi & 0x80000000) !== 0) {
-        const pos = slotCount++;
-        const p2 = pos << 1;
-        slotFnOff[pos] = -1;
-        slotPack[p2] = -1;
-        slotPack[p2 + 1] = vtIdHi | s;
-        totalSlots++;
-        continue;
-      }
-      if ((hi & 0xfff) !== 0) continue;
-      if (lo < textLoOffNum || lo >= textHiOffNum) continue;
-
-      const pos = slotCount++;
-      const p2 = pos << 1;
-      slotFnOff[pos] = lo;
-      slotPack[p2 + 1] = vtIdHi | s;
-      if (htCount >= htLimit) {
-        state.htCount = htCount;
-        state.rehash();
-        htKey = state.htKey;
-        htHead = state.htHead;
-        htMask = state.htMask;
-        htLimit = state.htLimit;
-      }
-      let hIdx = Math.imul(lo >>> 2, 2654435761) & htMask;
-      while (true) {
-        const k = htKey[hIdx];
-        if (k === 0) {
-          htKey[hIdx] = lo;
-          htHead[hIdx] = pos;
-          slotPack[p2] = -1;
-          htCount++;
-          break;
-        }
-        if (k === lo) {
-          slotPack[p2] = htHead[hIdx];
-          htHead[hIdx] = pos;
-          break;
-        }
-        hIdx = (hIdx + 1) & htMask;
-      }
-      totalSlots++;
-    }
-
-    // Phase 2: extension slots [guaranteedSlots, maxSlots) — break on boundary or invalid slot.
-    for (let s = guaranteedSlots; s < maxSlots; s++) {
-      const slotVaNum = vtableVaNum + (s * 8);
-      if (knownVtableHeadersNum.has(slotVaNum) || knownRttiVasNum.has(slotVaNum)) break;
-      const lo = u32[u32Idx];
-      const hi = u32[u32Idx + 1];
-      u32Idx += 2;
-      if (lo === 0 && hi === 0) break;
-      if ((hi & 0x80000000) !== 0) {
-        const pos = slotCount++;
-        const p2 = pos << 1;
-        slotFnOff[pos] = -1;
-        slotPack[p2] = -1;
-        slotPack[p2 + 1] = vtIdHi | s;
-        totalSlots++;
-        continue;
-      }
-      if ((hi & 0xfff) !== 0) break;
-      if (lo < textLoOffNum || lo >= textHiOffNum) break;
-
-      const pos = slotCount++;
-      const p2 = pos << 1;
-      slotFnOff[pos] = lo;
-      slotPack[p2 + 1] = vtIdHi | s;
-      if (htCount >= htLimit) {
-        state.htCount = htCount;
-        state.rehash();
-        htKey = state.htKey;
-        htHead = state.htHead;
-        htMask = state.htMask;
-        htLimit = state.htLimit;
-      }
-      let hIdx = Math.imul(lo >>> 2, 2654435761) & htMask;
-      while (true) {
-        const k = htKey[hIdx];
-        if (k === 0) {
-          htKey[hIdx] = lo;
-          htHead[hIdx] = pos;
-          slotPack[p2] = -1;
-          htCount++;
-          break;
-        }
-        if (k === lo) {
-          slotPack[p2] = htHead[hIdx];
-          htHead[hIdx] = pos;
-          break;
-        }
-        hIdx = (hIdx + 1) & htMask;
-      }
-      totalSlots++;
-    }
-
-    state.slotCount = slotCount;
-    state.totalSlots = totalSlots;
-    state.htCount = htCount;
-    return;
-  }
-
-  // General fallback: BE host, unaligned section, or >65535 vtables/slots.
   const useU32 = u32 !== null && (baseOff & 3) === 0;
   let u32Idx = useU32 ? (baseOff >>> 2) : 0;
 
@@ -1197,15 +1044,9 @@ function scanChained64VtableSlots(
     if ((hi & 0x80000000) !== 0) {
       const pos = slotCount++;
       slotFnOff[pos] = -1;
-      if (slotPack !== null) {
-        const p2 = pos << 1;
-        slotPack[p2] = -1;
-        slotPack[p2 + 1] = vtIdHi | s;
-      } else {
-        slotIdxArr[pos] = s;
-        slotVtIdArr[pos] = vtId;
-        slotNext[pos] = -1;
-      }
+      slotIdxArr[pos] = s;
+      slotVtIdArr[pos] = vtId;
+      slotNext[pos] = -1;
       totalSlots++;
       continue;
     }
@@ -1220,12 +1061,8 @@ function scanChained64VtableSlots(
     }
     const pos = slotCount++;
     slotFnOff[pos] = targetOff;
-    if (slotPack !== null) {
-      slotPack[(pos << 1) | 1] = vtIdHi | s;
-    } else {
-      slotIdxArr[pos] = s;
-      slotVtIdArr[pos] = vtId;
-    }
+    slotIdxArr[pos] = s;
+    slotVtIdArr[pos] = vtId;
     if (htCount >= htLimit) {
       state.htCount = htCount;
       state.rehash();
@@ -1240,14 +1077,12 @@ function scanChained64VtableSlots(
       if (k === 0) {
         htKey[hIdx] = targetOff;
         htHead[hIdx] = pos;
-        if (slotPack !== null) slotPack[pos << 1] = -1;
-        else slotNext[pos] = -1;
+        slotNext[pos] = -1;
         htCount++;
         break;
       }
       if (k === targetOff) {
-        if (slotPack !== null) slotPack[pos << 1] = htHead[hIdx];
-        else slotNext[pos] = htHead[hIdx];
+        slotNext[pos] = htHead[hIdx];
         htHead[hIdx] = pos;
         break;
       }
@@ -1332,7 +1167,6 @@ function resolveFastHashTable(
   htSize,
   htKey,
   htHead,
-  slotPack,
   slotNext,
   slotVtIdArr,
   slotIdxArr,
@@ -1352,22 +1186,12 @@ function resolveFastHashTable(
 ) {
   let sharedFunctions = 0;
   let poolStampSeq = stampBox.poolStampSeq;
-  const isPacked = slotPack !== null;
 
   for (let hIdx = 0; hIdx < htSize; hIdx++) {
     const fnOff = htKey[hIdx];
     if (fnOff === 0) continue;
     const headPos = htHead[hIdx];
-    if (isPacked) {
-      const h2 = headPos << 1;
-      const nextPos = slotPack[h2];
-      if (nextPos < 0) {
-        const meta = slotPack[h2 + 1];
-        htPrimaryTi[hIdx] = vtTiIdArr[meta >>> 16];
-        htPrimarySlot[hIdx] = meta & 0xffff;
-        continue;
-      }
-    } else if (slotNext[headPos] < 0) {
+    if (slotNext[headPos] < 0) {
       htPrimaryTi[hIdx] = vtTiIdArr[slotVtIdArr[headPos]];
       htPrimarySlot[hIdx] = slotIdxArr[headPos];
       continue;
@@ -1378,61 +1202,28 @@ function resolveFastHashTable(
     poolStampSeq++;
     const mark = poolStampSeq;
     let uLen = 0;
-    if (isPacked) {
-      for (let p = headPos; p >= 0;) {
-        const p2 = p << 1;
-        const meta = slotPack[p2 + 1];
-        p = slotPack[p2];
-        const vtId = meta >>> 16;
-        if (vtOffArr[vtId] !== 0) continue;
-        const id = vtTiIdArr[vtId];
-        const sIdx = meta & 0xffff;
-        if (poolStamp[id] !== mark) {
-          poolStamp[id] = mark;
-          poolBestSlot[id] = sIdx;
-          uniqueOwnersScratch[uLen++] = id;
-        } else if (sIdx < poolBestSlot[id]) {
-          poolBestSlot[id] = sIdx;
-        }
+    for (let p = headPos; p >= 0; p = slotNext[p]) {
+      const vtId = slotVtIdArr[p];
+      if (vtOffArr[vtId] !== 0) continue;
+      const id = vtTiIdArr[vtId];
+      const sIdx = slotIdxArr[p];
+      if (poolStamp[id] !== mark) {
+        poolStamp[id] = mark;
+        poolBestSlot[id] = sIdx;
+        uniqueOwnersScratch[uLen++] = id;
+      } else if (sIdx < poolBestSlot[id]) {
+        poolBestSlot[id] = sIdx;
       }
-      for (let p = headPos; p >= 0;) {
-        const p2 = p << 1;
-        const meta = slotPack[p2 + 1];
-        p = slotPack[p2];
-        const vtId = meta >>> 16;
-        if (vtOffArr[vtId] === 0) continue;
-        const id = vtTiIdArr[vtId];
-        const sIdx = meta & 0xffff;
-        if (poolStamp[id] !== mark) {
-          poolStamp[id] = mark;
-          poolBestSlot[id] = sIdx;
-          uniqueOwnersScratch[uLen++] = id;
-        }
-      }
-    } else {
-      for (let p = headPos; p >= 0; p = slotNext[p]) {
-        const vtId = slotVtIdArr[p];
-        if (vtOffArr[vtId] !== 0) continue;
-        const id = vtTiIdArr[vtId];
-        const sIdx = slotIdxArr[p];
-        if (poolStamp[id] !== mark) {
-          poolStamp[id] = mark;
-          poolBestSlot[id] = sIdx;
-          uniqueOwnersScratch[uLen++] = id;
-        } else if (sIdx < poolBestSlot[id]) {
-          poolBestSlot[id] = sIdx;
-        }
-      }
-      for (let p = headPos; p >= 0; p = slotNext[p]) {
-        const vtId = slotVtIdArr[p];
-        if (vtOffArr[vtId] === 0) continue;
-        const id = vtTiIdArr[vtId];
-        const sIdx = slotIdxArr[p];
-        if (poolStamp[id] !== mark) {
-          poolStamp[id] = mark;
-          poolBestSlot[id] = sIdx;
-          uniqueOwnersScratch[uLen++] = id;
-        }
+    }
+    for (let p = headPos; p >= 0; p = slotNext[p]) {
+      const vtId = slotVtIdArr[p];
+      if (vtOffArr[vtId] === 0) continue;
+      const id = vtTiIdArr[vtId];
+      const sIdx = slotIdxArr[p];
+      if (poolStamp[id] !== mark) {
+        poolStamp[id] = mark;
+        poolBestSlot[id] = sIdx;
+        uniqueOwnersScratch[uLen++] = id;
       }
     }
 
@@ -1688,7 +1479,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
   let sawCycleOrDepthCap = false;
   const nativeType = o.autoWasm ? typeReader(reader,tiById,knownRttiVas,knownRttiVasNum,{
     image:imageBase,lo:textLo,hi:textHi,format:pointerFormat,pac:stripPac,stride:ptrSize,
-    symbols,bind:resolveBindSymbol,fast:canUseFastChained64,maxDepth:MAX_INHERITANCE_DEPTH,
+    plan,symbols,bind:resolveBindSymbol,fast:canUseFastChained64,maxDepth:MAX_INHERITANCE_DEPTH,
   },() => { sawCycleOrDepthCap=true; }) : null;
 
   const readCStringAsciiNum = (vaNum, maxLen = MAX_ZTS_LENGTH) => {
@@ -2269,30 +2060,20 @@ export function resolveStrippedCxxRtti(opts = {}) {
   const vtOffArr = canUseFastChained64 ? new Int32Array(vtCap) : null;
   let vtCount = 0;
 
-  // Cache-friendly packed slot storage: slotPack[p*2]=nextPos, slotPack[p*2+1]=(vtId<<16)|slotIdx
-  // (single cache-line load per linked-list hop, 12B/slot total instead of 28B/slot).
-  const usePackedSlots = canUseFastChained64 && maxSlotsPerVtable <= 65535 && vtCap <= 65535;
+  // Narrow and wide images use the same columns. Keep only live slots
+  // on growth and copy complete native columns without a JS unpack loop.
+  const SlotArray = maxSlotsPerVtable <= 65535 && vtCap <= 65535 ? Uint16Array : Uint32Array;
   let slotCap = canUseFastChained64 ? Math.max(4096, Math.min(524288, vtableList.length * 32)) : 0;
-  let slotFnOff = canUseFastChained64 ? new Int32Array(slotCap) : null;
-  let slotPack = usePackedSlots ? new Int32Array(slotCap * 2) : null;
-  let slotIdxArr = (canUseFastChained64 && !usePackedSlots) ? new Int32Array(slotCap) : null;
-  let slotVtIdArr = (canUseFastChained64 && !usePackedSlots) ? new Int32Array(slotCap) : null;
-  let slotNext = (canUseFastChained64 && !usePackedSlots) ? new Int32Array(slotCap) : null;
   let slotCount = 0;
-
   const growSlotBuffers = (needed) => {
-    let nextCap = slotCap;
-    while (nextCap < needed) nextCap *= 2;
-    const growI32 = (old, cap) => { const a = new Int32Array(cap); a.set(old); return a; };
-    slotFnOff = growI32(slotFnOff, nextCap);
-    if (usePackedSlots) {
-      slotPack = growI32(slotPack, nextCap * 2);
-    } else {
-      slotIdxArr = growI32(slotIdxArr, nextCap);
-      slotVtIdArr = growI32(slotVtIdArr, nextCap);
-      slotNext = growI32(slotNext, nextCap);
+    if (needed <= slotCap) return;
+    while (slotCap < needed) slotCap *= 2;
+    for (const key of ['slotFnOff', 'slotNext', 'slotIdxArr', 'slotVtIdArr']) {
+      const old = fastState[key];
+      const target = new old.constructor(slotCap);
+      target.set(old.subarray(0, fastState.slotCount));
+      fastState[key] = target;
     }
-    slotCap = nextCap;
   };
 
   // Open-addressing Int32Array hash table: targetOff (SMI > 0) -> head slotPos.
@@ -2306,14 +2087,9 @@ export function resolveStrippedCxxRtti(opts = {}) {
   const sharedCtx = {
     imageBase,
     tiById,
-    slotFnOff,
-    slotPack,
-    slotIdxArr,
-    slotVtIdArr,
     vtVaNumArr,
     vtTiIdArr,
     vtOffArr,
-    slotNext,
     htSize,
     htKey,
     htHead,
@@ -2351,11 +2127,11 @@ export function resolveStrippedCxxRtti(opts = {}) {
   const fastState = canUseFastChained64 ? {
     slotCount: 0,
     totalSlots: 0,
-    slotFnOff,
-    slotPack,
-    slotIdxArr,
-    slotVtIdArr,
-    slotNext,
+    SlotArray,
+    slotFnOff: new Int32Array(slotCap),
+    slotIdxArr: new SlotArray(slotCap),
+    slotVtIdArr: new SlotArray(slotCap),
+    slotNext: new Int32Array(slotCap),
     htKey,
     htHead,
     htMask,
@@ -2386,6 +2162,9 @@ export function resolveStrippedCxxRtti(opts = {}) {
     },
   } : null;
 
+  const packed = readSlots && fastState
+    ? packedSlotWriter(fastState,imageBase,textLo,textHi,growSlotBuffers) : null;
+
   for (let i = 0; i < vtableList.length; i++) {
     const v = vtableList[i];
     const planned = plan?.[i];
@@ -2396,7 +2175,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
     const encoding = planned?.encoding || v.encoding || (pointerFormat === 6 ? 'chained_offset' : 'absolute');
     let ti;
-    if (nativeType) ti = nativeType(rttiVa,encoding,planned.typeSection);
+    if (nativeType) ti = nativeType(rttiVa,encoding,planned.typeSection,0,i);
     else if (parsedTypeinfoNum !== null && encoding === 'chained_offset') {
       const rttiVaNum = Number(rttiVa);
       if (rttiVaNum <= MAX_SAFE_BASE_NUM) {
@@ -2445,34 +2224,18 @@ export function resolveStrippedCxxRtti(opts = {}) {
       const maxByteEnd = vtSec.fileOffset + vtSec.fileSize;
 
       if (planned ? planned.fast : useFastVtNum && encoding === 'chained_offset') {
-        const rangeStart = fastState.slotCount;
-        const maxPossible = rangeStart + maxSlotsPerVtable;
-        if (maxPossible > slotCap) {
-          growSlotBuffers(maxPossible);
-          fastState.slotFnOff = slotFnOff;
-          fastState.slotPack = slotPack;
-          fastState.slotIdxArr = slotIdxArr;
-          fastState.slotVtIdArr = slotVtIdArr;
-          fastState.slotNext = slotNext;
-        }
         const vtId = vtCount++;
         vtVaNumArr[vtId] = vtableVaNum;
         vtTiIdArr[vtId] = cls._tiId;
         vtOffArr[vtId] = offsetToTop;
+        if (packed) {
+          packed.add(cls,vtId,vtSec,baseOff,maxByteEnd,planned);
+          continue;
+        }
+        const rangeStart = fastState.slotCount;
+        growSlotBuffers(rangeStart + maxSlotsPerVtable);
         fastState.totalSlots = totalSlots;
-        if (readSlots) {
-          const slots = readSlots(vtSec,baseOff,maxByteEnd,vtableVa,minSlotCount,slotStride,encoding,true,planned.limit);
-          for (let j=0;j<slots.length;j+=4) {
-            const pos = fastState.slotCount++;
-            slotFnOff[pos] = slots[j+3] ? -1 : slots[j];
-            if (slotPack) slotPack[2*pos+1] = (vtId<<16) | slots[j+2];
-            else {
-              slotVtIdArr[pos]=vtId;
-              slotIdxArr[pos]=slots[j+2];
-            }
-          }
-          fastState.totalSlots += slots.length/4;
-        } else scanChained64VtableSlots(
+        scanChained64VtableSlots(
           dv,
           vtSec.u32,
           baseOff,
@@ -2574,8 +2337,15 @@ export function resolveStrippedCxxRtti(opts = {}) {
     }
   }
 
+  if (packed) {
+    packed.flush();
+    slotCount = fastState.slotCount;
+    totalSlots += slotCount;
+  }
+
+  const {slotFnOff,slotIdxArr,slotVtIdArr,slotNext} = fastState || {};
   // Dense integer-indexed ancestor lists + Int32Array stamp tables (zero Map/Set allocations per function).
-  const numTi = tiById.length;
+  const numTi = readSlots ? 0 : tiById.length;
   const ancCacheById = new Array(numTi);
   const ancVisitStamp = new Int32Array(numTi);
   const poolStamp = new Int32Array(numTi);
@@ -2603,7 +2373,6 @@ export function resolveStrippedCxxRtti(opts = {}) {
       htSize,
       htKey,
       htHead,
-      slotPack,
       slotNext,
       slotVtIdArr,
       slotIdxArr,
@@ -2625,7 +2394,6 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
   // Sync sharedCtx after potential buffer growth / rehash.
   sharedCtx.slotFnOff = slotFnOff;
-  sharedCtx.slotPack = slotPack;
   sharedCtx.slotIdxArr = slotIdxArr;
   sharedCtx.slotVtIdArr = slotVtIdArr;
   sharedCtx.slotNext = slotNext;
@@ -2666,37 +2434,18 @@ export function resolveStrippedCxxRtti(opts = {}) {
       const hIdx = probeFastIdx(fnVa);
       if (hIdx < 0) continue;
       if (htPrimaryTi[hIdx] < 0) sharedFunctions = Math.max(0, sharedFunctions - 1);
-      if (slotPack !== null) {
-        for (let p = htHead[hIdx]; p >= 0;) {
-          const p2 = p << 1;
-          const meta = slotPack[p2 + 1];
-          p = slotPack[p2];
-          const vtId = meta >>> 16;
-          const tiId = vtTiIdArr[vtId];
-          const ti = tiById[tiId];
-          slowOwners.push({
-            _tiId: tiId,
-            className: ti.className,
-            rttiVa: ti.rttiVa,
-            vtableVa: BigInt(vtVaNumArr[vtId]),
-            slotIndex: meta & 0xffff,
-            offsetToTop: vtOffArr[vtId],
-          });
-        }
-      } else {
-        for (let p = htHead[hIdx]; p >= 0; p = slotNext[p]) {
-          const vtId = slotVtIdArr[p];
-          const tiId = vtTiIdArr[vtId];
-          const ti = tiById[tiId];
-          slowOwners.push({
-            _tiId: tiId,
-            className: ti.className,
-            rttiVa: ti.rttiVa,
-            vtableVa: BigInt(vtVaNumArr[vtId]),
-            slotIndex: slotIdxArr[p],
-            offsetToTop: vtOffArr[vtId],
-          });
-        }
+      for (let p = htHead[hIdx]; p >= 0; p = slotNext[p]) {
+        const vtId = slotVtIdArr[p];
+        const tiId = vtTiIdArr[vtId];
+        const ti = tiById[tiId];
+        slowOwners.push({
+          _tiId: tiId,
+          className: ti.className,
+          rttiVa: ti.rttiVa,
+          vtableVa: BigInt(vtVaNumArr[vtId]),
+          slotIndex: slotIdxArr[p],
+          offsetToTop: vtOffArr[vtId],
+        });
       }
       projected?.delete(fnVa);
       htKey[hIdx] = -1;

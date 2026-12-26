@@ -440,3 +440,181 @@ it('REG-RTTI-SLOT-PLAN: later pages can shorten relative32 scans without cutting
   assert.equal(result[2].truncated,true);
   assert.equal(result[2].minimum,8);
 });
+
+it('REG-RTTI-BATCH: grouped reads keep callbacks, mutable bytes, holes and packed slot order', () => {
+  const imageBase=0x100000000n, dataVa=imageBase+0x20000n, count=300;
+  const dataBytes=new Uint8Array(count*96), dv=new DataView(dataBytes.buffer);
+  const vtables=Array.from({length:count},(_,i)=>{
+    const off=i*96;
+    writeCString(dataBytes,off,'4Box'+(i%10));
+    dv.setBigUint64(off+16,encodeChainedBind64(i),true);
+    dv.setBigUint64(off+24,0x20000n+BigInt(off),true);
+    dv.setBigUint64(off+64,0x2000n+BigInt(i*16),true);
+    dv.setBigUint64(off+80,encodeChainedBind64(9),true);
+    return {va:dataVa+BigInt(off+64),entryCount:3,hasRtti:true,rttiVa:dataVa+BigInt(off+16),encoding:'chained_offset'};
+  });
+  const callbacks=[];
+  const domains=['auto_rtti_type','auto_rtti_name','auto_rtti_bases','auto_rtti_slots'];
+  const before=domains.map(getWasmCallCount);
+  const result=resolveStrippedCxxRtti({
+    autoWasm:true,imageBase,dataBytes,dataVa,vtables,textLo:imageBase+0x1000n,textHi:imageBase+0x4000n,
+    pointerFormat:6,resolveBindSymbol(index) {
+      callbacks.push(index);
+      if(index===1) {
+        writeCString(dataBytes,192,'3Cat');
+        writeCString(dataBytes,288+8,'3Dog');
+        dv.setBigUint64(288+24,0x20000n+296n,true);
+        dv.setBigUint64(64,0n,true);
+        dv.setBigUint64(192+64,0x1000n,true);
+      }
+      return '__class_type_info';
+    },
+  });
+  assert.deepEqual(callbacks,Array.from({length:count},(_,i)=>i));
+  assert.equal(result.byFunction.get(imageBase+0x2000n).primaryOwner,'Box0');
+  assert.equal(result.byFunction.get(imageBase+0x1000n).primaryOwner,'Cat');
+  assert.equal(result.byFunction.get(imageBase+0x2030n).primaryOwner,'Dog');
+  assert.equal(result.byFunction.size,count);
+  assert.equal(result.byFunction.has(imageBase+0x2020n),false);
+  assert.deepEqual(result.classes.at(-1).methods.map(m=>[m.slotIndex,!!m.isPureVirtualBind]),[[0,false],[2,true]]);
+  for(const [i,d] of domains.entries()) {
+    const calls=getWasmCallCount(d)-before[i];
+    assert.ok(calls>0 && calls<10,d+' used '+calls+' calls');
+  }
+});
+
+it('REG-RTTI-BATCH: only numeric format 6 suppresses chained decoding for absolute descriptors', () => {
+  const imageBase=0x100000000n, dataVa=imageBase+0x20000n;
+  const low=new Uint8Array(16), high=new Uint8Array(64);
+  writeCString(low,0,'3Cat');
+  writeCString(high,0,'3Box');
+  new DataView(high.buffer).setBigUint64(24,0x20000n,true);
+  const read=pointerFormat=>resolveStrippedCxxRtti({
+    autoWasm:true,imageBase,pointerFormat,
+    sections:[{va:0x20000n,bytes:low},{va:dataVa,bytes:high}],
+    vtables:[{va:dataVa+40n,hasRtti:true,rttiVa:dataVa+16n,encoding:'absolute'}],
+  }).classes[0].className;
+  assert.equal(read(6),'Cat');
+  assert.equal(read('6'),'Box');
+});
+
+it('REG-RTTI-BATCH: a repeated symbol cannot mask a mode switch in a bind callback', () => {
+  const dataVa=0x20000n, dataBytes=new Uint8Array(128), dv=new DataView(dataBytes.buffer);
+  writeCString(dataBytes,0,'3Cat');
+  const vtables=[16,48].map((offset,i)=>{
+    dv.setBigUint64(offset,encodeChainedBind64(i),true);
+    dv.setBigUint64(offset+8,dataVa,true);
+    return {rttiVa:dataVa+BigInt(offset),hasRtti:true};
+  });
+  const saved=globalThis.HEX_ENGINE;
+  try {
+    let calls=0;
+    assert.throws(()=>resolveStrippedCxxRtti({
+      autoWasm:true,dataVa,dataBytes,vtables,imageBase:0x1000n,
+      resolveBindSymbol() {
+        if(++calls===2) globalThis.HEX_ENGINE='js';
+        return '__class_type_info';
+      },
+    }), {code:'AUTO_WASM_REQUIRED',domain:'auto_rtti_bases'});
+    assert.equal(calls,2);
+  } finally {
+    if(saved===undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE=saved;
+  }
+});
+
+it('REG-RTTI-PACKED-OWNERS: reject a cyclic slot chain and malformed batch lengths', async () => {
+  const {getHexEngineExports}=await import('../js/core/hex-engine-wasm.js');
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(17000);
+  assert.ok(ptr);
+  try {
+    const words=new Int32Array(ex.memory.buffer,ptr,4250);
+    // Three slots link 2 -> 1 -> 0. Slot 2 belongs to a secondary table,
+    // so the primary slot must remain 5 even though its index is smaller.
+    const rows=[1,3,3, 0,1,0, 0,0,-8, 0x1000,2, -1,7,0,0x10005,1,0x20001, 0,0,0];
+    const run=()=>ex.hex_auto_rtti_owners(ptr,4*(15+rows.length),2,0,rows.length,3);
+    words.fill(0);
+    words.set(rows,3);
+    words[3+15]=2;
+    assert.equal(run(),-1);
+    words.set(rows,3);
+    assert.equal(run(),0x40000002);
+    assert.deepEqual([...words.slice(12,14)],[-2,5]);
+    assert.deepEqual([...words.slice(20,22)],[1,0]);
+    words[0]=2;
+    words[1]=1;
+    assert.equal(ex.hex_auto_rtti_slots(ptr,28,1,1,8,5,0,0,0n,0n,1n,2n,0),-1);
+    words[2]=537;
+    assert.equal(ex.hex_auto_rtti_type(ptr,984,0n,0n,0n,0n,8,0,0,0,0,1,4),-1);
+    words[16992/4]=258;
+    assert.equal(ex.hex_auto_rtti_name(ptr,17000,0x40000001),-1);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+it('REG-RTTI-COLUMNS: wide slot indices survive batched decoding and link to the original table', () => {
+  const imageBase=0x100000000n, dataVa=imageBase+0x20000n;
+  const last=65536, end=128+8*(last+1);
+  const dataBytes=new Uint8Array(end+64), dv=new DataView(dataBytes.buffer);
+  writeCString(dataBytes,0,'3Cat');
+  dv.setBigUint64(24,0x20000n,true);
+  dv.setBigUint64(128+8*last,0x1000n,true);
+  dv.setBigUint64(end+16,0x1000n,true);
+  const options={
+    imageBase,dataVa,dataBytes,textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,
+    maxSlotsPerVtable:last+1,
+    vtables:[128,end+16].map((offset,i)=>({
+      hasRtti:true,encoding:'chained_offset',entryCount:i?1:last+1,
+      rttiVa:dataVa+16n,va:dataVa+BigInt(offset),offsetToTop:i?-8:0,
+    })),
+  };
+  const before=getWasmCallCount('auto_rtti_slots');
+  const result=resolveStrippedCxxRtti({...options,autoWasm:true});
+  const manual=resolveStrippedCxxRtti(options);
+  const fn=result.byFunction.get(imageBase+0x1000n);
+  assert.equal(fn.slotIndex,last);
+  assert.deepEqual(fn.allOwners,manual.byFunction.get(fn.fnVa).allOwners);
+  assert.deepEqual(result.classes[0].methods,manual.classes[0].methods);
+  assert.equal(getWasmCallCount('auto_rtti_slots')-before,1);
+});
+
+it('REG-RTTI-INDEX-WINDOW: repeated keys fit one upload and a full prefix rehashes before resuming', async () => {
+  const {indexSlots}=await import('../js/analysis/cxx/auto-rtti-wasm.js');
+  const state={
+    slotFnOff:Int32Array.of(4,4,-1,4,4,4,4,4,4),slotNext:new Int32Array(9),
+    htKey:new Int32Array(4),htHead:new Int32Array(4),htCount:0,htLimit:3,slotCount:9,
+    rehash() {
+      const keys=new Int32Array(8), heads=new Int32Array(8);
+      reindexSlots(this.htKey,this.htHead,keys,heads,this.htCount);
+      this.htKey=keys;
+      this.htHead=heads;
+      this.htLimit=6;
+    },
+  };
+  const before=getWasmCallCount('auto_rtti_index');
+  indexSlots(state);
+  assert.equal(state.htCount,1);
+  assert.deepEqual([...state.slotNext],[-1,0,-1,1,3,4,5,6,7]);
+  assert.equal(getWasmCallCount('auto_rtti_index')-before,1);
+
+  state.htKey.fill(0);
+  state.htCount=0;
+  state.slotFnOff.set([4,36,4,68,4,-1,100,36,4]);
+  indexSlots(state);
+  const keys=projectSlots(state.htKey,0n,1n,101n);
+  assert.equal(state.htCount,4);
+  assert.equal(state.htKey.length,8);
+  assert.deepEqual([...state.slotNext],[-1,-1,0,-1,2,-1,-1,1,4]);
+  assert.deepEqual([4n,36n,68n,100n].map(va=>state.htHead[keys.get(va)]),[8,7,3,6]);
+});
+
+it('REG-RTTI-COLUMNS: a wide table exceeding the decoder budget fails closed', () => {
+  const imageBase=0x100000000n, dataVa=imageBase+0x20000n;
+  const dataBytes=new Uint8Array(128+8*250001);
+  writeCString(dataBytes,0,'3Cat');
+  new DataView(dataBytes.buffer).setBigUint64(24,0x20000n,true);
+  assert.throws(()=>resolveStrippedCxxRtti({
+    autoWasm:true,imageBase,dataVa,dataBytes,textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,
+    maxSlotsPerVtable:250001,
+    vtables:[{hasRtti:true,encoding:'chained_offset',entryCount:1,rttiVa:dataVa+16n,va:dataVa+128n}],
+  }),{code:'AUTO_WASM_REQUIRED',domain:'auto_rtti_slots'});
+});

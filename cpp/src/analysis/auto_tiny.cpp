@@ -155,6 +155,10 @@ HexStatus hex_auto_tiny(U* buf,U bytes,U n,U limit,U length,uint64_t base,U pass
     }
     return HEX_OK;
   }
+  // Passes 3/4 run the same planner and classifier with compact I/O.
+  // The hash slots become copy spans once duplicate selection finishes.
+  const bool compact=pass==3 || pass==4;
+  if (compact) pass-=3;
   if (!valid(buf,bytes) || !n || n>8192 || !limit || pass>1 ||
       bytes/4<16+8*n) return HEX_ERR_INVALID_ARG;
   const auto arch=family(reinterpret_cast<const B*>(buf+8));
@@ -199,6 +203,34 @@ HexStatus hex_auto_tiny(U* buf,U bytes,U n,U limit,U length,uint64_t base,U pass
       ++buf[0];
       ++buf[kind];
     }
+  }
+  if (compact) {
+    U count=0;
+    for (U i=0;i<n;++i) {
+      const auto* p=rows+6*i;
+      if (!p[4]) continue;
+      if (!pass) {
+        if (p[2]==UINT32_MAX) continue;
+        // REG-TINY-SPANS (tiny-func-classifier.test.mjs). [0,4) and
+        // [4,8) share a copy, [9,13) must not include the byte at 8.
+        // Reordered and overlapping spans keep their independent bytes.
+        if (count && slots[2*count-2]+slots[2*count-1]==p[2]) {
+          slots[2*count-1]+=p[4];
+        } else {
+          slots[2*count]=p[2];
+          slots[2*count+1]=p[4];
+          ++count;
+        }
+      } else {
+        // The write cursor never overtakes the current six-word row.
+        const U size=p[4], kind=p[5];
+        rows[3*count]=i;
+        rows[3*count+1]=size;
+        rows[3*count+2]=kind;
+        ++count;
+      }
+    }
+    buf[7]=count;
   }
   return HEX_OK;
 }
