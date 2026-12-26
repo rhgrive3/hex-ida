@@ -442,3 +442,10 @@
 /* The docked assistant takes its own column. */
 @media (min-width: 920px) { html.ai-docked.product-ui-ready:is(:has(.auto-hud), :root) .app { padding-right: var(--ai-panel-width); } }
 html.ai-docked .nt-inspector { display: none !important; }
+@media (min-width: 920px) {
+  .app .ui-nav-item .ui-nav-icon { display: block; }
+  html.ai-docked .app > .addrbar .addr-modes { left: calc((var(--nt-side) + 100% - var(--ai-panel-width)) / 2 + 10px); }
+  html.ai-docked .ui-product-chrome :is(.ui-chrome-undo, .ui-chrome-redo) { display: none; }
+  html.ai-docked .ui-product-chrome .nt-title { flex-basis: 150px; }
+  html.ai-docked .ui-product-chrome .ui-command-center { flex: 0 0 150px; margin-left: auto; }
+}
