@@ -865,6 +865,33 @@ test('REG-LOOP-FIRST-ADD: a counted loop cannot use the first step as its exit a
   }
 });
 
+test('REG-LOOP-FIRST-ADD: a forward CBZ or CBNZ may skip the first increment', async () => {
+  const bridge = await import('../js/core/hex-engine-bridge.js');
+  const { HexScanCore:core } = createVmScanWorker();
+  const base = 0x3000n, page = 0x8000n, header = base + 12n;
+  const call = encBl(header, base + 0x100n), load = 0x3940026a; // LDRB W10,[X19]
+  for (const [label, previous, branch, canStep] of [
+    ['MOV W10,#3 then NOP', NOP, 0x3500004a, false], // CBNZ W10,+8
+    ['fresh byte', load, 0x3500004a, true],
+    ['other register', load, 0x3500004b, false],
+    ['direct call result', call, 0x34000040, true], // CBZ W0,+8
+    ['unrelated to call', call, 0xb4000041, false], // CBZ X1,+8
+    ['indirect call', 0xd63f0100, 0x34000040, false],
+  ]) {
+    const words = [encAdrp(19, base, page), encAddImm64(19, 19, 0x100), 0x5280006a,
+      previous, branch, encAddImm64(19, 19, 0x10), encBcond(base + 24n, header), RET];
+    const file = makeFileFromBytes('skip.bin', wordsToBytes(words));
+    const region = { id:'code', vmAddr:base, fileOffset:0n, size:BigInt(file.size), exec:true, section:'__text' };
+    for (const engine of [undefined, bridge]) {
+      const ctx = { file, region, chunkStart:0, chunkEnd:file.size, functionStarts:[base], bridge:engine };
+      const { loopKillAddrs, loopKillMasks } = await core.scanStage1Chunk(ctx);
+      assert.ok(loopKillMasks[0] & (1 << 19), label);
+      const scan = await core.scanProgramChunk({ ...ctx, loopKillAddrs, loopKillMasks });
+      assert.equal(Array.from(scan.refTo).includes(page + 0x110n), canStep, label);
+    }
+  }
+});
+
 test('REG-LOOP-FIRST-ADD: derived fallback retains its original window and never becomes primary', () => {
   const { AddressProvenance, Words } = createClassicLegacyWorker().sandbox;
   const p = AddressProvenance.create({ rangeStart:0n, pairWindow:4, entryKills:[[12n, [0]]] });

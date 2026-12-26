@@ -299,18 +299,22 @@
       if (kind === K.CONDBR) {
         const target = words.condBranchTarget(word, pc);
         const rt = word & 31;
-        const testsPrevious = (word & 0x7e000000) === 0x34000000 && rt !== 31 && rt === (previousWord & 31);
+        const compareBranch = (word & 0x7e000000) === 0x34000000;
+        const testsLoad = compareBranch && rt !== 31 && rt === (previousWord & 31) &&
+          ((previousWord & 0x3fc00000) === 0x39400000 ||
+           ((previousWord & 0x3fe00c00) === 0x38400400 && ((previousWord >>> 5) & 31) !== rt));
         // REG-LOOP-FIRST-ADD (tests/scan-parallel-equivalence.test.mjs):
         // after three iterations of ADD X9,X9,#16 the exit cannot use +16.
         // CBZ/CBNZ testing a fresh GP load (LDRB W11,[X10],#1; CBNZ W11)
         // can fall through immediately, so retain it for memory uses only.
         if (target != null && target <= pc) {
-          const freshLoad = (previousWord & 0x3fc00000) === 0x39400000 ||
-            ((previousWord & 0x3fe00c00) === 0x38400400 && ((previousWord >>> 5) & 31) !== rt);
-          endFirstVisit(testsPrevious && freshLoad);
-        } else if (testsPrevious && (previousWord & 0x3f800000) === 0x12800000) {
-          // MOVZ/MOVN; CBNZ may skip the ADD on the first iteration.
-          endFirstVisit(false);
+          endFirstVisit(testsLoad);
+        } else if (compareBranch && !testsLoad) {
+          // MOV W10,#3; NOP; CBNZ W10,skip still bypasses the ADD.
+          // Also admit an immediate test of a direct BL result in X0/W0
+          // (YWP 0x10016679c), which can fall through on the first visit.
+          const testsCall = rt === 0 && (previousWord >>> 26) === 0x25;
+          if (!testsCall) endFirstVisit(false);
         }
         markForwardEntry(target, pc);
         return { barrier: false, conditional: true, target };

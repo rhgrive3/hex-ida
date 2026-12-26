@@ -79,9 +79,9 @@ static void test_loop_first_visit() {
   CHECK(kills(0x4e081c0au) == 0);          // INS V10.D[0],X0
   using Refs = std::vector<uint64_t>;
   for (const uint32_t flags : {0u, 1u, 4u, 12u}) {
-    auto scan = [flags](std::vector<uint32_t> words, uint32_t header = 3, bool nested = false) {
+    auto scan = [flags](std::vector<uint32_t> words, uint32_t header = 3, bool nested = false, uint32_t base = 10) {
       const uint32_t entries[] = {header, 5};
-      const uint32_t masks[] = {1u << 10, 1u << 12};
+      const uint32_t masks[] = {1u << base, 1u << 12};
       CHECK(hex_arm64_program_scan_init(0x1000u, 0u, words.size(), flags) == HEX_OK);
       CHECK(hex_arm64_program_scan_add_entry_kills(entries, masks, nested ? 2 : 1) == HEX_OK);
       Refs refs;
@@ -125,6 +125,13 @@ static void test_loop_first_visit() {
     // MOVZ W11,#3; CBNZ W11,skip bypasses the first ADD.
     CHECK((scan({page, add, 0x5280006b, 0x3500006b, add, nop, load, 0x54ffff81}) == Refs{0x1010}));
     CHECK((scan({page, add, 0x5280006b, 0x3500006b, load}) == Refs{0x1010, 0x1010}));
+    // Intervening NOP does not turn a constant into an unknown value.
+    CHECK((scan({page, add, 0x5280006b, nop, 0x3500006b, add, nop, load, 0x54ffff61}) == Refs{0x1010}));
+    CHECK((scan({page, add, nop, next, 0x3500006b, add}) == Refs{0x1010, 0x1020}));
+    // YWP 0x10016679c: X22 survives BL. Accept only a direct W0 test here.
+    constexpr uint32_t page22 = 0x90000016, add22 = 0x910042d6, bl = 0x94000020;
+    CHECK((scan({page22, add22, nop, bl, 0x34000060, add22}, 3, false, 22) == Refs{0x1010, 0x1020}));
+    CHECK((scan({page22, add22, nop, bl, 0x34000061, add22}, 3, false, 22) == Refs{0x1010}));
   }
 }
 

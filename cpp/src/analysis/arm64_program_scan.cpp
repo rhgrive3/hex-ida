@@ -629,10 +629,13 @@ void scan_chunk_impl(
           const uint32_t prev = i ? words_ptr[i - 1] : g_scan.previous_word;
           if (target <= pc) {
             end_first_visit(branches_on_load(w, prev));
-          } else if (tests_previous_result(w, prev) && (prev & 0x3f800000u) == 0x12800000u) {
-            // REG-LOOP-FIRST-VISIT: MOVZ W11,#3; CBNZ W11,skip can
-            // bypass the first ADD. Treat MOVN the same until proven.
-            end_first_visit(false);
+          } else if ((w & 0x7e000000u) == 0x34000000u) {
+            // REG-LOOP-FIRST-VISIT (test_auto_scan_edges_native):
+            // MOV W11,#3; NOP; CBNZ W11,skip still bypasses the first ADD.
+            // Require a fresh load or a test of the direct call result in
+            // X0/W0 (YWP 0x10016679c) to retain first-visit arithmetic.
+            const bool tests_return = (w & 31u) == 0u && (prev & 0xfc000000u) == 0x94000000u;
+            if (!tests_return && !branches_on_load(w, prev)) end_first_visit(false);
           }
         }
       }
