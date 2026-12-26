@@ -1,4 +1,6 @@
 #include <cassert>
+#include "decompiler/ida_message_send.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1241,7 +1243,61 @@ static void test_width_sensitive_folds() {
   }
 }
 
+static void test_objc_snapshot_and_delimiters() {
+  auto whole = [](const char* text) { return hex_ida_msg::is_whole_message_send(text, std::strlen(text)); };
+  CHECK(!whole("[a b: c)"));
+  CHECK(!whole("[a b: c}"));
+  CHECK(!whole("[a b: (c}]"));
+  CHECK(whole("[a b: f([d e], \")\")]"));
+  CHECK(whole("[a b: (T){1}]"));
+
+  IrBuilder b;
+  const uint32_t recv = b.param(reg_slot_gp(0));
+  const uint32_t sel = b.param(reg_slot_gp(1));
+  const uint32_t arg = b.param(reg_slot_gp(2));
+  const uint32_t helper_arg = b.callee_saved(reg_slot_gp(19));
+  const uint32_t call = b.add(OP_CALL, 64, recv, sel, arg, 0x1000);
+  SsaCallRegSnapshot snap{};
+  snap.call_inst = call;
+  for (auto& id : snap.gp) id = kNoVal;
+  snap.gp[0] = recv;
+  snap.gp[1] = sel;
+  snap.gp[19] = helper_arg;
+  ObjcSwiftConfig cfg{};
+  cfg.call_snaps = &snap;
+  cfg.call_snap_count = 1;
+  auto lower = [&](const char* name) {
+    const TilAddrSymbol sym{0x1000,name,static_cast<uint32_t>(std::strlen(name))};
+    TilSymbolTable til{&sym,1,nullptr,0,nullptr,0};
+    LoweredCallInfo info{};
+    uint32_t n = 0;
+    lower_objc_swift_ir(b.insts,b.count,nullptr,0,nullptr,nullptr,&til,nullptr,
+                        &cfg,&info,1,&n,nullptr);
+    return info;
+  };
+
+  auto info = lower("_objc_msgSend");
+  CHECK(info.kind == CALL_KIND_OBJC_MSG_SEND && !info.selector_resolved && !info.msg_arg_count);
+  char text[128];
+  format_lowered_objc_call(info,nullptr,false,text,sizeof text);
+  CHECK(std::strcmp(text,"objc_msgSend(v0, v1)") == 0);
+  snap.gp[3] = arg;
+  CHECK(lower("_objc_msgSend").msg_arg_count == 0); // gap at X2
+  snap.gp[2] = arg;
+  CHECK(lower("_objc_msgSend").msg_arg_count == 2);
+  CHECK(lower("_objc_msgSend$one:").msg_arg_count == 1);
+  CHECK(lower("_objc_retain_x0").kind == CALL_KIND_OBJC_ARC_RETAIN);
+  info = lower("_objc_release_x19");
+  CHECK(info.kind == CALL_KIND_OBJC_ARC_RELEASE && info.receiver_val == helper_arg);
+  CHECK(lower("_objc_claimAutoreleasedReturnValue").kind == CALL_KIND_OBJC_ARC_RETAIN);
+  CHECK(lower("_objc_retain_x31").kind == CALL_KIND_NORMAL);
+  CHECK(lower("_objc_release_x19foo").kind == CALL_KIND_NORMAL);
+  cfg.call_snaps = nullptr;
+  CHECK(lower("_objc_release_x19").receiver_val == kNoVal);
+}
+
 int main() {
+  test_objc_snapshot_and_delimiters();
   test_width_sensitive_folds();
   test_nzcv_comparison_folding();
   test_pointer_and_array_recognition();

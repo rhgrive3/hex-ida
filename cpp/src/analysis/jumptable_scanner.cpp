@@ -1,5 +1,6 @@
 #include "hex_abi.hpp"
 #include "arm64_insn_bits.hpp"
+#include "arm64_switch_flags.hpp"
 
 namespace {
 
@@ -30,22 +31,6 @@ inline uint8_t extract_add_shift(uint32_t w) {
     return static_cast<uint8_t>((w >> 10) & 0x7u);
   }
   return 0u;
-}
-
-inline bool sets_nzcv_flags(uint32_t w) {
-  // ADDS/SUBS imm (CMP/CMN imm)
-  if ((w & 0x3F800000u) == 0x31000000u) return true;
-  // ADDS/SUBS shifted/extended reg (CMP/CMN reg)
-  if ((w & 0x3F000000u) == 0x2B000000u) return true;
-  // ANDS imm/reg (TST)
-  if ((w & 0x7F800000u) == 0x72000000u || (w & 0x7F000000u) == 0x6A000000u) return true;
-  // ADCS/SBCS
-  if ((w & 0x3FE0FC00u) == 0x3A000000u) return true;
-  // CCMP/CCMN
-  if ((w & 0x3FE00000u) == 0x3A400000u) return true;
-  // FCMP/FCMPE
-  if ((w & 0xFF20FC07u) == 0x1E202000u) return true;
-  return false;
 }
 
 inline bool is_index_copy_or_extend(uint32_t w, uint8_t target_reg, uint8_t& out_src_reg) {
@@ -310,7 +295,7 @@ uint32_t hex_scan_arm64_jumptables(
               }
               break;
             }
-            if (sets_nzcv_flags(cw)) break;
+            if (hex::arm64::sets_nzcv_flags(cw)) break;
           }
           continue;
         }

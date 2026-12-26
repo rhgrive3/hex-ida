@@ -331,6 +331,15 @@ HexStatus hex_cff_unflatten(
         out_result->guard_fail_reason = HEX_CFF_GUARD_SPINE_SIDE_EFFECT;
         return HEX_OK;
       }
+      // B4-004 (cff_unmatched_update): a spine write can replace
+      // state 3 with 5 after block 2. Without a dispatcher key this
+      // transition cannot be represented in the recovered edges.
+      if ((blocks[i].flags & (HEX_CFF_BLK_UPDATES_STATE | HEX_CFF_BLK_COND_UPDATE)) &&
+          (!state_var || !blocks[i].state_var_id || blocks[i].state_var_id == state_var)) {
+        out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
+        out_result->guard_fail_reason = HEX_CFF_GUARD_UNRESOLVED_EDGE;
+        return HEX_OK;
+      }
       if ((blocks[i].flags & HEX_CFF_BLK_HAS_EXIT) == 0u &&
           (blocks[i].flags & HEX_CFF_BLK_UPDATES_STATE) == 0u) {
         is_spine[i] = 1u;

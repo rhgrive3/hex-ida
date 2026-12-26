@@ -9,6 +9,9 @@
 #include "../src/engine_runtime.hpp"
 #include "../src/targets/arm64_decode.hpp"
 #include "../include/hex_type_system.hpp"
+#include "../include/hex_hexsig.hpp"
+#include "../include/hex_deobf.hpp"
+#include "../src/analysis/arm64_value_scan.hpp"
 
 extern "C" uint32_t hex_infer_arm64_abi_v2(const uint8_t* code_ptr, uint32_t code_len,
                                           uint8_t* out_ptr, uint32_t out_cap);
@@ -180,7 +183,216 @@ static void abi_scan_post_index() {
        "stp x29,x30,[sp,#-16]!; mov x29,sp; ldp x29,x30,[sp],#16 -> 0");
 }
 
+extern "C" int32_t hex_auto_rtti_slots(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t);
+extern "C" uint32_t hex_scan_arm64_vtable_refs(const uint8_t*, uint32_t, uint32_t, uint32_t,
+    const uint32_t*, uint32_t, const uint64_t*, uint32_t, uint32_t*, uint32_t);
+
+static void arm64_scan_contracts() {
+  constexpr uint32_t ret = 0xd65f03c0, stp = 0xa9be7bfd, fp = 0x910003fd;
+  test(abi_scan_stack_arg_bytes({stp,fp,0xf9400ba9,ret}) == 0, "B2-006 FP+16 is local in 32-byte frame");
+  test(abi_scan_stack_arg_bytes({stp,fp,0xf94013a9,ret}) == 8, "B2-006 FP+32 is entry SP");
+  test(abi_scan_stack_arg_bytes({stp,0x910043fd,0xf9400ba9,ret}) == 8, "B2-006 FP = SP+16");
+  test(abi_scan_stack_arg_bytes({stp,fp,0xd280001d,0xf94013a9,ret}) == 0, "B2-006 clobbered FP");
+  constexpr uint32_t x0 = 0xd2800000, x1 = 0xd2800001, x2 = 0xd2800022;
+  test((abi_scan_field({x2,x0,ret},49)&255) == 1, "B2-006 scratch X2 does not make a Swift tuple");
+  test((abi_scan_field({x2,x1,x0,ret},49)&255) == 6, "B2-006 contiguous tuple");
+  test((abi_scan_field({x2,ret,x1,x0,ret},49)&255) == 2, "B2-006 separate return paths");
+  test(abi_scan_field({0x69bf0fe2,ret},32) == 32, "B2-008 STGP [sp,#-32]!");
+  test(abi_scan_field({0x29bf0fe2,ret},32) == 8, "B2-008 STP W pair uses 4-byte scale");
+
+  auto refs = [](uint32_t middle) {
+    const uint32_t words[] = {0x90000000, middle, 0x91008001};
+    const uint32_t range[] = {0, sizeof words};
+    const uint64_t addr = 0x1020;
+    uint32_t out[2]{};
+    return hex_scan_arm64_vtable_refs(reinterpret_cast<const uint8_t*>(words), sizeof words,
+                                      0x1000, 0, range, 1, &addr, 1, out, 1);
+  };
+  test(refs(0xf2800020) == 0 && refs(0x92800020) == 0, "B2-007 MOVK/MOVN kill ADRP");
+  test(refs(0xf9000020) == 1, "B2-007 STR reads X0");
+  test(refs(0xf9400020) == 0 && refs(0xf8008401) == 0, "B2-007 load or base writeback kills X0");
+
+  auto bits = [](std::initializer_list<uint32_t> words, unsigned count) {
+    HexBitfieldAccess bf[4]{};
+    HexStructFieldCandidate fields[4]{};
+    HexUnionOverlapGroup groups[4]{};
+    HexBitfieldStructSummary sum{};
+    const auto rc = hex_bitfield_struct_scan(reinterpret_cast<const uint8_t*>(words.begin()),
+        words.size()*4, bf, 4, fields, 4, groups, 4, &sum);
+    test(rc == HEX_OK && sum.bf_count == count, "B2-005/009 bitfield count");
+    return bf[0];
+  };
+  auto high = bits({0xf9400401,0xd378fc22,0x12001c40,ret},1);
+  test(high.lsb == 56 && high.width == 8 && high.struct_offset == 8 &&
+       high.bit_mask == 0xff00000000000000ull && (high.flags & HEX_BF_FLAG_64BIT),
+       "B2-005 LSR X #56; AND W #255 extracts bits 56..63");
+  bits({0xf9400401,0xd379fc22,0x12001c40,ret},0); // 57+8 > 64
+  test(bits({0xa9c10801,0xd3442c23,ret},1).struct_offset == -1, "B2-009 pre LDP invalidates Rt");
+  test(bits({0xa8c10801,0xd3442c43,ret},1).struct_offset == -1, "B2-009 post LDP invalidates Rt2");
+  test(bits({0xa9410801,0xd3442c43,ret},1).struct_offset == 24, "B2-009 offset LDP keeps Rt2");
+
+  for (unsigned stride : {4u,8u}) {
+    alignas(8) uint8_t block[50]{};
+    block[33] = block[33+stride] = 1;
+    uint64_t target;
+    const auto n = hex_auto_rtti_slots(block,34+2*stride,2,2,stride,2,0,0,0x1000,0,1,0x2000,0);
+    std::memcpy(&target,block+16,8);
+    test(n == 2 && target == 0x1100+stride, "B9-002 relative slot is based on actual stride");
+  }
+}
+
+static void arm64_value_contracts() {
+  using namespace hex::value_scan;
+  State state{};
+  Event events[16]{};
+  auto scan = [&](std::initializer_list<uint32_t> words) {
+    return hex_arm64_value_shapes(words.begin(), words.size(), &state, events, words.size());
+  };
+  constexpr uint32_t load=0xf9400441, inc=0x91000421, store=0xf9000441, ret=0xd65f03c0;
+  scan({0x94000000, load, 0x8b00003f}); // BL; LDR X1; ADD XZR,X1,X0
+  test(!state.reg[31].direction && !state.reg[31].amount, "B9-001 XZR discards tracked destination");
+  test(scan({0xf9400443,0x8b1f0063,0xf9000443}) == 1 && events[0].amount == None,
+       "B9-001 XZR source cannot carry Call");
+  test(scan({ret,load,inc,0xf8008420,store}) == 0, "B9-003 STR [X1],#8 invalidates X1");
+  test(scan({ret,load,inc,0xf8008c20,store}) == 0, "B9-003 STR [X1,#8]! invalidates X1");
+  test(scan({ret,load,inc,0xf8008440,store}) == 0, "B9-003 source field base X2 changes");
+  test(scan({ret,load,inc,0xf9000020,store}) == 1 && events[0].amount == Immediate,
+       "B9-003 STR without writeback keeps X1");
+}
+
+extern "C" uint32_t hex_scan_arm64_jumptables(const uint8_t*, uint32_t, uint32_t, uint32_t,
+                                               uint8_t*, uint32_t);
+extern "C" uint32_t hex_scan_const_tables(const uint8_t*, uint32_t, uint8_t*, uint32_t);
+
+static void arm64_switch_contracts() {
+  uint8_t lsda[] = {0xff,0x03,6,1,4,0,4,8,1,1,0};
+  HexLsdaHeader hdr{};
+  HexLsdaCallSite site{};
+  HexLsdaAction action{};
+  auto parse = [&]() { return hex_lsda_parse(lsda,sizeof lsda,0x1000,&hdr,&site,1,&action,1); };
+  test(parse() == HEX_ERR_INVALID_ARG, "B1-001 action 1 cannot start at TType base");
+  lsda[8] = 0;
+  test(parse() == HEX_OK && !hdr.action_count, "B1-001 empty action table and cleanup");
+  lsda[8] = 1;
+  lsda[2] = 8;
+  test(parse() == HEX_OK && hdr.action_count == 1, "B1-001 nonempty action table");
+
+  HexSwitchPlan plan{};
+  HexSparseSwitchCase cases[8]{};
+  uint32_t plans, count;
+  auto detect = [&](std::initializer_list<uint32_t> words) {
+    const auto* code = reinterpret_cast<const uint8_t*>(words.begin());
+    const auto rc = hex_sparse_switch_detect(code,words.size()*4,0x1000,&plan,1,cases,8,&plans,&count);
+    return rc == HEX_OK && plans == 1;
+  };
+  constexpr uint32_t nop = 0xd503201f;
+  for (uint32_t w : {nop,0x310004a5u,0x94000001u,0xd63f0040u,0x1e210400u,0x1e610410u,0x7100103fu}) {
+    // CMP W0,#4; ...; B.HI; ADRP; ADD; LDRSW; ADD; BR
+    const std::initializer_list<uint32_t> words = {
+        0x7100101f,w,0x54000148,0x90000009,0x91040129,0xb8a0792a,0x8b0a012a,0xd61f0140};
+    const unsigned entries = w == nop ? 5 : 0;
+    test(detect(words) && plan.table_va == 0x1100 && plan.case_count == entries,
+         "B1-002 sparse bounds respect NZCV and call clobbers");
+    uint8_t out[24]{};
+    test(hex_scan_arm64_jumptables(reinterpret_cast<const uint8_t*>(words.begin()),words.size()*4,
+         0x1000,0,out,1) == 1 && out[8] == entries, "B1-003 FCCMP/E cancels CMP");
+  }
+  constexpr uint32_t eq = 0x540000c0, ne = 0x540000c1, ret = 0xd65f03c0;
+  test(detect({0x31001c1f,eq,0x7100141f,eq,0x7100541f,ne,ret}) &&
+       count == 3 && cases[0].case_value == -7 && cases[2].case_value == 21 &&
+       cases[2].target_va == 0x1018 && plan.default_va == 0x102c,
+       "B1-006 CMN -7 and final B.NE fallthrough");
+  test(detect({0xb2601fe1,0xeb01001f,eq,0xf100101f,eq,0xf100141f,eq,ret}) &&
+       count == 3 && cases[2].case_value == 0xff00000000LL, "B1-006 ORR X1,XZR,#mask");
+  test(!detect({0xb2601fc1,0xeb01001f,eq,0xf100101f,eq,0xf100141f,eq,ret}),
+       "B1-006 ORR from a nonzero register is not a constant");
+  test(!detect({0x31001c1f,eq,0x7100141f,eq,0x7100541f,ne}),
+       "B1-006 no fallthrough beyond end of input");
+  // B1-006: exhaust sf, imm12 and shift. CMN's Z holds precisely
+  // for the unique additive inverse modulo 2^width.
+  bool exact = true;
+  for (uint32_t sf : {0u, 0x80000000u}) {
+    for (uint32_t field = 0; field < 8192; ++field) {
+      const uint64_t addend = (field & 4095u) * uint64_t(field < 4096 ? 1 : 4096);
+      exact &= detect({sf | 0x3100001fu | (field << 10),eq,
+                       sf | 0x7100141fu,eq,sf | 0x7100541fu,ne,ret}) && count == 3 &&
+               (uint64_t(cases[0].case_value) + addend) == 0;
+    }
+    // Every logical immediate, including reserved masks. Construct it
+    // independently by indexing a repeated run of ones bit by bit.
+    for (uint32_t field = 0; field < 8192; ++field) {
+      const unsigned s = field & 63, r = (field >> 6) & 63;
+      const unsigned width = sf ? 64 : 32;
+      unsigned period = 64;
+      if (field < 4096) {
+        period = 32;
+        while (period && (period & s)) period >>= 1;
+      }
+      const unsigned ones = (s & (period - 1)) + 1;
+      const bool valid = period <= width && ones < period;
+      const bool found = detect({sf | 0x320003e1u | (field << 10),sf | 0x6b01001fu,eq,
+                                 sf | 0x7100141fu,eq,sf | 0x7100541fu,eq,ret});
+      exact &= valid == found;
+      if (!valid) continue;
+      uint64_t mask = 0;
+      for (unsigned i = 0; i < width; ++i)
+        if ((i + r) % period < ones) mask |= uint64_t{1} << i;
+      bool matched = false;
+      for (unsigned i = 0; i < count; ++i)
+        matched |= cases[i].cmp_insn_off == 4 && uint64_t(cases[i].case_value) == mask;
+      exact &= matched;
+    }
+  }
+  test(exact, "B1-006 all CMN and ORR immediate fields");
+
+  // B1-004: without type evidence these bytes admit both element sizes.
+  const uint32_t data[] = {0x3f800000,0x3ff00000,0x3f800001,0x3ff00000,
+                           0x3f800002,0x3ff00000,0x3f800003,0x3ff00000};
+  uint8_t tables[32]{};
+  test(hex_scan_const_tables(reinterpret_cast<const uint8_t*>(data),sizeof data,tables,2) == 2 &&
+       tables[12] == 1 && tables[28] == 2, "B1-004 keep distinct f32/f64 hypotheses");
+}
+
+// B4-004: the spine after block 2 rewrites the dispatcher state from
+// 3 to 5. Reconstructing a direct 2 -> 3 edge would skip that update.
+static void cff_unmatched_update() {
+  HexCffBlock blocks[7]{};
+  for (uint32_t i = 0; i < 7; ++i) {
+    auto& b = blocks[i];
+    b.block_id = i;
+    b.state_var_id = 1;
+    b.has_match_state = i >= 2 && i <= 5;
+    b.match_state = i;
+    b.flags = HEX_CFF_BLK_UPDATES_STATE;
+    b.next_state_true = i + 1;
+  }
+  blocks[0].flags |= HEX_CFF_BLK_ENTRY;
+  blocks[0].next_state_true = 2;
+  blocks[1].flags = HEX_CFF_BLK_HAS_SWITCH;
+  blocks[5].flags = HEX_CFF_BLK_HAS_EXIT;
+  blocks[6].next_state_true = 5;
+  const HexCffEdge edges[] = {
+    {0,1,1,0}, {1,2,4,0}, {1,3,4,0}, {1,4,4,0}, {1,5,4,0},
+    {2,6,1,0}, {6,1,5,0}, {3,1,5,0}, {4,1,5,0}
+  };
+  HexCffUnflattenResult result{};
+  HexCffEdge out[8]{};
+  auto recover = [&]() { return hex_cff_unflatten(blocks,7,edges,9,out,8,&result); };
+  test(recover() == HEX_OK && result.status == HEX_CFF_STATUS_ABORT_GUARD &&
+       result.guard_fail_reason == HEX_CFF_GUARD_UNRESOLVED_EDGE && result.recovered_edge_count == 0,
+       "B4-004 do not bypass an unmatched state update");
+  blocks[6].flags = 0;
+  test(recover() == HEX_OK && result.status == HEX_CFF_STATUS_RECOVERED &&
+       result.recovered_edge_count == 4 && out[1].src_block == 2 && out[1].dst_block == 3,
+       "B4-004 a transparent spine can be bypassed");
+}
+
 int main() {
+  cff_unmatched_update();
+  arm64_switch_contracts();
+  arm64_scan_contracts();
+  arm64_value_contracts();
   type_arena_alignment_and_profile();
   arm64_retaasppc_imm16();
   engine_probe_scratch();

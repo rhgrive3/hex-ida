@@ -1,5 +1,6 @@
 #include "hex_hexsig.hpp"
 #include "arm64_insn_bits.hpp"
+#include "arm64_logical_immediate.hpp"
 
 namespace {
 
@@ -33,38 +34,6 @@ inline uint8_t popcnt64(uint64_t v) {
     ++c;
   }
   return c;
-}
-
-// Exact ARMv8-A DecodeBitMasks for logical immediate instructions (AND/ANDS/ORR/EOR)
-inline bool decode_arm64_bitmask_imm(uint32_t n_bit, uint32_t imms, uint32_t immr, bool is64, uint64_t& out_mask) {
-  if (!is64 && n_bit != 0u) return false;
-  const uint32_t combined = (n_bit << 6) | (~imms & 0x3Fu);
-  int32_t len = -1;
-  for (int32_t b = 6; b >= 1; --b) {
-    if ((combined & (1u << static_cast<uint32_t>(b))) != 0u) {
-      len = b;
-      break;
-    }
-  }
-  if (len < 1) return false;
-  const uint32_t esize = 1u << static_cast<uint32_t>(len);
-  const uint32_t levels = esize - 1u;
-  const uint32_t s = imms & levels;
-  const uint32_t r = immr & levels;
-  if (s == levels) return false;  // Reserved all-ones encoding
-
-  uint64_t welem = (s + 1u == 64u) ? ~0ULL : ((1ULL << (s + 1u)) - 1ULL);
-  if (r != 0u) {
-    const uint64_t emask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
-    welem = ((welem >> r) | (welem << (esize - r))) & emask;
-  }
-  uint64_t result = 0ULL;
-  const uint32_t reg_bits = is64 ? 64u : 32u;
-  for (uint32_t pos = 0u; pos < reg_bits; pos += esize) {
-    result |= (welem << pos);
-  }
-  out_mask = result;
-  return true;
 }
 
 inline bool is_contiguous_mask(uint64_t mask, uint8_t& out_lsb, uint8_t& out_width) {
@@ -365,6 +334,13 @@ HexStatus hex_bitfield_struct_scan(
       }
 
       if (!pop.is_store && !pop.is_float) {
+        // B2-009: after LDP [X0,#16]! a UBFX on either result cannot
+        // reference the old X0. Match single transfers (arm64_scan_contracts).
+        if (pop.writeback) {
+          if (pop.rt < 31u) regs[pop.rt] = empty_reg_track();
+          if (pop.rt2 < 31u) regs[pop.rt2] = empty_reg_track();
+          continue;
+        }
         if (pop.rt < 31u) {
           regs[pop.rt] = RegTrack{
               is_trackable_struct_base(pop.rn),
@@ -525,7 +501,7 @@ HexStatus hex_bitfield_struct_scan(
       uint64_t mask = 0ULL;
       uint8_t m_lsb = 0u;
       uint8_t m_width = 0u;
-      if (decode_arm64_bitmask_imm(n_bit, imms, immr, is64, mask) &&
+      if (hex::arm64::decode_arm64_bitmask_imm(n_bit, imms, immr, is64, mask) &&
           is_contiguous_mask(mask, m_lsb, m_width)) {
         const RegTrack src_info = (rn < 31u) ? regs[rn] : empty_reg_track();
         if (is_ands && rd == 31u) {
@@ -546,8 +522,10 @@ HexStatus hex_bitfield_struct_scan(
             emit_bf(bf);
           }
         } else if (src_info.lsr_pending && m_lsb == 0u) {
-          // LSR + AND bitfield extraction: verify lsb + width <= reg_bits (fail-closed)
-          const uint32_t eff_bits = (src_info.lsr_is64 && is64) ? 64u : 32u;
+          // B2-005: LSR X #56 followed by AND W #255 extracts [63:56].
+          // The shift sets the source width; AND bounds only the low mask
+          // (arm64_scan_contracts, including 57+8 rejection).
+          const uint32_t eff_bits = src_info.lsr_is64 ? 64u : 32u;
           if (static_cast<uint32_t>(src_info.lsr_shift) + static_cast<uint32_t>(m_width) <= eff_bits) {
             HexBitfieldAccess bf{};
             bf.insn_offset = off;
@@ -558,8 +536,8 @@ HexStatus hex_bitfield_struct_scan(
             bf.op_kind = HEX_BF_OP_AND_LSR;
             bf.lsb = src_info.lsr_shift;
             bf.width = m_width;
-            bf.container_bytes = src_info.from_mem ? src_info.mem_width : (is64 ? 8u : 4u);
-            bf.flags = (is64 ? HEX_BF_FLAG_64BIT : 0u) | (src_info.from_mem ? HEX_BF_FLAG_FROM_MEM : 0u);
+            bf.container_bytes = src_info.from_mem ? src_info.mem_width : (src_info.lsr_is64 ? 8u : 4u);
+            bf.flags = (src_info.lsr_is64 ? HEX_BF_FLAG_64BIT : 0u) | (src_info.from_mem ? HEX_BF_FLAG_FROM_MEM : 0u);
             bf.bit_mask = make_bit_mask(bf.lsb, bf.width);
             emit_bf(bf);
           }

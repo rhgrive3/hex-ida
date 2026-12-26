@@ -33,6 +33,7 @@ __attribute__((noinline)) inline bool has_top_ternary(const char* p, uint32_t fr
 // End index of the message send opening at `[`, or -1. A `[` right after an
 // operand is a subscript.
 __attribute__((noinline)) inline int32_t message_send_end(const char* p, uint32_t n, uint32_t open) {
+  if (open >= n || p[open] != '[') return -1;
   uint32_t b = open;
   while (b > 0u && ws(p[b - 1u])) --b;
   if (b > 0u) {
@@ -46,7 +47,10 @@ __attribute__((noinline)) inline int32_t message_send_end(const char* p, uint32_
       if (!is_return) return -1;
     }
   }
-  int32_t depth = 0;
+  // B3-003: [a b: c) and [a b: (c}] must not become calls. Require
+  // matching delimiters (test_objc_snapshot_and_delimiters).
+  char closers[256];
+  uint32_t depth = 0;
   char quote = 0;
   bool selector = false;
   for (uint32_t i = open; i < n; ++i) {
@@ -58,9 +62,11 @@ __attribute__((noinline)) inline int32_t message_send_end(const char* p, uint32_
     }
     if (c == '"' || c == '\'') { quote = c; continue; }
     if (c == '[' || c == '(' || c == '{') {
-      ++depth;
+      if (depth == sizeof(closers)) return -1;
+      closers[depth++] = c == '[' ? ']' : c == '(' ? ')' : '}';
     } else if (c == ']' || c == ')' || c == '}') {
-      if (--depth == 0) return selector ? static_cast<int32_t>(i) : -1;
+      if (closers[--depth] != c) return -1;
+      if (depth == 0) return selector ? static_cast<int32_t>(i) : -1;
     } else if (depth == 1 && !selector && ws(p[i - 1u]) && (word_start(c) || c == ':')) {
       uint32_t e = i;
       while (e < n && word(p[e])) ++e;

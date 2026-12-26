@@ -63,7 +63,7 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
     return false;
   }
   if (kind == HEX_ARM64_KIND_BRANCH || kind == HEX_ARM64_KIND_RET) {
-    for (auto& r : s.reg) { r.base = 0; r.amount = None; }
+    for (auto& r : s.reg) r = {};
     for (auto& span : s.span) span = 0;
     return false;
   }
@@ -71,11 +71,20 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
 
   HexArm64MemAccess mem;
   if (!structure_transfer(w) && hex_arm64_memory_access(w, &mem) && !mem.indexed && mem.has_disp) {
-    if (mem.atomic && mem.load && mem.mode == HEX_ARM64_MEM_MODE_POST) {
-      // HEX-AUDIT-R2-B-01: value shapes do not model an old base register and
-      // its updated version separately. Do not mistake writeback for a field offset.
-      forget(s, mem.reg);
+    if (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST) {
+      // HEX-AUDIT-R2-B-01 / B9-003: STR [X1],#8 changes X1. Neither
+      // X1 nor fields identified by its old value can prove a later RMW
+      // (arm64_value_contracts). Also covers LDAPR and pair writeback.
+      if (mem.load && !mem.vector) {
+        forget(s, mem.reg);
+        if (mem.pair) forget(s, mem.reg2);
+      }
       forget(s, mem.base);
+      s.span[mem.base] = 0;
+      for (auto& reg : s.reg) {
+        if (reg.base == uint32_t(mem.base) + 1 || reg.amount_base == uint32_t(mem.base) + 1)
+          reg = {};
+      }
       return false;
     }
     const uint32_t base = mem.base, disp = static_cast<uint32_t>(mem.disp);
@@ -109,9 +118,11 @@ inline bool step(State& s, uint32_t w, uint32_t index, Event& out) {
   }
 
   const uint32_t d = w & 31, a = (w >> 5) & 31, m = (w >> 16) & 31;
+  // B9-001 (arm64_value_contracts): ADD XZR,X1,X0 discards its
+  // result. No arithmetic destination may attach a Call amount to XZR.
+  if (d == 31) return false;
   auto& dst = s.reg[d];
   if ((w & 0x1f20fc00U) == 0x0b000000U || (w & 0x1f000000U) == 0x11000000U) {
-    if ((w & (1U << 29)) && d == 31) return false;
     if (!s.reg[a].base) { forget(s, d); return false; }
     const Register rhs = s.reg[m];
     copy(s, d, a);
