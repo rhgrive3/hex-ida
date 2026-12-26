@@ -743,6 +743,9 @@ function materializeOwnersFromHead(headPos, ctx) {
   return out;
 }
 
+// REG-RTTI-DISJOINT (wasm-auto-rank.test.mjs). A replacement Proxy can
+// make even descriptor reads observable. Inspect only our own arrays.
+const nativeSlotRanges=new WeakSet();
 let compactContext;
 class FastClassRecord {
   #ctx;
@@ -882,7 +885,7 @@ export function visitAutoRttiMethods(cxx,selected,owners,tiny,emit,ordinary) {
     // may return slot 2 on its second read. Leave such ranges to the
     // public iterator and never read them ahead of preceding owners.
     let count=0;
-    if(!Array.isArray(ranges)) next=null;
+    if(!nativeSlotRanges.has(ranges)) next=null;
     else for(let r=0;r<ranges.length;r+=2) {
       const start=Object.getOwnPropertyDescriptor(ranges,r)?.value;
       const end=Object.getOwnPropertyDescriptor(ranges,r+1)?.value;
@@ -2696,6 +2699,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
   }
 
   const classes = Array.from(byRttiVa.values());
+  if (plan) for (const cls of classes) if (cls._slotRanges) nativeSlotRanges.add(cls._slotRanges);
   if (fnCandidates.size > 0) {
     for (let i = 0; i < classes.length; i++) {
       const cls = classes[i];

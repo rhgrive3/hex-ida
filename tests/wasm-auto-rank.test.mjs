@@ -1017,6 +1017,14 @@ test('REG-RTTI-RANK-SLOTS projects only selected methods and honors public edits
   Object.defineProperty(ranges,0,{get(){return rangeReads++ ? start+2 : start;}});
   assert.deepEqual(collectCxxRttiGoalSeeds(goal,{cxxRtti:live,rttiGoals:goals}),expected);
   assert.equal(rangeReads,1);
+  const wrapped=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const wrappedGoals=prepareRttiGoals(wrapped,GOALS,null,null,null,{autoWasm:true});
+  wrapped.byFunction.set(unrelated,{isVtableRef:true});
+  const record=wrapped.classes[0];
+  record._slotRanges=new Proxy(record._slotRanges,{
+    getOwnPropertyDescriptor(){assert.fail('the public iterator never probes a replacement array');}
+  });
+  assert.deepEqual(collectCxxRttiGoalSeeds(goal,{cxxRtti:wrapped,rttiGoals:wrappedGoals}),expected);
   // Even the standard lazy getter delegates to super.get first.
   const override=resolveStrippedCxxRtti({...opts,autoWasm:true});
   const overrideGoals=prepareRttiGoals(override,GOALS,null,null,null,{autoWasm:true});
@@ -1326,7 +1334,10 @@ test('REG-CALLER-VISITS native traversal waits for stats and site callbacks, the
   const prior={to:0n}, target=candidates[6];
   target.evidence.push(evidence('fn-callee-match',1,prior),
     evidence('fn-callee-match',1,{get to(){throw new Error('past duplicate');}}));
-  Object.defineProperty(target.evidence[1], 'code', { get() { throw new Error('read code past duplicate'); } });
+  target.evidence[1]=new Proxy(target.evidence[1],{
+    getOwnPropertyDescriptor(){assert.fail('probed the item after the duplicate');},
+    get(){assert.fail('read the item after the duplicate');}
+  });
   const program={
     callersOf(addr) {
       trace.push(addr);

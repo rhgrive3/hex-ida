@@ -391,23 +391,15 @@ export function autoFunctions(o, goal, ranked) {
 // change the prior destination. Preserve strict key types and stop before
 // invoking another destination getter when the current packet matches.
 function freshEvidence(candidate,item) {
+  // A Proxy can observe even a descriptor probe of the next entry.
+  // End the input packet at the reserved handle, before another read.
   const keys=new Map([[item.detail.to,0]]), ids=[];
-  const list=candidate.evidence;
-  for (let i=0,n=list.length;i<n;++i) {
-    // Only pack consecutive data properties. An indexed getter, code or
-    // detail getter can throw or mutate the list after an earlier match.
-    if (ids.length) {
-      const own=(o,k)=>o==null ? undefined : Object.getOwnPropertyDescriptor(o,k)?.value;
-      const entry=own(list,i), code=own(entry,'code');
-      if (code==null || (code===item.code && own(own(entry,'detail'),'to')===undefined)) {
-        if (!idBatch(mode.prior,ids,0)) return false;
-        ids.length=0;
-      }
-    }
-    if (!(i in list)) continue;
-    const e=list[i];
-    if (e.code===item.code) ids.push(token(keys,e.detail?.to));
-  }
+  candidate.evidence.some(e=>{
+    if (e.code!==item.code) return false;
+    const id=token(keys,e.detail?.to);
+    ids.push(id);
+    return id===0;
+  });
   return !ids.length || idBatch(mode.prior,ids,0);
 }
 
