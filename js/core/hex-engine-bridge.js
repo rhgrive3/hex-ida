@@ -8366,7 +8366,7 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller
   return byTarget.size ? byTarget : null;
 }
 
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
+export function wasmDecompileArm64Function({ autoWasm = false, words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, globalDataDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -8774,7 +8774,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     // its plan before any external symbol or byte reader can reenter the
     // decompiler and invalidate that text. Edited output uses one upload.
     const resident=post.bypassedForIrV2 && !displayGlobals && !rawPseudocode.includes('unk_');
-    const originalPlan=resident ? decompileDisplayPlan(ex,post,post.lines,rawLossFlags,rawHadUnknownArgs,true) : null;
+    const originalPlan=resident ? decompileDisplayPlan(ex,post,post.lines,rawLossFlags,rawHadUnknownArgs,true,autoWasm) : null;
     if (resident && !originalPlan) return noteFallback('decompile','invalid_display_plan');
     // REG-GLOBAL-DISPLAY-REGISTER-INPUT: Swift passes self in X20 and outlined
     // code reads its caller's registers. `f(uint64_t a1, uint64_t* in_x20)` says
@@ -8814,7 +8814,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 
     const rawLines = post.lines || pseudocode.split('\n');
     const plan=originalPlan && pseudocode===rawPseudocode ? originalPlan :
-      decompileDisplayPlan(ex,post,rawLines,rawLossFlags,rawHadUnknownArgs,false);
+      decompileDisplayPlan(ex,post,rawLines,rawLossFlags,rawHadUnknownArgs,false,autoWasm);
     if (!plan) return noteFallback('decompile','invalid_display_plan');
     const isLegacyOutput=!!plan[0], lossFlags=plan[1];
     const baseAddrBig = BigInt(baseAddr);
@@ -8901,7 +8901,60 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 // ---------------------------------------------------------------------------
 // Shared Engine Scratch + Decompiler Output Helpers (Wave 8)
 // ---------------------------------------------------------------------------
-function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident) {
+// REG-IDA-DISPLAY-COMPAT. A source-only update can still be paired with
+// the preceding engine until the generated release lands. Keep that
+// engine's manual line metadata. Automatic requests require native op 24.
+function previousDisplayPlan(post,lines,raw,hadUnknown) {
+  const plan=new Uint32Array(3+2*lines.length);
+  const legacy=!lines.some(t=>/^\s*uint128\s+q\d+\s*=\s*0;/.test(t)) && lines.some(t=>
+    t.includes('// … ほかに ') || t.includes('*(uint128 *)') || t.includes('__builtin_trap();   // ここに来たら異常') ||
+    /^\s*(?:u?int(?:8|16|32|64|128)(?:_t)?|float|double)\s+[xw]\d+;/.test(t));
+  plan[0]=Number(legacy);
+  plan[1]=raw&(1|4|8|32|64);
+  if (post.text.includes('/* unresolved indirect branch')) plan[1]|=1;
+  if (((raw&2) && !hadUnknown) || post.hasUnprovenCallArgs===true || post.text.includes('/* arguments unknown */')) plan[1]|=2;
+  if ((raw&16) && /\/\*\s*(?:unresolved\s+indirect|indirect\s+call|blr\b)/i.test(post.text)) plan[1]|=16;
+  const masked=maskCCodeForUnkScan(post.text).split('\n');
+  const declaration=/^(?:const\s+)?(?:u?int(?:8|16|32|64|128)(?:_t)?|float|double|vector128|void\s*\*|id|int|unsigned\s+int|long|char)\s+\*?[A-Za-z_]\w*(?:\s*\[[^\]]*\])?(?:\s*,\s*\*?[A-Za-z_]\w*(?:\s*\[[^\]]*\])?)*(?:\s*=\s*[^;]+)?\s*;$/;
+  let depth=0,seen=false,pending=false,helper=false;
+  for (let i=0;i<lines.length;++i) {
+    const t=lines[i].trimStart(), code=masked[i] || '';
+    const open=code.split('{').length-1, close=code.split('}').length-1;
+    const pre=!seen && (helper || pending || depth>0 || i<post.outerSigLine ||
+      /^(?:\/\*|typedef |#|static |extern |_Alignas\()/.test(t) || t.endsWith(';'));
+    let kind;
+    if (pre && !helper && /^static\s+inline\b/.test(t)) {
+      kind=1;
+      if (open) { helper=true; pending=false; }
+      else if (!t.endsWith(';')) pending=true;
+    } else if (pre && pending) {
+      kind=open ? 3 : t ? 1 : 0;
+      if (open) helper=true;
+      if (open || t.endsWith(';')) pending=false;
+    } else if (pre && !helper) kind=1;
+    else if (!pre && !seen) { kind=2; seen=true; }
+    else if (!t) kind=0;
+    else if (/^(?:[{}]$|(?:if|while|for|switch)[ (]|} else|else|continue;$|break;$|goto |do )/.test(t) ||
+        (!pre && legacy && /^(?:return;$|return |__builtin_trap\(\))/.test(t))) kind=3;
+    else if (/^\/[/*]/.test(t)) kind=4;
+    else kind=depth===1 && !open && !close && declaration.test(t) ? 1 : 5;
+    depth=Math.max(0,depth+open-close);
+    if (!depth) helper=false;
+    const brace=kind===3 && ['{','}','} else {','else {'].includes(t);
+    const synth=legacy && kind===5 && /^x\d+\s*=\s*a\d+;$/.test(t);
+    const excluded=pre || kind===1 || kind===4 || !kind || brace || synth;
+    const origin=pre || (legacy ? kind===1 && !/\bvar_/.test(t) : kind===2) ? 1 :
+      !legacy && kind!==4 && kind && !brace ? 2 : 0;
+    const mapped=!legacy && !pre && (kind!==1 || /^uint64\s+x\d+\s*=\s*a[1-8];$/.test(t) ||
+      !/\b(?:local_|var_|call_|self\b|a[1-8]\b)/.test(t));
+    const folded=kind===5 && /^\*\([^)]+\)\(.*\)\s*[-+]=\s*/.test(t);
+    plan[3+2*i]=kind | (origin<<9) | ((excluded?0:kind===2?1:2)<<11) | (mapped?128:0) | (folded?256:0);
+    plan[4+2*i]=lines[i].length-t.length;
+  }
+  return plan;
+}
+
+function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident,autoWasm) {
   const domain='ida_display';
   if (typeof ex.hex_ida_cleanup!=='function' || isRetiredEngine(ex)) return null;
   const n=lines.length, prefix=12+8*n;
@@ -8922,13 +8975,21 @@ function decompileDisplayPlan(ex,post,lines,rawLossFlags,hadUnknown,resident) {
       if (encoded.read!==text.length) return null;
       length=encoded.written;
     }
-    if (ex.hex_ida_cleanup(ptr,size,n,length,24)===n) result=plan.slice();
+    const used=ex.hex_ida_cleanup(ptr,size,n,length,24);
+    if (used===n) result=plan.slice();
+    else if (!autoWasm && used===-1) {
+      // Distinguish an older engine from a rejected source packet. An
+      // empty single line always fits in the first 20 bytes of the lease.
+      plan.fill(0,0,5);
+      if (ex.hex_ida_cleanup(ptr,20,1,0,24)===-1) result=false;
+    }
   } catch (error) {
     // Retire trapped exports before the reset guard can call them again.
     return noteWasmFailure(domain,ex,error);
   } finally {
     if (!resetScratchSafe(ex,domain)) result=null;
   }
+  if (result===false) return previousDisplayPlan(post,lines,rawLossFlags,hadUnknown);
   if (result) recordWasmCall(domain);
   return result;
 }
