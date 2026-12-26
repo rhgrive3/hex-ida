@@ -72,12 +72,12 @@ export function queryOwnerTable(table, requests, strings=false) {
 
 // As with runAutoBatch, only private packet code may run during the
 // lease. Never invoke a provider or expose a view of resident memory.
-export function withOwnerTable(table,bytes,op,call) {
-  const domain='auto_structure.'+op, name='hex_auto_structure';
+export function withOwnerTable(table,bytes,op,call,xref=false) {
+  const domain=xref?'auto_xref.resident':'auto_structure.'+op, name=xref?'hex_auto_xref':'hex_auto_structure';
   if (getEngineMode()==='js') autoWasmRequired(domain,name);
   const {rows,data}=table;
   const offset=rows.byteLength+data.byteLength;
-  if (!Number.isSafeInteger(bytes) || bytes<=0 || rows.length%(op===47 ? 4 : 10) || data.length%6 ||
+  if (!Number.isSafeInteger(bytes) || bytes<=0 || rows.length%(xref || op===47 ? 4 : 10) || (!xref && data.length%6) ||
       offset+bytes>8388608) autoWasmRequired(domain,name);
   try {
     const engine=getHexEngineExports(), module=getHexEngineWasmModule();

@@ -118,6 +118,27 @@ bool tables(U* p,U words,U n,bool indexed=false) {
 // records retain their original multiplicity, even at the same address.
 struct Link { U owner,key,tags,seen,type,kind,bases; };
 static_assert(sizeof(Link)==28);
+void applyLink(U* p,Link& r,U& state,bool duplicate) {
+  auto tag=[](U& state,U id) {
+    const U bit=1u<<(20+id);
+    if (!(state&bit)) state=(state&0x0fe00000u)|bit|((state<<3)&0x001fffffu)|id;
+  };
+  r.seen=1;
+  if (!r.type) {
+    ++p[0];
+    tag(state,1);
+  } else if (r.type<=2) {
+    ++p[1];
+    tag(state,r.type);
+    tag(state,3);
+    r.bases=(r.bases&1)?0:(r.bases&2)?1:(r.bases&4)?2:3;
+  } else if (duplicate) r.seen=0;
+  else {
+    ++p[2];
+    if (r.kind>=1 && r.kind<=3) tag(state,3+r.kind);
+  }
+  r.tags=state;
+}
 bool link(U* p,U words,U n) {
   if (4ull+9ull*n!=words) return false;
   auto* rows=reinterpret_cast<Link*>(p+4);
@@ -129,29 +150,11 @@ bool link(U* p,U words,U n) {
     tags[r.owner]=r.tags;
     seen[r.key]=r.seen;
   }
-  auto tag=[](U& state,U id) {
-    const U bit=1u<<(20+id);
-    if (!(state&bit)) state=(state&0x0fe00000u)|bit|((state<<3)&0x001fffffu)|id;
-  };
   for (U i=0;i<n;++i) {
     auto& r=rows[i];
     U& state=tags[r.owner];
-    r.seen=1;
-    if (!r.type) {
-      ++p[0];
-      tag(state,1);
-    } else if (r.type<=2) {
-      ++p[1];
-      tag(state,r.type);
-      tag(state,3);
-      r.bases=(r.bases&1)?0:(r.bases&2)?1:(r.bases&4)?2:3;
-    } else if (seen[r.key]) r.seen=0;
-    else {
-      ++p[2];
-      seen[r.key]=1;
-      if (r.kind>=1 && r.kind<=3) tag(state,3+r.kind);
-    }
-    r.tags=state;
+    applyLink(p,r,state,seen[r.key]!=0);
+    if (r.type==3) seen[r.key]=1;
   }
   return true;
 }
@@ -415,6 +418,49 @@ bool compactLinks(U* p,U words,U n,U tables) {
   return true;
 }
 
+// REG-XREF-RESIDENT (tests/wasm-auto-links.test.mjs). The range
+// snapshot, tags and table cursors share a private instance. Resolve
+// every site before projecting only admitted events; four output words
+// cannot overtake an unread four-word site, including across gaps.
+bool resolveLinks(U* p,U words,U n,U ranges) {
+  if (!n || n>16384 || !ranges || ranges>196608 || words<5ull*ranges+1) return false;
+  auto* tags=p+4*ranges;
+  auto* cursor=tags+ranges;
+  const U tables=*cursor++;
+  if (tables>65536 || words!=5ull*ranges+1+tables+4+4*n) return false;
+  auto* header=cursor+tables;
+  auto* events=header+4;
+  const auto* keys=reinterpret_cast<const V*>(p);
+  U used=0;
+  for (U i=0;i<n;++i) {
+    const auto* row=events+4*i;
+    const V va=V(row[0])|(V(row[1])<<32);
+    const U type=row[2]&3, payload=row[2]>>2;
+    if (type==3 ? payload>=tables : payload>7) return false;
+    U lo=0,hi=ranges;
+    while (lo<hi) {
+      const U mid=(lo+hi)/2;
+      if (keys[2*mid]<=va) lo=mid+1; else hi=mid;
+    }
+    if (!lo || (keys[2*lo-1] && va>=keys[2*lo-1])) continue;
+    const U owner=lo-1;
+    if (type==3) {
+      if (cursor[payload]>lo) return false;
+      if (cursor[payload]==lo) continue;
+      cursor[payload]=lo;
+    }
+    Link event{owner,0,0,0,type,row[3],type==3?0:payload};
+    applyLink(header,event,tags[owner],false);
+    auto* out=events+4*used++;
+    out[0]=i;
+    out[1]=owner;
+    out[2]=event.tags;
+    out[3]=event.bases;
+  }
+  header[3]=used;
+  return true;
+}
+
 // REG-XREF-EVENTS (tests/wasm-auto-links.test.mjs). The wire supplies
 // four words per hit. Expand backwards into scratch so owner 7's second
 // table reference can be rejected without overwriting its prior tags.
@@ -506,6 +552,7 @@ HexStatus hex_auto_xref(uint32_t* p,uint32_t bytes,uint32_t cmd,uint32_t n,uint3
     case 20: ok=!flags && tables(p,words,n,true); break;
     case 17: ok=symbolNames(p,words,n,flags); break;
     case 18: ok=compactLinks(p,words,n,flags); break;
+    case 22: ok=resolveLinks(p,words,n,flags); break;
     case 21: ok=eventLinks(p,words,n,flags); break;
     case 10: {
       if (bytes<20 || n>bytes-20) break;

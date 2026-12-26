@@ -645,3 +645,47 @@ test('REG-CALL-RESIDENT retains every indexed callee in uncapped graphs beyond t
     assert.equal(extractCallGraphFromProgram(program,symbols,{autoWasm:true}).edgeDst.length,200);
   }
 });
+
+test('REG-XREF-RESIDENT: native ranges retain tag order after a nested provider evicts the table',async()=>{
+  const {autoXref}=await import('../js/analysis/auto-xref-wasm.js');
+  const base=0xf000000000000000n, functions=[{start:base,end:base+4n}];
+  const vtables=Array(16384).fill({firstFnVa:base+4n});
+  vtables[0]={firstFnVa:base};
+  const cxxRtti={byFunction:{_forEachPrimaryDetailed(emit) {
+    assert.equal(autoXref.link({functions,vtables:[{firstFnVa:base}]},null).stats.vtableLinks,1);
+    emit(base,'Game',null,3,false,[],true,['Object']);
+  }}};
+  const count=getWasmCallCount('auto_xref.resident');
+  const result=autoXref.link({functions,vtables,cxxRtti},null);
+  assert.equal(getWasmCallCount('auto_xref.resident')-count,3);
+  assert.equal(result.stats.vtableLinks,1);
+  const entry=result.byFunction['0x'+base.toString(16)];
+  assert.deepEqual(entry.tags,['vtable_member','vtable_ref','cxx_method']);
+  assert.deepEqual(entry.cxxClass.baseClassNames,['Object']);
+});
+
+test('REG-XREF-RESIDENT: gaps, duplicate starts, cross-page table cursors and invalid input',()=>{
+  const ex=getHexEngineExports(), ranges=3, n=4, bytes=4*(5*ranges+2+4+4*n);
+  const ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words=new Uint32Array(ex.memory.buffer,ptr,bytes/4);
+    words.fill(0);
+    new BigUint64Array(ex.memory.buffer,ptr,6).set([2n,4n,6n,8n,6n,9n]);
+    words[15]=1;
+    const run=()=>ex.hex_auto_xref(ptr,bytes,22,n,ranges);
+    const input=()=>words.set([4,0,0,0,6,0,3,2,7,0,3,2,8,0,1|4,0],21);
+    input();
+    assert.equal(run(),0);
+    assert.deepEqual([...words.slice(17,21)],[0,1,1,2]);
+    assert.deepEqual([words[21],words[22],words[25],words[26],words[28]],[1,2,3,2,0]);
+    input();
+    assert.equal(run(),0);
+    assert.deepEqual([...words.slice(17,21)],[0,2,1,1]);
+    assert.notEqual(ex.hex_auto_xref(ptr,bytes-4,22,n,ranges),0);
+    input();
+    words[23]=7;
+    assert.notEqual(run(),0);
+    words[15]=0xffffffff;
+    assert.notEqual(run(),0);
+  } finally {ex.hex_engine_scratch_reset();}
+});

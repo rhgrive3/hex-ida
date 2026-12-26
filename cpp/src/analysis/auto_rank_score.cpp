@@ -618,6 +618,7 @@ struct MemberFacts {
 struct MemberLink { U source,type,name,prop,get,set,reserved; };
 struct MemberMask { U matched,strong,exact; };
 struct MethodFacts { U name,defined,hit; };
+static_assert(sizeof(MethodFacts)==3*sizeof(U));
 struct Strings {
   const U* offsets;
   const char16_t* data;

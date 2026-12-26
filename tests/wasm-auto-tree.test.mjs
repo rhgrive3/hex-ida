@@ -1316,9 +1316,9 @@ test('REG-TREE-RMW: native VA groups keep first order, counts and clamp across s
   assert.equal(calls, 2);
   assert.deepEqual([...result.byFunction.keys()], [last, base, 0n]);
   const reasons = va => result.byFunction.get(va).naming.reasons.join();
-  assert.match(reasons(last), /RMW 131072件・クランプあり/);
-  assert.match(reasons(0n), /RMW 2件・クランプあり/);
-  assert.match(reasons(base), /RMW 2件\)/);
+  assert.match(reasons(last), /RMW 131072 件・クランプあり/);
+  assert.match(reasons(0n), /RMW 2 件・クランプあり/);
+  assert.match(reasons(base), /RMW 2 件）/);
   assert.equal(getWasmCallCount('auto_tree.50') - before, 2);
 });
 

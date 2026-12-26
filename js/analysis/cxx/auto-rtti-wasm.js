@@ -81,7 +81,7 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
   const {n,input,flags}=referenceInputs(opts.functions || [],opts,parse);
   if (tableMap.size>262144) autoWasmRequired('auto_vtable_ranges','range_limit');
   const addresses=BigUint64Array.from(tableMap.keys(),BigInt);
-  const tableClasses=Array.from(tableMap.values());
+  const tableClasses=Array.from(tableMap.values(),group=>Array.isArray(group) ? Array.from(group) : group);
   const names = new Map(Array.from(classes,(c,i) => [c?.className,i]));
   const parents = Array.from(classes,c => (c?.baseClassNames || []).map(name => names.get(name)).filter(i => i!=null));
   const addedByFunction = new Map();
@@ -96,7 +96,8 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
   const v=addresses.length, limit=256*1024;
   const bytes=Math.max(32*n,8*(n+36)+12*v+3*limit);
   const code=new Uint8Array(codeBytes.buffer,codeBytes.byteOffset,codeBytes.length);
-  const hits=[], byFunction=new Map();
+  const byFunction=new Map();
+  let pages=0;
   // REG-VTABLE-RESIDENT. Only native byte requests cross the boundary.
   // A provider or an owner callback must never run during this lease.
   const scannedFunctions=!n ? 0 : requireAutoBatch('auto_vtable_ranges','hex_auto_vtable_refs',bytes,(run,buffer,ptr)=>{
@@ -112,19 +113,21 @@ export function automaticReferences(opts,classes,tableMap,codeBytes,textVa,parse
       data.set(code.subarray(page[3],page[4]));
       const used=run(ptr,bytes,textVa,n,v,0x80000001,code.length);
       if (used<0 || used>limit/4) return null;
-      hits.push(pairs.slice(0,2*used));
+      // Consume the page in place. The private class-ID snapshot has
+      // no provider callbacks and no view survives the next native call.
+      ++pages;
+      for (let i=0;i<2*used;i+=2) {
+        if (pairs[i+1]>=v) return null;
+        const fn=textVa+BigInt(pairs[i]), group=tableClasses[pairs[i+1]];
+        let ids=byFunction.get(fn);
+        if (!ids) byFunction.set(fn,ids=[]);
+        if (Array.isArray(group)) for (let j=0;j<group.length;++j) ids.push(group[j]);
+        else ids.push(group);
+      }
     }
     return page[0];
   });
-  for (const pairs of hits) {
-    recordWasmCall('auto_vtable_refs');
-    for (let i=0;i<pairs.length;i+=2) {
-      const fn=textVa+BigInt(pairs[i]), group=tableClasses[pairs[i+1]];
-      if (!byFunction.has(fn)) byFunction.set(fn,[]);
-      if (Array.isArray(group)) for (const id of group) byFunction.get(fn).push(id);
-      else byFunction.get(fn).push(group);
-    }
-  }
+  for (let i=0;i<pages;++i) recordWasmCall('auto_vtable_refs');
   for (const [fn,ids] of byFunction) owners.add(fn,ids.length,put => {
     for (const id of ids) put(id,0,0);
   });

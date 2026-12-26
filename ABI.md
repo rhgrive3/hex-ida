@@ -412,3 +412,17 @@ fails the report with `AUTO_WASM_REQUIRED`.
   Slot encodings 6 and 7 produce separate table and slot columns (u16 or
   u32) for owner modes 4 and 5. In index window mode (count bit 31), the
   consumed prefix is overwritten with links and its length follows the keys.
+
+### Resident reference events
+
+`hex_auto_xref` command 22 consumes 1–16,384 events in a private instance.
+The final argument is a count of 1–196,608 sorted function ranges. The
+packet holds u64 start/end pairs (exclusive end, zero is open), one u32
+tag state per range, a u32 table count up to 65,536 and one u32 last-owner
+cursor per table. This prefix is followed by four u32 counters (vtable,
+method, constant, emitted) and four words per event (low/high VA, command
+21 type/payload, kind). In place of the input, each admitted event returns
+its zero-based input and owner ordinals, accumulated tags and selected
+base index. Gaps and repeated constant references are omitted. The bridge
+mirrors admitted updates for reentrant table changes. Larger provider
+tables retain the bounded native page lookup and command 21.
