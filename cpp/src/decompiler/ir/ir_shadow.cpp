@@ -165,6 +165,9 @@ inline bool is_pac_terminator(uint8_t subop) {
     case PAC_RETAB:
     case PAC_BRAA:
     case PAC_BRAB:
+    // B5-001 (test_ir_shadow_v2_native): BRABZ X0 terminates just
+    // like BRAAZ. BLRABZ is a call and retains its return edge.
+    case PAC_BRABZ:
     case PAC_BRAAZ:
       return true;
     default:
@@ -239,7 +242,7 @@ void hex_engine_ir_shadow_reset(void) {
 
 namespace hex::decompiler::ir {
 
-HexStatus run_ir_shadow_probe(
+static HexStatus run_shadow_v1(
     hex::Arena& scratch,
     int32_t adopted_tier,
     const uint32_t* words,
@@ -309,7 +312,7 @@ HexStatus run_ir_shadow_probe(
           work_used);
     }
     const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
-    if (!decode_arm64_word(words[i], pc, base_addr, word_count, &insns[i]) ||
+    if (!decode_arm64_for_lifting(words[i], pc, base_addr, word_count, &insns[i]) ||
         insns[i].kind == DEC_INVALID) {
       return record_shadow_result(
           adopted_tier,
@@ -506,14 +509,27 @@ HexStatus run_ir_shadow_probe(
     }
   }
 
-  // v1 ArenaScope has rewound scratch; v2 runs independently with full scratch capacity.
-  run_shadow_v2_isolated(scratch, adopted_tier, words, word_count, base_addr);
   return record_shadow_result(
       adopted_tier,
       HEX_OK,
       HEX_IR_SHADOW_REASON_OK,
       covered_nodes,
       work_used);
+}
+
+HexStatus run_ir_shadow_probe(
+    hex::Arena& scratch,
+    int32_t adopted_tier,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr) {
+  const HexStatus status = run_shadow_v1(scratch, adopted_tier, words, word_count, base_addr);
+  // B5-005 (test_ir_shadow_v2_native): 0xffffffff fails v1 decode.
+  // Keep valid spans in the v2 denominator after v1 releases scratch.
+  if (words && word_count && word_count <= kShadowMaxWords &&
+      base_addr <= UINT64_MAX - 4ULL * word_count)
+    run_shadow_v2_isolated(scratch, adopted_tier, words, word_count, base_addr);
+  return status;
 }
 
 }  // namespace hex::decompiler::ir
