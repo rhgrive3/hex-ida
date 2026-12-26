@@ -739,3 +739,9 @@ test('#10194 ANA-R9-001 implicit enum type covers the full enumerator range', ()
     assert.deepEqual([t.bits, t.pointeeTid], [bits, tid], name);
   }
 });
+
+test('#10194 ANA-R8-004 invalid members cannot silently shrink the surrounding layout', () => {
+  const parsed = parseLocalTypesHeader('struct S { unsigned double x; char c; };');
+  assert.equal(parsed.structs.get('S').layoutState, 'partial');
+  assert.deepEqual(compileParsedHeaderToIr(parsed).structLayouts, []);
+});

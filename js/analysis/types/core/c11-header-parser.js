@@ -3369,6 +3369,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       consume(); // '{'
       const structName = name || `__anon_${tagKind}_${++anonCounter}`;
       const fields = [];
+      let invalidMemberType = false;
       while (pos < tokens.length && peek()?.value !== '}') {
         const fieldAttr = skipAttributes();
         if (peek()?.value === '}') break;
@@ -3383,8 +3384,12 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
 
         const fieldLine = peek()?.line || 0;
+        const beforeSpec = diagnostics.length;
         const baseType = parseTypeSpecifier(depth + 1);
         if (!baseType) {
+          // #10194 ANA-R8-004: rejecting unsigned double must not shift
+          // a following char to offset 0 (tests/c11-spec-constructs.test.mjs).
+          invalidMemberType ||= diagnostics.length > beforeSpec;
           panicRecover();
           continue;
         }
@@ -3484,7 +3489,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
       }
       if (unresolvedMembers) diagnostics.push({line:startTok.line, message:`Unresolved conditional members for ${structName}`});
-      const layoutUnknown = unresolvedPack || unresolvedExtent || unresolvedAlign || unresolvedMembers;
+      const layoutUnknown = invalidMemberType || unresolvedPack || unresolvedExtent || unresolvedAlign || unresolvedMembers;
       const def = {
         kind: tagKind,
         name: structName,
