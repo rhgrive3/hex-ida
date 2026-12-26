@@ -7782,9 +7782,14 @@ function tryDecompileCleanup(ex, domain, method, reason) {
 // Regression: tests/decompiler/wasm-first-migration.test.mjs.
 export function scopedArm64CxxEvidence(cxx, addr) {
   if (!cxx || typeof cxx !== 'object') return null;
+  // PR #10186 review 5057985915. Stored evidence for another function
+  // must not bind this one, even if the receiver uses the 'x1' shorthand.
+  // Per-call class and register hints (migration rounds 1–5) have no
+  // stored identity. A projected receiver record must carry its scope.
+  if ('functionAddress' in cxx && parseAddressBigIntForUserCtx(cxx.functionAddress) !== addr) return null;
   const rec = cxx.receiver;
   if (rec && typeof rec === 'object') {
-    if ((rec.functionAddress != null && parseAddressBigIntForUserCtx(rec.functionAddress) !== addr)
+    if (parseAddressBigIntForUserCtx(rec.functionAddress) !== addr
         || (rec.receiverRole != null && rec.receiverRole !== 'this')
         || (rec.completeness != null && rec.completeness !== 'complete') || rec.uncertainty) return null;
     const index = rec.abiBinding?.argumentIndex;
@@ -8069,7 +8074,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           // is valid for LDR W0. Send absence through to the native matcher
           // just like cxxEvidence (wasm-first-migration.test.mjs).
           const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
-          const fsize = Number(f.size ?? f.bytes ?? (arm64 ? 0 : 8));
+          const fsize = arm64 ? (f.size ?? f.bytes ?? 0) : Number(f.size ?? f.bytes ?? 8) >>> 0;
           if (!Number.isSafeInteger(fsize) || fsize < 0 || fsize > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);
@@ -8146,7 +8151,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
             continue;
           }
           const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
-          const size = arm64 ? Number(f.size ?? f.bytes ?? 0) : 8;
+          // PR #10186 review 5057985909. Coercion could turn true into
+          // a one-byte layout. Require the same integer as notes.structs.
+          const size = arm64 ? (f.size ?? f.bytes ?? 0) : 8;
           if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);

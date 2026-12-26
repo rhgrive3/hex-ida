@@ -768,6 +768,17 @@ test('#10090 ARM64 rejects stale receiver identity and keeps explicit names and 
   const plain = run();
   assert.match(run(evidence), /return \(int32_t\)this->hp;/);
   assert.equal(run(), plain);
+  // PR #10186 review 5057985915. A stored binding needs an address.
+  // Even a shorthand x1 hint must respect its enclosing function scope.
+  assert.equal(run({ ...evidence, receiver: { abiBinding: receiver.abiBinding } }), plain);
+  for (const binding of [undefined, 'x1', receiver]) {
+    assert.equal(run({ ...evidence, receiver: binding, functionAddress: opts.addr + 4n }), plain);
+  }
+  assert.equal(run({ ...evidence, receiver: 'x1', functionAddress: opts.addr }), run(evidence));
+  for (const size of ['4', true, -1, 4.5, 0x100000000]) {
+    const invalid = run({ ...evidence, fields: [{ ...evidence.fields[0], size }] });
+    assert.doesNotMatch(invalid, /->hp\b/);
+  }
   for (const change of [
     { functionAddress: opts.addr + 4n }, { completeness: 'partial' }, { uncertainty: true },
     { abiBinding: { register: 'x1', argumentIndex: 0 } },
@@ -800,6 +811,9 @@ test('#10186 NoteStore member types keep omitted sizes distinct from explicit la
   const typed = load(0xb9401000, { type: 'int32_t' });
   assert.match(typed, /^    return \(int32_t\)a1->hp;$/m);
   assert.equal(load(0xb9401000, { type: 'int32_t', size: 4 }), typed);
+  for (const bytes of ['4', true]) {
+    assert.doesNotMatch(load(0xb9401000, { type: 'int32_t', bytes }), /->hp\b/);
+  }
   assert.match(load(0xb9401000, { type: 'int32_t', size: 8 }), /\/\* at a1->hp \*\//);
   assert.match(load(0xf9400800, { size: 8 }), /^    return \(\(uint64_t\*\)a1\)\[2\] \/\* at a1->hp \*\/;$/m);
 });
