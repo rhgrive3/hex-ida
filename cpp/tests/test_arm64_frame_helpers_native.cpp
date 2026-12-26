@@ -185,6 +185,16 @@ void test_arena_rollback_guard() {
 
 int main() {
   std::printf("Running test_arm64_frame_helpers_native...\n");
+  // IR-R1-D5-001: ADD and SUB from arbitrary Xn replace the frame base.
+  for (unsigned op = 0u; op < 2u; ++op)
+    for (unsigned sh = 0u; sh < 2u; ++sh) {
+      const uint32_t w = 0x9100401Fu | (op << 30u) | (sh << 22u);
+      assert(is_dynamic_sp_mutation(w));                      // X0 +/- 16
+      assert(!is_dynamic_sp_mutation(w | (31u << 5u)));       // static adjustment
+      assert(!is_dynamic_sp_mutation(w | (1u << 29u)));       // CMP/CMN
+      assert(!is_dynamic_sp_mutation(w & ~31u));              // Rd != SP
+    }
+  assert(!is_dynamic_sp_mutation(0x910003bfu));               // MOV SP,X29
   test_stp_ldp_fp_lr();
   test_bl_adrp_blr();
   test_symbol_validation_and_stack_slot_formatting();
