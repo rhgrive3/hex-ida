@@ -164,15 +164,21 @@ export async function buildRecognitionState({
   const indexed = autoWasm && sym instanceof SymbolIndex &&
     ['functionWindowBound','_functionEnd','_containmentBound','functionAnalysisWindow','functionEvidence']
       .every(key => sym[key] === SymbolIndex.prototype[key]);
+  // REG-WINDOW-COLUMNS (wasm-auto-recognition.test.mjs). Built-in
+  // ownership and provenance use the same canonical decimal key. Only
+  // read the first class and count here, never copy a shared IMP list.
+  const ownersByKey = indexed && fields instanceof FieldIndex &&
+    fields.ownersOf === FieldIndex.prototype.ownersOf ? fields.methodOwner : null;
+  const keys = ownersByKey?.size ? [] : null;
   let windows;
   for (let i = 0; i < count; i++) {
     if (!isCurrent()) return null;
-    if (indexed && !(i & 8191)) windows = symbolWindowEnds(sym,i,Math.min(8192,count-i));
+    if (indexed && !(i & 8191)) windows = symbolWindowEnds(sym,i,Math.min(8192,count-i),keys);
     const address = sym.funcs[i], name = sym.nameAt?.(address) || null;
     const windowEnd = indexed ? windows[i & 8191] : (sym.functionWindowBound === SymbolIndex.prototype.functionWindowBound
       ? sym.functionWindowBound(address,i) : sym.functionWindowBound?.(address)) || null;
-    const owners = autoWasm ? fields?.ownersOf?.(address) : null;
-    const owner = owners ? owners[0] : fields?.ownerOf?.(address) || null;
+    const owners = ownersByKey ? keys && ownersByKey.get(keys[i & 8191]) : autoWasm ? fields?.ownersOf?.(address) : null;
+    const owner = ownersByKey || owners ? owners?.[0] : fields?.ownerOf?.(address) || null;
     if (autoWasm) {
       const className = owner?.className;
       functions[i] = { address, name, windowEnd, ownerCount:className ? owners?.length ?? 1 : 0,

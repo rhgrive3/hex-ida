@@ -4,9 +4,27 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { buildCorpusManifest } from '../../../tools/validation/phase7/corpus-manifest.mjs';
+import { collectPhase7Metrics } from '../../../tools/validation/phase7/metrics.mjs';
 import { validateEvidence, verifyPhase7 } from '../../../tools/validation/phase7/verify.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const PROFILE = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/validation/phase7/profile.json'), 'utf8'));
+
+let cachedVerifierInputsPromise = null;
+function sharedVerifierInputs() {
+  if (!cachedVerifierInputsPromise) {
+    cachedVerifierInputsPromise = (async () => {
+      const regenerated = buildCorpusManifest();
+      const metrics = await collectPhase7Metrics({
+        manifestLanes: regenerated.architectureLanes.mandatory,
+        repetitions: PROFILE.performance.repetitions,
+      });
+      return { regenerated, metrics };
+    })();
+  }
+  return cachedVerifierInputsPromise;
+}
 
 /**
  * Verifier self-tests.
@@ -24,7 +42,7 @@ test('evidence that fails its own schema is rejected', () => {
 });
 
 test('an expected-SHA mismatch is blocking', async () => {
-  const report = await verifyPhase7({ shadow: true, expectedSha: '0'.repeat(40) });
+  const report = await verifyPhase7({ ...(await sharedVerifierInputs()), shadow: true, expectedSha: '0'.repeat(40) });
   assert.ok(report.failures.some((failure) => failure.category === 'identity'),
     'the verifier must refuse to attest a head it was not asked to verify');
 });
@@ -34,7 +52,7 @@ test('dirty source fails closed', async () => {
   const marker = path.join(ROOT, 'js/analysis/.dirty-tree-probe.js');
   fs.writeFileSync(marker, 'export const probe = true;\n');
   try {
-    const report = await verifyPhase7({ shadow: false });
+    const report = await verifyPhase7({ ...(await sharedVerifierInputs()), shadow: false });
     assert.equal(report.product.workingTreeClean, false);
     assert.ok(report.product.dirtyPaths.some((entry) => entry.includes('.dirty-tree-probe.js')),
       'the verifier must name the dirt it found, not just report a boolean');
@@ -54,7 +72,7 @@ test('the deployment stamp is excluded, and only it', async () => {
   const original = fs.readFileSync(stamp, 'utf8');
   fs.writeFileSync(stamp, `${original}// touched by the exclusion test\n`);
   try {
-    const report = await verifyPhase7({ shadow: true });
+    const report = await verifyPhase7({ ...(await sharedVerifierInputs()), shadow: true });
     assert.ok(!report.product.dirtyPaths.some((entry) => entry.includes('deployment-identity.generated.js')),
       'a rewritten deployment stamp must not be treated as source dirt');
   } finally {
@@ -66,7 +84,7 @@ test('the deployment stamp is excluded, and only it', async () => {
   const sibling = path.join(ROOT, 'js/userscript/.exclusion-probe.js');
   fs.writeFileSync(sibling, 'export const probe = true;\n');
   try {
-    const report = await verifyPhase7({ shadow: true });
+    const report = await verifyPhase7({ ...(await sharedVerifierInputs()), shadow: true });
     assert.ok(report.product.dirtyPaths.some((entry) => entry.includes('.exclusion-probe.js')),
       'the exclusion must not extend to the stamp\'s directory');
   } finally {
@@ -95,7 +113,7 @@ test('a verdict is never READY while a required checkpoint is missing', async ()
   trimmed.checkpoints = trimmed.checkpoints.filter((checkpoint) => checkpoint.id !== 'P7-6');
   fs.writeFileSync(ledgerPath, `${JSON.stringify(trimmed, null, 2)}\n`);
   try {
-    const report = await verifyPhase7({ shadow: true });
+    const report = await verifyPhase7({ ...(await sharedVerifierInputs()), shadow: true });
     assert.notEqual(report.verdict, 'READY');
     assert.ok(report.failures.some((failure) => failure.category === 'integration'));
   } finally {

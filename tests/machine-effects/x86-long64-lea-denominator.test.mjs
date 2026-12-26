@@ -89,27 +89,39 @@ try {
     for (let index = 0; index < batch.length; index++) {
       const item = batch[index];
       const decodedItem = decoded[index];
-      assert.equal(decodedItem.length, item.bytes.length, `LEA did not consume its encoding: ${item.id}`);
-      assert.equal(decodedItem.instructionFamily, 'lea', `wrong family: ${item.id}`);
+      if (decodedItem.length !== item.bytes.length) assert.equal(decodedItem.length, item.bytes.length, `LEA did not consume its encoding: ${item.id}`);
+      if (decodedItem.instructionFamily !== 'lea') assert.equal(decodedItem.instructionFamily, 'lea', `wrong family: ${item.id}`);
       const instruction = createX86DecodedInstruction({ ...decodedItem, instructionId:`x86-lea:${item.id}` });
       const effects = liftX86MachineEffects(instruction);
-      assert.ok(effects, `LEA escaped effect ownership: ${item.id}`);
-      assert.equal(effects.completeness, 'exact', `LEA became partial: ${item.id}:${effects.partialReason}`);
-      assert.equal(effects.metadata.operation, 'lea');
-      assert.equal(effects.metadata.semanticMemoryAccess, false);
-      const source = instruction.detail.operands.find((operand) => operand.type === 'memory');
+      if (!effects) assert.ok(effects, `LEA escaped effect ownership: ${item.id}`);
+      if (effects.completeness !== 'exact') assert.equal(effects.completeness, 'exact', `LEA became partial: ${item.id}:${effects.partialReason}`);
+      if (effects.metadata.operation !== 'lea') assert.equal(effects.metadata.operation, 'lea');
+      if (effects.metadata.semanticMemoryAccess !== false) assert.equal(effects.metadata.semanticMemoryAccess, false);
+      const operands = instruction.detail.operands;
+      let source = null;
+      for (let oi = 0; oi < operands.length; oi += 1) {
+        if (operands[oi].type === 'memory') { source = operands[oi]; break; }
+      }
       const expected = independentLeaAddress(item.bytes, decodedItem.address);
-      assert.ok(source, `LEA memory source missing: ${item.id}`);
-      assert.deepEqual(
-        { base:source.memory.base?.id ?? null, index:source.memory.index?.id ?? null, scale:source.memory.scale, displacement:source.memory.displacement, addressSizeBits:instruction.detail.addressSizeBits },
-        { base:expected.base, index:expected.index, scale:expected.scale, displacement:expected.displacement, addressSizeBits:expected.addressSizeBits },
-        `LEA structured address drift: ${item.id}`,
-      );
-      assert.equal(
-        evaluateMaterializedAddress(materializeX86Address, instruction, source, REGISTER_VALUES),
-        expected.value,
-        `LEA effective address drift: ${item.id}`,
-      );
+      if (!source) assert.ok(source, `LEA memory source missing: ${item.id}`);
+      const mem = source.memory;
+      const actualBase = mem.base?.id ?? null;
+      const actualIndex = mem.index?.id ?? null;
+      if (actualBase !== expected.base
+        || actualIndex !== expected.index
+        || mem.scale !== expected.scale
+        || mem.displacement !== expected.displacement
+        || instruction.detail.addressSizeBits !== expected.addressSizeBits) {
+        assert.deepEqual(
+          { base:actualBase, index:actualIndex, scale:mem.scale, displacement:mem.displacement, addressSizeBits:instruction.detail.addressSizeBits },
+          { base:expected.base, index:expected.index, scale:expected.scale, displacement:expected.displacement, addressSizeBits:expected.addressSizeBits },
+          `LEA structured address drift: ${item.id}`,
+        );
+      }
+      const effectiveAddress = evaluateMaterializedAddress(materializeX86Address, instruction, source, REGISTER_VALUES);
+      if (effectiveAddress !== expected.value) {
+        assert.equal(effectiveAddress, expected.value, `LEA effective address drift: ${item.id}`);
+      }
       count++;
     }
   }

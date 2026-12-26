@@ -181,6 +181,7 @@ struct CallPrototype {
   bool caller_inferred = false;
   bool callee_inferred = false;  // Scalar register use observed in the target body.
   bool library_proto = false;  // Resolved by the known library signature table.
+  bool name_only = false;      // User label matched the table without a declaration.
 };
 
 struct AbiPiece {

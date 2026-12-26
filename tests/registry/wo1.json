@@ -1024,13 +1024,7 @@
     {
       "path": "tests/decompiler/arm64-signature-recovery.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "#10090 (baseline 39f0a3eaa): Tail-call return inference loses memcmp's result in an optimized AArch64 ELF. The JS strlen parameter also differs from the expected void pointer.",
-        "owner": "WO-1",
-        "expires": "2026-12-26",
-        "firstError": "func_tail_passthru returns void instead of a value (case 1), tail_strlen emits const char * (case 3)"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/audit-brace-balance.test.mjs",
@@ -1532,13 +1526,7 @@
     {
       "path": "tests/decompiler/wasm-first-migration.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "#10090 (baseline 39f0a3eaa): The WASM-first renderer loses C++ receiver and field evidence in the overlay. Preserve the receiver register and field types.",
-        "owner": "WO-1",
-        "expires": "2026-12-26",
-        "firstError": "Rounds 1, 2, 3, 5: expected this->hp and receiver alias rewrites"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/wasm-user-overlay.test.mjs",

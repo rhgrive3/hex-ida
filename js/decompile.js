@@ -11,6 +11,7 @@ import {
   getEngineMode,
   isWasmEngineAvailable,
   recordFallback,
+  scopedArm64CxxEvidence,
   wasmDiscoveryDecisions,
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
@@ -563,6 +564,9 @@ function tryWasmDecompile(model, opts) {
     recordFallback('decompile:missing_arm64_words');
     return { result: null, fallbackReason: 'missing_arm64_words' };
   }
+  if (opts?.cxxEvidence && !scopedArm64CxxEvidence(opts.cxxEvidence, baseAddr)) {
+    opts = { ...opts, cxxEvidence: null };
+  }
   const overlay = nativeOverlayOptions(opts,baseAddr);
   const overlayActive = hasOverlayWork(overlay);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
@@ -696,7 +700,7 @@ function tryWasmDecompile(model, opts) {
   if (overlayActive && !wasmRes.userContextApplied) {
     if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
     return {
-      result: applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName }),
+      result: applyWasmUserOverlay(baseOut, { ...opts, arch, addr: baseAddr, name: funcName }),
       fallbackReason: null,
     };
   }

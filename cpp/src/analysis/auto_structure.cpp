@@ -916,9 +916,28 @@ struct Window {
 };
 static_assert(sizeof(Window) == 64);
 bool symbolBounds(U* p, U words, U n, U m, U mode) {
-  if (!n || n>8192 || m>65536 || mode>2 || (mode!=2 && m) || words!=16*n+6*m) return false;
-  auto* windows=reinterpret_cast<Window*>(p);
-  const auto* regions=reinterpret_cast<const Band*>(windows+n);
+  if (!n || n>8192 || m>65536 || mode>3 || (mode<2 && m)) return false;
+  const auto* windows=reinterpret_cast<const Window*>(p);
+  // REG-WINDOW-COLUMNS (wasm-auto-recognition.test.mjs). Mode 3 takes
+  // a prefix of explicit ends (including zeroes), not one Window per
+  // start. Only rows with a topology cap or loader evidence have extras.
+  // The trailing successor belongs to the last run, even across pages.
+  struct Extra { U row, flags; V cap, lo, hi; };
+  static_assert(sizeof(Extra)==32);
+  const bool columns=mode==3;
+  const U padding=columns ? 2*((n+63)/64) : 0;
+  if (columns ? words<4+2*n+6*m+padding : words!=16*n+6*m) return false;
+  const U declared=columns ? p[0] : 0, trailing=columns ? p[1] : 0;
+  const V next=columns ? reinterpret_cast<V*>(p)[1] : 0;
+  if (declared>n || trailing>1 || (!trailing && next)) return false;
+  const U span=4+2*(n+declared)+6*m+padding;
+  if (columns && (span>words || (words-span)%8 || words-span>8*n)) return false;
+  const U extras=columns ? (words-span)/8 : 0;
+  const auto* starts=reinterpret_cast<const V*>(p)+2;
+  const auto* ends=starts+n;
+  const auto* extra=reinterpret_cast<const Extra*>(ends+declared);
+  const auto* regions=reinterpret_cast<const Band*>(p+words-padding-6*m);
+  U cursor=0;
   U nextBand=0;
   V successor=0;
   // REG-SYMBOL-EXCLUSIVE (wasm-auto-recognition.test.mjs). A 16-byte
@@ -934,21 +953,43 @@ bool symbolBounds(U* p, U words, U n, U m, U mode) {
   const auto invalid=[mode](const Window& w) {
     return w.flags>4095 || (mode==2 && (w.regionEnd || (w.flags&(Regions|Inside|Same))));
   };
+  const auto startAt=[&](U i) { return columns ? starts[i] : windows[i].start; };
   for (U i = 0; i < n; ++i) {
     // REG-WINDOW-RUN (wasm-auto-recognition.test.mjs). All starts
     // in [4,4,12] at VA 4 use the second descriptor, just like floor().
     const U first=i;
-    while (i+1<n && windows[i+1].start==windows[i].start) {
-      if (invalid(windows[i])) return false;
+    while (i+1<n && startAt(i+1)==startAt(i)) {
+      if (!columns && invalid(windows[i])) return false;
       ++i;
     }
-    auto& w = windows[i];
-    if (invalid(w)) return false;
+    Window w{};
+    if (columns) {
+      w.start=starts[i];
+      w.next=i+1<n ? starts[i+1] : next;
+      if (i+1<n || trailing) w.flags|=Next;
+      if (i<declared) { w.flags|=Table; w.declared=ends[i]; }
+      // A stale Inside flag or an out-of-order extra cannot establish
+      // region membership. Ignore earlier metadata on repeated 4,4,16.
+      while (cursor<extras && extra[cursor].row<=i) {
+        const auto& e=extra[cursor++];
+        if ((cursor>1 && extra[cursor-2].row>=e.row) ||
+            (e.flags & ~U(Split|Loader|Init|Fini|Section|WindowAddresses|Limit))) return false;
+        if (e.row==i) {
+          w.flags|=e.flags;
+          w.cap=e.cap;
+          w.loaderStart=e.lo;
+          w.loaderEnd=e.hi;
+        }
+      }
+    } else {
+      w=windows[i];
+      if (invalid(w)) return false;
+    }
     U f = w.flags;
     // REG-WINDOW-REGIONS (wasm-auto-recognition.test.mjs). At 4 in
     // [4,40), the next start 8 belongs to nested [8,16). Compare band
     // identities, not just containment, so the bound stays 40.
-    if (mode==2 && m) {
+    if (mode>=2 && m) {
       const U band=first && successor==w.start ? nextBand : bandAt(regions,m,w.start);
       successor=w.next;
       nextBand=bandAt(regions,m,successor);
@@ -984,7 +1025,7 @@ bool symbolBounds(U* p, U words, U n, U m, U mode) {
     }
   }
   if (mode) for (U j=0;j<(n+31)/32;++j) p[2*n+j]=high[j];
-  return true;
+  return cursor==extras;
 }
 
 // REG-INPUT-SECTIONS (wasm-auto-summary.test.mjs). A ".rodata.*" suffix
@@ -1242,7 +1283,73 @@ bool addressRuns(U* p,U words,U n,U carry,U last) {
   return true;
 }
 
+// REG-ADDRESS-DISTINCT (wasm-auto-structure.test.mjs). 847541 calls to
+// 52145 targets fit in one lease if we sort just the distinct targets.
+// The original key column becomes row IDs followed by the stable order.
+// After the caller snapshots that order, mode 8 expands the sorted keys.
+bool distinctAddresses(U* p,U words,U n,U mode) {
+  constexpr U cap=65536, slots=2*cap;
+  if (n<cap || words!=2ull+2ull*n+5*cap) return false;
+  U* rows=p+2;
+  U* order=rows+n;
+  auto* keys=reinterpret_cast<V*>(order+n);
+  U* ends=order+n+2*cap;
+  U* ids=ends+cap;
+  if (mode==8) {
+    const U count=p[0];
+    if (!count || count>cap) return false;
+    auto* dst=reinterpret_cast<V*>(rows);
+    U at=0;
+    for (U i=0;i<count;++i) {
+      const U id=ids[i];
+      if (id>=count || ends[id]<=at || ends[id]>n) return false;
+      const V key=keys[id];
+      ids[i]=ends[id];
+      while (at<ids[i]) dst[at++]=key;
+    }
+    return at==n;
+  }
+  // Zero distinct count requests the bounded radix/merge path. Limit
+  // probe work even for deliberately colliding address patterns.
+  p[0]=0;
+  __builtin_memset(ids,0,slots*4);
+  U count=0;
+  for (U i=0;i<n;++i) {
+    V key;
+    __builtin_memcpy(&key,rows+2*i,8);
+    const U hash=(U(key)^U(key>>32))*2654435761u;
+    U pos=hash>>15;
+    for (U probes=0;;++probes) {
+      if (!ids[pos]) {
+        if (count==cap) return true;
+        keys[count]=key;
+        ends[count]=0;
+        ids[pos]=++count;
+        break;
+      }
+      if (keys[ids[pos]-1]==key) break;
+      if (probes==63) return true;
+      pos=(pos+1)&(slots-1);
+    }
+    rows[i]=ids[pos]-1;
+    ++ends[rows[i]];
+  }
+  for (U i=0;i<count;++i) ids[i]=i;
+  sort(ids,ids+cap,count,[&](U a,U b){return keys[a]<keys[b];});
+  U at=0;
+  for (U i=0;i<count;++i) {
+    U& slot=ends[ids[i]];
+    const U length=slot;
+    slot=at;
+    at+=length;
+  }
+  for (U i=0;i<n;++i) order[ends[rows[i]]++]=i;
+  p[0]=count;
+  return true;
+}
+
 bool addressOrder(U* p,U words,U n,U split,U flags) {
+  if (flags==7 || flags==8) return !split && distinctAddresses(p,words,n,flags);
   if (flags==6) return mergeAddressColumns(p,words,n,split);
   if (flags>=3 && flags<=5) return addressPermutation(p,words,n,split,flags);
   if (!n || words!=2ull+8ull*n || (flags ? split>1 : split>=n) || flags>2) return false;
@@ -1557,7 +1664,7 @@ bool countKinds(U* p,U words,U n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_structure")
 int32_t hex_auto_structure(U* ptr, U bytes, U op, U n, U m, U flags) {
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || op==45 || (op==28 && flags>=3 && flags<=6) ? 8u:4u) * 1024 * 1024) return -1;
+  if (!ptr || (addr & 7) || !bytes || (bytes & 3) || bytes > (op==15 || op==20 || op==21 || op==25 || op==39 || op==41 || op==42 || op==45 || (op==28 && flags>=3 && flags<=8) ? 8u:4u) * 1024 * 1024) return -1;
 #if defined(HEX_UNIFIED_WASM)
   const auto* a = hex::runtime::shared_scratch_arena();
   const auto base = reinterpret_cast<uintptr_t>(a->base());

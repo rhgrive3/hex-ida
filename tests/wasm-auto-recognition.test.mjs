@@ -410,3 +410,83 @@ test('REG-WINDOW-REGIONS: reject stale region flags and incomplete or oversized 
     ex.hex_engine_scratch_reset();
   }
 });
+
+test('REG-WINDOW-COLUMNS: sparse bounds share the rightmost row, reject bad offsets and stale flags',()=>{
+  const ex=getHexEngineExports({_engine:'wasm'});
+  try {
+    const p=ex.hex_engine_scratch_alloc(96);
+    const data=new BigUint64Array(ex.memory.buffer,p,12), words=new Uint32Array(ex.memory.buffer,p,24);
+    // Two explicit ends, a trailing successor, three starts, a sparse cap
+    // on the second 4 and one carry word. The first 4 must also end at 9.
+    const run=(row,flags,bytes=96)=>{
+      data.set([2n+(1n<<32n),24n,4n,4n,16n,6n,12n,0n,9n,0n,0n,0n]);
+      words[14]=row;
+      words[15]=flags;
+      return ex.hex_auto_structure(p,bytes,26,3,0,3);
+    };
+    assert.notEqual(run(3,64),0);
+    assert.notEqual(run(1,4),0);
+    assert.notEqual(run(1,64,92),0);
+    assert.equal(run(1,64),0);
+    assert.deepEqual([...data.subarray(0,3)],[9n,9n,24n]);
+    assert.equal(words[6],0);
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+});
+
+test('REG-WINDOW-COLUMNS: built-in lookup snapshots shared IMP counts without copying lists and honors providers',async()=>{
+  const {buildRecognitionState}=await import('../js/app.js');
+  const {FieldIndex}=await import('../js/fields.js');
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const fields=new FieldIndex(null);
+  const owner={className:'Hero'}, shared=[owner,{className:'Other'}];
+  let copies=0;
+  shared.slice=function(){++copies;return Array.from(this);};
+  fields.methodOwner.set('4',shared);
+  fields.methodOwner.set('16',[owner]);
+  const sym=new SymbolIndex({funcs:[4n,16n,32n],addrs:[4n,4n],names:['first','last']});
+  sym.rename(16n,'renamed');
+  sym._functionProvenanceOverrides=new Map([['16',{loaderEntryContracts:['DT_INIT'],
+    analysisWindow:{kind:'elf-loader-entry-section',start:16n,end:18n}}]]);
+  const options={sym,fields,knowledgeLimit:0,autoWasm:true};
+  const result=await buildRecognitionState(options);
+  assert.equal(copies,0);
+  owner.className='Changed';
+  const byAddress=new Map(result.records.map(r=>[r.address,r]));
+  assert.equal(byAddress.get(4n).fingerprint.objc.class,null);
+  assert.equal(byAddress.get(4n).name,'last');
+  assert.equal(byAddress.get(16n).fingerprint.objc.class,'Hero');
+  assert.equal(byAddress.get(16n).fingerprint.size,2);
+  assert.equal(byAddress.get(16n).name,'renamed');
+  sym.functionProvenance=new Map();
+  sym.exact=a=>({name:'custom'+a});
+  fields.ownersOf=a=>[{className:'Owner'+a}];
+  const custom=await buildRecognitionState(options);
+  assert.deepEqual(custom.records.map(r=>[r.name,r.fingerprint.objc.class,r.fingerprint.size]),
+    [['custom4','Owner4',12],['custom16','Owner16',16],['custom32','Owner32',0]]);
+});
+
+test('REG-WINDOW-COLUMNS: a delayed fingerprint retains its original owner even if provider metadata changes',async()=>{
+  const {recognizeSymbols}=await import('../js/recognition/classifier.js');
+  const objc={class:'Original'};
+  const [r]=recognizeSymbols([{address:4n,name:'Example',windowEnd:20n,ownerCount:1,objc}],()=>true);
+  objc.class='Edited';
+  r.name='renamed';
+  r.address=48n;
+  assert.deepEqual(r.fingerprint,fingerprintFunction({address:4n,name:'Example',size:16,objc:{class:'Original'}}));
+});
+
+test('REG-WINDOW-COLUMNS: the rightmost duplicate owns the table bit and sparse overrides can mask a loader',async()=>{
+  const {SymbolIndex}=await import('../js/symbols.js');
+  const {symbolWindowEnds}=await import('../js/analysis/auto-structure-wasm.js');
+  const loader={loaderEntryContracts:['DT_FINI'],
+    analysisWindow:{kind:'elf-loader-entry-section',start:8n,end:13n}};
+  const sym=new SymbolIndex({funcs:[4n,8n,8n],funcEnds:BigUint64Array.of(0n,0n),
+    regions:[{exec:true,vmAddr:4n,size:20n}],functionProvenance:[null,null,loader]});
+  assert.deepEqual([...symbolWindowEnds(sym,0,2)],[8n,13n]);
+  sym._functionProvenanceOverrides=new Map([['8',null]]);
+  assert.deepEqual([...symbolWindowEnds(sym,0,2)],[8n,24n]);
+  assert.deepEqual([...symbolWindowEnds(sym,2,1)],[24n]);
+  assert.throws(()=>symbolWindowEnds(sym,2,2),{code:'AUTO_WASM_REQUIRED'});
+});

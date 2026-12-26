@@ -220,12 +220,14 @@ static DisplayCcmpCset match_display_ccmp_cset(const IrInst* insts, uint32_t cou
   return p;
 }
 
+}  // namespace
+
 // REG-IR-LIBC-PROTOTYPES (test_known_c_library_declarations): malloc's
 // X0 can be used as either a pointer or an integer. The C declaration is
 // void *malloc(size_t) in both cases. A symbol spelling alone, a user
 // prototype or caller-inferred arity cannot establish this contract.
-static const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
-                                        uint32_t argc, const CType& result) {
+const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
+                                  uint32_t argc, const CType& result) {
   using Class = hex::abi::AbiClass;
   using Return = hex::decomp::ir::CallReturnKind;
   if (!site.library_proto || !site.has_arg_proto() || !site.ret_declared ||
@@ -281,6 +283,8 @@ static const CFuncSig* library_signature(const SsaCallSite& site, hex::StringVie
   }
   return nullptr;
 }
+
+namespace {
 
 static inline CType ctype_from_ir_inst(const IrInst& ins) {
   const bool is_q128 = (ins.width == 128u || ins.vec_subview == VEC_SUB_Q || ins.mem_bytes == 16u);
@@ -1682,7 +1686,8 @@ struct LoweringCtx {
       if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && pa.field_offset >= 0LL) {
         if (pa.field_offset > 0xffffffffLL) return original_byte_lvalue();
         const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
-        const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
+        const StructFieldEntry* field = nullptr;
+        const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32, &field);
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
         if (!fname && base && types && !til_view.is_empty() && is_struct_ptr_type(base->type)) {
           const IrType bt = types->type_of(pa.base_val);
@@ -1692,6 +1697,27 @@ struct LoweringCtx {
           }
         }
         if (fname && fname[0] != '\0') {
+          // #10090: an int32_t field can label the address of LDR X0,
+          // but an access via ->hp would drop the upper word. Keep the
+          // original byte address and width. Annotate only the displayed
+          // identifier, never evaluate the base twice. See migration round 1.
+          if (field && !user_field_matches_access(parse_c_type(field->field_type, field->type_len),
+                                                  field->size_bytes, mem_bytes, is_fp)) {
+            CExpr* raw = original_byte_lvalue();
+            const auto* named = name_table ? name_table->find_var_by_inst(pa.base_val) : nullptr;
+            if (display_abi_gaps && raw && base && base->kind == CEXPR_VAR && named &&
+                named->final_name_len < kIrNameCap && field->field_len < kIrNameCap &&
+                base->text == hex::StringView(named->final_name, named->final_name_len)) {
+              char label[2u * kIrNameCap + 2u];
+              uint32_t n = 0u;
+              for (size_t i = 0u; i < base->text.size(); ++i) label[n++] = base->text[i];
+              label[n++] = '-';
+              label[n++] = '>';
+              for (uint32_t i = 0u; i < field->field_len; ++i) label[n++] = field->field_name[i];
+              raw->text = builder->clone_str(hex::StringView(label, n));
+            }
+            return raw;
+          }
           CExpr* field_base = strip_const_ptr_for_store(base);
           return builder->make_field(field_base, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      true, elem_ty, pc, blk);
@@ -1733,7 +1759,11 @@ struct LoweringCtx {
       if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         if (pa.field_offset < 0LL || pa.field_offset > 0xffffffffLL) return original_byte_lvalue();
         const uint32_t off32 = static_cast<uint32_t>(pa.field_offset);
-        const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
+        const StructFieldEntry* field = nullptr;
+        const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32, &field);
+        if (field && !user_field_matches_access(parse_c_type(field->field_type, field->type_len),
+                                               field->size_bytes, mem_bytes, is_fp))
+          return original_byte_lvalue();
         CExpr* base = nullptr;
         uint32_t til_stride = 0u;
         if (!fname && types && !til_view.is_empty() && pa.scale > 0u) {
@@ -3750,6 +3780,12 @@ struct LoweringCtx {
       if (site && !fail_closed_unproto_decl) {
         if (const auto* sig = library_signature(*site, direct_callee, argc, direct_ret)) {
           call_e->call_sig = sig;
+          // #10090, test_import_tail_returns: b memcmp@plt forwards int32_t
+          // directly. A tail branch has no local unsigned GP use that would
+          // justify converting the library result to uint32_t and back.
+          if (ins.op == OP_TAILCALL && !(user_ctx && user_ctx->has_ret_type()) &&
+              self_ret_type.kind == sig->ret_type.kind && self_ret_type.ptr_depth == sig->ret_type.ptr_depth &&
+              self_ret_type.width_bits == sig->ret_type.width_bits) call_e->type = sig->ret_type;
         }
       }
       if (fail_closed_unproto_decl) {
@@ -6285,6 +6321,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   IrNamingConfig naming_cfg = config.naming;
+  naming_cfg.display_receiver = config.display_abi_gaps;
   ObjcSwiftConfig objc_cfg = config.objc_swift;
   objc_cfg.call_snaps = input.call_snaps;
   objc_cfg.call_snap_count = input.call_snap_count;
@@ -11465,6 +11502,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               piece_lhs, fld, CASSIGN_EQ, ins.pc, b);
         }
       } else if (materialized[i] != 0u && use_counts[i] > 0u) {
+        // PR #10186, test_verified_bl_returns: the sole use is RET. The
+        // temporary and call must agree with the declaration, otherwise
+        // a negative memcmp result passes through an unsigned temporary.
+        if (config.forwards_library_gp && use_counts[i] == 1u &&
+            input.block_terms[b].op == TERM_RET && input.block_terms[b].val == i &&
+            call_site && call_site->library_proto && call_e && call_e->call_sig) {
+          const auto& type = call_e->call_sig->ret_type;
+          if (!upgraded_var_types_map.set(scratch_arena, i, type, &upgraded_oom)) {
+            res.arena_oom = true;
+            res.arena_bytes_used = out_arena.used() - arena_start;
+            return res;
+          }
+          call_e->type = type;
+        }
         CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
         if (void_self_gp_use(i)) {
           blk_stmts[b][blk_stmt_written[b]++] = builder.make_expr_stmt(call_e, ins.pc, b);

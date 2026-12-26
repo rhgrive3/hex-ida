@@ -689,24 +689,46 @@ export function reindexSlots(oldKeys,oldHeads,keys,heads,count) {
   });
 }
 
+// The native projection accepts the same sentinels for a hash bucket
+// and a packed method (0 = empty, -1 = pure virtual bind). Returned
+// ordinals refer to input positions, even when holes were dropped.
+export const SLOT_PAGE_SIZE=65536;
+export function projectRankSlots(bounds,columns,n) {
+  return projectSlotPage(bounds,columns,n,SLOT_PAGE_SIZE,0,null);
+}
+function projectSlotPage(bounds,columns,n,capacity,first,result) {
+  const domain=result?'auto_rtti_projection':'auto_rtti_rank_slots';
+  const size=24+16*n;
+  return requireAutoBatch(domain,'hex_auto_rtti_index',size,(run,buffer,ptr)=>{
+    new BigUint64Array(buffer,ptr,3).set(bounds);
+    const input=new Int32Array(buffer,ptr+24+8*n,n);
+    let offset=0;
+    for(const column of columns) {
+      input.set(column,offset);
+      offset+=column.length;
+    }
+    if(offset!==n) return null;
+    const used=run(ptr,size,n,capacity,0xffffffff,first);
+    if (used<0 || used>n) return null;
+    const addresses=new BigUint64Array(buffer,ptr+24,used);
+    const ids=new Uint32Array(buffer,ptr+24+12*n,used);
+    // Only the private index can be built during this lease. The rank
+    // consumer invokes public getters, so it needs a detached snapshot.
+    if(!result) return {addresses:addresses.slice(),ids:ids.slice()};
+    for(let i=0;i<used;++i) result.set(addresses[i],ids[i]);
+    return true;
+  });
+}
+
 // Public lazy Map reads can happen long after the arena has been reset.
 // Store the native key/ordinal pairs with this one result, never an arena
 // view or a cache keyed by mutable external provider identity.
 export function projectSlots(keys,image,lo,hi) {
   const result=new Map();
   const bounds=BigUint64Array.of(image,lo,hi);
-  for (let first=0;first<keys.length;first+=65536) {
-    const n=Math.min(keys.length-first,65536), size=24+16*n;
-    const input=keys.subarray(first,first+n);
-    const page=requireAutoBatch('auto_rtti_projection','hex_auto_rtti_index',size,(run,buffer,ptr)=>{
-      new BigUint64Array(buffer,ptr,3).set(bounds);
-      new Int32Array(buffer,ptr+24+8*n,n).set(input);
-      const used=run(ptr,size,n,keys.length,0xffffffff,first);
-      if (used<0 || used>n) return null;
-      return {addresses:new BigUint64Array(buffer,ptr+24,used).slice(),
-        ids:new Uint32Array(buffer,ptr+24+12*n,used).slice()};
-    });
-    for (let i=0;i<page.ids.length;++i) result.set(page.addresses[i],page.ids[i]);
+  for (let first=0;first<keys.length;first+=SLOT_PAGE_SIZE) {
+    const input=keys.subarray(first,first+SLOT_PAGE_SIZE);
+    projectSlotPage(bounds,[input],input.length,keys.length,first,result);
   }
   return result;
 }

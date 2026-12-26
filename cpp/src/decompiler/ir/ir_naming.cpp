@@ -541,9 +541,16 @@ void assign_ir_names(
       }
     }
 
+    // #10090: only a proven receiver may be spelled 'this' in the
+    // display. A user rename takes precedence and ordinary C++ keywords
+    // remain reserved. See test_ir_decompile_e2e_native.cpp.
+    const bool receiver = cfg.display_receiver && !user_ren && user_ctx &&
+        user_ctx->is_arm64_receiver(entry.base_name, entry.base_name_len) &&
+        !is_name_used_in_scope(*out_table, "this", 4u);
     bool collided = false;
-    entry.final_name_len = static_cast<uint16_t>(
-        resolve_unique_ident(*out_table, cand, cand_len, entry.final_name, kIrNameCap, &collided));
+    entry.final_name_len = static_cast<uint16_t>(receiver
+        ? copy_str(entry.final_name, kIrNameCap, "this", 4u)
+        : resolve_unique_ident(*out_table, cand, cand_len, entry.final_name, kIrNameCap, &collided));
     if (collided) {
       entry.collision_resolved = 1u;
       out_table->collision_count++;
@@ -684,14 +691,19 @@ const char* resolve_ir_struct_field_name(
     const hex::decompiler::UserDecompileContext* user_ctx,
     const IrNameTable* table,
     uint32_t base_inst_idx,
-    uint32_t offset) {
+    uint32_t offset,
+    const StructFieldEntry** field) {
+  if (field) *field = nullptr;
   if (!user_ctx || !table) return nullptr;
   const IrVarNameEntry* var = table->find_var_by_inst(base_inst_idx);
   if (!var) return nullptr;
-  const StructFieldEntry* fe = user_ctx->lookup_struct_field(var->final_name, var->final_name_len, offset);
+  // #10090: a local renamed "a2" is not the X1 receiver.
+  const StructFieldEntry* fe = user_ctx->is_arm64_receiver(var->final_name, var->final_name_len)
+      ? nullptr : user_ctx->lookup_struct_field(var->final_name, var->final_name_len, offset);
   if (!fe) {
     fe = user_ctx->lookup_struct_field(var->base_name, var->base_name_len, offset);
   }
+  if (field) *field = fe;
   return (fe && fe->field_len > 0u) ? fe->field_name : nullptr;
 }
 

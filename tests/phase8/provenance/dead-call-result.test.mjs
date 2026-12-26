@@ -9,12 +9,12 @@ import { readDceResultProof, DCE_PASS, runDcePass } from '../../../js/decompiler
 import { createAnalysisState, seedAnalysisState, runPassTransaction, forkAnalysisState, commitAnalysisState } from '../../../js/decompiler/phase8/transaction.js';
 import { validateRenderProvenance } from '../../../js/decompiler/phase8/render-provenance.js';
 import { printProgram } from '../../../js/decompiler/pretty/c.js';
-import { mkdtempSync, realpathSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-function checkPrintedCalls(f, projected, bits) {
+function renderPrintedCallsCase(f, projected, bits, caseIndex) {
   const type = `uint${bits}_t`, input = f.result.semanticAst.values.find(row => row.valueId === f.input.id).expression.name;
   const render = (result, name) => {
     assert.equal(result.cAst.body[0].kind, 'sig'); assert.equal(result.cAst.body[1].text, '{');
@@ -24,22 +24,43 @@ function checkPrintedCalls(f, projected, bits) {
     // statement and its order is printed unchanged by the production printer.
     return printProgram({ ...result.cAst, body }).text;
   };
-  const source = ['#include <stdint.h>', 'static uint64_t count, order;',
-    `static ${type} callee(void) { ++count; order = order * 17 + 1; return (${type})(count * 3); }`,
-    `static ${type} callee_second(void) { ++count; order = order * 17 + 2; return (${type})(count * 5); }`,
-    render(f.result, 'before'), render(projected, 'after'),
-    `int main(void) { for (uint32_t input = 0; input < 256; ++input) {`,
-    'count = order = 0; uint64_t a = before(input), beforeCount = count, beforeOrder = order;',
-    'count = order = 0; uint64_t b = after(input);',
-    `if (a != b || a != 0 || count != ${f.calls.length} || count != beforeCount || order != beforeOrder) return 1;`,
-    '} return 0; }'].join('\n');
+  return [
+    `static ${type} callee_${caseIndex}(void) { ++count; order = order * 17 + 1; return (${type})(count * 3); }`,
+    `static ${type} callee_second_${caseIndex}(void) { ++count; order = order * 17 + 2; return (${type})(count * 5); }`,
+    `#define callee callee_${caseIndex}`,
+    `#define callee_second callee_second_${caseIndex}`,
+    render(f.result, `before_${caseIndex}`),
+    render(projected, `after_${caseIndex}`),
+    '#undef callee',
+    '#undef callee_second',
+    `static int check_case_${caseIndex}(void) { for (uint32_t input = 0; input < 256; ++input) {`,
+    `count = order = 0; uint64_t a = before_${caseIndex}(input), beforeCount = count, beforeOrder = order;`,
+    `count = order = 0; uint64_t b = after_${caseIndex}(input);`,
+    `if (a != b || a != 0 || count != ${f.calls.length} || count != beforeCount || order != beforeOrder) return ${caseIndex + 1};`,
+    '} return 0; }',
+  ].join('\n');
+}
+
+function checkPrintedCallsBatch(cases) {
+  const source = [
+    '#include <stdint.h>',
+    'static uint64_t count, order;',
+    ...cases.map((item, caseIndex) => renderPrintedCallsCase(item.f, item.projected, item.bits, caseIndex)),
+    'int main(void) {',
+    ...cases.map((_item, caseIndex) => `{ int rc = check_case_${caseIndex}(); if (rc != 0) return rc; }`),
+    'return 0; }',
+  ].join('\n');
   const base = realpathSync(tmpdir());
   const directory = mkdtempSync(join(base, 'hex-dce-calls-')), binary = join(directory, 'check');
-  const compiled = spawnSync(process.env.CC || 'cc', ['-std=c11', '-O2', '-fsanitize=undefined',
-    '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', binary], { input:source, encoding:'utf8', timeout:30000 });
-  assert.equal(compiled.status, 0, compiled.stderr || String(compiled.error));
-  const executed = spawnSync(binary, [], { encoding:'utf8', timeout:30000 });
-  assert.equal(executed.status, 0, executed.stderr || 'printed C changed the observable call count/order or return value');
+  try {
+    const compiled = spawnSync(process.env.CC || 'cc', ['-std=c11', '-O2', '-fsanitize=undefined',
+      '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', binary], { input:source, encoding:'utf8', timeout:30000 });
+    assert.equal(compiled.status, 0, compiled.stderr || String(compiled.error));
+    const executed = spawnSync(binary, [], { encoding:'utf8', timeout:30000 });
+    assert.equal(executed.status, 0, executed.stderr || `printed C changed the observable call count/order or return value (case ${executed.status})`);
+  } finally {
+    rmSync(directory, { recursive:true, force:true });
+  }
 }
 
 function callFixture({ live = false, bits = 32, depth = 1, callCount = 1, trapping = false, renderOptions = {} } = {}) {
@@ -165,6 +186,7 @@ test('C4-03 cancelled, partial and history-budget-limited work never publishes a
 
 test('C4-03 actual dead-result adoption covers widths, transitive chains and multiple observable calls', t => {
   const rows = [];
+  const printedCases = [];
   for (const bits of [8, 16, 32, 64]) for (const depth of [1, 3]) for (const callCount of [1, 2]) {
     const f = callFixture({ bits, depth, callCount }), ir = structuredClone(f.ir), ast = structuredClone(f.result.cAst);
     const result = applyPhase8Projection(f.result, f.vertical.analysis);
@@ -180,9 +202,10 @@ test('C4-03 actual dead-result adoption covers widths, transitive chains and mul
     assert.deepEqual(structuredClone(f.ir), ir); assert.deepEqual(f.result.cAst, ast);
     const replay = applyPhase8Projection(result, f.vertical.analysis);
     assert.equal(replay.pseudocode, result.pseudocode);
-    checkPrintedCalls(f, result, bits);
+    printedCases.push({ f, projected:result, bits });
     rows.push({ bits, depth, callCount, removedBindings:records.length, retainedCalls:f.calls.length, compiledC:true, inputCases:256 });
   }
+  checkPrintedCallsBatch(printedCases);
   assert.equal(rows.length, 16);
   t.diagnostic(JSON.stringify({ schema:'c4-dead-call-result-v1', rows }));
 });

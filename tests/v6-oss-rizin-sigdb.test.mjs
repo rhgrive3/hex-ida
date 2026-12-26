@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,13 +21,16 @@ import { getHexEngineExports } from '../js/core/hex-engine-wasm.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
-const HUB_DIR = path.join(ROOT, 'dist/hexsig-hub');
+// #10186: a concurrent iOS suite can see dist/hexsig-hub before the
+// compiler writes its manifest. Keep this test's packs private.
+const HUB_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-rizin-hub-'));
+process.once('exit', () => fs.rmSync(HUB_DIR, { recursive: true, force: true }));
 
 // ============================================================================
 // 1. Run real Rizin sigdb FLIRT -> HSIG1 batch compiler
 // ============================================================================
 
-const manifest = runImportRizinSigdb({ quiet: false });
+const manifest = runImportRizinSigdb({ outDir: HUB_DIR, quiet: false });
 
 assert.equal(manifest.schema, 'hex-hexsig-hub/v1');
 assert.equal(manifest.format, 'HSIG1');

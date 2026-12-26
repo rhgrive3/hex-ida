@@ -125,7 +125,7 @@ function queryFor(assertion, constraints = []) {
   });
 }
 
-async function assertSolverMatches({ backend, width, x, y, a, b, expression, expected }) {
+async function assertSolverMatches({ backend, session = null, width, x, y, a, b, expression, expected }) {
   const constraints = [
     createCompare(BV_COMPARE_OP.EQ, x, createBv(width, a)),
     createCompare(BV_COMPARE_OP.EQ, y, createBv(width, b)),
@@ -133,9 +133,16 @@ async function assertSolverMatches({ backend, width, x, y, a, b, expression, exp
   const assertion = expression.sort.kind === 'bool'
     ? (expected ? expression : createConnective(BOOL_CONNECTIVE_OP.NOT, expression))
     : createCompare(BV_COMPARE_OP.EQ, expression, createBv(width, expected));
-  const result = await backend.createSession().check(queryFor(assertion, constraints));
-  assert.equal(result.status, SOLVER_STATUS.SAT, `real backend rejected correct ${width}-bit model`);
-  assert.equal(validateSatModel(queryFor(assertion, constraints), result.model).valid, true);
+  const query = queryFor(assertion, constraints);
+  const ownsSession = session == null;
+  const activeSession = ownsSession ? backend.createSession() : session;
+  try {
+    const result = await activeSession.check(query);
+    assert.equal(result.status, SOLVER_STATUS.SAT, `real backend rejected correct ${width}-bit model`);
+    assert.equal(validateSatModel(query, result.model).valid, true);
+  } finally {
+    if (ownsSession && typeof activeSession.dispose === 'function') activeSession.dispose();
+  }
 }
 
 test('real exact backend solves SAT/UNSAT and validates its own model', async () => {
@@ -195,70 +202,93 @@ test('deterministic 1-8 bit evaluator/real-solver/exhaustive differential corpus
     ['sge', BV_COMPARE_OP.SGE],
   ];
 
-  for (let width = 1; width <= 8; width++) {
-    const values = allValues(width);
-    const solverValues = width <= 4 ? values : cornerValues(width);
-    for (const [name, op] of binaryOps) {
-      for (const a of values) for (const b of values) {
-        const x = createFreshSymbol(bvSort(width), `x_${width}_${name}_${a}_${b}`);
-        const y = createFreshSymbol(bvSort(width), `y_${width}_${name}_${a}_${b}`);
+  const session = backend.createSession();
+  try {
+    for (let width = 1; width <= 8; width++) {
+      const sort = bvSort(width);
+      const values = allValues(width);
+      const solverValues = width <= 4 ? values : cornerValues(width);
+      for (const [name, op] of binaryOps) {
+        const x = createFreshSymbol(sort, `x_${width}_${name}`);
+        const y = createFreshSymbol(sort, `y_${width}_${name}`);
         const expression = createBinary(op, x, y);
-        const evaluated = evaluateExpr(expression, { [x.name]: a, [y.name]: b });
-        assert.equal(evaluated.status, EVAL_STATUS.VALUE);
-        assert.equal(evaluated.value, oracleBinary(name, a, b, width), `${name} evaluator/oracle mismatch at BV${width}`);
+        const env = { [x.name]: 0n, [y.name]: 0n };
+        for (const a of values) {
+          env[x.name] = a;
+          for (const b of values) {
+            env[y.name] = b;
+            const evaluated = evaluateExpr(expression, env);
+            if (evaluated.status !== EVAL_STATUS.VALUE) assert.equal(evaluated.status, EVAL_STATUS.VALUE);
+            const expected = oracleBinary(name, a, b, width);
+            if (evaluated.value !== expected) assert.equal(evaluated.value, expected, `${name} evaluator/oracle mismatch at BV${width}`);
+          }
+        }
+        for (const a of solverValues) {
+          env[x.name] = a;
+          for (const b of solverValues) {
+            env[y.name] = b;
+            const expected = oracleBinary(name, a, b, width);
+            const evaluated = evaluateExpr(expression, env);
+            assert.equal(evaluated.value, expected);
+            await assertSolverMatches({ backend, session, width, x, y, a, b, expression, expected });
+          }
+        }
       }
-      for (const a of solverValues) for (const b of solverValues) {
-        const x = createFreshSymbol(bvSort(width), `sx_${width}_${name}_${a}_${b}`);
-        const y = createFreshSymbol(bvSort(width), `sy_${width}_${name}_${a}_${b}`);
-        const expression = createBinary(op, x, y);
-        const expected = oracleBinary(name, a, b, width);
-        const evaluated = evaluateExpr(expression, { [x.name]: a, [y.name]: b });
-        assert.equal(evaluated.value, expected);
-        await assertSolverMatches({ backend, width, x, y, a, b, expression, expected });
-      }
-    }
 
-    for (const [name, op] of compareOps) {
-      for (const a of values) for (const b of values) {
-        const x = createFreshSymbol(bvSort(width), `cx_${width}_${name}_${a}_${b}`);
-        const y = createFreshSymbol(bvSort(width), `cy_${width}_${name}_${a}_${b}`);
+      for (const [name, op] of compareOps) {
+        const x = createFreshSymbol(sort, `cx_${width}_${name}`);
+        const y = createFreshSymbol(sort, `cy_${width}_${name}`);
         const expression = createCompare(op, x, y);
-        const evaluated = evaluateExpr(expression, { [x.name]: a, [y.name]: b });
-        assert.equal(evaluated.status, EVAL_STATUS.VALUE);
-        assert.equal(evaluated.value, oracleCompare(name, a, b, width), `${name} evaluator/oracle mismatch at BV${width}`);
+        const env = { [x.name]: 0n, [y.name]: 0n };
+        for (const a of values) {
+          env[x.name] = a;
+          for (const b of values) {
+            env[y.name] = b;
+            const evaluated = evaluateExpr(expression, env);
+            if (evaluated.status !== EVAL_STATUS.VALUE) assert.equal(evaluated.status, EVAL_STATUS.VALUE);
+            const expected = oracleCompare(name, a, b, width);
+            if (evaluated.value !== expected) assert.equal(evaluated.value, expected, `${name} evaluator/oracle mismatch at BV${width}`);
+          }
+        }
+        for (const a of solverValues) for (const b of solverValues) {
+          const expected = oracleCompare(name, a, b, width);
+          await assertSolverMatches({ backend, session, width, x, y, a, b, expression, expected });
+        }
       }
-      for (const a of solverValues) for (const b of solverValues) {
-        const x = createFreshSymbol(bvSort(width), `scx_${width}_${name}_${a}_${b}`);
-        const y = createFreshSymbol(bvSort(width), `scy_${width}_${name}_${a}_${b}`);
-        const expression = createCompare(op, x, y);
-        const expected = oracleCompare(name, a, b, width);
-        await assertSolverMatches({ backend, width, x, y, a, b, expression, expected });
-      }
-    }
 
-    for (const value of values) {
       for (const [name, op] of [['not', 'not'], ['neg', 'neg']]) {
-        const x = createFreshSymbol(bvSort(width), `u_${width}_${name}_${value}`);
+        const x = createFreshSymbol(sort, `u_${width}_${name}`);
         const expression = createUnary(op, x);
-        const expected = name === 'not' ? MASK(width) ^ value : wrap(-value, width);
-        const evaluated = evaluateExpr(expression, { [x.name]: value });
-        assert.equal(evaluated.value, expected);
-        const assertion = createCompare(BV_COMPARE_OP.EQ, expression, createBv(width, expected));
-        const result = await backend.createSession().check(queryFor(assertion, [createCompare(BV_COMPARE_OP.EQ, x, createBv(width, value))]));
-        assert.equal(result.status, SOLVER_STATUS.SAT);
+        const env = { [x.name]: 0n };
+        for (const value of values) {
+          env[x.name] = value;
+          const expected = name === 'not' ? MASK(width) ^ value : wrap(-value, width);
+          const evaluated = evaluateExpr(expression, env);
+          assert.equal(evaluated.value, expected);
+          const assertion = createCompare(BV_COMPARE_OP.EQ, expression, createBv(width, expected));
+          const result = await session.check(queryFor(assertion, [createCompare(BV_COMPARE_OP.EQ, x, createBv(width, value))]));
+          assert.equal(result.status, SOLVER_STATUS.SAT);
+        }
       }
-    }
 
-    for (const condition of [false, true]) {
-      for (const a of solverValues) for (const b of solverValues) {
-        const x = createFreshSymbol(bvSort(width), `ix_${width}_${condition}_${a}_${b}`);
-        const y = createFreshSymbol(bvSort(width), `iy_${width}_${condition}_${a}_${b}`);
+      for (const condition of [false, true]) {
+        const x = createFreshSymbol(sort, `ix_${width}_${condition}`);
+        const y = createFreshSymbol(sort, `iy_${width}_${condition}`);
         const expression = createIte(createBool(condition), x, y);
-        const expected = condition ? a : b;
-        const evaluated = evaluateExpr(expression, { [x.name]: a, [y.name]: b });
-        assert.equal(evaluated.value, expected);
-        await assertSolverMatches({ backend, width, x, y, a, b, expression, expected });
+        const env = { [x.name]: 0n, [y.name]: 0n };
+        for (const a of solverValues) {
+          env[x.name] = a;
+          for (const b of solverValues) {
+            env[y.name] = b;
+            const expected = condition ? a : b;
+            const evaluated = evaluateExpr(expression, env);
+            assert.equal(evaluated.value, expected);
+            await assertSolverMatches({ backend, session, width, x, y, a, b, expression, expected });
+          }
+        }
       }
     }
+  } finally {
+    await session.dispose();
   }
 });

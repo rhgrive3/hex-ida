@@ -972,3 +972,264 @@ test('REG-AUTO-LAZY-RTTI avoids materializing unmatched vtables and excludes emp
   assert.equal(reads,0);
   assert.deepEqual(seeds.map(seed=>seed.addr),[16n]);
 });
+
+test('REG-RTTI-RANK-SLOTS projects only selected methods and honors public edits',async()=>{
+  const {resolveStrippedCxxRtti}=await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase=0x100000000n,dataVa=imageBase+0x20000n;
+  const dataBytes=new Uint8Array(2048),dv=new DataView(dataBytes.buffer),bind=1n<<63n;
+  dataBytes.set(new TextEncoder().encode('4Coin'));
+  dv.setBigUint64(256,bind|1n,true);
+  dv.setBigUint64(264,0x20000n,true);
+  const vtables=[[0x2010n,bind|64n,0x2020n],[0x2030n,0x2010n]].map((slots,i)=>{
+    const at=512+i*64;
+    slots.forEach((value,j)=>dv.setBigUint64(at+8*j,value,true));
+    return {va:dataVa+BigInt(at),entryCount:slots.length,hasRtti:true,rttiVa:dataVa+256n,encoding:'chained_offset'};
+  });
+  const opts={imageBase,dataVa,dataBytes,vtables,textLo:imageBase+0x1000n,textHi:imageBase+0x4000n,pointerFormat:6};
+  const cxxRtti=resolveStrippedCxxRtti({...opts,autoWasm:true});
+  const cls=cxxRtti.classes[0],goal=goalFromPreset('money');
+  const prepare=()=>prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  const rttiGoals=prepare();
+  assert.equal(cls._methodsCache,null,'a name hit needs only a nonempty check');
+  const collect=()=>collectCxxRttiGoalSeeds(goal,{cxxRtti,rttiGoals});
+  const before=getWasmCallCount('auto_rtti_rank_slots');
+  const expected=collectCxxRttiGoalSeeds(goal,{cxxRtti:resolveStrippedCxxRtti(opts),matchText,vendorOf,vendorConflicts});
+  assert.deepEqual(collect(),expected);
+  assert.deepEqual(expected.map(m=>m.slotIndex),[0,2,0]);
+  assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+1);
+  assert.equal(cls._methodsCache,null,'slot projection must leave public vtables lazy');
+  const a=imageBase+0x2010n;
+  // .entries() retains the current row even if a provider removes it,
+  // and observes edits to later rows in the same public array.
+  for (const hook of ['get','has','primaryOwner']) {
+    const fresh=resolveStrippedCxxRtti({...opts,autoWasm:true});
+    const goals=prepareRttiGoals(fresh,GOALS,null,null,null,{autoWasm:true});
+    const byAddress=new Map();
+    const edit=addr=>{
+      if (addr!==a) return;
+      const live=fresh.classes[0].methods;
+      live.shift();
+      live[1].fnVa=123n;
+    };
+    if (hook==='get') fresh.byFunction.get=edit;
+    if (hook==='has') byAddress.has=edit;
+    if (hook==='primaryOwner') fresh.byFunction.set(a,{get primaryOwner(){edit(a);return null;}});
+    const rows=collectCxxRttiGoalSeeds(goal,{cxxRtti:fresh,rttiGoals:goals,tinyFunctions:{byAddress}});
+    assert.deepEqual(rows.map(m=>[m.addr,m.slotIndex]),[[a,0],[123n,2],[imageBase+0x2030n,0]],hook);
+  }
+  cxxRtti.byFunction.set(a,{primaryOwner:'OpaqueBox'});
+  assert.deepEqual(collect(),expected.slice(1));
+  cxxRtti.byFunction.delete(a);
+  assert.deepEqual(collect(),expected);
+  cxxRtti.byFunction.get=()=>({primaryOwner:'OpaqueBox'});
+  assert.deepEqual(collect(),[]);
+  delete cxxRtti.byFunction.get;
+  const prototype=Object.getPrototypeOf(cls);
+  const descriptor=Object.getOwnPropertyDescriptor(prototype,'methods');
+  try {
+    Object.defineProperty(prototype,'methods',{get(){return [{fnVa:47n}];}});
+    assert.deepEqual(collect().map(m=>m.addr),[47n]);
+  } finally { Object.defineProperty(prototype,'methods',descriptor); }
+  cls.methods.splice(0,cls.methods.length,{fnVa:99n,slotIndex:65537});
+  assert.deepEqual(collect().map(m=>[m.addr,m.slotIndex]),[[99n,65537]]);
+  cls.methods.length=0;
+  assert.equal(prepare().columns.get('money').matches.size,0);
+  let reads=0;
+  Object.defineProperty(cls,'methods',{get(){++reads;return [{addr:123n}];}});
+  assert.deepEqual(collect().map(m=>m.addr),[123n]);
+  assert.equal(reads,1);
+  assert.throws(()=>mode('js',collect),{code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-RTTI-RANK-SLOTS drops a full page of binds without narrowing the next slot',async()=>{
+  const {resolveStrippedCxxRtti}=await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase=0x100000000n,dataVa=imageBase+0x20000n,n=65537;
+  const dataBytes=new Uint8Array(128+n*8);
+  dataBytes.set(new TextEncoder().encode('4Coin'));
+  new DataView(dataBytes.buffer).setBigUint64(24,0x20000n,true);
+  const slots=new BigUint64Array(dataBytes.buffer,128,n);
+  slots.fill(1n<<63n);
+  slots[n-1]=0x1020n;
+  const cxxRtti=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n,maxSlotsPerVtable:n,
+    vtables:[{va:dataVa+128n,entryCount:n,hasRtti:true,rttiVa:dataVa+16n,encoding:'chained_offset'}]});
+  const rttiGoals=prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  const before=getWasmCallCount('auto_rtti_rank_slots');
+  const seeds=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti,rttiGoals});
+  assert.deepEqual(seeds.map(m=>[m.addr,m.slotIndex]),[[imageBase+0x1020n,65536]]);
+  assert.equal(getWasmCallCount('auto_rtti_rank_slots'),before+2);
+  assert.equal(cxxRtti.classes[0]._methodsCache,null);
+});
+
+test('REG-RTTI-RANK-SLOTS honors a later class edited by the first owner lookup',async()=>{
+  const {resolveStrippedCxxRtti}=await import('../js/analysis/cxx/stripped-rtti-resolver.js');
+  const imageBase=0x100000000n,dataVa=imageBase+0x20000n;
+  const dataBytes=new Uint8Array(2048),dv=new DataView(dataBytes.buffer);
+  const vtables=[0,64].map((offset,i)=>{
+    dataBytes.set(new TextEncoder().encode('4Coin'),offset);
+    dv.setBigUint64(264+offset,0x20000n+BigInt(offset),true);
+    dv.setBigUint64(512+offset,0x1000n+BigInt(offset),true);
+    return {va:dataVa+BigInt(512+offset),entryCount:1,hasRtti:true,
+      rttiVa:dataVa+BigInt(256+offset),encoding:'chained_offset'};
+  });
+  const cxxRtti=resolveStrippedCxxRtti({autoWasm:true,imageBase,dataVa,dataBytes,vtables,
+    textLo:imageBase+0x1000n,textHi:imageBase+0x2000n});
+  const rttiGoals=prepareRttiGoals(cxxRtti,GOALS,null,null,null,{autoWasm:true});
+  cxxRtti.byFunction.get=addr=>{
+    if(addr===imageBase+0x1000n) cxxRtti.classes[1].methods[0].fnVa=123n;
+  };
+  const seeds=collectCxxRttiGoalSeeds(goalFromPreset('money'),{cxxRtti,rttiGoals});
+  assert.deepEqual(seeds.map(m=>m.addr),[imageBase+0x1000n,123n]);
+});
+
+test('REG-FN-MERGE native rank, shape and RTTI merge preserves first evidence and live string aliases', async () => {
+  const {pinpointFunction} = await import('../js/pinpoint/location-function.js');
+  const {autoEvidence} = await import('../js/analysis/auto-fusion-wasm.js');
+  const goal=goalFromPreset('score'), base=0xfedcba9876543200n;
+  const shape=[{score:0.74,offset:32,sites:[base,base+3n,base,base+4n]}];
+  const cxxRtti={classes:[{className:'Score',methods:[base,base+3n,base+5n]}]};
+  const opts={goal,autoEvidence,fields:{ownerOf:()=>({className:'Score',sel:'score'})},cxxRtti,
+    shapesByGoal:shape,shapeIndex:{byGoal:()=>shape},limit:60};
+  const run=async autoWasm=>{
+    const label=text=>({text,users:1,score:1});
+    const shared=[label('Score A'),label('Score A')], added=label('Score B');
+    const reasons=[{code:'numeric',points:17},{code:'numeric',points:12}];
+    const ranked=[{addr:base,strings:shared,reasons},
+      {addr:base+1n,strings:[label('Score A')],reasons},
+      {addr:base,strings:[label('Score A'),added,label('Score B')]},
+      {addr:base+2n,strings:shared},{addr:base+1n,strings:shared}];
+    ranked[59]={addr:base+6n,strings:[]};
+    ranked[60]={addr:base+7n,strings:[label('ignored')]};
+    const result=await pinpointFunction({...opts,ranked,autoWasm});
+    const at=delta=>result.candidates.find(c=>c.addr===base+delta);
+    assert.equal(at(7n),undefined);
+    assert.ok(at(6n));
+    assert.equal(at(0n).strings,shared);
+    assert.equal(at(2n).strings,shared);
+    assert.equal(at(1n).strings[1],added);
+    assert.deepEqual(shared.map(x=>x.text),['Score A','Score A','Score B']);
+    assert.equal(at(0n).evidence.filter(e=>e.code==='fn-shape-site').length,1);
+    assert.equal(at(0n).evidence.filter(e=>e.code==='fn-owner-class').length,1);
+    assert.equal(at(0n).evidence.filter(e=>e.code==='fn-string-exclusive').length,1);
+    assert.equal(at(2n).evidence.filter(e=>e.code==='fn-string-exclusive').length,2);
+    assert.equal(at(1n).evidence.filter(e=>e.code==='fn-numeric').length,1);
+    return result.candidates.map(c=>[c.addr,c.strings,c.evidence.map(e=>[e.code,e.strength,e.detail])]);
+  };
+  const before=getWasmCallCount('auto_function_merge');
+  const actual=await run(true);
+  assert.equal(getWasmCallCount('auto_function_merge'),before+2);
+  assert.deepEqual(actual,await run(false));
+});
+
+test('REG-FN-MERGE native labels use one packet and owner replacements retain their position', async () => {
+  const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
+  const goal=goalFromPreset('score');
+  const label=text=>({text,users:1,score:1});
+  const api=autoFunctions({},goal,[{addr:1n,strings:[label('Score 1')]},
+    {addr:2n,strings:[label('Score 1')]},null,{addr:null}]);
+  const count=getWasmCallCount('auto_function_labels');
+  const owners=['Score','Score2','Score3'].map((className,i)=>({
+    addr:1n,className,rankScore:1,via:'cxx-rtti',slotIndex:i,
+  }));
+  const candidates=[];
+  api.mergeFunctions(api,{},goal,new Map(),owners,null,candidates,new Map());
+  assert.equal(getWasmCallCount('auto_function_labels'),count+1);
+  assert.equal(candidates.length,2);
+  assert.deepEqual(candidates.map(c=>c.evidence[0].detail.text),['Score 1','Score 1']);
+  assert.deepEqual(candidates[0].evidence.map(e=>e.code),['fn-string-exclusive','fn-owner-class']);
+  assert.equal(candidates[0].evidence[1].detail.className,'Score3');
+  assert.throws(()=>mode('js',()=>api.mergeFunctions(api,{},goal,new Map(),owners,null,[],new Map())),
+    {code:'AUTO_WASM_REQUIRED'});
+});
+
+test('REG-FN-READ-ORDER freezes selected evidence before a getter edits live inputs',async()=>{
+  const {pinpointFunction}=await import('../js/pinpoint/location-function.js');
+  const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+  const goal=goalFromPreset('score');
+  for (const hook of ['strings','reason','label','sameRow','addr','inherited']) {
+    const label=text=>({text,users:1,score:1});
+    const shared=[label('Score 1')], added=label('Score 3');
+    const original={text:'Score 1'}, numeric={value:5};
+    const reasons=[{code:'string-ref',points:16,detail:original},{code:'numeric',points:17,detail:numeric}];
+    function edit() {
+      original.text='stale';
+      if (hook==='sameRow') return;
+      reasons.length=0;
+      if (hook==='reason') shared.length=0;
+      else Object.assign(shared[0],{text:'changed',users:2,score:0});
+    }
+    const first={addr:1n,reasons,strings:shared}, second={addr:2n,strings:[label('Score 2')]};
+    if (hook==='strings') Object.defineProperty(second,'strings',{get(){edit();return [label('Score 2')];}});
+    if (hook==='reason') second.reasons=[{get code(){edit();return 'numeric';},points:10}];
+    if (hook==='addr') {
+      let reads=0;
+      Object.defineProperty(second,'addr',{get(){if (++reads===2) edit();return 2n;}});
+    }
+    if (hook==='inherited') Object.setPrototypeOf(second,{get vendor(){edit();return null;}});
+    if (hook==='label') Object.defineProperty(second.strings[0],'score',{get(){edit();return 1;}});
+    if (hook==='sameRow') Object.defineProperty(first,'strings',{get(){edit();return shared;}});
+    const ranked=[first,second,{addr:1n,strings:[added]},{addr:3n,strings:shared}];
+    const {candidates}=await pinpointFunction({goal,ranked,autoEvidence,autoWasm:true,shapeIndex:{byGoal:()=>[]}});
+    const at=addr=>candidates.find(c=>c.addr===addr);
+    assert.equal(at(1n).strings,shared);
+    assert.equal(at(3n).strings,shared);
+    assert.equal(shared.at(-1),added);
+    const [ref,num,hit]=at(1n).evidence;
+    assert.equal(ref.detail.text,'Score 1',hook);
+    assert.equal(ref.detail.sourceKey,'string:Score 1');
+    assert.equal(num.detail,numeric);
+    assert.deepEqual([hit.detail.text,hit.detail.users,hit.lr],['Score 1',1,500]);
+    assert.deepEqual(at(3n).evidence.filter(e=>e.code==='fn-string-exclusive').map(e=>e.detail.text),
+      hook==='sameRow'?['Score 1','Score 3']:['Score 3']);
+  }
+});
+
+test('REG-FN-READ-ORDER a strings getter can change the next label and merge key',async()=>{
+  const {autoFunctions}=await import('../js/analysis/auto-function-wasm.js');
+  const goal=goalFromPreset('score');
+  const label=text=>({text,users:1,score:1});
+  for (const [initial,next] of [[2n,2n],[2n,1n],[1n,2n],[2n,null]]) {
+    const second={addr:initial,strings:[label('stale')]};
+    const first={addr:1n,get strings(){
+      second.addr=next;
+      second.strings[0]=label(next===1n?'Score 2':'Score 1');
+      return [label('Score 1')];
+    }};
+    const api=autoFunctions({},goal,[first,second,null,{addr:null}]);
+    const count=getWasmCallCount('auto_function_labels');
+    const candidates=[],byKey=new Map();
+    api.mergeFunctions(api,{},goal,new Map(),[],null,candidates,byKey);
+    assert.equal(getWasmCallCount('auto_function_labels'),count+(next==null?1:2));
+    assert.deepEqual(candidates.map(c=>c.addr),next===2n?[1n,2n]:[1n]);
+    assert.deepEqual(candidates.map(c=>c.evidence[0].detail.text),next===2n?['Score 1','Score 1']:['Score 1']);
+    assert.deepEqual(byKey.get('1').strings.map(s=>s.text),next===1n?['Score 1','Score 2']:['Score 1']);
+    assert.deepEqual([...byKey.keys()],next===2n?['1','2']:['1']);
+  }
+});
+
+for (const hook of ['sel','className','metadata','vendor','confidence']) {
+  test('PR #10193 reads candidate inputs in order for '+hook,async()=>{
+    const {pinpointFunction}=await import('../js/pinpoint/location-function.js');
+    const {autoEvidence}=await import('../js/analysis/auto-fusion-wasm.js');
+    const label=text=>({text,users:1,score:1});
+    const reason={code:'numeric',points:17}, detail={text:'Score 1'};
+    const first={addr:1n,strings:[label('Score 1')],reasons:[reason,{code:'string-ref',points:14,detail}]};
+    const second={addr:2n,strings:[label('Score 2')]};
+    const owner={sel:'',className:'Box'};
+    const merge=()=>{ second.addr=1n;return ''; };
+    if (hook==='sel'||hook==='className') Object.defineProperty(owner,hook,{get:merge});
+    if (hook==='metadata') Object.defineProperty(detail,hook,{enumerable:true,get:merge});
+    if (hook==='vendor') Object.defineProperty(first,hook,{get(){reason.points=0;return null;}});
+    if (hook==='confidence') first.vendor={get confidence(){reason.points=0;return 'high';}};
+    const fields={ownerOf:addr=>addr===1n?owner:null};
+    const {candidates}=await pinpointFunction({goal:goalFromPreset('score'),ranked:[first,second],
+      fields,autoEvidence,autoWasm:true,shapeIndex:{byGoal:()=>[]}});
+    const top=candidates.find(c=>c.addr===1n);
+    assert.equal(top.evidence.find(e=>e.code==='fn-numeric').strength,0.68);
+    if (hook==='vendor'||hook==='confidence') assert.equal(reason.points,0);
+    else {
+      assert.equal(candidates.length,1);
+      assert.deepEqual(top.strings.map(s=>s.text),['Score 1','Score 2']);
+    }
+  });
+}

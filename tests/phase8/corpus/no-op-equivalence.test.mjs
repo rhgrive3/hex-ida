@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { stableDigest } from '../../../js/core/identity/index.js';
 import { loadCorpus } from '../../../tools/validation/phase8/build-corpus.mjs';
 import { decompileEntry, observeCorpus } from '../../../tools/validation/phase8/decompile-corpus.mjs';
-import { loadFrozenBaseline, qualityVector, safetyCounters } from '../../../tools/validation/phase8/metrics.mjs';
+import { MEASUREMENT_TIME_BUDGET_MS, loadFrozenBaseline, qualityVector, safetyCounters } from '../../../tools/validation/phase8/metrics.mjs';
+import { observeCorpusParallel } from '../../../tools/validation/phase8/parallel-metrics.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -20,7 +21,14 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 
 const corpus = loadCorpus();
 const baseline = loadFrozenBaseline();
-const observations = observeCorpus({ corpus });
+// #10190: two worker runs can repeat the same indexing or digest error.
+// Start the two-worker run before the independent serial pass to keep the
+// original two full traversals. An odd corpus also exercises uneven slices.
+const options = { corpus, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS };
+const [parallel, observations] = await Promise.all([
+  observeCorpusParallel({ ...options, env: { HEX_PHASE8_METRIC_WORKERS: '2' }, includePublicationDigests: true }),
+  Promise.resolve().then(() => observeCorpus(options)),
+]);
 const byId = new Map(baseline.observations.map((observation) => [observation.id, observation]));
 const counters = safetyCounters(observations, baseline);
 
@@ -137,12 +145,19 @@ test('the interactive path runs only the canonical-facts stage', () => {
   assert.equal(interactive.result.phase8.published, true);
 });
 
-test('the ledger publication digest is stable across runs', () => {
+test('serial and parallel ledger publication digests agree for every frozen function', () => {
+  assert.equal(parallel.observations.length, corpus.functions.length);
+  assert.equal(parallel.publicationDigests.length, corpus.functions.length);
   for (const [index, entry] of corpus.functions.entries()) {
-    const { result, failure } = decompileEntry(entry, { index, toolchain: corpus.toolchain });
-    assert.equal(failure, undefined, `${entry.id} failed on the second decompilation`);
-    assert.equal(result.phase8?.publicationDigest, observations[index].phase8?.publicationDigest,
-      `Phase 8 publication is not deterministic for ${entry.id}`);
+    const serial = observations[index];
+    const worker = parallel.observations[index];
+    const digest = parallel.publicationDigests[index];
+    assert.equal(worker.id, entry.id, `worker result out of order at index ${index}`);
+    assert.equal(worker.failure, undefined, `worker observation failed for ${entry.id}`);
+    assert.equal(digest.failure, undefined, `worker publication failed for ${entry.id}`);
+    assert.equal(digest.publicationDigest, serial.phase8?.publicationDigest,
+      `serial and parallel publication differ for ${entry.id}`);
+    assert.deepEqual(worker, serial, `serial and parallel observations differ for ${entry.id}`);
   }
 });
 

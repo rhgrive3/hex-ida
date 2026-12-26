@@ -1257,3 +1257,44 @@ test('REG-TREE-BACKING-COLUMNS: callback flags retain u32 conversion before pack
   assert.deepEqual(result, { total: 2, incomplete: new Set([base]) });
   assert.deepEqual(rec._lazyExtraCxx, [{ fnVa: base, slotIndex: 8, isShared: 2, sharedOwners: [] }]);
 });
+
+test('REG-TREE-QUEUE-COLUMNS: aggregate every direct source before partitioning lazy rows', () => {
+  const ex = getHexEngineExports(), n = 10, bytes = 4 * (10 + 3 * n + 16);
+  const ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, bytes / 4);
+    const keys = new BigUint64Array(ex.memory.buffer, ptr + 40, n);
+    const last = 0xffffffffffffffffn;
+    const run = () => ex.hex_auto_tree(ptr, bytes, 25, n, 0, 37);
+    // RMW, strings, APIs, hints, xrefs, callers, lazy, function tail.
+    keys.set([last, 0n, last, last, 0n, base, last, 9n, base, 7n]);
+    words.set([0, 7, 9, 5, 2, 1, 1, 1, 1, 1]);
+    words[4] = 0xffffffff;
+    assert.equal(run(), -1);
+    words[4] = 2;
+    assert.equal(run(), -1);
+    words[3] = 7;
+    words[1] = 6;
+    assert.equal(run(), -1);
+    words[1] = 7;
+    assert.equal(ex.hex_auto_tree(ptr, bytes - 4, 25, n, 0, 37), -1);
+    assert.equal(run(), 0);
+    assert.deepEqual([...words.slice(0, 2)], [4, 1]);
+    const out = 10 + 2 * n;
+    assert.deepEqual([...words.slice(out, out + 4)], [43 << 20, (5 << 20) | 1, (16 << 20) | 5, 9]);
+    assert.equal(words[out + n - 2], 7);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-QUEUE-COLUMNS: keep a duplicate function tail in bounded native snapshots', () => {
+  const length = 131071, lazy = Array.from({ length }, (_, i) => base + BigInt(i));
+  const functions = new BigUint64Array(length + 1);
+  functions.set(lazy);
+  const virtualTree = { nodes: new Map([['Unclassified', { id: 'Unclassified', source: 'unclassified', functionAddrs: lazy }]]) };
+  const before = getWasmCallCount('auto_tree.25');
+  const result = buildSemanticNames({ ...wasm, virtualTree, functions, maxFunctions: length + 1 });
+  assert.deepEqual(result.byFunction._unclassifiedAddrs, lazy);
+  assert.equal(result.byFunction.size, length + 1);
+  assert.equal(result.byFunction.has(0n), true);
+  assert.equal(getWasmCallCount('auto_tree.25') - before, 4);
+});

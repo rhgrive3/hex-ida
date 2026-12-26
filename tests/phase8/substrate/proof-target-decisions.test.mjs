@@ -165,6 +165,36 @@ test('C4-04 all total binary families cross the real proof-only adoption boundar
     assert.equal(translated.metrics.candidateQueries, 0);
     const binding = readSymbolicTargetInputs(translated, f.target, identity);
     assert.equal(binding.inputs.length, 1); assert.equal(binding.inputs[0].value, f.input);
+    const mask = (1n << BigInt(bits)) - 1n;
+    const values = bits <= 8 ? Array.from({length:2 ** bits}, (_, i) => BigInt(i))
+      : [0n,1n,BigInt(bits - 1),BigInt(bits),BigInt(bits + 1),mask,mask - 1n,1n << BigInt(bits - 1)];
+    const right = BigInt(offset);
+    const symId = binding.inputs[0].symbol.symbolId;
+    const evalMap = new Map();
+    const envObj = { [input.name]: 0n };
+    const expectedValues = new Array(values.length);
+    let machineViewBeforeMismatches = 0;
+    for (let vi = 0; vi < values.length; vi += 1) {
+      const value = values[vi];
+      // Independent BigInt oracle; offset 1 distinguishes add/sub and the
+      // bitwise operators that all collapse to the same value at offset 0.
+      // BV1 includes a saturated shift. BigInt signed right shift handles
+      // that case without importing C signed-overflow/shift assumptions.
+      const signed = BigInt.asIntN(bits, value);
+      const expected = ({add:() => value + right, sub:() => value - right, mul:() => value * right,
+        and:() => value & right, or:() => value | right, xor:() => value ^ right,
+        shl:() => value << right, lshr:() => value >> right, ashr:() => signed >> right})[operator]() & mask;
+      expectedValues[vi] = expected;
+      evalMap.set(symId, value);
+      const canonicalBefore = evaluateExpr(binding.expression, evalMap);
+      assert.equal(canonicalBefore.status, EVAL_STATUS.VALUE);
+      assert.equal(canonicalBefore.value, expected, `${bits}/${operator}/${offset}: canonical before ${value}`);
+      envObj[input.name] = value;
+      // The legacy machine AST evaluator masks shift counts; the canonical
+      // proof recipe explicitly lowers saturating BV shifts. Retain this
+      // observation instead of calling it proof of the initial raw renderer.
+      if (evaluateExpression(before, envObj) !== expected) machineViewBeforeMismatches++;
+    }
     for (const candidateStrategy of strategies) {
       const label = `${bits}/${operator}/${offset}/${candidateStrategy}`;
       const result = await optimizeSemanticDecompilation(f.result, { ...f.options, candidateStrategy });
@@ -189,28 +219,10 @@ test('C4-04 all total binary families cross the real proof-only adoption boundar
         assert.ok(transform?.beforeHash && transform.afterHash && transform.planId, label);
         assert.ok(result.renderProvenance.ledger.some(item => item.queryHash === row.queryHash), label);
         assert.notEqual(after, before, label);
-      }
-      const mask = (1n << BigInt(bits)) - 1n;
-      const values = bits <= 8 ? Array.from({length:2 ** bits}, (_, i) => BigInt(i))
-        : [0n,1n,BigInt(bits - 1),BigInt(bits),BigInt(bits + 1),mask,mask - 1n,1n << BigInt(bits - 1)];
-      let machineViewBeforeMismatches = 0;
-      for (const value of values) {
-        // Independent BigInt oracle; offset 1 distinguishes add/sub and the
-        // bitwise operators that all collapse to the same value at offset 0.
-        // BV1 includes a saturated shift. BigInt signed right shift handles
-        // that case without importing C signed-overflow/shift assumptions.
-        const right = BigInt(offset), signed = BigInt.asIntN(bits, value);
-        const expected = ({add:() => value + right, sub:() => value - right, mul:() => value * right,
-          and:() => value & right, or:() => value | right, xor:() => value ^ right,
-          shl:() => value << right, lshr:() => value >> right, ashr:() => signed >> right})[operator]() & mask;
-        const canonicalBefore = evaluateExpr(binding.expression, new Map([[binding.inputs[0].symbol.symbolId,value]]));
-        assert.equal(canonicalBefore.status, EVAL_STATUS.VALUE);
-        assert.equal(canonicalBefore.value, expected, `${label}: canonical before ${value}`);
-        if (!refuted) assert.equal(evaluateExpression(after, {[input.name]:value}), expected, `${label}: after ${value}`);
-        // The legacy machine AST evaluator masks shift counts; the canonical
-        // proof recipe explicitly lowers saturating BV shifts. Retain this
-        // observation instead of calling it proof of the initial raw renderer.
-        if (evaluateExpression(before, {[input.name]:value}) !== expected) machineViewBeforeMismatches++;
+        for (let vi = 0; vi < values.length; vi += 1) {
+          envObj[input.name] = values[vi];
+          assert.equal(evaluateExpression(after, envObj), expectedValues[vi], `${label}: after ${values[vi]}`);
+        }
       }
       const refused = await optimizeSemanticDecompilation(f.result, { ...f.options, candidateStrategy, phase8WorkBudget:0 });
       assert.equal(refused.proofOptimization.status, 'partial', label);
@@ -347,6 +359,18 @@ test('C4-04 Boolean comparison families preserve canonical truth through all thr
       const input=f.result.semanticAst.values.find(item=>item.valueId===f.input.id).expression;
       const mask=(1n<<BigInt(bits))-1n;
       const values=bits<=8?Array.from({length:2**bits},(_,index)=>BigInt(index)):[0n,1n,mask,mask-1n,1n<<BigInt(bits-1)];
+      const symId=binding.inputs[0].symbol.symbolId,evalMap=new Map(),envObj={[input.name]:0n};
+      const expectedBigInts=new Array(values.length);
+      const isSigned=operator.startsWith('s'),op=['eq','ne'].includes(operator)?operator:operator.slice(1);
+      for(let vi=0;vi<values.length;vi+=1) {
+        const value=values[vi],a=constant?0n:value,b=constant?0n:1n;
+        const left=isSigned?BigInt.asIntN(bits,a):a,right=isSigned?BigInt.asIntN(bits,b):b;
+        const expected=op==='eq'?left===right:op==='ne'?left!==right:op==='lt'?left<right:op==='le'?left<=right:op==='gt'?left>right:left>=right;
+        expectedBigInts[vi]=BigInt(expected);
+        evalMap.set(symId,value);
+        const before=evaluateExpr(binding.expression,evalMap);
+        assert.equal(before.status,EVAL_STATUS.VALUE);assert.equal(before.value,expected,`${bits}/${operator}/${constant}: canonical before ${value}`);
+      }
       for(const candidateStrategy of ['local-rewrites','representation-rules','equality-saturation']) {
         const label=`${bits}/${operator}/${constant}/${candidateStrategy}`;
         const result=await optimizeSemanticDecompilation(f.result,{...f.options,candidateStrategy}),report=result.proofOptimization;
@@ -358,14 +382,9 @@ test('C4-04 Boolean comparison families preserve canonical truth through all thr
         const transform=result.phase8Projection.transforms.find(item=>item.queryHash===row.queryHash);
         assert.ok(transform?.beforeHash&&transform.afterHash&&transform.planId,label);
         assert.ok(result.renderProvenance.ledger.some(item=>item.queryHash===row.queryHash),label);
-        for(const value of values) {
-          const a=constant?0n:value,b=constant?0n:1n;
-          const left=operator.startsWith('s')?BigInt.asIntN(bits,a):a,right=operator.startsWith('s')?BigInt.asIntN(bits,b):b;
-          const op=['eq','ne'].includes(operator)?operator:operator.slice(1);
-          const expected=({eq:()=>left===right,ne:()=>left!==right,lt:()=>left<right,le:()=>left<=right,gt:()=>left>right,ge:()=>left>=right})[op]();
-          const before=evaluateExpr(binding.expression,new Map([[binding.inputs[0].symbol.symbolId,value]]));
-          assert.equal(before.status,EVAL_STATUS.VALUE);assert.equal(before.value,expected,`${label}: canonical before ${value}`);
-          assert.equal(evaluateExpression(expression,{[input.name]:value}),BigInt(expected),`${label}: after ${value}`);
+        for(let vi=0;vi<values.length;vi+=1) {
+          envObj[input.name]=values[vi];
+          assert.equal(evaluateExpression(expression,envObj),expectedBigInts[vi],`${label}: after ${values[vi]}`);
         }
         assert.deepEqual(structuredClone(f.ir),f.canonical,label);
         assert.deepEqual(f.result.cAst,originalAst);assert.deepEqual(f.result.semanticAst,originalSemantic);
@@ -488,6 +507,18 @@ test('C4-04 unary and cast families cross the actual proof boundary on the froze
     const input=f.result.semanticAst.values.find(item=>item.valueId===f.input.id).expression;
     const mask=(1n<<BigInt(from))-1n,sign=1n<<BigInt(from-1);
     const values=from<=8?Array.from({length:2**from},(_,i)=>BigInt(i)):[0n,1n,BigInt(from-1),BigInt(from),mask,mask-1n,sign,sign-1n];
+    const symId=binding.inputs[0].symbol.symbolId,evalMap=new Map(),envObj={[input.name]:0n};
+    const expectedValues=new Array(values.length);
+    for(let vi=0;vi<values.length;vi+=1) {
+      const value=values[vi];
+      const expected=BigInt.asUintN(to,operator==='sext'?BigInt.asIntN(from,value):operator==='not'?~value:operator==='neg'?-value:value);
+      expectedValues[vi]=expected;
+      evalMap.set(symId,value);
+      const canonical=evaluateExpr(binding.expression,evalMap);
+      assert.equal(canonical.status,EVAL_STATUS.VALUE);assert.equal(canonical.value,expected,`${from}/${to}/${operator}/${kind}: canonical ${value}`);
+      envObj[input.name]=value;
+      assert.equal(evaluateExpression(before,envObj),expected,`${from}/${to}/${operator}/${kind}: prepared AST ${value}`);
+    }
     for(const candidateStrategy of ['local-rewrites','representation-rules','equality-saturation']) {
       const label=`${from}/${to}/${operator}/${kind}/${candidateStrategy}`;
       const result=await optimizeSemanticDecompilation(f.result,{...f.options,candidateStrategy}),report=result.proofOptimization;
@@ -498,12 +529,9 @@ test('C4-04 unary and cast families cross the actual proof boundary on the froze
       assert.ok(result.renderProvenance.ledger.some(item=>item.queryHash===row.queryHash),label);
       const after=result.semanticAst.values.find(item=>item.valueId===f.target.id).expression;
       assert.equal(after.bits,to);assert.equal(after.effect,'pure');
-      for(const value of values) {
-        const expected=BigInt.asUintN(to,operator==='sext'?BigInt.asIntN(from,value):operator==='not'?~value:operator==='neg'?-value:value);
-        const canonical=evaluateExpr(binding.expression,new Map([[binding.inputs[0].symbol.symbolId,value]]));
-        assert.equal(canonical.status,EVAL_STATUS.VALUE);assert.equal(canonical.value,expected,`${label}: canonical ${value}`);
-        assert.equal(evaluateExpression(before,{[input.name]:value}),expected,`${label}: prepared AST ${value}`);
-        assert.equal(evaluateExpression(after,{[input.name]:value}),expected,`${label}: adopted ${value}`);
+      for(let vi=0;vi<values.length;vi+=1) {
+        envObj[input.name]=values[vi];
+        assert.equal(evaluateExpression(after,envObj),expectedValues[vi],`${label}: adopted ${values[vi]}`);
       }
       assert.deepEqual(structuredClone(f.ir),f.canonical,label);assert.deepEqual(f.result.cAst,originalAst);assert.deepEqual(f.result.semanticAst,originalSemantic);
       rows.push({...cell,candidateStrategy,disposition:row.disposition,kind:transform.kind,encoding:kind,comparisons:values.length});
@@ -705,6 +733,19 @@ test('C4-04 explicit select families preserve canonical branch truth across the 
     const inputViews=[f.control,f.yes,f.no].map(value=>f.result.semanticAst.values.find(item=>item.valueId===value.id).expression);
     const mask=(1n<<BigInt(bits))-1n,sign=1n<<BigInt(bits-1);
     const values=bits<=4?Array.from({length:2**bits},(_,i)=>BigInt(i)):[0n,1n,mask,mask-1n,sign,sign-1n];
+    const bindingSpecs=binding.inputs.map(item=>({
+      symbolId:item.symbol.symbolId,
+      slot:item.value===f.control?0:item.value===f.yes?1:2,
+    }));
+    const evalMap=new Map();
+    const envNames=inputViews.map(view=>view.name);
+    const environment={[envNames[0]]:0n,[envNames[1]]:0n,[envNames[2]]:0n};
+    for(const control of values)for(const yes of values)for(const no of values) {
+      const expected=mode==='constant'||mode==='same-arms'||control===0n?yes:no;
+      for(const spec of bindingSpecs) evalMap.set(spec.symbolId,spec.slot===0?control:spec.slot===1?yes:no);
+      const canonical=evaluateExpr(binding.expression,evalMap);
+      assert.equal(canonical.status,EVAL_STATUS.VALUE);assert.equal(canonical.value,expected,`${bits}/${mode}: canonical`);
+    }
     for(const candidateStrategy of ['local-rewrites','representation-rules','equality-saturation']) {
       const label=`${bits}/${mode}/${candidateStrategy}`;
       const result=await optimizeSemanticDecompilation(f.result,{...f.options,candidateStrategy}),report=result.proofOptimization;
@@ -726,13 +767,12 @@ test('C4-04 explicit select families preserve canonical branch truth across the 
       }
       const after=result.semanticAst.values.find(item=>item.valueId===f.target.id).expression;
       assert.equal(after.bits,bits);assert.equal(after.effect,'pure');
-      for(const control of values)for(const yes of values)for(const no of values) {
-        const expected=mode==='constant'||mode==='same-arms'||control===0n?yes:no;
-        const inputs=new Map([[f.control,control],[f.yes,yes],[f.no,no]]);
-        const canonical=evaluateExpr(binding.expression,new Map(binding.inputs.map(item=>[item.symbol.symbolId,inputs.get(item.value)])));
-        assert.equal(canonical.status,EVAL_STATUS.VALUE);assert.equal(canonical.value,expected,`${label}: canonical`);
-        const environment=Object.fromEntries(inputViews.map((view,index)=>[view.name,[control,yes,no][index]]));
-        if(!deadline)assert.equal(evaluateExpression(after,environment),expected,`${label}: adopted`);
+      if(!deadline) {
+        for(const control of values)for(const yes of values)for(const no of values) {
+          const expected=mode==='constant'||mode==='same-arms'||control===0n?yes:no;
+          environment[envNames[0]]=control;environment[envNames[1]]=yes;environment[envNames[2]]=no;
+          assert.equal(evaluateExpression(after,environment),expected,`${label}: adopted`);
+        }
       }
       assert.deepEqual(structuredClone(f.ir),f.canonical);assert.deepEqual(f.result.cAst,originalAst);assert.deepEqual(f.result.semanticAst,originalSemantic);
       rows.push({bits,mode,candidateStrategy,disposition:row.disposition,reason:report.reason,

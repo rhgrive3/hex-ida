@@ -649,9 +649,12 @@ static void test_tail_call_return_contract() {
     bool unknown;
     bool inferred = false;
     const char* caller_ret = nullptr;
+    bool context_label = false;
   };
   const Case cases[] = {
       {plain, 1u, &i64, "int64_t wrapper(", "return target();", false},
+      // PR #10186: an independent declaration remains valid with a user label.
+      {plain, 1u, &i64, "int64_t wrapper(", "return target();", false, false, nullptr, true},
       {framed, 4u, &i64, "int64_t wrapper(", "return target();", false},
       {plain, 1u, &f64, "double wrapper(", "return target();", false},
       {plain, 1u, &f64, "double_t wrapper(", "return target();", false, false, "double_t"},
@@ -681,9 +684,10 @@ static void test_tail_call_return_contract() {
     in.name_len = 7u;
     in.protos = &lookup;
     in.callee_name = resolve_tail_target;
-    if (test.inferred || test.caller_ret) {
+    if (test.inferred || test.caller_ret || test.context_label) {
       static hex::decompiler::UserDecompileContext user_ctx{};
       user_ctx.reset();
+      if (test.context_label) CHECK(user_ctx.add_name(ctx.target, "target", 6u) == HEX_OK);
       if (test.inferred) {
         CHECK(user_ctx.add_call_proto(ctx.target, 0u, 0u, 2u, nullptr, 0u) == HEX_OK);
       }
@@ -703,6 +707,146 @@ static void test_tail_call_return_contract() {
       CHECK(str_contains(res.text, res.text_len, "target();\n}"));
       CHECK(!str_contains(res.text, res.text_len, "return target();"));
     }
+  }
+}
+
+// #10090: reproduce registerDecompileTarget's fallback (2) and verified
+// ELF import (2|4) through the same resolver used by the WASM pipeline.
+static void test_import_tail_returns() {
+  const uint32_t words[] = {0x14000040u};  // b target
+  constexpr uint64_t target = kBase + 0x100u;
+  constexpr uint8_t fallback = 2u;
+  constexpr uint8_t verified = fallback | 4u;
+  constexpr uint8_t no_entry = 0xffu;
+  const struct {
+    const char* name;
+    uint8_t flags;
+    const char* signature;
+    const char* body;
+    bool dropped;
+    const char* caller_ret = nullptr;
+  } cases[] = {
+      {"memcmp", verified, "int32_t wrapper(", "return memcmp(", false},
+      {"strlen", verified, "uint64_t wrapper(", "return strlen(", false},
+      {"malloc", verified, "void* wrapper(", "return malloc(", false},
+      {"j0f", verified, "float wrapper(", "return j0f(", false},
+      {"lgammaf_r", verified, "float wrapper(", "return lgammaf_r(", false},
+      {"free", verified, "void wrapper(", "free(", false},
+      // PR #10186, comment 5057967506: no prototype in notes.names.
+      {"strlen", no_entry, "void wrapper(", "strlen(", true},
+      {"j_strlen", no_entry, "void wrapper(", "j_strlen(", true},
+      {"memcmp", no_entry, "void wrapper(", "memcmp(", true},
+      {"malloc", no_entry, "void wrapper(", "malloc(", true},
+      {"free", no_entry, "void wrapper(", "free(", true},
+      {"cabs", no_entry, "void wrapper(", "cabs(", true},
+      {"strlen", 0u, "uint64_t wrapper(", "return strlen(", false},
+      {"strlen", fallback, "void wrapper(", "strlen(", true},
+      {"j0f", fallback, "void wrapper(", "j0f(", true},
+      {"cabs", verified, "void wrapper(", "cabs(", true},
+      {"opaque", verified, "void wrapper(", "opaque(", true},
+      {"getuid", verified, "void wrapper(", "getuid(", true},
+      {"htons", verified, "void wrapper(", "htons(", true},
+      {"memcmp", verified, "uint64_t wrapper(", "memcmp(", true, "uint64_t"},
+      {"memcmp", verified, "void wrapper(", "memcmp(", false, "void"},
+  };
+  for (const auto& c : cases) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    if (c.caller_ret) CHECK(user->set_func("wrapper", 7u, c.caller_ret, std::strlen(c.caller_ret)) == HEX_OK);
+    CHECK(user->add_name(target, c.name, std::strlen(c.name)) == HEX_OK);
+    if (c.flags != no_entry) {
+      CHECK(user->add_call_proto(target, 0u, 9u /* RET_UINT64 */, c.flags, nullptr, 0u) == HEX_OK);
+    }
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, 1u, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& result = session.result;
+    CHECK(str_contains(result.text, result.text_len, c.signature));
+    const auto* body = body_text(result.text);
+    CHECK(body && std::strstr(body, c.body));
+    if (std::strncmp(c.signature, "void ", 5u) == 0) CHECK(!std::strstr(body, "return "));
+    CHECK(((result.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == c.dropped);
+  }
+}
+
+// PR #10186: BL has an X0 carrier even when the declared result is signed W0.
+// Only a direct, unmodified return can inherit that declaration.
+static void test_verified_bl_returns() {
+  constexpr uint32_t save = 0xa9bf7bfdu, restore = 0xa8c17bfdu, ret = 0xd65f03c0u;
+  const uint32_t plain[] = {save, enc_bl(63), restore, ret};
+  const uint32_t widen[] = {save, enc_bl(63), 0x93407c00u, restore, ret}; // sxtw x0,w0
+  const uint32_t narrow[] = {save, enc_bl(63), 0x2a0003e0u, restore, ret}; // mov w0,w0
+  const uint32_t add[] = {save, enc_bl(63), 0x91000400u, restore, ret}; // add x0,x0,#1
+  const uint32_t replace[] = {save, enc_bl(63), enc_movz_w(0u, 42u), restore, ret};
+  // CBZ X3 selects between two distinct exits.
+  const uint32_t mixed[] = {0xb40000a3u, save, enc_bl(62), restore, ret, enc_movz_x(0u, 42u), ret};
+  const uint32_t both[] = {0xb40000a3u, save, enc_bl(62), restore, ret, save, enc_bl(58), restore, ret};
+  constexpr uint8_t inferred = 2u, verified = inferred | 4u;
+  const struct {
+    const uint32_t* words;
+    uint32_t count;
+    const char* name;
+    uint8_t flags;
+    const char* signature;
+    const char* body;
+    const char* caller_ret = nullptr;
+    uint32_t emit = HEX_EMIT_FLAG_NONE;
+  } cases[] = {
+      {plain, 4u, "memcmp", verified, "int32_t wrapper(", "return memcmp("},
+      {plain, 4u, "strlen", verified, "uint64_t wrapper(", "return strlen("},
+      {plain, 4u, "malloc", verified, "void* wrapper(", "return malloc("},
+      {plain, 4u, "free", verified, "void wrapper(", "free("},
+      {plain, 4u, "memcmp", verified, "int32_t wrapper(", " = memcmp(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      {plain, 4u, "strlen", verified, "uint64_t wrapper(", " = strlen(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      // PR #10186: the generic table calls all three results int. A signed
+      // wrapper changes getuid() == 0x80000001 into -2147483647. Preserve the
+      // existing carrier until an exact declaration proves width and sign.
+      {plain, 4u, "getuid", verified, "int64_t wrapper(", "return getuid();"},
+      {plain, 4u, "getuid", verified, "int64_t wrapper(", " = getuid();", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      {plain, 4u, "htonl", verified, "int64_t wrapper(", "return htonl("},
+      {plain, 4u, "htons", verified, "int64_t wrapper(", "return htons("},
+      {plain, 4u, "htons", verified, "int64_t wrapper(", " = htons(", nullptr, HEX_EMIT_FLAG_RECOMPILE_C},
+      {plain, 4u, "memcmp", inferred, "int64_t wrapper(", "memcmp("},
+      {plain, 4u, "strlen", 0u, "int64_t wrapper(", "strlen("},
+      {plain, 4u, "opaque", inferred, "int64_t wrapper(", "opaque("},
+      {plain, 4u, "memcmp", verified, "uint64_t wrapper(", "memcmp(", "uint64_t"},
+      {plain, 4u, "memcmp", verified, "void wrapper(", "memcmp(", "void"},
+      {widen, 5u, "memcmp", verified, "int64_t wrapper(", "return (int64_t)memcmp("},
+      {narrow, 5u, "strlen", verified, "uint32_t wrapper(", "(uint32_t)strlen("},
+      {add, 5u, "strlen", verified, "int64_t wrapper(", " + 1;"},
+      {replace, 5u, "memcmp", verified, "uint32_t wrapper(", "return 42;"},
+      {mixed, 7u, "memcmp", verified, "int64_t wrapper(", "return 42;"},
+      {both, 9u, "memcmp", verified, "int32_t wrapper(", "return memcmp("},
+  };
+  for (const auto& c : cases) {
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    user->reset();
+    constexpr uint64_t target = kBase + 0x100u;
+    CHECK(user->add_name(target, c.name, std::strlen(c.name)) == HEX_OK);
+    if (c.flags) CHECK(user->add_call_proto(target, 0u, 9u, c.flags, nullptr, 0u) == HEX_OK);
+    if (c.caller_ret) CHECK(user->set_func("wrapper", 7u, c.caller_ret, std::strlen(c.caller_ret)) == HEX_OK);
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    session.uctx = user.get();
+    session.emit_flags = c.emit;
+    CHECK(hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, kBase, "wrapper", 7u) == HEX_OK);
+    const auto& result = session.result;
+    CHECK(str_contains(result.text, result.text_len, (std::string("\n") + c.signature).c_str()));
+    const auto* body = body_text(result.text);
+    CHECK(body && std::strstr(body, c.body));
+    if (std::strncmp(c.signature, "void ", 5u) == 0) CHECK(!std::strstr(body, "return "));
+    if (c.flags == verified) CHECK(result.loss_flags == HEX_DECOMP_LOSS_NONE);
   }
 }
 
@@ -10145,6 +10289,8 @@ int main() {
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
+  test_import_tail_returns();
+  test_verified_bl_returns();
   test_indirect_branch_uses_select_register_width();
   test_indirect_branch_to_local_page_address();
   test_indirect_branch_self_loop();

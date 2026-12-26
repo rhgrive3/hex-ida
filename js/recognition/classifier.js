@@ -358,7 +358,7 @@ const symbolEvidence = [
 
 function symbolBatches(rows, classify, isCurrent, scores) {
   const domain = classify ? 'auto_recognize_symbols' : 'auto_symbol_windows';
-  const operation = classify ? 'hex_auto_recognize_symbols' : 'hex_auto_symbol_windows';
+  const operation = 'hex_' + domain;
   const paletteSize = classify ? 28 * 24 : 0;
   for (let start = 0; start < rows.length;) {
     if (!isCurrent()) return false;
@@ -380,12 +380,14 @@ function symbolBatches(rows, classify, isCurrent, scores) {
       if (address == null || address < 0n || address > 0xffffffffffffffffn ||
           end < 0n || end > (1n << 64n) ||
           !Number.isInteger(owners) || owners < 0 || owners > 0xffffffff) autoWasmRequired(domain,operation);
-      inputs.push({address,end,name,owners,objc:classify ? row.objc : null});
+      // REG-WINDOW-COLUMNS (wasm-auto-recognition.test.mjs). The owner
+      // can be edited after ranking. Capture the class used by the digest.
+      inputs.push({address,end,name,owners,className:classify ? row.objc?.class : null});
       bytes += width;
     }
     const n = inputs.length;
     if (!n) autoWasmRequired(domain,operation);
-    const metadata = [];
+    const metadata = [], palette = Object.create(null);
     requireAutoBatch(domain,operation,bytes,(run,buffer,ptr) => {
       const header = new BigUint64Array(buffer,ptr,3*n);
       const words = new Uint32Array(buffer,ptr,6*n+paletteSize/4);
@@ -405,7 +407,7 @@ function symbolBatches(rows, classify, isCurrent, scores) {
       if (run(ptr,bytes,classify ? n | 0xc0000000 : n) !== 0) return null;
       const numbers = new Float64Array(buffer,ptr+24*n,paletteSize/8);
       for (let i=0; i<n; ++i) {
-        const {address,name,objc} = inputs[i];
+        const {address,name,className} = inputs[i];
         const size = Number(header[3*i]);
         const length = words[6*i+2];
         const swift = length ? {typeDescriptor:name.slice(0,length)} : null;
@@ -415,12 +417,16 @@ function symbolBatches(rows, classify, isCurrent, scores) {
         }
         const index = words[6*i+4];
         if (index >= 28) return null;
-        const classification = FUNCTION_CLASSES[words[6*(n+index)]];
-        const reasons = symbolEvidence[words[6*(n+index)+1]];
-        const confidence = numbers[3*index+1], score = numbers[3*index+2];
-        if (!classification || !reasons || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
+        if (!palette[index]) {
+          const classification = FUNCTION_CLASSES[words[6*(n+index)]], reasons = symbolEvidence[words[6*(n+index)+1]];
+          const confidence = numbers[3*index+1], score = numbers[3*index+2];
+          if (!classification || !reasons || !(confidence >= 0 && confidence <= 1 && score >= 0 && score <= 1)) return null;
+          palette[index] = {classification,reasons,confidence,score};
+        }
+        const {classification,reasons,confidence,score} = palette[index];
         scores[start+i] = score;
-        const snapshot = {address,name,size,objc:words[6*i+5] ? objc : null,swift,hash:null};
+        const objc = words[6*i+5] ? {class:className} : null;
+        const snapshot = {address,name,size,objc,swift,hash:null};
         const slot = words[6*i+3];
         if (slot) metadata[slot-1] = snapshot;
         const record = {address,name,originalName:name,score,classification,confidence,evidence:reasons.slice()};

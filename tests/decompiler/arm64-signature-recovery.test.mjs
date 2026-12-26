@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 import { OP } from '../../js/ir.js';
 import { buildSemanticModel } from '../../js/blocks.js';
 import { abiAdapterForIr, buildIR } from '../../js/ir-core.js';
@@ -32,8 +33,52 @@ function parseSignature(sigLine) {
   return { retType, name, params };
 }
 
-test('1. real ARM64 -O2 ELF: recovers parameter counts and non-void return types', { skip: !hasAArch64Gcc() }, async () => {
+// PR #10186: the same wrappers compiled without sibling-call optimization
+// have a real BL, a frame restore and RET. Exercise the emitted C on AArch64.
+async function verifyBlReturns(dir, cPath) {
+  const so = path.join(dir, 'calls.so');
+  execFileSync('aarch64-linux-gnu-gcc', ['-O2', '-fno-optimize-sibling-calls', '-shared', '-fPIC', '-o', so, cPath]);
+  const product = await openProduct(so);
+  const emitted = [];
+  try {
+    const page = await product.query.functions(await product.query.snapshot(), {}, { offset: 0, limit: 1000 });
+    for (const [name, ret, call] of [
+      ['func_tail_passthru', 'int32_t', 'memcmp'],
+      ['func_tail_strlen', 'uint64_t', 'strlen'],
+    ]) {
+      const fn = page.value.find((f) => f.name === name);
+      assert.ok(fn, `compiled function ${name} not found in ELF`);
+      const { value } = await product.query.decompile(await product.query.snapshot(), fn.address);
+      assert.equal(value.wasmAccelerated, true);
+      assert.equal(parseSignature(value.lines.find((l) => l.kind === 'sig').text).retType, ret);
+      assert.match(value.pseudocode, new RegExp(`\\breturn ${call}\\(`));
+      emitted.push(value.pseudocode);
+    }
+  } finally {
+    await product.close();
+  }
+  // A stub can supply a full-width size_t without a multi-gigabyte buffer.
+  const exe = path.join(dir, 'roundtrip');
+  execFileSync('aarch64-linux-gnu-gcc', ['-std=gnu11', '-O2', '-fno-builtin', '-static', '-x', 'c', '-', '-o', exe], {
+    input: `
+#include <string.h>
+#define strlen test_length
+${emitted.join('\n')}
+#undef strlen
+__SIZE_TYPE__ test_length(const char *s) { return *s == 'a' ? UINT64_MAX : 0; }
+int main(void) {
+  uintptr_t a = (uintptr_t)"a", b = (uintptr_t)"b";
+  return func_tail_passthru(a, b, 1) >= 0 || func_tail_passthru(b, a, 1) <= 0 ||
+         func_tail_passthru(a, a, 1) != 0 || func_tail_strlen(a) != UINT64_MAX || func_tail_strlen(b) != 0;
+}
+`,
+  });
+  execFileSync('qemu-aarch64', [exe]);
+}
+
+test('1. real ARM64 -O2 ELF: recovers parameter counts and non-void return types', { skip: !hasAArch64Gcc() }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arm64-sig-recovery-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cPath = path.join(dir, 'sig_cases.c');
   const soPath = path.join(dir, 'sig_cases.so');
   fs.writeFileSync(cPath, `
@@ -65,6 +110,15 @@ int func_tail_passthru(const void *a, const void *b, size_t n) {
 size_t func_tail_strlen(const char *s) {
   return strlen(s);
 }
+
+void func_tail_free(void *ptr) {
+  free(ptr);
+}
+
+extern int opaque(const char *);
+int func_tail_unknown(const char *s) {
+  return opaque(s);
+}
 `);
 
   execFileSync('aarch64-linux-gnu-gcc', ['-O2', '-shared', '-fPIC', '-o', soPath, cPath]);
@@ -76,8 +130,8 @@ size_t func_tail_strlen(const char *s) {
       { name: 'func_strdup_upper', minParams: 1, maxParams: 1 },
       { name: 'func_skip_arg', minParams: 2, maxParams: 2 },
       { name: 'func_passthru', minParams: 3, maxParams: 3 },
-      { name: 'func_tail_passthru', minParams: 3, maxParams: 3 },
-      { name: 'func_tail_strlen', minParams: 1, maxParams: 1 },
+      { name: 'func_tail_passthru', minParams: 3, maxParams: 3, ret: 'int32_t', call: 'memcmp' },
+      { name: 'func_tail_strlen', minParams: 1, maxParams: 1, ret: 'uint64_t', call: 'strlen' },
     ];
     for (const exp of expectations) {
       const fn = page.value.find((f) => f.name === exp.name);
@@ -91,10 +145,61 @@ size_t func_tail_strlen(const char *s) {
         parsed.params.length >= exp.minParams && parsed.params.length <= exp.maxParams,
         `${exp.name} expected ${exp.minParams}..${exp.maxParams} params, got ${parsed.params.length} (${sigLine})`,
       );
+      if (exp.call) {
+        // #10090: verify the actual WASM return expression as well as its ABI.
+        assert.equal(resp.value.wasmAccelerated, true);
+        assert.equal(parsed.retType, exp.ret);
+        assert.match(resp.value.pseudocode, new RegExp(`\\breturn ${exp.call}\\(`));
+        assert.equal(resp.value.lossReasons.includes('dropped-tail-call'), false);
+      }
+    }
+    // Known void and unknown results both omit a value. Only the unknown
+    // prototype must still report loss of the tail-call return contract.
+    for (const [name, callee, unknown] of [
+      ['func_tail_free', 'free', false],
+      ['func_tail_unknown', 'opaque', true],
+    ]) {
+      const fn = page.value.find((f) => f.name === name);
+      assert.ok(fn, `compiled function ${name} not found in ELF`);
+      const { value } = await product.query.decompile(await product.query.snapshot(), fn.address);
+      assert.equal(value.wasmAccelerated, true);
+      assert.equal(parseSignature(value.lines.find((l) => l.kind === 'sig').text).retType, 'void');
+      assert.match(value.pseudocode, new RegExp(`^\\s+${callee}\\(`, 'm'));
+      assert.doesNotMatch(value.pseudocode, /\breturn\s+[^;]/);
+      assert.equal(value.lossReasons.includes('dropped-tail-call'), unknown);
     }
   } finally {
     await product.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  await verifyBlReturns(dir, cPath);
+});
+
+test('#10090: a strlen name alone cannot prove a tail return', () => {
+  const result = wasmDecompileArm64Function({
+    words: [0x14000040], // b 0x1100
+    baseAddr: 0x1000n,
+    funcName: 'unverified',
+    symbolFor: (addr) => addr === 0x1100n ? 'strlen' : null,
+    allowHelperInlining: false,
+  });
+  assert.match(result.pseudocode, /void unverified\(/);
+  assert.match(result.pseudocode, /^\s+strlen\(/m);
+  assert.ok(result.lossReasons.includes('dropped-tail-call'));
+});
+
+test('#10186: user labels without call prototypes cannot establish tail returns', () => {
+  for (const name of ['strlen', 'j_strlen', 'memcmp', 'malloc', 'free', 'cabs']) {
+    const result = wasmDecompileArm64Function({
+      words: [0x14000040], // b 0x1100
+      baseAddr: 0x1000n,
+      funcName: 'renamed_target',
+      userOverlayOpts: { notes: { names: new Map([[0x1100n, name]]) } },
+      allowHelperInlining: false,
+    });
+    assert.match(result.pseudocode, /void renamed_target\(/);
+    assert.match(result.pseudocode, new RegExp(`^\\s+${name}\\(`, 'm'));
+    assert.doesNotMatch(result.pseudocode, /\breturn\s+[^;]/);
+    assert.ok(result.lossReasons.includes('dropped-tail-call'), name);
   }
 });
 
@@ -191,7 +296,12 @@ test('3. type-recovery: FP positional gaps, incoming x0 return, tail-call return
   }, {});
   assert.equal(recTailStrlen.args.length, 1);
   assert.equal(recTailStrlen.ret.type, 'uint64');
-  assert.equal(semanticSignature('tail_strlen', recTailStrlen), 'uint64 tail_strlen(void * a1)');
+  // #10090: the manual JS path specializes strlen's incoming pointer using
+  // CONST_CHAR_PTR_PARAMS. A generic void * here would lose the pointee type.
+  assert.equal(recTailStrlen.args[0].reg, 'x0');
+  assert.equal(recTailStrlen.args[0].type, 'const char *');
+  assert.deepEqual(recTailStrlen.args[0].why, ['pass-through argument to strlen']);
+  assert.equal(semanticSignature('tail_strlen', recTailStrlen), 'uint64 tail_strlen(const char * a1)');
 
   const tailFree = { id: 't_free', row: 0, block: 0, op: OP.BR, extra: { name: 'free' }, args: [] };
   const recTailFree = inferSemanticTypes({
@@ -203,6 +313,7 @@ test('3. type-recovery: FP positional gaps, incoming x0 return, tail-call return
   }, {});
   assert.equal(recTailFree.args.length, 1);
   assert.equal(recTailFree.ret.type, 'void');
+  assert.equal(semanticSignature('tail_free', recTailFree), 'void tail_free(void * a1)');
 
   // 3d. Incoming x0 returned unmodified after being read
   const inX0 = { id: 30, reg: 'x0', bits: 64, uses: [] };
