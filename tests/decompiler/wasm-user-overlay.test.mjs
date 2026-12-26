@@ -906,3 +906,27 @@ test('#10186 manual ARM64 overlays only substitute fields with a proven scalar a
     }
   }
 });
+
+test('#10186 ARM64 retains byte offsets when only some receiver fields can be named', () => {
+  const pseudocode = [
+    'int32_t f(int64_t a1)', '{',
+    '    *(int32_t *)(a1 + 8) = *(int32_t *)((a1) + 0x10);',
+    '    return *(int32_t *)(a1 + 24); // a1 + 24', '}',
+  ].join('\n');
+  const run = (members, notes) => applyWasmUserOverlay({ pseudocode }, {
+    addr: 4096n, arch: 'arm64', notes, cxxEvidence: { receiver: 'x0', className: 'Widget', members },
+  }).pseudocode;
+  const mixed = run([
+    { offset: 8, name: 'height', type: 'int32_t' },
+    { offset: 16, name: 'wide', type: 'uint64_t' },
+    { offset: 24, name: 'width' },
+  ]);
+  assert.ok(mixed.includes('Widget *this'));
+  assert.ok(mixed.includes('this->height = *(int32_t *)(((int64_t)this) + 0x10);'));
+  assert.ok(mixed.includes('return *(int32_t *)((int64_t)this + 24); // a1 + 24'));
+  const missing = run([], { vars: new Map([['4096:a1', 'selfObj']]) });
+  assert.ok(missing.includes('*(int32_t *)((int64_t)selfObj + 8) ='));
+  assert.ok(missing.includes('return *(int32_t *)((int64_t)selfObj + 24);'));
+  const unchanged = run([], { types: new Map([['4096:a1', 'int64_t']]) });
+  assert.ok(unchanged.includes('return *(int32_t *)(this + 24);'));
+});

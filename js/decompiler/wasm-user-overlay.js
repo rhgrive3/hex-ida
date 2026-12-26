@@ -1041,8 +1041,9 @@ function rewriteStructDerefsInLine(
   cxxMemberFields,
   initialInBlockComment = false,
   origNonBytePtrVars = null,
+  addressTypes = new Map(),
 ) {
-  if (structsByName.size === 0 && cxxMemberFields.size === 0) return line;
+  if (!structsByName.size && !cxxMemberFields.size && !addressTypes.size) return line;
   if (!line.includes('*')) return line;
 
   let cur = line;
@@ -1068,7 +1069,17 @@ function rewriteStructDerefsInLine(
         cxxReceiverVar,
         cxxMemberFields,
       );
-      if (!field || !matchesFieldAccess(field, m[0])) continue;
+      if (!field || !matchesFieldAccess(field, m[0])) {
+        // #10186 (wasm-user-overlay.test.mjs): after int64_t a1 becomes
+        // Widget *this, a rejected load at a1 + 24 still needs 24 bytes,
+        // not 24 Widgets. Keep any explicit address cast from the emitter.
+        const original = hasOffset && !innerByteCast && addressTypes.get(varName);
+        if (!original) continue;
+        const start = m.index + m[0].lastIndexOf(varName, m[0].lastIndexOf('+'));
+        out += cur.slice(last, start) + `(${original})`;
+        last = start;
+        continue;
+      }
       out += cur.slice(last, m.index) + `${varName}->${field.name}`;
       last = m.index + m[0].length;
     }
@@ -1765,6 +1776,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   }
 
   const origNonBytePtrVars = collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap);
+  const addressTypes = new Map();
   const outRawLines = new Array(rawLines.length);
   const outMetaLines = metaLines ? metaLines.map((l) => (l ? { ...l } : l)) : null;
 
@@ -1807,7 +1819,13 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       const sigRes = rewriteSignatureLine(line, {
         funcNameOverride,
         retTypeOverride,
-        paramTypeResolver: (paramName) => resolveVarType(paramName),
+        paramTypeResolver: (paramName, original) => {
+          const type = resolveVarType(paramName);
+          if (arm64 && type?.includes('*') && /^(?:u?int(?:32|64)_t|u?intptr_t|size_t)$/.test(original)) {
+            addressTypes.set(paramName, original);
+          }
+          return type;
+        },
       });
       line = sigRes.line;
       for (const [pName, pType] of sigRes.paramTypes) {
@@ -1826,6 +1844,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         cxxInfo.memberFields,
         startInBlockComment,
         origNonBytePtrVars,
+        addressTypes,
       );
       if (wantObjcC) {
         line = rewriteObjcToCInLine(line, 0, startInBlockComment, i > sigIdx ? castTracker?.has : null);
