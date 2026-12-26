@@ -1396,6 +1396,11 @@ static HexStatus mark_proven_callee_saved_spills(
   uint8_t* proven_pre_escape = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
   uint8_t* proven_frame = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
   uint32_t* store_fail_stamp = hex::arena_alloc_zeroed<uint32_t>(arena, ni);
+  // ARM64-MEM-005: test_callee_saved_spill_marking 1a restores X19
+  // and then X29/X30. Only check a pending load against candidates
+  // of its own register. Another register's walk reaches entry memory
+  // without finding the spill and would invalidate a proven restore.
+  constexpr uint8_t kPendingRestore = 2u;
   uint8_t* mark_restore = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
   if (!use_off || !use_cur || !has_external_use || !val_escaped || !escaped_offs ||
       !mem_writes || !mem_reads || !blk_stamp || !blk_queue || !ret_blks ||
@@ -2286,7 +2291,7 @@ static HexStatus mark_proven_callee_saved_spills(
         proven_spill[sid] = 1u;
         for (uint32_t rli = 0u; rli < num_restores; ++rli) {
           if (restore_lo[rli] == lo && restore_hi[rli] == hi) {
-            mark_restore[restore_list[rli]] = 1u;
+            mark_restore[restore_list[rli]] = kPendingRestore;
           }
         }
       } else {
@@ -2300,7 +2305,7 @@ static HexStatus mark_proven_callee_saved_spills(
 
     // Ensure no restore load marked for this cs_id can be reached from a failed candidate store of cs_id.
     for (uint32_t lid = 0u; lid < ni; ++lid) {
-      if (!mark_restore[lid]) continue;
+      if (mark_restore[lid] != kPendingRestore) continue;
       const IrInst& lins = fn.insts[lid];
       if (lins.op != OP_MEM_LOAD || lins.mem_token >= ni) {
         mark_restore[lid] = 0u;
@@ -2323,7 +2328,7 @@ static HexStatus mark_proven_callee_saved_spills(
         }
         all_proven = ms.enqueue_memory_inputs(ti, fn.phi_args, fn.num_phi_args, mqt);
       }
-      if (!all_proven) mark_restore[lid] = 0u;
+      mark_restore[lid] = all_proven ? 1u : 0u;
     }
   }
 
@@ -2728,7 +2733,7 @@ HexStatus build_arm64_ssa(
 
   for (uint32_t i = 0u; i < word_count; ++i) {
     const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
-    (void)decode_arm64_word(words[i], pc, base_addr, word_count, &out->dec[i]);
+    (void)decode_arm64_for_lifting(words[i], pc, base_addr, word_count, &out->dec[i]);
     if (opts.mark_unmodeled_insns) {
       DecInsn& m = out->dec[i];
       // REG-DISPLAY-UNDECODED-WORD (corpus 4278, 4285, 4872): obfuscated code
@@ -9885,19 +9890,25 @@ HexStatus build_arm64_ssa(
     // #10016 R15 Role S (Cluster S3, corpus 2033): In Recompile mode on a
     // single-block, single-call AAPCS64 function, detect a proven post-call
     // 2-GP {x0, x1} return while failing closed on >2-GP or mixed SIMD returns.
-    if (eff_opts.check_executable_return_abi && !eff_opts.is_swift_abi &&
+    // A64W-R3-001 (test_ir_decompile_native): when a leaf computes
+    // X0 = a+b and X1 = a^b and neither result is consumed, preserve
+    // both register values. No source-level aggregate layout is assumed.
+    // A temporary X1 used by X0, or a declared scalar, must stay scalar.
+    const bool leaf = out->num_call_snaps == 0u;
+    if ((eff_opts.check_executable_return_abi || (leaf && eff_opts.preserve_display_returns)) &&
+        !eff_opts.is_swift_abi &&
         eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
-        nb == 1u && out->terms[0].op == TERM_RET && out->num_call_snaps == 1u &&
+        nb == 1u && out->terms[0].op == TERM_RET && (leaf || out->num_call_snaps == 1u) &&
         out->has_ret_val && !out->ret_is_fp && !out->ret_abi_ambiguous && !out->hfa_count) {
-      const uint32_t call_id = out->call_snaps[0].call_inst;
+      const uint32_t call_id = leaf ? kNoVal : out->call_snaps[0].call_inst;
       auto follow_copy_id = [&](uint32_t v) -> uint32_t {
         for (uint32_t hop = 0u; v < out->num_insts && hop < 64u && out->insts[v].op == OP_COPY; ++hop)
           v = out->insts[v].src0;
         return v;
       };
-      auto is_unused_post_call_gp = [&](uint32_t raw) -> bool {
+      auto unused_gp_result = [&](uint32_t raw) -> bool {
         const uint32_t v = follow_copy_id(raw);
-        if (v >= out->num_insts || v <= call_id) return false;
+        if (v >= out->num_insts || (!leaf && v <= call_id)) return false;
         const IrInst& ins = out->insts[v];
         if (ins.dead || ins.reg_class != REG_CLASS_GP || ins.width != 64u) return false;
         if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CALL_CLOBBER ||
@@ -9908,9 +9919,9 @@ HexStatus build_arm64_ssa(
           return false;
         return true;
       };
-      auto is_unused_post_call_vec = [&](uint32_t raw) -> bool {
+      auto unused_vec_result = [&](uint32_t raw) -> bool {
         const uint32_t v = follow_copy_id(raw);
-        if (v >= out->num_insts || v <= call_id) return false;
+        if (v >= out->num_insts || (!leaf && v <= call_id)) return false;
         const IrInst& ins = out->insts[v];
         if (ins.dead || ins.reg_class != REG_CLASS_VEC) return false;
         if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CALL_CLOBBER ||
@@ -9918,11 +9929,12 @@ HexStatus build_arm64_ssa(
           return false;
         return (((non_ret_used[v >> 5u] >> (v & 31u)) & 1u) == 0u);
       };
-      if (is_unused_post_call_gp(out->terms[0].val) &&
-          is_unused_post_call_gp(single_ret_gp_hi[0])) {
-        if (is_unused_post_call_gp(single_ret_gp_hi[1]) ||
-            is_unused_post_call_gp(single_ret_gp_hi[2]) ||
-            is_unused_post_call_vec(ret_vec[0])) {
+      if ((!leaf || follow_copy_id(out->terms[0].val) != follow_copy_id(single_ret_gp_hi[0])) &&
+          unused_gp_result(out->terms[0].val) &&
+          unused_gp_result(single_ret_gp_hi[0])) {
+        if (unused_gp_result(single_ret_gp_hi[1]) ||
+            unused_gp_result(single_ret_gp_hi[2]) ||
+            unused_vec_result(ret_vec[0])) {
           out->ret_abi_ambiguous = true;
         } else {
           out->ret_gp_x1 = follow_copy_id(single_ret_gp_hi[0]);

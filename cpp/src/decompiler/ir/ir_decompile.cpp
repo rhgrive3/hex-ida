@@ -3019,9 +3019,14 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         }
       }
     }
+    // D8-R3-001 (test_ir_decompile_native): MOVI D0,#0 has no intrinsic
+    // precision. Use the target long double width in both consistency checks.
     uint8_t declared_width = 0u;
+    IrType declared{};
     if (env->user_ctx && env->user_ctx->has_ret_type()) {
-      declared_width = scalar_width(parse_c_type(env->user_ctx->ret_type, env->user_ctx->ret_type_len));
+      declared = parse_c_type(env->user_ctx->ret_type, env->user_ctx->ret_type_len,
+                              arm64_long_double_bits(in.abi_variant));
+      declared_width = scalar_width(declared);
     } else {
       for (uint32_t h = 0u; h < env->abi_hint_count; ++h) {
         const auto& hint = env->abi_hints[h];
@@ -3038,8 +3043,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         : declared_width != 0u;
     // Check explicit return metadata as well as the inferred parameter type.
     if (env->user_ctx && env->user_ctx->has_ret_type()) {
-      const IrType declared = parse_c_type(env->user_ctx->ret_type, env->user_ctx->ret_type_len);
-      if (!declared.is_unknown() && scalar_width(declared) != width) consistent = false;
+      if (!declared.is_unknown() && declared_width != width) consistent = false;
     } else {
       for (uint32_t h = 0u; h < env->abi_hint_count; ++h) {
         const auto& hint = env->abi_hints[h];

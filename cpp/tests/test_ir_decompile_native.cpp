@@ -79,6 +79,61 @@ static bool str_contains(const char* haystack, uint32_t len, const char* needle)
   return false;
 }
 
+static void test_leaf_return_lanes() {
+  // A64W-R3-001: mov x8,x0; add x0,x1,x0; eor x1,x1,x8; ret.
+  const uint32_t pair[] = {0xaa0003e8u, 0x8b000020u, 0xca080021u, enc_ret()};
+  const uint32_t consumed[] = {pair[0], pair[2], pair[1], enc_ret()};
+  // D8-R3-001: MOVI D0,#0 is width-polymorphic.
+  const uint32_t zero[] = {0x2f00e400u, enc_ret()};
+  // IR-R2-D5-001: FADD D2,D0,D1; CMP WZR,WZR; FCSEL S0,S2,S1,EQ.
+  const uint32_t fcsel[] = {0x1e612802u, 0x6b1f03ffu, 0x1e210c40u, enc_ret()};
+  for (const auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile})
+    for (const auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64})
+      for (const auto words : {pair, consumed, zero, fcsel}) {
+        for (const bool explicit_scalar : {false, true}) {
+          if (explicit_scalar && words != pair) continue;
+          hex::Arena out, scratch;
+          out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+          scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+          IrV2Inputs in{};
+          in.words = words;
+          in.word_count = words == zero ? 2u : 4u;
+          in.base_addr = kBase;
+          in.output_intent = intent;
+          in.abi_variant = abi;
+          auto ctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+          if (words == zero || explicit_scalar) {
+            const auto* type = explicit_scalar ? "uint64_t" : "long double";
+            CHECK(ctx->set_func("f", 1u, type, std::strlen(type)) == HEX_OK);
+            in.user_ctx = ctx.get();
+          }
+          IrV2Result res{};
+          auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+          if (words == zero && abi == Arm64AbiVariant::AAPCS64) {
+            CHECK(st == HEX_ERR_UNSUPPORTED && !res.text);
+            continue;
+          }
+          CHECK(st == HEX_OK && res.text && res.validate.ok && !res.loss_flags);
+          if (words == zero) {
+            CHECK(std::strstr(res.text, "long double f("));
+            CHECK(std::strstr(res.text, "return 0.0;"));
+          } else if (words == fcsel) {
+            CHECK(std::strstr(res.text, "double from; uint64_t to;"));
+            CHECK(std::strstr(res.text, "uint32_t from; float to;"));
+            CHECK(std::strstr(res.text, ".from = fa1 + fa2"));
+          } else if (words == pair && !explicit_scalar) {
+            CHECK(std::strstr(res.text, "hex_ret_gp2_t sub_"));
+            CHECK(std::strstr(res.text, ".r0 = a2 + a1;"));
+            CHECK(std::strstr(res.text, ".r1 = a2 ^ a1;"));
+            CHECK(std::strstr(res.text, "return __gp2_ret;"));
+          } else {
+            CHECK(!std::strstr(res.text, "hex_ret_gp2_t"));
+            CHECK(std::strstr(res.text, explicit_scalar ? "return a2 + a1;" : "return (a2 ^ a1) + a1;"));
+          }
+        }
+      }
+}
+
 static void test_return_42() {
   const uint32_t prog[] = {
       enc_movz_w(0u, 42u),  // mov w0, #42
@@ -10294,6 +10349,7 @@ int main() {
   test_outgoing_stack_at_equal_or_distinct_sp_join();
   test_post_callargs_dce_dead_vs_live_x8_loop();
   test_recursive_call_uses_enclosing_arity();
+  test_leaf_return_lanes();
   test_return_42();
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();
