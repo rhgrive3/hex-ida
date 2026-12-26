@@ -810,10 +810,14 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           if (excerpt) main?.append(excerpt);
           else if (clue && !claim.source?.structuralOnly) main?.append(h('span', 'ui-finding-clue', clue));
         }
-        if (!site) return row;
-        // The row explains the finding; the button beside it goes straight to the code.
         const wrap = h('div', 'ui-finding-row');
         wrap.nativeDetail = () => findingDetail(claim, site);
+        if (!site) {
+          if (!featured || !globalThis.matchMedia?.(WIDE_WINDOW)?.matches) return row;
+          wrap.append(row);
+          return wrap;
+        }
+        // The row explains the finding; the button beside it goes straight to the code.
         wrap.append(row, uiButton(text('コード', 'Code'), {
           cls:'ui-secondary-action ui-finding-code', icon:'code',
           ariaLabel:text(`${claimTitle(claim)}のコードを開く`, `Open code for ${claimTitle(claim)}`),
@@ -827,11 +831,21 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         const head = h('div', 'nt-detail-head');
         head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
         const facts = h('dl', 'nt-ins-facts');
-        facts.append(h('dt', null, text('場所', 'Location')), h('dd', 'mono', claimPlace(app, claim, site)));
+        const at = claimPlace(app, claim, site);
+        if (at) facts.append(h('dt', null, text('場所', 'Location')), h('dd', 'mono', at));
         const reasons = claimReasons(claim);
         const actions = h('div', 'nt-detail-actions');
+        const place = safeNonNegativeBigInt(claim.address);
+        const top = claim.source?.top;
+        // The same first step as on the page of the finding.
+        if (site) actions.append(uiButton(text('コードを開く', 'Open code'), { cls:'ui-primary-action', onClick:() => openClaimCode(app, router, site) }));
+        else if (place != null) actions.append(uiButton(text('この場所を開く', 'Open this location'), { cls:'ui-primary-action', onClick:() => router.navigate(`/code/${place.toString()}`) }));
+        if (!site && top?.kind === 'field' && top.className && top.field) actions.append(uiButton(text('使う場所を探す', 'Find where it is used'), {
+          cls:'ui-primary-action',
+          onClick:() => import('../panels.js').then((panels) => panels.showField(app, top.className, top.field))
+            .catch(() => toast(text('使う場所を表示できませんでした。', 'Could not show where it is used.'))),
+        }));
         actions.append(
-          uiButton(text('コードを開く', 'Open code'), { cls:'ui-primary-action', onClick:() => openClaimCode(app, router, site) }),
           uiButton(text('根拠をすべて見る', 'All evidence'), { cls:'ui-secondary-action', onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`) }),
         );
         pane.append(head, facts, actions);

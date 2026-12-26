@@ -118,10 +118,11 @@ async function findings() {
     await check(`${name}: REG-FINDING-TO-CODE: its page opens the same place, above the reasons`, async () => {
       await go(page, '/results');
       await page.locator('[data-screen="results"] button.ui-list-row').filter({ hasText: 'HP・体力' }).click();
-      const detail = page.locator('[data-screen="finding"]');
+      // Beside the list in a wide window, a page of its own on a phone.
+      const detail = page.locator(width < 900 ? '[data-screen="finding"]' : '.nt-detail');
       const button = detail.getByRole('button', { name: 'コードを開く', exact: true });
       await button.waitFor();
-      assert.ok((await button.boundingBox()).y < (await detail.locator('.ui-reason-list').first().boundingBox()).y);
+      assert.ok((await button.boundingBox()).y < (await detail.locator('.ui-reason-list, .nt-detail-reasons').first().boundingBox()).y);
       await button.click();
       await atUpdate();
     });
@@ -136,7 +137,7 @@ async function findings() {
       await rows.first().waitFor();
       assert.equal(await page.getByRole('button', { name: 'HP・体力のコードを開く' }).count(), 0);
       await rows.filter({ hasText: 'HP・体力' }).click();
-      const detail = page.locator('[data-screen="finding"]');
+      const detail = page.locator(width < 900 ? '[data-screen="finding"]' : '.nt-detail');
       await detail.getByRole('button', { name: '使う場所を探す' }).click();
       const sheet = page.locator('#overlays .sheet:not(.parked)');
       await sheet.filter({ hasText: 'BattleManager.' }).waitFor();
@@ -272,11 +273,12 @@ async function columns() {
     assert.equal(await scroller.evaluate((n) => n.scrollTop), top);
     await page.setViewportSize({ width: 1440, height: 900 });
   });
-  await check('desktop: REG-WORKBENCH-COLUMNS: the docked assistant takes the place of the list, not of the code', async () => {
+  await check('desktop: REG-WORKBENCH-COLUMNS: the docked assistant takes the place of the assembly, not of the code or the sidebar', async () => {
     await pseudocode(page, '_apply_damage');
     await page.locator('.ai-launcher').first().click();
     await page.locator('.ai-panel .ai-panel-head').waitFor();
-    await list.waitFor({ state: 'hidden' });
+    await pane.waitFor({ state: 'hidden' });
+    assert.ok(await list.isVisible(), 'the sidebar is part of the window');
     const code = await page.locator('.ui-pseudocode').boundingBox();
     assert.ok(code.width >= 400, JSON.stringify(code));
     await page.locator('.ai-panel .ai-panel-head > :last-child').click();
@@ -289,7 +291,8 @@ async function columns() {
     assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('ui-asm-strip')), 'focus stays where the pane was');
     await load(page);
     await pseudocode(page, '_apply_damage');
-    assert.ok((await list.boundingBox()).width <= 60);
+    // The sidebar keeps the navigation; the names under it are gone.
+    assert.equal(await list.locator('.ui-function-list-row').filter({ visible: true }).count(), 0);
     assert.equal(await pane.count(), 0);
     // Without room the strip is gone too, not a loose button under the code.
     await page.setViewportSize({ width: 820, height: 900 });
@@ -328,8 +331,9 @@ async function columns() {
 async function narrower() {
   for (const [name, width, height, options, wants] of [
     ['phone', 393, 852, {}, { list: false, pane: false }],
-    ['tablet', 820, 1180, {}, { list: false, pane: false }],
-    ['small desktop', 1100, 800, {}, { list: false, pane: true }],
+    // A tablet has the sidebar of a desktop window; the assembly column needs more room.
+    ['tablet', 820, 1180, {}, { list: true, pane: false }],
+    ['small desktop', 1100, 800, {}, { list: true, pane: true }],
     ['touch laptop', 1366, 1024, { hasTouch: true, isMobile: true }, { list: true, pane: true, row: 44 }],
   ]) {
     const { page, errors, close } = await open(width, height, options);
@@ -426,7 +430,8 @@ async function frame() {
       const box = await page.locator('.ui-pseudocode').boundingBox();
       assert.ok(box.y <= wants.top, `code starts at ${box.y}`);
       // What a finger needs too keeps its size; what sits beside the code does not.
-      for (const node of await page.locator('.ui-bottom-nav .ui-nav-item, #ai-launcher').all()) assert.ok((await node.boundingBox()).height >= 44);
+      // These windows are driven by a mouse: 28 px, as in other desktop apps (44 with a finger, see browser.mjs).
+      for (const node of await page.locator('.ui-bottom-nav .ui-nav-item, #ai-launcher').all()) assert.ok((await node.boundingBox()).height >= 28);
       const strip = await page.locator('.ui-code-toolbar').first().boundingBox();
       assert.ok(strip.height <= 36, `toolbar ${strip.height}`);
     });
@@ -434,9 +439,9 @@ async function frame() {
       const lit = () => page.evaluate(() => {
         const canvas = document.querySelector('.ui-file-map canvas');
         const { data } = canvas.getContext('2d').getImageData(0, canvas.height - 1, canvas.width, 1);
-        // The colour of the open function in the dark and in the light palette.
-        const marks = [[0x5c, 0xf2], [0x0b, 0x9d]];
-        for (let x = 0; x < canvas.width; x++) if (marks.some(([r, g]) => data[x * 4] === r && data[x * 4 + 1] === g)) return x / canvas.width;
+        // The colour of the open function, from the palette of the page.
+        const [r, g] = getComputedStyle(document.documentElement).getPropertyValue('--map-current').trim().match(/[0-9a-f]{2}/gi).map((v) => parseInt(v, 16));
+        for (let x = 0; x < canvas.width; x++) if (data[x * 4] === r && data[x * 4 + 1] === g) return x / canvas.width;
         return -1;
       });
       await page.waitForTimeout(400);
