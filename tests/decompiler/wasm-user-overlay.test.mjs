@@ -992,3 +992,21 @@ test('#10186 ARM64 keeps an updated integer receiver assignable with its origina
   assert.ok(plain.includes('Widget *this'));
   assert.ok(plain.includes('return this->height;'));
 });
+
+test('#10186 grouped ARM64 writes after statement keywords preserve integer storage', () => {
+  const run = body => applyWasmUserOverlay({
+    pseudocode: ['int64_t f(int64_t a1, int i)', '{', '    ' + body, '    return a1;', '}'].join('\n'),
+  }, {
+    arch: 'arm64', addr: 4096n, notes: { vars: new Map([['4096:a1', 'selfObj']]) },
+    cxxEvidence: { receiver: 'x0', className: 'Widget' },
+  }).pseudocode;
+  for (const body of ['if (i) use(i); else (a1) += 8;', 'do ((a1))++; while (i--);',
+    'use(*(int32_t *)a1++);', 'use(i * a1--);']) {
+    const out = run(body);
+    assert.ok(out.includes('int64_t f(int64_t selfObj, int i)'), out);
+    assert.ok(out.includes(body.replaceAll('a1', 'selfObj')), out);
+  }
+  const indirect = run('*(int32_t *)(a1) += 8;');
+  assert.ok(indirect.includes('Widget *selfObj'), indirect);
+  assert.ok(indirect.includes('*(int32_t *)(selfObj) += 8;'));
+});

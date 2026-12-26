@@ -1093,7 +1093,9 @@ function operandNeighbors(at, i) {
   // result of the call that participates in the arithmetic.
   while (at(left) === '(' && at(right) === ')') {
     const owner = at(left - 1);
-    if (owner && VALID_IDENT_RE.test(owner) && owner !== 'return') break;
+    // #10186: else (a1) += 8 and do (a1)++ group the lvalue. Treating
+    // these keywords as calls hides the write (wasm-user-overlay.test.mjs).
+    if (owner && VALID_IDENT_RE.test(owner) && !['return', 'else', 'do'].includes(owner)) break;
     left--;
     right++;
   }
