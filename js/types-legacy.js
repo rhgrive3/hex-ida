@@ -143,11 +143,63 @@ function decide(evi) {
   return { type: typeFromAccess(bytes, { signed: evi.signed > evi.unsigned }), conf: 0.65 };
 }
 
+// REG-10194-FRAME (issue-5660-types-legacy-register-text-strict):
+// STP FP,LR,[SP,#-16]! and LDP FP,LR,[SP],#16 reference the same
+// frame record. Exclude only these accesses, never the whole SP slot.
+function frameRecordAccesses(insns) {
+  const records = new Set();
+  const saved = new Map();
+  // Only consider the contiguous register-save sequence at entry. A
+  // matching pair later in the body can be an ordinary local array.
+  const preserved = reg => typeof reg === 'string' && /^x(?:19|2[0-8])$/.test(reg);
+  let frameSize = 0n;
+  let prologue = true;
+  for (const insn of insns) {
+    const m = insn.memory;
+    const first = insn.ops?.[0]?.text, second = insn.ops?.[1]?.text;
+    const pair = m?.stack && m.base === 'sp' && m.size === 16 && !m.indexed &&
+      typeof m.disp === 'bigint' && ((first === 'x29' && second === 'x30') ||
+        (preserved(first) && preserved(second) && first !== second));
+    if (prologue && pair && insn.mnemonic === 'stp') {
+      if (m.mode === 'pre' && m.disp === m.writebackDisp && m.disp <= -16n && m.disp % 16n === 0n) {
+        saved.clear();
+        frameSize = -m.disp;
+        saved.set(0n, insn);
+        continue;
+      }
+      if (m.mode === 'offset' && m.disp >= 0n && m.disp + 16n <= frameSize) {
+        saved.set(m.disp, insn);
+        continue;
+      }
+    }
+    if (prologue && !saved.size) {
+      if (['bti','paciasp','pacibsp','nop'].includes(insn.mnemonic)) continue;
+      const allocation = insn.ops?.[2]?.value;
+      if (insn.mnemonic === 'sub' && first === 'sp' && second === 'sp' &&
+          typeof allocation === 'bigint' && allocation > 0n && allocation % 16n === 0n) {
+        frameSize = allocation;
+        continue;
+      }
+    }
+    prologue = false;
+    const store = pair && insn.mnemonic === 'ldp' && saved.get(m.disp);
+    if (store && store.ops[0].text === first && store.ops[1].text === second &&
+        ((store.memory.mode === 'pre' && m.mode === 'post' && m.writebackDisp === -store.memory.disp) ||
+         (store.memory.mode === 'offset' && m.mode === 'offset'))) {
+      records.add(store);
+      records.add(insn);
+      saved.delete(m.disp);
+    }
+    if (insn.writes?.includes('sp') || insn.isReturn) saved.clear();
+  }
+  return records;
+}
+
 /**
  * 関数 1 つぶんの型推定。
  *
  * @param {{argRegs?: Array<number>, calls?: Array<{name?: string, row?: number}>, facts?: any, instructions?: Array<any>}} model  blocks.js の Semantic Model
- * @returns {{args:Array, locals:Array, ret:object}}
+ * @returns {{args:Array, locals:Array, ret:{type:string,conf:number,why:Array,source?:string}}}
  *   args   [{reg:'x0', index:0, type, conf, why:[]}]
  *   locals [{slot:'sp+16', offset, type, conf, why:[]}]
  *   ret    {type, conf, why:[]}
@@ -179,6 +231,7 @@ export function inferTypes(model) {
   };
   const canonicalGpr = (value) => gprView(value)?.reg || null;
 
+  const frameRecords = frameRecordAccesses(insns);
   for (const insn of insns) {
     const base = (insn.mnemonic || '').toLowerCase();
     const ops = Array.isArray(insn.ops) ? insn.ops : [];
@@ -212,7 +265,7 @@ export function inferTypes(model) {
     };
 
     /* メモリの読み書き。幅と符号がここで分かる */
-    if (insn.memory) {
+    if (insn.memory && !frameRecords.has(insn)) {
       const m = insn.memory;
       const shape = accessShape(base) || {};
       const wide = ops[0] && ops[0].k === 'reg' ? widthOfRegisterName(ops[0].text) : null;

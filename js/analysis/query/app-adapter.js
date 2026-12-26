@@ -11,7 +11,7 @@ import { selectJevRecoveryPlan } from './jev-recovery.js';
 import { withCxxReturnedMemberPreference } from './cxx-semantic-preference.js';
 import { jevShortlist } from '../../pinpoint.js';
 import { buildCTranslationUnit } from './translation-unit.js';
-import { inferTypes } from '../../types.js';
+import { inferFunctionTypes, objcDeclaration, objcDisplaySignature } from '../../types.js';
 import { resolveABIPlugin } from '../../targets/abi/index.js';
 import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
@@ -2589,7 +2589,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const id = scope?.functionId ?? scope?.address ?? scope;
       const result = await loadFunction(id, options);
       const model = result?.value?.model;
-      return model ? wrap(inferTypes(model), result.status?.completeness, { inference:true }) : unsupported(id, 'typed-function-projection-unavailable');
+      return model ? wrap(inferFunctionTypes(app, model), result.status?.completeness, { inference:true }) : unsupported(id, 'typed-function-projection-unavailable');
     },
 
     async evidence(_snapshot, query = {}, page = {}, options = {}) {
@@ -2676,8 +2676,11 @@ export function createAppAnalysisQueryAdapter(app) {
       // Every producer result crosses the same explicit DTO boundary, so the
       // canonical semantic path, an app-owned getDecompile() and the legacy
       // ARM64 decompiler cannot drift apart.
+      let displayDeclaration = null;
       const publish = (value, completeness = null, status = {}) => {
-        const { value:published, withheld, unexpected } = publicDecompilerProjection(value);
+        const { value:published, withheld, unexpected } = publicDecompilerProjection(
+          displayDeclaration ? objcDisplaySignature(value, displayDeclaration) : value,
+        );
         const valueCompleteness = completenessOf(value, 'complete');
         const baseCompleteness = completeness != null
           ? weakestCompleteness([completeness, valueCompleteness])
@@ -2725,6 +2728,9 @@ export function createAppAnalysisQueryAdapter(app) {
       const cachedDecompiler = result?.value?.decompiler ?? null;
       const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
       const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
+      if (globalDisplay && !functionPrototype && !startPatchSize && address != null && requestedObjcSyntax !== 'c') {
+        displayDeclaration = objcDeclaration(app, address);
+      }
       let rebuildCacheMeta = null;
       if (
         cachedDecompiler
@@ -2795,7 +2801,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${globalDisplay}|${displayDeclaration?.encoding ?? ''}|${postCxxKey}`
         : null;
       const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {

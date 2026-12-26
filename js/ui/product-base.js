@@ -65,7 +65,7 @@ import {
   codeElementHasIdentifier,
 } from './decompiler-provenance.js';
 import { createAssemblyPane } from './assembly-pane.js';
-import { createFunctionSidebar } from './function-sidebar.js';
+import { addNameBreaks, createFunctionSidebar } from './function-sidebar.js';
 import { createFileMap } from './file-map.js';
 import { WIDE_WINDOW } from './window-size.js';
 import { indexColumns } from './index-columns.js';
@@ -1442,6 +1442,12 @@ function runInvestigation(app, query) {
   });
 }
 
+const PURPOSE_GROUPS = [
+  { id: 'battle', label: ['戦闘', 'Battle'], ids: ['hp', 'attack', 'damage', 'cooldown', 'speed'] },
+  { id: 'goods', label: ['お金とアイテム', 'Money and items'], ids: ['money', 'battle-money', 'item', 'purchase'] },
+  { id: 'other', label: ['記録と広告', 'Records and ads'], ids: ['score', 'medal', 'ads'] },
+];
+
 export function renderInvestigate(app, router, route = null, routeContext = {}) {
   const s = screen(text('調べる', 'Investigate'), {
     id: 'investigate',
@@ -1506,8 +1512,21 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     { id: 'speed', label: text(...GOAL_BUTTON_LABELS.speed), query: text('移動速度を設定する処理', 'where movement speed is set') },
   ]) {
     presetLabels.set(preset.id, preset.label || preset.query);
-    commonGoals.append(goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset)));
+    const chip = goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset));
+    chip.dataset.group = PURPOSE_GROUPS.find((group) => group.ids.includes(preset.id))?.id || 'other';
+    commonGoals.append(chip);
   }
+  // Shown where the purposes stand in one column (a phone).
+  for (const group of PURPOSE_GROUPS) {
+    const heading = h('h3', 'ui-purpose-group', text(...group.label));
+    heading.dataset.group = group.id;
+    commonGoals.append(heading);
+  }
+  // The examples belong to the empty field: a phone shows them while it is in
+  // use, and a moment longer so that a tap on one still lands.
+  let leaving = 0;
+  hero.root.addEventListener('focusin', () => { clearTimeout(leaving); hero.root.classList.add('is-asking'); });
+  hero.root.addEventListener('focusout', () => { clearTimeout(leaving); leaving = setTimeout(() => hero.root.classList.remove('is-asking'), 250); }); // clock-ok: lets a tap land (UI only)
   if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
   hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
 let disposed = false;
@@ -2849,6 +2868,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // distant addresses and stop automatically growing very large queries.
       const list = virtual.root;
       if (queryOffset === 0 && items.length < 2000) {
+        more.classList.add('is-auto'); // the list goes on by itself
         list.addEventListener('scroll', () => {
           if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
               list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();
@@ -3113,12 +3133,20 @@ function renderExplorer(app, router, route, routeContext = {}) {
     };
     if (scope === 'external') {
       const items = externalItems(app, q);
-      showRows(items, (item) => listRow({
+      // On a narrow table every system library would read "/System/Library/…":
+      // the folder is its own span so the file name can stand alone there.
+      const namedPath = (row, name) => {
+        const cut = String(name || '').lastIndexOf('/') + 1;
+        const title = row.querySelector('.ui-list-row-title');
+        if (title && cut > 0 && cut < name.length) { title.title = name; title.replaceChildren(h('span', 'ui-path-folder', name.slice(0, cut)), name.slice(cut)); }
+        return row;
+      };
+      showRows(items, (item) => namedPath(listRow({
         title: item.name,
         subtitle: item.addr != null ? addressText(item.addr) : (item.kind === 'dylib' ? text('外部ライブラリ', 'Dynamic library') : text('外部シンボル', 'External symbol')),
         action: item.addr != null ? makeAddrRowAction(item.addr, item.name) : null,
         onClick: item.addr != null ? () => { void openDataOrXrefTarget(app, router, item.addr, { label: item.name }); } : null,
-      }), text('外部ライブラリ情報がありません。', 'No external library information is available.'));
+      }), item.kind === 'dylib' ? item.name : ''), text('外部ライブラリ情報がありません。', 'No external library information is available.'));
       return;
     }
     if (scope === 'strings') {
@@ -4794,6 +4822,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           extraToolbarActions,
           hostViewMenu: true,
+          wrapFile: app.store.get('fileInfo'),
           functionComment,
           initialAddr,
           onSelectAddress:onLineSelected,
@@ -6097,7 +6126,9 @@ const DECOMPILE_WARNING_TEXT = [
   [/^unshown-exception-code:(\d+)$/, (m) => [`例外が起きたときの後片付けのコード（${m[1]} か所、関数の呼び出しを含む）は、疑似Cに出ていません。アセンブリで確認してください。`, `Exception clean-up code (${m[1]} place${m[1] === '1' ? '' : 's'}, with function calls) is not in this pseudocode. See the assembly.`]],
   [/^unresolved-indirect-branch$/, () => ['行き先が分からない間接分岐があり、その先の処理は出ていません。', 'An indirect branch could not be resolved; the code behind it is missing.']],
   [/^unresolved-indirect-call$/, () => ['呼び出し先が分からない間接呼び出しがあります。', 'Some indirect calls have an unknown target.']],
-  [/^dropped-tail-call$/, () => ['関数の最後で別の関数へ移る呼び出しが省かれています。', 'A tail call at the end of the function is missing.']],
+  // REG-10194-TAIL (issue-bainary-L6-prelude-fold): BR x1 can be printed
+  // as a call. The IR flag records an unproven forwarded return.
+  [/^dropped-tail-call$/, () => ['末尾の呼び出しで、戻り値がどう引き継がれるか確認できません。', 'How the tail call forwards its return value is uncertain.']],
   [/^cfg-incomplete$/, () => ['関数の流れを最後まで追えず、出ていない処理があります。', 'The control flow is incomplete; some code is missing.']],
   [/^output-truncated$/, () => ['長すぎるため、途中までの表示です。', 'The output was cut off because it is too long.']],
 ];
@@ -6351,6 +6382,11 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     requireFile(app, () => {
       if (action === 'xrefs') showXrefs(app, address);
       else if (action === 'patch') inlinePatchAddress(app, address);
+      else if (action.startsWith('view:')) {
+        const start = app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null;
+        if (start == null) openPseudocode(null, address);
+        else router.navigate(functionTabPath(BigInt(start), action.slice(5)));
+      } else if (action === 'flow') onLineAction({ detail: { action: 'view:flow', address } });
       else if (action === 'pseudo') openPseudocode(app.symbols?.functionAt?.(address)?.start ?? app.symbols?.functionStartAt?.(address) ?? null, address);
     });
   };
@@ -7153,7 +7189,10 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       } else if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
       const symbol = ['function', 'external', 'data'].includes(item.kind);
       const title = h('span', 'ui-command-result-title' + (symbol ? ' mono' : ''), symbol ? prettyName(item.title) : item.title);
-      if (symbol) title.title = item.title;
+      if (symbol) {
+        title.title = item.title;
+        addNameBreaks(title);
+      }
       left.append(title);
       if (item.note) left.append(h('span', 'ui-command-result-note', item.note));
       const rightText = (
@@ -7298,6 +7337,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     refreshHint();
     scheduleDropdown();
   });
+  // REG-10194-LIVE-SEARCH: a query typed while the binary opens can
+  // initially match just strings. Refresh when the method names arrive.
+  const unsubscribeSymbols = app.store?.subscribe?.((_state, patch) => {
+    if (document.activeElement !== input || !input.value.trim() || results.hidden || activeIndex > 0) return;
+    if (patch && ('symbolsGen' in patch || 'symbolsReady' in patch)) scheduleDropdown();
+  });
   input.addEventListener('focus', () => { scheduleDropdown(); });
   // Keep the selected row until submit, just as option clicks keep focus.
   // Any other blur (including iPad Done) must clear even a fresh list.
@@ -7372,6 +7417,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
   const destroy = () => {
     cancelPendingSubmit();
+    unsubscribeSymbols?.();
     hideResults();
     document.removeEventListener('pointerdown', onDocPointerDown);
     window.removeEventListener('resize', onViewportOmniboxSync);
@@ -7509,12 +7555,15 @@ export function installProductUI(app, { beforeStart } = {}) {
   const syncFunctionSidebar = () => {
     const id = router?.current?.route?.id;
     const visible = !!app.store?.get?.('fileInfo') && (id === 'code' || id === 'function');
-    functionSidebar.setVisible(visible);
+    // On a phone the list slides in with the navigation, from any screen.
+    const slidIn = document.getElementById('app')?.classList.contains('nt-side-open') === true;
+    functionSidebar.setVisible(visible || (slidIn && !!app.store?.get?.('fileInfo')));
     fileMap.setVisible(visible);
     fileMap.markCurrent();
   };
   const onFunctionsChanged = () => { functionSidebar.invalidate(); fileMap.invalidate(); };
   document.addEventListener('hex:symbol-renamed', onFunctionsChanged);
+  document.addEventListener('hex:source-list', syncFunctionSidebar);
   document.addEventListener('hex:notes-attached', onFunctionsChanged);
   const unsubMapBookmarks = app.bookmarks?.subscribe?.(() => fileMap.invalidate()) || null;
   const unsubFunctionSidebar = app.store?.subscribe?.((_state, patch) => {
@@ -8572,6 +8621,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     document.removeEventListener('hex:symbol-renamed', onFunctionsChanged);
     document.removeEventListener('hex:notes-attached', onFunctionsChanged);
     if (typeof unsubFunctionSidebar === 'function') unsubFunctionSidebar();
+    document.removeEventListener('hex:source-list', syncFunctionSidebar);
     functionSidebar.destroy();
     if (typeof unsubMapBookmarks === 'function') unsubMapBookmarks();
     fileMap.destroy();

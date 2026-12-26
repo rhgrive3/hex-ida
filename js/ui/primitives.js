@@ -94,6 +94,10 @@ const REASONS = {
     '関数のアドレスが不正です。有効なアドレスを指定してください。',
     'The function address is invalid.',
   ],
+  'swift-metadata-incomplete': [
+    'Swiftの型情報は一部のみ取得できました。',
+    'Only part of the Swift type information was available.',
+  ],
   'result-limit': [
     '表示件数の上限に達したため、一部の結果のみ表示しています。条件を絞ると目的の項目を見つけやすくなります。',
     'Reached the display limit, so only part of the results are shown. Narrow your query to find specific matches.',

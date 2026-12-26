@@ -459,6 +459,10 @@ export async function scanStringBatch({
       min: 4,
       maxBytes,
       limit: requestLimit,
+      // REG-10194-PAGES: UTF-8 and UTF-16 may share an address. Keep
+      // startOffset for older providers, use row identity on paged workers.
+      pageStart: cursor.acceptedInRegion,
+      pageSize: remainingLimit,
     };
     if (cursor.byteOffset > 0) params.startOffset = cursor.byteOffset;
     if (autoWasm) params.autoWasm = true;
@@ -475,8 +479,10 @@ export async function scanStringBatch({
     const prevByteOffset = cursor.byteOffset;
     const prevAddedInRegion = cursor.acceptedInRegion;
     const resScanned = Number(res?.scannedBytes || 0);
-    const deltaScanned = resScanned > prevByteOffset ? resScanned - prevByteOffset : (params.startOffset ? resScanned : 0);
-    scannedBytes += deltaScanned;
+    const paged = res?.pageStart === prevAddedInRegion;
+    const chargeThrough = offset => {
+      scannedBytes += Math.max(0, Math.min(regionSize, offset) - prevByteOffset);
+    };
 
     let rawRows = null;
     try {
@@ -508,7 +514,7 @@ export async function scanStringBatch({
       } else if (typeof row.addr === 'bigint' && typeof region.vmAddr === 'bigint') {
         itemOffset = Number(row.addr - region.vmAddr);
       }
-      if (itemOffset < prevByteOffset) continue;
+      if (!paged && itemOffset < prevByteOffset) continue;
 
       const textStr = String(row.text ?? '');
       if (!budget.accept(textStr)) {
@@ -524,6 +530,7 @@ export async function scanStringBatch({
     }
 
     if (stoppedMidRegion) {
+      chargeThrough(cursor.byteOffset);
       if (!skippedRegions.includes(region)) skippedRegions.push(region);
       break;
     }
@@ -531,16 +538,18 @@ export async function scanStringBatch({
     if (res?.capped) {
       budget.truncationReason ||= res.truncationReason || 'result-budget';
       if (!skippedRegions.includes(region)) skippedRegions.push(region);
-      // Avoid infinite loop if backend returned capped without advancing
-      if (cursor.acceptedInRegion === prevAddedInRegion && cursor.byteOffset <= prevByteOffset) {
-        cursor.regionIndex += 1;
-        cursor.byteOffset = 0;
-        cursor.acceptedInRegion = 0;
+      chargeThrough(cursor.byteOffset);
+      // REG-10194-PAGES: skipping a stalled capped region incorrectly
+      // certified a missing suffix (including newCount) as complete.
+      if (cursor.acceptedInRegion === prevAddedInRegion) {
+        backendIncomplete = true;
+        break;
       }
       if (budget.exhausted) break;
       continue;
     }
 
+    chargeThrough(resScanned);
     if (res?.complete === false && maxBytes >= regionSize) {
       backendIncomplete = true;
       if (!skippedRegions.includes(region)) skippedRegions.push(region);
@@ -565,9 +574,8 @@ export async function scanStringBatch({
         }
         // Prevent spin if backend did not advance
         if (cursor.byteOffset <= prevByteOffset) {
-          cursor.regionIndex += 1;
-          cursor.byteOffset = 0;
-          cursor.acceptedInRegion = 0;
+          backendIncomplete = true;
+          break;
         }
       }
       continue;

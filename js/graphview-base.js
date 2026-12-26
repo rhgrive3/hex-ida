@@ -289,6 +289,9 @@ function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}
     }
     // The function workspace reserves a separate grid row for zoom controls.
     if (wrap.closest?.('.ui-graph-shell')) viewH = Math.max(0, viewH - bar.offsetHeight);
+    // REG-10194-GRAPH-SHEET: account for the sticky overlay and bottom
+    // inset when fitting a call graph, without removing pinch or pan.
+    else if (wrap.closest?.('.call-graph-body')) viewH = Math.max(0, viewH - bar.offsetHeight - 10);
   };
   /* A graph that fits vertically lets vertical swipes and wheel scroll the
      page (touch-action: pan-y via .graph-fits-y) instead of trapping them. */

@@ -3,6 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { closeSourceList, openSourceList } from './phone-shell.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm' };
 let failures = 0;
@@ -186,10 +188,12 @@ async function testEngine(browserType, engine, baseUrl) {
       tab: window.__hexUi.router.current?.params?.tab,
       selected: window.__app.viewer.selectedRow,
       overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      targets: [...document.querySelectorAll('.ui-bottom-nav .ui-nav-item')].map((n) => n.getBoundingClientRect().height),
     }));
+    await openSourceList(page);
+    state.targets = await page.locator('.ui-bottom-nav .ui-nav-item').evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().height));
+    await closeSourceList(page);
     check(`${engine}: portrait→landscape preserves function route/tab/selection`, state.route === 'function' && state.address === fn && state.tab === 'pseudocode' && state.selected === 2, JSON.stringify(state));
-    check(`${engine}: landscape remains overflow-free with 44px task targets`, state.overflow <= 1 && state.targets.every((h) => h >= 44), JSON.stringify(state));
+    check(`${engine}: landscape remains overflow-free with 44px task targets`, state.overflow <= 1 && state.targets.length === 4 && state.targets.every((h) => h >= 44), JSON.stringify(state));
 
     await page.evaluate(async () => {
       const { menu } = await import('/js/ui.js');

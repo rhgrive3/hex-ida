@@ -146,3 +146,11 @@ test('#10170: the unproven arguments warning also covers calls printed with infe
   assert.match(warning, /inferred/);
   assert.doesNotMatch(warning, /arguments unknown/);
 });
+
+test('REG-10194-TAIL: the BR can be present while the forwarded return is unproven', () => {
+  const src = fs.readFileSync(path.resolve('js/ui/product-base.js'), 'utf8');
+  const warning = src.split('\n').find(line => line.includes('/^dropped-tail-call$/'));
+  assert.match(warning, /戻り値/);
+  assert.match(warning, /return value/);
+  assert.doesNotMatch(warning, /省かれています|is missing/);
+});

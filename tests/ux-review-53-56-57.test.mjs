@@ -540,3 +540,22 @@ test('5.3 formatCandidateReason falls back to hex address when caller/callee sym
     );
   });
 });
+
+test('REG-10194-PROGRESS: a resumable string scan identifies its coverage and does not invite a duplicate click', () => {
+  withLang('ja', () => {
+    let calls = 0;
+    const host = new FakeElement('div');
+    const notice = appendCompleteness(host, {
+      completeness:{complete:false, reasons:['result-limit','swift-metadata-incomplete']},
+      context:{strings:Object.assign([], {complete:false, canContinue:true, scannedRegions:1, totalRegions:15, scannedBytes:995000})},
+    }, {onContinue: async () => { calls++; }});
+    const text = notice.querySelector('.ui-status-message').textContent;
+    assert.match(text, /1 \/ 15/);
+    assert.match(text, /995,000/);
+    assert.match(text, /Swift/);
+    const button = notice.querySelector('.ui-status-action');
+    button.click();
+    button.click();
+    assert.equal(calls, 1);
+  });
+});
