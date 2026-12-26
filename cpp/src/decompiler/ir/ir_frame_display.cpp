@@ -467,6 +467,39 @@ class FrameNamer {
     return b_.clone_str(t.view());
   }
 
+  // REG-FRAME-CROSSING-WORDS (test_ir_frame_display_native): an escaped
+  // address with 8-byte accesses at +0 and +7 needs at least 15 bytes.
+  // A scalar member makes the latter access run into the following gap.
+  // Group only intersecting ranges. Contained subwords keep their scalar,
+  // and adjacent accesses alone give no evidence for a common buffer.
+  void name_crossing_ranges(uint32_t* order) {
+    for (uint32_t i = 0u; i < slot_count_; ++i) {
+      uint32_t j = i;
+      while (j && slots_[order[j - 1u]].off > slots_[i].off) {
+        order[j] = order[j - 1u];
+        --j;
+      }
+      order[j] = i;
+    }
+    for (uint32_t i = 0u; i < slot_count_;) {
+      const int64_t start = slots_[order[i]].off;
+      int64_t end = start, first_end = start;
+      bool escaped = false;
+      do {
+        const Slot& slot = slots_[order[i++]];
+        if (slot.off + slot.bytes > end) end = slot.off + slot.bytes;
+        if (slot.off == start) {
+          first_end = end;
+          escaped |= slot.bytes == 0u;
+        }
+      } while (i < slot_count_ && (slots_[order[i]].off == start || slots_[order[i]].off < end));
+      if (escaped && end > first_end && !overlaps(start, end)) {
+        fields_[field_count_++] = Field{start, 1u, static_cast<uint32_t>(end - start), CType::u(8u), true,
+                                        slot_name("local_", start), nullptr};
+      }
+    }
+  }
+
   bool layout() {
     // Gaps at most double the slots; each slot bounds two of them.
     const uint32_t cap = 4u * slot_count_ + 4u * kMaxSaves + 4u;
@@ -489,6 +522,7 @@ class FrameNamer {
       }
       i += n;
     }
+    name_crossing_ranges(order);
     // Name the most used slots. An access that overlaps a named slot in
     // another way stays an explicit `*(T*)` at its address.
     uint32_t n = 0u;

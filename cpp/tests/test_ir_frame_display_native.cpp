@@ -92,6 +92,25 @@ int main() {
     assert(lacks(display(overlap, "frame"), "struct stack_frame"));
   }
 
+  // REG-FRAME-CROSSING-WORDS: two 64-bit stores seven bytes apart,
+  // followed by a call with their base. The second store crosses the
+  // first slot's boundary. An adjacent independent word stays separate.
+  {
+    const uint32_t crossing[] = {
+        0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0xaa0003f3u, 0xf90007e1u, 0xf800f3e2u,
+        0xf9000fe3u, 0x910023e0u, 0x94000040u, 0xf94007e1u, 0xf9000261u, 0xa9437bfdu,
+        0xa9424ff4u, 0x910103ffu, 0xd65f03c0u};
+    const std::string c = display(crossing, "crossing");
+    assert(has(c, "uint8_t local_38[15];"));
+    assert(has(c, "uint8_t gap_29[1];"));
+    assert(has(c, "uint64_t local_28;"));
+    assert(has(c, "*(uint64_t*)frame.local_38 = a2;"));
+    assert(has(c, "*(uint64_t*)(frame.local_38 + 7) = a3;"));
+    assert(has(c, "frame.local_28 = a4;"));
+    assert(has(c, "(frame.local_38"));
+    assert(lacks(c, "&frame.local_38"));
+  }
+
   // X20 is also read as data: it is an implicit input and stays a parameter.
   const uint32_t data[] = {
       0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0xaa0003f3u, 0xf9000274u, 0x910023e0u, 0x94000040u,
