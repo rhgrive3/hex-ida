@@ -20,6 +20,7 @@
  * INV-005 compliant: ZERO imports from js/targets/architecture/.
  */
 
+import { arm64FieldOffset, arm64FieldSize } from '../core/arm64-field-layout.js';
 import { NoteStore } from '../names.js';
 import { autoWasmRequired } from '../core/wasm-auto-batch.js';
 
@@ -285,7 +286,7 @@ export function nativeOverlayOptions(options, addr) {
   return {...options,notes:wire};
 }
 
-function buildNotesIndex(notes) {
+function buildNotesIndex(notes, arm64) {
   const namesByAddr = new Map();
   const commentsByAddr = new Map();
   const varsByFuncSlot = new Map();
@@ -354,11 +355,7 @@ function buildNotesIndex(notes) {
       const offsetMap = new Map();
       for (const f of fieldList) {
         if (!f || typeof f !== 'object') continue;
-        const off = toBigIntSafe(f.offset ?? f.off ?? f.offsetBytes ?? f.byteOffset);
-        const fname = sanitizeIdentifier(f.name ?? f.fieldName ?? f.label);
-        if (off !== null && fname) {
-          offsetMap.set(off, { name: fname, type: sanitizeTypeString(f.type) });
-        }
+        addOverlayField(offsetMap, f, null, arm64);
       }
       if (offsetMap.size > 0) {
         structsByName.set(normName, offsetMap);
@@ -902,7 +899,18 @@ function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBl
 
 /* ── C++ Evidence Extraction ────────────────────────────────────────────── */
 
-function extractCxxOverlayInfo(cxxEvidence) {
+// PR #10186: a manual overlay can receive the same layout as native
+// binding, including Map entries and multiple size/offset aliases.
+function addOverlayField(fields, field, key, arm64) {
+  const name = sanitizeIdentifier(field.name ?? field.fieldName ?? field.label);
+  const offset = arm64 ? arm64FieldOffset(field, key)
+    : toBigIntSafe(field.offset ?? field.off ?? field.offsetBytes ?? field.byteOffset ?? key);
+  if (offset == null || !name) return;
+  const typed = arm64 || field.type != null || field.bytes != null || field.size != null || field.sizeBytes != null;
+  fields.set(BigInt(offset), { name, typed, type: sanitizeTypeString(field.type), size: arm64FieldSize(field) });
+}
+
+function extractCxxOverlayInfo(cxxEvidence, arm64) {
   if (!cxxEvidence || typeof cxxEvidence !== 'object') {
     return { active: false, className: null, receiverRegs: [], memberFields: new Map() };
   }
@@ -928,35 +936,13 @@ function extractCxxOverlayInfo(cxxEvidence) {
   const memberFields = new Map();
   const rawMembers = hasEntries(cxxEvidence.members) ? cxxEvidence.members : cxxEvidence.fields;
   if (Array.isArray(rawMembers)) {
-    for (const m of rawMembers) {
-      if (!m || typeof m !== 'object') continue;
-      const off = toBigIntSafe(m.offset ?? m.off ?? m.offsetBytes ?? m.byteOffset);
-      const fname = sanitizeIdentifier(m.name ?? m.fieldName ?? m.label);
-      if (off !== null && fname) memberFields.set(off, fname);
+    for (const member of rawMembers) {
+      if (member && typeof member === 'object') addOverlayField(memberFields, member, null, arm64);
     }
-  } else if (rawMembers instanceof Map) {
-    for (const [k, v] of rawMembers.entries()) {
-      if (v && typeof v === 'object') {
-        const off = toBigIntSafe(v.offset ?? v.off ?? v.offsetBytes ?? v.byteOffset ?? k);
-        const fname = sanitizeIdentifier(v.name ?? v.fieldName ?? v.label);
-        if (off !== null && fname) memberFields.set(off, fname);
-      } else {
-        const off = toBigIntSafe(k);
-        const fname = sanitizeIdentifier(v);
-        if (off !== null && fname) memberFields.set(off, fname);
-      }
-    }
-  } else if (rawMembers && typeof rawMembers === 'object') {
-    for (const [k, v] of Object.entries(rawMembers)) {
-      if (v && typeof v === 'object') {
-        const off = toBigIntSafe(v.offset ?? v.off ?? v.offsetBytes ?? v.byteOffset ?? k);
-        const fname = sanitizeIdentifier(v.name ?? v.fieldName ?? v.label);
-        if (off !== null && fname) memberFields.set(off, fname);
-      } else {
-        const off = toBigIntSafe(k);
-        const fname = sanitizeIdentifier(v);
-        if (off !== null && fname) memberFields.set(off, fname);
-      }
+  } else {
+    for (const [key, member] of iterateKeyValue(rawMembers)) {
+      const field = member && typeof member === 'object' ? member : { name: member };
+      addOverlayField(memberFields, field, key, arm64);
     }
   }
 
@@ -995,7 +981,7 @@ function resolveStructField(varName, offsetBig, varTypeMap, structsByName, cxxRe
     const structName = normalizeStructTypeName(varType);
     if (structName && structsByName.has(structName)) {
       const fieldEntry = structsByName.get(structName).get(offsetBig);
-      if (fieldEntry) return fieldEntry.name;
+      if (fieldEntry) return fieldEntry;
     }
   }
   return null;
@@ -1035,6 +1021,18 @@ function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
   return out;
 }
 
+// PR #10186, wasm-user-overlay.test.mjs. A uint64_t field at +16
+// cannot replace a uint32_t load or store at that same address. Only
+// accept an exact scalar cast, including its signedness, in manual text.
+function matchesFieldAccess(field, access) {
+  if (!field.typed) return true; // Legacy untyped overlays without an ARM64 target.
+  const cast = /^\*\s*\(\s*(u?int(8|16|32|64)_t|float|double)\s*\*\s*\)/.exec(access);
+  if (!cast || cast[1] !== field.type) return false;
+  const bytes = field.type === 'float' ? 4 : field.type === 'double' ? 8
+    : Number(cast[2]) / 8;
+  return field.size === 0 || field.size === bytes;
+}
+
 function rewriteStructDerefsInLine(
   line,
   varTypeMap,
@@ -1062,7 +1060,7 @@ function rewriteStructDerefsInLine(
       if (hasOffset && !innerByteCast.trim() && origNonBytePtrVars && origNonBytePtrVars.has(varName)) {
         continue;
       }
-      const fieldName = resolveStructField(
+      const field = resolveStructField(
         varName,
         offsetBig,
         varTypeMap,
@@ -1070,8 +1068,8 @@ function rewriteStructDerefsInLine(
         cxxReceiverVar,
         cxxMemberFields,
       );
-      if (!fieldName) continue;
-      out += cur.slice(last, m.index) + `${varName}->${fieldName}`;
+      if (!field || !matchesFieldAccess(field, m[0])) continue;
+      out += cur.slice(last, m.index) + `${varName}->${field.name}`;
       last = m.index + m[0].length;
     }
     if (last > 0) {
@@ -1570,7 +1568,12 @@ function resolveFunctionAddress(opts, metaLines, sourceMap, sigIdx) {
  * Japanese annotations to a WASM decompiler result without mutating inputs.
  *
  * @param {object} wasmResult `{ pseudocode, lines, sourceMap, ... }`
- * @param {object} [opts] `{ addr, notes, cxxEvidence, objcSyntax, beginner }`
+ * @param {{arch?: string, addr?: number|string|bigint, notes?: object, cxxEvidence?: object,
+ *   objcSyntax?: string, beginner?: boolean, [key: string]: unknown,
+ *   functionPrototype?: {name?: string, params?: {name: string, type: string}[]},
+ *   functionDwarfTypes?: {params?: Record<string, {name: string, isPointer: boolean,
+ *     byValIndirect?: boolean, paramIndex: number, regIdx: number, structName: string}>}
+ * }} [opts]
  * @returns {object}
  */
 export function applyWasmUserOverlay(wasmResult, opts = {}) {
@@ -1591,8 +1594,9 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   const sigIdx = findSignatureLineIndex(rawLines, metaLines);
   const { big: funcAddrBig, raw: rawFuncAddr } = resolveFunctionAddress(opts, metaLines, sourceMap, sigIdx);
 
-  const notesIndex = buildNotesIndex(opts.notes);
-  const cxxInfo = extractCxxOverlayInfo(opts.cxxEvidence);
+  const arm64 = ['arm64', 'arm64e', 'arm64_32', 'aarch64'].includes(opts.arch);
+  const notesIndex = buildNotesIndex(opts.notes, arm64);
+  const cxxInfo = extractCxxOverlayInfo(opts.cxxEvidence, arm64);
   const wantObjcC = opts.objcSyntax === 'c';
   const wantBeginner = opts.beginner === true;
 
@@ -1614,12 +1618,14 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   let cxxPrimaryOrigReg = null;
   if (cxxInfo.active) {
     const sigParamNames = new Set();
+    const pointerParams = new Set();
     if (sigIdx >= 0) {
       const m = matchSignatureLine(rawLines[sigIdx]);
       if (m && m[4]) {
         for (const p of splitTopLevelCommas(m[4])) {
           const parsed = parseParamEntry(p);
           if (parsed.name) sigParamNames.add(parsed.name);
+          if (parsed.type?.includes('*')) pointerParams.add(parsed.name);
         }
       }
     }
@@ -1630,6 +1636,12 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
 
     if (targetRegs.length > 0) {
       const primaryReg = targetRegs[0];
+      // PR #10186, wasm-first-migration.test.mjs: rebinding uint32_t*
+      // to Player* would silently change the stride of a1[4] and *a1.
+      if (arm64 && pointerParams.has(primaryReg)) {
+        cxxInfo.className = null;
+        cxxInfo.memberFields.clear();
+      }
       cxxPrimaryOrigReg = primaryReg;
       const userOverride = lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, primaryReg);
       if (userOverride) {
@@ -1670,12 +1682,8 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   // Reuse the scoped overlay's token handling only when both DWARF views
   // agree with the function and GP position. Never rename an existing
   // user symbol, a member, or a helper's identically named argument.
-  /** @type {{ functionPrototype?: {name?: string, params?: {name: string, type: string}[]},
-   *  functionDwarfTypes?: {params?: Record<string, {name: string, isPointer: boolean,
-   *    byValIndirect?: boolean, paramIndex: number, regIdx: number, structName: string}>} }} */
-  const metadata = opts;
-  const prototype = metadata.functionPrototype;
-  const bindings = metadata.functionDwarfTypes?.params;
+  const prototype = opts.functionPrototype;
+  const bindings = opts.functionDwarfTypes?.params;
   if (bindings && Array.isArray(prototype?.params) && !cxxInfo.active && sigIdx >= 0) {
     const sig = matchSignatureLine(rawLines[sigIdx]);
     const params = sig && sig[3] === prototype.name ? splitTopLevelCommas(sig[4]).map(parseParamEntry) : [];

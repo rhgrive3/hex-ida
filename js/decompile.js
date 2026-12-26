@@ -700,7 +700,7 @@ function tryWasmDecompile(model, opts) {
   if (overlayActive && !wasmRes.userContextApplied) {
     if (opts?.autoWasm) autoWasmRequired('user_context','native_overlay');
     return {
-      result: applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName }),
+      result: applyWasmUserOverlay(baseOut, { ...opts, arch, addr: baseAddr, name: funcName }),
       fallbackReason: null,
     };
   }

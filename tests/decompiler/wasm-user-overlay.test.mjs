@@ -878,3 +878,31 @@ test('REG-DWARF-STRUCT-ARG restores a proven struct parameter without capturing 
   const user = { ...opts('node'), notes: { vars: new Map([['4096:a1', 'marked']]) } };
   assert.match(applyWasmUserOverlay(input, user).pseudocode, /struct Node \*marked\)/);
 });
+
+test('#10186 manual ARM64 overlays only substitute fields with a proven scalar access', () => {
+  const pseudocode = [
+    'uint32_t f(uint64_t a1)', '{',
+    '    *(uint32_t*)((uint64_t)a1 + 16) = 1;',
+    '    return *(uint32_t*)(a1);', '}',
+  ].join('\n');
+  const run = (field, format) => {
+    const members = format([[0, field], [16, field]]);
+    return applyWasmUserOverlay({ pseudocode }, {
+      arch: 'arm64', cxxEvidence: { receiver: 'x0', className: 'Player', members },
+    }).pseudocode;
+  };
+  for (const format of [entries => new Map(entries), Object.fromEntries,
+    entries => entries.map(([offset, field]) => ({ offset, ...field }))]) {
+    const field = { name: 'hp', type: 'uint32_t', sizeBytes: 4 };
+    const good = run(field, format);
+    assert.match(good, /this->hp = 1;/);
+    assert.match(good, /return this->hp;/);
+    for (const change of [{ type: 'uint64_t', sizeBytes: 8 }, { sizeBytes: 8 }, { bytes: 8 },
+      { sizeBytes: '4' }, { type: 'float' }, { type: 'struct Nested' }, { type: undefined }]) {
+      const raw = run({ ...field, ...change }, format);
+      assert.doesNotMatch(raw, /->hp/);
+      assert.match(raw, /\*\(uint32_t\*\)\(\(uint64_t\)this \+ 16\) = 1;/);
+      assert.match(raw, /return \*\(uint32_t\*\)\(this\);/);
+    }
+  }
+});

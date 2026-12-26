@@ -878,3 +878,23 @@ test('#10186 NoteStore member types keep omitted sizes distinct from explicit la
   assert.doesNotMatch(load(0xb9401000, { type: 'int32_t', size: 4, bytes: 8 }), /->hp\b/);
   assert.match(load(0xf9400800, { size: 8 }), /^    return \(\(uint64_t\*\)a1\)\[2\] \/\* at a1->hp \*\/;$/m);
 });
+
+test('#10186 manual ARM64 C++ overlays preserve the stride of native word accesses', () => {
+  for (const store of [false, true]) {
+    const { model, opts } = makeArm64Fixture([
+      store ? { mn: 'str', ops: 'w1, [x0, #16]', word: 0xb9001001 }
+        : { mn: 'ldr', ops: 'w0, [x0, #16]', word: 0xb9401000 },
+      { mn: 'ret', ops: '', word: 0xd65f03c0 },
+    ]);
+    const field = { name: 'hp', type: 'uint64_t', sizeBytes: 8 };
+    for (const members of [new Map([[16, field]]), [{ ...field, offset: 16 }]]) {
+      const result = decompile(model, { ...opts, cxxEvidence: { receiver: 'x0', className: 'Player', members },
+        notes: { varName: () => null } });
+      assert.equal(result.wasmAccelerated, true);
+      assert.ok(!result.nativeWasmUserContext);
+      assert.match(result.pseudocode, /uint32_t\s*\*\s*this\b/);
+      assert.match(result.pseudocode, store ? /this\[4\] = a2;/ : /return this\[4\];/);
+      assert.doesNotMatch(result.pseudocode, /->hp/);
+    }
+  }
+});
