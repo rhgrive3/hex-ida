@@ -19801,7 +19801,39 @@ static void test_reuse_call_table_for_leaf() {
   CHECK(!t.resume_result_x1_offset);
 }
 
+static void test_stack_frame_dependency_limit() {
+  IrInst nodes[65]{};
+  SsaFunction fn{};
+  fn.insts = nodes;
+  fn.num_insts = 65u;
+  nodes[0].op = OP_PARAM;
+  for (unsigned i = 1; i < 65u; ++i) {
+    nodes[i].op = OP_COPY;
+    nodes[i].src0 = i - 1;
+    nodes[i].src1 = nodes[i].src2 = kNoVal;
+  }
+  for (bool darwin : {false, true}) {
+    auto unsafe = [&](unsigned root) {
+      return stack_frame_may_depend_on_clobber(fn, root, SpOffsetTable{}, -48, -32, darwin);
+    };
+    nodes[0].op = OP_PARAM;
+    CHECK(!unsafe(63));
+    CHECK(unsafe(64));
+    nodes[0].op = OP_CALL_CLOBBER;
+    CHECK(unsafe(63));
+    CHECK(unsafe(64));
+    PhiArg arg{0, 0};
+    fn.phi_args = &arg;
+    fn.num_phi_args = 1;
+    nodes[0].op = OP_PHI;
+    nodes[0].phi_off = UINT32_MAX;
+    nodes[0].phi_cnt = 1;
+    CHECK(unsafe(0));
+  }
+}
+
 int main() {
+  test_stack_frame_dependency_limit();
   test_reuse_call_table_for_leaf();
   test_resume_receiver_record();
   test_resume_two_error_checks();
