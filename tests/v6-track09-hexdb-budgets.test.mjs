@@ -1556,6 +1556,81 @@ test('#10194 ERR-01: a scheduled slice failure stops with an observable error', 
   }
 });
 
+for (const operation of ['close', 'open']) {
+  test(`#10197: ${operation} releases the old backend when an active checkpoint rejects`, async () => {
+    const host = new HexDbWorkerHost();
+    const checkpoint = Promise.withResolvers();
+    try {
+      await host.dispatch('open', { preferredTier: 'memory' });
+      await host.dispatch('put', { shard: 's', key: 'k', value: Uint8Array.of(42) });
+      const old = host.backend;
+      const started = Promise.withResolvers();
+      old.checkpoint = () => {
+        started.resolve();
+        return checkpoint.promise;
+      };
+      await host.dispatch('converger.enqueue', { kind: 'sig-prop' });
+      const slice = host.dispatch('converger.step');
+      await started.promise;
+      const lifecycle = host.dispatch(operation, { preferredTier: 'memory' });
+      await Promise.resolve();
+      assert.equal((await host.dispatch('converger.step')).reason, 'lifecycle');
+      assert.deepEqual(await old.get('s', 'k'), Uint8Array.of(42));
+
+      const failure = new Error('disk full');
+      checkpoint.reject(failure);
+      await Promise.all([slice, lifecycle].map(p => assert.rejects(p, err => err === failure)));
+      await assert.rejects(old.get('s', 'k'), /HEXDB_NOT_OPEN/);
+      assert.equal(host.backend, null);
+      assert.equal(host.converger._store, null);
+      assert.equal(host.memoryBudget.getCategoryBytes(MEMORY_CATEGORY_HEXDB), 0);
+      assert.equal(host._unregisterEvictor, null);
+      await host.dispatch('open', { preferredTier: 'memory' });
+      assert.equal(await host.dispatch('get', { shard: 's', key: 'k' }), null);
+    } finally {
+      checkpoint.resolve();
+      await host.dispose();
+    }
+  });
+}
+
+for (const [pause, resume] of [
+  ['notifyForegroundStart', 'notifyForegroundEnd'],
+  ['pause', 'resume'],
+  ['pauseForPressure', 'resumeFromPressure'],
+]) {
+  test(`#10197: ${resume} reschedules a pending checkpoint without replaying the final task`, async () => {
+    let attempts = 0, tasks = 0;
+    const q = new HexDbConverger({
+      store: { async checkpoint() { if (++attempts === 1) throw new Error('disk full'); } },
+    });
+    try {
+      q.enqueue({ run() { tasks++; } });
+      await assert.rejects(q.runSlice(), /disk full/);
+      assert.equal(q.pendingCount, 0);
+      q[pause]();
+      q[resume]();
+      assert.equal(q._timerId, null, 'resuming a stopped queue must not start a retry');
+      q.start();
+      assert.notEqual(q._timerId, null);
+      q[pause]();
+      assert.equal(q._timerId, null);
+      q[resume]();
+      assert.notEqual(q._timerId, null, 'the cancelled retry must be rescheduled');
+      assert.equal(q.state, CONVERGER_STATE.VERIFYING_CHECKPOINT);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await q.drain();
+      assert.equal(q.state, CONVERGER_STATE.CONVERGED);
+      assert.equal(q.getProgress().checkpointCount, 1);
+      assert.equal(q.getProgress().lastError, null);
+      assert.equal(attempts, 2);
+      assert.equal(tasks, 1);
+    } finally {
+      q.dispose();
+    }
+  });
+}
+
 let passed = 0;
 let failed = 0;
 

@@ -288,7 +288,11 @@ export function createEngineClient({
           // expose both transport and asynchronous replacement failures.
           let error = { code: 'aborted', message: 'aborted', reason };
           try {
-            worker.postMessage({ type: 'abort', id, reason });
+            // #10197 (tests/platform/engine-worker.test.mjs): a local
+            // Symbol('cancel') cannot cross postMessage. Send only text so
+            // cloning a caller's reason cannot retire a healthy worker.
+            const wireReason = typeof reason === 'string' ? reason : 'aborted';
+            worker.postMessage({ type: 'abort', id, reason: wireReason });
           } catch (err) {
             error = { code:'transport_error', message:err instanceof Error ? err.message : String(err), reason };
           }
