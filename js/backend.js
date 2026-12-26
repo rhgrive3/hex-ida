@@ -23,6 +23,7 @@ import { RISCV64_MACHINE_EFFECTS_SEMANTIC_VERSION } from './targets/architecture
 import { resolveRiscvIsaProfile } from './binary/riscv-isa.js';
 import { ScanWorkerPool } from './scan-pool.js';
 import {
+  CHUNK_ROWS,
   isMobileDevice,
   computeMaxScanWorkers,
   planProgramChunks,
@@ -206,7 +207,7 @@ function semanticFunctionAddress(value) {
   throw new TypeError('semantic-function-address-required');
 }
 
-export const CHUNK_ROWS = 1024;
+export { CHUNK_ROWS };
 export const CHUNK_BYTES = CHUNK_ROWS * 4;
 const CHUNK_CACHE = 64;
 const MAX_INFLIGHT = 6;

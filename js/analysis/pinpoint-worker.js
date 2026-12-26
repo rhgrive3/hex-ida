@@ -18,7 +18,7 @@ import { verifyAutoRows } from './auto-verify-wasm.js';
 let manualModules;
 function manualAnalysis() {
   return manualModules ??= Promise.all([
-    import('../analyze.js'), import('../core/identity/index.js'), import('../dataflow.js'), import('../backend.js'),
+    import('../analyze.js'), import('../core/identity/index.js'), import('../dataflow.js'), import('../scan-planner.js'),
   ]);
 }
 
@@ -144,9 +144,9 @@ export async function handlePinpointWorkerMessage(payload) {
   try {
     if (options?.autoVerify === true) {
       // #8712: adding a shared module to backend.js pushed the startup
-      // graph to 200. Only legacy chunk jobs need the backend layout.
+      // graph to 200. Only legacy chunk jobs need the shared scan layout.
       const chunkRows = !Array.isArray(rows) && rows?.chunks != null
-        ? (await import('../backend.js')).CHUNK_ROWS : undefined;
+        ? (await import('../scan-planner.js')).CHUNK_ROWS : undefined;
       return { id, ok: true, result: verifyAutoRows(addr, rows, chunkRows) };
     }
     const [{ analyzeFunction }, identity, dataflow, { CHUNK_ROWS }] = await manualAnalysis();
