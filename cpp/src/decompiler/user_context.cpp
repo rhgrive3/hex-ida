@@ -594,7 +594,9 @@ HexStatus UserDecompileContext::add_call_proto(
     const uint8_t* arg_kinds,
     uint32_t arg_kinds_len,
     bool leaf_evidence) {
-  if (arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
+  // B8-003 (test_user_context_native): a ninth kind cannot fit.
+  // Reject it before replacing a valid entry with a truncated prototype.
+  if (arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS || arg_kinds_len > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
     return HEX_ERR_INVALID_ARG;
   }
   if (arg_kinds_len > 0u && arg_kinds == nullptr) {
