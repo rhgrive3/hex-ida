@@ -1390,11 +1390,16 @@ const TYPE_SPEC_KEYWORDS = new Set([
 // Stage 3 & 4: Recursive-Descent Parser + 2-Pass Layout Calculation
 // ---------------------------------------------------------------------------
 export function parseLocalTypesHeader(source, options = {}) {
-  const { abi, targetHint } = resolveTargetAbi(options);
+  const { abi, targetHint, archKind, osKind } = resolveTargetAbi(options);
   // On explicit MSVC targets, a requested field alignment can exceed
   // #pragma pack. Windows GNU and unspecified targets keep the usual cap.
   const msMemberAlignment = /\bmsvc(?:\d+)?\b/.test(targetHint)
     && !/\b(?:gnu|mingw(?:32|64)?|cygwin)\b/.test(targetHint);
+  // #10197: both MSVC and MinGW allocate full bitfield units (so
+  // unsigned a:4, b:5 leaves tail at byte 4). Their packing caps differ.
+  // See tests/c11-spec-constructs.test.mjs.
+  const msBitfields = osKind === 'windows' || msMemberAlignment;
+  const aapcsBitfields = (archKind === 'arm' || archKind === 'arm64') && osKind !== 'apple' && osKind !== 'windows';
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
   const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine, uncertainConditionByLine, uncertainConditionalMeta } = preprocessC11Header(source, options);
   const tokens = tokenizeC11(code);
@@ -3385,7 +3390,7 @@ export function parseLocalTypesHeader(source, options = {}) {
 
         const fieldLine = peek()?.line || 0;
         const beforeSpec = diagnostics.length;
-        const baseType = parseTypeSpecifier(depth + 1);
+        const baseType = parseTypeSpecifier(depth + 1, false, fieldAttr);
         if (!baseType) {
           // #10194 ANA-R8-004: rejecting unsigned double must not shift
           // a following char to offset 0 (tests/c11-spec-constructs.test.mjs).
@@ -3419,7 +3424,10 @@ export function parseLocalTypesHeader(source, options = {}) {
           const decl = parseDeclarator(baseType, depth + 1);
           let bitWidth = null;
           if (match(':')) {
-            const expr = collectExprUntil(new Set([',', ';']));
+            // #10197: in a:4 __attribute__((packed)), the suffix belongs to
+            // the field. Including it in the width makes the record partial
+            // (tests/c11-spec-constructs.test.mjs).
+            const expr = collectExprUntil(new Set([',', ';', '__attribute__']));
             const {value:w, unknownMacro} = evaluateAt(expr);
             // #10046: e.g. sizeof(int) is not evaluable here. An unknown
             // width cannot provide an authoritative layout.
@@ -3450,7 +3458,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             arrayLen: decl.arrayLen,
             arrayLayoutUnknown: decl.arrayLayoutUnknown,
             bitWidth,
-            ...(postField?.isPacked ? { isPacked: true } : {}),
+            ...(fieldAttr.isPacked || postField?.isPacked ? { isPacked: true } : {}),
             explicitAlign: Math.min(alignLimit, Math.max(fieldAlignAs, postField?.alignAs ?? 0)),
             alignUnknown: fieldAlignUnknown || !!postField?.alignUnknown,
             line: fieldLine,
@@ -3598,7 +3606,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     return 'int';
   }
 
-  function parseTypeSpecifier(depth = 0, fileScope=false) {
+  function parseTypeSpecifier(depth = 0, fileScope = false, fieldAttr = null) {
     if (depth > maxDepth) {
       diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
       return null;
@@ -3612,6 +3620,9 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     while (pos < tokens.length) {
       const a = skipAttributes();
+      // #10197: unsigned __attribute__((packed)) b:5 also packs b.
+      // Keep this on the field declaration (tests/c11-spec-constructs.test.mjs).
+      if (fieldAttr && a.isPacked) fieldAttr.isPacked = true;
       if (a.alignAs > explicitAlign) explicitAlign = a.alignAs;
       if (a.alignUnknown) alignUnknown = true;
       const t = peek();
@@ -3744,12 +3755,14 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     let name = '';
     let arrayLen = null;
+    let isArray = false;
     let arrayLayoutUnknown = false;
     // #10194 ANA-R8-001/003 (tests/c11-spec-constructs.test.mjs):
     // a[4][] is incomplete, unlike a[][4]. A rounded dimension product
     // (e.g. [2147483647][2147483647]) cannot certify an extent either.
     function parseArrayDimensions() {
       while (match('[')) {
+        isArray = true;
         if (match(']')) {
           arrayLayoutUnknown ||= arrayLen !== null;
           arrayLen = 0;
@@ -3844,7 +3857,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       funcParams,
     };
     copyRefUnit(finalType, baseType);
-    return { name, type: finalType, arrayLen, arrayLayoutUnknown };
+    return { name, type: finalType, isArray, arrayLen, arrayLayoutUnknown };
   }
 
   function parseParamList(depth = 0) {
@@ -3881,7 +3894,10 @@ export function parseLocalTypesHeader(source, options = {}) {
         continue;
       }
       const decl = parseDeclarator(pBase, depth);
-      if (decl.arrayLen !== null) {
+      // #10197: int a[n] and int a[*] decay to int * even without a
+      // constant extent. Members still require a known layout
+      // (tests/c11-spec-constructs.test.mjs).
+      if (decl.isArray) {
         decl.type = copyRefUnit({ ...decl.type, ptrDepth: decl.type.ptrDepth + 1 }, decl.type);
       }
       params.push({ name: decl.name || `arg${params.length}`, type: decl.type });
@@ -4997,7 +5013,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     let maxAlign = def.explicitAlign || 1;
     let maxUnionSize = 0;
 
-    let packedRemainder = 0;
+    let unusedBits = 0;
     let bfActive = false;
     let bfUnitOffset = 0;
     let bfUnitSize = 0;
@@ -5012,15 +5028,23 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       const baseEffAlign = f.isPacked ? 1 : Math.max(1, Math.min(rawAlign, packLimit));
       const effAlign = Math.max(baseEffAlign, f.explicitAlign || f.type?.explicitAlign || 0);
-      maxAlign = Math.max(maxAlign, effAlign);
+      const isBitfield = f.bitWidth != null;
+      if (!isBitfield || f.name || msBitfields || aapcsBitfields) {
+        maxAlign = Math.max(maxAlign, effAlign);
+      }
 
-      if (f.bitWidth !== null && f.bitWidth !== undefined) {
+      if (isBitfield) {
         const unitSize = Math.max(1, elemSize || 4);
         const unitBits = unitSize * 8;
         if (f.bitWidth <= 0) {
           bfActive = false;
-          packedRemainder = 0;
-          offset = alignUp(offset, effAlign);
+          // #10197: packed unsigned a:1, :0, b:1 resumes at byte 4.
+          // Even under pack(1), the barrier uses natural alignment. AAPCS
+          // also raises record alignment (tests/c11-spec-constructs.test.mjs).
+          unusedBits = 0;
+          const barrier = msMemberAlignment ? effAlign : Math.max(rawAlign, effAlign);
+          offset = alignUp(offset, barrier);
+          if (aapcsBitfields || msBitfields) maxAlign = Math.max(maxAlign, barrier);
           continue;
         }
         let effBitWidth = f.bitWidth;
@@ -5031,28 +5055,33 @@ export function parseLocalTypesHeader(source, options = {}) {
           });
           effBitWidth = unitBits;
         }
-        // #10194 ANA-R7-002 (tests/c11-spec-constructs.test.mjs):
-        // packed uchar:4, uint:5 occupies two bytes on GNU targets.
-        // Track the occupied bits even when the declared unit changes.
-        if (!msMemberAlignment && (def.pack > 0 || f.isPacked)) {
-          bfActive = false;
-          if (f.explicitAlign) {
-            packedRemainder = 0;
-            offset = alignUp(offset, effAlign);
+        // #10194 ANA-R7-002, #10197 (tests/c11-spec-constructs.test.mjs):
+        // GNU packed uchar:4, uint:5 takes two bytes. Packing either
+        // member alone must keep bit 4 as the next position. Only an
+        // unpacked member must fit inside its natural allocation unit.
+        if (!msBitfields) {
+          const packed = def.pack > 0 || f.isPacked;
+          const alignBits = rawAlign * 8;
+          let bit = offset * 8 - unusedBits;
+          if (f.explicitAlign) bit = alignUp(bit, f.explicitAlign * 8);
+          if (!packed && bit % alignBits + effBitWidth > unitBits) {
+            bit = alignUp(bit, alignBits);
           }
-          const start = offset - (packedRemainder ? 1 : 0);
-          const bits = packedRemainder + effBitWidth;
-          const size = Math.ceil(bits / 8);
-          members.push({ name:f.name, type:f.type, offset:start, size, bfLsb:packedRemainder, bfWidth:effBitWidth });
+          // Unnamed padding may have no effect on record alignment (e.g.
+          // unsigned :3 alone occupies one byte on x86-64, #10197).
+          const compact = packed || !f.name;
+          const start = compact ? Math.floor(bit / 8) : Math.floor(bit / alignBits) * rawAlign;
+          const end = Math.ceil((bit + effBitWidth) / 8);
+          const size = compact ? end - start : unitSize;
+          members.push({ name:f.name, type:f.type, offset:start, size, bfLsb:bit - start * 8, bfWidth:effBitWidth });
           if (def.kind === 'union') {
             maxUnionSize = Math.max(maxUnionSize, size);
           } else {
-            offset = start + size;
-            packedRemainder = bits % 8;
+            offset = end;
+            unusedBits = end * 8 - (bit + effBitWidth);
           }
           continue;
         }
-        packedRemainder = 0;
         if (def.kind === 'union') {
           members.push({
             name: f.name,
@@ -5096,7 +5125,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
 
       bfActive = false;
-      packedRemainder = 0;
+      unusedBits = 0;
 
       const fieldSize = f.arrayLen === null
         ? elemSize
