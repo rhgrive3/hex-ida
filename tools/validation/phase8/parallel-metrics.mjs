@@ -5,19 +5,17 @@ import { passRegistryDigest, phase8Passes } from '../../../js/decompiler/phase8/
 import { loadCorpus } from './build-corpus.mjs';
 import {
   MEASUREMENT_TIME_BUDGET_MS,
-  aggregateCertainty,
   architectureBoundaryViolations,
   artifactIdentityFailures,
+  collectStructuralPasses,
   completeResultDivergences,
   determinismFailures,
   loadFrozenBaseline,
   loadFrozenProvenance,
   observeCorpusRetaining,
   performanceMetrics,
-  providerEvidence,
   qualityVector,
   safetyCounters,
-  structuringAccounting,
 } from './metrics.mjs';
 
 const WORKER_URL = new URL('./parallel-metric-worker.mjs', import.meta.url);
@@ -27,7 +25,7 @@ export function resolvePhase8MetricWorkers(env = process.env, availableParalleli
   const requested = Number(env?.HEX_PHASE8_METRIC_WORKERS);
   if (Number.isSafeInteger(requested) && requested >= 1) return Math.min(8, requested);
   const available = Number.isSafeInteger(availableParallelism) && availableParallelism >= 1 ? availableParallelism : 1;
-  return Math.max(1, Math.min(MAX_DEFAULT_WORKERS, available - 1));
+  return Math.max(1, Math.min(MAX_DEFAULT_WORKERS, available <= 2 ? available : available - 1));
 }
 
 function serialIndependentPasses({ corpus, observations, outcomes = null, decompilerTimeBudgetMs }) {
@@ -41,14 +39,10 @@ function serialIndependentPasses({ corpus, observations, outcomes = null, decomp
 // is identical to the observation run, so they reuse its retained outcomes when
 // the caller has them (each decompiles the corpus itself otherwise).
 function structuralPasses({ corpus, outcomes, decompilerTimeBudgetMs }) {
-  return {
-    accounting: structuringAccounting({ corpus, decompilerTimeBudgetMs, outcomes }),
-    certainty: aggregateCertainty({ corpus, decompilerTimeBudgetMs, outcomes }),
-    providers: providerEvidence({ corpus, decompilerTimeBudgetMs, outcomes }),
-  };
+  return collectStructuralPasses({ corpus, decompilerTimeBudgetMs, outcomes });
 }
 
-function runMetricWorker(task, { corpus, observations, decompilerTimeBudgetMs }) {
+function runMetricWorker(task, { corpus, observations = null, decompilerTimeBudgetMs, startIndex = 0, endIndex = null, includePublicationDigests = false }) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(WORKER_URL, {
       workerData: {
@@ -56,6 +50,9 @@ function runMetricWorker(task, { corpus, observations, decompilerTimeBudgetMs })
         corpus,
         firstObservations: task === 'determinism' ? observations : null,
         decompilerTimeBudgetMs,
+        startIndex,
+        endIndex,
+        includePublicationDigests,
       },
     });
     let payload = null;
@@ -140,6 +137,50 @@ export async function runIndependentPhase8MetricPasses({
  * measurement remains exclusive and starts only after every proof worker has
  * exited, so worker CPU contention cannot contaminate the release latency metric.
  */
+export async function observeCorpusParallel({
+  corpus = loadCorpus(),
+  decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS,
+  env = process.env,
+  includePublicationDigests = false,
+} = {}) {
+  const total = corpus.functions.length;
+  const workers = Math.min(total, resolvePhase8MetricWorkers(env));
+  if (workers <= 1 || total <= 1) {
+    const { decompileEntry, observationOf } = await import('./decompile-corpus.mjs');
+    const observations = [];
+    const publicationDigests = includePublicationDigests ? [] : null;
+    for (let index = 0; index < total; index += 1) {
+      const entry = corpus.functions[index];
+      const outcome = decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain: corpus.toolchain ?? null });
+      observations.push(observationOf(entry, outcome));
+      if (publicationDigests) publicationDigests.push(outcome.failure ? { failure: outcome.failure } : { publicationDigest: outcome.result?.phase8?.publicationDigest });
+    }
+    return includePublicationDigests ? { observations, publicationDigests } : observations;
+  }
+  const promises = [];
+  for (let workerId = 0; workerId < workers; workerId += 1) {
+    promises.push(runMetricWorker('observe-slice', {
+      corpus,
+      decompilerTimeBudgetMs,
+      startIndex: workerId,
+      endIndex: workers,
+      includePublicationDigests,
+    }));
+  }
+  const parts = await Promise.all(promises);
+  const observations = new Array(total);
+  const publicationDigests = includePublicationDigests ? new Array(total) : null;
+  for (let workerId = 0; workerId < workers; workerId += 1) {
+    const part = parts[workerId];
+    for (let offset = 0; offset < part.observations.length; offset += 1) {
+      const index = workerId + offset * workers;
+      observations[index] = part.observations[offset];
+      if (publicationDigests) publicationDigests[index] = part.publicationDigests[offset];
+    }
+  }
+  return includePublicationDigests ? { observations, publicationDigests } : observations;
+}
+
 export async function collectPhase8MetricsParallel({ repetitions = 3, includePerformance = true, env = process.env } = {}) {
   const corpus = loadCorpus();
   const baseline = loadFrozenBaseline();

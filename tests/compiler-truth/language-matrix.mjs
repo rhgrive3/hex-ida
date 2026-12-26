@@ -87,20 +87,39 @@ function parseFunction(asm, fn, baseAddress) {
   return { name: fn, instructions, basicBlocks, semantic: [], calls: [] };
 }
 
+const clangVersionCache = new Map();
+const clangPreferredTargetCache = new Map();
+
+function getClangVersion(clang) {
+  if (!clangVersionCache.has(clang)) {
+    const version = spawnSync(clang, ['--version'], { encoding:'utf8' });
+    clangVersionCache.set(clang, version.status === 0
+      ? { available:true, line:(version.stdout || '').split(/\r?\n/)[0] }
+      : { available:false, reason:'clang unavailable' });
+  }
+  return clangVersionCache.get(clang);
+}
+
 function compileClang(source, language, opt) {
   const clang = process.env.CLANG || 'clang';
-  const version = spawnSync(clang, ['--version'], { encoding:'utf8' });
-  if (version.status !== 0) return { available:false, reason:'clang unavailable' };
+  const version = getClangVersion(clang);
+  if (!version.available) return { available:false, reason:version.reason };
   const languageFlags = language === 'c++'
     ? ['-x','c++','-std=c++17','-fno-exceptions','-fno-rtti']
     : language === 'objective-c'
       ? ['-x','objective-c']
       : ['-x','c'];
+  const prefKey = `${clang}::${language}`;
+  const preferred = clangPreferredTargetCache.get(prefKey);
+  const targets = preferred ? [preferred, ...clangTargets.filter((t) => t !== preferred)] : clangTargets;
   let last = null;
-  for (const target of clangTargets) {
+  for (const target of targets) {
     const args = [`--target=${target}`, ...languageFlags, opt, '-S', '-fno-asynchronous-unwind-tables', '-o', '-', source];
     const run = spawnSync(clang, args, { encoding:'utf8', maxBuffer:16*1024*1024 });
-    if (run.status === 0 && run.stdout) return { available:true, asm:run.stdout, target, version:(version.stdout || '').split(/\r?\n/)[0] };
+    if (run.status === 0 && run.stdout) {
+      clangPreferredTargetCache.set(prefKey, target);
+      return { available:true, asm:run.stdout, target, version:version.line };
+    }
     last = (run.stderr || `clang ${language} target unavailable`).trim().slice(0, 400);
   }
   return { available:false, reason:last || `clang ${language} unavailable` };

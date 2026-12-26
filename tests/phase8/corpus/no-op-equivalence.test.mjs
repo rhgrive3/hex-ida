@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 import { stableDigest } from '../../../js/core/identity/index.js';
 import { loadCorpus } from '../../../tools/validation/phase8/build-corpus.mjs';
-import { decompileEntry, observeCorpus } from '../../../tools/validation/phase8/decompile-corpus.mjs';
+import { decompileEntry } from '../../../tools/validation/phase8/decompile-corpus.mjs';
 import { loadFrozenBaseline, qualityVector, safetyCounters } from '../../../tools/validation/phase8/metrics.mjs';
+import { observeCorpusParallel } from '../../../tools/validation/phase8/parallel-metrics.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -20,7 +21,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 
 const corpus = loadCorpus();
 const baseline = loadFrozenBaseline();
-const observations = observeCorpus({ corpus });
+const observations = await observeCorpusParallel({ corpus });
 const byId = new Map(baseline.observations.map((observation) => [observation.id, observation]));
 const counters = safetyCounters(observations, baseline);
 
@@ -137,11 +138,12 @@ test('the interactive path runs only the canonical-facts stage', () => {
   assert.equal(interactive.result.phase8.published, true);
 });
 
-test('the ledger publication digest is stable across runs', () => {
+test('the ledger publication digest is stable across runs', async () => {
+  const { publicationDigests } = await observeCorpusParallel({ corpus, includePublicationDigests: true });
   for (const [index, entry] of corpus.functions.entries()) {
-    const { result, failure } = decompileEntry(entry, { index, toolchain: corpus.toolchain });
-    assert.equal(failure, undefined, `${entry.id} failed on the second decompilation`);
-    assert.equal(result.phase8?.publicationDigest, observations[index].phase8?.publicationDigest,
+    const second = publicationDigests[index];
+    assert.equal(second.failure, undefined, `${entry.id} failed on the second decompilation`);
+    assert.equal(second.publicationDigest, observations[index].phase8?.publicationDigest,
       `Phase 8 publication is not deterministic for ${entry.id}`);
   }
 });

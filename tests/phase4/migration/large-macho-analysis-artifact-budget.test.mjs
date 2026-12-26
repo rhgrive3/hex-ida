@@ -84,7 +84,7 @@ function descriptorFor(label) {
   const expected = TEXT_ENCODER.encode(stableStringify(shape));
   const actual = encodeArtifactPayload(shape);
   assert.equal(actual.length, expected.length, 'large plain array + streamed view length must match canonical JSON');
-  assert.deepEqual([...actual], [...expected], 'large plain array + streamed view bytes must match canonical JSON');
+  assert.equal(Buffer.compare(actual, expected), 0, 'large plain array + streamed view bytes must match canonical JSON');
 
   // Also test a streamed view nested inside a >= 65536 plain array.
   const nestedArray = new Array(66_000).fill(0);
@@ -92,7 +92,7 @@ function descriptorFor(label) {
   const nestedExpected = TEXT_ENCODER.encode(stableStringify(nestedArray));
   const nestedActual = encodeArtifactPayload(nestedArray);
   assert.equal(nestedActual.length, nestedExpected.length);
-  assert.deepEqual([...nestedActual], [...nestedExpected]);
+  assert.equal(Buffer.compare(nestedActual, nestedExpected), 0);
 }
 
 // 3. Direct codec compaction for packed-strings and interned-provenance + backward compatibility.

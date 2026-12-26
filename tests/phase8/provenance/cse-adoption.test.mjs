@@ -8,30 +8,53 @@ import { readCopiedConditionalRegions } from '../../../js/decompiler/pipeline-co
 import { applyPhase8Projection, readProjectedConditionalRegions } from '../../../js/decompiler/phase8/projection.js';
 import { analysis } from './fixture.js';
 import { evaluateExpression } from '../../../js/decompiler/verify/equivalence.js';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-function checkPrintedC(result, bits, names, values) {
-  const type = `uint${bits}_t`, source = ['#include <stdint.h>',
-    `static ${type} global_8000, global_8008;`,
-    `static void compute(${type} ${names[0]}, ${type} ${names[1]}) {`, result.pseudocode, '}', 'int main(void) {'];
-  if (bits === 8) source.push('for (uint32_t a = 0; a < 256; a++) for (uint32_t b = 0; b < 256; b++) {',
-    'compute((uint8_t)a, (uint8_t)b); uint8_t expected = (uint8_t)((a ^ b) + (a & b));',
-    'if (global_8000 != expected || global_8008 != expected) return 1;', '}');
+function renderPrintedCCase(result, bits, names, values, caseIndex) {
+  const type = `uint${bits}_t`, lines = [
+    `static ${type} global_8000_${bits}, global_8008_${bits};`,
+    `#define global_8000 global_8000_${bits}`,
+    `#define global_8008 global_8008_${bits}`,
+    `static void compute_${bits}(${type} ${names[0]}, ${type} ${names[1]}) {`,
+    result.pseudocode,
+    '}',
+    '#undef global_8000',
+    '#undef global_8008',
+    `static int check_case_${bits}(void) {`,
+  ];
+  if (bits === 8) lines.push('for (uint32_t a = 0; a < 256; a++) for (uint32_t b = 0; b < 256; b++) {',
+    'compute_8((uint8_t)a, (uint8_t)b); uint8_t expected = (uint8_t)((a ^ b) + (a & b));',
+    `if (global_8000_8 != expected || global_8008_8 != expected) return ${caseIndex + 1};`, '}');
   else for (const a of values) for (const b of values) {
     const expected = BigInt.asUintN(bits, (a ^ b) + (a & b));
-    source.push(`compute((${type})UINT64_C(${a}), (${type})UINT64_C(${b}));`,
-      `if (global_8000 != UINT64_C(${expected}) || global_8008 != UINT64_C(${expected})) return 1;`);
+    lines.push(`compute_${bits}((${type})UINT64_C(${a}), (${type})UINT64_C(${b}));`,
+      `if (global_8000_${bits} != UINT64_C(${expected}) || global_8008_${bits} != UINT64_C(${expected})) return ${caseIndex + 1};`);
   }
-  source.push('return 0; }');
+  lines.push('return 0; }');
+  return lines.join('\n');
+}
+
+function checkPrintedCBatch(cases) {
+  const source = [
+    '#include <stdint.h>',
+    ...cases.map((item, caseIndex) => renderPrintedCCase(item.result, item.bits, item.names, item.values, caseIndex)),
+    'int main(void) {',
+    ...cases.map((item) => `{ int rc = check_case_${item.bits}(); if (rc != 0) return rc; }`),
+    'return 0; }',
+  ].join('\n');
   const directory = mkdtempSync(join(tmpdir(), 'hex-cse-printed-')), binary = join(directory, 'check');
-  const compiled = spawnSync(process.env.CC || 'cc', ['-std=c11', '-O2', '-fsanitize=undefined',
-    '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', binary], { input:source.join('\n'), encoding:'utf8', timeout:30000 });
-  assert.equal(compiled.status, 0, compiled.stderr || String(compiled.error));
-  const executed = spawnSync(binary, [], { encoding:'utf8', timeout:30000 });
-  assert.equal(executed.status, 0, executed.stderr || 'actual printed C changed a stored value');
+  try {
+    const compiled = spawnSync(process.env.CC || 'cc', ['-std=c11', '-O2', '-fsanitize=undefined',
+      '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', binary], { input:source, encoding:'utf8', timeout:30000 });
+    assert.equal(compiled.status, 0, compiled.stderr || String(compiled.error));
+    const executed = spawnSync(binary, [], { encoding:'utf8', timeout:30000 });
+    assert.equal(executed.status, 0, executed.stderr || `actual printed C changed a stored value (case ${executed.status})`);
+  } finally {
+    rmSync(directory, { recursive:true, force:true });
+  }
 }
 
 function repeatedFixture(bits = 8, { differentInputs = false, separateBlocks = false, nameCollision = false, conditional = false } = {}) {
@@ -136,6 +159,7 @@ test('real scalar CSE insertion retains its writer inside, outside and within ne
 
 test('C4-03 proved repeated scalars are actually bound once and reused by both rendered stores', async t => {
  const rows = [];
+ const printedCases = [];
  for (const bits of [8, 16, 32, 64]) {
   const f = repeatedFixture(bits), before = structuredClone(f.ir), beforeAst = structuredClone(f.result.cAst);
   const result = await optimizeSemanticDecompilation(f.result, f.options);
@@ -163,7 +187,7 @@ test('C4-03 proved repeated scalars are actually bound once and reused by both r
     assert.equal(value, expected);
     for (const store of stores) assert.equal(evaluateExpression(store.semantic.expression, { [bindings[0].semantic.name]:value }), expected);
   }
-  checkPrintedC(result, bits, [inputName(f.a), inputName(f.b)], values);
+  printedCases.push({ result, bits, names:[inputName(f.a), inputName(f.b)], values });
   const replay = await optimizeSemanticDecompilation(result, f.options);
   assert.equal(replay.pseudocode, result.pseudocode, 'replay cannot duplicate the binding');
   assert.deepEqual(replay.renderProvenance, result.renderProvenance);
@@ -172,6 +196,7 @@ test('C4-03 proved repeated scalars are actually bound once and reused by both r
   rows.push({ bits, bindingCount:bindings.length, uses:stores.length, inputPairs:values.length ** 2,
     compiledC:true, provenance:result.renderProvenance.completeness, replay:true });
  }
+ checkPrintedCBatch(printedCases);
  t.diagnostic(JSON.stringify({ schema:'c4-proved-cse-adoption-v1', rows, scope:'initial same-block unsigned scalar sharing, not canonical instruction deletion' }));
 });
 

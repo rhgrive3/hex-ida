@@ -103,6 +103,61 @@ const REGISTRIES = Object.freeze({
   riscv64: Object.freeze({ families: riscv64MachineEffectFamilies, pac: null, profileId: 'riscv64:rv64imc', source: 'js/targets/architecture/riscv64/effects/index.js', exportName: 'riscv64MachineEffectFamilies', decoderContractVersion: RISCV64_DECODED_INSTRUCTION_CONTRACT_VERSION, decoderSemanticVersion: RISCV64_DECODER_SEMANTIC_VERSION }),
 });
 
+function memoizeZeroArg(fn) {
+  let cached = false;
+  let value;
+  return () => {
+    if (!cached) {
+      value = fn();
+      cached = true;
+    }
+    return value;
+  };
+}
+
+const gitBaselineRevParseCache = new Map();
+function gitBaselineRevParse(ref) {
+  if (!gitBaselineRevParseCache.has(ref)) {
+    const result = spawnSync('git', ['rev-parse', `${STAGE2_BASELINE_COMMIT}:${ref}`], { cwd: ROOT, encoding: 'utf8' });
+    gitBaselineRevParseCache.set(ref, { status: result.status, stdout: result.stdout });
+  }
+  return gitBaselineRevParseCache.get(ref);
+}
+
+const gitBaselineShowCache = new Map();
+function gitBaselineShow(ref) {
+  if (!gitBaselineShowCache.has(ref)) {
+    const result = spawnSync('git', ['show', `${STAGE2_BASELINE_COMMIT}:${ref}`], { cwd: ROOT, encoding: 'utf8' });
+    gitBaselineShowCache.set(ref, { status: result.status, stdout: result.stdout });
+  }
+  return gitBaselineShowCache.get(ref);
+}
+
+let historyAudited = false;
+function auditHistoryOnce() {
+  if (!historyAudited) {
+    auditMachineEffectsHistory({ cwd: ROOT });
+    historyAudited = true;
+  }
+}
+
+const liveRv64imcDecoder = memoizeZeroArg(validateRv64imcDecoderDenominator);
+const liveArm64eDelegation = memoizeZeroArg(validateArm64eA64DelegationDenominator);
+const liveX86Decoder = memoizeZeroArg(x86Long64DecoderDenominatorIdentity);
+const liveArm64Integer = memoizeZeroArg(validateArm64A64IntegerDenominator);
+const liveArm64ePac = memoizeZeroArg(validateArm64ePacDenominator);
+const liveX86Control = memoizeZeroArg(x86Long64ControlDenominatorIdentity);
+const liveX86Integer = memoizeZeroArg(validateX86Long64IntegerDenominator);
+const liveX86String = memoizeZeroArg(x86Long64StringDenominatorIdentity);
+const liveX86Atomic = memoizeZeroArg(x86Long64AtomicDenominatorIdentity);
+const liveX86Memory = memoizeZeroArg(x86Long64MemoryDenominatorIdentity);
+const liveArm64Simd = memoizeZeroArg(validateArm64A64SimdDenominator);
+const liveArm64Memory = memoizeZeroArg(validateArm64A64MemoryDenominator);
+const liveArm64Control = memoizeZeroArg(validateArm64A64ControlDenominator);
+const liveArm64Flags = memoizeZeroArg(validateArm64A64FlagsDenominator);
+const liveArm64Fp = memoizeZeroArg(validateArm64A64FpDenominator);
+const liveArm64System = memoizeZeroArg(validateArm64A64SystemDenominator);
+
 function fail(code, detail = '') {
   throw new Error(detail ? `${code}: ${detail}` : code);
 }
@@ -138,7 +193,7 @@ function validateNormativeExclusion(unit, pathName) {
       || proof.currentProofTest !== 'tests/machine-effects/arm64e-pac-denominator.test.mjs') {
       fail('a2-denominator-arm64e-malformed-exclusion-drift', pathName);
     }
-    const baselineBlob = spawnSync('git', ['rev-parse', `${STAGE2_BASELINE_COMMIT}:${proof.baselineRef}`], { cwd:ROOT, encoding:'utf8' });
+    const baselineBlob = gitBaselineRevParse(proof.baselineRef);
     if (baselineBlob.status !== 0 || baselineBlob.stdout.trim() !== proof.baselineBlob) fail('a2-denominator-arm64e-malformed-exclusion-baseline-unresolved', pathName);
     return true;
   }
@@ -154,11 +209,11 @@ function validateNormativeExclusion(unit, pathName) {
     || proof.baselineBlob !== '7f8e893d4645a20a7be309f071d1b3a18653b5d1') {
     fail('a2-denominator-normative-exclusion-baseline-drift', `${pathName}:${unit.id}`);
   }
-  const baselineBlob = spawnSync('git', ['rev-parse', `${STAGE2_BASELINE_COMMIT}:${proof.baselineRef}`], { cwd: ROOT, encoding: 'utf8' });
+  const baselineBlob = gitBaselineRevParse(proof.baselineRef);
   if (baselineBlob.status !== 0 || baselineBlob.stdout.trim() !== proof.baselineBlob) {
     fail('a2-denominator-normative-exclusion-baseline-unresolved', `${pathName}:${unit.id}`);
   }
-  const baseline = spawnSync('git', ['show', `${STAGE2_BASELINE_COMMIT}:${proof.baselineRef}`], { cwd: ROOT, encoding: 'utf8' });
+  const baseline = gitBaselineShow(proof.baselineRef);
   if (baseline.status !== 0) fail('a2-denominator-normative-exclusion-baseline-unresolved', `${pathName}:${unit.id}`);
   let profile;
   try { profile = JSON.parse(baseline.stdout); } catch { fail('a2-denominator-normative-exclusion-baseline-invalid', `${pathName}:${unit.id}`); }
@@ -259,7 +314,7 @@ function fallbackNegativeProven(architecture) {
   if (architecture.decoder?.enumerationStatus !== 'exact') return false;
   if (architecture.id === 'riscv64') return architecture.decoder.missingUnits.length === 0;
   if (architecture.id === 'arm64') return arm64A64DecoderTerminal().fallbackNegativeProof === true;
-  if (architecture.id === 'arm64e') return validateArm64eA64DelegationDenominator().terminalEligible === true;
+  if (architecture.id === 'arm64e') return liveArm64eDelegation().terminalEligible === true;
   if (architecture.id === 'x86_64') return architecture.decoder.missingUnits.length === 0;
   return false;
 }
@@ -267,7 +322,7 @@ function fallbackNegativeProven(architecture) {
 function validateX86ExactDecoder(decoder, pathName) {
   const proof = decoder.denominator;
   if (!proof || typeof proof !== 'object') fail('a2-denominator-exact-decoder-proof-required', pathName);
-  const live = x86Long64DecoderDenominatorIdentity();
+  const live = liveX86Decoder();
   if (proof.schemaVersion !== X86_LONG64_DECODER_DENOMINATOR_SCHEMA || proof.schemaVersion !== live.schemaVersion) {
     fail('a2-denominator-exact-decoder-proof-schema-drift', pathName);
   }
@@ -322,7 +377,7 @@ function validateArm64ExactDecoder(decoder, pathName) {
 function validateArm64eExactDecoder(decoder, pathName) {
   const proof = decoder.delegation;
   if (!proof || typeof proof !== 'object') fail('a2-denominator-arm64e-delegation-proof-required', pathName);
-  const live = validateArm64eA64DelegationDenominator();
+  const live = liveArm64eDelegation();
   // The delegated baseline is only exact while the ARM64 baseline it delegates
   // to is itself terminal. It has no independent coverage of its own to fall
   // back on.
@@ -402,7 +457,7 @@ function validateDecoder(architecture, pathName) {
   if (architecture.id === 'x86_64') return validateX86ExactDecoder(decoder, pathName);
   const proof = decoder.denominator;
   if (!proof || typeof proof !== 'object') fail('a2-denominator-exact-decoder-proof-required', pathName);
-  const live = validateRv64imcDecoderDenominator();
+  const live = liveRv64imcDecoder();
   if (proof.schemaVersion !== RV64IMC_DECODER_DENOMINATOR_SCHEMA || proof.schemaVersion !== live.schemaVersion) {
     fail('a2-denominator-exact-decoder-proof-schema-drift', pathName);
   }
@@ -428,7 +483,7 @@ export function loadA2DenominatorInventory(file = DEFAULT_A2_DENOMINATOR_PATH) {
 }
 
 export function validateA2DenominatorInventory(inventory = loadA2DenominatorInventory()) {
-  auditMachineEffectsHistory({ cwd: ROOT });
+  auditHistoryOnce();
   if (inventory.oracleRole !== 'production-effect-registry-denominator-with-explicit-profile-gaps') fail('a2-denominator-oracle-role-invalid');
   if (inventory.scope?.unitGranularity !== 'production-decoder-effect-family') fail('a2-denominator-granularity-invalid');
   if (inventory.scope?.fullIsaCoverageIncluded !== false) fail('a2-denominator-must-not-claim-full-isa');
@@ -484,7 +539,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
 
     if (architecture.id === 'arm64') {
       const integer = families.find((family) => family.id === 'integer');
-      const liveInteger = validateArm64A64IntegerDenominator();
+      const liveInteger = liveArm64Integer();
       const proof = integer?.proof;
       const denominator = proof?.denominator;
       if (!integer || integer.status !== 'exact' || integer.coverage !== 'exact' || integer.preexisting !== false
@@ -514,7 +569,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
       const aliases = Array.isArray(architecture.aliases) ? architecture.aliases : [];
       const baseline = aliases.find((alias) => alias?.id === 'baseline-a64-delegation');
       if (!baseline || baseline.kind !== 'delegation' || baseline.sourceArchitecture !== 'arm64' || !baseline.reason) fail('a2-denominator-arm64e-baseline-alias-missing');
-      const delegation = validateArm64eA64DelegationDenominator();
+      const delegation = liveArm64eDelegation();
       // The delegated baseline alias tracks the ARM64 baseline exactly: exact
       // once that baseline is terminal, an explicit pre-existing exclusion while
       // it is not. It never gets to be exact on its own authority.
@@ -532,7 +587,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
       const exclusion = architecture.exclusions?.find((item) => item?.id === 'pac-missing-structured-operands');
       if (!exclusion || exclusion.status !== 'excluded') fail('a2-denominator-pac-partial-exclusion-missing');
       const pacDenominator = architecture.decoder?.pacDenominator;
-      const livePac = validateArm64ePacDenominator();
+      const livePac = liveArm64ePac();
       if (!pacDenominator || pacDenominator.schemaVersion !== ARM64E_PAC_DENOMINATOR_SCHEMA
         || pacDenominator.denominatorId !== ARM64E_PAC_DENOMINATOR_ID
         || pacDenominator.source !== 'tools/validation/machine-effects/arm64e-pac-denominator.mjs'
@@ -573,7 +628,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
 
       const control = families.find((family) => family.id === 'control');
       if (control && control.status === 'exact') {
-        const liveControl = x86Long64ControlDenominatorIdentity();
+        const liveControl = liveX86Control();
         const controlProof = control.proof;
         const controlDenominator = controlProof?.denominator;
         if (control.coverage !== 'exact' || control.preexisting !== false
@@ -597,7 +652,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
 
       const integer = families.find((family) => family.id === 'integer');
       if (integer && integer.status === 'exact') {
-        const liveInteger = validateX86Long64IntegerDenominator();
+        const liveInteger = liveX86Integer();
         const integerProof = integer.proof;
         const integerDenominator = integerProof?.denominator;
         if (integer.coverage !== 'exact' || integer.preexisting !== false
@@ -621,7 +676,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
 
       const stringFamily = families.find((family) => family.id === 'string');
       if (stringFamily && stringFamily.status === 'exact') {
-        const liveString = x86Long64StringDenominatorIdentity();
+        const liveString = liveX86String();
         const stringProof = stringFamily.proof;
         const stringDenominator = stringProof?.denominator;
         if (stringFamily.coverage !== 'exact-with-intrinsic' || stringFamily.preexisting !== false
@@ -648,7 +703,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
 
       const atomic = families.find((family) => family.id === 'atomic');
       if (atomic && atomic.status === 'exact') {
-        const liveAtomic = x86Long64AtomicDenominatorIdentity();
+        const liveAtomic = liveX86Atomic();
         const atomicProof = atomic.proof;
         const atomicDenominator = atomicProof?.denominator;
         if (atomic.coverage !== 'exact-with-intrinsic' || atomic.preexisting !== false
@@ -671,7 +726,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
 
       const memory = families.find((family) => family.id === 'memory');
       if (memory && memory.status === 'exact') {
-        const liveMemory = x86Long64MemoryDenominatorIdentity();
+        const liveMemory = liveX86Memory();
         const memoryProof = memory.proof;
         const memoryDenominator = memoryProof?.denominator;
         if (memory.coverage !== 'exact-with-intrinsic' || memory.preexisting !== false
@@ -699,7 +754,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
       // corpus's own identity, cardinality, and digest instead of the shared
       // encoding-family shape.
       const simd = families.find((family) => family.id === 'simd');
-      const liveSimd = validateArm64A64SimdDenominator();
+      const liveSimd = liveArm64Simd();
       const simdProof = simd?.proof;
       const simdDenominator = simdProof?.denominator;
       if (!simd || simd.status !== 'exact' || simd.coverage !== 'exact-with-intrinsic' || simd.preexisting !== false
@@ -727,7 +782,7 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
       // Memory is proved the same way as SIMD: an independent finite case corpus
       // with its own digest, not a shared encoding-family sweep.
       const memory = families.find((family) => family.id === 'memory');
-      const liveMemory = validateArm64A64MemoryDenominator();
+      const liveMemory = liveArm64Memory();
       const memoryProof = memory?.proof;
       const memoryDenominator = memoryProof?.denominator;
       if (!memory || memory.status !== 'exact' || memory.coverage !== 'exact-with-intrinsic' || memory.preexisting !== false
@@ -785,24 +840,24 @@ export function validateA2DenominatorInventory(inventory = loadA2DenominatorInve
         id:'control', source:'js/targets/architecture/arm64/effects/control.js',
         test:'tests/machine-effects/arm64-control-flow.test.mjs', denominatorTest:'tests/machine-effects/arm64-a64-control-denominator.test.mjs',
         oracle:'arm-a-profile-a64-branch-encoding-tables + deployed-capstone-5-arm64 + llvm-mc-18-aarch64-disassembler',
-      }, validateArm64A64ControlDenominator(), pathName);
+      }, liveArm64Control(), pathName);
       validateArm64FamilyProof(families.find((family) => family.id === 'flags'), {
         id:'flags', source:'js/targets/architecture/arm64/effects/flags.js',
         test:'tests/machine-effects/arm64-flags-nzcv.test.mjs', denominatorTest:'tests/machine-effects/arm64-a64-flags-denominator.test.mjs',
         oracle:'arm-a-profile-a64-data-processing-encoding-tables + deployed-capstone-5-arm64 + llvm-mc-18-aarch64-disassembler',
-      }, validateArm64A64FlagsDenominator(), pathName);
+      }, liveArm64Flags(), pathName);
       validateArm64FamilyProof(families.find((family) => family.id === 'fp'), {
         id:'fp', source:'js/targets/architecture/arm64/effects/fp.js',
         test:'tests/machine-effects/arm64-fp-core.test.mjs', denominatorTest:'tests/machine-effects/arm64-a64-fp-denominator.test.mjs',
         oracle:'arm-a-profile-a64-floating-point-encoding-tables + deployed-capstone-5-arm64 + llvm-mc-18-aarch64-disassembler',
         coverage:'exact-with-intrinsic', cardinalityFields:['mnemonicCount','fpImmediateCount'],
-      }, validateArm64A64FpDenominator(), pathName);
+      }, liveArm64Fp(), pathName);
       validateArm64FamilyProof(families.find((family) => family.id === 'system'), {
         id:'system', source:'js/targets/architecture/arm64/effects/system.js',
         test:'tests/machine-effects/arm64-system-core.test.mjs', denominatorTest:'tests/machine-effects/arm64-a64-system-denominator.test.mjs',
         oracle:'arm-a-profile-a64-exception-and-system-encoding-tables + deployed-capstone-5-arm64 + llvm-mc-18-aarch64-disassembler',
         coverage:'exact-with-intrinsic', cardinalityFields:['mnemonicCount','selectorCount','registerCount'],
-      }, validateArm64A64SystemDenominator(), pathName);
+      }, liveArm64System(), pathName);
     }
   }
 

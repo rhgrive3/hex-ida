@@ -672,6 +672,158 @@ export function providerEvidence({ corpus = loadCorpus(), decompilerTimeBudgetMs
   };
 }
 
+/**
+ * Runs structuring accounting, aggregate certainty, and provider evidence in a
+ * single pass over the corpus. Because `providerEvidence`'s provider-on run
+ * already invokes `runPhase8Stage({ ir, types }, { stages: PASS_STAGES })`,
+ * reusing its published `structuredRegions` and `aggregates` cuts Phase 8
+ * stage invocations from 4x to 2x per function with identical outputs.
+ */
+export function collectStructuralPasses({ corpus = loadCorpus(), decompilerTimeBudgetMs = MEASUREMENT_TIME_BUDGET_MS, outcomes = null } = {}) {
+  const retained = retainedOutcomes(corpus, outcomes);
+  const stageBudgetMs = Math.max(decompilerTimeBudgetMs, 10000);
+
+  const accountingFailures = [];
+  const accountingWithoutIr = [];
+  const accountingWithoutFacts = [];
+  let edgeCount = 0;
+  let residualGotoCount = 0;
+  let constraintEdgeCount = 0;
+  let unknownEdgeCount = 0;
+  let covered = 0;
+
+  const forced = [];
+  const certaintyWithoutFacts = [];
+  let regionCount = 0;
+  let candidateCount = 0;
+  let ambiguousRegionCount = 0;
+  let conflictCount = 0;
+  let confirmedCount = 0;
+
+  const genericDivergences = [];
+  const authorityFailures = [];
+  const providerWithoutFacts = [];
+  let hintCount = 0;
+  let acceptedCount = 0;
+  let rejectedCount = 0;
+  let cappedCount = 0;
+  let functionsWithHints = 0;
+  let providerFailureCount = 0;
+
+  for (const [index, entry] of corpus.functions.entries()) {
+    const outcome = retained?.[index] ?? decompileEntry(entry, { index, decompilerTimeBudgetMs, toolchain:corpus.toolchain ?? null });
+    const ir = outcome?.result?.ir ?? null;
+    if (ir == null) {
+      accountingWithoutIr.push(entry.id);
+      certaintyWithoutFacts.push(`${entry.id}: no semantic IR`);
+      providerWithoutFacts.push(`${entry.id}: no semantic IR`);
+      continue;
+    }
+    const context = { ir, types: outcome.result.types ?? null };
+    const off = runPhase8Stage({ ...context, opts: { phase8Providers: false } }, { stages: PASS_STAGES, timeBudgetMs: stageBudgetMs });
+    const on = runPhase8Stage(context, { stages: PASS_STAGES, timeBudgetMs: stageBudgetMs });
+
+    // 1. Structuring accounting (from `on`, which matches `runPhase8Stage({ ir })` for structuredRegions).
+    if (!on.ledger.published) {
+      accountingWithoutFacts.push(`${entry.id}: ${on.ledger.stopReason}`);
+    } else {
+      const regionFacts = on.analysis.get('structuredRegions');
+      if (regionFacts == null) {
+        accountingWithoutFacts.push(`${entry.id}: no structured-region facts`);
+      } else {
+        covered += 1;
+        edgeCount += regionFacts.edgeCount;
+        residualGotoCount += regionFacts.residualGotoCount;
+        constraintEdgeCount += regionFacts.constraintEdgeCount;
+        unknownEdgeCount += regionFacts.unknownEdgeCount;
+        for (const failure of edgeAccountingFailures(ir, regionFacts)) {
+          accountingFailures.push({ id: entry.id, ...failure });
+        }
+      }
+    }
+
+    // 2. Aggregate certainty (from `on`, identical inputs to aggregateCertainty).
+    if (!on.ledger.published) {
+      certaintyWithoutFacts.push(`${entry.id}: ${on.ledger.stopReason}`);
+    } else {
+      const aggregateFacts = on.analysis.get('aggregates');
+      if (aggregateFacts == null) {
+        certaintyWithoutFacts.push(`${entry.id}: no aggregate facts`);
+      } else {
+        regionCount += aggregateFacts.regionCount;
+        candidateCount += aggregateFacts.candidateCount;
+        ambiguousRegionCount += aggregateFacts.ambiguousRegionCount;
+        conflictCount += aggregateFacts.conflictCount;
+        confirmedCount += aggregateFacts.confirmedCount;
+        for (const failure of forcedContradictions(aggregateFacts)) forced.push({ id: entry.id, ...failure });
+      }
+    }
+
+    // 3. Provider evidence (from `off` and `on`).
+    if (!off.ledger.published || !on.ledger.published) {
+      providerWithoutFacts.push(`${entry.id}: ${off.ledger.stopReason ?? on.ledger.stopReason}`);
+      continue;
+    }
+    for (const key of ['ranges', 'valueNumbers', 'deadCode', 'induction', 'aggregates', 'structuredRegions']) {
+      if (stableDigest(off.analysis.get(key)) !== stableDigest(on.analysis.get(key))) {
+        genericDivergences.push(`${entry.id}: ${key} changed when providers were enabled`);
+      }
+    }
+    const offHints = off.analysis.get('providerHints');
+    if (offHints != null && offHints.hints.length > 0) {
+      genericDivergences.push(`${entry.id}: hints were published with providers disabled`);
+    }
+    const providerFacts = on.analysis.get('providerHints');
+    if (providerFacts == null) { providerWithoutFacts.push(`${entry.id}: no provider facts`); continue; }
+    hintCount += providerFacts.hints.length;
+    acceptedCount += providerFacts.acceptedCount;
+    rejectedCount += providerFacts.rejectedCount;
+    cappedCount += providerFacts.cappedCount;
+    providerFailureCount += providerFacts.failures.length;
+    if (providerFacts.hints.length > 0) functionsWithHints += 1;
+    for (const failure of providerAuthorityFailures(providerFacts, providerView(on.analysis))) {
+      authorityFailures.push({ id: entry.id, ...failure });
+    }
+  }
+
+  return {
+    accounting: {
+      lostCfgEdgeCount: accountingFailures.length + accountingWithoutIr.length + accountingWithoutFacts.length,
+      accountingFailures: accountingFailures.slice(0, 20),
+      functionsCovered: covered,
+      functionsWithoutIr: accountingWithoutIr,
+      functionsWithoutFacts: accountingWithoutFacts,
+      edgeCount,
+      residualGotoCount,
+      constraintEdgeCount,
+      unknownEdgeCount,
+    },
+    certainty: {
+      forcedTypeContradictionCount: forced.length + certaintyWithoutFacts.length,
+      forcedContradictions: forced.slice(0, 20),
+      functionsWithoutFacts: certaintyWithoutFacts,
+      regionCount,
+      candidateCount,
+      ambiguousRegionCount,
+      conflictCount,
+      confirmedCount,
+    },
+    providers: {
+      providerAuthorityFailureCount: authorityFailures.length + providerWithoutFacts.length,
+      providerAuthorityFailures: authorityFailures.slice(0, 20),
+      providerOffDivergenceCount: genericDivergences.length,
+      providerOffDivergences: genericDivergences.slice(0, 20),
+      functionsWithoutFacts: providerWithoutFacts,
+      hintCount,
+      acceptedCount,
+      rejectedCount,
+      cappedCount,
+      functionsWithHints,
+      providerFailureCount,
+    },
+  };
+}
+
 function median(values) {
   const sorted = [...values].sort((left, right) => left - right);
   const middle = Math.floor(sorted.length / 2);
@@ -750,9 +902,7 @@ export function collectPhase8Metrics({ repetitions = 3, includePerformance = tru
   const boundary = architectureBoundaryViolations();
   const artifactFailures = artifactIdentityFailures();
   const determinism = determinismFailures({ corpus, first: observations, decompilerTimeBudgetMs: MEASUREMENT_TIME_BUDGET_MS });
-  const accounting = structuringAccounting({ corpus, outcomes });
-  const certainty = aggregateCertainty({ corpus, outcomes });
-  const providers = providerEvidence({ corpus, outcomes });
+  const { accounting, certainty, providers } = collectStructuralPasses({ corpus, outcomes });
   const performance = includePerformance ? performanceMetrics({ repetitions, corpus }) : null;
   const productionDivergences = performance ? completeResultDivergences(performance.runs) : null;
   return {

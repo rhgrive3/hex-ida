@@ -120,7 +120,7 @@ const observed = new Set();
 const onePerMnemonic = new Map();
 try {
   function verifyCandidate(candidate) {
-      const raw = session.decode(bytes32(candidate.word), 0x800000n + BigInt(count * 4))[0];
+      const raw = session.decodeWord(candidate.word, 0x800000n + BigInt(count * 4));
       // Reserved selector combinations are an intentional part of the finite
       // negative domain.  They establish that the proof does not promote a
       // raw system-region bit pattern merely because its top-level mask fits.

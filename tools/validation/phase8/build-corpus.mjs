@@ -251,21 +251,51 @@ function entryId(sourceName, functionName, optimization, architectureId) {
   return architectureId === 'arm64' ? legacy : `${architectureId}.${legacy}`;
 }
 
-export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemorySegments = false } = {}) {
+const CORPUS_CACHE_DIR = path.join(os.tmpdir(), 'hex-phase8-corpus-cache-v1');
+
+export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemorySegments = false, architectures = null, useCache = true } = {}) {
   const identity = clangIdentity(clang);
   if (!identity) throw new Error(`phase8 corpus: ${clang} is unavailable; the frozen corpus cannot be rebuilt without it`);
   const sources = fs.readdirSync(SOURCE_DIRECTORY).filter((name) => name.endsWith('.c')).sort();
   if (sources.length === 0) throw new Error('phase8 corpus: no sources found');
 
+  const selectedArchitectures = Array.isArray(architectures)
+    ? ARCHITECTURES.filter((architecture) => architectures.includes(architecture.architectureId))
+    : ARCHITECTURES;
+  if (selectedArchitectures.length === 0) throw new Error('phase8 corpus: no matching architectures selected');
+
+  const sourceEntries = sources.map((name) => ({ name, text:fs.readFileSync(path.join(SOURCE_DIRECTORY, name), 'utf8') }));
+  const sourceDigest = stableDigest(sourceEntries);
+  const cacheEnabled = useCache && process.env.HEX_PHASE8_CORPUS_NO_CACHE !== '1';
+  const cacheKey = cacheEnabled ? stableDigest({
+    schemaVersion:2,
+    corpusVersion:CORPUS_VERSION,
+    compiler:identity,
+    includeMemorySegments:Boolean(includeMemorySegments),
+    architectures:selectedArchitectures.map((architecture) => architecture.architectureId),
+    sourceDigest,
+  }) : null;
+  const cachePath = cacheKey ? path.join(CORPUS_CACHE_DIR, `${cacheKey}.json`) : null;
+  if (cachePath && fs.existsSync(cachePath)) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      if (cached && cached.sourceDigest === sourceDigest
+        && cached.toolchain?.compiler === identity
+        && Array.isArray(cached.functions)
+        && cached.corpusDigest === stableDigest({ ...cached, corpusDigest:undefined })) {
+        return cached;
+      }
+    } catch { /* Corrupted or racing cache entry: fall through to fresh build. */ }
+  }
+
   const functions = [];
   const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-phase8-corpus-'));
   try {
-    for (const sourceName of sources) {
+    for (const { name: sourceName, text: sourceText } of sourceEntries) {
       const sourcePath = path.join(SOURCE_DIRECTORY, sourceName);
-      const sourceText = fs.readFileSync(sourcePath, 'utf8');
       const names = declaredFunctions(sourceText);
       if (names.length === 0) throw new Error(`phase8 corpus: no functions declared in ${sourceName}`);
-      for (const architecture of ARCHITECTURES) {
+      for (const architecture of selectedArchitectures) {
         for (const optimization of OPTIMIZATION_LEVELS) {
           if (architecture.representation === 'assembly') {
             const listing = compileAssembly(clang, architecture, optimization, sourcePath);
@@ -321,17 +351,25 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
     corpusVersion:CORPUS_VERSION,
     toolchain:{
       compiler:identity,
-      targets:ARCHITECTURES.map((architecture) => ({
+      targets:selectedArchitectures.map((architecture) => ({
         architectureId:architecture.architectureId,
         target:architecture.targetTriple,
         compilerArgs:[...architecture.compilerArgs],
       })),
       optimizationLevels:[...OPTIMIZATION_LEVELS],
     },
-    sourceDigest:stableDigest(sources.map((name) => ({ name, text:fs.readFileSync(path.join(SOURCE_DIRECTORY, name), 'utf8') }))),
+    sourceDigest,
     functions,
   };
   corpus.corpusDigest = stableDigest({ ...corpus, corpusDigest:undefined });
+  if (cachePath) {
+    try {
+      fs.mkdirSync(CORPUS_CACHE_DIR, { recursive:true });
+      const tempCache = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tempCache, JSON.stringify(corpus));
+      fs.renameSync(tempCache, cachePath);
+    } catch { /* Best-effort cache write; ignore races or read-only tmpdir. */ }
+  }
   return corpus;
 }
 

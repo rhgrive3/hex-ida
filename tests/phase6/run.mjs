@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +48,8 @@ export function runPhase6Tests(argv = process.argv.slice(2), { root = DIRECTORY 
   // TAP diagnostics truncate very long single-line test output (the mandatory
   // corpus ledger is >64 KiB). The spec reporter preserves the full diagnostic
   // line so the release verifier can consume the machine-readable ledger.
-  const child = spawnSync(process.execPath, ['--test', '--test-reporter=spec', '--test-concurrency=1', ...selected], {
+  const concurrency = Math.min(selected.length, Math.max(1, Math.min(4, os.availableParallelism())));
+  const child = spawnSync(process.execPath, ['--test', '--test-reporter=spec', `--test-concurrency=${concurrency}`, ...selected], {
     cwd: path.resolve(root, '../..'),
     encoding: 'utf8',
     maxBuffer: 512 * 1024 * 1024,

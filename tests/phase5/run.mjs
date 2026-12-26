@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +37,8 @@ export function runPhase5Tests(argv = process.argv.slice(2), { root = DIRECTORY 
   });
   if (selected.length === 0) throw new Error(`phase5: group has no discovered tests: ${group}`);
   for (const file of selected) process.stdout.write(`[phase5] ${path.relative(root, file).replaceAll('\\', '/')}\n`);
-  const child = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...selected], {
+  const concurrency = Math.min(selected.length, Math.max(1, Math.min(4, os.availableParallelism())));
+  const child = spawnSync(process.execPath, ['--test', `--test-concurrency=${concurrency}`, ...selected], {
     cwd: path.resolve(root, '../..'),
     encoding: 'utf8',
     stdio: 'inherit',

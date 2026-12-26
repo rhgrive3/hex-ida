@@ -5,6 +5,7 @@ import path from 'node:path';
 // These are the large finite-denominator files that historically dominate the
 // tail of the bounded MachineEffects worker pool.
 const PRIORITY = Object.freeze({
+  'arm64-a64-decoder-denominator.test.mjs': 130,
   'arm64e-a64-delegation-denominator.test.mjs': 120,
   'arm64-a64-system-denominator.test.mjs': 110,
   'x86-long64-lea-denominator.test.mjs': 105,
@@ -16,6 +17,7 @@ const PRIORITY = Object.freeze({
   'x86-long64-decoder-denominator.test.mjs': 75,
   'riscv64-rv64imc-denominator.test.mjs': 70,
   'a2-denominator.test.mjs': 65,
+  'independent-oracle-report.test.mjs': 60,
 });
 
 export function machineEffectSchedulingPriority(file) {

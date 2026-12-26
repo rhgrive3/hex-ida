@@ -1,6 +1,7 @@
 import { readdirSync, statSync } from 'node:fs';
+import os from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnAsync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -33,6 +34,30 @@ function runIsolatedTest(file, { cwd, spawn = spawnSync } = {}) {
   return child;
 }
 
+function runIsolatedTestAsync(file, { cwd } = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const proc = spawnAsync(process.execPath, [
+      '--test',
+      '--test-reporter=spec',
+      resolve(file),
+    ], {
+      cwd,
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => { stdout += chunk; });
+    proc.stderr.on('data', (chunk) => { stderr += chunk; });
+    proc.once('error', rejectPromise);
+    proc.once('close', (status, signal) => {
+      resolvePromise({ status, signal, stdout, stderr });
+    });
+  });
+}
+
 function outputOf(child) {
   return [child?.stdout, child?.stderr]
     .filter((value) => value != null && String(value).length > 0)
@@ -44,10 +69,30 @@ export async function runPhase12Tests(argv = [], { root = ROOT, cwd = REPOSITORY
   if (argv.length) throw new TypeError(`phase12: unknown test argument: ${argv[0]}`);
   const testFiles = findTests(root);
   console.log(`Phase 12 tests: discovered ${testFiles.length} files`);
+  const concurrency = spawn === spawnSync
+    ? Math.min(testFiles.length, Math.max(1, Math.min(4, os.availableParallelism())))
+    : 1;
+  const children = new Array(testFiles.length);
+  if (concurrency <= 1) {
+    for (let index = 0; index < testFiles.length; index += 1) {
+      children[index] = runIsolatedTest(testFiles[index], { cwd, spawn });
+    }
+  } else {
+    let nextIndex = 0;
+    const worker = async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= testFiles.length) return;
+        children[index] = await runIsolatedTestAsync(testFiles[index], { cwd });
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  }
   let passed = 0;
   const failures = [];
-  for (const file of testFiles) {
-    const child = runIsolatedTest(file, { cwd, spawn });
+  for (let index = 0; index < testFiles.length; index += 1) {
+    const file = testFiles[index];
+    const child = children[index];
     if (child?.status === 0) {
       passed++;
       continue;
