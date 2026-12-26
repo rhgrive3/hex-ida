@@ -2868,6 +2868,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       // distant addresses and stop automatically growing very large queries.
       const list = virtual.root;
       if (queryOffset === 0 && items.length < 2000) {
+        more.classList.add('is-auto'); // the list goes on by itself
         list.addEventListener('scroll', () => {
           if (!more.disabled && list.isConnected && list.clientHeight > 0 &&
               list.scrollTop + list.clientHeight >= list.scrollHeight - 2 * indexRowHeight()) more.click();

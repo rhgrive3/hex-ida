@@ -142,7 +142,8 @@ export function installNativeShell(app, ui) {
       button.hidden = name === 'patch' || (name === 'copy' && tab !== 'pseudocode') || TABS[name] === tab;
     }
     insName.textContent = line ? line.textContent.replace(/^\s*\d+(?=\s)/, '').trim() : '';
-    insNote.textContent = line ? '' : tab === 'pseudocode' ? pick('行を押すと、元の命令が出ます。', 'Select a line to see its instructions.') : '';
+    const reading = tab === 'pseudocode' ? shell.querySelector('.ui-reading-hint:not([hidden])')?.textContent.trim() : '';
+    insNote.textContent = line ? '' : reading || tab !== 'pseudocode' ? reading : pick('行を押すと、元の命令が出ます。', 'Select a line to see its instructions.');
     const links = line ? [...shell.querySelectorAll('.ui-provenance-details > button')] : [];
     facts.replaceChildren();
     if (!links.length) return;
@@ -269,7 +270,7 @@ export function installNativeShell(app, ui) {
   // Written only when something changed: the observer below watches the screen, not this pane.
   let shownFunction = '';
   const showFunctionSoon = () => {
-    const key = [location.hash, activeTab(), shell.querySelector('.ui-pseudocode-line.selected')?.textContent, shell.querySelector('.ui-provenance-details')?.textContent].join('|');
+    const key = [location.hash, activeTab(), shell.querySelector('.ui-pseudocode-line.selected')?.textContent, shell.querySelector('.ui-provenance-details')?.textContent, shell.querySelector('.ui-reading-hint')?.hidden].join('|');
     if (key === shownFunction && inspector.classList.contains('is-function')) return;
     shownFunction = key;
     showFunction();

@@ -4,6 +4,7 @@
  * unreachable.
  */
 import { openApp, reporter, run, stubEngine, ask, waitForLayoutReady } from './ai-ui-support.mjs';
+import { openSourceList } from './ui/phone-shell.mjs';
 
 const VIEWPORTS = [
   ['desktop', 1440, 900, 'dock'],
@@ -25,6 +26,7 @@ await run(async ({ browser }) => {
       check('assistant harness marks onboarding seen before app boot', prefs?.guideSeen === true, JSON.stringify(prefs));
     }
 
+    await openSourceList(page); // where a phone keeps the launcher
     const closed = await page.evaluate(() => {
       const launcher = document.getElementById('ai-launcher');
       const rect = launcher.getBoundingClientRect();
@@ -106,10 +108,11 @@ await run(async ({ browser }) => {
     const afterEscape = await page.evaluate(() => ({
       hidden: document.getElementById('ai-panel').hidden,
       focus: document.activeElement && document.activeElement.id,
+      classes: document.activeElement ? document.activeElement.className : '',
       docked: document.documentElement.classList.contains('ai-docked'),
     }));
     check(`${name}: Escape closes and returns focus to the launcher`,
-      afterEscape.hidden === true && afterEscape.focus === 'ai-launcher' && !afterEscape.docked, JSON.stringify(afterEscape));
+      afterEscape.hidden === true && (name === 'phone' ? /nt-side-button/.test(afterEscape.classes) : afterEscape.focus === 'ai-launcher') && !afterEscape.docked, JSON.stringify(afterEscape));
 
     check(`${name}: no page errors`, errors.length === 0, errors.slice(0, 3).join(' | '));
     await context.close();

@@ -264,7 +264,9 @@ export function installAssistant(app, ui) {
     panel.root.hidden = true;
     uiRoot()?.classList.remove('ai-open', 'ai-docked');
     launcher.setOpen(false);
-    launcher.root.focus({ preventScroll: true });
+    // On a phone the launcher waits in the source list: the button that opens the list stands for it.
+    const back = launcher.root.getClientRects().length ? launcher.root : launcher.root.getRootNode().querySelector?.('.nt-side-button');
+    (back || launcher.root).focus({ preventScroll: true });
   }
 
   function ask(question, options = {}) {

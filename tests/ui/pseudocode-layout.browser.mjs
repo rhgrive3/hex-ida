@@ -12,6 +12,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isPhone, openFunctionMenu, openTitleMenu, titleItem } from './phone-shell.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BINARY = path.join(ROOT, 'benchmarks/public/codefuse-arm64/inputs/a4e4c352d4e684f01b41d1a21a4e83cbc9a24cc57165494df95babd438ee4641.bin');
 const VIEWPORTS = [
@@ -64,44 +66,53 @@ try {
 
     const codeTop = await page.locator('.ui-pseudocode').evaluate((el) => el.getBoundingClientRect().top / innerHeight);
     check(`${name}: pseudocode starts in the upper part of the screen`, codeTop <= (height <= 480 ? 0.45 : 0.32), codeTop.toFixed(2));
-    const rows = await page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first().evaluate((bar) => new Set([...bar.children].filter((c) => c.getBoundingClientRect().height > 0).map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.top + r.height / 2) / 24); })).size);
-    check(`${name}: toolbar is a single row`, rows === 1, String(rows));
+    const bar = page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first();
+    // A phone gives the row of buttons to the code: the title opens the same actions.
+    const phone = await isPhone(page);
+    if (phone) {
+      check(`${name}: no toolbar row stands between the title and the code`, !await bar.isVisible() || (await bar.boundingBox()).height <= 1);
+    } else {
+      const rows = await bar.evaluate((node) => new Set([...node.children].filter((c) => c.getBoundingClientRect().height > 0).map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.top + r.height / 2) / 24); })).size);
+      check(`${name}: toolbar is a single row`, rows === 1, String(rows));
+    }
     check(`${name}: no horizontal page overflow`, await page.evaluate(() => document.body.scrollWidth - innerWidth <= 1));
 
     // Display toggles live in the function "•••" menu under 「表示」 (one menu
     // instead of a second 「その他 ▾」 next to it).
-    const fnMenu = page.getByRole('button', { name: /^(関数の操作|Function actions)$/ });
     // #10108: checked display actions expose menuitemcheckbox, while
     // ordinary actions still expose menuitem. Check both state and glyph.
     const menuItem = (re) => page.locator('.menu').getByRole('menuitemcheckbox', { name: re });
-    await fnMenu.click();
+    await openFunctionMenu(page);
     const panel = await page.locator('.menu').boundingBox();
     check(`${name}: More menu stays inside the viewport`, !!panel && panel.x >= 0 && panel.x + panel.width <= width + 1 && panel.y + panel.height <= height + 1, JSON.stringify(panel));
     check(`${name}: Wrap starts off`, !/^✓/.test((await menuItem(/折り返し|Wrap/).textContent()).trim()));
     await menuItem(/折り返し|Wrap/).click();
     check(`${name}: Wrap turns on and wraps the code`, await page.locator('.ui-pseudocode').evaluate((el) => el.classList.contains('wrap')));
-    await fnMenu.click();
+    await openFunctionMenu(page);
     check(`${name}: Wrap reports its checked state`, await menuItem(/折り返し|Wrap/).getAttribute('aria-checked') === 'true');
     const cleanBefore = /^✓/.test((await menuItem(/整形表示|Clean View/).textContent()).trim());
     await menuItem(/整形表示|Clean View/).click();
-    await fnMenu.click();
+    await openFunctionMenu(page);
     check(`${name}: Clean View toggles`, /^✓/.test((await menuItem(/整形表示|Clean View/).textContent()).trim()) !== cleanBefore);
     check(`${name}: Clean View reports the new state`, await menuItem(/整形表示|Clean View/).getAttribute('aria-checked') === String(!cleanBefore));
     await page.mouse.click(4, height - 80);
     check(`${name}: More menu closes on an outside tap`, await page.locator('.menu').count() === 0);
 
     const target = await page.evaluate((a) => '0x' + (BigInt(a) + 4n).toString(16), fn);
-    await page.getByRole('button', { name: /^(検索|Find)$/ }).click();
+    if (phone) { await openTitleMenu(page); await titleItem(page, /^(関数内を検索|Find in function)$/).click(); }
+    else await page.getByRole('button', { name: /^(検索|Find)$/ }).click();
     // REG-READER-FIND: redraw replaces every row. A cached match on the
     // previous DOM cannot highlight or navigate the corresponding new row.
     const input = page.locator('.ui-pseudocode-find-input');
     await input.fill(';');
-    await fnMenu.click();
+    await openFunctionMenu(page);
     await menuItem(/JS風に読む|JS-style view/).click();
-    check(`${name}: reading mode is explained`, await page.locator('.ui-reading-hint').isVisible());
+    check(`${name}: reading mode is explained`, phone
+      ? await page.locator('.nt-ins-note').isVisible() && (await page.locator('.nt-ins-note').innerText()).length > 20
+      : await page.locator('.ui-reading-hint').isVisible());
     check(`${name}: open find follows the new rows`, await page.locator('.ui-pseudocode-line.ui-find-active').count() === 1);
     await input.fill('memory.read');
-    await fnMenu.click();
+    await openFunctionMenu(page);
     await menuItem(/JS風に読む|JS-style view/).click();
     check(`${name}: C view drops JS-only matches`, await page.locator('.ui-pseudocode-find-count').textContent() === '0/0');
     await page.locator('.ui-pseudocode-find-input').fill(target);
@@ -112,8 +123,8 @@ try {
     await page.mouse.move(width / 2, height * 0.7);
     await page.mouse.wheel(0, 600);
     await page.waitForTimeout(250);
-    const bar = await page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first().boundingBox();
-    check(`${name}: toolbar stays visible while the code scrolls`, !!bar && bar.y >= -1 && bar.y < height * 0.3, String(bar && Math.round(bar.y)));
+    const held = await (phone ? page.locator('.nt-title') : bar).boundingBox();
+    check(`${name}: toolbar stays visible while the code scrolls`, !!held && held.y >= -1 && held.y < height * 0.3, String(held && Math.round(held.y)));
     check(`${name}: no page errors`, errors.length === 0, errors.join(' | ').slice(0, 200));
     await page.close();
   }
