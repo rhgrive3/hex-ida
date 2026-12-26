@@ -397,7 +397,7 @@ function propagate(ctx, addrs, handles) {
   const members = callers ? null : addressJoin(addrs, probes);
   for (let hop = 0; hop < 2; ++hop) {
     const labels = folderIndex(ctx, handles, probes, true);
-    const source = callers ? new Map(targets.map((va, i) => [va, labels[i]])) : labels;
+    const source = callers ? new Map(Array.from(targets, (va, i) => [va, labels[i]])) : labels;
     if (members) scopeLabels(labels, members);
     const next = [];
     for (let base = 0; base < targets.length; base += 4096) {
@@ -605,7 +605,7 @@ function place(ctx) {
     ctx.graph.nodes.length <= 262144 && ctx.graph.edgeSrc instanceof Uint32Array && ctx.graph.edgeDst instanceof Uint32Array;
   ctx.targets = csr ? ctx.graph.nodes : null;
   ctx.members = addressJoin(ctx.addrSet, ctx.targets, null, keys);
-  const [addrs] = sortedAddressGroups([keys]);
+  const addrs = sortedAddressColumn(addressColumn(keys));
   const counts = ctx.events && tierCounts(ctx.state, null);
   if (ctx.stringsMap.size || ctx.apisMap.size)
     roles(ctx, addrs, ctx.patterns, ctx.directories, ctx.read);

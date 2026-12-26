@@ -1896,3 +1896,21 @@ test('REG-TREE-CALLER-RUNS: engine loss after the final caller stops automatic a
     else globalThis.HEX_ENGINE = saved;
   }
 });
+
+test('REG-TREE-KEYS-ONLY: private folder keys need neither a group packet nor row ordinals', async t => {
+  const { sortedAddressColumn } = await import('../js/analysis/auto-structure-wasm.js');
+  const input = BigUint64Array.of(base, 0n, base, 1n);
+  const slice = Int32Array.prototype.slice;
+  let ordinals = 0;
+  t.mock.method(Int32Array.prototype, 'slice', function(...args) {
+    if (this.length === input.length) ++ordinals;
+    return slice.apply(this, args);
+  });
+  const sorted = sortedAddressColumn(input);
+  assert.deepEqual([...sorted], [0n, 1n, base, base]);
+  assert.equal(ordinals, 0);
+  const before = getWasmCallCount('auto_structure.28');
+  checkTree({ functions: [base + 4n, base, base + 8n], callgraph: new Map([[base, [base + 4n]]]) });
+  assert.ok(getWasmCallCount('auto_structure.28') > before);
+  assert.deepEqual([...sorted], [0n, 1n, base, base]);
+});

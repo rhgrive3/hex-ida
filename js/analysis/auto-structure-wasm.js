@@ -310,6 +310,12 @@ export function sortedWordGroups(groups,unique=false) {
 // REG-TREE-LAZY-ADDRESS-COLUMN. The caller already owns a private
 // typed snapshot. Keep both input and output unboxed.
 export function sortedAddressColumn(column) {
+  // REG-TREE-KEYS-ONLY. For a single radix window the ordinal
+  // column is needed only in scratch. Longer merges use it for ties.
+  const n=column.length;
+  if (!n) return column;
+  if (n<=524287) return columns(28,n,0,5,[8,column,8*n],(_,memory,ptr)=>
+    new BigUint64Array(memory,ptr+8,n).slice());
   return addressOrder(column)[nativeIndex].keys;
 }
 
