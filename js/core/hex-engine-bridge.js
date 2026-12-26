@@ -7777,26 +7777,68 @@ function tryDecompileCleanup(ex, domain, method, reason) {
   }
 }
 
-// #10090: a stale or uncertain receiver must never be rebound to this
-// function by either the native bridge or a manual presentation overlay.
-// Regression: tests/decompiler/wasm-first-migration.test.mjs.
-export function scopedArm64CxxEvidence(cxx, addr) {
+// #10090 and PR #10186 review 5057985915 (wasm-first-migration.test.mjs).
+// Check scope before either renderer sees the evidence. The manual overlay
+// also understands x86 rdi/rsi as a1/a2, which would rename unrelated inputs.
+function scopedArm64ReceiverIndex(cxx, addr) {
   if (!cxx || typeof cxx !== 'object') return null;
-  // PR #10186 review 5057985915. Stored evidence for another function
-  // must not bind this one, even if the receiver uses the 'x1' shorthand.
-  // Per-call class and register hints (migration rounds 1–5) have no
-  // stored identity. A projected receiver record must carry its scope.
   if ('functionAddress' in cxx && parseAddressBigIntForUserCtx(cxx.functionAddress) !== addr) return null;
   const rec = cxx.receiver;
   if (rec && typeof rec === 'object') {
     if (parseAddressBigIntForUserCtx(rec.functionAddress) !== addr
         || (rec.receiverRole != null && rec.receiverRole !== 'this')
         || (rec.completeness != null && rec.completeness !== 'complete') || rec.uncertainty) return null;
-    const index = rec.abiBinding?.argumentIndex;
-    if (index != null && (!Number.isInteger(index) || index < 0 || index > 7 ||
-        String(rec.abiBinding.register).trim().toLowerCase() !== `x${index}`)) return null;
   }
-  return cxx;
+
+  const binding = rec?.abiBinding;
+  if (binding != null) {
+    const { architecture, register, argumentIndex } = binding;
+    if (architecture != null && !['arm64', 'aarch64', 'arm64e', 'arm64_32'].includes(architecture)) return null;
+    if (typeof register !== 'string') return null;
+    if (argumentIndex != null && (!Number.isInteger(argumentIndex) || argumentIndex < 0 || argumentIndex > 7 ||
+        register.trim().toLowerCase() !== `x${argumentIndex}`)) return null;
+  }
+
+  // A class-only hint defaults to X0. A stored record must name a
+  // register and all supplied spellings must describe the same one.
+  let index = null;
+  const shorthand = typeof rec === 'object' ? null : rec;
+  for (const raw of [shorthand, binding?.register, rec?.register, rec?.reg, cxx.receiverReg]) {
+    if (raw == null) continue;
+    if (typeof raw !== 'string') return null;
+    const reg = raw.trim().toLowerCase();
+    const next = /^x(?:[0-7]|20)$/.test(reg) ? Number(reg.slice(1))
+      : /^a[1-8]$/.test(reg) ? Number(reg[1]) - 1 : null;
+    if (next == null || (index != null && next !== index)) return null;
+    index = next;
+  }
+  return rec == null && index == null ? 0 : index;
+}
+
+export function scopedArm64CxxEvidence(cxx, addr) {
+  return scopedArm64ReceiverIndex(cxx, addr) == null ? null : cxx;
+}
+
+// PR #10186 (wasm-first-migration.test.mjs): sizeBytes: 8 on a 4-byte
+// load must reach the native width guard. Conflicting aliases or coerced
+// offsets such as [16] cannot establish a layout in either input format.
+function arm64FieldSize(field) {
+  const size = field.size ?? field.bytes ?? field.sizeBytes ?? 0;
+  if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) return null;
+  return [field.size, field.bytes, field.sizeBytes].every(v => v == null || v === size) ? size : null;
+}
+
+function arm64FieldOffset(field) {
+  let offset = null;
+  for (const raw of [field.offset, field.off, field.offsetBytes, field.byteOffset]) {
+    if (raw == null) continue;
+    if (typeof raw !== 'number' && typeof raw !== 'bigint' &&
+        !(typeof raw === 'string' && /^(?:0x[0-9a-f]+|[0-9]+)$/i.test(raw.trim()))) return null;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 0 || n > 0xffffffff || (offset != null && offset !== n)) return null;
+    offset = n;
+  }
+  return offset;
 }
 
 function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
@@ -7883,8 +7925,10 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   if (userOverlayOpts.objcSyntax === 'c') flags |= 1;
   if (userOverlayOpts.beginner === true) flags |= 2;
   const arm64 = domain === 'decompile';
-  const cxx = arm64 ? scopedArm64CxxEvidence(userOverlayOpts.cxxEvidence, addrBig)
-    : (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object' ? userOverlayOpts.cxxEvidence : null);
+  const evidence = userOverlayOpts.cxxEvidence;
+  const receiverIndex = arm64 ? scopedArm64ReceiverIndex(evidence, addrBig) : null;
+  const cxx = arm64 ? (receiverIndex == null ? null : evidence)
+    : (evidence && typeof evidence === 'object' ? evidence : null);
   const rawCxxClass = typeof cxx?.className === 'string' && cxx.className.trim()
     ? cxx.className.trim()
     : (typeof cxx?.receiver?.className === 'string' && cxx.receiver.className.trim()
@@ -7898,10 +7942,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
   if (arm64 && cxxClass) {
     // UserDecompileContext::is_arm64_receiver consumes the raw X register
     // in flags[12:8]. Never bind every receiver to the legacy a1 aliases.
-    const reg = cxxReceiverReg || 'x0';
-    if (/^x(?:[0-7]|20)$/.test(reg)) flags |= 4 | (Number(reg.slice(1)) << 8);
-    else if (/^a[1-8]$/.test(reg)) flags |= 4 | ((Number(reg[1]) - 1) << 8);
-    else needsFallback = true;
+    flags |= 4 | (receiverIndex << 8);
   } else if (cxxReceiverReg && !['a1', 'x0'].includes(cxxReceiverReg)) {
     needsFallback = true;
   }
@@ -8064,7 +8105,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           if (!cleanFieldName) continue;
           const rawOff = f.offset ?? f.off;
           if (rawOff == null) continue;
-          const off = Number(rawOff);
+          const off = arm64 ? arm64FieldOffset(f) : Number(rawOff);
           if (!Number.isSafeInteger(off) || off < 0) continue;
           if (off > 0xFFFFFFFF) {
             needsFallback = true;
@@ -8074,7 +8115,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           // is valid for LDR W0. Send absence through to the native matcher
           // just like cxxEvidence (wasm-first-migration.test.mjs).
           const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
-          const fsize = arm64 ? (f.size ?? f.bytes ?? 0) : Number(f.size ?? f.bytes ?? 8) >>> 0;
+          const fsize = arm64 ? arm64FieldSize(f) : Number(f.size ?? f.bytes ?? 8) >>> 0;
           if (!Number.isSafeInteger(fsize) || fsize < 0 || fsize > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);
@@ -8144,7 +8185,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           if (!cleanFieldName) continue;
           const rawOff = f.offset ?? f.off ?? f.offsetBytes ?? f.byteOffset;
           if (rawOff == null) continue;
-          const off = Number(rawOff);
+          const off = arm64 ? arm64FieldOffset(f) : Number(rawOff);
           if (!Number.isSafeInteger(off) || off < 0) continue;
           if (off > 0xFFFFFFFF) {
             needsFallback = true;
@@ -8153,7 +8194,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr, domain) {
           const ftype = sanitizeType(f.type) || (arm64 ? '' : 'uint64');
           // PR #10186 review 5057985909. Coercion could turn true into
           // a one-byte layout. Require the same integer as notes.structs.
-          const size = arm64 ? (f.size ?? f.bytes ?? 0) : 8;
+          const size = arm64 ? arm64FieldSize(f) : 8;
           if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) continue;
           const fb = writeUtf8ToScratch(ex, cleanFieldName);
           const tb = writeUtf8ToScratch(ex, ftype);

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildSemanticModel } from '../../js/blocks.js';
+import { wasmDecompileArm64Function } from '../../js/core/hex-engine-bridge.js';
 import { decompile, decompileWithProof } from '../../js/decompile.js';
 import { EMPTY_NOTES, NoteStore } from '../../js/names.js';
 import {
@@ -782,6 +783,9 @@ test('#10090 ARM64 rejects stale receiver identity and keeps explicit names and 
   for (const change of [
     { functionAddress: opts.addr + 4n }, { completeness: 'partial' }, { uncertainty: true },
     { abiBinding: { register: 'x1', argumentIndex: 0 } },
+    { abiBinding: { architecture: 'x86_64', register: 'x1', argumentIndex: 1 } },
+    { abiBinding: { register: ['x1'], argumentIndex: 1 } },
+    { register: 'x0' },
   ]) assert.equal(run({ ...evidence, receiver: { ...receiver, ...change } }), plain);
   const registerVars = new Map([['0x10000:x1', 'selfObj']]);
   assert.match(run(evidence, { vars: registerVars }), /return \(int32_t\)selfObj->hp;/);
@@ -791,6 +795,61 @@ test('#10090 ARM64 rejects stale receiver identity and keeps explicit names and 
   const overridden = run(evidence, { vars, types: { a2: 'uint32_t *' } });
   assert.match(overridden, /uint32_t\* player/);
   assert.doesNotMatch(overridden, /this|->hp/);
+});
+
+test('#10186 ARM64 keeps foreign and incomplete bindings out of the manual overlay', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'ldr', ops: 'w0, [x0, #16]', word: 0xb9401000 },
+    { mn: 'ret', ops: '', word: 0xd65f03c0 },
+  ], { name: 'read_word' });
+  const run = (receiver, field = {}) => {
+    resetAllTelemetry();
+    const out = decompile(model, { ...opts, cxxEvidence: {
+      className: 'Player', receiver,
+      fields: [{ offsetBytes: 16n, name: 'hp', type: 'int32_t', ...field }],
+    } });
+    assertWasmAttributed(out, 'ARM64 receiver ABI');
+    return out.pseudocode;
+  };
+  const plain = decompile(model, opts).pseudocode;
+  const stored = abiBinding => ({ functionAddress: opts.addr, abiBinding });
+  const valid = stored({ architecture: 'arm64', register: 'x0', argumentIndex: 0 });
+  const direct = cxxEvidence => wasmDecompileArm64Function({
+    words: [0xb9401000, 0xd65f03c0], baseAddr: opts.addr, funcName: opts.name,
+    userOverlayOpts: { autoWasm: true, cxxEvidence },
+  }).pseudocode;
+  const unbound = direct(null);
+  assert.doesNotMatch(unbound, /\bthis\b/);
+  assert.match(direct({ className: 'Player', receiver: valid }), /Player\* this/);
+  assert.match(run(valid), /return \(int32_t\)this->hp;/);
+  assert.equal(run(undefined), run(valid));
+  assert.equal(run('a1'), run(valid));
+  for (const receiver of ['rdi', 'x9', '', false, stored({}), stored({ register: 'rdi' }),
+    stored({ architecture: 'x86_64', register: 'rdi' })]) {
+    assert.equal(run(receiver), plain);
+    assert.equal(direct({ className: 'Player', receiver }), unbound);
+  }
+});
+
+test('#10186 ARM64 field aliases must describe one numeric layout', () => {
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'ldr', ops: 'w0, [x1, #16]', word: 0xb9401020 },
+    { mn: 'ret', ops: '', word: 0xd65f03c0 },
+  ]);
+  const read = field => {
+    const result = decompile(model, { ...opts, cxxEvidence: {
+      className: 'Player', receiver: 'x1',
+      members: [{ offsetBytes: 16n, fieldName: 'hp', type: 'int32_t', ...field }],
+    } });
+    assert.equal(result.nativeWasmUserContext, true);
+    return result.pseudocode;
+  };
+  assert.match(read({ sizeBytes: 4, bytes: 4, offset: '0x10' }), /return \(int32_t\)this->hp;/);
+  assert.match(read({ sizeBytes: 8 }), /\/\* at this->hp \*\//);
+  for (const field of [{ sizeBytes: '4' }, { size: 4, bytes: 8 }, { size: 4, sizeBytes: 8 },
+    { offsetBytes: [16] }, { offset: 16, byteOffset: 32 }]) {
+    assert.doesNotMatch(read(field), /->hp\b/);
+  }
 });
 
 test('#10186 NoteStore member types keep omitted sizes distinct from explicit layouts', () => {
@@ -815,5 +874,7 @@ test('#10186 NoteStore member types keep omitted sizes distinct from explicit la
     assert.doesNotMatch(load(0xb9401000, { type: 'int32_t', bytes }), /->hp\b/);
   }
   assert.match(load(0xb9401000, { type: 'int32_t', size: 8 }), /\/\* at a1->hp \*\//);
+  assert.match(load(0xb9401000, { type: 'int32_t', sizeBytes: 8 }), /\/\* at a1->hp \*\//);
+  assert.doesNotMatch(load(0xb9401000, { type: 'int32_t', size: 4, bytes: 8 }), /->hp\b/);
   assert.match(load(0xf9400800, { size: 8 }), /^    return \(\(uint64_t\*\)a1\)\[2\] \/\* at a1->hp \*\/;$/m);
 });
