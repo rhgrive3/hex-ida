@@ -1,5 +1,6 @@
 import { installProductUI as installBaseProductUI, syncRouteNavigation } from './product-base.js';
 import { updateScreenTitle, focusRouteHostSoon } from './primitives.js';
+import { installNativeShell } from './native-shell.js';
 import { renderProductResultsRoute } from './product-results.js';
 
 export * from './product-base.js';
@@ -57,7 +58,7 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
  * @param {Parameters<typeof installBaseProductUI>[1]} [options]
  */
 export function installProductUI(app, { beforeStart } = {}) {
-  return installBaseProductUI(app, {
+  const ui = installBaseProductUI(app, {
     beforeStart: (installed) => {
       const router = installed.router;
       const baseOnRoute = router.onRoute.bind(router);
@@ -70,4 +71,5 @@ export function installProductUI(app, { beforeStart } = {}) {
       if (typeof beforeStart === 'function') beforeStart(installed);
     },
   });
+  return installNativeShell(app, ui);
 }

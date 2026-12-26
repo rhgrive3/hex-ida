@@ -466,7 +466,7 @@ test('Bug #10.5: ARM64 Japanese memText has no double から and no extra space 
   const res = explain('ldr', 'x0, [x1, #16]', 0x1000n);
   assert.equal(
     res.summary,
-    'x1 の 16 バイト先のアドレスから 8 バイト（64 ビット）を読み込み、x0 に入れる。',
+    'x1 の 16 バイト先のアドレスから 8 バイト（64 ビット）を読み込み、x0 に格納します。',
   );
   assert.doesNotMatch(res.summary, /から.*から/);
   assert.doesNotMatch(res.summary, /） 読み込み/);

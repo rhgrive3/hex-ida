@@ -36,10 +36,12 @@ export const MODULE_WORKER_ENTRIES = [
 ];
 
 async function bundleCss() {
-  const result = await build({ absWorkingDir: root, stdin: { contents: '@import "./css/app.css";\n@import "./css/ux.css";', resolveDir: root, loader: 'css' }, bundle: true, write: false, minify: true, sourcemap: false, legalComments: 'none', target: ['safari17.4'] });
+  const result = await build({ absWorkingDir: root, stdin: { contents: '@import "./css/ux.css";', resolveDir: root, loader: 'css' }, loader: { '.woff2': 'dataurl' }, bundle: true, write: false, minify: true, sourcemap: false, legalComments: 'none', target: ['safari17.4'] });
   const output = result.outputFiles?.find((file) => file.path.endsWith('.css')) || result.outputFiles?.[0];
   if (!output) throw new Error('CSS bundling produced no output.');
-  return output.text;
+  // The standalone page and embedded host must carry the font and its license offline.
+  const license = await readFile(resolve(root, 'css/fonts/JetBrains-Mono-OFL.txt'), 'utf8');
+  return `/*! ${license} */\n${output.text}`;
 }
 
 function graphLoaderForPath(file) {

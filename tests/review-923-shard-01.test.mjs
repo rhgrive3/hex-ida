@@ -228,7 +228,7 @@ test('P1-S12-014: safeSignatureDeclaration accepts C pointer-on-identifier signa
 test('P1-S07-012/P1-S07-013/P2-S07-015/P2-S07-018: arm64 sbfx, shifted add/sub, stz2g, brief cache, categoryLabel', () => {
   const sbfx = explain('sbfx', 'x0, x1, #4, #8');
   assert.match(sbfx.pseudo, /sign_extend/);
-  assert.doesNotMatch(sbfx.summary, /上は 0 で埋める/);
+  assert.doesNotMatch(sbfx.summary, /上位ビットは 0 で埋めます/);
 
   // Huge width does not throw RangeError
   assert.doesNotThrow(() => explain('ubfx', 'x0, x1, #0, #999999'));

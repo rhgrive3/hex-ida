@@ -4,6 +4,7 @@ import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { waitForFunctionRoute } from './browser-back-wait.mjs';
+import { closeSourceList, isPhone, openFunctionMenu, openSourceList, openTitleMenu, titleItem } from './phone-shell.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -282,7 +283,8 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
           return query(...args);
         };
       });
-      await page.locator('.ui-explorer-more').click();
+      // The list goes on by itself when its end comes into view.
+      await page.locator('.ui-virtual-list').evaluate(node => { node.scrollTop = node.scrollHeight; });
       await page.waitForFunction(() => !!window.__app.__releasePage);
       const top = await page.locator('.ui-virtual-list').evaluate(node => {
         node.scrollTop = 640;
@@ -296,8 +298,8 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
       await list.evaluate(node => { node.scrollTop = 0; });
       await page.waitForFunction(() => document.querySelector('.ui-virtual-list')?.innerText.includes('needle-0'));
       check(`${prefix}: loading more keeps the first 200 functions`, await page.locator('.ui-virtual-list').innerText().then(value => value.includes('needle-0')));
-      await page.locator('.ui-filter-toggle').click();
     }
+    if (await isPhone(page)) await page.locator('.ui-filter-toggle').click();
     await page.getByRole('button', {name:'次のページ', exact:true}).click();
     await page.waitForFunction(() => document.querySelector('.ui-explorer-page')?.value === '2');
     check(`${prefix}: functions after the first 200 are reachable`, await page.locator('.ui-explorer-content').innerText().then(value => value.includes('needle-200')));
@@ -404,7 +406,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     // paragraph. The first screen needs the path to _add before opening.
     const copy = guide.locator('.guide .doc-p');
     check(label + ': first step gives the path to _add', await copy.count() === 1
-      && await guide.locator('.guide-example').innerText() === (ja ? '練習ガイド → _add' : 'Practice → _add'));
+      && await guide.locator('.guide-example').innerText() === (ja ? '練習ガイド: _add' : 'Practice → _add'));
     check(label + ': first page offers the sample without scrolling', await start.isVisible()
       && await start.evaluate(b => b.getBoundingClientRect().bottom <= innerHeight));
     await next.tap();
@@ -419,12 +421,20 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     check(label + ': Previous restores the second page', await guide.locator('.guide-step').innerText() === '2 / 3');
     await start.tap({ timeout: 3000 });
     const workspace = page.locator('[data-screen="function"]');
-    const title = workspace.locator('.ui-screen-title');
+    const title = page.locator('.nt-title-name');
     await title.filter({ hasText: /^_main$/ }).waitFor();
-    const practice = workspace.getByRole('button', { name: ja ? '練習ガイド' : 'Practice', exact: true });
-    check(label + ': guide is in the function header, not over the navigation',
-      await practice.isVisible() && !(await page.locator('#overlays .toast.has-action').count()));
-    await practice.tap({ timeout: 3000 });
+    const practice = titleItem(page, ja ? '練習ガイド' : 'Practice');
+    const practiceOffered = async () => {
+      await openTitleMenu(page);
+      const offered = await practice.count() === 1;
+      await page.keyboard.press('Escape');
+      await page.locator('.menu').waitFor({ state: 'detached' });
+      return offered;
+    };
+    const openPractice = async () => { await openTitleMenu(page); await practice.tap({ timeout: 3000 }); };
+    check(label + ': guide is in the menu of the title, not over the code',
+      await practiceOffered() && !(await page.locator('#overlays .toast.has-action').count()));
+    await openPractice();
     const rows = guide.locator('li[role="button"]');
     await rows.first().waitFor();
     const descriptions = await rows.locator('.sub').allTextContents();
@@ -433,16 +443,18 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     await rows.filter({ hasText: /^_add/ }).tap();
     await title.filter({ hasText: /^_add$/ }).waitFor();
     await workspace.locator('.ui-pseudocode-line').filter({ hasText: /return\s+a1\s*\+\s*a2/ }).first().waitFor();
-    check(label + ': practice remains available when reading the addition', await practice.isVisible());
+    check(label + ': practice remains available when reading the addition', await practiceOffered());
     await page.locator('.ui-product-chrome').getByRole('button', { name: ja ? '前の画面へ戻る' : 'Go back', exact: true }).tap();
     await title.filter({ hasText: /^_main$/ }).waitFor();
     await page.setViewportSize({ width: 320, height: 568 });
     // REG-UI-SMALL-EN: the first link lost its last letters and the
     // warning moved to a second toolbar row when the phone was 320px wide.
     await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+    await openSourceList(page);
     const labels = page.locator('.ui-bottom-nav .ui-nav-label');
     check(label + ': small phone navigation labels are complete',
       await labels.evaluateAll(nodes => nodes.length === 4 && nodes.every(n => n.clientWidth > 0 && n.scrollWidth <= n.clientWidth + 1)));
+    await closeSourceList(page);
     // #10172: the declared font stack looked correct even when WebKit
     // rendered proportional C. Measure the glyph advances in an actual line.
     const widths = await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().evaluate(line => {
@@ -460,16 +472,17 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     });
     check(label + ': pseudo-C letters, digits and indentation use equal columns',
       Math.min(...widths) > 0 && Math.max(...widths) - Math.min(...widths) <= 1, widths.join(', '));
-    check(label + ': small phone code controls share one row',
-      await workspace.locator('.ui-code-toolbar').first().evaluate(n => n.clientHeight > 0 && n.clientHeight < 60 && n.scrollWidth <= n.clientWidth + 1));
-    await practice.tap();
+    check(label + ': small phone actions share one row',
+      await page.locator('.nt-ins-actions').evaluate(n => n.clientHeight > 0 && n.clientHeight < 60 && n.scrollWidth <= n.clientWidth + 1));
+    await openPractice();
     await rows.filter({ hasText: /^_apply_damage/ }).tap();
     await title.filter({ hasText: /^_apply_damage$/ }).waitFor();
-    check(label + ': a long name fits beside Practice on a small phone',
+    check(label + ': a long name fits in the toolbar of a small phone',
       await title.evaluate(el => el.scrollWidth <= el.clientWidth && el.clientWidth > 0));
     // REG-AUTO-OUTCOME: the sample used to show nine rows for three
     // goals and one unreferenced string. Exercise the real sheet and route.
     const results = page.locator('[data-screen="results"]');
+    await openSourceList(page);
     await page.locator('.ui-bottom-nav [data-route-id=results]').tap();
     const run = results.locator('.ui-primary-action');
     await run.waitFor();
@@ -477,12 +490,13 @@ async function checkFirstRead(browser, browserName, baseUrl) {
       await results.locator('.ui-card .ui-list-row').count() === 4 && !await page.evaluate(() => !!window.__app.autoReport?.report));
     await run.tap();
     const unused = ja ? '参照元が未確認の手がかり' : 'Leads without known references';
-    await guide.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
+    await results.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
     // REG-AUTO-OUTCOME: depending on evidence coverage, the third goal
     // can be ambiguous. Its row must then be inside the candidate group.
     const expectedMain = await page.evaluate(() => window.__app.autoReport.report.pinned
       .filter(item => ['confirmed', 'likely'].includes(item.verdict)).length);
-    await guide.locator('.sheet-done').tap();
+    check(label + ': the completed scan opens its findings without a second sheet',
+      await guide.count() === 0 && await results.locator('.ui-findings button.ui-list-row').count() === expectedMain);
     const sections = results.locator('details.auto-secondary');
     const extra = sections.filter({ hasText:unused });
     await extra.waitFor();
@@ -520,7 +534,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
       window.__hexUi.router.navigate('/function/' + window.__app.symbols.addrs[0] + '/pseudocode');
     });
     await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
-    check(label + ': normal files do not acquire the sample guide', await practice.count() === 0);
+    check(label + ': normal files do not acquire the sample guide', !await practiceOffered());
   } finally {
     await page.close();
   }
@@ -529,7 +543,7 @@ async function checkFirstRead(browser, browserName, baseUrl) {
 async function checkViewport(browserType, browserName, viewportName, width, height, baseUrl, screenshots = false) {
   const browser = await launchableOr(browserName, () => browserType.launch({ args: browserName === 'chromium' ? ['--no-sandbox'] : [] }));
   if (!browser) return;
-  const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900, isMobile: width < 600 });
+  const context = await browser.newContext({ viewport: { width, height }, locale: 'ja-JP', hasTouch: width < 900 || viewportName.startsWith('tablet'), isMobile: width < 600 });
   const page = await context.newPage();
   const errors = [];
   const appOrigin = new URL(baseUrl).origin;
@@ -589,19 +603,25 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
     let overflow = await noOverflow(page);
     check(`${browserName}/${viewportName}: no body horizontal overflow`, overflow.body <= 1 && overflow.root <= 1, JSON.stringify(overflow));
 
+    await openSourceList(page);
     const targets = await primaryTargets(page);
     check(`${browserName}/${viewportName}: four persistent task destinations`, targets.length === 4, `count=${targets.length}`);
-    check(`${browserName}/${viewportName}: primary touch targets >=44px`, targets.every((item) => item.w >= 44 && item.h >= 44), JSON.stringify(targets));
+    // The sidebar of a mouse-driven window has the row height of a desktop app; a finger always gets 44px.
+    const reach = await page.evaluate(() => matchMedia('(pointer: coarse)').matches || innerWidth < 744) ? 44 : 28;
+    check(`${browserName}/${viewportName}: primary touch targets >=44px`, targets.every((item) => item.w >= 44 && item.h >= reach), JSON.stringify(targets));
     check(`${browserName}/${viewportName}: primary navigation stays inside viewport`, targets.every((item) => item.left >= -1 && item.right <= width + 1 && item.top >= -1 && item.bottom <= height + 1));
     const geometry = await shellGeometry(page);
     check(`${browserName}/${viewportName}: product chrome stays in visual viewport`, geometry.every((item) => item.left >= -1 && item.right <= item.vw + 1 && item.top >= -1 && item.bottom <= item.vh + 2), JSON.stringify(geometry));
+    await closeSourceList(page);
     if (screenshots) await shot(page, browserName, viewportName, 'landing-investigate');
 
     await openSample(page);
     await page.evaluate(() => window.__hexUi.router.navigate('/investigate'));
     const goalInput = page.locator('.ui-goal-form input');
     await goalInput.fill('');
-    await page.locator('.ui-goal-form').getByRole('button', { name:'調べる', exact:true }).click();
+    // On a phone the button joins the field once there is something to look for.
+    if (await isPhone(page)) await goalInput.press('Enter');
+    else await page.locator('.ui-goal-form').getByRole('button', { name:'調べる', exact:true }).click();
     check(`${browserName}/${viewportName}: empty goal submission focuses the question field`, await goalInput.evaluate(input => document.activeElement === input));
     await goalInput.fill('通信している場所');
     await page.locator('.ui-goal-form').getByRole('button', { name:'調べる', exact:true }).click();
@@ -660,6 +680,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
     if (screenshots) await shot(page, browserName, viewportName, 'explorer');
     await checkExplorerRestoration(page, browserName, viewportName);
 
+    await openSourceList(page);
     await page.locator('.ui-bottom-nav [data-route-id="explorer"]').focus();
     await page.keyboard.press('Space');
     await page.waitForTimeout(80);
@@ -691,17 +712,20 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
           // tall stack of headers (phones, iPad mini, landscape).
           const codeTop = await page.locator('.ui-pseudocode').evaluate((el) => el.getBoundingClientRect().top / innerHeight);
           check(`${browserName}/${viewportName}: pseudocode starts in the upper part of the screen`, codeTop <= (height <= 480 ? 0.45 : 0.32), codeTop.toFixed(2));
-          const toolbarRows = await page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first().evaluate((bar) => new Set([...bar.children].filter((c) => c.getBoundingClientRect().height > 0).map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.top + r.height / 2) / 24); })).size);
-          check(`${browserName}/${viewportName}: pseudocode toolbar is a single row`, toolbarRows === 1, String(toolbarRows));
+          const phone = await isPhone(page);
+          const bar = page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first();
+          if (!phone) {
+            const toolbarRows = await bar.evaluate((bar) => new Set([...bar.children].filter((c) => c.getBoundingClientRect().height > 0).map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.top + r.height / 2) / 24); })).size);
+            check(`${browserName}/${viewportName}: pseudocode toolbar is a single row`, toolbarRows === 1, String(toolbarRows));
+          }
           // #10108: selecting a view toggle closes the function menu.
           // Reopen it to check the persisted state on the new menu item.
-          const actions = page.getByRole('button', { name: /^(関数の操作|Function actions)$/ });
-          await actions.click();
+          await openFunctionMenu(page);
           const wrap = page.getByRole('menuitemcheckbox', { name: /^(折り返し|Wrap)$/ });
           await wrap.waitFor();
           check(`${browserName}/${viewportName}: wrap starts unchecked`, await wrap.getAttribute('aria-checked') === 'false');
           await wrap.click();
-          await actions.click();
+          await openFunctionMenu(page);
           check(`${browserName}/${viewportName}: wrap reports its activated state`, await wrap.getAttribute('aria-checked') === 'true');
           await page.keyboard.press('Escape');
           await wrap.waitFor({ state: 'hidden' });
@@ -719,8 +743,9 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
         overflow = await noOverflow(page);
         check(`${browserName}/${viewportName}: function/${tab} no body overflow`, overflow.body <= 1 && overflow.root <= 1, JSON.stringify(overflow));
         if (width < 900 && height <= 480 && width > height) {
-          const clear = await page.evaluate(() => document.querySelector('.ui-screen').getBoundingClientRect().right <= document.querySelector('.ui-bottom-nav').getBoundingClientRect().left);
-          check(`${browserName}/${viewportName}: function/${tab} clears the landscape navigation`, clear);
+          // The row of actions stands below the page; the last row of the page must scroll clear of it.
+          const clear = await page.evaluate(() => document.querySelector('.ui-screen').closest('.ui-route-host').getBoundingClientRect().bottom <= document.querySelector('.nt-inspector').getBoundingClientRect().top + 1);
+          check(`${browserName}/${viewportName}: function/${tab} clears the row of actions`, clear);
         }
         if (screenshots) await shot(page, browserName, viewportName, `function-${tab}`);
       }

@@ -19,6 +19,7 @@ export async function runPhase4Tests(
     root,
     argv,
     cwd: path.resolve(root, "../.."),
+    parallel: true,
   };
   if (spawn) runnerOptions.spawn = spawn;
   const result = runPhaseNodeTests(runnerOptions);

@@ -212,7 +212,7 @@ test('#8673 counterexample C: local fallback engine keeps verification explicitl
   assert.equal(result.evidence.some((item) => item.status === 'verified'), false,
     'no candidate evidence may claim verified authority over an uncovered universe');
   assert.equal(result.evidence.every((item) => item.status === 'supported'), true);
-  assert.ok(result.evidence.some((item) => /候補局所|locally verified/.test(item.title)),
+  assert.ok(result.evidence.some((item) => /局所的に検証済み|locally verified/.test(item.title)),
     'locally verified candidates must say so explicitly');
   assert.equal(result.hypotheses.length, 1);
   assert.equal(result.hypotheses[0].status, 'supported', 'the goal-level hypothesis stays non-verified');

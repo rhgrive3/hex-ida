@@ -40,7 +40,7 @@ if (!fs.existsSync(CORE)) {
 
     /* No provider is reachable from the test server, so the core must fall back
        to its deterministic planner rather than failing the turn. */
-    await ask(page, 'この関数は何をしている？');
+    await ask(page, 'この関数の役割');
     await page.waitForFunction(() => {
       const turn = [...document.querySelectorAll('.ai-turn-assistant')].pop();
       return turn && turn.dataset.status !== 'running';

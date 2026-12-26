@@ -18,6 +18,11 @@
 
 namespace hex::decompiler::ir {
 
+// Shared by return recovery and C lowering. A coarse ABI prototype alone
+// does not establish the signedness of a library return value.
+const CFuncSig* library_signature(const SsaCallSite& site, hex::StringView name,
+                                  uint32_t argc, const CType& result);
+
 inline bool user_declares_void_return(const hex::decompiler::UserDecompileContext* ctx) {
   if (!ctx || !ctx->has_ret_type()) return false;
   const char* type = ctx->ret_type;
@@ -96,6 +101,7 @@ struct IrCBackendConfig {
   // Interactive display: print page + offset as one address
   // (ir_global_display.hpp). Ignored without display_abi_gaps.
   bool fold_global_addresses = false;
+  bool forwards_library_gp = false;  // Every RET directly forwards a verified GP library result.
 };
 
 struct IrCBackendResult {

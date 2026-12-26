@@ -7,7 +7,7 @@
  * cache on 10,000+ class binaries.
  */
 
-import { orderSections, planSlots, typeReader, packedSlotWriter, slotReader, indexSlots, projectSlots, reindexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
+import { orderSections, planSlots, typeReader, packedSlotWriter, slotReader, indexSlots, projectSlots, projectRankSlots, SLOT_PAGE_SIZE, reindexSlots, compactOwners, generalOwners } from './auto-rtti-wasm.js';
 import { demangleCxx } from '../../rtti.js';
 
 const DEFAULT_MAX_CLASSES = 50000;
@@ -743,8 +743,19 @@ function materializeOwnersFromHead(headPos, ctx) {
   return out;
 }
 
+let compactContext;
 class FastClassRecord {
   #ctx;
+  static {
+    // REG-RTTI-RANK-SLOTS (tests/wasm-auto-rank.test.mjs). A public
+    // methods array can be emptied or replaced after resolution. Never
+    // infer its contents from methodCount or bypass an override.
+    const getter=Object.getOwnPropertyDescriptor(this.prototype,'methods').get;
+    compactContext=cls=>cls && typeof cls==='object' && #ctx in cls &&
+      Object.getPrototypeOf(cls)===FastClassRecord.prototype && !Object.hasOwn(cls,'methods') &&
+      Object.getOwnPropertyDescriptor(FastClassRecord.prototype,'methods')?.get===getter &&
+      cls._methodsCache===null && !cls._eagerMethods ? cls.#ctx : null;
+  }
   constructor(ti, ctx) {
     this._tiId = ti._id;
     this.className = ti.className;
@@ -820,6 +831,58 @@ class FastClassRecord {
     this._eagerMethods.push(m);
     this.methodCount++;
   }
+}
+
+export function hasAutoRttiMethods(cls) {
+  if(compactContext(cls)) return !!cls._slotRanges?.length;
+  const methods=cls.methods;
+  return Array.isArray(methods) && methods.length>0;
+}
+
+// Batch consecutive private ranges from the selected classes only. No
+// callbacks run during the scratch lease. Each table starts numbering
+// at slot zero, so map native ordinals back to the original slot column.
+export function visitAutoRttiMethods(cxx,selected,owners,tiny,emit,ordinary) {
+  const columns=[],spans=[];
+  let ctx=null,used=0;
+  function flush() {
+    if(!used) return;
+    const {addresses,ids}=projectRankSlots(ctx.bounds,columns,used);
+    let i=0;
+    for(const {end,delta,group,cls} of spans) {
+      while(i<ids.length && ids[i]<end) {
+        const addr=addresses[i];
+        const bucket=owners ? ctx.probeFastIdx(addr) : -1;
+        const owner=bucket<0 ? undefined : ctx.tiById[ctx.htPrimaryTi[bucket]]?.className ?? null;
+        emit(cls,group,addr,ctx.slotIdxArr[delta+ids[i]],owner);
+        ++i;
+      }
+    }
+    spans.length=columns.length=used=0;
+  }
+  for(let group=0;group<selected.length;++group) {
+    // A getter for classes[i] must run once, after any preceding owners.
+    const index=selected[group].index;
+    const classes=Object.getOwnPropertyDescriptor(cxx,'classes')?.value;
+    const cls=classes && Object.getOwnPropertyDescriptor(classes,index)?.value;
+    const compact=compactContext(cls);
+    const next=compact && directRankInput(compact,cls,owners,tiny) ? compact : null;
+    if(next!==ctx) flush();
+    ctx=next;
+    if(!ctx) { ordinary(cxx.classes[index],group); continue; }
+    const ranges=cls._slotRanges || [];
+    for(let r=0;r<ranges.length;r+=2) {
+      for(let pos=ranges[r];pos<ranges[r+1];) {
+        const n=Math.min(SLOT_PAGE_SIZE-used,ranges[r+1]-pos);
+        columns.push(ctx.slotFnOff.subarray(pos,pos+n));
+        spans.push({end:used+n,delta:pos-used,group,cls});
+        used+=n;
+        pos+=n;
+        if(used===SLOT_PAGE_SIZE) flush();
+      }
+    }
+  }
+  flush();
 }
 
 class FastFuncLink {
@@ -987,6 +1050,22 @@ class LazyRttiFunctionMap extends Map {
     const ctx = this.#ctx;
     for (const [va,i] of this.#indexed()) cb.call(thisArg,buildLinkAtCtx(ctx,i,va),va,this);
   }
+}
+
+// REG-RTTI-RANK-SLOTS (wasm-auto-rank.test.mjs). An owner lookup may
+// shift the current methods array or rewrite the next class. Only batch
+// native buckets and plain lookups. Public map entries can have getters.
+const originalGet=LazyRttiFunctionMap.prototype.get;
+const originalHas=Map.prototype.has;
+const mapSize=Object.getOwnPropertyDescriptor(Map.prototype,'size').get;
+function directRankInput(ctx,cls,owners,tiny) {
+  return typeof Object.getOwnPropertyDescriptor(cls,'className')?.value==='string' &&
+    (!owners || (owners===ctx.byFunction && !Object.hasOwn(owners,'get') &&
+      Object.getPrototypeOf(owners)===LazyRttiFunctionMap.prototype &&
+      Object.getOwnPropertyDescriptor(LazyRttiFunctionMap.prototype,'get')?.value===originalGet &&
+      mapSize.call(owners)===0)) &&
+    (!(tiny instanceof Map) || (Object.getPrototypeOf(tiny)===Map.prototype &&
+      !Object.hasOwn(tiny,'has') && Object.getOwnPropertyDescriptor(Map.prototype,'has')?.value===originalHas));
 }
 
 function scanChained64VtableSlots(
@@ -2086,6 +2165,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
   const sharedCtx = {
     imageBase,
+    bounds: canUseFastChained64 ? BigUint64Array.of(imageBase,textLo,textHi) : null,
     tiById,
     vtVaNumArr,
     vtTiIdArr,

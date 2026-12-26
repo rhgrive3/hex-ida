@@ -136,7 +136,7 @@ test('DECOMPILE_WARNING_TEXT in product-base.js formats reason and scope for fal
   assert.match(src, /detached exception regions/);
   assert.match(src, /disconnected or indirect targets/);
   assert.match(src, /関数全体を簡易版の逆コンパイラ/);
-  assert.match(src, /部分フォールバック/);
+  assert.match(src, /一部のみ簡易版へ切り替え/);
 });
 
 test('#10170: the unproven arguments warning also covers calls printed with inferred registers', () => {
@@ -145,4 +145,12 @@ test('#10170: the unproven arguments warning also covers calls printed with infe
   assert.match(warning, /推定/);
   assert.match(warning, /inferred/);
   assert.doesNotMatch(warning, /arguments unknown/);
+});
+
+test('REG-10194-TAIL: the BR can be present while the forwarded return is unproven', () => {
+  const src = fs.readFileSync(path.resolve('js/ui/product-base.js'), 'utf8');
+  const warning = src.split('\n').find(line => line.includes('/^dropped-tail-call$/'));
+  assert.match(warning, /戻り値/);
+  assert.match(warning, /return value/);
+  assert.doesNotMatch(warning, /省かれています|is missing/);
 });

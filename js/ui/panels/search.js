@@ -625,7 +625,7 @@ export function showSearch(app, opts = {}) {
   }
   function createGoalBridgeRow(goalAction) {
     const row = tapRow(goalAction.label, {
-      sub: pick('目的として自動解析・候補絞り込みを開く', 'Investigate candidates for this goal'),
+      sub: pick('自動解析・候補の絞り込みを開きます。', 'Investigate candidates for this goal'),
       tag: pick('目的', 'Goal'),
       tagClass: 'search-goal-badge',
       onTap: () => {
@@ -710,7 +710,7 @@ export function showSearch(app, opts = {}) {
     if (pager.completeness === 'unsupported') {
       status.textContent = n
         ? t('search.count', {n}) + pick('（続きの検索は非対応）', '. Further search is not supported.')
-        : pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
+        : pick('この領域または形式は検索に対応していません。', 'Search is not supported for this region or format');
       return;
     }
     const mixed = pager.hasUnsupportedRegions;

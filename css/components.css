@@ -314,7 +314,7 @@
   width: 2.6em;
   padding-right: 0.5em;
   text-align: right;
-  color: #8996b1;
+  color: var(--syntax-muted);
   font-variant-numeric: tabular-nums;
   user-select: none;
   -webkit-user-select: none;
@@ -525,13 +525,13 @@
   mask-image: linear-gradient(to right, transparent, #000 36px);
 }
 
-/* Pseudocode: display-only syntax colours on the dark code surface. */
-.product-ui-ready .ui-pseudocode .tok-kw { color: #f0a6c9; font-weight: 600; }
-.product-ui-ready .ui-pseudocode .tok-type { color: #7fd1c7; }
-.product-ui-ready .ui-pseudocode .tok-fn { color: #9ec7ff; }
-.product-ui-ready .ui-pseudocode .tok-num { color: #f2c27b; }
-.product-ui-ready .ui-pseudocode .tok-str { color: #b5de8c; }
-.product-ui-ready .ui-pseudocode .tok-cmt { color: #8a9a96; font-style: italic; }
+/* Pseudocode: display-only syntax colours on the code surface. */
+.product-ui-ready .ui-pseudocode .tok-kw { color: var(--syntax-flow); font-weight: 600; }
+.product-ui-ready .ui-pseudocode .tok-type { color: var(--syntax-type, var(--syntax-reg)); }
+.product-ui-ready .ui-pseudocode .tok-fn { color: var(--syntax-fn, var(--syntax-op)); }
+.product-ui-ready .ui-pseudocode .tok-num { color: var(--syntax-num); }
+.product-ui-ready .ui-pseudocode .tok-str { color: var(--syntax-str, var(--syntax-reg)); }
+.product-ui-ready .ui-pseudocode .tok-cmt { color: var(--syntax-muted); font-style: italic; }
 /* The typedef header is folded until asked for; Copy still includes it. */
 .product-ui-ready .ui-pseudocode.fold-prelude:not(.show-prelude) .ui-pseudocode-line.prelude { display: none; }
 .product-ui-ready .ui-prelude-fold-bar {
@@ -764,7 +764,7 @@
 .product-ui-ready .ui-command-result-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .product-ui-ready .ui-command-result-addr { flex: none; font-size: var(--ui-font-xs); color: var(--ui-text-muted); }
 
-.product-ui-ready .ui-pseudocode .tok-pp { color: #c792ea; }
+.product-ui-ready .ui-pseudocode .tok-pp { color: var(--syntax-flow); }
 .product-ui-ready .ui-pseudocode .tok-internal { opacity: 0.55; font-style: italic; }
 .product-ui-ready .ui-pseudocode .tok-fn-link,
 .product-ui-ready .ui-pseudocode .tok-str-link {
@@ -775,15 +775,15 @@
 }
 .product-ui-ready .ui-pseudocode .tok-fn-link:hover,
 .product-ui-ready .ui-pseudocode .tok-fn-link:focus-visible {
-  color: #cfe3ff;
+  color: var(--syntax-fn, var(--syntax-op));
   text-decoration-style: solid;
 }
 .product-ui-ready .ui-pseudocode .tok-str-link:hover,
 .product-ui-ready .ui-pseudocode .tok-str-link:focus-visible { text-decoration-style: solid; }
-.product-ui-ready .ui-pseudocode-line.is-sig { font-weight: 700; }
+.product-ui-ready .ui-pseudocode-line.is-sig { font-weight: 700; white-space: pre-wrap; overflow-wrap: anywhere; }
 .product-ui-ready .ui-pseudocode-line.is-decl { opacity: 0.92; }
 
-.product-ui-ready .ui-pseudocode-line.is-case { color: #f0c674; }
+.product-ui-ready .ui-pseudocode-line.is-case { color: var(--syntax-num); }
 
 .rows .row .tok-target {
   cursor: pointer;
@@ -792,6 +792,7 @@
   text-underline-offset: 2px;
 }
 .rows .row .tok-target:hover { text-decoration-style: solid; }
+.product-ui-ready .rows .row .tok-label { color: var(--syntax-flow); text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
 
 .product-ui-ready .ui-delta-strip {
   display: flex;
@@ -911,7 +912,7 @@
 }
 .product-ui-ready .ui-pseudocode .tok-addr-link:hover,
 .product-ui-ready .ui-pseudocode .tok-addr-link:focus-visible {
-  color: #cfe3ff;
+  color: var(--syntax-fn, var(--syntax-op));
   text-decoration-style: solid;
 }
 
@@ -1454,6 +1455,15 @@
   .product-ui-ready .ui-code-toolbar > .ui-decompile-notice:not(:has(details[open])) .ui-decompile-notice-text { display: none; }
   .product-ui-ready .ui-decompile-notice-raw:not([open]) .ui-notice-compact { display: inline; color: var(--ui-warning); font-size: 12px; font-weight: 700; }
   .product-ui-ready .ui-decompile-notice-raw:not([open]) > summary:has(.ui-notice-compact)::before { content: none; }
+}
+/* The source addresses follow the code. Only the tools above it stay pinned. */
+.product-ui-ready .ui-code-toolbar.ui-provenance-details {
+  position: static;
+  z-index: auto;
+  flex-wrap: wrap;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 .product-ui-ready .ui-provenance-details:empty,
 .product-ui-ready .ui-provenance-history:empty { display: none; }

@@ -202,14 +202,21 @@ function fieldPrior(list, universe, preset = false) {
   return send(d,4,list.length,0,view=>view[0]);
 }
 function fieldPlan(list, opts, checked, final = false) {
-  const d = new Float64Array(H + 13*list.length);
+  const d = new Float64Array(H + 6*list.length);
   d[0] = num(opts.verifiedFamilyCap);
-  for (const [i,c] of list.entries()) {
-    const f = c.fusion;
-    d.set([Number(!!f.verified),Number(c.physicalOffsetKnown === false)], H+13*i);
-    d.set([f.logOdds,f.rawLogOdds,f.byFamily.name || 0,Number(!!c.verified),
-      Number(!!checked?.has(c.key)),Number(c.offset === null),
-      Number(c.context?.peripheralPurposeScope === true),f.corroborationScale,f.byFamily.verified || 0], H+13*i+4);
+  let at=H;
+  for (const c of list) {
+    const f=c.fusion;
+    // REG-FIELD-PACKED. Preserve the order of public property reads.
+    let flags=Number(!!f.verified) | (Number(c.physicalOffsetKnown===false)<<1);
+    d[at+1]=f.logOdds;
+    d[at+2]=f.rawLogOdds;
+    d[at+3]=f.byFamily.name || 0;
+    flags|=(Number(!!c.verified)<<2) | (Number(!!checked?.has(c.key))<<3) | (Number(c.offset===null)<<4);
+    d[at]=flags | (Number(c.context?.peripheralPurposeScope===true)<<5);
+    d[at+4]=f.corroborationScale;
+    d[at+5]=f.byFamily.verified || 0;
+    at+=6;
   }
   if (final) {
     const top=list[0].fusion, details=meta.get(top);
@@ -219,7 +226,7 @@ function fieldPlan(list, opts, checked, final = false) {
       opts.unverifiedContenderCount || 0],6);
     d.set([top.probability,top.identifying,top.verified],16);
   }
-  return send(d,final ? 20 : 5,list.length,0,view=>view.slice(0,final ? 21 : 2));
+  return send(d,final ? 27 : 26,list.length,0,view=>view.slice(0,final ? 21 : 2));
 }
 function contenders(list, checked, opts) {
   if (!list.length) return [];

@@ -1104,7 +1104,7 @@ export function buildGoalCandidateSummary({
   } else if (matchedSymbols.length) {
     const firstSym = matchedSymbols[0];
     headline = goalText
-      ? pick(`「${goalText}」に関連する処理 (${firstSym}) を扱う関数です。`, `Handles "${goalText}" via ${firstSym}.`)
+      ? pick(`「${goalText}」に関連する処理（${firstSym}）を扱う関数です。`, `Handles "${goalText}" via ${firstSym}.`)
       : pick(`${firstSym} に関わる関数です。`, `Involves ${firstSym}.`);
   } else if (verdictLabel) {
     headline = goalText

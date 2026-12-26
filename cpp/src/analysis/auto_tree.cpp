@@ -1290,19 +1290,37 @@ bool symbol_cursor(U* p,U words,U n,U m,bool typed) {
   return true;
 }
 
+constexpr U queue_sources[]={4,1,2,3,5,6,7,8,9,10,11,12,13};
+
 // REG-TREE-SNAPSHOT-JOIN (tests/wasm-auto-tree.test.mjs). A lazy key
 // repeated in the function tail must keep its first slot and consume
 // budget only once. Keep indices into the immutable VA column instead
 // of copying VAs into hash slots. Reclaim probes in place as hits.
 // [prior, lazy begin, lazy end, limit], VAs, probes, n handles, slots.
 bool address_snapshot(U* p,U words,U n,U m,U mode) {
-  if (words<4 || !n || n>(words-4)/3 || m>(words-4-3*n)/2 || mode>2) return false;
-  const U slots=words-4-3*n-2*m;
+  const bool evidence=mode==3;
+  const U head=evidence?10:4;
+  if (words<head || !n || n>(words-head)/3 || m>(words-head-3*n)/2 || mode>3) return false;
+  const U slots=words-head-3*n-2*m;
   const U prior=p[0], begin=p[1], end=p[2], limit=p[3];
   if (slots<16 || (slots&(slots-1)) || (n<limit?n:limit)>slots-slots/8 ||
       prior>begin || begin>end || end>n || prior>limit) return false;
-  const U* keys=p+4;
-  U* probes=p+4+2*n;
+  // REG-TREE-QUEUE-COLUMNS (tests/wasm-auto-tree.test.mjs). A key
+  // first seen in RMW can also have strings and callers. Merge all six
+  // sources before compacting, rejecting spans that reach the lazy rows.
+  U ends[6]{}, source=0, prefix=0;
+  if (evidence) {
+    if (prior || m) return false;
+    for (U j=0;j<6;++j) {
+      const U count=p[3+queue_sources[j]];
+      if (count>n-prefix) return false;
+      prefix+=count;
+      ends[j]=prefix;
+    }
+    if (prefix>limit || (begin!=end && prefix>begin)) return false;
+  }
+  const U* keys=p+head;
+  U* probes=p+head+2*n;
   U* handles=probes+2*m;
   U* table=handles+n;
   for (U i=0;i<slots;++i) table[i]=0;
@@ -1321,9 +1339,20 @@ bool address_snapshot(U* p,U words,U n,U m,U mode) {
       if (mode==1 && !handles[i]) return false;
       index=i+1;
       ++used;
-      if (mode==2 && i>=prior) {
+      if (mode>=2 && i>=prefix && i>=prior) {
         if (i>=begin && i<end) handles[n-(end-begin)+lazy++]=i;
         else handles[eager++]=i;
+      }
+    }
+    if (i<prefix) {
+      // prefix <= limit guarantees a nonzero first occurrence. All
+      // indices fit in 20 bits under the 8 MiB limit. Keep them one
+      // based until compaction so zero marks a duplicate.
+      handles[i]=index==i+1 ? i+1 : 0;
+      while (i>=ends[source]) ++source;
+      handles[index-1]|=1u<<(19+queue_sources[source]);
+      if (i+1==prefix) {
+        for (U j=0;j<prefix;++j) if (handles[j]) handles[eager++]=handles[j]-1;
       }
     }
     if (i>=n) probes[i-n]=mode==1 && index ? handles[index-1] : index;
@@ -1394,8 +1423,7 @@ bool address_stream(U* p,U words,U n,U slots,U lookup) {
 // maps. Pure unclassified functions consume budget before the final lists.
 bool queue_plan(U* p,U words) {
   if (words<16) return false;
-  const U sources[]={4,1,2,3,5,6,7,8,9,10,11,12,13};
-  for (U i=0;i<13;++i) p[3+i]=sources[i];
+  for (U i=0;i<13;++i) p[3+i]=queue_sources[i];
   p[0]=p[0]<p[1] && p[0]<p[2];
   return true;
 }
@@ -1884,7 +1912,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
   const auto addr=reinterpret_cast<uintptr_t>(ptr);
   // REG-CSR-INCOMING: only the graph and snapshot column layouts may
   // use the full 8 MiB lease. Variable-width commands retain 4 MiB.
-  const bool snapshot=op==25 && flags>=32 && flags<=34;
+  const bool snapshot=op==25 && ((flags>=32 && flags<=34) || flags==37);
   const U cap=(op==47 || op==48 || snapshot) ? 8388608u : 4194304u;
   if (!ptr || (addr&7) || !bytes || (bytes&3) || bytes>cap) return -1;
 #if defined(HEX_UNIFIED_WASM)
@@ -1924,7 +1952,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 23: ok=flags ? owner_subjects(ptr,words,n,m,flags) : match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
     case 25: ok=(flags==35 || flags==36) ? symbol_cursor(ptr,words,n,m,flags==36)
-                         : snapshot ? address_snapshot(ptr,words,n,m,flags-32)
+                         : snapshot ? address_snapshot(ptr,words,n,m,flags==37?3:flags-32)
                          : address_stream(ptr,words,n,m,flags); break;
     case 26: ok=queue_plan(ptr,words); break;
     case 27: ok=pools(ptr,words,n,m); break;

@@ -115,7 +115,19 @@
   .product-ui-ready .ui-investigate-hero.ui-card { padding: 0; }
   .product-ui-ready .ui-investigate-hero .ui-goal-form { padding-left: 10px; }
   .product-ui-ready .ui-investigate-hero .ui-goal-form > .ui-primary-action { padding-inline: 14px; }
-  .product-ui-ready .ui-investigate-hero .ui-suggestion { padding-inline: 10px; }
+  .product-ui-ready .ui-investigate-hero .ui-goal-form + .ui-goal-suggestions {
+    width: 100%;
+    gap: 1px;
+    background: var(--ui-border);
+    border-radius: var(--ui-radius-md);
+  }
+  .product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip) { border: 0; border-radius: 0; }
+  .product-ui-ready .ui-investigate-hero .ui-suggestion:not(.ui-purpose-chip)::after {
+    display: block;
+    margin-inline-start: auto;
+    opacity: 1;
+    transform: none;
+  }
   .product-ui-ready .ui-investigate-hero .ui-purpose-chip { gap: 7px; }
   .product-ui-ready .ui-investigate-hero .ui-purpose-chip::after { display: none; }
   .product-ui-ready .ui-command-go { display: none; }
@@ -336,6 +348,10 @@
 }
 
 @media (max-width: 374px) {
+  .product-ui-ready .ui-investigate-hero .ui-goal-form > svg { display: none; }
+  .product-ui-ready .ui-investigate-hero .ui-goal-form > .ui-primary-action { padding-inline: 10px; }
+  .product-ui-ready .ui-investigate-hero .ui-purpose-chip { padding-inline: 2px; gap: 5px; }
+  .product-ui-ready .ui-investigate-hero .ui-purpose-chip:nth-child(-n+4) { font-size: 1rem; }
   .ai-panel .ai-panel-head { display: grid; grid-template-columns: 1fr auto auto; }
   .ai-panel .ai-panel-head .ai-segmented { grid-area: 2 / 1 / 3 / -1; }
   .ai-panel .ai-panel-head .ai-seg { flex: 1; }
@@ -504,7 +520,7 @@
 /* Keep the full command row for editing and the function workspace. */
 @media (max-width: 599px) and (orientation: portrait) {
   .product-ui-ready .app:not(:has([data-screen="function"], .ui-chrome-undo:enabled, .ui-chrome-redo:enabled)) {
-    --file-width: clamp(96px, 100vw - 212px, min(37vw, 196px));
+    --file-width: clamp(96px, 100vw - 224px, min(37vw, 196px));
     --phone-bar-height: 53px;
 
     &:has(#empty:not([hidden])) { --file-width: 56px; }
@@ -544,8 +560,8 @@
   .product-ui-ready .ui-screen[data-screen="results"] .ui-list-row:has(.evidence-badge) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 3px 6px;
-    padding: 8px 10px;
+    gap: 6px;
+    padding: 14px 10px;
   }
   .product-ui-ready .ui-screen[data-screen="results"] .ui-list-row:has(.evidence-badge) .ui-list-row-main { display: contents; }
   .product-ui-ready .ui-screen[data-screen="results"] .ui-list-row-subtitle {
@@ -570,7 +586,7 @@
 /* REG-WORKBENCH-FRAME: at 844×390 the extra pane left only 58px of
    scrollable code. In landscape a second tap opens the full row as usual. */
 #instruction-detail { display: none; }
-@media (max-width: 919px) and (min-height: 481px) {
+@media (min-height: 481px) {
   .product-ui-ready .ui-code-route > #instruction-detail:not([hidden]) {
     display: block;
     flex: none;
@@ -589,7 +605,7 @@
 @media (max-width: 599px) {
   .product-ui-ready .ui-code-route .mode-asm-head,
   .product-ui-ready .ui-code-route .mode-asm .rows > .row {
-    --addr-w: 10ch;
+    --addr-w: calc(1ch * max(var(--addr-digits, 10), 4) + 1ch);
     --mn-w: 5.5ch;
     letter-spacing: normal;
     column-gap: 6px;
@@ -604,7 +620,8 @@
 /* REG-UI-SEARCH-WIDTH and REG-UI-SAMPLE-NAME: reserve room for the
    search hint and the full function name on narrow phones. */
 @media (max-width: 359px) {
-  .product-ui-ready .ui-command-center > .ui-icon { margin-left: 6px; }
+  .product-ui-ready .ui-command-center > .ui-icon { display: none; }
+  .product-ui-ready .ui-command-center { min-width: 80px; }
   .product-ui-ready .ui-command-center > .ui-global-command { padding-inline: 5px; }
   .product-ui-ready .ui-workspace-head .ui-sample-guide { width: 44px; padding: 0; }
   .product-ui-ready .ui-workspace-head .ui-sample-guide span { display: none; }

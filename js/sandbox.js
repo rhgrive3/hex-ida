@@ -977,27 +977,27 @@ function buildFrameSrcdoc(nonce = inheritedCspNonce(), parentOrigin = '') {
 
 export function runInSandbox({ source, mode = 'script', index = 0, api, out, timeout = 30000, signal, expectedDefinition }) {
   if (!isAbortSignalLike(signal)) {
-    return Promise.resolve({ error: 'キャンセルシグナルが無効です。' });
+    return Promise.resolve({ error: 'キャンセル設定に問題があるため、実行を開始できませんでした。もう一度お試しください。' });
   }
   if (typeof source !== 'string') {
-    return Promise.resolve({ error: '実行ソースが無効です。' });
+    return Promise.resolve({ error: '実行するスクリプトの内容が無効です。プラグインのスクリプトを確認してください。' });
   }
   if (mode !== 'script' && mode !== 'discover' && mode !== 'plugin') {
-    return Promise.resolve({ error: '実行モードが無効です。' });
+    return Promise.resolve({ error: '指定された実行モードが無効です。設定を確認してもう一度お試しください。' });
   }
   const safeIndex = normalizeSandboxIndex(mode, index);
   if (safeIndex == null) {
-    return Promise.resolve({ error: 'プラグイン定義番号が無効です。' });
+    return Promise.resolve({ error: 'プラグイン定義の番号が無効です。プラグインの設定を確認してください。' });
   }
   const safeTimeout = normalizeSandboxTimeout(timeout);
   if (safeTimeout == null) {
-    return Promise.resolve({ error: '実行時間制限が無効です。' });
+    return Promise.resolve({ error: '実行時間の上限値が無効です。有効な時間を指定してもう一度お試しください。' });
   }
   const safeExpectedDefinition = mode === 'plugin'
     ? normalizeSandboxDefinition(expectedDefinition)
     : undefined;
   if (mode === 'plugin' && expectedDefinition !== undefined && safeExpectedDefinition == null) {
-    return Promise.resolve({ error: 'プラグイン定義の期待値が無効です。' });
+    return Promise.resolve({ error: 'プラグイン定義の設定値が無効です。プラグインの内容を確認してください。' });
   }
 
   return new Promise((resolve) => {
@@ -1027,7 +1027,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
       if (event.source !== frame.contentWindow || !event.data) return;
       if (event.origin !== undefined && event.origin !== 'null') return;
       if (event.data.t === 'hexSandboxFrameError') {
-        finish({ error: '安全な実行に必要な乱数を利用できませんでした。' });
+        finish({ error: '安全な実行環境を準備できませんでした（乱数を利用できません）。再読み込みしてもう一度お試しください。' });
         return;
       }
       if (event.data.t !== 'hexSandboxFrameReady') return;
@@ -1044,11 +1044,11 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
     window.addEventListener('message', onFrameReady);
 
     function onAbort() {
-      finish({ error: 'キャンセルされました。', aborted: true });
+      finish({ error: '処理をキャンセルしました。必要に応じて再実行してください。', aborted: true });
     }
 
     function onPageHide() {
-      finish({ error: 'ページが閉じられたため実行を停止しました。' });
+      finish({ error: 'ページが閉じられたため、実行を停止しました。' });
     }
     window.addEventListener('pagehide', onPageHide, { once: true });
 
@@ -1086,13 +1086,13 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
           return;
         }
       } catch {
-        finish({ error: 'キャンセルシグナルが無効です。' });
+        finish({ error: 'キャンセル設定に問題があるため、実行を開始できませんでした。もう一度お試しください。' });
         return;
       }
     }
 
     timer = setTimeout(
-      () => finish({ error: '実行が時間制限を超えたため、安全に停止しました。' }),
+      () => finish({ error: '実行時間が上限を超えたため、安全に停止しました。スクリプトの処理量を見直してください。' }),
       safeTimeout
     );
 
@@ -1101,7 +1101,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
       try {
       const m = e.data;
       if (!m || typeof m !== 'object' || typeof m.t !== 'string') {
-        failBudget('不正なsandboxメッセージを受信したため停止しました。');
+        failBudget('実行環境から不正な応答を受け取ったため、安全に停止しました。プラグインの内容を確認するか、再実行してください。');
         return;
       }
       if (m.t === 'ready') {
@@ -1109,7 +1109,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
         if (safeExpectedDefinition !== undefined) start.expectedDefinition = safeExpectedDefinition;
         channel.port1.postMessage(start);
       } else if (m.t === 'print') {
-        if (!Array.isArray(m.args)) return failBudget('不正なsandbox出力を受信したため停止しました。');
+        if (!Array.isArray(m.args)) return failBudget('実行結果の形式が正しくないため、安全に停止しました。プラグインの出力を確認してください。');
         const now = Date.now();
         if (now - sandboxOutputWindow >= 1000) { sandboxOutputWindow = now; sandboxOutputWindowCount = 0; }
         const bytes = sandboxOutputSize({ t: 'print', args: m.args });
@@ -1120,22 +1120,22 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
           || sandboxOutputMessages > MAX_SANDBOX_OUTPUT_MESSAGES
           || sandboxOutputBytes > MAX_SANDBOX_OUTPUT_BYTES
           || sandboxOutputWindowCount > MAX_SANDBOX_OUTPUT_PER_SECOND) {
-          return failBudget('出力が安全上限を超えたため停止しました。');
+          return failBudget('出力サイズが安全上限を超えたため、安全に停止しました。出力内容を減らして再実行してください。');
         }
         try { out(...m.args); } catch { /* output must not stop the sandbox */ }
       } else if (m.t === 'budgetExceeded') {
-        if (typeof m.error !== 'string' || m.error.length > 4096) return failBudget('不正なsandbox budget通知です。');
+        if (typeof m.error !== 'string' || m.error.length > 4096) return failBudget('実行上限の通知が正しくないため、安全に停止しました。再実行してください。');
         failBudget(m.error || 'sandbox RPC budget exceeded');
       } else if (m.t === 'rpc') {
         if (!Number.isSafeInteger(m.id) || m.id <= 0 || typeof m.method !== 'string' || m.method.length === 0 || m.method.length > 128 || !Array.isArray(m.args)) {
-          return failBudget('不正なsandbox RPCメッセージを受信したため停止しました。');
+          return failBudget('アプリとの通信メッセージが不正なため、安全に停止しました。プラグインを確認するか、再実行してください。');
         }
         const inputBytes = valueSize(m.args, new Set(), MAX_RPC_INPUT_BYTES + 1);
         rpcTotal++;
         rpcInputBytes += inputBytes;
-        if (rpcTotal > MAX_RPC_TOTAL) return failBudget('RPC総数の上限を超えたため停止しました。');
-        if (rpcConcurrent >= MAX_RPC_CONCURRENT) return failBudget('RPC同時実行数の上限を超えたため停止しました。');
-        if (rpcInputBytes > MAX_RPC_INPUT_BYTES) return failBudget('RPC引数サイズの上限を超えたため停止しました。');
+        if (rpcTotal > MAX_RPC_TOTAL) return failBudget('呼び出し回数（RPC 総数）が上限を超えたため、安全に停止しました。ループや呼び出し回数を見直してください。');
+        if (rpcConcurrent >= MAX_RPC_CONCURRENT) return failBudget('同時実行数（RPC）が上限を超えたため、安全に停止しました。並列実行数を減らして再実行してください。');
+        if (rpcInputBytes > MAX_RPC_INPUT_BYTES) return failBudget('渡されたデータ（RPC 引数）がサイズ上限を超えたため、安全に停止しました。データ量を減らしてください。');
         rpcConcurrent++;
         let value, error;
         try {
@@ -1152,12 +1152,12 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
           value = await fn(...m.args, hostContext);
           if (runController.signal.aborted) return;
           rpcOutputBytes += valueSize(value, new Set(), MAX_RPC_OUTPUT_BYTES + 1);
-          if (rpcOutputBytes > MAX_RPC_OUTPUT_BYTES) return failBudget('RPC返却データ量の上限を超えたため停止しました。');
+          if (rpcOutputBytes > MAX_RPC_OUTPUT_BYTES) return failBudget('取得するデータ（RPC 戻り値）がサイズ上限を超えたため、安全に停止しました。取得範囲を絞ってください。');
         } catch (err) {
           try {
             error = (err && typeof err.message === 'string' && err.message) || String(err);
           } catch {
-            error = 'RPCエラーが発生しました。';
+            error = 'アプリとの通信（RPC）でエラーが発生しました。プラグインの呼び出し内容を確認して再実行してください。';
           }
         } finally {
           rpcConcurrent = Math.max(0, rpcConcurrent - 1);
@@ -1165,26 +1165,26 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
         if (settled) return;
         try { channel.port1.postMessage({ t: 'rpcResult', id: m.id, value, error }); }
         catch {
-          try { channel.port1.postMessage({ t: 'rpcResult', id: m.id, error: '結果を受け渡せませんでした。' }); }
-          catch { failBudget('RPC結果を返せないため停止しました。'); }
+          try { channel.port1.postMessage({ t: 'rpcResult', id: m.id, error: '実行結果を受け取れませんでした。もう一度お試しください。' }); }
+          catch { failBudget('通信結果（RPC）を返せなかったため、安全に停止しました。再実行してください。'); }
         }
       } else if (m.t === 'done') {
         if (mode === 'discover') {
           if (!isValidDiscoveryMetadata(m.value)) {
-            return failBudget('不正なプラグイン定義メタデータを受信したため停止しました。');
+            return failBudget('プラグイン定義の情報に不備があるため、安全に停止しました。プラグインの設定を確認してください。');
           }
         } else if (m.value !== null) {
-          return failBudget('不正なsandbox完了通知を受信したため停止しました。');
+          return failBudget('完了通知の形式が正しくないため、安全に停止しました。再実行してください。');
         }
         finish({ ok: true, value: m.value });
       } else if (m.t === 'error') {
-        if (typeof m.error !== 'string' || m.error.length > 4096) return failBudget('不正なsandbox error通知です。');
-        finish({ error: m.error || '実行できませんでした。' });
+        if (typeof m.error !== 'string' || m.error.length > 4096) return failBudget('エラー通知の形式が正しくないため、安全に停止しました。再実行してください。');
+        finish({ error: m.error || 'スクリプトを実行できませんでした。内容を確認してもう一度お試しください。' });
       } else {
-        failBudget('未定義のsandbox制御メッセージを受信したため停止しました。');
+        failBudget('不明な制御メッセージを受信したため、安全に停止しました。再実行してください。');
       }
       } catch {
-        failBudget('sandboxメッセージ処理中にエラーが発生したため停止しました。');
+        failBudget('実行環境との通信処理中にエラーが発生したため、安全に停止しました。再実行してください。');
       }
     };
 

@@ -852,7 +852,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   startVaInput.type = 'text';
   startVaInput.placeholder = '0x100000000';
   startVaInput.value = String(options.targetVa ?? '');
-  startVaInput.setAttribute('aria-label', pick('開始アドレス (VA)', 'Start VA'));
+  startVaInput.setAttribute('aria-label', pick('開始アドレス（VA）', 'Start VA'));
   const byteLenInput = el('input', 'hex-recovery-input');
   byteLenInput.type = 'number';
   byteLenInput.min = '1';
@@ -945,7 +945,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     if (items.length === 0) {
       const emptyMsg = snap.activeTab === 'segment'
         ? pick('追加したセグメントはありません。', 'No manual segment overrides yet. Add one using the form above.')
-        : pick('読み込んだ設定はありません。ここでは閲覧のみ可能です。', 'Interactive editing for this tab is not yet available (only imported overrides are shown).');
+        : pick('読み込んだ設定はありません。閲覧のみ可能です。', 'Interactive editing for this tab is not yet available (only imported overrides are shown).');
       listEl.appendChild(el('li', 'hex-recovery-empty', emptyMsg));
     } else {
       for (const line of items) {

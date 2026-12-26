@@ -229,7 +229,7 @@ struct CExpr {
 
   // Payload fields (POD, zero-initialized, arena-allocated)
   uint64_t int_val = 0ULL;    // CEXPR_CONST_INT (bit pattern), CEXPR_CONST_FLOAT (IEEE-754 bits)
-  hex::StringView text{};     // CEXPR_VAR, CEXPR_CONST_STR, CEXPR_FIELD (field name), CEXPR_CALL (direct name)
+  hex::StringView text{};     // CEXPR_VAR, CEXPR_CONST_STR, CEXPR_FIELD (field name), CEXPR_DEREF (location hint), CEXPR_CALL (direct name)
   CExpr* lhs = nullptr;       // unary/cast/deref/addr_of operand; binary/compare/assign lhs; index/field base; call callee; ternary cond
   CExpr* rhs = nullptr;       // binary/compare/assign rhs; index subscript; ternary then_expr; stack call X20
   CExpr* third = nullptr;     // ternary else_expr; captured direct call Q0 input

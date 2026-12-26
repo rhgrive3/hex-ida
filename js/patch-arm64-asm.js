@@ -146,7 +146,7 @@ export function encodeMovImmediate(dst, value) {
   const min = -(1n << BigInt(bits - 1));
   const max = (1n << BigInt(bits)) - 1n;
   if (value < min || value > max) {
-    return fail(`${bits}bit レジスタに入らない値です（${hex(value)}）。`, `Value ${hex(value)} does not fit a ${bits}-bit register.`);
+    return fail(`${bits} ビットレジスタに入らない値です（${hex(value)}）。`, `Value ${hex(value)} does not fit a ${bits}-bit register.`);
   }
   const c = chunks(value, bits);
   const rd = dst.num;
@@ -283,7 +283,7 @@ function logical(mn, rdOp, rnOp, rmOp) {
     const min = -(1n << BigInt(rd.bits - 1));
     const max = (1n << BigInt(rd.bits)) - 1n;
     if (imm < min || imm > max) {
-      return fail(`${mn}: ${rd.bits}bit レジスタの範囲外の即値です（${hex(imm)}）。`, `${mn}: immediate ${hex(imm)} is out of range for ${rd.bits}-bit register.`);
+      return fail(`${mn}: ${rd.bits} ビットレジスタの範囲外の即値です（${hex(imm)}）。`, `${mn}: immediate ${hex(imm)} is out of range for ${rd.bits}-bit register.`);
     }
     const bm = encodeBitmaskImmediate(imm, rd.bits);
     if (!bm) return fail(`${hex(imm)} は ${mn} の即値（ビットマスク）として表せません。mov で別レジスタに入れてから使ってください。`, `${hex(imm)} is not encodable as a ${mn} bitmask immediate. Load it with mov first.`);
@@ -514,7 +514,7 @@ export function encodeArm64Extended(mnRaw, ops, at, ctx = {}, line = '') {
     if (!rd || rd.zr || rd.bits !== 64) return fail(`${mn} の書き込み先は x0〜x30 です。`, `${mn}: destination must be x0–x30.`);
     const target = targetValue(ops[1], ctx);
     if (target == null) return fail('アドレスが読めません（0x… の形で書いてください）。', 'Cannot read the address (write it as 0x…).');
-    if (target < 0n || target > 0xffffffffffffffffn) return fail(`${mn} のアドレスが 64bit の範囲外です。`, `${mn}: target address is outside the 64-bit address space.`);
+    if (target < 0n || target > 0xffffffffffffffffn) return fail(`${mn} のアドレスが 64 ビットの範囲外です。`, `${mn}: target address is outside the 64-bit address space.`);
     let delta;
     if (mn === 'adrp') {
       delta = (BigInt.asUintN(64, target) >> 12n) - (pc >> 12n);
@@ -738,8 +738,8 @@ export const ARM64_SYNTAX = Object.freeze({
   movk: [['movk Xd, #0〜65535, lsl #16', '16bit 分だけ差し替える', 'replace 16 bits, keep the rest']],
   b: [['b 0x飛び先', 'いつも飛ぶ', 'branch always'], ['b _関数名', '名前で飛ぶ', 'branch to a symbol']],
   bl: [['bl 0x飛び先', '関数を呼ぶ', 'call a function'], ['bl _関数名', '名前で呼ぶ', 'call by name']],
-  br: [['br Xn', 'レジスタの番地へ飛ぶ', 'branch to register']],
-  blr: [['blr Xn', 'レジスタの番地を呼ぶ', 'call register']],
+  br: [['br Xn', 'レジスタのアドレスへ飛ぶ', 'branch to register']],
+  blr: [['blr Xn', 'レジスタのアドレスを呼ぶ', 'call register']],
   cbz: [['cbz Wn, 0x飛び先', '0 なら飛ぶ', 'branch if zero']],
   cbnz: [['cbnz Wn, 0x飛び先', '0 でなければ飛ぶ', 'branch if not zero']],
   tbz: [['tbz Xn, #ビット, 0x飛び先', 'ビットが 0 なら飛ぶ', 'branch if bit is 0']],
@@ -766,7 +766,7 @@ export const ARM64_SYNTAX = Object.freeze({
   mul: [['mul Xd, Xn, Xm', 'かけ算', 'multiply']],
   sdiv: [['sdiv Xd, Xn, Xm', 'わり算（符号あり）', 'signed divide']],
   udiv: [['udiv Xd, Xn, Xm', 'わり算（符号なし）', 'unsigned divide']],
-  ldr: [['ldr Xt, [Xn, #8]', 'メモリから読む', 'load from memory'], ['ldr Xt, [Xn, #8]!', '先に足してから読む', 'pre-index load'], ['ldr Xt, [Xn], #8', '読んでから足す', 'post-index load'], ['ldr Xt, 0x番地', '近くの定数を読む', 'load literal']],
+  ldr: [['ldr Xt, [Xn, #8]', 'メモリから読む', 'load from memory'], ['ldr Xt, [Xn, #8]!', '先に足してから読む', 'pre-index load'], ['ldr Xt, [Xn], #8', '読んでから足す', 'post-index load'], ['ldr Xt, 0xアドレス', '近くの定数を読む', 'load literal']],
   str: [['str Xt, [Xn, #8]', 'メモリへ書く', 'store to memory'], ['str Xt, [sp, #-16]!', '先に足してから書く', 'pre-index store']],
   ldrb: [['ldrb Wt, [Xn, #1]', '1 バイト読む', 'load byte']],
   strb: [['strb Wt, [Xn, #1]', '1 バイト書く', 'store byte']],
@@ -774,11 +774,11 @@ export const ARM64_SYNTAX = Object.freeze({
   strh: [['strh Wt, [Xn, #2]', '2 バイト書く', 'store halfword']],
   ldp: [['ldp X1, X2, [sp], #16', '2 つまとめて読む', 'load pair']],
   stp: [['stp x29, x30, [sp, #-16]!', '2 つまとめて書く', 'store pair']],
-  adr: [['adr Xd, 0x番地', '近くの番地を入れる（±1MB）', 'address of a label (±1 MB)']],
-  adrp: [['adrp Xd, 0x番地', '4KB ページの番地を入れる', 'page address (±4 GB)']],
+  adr: [['adr Xd, 0xアドレス', '近くのアドレスを入れる（±1MB）', 'address of a label (±1 MB)']],
+  adrp: [['adrp Xd, 0xアドレス', '4KB ページのアドレスを入れる', 'page address (±4 GB)']],
   brk: [['brk #0', 'ここで止める', 'breakpoint trap']],
   svc: [['svc #0x80', 'システムコール', 'system call']],
-  '.inst': [['.inst 0xD503201F', '32bit の命令語をそのまま書く', 'raw instruction word']],
+  '.inst': [['.inst 0xD503201F', '32 ビットの命令語をそのまま記述', 'raw instruction word']],
 });
 
 /* よく使う順（候補の並び）。 */

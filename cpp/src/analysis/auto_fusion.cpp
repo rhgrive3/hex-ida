@@ -337,24 +337,36 @@ bool rank(double* p, unsigned n, unsigned chars, bool field) {
 // demotion must not hide the strongest rival when computing the margin.
 enum FieldSlot { Exact, Recall, Literal, Anonymous, Odds, RawOdds, NameOdds, IsVerified,
                  Checked, UnknownOffset, Peripheral, Scale, VerifiedGain, FieldWidth };
-void field(double* p, unsigned n) {
+// REG-FIELD-PACKED (wasm-auto-fusion.test.mjs). A checked candidate
+// can still be a rival. Keep physical and logical offset flags separate.
+constexpr unsigned PackedWidth=6;
+template<bool packed> struct FieldLayout {
+  static constexpr unsigned width=packed ? PackedWidth : unsigned(FieldWidth);
+  static constexpr unsigned odds=packed ? 1 : unsigned(Odds);
+  static constexpr unsigned scale=packed ? 4 : unsigned(Scale);
+};
+template<bool packed> bool field(double* p, unsigned n) {
+  using Row=FieldLayout<packed>;
   const double* const first = p+H;
   unsigned best=n, rank=3, remaining=0, rival=0;
   bool name_rival=false, reachable=false;
   double best_upper=0;
   for (unsigned i=0;i<n;++i) {
-    auto* r=p+H+i*FieldWidth;
-    r[UnknownOffset]=r[UnknownOffset] || r[1];
-    if (i && (!rival || r[Odds]>first[rival*FieldWidth+Odds])) rival=i;
-    if (r[IsVerified] || r[0]) continue;
+    auto* r=p+H+i*Row::width;
+    if (packed && !index_ok(r[0],64)) return false;
+    const unsigned flags=packed ? unsigned(r[0]) : 0;
+    const bool unknown=packed ? (flags&18)!=0 : r[UnknownOffset] || r[1];
+    if (!packed) r[UnknownOffset]=unknown;
+    if (i && (!rival || r[Row::odds]>first[rival*Row::width+Row::odds])) rival=i;
+    if (packed ? (flags&5)!=0 : r[IsVerified] || r[0]) continue;
     const double cap=p[0]>1 && __builtin_isfinite(p[0]) ? p[0] : 4000;
-    const double gain=r[Scale]*max(0,log(cap)-max(0,r[VerifiedGain]));
-    const double upper=r[Odds]+gain+max(0,r[RawOdds]-log(0.97/0.03));
-    const bool strong_name=first[NameOdds]>0 && r[NameOdds]+1e-9>=first[NameOdds];
-    const bool threat=upper>first[Odds]-log(20);
+    const double gain=r[Row::scale]*max(0,log(cap)-max(0,r[Row::scale+1]));
+    const double upper=r[Row::odds]+gain+max(0,r[Row::odds+1]-log(0.97/0.03));
+    const bool strong_name=first[Row::odds+2]>0 && r[Row::odds+2]+1e-9>=first[Row::odds+2];
+    const bool threat=upper>first[Row::odds]-log(20);
     if (i && strong_name) name_rival=true;
     if (i && threat) reachable=true;
-    if (r[Checked] || r[UnknownOffset] || (i && !strong_name && !threat)) continue;
+    if ((packed ? (flags&8)!=0 : bool(r[Checked])) || unknown || (i && !strong_name && !threat)) continue;
     const unsigned next_rank=!i ? 0 : strong_name ? 1 : 2;
     ++remaining;
     if (next_rank<rank || (rank==next_rank && upper>best_upper)) {
@@ -362,6 +374,7 @@ void field(double* p, unsigned n) {
     }
   }
   p[0]=best; p[1]=remaining; p[2]=rival; p[3]=name_rival; p[4]=reachable;
+  return true;
 }
 void field_decision(double* p) {
   const bool budget=p[11], unverified=p[12] || (budget && p[13]);
@@ -376,19 +389,20 @@ void field_decision(double* p) {
 // REG-AUTO-FIELD-DECISION (tests/wasm-auto-fusion.test.mjs). A rival
 // demoted by recall lane may outrank the displayed runner-up. Carry the
 // actual rival, threat and physical offset directly into the decision.
-bool field_result(double* p,unsigned n) {
+template<bool packed> bool field_result(double* p,unsigned n) {
+  using Row=FieldLayout<packed>;
   if(!index_ok(p[6],256) || !(p[9]==-1 || index_ok(p[9],4)) ||
       !(p[8]==-1 || index_ok(p[8],2))) return false;
-  field(p,n);
+  if (!field<packed>(p,n)) return false;
   const unsigned rival=unsigned(p[2]);
   p[19]=rival;
   p[20]=p[8]<0?p[3]:p[8];
   p[13]=p[4];
-  p[14]=p[H+UnknownOffset];
-  p[15]=p[H+Peripheral];
-  p[0]=p[H+Odds];
+  p[14]=packed ? (unsigned(p[H])&18)!=0 : p[H+UnknownOffset];
+  p[15]=packed ? (unsigned(p[H])&32)!=0 : p[H+Peripheral];
+  p[0]=p[H+Row::odds];
   p[1]=rival!=0;
-  p[2]=p[H+rival*FieldWidth+Odds];
+  p[2]=p[H+rival*Row::width+Row::odds];
   p[3]=p[16];
   p[4]=p[17];
   p[5]=p[18];
@@ -558,8 +572,12 @@ bool finish_functions(double* p, unsigned n) {
 extern "C" HEX_WASM_EXPORT("hex_auto_fusion")
 HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, uint32_t m) {
   if (!valid(p, bytes)) return HEX_ERR_INVALID_ARG;
+  if (cmd == 26 || cmd == 27) {
+    if (m || !n || n>4096 || bytes!=8*(H+n*PackedWidth)) return HEX_ERR_INVALID_ARG;
+    return (cmd==26 ? field<true>(p,n) : field_result<true>(p,n)) ? HEX_OK : HEX_ERR_INVALID_ARG;
+  }
   if (cmd == 20 && !m && n && n<=4096 && bytes==8*(H+n*FieldWidth))
-    return field_result(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
+    return field_result<false>(p,n) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 24 || cmd == 25)
     return score_fields(p,bytes/8,n,m,cmd==24) ? HEX_OK : HEX_ERR_INVALID_ARG;
   if (cmd == 21) return compact_fusion(p,bytes/8,n,m) ? HEX_OK : HEX_ERR_INVALID_ARG;
@@ -595,7 +613,7 @@ HexStatus hex_auto_fusion(double* p, uint32_t bytes, uint32_t cmd, uint32_t n, u
     return HEX_OK;
   }
   if (cmd == 5 && n && n <= 4096 && bytes == 8*(H+n*FieldWidth)) {
-    field(p,n);
+    field<false>(p,n);
     return HEX_OK;
   }
   if ((cmd == 1 || cmd == 6) && bytes == H*8 && index_ok(p[6], 256) && (p[9] == -1 || index_ok(p[9], 4))) {

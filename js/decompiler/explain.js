@@ -19,9 +19,9 @@ export function explainSemanticFacts(facts, fallbackSummary = null) {
   const conditions = (facts?.conditions || []).map((c) => c.text || (c.expression ? printExpression(c.expression) : 'condition'));
   let summary = fallbackSummary || null;
   if (facts?.stores?.length === 1 && !(facts?.calls?.length)) summary = describeStore(facts.stores[0]);
-  else if (facts?.calls?.some((c) => c.runtime === 'objc')) summary = 'Objective-Cのメッセージ送信を、復元できたreceiver・selector・引数情報付きで実行しています。';
-  else if (facts?.calls?.some((c) => c.runtime === 'swift')) summary = 'Swiftの呼び出しを、復元できたABI・型・dispatch情報を保った疑似Cとして表示しています。';
-  else if (!summary) summary = 'Semantic IRのdef-use・Memory SSA・制御フローから確認できた処理を疑似Cへ復元しています。';
+  else if (facts?.calls?.some((c) => c.runtime === 'objc')) summary = 'Objective-C のメッセージ送信を、復元できた receiver・selector・引数情報付きで呼び出す処理として復元しています。';
+  else if (facts?.calls?.some((c) => c.runtime === 'swift')) summary = 'Swift の呼び出しを、復元できた ABI・型・ディスパッチ情報を保った疑似Cとして表示しています。';
+  else if (!summary) summary = 'Semantic IR の定義・使用関係、Memory SSA、制御フローから確認できた処理を疑似Cへ復元しています。';
   return {
     summary,
     importantInputs: inputs,

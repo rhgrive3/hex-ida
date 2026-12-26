@@ -208,7 +208,7 @@ test('1. data slice from a token menu traces that token\'s line, not the previou
     dom.restore();
   }
   // The slice item uses the line of the event, not selectedPseudocodeAddress().
-  const sliceItem = productBase.slice(productBase.indexOf("text('データの流れをたどる (Shift+S)'"), productBase.indexOf("...touchLineCopyItems(event),", productBase.indexOf("text('データの流れをたどる (Shift+S)'")));
+  const sliceItem = productBase.slice(productBase.indexOf("text('データの流れをたどる（Shift+S）'"), productBase.indexOf("...touchLineCopyItems(event),", productBase.indexOf("text('データの流れをたどる（Shift+S）'")));
   assert.match(sliceItem, /pseudocodeLineAddressAt\(menuTarget\)/);
   assert.doesNotMatch(sliceItem, /selectedPseudocodeAddress\(\)/);
 });
@@ -254,7 +254,7 @@ test('2. arrow keys move focus onto the アセンブリ tab without opening it; 
 test('3. Back is not advertised on Esc any more', () => {
   const secondary = read('js/ui/secondary.js');
   assert.doesNotMatch(productBase, /Alt\+← \/ Esc|Alt\+Left \/ Esc/);
-  assert.match(productBase, /前の画面へ戻る \(Alt\+← \/ ⌘\[\)/);
+  assert.match(productBase, /前の画面へ戻る（Alt\+← \/ ⌘\[）/);
   const help = secondary.slice(secondary.indexOf('const shortcutItems = ['), secondary.indexOf('];', secondary.indexOf('const shortcutItems = [')));
   const backRow = help.split('\n').find((l) => /戻る/.test(l));
   assert.ok(backRow, 'the help table still lists Back');

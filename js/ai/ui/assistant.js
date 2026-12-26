@@ -37,7 +37,7 @@ function showTerm(...args) {
     // instead of leaving an unhandled rejection behind a tap that did nothing.
     recordFallback('ai-assistant:panels-import');
     console.error(err);
-    toast(pick('説明を開けませんでした。再読み込みしてからもう一度試してください。', 'Could not open the explanation. Reload the page and try again.'));
+    toast(pick('説明を開けませんでした。ページを再読み込みしてから再試行してください。', 'Could not open the explanation. Reload the page and try again.'));
     return null;
   });
 }
@@ -45,7 +45,7 @@ function showTerm(...args) {
 function reportActionFailure(error) {
   recordFallback('ai-assistant:action-failed');
   console.error(error);
-  toast(pick('操作を完了できませんでした。もう一度試してください。', 'Could not complete the action. Try again.'));
+  toast(pick('操作を完了できませんでした。再試行してください。', 'Could not complete the action. Try again.'));
 }
 
 // Panel imports have their own retry message. A method that fails after
@@ -88,15 +88,15 @@ export function suggestionsFor(app) {
   const info = app.store.get('fileInfo');
   if (!info) {
     return [
-      pick('Hex で何ができるの？', 'What can Hex do?'),
-      pick('解析の始め方を教えて', 'How do I start an investigation?'),
+      pick('Hex の主な機能', 'What can Hex do?'),
+      pick('解析の始め方', 'How do I start an investigation?'),
     ];
   }
+  const name = workbenchContext(app).function?.name;
   return [
-    pick('わかりやすく説明して', 'Explain this simply'),
-    pick('書き換える方法を教えて', 'How can I patch this?'),
-    pick('この関数は何をしている？', 'What does this function do?'),
-    pick('コインが増える処理はどこ？', 'Where do coins increase?'),
+    name ? pick(name + ' の役割', 'What does ' + name + ' do?') : pick('この関数の役割', 'What does this function do?'),
+    pick('簡潔に説明', 'Explain this simply'),
+    pick('パッチ（書き換え）方法', 'How can I patch this?'),
   ];
 }
 
@@ -127,7 +127,7 @@ export function installAssistant(app, ui) {
     onCancel() { session.cancel(); },
     onAsk(question) {
       /* Refuse rather than silently swallow: the composer keeps the text. */
-      if (session.busy) { toast(pick('いまの回答が終わってからにしてください。', 'Wait for the current answer to finish.')); return false; }
+      if (session.busy) { toast(pick('現在の回答が完了してから操作してください。', 'Wait for the current answer to finish.')); return false; }
       ask(question);
       return true;
     },
@@ -166,7 +166,7 @@ export function installAssistant(app, ui) {
       if (context.selection) {
         const label = [context.selection.address, context.selection.text].filter(Boolean).join(' · ') || context.binary.name || '';
         const actionable = context.function?.addressValue != null || context.selection.addressValue != null;
-        return { label, actionable };
+        return { label, actionable, name: context.function?.name };
       }
       if (context.function) return { label: context.function.name, actionable: context.function.addressValue != null };
       return { label: context.binary.name, actionable: false };
@@ -243,6 +243,7 @@ export function installAssistant(app, ui) {
     uiRoot()?.classList.add('ai-open');
     applyLayout();
     launcher.setOpen(true);
+    panel.setSuggestions(suggestionsFor(app));
     panel.update();
     if (focus && typeof requestAnimationFrame === 'function') {
       if (focusFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(focusFrame);
@@ -263,12 +264,15 @@ export function installAssistant(app, ui) {
     panel.root.hidden = true;
     uiRoot()?.classList.remove('ai-open', 'ai-docked');
     launcher.setOpen(false);
-    launcher.root.focus({ preventScroll: true });
+    // On a phone the launcher waits in the source list: the button that opens the list stands for it.
+    const waiting = launcher.root.getClientRects?.().length === 0;
+    const back = waiting ? launcher.root.getRootNode().querySelector('.nt-side-button') : null;
+    (back || launcher.root).focus({ preventScroll: true });
   }
 
   function ask(question, options = {}) {
     if (session.busy) {
-      toast(pick('いまの回答が終わってからにしてください。', 'Wait for the current answer to finish.'));
+      toast(pick('現在の回答が完了してから操作してください。', 'Wait for the current answer to finish.'));
       return null;
     }
     if (!open) openPanel({ focus: false });

@@ -142,7 +142,7 @@ export class AIRuntime {
     const evidence = requestedEvidence.map((id) => evidenceStore.get(id)).filter(Boolean);
     const missingIds = requestedEvidence.filter((id) => !evidenceStore.has(id));
     // clock-ok: activity event timestamp metadata
-    if (missingIds.length) activity.push({ type: 'consistency-check', label: `${missingIds.length} 件の存在しない evidence 参照を除外`, timestamp: new Date().toISOString() });
+    if (missingIds.length) activity.push({ type: 'consistency-check', label: `存在しない根拠参照 ${missingIds.length} 件を除外しました。`, timestamp: new Date().toISOString() });
     // A non-empty model citation set is authoritative: if none of those IDs
     // resolve, never silently bind an unrelated deterministic/store fallback.
     const finalEvidence = evidence.length
@@ -193,7 +193,7 @@ export class AIRuntime {
       allowAddressFreeDeterministicFallback: deterministicDecisionProvenance === true,
     });
     if (authorityEvidence.length < finalEvidence.filter((item) => item?.status === 'verified').length) {
-      activity.push({ type: 'consistency-check', label: '引用された検証済み記録が最終回答の主張住所を証明していないため、権限を付与せず根拠提示のみとしました', timestamp: new Date().toISOString() });
+      activity.push({ type: 'consistency-check', label: '引用された検証済み記録が最終回答のアドレスを裏付けていないため、操作アクションは有効にせず、根拠の提示のみを行いました。', timestamp: new Date().toISOString() });
     }
     const evidenceSatisfiesAuthority = authorityEvidence.length > 0;
     if (!evidenceSatisfiesAuthority) confidence = Math.min(confidence, 0.5);

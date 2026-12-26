@@ -109,9 +109,9 @@ function resolveOverallStatus(statuses) {
 function buildPhaseLabel(phaseId) {
   switch (phaseId) {
     case 'til':
-      return pick('型ライブラリ (TIL)', 'Type libraries (TIL)');
+      return pick('型ライブラリ（TIL）', 'Type libraries (TIL)');
     case 'hexsig':
-      return pick('ライブラリ関数照合 (HexSig)', 'Library signature scan (HexSig)');
+      return pick('ライブラリ関数照合（HexSig）', 'Library signature scan (HexSig)');
     case 'deobf':
       return pick('難読化解除・C++ パターン解析', 'Deobfuscation & C++ pattern analysis');
     default:
@@ -130,7 +130,7 @@ function buildDefaultPhaseDetail(phaseId, phaseObj, status) {
   if (status === AUTO_ANALYSIS_STATUS.RUNNING) {
     if (Number.isFinite(phaseObj?.completed) && Number.isFinite(phaseObj?.total) && phaseObj.total > 0) {
       return pick(
-        `実行中 (${phaseObj.completed}/${phaseObj.total})`,
+        `実行中（${phaseObj.completed}/${phaseObj.total}）`,
         `Running (${phaseObj.completed}/${phaseObj.total})`,
       );
     }
@@ -198,7 +198,7 @@ function buildOverallCopy(overallStatus, percent) {
     case AUTO_ANALYSIS_STATUS.RUNNING:
       return {
         headline: pick(
-          `バックグラウンドで自動解析を実行中です (${percent}%)`,
+          `バックグラウンドで自動解析を実行中です（${percent}%）`,
           `Running background auto-analysis (${percent}%)`,
         ),
         nextAction: pick(
@@ -262,7 +262,7 @@ function buildOverallCopy(overallStatus, percent) {
           'Some auto-analysis passes are not supported on this architecture',
         ),
         nextAction: pick(
-          '逆アセンブリや文字列検索から主要な処理を探してみてください。',
+          '逆アセンブル結果や文字列検索から主要な処理を探してみてください。',
           'Use disassembly and string search to locate key routines.',
         ),
       };
@@ -415,7 +415,7 @@ function buildStarterReason(category, { hasTrueDemangle, stlRecognized }) {
   switch (category) {
     case 'entrypoint':
       return pick(
-        'プログラムの開始地点（エントリーポイント）です。全体の流れを追う最初の関数に適しています。',
+        'プログラムの開始地点（エントリポイント）です。全体の流れを追う最初の関数に適しています。',
         'Program entry point. Ideal first function to trace the overall flow.',
       );
     case 'crypto':

@@ -640,7 +640,7 @@ export function showXrefs(app, target) {
   // Name what the list is for: "参照元: my_puts", not a bare address.
   let targetName = '';
   try { targetName = app.symbols?.label?.(BigInt(target)) || app.symbols?.nameAt?.(BigInt(target)) || ''; } catch { targetName = ''; }
-  const sheet = new Sheet(`${t('xref.title')}: ${prettyName(targetName) || addrHex(target)}`, { onClose:() => controller.abort('xrefs-sheet-closed') });
+  const sheet = new Sheet(`${t('xref.title')}: ${prettyName(targetName) || addrHex(target)}`, { size: 'inspector', onClose:() => controller.abort('xrefs-sheet-closed') });
   const status = el('div', 'hint', t('xref.scanning'));
   const results = list();
   const pageSize = 400;
@@ -689,12 +689,12 @@ export function showXrefs(app, target) {
         status.textContent = t('xref.none');
       } else if (isIndexingInProgress()) {
         status.textContent = pick(
-          `解析索引を構築中です（解析状態: ${state}）。完了すると自動で再取得します…`,
+          `索引を作成中です（${xrefStateLabel(state)}）。完了後に自動で更新します。`,
           `Building analysis index (analysis state: ${state}); results will refresh automatically…`,
         );
       } else {
         status.textContent = pick(
-          `この時点では参照を確認できません（解析状態: ${state}）。`,
+          `この時点では参照を確認できません（${xrefStateLabel(state)}）。`,
           `No references confirmed yet (analysis state: ${state}).`,
         );
       }

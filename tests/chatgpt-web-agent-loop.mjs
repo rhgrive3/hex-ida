@@ -59,7 +59,7 @@ assert.equal(result.limits.exhausted, false);
       context: { binaryId: 'chatgpt-loop-fixture', searchStrings: async () => [], addressExists: () => true },
       provider: failing, planner: false,
     });
-    const failed = await failingRuntime.turn({ mode: 'chat', scope: 'binary', goal: '解析の始め方を教えて', provider: 'chatgpt-web' });
+    const failed = await failingRuntime.turn({ mode: 'chat', scope: 'binary', goal: '解析の始め方', provider: 'chatgpt-web' });
     const entry = failed.activity.find((item) => item.type === 'error');
     assert.ok(entry, 'a failed provider turn must record an error activity entry');
     assert.equal(entry.errorType, 'provider_error');
@@ -73,7 +73,7 @@ assert.equal(result.limits.exhausted, false);
     assert.deepEqual(rendered?.diagnostics, {
       provider: 'chatgpt-web', bridgeCode: 'manual-interference', bridgeStage: 'turn-controller', runtimeBuildId: '33e3b7a70d995e874c432974',
     }, 'the activity renderer must not erase the bridge subtype');
-    assert.match(failed.answer, /AI provider を利用できませんでした/);
+    assert.match(failed.answer, /AI プロバイダを利用できませんでした/);
     assert.match(failed.answer, /Hex AI diagnostics:/);
     assert.match(failed.answer, /provider: chatgpt-web/);
     assert.match(failed.answer, /code: manual-interference/);

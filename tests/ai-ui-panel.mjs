@@ -118,7 +118,7 @@ await run(async ({ browser }) => {
   check('an empty conversation offers a starting point', emptyState.suggestions >= 2, String(emptyState.suggestions));
   check('the context bar names the scope and the current context', /自動/.test(emptyState.scope) && emptyState.context.length > 0, emptyState.scope + ' / ' + emptyState.context);
 
-  await ask(page, 'この関数は何をしている？');
+  await ask(page, 'この関数の役割');
   await page.waitForTimeout(300);
 
   const answered = await page.evaluate(() => {
@@ -141,7 +141,7 @@ await run(async ({ browser }) => {
       marks: [...(assistant?.querySelectorAll('.ai-status-mark') || [])].map((n) => n.textContent),
     };
   });
-  check('the question and the answer are both in the transcript', answered.turns === 2 && /この関数は何をしている/.test(answered.user || ''));
+  check('the question and the answer are both in the transcript', answered.turns === 2 && /この関数の役割/.test(answered.user || ''));
   check('answer prose renders as paragraphs, bullets and inline code', answered.paragraphs >= 1 && answered.bullets === 2 && answered.inlineCode >= 1, JSON.stringify(answered));
   check('the hypothesis card carries support and open questions', /XP 更新ハンドラ/.test(answered.hypothesis || '') && answered.checks >= 2, String(answered.checks));
   check('the answer ends in an action and an open question', answered.actions.length >= 1 && answered.followups.length === 1, JSON.stringify(answered.actions));
@@ -334,7 +334,7 @@ await run(async ({ browser }) => {
     contextMenu.aiRows === 1 && /AI に聞く/.test(contextMenu.items.at(-2)) && /その他/.test(contextMenu.items.at(-1)),
     JSON.stringify(contextMenu.items));
   check('the AI row opens instruction verbs with the target already filled in',
-    contextMenu.verbs.length === 3 && contextMenu.verbs.some((t) => /この命令を説明/.test(t)) && contextMenu.verbs.some((t) => /この値を追って/.test(t)),
+    contextMenu.verbs.length === 3 && contextMenu.verbs.some((t) => /この命令を説明/.test(t)) && contextMenu.verbs.some((t) => /この値を追跡/.test(t)),
     JSON.stringify(contextMenu.verbs));
 
   const asked = await page.evaluate(async () => {

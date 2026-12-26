@@ -182,7 +182,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
   if (!capabilities.known || !hasAvailable) {
     items.push('-');
     items.push({
-      label: ja ? 'バックエンド未接続 — ログインまたは設定を確認してください' : 'Backend disconnected — sign in or check settings',
+      label: ja ? 'バックエンド未接続です。ログイン状態または設定を確認してください。' : 'Backend disconnected — sign in or check settings',
       disabled: true,
       action: () => {},
     });
@@ -248,7 +248,7 @@ function openDialog({ title, build, ja }) {
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   };
-  const cancel = uiButton(ja ? 'やめる' : 'Cancel', { cls: 'ai-dialog-cancel', onClick: close });
+  const cancel = uiButton(ja ? 'キャンセル' : 'Cancel', { cls: 'ai-dialog-cancel', onClick: close });
   const { body, confirm, initialFocus, selectOnFocus } = build({ close });
   if (body) root.append(body);
   actions.append(cancel, confirm);
@@ -280,7 +280,7 @@ export function openRename({ session, ja = true, onChange = () => {} }) {
   input.setAttribute('aria-label', ja ? 'チャットの名前' : 'Chat name');
   input.maxLength = 80;
   const dialog = openDialog({
-    title: ja ? 'チャットの名前を変える' : 'Rename chat',
+    title: ja ? 'チャット名を変更' : 'Rename chat',
     ja,
     build: ({ close }) => {
       const apply = () => { session.renameConversation(conversation.id, input.value); onChange(); close(); };
@@ -292,7 +292,7 @@ export function openRename({ session, ja = true, onChange = () => {} }) {
       });
       return {
         body: input,
-        confirm: uiButton(ja ? '変える' : 'Rename', { cls: 'ai-dialog-confirm', onClick: apply }),
+        confirm: uiButton(ja ? '変更' : 'Rename', { cls: 'ai-dialog-confirm', onClick: apply }),
         initialFocus: input,
         selectOnFocus: true,
       };
@@ -304,13 +304,13 @@ export function openRename({ session, ja = true, onChange = () => {} }) {
 export function openDelete({ session, ja = true, onChange = () => {} }) {
   const conversation = session.current;
   return openDialog({
-    title: ja ? 'このチャットを消す' : 'Delete this chat',
+    title: ja ? 'このチャットを削除' : 'Delete this chat',
     ja,
     build: ({ close }) => ({
       body: h('p', null, ja
-        ? `「${conversationTitle(conversation, true)}」を消します。元に戻せません。`
+        ? `「${conversationTitle(conversation, true)}」を削除します。この操作は元に戻せません。`
         : `“${conversationTitle(conversation, false)}” will be deleted. This cannot be undone.`),
-      confirm: uiButton(ja ? '消す' : 'Delete', {
+      confirm: uiButton(ja ? '削除' : 'Delete', {
         cls: 'ai-dialog-confirm danger',
         onClick: () => { session.deleteConversation(conversation.id); onChange(); close(); },
       }),

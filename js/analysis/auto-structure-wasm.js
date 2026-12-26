@@ -27,7 +27,7 @@ function columns(op,n,m,flags,parts,read) {
       }
     }
     if (run(ptr,bytes,op,n,m,flags)) return null;
-    return read(new Uint32Array(memory,ptr,bytes/4),memory,ptr);
+    return read(new Uint32Array(memory,ptr,bytes/4),memory,ptr,run);
   });
 }
 
@@ -91,34 +91,38 @@ export function sectionPolicies(rows, fileOnly, rttiOnly) {
 
 // SymbolIndex supplies the authoritative region and provenance records.
 // The native batch intersects evidence, topology and loader window bounds.
-export function symbolWindowEnds(sym, first, n) {
-  const input = new BigUint64Array(8*n);
-  const words = new Uint32Array(input.buffer);
-  const regions = bands(sym.functionRegions);
-  const hasTopology = sym.functionTopologyEnds.size > 0;
-  for (let i = 0; i < n; ++i) {
-    let j = first+i;
-    const k = i*8;
-    const start = sym.funcs[j];
-    // REG-WINDOW-RUN. If the last run continues beyond this packet,
-    // attach the true rightmost descriptor, including its provenance.
-    if (i===n-1 && sym.funcs[j+1]===start) {
-      const index=sym[nativeIndex] ?? { bound, directories:new WeakMap() };
-      j=index.bound(sym.funcs,start,true)-1;
-    }
-    const next = sym.funcs[j+1];
-    const cap = hasTopology ? sym.functionTopologyEnds.get(String(start)) : null;
-    let flags = +(j < sym.funcEnds?.length) | (next != null ? 8 : 0) | (cap != null ? 64 : 0);
-    input[k] = start;
-    input[k+1] = next ?? 0n;
-    input[k+2] = sym.funcEnds?.[j] ?? 0n;
-    input[k+3] = cap ?? 0n;
-    // The public getter clones large provenance objects. Only the two
-    // loader fields are needed here. Materialized maps and overrides have
-    // the same precedence as SymbolIndex.functionEvidence.
-    const evidence = sym._functionProvenanceMap || sym._functionProvenanceOverrides
-      ? sym.functionEvidence(start,j) : sym._rawFunctionProvenance?.[j];
-    const window = evidence?.analysisWindow, contracts = evidence?.loaderEntryContracts;
+export function symbolWindowEnds(sym, first, n, keys = null) {
+  if (!Number.isInteger(n) || n<1 || n>8192 || !Number.isInteger(first) || first<0 || first+n>sym.funcs.length)
+    autoWasmRequired('auto_structure.26','hex_auto_structure');
+  const starts=sym.funcs.subarray(first,first+n), last=first+n-1;
+  let tail=last;
+  // REG-WINDOW-RUN. A duplicate run may continue on the next page.
+  if (sym.funcs[last+1]===starts[n-1]) {
+    const index=sym[nativeIndex] ?? {bound,directories:new WeakMap()};
+    tail=index.bound(sym.funcs,starts[n-1],true)-1;
+  }
+  const next=sym.funcs[tail+1], table=sym.funcEnds;
+  const count=tail<table?.length ? n : Math.max(0,Math.min(n-1,(table?.length ?? 0)-first));
+  const declared=table instanceof BigUint64Array && tail===last ? table.subarray(first,first+count)
+    : BigUint64Array.from({length:count},(_,i)=>table[i===n-1 ? tail : first+i] ?? 0n);
+  const header=new Uint32Array([count,+(next!=null),0,0]);
+  new BigUint64Array(header.buffer)[1]=next ?? 0n;
+  const regions=bands(sym.functionRegions);
+  const map=sym._functionProvenanceMap, overrides=sym._functionProvenanceOverrides;
+  const topology=sym.functionTopologyEnds.size ? sym.functionTopologyEnds : null;
+  const extras=[];
+  for (let i=0; i<n; ++i) {
+    const j=i===n-1 ? tail : first+i;
+    const key=keys || map || overrides || topology ? String(starts[i]) : null;
+    if (keys) keys[i]=key;
+    const cap=topology?.get(key);
+    // REG-WINDOW-COLUMNS. A materialized map is authoritative even
+    // on misses. An override of null masks the original loader evidence.
+    const value=(map ?? overrides)?.get(key);
+    const evidence=map || value!==undefined ? value : sym._rawFunctionProvenance?.[j];
+    const window=evidence?.analysisWindow, contracts=evidence?.loaderEntryContracts;
+    if (!window && cap==null) continue;
+    let flags=cap!=null ? 64 : 0, lo, hi;
     if (window) {
       if (window.kind === 'elf-loader-entry-section') flags |= 32;
       if (Array.isArray(contracts)) {
@@ -127,19 +131,18 @@ export function symbolWindowEnds(sym, first, n) {
       }
       const section = window.sectionIndex == null ? 0 : Number(window.sectionIndex);
       if (Number.isSafeInteger(section) && section >= 0) flags |= 512;
-      const lo = address(window.start,true);
-      const hi = window.end === 1n << 64n ? window.end : address(window.end,true);
+      lo = address(window.start,true);
+      hi = window.end === 1n << 64n ? window.end : address(window.end,true);
       if (lo != null && hi != null) {
         flags |= 1024;
         if (hi === 1n << 64n) flags |= 2048;
-        input[k+5] = lo;
-        input[k+6] = hi;
       }
     }
-    words[16*i+14] = flags;
+    extras.push(BigInt(i) | (BigInt(flags)<<32n),cap ?? 0n,lo ?? 0n,hi ?? 0n);
   }
   // REG-SYMBOL-EXCLUSIVE. Only pages with a carry need expanded BigInts.
-  const output=columns(26,n,regions.length/6,2,[words,regions],data=>data.slice(0,2*n+Math.ceil(n/32)));
+  const parts=[header,starts,declared,BigUint64Array.from(extras),regions,8*Math.ceil(n/64)];
+  const output=columns(26,n,regions.length/6,3,parts,data=>data.slice(0,2*n+Math.ceil(n/32)));
   const ends=new BigUint64Array(output.buffer,0,n), high=output.subarray(2*n);
   if (!high.some(Boolean)) return ends;
   return Array.from(ends,(end,i)=>high[i>>>5] & (1<<(i&31)) ? 1n<<64n : end);
@@ -1161,7 +1164,14 @@ function targetCounts(order,bulk=true) {
   if (!lookup.counts) {
     if (!bulk && !frequent(lookup)) return null;
     const counts=new Map();
-    visitRuns(lookup.keys,(key,end,count)=>counts.set(key,count));
+    if (lookup.ends) {
+      let start=0;
+      for (const end of lookup.ends) {
+        counts.set(lookup.keys[start],end-start);
+        start=end;
+      }
+      lookup.ends=null;
+    } else visitRuns(lookup.keys,(key,end,count)=>counts.set(key,count));
     lookup.counts=counts;
   }
   return lookup.counts;
@@ -1218,6 +1228,21 @@ function mergeAddresses(l,r) {
 function addressOrder(values) {
   const source=values instanceof BigUint64Array ? values : BigUint64Array.from(values);
   const width=524287;
+  // REG-ADDRESS-DISTINCT. Keep row IDs and the histogram resident
+  // through both projections. A high-cardinality page uses radix below.
+  const n=source.length, cap=65536;
+  if (n>width && 8+8*n+20*cap<=8388608) {
+    const result=columns(28,n,0,7,[8,source,20*cap],(data,memory,ptr,run)=>{
+      const count=data[0];
+      if (!count) return false;
+      const order=new Int32Array(memory,ptr+8+4*n,n).slice();
+      if (count>cap || run(ptr,data.byteLength,28,n,0,8)) return null;
+      const keys=new BigUint64Array(memory,ptr+8,n).slice();
+      const ends=data.slice(2+2*n+3*cap,2+2*n+3*cap+count);
+      return Object.defineProperty(order,nativeIndex,{value:{keys,ends,state:this}});
+    });
+    if (result) return result;
+  }
   const runs=[];
   for (let base=0;base<source.length;base+=width) {
     const page=source.subarray(base,base+width), n=page.length;

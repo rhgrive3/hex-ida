@@ -372,6 +372,34 @@ test('REG-ADDRESS-COLUMNS: native sort and merge return full keys and stable glo
   } finally { ex.hex_engine_scratch_reset(); }
 });
 
+test('REG-ADDRESS-DISTINCT: full dictionaries spill and corrupt expansion metadata is rejected', () => {
+  const cap=65536, n=cap+1, bytes=8+8*n+20*cap;
+  const ex=getHexEngineExports(), ptr=ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const data=new Uint32Array(ex.memory.buffer,ptr,bytes/4);
+    const keys=new BigUint64Array(ex.memory.buffer,ptr+8,n);
+    const run=mode=>ex.hex_auto_structure(ptr,bytes,28,n,0,mode);
+    for (let i=0;i<n;i++) keys[i]=BigInt(i);
+    assert.equal(ex.hex_auto_structure(ptr,bytes-4,28,n,0,7),-1);
+    assert.equal(run(7),0);
+    assert.equal(data[0],0);
+    assert.equal(run(8),-1);
+    keys.fill(origin);
+    assert.equal(run(7),0);
+    assert.equal(data[0],1);
+    const ids=2+2*n+3*cap;
+    data[ids]=1;
+    assert.equal(run(8),-1);
+    data[ids]=0;
+    data[ids-cap]=n+1;
+    assert.equal(run(8),-1);
+    data[ids-cap]=n;
+    assert.equal(run(8),0);
+    assert.equal(data[ids],n);
+    assert.ok(keys.every(key=>key===origin));
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
 test('REG-OWNER-SMALL: standard queries share a resident lease even for a short mixed batch', async()=>{
   const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
   const {ProgramIndex}=await import('../js/program.js');
@@ -629,4 +657,22 @@ test('REG-HUB-SAMPLES: unique four names and addresses survive a repeated refere
   assert.deepEqual(result,discoverCocitationHubClusters(data));
   assert.deepEqual(result.clusters[0].anchors,['1','A','b','z']);
   assert.ok(getWasmCallCount('auto_structure.43')>before);
+});
+
+test('REG-ADDRESS-DISTINCT: a large repeated target column stays in one lease with reusable counts',async()=>{
+  const {autoIndices}=await import('../js/analysis/auto-structure-wasm.js');
+  const {ProgramIndex}=await import('../js/program.js');
+  const {getWasmCallCount}=await import('../js/core/wasm-telemetry.js');
+  const n=847541, to=new BigUint64Array(n);
+  for (let i=0;i<n;++i) to[i]=origin+BigInt((n-1-i)%65536);
+  const {program}=autoIndices(new ProgramIndex({callTo:to,callFrom:new BigUint64Array(n)},null,null),null);
+  const before=getWasmCallCount('auto_structure.28'), counts=getWasmCallCount('auto_structure.40');
+  const order=program._callToOrder(), state=program[Symbol.for('hex.autoIndex')];
+  assert.equal(getWasmCallCount('auto_structure.28')-before,1);
+  assert.deepEqual([...state.callCounts(program,[origin,origin+65535n,0n])],[13,12,0]);
+  assert.equal(getWasmCallCount('auto_structure.40'),counts);
+  for (let i=1;i<n;++i) {
+    const a=order[i-1], b=order[i];
+    if (to[a]>to[b] || (to[a]===to[b] && a>=b)) assert.fail('unstable row '+i);
+  }
 });

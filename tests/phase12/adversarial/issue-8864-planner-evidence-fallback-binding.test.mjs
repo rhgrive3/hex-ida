@@ -82,7 +82,7 @@ test('#8864 counterexample A: supported planner evidence cannot become confirmed
   assert.equal(result.evidence.some((item) => item.status === 'verified'), false,
     'a supported planner record must never appear as verified final evidence');
   assert.ok(result.confidence <= 0.5, `evidence-free-of-authority must keep the cap, got ${result.confidence}`);
-  assert.ok(!result.answer.includes('Hex が確認できた根拠'), 'beginner prose must not claim confirmed evidence');
+  assert.ok(!result.answer.includes('Hex が確認した根拠'), 'beginner prose must not claim confirmed evidence');
 });
 
 test('#8864 counterexample B: a later empty plan cannot inherit an earlier turn evidence', async () => {
@@ -123,7 +123,7 @@ test('#8864: a genuinely verified deterministic current candidate maps raw sourc
   assert.ok(result.evidence.length >= 2, 'candidate-source and candidate-verification records both bind');
   assert.equal(result.evidence.every((item) => item.status === 'verified'), true);
   assert.ok(result.confidence > 0.5, 'verified deterministic current-plan evidence may carry the answer');
-  assert.ok(result.answer.includes('Hex が確認できた根拠は'), 'confirmed prose is allowed for deterministic verified evidence');
+  assert.ok(result.answer.includes('Hex が確認した根拠は'), 'confirmed prose is allowed for deterministic verified evidence');
   const ids = new Set(result.evidence.map((item) => item.id));
   assert.ok([...ids].every((id) => /^ev_[0-9a-f]{32}$/.test(id)), 'cited ids are canonical record ids');
 });
@@ -142,7 +142,7 @@ test('#9009 review blocker: provider address-free final cannot inherit plan auth
   assert.ok(result.evidence.length >= 2, 'current-plan evidence may remain attached as provenance');
   assert.equal(result.evidence.every((item) => item.status === 'verified'), true);
   assert.ok(result.confidence <= 0.5, `provider prose must not inherit plan authority, got ${result.confidence}`);
-  assert.ok(!result.answer.includes('Hex が確認できた根拠は'), 'provider prose must not be presented as confirmed');
+  assert.ok(!result.answer.includes('Hex が確認した根拠は'), 'provider prose must not be presented as confirmed');
   const session = await runtime.sessionStore.get(result.sessionId);
   assert.deepEqual(session.investigationMemory?.confirmedFacts || [], [], 'untrusted provider prose must persist no confirmed facts');
 });
@@ -195,9 +195,9 @@ test('#8864: the binding is the exact canonical set produced by one ingestPlan c
 test('#8864: presentation keeps supported and verified evidence semantically distinct', () => {
   const supported = [{ id: 'a', status: 'supported' }];
   const mixed = [{ id: 'a', status: 'supported' }, { id: 'b', status: 'verified' }];
-  assert.ok(presentAnswer('claim', 'beginner', supported, null).includes('確認済みにした根拠がまだありません'));
+  assert.ok(presentAnswer('claim', 'beginner', supported, null).includes('確認済みの根拠がまだありません'));
   const mixedText = presentAnswer('claim', 'beginner', mixed, null);
-  assert.ok(mixedText.includes('Hex が確認できた根拠は 1 件です'), mixedText);
-  assert.ok(mixedText.includes('未検証の補強根拠も 1 件'), mixedText);
+  assert.ok(mixedText.includes('Hex が確認した根拠は 1 件です'), mixedText);
+  assert.ok(mixedText.includes('未検証の補足根拠も 1 件'), mixedText);
   assert.equal(presentAnswer('claim', 'analyst', supported, null), 'claim');
 });

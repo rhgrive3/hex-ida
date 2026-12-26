@@ -120,6 +120,7 @@ export function scanEvidenceWriters(rootDir = "js") {
         walk(full);
       } else if (entry.isFile() && entry.name.endsWith(".js")) {
         const text = fs.readFileSync(full, "utf8");
+        if (!text.includes("EvidenceStore")) continue;
         const lines = text.split("\n");
         const codeLines = stripComments(lines);
         const bindings = evidenceStoreBindings(full, rootDir, codeLines);

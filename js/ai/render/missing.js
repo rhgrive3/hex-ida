@@ -20,36 +20,36 @@ function entry(labelJa, labelEn, askJa, askEn) {
 }
 
 const TABLE = Object.assign(Object.create(null), {
-  entity: entry('調べる対象がはっきりしていません', 'The subject is unclear',
-    '何の値について調べればよいか、具体例を挙げて聞き直したいです', 'Ask me which value to investigate, with examples'),
-  action: entry('どんな動作を探すのかが決まっていません', 'The behaviour to look for is unclear',
-    '増える・減る・保存するなど、どの動作を探すべきか整理して', 'Help me narrow down which behaviour to look for'),
-  'no-candidate-function': entry('候補になる関数が見つかっていません', 'No candidate function was found',
-    '別の手がかり（文字列や定数）から候補を探して', 'Look for candidates from other clues such as strings or constants'),
+  entity: entry('調査対象が明確ではありません。', 'The subject is unclear',
+    '調査する値の候補を、具体例付きで聞き直してください。', 'Ask me which value to investigate, with examples'),
+  action: entry('探す動作が指定されていません。', 'The behaviour to look for is unclear',
+    '増加・減少・保存など、どの動作を探すべきか整理してください。', 'Help me narrow down which behaviour to look for'),
+  'no-candidate-function': entry('候補となる関数が見つかっていません。', 'No candidate function was found',
+    '文字列や定数など別の手がかりから候補を探してください。', 'Look for candidates from other clues such as strings or constants'),
   'no-verified-candidate': entry('確認できた候補がありません', 'No candidate is verified yet',
-    '候補を 1 つに絞るために、あと何を調べればよいか教えて', 'Tell me what else to check to narrow this to one candidate'),
+    '候補を 1 つに絞るために、追加で調べる項目を教えてください。', 'Tell me what else to check to narrow this to one candidate'),
   'no-runtime-or-causal-verification': entry('値の更新経路が未確認です', 'The update path is not verified',
-    'この候補の更新経路をたどって確かめて', 'Trace and verify the update path for this candidate'),
-  'no-deterministic-evidence': entry('Hex が確認できた根拠がまだありません', 'Hex has confirmed no evidence yet',
-    '確認できる根拠が取れる場所から調べ直して', 'Restart from somewhere that can produce confirmable evidence'),
+    'この候補の更新経路を追跡して確認してください。', 'Trace and verify the update path for this candidate'),
+  'no-deterministic-evidence': entry('確認済みの根拠がまだありません。', 'Hex has confirmed no evidence yet',
+    '確認済みの根拠を取得できる箇所から再調査してください。', 'Restart from somewhere that can produce confirmable evidence'),
   'disassembly-budget': entry('解析量の上限で打ち切りました', 'Stopped at the disassembly budget',
-    '範囲を絞ってもう一度調べて', 'Investigate again with a narrower scope'),
-  'function-budget': entry('調べた関数の数が上限に達しました', 'Stopped at the function budget',
-    '候補を絞ってもう一度調べて', 'Investigate again with fewer candidates'),
+    '範囲を絞って再調査', 'Investigate again with a narrower scope'),
+  'function-budget': entry('調査した関数数が上限に達しました。', 'Stopped at the function budget',
+    '候補を絞って再調査', 'Investigate again with fewer candidates'),
   'tool-call-budget': entry('ツール実行の上限に達しました', 'Stopped at the tool-call budget',
-    '手順を絞ってもう一度調べて', 'Investigate again with fewer steps'),
+    '手順を絞って再調査', 'Investigate again with fewer steps'),
   'model-call-budget': entry('思考の回数が上限に達しました', 'Stopped at the model-call budget',
-    '質問を分けてもう一度聞きたいです', 'Split the question and ask again'),
-  'repeated-tool-loop': entry('同じ調べ方を繰り返したため止めました', 'Stopped after repeating the same step',
-    '別の角度から調べ直して', 'Investigate this from a different angle'),
+    '質問を分割して、もう一度調査してください。', 'Split the question and ask again'),
+  'repeated-tool-loop': entry('同じ調査が繰り返されたため停止しました。', 'Stopped after repeating the same step',
+    '別の観点で再調査', 'Investigate this from a different angle'),
   timeout: entry('時間の上限で打ち切りました', 'Stopped at the time limit',
-    '範囲を絞ってもう一度調べて', 'Investigate again with a narrower scope'),
+    '範囲を絞って再調査', 'Investigate again with a narrower scope'),
   cancelled: entry('途中で停止しました', 'Stopped by request',
-    '続きから調べて', 'Continue the investigation'),
-  'provider_error': entry('AI サービスに接続できませんでした', 'The AI service was unreachable',
-    'もう一度試して', 'Try again'),
+    '続きから調査', 'Continue the investigation'),
+  'provider_error': entry('AI サービスに接続できませんでした。', 'The AI service was unreachable',
+    '再試行', 'Try again'),
   'budget_exhausted': entry('解析の予算に達しました', 'The investigation budget ran out',
-    '範囲を絞ってもう一度調べて', 'Investigate again with a narrower scope'),
+    '範囲を絞って再調査', 'Investigate again with a narrower scope'),
 });
 
 /**
@@ -66,7 +66,7 @@ export function missingLabel(value) {
   if (narrated) return { label: narrated, ask: narrated, code: text };
   /* An unknown code is still shown — hiding it would hide the uncertainty —
      but it is marked as raw so it never reads as a finished sentence. */
-  return { label: pick('未確認: ', 'Unresolved: ') + text, ask: pick(`${text} について詳しく教えて`, `Tell me more about ${text}`), code: text };
+  return { label: pick('未確認: ', 'Unresolved: ') + text, ask: pick(`${text} の詳細`, `Tell me more about ${text}`), code: text };
 }
 
 export default missingLabel;

@@ -27,15 +27,15 @@ export function instructionAiItems(assistant, { address, text }) {
   const target = untrustedTarget('instruction', { address, text });
   return [
     {
-      label: pick('この命令を説明して', 'Explain this instruction'),
+      label: pick('この命令を説明', 'Explain this instruction'),
       action: () => ask(assistant, pick('選択した命令は何をしていますか？', 'What does the selected instruction do?'), { scope: 'selection', untrustedTarget: target }),
     },
     {
-      label: pick('この値を追って', 'Trace this value'),
-      action: () => ask(assistant, pick('選択した命令で扱っている値は、どこから来てどこへ行きますか？', 'Trace the value handled by the selected instruction: where does it come from and where does it go?'), { scope: 'function', untrustedTarget: target }),
+      label: pick('この値を追跡', 'Trace this value'),
+      action: () => ask(assistant, pick('選択した命令で扱う値のデータフロー（参照元・書き込み先）を教えてください。', 'Trace the value handled by the selected instruction: where does it come from and where does it go?'), { scope: 'function', untrustedTarget: target }),
     },
     {
-      label: pick('なぜここに来るの？', 'Why is this reached?'),
+      label: pick('到達条件を確認', 'Why is this reached?'),
       action: () => ask(assistant, pick('選択した命令に到達する条件を教えてください。', 'Under what conditions is the selected instruction reached?'), { scope: 'function', untrustedTarget: target }),
     },
   ];
@@ -45,16 +45,16 @@ export function functionAiItems(assistant, { address, name }) {
   const target = untrustedTarget('function', { address, name });
   return [
     {
-      label: pick('この関数は何をしている？', 'What does this function do?'),
-      action: () => ask(assistant, pick('選択した関数は何をする関数ですか？', 'What does the selected function do?'), { scope: 'function', untrustedTarget: target }),
+      label: pick('この関数の役割', 'What does this function do?'),
+      action: () => ask(assistant, pick('選択した関数の役割を教えてください。', 'What does the selected function do?'), { scope: 'function', untrustedTarget: target }),
     },
     {
-      label: pick('役割を調べて（エージェント）', 'Investigate purpose (Agent)'),
+      label: pick('役割を詳細調査（エージェント）', 'Investigate purpose (Agent)'),
       action: () => ask(assistant, pick('選択した関数の役割を、呼び出し元と書き込み先まで含めて調べてください。', 'Investigate the role of the selected function, including its callers and what it writes.'), { mode: 'agent', scope: 'neighborhood', untrustedTarget: target }),
     },
     {
-      label: pick('名前を提案して', 'Suggest a name'),
-      action: () => ask(assistant, pick('選択した関数にふさわしい名前を、根拠つきで提案してください。', 'Propose a name for the selected function with evidence.'), { scope: 'function', untrustedTarget: target }),
+      label: pick('関数名を提案', 'Suggest a name'),
+      action: () => ask(assistant, pick('選択した関数に適切な名前を、根拠とともに提案してください。', 'Propose a name for the selected function with evidence.'), { scope: 'function', untrustedTarget: target }),
     },
   ];
 }
@@ -64,7 +64,7 @@ export function stringAiItems(assistant, { text, address }) {
   return [
     {
       label: pick('この文字列の使われ方', 'How this string is used'),
-      action: () => ask(assistant, pick('選択したバイナリ文字列を使っているのはどの処理ですか？', 'Which code uses the selected binary string?'), { mode: 'agent', scope: 'binary', untrustedTarget: target }),
+      action: () => ask(assistant, pick('選択した文字列を参照している処理を教えてください。', 'Which code uses the selected binary string?'), { mode: 'agent', scope: 'binary', untrustedTarget: target }),
     },
   ];
 }
@@ -73,12 +73,12 @@ export function fieldAiItems(assistant, { label }) {
   const target = untrustedTarget('field', { label });
   return [
     {
-      label: pick('このフィールドを書いている場所', 'Who writes this field'),
-      action: () => ask(assistant, pick('選択したフィールドに書き込んでいる処理を全部調べてください。', 'Find every routine that writes the selected field.'), { mode: 'agent', scope: 'binary', untrustedTarget: target }),
+      label: pick('このフィールドへの書き込み箇所', 'Who writes this field'),
+      action: () => ask(assistant, pick('選択したフィールドに書き込んでいる処理をすべて調べてください。', 'Find every routine that writes the selected field.'), { mode: 'agent', scope: 'binary', untrustedTarget: target }),
     },
     {
-      label: pick('このフィールドを読んでいる場所', 'Who reads this field'),
-      action: () => ask(assistant, pick('選択したフィールドを読んでいる処理を調べてください。', 'Find the routines that read the selected field.'), { mode: 'agent', scope: 'binary', untrustedTarget: target }),
+      label: pick('このフィールドの読み取り箇所', 'Who reads this field'),
+      action: () => ask(assistant, pick('選択したフィールドを読み取っている処理を調べてください。', 'Find the routines that read the selected field.'), { mode: 'agent', scope: 'binary', untrustedTarget: target }),
     },
   ];
 }

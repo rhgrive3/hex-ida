@@ -2652,7 +2652,7 @@ function flagOperandSnapshot(cmp, ctx) {
 function condNote(cond) {
   if (!cond) return '条件が成り立つ';
   if (cond.kind === 'zero') return cond.reg + ' が 0 ' + (cond.neg ? 'でない' : 'の');
-  if (cond.kind === 'bit') return cond.reg + ' の ' + cond.bit + ' ビット目が ' + (cond.neg ? '立っている' : '寝ている');
+  if (cond.kind === 'bit') return cond.reg + ' の ' + cond.bit + ' ビット目が ' + (cond.neg ? '1 である' : '0 である');
   if (cond.kind === 'flag') {
     const ja = COND_JA[cond.cc] || cond.cc;
     if (cond.cmp) return cond.cmp.left + ' が ' + cond.cmp.right + ' より ' + ja;
@@ -3490,7 +3490,7 @@ function statementFor(insn, ctx, node, state) {
     }
   }
   if (base === 'brk' || base === 'udf') {
-    return mk('__builtin_trap();   // ここに来たら異常', { kind: 'ctrl', note: '通らないはずの場所です。来たら止まります。' });
+    return mk('__builtin_trap();   // ここに来たら異常', { kind: 'ctrl', note: '通常は到達しない箇所です。到達すると異常として停止します。' });
   }
   if (base === 'svc') {
     const immOp = insn.ops && insn.ops[0] && insn.ops[0].k === 'imm' && insn.ops[0].value != null ? hexImm(insn.ops[0].value) : null;
@@ -5009,7 +5009,7 @@ function declarations(ctx, types, o, body) {
     }
   }
   if (out.length && ctx.beginner) {
-    out[0].note = 'スタック（この関数のためのメモ帳）にある置き場です' +
+    out[0].note = 'スタック（この関数の一時作業領域）にある格納先です' +
       (hidden ? '。ほかに ' + hidden + ' 個、退避だけに使う置き場があります。' : '。');
   } else if (hidden) {
     out.push(line('comment', 1, '// … ほかに ' + hidden + ' 個の置き場（退避用など）があります', null));

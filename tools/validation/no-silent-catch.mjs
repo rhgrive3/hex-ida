@@ -410,6 +410,9 @@ export function tokenizeJs(source, lineLabels = null) {
  * (empty body or comment-only body).
  */
 export function scanSourceForSilentCatches(source, lineLabels = null) {
+  // Fast prefilter: both `catch` clauses and `catch_L<n>` fallback labels
+  // require the literal substring `"catch"` in the source text.
+  if (!source.includes("catch")) return [];
   const tokens = tokenizeJs(source, lineLabels);
   const findings = [];
 

@@ -10,10 +10,13 @@ import { h, uiButton, bindIndexSearch, plainTextInput, screen, card, emptyState,
 import { addrHex } from '../format.js';
 import { menu, toast } from '../ui.js';
 
+import { indexRowHeight } from './dense-rows.js';
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
 import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
 import { markMission } from './mission.js';
+import { WIDE_WINDOW } from './window-size.js';
+import { indexColumns } from './index-columns.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
@@ -403,9 +406,12 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       const value = result.value || {};
       const grid = h('div', 'ui-card-grid ui-overview-grid');
       const facts = card(text('基本情報', 'Basic facts'));
+      facts.root.classList.add('ui-facts');
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
       facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
+      // The address is in the heading; the size is what the counts leave open.
+      if (value.facts?.size > 0) facts.body.append(listRow({ title:text('サイズ', 'Size'), meta:Number(value.facts.size).toLocaleString() + ' B' }));
       const raw = app.symbols?.nameAt?.(address);
       if (raw && raw !== prettyName(raw)) {
         const symbol = h('details', 'ui-raw-symbol');
@@ -451,7 +457,11 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         diagnostics.append(diagList);
         identity.body.append(diagnostics);
       }
-      grid.append(identity.root);
+      if (roleClass === 'UNKNOWN') {
+        const disclosure = h('details', 'ui-role-disclosure');
+        disclosure.append(h('summary', '', text('分類の詳細', 'Classification details')), identity.root);
+        facts.body.append(disclosure);
+      } else grid.append(identity.root);
 
       const subsystems = card(text('関連サブシステム', 'Subsystems'));
       const rows = value.subsystems || [];
@@ -468,12 +478,15 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       // Read only the relationships already indexed for this binary.
       const range = app.program?.functionRange?.(address);
       if (range) {
-        const callers = app.program.callersOf?.(address, 4) || [];
-        const callees = app.program.calleesOf?.(range.start, range.end, 4) || [];
+        // A wide window has the height for a table; a phone gets the first few.
+        const most = globalThis.matchMedia?.(WIDE_WINDOW)?.matches ? 24 : 4;
+        const callers = app.program.callersOf?.(address, most) || [];
+        const callees = app.program.calleesOf?.(range.start, range.end, most) || [];
         for (const [label, entries] of [[text('呼び出し元', 'Callers'), callers], [text('呼び出し先', 'Callees'), callees]]) {
           const linked = entries.filter(entry => entry.addr != null);
           if (!linked.length) continue;
           const related = card(label);
+          related.root.classList.add('ui-related');
           for (const entry of linked) related.body.append(listRow({
             title:currentFunctionName(app, entry.addr), subtitle:addressText(entry.addr), mono:true,
             onClick:() => router.navigate(functionTabPath(entry.addr, 'overview')),
@@ -553,8 +566,10 @@ function indexSummary(app) {
     const signature = JSON.stringify([file?.name, file?.format, architecture, rows]);
     if (signature === last) return;
     last = signature;
+    // Counts belong to the indexing stages. A later scan can find more
+    // strings or functions without changing that snapshot.
     const c = card(file?.name || text('ファイルの索引', 'File index'), {
-      subtitle: file?.name ? [file.format, architecture].filter(Boolean).join(' · ') : '',
+      subtitle: [text('索引作成時の件数', 'Counts at indexing'), file?.format, architecture].filter(Boolean).join(' · '),
     });
     for (const row of rows) c.body.append(listRow(row));
     root.replaceChildren(c.root);
@@ -615,6 +630,37 @@ function claimPlace(app, claim, site) {
     return `${currentFunctionName(app, site.functionStart)} · ${at} ${addressText(site.address)}`;
   }
   return claim.address != null ? addressText(claim.address) : '';
+}
+
+function operandSpan(operands) {
+  const root = h('span', 'asm-reg');
+  for (const part of String(operands || '').split(/(#?-?0x[0-9a-f]+|#-?\d+)/i)) {
+    if (part) root.append(/^#|^-?0x/i.test(part) ? h('span', 'asm-num', part) : part);
+  }
+  return root;
+}
+
+// The cached listing can show the actual instructions without launching a
+// decompilation per result. Never attach code from a neighbouring function,
+// an unverified location or a stale edited instruction to a finding.
+function findingExcerpt(app, site, lines) {
+  const viewer = app.viewer;
+  if (!site || site.address === site.functionStart || viewer?.mode !== 'asm' || !viewer.rowOfAddress || !viewer.rowData) return null;
+  const row = viewer.rowOfAddress(site.address);
+  if (!Number.isSafeInteger(row) || row < 0) return null;
+  const excerpt = h('span', 'ui-finding-excerpt mono');
+  for (let i = Math.max(0, row - lines + 1); i <= row; i++) {
+    const data = viewer.rowData(i);
+    if (!data?.mnemonic || data.patched || data.mnemonic === '???' || data.address < site.functionStart) {
+      if (i === row) return null;
+      continue;
+    }
+    if (i === row && data.address !== site.address) return null;
+    const line = h('span', 'ui-finding-insn');
+    line.append(h('span', 'asm-addr', addressText(data.address)), h('span', 'asm-mn', data.mnemonic), operandSpan(data.operands));
+    excerpt.append(line);
+  }
+  return excerpt;
 }
 
 function renderCanonicalClaims(app, router, route, meta, queries) {
@@ -704,14 +750,23 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           actions.append(investigate);
         }
         s.head.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
+        const excerpt = findingExcerpt(app, site, 3);
+        if (excerpt) c.body.append(excerpt);
         c.body.append(actions);
         if (claim.summary) c.body.append(h('p', 'ui-lead', String(claim.summary)));
         const reasons = claimReasons(claim);
         if (reasons.length) {
           c.body.append(h('h3', 'ui-section-heading', text('判定の根拠', 'Evidence')));
           const why = h('ul', 'ui-reason-list');
-          for (const reason of reasons) why.append(h('li', 'ui-lead', reason));
+          for (const reason of reasons.slice(0, 3)) why.append(h('li', 'ui-lead', reason));
           c.body.append(why);
+          if (reasons.length > 3) {
+            const more = h('details', 'ui-reason-more');
+            const rest = h('ul', 'ui-reason-list');
+            for (const reason of reasons.slice(3)) rest.append(h('li', 'ui-lead', reason));
+            more.append(h('summary', null, text('残りの根拠 ' + (reasons.length - 3) + '件', 'More evidence (' + (reasons.length - 3) + ')')), rest);
+            c.body.append(more);
+          }
         }
         if (!reasons.length && !claim.summary && !claim.contradictions?.length) {
           c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
@@ -732,18 +787,19 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           host.replaceChildren(index.root, emptyState(text('結果を確認できませんでした', 'No results available'),
             partialNote, run));
         } else if (result.hasReport) {
-          host.replaceChildren(index.root, emptyState(text('該当する結果はありません', 'No matches'),
-            text('目的別の解析が終わりました。', 'Goal analysis finished.'), run));
+          host.replaceChildren(emptyState(text('該当する結果はありません', 'No matches'),
+            text('別の名前や数値を検索できます。', 'Try a different name or value.'),
+            uiButton(text('調べる', 'Investigate'), { cls:'ui-primary-action', onClick:() => router.navigate('/investigate') })), index.root);
         } else {
-          host.replaceChildren(index.root, emptyState(
+          host.replaceChildren(emptyState(
             text('目的別の解析', 'Goal analysis'),
             text('HPや攻撃力などを調べます。', 'Look for goals such as HP and attack.'),
             run, { icon:'investigate' },
-          ));
+          ), index.root);
         }
         return;
       }
-      const renderRow = (claim) => {
+      const renderRow = (claim, featured = false) => {
         const site = claimCodeSite(app, claim);
         const row = listRow({
           title:claimTitle(claim),
@@ -752,9 +808,21 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
           badge:evidenceBadge(verdictBadge(claim.verdict)),
           onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`),
         });
-        if (!site) return row;
-        // The row explains the finding; the button beside it goes straight to the code.
+        if (featured === true) {
+          const main = row.querySelector('.ui-list-row-main');
+          const excerpt = findingExcerpt(app, site, 2);
+          const clue = claimReasons(claim)[0];
+          if (excerpt) main?.append(excerpt);
+          else if (clue && !claim.source?.structuralOnly) main?.append(h('span', 'ui-finding-clue', clue));
+        }
         const wrap = h('div', 'ui-finding-row');
+        wrap.nativeDetail = () => findingDetail(claim, site);
+        if (!site) {
+          if (!featured || !globalThis.matchMedia?.(WIDE_WINDOW)?.matches) return row;
+          wrap.append(row);
+          return wrap;
+        }
+        // The row explains the finding; the button beside it goes straight to the code.
         wrap.append(row, uiButton(text('コード', 'Code'), {
           cls:'ui-secondary-action ui-finding-code', icon:'code',
           ariaLabel:text(`${claimTitle(claim)}のコードを開く`, `Open code for ${claimTitle(claim)}`),
@@ -762,24 +830,82 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         }));
         return wrap;
       };
-      const appendRows = (parent, items) => {
+      // Wide windows show the chosen finding beside the list.
+      const findingDetail = (claim, site) => {
+        const pane = h('div', 'nt-detail');
+        const head = h('div', 'nt-detail-head');
+        head.append(h('h2', 'nt-detail-title', claimTitle(claim)), evidenceBadge(verdictBadge(claim.verdict)));
+        const facts = h('dl', 'nt-ins-facts');
+        const at = claimPlace(app, claim, site);
+        if (at) facts.append(h('dt', null, text('場所', 'Location')), h('dd', 'mono', at));
+        const reasons = claimReasons(claim);
+        const actions = h('div', 'nt-detail-actions');
+        const place = safeNonNegativeBigInt(claim.address);
+        const top = claim.source?.top;
+        // The same first step as on the page of the finding.
+        if (site) actions.append(uiButton(text('コードを開く', 'Open code'), { cls:'ui-primary-action', onClick:() => openClaimCode(app, router, site) }));
+        else if (place != null) actions.append(uiButton(text('この場所を開く', 'Open this location'), { cls:'ui-primary-action', onClick:() => router.navigate(`/code/${place.toString()}`) }));
+        if (!site && top?.kind === 'field' && top.className && top.field) actions.append(uiButton(text('使う場所を探す', 'Find where it is used'), {
+          cls:'ui-primary-action',
+          onClick:() => import('../panels.js').then((panels) => panels.showField(app, top.className, top.field))
+            .catch(() => toast(text('使う場所を表示できませんでした。', 'Could not show where it is used.'))),
+        }));
+        actions.append(
+          uiButton(text('根拠をすべて見る', 'All evidence'), { cls:'ui-secondary-action', onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`) }),
+        );
+        pane.append(head, facts, actions);
+        const excerpt = findingExcerpt(app, site, 9);
+        if (excerpt) pane.append(h('h3', 'nt-detail-label', text('命令', 'Instructions')), excerpt);
+        if (reasons.length) {
+          const list = h('ul', 'nt-detail-reasons');
+          for (const reason of reasons) list.append(h('li', null, reason));
+          pane.append(h('h3', 'nt-detail-label', text('根拠', 'Evidence')), list);
+        }
+        return pane;
+      };
+      const appendRows = (parent, items, featured = false) => {
         if (items.length > 80) {
           const list = new VirtualList({ items, rowHeight:64, ariaLabel:text('解析結果', 'Analysis results'), renderRow });
           disposables.push(list);
           parent.append(list.root);
         } else {
-          const rows = h('div', 'ui-list');
-          items.forEach((claim) => rows.append(renderRow(claim)));
+          const rows = h('div', featured ? 'ui-list ui-findings' : 'ui-list');
+          items.forEach((claim, i) => {
+            const entry = renderRow(claim, featured);
+            if (featured && i < 4) entry.style.setProperty('--delay', (i * 45) + 'ms');
+            rows.append(entry);
+          });
+          if (featured && globalThis.matchMedia?.(WIDE_WINDOW)?.matches && rows.firstElementChild?.nativeDetail) {
+            const split = h('div', 'nt-split');
+            const pane = h('div', 'nt-split-detail');
+            const choose = (entry) => {
+              for (const other of rows.children) other.classList.toggle('is-chosen', other === entry);
+              for (const button of rows.querySelectorAll('.ui-list-row')) button.setAttribute('aria-pressed', String(button.closest('.ui-finding-row') === entry));
+              pane.replaceChildren(entry.nativeDetail());
+            };
+            rows.addEventListener('click', (event) => {
+              const entry = event.target.closest('.ui-finding-row');
+              if (!entry?.nativeDetail || !event.target.closest('.ui-list-row')) return;
+              event.preventDefault(); event.stopPropagation();
+              choose(entry);
+            }, true);
+            choose(rows.firstElementChild);
+            split.append(rows, pane);
+            parent.append(split);
+            return;
+          }
           parent.append(rows);
         }
       };
       const groups = groupReportRows(claims, claim => claim.source);
       const index = indexSummary(app);
       disposables.push(index);
-      host.replaceChildren(index.root);
+      host.replaceChildren();
+      const n = groups.main.length;
+      if (n) s.heading.replaceChildren(text('解析結果', 'Findings') + ' ', h('span', 'ui-result-count', text(n + '件', String(n))));
+      else s.heading.textContent = text('未確認の候補', 'Unverified leads');
+      if (n) appendRows(host, groups.main, n <= 12);
       if (result.completeness !== 'complete') host.append(h('p', 'ui-partial-note', partialNote));
-      if (groups.main.length) appendRows(host, groups.main);
-      else host.append(h('p', 'ui-lead', text('見つかった候補はすべて未確認です。', 'Only unverified leads were found.')));
       for (const [key, label] of reportSections(text)) {
         const items = groups[key];
         if (!items.length) continue;
@@ -790,6 +916,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         });
         host.append(more);
       }
+      host.append(index.root);
     } catch (error) {
       if (!disposed && !signal?.aborted) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
@@ -825,19 +952,15 @@ function linkedController(parentSignal) {
 // Runs the whole-file overview in its sheet. When that sheet closes while the
 // user is still on Results, Results re-queries so the new claims appear.
 function runAutomaticAnalysis(app, router) {
-  import('../panels.js').then((panels) => {
-    const sheet = panels.showOverview(app);
-    if (!sheet) return;
-    const previous = sheet.onClose;
-    sheet.onClose = (...args) => {
-      previous?.(...args);
-      if (router.current?.route?.id === 'results') router.navigate('/results?run=' + Date.now(), { replace:true });
-    };
-  });
+  const refresh = () => {
+    if (router.current?.route?.id === 'results') router.navigate('/results?run=' + Date.now(), { replace:true });
+  };
+  return app.openOverview({ onReport: refresh, onPartialClose: refresh });
 }
 
 function renderCanonicalStrings(app, router, route, meta, queries) {
   const s = screen(text('索引', 'Explorer'), { id:'explorer' });
+  s.root.dataset.scope = 'strings';
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, 'strings', (id) => router.navigate(`/explorer/${id}` + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId:'ui-explorer-panel', label:text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
@@ -886,11 +1009,11 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       const total = Number(result.status?.totalRegions || 0);
       const epochReset = Boolean(result.status?.epochReset);
       const epochNote = epochReset
-        ? text('解析世代が変わったため、前回の走査カーソルを破棄してやり直しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
+        ? text('解析結果が更新されたため、前回の走査位置を破棄して先頭から再走査しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
         : '';
       const buildPartialNotice = () => {
         const lead = epochNote + text(
-          `一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`,
+          `一部の結果です（${scanned}/${total} 領域を走査済み）。未走査の領域に該当項目が存在しないとは限りません。`,
           `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
         );
         const hasMoreRegions = scanned < total
@@ -912,7 +1035,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
             buildPartialNotice(),
             emptyState(
               text('見つかりません', 'Nothing found'),
-              text(`まだ未走査領域があります（${scanned}/${total} 領域を検索済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
+              text(`未走査の領域が残っています（${scanned}/${total} 領域を走査済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
             ),
           );
         }
@@ -954,7 +1077,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null,
         });
       };
-      virtual = new VirtualList({ items, rowHeight:64, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
+      virtual = new VirtualList({ items, rowHeight:indexRowHeight(), dense:indexRowHeight() < 44, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete') {
         nodes.push(buildPartialNotice());
@@ -963,7 +1086,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         const doneNote = buildCanonicalStringsCompleteNote(total, epochNote);
         nodes.push(h('p', doneNote.className, doneNote.text));
       }
-      nodes.push(virtual.root);
+      nodes.push(indexColumns('strings'), virtual.root);
       host.replaceChildren(...nodes);
       if (pendingVirtualState) { virtual.restoreState(pendingVirtualState); pendingVirtualState = null; }
     } catch (error) {

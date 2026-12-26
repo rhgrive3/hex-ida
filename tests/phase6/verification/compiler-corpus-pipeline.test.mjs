@@ -8,6 +8,7 @@ import { createBinaryIdFromDigest, createInstructionId, createSliceId } from '..
 import { analyzeDecodedSemanticFunction } from '../../../js/analysis/semantic-function.js';
 import { buildPhase6VerificationCorpus, corpusDigest } from '../../../tools/validation/phase6/build-verification-corpus.mjs';
 import { compareDecodedWithOracle, compareWithCapstoneOperands, parseLlvmObjdump } from '../../../tools/validation/phase6/llvm-oracle.mjs';
+import { createRiscv64DecodedInstruction } from '../../../js/targets/architecture/riscv64/decoded-instruction.js';
 import { createCapstoneRiscv64Session } from '../helpers/capstone-session.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -209,15 +210,18 @@ test('Phase 6 mandatory RISC-V64 corpus traverses the shared semantic middle-end
         }
         try {
           const raw = capstone.decodeRaw(functionOracle.bytes, functionOracle.address);
-          const decoded = capstone.decode(functionOracle.bytes, functionOracle.address).map((instruction) => ({
-            ...instruction,
-            instructionId: createInstructionId({
-              binaryId, sliceId,
-              virtualAddress: instruction.address,
-              decodeMode: 'rv64imc',
-              decoderSemanticVersion: instruction.decoderSemanticVersion,
-            }),
-          }));
+          const decoded = raw.map((rawInstruction) => {
+            const instruction = createRiscv64DecodedInstruction(rawInstruction);
+            return {
+              ...instruction,
+              instructionId: createInstructionId({
+                binaryId, sliceId,
+                virtualAddress: instruction.address,
+                decodeMode: 'rv64imc',
+                decoderSemanticVersion: instruction.decoderSemanticVersion,
+              }),
+            };
+          });
 
           // Oracle 1: LLVM's own boundaries and bytes.
           const decoderMismatches = [];

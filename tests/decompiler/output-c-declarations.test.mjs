@@ -59,20 +59,20 @@ function adaptCompilerArgs(extraArgs, isClang) {
   return [...adapted, '-fsyntax-only', '-w'];
 }
 
+const syntaxCache = new Map();
+
 function clangSyntax(source, extraArgs = []) {
   const compiler = resolveCCompiler();
   if (!compiler) {
     return { ok: false, stderr: 'No C compiler (clang or gcc) found in environment' };
   }
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'hex-output-closure-')), 'case.c');
-  fs.writeFileSync(file, `${source}\n`);
-  try {
-    const args = [...adaptCompilerArgs(extraArgs, compiler.isClang), '-x', 'c', file];
-    const out = spawnSync(compiler.bin, args, { encoding: 'utf8', timeout: 30000 });
-    return { ok: out.status === 0, stderr: String(out.stderr ?? '') };
-  } finally {
-    fs.rmSync(path.dirname(file), { recursive: true, force: true });
-  }
+  const args = [...adaptCompilerArgs(extraArgs, compiler.isClang), '-x', 'c', '-'];
+  const cacheKey = `${compiler.bin}\0${args.join('\0')}\0${source}`;
+  if (syntaxCache.has(cacheKey)) return syntaxCache.get(cacheKey);
+  const out = spawnSync(compiler.bin, args, { input: `${source}\n`, encoding: 'utf8', timeout: 30000 });
+  const result = { ok: out.status === 0, stderr: String(out.stderr ?? '') };
+  syntaxCache.set(cacheKey, result);
+  return result;
 }
 
 /* Single-function text is checked with the campaign's target flags. */

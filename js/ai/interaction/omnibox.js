@@ -46,7 +46,7 @@ export const COMMANDS = Object.freeze([
   { id: 'recover', ja: '手動で復元する', en: 'Manual recovery', match: /^(recover|recovery|manual\s*recovery|手動復元|手動で復元|復元する)$/i },
   { id: 'pseudocode', ja: '疑似Cを開く', en: 'Pseudocode', match: /^(pseudo|pseudocode|decompile|疑似c|逆コンパイル)$/i },
   { id: 'diff', ja: 'バイナリを比較', en: 'Diff', match: /^(diff|差分)$/i },
-  { id: 'ai', ja: 'AIに聞く', en: 'Ask AI', match: /^(ai|ask|聞く|質問)$/i },
+  { id: 'ai', ja: 'AI に聞く', en: 'Ask AI', match: /^(ai|ask|聞く|質問)$/i },
   { id: 'investigate', ja: '目的から自動解析', en: 'Auto-investigate goal', match: /^(investigate|auto|調査|調べる|自動解析)$/i },
   { id: 'agent', ja: 'AIエージェントを開く', en: 'Open AI Agent', match: /^(agent|エージェント)$/i },
   // Everyday actions a reader looks for by their Japanese name.
@@ -341,7 +341,7 @@ export function intentLabel(kind, ja = true) {
     case 'symbol': return ja ? 'シンボルを開く' : 'Open symbol';
     case 'string': return ja ? '文字列を探す' : 'Find string';
     case 'command': return ja ? 'コマンド' : 'Command';
-    case 'ai': return ja ? 'AIに聞く' : 'Ask AI';
+    case 'ai': return ja ? 'AI に聞く' : 'Ask AI';
     case 'search': return ja ? '検索' : 'Search';
     default: return '';
   }

@@ -81,7 +81,7 @@ function renderResults(app, sheet, host, className, field, aggregate, program, p
 
   if (!complete) {
     host.append(noteBox(pick(
-      `解析途中です。確認済み region: ${(aggregate?.scannedRegionIds || []).length}、未確認: ${unscanned.length}。未確認範囲を「アクセスなし」とは扱いません。`,
+      `解析途中です（確認済み領域: ${(aggregate?.scannedRegionIds || []).length}、未確認: ${unscanned.length}）。未確認領域を「アクセスなし」とはみなしません。`,
       `Analysis is partial. Scanned regions: ${(aggregate?.scannedRegionIds || []).length}; unscanned: ${unscanned.length}. Unscanned code is not treated as evidence of absence.`)));
   }
 
@@ -144,7 +144,7 @@ function renderResults(app, sheet, host, className, field, aggregate, program, p
   host.append(rows);
   if (grouped.length > FIELD_ACCESS_PAGE_SIZE) host.append(paging);
   host.append(el('div', 'sub', pick(
-    `位置 ${offsetHex(field.offset)} を使う命令をクラス別に表示します。`,
+    `オフセット ${offsetHex(field.offset)} を参照する命令をクラス別に表示します。`,
     `Instructions touching offset ${offsetHex(field.offset)} are collected across executable regions; same-offset accesses from other classes are labelled separately.`)));
 }
 

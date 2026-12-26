@@ -23,11 +23,11 @@ import { readableName } from './rtti.js';
    画面でも「推測」と分かるように出します。 */
 
 const FRAMEWORK_HINTS = [
-  [/^_?objc_|^_?class_|^_?sel_|^_?method_/, 'libobjc（Objective-C の土台）', 'objc'],
-  [/^_?swift_|^_?\$s/, 'libswiftCore（Swift の土台）', 'swift'],
+  [/^_?objc_|^_?class_|^_?sel_|^_?method_/, 'libobjc（Objective-C ランタイム）', 'objc'],
+  [/^_?swift_|^_?\$s/, 'libswiftCore（Swift 標準ライブラリ）', 'swift'],
   [/^_?UI[A-Z]/, 'UIKit（画面の部品）', 'ui'],
   [/^_?NS[A-Z]/, 'Foundation（文字列・配列・日付など）', 'foundation'],
-  [/^_?CF[A-Z]/, 'CoreFoundation（Foundation の下回り）', 'foundation'],
+  [/^_?CF[A-Z]/, 'CoreFoundation（Foundation の基盤 API）', 'foundation'],
   [/^_?CG[A-Z]/, 'CoreGraphics（描画）', 'graphics'],
   [/^_?CA[A-Z]/, 'QuartzCore（アニメーション）', 'graphics'],
   [/^_?MTL|^_?GL|^_?gl[A-Z]/, 'Metal / OpenGL（3D 描画）', 'graphics'],
@@ -36,9 +36,9 @@ const FRAMEWORK_HINTS = [
   [/^_?CC(Crypt|HmacInit|SHA|MD5|Digest)/, 'CommonCrypto（暗号・ハッシュ）', 'crypto'],
   [/^_?sqlite3_/, 'libsqlite3（データベース）', 'database'],
   [/^_?SK[A-Z]/, 'StoreKit（アプリ内課金）', 'purchase'],
-  [/^_?GK[A-Z]/, 'GameKit（ゲームセンター）', 'game'],
+  [/^_?GK[A-Z]/, 'GameKit（Game Center 連携）', 'game'],
   [/^_?CL[A-Z]/, 'CoreLocation（位置情報）', 'location'],
-  [/^_?ASIdentifier|^_?AD[A-Z]|^_?ATTracking/, 'AdSupport / AppTrackingTransparency（広告）', 'ads'],
+  [/^_?ASIdentifier|^_?AD[A-Z]|^_?ATTracking/, 'AdSupport / AppTrackingTransparency（広告・トラッキング管理）', 'ads'],
   [/^_?dispatch_|^_?pthread_/, 'libdispatch / pthread（並行処理）', 'concurrency'],
   [/^_?(malloc|free|calloc|realloc|memcpy|memset|strlen|strcmp|printf|open|read|write|close|socket|connect)$/, 'libSystem（C の基本関数）', 'system'],
   [/^_?os_log|^_?NSLog$/, 'os_log（ログ出力）', 'log'],
@@ -101,7 +101,7 @@ export function importList(symbols, program, limit = 4000) {
 export function importsByFramework(imports) {
   const groups = new Map();
   for (const i of imports) {
-    const key = i.framework || 'そのほか（対応が分からないもの）';
+    const key = i.framework || 'その他（分類不明）';
     if (!groups.has(key)) groups.set(key, { name: key, cat: i.cat, items: [], calls: 0 });
     const g = groups.get(key);
     g.items.push(i);

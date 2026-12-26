@@ -202,7 +202,7 @@ test('explainEmulatorFault translates common fault/stop reasons into plain Japan
   assert.match(unsup, /対応していない命令/);
   assert.match(unsup, /nop/);
 
-  const normal = explainEmulatorFault('program-return', '最初の呼び出し元まで戻ってきました（実行おわり）。');
+  const normal = explainEmulatorFault('program-return', '最初の呼び出し元まで戻ってきました（実行完了）。');
   assert.match(normal, /正常に終了/);
 });
 
@@ -210,7 +210,7 @@ test('tools-base.js and sandbox.js wire up beginner patch/emulation UX controls'
   const toolsSrc = await fs.readFile(new URL('../js/tools-base.js', import.meta.url), 'utf8');
   assert.match(toolsSrc, /パッチ適用状態で試す/);
   assert.match(toolsSrc, /ダミー領域を引数にセット/);
-  assert.match(toolsSrc, /元に戻す \(Undo\)/);
+  assert.match(toolsSrc, /元に戻す（Undo）/);
   assert.match(toolsSrc, /ensureReadyForRun/);
   assert.match(toolsSrc, /try \{\s*const bytes = await emu\.dump\(a, 64\);/);
 

@@ -30,7 +30,7 @@ function serve() {
   const server = http.createServer((req, res) => {
     if (req.url === '/audit-a11y-components') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end('<!doctype html><html><head><link rel="stylesheet" href="/css/app.css"><link rel="stylesheet" href="/css/ux.css"></head><body><div id="overlays"></div></body></html>');
+      res.end('<!doctype html><html><head><link rel="stylesheet" href="/css/ux.css"></head><body><div id="overlays"></div></body></html>');
       return;
     }
     const rel = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html';

@@ -22,13 +22,11 @@ const uleb = (n) => { const out = []; do { const b = n & 0x7f; n >>>= 7; out.pus
 // method rows over one `LA;` class / `()V` proto, strings strictly ascending in
 // UTF-16 code-unit order, ordered map list, no code items or class defs.
 function buildMethodIdsDex(n) {
-  const names = new Array(n);
-  for (let i = 0; i < n; i++) names[i] = 'a' + String(i).padStart(8, '0');
-  const strings = ['LA;', 'V', ...names];
-  const enc = new TextEncoder();
-  const stringBytes = strings.map((s) => [...uleb(s.length), ...enc.encode(s), 0]);
-  const total = 0x70 + 4 * strings.length + 4 * 2 + 12 + 8 * n + 4 + 12 * 6
-    + stringBytes.reduce((sum, b) => sum + Math.ceil((b.length + 3) / 4) * 4, 0) + 64;
+  assert.ok(n <= 100_000_000, 'buildMethodIdsDex supports up to 100_000_000 methods');
+  // Strings are 'LA;' (5 bytes -> 8 aligned), 'V' (3 bytes -> 4 aligned),
+  // followed by n names 'a00000000'..'aXXXXXXXX' (11 bytes each -> 12 aligned).
+  const stringCount = n + 2;
+  const total = 0x70 + 4 * stringCount + 4 * 2 + 12 + 8 * n + 4 + 12 * 7 + (8 + 4 + 12 * n) + 64;
   const data = new Uint8Array(total);
   const v = new DataView(data.buffer);
   let pos = 0x70;
@@ -37,7 +35,7 @@ function buildMethodIdsDex(n) {
     if (header) { v.setUint32(header, count, true); v.setUint32(header + 4, p, true); }
     return p;
   };
-  const stringIds = put(strings.length, 4, 56);
+  const stringIds = put(stringCount, 4, 56);
   const typeIds = put(2, 4, 64);
   const protoIds = put(1, 12, 72);
   const methodIds = put(n, 8, 88);
@@ -47,17 +45,33 @@ function buildMethodIdsDex(n) {
     const p = methodIds + i * 8;
     v.setUint16(p, 0, true); v.setUint16(p + 2, 0, true); v.setUint32(p + 4, 2 + i, true);
   }
-  pos = Math.ceil(pos / 4) * 4;
+  pos = (pos + 3) & ~3;
   const dataStart = pos;
   const stringDataStart = pos;
-  strings.forEach((s, i) => {
-    v.setUint32(stringIds + i * 4, pos, true);
-    data.set(stringBytes[i], pos); pos += stringBytes[i].length;
-    pos = Math.ceil(pos / 4) * 4;
-  });
+  // String 0: "LA;" (uleb 3, 'L', 'A', ';', 0)
+  v.setUint32(stringIds, pos, true);
+  data[pos] = 3; data[pos + 1] = 0x4c; data[pos + 2] = 0x41; data[pos + 3] = 0x3b; data[pos + 4] = 0;
+  pos = (pos + 5 + 3) & ~3;
+  // String 1: "V" (uleb 1, 'V', 0)
+  v.setUint32(stringIds + 4, pos, true);
+  data[pos] = 1; data[pos + 1] = 0x56; data[pos + 2] = 0;
+  pos = (pos + 3 + 3) & ~3;
+  // Strings 2..n+1: 'a' + 8 decimal digits (uleb 9, 'a', d0..d7, 0)
+  for (let i = 0; i < n; i++) {
+    v.setUint32(stringIds + (i + 2) * 4, pos, true);
+    data[pos] = 9;
+    data[pos + 1] = 0x61;
+    let rem = i;
+    for (let d = 9; d >= 2; d -= 1) {
+      data[pos + d] = 0x30 + (rem % 10);
+      rem = (rem / 10) | 0;
+    }
+    data[pos + 10] = 0;
+    pos += 12;
+  }
   const maps = [
-    [0, 1, 0], [1, strings.length, stringIds], [2, 2, typeIds], [3, 1, protoIds],
-    [5, n, methodIds], [0x2002, strings.length, stringDataStart],
+    [0, 1, 0], [1, stringCount, stringIds], [2, 2, typeIds], [3, 1, protoIds],
+    [5, n, methodIds], [0x2002, stringCount, stringDataStart],
   ];
   maps.push([0x1000, 1, pos]);
   v.setUint32(pos, maps.length, true); pos += 4;

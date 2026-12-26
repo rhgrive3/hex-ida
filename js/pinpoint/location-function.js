@@ -567,6 +567,81 @@ function collectShapeSeedFunctions(o, goal) {
   return byKey;
 }
 
+function mergeManualFunctions(o,goal,ranked,shapeSeeds,rttiSeeds,stringsByFunc,candidates,candByKey) {
+  const build = c => buildFunctionCandidate(c, goal, o);
+  for (const rawCand of ranked.slice(0,60)) {
+    if (!rawCand || rawCand.addr == null) continue;
+    const built = build(rawCand);
+    const existing = candByKey.get(built.key);
+    if (existing) {
+      if (Array.isArray(rawCand.strings) && rawCand.strings.length) {
+        const seenTexts = new Set((existing.strings || []).map((s) => s?.text));
+        for (const s of rawCand.strings) {
+          if (s && !seenTexts.has(s.text)) {
+            existing.strings.push(s);
+            seenTexts.add(s.text);
+          }
+        }
+      }
+      continue;
+    }
+    candidates.push(built);
+    candByKey.set(built.key, built);
+  }
+
+  // Attach shape-site seeds (works even when ranked is empty / zero-string binaries).
+  for (const [key, seed] of shapeSeeds.entries()) {
+    const strength = Math.max(0.4, Math.min(1, seed.score || 0.7));
+    const evItem = evidence('fn-shape-site', strength, {
+      offset: seed.offset, goal: goal.id, sites: seed.sites,
+    });
+    const existing = candByKey.get(key);
+    if (existing) {
+      if (!existing.evidence.some((e) => e.code === 'fn-shape-site')) existing.evidence.push(evItem);
+    } else {
+      const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
+      const cand = build({ addr: seed.addr, name, reasons: [], strings: [] });
+      cand.evidence.push(evItem);
+      candidates.push(cand);
+      candByKey.set(key, cand);
+    }
+  }
+
+  // Attach C++ RTTI class/vtable seeds with monotonic strength scaling so relative
+  // IR specificity + structural complexity differentiation survives fuse().
+  const normalizeRttiStrength = (raw) => {
+    const s = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0.2;
+    return Math.max(0.12, Math.min(0.98, s / (s + 0.85)));
+  };
+  for (const seed of rttiSeeds) {
+    const key = seed.addr.toString();
+    const evOwner = evidence('fn-owner-class', normalizeRttiStrength(seed.rankScore), {
+      className: seed.className,
+      slotIndex: seed.slotIndex,
+      via: seed.via,
+    });
+    const existing = candByKey.get(key);
+    if (existing) {
+      const idx = existing.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
+      if (idx >= 0) existing.evidence[idx] = evOwner;
+      else if (!existing.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
+        existing.evidence.push(evOwner);
+      }
+    } else {
+      const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
+      const fnStrs = stringsByFunc ? (stringsByFunc.get(seed.addr) || []).map((text) => ({ text })) : [];
+      const cand = build({ addr: seed.addr, name, reasons: [], strings: fnStrs });
+      const idx = cand.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
+      if (idx >= 0) cand.evidence[idx] = evOwner;
+      else if (!cand.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
+        cand.evidence.push(evOwner);
+      }
+      candidates.push(cand);
+      candByKey.set(key, cand);
+    }
+  }
+}
+
 export async function pinpointFunction(opts) {
   const o = opts || {};
   const { fuse, decide, explain, stars, order, score } = o.autoWasm ? o.autoEvidence : manualEvidence;
@@ -609,87 +684,14 @@ export async function pinpointFunction(opts) {
 
   const candidates = [];
   const candByKey = new Map();
-  const build = native ? native.build : c => buildFunctionCandidate(c, goal, o);
-  for (const [index,rawCand] of (native ? native.inputs : ranked.slice(0, 60)).entries()) {
-    if (!rawCand || rawCand.addr == null) continue;
-    const built = build(rawCand,index);
-    const existing = candByKey.get(built.key);
-    if (existing) {
-      if (Array.isArray(rawCand.strings) && rawCand.strings.length) {
-        const seenTexts = new Set((existing.strings || []).map((s) => s?.text));
-        for (const s of rawCand.strings) {
-          if (s && !seenTexts.has(s.text)) {
-            existing.strings.push(s);
-            seenTexts.add(s.text);
-          }
-        }
-      }
-      continue;
-    }
-    candidates.push(built);
-    candByKey.set(built.key, built);
-  }
-
-  // Attach shape-site seeds (works even when ranked is empty / zero-string binaries).
-  const shapeWeights = native?.strengths(0, Array.from(shapeSeeds.values(), s => s.score));
-  let shapeIndex = 0;
-  for (const [key, seed] of shapeSeeds.entries()) {
-    const strength = native ? shapeWeights[shapeIndex++] : Math.max(0.4, Math.min(1, seed.score || 0.7));
-    const evItem = evidence('fn-shape-site', strength, {
-      offset: seed.offset, goal: goal.id, sites: seed.sites,
-    });
-    const existing = candByKey.get(key);
-    if (existing) {
-      if (!existing.evidence.some((e) => e.code === 'fn-shape-site')) existing.evidence.push(evItem);
-    } else {
-      const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
-      const cand = build({ addr: seed.addr, name, reasons: [], strings: [] });
-      cand.evidence.push(evItem);
-      candidates.push(cand);
-      candByKey.set(key, cand);
-    }
-  }
-
-  // Attach C++ RTTI class/vtable seeds with monotonic strength scaling so relative
-  // IR specificity + structural complexity differentiation survives fuse().
-  const normalizeRttiStrength = (raw) => {
-    const s = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0.2;
-    return Math.max(0.12, Math.min(0.98, s / (s + 0.85)));
-  };
-  const rttiWeights = native?.strengths(1, rttiSeeds.map(s => s.rankScore));
-  let rttiIndex = 0;
-  for (const seed of rttiSeeds) {
-    const key = seed.addr.toString();
-    const evOwner = evidence('fn-owner-class', native ? rttiWeights[rttiIndex++] : normalizeRttiStrength(seed.rankScore), {
-      className: seed.className,
-      slotIndex: seed.slotIndex,
-      via: seed.via,
-    });
-    const existing = candByKey.get(key);
-    if (existing) {
-      const idx = existing.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
-      if (idx >= 0) existing.evidence[idx] = evOwner;
-      else if (!existing.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
-        existing.evidence.push(evOwner);
-      }
-    } else {
-      const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(seed.addr) || null) : null;
-      const fnStrs = stringsByFunc ? (stringsByFunc.get(seed.addr) || []).map((text) => ({ text })) : [];
-      const cand = build({ addr: seed.addr, name, reasons: [], strings: fnStrs });
-      const idx = cand.evidence.findIndex((e) => e.code === 'fn-owner-class' && e.detail?.via === 'cxx-rtti');
-      if (idx >= 0) cand.evidence[idx] = evOwner;
-      else if (!cand.evidence.some((e) => e.code === 'fn-owner-class' && e.detail?.className === seed.className)) {
-        cand.evidence.push(evOwner);
-      }
-      candidates.push(cand);
-      candByKey.set(key, cand);
-    }
-  }
+  if (native) native.mergeFunctions(native,o,goal,shapeSeeds,rttiSeeds,stringsByFunc,candidates,candByKey);
+  else mergeManualFunctions(o,goal,ranked,shapeSeeds,rttiSeeds,stringsByFunc,candidates,candByKey);
 
   // Expand stripped core functions in the same linked-library VA neighborhood when
   // matching candidates are thin named wrappers (e.g. ObjC/C API shims).
   // Guard 1: only activate VA-locality fallback when normal search/RTTI yielded sparse candidates.
   if (native && o.program && o.symbols) {
+    const build = native.build;
     for (const lc of native.localCores(candidates, o)) {
       const cand = build({ addr:lc.addr, name:null, reasons:[], strings:[] });
       cand.evidence.push(evidence('fn-va-locality-core', lc.strength, lc.detail));
@@ -710,7 +712,7 @@ export async function pinpointFunction(opts) {
       for (const lc of localCores) {
         const key = lc.addr.toString();
         if (candByKey.has(key)) continue;
-        const cand = build({ addr: lc.addr, name: null, reasons: [], strings: [] });
+        const cand = buildFunctionCandidate({ addr: lc.addr, name: null, reasons: [], strings: [] }, goal, o);
         const strength = Math.max(0.25, Math.min(0.92, lc.score / (lc.score + 40)));
         cand.evidence.push(evidence('fn-va-locality-core', strength, {
           anchor: lc.anchorAddr, anchorName: lc.anchorName, distKb: Math.round(lc.distKb), size: lc.size, callees: lc.callees, via: lc.via,

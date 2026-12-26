@@ -19026,22 +19026,12 @@
     {
       "path": "tests/v6-auto-hexsig-scanner.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 5 - selects real x64 packs from dist/hexsig-hub/manifest.json when binaryMeta.arch === \"amd64\"",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-auto-til-loader.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "# Error: ENOENT: no such file or directory, open '/working_dir/c_1be31357d37b7edd/repo/dist/til-hub/manifest.json'",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-beginner-auto-guide.test.mjs",
@@ -19081,12 +19071,7 @@
     {
       "path": "tests/v6-ios-beyond-ida.test.mjs",
       "runner": "node-script",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "FAIL  Track 2: iOS Mach-O fingerprint auto-selects ios-sdk-core + apple-darwin-full & mounts live in WASM: AssertionError [ERR_ASSERTION]: d",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/v6-oss-binexport2.test.mjs",

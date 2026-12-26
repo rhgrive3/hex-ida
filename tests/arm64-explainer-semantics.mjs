@@ -472,7 +472,7 @@ assert.equal(bfxilX.handlerError, undefined, 'BFXIL X handler must not throw');
 assert.equal(bfiX.handlerError, undefined, 'BFI X handler must not throw');
 assert.notEqual(bfxilX.pseudo, bfiX.pseudo, 'BFXIL must not reuse BFI presentation');
 assert.equal(bfxilX.pseudo, 'x0[0..7] = x1[8..15]', 'BFXIL must map source bits 8..15 to destination bits 0..7');
-assert.match(bfxilX.summary, /上のビットはそのまま|higher destination bits stay unchanged/i, 'BFXIL must preserve higher destination bits');
+assert.match(bfxilX.summary, /上位のビットは保持します|higher destination bits stay unchanged/i, 'BFXIL must preserve higher destination bits');
 assert.ok(bfiX.pseudo.includes('x0[8…]'), 'BFI must retain its destination insertion position');
 
 const sbfizW = explain('sbfiz', 'w0, w1, #24, #8');
@@ -574,8 +574,8 @@ try {
   const unsignedJapanese = explain('udiv', 'w0, w1, w2', 0n, {});
   const signedJapanese = explain('sdiv', 'w0, w1, w2', 0n, {});
   assert.equal(unsignedJapanese.title, '割り算（符号なし）');
-  assert.match(unsignedJapanese.summary, /マイナスは扱いません/);
-  assert.match(signedJapanese.summary, /マイナスも扱えます/);
+  assert.match(unsignedJapanese.summary, /符号なしとして計算/);
+  assert.match(signedJapanese.summary, /負の数も扱えます/);
 } finally {
   setLang(previousLang);
 }
@@ -606,14 +606,14 @@ try {
   setLang('ja');
   const brkJapanese = explain('brk', '#0', 0n, {});
   const udfJapanese = explain('udf', '#0', 0n, {});
-  assert.equal(brkJapanese.title, 'わざと止める', 'BRK keeps its Japanese title (#3750)');
+  assert.equal(brkJapanese.title, '強制的に停止する', 'BRK keeps its Japanese title (#3750)');
   assert.match(brkJapanese.summary, /デバッガ用/, 'BRK keeps its Japanese debugger explanation (#3750)');
   assert.match(udfJapanese.title, /永久に未定義/);
   assert.match(udfJapanese.summary, /未定義命令例外/);
   assert.match(udfJapanese.detail.join(' '), /#imm16.*動作を選ぶ値ではありません/);
   assert.doesNotMatch(
     [udfJapanese.title, udfJapanese.summary, ...udfJapanese.detail].join(' '),
-    /デバッガ用、または|わざと止める/,
+    /デバッガ用、または|強制的に停止する/,
     'UDF must not be described as a Japanese debugger breakpoint (#3750)',
   );
   assert.notEqual(udfJapanese.summary, brkJapanese.summary, 'UDF and BRK Japanese summaries must stay distinct (#3750)');
@@ -653,7 +653,7 @@ try {
 } finally { setLang(fpCompareLang); }
 console.log('  ok floating compare flags and conditional NZCV fallback (#3668)');
 
-/* ── REG-MOV-ZERO-REGISTER-EXPLAIN: `mov x10, xzr` は「0 を入れる」 ──
+/* ── REG-MOV-ZERO-REGISTER-EXPLAIN: `mov x10, xzr` は「0 を代入する」 ──
    実使用（clang -O2 の ARM64 ELF）で、Explain 表示が `mov x10, xzr` を
    「Copy xzr into x10. xzr is unchanged.」と説明していた。xzr/wzr は常に 0 を
    読むので、事実は「x10 = 0」。通常のレジスタ間コピーの説明は変えない。 */
@@ -672,7 +672,7 @@ console.log('  ok floating compare flags and conditional NZCV fallback (#3668)')
     assert.equal(copy.pseudo, 'x0 = x1', 'negative control: ordinary register copy');
     assert.match(copy.summary, /^Copy x1 into x0\./);
     setLang('ja');
-    assert.match(explain('mov', 'x10, xzr').summary, /^x10 に 0 を入れる/);
+    assert.match(explain('mov', 'x10, xzr').summary, /^x10 に 0 を代入します/);
   } finally { setLang(zeroLang); }
 }
 console.log('  ok mov from the zero register is explained as setting 0 (REG-MOV-ZERO-REGISTER-EXPLAIN)');

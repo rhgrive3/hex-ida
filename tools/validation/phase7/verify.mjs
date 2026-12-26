@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { stableDigest } from '../../../js/core/identity/index.js';
 import { buildCorpusManifest } from './corpus-manifest.mjs';
-import { collectPhase7Metrics } from './metrics.mjs';
+import { acceptedCheckpoints, collectPhase7Metrics } from './metrics.mjs';
 
 /**
  * Permanent Phase 7 verifier.
@@ -120,7 +120,7 @@ export function validateEvidence(report) {
   return errors;
 }
 
-export async function verifyPhase7({ shadow = false, expectedSha = null, gates = false } = {}) {
+export async function verifyPhase7({ shadow = false, expectedSha = null, gates = false, metrics: precomputedMetrics = null, regenerated: precomputedRegenerated = null } = {}) {
   const product = productIdentity();
   const failures = [];
   const blocking = (category, firstDivergence, expected, actual) => {
@@ -137,7 +137,7 @@ export async function verifyPhase7({ shadow = false, expectedSha = null, gates =
 
   // Corpus identity. A regenerated manifest that differs from the frozen one
   // means the measured question set moved underneath the candidate.
-  const regenerated = buildCorpusManifest();
+  const regenerated = precomputedRegenerated ?? buildCorpusManifest();
   const frozen = fs.existsSync(FROZEN_MANIFEST_PATH)
     ? JSON.parse(fs.readFileSync(FROZEN_MANIFEST_PATH, 'utf8'))
     : null;
@@ -147,7 +147,9 @@ export async function verifyPhase7({ shadow = false, expectedSha = null, gates =
       regenerated.manifestDigest, frozen?.manifestDigest ?? 'missing');
   }
 
-  const metrics = await collectPhase7Metrics({ manifestLanes: regenerated.architectureLanes.mandatory, repetitions: PROFILE.performance.repetitions });
+  const metrics = precomputedMetrics
+    ? { ...precomputedMetrics, checkpoints: acceptedCheckpoints() }
+    : await collectPhase7Metrics({ manifestLanes: regenerated.architectureLanes.mandatory, repetitions: PROFILE.performance.repetitions });
 
   // Soundness: these outrank every schedule and precision consideration.
   if (metrics.alias.candidate.falseNoAlias > PROFILE.soundness.maxFalseNoAlias) {

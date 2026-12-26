@@ -152,7 +152,7 @@ function localChatAnswer({ name, address, model, selection, reason = 'unreachabl
     if (blocks > 1) parts.push(pick(`${blocks} ブロック`, `${blocks} blocks`));
     if (calls) parts.push(pick(`他の関数を ${calls} 箇所から呼び出し`, `${calls} calls to other functions`));
     lines.push(pick(
-      `${name}（${address}）は ${parts.join('・')}です。`,
+      `${name}（${address}）は ${parts.join('・')} です。`,
       `${name} (${address}): ${parts.join(', ')}.`));
   }
   if (reason === 'scope-unsupported-offline') {
@@ -161,11 +161,11 @@ function localChatAnswer({ name, address, model, selection, reason = 'unreachabl
       'The AI service is unreachable, and the local fallback only supports function-scoped questions. Try asking about the current function.'));
   } else if (reason === 'missing-context') {
     lines.push(pick(
-      'まずは関数を選択するかバイナリを開いてください。関数を開くと、その処理内容や書き換え方法を案内できます。',
+      '関数を選択するかバイナリを開いてください。関数を開くと、処理内容やパッチ方法を案内できます。',
       'Please select a function or open a binary first so I can explain its behaviour or suggest changes.'));
   } else {
     lines.push(pick(
-      'AI 応答サービスに接続できないため、ここまでは Hex がバイナリから直接確認した事実だけです。解釈は付けていません。',
+      'AI サービスに接続できないため、ここまではバイナリから直接確認した事実のみを表示しています（解釈は含まれません）。',
       'The AI service is unreachable, so this is only what Hex read directly from the binary — no interpretation was added.'));
   }
   return lines.join('\n\n');
@@ -275,7 +275,7 @@ function candidateEvidence(plan, globallyAuthoritative = true) {
     const title = verified
       ? pick('検証済み候補', 'Verified candidate')
       : locallyVerified
-        ? pick('候補（候補局所では検証済み・カバレッジ未完了）', 'Candidate (locally verified, incomplete coverage)')
+        ? pick('候補（局所的に検証済み・全体探索は未完了）', 'Candidate (locally verified, incomplete coverage)')
         : pick('候補', 'Ranked candidate');
     out.push({
       id,
@@ -284,7 +284,7 @@ function candidateEvidence(plan, globallyAuthoritative = true) {
       title: title + ': ' + (candidate.name || address || pick('不明な候補', 'unknown candidate')),
       summary: pick('決定論的スコア ', 'Deterministic score ') + candidate.score
         + (locallyVerified && !globallyAuthoritative
-          ? pick(' · 候補局所の検証のみ（候補宇宙は未完了）', ' · local verification only (candidate universe incomplete)')
+          ? pick(' · 局所検証のみ（全体候補の探索は未完了）', ' · local verification only (candidate universe incomplete)')
           : '')
         + ((candidate.sources || []).length ? ' · ' + candidate.sources.slice(0, 4).join(', ') : ''),
       functionAddress: address,
@@ -352,12 +352,12 @@ async function runAgent({ app, localContext, question, mode, style, signal, onAc
   const answer = best
     ? (authority.authoritative
       ? pick(
-        `いちばん有力なのは ${bestLabel}${bestAddrJa}です。Hex の決定論的な探索が候補を順位付けし、${locallyVerifiedBest ? '値の更新経路まで確認できました。' : 'この候補はまだ更新経路を確認できていません。'}`,
+        `最も有力な候補は ${bestLabel}${bestAddrJa} です。決定論的な探索で順位付けしました。${locallyVerifiedBest ? '値の更新経路まで確認しました。' : 'この候補の更新経路はまだ確認できていません。'}`,
         `The strongest candidate is ${bestLabel}${bestAddrEn}. Hex ranked the candidates deterministically and ${locallyVerifiedBest ? 'confirmed the update path.' : 'has not yet confirmed the update path.'}`)
       : pick(
-        `現時点で最も有力なのは ${bestLabel}${bestAddrJa}です。Hex の決定論的な探索が候補を順位付けし、${locallyVerifiedBest ? 'この候補の値の更新経路を局所的に確認しました' : 'この候補はまだ更新経路を確認できていません'}が、候補探索または意味解析が未完了のため、全局的な結論は保留しています。`,
+        `現時点で最も有力な候補は ${bestLabel}${bestAddrJa} です。${locallyVerifiedBest ? 'この候補の値の更新経路を局所的に確認しました' : 'この候補の更新経路はまだ確認できていません'}。ただし、候補探索または意味解析が未完了のため、全体としての結論は保留しています。`,
         `The best candidate so far is ${bestLabel}${bestAddrEn}. Hex ranked the candidates deterministically and ${locallyVerifiedBest ? 'verified the update path for this candidate locally' : 'has not yet confirmed the update path'}, but candidate/semantic coverage is incomplete so no global conclusion is claimed.`))
-    : pick('この目的に合う関数を、確かな根拠つきでは特定できませんでした。', 'No candidate function could be identified with dependable evidence.');
+    : pick('この目的に合う関数を、確認済みの根拠付きで特定できませんでした。', 'No candidate function could be identified with dependable evidence.');
 
   const missing = (result?.missingEvidence || []).slice(0, 4);
   // A verified hypothesis must name its verified supporting evidence — the
@@ -387,7 +387,7 @@ async function runAgent({ app, localContext, question, mode, style, signal, onAc
     }] : [],
     actions: address ? [
       { kind: 'open-function', target: address, label: pick('候補関数を開く', 'Open candidate') },
-      { kind: 'show-callers', target: address, label: pick('呼び出し元を見る', 'Show callers') },
+      { kind: 'show-callers', target: address, label: pick('呼び出し元を表示', 'Show callers') },
     ] : [],
     followups: missing,
     usage: { toolCalls: 0, elapsedMs: Date.now() - started, candidateCount: (plan.candidates || []).length },

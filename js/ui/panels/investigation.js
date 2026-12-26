@@ -100,19 +100,19 @@ export function formatCandidateReason(reason) {
         : reasonLabel(code);
     case 'crypto-const':
       return algoName
-        ? pick(`暗号定数 (${algoName}) を参照`, `References crypto constant (${algoName})`)
+        ? pick(`暗号定数（${algoName}）を参照`, `References crypto constant (${algoName})`)
         : reasonLabel(code);
     case 'store': {
       if (fieldName) return pick(`${fieldName} へ書き込む`, `Writes ${fieldName}`);
       const n = Number(d.n);
       return Number.isFinite(n) && n > 0
-        ? pick(`メモリへ書き込む (${n}か所)`, `Memory writes (${n})`)
+        ? pick(`メモリへ書き込み（${n} か所）`, `Memory writes (${n})`)
         : reasonLabel(code);
     }
     case 'compare': {
       const n = Number(d.n);
       return Number.isFinite(n) && n > 0
-        ? pick(`値を比べる (${n}か所)`, `Comparisons (${n})`)
+        ? pick(`値を比較（${n} か所）`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
     case 'conditioned-state-check':
@@ -127,7 +127,7 @@ export function formatCandidateReason(reason) {
     case 'numeric': {
       const ops = [d.mul, d.div, d.fmul, d.farith].map(Number).filter((x) => Number.isFinite(x) && x > 0).reduce((a, b) => a + b, 0);
       return ops > 0
-        ? pick(`数値の計算 (${ops}回)`, `Arithmetic (${ops} ops)`)
+        ? pick(`数値演算（${ops} 回）`, `Arithmetic (${ops} ops)`)
         : reasonLabel(code);
     }
     case 'popular': {
@@ -139,13 +139,13 @@ export function formatCandidateReason(reason) {
     case 'vendor': {
       const vendor = clipDetail(d.vendor ?? symName ?? '');
       return vendor
-        ? pick(`外部ライブラリ (${vendor})`, `Vendor library (${vendor})`)
+        ? pick(`外部ライブラリ（${vendor}）`, `Vendor library (${vendor})`)
         : reasonLabel(code);
     }
     case 'size-penalty': {
       const n = Number(d.n);
       return Number.isFinite(n) && n > 0
-        ? pick(`関数が大きい (${n}命令)`, `Large function (${n} insns)`)
+        ? pick(`大規模な関数（${n} 命令）`, `Large function (${n} insns)`)
         : reasonLabel(code);
     }
     default: {
@@ -371,7 +371,7 @@ function isAutoDiscoveryComplete(app) {
   return false;
 }
 
-export function appendCompleteness(body, result, { onContinue = null, app = null } = {}) {
+export function appendCompleteness(body, result, { onContinue = null, app = null, previousCount = null } = {}) {
   if (result?.completeness?.complete) return null;
   const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean);
   const discoveryDone = isAutoDiscoveryComplete(app);
@@ -390,16 +390,35 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
     : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
   const canonicalStatus = strings?.complete === false && typeof strings.canContinue === 'boolean'
     ? (strings.canContinue
-      ? pick('文字列のスキャンはここで一時停止しています。', 'String scanning is paused.')
-      : pick('この画面では文字列のスキャンを再開できません。', 'String scanning cannot be resumed from this view.'))
+      ? pick('文字列の走査はここで一時停止しています。', 'String scanning is paused.')
+      : pick('この画面では文字列の走査を再開できません。', 'String scanning cannot be resumed from this view.'))
     : '';
-  const lead = rawReasons.length
-    ? canonicalStatus
-    : pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.');
+  // REG-10194-PROGRESS (ux-review-53-56-57): a batch can advance inside
+  // one region, even if no new strings or findings were found.
+  const coverage = [];
+  if (canonicalStatus) coverage.push(canonicalStatus);
+  if (strings?.totalRegions > 0 && Number.isFinite(strings.scannedRegions) && Number.isFinite(strings.scannedBytes)) {
+    const regions = `${strings.scannedRegions} / ${strings.totalRegions}`;
+    const bytes = strings.scannedBytes.toLocaleString('en-US');
+    coverage.push(pick(`文字列の走査済み領域 ${regions}（${bytes} バイト）`, `String regions scanned ${regions} (${bytes} bytes).`));
+  }
+  if (previousCount != null && strings?.length >= previousCount) {
+    const added = (strings.length - previousCount).toLocaleString();
+    coverage.push(pick(`新たに見つかった文字列は ${added} 件です。`, `New strings found: ${added}.`));
+  }
+  if (!rawReasons.length && !coverage.length) coverage.push(pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.'));
+  const label = pick('続きを調べる', 'Continue scanning');
   const notice = statusNotice(rawReasons, {
-    lead,
-    actionLabel: pick('続きを調べる', 'Continue scanning'),
-    onAction: typeof onContinue === 'function' && canContinueStrings ? onContinue : null,
+    lead: coverage.join(' '),
+    actionLabel: label,
+    onAction: typeof onContinue === 'function' && canContinueStrings ? async () => {
+      const button = notice.querySelector('.ui-status-action');
+      if (button.disabled) return;
+      button.disabled = true;
+      button.textContent = pick('文字列を走査中…', 'Scanning strings…');
+      try { await onContinue(); }
+      finally { button.disabled = false; button.textContent = label; }
+    } : null,
   });
   body.append(notice);
   return notice;
@@ -557,7 +576,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   host.append(field, results);
 }
 
-export function showCandidates(app, goal) {
+export function showCandidates(app, goal, previousCount = null) {
   if (!goal) return null;
   app.lastGoal = goal;
   notifyMission();
@@ -579,13 +598,14 @@ export function showCandidates(app, goal) {
     const candidates = result.ranked?.candidates || [];
     const functionCandidates = candidates.filter((candidate) => navigableAddress(candidate?.addr) != null);
     const supportedCandidates = functionCandidates.filter((candidate) => !candidate.structuralOnly);
+    const stringCount = result.context?.strings?.length;
     appendCompleteness(host, result, {
-      app,
+      app, previousCount,
       onContinue: async () => {
         // #9993: a completed continuation must not reopen a stale/closed sheet.
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:false });
         } catch (error) {
           if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
           // #9993: retain the existing results and report a failed continuation.
@@ -594,7 +614,7 @@ export function showCandidates(app, goal) {
         }
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
-        showCandidates(app, goal);
+        showCandidates(app, goal, stringCount);
       },
     });
     appendLeadSampling(host, result);
@@ -692,11 +712,11 @@ export function showCandidates(app, goal) {
           !goal.query.action && !goal.query.event && goal.extraTerms?.length === 1 &&
           result.ranked?.matchedStrings?.length === 0) {
         const term = clipDetail(goal.extraTerms[0].word);
-        host.append(para(pick(`調べた範囲に「${term}」と一致する文字列はありません。対象の名前を指定してください。`,
+        host.append(para(pick(`調べた範囲に「${term}」と一致する文字列はありません。対象名を指定してください。`,
           `No text matched “${term}” in the scanned data. Try the name of the object.`)));
       } else if (answerField || jumpAddress == null) {
         host.append(para(answerField
-          ? pick('関数候補一覧は0件です。フィールドのアクセス箇所は上の項目から調べられます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
+          ? pick('関数候補一覧は 0 件です。フィールドへのアクセス箇所は上の項目から確認できます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
           : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
       }
       return;
@@ -718,13 +738,20 @@ export function showCandidates(app, goal) {
   return sheet;
 }
 
-export function showOverview(app) {
+export function showOverview(app, options = {}, previousCount = null) {
+  const { onReport, onPartialClose } = options;
   if (!app.store.get('fileInfo')) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return null; }
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
   const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   const controller = new AbortController();
-  const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), { onClose:() => controller.abort('overview-sheet-closed') });
+  let partialReport = null;
+  const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), {
+    onClose: () => {
+      controller.abort('overview-sheet-closed');
+      if (partialReport && app.autoReport === partialReport && isCurrentBinary()) onPartialClose?.();
+    },
+  });
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); }, {
     note:pick(
       '大きなファイルでは数分以上かかることがあります。閉じると止まります。',
@@ -745,13 +772,22 @@ export function showOverview(app) {
     app.autoReport = { report:result.report, key:result.context.region?.id ?? null, gen:app.symbols?.gen, snapshotId:result.snapshotId };
     app._syncAutoReportWasmAnalysis?.(result.report);
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
+    // REG-FINDING-TO-CODE: only a successful current run owns navigation.
+    // A partial result must keep the continuation and its cancellation signal.
+    if (partial) partialReport = app.autoReport;
+    if (!partial && onReport) {
+      sheet.close();
+      onReport();
+      return;
+    }
+    const stringCount = result.context?.strings?.length;
     appendCompleteness(host, result, {
-      app,
+      app, previousCount,
       onContinue: async () => {
         // #9993: a completed continuation must not reopen a stale/closed sheet.
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:true });
         } catch (error) {
           if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
           // #9993: retain the existing results and report a failed continuation.
@@ -759,8 +795,9 @@ export function showOverview(app) {
           return;
         }
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+        partialReport = null;
         sheet.destroy();
-        showOverview(app);
+        showOverview(app, options, stringCount);
       },
     });
     const report = result.report;
@@ -868,7 +905,7 @@ export function showOverview(app) {
     const retryBtn = el('button', 'ui-primary-action', pick('再試行', 'Retry'));
     retryBtn.type = 'button';
     sheet.setTitle(pick('解析を完了できませんでした', 'Analysis failed'));
-    retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app); });
+    retryBtn.addEventListener('click', () => { sheet.destroy(); showOverview(app, options); });
     const rawMsg = String(error?.message || error);
     host.replaceChildren(reasonText(rawMsg) ? statusNotice(rawMsg) : para(pick('コードと関数は閲覧できます。目的別の候補は取得できませんでした。', 'Code and functions are available. Goal matches could not be loaded.')), retryBtn);
   });

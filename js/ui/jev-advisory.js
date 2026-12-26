@@ -55,7 +55,7 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
         if (running || parentSignal?.aborted) return;
         const apiKey = keyInput.value.trim();
         if (!apiKey) {
-          toast(pick('OpenJev APIキーを入力してください。', 'Enter an OpenJev API key first.'));
+          toast(pick('OpenJev の API キーを入力してください。', 'Enter an OpenJev API key first.'));
           keyInput.focus();
           return;
         }
@@ -87,7 +87,7 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
           const conf = result.advisory.confidence;
           const confNote = typeof conf === 'number' && Number.isFinite(conf) ? ` (${Math.round(conf * 100)}%)` : '';
           status.textContent = candidate
-            ? pick(`Jevの参考候補${confNote}です。ローカル結果は保持されています。`, `Jev suggestion${confNote}. Local result is unchanged.`)
+            ? pick(`Jev の参考候補${confNote}です。ローカル結果は保持されています。`, `Jev suggestion${confNote}. Local result is unchanged.`)
             : pick('利用できる参考候補はありません。ローカル結果は保持されています。', 'No usable suggestion. Local result is unchanged.');
           if (candidate && hasAnonFieldMode) {
             const row = list(); row.append(tapRow(`${candidate.className}.${candidate.field.name}`, {

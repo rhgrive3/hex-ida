@@ -323,8 +323,8 @@ export async function executeTurn(input = {}, options = {}) {
             data: { candidates: (plan.candidates || []).slice(0, 20).map(compactCandidate), best: plan.best ? { address: addressString(plan.best.address), name: plan.best.name, verified: !!plan.best.verification?.verified } : null, missingEvidence: plan.missingEvidence || [] },
           });
           addActivity({ type: 'candidate-update', label: `候補を ${plan.candidates?.length || 0} 関数に絞り込み`, count: plan.candidates?.length || 0 });
-          if (plan.exhausted) addActivity({ type: 'budget', label: '決定論的 planner の予算上限に到達' });
-        } else if (request.mode === 'agent') addActivity({ type: 'plan-skip', label: '現在の質問は局所解析で解決可能なため planner を省略', intent });
+          if (plan.exhausted) addActivity({ type: 'budget', label: '決定論的プランナーの予算上限に到達しました。' });
+        } else if (request.mode === 'agent') addActivity({ type: 'plan-skip', label: '現在の質問は局所解析で解決できるため、プランナーを省略しました。', intent });
 
         if (!this.provider || typeof this.provider.nextTurn !== 'function') {
           decision = deterministicDecision(plan, request);
@@ -399,10 +399,10 @@ export async function executeTurn(input = {}, options = {}) {
                 if (repairRemainingMs == null || repairRemainingMs >= MIN_MODEL_REPAIR_REMAINING_MS) {
                   repairs++;
                   observations.push({ tool: 'protocol_guardrail', summary: `Previous model response rejected: ${normalized.message}`, evidenceIds: [] });
-                  addActivity({ type: 'model-repair', label: 'モデル出力の形式を1回だけ再確認', ...(repairRemainingMs == null ? {} : { remainingMs: repairRemainingMs }) });
+                  addActivity({ type: 'model-repair', label: 'モデル出力の形式を 1 回だけ再確認しました。', ...(repairRemainingMs == null ? {} : { remainingMs: repairRemainingMs }) });
                   continue;
                 }
-                addActivity({ type: 'model-repair-skip', label: '残り時間が少ないためモデル出力の再確認を省略', remainingMs: repairRemainingMs });
+                addActivity({ type: 'model-repair-skip', label: '残り時間が少ないため、モデル出力の再確認を省略しました。', remainingMs: repairRemainingMs });
               }
               throw normalized;
             }

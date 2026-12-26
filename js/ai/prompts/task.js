@@ -74,22 +74,25 @@ Compare the two versions by identity and semantics. Report only differences that
 </task>`,
 });
 
+/* REG-WORDING-AI-TASK: the assistant's own buttons send their Japanese label or
+   question as text, so the wording they use (関数名を提案, データフロー, 簡潔に説明,
+   パッチ（書き換え）方法) has to reach the same task as before. */
 const PATTERNS = [
   ['binary_diff', /\b(diff|binary\s*diff|version\s*(compare|diff)|changed between|between versions)\b|差分|バージョン間|前のバージョン/i],
   ['runtime_verification', /\b(run(time)?|execute|emulat|trace at runtime|observe)\b.*\b(verify|check|confirm)\b|実行して(確|試)|動かして(確|試)|実行時に/i],
   ['compare_functions', /\b(compare|difference between|same as)\b.*\b(function|routine|sub_)|比較|どこが違/i],
-  ['rename_suggestion', /\b(rename|suggest a? ?name|better name|name this)\b|名前を(付|つ|提案)|命名/i],
-  ['patch_suggestion', /\b(patch|bypass|nop\s*out|disable\s+this|skip\s+this|force\s+return|always\s+(return|succeed|pass|true|false)|how\s+(do\s+i|to)\s+(modify|change|alter|edit|bypass|patch))\b|書き換える方法|書き換えたい|書き換えて(?!い[るた]|お)|パッチ(を|提案|案|で)|バイパス|回避(する|したい|方法)|無効化|常に(成功|true|false|通)|スキップ(する|したい|させ)|(値|結果|判定|条件)を(変え|変更)(る|たい|て(?!い[るた]|お))/i],
+  ['rename_suggestion', /\b(rename|suggest a? ?name|better name|name this)\b|(名前|関数名)を(付|つ|提案)|命名/i],
+  ['patch_suggestion', /\b(patch|bypass|nop\s*out|disable\s+this|skip\s+this|force\s+return|always\s+(return|succeed|pass|true|false)|how\s+(do\s+i|to)\s+(modify|change|alter|edit|bypass|patch))\b|書き換える方法|書き換えたい|書き換えて(?!い[るた]|お)|書き換え）方法|パッチ(を|提案|案|で)|バイパス|回避(する|したい|方法)|無効化|常に(成功|true|false|通)|スキップ(する|したい|させ)|(値|結果|判定|条件)を(変え|変更)(る|たい|て(?!い[るた]|お))/i],
   ['verify_hypothesis', /\b(verify|confirm|is it true|prove|check whether)\b|本当に|確かめ|検証/i],
   /* 「書き込んでいる処理」「書き換えている場所」「更新しているのは」。活用は
      追わず、動詞の語幹と直後の名詞だけを見る。 */
   ['find_field_writer', /\b(who|what|which)\b.*\b(writes?|updates?|modifies?)\b|\b(writers?|write to)\b.*\b(field|offset|global|0x[0-9a-f]+)|(書き(込|換|替|出)|書いて|更新して|セットして)[^。？?]{0,8}(処理|場所|関数|コード|命令|の)/i],
   /* 追って / 追える / 追いたい。「追加」に当たらないよう、送り仮名を明示する。 */
-  ['trace_value', /\b(trace|follow|where does .* (go|come from)|data ?flow)\b|追[っいえうわ]|たどっ|どこへ行|どこから来|流れを/i],
+  ['trace_value', /\b(trace|follow|where does .* (go|come from)|data ?flow)\b|追[っいえうわ]|データフロー|たどっ|どこへ行|どこから来|流れを/i],
   ['understand_string', /\b(string|文字列)\b.*\b(used|usage|referenc|where)\b|この文字列|文字列.*(使わ|参照)/i],
   ['locate_behavior', /\b(where|find|locate|which function)\b|どこ|探し|見つけ|どの関数/i],
   ['explain_instruction', /\b(this instruction|this line|this opcode|what does .* do here)\b|この命令|この行/i],
-  ['explain_function', /\b(what does this (function|routine)|explain this (function|routine)|explain this simply|purpose of)\b|この関数|何をして|役割|わかりやすく説明|やさしく説明|簡単に説明/i],
+  ['explain_function', /\b(what does this (function|routine)|explain this (function|routine)|explain this simply|purpose of)\b|この関数|何をして|役割|わかりやすく説明|やさしく説明|簡単に説明|簡潔に説明/i],
 ];
 
 /**

@@ -104,7 +104,7 @@ try { await hex.ping(backing); print('accepted'); } catch {}`,
       !result.plugin.ok || pluginLine.join(' ') !== 'plugin 2 undefined' || result.leak !== 0 ||
       line.join(' ') !== 'sandbox undefined undefined undefined undefined undefined false 42' ||
       !result.emulator.ok || emuLine.join(' ') !== 'emu 3 function emu-test' ||
-      !result.runaway.error || !/時間制限/.test(result.runaway.error) || result.runawayMs > 2000 ||
+      !result.runaway.error || !/実行時間が上限/.test(result.runaway.error) || result.runawayMs > 2000 ||
       !result.abortOutput.aborted ||
       !result.normalOutput.ok || result.normalLines.length !== 8 ||
       !/安全上限/.test(result.giantOutput.error || '') || !/安全上限/.test(result.floodOutput.error || '') || !/安全上限/.test(result.directOutput.error || '') ||

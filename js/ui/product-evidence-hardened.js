@@ -13,8 +13,8 @@ const MAX_EVIDENCE_PAGES = 100;
 
 const PINPOINT_REASON_KIND_LABELS = {
   'string-ref': ['文字列参照', 'string-ref'],
-  store: ['書き込み (store)', 'store'],
-  rmw: ['読み書き更新 (RMW)', 'rmw'],
+  store: ['書き込み（store）', 'store'],
+  rmw: ['読み書き更新（RMW）', 'rmw'],
   'caller-hop': ['呼び出し元経由', 'caller-hop'],
   'indirect-caller': ['間接呼び出し元', 'indirect-caller'],
   'field-name': ['フィールド名', 'field-name'],
@@ -148,8 +148,8 @@ function buildPinpointEvidenceSection(app, router, entry, snapshot) {
     const kindRaw = String(reason?.kind ?? '');
     const hopNum = Number.isFinite(reason?.hop) ? Math.max(0, Math.trunc(reason.hop)) : 0;
     const hopLabel = hopNum === 0
-      ? text('直接 (hop 0)', 'direct (hop 0)')
-      : text(`呼び出し元 ${hopNum} 段 (hop ${hopNum})`, `caller hop ${hopNum}`);
+      ? text('直接（hop 0）', 'direct (hop 0)')
+      : text(`呼び出し元 ${hopNum} 段（hop ${hopNum}）`, `caller hop ${hopNum}`);
     const srcAddr = safeNonNegativeBigInt(reason?.sourceAddress);
     const kindText = pinpointKindLabel(kindRaw);
     const titleText = reason?.text

@@ -1,11 +1,15 @@
 /* Compatibility stylesheet entrypoint. Canonical styles are split by responsibility. */
-@import url("./tokens.css");
-@import url("./base.css");
-@import url("./shell.css");
-@import url("./components.css");
-@import url("./ai/launcher.css");
-@import url("./ai/panel.css");
-@import url("./ai/message.css");
-@import url("./theme.css");
-@import url("./controls.css");
-@import url("./mobile.css");
+/* Everything that existed is one cascade layer; css/native.css is outside it
+   and wins without fighting over specificity. */
+@import url("./app.css") layer(base);
+@import url("./tokens.css") layer(base);
+@import url("./base.css") layer(base);
+@import url("./shell.css") layer(base);
+@import url("./components.css") layer(base);
+@import url("./ai/launcher.css") layer(base);
+@import url("./ai/panel.css") layer(base);
+@import url("./ai/message.css") layer(base);
+@import url("./theme.css") layer(base);
+@import url("./controls.css") layer(base);
+@import url("./mobile.css") layer(base);
+@import url("./native.css");

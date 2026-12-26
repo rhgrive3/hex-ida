@@ -177,6 +177,12 @@ test('R2-T2-04: End/Shift+End and status counters use totalRowsBig and guard emp
     t('status.rowOf', { cur: (bigTotal - 1n).toLocaleString(), total: bigTotal.toLocaleString() }),
   );
 
+  // REG-HEX-WORDS: the last line can contain fewer than four words.
+  fakeApp.viewer.wordsPerLine = 4;
+  App.prototype.onTopChange.call(fakeApp, bigTotal - 1n, 0x1000n);
+  const lines = ((bigTotal + 3n) / 4n).toLocaleString();
+  assert.equal(fakeApp.dom.stRight.textContent, t('status.rowOf', { cur: lines, total: lines }));
+
   // Empty region must not pass -1 to goToRow/extendToRow
   calls.length = 0;
   fakeApp.viewer.totalRows = 0;

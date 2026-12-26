@@ -27,7 +27,7 @@ import { regionContainingAddress } from './binary/region-lookup.js';
 import { decompiledText } from './decompile.js';
 import { decompileOffThread } from './platform/decompile-rpc.js';
 import { readableName } from './rtti.js';
-import { inferTypes, recoverStruct } from './types.js';
+import { inferFunctionTypes, recoverStruct } from './types.js';
 import { parseHexBytes, isHexBytes, validatePatchRange, decodeArm64PatchWord } from './patch.js';
 import { architectureAdapter, unsupportedArchitectureResult, UnsupportedArchitectureError } from './architecture/index.js';
 import { Emulator } from './emu.js';
@@ -442,7 +442,7 @@ export function createApi(app, out, options = {}) {
       const [addr] = args;
       throwIfAborted(signal);
       const res = await app.analyzeFunctionAt(BigInt(addr), { signal });
-      return res ? inferTypes(res.model) : null;
+      return res ? inferFunctionTypes(app, res.model) : null;
     },
 
     /** 構造体の自動復元。 */
@@ -689,7 +689,7 @@ export function createApi(app, out, options = {}) {
       const { args, signal } = resolveExecution(rawArgs, 3);
       throwIfAborted(signal);
       const [addr = null, emuArgs = [], emuOptions = null] = args;
-      if (emulators.size >= MAX_EMULATORS) throw new Error('同時に作れるエミュレータは16個までです。');
+      if (emulators.size >= MAX_EMULATORS) throw new Error('同時に作成できるエミュレータは 16 個までです。');
       const emu = makeEmulator(app, { applyPatches: emuOptions?.applyPatches !== false });
       if (addr != null) emu.setup(BigInt(addr), (emuArgs || []).map((v) => BigInt(v)));
       const id = 'emu' + emulatorSeq++;

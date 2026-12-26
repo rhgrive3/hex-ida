@@ -772,7 +772,8 @@ function addressJoin(keys, probes = null, payload = null, output = null, queue =
   const n = keys.length, m = probes?.length ?? 0, limit = queue?.limit ?? 0xffffffff;
   if (!n) return new Uint32Array(m);
   const slots = 2 ** Math.ceil(Math.log2(Math.max(16, Math.min(n, limit) * 8 / 7)));
-  const handles = 4 + 2 * (n + m), words = handles + n + slots;
+  const counts = queue?.counts, head = counts ? 10 : 4;
+  const handles = head + 2 * (n + m), words = handles + n + slots;
   if (words > 2097152 || (output && payload)) {
     const index = addressStream(), canonical = probes || output ? null : new Uint32Array(n);
     index.add(keys, output, payload, canonical);
@@ -781,11 +782,12 @@ function addressJoin(keys, probes = null, payload = null, output = null, queue =
   const source = addressColumn(keys), targets = probes && addressColumn(probes);
   const values = payload && new Uint32Array(payload);
   const prior = queue?.prior ?? 0, first = queue?.first ?? 0, end = queue?.end ?? 0;
-  const mode = output ? 34 : values ? 33 : 32;
+  const mode = counts ? 37 : output ? 34 : values ? 33 : 32;
   const result = requireAutoBatch('auto_tree.25', 'hex_auto_tree', words * 4, (run, memory, ptr) => {
     const data = new Uint32Array(memory, ptr, words);
     data.set([prior, first, end, limit]);
-    const addresses = new BigUint64Array(memory, ptr + 16, n + m);
+    if (counts) data.set(counts, 4);
+    const addresses = new BigUint64Array(memory, ptr + 4 * head, n + m);
     addresses.set(source);
     if (targets) addresses.set(targets, n);
     if (values) data.set(values, handles);
@@ -795,12 +797,12 @@ function addressJoin(keys, probes = null, payload = null, output = null, queue =
     return {
       eager: output && data.slice(handles, handles + data[0]),
       lazy: queue && data.slice(split, split + data[1]),
-      hits: probes ? data.slice(4 + 2 * n, handles - m) : !output && data.slice(handles, handles + n),
+      hits: probes ? data.slice(head + 2 * n, handles - m) : !output && data.slice(handles, handles + n),
     };
   });
-  if (output) for (const i of result.eager) output.push(keys[i]);
+  if (output) for (const i of result.eager) output.push(keys[i & 0xfffff]);
   if (queue) for (const i of result.lazy) queue.lazy.push(keys[i]);
-  return result.hits;
+  return counts ? result.eager : result.hits;
 }
 
 // The host retains opaque table snapshots between leases. Each row has a
@@ -918,15 +920,18 @@ function classPools(strings, records) {
 // REG-TREE-QUEUE-SNAPSHOT (tests/wasm-auto-tree.test.mjs). Hold the
 // priority-ordered inputs, not one copy of every hash table per source.
 // A unique count is only needed for the folder fallback and when a batch
-// could fill the budget. Oversized or open-ended iterators keep streaming.
-function queueIndex(all, lazy, limit) {
+// could fill the budget. REG-TREE-QUEUE-COLUMNS: a fourth 65535-row
+// function page can still fit with the entire prior queue. Spilling on
+// join count copied every hash table even for a tail of duplicates.
+function queueIndex(all, lazy, limit, counts) {
   const pending = [];
-  let stream = null, firstLazy = 0, endLazy = 0, joins = 0;
+  let stream = null, firstLazy = 0, endLazy = 0, members;
+  if (counts.reduce((n, size) => n + size, 0) > Math.min(limit, 458752)) counts = null;
   // Up to 458752 keys fit at 7/8 occupancy in one 8 MiB snapshot.
   function flush() {
     if (!pending.length) return;
     const prior = all.length + lazy.length;
-    if (prior + pending.length > 458752 || joins++ >= 3) {
+    if (prior + pending.length > 458752) {
       stream = addressStream(limit);
       stream.add(all);
       stream.add(lazy);
@@ -934,8 +939,9 @@ function queueIndex(all, lazy, limit) {
       stream.add(pending.slice(firstLazy, endLazy), lazy);
       stream.add(pending.slice(endLazy), all);
     } else {
-      addressJoin(prior ? all.concat(lazy, pending) : pending, null, null, all,
-        { limit, lazy, prior, first: prior + firstLazy, end: prior + endLazy });
+      const rows = addressJoin(prior ? all.concat(lazy, pending) : pending, null, null, all,
+        { limit, lazy, prior, first: prior + firstLazy, end: prior + endLazy, counts: prior ? null : counts });
+      if (!prior && counts) members = rows;
     }
     firstLazy = endLazy = pending.length = 0;
   }
@@ -949,12 +955,13 @@ function queueIndex(all, lazy, limit) {
     for (const va of rows) pending.push(va);
     if (all.length + lazy.length + pending.length >= Math.min(limit, 458752)) flush();
   }
-  return { add, flush, get size() { return all.length + lazy.length; } };
+  return { add, flush, get members() { return members; }, get size() { return all.length + lazy.length; } };
 }
 
 function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions) {
   const { strings, apis, hints, nodes, folders, locality, intervals } = env;
-  const all = [], lazy = [], index = queueIndex(all, lazy, maxFunctions);
+  const all = [], lazy = [], index = queueIndex(all, lazy, maxFunctions,
+    [strings.size, apis.size, hints.size, rmw.size, xrefs.length, callers.size]);
   const inputs = [null, strings.keys(), apis.keys(), hints.keys(), rmw.keys(), xrefs, callers.keys()];
   let functionListFallback = false;
   function take(rows, list = false) {
@@ -1009,7 +1016,7 @@ function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions) {
     }
   }
   index.flush();
-  return { all, lazy, functionListFallback };
+  return { all, lazy, members: index.members, functionListFallback };
 }
 
 function metadata(unified, rtti, raw, tags) {
@@ -1444,7 +1451,13 @@ function semantic(o, env) {
   const rmw = readRmw(o, intervals);
   const callers = callerOwners(o.callgraph, records);
   const pools = classPools(strings, records);
-  const { all, lazy, functionListFallback } = semanticQueue(o, env, rmw, xrefs, callers, unifiedKeys, maxFunctions);
+  const { all, lazy, members, functionListFallback } = semanticQueue(o, env, rmw, xrefs, callers, unifiedKeys, maxFunctions);
+  // REG-TREE-QUEUE-COLUMNS: the native mask covers the complete
+  // private evidence prefix or is absent. An eager tail added after
+  // that prefix cannot carry evidence. External providers remain live.
+  function evidence(map, i, bit) {
+    if (!members || (i < members.length && (members[i] & (1 << bit)))) return map.get(all[i]);
+  }
   const owners = dictionary(), paths = dictionary(), labels = new Set(), apiNames = new Set();
   const empty = view.empty.ownStrings;
   const folderIds = folders._readAuto?.(all, references, unified, refsByVa);
@@ -1459,8 +1472,8 @@ function semantic(o, env) {
     metadataRows[i] = rec;
     if (rec?.owner) ownerIds[i] = owners.id(rec.owner);
     paths.id(node?.fullPath);
-    const own = ownStrings[i] = strings.get(va) ?? empty;
-    const api = calls[i] = apis.get(va) ?? empty;
+    const own = ownStrings[i] = evidence(strings, i, 20) ?? empty;
+    const api = calls[i] = evidence(apis, i, 21) ?? empty;
     for (const s of own) labels.add(s);
     for (const s of api) apiNames.add(s);
   }
@@ -1502,14 +1515,14 @@ function semantic(o, env) {
     for (let i = 0; i < n; ++i) {
       const index = base + i, va = all[index], rec = metadataRows[index];
       const node = folderNodes[index], ownerId = ownerIds[index];
-      const mutation = rmw.get(va), callerOwners = callers.get(va) ?? empty;
+      const mutation = evidence(rmw, index, 23), callerOwners = evidence(callers, index, 25) ?? empty;
       const local = locality ? locality.has(va) :
         ['va-locality-class', 'va-locality-ns'].includes(o.virtualTree?.getFunctionSource?.(va));
       const row = rows[i] ??= {};
       row.owner = classes[ownerId];
       row.own = ownStrings[index];
       row.api = calls[index];
-      row.hints = hints.get(va) ?? empty;
+      row.hints = evidence(hints, index, 22) ?? empty;
       row.mutation = mutation;
       row.callers = callerOwners;
       input[4 * i + 3] = rec?.flags | (SOURCE.indexOf(node?.source || '') & 255) |

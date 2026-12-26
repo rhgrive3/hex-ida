@@ -120,14 +120,14 @@ function categoryLabel(category) {
 function riskLevelLabel(level) {
   switch (level) {
     case PATCH_RISK_LEVEL.LOW:
-      return pick('低リスク (LOW)', 'Low risk (LOW)');
+      return pick('低リスク（LOW）', 'Low risk (LOW)');
     case PATCH_RISK_LEVEL.MEDIUM:
-      return pick('中リスク (MEDIUM)', 'Medium risk (MEDIUM)');
+      return pick('中リスク（MEDIUM）', 'Medium risk (MEDIUM)');
     case PATCH_RISK_LEVEL.HIGH:
-      return pick('高リスク (HIGH)', 'High risk (HIGH)');
+      return pick('高リスク（HIGH）', 'High risk (HIGH)');
     case PATCH_RISK_LEVEL.UNKNOWN:
     default:
-      return pick('不明 (UNKNOWN)', 'Unknown (UNKNOWN)');
+      return pick('不明（UNKNOWN）', 'Unknown (UNKNOWN)');
   }
 }
 

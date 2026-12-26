@@ -18,7 +18,7 @@
 - `0u` (`HEX_DECOMP_LOSS_NONE`): No semantic loss recorded
 - `1u << 0` (`HEX_DECOMP_LOSS_UNRESOLVED_INDIRECT_BRANCH`): Unresolved indirect branch encountered
 - `1u << 1` (`HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS`): Call site with unknown argument arity/types
-- `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`): Tail call could not be preserved
+- `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`) includes ARM64 tail calls whose return type could not be established. The displayed body can still contain the call. A caller-inferred argument list alone cannot establish the return type.
 - `1u << 3` (`HEX_DECOMP_LOSS_UNSUPPORTED_INSN`): Unsupported instruction encountered during lifting
 - `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site emitted without typed argument count (degraded fallback)
 
@@ -34,6 +34,20 @@
 - `hex_engine_decompile_get_text_ptr`, `hex_engine_decompile_get_text_len`, `hex_engine_decompile_get_linemap_ptr`, `hex_engine_decompile_get_linemap_count`, `hex_engine_decompile_get_loss_flags`
 - `hex_engine_decompile_set_rodata_slice`, `hex_engine_decompile_clear_rodata_slice`
 - `hex_set_runtime_profile`, `hex_get_runtime_profile`, `hex_get_runtime_limits`
+
+#### ARM64 call results and Darwin arguments
+
+For verified library imports, integer and pointer return recovery requires a matching C declaration in the backend. The coarse prototype table alone can misrepresent signedness, for example on `getuid`. A direct `BL` can supply the enclosing function's integer or pointer return type when every reachable return forwards the same type unchanged. The engine checks both the SSA result and the decoded instructions before `RET`. A conversion, an unrelated exit or a user-supplied return type prevents this inference. See `test_verified_bl_returns`.
+
+For Darwin C calls in a verified fixed frame, a scalar `LDR D0` can supply both a register argument and an eight-byte frame store. The call snapshot and store must refer to the same live value. Replay preserves its bits and clears the upper lane of V0. The variadic argument extent remains unknown. See `test_darwin_loaded_d0`.
+
+An explicit Darwin GP argument in the same fixed-frame path may select a 32-bit constant at a control-flow join. Each incoming value must be a live GP word constant in `[0, INT32_MAX]`, so signed and unsigned widening agree on every edge. This rule does not apply to X8 or implicit arguments. See `test_darwin_word_phi`.
+
+#### ARM64 receiver evidence
+
+`hex_engine_user_ctx_set_flags(uint32_t flags, const char* cxx_this_class, uint32_t cxx_this_class_len)` accepts a class name and an optional ARM64 receiver binding. Bit 2 enables the binding. Bits 8–12 hold the X register number. X0–X7 map to `a1`–`a8` and Swift X20 maps to `swift_self`. A missing class or a clear bit 2 leaves this binding inactive. Bits 0 and 1 retain their Objective-C syntax and beginner-mode meanings.
+
+Explicit user bindings and names take precedence. A field name can identify the address of a wider load without determining its width. In that case the display retains the machine access and may annotate its location. Call `hex_engine_user_ctx_reset()` after each function to clear the session's hints.
 
 ### Core: Identity, Byte Search & SHA-256 (`cpp/src/core/`)
 - Identity: `hex_identity_reset`, `hex_identity_alloc`, `hex_identity_fnv64_bytes`, `hex_identity_digest_utf8`, `hex_identity_digest_bytes`, `hex_identity_stable_stringify`, `hex_identity_merge_origins`, `hex_identity_merge_origins_sorted`
@@ -101,6 +115,28 @@ with `AUTO_WASM_REQUIRED`.
   shared evidence header. Command 24 emits the scores for global ordering.
   Command 25 emits 20 summary values and the fusion record for each selected
   row. The limit applies after global ordering, including ties across packets.
+- `hex_auto_fusion` commands 26 and 27 retain the 52-f64 header and
+  outputs of commands 5 and 20. Each of 1–4096 rows has six f64 values.
+  The first is a six-bit mask for verified evidence, missing physical
+  offset, verified candidate, checked, null offset and peripheral scope
+  (low bit first). Log odds, raw log odds, name contribution, corroboration
+  scale and verification contribution follow. The m argument is zero.
+
+- `hex_auto_function` stage 15 merges ranked, shape and RTTI inputs by
+  dense key ID. The first three inputs are key, source and strength input.
+  Columns 3–5 return the first row, strength and repeated-owner flag.
+  Header 0 marks the first ranked duplicate or the row count. Stage 16
+  takes the existing length and combined length, with one u32 text ID and
+  one u32 scratch slot per element. It returns incoming positions to append.
+  A missing incoming entry uses ID 0xffffffff. Stage 17 takes a count and
+  class ID per candidate, followed by owner triples (class ID, RTTI flag,
+  evidence index). Retained rows return an index to replace or −1 to append.
+- `hex_auto_function_labels` accepts count bit 31 for grouped rows. The
+  first row of each group has bit 0 set in the selection word, the role
+  flag in bit 1 and the vendor in bits 2–5. Text IDs are local to the
+  packet and disjoint across groups. Each result is zero or rank 1–4 in
+  its own group. Grouped reason rows use header 2 and row columns 4–5
+  for group and low vendor confidence.
 
 The automatic worker receives a private instruction window with one u32 word
 and two display strings per row. The sender retains the disassembly chunks.
@@ -134,7 +170,22 @@ chunk and explicit JS interfaces.
   (start, end, prefix max end) triples. The result matches mode 1,
   with n u64 ends followed by ceil(n/32) carry words.
 
+  Mode 3 uses a u32 declared-end count, a u32 successor presence flag,
+  a u64 successor, n u64 starts and the declared prefix of u64 ends.
+  Sparse records in increasing row order contain a row and flags (u32)
+  followed by the topology cap and two loader bounds (u64). The region
+  triples and 8*ceil(n/64) reserved bytes follow. Output matches mode 2.
+
 ### Automatic map batches
+
+- Structure 28 modes 7 and 8 share one lease of 8 + 8n + 20*65536 bytes
+  with a zero split and 65536–884735 rows. Mode 7 reads n u64 targets after
+  two header words. It replaces the targets with n u32 IDs and n stable
+  row indices. Word 0 returns the distinct count or zero to request the
+  paged native sort on the original input. Workspace holds 65536 u64 keys,
+  65536 u32 run ends and 131072 u32 hash slots reused for sorted IDs.
+  After reading the indices, mode 8 expands the sorted targets in place
+  and replaces the sorted IDs with exclusive run ends.
 
 - Tree 14 mode 2 takes 2 + 3n u32 words. The total and one padding word
   precede n f64 slots and n masks. Bits 0–3 signal owner, shared, vtable
@@ -196,6 +247,11 @@ fails the report with `AUTO_WASM_REQUIRED`.
   Tags starting at 2 are UTF-16 spelling ranks shared by both columns.
   Only string pairs compare by rank. Hits require matching types and
   values. Both modes retain the 4 MiB limit.
+  Mode 37 extends mode 34's four-word header with six source lengths for
+  strings, APIs, hints, read-modify-write sites, xrefs and callers. It
+  uses up to 8 MiB with no probes or prior rows. Eager results combine
+  a 20-bit index and membership bits 20–25 in source order. Lazy indices
+  retain their original encoding.
   Shared evidence uses both high bits of the unit count and four words per
   card. Tree 13 mode 2 updates two binding views from one method record.
   Tree 35 mode 1 reuses the prior handle and flags as the result handle and

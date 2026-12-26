@@ -320,7 +320,7 @@ function parseMetadataCommon(buffer,candidates,options={}){
   const byteLength=buffer?.byteLength ?? buffer?.length ?? 0;
   const budget=metadataBudget(options,byteLength);
   const ctx=headerContext(buffer),res=chooseLayout(ctx,candidates,budget);
-  if(!res)throw new Error('metadata record layoutを安全に判定できませんでした。');
+  if(!res)throw new Error('メタデータのレコード構造を安全に判定できませんでした。');
   res.parseBudget=budget.snapshot();
   delete res._layoutScore;delete res._counts;
   return {ctx,res};
@@ -330,7 +330,7 @@ async function parseMetadataCommonAsync(buffer,candidates,options={}){
   const byteLength=buffer?.byteLength ?? buffer?.length ?? 0;
   const budget=metadataBudget(options,byteLength);
   const ctx=headerContext(buffer),res=await chooseLayoutAsync(ctx,candidates,budget,options);
-  if(!res)throw new Error('metadata record layoutを安全に判定できませんでした。');
+  if(!res)throw new Error('メタデータのレコード構造を安全に判定できませんでした。');
   res.parseBudget=budget.snapshot();
   delete res._layoutScore;delete res._counts;
   return {ctx,res};
@@ -339,11 +339,11 @@ async function parseMetadataCommonAsync(buffer,candidates,options={}){
 export function parseMetadata(buffer,options={}){
   assertMetadataPreflight(buffer,options);
   const ctx0=headerContext(buffer), warnings=[];
-  if(ctx0.version<16||ctx0.version>31)warnings.push('知らない版です（version '+ctx0.version+'）。読める範囲だけ出します。');
+  if(ctx0.version<16||ctx0.version>31)warnings.push('未対応のバージョンです（version '+ctx0.version+'）。読み取れる範囲のみ表示します。');
   const {ctx,res}=parseMetadataCommon(buffer,layoutCandidates(ctx0.version),options);
   res.warnings.unshift(...warnings);
-  if(layoutCandidates(ctx.version).length>1)res.warnings.push(`metadata v${ctx.version} のsub-layoutを整合性検証して ${res.layout} と判定しました。`);
-  if(!res.classes.length)res.warnings.push('クラスの一覧を取り出せませんでした（版が違う可能性があります）。');
+  if(layoutCandidates(ctx.version).length>1)res.warnings.push(`メタデータ v${ctx.version} の内部構造を整合性検証し、${res.layout} として判定しました。`);
+  if(!res.classes.length)res.warnings.push('クラス一覧を取り出せませんでした（バージョンが異なる可能性があります）。');
   if(!res.methods.length)res.warnings.push('メソッドの一覧を取り出せませんでした。');
   return res;
 }
@@ -355,7 +355,7 @@ export function parseMetadataAuto(buffer,options={}){
   const unique=[...new Map(candidates.reverse().map((x)=>[`${x.type}/${x.method}`,x])).values()].reverse();
   const {res}=parseMetadataCommon(buffer,unique,options);
   const expected=layoutCandidates(ctx.version)[0];
-  if(res.typeSize!==expected.type||res.methodSize!==expected.method)res.warnings.push(`版の既定形ではなく、owner/token/range整合性が最も高い形（${res.typeSize} / ${res.methodSize} バイト）を採用しました。`);
+  if(res.typeSize!==expected.type||res.methodSize!==expected.method)res.warnings.push(`バージョンの既定形式ではなく、所有者・トークン・範囲の整合性が最も高い形式（${res.typeSize} / ${res.methodSize} バイト）を採用しました。`);
   return res;
 }
 
@@ -366,7 +366,7 @@ export async function parseMetadataAutoAsync(buffer,options={}){
   const unique=[...new Map(candidates.reverse().map((x)=>[`${x.type}/${x.method}`,x])).values()].reverse();
   const {res}=await parseMetadataCommonAsync(buffer,unique,options);
   const expected=layoutCandidates(ctx.version)[0];
-  if(res.typeSize!==expected.type||res.methodSize!==expected.method)res.warnings.push(`版の既定形ではなく、owner/token/range整合性が最も高い形（${res.typeSize} / ${res.methodSize} バイト）を採用しました。`);
+  if(res.typeSize!==expected.type||res.methodSize!==expected.method)res.warnings.push(`バージョンの既定形式ではなく、所有者・トークン・範囲の整合性が最も高い形式（${res.typeSize} / ${res.methodSize} バイト）を採用しました。`);
   return res;
 }
 
@@ -509,25 +509,25 @@ export async function bindMethodAddresses(meta, opts) {
         if(scannedEnd==null||nextEnd>scannedEnd)scannedEndByRegion.set(r,nextEnd);
       }
     });
-    if(!complete)return bindingFail(meta,budget,'scan-budget-exhausted','IL2CPP binding scanはbudget内に全候補を検証できなかったため、自動bindingしません。');
+    if(!complete)return bindingFail(meta,budget,'scan-budget-exhausted','IL2CPP の対応付け走査で上限内に全候補を検証できなかったため、自動での対応付けを見送りました。');
     candidates.sort((a,b)=>b.score-a.score||(a.addr<b.addr?-1:1));
     const best=candidates[0],second=candidates[1];
-    if(!best){meta.warnings.push('Codegen moduleを検証した後も、構造証明できるlegacy Method→address表は見つかりませんでした。');return{bound:0,candidate:null,modernTried:true,reason:'no-proven-legacy-table'};}
+    if(!best){meta.warnings.push('CodeGenModule の検証後も、構造的に裏付けられる旧形式のメソッド→アドレス表は見つかりませんでした。');return{bound:0,candidate:null,modernTried:true,reason:'no-proven-legacy-table'};}
     const margin=o.legacyAmbiguityMargin??0.08;
-    if(second&&best.score-second.score<margin){meta.warnings.push(`Legacy method pointer候補が曖昧です（上位差 ${Math.max(0,best.score-second.score).toFixed(3)}）。自動bindingしません。`);return{bound:0,candidate:null,modernTried:true,reason:'ambiguous-legacy-table',ambiguousCandidates:Math.min(candidates.length,2)};}
+    if(second&&best.score-second.score<margin){meta.warnings.push(`旧形式のメソッドポインタ候補が曖昧なため（上位差 ${Math.max(0,best.score-second.score).toFixed(3)}）、自動での対応付けを見送りました。`);return{bound:0,candidate:null,modernTried:true,reason:'ambiguous-legacy-table',ambiguousCandidates:Math.min(candidates.length,2)};}
     const needed=meta.methods.map((m)=>Number(m.index)).filter((x)=>x>=0&&x<best.count);
     const values=await pointerValues(context,best.table,best.count,needed);if(!values)return{bound:0,candidate:null,modernTried:true,reason:'legacy-table-unreadable'};
     const resolved=[];
     for(const method of meta.methods){const raw=values.get(Number(method.index));if(raw==null)continue;const address=inExec(raw);if(address!=null)resolved.push({method,address});}
     const minResolved=Math.min(8,meta.methods.length),coverage=resolved.length/Math.max(1,meta.methods.length);
-    if(resolved.length<minResolved||coverage<0.5){meta.warnings.push(`Legacy method pointer表の全体整合性が不足しています（${resolved.length}/${meta.methods.length}）。自動bindingしません。`);return{bound:0,candidate:null,modernTried:true,reason:'legacy-coverage-insufficient'};}
+    if(resolved.length<minResolved||coverage<0.5){meta.warnings.push(`旧形式のメソッドポインタ表の整合性が不足しているため（${resolved.length} / ${meta.methods.length}）、自動での対応付けを見送りました。`);return{bound:0,candidate:null,modernTried:true,reason:'legacy-coverage-insufficient'};}
     for(const {method,address} of resolved){method.address=address;method.binding='code-registration';method.bindingVerified=true;}
     const bound=resolved.length;
     meta.methodBinding={kind:'code-registration',bound,count:best.count,table:best.table,verified:true,evidence:['slot-coverage','registration-neighbors','executable-pointer-ratio','unique-candidate'],executableRatio:best.ratio,structurePairs:best.structurePairs,budget:budget.snapshot()};
     return{bound,candidate:best,modernTried:true,preferred:'verified-legacy'};
   }catch(error){
-    if(error?.code==='ABORT_ERR')return bindingFail(meta,budget,'cancelled','IL2CPP method bindingをキャンセルしました。');
-    if(error?.code==='IL2CPP_BINDING_BUDGET')return bindingFail(meta,budget,'binding-budget-exhausted','IL2CPP bindingは安全budgetを超えたため、自動bindingしません。');
+    if(error?.code==='ABORT_ERR')return bindingFail(meta,budget,'cancelled','IL2CPP メソッドの対応付けを中止しました。');
+    if(error?.code==='IL2CPP_BINDING_BUDGET')return bindingFail(meta,budget,'binding-budget-exhausted','IL2CPP の対応付け処理が安全上限を超えたため、自動での対応付けを見送りました。');
     throw error;
   }
 }
@@ -554,7 +554,7 @@ async function bindCodeGenModules(meta,ctx,o={}){
       if(scannedEnd==null||nextEnd>scannedEnd)scannedEndByRegion.set(r,nextEnd);
     }
   });
-  if(!complete)return{...bindingFail(meta,budget,'scan-budget-exhausted','CodeGenModule候補をbudget内に全走査できなかったため、自動bindingしません。'),blocked:true};
+  if(!complete)return{...bindingFail(meta,budget,'scan-budget-exhausted','CodeGenModule 候補を上限内に走査しきれなかったため、自動での対応付けを見送りました。'),blocked:true};
   const wanted=new Map(images.map((x)=>[x.name.toLowerCase(),x])),groups=new Map();
   const sortedImages=[...images].filter((img)=>img.typeCount>0).sort((a,b)=>a.typeStart-b.typeStart);
   let imageRangesDisjoint=true;
@@ -629,7 +629,7 @@ async function bindCodeGenModules(meta,ctx,o={}){
     if(second&&best.score-second.score<margin){ambiguous.push({image:image.name,reason:'candidate-margin',candidates:list.length,margin:best.score-second.score});continue;}
     selected.set(image.index,best);
   }
-  if(ambiguous.length){meta.warnings.push(`CodeGenModule候補が一意に証明できないimageがあります: ${ambiguous.map((x)=>x.image).join(', ')}`);}
+  if(ambiguous.length){meta.warnings.push(`CodeGenModule 候補を一意に特定できないイメージがあります: ${ambiguous.map((x)=>x.image).join(', ')}`);}
   if(!selected.size){
     if(ambiguous.length){meta.methodBinding={kind:'codegen-modules',bound:0,modules:0,verified:false,ambiguousModules:ambiguous,budget:budget.snapshot()};return{bound:0,candidate:null,modules:0,blocked:true,reason:'ambiguous-codegen-modules',ambiguousModules:ambiguous};}
     return{bound:0,candidate:null,modules:0};
