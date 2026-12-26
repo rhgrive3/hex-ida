@@ -486,3 +486,28 @@ test('T01-SP-6: partial failure / mid-flight edit keeps dirty state true after e
   assert.equal(saved[1].notes.names['4096'], 'v2');
   sp.dispose();
 });
+
+test('#10194 ERR-R2-001: refusing a dirty eviction tombstone cannot commit a shard delete', async () => {
+  const mock = createMockIndexedDB();
+  const db = new HexDbIdbBackend({ indexedDB:mock.factory, binaryKey:'quota-tombstone' });
+  await db.open();
+  try {
+    await db.put('func_table', 'victim', ENC.encode('checkpoint'));
+    await db.checkpoint();
+    await db.put('func_table', 'victim', ENC.encode('dirty'));
+    const key = db._recordKey('func_table', 'victim');
+    const before = await db.stats();
+    db._wal.appendDel = () => { throw new Error('tombstone refused'); };
+    mock.setFailWalPutCount(1);
+    await assert.rejects(db.put('func_table', 'new', ENC.encode('new')), /tombstone refused/);
+    assert.equal(DEC.decode(await db.get('func_table', 'victim')), 'dirty');
+    assert.equal(await db.get('func_table', 'new'), null);
+    assert.equal(mock.stores[IDB_STORE_SHARDS].has(key), true);
+    assert.equal((await db.stats()).walLsn, before.walLsn);
+    await db.close();
+    await db.open();
+    assert.equal(DEC.decode(await db.get('func_table', 'victim')), 'dirty');
+  } finally {
+    await db.close();
+  }
+});

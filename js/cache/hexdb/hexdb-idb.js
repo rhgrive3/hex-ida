@@ -461,13 +461,10 @@ export class HexDbIdbBackend {
     const toDelete = [];
     const evictedEntries = [];
     for (const [ck, entry] of this._lru) {
-      if (evicted >= count) break;
+      if (evictedEntries.length >= count) break;
       if (this._isProtectedEntry(ck, entry, protectedCompositeKeys)) continue;
       const keyByteLen = TEXT_ENCODER.encode(entry.key).byteLength;
-      this._deleteMemoryValue(entry.shard, entry.key, keyByteLen);
       const wasDirty = this._dirtyKeys.has(ck);
-      this._lru.delete(ck);
-      this._dirtyKeys.delete(ck);
       const canonicalId = this._recordKey(entry.shard, entry.key);
       toDelete.push(canonicalId);
       const legacyId = this._legacyRecordIds.get(ck);
@@ -475,23 +472,35 @@ export class HexDbIdbBackend {
         toDelete.push(legacyId);
       }
       evictedEntries.push({ ck, shard: entry.shard, key: entry.key, keyByteLen, wasDirty });
+    }
+    // #10194 ERR-R2-001 (tests/audit-track-01-data-loss.test.mjs):
+    // appendDel can reject a dirty victim. Stage every tombstone before
+    // deleting any durable shard, then publish the eviction in memory.
+    const walBefore = this._wal?.snapshotState();
+    try {
+      for (const item of evictedEntries) {
+        if (item.wasDirty && this._wal) this._wal.appendDel(item.shard, item.key);
+      }
+      if (toDelete.length > 0 && this._db) {
+        const tx = this._db.transaction(
+          this._walKeyRange ? [IDB_STORE_SHARDS, IDB_STORE_WAL] : [IDB_STORE_SHARDS], 'readwrite',
+        );
+        const store = tx.objectStore(IDB_STORE_SHARDS);
+        await this._writeIfWalCurrent(tx, () => {
+          for (const id of toDelete) store.delete(id);
+        });
+      }
+    } catch (err) {
+      this._wal?.restoreState(walBefore);
+      throw err;
+    }
+    for (const item of evictedEntries) {
+      this._deleteMemoryValue(item.shard, item.key, item.keyByteLen);
+      this._lru.delete(item.ck);
+      this._dirtyKeys.delete(item.ck);
       this._evictedCount += 1;
       this._degraded = true;
       evicted += 1;
-    }
-    if (toDelete.length > 0 && this._db) {
-      const tx = this._db.transaction(
-        this._walKeyRange ? [IDB_STORE_SHARDS, IDB_STORE_WAL] : [IDB_STORE_SHARDS], 'readwrite',
-      );
-      const store = tx.objectStore(IDB_STORE_SHARDS);
-      await this._writeIfWalCurrent(tx, () => {
-        for (const id of toDelete) store.delete(id);
-      });
-    }
-    for (const item of evictedEntries) {
-      if (item.wasDirty && this._wal) {
-        this._wal.appendDel(item.shard, item.key);
-      }
       this._legacyRecordIds.delete(item.ck);
       if (rollbackSnap) {
         const snapMap = rollbackSnap.shards.get(item.shard);
