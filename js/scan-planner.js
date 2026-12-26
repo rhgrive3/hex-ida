@@ -4,6 +4,8 @@
  */
 import './words.js';
 
+// Shared disassembly layout for the backend and legacy Pinpoint jobs.
+export const CHUNK_ROWS = 1024;
 export const DEFAULT_PARALLEL_THRESHOLD_BYTES = 16 * 1024 * 1024;
 export const PROGRAM_INDEX_BUDGET_BYTES = 96 * 1024 * 1024;
 export const MAX_EDGES = 8_000_000;

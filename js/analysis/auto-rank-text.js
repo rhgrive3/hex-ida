@@ -1,4 +1,5 @@
 // @ts-check
+import { recordWasmCall } from '../core/wasm-telemetry.js';
 import { requireAutoBatch } from '../core/wasm-auto-batch.js';
 
 // Dictionary records are (kind, column, attributes, UTF-16 length, units).
@@ -26,52 +27,89 @@ function decode(units, offset, size) {
   return text;
 }
 
-// Snapshot dictionary and text before borrowing the shared scratch block.
-// The native side returns sparse hits, never views into a previous call.
+// The selector-only path writes one mask per spelling, including misses.
+// Other modes keep the ordered sparse projection used for details and scores.
+export function selectorMaskBatch(dictionary, texts) {
+  const masks = new Uint32Array(texts.length);
+  scanBatches(dictionary, texts, 19, 0, [], masks);
+  return masks;
+}
+
 export function scanLexicon(dictionary, texts, mode, column = 0) {
   const out = [];
-  function batch(start, end) {
-    const count = end - start;
-    const bytes = 4 * 1024 * 1024;
-    const result = requireAutoBatch('auto_rank_text', 'hex_auto_rank_text', bytes, (scan, buffer, ptr) => {
-      const units = new Uint16Array(buffer, ptr, bytes / 2);
-      units.set(dictionary);
-      let at = dictionary.length;
+  scanBatches(dictionary, texts, mode, column, out, null);
+  return out;
+}
+
+/**
+ * @param {Uint16Array} dictionary
+ * @param {string[]} texts
+ */
+function scanBatches(dictionary, texts, mode, column, out, masks) {
+  if (!texts.length) return;
+  // Read host properties before borrowing scratch. The dictionary prefix
+  // remains intact across bounded native calls, including dense retries.
+  // REG-LEXICON-COLUMNS: an array with "coin" at index 0 can have an
+  // empty custom iterator. Preserve numeric row positions and read once.
+  const input = new Array(texts.length);
+  for (let i = 0; i < input.length; ++i) input[i] = texts[i];
+  const dict = ArrayBuffer.isView(dictionary) ? dictionary : Uint16Array.from(dictionary);
+  const dictLength = dict.length;
+  const bytes = 4 * 1024 * 1024;
+  const calls = requireAutoBatch('auto_rank_text', 'hex_auto_rank_text', bytes, (scan, buffer, ptr) => {
+    if ((mode === 19) !== !!masks) return null;
+    const units = new Uint16Array(buffer, ptr, bytes / 2);
+    units.set(dict);
+    const view = new DataView(buffer, ptr, bytes);
+    let windows = 0;
+    function batch(start, end) {
+      const count = end - start;
+      let at = dictLength;
       for (let i = start; i < end; ++i) {
-        const s = texts[i];
-        if (s.length > 65535) return null;
+        const s = input[i];
+        if (s.length >= units.length - at) return null;
         units[at++] = s.length;
         for (let j = 0; j < s.length; ++j) units[at++] = s.charCodeAt(j);
       }
-      const used = scan(ptr, bytes, dictionary.length, count, mode, column);
-      if (used === -2 && count > 1) return false;
+      const used = scan(ptr, bytes, dictLength, count, mode, column);
+      ++windows;
+      if (used === -2 && count > 1) {
+        const mid = start + Math.floor(count / 2);
+        return batch(start, mid) && batch(mid, end);
+      }
+      if (masks) {
+        if (used !== count) return null;
+        masks.set(new Uint32Array(buffer, ptr + bytes - count * 4, count), start);
+        return true;
+      }
       if (used < 0 || used * 48 > bytes) return null;
-      const view = new DataView(buffer, ptr, bytes);
       for (let i = 0; i < used; ++i) {
         const base = bytes - (i + 1) * 48;
-        const row = view.getUint32(base, true);
-        if (row >= count) return null;
+        const row = view.getUint32(base, true), flags = view.getUint32(base + 8, true);
+        // REG-LEXICON-COLUMNS: an older mode 2 returned zero flags even
+        // for "coin". Reject it before an empty mask can drop a class.
+        if (row >= count || (mode === 2 && !flags)) return null;
         out.push({ index:start + row, id:view.getUint32(base + 4, true),
-          flags:view.getUint32(base + 8, true), length:view.getUint32(base + 12, true),
+          flags, length:view.getUint32(base + 12, true),
           term:decode(units, view.getUint32(base + 16, true), view.getUint32(base + 20, true)),
           score:view.getFloat64(base + 24, true), diagFactor:view.getFloat64(base + 32, true),
           effectiveScore:view.getFloat64(base + 40, true) });
       }
       return true;
-    });
-    if (!result) {
-      // Output capacity depends on the number of hits. Divide dense batches
-      // without changing row order or falling back to a JS implementation.
-      const mid = (start + end) >>> 1;
-      batch(start, mid);
-      batch(mid, end);
     }
-  }
-  for (let first = 0; first < texts.length;) {
-    let end = first, chars = 0;
-    while (end < texts.length && end - first < 8192 && chars < 250000) chars += texts[end++].length;
-    batch(first, end);
-    first = end;
-  }
-  return out;
+    for (let first = 0; first < input.length;) {
+      let end = first, chars = 0;
+      while (end < input.length && end - first < 8192 && chars < 250000) {
+        const s = input[end++];
+        if (typeof s !== 'string' || s.length > 65535) return null;
+        chars += s.length;
+      }
+      if (!batch(first, end)) return null;
+      first = end;
+    }
+    return windows;
+  });
+  // The bridge counts the first call on release. Preserve per-window
+  // telemetry even though the dictionary and scratch are shared.
+  for (let i = 1; i < calls; ++i) recordWasmCall('auto_rank_text');
 }

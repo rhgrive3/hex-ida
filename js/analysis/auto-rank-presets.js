@@ -30,6 +30,9 @@ export function presetDictionary(rankChecks) {
 export function matchPresets(dictionary, texts, mode = 0) {
   const matches = new Map(GOALS.map(g => [g.id, new Map()]));
   for (const row of scanLexicon(dictionary, texts, mode)) {
+    // Class lookup masks are internal. Keep the public text result's
+    // reserved flags at zero, as before the mode 2 wire extension.
+    if (mode === 2) row.flags = 0;
     const output = mode === 11 ? {
       score:row.score, term:row.term, exact:!!row.length, role:presetRankLexicon.roles[row.flags]?.role || 'plain',
     } : row;
