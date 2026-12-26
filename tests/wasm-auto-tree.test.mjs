@@ -1708,3 +1708,90 @@ test('REG-TREE-QUEUE-METADATA: sibling pools reuse the keyed index without alloc
     assert.equal(copies, 2, 'the unindexed queue receives a native probe column');
   } finally { globalThis.BigUint64Array = Column; }
 });
+
+test('REG-TREE-REF-COVERAGE: unrelated xrefs never force a full method snapshot on a folder miss', () => {
+  const ref = { language: 'cpp', className: 'A', slotIndex: 2 };
+  const methodsByFn = new Map([[base, ref]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  methodsByFn._forEachAuto = visit => { visit(base); visit(base); };
+  const miss = base + 1n;
+  const input = { ...wasm, unifiedMetadata, virtualTree, functions: [miss],
+    xrefLinks: { byFunction: new Map([[miss, { tags: ['unrelated'] }]]) } };
+  const set = Map.prototype.set;
+  let copies = 0;
+  try {
+    Map.prototype.set = function (key, value) {
+      if (value === ref) ++copies;
+      return set.call(this, key, value);
+    };
+    const names = buildSemanticNames(input).byFunction;
+    assert.equal(names.get(base).slotIndex, 2);
+    assert.equal(names.get(miss).folderPath, null);
+    assert.equal(copies, 0);
+  } finally { Map.prototype.set = set; }
+});
+
+test('REG-TREE-REF-COVERAGE: omitted methods and later host visits retain folder lookup order', () => {
+  const next = base + 1n, other = base + 2n;
+  const methodsByFn = new Map([[base, { language: 'cpp', className: 'A' }]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  const calls = [];
+  let append;
+  methodsByFn._forEachAuto = visit => {
+    append = visit;
+    visit(base);
+    if (methodsByFn.has(next)) visit(next);
+  };
+  const original = virtualTree.functionToFolderId._lazyResolver;
+  virtualTree.functionToFolderId._lazyResolver = ref => {
+    calls.push('folder');
+    return ref.marker ?? original(ref);
+  };
+  // The unrelated slot makes two output rows for two methods even
+  // when the second method was omitted. Counts alone are insufficient.
+  const byFunction = new Map([[next, {}], [other, { slotIndex: 4 }]]);
+  byFunction.get = key => {
+    calls.push(key);
+    if (key === next && !methodsByFn.has(next)) append(next, 'cpp', 'A', null, false, 3, []);
+    return Map.prototype.get.call(byFunction, key);
+  };
+  const input = { ...wasm, unifiedMetadata, virtualTree, cxxRtti: { byFunction } };
+  assert.equal(buildSemanticNames(input).byFunction.get(next).folderPath, 'A');
+  assert.deepEqual(calls, [base, next, other, 'folder', 'folder']);
+  calls.length = 0;
+  methodsByFn.set(next, { marker: 'A' });
+  assert.equal(buildSemanticNames(input).byFunction.get(next).folderPath, 'A');
+  assert.deepEqual(calls, [base, next, other, 'folder', 'folder']);
+});
+
+test('REG-TREE-LIVE-METHODS: late replacements update unread slots and folders without adding queue keys', () => {
+  const next = base + 1n, fresh = base + 2n;
+  const methodsByFn = new Map([[base, { language: 'cpp', className: 'A' }],
+    [next, { language: 'cpp', className: 'B' }]]);
+  const unifiedMetadata = { methodsByFn };
+  const virtualTree = buildVirtualFolderTree({ ...wasm, unifiedMetadata });
+  let append;
+  methodsByFn._forEachAuto = visit => {
+    append = visit;
+    visit(base, 'cpp', 'A', null, false, 1, []);
+    visit(next, 'cpp', 'B', null, false, 2, []);
+  };
+  const byFunction = new Map([[base, {}]]);
+  byFunction.get = key => {
+    if (key === base) {
+      append(base, 'cpp', 'B', null, false, 6, []);
+      append(next, 'cpp', 'A', null, false, 7, []);
+      append(fresh, 'cpp', 'A', null, false, 8, []);
+    }
+  };
+  for (const xrefLinks of [undefined, { byFunction: new Map([[base + 3n, { tags: ['unrelated'] }]]) }]) {
+    const map = buildSemanticNames({ ...wasm, unifiedMetadata, virtualTree, cxxRtti: { byFunction }, xrefLinks }).byFunction;
+    assert.equal(map.get(next).slotIndex, 7);
+    assert.equal(map.get(base).slotIndex, 1, 'the current slot was read before the RTTI callback');
+    assert.equal(map.get(base).folderPath, 'B');
+    assert.equal(map.get(next).folderPath, 'A');
+    assert.deepEqual([...map.keys()], [base, next]);
+  }
+});

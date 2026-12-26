@@ -1130,11 +1130,18 @@ function semanticQueue(o, env, rmw, xrefs, callers, addresses, maxFunctions, rec
 // order and last-value wins. Ordinary maps keep live get() semantics.
 function methodSnapshot(unified, rtti, raw) {
   const addresses = [];
-  let backing = unified, refs = [], keys = [];
+  let backing = unified, refs = [], keys = [], collecting = true, unifiedKeys;
   if (unified._forEachAuto) {
     backing = null;
     unified._forEachAuto((va, language, className, _, isShared, slotIndex, sharedOwners) => {
       const ref = sharedOwners === undefined ? unified.get(va) : { language, className, isShared, slotIndex, sharedOwners };
+      // REG-TREE-LIVE-METHODS (tests/wasm-auto-tree.test.mjs). A
+      // retained visitor can replace slot 2 with 7 from rtti.get().
+      // Keep later reads live without appending to the initial queue.
+      if (!collecting && !backing) {
+        const initial = snapshot();
+        unifiedKeys ??= Array.from(initial.keys());
+      }
       // REG-TREE-QUEUE-METADATA. A callback can repeat one address
       // indefinitely. Beyond one native page keep only distinct keys.
       if (backing || keys.length === 458752) snapshot().set(va, ref);
@@ -1144,8 +1151,8 @@ function methodSnapshot(unified, rtti, raw) {
       }
     }, references);
   }
-  function snapshot() {
-    if (!backing) {
+  function snapshot(materialize = true) {
+    if (!backing && materialize) {
       backing = new Map();
       for (let i = 0; i < keys.length; ++i) backing.set(keys[i], refs[i]);
       // Drop the callback columns without truncating an aliased key list.
@@ -1154,8 +1161,10 @@ function methodSnapshot(unified, rtti, raw) {
     }
     return backing;
   }
-  let unifiedKeys = backing ? Array.from(backing.keys()) : keys;
+  collecting = false;
+  if (backing) unifiedKeys = Array.from(backing.keys());
   const rawKeys = Array.from(raw.keys()), rttiKeys = Array.from(rtti.keys());
+  unifiedKeys ??= keys;
   const source = rawKeys.concat(unifiedKeys, rttiKeys);
   const begin = rawKeys.length, end = begin + unifiedKeys.length;
   const n = source.length, words = 4 + 3 * n + addressSlots(n);
@@ -1180,22 +1189,22 @@ function methodSnapshot(unified, rtti, raw) {
       }
       return true;
     });
-    return { addresses, unifiedKeys, projected, snapshot, backing };
+    return { addresses, unifiedKeys, projected, snapshot };
   }
   if (!backing) unifiedKeys = Array.from(snapshot().keys());
   const original = unifiedKeys.length === end - begin ? source : rawKeys.concat(unifiedKeys, rttiKeys);
   addressJoin(original, null, null, addresses);
-  return { addresses, unifiedKeys, projected: null, snapshot, backing };
+  return { addresses, unifiedKeys, projected: null, snapshot };
 }
 
 function metadata(unified, rtti, raw, tags) {
   const tagIds = new Map(Array.from(tags, (name, i) => [name, i + 1]));
-  const { addresses, unifiedKeys, projected, snapshot, backing } = methodSnapshot(unified, rtti, raw);
+  const { addresses, unifiedKeys, projected, snapshot } = methodSnapshot(unified, rtti, raw);
   const rows = [], xrefs = [];
   // REG-TREE-QUEUE-METADATA. The dense CSR path consumes the rows
   // directly. Build a host index only for random access (host graph,
   // sibling pools, streamed queue or a mixed-key provider).
-  let index, mixed = false;
+  let index, mixed = false, missingRefs = 0;
   const records = {
     rows,
     probes(capacity) {
@@ -1237,7 +1246,9 @@ function metadata(unified, rtti, raw, tags) {
         if (!n) return autoWasmRequired('auto_tree.42', 'hex_auto_tree');
         break;
       }
-      const u = projected ? projected[base + n] : backing.get(va), r = rtti.get(va), c = x?.cxxClass;
+      const ref = projected?.[base + n], live = snapshot(false);
+      const u = live ? live.get(va) : ref, r = rtti.get(va), c = x?.cxxClass;
+      if (ref !== undefined) ++missingRefs;
       const p = 4 * n;
       header[2 * n] = fields(p + 1, u, u?.className) | (fields(p + 2, r, r?.primaryOwner) << 4) |
         (fields(p + 3, c, c?.primaryOwner) << 8) |
@@ -1256,7 +1267,9 @@ function metadata(unified, rtti, raw, tags) {
         const hit=data[j], i=hit&8191, va=addresses[base+i], p=4*i;
         if (i>=n) return null;
         if (typeof va !== 'bigint') mixed = true;
-        rows.push({ va, ref: projected?.[base + i],
+        const ref = projected?.[base + i];
+        if (ref !== undefined) --missingRefs;
+        rows.push({ va, ref,
           owner: names[p + ((hit >>> 24) & 3)], slot: slots[p + ((hit >>> 26) & 3)],
           flags: hit & 0xff0000, sharedOwners: lists[p + (hit >>> 28)],
         });
@@ -1266,7 +1279,10 @@ function metadata(unified, rtti, raw, tags) {
     });
     base += n;
   }
-  return { records, xrefs, unifiedKeys, projected: !!projected, partial: rows.length !== addresses.length, snapshot };
+  // REG-TREE-REF-COVERAGE (tests/wasm-auto-tree.test.mjs). Dropping
+  // unrelated xrefs leaves the method projection complete. Only a
+  // dropped method needs the original references for folder lookup.
+  return { records, xrefs, unifiedKeys, projected: !!projected, missingRefs, snapshot };
 }
 
 // The program index is columnar. Encode each node once and feed its edge
@@ -1657,7 +1673,7 @@ function semanticCards(rows, header, totals, markers, saves, empty, rules) {
 function semantic(o, env) {
   const { unified, rtti, folders, nodes, locality, strings, apis, hints, intervals, dict, view } = env;
   const { maxFunctions } = policy(o);
-  const { records, xrefs, unifiedKeys, projected, partial, snapshot } = metadata(unified, rtti, env.xrefs, dict.tags);
+  const { records, xrefs, unifiedKeys, projected, missingRefs, snapshot } = metadata(unified, rtti, env.xrefs, dict.tags);
   const rmw = readRmw(o, intervals);
   const callers = callerOwners(o.callgraph, records);
   const pools = classPools(strings, records);
@@ -1684,8 +1700,11 @@ function semantic(o, env) {
     const row = records.rows[id - 1];
     return row.va === va ? row : undefined;
   }
-  const lookup = projected && read === readAutoFolders ? (i, va) =>
-    recordAt(i, va)?.ref ?? (partial ? snapshot().get(va) : undefined) : null;
+  const lookup = projected && read === readAutoFolders ? (i, va) => {
+    const live = snapshot(false);
+    if (live) return live.get(va);
+    return recordAt(i, va)?.ref ?? (missingRefs ? snapshot().get(va) : undefined);
+  } : null;
   let folderIds;
   if (lookup) folderIds = read.call(folders, all, references, unified, null, lookup);
   else if (read != null) folderIds = Reflect.apply(read, folders, [all, references, unified, snapshot()]);
