@@ -17,7 +17,7 @@ import { isPhone, openFunctionMenu, openTitleMenu, titleItem } from './phone-she
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BINARY = path.join(ROOT, 'benchmarks/public/codefuse-arm64/inputs/a4e4c352d4e684f01b41d1a21a4e83cbc9a24cc57165494df95babd438ee4641.bin');
 const VIEWPORTS = [
-  ['phone-small', 375, 667], ['phone', 393, 852], ['phone-landscape', 844, 390],
+  ['phone-en', 320, 568], ['phone-small', 375, 667], ['phone', 393, 852], ['phone-landscape', 844, 390],
   ['ipad-mini', 744, 1133], ['ipad-mini-landscape', 1133, 744], ['ipad', 1024, 1366], ['desktop', 1440, 900],
 ];
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.css':'text/css; charset=utf-8', '.wasm':'application/wasm', '.json':'application/json; charset=utf-8' };
@@ -52,13 +52,72 @@ for (const [engine, browser] of engines) {
 try {
   for (const [vpName, width, height] of VIEWPORTS) {
     const name = `${engine}/${vpName}`;
-    const page = await browser.newPage({ viewport: { width, height }, hasTouch: width < 1200 });
+    const page = await browser.newPage({ viewport: { width, height }, hasTouch: width < 1200, locale: vpName.endsWith('-en') ? 'en-US' : undefined });
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 15000 });
     await page.setInputFiles('#file-input', BINARY);
     await page.waitForFunction(() => (window.__app?.symbols?.functionCount || 0) > 0, null, { timeout: 60000 });
+    if (vpName === 'phone-en') {
+      const warning = page.locator('#integrity-banner');
+      await page.waitForFunction(() => !window.__app.store.get('fileLoading'));
+      await page.evaluate(() => {
+        window.__app.viewer.select(0, false);
+        window.__app._renderIntegrityBanner({ warnings: [
+          'code signature structure is partial; validity remains unknown',
+          'chained-fixups: segment 2 chained page coverage exceeded the shared metadata budget',
+        ] });
+      });
+      const summary = warning.locator('summary');
+      check(`${name}: REG-DEVICE-WARNING: both limits fit without ellipsis`, await summary.evaluate(n =>
+        n.innerText.includes('Signature unverified') && n.innerText.includes('Partial fixups') && n.scrollWidth <= n.clientWidth + 1));
+      await summary.press('Enter');
+      const detail = warning.locator('.integrity-banner-detail');
+      check(`${name}: Enter opens diagnostics with an instruction selected`,
+        await detail.isVisible() && /partial.*chained-fixups/s.test(await detail.innerText()));
+      check(`${name}: budget exhaustion identifies an analysis limit`, /analysis limit/i.test(await detail.innerText()));
+      await summary.press('Space');
+      check(`${name}: Space collapses diagnostics`, await detail.isHidden());
+      const unsupported = 'chained-fixups: segment 2 uses unsupported pointer format 8';
+      for (const extra of [
+        [unsupported],
+        ['segment 2 uses unsupported pointer format 8'],
+        ['chained-fixups: chained import table is incomplete; binding-site coverage cannot be complete',
+          'chained-fixups: segment 2 chained page coverage exceeded the shared metadata budget'],
+      ]) {
+        await page.evaluate(items => window.__app._renderIntegrityBanner({ warnings: [
+          'code signature structure is partial; validity remains unknown', ...items,
+        ] }), extra);
+        check(`${name}: REG-DEVICE-WARNING: visible categories for ${extra[0]}`, await summary.evaluate((n, imports) =>
+          n.innerText.includes('Signature unverified') && n.innerText.includes('Partial fixups')
+          && (!imports || n.innerText.includes('Partial imports')) && n.scrollWidth <= n.clientWidth + 1
+          && n.scrollHeight <= n.clientHeight + 1 && n.offsetHeight <= 46, extra.length === 2));
+        await summary.press('Enter');
+        check(`${name}: cause remains available`, (await detail.innerText()).includes(extra.length === 1 ? extra[0] : 'Analysis limit'));
+      }
+      // A focused scrolling region must keep Space even when a function is selected.
+      const codeRoute = await page.evaluate(() => {
+        const app = window.__app;
+        const fn = app.symbols.functionList(app.codeRegion(), 50)[0];
+        const route = '/code/' + fn.addr;
+        window.__hexUi.router.navigate(route);
+        app._renderIntegrityBanner({ warnings: Array.from({ length: 30 },
+          (_, i) => 'Diagnostic ' + i + ': warning with a deliberately long explanation') });
+        return route;
+      });
+      await summary.press('Enter');
+      await detail.focus();
+      check(`${name}: expanded diagnostics have keyboard focus and overflow`, await detail.evaluate(el =>
+        el === document.activeElement && el.scrollTop === 0 && el.scrollHeight > el.clientHeight && el.clientHeight > 0));
+      await page.keyboard.press('Space');
+      await page.waitForFunction(route => window.__hexUi.router.current.fullPath !== route
+        || document.querySelector('.integrity-banner-detail').scrollTop > 0, codeRoute, { timeout: 3000 });
+      check(`${name}: REG-DEVICE-WARNING: Space scrolls diagnostics without switching to pseudocode`,
+        await detail.evaluate((el, route) => el.scrollTop > 0 && window.__hexUi.router.current.fullPath === route, codeRoute));
+      await warning.locator('.integrity-banner-close').click();
+    }
+
     const fn = await page.evaluate(() => { const a = window.__app; const l = a.symbols.functionList(a.codeRegion(), 5000); return l[Math.floor(l.length / 2)].addr.toString(); });
     await page.evaluate((a) => window.__hexUi.router.navigate('/function/' + a + '/pseudocode'), fn);
     await page.waitForSelector('.ui-pseudocode-line:not(.prelude)', { timeout: 30000 });

@@ -885,7 +885,10 @@ export class App {
       if (!this.store.get('currentRegion')) return;
       e.preventDefault(); showJump(this); return;
     }
-    if (target?.closest?.('button, a, [role="button"], [role="tab"]')) return;
+    // REG-DEVICE-WARNING (tests/ui/pseudocode-layout.browser.mjs): with
+    // an instruction selected, Enter and Space belong to the disclosure
+    // and paging keys must scroll its diagnostics instead of the listing.
+    if (target?.closest?.('button, a, [role="button"], [role="tab"], .integrity-banner-body')) return;
     if (!meta && !e.altKey && e.key === '?') { e.preventDefault(); showHelp(this); return; }
     if (!this.store.get('currentRegion')) return;
     // Viewer shortcuts must not consume native button activation or scroll
@@ -1112,7 +1115,7 @@ export class App {
         const text = String(item || '').trim();
         if (!text || seen.has(text)) continue;
         seen.add(text);
-        warnings.push(plainWarningText(text));
+        warnings.push(text);
       }
     }
     if (!info || (!truncated && warnings.length === 0)) {
@@ -1121,45 +1124,42 @@ export class App {
       return;
     }
     banner.textContent = '';
+    const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
+    const detail = [truncated && t('err.truncatedBannerDetail'), ...warnings.map(w => plainWarningText(w))].filter(Boolean).join(' / ');
     const doc = banner.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (doc && typeof doc.createElement === 'function') {
-      const body = doc.createElement('div');
-      body.className = 'integrity-banner-body';
-      const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-      const bannerDetail = truncated
-        ? (warnings.length ? `${t('err.truncatedBannerDetail')} (${warnings.slice(0, 2).join(' / ')})` : t('err.truncatedBannerDetail'))
-        : warnings.slice(0, 2).join(' / ');
-      const title = doc.createElement('strong');
-      title.textContent = bannerTitle;
-      const detail = doc.createElement('span');
-      detail.textContent = bannerDetail;
-      body.append(title, ' — ', detail);
-      // One line by default (it used to take ~100px on phones); tap to read all.
-      body.setAttribute('role', 'button');
-      body.tabIndex = 0;
-      body.setAttribute('aria-expanded', 'false');
-      const toggleExpanded = () => {
-        const expanded = !banner.classList.contains('expanded');
-        banner.classList.toggle('expanded', expanded);
-        body.setAttribute('aria-expanded', String(expanded));
-      };
-      body.addEventListener('click', toggleExpanded);
-      body.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault?.(); toggleExpanded(); }
-      });
+      // REG-DEVICE-WARNING (tests/ui/design-refresh.browser.mjs): the
+      // bainary-test signature swallowed the fixup warning at 320px.
+      // Keep the limits visible and every diagnostic available on demand.
+      const disclosure = doc.createElement('details');
+      disclosure.className = 'integrity-banner-body';
+      const summary = doc.createElement('summary');
+      const labels = [];
+      if (truncated) labels.push(pick('破損または不完全なファイル', 'Damaged or truncated file'));
+      let others = 0;
+      for (const warning of warnings) {
+        const label = plainWarningText(warning, true);
+        if (!label) others++;
+        else if (!labels.includes(label)) labels.push(label);
+      }
+      if (labels.length) {
+        summary.className = 'integrity-limits';
+        summary.textContent = labels.join(' · ') + (others ? ` +${others}` : '');
+      } else summary.textContent = warnings.length === 1 ? detail : `${bannerTitle} (${warnings.length})`;
+      const explanation = doc.createElement('div');
+      explanation.className = 'integrity-banner-detail';
+      explanation.tabIndex = 0;
+      explanation.textContent = `${bannerTitle} — ${detail}`;
+      disclosure.append(summary, explanation);
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
       closeBtn.className = 'integrity-banner-close';
       closeBtn.setAttribute('aria-label', pick('閉じる', 'Dismiss'));
       closeBtn.textContent = '×';
       closeBtn.addEventListener('click', () => { banner.hidden = true; });
-      banner.append(body, closeBtn);
+      banner.append(disclosure, closeBtn);
     } else {
-      const bannerTitle = truncated ? t('err.truncatedBannerTitle') : t('err.warningBannerTitle');
-      const bannerDetail = truncated
-        ? (warnings.length ? `${t('err.truncatedBannerDetail')} (${warnings.slice(0, 2).join(' / ')})` : t('err.truncatedBannerDetail'))
-        : warnings.slice(0, 2).join(' / ');
-      banner.textContent = `${bannerTitle} — ${bannerDetail}`;
+      banner.textContent = `${bannerTitle} — ${detail}`;
     }
     banner.hidden = false;
   }
@@ -5069,18 +5069,25 @@ function translateKnownWarning(message) {
   return m;
 }
 
-function plainWarningText(message) {
+function plainWarningText(message, summary = false) {
   const m = String(message || '');
   const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
+  if (sig && summary) return pick('署名は未確認', 'Signature unverified');
   if (sig) return pick(`コード署名は一部のみ読み取れました（${sig[1]}）。署名の正当性は未確認ですが、解析は続行できます。`, m);
   if (/^chained-fixups: chained import table is incomplete/.test(m)) {
+    if (summary) return pick('外部関数名は一部のみ', 'Partial imports');
     return pick('外部関数の解決テーブル（chained-fixups）が一部欠落しています。一部の外部関数名が正しく表示されない場合がありますが、解析は続行できます。', m);
   }
-  // The file is intact here; only the reader's own size limit was reached.
-  if (/^chained-fixups: .*shared metadata budget/.test(m)) {
-    return pick('ファイルサイズが大きいため、データ内のポインタ一覧（chained-fixups）は途中まで取得しています。解析は続行できます。',
-      'This file is large, so the list of pointers in its data stops partway (chained-fixups)');
+  // REG-DEVICE-WARNING: macho-dyld marks binding-site coverage incomplete
+  // for every chained-fixups failure, including unsupported pointer formats.
+  if (/^chained-fixups: /.test(m) || /^segment \d+ uses unsupported pointer format \d+$/.test(m)) {
+    if (summary) return pick('ポインタ補正は一部のみ', 'Partial fixups');
+    if (/shared metadata budget/.test(m)) {
+      return pick('解析上限に達したため、データ内のポインタ一覧（chained-fixups）は一部のみ取得しました。',
+        'Analysis limit reached while reading chained-fixups. Some pointers were not processed.');
+    }
   }
+  if (summary) return '';
   return translateKnownWarning(m);
 }
 

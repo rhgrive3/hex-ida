@@ -460,6 +460,37 @@ if (!pw) {
         } finally { await warning.locator('button').click(); }
       });
 
+      if (name === 'phone') await check('REG-DEVICE-WARNING: partial signature and fixups keep a compact, expandable warning', async () => {
+        await page.setViewportSize({ width: 320, height: 568 });
+        const warning = page.locator('#integrity-banner');
+        const summary = warning.locator('summary');
+        try {
+          await page.evaluate(() => window.__app._renderIntegrityBanner({ warnings: [
+            'code signature structure is partial; validity remains unknown',
+            'chained-fixups: segment 2 chained page coverage exceeded the shared metadata budget',
+            'additional warning',
+          ] }));
+          assert.match(await summary.innerText(), /署名は未確認.*一部のみ.*\+1/);
+          assert.ok(await warning.evaluate(n => n.offsetHeight <= 46));
+          assert.ok(await summary.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+          await summary.press('Enter');
+          const detail = warning.locator('.integrity-banner-detail');
+          assert.match(await detail.innerText(), /partial.*chained-fixups.*additional warning/s);
+          assert.ok(await detail.evaluate(n => n.clientHeight > 0 && n.clientHeight <= innerHeight * 0.31 && n.scrollWidth <= n.clientWidth + 1));
+          await summary.press('Space');
+          assert.ok(await detail.isHidden());
+          await summary.click();
+          await page.evaluate(() => window.__app._renderIntegrityBanner({ truncated: true }));
+          assert.match(await summary.innerText(), /不完全/);
+          assert.ok(await detail.isHidden());
+          await warning.locator('.integrity-banner-close').click();
+          assert.ok(await warning.isHidden());
+        } finally {
+          await page.evaluate(() => window.__app._renderIntegrityBanner(null));
+          await page.setViewportSize({ width, height });
+        }
+      });
+
       await check(`${name}: REG-UI-10172-PATCH: a change has a single preview`, async () => {
         await page.evaluate(async fn => {
           const { showPatchEditor } = await import('/js/tools.js');

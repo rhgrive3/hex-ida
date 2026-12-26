@@ -8295,6 +8295,8 @@ export function installProductUI(app, { beforeStart } = {}) {
       /^(BUTTON|A|SUMMARY)$/.test(tag)
       || (target.closest?.('button, a, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="listbox"]')
         && !target.closest?.('.ui-pseudocode-line'))
+      // REG-DEVICE-WARNING: Space scrolls focused diagnostics, even on a code route.
+      || target.closest?.('.integrity-banner-body')
       || target.closest?.('.tok-fn-link, .tok-addr-link')
     ));
     if (key === 'y' && !event.shiftKey && target?.closest?.('.tok-fn-link, .tok-addr-link, [data-entity-kind]') && app?.v6) {
