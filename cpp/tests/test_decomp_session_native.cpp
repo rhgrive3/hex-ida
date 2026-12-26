@@ -69,6 +69,35 @@ static void test_session_callee_code() {
   const uint32_t h[] = {0x8b020000u, 0xd65f03c0u};
   hex::Arena out, scratch;
   scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  // The optional proof must not crowd out a two-instruction function.
+  // In the leaf case even an unrelated map used to cost 32 KiB.
+  auto shared = [&](const uint32_t* code, size_t capacity, unsigned count) {
+    hex::decompiler::DecompSession s{};
+    out.init_fixed(emit_buf, capacity);
+    s.emit = s.scratch = &out;
+    s.emit_flags = HEX_EMIT_FLAG_RECOMPILE_C;
+    s.callee_code.count = count;
+    s.callee_code.regions[0] = {0x1400u, g, 2u};
+    const auto st = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        s, code, 2u, 0x1000u, "f", 1u);
+    assert(st == HEX_OK || (st == HEX_ERR_OOM && !out.used()));
+    return st;
+  };
+  assert(shared(g, 458752u, 0u) == HEX_OK);
+  const auto used = out.used();
+  assert(shared(g, 458752u, 1u) == HEX_OK && out.used() == used);
+  // BL 0x1400; RET. Find the smallest working shared arena for this
+  // build. The callee table cannot remain allocated during the retry.
+  const uint32_t direct[] = {0x94000100u, 0xd65f03c0u};
+  size_t lo = 0, hi = sizeof(emit_buf);
+  while (hi - lo > 1u) {
+    const auto mid = lo + (hi - lo) / 2u;
+    if (shared(direct, mid, 0u) == HEX_OK) hi = mid;
+    else lo = mid;
+  }
+  assert(shared(direct, hi, 0u) == HEX_OK);
+  assert(shared(direct, hi, 1u) == HEX_OK);
+
   for (int i = 0; i < 3; ++i) {
     hex::decompiler::DecompSession s{};
     s.emit = &out;

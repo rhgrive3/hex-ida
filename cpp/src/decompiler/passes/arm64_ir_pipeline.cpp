@@ -511,23 +511,26 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   {
     const size_t attempt_mark = emit_arena.used();
     hex::ArenaScope scratch_scope(*scratch_arena);
+    // Reclaim even the target list if the caller is a leaf, analysis
+    // cannot run, or we have to retry without the optional evidence.
+    const size_t scratch_mark = scratch_arena->used();
     if (callee_code && callee_code->count) {
       constexpr uint32_t kMaxTargets = 1024u;
-      auto* targets = scratch_arena->alloc<uint64_t>(kMaxTargets);
-      auto* reads = scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(kMaxTargets);
-      if (targets && reads) {
-        const uint32_t n = hex::decompiler::ir::collect_arm64_direct_targets(
-            words, word_count, base_addr, targets, kMaxTargets);
-        if (hex::decompiler::ir::analyze_arm64_callee_reads(
-                *scratch_arena, callee_code->regions, callee_code->count, targets, n, reads,
-                nullptr, 0u, nullptr) == HEX_OK) {
-          v2_in.callee_reads = reads;
-          v2_in.callee_reads_count = n;
-        }
+      const auto cap = word_count < kMaxTargets ? word_count : kMaxTargets;
+      auto* targets = scratch_arena->alloc<uint64_t>(cap);
+      const auto n = targets ? hex::decompiler::ir::collect_arm64_direct_targets(
+          words, word_count, base_addr, targets, cap) : 0u;
+      auto* reads = n ? scratch_arena->alloc<hex::decompiler::ir::Arm64CalleeReads>(n) : nullptr;
+      if (reads && hex::decompiler::ir::analyze_arm64_callee_reads(
+              *scratch_arena, callee_code->regions, callee_code->count, targets, n, reads,
+              nullptr, 0u, nullptr) == HEX_OK) {
+        v2_in.callee_reads = reads;
+        v2_in.callee_reads_count = n;
+      } else {
+        scratch_arena->restore(scratch_mark);
       }
     }
     // REG-CALLEE-READS-RETRY-SCRATCH: the retry must not need room for both graphs.
-    const size_t scratch_mark = scratch_arena->used();
     const hex::decompiler::WorkBudget budget_before = session_budget ? *session_budget : hex::decompiler::WorkBudget{};
     v2_st = hex::decompiler::ir::decompile_arm64_ir_v2(
         emit_arena, *scratch_arena, v2_in, &v2_res);
@@ -535,7 +538,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
     // register-bank bridges) forward every register and start from a call that
     // is still marked unknown. They do not need the proof, so a function they
     // accept must not be lost by supplying it.
-    if (v2_st == HEX_ERR_UNSUPPORTED && v2_in.callee_reads) {
+    if ((v2_st == HEX_ERR_UNSUPPORTED || v2_st == HEX_ERR_OOM) && v2_in.callee_reads) {
       emit_arena.restore(attempt_mark);
       scratch_arena->restore(scratch_mark);
       if (session_budget) *session_budget = budget_before;
