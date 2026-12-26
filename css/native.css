@@ -1072,3 +1072,10 @@ html.ai-docked .nt-ins-facts { display: none; }
 .nt-wrapped-lines > span { display: block; padding-left: 12ch; text-indent: -12ch; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 743.98px) { .nt-wrapped-lines > span { padding-left: 3ch; text-indent: -3ch; } }
 .nt-wrapped-lines > span + span { margin-top: 4px; }
+
+/* 解析: a plain menu. The function's name sits on the group it applies to, and each row says one short line. */
+.sheet.nt-tools .list > li.grp:has(.nt-tools-name) { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.nt-tools-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--nt-label); }
+.product-ui-ready .sheet.nt-tools .sheet-body .list li.tappable { font-weight: 400; }
+/* The title is centred on the sheet, not on the space 閉じる leaves. */
+@media (max-width: 743.98px) { .sheet .sheet-head { position: relative; } .sheet .sheet-head .sheet-title { position: absolute; left: 80px; right: 80px; padding: 0; } .sheet .sheet-head .sheet-done { margin-left: auto; } }

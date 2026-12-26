@@ -557,7 +557,7 @@ if (!pw) {
           await page.evaluate(async () => (await import('/js/tools.js')).showTools(window.__app));
           const sheet = page.locator('.sheet:not(.parked)');
           try {
-            const label = sheet.locator('.bigval');
+            const label = sheet.locator('.nt-tools-name');
             assert.equal(await label.innerText(), 'getIgnorePaths');
             assert.equal(await label.getAttribute('title'), raw);
           } finally { await sheet.locator('.sheet-done').click(); }
@@ -1041,6 +1041,27 @@ if (!pw) {
         } finally {
           await page.evaluate(() => { const a = window.__app; a.getBinaryDiff = a.savedDiff; delete a.savedDiff; });
         }
+      });
+
+      await check(`${name}: REG-UI-TOOLS-MENU: 解析 names its function on the group, and every row says one short line`, async () => {
+        const got = await page.evaluate(async () => {
+          const [{ showTools }, ui] = await Promise.all([import('/js/tools.js'), import('/js/ui.js')]);
+          showTools(window.__app);
+          await new Promise((done) => setTimeout(done, 500));
+          const sheet = document.querySelector('.sheet.nt-tools');
+          const title = sheet.querySelector('.sheet-title');
+          const range = document.createRange(); range.selectNodeContents(title);
+          const t = range.getBoundingClientRect(), s = sheet.getBoundingClientRect();
+          const out = {
+            loose: sheet.querySelectorAll('.sheet-body > .block').length,
+            wrapped: [...sheet.querySelectorAll('.sub')].filter((e) => e.getBoundingClientRect().height > 1.9 * parseFloat(getComputedStyle(e).fontSize)).map((e) => e.textContent),
+            centred: innerWidth > 743 || Math.abs((t.left + t.right) - (s.left + s.right)) < 4,
+          };
+          ui.closeAllSheets();
+          await new Promise((done) => setTimeout(done, 400));
+          return out;
+        });
+        assert.deepEqual(got, { loose: 0, wrapped: [], centred: true });
       });
 
       await check(`${name}: REG-WORDING-LEARN-LINES: sentence-long register lines wrap instead of scrolling sideways`, async () => {

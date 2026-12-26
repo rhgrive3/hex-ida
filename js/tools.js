@@ -1,7 +1,6 @@
 import { prettyName } from './rtti.js';
 import { installFunctionAnalysisPresentation } from './ui/function-analysis-presentation.js';
 import { Sheet, el, button, list, groupRow, tapRow, toast, noteBox } from './ui.js';
-import { addrHex } from './format.js';
 import { isMangled, readableName } from './rtti.js';
 import { pick } from './i18n.js';
 
@@ -164,17 +163,8 @@ const base = {
 export function showTools(app) {
   install(app);
   const sheet = new Sheet(pick('解析', 'Analysis Tools'));
-  sheet.root.classList.add('sheet-inspector');
+  sheet.root.classList.add('sheet-inspector', 'nt-tools');
   const address = currentFunctionAddr(app);
-  if (address != null) {
-    const head = el('div', 'block');
-    const symbol = labelFor(app, BigInt(address));
-    const title = el('div', 'bigval mono', prettyName(symbol));
-    if (title.textContent !== symbol) title.title = symbol;
-    head.append(title);
-    head.append(el('div', 'hint', addrHex(address)));
-    sheet.body.append(head);
-  }
 
   const rowIn = (container) => (label, sub, action) => container.append(tapRow(label, {
     sub, right:'›',
@@ -186,31 +176,39 @@ export function showTools(app) {
   };
 
   const perFunction = list();
-  perFunction.append(groupRow(pick('表示中の関数', 'Current function')));
+  const functionGroup = groupRow(pick('表示中の関数', 'Current function'));
+  if (address != null) {
+    // The name belongs to the rows it applies to, not to a block of its own above them.
+    const symbol = labelFor(app, BigInt(address));
+    const name = el('span', 'nt-tools-name mono', prettyName(symbol));
+    if (name.textContent !== symbol) name.title = symbol;
+    functionGroup.append(' ', name);
+  }
+  perFunction.append(functionGroup);
   const functionRow = rowIn(perFunction);
-  functionRow(pick('引数・戻り値・変数の型', 'Types & variables'), pick('命令上の使用パターンから推定した型を一覧表示します。', 'Types worked out from how values are used.'), withFn((a) => showTypes(app, a)));
-  functionRow(pick('構造体を推定', 'Recover struct layout'), pick('[x0, #0x20] のようなオフセット参照から構造体のレイアウトを推定します。', 'Rebuild fields from accesses such as [x0, #0x20].'), withFn((a) => showStructRecover(app, a)));
-  functionRow(pick('デバッガ（ステップ実行）', 'Step through (debugger)'), pick('ブラウザ上で命令を実行し、レジスタとメモリの変化を確認します。', 'Run it in the browser and watch registers and memory.'), withFn((a) => base.showDebugger(app, a)));
+  functionRow(pick('引数・戻り値・変数の型', 'Types & variables'), pick('使い方から推定した型の一覧', 'Types worked out from how values are used.'), withFn((a) => showTypes(app, a)));
+  functionRow(pick('構造体を推定', 'Recover struct layout'), pick('メモリの読み書きから中身を推定', 'Rebuild fields from accesses such as [x0, #0x20].'), withFn((a) => showStructRecover(app, a)));
+  functionRow(pick('デバッガ（ステップ実行）', 'Step through (debugger)'), pick('1 命令ずつ実行して変化を確認', 'Run it in the browser and watch registers and memory.'), withFn((a) => base.showDebugger(app, a)));
   sheet.body.append(perFunction);
 
   const whole = list();
   whole.append(groupRow(pick('ファイル全体', 'Whole binary')));
   const wholeRow = rowIn(whole);
-  wholeRow(pick('文字列を機能ごとに見る', 'Strings by feature'), pick('文字列を通信・保存などの機能ごとに分類します。解析の手がかりとして利用できます。', 'Strings grouped by feature, as starting clues.'), () => app.openFeatures());
-  wholeRow(pick('インポートとライブラリ', 'Imports & libraries'), pick('インポート関数と依存ライブラリの一覧です。', 'Functions and libraries the binary imports.'), () => base.showLinkage(app));
-  wholeRow(pick('グローバル変数', 'Global variables'), pick('複数の関数から参照される共有データ領域です。', 'Shared data used by many functions.'), () => base.showGlobals(app));
-  wholeRow(pick('C++ のクラス（RTTI / vtable）', 'C++ classes (RTTI / vtable)'), pick('バイナリ内の型情報（RTTI / vtable）からクラスを一覧表示します。', 'Classes recovered from leftover type information.'), () => base.showCxxClasses(app));
-  wholeRow(pick('Unity（IL2CPP）の名前を戻す', 'Restore Unity (IL2CPP) names'), pick('global-metadata.dat から C# のクラス名・メソッド名を復元します。', 'Recover C# names from global-metadata.dat.'), () => base.showIl2cpp(app));
+  wholeRow(pick('文字列を機能ごとに見る', 'Strings by feature'), pick('通信や保存などに分類', 'Strings grouped by feature, as starting clues.'), () => app.openFeatures());
+  wholeRow(pick('インポートとライブラリ', 'Imports & libraries'), pick('インポート関数と依存ライブラリ', 'Functions and libraries the binary imports.'), () => base.showLinkage(app));
+  wholeRow(pick('グローバル変数', 'Global variables'), pick('複数の関数が使う共有データ', 'Shared data used by many functions.'), () => base.showGlobals(app));
+  wholeRow(pick('C++ のクラス（RTTI / vtable）', 'C++ classes (RTTI / vtable)'), pick('残っている型情報からクラスを復元', 'Classes recovered from leftover type information.'), () => base.showCxxClasses(app));
+  wholeRow(pick('Unity（IL2CPP）の名前を戻す', 'Restore Unity (IL2CPP) names'), pick('global-metadata.dat から復元', 'Recover C# names from global-metadata.dat.'), () => base.showIl2cpp(app));
   sheet.body.append(whole);
 
   const work = list();
   work.append(groupRow(pick('書き換え・保存・自動化', 'Patch, saved work & automation')));
   const workRow = rowIn(work);
-  workRow(pick('パッチの一覧', 'Patches'), pick('パッチを適用した新しいバイナリファイルを保存します。', 'Review edits and save them as a new file.'), () => base.showPatches(app));
-  workRow(pick('保存した名前とメモ', 'Saved names & notes'), pick('保存した名前とメモの一覧表示、書き出し、読み込みを行います。', 'View, export and import your names and notes.'), () => base.showNotes(app));
-  workRow(pick('定義済み構造体', 'Custom structs'), pick('定義した型・構造体の一覧表示と C ヘッダ（.h）の書き出しを行います。', 'Your structs, and export as a C header.'), () => base.showStructs(app));
-  workRow(pick('スクリプト（自動化）', 'Scripting (automation)'), pick('反復作業を JavaScript で自動化します（IDAPython 相当の機能です）。', 'Repeat a task with JavaScript.'), () => base.showScript(app));
-  workRow(pick('プラグイン', 'Plugins'), pick('JavaScript 製のプラグインを読み込んで実行します。', 'Load and run extensions.'), () => base.showPlugins(app));
+  workRow(pick('パッチの一覧', 'Patches'), pick('変更の確認と新しいファイルへの保存', 'Review edits and save them as a new file.'), () => base.showPatches(app));
+  workRow(pick('保存した名前とメモ', 'Saved names & notes'), pick('一覧、書き出し、読み込み', 'View, export and import your names and notes.'), () => base.showNotes(app));
+  workRow(pick('定義済み構造体', 'Custom structs'), pick('一覧と C ヘッダ（.h）の書き出し', 'Your structs, and export as a C header.'), () => base.showStructs(app));
+  workRow(pick('スクリプト（自動化）', 'Scripting (automation)'), pick('JavaScript で反復作業を自動化', 'Repeat a task with JavaScript.'), () => base.showScript(app));
+  workRow(pick('プラグイン', 'Plugins'), pick('JavaScript の追加機能を実行', 'Load and run extensions.'), () => base.showPlugins(app));
   sheet.body.append(work);
 }
 
