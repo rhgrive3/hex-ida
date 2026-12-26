@@ -248,7 +248,7 @@ export function formatAnalysisStatus(completeness, classification = null) {
   if (key === 'complete') {
     if (clsKey === 'UNKNOWN') {
       badgeKey = 'unverified';
-      label = text('解析完了（役割は未分類）', 'Analysis complete (role unclassified)');
+      label = text('解析完了・コードの出所は不明です', 'Analysis complete. Code origin unknown.');
     } else {
       badgeKey = 'confirmed';
       label = text('確認済み', 'Confirmed');
@@ -256,7 +256,7 @@ export function formatAnalysisStatus(completeness, classification = null) {
   } else if (key === 'partial') {
     badgeKey = 'likely';
     label = clsKey === 'UNKNOWN'
-      ? text('一部のみ解析（役割は未分類）', 'Partially analyzed (role unclassified)')
+      ? text('一部を解析・コードの出所は不明です', 'Partial analysis. Code origin unknown.')
       : text('一部のみ確認（可能性が高い）', 'Partially verified (likely)');
   } else if (key === 'unsupported') {
     badgeKey = 'unverified';

@@ -6519,6 +6519,8 @@ function installAddressBar(app, router, addrbar, { onFunction = null } = {}) {
     search.setAttribute('aria-label', searchTitle);
     search.title = searchTitle;
     patchHere.textContent = text('書き換え', 'Patch');
+    patchHere.title = text('この行をその場で書き換える（A）', 'Patch this line in place (A)');
+    patchHere.setAttribute('aria-label', patchHere.title);
     syncPatchButtons();
     syncAddrbarOverflow();
   };
@@ -7446,6 +7448,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     input.setAttribute('aria-label', text('検索と移動', 'Search and navigate'));
     results.setAttribute('aria-label', text('クイックジャンプ候補', 'Instant jump results'));
     refreshHint(); // also sets the button label for the current input
+    if (!results.hidden) void refreshDropdown();
   };
   const destroy = () => {
     cancelPendingSubmit();

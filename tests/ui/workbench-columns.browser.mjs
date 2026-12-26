@@ -752,6 +752,19 @@ async function deviceOpen() {
       await list.locator('button').first().waitFor();
       assert.equal(await list.evaluate(n => n.scrollTop), 0);
     });
+
+    await check('REG-DEVICE-SEARCH-LANGUAGE: live labels and HP results use the selected language', async () => {
+      await page.evaluate(() => window.__app.setLanguage('en'));
+      assert.equal(await page.locator('.addrbar').getAttribute('aria-label'), 'Current location and actions');
+      assert.equal(await page.locator('#mode-switch').getAttribute('aria-label'), 'Display mode');
+      await page.locator('.ui-global-command').fill('HP');
+      const results = page.locator('#ui-command-results');
+      await results.getByText('Investigate HP / health', { exact: true }).waitFor();
+      await page.evaluate(() => window.__app.setLanguage('ja'));
+      await results.getByText('目的として調べる: HP・体力', { exact: true }).waitFor();
+      assert.equal(await page.locator('.addrbar').getAttribute('aria-label'), '現在位置と操作');
+      await page.keyboard.press('Escape');
+    });
   } finally { await close(); }
 }
 

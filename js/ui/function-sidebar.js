@@ -316,7 +316,11 @@ export function createFunctionSidebar({ app, text, query, labelOf, currentFuncti
       foot.replaceChildren();
       invalidate();
     },
-    refreshLanguage() { setLabels(); invalidate(); },
+    refreshLanguage() {
+      setLabels();
+      list?.root.setAttribute('aria-label', text('関数一覧', 'Functions'));
+      invalidate();
+    },
     destroy() {
       destroyed = true;
       clearTimeout(timer);

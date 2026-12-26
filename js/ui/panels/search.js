@@ -835,7 +835,7 @@ export function showSearch(app, opts = {}) {
       results.append(createGoalBridgeRow({
         kind: 'goal',
         category: 'goal',
-        badge: '目的',
+        badge: pick('目的', 'Goal'),
         name: goalMatch.actionLabel,
         label: goalMatch.actionLabel,
         goal: goalMatch.goal,
