@@ -2205,9 +2205,16 @@ test('REG-AUTO-FIELD native worker selects pair widths, signed offsets and per-s
   }
   worker.sandbox.Words.setWasmBridge({});
   await assert.rejects(call(true,10,0), /AUTO_WASM_REQUIRED/);
+  // C9-006: rejected input is independent of the worker engine and packet format.
+  for (const limit of [-1, -Infinity]) {
+    await assert.rejects(call(false,limit,0), /Invalid negative field access limit/);
+    await assert.rejects(call(true,limit,0), /Invalid negative field access limit/);
+    await assert.rejects(worker.call('fieldAccess', {regionId:1, offset:0n, autoWasm:true, fieldPacket:1, limit}),
+      /Invalid negative field access limit/);
+  }
   if (bridge.getEngineMode() === 'js') return;
   const before = bridge.getWasmCallCount('field_access_matches');
-  for (const [limit,width] of [[1,0],[2,8],[20,16],[20,4],[0,0],[1.5,0],[-1,0]]) {
+  for (const [limit,width] of [[1,0],[2,8],[20,16],[20,4],[0,0],[1.5,0],[undefined,0]]) {
     worker.sandbox.Words.setWasmBridge({});
     const manual = await call(false,limit,width);
     worker.sandbox.Words.setWasmBridge({ ...release, wasmScanArm64Values() { throw new Error('JS collector invoked'); } });
