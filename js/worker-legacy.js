@@ -3480,7 +3480,7 @@ function scanUtf16Block(bytes, { minLength = 4, maxLength = MAX_STRING_CHARS, li
   return out;
 }
 
-async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch, autoWasm = false }) {
+async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, epoch, autoWasm = false, pageStart, pageSize }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
   const minLen = Math.max(2, Number(min) || STRINGS_MIN);
@@ -3490,6 +3490,7 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
   const total = Math.min(regionBytes, Math.max(0, Number.isFinite(rawMaxBytes) ? rawMaxBytes : regionBytes));
   const bridge = globalThis.__HEX_ENGINE_BRIDGE__ || await Words.initWasmBridge?.();
   const native = Number.isSafeInteger(total) && await bridge?.wasmScanWorkerStrings?.({
+    pageStart, pageSize, partialInput:total < regionBytes,
     vmAddr:region.vmAddr, total:BigInt(total), blockSize:SCAN_BLOCK, min:minLen, cap, utf16,
     read:(off, size) => readRange(region.fileOffset + off, size),
     cancelled:() => cancelled(requestId, epoch),
@@ -3498,6 +3499,7 @@ async function scanStrings({ regionId, min, limit, maxBytes, utf16, requestId, e
   });
   if (native) return native.cancelled ? native : {
     results:native.results, cancelled:false, capped:native.capped,
+    ...(native.pageStart != null ? { pageStart:native.pageStart } : {}),
     truncationReason:native.capped ? 'result-limit' : total < regionBytes ? 'input-budget' : null,
     scannedBytes:native.scannedBytes, complete:native.scannedBytes >= regionBytes && !native.capped,
   };

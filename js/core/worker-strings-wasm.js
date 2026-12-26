@@ -49,15 +49,31 @@ function scanBlock(ex, input, flags, min, limit, previous) {
 
 export async function scanWorkerStrings(getEngine, {
   platform = false, vmAddr, total, blockSize, min, cap, utf16, read, cancelled, progress, yieldTask,
+  pageStart = null, pageSize = null, partialInput = false,
 }) {
   if (!Number.isSafeInteger(min) || min < 2 || min > 400 || !Number.isSafeInteger(cap) || cap < 1 || cap > 500000) return null;
   const flags = +platform | (utf16 === false ? 0 : utf16 === 'be' || utf16 === 'utf16be' || (platform && utf16 === 'utf-16be') ? 8
     : utf16 === 'le' || utf16 === 'utf16le' || (platform && utf16 === 'utf-16le') ? 4 : 12);
-  const rows = [], threshold = cap + Number(platform);
+  // REG-10194-PAGES (wasm-worker-strings): limiting UTF-8 before UTF-16
+  // arbitration changes earlier rows. Page only the final merged stream.
+  const paging = Number.isSafeInteger(pageStart) && pageStart >= 0 &&
+    Number.isSafeInteger(pageSize) && pageSize > 0 && min >= 4;
+  if (paging) {
+    cap = Math.min(cap, pageSize);
+    // Preserve block boundaries on replay, including a pending UTF-8 run.
+    if (partialInput) total -= total % BigInt(blockSize);
+  }
+  const rows = [], threshold = cap + Number(platform || paging);
+  let skip = paging ? pageStart : 0;
   const external = value => value > BigInt(Number.MAX_SAFE_INTEGER) ? value : Number(value);
-  const add = (offset, byteLength, text, extra) => rows.push({
-    addr: vmAddr + offset, offset: external(offset), text: escapeControls(text), byteLength, ...extra,
-  });
+  const add = (offset, byteLength, text, extra) => {
+    rows.push({ addr: vmAddr + offset, offset: external(offset), text: escapeControls(text), byteLength, ...extra });
+  };
+  const skipRow = () => {
+    if (!skip) return false;
+    --skip;
+    return true;
+  };
   let pos = 0n, pending = null, carry = new Uint8Array();
   const stopped = () => ({ results:rows.slice(0, cap), cancelled:true, capped:false, scannedBytes:external(pos), complete:false });
   while (pos < total && rows.length < threshold) {
@@ -71,7 +87,11 @@ export async function scanWorkerStrings(getEngine, {
     pos += BigInt(block.length);
     const ex = getEngine();
     if (!ex?.hex_worker_strings || isRetiredEngine(ex)) return null;
-    const result = scanBlock(ex, input, flags | (pos >= total ? 2 : 0), min, threshold - rows.length, pending);
+    // At min >= 4 even escaped two-byte matches need a separator.
+    // The native 500001 limit therefore covers a complete 1 MiB block.
+    const last = pos >= total && !(paging && partialInput);
+    const result = scanBlock(ex, input, flags | (last ? 2 : 0), min,
+      paging ? 500001 : threshold - rows.length, pending);
     if (!result) { recordFallback(domain + ':rejected'); return null; }
     const { spans, wide, end, start, saved, chars, dropped } = result;
     const run = (s, e, length) => {
@@ -89,16 +109,17 @@ export async function scanWorkerStrings(getEngine, {
     // decoding without sorting or copying the objects a second time.
     let j=0;
     const emitBefore = stop => {
-      while (j<spans.length && spans[j]<stop) {
-        emit(run(spans[j],spans[j+1],spans[j+2]));
+      while (rows.length<threshold && j<spans.length && spans[j]<stop) {
+        if (!skipRow()) emit(run(spans[j],spans[j+1],spans[j+2]));
         j+=3;
       }
     };
-    for (let i=0; i<wide.length; i+=2) {
+    for (let i=0; rows.length<threshold && i<wide.length; i+=2) {
       const s=wide[i], len=wide[i+1]>>>2, be=wide[i+1]&1;
       if (!len || s+len>end) throw new Error('invalid UTF-16 span');
       emitBefore(s);
-      add(base+BigInt(s), len, decoders[be].decode(input.subarray(s,s+len)), {encoding:encodings[be]});
+      if (rows.length >= threshold) break;
+      if (!skipRow()) add(base+BigInt(s), len, decoders[be].decode(input.subarray(s,s+len)), {encoding:encodings[be]});
     }
     emitBefore(end+1);
     pending = saved ? { ...run(start,end,saved), chars:Math.min(chars,min), truncated:!!dropped } : null;
@@ -108,8 +129,9 @@ export async function scanWorkerStrings(getEngine, {
     await yieldTask();
   }
   if (cancelled()) return stopped();
-  if (pending && pending.chars >= min) {
+  if (!(paging && partialInput) && pending && pending.chars >= min && !skipRow()) {
     add(pending.offset, pending.byteLength, utf8.decode(pending.prefix), pending.truncated ? {truncated:true} : {});
   }
-  return { results:rows.slice(0, cap), capped:rows.length >= threshold, cancelled:false, scannedBytes:external(pos) };
+  return { results:rows.slice(0, cap), capped:rows.length >= threshold, cancelled:false,
+    scannedBytes:external(pos), ...(paging ? { pageStart } : {}) };
 }

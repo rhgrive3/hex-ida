@@ -371,7 +371,7 @@ function isAutoDiscoveryComplete(app) {
   return false;
 }
 
-export function appendCompleteness(body, result, { onContinue = null, app = null } = {}) {
+export function appendCompleteness(body, result, { onContinue = null, app = null, previousCount = null } = {}) {
   if (result?.completeness?.complete) return null;
   const initialReasons = (result?.completeness?.reasons || []).map((r) => String(r || '').trim()).filter(Boolean);
   const discoveryDone = isAutoDiscoveryComplete(app);
@@ -393,13 +393,32 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
       ? pick('文字列の走査はここで一時停止しています。', 'String scanning is paused.')
       : pick('この画面では文字列の走査を再開できません。', 'String scanning cannot be resumed from this view.'))
     : '';
-  const lead = rawReasons.length
-    ? canonicalStatus
-    : pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.');
+  // REG-10194-PROGRESS (ux-review-53-56-57): a batch can advance inside
+  // one region, even if no new strings or findings were found.
+  const coverage = [];
+  if (canonicalStatus) coverage.push(canonicalStatus);
+  if (strings?.totalRegions > 0 && Number.isFinite(strings.scannedRegions) && Number.isFinite(strings.scannedBytes)) {
+    const regions = `${strings.scannedRegions} / ${strings.totalRegions}`;
+    const bytes = strings.scannedBytes.toLocaleString('en-US');
+    coverage.push(pick(`文字列の走査済み領域 ${regions}（${bytes} バイト）`, `String regions scanned ${regions} (${bytes} bytes).`));
+  }
+  if (previousCount != null && strings?.length >= previousCount) {
+    const added = (strings.length - previousCount).toLocaleString();
+    coverage.push(pick(`新たに見つかった文字列は ${added} 件です。`, `New strings found: ${added}.`));
+  }
+  if (!rawReasons.length && !coverage.length) coverage.push(pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.'));
+  const label = pick('続きを調べる', 'Continue scanning');
   const notice = statusNotice(rawReasons, {
-    lead,
-    actionLabel: pick('続きを調べる', 'Continue scanning'),
-    onAction: typeof onContinue === 'function' && canContinueStrings ? onContinue : null,
+    lead: coverage.join(' '),
+    actionLabel: label,
+    onAction: typeof onContinue === 'function' && canContinueStrings ? async () => {
+      const button = notice.querySelector('.ui-status-action');
+      if (button.disabled) return;
+      button.disabled = true;
+      button.textContent = pick('文字列を走査中…', 'Scanning strings…');
+      try { await onContinue(); }
+      finally { button.disabled = false; button.textContent = label; }
+    } : null,
   });
   body.append(notice);
   return notice;
@@ -557,7 +576,7 @@ function appendCandidateList(host, app, candidates, open, { showStructure = fals
   host.append(field, results);
 }
 
-export function showCandidates(app, goal) {
+export function showCandidates(app, goal, previousCount = null) {
   if (!goal) return null;
   app.lastGoal = goal;
   notifyMission();
@@ -579,13 +598,14 @@ export function showCandidates(app, goal) {
     const candidates = result.ranked?.candidates || [];
     const functionCandidates = candidates.filter((candidate) => navigableAddress(candidate?.addr) != null);
     const supportedCandidates = functionCandidates.filter((candidate) => !candidate.structuralOnly);
+    const stringCount = result.context?.strings?.length;
     appendCompleteness(host, result, {
-      app,
+      app, previousCount,
       onContinue: async () => {
         // #9993: a completed continuation must not reopen a stale/closed sheet.
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:false });
         } catch (error) {
           if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
           // #9993: retain the existing results and report a failed continuation.
@@ -594,7 +614,7 @@ export function showCandidates(app, goal) {
         }
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
-        showCandidates(app, goal);
+        showCandidates(app, goal, stringCount);
       },
     });
     appendLeadSampling(host, result);
@@ -718,7 +738,7 @@ export function showCandidates(app, goal) {
   return sheet;
 }
 
-export function showOverview(app, options = {}) {
+export function showOverview(app, options = {}, previousCount = null) {
   const { onReport, onPartialClose } = options;
   if (!app.store.get('fileInfo')) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return null; }
   const initialGen = app?.backend?.gen;
@@ -760,13 +780,14 @@ export function showOverview(app, options = {}) {
       onReport();
       return;
     }
+    const stringCount = result.context?.strings?.length;
     appendCompleteness(host, result, {
-      app,
+      app, previousCount,
       onContinue: async () => {
         // #9993: a completed continuation must not reopen a stale/closed sheet.
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         try {
-          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal, autoWasm:true });
         } catch (error) {
           if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
           // #9993: retain the existing results and report a failed continuation.
@@ -776,7 +797,7 @@ export function showOverview(app, options = {}) {
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         partialReport = null;
         sheet.destroy();
-        showOverview(app, options);
+        showOverview(app, options, stringCount);
       },
     });
     const report = result.report;

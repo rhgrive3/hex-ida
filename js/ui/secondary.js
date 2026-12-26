@@ -122,11 +122,13 @@ function renderSettings(app, router) {
     s.body.append(code.root);
 
     const about = card(pick('このアプリについて', 'About'));
-    about.body.append(listRow({
+    const version = listRow({
       title: 'Hex',
-      subtitle: pick('解析は端末内で行います（AI 質問時を除く）', 'Analysis stays on this device'),
+      subtitle: pick('端末内で解析します（AIへの質問を除く）', 'Analysis stays on this device except for AI questions'),
       meta: 'Capstone ' + (app.capstoneVersion || '5'),
-    }));
+    });
+    version.classList.add('ui-about-version');
+    about.body.append(version);
     const aboutActions = h('div', 'ui-actions');
     aboutActions.append(uiButton(pick('初回ガイドをもう一度表示', 'Show onboarding again'), {
       cls: 'ui-secondary-action',
