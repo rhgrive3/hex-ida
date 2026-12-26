@@ -237,6 +237,17 @@ void tokenize(Text s,Writer& out,bool subject_mode) {
     out.p[out.used++]=c=='_' || (subject_mode && c=='-') ? ' ' : c;
   }
 }
+void identifier(Text s,Writer& out) {
+  bool first=true;
+  for (U j=0;j<s.n && out.used<40;++j) {
+    const C c=s[j];
+    if (!lower(c) && !upper(c) && !digit(c)) { first=true; continue; }
+    if (!out.used && digit(c)) out.add(lit(u"Obj"));
+    out.p[out.used++]=first && lower(c) ? c-32 : c;
+    first=false;
+  }
+}
+
 bool transform(U* p, U words, U n, U mode, U limit) {
   const bool compact=mode>>31;
   mode&=0x7fffffff;
@@ -284,16 +295,8 @@ bool transform(U* p, U words, U n, U mode, U limit) {
     else if (mode==16) {
       if (at(s,0,lit(u"_Z")) || at(s,0,lit(u"__Z"))) out.add(lit(u"1"));
     }
-    else if (mode==17) {
-      bool first=true;
-      for (U j=0;j<len && out.used<40;++j) {
-        const C c=s[j];
-        if (!lower(c) && !upper(c) && !digit(c)) { first=true; continue; }
-        if (!out.used && digit(c)) out.add(lit(u"Obj"));
-        out.p[out.used++]=first && lower(c) ? c-32 : c;
-        first=false;
-      }
-    } else if (mode==18) {
+    else if (mode==17) identifier(s,out);
+    else if (mode==18) {
       out.p[out.used++]=listed(s,lit(u"objc"))?'2':listed(s,lit(u"swift"))?'3':'1';
     } else return false;
     if (compact) {
@@ -701,8 +704,9 @@ bool metadata(U* p,U words,U n) {
 // each field. A write tag anywhere in the xref keeps the entire record.
 // Each row holds three four-bit presence masks, two xref flags and a tag
 // count. Zero in the flat tag column means outside the write vocabulary.
-bool metadata_packet(U* p,U words,U n,U tags) {
-  if (n>words/2 || tags!=words-2*n) return false;
+bool metadata_packet(U* p,U words,U n,U tags,bool sparse) {
+  if (n>words/2 || tags!=words-2*n || (sparse && n>8192)) return false;
+  U used=0;
   const U* ids=p+2*n;
   U at=0;
   for (U i=0;i<n;++i) {
@@ -719,9 +723,18 @@ bool metadata_packet(U* p,U words,U n,U tags) {
     row.xref=(flags>>13)&1;
     for (U k=0;k<count;++k) row.write|=ids[at++]!=0;
     select_metadata(row);
-    p[i]=row.name | (row.slot_src<<2) | (row.known<<4) |
-         (row.multi<<6) | (row.keep<<7) | (row.write<<8);
+    const U fields=row.name | (row.slot_src<<2) | (row.known<<4);
+    if (!sparse) p[i]=fields | (row.multi<<6) | (row.keep<<7) | (row.write<<8);
+    else {
+      // REG-TREE-META-SPARSE. Unrelated tags need no host record, but
+      // a slot alone or an empty shared-owner list still has precedence.
+      // 13-bit row index, card flags in place, six source bits at
+      // the top. Count plus one word per hit fits the consumed pairs.
+      const U choice=(fields<<24) | (row.multi<<23) | (row.keep<<20) | (row.write<<17);
+      if (choice) p[++used]=i | choice;
+    }
   }
+  if (sparse) p[0]=used;
   return at==tags;
 }
 
@@ -1148,6 +1161,68 @@ bool owner_groups(U* p,U words,U groups,U n) {
     n-=len;
   }
   return !n;
+}
+
+// REG-TREE-OWNER-SUBJECT (tests/wasm-auto-tree.test.mjs). CoinShop
+// has two hits but the first rule wins. Keep intermediate segments and
+// tokens native. Only a miss needs a literal and an English identifier.
+// [mask, literal length, identifier length] per owner (first word is
+// input length), followed by the dictionary, owner spellings and output.
+bool owner_subjects(U* p,U words,U n,U dictionary,U units) {
+  if (!n || n>8192 || n>words/3 || dictionary<4 || dictionary>units || units>2*(words-3*n)) return false;
+  auto* text=reinterpret_cast<C*>(p+3*n);
+  if (text[0] || text[1] || text[2] || text[3]>dictionary-4) return false;
+  Text generic{text+4,text[3]};
+  Memory mem{reinterpret_cast<uint8_t*>(text+units),4*(words-3*n)-2*units};
+  const U cap=2*dictionary+8;
+  Patterns vm{{text,dictionary},mem.take<Inst>(cap),cap,0,false};
+  if (!vm.ins) return false;
+  U count=0;
+  Re rules[32];
+  for (U at=4+generic.n;at<dictionary;) {
+    if (dictionary-at<4 || count>=32 || text[at]!=1 || text[at+1]!=count ||
+        text[at+2]>1 || text[at+3]>dictionary-at-4) return false;
+    const U end=at+4+text[at+3];
+    rules[count++]=vm.compile(at+4,end,text[at+2]);
+    if (vm.failed) return false;
+    at=end;
+  }
+  if (!count) return false;
+  // The Obj prefix on "2" can add three units. Never alias the VM,
+  // even on a forged input with a truncated output area.
+  const U bound=2*(units-dictionary)+3*n;
+  Writer output{mem.take<C>(bound)};
+  if (!output.p) return false;
+  U at=dictionary;
+  for (U i=0;i<n;++i) {
+    U* row=p+3*i;
+    const U len=row[0];
+    if (len>65535 || len>units-at) return false;
+    const Text part=subject({text+at,len},generic);
+    at+=len;
+    Memory scratch=mem;
+    Writer tokens{scratch.take<C>(2*part.n)};
+    if (!tokens.p) return false;
+    tokenize(part,tokens,true);
+    if (tokens.used>65535) return false;
+    row[0]=row[1]=row[2]=0;
+    for (U j=0;j<count;++j) {
+      const auto hit=vm.search(rules[j],{tokens.p,tokens.used});
+      if (vm.failed) return false;
+      if (hit.start!=none) { row[0]=1u<<j; break; }
+    }
+    if (!row[0]) {
+      row[1]=part.n;
+      output.add(part);
+      Writer name{output.p+output.used};
+      identifier(part,name);
+      output.used+=name.used;
+      row[2]=name.used;
+    }
+  }
+  if (at!=units) return false;
+  for (U i=0;i<output.used;++i) text[i]=output.p[i];
+  return true;
 }
 
 // Sparse lexicon hits can straddle scan windows. Accumulate in the
@@ -1825,7 +1900,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 20: ok=csr_vote(ptr,words,n,m,flags); break;
     case 21: ok=csr_owners(ptr,words,n,m,flags); break;
     case 22: ok=evidence(ptr,words,n,m,flags); break;
-    case 23: ok=match_masks(ptr,words,n,m); break;
+    case 23: ok=flags ? owner_subjects(ptr,words,n,m,flags) : match_masks(ptr,words,n,m); break;
     case 24: ok=folder_queue(ptr,words,n); break;
     case 25: ok=flags==35 ? symbol_cursor(ptr,words,n,m)
                          : snapshot ? address_snapshot(ptr,words,n,m,flags-32)
@@ -1847,7 +1922,7 @@ int32_t hex_auto_tree(uint32_t* ptr,uint32_t bytes,uint32_t op,uint32_t n,uint32
     case 39: ok=tier_counts(ptr,words,n,m); break;
     case 40: ok=scoped_labels(ptr,words,n); break;
     case 41: ok=semantic_cards(ptr,words,n,m,flags); break;
-    case 42: ok=!flags && metadata_packet(ptr,words,n,m); break;
+    case 42: ok=flags<=1 && metadata_packet(ptr,words,n,m,flags); break;
     case 43: ok=shared_paths(ptr,words,n,m,flags); break;
   }
   return ok ? 0 : -1;

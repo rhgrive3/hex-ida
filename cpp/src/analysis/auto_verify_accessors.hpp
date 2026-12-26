@@ -31,8 +31,16 @@ static HexStatus ivars(uint32_t* p, uint32_t size, uint32_t n) {
   if(1ull+6ull*n!=size) return HEX_ERR_INVALID_ARG;
   auto* order=p+4*n;
   auto* scratch=order+n;
-  for(uint32_t i=0;i<n;++i) order[i]=i;
+  uint64_t varying=0;
+  for(uint32_t i=0;i<n;++i) {
+    order[i]=i;
+    varying|=wide(p)^wide(p+4*i);
+  }
   for(uint32_t byte=0;byte<8;++byte) {
+    // REG-AUTO-IVAR-PACK (tests/wasm-auto-verify.test.mjs). An
+    // identical byte preserves order, even for non-adjacent duplicates.
+    // Skip the whole stable pass, including the scratch-column swap.
+    if(((varying>>(8*byte))&255u)==0) continue;
     uint32_t counts[256]{};
     const auto digit=[&](uint32_t i) { return (p[4*i+byte/4]>>(8*(byte%4)))&255u; };
     for(uint32_t i=0;i<n;++i) ++counts[digit(order[i])];

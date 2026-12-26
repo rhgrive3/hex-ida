@@ -230,44 +230,52 @@
         const lo = pos + first * 4, hi = lo + part.byteLength;
         while (range < ranges.length && ranges[range].end <= lo) range++;
         if (range === ranges.length || ranges[range].start >= hi) continue;
-        // Per-word marks: begin / end a function, compare a header
-        // (bits 15..29), save the state before this word (bits 0..14).
-        const marks = new Uint32Array(part.length);
-        for (let r = range; r < ranges.length && ranges[r].start < hi; r++) {
-          const { start, end } = ranges[r];
-          if (start >= lo) marks[(start - lo) / 4] |= 0x80000000;
-          if (end <= hi) marks[(end - lo) / 4 - 1] |= 0x40000000;
-        }
-        const slots = new Map();
-        const checks = [];
-        while (targetIndex < targets.length && targets[targetIndex] < hi) {
-          const target = targets[targetIndex++];
-          slots.set(target, slots.size + 1);
-          marks[(target - lo) / 4] |= slots.size;
-        }
+        // REG-STAGE1-LIVE. Send sparse page events, plus only the older
+        // headers referenced on this page. WASM joins checks to saves,
+        // builds per-word marks and compacts survivors in encounter order.
+        let stop = range;
+        while (stop < ranges.length && ranges[stop].start < hi) ++stop;
+        const checks = [], prior = new Set();
         while (!next.done && next.value[0] < hi) {
           const [source, target] = next.value;
-          if (!slots.has(target)) slots.set(target, slots.size + 1);
-          marks[(source - lo) / 4] |= slots.get(target) << 15;
-          checks.push(target);
+          checks.push(source, target);
+          if (target < lo) prior.add(target);
           next = sources.next();
         }
-        const snapshots = new Uint32Array(slots.size * 68);
-        for (const [target, slot] of slots) {
-          if (target < lo) snapshots.set(headers.get(target), (slot - 1) * 68);
+        const imported = Uint32Array.from(prior).sort();
+        const start = targetIndex;
+        while (targetIndex < targets.length && targets[targetIndex] < hi) ++targetIndex;
+        const slots = imported.length + targetIndex - start;
+        const page = new Uint32Array(2 + 2 * (stop - range + slots) + checks.length);
+        page[0] = stop - range;
+        page[1] = imported.length;
+        let at = 2;
+        for (let r = range; r < stop; ++r) {
+          page[at++] = ranges[r].start;
+          page[at++] = ranges[r].end;
         }
-        const masks = bridge.wasmScanArm64LoopKills(part, regionVm, lo, marks, state, snapshots, checks.length, fullDecode, autoWasm);
-        if (!masks || masks.length !== checks.length) return false;
-        for (const [target, slot] of slots) {
-          if (lastEdge.get(target) < hi) headers.delete(target);
-          // REG-STAGE1-SNAPSHOT (wasm-parallel-stage1.test.mjs): when
-          // page 2 kills x4 and page 3 kills x5, page 3 needs the mask
-          // from page 2 even though page 1 originally saved the header.
-          else if (autoWasm || target >= lo) headers.set(target, snapshots.slice((slot - 1) * 68, slot * 68));
+        const incoming = new Uint32Array(68 * imported.length);
+        for (let i = 0; i < slots; ++i) {
+          const target = i < imported.length ? imported[i] : targets[start + i - imported.length];
+          page[at++] = target;
+          page[at++] = lastEdge.get(target);
+          if (i < imported.length) {
+            const header = headers.get(target);
+            if (!header) return false;
+            incoming.set(header, 68 * i);
+            headers.delete(target);
+          }
         }
-        for (let i = 0; i < checks.length; i++) {
+        page.set(checks, at);
+        const result = bridge.wasmScanArm64LoopKills(part, regionVm, lo, page, state, incoming,
+          checks.length / 2, fullDecode, autoWasm, slots);
+        if (!result || result.masks?.length !== checks.length / 2) return false;
+        // REG-STAGE1-SNAPSHOT: a previous page's mask must survive later checks.
+        for (const header of result.live) headers.set(header[66], header);
+        const { masks } = result;
+        for (let i = 0; i < masks.length; ++i) {
           if (!masks[i]) continue;
-          const pc = regionVm + BigInt(checks[i]);
+          const pc = regionVm + BigInt(checks[2*i+1]);
           entries.set(pc, autoWasm ? masks[i] : ((entries.get(pc) || 0) | masks[i]) >>> 0);
         }
       }

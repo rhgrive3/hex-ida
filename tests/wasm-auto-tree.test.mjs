@@ -1101,3 +1101,77 @@ test('REG-TREE-SYMBOL-CURSOR: follow the array reader across unsorted rows, rena
   assert.equal(normalizeUnifiedMetadata({ symbols }).methodsByFn.size, 2);
   assert.throws(() => normalizeUnifiedMetadata({ ...wasm, symbols }), { code: 'AUTO_WASM_REQUIRED', domain: 'auto_tree.25' });
 });
+
+test('REG-TREE-OWNER-SUBJECT: classify once per owner, keeping literal, generic and rule precedence', () => {
+  const owners = ['App::CoinShop::Manager', 'Game::Actor9<T>', 'X::2_cat', 'A::猫', 'World::Game', 'X::A\0B'];
+  const byFunction = new Map(Array.from({length: 1028}, (_, i) =>
+    [base + BigInt(i), {primaryOwner: owners[i % owners.length]}]));
+  const before = getWasmCallCount('auto_tree.23'), transform = getWasmCallCount('auto_tree.1');
+  const result = checkNames({ cxxRtti: { byFunction } });
+  assert.equal(getWasmCallCount('auto_tree.23') - before, 1);
+  assert.equal(getWasmCallCount('auto_tree.1'), transform);
+  assert.equal(result.byFunction.get(base).naming.nameEn, 'processCoin');
+  assert.equal(result.byFunction.get(base + 2n).naming.nameEn, 'processObj2Cat');
+  assert.equal(result.byFunction.get(base + 5n).naming.labelJa, 'A\0Bの処理');
+});
+
+test('REG-TREE-OWNER-SUBJECT: bound input, dictionary and expanded literals before decoding', () => {
+  const ex = getHexEngineExports(), bytes = 4096, ptr = ex.hex_engine_scratch_alloc(bytes);
+  try {
+    const header = new Uint32Array(ex.memory.buffer, ptr, 6);
+    const text = new Uint16Array(ex.memory.buffer, ptr + 24, 11);
+    function packet() {
+      header.set([1, 0, 0, 1, 0, 0]);
+      text.set([0, 0, 0, 0, 1, 0, 0, 1, 120, 120, 50]);
+    }
+    packet();
+    assert.equal(ex.hex_auto_tree(ptr, 48, 23, 2, 9, 11), -1);
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 23, 2, 9, 10), -1);
+    packet();
+    text[7] = 2;
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 23, 2, 9, 11), -1);
+    packet();
+    assert.equal(ex.hex_auto_tree(ptr, bytes, 23, 2, 9, 11), 0);
+    assert.deepEqual([...header], [1, 0, 0, 0, 1, 4]);
+    assert.equal(String.fromCharCode(...text.subarray(0, 5)), '2Obj2');
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-META-SPARSE: omit unrelated xrefs but retain slots, lists and write tags', () => {
+  const ex = getHexEngineExports(), ptr = ex.hex_engine_scratch_alloc(64);
+  try {
+    const words = new Uint32Array(ex.memory.buffer, ptr, 16);
+    words.set([0, 1, 2 << 4, 0, 4, 0, 0, 1, 0, 1]);
+    assert.equal(ex.hex_auto_tree(ptr, 36, 42, 4, 2, 1), -1);
+    assert.equal(ex.hex_auto_tree(ptr, 40, 42, 4, 2, 1), 0);
+    assert.deepEqual([...words.slice(0, 4)], [3, 1 | (2 << 26), 2 | (1 << 28), 3 | (1 << 20) | (1 << 17)]);
+  } finally { ex.hex_engine_scratch_reset(); }
+});
+
+test('REG-TREE-META-SPARSE: snapshot reused slots and owner previews before the next lookup', () => {
+  const byFunction = new Map([[base, { slotIndex: 3, isShared: true, sharedOwners: ['A', 'B'] }],
+    [base + 1n, { primaryOwner: 'Game::Wolf', slotIndex: 5, sharedOwners: [] }]]);
+  const data = { cxxRtti: { byFunction } };
+  const expected = buildSemanticNames({ ...wasm, ...data });
+  const reused = {}, owners = [];
+  let reads = 0;
+  byFunction.get = va => {
+    ++reads;
+    const ref = Map.prototype.get.call(byFunction, va);
+    owners.length = 0;
+    owners.push(...ref.sharedOwners);
+    return Object.assign(reused, ref, { sharedOwners: owners, isShared: ref.isShared });
+  };
+  const result = buildSemanticNames({ ...wasm, ...data });
+  assert.equal(reads, 2);
+  assert.equal(result.byFunction.get(base).slotIndex, 3);
+  assert.equal(result.byFunction.get(base + 1n).slotIndex, 5);
+  assert.deepEqual([...result.byFunction], [...expected.byFunction]);
+});
+
+test('REG-TREE-META-SPARSE: preserve accepted labels and row boundaries across evidence windows', () => {
+  const rows = new Map([[base, ['shop']], [base + 1n, [...Array(65535).fill(' a '), 'a', 'b', ' c ']],
+    [base + 2n, []]]);
+  assert.deepEqual([...autoTree.evidenceLists(rows)], [[base, ['shop']], [base + 1n, ['a', 'b', 'c']], [base + 2n, []]]);
+  assert.deepEqual([...autoTree.evidenceLists(rows, false, true)], [[base, ['shop']], [base + 1n, ['a', 'b', 'c']]]);
+});

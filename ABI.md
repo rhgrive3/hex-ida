@@ -107,7 +107,33 @@ and two display strings per row. The sender retains the disassembly chunks.
 Only dedicated buffers may be transferred. Manual analysis keeps its original
 chunk and explicit JS interfaces.
 
+### Automatic analysis batches
+
+- `hex_arm64_scan_loop_kills` accepts sparse page events when mode bit 9
+  is set. Bits 10–31 give the input length in u32 words. The page starts
+  with range and imported-header counts, then pairs of range bounds,
+  sorted (target, last source) slots and ordered (source, target) edges.
+  Offsets are bytes relative to the region. Only the imported prefix of
+  the 68-word header slots needs initialization. The masks buffer needs
+  one word per edge, one live count and one scratch word per instruction.
+  On success the live count follows the edge masks and the corresponding
+  headers occupy the start of the slot buffer. Dense mode is unchanged.
+- `hex_auto_helper_ids` accepts count bit 31 for sparse results. It returns
+  a u32 hit count followed by ordered (local input index, helper ID) u32
+  pairs. The input count excluding bit 31 remains 1–8192.
+
 ### Automatic map batches
+
+- Tree 23 with nonzero flags accepts up to 8192 triples starting with
+  each owner's UTF-16 length, followed by a dictionary and owner strings.
+  Arguments m and flags specify dictionary and total UTF-16 units. Each
+  output triple holds the first matching rule bit, literal length and
+  identifier length. Literal and identifier strings follow the triples.
+  Zero flags retain mask accumulation.
+- Tree 42 flag 1 accepts up to 8192 metadata rows in the existing format.
+  It emits a count and one word per hit with the row in bits 0–12,
+  write, keep and multi flags in bits 17, 20 and 23 and the three
+  two-bit source fields starting at bit 24. Flag 0 retains dense results.
 
 These internal commands use the existing exports and synchronous little-endian
 scratch ABI. The sender owns the source columns. All returned views are copied

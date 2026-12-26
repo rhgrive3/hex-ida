@@ -496,3 +496,35 @@ test('REG-VERIFY-REUSE automatic shortlist rescoring is limited to dirty rows un
   assert.equal(rescored,1);
   assert.notEqual(original.top.fusion.logOdds,changed.top.fusion.logOdds);
 });
+
+test('REG-AUTO-IVAR-REUSE skips unchanged snapshots and rereads mutable metadata once', async () => {
+  const {verifyFieldAccessesBatch}=await import('../js/pinpoint/verify-adapter.js');
+  // ADRP and LDRSW load the offset at 0x30100. LDR then returns [self + offset].
+  const candidates=[{addr:0x10100n,offset:40n,bytes:pack([0x90000108,0xb9810108,0xf8686800,0xd65f03c0])}];
+  const va=0x30100n;
+  let reads=0, offset=40;
+  const fields={byOffsetVar:new Map([[va,{get offset(){reads++;return offset;}}]])};
+  const ctx={fields,ivarOffsets:[],autoWasm:true};
+  const verify=async(size,reused,verified)=>{
+    const before=getWasmCallCount('auto_accessor'), seen=reads;
+    const result=await verifyFieldAccessesBatch(candidates,ctx);
+    assert.equal(result.ivarOffsetCount,size);
+    assert.equal(result.verified,verified);
+    assert.equal(reads-seen,fields.byOffsetVar.size);
+    assert.equal(getWasmCallCount('auto_accessor')-before,reused?2:3);
+  };
+  await verify(1,false,true);
+  await verify(1,true,true);
+  offset=0;
+  await verify(1,false,false);
+  ctx.ivarOffsets.push({va:va+8n,offset:40});
+  await verify(2,false,false);
+  ctx.ivarOffsets[0].va=va;
+  await verify(1,false,true);
+  await verify(1,true,true);
+  ctx.ivarOffsets.length=0;
+  await verify(1,false,false);
+  await verify(1,true,false);
+  fields.byOffsetVar.clear();
+  await verify(0,false,false);
+});

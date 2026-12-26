@@ -65,10 +65,11 @@ export function scoreRttiNames(infos, queries) {
 // Cache only normalized helper IDs, never the addresses. A SymbolIndex can
 // change names and addresses in place during an import.
 const helperNames = new WeakMap();
-export function resolveHelperNames(names, length, dictionary, resolve, autoWasm = false) {
+export function resolveHelperNames(names, length, dictionary, resolve, autoWasm = false, parallel = false) {
   if (!autoWasm && (length < 64 || length > 1000000 || getEngineMode() === 'js')) return null;
+  const sparse = autoWasm && parallel;
   const cached = helperNames.get(names);
-  let snapshot = cached && cached.names.length === length && cached.dictionary === dictionary && cached.autoWasm === autoWasm
+  let snapshot = cached && cached.names.length === length && cached.dictionary === dictionary && cached.autoWasm === autoWasm && cached.sparse === sparse
     ? null : new Array(length);
   for (let i = 0; i < length; ++i) {
     const name = names[i];
@@ -76,10 +77,11 @@ export function resolveHelperNames(names, length, dictionary, resolve, autoWasm 
     if (snapshot) snapshot[i] = name;
   }
   if (!snapshot) return cached.ids;
-  const ids = new Uint32Array(length);
+  const hits = sparse ? [] : null;
+  const ids = hits ?? new Uint32Array(length);
   const words = new Uint32Array(34 * (4096 + dictionary.length));
   const bytes = new Uint8Array(words.buffer);
-  const offsets = new Uint32Array(4096);
+  const offsets = sparse ? null : new Uint32Array(4096);
   let pos = 0;
   function write(text, id) {
     const n = text.length;
@@ -99,7 +101,7 @@ export function resolveHelperNames(names, length, dictionary, resolve, autoWasm 
     for (let i = 0; i < count; ++i) {
       const raw = snapshot[start + i];
       const name = typeof raw === 'string' ? raw.trim() : '';
-      offsets[i] = pos + 1;
+      if (offsets) offsets[i] = pos + 1;
       if (name.length > 128) {
         if (!autoWasm) ids[start + i] = resolve(raw);
         write('', 0);
@@ -109,8 +111,16 @@ export function resolveHelperNames(names, length, dictionary, resolve, autoWasm 
     const ok = invoke('auto_helper_ids', 'hex_auto_helper_ids', 4 * pos, (scan, buffer, ptr) => {
       const view = new Uint32Array(buffer, ptr, pos);
       view.set(words.subarray(0, pos));
-      if (scan(ptr, 4 * pos, dictionary.length, count) !== 0) return null;
-      for (let i = 0; i < count; ++i) ids[start + i] ||= view[offsets[i]];
+      if (scan(ptr, 4 * pos, dictionary.length, sparse ? count | 0x80000000 : count)) return null;
+      if (hits) {
+        if (view[0] > count) return null;
+        for (let i = 1; i <= 2 * view[0]; i += 2) {
+          if (view[i] >= count || !view[i + 1]) return null;
+          hits.push(start + view[i], view[i + 1]);
+        }
+      } else {
+        for (let i = 0; i < count; ++i) ids[start + i] ||= view[offsets[i]];
+      }
       return true;
     });
     if (!ok && !autoWasm) {
@@ -119,6 +129,6 @@ export function resolveHelperNames(names, length, dictionary, resolve, autoWasm 
       return ids;
     }
   }
-  helperNames.set(names, { names:snapshot, ids, dictionary, autoWasm });
+  helperNames.set(names, { names:snapshot, ids, dictionary, autoWasm, sparse });
   return ids;
 }
